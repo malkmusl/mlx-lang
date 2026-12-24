@@ -1,12 +1,17 @@
 // Starts one login session without libc. Setup is reported through a
 // close-on-exec pipe: the parent calls it started only after execve closed
 // the pipe, while every privilege-drop failure is reported and exits.
+//
+// On brixOS the session's program runs under the session's own bus (BUS
+// below): a person's session is that bus and what runs under it.
 const std = @import("std")
 const builtin = @import("builtin")
+const xdg = @import("std.xdg")
 const activation = @import("../ipc/activation.mlx")
 const brix = @import("std").os.brix
 const native = @import("./native.mlx")
 const spawn_module = @import("std.spawn")
+const greeter_module = @import("./greeter.mlx")
 const groups_module = @import("./groups.mlx")
 const users_module = @import("./users.mlx")
 
@@ -17,6 +22,34 @@ const PATH_MOST: usize = 512
 const GROUP_MOST: usize = 32
 const ENVIRONMENT_MOST: usize = 4096
 const ENVIRONMENT_ENTRIES: usize = 13
+// The session's bus on brixOS. sentinel starts the session's program
+// under it, `synapse --run PROGRAM`: the line the Linux session's script
+// has (../compositor/session/mlx-session) and synapse's own head calls a
+// session. The bus then listens at $XDG_RUNTIME_DIR/bus as the person,
+// the program and everything it starts have DBUS_SESSION_BUS_ADDRESS
+// naming it, and it ends with the program, with the program's status.
+// These words are sentinel's own: the session's entry names one
+// executable and never an argument.
+const BUS: []const u8 = "synapse"
+// The services the session's bus starts with the session (`--start
+// NAME`) and not at their first use. MLX Audio: Voyager's player waits
+// one second for its stream and then plays the rest of that video's
+// start without sound, and a sound server started by the first video's
+// question is not up in that second.
+const SESSION_SERVICES = [_][]const u8{ "org.mlx.Audio" }
+// Where the system's service files are, under each of the session's data
+// directories: one of the places the bus looks (../ipc/activation.mlx,
+// directories).
+const SERVICE_FILES: []const u8 = "/dbus-1/services/"
+// The bus's line: the bus, --verbose, --start NAME for each service,
+// --run and the program; their text.
+const ARGUMENTS_MOST: usize = 4 + 2 * SESSION_SERVICES.length
+const ARGUMENT_BYTES: usize = 512
+// How long a session told to end has for it (ns), as the greeter has
+// (greeter.mlx, stop).
+const STOP_NS: usize = 2000000000
+// Said once: a system without the bus's program.
+var noBusSaid: bool = false // (per run)
 // The session's data directories (its .desktop files and icons): the
 // system's own on brixOS.
 fn dataDirs() -> []const u8 { return if comptime builtin.os == builtin.Os.brixos { "/system/share" } else { "/usr/local/share:/usr/share" } }
@@ -165,9 +198,50 @@ fn environmentOf(user: *users_module.User, runtime: []const u8, busAddress: []co
     return true
 }
 
+// One more word of an argument list (`words`, `count` of them): its text
+// into `storage`, NUL-terminated.
+fn word(storage: [*]u8, used: *usize, words: [*][*]const u8, count: *usize, text: []const u8) -> bool {
+    if count.* >= ARGUMENTS_MOST || used.* + text.length + 1 > ARGUMENT_BYTES { return false }
+    unsafe { words[count.*] = @ptrFromInt([*]const u8, @intFromPtr(storage) + used.*) }
+    used.* = std.text.append(storage, used.*, ARGUMENT_BYTES, text)
+    storage[used.*] = 0
+    used.* += 1
+    count.* += 1
+    return true
+}
+
+// Whether the system has `service`'s file (NAME.service in a data
+// directory of the session's). sentinel is root here and opens nothing a
+// person can write: a service file of the person's own, in their runtime
+// or data directory, is started by the bus at its first use.
+fn shipped(service: []const u8) -> bool {
+    const directories = dataDirs()
+    var at: usize = 0
+    var directory: []const u8 = undefined
+    while xdg.nextDirectory(directories, &at, &directory) {
+        var path: [PATH_MOST]u8 = undefined
+        const bytes: [*]u8 = &path
+        var length = std.text.append(bytes, 0, PATH_MOST, directory)
+        length = std.text.append(bytes, length, PATH_MOST, SERVICE_FILES)
+        length = std.text.append(bytes, length, PATH_MOST, service)
+        length = std.text.append(bytes, length, PATH_MOST, ".service")
+        // (A path that filled the buffer may be cut short: not looked at.)
+        if length == PATH_MOST { continue }
+        const opened = brix.open(0, bytes[0..length], brix.Open.READ, 0)
+        if opened >= 0 {
+            _ = brix.close(@intCast(u32, opened))
+            return true
+        }
+    }
+    return false
+}
+
 // brixOS: the session started natively, in the person's home (made at
-// the first login, theirs) with their identity.
-fn startNative(user: *users_module.User, programText: []const u8, runtime: []const u8, busAddress: []const u8, environment: [*][*]const u8, busDescriptor: isize) -> spawn_module.Child {
+// the first login, theirs) with their identity: the session's bus, which
+// runs the session's program (BUS above; its lines are the login's when
+// `verbose`, sentinel's own --verbose). On a system without the bus's
+// program the session is its program alone, and has no bus.
+fn startNative(user: *users_module.User, programText: []const u8, runtime: []const u8, busAddress: []const u8, environment: [*][*]const u8, busDescriptor: isize, verbose: bool) -> spawn_module.Child {
     const none = spawn_module.Child.{ .id = -1, .handle = true }
     const home = users_module.homeOf(user)
     if !native.ownedDirectory(home, 448, user.*.uid, user.*.gid) { return none }
@@ -178,19 +252,38 @@ fn startNative(user: *users_module.User, programText: []const u8, runtime: []con
     var environmentEntries: [*][*]const u8 = undefined
     unsafe { environmentEntries = @ptrCast([*][*]const u8, &entries) }
     if !environmentOf(user, runtime, busAddress, storageBytes, environmentEntries) { return none }
-    var program: [256]u8 = undefined
-    var programBytes: [*]u8 = undefined
-    unsafe { programBytes = @ptrCast([*]u8, &program) }
-    if !cString(programBytes, 256, programText) { return none }
-    var arguments: [2][*]const u8 = undefined
-    var argumentEntries: [*][*]const u8 = undefined
-    unsafe {
-        arguments[0] = @ptrCast([*]const u8, programBytes)
-        arguments[1] = @ptrFromInt([*]const u8, 0)
-        argumentEntries = @ptrCast([*][*]const u8, &arguments)
-    }
-    const node = native.program(programText, environment)
+    // The session's program must be there before anything is started:
+    // the bus would serve on without it, and the seat would be nobody's.
+    var node = native.program(programText, environment)
     if node == 0 { return none }
+    var text: [ARGUMENT_BYTES]u8 = undefined
+    const textBytes: [*]u8 = &text
+    var used: usize = 0
+    var arguments: [ARGUMENTS_MOST + 1][*]const u8 = undefined
+    const argumentEntries: [*][*]const u8 = &arguments
+    var count: usize = 0
+    var ok = true
+    const bus = native.program(BUS, environment)
+    if bus != 0 {
+        // The bus opens the program itself, as the person.
+        _ = brix.close(node)
+        node = bus
+        ok = word(textBytes, &used, argumentEntries, &count, BUS)
+        if verbose { ok = ok && word(textBytes, &used, argumentEntries, &count, "--verbose") }
+        for service in SESSION_SERVICES {
+            if shipped(service) { ok = ok && word(textBytes, &used, argumentEntries, &count, "--start") && word(textBytes, &used, argumentEntries, &count, service) }
+        }
+        ok = ok && word(textBytes, &used, argumentEntries, &count, "--run")
+    } else if !noBusSaid {
+        noBusSaid = true
+        _ = std.io.eprintln("sentinel: no synapse among the system's programs: the session has no bus of its own")
+    }
+    ok = ok && word(textBytes, &used, argumentEntries, &count, programText)
+    if !ok {
+        _ = brix.close(node)
+        return none
+    }
+    unsafe { arguments[count] = @ptrFromInt([*]const u8, 0) }
     var ends: [2]u32 = undefined
     if brix.streamPairWith(&ends, 1) < 0 {
         _ = brix.close(node)
@@ -199,10 +292,10 @@ fn startNative(user: *users_module.User, programText: []const u8, runtime: []con
     const branched = brix.branch()
     if branched == 0 {
         _ = brix.close(ends[0])
-        // The session does not get sentinel's connection to the bus (a
-        // handle stays open across the replace): it is root's and owns
-        // org.mlx.Login, and the bus would not see sentinel leave while
-        // the session held it.
+        // The session does not get sentinel's connection to the system's
+        // bus (a handle stays open across the replace): it is root's and
+        // owns org.mlx.Login, and the bus would not see sentinel leave
+        // while the session held it.
         _ = brix.close(@intCast(u32, @bitCast(usize, busDescriptor) & 0xFFFFFFFF))
         native.become(user.*.uid, user.*.gid, home, node, argumentEntries, environmentEntries, ends[1])
     }
@@ -216,10 +309,41 @@ fn startNative(user: *users_module.User, programText: []const u8, runtime: []con
     return if native.started(child, ends[0]) { child } else { none }
 }
 
+// brixOS: everything of the session `child` asked to end (the terminate
+// event to its group: the branch that became the session took a group of
+// its own, native.become, and what the session's bus runs is in it). The
+// child sentinel holds is the bus, which ends where it stands; the
+// compositor under it is what has to leave the screen, with its picture
+// for the program that takes the screen next. What is left of the group
+// after STOP_NS is ended (the kill event).
+fn endGroup(child: spawn_module.Child) -> void {
+    const asked = brix.groupOf(@intCast(u32, child.id))
+    // (No group to name: the child ended already.)
+    if asked < 0 { return }
+    const group = @intCast(u32, asked)
+    if brix.sendEvent(group, brix.Event.TERMINATE) == 0 {
+        var items: [1]brix.WaitItem = undefined
+        items[0] = brix.WaitItem.{ .handle = group, .want = brix.State.ENDED, .seen = 0, .reserved = 0 }
+        _ = brix.wait(items[0..1], brix.clock(brix.Clock.MONOTONIC) + STOP_NS)
+        if items[0].seen & brix.State.ENDED == 0 { _ = brix.sendEvent(group, brix.Event.KILL) }
+    }
+    _ = brix.close(group)
+}
+
+// Ends the session `child` (the machine restarts or powers off): on
+// brixOS all of it (endGroup), then the child itself as the greeter's
+// compositor is ended.
+pub fn stop(child: spawn_module.Child) -> void {
+    if !child.started() { return }
+    if comptime builtin.os == builtin.Os.brixos { endGroup(child) }
+    greeter_module.stop(child)
+}
+
 // Starts `program` as `user`: the child when it runs; one not started()
 // after any setup failure. `program` is one executable, never a shell
-// command.
-pub fn start(user: *users_module.User, programText: []const u8, groupPath: []const u8, runtimeRoot: []const u8, busAddress: []const u8, environment: [*][*]const u8, busDescriptor: isize) -> spawn_module.Child {
+// command. brixOS: under the session's bus (startNative), which says what
+// it does when `verbose`.
+pub fn start(user: *users_module.User, programText: []const u8, groupPath: []const u8, runtimeRoot: []const u8, busAddress: []const u8, environment: [*][*]const u8, busDescriptor: isize, verbose: bool) -> spawn_module.Child {
     const none = spawn_module.Child.{ .id = -1, .handle = comptime builtin.os == builtin.Os.brixos }
     if programText.length == 0 || programText.length > 255 { return none }
     var index: usize = 0
@@ -237,7 +361,7 @@ pub fn start(user: *users_module.User, programText: []const u8, groupPath: []con
     unsafe { runtimeBytes = @ptrCast([*]u8, &runtime) }
     var runtimeLength: usize = 0
     if !runtimeDirectory(runtimeRoot, user.*.uid, user.*.gid, runtimeBytes, &runtimeLength) { return none }
-    if comptime builtin.os == builtin.Os.brixos { return startNative(user, programText, runtimeBytes[0..runtimeLength], busAddress, environment, busDescriptor) }
+    if comptime builtin.os == builtin.Os.brixos { return startNative(user, programText, runtimeBytes[0..runtimeLength], busAddress, environment, busDescriptor, verbose) }
     var program: [256]u8 = undefined
     var programBytes: [*]u8 = undefined
     unsafe { programBytes = @ptrCast([*]u8, &program) }

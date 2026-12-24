@@ -13,6 +13,13 @@
 # FADT's reset register, port 0xCF9). The greeter (aurora) has the same
 # two under its card.
 #
+# A person's session has its bus: sentinel starts the session's program
+# under a synapse of the session's own (projects/desktop/login/session.mlx:
+# synapse --run kepler, as the person, at $XDG_RUNTIME_DIR/bus), the
+# desktop's programs are on it, what the launcher starts has its address,
+# and it ends with the session: after a log out nothing of it is left, and
+# the next session has another.
+#
 # Two machines: QEMU's q35 (its tables name a reset register), started
 # with -no-reboot, restarted from the greeter (QEMU ends at the reset);
 # and QEMU's pc without -no-reboot, where a log out brings the greeter
@@ -82,9 +89,16 @@ if [[ -f /usr/share/X11/xkb/rules/evdev ]]; then
     "$work/brix-keymap" us "$work/us.xkb"
     keymap=("settings/keyboard/us.xkb=$work/us.xkb")
 fi
-for program in cat ls; do
+for program in cat ls printenv; do
     "$compiler" --quiet $brix "projects/coreutils/$program/main.mlx" -o "$work/bin/$program"
 done
+# Who runs, as whom and whose child (brixOS has no ps of its own).
+"$compiler" --quiet $brix tests/support/brix_processes.mlx -o "$work/bin/ps"
+# An app that prints its environment: what a program the launcher starts
+# in the session is given (its output is the session's, the compositor's
+# log).
+mkdir "$work/Environment.app"
+printf '[Desktop Entry]\nType=Application\nName=Environment\nExec=printenv\n' > "$work/Environment.app/app.ini"
 
 cp projects/brix/settings/init/services/serial-shell.service "$work/services/"
 # The bus and the login as shipped, their logs on the serial console
@@ -106,6 +120,7 @@ for service in "$work"/services/*.service; do entries+=("settings/init/services/
     "share/wayland-sessions/brix.desktop=projects/brix/settings/share/wayland-sessions/brix.desktop" \
     "share/apps/Vector.app/app.ini=projects/desktop/apps/Vector.app/app.ini" \
     "share/apps/Vector.app/icon.png=projects/desktop/apps/Vector.app/icon.png" \
+    "share/apps/Environment.app/app.ini=$work/Environment.app/app.ini" \
     "${keymap[@]}" "fonts/DejaVuSansMono.ttf=$fonts/DejaVuSansMono.ttf" "fonts/DejaVuSans.ttf=$fonts/DejaVuSans.ttf" \
     "${entries[@]}" "$work/bin/"
 echo "ok   the kernel, the desktop, synapse, sentinel, aurora and a boot image with the bus and login services build"
@@ -238,6 +253,15 @@ wait_for() {
         sleep 0.1
     done
 }
+# run COMMAND: COMMAND typed on the serial shell (root's); what it printed
+# goes to $work/out.
+marks=0
+run() {
+    marks=$(( marks + 1 ))
+    printf '%s\r' "echo @@ $marks; $1; echo @@ $marks ended" >&3
+    wait_for "^@@ $marks ended\$"
+    output | sed -n "/^@@ $marks\$/,/^@@ $marks ended\$/p" | sed '1d;$d' | grep -a -v '^$' > "$work/out" || true
+}
 # Waits for QEMU to end by itself ($1 says what should have ended it).
 wait_end() {
     for (( i = 0; i < 300; i++ )); do kill -0 "$qemu_pid" 2> /dev/null || break; sleep 0.1; done
@@ -300,6 +324,80 @@ ask() {
     click_for "the question of $1" "$2" "$3" blue "${menu_confirm_button[@]}" 1500
 }
 
+# The person's runtime directory (login.service: --runtime-dir
+# /temporary/users, then the uid), where the session's bus listens, and the
+# session's log (the compositor's, and what it starts writes there too).
+runtime=/temporary/users/1000
+session_log=/users/brix/.config/mlx/compositor.log
+# The session has its bus, the $1-th session's since this QEMU started.
+# sentinel's --verbose is its session's bus's too, and the bus writes where
+# sentinel does: into the login's log, which is the console here. The
+# system's bus is on the console as well; a line is the session's bus's
+# by what it names: its own address, and the processes it registered
+# (org.mlx.Live: a program registers with its session's bus), which are
+# the bus's own child and that one's children. `session_bus_pid`: the
+# bus's process.
+session_bus_pid=
+session_bus() {
+    # (Not anchored: the serial shell's prompt may stand before a line.)
+    wait_for "ipc: listening at unix:path=$runtime/bus\$" "$1"
+    # The bus is the person's, started by sentinel; the session's program
+    # is the bus's child (synapse --run kepler), and the dock, the top bar
+    # and the launcher are that one's.
+    local sentinel bus="" compositor="" program pid tries=0 registered=()
+    while true; do
+        run ps
+        sentinel=$(sed -n 's/^process \([0-9]*\) of [0-9]*, user 0: sentinel$/\1/p' "$work/out")
+        [[ -z $sentinel ]] || bus=$(sed -n "s/^process \\([0-9]*\\) of $sentinel, user 1000: synapse\$/\\1/p" "$work/out")
+        [[ ! $bus =~ ^[0-9]+$ ]] || compositor=$(sed -n "s/^process \\([0-9]*\\) of $bus, user 1000: kepler\$/\\1/p" "$work/out")
+        if [[ $compositor =~ ^[0-9]+$ ]]; then
+            registered=("kepler ($compositor)")
+            for program in orbit horizon launch; do
+                pid=$(sed -n "s/^process \\([0-9]*\\) of $compositor, user 1000: $program\$/\\1/p" "$work/out")
+                [[ ! $pid =~ ^[0-9]+$ ]] || registered+=("$program ($pid)")
+            done
+            (( ${#registered[@]} < 4 )) || break
+        fi
+        (( ++tries < 10 )) || fail "the session is not a bus of brix's that sentinel started (a synapse of user 1000, sentinel's child) with the compositor under it and the dock, the top bar and the launcher under that: $(paste -s -d '|' "$work/out")"
+        sleep 0.5
+    done
+    [[ $bus != "$session_bus_pid" ]] || fail "the session's bus is the one of the session before (process $bus)"
+    session_bus_pid=$bus
+    # Its node, in the person's runtime directory and theirs.
+    run "ls -l $runtime/bus"
+    grep -q "^s.* brix brix .* $runtime/bus\$" "$work/out" || fail "$runtime/bus is not there as brix's: $(paste -s -d '|' "$work/out")"
+    # The desktop's programs are on it.
+    for program in "${registered[@]}"; do wait_for "ipc: live: $program registered\$"; done
+}
+# What the launcher starts in the session has the bus's address: Super
+# opens the launcher, "environment" and Enter start the app that prints
+# its environment into the session's log.
+session_bus_address() {
+    local tries=0
+    monitor "sendkey meta_l"
+    until run "cat $session_log" && grep -a -q '^focus: launch$' "$work/out"; do
+        (( ++tries < 20 )) || fail "Super did not open the launcher: $(grep -a '^focus: \|^layer: ' "$work/out" | tail -n 5 | paste -s -d '|')"
+        sleep 0.5
+    done
+    for key in e n v i r o n m e n t ret; do monitor "sendkey $key"; sleep 0.3; done
+    tries=0
+    until run "cat $session_log" && grep -a -q '^DBUS_SESSION_BUS_ADDRESS=' "$work/out"; do
+        (( ++tries < 20 )) || fail "a program the launcher started in the session has no DBUS_SESSION_BUS_ADDRESS: $(grep -a '^XDG_RUNTIME_DIR=\|^DBUS_' "$work/out" | paste -s -d '|')"
+        sleep 0.5
+    done
+    grep -a -q "^DBUS_SESSION_BUS_ADDRESS=unix:path=$runtime/bus\$" "$work/out" || fail "a program the launcher started in the session has another bus's address: $(grep -a '^DBUS_SESSION_BUS_ADDRESS=' "$work/out" | paste -s -d '|')"
+}
+# The session's bus is gone with the session (the bus's last line the
+# $1-th time): its node, its process, the compositor it ran.
+session_bus_gone() {
+    wait_for 'ipc: ended ([0-9]* messages delivered, [0-9]* refused)$' "$1"
+    run "ls -1 $runtime"
+    grep -q '^bus$' "$work/out" && fail "the session ended and $runtime/bus is still there"
+    run ps
+    grep -q ', user 1000: \(synapse\|kepler\)$' "$work/out" && fail "the session ended and its bus or its compositor still runs: $(grep ', user 1000: ' "$work/out" | paste -s -d '|')"
+    return 0
+}
+
 # ---------------------------------------------------------------------------
 # q35: the kernel's line about ACPI, and a restart from the greeter.
 
@@ -332,6 +430,9 @@ echo "ok   pc: $(output | grep -a '^brixOS: power off by ACPI' | to_end head -1 
 greeter_up 1
 log_in 1
 echo "ok   the greeter logs brix in; the desktop is up"
+session_bus 1
+session_bus_address
+echo "ok   the session has its bus: a synapse of brix's that sentinel started (process $session_bus_pid) listens at $runtime/bus, the compositor is its child and registered with it, as the dock, the top bar and the launcher did, and a program the launcher starts has DBUS_SESSION_BUS_ADDRESS naming it"
 
 # Who may: the serial shell is root, but root does not hold the seat, and
 # powerask is not one of the two programs that have login.power (the
@@ -389,8 +490,19 @@ click "${menu_confirm[@]}"
 wait_for 'login: session ended; the seat is free$'
 greeter_up 2
 echo "ok   Log Out (after its question) ends the session; sentinel starts the greeter again"
+first_bus=$session_bus_pid
+session_bus_gone 1
 log_in 2
 echo "ok   a second login works"
+session_bus 2
+# No call of the kernel's Linux layer on the way (the kernel's log names
+# each: "linux call: PROGRAM ...").
+run "cat /devices/klog"
+grep -q '^brixOS: kernel at ' "$work/out" || fail "the kernel's log was not read: $(to_end head -n 2 < "$work/out" | paste -s -d '|')"
+if grep -E '^linux call: (sentinel|synapse|kepler) ' "$work/out" > "$work/linux_calls"; then
+    fail "the login, a session's bus or its compositor used the Linux layer: $(sort -u "$work/linux_calls" | to_end head -n 5 | paste -s -d '|')"
+fi
+echo "ok   the first session's bus ended with it (its node and its process $first_bus are gone, no compositor of brix's was left); the second session has its own (process $session_bus_pid); neither sentinel, a session's bus nor its compositor made a call of the Linux layer"
 
 # Restart: the compositor closes the windows and asks sentinel, which
 # finds brix holding the seat; the kernel resets the machine, which boots
