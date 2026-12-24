@@ -227,6 +227,16 @@ status=$?
 set -e
 [[ $status -eq 7 ]] || fail "--run: exit status $status (wanted 7)"
 echo "ok   --run: the program on the bus, its exit status"
+# A program that cannot be started: there is no session, so the bus ends
+# too (who started it, the login, would wait for it for ever).
+printf 'no program\n' > "$work/no-program"
+for program in "$work/not-there" "$work/no-program"; do
+    status=0
+    timeout 5 "$work/synapse" --address "$work/run.sock" --run "$program" > "$work/run.txt" 2>&1 || status=$?
+    [[ $status -ne 0 && $status -ne 124 ]] || fail "--run $program: exit status $status (wanted one that is not 0, at once): $(cat "$work/run.txt")"
+    [[ ! -e $work/run.sock ]] || fail "--run $program: the socket stays"
+done
+echo "ok   --run: a program that cannot be started ends the bus"
 
 mkdir -p "$work/notify-empty"
 python3 -I tools/check_ipc_notify.py "$work/synapse" "$work" "$work/notify-empty" || fail "no READY=1 for systemd"
