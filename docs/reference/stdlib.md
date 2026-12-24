@@ -256,6 +256,16 @@ it: the wrapper must run on the alternate stack all the same, the report must
 say that the stack ran out, name the function and say its recursion once, and
 `crashes.log` must have the crash.
 
+A mutex of mlxlibc nobody waits for asks the kernel nothing, neither when it
+is taken nor when it is given back: a normal one is its word alone, and a
+recursive or an error-checking one compares the thread's id that the thread's
+own block keeps (`compiler/libc/tcb.mlx`, `ownId`; the child of a fork asks
+for its own). `compiler/libc/tests/mutexcalls.c`, run by the same script,
+puts a seccomp filter under a thread and goes through every way of the three
+kinds; it also checks that three threads exclude each other with a recursive
+one, that only the holder may give one back, and that a fork's child is told
+apart from the thread it copies.
+
 `std.turns` (`std/src/turns.mlx`) gives back, at the start of each turn of an
 event loop, what the turn before allocated in the compiler's value arena:
 `begin` finds the arena and notes its fill, `turn` puts the fill back. An
