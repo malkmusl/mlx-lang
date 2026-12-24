@@ -3202,9 +3202,9 @@ When nothing is heard, this is what to send: every line of the log that
 begins with `hda:`, `gpu: sound` or `gpu: no sound`, and what
 `mlx-audio status` says. What the log says by itself:
 
-- `gpu: no sound on connector 2 (HDMI): its mode is not one this driver
-  set`: the firmware's picture was kept (F held at the start, now or at
-  an earlier one: it is remembered). There is no sound over HDMI or
+- `gpu: no sound on connector 2: its mode is not one this driver set`:
+  the firmware's picture was kept (F held at the start, now or at an
+  earlier one: it is remembered). There is no sound over HDMI or
   DisplayPort on it, because the audio clock is worked out from the pixel
   clock and that is known only for a mode the kernel set. N held at the
   start, or a mode chosen in Settings, brings it.
