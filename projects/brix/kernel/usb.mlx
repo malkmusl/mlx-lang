@@ -111,6 +111,7 @@ const TRB_ADDRESS_DEVICE: usize = 11
 const TRB_CONFIGURE_ENDPOINT: usize = 12
 const TRB_EVALUATE_CONTEXT: usize = 13
 const TRB_RESET_ENDPOINT: usize = 14
+const TRB_STOP_ENDPOINT: usize = 15 // Linux 6.6, xhci.h: TRB_STOP_RING, :1394
 const TRB_SET_DEQUEUE: usize = 16
 // Event TRB types.
 const EV_TRANSFER: usize = 32
@@ -397,12 +398,15 @@ pub const Sound = struct {
     // Packets queued and not known to be done.
     waiting: usize
     // Nobody plays (nothing is queued then); the clock when a packet was
-    // last done, or the stream began; the card takes none (`stuck`), and
-    // the clock up to which its frames were dropped.
+    // last done, or the stream began, or its endpoint was started again;
+    // the card takes none (`stuck`), and the clock up to which its frames
+    // were dropped; its endpoint is being started again (`renewing`: what
+    // an event says of its packets is over with that).
     idle: bool
     progressAt: usize
     stuck: bool
     dropAt: usize
+    renewing: bool
     // Packets that ended with an error since that was last said, the
     // last one's completion code, services missed, and the clock when it
     // was said (0: never).
@@ -972,8 +976,8 @@ fn sayOutput(card: *const Sound) -> void {
 // writer's, or silence where it wrote none: sound.take), to start as soon
 // as possible, every `every`th asking for an event. Nothing is waited
 // for: it is called when an event says packets are done, and on every
-// round of the controller's work. A card that finished no packet for a
-// second with packets queued takes none: see `drop`.
+// round of the controller's work. The frames of a card that takes no
+// packets (`renew`) are dropped.
 fn feed(self: *Xhci, card: *Sound) -> void {
     if !card.*.present { return }
     if !sound.wanted(card.*.output) {
@@ -990,6 +994,11 @@ fn feed(self: *Xhci, card: *Sound) -> void {
         drop(card, now)
         return
     }
+    fill(self, card)
+}
+
+// Packets queued until `ahead` of them wait.
+fn fill(self: *Xhci, card: *Sound) -> void {
     var queued = false
     while card.*.waiting < card.*.ahead {
         const frames = @intCast(usize, usbaudio.packetFrames(card.*.rate, card.*.microframes, card.*.turn))
@@ -1008,12 +1017,36 @@ fn feed(self: *Xhci, card: *Sound) -> void {
         queued = true
     }
     if queued { self.doorbell(card.*.slot).* = @intCast(u32, card.*.endpoint) }
-    if now > card.*.progressAt && now - card.*.progressAt >= SOUND_SILENT_MS * MILLISECOND {
+}
+
+// A sound card that finished no packet for a second with packets queued
+// takes none: said once, and its frames are dropped (feed) until a packet
+// is done again. Or the controller passed over all that was queued and
+// named none of them (soundEvent): then no event ever would. So its
+// endpoint is started again and packets are queued anew, now and every
+// second until one of them is done. (From `serve` alone: a command given
+// while another's end is waited for would take that one's event.)
+fn renew(self: *Xhci, card: *Sound) -> void {
+    if !card.*.present || card.*.idle { return }
+    const now = clock.system().monotonic()
+    if now <= card.*.progressAt || now - card.*.progressAt < SOUND_SILENT_MS * MILLISECOND { return }
+    card.*.progressAt = now
+    if !card.*.stuck {
         card.*.stuck = true
         card.*.dropAt = now
         sayOutput(card)
         console.out.write(": the device takes no packets\n")
     }
+    card.*.renewing = true
+    const started = startOver(self, card.*.slot, card.*.endpoint, &card.*.ring)
+    card.*.renewing = false
+    // (The output goes with a controller that answers nothing.)
+    if !started || !card.*.present { return }
+    card.*.waiting = 0
+    fill(self, card)
+    // (The frames in them are part of the clock's pace: 125 microseconds
+    // a microframe.)
+    card.*.dropAt += card.*.ahead * @intCast(usize, card.*.microframes) * MILLISECOND / 8
 }
 
 // The frames of a card that takes no packets, taken from its output as
@@ -1042,12 +1075,30 @@ fn drop(card: *Sound, now: usize) -> void {
 // its TRB). The controller's word that its ring was empty (Ring Underrun;
 // Ring Overrun is the same for an endpoint in) is no error and names no
 // packet: Linux takes it so too (drivers/usb/host/xhci-ring.c:2689-2708).
-// Nor does a missed service name one (:2709-2721): counted. Any other
-// event names its packet, done with or without an error (an isochronous
+// Nor does a missed service name one (:2709-2721): counted. The packets
+// it passed over are done with the next event that names one; when they
+// were all there were, the empty ring's is the last that comes. A
+// controller of xHCI 1.1 or later says in that one at what place of the
+// ring it stood (as Linux takes it since; 6.16, xhci-ring.c:2872-2895 and
+// :2941-2943: the place may be the link's, and packets may have been
+// queued there since): only what was queued from there on still waits
+// (`serve` queues the next). An older one gives no place, and what was
+// queued since it wrote the event cannot be told from what it passed
+// over: nothing is taken for done then (`renew` ends it). Any other event
+// names its packet, done with or without an error (an isochronous
 // endpoint does not halt): the packets queued behind that one are all
 // that still wait, and the next are queued.
 fn soundEvent(self: *Xhci, card: *Sound, code: usize, pointer: usize) -> void {
-    if code == CODE_UNDERRUN || code == CODE_OVERRUN { return }
+    if card.*.renewing { return }
+    const base = card.*.ring.base
+    const inside = pointer >= base && pointer < base + RING_SIZE * 16 && (pointer - base) % 16 == 0
+    // (The link TRB, the ring's last, is the same place as its first.)
+    const index = if inside { (pointer - base) / 16 % (RING_SIZE - 1) } else { 0 }
+    if code == CODE_UNDERRUN || code == CODE_OVERRUN {
+        const since = (card.*.ring.enqueue + (RING_SIZE - 1) - index) % (RING_SIZE - 1)
+        if inside && since < card.*.waiting { card.*.waiting = since }
+        return
+    }
     if code == CODE_MISSED {
         card.*.missed += 1
         return
@@ -1056,9 +1107,7 @@ fn soundEvent(self: *Xhci, card: *Sound, code: usize, pointer: usize) -> void {
         card.*.errors += 1
         card.*.failed = code
     }
-    const base = card.*.ring.base
-    if pointer >= base && pointer < base + (RING_SIZE - 1) * 16 && (pointer - base) % 16 == 0 {
-        const index = (pointer - base) / 16
+    if inside {
         const behind = (card.*.ring.enqueue + (RING_SIZE - 1) - index - 1) % (RING_SIZE - 1)
         if behind < card.*.waiting { card.*.waiting = behind }
     } else if card.*.waiting != 0 {
@@ -1098,15 +1147,17 @@ fn tell(card: *Sound) -> void {
 
 // A sound card's output is no more (its device went, or its controller
 // answers nothing): the sound layer told, so that a writer hears it at
-// its next write, and said. The ring and the packets' pages stay until
-// the slot is given back (discard).
+// its next write, and said. The card's own state says so before that:
+// from `remove` on the slot may be another device's, and nothing that
+// comes late takes of its frames. The ring and the packets' pages stay
+// until the slot is given back (discard).
 fn soundGone(card: *Sound) -> void {
     if !card.*.present { return }
+    card.*.present = false
+    card.*.parked = true
     sound.remove(card.*.output)
     sayOutput(card)
     console.out.write(" gone\n")
-    card.*.present = false
-    card.*.parked = true
 }
 
 // A sound card's ring and its packets' pages given back.
@@ -1149,6 +1200,22 @@ fn postStatus(self: *Xhci, device: *Device) -> void {
 fn restart(self: *Xhci, slot: usize, dci: usize, ring: *const Ring) -> bool {
     const reset = self.runCommand(0, (TRB_RESET_ENDPOINT << 10) | (dci << 16) | (slot << 24))
     if reset & 0xFF != 1 { return false }
+    return takenUp(self, slot, dci, ring)
+}
+
+// The same for an endpoint no error halted: stopped at the controller,
+// which leaves what is queued on its ring, and that taken up behind it
+// all; whether it was. (A stop that is refused, for an endpoint that does
+// not run, is no hindrance; without an answer nothing more is asked.)
+fn startOver(self: *Xhci, slot: usize, dci: usize, ring: *const Ring) -> bool {
+    const stopped = self.runCommand(0, (TRB_STOP_ENDPOINT << 10) | (dci << 16) | (slot << 24))
+    if stopped & 0xFF == 0 { return false }
+    return takenUp(self, slot, dci, ring)
+}
+
+// A stopped endpoint's ring taken up where we go on writing; whether the
+// controller did.
+fn takenUp(self: *Xhci, slot: usize, dci: usize, ring: *const Ring) -> bool {
     const moved = self.runCommand((ring.*.base + ring.*.enqueue * 16) | ring.*.cycle, (TRB_SET_DEQUEUE << 10) | (dci << 16) | (slot << 24))
     return moved & 0xFF == 1
 }
@@ -1492,6 +1559,7 @@ pub fn serve(self: *Xhci, timed: bool) -> void {
         const card = &self.*.sounds[k]
         if card.*.present {
             feed(self, card)
+            renew(self, card)
             if timed { tell(card) }
         }
         k += 1
@@ -2055,6 +2123,7 @@ fn startSound(self: *Xhci, index: usize, stream: usbaudio.Stream, declared: usiz
     card.*.progressAt = 0
     card.*.stuck = false
     card.*.dropAt = 0
+    card.*.renewing = false
     card.*.errors = 0
     card.*.failed = 0
     card.*.missed = 0
