@@ -7,6 +7,8 @@
 // tests/904_kernel_hda_runtime.mlx with tests/support/hda_card.mlx).
 // Every controller is driven.
 //
+// - A function that the firmware left in a power state below D0 is
+//   brought to D0 first, which takes it 10 milliseconds.
 // - The link is reset, the codecs that answer are counted, the command
 //   and response rings run (CORB and RIRB; a controller that answers a
 //   verb through them with nothing takes its commands one at a time
@@ -165,11 +167,16 @@ pub const Wire = struct {
     // between a device and memory). A test built for the host has all
     // its frames above 2^40, and says here where its card has them.
     bus: fn(usize) -> usize
-    // A register of the PCI configuration of the device at an address
-    // (Pci.read). There is no hand that writes one: probe turns the
-    // controller's memory and its messages on, and the driver changes
-    // nothing there.
+    // A register (a dword) of the PCI configuration of the device at an
+    // address read (Pci.read) or written (Pci.write). The driver writes
+    // there only what brings a sleeping function to D0 (`wake`).
     configuration: fn(usize, usize) -> usize
+    configure: fn(usize, usize, usize) -> void
+    // The function at that address, in D0 by now, turned on: its memory,
+    // its reach into the machine's, its messages; how its interrupt comes
+    // (0: it has none, the tick serves it; else Pci.BY_MSI or Pci.
+    // BY_MSIX).
+    enable: fn(usize) -> usize
     // So many bytes from an address on, both multiples of 64, brought
     // from the processors' caches to memory and dropped from them, done
     // when it returns: for a controller that reads and writes memory
@@ -321,7 +328,11 @@ const ATI_SMBUS_SAFE: usize = 0x30
 // how often it is asked meanwhile, a stream's reset (S:236, S:244), a
 // started stream's FIFO (Linux looks 5000 times, S:719; here two
 // ticks), and the boot's patience with all of it.
+// Before all that, a function in D3hot is not touched for 10 milliseconds
+// after it was told to come to D0 (PCI_PM_D3HOT_WAIT, drivers/pci/pci.h:72;
+// from D2 Linux waits 200 microseconds, here as long).
 const MILLISECOND: usize = 1000000
+const D0_MS: usize = 10
 const RESET_MS: usize = 100
 const HELD_MS: usize = 1
 const WAKE_MS: usize = 2
@@ -355,6 +366,8 @@ const START_VERBS: usize = 48
 
 // Where a controller is on its way up.
 const State = enum(u8) {
+    // The PCI function told to come to D0, until it may be touched.
+    asleep,
     // The link told to go into its reset, until it says it is there.
     entering,
     // Held in reset for a moment.
@@ -455,6 +468,9 @@ const Walk = struct {
     powerUntil: usize
 }
 
+// The base address registers of a PCI function.
+const BARS: usize = 6
+
 const Controller = struct {
     pci: usize
     regs: usize
@@ -464,6 +480,11 @@ const Controller = struct {
     signalled: usize
     state: State
     until: usize
+    // A function that was not in D0: where its power state is in the
+    // configuration, what that was, and its base addresses then.
+    powerAt: usize
+    powerWas: usize
+    bars: [BARS]usize
     // The address bits it reaches memory with, found out when it was
     // attached; it was said that a frame above them was given back
     // (devicePage); the input and output stream descriptors.
@@ -616,6 +637,12 @@ fn memoryWrite(address: usize, width: usize, value: usize) -> void {
 // (No IOMMU is set up by this kernel.)
 fn memoryBus(frame: usize) -> usize { return frame }
 fn memoryConfiguration(address: usize, register: usize) -> usize { return Pci.read(address, register) }
+fn memoryConfigure(address: usize, register: usize, value: usize) -> void { Pci.write(address, register, value) }
+fn memoryEnable(address: usize) -> usize {
+    Pci.enableMemory(address)
+    const apic = smp.localApic()
+    return if apic.0 { Pci.enableMessages(address, layout.Vector.HDA, apic.1) } else { 0 }
+}
 fn memoryFlush(address: usize, bytes: usize) -> void { Cpu.flushCache(address, bytes) }
 
 fn now() -> usize { return clock.system().monotonic() }
@@ -689,6 +716,11 @@ fn configured(c: *const Controller, address: usize, register: usize) -> usize {
     return hand(address, register)
 }
 
+fn configure(c: *const Controller, register: usize, value: usize) -> void {
+    const hand = c.*.wire.configure
+    hand(c.*.pci, register, value)
+}
+
 fn listed(ids: []const u16, device: usize) -> bool {
     for id in ids {
         if @intCast(usize, id) == device { return true }
@@ -741,18 +773,74 @@ pub fn begin() -> void {
     }
 }
 
+// A function that its firmware left asleep (a laptop's, a graphics card's
+// sound: D3hot) told to come to D0, as Linux does before a driver sees it
+// (pci_power_up, drivers/pci/pci.c:1234-1287, by do_pci_enable_device):
+// the whole control word 0, which leaves its wake-up status and turns its
+// wake-up signal off. False, and nothing written, when it is in D0, has no
+// such capability or cannot be read.
+fn wake(c: *Controller) -> bool {
+    const at = Pci.capabilityBy(c.*.wire.configuration, c.*.pci, Pci.CAP_POWER)
+    if at == 0 { return false }
+    const word = configured(c, c.*.pci, at + Pci.POWER_CONTROL)
+    if word & Pci.POWER_STATE == 0 || word & 0xFFFF == 0xFFFF { return false }
+    c.*.powerAt = at + Pci.POWER_CONTROL
+    c.*.powerWas = word
+    var k: usize = 0
+    while k < BARS {
+        c.*.bars[k] = configured(c, c.*.pci, Pci.BAR0 + k * 4)
+        k += 1
+    }
+    // (The upper half is read-only in a function that is no bridge.)
+    configure(c, c.*.powerAt, word & 0xFFFF0000)
+    c.*.state = State.asleep
+    c.*.until = now() + D0_MS * MILLISECOND
+    return true
+}
+
+// The function after that wait (pci_set_full_power_state, pci.c:1300-
+// 1336): whether it is in D0. The way from D3hot may have been a reset of
+// it: its base addresses are written back then.
+fn woken(c: *Controller) -> bool {
+    const was = c.*.powerWas & Pci.POWER_STATE
+    const stays = configured(c, c.*.pci, c.*.powerAt) & Pci.POWER_STATE
+    sayController(c, if stays == 0 { " was in power state D" } else { " stays in power state D" })
+    console.out.decimal(if stays == 0 { was } else { stays })
+    console.out.write(if stays == 0 { ": brought to D0\n" } else { ": it is not driven\n" })
+    if stays != 0 { return false }
+    if was != Pci.D3HOT || c.*.powerWas & Pci.NO_SOFT_RESET != 0 { return true }
+    var k: usize = 0
+    while k < BARS {
+        if configured(c, c.*.pci, Pci.BAR0 + k * 4) != c.*.bars[k] { configure(c, Pci.BAR0 + k * 4, c.*.bars[k]) }
+        k += 1
+    }
+    return true
+}
+
 // A controller found (the PCI function at `pci`, its registers at
-// `registers` through `wire`, its interrupt as `signalled` says: 0 for
-// none): its link is told to reset, the rest is the steps'. Its number;
-// sound.NONE when there are too many, or no memory for its rings (said
-// in the log).
-pub fn attach(pci: usize, registers: usize, wire: Wire, signalled: usize) -> usize {
+// `registers` through `wire`): its link is told to reset, the rest is the
+// steps'; one that is asleep is told to wake, and that is a step's too.
+// Its number; sound.NONE when there are too many, or no memory for its
+// rings (said in the log).
+pub fn attach(pci: usize, registers: usize, wire: Wire) -> usize {
     if controllerCount >= MAX_CONTROLLERS { return sound.NONE }
     const c = &controllers[controllerCount]
     c.*.pci = pci
     c.*.regs = registers
     c.*.wire = wire
-    c.*.signalled = signalled
+    c.*.signalled = 0
+    c.*.orderCount = 0
+    c.*.codecCount = 0
+    if !wake(c) && !meet(c) { return sound.NONE }
+    controllerCount += 1
+    return controllerCount - 1
+}
+
+// A controller that is awake turned on, looked at and told to reset its
+// link; false when there is no memory for its rings (said in the log).
+fn meet(c: *Controller) -> bool {
+    const enable = c.*.wire.enable
+    c.*.signalled = enable(c.*.pci)
     const capabilities = c.read16(GCAP)
     c.*.bits = if capabilities & GCAP_64OK != 0 { 64 } else { 32 }
     c.*.saidHigh = false
@@ -762,7 +850,7 @@ pub fn attach(pci: usize, registers: usize, wire: Wire, signalled: usize) -> usi
     c.*.ring = devicePage(c, "it is not driven")
     if c.*.ring == 0 {
         if !c.*.saidHigh { sayController(c, ": no memory was to be had for its rings: it is not driven\n") }
-        return sound.NONE
+        return false
     }
     flush(c, layout.Memory.virtual(c.*.ring), Page.SIZE)
     c.*.corbAt = 0
@@ -782,8 +870,7 @@ pub fn attach(pci: usize, registers: usize, wire: Wire, signalled: usize) -> usi
     c.write32(GCTL, c.read32(GCTL) & ~GCTL_RESET)
     c.*.state = State.entering
     c.*.until = now() + RESET_MS * MILLISECOND
-    controllerCount += 1
-    return controllerCount - 1
+    return true
 }
 
 fn fail(c: *Controller, why: []const u8) -> void {
@@ -794,6 +881,13 @@ fn fail(c: *Controller, why: []const u8) -> void {
 // The next steps of a controller's way up, as far as they go without a
 // wait.
 fn raise(c: *Controller, time: usize) -> void {
+    if c.*.state == State.asleep {
+        if time < c.*.until { return }
+        if !woken(c) || !meet(c) {
+            c.*.state = State.failed
+            return
+        }
+    }
     if c.*.state == State.entering {
         if c.read8(GCTL) & GCTL_RESET != 0 && time < c.*.until { return }
         c.*.state = State.held
@@ -1792,7 +1886,6 @@ pub fn probe() -> void {
         const address = Pci.findClass(0x040300, 0xFFFF00, n)
         if address == Pci.NONE { break }
         n += 1
-        Pci.enableMemory(address)
         const base = Pci.memBase(address, 0)
         const registers = if base == 0 { 0 } else { memory.Device.map(base, Page.SIZE, memory.Device.UNCACHED) }
         if registers == 0 {
@@ -1801,9 +1894,7 @@ pub fn probe() -> void {
             console.out.write(": its registers cannot be reached\n")
             continue
         }
-        const apic = smp.localApic()
-        const how = if apic.0 { Pci.enableMessages(address, layout.Vector.HDA, apic.1) } else { 0 }
-        _ = attach(address, registers, Wire.{ .read = memoryRead, .write = memoryWrite, .bus = memoryBus, .configuration = memoryConfiguration, .flush = memoryFlush }, how)
+        _ = attach(address, registers, Wire.{ .read = memoryRead, .write = memoryWrite, .bus = memoryBus, .configuration = memoryConfiguration, .configure = memoryConfigure, .enable = memoryEnable, .flush = memoryFlush })
     }
     if controllerCount == 0 { return }
     if !settle(BOOT_MS) { console.out.write("hda: not everything came to rest (it is looked at as the system runs)\n") }

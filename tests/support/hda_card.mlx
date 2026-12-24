@@ -153,10 +153,34 @@ pub var identity: usize = 0x26688086
 pub const NO_BRIDGE: usize = 0x100
 pub var bridge: usize = NO_BRIDGE
 pub var tcsel: usize = 0
+// The function's power management capability in its PCI configuration:
+// none, or what its control and status register (PMCSR) holds as the
+// firmware left it: the power state in bits 0 and 1 (0 is D0, 3 D3hot),
+// bit 3 where a way from D3hot to D0 is no reset of it. Below D0, and for
+// 10 milliseconds after it was told to come to D0, no register of the
+// controller is to be touched: they read as ones and take nothing. It
+// does as it is told, or stays where it is.
+pub const NO_POWER: usize = 0x10000
+pub var power: usize = NO_POWER
+pub var obeys = true
+// How its interrupt comes once it is turned on (hda.Wire's `enable`).
+var signals: usize = 0
 // The controller reads and writes memory without asking the processors'
 // caches: what it finds there is what was last flushed (hda.Wire's
 // `flush`), and what it writes is seen only after the line was dropped.
 pub var noSnoop = false
+// What the driver wrote into the configuration, in order (register and
+// dword); how often it turned the function on; and what it did too
+// early: a register touched, or the function turned on, before it was in
+// D0 with its address in place.
+pub var configuredAt: [16]usize = undefined
+pub var configuredWith: [16]usize = undefined
+pub var configured: usize = 0
+pub var enabled: usize = 0
+pub var early: usize = 0
+var commandWord: usize = 0
+var bar: usize = 0
+var usableFrom: usize = 0
 // How often the driver flushed.
 pub var flushes: usize = 0
 // GCAP says nothing of the streams there are.
@@ -308,15 +332,59 @@ fn forget() -> void {
     Bytes.fill(device_memory.pageBytes(together), size, 0xEE)
 }
 
-// The PCI configuration.
+// The PCI configuration. (Where the function has the power management
+// capability: at 0x50, after an MSI one at 0x60; its BAR0 is a memory
+// one of 64 bits.)
 fn configuration(address: usize, register: usize) -> usize {
     if register & 0xFC == 0x44 { tcsel += 1 }
     if address == place && register == 0 { return identity }
+    if address == place && power != NO_POWER {
+        const at = register & 0xFC
+        if at == 0x04 { return 0x00100000 | commandWord }
+        if at == 0x10 { return if bar == 0 { 0x4 } else { bar | 0x4 } }
+        if at == 0x34 { return 0x60 }
+        if at == 0x60 { return 0x00805005 }
+        if at == 0x50 { return 0x00030001 }
+        if at == 0x54 { return power }
+        return 0
+    }
     if address == Pci.at(0x14, 0) && bridge != NO_BRIDGE {
         if register == 0 { return 0x43851002 }
         if register == 8 { return 0x0C050000 | bridge }
     }
     return 0xFFFFFFFF
+}
+
+fn asleep() -> bool { return power != NO_POWER && (power & 3 != 0 || device_memory.now() < usableFrom) }
+fn unusable() -> bool { return power != NO_POWER && (asleep() || bar != BASE || commandWord & 0x2 == 0) }
+
+fn configure(address: usize, register: usize, value: usize) -> void {
+    if configured < configuredAt.length {
+        configuredAt[configured] = register
+        configuredWith[configured] = value
+    }
+    configured += 1
+    if address != place || power == NO_POWER { return }
+    if register == 0x04 { commandWord = value & 0x7 }
+    if register == 0x10 { bar = value & 0xFFFFFFF0 }
+    if register == 0x54 && obeys {
+        const was = power & 3
+        power = (power & 0x8) | (value & 0x103)
+        if was != 0 && value & 3 == 0 {
+            usableFrom = device_memory.now() + 10 * 1000000
+            if was == 3 && power & 0x8 == 0 {
+                commandWord = 0
+                bar = 0
+            }
+        }
+    }
+}
+
+fn enable(address: usize) -> usize {
+    enabled += 1
+    if asleep() || (power != NO_POWER && bar != BASE) { early += 1 }
+    commandWord = 0x6
+    return signals
 }
 
 fn word(address: usize) -> usize {
@@ -569,6 +637,10 @@ fn look(address: usize, width: usize) -> usize {
 
 // The driver's read of a register.
 fn read(address: usize, width: usize) -> usize {
+    if unusable() {
+        early += 1
+        return (@intCast(usize, 1) << @intCast(u6, width * 8)) - 1
+    }
     if address - BASE == IRS { statusReads += 1 }
     return look(address, width)
 }
@@ -586,6 +658,10 @@ fn write(address: usize, width: usize, value: usize) -> void {
     const offset = address - BASE
     if offset + width > ROOM { return }
     note(offset, width, value)
+    if unusable() {
+        early += 1
+        return
+    }
     if offset == GCTL {
         const was = get(GCTL, 4)
         set(GCTL, width, if stuck { value & ~@intCast(usize, 0x1) } else { value })
@@ -691,8 +767,12 @@ fn write(address: usize, width: usize, value: usize) -> void {
     set(offset, width, value)
 }
 
-// The card as the driver reaches it.
-pub fn wire() -> hda.Wire { return hda.Wire.{ .read = read, .write = write, .bus = bus, .configuration = configuration, .flush = flush } }
+// The card as the driver reaches it, its interrupt as `signalled` says (0:
+// none, else Pci.BY_MSI or Pci.BY_MSIX).
+pub fn wire(signalled: usize) -> hda.Wire {
+    signals = signalled
+    return hda.Wire.{ .read = read, .write = write, .bus = bus, .configuration = configuration, .configure = configure, .enable = enable, .flush = flush }
+}
 
 // From now on the card finds every further frame above 4 GiB (and above
 // 2^40): memory below is out. What it was given before stays where it
@@ -728,6 +808,12 @@ pub fn reset() -> void {
     if noSnoop { forget() }
     flushes = 0
     tcsel = 0
+    configured = 0
+    enabled = 0
+    early = 0
+    commandWord = 0
+    bar = BASE
+    usableFrom = 0
     responses = 0
     written = 0
     verbCount = 0
