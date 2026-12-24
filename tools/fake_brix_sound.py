@@ -17,7 +17,8 @@ frames).
               reads it and closes
     hold:     u32 kind (1), u32 length (0); the reply u32 1, u32 8, i64 0,
               or -16 while another connection holds the output (--busy:
-              until SIGUSR1)
+              until SIGUSR1); one its program closed holds it no more, as
+              the kernel's close lets go before it returns
     write:    u32 kind (2), u32 length, the frames' bytes; the reply u32 2,
               u32 8, i64: the bytes taken (whole frames, as many as fit),
               -1 when the ring is full (would block), -2 when the device
@@ -53,6 +54,7 @@ most a holder had, silence included), finishes WAV's header every second
 and on SIGTERM, and removes its socket when it ends.
 """
 import os
+import select
 import signal
 import socket
 import struct
@@ -75,6 +77,9 @@ class Node:
         self.kind = kind
         self.name = name.encode()[:64]
         self.busy = busy
+        # Connections that held the output, closed by their program, whose
+        # last frames are still being read.
+        self.left = set()
         self.vanish_after = vanish_after
         self.began = time.monotonic()
         self.lock = threading.Lock()
@@ -154,12 +159,27 @@ class Node:
         with self.lock:
             if self.holder is connection:
                 self.release()
+            self.left.discard(connection)
         connection.close()
 
+    @staticmethod
+    def closed(connection):
+        # Whether the program closed its end, also with frames of its still
+        # to be read.
+        poll = select.poll()
+        poll.register(connection, 0)
+        return any(events & (select.POLLHUP | select.POLLNVAL) for _, events in poll.poll(0))
+
     def request(self, connection, kind, payload):
+        if connection in self.left:
+            return GONE
         if kind == HOLD:
             if self.gone:
                 return GONE
+            if self.holder is not None and self.closed(self.holder):
+                # (Its own thread has not read that far yet.)
+                self.left.add(self.holder)
+                self.release()
             if self.busy or self.holder is not None:
                 self.log('busy')
                 return BUSY
