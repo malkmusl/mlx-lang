@@ -1573,7 +1573,7 @@ log with the plan's lines is what to send then too.
 Not done yet for a TMDS output: a clock of 340 MHz and more (HDMI
 scrambles there and the monitor has to be told over its DDC lines; there
 is no I2C here), two DVI links, more than eight bits a colour and YCbCr,
-audio, a monitor plugged in later or another one (the plan is for the
+a monitor plugged in later or another one (the plan is for the
 monitor the firmware showed its picture on), and a way to take the new
 mode back within the same boot when the monitor shows nothing though
 every register is right (someone would have to confirm the picture, and
@@ -3122,6 +3122,105 @@ the Radeon's change against a card that is a table (the same writes and
 table runs as a boot's mode set for that timing, the picture's two
 places in turn, a failure at every table); tools/check_brix_modes.sh the
 whole of it on QEMU's adapter, with the screen dumped after each step.
+
+## Sound
+
+A sound output is a node, `/devices/sound/N` (spec/04-stdlib/os/brix.xml,
+Sound):
+
+- read, it is a record of 128 bytes: what it is (USB, HDMI, DisplayPort,
+  analog, none), its name, rate, channels and bits, what was played and
+  how often it ran dry;
+- opened to write, it is held: one writer at a time, the next is told
+  `busy`; frames go in, a period (480) at a time, and the handle waits
+  as every other does until there is room for the next;
+- the device gone (the card pulled out, the monitor away), the node is
+  gone too, and who holds it hears `peer_gone`;
+- it is the logged-in person's alone, as the keyboard and the mouse are.
+
+What feeds the nodes (kernel/sound.mlx holds the ring between the writer
+and the driver):
+
+| Driver | Plays through |
+| --- | --- |
+| `usb.mlx`, `usbaudio.mlx` | a USB sound card (USB Audio 1.0), also one plugged in later |
+| `hda.mlx`, `hdacodec.mlx` | an HD Audio controller: a board's line out; and the sound function of a graphics card, for the next |
+| `gpu_sound.mlx`, `gpu_audio.mlx` | a monitor on the Radeon's HDMI or DisplayPort, from the mode set on |
+| `sound_null.mlx` | nobody: the output `none`, only where QEMU has its `edu` device (the checks') |
+
+Programs do not open the nodes themselves: MLX Audio does
+(projects/desktop/audio, `resonance`), which the bus of a person's
+session starts with the session. It takes the monitor's output, else the
+first there is, mixes what the programs play, and takes the next output
+when one goes. In a terminal of the desktop:
+
+    mlx-audio status             which outputs there are ("device = p",
+                                 the output, its name), which is chosen,
+                                 underruns
+    mlx-audio tone 440 2         two seconds of a tone, no file needed
+    mlx-audio play FILE.wav
+    mlx-audio output brix:1      that output from now on; auto: by itself
+
+`sound-tone N HZ MS` plays a tone into /devices/sound/N without any of
+that, while nobody holds the output (a session's resonance does).
+
+Not there: recording (no microphone, no line in), PulseAudio's socket for
+foreign programs, USB Audio 2.0 cards, more than two channels, and
+compressed sound over HDMI or DisplayPort.
+
+tools/check_brix_audio.sh plays through every driver QEMU has a device
+for and through resonance in a session, and reads back what QEMU's sound
+card wrote down. The Radeon's sound has no device in QEMU:
+tests/905 to 907 hold it against tables of its registers, and it has not
+been heard on a machine yet. So:
+
+### To be tried on the machine (H11, Radeon)
+
+1. The monitor on HDMI, the machine started without a key held. Log in,
+   open a terminal (Alt+Enter). `cat /devices/klog` (or `logserve`, page
+   /klog; or boot.log) has these lines, with this machine's numbers:
+
+       hda: controller 21:00.1 (6 output streams, interrupts by MSI), 1 codec
+       gpu: sound on connector 2 (HDMI): /devices/sound/0, DELL U2720Q
+       sound: /devices/sound/0 (HDMI: DELL U2720Q), 48000 Hz, 2 channels, 16 bits
+
+2. `mlx-audio status` has a line `device = p`, `brix:0`,
+   `HDMI: <monitor>`, and `output-problem = ` with nothing after it.
+3. `mlx-audio tone 440 2` is heard: two seconds, one tone, no crackle.
+   `mlx-audio play FILE.wav` with a WAVE file of your own from a disk.
+   `mlx-audio status` afterwards says `underruns = 0`. (The monitor's own
+   volume and mute first: a monitor without speakers plays through its
+   headphone jack.)
+4. The same with the monitor on DisplayPort, started anew: the lines say
+   `(DisplayPort)`, the output is `DisplayPort: <monitor>`.
+5. Another mode in Settings, Display, kept; then the tone again. The log
+   has a second `gpu: sound on` line, and the output may have another
+   number.
+6. A video with sound in Voyager.
+
+When nothing is heard, this is what to send: every line of the log that
+begins with `hda:`, `gpu: sound` or `gpu: no sound`, and what
+`mlx-audio status` says. What the log says by itself:
+
+- `gpu: no sound on connector 2: its mode is not one this driver set`:
+  the firmware's picture was kept (F held at the start, now or at an
+  earlier one: it is remembered). There is no sound over HDMI or
+  DisplayPort on it, because the audio clock is worked out from the pixel
+  clock and that is known only for a mode the kernel set. N held at the
+  start, or a mode chosen in Settings, brings it.
+- `... the monitor takes no sound`: its EDID names no sound format. A
+  monitor that only has the bit for basic audio, and names none, gets
+  none either, as on Linux.
+- `... no HD Audio function`: the card's sound function (21:00.1) was not
+  found; `... the output sends a DVI signal`: DVI carries no sound.
+- `hda: /devices/sound/0: not served for 93 ms, its buffer was played
+  out`: the machine was held up for longer than the buffer lasts; a gap
+  is heard.
+
+Two monitors plugged in at the same moment, one of them in the place of
+another of the same size but with another timing, should give one
+`gpu: sound on` line for the first output, once its picture was judged
+(four seconds at most): two such lines, or none, are worth sending too.
 
 ## The network
 
