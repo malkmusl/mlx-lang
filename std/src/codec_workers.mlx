@@ -1,0 +1,362 @@
+// std.codec_workers: the threads that decode pictures, for every video of
+// the program and for both codecs (std.h264.decode, std.h265.decode).
+//
+// A Crew is a set of worker threads; a video's pool (the codecs' Pool)
+// joins one as a Client and says that it has one more job (give): a
+// picture. The workers take the jobs of one client in the order they were
+// given, which is what frame threading needs: a picture waits only for
+// pictures given before it, so whichever of a client's running jobs is the
+// oldest waits for nobody, and the crew cannot stand still.
+//
+// Between clients the crew is fair by what they cost: each client has a
+// clock that a job moves on by its cost over the client's weight, and the
+// client whose clock is least goes first. A video of twice the samples so
+// gets the workers half as often, one with four times the weight (the one
+// with sound, the one in full view) four times the share, and none
+// starves. A client that had nothing to do for a while starts at the
+// crew's clock: it has saved up nothing.
+//
+// Two ways to have a crew: create() one of its own (destroy() ends it),
+// or shared(), the process's: made by the first who asks, as large as it
+// says, and there until the process ends, so that ten players on a page
+// have the threads of one. What a worker keeps for a codec between jobs
+// (its scratch memory, some MiB for a large picture) goes back as soon as
+// no client of the codec is left.
+const allocator_module = @import("../bootstrap/allocator.mlx")
+const heap = @import("./heap.mlx")
+const thread_os = @import("./thread_os.mlx")
+const waits = @import("../bootstrap/os/wait.mlx")
+
+pub const Allocator = allocator_module.Allocator
+
+pub const MAX_WORKERS: usize = 16
+const STACK_SIZE: usize = 1048576
+
+// Whose scratch memory a client's jobs use.
+pub const H264: usize = 0
+pub const H265: usize = 1
+const KINDS: usize = 2
+
+// The weights a client can have (a clock counts cost / weight): a video
+// among others, one with sound or in full view.
+pub const WEIGHT_COMMON: u32 = 1
+pub const WEIGHT_FIRST: u32 = 4
+// A job's cost is its picture's macroblocks (16x16 samples), counted in
+// so many parts that a weight divides a small picture's too.
+const COST_PARTS: u64 = 16
+
+// A video's place in a crew. Its owner fills in the first four fields and
+// keeps the record until leave() has returned.
+pub const Client = struct {
+    // Handed to run() with the job's number, 0, 1, 2 ... in the order
+    // give() was called, and the worker's scratch word of the kind: 0, or
+    // the address the codec keeps its scratch memory at.
+    owner: usize
+    kind: usize
+    run: fn(owner: usize, job: u32, scratch: *usize) -> void
+    // Gives a scratch word's memory back.
+    drop: fn(scratch: usize) -> void
+    // Under the crew's lock: the crew's address (0: in none) and the next
+    // client's, the jobs given, begun and running, a job's cost, the
+    // weight and the clock.
+    crew: usize
+    next: usize
+    given: u32
+    begun: u32
+    running: u32
+    cost: u32
+    weight: u32
+    clock: u64
+}
+
+const Seat = struct {
+    crew: usize
+    stack: usize
+    // The thread's id, zeroed by the kernel when it ends.
+    tid: u32
+    scratch: [KINDS]usize
+}
+
+// A codec's clients: how many there are, and what gives its scratch
+// memory back (its last client's drop).
+const Kind = struct {
+    clients: u32
+    drop: fn(scratch: usize) -> void
+}
+
+pub const Crew = struct {
+    allocator: Allocator
+    // (take, letGoOf.)
+    lock: u32
+    // Counts what workers wait for (a job, a client gone, the end), and
+    // what leave() waits for (a job done).
+    signal: u32
+    done: u32
+    quit: bool
+    threads: usize
+    // The first client's address, the codecs, and the clock of the client
+    // served last.
+    clients: usize
+    kinds: [KINDS]Kind
+    clock: u64
+    // Bytes of the pictures its clients have waiting (hold, letGo).
+    waiting: usize
+    seats: [MAX_WORKERS]Seat
+}
+
+// The process's crew: its address (0 before anyone asked), and the lock
+// it is made under.
+var process: usize = 0
+var making: u32 = 0
+
+fn crewAt(address: usize) -> *Crew { return unsafe { @ptrFromInt(*Crew, address) } }
+
+fn clientAt(address: usize) -> *Client { return unsafe { @ptrFromInt(*Client, address) } }
+
+// A word lock: 0 free, 1 taken, 2 taken with waiters.
+fn take(word: *u32) -> void {
+    const fast = @cmpxchgWeak(u32, word, 0, 1, acquire, monotonic)
+    if fast.0 { return }
+    while @atomicRmw(u32, word, xchg, 2, acquire) != 0 { waits.wait(word, 2) }
+}
+
+fn letGoOf(word: *u32) -> void {
+    if @atomicRmw(u32, word, xchg, 0, release) == 2 { waits.wake(word, 1) }
+}
+
+// A crew of up to `threads` workers (at least one: null when not even one
+// starts, or without memory). `allocator` is asked by the workers too: it
+// must be one several threads may use (std.heap's is).
+pub fn create(allocator: Allocator, threads: usize) -> ?*Crew {
+    const memory = allocator.alloc(@sizeOf(Crew), 16)
+    if memory == null { return null }
+    var crew: *Crew = undefined
+    unsafe { crew = @ptrCast(*Crew, memory.?) }
+    var k: usize = 0
+    while k < @sizeOf(Crew) {
+        memory.?[k] = 0
+        k += 1
+    }
+    crew.*.allocator = allocator
+    const wanted = if threads > MAX_WORKERS { MAX_WORKERS } else { threads }
+    while crew.*.threads < wanted {
+        if !startWorker(crew, crew.*.threads) { break }
+        crew.*.threads += 1
+    }
+    if crew.*.threads == 0 {
+        allocator.free(memory.?, @sizeOf(Crew), 16)
+        return null
+    }
+    return crew
+}
+
+// The process's crew, made of `threads` workers when this is the first to
+// ask (later calls take it as it is); null when it cannot be made.
+pub fn shared(threads: usize) -> ?*Crew {
+    take(&making)
+    if process == 0 {
+        const made = create(heap.allocator(), if threads == 0 { 1 } else { threads })
+        if made != null { process = @intFromPtr(made.?) }
+    }
+    const found = process
+    letGoOf(&making)
+    if found == 0 { return null }
+    return crewAt(found)
+}
+
+// Ends a crew that create() made, its clients gone: every worker gives
+// its scratch memory back and ends, then its stack goes.
+pub fn destroy(crew: *Crew) -> void {
+    take(&crew.*.lock)
+    crew.*.quit = true
+    letGoOf(&crew.*.lock)
+    tellWorkers(crew, waits.ALL)
+    var k: usize = 0
+    while k < crew.*.threads {
+        const seat = &crew.*.seats[k]
+        // The kernel zeroes the id and wakes it (a shared futex) when the
+        // thread has ended; its stack is free then.
+        while true {
+            const tid = @atomicLoad(u32, &seat.*.tid, acquire)
+            if tid == 0 { break }
+            thread_os.waitExit(&seat.*.tid, tid, 0, 0)
+        }
+        crew.*.allocator.free(unsafe { @ptrFromInt([*]u8, seat.*.stack) }, STACK_SIZE, 4096)
+        k += 1
+    }
+    unsafe { crew.*.allocator.free(@ptrCast([*]u8, crew), @sizeOf(Crew), 16) }
+}
+
+fn tellWorkers(crew: *Crew, count: u32) -> void {
+    _ = @atomicRmw(u32, &crew.*.signal, add, 1, acq_rel)
+    waits.wake(&crew.*.signal, count)
+}
+
+fn startWorker(crew: *Crew, index: usize) -> bool {
+    const seat = &crew.*.seats[index]
+    const stack = crew.*.allocator.alloc(STACK_SIZE, 4096)
+    if stack == null { return false }
+    seat.*.crew = @intFromPtr(crew)
+    seat.*.stack = @intFromPtr(stack.?)
+    seat.*.tid = 0
+    // The heap and the tiny pages told of the thread first (they keep
+    // what a free would unmap in every processor that runs the process).
+    heap.noteThreadStarted()
+    // (std's threads of the system: clone on Linux, thread_create on
+    // brixOS; the kernel clears the id word at the thread's end.)
+    if !unsafe { thread_os.startExport(mlx_codec_worker, @intFromPtr(seat), seat.*.stack + STACK_SIZE, &seat.*.tid) } {
+        crew.*.allocator.free(stack.?, STACK_SIZE, 4096)
+        return false
+    }
+    return true
+}
+
+// The client whose turn it is (0: none has a job waiting). Under the lock.
+fn nextClient(crew: *Crew) -> usize {
+    var best: usize = 0
+    var at = crew.*.clients
+    while at != 0 {
+        const client = clientAt(at)
+        if client.*.begun != client.*.given && (best == 0 || client.*.clock < clientAt(best).*.clock) { best = at }
+        at = client.*.next
+    }
+    return best
+}
+
+// Gives back the scratch memory of the kinds nobody uses any more (of
+// every kind when `all`). Called by the worker of the seat, without the
+// lock.
+fn dropScratch(crew: *Crew, seat: *Seat, all: bool) -> void {
+    var kind: usize = 0
+    while kind < KINDS {
+        if seat.*.scratch[kind] != 0 {
+            take(&crew.*.lock)
+            const unused = all || crew.*.kinds[kind].clients == 0
+            const drop = crew.*.kinds[kind].drop
+            letGoOf(&crew.*.lock)
+            if unused {
+                drop(seat.*.scratch[kind])
+                seat.*.scratch[kind] = 0
+            }
+        }
+        kind += 1
+    }
+}
+
+// A worker thread. An export, so that in a plugin (the port's
+// libmlxwebport.so) the thread gets an aggregate arena of its own for its
+// life: a plugin's export maps one per call, and the caller's, which the
+// thread inherits in r14/r15, is unmapped when the export that started it
+// returns.
+export fn mlx_codec_worker(argument: usize) -> usize {
+    var seat: *Seat = unsafe { @ptrFromInt(*Seat, argument) }
+    // Signals are the process's other threads' to take, but a fault's
+    // own, which the crash report takes here (thread_os.leaveSignals).
+    thread_os.leaveSignals()
+    var crew = crewAt(seat.*.crew)
+    while true {
+        const signal = @atomicLoad(u32, &crew.*.signal, acquire)
+        take(&crew.*.lock)
+        const quit = crew.*.quit
+        const at = if quit { 0 } else { nextClient(crew) }
+        if at == 0 {
+            letGoOf(&crew.*.lock)
+            dropScratch(crew, seat, quit)
+            if quit {
+                thread_os.endExport()
+                return 0
+            }
+            waits.wait(&crew.*.signal, signal)
+            continue
+        }
+        const client = clientAt(at)
+        const job = client.*.begun
+        client.*.begun +%= 1
+        client.*.running += 1
+        crew.*.clock = client.*.clock
+        client.*.clock += (@intCast(u64, @atomicLoad(u32, &client.*.cost, monotonic)) + 1) * COST_PARTS / @intCast(u64, @atomicLoad(u32, &client.*.weight, monotonic))
+        const kind = client.*.kind
+        const run = client.*.run
+        const owner = client.*.owner
+        letGoOf(&crew.*.lock)
+        run(owner, job, &seat.*.scratch[kind])
+        take(&crew.*.lock)
+        client.*.running -= 1
+        letGoOf(&crew.*.lock)
+        // (The client may be gone from here on: leave() waits on the
+        // crew's own word.)
+        _ = @atomicRmw(u32, &crew.*.done, add, 1, acq_rel)
+        waits.wake(&crew.*.done, waits.ALL)
+    }
+    return 0
+}
+
+// `client` (its first four fields filled in, the others zero) becomes one
+// of the crew's, a job of its costing `cost` until setCost() says more.
+pub fn join(crew: *Crew, client: *Client) -> void {
+    client.*.crew = @intFromPtr(crew)
+    if client.*.weight == 0 { client.*.weight = WEIGHT_COMMON }
+    take(&crew.*.lock)
+    client.*.next = crew.*.clients
+    crew.*.clients = @intFromPtr(client)
+    crew.*.kinds[client.*.kind].clients += 1
+    crew.*.kinds[client.*.kind].drop = client.*.drop
+    letGoOf(&crew.*.lock)
+}
+
+// The client leaves once its jobs are done (the caller gives no more).
+pub fn leave(client: *Client) -> void {
+    const crew = crewAt(client.*.crew)
+    while true {
+        const seen = @atomicLoad(u32, &crew.*.done, acquire)
+        take(&crew.*.lock)
+        if client.*.running == 0 && client.*.begun == client.*.given { break }
+        letGoOf(&crew.*.lock)
+        waits.wait(&crew.*.done, seen)
+    }
+    const mine = @intFromPtr(client)
+    if crew.*.clients == mine {
+        crew.*.clients = client.*.next
+    } else {
+        var at = crew.*.clients
+        while at != 0 {
+            const other = clientAt(at)
+            if other.*.next == mine {
+                other.*.next = client.*.next
+                break
+            }
+            at = other.*.next
+        }
+    }
+    crew.*.kinds[client.*.kind].clients -= 1
+    const last = crew.*.kinds[client.*.kind].clients == 0
+    letGoOf(&crew.*.lock)
+    client.*.crew = 0
+    if last { tellWorkers(crew, waits.ALL) }
+}
+
+// One more job of the client's: it is run once those before it have
+// begun and it is the client's turn.
+pub fn give(client: *Client) -> void {
+    const crew = crewAt(client.*.crew)
+    take(&crew.*.lock)
+    if client.*.begun == client.*.given && client.*.clock < crew.*.clock { client.*.clock = crew.*.clock }
+    client.*.given +%= 1
+    letGoOf(&crew.*.lock)
+    tellWorkers(crew, 1)
+}
+
+// What a job of the client's costs from now on (its pictures'
+// macroblocks), and how large its share is (WEIGHT_COMMON,
+// WEIGHT_FIRST).
+pub fn setCost(client: *Client, cost: u32) -> void { @atomicStore(u32, &client.*.cost, cost, monotonic) }
+
+pub fn setWeight(client: *Client, weight: u32) -> void { @atomicStore(u32, &client.*.weight, if weight == 0 { WEIGHT_COMMON } else { weight }, monotonic) }
+
+// The bytes of decoded pictures the crew's clients keep waiting to be
+// shown, counted here so that all of them together have one bound.
+pub fn hold(crew: *Crew, bytes: usize) -> void { _ = @atomicRmw(usize, &crew.*.waiting, add, bytes, monotonic) }
+
+pub fn letGo(crew: *Crew, bytes: usize) -> void { _ = @atomicRmw(usize, &crew.*.waiting, sub, bytes, monotonic) }
+
+pub fn held(crew: *Crew) -> usize { return @atomicLoad(usize, &crew.*.waiting, monotonic) }
