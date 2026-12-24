@@ -231,9 +231,12 @@ A person's session has a bus of its own there: sentinel starts the
 session's program under it (`synapse --run PROGRAM`, as the person), as
 `mlx-session` does on Linux. It listens at `$XDG_RUNTIME_DIR/bus`,
 everything the session starts has `DBUS_SESSION_BUS_ADDRESS`, and it ends
-with the program. MLX Audio starts with it (`--start org.mlx.Audio`) where
-the system has its service file (`/system/share/dbus-1/services`). With
-sentinel's `--verbose` the bus says what it does in the login's log. The
-session entry still names one executable without arguments: these words are
-session.mlx's own. The greeter's session has no such bus.
+with the program. When the bus ends first (it crashed, or was killed),
+sentinel ends the desktop that ran under it, the session's process group,
+before the greeter takes the screen and the keyboard. MLX Audio starts with
+it (`--start org.mlx.Audio`) where the system has its service file
+(`/system/share/dbus-1/services`). With sentinel's `--verbose` the bus says
+what it does in the login's log. The session entry still names one
+executable without arguments: these words are session.mlx's own. The
+greeter's session has no such bus.
 tools/check_brix_session.sh covers it.

@@ -50,6 +50,24 @@ const ARGUMENT_BYTES: usize = 512
 const STOP_NS: usize = 2000000000
 // Said once: a system without the bus's program.
 var noBusSaid: bool = false // (per run)
+
+// A session started (or one that did not start).
+pub const Session = struct {
+    // The process sentinel watches: the session ends with it. Linux: the
+    // session's program (its pid); brixOS: the session's bus (its process
+    // handle), under which the program runs.
+    child: spawn_module.Child
+    // brixOS: a handle to the session's process group (0: none), in which
+    // the program and what it starts are. Taken when the session starts:
+    // the bus can end before the program under it, and the kernel names no
+    // group by a process that ended.
+    group: u32
+
+    pub fn started(self: Self) -> bool { return self.child.started() }
+
+    pub fn none() -> Session { return Session.{ .child = spawn_module.Child.none(), .group = 0 } }
+}
+
 // The session's data directories (its .desktop files and icons): the
 // system's own on brixOS.
 fn dataDirs() -> []const u8 { return if comptime builtin.os == builtin.Os.brixos { "/system/share" } else { "/usr/local/share:/usr/share" } }
@@ -241,8 +259,8 @@ fn shipped(service: []const u8) -> bool {
 // runs the session's program (BUS above; its lines are the login's when
 // `verbose`, sentinel's own --verbose). On a system without the bus's
 // program the session is its program alone, and has no bus.
-fn startNative(user: *users_module.User, programText: []const u8, runtime: []const u8, busAddress: []const u8, environment: [*][*]const u8, busDescriptor: isize, verbose: bool) -> spawn_module.Child {
-    const none = spawn_module.Child.{ .id = -1, .handle = true }
+fn startNative(user: *users_module.User, programText: []const u8, runtime: []const u8, busAddress: []const u8, environment: [*][*]const u8, busDescriptor: isize, verbose: bool) -> Session {
+    const none = Session.none()
     const home = users_module.homeOf(user)
     if !native.ownedDirectory(home, 448, user.*.uid, user.*.gid) { return none }
     var storage: [ENVIRONMENT_MOST]u8 = undefined
@@ -306,45 +324,48 @@ fn startNative(user: *users_module.User, programText: []const u8, runtime: []con
         return none
     }
     const child = spawn_module.Child.{ .id = branched, .handle = true }
-    return if native.started(child, ends[0]) { child } else { none }
+    if !native.started(child, ends[0]) { return none }
+    // (The branch took a group of its own before it became the program:
+    // native.become. No handle: the child ended already.)
+    const group = brix.groupOf(@intCast(u32, child.id))
+    return Session.{ .child = child, .group = if group < 0 { 0 } else { @intCast(u32, group) } }
 }
 
-// brixOS: everything of the session `child` asked to end (the terminate
-// event to its group: the branch that became the session took a group of
-// its own, native.become, and what the session's bus runs is in it). The
-// child sentinel holds is the bus, which ends where it stands; the
-// compositor under it is what has to leave the screen, with its picture
-// for the program that takes the screen next. What is left of the group
-// after STOP_NS is ended (the kill event).
-fn endGroup(child: spawn_module.Child) -> void {
-    const asked = brix.groupOf(@intCast(u32, child.id))
-    // (No group to name: the child ended already.)
-    if asked < 0 { return }
-    const group = @intCast(u32, asked)
-    if brix.sendEvent(group, brix.Event.TERMINATE) == 0 {
+// brixOS: every process still in `session`'s group asked to end (the
+// terminate event), and what is left after STOP_NS ended (the kill event);
+// the group's handle is closed. The child sentinel holds is the bus, which
+// ends where it stands; the compositor under it is what has to leave the
+// screen, with its picture for the program that takes the screen next, and
+// the keyboard: a handle it opened stays good when the node is given to
+// another user. Nothing to do on Linux, where the child is the compositor.
+pub fn endGroup(session: Session) -> void {
+    if session.group == 0 { return }
+    const events = [_]u32{ brix.Event.TERMINATE, brix.Event.KILL }
+    for event in events {
+        // (Refused: nobody is left in it.)
+        if brix.sendEvent(session.group, event) != 0 { break }
         var items: [1]brix.WaitItem = undefined
-        items[0] = brix.WaitItem.{ .handle = group, .want = brix.State.ENDED, .seen = 0, .reserved = 0 }
+        items[0] = brix.WaitItem.{ .handle = session.group, .want = brix.State.ENDED, .seen = 0, .reserved = 0 }
         _ = brix.wait(items[0..1], brix.clock(brix.Clock.MONOTONIC) + STOP_NS)
-        if items[0].seen & brix.State.ENDED == 0 { _ = brix.sendEvent(group, brix.Event.KILL) }
+        if items[0].seen & brix.State.ENDED != 0 { break }
     }
-    _ = brix.close(group)
+    _ = brix.close(session.group)
 }
 
-// Ends the session `child` (the machine restarts or powers off): on
-// brixOS all of it (endGroup), then the child itself as the greeter's
-// compositor is ended.
-pub fn stop(child: spawn_module.Child) -> void {
-    if !child.started() { return }
-    if comptime builtin.os == builtin.Os.brixos { endGroup(child) }
-    greeter_module.stop(child)
+// Ends `session` (the machine restarts or powers off): on brixOS all of it
+// (endGroup), then the child itself as the greeter's compositor is ended.
+pub fn stop(session: Session) -> void {
+    if !session.started() { return }
+    endGroup(session)
+    greeter_module.stop(session.child)
 }
 
-// Starts `program` as `user`: the child when it runs; one not started()
+// Starts `program` as `user`: the session when it runs; one not started()
 // after any setup failure. `program` is one executable, never a shell
 // command. brixOS: under the session's bus (startNative), which says what
 // it does when `verbose`.
-pub fn start(user: *users_module.User, programText: []const u8, groupPath: []const u8, runtimeRoot: []const u8, busAddress: []const u8, environment: [*][*]const u8, busDescriptor: isize, verbose: bool) -> spawn_module.Child {
-    const none = spawn_module.Child.{ .id = -1, .handle = comptime builtin.os == builtin.Os.brixos }
+pub fn start(user: *users_module.User, programText: []const u8, groupPath: []const u8, runtimeRoot: []const u8, busAddress: []const u8, environment: [*][*]const u8, busDescriptor: isize, verbose: bool) -> Session {
+    const none = Session.none()
     if programText.length == 0 || programText.length > 255 { return none }
     var index: usize = 0
     while index < programText.length {
@@ -388,7 +409,7 @@ pub fn start(user: *users_module.User, programText: []const u8, groupPath: []con
     var got = std.fs.read(std.fs.File.{ .descriptor = reader }, &problem, 1)
     while got == std.linux.EINTR { got = std.fs.read(std.fs.File.{ .descriptor = reader }, &problem, 1) }
     const ignoredReader = std.fs.closeResult(reader)
-    if got == 0 { return spawn_module.Child.{ .id = pid, .handle = false } }
+    if got == 0 { return Session.{ .child = spawn_module.Child.{ .id = pid, .handle = false }, .group = 0 } }
     var status: usize = 0
     const ignoredWait = unsafe { std.linux.syscall4(std.linux.SYS_wait4, @bitCast(usize, pid), @intFromPtr(&status), 0, 0) }
     return none

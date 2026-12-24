@@ -21,7 +21,9 @@
 # the next session has another. MLX Audio starts with the session where the
 # system has its service file, and is not spoken of where it has none: this
 # image has no sound server, and a stand-in's file is put there between the
-# two sessions.
+# first two sessions. When the bus ends before the desktop under it (it is
+# killed in the second session), sentinel ends that desktop before it starts
+# the greeter.
 #
 # Two machines: QEMU's q35 (its tables name a reset register), started
 # with -no-reboot, restarted from the greeter (QEMU ends at the reset);
@@ -523,6 +525,23 @@ if grep -E '^linux call: (sentinel|synapse|kepler) ' "$work/out" > "$work/linux_
 fi
 echo "ok   the first session's bus ended with it (its node and its process $first_bus are gone, no compositor of brix's was left); the second session has its own (process $session_bus_pid); neither sentinel, a session's bus nor its compositor made a call of the Linux layer"
 
+# The session's bus killed under its program: the bus is the process
+# sentinel started and watches, the desktop runs on without it. sentinel
+# ends what is left of the session before the greeter comes: a compositor
+# of brix's that stayed would draw over the greeter and read the password
+# typed there (its handle on the keyboard stays good whoever the node is
+# given to).
+lost_bus=$session_bus_pid
+run "kill -KILL $lost_bus"
+wait_for 'login: session ended; the seat is free$' 2
+greeter_up 3
+run ps
+grep -q ', user 1000: \(synapse\|kepler\|orbit\|horizon\|launch\)$' "$work/out" && fail "the session's bus (process $lost_bus) was killed, the greeter is there, and the desktop of the session still runs: $(grep ', user 1000: ' "$work/out" | paste -s -d '|')"
+grep -q ', user 0: sentinel$' "$work/out" || fail "the processes were not read: $(paste -s -d '|' "$work/out")"
+log_in 3
+session_bus 3
+echo "ok   the session's bus killed (process $lost_bus): sentinel ends the desktop that ran under it before the greeter is there, and brix logs in again, with a bus (process $session_bus_pid)"
+
 # Restart: the compositor closes the windows and asks sentinel, which
 # finds brix holding the seat; the kernel resets the machine, which boots
 # again.
@@ -541,8 +560,8 @@ echo "ok   Restart in the session menu: sentinel lets brix, who holds the seat; 
 
 # The second boot. Shut Down: the same way, and the kernel powers the
 # machine off by ACPI: QEMU ends by itself.
-greeter_up 3
-log_in 3
+greeter_up 4
+log_in 4
 open_menu
 ask "Shut Down" "${row_shut_down[@]}"
 click "${menu_confirm[@]}"
