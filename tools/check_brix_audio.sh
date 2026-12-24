@@ -18,7 +18,16 @@
 #                its record, a tone written by sound-tone and counted as
 #                played without an underrun, one holder at a time, no call
 #                of the kernel's Linux layer
-#   usb          a USB sound card                                (not written yet)
+#   usb          a USB sound card (the kernel's usb.mlx; QEMU's usb-audio
+#                on an xHCI controller, what it is sent written down as a
+#                WAV file): the node with the card's name, a tone written
+#                by sound-tone and heard in the file without a hole; the
+#                card pulled out while it plays (the writer is told
+#                peer_gone, the node goes) and plugged in again; the card
+#                beside the output that plays to nobody; one holder at a
+#                time; the same tone on a controller that is only polled;
+#                no packet lost by the driver's own account, no call of
+#                the kernel's Linux layer
 #   hda          HD Audio: the sound of HDMI and DisplayPort     (not written yet)
 #   server-null  the sound server (resonance) in a person's session, on
 #                the output that plays to nobody: `mlx-audio status`
@@ -69,6 +78,11 @@
 #   done (the prompt after it); `output` is the serial line so far;
 #   `monitor COMMAND ...` speaks to QEMU's monitor (a device plugged in:
 #   "device_add ...", pulled out: "device_del ID").
+# - After the boot the kernel's lines go to its log, not to the serial
+#   line: `read_log` reads the log as it is now into $work/klog, and
+#   `wait_for_log REGEX [COUNT]` waits (a quarter of a minute) until it
+#   has COUNT lines (1) that match, for a device that is plugged in or
+#   pulled out while the system runs.
 # - `$work` is the phase's and the script's directory for small files
 #   (the image, the serial line, sockets); it is in memory. What a sound
 #   device of QEMU plays is written down as a WAV file, and those are
@@ -186,14 +200,29 @@ wait_for() {
         sleep 0.1
     done
 }
+# The serial line has $1 prompts of the shell with nothing typed at them.
+# A prompt counts once the line editor's "erase to the end of the line"
+# stands behind it: a line that is typed is drawn again for every
+# character, the prompt first, so the serial line ends in a bare prompt
+# for a moment each time, and one who looks just then would count a
+# prompt that is none (seen: one look in twenty right after a line was
+# typed).
+wait_for_prompt() {
+    local tries=0
+    while (( $(tr '\r' '\n' < "$work/serial.txt" | grep -a -c $'^root@brix:[^#]*# \x1b\\[K$' || true) < $1 )); do
+        (( tries++ < 600 )) || fail "no prompt of the shell (x$1) on the serial line"
+        kill -0 "$qemu_pid" 2> /dev/null || fail "QEMU ended"
+        sleep 0.1
+    done
+}
 prompts=0
 type_line() {
     prompts=$((prompts + 1))
-    wait_for '^root@brix:[^#]*# $' "$prompts"
+    wait_for_prompt "$prompts"
     printf '%s\r' "$1" >&3
 }
 # The command typed last is done: the prompt after it is there.
-settle() { wait_for '^root@brix:[^#]*# $' "$((prompts + 1))"; }
+settle() { wait_for_prompt "$((prompts + 1))"; }
 # KVM where this user may use it: sound is a matter of time, and a
 # processor that is computed is late more often.
 accel=()
@@ -236,6 +265,24 @@ no_linux_calls() {
     if output | grep -E "^linux call: ($names) " > "$work/linux_calls"; then
         fail "a call of the Linux layer: $(sort -u "$work/linux_calls" | head -n 10)"
     fi
+}
+
+# The kernel's log as it is now, in $work/klog: after the boot the kernel
+# writes its lines there and not on the serial line (a device plugged in
+# or pulled out, what a driver has to say of a device).
+read_log() {
+    type_line 'cat /devices/klog'
+    settle
+    output | awk '/^brixOS: kernel at / { kept = "" } { kept = kept $0 "\n" } END { printf "%s", kept }' > "$work/klog"
+}
+# The same as `wait_for`, of the kernel's log: read again twice a second,
+# for a quarter of a minute.
+wait_for_log() {
+    local tries=0 want=${2:-1}
+    while read_log; (( $(grep -c -- "$1" "$work/klog" || true) < want )); do
+        (( tries++ < 30 )) || fail "no \"$1\" (x$want) in the kernel's log"
+        sleep 0.5
+    done
 }
 
 # A phase's stub: it did not run.
@@ -305,7 +352,131 @@ phase_null() {
     stop
 }
 
-phase_usb() { not_written usb; }
+# A USB sound card: QEMU's usb-audio (USB Audio 1.0: 48000 Hz, two
+# channels, 16 bits) on an xHCI controller. What the card is sent, QEMU
+# writes down as the WAV file named $1 (at its own rate, 44100 Hz: the
+# file says so); what follows are further arguments of QEMU.
+usb_card() {
+    local name=$1
+    shift
+    start -device qemu-xhci,id=xhci -audiodev "wav,id=snd,path=$(wav "$name")" -device usb-audio,id=card,audiodev=snd,bus=xhci.0 "$@"
+}
+# What every boot of the phase ends with ($1: which boot, for the lines).
+# The driver lost no packet: one that ended with an error, a service the
+# controller missed and a card that takes none are lines of the kernel's
+# log, "usb: /devices/sound/N: ...", and none is there since the boot or
+# since a card last went (what was queued for a card that is pulled out
+# is lost with it). The file QEMU writes cannot say it: a packet that
+# never came is no silence in it.
+usb_boot_ends() {
+    read_log
+    awk '/^usb: \/devices\/sound\/[0-9]* gone$/ { said = "" } /^usb: \/devices\/sound\/[0-9]*: / { said = said $0 "\n" } END { printf "%s", said }' "$work/klog" > "$work/lost"
+    [[ ! -s $work/lost ]] || fail "$1: the driver about its packets: $(head -n 5 "$work/lost")"
+    echo "ok   usb: $1: the driver lost no packet (none ended with an error, no service was missed, the card took them all)"
+    no_linux_calls sound-tone
+    echo "ok   usb: $1: sound-tone made no call of the kernel's Linux layer"
+    stop
+}
+phase_usb() {
+    local node='/devices/sound/0 (USB: QEMU USB Audio), 48000 Hz, 2 channels, 16 bits'
+    local driver='^usb: /devices/sound/0 (xHCI slot [0-9]* if [0-9]* dci [0-9]*), 48000 Hz$'
+    build_image
+
+    # The tone. The card is brought up at the boot (usb.mlx's probe runs
+    # until every port is at rest), so the driver's line and the sound
+    # layer's are on the serial line; the name is "USB: " and the product
+    # string QEMU's card reports.
+    usb_card usb-tone
+    wait_for "^sound: $node\$"
+    wait_for "$driver"
+    wait_for '^usb: xHCI [0-9]* ports, context size [0-9]*, interrupts by MSI-X$'
+    echo "ok   usb: with QEMU's usb-audio on an xHCI controller (interrupts by MSI-X) the kernel has $node"
+    # Two seconds of 440 Hz: 96000 frames, each in a packet the card was
+    # sent (a millisecond of 48 frames each), and the output never ran dry
+    # while the tone was written.
+    type_line 'sound-tone 0 440 2000'
+    wait_for '^sound-tone: 96000 frames, 0 underruns$'
+    echo "ok   usb: sound-tone writes 2 s of 440 Hz a period at a time: 96000 frames played, 0 underruns"
+    usb_boot_ends "the tone"
+    heard usb-tone 440 2000 --no-holes
+
+    # The card goes while it plays. The shell waits for the writer (wait
+    # $!), so the writer's line is a line of its own and its exit status
+    # is seen; two seconds into the tone the card is pulled out. Every
+    # wait here has its deadline: a writer that hangs is a failure a
+    # minute later, not a check that never ends.
+    usb_card usb-again
+    wait_for "$driver"
+    type_line 'sound-tone 0 440 10000 &'
+    type_line 'wait $!; echo "writer $?"'
+    sleep 2
+    monitor "device_del card"
+    wait_for '^sound-tone: /devices/sound/0: peer_gone$'
+    wait_for '^writer 1$'
+    echo "ok   usb: the card pulled out while sound-tone plays through it: the writer ends by itself, \"/devices/sound/0: peer_gone\", exit 1"
+    wait_for_log '^usb: /devices/sound/0 gone$'
+    type_line 'sound-tone 0 440 100; echo "after $?"'
+    wait_for '^sound-tone: /devices/sound/0: not_found$'
+    wait_for '^after 1$'
+    echo "ok   usb: the kernel says \"usb: /devices/sound/0 gone\"; the node went with the card (\"/devices/sound/0: not_found\", exit 1), and the shell answers"
+    # It comes back: a card plugged in while the system runs. Its output
+    # is /devices/sound/0 again, the lowest number without an output (the
+    # old one was taken away when the card went). QEMU begins the WAV file
+    # anew when a card opens it: it holds what this card played.
+    monitor "device_add usb-audio,id=card2,audiodev=snd,bus=xhci.0"
+    wait_for_log "$driver" 2
+    wait_for_log "^sound: $node\$" 2
+    type_line 'sound-tone 0 1000 1000'
+    wait_for '^sound-tone: 48000 frames, 0 underruns$'
+    echo "ok   usb: a card plugged in while the system runs is /devices/sound/0 again (the lowest number that is free); 1 s of 1000 Hz through it: 48000 frames played, 0 underruns"
+    usb_boot_ends "pulled out and plugged in"
+    heard usb-again 1000 1000 --no-holes
+
+    # Two outputs in one machine: main.mlx looks for USB's devices before
+    # it starts the output that plays to nobody, so the card has the
+    # lower number. A second of 1000 Hz into the card while two seconds of
+    # 440 Hz go to nobody: the first ends while the shell runs the second
+    # (a line of its own), and only the first is in what the card was sent.
+    usb_card usb-two -device edu
+    wait_for "^sound: $node\$"
+    wait_for '^sound: /devices/sound/1 (none), 48000 Hz, 2 channels, 16 bits$'
+    echo "ok   usb: with the card and QEMU's edu device the kernel has two outputs: /devices/sound/0 the card (USB is looked at first), /devices/sound/1 (none)"
+    type_line 'sound-tone 0 1000 1000 &'
+    type_line 'sound-tone 1 440 2000'
+    wait_for '^sound-tone: 48000 frames, 0 underruns$'
+    wait_for '^sound-tone: 96000 frames, 0 underruns$'
+    echo "ok   usb: 1 s of 1000 Hz through the card while 2 s of 440 Hz play to nobody: 48000 and 96000 frames played, 0 underruns each"
+    usb_boot_ends "two outputs"
+    heard usb-two 1000 1000
+
+    # One holder: a second sound-tone while the first plays through the
+    # card is told busy and ends with 1; the first plays on to its end
+    # (the shell waits for it), and its tone is whole in the file.
+    usb_card usb-held
+    wait_for "$driver"
+    type_line 'sound-tone 0 440 2000 &'
+    sleep 0.5
+    type_line 'sound-tone 0 440 2000; echo "second $?"; wait $!; echo "first $?"'
+    wait_for '^sound-tone: /devices/sound/0: busy$'
+    wait_for '^second 1$'
+    wait_for '^sound-tone: 96000 frames, 0 underruns$'
+    wait_for '^first 0$'
+    echo "ok   usb: a second sound-tone while one plays through the card: \"/devices/sound/0: busy\", exit 1; the first plays to its end (96000 frames, 0 underruns, exit 0)"
+    usb_boot_ends "one holder"
+    heard usb-held 440 2000 --no-holes
+
+    # A controller that raises no interrupt (no MSI, no MSI-X): the
+    # driver looks at it on the timer tick, a hundred times a second, and
+    # keeps 24 packets queued ahead of the card instead of 8.
+    usb_card usb-polled -global qemu-xhci.msi=off -global qemu-xhci.msix=off
+    wait_for '^usb: xHCI [0-9]* ports, context size [0-9]*, polled$'
+    wait_for "$driver"
+    type_line 'sound-tone 0 440 2000'
+    wait_for '^sound-tone: 96000 frames, 0 underruns$'
+    echo "ok   usb: on a controller that is only polled (no MSI, no MSI-X: the timer tick serves it) the same tone: 96000 frames played, 0 underruns"
+    usb_boot_ends "a polled controller"
+    heard usb-polled 440 2000 --no-holes
+}
 phase_hda() { not_written hda; }
 
 # ---------------------------------------------------------------------------
