@@ -71,6 +71,16 @@ pub const Current = struct {
     on: bool
 }
 
+// A process's processor time (Scheduler.useOf): in nanoseconds of the
+// clock since its threads were put on their processors, and of that, in
+// the time-stamp counter's cycles, what they were in user mode and what
+// they waited for the kernel. The rest is the kernel's work for them.
+pub const Use = struct {
+    time: usize
+    user: usize
+    waited: usize
+}
+
 pub const Scheduler = struct {
     // Room for this many processes with one processor, and this many
     // more for each further one (16, 22 with four, 142 with 64).
@@ -113,6 +123,8 @@ pub const Scheduler = struct {
     // Each processor's cycles in user mode (smp.userCyclesOf) when it last
     // gave them to its current process (charge).
     userMark: smp.PerProcessor(usize)
+    // The same of its cycles waiting for the kernel (smp.waitedCyclesOf).
+    waitMark: smp.PerProcessor(usize)
     nextPid: usize
     // The clock when the processes were last looked through (scan,
     // runnable): what a wait's deadline is held against, read once for
@@ -180,6 +192,7 @@ pub const Scheduler = struct {
         var id: usize = 0
         while id < smp.MAX_CPUS {
             self.*.userMark.at(id).* = smp.userCyclesOf(id)
+            self.*.waitMark.at(id).* = smp.waitedCyclesOf(id)
             id += 1
         }
         self.*.nextPid = FIRST_PID
@@ -562,8 +575,13 @@ pub const Scheduler = struct {
     fn left(self: *Self, slot: usize) -> void {
         const b = &self.*.threads.briefs[slot]
         const t = &self.*.threads.records[slot]
-        self.*.processes[b.*.process].cpuTime += t.*.cpuTime
+        const p = &self.*.processes[b.*.process]
+        p.*.cpuTime += t.*.cpuTime
+        p.*.userCycles += t.*.userCycles
+        p.*.waitCycles += t.*.waitCycles
         t.*.cpuTime = 0
+        t.*.userCycles = 0
+        t.*.waitCycles = 0
         // (It runs no more: the table counts it among the threads held
         // to a set of processors no longer.)
         self.*.threads.setPinned(slot, false)
@@ -1080,11 +1098,19 @@ pub const Scheduler = struct {
         if self.*.threads.briefs[slot].state != ThreadState.running { return total }
         const at = self.processorOf(slot)
         if at < smp.MAX_CPUS {
-            const cycles = smp.userCyclesOf(at)
+            const cycles = smp.userCyclesNow(at)
             const mark = self.*.userMark.at(at).*
             if cycles > mark { total += cycles - mark }
         }
         return total
+    }
+
+    // Its cycles waiting for the kernel, alike.
+    pub fn threadWaited(self: *Self, slot: usize) -> usize {
+        const total = self.*.threads.records[slot].waitCycles
+        if self.*.threads.briefs[slot].state != ThreadState.running { return total }
+        const at = self.processorOf(slot)
+        return if at < smp.MAX_CPUS { total + (smp.waitedCyclesOf(at) -% self.*.waitMark.at(at).*) } else { total }
     }
 
     // thread_list's record of a thread, and thread_get's (RECORD bytes,
@@ -1103,8 +1129,8 @@ pub const Scheduler = struct {
     // first handle of that wait u64, how many processors that run the
     // kernel it may run on u16 and the lowest of them u16, reserved u32,
     // its cycles in user mode u64. The class, the levels, the counts of
-    // switches and waits and their times are 0 until the scheduler
-    // keeps them (step 31).
+    // switches and waits and the times of the waits other than for the
+    // kernel are 0 until the scheduler keeps them (step 31).
     pub const RECORD: usize = 128
 
     pub fn describeThread(self: *Self, slot: usize, into: [*]u8) -> void {
@@ -1128,6 +1154,7 @@ pub const Scheduler = struct {
         if b.*.flags & Brief.FIRST != 0 { flags |= 8 }
         if t.*.lenders != 0 { flags |= 16 }
         into[39] = flags
+        Bytes.write64(into, 64, clock.system().nanoseconds(self.threadWaited(slot)))
         Bytes.write64(into, 72, t.*.started)
         Bytes.copy(into + 80, &t.*.name, Thread.NAME_SIZE)
         if b.*.state == ThreadState.blocked {
@@ -1913,6 +1940,10 @@ pub const Scheduler = struct {
         const t = &self.*.threads.records[self.*.current.at(id).*.thread]
         t.*.userCycles += cycles - mark.*
         mark.* = cycles
+        const waited = smp.waitedCyclesOf(id)
+        const waitMark = self.*.waitMark.at(id)
+        t.*.waitCycles += waited - waitMark.*
+        waitMark.* = waited
         const since = self.*.startedAt.at(id).*
         if since == 0 { return }
         const now = clock.system().monotonic()
@@ -2074,20 +2105,30 @@ pub const Scheduler = struct {
     }
 
     // `p`'s processor time: its ended threads', its threads', and the
-    // turns they run now.
-    pub fn cpuTimeOf(self: *Self, p: *const Process) -> usize {
-        var total = p.*.cpuTime
-        if p.*.mainThread == thread.Threads.NONE { return total }
-        if p.*.threadCount == 1 { return total + self.threadTime(@intCast(usize, p.*.mainThread)) }
+    // turns they run now; and what of it was in user mode and waiting for
+    // the kernel (Use).
+    pub fn useOf(self: *Self, p: *const Process) -> Use {
+        var use_ = Use.{ .time = p.*.cpuTime, .user = p.*.userCycles, .waited = p.*.waitCycles }
+        if p.*.mainThread == thread.Threads.NONE { return use_ }
+        if p.*.threadCount == 1 {
+            self.addUse(&use_, @intCast(usize, p.*.mainThread))
+            return use_
+        }
         const index = self.indexOf(p)
         const top = self.*.threads.top
         var k: usize = 0
         while k < top {
             const b = &self.*.threads.briefs[k]
-            if b.*.state != ThreadState.free && @intCast(usize, b.*.process) == index { total += self.threadTime(k) }
+            if b.*.state != ThreadState.free && @intCast(usize, b.*.process) == index { self.addUse(&use_, k) }
             k += 1
         }
-        return total
+        return use_
+    }
+
+    fn addUse(self: *Self, use_: *Use, slot: usize) -> void {
+        use_.*.time += self.threadTime(slot)
+        use_.*.user += self.threadCycles(slot)
+        use_.*.waited += self.threadWaited(slot)
     }
 
     // The processor time of the thread in `slot`, with the turn it runs

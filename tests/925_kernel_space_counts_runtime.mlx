@@ -1,0 +1,522 @@
+// What a process's memory is said to be (projects/brix/kernel/memory.mlx,
+// Space.holds) is counted where the kernel writes a page table's entry;
+// nothing walks the tables for it. Held here against a walk over every
+// table, after each of 40,000 random steps of the kernel's own code over
+// memory of the test's own (tests/run_std_modules.sh's kernel_memory):
+// five processes that map, reserve, unmap and map over a part, raise and
+// lower the break, touch pages for reading and writing, have the kernel
+// write to them for a call, run from a packed file of the boot archive
+// (its pages shared, and copied when written), map memory objects whose
+// pages are made late and spread to who read the zero page, map a
+// device's pages and a file's, branch, end and begin again; with their
+// other threads on a second processor, a thread here that answers its
+// flushes in its own time, so that entries are held and let go later and
+// copies wait for their write bit; and in the last third with memory that
+// runs out in the middle of all that. At the end every process is gone
+// and the frames are as many as before. Exits 13.
+const std = @import("std")
+const threads = @import("std.thread")
+const layout = @import("../projects/brix/layout.mlx")
+const chunks = @import("../projects/brix/chunks.mlx")
+const archive = @import("../projects/brix/kernel/archive.mlx")
+const memory = @import("../projects/brix/kernel/memory.mlx")
+const regions = @import("../projects/brix/kernel/regions.mlx")
+const process = @import("../projects/brix/kernel/process.mlx")
+const scheduler = @import("../projects/brix/kernel/scheduler.mlx")
+const smp = @import("../projects/brix/kernel/smp.mlx")
+const vfs = @import("../projects/brix/kernel/vfs.mlx")
+const objects = @import("../projects/brix/kernel/memoryobjects.mlx")
+const native_objects = @import("../projects/brix/kernel/native/objects.mlx")
+const Bytes = @import("../projects/brix/kernel/bytes.mlx").Bytes
+const Process = process.Process
+const Page = memory.Page
+const Kind = regions.Kind
+const linux = std.os.linux
+
+fn say(text: []const u8) -> void { _ = std.io.writeAll(std.io.stdout(), text) }
+
+const VIEW: usize = 0x100000000000
+const END: usize = 160 * 1024 * 1024
+const RECORD: usize = archive.Archive.NAME_CAPACITY + 24
+const SIZE: usize = 3 * chunks.CHUNK + 5000
+const ROOM: usize = 2 * 1024 * 1024
+const MOST: usize = 5
+const STEPS: usize = 40000
+const DEVICE_AT: usize = 0xE0000000
+
+var plain: [SIZE]u8 = undefined
+var image: [ROOM]u8 = undefined
+var seed: usize = 88172645463325252
+
+fn chance(below: usize) -> usize {
+    seed ^= seed << 13
+    seed ^= seed >> 7
+    seed ^= seed << 17
+    return (seed >> 11) % below
+}
+
+// ---- the walk ----
+
+// Which frames are a file's own: the store's (STORE), and those a file
+// let go of while they were mapped (LEFT; FOUND: met by the walks of this
+// step). By the frame, not by the entry's mark, which is held against it.
+const STORE: u8 = 1
+const LEFT: u8 = 2
+const FOUND: u8 = 3
+var files_own: [END / Page.SIZE]u8 = undefined
+
+fn entries(table: usize) -> [*]usize { return unsafe { @ptrFromInt([*]usize, layout.Memory.virtual(table & Page.ADDRESS)) } }
+
+fn walk(root: usize) -> memory.Holds {
+    var found = memory.Holds.{ .own = 0, .file = 0, .object = 0, .device = 0 }
+    if root == 0 { return found }
+    var a: usize = 0
+    while a < 256 {
+        const e3 = entries(root)[a]
+        a += 1
+        if e3 & Page.PRESENT == 0 { continue }
+        var b: usize = 0
+        while b < 512 {
+            const e2 = entries(e3)[b]
+            b += 1
+            if e2 & Page.PRESENT == 0 { continue }
+            var c: usize = 0
+            while c < 512 {
+                const e1 = entries(e2)[c]
+                c += 1
+                if e1 & Page.PRESENT == 0 { continue }
+                var d: usize = 0
+                while d < 512 {
+                    const e = entries(e1)[d]
+                    d += 1
+                    if e & Page.PRESENT == 0 { continue }
+                    if e & Page.DEVICE != 0 {
+                        found.device += Page.SIZE
+                    } else if e & Page.SHARED != 0 {
+                        found.object += Page.SIZE
+                    } else if files_own[(e & Page.ADDRESS) / Page.SIZE] == STORE {
+                        found.file += Page.SIZE
+                    } else if e & Page.FILE != 0 && files_own[(e & Page.ADDRESS) / Page.SIZE] != 0 {
+                        found.file += Page.SIZE
+                        files_own[(e & Page.ADDRESS) / Page.SIZE] = FOUND
+                    } else {
+                        found.own += Page.SIZE
+                    }
+                }
+            }
+        }
+    }
+    return found
+}
+
+var left: [4096]usize = undefined
+var leftCount: usize = 0
+var live: [MOST]?*Process = undefined
+// What each step may have changed: seen at least once in the run.
+var most = memory.Holds.{ .own = 0, .file = 0, .object = 0, .device = 0 }
+
+fn right() -> bool {
+    var k: usize = 0
+    while k < MOST {
+        if live[k] != null {
+            const space = live[k].?.*.space
+            const told = space.holds()
+            const found = walk(space.root)
+            if told.own != found.own || told.file != found.file || told.object != found.object || told.device != found.device { return false }
+            if told.own > most.own { most.own = told.own }
+            if told.file > most.file { most.file = told.file }
+            if told.object > most.object { most.object = told.object }
+            if told.device > most.device { most.device = told.device }
+        }
+        k += 1
+    }
+    // (One that no process maps any more is any frame again.)
+    k = 0
+    while k < leftCount {
+        const frame = left[k]
+        if files_own[frame] == FOUND {
+            files_own[frame] = LEFT
+            k += 1
+        } else {
+            files_own[frame] = 0
+            leftCount -= 1
+            left[k] = left[leftCount]
+        }
+    }
+    return true
+}
+
+// ---- the second processor ----
+
+var over = false
+var answered: usize = 0
+
+fn second(context: usize) -> void {
+    var turn = context
+    while !@atomicLoad(bool, &over, acquire) {
+        smp.answer(1)
+        turn = turn * 1103515245 + 12345 & 0x7FFFFFFF
+        var pause = (turn >> 8) % 3000
+        while pause > 0 {
+            _ = @atomicLoad(bool, &over, monotonic)
+            pause -= 1
+        }
+        answered += 1
+    }
+}
+
+// ---- the processes ----
+
+var file: usize = 0
+var held: [4]usize = undefined
+
+fn begin(k: usize) -> bool {
+    const made = scheduler.processes().create(1)
+    if made == null { return false }
+    const p = made.?
+    p.*.space = memory.Space.create()
+    if !p.*.space.isValid() {
+        scheduler.processes().discard(p)
+        return false
+    }
+    p.*.breakStart = 0x10000000
+    p.*.breakEnd = p.*.breakStart
+    // (Its program: the packed file twice, once with a part that may be
+    // written, its pages from the second on.)
+    _ = p.*.regions.insertDisjoint(regions.Region.{ .start = 0x1000000, .end = 0x1000000 + Page.up(SIZE), .kind = Kind.IMAGE, .object = regions.Image.word(file, 0, false) })
+    _ = p.*.regions.insertDisjoint(regions.Region.{ .start = 0x2000000, .end = 0x2000000 + Page.up(SIZE) - Page.SIZE, .kind = Kind.IMAGE, .object = regions.Image.word(file, 1, true) })
+    live[k] = p
+    return true
+}
+
+fn end(k: usize) -> void {
+    const p = live[k].?
+    p.*.loaded.clear()
+    p.releaseMemory()
+    p.*.threadCount = 1
+    scheduler.processes().discard(p)
+    live[k] = null
+}
+
+// A place in something `p` has, or near it.
+fn place(p: *Process) -> usize {
+    const what = chance(10)
+    if what == 0 { return p.*.breakStart + chance(p.*.breakEnd - p.*.breakStart + 2 * Page.SIZE) }
+    if what == 1 { return Process.STACK_TOP - 1 - chance(64 * Page.SIZE) }
+    if what == 2 { return 0x1000000 + chance(SIZE) }
+    if what == 3 { return 0x2000000 + chance(SIZE) }
+    const position = p.*.regions.firstFrom(chance(2) * Process.MMAP_BASE + chance(4096) * Page.SIZE)
+    if position == regions.NONE { return Process.MMAP_BASE + chance(4096) * Page.SIZE }
+    const r = p.*.regions.at(position)
+    return r.*.start + chance(r.*.end - r.*.start)
+}
+
+fn touch(p: *Process, address: usize, write: bool) -> void {
+    _ = p.fault(address, write, true)
+    if archive.files().begin(0) {
+        archive.files().unpackFor(0)
+        archive.files().publishFor(0)
+    }
+}
+
+fn branch(p: *Process, k: usize) -> void {
+    const made = scheduler.processes().create(p.*.pid)
+    if made == null { return }
+    if made.?.forkFrom(p) { live[k] = made } else { scheduler.processes().discard(made.?) }
+}
+
+// A page of the file held by as many as can hold one, so that who wants
+// it too gets a copy; or as before again.
+var crowded: usize = 0
+var crowds: usize = 0
+
+fn crowd() -> void {
+    const holders = memory.allFrames().*.holders
+    if crowds != 0 {
+        holders[crowded] -= @intCast(u16, crowds)
+        crowds = 0
+        return
+    }
+    crowded = archive.files().page(file, chance(Page.up(SIZE) / Page.SIZE)) / Page.SIZE
+    crowds = memory.Frames.MAX_HOLDERS - @intCast(usize, holders[crowded])
+    holders[crowded] += @intCast(u16, crowds)
+}
+
+// The frames taken so that memory runs out, one of them given back.
+var taken: usize = 0
+
+fn give() -> void {
+    const next = Bytes.read64(Bytes.pointer(layout.Memory.virtual(taken)), 0)
+    memory.allFrames().free(taken)
+    taken = next
+}
+
+fn step() -> void {
+    const k = chance(MOST)
+    if live[k] == null {
+        _ = begin(k)
+        return
+    }
+    const p = live[k].?
+    // (Its other thread comes and goes.)
+    if chance(20) == 0 {
+        p.*.threadCount = 1 + chance(2)
+        p.*.loaded.clear()
+        p.*.loaded.set(0)
+        if p.*.threadCount == 2 { p.*.loaded.set(1) }
+        if p.*.threadCount == 2 { p.*.reuses = true }
+    }
+    const at = place(p)
+    const page = Page.down(at)
+    const length = (1 + chance(if chance(4) == 0 { 60 } else { 8 })) * Page.SIZE
+    const what = chance(1000)
+    if what < 400 {
+        touch(p, at, what < 200)
+    } else if what < 480 {
+        _ = p.prepare(at, 1 + chance(5 * Page.SIZE), true)
+    } else if what < 520 {
+        _ = p.prepareRead(at, 1 + chance(9 * Page.SIZE), chance(3 * Page.SIZE))
+    } else if what < 600 {
+        _ = p.mmapAt(0, length, false, false)
+    } else if what < 640 {
+        _ = p.mmapAt(page, length, true, chance(4) == 0)
+    } else if what < 710 {
+        _ = p.munmap(page, length)
+    } else if what < 730 {
+        _ = p.reserveAt(page, length)
+    } else if what < 760 {
+        _ = p.brk(p.*.breakStart + chance(40 * Page.SIZE))
+    } else if what < 840 {
+        const m = objects.table().at(held[chance(4)])
+        const first = chance(m.*.pages)
+        const many = 1 + chance(m.*.pages - first)
+        const start = p.mapShared(m, first, many, chance(3) == 0)
+        if start >= 0 { touch(p, @bitCast(usize, start) + chance(many) * Page.SIZE, false) }
+    } else if what < 865 {
+        // (An object's page made by a process that does not map it.)
+        // Or another object in its place, none of its pages made yet.
+        const which = chance(4)
+        const m = objects.table().at(held[which])
+        if chance(3) != 0 {
+            _ = m.madeAt(chance(m.*.pages))
+        } else {
+            objects.table().release(held[which])
+            held[which] = objects.table().create(1 + chance(30))
+            while held[which] == objects.MemoryObjects.MAX {
+                give()
+                held[which] = objects.table().create(1)
+            }
+        }
+    } else if what < 880 {
+        const start = p.reserve(length)
+        if start >= 0 {
+            var done: usize = 0
+            while done < length {
+                if !p.mapPage(@bitCast(usize, start) + done, DEVICE_AT + done, Page.PRESENT | Page.USER | Page.WRITABLE | Page.DEVICE) { break }
+                done += Page.SIZE
+            }
+        }
+    } else if what < 930 {
+        // (A file's pages mapped as node_map does, a page the file let
+        // go since, which this mapping alone holds, and a hole's.)
+        const start = p.reserve(length)
+        const first = chance(300)
+        var done: usize = 0
+        while start >= 0 && done < length {
+            var frame = archive.files().page(file, first + done / Page.SIZE)
+            var marked = frame != 0 && memory.allFrames().share(frame)
+            if !marked {
+                frame = memory.allFrames().allocate()
+                if frame == 0 { break }
+                marked = chance(2) == 0 && leftCount < 4096 && files_own[frame / Page.SIZE] == 0
+                if marked {
+                    files_own[frame / Page.SIZE] = LEFT
+                    left[leftCount] = frame / Page.SIZE
+                    leftCount += 1
+                }
+            }
+            if !p.mapPage(@bitCast(usize, start) + done, frame, Page.PRESENT | Page.USER | Page.COPY_ON_WRITE | (if marked { Page.FILE } else { 0 })) {
+                memory.allFrames().free(frame)
+                break
+            }
+            done += Page.SIZE
+        }
+    } else if what < 940 {
+        p.unmapNow(page, length)
+    } else if what < 955 {
+        p.ownPage(at)
+    } else if what < 966 {
+        // A branch, in the place of another.
+        const other = chance(MOST)
+        if other != k {
+            if live[other] != null { end(other) }
+            branch(p, other)
+        }
+    } else if what < 969 {
+        end(k)
+        return
+    } else if what < 980 {
+        crowd()
+        // (A page an object is given that nobody can hold once more: who
+        // read the zero page there loses it.)
+        const m = objects.table().at(held[chance(4)])
+        const j = chance(m.*.pages)
+        if crowds != 0 && m.frameOf(j) == 0 && memory.allFrames().holderCount(crowded * Page.SIZE) == memory.Frames.MAX_HOLDERS { p.spreadObjectPage(m.*.index, m.*.serial & regions.Shared.SERIAL_BITS, j, crowded * Page.SIZE) }
+        // (An object whose list of readers is full: a branch of one of
+        // them does not get the zero page.)
+        var stranger: usize = 1000000
+        while m.noteMapper(stranger) { stranger += 1 }
+        const other = chance(MOST)
+        if other != k && live[other] != null { end(other) }
+        if other != k { branch(p, other) }
+        while stranger > 1000000 {
+            stranger -= 1
+            m.forgetMapper(stranger)
+        }
+    } else {
+        p.reap()
+    }
+    // (The thread waits for the change it was told to, as on its way out;
+    // now and then it is switched away instead.)
+    if chance(3) != 0 { p.completeHold() }
+}
+
+fn free() -> usize { return memory.allFrames().freeBytes() / Page.SIZE }
+
+pub fn main() -> u8 {
+    if layout.Memory.KERNEL_VIRTUAL != VIEW {
+        say("tests/run_std_modules.sh builds this test, with the kernel's view of memory at 0x100000000000\n")
+        return 1
+    }
+    if unsafe { linux.mmap(VIEW, END, 3, 0x2 | 0x20 | 0x4000 | 0x100000, -1, 0) } != @bitCast(isize, VIEW) { return 2 }
+    var k: usize = 0
+    while k < SIZE {
+        plain[k] = @intCast(u8, chance(16))
+        k += 1
+    }
+    const magic = "BRIXFS03"
+    k = 0
+    while k < 8 {
+        image[k] = magic[k]
+        k += 1
+    }
+    Bytes.write64(&image, 8, 1)
+    const offset = Page.up(16 + RECORD)
+    const stored = chunks.pack(&plain, SIZE, unsafe { @ptrFromInt([*]u8, @intFromPtr(&image) + offset) }, ROOM - offset, 6, std.heap.allocator())
+    if stored == 0 { return 3 }
+    image[16] = 112
+    Bytes.write64(&image, 16 + archive.Archive.NAME_CAPACITY, offset)
+    Bytes.write64(&image, 16 + archive.Archive.NAME_CAPACITY + 8, SIZE)
+    Bytes.write64(&image, 16 + archive.Archive.NAME_CAPACITY + 16, stored)
+    Bytes.copy(Bytes.pointer(layout.Memory.virtual(layout.Memory.FREE)), &image, Page.up(offset + stored))
+    const info = Bytes.pointer(layout.Blob.virtual(layout.Blob.BOOT_INFO))
+    Bytes.write64(info, layout.Info.ARCHIVE_PHYS, layout.Memory.FREE)
+    Bytes.write64(info, layout.Info.ARCHIVE_SIZE, offset + stored)
+    Bytes.write64(info, layout.Info.FREE_PHYS, layout.Memory.FREE)
+    Bytes.write64(info, layout.Info.MBI, 0)
+    memory.allFrames().init()
+    vfs.fileSystem().init()
+    smp.processors().*.running = 2
+    smp.processors().*.usable = false
+    smp.armFlush()
+    scheduler.processes().init()
+    objects.table().init()
+    objects.spreadMade = native_objects.spreadMade
+    k = 0
+    while k < MOST {
+        live[k] = null
+        k += 1
+    }
+    // (What stays for good: the store's chunks and its tables, the zero
+    // page, the table of objects.)
+    k = 0
+    while k < 4 {
+        if archive.files().fetch(file, k) != archive.Chunk.READY { return 4 }
+        held[k] = objects.table().create(1 + 7 * k)
+        k += 1
+    }
+    k = 0
+    while k < Page.up(SIZE) / Page.SIZE {
+        files_own[archive.files().page(file, k) / Page.SIZE] = STORE
+        k += 1
+    }
+    if !begin(0) { return 5 }
+    k = 0
+    while k < 4 {
+        const start = live[0].?.mapShared(objects.table().at(held[k]), 0, 1, false)
+        if start < 0 { return 12 }
+        touch(live[0].?, @bitCast(usize, start), false)
+        k += 1
+    }
+    // What the kernel places lies in no mapping the program put where
+    // the next one would come.
+    k = 0
+    while k < 2 {
+        const p = live[0].?
+        const there = p.*.mmapNext
+        if p.mmapAt(there, 3 * Page.SIZE, true, false) != @bitCast(isize, there) { return 14 }
+        const start = if k == 0 { p.mapShared(objects.table().at(held[0]), 0, 1, true) } else { p.reserve(Page.SIZE) }
+        if start < 0 || @bitCast(usize, start) < there + 3 * Page.SIZE { return 15 }
+        k += 1
+    }
+    end(0)
+    k = 0
+    while k < 4 {
+        objects.table().release(held[k])
+        k += 1
+    }
+    const before = free()
+    k = 0
+    while k < 4 {
+        held[k] = objects.table().create(1 + 7 * k)
+        k += 1
+    }
+
+    var thread: threads.RawThread = undefined
+    if unsafe { threads.spawnRawInto(threads.Start.default(second, 7), &thread) } != threads.Spawned.started { return 6 }
+    var steps: usize = 0
+    while steps < STEPS {
+        // (From two thirds on: some 300 frames for all.)
+        if steps == STEPS * 2 / 3 {
+            k = 0
+            while k < MOST {
+                if live[k] != null { end(k) }
+                k += 1
+            }
+            while free() > 300 {
+                const frame = memory.allFrames().allocateUnzeroed()
+                Bytes.write64(Bytes.pointer(layout.Memory.virtual(frame)), 0, taken)
+                taken = frame
+            }
+        }
+        step()
+        if !right() {
+            say("a step left a count that is not what the tables hold\n")
+            @atomicStore(bool, &over, true, release)
+            thread.join()
+            return 7
+        }
+        steps += 1
+    }
+    k = 0
+    while k < MOST {
+        if live[k] != null { end(k) }
+        k += 1
+    }
+    if crowds != 0 { crowd() }
+    @atomicStore(bool, &over, true, release)
+    thread.join()
+    while taken != 0 { give() }
+    k = 0
+    while k < 4 {
+        objects.table().release(held[k])
+        k += 1
+    }
+    // (Of each kind there was something, and some changes waited.)
+    if most.own < 100 * Page.SIZE || most.file < 100 * Page.SIZE || most.object < 8 * Page.SIZE || most.device < 8 * Page.SIZE { return 8 }
+    if smp.flushChangeCount() < 1000 || answered == 0 { return 9 }
+    if process.changesWaiting() != 0 { return 10 }
+    if objects.pagesMade() != 0 || free() != before { return 11 }
+    say("what each process maps is counted as the tables have it, after each of 40,000 random steps\n")
+    return 13
+}

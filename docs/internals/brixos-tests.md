@@ -282,6 +282,13 @@ kernel unpacks only the chunks that are read or run.
   archive with a damaged file. Reads, copies, writes and cuts at the
   damage are `io_error` and change nothing, what lies before it is had,
   and a write makes pages of the file's own.
+- `tests/925_kernel_space_counts_runtime.mlx`: what a process's memory is
+  said to be (its own pages apart from files', objects' and a device's)
+  is counted where a page table's entry is written. After each of 40,000
+  random steps of five processes (mapping, unmapping, branching, copying
+  a shared page, memory running out, a second processor that answers its
+  flushes late) the counts are what a walk over every table finds, and at
+  the end no frame is lost.
 
 A program's ELF headers are the file's word too.
 `tests/659_kernel_elf_segment_bounds_runtime.mlx` holds that a segment or

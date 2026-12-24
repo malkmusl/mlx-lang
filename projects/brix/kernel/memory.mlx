@@ -31,6 +31,14 @@ pub const Page = struct {
     // A device's page (the framebuffer): not a frame, never freed, kept as
     // it is by a copy.
     pub const DEVICE: usize = 0x800
+    // Another, above the address (and above a held entry's slot): the
+    // page is a file's own (the boot archive's unpacked chunks, a page of
+    // the tree), mapped as it is: every program that maps it shares it,
+    // so it is no process's own memory. A copy of it is not marked.
+    pub const FILE: usize = 0x80000000000000
+    // An entry's flags: everything but the frame's address (of an entry
+    // that is present).
+    pub const FLAGS: usize = 0xFFF | FILE
     // The frame's address in an entry.
     pub const ADDRESS: usize = 0x000FFFFFFFFFF000
     // A held entry (SMART-RUNTIME.md 1.7): an entry that was dropped
@@ -500,10 +508,52 @@ pub fn forgetActive(id: usize) -> void {
     if id < layout.Memory.MAX_CPUS { active[id] = 0 }
 }
 
+// What a space maps, by what the page is (Space.holds): bytes each.
+pub const Holds = struct {
+    // Frames of its own, those it shares with a branch until one of the
+    // two writes among them.
+    own: usize
+    // Pages of files (Page.FILE), there once however many map them.
+    file: usize
+    // Memory objects' pages (Page.SHARED).
+    object: usize
+    // A device's (Page.DEVICE: the framebuffer), no memory at all.
+    device: usize
+}
+
 // An address space: its PML4 (physical), the kernel's half (entry 256 of
 // the boot tables) in it. The lower half is the program's.
+//
+// How much it maps is counted where an entry is written, not by a walk
+// over its tables: whoever lists the processes holds the kernel, and a
+// walk over the 262,144 entries of a GiB kept it for a sixth of a
+// millisecond a process. The counts are in the PML4 itself, in entries of
+// the kernel's half that nothing is mapped through (from COUNTS on, by
+// kindOf), as bytes: a multiple of the page's size has no present bit, so
+// the processor passes them over. Only entries that are present count: a
+// held one has left its count when it was held.
 pub const Space = struct {
     root: usize
+
+    const COUNTS: usize = 257
+
+    // What of the counts a present entry is in: 0 the space's own, 1 a
+    // memory object's, 2 a device's, 4 a file's.
+    fn kindOf(value: usize) -> usize { return ((value >> 10) & 3) | ((value >> 53) & 4) }
+
+    // Entry `was` of the space became `now` (either may be none, or held).
+    pub fn changed(self: Self, was: usize, now: usize) -> void {
+        const top = entries(self.root)
+        if was & Page.PRESENT != 0 { top[COUNTS + kindOf(was)] -= Page.SIZE }
+        if now & Page.PRESENT != 0 { top[COUNTS + kindOf(now)] += Page.SIZE }
+    }
+
+    // What the space maps now.
+    pub fn holds(self: Self) -> Holds {
+        if self.root == 0 { return Holds.{ .own = 0, .file = 0, .object = 0, .device = 0 } }
+        const top = entries(self.root)
+        return Holds.{ .own = top[COUNTS], .object = top[COUNTS + 1], .device = top[COUNTS + 2], .file = top[COUNTS + 4] }
+    }
 
     // A new space; its root is 0 when memory is out.
     pub fn create() -> Space {
@@ -563,43 +613,6 @@ pub const Space = struct {
         return slots[index] & Page.ADDRESS
     }
 
-    // How many pages of the user's half are mapped to frames of the
-    // space's own (a device's pages, the framebuffer, not counted): what a
-    // process holds in memory, for process_list. Shared pages count in
-    // every space that maps them.
-    pub fn residentPages(self: Self) -> usize {
-        if self.root == 0 { return 0 }
-        var count: usize = 0
-        const top = entries(self.root)
-        var a: usize = 0
-        while a < 256 {
-            if top[a] & Page.PRESENT != 0 {
-                const pdpt = entries(top[a] & Page.ADDRESS)
-                var b: usize = 0
-                while b < 512 {
-                    if pdpt[b] & Page.PRESENT != 0 && pdpt[b] & 0x80 == 0 {
-                        const pd = entries(pdpt[b] & Page.ADDRESS)
-                        var c: usize = 0
-                        while c < 512 {
-                            if pd[c] & Page.PRESENT != 0 && pd[c] & 0x80 == 0 {
-                                const pt = entries(pd[c] & Page.ADDRESS)
-                                var d: usize = 0
-                                while d < 512 {
-                                    if pt[d] & Page.PRESENT != 0 && pt[d] & Page.DEVICE == 0 { count += 1 }
-                                    d += 1
-                                }
-                            }
-                            c += 1
-                        }
-                    }
-                    b += 1
-                }
-            }
-            a += 1
-        }
-        return count
-    }
-
     // The page table entry of `address`; null without the tables (made
     // first when `create`).
     fn entry(self: Self, address: usize, create: bool) -> ?*usize {
@@ -621,7 +634,13 @@ pub const Space = struct {
         // is not complete: who may meet one looks first, Process.fault
         // at the page and at each page it makes around it, prepare and
         // prepareRead. A test here was every fault's, sixteen times.)
-        slot.?.* = (frame & Page.ADDRESS) | flags | Page.PRESENT
+        const now = (frame & Page.ADDRESS) | flags | Page.PRESENT
+        const was = slot.?.*
+        slot.?.* = now
+        // (changed, written out: a fault maps up to sixteen pages.)
+        const top: [*]usize = unsafe { @ptrFromInt([*]usize, layout.Memory.KERNEL_VIRTUAL + self.root) }
+        if was & Page.PRESENT != 0 { top[COUNTS + (((was >> 10) & 3) | ((was >> 53) & 4))] -= Page.SIZE }
+        top[COUNTS + (((now >> 10) & 3) | ((now >> 53) & 4))] += Page.SIZE
         return true
     }
 
@@ -765,6 +784,7 @@ pub const Space = struct {
     pub fn drop(self: Self, address: usize, hold: bool, change: usize) -> bool {
         const slot = self.entry(address, false)
         if slot == null || slot.?.* & Page.PRESENT == 0 { return false }
+        self.changed(slot.?.*, 0)
         if hold {
             slot.?.* = Page.hold(slot.?.*, change)
             return true
@@ -814,6 +834,7 @@ pub const Space = struct {
             const pt: [*]usize = unsafe { @ptrFromInt([*]usize, view + (e1 & Page.ADDRESS)) }
             const slot = &pt[(address >> 12) & 511]
             if slot.* & Page.PRESENT != 0 {
+                top[COUNTS + (((slot.* >> 10) & 3) | ((slot.* >> 53) & 4))] -= Page.SIZE
                 if hold {
                     slot.* = Page.hold(slot.*, change)
                 } else {
@@ -972,7 +993,7 @@ pub const Space = struct {
             const value = slot.*
             if value & Page.PRESENT != 0 {
                 const frame = value & Page.ADDRESS
-                var flags = value & (Page.SIZE - 1)
+                var flags = value & Page.FLAGS
                 if flags & Page.DEVICE != 0 {
                     // A device's page: the same mapping, no frame to share.
                     if !into.map(base | (l << 12), frame, flags) { return false }
@@ -1003,7 +1024,7 @@ pub const Space = struct {
                     const copy = frames.allocate()
                     if copy == 0 { return false }
                     Bytes.copyWords(layout.Memory.virtual(copy), layout.Memory.virtual(frame), Page.SIZE)
-                    if !into.map(base | (l << 12), copy, flags) {
+                    if !into.map(base | (l << 12), copy, flags & ~Page.FILE) {
                         frames.free(copy)
                         return false
                     }
@@ -1044,21 +1065,25 @@ pub const Space = struct {
     pub fn breakPage(self: Self, address: usize, hold: bool, old: *usize, fresh: *usize) -> usize {
         const slot = self.entry(address, false)
         if slot == null { return BREAK_NONE }
-        return breakAt(slot.?, address, hold, old, fresh)
+        return self.breakAt(slot.?, address, hold, old, fresh)
     }
 
     // The same for the page whose entry is `slot` (slotOf's: a fault has
     // walked the tables once already).
-    pub fn breakAt(slot: *usize, address: usize, hold: bool, old: *usize, fresh: *usize) -> usize {
+    pub fn breakAt(self: Self, slot: *usize, address: usize, hold: bool, old: *usize, fresh: *usize) -> usize {
         const value = slot.*
         if value & Page.PRESENT == 0 || value & Page.COPY_ON_WRITE == 0 { return BREAK_NONE }
         const frame = value & Page.ADDRESS
         const flags = (value & (Page.SIZE - 1) & ~Page.COPY_ON_WRITE) | Page.WRITABLE
         if frames.holderCount(frame) == 1 {
+            // (A file's page is one of the space's own from here on, as
+            // the copy below is.)
+            if value & Page.FILE != 0 { self.changed(value, flags) }
             slot.* = frame | flags
         } else {
             const copy = frames.allocate()
             if copy == 0 { return BREAK_NONE }
+            if value & Page.FILE != 0 { self.changed(value, flags) }
             Bytes.copyWords(layout.Memory.virtual(copy), layout.Memory.virtual(frame), Page.SIZE)
             if hold {
                 slot.* = copy | (value & (Page.SIZE - 1))
