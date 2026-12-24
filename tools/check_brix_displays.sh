@@ -52,9 +52,14 @@ to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status";
 . "$(dirname "$0")/brix_classic_look.sh"
 cd "$(dirname "$0")/.."
 compiler=${1:-${MLX_COMPILER:-mlx-out/bin/compiler/mlx4}}
+# (DejaVu: Debian and Ubuntu; Arch. The same bytes wherever it is.)
 fonts=/usr/share/fonts/truetype/dejavu
+[[ -f $fonts/DejaVuSans.ttf ]] || fonts=/usr/share/fonts/TTF
+# (A file with the firmware's code and its variables in one, which -bios
+# takes, before the ones that may hold the code alone, which it does not:
+# Arch has the first under edk2/x64.)
 firmware=""
-for candidate in /usr/share/ovmf/OVMF.fd /usr/share/qemu/OVMF.fd /usr/share/OVMF/OVMF.fd /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_CODE.fd /usr/share/edk2/ovmf/OVMF_CODE.fd /usr/share/edk2/x64/OVMF_CODE.4m.fd; do
+for candidate in /usr/share/edk2/x64/OVMF.4m.fd /usr/share/ovmf/OVMF.fd /usr/share/qemu/OVMF.fd /usr/share/OVMF/OVMF.fd /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_CODE.fd /usr/share/edk2/ovmf/OVMF_CODE.fd /usr/share/edk2/x64/OVMF_CODE.4m.fd; do
     [[ -f $candidate ]] && firmware=$candidate && break
 done
 if ! command -v qemu-system-x86_64 > /dev/null || [[ -z $firmware ]]; then
