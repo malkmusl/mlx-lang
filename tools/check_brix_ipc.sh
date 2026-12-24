@@ -31,7 +31,9 @@
 #      channel: the client ends too, saying so; resonance ended by its
 #      process id while nothing plays: its name is free, the next
 #      `mlx-audio status` starts it again (StartServiceByName) and is
-#      answered. No program hangs: every wait here has a deadline;
+#      answered; and synapse took the end of the one that ended, so that
+#      its place in the kernel's table is free. No program hangs: every
+#      wait here has a deadline;
 #   6. `synapse --services DIR --start org.mlx.Audio --run PROGRAM`, as a
 #      person's session starts it, beside the first bus (which listens at
 #      $XDG_RUNTIME_DIR/bus: this one takes $XDG_RUNTIME_DIR/mlx-ipc-PID):
@@ -86,10 +88,11 @@ services=/system/share/mlx/dbus-1/services
 "$compiler" --quiet $brix projects/desktop/ipc/tool.mlx -o "$work/mlx-ipc"
 "$compiler" --quiet $brix projects/desktop/audio/main.mlx -o "$work/resonance"
 "$compiler" --quiet $brix projects/desktop/audio/tool.mlx -o "$work/mlx-audio"
+"$compiler" --quiet $brix tests/support/uncollected.mlx -o "$work/uncollected"
 sed 's|@BINDIR@|/system/programs|g' projects/desktop/audio/org.mlx.Audio.service.in > "$work/org.mlx.Audio.service"
 grep -qx 'Exec=/system/programs/resonance' "$work/org.mlx.Audio.service" || fail "1: MLX Audio's service file does not start /system/programs/resonance" "$work/org.mlx.Audio.service"
 "$work/brix-image" "$work/kernel" "$work/brix.img" "flux=$work/flux" "cat=$work/cat" \
-    "synapse=$work/synapse" "mlx-ipc=$work/mlx-ipc" "resonance=$work/resonance" "mlx-audio=$work/mlx-audio" \
+    "synapse=$work/synapse" "mlx-ipc=$work/mlx-ipc" "resonance=$work/resonance" "mlx-audio=$work/mlx-audio" "uncollected=$work/uncollected" \
     "share/mlx/dbus-1/services/org.mlx.Audio.service=$work/org.mlx.Audio.service"
 echo "ok   1: the kernel, flux, synapse, mlx-ipc, resonance, mlx-audio and a boot image with MLX Audio's service file build"
 
@@ -278,7 +281,9 @@ started=$(grep -cx 'ipc: starting org.mlx.Audio: /system/programs/resonance' "$w
 run "mlx-ipc apps"
 again=$(awk '$2 == "resonance" { print $NF }' "$work/out" | to_end head -n 1)
 [[ -n $again && $again != "$resonance" ]] || fail "5: resonance after the second start: process ${again:-none} (the one ended was $resonance): $(cat "$work/out")"
-echo "ok   5: a service ended under a client calling it over a direct channel: the client ended, saying so; resonance ($resonance) ended while nothing played: mlx-audio status started it again ($again) and was answered"
+# (Taken in the turn that sees its connection go, or the next.)
+until_gone "uncollected" ', child of synapse$' 5 || fail "5: resonance ($resonance) ended and synapse, which started it, has not taken its end: $(cat "$work/out")"
+echo "ok   5: a service ended under a client calling it over a direct channel: the client ended, saying so; resonance ($resonance) ended while nothing played: mlx-audio status started it again ($again) and was answered; synapse took its end"
 
 # 6. A bus of a program's own, as a person's session has it: no address
 # given ($XDG_RUNTIME_DIR/bus is the first bus's), MLX Audio started with
