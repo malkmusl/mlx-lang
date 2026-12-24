@@ -472,7 +472,14 @@ server() {
     for _ in $(seq 1 50); do grep -q "^audio: org.mlx.Audio at " "$work/audiod.log" && break; sleep 0.1; done
     grep -q "^audio: org.mlx.Audio at " "$work/audiod.log" || fail "brix output: resonance $* did not start"
 }
-server_end() { kill "$(cat "$work/audiod.pid")"; sleep 0.3; }
+# (Ended when its process is: the next one then finds the bus's name and
+# the output free.)
+server_end() {
+    local pid
+    pid=$(cat "$work/audiod.pid")
+    kill "$pid"
+    wait "$pid" 2> /dev/null || true
+}
 # heard NAME FILE HZ MS [--no-holes]: tools/check_tone.py on what an output played.
 heard() {
     local name=$1
@@ -496,30 +503,23 @@ line=$'\n'
 # whole NAME RATE FILE MS WORDS: FILE played by a fresh server to an output
 # of RATE Hz is heard whole and without a hole (MS of 440 Hz), and status,
 # which names the output, its rate and its device, says underruns = 0 once
-# it has ended. That is what a server does that was never late. One this
-# machine kept from running is no answer about the code (the output itself
-# counted how often it ran dry, silence included: its last line), so such
-# a run is made again, five times at the most.
+# it has ended. A failure says how often the output itself ran dry, silence
+# included (its last line): not 0 is a server that was late.
 whole() {
-    local name=$1 rate=$2 file=$3 ms=$4 words=$5 before after text lacked=
-    for _ in 1 2 3 4 5; do
-        node 0 "$name" --rate "$rate"
-        server --output brix:0
-        before=$(timeout 10 "$play" status 2>&1 || true)
-        "$play" play "$file" || fail "brix output: $words: playing"
-        after=$(timeout 10 "$play" status 2>&1 || true)
-        server_end
-        node_end "$node_pid"
-        lacked=$(sed -n 's/^fake_brix_sound: underruns: //p' "$work/$name.log")
-        [[ "$lacked" == 0 ]] && break
-        echo "     ($words: the server was kept from running, the output ran dry $lacked times: again)"
-    done
-    [[ "$lacked" == 0 ]] || fail "brix output: $words: the output ran dry in each of 5 runs ($lacked times in the last)"
+    local name=$1 rate=$2 file=$3 ms=$4 words=$5 before after text lacked
+    node 0 "$name" --rate "$rate"
+    server --output brix:0
+    before=$(timeout 10 "$play" status 2>&1 || true)
+    timeout 10 "$play" play "$file" || fail "brix output: $words: playing"
+    after=$(timeout 10 "$play" status 2>&1 || true)
+    server_end
+    node_end "$node_pid"
+    lacked=$(sed -n 's/^fake_brix_sound: underruns: //p' "$work/$name.log")
     for text in "output = brix:0$line" "output-problem = $line" "rate = $rate$line" "device = p${tab}brix:0${tab}Fake: speakers$line"; do
         [[ "$before"$'\n' == *"$text"* ]] || fail "brix output: $words: status lacks \"$text\": $before"
     done
-    [[ "$after"$'\n' == *"underruns = 0$line"* ]] || fail "brix output: $words: the output never ran dry, and status says: $after"
-    python3 tools/check_tone.py --no-holes "$work/$name.wav" 440 "$ms" > "$work/tone.txt" 2>&1 || fail "brix output: $words: $(cat "$work/tone.txt")"
+    [[ "$after"$'\n' == *"underruns = 0$line"* ]] || fail "brix output: $words: status after it (the output itself ran dry $lacked times): $after"
+    python3 tools/check_tone.py --no-holes "$work/$name.wav" 440 "$ms" > "$work/tone.txt" 2>&1 || fail "brix output: $words (the output itself ran dry $lacked times): $(cat "$work/tone.txt")"
     echo "ok   brix output: $words: heard whole and without a hole; status names the output, its rate, its device and underruns = 0"
 }
 whole brix48 48000 "$work/tone.wav" 2000 "2 s of 440 Hz"
@@ -532,7 +532,7 @@ whole brixfloat 48000 "$work/float44.wav" 1500 "a float stream at 44100 Hz stere
 # record counts for one such gap is the kernel's rule, not pinned here.)
 node 0 brixlate
 server --output brix:0
-"$play" tone 440 1 &
+timeout 10 "$play" tone 440 1 &
 first=$!
 sleep 0.4
 kill -STOP "$(cat "$work/audiod.pid")"
@@ -553,12 +553,13 @@ node_end "$node_pid"
 counted=$(sed -n 's/^fake_brix_sound: underruns: //p' "$work/brixlate.log")
 [[ -n "$counted" && $counted -gt $late ]] || fail "brix output: the output itself counted $counted underruns in both, the server said $late for the first"
 
-# The device goes while it plays: no stream hangs, the server plays to
+# The device goes while it plays: no stream hangs (what plays here has a
+# time limit, as everywhere in this part), the server plays to
 # nobody and says so, and takes the output again when it is back.
 node 0 brixgone --vanish-after 500
 server --output brix:0
 start=$(date +%s%N)
-"$play" play "$work/tone.wav" || fail "brix output: a file whose output went while it played"
+timeout 10 "$play" play "$work/tone.wav" || fail "brix output: a file whose output went while it played"
 elapsed=$(( ($(date +%s%N) - start) / 1000000 ))
 [[ $elapsed -lt 4000 ]] || fail "brix output: a 2 s file whose output went took $elapsed ms"
 status_has "brix output: the device went while it played: the file plays to its end ($elapsed ms), status says the output is missing" "output = brix:0$line" "output-problem = missing$line"
@@ -566,7 +567,7 @@ status_has "brix output: the device went while it played: the file plays to its 
 wait "$node_pid" 2> /dev/null || true
 heard "brix output: it played until it went (500 ms)" "$work/brixgone.wav" 440 500
 node 0 brixback
-"$play" tone 440 4 || fail "brix output: playing after the output came back"
+timeout 10 "$play" tone 440 4 || fail "brix output: playing after the output came back"
 after=$(sed -n 's/^fake_brix_sound: first sound after \([0-9]*\) ms$/\1/p' "$work/brixback.log")
 [[ -n "$after" && $after -le 3000 ]] || fail "brix output: the output that came back was not played to within 3 s: $(cat "$work/brixback.log")"
 status_has "brix output: back again, the output is heard after $after ms" "output-problem = $line" "device = p${tab}brix:0${tab}Fake: speakers$line"
@@ -581,7 +582,7 @@ status_has "brix output: held by another program: playing to nobody, and why" "o
 node_end "$node_pid"
 node 0 brixfree
 for _ in $(seq 1 30); do [[ "$("$play" status)" == *"output-problem = $line"* ]] && break; sleep 0.1; done
-"$play" play "$work/tone.wav" || fail "brix output: playing once the output is free"
+timeout 10 "$play" play "$work/tone.wav" || fail "brix output: playing once the output is free"
 status_has "brix output: taken once it is free" "output-problem = $line" "device = p${tab}brix:0${tab}Fake: speakers$line"
 server_end
 node_end "$node_pid"
@@ -595,11 +596,11 @@ node 1 brixhdmi --kind hdmi --name "HDMI: Fake monitor"
 hdmi_pid=$node_pid
 server
 status_has "brix output: auto lists both outputs by their names" "output = auto$line" "output-problem = $line" "device = p${tab}brix:0${tab}USB: Fake card$line" "device = p${tab}brix:1${tab}HDMI: Fake monitor$line"
-"$play" play "$work/tone.wav" || fail "brix output: playing to auto's output"
+timeout 10 "$play" play "$work/tone.wav" || fail "brix output: playing to auto's output"
 "$play" output brix:0 || fail "brix output: choosing an output"
 status_has "brix output: the output chosen" "output = brix:0$line" "output-problem = $line"
 grep -qx "output = brix:0" "$XDG_CONFIG_HOME/mlx/audio.conf" || fail "brix output: audio.conf: $(cat "$XDG_CONFIG_HOME/mlx/audio.conf")"
-"$play" play "$work/float44.wav" || fail "brix output: playing to the chosen output"
+timeout 10 "$play" play "$work/float44.wav" || fail "brix output: playing to the chosen output"
 server_end
 server
 status_has "brix output: the next server takes what audio.conf kept" "output = brix:0$line" "output-problem = $line"
