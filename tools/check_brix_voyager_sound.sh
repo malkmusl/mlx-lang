@@ -11,11 +11,13 @@
 # for the sound server, what the media engine's trace says of the sound,
 # and whether the tone is in what the sound card got.
 #
-# The image must be the tree's: where a source of it is newer than it (the
-# kernel, the desktop's programs, std, the C library, Voyager and its port:
-# image_sources), the build is asked whether anything is to be built for it
-# (a dry run, nothing is built), and if so the check fails, naming a source
-# and `./mlx build brix`. The closing line has the image's date.
+# The image must be the tree's: where a source of it is newer than it
+# (brixOS whole, with what its kernel shares with the image's tool and its
+# Vulkan driver; init, the desktop's programs, the shell, std, the C
+# library, Voyager and its port, and build.mlx: image_sources), the build
+# is asked whether anything is to be built for it (a dry run, nothing is
+# built), and if so the check fails, naming a source and `./mlx build
+# brix`. The closing line has the image's date.
 #
 # Nothing of the image is built here: a copy of it (under mlx-out/, 325
 # MB; removed at the end) gets two files of its own with brix-image --add:
@@ -130,10 +132,12 @@ done
 [[ -x mlx-out/bin/brix-image ]] || { echo "FAIL no mlx-out/bin/brix-image (./mlx build brix-image)" >&2; exit 1; }
 LC_ALL=C grep -qaF 'share/apps/Voyager.app/voyager' "$image" || { echo "FAIL $image has no Voyager.app (./mlx build brix)" >&2; exit 1; }
 # What the image is made from, as directories and files, and the first file
-# there that is newer than it.
-image_sources=(projects/brix/kernel projects/brix/image projects/brix/settings projects/brix/priv projects/desktop projects/shell projects/voyager projects/webkit compiler/libc std)
+# there that is newer than it. (Whole projects, not the parts a program is
+# known to import: one file too many costs the question to the build, one
+# too few a PASS on an old image.)
+image_sources=(projects/brix projects/init projects/desktop projects/shell projects/voyager projects/webkit compiler/libc std build.mlx)
 newer_source() {
-    find "${image_sources[@]}" \( -path projects/webkit/upstream -o -name tests \) -prune -o -type f ! -name '*.md' -newer "$image" -print -quit
+    find "${image_sources[@]}" \( -path projects/webkit/upstream -o -path projects/brix/screenshots -o -name tests \) -prune -o -type f ! -name '*.md' -newer "$image" -print -quit
 }
 image_date=$(date -r "$image" '+%Y-%m-%d %H:%M')
 newer=$(newer_source)
