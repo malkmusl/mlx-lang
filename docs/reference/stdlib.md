@@ -722,6 +722,7 @@ const flate = @import("std.flate")
 const room = flate.compressBound(length, flate.Format.zlib)
 const made = flate.compress(data, length, output, room, 6, flate.Format.zlib, allocator)
 const size = flate.decompress(input, count, buffer, capacity, flate.Format.gzip)
+// (decompressBetween is the same with a function called about every 16 KiB.)
 
 // All at once, into an allocator's memory, growing as needed:
 var result: flate.Buffer = undefined
