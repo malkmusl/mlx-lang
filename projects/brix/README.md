@@ -669,6 +669,16 @@ A physical page counts who holds it (`Frames.share`, `Frames.free`):
 - The archive's programs are pages of the boot image until written; a
   packed file's pages are its unpacked chunks' (archive.mlx `Store`),
   shared the same way by every program that runs, maps or copies it.
+- A mapping of a file (node_map, node_map_at; `Process.mapFile`) makes a
+  region and no page: each page is the file's as it is when it is first
+  touched, copy-on-write, and with it the others of its run of 64 that
+  the file has (`Process.filePage`; `imagePage` for a packed one). The
+  region (kind `FILE`) holds the file's node, so a file that is removed
+  lives as long as a part of a mapping does; a page the file has none
+  for, past its end or cut off since, is a zeroed one of the process's
+  own. mlxlibc's mmap of a file is one of the two, at a fixed address
+  too: a shared object's segments cost what the program touches of them,
+  their text once for all programs.
 
 ## Packed files
 
@@ -685,12 +695,14 @@ about half a percent of size against one stream (64 MiB of mixed data:
 The kernel (archive.mlx `Store`) keeps, per packed file, the pages of
 the chunks that were needed so far, under a directory frame of leaf
 frames of frame numbers. A chunk is unpacked where it is first read
-(`Vfs.read`), mapped (node_map), copied (`Vfs.copyRange`) or run (a
-page fault in a program's image), by the thread that needs it:
+(`Vfs.read`), copied (`Vfs.copyRange`) or touched (a page fault in a
+program's image or in a mapping of the file), by the thread that needs
+it:
 
 - **Without the kernel.** The call or fault that finds a chunk missing
-  (`Vfs.wants`, asked by `Descriptors.read`, node_map and the copies;
-  `Process.imagePage`) claims it (`Store.claim`: its pages and one of
+  (`Vfs.wants`, asked by `Descriptors.read` and the copies;
+  `Process.unpacksFirst`, by a write or a send of what lies in such a
+  mapping; `Process.imagePage`) claims it (`Store.claim`: its pages and one of
   four unpacking buffers) and ends as a call to make again
   (`wait.AGAIN`), or as a fault whose access is made again. On the way
   out to the program (trap.mlx `unpackClaimed`) the processor lets the
@@ -726,8 +738,8 @@ page fault in a program's image), by the thread that needs it:
   those files stay the archive's: somebody else reads them.)
 - **A program** started from a packed file costs what it touches: its
   whole pages are regions of kind `IMAGE` (regions.mlx; the file and
-  the page in the region's word), filled from the store at the first
-  touch, the text shared read-only with the store's frames, a writable
+  the page in the region's word), as a mapping of the file is, filled
+  from the store at the first touch, the text shared read-only with the store's frames, a writable
   segment's pages copy-on-write; only a segment's partial first and
   last pages and its bss are made at the start. fork shares them like
   any page, and a second start of the program finds its chunks there.
@@ -741,9 +753,10 @@ page fault in a program's image), by the thread that needs it:
   its checksum) is marked and said once in the log (`archive: NAME:
   chunk K is damaged (its packed bytes do not unpack): a read of it
   fails`): a read gives the bytes before it and then `io_error` (EIO),
-  a mapping of the file fails, a copy that begins at it, a clone and a
-  write are the same error (a file cut before the chunk is whole
-  again), a program that touches it ends by the fault (SIGSEGV), and
+  a mapping of the file fails from then on, a copy that begins at it, a
+  clone and a write are the same error (a file cut before the chunk is
+  whole again), a program that touches it, in its own image or in a
+  mapping made before, ends by the fault (SIGSEGV), and
   everything else goes on. No memory for a chunk is the same error for
   a read, `no_space` for a write, and tried again by the next.
 - A packed file that is written to becomes a file of its own that

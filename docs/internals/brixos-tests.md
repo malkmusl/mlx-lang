@@ -287,8 +287,12 @@ kernel unpacks only the chunks that are read or run.
   is counted where a page table's entry is written. After each of 40,000
   random steps of five processes (mapping, unmapping, branching, copying
   a shared page, memory running out, a second processor that answers its
-  flushes late) the counts are what a walk over every table finds, and at
-  the end no frame is lost.
+  flushes late) the counts are what a walk over every table finds, each
+  file mapping holds its file once, and at the end no frame is lost.
+  Before that, what a file mapping is (node_map, node_map_at): no page
+  and no chunk at the call, each page the file's at the first touch,
+  zeros where the file was cut, a file without a name living on in its
+  mapping, one put at an address over what is there.
 - `tests/926_kernel_chunk_waits_runtime.mlx`: a fault on a chunk that
   another processor unpacks, through the kernel's own trap path and
   scheduler with the processor's operations played by the test. The

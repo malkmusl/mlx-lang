@@ -525,6 +525,9 @@ first page (the file, after a write to the view)
 First page (the view)
 ELF (a program of the archive, mapped)
 a directory mapped (wrong kind) 2
+mapped over memory that is to stay (exists) 7
+mapped over it 1
+ELFB (the program, and the memory after it)
 END
 output | sed -n '/^@@ kinds$/,/^@@ kinds end 0$/p' | sed '1d;$d' | grep -v '^$' > "$work/kinds.brix"
 diff "$work/kinds.expected" "$work/kinds.brix" > "$work/kinds.diff" || fail "the other objects behave otherwise (< expected, > brixOS): $(cat "$work/kinds.diff")"

@@ -125,10 +125,10 @@ pub fn changesWaiting() -> usize { return waiting }
 pub fn placedAgainCount() -> usize { return placedAgain }
 
 // The object word of what is left of `region` from `start` on (a memory
-// object's mapping cut at its start moves its page on; any other region's
-// is 0).
+// object's or a file's mapping cut at its start moves its page on; any
+// other region's is 0).
 fn objectFrom(region: Region, start: usize) -> usize {
-    if region.kind == RegionKind.IMAGE { return Image.from(region.object, (start - region.start) / Page.SIZE) }
+    if region.kind == RegionKind.IMAGE || region.kind == RegionKind.FILE { return Image.from(region.object, (start - region.start) / Page.SIZE) }
     if region.kind != RegionKind.SHARED { return region.object }
     return regions_module.Shared.from(region.object, (start - region.start) / Page.SIZE)
 }
@@ -263,6 +263,8 @@ pub const Process = struct {
     // How many of them are a memory object's (SHARED): a fork and the
     // end walk the regions for their objects only when there are any.
     sharedRegions: usize
+    // How many are a file's that hold its node (FILE), for the same.
+    fileRegions: usize
     // Whether it has had a second thread (the first thread_create sets
     // it; a new program, load, starts without). From then on the
     // addresses of a mapping the kernel placed are handed out again once
@@ -327,6 +329,7 @@ pub const Process = struct {
         self.*.mmapNext = MMAP_BASE
         self.*.regions.init()
         self.*.sharedRegions = 0
+        self.*.fileRegions = 0
         self.*.reuses = false
         self.*.placed.init()
         self.*.freed.init()
@@ -393,6 +396,8 @@ pub const Process = struct {
         self.*.space = space
         self.*.sharedRegions = parent.*.sharedRegions
         self.adoptObjects(parent)
+        self.*.fileRegions = parent.*.fileRegions
+        self.adoptFiles()
         self.*.group = parent.*.group
         self.*.umask = parent.*.umask
         self.*.user = parent.*.user
@@ -564,6 +569,7 @@ pub const Process = struct {
     // regions' frames too.
     pub fn releaseMemory(self: *Self) -> void {
         self.letGoObjects()
+        self.letGoFiles()
         self.*.regions.release()
         self.forgetPlaces()
         self.dropChanges()
@@ -929,7 +935,38 @@ pub const Process = struct {
             memoryObjects.table().mapped(object)
             self.*.sharedRegions += 1
         }
+        // (A file's mapping holds its node: the file lives, and stays
+        // read from its disk, as long as a part of the mapping does.)
+        if kind == RegionKind.FILE {
+            vfs.fileSystem().retain(Image.fileOf(object))
+            self.*.fileRegions += 1
+        }
         return true
+    }
+
+    // The file mappings copied from the parent (a fork): each holds its
+    // node once more.
+    fn adoptFiles(self: *Self) -> void {
+        if self.*.fileRegions == 0 { return }
+        var position = self.*.regions.firstFrom(0)
+        while position != regions_module.NONE {
+            const region = self.*.regions.at(position)
+            if region.*.kind == RegionKind.FILE { vfs.fileSystem().retain(Image.fileOf(region.*.object)) }
+            position = self.*.regions.next(position)
+        }
+    }
+
+    // Every file mapping of the process let go of its node (its regions
+    // about to go: letGoObjects).
+    fn letGoFiles(self: *Self) -> void {
+        if self.*.fileRegions == 0 { return }
+        self.*.fileRegions = 0
+        var position = self.*.regions.firstFrom(0)
+        while position != regions_module.NONE {
+            const region = self.*.regions.at(position)
+            if region.*.kind == RegionKind.FILE { vfs.fileSystem().release(Image.fileOf(region.*.object)) }
+            position = self.*.regions.next(position)
+        }
     }
 
     // The memory object mappings copied from `parent` (a fork): each holds
@@ -1045,6 +1082,10 @@ pub const Process = struct {
                     memoryObjects.table().unmappedBy(region.object, if self.mapsObject(region.object) { @intCast(usize, 0) } else { self.*.pid })
                     self.*.sharedRegions -= 1
                 }
+                if region.kind == RegionKind.FILE {
+                    self.*.fileRegions -= 1
+                    vfs.fileSystem().release(Image.fileOf(region.object))
+                }
                 position = self.*.regions.firstFrom(region.end)
             } else if start <= region.start {
                 self.*.regions.at(position).*.object = objectFrom(region, end)
@@ -1116,6 +1157,7 @@ pub const Process = struct {
             // the kernel let go, for the program's own access, which is
             // made again then; at once for the kernel's).
             if found.?.*.kind == RegionKind.IMAGE { return self.imagePage(found.?.*, address, write, user) }
+            if found.?.*.kind == RegionKind.FILE { return self.filePage(found.?.*, address, write) }
             end = found.?.*.end
         }
         if !self.*.space.back(address) { return false }
@@ -1177,6 +1219,43 @@ pub const Process = struct {
             page += Page.SIZE
         }
         return true
+    }
+
+    // Before a call that reads [address, address + length) and has done
+    // nothing yet: whether some of it is of a packed file of the boot
+    // archive (the program's own, or a mapping of one) whose chunk is not
+    // unpacked. Then this processor unpacks the first that is not on its
+    // way out, the kernel let go, or another is at it, and the call is
+    // made again (wait.AGAIN), as Vfs.wants has it for a read of the file:
+    // prepare unpacks what is missing at once, the kernel held. (What
+    // cannot be unpacked prepare finds.)
+    pub fn unpacksFirst(self: *Self, address: usize, length: usize) -> bool {
+        if length == 0 || address >= USER_LIMIT || length > USER_LIMIT - address { return false }
+        const end = address + length
+        var position = self.*.regions.firstFrom(address)
+        while position != regions_module.NONE {
+            const region = self.*.regions.at(position).*
+            if region.start >= end { return false }
+            position = self.*.regions.next(position)
+            if region.kind != RegionKind.IMAGE { continue }
+            const file = Image.fileOf(region.object)
+            const from = if region.start > address { region.start } else { Page.down(address) }
+            const to = if region.end < end { region.end } else { end }
+            const store = archive.files()
+            const pages = store.pagesOf(file)
+            const last = Image.pageOf(region.object) + (to - 1 - region.start) / Page.SIZE
+            var k = Image.pageOf(region.object) + (from - region.start) / Page.SIZE
+            while k <= last && k < pages {
+                if store.page(file, k) == 0 {
+                    const got = store.claim(file, k / archive.PAGES, cpu.Cpu.id())
+                    vfs.archiveSaid()
+                    if got == archive.Chunk.CLAIMED || got == archive.Chunk.BUSY { return true }
+                    if got != archive.Chunk.READY { return false }
+                }
+                k += archive.PAGES - k % archive.PAGES
+            }
+        }
+        return false
     }
 
     // Whether `count` records of `size` bytes from `address` lie below the
@@ -1545,68 +1624,97 @@ pub const Process = struct {
         // come round past zero.)
         if length > USER_LIMIT { return Status.no_memory }
         const size = Page.up(length)
-        var start: usize = 0
-        if fixed {
-            if address & (Page.SIZE - 1) != 0 || address >= USER_LIMIT || size > USER_LIMIT - address { return Status.invalid }
-            start = address
-            // Pages with a change that is not complete get no new
-            // translation: the caller waits for it first, and makes the
-            // call again.
-            if self.*.changeCount != 0 {
-                self.reap()
-                const over = self.changeOver(start, start + size)
-                if over != Change.MOST {
-                    self.holdCaller(over)
-                    return wait.AGAIN
-                }
+        if fixed { return self.mapFixed(address, size, keep, RegionKind.ANONYMOUS, 0) }
+        // (A process that has had a second thread: among the addresses
+        // given back first.)
+        if self.*.reuses { return self.place(size, RegionKind.ANONYMOUS, 0) }
+        var start = self.*.mmapNext
+        while true {
+            if start >= MMAP_END || size > MMAP_END - start { return Status.no_memory }
+            const end = start + size
+            if self.*.regions.insertDisjoint(Region.{ .start = start, .end = end, .kind = RegionKind.ANONYMOUS, .object = 0 }) {
+                self.*.mmapNext = end + Page.SIZE
+                return @bitCast(isize, start)
             }
             const position = self.*.regions.firstFrom(start)
-            if position != regions_module.NONE && self.*.regions.at(position).*.start < start + size {
-                if keep { return Status.exists }
-                // What is mapped there is dropped and the addresses stay
-                // usable: where other processors run the process, the
-                // caller goes on only when each dropped its translations.
-                if !self.beginChange() { return wait.AGAIN }
-                // Inside one anonymous mapping: its pages there given back
-                // (fresh ones made when touched), the mapping one region
-                // still.
-                const r = self.*.regions.at(position)
-                if r.*.kind == RegionKind.ANONYMOUS && r.*.start <= start && r.*.end >= start + size {
-                    self.giveBack(start, start + size)
-                    self.endChange(start, start + size, true)
-                    return @bitCast(isize, start)
-                }
-                const removed = self.removeRange(start, start + size)
-                self.endChange(start, start + size, true)
-                if !removed { return Status.no_memory }
-            }
-        } else {
-            // (A process that has had a second thread: among the
-            // addresses given back first.)
-            if self.*.reuses { return self.place(size, RegionKind.ANONYMOUS, 0) }
-            start = self.*.mmapNext
-            while true {
-                if start >= MMAP_END || size > MMAP_END - start { return Status.no_memory }
-                const end = start + size
-                if self.*.regions.insertDisjoint(Region.{ .start = start, .end = end, .kind = RegionKind.ANONYMOUS, .object = 0 }) {
-                    self.*.mmapNext = end + Page.SIZE
-                    return @bitCast(isize, start)
-                }
-                const position = self.*.regions.firstFrom(start)
-                if position == regions_module.NONE { return Status.no_memory }
-                const region = self.*.regions.at(position)
-                if region.*.start >= end { return Status.no_memory }
-                if region.*.end > MMAP_END - Page.SIZE { return Status.no_memory }
-                start = region.*.end + Page.SIZE
+            if position == regions_module.NONE { return Status.no_memory }
+            const region = self.*.regions.at(position)
+            if region.*.start >= end { return Status.no_memory }
+            if region.*.end > MMAP_END - Page.SIZE { return Status.no_memory }
+            start = region.*.end + Page.SIZE
+        }
+    }
+
+    // [address, address + size), whole pages, made a region of `kind` at
+    // that place exactly (mmapAt's fixed place, a file's mapping there):
+    // what was mapped there goes, or with `keep` stays and the answer is
+    // Status.exists.
+    fn mapFixed(self: *Self, address: usize, size: usize, keep: bool, kind: usize, object: usize) -> isize {
+        if address & (Page.SIZE - 1) != 0 || address >= USER_LIMIT || size > USER_LIMIT - address { return Status.invalid }
+        const end = address + size
+        // Pages with a change that is not complete get no new
+        // translation: the caller waits for it first, and makes the call
+        // again.
+        if self.*.changeCount != 0 {
+            self.reap()
+            const over = self.changeOver(address, end)
+            if over != Change.MOST {
+                self.holdCaller(over)
+                return wait.AGAIN
             }
         }
-        if !self.addRegion(start, start + size, RegionKind.ANONYMOUS, 0) {
+        const position = self.*.regions.firstFrom(address)
+        if position != regions_module.NONE && self.*.regions.at(position).*.start < end {
+            if keep { return Status.exists }
+            // What is mapped there is dropped and the addresses stay
+            // usable: where other processors run the process, the caller
+            // goes on only when each dropped its translations.
+            if !self.beginChange() { return wait.AGAIN }
+            // Anonymous memory inside one anonymous mapping: its pages
+            // there given back (fresh ones made when touched), the
+            // mapping one region still.
+            const r = self.*.regions.at(position)
+            if kind == RegionKind.ANONYMOUS && r.*.kind == RegionKind.ANONYMOUS && r.*.start <= address && r.*.end >= end {
+                self.giveBack(address, end)
+                self.endChange(address, end, true)
+                return @bitCast(isize, address)
+            }
+            const removed = self.removeRange(address, end)
+            self.endChange(address, end, true)
+            if !removed { return Status.no_memory }
+        }
+        if !self.addRegion(address, end, kind, object) {
             // (What was mapped there is gone and nothing took its
             // place.)
-            if self.*.reuses { self.giveBackPlaced(start, start + size) }
+            if self.*.reuses { self.giveBackPlaced(address, end) }
             return Status.no_memory
         }
-        return @bitCast(isize, start)
+        return @bitCast(isize, address)
+    }
+
+    // Where a file's mapping goes (mapFile; the numbers are node_map_at's
+    // flags).
+    pub const ANYWHERE: usize = 0
+    pub const FIXED: usize = 1
+    pub const KEEP: usize = 2
+
+    // `pages` pages of the regular file of node `index` from its page
+    // `first` on, as the process's own: a region where the kernel puts it
+    // (`how` ANYWHERE), or at `address` exactly (FIXED; with KEEP only
+    // where nothing is mapped). No page is made here: each is the file's
+    // when it is touched, shared until a write copies it (imagePage,
+    // filePage). The start, a Status, or wait.AGAIN as mmapAt.
+    pub fn mapFile(self: *Self, index: usize, first: usize, pages: usize, address: usize, how: usize) -> isize {
+        // (A page number past what a region's word holds is past the end
+        // of any file: Vfs.MAX_SIZE.)
+        if pages > Image.PAGE_BITS || first > Image.PAGE_BITS - pages { return Status.invalid }
+        const packed_file = vfs.fileSystem().packedOf(index)
+        // (A packed file's bytes are the archive's for good: the region
+        // needs no node, and shows them whatever becomes of the node.)
+        const kind = if packed_file == vfs.Vfs.NOT_PACKED { RegionKind.FILE } else { RegionKind.IMAGE }
+        const object = Image.word(if packed_file == vfs.Vfs.NOT_PACKED { index } else { packed_file }, first, true)
+        if how & FIXED != 0 { return self.mapFixed(address, pages * Page.SIZE, how & KEEP != 0, kind, object) }
+        return self.placeNext(pages * Page.SIZE, kind, object)
     }
 
     // A fixed address range with no pages of its own. A subrange of an
@@ -1654,9 +1762,16 @@ pub const Process = struct {
     // the caller with mapPage): the start, or a Status.
     pub fn reserve(self: *Self, size: usize) -> isize {
         if size == 0 { return Status.invalid }
-        if self.*.reuses { return self.place(size, RegionKind.RESERVED, 0) }
+        return self.placeNext(size, RegionKind.RESERVED, 0)
+    }
+
+    // A region of `kind` where the kernel puts it: above the last one, or
+    // in a process that has had a second thread among the addresses given
+    // back first (place). The start, or Status.no_memory.
+    fn placeNext(self: *Self, size: usize, kind: usize, object: usize) -> isize {
+        if self.*.reuses { return self.place(size, kind, object) }
         const start = self.aboveLast(size)
-        if start == 0 || !self.addRegion(start, start + size, RegionKind.RESERVED, 0) { return Status.no_memory }
+        if start == 0 || !self.addRegion(start, start + size, kind, object) { return Status.no_memory }
         self.*.mmapNext = start + size + Page.SIZE
         return @bitCast(isize, start)
     }
@@ -1687,12 +1802,13 @@ pub const Process = struct {
             return self.sharedPage(found.?.*, address, write)
         }
         if found.?.*.kind == RegionKind.IMAGE { return self.imagePage(found.?.*, address, write, false) }
+        if found.?.*.kind == RegionKind.FILE { return self.filePage(found.?.*, address, write) }
         return self.*.space.back(address)
     }
 
     // The page at `address` of `region`, a part of the program that
-    // runs from a packed file of the boot archive (load), mapped from
-    // the file's unpacked chunk: the chunk's frame itself, shared (the
+    // runs from a packed file of the boot archive (load) or a mapping of
+    // one (mapFile), mapped from the file's unpacked chunk: the chunk's frame itself, shared (the
     // store's, never written: without the write bit, and copy on write
     // where the segment may be written), or for a write a copy of the
     // process's own at once. With it the other pages of its chunk that
@@ -1717,6 +1833,8 @@ pub const Process = struct {
         const page = Page.down(address)
         const k = Image.pageOf(word) + (page - region.start) / Page.SIZE
         const store = archive.files()
+        // (Past the file's end: a zeroed page of the process's own.)
+        if k >= store.pagesOf(file) { return self.*.space.back(page) }
         if store.page(file, k) == 0 {
             if put_off {
                 const got = store.claim(file, k / archive.PAGES, cpu.Cpu.id())
@@ -1745,10 +1863,54 @@ pub const Process = struct {
         return true
     }
 
-    // The page at `at` mapped to the boot archive's frame `frame`
-    // (shared, held once more), or to a copy of it of the process's own
-    // (for a write, or when the frame is held by as many as its count
-    // can say); false when `frame` is none or memory is out.
+    // The page at `address` of `region`, a mapping of a file that is not
+    // a packed one of the boot archive (mapFile): the file's page as it
+    // is now, shared, copy on write (or for a write a copy of the
+    // process's own at once), and with it the other pages of its run of
+    // PAGES that the file has, the region holds and are not there yet,
+    // which cost their entries only. Where the file has none (a hole, or
+    // past its end, also when it was cut since the mapping was made) a
+    // zeroed page of the process's own, and the ones after it up to
+    // FAULT_AROUND in all; a file stored in the archive as it is has its
+    // bytes copied into them. False when memory is out.
+    fn filePage(self: *Self, region: Region, address: usize, write: bool) -> bool {
+        const tree = vfs.fileSystem()
+        const index = Image.fileOf(region.object)
+        const start = Image.pageOf(region.object)
+        const page = Page.down(address)
+        const k = start + (page - region.start) / Page.SIZE
+        const frame = tree.mapPage(index, k)
+        if frame == 0 {
+            var at = page
+            var made: usize = 0
+            while made < FAULT_AROUND && at < region.end {
+                if made != 0 && (self.*.space.pageEntry(at) != 0 || tree.mapPage(index, k + made) != 0) { break }
+                if !self.*.space.back(at) { return made != 0 }
+                tree.copyPage(index, k + made, self.*.space.translate(at))
+                at += Page.SIZE
+                made += 1
+            }
+            return true
+        }
+        if !self.mapImage(page, frame, true, write) { return false }
+        const first = k - k % archive.PAGES
+        var other = if first > start { first } else { start }
+        while other < first + archive.PAGES {
+            const at = region.start + (other - start) * Page.SIZE
+            if at >= region.end { break }
+            if other != k {
+                const beside = tree.mapPage(index, other)
+                if beside != 0 && self.*.space.pageEntry(at) == 0 { _ = self.mapImage(at, beside, true, false) }
+            }
+            other += 1
+        }
+        return true
+    }
+
+    // The page at `at` mapped to the frame `frame` of the boot archive or
+    // of a file (shared, held once more), or to a copy of it of the
+    // process's own (for a write, or when the frame is held by as many as
+    // its count can say); false when `frame` is none or memory is out.
     fn mapImage(self: *Self, at: usize, frame: usize, writable: bool, write: bool) -> bool {
         if frame == 0 { return false }
         const frames = memory.allFrames()
@@ -1852,16 +2014,9 @@ pub const Process = struct {
         if count > (MMAP_END - MMAP_BASE) / Page.SIZE { return Status.no_memory }
         const size = count * Page.SIZE
         const word = regions_module.Shared.word(m.*.serial, m.*.index, first, writable)
-        var start: usize = 0
-        if self.*.reuses {
-            const found = self.place(size, RegionKind.SHARED, word)
-            if found < 0 { return found }
-            start = @bitCast(usize, found)
-        } else {
-            start = self.aboveLast(size)
-            if start == 0 || !self.addRegion(start, start + size, RegionKind.SHARED, word) { return Status.no_memory }
-            self.*.mmapNext = start + size + Page.SIZE
-        }
+        const found = self.placeNext(size, RegionKind.SHARED, word)
+        if found < 0 { return found }
+        const start = @bitCast(usize, found)
         const flags = Page.PRESENT | Page.USER | Page.SHARED | (if writable { Page.WRITABLE } else { 0 })
         var k: usize = 0
         while k < count {
@@ -1987,7 +2142,7 @@ pub const Process = struct {
                 var from = segment.address + segment.fileSize
                 var to = from
                 const whole = segment.wholePages()
-                if file != vfs.Vfs.NONE && imagePartCount < IMAGE_PARTS && whole.0 < whole.1 {
+                if file != vfs.Vfs.NOT_PACKED && imagePartCount < IMAGE_PARTS && whole.0 < whole.1 {
                     from = whole.0
                     to = whole.1
                     imageParts[imagePartCount] = Region.{ .start = from, .end = to, .kind = RegionKind.IMAGE, .object = Image.word(file, (segment.offset + from - segment.address) / Page.SIZE, segment.flags & Segment.WRITE != 0) }
@@ -2245,6 +2400,7 @@ pub const Process = struct {
         self.*.breakEnd = self.*.breakStart
         self.*.mmapNext = MMAP_BASE
         self.letGoObjects()
+        self.letGoFiles()
         self.*.regions.release()
         self.*.regions = fresh
         // (The new program has one thread: it is placed as a process
