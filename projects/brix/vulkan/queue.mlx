@@ -278,6 +278,7 @@ pub fn destroyFence(handle: vk.Device, given: vk.Fence, callbacks: ?*const vk.Al
     const owner = device.deviceOf(handle)
     const fence = fenceOf(given)
     if owner.*.lastFence == fence.*.handle { owner.*.lastFence = 0 }
+    device.forget(owner, fence.*.handle)
     _ = device.cardRelease(fence.*.handle)
     device.release(callbacks, given, @sizeOf(FenceObject))
 }
@@ -414,12 +415,13 @@ pub const MOST_SUBMIT_WORDS: usize = 0x40000 - 144 - 7
 // processor's calls held up behind it, and the card has the first part's
 // draws to do while the next one is checked.
 pub const PART_WORDS: usize = 0x10000
-// How often a submit the kernel answers busy is asked, and how long the
-// thread sleeps between two of them: half a millisecond, then twice as
-// long each time up to 16 ms, five seconds in all. (The kernel itself
-// waits for room a millisecond at the most, with every processor's calls
-// held up behind it: the waiting is the program's to do.)
-pub const BUSY_TRIES: usize = 320
+// A submit the kernel answers busy (`give`): how long the thread sleeps in
+// all while none of its own earlier work ends, before the submit fails (as
+// long as a frame is waited for). A sleep on that work's fences is of
+// WORK_NAP_NS at the most; with none of its own at the card it is half a
+// millisecond, then twice as long each time up to 16 ms.
+pub const PATIENCE_NS: u64 = 5000000000
+pub const WORK_NAP_NS: u64 = 250000000
 const FIRST_NAP_NS: u64 = 500000
 const MOST_NAP_NS: u64 = 16000000
 
@@ -456,7 +458,7 @@ pub fn queueSubmit(queue: vk.Queue, count: u32, submits: ?[*]const vk.SubmitInfo
                 // goes first, by itself (a chunk takes no state from the
                 // one before it).
                 if n > 1 && (n == MOST_STREAMS || words + @intCast(usize, stream.words) > PART_WORDS) {
-                    const early = give(owner, &streams, n, owner.*.ownFence)
+                    const early = give(owner, &streams, n, turn(owner))
                     if early != vk.Result.success { return partly(early, ran) }
                     ran = true
                     n = 1
@@ -471,12 +473,14 @@ pub fn queueSubmit(queue: vk.Queue, count: u32, submits: ?[*]const vk.SubmitInfo
         }
         k += 1
     }
-    var fenceHandle = owner.*.ownFence
+    var fenceHandle: u32 = 0
     if given != 0 {
         const fence = fenceOf(given)
         fence.*.signalled = false
         fence.*.submitted = true
         fenceHandle = fence.*.handle
+    } else {
+        fenceHandle = turn(owner)
     }
     // (A submit without command buffers still signals its fence: the
     // preamble alone is run.)
@@ -490,23 +494,40 @@ pub fn queueSubmit(queue: vk.Queue, count: u32, submits: ?[*]const vk.SubmitInfo
 // device is lost, Vulkan's word for a queue nobody knows the state of.
 fn partly(result: vk.Result, ran: bool) -> vk.Result { return if ran && result == vk.Result.errorOutOfHostMemory { vk.Result.errorDeviceLost } else { result } }
 
+// The device's own fence for a submit that has none.
+fn turn(owner: *DeviceObject) -> u32 {
+    const fence = owner.*.ownFences[owner.*.nextFence]
+    owner.*.nextFence = (owner.*.nextFence + 1) % device.OWN_FENCES
+    return fence
+}
+
 // `n` streams given to the card, `fenceHandle` signalled when they are run.
 fn give(owner: *DeviceObject, streams: *const [64]gpucard.Stream, n: usize, fenceHandle: u32) -> vk.Result {
     // busy is the card not having run enough of the earlier work to take
-    // more (the context's own, or with other programs' the whole
-    // ring's): the thread sleeps, and the submit is asked again,
-    // BUSY_TRIES times at the most (a few seconds, as long as a frame is
-    // waited for), before it fails.
+    // more, which the kernel says at once (a wait of its own would hold up
+    // every processor's calls). The thread sleeps until a submit of its own
+    // has ended, which is the room, and asks again. With nothing of its own
+    // at the card (other programs have the ring's places, or the card is
+    // too warm) nothing says when there is room: short naps then.
     var sequence = device.cardSubmit(owner.*.context, @intFromPtr(streams), n, fenceHandle)
-    var tries: usize = 1
+    var left = PATIENCE_NS
     var nap = FIRST_NAP_NS
-    var none = WaitItem.{ .handle = 0, .want = 0, .seen = 0, .reserved = 0 }
-    while sequence == -device.BUSY && tries < BUSY_TRIES {
+    var items: [device.MOST_SENT]WaitItem = undefined
+    while sequence == -device.BUSY && left != 0 {
+        const count = atWork(owner, &items)
+        var slept = if count != 0 { WORK_NAP_NS } else { nap }
+        if slept > left { slept = left }
         // (A wait on nothing is a sleep.)
-        _ = device.cardWait(@intFromPtr(&none), 0, nap)
-        if nap < MOST_NAP_NS { nap *= 2 }
+        const ready = device.cardWait(@intFromPtr(&items), count, slept)
+        var k: usize = 0
+        while ready != -device.TIMED_OUT && k < count {
+            // (No fence any more, or no context: asking says which.)
+            if ready < 0 || items[k].seen & (State.READABLE | State.PEER_GONE) != 0 { device.forget(owner, items[k].handle) }
+            k += 1
+        }
+        if count == 0 && nap < MOST_NAP_NS { nap *= 2 }
+        if ready == -device.TIMED_OUT { left -= slept }
         sequence = device.cardSubmit(owner.*.context, @intFromPtr(streams), n, fenceHandle)
-        tries += 1
     }
     if sequence < 0 {
         if sequence == -device.PEER_GONE { owner.*.lost = true }
@@ -517,7 +538,21 @@ fn give(owner: *DeviceObject, streams: *const [64]gpucard.Stream, n: usize, fenc
         return if sequence == -device.PEER_GONE { vk.Result.errorDeviceLost } else { vk.Result.errorOutOfHostMemory }
     }
     owner.*.lastFence = fenceHandle
+    device.remember(owner, fenceHandle)
     return vk.Result.success
+}
+
+// Items to wait on for the device's submits that may be at work still.
+fn atWork(owner: *DeviceObject, items: [*]WaitItem) -> usize {
+    device.lock(owner)
+    const count = owner.*.sentCount
+    var k: usize = 0
+    while k < count {
+        items[k] = WaitItem.{ .handle = owner.*.sent[k], .want = State.READABLE | State.PEER_GONE, .seen = 0, .reserved = 0 }
+        k += 1
+    }
+    device.unlock(owner)
+    return count
 }
 
 // The last submit done (the ring runs them in order).

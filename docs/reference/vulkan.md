@@ -491,7 +491,9 @@ left out there.
   sixteen times and sets bound 40000 times. They take more words than the
   kernel copies for one submit (1 MiB), so `vkQueueSubmit` gives them in
   parts, and the picture must be what the draws one after the other make it.
-  A draw whose state is as it was must take three words.
+  A draw whose state is as it was must take three words. On a card with
+  room for two submits the driver has to sleep on the fences of its earlier
+  work until there is room, never on the clock.
 - `tests/868_vulkan_descriptors_runtime.mlx` holds descriptor sets: uniform
   buffers in sets 0 to 3, one of the sets empty and one with dynamic offsets,
   two hundred draws with an offset each, sets written between submits,
