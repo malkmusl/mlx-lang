@@ -462,12 +462,15 @@ node() {
 # (Ended, an output finishes its WAV's header and takes its socket away.)
 node_end() { kill "$1" 2> /dev/null || true; wait "$1" 2> /dev/null || true; }
 # A fresh resonance that sees the emulated outputs, and no sound card
-# (auto never reaches this machine's own).
+# (auto never reaches this machine's own). It has the bus's name when it
+# says its rate: asked before that, the bus would start the service
+# file's server and that one would answer.
 mkdir "$work/nocard"
 server() {
     MLX_BRIX_SOUND="$work/sound" MLX_SND_DIR="$work/nocard" MLX_ASOUND_DIR="$work/nocard" "$work/resonance" --verbose --input none "$@" > "$work/audiod.log" 2>&1 &
     echo $! > "$work/audiod.pid"
-    sleep 0.4
+    for _ in $(seq 1 50); do grep -q "^audio: org.mlx.Audio at " "$work/audiod.log" && break; sleep 0.1; done
+    grep -q "^audio: org.mlx.Audio at " "$work/audiod.log" || fail "brix output: resonance $* did not start"
 }
 server_end() { kill "$(cat "$work/audiod.pid")"; sleep 0.3; }
 # heard NAME FILE HZ MS [--no-holes]: tools/check_tone.py on what an output played.
