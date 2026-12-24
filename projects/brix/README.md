@@ -1337,10 +1337,11 @@ says the output may send more, and no more than the monitor's EDID names
 as its highest clock; DVI signalling to 165 MHz); when not, another of
 the EDID's timings of the same size that it does carry (the lowest rate
 of 50 Hz or more, else the highest), and the log says which and why.
-The signalling: DVI for a clock a DVI link carries when the firmware's
-picture is sent that way (the monitor has shown it takes that), HDMI
-above it when the monitor's EDID has the HDMI block (as Linux chooses);
-RGB at eight bits, no pixel sent twice.
+The signalling: HDMI when the monitor's EDID has the HDMI block and the
+card's straps allow it, at any clock and whatever the firmware sent (as
+Linux chooses), DVI otherwise; a DisplayPort connector's adapter that was
+not asked keeps the firmware's signalling for a clock up to 165 MHz. RGB
+at eight bits, no pixel sent twice.
 The HDMI block is in an extension block of the EDID, and a firmware may
 give the loader the first block alone (the user's machine does: "gpu:
 whether the monitor is an HDMI one was not read: its EDID has 1
