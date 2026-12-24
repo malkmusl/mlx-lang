@@ -274,13 +274,21 @@ accel=()
 no_holes=()
 (( ${#accel[@]} )) && no_holes=(--no-holes)
 whole=("${no_holes[@]}" --within 5)
-# QEMU with the devices given, its serial line the shell's.
+# QEMU with the devices given, its serial line the shell's. The guest's
+# memory is the host's before the guest runs (-mem-prealloc). Without it
+# the host finds a page when the guest first touches it, and where its
+# own memory is in pieces it moves others out of the way first, however
+# idle its processors are: the guest's processor stands still in a page
+# fault, the kernel's lock held, for up to some hundred milliseconds, and
+# a sound device plays its 40 ms round and round meanwhile (server-hda's
+# tone was broken in 13 of 52 boots; with the memory there from the
+# start, at the same time on the same host, in none of 52).
 start() {
     rm -f "$work/input" "$work/monitor" "$work/qmp"
     mkfifo "$work/input"
     : > "$work/serial.txt"
     prompts=0
-    qemu-system-x86_64 -machine q35 "${accel[@]}" -m 1G -smp 2 -cpu max -display none -monitor "unix:$work/monitor,server,nowait" -no-reboot \
+    qemu-system-x86_64 -machine q35 "${accel[@]}" -m 1G -mem-prealloc -smp 2 -cpu max -display none -monitor "unix:$work/monitor,server,nowait" -no-reboot \
         -qmp "unix:$work/qmp,server,nowait" -serial stdio -kernel "$image" "$@" < "$work/input" > "$work/serial.txt" 2>&1 &
     qemu_pid=$!
     exec 3> "$work/input"
