@@ -91,6 +91,15 @@ How the compiler itself works, normatively and concretely:
   the Galactic Architecture update of MLX Observatory: how the map is
   built, laid out and drawn today, its limits at full scale, the plan
   (G0 to G9), the test strategy and the baseline
+- [`internals/brixos-tests.md`](internals/brixos-tests.md) — what the
+  tests of brixOS's kernel, tools and init hold, and how the kernel's own
+  modules run as programs of the host
+- [`internals/gpu-driver-tests.md`](internals/gpu-driver-tests.md) — what
+  the tests of brixOS's driver for the RX 580 hold, and the models of the
+  card they run on
+- [`internals/desktop-tests.md`](internals/desktop-tests.md) — what the
+  desktop's host tests hold: drawing, the compositor, the keyboard,
+  display settings, the panels and the rights of programs
 
 ## Architecture notes
 

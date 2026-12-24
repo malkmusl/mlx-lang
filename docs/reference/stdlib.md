@@ -140,6 +140,21 @@ CPU or the GPU, and widgets for any platform, see
 [User interfaces](ui.md)) are extensions for drawing text and building
 pixel user interfaces.
 
+Fonts come from web pages too, and two tests hold what a hostile one may do;
+the rest of the font engine's tests are in [Fonts](truetype.md).
+`tests/660_truetype_composite_limits_runtime.mlx` builds composite glyphs
+nested deeper than any real font nests them, or whose components fan out past
+1024 records in all, and wants `ERR_INVALID_COMPOSITE` before the stack or
+the time runs out, while a shallow chain is still drawn; components whose
+points add up past the outline's 16-bit count are refused and not cut short.
+`tests/948_damaged_web_fonts_runtime.mlx` gives `std.truetype` and
+`std.shaping` (`std/src/shaping.mlx`, text shaping after HarfBuzz) fonts
+whose offsets, counts and scales leave an integer: CFF offsets below 0, a
+variation store of 65535 regions of 65535 axes, `cmap` groups and `kern`
+subtables counted as 2^32 - 1, 16 units an em at the largest sizes. Each is
+refused, or drawn with positions that wrap as HarfBuzz's do, and a count with
+nothing behind it is not walked to its end.
+
 `std.terminal` (`std/src/terminal.mlx`) is a terminal emulator's screen for
 any front end: `feed()` takes the bytes a program writes (UTF-8 with wide
 characters, the C0 controls, ECMA-48 cursor movement, erasing, inserting
@@ -232,6 +247,24 @@ one line with the signal, the address and where the program stopped.
 handler fail at each of those places (the checks' own, as
 `MLX_LIVE_TEST_CLOCK` is).
 
+A thread whose stack ran out is reported too, also when the program put a
+signal handler of its own in front of std.crash's.
+`tests/support/crash_worker.mlx` installs the report, wraps its SIGSEGV
+handler through mlxlibc's `sigaction` with one that asks for no alternate
+stack, and lets a pthread recurse without end. `tools/check_mlxlibc.sh` runs
+it: the wrapper must run on the alternate stack all the same, the report must
+say that the stack ran out, name the function and say its recursion once, and
+`crashes.log` must have the crash.
+
+`std.turns` (`std/src/turns.mlx`) gives back, at the start of each turn of an
+event loop, what the turn before allocated in the compiler's value arena:
+`begin` finds the arena and notes its fill, `turn` puts the fill back. An
+export of a plugin runs on an arena of its own that is unmapped when the call
+returns, so `locate` must find none there. `tests/support/plugin_locate.mlx`
+is such an export; `tests/run_foreign.sh` calls it twice, with
+`/proc/self/maps` and, where a mount namespace can hide `/proc`, without it
+(`mincore` is asked then).
+
 `std.diagnostics` (`std/src/diagnostics.mlx`) is the one closed interface
 the runtime's diagnostics write through, for the processor and the GPU
 (`Source.processor`, `Source.gpu`): `keepCrash(source, record)` appends a
@@ -289,6 +322,20 @@ is the whole IANA database built in, by zone ID, reckoned with the same
 civil calendar; `std.unicode` is Unicode and CLDR's locale data
 (collation, normalization, IDNA, calendars, formatting): see
 [Unicode and locales](unicode.md).
+
+`std.unicode`'s growing buffers survive running out of memory:
+`tests/773_unicode_reserve_memory_runtime.mlx` lets the first, the second,
+... allocation of `reserve`, `produce`, `transform` and `casing.toUpper`
+fail, until none does, and wants every block freed once, with the length it
+was given with, and a buffer that could not grow left as it was.
+
+Decimal numbers in the text these modules read may have more digits than a
+word holds. `tests/797_outside_digits_runtime.mlx` gives such numbers to a
+POSIX time zone rule (hours, minutes, days, months), to the index after a
+layout in an XKB rules file (`std.xkb.rules`) and to a commit's time
+(`std.git`): each stops growing where it means nothing any more instead of
+wrapping or ending the program, and the ordinary values beside them are read
+as before.
 
 `std.xkb` (`std/src/xkb.mlx`, with `std/src/xkb/`) is XKB without
 libxkbcommon, behaving as libxkbcommon 1.6 does. `std.xkb.parse` reads
@@ -355,6 +402,12 @@ clients; `tools/check_ipc.sh` runs both against dbus-send, gdbus, busctl
 and dbus-monitor, and `tests/361_dbus_keep_signals_runtime.mlx` keeps a
 signal across a call against a bus played by a child.
 
+`tests/680_dbus_bare_array_runtime.mlx` holds that a signature ending in `a`,
+an array without an element type, is refused wherever a peer can put one (a
+header field, a variant, `skipValue` itself). It used to be read past its
+end, so a message of 32 bytes from any client could end the bus; an empty
+`ay` is still skipped.
+
 `std.ipc` (`std/src/ipc.mlx`) is MLXIPC's native wire format, what Mlx
 programs speak to the bus and to each other over direct channels, next
 to D-Bus on the same socket: the preamble that opens a connection (and
@@ -391,6 +444,15 @@ format, and what a round trip costs (about 85 µs through the bus for a
 small message in either format, about 40 µs over a direct channel;
 `mlx-ipc bench`), is described in `projects/desktop/ipc/README.md`.
 
+The WebKit port's media player speaks this format
+(`projects/webkit/port/mlx/mediasession.mlx`, which owns
+`org.mpris.MediaPlayer2.voyager`). `tests/support/mpris_program.mlx` runs it
+without WebKit on a bus of its own: it tells a track that plays, with a
+cover, and writes each command it gets as a line, so `tools/check_mpris.sh`
+can drive it as a desktop's media controls do, with dbus-send, gdbus and
+dbus-monitor. PlayPause must change what a later Get answers, and a
+SetPosition ends the program.
+
 synapse also serves `org.mlx.Live` (`projects/desktop/ipc/live.mlx`):
 programs register their live segments (`std.live`, below) with it, and
 a watcher lists them (`List`), takes a segment's descriptor (`Watch`)
@@ -416,6 +478,16 @@ acts on). `tools/check_brix_live.sh` holds this (a handler that sees
 only the others' events, a trap that runs once for a wake and a
 `kill -USR1`, a bus that restarts) on one processor and, with
 `BRIX_LIVE_SMP=2`, on two.
+
+The program watched there is `tests/support/live_serve.mlx`: it registers,
+says `registered PID` once the bus's reply to its Register came, and then
+idles in a wait that nothing but its `FRAMES` toggle ends. Only the bus's
+wake makes it look, so the frames it draws while `FRAMES` is on (one each
+10 ms) show that the wake arrived and the watcher's bit was seen.
+`tests/support/live_brix.mlx` runs it as `serve`, and
+`tests/threads/libc_live_plugin_brixos.mlx` runs it in a plugin of a C
+program, beside that program's own signal handlers.
+
 A Register is refused,
 and its connection closed, unless its segment is a sealed memfd, the
 program's name UTF-8 (kept to 64 bytes, cut on a character's boundary;
@@ -529,6 +601,25 @@ go through are checked against the system's libraries' pixels:
 (std.webp: lossy, lossless, alpha, animation, against libwebp) and
 `tests/373_colorprofile_runtime.mlx` (std.colorprofile's transforms, against
 Little CMS).
+
+Files made to cost a decoder its time, or to leave its integers, have tests
+of their own:
+
+- `tests/661_jpeg_saved_markers_runtime.mlx`: 100000 APP1 segments of one
+  byte each, 500 KB of a JPEG, are all kept, in order, without a walk through
+  those kept so far for each new one; after a reset the list starts afresh.
+- `tests/662_png_text_inflate_limit_runtime.mlx`: `std.png.read` inflates a
+  zTXt chunk's text only up to the chunk memory limit (`CHUNK_MALLOC_MAX`,
+  8000000 bytes, as in libpng). A text just below it is read; one just above
+  gives the benign error `zTXt: truncated` once the limit is reached, not
+  after the whole stream.
+- `tests/930_webp_transform_ranges_runtime.mlx`: VP8's inverse transforms
+  (`std.webp.blocks`) work on several samples in a word, and a sum that left
+  its lane would spoil the sample beside it, or end the program in the word's
+  last lane. For a block with only its first three coefficients the test wants
+  the samples of libwebp's plain C transform, in luma for every size a file
+  can ask for, in chroma for the smaller ones; the whole transform and the
+  first coefficient alone must take any value without ending the program.
 
 A program that shows pictures from the net asks `std.png`, `std.jpeg` and
 `std.webp` in the same way (`std.pixels`, `std/src/pixels.mlx`):
@@ -656,6 +747,19 @@ zlib C API, `compiler/libc/zlib` (`libmlxz.so`, `<zlib.h>` for C and C++
 programs), is made of. `tests/343_flate_runtime.mlx` checks zlib's bytes,
 round trips in every format and in pieces, and damaged data.
 
+Three tests hold the engine's rarer calls to zlib's behaviour.
+`tests/931_inflate_copy_runtime.mlx` copies an inflater (`copyStream`, zlib's
+inflateCopy) at every byte of a stream that has a block of the fixed codes and
+blocks with codes of their own: each copy, given the rest, must make the rest
+of the text. `tests/932_deflate_tune_chain_runtime.mlx` sets a longest chain
+of 0 to 3 (`tune`, deflateTune), which zlib counts down past 0, and wants
+streams that inflate to the text again; it also wants `bound` to wrap for a
+length of nearly 2^64 as deflateBound does.
+`tests/933_inflate_prime_runtime.mlx` gives an inflater bits ahead of its
+input (`prime`, inflatePrime), more than the first symbols take: whole bytes
+that were not used go back to the input, but never those that `prime` put
+before it.
+
 `std.flate.gzip` (`std/src/flate/gzip.mlx`) is gzip files, what zlib's
 gz* functions do, for Mlx programs: a `Reader` (`openRead` or
 `readerInit` over a file, `read` in pieces of any size, `readToEnd`,
@@ -676,6 +780,10 @@ kind), `writeHeader` makes one (the name split around a slash into prefix
 and name when longer than 100 bytes, the checksum), and `reader`/`next`
 give the regular files of an archive held in memory. projects/tar is the
 program over it (`tar -czf`, `-xzf`, `-tf`, on Linux and brixOS).
+`tests/431_tar_runtime.mlx` writes headers and reads them back (a short name,
+a split one, a directory's slash, a link's target), compares the checksum
+with tar's, refuses a name that cannot be stored, and walks an archive in
+memory.
 
 `std.crc` (`std/src/crc.mlx`) has the check values: `crc32(crc, data,
 length)` (the CRC-32 of gzip, zlib, PNG and ZIP, 0 to start),
@@ -1508,8 +1616,9 @@ pub fn main() -> u8 {
 
 **Implementation:** `std/src/math.mlx`
 **Source tests:** `325_standard_math_runtime.mlx`, `324_float_rounding_runtime.mlx`,
-`350_math_helpers_runtime.mlx`, `447_math_inverse_runtime.mlx` (the last two
-run by `tests/run_std_modules.sh`)
+`350_math_helpers_runtime.mlx`, `447_math_inverse_runtime.mlx`,
+`778_math_cbrt_range_runtime.mlx` (the last three run by
+`tests/run_std_modules.sh`)
 
 Floating-point math in Mlx on the doubles' bits, without libm. Import it as
 `@import("std.math")`; it imports nothing itself, so a `--plugin` library
@@ -1538,8 +1647,11 @@ can use it too.
   infinity, of a negative number NaN; `exp` overflows to infinity past
   709.78 and underflows to 0 below -745.13.
 - `pow(x, y)` for `x > 0` (`exp(y ln x)`: a few ulps for results up to
-  about 2^50), `cbrt(x)` for any sign, within an ulp over the whole range
-  (test 778).
+  about 2^50), `cbrt(x)` for any sign, within an ulp over the whole range,
+  the subnormals included. `tests/778_math_cbrt_range_runtime.mlx` holds it
+  to that against roots made with integers; the cubes of the whole numbers up
+  to 200000 must give the numbers themselves, and over a sweep of every
+  exponent the root must never fall as its argument grows.
 - `powr(x, y)` is `pow` with the whole exponents taken by squaring in
   pairs of doubles: the nearest double as a rule (`powr(2.0, 3.0)` is 8,
   `powr(10.0, -2.0)` is 0.01, which `exp(y ln x)` need not give; within
@@ -2092,6 +2204,159 @@ of `OFS_DELTA` deltas and one of `REF_DELTA` ones, a merge,
 `packed-refs`, worktrees, a bare clone, alternates, a shallow clone, a
 submodule, VERSION files changed directly and by a merge.
 
+## Databases (`std.sql`)
+
+**Implementation:** `std/src/sql.mlx` and `std/src/sql/`
+**Source tests:** `372_sql_runtime.mlx`,
+`947_sql_damaged_database_runtime.mlx` (run by `tests/run_std_modules.sh`);
+`tools/check_sqlite.sh` for the C API
+
+`std.sql` is a database engine compatible with SQLite: SQLite's file format
+(B-tree pages, records, the rollback journal and its locks), the SQL that
+WebKit and its tests use, and connections and statements that answer as
+SQLite's C API does. A program gives it memory once (`sql.use(allocator)`)
+and works through `sql.engine` (`open`, `prepare`, `step`, `finalize`,
+`close`); mlx-sqlite3 (`compiler/libc/sqlite3`) is the C API over it.
+
+`tests/372_sql_runtime.mlx` parses the statements of WebKit's databases, runs
+statements on a database in memory, and writes a file of thousands of rows
+that it reads back and checks. `tests/947_sql_damaged_database_runtime.mlx`
+changes single numbers of a database file: a page's cell pointer or its count
+of cells, two cells in the same bytes, a free block past the page, a payload
+of 2^63 bytes, a freelist that begins at page 0 or counts more than a page
+holds, pages with nearly half of their bytes kept back. Each statement must
+get the error SQLite gives for such a file, and the WebKit port's cookie jar
+(`projects/webkit/port/mlx/cookies.mlx`) must come up without cookies and go
+on; neither may end the program.
+
+## Media (`std.mp4`, `std.aac`, `std.h264`, `std.h265`, `std.vp9`)
+
+**Normative source:** none yet (ISO/IEC 14496-12 for MP4, ISO/IEC 14496-3
+for AAC, ITU-T H.264 and H.265, the VP9 bitstream specification)
+
+**Implementation:** `std/src/mp4.mlx`, `std/src/aac.mlx`, `std/src/h264.mlx`,
+`std/src/h265.mlx`, `std/src/vp9.mlx`, with `std/src/aac/`,
+`std/src/h264/` and `std/src/h265/`
+**Source tests:** cited below, all run by `tests/run_std_modules.sh`
+
+These modules take a video apart without a C library. `std.mp4` finds the
+tracks and samples of a file or a stream; `std.h264`, `std.h265` and
+`std.vp9` read what a decoder of whole pictures needs to know of each one;
+`std.h264.decode`, `std.h265.decode` and `std.aac` decode on the CPU, and
+`std.gpu.video` (see [Vulkan, SPIR-V and JSON](vulkan.md)) decodes H.264 and
+H.265 on the GPU. The bytes come from web pages, so a damaged stream is
+`Status.corrupt` and one the module does not take `Status.unsupported`, never
+the program's end: many of the tests below give a field a value near 2^31 or
+2^32 that used to overflow a sum before its range was checked.
+
+### MP4 files and streams (`std.mp4`)
+
+`parse` reads a whole file, or the initialization segment and then the
+fragments a Media Source player is given: the tracks with their codec
+configuration (`parameterSet` gives H.264's and H.265's, `config` holds
+AAC's) and the samples with their times. A box that is not complete is
+`needMore`, and `used` says how many bytes were whole boxes. `nextSample` and
+`seek` walk a plain file's track, `nextListed` and `seekListed` a fragmented
+one's, and `annexB` turns length-prefixed NAL units into start-code form.
+
+`tests/416_mp4_demux_runtime.mlx` reads a plain file and a fragmented one,
+made by `tests/support/mp4_corpus.py`. The plain one has chunks, composition
+offsets, sync samples and an edit list. The fragmented one has defaults from
+`trex`, flags for each sample, and a fragment without a decode time, which
+goes on where the last one ended. A fragment cut short consumes nothing and
+is read once it is whole. Offsets that point outside the bytes, times past
+their range and a run of empty samples without bound are refused, and a seek
+in a track of 400000 samples finds the sample in force.
+
+### AAC (`std.aac`)
+
+`std.aac` decodes AAC-LC (`mp4a.40.2`): each raw data block gives 1024
+samples a channel, interleaved `f32`. `configure` takes an MP4 track's
+AudioSpecificConfig, `configureAdts` and `adtsFrame` an ADTS stream. The SBR
+of HE-AAC is read past, so such a stream plays at its core's rate.
+
+- `tests/417_aac_decode_runtime.mlx` decodes a short sound effect from its
+  MP4 and from its ADTS stream and compares each with the WAV it was encoded
+  from: the signal-to-noise ratio at the loudest place must be above 15 dB.
+  Damaged blocks are refused, and `reset` starts the decoder afresh.
+- `tests/670_aac_fill_element_runtime.mlx`: a fill element of 14 bytes, whose
+  length is written with an extension of 0, is legal and is skipped.
+- `tests/676_aac_mid_side_groups_runtime.mlx`: the mid/side flags of a
+  channel pair with short windows are kept for each group of windows where
+  the stereo decoding reads them; kept elsewhere, every group after the first
+  would be decoded without them.
+- `tests/935_aac_cut_sections_runtime.mlx`: a block that ends within its
+  section data, cut at every length, is refused. The zeros read past its end
+  look like sections of no band, which the decoder once followed for ever.
+
+### H.264 (`std.h264`, `std.h264.decode`)
+
+`std.h264` reads NAL units in either framing, parameter sets into the Vulkan
+video registry's structures and slice headers, and keeps the decoded picture
+buffer: `accessUnit` gives the next picture with its slot and references,
+`finishPicture` marks it, `nextOutput` hands out slots in output order.
+`std.h264.decode` decodes progressive 8-bit 4:2:0 pictures of the Baseline,
+Main and High profiles into those slots, one at a time (`decodePicture`) or
+several at once on a `Pool` of threads (`submit`, `nextReady`).
+
+- `tests/418_h264_stream_runtime.mlx` reads WebKit's `test.mp4` (320x240, B
+  frames, 182 access units): every picture's slot, references and slices, and
+  an output order that matches the file's presentation times. Annex B framing
+  is read as well, and a cut SPS refused.
+- `tests/422_h264_cpu_decode_runtime.mlx` decodes the same file on the CPU,
+  alone and on four threads. The planes of all pictures, in presentation
+  order, must have the CRC-32 of a reference decoding, so a single wrong
+  sample fails it.
+- `tests/671_h264_sps_sizes_runtime.mlx` and
+  `tests/672_h264_poc_range_runtime.mlx`: picture sizes and cropping, and
+  picture order counts, that values from 2^30 up to 2^32 - 2 carry out of
+  range are refused as corrupt; small ones beside them come out right.
+- `tests/673_h264_slice_header_range_runtime.mlx` and
+  `tests/674_h264_weight_range_runtime.mlx` hold what the decoder reads
+  itself: QP deltas, deblocking offsets and list modifications, and the
+  weights and offsets of explicit prediction. Values out of range are
+  refused, those at the ends of the range decoded.
+- `tests/934_h264_interlaced_runtime.mlx`: an interlaced stream, none of
+  whose slices the CPU's decoder takes. Each picture is given out grey,
+  decoded at once or on two threads, and the deblocking filter leaves it
+  alone.
+
+### H.265 (`std.h265`, `std.h265.decode`)
+
+`std.h265` does for H.265 what `std.h264` does for H.264, with the reference
+picture sets and the pictures skipped after a random access.
+`std.h265.decode` decodes the Main and Main 10 profiles into 16-bit planes
+(`planes8` gives them rounded to 8 bits), alone or on a `Pool`.
+
+- `tests/423_h265_stream_runtime.mlx` reads a stream of 24 pictures: the
+  parameter sets, each picture's current reference lists as slots, the output
+  order, and the same from the CRA picture on, as after a seek.
+- `tests/424_h265_cpu_decode_runtime.mlx` decodes a Main 10 stream of 10
+  pictures that uses weighted B frames, asymmetric partitions, transform
+  skip, sample adaptive offset and wavefronts. The planes must have the
+  CRC-32 of a reference decoding, alone and on three threads.
+- `tests/675_h265_sps_range_runtime.mlx`: conformance windows, latency,
+  scaling lists and reference picture sets near 2^31 in an SPS are refused or
+  kept in range, and those in range are read right.
+- `tests/677_h265_slice_header_range_runtime.mlx`: the same for the QP,
+  chroma and deblocking offsets and the prediction weights of a slice header.
+- `tests/936_video_header_limits_runtime.mlx` takes both codecs to the ends
+  of what their headers allow: H.265 pictures that are not whole coding
+  blocks, more tiles than coding tree blocks, a merge candidate field of
+  2^32 - 2, order counts that go on past 2^30; H.264 coefficient levels of
+  2^28 and vector differences of 2^31 - 1. Each once ended the program and is
+  refused; the largest values in range are still taken.
+
+### VP9 (`std.vp9`)
+
+`std.vp9` splits a chunk into its frames (`superframe`), reads each frame's
+uncompressed header (`frame`) and keeps the eight reference slots
+(`finishFrame`). It reads no further: the compressed header and the tiles are
+left to a decoder. `tests/425_vp9_header_runtime.mlx` reads a 48x32 stream of
+six frames: sizes, frame types, the slots the references name and those a
+frame refreshes, and where the compressed header lies. It also splits a
+superframe by its index and refuses a broken frame marker.
+
 ## Finding fonts (`std.fontconfig`)
 
 **Implementation:** `std/src/fontconfig.mlx` and `std/src/fontconfig/`
@@ -2499,6 +2764,17 @@ tests/support/crypto_secrets.mlx under valgrind, which takes the secrets
 for undefined memory and so reports every branch and every address made of
 one: only the refusals above may be found.
 
+Two tests hold what these functions leave behind and where their counters
+end. `tests/929_crypto_residue_runtime.mlx` (on x86-64) looks through the
+stack below its caller for eight bytes in a row of a secret: the last bytes
+of a text after ChaCha20-Poly1305, AES-GCM, SHA-256 or HMAC, an HMAC's key,
+and an RSA private operation's result modulo q, which would give the key away
+beside the signature. None may be there, and `privateKeyDeinit` must leave a
+key all zeros. `tests/941_crypto_counters_runtime.mlx` runs ChaCha20's
+keystream over the end of a 32-bit counter and of a 64-bit one: it goes on at
+0, the same in the processor's instructions and in Mlx. It also wants a PSS
+signature said to have a salt of nearly 2^64 bytes refused.
+
 ## HTTP (`std.http.*`)
 
 **Normative source:** none yet (the modules follow libsoup's behaviour,
@@ -2584,6 +2860,15 @@ HTTP). Everything is synchronous. `tests/382_http_client_runtime.mlx`
 runs a session against a server of its own in a child process on the
 loopback.
 
+`tests/681_http_client_limits_runtime.mlx` sets a server against it that
+breaks the limits an answer is read under. A head past 64 KiB, a
+Content-Length of 2^64 or of more than 64 bytes, two that differ, and a
+Transfer-Encoding whose `chunked` comes too late to be seen are `malformed`,
+so no byte of one answer is taken for the head of the next; a gzip body of a
+few KiB that inflates past `maxBody` is `tooLarge`, and one of exactly
+`maxBody` is read. On a kept connection that the server closes instead of
+answering, a GET is asked again on a new one, a POST and a PUT are not.
+
 ### Many requests at once (`std.http.engine`)
 
 `std/src/http/engine.mlx` is the client of a program with many requests on
@@ -2629,6 +2914,27 @@ them), `823_http_http1_runtime.mlx`, `824_http_engine_runtime.mlx` and
 `833_http_engine_resumed_runtime.mlx` (against `tests/support/http_server.mlx`,
 a server of both protocols in processes of its own),
 `825_http_coding_runtime.mlx`.
+
+`tests/843_http_http2_hostile_runtime.mlx` runs `std.http.http2` under a
+server that means harm. On hundreds of connections requests are opened, read,
+reprioritized and cancelled, also from within a head, while right and wrong
+frames come in pieces of any size, bits are turned and memory runs out. No
+request may hear anything before its head or after its end, or end twice, nor,
+where no bit was turned, get another's bytes; no byte is read or written
+outside its memory, and nothing is left when the connection is freed. A seed
+and a number of rounds as arguments run more of it.
+
+The WebKit port's layer over the engine (`projects/webkit/port/mlx/http.mlx`
+and its cache on disk, `httpcache.mlx`; "Network" in
+[PORT.md](../../projects/webkit/PORT.md)) is tested without WebKit.
+`tests/842_webkit_port_requests_runtime.mlx` asks for one URL a thousand
+times at once while the first answers go to the cache's files, and every
+request must be answered: one that waits for an answer to be stored may hold
+no worker, since storing it takes one.
+`tests/794_http_cache_wide_numbers_runtime.mlx` holds the cache to numbers at
+the ends of 64 bits: an `Age` of 26 digits is older than any lifetime, and an
+entry whose file says lengths that add up only modulo 2^64, or a request time
+of -2^63, is no entry; a fresh one beside them stays one.
 
 ### Proxies (`std.http.proxy`)
 
@@ -2742,6 +3048,19 @@ Tests `831_tls_sessions_runtime.mlx` (the table) and
 hand); `833_http_engine_resumed_runtime.mlx` (std.http.engine's
 connections, for one partition and another); `tools/check_tls.sh` against
 OpenSSL.
+
+### Handshakes the client refuses (`std.tls`)
+
+`tests/683_tls_key_change_runtime.mlx` answers std.tls's client with
+handshakes made by hand. A message that changes the keys ends its record (RFC
+8446 5.1), so an EncryptedExtensions that follows the ServerHello in the same
+plaintext record is `unexpected_message`; accepted, it would be a part of the
+handshake that was never encrypted. After a HelloRetryRequest the ServerHello
+must keep to it (4.1.4): another suite or another group is
+`illegal_parameter`, and so is a key share of group 0, which was never
+offered. The answers beside them that are right still move the handshake on,
+and a message in records of a byte each costs what its bytes cost, not their
+square.
 
 ### Issuers a server left out (`std.x509`, `std.tls`, `std.http.issuers`)
 
@@ -3004,6 +3323,36 @@ keys (RFC 6455's example), headers and compressed messages; mlx-soup's
 SoupMultipart, handshake and SoupWebsocketExtensionDeflate are over
 them (SoupWebsocketConnection itself stays GIO's).
 
+A few KiB of a compressed message can inflate to several MiB, so an
+`Extension` has a limit, `maxMessage` (64 MiB unless it is set).
+`tests/682_websocket_deflate_limit_runtime.mlx` holds it: 4 MiB to a receiver
+that takes 1 MiB is `tooLarge`, a message of exactly the limit inflates whole,
+and so do 8 MiB under the default one, in a buffer that does not grow by a few
+KiB at a time.
+
+### Values longer than their reader's room
+
+What a server, a file or the environment says may have more digits than a
+word holds, or more bytes than its reader keeps. In these modules such a
+value is refused, taken as none, or held at the largest there is; it never
+wraps into another valid one and never ends the program.
+
+- `tests/940_net_numbers_of_any_length_runtime.mlx` is about numbers: a host
+  that is all digits, as an address of `std.x509`'s and as a TLS server name;
+  an IPv6 scope past 32 bits (`std.net`); the ports and ranges of `no_proxy`
+  and a proxy URL's port; `max-age` and a cookie's moments under a clock that
+  failed (-1); the policies' file written and read again.
+- `tests/942_http_parameters_of_any_length_runtime.mlx` is about parameters:
+  a challenge's realm and nonce, RFC 5987's coded values, a Content-Type's
+  boundary (one cut off would be another boundary), the quoted numbers of
+  Strict-Transport-Security and permessage-deflate, a line of the policies'
+  file cut off anywhere, and `std.http.client` against a Basic realm of 300
+  bytes, which its callback sees as an empty one.
+- `tests/794_outside_numbers_runtime.mlx` is about `std.http.hsts` alone: a
+  `max-age` of more digits than a word holds is the largest number, as
+  libsoup reads it, and a policy that would outlast the last moment there is
+  ends at that moment and not at a wrapped one in the past.
+
 ## Networking (`std.net`, `std.net.dns`)
 
 **Normative source:** none yet (see the gap below)
@@ -3117,3 +3466,12 @@ to `tests/support/crypt_hashes.mlx` and compares its hashes with
 crypt(3)'s. This chapter does not describe an `expect*` API
 surface beyond the four names `testing.xml` gives, since none of them is
 grounded in source or a runtime fixture.
+
+A test that is about two modules keeps the second one beside it. Two of these
+belong to the language and not to the library:
+`tests/support/constant_address.mlx` holds the constants whose addresses
+`tests/445_constant_address_runtime.mlx` takes from another module (see
+[ABI](abi.md)), and `tests/modules/late_cells.mlx` a constant whose
+initializer names a type of its own module, which a method of a generic type
+in `tests/574_generic_body_late_types_runtime.mlx` reads (see
+[Selfhost diagnostics](diagnostics-selfhost.md)).

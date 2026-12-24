@@ -3,7 +3,7 @@
 This expands [`VULKAN.md`](../VULKAN.md): how `std.vulkan` is materialized
 from the Vulkan registry, what the generated API looks like, how
 `std.vulkan.loader` reaches drivers, the SPIR-V modules, the driver-side
-interface, and how all of it is tested.
+interface, our own driver for the RX 580, and how all of it is tested.
 
 | Module | Source | Role |
 | --- | --- | --- |
@@ -361,6 +361,214 @@ On top of it:
 `tools/check_vulkan_wayland.sh` runs the client inside the compositor with
 both renderers and both client paths and compares the frames the host
 receives pixel by pixel.
+
+## Our own driver
+
+`projects/brix/vulkan` is a Vulkan 1.1 driver for the AMD Radeon RX 580
+(Polaris 10, the generation GFX8), written in Mlx: the instance and its
+queries, memory, compute, images and draws, and a compiler from SPIR-V to
+the card's instructions. A program links it in and offers it
+(`driver.offer`); `std.vulkan.loader` then lists it first, as
+`builtin:brix-radeon`, while it has a card.
+[Its README](../../projects/brix/vulkan/README.md) says how it is built and
+where the card's numbers come from.
+
+The driver reaches the kernel through one record of functions (`card.mlx`)
+with two implementations: brixOS's native calls 80 to 85 (`card_brix.mlx`),
+and the *host card* (`card_host.mlx`), which answers the same calls inside
+the process, executes a submit's packets and runs the compiled shaders in an
+interpreter of the card's instructions (`wave.mlx`). The tests below run on
+the host card or on a model of the same kind. They hold the driver to the
+documents, to the Vulkan registry and to answers worked out on the
+processor; they do not show what the card itself does. Most of them run in
+`tests/run_std_modules.sh`.
+
+### The host card
+
+The host card has to refuse what would hang or mislead a real one, or the
+driver's tests would prove little; so it has tests of its own.
+
+- `tests/508_vulkan_host_card_runtime.mlx` holds the calls (memory,
+  mappings, fences) and a compute submit whose streams the test builds by
+  hand. Each packet, register or shader the card does not know is refused
+  with its stream and word. The caches are modelled, so a missing
+  invalidation, write-back or wait shows as a stale read or a race instead
+  of passing by luck.
+- `tests/515_vulkan_host_card_graphics_runtime.mlx` does the same for the
+  graphics ring: the queue's preamble and a draw's packets word for word,
+  the refusals (a compressed or tiled target, points, multisampling, no
+  `CLEAR_STATE`), and the fixed part of the card, whose pixels are held
+  against the reference rasterizer below.
+- `tests/873_card_clipper_runtime.mlx` holds the clipper: triangles behind
+  the eye, past the near or far plane or outside the guard band. Its
+  reference decides each pixel in clip space and cuts nothing, so a wrong
+  cut shows as a missing or doubled pixel.
+- `tests/877_card_texture_runtime.mlx` holds the texture unit on descriptors
+  written bit by bit from the public GCN3 document: where a texel lies, the
+  formats, selects, wraps, borders and filter weights, against values worked
+  out by hand.
+- `tests/878_wave_graphics_runtime.mlx` holds the interpreter's part for
+  vertex and pixel shaders: image results, quads and derivatives,
+  interpolation, exports. A result read before its wait, or an instruction
+  that comes too few wait states after another, is refused.
+
+### Entry points, compute and limits
+
+- `tests/503_vulkan_driver_entry_runtime.mlx` asks every command of `vk.xml`
+  of each entry point: exactly the commands the driver has may answer, and
+  only where the registry allows them. It also holds the result codes, the
+  two-call pattern, the properties, and that no device is made on a card
+  whose record lists no compute ring.
+- `tests/509_vulkan_compute_driver_runtime.mlx` covers compute through the
+  loader: memory, pipelines, descriptor pools, fences, and the words a
+  dispatch and a barrier write. The nine kernels of `std.gpu` must give the
+  processor's words. The self-test at `vkCreateDevice` must refuse a device
+  whose compiler is wrong or whose reciprocal is a unit too high.
+- `tests/871_vulkan_refusals_runtime.mlx` asks for what is not built, from
+  cube maps and multisampling to logic operations and copies of depth
+  images. Each request must give an error, no handle and a reason, leave no
+  memory behind, and the next picture must be right.
+- `tests/945_vulkan_numbers_of_any_size_runtime.mlx` gives sizes, offsets
+  and counts at the ends of 31, 32, 63 and 64 bits. The driver's sums are
+  checked, so a number it does not look at first would end the program; it
+  has to refuse the command or the object instead, and what is bound past a
+  buffer's end has no bytes.
+- `tests/872_vulkan_command_rooms_runtime.mlx` measures what one command
+  takes of the 1 MiB of values it has: a thousand copies, barriers or
+  descriptors, sixteen pipelines or a hundred secondary command buffers in
+  one call may take a quarter of it. A command that wants more than all of
+  it ends the program.
+- `tests/869_vulkan_threads_runtime.mlx` makes and drops pipelines, buffers,
+  images and fences on four threads while a fifth draws, then draws with
+  every pipeline that was kept: one that got another's code or state shows
+  itself. It also holds the pipeline cache's data and header.
+- `tests/885_vulkan_library_reason_runtime.mlx` holds the line
+  `libmlxvulkan.so.1` gives on brixOS for a card that is missing, not
+  served, not started, hung, without a graphics ring or switched off in the
+  settings. The driver may be offered only on a card with both rings.
+
+### Images and draws
+
+`tests/support/vulkan_scene.mlx` is what most of these programs are written
+with: a device, images, pipelines, one command buffer, and the expected
+picture worked out on the processor beside what was drawn. With
+`VK_DRIVER_FILES` naming another driver's manifest, the same calls run on
+that driver, so that a wrong expectation shows itself:
+
+```text
+VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json TEST show
+```
+
+Only what is ours alone (tests 871 and 945, what the host card reports) is
+left out there.
+
+- `tests/516_vulkan_graphics_driver_runtime.mlx` draws the first triangles:
+  with and without indices, as lists and strips, culled, flat, blended, in a
+  render pass and in dynamic rendering. A copy without the barrier that
+  flushes the colour block must lose the device. The graphics queue family
+  and extensions are offered only on a card with a graphics ring. The
+  Vulkan 1.1 device commands are held here too.
+- `tests/865_vulkan_images_runtime.mlx` takes the 8-bit colour formats
+  (R8G8B8A8, B8G8R8A8, R8, R8G8) through clears, uploads with a row length
+  and an offset, copies, passes that load or clear, blending and write
+  masks, at 50 by 37 pixels.
+- `tests/874_vulkan_packed_formats_runtime.mlx` does so for R5G6B5 and
+  A1R5G5B5, which WebGL's RGB565 and RGBA5551 need, also sampled, and draws
+  to a D16 depth image that the next pass samples. A channel in the wrong
+  bits fails it.
+- `tests/866_vulkan_depth_stencil_runtime.mlx` holds depth and stencil:
+  every comparison and stencil operation, each face's own state, the dynamic
+  masks and references, the depth bias, clears inside and outside of a pass,
+  and shaders that export a depth or drop pixels.
+- `tests/867_vulkan_draws_runtime.mlx` holds how draws are recorded:
+  triangle fans (for which the driver writes an index buffer), secondary
+  command buffers, viewports turned over or beginning outside the target,
+  several vertex buffers, push constants, instances, `gl_FragCoord` and
+  `gl_FrontFacing`, and submits larger than one of the kernel's.
+- `tests/868_vulkan_descriptors_runtime.mlx` holds descriptor sets: uniform
+  buffers in sets 0 to 3, one of the sets empty and one with dynamic offsets,
+  two hundred draws with an offset each, sets written between submits,
+  copies, update templates, full and reset pools, and textures by every
+  filter and wrap.
+- `tests/870_vulkan_vertex_formats_runtime.mlx` reads every vertex format
+  the driver reports that a shader reads as floats, at an offset, a stride
+  and a stride of 0, against the specification's conversion. Of the colour
+  formats of Vulkan 1.0 that are not compressed, a pipeline must take these
+  and refuse each one that is not reported.
+- `tests/879_vulkan_export_formats_runtime.mlx` holds what a fragment shader
+  exports against the formats the card is told: more outputs than targets,
+  an unused target before a used one, a depth alone. On the card an export to
+  a target without a format never ends, and a target without a format before
+  one that has one stops it; the host card refuses both.
+
+The triangles of tests 515 and 516 are held against rasterizers written from
+the specification's rules, not from the host card's model, so that a mistake
+in the model cannot confirm itself. `tests/support/reference_raster.mlx` snaps
+the vertices to the grid of 1/256 of a pixel, culls, covers a pixel by its
+centre with the top-left rule and interpolates with perspective.
+`tests/support/raster_rules.mlx` was written apart from it and judges 600
+triangles of test 516: perspective, moved and upside-down viewports, scissors,
+every cull mode, edges through pixel centres. A case whose rounding the
+specification leaves open is left out.
+
+### The shader compiler
+
+- `tests/875_shader_modules_runtime.mlx` compiles the 212 SPIR-V modules of
+  `tests/support/angle_shaders.bin`, which ANGLE made for WebKit's test
+  pages and for two pages written for the test, and runs them on the
+  interpreter. What they export or write is held against an interpreter of
+  the SPIR-V itself, except for four modules: two that sample cube maps,
+  which the model does not have, one whose numbers are the last bits of a
+  sine, and one that needs more registers than there are and must be
+  refused.
+- `tests/876_shader_refusals_runtime.mlx` changes words of those modules a
+  hundred times each. The compiler runs in the browser's process on what a
+  page brings, so a module it cannot take, however deeply nested, must be
+  refused with a reason and never crash it; a compile may take 128 KiB of a
+  command's values.
+
+### Canvases on the card
+
+But for the kernels' own test (890), these run a whole path: a canvas over
+`std.gpu`, our driver, the kernel's own code for calls 80 to 85 and a model
+of the card that runs the shaders.
+
+- `tests/540_canvas_card_runtime.mlx` draws a desktop program's window with
+  `std.ui`'s canvas (see [ui.md](ui.md)). Its frames must be the processor's
+  pixel for pixel, whether painted whole, in part, or into the window's own
+  pages; nothing may pile up in the kernel from frame to frame. With a card
+  that is late, hung, short of memory or taken by other programs, the
+  program must go on drawing on the processor and say why.
+- `tests/890_card_canvas_kernels_runtime.mlx` holds the kernels with which
+  Voyager, the browser, composes a page on a card without a graphics ring
+  (sprite, quad and blur, `projects/webkit/port/mlx/card/kernels.mlx`):
+  compiled by our driver's compiler and run in the interpreter, they must
+  give every pixel of the processor's reference.
+- `tests/891_card_canvas_painter_runtime.mlx` composes pages with them:
+  tiles scrolled, faded and changed in part must match the processor's and
+  be uploaded only when they changed; what reaches past a surface is
+  refused, and a closed painter leaves nothing in the kernel.
+- `tests/892_card_canvas_memory_runtime.mlx` holds the painter's use of the
+  card's memory: a video with a new picture each frame stays within two
+  blocks, and a frame that needs more than there is is refused alone, the
+  next one painted as before.
+
+### The conformance suite
+
+[`projects/cts`](../../projects/cts/README.md) builds Khronos' Vulkan
+conformance suite with this repository's toolchain and runs it against the
+driver over the host card. The suite's sources are fetched, not kept here,
+so both tests are skipped by the runner until `tools/check_cts.sh` has left
+its results.
+
+- `tests/521_cts_framework_runtime.mlx` has the suite's framework built and
+  its self-tests run. It fails when one of them does, or when the program
+  holds an object of another compiler.
+- `tests/522_cts_cases_runtime.mlx` reads the suite's result file: each case
+  of `projects/cts/check-cases.txt` must be there once, ended and passed,
+  by the right release and against our driver. Its reading is first held
+  against made-up files with a crash, a cut-off run or another library in
+  them.
 
 ## Tests
 
