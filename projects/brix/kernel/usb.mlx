@@ -415,6 +415,13 @@ pub const Sound = struct {
     stuck: bool
     dropAt: usize
     renewing: bool
+    // The stream has begun: packets were queued since somebody plays. The
+    // packets ran out meanwhile (`gap`), which is counted once the next
+    // are queued; and that this was seen by nothing being queued, before
+    // the controller had a chance to say it of the same gap (`guessed`).
+    begun: bool
+    gap: bool
+    guessed: bool
     // Packets that ended with an error since that was last said, the
     // last one's completion code, services missed, and the clock when it
     // was said (0: never).
@@ -445,6 +452,11 @@ pub const Xhci = struct {
     // Pci.BY_MSI, Pci.BY_MSIX), and how many came.
     signalled: usize
     interrupts: usize
+    // It said once that a sound card's ring was empty: it is one that
+    // does.
+    saysEmpty: bool
+    // `serve` reads the events that are there.
+    reading: bool
     // Commands in a row that got no answer (a controller that died).
     unanswered: usize
     hids: [MAX_HID]Hid
@@ -572,6 +584,8 @@ pub const Xhci = struct {
             k += 1
         }
         self.*.signalled = 0
+        self.*.saysEmpty = false
+        self.*.reading = false
         self.*.interrupts = 0
         self.*.unanswered = 0
         // Run.
@@ -992,6 +1006,9 @@ fn feed(self: *Xhci, card: *Sound) -> void {
         card.*.idle = true
         card.*.asked = false
         card.*.stuck = false
+        card.*.begun = false
+        card.*.gap = false
+        card.*.guessed = false
         return
     }
     const now = clock.system().monotonic()
@@ -1010,15 +1027,25 @@ fn feed(self: *Xhci, card: *Sound) -> void {
         card.*.progressAt = now
     }
     if card.*.stuck {
+        card.*.gap = false
         drop(card, now)
         return
     }
     fill(self, card)
 }
 
-// Packets queued until `ahead` of them wait.
+// Packets queued until `ahead` of them wait. When none waited though the
+// stream had begun, the card ran out of them: a gap in the sound that is
+// not the writer's doing, counted with the output's underruns, once. A
+// controller says so itself (soundEvent); one that was never heard to say
+// it is taken at the packets' word. (A card that takes no packets,
+// `stuck`, has no gaps.)
 fn fill(self: *Xhci, card: *Sound) -> void {
     var queued = false
+    if card.*.begun && card.*.waiting == 0 && !card.*.stuck && !self.*.saysEmpty {
+        card.*.gap = true
+        card.*.guessed = true
+    }
     while card.*.waiting < card.*.ahead {
         const frames = @intCast(usize, usbaudio.packetFrames(card.*.rate, card.*.microframes, card.*.turn))
         const target = soundPlace(card, card.*.place)
@@ -1035,7 +1062,14 @@ fn fill(self: *Xhci, card: *Sound) -> void {
         card.*.turn +%= 1
         queued = true
     }
-    if queued { self.doorbell(card.*.slot).* = @intCast(u32, card.*.endpoint) }
+    if queued {
+        self.doorbell(card.*.slot).* = @intCast(u32, card.*.endpoint)
+        card.*.begun = true
+    }
+    if card.*.gap {
+        card.*.gap = false
+        sound.missed(card.*.output)
+    }
 }
 
 // A sound card that finished no packet for a second with packets queued
@@ -1093,7 +1127,9 @@ fn drop(card: *Sound, now: usize) -> void {
 // A sound card's event: how a packet ended (`code`), and which (`pointer`:
 // its TRB). The controller's word that its ring was empty (Ring Underrun;
 // Ring Overrun is the same for an endpoint in) is no error and names no
-// packet: Linux takes it so too (drivers/usb/host/xhci-ring.c:2689-2708).
+// packet: Linux takes it so too (drivers/usb/host/xhci-ring.c:2689-2708);
+// while somebody plays it is a gap, counted when the next packets are
+// queued (`fill`).
 // Nor does a missed service name one (:2709-2721): counted. The packets
 // it passed over are done with the next event that names one; when they
 // were all there were, the empty ring's is the last that comes. A
@@ -1116,6 +1152,10 @@ fn soundEvent(self: *Xhci, card: *Sound, code: usize, pointer: usize) -> void {
     if code == CODE_UNDERRUN || code == CODE_OVERRUN {
         const since = (card.*.ring.enqueue + (RING_SIZE - 1) - index) % (RING_SIZE - 1)
         if inside && since < card.*.waiting { card.*.waiting = since }
+        // (The gap `fill` counted already, or one to count.)
+        if card.*.begun && !card.*.stuck && !card.*.guessed { card.*.gap = true }
+        card.*.guessed = false
+        self.*.saysEmpty = true
         return
     }
     if code == CODE_MISSED {
@@ -1134,7 +1174,8 @@ fn soundEvent(self: *Xhci, card: *Sound, code: usize, pointer: usize) -> void {
     }
     card.*.progressAt = clock.system().monotonic()
     card.*.stuck = false
-    feed(self, card)
+    card.*.guessed = false
+    if !self.*.reading { feed(self, card) }
 }
 
 // What a sound card's packets had since it was last said, said: once in
@@ -1516,7 +1557,17 @@ fn hubStep(self: *Xhci, index: usize, timed: bool) -> void {
 pub fn serve(self: *Xhci, timed: bool) -> void {
     if !self.*.present { return }
     var event: [4]usize = undefined
+    // (The sound cards' next packets once all that is there is read: only
+    // then is it known how many still wait. And before the ports, whose
+    // work may take a while.)
+    self.*.reading = true
     while self.pollEvent(&event) { self.dispatch(&event) }
+    self.*.reading = false
+    var card: usize = 0
+    while card < MAX_SOUND {
+        if self.*.sounds[card].present { feed(self, &self.*.sounds[card]) }
+        card += 1
+    }
     var port: usize = 1
     while port <= self.*.maxPorts && port <= MAX_ROOT_PORTS {
         portStep(self, &self.*.roots[port], lookAtRoot(self, port), 0, port)
@@ -2148,6 +2199,9 @@ fn startSound(self: *Xhci, index: usize, stream: usbaudio.Stream, declared: usiz
     card.*.stuck = false
     card.*.dropAt = 0
     card.*.renewing = false
+    card.*.begun = false
+    card.*.gap = false
+    card.*.guessed = false
     card.*.errors = 0
     card.*.failed = 0
     card.*.missed = 0
