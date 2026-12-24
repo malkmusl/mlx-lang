@@ -7,7 +7,8 @@
 #
 #   tools/check_brix_audio.sh [PHASE ...] [compiler]
 #
-# Without a phase, every phase runs. Exit 0
+# Without a phase, every phase runs. A word that is neither a phase nor an
+# executable file (the compiler) is refused, exit 2. Exit 0
 # when all that ran passed, 1 with a line "FAIL ..." and the serial line's
 # last 40 lines at the first thing that did not. What this machine or this
 # tree lacks for a phase is said, "skip PHASE: ...", and the phase passes
@@ -54,7 +55,9 @@
 #                bus starts. The parts, their lines and how to keep their
 #                logs: tools/check_brix_voyager_sound.sh, which this phase
 #                runs (the build's image, a QEMU of 6 GB; skipped without
-#                that image, WebKit's tree or /dev/kvm)
+#                that image, WebKit's tree or /dev/kvm; failed where the
+#                image is older than the tree: `./mlx build brix`). The
+#                last line names that image's date
 #
 # The server's parts boot brixOS with the login and the desktop, log the
 # account brix in (the password typed through QEMU's monitor) and type
@@ -150,7 +153,11 @@ for argument in "$@"; do
     for phase in "${phases[@]}"; do [[ $argument == "$phase" ]] && known=1; done
     if [[ $argument == server ]]; then chosen+=(server-null server-usb server-hda)
     elif (( known )); then chosen+=("$argument")
-    else compiler=$argument; fi
+    elif [[ -f $argument && -x $argument ]]; then compiler=$argument
+    else
+        echo "tools/check_brix_audio.sh: \"$argument\" is neither a phase (${phases[*]}, server) nor an executable file" >&2
+        exit 2
+    fi
 done
 named=${#chosen[@]}
 (( named )) || chosen=("${phases[@]}")
@@ -849,11 +856,10 @@ server_part() {
     native resonance mlx-audio sound-tone synapse
     echo "ok   $part: so far (the server's start, a status) resonance, mlx-audio, sound-tone and the bus (synapse) made no call of the kernel's Linux layer"
     # The output it plays to, by its name: /devices/sound/0, which the
-    # server's list has as brix:0. (That it is the one the server plays
-    # to, which the status does not say of `auto`, is the next question's:
-    # it is held.)
+    # server's list has as brix:0. (That it is held is the next question's.)
     listed=$(grep "^device = p"$'\t'"brix:0"$'\t'"$name" "$work/status") || fail "$part: mlx-audio status names no output brix:0 \"$name\": $(tr '\n' ';' < "$work/status")"
-    echo "ok   $part: mlx-audio status names the output: $(tr '\t' ' ' <<< "$listed")"
+    grep -q '^output = auto$' "$work/status" && grep -q '^playing = brix:0$' "$work/status" || fail "$part: mlx-audio status does not say that auto plays to brix:0: $(tr '\n' ';' < "$work/status")"
+    echo "ok   $part: mlx-audio status names the output that auto plays to: $(tr '\t' ' ' <<< "$listed")"
     grep -q '^output-problem = *$' "$work/status" || fail "$part: the server has a problem with its output: $(grep '^output-problem' "$work/status")"
     # The server holds it: the person's own program, which may open it,
     # is told so.
@@ -921,10 +927,11 @@ phase_voyager() {
         fail "voyager: tools/check_brix_voyager_sound.sh did not pass: its lines above say where"
     fi
     reason=$(sed -n 's/^skip: //p' "$work/voyager")
-    [[ -z $reason ]] || skipped voyager "$reason"
+    if [[ -n $reason ]]; then skipped voyager "$reason"; else image_note=" (voyager with $built of $(date -r "$built" '+%Y-%m-%d %H:%M'))"; fi
 }
 
 ran=()
+image_note=
 for phase in "${chosen[@]}"; do
     written=1
     "phase_${phase//-/_}"
@@ -934,4 +941,4 @@ if (( ${#ran[@]} == 0 )); then
     echo "skip: no phase of brixOS's sound ran"
     exit 0
 fi
-echo "PASS brixOS's sound: ${ran[*]}"
+echo "PASS brixOS's sound: ${ran[*]}$image_note"

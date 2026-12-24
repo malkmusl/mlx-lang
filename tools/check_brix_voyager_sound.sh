@@ -11,6 +11,12 @@
 # for the sound server, what the media engine's trace says of the sound,
 # and whether the tone is in what the sound card got.
 #
+# The image must be the tree's: where a source of it is newer than it (the
+# kernel, the desktop's programs, std, the C library, Voyager and its port:
+# image_sources), the build is asked whether anything is to be built for it
+# (a dry run, nothing is built), and if so the check fails, naming a source
+# and `./mlx build brix`. The closing line has the image's date.
+#
 # Nothing of the image is built here: a copy of it (under mlx-out/, 325
 # MB; removed at the end) gets two files of its own with brix-image --add:
 #   - login.service with its log on the serial console (sentinel's lines
@@ -123,6 +129,21 @@ done
 [[ -f $image ]] || { echo "FAIL no boot image at $image (./mlx build brix)" >&2; exit 1; }
 [[ -x mlx-out/bin/brix-image ]] || { echo "FAIL no mlx-out/bin/brix-image (./mlx build brix-image)" >&2; exit 1; }
 LC_ALL=C grep -qaF 'share/apps/Voyager.app/voyager' "$image" || { echo "FAIL $image has no Voyager.app (./mlx build brix)" >&2; exit 1; }
+# What the image is made from, as directories and files, and the first file
+# there that is newer than it.
+image_sources=(projects/brix/kernel projects/brix/image projects/brix/settings projects/brix/priv projects/desktop projects/shell projects/voyager projects/webkit compiler/libc std)
+newer_source() {
+    find "${image_sources[@]}" \( -path projects/webkit/upstream -o -name tests \) -prune -o -type f ! -name '*.md' -newer "$image" -print -quit
+}
+image_date=$(date -r "$image" '+%Y-%m-%d %H:%M')
+newer=$(newer_source)
+if [[ -n $newer ]]; then
+    # (Newer by its date alone, as after a checkout, is no other image:
+    # what the build would do says it. The compiler itself, not ./mlx,
+    # which would make a compiler first.)
+    asked=$(mlx-out/bin/compiler/mlx4 build brix.img --dry-run 2>&1 | tail -n 1 || true)
+    [[ $asked == "mlx build: 0 to build, "* ]] || { echo "FAIL $image, of $image_date, is not this tree's: $newer is newer, and the build has work to do for it ($asked): ./mlx build brix" >&2; exit 1; }
+fi
 [[ -f $tests/tone.html && -f $tests/tone.mp4 ]] || { echo "FAIL no $tests/tone.html with its tone.mp4" >&2; exit 1; }
 
 work=$(mktemp -d)
@@ -506,4 +527,4 @@ if (( ${#failed[@]} > 0 || ${#skipped[@]} > 0 )); then
     echo "FAIL $what: failed: ${failed[*]:-none}; skipped: ${skipped[*]:-none} ($took)"
     exit 1
 fi
-echo "PASS $what: the video played, and its tone is in what the sound card got ($took)"
+echo "PASS $what: the video played, and its tone is in what the sound card got, with the image of $image_date ($took)"
