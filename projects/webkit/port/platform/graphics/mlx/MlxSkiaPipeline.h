@@ -21,6 +21,10 @@ void setMlxSkiaWorkSharer(MlxSkiaWorkSharer);
 // (SkiaPipelineWorkersMlx.cpp).
 void startMlxSkiaPipelineWorkers();
 
+// MLX_TRACE_PIPELINES=SECONDS: what the pipelines cost, by their stages, on
+// standard error (SkiaPipelineTraceMlx.cpp).
+void traceMlxSkiaPipelines();
+
 } // namespace WebCore
 
 #endif // USE(SKIA)
