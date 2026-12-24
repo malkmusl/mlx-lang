@@ -41,14 +41,16 @@
 #   voyager  Voyager started from the launcher inside that session; its
 #            start page is loaded
 #   page     tone.html, typed into the address bar: the title says
-#            tone:playing and then tone:ended:N with N from 3 to 6; a
-#            picture of the screen taken between the two shows the video
+#            tone:playing and then tone:ended:N with N from 3 to 6; the
+#            media trace says that pictures were shown up to the end; a
+#            picture of the screen taken after tone:playing shows the
+#            video (or its last picture, which stays when it is over)
 #   bus      the session has its bus (its node "bus" in the person's
 #            runtime directory, and that bus's line on the serial line
-#            that it listens there); Voyager, which asks the session's
-#            bus for the sound server, is on it (a line of that bus's
-#            names voyager) and not on the system's (/temporary/bus,
-#            whose log does not name it)
+#            that it listens there); Voyager is on it (a line of that
+#            bus's names voyager) and not on the system's
+#            (/temporary/bus, whose log does not name it), and that bus
+#            gave it a direct channel to org.mlx.Audio, the sound server
 #   stream   the media trace: "sound of 44100 Hz, 2 channels: a stream on
 #            MLX Audio"
 #   tone     tools/check_tone.py finds 440 Hz for 4000 ms in the WAV file
@@ -56,8 +58,9 @@
 #            or mlx-audio in the kernel's log
 # "ok PART", "FAIL PART: what was seen" or, for a part that cannot be
 # judged because one before it failed, "skip PART: needs PART". Exits 0
-# only when every part is ok. --keep DIR copies the serial log
-# (serial.txt), the picture (playing.png) and the WAV file (voyager.wav)
+# only when every part is ok. --keep DIR copies the serial log (as it
+# came, serial-raw.txt, and without the line editor's redraws,
+# serial.txt), the picture (playing.png) and the WAV file (voyager.wav)
 # to DIR. Without /dev/kvm, QEMU, python3 or WebKit's tree
 # (projects/webkit/upstream: the image has Voyager.app only where it is)
 # it prints "skip: REASON" and exits 0.
@@ -128,7 +131,7 @@ big=$(mktemp -d "$repo_root/mlx-out/check_brix_voyager_sound.XXXXXX")
 qemu_pid=
 server_pid=
 cleanup() {
-    exec 3>&- 2> /dev/null || true
+    { exec 3>&-; } 2> /dev/null || true
     [[ -n "$qemu_pid" ]] && kill "$qemu_pid" 2> /dev/null || true
     [[ -n "$qemu_pid" ]] && wait "$qemu_pid" 2> /dev/null || true
     [[ -n "$server_pid" ]] && kill "$server_pid" 2> /dev/null || true
@@ -140,12 +143,12 @@ began=$SECONDS
 # The copy of the image with the login's log on the console and Voyager's
 # entry with the variables.
 services=projects/brix/settings/init/services
-sed -e '$a log = console' "$services/login.service" > "$work/login.service"
+sed -e '$a log = console' "$services/login.service" > "$work/login.service" || { echo "FAIL no login.service made from $services/login.service" >&2; exit 1; }
 grep -q '^exec = sentinel .*--runtime-dir /temporary/users$' "$work/login.service" || { echo "FAIL login.service is not the shipped one" >&2; exit 1; }
-sed -e "s|^Exec=voyager |Exec=env $variables /system/share/apps/Voyager.app/voyager |" projects/desktop/apps/Voyager.app/app.ini > "$work/app.ini"
+sed -e "s|^Exec=voyager |Exec=env $variables /system/share/apps/Voyager.app/voyager |" projects/desktop/apps/Voyager.app/app.ini > "$work/app.ini" || { echo "FAIL no app.ini made from projects/desktop/apps/Voyager.app/app.ini" >&2; exit 1; }
 grep -q "^Exec=env $variables /system/share/apps/Voyager.app/voyager %u\$" "$work/app.ini" || { echo "FAIL Voyager.app's app.ini is not the shipped one" >&2; exit 1; }
 mlx-out/bin/brix-image --add "$image" "$big/brix.img" "settings/init/services/login.service=$work/login.service" \
-    "share/apps/Voyager.app/app.ini=$work/app.ini" > /dev/null
+    "share/apps/Voyager.app/app.ini=$work/app.ini" > /dev/null || { echo "FAIL brix-image --add did not put login.service and app.ini into a copy of $image" >&2; exit 1; }
 
 # The page and its video at a short address: this check's HTTP server on
 # the host, which the guest reaches at 10.0.2.2 (QEMU's user network).
@@ -228,14 +231,16 @@ last() {
 # (the system bus's log among it).
 unasked() { output | sed '/^@@ [0-9]*$/,/^@@ [0-9]* ended$/d'; }
 # run NAME COMMAND: COMMAND typed on the serial shell; what it printed
-# goes to $work/NAME. False when its end is not seen within 20 s.
+# goes to $work/NAME. False when its end is not seen within 20 s, or QEMU
+# has ended: nobody reads the FIFO then, and the write fails (SIGPIPE, let
+# through, would end this script without a word).
 marks=0
 run() {
     marks=$(( marks + 1 ))
     # (A command put in the background ends with its "&", not a ";".)
     local separator=";"
     [[ $2 == *"&" ]] && separator=""
-    printf '%s\r' "echo @@ $marks; $2$separator echo @@ $marks ended" >&3
+    (trap '' PIPE; printf '%s\r' "echo @@ $marks; $2$separator echo @@ $marks ended" >&3) 2> /dev/null || return 1
     await "^@@ $marks ended\$" 20 || return 1
     output | sed -n "/^@@ $marks\$/,/^@@ $marks ended\$/p" | sed '1d;$d' | grep -a -v '^$' > "$work/$1" || true
 }
@@ -304,8 +309,8 @@ part_voyager() {
     monitor "sendkey ret 30"
     await '^voyager: tab [0-9]* loaded: voyager://about' 60 || { seen="no loaded start page: $(last '^voyager: \|^map: \|^focus: \|^rights: ')"; return 1; }
 }
-# The screen as QEMU dumped it while the title said tone:playing (a PPM:
-# its pixels are read as they are) written as $work/playing.png; prints
+# The screen as QEMU dumped it once the title had said tone:playing (a
+# PPM: its pixels are read as they are) written as $work/playing.png; prints
 # how many of its pixels are the magenta of the video's test picture
 # (ffmpeg's testsrc, with a bar of it: some 9000 pixels, and nothing else
 # on the screen has the color), nothing when there is no whole picture.
@@ -332,11 +337,14 @@ part_page() {
         return 1
     fi
     # The picture, at once: the video is four seconds long. It is taken
-    # again until it shows the video or the video is over, so that a FAIL
-    # speaks of the four seconds and not of one moment. (The page's
-    # background, green while the video plays, is not asked for: in some
-    # runs, seen with the host busy, Voyager leaves it white until the
-    # end.)
+    # again until it shows the video or the title says that the video is
+    # over (15 s at the most), so that a FAIL speaks of the four seconds
+    # and not of one moment. The last one may come after the end, when the
+    # video's last picture stays on the screen: a picture here shows that
+    # the video is painted, and the media trace, asked below, that it
+    # played. (The page's background, green while the video plays, is not
+    # asked for: in some runs, seen with the host busy, Voyager leaves it
+    # white until the end.)
     local shown shots=0 over='^voyager: title tone:\(ended\|error\):[0-9]*$' deadline=$(( SECONDS + 15 ))
     while true; do
         rm -f "$work/playing.ppm"
@@ -357,12 +365,16 @@ part_page() {
         seen="$title (the video is 4 s long): $(last '^media: ')"
         return 1
     fi
+    if ! output | to_end grep -a -q '^media: ended, [1-9][0-9]* frames shown, '; then
+        seen="the media trace does not say that the video was shown to its end: $(last '^media: ')"
+        return 1
+    fi
     if [[ -z $shown ]]; then
-        seen="no picture of the screen while the title said tone:playing (the monitor's screendump wrote none that can be read)"
+        seen="no picture of the screen after the title said tone:playing (the monitor's screendump wrote none that can be read)"
         return 1
     fi
     if (( shown < 5000 )); then
-        seen="none of the $shots pictures taken while the title said tone:playing shows the video: the last has $shown pixels of its test picture's magenta"
+        seen="none of the $shots pictures taken from tone:playing to the video's end shows the video: the last has $shown pixels of its test picture's magenta"
         return 1
     fi
 }
@@ -385,15 +397,28 @@ part_bus() {
         seen="Voyager asked the system's bus (/temporary/bus): $(grep "$voyager" "$work/bus.txt" | to_end head -n 1)"
         return 1
     fi
-    # The session's bus: its node, and its own word that it listens there
+    # The session's bus: its node, then its own word that it listens there
     # (no other bus's log can hold that address).
-    if ! grep -q '^bus$' "$work/runtime.txt" || ! output | to_end grep -a -q "^ipc: listening at unix:path=$runtime/bus\$"; then
-        seen="Voyager reached no bus: the session has none of its own ($runtime holds: $(paste -s -d ' ' "$work/runtime.txt"); a bus's line that it listens there: $(last "^ipc: listening at unix:path=$runtime/")), and the system's (/temporary/bus) did not hear of voyager"
+    if ! grep -q '^bus$' "$work/runtime.txt"; then
+        seen="Voyager reached no bus: the session has none of its own ($runtime holds: $(paste -s -d ' ' "$work/runtime.txt")), and the system's (/temporary/bus) did not hear of voyager"
         return 1
     fi
     unasked > "$work/unasked.txt"
-    grep -a -q "$voyager" "$work/unasked.txt" && return 0
-    seen="the session's bus ($runtime/bus) did not hear of voyager: $(grep -a '^ipc: ' "$work/unasked.txt" | tail -n 3 | joined)"
+    if ! grep -a -q "^ipc: listening at unix:path=$runtime/bus\$" "$work/unasked.txt"; then
+        seen="a bus is at $runtime/bus, but its log is not on the serial line (no line that it listens there), so nothing says whether voyager is on it"
+        return 1
+    fi
+    local names name
+    names=$(grep -a "$voyager" "$work/unasked.txt" | cut -d ' ' -f 2 || true)
+    if [[ -z $names ]]; then
+        seen="the session's bus ($runtime/bus) did not hear of voyager: $(grep -a '^ipc: ' "$work/unasked.txt" | tail -n 3 | joined)"
+        return 1
+    fi
+    # What Voyager asked it for: a channel of its own to the sound server.
+    for name in $names; do
+        grep -a -q "^ipc: a direct channel from $name to org\.mlx\.Audio\$" "$work/unasked.txt" && return 0
+    done
+    seen="voyager is on the session's bus ($(joined <<< "$names")), which gave it no direct channel to org.mlx.Audio: $(grep -a 'org\.mlx\.Audio' "$work/unasked.txt" | tail -n 3 | joined || true)"
     return 1
 }
 part_stream() {
@@ -412,7 +437,10 @@ part_tone() {
 }
 part_native() {
     [[ $collected == yes ]] || { seen="the kernel's log was not read: the serial shell did not answer after the video"; return 1; }
-    grep -q '^brixOS: ' "$work/klog.txt" || { seen="/devices/klog is not the kernel's log: $(head -n 2 "$work/klog.txt" | joined)"; return 1; }
+    # The log from its first line on, or a line that is not there says
+    # nothing. (The kernel keeps the first 256 KiB of a boot and drops what
+    # comes after them: LOG_CAPACITY, projects/brix/kernel/console.mlx.)
+    grep -q '^brixOS: kernel at ' "$work/klog.txt" || { seen="/devices/klog is not the kernel's log from its beginning: $(head -n 2 "$work/klog.txt" | joined)"; return 1; }
     if grep -E '^linux call: (voyager|resonance|mlx-audio) ' "$work/klog.txt" > "$work/calls.txt"; then
         seen="$(wc -l < "$work/calls.txt") calls of the Linux layer, the first: $(head -n 2 "$work/calls.txt" | cut -c1-160 | joined)"
         return 1
@@ -463,6 +491,7 @@ judge native voyager
 
 if [[ -n $keep ]]; then
     mkdir -p "$keep"
+    cp "$work/serial.txt" "$keep/serial-raw.txt"
     output > "$keep/serial.txt"
     # (A picture taken before the page failed is kept too.)
     [[ -f $work/playing.png ]] || picture > /dev/null
