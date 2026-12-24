@@ -2363,7 +2363,14 @@ Info.STAGE):
   are the card's own: "gpu: step P1" reads the PowerPlay table from the
   card's ROM, has the ROM's own tables work out the voltages the table
   leaves to the chip, the dividers of every level and the memory
-  arbiter's timings, and changes nothing of the card's. "gpu: step P2"
+  arbiter's timings, and changes nothing of the card's. A table without
+  a record of hard limits, without levels for the link or without pins is
+  taken as Linux takes it (the RX 580 here has none of one of them): the
+  link's levels are then Linux's own six, the memory's clock is held
+  against its highest level, and every voltage against 1300 mV. A refusal
+  is followed by a line with the places of the PowerPlay table's tables
+  and the levels and voltages read so far ("gpu: step P1: the PowerPlay
+  table as read: ..."). "gpu: step P2"
   writes the SMC its table and the arbiter's timings, each read back,
   and switches the SMC's power management on with engine levels and
   voltage control alone, the boot level alone enabled; the memory clock
