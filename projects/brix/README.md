@@ -2364,12 +2364,23 @@ Info.STAGE):
   are the card's own: "gpu: step P1" reads the PowerPlay table from the
   card's ROM, has the ROM's own tables work out the voltages the table
   leaves to the chip, the dividers of every level and the memory
-  arbiter's timings, and changes nothing of the card's. "gpu: step P2"
+  arbiter's timings, and changes nothing of the card's. A table without
+  a record of hard limits, without levels for the link or without pins is
+  taken as Linux takes it (the RX 580 here has no hard limits): the
+  link's levels are then Linux's own six, the memory's clock is held
+  against its highest level, and every voltage against 1300 mV. A refusal
+  is followed by a line with the places of the PowerPlay table's tables
+  and the levels and voltages read so far ("gpu: step P1: the PowerPlay
+  table as read: ..."). "gpu: step P2"
   writes the SMC its table and the arbiter's timings, each read back,
   and switches the SMC's power management on with engine levels and
   voltage control alone, the boot level alone enabled; the memory clock
   is not set (the arbiter's table is the one part of the memory side the
-  SMC cannot do without). "gpu: step P3" enables the highest level alone
+  SMC cannot do without). A
+  message for something the stage does without that the SMC's firmware
+  does not know (its answer 0xfe) is no failure, as under Linux, and the
+  line names it: 0x317, the EDC controller switched off, is known to none
+  of the four SMC firmwares for this card. "gpu: step P3" enables the highest level alone
   and reads the clock back from the SMC ("the engine clock raised: ...
   MHz before, ... MHz now (level ... of the card's table, alone enabled,
   at ... mV set by the SMC)"). Every message's answer is checked. On a
