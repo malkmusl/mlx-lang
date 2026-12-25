@@ -1,6 +1,6 @@
 // The pixels of the pictures the Mlx port's decoders give (PORT.md,
 // "Images"): decoded when somebody first needs them, on the thread that
-// does, once, and kept as long as an image of them is.
+// does, once, and kept while somebody looks at them.
 //
 // WebCore asks its decoder for an image while it paints, on the main
 // thread, unless it has chosen to have the picture decoded on a thread
@@ -15,12 +15,20 @@
 // 1/8 of it: where WebCore says beforehand how large it is drawn
 // (MlxImageDecoder.cpp), and where it does not, when it is drawn
 // (MlxPictureCanvas.h).
+//
+// What nobody looked at for a while is given back, and decoded again when
+// it is drawn again: a page's tiles hold what it shows, and its pictures
+// are drawn only when tiles are painted. Pixels that lie unused go after a
+// minute, and after a few seconds, the longest unused first, where all of
+// them are more than fits the bound (PORT.md, "Memory"). A frame of an
+// animation stays: its decoder goes forward only.
 #pragma once
 
 #include "FloatSize.h"
 #include "IntSize.h"
 #include "PlatformImage.h"
 #include "SharedBuffer.h"
+#include <atomic>
 #include <wtf/Function.h>
 #include <wtf/Lock.h>
 #include <wtf/Seconds.h>
@@ -35,7 +43,7 @@ namespace WebCore {
 // One frame at one size.
 class MlxPicture : public ThreadSafeRefCounted<MlxPicture> {
 public:
-    virtual ~MlxPicture() = default;
+    virtual ~MlxPicture();
 
     // An image of the pixels, which are made when it is first drawn.
     sk_sp<SkImage> image();
@@ -48,6 +56,19 @@ public:
     // pictures leaves processors for the page, and those asked for last
     // first.
     void decodeInTurn();
+
+    // The pixels of IMAGE, when it is a picture's (none else): they stay
+    // as long as what is given here does. (SkImage::peekPixels says where
+    // pixels are and not for how long: those of a picture that is asked so
+    // are never given back.)
+    static SkBitmap pixels(const SkImage&);
+    static bool isOne(const SkImage&);
+
+    // Gives back what nobody looked at for some seconds, whatever the
+    // bound (the memory runs short: MlxMemory.cpp).
+    static void letGoUnused();
+    // The bytes of all pixels that may be given back.
+    static size_t keptBytes();
 
     // Whether IMAGE was made of a file still coming.
     static bool isPartial(const SkImage&);
@@ -70,19 +91,39 @@ public:
     IntSize size() const { return m_size; }
 
 protected:
-    // OPAQUE: nothing in it is see-through, as is known beforehand.
-    MlxPicture(const IntSize&, bool opaque, bool partial);
+    // OPAQUE: nothing in it is see-through, as is known beforehand. AGAIN:
+    // it can be decoded a second time.
+    MlxPicture(const IntSize&, bool opaque, bool partial, bool again);
 
     // Writes the picture's words into the rows of STRIDE bytes at PIXELS;
     // how many rows are there.
     virtual size_t decode(void* pixels, size_t stride) = 0;
 
 private:
+    friend class MlxPictureImage;
+    static void giveBack(bool allUnused);
+    static void giveBackLater() WTF_REQUIRES_LOCK(s_keptLock);
+
     const IntSize m_size;
     Lock m_lock;
     SkImageInfo m_info WTF_GUARDED_BY_LOCK(m_lock);
     SkBitmap m_bitmap WTF_GUARDED_BY_LOCK(m_lock);
+    // (M_INFO says what the pixels turned out to be.)
+    bool m_known WTF_GUARDED_BY_LOCK(m_lock) { false };
     const bool m_partial;
+    // (Cleared for good by a peek at the pixels.)
+    std::atomic<bool> m_again;
+    // The round in which the pixels were asked for last.
+    std::atomic<unsigned> m_used { 0 };
+
+    // The pictures whose pixels may be given back, and what they take.
+    // (Taken after m_lock; the other way round m_lock is only tried.)
+    static Lock s_keptLock;
+    static size_t s_keptBytes WTF_GUARDED_BY_LOCK(s_keptLock);
+    // (Rounds of two seconds, counted while there are any.)
+    static std::atomic<unsigned> s_round;
+    static bool s_roundsRun WTF_GUARDED_BY_LOCK(s_keptLock);
+    bool m_isKept WTF_GUARDED_BY_LOCK(s_keptLock) { false };
 };
 
 // A file's picture, at 1 / 2^SHIFT of its size (the lengths rounded up).

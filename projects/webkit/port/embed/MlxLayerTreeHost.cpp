@@ -27,6 +27,7 @@
 #include "LocalFrame.h"
 #include "LocalFrameView.h"
 #include "LocalFrameViewLayoutContext.h"
+#include "MlxPicture.h"
 #include "NativeImage.h"
 #include "Page.h"
 #include "PlatformDisplay.h"
@@ -1185,17 +1186,26 @@ void MlxLayerTreeHost::setSize(const IntSize& size)
 
 void MlxLayerTreeHost::setVisible(bool visible)
 {
-    if (m_visible.exchange(visible) == visible)
+    if (m_visible.load() == visible)
         return;
+    // (Its tiles first, or the first frame would have none.)
+    if (visible && !m_holdsTiles) {
+        holdTiles(true);
+        updateRendering();
+    }
+    m_visible = visible;
     if (!visible) {
         // (No frame is made until it is shown again: the target and the
-        // filters' results let go, between two frames.)
+        // filters' results let go, between two frames; and the tiles, when
+        // it is not looked at again soon.)
         if (m_compositorQueue) {
             m_compositorQueue->dispatch([this, alive = m_alive] {
-                if (!alive->load())
-                    return;
-                m_target = { };
-                mlxForgetFilterResults();
+                if (alive->load())
+                    forgetBetweenFrames();
+            });
+            RunLoop::mainSingleton().dispatchAfter(tilesHeldUnseen, [this, alive = m_alive, time = ++m_timesHidden] {
+                if (alive->load() && !m_visible.load() && time == m_timesHidden)
+                    holdTiles(false);
             });
         }
         return;
@@ -1207,6 +1217,68 @@ void MlxLayerTreeHost::setVisible(bool visible)
     // (What was wanted while nothing was shown waited for that.)
     m_asked = MonotonicTime::now();
     scheduleFrameLocked();
+}
+
+// The layers' tiles, and the last frame, of a page that nobody sees: let go
+// (a wide window's are some 50 MB), or, HOLDS, wanted again, painted by the
+// next rendering update. A layer has no tiles while what is in it is not to
+// be seen: that is said of every one of them, and taken back to what its
+// owner says.
+void MlxLayerTreeHost::holdTiles(bool holds)
+{
+    if (m_invalidated || m_holdsTiles == holds || !m_compositorQueue)
+        return;
+    m_holdsTiles = holds;
+    {
+        Locker locker { m_layersLock };
+        for (auto& each : m_layers) {
+            Ref layer = each;
+            auto* owner = layer->owner();
+            Locker layerLocker { layer->lock() };
+            layer->setContentsVisible(holds && (!owner || owner->contentsAreVisible()));
+            layer->updateContents(false);
+        }
+    }
+    if (holds)
+        return;
+    m_didChangeLayers = true;
+    flushScene();
+    m_compositionRequired = false;
+    m_compositorQueue->dispatch([this, alive = m_alive] {
+        if (!alive->load() || m_visible.load() || m_gpuGone.load())
+            return;
+        flushCompositingState({ CompositionReason::RenderingUpdate });
+        Locker locker { m_frameLock };
+        m_frame = { };
+        m_frameValid = false;
+        m_frameReadable = false;
+    });
+}
+
+// What the next frame can make again, let go (the compositor's thread,
+// between two frames).
+void MlxLayerTreeHost::forgetBetweenFrames()
+{
+    m_target = { };
+    mlxForgetFilterResults();
+}
+
+// A page that has come to rest keeps its last frame alone: the target, a
+// window's pixels too, is made again for the next one from that. (The
+// compositor's thread, after a frame.)
+void MlxLayerTreeHost::restLater()
+{
+    if (!m_compositorQueue || std::exchange(m_restIsDue, true))
+        return;
+    m_compositorQueue->dispatchAfter(restBegins, [this, alive = m_alive, frames = m_frames.load()] {
+        if (!alive->load())
+            return;
+        m_restIsDue = false;
+        if (m_frames.load() == frames)
+            forgetBetweenFrames();
+        else
+            restLater();
+    });
 }
 
 void MlxLayerTreeHost::setForcedDark(bool dark)
@@ -1247,6 +1319,10 @@ void MlxLayerTreeHost::wantWholeFrame()
 
 void MlxLayerTreeHost::triggerRenderingUpdate()
 {
+    // (Of a page that nobody sees and whose tiles are gone: made when it is
+    // shown again, as WebKit2 has it for every page behind the others.)
+    if (!m_holdsTiles)
+        return;
     if (m_isWaitingForRenderer) {
         if (!std::exchange(m_scheduledWhileWaitingForRenderer, true))
             m_updateWanted = MonotonicTime::now();
@@ -1630,7 +1706,7 @@ private:
         if (m_rest.isEmpty() || target.isClipEmpty())
             return;
         auto mode = paint.asBlendMode();
-        bool sets = image.isOpaque() && image.peekPixels(nullptr) && SkRect::Make(image.bounds()).contains(source)
+        bool sets = image.isOpaque() && (!image.isLazyGenerated() || MlxPicture::isOne(image)) && SkRect::Make(image.bounds()).contains(source)
             && paint.getAlphaf() == 1 && !paint.getColorFilter() && !paint.getImageFilter() && (mode == SkBlendMode::kSrcOver || mode == SkBlendMode::kSrc);
         if (sets && target.isClipRect())
             m_rest.op(target.getDeviceClipBounds(), SkRegion::kDifference_Op);
@@ -2033,6 +2109,8 @@ void MlxLayerTreeHost::renderFrame()
             fprintf(stderr, "compositor frame (%s) flush %.1f wait %.1f paint %.1f ms, tiles %.1f ms, damage %dx%d\n", m_card && m_card->composed() ? "card" : "cpu", record.flush.milliseconds(), record.wait.milliseconds(), record.paint.milliseconds(), record.tiles.milliseconds(), record.damage.width(), record.damage.height());
     }
     countFrame(WTF::move(record));
+    if (!m_onGPU)
+        restLater();
     if (!m_asynchronousReads && handedOver && m_frameReady)
         m_frameReady();
     {

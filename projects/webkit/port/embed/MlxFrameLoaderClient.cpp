@@ -31,6 +31,7 @@
 #include "UserAgent.h"
 #include "UserAgentMlx.h"
 #include "port/embed/MlxDownloads.h"
+#include "port/embed/MlxMemory.h"
 #include <wtf/NeverDestroyed.h>
 #include "Widget.h"
 #include <stdio.h>
@@ -137,6 +138,8 @@ void MlxFrameLoaderClient::dispatchDidReceiveTitle(const StringWithDirection&) {
 void MlxFrameLoaderClient::dispatchDidCommitLoad(std::optional<HasInsecureContent>, std::optional<UsedLegacyTLS>, std::optional<WasPrivateRelayed>)
 {
     MLX_TRACE("committed %s", m_loader->frame().document() ? m_loader->frame().document()->url().string().utf8().data() : "(no document)");
+    if (m_loader->frame().isMainFrame())
+        MlxMemory::pageGone();
 }
 
 void MlxFrameLoaderClient::dispatchDidFailProvisionalLoad(const ResourceError& error, WillContinueLoading willContinueLoading, WillInternallyHandleFailure)
