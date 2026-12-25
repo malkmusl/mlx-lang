@@ -2375,7 +2375,11 @@ Info.STAGE):
   and switches the SMC's power management on with engine levels and
   voltage control alone, the boot level alone enabled; the memory clock
   is not set (the arbiter's table is the one part of the memory side the
-  SMC cannot do without). "gpu: step P3" enables the highest level alone
+  SMC cannot do without). A
+  message for something the stage does without that the SMC's firmware
+  does not know (its answer 0xfe) is no failure, as under Linux, and the
+  line names it: 0x317, the EDC controller switched off, is known to none
+  of the four SMC firmwares for this card. "gpu: step P3" enables the highest level alone
   and reads the clock back from the SMC ("the engine clock raised: ...
   MHz before, ... MHz now (level ... of the card's table, alone enabled,
   at ... mV set by the SMC)"). Every message's answer is checked. On a
