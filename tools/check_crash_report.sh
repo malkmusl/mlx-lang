@@ -368,15 +368,16 @@ grep -q '^  from middle+0x[0-9a-f]* defined at tests/support/crash_report_cc.c:1
 cmp -s "$work/middle.out" "$work/middle.named" || fail "mlx-name-frames changed a report whose frames are all named" "$work/middle.named"
 echo "ok   every report of a program with a build id says it, also one that failed naming its frames, which mlx-name-frames names as the whole one"
 
-# An inline function's copy in an object whose definition another
-# object's replaced is still called by its own object, and still named
-# (a local of the same name).
+# An inline function two objects define: the program has one definition of
+# it, the first object's, and a call from the other object that crashes in
+# it is named as that one, with its file.
 "$work/cc/mlx-cc" -fno-inline -c tests/support/crash_report_inline_a.cpp -o "$work/cc/inline_a.o" 2> "$work/inline.err" || fail "the inline probe does not compile" "$work/inline.err"
 "$work/cc/mlx-cc" -fno-inline -c tests/support/crash_report_inline_b.cpp -o "$work/cc/inline_b.o" 2>> "$work/inline.err" || fail "the inline probe does not compile" "$work/inline.err"
 "$work/cc/mlx-cc" "$work/cc/inline_a.o" "$work/cc/inline_b.o" -o "$work/cc/crash_inline" --dynamic-linker="$loader" 2>> "$work/inline.err" || fail "the inline probe does not link" "$work/inline.err"
 run_cc crash_inline
-grep -q '^  at _Z5twicePi+0x[0-9a-f]* (twice(int\*)) defined at tests/support/crash_report_inline_b.cpp:5$' "$work/crash_inline.out" || fail "the crash in an object's own copy of an inline function is not named" "$work/crash_inline.out"
-echo "ok   an object's own copy of an inline function, replaced as the program's, is named"
+grep -q '^  at _Z5twicePi+0x[0-9a-f]* (twice(int\*)) defined at tests/support/crash_report_inline_a.cpp:4$' "$work/crash_inline.out" || fail "the crash in the program's definition of an inline function, called from another object, is not named" "$work/crash_inline.out"
+grep -q '^  from _Z5fromBPi+0x[0-9a-f]* (fromB(int\*)) defined at tests/support/crash_report_inline_b.cpp:7$' "$work/crash_inline.out" || fail "the caller in the other object is not named" "$work/crash_inline.out"
+echo "ok   the program's one definition of an inline function two objects have is named, called from either"
 
 # At scale: a C++ program of a million and more functions (a generated
 # object of 1,000,000 beside tests/support/crash_report_scale.cpp) that

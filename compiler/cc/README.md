@@ -65,13 +65,13 @@ glibc's) and
 The link is mlx-ld's: mlx-cc compiles the `.c` files into the one
 object, resolves `-L`/`-l` (and adds mlxlibcpp for C++), and then
 runs `mlx-ld` in its own place (execve: the compiler's memory is gone
-before the link starts), handing it the object as it is in memory
-(`compiler/selfhost/object/unit.mlx`, in a memfd: the linker sees the
-same sections, symbols and relocations in the same order, so the
-program is byte for byte what the linker inside mlx-cc made) followed
+before the link starts), handing it the bytes `-c` would have written to
+a file, in a memfd, followed
 by the `.o` and `.a` files in order, `-l:SONAME` for each library the
 program needs, `--dynamic-linker`, `-s`, `-Map` and the `-Wl,-rpath`
-options as they were given. `-rpath DIR` (`-Wl,-rpath,DIR` to mlx-cc;
+options as they were given (so are `-Wl,--no-gc-sections`,
+`-Wl,--print-gc-sections` and `-Wl,--why-live=NAME`: what of the objects
+the program goes without). `-rpath DIR` (`-Wl,-rpath,DIR` to mlx-cc;
 `-rpath=DIR`, `--rpath`) writes DT_RUNPATH, where the dynamic linker
 looks for the program's libraries first: the directories of each
 `-rpath` after those before, `$ORIGIN` the program's own directory
@@ -411,7 +411,7 @@ in `/usr/local/lib/mlx-cc/include`.
 | Types and syntax tree | `types.mlx`, `ast.mlx` |
 | Parser | `cursor.mlx`, `state.mlx`, `scope.mlx`, `decl.mlx`, `initializer.mlx`, `expr.mlx`, `stmt.mlx`, `typing.mlx`, `eval.mlx` |
 | Code | `ir.mlx`, `irgen.mlx` (function bodies through mlx4's LIR and back end, below), `x86.mlx` (instructions), `gen.mlx` (expressions, calls), `genstmt.mlx` (statements, functions: the stack machine) |
-| Object and program | `program.mlx` (linking by name, data area, the relocatable object; the program through mlx-ld), `compiler/ld/main.mlx` (mlx-ld: `compiler/selfhost/object/link.mlx` as a program, the link map), `ar.mlx` (mlx-ar) |
+| Object and program | `parts.mlx` (the functions, variables and literals an object is made of, "Objects in parts", below), `program.mlx` (linking by name, the relocatable object; the program through mlx-ld), `compiler/ld/main.mlx` (mlx-ld: `compiler/selfhost/object/link.mlx` as a program, the link map), `ar.mlx` (mlx-ar) |
 | The C variant | `standard.mlx` (`-std=`: the macros, the keywords) |
 | Prefix snapshots | `snapshot.mlx` (below) |
 | Driver | `main.mlx` |
@@ -427,7 +427,9 @@ less from that area, each eightbyte from the general registers' part or
 the SSE registers' by its class, when all of them still fit the
 registers, and from the stack otherwise, as it takes larger ones
 (`tests/varargstructs.c`, `tests/cpp/varargclasses.cpp`; with objects
-g++ made, `tests/cpp/arglink`). Globals live in the object's `.data`;
+g++ made, `tests/cpp/arglink`). Globals live in the object's `.data`,
+those of zeros in `.bss`, what the program only reads in `.rodata`
+("Objects in parts", below);
 a name of another object is a relocation of the standard kinds
 (`R_X86_64_PLT32` for a call, `PC32` for an address, `64` for one held
 by data), and a unit's long double and wide integer initializers that
@@ -466,6 +468,43 @@ each frame's function. (A line table of every statement's line is not
 written yet; the marks are where it would come from.) `-s` (or
 `--strip-all`, `-Wl,-s`) leaves the tables out. `-Wl,-Map=FILE` writes
 the functions by their offsets in the code.
+
+### Objects in parts
+
+Every function, variable, table (a virtual one, a `switch`'s, a floating
+constant) and literal of an object is a part of its own (`parts.mlx`): a
+symbol with its size and alignment, nameless for what has no name, and a
+reference from one to another is a relocation by that symbol, with the
+distance from its start (one past an array's end names the array, a
+label's address its function). So the linker can leave out what the
+program does not reach, take one of several weak definitions with all
+that only it needs, and place equal literals once
+(`compiler/selfhost/object/relocatable.mlx` says the form;
+`parts_check.mlx` beside it holds an object to it, and
+`tests/928_object_parts_runtime.mlx` that program to objects with one
+mistake each). An object with file-level asm is not divided: that text
+may count on what lies beside it.
+
+What an object holds of all that a file names:
+
+- functions and variables with external linkage; those with
+  `__attribute__((used))` (or `retain`), `static` ones too, which the
+  linker keeps as well; what an explicit instantiation names;
+- anything else when something made refers to it: a static function or
+  variable, an inline one, a literal, a vtable. An inline function whose
+  every call was made in place is not made, and no `__func__` is text in
+  the object unless the function reads it;
+- but an inline function or variable whose declaration and body stand in
+  two files is made wherever the body is seen, called or not: another
+  file may have only the declaration and still use it
+  (`tests/cpp/apartunits`). C++ calls that program wrong
+  ([dcl.inline]), other compilers forgive it as long as one object holds
+  the function, and WebKit's `FooInlines.h` lean on it.
+
+`.rodata` holds literals, tables and the objects declared `const` whose
+bytes are their value: no `mutable` or `volatile` member, no constructor
+or initializer that runs (`tests/cpp/constantparts.cpp`). A const hidden
+in a C typedef is not seen: such an object is in `.data`.
 
 ### Prefix snapshots
 
@@ -1262,7 +1301,9 @@ each predefines; `tests/netdb.c` holds mlxlibc's `inet_ntop`,
 `getaddrinfo` and `getnameinfo` to glibc's on addresses (names depend on
 the machine), and `tests/libc.c` its `strtod` of long hexadecimal
 fractions and subnormals. Each program of `tests/diagnostics` is refused
-with the message in its `NAME.error`.
+with the message in its `NAME.error`. The programs' objects are held to
+the form of an object in parts, and `objectparts.o`'s symbols to what an
+object holds.
 
 `tools/check_cc_projects.sh` builds real projects with it: zlib 1.3.1
 (its `test/example.c` passes, on mlxlibc and, with `--host-libc`, on

@@ -40,7 +40,13 @@
 #   - separate compilation: every program again from objects (-c, one
 #     per .c file; the second file through an archive mlx-ar made, found
 #     by -L and -l) linked by mlx-cc, printing the same on mlxlibc (the
-#     default) and on the host's libc (--host-libc).
+#     default) and on the host's libc (--host-libc);
+#   - those objects are divided into parts as relocatable.mlx says
+#     (compiler/selfhost/object/parts_check.mlx), but for those with
+#     file-level asm, which no linker may take apart; objectparts.o holds
+#     the statics marked `used`, those something refers to and no others,
+#     no text of a function's name nobody reads, and const objects among
+#     what is only read.
 #
 #   tools/check_cc.sh [compiler]
 set -euo pipefail
@@ -276,6 +282,29 @@ for name in "${programs[@]}"; do
     cmp -s "$tests/$name.expected" "$work/sep/$name.host.out" || fail "$name from objects on the host's libc prints otherwise: $(diff "$tests/$name.expected" "$work/sep/$name.host.out" | to_end head -12)"
 done
 echo "ok   -c, mlx-ar, -L and -l: the ${#programs[@]} programs built from objects and archives run alike, on mlxlibc and on the host's libc"
+
+# What the objects are made of.
+"$compiler" --quiet compiler/selfhost/object/parts_check.mlx -o "$work/parts_check" || fail "parts_check does not build"
+answer=$("$work/parts_check" "$work"/sep/*.o) || fail "an object is not divided as it must be: $answer"
+whole=()
+for name in "${programs[@]}"; do
+    one=$("$work/parts_check" "$work/sep/$name.o") || fail "$name.o: $one"
+    [[ $one == "1 divided, 0 whole" ]] || whole+=("$name")
+done
+[[ "${whole[*]}" == "bootasm fileasm" ]] || fail "the objects not divided are those of ${whole[*]}, not bootasm's and fileasm's (their asm stands outside functions)"
+nm "$work/sep/objectparts.o" > "$work/objectparts.nm"
+for wanted in 't keptFunction' 'd keptVariable' 'r keptText' 'r texts' 'r handlers' 'R limits' 'W unreferenced'; do
+    grep -q " $wanted\$" "$work/objectparts.nm" || fail "objectparts.o lacks '$wanted': $(cat "$work/objectparts.nm")"
+done
+for name in droppedFunction droppedVariable; do
+    ! grep -q " $name\$" "$work/objectparts.nm" || fail "objectparts.o has $name, which nothing refers to"
+done
+strings -d "$work/sep/objectparts.o" > "$work/objectparts.texts"
+grep -qx "main" "$work/objectparts.texts" || fail "objectparts.o lacks the text of main's __func__"
+for text in droppedFunction unreferenced; do
+    ! grep -qF "$text" "$work/objectparts.texts" || fail "objectparts.o holds the text '$text' among its data, which nothing reads"
+done
+echo "ok   the objects are divided into parts ($answer), and hold what is referred to or marked used, no more"
 # -MD, -MMD, -MF, -MT: the dependency file make and mlx build read.
 mkdir -p "$work/deps"
 printf '#include "deps.h"\nint main(void) { return VALUE; }\n' > "$work/deps/main.c"

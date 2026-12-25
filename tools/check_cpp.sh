@@ -6,8 +6,9 @@
 # output in NAME.expected, which g++ -std=c++17's build of the same
 # program printed when the test was written: first on mlxlibc as loader
 # and C library (mlx-cc's default: the libc/ build_mlxlibcpp.sh puts
-# beside it), then built with --host-libc on the system's C library. Needs
-# mlx-out/bin/compiler/mlx4 (tools/bootstrap.sh).
+# beside it), then built with --host-libc on the system's C library, from
+# an object divided into parts (compiler/selfhost/object/parts_check.mlx).
+# Needs mlx-out/bin/compiler/mlx4 (tools/bootstrap.sh).
 set -u
 cd "$(dirname "$0")/.."
 
@@ -160,6 +161,34 @@ for name in _ZTV4Used _ZN4Used5valueEv _Z7doubledi _Z9quarteredi _Z6halvedIiEi; 
     [[ " $symbols" == *" $name "* ]] || fail "inlinereach.o lacks $name"
 done
 echo "ok   an object holds the inline functions and vtables its code and data refer to, no others"
+
+# An inline function whose every call was made in place is in no object
+# when it is declared where it is defined: a file that calls it has it.
+"$cc" -c -o "$work/reached.o" "$tests/inlinereach.cpp" 2> "$work/reach.err" || fail "-c of inlinereach.cpp: $(head -3 "$work/reach.err")"
+symbols=$(nm "$work/reached.o" | awk '{ print $NF }' | sort | tr '\n' ' ')
+[[ " $symbols" != *" _Z7doubledi "* ]] || fail "inlinereach.o has doubled, whose every call was made in place"
+# Declared in another file than its body, it is made though every call was
+# made in place (apartunits/a.cpp): a file with the declaration alone
+# calls it (b.cpp), as WebCore's do that include Foo.h without FooInlines.h.
+"$cc" -c -o "$work/apartunits_a.o" "$tests/apartunits/a.cpp" 2> "$work/apartunits.err" || fail "-c of apartunits/a.cpp: $(head -3 "$work/apartunits.err")"
+"$cc" -c -o "$work/apartunits_b.o" "$tests/apartunits/b.cpp" 2>> "$work/apartunits.err" || fail "-c of apartunits/b.cpp: $(head -3 "$work/apartunits.err")"
+for object in "a.o apartunits_b.o" "b.o apartunits_a.o"; do
+    "$cc" -x c++ -o "$work/apartunits" "$work/apartunits_${object%% *}" "$work/${object#* }" 2>> "$work/apartunits.err" || fail "linking apartunits: $(head -3 "$work/apartunits.err")"
+    "$work/apartunits" > "$work/apartunits.out" || fail "apartunits exits with $?"
+    cmp -s "$tests/apartunits/expected" "$work/apartunits.out" || fail "apartunits prints otherwise (expected < > got): $(diff "$tests/apartunits/expected" "$work/apartunits.out" | head -6)"
+done
+symbols=$(nm "$work/apartunits_a.o" | awk '{ print $NF }' | sort | tr '\n' ' ')
+[[ " $symbols" != *" _Z6hiddeni "* ]] || fail "apartunits_a.o has hidden, declared and defined in one file, whose every call was made in place"
+echo "ok   an inline function whose every call was made in place is made for other files only when they may have its declaration alone"
+
+# What the program only reads is in the section for it, and what it
+# writes, though const, is not (constantparts.cpp).
+"$cc" -c -o "$work/constantparts.o" "$tests/constantparts.cpp" 2> "$work/constantparts.err" || fail "-c of constantparts.cpp: $(head -3 "$work/constantparts.err")"
+nm "$work/constantparts.o" > "$work/constantparts.nm"
+for wanted in 'R plain' 'R table' 'R names' 'r squares' 'r _ZN9shared<d>9shared<d>E' 'D counting' 'D holding' 'D watched' 'D counted' 'd constant' 'B computed' 'b made' 'B zeros'; do
+    grep -qF " $wanted" "$work/constantparts.nm" || fail "constantparts.o has not '$wanted': $(grep -F " ${wanted#* }" "$work/constantparts.nm")"
+done
+echo "ok   const objects of constant value are read-only, those with a mutable member or made at run time are not"
 
 # Statics of inline functions and templates, and inline variables: one
 # object for the program across separately compiled files.
@@ -385,15 +414,20 @@ printf '#pragma once\n#define LOCAL 2\n' > "$s/second/local.h"
 grep -q "not used (another command line" "$s/unit.err" || fail "a snapshot of other options is taken: $(head -3 "$s/unit.err")"
 echo "ok   prefix snapshots: not taken when a header changed, the include search would find another or the options differ"
 
-# The same programs on the system's C library (--host-libc).
+# The same programs on the system's C library (--host-libc), each from an
+# object, which is divided into parts as relocatable.mlx says.
+"$compiler" --quiet compiler/selfhost/object/parts_check.mlx -o "$work/parts_check" || fail "parts_check does not build"
 mkdir -p "$work/host"
 for name in "${programs[@]}"; do
     flags=()
     [[ -f "$tests/$name.flags" ]] && read -r -a flags < "$tests/$name.flags"
-    "$cc" --host-libc "${flags[@]}" -o "$work/host/$name" "$tests/$name.cpp" 2> "$work/host/$name.cc" || fail "$name does not compile with --host-libc: $(head -5 "$work/host/$name.cc")"
+    "$cc" --host-libc "${flags[@]}" -c -o "$work/host/$name.o" "$tests/$name.cpp" 2> "$work/host/$name.cc" || fail "$name does not compile with --host-libc: $(head -5 "$work/host/$name.cc")"
+    answer=$("$work/parts_check" "$work/host/$name.o") || fail "an object is not divided as it must be: $answer"
+    "$cc" --host-libc "${flags[@]}" -x c++ -o "$work/host/$name" "$work/host/$name.o" 2>> "$work/host/$name.cc" || fail "$name does not link with --host-libc: $(head -5 "$work/host/$name.cc")"
+    rm -f "$work/host/$name.o"
     run "$name" "$work/host/$name" "$work/host/$name.out"
     cmp -s "$tests/$name.expected" "$work/host/$name.out" || fail "$name on the system's C library prints otherwise (expected < > got): $(diff "$tests/$name.expected" "$work/host/$name.out" | head -12)"
 done
-echo "ok   the ${#programs[@]} programs built with --host-libc run alike on the system's C library"
+echo "ok   the ${#programs[@]} programs built with --host-libc from objects, divided into parts, run alike on the system's C library"
 
 echo "check_cpp.sh: all checks passed"

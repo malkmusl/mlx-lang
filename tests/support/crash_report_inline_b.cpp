@@ -1,6 +1,6 @@
-// tools/check_crash_report.sh: the crash is in this object's copy of the
-// inline twice(), which crash_report_inline_a.cpp's replaced as the
-// program's definition; the report must still name it.
+// tools/check_crash_report.sh: the crash is in the inline twice() called
+// from here, which is crash_report_inline_a.cpp's in the program; the
+// report must name that one and this caller.
 #include <stdio.h>
 inline int twice(int *p) { return *p * 2; }
 int fromA(int *p);
