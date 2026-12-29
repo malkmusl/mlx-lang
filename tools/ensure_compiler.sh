@@ -1513,6 +1513,27 @@ follows_borrows() {
     [[ $works == 1 ]]
 }
 
+# Whether $1 reads blocks (Smart Threads step L5; spec/00-language/
+# blocks.xml), which std.owned's List takes in `each`: a literal and a
+# trailing block, the type parameters a call leaves out, a match of an open
+# error union against several error sets, and each of the two codes by one
+# place it refuses. tests/run_blocks.sh holds every fixture.
+reads_blocks() {
+    local probe fixture place output works=1
+    passes_tests "$1" threads/block_trailing_runtime threads/block_infer_runtime threads/error_match_open_runtime threads/owned_list_each_runtime || return 1
+    probe=$(mktemp -d mlx-out/probe.XXXXXX)
+    for place in \
+        "e4016_block_type.mlx:5:4: error: MLX-E4016: a block cannot be returned" \
+        "e6009_block_moves_capture.mlx:15:17: error: MLX-E6009: \`b\` cannot be moved"; do
+        fixture=${place%%:*}
+        output=$("$1" --quiet "tests/threads/$fixture" -o "$probe/refused" 2>&1) && works=0
+        [[ "$output" == *"tests/threads/$place"* ]] || works=0
+        [[ $works == 1 ]] || break
+    done
+    rm -rf -- "$probe"
+    [[ $works == 1 ]]
+}
+
 # Whether the programs $1 builds of tests/NAME.mlx, for each NAME after
 # it, all exit 13: the probes of the lowering's faults below, each a test
 # that a compiler with the fault refuses or runs wrong.
@@ -1824,6 +1845,7 @@ probes=(
     "tells_thread_locals|builtin.thread_locals (whether a threadlocal has a lowering where the program is built)"
     "types_memory_classes|the memory classes: @immutable, @shared, @owned, @local and @sealed as types, @threadClass, std.shared, @shared places through their addresses, a module-level var through init (MLX-E7011, MLX-E7010)"
     "follows_borrows|the borrows: a view into a class-qualified value kept where it is declared (MLX-E6007), the value standing still while one is in use (MLX-E6008), in generic instances too, and std.owned"
+    "reads_blocks|blocks: \`@Block(fn(A...) -> R)\`, \`|x| { ... }\` as an argument and after a call, the type parameters a call leaves out (MLX-E4016, MLX-E6009), errors of any set in \`!T\`, and std.owned.List.each"
     "casts_bytes_to_words|@bitCast between bytes in memory and a float, a bool, an enum, an address, an optional or a wide integer (the value, not the bytes' address)"
     "lowers_enum_tags_at_their_type|@intFromEnum lowered as a number of the enum's tag type (an enum(i8)'s -2 below 0)"
     "types_loop_values|a loop used as a value typed where its breaks are (a local of its body, two words, a ?struct) and checked as a loop"
