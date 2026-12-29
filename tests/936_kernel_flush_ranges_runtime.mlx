@@ -18,11 +18,18 @@
 //   not asked ends the interrupt and does nothing else;
 // - x2APIC's command is written behind MFENCE and LFENCE, in every
 //   command: its register does not wait for the stores before it;
+// - while one processor has the others stand still (holdOthers), each of
+//   them, whether it runs a program, waits for the kernel or waits for a
+//   change of its own, says so, does nothing of its own, and still
+//   answers what was asked of it before; let go, all go on; and at the
+//   system's end (stopOthers) each stops wherever it is. Four host
+//   threads, some hundred holds;
 // - /system/settings/translation-tags: nothing without it, `on` from the
 //   next look on and taken out at the start, `always` from the start,
 //   `off` for good, and nothing at all on a processor without PCID.
 // Exits 13.
 const std = @import("std")
+const threads = @import("std.thread")
 const crash = @import("std.crash")
 const layout = @import("../projects/brix/layout.mlx")
 const memory = @import("../projects/brix/kernel/memory.mlx")
@@ -30,6 +37,7 @@ const process = @import("../projects/brix/kernel/process.mlx")
 const processors = @import("../projects/brix/kernel/processors.mlx")
 const console = @import("../projects/brix/kernel/console.mlx")
 const cpu = @import("../projects/brix/kernel/cpu.mlx")
+const clock = @import("../projects/brix/kernel/clock.mlx")
 const smp = @import("../projects/brix/kernel/smp.mlx")
 const vfs = @import("../projects/brix/kernel/vfs.mlx")
 const Bytes = @import("../projects/brix/kernel/bytes.mlx").Bytes
@@ -54,7 +62,7 @@ fn say(text: []const u8) -> void { _ = std.io.writeAll(std.io.stdout(), text) }
 
 // ---- the processors' instructions, written down ----
 
-var mine: usize = 0
+threadlocal var mine: usize = 0
 var pcid = false
 var cr3: [CPUS]usize = undefined
 // Since `quiet`: the pages dropped one by one, CR3 written, the commands
@@ -92,6 +100,12 @@ fn one(op: usize, a1: usize) -> isize {
         if a1 == 0x802 { return @intCast(isize, apicOf(mine)) }
     } else if op == layout.Op.INB {
         return 0xFF
+    } else if op == layout.Op.PAUSE {
+        _ = unsafe { linux.syscall0(24) }
+    } else if op == layout.Op.STOP {
+        // (It never comes back.)
+        @atomicStore(bool, &halted[mine], true, release)
+        while true { _ = unsafe { linux.syscall0(34) } }
     }
     return 0
 }
@@ -125,6 +139,7 @@ fn two(op: usize, a1: usize, a2: usize) -> isize {
     if op == layout.Op.CPUID && a1 == 1 && pcid { return @intCast(isize, 1) << 49 }
     if op == layout.Op.WRMSR && a1 == 0x830 {
         if !fenced() { unfenced += 1 }
+        if together { arrives(a2) }
         if sent < commands.length { commands[sent] = a2 }
         sent += 1
     }
@@ -369,6 +384,185 @@ fn command() -> u8 {
     return 0
 }
 
+// ---- holds, and the system's end ----
+
+const TOGETHER: usize = 4
+// Four threads at once: the commands arrive, and what each processor has
+// waiting at its local APIC (HOLD and up, a bit a vector; the last is
+// STOP).
+var together = false
+var waiting: [CPUS]usize = undefined
+var halted: [CPUS]bool = undefined
+// How much each program did, and what went wrong.
+var moved: [CPUS]usize = undefined
+var fails: usize = 0
+var here: usize = 0
+threadlocal var seed: usize = 88172645463325252
+
+fn chance(below: usize) -> usize {
+    seed ^= seed << 13
+    seed ^= seed >> 7
+    seed ^= seed << 17
+    return (seed >> 11) % below
+}
+
+fn arrives(command_: usize) -> void {
+    const bit = @intCast(usize, 1) << @intCast(u6, (command_ & 0xFF) - layout.Vector.WAKE)
+    var id: usize = 0
+    while id < TOGETHER {
+        if (if command_ & OTHERS == OTHERS { id != mine } else { command_ >> 32 == apicOf(id) }) { _ = @atomicRmw(usize, &waiting[id], or, bit, release) }
+        id += 1
+    }
+}
+
+// The program runs with interrupts on: what waits is taken (the highest
+// vector first, as the processor does, or the other), as trap.mlx has it.
+fn interrupts() -> void {
+    const STOP = @intCast(usize, 1) << @intCast(u6, layout.Vector.STOP - layout.Vector.WAKE)
+    const HOLD = @intCast(usize, 1) << @intCast(u6, layout.Vector.HOLD - layout.Vector.WAKE)
+    const FLUSHES = @intCast(usize, 1) << @intCast(u6, FLUSH - layout.Vector.WAKE)
+    while true {
+        const now = @atomicLoad(usize, &waiting[mine], acquire)
+        const first = if now & FLUSHES != 0 && now & HOLD != 0 { if chance(2) == 0 { FLUSHES } else { HOLD } } else if now & FLUSHES != 0 { FLUSHES } else if now & HOLD != 0 { HOLD } else if now & STOP != 0 { STOP } else { @intCast(usize, 0) }
+        if first == 0 { return }
+        _ = @atomicRmw(usize, &waiting[mine], and, ~first, acq_rel)
+        if first == FLUSHES { smp.flushHere(mine) } else if first == HOLD { smp.holdHere() } else { smp.stopHere() }
+    }
+}
+
+// One processor's program and its calls: it computes, comes to the
+// kernel, or changes its space and waits for the others.
+fn program(id: usize) -> void {
+    mine = id
+    seed += id * 7919
+    _ = spaces[0].activate(&sets[0])
+    _ = @atomicRmw(usize, &here, add, 1, release)
+    while true {
+        interrupts()
+        _ = @atomicRmw(usize, &moved[mine], add, 1, release)
+        const what = chance(8)
+        if what < 4 {
+            _ = unsafe { linux.syscall0(24) }
+        } else {
+            var asked: Mask = undefined
+            smp.lock(mine)
+            const number = if what < 6 { @intCast(usize, 0) } else { smp.noteFlush(spaces[0], &sets[0], AT, AT + (1 + chance(40)) * P, &asked) }
+            smp.unlockToUser()
+            if number != 0 && !smp.waitFlush(mine, number, &asked, 1 << 42) { @atomicStore(usize, &fails, 1, release) }
+        }
+    }
+}
+
+fn now() -> usize { return clock.system().monotonic() }
+
+const SECOND: usize = 1000000000
+
+fn holds() -> u8 {
+    const time = clock.system()
+    time.*.hertz = 3 * SECOND
+    time.*.shift = 32
+    time.*.scale = (SECOND << 32) / time.*.hertz
+    time.*.bootCounter = cpu.Cpu.timestamp()
+    machine(TOGETHER, true, TOGETHER - 1)
+    smp.armFlush()
+    smp.armHold()
+    sets[0].clear()
+    var id: usize = 0
+    while id < CPUS {
+        waiting[id] = 0
+        halted[id] = false
+        moved[id] = 0
+        id += 1
+    }
+    together = true
+    memory.forgetActive(0)
+    _ = spaces[0].activate(&sets[0])
+    var made: [TOGETHER]threads.RawThread = undefined
+    id = 1
+    while id < TOGETHER {
+        memory.forgetActive(id)
+        if unsafe { threads.spawnRawInto(threads.Start.default(program, id), &made[id]) } != threads.Spawned.started { return 80 }
+        id += 1
+    }
+    while @atomicLoad(usize, &here, acquire) < TOGETHER - 1 { _ = unsafe { linux.syscall0(24) } }
+    var still: usize = 0
+    var round: usize = 0
+    while round < 400 {
+        var turns = chance(40)
+        while turns > 0 {
+            interrupts()
+            _ = unsafe { linux.syscall0(24) }
+            turns -= 1
+        }
+        smp.lock(0)
+        // Asked, and no interrupt sent for it before the hold is over.
+        var asked: Mask = undefined
+        const number = smp.noteFlush(spaces[0], &sets[0], AT, AT + P, &asked)
+        // (A fifth of a second is all a processor is given: a host that
+        // has its thread wait longer is not wrong.)
+        const all = smp.holdOthers() == 0
+        var before: [TOGETHER]usize = undefined
+        id = 1
+        while id < TOGETHER {
+            before[id] = @atomicLoad(usize, &moved[id], acquire)
+            id += 1
+        }
+        const until = now() + 20 * SECOND
+        while !smp.flushed(number, &asked) {
+            if now() > until { return 81 }
+            _ = unsafe { linux.syscall0(24) }
+        }
+        if all {
+            still += 1
+            turns = 20
+            while turns > 0 {
+                _ = unsafe { linux.syscall0(24) }
+                turns -= 1
+            }
+            // (One step at most: its interrupt came in the middle of it.)
+            id = 1
+            while id < TOGETHER {
+                if @atomicLoad(usize, &moved[id], acquire) > before[id] + 1 { return 82 }
+                id += 1
+            }
+        }
+        smp.releaseOthers()
+        smp.unlockToUser()
+        // They go on.
+        id = 1
+        while id < TOGETHER {
+            const from = @atomicLoad(usize, &moved[id], acquire)
+            while @atomicLoad(usize, &moved[id], acquire) == from {
+                interrupts()
+                if now() > until { return 83 }
+                _ = unsafe { linux.syscall0(24) }
+            }
+            id += 1
+        }
+        if @atomicLoad(usize, &fails, acquire) != 0 { return 84 }
+        round += 1
+    }
+    if still < 20 { return 85 }
+    // The end: each of them stops, whatever it is at.
+    smp.lock(0)
+    var asked: Mask = undefined
+    _ = smp.noteFlush(spaces[0], &sets[0], AT, AT + P, &asked)
+    _ = smp.stopOthers()
+    const until = now() + 20 * SECOND
+    id = 1
+    while id < TOGETHER {
+        while !@atomicLoad(bool, &halted[id], acquire) {
+            if now() > until { return 86 }
+            _ = unsafe { linux.syscall0(24) }
+        }
+        id += 1
+    }
+    if unfenced != 0 { return 87 }
+    together = false
+    smp.armFlush()
+    return 0
+}
+
 // ---- the setting ----
 
 const SETTING = "/system/settings/translation-tags\x00"
@@ -444,7 +638,15 @@ fn setting() -> u8 {
     return if !memory.tagsOn() && length() == 3 { 0 } else { 76 }
 }
 
+// (The whole process: the processors that stopped are threads that never
+// return.)
 pub fn main() -> u8 {
+    const result = checks()
+    _ = unsafe { linux.syscall1(231, @intCast(usize, result)) }
+    return result
+}
+
+fn checks() -> u8 {
     if layout.Memory.KERNEL_VIRTUAL != VIEW {
         say("tests/run_std_modules.sh builds this test, with the kernel's view of memory at 0x100000000000\n")
         return 1
@@ -486,8 +688,9 @@ pub fn main() -> u8 {
     sets[1].clear()
     var result = ranges()
     if result == 0 { result = command() }
+    if result == 0 { result = holds() }
     if result == 0 { result = setting() }
     if result != 0 { return result }
-    say("the pages of a change are dropped one by one up to 32, everything above; one command where most processors are asked and all are the kernel's\n")
+    say("the pages of a change are dropped one by one up to 32, everything above; one command where most processors are asked and all are the kernel's; one that stands still answers\n")
     return 13
 }

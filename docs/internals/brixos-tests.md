@@ -322,7 +322,11 @@ kernel unpacks only the chunks that are read or run.
   command to all the others where more than half are asked and every
   processor of the machine is known to run this kernel, else one to each,
   in both modes of the local APIC (x2APIC's command register behind the
-  two fences it needs); and the setting
+  two fences it needs); on four threads, a processor that another one has
+  stand still while a display's mode is set: it answers what was asked of
+  it, does nothing else, goes on when it is let go, and stops at the
+  system's end, whether it runs a program, waits for the kernel or waits
+  for a change of its own; and the setting
   `/system/settings/translation-tags` over several starts: `on` left in
   it is never followed by a start, which empties the file.
 - `tests/926_kernel_chunk_waits_runtime.mlx`: a fault on a chunk that
