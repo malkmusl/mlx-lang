@@ -26,6 +26,9 @@
 #   - traps, at the same levels: compiled without a word, ended by its
 #     crash report with the reason given here, and not by a status of its
 #     own;
+#   - reports: what std.crash says of a program that breaks in a task or a
+#     loop (tests/threads/task_reports.mlx): the line of the program the
+#     task was spawned at or the loop begun, by whatever thread it ran;
 #   - `--report=threads` lists the variables a task reaches in std's modules
 #     too, which no warning names;
 #   - the tag of a union is looked at in a program that runs tasks and in
@@ -201,6 +204,31 @@ traps() {
     done
 }
 
+# reports CASE WORDS...: tests/threads/task_reports.mlx, told CASE, ends
+# with a crash report that has every WORDS (a pattern) in a line, on pools
+# of several sizes, and says that it was in a task or a loop and that this
+# was spawned or begun at the line marked `here: CASE`.
+reports() {
+    local case=$1 level how turn words line status good
+    shift
+    line=$(grep -n "here: $case\$" "$t/task_reports.mlx" | cut -d: -f1)
+    for level in -O0 -O2; do
+        good=1
+        for how in 0 1 6 1 6; do
+            status=0
+            timeout 60 env -i XDG_STATE_HOME="$work/state" XDG_RUNTIME_DIR="$work/runtime" MLX_TASK_WORKERS="$how" "$work/task_reports$level" "$case" > "$work/said" 2>&1 || status=$?
+            [[ $status -ge 128 && $status -lt 192 ]] || { echo "     with $how workers it exited $status"; good=0; }
+            for words in '^  in a \(task\|parallel loop\)' "^  \(spawned\|begun\) at $t/task_reports.mlx:.* at $t/task_reports.mlx:$line\$" "$@"; do
+                if ! grep -q -e "$words" "$work/said"; then
+                    echo "     with $how workers it does not say '$words': $(head -c 900 "$work/said")"
+                    good=0
+                fi
+            done
+        done
+        if [[ $good -eq 1 ]]; then pass "the report of a break in a task: $case $level"; else fail "the report of a break in a task: $case $level"; fi
+    done
+}
+
 # ---------------------------------------------------------------------------
 # Scopes and tasks: results, errors, cancelling, the arena, the sugar.
 runs task_scope_sum_runtime
@@ -214,6 +242,17 @@ runs task_cancel_before_start_runtime
 runs task_arena_runtime
 runs task_allocates_runtime
 traps task_joined_twice_trap "std.task: a task was joined that had been joined already"
+
+# ---------------------------------------------------------------------------
+# A program that breaks in a task. (An arena of 64 KiB has room for some
+# bytes less than 64 KiB of values; a worker's for 1 GiB.)
+if built task_reports -O0 && built task_reports -O2; then
+    reports task ': crashed: arithmetic exception$'
+    reports loop ': crashed: arithmetic exception$'
+    reports reduce ': crashed: arithmetic exception$'
+    reports arena "the values' arena is full: 64 KiB of values.*; in a parallel loop, which runs on a worker (an arena of 1 GiB) or on the thread whose scope or loop it is (64 KiB))$"
+    reports deep 'the stack ran out, a recursion without end?' ' tasks deep on this stack$'
+fi
 
 # ---------------------------------------------------------------------------
 # The loops, against the same work done one after another.
