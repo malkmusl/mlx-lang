@@ -6189,11 +6189,13 @@ departs from the design and why.
   best of 4 to 22 rounds, so two lines may come from different moments).
   The machine has 4 processors and other work kept them busy; the
   measuring process ran with its scheduling group at nice -15, ahead of
-  that work. At the usual priority, the load at 23, the same loop showed
-  no speedup at all (460.7 ms serial, 435.7 ms with three workers). So
-  these are what the pool can reach, not what it gives under load, and
-  not decision 5.14's measurement, which asks for a quiet machine and
-  Nebula's blur. A spawn and join 0.17 us on one thread (a call of the
+  that work. At the usual priority, the load between 6 and 23,
+  nothing can be told: the plain loop alone took from 186 to 461 ms, and
+  the parallel ones 149 to 488 ms beside it, now below it, now
+  above. So these are what the pool can reach, not what it gives under
+  load, and not decision 5.14's measurement, which asks for a quiet
+  machine and Nebula's blur (its 5% with one worker is not shown here
+  either). A spawn and join 0.17 us on one thread (a call of the
   same function 7 ns), 0.37 us with a worker that takes some; 4096 tiles
   of 44 us in a plain loop 178.0 ms, as a parallel loop with no thread
   177.8 ms, with one worker 91.8 ms (1.94 times as fast), with three 56.1
