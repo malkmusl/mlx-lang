@@ -19,9 +19,11 @@
 //              an assignment of what a borrow in scope was made from
 //              (moved, dropped, assigned); two borrows of one owner, one
 //              of them mutable, in one argument list or literal; a
-//              borrow and a move of one owner in one argument list; a
-//              borrow given back over a `defer` that changes what it was
-//              made from (givenBack).
+//              borrow and a move of one owner in one argument list; an
+//              operand that borrows an owner beside another operand of
+//              the same expression in which that owner is changed or
+//              moved (operandsEnd); a borrow given back over a `defer`
+//              that changes what it was made from (givenBack).
 //   MLX-E6007  a borrow as the right side of an assignment (assigned), as
 //              a member of an owner's literal (ownerMember), as a result
 //              whose anchors are not all parameters, or of an owner type
@@ -49,6 +51,9 @@ const MAX_BLOCKS: usize = 256
 const MAX_LISTS: usize = 16
 const MAX_ENTRIES: usize = 64
 const MAX_DEFERRED: usize = 256
+const MAX_EXPRESSIONS: usize = 32
+const MAX_OPERANDS: usize = 128
+const MAX_USES: usize = 512
 
 pub const E6007: u16 = 6007
 pub const E6008: u16 = 6008
@@ -146,6 +151,26 @@ var entry_use: [MAX_ENTRIES]u8 = undefined
 // follows is the moved value itself.)
 var entry_open: [MAX_ENTRIES]bool = undefined
 
+// The expressions being read, one in another, each with the operands read
+// so far that borrow something (their values, and whether each is a
+// binding or its address: `steady`), and what was changed and moved while
+// the operands of the outermost one are read: each binding a mutable use
+// stands for, each binding moved. An operand's own uses are those between
+// `operand_first` and `operand_last`.
+var expression_depth: usize = 0
+var expression_operands: [MAX_EXPRESSIONS]usize = undefined
+var expression_uses: [MAX_EXPRESSIONS]usize = undefined
+var expression_refusals: [MAX_EXPRESSIONS]usize = undefined
+var expression_next: [MAX_EXPRESSIONS]usize = undefined
+var operand_count: usize = 0
+var operand_value: [MAX_OPERANDS]Value = undefined
+var operand_steady: [MAX_OPERANDS]bool = undefined
+var operand_first: [MAX_OPERANDS]usize = undefined
+var operand_last: [MAX_OPERANDS]usize = undefined
+var use_count: usize = 0
+var use_binding: [MAX_USES]usize = undefined
+var use_moves: [MAX_USES]bool = undefined
+
 // What the `defer`s in force change when they run: the bindings each
 // mutable use, move and drop in their bodies stands for, by symbol (an
 // anchor made in the body, LOADED, is made again where the value is that
@@ -164,6 +189,9 @@ pub fn begin() -> void {
     refusal_count = 0
     list_depth = 0
     entry_count = 0
+    expression_depth = 0
+    operand_count = 0
+    use_count = 0
     over = false
 }
 
@@ -194,6 +222,13 @@ pub fn leaveBlock() -> void {
     var index: usize = 0
     while index < binding_count {
         if binding_gone[index] != NONE && binding_gone[index] > block_depth { binding_gone[index] = NONE }
+        index += 1
+    }
+    // (A block in an operand: what was changed of its own bindings is gone
+    // with them; what they stand for was noted beside them.)
+    index = 0
+    while index < use_count {
+        if use_binding[index] != NONE && use_binding[index] >= binding_count { use_binding[index] = NONE }
         index += 1
     }
     // (A block of a `defer`'s own body runs when that `defer` does.)
@@ -312,8 +347,12 @@ fn declare(symbol: usize, name: []const u8, flags: u8) -> usize {
     return index
 }
 
+// (What a `for` goes over is held by a binding without a name: it is
+// called after what it was made from.)
 fn nameOf(binding: usize) -> []const u8 {
-    unsafe { return @ptrFromInt([*]const u8, binding_name_pointer[binding])[0..binding_name_length[binding]] }
+    var named = binding
+    while binding_name_length[named] == 0 && binding_parent_count[named] != 0 { named = binding_parents[named * MAX_PARENTS] }
+    unsafe { return @ptrFromInt([*]const u8, binding_name_pointer[named])[0..binding_name_length[named]] }
 }
 
 // A binding something can be borrowed from comes into scope.
@@ -564,6 +603,18 @@ fn refuse(code: u16, node: usize) -> ?*Refusal {
 const BOUND: []const u8 = ": a borrow is bound where it is declared"
 const STAYS: []const u8 = ": an owner built around a borrow stays in the function that built it"
 const IN_USE: []const u8 = ", a view into it, is in use"
+const GONE_OVER: []const u8 = "a `for` goes over a view into it"
+
+// Who borrows what is changed, moved or assigned: the binding `other`, or
+// the `for` that goes over it.
+fn putHolder(refusal: *Refusal, other: usize) -> void {
+    if binding_name_length[other] == 0 {
+        put(refusal, GONE_OVER)
+        return
+    }
+    putName(refusal, nameOf(other))
+    put(refusal, IN_USE)
+}
 
 // `const name = value`: when the value is a borrow, the local is a borrow
 // binding of what the value was made from; its index (NONE: no borrow).
@@ -612,47 +663,50 @@ pub fn dropped(binding: usize, node: usize) -> void {
 // `until` and those behind that have a drop; `dropping`: it is its drop.
 fn changedBy(binding: usize, node: usize, until: usize, dropping: bool) -> void {
     noteDeferred(binding)
+    noteUse(binding, false)
+    // (A binding with a name is told before the one a `for` holds.)
+    var holder = NONE
+    var changed = NONE
     var other: usize = 0
     while other < binding_count {
-        if other >= until && binding_flags[other] & DROPS == 0 {
-            other += 1
-            continue
-        }
-        if binding_flags[other] & BORROW != 0 && other != binding && !comesFrom(binding, other) {
-            // What the two share: the binding itself, or an ancestor of both.
-            var shared = NONE
-            if comesFrom(other, binding) {
-                shared = binding
-            } else {
-                var at: usize = 0
-                while at < binding_count && shared == NONE {
-                    if at != other && standsFor(binding, at) && comesFrom(other, at) { shared = at }
-                    at += 1
-                }
-            }
-            if shared != NONE {
-                const refusal = refuse(E6008, node)
-                if refusal != null {
-                    putName(refusal.?, nameOf(shared))
-                    put(refusal.?, " is changed ")
-                    if dropping {
-                        put(refusal.?, "by the drop of ")
-                        putName(refusal.?, nameOf(binding))
-                        put(refusal.?, " ")
-                    } else if shared != binding {
-                        put(refusal.?, "through ")
-                        putName(refusal.?, nameOf(binding))
-                        put(refusal.?, " ")
-                    }
-                    put(refusal.?, "while ")
-                    putName(refusal.?, nameOf(other))
-                    put(refusal.?, IN_USE)
-                }
-                return
+        const judged = other < until || binding_flags[other] & DROPS != 0
+        if judged && binding_flags[other] & BORROW != 0 && other != binding && !comesFrom(binding, other) {
+            const shared = sharedByUse(binding, other)
+            if shared != NONE && (holder == NONE || binding_name_length[holder] == 0) {
+                holder = other
+                changed = shared
             }
         }
         other += 1
     }
+    if holder == NONE { return }
+    const refusal = refuse(E6008, node)
+    if refusal == null { return }
+    putName(refusal.?, nameOf(changed))
+    put(refusal.?, " is changed ")
+    if dropping {
+        put(refusal.?, "by the drop of ")
+        putName(refusal.?, nameOf(binding))
+        put(refusal.?, " ")
+    } else if changed != binding {
+        put(refusal.?, "through ")
+        putName(refusal.?, nameOf(binding))
+        put(refusal.?, " ")
+    }
+    put(refusal.?, "while ")
+    putHolder(refusal.?, holder)
+}
+
+// What a mutable use of `binding` changes that `other` was made from: the
+// binding itself, or an ancestor of both (NONE: nothing).
+fn sharedByUse(binding: usize, other: usize) -> usize {
+    if comesFrom(other, binding) { return binding }
+    var at: usize = 0
+    while at < binding_count {
+        if at != other && standsFor(binding, at) && comesFrom(other, at) { return at }
+        at += 1
+    }
+    return NONE
 }
 
 // `binding` is moved, dropped by an explicit `deinit`, or assigned, at
@@ -661,6 +715,7 @@ fn changedBy(binding: usize, node: usize, until: usize, dropping: bool) -> void 
 pub fn moved(binding: usize, node: usize, how: u8) -> void {
     if binding == NONE { return }
     noteDeferred(binding)
+    noteUse(binding, true)
     if binding_flags[binding] & BORROW != 0 && binding_flags[binding] & OWNER != 0 && how != ASSIGNED {
         const refusal = refuse(E6007, node)
         if refusal != null {
@@ -676,26 +731,24 @@ pub fn moved(binding: usize, node: usize, how: u8) -> void {
     } else {
         binding_gone[binding] = block_depth
     }
+    var holder = NONE
     var other: usize = 0
     while other < binding_count {
-        if binding_flags[other] & BORROW != 0 && other != binding && comesFrom(other, binding) {
-            const refusal = refuse(E6008, node)
-            if refusal != null {
-                putName(refusal.?, nameOf(binding))
-                if how == MOVED {
-                    put(refusal.?, " is moved while ")
-                } else if how == DROPPED {
-                    put(refusal.?, " is dropped while ")
-                } else {
-                    put(refusal.?, " is assigned while ")
-                }
-                putName(refusal.?, nameOf(other))
-                put(refusal.?, IN_USE)
-            }
-            return
-        }
+        if binding_flags[other] & BORROW != 0 && other != binding && comesFrom(other, binding) && (holder == NONE || binding_name_length[holder] == 0) { holder = other }
         other += 1
     }
+    if holder == NONE { return }
+    const refusal = refuse(E6008, node)
+    if refusal == null { return }
+    putName(refusal.?, nameOf(binding))
+    if how == MOVED {
+        put(refusal.?, " is moved while ")
+    } else if how == DROPPED {
+        put(refusal.?, " is dropped while ")
+    } else {
+        put(refusal.?, " is assigned while ")
+    }
+    putHolder(refusal.?, holder)
 }
 
 // `value` is the right side of an assignment at `node`; `variable`: the
@@ -938,6 +991,115 @@ pub fn listEnd(node: usize) -> void {
         first += 1
     }
     entry_count = start
+}
+
+// ---------------------------------------------------------------------------
+// The operands of one expression. While a value that borrows an owner is
+// held for the operands after it (the slice `list.items()` for the index
+// of `list.items()[grow(&list)]`, the address `box.getMut().*.n` for the
+// right side of an assignment to it), it is bound nowhere, so no binding
+// stands in the way of the change.
+
+// An expression whose operands are held beside each other begins: a call,
+// a literal, an index, a range of a slice, an operator, an assignment.
+pub fn operandsBegin() -> void {
+    if expression_depth == MAX_EXPRESSIONS {
+        over = true
+        return
+    }
+    if expression_depth == 0 { use_count = 0 }
+    expression_operands[expression_depth] = operand_count
+    expression_uses[expression_depth] = use_count
+    expression_next[expression_depth] = use_count
+    expression_refusals[expression_depth] = refusal_count
+    expression_depth += 1
+}
+
+// An operand of the innermost expression was read: what was changed and
+// moved since the one before is its own. `steady`: the value is what a
+// binding holds, or the address of a binding or of a part of one. It
+// stays what it is whatever changes there, and only a move of the binding
+// leaves it behind.
+pub fn operand(value: Value, steady: bool) -> void {
+    if expression_depth == 0 { return }
+    const at = expression_depth - 1
+    const first = expression_next[at]
+    expression_next[at] = use_count
+    if !isBorrow(value) { return }
+    if operand_count == MAX_OPERANDS {
+        over = true
+        return
+    }
+    operand_value[operand_count] = value
+    operand_steady[operand_count] = steady
+    operand_first[operand_count] = first
+    operand_last[operand_count] = use_count
+    operand_count += 1
+}
+
+// The innermost expression ends at `node`: refused when an operand is a
+// borrow of what another one changes or moves, at any depth in it.
+pub fn operandsEnd(node: usize) -> void {
+    if expression_depth == 0 { return }
+    expression_depth -= 1
+    // (What a rule about one of the operands said already is not said
+    // again of the whole.)
+    var said = refusal_count != expression_refusals[expression_depth]
+    var index = expression_operands[expression_depth]
+    while index < operand_count && !said {
+        var use = expression_uses[expression_depth]
+        while use < use_count && !said {
+            const own = use >= operand_first[index] && use < operand_last[index]
+            if !own && use_binding[use] != NONE && (use_moves[use] || !operand_steady[index]) && madeFrom(operand_value[index], use_binding[use]) {
+                said = true
+                const refusal = refuse(E6008, node)
+                if refusal != null {
+                    putName(refusal.?, nameOf(use_binding[use]))
+                    put(refusal.?, if use_moves[use] { " is moved" } else { " is changed" })
+                    put(refusal.?, " by one operand of the expression in which another borrows it")
+                }
+            }
+            use += 1
+        }
+        index += 1
+    }
+    operand_count = expression_operands[expression_depth]
+}
+
+fn madeFrom(value: Value, binding: usize) -> bool {
+    if value.wide { return true }
+    var index: usize = 0
+    while index < value.count {
+        if comesFrom(value.parents[index], binding) { return true }
+        index += 1
+    }
+    return false
+}
+
+// `binding` is changed, or moved (`moves`), in the operand being read: it
+// is noted, and with a change all it stands for.
+fn noteUse(binding: usize, moves: bool) -> void {
+    if expression_depth == 0 { return }
+    if moves {
+        addUse(binding, true)
+        return
+    }
+    follow(binding, 0, READING)
+    var at: usize = 0
+    while at <= binding {
+        if reached[at] { addUse(at, false) }
+        at += 1
+    }
+}
+
+fn addUse(binding: usize, moves: bool) -> void {
+    if use_count == MAX_USES {
+        over = true
+        return
+    }
+    use_binding[use_count] = binding
+    use_moves[use_count] = moves
+    use_count += 1
 }
 
 // ---------------------------------------------------------------------------
