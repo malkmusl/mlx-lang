@@ -1,0 +1,161 @@
+// Where a reader finds the watched programs, and the system's own lists
+// of processes and their threads, on brixOS (find.mlx is Linux's;
+// std.taskwatch is what a reader calls).
+//
+// A watched program has a listener node; what opens it is a channel over
+// which the program hands out its memory object, without the right to
+// write it (os.brixos.mlx).
+const brix = @import("../../../bootstrap/os/brix.mlx")
+const fs = @import("../../../bootstrap/fs.mlx")
+const text = @import("../../../bootstrap/text.mlx")
+const time = @import("../../../bootstrap/time.mlx")
+const layout = @import("./layout.mlx")
+const names = @import("./names.mlx")
+const seen = @import("./seen.mlx")
+
+const DIRECTORY: []const u8 = "/temporary/mlx/tasks"
+// How long a program may take to answer, in nanoseconds: its thread that
+// does only wakes, sends and sleeps again.
+const PATIENCE: usize = 500000000
+
+pub fn programs(into: []seen.Program) -> usize {
+    var path: [64]u8 = undefined
+    _ = text.zeroTerminated(&path, 64, DIRECTORY)
+    const directory = fs.open(&path, 0, 0)
+    if !fs.isValid(directory) { return 0 }
+    var records: [4096]u8 = undefined
+    var reader = fs.entries(directory, &records, 4096)
+    var entry: fs.Entry = undefined
+    var count: usize = 0
+    while fs.nextEntry(&reader, &entry) {
+        const node = entry.name.pointer[0..entry.name.length]
+        var end: usize = 0
+        const pid = names.split(node, "", &end)
+        // (Who is over answers nobody: what is left of it is its node.)
+        if pid == 0 || end > layout.NAME || !runs(pid) { continue }
+        if count < into.length { seen.setProgram(&into[count], node[0..end], pid, true) }
+        count += 1
+    }
+    _ = fs.close(directory)
+    return count
+}
+
+pub fn runs(pid: usize) -> bool {
+    const process = brix.processOpen(@intCast(u32, pid))
+    if process > 0 { _ = brix.close(@intCast(u32, process)) }
+    // (Another user's is not this one's to open, and there.)
+    return process > 0 || process == -brix.Status.no_right
+}
+
+pub fn open(program: *const seen.Program) -> usize {
+    var path: [128]u8 = undefined
+    var length = text.append(&path, 0, 128, DIRECTORY)
+    length = text.append(&path, length, 128, "/")
+    length = text.append(&path, length, 128, seen.nameOf(program))
+    length = text.append(&path, length, 128, "-")
+    length = text.appendUnsigned(&path, length, 128, @intCast(usize, program.*.pid))
+    const opened = brix.open(0, path[0..length], brix.Open.READ, 0)
+    if opened <= 0 { return 0 }
+    const channel = @intCast(u32, opened)
+    const object = take(channel)
+    _ = brix.close(channel)
+    if object == 0 { return 0 }
+    const address = brix.mapObject(object, 0, layout.SIZE, 0)
+    // (The mapping holds the memory, after the program too.)
+    _ = brix.close(object)
+    return if address > 0 { @bitCast(usize, address) } else { 0 }
+}
+
+// The handle that comes over `channel`, or 0.
+fn take(channel: u32) -> u32 {
+    const deadline = @intCast(usize, time.monotonicNanoseconds()) + PATIENCE
+    var bytes: [4]u8 = undefined
+    var handles: [1]u32 = [1]u32{ 0 }
+    var sizes: [2]u32 = [2]u32{ 0, 0 }
+    while true {
+        const got = brix.receive(channel, bytes[0..4], handles[0..1], &sizes)
+        if got >= 0 { return if sizes[1] == 1 { handles[0] } else { 0 } }
+        if got != -brix.Status.would_block && got != -brix.Status.interrupted { return 0 }
+        var items: [1]brix.WaitItem = undefined
+        items[0] = brix.WaitItem.{ .handle = channel, .want = brix.State.READABLE | brix.State.PEER_GONE, .seen = 0, .reserved = 0 }
+        const waited = brix.wait(items[0..1], deadline)
+        if waited < 0 && waited != -brix.Status.interrupted { return 0 }
+        if waited >= 0 && items[0].seen & brix.State.READABLE == 0 { return 0 }
+    }
+    return 0
+}
+
+pub fn close(address: usize) -> void { unsafe { _ = brix.unmap(address, layout.SIZE) } }
+
+const MOST_AT_ONCE: usize = 256
+
+pub fn threads(pid: usize, into: []seen.SystemThread) -> usize {
+    const process = brix.processOpen(@intCast(u32, pid))
+    if process <= 0 { return 0 }
+    var records: [MOST_AT_ONCE]brix.ThreadRecord = undefined
+    const got = brix.threadList(records[0..MOST_AT_ONCE], @bitCast(usize, process))
+    _ = brix.close(@intCast(u32, process))
+    if got <= 0 { return 0 }
+    const count = @bitCast(usize, got)
+    var at: usize = 0
+    while at < count && at < MOST_AT_ONCE && at < into.length {
+        const record = records[at]
+        into[at] = seen.SystemThread.{
+            .id = record.id,
+            .state = stateOf(&record),
+            .why = whyOf(record.waiting),
+            .processor = @intCast(u32, if record.processor != brix.ThreadRecord.NO_PROCESSOR { record.processor } else { record.lastProcessor }),
+            .name = record.name,
+            .time = record.time,
+            .ready = record.kernelWaitTime,
+            .turns = @intCast(u64, record.switches),
+            .word = if record.waiting == brix.ThreadRecord.WAIT_MEMORY { record.waitingFor } else { 0 },
+            .call = seen.NO_CALL,
+            .reserved = 0,
+        }
+        at += 1
+    }
+    return count
+}
+
+fn stateOf(record: *const brix.ThreadRecord) -> u32 {
+    if record.*.flags & brix.ThreadRecord.SUSPENDED != 0 { return seen.STOPPED }
+    const state = @intCast(u32, record.*.state)
+    if state == brix.ProcessState.RUNNING { return seen.RUNS }
+    if state == brix.ProcessState.READY { return seen.READY }
+    if state == brix.ProcessState.STOPPED { return seen.STOPPED }
+    if state == brix.ProcessState.ENDED { return seen.OVER }
+    return seen.SLEEPS
+}
+
+fn whyOf(why: u8) -> u32 {
+    if why == brix.ThreadRecord.WAIT_MEMORY { return seen.WHY_MEMORY }
+    if why == brix.ThreadRecord.WAIT_SLEEP { return seen.WHY_TIME }
+    if why == brix.ThreadRecord.WAIT_HANDLES { return seen.WHY_HANDLES }
+    return if why == 0 { seen.WHY_UNKNOWN } else { seen.WHY_KERNEL }
+}
+
+pub fn processes(into: []seen.SystemProcess) -> usize {
+    var records: [brix.PROCESSES_MOST]brix.ProcessRecord = undefined
+    const got = brix.processList(&records, brix.PROCESSES_MOST)
+    if got <= 0 { return 0 }
+    var own: brix.ProcessRecord = undefined
+    var path: [16]u8 = undefined
+    const user = if brix.processSelf(&own, path[0..0]) >= 0 { own.user } else { 0 }
+    var at: usize = 0
+    var count: usize = 0
+    while at < @bitCast(usize, got) && at < brix.PROCESSES_MOST {
+        const record = &records[at]
+        at += 1
+        // (Another user's threads are not this one's to see.)
+        if record.*.state == brix.ProcessState.ENDED || user != 0 && record.*.user != user { continue }
+        if count < into.length {
+            into[count].pid = record.*.pid
+            into[count].user = record.*.user
+            into[count].name = record.*.name
+            into[count].name[31] = 0
+        }
+        count += 1
+    }
+    return count
+}

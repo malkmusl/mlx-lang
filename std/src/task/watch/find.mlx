@@ -1,0 +1,226 @@
+// Where a reader finds the watched programs, and the system's own lists
+// of processes and their threads, on Linux (find.brixos.mlx is brixOS's;
+// std.taskwatch is what a reader calls).
+const linux = @import("../../../bootstrap/os/linux.mlx")
+const host = @import("../../../bootstrap/os/host.mlx")
+const fs = @import("../../../bootstrap/fs.mlx")
+const text = @import("../../../bootstrap/text.mlx")
+const process = @import("../../../bootstrap/os/linux/process.mlx")
+const diagnostics = @import("../../diagnostics.mlx")
+const layout = @import("./layout.mlx")
+const names = @import("./names.mlx")
+const seen = @import("./seen.mlx")
+
+const EXTENSION: []const u8 = ".tasks"
+const NO_SUCH_PROCESS: isize = -3
+// The clock ticks of /proc/PID/task/TID/stat a second (USER_HZ), in
+// nanoseconds.
+const TICK: u64 = 10000000
+
+// The watched programs that this user may read, into `into`: how many
+// there are (more than it holds: it did not fit). One that is over stays
+// until a program of its name starts again.
+pub fn programs(into: []seen.Program) -> usize {
+    var path: [4096]u8 = undefined
+    const length = diagnostics.runtimeDirectory(&path, "tasks")
+    if length == 0 { return 0 }
+    path[length] = 0
+    const directory = fs.open(&path, fs.DIRECTORY | linux.O_CLOEXEC, 0)
+    if !fs.isValid(directory) { return 0 }
+    var records: [4096]u8 = undefined
+    var reader = fs.entries(directory, &records, 4096)
+    var entry: fs.Entry = undefined
+    var count: usize = 0
+    while fs.nextEntry(&reader, &entry) {
+        const file = entry.name.pointer[0..entry.name.length]
+        var end: usize = 0
+        const pid = names.split(file, EXTENSION, &end)
+        if pid == 0 || end > layout.NAME { continue }
+        if count < into.length { seen.setProgram(&into[count], file[0..end], pid, runs(pid)) }
+        count += 1
+    }
+    _ = fs.close(directory)
+    return count
+}
+
+pub fn runs(pid: usize) -> bool { return process.kill(@bitCast(isize, pid), 0) != NO_SUCH_PROCESS }
+
+// The memory `program` shares, mapped to read: 0 when there is none.
+pub fn open(program: *const seen.Program) -> usize {
+    var path: [4096]u8 = undefined
+    var length = diagnostics.runtimeDirectory(&path, "tasks")
+    if length == 0 || length + 128 > 4096 { return 0 }
+    length = text.append(&path, length, 4095, "/")
+    length = text.append(&path, length, 4095, seen.nameOf(program))
+    length = text.append(&path, length, 4095, "-")
+    length = text.appendUnsigned(&path, length, 4095, @intCast(usize, program.*.pid))
+    length = text.append(&path, length, 4095, EXTENSION)
+    path[length] = 0
+    const file = linux.open(&path, linux.O_RDONLY | linux.O_NOFOLLOW | linux.O_CLOEXEC, 0)
+    if file < 0 { return 0 }
+    // (A file shorter than the memory ends a reader that touches the rest;
+    // one of another user's is not this program's.)
+    var status: fs.Stat = undefined
+    var address: usize = 0
+    if fs.fileStatus(fs.File.{ .descriptor = file }, &status) == 0 && @intCast(usize, status.size) == layout.SIZE && @intCast(usize, status.user) == host.userId() { address = linux.mapShared(file, layout.SIZE, false) }
+    linux.close(file)
+    return address
+}
+
+pub fn close(address: usize) -> void { unsafe { linux.munmap(address, layout.SIZE) } }
+
+// The threads of the process `pid`, into `into`, by their ids: how many
+// there are, 0 when the system does not say.
+pub fn threads(pid: usize, into: []seen.SystemThread) -> usize {
+    var path: [96]u8 = undefined
+    var start = text.append(&path, 0, 95, "/proc/")
+    start = text.appendUnsigned(&path, start, 95, pid)
+    start = text.append(&path, start, 95, "/task")
+    path[start] = 0
+    const directory = fs.open(&path, fs.DIRECTORY | linux.O_CLOEXEC, 0)
+    if !fs.isValid(directory) { return 0 }
+    start = text.append(&path, start, 95, "/")
+    var records: [4096]u8 = undefined
+    var reader = fs.entries(directory, &records, 4096)
+    var entry: fs.Entry = undefined
+    var count: usize = 0
+    while fs.nextEntry(&reader, &entry) {
+        const id = numberOf(entry.name.pointer[0..entry.name.length])
+        if id == 0 { continue }
+        if count < into.length {
+            const length = text.append(&path, start, 80, entry.name.pointer[0..entry.name.length])
+            if !readThread(&path, length, id, &into[count]) { continue }
+        }
+        count += 1
+    }
+    _ = fs.close(directory)
+    return count
+}
+
+fn numberOf(digits: []const u8) -> usize {
+    var at: usize = 0
+    const value = numberAt(digits, &at)
+    return if digits.length != 0 && at == digits.length { @intCast(usize, value) } else { 0 }
+}
+
+// The number at `at`, after spaces and a sign.
+fn numberAt(line: []const u8, at: *usize) -> u64 {
+    while at.* < line.length && (line[at.*] == 32 || line[at.*] == 9 || line[at.*] == 45) { at.* += 1 }
+    var value: u64 = 0
+    while at.* < line.length && line[at.*] >= 48 && line[at.*] <= 57 {
+        value = value *% 10 +% @intCast(u64, line[at.*] - 48)
+        at.* += 1
+    }
+    return value
+}
+
+// The thread whose directory is at `path` (`length` bytes, with room
+// behind): false when it ended in between.
+fn readThread(path: [*]u8, length: usize, id: usize, into: *seen.SystemThread) -> bool {
+    var bytes: [1024]u8 = undefined
+    const line = part(path, length, "/stat", &bytes, 1023)
+    if line.length == 0 { return false }
+    into.* = seen.noThread()
+    into.*.id = @intCast(u32, id)
+    // (`TID (NAME) STATE PPID ...`; a name may have parentheses in it.)
+    var opens: usize = 0
+    while opens < line.length && line[opens] != 40 { opens += 1 }
+    var closes = line.length
+    while closes > opens && line[closes - 1] != 41 { closes -= 1 }
+    if closes <= opens + 1 { return false }
+    var at = opens + 1
+    while at < closes - 1 && at - opens - 1 < 16 {
+        into.*.name[at - opens - 1] = line[at]
+        at += 1
+    }
+    at = closes + 1
+    if at >= line.length { return false }
+    into.*.state = stateOf(line[at])
+    at += 1
+    // (Field 4 on: user and system time are 14 and 15, the processor 39.)
+    var field: usize = 4
+    var ticks: u64 = 0
+    while field <= 39 && at < line.length {
+        const value = numberAt(line, &at)
+        if field == 14 || field == 15 { ticks += value }
+        if field == 39 { into.*.processor = @intCast(u32, value & 0xFFFF) }
+        field += 1
+    }
+    into.*.time = ticks *% TICK
+    // (Nanoseconds run, nanoseconds ready and not run, turns; where the
+    // system keeps them.)
+    const run = part(path, length, "/schedstat", &bytes, 1023)
+    if run.length != 0 {
+        at = 0
+        const ran = numberAt(run, &at)
+        if ran != 0 { into.*.time = ran }
+        into.*.ready = numberAt(run, &at)
+        into.*.turns = numberAt(run, &at)
+    }
+    // The system call it is in: a number, or "running".
+    const call = part(path, length, "/syscall", &bytes, 1023)
+    if call.length != 0 && call[0] >= 48 && call[0] <= 57 {
+        at = 0
+        into.*.call = @intCast(u32, numberAt(call, &at) & 0xFFFF)
+        into.*.why = whyOf(into.*.call)
+    }
+    if into.*.why == seen.WHY_UNKNOWN && into.*.state == seen.SLEEPS { into.*.why = seen.WHY_KERNEL }
+    return true
+}
+
+// What a call that waits waits for.
+fn whyOf(call: u32) -> u32 {
+    if call == 202 || call == 449 { return seen.WHY_MEMORY }
+    if call == 35 || call == 230 { return seen.WHY_TIME }
+    if call == 7 || call == 23 || call == 232 || call == 270 || call == 271 || call == 281 || call == 441 || call == 426 { return seen.WHY_HANDLES }
+    if call == 0 || call == 1 || call == 19 || call == 20 || call == 43 || call == 45 || call == 47 || call == 288 { return seen.WHY_INPUT }
+    if call == 61 || call == 247 { return seen.WHY_PROCESS }
+    return seen.WHY_KERNEL
+}
+
+fn stateOf(letter: u8) -> u32 {
+    if letter == 82 { return seen.RUNS }
+    if letter == 84 || letter == 116 { return seen.STOPPED }
+    if letter == 90 || letter == 88 { return seen.OVER }
+    return seen.SLEEPS
+}
+
+fn part(path: [*]u8, length: usize, name: []const u8, into: [*]u8, capacity: usize) -> []const u8 {
+    path[text.append(path, length, 95, name)] = 0
+    const read = fs.readFile(path, into, capacity)
+    return into[0..if read > capacity { capacity } else { read }]
+}
+
+// This user's processes that have a program of their own, into `into`:
+// how many there are.
+pub fn processes(into: []seen.SystemProcess) -> usize {
+    const directory = fs.open("/proc\x00".pointer, fs.DIRECTORY | linux.O_CLOEXEC, 0)
+    if !fs.isValid(directory) { return 0 }
+    const user = host.userId()
+    var records: [4096]u8 = undefined
+    var reader = fs.entries(directory, &records, 4096)
+    var entry: fs.Entry = undefined
+    var count: usize = 0
+    while fs.nextEntry(&reader, &entry) {
+        const pid = numberOf(entry.name.pointer[0..entry.name.length])
+        if pid == 0 { continue }
+        var path: [96]u8 = undefined
+        var length = text.append(&path, 0, 95, "/proc/")
+        length = text.append(&path, length, 60, entry.name.pointer[0..entry.name.length])
+        path[length] = 0
+        var status: fs.Stat = undefined
+        if fs.status(&path, &status) != 0 || user != 0 && @intCast(usize, status.user) != user { continue }
+        // (The kernel's own threads have no program.)
+        var link: [16]u8 = undefined
+        path[text.append(&path, length, 95, "/exe")] = 0
+        if fs.readLink(&path, &link, 16) <= 0 { continue }
+        if count < into.length {
+            var bytes: [64]u8 = undefined
+            const name = text.trimmed(part(&path, length, "/comm", &bytes, 63))
+            seen.setProcess(&into[count], name, pid, @intCast(usize, status.user))
+        }
+        count += 1
+    }
+    _ = fs.close(directory)
+    return count
+}
