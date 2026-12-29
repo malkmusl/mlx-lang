@@ -1,0 +1,411 @@
+// The rules a program that runs tasks is held to as a whole
+// (spec/00-language/threads.xml, Globals, Arena and Regime), checked once
+// its unreachable functions are gone and said where they are broken:
+//
+//   MLX-W7002  a task reaches a module-level variable that is written and
+//              that no lock, class or thread keeps for one thread;
+//   MLX-E7015  a task reaches a function of std.turns, which works on the
+//              main thread's arena; or the body of a scope releases the
+//              thread's arena while tasks of the scope read what is there;
+//   MLX-E6002, MLX-E7007
+//              a place of a function the program has that is only a warning
+//              (MLX-W6002, MLX-W7005) in a program without tasks.
+//
+// What a task reaches is ir/thread_reach.mlx's. A program that starts no
+// task is not looked at.
+const allocator_module = @import("../../../std/bootstrap/allocator.mlx")
+const mem = @import("../../../std/bootstrap/mem.mlx")
+const diagnostic = @import("../diagnostic.mlx")
+const modules = @import("../modules.mlx")
+const types_module = @import("../types.mlx")
+const symbols_module = @import("../symbols.mlx")
+const thread_table = @import("../sema/thread_table.mlx")
+const lir = @import("../ir/lir.mlx")
+const thread_reach = @import("../ir/thread_reach.mlx")
+const reporter_module = @import("./reporter.mlx")
+
+const Loader = modules.Loader
+const Program = thread_reach.Program
+
+// A message as it is put together.
+const CAPACITY: usize = 640
+const Words = struct {
+    bytes: [640]u8
+    length: usize
+}
+
+fn put(words: *Words, text: []const u8) -> void {
+    for byte in text {
+        if words.*.length == CAPACITY { return }
+        words.*.bytes[words.*.length] = byte
+        words.*.length += 1
+    }
+}
+
+fn putNumber(words: *Words, number: usize) -> void {
+    var divisor: usize = 1
+    while number / divisor >= 10 { divisor *= 10 }
+    while divisor > 0 {
+        if words.*.length == CAPACITY { return }
+        words.*.bytes[words.*.length] = @intCast(u8, 48 + number / divisor % 10)
+        words.*.length += 1
+        divisor /= 10
+    }
+}
+
+// `path:line` of a place of the source (module << 32 | byte offset).
+fn putPlace(words: *Words, loader: *Loader, place: usize) -> void {
+    if place == lir.NONE { return }
+    put(words, modules.modulePath(loader, place >> 32))
+    put(words, ":")
+    putNumber(words, diagnostic.locate(modules.moduleSource(loader, place >> 32), place & 4294967295).0)
+}
+
+fn entryName(kind: u8) -> []const u8 {
+    if kind == lir.ENTRY_EACH { return ":each" }
+    if kind == lir.ENTRY_THREAD { return ":thread" }
+    if kind == lir.ENTRY_DROP { return ":__drop" }
+    if kind == lir.ENTRY_RESULT_DROP { return ":__result_drop" }
+    if kind == lir.ENTRY_COMBINE { return ":combine" }
+    if kind == lir.ENTRY_SCOPE { return ":scope" }
+    return ":task"
+}
+
+fn putEntry(words: *Words, loader: *Loader, entry: *const lir.ThreadEntry) -> void {
+    put(words, if entry.*.kind == lir.ENTRY_THREAD { "thread `" } else { "task `" })
+    putPlace(words, loader, entry.*.source)
+    put(words, entryName(entry.*.kind))
+    put(words, "`")
+}
+
+// The function's name as its declaration writes it; of a block's function
+// what its symbol calls it.
+fn nameOf(ir: *lir.Lir, loader: *Loader, function: usize) -> []const u8 {
+    const symbol = lir.getSymbol(ir, function)
+    if symbol.sourceModule != lir.NONE {
+        const name = diagnostic.nameAt(modules.moduleSource(loader, symbol.sourceModule), symbol.sourceOffset)
+        if name.length != 0 { return name }
+    }
+    unsafe { return symbol.ownerPointer[0..symbol.ownerLength] }
+}
+
+// The way from the entry to `function`: ` along `a -> b -> c`` with the
+// functions between them and the last; nothing where the entry is it. (A
+// long way is said by its two ends.)
+fn putWay(words: *Words, program: *Program, loader: *Loader, entry: *const lir.ThreadEntry, function: usize) -> void {
+    var way: [64]usize = undefined
+    var length: usize = 0
+    var at = function
+    while at != lir.NONE && length < 64 {
+        if at == entry.*.symbol && entry.*.kind != lir.ENTRY_COMBINE && entry.*.kind != lir.ENTRY_RESULT_DROP { break }
+        way[length] = at
+        length += 1
+        at = thread_reach.functionAt(program, at).*.caller
+    }
+    if length == 0 { return }
+    put(words, " along `")
+    const whole = length
+    while length > 0 {
+        length -= 1
+        if whole > 12 && length >= 4 && length + 6 < whole {
+            if length == 4 { put(words, "... -> ") }
+            continue
+        }
+        put(words, nameOf(program.*.ir, loader, way[length]))
+        if length > 0 { put(words, " -> ") }
+    }
+    put(words, "`")
+}
+
+fn variableName(program: *Program, global: usize) -> []const u8 {
+    const value = lir.getGlobal(program.*.ir, global)
+    unsafe {
+        if value.symbolIndex == lir.NONE { return value.pointer[0..value.length] }
+        const symbol = symbols_module.symbolAt(program.*.symbols, value.symbolIndex)
+        return symbol.*.namePointer[0..symbol.*.nameLength]
+    }
+}
+
+fn placeOf(program: *Program, instruction: usize, otherwise: usize) -> usize {
+    const place = lir.sourceOf(program.*.ir, instruction)
+    return if place == lir.NONE { otherwise } else { place }
+}
+
+fn sayAt(code: diagnostic.Code, place: usize, words: *Words, loader: *Loader) -> void {
+    const source = modules.moduleSource(loader, place >> 32)
+    const start = place & 4294967295
+    const name = diagnostic.nameAt(source, start)
+    reporter_module.Reporter.failureAt(code, diagnostic.Phase.lowering, start, if name.length == 0 { 1 } else { name.length }, words.*.bytes[0..words.*.length], modules.modulePath(loader, place >> 32), source)
+}
+
+// The variables a task's code touches that others write.
+fn variables(program: *Program, loader: *Loader, entry: *const lir.ThreadEntry) -> void {
+    var index: usize = 0
+    while index < program.*.reached {
+        const symbol = thread_reach.reachedAt(program, index)
+        const function = thread_reach.functionAt(program, symbol)
+        var at = function.*.firstAccess
+        while at < function.*.firstAccess + function.*.accessCount {
+            const access = thread_reach.accessAt(program, at)
+            const global = thread_reach.unguarded(program, access)
+            if global != lir.NONE && !saidBefore(program, function.*.firstAccess, at, global) {
+                var words: Words = undefined
+                words.length = 0
+                const written = thread_reach.variableAt(program, global)
+                putEntry(&words, loader, entry)
+                put(&words, " reaches global `")
+                put(&words, variableName(program, access.*.global))
+                if global != access.*.global {
+                    put(&words, "`, which holds the address of `")
+                    put(&words, variableName(program, global))
+                }
+                put(&words, if written.*.addressTaken { "` (its address is taken at `" } else { "` (written at `" })
+                putPlace(&words, loader, placeOf(program, written.*.writtenAt, entry.*.source))
+                put(&words, "`)")
+                putWay(&words, program, loader, entry, symbol)
+                const place = placeOf(program, access.*.at, entry.*.source)
+                const source = modules.moduleSource(loader, place >> 32)
+                const start = place & 4294967295
+                const name = diagnostic.nameAt(source, start)
+                const end = start + if name.length == 0 { 1 } else { name.length }
+                if !isKnown(place) {
+                    const said = diagnostic.warn(diagnostic.Code.alignment_violation, "global", start, end, words.bytes[0..words.length], modules.modulePath(loader, place >> 32), source)
+                    diagnostic.warningHelp(start, end, "give the task what it needs as a capture, declare the variable `@shared` or `threadlocal`, or put it in a `std.sync.Mutex`", modules.modulePath(loader, place >> 32), source)
+                }
+            }
+            at += 1
+        }
+        index += 1
+    }
+}
+
+// Whether a use of the variable `global` before the `at`th of the function
+// (whose first is `first`) was said.
+fn saidBefore(program: *Program, first: usize, at: usize, global: usize) -> bool {
+    var other = first
+    while other < at {
+        if thread_reach.unguarded(program, thread_reach.accessAt(program, other)) == global { return true }
+        other += 1
+    }
+    return false
+}
+
+// (A place that many tasks reach is said for the first.)
+var known_places: [256]usize = undefined
+var known_count: usize = 0
+
+fn isKnown(place: usize) -> bool {
+    var at: usize = 0
+    while at < known_count {
+        if known_places[at] == place { return true }
+        at += 1
+    }
+    if known_count < 256 {
+        known_places[known_count] = place
+        known_count += 1
+    }
+    return false
+}
+
+// The function an edge names, by its module's path and its name.
+fn target(program: *Program, loader: *Loader, edge: *const thread_reach.Edge) -> ([]const u8, []const u8) {
+    var module = lir.NONE
+    var name: []const u8 = ""
+    if edge.*.kind == thread_reach.TO_NAME {
+        module = edge.*.target >> 32
+        name = diagnostic.nameAt(modules.moduleSource(loader, module), edge.*.target & 4294967295)
+    }
+    if edge.*.kind == thread_reach.TO_FUNCTION && edge.*.target < lir.symbolCount(program.*.ir) {
+        module = lir.getSymbol(program.*.ir, edge.*.target).sourceModule
+        if module != lir.NONE { name = nameOf(program.*.ir, loader, edge.*.target) }
+    }
+    if module == lir.NONE { return -> ("", "") }
+    return -> (modules.modulePath(loader, module), name)
+}
+
+// A task's code that calls into std.turns. How many errors.
+fn mainArena(program: *Program, loader: *Loader, entry: *const lir.ThreadEntry) -> usize {
+    var index: usize = 0
+    while index < program.*.reached {
+        const symbol = thread_reach.reachedAt(program, index)
+        const function = thread_reach.functionAt(program, symbol)
+        var at = function.*.firstEdge
+        while at < function.*.firstEdge + function.*.edgeCount {
+            const edge = thread_reach.edgeAt(program, at)
+            const callee = target(program, loader, edge)
+            if callee.1.length != 0 && thread_table.mainArenaOnly(callee.0) {
+                const place = placeOf(program, edge.*.at, entry.*.source)
+                if isKnown(place) { return 0 }
+                var words: Words = undefined
+                words.length = 0
+                putEntry(&words, loader, entry)
+                put(&words, " reaches `std.turns.")
+                put(&words, callee.1)
+                put(&words, "`, which works on the main thread's arena")
+                putWay(&words, program, loader, entry, symbol)
+                put(&words, "; use std.thread.Turns")
+                sayAt(diagnostic.Code.arena_released_under_tasks, place, &words, loader)
+                return 1
+            }
+            at += 1
+        }
+        index += 1
+    }
+    return 0
+}
+
+// The first task spawned in the scope literal `scope` that reads what lies
+// outside it; NONE when none does.
+fn reader(ir: *lir.Lir, program: *Program, scope: usize) -> usize {
+    var at: usize = 0
+    while at < lir.threadEntryCount(ir) {
+        const entry = lir.threadEntryAt(ir, at)
+        if entry.*.kind == lir.ENTRY_TASK && entry.*.scope == scope && entry.*.captureLength != 0 && thread_reach.lives(program, entry.*.symbol) { return at }
+        at += 1
+    }
+    return lir.NONE
+}
+
+// The call within the scope's own body that leads to `function`, and is
+// made of it: from the function that calls it back to the scope's.
+fn callIn(program: *Program, scope: usize, function: usize, edge: usize) -> usize {
+    var at = function
+    var through = edge
+    while at != scope && at != lir.NONE {
+        through = thread_reach.functionAt(program, at).*.through
+        at = thread_reach.functionAt(program, at).*.caller
+    }
+    return through
+}
+
+// The body of the scope `entry` that gives back memory its tasks read. How
+// many errors.
+fn releases(program: *Program, loader: *Loader, entry: *const lir.ThreadEntry) -> usize {
+    const task = reader(program.*.ir, program, entry.*.scope)
+    if task == lir.NONE { return 0 }
+    thread_reach.follow(program, entry)
+    var errors: usize = 0
+    var index: usize = 0
+    while index < program.*.reached {
+        const symbol = thread_reach.reachedAt(program, index)
+        const function = thread_reach.functionAt(program, symbol)
+        var at = function.*.firstEdge
+        while at < function.*.firstEdge + function.*.edgeCount {
+            const callee = target(program, loader, thread_reach.edgeAt(program, at))
+            if callee.1.length != 0 && thread_table.releasesArena(callee.0, callee.1) {
+                const call = thread_reach.edgeAt(program, callIn(program, entry.*.symbol, symbol, at))
+                const place = placeOf(program, call.*.at, entry.*.source)
+                if !isKnown(place) {
+                    const read = lir.threadEntryAt(program.*.ir, task)
+                    var words: Words = undefined
+                    words.length = 0
+                    put(&words, "`")
+                    put(&words, if thread_table.mainArenaOnly(callee.0) { "std.turns." } else { "std.thread.Turns." })
+                    put(&words, callee.1)
+                    put(&words, "`")
+                    if symbol != entry.*.symbol { putWay(&words, program, loader, entry, symbol) }
+                    put(&words, " releases this thread's arena while tasks of this scope read `")
+                    unsafe { put(&words, read.*.capturePointer[0..read.*.captureLength]) }
+                    put(&words, if read.*.byReference { "` by reference" } else { "`, which leads there" })
+                    sayAt(diagnostic.Code.arena_released_under_tasks, place, &words, loader)
+                    errors += 1
+                }
+            }
+            at += 1
+        }
+        index += 1
+    }
+    return errors
+}
+
+// Whether the program still has the function `symbol` of semantic
+// analysis: an instance of it, or its expression where it was called.
+fn survives(program: *Program, loader: *Loader, symbol: usize) -> bool {
+    if symbol == diagnostic.NO_FUNCTION { return true }
+    const value = symbols_module.symbolAt(program.*.symbols, symbol)
+    const source = modules.moduleSource(loader, value.*.moduleId)
+    var place: usize = 0
+    unsafe { place = (value.*.moduleId << 32) | (@intFromPtr(value.*.namePointer) - @intFromPtr(source.pointer)) }
+    var at: usize = 0
+    while at < program.*.functionCount {
+        const function = thread_reach.functionAt(program, at)
+        if function.*.lives {
+            const named = lir.getSymbol(program.*.ir, at)
+            if named.sourceModule != lir.NONE && ((named.sourceModule << 32) | named.sourceOffset) == place { return true }
+            var edge = function.*.firstEdge
+            while edge < function.*.firstEdge + function.*.edgeCount {
+                if thread_reach.edgeAt(program, edge).*.kind == thread_reach.TO_NAME && thread_reach.edgeAt(program, edge).*.target == place { return true }
+                edge += 1
+            }
+        }
+        at += 1
+    }
+    return false
+}
+
+fn moduleWithPath(loader: *Loader, path: []const u8) -> usize {
+    var id: usize = 0
+    while id < modules.moduleCount(loader) {
+        const other = modules.modulePath(loader, id)
+        unsafe { if other.length == path.length && mem.eql(@ptrCast([*]const u8, other), @ptrCast([*]const u8, path), path.length) { return id } }
+        id += 1
+    }
+    return lir.NONE
+}
+
+// The warnings that are errors in a program that runs tasks. How many.
+fn regime(program: *Program, loader: *Loader) -> usize {
+    var errors: usize = 0
+    const count = diagnostic.warningSiteCount()
+    var at: usize = 0
+    while at < count {
+        const site = diagnostic.warningSite(at).*
+        at += 1
+        const copies = site.code == @intCast(usize, @intFromEnum(diagnostic.Code.copy_noncopy))
+        if !copies && site.code != @intCast(usize, @intFromEnum(diagnostic.Code.atomic_write_through_const)) { continue }
+        if !survives(program, loader, site.functionSymbol) { continue }
+        var path: []const u8 = undefined
+        unsafe { path = site.pathPointer[0..site.pathLength] }
+        const module = moduleWithPath(loader, path)
+        if module == lir.NONE { continue }
+        var words: Words = undefined
+        words.length = 0
+        put(&words, if copies { "this program runs tasks: W6002 at `" } else { "this program runs tasks: W7005 at `" })
+        put(&words, path)
+        put(&words, ":")
+        putNumber(&words, site.line)
+        put(&words, "` is an error")
+        sayAt(if copies { diagnostic.Code.copy_noncopy } else { diagnostic.Code.unsynchronized_shared_access }, (module << 32) | site.start, &words, loader)
+        errors += 1
+    }
+    return errors
+}
+
+// Checks the program, whose unreachable functions are gone. `runs`:
+// whether it runs a task at all; and how many errors it has.
+pub fn check(ir: *lir.Lir, types: *types_module.Store, symbols: *symbols_module.Store, loader: *Loader, allocator: allocator_module.Allocator) -> (bool, usize) {
+    var program = thread_reach.read(ir, types, symbols, loader, allocator)
+    var runs = false
+    var errors: usize = 0
+    known_count = 0
+    var at: usize = 0
+    while at < lir.threadEntryCount(ir) {
+        const entry = lir.threadEntryAt(ir, at)
+        at += 1
+        if entry.*.kind == lir.ENTRY_SCOPE {
+            if thread_reach.lives(&program, entry.*.symbol) { errors += releases(&program, loader, entry) }
+            continue
+        }
+        // (Every way of a task begins with its literal's, so where that is
+        // gone, so is the rest.)
+        if entry.*.kind <= lir.ENTRY_THREAD {
+            if !thread_reach.lives(&program, entry.*.symbol) { continue }
+            runs = true
+        }
+        thread_reach.follow(&program, entry)
+        errors += mainArena(&program, loader, entry)
+        variables(&program, loader, entry)
+    }
+    if runs { errors += regime(&program, loader) }
+    return -> (runs, errors)
+}

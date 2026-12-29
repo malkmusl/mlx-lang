@@ -35,6 +35,7 @@ const block_table = @import("../sema/block_table.mlx")
 const functions = @import("../sema/functions.mlx")
 const literal_fit = @import("../sema/literal_fit.mlx")
 const thread_table = @import("../sema/thread_table.mlx")
+const unsafe_boundary = @import("../sema/unsafe_boundary.mlx")
 const builtins = @import("../builtins.mlx")
 const atomics = @import("../sema/builtins/atomics.mlx")
 const loader_module = @import("../modules/loader.mlx")
@@ -1562,11 +1563,16 @@ fn writeStaticSlice(builder: *LirBuilder, node_index: usize, element_type: usize
 // it is used).
 fn writeStaticAddress(builder: *LirBuilder, node_index: usize, type_id: usize, target: [*]u8) -> bool {
     var value = types_store.Store.get(builder.*.typeStore, type_id)
-    if value.*.kind == types_store.Kind.optional && value.*.lhs != 0 { value = types_store.Store.get(builder.*.typeStore, value.*.lhs) }
+    var function_type = type_id
+    if value.*.kind == types_store.Kind.optional && value.*.lhs != 0 {
+        function_type = value.*.lhs
+        value = types_store.Store.get(builder.*.typeStore, function_type)
+    }
     if value.*.kind != types_store.Kind.function { return false }
     const function = staticFunction(builder, node_index)
     if !function.0 { return false }
     notePendingAddress(builder, target, lir.ADDRESS_FUNCTION, function.1, 0)
+    lir.addFunctionValue(builder.*.lir, function.1, function_type)
     return true
 }
 
@@ -4264,12 +4270,15 @@ fn lowerBlockLiteral(builder: *LirBuilder, node_index: usize) -> usize {
     const offset = tokenStart(builder, node.mainToken)
     const symbol = blocks.addFunction(builder.*.lir, builder.*.currentModuleId, offset, kind, number)
     var drop_symbol = lir.NONE
+    var result_drop = lir.NONE
     if blocks.isMoved(kind) {
         if drops { drop_symbol = blocks.addDrop(builder.*.lir, builder.*.currentModuleId, offset, number) }
         const result = types_store.Store.get(builder.*.typeStore, types_store.Store.calledAs(builder.*.typeStore, literal.blockType)).*.lhs
         const given = if types_store.Store.get(builder.*.typeStore, result).*.kind == types_store.Kind.error_union { types_store.Store.get(builder.*.typeStore, result).*.rhs } else { result }
-        blocks.storeFunctions(builder.*.lir, context, symbol, drop_symbol, deinitOf(builder, given))
+        result_drop = deinitOf(builder, given)
+        blocks.storeFunctions(builder.*.lir, context, symbol, drop_symbol, result_drop)
     }
+    noteThreadEntries(builder, found, kind, (builder.*.currentModuleId << 32) | offset, symbol, drop_symbol, result_drop)
     var pending = blocks.Pending.{
         .moduleId = builder.*.currentModuleId,
         .node = node_index,
@@ -7507,12 +7516,43 @@ fn lowerFieldAddress(builder: *LirBuilder, node_index: usize) -> usize {
     if packedFieldIn(builder, base_type, node.mainToken).found { return lir.NONE }
     const base = lowerPlace(builder, node.lhs)
     if base == lir.NONE { return lir.NONE }
+    testUnionTag(builder, base, base_type, node.mainToken)
     const offset = lir.addInst(builder.*.lir, lir.constI(lir.NONE, metadata.offset))
     var address = lir.initInst(lir.Opcode.gep, lir.NONE)
     address.arg0 = base
     address.arg1 = offset
     address.arg2 = 1
     return lir.addInst(builder.*.lir, address)
+}
+
+// Before the member `token` of a tagged union that holds an address is
+// read: whether its tag is the member's (unsafe.xml, Union). Another
+// member's bytes would be an address made from what is not one. Only a
+// read stands outside `unsafe` (MLX-E7004 refuses a store and an address),
+// and only a program that runs tasks keeps the test (lir.dropTagChecks).
+fn testUnionTag(builder: *LirBuilder, base: usize, base_type: usize, token: usize) -> void {
+    var union_id = base_type
+    if types_store.Store.get(builder.*.typeStore, union_id).*.kind == types_store.Kind.pointer { union_id = types_store.Store.get(builder.*.typeStore, union_id).*.lhs }
+    if union_id == 0 || types_store.Store.get(builder.*.typeStore, union_id).*.kind != types_store.Kind.union_type { return }
+    if unsafe_boundary.addressUnion(builder.*.typeStore, union_id) != unsafe_boundary.TAGGED_ADDRESS_UNION { return }
+    unsafe { if unsafe_boundary.insideUnsafe(builder.*.sourcePointer[0..builder.*.sourceLength], lexer.tokenAt(getTokens(builder).*, token).start) { return } }
+    const pointer = tokenPointer(builder, token)
+    const length = tokenLength(builder, token)
+    const reflected = types_store.Store.get(builder.*.typeStore, union_id)
+    var index: usize = 0
+    while index < reflected.*.extraLength {
+        const field = types_store.Store.fieldAt(builder.*.typeStore, reflected.*.extraStart + index)
+        if field.*.nameLength == length && mem.eql(field.*.namePointer, pointer, length) { break }
+        index += 1
+    }
+    const first = lir.instCount(builder.*.lir)
+    var load = lir.initInst(lir.Opcode.load, reflected.*.backing)
+    load.arg0 = base
+    load.arg1 = storageWidth(builder, reflected.*.backing)
+    const tag = addLoad(builder, load)
+    const own = lir.addInst(builder.*.lir, lir.constI(reflected.*.backing, index))
+    emitTrapFor(builder, emitComparison(builder, lir.CmpPredicate.ne, tag, own), lir.TRAP_TAG)
+    lir.addTagCheck(builder.*.lir, first)
 }
 
 // A field a struct or union (or a pointer to one) does not have, read or
@@ -7663,6 +7703,7 @@ fn lowerSymbolValue(builder: *LirBuilder, symbol_index: usize, symbol: *symbol_m
     if symbol.*.flags & symbol_module.FLAG_FUNCTION != 0 {
         var function_inst = lir.initInst(lir.Opcode.func_sym, lir.NONE)
         function_inst.arg0 = functionSymbolId(builder, symbol_index, symbol, module_id)
+        lir.addFunctionValue(builder.*.lir, function_inst.arg0, symbol.*.typeId)
         return lir.addInst(builder.*.lir, function_inst)
     }
     if isGlobalSymbol(symbol) { return lowerGlobalValue(builder, symbol_index, symbol) }
@@ -8829,6 +8870,7 @@ fn lowerIdentifier(builder: *LirBuilder, main_token: usize) -> usize {
     if found.0 {
         var inst = lir.initInst(lir.Opcode.func_sym, lir.NONE)
         inst.arg0 = found.1
+        lir.addFunctionValue(builder.*.lir, found.1, 0)
         return lir.addInst(builder.*.lir, inst)
     }
     // (A name nothing declares, in a body sema did not read: said here,
@@ -8842,6 +8884,7 @@ fn lowerIdentifier(builder: *LirBuilder, main_token: usize) -> usize {
     const sym_id = lir.addModuleSymbol(builder.*.lir, builder.*.currentModuleId, name_ptr, name_len, is_entry)
     var inst = lir.initInst(lir.Opcode.func_sym, lir.NONE)
     inst.arg0 = sym_id
+    lir.addFunctionValue(builder.*.lir, sym_id, 0)
     return lir.addInst(builder.*.lir, inst)
 }
 
@@ -10076,6 +10119,7 @@ fn expandInlineCall(builder: *LirBuilder, candidate: inline_module.Candidate, sy
     // parameter or its module's, as when it is called.)
     builder.*.bindingFloor = saved_bindings
     const declaration = ast_store.Store.get(getNodes(builder), candidate.declaration)
+    lir.addExpansion(builder.*.lir, (candidate.moduleId << 32) | tokenStart(builder, declaration.mainToken))
     var parameter = declaration.lhs
     var argument_index: usize = 0
     while parameter != ast.NONE && argument_index < argument_count {
@@ -10343,6 +10387,7 @@ fn lowerCall(builder: *LirBuilder, node_index: usize) -> usize {
     const return_type_id = if generic_instance != lir.NONE { types_store.Store.get(builder.*.typeStore, genericInstanceAt(builder, generic_instance).*.functionTypeId).*.lhs } else { expressionType(builder, node_index) }
     if generic_instance != lir.NONE {
         const instance_call = addCall(builder, node_index, return_type_id, return_type_id, lir.NONE, genericInstanceAt(builder, generic_instance).*.symbolId, arguments)
+        noteCombine(builder, referenced.1, n, arguments)
         if borrows.markCount() != 0 { const noted = noteBorrowArguments(builder, n, generic_instance, receiver, instance_call) }
         return instance_call
     }
@@ -10381,8 +10426,67 @@ fn lowerCall(builder: *LirBuilder, node_index: usize) -> usize {
         return block_call
     }
     const indirect_call = addCall(builder, node_index, return_type_id, return_type_id, func_val, lir.NONE, arguments)
+    lir.addIndirectCall(builder.*.lir, indirect_call, types_store.Store.calledAs(builder.*.typeStore, expressionType(builder, n.lhs)))
     if borrows.markCount() != 0 { const noted = noteBorrowArguments(builder, n, generic_instance, receiver, indirect_call) }
     return indirect_call
+}
+
+// `combine`, the last argument of std.task's `parallel_reduce`, runs on
+// any of the threads, as a task's body does.
+fn noteCombine(builder: *LirBuilder, symbol_index: usize, node: ast.Node, arguments: CallArguments) -> void {
+    const symbol = symbols_store.Store.get(builder.*.symbolStore, symbol_index)
+    var name: []const u8 = undefined
+    unsafe { name = symbol.*.namePointer[0..symbol.*.nameLength] }
+    if name.length < 9 || name[8] != 95 || arguments.count == 0 { return }
+    if thread_table.primitive(loader_module.Loader.modulePath(builder.*.loader, moduleForSymbol(builder, symbol_index)), name, false) != thread_table.PRIMITIVE_REDUCE { return }
+    var argument = node.rhs
+    while argument != ast.NONE && ast_store.Store.get(getNodes(builder), argument).next != ast.NONE { argument = ast_store.Store.get(getNodes(builder), argument).next }
+    if argument == ast.NONE { return }
+    const value = lir.getExtra(builder.*.lir, arguments.start + arguments.count - 1)
+    var entry = threadEntry(lir.ENTRY_COMBINE, (builder.*.currentModuleId << 32) | tokenStart(builder, ast_store.Store.get(getNodes(builder), argument).mainToken))
+    entry.typeId = types_store.Store.calledAs(builder.*.typeStore, expressionType(builder, argument))
+    if value != lir.NONE && lir.getInst(builder.*.lir, value).opcode == lir.Opcode.func_sym { entry.symbol = lir.getInst(builder.*.lir, value).arg0 }
+    lir.addThreadEntry(builder.*.lir, &entry)
+}
+
+fn threadEntry(kind: u8, source: usize) -> lir.ThreadEntry {
+    var nothing: [*]const u8 = undefined
+    unsafe { nothing = @ptrCast([*]const u8, "") }
+    return lir.ThreadEntry.{ .kind = kind, .symbol = lir.NONE, .typeId = 0, .source = source, .scope = block_table.NONE, .capturePointer = nothing, .captureLength = 0, .byReference = false }
+}
+
+// The functions of the block literal `literal` for the thread check
+// (lir.ThreadEntry): of a task its own, what drops its captures and what
+// drops its result; of a scope its own, for the arena's rule.
+fn noteThreadEntries(builder: *LirBuilder, number: usize, kind: usize, source: usize, symbol: usize, drop_symbol: usize, result_drop: usize) -> void {
+    const literal = block_table.literalAt(number)
+    var entry = threadEntry(blocks.entryKind(kind), source)
+    if entry.kind == lir.ENTRY_SCOPE && !blocks.runsOnce(kind) { return }
+    entry.symbol = symbol
+    entry.scope = if entry.kind == lir.ENTRY_SCOPE { number } else { literal.*.scope }
+    var at = literal.*.firstCapture
+    while at != block_table.NONE && entry.kind != lir.ENTRY_SCOPE {
+        const capture = block_table.captureAt(at)
+        if block_table.leadsOut(builder.*.typeStore, capture) && (entry.captureLength == 0 || (!entry.byReference && capture.*.mode == block_table.BY_REFERENCE)) {
+            entry.capturePointer = capture.*.namePointer
+            entry.captureLength = capture.*.nameLength
+            entry.byReference = capture.*.mode == block_table.BY_REFERENCE
+        }
+        at = capture.*.next
+    }
+    lir.addThreadEntry(builder.*.lir, &entry)
+    entry.captureLength = 0
+    entry.scope = block_table.NONE
+    if drop_symbol != lir.NONE {
+        entry.kind = lir.ENTRY_DROP
+        entry.symbol = drop_symbol
+        lir.addThreadEntry(builder.*.lir, &entry)
+    }
+    if result_drop != lir.NONE {
+        entry.kind = lir.ENTRY_RESULT_DROP
+        entry.symbol = result_drop
+        lir.addThreadEntry(builder.*.lir, &entry)
+    }
 }
 
 // The body the lowering is in, as sema/borrows.mlx keys what it marks. (A
