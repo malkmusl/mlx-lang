@@ -6171,20 +6171,19 @@ departs from the design and why.
   code (`pool.mlx`: G3.1 with H1, G3.2, G3.6, G3.11, G3.12; `job.mlx`:
   G3.3, G3.4 and H3; `deque.mlx`: G3.5, G3.7; `tree.mlx`: H4). G3.8, G3.9 and G3.13 are
   groups' (step 32). G3.10 is not covered, as stated: help may run a task
-  whose `kernel` wait has the joining frame at its other end.
+  whose `kernel` wait has the joining frame at its other end. Each rule
+  with its function and the test that fails without it: G3-MODELS.md 7.
 - **Tests**: 955 (jobs), 956 (scopes and cancel), 957 (workers), 958
-  (loops), 959 (the shared heap); 945 to 949, planned here, were taken on
-  the trunk by then. `tools/check_std_task.sh` runs them at `-O0` and
+  (loops), 959 (the shared heap), 960 (signals, forks), 961 (straits:
+  a stopped thief, deep joins, no memory, no threads), 962 (a storm, and
+  a program that ends in it), 963 (the deque alone); 945 to 949, planned
+  here, were taken on the trunk by then. `tools/check_std_task.sh` runs them at `-O0` and
   `-O2`, on one processor, under the leak check and as debug runs, and
-  `tests/threads/task_checks.mlx`'s mistakes with their reports. Four
-  rules of the park protocol were taken out by hand, one at a time.
-  Without a join's park counted as blocked, without the second look
-  before the park and without the last searcher's duty a test fails. A
-  joiner that counts itself blocked and brings nobody passes every test
-  (the other workers come soon enough): that rule rests on the model
-  alone. The others (the claim, the generation, the deque's orders and
-  kept buffers, the slot given last) were not taken out: their evidence
-  is the models and that the tests' results are exact.
+  `tests/threads/task_checks.mlx`'s mistakes with their reports. The
+  rules were taken out by hand, one at a time, and a test fails without
+  each, but for two that rest on the models alone: a replaced buffer
+  kept (the thief's window is two instructions) and a note on the record
+  after its job's end that no program reads.
 - **Costs** (`tests/threads/task_costs.mlx`; wall time, for each line the
   best of 4 to 22 rounds, so two lines may come from different moments).
   The machine has 4 processors and other work kept them busy; the
