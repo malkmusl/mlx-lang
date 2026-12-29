@@ -3063,6 +3063,31 @@ the copy-on-write breaks the serial code already makes. The other honest
 option, a deep copy of the source area (16 KiB a tile: 64 MiB for a 4096 x
 4096 layer on every filter run and every preview frame), is not taken.
 
+**As built** (SMART-THREADS step 24, which has the reasons):
+
+```mlx
+const before = beforeOf(source, mask, area, margin)      // views of the layer and the selection: @immutable, a reference a tile
+var blocks = device_module.blocksOf(target, area)        // the walk over the area, 256 x 256 pixels a block
+while written && !device_module.finished(&blocks) {
+    var claim = device_module.claimTiles(target, &blocks, budget)   // new tiles for at most 256 blocks
+    task.parallel_for(claim.jobs(), |job| { filterBlock(job, before.?, numbers, margin, locked) })
+    written = claim.settle()                             // the tiles that changed go into the target; false: no memory
+}
+```
+
+- 1 above is not done: nothing of the target is made its own before the
+  jobs run. A job's tiles are new ones, taken from the pool on the
+  calling thread, and `settle` puts those that hold something else than
+  before into the device (a memento noted for each, as one write). The
+  old tiles stay as they are until then: the views read them, and the
+  filter needs no copy of the layer.
+- 2: a `TileJob` is sealed and holds numbers only; what it writes goes
+  through its functions, the unsafe part in one file.
+- The first need's words about the scratch pool hold (`scratch.local()`,
+  a loan for one job), the third's too (`view`, a flat table).
+- Counts of references change on the calling thread alone, when a view is
+  made and dropped and when a claim settles.
+
 Expected effect: the filters, the projection and transforms are per pixel
 (or per block with a margin) and independent across blocks, so they scale
 with the cores until memory bandwidth limits them; the per-block results

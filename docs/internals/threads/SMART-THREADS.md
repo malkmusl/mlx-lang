@@ -867,7 +867,7 @@ Sizes: **small** (a few hundred lines, few files), **medium**, **large**
 | 21 | L6a | task, each and scope blocks; the capture table; the regime gate; `std.task` serial | L5 | large | **blocked until G2**: K1, K5, K11 and the two new primitives are unreviewed |
 | 22 | L6b + S2b | Safe Threads: the thread block kind, R5 as an error for their entries | L6a, S1b, S2 (K3) | large | after G2, with H4 |
 | 23 | L7 | R5 strict for tasks; `mlx-codemap threads` | L6b | medium + migration | yes |
-| 24 | N1 | Nebula's filters over tiles, on serial tasks | L7 | a migration of unknown size (step 14 counts it), then medium | when Nebula's closure counts no W6002 |
+| 24 (built but for the task literal, 2026-12-29: the claim, the views, the loops with the bodies tasks will have) | N1 | Nebula's filters over tiles, on serial tasks | L7 | a migration of unknown size (step 14 counts it), then medium | when Nebula's closure counts no W6002 |
 | 25 | L8 | the deadlock rules | L6a, S2 | medium | yes, with K8 |
 | 26 | S3 | the worker pool behind the same API; the speedup threshold | S2, L6b, L7, L8, K3 | large | **blocked until G3**: models of H1 and H3 |
 | 27 | K5b | the kernel's waits off its one lock: wake lists on the objects; the word calls, a yield and the switch they make off the big lock; PCID and flushes of a range; one interrupt for a wide flush | K2c, K3; S3 measured | large | **blocked until G4**: models of the word path, of flushes with PCID and of the idle loop |
@@ -6086,6 +6086,86 @@ its first task. On serial tasks the results are bit-identical, so
 4096 x 4096 Gaussian blur is recorded here as step 26's base. Then the
 same shape for the projection (`core/render.mlx`) and transforms. A
 migration of unknown size, then medium.
+
+*Step 24 as built* (2026-12-29; everything but the literal, which waits
+for step 21; `projects/nebula/test.sh`, its 08_claim and 09_spread):
+
+- **What is left is one line a loop.** Five loops go over a claim, each
+  with a serial loop whose body is one call that takes the job and
+  values: the filters (`filterBlocks`), the projection
+  (`core/render.mlx` `update`), moved and drawn transforms
+  (`core/transform.mlx` `moveInto`, `drawArea`), and the canvas's smaller
+  pictures (`ui/canvasview.mlx` `ensureLevel`). With `const task =
+  @import("std.task")` each becomes `task.parallel_for(claim.jobs(),
+  |job| { filterBlock(job, before, numbers, margin, locked) })`, and
+  nothing else changes. Written so, over a serial `parallel_for` that
+  takes a `@Block`, the program compiles with step 20's compiler and
+  makes the same pictures (08, 09, 15, 53 and 72 pass).
+- **The claim takes new tiles and puts them in when it settles**; it does
+  not break the sharing of the old ones first, as the text above and
+  7.4 of SMART-RUNTIME had it. So no pixel is copied that a job
+  overwrites, a layer needs no copy to be read from while it is written,
+  and a claim there is no memory for leaves the device as it was.
+  `claimTiles(target, blocks, pixels) -> TileClaim` gives the next at
+  most 256 jobs of a walk (`blocksOf(device, area)`), or as many as reach
+  `pixels`; a job is up to 256 x 256 pixels on the tile grid. A job says
+  `block()`, and is answered by `write(pixels, stride, was, was_stride)`
+  (with `was`, a tile that came out as it was is not put in), `fill(value)` or `fail()`.
+  `settle() -> bool` says whether memory was enough (`deinit` cannot) and
+  drops blank tiles. The source and the mask are not in the job but
+  views the body captures.
+- **A view holds its tiles.** `view(device, area) ->
+  ?@immutable(*const View)`: a table of the tiles over `area`, a
+  reference on each (taken and given back, `dropView`, on the calling
+  thread); looking up writes nothing, and the device may be written while
+  the view is read. A long filter over frames keeps its two views from
+  beginning to end.
+- **`scratch.local()`** gives a pool on loan (it comes back where the
+  loan's scope ends), of at most 32 that are kept, under a lock: a
+  worker's own for one job, with no thread-local block of memory a
+  worker would keep for good.
+- **The projection's body reads no layer tree**: `stepsOf(image, area,
+  pool)` writes the layers down first, as `@immutable` steps with a view
+  each.
+- **The tables** of `blend`, `color`, `transform`, `adjust`, `artistic`
+  and `map` are `std.sync.Lazy`, the mode tables `const`. What the
+  bodies still reach that is written: those, the two memories of
+  a colour (`threadlocal`, `color.mixed` in atomic words, question and
+  answer in one), `patterns.drawn` and the idle pools under a lock.
+- **W6002, W7005 and W7006 are 0 before and after**, for Linux and
+  brixOS, `std.ui` included: steps 14 to 19 had paid for it.
+- **Step 26's base**: the blur (radius 5) through `nebula --script`,
+  serial, before this step: best of 9 runs 1345.0 ms, median 1461.5, with
+  a load average of 2.0 on 4 processors (other builds ran). After it, in
+  turn with the old program under a load of 16: 2323.8 and 2527.3 ms
+  against 2342.0 and 2458.6. Step 26 measures its one worker again.
+- **What cannot be spread was a fifth, and is a twentieth.** Of a blur's
+  1.27 s of processor time the filter's jobs were 73%, the
+  projection's 8%, the claim, the views and settling 2%; the rest was the
+  window, drawn 19 times at 10 ms (a part of the filter was 1,048,576
+  pixels, whatever it took), and the smaller pictures. Now the views
+  last as long as the filter, the smaller pictures are jobs, and a
+  frame's part is as many pixels as take 0.1 s by what the part before
+  took, so four threads do four times as many. Of 1.17 s the jobs are now
+  89% with one thread. Done by four threads of the test's kind, with
+  parts as large as a quiet machine gives them (6 frames), the calling
+  thread has 60 ms of its own besides its quarter of the jobs, 340 ms in
+  all: at best 3.5 times as fast as one. That is processor time; by the
+  clock it was not measured, the machine was not quiet.
+- **Two gaps of the compiler** the code goes around. (a) A struct read
+  out of a job is taken for a view into it, and in one struct with the
+  working memory it makes a block of the job "keep" the claim (E6007):
+  `drawBlock` copies the area's four numbers. So does a `std.mem.copy` of
+  512 bytes and more, for which `core/device.mlx` has `copyRow`. (b) **A
+  wrong program**: an optional struct read from memory (a global, a
+  field, a copy of either) and passed by value arrives as present when it
+  is null; a local, a parameter and a literal arrive right. The
+  transforms' tables are therefore optional addresses.
+- **When step 20 is merged**, `Lazy.getFn(make)` is gone: the eight uses
+  become `get(|| { return make() })`.
+- **Left serial**: a filter about the whole rectangle (its pixels are one
+  buffer in the calling thread's memory), `transform.reorient`, brush
+  dabs, thumbnails and the histogram.
 
 **25. L8: the deadlock rules** (2.4). Guard markers in lowering
 (`guard_begin` also at the entry of a function that takes a guard by
