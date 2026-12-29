@@ -3,7 +3,8 @@
 **Normative source:** `spec/04-stdlib/std.xml`, `spec/04-stdlib/mem.xml`,
 `spec/04-stdlib/fmt.xml`, `spec/04-stdlib/io.xml`, `spec/04-stdlib/fs.xml`,
 `spec/04-stdlib/posix.xml`, `spec/04-stdlib/meta.xml`,
-`spec/04-stdlib/testing.xml`, `spec/04-stdlib/thread.xml`
+`spec/04-stdlib/testing.xml`, `spec/04-stdlib/thread.xml`,
+`spec/04-stdlib/task.xml`
 
 **Implementation:** `std/bootstrap/` (Stage-1 Core), `std/src/` (Stage-1
 Extensions)
@@ -2654,6 +2655,93 @@ a public std.Thread handle, stack policy, or error-propagation model." See
 above for what's actually exercised — `getTid`/`yield`/`futexWait`/
 `futexWake` through the raw syscall gateway, not a handle-based spawn/join
 API. No fixture calls `clone`/`clone3` to actually spawn an OS thread.
+
+## Tasks (`std.task`)
+
+**Normative source:** `spec/04-stdlib/task.xml`; what the compiler holds a
+task's body to: `spec/00-language/threads.xml`, "Tasks"
+
+**Source tests:** `tests/run_tasks.sh` and its programs in
+`tests/threads/`
+
+`@import("std.task")` divides a program's work into tasks: blocks that may
+run on several threads. A task belongs to a scope and has ended when the
+scope has. Today they run one after another, on the thread that spawns
+them (`std/src/task/run.mlx`); a pool of threads takes that file's place
+with the same promises. What a task may capture is refused or allowed by
+the rules for threads from the first day, so a program that compiles needs
+no change then. Nothing is promised of the order of two tasks.
+
+A scope with one task beside a loop, in the short form:
+
+```mlx
+fn render(tiles: []Tile, colours: *const [256]u32) -> !void {
+    const table = colours.*
+    try task.scope {
+        task.spawn {
+            try task.checkpoint()
+        }
+        task.parallel_for(tiles) |*tile| { paint(tile, &table) }
+    }
+}
+```
+
+Results, over bytes that are frozen for all to read:
+
+```mlx
+fn total(numbers: []const u64) -> !u64 {
+    const frozen = try sync.freezeCopy(u64, shared.heap, numbers)
+    const view = frozen.get()
+    const middle = view.length / 2
+    return try task.scope(u64) |s| {
+        const low = s.spawn(u64) { return sum(view[0..middle]) }
+        const high = s.spawn(u64) { return sum(view[middle..view.length]) }
+        return try low.join() + try high.join()
+    }
+}
+```
+
+- `scope(T) |s| { ... } -> !T` runs its body here and returns when every
+  task spawned in it has ended. The first error of a task or of the body
+  cancels the others and is the scope's; an error whose handle was joined
+  is the joiner's to handle. `scopeAll` cancels nobody, `scopeWith(options,
+  T)` takes `Options`.
+- `s.spawn(T) { ... } -> Handle(T)`: `join() -> !T` waits and takes the
+  result, once (a second time ends the program), `wait()` and `state()`
+  say how the task stands. A handle let go is joined by the scope. In a
+  scope that names no parameter, `task.spawn` is that scope's.
+- `s.cancel()`, or `Options.deadline`: tasks that have not begun do not
+  begin, a running one ends where it asks, at `try task.checkpoint()`, at
+  a join, at the end of a scope of its own (`Error.Cancelled`).
+- `parallel_for(items) |*x| { ... }`, `parallel_for_at` (with the index),
+  `parallel_try` (whose first error ends the loop), `parallel_range(start,
+  end) |i| { ... }`.
+- `parallel_reduce(items, identity, map, combine)`: `combine` is
+  associative; the result is that of a loop in the items' order.
+
+```mlx
+fn larger(a: u32, b: u32) -> u32 { return if a > b { a } else { b } }
+
+fn brightest(tiles: []const Tile) -> u32 {
+    return task.parallel_reduce(tiles, 0, |tile| { return tile.*.colour }, larger)
+}
+```
+
+- `parallel_chunks(items, size) |at, piece| { ... }` hands out pieces of a
+  buffer, `parallel_map(source, target, size) |at, source, target| { ... }`
+  pieces of a target beside the whole source, for filters that read their
+  neighbours. A size of 0, or a source that overlaps its target, ends the
+  program with a message.
+- `configure(Config)` before the first task: how many threads, how long an
+  idle one stays; `workerIndex()`: which of them this is, for a table with
+  a row a thread.
+
+What a task's body allocates with the arena's allocator is gone when the
+body ends, and after each run of a loop's body; what stays goes into its
+result, into its item, or to `std.shared.heap`. The type parameters are
+left out where the arguments and the bodies say them. What is refused, and
+what to write instead: [`diagnostics-selfhost.md`](diagnostics-selfhost.md),
+"Tasks".
 
 ## URIs (`std.uri`)
 

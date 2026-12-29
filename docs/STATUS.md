@@ -1768,9 +1768,38 @@ introduction. 2026-12-29.
   `Lazy.tryGet` take blocks.
 - mlx-codemap, mlx-lsp and the editor's colours read them.
 
-**What is not there.** The task, each, thread and scope kinds are types
-only (step 21, behind gate G2). An `errdefer` never runs, in a block as in
-a function.
+**What is not there.** An `errdefer` never runs, in a block as in a
+function.
+
+## Smart Threads, phase C: step 21, L6a (tasks and scopes)
+
+docs/internals/threads/SMART-THREADS.md, step 21 ("As built");
+spec/00-language/threads.xml, "Tasks", and spec/04-stdlib/task.xml are the
+text, docs/reference/stdlib.md the introduction. 2026-12-29.
+
+- `std.task`: `scope`, `scopeAll`, `scopeWith`, `spawn`, `Handle`,
+  `parallel_for`, `parallel_for_at`, `parallel_try`, `parallel_range`,
+  `parallel_reduce`, `parallel_chunks`, `parallel_map`, `checkpoint`,
+  cancelling, deadlines, `configure`, `workerIndex`. Tasks run **one
+  after another** on the thread that spawns them
+  (`std/src/task/run.mlx`); the pool of step 26 takes that file's place.
+- The compiler holds a task's body to a table: what crosses by copy, by
+  move, by reference (MLX-E7006, MLX-E6009, MLX-W7001), and what stands
+  still while tasks read it (MLX-E6008, MLX-E6007). A task's captures and
+  a result nobody took are dropped once.
+- What a task reaches through calls is read in the lowered program: a
+  written plain variable is MLX-W7002, `std.turns` MLX-E7015. In a program
+  with tasks MLX-W6002 and MLX-W7005 are errors in every function left,
+  and a member of a tagged union that holds an address is read behind a
+  look at its tag. A program without tasks compiles to the same bytes.
+- `mlx4 --report=threads FILE` lists what tasks reach, std's too.
+- `tests/run_tasks.sh` holds the fixtures.
+
+**What is not there.** Several threads at once (step 26). `Scope.thread`
+(with the thread kind's own rules). std's own variables that tasks reach,
+about 170 places in a program whose tasks allocate, are listed and not
+warned of (steps 22 and 23). A handle that leaves its scope is refused at
+the user's line, and once more in std's file.
 
 ## brixOS kernel: the graphics card's power (stage 8, RX 580)
 

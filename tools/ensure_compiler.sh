@@ -1539,6 +1539,30 @@ reads_blocks() {
     [[ $works == 1 ]]
 }
 
+# Whether $1 compiles tasks (Smart Threads step L6a; spec/00-language/
+# threads.xml, Tasks): the program that std.task is made of, a task's
+# captures by the table, and the codes of what may not cross and of what
+# its code reaches, each by one place. tests/run_tasks.sh holds every
+# fixture.
+runs_tasks() {
+    local probe fixture place output works=1
+    passes_tests "$1" threads/task_captures_runtime threads/task_owns_moved_capture_runtime threads/tagged_union_check_runtime || return 1
+    probe=$(mktemp -d mlx-out/probe.XXXXXX)
+    for place in \
+        "e7006_capture_slice.mlx:18:37: error: MLX-E7006: \`name\` is a LOCAL" \
+        "e6008_capture_inner_block.mlx:22:16: error: MLX-E6008: \`frozen\` is dropped while tasks spawned in this scope use it" \
+        "e6007_handle_escapes.mlx:7:29: error: MLX-E6007: a scope does not give back" \
+        "e6002_regime.mlx:12:18: error: MLX-E6002: this program runs tasks" \
+        "e7015_turn_in_scope.mlx:21:19: error: MLX-E7015: \`std.turns.turn\` releases this thread's arena"; do
+        fixture=${place%%:*}
+        output=$("$1" --quiet "tests/threads/$fixture" -o "$probe/refused" 2>&1) && works=0
+        [[ "$output" == *"tests/threads/$place"* ]] || works=0
+        [[ $works == 1 ]] || break
+    done
+    rm -rf -- "$probe"
+    [[ $works == 1 ]]
+}
+
 # Whether the programs $1 builds of tests/NAME.mlx, for each NAME after
 # it, all exit 13: the probes of the lowering's faults below, each a test
 # that a compiler with the fault refuses or runs wrong.
@@ -1851,6 +1875,7 @@ probes=(
     "types_memory_classes|the memory classes: @immutable, @shared, @owned, @local and @sealed as types, @threadClass, std.shared, @shared places through their addresses, a module-level var through init (MLX-E7011, MLX-E7010)"
     "follows_borrows|the borrows: a view into a class-qualified value kept where it is declared (MLX-E6007), the value standing still while one is in use (MLX-E6008), under a \`for\` that goes over it, between the operands of one expression, through a plain value that holds its address, in generic instances too; containers of owners moved and not copied; and std.owned"
     "reads_blocks|blocks: \`@Block(fn(A...) -> R)\`, \`|x| { ... }\` as an argument and after a call, the type parameters a call leaves out (MLX-E4016, MLX-E6009), errors of any set in \`!T\`, and std.owned.List.each"
+    "runs_tasks|tasks: the bodies of std.task's scopes, tasks and loops, their captures by copy, by move and by reference (MLX-E7006, MLX-E6009, MLX-E6008, MLX-E6007), what a task's code reaches (MLX-W7002, MLX-E7015), and the tag of a union looked at in a program with tasks"
     "casts_bytes_to_words|@bitCast between bytes in memory and a float, a bool, an enum, an address, an optional or a wide integer (the value, not the bytes' address)"
     "lowers_enum_tags_at_their_type|@intFromEnum lowered as a number of the enum's tag type (an enum(i8)'s -2 below 0)"
     "types_loop_values|a loop used as a value typed where its breaks are (a local of its body, two words, a ?struct) and checked as a loop"

@@ -864,6 +864,121 @@ changed through `*const`), `const_shared_local_runtime.mlx` (a local
 `undefined_plain_holder_runtime.mlx` (what may still be `undefined`), `sealed_home_runtime.mlx` (a sealed type used through its
 `pub` functions) and `shared_heap_runtime.mlx` (`std.shared.heap`).
 
+## Tasks: `MLX-E7006`, `MLX-E7015`, `MLX-W7001`, `MLX-W7002`, and the codes of blocks and owners
+
+A task (`s.spawn(T) { ... }`, `task.parallel_for(items) |*x| { ... }`;
+`spec/00-language/threads.xml`, "Tasks", and `spec/04-stdlib/task.xml`)
+may run on another thread, and after the statement that spawned it. What
+its body may use of the function around it, and in which form, is one
+table (TaskCaptures): numbers and structs by copy, owners by move, `const`
+owners and `@shared` places of the function by reference where the scope
+ends before they do. `tests/run_tasks.sh` holds every place and message
+below.
+
+`MLX-E7006` (`NotSendable`): a value whose address belongs to one thread
+would cross to another, as a capture, a result or an item:
+
+```text
+tests/threads/e7006_capture_slice.mlx:18:37: error: MLX-E7006: `name` is a LOCAL `[]const u8` and cannot be captured by a task
+tests/threads/e7006_borrow_inside_extent.mlx:17:35: error: MLX-E7006: `v` is a view into `frozen` and cannot be captured by a task: `frozen` is declared in the scope's body, which ends before its tasks do
+tests/threads/e7006_result_local.mlx:18:15: error: MLX-E7006: a task's result must be sendable: field `name: []const u8` of `Row` is LOCAL
+tests/threads/e7006_result_local.mlx:20:10: error: MLX-E7006: the items of `parallel_for` cross threads; field `out: *u64` of `Job` is LOCAL
+tests/threads/e7006_result_local.mlx:21:10: error: MLX-E7006: `parallel_map` hands out pieces of values without addresses or owners, and `Row` is not one
+```
+
+A slice is handed out with `task.parallel_for` or `task.parallel_chunks`,
+which give each run its own part; bytes a task only reads are frozen
+(`std.sync.freezeCopy`) and captured as the `Frozen` they are in, or as
+its view when it is declared around the scope; anything else is copied
+into a value without addresses. A string literal in the task's body is no
+capture.
+
+`MLX-E6009`: the form of a capture. A task writes nothing it captured,
+the runs of a loop do not each take an owner, and what tasks share is a
+`const`:
+
+```text
+tests/threads/e6009_capture_kinds.mlx:17:29: error: MLX-E6009: a task cannot write `n`, which it captured by copy
+tests/threads/e6009_capture_kinds.mlx:33:39: error: MLX-E6009: `b` is non-copyable and this body runs once per item
+tests/threads/e6009_var_shared_capture.mlx:9:21: error: MLX-E6009: `total` is a `var`, which could be assigned anew while a task uses it: declare it `const` to share it
+```
+
+A number the tasks count in is an `Atomic(u64)` or a `Mutex` in a `const`
+(a `@shared` value changes through its own functions, not by assignment),
+or the task's result.
+
+`MLX-E6008`, `MLX-E6007`, `MLX-E6001`, `MLX-E6002`: the owners. What a task
+reads where it is stands still until the scope has ended, a handle stays
+in the scope, a result owns what it leads to, and a move into a task is a
+move:
+
+```text
+tests/threads/e6008_capture_inner_block.mlx:22:16: error: MLX-E6008: `frozen` is dropped while tasks spawned in this scope use it
+tests/threads/e6008_capture_inner_block.mlx:38:43: error: MLX-E6008: `again` is changed in the loop around this task, while tasks of its last turn may still use it
+tests/threads/e6007_task_returns_borrow.mlx:16:65: error: MLX-E6007: a borrow of `outside` cannot be a task's result: give back a value, or what owns one
+tests/threads/e6007_handle_escapes.mlx:7:29: error: MLX-E6007: a scope does not give back `Handle(u64)`, which is `@local`
+tests/threads/e6001_no_extent_moves.mlx:16:17: error: MLX-E6001: use of moved value
+tests/threads/e6002_spawn_move_in_loop.mlx:14:47: error: MLX-E6002: `box` is moved inside a loop: the next iteration would move it again
+```
+
+The second is a `var` declared outside the loop that spawns: declare it
+in the loop's body, and each turn has its own. The handle's message is
+followed by one or two of `MLX-E7011` in `std/src/task.mlx`, of the
+instance that could not be made.
+
+`MLX-E4016`: a task's block has no place outside std.task, and a task no
+place outside a scope:
+
+```text
+tests/threads/e4016_task_param.mlx:6:8: error: MLX-E4016: a `@Task` parameter can be declared only by std.task's primitives
+tests/threads/e4016_free_spawn.mlx:8:14: error: MLX-E4016: `task.spawn` outside a scope literal
+```
+
+A function that is to spawn takes the scope, `fn fill(s: *const
+task.Scope, ...)`; what it captures moves or is copied, as it does not end
+the scope.
+
+`MLX-W7001`: a capture by copy of more than 4,096 bytes, said once per
+capture: `` `big` (8192 bytes) is copied into the task's context ``. A
+`const` of the function around the scope is captured by reference and is
+not warned of.
+
+The next two are found in the lowered program, in everything a task's
+body can call, over any number of functions, and stand at the place that
+does it:
+
+```text
+tests/threads/w7002_task_global.mlx:15:39: warning: MLX-W7002: task `tests/threads/w7002_task_global.mlx:29:task` reaches global `total` (written at `tests/threads/w7002_task_global.mlx:41`) along `deep`
+tests/threads/e7015_turns_in_task.mlx:13:23: error: MLX-E7015: task `tests/threads/e7015_turns_in_task.mlx:11:task` reaches `std.turns.turn`, which works on the main thread's arena; use std.thread.Turns
+tests/threads/e7015_turn_in_scope.mlx:21:19: error: MLX-E7015: `std.turns.turn` releases this thread's arena while tasks of this scope read `table` by reference
+```
+
+`MLX-W7002`: a plain module variable that something writes, or whose
+address is taken where the compiler does not follow it, in a function that
+a task reaches. Give the task what it needs as a capture, or declare the
+variable `@shared` or `threadlocal`, or put it in a `std.sync.Mutex`. A
+variable that is only read is not warned of. std's own variables are not
+warned of either while they are being moved to those forms;
+`mlx4 --report=threads FILE` lists them with the program's, one line a
+place (`W7002 PATH:LINE:COLUMN task ... reaches global ...`), and says how
+many there are.
+
+`MLX-E7015`: `std.turns`, or `std.thread`'s `Turns` in the body of a scope
+whose tasks read the arena. A task gets its arena put back by std.task and
+needs neither; a loop of frames opens its scope within the frame.
+
+A program that holds a task also has no unread ownership warning: a
+`MLX-W6002` or `MLX-W7005` in a function that is left in it is an error,
+beside the warning:
+
+```text
+tests/threads/e6002_regime.mlx:12:18: error: MLX-E6002: this program runs tasks: W6002 at `tests/threads/e6002_regime.mlx:12` is an error
+tests/threads/e6002_regime.mlx:21:39: error: MLX-E7007: this program runs tasks: W7005 at `tests/threads/e6002_regime.mlx:21` is an error
+```
+
+The same places in a function nothing calls stay warnings
+(`tests/threads/w6002_regime_unreachable.mlx`).
+
 ## `MLX-E4001` (`TypeMismatch`): tuple return arity
 
 The guide's table cites `tests/09_type_errors.mlx` for `MLX-E4001`, but a
