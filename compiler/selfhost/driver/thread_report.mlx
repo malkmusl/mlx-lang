@@ -2,8 +2,11 @@
 // (spec/00-language/threads.xml, Globals, Arena and Regime), checked once
 // its unreachable functions are gone and said where they are broken:
 //
-//   MLX-W7002  a task reaches a module-level variable that is written and
-//              that no lock, class or thread keeps for one thread;
+//   MLX-E7008  a Safe Thread reaches a module-level variable that is
+//              written and that no lock, class or thread keeps for one
+//              thread;
+//   MLX-W7002  a task does;
+//   MLX-E7012  a Safe Thread calls a foreign function outside `unsafe`;
 //   MLX-E7015  a task reaches a function of std.turns, which works on the
 //              main thread's arena; or the body of a scope releases the
 //              thread's arena while tasks of the scope read what is there;
@@ -14,14 +17,18 @@
 // What a task reaches is ir/thread_reach.mlx's. A program that starts no
 // task is not looked at.
 //
-// The variables of std's own modules are not warned about: whoever writes a
+// The rule is an error for a thread, and for std's variables as for the
+// program's, because a thread runs beside the rest of the program. Tasks
+// are warned of, and of the program's own variables alone: whoever writes a
 // task that allocates cannot declare the heap's otherwise. Whoever works on
 // std can, and lists them: `mlx4 --report=threads FILE` prints every one the
-// program's tasks reach, std's and the program's, a line each on stdout,
+// program's tasks and threads reach, std's and the program's, a line each
+// on stdout,
 //
 //     W7002 PATH:LINE:COLUMN task `...` reaches global `heap` (...) along ...
+//     E7008 PATH:LINE:COLUMN thread `...` reaches global `count` (...)
 //
-// and then how many.
+// and then how many; no place is refused then.
 const allocator_module = @import("../../../std/bootstrap/allocator.mlx")
 const mem = @import("../../../std/bootstrap/mem.mlx")
 const diagnostic = @import("../diagnostic.mlx")
@@ -83,7 +90,7 @@ fn entryName(kind: u8) -> []const u8 {
 }
 
 fn putEntry(words: *Words, loader: *Loader, entry: *const lir.ThreadEntry) -> void {
-    put(words, if entry.*.kind == lir.ENTRY_THREAD { "thread `" } else { "task `" })
+    put(words, if entry.*.thread { "thread `" } else { "task `" })
     putPlace(words, loader, entry.*.source)
     put(words, entryName(entry.*.kind))
     put(words, "`")
@@ -149,8 +156,21 @@ fn sayAt(code: diagnostic.Code, place: usize, words: *Words, loader: *Loader) ->
     reporter_module.Reporter.failureAt(code, diagnostic.Phase.lowering, start, if name.length == 0 { 1 } else { name.length }, words.*.bytes[0..words.*.length], modules.modulePath(loader, place >> 32), source)
 }
 
-// The variables a task's code touches that others write.
-fn variables(program: *Program, loader: *Loader, entry: *const lir.ThreadEntry) -> void {
+// Whether what the entry reaches is refused, and not only warned of.
+fn isStrict(entry: *const lir.ThreadEntry) -> bool { return entry.*.thread }
+
+// The help beside MLX-E7008. A variable that is touched inside `unsafe`
+// has an answer of its own there: the permission does not reach this far.
+fn helpFor(program: *Program, access: *const thread_reach.Access, global: usize) -> []const u8 {
+    if thread_reach.isClosure(program, global) { return "this module is built by the previous compiler, which knows no `@shared`: what keeps the variable for one thread at a time is said by an `unsafe` around its use" }
+    if thread_reach.insideUnsafe(program, access.*.at) { return "`unsafe` does not exempt a use of a variable: declare it `@shared` where the code around it synchronizes it, or `threadlocal`, or put it in a `std.sync.Mutex`" }
+    return "give the thread what it needs as a capture, declare the variable `@shared` or `threadlocal`, or put it in a `std.sync.Mutex`"
+}
+
+// The variables a task's or a thread's code touches that others write. How
+// many errors.
+fn variables(program: *Program, loader: *Loader, entry: *const lir.ThreadEntry) -> usize {
+    var errors: usize = 0
     var index: usize = 0
     while index < program.*.reached {
         const symbol = thread_reach.reachedAt(program, index)
@@ -180,8 +200,16 @@ fn variables(program: *Program, loader: *Loader, entry: *const lir.ThreadEntry) 
                 const name = diagnostic.nameAt(source, start)
                 const end = start + if name.length == 0 { 1 } else { name.length }
                 const module = modules.modulePath(loader, place >> 32)
-                if listing {
-                    if !isKnown(place) { list(&words, source, start, module) }
+                if isStrict(entry) {
+                    const again = isIn(&refused, place)
+                    if !again && listing { list("E7008 ", &words, source, start, module) }
+                    if !again && !listing {
+                        sayAt(diagnostic.Code.unsynchronized_global, place, &words, loader)
+                        diagnostic.render(diagnostic.help(diagnostic.Phase.lowering, start, end, helpFor(program, access, global)), module, source)
+                        errors += 1
+                    }
+                } else if listing {
+                    if !isKnown(place) { list("W7002 ", &words, source, start, module) }
                 } else if !thread_table.isStd(module) && !isKnown(place) {
                     const said = diagnostic.warn(diagnostic.Code.alignment_violation, "global", start, end, words.bytes[0..words.length], module, source)
                     diagnostic.warningHelp(start, end, "give the task what it needs as a capture, declare the variable `@shared` or `threadlocal`, or put it in a `std.sync.Mutex`", module, source)
@@ -191,6 +219,43 @@ fn variables(program: *Program, loader: *Loader, entry: *const lir.ThreadEntry) 
         }
         index += 1
     }
+    return errors
+}
+
+// The foreign functions a thread's code calls outside `unsafe`. How many
+// errors.
+fn foreignCalls(program: *Program, loader: *Loader, entry: *const lir.ThreadEntry) -> usize {
+    var errors: usize = 0
+    var index: usize = 0
+    while index < program.*.reached {
+        const symbol = thread_reach.reachedAt(program, index)
+        const function = thread_reach.functionAt(program, symbol)
+        var at = function.*.firstEdge
+        while at < function.*.firstEdge + function.*.edgeCount {
+            const edge = thread_reach.edgeAt(program, at)
+            at += 1
+            const callee = thread_reach.foreignOf(program, edge)
+            if callee == lir.NONE { continue }
+            const place = placeOf(program, edge.*.at, entry.*.source)
+            if isIn(&refused, place) { continue }
+            var words: Words = undefined
+            words.length = 0
+            putEntry(&words, loader, entry)
+            put(&words, " reaches the extern `")
+            put(&words, nameOf(program.*.ir, loader, callee))
+            put(&words, "`")
+            putWay(&words, program, loader, entry, symbol)
+            put(&words, "; call it inside `unsafe`")
+            if listing {
+                list("E7012 ", &words, modules.moduleSource(loader, place >> 32), place & 4294967295, modules.modulePath(loader, place >> 32))
+                continue
+            }
+            sayAt(diagnostic.Code.foreign_call_in_thread, place, &words, loader)
+            errors += 1
+        }
+        index += 1
+    }
+    return errors
 }
 
 // Whether a use of the variable `global` before the `at`th of the function
@@ -205,10 +270,10 @@ fn saidBefore(program: *Program, first: usize, at: usize, global: usize) -> bool
 }
 
 // A place's line of --report=threads.
-fn list(words: *const Words, source: []const u8, start: usize, path: []const u8) -> void {
+fn list(code: []const u8, words: *const Words, source: []const u8, start: usize, path: []const u8) -> void {
     const out = io.stdout()
     const where = diagnostic.locate(source, start)
-    io.writeAll(out, "W7002 ")
+    io.writeAll(out, code)
     io.writeAll(out, path)
     io.writeAll(out, ":")
     io.writeUnsigned(out, where.0)
@@ -223,17 +288,22 @@ fn list(words: *const Words, source: []const u8, start: usize, path: []const u8)
 var listing: bool = false
 var listed: usize = 0
 
-// (A place that many tasks reach is said for the first.)
+// (A place that many tasks reach is said for the first; and once for the
+// first thread, whatever was said of a task's way to it.)
 var known: vector.Vector = undefined
+var refused: vector.Vector = undefined
 
-fn isKnown(place: usize) -> bool {
+fn isKnown(place: usize) -> bool { return isIn(&known, place) }
+
+// Whether the place is in the list; from here on it is.
+fn isIn(places: *vector.Vector, place: usize) -> bool {
     var at: usize = 0
-    while at < known.length {
-        unsafe { if @ptrCast(*usize, vector.Vector.at(known, at)).* == place { return true } }
+    while at < places.*.length {
+        unsafe { if @ptrCast(*usize, vector.Vector.at(places.*, at)).* == place { return true } }
         at += 1
     }
     var value = place
-    unsafe { const added = vector.Vector.appendAt(&known, @ptrCast([*]const u8, &value)) }
+    unsafe { const added = vector.Vector.appendAt(places, @ptrCast([*]const u8, &value)) }
     return false
 }
 
@@ -253,7 +323,7 @@ fn target(program: *Program, loader: *Loader, edge: *const thread_reach.Edge) ->
     return -> (modules.modulePath(loader, module), name)
 }
 
-// A task's code that calls into std.turns. How many errors.
+// A task's or a thread's code that calls into std.turns. How many errors.
 fn mainArena(program: *Program, loader: *Loader, entry: *const lir.ThreadEntry) -> usize {
     var index: usize = 0
     while index < program.*.reached {
@@ -413,12 +483,14 @@ fn regime(program: *Program, loader: *Loader) -> usize {
 
 // Checks the program, whose unreachable functions are gone. `runs`:
 // whether it runs a task at all; and how many errors it has. `report`: the
-// variables are listed (--report=threads), and none is warned about.
+// variables are listed (--report=threads), and none is warned about or
+// refused.
 pub fn check(ir: *lir.Lir, types: *types_module.Store, symbols: *symbols_module.Store, loader: *Loader, report: bool, allocator: allocator_module.Allocator) -> (bool, usize) {
     var program = thread_reach.read(ir, types, symbols, loader, allocator)
     var runs = false
     var errors: usize = 0
     known = vector.Vector.init(allocator, @sizeOf(usize), @alignOf(usize), 64)
+    refused = vector.Vector.init(allocator, @sizeOf(usize), @alignOf(usize), 16)
     listing = report
     listed = 0
     var at: usize = 0
@@ -437,7 +509,8 @@ pub fn check(ir: *lir.Lir, types: *types_module.Store, symbols: *symbols_module.
         }
         thread_reach.follow(&program, entry)
         errors += mainArena(&program, loader, entry)
-        variables(&program, loader, entry)
+        errors += variables(&program, loader, entry)
+        if isStrict(entry) { errors += foreignCalls(&program, loader, entry) }
     }
     if runs { errors += regime(&program, loader) }
     if listing {
