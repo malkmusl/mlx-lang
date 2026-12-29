@@ -1,0 +1,203 @@
+// A thread's cache of free heap blocks, behind std.shared.heap
+// (docs/internals/threads/SMART-RUNTIME.md 3.5): for each of the heap's
+// size classes a short stack of free blocks in the thread's block
+// (std/bootstrap/thread_block.mlx, CACHE_AT; a static for the main
+// thread), popped and pushed without a lock, refilled and emptied half at
+// a time under the heap's. The blocks are the heap's own: one taken here
+// is freed on any thread, through this allocator or std.heap's. At most
+// 32 blocks or 64 KiB lie in a class.
+//
+// The plain `Allocator` of std.heap does not come through here: it stays
+// what it is in a program that shares nothing. Under a watch
+// (std.leaks) every call goes to std.heap, whose debug allocator sees it.
+// A foreign thread (another's arena, C's) has no place for a cache: its
+// calls go to std.heap too, one lock each.
+const heap = @import("../heap.mlx")
+const ends = @import("./ends.mlx")
+const blocks = @import("../../bootstrap/thread_block.mlx")
+const mem = @import("../../bootstrap/mem.mlx")
+const gpa = @import("../../bootstrap/general_purpose_allocator.mlx")
+const main_stack = @import("../sync/main_stack.mlx")
+
+const CLASSES: usize = gpa.CLASS_COUNT
+const MOST_BLOCKS: usize = 32
+const MOST_BYTES: usize = 65536
+
+const Cache = struct {
+    first: [CLASSES]usize       // a class's free blocks, a chain through their first words
+    count: [CLASSES]usize
+    live: usize                 // the change of the heap's live bytes it has not been told
+    emptied: usize              // the heap's count of deinits these blocks are from
+}
+
+var ofMain: @shared(Cache) = undefined
+
+// The calling thread's, 0 on a foreign thread.
+fn mine() -> usize {
+    const block = blocks.current()
+    if block != 0 { return block - blocks.BLOCK_AT + blocks.CACHE_AT }
+    return if main_stack.holds(@frameAddress()) { @intFromPtr(&ofMain) } else { 0 }
+}
+
+inline fn at(address: usize) -> *Cache { unsafe { return @ptrFromInt(*Cache, address) } }
+
+inline fn nextOf(block: usize) -> *usize { unsafe { return @ptrFromInt(*usize, block) } }
+
+inline fn heapAt(address: usize) -> *gpa.Heap { unsafe { return @ptrFromInt(*gpa.Heap, address) } }
+
+fn mostOf(class: usize) -> usize {
+    const fit = MOST_BYTES / gpa.classBytes(class)
+    return if fit < MOST_BLOCKS { fit } else { MOST_BLOCKS }
+}
+
+// The cache the calling thread uses for the heap at `address` now: 0 when
+// it has none, or the heap is watched.
+fn forHeap(address: usize) -> usize {
+    if heap.isWatched(address) { return 0 }
+    const own = mine()
+    if own == 0 { return 0 }
+    if at(own).*.emptied != heap.emptied(address) { forget(at(own), heap.emptied(address)) }
+    return own
+}
+
+// The heap was emptied: what lies here is no block any more.
+fn forget(cache: *Cache, emptied: usize) -> void {
+    var class: usize = 0
+    while class < CLASSES {
+        cache.*.first[class] = 0
+        cache.*.count[class] = 0
+        class += 1
+    }
+    cache.*.live = 0
+    cache.*.emptied = emptied
+}
+
+pub fn alloc(context: @shared(*anyopaque), length: usize, alignment: usize) -> ?[*]u8 {
+    const address = heap.base()
+    const class = if length == 0 { CLASSES } else { gpa.classOf(length, alignment) }
+    const own = if class == CLASSES { 0 } else { forHeap(address) }
+    if own == 0 { return heap.allocator().rawAlloc(length, alignment) }
+    const cache = at(own)
+    var block = cache.*.first[class]
+    if block == 0 {
+        block = refill(address, cache, class)
+        if block == 0 { return null }
+    }
+    cache.*.first[class] = nextOf(block).*
+    cache.*.count[class] -= 1
+    cache.*.live +%= length
+    unsafe {
+        const memory = @ptrFromInt([*]u8, block)
+        // (The heap's blocks come zeroed.)
+        mem.zero(memory, length)
+        return memory
+    }
+}
+
+fn refill(address: usize, cache: *Cache, class: usize) -> usize {
+    var count: usize = 0
+    const half = mostOf(class) / 2
+    cache.*.first[class] = gpa.takeBlocks(heapAt(address), class, half, cache.*.live, &count)
+    cache.*.count[class] = count
+    cache.*.live = 0
+    attend()
+    return cache.*.first[class]
+}
+
+// From the first block that lies in a cache.
+inline fn attend() -> void {
+    if ends.giveBack == null {
+        ends.giveBack = giveBack
+        heap.settleCache = settle
+    }
+}
+
+pub fn free(context: @shared(*anyopaque), memory: [*]u8, length: usize, alignment: usize) -> void {
+    const address = heap.base()
+    const class = if length == 0 { CLASSES } else { gpa.classOf(length, alignment) }
+    const own = if class == CLASSES { 0 } else { forHeap(address) }
+    if own == 0 {
+        heap.allocator().rawFree(memory, length, alignment)
+        return
+    }
+    const cache = at(own)
+    const block = @intFromPtr(memory)
+    if cache.*.count[class] == 0 { attend() }
+    nextOf(block).* = cache.*.first[class]
+    cache.*.first[class] = block
+    cache.*.count[class] += 1
+    cache.*.live -%= length
+    if cache.*.count[class] > mostOf(class) { spill(address, cache, class) }
+}
+
+// The older half of a class goes back: what was freed last stays.
+fn spill(address: usize, cache: *Cache, class: usize) -> void {
+    const kept = mostOf(class) / 2
+    var last = cache.*.first[class]
+    var one: usize = 1
+    while one < kept {
+        last = nextOf(last).*
+        one += 1
+    }
+    const first = nextOf(last).*
+    nextOf(last).* = 0
+    cache.*.count[class] = kept
+    giveChain(address, cache, class, first)
+}
+
+fn giveChain(address: usize, cache: *Cache, class: usize, first: usize) -> void {
+    var last = first
+    while nextOf(last).* != 0 { last = nextOf(last).* }
+    gpa.giveBlocks(heapAt(address), class, first, last, cache.*.live)
+    cache.*.live = 0
+}
+
+pub fn resize(context: @shared(*anyopaque), memory: [*]u8, length: usize, alignment: usize, new_length: usize) -> bool {
+    const address = heap.base()
+    const class = if length == 0 || new_length == 0 { CLASSES } else { gpa.classOf(length, alignment) }
+    const own = if class == CLASSES { 0 } else { forHeap(address) }
+    if own == 0 { return heap.allocator().rawResize(memory, length, alignment, new_length) }
+    if gpa.classOf(new_length, alignment) != class { return false }
+    at(own).*.live = at(own).*.live +% new_length -% length
+    if new_length > length { mem.zero(memory + length, new_length - length) }
+    return true
+}
+
+pub fn remap(context: @shared(*anyopaque), memory: [*]u8, length: usize, alignment: usize, new_length: usize) -> ?[*]u8 {
+    if resize(context, memory, length, alignment, new_length) { return memory }
+    // (From one mapping of its own to another is std.heap's matter alone.)
+    if gpa.classOf(length, alignment) == CLASSES && gpa.classOf(new_length, alignment) == CLASSES { return heap.allocator().rawRemap(memory, length, alignment, new_length) }
+    const replacement = alloc(context, new_length, alignment)
+    if replacement == null { return null }
+    mem.copy(replacement.?, memory, if length < new_length { length } else { new_length })
+    free(context, memory, length, alignment)
+    return replacement
+}
+
+// Every block of the calling thread's cache back to the heap: at the
+// thread's end, for a worker parked a while, before the heap is emptied.
+fn giveBack() -> void { settle(true) }
+
+fn settle(everything: bool) -> void {
+    const own = mine()
+    if own == 0 { return }
+    const cache = at(own)
+    const address = heap.base()
+    if cache.*.emptied != heap.emptied(address) {
+        forget(cache, heap.emptied(address))
+        return
+    }
+    if cache.*.live != 0 {
+        gpa.giveBlocks(heapAt(address), 0, 0, 0, cache.*.live)
+        cache.*.live = 0
+    }
+    if !everything { return }
+    var class: usize = 0
+    while class < CLASSES {
+        const first = cache.*.first[class]
+        cache.*.first[class] = 0
+        cache.*.count[class] = 0
+        if first != 0 { giveChain(address, cache, class, first) }
+        class += 1
+    }
+}
