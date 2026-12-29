@@ -64,8 +64,10 @@ failures=0
 run() {
     local name=$1 what=$2
     local status=0
-    if ! "$compiler" --quiet "tests/$name.mlx" -o "$work/$name"; then
-        echo "FAIL $name did not compile"
+    # (A program that compiles does so without a word: a refusal that was
+    # said and not meant is a fault too.)
+    if ! "$compiler" --quiet "tests/$name.mlx" -o "$work/$name" > "$work/said" 2>&1 || [[ -s "$work/said" ]]; then
+        echo "FAIL $name did not compile without a word: $(cat "$work/said")"
         failures=$((failures + 1))
         return
     fi
@@ -83,7 +85,7 @@ run 529_array_length_local_constant_runtime "a function's own constants as lengt
 run 530_comptime_values_runtime "compile-time values where the code is generated: typed integers, scopes of defers and generic signatures, structs of generic bodies, generic methods, reflection"
 run 531_comptime_values_exact_runtime "a defer's block as a scope, every operator, enums of 2^63 and up, integers wider than 64 bits, types written with builtins and paths, lengths of arrays and strings"
 run 532_comptime_pruning_runtime "what a condition known at compile time removes is not generated: arms of a match, branches of an if over a function's constant, the right side of && and ||, loops never entered"
-run 533_generic_body_members_runtime "members a generic body reads: a type's constants and methods, an enum's values, a module's members, lengths, a field through a pointer"
+run 533_generic_body_members_runtime "members a generic body reads: a type's constants and methods, an enum's values, a module's members, lengths, a field through a pointer, what an instance made of the body's own type parameter declares"
 run 534_wide_global_initializers_runtime "globals of types wider than 64 bits: negative values, values outside what the compiler holds, computed at the start"
 
 expect() {
