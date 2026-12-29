@@ -301,6 +301,25 @@ kernel unpacks only the chunks that are read or run.
   come to the kernel a few times a chunk; no wake is lost where a halted
   processor hears interrupts alone; and a processor that unpacks answers
   the flushes asked of it again and again within the chunk.
+- `tests/support/kernel_machine.mlx` is a whole machine for such tests:
+  four processors that are threads of the host's, each with a trap frame
+  and a local APIC's pending interrupts, and programs whose threads make
+  real system calls through `brix_trap`, block, are woken, take events
+  and end. In turns, one processor acts at a time and chance (from a
+  seed) says whose turn it is, so that a run is the same each time and a
+  failure names its step; at once, they all run. What it holds the kernel
+  to are the rules of a wait, asked of the objects themselves and not of
+  the kernel's own lists: a wait that is over is ready, a thread that
+  became ready had a reason, one that does not wait is in no list,
+  nothing noted is left when the kernel is let go, no processor sleeps
+  while a thread could run on it, and at the end of a round nothing is
+  left of the programs. `tests/930_kernel_wait_lists_runtime.mlx` runs it
+  in turns, `tests/931_kernel_wait_lists_processors_runtime.mlx` at once,
+  and `tests/930_kernel_wait_list_cases_runtime.mlx` is the single cases
+  on one processor of it: which thread a write, a message, a datagram, a
+  child's end, a signal, an alert, a resume and a continue make ready,
+  that it is that one alone, and that the scheduler's passes visit nobody
+  who waits.
 
 A program's ELF headers are the file's word too.
 `tests/659_kernel_elf_segment_bounds_runtime.mlx` holds that a segment or

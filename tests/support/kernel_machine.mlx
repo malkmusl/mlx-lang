@@ -1,0 +1,2042 @@
+// The kernel of brixOS (projects/brix/kernel) as a program of the host's:
+// its own memory at the test's (tests/run_std_modules.sh's
+// kernel_memory), four processors that are threads of the host's, and
+// programs whose threads make real system calls through the kernel's trap
+// path (trap.brix_trap), block, are woken, take events, end. What the
+// programs do is chance; what the kernel did with them is held against
+// the rules of a wait (tests/930, one processor after the other; 931,
+// all at once).
+//
+// The processors. Each has a trap frame, the registers of the thread it
+// runs, and what waits at its local APIC (`pending`). Between two
+// instructions of a program (`runs`) it takes an interrupt that waits,
+// or makes the thread's next call; in the kernel's idle halt it takes
+// only interrupts. In turns (`inTurns`) one processor acts at a time and
+// hands the turn on by chance: after each step, in the halt and where the
+// kernel spins, so a run is the same each time it is made, and time is
+// the test's (`now`). At once, they all run and time is the host's.
+//
+// The programs. A thread's registers say who it is (r15, and r14 made of
+// it: whatever the kernel puts on a processor must be one of them,
+// whole), and where it is (rip: `Place`). Its memory (ROOM bytes at
+// USER + its number * ROOM) is the host's at the same address, so that
+// the kernel's accesses for a call reach it; each process has a region
+// over all of it, whose pages the kernel makes as in any program. The
+// first process, which nothing ends, is the hand: it branches the others
+// and sends them events, lets the stopped go on, takes the ended and
+// ends the rest.
+const std = @import("std")
+const threads = @import("std.thread")
+const layout = @import("../../projects/brix/layout.mlx")
+const memory = @import("../../projects/brix/kernel/memory.mlx")
+const regions = @import("../../projects/brix/kernel/regions.mlx")
+const process = @import("../../projects/brix/kernel/process.mlx")
+const scheduler = @import("../../projects/brix/kernel/scheduler.mlx")
+const thread = @import("../../projects/brix/kernel/thread.mlx")
+const waiters = @import("../../projects/brix/kernel/waiters.mlx")
+const trap = @import("../../projects/brix/kernel/trap.mlx")
+const wait = @import("../../projects/brix/kernel/wait.mlx")
+const events = @import("../../projects/brix/kernel/events.mlx")
+const files = @import("../../projects/brix/kernel/files.mlx")
+const pipe = @import("../../projects/brix/kernel/pipe.mlx")
+const channel = @import("../../projects/brix/kernel/channel.mlx")
+const timer = @import("../../projects/brix/kernel/timer.mlx")
+const sockets = @import("../../projects/brix/kernel/net/sockets.mlx")
+const tcp = @import("../../projects/brix/kernel/net/tcp.mlx")
+const archive = @import("../../projects/brix/kernel/archive.mlx")
+const console = @import("../../projects/brix/kernel/console.mlx")
+const clock = @import("../../projects/brix/kernel/clock.mlx")
+const cpu = @import("../../projects/brix/kernel/cpu.mlx")
+const smp = @import("../../projects/brix/kernel/smp.mlx")
+const vfs = @import("../../projects/brix/kernel/vfs.mlx")
+const linux_threads = @import("../../projects/brix/kernel/linux/threads.mlx")
+const Bytes = @import("../../projects/brix/kernel/bytes.mlx").Bytes
+const frame_module = @import("../../projects/brix/kernel/frame.mlx")
+const Frame = frame_module.Frame
+const Process = process.Process
+const Thread = thread.Thread
+const ThreadState = thread.ThreadState
+const WaitKind = wait.WaitKind
+const linux = std.os.linux
+
+pub fn say(text: []const u8) -> void { _ = std.io.writeAll(std.io.stdout(), text) }
+
+pub fn number(value: usize) -> void {
+    var digits: [20]u8 = undefined
+    var at: usize = 20
+    var rest = value
+    while true {
+        at -= 1
+        digits[at] = @intCast(u8, 48 + rest % 10)
+        rest /= 10
+        if rest == 0 { break }
+    }
+    say(digits[at..20])
+}
+
+pub const VIEW: usize = 0x100000000000
+const END: usize = 192 * 1024 * 1024
+pub const CPUS: usize = 4
+// The programs' memory: ROOM bytes for each of MOST threads, and as
+// many for each of MOST processes' upcalls.
+pub const MOST: usize = 256
+pub const USER: usize = 0x200000000
+pub const ROOM: usize = 0x10000
+const CODE: usize = 0x400000
+const SECOND: usize = 1000000000
+
+// What a check that failed says of itself (the test's exit code is the
+// first that did).
+pub const Wrong = struct {
+    pub const REGISTERS: usize = 40
+    pub const PLACE: usize = 41
+    pub const RESULT: usize = 42
+    // A wait that is over and still waits.
+    pub const MISSED: usize = 43
+    // A thread made ready though nothing it waits for came.
+    pub const SPURIOUS: usize = 44
+    // A thread that does not wait and is in a list.
+    pub const LINKED: usize = 45
+    // The kernel's own audit of its table.
+    pub const AUDIT: usize = 46
+    // Something noted while the kernel is free.
+    pub const NOTED: usize = 47
+    // A processor in its halt, a thread that could run, nobody told.
+    pub const ASLEEP: usize = 48
+    // Something left when every program is gone.
+    pub const LEFT: usize = 49
+    pub const OVERSLEPT: usize = 50
+    pub const SWITCH: usize = 51
+    pub const EARLY: usize = 52
+}
+
+pub var wrong: usize = 0
+var wrongWhat: usize = 0
+var wrongMore: usize = 0
+
+pub fn bad(what: usize, detail: usize, more: usize) -> void {
+    if @atomicRmw(usize, &wrong, xchg, what, seq_cst) != 0 { return }
+    wrongWhat = detail
+    wrongMore = more
+    say("     wrong ")
+    number(what)
+    say(": ")
+    number(detail)
+    say(", ")
+    number(more)
+    say(", at step ")
+    number(steps)
+    say(" of round ")
+    number(rounds)
+    say("\n")
+}
+
+// ---- chance ----
+
+pub var seeds: [CPUS + 1]usize = undefined
+
+pub fn chance(below: usize) -> usize {
+    const k = if inTurns { 0 } else { me() }
+    var seed = seeds[k]
+    seed ^= seed << 13
+    seed ^= seed >> 7
+    seed ^= seed << 17
+    seeds[k] = seed
+    return (seed >> 11) % below
+}
+
+// ---- the processors ----
+
+pub var inTurns = true
+// Whose turn it is, and the processors that are in the kernel's halt.
+var turn: u32 = 0
+var halted: [CPUS]bool = undefined
+var stacks: [CPUS]usize = undefined
+// The processor the test's own thread acts as (CPUS: none; while it
+// sets the machine up, and where one processor is all there is).
+pub var acting: usize = CPUS
+pub var over = false
+// The time, in turns; the kernel's counter is nanoseconds.
+pub var now: usize = 1000000000
+
+fn time() -> usize { return if inTurns { now } else { std.time.monotonicNanoseconds() } }
+
+pub fn me() -> usize {
+    if acting < CPUS { return acting }
+    if inTurns { return @intCast(usize, @atomicLoad(u32, &turn, acquire)) }
+    var here: usize = 0
+    const at = @intFromPtr(&here)
+    var k: usize = 0
+    while k < CPUS {
+        const base = @atomicLoad(usize, &stacks[k], monotonic)
+        if at < base + 4096 && base - at < 0x100000 { return k }
+        k += 1
+    }
+    return CPUS
+}
+
+// What waits at each processor's local APIC.
+const FLUSH: usize = 1
+const WAKE: usize = 2
+// The first processor's timer; another's time slice.
+const TICK: usize = 4
+const SLICE: usize = 8
+pub var pending: [CPUS]usize = undefined
+var block: [64]usize = undefined
+var arenas: [CPUS]usize = undefined
+pub var halts: usize = 0
+var steps: usize = 0
+var rounds: usize = 0
+
+fn yieldHost() -> void { _ = unsafe { linux.syscall0(24) } }
+
+fn endHost() -> void { _ = unsafe { linux.syscall1(60, 0) } }
+
+fn awaits(id: usize) -> void {
+    var spins: usize = 0
+    while true {
+        const seen = @atomicLoad(u32, &turn, acquire)
+        if @intCast(usize, seen) == id { return }
+        if @atomicLoad(bool, &over, acquire) { endHost() }
+        spins += 1
+        if spins > 50 { _ = unsafe { linux.syscall6(202, @intFromPtr(&turn), 128, @intCast(usize, seen), 0, 0, 0) } }
+    }
+}
+
+// The turn to processor `to`, from `id`, which has it again when this
+// returns.
+fn give(id: usize, to: usize) -> void {
+    if to == id { return }
+    @atomicStore(u32, &turn, @intCast(u32, to), release)
+    _ = unsafe { linux.syscall6(202, @intFromPtr(&turn), 129, 0x7FFFFFFF, 0, 0, 0) }
+    awaits(id)
+}
+
+// Processor `id` is in the kernel's halt: what it does until an interrupt
+// came.
+fn halt(id: usize) -> void {
+    _ = @atomicRmw(usize, &halts, add, 1, monotonic)
+    @atomicStore(bool, &halted[id], true, seq_cst)
+    if inTurns {
+        while pending[id] == 0 {
+            // (With every processor here and nothing on its way, time
+            // goes on: to the next deadline, or a tick's length.)
+            var idle = true
+            var k: usize = 0
+            while k < CPUS {
+                if !halted[k] || pending[k] != 0 { idle = false }
+                k += 1
+            }
+            if idle {
+                now += 10000000
+                pending[0] |= TICK
+            }
+            give(id, chance(CPUS))
+        }
+    } else {
+        const until = std.time.monotonicNanoseconds() + 20 * SECOND
+        while @atomicLoad(usize, &pending[id], acquire) == 0 {
+            if @atomicLoad(bool, &over, acquire) { endHost() }
+            if std.time.monotonicNanoseconds() > until {
+                bad(Wrong.OVERSLEPT, id, 0)
+                break
+            }
+            yieldHost()
+        }
+    }
+    @atomicStore(bool, &halted[id], false, seq_cst)
+    take(id, innerOf(id))
+}
+
+fn one(op: usize, a1: usize) -> isize {
+    if op == layout.Op.CPU_ID { return @bitCast(isize, me()) }
+    if op == layout.Op.RDMSR { return if a1 == 0x802 { @bitCast(isize, me()) } else if a1 == cpu.Msr.GS_BASE { @bitCast(isize, @intFromPtr(&block)) } else { 0 } }
+    if op == layout.Op.PAUSE {
+        if acting < CPUS { return 0 }
+        if inTurns {
+            now += 1000
+            give(me(), chance(CPUS))
+        } else {
+            yieldHost()
+        }
+        return 0
+    }
+    if op == layout.Op.WAIT {
+        if alone != null { alone.?() } else { halt(me()) }
+        return 0
+    }
+    if op == layout.Op.READ_CR2 { return @bitCast(isize, NOWHERE) }
+    return if op == layout.Op.INB { 0xFF } else { 0 }
+}
+
+// The address a program's bad access names.
+pub const NOWHERE: usize = 0x10
+
+// (What a processor that is the only one does in its halt: the test's.)
+pub var alone: ?fn() -> void = null
+
+fn two(op: usize, a1: usize, a2: usize) -> isize {
+    // (An interrupt sent: x2APIC's command register, 0x830.)
+    if op == layout.Op.WRMSR && a1 == 0x830 {
+        const what = if a2 & 0xFF == layout.Vector.FLUSH { FLUSH } else { WAKE }
+        if a2 >> 32 < CPUS { _ = @atomicRmw(usize, &pending[a2 >> 32], or, what, release) }
+    }
+    return 0
+}
+
+var area: [CPUS * 16384 + 8192]u8 = undefined
+
+fn base(id: usize) -> usize { return ((@intFromPtr(&area) + 4095) & ~@intCast(usize, 4095)) + id * 16384 }
+
+// The registers of the thread processor `id` runs, and those of the
+// kernel's own code where an interrupt meets it (the idle halt).
+pub fn frameOf(id: usize) -> *Frame { return Frame.at(base(id) + 7168) }
+
+pub fn innerOf(id: usize) -> *Frame {
+    const f = Frame.at(base(id) + 15360)
+    f.setStart(0x1000, 0x2000)
+    f.*.cs = layout.Selector.KERNEL_CODE
+    return f
+}
+
+pub fn enter(f: *Frame, vector: usize, code: usize) -> void {
+    f.*.vector = vector
+    f.*.code = code
+    trap.brix_trap(@intFromPtr(f))
+}
+
+// The interrupts that wait for processor `id`, into `f`.
+fn take(id: usize, f: *Frame) -> void {
+    const got = @atomicRmw(usize, &pending[id], xchg, 0, acquire)
+    if got & FLUSH != 0 { enter(f, layout.Vector.FLUSH, 0) }
+    if got & WAKE != 0 { enter(f, layout.Vector.WAKE, 0) }
+    if got & TICK != 0 { enter(f, 32, 0) }
+    if got & SLICE != 0 { enter(f, layout.Vector.LAPIC_TIMER, 0) }
+}
+
+// ---- the programs ----
+
+// A thread's memory: the items of a wait, what calls answer into, the
+// words it waits on and its alert's, an event queue's copy, bytes, its
+// stack.
+pub const ITEMS: usize = 0
+pub const PAIR: usize = 0x400
+pub const SIZES: usize = 0x440
+const MOVED: usize = 0x460
+pub const RECORD: usize = 0x500
+pub const ID_WORD: usize = 0x600
+pub const ALERT_WORD: usize = 0x604
+pub const WORD: usize = 0x608
+pub const ADDRESS: usize = 0x640
+pub const TIMES: usize = 0x680
+pub const ACTION: usize = 0x6C0
+pub const TAKEN: usize = 0x700
+pub const DATA: usize = 0x1000
+pub const STACK: usize = 0x8000
+
+pub fn areaOf(n: usize) -> usize { return USER + n * ROOM }
+
+// The stack of the upcall of house `h`'s process (its threads come and
+// go, the stack stays).
+fn upcallsOf(h: usize) -> usize { return USER + (MOST + h) * ROOM }
+
+pub fn put32(at: usize, value: usize) -> void { Bytes.write32(Bytes.pointer(at), 0, value) }
+
+pub fn put64(at: usize, value: usize) -> void { Bytes.write64(Bytes.pointer(at), 0, value) }
+
+pub fn get32(at: usize) -> usize { return Bytes.read32(Bytes.pointer(at), 0) }
+
+// Where a thread is (rip): at a SYSCALL of its own code (the low bits 0;
+// 2 behind it), of its process's upcall, or at an entry.
+pub const HOME: usize = 0
+pub const TAKE: usize = 1
+pub const BACK: usize = 2
+pub const START: usize = 3
+
+pub fn place(kind: usize, n: usize) -> usize { return CODE + kind * 0x10000 + 16 * n }
+
+pub const UPCALL: usize = CODE + 0x90000
+pub const HANDLER: usize = CODE + 0xA0000
+pub const RESTORER: usize = CODE + 0xB0000
+
+pub const NATIVE: usize = 0x4000
+pub const EVER: usize = 0xFFFFFFFFFFFFFFFF
+pub const NOW: usize = 0xFFFFFFFFFFFFFFFE
+
+// A thread of a program: what the test knows of it.
+pub const One = struct {
+    used: bool
+    house: usize
+    // Its id in the kernel (0: not known yet).
+    id: u32
+    // The call it makes (what for: `Op`), its number, what it named.
+    op: u8
+    call: usize
+    // What the call is about: a handle, a thread.
+    about: usize
+    more: usize
+    // How far a chain of calls is.
+    stage: usize
+    until: usize
+}
+
+// What the handles of a process name.
+const READS: usize = 1
+const WRITES: usize = 2
+const CHANNEL: usize = 4
+const TIMER: usize = 8
+const CHILD: usize = 16
+const NEW_SOCKET: usize = 32
+const BOUND: usize = 64
+const LISTENS: usize = 128
+const STREAM: usize = 256
+const DATAGRAM: usize = 512
+const THREAD: usize = 1024
+const GROUP: usize = 2048
+const ANY: usize = 0xFFFF
+const BAG: usize = 48
+
+const Item = struct {
+    handle: u32
+    kind: u32
+}
+
+// How a process takes its events: by their default action, claimed and
+// left in the queue, by an upcall, by handlers of the Linux layer's.
+const PLAIN: usize = 0
+const CLAIMS: usize = 1
+const CALLED: usize = 2
+const HANDLES: usize = 3
+
+pub const House = struct {
+    used: bool
+    // Its process's pid (0: not known yet), and whether its first thread
+    // ran.
+    pid: usize
+    begun: bool
+    // Which taking of the place this is.
+    serial: usize
+    style: usize
+    // The calls its first thread makes before any other.
+    setup: usize
+    threads: usize
+    count: usize
+    lock: u32
+    bag: [BAG]Item
+}
+
+pub var ones: [MOST]One = undefined
+pub var houses: [MOST]House = undefined
+var tables: u32 = 0
+pub var alive: usize = 0
+
+fn locks(word: *u32) -> void {
+    while @atomicRmw(u32, word, xchg, 1, acquire) != 0 { yieldHost() }
+}
+
+fn unlocks(word: *u32) -> void { @atomicStore(u32, word, 0, release) }
+
+// A thread's place for one of house `h` (MOST: none free).
+fn takeOne(h: usize) -> usize {
+    locks(&tables)
+    var n: usize = 1
+    while n < MOST && ones[n].used { n += 1 }
+    if n < MOST {
+        ones[n].used = true
+        ones[n].house = h
+        ones[n].id = 0
+        ones[n].op = Op.NOTHING
+        ones[n].stage = 0
+    }
+    unlocks(&tables)
+    return n
+}
+
+fn takeHouse() -> usize {
+    locks(&tables)
+    var h: usize = 1
+    while h < MOST && houses[h].used { h += 1 }
+    if h < MOST {
+        houses[h].used = true
+        houses[h].pid = 0
+        houses[h].begun = false
+        houses[h].serial += 1
+        houses[h].style = PLAIN
+        houses[h].setup = 0
+        houses[h].threads = 1
+        houses[h].count = 0
+        houses[h].lock = 0
+        alive += 1
+    }
+    unlocks(&tables)
+    return h
+}
+
+fn dropHouse(h: usize) -> void {
+    locks(&tables)
+    if houses[h].used {
+        houses[h].used = false
+        alive -= 1
+        var n: usize = 1
+        while n < MOST {
+            if ones[n].used && ones[n].house == h { ones[n].used = false }
+            n += 1
+        }
+    }
+    unlocks(&tables)
+}
+
+fn adds(h: usize, handle: usize, kind: usize) -> void {
+    const house = &houses[h]
+    locks(&house.*.lock)
+    if house.*.count < BAG {
+        house.*.bag[house.*.count] = Item.{ .handle = @intCast(u32, handle), .kind = @intCast(u32, kind) }
+        house.*.count += 1
+    }
+    unlocks(&house.*.lock)
+}
+
+fn drops(h: usize, handle: usize) -> void {
+    const house = &houses[h]
+    locks(&house.*.lock)
+    var k: usize = 0
+    while k < house.*.count {
+        if @intCast(usize, house.*.bag[k].handle) == handle {
+            house.*.count -= 1
+            house.*.bag[k] = house.*.bag[house.*.count]
+        } else {
+            k += 1
+        }
+    }
+    unlocks(&house.*.lock)
+}
+
+fn becomesKind(h: usize, handle: usize, kind: usize) -> void {
+    const house = &houses[h]
+    locks(&house.*.lock)
+    var k: usize = 0
+    while k < house.*.count {
+        if @intCast(usize, house.*.bag[k].handle) == handle { house.*.bag[k].kind = @intCast(u32, kind) }
+        k += 1
+    }
+    unlocks(&house.*.lock)
+}
+
+// A handle of the house `h` of one of `kinds`: (it, its kind); 0: none.
+fn pick(h: usize, kinds: usize) -> (usize, usize) {
+    const house = &houses[h]
+    var found: usize = 0
+    var kind: usize = 0
+    locks(&house.*.lock)
+    if house.*.count != 0 {
+        const from = chance(house.*.count)
+        var k: usize = 0
+        while k < house.*.count && found == 0 {
+            const item = house.*.bag[(from + k) % house.*.count]
+            if @intCast(usize, item.kind) & kinds != 0 {
+                found = @intCast(usize, item.handle)
+                kind = @intCast(usize, item.kind)
+            }
+            k += 1
+        }
+    }
+    unlocks(&house.*.lock)
+    return -> (found, kind)
+}
+
+// Another thread of `n`'s process whose id is known (its number; 0:
+// none).
+fn sibling(n: usize) -> usize {
+    const h = ones[n].house
+    const from = chance(MOST)
+    var k: usize = 0
+    while k < MOST {
+        const other = (from + k) % MOST
+        if other != n && other != 0 && ones[other].used && ones[other].house == h && ones[other].id != 0 { return other }
+        k += 1
+    }
+    return 0
+}
+
+const Op = struct {
+    pub const NOTHING: u8 = 0
+    pub const READ: u8 = 1
+    pub const WRITE: u8 = 2
+    pub const LINUX_READ: u8 = 3
+    pub const LINUX_WRITE: u8 = 4
+    pub const WAIT: u8 = 5
+    pub const PIPE: u8 = 6
+    pub const PAIR: u8 = 7
+    pub const SEND: u8 = 8
+    pub const RECEIVE: u8 = 9
+    pub const TIMER: u8 = 10
+    pub const CLOSE: u8 = 11
+    pub const COPY: u8 = 12
+    pub const OPEN: u8 = 13
+    pub const BIND: u8 = 14
+    pub const LISTEN: u8 = 15
+    pub const CONNECT: u8 = 16
+    pub const ACCEPT: u8 = 17
+    pub const SOCKET_SEND: u8 = 18
+    pub const SOCKET_RECEIVE: u8 = 19
+    pub const WAIT4: u8 = 20
+    pub const EVENT: u8 = 21
+    pub const BRANCH: u8 = 22
+    pub const THREAD: u8 = 23
+    pub const LINUX_ACCEPT: u8 = 24
+    pub const NAMED: u8 = 25
+    pub const SLEEP: u8 = 26
+    pub const ALERT: u8 = 27
+    pub const SUSPEND: u8 = 28
+    pub const RESUME: u8 = 29
+    pub const OTHER: u8 = 30
+    pub const LINUX_WAIT: u8 = 31
+    pub const FAULT: u8 = 32
+    pub const REPLACE: u8 = 33
+    pub const FIFO: u8 = 34
+    pub const ADDED: u8 = 35
+}
+
+// The thread `n` in `f` makes the call `call` at `at` (a SYSCALL); it is
+// another thread's processor when this returns.
+fn calls(f: *Frame, at: usize, call: usize, a1: usize, a2: usize, a3: usize, a4: usize) -> void {
+    f.*.rax = call
+    f.*.rdi = a1
+    f.*.rsi = a2
+    f.*.rdx = a3
+    f.*.r10 = a4
+    f.*.r8 = 0
+    f.*.r9 = 0
+    f.*.rip = at + 2
+    enter(f, layout.Vector.SYSCALL, 0)
+}
+
+fn home(f: *Frame, n: usize, op: u8, call: usize, a1: usize, a2: usize, a3: usize, a4: usize) -> void {
+    ones[n].op = op
+    ones[n].call = call
+    calls(f, place(HOME, n), call, a1, a2, a3, a4)
+}
+
+fn native(f: *Frame, n: usize, op: u8, call: usize, a1: usize, a2: usize, a3: usize, a4: usize) -> void { home(f, n, op, NATIVE + call, a1, a2, a3, a4) }
+
+// A moment some calls may wait until (0: none): soon mostly.
+fn moment() -> usize {
+    const r = chance(10)
+    if r < 3 { return EVER }
+    const at = clock.system().monotonic()
+    if r < 9 { return at + 1 + chance(30000000) }
+    return at + chance(300000000)
+}
+
+pub fn descriptor(handle: usize) -> usize { return (handle & 0xFFF) - 1 }
+
+const PORTS: usize = 2000
+// How many FIFOs there are.
+const FIFOS: usize = 3
+
+pub fn addressed(n: usize, port: usize) -> usize {
+    const at = areaOf(n) + ADDRESS
+    put32(at, 0x0100007F)
+    put32(at + 4, port)
+    return at
+}
+
+// The number of a house's process that may have a branch or more threads.
+const HOUSES_MOST: usize = 34
+const THREADS_MOST: usize = 9
+
+// What thread `n` in `f` (on processor `id`) does next: one call.
+fn begins(id: usize, n: usize, f: *Frame) -> void {
+    const o = &ones[n]
+    const table = scheduler.processes()
+    const t = table.threadAt(id)
+    @atomicStore(u32, &o.*.id, t.*.id, monotonic)
+    if n == 0 {
+        hand(f)
+        return
+    }
+    const h = o.*.house
+    const house = &houses[h]
+    const area_ = areaOf(n)
+    if !house.*.begun {
+        house.*.begun = true
+        house.*.pid = table.ownerOfThread(t.slot()).*.pid
+        const r = chance(10)
+        house.*.style = if r < 4 { PLAIN } else if r < 6 { CLAIMS } else if r < 8 { CALLED } else { HANDLES }
+        house.*.setup = 1
+    }
+    if house.*.setup != 0 {
+        const setup = house.*.setup
+        house.*.setup += 1
+        const kinds = events.Event.bit(events.Event.NOTICE) | events.Event.bit(events.Event.USER) | events.Event.bit(events.Event.INTERRUPT)
+        const more = (if chance(2) == 0 { events.Event.bit(events.Event.CHILD) } else { 0 }) | (if chance(2) == 0 { events.Event.bit(events.Event.FAULT) } else { 0 })
+        if house.*.style == CALLED {
+            if setup == 1 {
+                native(f, n, Op.OTHER, 28, UPCALL, upcallsOf(h), ROOM, 0)
+                return
+            }
+            house.*.setup = 0
+            native(f, n, Op.OTHER, 26, @intCast(usize, kinds | more), 0, 0, 0)
+            return
+        }
+        if house.*.style == HANDLES && setup > 1 {
+            // (SIGUSR1 as an interrupted call, SIGWINCH as one made
+            // again.)
+            put64(area_ + ACTION, HANDLER)
+            put64(area_ + ACTION + 8, 0x4000000 | (if setup == 2 { 0 } else { 0x10000000 }))
+            put64(area_ + ACTION + 16, RESTORER)
+            put64(area_ + ACTION + 24, 0)
+            if setup == 3 { house.*.setup = 0 }
+            home(f, n, Op.OTHER, 13, if setup == 2 { 10 } else { 28 }, area_ + ACTION, 0, 8)
+            return
+        }
+        if house.*.style != HANDLES { house.*.setup = 0 }
+        native(f, n, Op.OTHER, 26, if house.*.style == CLAIMS { @intCast(usize, kinds) } else { 0 }, 0, 0, 0)
+        return
+    }
+    const room = house.*.count + 8 < BAG
+    if chance(40) == 0 && seldom(f, n, h, room) { return }
+    const r = chance(200)
+    if r < 26 {
+        const found = pick(h, READS)
+        if found.0 == 0 {
+            if room {
+                native(f, n, Op.PIPE, 12, area_ + PAIR, 0, 0, 0)
+                return
+            }
+        } else {
+            o.*.about = found.0
+            const how = chance(10)
+            const length = 1 + chance(6000)
+            if how < 7 { native(f, n, Op.READ, 4, found.0, area_ + DATA, length, EVER) } else if how < 8 { native(f, n, Op.OTHER, 4, found.0, area_ + DATA, length, NOW) } else { home(f, n, Op.LINUX_READ, 0, descriptor(found.0), area_ + DATA, length, 0) }
+            return
+        }
+    }
+    if r < 52 {
+        const found = pick(h, WRITES)
+        if found.0 != 0 {
+            o.*.about = found.0
+            const how = chance(10)
+            const kind = chance(4)
+            const length = if kind == 0 { 1 + chance(64) } else if kind < 3 { 1 + chance(4096) } else { 1 + chance(8000) }
+            if how < 7 { native(f, n, Op.WRITE, 5, found.0, area_ + DATA, length, EVER) } else if how < 8 { native(f, n, Op.OTHER, 5, found.0, area_ + DATA, length, NOW) } else { home(f, n, Op.LINUX_WRITE, 1, descriptor(found.0), area_ + DATA, length, 0) }
+            return
+        }
+    }
+    if r < 92 {
+        // A wait on some handles, as many as 64, some twice.
+        const count = if chance(12) == 0 { 1 + chance(64) } else { 1 + chance(6) }
+        var k: usize = 0
+        while k < count {
+            const found = pick(h, ANY)
+            if found.0 == 0 { break }
+            const what = chance(8)
+            // (Readable mostly, or its end; writable seldom: nearly
+            // everything is.)
+            // (A process: ended, stopped or gone on, with events queued.)
+            const want = if found.1 & (CHILD | THREAD | GROUP) != 0 { 8 | (if what < 4 { 16 } else { 0 }) | (if what % 3 == 0 { 32 } else { 0 }) } else if what == 0 { 2 } else if what == 1 { 4 } else if what == 2 { 0 } else { 5 }
+            put32(area_ + ITEMS + 16 * k, found.0)
+            put32(area_ + ITEMS + 16 * k + 4, want)
+            put32(area_ + ITEMS + 16 * k + 8, 0)
+            put32(area_ + ITEMS + 16 * k + 12, 0)
+            k += 1
+        }
+        o.*.more = k
+        o.*.until = moment()
+        native(f, n, Op.WAIT, 3, area_ + ITEMS, k, o.*.until, 0)
+        return
+    }
+    if r < 104 {
+        const found = pick(h, CHANNEL)
+        if found.0 == 0 {
+            if room {
+                native(f, n, Op.PAIR, 13, area_ + PAIR, 0, 0, 0)
+                return
+            }
+        } else {
+            // (With a handle in the message at times: it leaves the
+            // sender's table, whoever waits for it.)
+            var count: usize = 0
+            if chance(4) == 0 {
+                const moved = pick(h, READS | WRITES | CHANNEL | TIMER | STREAM)
+                // (A channel only through one with a lower number: two
+                // that lie in each other's messages, or one in its own,
+                // are held by nobody and never freed.)
+                if moved.0 != 0 && moved.0 != found.0 && (moved.1 != CHANNEL || indexOf(h, moved.0) / 2 > indexOf(h, found.0) / 2) {
+                    count = 1
+                    put32(area_ + MOVED, moved.0)
+                    put32(area_ + MOVED + 32, moved.1)
+                    o.*.more = moved.0
+                }
+            }
+            o.*.about = found.0
+            o.*.stage = count
+            ones[n].op = Op.SEND
+            ones[n].call = NATIVE + 14
+            f.*.r8 = count
+            five(f, n, Op.SEND, 14, found.0, area_ + DATA, chance(1025), area_ + MOVED, count, 0)
+            return
+        }
+    }
+    if r < 114 {
+        const found = pick(h, CHANNEL)
+        if found.0 != 0 {
+            o.*.about = found.0
+            five(f, n, Op.RECEIVE, 15, found.0, area_ + DATA, 1024, area_ + PAIR, if room { 4 } else { 0 }, area_ + SIZES)
+            return
+        }
+    }
+    if r < 122 {
+        const found = pick(h, TIMER)
+        if (found.0 == 0 || chance(3) == 0) && room {
+            native(f, n, Op.TIMER, 33, clock.system().monotonic() + chance(40000000), if chance(2) == 0 { 0 } else { 1 + chance(20000000) }, 0, 0)
+            return
+        }
+        if found.0 != 0 {
+            o.*.about = found.0
+            native(f, n, Op.READ, 4, found.0, area_ + DATA, 8, if chance(3) == 0 { NOW } else { EVER })
+            return
+        }
+    }
+    if r < 131 {
+        const found = pick(h, ANY)
+        if found.0 != 0 {
+            o.*.about = found.0
+            drops(h, found.0)
+            native(f, n, Op.CLOSE, 0, found.0, 0, 0, 0)
+            return
+        }
+    }
+    if r < 134 && room {
+        const found = pick(h, ANY)
+        if found.0 != 0 {
+            o.*.about = found.0
+            o.*.more = found.1
+            native(f, n, Op.COPY, 1, found.0, 0, 0, 0)
+            return
+        }
+    }
+    if r < 156 {
+        sockets_(f, n, h, room)
+        return
+    }
+    const found_ = pick(h, CHILD)
+    if r < (if found_.0 != 0 { 170 } else { 158 }) {
+        // A child waited for: one that is, any, or one that is none.
+        const which = chance(4)
+        const found = pick(h, CHILD)
+        var pid = if which == 0 || found.0 == 0 { EVER } else { indexOf(h, found.0) }
+        // (Those of a group: a child's own, or the caller's.)
+        if which == 1 && pid != EVER && pid != 0 { pid = EVER - (if chance(4) == 0 { house.*.pid } else { pid }) + 1 }
+        o.*.about = pid
+        home(f, n, Op.WAIT4, 61, pid, area_ + SIZES, (if chance(4) == 0 { 1 } else { 0 }) | (if chance(2) == 0 { 10 } else { 0 }), 0)
+        return
+    }
+    if r < 176 {
+        const found = pick(h, CHILD)
+        if found.0 != 0 {
+            const what = chance(24)
+            const kind: u32 = if what < 5 { events.Event.NOTICE } else if what < 9 { events.Event.USER } else if what < 12 { events.Event.HALT } else if what < 18 { events.Event.RESUME } else if what < 20 { events.Event.INTERRUPT } else if what < 23 { events.Event.CHILD } else { events.Event.KILL }
+            o.*.about = found.0
+            native(f, n, Op.EVENT, 25, found.0, @intCast(usize, kind) | 0x200, if kind == events.Event.USER { 10 } else { 0 }, 0)
+            return
+        }
+    }
+    if r < 184 {
+        const other = sibling(n)
+        if other != 0 {
+            const id_ = @intCast(usize, @atomicLoad(u32, &ones[other].id, monotonic))
+            const what = chance(8)
+            if what < 3 {
+                native(f, n, Op.OTHER, 100, id_, 0x100 | @intCast(usize, if chance(2) == 0 { events.Event.NOTICE } else { events.Event.USER }), chance(3), 0)
+                return
+            }
+            if what < 5 {
+                o.*.about = other
+                alerted[id] = id_
+                native(f, n, Op.ALERT, 101, id_, areaOf(other) + ALERT_WORD, get32(areaOf(other) + ALERT_WORD), 0)
+                return
+            }
+            if what < 6 {
+                // (Whoever suspends lets go on again: its next call.)
+                o.*.about = id_
+                native(f, n, Op.SUSPEND, 96, id_, 0x100 | 11, 0, 0)
+                return
+            }
+            native(f, n, Op.OTHER, 96, id_, 0x100 | 10, 0, 0)
+            return
+        }
+    }
+    if r < 188 {
+        if house.*.threads < THREADS_MOST {
+            const m = takeOne(h)
+            if m < MOST {
+                _ = @atomicRmw(usize, &house.*.threads, add, 1, monotonic)
+                startsThread(f, n, m, chance(3) != 0)
+                return
+            }
+        }
+        if house.*.threads > 1 && chance(3) == 0 {
+            // (Its place is another's once it is gone; the kernel says
+            // whether it was the last.)
+            ends(f, n, h)
+            return
+        }
+    }
+    if r < 193 && (house.*.style == PLAIN || house.*.style == CLAIMS) {
+        if chance(4) == 0 {
+            // The whole process ends.
+            native(f, n, Op.OTHER, 23, chance(256), 0, 0, 0)
+            return
+        }
+        if branches(f, n) { return }
+    }
+    if r < 196 {
+        const what = chance(6)
+        o.*.until = clock.system().monotonic() + chance(30000000)
+        if what < 2 {
+            native(f, n, Op.SLEEP, 3, 0, 0, o.*.until, 0)
+            return
+        }
+        put64(area_ + TIMES, 0)
+        put64(area_ + TIMES + 8, chance(30000000))
+        if what == 2 {
+            home(f, n, Op.LINUX_WAIT, 35, area_ + TIMES, 0, 0, 0)
+            return
+        }
+        if what == 3 {
+            put64(area_ + ACTION, 0x8000800)
+            home(f, n, Op.LINUX_WAIT, 128, area_ + ACTION, 0, area_ + TIMES, 8)
+            return
+        }
+        if what == 4 {
+            var k: usize = 0
+            while k < 3 {
+                const found = pick(h, READS | WRITES | NEW_SOCKET | STREAM | DATAGRAM)
+                if found.0 == 0 { break }
+                put32(area_ + ITEMS + 8 * k, descriptor(found.0))
+                put32(area_ + ITEMS + 8 * k + 4, if found.1 == WRITES { 4 } else { 1 })
+                k += 1
+            }
+            home(f, n, Op.LINUX_WAIT, 7, area_ + ITEMS, k, chance(40), 0)
+            return
+        }
+        home(f, n, Op.LINUX_WAIT, 34, 0, 0, 0, 0)
+        return
+    }
+    if r < 197 {
+        // The process's other threads end and a program takes the
+        // process: one that is none, so that the caller goes on alone.
+        if house.*.threads > 1 && chance(2) == 0 {
+            put64(area_ + TIMES, 0x617461642F)
+            home(f, n, Op.REPLACE, 59, area_ + TIMES, 0, 0, 0)
+            return
+        }
+        // An access to an address that names nothing.
+        if chance(4) == 0 {
+            o.*.op = Op.FAULT
+            f.*.rip = place(HOME, n) + 8
+            enter(f, 14, 4)
+            return
+        }
+    }
+    const what = chance(4)
+    if what == 0 {
+        native(f, n, Op.OTHER, 90, area_ + WORD, get32(area_ + WORD), moment(), 16)
+        return
+    }
+    if what == 1 {
+        const other = sibling(n)
+        if other != 0 {
+            native(f, n, Op.OTHER, 91, areaOf(other) + WORD, 1, 0, 0)
+            return
+        }
+    }
+    if what == 2 {
+        native(f, n, Op.OTHER, 27, area_ + TAKEN, 16, 0, 0)
+        return
+    }
+    native(f, n, Op.OTHER, 93, 0, 0, 0, 0)
+}
+
+// Calls that come seldom: a FIFO opened, a group changed, how the process
+// takes its events changed while its threads wait. Whether one was made.
+fn seldom(f: *Frame, n: usize, h: usize, room: bool) -> bool {
+    const o = &ones[n]
+    const area_ = areaOf(n)
+    const style = houses[h].style
+    const what = chance(8)
+    if what < 3 && room {
+        // (By a path: "/f" and a digit.)
+        const access = chance(3)
+        o.*.more = if access == 0 { READS } else if access == 1 { WRITES } else { READS | WRITES }
+        put64(area_ + TIMES, 0x662F | (48 + chance(FIFOS)) << 16)
+        home(f, n, Op.FIFO, 2, area_ + TIMES, access, 0, 0)
+        return true
+    }
+    if what == 3 {
+        if chance(3) == 0 { home(f, n, Op.OTHER, 112, 0, 0, 0, 0) } else { home(f, n, Op.OTHER, 109, 0, if chance(2) == 0 { 0 } else { houses[h].pid }, 0, 0) }
+        return true
+    }
+    if what < 6 {
+        const found = pick(h, CHILD)
+        if found.0 == 0 { return false }
+        o.*.more = GROUP
+        if what == 4 && room { native(f, n, Op.ADDED, 30, found.0, 0, 0, 0) } else { home(f, n, Op.OTHER, 109, indexOf(h, found.0), if chance(2) == 0 { 0 } else { houses[h].pid }, 0, 0) }
+        return true
+    }
+    if style == CLAIMS || style == CALLED {
+        // (The kinds go in and out of the claim, and from the upcall to
+        // the queue and back.)
+        const kinds = events.Event.bit(events.Event.NOTICE) | events.Event.bit(events.Event.USER) | events.Event.bit(events.Event.INTERRUPT)
+        if what == 6 { native(f, n, Op.OTHER, 26, @intCast(usize, if chance(3) == 0 { events.Event.bit(events.Event.INTERRUPT) } else { kinds }), 0, 0, 0) } else { native(f, n, Op.OTHER, 74, if chance(3) == 0 { 0 } else { @intCast(usize, kinds) }, 0, 0, 0) }
+        return true
+    }
+    return false
+}
+
+fn five(f: *Frame, n: usize, op: u8, call: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize, a6: usize) -> void {
+    ones[n].op = op
+    ones[n].call = NATIVE + call
+    f.*.rax = NATIVE + call
+    f.*.rdi = a1
+    f.*.rsi = a2
+    f.*.rdx = a3
+    f.*.r10 = a4
+    f.*.r8 = a5
+    f.*.r9 = a6
+    f.*.rip = place(HOME, n) + 2
+    enter(f, layout.Vector.SYSCALL, 0)
+}
+
+// What the kernel has `handle` of house `h` name (a child's pid, a
+// channel's end); EVER: nothing any more.
+fn indexOf(h: usize, handle: usize) -> usize {
+    smp.lock(me())
+    var index: usize = EVER
+    const p = scheduler.processes().find(houses[h].pid)
+    if p != null {
+        const slot = p.?.*.files.get(@bitCast(isize, descriptor(handle)))
+        if slot != null && @intCast(usize, slot.?.*.generation) == handle >> 12 { index = slot.?.*.index }
+    }
+    smp.unlockToUser()
+    return index
+}
+
+// The pid of the process that `handle` of house `h` names; 0: it names
+// none any more.
+fn pidOf(h: usize, handle: usize) -> usize {
+    smp.lock(me())
+    var pid: usize = 0
+    const p = scheduler.processes().find(houses[h].pid)
+    if p != null {
+        const slot = p.?.*.files.get(@bitCast(isize, descriptor(handle)))
+        if slot != null && slot.?.*.kind == files.Kind.process && @intCast(usize, slot.?.*.generation) == handle >> 12 { pid = slot.?.*.index }
+    }
+    smp.unlockToUser()
+    return pid
+}
+
+// `m`'s thread made by `n`.
+pub fn startsThread(f: *Frame, n: usize, m: usize, detached: bool) -> void {
+    const at = areaOf(n) + RECORD
+    put64(at, place(START, m))
+    put64(at + 8, areaOf(m) + STACK)
+    put64(at + 16, m)
+    put64(at + 24, 0)
+    put64(at + 32, EVER)
+    put64(at + 40, areaOf(n) + ID_WORD)
+    put64(at + 48, 0)
+    put32(at + 56, if detached { 1 } else { 0 })
+    put32(at + 60, 0)
+    put64(at + 64, m * 77 + 5)
+    put64(at + 72, m)
+    put64(at + 80, 0)
+    put64(at + 88, 0)
+    ones[n].about = m
+    ones[n].stage = if detached { 1 } else { 0 }
+    native(f, n, Op.THREAD, 88, at, 96, 0, 0)
+}
+
+fn ends(f: *Frame, n: usize, h: usize) -> void {
+    _ = @atomicRmw(usize, &houses[h].threads, sub, 1, monotonic)
+    @atomicStore(u32, &ones[n].id, 0, monotonic)
+    ones[n].used = false
+    calls(f, place(HOME, n), NATIVE + 89, 7, 0, 0, 0)
+}
+
+// A branch of `n`'s process: the child is a thread of a house of its own.
+fn branches(f: *Frame, n: usize) -> bool {
+    if @atomicLoad(usize, &alive, monotonic) >= HOUSES_MOST { return false }
+    const h = takeHouse()
+    if h == MOST { return false }
+    const m = takeOne(h)
+    if m == MOST {
+        dropHouse(h)
+        return false
+    }
+    // (What the parent holds the child holds too, but for the handles of
+    // processes and groups, which its own calls say.)
+    const from = &houses[ones[n].house]
+    if ones[n].house != 0 {
+        locks(&from.*.lock)
+        var k: usize = 0
+        while k < from.*.count {
+            if @intCast(usize, from.*.bag[k].kind) & (CHILD | THREAD) == 0 && k < BAG / 2 {
+                houses[h].bag[houses[h].count] = from.*.bag[k]
+                houses[h].count += 1
+            }
+            k += 1
+        }
+        unlocks(&from.*.lock)
+    }
+    ones[n].stage = h
+    ones[n].more = houses[h].serial
+    f.*.r13 = m
+    native(f, n, Op.BRANCH, 21, 0, 0, 0, 0)
+    return true
+}
+
+fn sockets_(f: *Frame, n: usize, h: usize, room: bool) -> void {
+    const o = &ones[n]
+    const area_ = areaOf(n)
+    const what = chance(12)
+    if what < 2 && room {
+        o.*.more = if chance(3) == 0 { 2 } else { 1 }
+        native(f, n, Op.OPEN, 39, o.*.more, 0, 0, 0)
+        return
+    }
+    if what < 4 {
+        const bound = pick(h, BOUND)
+        if bound.0 != 0 {
+            o.*.about = bound.0
+            native(f, n, Op.LISTEN, 42, bound.0, 0, 0, 0)
+            return
+        }
+        const found = pick(h, NEW_SOCKET)
+        if found.0 != 0 && chance(2) == 0 {
+            o.*.about = found.0
+            native(f, n, Op.BIND, 40, found.0, PORTS + chance(8), 0, 0)
+            return
+        }
+    }
+    if what < 6 {
+        const found = pick(h, NEW_SOCKET)
+        if found.0 != 0 {
+            o.*.about = found.0
+            native(f, n, Op.CONNECT, 41, found.0, addressed(n, PORTS + chance(8)), 0, 0)
+            return
+        }
+    }
+    if what < 8 && room {
+        const found = pick(h, LISTENS)
+        if found.0 != 0 {
+            o.*.about = found.0
+            if chance(3) == 0 { native(f, n, Op.ACCEPT, 43, found.0, 0, 0, 0) } else { home(f, n, Op.LINUX_ACCEPT, 43, descriptor(found.0), 0, 0, 0) }
+            return
+        }
+    }
+    const found = pick(h, STREAM | DATAGRAM)
+    if found.0 == 0 {
+        native(f, n, Op.OTHER, 93, 0, 0, 0, 0)
+        return
+    }
+    o.*.about = found.0
+    if found.1 == DATAGRAM {
+        if what < 10 { five(f, n, Op.SOCKET_SEND, 44, found.0, area_ + DATA, 1 + chance(1000), addressed(n, PORTS + chance(8)), 0, 0) } else { native(f, n, Op.READ, 4, found.0, area_ + DATA, 1500, EVER) }
+        return
+    }
+    if what < 9 { native(f, n, Op.WRITE, 5, found.0, area_ + DATA, 1 + chance(8000), EVER) } else if what < 11 { native(f, n, Op.READ, 4, found.0, area_ + DATA, 1 + chance(8000), EVER) } else { native(f, n, Op.SOCKET_RECEIVE, 45, found.0, area_ + DATA, 1 + chance(8000), 0) }
+}
+
+// What the last call of thread `n` in `f` answered. Whether its next call
+// is made already (a chain's).
+fn finished(id: usize, n: usize, f: *Frame) -> bool {
+    const o = &ones[n]
+    const h = o.*.house
+    const op = o.*.op
+    const result = @bitCast(isize, f.*.rax)
+    const area_ = areaOf(n)
+    o.*.op = Op.NOTHING
+    // (A handle another thread closed, or that a message took away.)
+    if result == -1 && op >= Op.READ && op <= Op.SOCKET_RECEIVE && op != Op.LINUX_READ && op != Op.LINUX_WRITE {
+        if op == Op.WAIT {
+            var k: usize = 0
+            const p = scheduler.processes().threadAt(id)
+            while k < o.*.more {
+                const handle = get32(area_ + ITEMS + 16 * k)
+                const slot = scheduler.processes().ownerOfThread(p.slot()).*.files.get(@bitCast(isize, descriptor(handle)))
+                if slot == null || @intCast(usize, slot.?.*.generation) != handle >> 12 { drops(h, handle) }
+                k += 1
+            }
+        } else {
+            drops(h, o.*.about)
+        }
+        return false
+    }
+    if op == Op.READ || op == Op.WRITE {
+        // (A call that waits never says would_block; a write of nothing
+        // is none; a timer's read may say that it has none left.)
+        if result == 0 && op == Op.WRITE { bad(Wrong.RESULT, @intCast(usize, op), 0) }
+        return false
+    }
+    if op == Op.LINUX_READ || op == Op.LINUX_WRITE {
+        if result == -11 { bad(Wrong.RESULT, @intCast(usize, op), 11) }
+        return false
+    }
+    if op == Op.WAIT {
+        if result == -5 {
+            if o.*.until == EVER || clock.system().monotonic() < o.*.until { bad(Wrong.EARLY, n, o.*.until) }
+        } else if result > 0 {
+            var k: usize = 0
+            var ready: isize = 0
+            while k < o.*.more {
+                if get32(area_ + ITEMS + 16 * k + 8) & get32(area_ + ITEMS + 16 * k + 4) != 0 { ready += 1 }
+                k += 1
+            }
+            if ready != result { bad(Wrong.RESULT, @intCast(usize, op), @bitCast(usize, result)) }
+        } else if result != -12 {
+            bad(Wrong.RESULT, @intCast(usize, op), @bitCast(usize, -result))
+        }
+        return false
+    }
+    if op == Op.SLEEP {
+        if result == -5 && clock.system().monotonic() < o.*.until { bad(Wrong.EARLY, n, o.*.until) }
+        if result != -5 && result != -12 { bad(Wrong.RESULT, @intCast(usize, op), @bitCast(usize, -result)) }
+        return false
+    }
+    if op == Op.PIPE && result == 0 {
+        adds(h, get32(area_ + PAIR), READS)
+        adds(h, get32(area_ + PAIR + 4), WRITES)
+    } else if op == Op.PAIR && result == 0 {
+        adds(h, get32(area_ + PAIR), CHANNEL)
+        adds(h, get32(area_ + PAIR + 4), CHANNEL)
+    } else if op == Op.SEND && result == 0 {
+        if o.*.stage != 0 { drops(h, o.*.more) }
+        o.*.stage = 0
+    } else if op == Op.RECEIVE && result == 0 {
+        var k: usize = 0
+        while k < get32(area_ + SIZES + 4) {
+            const handle = get32(area_ + PAIR + 4 * k)
+            if handle != 0 {
+                // (What it is the kernel's record says.)
+                o.*.about = handle
+                native(f, n, Op.NAMED, 2, handle, area_ + SIZES + 8, 0, 0)
+                return true
+            }
+            k += 1
+        }
+    } else if op == Op.NAMED && result > 0 {
+        const rights = get32(area_ + SIZES + 12)
+        adds(h, o.*.about, if result == 4 { if rights & 1 != 0 { READS } else { WRITES } } else if result == 5 { CHANNEL } else if result == 8 { TIMER } else { STREAM })
+    } else if op == Op.TIMER && result > 0 {
+        adds(h, @bitCast(usize, result), TIMER)
+    } else if op == Op.COPY && result > 0 {
+        adds(h, @bitCast(usize, result), o.*.more)
+    } else if op == Op.OPEN && result > 0 {
+        if o.*.more == 2 {
+            adds(h, @bitCast(usize, result), DATAGRAM)
+            o.*.about = @bitCast(usize, result)
+            native(f, n, Op.OTHER, 40, @bitCast(usize, result), PORTS + chance(8), 0, 0)
+            return true
+        }
+        adds(h, @bitCast(usize, result), NEW_SOCKET)
+    } else if op == Op.BIND && result == 0 {
+        becomesKind(h, o.*.about, BOUND)
+    } else if op == Op.LISTEN && result == 0 {
+        becomesKind(h, o.*.about, LISTENS)
+    } else if op == Op.CONNECT {
+        if result == 0 { becomesKind(h, o.*.about, STREAM) }
+    } else if op == Op.ACCEPT && result > 0 {
+        adds(h, @bitCast(usize, result), STREAM)
+    } else if op == Op.LINUX_ACCEPT && result >= 0 {
+        native(f, n, Op.ACCEPT, 35, @bitCast(usize, result), 0, 0, 0)
+        return true
+    } else if op == Op.FIFO && result >= 0 {
+        native(f, n, Op.ADDED, 35, @bitCast(usize, result), 0, 0, 0)
+        return true
+    } else if op == Op.ADDED && result > 0 {
+        adds(h, @bitCast(usize, result), o.*.more)
+    } else if op == Op.BRANCH {
+        if result > 0 {
+            // (The child may end before it ran once.)
+            const child = &houses[o.*.stage]
+            const pid = pidOf(h, @bitCast(usize, result))
+            locks(&tables)
+            if child.*.used && child.*.serial == o.*.more && child.*.pid == 0 { child.*.pid = pid }
+            unlocks(&tables)
+            if h != 0 { adds(h, @bitCast(usize, result), CHILD) }
+        } else {
+            dropHouse(o.*.stage)
+        }
+        o.*.stage = 0
+    } else if op == Op.THREAD {
+        if result > 0 {
+            if o.*.stage == 0 { adds(h, @bitCast(usize, result), THREAD) }
+        } else {
+            _ = @atomicRmw(usize, &houses[h].threads, sub, 1, monotonic)
+            ones[o.*.about].used = false
+        }
+        o.*.stage = 0
+    } else if op == Op.REPLACE {
+        // (Interrupted by a handler or an upcall: they ended, one may be
+        // on its processor still, in a step of its own.)
+        if result == -4 || result == -12 { return false }
+        if result != -8 { bad(Wrong.RESULT, @intCast(usize, op), @bitCast(usize, -result)) }
+        var k: usize = 1
+        while k < MOST {
+            if k != n && ones[k].used && ones[k].house == h { ones[k].used = false }
+            k += 1
+        }
+        houses[h].threads = 1
+    } else if op == Op.SUSPEND {
+        native(f, n, Op.RESUME, 96, o.*.about, 0x100 | 12, 0, 0)
+        return true
+    }
+    return false
+}
+
+// ---- the hand ----
+
+pub var closing = false
+var sweeps: usize = 0
+
+fn hand(f: *Frame) -> void {
+    if closing {
+        sweeps += 1
+        if sweeps % 3 == 0 { home(f, 0, Op.OTHER, 62, EVER, 9, 0, 0) } else if sweeps % 3 == 1 { home(f, 0, Op.OTHER, 61, EVER, 0, 1, 0) } else { native(f, 0, Op.OTHER, 93, 0, 0, 0, 0) }
+        return
+    }
+    const r = chance(40)
+    if r < 4 {
+        sweep()
+        if @atomicLoad(usize, &alive, monotonic) < HOUSES_MOST / 2 && branches(f, 0) { return }
+    }
+    if r < 10 {
+        home(f, 0, Op.OTHER, 62, EVER, 18, 0, 0)
+        return
+    }
+    if r < 18 {
+        home(f, 0, Op.OTHER, 61, EVER, 0, 11, 0)
+        return
+    }
+    const h = 1 + chance(HOUSES_MOST)
+    if r < 26 && houses[h].used && houses[h].pid != 0 {
+        const what = chance(20)
+        home(f, 0, Op.OTHER, 62, houses[h].pid, if what == 0 { 9 } else if what < 8 { 28 } else if what < 14 { 10 } else if what < 16 { 19 } else { 17 }, 0, 0)
+        return
+    }
+    native(f, 0, Op.OTHER, 93, 0, 0, 0, 0)
+}
+
+// The houses whose process is gone, with every thread of it off its
+// processor.
+fn sweep() -> void {
+    const table = scheduler.processes()
+    var h: usize = 1
+    while h < MOST {
+        if houses[h].used && houses[h].pid != 0 {
+            smp.lock(me())
+            const p = table.find(houses[h].pid)
+            const gone = p == null || (p.?.*.state == process.ProcessState.zombie && !p.?.*.lingers)
+            smp.unlockToUser()
+            if gone { dropHouse(h) }
+        }
+        h += 1
+    }
+}
+
+// Whether every program but the hand is gone: the kernel's tables have
+// nothing of them. (By the hand, its processor in user mode.)
+fn cleared() -> bool {
+    const table = scheduler.processes()
+    smp.lock(me())
+    var gone = true
+    var k: usize = 0
+    while k < table.*.top {
+        const p = &table.*.processes[k]
+        if p.*.state != process.ProcessState.free && p.*.pid != scheduler.Scheduler.FIRST_PID { gone = false }
+        k += 1
+    }
+    if gone && table.*.threads.used != 1 { bad(Wrong.LEFT, 1, table.*.threads.used) }
+    if gone { empties() }
+    smp.unlockToUser()
+    return gone
+}
+
+fn empty(list: *const waiters.List, what: usize, k: usize) -> void {
+    if list.*.first != 0 || list.*.last != 0 || list.*.noted || list.*.over { bad(Wrong.LEFT, what, k) }
+}
+
+fn empties() -> void {
+    const table = scheduler.processes()
+    var k: usize = 0
+    while k < table.*.capacity {
+        empty(&table.*.processes[k].watchers, 2, k)
+        empty(&table.*.processes[k].childWaits, 3, k)
+        k += 1
+    }
+    k = 0
+    while k < table.*.threads.capacity {
+        empty(&table.*.threads.records[k].watchers, 4, k)
+        var item: usize = 0
+        while item < waiters.EACH {
+            if waiters.listOf(k, item) != null { bad(Wrong.LEFT, 5, k) }
+            item += 1
+        }
+        k += 1
+    }
+    const pipes = pipe.table()
+    if pipes.*.used != 0 { bad(Wrong.LEFT, 6, pipes.*.used) }
+    k = 0
+    while k < pipes.*.made {
+        empty(&pipes.at(k).*.waiters, 7, k)
+        k += 1
+    }
+    const channels = channel.table()
+    if channels.*.used != 0 { bad(Wrong.LEFT, 8, channels.*.used) }
+    k = 0
+    while k < channels.*.made {
+        empty(&channels.at(2 * k).*.waiters[0], 9, k)
+        empty(&channels.at(2 * k).*.waiters[1], 10, k)
+        k += 1
+    }
+    k = 0
+    while k < sockets.MAX {
+        empty(&sockets.sockets().at(k).*.waiters, 11, k)
+        k += 1
+    }
+    k = 0
+    while k < timer.Timers.MAX {
+        if timer.table().at(k).*.opens != 0 { bad(Wrong.LEFT, 12, k) }
+        k += 1
+    }
+    empty(&archive.files().*.sleepers, 13, 0)
+}
+
+// ---- a program's step ----
+
+// Processor `id`, in user mode, runs its thread up to its next call.
+fn acts(id: usize) -> void {
+    const f = frameOf(id)
+    const n = f.*.r15
+    if n >= MOST || f.*.r14 != n * 77 + 5 {
+        bad(Wrong.REGISTERS, n, f.*.r14)
+        return
+    }
+    const rip = f.*.rip
+    if rip == UPCALL {
+        // The upcall: what waits is taken from the queue, then it
+        // returns.
+        f.*.r12 = f.*.rdi
+        calls(f, place(TAKE, n), NATIVE + 27, areaOf(n) + TAKEN, 16, 0, 0)
+        return
+    }
+    if rip == place(TAKE, n) + 2 {
+        _ = @atomicRmw(usize, &upcalls, add, 1, monotonic)
+        calls(f, place(BACK, n), NATIVE + 29, f.*.r12, 0, 0, 0)
+        return
+    }
+    if rip == HANDLER {
+        // (The handler returns into its restorer, whose call it is.)
+        f.*.rsp += 8
+        _ = @atomicRmw(usize, &upcalls, add, 1, monotonic)
+        calls(f, RESTORER, 15, 0, 0, 0, 0)
+        return
+    }
+    if rip == place(HOME, n) || rip == place(TAKE, n) || rip == place(BACK, n) {
+        // A call made again.
+        if rip == place(HOME, n) && f.*.rax != ones[n].call {
+            bad(Wrong.PLACE, n, f.*.rax)
+            return
+        }
+        f.*.rip += 2
+        enter(f, layout.Vector.SYSCALL, 0)
+        return
+    }
+    if rip == place(HOME, n) + 2 {
+        // (r13: which thread the child of a branch is; 0 anywhere else.)
+        const m = f.*.r13
+        f.*.r13 = 0
+        if m != 0 && f.*.rax == 0 {
+            // The child: its own thread from here on, with its own memory.
+            f.*.r15 = m
+            f.*.r14 = m * 77 + 5
+            f.*.rsp = areaOf(m) + STACK - 8
+            begins(id, m, f)
+            return
+        }
+        if finished(id, n, f) { return }
+        begins(id, n, f)
+        return
+    }
+    if rip == place(START, n) || rip == place(HOME, n) + 8 {
+        f.*.r13 = 0
+        begins(id, n, f)
+        return
+    }
+    bad(Wrong.PLACE, n, rip)
+}
+
+pub var upcalls: usize = 0
+
+// ---- the rules of a wait ----
+
+// What a slot's thread waited for when it was last looked at.
+const Was = struct {
+    waits: bool
+    id: u32
+    waiting: wait.Wait
+    deadline: usize
+    count: usize
+    items: [wait.HandleWait.MAX]wait.HandleWait
+}
+
+const SLOTS: usize = 512
+var was: [SLOTS]Was = undefined
+// How many waits of each kind began, and how many of them are over.
+pub var began: [32]usize = undefined
+pub var ended: [32]usize = undefined
+pub var unjudged: usize = 0
+// The thread each processor's step alerts (0: none).
+var alerted: [CPUS]usize = undefined
+
+fn isAlerted(id: usize) -> bool {
+    var k: usize = 0
+    while k < CPUS {
+        if alerted[k] == id { return true }
+        k += 1
+    }
+    return false
+}
+
+// The moment of a look: one for all it asks.
+var lookedAt: usize = 0
+
+// Whether the pipe `index` has something for a reader, and room for
+// `need` bytes of a writer (one whose other side is gone answers both; a
+// FIFO whose other side has not come yet, neither).
+fn canRead(index: usize) -> bool {
+    const it = pipe.table().at(index)
+    return it.*.count != 0 || (it.*.writers == 0 && it.*.hadWriter)
+}
+
+fn canWrite(index: usize, need: usize) -> bool {
+    const it = pipe.table().at(index)
+    if it.*.readers == 0 { return it.*.hadReader }
+    return 4096 - it.*.count >= need
+}
+
+// Whether the state `want` of what `handle` names in `p` holds: said
+// here by the objects' own words, apart from the kernel's stateOf.
+fn holds(p: *Process, handle: usize, want: usize) -> bool {
+    if handle & 0xFFF == 0 { return false }
+    const found = p.*.files.get(@bitCast(isize, descriptor(handle)))
+    if found == null || @intCast(usize, found.?.*.generation) != handle >> 12 { return false }
+    const kind = found.?.*.kind
+    const index = found.?.*.index
+    const table = scheduler.processes()
+    var state: usize = 0
+    if kind == files.Kind.pipe_read {
+        if canRead(index) { state |= 1 }
+        if pipe.table().at(index).*.writers == 0 && pipe.table().at(index).*.hadWriter { state |= 4 }
+    } else if kind == files.Kind.pipe_write {
+        if canWrite(index, 1) { state |= 2 }
+        if pipe.table().at(index).*.readers == 0 && canWrite(index, 1) { state |= 4 }
+    } else if kind == files.Kind.pipe_both {
+        // (It holds both ends itself.)
+        if canRead(index) { state |= 1 }
+        if canWrite(index, 1) { state |= 2 }
+    } else if kind == files.Kind.group {
+        var lives = false
+        var k: usize = 0
+        while k < table.*.top {
+            const q = &table.*.processes[k]
+            if (q.*.state == process.ProcessState.alive || q.*.state == process.ProcessState.stopped) && q.*.group == index { lives = true }
+            k += 1
+        }
+        if !lives { state |= 8 }
+    } else if kind == files.Kind.channel {
+        const it = channel.table().at(index)
+        const side = index % 2
+        if it.*.counts[side] != 0 { state |= 1 }
+        if it.*.opens[1 - side] == 0 { state |= 4 } else if it.*.counts[1 - side] < 16 { state |= 2 }
+    } else if kind == files.Kind.timer {
+        const it = timer.table().at(index)
+        if it.*.deadline <= lookedAt { state |= 1 }
+    } else if kind == files.Kind.process {
+        const q = table.find(index)
+        if q == null || q.?.*.state == process.ProcessState.zombie {
+            state |= 8
+        } else {
+            if q.?.*.change.what != events.Change.NONE { state |= 16 }
+            if q.?.*.events.native && q.?.*.events.count != 0 { state |= 32 }
+        }
+    } else if kind == files.Kind.thread {
+        const slot = index & 0xFFF
+        const t = &table.*.threads.records[slot - 1]
+        const at = table.*.threads.briefs[slot - 1].state
+        if @intCast(usize, t.*.id) != index || at == ThreadState.free || at == ThreadState.ended { state |= 8 }
+    } else if kind == files.Kind.socket {
+        const it = sockets.sockets().at(index)
+        if it.*.kind != sockets.Kind.tcp {
+            if it.*.count != 0 { state |= 1 }
+            state |= 2
+        } else {
+            if it.*.listening { if tcp.connectionAt(index).hasPending() { state |= 1 } } else if it.*.count != 0 || it.*.peerClosed || it.*.pendingError != 0 { state |= 1 }
+            if it.*.pendingError != 0 || (it.*.connected && tcp.connectionAt(index).sendRoom() != 0) { state |= 2 }
+            if it.*.peerClosed || it.*.pendingError != 0 { state |= 4 }
+            if !it.*.listening && !it.*.connected && it.*.pendingError != 0 { state |= 8 }
+        }
+    }
+    return state & want != 0
+}
+
+fn itsChild(q: *const Process, p: *const Process, pid: isize) -> bool {
+    if q.*.state == process.ProcessState.free || q.*.parentPid != p.*.pid { return false }
+    if pid < -1 { return q.*.group == @bitCast(usize, -pid) }
+    return pid <= 0 || q.*.pid == @bitCast(usize, pid)
+}
+
+// Whether a wait of `p` for `w` (with `count` of `items` where it is one
+// on handles) is over by what it waits for (`n`: the thread's number,
+// where its registers are at hand; MOST: not known).
+fn isOver(n: usize, p: *Process, view: *const linux_threads.LinuxThread, w: *const wait.Wait, items: [*]const wait.HandleWait, count: usize) -> bool {
+    const target = @bitCast(usize, w.*.target)
+    const table = scheduler.processes()
+    if w.*.kind == WaitKind.pipe_read {
+        return canRead(target) || pipe.table().at(target).*.readers == 0
+    }
+    if w.*.kind == WaitKind.pipe_write {
+        return canWrite(target, if w.*.options > 4096 { 1 } else { w.*.options }) || pipe.table().at(target).*.writers == 0
+    }
+    // (Nor does one wait for a socket that no handle names.)
+    if w.*.kind == WaitKind.socket {
+        const it = sockets.sockets().at(target)
+        if it.*.generation != w.*.options || it.*.holders == 0 { return true }
+        // (What the call it makes would find.)
+        if n >= MOST { return false }
+        const op = ones[n].op
+        const stream = it.*.kind == sockets.Kind.tcp
+        if op == Op.READ || op == Op.SOCKET_RECEIVE { return it.*.count != 0 || (stream && (it.*.peerClosed || it.*.pendingError != 0)) }
+        if op == Op.WRITE && stream { return it.*.pendingError != 0 || (it.*.connected && tcp.connectionAt(target).sendRoom() != 0) }
+        if op == Op.CONNECT { return it.*.connected || it.*.pendingError != 0 }
+        if op == Op.ACCEPT || op == Op.LINUX_ACCEPT { return tcp.connectionAt(target).hasPending() }
+        return false
+    }
+    // (No thread of the process but this one is on a processor or waits
+    // to be left by one.)
+    if w.*.kind == WaitKind.alone {
+        var k: usize = 0
+        while k < CPUS {
+            const at = table.*.current.at(k)
+            if at.*.on && &table.*.processes[table.*.threads.briefs[at.*.thread].process] == p && table.*.threads.briefs[at.*.thread].state == ThreadState.ended { return false }
+            k += 1
+        }
+        return true
+    }
+    if w.*.kind == WaitKind.signal { return view.*.pending & target != 0 }
+    if w.*.kind == WaitKind.handles {
+        var k: usize = 0
+        while k < count {
+            if holds(p, @intCast(usize, items[k].handle), @intCast(usize, items[k].want)) { return true }
+            k += 1
+        }
+        return false
+    }
+    if w.*.kind == WaitKind.child {
+        var any = false
+        var k: usize = 0
+        while k < table.*.top {
+            const q = &table.*.processes[k]
+            k += 1
+            if !itsChild(q, p, w.*.target) { continue }
+            any = true
+            if q.*.state == process.ProcessState.zombie { return true }
+            if (q.*.change.what == events.Change.STOPPED && w.*.options & 2 != 0) || (q.*.change.what == events.Change.WENT_ON && w.*.options & 8 != 0) { return true }
+        }
+        return !any
+    }
+    return false
+}
+
+// Every rule, while nobody is in the kernel (its lock is this
+// processor's): `step`: since the last look one entry of the kernel was
+// made and no more, so that what became ready did so in it.
+fn look(step: bool) -> void {
+    const table = scheduler.processes()
+    if waiters.anyNoted() { bad(Wrong.NOTED, 0, 0) }
+    const at = clock.system().monotonic()
+    lookedAt = at
+    var ready: usize = 0
+    var slot: usize = 0
+    while slot < table.*.threads.capacity {
+        const b = &table.*.threads.briefs[slot]
+        const t = &table.*.threads.records[slot]
+        const w = &was[slot]
+        const waits = b.*.state == ThreadState.blocked
+        const p = &table.*.processes[b.*.process]
+        if b.*.state == ThreadState.ready && b.*.flags & thread.Brief.MARKS == 0 { ready += 1 }
+        if waits {
+            // It waits: for something that is not there, or whose time
+            // came and which the next pass finds.
+            const view = &table.*.views[slot]
+            const polled = b.*.line != thread.Line.NONE
+            if !polled && b.*.waiting != WaitKind.memory && isOver(t.*.context.r15, p, view, &t.*.waitingFor, &t.*.waitItems, t.*.waitCount) {
+                const late = b.*.deadline != 0 && @intCast(usize, b.*.deadline) <= at
+                if !late { bad(Wrong.MISSED, @intCast(usize, @intFromEnum(b.*.waiting)), slot) }
+            }
+            if table.eventFor(p, t) && !polled { bad(Wrong.MISSED, 100 + @intCast(usize, @intFromEnum(b.*.waiting)), slot) }
+        } else {
+            if t.*.linked != 0 { bad(Wrong.LINKED, slot, @intCast(usize, t.*.linked)) }
+        }
+        if step {
+            if w.*.waits && (!waits || t.*.id != w.*.id) {
+                const kind = @intCast(usize, @intFromEnum(w.*.waiting.kind))
+                ended[kind] += 1
+                // It is ready: for a reason. (One that ended has one.
+                // One that a processor took already, while the one that
+                // made it ready waited for something in the same entry,
+                // may have had an event, which is gone: not judged.)
+                var reason = b.*.state == ThreadState.free || b.*.state == ThreadState.ended || b.*.state == ThreadState.stopped || t.*.id != w.*.id
+                if b.*.state == ThreadState.running && !reason {
+                    unjudged += 1
+                    reason = true
+                }
+                if !reason && (w.*.deadline != 0 && w.*.deadline <= at) { reason = true }
+                if !reason && (table.eventFor(p, t) || isAlerted(@intCast(usize, w.*.id))) { reason = true }
+                if !reason && (w.*.waiting.kind == WaitKind.memory || w.*.waiting.kind == WaitKind.poll) { reason = true }
+                if !reason && isOver(MOST, p, &table.*.views[slot], &w.*.waiting, &w.*.items, w.*.count) { reason = true }
+                if !reason { bad(Wrong.SPURIOUS, kind, slot) }
+            }
+            if waits && !(w.*.waits && t.*.id == w.*.id) {
+                began[@intCast(usize, @intFromEnum(b.*.waiting))] += 1
+                w.*.waiting = t.*.waitingFor
+                w.*.deadline = @intCast(usize, b.*.deadline)
+                w.*.count = t.*.waitCount
+                w.*.id = t.*.id
+                if b.*.waiting == WaitKind.handles {
+                    var k: usize = 0
+                    while k < t.*.waitCount {
+                        w.*.items[k] = t.*.waitItems[k]
+                        k += 1
+                    }
+                }
+            }
+            if waits { w.*.deadline = @intCast(usize, b.*.deadline) }
+            w.*.waits = waits
+        }
+        slot += 1
+    }
+    if table.*.missed != 0 { bad(Wrong.MISSED, 200 + @intCast(usize, @intFromEnum(table.*.missedKind)), table.*.missed) }
+    // (A thread that can run, a processor in its halt with nothing on
+    // its way to it, and none that was woken: nobody would come. What
+    // waits for it is read first: it leaves its halt before it takes
+    // that.)
+    if ready != 0 && table.*.threads.pinned == 0 && smp.wakingCount() == 0 {
+        var k: usize = 0
+        while k < CPUS {
+            if @atomicLoad(usize, &pending[k], seq_cst) == 0 && @atomicLoad(bool, &halted[k], seq_cst) { bad(Wrong.ASLEEP, ready, k) }
+            k += 1
+        }
+    }
+}
+
+// The kernel's own audit of its thread table and of the lists.
+fn audit() -> void {
+    const table = scheduler.processes()
+    var words: [8]usize = undefined
+    table.*.auditDue = 0
+    table.tableWords(&words, 1)
+    if words[7] != 0 { bad(Wrong.AUDIT, words[7] >> 16, words[7] & 0xFFFF) }
+}
+
+pub fn looks(id: usize, step: bool) -> void {
+    smp.lock(id)
+    look(step)
+    if !step || steps % 16 == 0 { audit() }
+    smp.unlockToUser()
+}
+
+// ---- the machine ----
+
+// Processor `id`'s first thread (as trap.brix_ap has it).
+pub fn starts(id: usize) -> void {
+    smp.lock(id)
+    if !scheduler.processes().switchTo(frameOf(id)) { bad(Wrong.SWITCH, id, 0) }
+    scheduler.processes().kickIdle()
+    smp.unlockToUser()
+}
+
+// How long a round is (steps, in turns; else the milliseconds), and how
+// many rounds there are.
+pub var length: usize = 0
+pub var many: usize = 0
+var roundUntil: usize = 0
+
+fn ends_() -> void {
+    @atomicStore(bool, &over, true, release)
+    _ = unsafe { linux.syscall6(202, @intFromPtr(&turn), 129, 0x7FFFFFFF, 0, 0, 0) }
+}
+
+// The round's course, by whichever processor has the hand, between two of
+// its calls.
+fn courses() -> void {
+    if !closing {
+        const done = if inTurns { steps >= roundUntil } else { std.time.monotonicNanoseconds() >= roundUntil }
+        if done { closing = true }
+        return
+    }
+    if !cleared() { return }
+    var k: usize = 1
+    while k < MOST {
+        ones[k].used = false
+        houses[k].used = false
+        k += 1
+    }
+    alive = 0
+    rounds += 1
+    if rounds == many || wrong != 0 {
+        ends_()
+        return
+    }
+    beginsRound()
+}
+
+fn beginsRound() -> void {
+    closing = false
+    roundUntil = if inTurns { steps + length } else { std.time.monotonicNanoseconds() + length * 1000000 }
+}
+
+fn runs(id: usize) -> void {
+    const f = frameOf(id)
+    // (What the kernel's code made in this host thread's arena goes with
+    // each step: smp.resetArena does it on the machine.)
+    const fill = unsafe { @ptrFromInt(*usize, pools[id]) }
+    const mark = fill.*
+    while !@atomicLoad(bool, &over, acquire) {
+        fill.* = mark
+        const step = @atomicRmw(usize, &steps, add, 1, monotonic)
+        if wrong != 0 {
+            ends_()
+            break
+        }
+        if @atomicLoad(usize, &pending[id], acquire) != 0 {
+            take(id, f)
+        } else {
+            if f.*.r15 == 0 && f.*.rip & 15 != 0 {
+                courses()
+                if over { break }
+            }
+            acts(id)
+        }
+        if inTurns {
+            looks(id, true)
+            alerted[id] = 0
+            now += chance(20000)
+            if chance(60) == 0 {
+                now += 10000000
+                pending[0] |= TICK
+            }
+            if chance(12) == 0 { pending[1 + chance(CPUS - 1)] |= SLICE }
+            give(id, chance(CPUS))
+        } else if step % 512 == 0 {
+            looks(id, false)
+        }
+    }
+    if inTurns { ends_() }
+}
+
+const POOL: usize = 1 << 30
+var pools: [CPUS]usize = undefined
+
+fn processor(id: usize) -> void {
+    var here: usize = 0
+    @atomicStore(usize, &stacks[id], @intFromPtr(&here), release)
+    if inTurns { awaits(id) }
+    starts(id)
+    if inTurns { give(id, chance(CPUS)) }
+    runs(id)
+}
+
+// The interrupts of the machine's timers, where all run at once.
+fn timers() -> void {
+    while !@atomicLoad(bool, &over, acquire) {
+        _ = std.time.sleepNanoseconds(1000000)
+        _ = @atomicRmw(usize, &pending[0], or, TICK, release)
+        var k: usize = 1
+        while k < CPUS {
+            _ = @atomicRmw(usize, &pending[k], or, SLICE, release)
+            k += 1
+        }
+    }
+}
+
+// The memory, the kernel's tables, its processors, nobody yet: 0, or an
+// exit code.
+pub fn boot(processors: usize) -> u8 {
+    if layout.Memory.KERNEL_VIRTUAL != VIEW {
+        say("tests/run_std_modules.sh builds this test, with the kernel's view of memory at 0x100000000000\n")
+        return 1
+    }
+    if unsafe { linux.mmap(VIEW, END, 3, 0x2 | 0x20 | 0x4000 | 0x100000, -1, 0) } != @bitCast(isize, VIEW) { return 2 }
+    if unsafe { linux.mmap(USER, 2 * MOST * ROOM, 3, 0x2 | 0x20 | 0x4000 | 0x100000, -1, 0) } != @bitCast(isize, USER) { return 2 }
+    cpu.host1 = one
+    cpu.host2 = two
+    cpu.hostTime = time
+    const info = Bytes.pointer(layout.Blob.virtual(layout.Blob.BOOT_INFO))
+    Bytes.write64(info, layout.Info.ARCHIVE_PHYS, layout.Memory.FREE)
+    Bytes.write64(info, layout.Info.ARCHIVE_SIZE, 0)
+    Bytes.write64(info, layout.Info.FREE_PHYS, layout.Memory.FREE)
+    Bytes.write64(info, layout.Info.MBI, 0)
+    memory.allFrames().init()
+    frame_module.Sse.setUp()
+    acting = 0
+    clock.system().calibrate()
+    smp.processors().*.running = 1
+    smp.processors().*.usable = true
+    smp.processors().*.x2 = true
+    smp.armFlush()
+    var k: usize = 0
+    while k < CPUS {
+        seeds[k] = 88172645463325252 + k * 7919
+        pending[k] = 0
+        stacks[k] = 0
+        halted[k] = false
+        alerted[k] = 0
+        if k < processors {
+            acting = k
+            smp.joined(k)
+            smp.arenas.at(k).* = @intFromPtr(&arenas[k])
+        }
+        k += 1
+    }
+    acting = 0
+    _ = console.logOnly(true)
+    vfs.fileSystem().init()
+    pipe.table().init()
+    channel.table().init()
+    timer.table().init()
+    sockets.sockets().init()
+    // (A file that is no program, for a process_replace that fails.)
+    const file = vfs.fileSystem().create(vfs.NodeKind.file, 0x1ED)
+    if file == vfs.Vfs.NONE || vfs.fileSystem().link(vfs.Vfs.ROOT, "data".pointer, 4, file) < 0 { return 3 }
+    k = 0
+    while k < FIFOS {
+        const made = vfs.fileSystem().create(vfs.NodeKind.fifo, 0x1B6)
+        var name: [2]u8 = undefined
+        name[0] = 102
+        name[1] = @intCast(u8, 48 + k)
+        if made == vfs.Vfs.NONE || vfs.fileSystem().link(vfs.Vfs.ROOT, &name, 2, made) < 0 { return 3 }
+        k += 1
+    }
+    scheduler.processes().init()
+    smp.processors().*.running = processors
+    k = 0
+    while k < MOST {
+        ones[k].used = false
+        houses[k].used = false
+        k += 1
+    }
+    k = 0
+    while k < SLOTS {
+        was[k].waits = false
+        k += 1
+    }
+    return if scheduler.processes().*.threads.capacity > SLOTS { 4 } else { 0 }
+}
+
+// The first process: the hand, thread 0, which has not run.
+pub fn makeHand() -> ?*Process {
+    const table = scheduler.processes()
+    const made = table.createShell()
+    if made == null { return null }
+    const p = made.?
+    p.*.space = memory.Space.create()
+    _ = p.*.regions.insertDisjoint(regions.Region.{ .start = USER, .end = USER + 2 * MOST * ROOM, .kind = regions.Kind.ANONYMOUS, .object = 0 })
+    const t = table.mainThreadOf(p)
+    t.*.context.setStart(place(START, 0), areaOf(0) + STACK - 8)
+    t.*.context.r15 = 0
+    t.*.context.r14 = 5
+    t.*.fsBase = 0
+    ones[0].used = true
+    ones[0].house = 0
+    ones[0].id = 0
+    ones[0].op = Op.NOTHING
+    houses[0].used = true
+    houses[0].pid = p.*.pid
+    houses[0].count = 0
+    houses[0].lock = 0
+    houses[0].threads = 1
+    houses[0].style = PLAIN
+    houses[0].setup = 0
+    return p
+}
+
+// The machine runs: `count` rounds of `long` steps (in turns) or
+// milliseconds, each ending with every program gone. 0, or what was
+// wrong.
+pub fn run(turns: bool, count: usize, long: usize, seed: usize) -> u8 {
+    inTurns = turns
+    many = count
+    length = long
+    var from: usize = 0
+    while from <= CPUS {
+        seeds[from] = seed + from * 7919
+        from += 1
+    }
+    if makeHand() == null { return 5 }
+    beginsRound()
+    acting = CPUS
+    var made: [CPUS + 1]threads.RawThread = undefined
+    var k: usize = 0
+    while k < CPUS {
+        const pool = unsafe { linux.mmap(0, POOL, 3, 0x2 | 0x20 | 0x4000, -1, 0) }
+        if pool < 0 { return 6 }
+        pools[k] = @bitCast(usize, pool)
+        // (An arena begins with the address of its first free byte.)
+        put64(pools[k], pools[k] + 64)
+        var start = threads.Start.default(processor, k)
+        start.arenaBase = pools[k]
+        start.arenaEnd = pools[k] + POOL
+        if unsafe { threads.spawnRawInto(start, &made[k]) } != threads.Spawned.started { return 7 }
+        k += 1
+    }
+    if !turns {
+        if unsafe { threads.spawnRawInto(threads.Start.default(ticks_, 0), &made[CPUS]) } != threads.Spawned.started { return 7 }
+    }
+    k = 0
+    while k < CPUS {
+        made[k].join()
+        k += 1
+    }
+    if !turns { made[CPUS].join() }
+    if wrong != 0 { return @intCast(u8, wrong) }
+    return if rounds == count { 0 } else { 8 }
+}
+
+fn ticks_(argument: usize) -> void { timers() }
+
+// What a run did, in a line of counts: the waits of each kind that began.
+pub fn report() -> void {
+    say("     steps ")
+    number(steps)
+    say(", halts ")
+    number(halts)
+    say(", upcalls ")
+    number(upcalls)
+    say(", waits not judged ")
+    number(unjudged)
+    say("; waits by kind")
+    var k: usize = 0
+    while k < 20 {
+        if began[k] != 0 {
+            say(" ")
+            number(k)
+            say(":")
+            number(began[k])
+        }
+        k += 1
+    }
+    say("\n")
+}
