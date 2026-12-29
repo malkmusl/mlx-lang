@@ -3043,6 +3043,14 @@ trap inside a task names `path:line:task` and the worker.
   reaches it. Nebula's frames above 32 KiB (15 as built, SMART-THREADS
   step 3; 30 in an older compiler's binary) get the probe (C0).
 
+*As built* (SMART-THREADS step 24): the claim takes new tiles and puts
+them into the device when it settles, so no tile is made the device's
+own first and the old ones may be read all the while; the job has no
+address in it a body could take (`block()`, `write(...)`, `fill(...)`,
+`fail()`); the source and the mask are captured
+(`@immutable(*const View)`, by value, 5.5 row 5); `settle() -> bool`
+before `deinit` says whether memory was enough.
+
 Tests: Nebula's `projects/nebula/test.sh` with filters compared pixel
 for pixel against a serial run, and a scaling benchmark at
 `-smp 1/4/16`.

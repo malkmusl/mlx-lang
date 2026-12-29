@@ -40,7 +40,9 @@ alpha, so it does not show that.
   share memory until written (a copy is free, undo is the tiles kept);
   paint, group, fill, filter, clone, vector and file layers and masks;
   130 blend modes; the projection redrawn only where something changed;
-  a history of named steps; selections as masks (combine, grow, shrink,
+  filters, the projection and transforms made as jobs of 256 x 256 pixels
+  that any thread can do (a claim of new tiles, `core/device.mlx`); a
+  history of named steps; selections as masks (combine, grow, shrink,
   feather, border); transforms (free, perspective, warp, cage, liquify,
   mesh); flood and enclose fill; gradients; palettes; a rasterizer for
   paths.
@@ -86,7 +88,9 @@ programs that need no C library: no interpreter, no shared library
     tools/check_brix_nebula.sh         # on brixOS itself, booted in QEMU
 
 Every test is a program `tests/NN_name.mlx` that exits 13 when all is
-well, built for Linux and for brixOS and run here. `tools/check_nebula.sh`
+well, built for Linux and for brixOS and run here. 08_claim and
+09_spread do the jobs of a claim on four threads: the pixels are those of
+one thread. `tools/check_nebula.sh`
 also plays a script without a window and drives the program in a window
 under `tools/wayland-test-host`: the canvas shows, a stroke paints,
 Ctrl+Z takes it back. `tools/check_brix_nebula.sh` boots brixOS's desktop
