@@ -317,8 +317,9 @@ kernel unpacks only the chunks that are read or run.
   in turns, `tests/931_kernel_wait_lists_processors_runtime.mlx` at once,
   and `tests/930_kernel_wait_list_cases_runtime.mlx` is the single cases
   on one processor of it: which thread a write, a message, a datagram, a
-  child's end, a signal, an alert, a resume and a continue make ready,
-  that it is that one alone, and that the scheduler's passes visit nobody
+  child's end, a signal, an alert, a resume, a continue, a change of a
+  child's group and of how a program takes its events make ready, that it
+  is that one alone, and that the scheduler's passes visit nobody
   who waits.
 
 A program's ELF headers are the file's word too.
