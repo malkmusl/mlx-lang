@@ -1748,6 +1748,51 @@ for gate G1. The two traps' compile-time forms are step 25's, blocks for
 synchronizes them, and step 23's strict R5 will refuse them to a task.
 `Region.receiveFrom` and `PiMutex` are `unsafe fn`s.
 
+## Smart Threads, phase C: step 27, K5b, part (1) (wake lists on the objects)
+
+docs/internals/threads/SMART-THREADS.md 4.3, step 27 (its "As built,
+part (1)" says what differs from the plan). Branch wt-pc-kernel,
+2026-12-29. Host only: there was no QEMU, and nothing of it has booted.
+
+- projects/brix/kernel/waiters.mlx (new): the list in an object's record
+  and the links of a thread slot. A pipe, a channel's end, a socket, a
+  process, a thread, a process's waits for its children, a sound output
+  and the boot archive's jobs keep one; a change notes it, and
+  `Scheduler.wakeNoted` readies whoever's wait is over before a pass and
+  before the kernel is let go. The polled list keeps the terminal, its
+  control side, the keyboard, the mouse, `poll` and a `wait` that names a
+  node or a group. No call changes; `system_info`'s words of the polled
+  and the restless waits count less than before, and its audit has two
+  answers more (14: a thread not in the list it should be in, or in one
+  it should have left; 15: a wait was over and nobody had said so, which
+  the kernel's log says too).
+- Fixed with it, and older: a process whose `process_replace` waits for
+  its other threads could have its memory freed while another processor
+  still ran in it, when an event came first (`Process.checkLoaded`).
+- Tests on the host, the kernel's own modules on a machine of one to four
+  processors (tests/support/kernel_machine.mlx):
+  930_kernel_wait_list_cases_runtime.mlx,
+  930_kernel_wait_lists_runtime.mlx,
+  931_kernel_wait_lists_processors_runtime.mlx. Each statement that notes
+  a list was taken out in turn: the tests fail for every one but those
+  whose object is noted a second time in the same entry.
+- threadtest's case `waits` (19 lines; tools/check_brix_threads.sh asks
+  for 104 a count now, 100 above 8 processors) builds and has not run.
+
+**What is not there.**
+
+- **Nothing of it ran on brixOS**: not threadtest's new case, not one of
+  the brixOS checks. The first boot is the first run of the trap path's
+  two new calls of `wakeNoted` on a processor.
+- (P) was not recorded: tools/check_brix_passes.sh's part on the code
+  graph passes with the seventh walk, its counts need QEMU.
+- The terminal, the keyboard, the mouse and `poll` are asked as before:
+  mlxlibc's `poll` and `select`, and a program of ours that waits for a
+  terminal and a channel in one `wait`, are still found by a pass.
+- What a machine has and the host tests do not: the sound drivers' and
+  the network card's interrupts (their functions are called by the test,
+  not from an interrupt), a graphics card's fence.
+
 ## brixOS kernel: the graphics card's power (stage 8, RX 580)
 
 Nothing of this section has run on the real card yet: it is built and

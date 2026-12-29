@@ -870,7 +870,7 @@ Sizes: **small** (a few hundred lines, few files), **medium**, **large**
 | 24 | N1 | Nebula's filters over tiles, on serial tasks | L7 | a migration of unknown size (step 14 counts it), then medium | when Nebula's closure counts no W6002 |
 | 25 | L8 | the deadlock rules | L6a, S2 | medium | yes, with K8 |
 | 26 | S3 | the worker pool behind the same API; the speedup threshold | S2, L6b, L7, L8, K3 | large | **blocked until G3**: models of H1 and H3 |
-| 27 | K5b | the kernel's waits off its one lock: wake lists on the objects; the word calls, a yield and the switch they make off the big lock; PCID and flushes of a range; one interrupt for a wide flush | K2c, K3; S3 measured | large | **blocked until G4**: models of the word path, of flushes with PCID and of the idle loop |
+| 27 (part (1) of 4 built, 2026-12-29; host tests only, not yet run on brixOS) | K5b | the kernel's waits off its one lock: wake lists on the objects; the word calls, a yield and the switch they make off the big lock; PCID and flushes of a range; one interrupt for a wide flush | K2c, K3; S3 measured | large | **blocked until G4**: models of the word path, of flushes with PCID and of the idle loop |
 | 28 | L12a | tasks read an owner's contents read-only (V12 lifted for owners) | L4, L6a; S3 measured | medium | after a review of its one rule |
 | 29 | O1 + L9 | the Thread Inspector's run-time part | S3 | medium | yes |
 | **D** | | **Smart scheduler** | | | |
@@ -6198,6 +6198,79 @@ the control side of its session pair (`terminal`, `session_control`),
 the keyboard, the mouse, `poll`, and a `wait` that names a device's
 handle (the terminal, a framebuffer, a GPU fence). This part is still
 under the one lock.
+
+- **As built, part (1)** (branch `wt-pc-kernel`, 2026-12-29; the host's
+  tests only, nothing of it has run on a machine). `waiters.mlx` (new)
+  has the list (`List`, in the object's own record) and the links
+  (`Link`, 64 a thread slot, in a table made with the thread table: 1 KiB
+  a slot): to wait takes no memory and cannot fail. A pipe, a channel's
+  end, a socket, a process and a thread (`watchers`: whoever holds a
+  handle of it), a process's own waits for children (`childWaits`), a
+  sound output and the boot archive's jobs have one each.
+  - *A wake has two steps in one hold of the lock.* The object says that
+    it changed (`changed`, `changedFor`, `ended`), at any point of the
+    change: its list is noted, once. The scheduler goes through the noted
+    lists (`Scheduler.wakeNoted`) once nothing of the entry is under way:
+    before a pass looks at the ready queue, before a thread parks, and
+    before the kernel is let go. A thread for which what it waits for
+    holds is ready and in no list any more; the others stay. So a wake
+    never looks at half a change, a burst of writes is one wake, and the
+    objects' modules need nothing of the scheduler's. While the kernel is
+    free no list is noted. Part (2) can keep this: what it takes off the
+    lock (word waits) uses no list.
+  - *A thread that stops waiting leaves its lists* in one place
+    (`Threads.takeOut`, which every change of a thread's state goes
+    through): a wake, its deadline, an event, an alert, a kill.
+  - *What left the polled list beyond the plan's five kinds*: `chunk` (one
+    list for the archive's jobs, noted where a chunk is published, good or
+    damaged, and its job is free with it: the waiters of another chunk
+    look once and stay) and `sound` (a list a sound output, noted where
+    the driver takes frames, where the device or its holder goes and
+    where one comes in its place: one look each 10 ms while a program
+    waits, as before); both were one line at one place, and left on the
+    polled list every pipe's change would have asked them. `signal`, `pause`, `sleep` and `alone`, which end at one
+    place each. A `wait` that names a thread's handle has the thread's
+    list. A `wait` for a **timer** has no list of the timer's: the heap's
+    key is the sooner of the wait's deadline and its timers' (a timer is
+    set at its making only), so timers' handles are restless no more.
+  - *What stays polled*: the plan's kinds, and a `wait` that names any
+    node (a sound output's too) or a group, as a whole, in no list. A
+    `wait` that names a card's fence, or a kind of handle the function
+    does not know, is asked at every pass.
+  - *A child's end* goes by the threads that wait for another child
+    (`changedFor` with its pid); a stop, a going on, a child whose end
+    another thread took and one that changes its group are said too, so
+    `wait4(-group)` ends where the last child leaves the group.
+  - *An event it can take*: `tell`, `sendThread` and what makes a queued
+    event the thread's to take (the upcall set or returned from, the
+    kinds claimed or routed, another event thread, the end of the thread
+    in the upcall) ready the thread there.
+  - *A net under it.* The first processor's tick asks 4 of the waits
+    nobody asks whether they are over. One that is goes on, the log says
+    "brixOS: a wait was over and nobody said so: kind K, target X,
+    process P" (8 times a boot at most) and the audit answers 15
+    (`Broken.MISSED`); a thread in a wrong list, or in one it should have
+    left, is 14 (`Broken.LISTED`).
+  - *Found by the tests, older than the step*: `Process.checkLoaded`
+    dropped the other processors of a process's loaded set while a
+    `process_replace` or an `execve` waited for its other threads to
+    leave them and an event was handled first: the space and the threads'
+    slots could be freed under a processor that still ran in them. It
+    waits for `leaving` to be 0 now.
+  - *Older, seen and left*: two channel ends that lie in each other's
+    queues, or one in its own, are held by nobody and never freed; an
+    `execve` that an event interrupts answers 12 (`interrupted`), which
+    the compatibility layer's caller reads as ENOMEM, and the other
+    threads have ended by then.
+  - *Tests*: `tests/930_kernel_wait_list_cases_runtime.mlx` (one case
+    each), `tests/930_kernel_wait_lists_runtime.mlx` (random calls in
+    turns against a model: after every step every wait that is over has
+    been readied, once, none that is not, and no link is left) and
+    `tests/931_kernel_wait_lists_processors_runtime.mlx` (four host
+    threads as processors through the kernel's real entry, all at once):
+    the kernel's own modules in a program, on
+    `tests/support/kernel_machine.mlx`. `threadtest`'s case `waits` is
+    this part's of the tests below.
 
 *(2) The word calls off the big lock.* `memory_wait`, `memory_wake`,
 `memory_move` and `thread_yield`, and the switch a wait or a yield

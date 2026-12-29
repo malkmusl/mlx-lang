@@ -717,7 +717,13 @@ lock's cost is measured per thread (`kernelWait`), per holder
    the objects** (a pipe, a socket, a channel, a timer, a handle's
    states): a thread that waits for one is linked into its list and made
    ready where the object changes, as a word wait is, and the polled list
-   is left with the devices. Then: word buckets and run queues with spin
+   is left with the devices. (Built, 2026-12-29, SMART-THREADS.md step
+   27, part (1): `kernel/waiters.mlx`. A change notes the list, and the
+   noted lists are gone through before a pass and before the kernel is
+   let go; a timer is a key of the deadline heap and has no list; the
+   polled list of point 2 has the terminal, its control side, the
+   keyboard, the mouse, `poll` and a `wait` that names a node or a
+   group.) Then: word buckets and run queues with spin
    locks of their own so that `memory_wait`, `memory_wake`, `thread_yield`
    and `thread_exit` leave the big lock; per-processor queues with
    kernel-side stealing; **frames by domain** (first touch from the
