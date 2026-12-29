@@ -627,6 +627,10 @@ whole language.
    as fixtures, and the rest when step 20 brings
    block literals. Each NOT REFUSED verdict above is a fixture that must
    turn into a refusal.
+   *Since step 20:* the probes of sequential blocks alone answer as this
+   review asks: `09` and `10` MLX-E6007, `53`, `54` and `55` MLX-E6008,
+   and `105`'s program without its import of `std.task` MLX-E6007. The
+   others name `std.task`, which is step 21's.
 
 ## The follow-up (a third pass: sentences, fixtures, rows, K4, G4)
 
