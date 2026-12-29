@@ -1,0 +1,184 @@
+// The task pool in its process, by its raw interface
+// (std/src/task/raw.mlx; docs/internals/threads/SMART-RUNTIME.md 2.3):
+//   - signals: a worker takes none of the process's, so that one the
+//     program blocks (as whoever reads it from a descriptor does) waits
+//     for it, whatever the workers were started with; a cancel still ends
+//     a worker's wait when the program blocks every signal; a write's
+//     SIGPIPE and SIGXFSZ are the task's own;
+//   - a shorter time for parked workers holds for those parked already.
+const raw = @import("std.task.raw")
+const crash = @import("std.crash")
+const tasks = @import("./support/task_raw.mlx")
+const linux = @import("../std/bootstrap/os/linux.mlx")
+const time = @import("../std/bootstrap/time.mlx")
+
+const process = linux.process
+
+const SIGPIPE: usize = 13
+const SIGXFSZ: usize = 25
+const SIGUSR1: usize = 10
+const SIGALERT: usize = 38
+const EVERY: usize = 18446744073709551615
+const SYS_rt_sigpending: usize = 127
+const SYS_rt_sigtimedwait: usize = 128
+
+inline fn bit(signal: usize) -> usize { return @intCast(usize, 1) << @intCast(u6, signal - 1) }
+
+fn little(context: usize, result: usize) -> u32 {
+    _ = tasks.spin(1, 3000)
+    return 0
+}
+
+// Work that brings the pool's workers.
+fn fill(count: usize) -> void {
+    var scope: raw.Scope = undefined
+    unsafe { raw.open(&scope, true, 0) }
+    var one: usize = 0
+    while one < count {
+        _ = tasks.spawn(&scope, little, 0, 0, 0)
+        one += 1
+    }
+    unsafe { _ = raw.close(&scope) }
+}
+
+// Whether `word` reaches `count` within ten seconds.
+fn comes(word: @shared(*u32), count: u32) -> bool {
+    const until = time.monotonicNanoseconds() + 10000000000
+    while @atomicLoad(u32, word, acquire) < count {
+        if time.monotonicNanoseconds() > until { return false }
+        _ = time.sleepNanoseconds(1000)
+    }
+    return true
+}
+
+// Until no worker is left: whether that came within ten seconds.
+fn allEnded() -> bool {
+    var figures: raw.Figures = undefined
+    const until = time.monotonicNanoseconds() + 10000000000
+    while time.monotonicNanoseconds() < until {
+        raw.figures(&figures)
+        if figures.threads == 0 { return true }
+        _ = time.sleepNanoseconds(200000)
+    }
+    return false
+}
+
+// --------------------------------------------------------------- signals
+
+// SIGUSR1's default action ends the process: it must find no thread that
+// does not block it, though workers were there before it was blocked and
+// others start meanwhile.
+fn signals() -> usize {
+    raw.configure(3, 100000)
+    const before = process.changeSignalMask(0, 0)
+    var round: usize = 0
+    while round < 300 {
+        fill(8)
+        _ = process.changeSignalMask(0, bit(SIGUSR1))
+        _ = process.kill(linux.getpid(), SIGUSR1)
+        fill(8)
+        // (Still there: taken as a descriptor's reader would.)
+        var wanted = bit(SIGUSR1)
+        var now: [2]usize = [2]usize{ 0, 0 }
+        if unsafe { linux.syscall4(SYS_rt_sigtimedwait, @intFromPtr(&wanted), 0, @intFromPtr(&now), 8) } != @bitCast(isize, SIGUSR1) { return 1 }
+        _ = process.changeSignalMask(2, before)
+        if round % 8 == 7 { _ = time.sleepNanoseconds(300000) }
+        round += 1
+    }
+    return 0
+}
+
+fn readsMask(context: usize, result: usize) -> u32 {
+    tasks.put(result, process.changeSignalMask(0, 0))
+    // (Not on the thread that spawned it: that one only waits.)
+    @atomicStore(u32, &seen, 1, release)
+    return 0
+}
+
+var seen: @shared(u32) = 0
+
+// A worker's mask, one started while the program blocks `blocks`.
+fn workersMask(blocks: usize) -> usize {
+    raw.configure(1, 100000)
+    if !allEnded() { return 0 }
+    const before = process.changeSignalMask(2, blocks)
+    @atomicStore(u32, &seen, 0, release)
+    var scope: raw.Scope = undefined
+    unsafe { raw.open(&scope, true, 0) }
+    const task = tasks.spawn(&scope, readsMask, 0, 0, 8)
+    const came = comes(&seen, 1)
+    const mask = tasks.take(&scope, task, 0)
+    unsafe { _ = raw.close(&scope) }
+    _ = process.changeSignalMask(2, before)
+    return if came { mask } else { 0 }
+}
+
+fn masks() -> usize {
+    const open = 0x4f8 | bit(SIGPIPE) | bit(SIGXFSZ) | bit(SIGALERT)
+    // (The kernel never blocks SIGKILL and SIGSTOP.)
+    const never = bit(9) | bit(19)
+    if workersMask(0) != EVERY & ~open & ~never { return 10 }
+    if workersMask(bit(SIGPIPE) | bit(SIGUSR1)) != EVERY & ~open & ~never | bit(SIGPIPE) { return 11 }
+    if workersMask(EVERY) != EVERY & ~open & ~never | bit(SIGPIPE) | bit(SIGXFSZ) { return 12 }
+    return 0
+}
+
+// A wait in the kernel on a worker started by a thread that blocks every
+// signal, the alert's too: the cancel ends it.
+var never: u32 = 0
+var began: @shared(u32) = 0
+var ended: @shared(u32) = 0
+
+fn sleeps(context: usize, result: usize) -> u32 {
+    _ = @atomicRmw(u32, &began, add, 1, acq_rel)
+    while raw.onWord(&never, 0) {}
+    _ = @atomicRmw(u32, &ended, add, 1, acq_rel)
+    return 1
+}
+
+fn alertComes() -> usize {
+    raw.configure(2, 100000)
+    if !allEnded() { return 20 }
+    const before = process.changeSignalMask(2, EVERY)
+    @atomicStore(u32, &began, 0, release)
+    @atomicStore(u32, &ended, 0, release)
+    var scope: raw.Scope = undefined
+    unsafe { raw.open(&scope, true, 0) }
+    _ = tasks.spawn(&scope, sleeps, 0, 0, 0)
+    _ = tasks.spawn(&scope, sleeps, 0, 0, 0)
+    if !comes(&began, 2) { return 21 }
+    _ = time.sleepNanoseconds(1000000)
+    unsafe { raw.cancel(&scope) }
+    if !comes(&ended, 2) { return 22 }
+    unsafe { _ = raw.close(&scope) }
+    _ = process.changeSignalMask(2, before)
+    return 0
+}
+
+// ---------------------------------------------------- a shorter time
+
+fn shorter() -> usize {
+    raw.configure(3, 60000000000)
+    fill(100)
+    raw.configure(3, 1000000)
+    if !allEnded() { return 30 }
+    // (And no time so long that the clock runs over with it.)
+    raw.configure(3, EVERY)
+    fill(100)
+    _ = time.sleepNanoseconds(20000000)
+    var figures: raw.Figures = undefined
+    raw.figures(&figures)
+    if figures.threads == 0 { return 31 }
+    raw.configure(3, 1000000)
+    return if allEnded() { 0 } else { 32 }
+}
+
+pub fn main() -> u8 {
+    _ = crash.install()
+    var part = signals()
+    if part == 0 { part = masks() }
+    if part == 0 { part = alertComes() }
+    if part == 0 { part = shorter() }
+    if part != 0 { return @intCast(u8, 140 + part) }
+    return 13
+}

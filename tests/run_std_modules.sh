@@ -598,6 +598,7 @@
 #   tests/958_task_ranges_runtime.mlx   parallel loops (several runs and
 #                                       the debug runs:
 #                                       tools/check_std_task.sh)
+#   tests/960_task_pool_process_runtime.mlx  the pool in its process: signals
 #   tests/959_shared_heap_cache_runtime.mlx  std.shared.heap's cache of
 #                                       free blocks a thread
 #   tests/387_hash_map_runtime.mlx      std.HashMap, std.AutoHashMap,
@@ -962,6 +963,7 @@ run 956_task_scopes_cancel_runtime "std.task's scopes: a cancel reaches every sc
 run 957_task_pool_workers_runtime "std.task's workers: retired and started again, never above the bound, one more for each that waits in the kernel, woken for work and not for more; joins across threads that own no deque; 24 outside threads on 16 slots; one processor"
 run 958_task_ranges_runtime "std.task's parallel loops: every item once whatever the grain, sums and lists in the items' order, the first error ends it, rows within rows, the arena back after each run, with workers and with none"
 run 959_shared_heap_cache_runtime "std.shared.heap's cache a thread: blocks zeroed, aligned and apart among six threads that free each other's, the live bytes exact when they ended, 150 threads in turn on the first one's slabs, a heap emptied under it"
+run 960_task_pool_process_runtime "std.task's pool in its process: a worker takes none of the process's signals and still hears a cancel, whatever mask it was started with; a shorter time for parked workers holds for those parked already"
 run 910_resonance_system_runtime "what resonance asks of the system it runs on (projects/desktop/audio/system.mlx) through the loop it runs on (dbus.loop), built for the host: a period timer readable by its token and not before its period; however the reads fall, what it says it fired adds up to the periods that passed by the clock (none early, none lost, a pause of several periods caught up in one read); what fired before timerTaken dropped; two timers apart; closed, nothing wakes the loop; no period no timer, a period past the clock's end one that never comes; INT and TERM on the stop handle, each said once; who holds something the process that has it open, by its name from /proc, cut to the room given, nobody what nobody has; ALSA's cards and PulseAudio apps Linux's"
 run 786_compositor_lock_hotkey_runtime "the compositor's lock hotkey under keyboard-shortcuts-inhibit (windows.mlx, keyboardKey, built for the host): a window that took the hotkeys gets Super and the other hotkeys, the lock hotkey still runs the locker and does not reach the window, Super does not stay held; without an inhibitor as ever"
 run 890_card_canvas_kernels_runtime "Voyager's card canvas's kernels (projects/webkit/port/mlx/card), compiled by our Vulkan driver's shader compiler and run in the interpreter of the card's words, word for word the processor's reference: the sprite for every alpha, the quad through maps at chance with edges, masks and matrices, the blur against three boxes run"

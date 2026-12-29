@@ -1183,6 +1183,14 @@ the code is right, for these reasons:
 - **Linux's alert is signal 38**, and the pool takes it only when the
   program has no handler of its own for it. With one, a cancel does not
   end a kernel wait that is under way, and the wait ends by itself.
+- **A worker takes no signal of the process** on Linux: it is started
+  with every signal blocked and then takes only a fault's own (SIGILL,
+  SIGTRAP, SIGABRT, SIGBUS, SIGFPE, SIGSEGV), a write's (SIGPIPE,
+  SIGXFSZ, unless the program blocks them) and the alert. A program that
+  blocks a signal in its own threads to read it from a descriptor does
+  not know of the pool's: on a worker the signal's default action would
+  end it. And a worker started by a thread that blocks everything still
+  hears a cancel (test 960).
 - **A program ends when `main` returns**, whatever threads it has: the
   start code calls `exit_group` (231; 94 on aarch64), not `exit`.
   Without it a pool's parked workers kept every program alive for a

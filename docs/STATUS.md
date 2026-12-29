@@ -1764,7 +1764,7 @@ to 25, whose serial `std.task` is to call it.
 - `MLX_THREAD_CHECK=1`: debug runs (spec/04-stdlib/thread.xml).
 - A program ends when `main` returns, whatever threads it has (mlx4's
   start code calls `exit_group`).
-- `tools/check_std_task.sh` (tests 955 to 959,
+- `tools/check_std_task.sh` (tests 955 to 960,
   `tests/threads/task_checks.mlx`); `tests/threads/task_costs.mlx`
   measures.
 
