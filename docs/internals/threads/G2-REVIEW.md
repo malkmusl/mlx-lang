@@ -98,16 +98,16 @@ asks whether **any** instance of the function survives.
 
 ### The attack
 
-274 programs were written against the walk: owners in loops with `break`
+286 programs were written against the walk: owners in loops with `break`
 and `continue`, in `defer`, through optionals, error unions, tuples,
 unions and fields of fields, conditional moves, shadowing, labelled
 blocks, `comptime` branches, methods on temporaries, returns from nested
 blocks, function pointers, `threadlocal` and `@shared` places, slices of
 arrays of owners, `@bitCast` and `unsafe`. `tests/threads/borrow_probes.txt`
-keeps 264 programs: 219 are refused with the code they name, and 45 run,
-21 of these with a counter of drops that must come out even and 24 with a
+keeps 276 programs: 230 are refused with the code they name, and 46 run,
+21 of these with a counter of drops that must come out even and 25 with a
 check of what they read. The others were mistakes in the program, not in
-the compiler. **54 of the 274 built with the compiler this pass began with
+the compiler. **54 of them built with the compiler this pass began with
 and are refused now**: the shapes of G1, G2 and G5 above, and three holes
 that no finding names:
 
