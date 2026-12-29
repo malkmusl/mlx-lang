@@ -300,6 +300,21 @@ kernel unpacks only the chunks that are read or run.
   its translations; `exists` where it must not replace anything; no file
   over the break or that stack; and no break raised into a mapping or the
   loader.
+- `tests/931_kernel_memory_threads_runtime.mlx`: the memory calls and page
+  faults from eight processors at once, through the kernel's trap path.
+  Threads of the host stand for the processors, each with a cache of
+  translations that forgets only what the kernel tells it to. Programs of
+  up to four threads map memory, files that change meanwhile, packed files
+  and memory objects, unmap, move the break, branch, make threads, end and
+  stop each other for 24 rounds, every third with memory running out.
+  Every page touched says what its thread left there or what its file has;
+  a branch sees nothing its siblings wrote since it was made; no processor
+  has a translation of a freed frame. Every few turns the counts are held
+  against the tables, each frame's holders against the entries that name
+  it, each file's uses against its mappings and handles; after a round no
+  frame, change or claim is left. The kernel broken on purpose (a branch,
+  a copy or an unmap that does not wait for the other processors, a file's
+  hold or a count forgotten) fails it within a few rounds.
 - `tests/926_kernel_chunk_waits_runtime.mlx`: a fault on a chunk that
   another processor unpacks, through the kernel's own trap path and
   scheduler with the processor's operations played by the test. The
