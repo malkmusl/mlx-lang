@@ -6623,6 +6623,9 @@ where it was built another way:
 - **An entry of the kernel's half that becomes another** (a device's
   window) is in every space's tables, so it marks every slot of every
   processor (`memory.Device.enter`). The plan did not have this case.
+  What another processor has under the tables it runs with at that moment
+  is not asked for: such an entry changes only while the kernel starts,
+  before the others load a space, or after they have stopped.
 - **What an answer drops** is told to each processor by the change (up to
   10 ranges between two answers; more are everything), named by the
   space's serial number: a range of a space the processor has not loaded
