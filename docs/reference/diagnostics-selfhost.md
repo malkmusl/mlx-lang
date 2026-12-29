@@ -487,6 +487,61 @@ The way out of a refusal is to end the borrow first: declare the view in a block
 its own, or after the change. `tests/run_borrows.sh` holds every place
 and message of the fixtures.
 
+## `MLX-E4016` (`InvalidBlockUse`) and `MLX-E6009` (`InvalidCapture`): blocks
+
+A block (`list.each |x| { ... }`; `spec/00-language/blocks.xml`) runs
+while the function it is given to runs, on the locals of the function it
+stands in. `MLX-E4016` is said where it could live longer than that, or
+be somewhere no call takes one:
+
+```text
+tests/threads/e4016_store_block.mlx:7:11: error: MLX-E4016: a block cannot be stored: it is called, or given to a function that takes one, while the call it was written for runs
+tests/threads/e4016_store_block.mlx:20:14: error: MLX-E4016: a block cannot be compared
+tests/threads/e4016_store_block.mlx:28:45: error: MLX-E4016: the block `body` is used as a value: a block is called, or given to a parameter that takes one
+tests/threads/e4016_block_type.mlx:5:4: error: MLX-E4016: a block cannot be returned
+tests/threads/e4016_block_type.mlx:9:12: error: MLX-E4016: a `@Task` parameter can be declared only by std.task's primitives
+tests/threads/e4016_block_takes_block.mlx:3:16: error: MLX-E4016: a block type cannot take a block
+tests/threads/e4016_block_to_plain_fn.mlx:12:10: error: MLX-E4016: `once` takes no block here
+tests/threads/e4016_break_out_of_block.mlx:13:25: error: MLX-E4016: `break` would leave the block: only `return` does
+```
+
+`takes no block here` is also what a call says whose next line was meant
+as a statement of its own: `f(x) {` gives the block to `f`. A function
+pointer that is to be kept is an `fn`, with what it needs in an argument.
+To stop a walk early, end each run with `return` and keep the answer in a
+`var` of the function around the block, or write the loop.
+
+`MLX-E6009`: a block may run more than once, so it gives away nothing it
+captured:
+
+```text
+tests/threads/e6009_block_moves_capture.mlx:15:17: error: MLX-E6009: `b` cannot be moved, assigned or deinitialized in a block that may run more than once
+```
+
+Declare the value in the block, or move it before or after the call.
+
+A literal that does not have the shape its block type gives it is
+`MLX-E4001`, and so is a type parameter that the arguments of the call
+do not say:
+
+```text
+tests/threads/e4001_block_shape.mlx:8:9: error: MLX-E4001: the block is given 1 value, and the literal has 2 parameters
+tests/threads/e4001_block_shape.mlx:10:10: error: MLX-E4001: the block is given a `u32` here, and this says `u8`
+tests/threads/e4001_block_shape.mlx:12:23: error: MLX-E4001: this block gives a value, and its body ends without one
+```
+
+What a block does with the borrows around it is `MLX-E6008`, and an
+address it is given and keeps is `MLX-E6007`, as above: a block that
+changes the list it walks is a second borrow in the argument list of the
+call.
+
+```text
+tests/threads/e6008_list_each_changes_list.mlx:11:10: error: MLX-E6008: `list` is borrowed twice in one argument list, once to be changed
+tests/threads/e6007_block_keeps_parameter.mlx:23:33: error: MLX-E6007: a borrow of `x` cannot be stored in `kept`: a borrow is bound where it is declared
+```
+
+`tests/run_blocks.sh` holds every place and message of the fixtures.
+
 ## `MLX-E7004` (`UnsafeOperationOutsideUnsafeBlock`): pointer casts outside unsafe
 
 `@ptrFromInt` and `@ptrCast` are allowed only inside an unsafe block or an

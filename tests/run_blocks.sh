@@ -19,7 +19,8 @@
 #     (where a block and a block type may stand), e4016_block_to_plain_fn
 #     (a block is no function pointer), e4016_break_out_of_block,
 #     e4001_block_shape (the literal has the parameters and the result of
-#     the block it is given for), e6009_block_moves_capture,
+#     the block it is given for), e4001_infer_unknown (a type parameter
+#     nothing says), e6009_block_moves_capture,
 #     e6008_block_mutates_borrowed, e6007_block_keeps_parameter and
 #     e6007_block_passes_parameter (what a block may do with what it
 #     captures and is given), e6008_list_each_changes_list (the same of a
@@ -145,6 +146,7 @@ refused e4016_block_takes_block
 refused e4016_block_to_plain_fn
 refused e4016_break_out_of_block
 refused e4001_block_shape
+refused e4001_infer_unknown
 refused e6009_block_moves_capture
 refused e6008_block_mutates_borrowed
 refused e6007_block_keeps_parameter

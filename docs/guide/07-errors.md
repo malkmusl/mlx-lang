@@ -178,6 +178,32 @@ pub fn main() -> Failure!void {
 
 (`tests/168_error_direct_return_runtime.mlx`)
 
+`!T` holds an error of any set, so a function typed `!T` may name one
+itself (`return Failure.Broken`), and a `match` on an `!T` takes the
+members of every set it knows; the success and every other error go to
+`else`:
+
+```mlx
+const Failure = error { Busy, Broken }
+const Cancel = error { Cancelled }
+
+fn work(step: u8) -> !void {
+    if step == 1 { return Failure.Busy }
+    if step == 2 { return Cancel.Cancelled }
+}
+
+fn answer(step: u8) -> u8 {
+    return match work(step) {
+        Failure.Busy => 1,
+        Cancel.Cancelled => 2,
+        else => 3
+    }
+}
+```
+
+(`tests/threads/error_return_open_runtime.mlx`,
+`tests/threads/error_match_open_runtime.mlx`)
+
 ### Propagating without `try`
 
 `try` is for *unwrapping* a `!T` so you can use its payload. If you're not
