@@ -1,0 +1,379 @@
+// The task pool under everything at once, by its raw interface
+// (std/src/task/raw.mlx): seven threads that spawn, more workers than
+// processors and a number of them that keeps changing, thieves that stop
+// for a while between their two compare-exchanges, workers that retire
+// after a fifth of a millisecond or not at all; recursion, batches with contexts and
+// results of every size, loops that gather and loops that fail, trees of
+// scopes cancelled at any moment by another thread or by their deadline,
+// waits in the kernel. Every result is right, nothing hangs, and at the
+// end no record, no slot, no count and no thread is left.
+//
+//   962_task_pool_storm_runtime [ROUNDS]     (a thread's; default 150)
+//
+// Then the process ends in the middle of it: from its main thread, a
+// worker, a thread of the program's, or as main returns; many times.
+const raw = @import("std.task.raw")
+const crash = @import("std.crash")
+const thread = @import("std.thread")
+const tasks = @import("./support/task_raw.mlx")
+const linux = @import("../std/bootstrap/os/linux.mlx")
+const time = @import("../std/bootstrap/time.mlx")
+
+const process = linux.process
+const SYS_nanosleep: usize = 35
+
+fn next(seed: *usize) -> usize {
+    seed.* = tasks.spin(seed.*, 1)
+    return seed.* >> 8
+}
+
+var wrong: @shared(u32) = 0
+
+fn isWrong(which: u32) -> void { _ = @cmpxchgStrong(u32, &wrong, 0, which, acq_rel, monotonic) }
+
+// A thief stops here at one entry of eight, for up to 200 microseconds.
+fn stops(entry: u64) -> void {
+    const moment = time.monotonicNanoseconds() ^ @intCast(usize, entry)
+    if moment % 8 == 0 { _ = time.sleepNanoseconds(moment / 8 % 200000) }
+}
+
+// ----------------------------------------------------------- recursion
+
+fn fib(context: usize, result: usize) -> u32 {
+    const n = tasks.number(context)
+    if n < 2 {
+        tasks.put(result, n)
+        return 0
+    }
+    var scope: raw.Scope = undefined
+    unsafe { raw.open(&scope, true, 0) }
+    var left = n - 1
+    const task = tasks.spawn(&scope, fib, @intFromPtr(&left), 8, 8)
+    var right = n - 2
+    var value: usize = 0
+    _ = fib(@intFromPtr(&right), @intFromPtr(&value))
+    tasks.put(result, value + tasks.take(&scope, task, 1000000000))
+    unsafe { _ = raw.close(&scope) }
+    return 0
+}
+
+// ------------------------------------------------------------- batches
+
+const SIZES: [6]usize = [6]usize{ 16, 48, 200, 800, 4096, 20000 }
+
+// Its context: how many bytes its result has, a seed, then as many words
+// of that seed's.
+fn copies(context: usize, result: usize) -> u32 {
+    const size = tasks.number(context)
+    var seed = tasks.number(context + 8)
+    var at: usize = 16
+    while at < size {
+        if tasks.number(context + at) != next(&seed) { isWrong(1) }
+        at += 8
+    }
+    at = 0
+    while at < size {
+        tasks.put(result + at, tasks.number(context + 8) + at)
+        at += 8
+    }
+    return 0
+}
+
+noinline fn batch(seed: *usize) -> void {
+    var words: [2500]usize = undefined
+    var held: [40]raw.Task = undefined
+    var sizes: [40]usize = undefined
+    var seeds: [40]usize = undefined
+    const count = next(seed) % 40 + 1
+    var scope: raw.Scope = undefined
+    unsafe { raw.open(&scope, true, 0) }
+    var one: usize = 0
+    while one < count {
+        sizes[one] = SIZES[next(seed) % (if one % 8 == 0 { 6 } else { 3 })]
+        seeds[one] = next(seed) | 1
+        words[0] = sizes[one]
+        words[1] = seeds[one]
+        var own = seeds[one]
+        var at: usize = 2
+        while at < sizes[one] / 8 {
+            words[at] = next(&own)
+            at += 1
+        }
+        held[one] = tasks.spawn(&scope, copies, @intFromPtr(&words), sizes[one], sizes[one])
+        one += 1
+    }
+    // Joined from either end; a quarter is left to the scope.
+    one = 0
+    const down = next(seed) % 2 == 0
+    while one < count - count / 4 {
+        const which = if down { count - 1 - one } else { one }
+        unsafe {
+            if raw.join(&scope, held[which]) != raw.DONE { isWrong(2) }
+            const last = sizes[which] - 8
+            if tasks.number(raw.result(held[which])) != seeds[which] || tasks.number(raw.result(held[which]) + last) != seeds[which] + last { isWrong(3) }
+            raw.release(&scope, held[which])
+        }
+        one += 1
+    }
+    if unsafe { raw.close(&scope) } != 0 { isWrong(4) }
+}
+
+// --------------------------------------------------------------- loops
+
+// Its context: 0, or the item that fails.
+fn adds(context: usize, low: usize, high: usize, into: usize) -> u32 {
+    const fails = tasks.number(context)
+    var at = low
+    while at < high {
+        if at + 1 == fails { return 9 }
+        tasks.put(into, tasks.number(into) + at)
+        _ = tasks.spin(at, 40)
+        at += 1
+    }
+    return 0
+}
+
+fn empty(context: usize, into: usize) -> void { tasks.put(into, 0) }
+
+fn joined(context: usize, into: usize, from: usize) -> void { tasks.put(into, tasks.number(into) + tasks.number(from)) }
+
+noinline fn loop(seed: *usize) -> void {
+    const count = next(seed) % 5000 + 1
+    var fails: usize = if next(seed) % 4 == 0 { next(seed) % count + 1 } else { 0 }
+    var sum: usize = 0
+    var range = raw.Range.{ .items = adds, .context = @intFromPtr(&fails), .count = count, .grain = next(seed) % 30, .gathers = 8, .begin = empty, .merge = joined, .into = @intFromPtr(&sum), .site = 0, .scope = 0, .mistake = 0, .reserved = 0 }
+    const mistake = unsafe { raw.over(&range) }
+    if fails != 0 { if mistake != 9 { isWrong(5) } } else if mistake != 0 || sum != count * (count - 1) / 2 { isWrong(6) }
+}
+
+// ------------------------------------------------------- cancelled trees
+
+var never: u32 = 0
+
+// Its context: how deep it goes on, and a seed. Below it a scope with
+// three of its kind, or a wait, or work until it is told.
+fn grows(context: usize, result: usize) -> u32 {
+    const depth = tasks.number(context)
+    var seed = tasks.number(context + 8) | 1
+    if depth == 0 {
+        if next(&seed) % 2 == 0 {
+            while raw.onWord(&never, 0) {}
+        } else {
+            while !raw.checkpoint() { _ = tasks.spin(seed, 200) }
+        }
+        return 7
+    }
+    var scope: raw.Scope = undefined
+    unsafe { raw.open(&scope, true, 0) }
+    var one: usize = 0
+    while one < 3 {
+        var below = [2]usize{ depth - 1, next(&seed) }
+        _ = tasks.spawn(&scope, grows, @intFromPtr(&below), 16, 0)
+        one += 1
+    }
+    return unsafe { raw.close(&scope) }
+}
+
+// (Its context: the scope, and after how many nanoseconds.)
+fn cancels(context: usize, result: usize) -> u32 {
+    _ = time.sleepNanoseconds(tasks.number(context + 8))
+    unsafe { raw.cancel(@ptrFromInt(*raw.Scope, tasks.number(context))) }
+    return 0
+}
+
+fn cancelsFrom(argument: usize) -> void { _ = cancels(argument, 0) }
+
+// Who cancels is there before the first task is spawned: with every
+// worker waiting in the kernel and no other to be had, a task runs at its
+// spawn, and one that waits for the cancel would keep it from coming.
+noinline fn cancelled(seed: *usize) -> void {
+    var above: raw.Scope = undefined
+    var scope: raw.Scope = undefined
+    var held: thread.RawThread = undefined
+    const way = next(seed) % 3
+    var what = [2]usize{ @intFromPtr(&scope), next(seed) % 300000 }
+    unsafe {
+        raw.open(&above, true, 0)
+        raw.open(&scope, true, if way == 0 { time.monotonicNanoseconds() + what[1] } else { 0 })
+    }
+    // (A task of the same scope, or a thread of the program's.)
+    if way == 1 { _ = tasks.spawn(&scope, cancels, @intFromPtr(&what), 16, 0) }
+    if way == 2 && unsafe { thread.spawnRawInto(thread.Start.default(cancelsFrom, @intFromPtr(&what)), &held) } != thread.Spawned.started { isWrong(12) }
+    var one: usize = 0
+    while one < 3 {
+        var below = [2]usize{ next(seed) % 3, next(seed) }
+        _ = tasks.spawn(&scope, grows, @intFromPtr(&below), 16, 0)
+        one += 1
+    }
+    unsafe { _ = raw.close(&scope) }
+    if way == 2 { held.join() }
+    if unsafe { raw.close(&above) } != 0 { isWrong(8) }
+}
+
+// ------------------------------------------------------ kernel waits
+
+fn naps(argument: usize, deadline: usize) -> isize {
+    var moment = [2]usize{ 0, argument }
+    return unsafe { @bitCast(isize, linux.syscall2(SYS_nanosleep, @intFromPtr(&moment), 0)) }
+}
+
+fn waits(context: usize, result: usize) -> u32 {
+    var answer: isize = 1
+    if !unsafe { raw.wait(naps, tasks.number(context), &answer) } { return 3 }
+    tasks.put(result, tasks.number(context) + 1)
+    return 0
+}
+
+noinline fn sleepers(seed: *usize) -> void {
+    var held: [12]raw.Task = undefined
+    var lengths: [12]usize = undefined
+    var scope: raw.Scope = undefined
+    unsafe { raw.open(&scope, true, 0) }
+    var one: usize = 0
+    while one < 12 {
+        lengths[one] = next(seed) % 100000
+        held[one] = tasks.spawn(&scope, waits, @intFromPtr(&lengths[one]), 8, 8)
+        one += 1
+    }
+    one = 0
+    while one < 12 {
+        if tasks.take(&scope, held[one], 0) != lengths[one] + 1 { isWrong(9) }
+        one += 1
+    }
+    if unsafe { raw.close(&scope) } != 0 { isWrong(10) }
+}
+
+// ----------------------------------------------------------- the storm
+
+var rounds: usize = 150
+
+fn storms(argument: usize) -> void {
+    var seed = argument * 7919 + 1
+    var round: usize = 0
+    while round < rounds && @atomicLoad(u32, &wrong, acquire) == 0 {
+        const what = next(&seed) % 8
+        if what < 2 { batch(&seed) } else if what < 4 { loop(&seed) } else if what == 4 { sleepers(&seed) } else if what == 5 { cancelled(&seed) } else {
+            var n = next(&seed) % 6 + 10
+            var value: usize = 0
+            _ = fib(@intFromPtr(&n), @intFromPtr(&value))
+            var a: usize = 0
+            var b: usize = 1
+            while n > 0 {
+                const c = a + b
+                a = b
+                b = c
+                n -= 1
+            }
+            if value != a { isWrong(11) }
+        }
+        if argument == 0 && next(&seed) % 4 == 0 { raw.configure(next(&seed) % 24 + 1, if next(&seed) % 2 == 0 { 200000 } else { 60000000000 }) }
+        round += 1
+    }
+}
+
+fn storm() -> usize {
+    raw.configure(16, 200000)
+    raw.limit(64)
+    raw.holdThieves(stops)
+    var held: [6]thread.RawThread = undefined
+    var one: usize = 0
+    while one < 6 {
+        if unsafe { thread.spawnRawInto(thread.Start.default(storms, one + 1), &held[one]) } != thread.Spawned.started { return 20 }
+        one += 1
+    }
+    storms(0)
+    one = 0
+    while one < 6 {
+        held[one].join()
+        one += 1
+    }
+    raw.holdThieves(null)
+    raw.configure(4, 200000)
+    if @atomicLoad(u32, &wrong, acquire) != 0 { return @intCast(usize, @atomicLoad(u32, &wrong, acquire)) }
+    var figures: raw.Figures = undefined
+    const until = time.monotonicNanoseconds() + 20000000000
+    while true {
+        raw.figures(&figures)
+        if figures.threads == 0 { break }
+        if time.monotonicNanoseconds() > until { return 21 }
+        _ = time.sleepNanoseconds(100000)
+    }
+    if figures.records != 0 { return 22 }
+    if figures.slots != 0 { return 23 }
+    return if figures.parked != 0 || figures.searching != 0 || figures.blocked != 0 { 24 } else { 0 }
+}
+
+// ----------------------------------------------- the process ends in it
+
+fn endsSoon(argument: usize) -> void {
+    _ = time.sleepNanoseconds(argument * 7919 % 1500000)
+    linux.exitGroup(77)
+}
+
+fn endsIt(context: usize, result: usize) -> u32 {
+    endsSoon(tasks.number(context))
+    return 0
+}
+
+// In the child: work on every thread, and an end by `way`.
+fn endsAmid(round: usize) -> void {
+    rounds = 1000000
+    raw.configure(8, 200000)
+    raw.holdThieves(stops)
+    var held: thread.RawThread = undefined
+    if unsafe { thread.spawnRawInto(thread.Start.default(storms, round + 1), &held) } != thread.Spawned.started { linux.exitGroup(1) }
+    const way = round % 3
+    if way == 0 { endsSoon(round) }
+    if way == 1 {
+        var other: thread.RawThread = undefined
+        if unsafe { thread.spawnRawInto(thread.Start.default(endsSoon, round), &other) } != thread.Spawned.started { linux.exitGroup(1) }
+    } else {
+        var scope: raw.Scope = undefined
+        var context = round
+        unsafe { raw.open(&scope, true, 0) }
+        _ = tasks.spawn(&scope, endsIt, @intFromPtr(&context), 8, 0)
+        unsafe { _ = raw.close(&scope) }
+    }
+    storms(round + 2)
+}
+
+fn ends() -> usize {
+    var round: usize = 0
+    while round < 90 {
+        const child = process.fork()
+        if child == 0 {
+            endsAmid(round)
+            linux.exitGroup(2)
+        }
+        if child < 0 { return 30 }
+        const until = time.monotonicNanoseconds() + 20000000000
+        var status: usize = 0
+        while process.waitProcess(child, &status, 1) == 0 {
+            if time.monotonicNanoseconds() > until {
+                _ = process.kill(child, 9)
+                _ = process.waitProcess(child, &status, 0)
+                return 31
+            }
+            _ = time.sleepNanoseconds(200000)
+        }
+        if status != 77 << 8 { return 32 }
+        round += 1
+    }
+    return 0
+}
+
+pub fn main(arguments: [][*]const u8) -> u8 {
+    _ = crash.install()
+    if arguments.length > 1 {
+        rounds = 0
+        var at: usize = 0
+        while unsafe { arguments[1][at] } != 0 {
+            rounds = rounds * 10 + @intCast(usize, unsafe { arguments[1][at] } - 48)
+            at += 1
+        }
+    }
+    var part = storm()
+    if part == 0 { part = ends() }
+    if part != 0 { return @intCast(u8, 100 + part) }
+    return 13
+}
