@@ -44,6 +44,7 @@ const LinuxThread = linux_threads.LinuxThread
 const volume = @import("./volume.mlx")
 const archive = @import("./archive.mlx")
 const smp = @import("./smp.mlx")
+const flushes = @import("./flushes.mlx")
 const processors = @import("./processors.mlx")
 const layout = @import("../layout.mlx")
 const memory = @import("./memory.mlx")
@@ -2371,6 +2372,10 @@ pub const Scheduler = struct {
     // idles or not: the kernel is let go next.)
     pub fn kickIdle(self: *Self) -> void {
         self.wakeNoted()
+        // (What this entry changed for a polled wait is counted before it
+        // looks who idles: a processor that goes back to its halt without
+        // the kernel says that it idles, then looks at the count, lookDue.)
+        if self.*.threads.lines[Line.POLLED].count != 0 { @fence(seq_cst) }
         // (First whether one idles: that is a glance at a word or four,
         // and where none does, with one processor always, every blocked
         // process's wait is not looked at on every way out of the kernel.)
@@ -2568,7 +2573,7 @@ pub const Scheduler = struct {
     // processor that switches without the kernel is in both sets for a few
     // instructions, or in one it is about to load: what does not hold is
     // looked at again for a while before it is said.
-    const SETTLES: usize = 50000000
+    const LOADED_BY: usize = 50000000
 
     pub fn loadedSets(self: *Self) -> usize {
         const count = smp.processors().*.running
@@ -2577,7 +2582,7 @@ pub const Scheduler = struct {
             const wrong = self.loadedWrong(count)
             if wrong == 0 { return 0 }
             const now = clock.system().monotonic()
-            if until == 0 { until = now + SETTLES } else if now >= until { return wrong }
+            if until == 0 { until = now + LOADED_BY } else if now >= until { return wrong }
             cpu.Cpu.relax()
         }
     }
@@ -2840,6 +2845,28 @@ pub const Scheduler = struct {
         t.*.lastCpu = id
     }
 
+    // Processor `id`, without the kernel, goes on with the thread in
+    // `slot`, which it just took off the ready queue (`putOn`), in its
+    // space. GOES: `frame` can go to user mode. SETTLES: something waits
+    // for the kernel first: an event the thread has to take, its end, or
+    // the end of a process whose space the processor left (`settleOwed`,
+    // `leaves`). BARS: the same, and it is in no space yet (`enterSpace`).
+    pub const GOES: usize = 0
+    pub const SETTLES: usize = 1
+    pub const BARS: usize = 2
+
+    pub fn goesTo(self: *Self, frame: *Frame, id: usize, slot: usize) -> usize {
+        self.putOn(frame, id, slot)
+        if !self.loadSpace(id) { return BARS }
+        // (It is this processor's, and that is seen, before this looks for
+        // an event of its: whoever sends one looks who runs after it wrote
+        // it, anyTold.)
+        @fence(seq_cst)
+        const at = self.*.current.at(id)
+        if @atomicLoad(u8, &at.*.t.*.notice, monotonic) != 0 || self.*.owed.at(id).* != 0 || self.eventFor(at.*.p, at.*.t) { return SETTLES }
+        return GOES
+    }
+
     // Processor `id`, which has the kernel, loads the space and the thread
     // pointer of its current thread.
     pub fn enterSpace(self: *Self, id: usize) -> void {
@@ -2880,8 +2907,6 @@ pub const Scheduler = struct {
         self.*.owed.at(id).* = 0
         self.quitSpace(left)
     }
-
-    pub fn owes(self: *Self, id: usize) -> bool { return self.*.owed.at(id).* != 0 }
 
     // Whether what a polled wait is for may have changed since the polled
     // waits were last asked, and there is one: a processor with no other
@@ -2964,16 +2989,103 @@ pub const Scheduler = struct {
             const held = self.*.threads.pinned != 0 && self.kickPinned(id)
             if held || self.anyToTell() { smp.noteChange() } else { self.nothingUntil(seen, deadline) }
             const armed = smp.arm(deadline)
+            const changesSeen = counters.all().*.systemCalls +% wait.moved()
+            _ = smp.wasStirred(id)
             smp.halts(id, true)
             smp.unlock()
-            cpu.Cpu.wait()
+            const slot = self.idles(id, changesSeen)
+            // (A thread taken: it goes on without the kernel, as after a
+            // call on a word, unless something waits for that.)
+            var goes = SETTLES
+            if slot != 0 {
+                goes = self.goesTo(frame, id, slot - 1)
+                if goes == GOES {
+                    smp.halts(id, false)
+                    // (Its timer counts its slices again, before it looks
+                    // whose is set for the soonest deadline.)
+                    smp.disarm(id, armed)
+                    smp.cover(id, @intCast(usize, self.*.threads.soonest()))
+                    // (Another thread that waits for a processor.)
+                    self.wakeFor(id, 1)
+                    // This path's stack and arena go with it.
+                    smp.resetArena(id)
+                    smp.backToUser(id)
+                    unsafe { cpu.Cpu.resume(@intFromPtr(frame)) }
+                }
+            }
             smp.lock(id)
             smp.halts(id, false)
             smp.at(smp.Waits.IDLE)
-            smp.rest(id, false)
-            smp.disarm(armed)
+            smp.disarm(id, armed)
+            self.settleOwed(id)
+            if slot != 0 {
+                const leaves = self.leaves()
+                if leaves == 0 {
+                    if goes == BARS { self.enterSpace(id) }
+                    smp.cover(id, self.nearestDeadline())
+                    return true
+                }
+                // (It was ended as this processor took it: the next round
+                // frees it. Or it is passed over from now on: it is ready
+                // as it was, its registers are in its record.)
+                if leaves == LEAVE_PAUSED {
+                    self.charge(id)
+                    self.*.threads.become(slot - 1, ThreadState.ready)
+                }
+            }
         }
         return false
+    }
+
+    // Processor `id` halts, the kernel let go, until there is a thread for
+    // it, taken off the ready queue here (its slot, plus one: `goesTo` is
+    // next), or until everything has to be looked at with the kernel (0):
+    // a deadline came (first, as in the look with the kernel: its thread
+    // is as ready as any, and nobody else may be there to see it), or no
+    // timer is set for the soonest, an interrupt did something in the
+    // kernel and made nothing ready, or what a polled wait is for may have
+    // changed since `seen` (the count of the changes, read with the
+    // kernel). It is among the idle processors as this begins, and in no
+    // space; it is not when this is over.
+    // (Each round has this order: out of the idle ones, then the look at
+    // the queue; into them, then the look whether to halt: idlers.mlx.)
+    fn idles(self: *Self, id: usize, seen: usize) -> usize {
+        const mark = smp.arenaMarkOf(id)
+        var halt = true
+        while true {
+            if halt { cpu.Cpu.wait() }
+            smp.arenaReleaseOf(id, mark)
+            // (A flush asked of it while it was in a space yet.)
+            flushes.attend()
+            smp.rest(id, false)
+            if self.deadlineCame(id) { return 0 }
+            const slot = self.takeReady(id)
+            if slot != 0 { return slot }
+            if smp.wasStirred(id) || self.lookDue(seen) { return 0 }
+            smp.rest(id, true)
+            halt = !self.readyFor(id) && !self.lookDue(seen)
+        }
+        return 0
+    }
+
+    // Whether the soonest deadline has come and is processor `id`'s to see
+    // to: no other's timer is set for it.
+    fn deadlineCame(self: *Self, id: usize) -> bool {
+        const soonest = @intCast(usize, self.*.threads.soonest())
+        if soonest == 0 { return false }
+        const now = clock.system().monotonic()
+        return soonest <= now && !smp.covered(id, soonest, now)
+    }
+
+    // Whether an idle processor has to look with the kernel although it
+    // found no thread (idles): a wait that every look asks, a change for a
+    // polled one, a deadline no timer is set for, its own neither. (One
+    // that has come and whose timer is set is seen to when that fires.)
+    fn lookDue(self: *Self, seen: usize) -> bool {
+        if @atomicLoad(usize, &self.*.threads.lines[Line.RESTLESS].count, monotonic) != 0 { return true }
+        if @atomicLoad(usize, &self.*.threads.lines[Line.POLLED].count, monotonic) != 0 && counters.all().*.systemCalls +% wait.moved() != seen { return true }
+        const soonest = @intCast(usize, self.*.threads.soonest())
+        return soonest != 0 && !smp.covered(smp.MAX_CPUS, soonest, clock.system().monotonic())
     }
 }
 

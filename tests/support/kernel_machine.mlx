@@ -108,6 +108,8 @@ pub const Wrong = struct {
     pub const OVERSLEPT: usize = 50
     pub const SWITCH: usize = 51
     pub const EARLY: usize = 52
+    // The kernel left itself for a program at no entry's frame.
+    pub const RESUMED: usize = 53
 }
 
 pub var wrong: usize = 0
@@ -217,6 +219,7 @@ fn give(id: usize, to: usize) -> void {
 fn halt(id: usize) -> void {
     _ = @atomicRmw(usize, &halts, add, 1, monotonic)
     @atomicStore(bool, &halted[id], true, seq_cst)
+    _ = @atomicRmw(usize, &turns_[id], add, 1, seq_cst)
     if inTurns {
         while pending[id] == 0 {
             // (With every processor here and nothing on its way, time
@@ -244,6 +247,7 @@ fn halt(id: usize) -> void {
             yieldHost()
         }
     }
+    _ = @atomicRmw(usize, &turns_[id], add, 1, seq_cst)
     @atomicStore(bool, &halted[id], false, seq_cst)
     take(id, innerOf(id))
 }
@@ -267,6 +271,7 @@ fn one(op: usize, a1: usize) -> isize {
         if alone != null { alone.?() } else { halt(me()) }
         return 0
     }
+    if op == layout.Op.RESUME { resumes(a1) }
     if op == layout.Op.READ_CR2 { return @bitCast(isize, NOWHERE) }
     return if op == layout.Op.INB { 0xFF } else { 0 }
 }
@@ -301,10 +306,59 @@ pub fn innerOf(id: usize) -> *Frame {
     return f
 }
 
+// An entry of the kernel from the registers in `f`. One from a program
+// comes back by the trap path's return, or, where an idle processor took
+// a thread without the kernel's lock, from the middle of the idle loop
+// (Op.RESUME): the stack goes back to where the entry began.
 pub fn enter(f: *Frame, vector: usize, code: usize) -> void {
     f.*.vector = vector
     f.*.code = code
-    trap.brix_trap(@intFromPtr(f))
+    if f.fromUser() { enterBy(trap.brix_trap, @intFromPtr(f)) } else { trap.brix_trap(@intFromPtr(f)) }
+}
+
+// Where the stack of each processor's entry stands (0: in none).
+var stackAt: [CPUS]usize = undefined
+// How often each processor came into the kernel, or out of its halt, and
+// went the other way: odd while it is in the kernel's code.
+var turns_: [CPUS]usize = undefined
+
+fn enterBy(what: fn(usize) -> void, argument: usize) -> void {
+    const id = me()
+    const before = stackAt[id]
+    _ = @atomicRmw(usize, &turns_[id], add, 1, seq_cst)
+    unsafe { @asm(void, "call rax", .f = spent(rax, code), .what = spent(rdi, what), .a = spent(rsi, argument), .at = spent(rdx, &stackAt[id]), clobber(sysv)) }
+    _ = @atomicRmw(usize, &turns_[id], add, 1, seq_cst)
+    stackAt[id] = before
+}
+
+// The kernel's way to user mode from inside itself (to `frame`): as if
+// the function `enterBy` called had returned.
+pub var resumed: usize = 0
+
+fn resumes(frame: usize) -> void {
+    const id = me()
+    _ = @atomicRmw(usize, &resumed, add, 1, monotonic)
+    if frame != @intFromPtr(frameOf(id)) || stackAt[id] == 0 { bad(Wrong.RESUMED, id, frame) }
+    unsafe { @asm(void, "call rax", .f = spent(rax, code + BACK_AT), .at = spent(rdi, stackAt[id]), clobber(sysv)) }
+}
+
+// Two functions in a page of their own, since an @asm leaves the stack
+// pointer where it found it. The first calls rdi with rsi and keeps where
+// the stack stands then at rdx: push rbp, rbx, r12, r13, r14, r15, rdx;
+// mov [rdx], rsp; mov rax, rdi; mov rdi, rsi; call rax; the pops; ret. The
+// second goes back there (rdi), behind that call: lea rsp, [rdi - 8]; ret.
+const CODE_THERE: [34]u8 = [34]u8{ 0x55, 0x53, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x52, 0x48, 0x89, 0x22, 0x48, 0x89, 0xF8, 0x48, 0x89, 0xF7, 0xFF, 0xD0, 0x5A, 0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5B, 0x5D, 0xC3 }
+const CODE_BACK: [5]u8 = [5]u8{ 0x48, 0x8D, 0x67, 0xF8, 0xC3 }
+const BACK_AT: usize = 64
+var code: usize = 0
+
+fn makeCode() -> bool {
+    const page = unsafe { linux.mmap(0, 4096, 7, 0x2 | 0x20, -1, 0) }
+    if page < 0 { return false }
+    code = @bitCast(usize, page)
+    Bytes.copy(Bytes.pointer(code), &CODE_THERE, 34)
+    Bytes.copy(Bytes.pointer(code + BACK_AT), &CODE_BACK, 5)
+    return true
 }
 
 // The interrupts that wait for processor `id`, into `f`.
@@ -1740,13 +1794,54 @@ fn look(step: bool) -> void {
     // readies the thread: it says so, and the next slice's end wakes one.
     // In turns no time goes by between them.)
     const told = !inTurns && smp.mayRunHint()
-    if ready != 0 && !told && table.*.threads.pinned == 0 && smp.wakingCount() == 0 {
-        var k: usize = 0
-        while k < CPUS {
-            if @atomicLoad(usize, &pending[k], seq_cst) == 0 && @atomicLoad(bool, &halted[k], seq_cst) { bad(Wrong.ASLEEP, ready, k) }
-            k += 1
-        }
+    if inTurns && ready != 0 && !told && table.*.threads.pinned == 0 && smp.wakingCount() == 0 {
+        const k = sleeper()
+        if k < CPUS { bad(Wrong.ASLEEP, ready, k) }
     }
+    if !inTurns { atRest() }
+}
+
+// A processor in its halt with nothing on its way to it (CPUS: none).
+fn sleeper() -> usize {
+    var k: usize = 0
+    while k < CPUS {
+        if @atomicLoad(usize, &pending[k], seq_cst) == 0 && @atomicLoad(bool, &halted[k], seq_cst) { return k }
+        k += 1
+    }
+    return CPUS
+}
+
+// How often a moment was judged at which no other processor was in the
+// kernel's code.
+pub var restful: usize = 0
+
+// The same where all run at once and take threads without the kernel's
+// lock: judged only for a moment at which no other processor is in the
+// kernel's code (it may be about to take the thread, or to wake one for
+// it), which is one when none came in or went out while it was looked at.
+// (Under the kernel's lock, which holds none of them up in that.)
+fn atRest() -> void {
+    const table = scheduler.processes()
+    const id = me()
+    var before: [CPUS]usize = undefined
+    var k: usize = 0
+    while k < CPUS {
+        before[k] = @atomicLoad(usize, &turns_[k], seq_cst)
+        if k != id && before[k] % 2 != 0 { return }
+        k += 1
+    }
+    const ready = table.*.threads.readyForAny()
+    const held = @atomicLoad(usize, &table.*.threads.pinned, seq_cst) != 0
+    const told = smp.mayRunHint() || smp.wakingCount() != 0
+    const asleep = sleeper()
+    @fence(seq_cst)
+    k = 0
+    while k < CPUS {
+        if before[k] != @atomicLoad(usize, &turns_[k], seq_cst) { return }
+        k += 1
+    }
+    restful += 1
+    if ready != 0 && !held && !told && asleep < CPUS { bad(Wrong.ASLEEP, ready, asleep) }
 }
 
 // The kernel's own audit of its thread table and of the lists.
@@ -1768,7 +1863,9 @@ pub fn looks(id: usize, step: bool) -> void {
 // ---- the machine ----
 
 // Processor `id`'s first thread (as trap.brix_ap has it).
-pub fn starts(id: usize) -> void {
+pub fn starts(id: usize) -> void { enterBy(startsHere, id) }
+
+export fn startsHere(id: usize) -> void {
     smp.lock(id)
     if !scheduler.processes().switchTo(frameOf(id)) { bad(Wrong.SWITCH, id, 0) }
     scheduler.processes().kickIdle()
@@ -1888,6 +1985,7 @@ pub fn boot(processors: usize) -> u8 {
     }
     if unsafe { linux.mmap(VIEW, END, 3, 0x2 | 0x20 | 0x4000 | 0x100000, -1, 0) } != @bitCast(isize, VIEW) { return 2 }
     if unsafe { linux.mmap(USER, 2 * MOST * ROOM, 3, 0x2 | 0x20 | 0x4000 | 0x100000, -1, 0) } != @bitCast(isize, USER) { return 2 }
+    if !makeCode() { return 2 }
     cpu.host1 = one
     cpu.host2 = two
     cpu.hostTime = time
@@ -1910,6 +2008,8 @@ pub fn boot(processors: usize) -> u8 {
         pending[k] = 0
         stacks[k] = 0
         halted[k] = false
+        stackAt[k] = 0
+        turns_[k] = 0
         alerted[k] = 0
         if k < processors {
             acting = k
@@ -2030,10 +2130,16 @@ pub fn report() -> void {
     number(steps)
     say(", halts ")
     number(halts)
+    say(", threads taken by an idle processor without the lock ")
+    number(resumed)
     say(", upcalls ")
     number(upcalls)
     say(", waits not judged ")
     number(unjudged)
+    if !inTurns {
+        say(", moments at rest ")
+        number(restful)
+    }
     say("; waits by kind")
     var k: usize = 0
     while k < 20 {
