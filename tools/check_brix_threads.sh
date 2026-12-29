@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# brixOS's threads (docs/internals/threads/SMART-THREADS.md, steps 7, 11
-# and 18): the kernel runs several threads of one process on several
+# brixOS's threads (docs/internals/threads/SMART-THREADS.md, steps 7, 11,
+# 18 and 27): the kernel runs several threads of one process on several
 # processors, with waits on words of memory (calls 88 to 95), flushes of
 # a space that is changed while other processors have it loaded, a
 # thread's control (calls 96, 97 and 99) and the rest of the word calls
@@ -33,7 +33,12 @@
 # thread), thread_alert (one whose word moved on does nothing; it ends a
 # wait that takes alerts and no other; a thread in no such wait keeps
 # it), a waiter moved to another word in the order of its wait's
-# beginning, and a word of 64 bits. And
+# beginning, and a word of 64 bits; then step 27's part (1): crowds of
+# threads that each read a stream or a datagram socket of their own, wait
+# on a channel or wait for a child (what ends one wait readies that
+# thread and no other, and the scheduler's passes visit no more entries
+# for them), one thread that waits for 64 things, and an event, an alert,
+# a suspension, a stop and a close that meet a thread in its read. And
 # "sysinfo threads [PID]" says the program's three named threads, and
 # std.thread's setAffinity, setName and times do the same through std
 # (tests/threads/thread_control.mlx). The vector registers
@@ -240,7 +245,7 @@ for n in "${counts[@]}"; do
     ! grep -a '^FAIL ' "$work/serial.txt" > /dev/null || fail "-smp $n: threadtest says a case failed"
     (( $(grep -ac '^threadtest: 0 failures$' "$work/serial.txt") == 2 )) || fail "-smp $n: threadtest did not end with 0 failures, twice"
     # (`latency` runs by itself at up to 8 processors: four lines more.)
-    lines=$(( n <= 8 ? 85 : 81 ))
+    lines=$(( n <= 8 ? 104 : 100 ))
     (( $(grep -ac '^ok   ' "$work/serial.txt") == lines )) || fail "-smp $n: threadtest has $lines lines to say, and said $(grep -ac '^ok   ' "$work/serial.txt")"
     # (Step 18's three: a hand-over then an alert and an event before the
     # waiter runs, a hand-over with no waiter, an alert whose word moved
@@ -256,6 +261,17 @@ for n in "${counts[@]}"; do
     parked_none=$(figures 'entries of the passes a kernel entry, in thousandths, with none parked: ')
     parked_all=$(figures 'the same with every slot parked: ')
     [[ "$parked_none" =~ ^[0-9]+$ && "$parked_all" =~ ^[0-9]+$ ]] || fail "-smp $n: threadtest did not say its two figures of the passes' entries, once each ($parked_none; $parked_all)"
+    # (Step 27, part (1): as many readers of streams, datagram sockets
+    # and channels as the process may have, and threads in wait4: none
+    # is on a line the passes walk, and what ends one wait readies that
+    # thread alone.)
+    for what in streams sockets channels children; do
+        grep -aq "^ok   waits: $what: the passes visit no more entries a kernel entry than with none\$" "$work/serial.txt" || fail "-smp $n: threadtest did not say what the passes visit with a crowd waiting ($what)"
+    done
+    for what in streams sockets channels; do
+        grep -aq "^ok   waits: $what: each write readied the thread that waits for it and no other\$" "$work/serial.txt" || fail "-smp $n: threadtest did not say that a write readies its own waiter alone ($what)"
+    done
+    grep -aq '^ok   waits: an alert sent while its target enters a read ends that read$' "$work/serial.txt" || fail "-smp $n: threadtest did not say that an alert sent while its target enters a read ends it"
     latency="not measured (more than 8 processors)"
     queued=$latency
     if (( n <= 8 )); then
@@ -290,7 +306,7 @@ for n in "${counts[@]}"; do
     grep -aq '^threads: 3$' "$work/serial.txt" || fail "-smp $n: sysinfo threads PID does not count the program's three threads"
     grep -aqE '^process [0-9]+ thread [0-9]+ \(no name\): running on processor [0-9]+, ' "$work/serial.txt" || fail "-smp $n: sysinfo threads does not say its own thread running"
     grep -aq "^threads made until too_many: $(bound "$n")\$" "$work/serial.txt" || fail "-smp $n: a process's bound of threads is not $(bound "$n")"
-    ! grep -aE 'the kernel stopped|the loaded set of process|every process waits for another|the first process ended' "$work/serial.txt" > /dev/null || fail "-smp $n: the kernel said something went wrong"
+    ! grep -aE 'the kernel stopped|the loaded set of process|every process waits for another|the first process ended|a wait was over and nobody said so' "$work/serial.txt" > /dev/null || fail "-smp $n: the kernel said something went wrong"
     grep -aq '^spawnraw 13$' "$work/serial.txt" || fail "-smp $n: std.thread's spawnRaw test did not exit 13"
     grep -aq '^synclock 13$' "$work/serial.txt" || fail "-smp $n: std.sync's lock test did not exit 13"
     grep -aq "^crashfull: crashed: illegal instruction (the values' arena is full: 64 MiB of values" "$work/serial.txt" || fail "-smp $n: std.crash did not report the thread arena's size"
