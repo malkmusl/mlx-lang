@@ -6044,7 +6044,9 @@ steps find:
   count on from each other (`sema/error_numbers.mlx`); every other
   program keeps its numbers, which (Ic) asks for.
 - **A trailing block after a plain name**, `run { ... }`, beside the
-  plan's call and field.
+  plan's call and field, and after an element, `.*` and `.?`: the
+  statement before a `{` needs no line's end, so `steps[0] { ... }` would
+  be a value nobody uses and a block that runs once.
 - **std's first blocks**: `std.owned.List.each` and `eachMut`, and
   `std.sync`'s `Once.call`, `Lazy.get` and `Lazy.tryGet`, which took
   functions until now. The compiler's closure has none.

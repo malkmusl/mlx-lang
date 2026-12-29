@@ -1972,7 +1972,7 @@ comments; those stay valid, since the modifier is recognized only as
   STATEMENT_END first.
 
 *As built (step 20):* the trailing block is also read after a plain name
-(`run { ... }`); inside parentheses or brackets in a head it is read
+(`run { ... }`), an element, `.*` and `.?`; inside parentheses or brackets in a head it is read
 again; and the payload capture of a head (`if x |v| {`) stays what it
 was, MLX-E2001: the one mechanism is there for it, its typing is not.
 
