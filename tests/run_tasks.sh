@@ -166,6 +166,8 @@ traps() {
 # Scopes and tasks: results, errors, cancelling, the arena, the sugar.
 runs task_scope_sum_runtime
 runs task_sugar_runtime
+runs task_scope_helper_runtime
+runs task_result_owner_runtime
 runs task_error_cancels_runtime
 runs task_error_handled_runtime
 runs task_cancel_before_start_runtime
