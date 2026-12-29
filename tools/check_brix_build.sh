@@ -63,7 +63,7 @@ echo "ok   the kernel, wget, tar, brixfs and mlx4 for brixOS build"
 # What the brix group needs of the repository, as an archive (our tar),
 # and the same files built on the host for comparison.
 parts=(VERSION mlx-out/version.mlx compiler/selfhost compiler/cc/asm.mlx compiler/cc/base.mlx std/src std/bootstrap
-    projects/brix projects/shell projects/coreutils projects/wget projects/ping projects/tar projects/console projects/init projects/desktop/splash projects/desktop/shared projects/desktop/compositor projects/desktop/terminal projects/desktop/launcher projects/desktop/dock projects/desktop/topbar projects/desktop/ipc projects/desktop/login projects/desktop/greeter projects/desktop/lock projects/desktop/files projects/desktop/settings projects/filemanager-shared projects/desktop/apps tools/build-number/main.mlx)
+    projects/brix projects/shell projects/coreutils projects/wget projects/ping projects/tar projects/console projects/init projects/desktop/splash projects/desktop/shared projects/desktop/compositor projects/desktop/terminal projects/desktop/launcher projects/desktop/dock projects/desktop/topbar projects/desktop/ipc projects/desktop/audio projects/desktop/login projects/desktop/greeter projects/desktop/lock projects/desktop/files projects/desktop/settings projects/filemanager-shared projects/desktop/apps tools/build-number/main.mlx)
 # build.mlx and the modules it imports by path, and those these import
 # (WebKit's and the conformance suite's build files, the build number's
 # module): build.mlx compiles with all of them or not at all, also where

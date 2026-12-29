@@ -1,0 +1,1105 @@
+// A USB sound card's configuration read and its packets sized
+// (projects/brix/kernel/usbaudio.mlx, built for the host; usb.mlx fetches
+// the configuration descriptor and plays through what `describe` chose).
+// The configurations of devices as they are, written out:
+//
+// - QEMU's usb-audio's (two channels, 16 bits, 48000 Hz alone, a
+//   synchronous endpoint of 192 bytes, no sampling frequency control);
+// - the RODE NT-USB's (a microphone with a headphone output: seven rates
+//   from 8000 to 48000 Hz, a synchronous endpoint out with the sampling
+//   frequency control, an asynchronous one in, two feature units of which
+//   one is the output's, a HID interface behind);
+// - one built by hand that has 44100 Hz alone (an adaptive endpoint, no
+//   feature unit);
+// - one built by hand that only records;
+// - one cut off inside its endpoint descriptor, and one with a descriptor
+//   of no length before its endpoint's.
+//
+// What `describe` says of each: the interface, its setting, the endpoint
+// and its packet, the format chosen (16 bits stereo at 48000 Hz, else 16
+// bits stereo at the highest rate up to 48000, else the first setting
+// with plain samples), the feature unit on the way to the output, whether
+// the endpoint takes a rate. Not found: a device that only records, an
+// asynchronous endpoint (what else was read is still said), samples that
+// are no whole bytes of their size, an endpoint with more than one packet
+// in a microframe, another class version, a configuration the caller has
+// not all of, a standard descriptor shorter than it is. A descriptor of
+// no length, of one byte, or one that runs past the end ends the reading
+// (as it ends Linux's): a stream whose descriptors were whole before it is
+// found, one that was not whole yet is not. Each configuration is read
+// where it ends at a page that is not there: no byte beyond its end is
+// read, also of 6000 configurations with bytes changed at chance.
+//
+// And the packets: 48 frames in every millisecond at 48000 Hz; at 44100
+// Hz 44 and 45, 441 in ten packets and 44100 in a thousand, as the
+// plan's floor((i+1)*rate/1000) - floor(i*rate/1000) for eight rates; at
+// high speed's 125 microseconds 6, and 5 and 6; a packet every two
+// milliseconds; the sequence the same at counts near 2^64; the most
+// frames a packet of a rate has. A rate's three bytes for the endpoint,
+// the low one first. Exits 13.
+const std = @import("std")
+const usbaudio = @import("../projects/brix/kernel/usbaudio.mlx")
+
+const Stream = usbaudio.Stream
+
+// QEMU's usb-audio, full speed, as brixOS read it from the device (GET_DESCRIPTOR,
+// configuration) in `qemu-system-x86_64 -machine q35 -device qemu-xhci,id=xhci
+// -audiodev wav,id=snd,path=FILE -device usb-audio,audiodev=snd,bus=xhci.0`:
+// the bytes a line in usb.mlx's bring-up printed, behind its second request
+// for the configuration. QEMU emulator version 11.1.2.
+const QEMU = [_]u8{
+    0x09, 0x02, 0x71, 0x00, 0x02, 0x01, 0x04, 0xC0, 0x32, // configuration: 113 bytes, 2 interfaces
+    0x09, 0x04, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x05, // interface 0: audio, control
+    0x09, 0x24, 0x01, 0x00, 0x01, 0x2B, 0x00, 0x01, 0x01, //   header: 1.00, 43 bytes, its stream: interface 1
+    0x0C, 0x24, 0x02, 0x01, 0x01, 0x01, 0x00, 0x02, 0x03, 0x00, 0x00, 0x06, // input terminal 1: the USB stream, 2 channels
+    0x0D, 0x24, 0x06, 0x02, 0x01, 0x02, 0x01, 0x00, 0x02, 0x00, 0x02, 0x00, 0x07, // feature unit 2 from 1: mute; volume, volume
+    0x09, 0x24, 0x03, 0x03, 0x01, 0x03, 0x00, 0x02, 0x08, //   output terminal 3: a speaker, from 2
+    0x09, 0x04, 0x01, 0x00, 0x00, 0x01, 0x02, 0x00, 0x09, // interface 1 setting 0: audio, streaming, no endpoint
+    0x09, 0x04, 0x01, 0x01, 0x01, 0x01, 0x02, 0x00, 0x0A, // interface 1 setting 1: one endpoint
+    0x07, 0x24, 0x01, 0x01, 0x00, 0x01, 0x00, //   general: terminal 1, PCM
+    0x0B, 0x24, 0x02, 0x01, 0x02, 0x02, 0x10, 0x01, 0x80, 0xBB, 0x00, // format type I: 2 channels, 2 bytes, 16 bits, one rate: 48000
+    0x09, 0x05, 0x01, 0x0D, 0xC0, 0x00, 0x01, 0x00, 0x00, // endpoint 1 out: isochronous, synchronous, 192 bytes, every frame
+    0x07, 0x25, 0x01, 0x00, 0x00, 0x00, 0x00, //   its audio part: no control
+}
+// Where QEMU's endpoint descriptor ends.
+const QEMU_PLAYS: usize = 106
+
+// The RODE NT-USB (19f7:0003, full speed) as the user's machine reports
+// it: `lsusb -v -d 19f7:` gives these fields, the bytes are those of
+// /sys/bus/usb/devices/1-1/descriptors behind the device's 18 (Linux's
+// copy: nothing was asked of the device).
+const RODE = [_]u8{
+    0x09, 0x02, 0x09, 0x01, 0x04, 0x01, 0x00, 0x80, 0x32, // configuration: 265 bytes, 4 interfaces
+    0x09, 0x04, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00, // interface 0: audio, control
+    0x0A, 0x24, 0x01, 0x00, 0x01, 0x52, 0x00, 0x02, 0x01, 0x02, // header: 1.00, 82 bytes, its streams: interfaces 1 and 2
+    0x0C, 0x24, 0x02, 0x01, 0x01, 0x01, 0x00, 0x02, 0x03, 0x00, 0x00, 0x00, // input terminal 1: the USB stream, 2 channels
+    0x0C, 0x24, 0x02, 0x02, 0x01, 0x02, 0x00, 0x02, 0x03, 0x00, 0x00, 0x00, // input terminal 2: the microphone, 2 channels
+    0x09, 0x24, 0x03, 0x06, 0x01, 0x03, 0x00, 0x09, 0x00, //   output terminal 6: a speaker, from 9
+    0x09, 0x24, 0x03, 0x07, 0x01, 0x01, 0x00, 0x08, 0x00, //   output terminal 7: the USB stream, from 8
+    0x07, 0x24, 0x05, 0x08, 0x01, 0x0A, 0x00, //   selector 8: one pin, from 10
+    0x0D, 0x24, 0x06, 0x09, 0x01, 0x02, 0x01, 0x00, 0x02, 0x00, 0x02, 0x00, 0x00, // feature unit 9 from 1: mute; volume, volume
+    0x0A, 0x24, 0x06, 0x0A, 0x02, 0x01, 0x01, 0x02, 0x02, 0x00, // feature unit 10 from 2, a byte each: mute; volume, volume
+    0x09, 0x04, 0x01, 0x00, 0x00, 0x01, 0x02, 0x00, 0x00, // interface 1 setting 0: audio, streaming, no endpoint
+    0x09, 0x04, 0x01, 0x01, 0x01, 0x01, 0x02, 0x00, 0x00, // interface 1 setting 1: one endpoint
+    0x07, 0x24, 0x01, 0x01, 0x01, 0x01, 0x00, //   general: terminal 1, PCM
+    0x1D, 0x24, 0x02, 0x01, 0x02, 0x02, 0x10, 0x07, //   format type I: 2 channels, 2 bytes, 16 bits, seven rates:
+    0x40, 0x1F, 0x00, 0x11, 0x2B, 0x00, 0x80, 0x3E, 0x00, 0x22, 0x56, 0x00, // 8000 11025 16000 22050
+    0x00, 0x7D, 0x00, 0x44, 0xAC, 0x00, 0x80, 0xBB, 0x00, //   32000 44100 48000
+    0x09, 0x05, 0x01, 0x0D, 0xC8, 0x00, 0x01, 0x00, 0x00, // endpoint 1 out: isochronous, synchronous, 200 bytes, every frame
+    0x07, 0x25, 0x01, 0x01, 0x00, 0x00, 0x00, //   its audio part: the sampling frequency control
+    0x09, 0x04, 0x02, 0x00, 0x00, 0x01, 0x02, 0x00, 0x00, // interface 2 setting 0: audio, streaming, no endpoint
+    0x09, 0x04, 0x02, 0x01, 0x01, 0x01, 0x02, 0x00, 0x00, // interface 2 setting 1: one endpoint
+    0x07, 0x24, 0x01, 0x07, 0x01, 0x01, 0x00, //   general: terminal 7, PCM
+    0x1D, 0x24, 0x02, 0x01, 0x02, 0x02, 0x10, 0x07, //   format type I: 2 channels, 2 bytes, 16 bits, seven rates:
+    0x40, 0x1F, 0x00, 0x11, 0x2B, 0x00, 0x80, 0x3E, 0x00, 0x22, 0x56, 0x00, // 8000 11025 16000 22050
+    0x00, 0x7D, 0x00, 0x44, 0xAC, 0x00, 0x80, 0xBB, 0x00, //   32000 44100 48000
+    0x09, 0x05, 0x82, 0x05, 0xC8, 0x00, 0x01, 0x00, 0x00, // endpoint 2 in: isochronous, asynchronous, 200 bytes
+    0x07, 0x25, 0x01, 0x01, 0x00, 0x00, 0x00, //   its audio part: the sampling frequency control
+    0x09, 0x04, 0x03, 0x00, 0x01, 0x03, 0x00, 0x00, 0x00, // interface 3: HID, no boot protocol
+    0x09, 0x21, 0x00, 0x01, 0x00, 0x01, 0x22, 0x68, 0x00, //   its HID descriptor
+    0x07, 0x05, 0x87, 0x03, 0x10, 0x00, 0x02, //   endpoint 7 in: interrupt
+}
+// Places in the RODE's bytes: the feature units' sources, the output's
+// format descriptor with its count of rates and the rates themselves (the
+// sixth 44100, the seventh 48000), the output's endpoint (its attributes
+// the fourth byte) and where that descriptor ends, the output's interface
+// (both settings, up to the microphone's).
+const RODE_UNIT_9_SOURCE: usize = 81
+const RODE_UNIT_10_SOURCE: usize = 94
+const RODE_OUT: usize = 100
+const RODE_RATE_COUNT: usize = 132
+const RODE_44100: usize = 148
+const RODE_48000: usize = 151
+const RODE_ENDPOINT_ATTRIBUTES: usize = 157
+const RODE_PLAYS: usize = 163
+const RODE_IN: usize = 170
+
+// Built by hand from USB Audio 1.0's layouts (Linux 6.6's
+// include/uapi/linux/usb/audio.h), not read from a device: a sound card
+// that has 44100 Hz alone, its endpoint adaptive, no feature unit.
+const ONLY_44100 = [_]u8{
+    0x09, 0x02, 0x64, 0x00, 0x02, 0x01, 0x00, 0x80, 0x32, // configuration: 100 bytes, 2 interfaces
+    0x09, 0x04, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00, // interface 0: audio, control
+    0x09, 0x24, 0x01, 0x00, 0x01, 0x1E, 0x00, 0x01, 0x01, //   header: 1.00, 30 bytes, its stream: interface 1
+    0x0C, 0x24, 0x02, 0x01, 0x01, 0x01, 0x00, 0x02, 0x03, 0x00, 0x00, 0x00, // input terminal 1: the USB stream, 2 channels
+    0x09, 0x24, 0x03, 0x02, 0x01, 0x03, 0x00, 0x01, 0x00, //   output terminal 2: a speaker, from 1
+    0x09, 0x04, 0x01, 0x00, 0x00, 0x01, 0x02, 0x00, 0x00, // interface 1 setting 0: audio, streaming, no endpoint
+    0x09, 0x04, 0x01, 0x01, 0x01, 0x01, 0x02, 0x00, 0x00, // interface 1 setting 1: one endpoint
+    0x07, 0x24, 0x01, 0x01, 0x01, 0x01, 0x00, //   general: terminal 1, PCM
+    0x0B, 0x24, 0x02, 0x01, 0x02, 0x02, 0x10, 0x01, 0x44, 0xAC, 0x00, // format type I: 2 channels, 2 bytes, 16 bits, one rate: 44100
+    0x09, 0x05, 0x02, 0x09, 0xB4, 0x00, 0x01, 0x00, 0x00, // endpoint 2 out: isochronous, adaptive, 180 bytes, every frame
+    0x07, 0x25, 0x01, 0x01, 0x00, 0x00, 0x00, //   its audio part: the sampling frequency control
+}
+
+// Built by hand likewise: a microphone, nothing to play through.
+const CAPTURE_ONLY = [_]u8{
+    0x09, 0x02, 0x64, 0x00, 0x02, 0x01, 0x00, 0x80, 0x32, // configuration: 100 bytes, 2 interfaces
+    0x09, 0x04, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00, // interface 0: audio, control
+    0x09, 0x24, 0x01, 0x00, 0x01, 0x1E, 0x00, 0x01, 0x01, //   header: 1.00, 30 bytes, its stream: interface 1
+    0x0C, 0x24, 0x02, 0x01, 0x01, 0x02, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, // input terminal 1: a microphone, 1 channel
+    0x09, 0x24, 0x03, 0x02, 0x01, 0x01, 0x00, 0x01, 0x00, //   output terminal 2: the USB stream, from 1
+    0x09, 0x04, 0x01, 0x00, 0x00, 0x01, 0x02, 0x00, 0x00, // interface 1 setting 0: audio, streaming, no endpoint
+    0x09, 0x04, 0x01, 0x01, 0x01, 0x01, 0x02, 0x00, 0x00, // interface 1 setting 1: one endpoint
+    0x07, 0x24, 0x01, 0x02, 0x01, 0x01, 0x00, //   general: terminal 2, PCM
+    0x0B, 0x24, 0x02, 0x01, 0x01, 0x02, 0x10, 0x01, 0x80, 0xBB, 0x00, // format type I: 1 channel, 2 bytes, 16 bits, one rate: 48000
+    0x09, 0x05, 0x81, 0x05, 0x60, 0x00, 0x01, 0x00, 0x00, // endpoint 1 in: isochronous, asynchronous, 96 bytes
+    0x07, 0x25, 0x01, 0x00, 0x00, 0x00, 0x00, //   its audio part: no control
+}
+
+// The 44100 Hz card's configuration as a device would give it that ends
+// four bytes into its endpoint descriptor (and says so in its length, 88:
+// the walk has to stop, not the length's check).
+const CUT_OFF = [_]u8{
+    0x09, 0x02, 0x58, 0x00, 0x02, 0x01, 0x00, 0x80, 0x32, // configuration: 88 bytes
+    0x09, 0x04, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00,
+    0x09, 0x24, 0x01, 0x00, 0x01, 0x1E, 0x00, 0x01, 0x01,
+    0x0C, 0x24, 0x02, 0x01, 0x01, 0x01, 0x00, 0x02, 0x03, 0x00, 0x00, 0x00,
+    0x09, 0x24, 0x03, 0x02, 0x01, 0x03, 0x00, 0x01, 0x00,
+    0x09, 0x04, 0x01, 0x00, 0x00, 0x01, 0x02, 0x00, 0x00,
+    0x09, 0x04, 0x01, 0x01, 0x01, 0x01, 0x02, 0x00, 0x00,
+    0x07, 0x24, 0x01, 0x01, 0x01, 0x01, 0x00,
+    0x0B, 0x24, 0x02, 0x01, 0x02, 0x02, 0x10, 0x01, 0x44, 0xAC, 0x00,
+    0x09, 0x05, 0x02, 0x09, // the endpoint descriptor: nine bytes, four of them there
+}
+
+// The same card with a descriptor of no length before its endpoint's (102
+// bytes): the reading ends there, with no endpoint to play through.
+const ZERO_LENGTH = [_]u8{
+    0x09, 0x02, 0x66, 0x00, 0x02, 0x01, 0x00, 0x80, 0x32, // configuration: 102 bytes
+    0x09, 0x04, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00,
+    0x09, 0x24, 0x01, 0x00, 0x01, 0x1E, 0x00, 0x01, 0x01,
+    0x0C, 0x24, 0x02, 0x01, 0x01, 0x01, 0x00, 0x02, 0x03, 0x00, 0x00, 0x00,
+    0x09, 0x24, 0x03, 0x02, 0x01, 0x03, 0x00, 0x01, 0x00,
+    0x09, 0x04, 0x01, 0x00, 0x00, 0x01, 0x02, 0x00, 0x00,
+    0x09, 0x04, 0x01, 0x01, 0x01, 0x01, 0x02, 0x00, 0x00,
+    0x07, 0x24, 0x01, 0x01, 0x01, 0x01, 0x00,
+    0x0B, 0x24, 0x02, 0x01, 0x02, 0x02, 0x10, 0x01, 0x44, 0xAC, 0x00,
+    0x00, 0x24, // a descriptor that says it has no byte
+    0x09, 0x05, 0x02, 0x09, 0xB4, 0x00, 0x01, 0x00, 0x00,
+    0x07, 0x25, 0x01, 0x01, 0x00, 0x00, 0x00,
+}
+// Where that descriptor is, and where the 44100 Hz card's endpoint
+// descriptor ends.
+const ZERO_LENGTH_AT: usize = 84
+const ONLY_44100_PLAYS: usize = 93
+
+// -- A page that ends where the next one is not there
+
+const PAGE: usize = 4096
+// The address behind the page's last byte.
+var edge: usize = 0
+
+fn at(address: usize) -> [*]u8 { return unsafe { @ptrFromInt([*]u8, address) } }
+
+// A page to read and write between two that are neither (mmap without
+// rights, then mprotect); false when there is none.
+fn guard() -> bool {
+    const mapped = unsafe { std.linux.mmap(0, 3 * PAGE, 0, 34, -1, 0) }
+    if mapped < 0 { return false }
+    const start = @bitCast(usize, mapped) + PAGE
+    if unsafe { std.linux.syscall3(10, start, PAGE, 3) } != 0 { return false }
+    edge = start + PAGE
+    return true
+}
+
+// Whether the byte at an address can be read, as the system says it of a
+// path given there (access; -14, EFAULT, when not).
+fn readable(address: usize) -> bool {
+    return unsafe { std.linux.syscall3(21, address, 0, 0) } != -14
+}
+
+// A configuration read where its last byte is the page's last.
+fn described(bytes: []const u8) -> Stream {
+    const to = at(edge - bytes.length)
+    var index: usize = 0
+    while index < bytes.length {
+        to[index] = bytes[index]
+        index += 1
+    }
+    return usbaudio.describe(to, bytes.length)
+}
+
+// -- What a Stream says
+
+fn plays(s: Stream, interface: usize, alternate: usize, endpoint: usize, sync: usize, rate: u32, channels: u32, bits: u32) -> bool {
+    return s.found && said(s, interface, alternate, endpoint, sync, rate, channels, bits)
+}
+
+fn said(s: Stream, interface: usize, alternate: usize, endpoint: usize, sync: usize, rate: u32, channels: u32, bits: u32) -> bool {
+    if @intCast(usize, s.interface) != interface || @intCast(usize, s.alternate) != alternate { return false }
+    if @intCast(usize, s.endpoint) != endpoint || @intCast(usize, s.sync) != sync { return false }
+    return s.format.rate == rate && s.format.channels == channels && s.format.bits == bits
+}
+
+fn packets(s: Stream, maxPacket: usize, interval: usize, setsRate: bool) -> bool {
+    return @intCast(usize, s.maxPacket) == maxPacket && @intCast(usize, s.interval) == interval && s.setsRate == setsRate
+}
+
+fn unit(s: Stream, control: usize, feature: usize, channels: usize) -> bool {
+    return @intCast(usize, s.control) == control && @intCast(usize, s.feature) == feature && @intCast(usize, s.featureChannels) == channels
+}
+
+// Nothing found and nothing said.
+fn nothing(s: Stream) -> bool {
+    if s.found || s.setsRate { return false }
+    return said(s, 0, 0, 0, 0, 0, 0, 0) && packets(s, 0, 0, false) && unit(s, 0, 0, 0)
+}
+
+// What must hold of whatever is found.
+fn sound(s: Stream) -> bool {
+    if !s.found { return true }
+    if s.endpoint & 0x80 != 0 || s.sync == 1 || s.maxPacket == 0 || s.maxPacket > 0x7FF { return false }
+    if s.format.channels != 1 && s.format.channels != 2 { return false }
+    if s.format.bits != 16 && s.format.bits != 24 { return false }
+    return s.format.rate != 0 && s.format.rate <= 0xFFFFFF
+}
+
+// -- A fixture's bytes with some of them changed
+
+var copy: [512]u8 = undefined
+var copyLength: usize = 0
+
+fn copied(from: []const u8) -> void {
+    var index: usize = 0
+    while index < from.length {
+        copy[index] = from[index]
+        index += 1
+    }
+    copyLength = from.length
+}
+
+fn changed() -> Stream { return described(copy[0..copyLength]) }
+
+// The bytes from `from` on moved down to `to`, the configuration's length
+// with them.
+fn without(to: usize, from: usize) -> void {
+    var index = from
+    while index < copyLength {
+        copy[to + index - from] = copy[index]
+        index += 1
+    }
+    copyLength -= from - to
+    setTotal(copyLength)
+}
+
+fn setTotal(total: usize) -> void {
+    copy[2] = @intCast(u8, total & 0xFF)
+    copy[3] = @intCast(u8, (total >> 8) & 0xFF)
+}
+
+// A whole configuration cut off in every place: never found while it says
+// its whole length (the caller has not all of it); where it says the
+// length it has, found from the end of its endpoint descriptor on (what
+// is cut off behind that is passed over). 0, or the length that went
+// wrong.
+fn cutEverywhere(whole: []const u8, playsFrom: usize) -> usize {
+    var length: usize = 0
+    while length < whole.length {
+        if described(whole[0..length]).found { return length + 1 }
+        if length >= 4 {
+            copied(whole[0..length])
+            setTotal(length)
+            const s = changed()
+            if s.found != (length >= playsFrom) || !sound(s) { return length + 1 }
+            if !s.found && !nothing(s) { return length + 1 }
+        }
+        length += 1
+    }
+    return 0
+}
+
+// Whether `s` is what `whole` plays through as far as the stream itself
+// goes (its endpoint's audio part may lie behind where the reading ended).
+fn sameStream(s: Stream, whole: Stream) -> bool {
+    if !s.found || s.interface != whole.interface || s.alternate != whole.alternate || s.endpoint != whole.endpoint { return false }
+    if s.sync != whole.sync || s.maxPacket != whole.maxPacket || s.interval != whole.interval { return false }
+    if s.format.rate != whole.format.rate || s.format.channels != whole.format.channels || s.format.bits != whole.format.bits { return false }
+    return s.control == whole.control && s.feature == whole.feature && s.featureChannels == whole.featureChannels
+}
+
+// A whole configuration with each descriptor's length in turn made 0, 1,
+// 0xFF, and one more than it is at the end: the reading ends at that
+// descriptor, and the stream is found when its endpoint descriptor ended
+// before it (`playsFrom`), the same stream as without the damage. 0, or
+// the place.
+fn lengthsBroken(whole: []const u8, playsFrom: usize) -> usize {
+    const intact = described(whole)
+    var place: usize = 0
+    while place < whole.length {
+        const size = @intCast(usize, whole[place])
+        var turn: usize = 0
+        while turn < 4 {
+            copied(whole)
+            copy[place] = if turn == 0 { 0 } else if turn == 1 { 1 } else if turn == 2 { 0xFF } else { @intCast(u8, size + 1) }
+            if turn < 3 || place + size == whole.length {
+                const s = changed()
+                if place >= playsFrom {
+                    if !sameStream(s, intact) || !sound(s) { return place + 1 }
+                } else if !nothing(s) {
+                    return place + 1
+                }
+            }
+            turn += 1
+        }
+        place += size
+    }
+    return 0
+}
+
+// -- Configurations made up: a control interface and settings of interface 1
+
+var made: [512]u8 = undefined
+var madeLength: usize = 0
+
+fn put(value: usize) -> void {
+    made[madeLength] = @intCast(u8, value & 0xFF)
+    madeLength += 1
+}
+
+fn puts(bytes: []const u8) -> void {
+    var index: usize = 0
+    while index < bytes.length {
+        put(@intCast(usize, bytes[index]))
+        index += 1
+    }
+}
+
+const HEAD = [_]u8{ 0x09, 0x02, 0x00, 0x00, 0x02, 0x01, 0x00, 0x80, 0x32 } // configuration (its length written at the end)
+const CONTROL = [_]u8{ 0x09, 0x04, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00 } // interface 0: audio, control
+// The plain control interface: the stream's terminal 1, feature unit 2, a speaker.
+const UNITS = [_]u8{
+    0x09, 0x24, 0x01, 0x00, 0x01, 0x2B, 0x00, 0x01, 0x01, //   header: its stream: interface 1
+    0x0C, 0x24, 0x02, 0x01, 0x01, 0x01, 0x00, 0x02, 0x03, 0x00, 0x00, 0x00, // input terminal 1: the USB stream
+    0x0D, 0x24, 0x06, 0x02, 0x01, 0x02, 0x01, 0x00, 0x02, 0x00, 0x02, 0x00, 0x00, // feature unit 2 from 1
+    0x09, 0x24, 0x03, 0x03, 0x01, 0x03, 0x00, 0x02, 0x00, //   output terminal 3: a speaker, from 2
+}
+const IDLE = [_]u8{ 0x09, 0x04, 0x01, 0x00, 0x00, 0x01, 0x02, 0x00, 0x00 } // interface 1 setting 0
+
+const PCM: usize = 1
+const SYNCHRONOUS: usize = 0x0D
+const ADAPTIVE: usize = 0x09
+const ASYNCHRONOUS: usize = 0x05
+
+fn begin(units: []const u8) -> void {
+    madeLength = 0
+    puts(HEAD[0..])
+    puts(CONTROL[0..])
+    puts(units)
+    puts(IDLE[0..])
+}
+
+fn interface(alternate: usize, protocol: usize) -> void {
+    puts("\x09\x04\x01")
+    put(alternate)
+    puts("\x01\x01\x02")
+    put(protocol)
+    put(0)
+}
+
+fn general(tag: usize) -> void {
+    puts("\x07\x24\x01\x01\x01")
+    put(tag)
+    put(tag >> 8)
+}
+
+fn rate(value: u32) -> void {
+    const wide = @intCast(usize, value)
+    put(wide)
+    put(wide >> 8)
+    put(wide >> 16)
+}
+
+// A format type I descriptor with a list of rates, saying `count` of them.
+fn format(channels: usize, subframe: usize, bits: usize, rates: []const u32, count: usize) -> void {
+    put(8 + 3 * rates.length)
+    puts("\x24\x02\x01")
+    put(channels)
+    put(subframe)
+    put(bits)
+    put(count)
+    var index: usize = 0
+    while index < rates.length {
+        rate(rates[index])
+        index += 1
+    }
+}
+
+// One with a lowest and a highest rate.
+fn range(channels: usize, subframe: usize, bits: usize, lowest: u32, highest: u32) -> void {
+    puts("\x0E\x24\x02\x01")
+    put(channels)
+    put(subframe)
+    put(bits)
+    put(0)
+    rate(lowest)
+    rate(highest)
+}
+
+fn endpoint(address: usize, attributes: usize, packet: usize) -> void {
+    puts("\x09\x05")
+    put(address)
+    put(attributes)
+    put(packet)
+    put(packet >> 8)
+    puts("\x01\x00\x00")
+}
+
+fn controls(attributes: usize) -> void {
+    puts("\x07\x25\x01")
+    put(attributes)
+    puts("\x00\x00\x00")
+}
+
+// A whole setting as most are: PCM, a list of rates, endpoint 1 out of
+// 200 bytes with the sampling frequency control.
+fn setting(alternate: usize, channels: usize, subframe: usize, bits: usize, rates: []const u32, attributes: usize) -> void {
+    interface(alternate, 0)
+    general(PCM)
+    format(channels, subframe, bits, rates, rates.length)
+    endpoint(0x01, attributes, 200)
+    controls(1)
+}
+
+fn end() -> Stream {
+    made[2] = @intCast(u8, madeLength & 0xFF)
+    made[3] = @intCast(u8, (madeLength >> 8) & 0xFF)
+    return described(made[0..madeLength])
+}
+
+// A configuration with its control interface last, behind a plain
+// setting: `units` are the configuration's last bytes.
+fn behind(units: []const u8) -> Stream {
+    madeLength = 0
+    puts(HEAD[0..])
+    puts(IDLE[0..])
+    setting(1, 2, 2, 16, R48[0..], SYNCHRONOUS)
+    puts(CONTROL[0..])
+    puts(units)
+    return end()
+}
+
+const R48 = [_]u32{ 48000 }
+const R44_48 = [_]u32{ 44100, 48000 }
+const R32_44 = [_]u32{ 32000, 44100 }
+const R22 = [_]u32{ 22050 }
+const R44_96 = [_]u32{ 44100, 96000 }
+const R96_88 = [_]u32{ 96000, 88200 }
+const R96_44 = [_]u32{ 96000, 44100 }
+const R0_44_0 = [_]u32{ 0, 44100, 0 }
+const R96_0 = [_]u32{ 96000, 0 }
+const R0 = [_]u32{ 0, 0 }
+
+// Units behind one another and beside: the stream's terminal 1 into
+// mixer 4 (with terminal 5, a microphone), mixer 4 into selector 7,
+// selector 7 into feature unit 6 (a byte a channel, two channels), that
+// into the speaker; feature unit 8 is the microphone's.
+const MIXED = [_]u8{
+    0x09, 0x24, 0x01, 0x00, 0x01, 0x51, 0x00, 0x01, 0x01, //   header: its stream: interface 1
+    0x0C, 0x24, 0x02, 0x05, 0x01, 0x02, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, // input terminal 5: a microphone
+    0x09, 0x24, 0x06, 0x08, 0x05, 0x01, 0x03, 0x00, 0x00, //   feature unit 8 from 5
+    0x0C, 0x24, 0x02, 0x01, 0x01, 0x01, 0x00, 0x02, 0x03, 0x00, 0x00, 0x00, // input terminal 1: the USB stream
+    0x0D, 0x24, 0x04, 0x04, 0x02, 0x08, 0x01, 0x02, 0x03, 0x00, 0x00, 0x00, 0x00, // mixer 4 from 8 and 1
+    0x07, 0x24, 0x05, 0x07, 0x01, 0x04, 0x00, //   selector 7 from 4
+    0x0A, 0x24, 0x06, 0x06, 0x07, 0x01, 0x01, 0x02, 0x02, 0x00, // feature unit 6 from 7
+    0x09, 0x24, 0x03, 0x03, 0x01, 0x03, 0x00, 0x06, 0x00, //   output terminal 3: a speaker, from 6
+}
+// Units in a ring: selector 8 from 1 and 9, selector 9 from 8; no end.
+const RING = [_]u8{
+    0x09, 0x24, 0x01, 0x00, 0x01, 0x24, 0x00, 0x01, 0x01, //   header: its stream: interface 1
+    0x0C, 0x24, 0x02, 0x01, 0x01, 0x01, 0x00, 0x02, 0x03, 0x00, 0x00, 0x00, // input terminal 1: the USB stream
+    0x08, 0x24, 0x05, 0x08, 0x02, 0x01, 0x09, 0x00, //   selector 8 from 1 and 9
+    0x07, 0x24, 0x05, 0x09, 0x01, 0x08, 0x00, //   selector 9 from 8
+}
+// A feature unit whose controls have no size, and one with no control.
+const SIZELESS = [_]u8{
+    0x09, 0x24, 0x01, 0x00, 0x01, 0x27, 0x00, 0x01, 0x01,
+    0x0C, 0x24, 0x02, 0x01, 0x01, 0x01, 0x00, 0x02, 0x03, 0x00, 0x00, 0x00,
+    0x09, 0x24, 0x06, 0x02, 0x01, 0x00, 0x01, 0x02, 0x00, //   feature unit 2 from 1: a control size of 0
+    0x09, 0x24, 0x03, 0x03, 0x01, 0x03, 0x00, 0x02, 0x00,
+}
+const BARE = [_]u8{
+    0x09, 0x24, 0x01, 0x00, 0x01, 0x25, 0x00, 0x01, 0x01,
+    0x0C, 0x24, 0x02, 0x01, 0x01, 0x01, 0x00, 0x02, 0x03, 0x00, 0x00, 0x00,
+    0x07, 0x24, 0x06, 0x02, 0x01, 0x02, 0x00, //   feature unit 2 from 1: seven bytes, no control
+    0x09, 0x24, 0x03, 0x03, 0x01, 0x03, 0x00, 0x02, 0x00,
+}
+// A control interface whose header names interface 2 alone.
+const ANOTHERS = [_]u8{
+    0x09, 0x24, 0x01, 0x00, 0x01, 0x2B, 0x00, 0x01, 0x02, //   header: its stream: interface 2
+    0x0C, 0x24, 0x02, 0x01, 0x01, 0x01, 0x00, 0x02, 0x03, 0x00, 0x00, 0x00,
+    0x0D, 0x24, 0x06, 0x02, 0x01, 0x02, 0x01, 0x00, 0x02, 0x00, 0x02, 0x00, 0x00,
+    0x09, 0x24, 0x03, 0x03, 0x01, 0x03, 0x00, 0x02, 0x00,
+}
+
+// Control interfaces whose last descriptor is too short for what would be
+// read of it, or says more than it has: a header of three bytes; one that
+// says it names 255 interfaces; a feature unit and a selector of four
+// bytes behind a header.
+const SHORT_HEADER = [_]u8{ 0x03, 0x24, 0x01 }
+const GREEDY_HEADER = [_]u8{ 0x09, 0x24, 0x01, 0x00, 0x01, 0x09, 0x00, 0xFF, 0x07 }
+const SHORT_FEATURE = [_]u8{
+    0x09, 0x24, 0x01, 0x00, 0x01, 0x0D, 0x00, 0x01, 0x01, //   header: its stream: interface 1
+    0x04, 0x24, 0x06, 0x02, //   feature unit 2, and no more of it
+}
+const SHORT_SELECTOR = [_]u8{
+    0x09, 0x24, 0x01, 0x00, 0x01, 0x0D, 0x00, 0x01, 0x01, //   header: its stream: interface 1
+    0x04, 0x24, 0x05, 0x08, //   selector 8, and no more of it
+}
+const GREEDY_SELECTOR = [_]u8{
+    0x09, 0x24, 0x01, 0x00, 0x01, 0x10, 0x00, 0x01, 0x01, //   header: its stream: interface 1
+    0x07, 0x24, 0x05, 0x08, 0xFF, 0x05, 0x00, //   selector 8: it says 255 pins
+}
+
+// -- Packets
+
+// The plan's count for a packet every millisecond.
+fn everyMillisecond(hertz: u64, index: u64) -> u64 { return (index + 1) * hertz / 1000 - index * hertz / 1000 }
+
+fn frames(hertz: u32, microframes: u32, index: u64) -> u64 { return @intCast(u64, usbaudio.packetFrames(hertz, microframes, index)) }
+
+fn sum(hertz: u32, microframes: u32, from: u64, count: u64) -> u64 {
+    var total: u64 = 0
+    var index: u64 = 0
+    while index < count {
+        total += frames(hertz, microframes, from + index)
+        index += 1
+    }
+    return total
+}
+
+const RATES = [_]u32{ 8000, 11025, 16000, 22050, 32000, 44100, 48000, 96000 }
+
+// xorshift64: the same rounds on every machine.
+var state: u64 = 902
+fn next() -> u64 {
+    state ^= state << 13
+    state ^= state >> 7
+    state ^= state << 17
+    return state
+}
+fn random(below: usize) -> usize { return @intCast(usize, (next() >> 11) % @intCast(u64, below)) }
+
+// A fixture with one to three bytes changed at chance, read `rounds`
+// times: whatever is found holds, and nothing behind the end is read (the
+// page behind is not there). 0, or the round that went wrong.
+fn changedAtChance(whole: []const u8, rounds: usize) -> usize {
+    var round: usize = 0
+    while round < rounds {
+        copied(whole)
+        var changes = 1 + random(3)
+        while changes > 0 {
+            copy[random(copyLength)] = @intCast(u8, random(256) & 0xFF)
+            changes -= 1
+        }
+        const s = changed()
+        if !sound(s) { return round + 1 }
+        round += 1
+    }
+    return 0
+}
+
+pub fn main() -> u8 {
+    if !guard() { return 1 }
+    if !readable(edge - 1) || readable(edge) { return 2 }
+    if QEMU.length != 113 || RODE.length != 265 || ONLY_44100.length != 100 || CAPTURE_ONLY.length != 100 { return 3 }
+
+    // QEMU's card.
+    var s = described(QEMU[0..])
+    if !plays(s, 1, 1, 0x01, 3, 48000, 2, 16) { return 4 }
+    if !packets(s, 192, 1, false) { return 5 }
+    if !unit(s, 0, 2, 2) { return 6 }
+
+    // The RODE: found as its endpoint's synchronisation decides.
+    s = described(RODE[0..])
+    if s.found != (s.sync != 1) { return 7 }
+    if !plays(s, 1, 1, 0x01, 3, 48000, 2, 16) { return 8 }
+    if !packets(s, 200, 1, true) { return 9 }
+    // (Unit 9 is the output's; unit 10, the microphone's, is not.)
+    if !unit(s, 0, 9, 2) { return 10 }
+    // Its list of rates is read: without 48000 the next below, a rate of
+    // 0 passed over, a list of one.
+    copied(RODE[0..])
+    copy[RODE_48000] = 0x00
+    copy[RODE_48000 + 1] = 0x77
+    copy[RODE_48000 + 2] = 0x01
+    if !plays(changed(), 1, 1, 0x01, 3, 44100, 2, 16) { return 11 }
+    copy[RODE_44100] = 0
+    copy[RODE_44100 + 1] = 0
+    copy[RODE_44100 + 2] = 0
+    if !plays(changed(), 1, 1, 0x01, 3, 32000, 2, 16) { return 12 }
+    copy[RODE_RATE_COUNT] = 1
+    if !plays(changed(), 1, 1, 0x01, 3, 8000, 2, 16) { return 14 }
+    // Its endpoint asynchronous: not found, and still said what it is.
+    copied(RODE[0..])
+    copy[RODE_ENDPOINT_ATTRIBUTES] = 0x05
+    s = changed()
+    if s.found || !said(s, 1, 1, 0x01, 1, 48000, 2, 16) || !packets(s, 200, 1, true) { return 15 }
+    // Adaptive, and with no synchronisation said (Linux plays that one
+    // as a synchronous one).
+    copy[RODE_ENDPOINT_ATTRIBUTES] = 0x09
+    if !plays(changed(), 1, 1, 0x01, 2, 48000, 2, 16) { return 16 }
+    copy[RODE_ENDPOINT_ATTRIBUTES] = 0x01
+    if !plays(changed(), 1, 1, 0x01, 0, 48000, 2, 16) { return 17 }
+    // The feature units' sources exchanged: unit 10 is the output's, its
+    // controls a byte each.
+    copied(RODE[0..])
+    copy[RODE_UNIT_9_SOURCE] = 2
+    copy[RODE_UNIT_10_SOURCE] = 1
+    s = changed()
+    if !s.found || !unit(s, 0, 10, 2) { return 18 }
+
+    // 44100 Hz alone (Review Focus 4).
+    s = described(ONLY_44100[0..])
+    if !plays(s, 1, 1, 0x02, 2, 44100, 2, 16) { return 19 }
+    if !packets(s, 180, 1, true) || !unit(s, 0, 0, 0) { return 20 }
+
+    // Nothing to play through: a microphone, and the RODE without its
+    // output's interface.
+    if !nothing(described(CAPTURE_ONLY[0..])) { return 21 }
+    copied(RODE[0..])
+    without(RODE_OUT, RODE_IN)
+    if copyLength != 195 || !nothing(changed()) { return 22 }
+
+    // Broken ones.
+    if !nothing(described(CUT_OFF[0..])) { return 23 }
+    if ZERO_LENGTH[ZERO_LENGTH_AT] != 0 || !nothing(described(ZERO_LENGTH[0..])) { return 24 }
+    // (The same bytes without the descriptor of no length are found.)
+    copied(ZERO_LENGTH[0..])
+    without(ZERO_LENGTH_AT, ZERO_LENGTH_AT + 2)
+    if copyLength != 100 || !plays(changed(), 1, 1, 0x02, 2, 44100, 2, 16) { return 25 }
+    // A descriptor of no length behind a stream that is whole ends the
+    // reading and takes nothing from the stream (Linux passes over the
+    // configuration's rest: drivers/usb/core/config.c:659-665): behind
+    // the endpoint's audio part, and between the endpoint and that part
+    // (the endpoint then has no control that is known of).
+    copied(ONLY_44100[0..])
+    copy[100] = 0x00
+    copy[101] = 0x24
+    copyLength = 102
+    setTotal(102)
+    s = changed()
+    if !plays(s, 1, 1, 0x02, 2, 44100, 2, 16) || !packets(s, 180, 1, true) { return 115 }
+    copied(ZERO_LENGTH[0..])
+    without(ZERO_LENGTH_AT, ZERO_LENGTH_AT + 2)
+    copy[ONLY_44100_PLAYS] = 0x00
+    s = changed()
+    if !plays(s, 1, 1, 0x02, 2, 44100, 2, 16) || !packets(s, 180, 1, false) { return 116 }
+    if cutEverywhere(QEMU[0..], QEMU_PLAYS) != 0 { return 26 }
+    if cutEverywhere(RODE[0..], RODE_PLAYS) != 0 { return 27 }
+    if cutEverywhere(ONLY_44100[0..], ONLY_44100_PLAYS) != 0 { return 28 }
+    if lengthsBroken(QEMU[0..], QEMU_PLAYS) != 0 { return 29 }
+    if lengthsBroken(RODE[0..], RODE_PLAYS) != 0 { return 30 }
+    if lengthsBroken(ONLY_44100[0..], ONLY_44100_PLAYS) != 0 { return 31 }
+    // Bytes behind the configuration's own length are not its: QEMU's
+    // with what would be a descriptor of no length behind it.
+    copied(QEMU[0..])
+    copy[113] = 0x00
+    copy[114] = 0x24
+    copyLength = 115
+    if !plays(changed(), 1, 1, 0x01, 3, 48000, 2, 16) { return 32 }
+    // What does not begin as a configuration: too short a length, another
+    // kind, a first descriptor of fewer than nine bytes.
+    copied(QEMU[0..])
+    setTotal(8)
+    if !nothing(changed()) { return 33 }
+    copied(QEMU[0..])
+    copy[1] = 0x04
+    if !nothing(changed()) { return 34 }
+    // (Seven, and what would be a descriptor of two bytes behind them:
+    // the walk would be in step again at the ninth.)
+    copied(QEMU[0..])
+    copy[0] = 0x07
+    copy[7] = 0x02
+    if !nothing(changed()) { return 35 }
+    // A standard descriptor shorter than it is, behind a good stream.
+    begin(UNITS[0..])
+    setting(1, 2, 2, 16, R48[0..], SYNCHRONOUS)
+    if !plays(end(), 1, 1, 0x01, 3, 48000, 2, 16) { return 36 }
+    puts("\x08\x04\x02\x00\x00\x03\x00\x00")
+    if !nothing(end()) { return 37 }
+    begin(UNITS[0..])
+    setting(1, 2, 2, 16, R48[0..], SYNCHRONOUS)
+    puts("\x06\x05\x83\x03\x08\x00")
+    if !nothing(end()) { return 38 }
+
+    // Which setting and which rate.
+    begin(UNITS[0..])
+    setting(1, 2, 3, 24, R48[0..], SYNCHRONOUS)
+    setting(2, 2, 2, 16, R44_48[0..], SYNCHRONOUS)
+    if !plays(end(), 1, 2, 0x01, 3, 48000, 2, 16) { return 40 }
+    begin(UNITS[0..])
+    setting(1, 2, 2, 16, R32_44[0..], ADAPTIVE)
+    setting(2, 2, 2, 16, R22[0..], ADAPTIVE)
+    if !plays(end(), 1, 1, 0x01, 2, 44100, 2, 16) { return 41 }
+    begin(UNITS[0..])
+    setting(1, 2, 2, 16, R22[0..], ADAPTIVE)
+    setting(2, 2, 2, 16, R32_44[0..], ADAPTIVE)
+    if !plays(end(), 1, 2, 0x01, 2, 44100, 2, 16) { return 42 }
+    // No 16 bits stereo: the first setting with plain samples.
+    begin(UNITS[0..])
+    setting(1, 1, 2, 16, R48[0..], SYNCHRONOUS)
+    setting(2, 2, 3, 24, R48[0..], SYNCHRONOUS)
+    if !plays(end(), 1, 1, 0x01, 3, 48000, 1, 16) { return 43 }
+    begin(UNITS[0..])
+    setting(1, 2, 3, 24, R44_96[0..], SYNCHRONOUS)
+    if !plays(end(), 1, 1, 0x01, 3, 44100, 2, 24) { return 44 }
+    // 16 bits stereo above 48000 Hz alone: the lowest of its rates.
+    begin(UNITS[0..])
+    setting(1, 2, 2, 16, R96_88[0..], SYNCHRONOUS)
+    if !plays(end(), 1, 1, 0x01, 3, 88200, 2, 16) { return 45 }
+    // Rates from a lowest to a highest.
+    begin(UNITS[0..])
+    interface(1, 0)
+    general(PCM)
+    range(2, 2, 16, 8000, 96000)
+    endpoint(0x01, ADAPTIVE, 200)
+    if !plays(end(), 1, 1, 0x01, 2, 48000, 2, 16) { return 46 }
+    begin(UNITS[0..])
+    interface(1, 0)
+    general(PCM)
+    range(2, 2, 16, 8000, 44100)
+    endpoint(0x01, ADAPTIVE, 200)
+    if !plays(end(), 1, 1, 0x01, 2, 44100, 2, 16) { return 47 }
+    begin(UNITS[0..])
+    interface(1, 0)
+    general(PCM)
+    range(2, 2, 16, 88200, 96000)
+    endpoint(0x01, ADAPTIVE, 200)
+    if !plays(end(), 1, 1, 0x01, 2, 88200, 2, 16) { return 48 }
+    begin(UNITS[0..])
+    interface(1, 0)
+    general(PCM)
+    range(2, 2, 16, 48000, 8000)
+    endpoint(0x01, ADAPTIVE, 200)
+    if !nothing(end()) { return 49 }
+    // A setting that can be played before a better one that cannot.
+    begin(UNITS[0..])
+    setting(1, 2, 2, 16, R48[0..], ASYNCHRONOUS)
+    setting(2, 2, 2, 16, R22[0..], ADAPTIVE)
+    if !plays(end(), 1, 2, 0x01, 2, 22050, 2, 16) { return 50 }
+    // Rates of 0 are none; a list of them alone is no format.
+    begin(UNITS[0..])
+    setting(1, 2, 2, 16, R0_44_0[0..], SYNCHRONOUS)
+    if !plays(end(), 1, 1, 0x01, 3, 44100, 2, 16) { return 51 }
+    begin(UNITS[0..])
+    setting(1, 2, 2, 16, R0[0..], SYNCHRONOUS)
+    if !nothing(end()) { return 52 }
+    begin(UNITS[0..])
+    setting(1, 2, 2, 16, R96_0[0..], SYNCHRONOUS)
+    if !plays(end(), 1, 1, 0x01, 3, 96000, 2, 16) { return 75 }
+    // A rate up to 48000 Hz before one above, wherever it stands.
+    begin(UNITS[0..])
+    setting(1, 2, 2, 16, R96_44[0..], SYNCHRONOUS)
+    if !plays(end(), 1, 1, 0x01, 3, 44100, 2, 16) { return 76 }
+
+    // Settings that are not played: 24 bits in four bytes, 8 bits, three
+    // channels, samples that are not PCM, a format descriptor shorter
+    // than its list, no general descriptor, no format.
+    begin(UNITS[0..])
+    setting(1, 2, 4, 24, R48[0..], SYNCHRONOUS)
+    if !nothing(end()) { return 53 }
+    begin(UNITS[0..])
+    setting(1, 2, 1, 8, R48[0..], SYNCHRONOUS)
+    if !nothing(end()) { return 54 }
+    begin(UNITS[0..])
+    setting(1, 3, 2, 16, R48[0..], SYNCHRONOUS)
+    if !nothing(end()) { return 55 }
+    begin(UNITS[0..])
+    interface(1, 0)
+    general(3)
+    format(2, 2, 16, R48[0..], 1)
+    endpoint(0x01, SYNCHRONOUS, 200)
+    if !nothing(end()) { return 56 }
+    // (A format descriptor of another type: its bytes mean other things.)
+    begin(UNITS[0..])
+    interface(1, 0)
+    general(PCM)
+    format(2, 2, 16, R48[0..], 1)
+    made[madeLength - 8] = 0x02
+    endpoint(0x01, SYNCHRONOUS, 200)
+    if !nothing(end()) { return 77 }
+    begin(UNITS[0..])
+    interface(1, 0)
+    general(PCM)
+    format(2, 2, 16, R44_48[0..], 5)
+    endpoint(0x01, SYNCHRONOUS, 200)
+    setting(2, 2, 2, 16, R22[0..], SYNCHRONOUS)
+    if !plays(end(), 1, 2, 0x01, 3, 22050, 2, 16) { return 57 }
+    begin(UNITS[0..])
+    interface(1, 0)
+    format(2, 2, 16, R48[0..], 1)
+    endpoint(0x01, SYNCHRONOUS, 200)
+    if !nothing(end()) { return 58 }
+    begin(UNITS[0..])
+    interface(1, 0)
+    general(PCM)
+    endpoint(0x01, SYNCHRONOUS, 200)
+    if !nothing(end()) { return 59 }
+    // The class's descriptors too short for what is read of them, each
+    // the configuration's last: nothing behind them is read.
+    begin(UNITS[0..])
+    interface(1, 0)
+    format(2, 2, 16, R48[0..], 1)
+    endpoint(0x01, SYNCHRONOUS, 200)
+    puts("\x03\x24\x01")
+    if !nothing(end()) { return 78 }
+    begin(UNITS[0..])
+    interface(1, 0)
+    general(PCM)
+    endpoint(0x01, SYNCHRONOUS, 200)
+    puts("\x07\x24\x02\x01\x02\x02\x10")
+    if !nothing(end()) { return 79 }
+    begin(UNITS[0..])
+    interface(1, 0)
+    general(PCM)
+    format(2, 2, 16, R48[0..], 1)
+    endpoint(0x01, SYNCHRONOUS, 200)
+    puts("\x03\x25\x01")
+    s = end()
+    if !plays(s, 1, 1, 0x01, 3, 48000, 2, 16) || !packets(s, 200, 1, false) { return 98 }
+    // (A class descriptor of two bytes, its length and its kind, is
+    // whole: there is nothing in it to read.)
+    begin(UNITS[0..])
+    setting(1, 2, 2, 16, R48[0..], SYNCHRONOUS)
+    puts("\x02\x24")
+    if !plays(end(), 1, 1, 0x01, 3, 48000, 2, 16) { return 108 }
+    // Of two general, two format descriptors and two audio parts of the
+    // endpoint in a setting the first counts (as for Linux); an audio
+    // part that is not the general one says nothing of the rate.
+    begin(UNITS[0..])
+    interface(1, 0)
+    general(PCM)
+    general(3)
+    format(2, 2, 16, R48[0..], 1)
+    format(2, 3, 24, R22[0..], 1)
+    endpoint(0x01, SYNCHRONOUS, 200)
+    controls(0)
+    controls(1)
+    s = end()
+    if !plays(s, 1, 1, 0x01, 3, 48000, 2, 16) || !packets(s, 200, 1, false) { return 109 }
+    begin(UNITS[0..])
+    interface(1, 0)
+    general(PCM)
+    format(2, 2, 16, R48[0..], 1)
+    endpoint(0x01, SYNCHRONOUS, 200)
+    controls(1)
+    made[madeLength - 5] = 0x02
+    s = end()
+    if !plays(s, 1, 1, 0x01, 3, 48000, 2, 16) || !packets(s, 200, 1, false) { return 110 }
+    // Endpoints that are not played through: an interrupt one, one in,
+    // one of no bytes. The first of a setting is the samples'.
+    begin(UNITS[0..])
+    setting(1, 2, 2, 16, R48[0..], 0x03)
+    if !nothing(end()) { return 60 }
+    begin(UNITS[0..])
+    interface(1, 0)
+    general(PCM)
+    format(2, 2, 16, R48[0..], 1)
+    endpoint(0x81, SYNCHRONOUS, 200)
+    if !nothing(end()) { return 61 }
+    begin(UNITS[0..])
+    interface(1, 0)
+    general(PCM)
+    format(2, 2, 16, R48[0..], 1)
+    endpoint(0x01, SYNCHRONOUS, 0)
+    if !nothing(end()) { return 62 }
+    begin(UNITS[0..])
+    interface(1, 0)
+    general(PCM)
+    format(2, 2, 16, R48[0..], 1)
+    endpoint(0x03, ADAPTIVE, 196)
+    endpoint(0x83, 0x11, 3)
+    s = end()
+    if !plays(s, 1, 1, 0x03, 2, 48000, 2, 16) || !packets(s, 196, 1, false) { return 63 }
+    // A packet of more than 255 bytes; an interval that is not 1, said as
+    // the descriptor has it.
+    begin(UNITS[0..])
+    interface(1, 0)
+    general(PCM)
+    format(2, 3, 24, R48[0..], 1)
+    endpoint(0x01, ADAPTIVE, 0x0240)
+    s = end()
+    if !plays(s, 1, 1, 0x01, 2, 48000, 2, 24) || !packets(s, 576, 1, false) { return 99 }
+    begin(UNITS[0..])
+    interface(1, 0)
+    general(PCM)
+    format(2, 3, 24, R48[0..], 1)
+    endpoint(0x01, ADAPTIVE, 0x0240)
+    made[madeLength - 3] = 0x04
+    s = end()
+    if !plays(s, 1, 1, 0x01, 2, 48000, 2, 24) || !packets(s, 576, 4, false) { return 112 }
+    // An endpoint whose word says more than the packet's size (bits 11
+    // and 12: a high-speed endpoint's second and third packet in a
+    // microframe) is not played through, whichever of the two bits says
+    // it; a plain setting behind such a one is the one chosen.
+    begin(UNITS[0..])
+    interface(1, 0)
+    general(PCM)
+    format(2, 3, 24, R48[0..], 1)
+    endpoint(0x01, ADAPTIVE, 0x1240)
+    if !nothing(end()) { return 100 }
+    begin(UNITS[0..])
+    interface(1, 0)
+    general(PCM)
+    format(2, 3, 24, R48[0..], 1)
+    endpoint(0x01, ADAPTIVE, 0x0A40)
+    if !nothing(end()) { return 113 }
+    begin(UNITS[0..])
+    interface(1, 0)
+    general(PCM)
+    format(2, 2, 16, R48[0..], 1)
+    endpoint(0x01, SYNCHRONOUS, 0x08C8)
+    controls(1)
+    setting(2, 2, 2, 16, R48[0..], SYNCHRONOUS)
+    s = end()
+    if !plays(s, 1, 2, 0x01, 3, 48000, 2, 16) || !packets(s, 200, 1, true) { return 114 }
+    // Another version of the class (its descriptors are others).
+    begin(UNITS[0..])
+    interface(1, 0x20)
+    general(PCM)
+    format(2, 2, 16, R48[0..], 1)
+    endpoint(0x01, SYNCHRONOUS, 200)
+    if !nothing(end()) { return 64 }
+    copied(QEMU[0..])
+    copy[77] = 0x20
+    if !nothing(changed()) { return 65 }
+    // (QEMU's control interface of another version: the stream is found,
+    // no unit.)
+    copied(QEMU[0..])
+    copy[16] = 0x20
+    s = changed()
+    if !plays(s, 1, 1, 0x01, 3, 48000, 2, 16) || !unit(s, 0, 0, 0) { return 101 }
+
+    // The feature unit on the way: behind a mixer and a selector, not the
+    // microphone's; none where the units go round, where one's controls
+    // have no size or it has none, where the header names another stream.
+    begin(MIXED[0..])
+    setting(1, 2, 2, 16, R48[0..], SYNCHRONOUS)
+    s = end()
+    if !plays(s, 1, 1, 0x01, 3, 48000, 2, 16) || !unit(s, 0, 6, 2) { return 66 }
+    begin(RING[0..])
+    setting(1, 2, 2, 16, R48[0..], SYNCHRONOUS)
+    s = end()
+    if !s.found || !unit(s, 0, 0, 0) { return 67 }
+    begin(SIZELESS[0..])
+    setting(1, 2, 2, 16, R48[0..], SYNCHRONOUS)
+    s = end()
+    if !s.found || !unit(s, 0, 0, 0) { return 68 }
+    begin(BARE[0..])
+    setting(1, 2, 2, 16, R48[0..], SYNCHRONOUS)
+    s = end()
+    if !s.found || !unit(s, 0, 0, 0) { return 69 }
+    begin(ANOTHERS[0..])
+    setting(1, 2, 2, 16, R48[0..], SYNCHRONOUS)
+    s = end()
+    if !s.found || !unit(s, 0, 0, 0) { return 70 }
+    // The control interface behind its stream; and there, the
+    // configuration's last bytes, descriptors too short for what would be
+    // read of them or saying more than they have: no unit, and nothing
+    // behind them read.
+    s = behind(UNITS[0..])
+    if !plays(s, 1, 1, 0x01, 3, 48000, 2, 16) || !unit(s, 0, 2, 2) { return 102 }
+    s = behind(SHORT_HEADER[0..])
+    if !s.found || !unit(s, 0, 0, 0) { return 103 }
+    s = behind(GREEDY_HEADER[0..])
+    if !s.found || !unit(s, 0, 0, 0) { return 104 }
+    s = behind(SHORT_FEATURE[0..])
+    if !s.found || !unit(s, 0, 0, 0) { return 105 }
+    s = behind(SHORT_SELECTOR[0..])
+    if !s.found || !unit(s, 0, 0, 0) { return 106 }
+    s = behind(GREEDY_SELECTOR[0..])
+    if !s.found || !unit(s, 0, 0, 0) { return 107 }
+    // No configuration at all (nothing is read: the page is not there).
+    if !nothing(usbaudio.describe(at(edge), 0)) { return 71 }
+
+    // Bytes changed at chance.
+    if changedAtChance(QEMU[0..], 2000) != 0 { return 72 }
+    if changedAtChance(RODE[0..], 2000) != 0 { return 73 }
+    if changedAtChance(ONLY_44100[0..], 2000) != 0 { return 74 }
+
+    // Packets. 48000 Hz: 48 frames in each, whatever its number.
+    var index: u64 = 0
+    while index < 10000 {
+        if frames(48000, 8, index) != 48 { return 80 }
+        if frames(48000, 8, 0xFFFFFFFFFFFFFFFF - index) != 48 { return 81 }
+        index += 1
+    }
+    // 44100 Hz (Review Focus 4): 441 in ten packets, 44100 in a thousand,
+    // 44 and 45 alone, the 45 the tenth.
+    if sum(44100, 8, 0, 10) != 441 { return 82 }
+    if sum(44100, 8, 0, 1000) != 44100 { return 83 }
+    index = 0
+    while index < 1000 {
+        const wanted: u64 = if index % 10 == 9 { 45 } else { 44 }
+        if frames(44100, 8, index) != wanted { return 84 }
+        index += 1
+    }
+    // The plan's count, for every rate the RODE has and 96000.
+    var which: usize = 0
+    while which < RATES.length {
+        const hertz = RATES[which]
+        index = 0
+        while index < 3000 {
+            if frames(hertz, 8, index) != everyMillisecond(@intCast(u64, hertz), index) { return 85 }
+            index += 1
+        }
+        if sum(hertz, 8, 5000, 1000) != @intCast(u64, hertz) { return 86 }
+        // The same a long time on: 2^64 packets are no whole second.
+        const late: u64 = 0xFFFFFFFFFFFFF000
+        index = 0
+        while index < 3000 {
+            if frames(hertz, 8, late + index) != everyMillisecond(@intCast(u64, hertz), (late + index) % 1000) { return 87 }
+            index += 1
+        }
+        // High speed, a packet every 125 microseconds: a second's frames
+        // in 8000; every two milliseconds: in 500.
+        if sum(hertz, 1, 0, 8000) != @intCast(u64, hertz) { return 88 }
+        if sum(hertz, 16, 0, 500) != @intCast(u64, hertz) { return 89 }
+        which += 1
+    }
+    index = 0
+    while index < 8000 {
+        if frames(48000, 1, index) != 6 { return 90 }
+        const few = frames(44100, 1, index)
+        if few != 5 && few != 6 { return 91 }
+        const many = frames(44100, 16, index)
+        if many != 88 && many != 89 { return 92 }
+        index += 1
+    }
+    if sum(44100, 1, 0, 80) != 441 { return 93 }
+    // No rate, no time: no frame. More than the count holds: the most it
+    // holds.
+    if frames(0, 8, 7) != 0 || frames(48000, 0, 7) != 0 { return 94 }
+    if frames(0xFFFFFFFF, 0xFFFFFFFF, 7) != 0xFFFFFFFF { return 111 }
+    // The most frames a packet of a rate has: what no packet of a second
+    // (the sequence comes round in 8000 packets) exceeds and one reaches.
+    which = 0
+    while which < RATES.length {
+        const hertz = RATES[which]
+        const each = [_]u32{ 1, 8, 16 }
+        for microframes in each {
+            const most = usbaudio.packetFramesMost(hertz, microframes)
+            var reached = false
+            index = 0
+            while index < 8000 {
+                const count = usbaudio.packetFrames(hertz, microframes, index)
+                if count > most { return 117 }
+                if count == most { reached = true }
+                index += 1
+            }
+            if !reached { return 118 }
+        }
+        which += 1
+    }
+    if usbaudio.packetFramesMost(48000, 8) != 48 || usbaudio.packetFramesMost(44100, 8) != 45 { return 119 }
+    if usbaudio.packetFramesMost(0, 8) != 0 || usbaudio.packetFramesMost(0xFFFFFFFF, 0xFFFFFFFF) != 0xFFFFFFFF { return 120 }
+
+    // A rate as the endpoint takes it.
+    var three = usbaudio.rateBytes(48000)
+    if three[0] != 0x80 || three[1] != 0xBB || three[2] != 0x00 { return 95 }
+    three = usbaudio.rateBytes(44100)
+    if three[0] != RODE[RODE_44100] || three[1] != RODE[RODE_44100 + 1] || three[2] != RODE[RODE_44100 + 2] { return 96 }
+    three = usbaudio.rateBytes(0x123456)
+    if three[0] != 0x56 || three[1] != 0x34 || three[2] != 0x12 { return 97 }
+    return 13
+}

@@ -1,27 +1,54 @@
 // Where the mix goes and where recordings come from:
 //
-//   output  auto (the first sound card), alsa[:pcmC1D0p], file:PATH.wav
-//           (the mix, 16-bit stereo, written as it plays), null (played
-//           to nobody, at the real pace)
+//   output  auto, brix:N (brixOS's sound output /devices/sound/N),
+//           alsa[:pcmC1D0p] (Linux's sound card), file:PATH.wav (the mix,
+//           16-bit stereo, written as it plays), null (played to nobody,
+//           at the real pace). auto is the first of brixOS's outputs that
+//           is a monitor's (HDMI, DisplayPort), else the first there is;
+//           where there is none, the first sound card. What audio.conf
+//           kept from last time comes before that while its output is
+//           there. auto goes back: an output that would have been its
+//           choice, or the one audio.conf kept, is taken when it comes
+//           while another one plays (waitsForBetter), until a person
+//           chooses. A brix:N that is chosen is the device which has that
+//           number then: that one is kept, and looked for under any
+//           number when it went or at the next start (--output brix:N is
+//           the number).
 //   input   auto (the first sound card's capture), alsa[:NAME], sine:HZ
 //           (a tone), file:PATH.wav (looped), none (silence)
 //
-// A sound card paces the server itself (the event loop moves a period
-// whenever it has room); otherwise a timer does, a period at a time. A
-// card that is missing or busy (PipeWire or PulseAudio has it: who, is
-// said) is tried again every 2 seconds, playing to nobody meanwhile, so a
-// card that comes or is freed is taken. control switches them while
-// they play (switchOutput, switchInput).
+// A sound card or sound output paces the server itself (the event loop
+// moves a period whenever it has room); otherwise a timer does, a period
+// at a time. One that is missing or busy (PipeWire or PulseAudio has the
+// card: who, is said; another program holds the output) is tried again
+// every 2 seconds, playing to nobody meanwhile, so one that comes or is
+// freed is taken; an output whose device goes while it plays
+// (outputLost) is waited for in the same way. control switches them
+// while they play (switchOutput, switchInput).
+//
+// brixOS's sound outputs are brixsound.mlx's. The sound cards are Linux's
+// (/dev/snd and /proc/asound: alsa.mlx, reached through system.mlx, which
+// says whether the system has them); files are std.fs's, the timers
+// system.mlx's, and the loop that watches them all is dbus.loop.
 const std = @import("std")
 const audio = @import("std.audio")
 const wav = @import("std.wav")
 const state = @import("./state.mlx")
 const samples = @import("./samples.mlx")
-const alsa = @import("./alsa.mlx")
+const system = @import("./system.mlx")
 const mixer = @import("./mixer.mlx")
+const brixsound = @import("./brixsound.mlx")
+const config = @import("./config.mlx")
 const dbus = @import("std.dbus")
 
-const SYS_pwrite: usize = 18
+// The sound cards, where the system has them (system.hasAlsa).
+const alsa = system.alsa
+
+// The files opened here are closed in a program this one starts (std.fs
+// passes Linux's O_CLOEXEC on; on brixOS every handle is so).
+const CLOSE_ON_EXEC: usize = 524288
+// How often a card that is missing or busy is tried again.
+const RETRY_NS: usize = 2000000000
 
 pub fn outputOf(server: *state.Server) -> *state.Device {
     unsafe { return @ptrCast(*state.Device, &server.*.output) }
@@ -80,6 +107,11 @@ fn reset(device: *state.Device) -> void {
     device.*.phase = 0
     device.*.phaseStep = 0
     device.*.xruns = 0
+    device.*.node = 0
+    device.*.gone = false
+    device.*.sounding = false
+    device.*.quiet = 0
+    device.*.underrunsBefore = 0
 }
 
 // Where the sound cards are: /dev/snd and /proc/asound, or what
@@ -118,12 +150,13 @@ fn deviceOf(name: []const u8) -> u32 {
 // The PCM devices of the kind wanted, each followed by a NUL, sorted by
 // name; their total length.
 fn pcmNames(server: *state.Server, capture: bool, out: [*]u8, capacity: usize) -> usize {
+    if !system.hasAlsa() { return 0 }
     var path: [256]u8 = undefined
     const path_bytes: [*]u8 = &path
     const directory = sndDirectory(server)
     var length = copyText(path_bytes, 0, directory)
     path[length] = 0
-    const handle = std.fs.open(path_bytes, 65536 | std.linux.O_CLOEXEC, 0).descriptor
+    const handle = std.fs.open(path_bytes, std.fs.DIRECTORY | CLOSE_ON_EXEC, 0).descriptor
     if handle < 0 { return 0 }
     var buffer: [4096]u8 = undefined
     const bytes: [*]u8 = &buffer
@@ -205,7 +238,7 @@ pub fn labelOf(server: *state.Server, name: []const u8, out: [*]u8, capacity: us
     var info: [1024]u8 = undefined
     const info_bytes: [*]u8 = &info
     var info_length: usize = 0
-    const file = std.fs.open(path_bytes, std.linux.O_CLOEXEC, 0)
+    const file = std.fs.open(path_bytes, std.fs.READ_ONLY | CLOSE_ON_EXEC, 0)
     if file.descriptor >= 0 {
         const got = std.fs.read(file, info_bytes, 1024)
         _ = std.fs.close(file)
@@ -256,15 +289,51 @@ fn numberText(out: [*]u8, value: u32) -> usize {
     return length
 }
 
-// Lists the cards' devices of a kind for the Sound settings: lines
+// brixOS's sound outputs for the Sound settings: a line
+// "device = p\tbrix:<N>\t<the name its record has>\n" each, appended at
+// `at`; the new end.
+fn listOutputs(out: [*]u8, at: usize, capacity: usize) -> usize {
+    // (Eight outputs at the most, a name of 64 bytes each.)
+    var lines: [640]u8 = undefined
+    const bytes: [*]u8 = &lines
+    const total = brixsound.list(bytes, 0, 640)
+    var length = at
+    var start: usize = 0
+    while start < total && length + 100 < capacity {
+        var tab = start
+        while tab < total && lines[tab] != 9 { tab += 1 }
+        var end = tab
+        while end < total && lines[end] != 10 { end += 1 }
+        if tab == end { break }
+        length = copyLimited(out, length, capacity, "device = p\tbrix:")
+        length = copyLimited(out, length, capacity, bytes[start..tab])
+        length = copyLimited(out, length, capacity, "\t")
+        // (A name is a device's own words: nothing in it ends the line or
+        // the field.)
+        var index = tab + 1
+        while index < end && length < capacity {
+            out[length] = if lines[index] < 32 { 32 } else { lines[index] }
+            length += 1
+            index += 1
+        }
+        length = copyLimited(out, length, capacity, "\n")
+        start = end + 1
+    }
+    return length
+}
+
+// Lists the devices of a kind for the Sound settings: lines
 // "device = <p|c>\t<name>\t<label>\n" appended at `at`; the new end.
+// The name is what a spec says after "alsa:" for a card's device, and the
+// whole spec ("brix:0") for one of brixOS's sound outputs, which come
+// first.
 pub fn listCards(server: *state.Server, capture: bool, out: [*]u8, at: usize, capacity: usize) -> usize {
     var names: [2048]u8 = undefined
     const names_bytes: [*]u8 = &names
     const total = pcmNames(server, capture, names_bytes, 2048)
     var label: [160]u8 = undefined
     const label_bytes: [*]u8 = &label
-    var length = at
+    var length = if capture { at } else { listOutputs(out, at, capacity) }
     var start: usize = 0
     while start < total && length + 300 < capacity {
         var end = start
@@ -280,69 +349,29 @@ pub fn listCards(server: *state.Server, capture: bool, out: [*]u8, at: usize, ca
     return length
 }
 
-// Who has `path` open (a process's name from /proc), into the server's
-// holder; told when a card is busy.
+// Who has `path` open (system.holderOf: a process's name), into the
+// server's holder; told when a card is busy.
 fn findHolder(server: *state.Server, path: []const u8) -> void {
-    server.*.holderLength = 0
-    const proc_path: [*]const u8 = unsafe { @ptrCast([*]const u8, "/proc") }
-    const proc = std.fs.open(proc_path, 65536 | std.linux.O_CLOEXEC, 0).descriptor
-    if proc < 0 { return }
-    var buffer: [8192]u8 = undefined
-    const bytes: [*]u8 = &buffer
-    var reader = std.fs.entries(std.fs.File.{ .descriptor = proc }, bytes, 8192)
-    var entry: std.fs.Entry = undefined
-    var link: [300]u8 = undefined
-    const link_bytes: [*]u8 = &link
-    var target: [300]u8 = undefined
-    const target_bytes: [*]u8 = &target
-    while server.*.holderLength == 0 && std.fs.nextEntry(&reader, &entry) {
-        const pid = std.string.asSlice(entry.name)
-        if pid.length > 0 && pid[0] >= 49 && pid[0] <= 57 {
-            var length = copyText(link_bytes, 0, "/proc/")
-            length = copyText(link_bytes, length, pid)
-            const pid_end = length
-            length = copyText(link_bytes, length, "/fd")
-            link[length] = 0
-            const fds = std.fs.open(link_bytes, 65536 | std.linux.O_CLOEXEC, 0).descriptor
-            if fds >= 0 {
-                var fd_buffer: [4096]u8 = undefined
-                const fd_bytes: [*]u8 = &fd_buffer
-                var fd_reader = std.fs.entries(std.fs.File.{ .descriptor = fds }, fd_bytes, 4096)
-                var fd_entry: std.fs.Entry = undefined
-                while server.*.holderLength == 0 && std.fs.nextEntry(&fd_reader, &fd_entry) {
-                    var at = copyText(link_bytes, length, "/")
-                    at = copyText(link_bytes, at, std.string.asSlice(fd_entry.name))
-                    link[at] = 0
-                    const got = std.fs.readLink(link_bytes, target_bytes, 299)
-                    if got > 0 && std.text.same(target_bytes[0..@intCast(usize, got)], path) {
-                        var comm = copyText(link_bytes, pid_end, "/comm")
-                        link[comm] = 0
-                        const name: [*]u8 = &server.*.holder
-                        server.*.holderLength = firstLine(link_bytes, name, 63)
-                    }
-                }
-                _ = std.fs.close(std.fs.File.{ .descriptor = fds })
-            }
-        }
-    }
-    _ = std.fs.close(std.fs.File.{ .descriptor = proc })
+    const name: [*]u8 = &server.*.holder
+    server.*.holderLength = system.holderOf(path, name, 63)
 }
 
 // Opens a card's PCM device for playing or recording: `name` (pcmC1D0p,
-// or a path), or the first there is. 0, or a negative errno: the first
-// card's problem (EBUSY, and who has it), ENOENT when there is none.
+// or a path), or the first there is. 0, or what is wrong: the first
+// card's problem (state.BUSY, and who has it), state.NO_DEVICE when there
+// is none.
 fn openCard(server: *state.Server, device: *state.Device, name: []const u8, capture: bool) -> isize {
     if name.length > 0 {
         const path = if name[0] == 47 { setPath(device, name, "") } else { setPath(device, sndDirectory(server), "/") }
         if name[0] != 47 { _ = appendPath(device, name) }
         const result = alsa.open(device, path, capture, server.*.rate, server.*.period)
-        if result == std.linux.EBUSY { findHolder(server, device.*.path[0..device.*.pathLength]) }
+        if result == state.BUSY { findHolder(server, device.*.path[0..device.*.pathLength]) }
         return result
     }
     var names: [2048]u8 = undefined
     const names_bytes: [*]u8 = &names
     const total = pcmNames(server, capture, names_bytes, 2048)
-    var first_problem: isize = -2
+    var first_problem: isize = state.NO_DEVICE
     var start: usize = 0
     while start < total {
         var end = start
@@ -351,13 +380,53 @@ fn openCard(server: *state.Server, device: *state.Device, name: []const u8, capt
         _ = appendPath(device, names_bytes[start..end])
         const result = alsa.open(device, path, capture, server.*.rate, server.*.period)
         if result == 0 { return 0 }
-        if first_problem == -2 {
+        if first_problem == state.NO_DEVICE {
             first_problem = result
-            if result == std.linux.EBUSY { findHolder(server, device.*.path[0..device.*.pathLength]) }
+            if result == state.BUSY { findHolder(server, device.*.path[0..device.*.pathLength]) }
         }
         start = end + 1
     }
     return first_problem
+}
+
+// Holds brixOS's sound output `index` for `device` (brixsound.open: the
+// device's rate and format are the output's from then on). 0, or what is
+// wrong: state.BUSY (another program holds it; nothing says which),
+// state.NO_DEVICE, or another negative number.
+fn openNode(server: *state.Server, device: *state.Device, index: u32) -> isize {
+    const result = brixsound.open(device, index)
+    if result == 0 {
+        var digits: [12]u8 = undefined
+        const digit_bytes: [*]u8 = &digits
+        _ = setPath(device, "/devices/sound/", digit_bytes[0..numberText(digit_bytes, index)])
+    }
+    if result == state.BUSY {
+        const holder: [*]u8 = &server.*.holder
+        server.*.holderLength = copyLimited(holder, 0, 63, "another program")
+    }
+    return result
+}
+
+// Opens what plays for a spec that names a device: brix:N is brixOS's
+// sound output N; alsa[:NAME] a sound card; auto the output that is a
+// monitor's, else the first output (that one alone: held by another
+// program it is waited for, or the sound would stay on another device
+// once it is free), and the first sound card where there is no such
+// output. 0, or what is wrong.
+fn openPlayback(server: *state.Server, device: *state.Device, spec: []const u8) -> isize {
+    const index = brixsound.numberOf(spec)
+    if index >= 0 { return openNode(server, device, @intCast(u32, index)) }
+    if std.text.same(spec, "auto") {
+        const first = brixsound.preferred()
+        if first >= 0 { return openNode(server, device, @intCast(u32, first)) }
+    }
+    return openCard(server, device, if std.text.startsWith(spec, "alsa:") { spec[5..spec.length] } else { spec[0..0] }, false)
+}
+
+// Closes what openPlayback opened.
+fn closePlayback(device: *state.Device) -> void {
+    if device.*.kind == state.BRIX { brixsound.close(device) }
+    if device.*.kind == state.ALSA { alsa.close(device) }
 }
 
 fn appendPath(device: *state.Device, text: []const u8) -> [*]const u8 {
@@ -376,7 +445,7 @@ fn appendPath(device: *state.Device, text: []const u8) -> [*]const u8 {
 // Reads the file at `path` (NUL-terminated) whole into allocated memory:
 // its length, 0 when it cannot.
 fn readWhole(server: *state.Server, path: [*]const u8, device: *state.Device) -> usize {
-    const file = std.fs.open(path, std.linux.O_CLOEXEC, 0)
+    const file = std.fs.open(path, std.fs.READ_ONLY | CLOSE_ON_EXEC, 0)
     if file.descriptor < 0 { return 0 }
     var status: std.fs.Stat = undefined
     if std.fs.fileStatus(file, &status) != 0 || status.size <= 0 || status.size > 268435456 {
@@ -423,6 +492,74 @@ pub fn setOutputSpec(server: *state.Server, spec: []const u8) -> void {
     server.*.outputSpecLength = copyLimited(bytes, 0, 159, spec)
 }
 
+// Nothing is asked for yet but auto: what a server starts with, before
+// audio.conf (setSavedOutput) and the command line (setGivenOutput).
+pub fn startOutput(server: *state.Server) -> void {
+    setOutputSpec(server, "auto")
+    server.*.keptOutputLength = 0
+    server.*.outputSaved = false
+    server.*.outputNumbered = false
+}
+
+// --output's spec: in place of what audio.conf said; its brix:N is the
+// number.
+pub fn setGivenOutput(server: *state.Server, spec: []const u8) -> void {
+    startOutput(server)
+    setOutputSpec(server, spec)
+    server.*.outputNumbered = true
+}
+
+// The output audio.conf kept from last time. A sound output of brixOS (a
+// device, or a number as the file had it before) is looked for when the
+// output is opened (takeSaved), and is auto until then; a "brix:" that is
+// neither is passed over.
+pub fn setSavedOutput(server: *state.Server, text: []const u8) -> void {
+    startOutput(server)
+    if !std.text.startsWith(text, "brix:") {
+        setOutputSpec(server, text)
+        return
+    }
+    if brixsound.numberOf(text) < 0 && !brixsound.isDescription(text) {
+        say(server, "audio: audio.conf's output is no spec (")
+        say(server, text)
+        say(server, "); auto\n")
+        return
+    }
+    const bytes: [*]u8 = &server.*.keptOutput
+    server.*.keptOutputLength = copyLimited(bytes, 0, 224, text)
+    server.*.outputSaved = true
+}
+
+// The sound output of brixOS that audio.conf keeps ("": none).
+fn keptOutput(server: *state.Server) -> []const u8 {
+    const bytes: [*]const u8 = &server.*.keptOutput
+    return bytes[0..server.*.keptOutputLength]
+}
+
+// The output audio.conf is to keep: the sound output that was chosen, as
+// the device it is, also while it is not there; else what is asked for.
+pub fn outputToKeep(server: *state.Server) -> []const u8 {
+    if server.*.keptOutputLength > 0 { return keptOutput(server) }
+    return outputSpec(server)
+}
+
+// Keeps the device the output `index` is; what was kept stays when no
+// such output is there.
+fn keepDevice(server: *state.Server, index: u32) -> void {
+    const bytes: [*]u8 = &server.*.keptOutput
+    const length = brixsound.describe(index, bytes)
+    if length > 0 { server.*.keptOutputLength = length }
+}
+
+// Asks for the output of that number.
+fn setOutputNumber(server: *state.Server, index: isize) -> void {
+    var spec: [6]u8 = undefined
+    const bytes: [*]u8 = &spec
+    const length = copyLimited(bytes, 0, 5, "brix:")
+    spec[length] = @intCast(u8, 48 + index)
+    setOutputSpec(server, bytes[0..length + 1])
+}
+
 pub fn setInputSpec(server: *state.Server, spec: []const u8) -> void {
     const bytes: [*]u8 = &server.*.inputSpec
     server.*.inputSpecLength = copyLimited(bytes, 0, 159, spec)
@@ -431,11 +568,24 @@ pub fn setInputSpec(server: *state.Server, spec: []const u8) -> void {
 // Whether a spec names a card (auto, alsa, alsa:NAME).
 pub fn wantsCard(spec: []const u8) -> bool { return std.text.same(spec, "auto") || std.text.startsWith(spec, "alsa") }
 
-fn tell(server: *state.Server, what: []const u8, problem: isize) -> void {
+// Whether a spec names something that plays by itself and may be missing
+// or busy: a card, or one of brixOS's sound outputs (brix:N).
+fn wantsPlayback(spec: []const u8) -> bool { return wantsCard(spec) || brixsound.numberOf(spec) >= 0 }
+
+// Whether a text is an output's spec at all.
+fn isOutput(spec: []const u8) -> bool { return wantsPlayback(spec) || std.text.same(spec, "null") || std.text.startsWith(spec, "file:") }
+
+fn sayNoOutput() -> void { _ = std.io.eprintln("resonance: an output is auto, brix:N, alsa[:NAME], file:PATH.wav or null") }
+
+// Says why nothing plays (or is recorded). `thing` is what was asked for:
+// "sound card", "sound output".
+fn tell(server: *state.Server, what: []const u8, thing: []const u8, problem: isize) -> void {
     say(server, "audio: ")
     say(server, what)
-    if problem == std.linux.EBUSY {
-        say(server, ": the sound card is busy")
+    if problem == state.BUSY {
+        say(server, ": the ")
+        say(server, thing)
+        say(server, " is busy")
         if server.*.holderLength > 0 {
             say(server, " (")
             const bytes: [*]const u8 = &server.*.holder
@@ -443,22 +593,93 @@ fn tell(server: *state.Server, what: []const u8, problem: isize) -> void {
             say(server, " has it)")
         }
         say(server, "; trying again every 2 s\n")
+    } else if problem == state.NO_DEVICE {
+        say(server, ": no ")
+        say(server, thing)
+        say(server, "; trying again every 2 s\n")
     } else {
-        say(server, ": no sound card; trying again every 2 s\n")
+        say(server, ": the ")
+        say(server, thing)
+        say(server, " is there but cannot be used; trying again every 2 s\n")
     }
 }
 
-// Opens the output the spec asks for: a card (else, for now, nobody: its
-// problem kept, the card tried again), a file, or nobody. False when the
-// spec is not one, or a file cannot be written.
+// What a spec's device is called in what the server says (auto's is what
+// openPlayback opens: a sound output where one is there).
+fn thingOf(spec: []const u8) -> []const u8 {
+    if std.text.startsWith(spec, "brix:") { return "sound output" }
+    if std.text.same(spec, "auto") && (!system.hasAlsa() || brixsound.preferred() >= 0) { return "sound output" }
+    return "sound card"
+}
+
+// The number the sound output audio.conf kept has now; -1 when it is not
+// there. (A file from before that has a number means what is there.)
+fn savedNumber(server: *state.Server) -> isize {
+    const kept = keptOutput(server)
+    const number = brixsound.numberOf(kept)
+    if number < 0 { return brixsound.find(kept) }
+    return if brixsound.present(@intCast(u32, number)) { number } else { -1 }
+}
+
+// Asks for the output audio.conf kept, which has the number `index` now. A
+// file from before that has the number gets the device.
+fn takeKept(server: *state.Server, index: isize) -> void {
+    setOutputNumber(server, index)
+    if brixsound.numberOf(keptOutput(server)) >= 0 {
+        keepDevice(server, @intCast(u32, index))
+        config.save(server)
+    }
+}
+
+// At the start: the sound output audio.conf kept. One that is not there (a
+// monitor that is off today) does not keep the sound away: auto chooses,
+// audio.conf keeps it, and it is taken when it comes (retryBetter).
+fn takeSaved(server: *state.Server) -> void {
+    server.*.outputSaved = false
+    const index = savedNumber(server)
+    if index < 0 {
+        say(server, "audio: the output chosen last time (")
+        say(server, keptOutput(server))
+        say(server, ") is not there\n")
+        return
+    }
+    takeKept(server, index)
+}
+
+// Whether the output audio.conf kept is still to come: auto plays in its
+// place. (A person's choice, auto too, leaves none kept beside auto.)
+fn waitsForSaved(server: *state.Server) -> bool { return system.hasSoundOutputs() && server.*.keptOutputLength > 0 && std.text.same(outputSpec(server), "auto") }
+
+// Whether something plays and an output that comes before it may still
+// come: the one audio.conf kept, or, where auto plays to a sound output,
+// one that auto would rather have.
+fn waitsForBetter(server: *state.Server) -> bool {
+    if server.*.outputProblem != 0 { return false }
+    if waitsForSaved(server) { return true }
+    const device = outputOf(server)
+    return device.*.kind == state.BRIX && std.text.same(outputSpec(server), "auto") && brixsound.mayImprove(device.*.node)
+}
+
+// Whether the retry timer is needed: something is missing or busy, or
+// waited for while another output plays. (Where the system has no sound
+// cards no input can come.)
+fn waits(server: *state.Server) -> bool { return server.*.outputProblem != 0 || (server.*.inputProblem != 0 && system.hasAlsa()) || waitsForBetter(server) }
+
+// Opens the output the spec asks for: a sound output or a card (else,
+// for now, nobody: its problem kept, and it is tried again), a file, or
+// nobody. False when the spec is not one, or a file cannot be written.
 pub fn openOutput(server: *state.Server) -> bool {
+    if server.*.outputSaved { takeSaved(server) }
     const spec = outputSpec(server)
+    // Which device the number is: known from when it is there (a number
+    // that stays one is the device that is there now).
+    const index = brixsound.numberOf(spec)
+    if index >= 0 && (server.*.outputNumbered || server.*.keptOutputLength == 0) { keepDevice(server, @intCast(u32, index)) }
     const device = outputOf(server)
     reset(device)
     server.*.outputProblem = 0
-    if wantsCard(spec) {
-        const name = if std.text.startsWith(spec, "alsa:") { spec[5..spec.length] } else { spec[0..0] }
-        const result = openCard(server, device, name, false)
+    if wantsPlayback(spec) {
+        const result = openPlayback(server, device, spec)
         if result == 0 {
             server.*.rate = device.*.rate
             server.*.period = if device.*.period > state.MAX_PERIOD { state.MAX_PERIOD } else { device.*.period }
@@ -474,7 +695,7 @@ pub fn openOutput(server: *state.Server) -> bool {
         reset(device)
         device.*.kind = state.NULL
         server.*.outputProblem = result
-        tell(server, "playing to nobody", result)
+        tell(server, "playing to nobody", thingOf(spec), result)
         return true
     }
     if std.text.same(spec, "null") {
@@ -483,21 +704,20 @@ pub fn openOutput(server: *state.Server) -> bool {
     }
     if std.text.startsWith(spec, "file:") {
         const path = setPath(device, spec[5..spec.length], "")
-        // O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC.
-        const descriptor = std.fs.open(path, std.linux.O_WRONLY | std.linux.O_CREAT | std.linux.O_TRUNC | std.linux.O_CLOEXEC, 420).descriptor
-        if descriptor < 0 {
+        const file = std.fs.open(path, std.fs.WRITE_ONLY | std.fs.CREATE | std.fs.TRUNCATE | CLOSE_ON_EXEC, 420)
+        if file.descriptor < 0 {
             _ = std.io.eprintln("resonance: the output file could not be written")
             return false
         }
         device.*.kind = state.FILE
-        device.*.descriptor = descriptor
+        device.*.descriptor = file.descriptor
         writeFileHeader(device, server.*.rate)
         // The samples follow the header (which is written in place, again
         // and again, as they grow).
-        _ = unsafe { std.linux.syscall3(std.linux.SYS_lseek, @bitCast(usize, descriptor), wav.HEADER_SIZE, 0) }
+        _ = std.fs.seek(file, @intCast(isize, wav.HEADER_SIZE), std.fs.SEEK_START)
         return true
     }
-    _ = std.io.eprintln("resonance: an output is auto, alsa[:NAME], file:PATH.wav or null")
+    sayNoOutput()
     return false
 }
 
@@ -519,7 +739,7 @@ pub fn openInput(server: *state.Server) -> bool {
         }
         reset(device)
         server.*.inputProblem = result
-        tell(server, "recording silence", result)
+        tell(server, "recording silence", "sound card", result)
         return true
     }
     if std.text.same(spec, "none") { return true }
@@ -562,46 +782,66 @@ pub fn retune(server: *state.Server) -> void {
     if input.*.kind == state.ALSA { samples.startResampler(resamplerOf(input), input.*.rate, server.*.rate) }
 }
 
-// Watches what paces the server: the sound card (its descriptor; an
-// emulated one for reading), else the timer; the card being recorded
-// from; the retry timer while a card is missing or busy.
-pub fn arm(server: *state.Server) -> void {
+// Watches what paces the server: the sound card or sound output (its
+// handle, for writing; an emulated one for reading), else a timer, a
+// period at a time; the card being recorded from; and, while a card or
+// an output is missing or busy, or a better output may come than the one
+// that plays, a timer that looks again every 2 s.
+// False when nothing paces the server (no timer could be had, or the loop
+// watches no more): it plays nothing then.
+pub fn arm(server: *state.Server) -> bool {
+    var paced = false
     const output = outputOf(server)
     if output.*.kind == state.ALSA {
-        _ = std.linux.event.watch(server.*.eventLoop, output.*.descriptor, state.CARD_OUT, !output.*.emulated)
+        paced = dbus.loop.watch(server.*.eventLoop, output.*.descriptor, state.CARD_OUT, !output.*.emulated)
         // Its buffer filled at once (a card has room until it is full).
         mixer.cardWritable(server)
+    } else if output.*.kind == state.BRIX {
+        // (An output just held has room: the loop says so at once, and
+        // the mixer fills its ring then.)
+        paced = dbus.loop.watch(server.*.eventLoop, output.*.descriptor, state.CARD_OUT, !output.*.emulated)
     } else {
         // A period's worth of frames, every period.
-        server.*.timer = std.linux.event.createTimer(std.linux.CLOCK_MONOTONIC)
         const nanoseconds = @intCast(usize, server.*.period * 1000000000 / @intCast(u64, server.*.rate))
-        _ = std.linux.event.setTimer(server.*.timer, nanoseconds, nanoseconds)
-        _ = std.linux.event.watch(server.*.eventLoop, server.*.timer, state.TIMER, false)
+        server.*.timer = system.periodTimer(nanoseconds)
+        paced = server.*.timer >= 0 && dbus.loop.watch(server.*.eventLoop, server.*.timer, state.TIMER, false)
     }
+    if !paced { _ = std.io.eprintln("resonance: nothing paces the output (no timer, or the loop watches no more)") }
     const input = inputOf(server)
-    if input.*.kind == state.ALSA { _ = std.linux.event.watch(server.*.eventLoop, input.*.descriptor, state.CARD_IN, false) }
-    const retrying = server.*.outputProblem != 0 || server.*.inputProblem != 0
-    const retry_in: usize = if retrying { 2000000000 } else { 0 }
-    _ = std.linux.event.setTimer(server.*.retryTimer, retry_in, retry_in)
+    if input.*.kind == state.ALSA { _ = dbus.loop.watch(server.*.eventLoop, input.*.descriptor, state.CARD_IN, false) }
+    if waits(server) {
+        server.*.retryTimer = system.periodTimer(RETRY_NS)
+        if server.*.retryTimer < 0 || !dbus.loop.watch(server.*.eventLoop, server.*.retryTimer, state.RETRY, false) { _ = std.io.eprintln("resonance: no timer; what is missing or busy is not tried again") }
+    }
+    return paced
 }
 
-// Stops watching the output and input (before they change).
+// Stops watching the output and input (before they change), and trying
+// the cards again.
 pub fn disarm(server: *state.Server) -> void {
     const output = outputOf(server)
-    if output.*.kind == state.ALSA {
-        _ = std.linux.event.unwatch(server.*.eventLoop, output.*.descriptor)
+    if output.*.kind == state.ALSA || output.*.kind == state.BRIX {
+        _ = dbus.loop.unwatch(server.*.eventLoop, output.*.descriptor)
     } else if server.*.timer >= 0 {
-        _ = std.linux.event.unwatch(server.*.eventLoop, server.*.timer)
-        _ = std.fs.close(std.fs.File.{ .descriptor = server.*.timer })
+        _ = dbus.loop.unwatch(server.*.eventLoop, server.*.timer)
+        dbus.loop.close(server.*.timer)
         server.*.timer = -1
     }
     const input = inputOf(server)
-    if input.*.kind == state.ALSA { _ = std.linux.event.unwatch(server.*.eventLoop, input.*.descriptor) }
+    if input.*.kind == state.ALSA { _ = dbus.loop.unwatch(server.*.eventLoop, input.*.descriptor) }
+    stopRetrying(server)
+}
+
+fn stopRetrying(server: *state.Server) -> void {
+    if server.*.retryTimer < 0 { return }
+    _ = dbus.loop.unwatch(server.*.eventLoop, server.*.retryTimer)
+    dbus.loop.close(server.*.retryTimer)
+    server.*.retryTimer = -1
 }
 
 fn closeOutput(server: *state.Server) -> void {
     const output = outputOf(server)
-    if output.*.kind == state.ALSA { alsa.close(output) }
+    closePlayback(output)
     if output.*.kind == state.FILE {
         writeFileHeader(output, server.*.rate)
         _ = std.fs.close(std.fs.File.{ .descriptor = output.*.descriptor })
@@ -617,9 +857,10 @@ fn closeInput(server: *state.Server) -> void {
     input.*.kind = state.NONE
 }
 
-// Another output (control, or the card that came back): the streams
-// carry on at the new device's rate. False when the spec is not one.
-pub fn switchOutput(server: *state.Server, spec: []const u8) -> bool {
+// Another output (chooseOutput), or the same again (the card that came
+// back): the streams carry on at the new device's rate. False when the
+// spec is not one.
+fn switchOutput(server: *state.Server, spec: []const u8) -> bool {
     disarm(server)
     closeOutput(server)
     setOutputSpec(server, spec)
@@ -630,8 +871,22 @@ pub fn switchOutput(server: *state.Server, spec: []const u8) -> bool {
     }
     retune(server)
     mixer.retuneStreams(server)
-    arm(server)
+    _ = arm(server)
     return opened
+}
+
+// The output a person chose (control): what audio.conf keeps from now on,
+// also in place of one that was not there when the server started. A
+// brix:N is the device that has the number now (openOutput keeps it).
+// False, and everything as it was, for a text that is no output's spec.
+pub fn chooseOutput(server: *state.Server, spec: []const u8) -> bool {
+    if !isOutput(spec) {
+        sayNoOutput()
+        return false
+    }
+    server.*.keptOutputLength = 0
+    server.*.outputNumbered = false
+    return switchOutput(server, spec)
 }
 
 pub fn switchInput(server: *state.Server, spec: []const u8) -> bool {
@@ -643,25 +898,133 @@ pub fn switchInput(server: *state.Server, spec: []const u8) -> bool {
         setInputSpec(server, "none")
         _ = openInput(server)
     }
-    arm(server)
+    _ = arm(server)
     return opened
 }
 
-// The retry timer: the cards that were missing or busy, again.
+// The output's device went while it played (a write found it gone: the
+// card unplugged, the monitor off). No stream ends: the server plays to
+// nobody at the same rate, says that the output is missing, and tries it
+// again every 2 s. From the loop's turn alone (mixer.cardWritable).
+pub fn outputLost(server: *state.Server) -> void {
+    const device = outputOf(server)
+    // (Not thingOf: what auto would take now may be a card.)
+    const thing = if device.*.kind == state.BRIX { "sound output" } else { "sound card" }
+    disarm(server)
+    closeOutput(server)
+    reset(device)
+    device.*.kind = state.NULL
+    server.*.outputProblem = state.NO_DEVICE
+    tell(server, "the output went; playing to nobody", thing, state.NO_DEVICE)
+    _ = arm(server)
+}
+
+// The device the output plays to now, as a spec that chooses it (STATE's
+// playing: "brix:1", "alsa:pcmC0D0p"), into `out`: its length; 0 when no
+// device plays (nobody, a file).
+pub fn playing(server: *state.Server, out: [*]u8, capacity: usize) -> usize {
+    const device = outputOf(server)
+    if device.*.kind == state.BRIX {
+        const length = copyLimited(out, 0, capacity, "brix:")
+        return length + numberText(out + length, device.*.node)
+    }
+    if device.*.kind != state.ALSA { return 0 }
+    // (By the name the list has it by; a device opened by a path that is
+    // elsewhere is that path.)
+    const path = device.*.path[0..device.*.pathLength]
+    const directory = sndDirectory(server)
+    const listed = path.length > directory.length + 1 && std.text.startsWith(path, directory)
+    return copyLimited(out, copyLimited(out, 0, capacity, "alsa:"), capacity, if listed { path[directory.length + 1..path.length] } else { path })
+}
+
+// How often the output ran dry while streams played (STATE's
+// underruns): a sound output's record says (brixsound), a sound card's
+// driver does (alsa.mlx counts what it recovered from).
+pub fn underruns(server: *state.Server) -> usize {
+    const device = outputOf(server)
+    if device.*.kind == state.BRIX { return @intCast(usize, brixsound.underruns(device)) }
+    return if device.*.kind == state.ALSA { device.*.xruns } else { 0 }
+}
+
+// Whether what the spec asks for may be tried again now. A sound output
+// that was chosen is its device: the spec gets the number that has now,
+// and false says that it is not there, whatever has the number it had.
+// (One that is there all the time, held by another program, is waited for
+// at its own number, also beside another that is alike.)
+fn followOutput(server: *state.Server) -> bool {
+    const index = brixsound.numberOf(outputSpec(server))
+    if index < 0 || server.*.outputNumbered || !brixsound.isDescription(keptOutput(server)) { return true }
+    if server.*.outputProblem != state.NO_DEVICE {
+        var now: [brixsound.DESCRIPTION_MOST]u8 = undefined
+        const bytes: [*]u8 = &now
+        if std.text.same(bytes[0..brixsound.describe(@intCast(u32, index), bytes)], keptOutput(server)) { return true }
+    }
+    const found = brixsound.find(keptOutput(server))
+    if found < 0 { return false }
+    setOutputNumber(server, found)
+    return true
+}
+
+// Whether the sound output `index` could be held now. What plays is not
+// touched: a "no" (another program has it) changes nothing.
+fn canHold(index: isize) -> bool {
+    var probe: state.Device = undefined
+    reset(&probe)
+    if brixsound.open(&probe, @intCast(u32, index)) != 0 { return false }
+    brixsound.close(&probe)
+    return true
+}
+
+// An output that comes before the one that plays, or before nobody: the
+// one audio.conf kept, when it came after the start, and then what auto
+// would rather have (waitsForBetter). Whether the output was changed.
+fn retryBetter(server: *state.Server) -> bool {
+    if waitsForSaved(server) {
+        const saved = savedNumber(server)
+        const device = outputOf(server)
+        const plays = device.*.kind == state.BRIX && saved == @intCast(isize, device.*.node)
+        if saved >= 0 && (plays || canHold(saved)) {
+            say(server, "audio: the output chosen last time is there now\n")
+            takeKept(server, saved)
+            switchToSpec(server)
+            return true
+        }
+    }
+    if !waitsForBetter(server) || outputOf(server).*.kind != state.BRIX { return false }
+    const wanted = brixsound.preferred()
+    if wanted < 0 || wanted == @intCast(isize, outputOf(server).*.node) || !canHold(wanted) { return false }
+    say(server, "audio: an output auto prefers is there now\n")
+    switchToSpec(server)
+    return true
+}
+
+// The output opened again as the spec has it now.
+fn switchToSpec(server: *state.Server) -> void {
+    var again: [160]u8 = undefined
+    const again_bytes: [*]u8 = &again
+    const length = copyLimited(again_bytes, 0, 159, outputSpec(server))
+    _ = switchOutput(server, again_bytes[0..length])
+}
+
+// The retry timer: what was missing or busy, and what may have come that is
+// better than what plays, again.
 pub fn retry(server: *state.Server) -> void {
-    _ = std.linux.event.readCounter(server.*.retryTimer)
-    if server.*.outputProblem != 0 {
+    system.timerTaken(server.*.retryTimer)
+    if !retryBetter(server) && server.*.outputProblem != 0 && followOutput(server) {
         var probe: state.Device = undefined
         reset(&probe)
         const spec = outputSpec(server)
-        const result = openCard(server, &probe, if std.text.startsWith(spec, "alsa:") { spec[5..spec.length] } else { spec[0..0] }, false)
+        const result = openPlayback(server, &probe, spec)
         if result == 0 {
-            alsa.close(&probe)
-            say(server, "audio: the sound card is free now\n")
-            var again: [160]u8 = undefined
-            const again_bytes: [*]u8 = &again
-            const length = copyLimited(again_bytes, 0, 159, spec)
-            _ = switchOutput(server, again_bytes[0..length])
+            closePlayback(&probe)
+            say(server, "audio: the ")
+            say(server, thingOf(spec))
+            say(server, " is free now\n")
+            const known = server.*.keptOutputLength > 0
+            switchToSpec(server)
+            // (Chosen by a number nothing had: the device is known now.
+            // --output alone writes nothing.)
+            if !known && server.*.keptOutputLength > 0 && !server.*.outputNumbered { config.save(server) }
         }
     }
     if server.*.inputProblem != 0 {
@@ -677,13 +1040,15 @@ pub fn retry(server: *state.Server) -> void {
             _ = switchInput(server, again_bytes[0..length])
         }
     }
+    // (What was waited for may have come to nothing without a switch.)
+    if !waits(server) { stopRetrying(server) }
 }
 
 fn writeFileHeader(device: *state.Device, rate: u32) -> void {
     var header: [44]u8 = undefined
     const bytes: [*]u8 = &header
     wav.writeHeader(bytes, rate, 2, wav.FORMAT_PCM, 16, device.*.written)
-    _ = unsafe { std.linux.syscall4(SYS_pwrite, @bitCast(usize, device.*.descriptor), @intFromPtr(bytes), 44, 0) }
+    _ = std.fs.pwrite(std.fs.File.{ .descriptor = device.*.descriptor }, bytes, 44, 0)
 }
 
 // Plays `frames` frames of the device's bytes: how many it took (a sound
@@ -691,9 +1056,10 @@ fn writeFileHeader(device: *state.Device, rate: u32) -> void {
 pub fn play(server: *state.Server, bytes: [*]u8, frames: usize) -> usize {
     const device = outputOf(server)
     if device.*.kind == state.ALSA { return alsa.write(device, bytes, frames) }
+    if device.*.kind == state.BRIX { return brixsound.write(device, bytes, frames) }
     if device.*.kind == state.FILE {
         const length = frames * 4
-        const written = std.linux.write(device.*.descriptor, bytes, length)
+        const written = std.fs.write(std.fs.File.{ .descriptor = device.*.descriptor }, bytes, length)
         if written > 0 { device.*.written += @intCast(usize, written) }
         // The header follows about once a second, so that the file is
         // whole even when the server is killed.
