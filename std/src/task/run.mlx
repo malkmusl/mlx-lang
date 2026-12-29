@@ -1,0 +1,465 @@
+// What runs std.task's tasks: here each at its spawn, on the thread that
+// spawns it, and a range's items one after the other. std/src/task.mlx,
+// with the types and the blocks, stands on this module alone and sees no
+// more of a task than a function's address, a context's and a result's.
+//
+// This is the seam where a pool of threads takes over: a module with the
+// same names and the same promises (docs/internals/threads/
+// SMART-INTERFACE.md 5.1a) goes in its place, for the processors that
+// have one; for the others this one stays. So nothing here relies on
+// more than such a pool gives: a context is copied out of its frame, a
+// result lies in the task's record, and a task that nobody joins is
+// joined by its scope's end.
+//
+//     var scope: run.Scope = undefined
+//     run.open(&scope, true, 0)                       // this thread's scope from here
+//     const task = run.spawn(&scope, &work)
+//     if run.join(&scope, task) == run.DONE { ... run.result(task) ... }
+//     run.release(&scope, task)
+//     const mistake = run.close(&scope)               // every other task released
+//
+// Every address is the caller's to answer for, so the functions that take
+// one are `unsafe fn`s.
+const blocks = @import("../../bootstrap/thread_block.mlx")
+const main_stack = @import("../sync/main_stack.mlx")
+const shared = @import("../shared.mlx")
+const crash = @import("../crash.mlx")
+const time = @import("../../bootstrap/time.mlx")
+
+// A task's function: `context` is where its context is, `result` where
+// the result goes. 0: it ended with a result; else its error's number.
+pub const Run = fn(context: usize, result: usize) -> u32
+
+// Called with the address of a context that never ran, or of a result
+// nobody took.
+pub const Drop = fn(address: usize) -> void
+
+pub const Work = struct {
+    run: Run
+    context: usize              // where the context is now
+    contextSize: usize          // copied into the record; 0: used where it is
+    result: usize               // where the result goes; 0: a place of resultSize bytes in the record
+    resultSize: usize
+    drop: usize                 // a Drop's address: a context that never ran (0: nothing)
+    dropResult: usize           // a Drop's address: a result nobody took (0: nothing)
+    site: usize                 // where it was spawned, for reports (0: not said)
+    reads: usize                // 1: the context leads to values of the spawning thread's arena
+}
+
+pub const QUEUED: u32 = 1
+pub const RUNNING: u32 = 2
+pub const DONE: u32 = 3
+pub const FAILED: u32 = 4
+pub const CANCELLED: u32 = 5
+const FREE: u32 = 0
+
+// A scope lies in the frame that opened it. A cancel reaches the scopes
+// below it by their question: whether a scope is cancelled is asked of it
+// and of every one it is a child of.
+pub const Scope = struct {
+    parent: usize               // the scope whose cancel is its own (0: a root)
+    outer: usize                // the scope its thread was in
+    outerTold: u32
+    cancelled: u32
+    deadline: usize             // monotonic nanoseconds, when it is cancelled (0: none)
+    jobs: usize                 // the tasks not released, newest first
+    free: usize                 // records to use again
+    local: usize                // the thread's Local (0: a foreign thread)
+    failFast: u32               // 1: a task's error cancels it
+    failed: u32                 // tasks that failed
+    grain: usize                // items a parallel loop in it takes at a time (0: the outer scope's)
+}
+
+// A task: its record's address, with the generation the record has while
+// it is this task's.
+pub const Task = struct { entry: u64 }
+
+// A task's record. The room for its result and its context is in it where
+// they are small, else in a block of its own. A record goes from task to
+// task of its scope and back to the heap with the scope's end, so that a
+// task used after its release is seen by its generation.
+const Job = struct {
+    generation: u32
+    state: u32
+    mistake: u32                // the error's number of one that ended with it
+    failure: u32                // how many had failed in its scope with it (0: it did not)
+    result: usize
+    dropResult: usize           // 0 once the result was taken
+    next: usize
+    previous: usize
+    large: usize                // its block (0: none) and the block's length
+    largeLength: usize
+}
+
+const ALIGNMENT: usize = 32
+const HEAD: usize = 64
+const RECORD: usize = 256
+// A Task's entry: the generation above the address's 48 bits, whose low 5
+// are 0 and hold the generation's too.
+const GENERATIONS: u32 = 0x1FFFFF
+
+// What a thread keeps of the tasks it runs: in its block for a thread std
+// started, a static for the main thread; none for a foreign thread
+// (another's arena, C's, an upcall's stack), whose tasks belong to no
+// other scope and whose arena is never put back.
+const Local = struct {
+    scope: usize                // the scope the thread is in (0: none)
+    told: u32                   // 1: the running code knows of that scope's cancel
+    reserved: u32
+}
+
+var ofMain: @shared(Local) = undefined
+
+fn mine() -> usize {
+    if comptime blocks.TASK_AT + @sizeOf(Local) > blocks.CONTEXT_AT { @compileError("std.task: a thread's record does not fit its block") }
+    const block = blocks.current()
+    if block != 0 { return block - blocks.BLOCK_AT + blocks.TASK_AT }
+    if main_stack.holds(@frameAddress()) { return @intFromPtr(&ofMain) }
+    return 0
+}
+
+inline fn localAt(address: usize) -> *Local { unsafe { return @ptrFromInt(*Local, address) } }
+
+inline fn scopeAt(address: usize) -> *Scope { unsafe { return @ptrFromInt(*Scope, address) } }
+
+inline fn jobAt(address: usize) -> *Job { unsafe { return @ptrFromInt(*Job, address) } }
+
+// The record of a task that was not released.
+fn of(task: Task) -> *Job {
+    const job = jobAt(@intCast(usize, task.entry & 0xFFFFFFFFFFFF) & ~(ALIGNMENT - 1))
+    if entryOf(job) != task.entry || job.*.state == FREE { crash.fail("std.task: a task was joined that had been joined already") }
+    return job
+}
+
+inline fn entryOf(job: *const Job) -> u64 {
+    const generation = @intCast(u64, job.*.generation)
+    return generation >> 5 << 48 | @intCast(u64, @intFromPtr(job)) | generation & 31
+}
+
+// The scope begins, in the caller's frame, and is the calling thread's
+// until close: a child of the one the thread was in, unless the code
+// around it was told of that one's cancel (what it does since is
+// cleanup, which the cancel does not end).
+pub unsafe fn open(scope: *Scope, failFast: bool, deadline: usize) -> void {
+    const local = mine()
+    scope.*.parent = 0
+    scope.*.outer = 0
+    scope.*.outerTold = 0
+    scope.*.cancelled = 0
+    scope.*.deadline = deadline
+    scope.*.jobs = 0
+    scope.*.free = 0
+    scope.*.local = local
+    scope.*.failFast = if failFast { 1 } else { 0 }
+    scope.*.failed = 0
+    scope.*.grain = 0
+    if local == 0 { return }
+    const thread = localAt(local)
+    scope.*.outer = thread.*.scope
+    scope.*.outerTold = thread.*.told
+    if thread.*.told == 0 { scope.*.parent = thread.*.scope }
+    thread.*.scope = @intFromPtr(scope)
+    thread.*.told = 0
+}
+
+// The most items a range in the scope hands out at a time, where the range
+// names no number (0: the scope around it does, or nobody).
+pub unsafe fn setGrain(scope: *Scope, items: usize) -> void { scope.*.grain = items }
+
+// The scope ends: what was not released is, and its result dropped. The
+// error of the task that failed first among those, 0 when none did.
+// (`scope` may be asked isCancelled and failures after it.) One that the
+// outer scope's cancel ended answers "cancelled" to its caller, who was
+// told by it.
+pub unsafe blocking(join) fn close(scope: *Scope) -> u32 {
+    var first: u32 = 0
+    var mistake: u32 = 0
+    while scope.*.jobs != 0 {
+        const job = jobAt(scope.*.jobs)
+        if job.*.failure != 0 && (first == 0 || job.*.failure < first) {
+            first = job.*.failure
+            mistake = job.*.mistake
+        }
+        giveRecord(scope, job)
+    }
+    while scope.*.free != 0 {
+        const address = scope.*.free
+        scope.*.free = jobAt(address).*.next
+        unsafe { shared.heap.free(@ptrFromInt([*]u8, address), RECORD, ALIGNMENT) }
+    }
+    if scope.*.local == 0 { return mistake }
+    const thread = localAt(scope.*.local)
+    const answered = scope.*.parent != 0 && isCancelled(scopeAt(scope.*.parent))
+    thread.*.scope = scope.*.outer
+    thread.*.told = if answered { 1 } else { scope.*.outerTold }
+    return mistake
+}
+
+// A task of the scope, by the scope's own thread: it has ended when this
+// returns. One of a cancelled scope is dropped.
+pub unsafe fn spawn(scope: *Scope, work: *const Work) -> Task {
+    const job = takeRecord(scope, work.*.resultSize, work.*.contextSize)
+    if work.*.result != 0 { job.*.result = work.*.result }
+    var context = work.*.context
+    if work.*.contextSize != 0 {
+        context = placeOf(job) + rounded(work.*.resultSize)
+        copy(context, work.*.context, work.*.contextSize)
+    }
+    if isCancelled(scope) {
+        if work.*.drop != 0 { unsafe { @ptrFromInt(Drop, work.*.drop)(context) } }
+        job.*.state = CANCELLED
+        return Task.{ .entry = entryOf(job) }
+    }
+    job.*.dropResult = work.*.dropResult
+    job.*.state = RUNNING
+    const mistake = under(scope, work.*.run, context, job.*.result)
+    if mistake.number == 0 {
+        job.*.state = DONE
+        return Task.{ .entry = entryOf(job) }
+    }
+    // An error of a task that was told of its cancel is the answer to it;
+    // every other is the scope's.
+    job.*.mistake = mistake.number
+    if mistake.told && isCancelled(scope) {
+        job.*.state = CANCELLED
+        return Task.{ .entry = entryOf(job) }
+    }
+    scope.*.failed += 1
+    job.*.failure = scope.*.failed
+    job.*.state = FAILED
+    if scope.*.failFast != 0 { scope.*.cancelled = 1 }
+    return Task.{ .entry = entryOf(job) }
+}
+
+const Ended = struct {
+    number: u32
+    told: bool
+}
+
+// The task's function, in its scope and in no other of its thread's, with
+// the arena back where it was after it.
+fn under(scope: *Scope, run: Run, context: usize, result: usize) -> Ended {
+    if scope.*.local == 0 { return Ended.{ .number = run(context, result), .told = false } }
+    const thread = localAt(scope.*.local)
+    const outer = thread.*.scope
+    const told = thread.*.told
+    thread.*.scope = @intFromPtr(scope)
+    thread.*.told = 0
+    const before = mark()
+    const number = run(context, result)
+    unsafe { unwind(before) }
+    const knew = thread.*.told != 0
+    thread.*.scope = outer
+    thread.*.told = told
+    return Ended.{ .number = number, .told = knew }
+}
+
+// Until the task has ended: DONE, FAILED or CANCELLED. The code that asked
+// for a cancelled one is told by the answer.
+pub unsafe blocking(join) fn join(scope: *Scope, task: Task) -> u32 {
+    const end = of(task).*.state
+    if end == CANCELLED { _ = checkpoint() }
+    return end
+}
+
+// The task's state now.
+pub fn state(task: Task) -> u32 { return of(task).*.state }
+
+// The number of the error of one that ended FAILED or CANCELLED (0: a
+// CANCELLED one that never ran).
+pub fn mistake(task: Task) -> u32 { return of(task).*.mistake }
+
+// Where the result of one that ended DONE lies, until release.
+pub fn result(task: Task) -> usize { return of(task).*.result }
+
+// The result was moved out: release does not drop it.
+pub unsafe fn took(task: Task) -> void { of(task).*.dropResult = 0 }
+
+// The task's record goes back (it has ended): `task` names nothing from
+// here.
+pub unsafe fn release(scope: *Scope, task: Task) -> void { giveRecord(scope, of(task)) }
+
+// Cancels the scope: tasks not begun are dropped, the running code sees it
+// at its check points, and every scope below it is cancelled too. The
+// caller knows of it: what it does after is not cancelled again.
+pub unsafe fn cancel(scope: *Scope) -> void {
+    scope.*.cancelled = 1
+    _ = checkpoint()
+}
+
+pub fn isCancelled(scope: *Scope) -> bool {
+    var address = @intFromPtr(scope)
+    while address != 0 {
+        const at = scopeAt(address)
+        if at.*.cancelled != 0 { return true }
+        if at.*.deadline != 0 && time.monotonicNanoseconds() >= at.*.deadline {
+            at.*.cancelled = 1
+            return true
+        }
+        address = at.*.parent
+    }
+    return false
+}
+
+// How many tasks failed so far.
+pub fn failures(scope: *Scope) -> u32 { return scope.*.failed }
+
+// Whether the running code's scope is cancelled: the caller answers
+// "cancelled" then, and was told.
+pub fn checkpoint() -> bool {
+    const local = mine()
+    if local == 0 || localAt(local).*.scope == 0 || !isCancelled(scopeAt(localAt(local).*.scope)) { return false }
+    localAt(local).*.told = 1
+    return true
+}
+
+// ----------------------------------------------------------------- ranges
+
+// The items `low` to `high` run, in their order; what they gather is
+// folded into the value at `into`. 0, or an error's number: the items
+// after it are not run.
+pub const Items = fn(context: usize, low: usize, high: usize, into: usize) -> u32
+// The value at `into` made the one of no items.
+pub const Begin = fn(context: usize, into: usize) -> void
+// The value at `from` (of later items) folded into the one at `into`.
+pub const Merge = fn(context: usize, into: usize, from: usize) -> void
+
+pub const Range = struct {
+    items: Items
+    context: usize              // used where it is: the call returns after the last item
+    count: usize
+    grain: usize                // the most items a call gets once another thread wants work (0: chosen)
+    gathers: usize              // the bytes of the value each part gathers (0: none)
+    begin: ?Begin
+    merge: ?Merge
+    into: usize                 // where the range's value goes
+    site: usize
+    scope: usize                // these three are the range's own
+    mistake: u32
+    reserved: u32
+}
+
+// Every item run, or those a cancel or an error left: the first error's
+// number, 0 for none. (A cancel is not said here: the caller asks
+// checkpoint.) Between two calls of `items` the arena is put back; only a
+// deadline can cancel the scope around the range meanwhile, so that alone
+// cuts it into pieces.
+pub unsafe blocking(join) fn over(range: *Range) -> u32 {
+    if range.*.gathers != 0 { range.*.begin.?(range.*.context, range.*.into) }
+    const local = mine()
+    const around = if local == 0 { 0 } else { localAt(local).*.scope }
+    const step = if !hasDeadline(around) { range.*.count } else { if range.*.grain == 0 { grainOf(around) } else { range.*.grain } }
+    const before = mark()
+    var low: usize = 0
+    while low < range.*.count {
+        if around != 0 && isCancelled(scopeAt(around)) { return 0 }
+        const high = if range.*.count - low > step { low + step } else { range.*.count }
+        const number = range.*.items(range.*.context, low, high, range.*.into)
+        unsafe { unwind(before) }
+        if number != 0 { return number }
+        low = high
+    }
+    return 0
+}
+
+fn grainOf(scope: usize) -> usize {
+    var address = scope
+    while address != 0 {
+        if scopeAt(address).*.grain != 0 { return scopeAt(address).*.grain }
+        address = scopeAt(address).*.outer
+    }
+    return 1
+}
+
+fn hasDeadline(scope: usize) -> bool {
+    var address = scope
+    while address != 0 {
+        if scopeAt(address).*.deadline != 0 { return true }
+        address = scopeAt(address).*.parent
+    }
+    return false
+}
+
+// ------------------------------------------------- the arena, the threads
+
+// The arena's fill now, and back to it: what was made since is gone. (0 on
+// a foreign thread, whose arena nobody may put back.)
+pub fn mark() -> usize {
+    if mine() == 0 { return 0 }
+    unsafe { return @ptrFromInt(*const usize, @arena().0).* }
+}
+
+pub unsafe fn unwind(to: usize) -> void {
+    if to != 0 { unsafe { @ptrFromInt(*usize, @arena().0).* = to } }
+}
+
+// How many threads a pool would have, and how long one of them waits for
+// work: nothing to do without a pool.
+pub fn configure(workers: usize, retire: usize) -> void { }
+
+// The threads that run tasks beside the ones that spawn them.
+pub fn workers() -> usize { return 0 }
+
+// The calling worker's number, below workers(); workers() and more outside
+// the pool.
+pub fn index() -> usize { return 0 }
+
+// ---------------------------------------------------------------- records
+
+inline fn placeOf(job: *const Job) -> usize { return if job.*.large != 0 { job.*.large } else { @intFromPtr(job) + HEAD } }
+
+inline fn rounded(length: usize) -> usize { return (length + ALIGNMENT - 1) & ~(ALIGNMENT - 1) }
+
+// A record of the scope with room for a result and a context.
+fn takeRecord(scope: *Scope, resultSize: usize, contextSize: usize) -> *Job {
+    var address = scope.*.free
+    if address != 0 {
+        scope.*.free = jobAt(address).*.next
+    } else {
+        address = memory(RECORD)
+        jobAt(address).*.generation = 0
+    }
+    const job = jobAt(address)
+    job.*.generation = if job.*.generation == GENERATIONS { 1 } else { job.*.generation + 1 }
+    job.*.mistake = 0
+    job.*.failure = 0
+    job.*.dropResult = 0
+    job.*.large = 0
+    const length = rounded(resultSize) + rounded(contextSize)
+    if length > RECORD - HEAD {
+        job.*.large = memory(length)
+        job.*.largeLength = length
+    }
+    job.*.result = placeOf(job)
+    job.*.previous = 0
+    job.*.next = scope.*.jobs
+    if scope.*.jobs != 0 { jobAt(scope.*.jobs).*.previous = address }
+    scope.*.jobs = address
+    return job
+}
+
+fn giveRecord(scope: *Scope, job: *Job) -> void {
+    const next = job.*.next
+    const previous = job.*.previous
+    if next != 0 { jobAt(next).*.previous = previous }
+    if previous != 0 { jobAt(previous).*.next = next } else { scope.*.jobs = next }
+    if job.*.dropResult != 0 && job.*.state == DONE { unsafe { @ptrFromInt(Drop, job.*.dropResult)(job.*.result) } }
+    if job.*.large != 0 { unsafe { shared.heap.free(@ptrFromInt([*]u8, job.*.large), job.*.largeLength, ALIGNMENT) } }
+    job.*.state = FREE
+    job.*.next = scope.*.free
+    scope.*.free = @intFromPtr(job)
+}
+
+fn memory(length: usize) -> usize {
+    const block = shared.heap.alloc(length, ALIGNMENT)
+    if block == null { crash.fail("std.task: no memory for a task") }
+    return @intFromPtr(block.?)
+}
+
+fn copy(to: usize, from: usize, length: usize) -> void {
+    var done: usize = 0
+    while done < length {
+        unsafe { @ptrFromInt(*usize, to + done).* = @ptrFromInt(*const usize, from + done).* }
+        done += 8
+    }
+}
