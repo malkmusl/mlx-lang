@@ -6185,6 +6185,19 @@ not happen. A struct, an array or a tuple of owners without a `deinit` of
 its own ends none of its fields' owners, in a task as elsewhere
 (ownership.xml): a task that gives up such a value it captured leaks them
 as any function does.
+*Left to who puts the pool in*: `tools/check_raw_wrappers.sh` lists 15
+places of `task/run.mlx` and 3 of `task.mlx`, helpers that make an address
+of an integer and are no `unsafe fn` (`scopeAt`, `jobAt`, `heldAt`,
+`copy`, ...). LANG 4.7 wants std.task off that list, and the pool's files
+have the same helpers.
+
+*Run* (2026-12-29, on the host): the bootstrap to its fixed point and
+`tools/check_bootstrap.sh`; (Ic) over the list of the trunk's commit before
+steps 20 and 21, 962 items, 0 differ; `run_tasks`, `run_blocks`, `run_borrows`,
+`run_classes`, `run_ownership`, `run_raw_boundary`, `run_threads`,
+`run_inline` and the other runners of the language, `check_copies.sh`,
+`check_lsp.sh` and `check_overflow_report.sh`. *Not run*: anything on
+brixOS and on aarch64.
 
 **22. L6b with S2b: Safe Threads.** *Compiler*: the kind `@Thread`,
 its captures (by move or copy), R5 as **E7008 for thread entries**,
