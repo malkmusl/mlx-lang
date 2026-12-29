@@ -1,0 +1,362 @@
+// A program's tasks as another process sees them (MLX_TASKS=1;
+// std/src/task/watch.mlx, std.taskwatch; docs/internals/threads/
+// SMART-RUNTIME.md 6). The test's program is started again, watched, and
+// builds a tree that stands still until it is told to go on:
+//
+//     main: scope `outer`, holding the lock `ledger` and `rules` for
+//           reading, waiting for the test
+//       holder   a task that opened the scope `inner` and joins
+//         leaf     which waits in the kernel
+//       wanter   a task that waits for `ledger`
+//       turner   tasks that run, on every other worker
+//       queued   one that nobody has begun
+//     courier: a thread of the program's own that waits for an item of
+//           `letters`
+//
+// The reader finds each of them: who runs it, where it was spawned and
+// under which task, what it waits for, since when and where, and who
+// holds that. Then the program goes on and ends, and what it left says
+// so: no task, no scope, each counted; what it lost, and how long the
+// lock was held. The same program without the variable shows nothing.
+const watch = @import("std.taskwatch")
+const support = @import("./support/task_watch.mlx")
+const tasks = @import("./support/task_raw.mlx")
+const raw = @import("std.task.raw")
+const sync = @import("std.sync")
+const shared = @import("std.shared")
+const thread = @import("std.thread")
+const linux = @import("../std/bootstrap/os/linux.mlx")
+const text = @import("../std/bootstrap/text.mlx")
+const time = @import("../std/bootstrap/time.mlx")
+
+const layout = watch.layout
+const WORKERS: usize = 3
+// (One that waits for a lock keeps its place in the pool; those that join
+// or wait in the kernel have others in theirs.)
+const TURNERS: usize = WORKERS - 1
+
+// ---------------------------------------------------- the watched program
+
+const Ledger = sync.Mutex(u64, 3)
+const Rules = sync.RwLock(u64, 2)
+const Letters = sync.Channel(u64)
+
+var ledger = Ledger.init(0)
+var rules = Rules.init(7)
+var letters: usize = 0
+
+var begun: @shared(u32) = 0
+var leafBegun: @shared(u32) = 0
+var goOn: @shared(u32) = 0
+var never: u32 = 0
+var wrongLetter: @shared(u32) = 0
+
+fn began() -> void { _ = @atomicRmw(u32, &begun, add, 1, acq_rel) }
+
+fn until(word: @shared(*u32), count: u32) -> void { while @atomicLoad(u32, word, acquire) < count { _ = time.sleepNanoseconds(100000) } }
+
+// (The place of a task is where this returns to, as with std.task's own.)
+noinline fn spawns(scope: *raw.Scope, run: raw.Run) -> raw.Task {
+    unsafe {
+        const work = raw.Work.{ .run = run, .context = 0, .contextSize = 0, .result = 0, .resultSize = 8, .drop = 0, .dropResult = 0, .site = @ptrFromInt(*const usize, @frameAddress() + 8).*, .reads = 0 }
+        return raw.spawn(scope, &work)
+    }
+}
+
+fn takes(into: *u64) -> sync.ChannelError!void { into.* = try unsafe { @ptrFromInt(*const Letters, letters) }.receive() }
+
+fn courier(argument: usize) -> void {
+    began()
+    var item: u64 = 0
+    @discardError(takes(&item))
+    if item != 5 { @atomicStore(u32, &wrongLetter, 1, release) }
+}
+
+fn leaf(context: usize, result: usize) -> u32 {
+    _ = @atomicRmw(u32, &leafBegun, add, 1, acq_rel)
+    _ = raw.onWord(&never, 0)
+    return 0
+}
+
+fn holder(context: usize, result: usize) -> u32 {
+    var scope: raw.Scope = undefined
+    unsafe { raw.open(&scope, true, 0) }
+    const task = spawns(&scope, leaf)
+    // (Begun by another: this one's join has nothing to run.)
+    until(&leafBegun, 1)
+    began()
+    tasks.put(result, tasks.take(&scope, task, 0))
+    unsafe { return raw.close(&scope) }
+}
+
+fn wanter(context: usize, result: usize) -> u32 {
+    began()
+    var guard = ledger.lock()
+    guard.data().* += 1
+    return 0
+}
+
+fn turner(context: usize, result: usize) -> u32 {
+    began()
+    while @atomicLoad(u32, &goOn, acquire) == 0 { @pause() }
+    return 0
+}
+
+fn queued(context: usize, result: usize) -> u32 { return 0 }
+
+fn builds(scope: *raw.Scope) -> void {
+    _ = spawns(scope, holder)
+    until(&begun, 2)
+    // (A join looks for work of others first: there is none until the
+    // holder and the leaf both wait.)
+    var figures: raw.Figures = undefined
+    raw.figures(&figures)
+    while figures.blocked < 2 {
+        _ = time.sleepNanoseconds(100000)
+        raw.figures(&figures)
+    }
+    _ = spawns(scope, wanter)
+    until(&begun, 3)
+    var one: usize = 0
+    while one < TURNERS {
+        _ = spawns(scope, turner)
+        one += 1
+    }
+    until(&begun, 3 + @intCast(u32, TURNERS))
+    _ = spawns(scope, queued)
+}
+
+fn holdsAndWaits(scope: *raw.Scope) -> void {
+    const held = rules.read()
+    var guard = ledger.lock()
+    builds(scope)
+    // (Long enough for each to be in its wait, not only before it.)
+    _ = time.sleepNanoseconds(30000000)
+    support.tell(support.SAYS)
+    _ = support.hear(support.HEARS)
+    guard.data().* += held.read().*
+}
+
+const Trouble = error { OutOfMemory, Closed, Cancelled }
+
+fn program(wrong: *usize) -> Trouble!void {
+    raw.configure(WORKERS, 0)
+    const channel = try Letters.init(shared.heap, 4)
+    letters = @intFromPtr(&channel)
+    const kept = try sync.Shared(u64).init(shared.heap, 5)
+    var begin = thread.Start.default(courier, 0)
+    var letter: usize = 0
+    while letter < 7 {
+        begin.options.name[letter] = "courier"[letter]
+        letter += 1
+    }
+    var carries: thread.RawThread = undefined
+    if unsafe { thread.spawnRawInto(begin, &carries) } != thread.Spawned.started { return Trouble.OutOfMemory }
+    until(&begun, 1)
+    var scope: raw.Scope = undefined
+    unsafe { raw.open(&scope, true, 0) }
+    holdsAndWaits(&scope)
+    @atomicStore(u32, &goOn, 1, release)
+    _ = @atomicStore(u32, unsafe { @ptrCast(@shared(*u32), &never) }, 1, release)
+    sync.wake(unsafe { @ptrCast(@shared(*u32), &never) }, sync.ALL)
+    var sent: u64 = 0
+    while sent < 3 {
+        try channel.send(5)
+        sent += 1
+    }
+    unsafe { _ = raw.close(&scope) }
+    _ = carries.join()
+    wrong.* = if @atomicLoad(u32, &wrongLetter, acquire) != 0 { 93 } else if kept.get().* == 5 { 0 } else { 91 }
+}
+
+// ------------------------------------------------------------- the reader
+
+var code: watch.Code = undefined
+
+// The task whose site is in `builds` or `holder` and whose thread or
+// state fits: the first live one that `wanted` takes.
+fn threadThat(view: usize, state: u32, kind: u32, into: *watch.Thread) -> u32 {
+    var place: u32 = 1
+    while @intCast(usize, place) <= layout.THREADS {
+        if watch.threadAt(view, place, into) == watch.WHOLE && into.*.state == state && into.*.waitKind == kind { return place }
+        place += 1
+    }
+    return 0
+}
+
+fn tasksIn(view: usize, state: u32) -> usize {
+    var count: usize = 0
+    var place: u32 = 1
+    while @intCast(usize, place) <= layout.TASKS {
+        var task: watch.Task = undefined
+        if watch.taskAt(view, place, &task) == watch.WHOLE && task.state == state { count += 1 }
+        place += 1
+    }
+    return count
+}
+
+fn picture(view: usize) -> usize {
+    const head = watch.headerOf(view)
+    if head.*.state != layout.RUNNING || head.*.target != @intCast(u32, WORKERS) { return 10 }
+    if watch.programName(view).length == 0 || !text.endsWith(watch.programPath(view), watch.programName(view)) { return 11 }
+    watch.openCode(view, &code)
+    if code.segments == 0 { return 12 }
+    // Tasks: holder, leaf, wanter, the turners, and one queued.
+    if watch.count(&head.*.tasks) != @intCast(u64, 4 + TURNERS) || head.*.tasksUnseen != 0 { return 13 }
+    if tasksIn(view, layout.RUNNING_TASK) != 3 + TURNERS || tasksIn(view, layout.QUEUED) != 1 { return 14 }
+
+    // The scopes: outer by the main thread, inner by the holder's task.
+    var outer: u32 = 0
+    var inner: u32 = 0
+    var scope: watch.Scope = undefined
+    var place: u32 = 1
+    while @intCast(usize, place) <= layout.SCOPES {
+        if watch.scopeAt(view, place, &scope) == watch.WHOLE { if scope.parent == 0 && scope.task == 0 { outer = place } else { inner = place } }
+        place += 1
+    }
+    if outer == 0 || inner == 0 { return 20 }
+    if watch.scopeAt(view, outer, &scope) != watch.WHOLE || scope.kind != layout.SCOPE_OF_TASKS || scope.tasks != @intCast(u64, 3 + TURNERS) || !support.stands(view, &code, scope.site, "program", "raw.open") { return 21 }
+    const mainThread = scope.thread
+    var main: watch.Thread = undefined
+    if watch.threadAt(view, mainThread, &main) != watch.WHOLE || main.kind != layout.OTHER || main.state != layout.OWN || !text.startsWith(main.name[0..], "main") { return 22 }
+    if watch.scopeAt(view, inner, &scope) != watch.WHOLE || scope.parent != outer || scope.tasks != 1 || !support.stands(view, &code, scope.site, "holder", "raw.open") { return 23 }
+    const holdersTask = scope.task
+
+    // The holder joins the leaf.
+    var holding: watch.Thread = undefined
+    const joins = threadThat(view, layout.WAITS, layout.FOR_TASK, &holding)
+    if joins == 0 || joins != scope.thread || holding.task != holdersTask || holding.scope != inner { return 30 }
+    if !support.stands(view, &code, holding.waitSite, "holder", "raw.join") && !support.stands(view, &code, holding.waitSite, "take", "raw.join") { return 31 }
+    var task: watch.Task = undefined
+    if watch.taskAt(view, holdersTask, &task) != watch.WHOLE || task.state != layout.RUNNING_TASK || task.ranOn != joins || task.spawner != mainThread || task.scope != outer || task.parent != 0 || !support.stands(view, &code, task.site, "builds", "") { return 32 }
+    const leafs = holding.waitTask
+    if watch.taskAt(view, leafs, &task) != watch.WHOLE || task.state != layout.RUNNING_TASK || task.parent != holdersTask || task.spawner != joins || task.scope != inner || !support.stands(view, &code, task.site, "holder", "") { return 33 }
+
+    // The leaf waits in the kernel, the courier for a letter.
+    var waits: watch.Thread = undefined
+    const sleeps = threadThat(view, layout.WAITS, layout.FOR_KERNEL, &waits)
+    if sleeps == 0 || sleeps != task.ranOn || waits.task != leafs || !support.stands(view, &code, waits.waitSite, "leaf", "raw.onWord") { return 39 }
+    if threadThat(view, layout.WAITS, layout.FOR_THREAD, &waits) == 0 || waits.kind != layout.OTHER || waits.task != 0 || waits.waitObject == 0 || !text.startsWith(waits.name[0..], "courier") || !support.stands(view, &code, waits.waitSite, "takes", "Channel.receive") { return 40 }
+
+    // The wanter waits for the lock that the main thread holds.
+    const wants = threadThat(view, layout.WAITS, layout.FOR_LOCK, &waits)
+    if wants == 0 || waits.waitTask != 1 || !support.stands(view, &code, waits.waitSite, "wanter", "Mutex.lock") { return 41 }
+    if waits.since < head.*.started || waits.since + 20000000 > @intCast(u64, time.monotonicNanoseconds()) { return 42 }
+    if main.heldCount != 2 || main.held[0].level != 2 | layout.READING || main.held[1].level != 3 || main.held[1].object != waits.waitObject { return 43 }
+    if !support.stands(view, &code, main.held[1].site, "holdsAndWaits", "Mutex.lock") || !support.stands(view, &code, main.held[0].site, "holdsAndWaits", "RwLock.read") { return 44 }
+
+    // The turners run, and the last task is nobody's yet.
+    var running: usize = 0
+    var resting: usize = 0
+    place = 1
+    while @intCast(usize, place) <= layout.THREADS {
+        if watch.threadAt(view, place, &waits) == watch.WHOLE {
+            if waits.state == layout.RUNS && waits.depth == 1 { running += 1 }
+            if waits.kind == layout.WORKER { resting += 1 }
+        }
+        place += 1
+    }
+    if running != TURNERS || resting < 3 + TURNERS { return 46 }
+
+    // The value nobody ended.
+    var values: usize = 0
+    var index: usize = 0
+    while index < layout.VALUES {
+        var value: watch.Value = undefined
+        if watch.valueAt(view, index, &value) == watch.WHOLE {
+            if value.kind != layout.SHARED || value.bytes != 8 || !support.stands(view, &code, value.site, "program", "Shared.init") { return 47 }
+            values += 1
+        }
+        index += 1
+    }
+    return if values == 1 { 0 } else { 48 }
+}
+
+// The system's own list of the same threads: one a line of ours that
+// lives, by the ids.
+fn systemThreads(view: usize, pid: usize) -> usize {
+    var listed: [64]watch.SystemThread = undefined
+    const count = watch.threads(pid, listed[0..64])
+    var place: u32 = 1
+    var matched: usize = 0
+    while @intCast(usize, place) <= layout.THREADS {
+        var one: watch.Thread = undefined
+        if watch.threadAt(view, place, &one) == watch.WHOLE {
+            var at: usize = 0
+            while at < count && listed[at].id != one.id { at += 1 }
+            if at == count { return 50 }
+            // (A turner is on a processor or ready, the others sleep.)
+            if one.state == layout.WAITS && listed[at].state != watch.system.SLEEPS { return 51 }
+            if one.state == layout.RUNS && listed[at].state != watch.system.RUNS { return 52 }
+            matched += 1
+        }
+        place += 1
+    }
+    return if matched == count { 0 } else { 53 }
+}
+
+// What is left when the program is over.
+fn afterwards(view: usize) -> usize {
+    const head = watch.headerOf(view)
+    if head.*.state != layout.ENDED || head.*.ended <= head.*.started { return 60 }
+    if tasksIn(view, layout.RUNNING_TASK) + tasksIn(view, layout.QUEUED) != 0 { return 61 }
+    var place: u32 = 1
+    var scope: watch.Scope = undefined
+    while @intCast(usize, place) <= layout.SCOPES {
+        if watch.scopeAt(view, place, &scope) != watch.FREE { return 62 }
+        place += 1
+    }
+    // One letter was received and two were left when the channel ended;
+    // the Shared's handle was still there.
+    if head.*.lost[layout.LOST_ITEM] != 2 || head.*.lost[layout.LOST_SEND] != 0 { return 63 }
+    if head.*.valuesMade != 1 || head.*.valuesEnded != 1 { return 64 }
+    var held = false
+    var wanted = false
+    var left = false
+    place = 1
+    while @intCast(usize, place) <= layout.SITES {
+        var site: watch.Site = undefined
+        if watch.siteAt(view, place, &site) == watch.WHOLE {
+            if site.kind == layout.AT_LOCK && support.stands(view, &code, place, "holdsAndWaits", "Mutex.lock") { held = site.count == 1 && site.contended == 0 && site.longestHeld >= 30000000 }
+            if site.kind == layout.AT_LOCK && support.stands(view, &code, place, "wanter", "Mutex.lock") { wanted = site.count == 1 && site.contended == 1 && site.longest >= 30000000 }
+            if site.kind == layout.AT_LOSS + @intCast(u32, layout.LOST_ITEM) { left = site.count == 2 && support.stands(view, &code, place, "program", "Channel.deinit") }
+        }
+        place += 1
+    }
+    return if !held { 65 } else if !wanted { 66 } else if !left { 67 } else { 0 }
+}
+
+fn reader() -> usize {
+    var other: support.Other = undefined
+    if !support.start("program", true, &other) { return 1 }
+    if !support.hear(other.from) { return 2 }
+    const view = support.openWithin(other.pid)
+    if view == 0 { return 3 }
+    var answer = picture(view)
+    if answer == 0 { answer = systemThreads(view, @bitCast(usize, other.pid)) }
+    support.tell(other.into)
+    const status = support.end(&other)
+    if answer != 0 { return answer }
+    if status != 0 { return 4 }
+    answer = afterwards(view)
+    watch.close(view)
+    if answer != 0 { return answer }
+
+    // Without the variable nobody finds anything.
+    if !support.start("program", false, &other) { return 5 }
+    if !support.hear(other.from) { return 6 }
+    if watch.openPid(@bitCast(usize, other.pid)) != 0 { return 7 }
+    support.tell(other.into)
+    return if support.end(&other) == 0 { 13 } else { 8 }
+}
+
+pub fn main(arguments: [][*]const u8) -> usize {
+    if arguments.length < 2 { return support.inDirectory("reader") }
+    support.fromEnvironment(arguments)
+    const role = text.cString(arguments[1])
+    if text.same(role, "reader") { return reader() }
+    if !text.same(role, "program") { return 255 }
+    var wrong: usize = 92
+    @discardError(program(&wrong))
+    return wrong
+}

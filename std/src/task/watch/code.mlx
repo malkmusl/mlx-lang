@@ -1,0 +1,181 @@
+// The names of the places a watched program shows as addresses
+// (layout.mlx, Site.frames; Task.body), from its own file: the names a
+// crash report gives its frames.
+//
+// The program tells where its file is (Header.path). A program is linked
+// at its place (ET_EXEC), so an address is the file's own; one outside
+// what the file has loaded is a shared object's or no code, and has no
+// name here. A file written after the program started is another program:
+// nothing is named from it.
+const crash = @import("../../crash.mlx")
+const fs = @import("../../../bootstrap/fs.mlx")
+const text = @import("../../../bootstrap/text.mlx")
+const layout = @import("./layout.mlx")
+
+pub const NAMED_SIZE: usize = crash.NAMED_SIZE
+
+const SEGMENTS: usize = 8
+const PATH_ROOM: usize = layout.PATH + 1
+
+pub const Code = struct {
+    segments: usize             // 0: nothing can be named
+    changed: bool               // the file is newer than the program's start
+    from: [8]u64                // the addresses of what is loaded, and where in the file each begins
+    to: [8]u64
+    offset: [8]u64
+    path: [1025]u8
+}
+
+// The file at `path`, whose program started `startedSeconds` after 1970.
+pub fn open(path: []const u8, startedSeconds: u64, into: *Code) -> void {
+    into.*.segments = 0
+    into.*.changed = false
+    if path.length == 0 || path.length >= PATH_ROOM { return }
+    crash.forgetProgramFile()
+    const file_path = text.zeroTerminated(&into.*.path, PATH_ROOM, path)
+    const file = fs.open(file_path, fs.READ_ONLY, 0)
+    if !fs.isValid(file) { return }
+    var status: fs.Stat = undefined
+    if fs.fileStatus(file, &status) == 0 && status.modifiedSeconds > 0 && @bitCast(u64, status.modifiedSeconds) > startedSeconds + 1 {
+        into.*.changed = true
+    } else {
+        readSegments(file, into)
+    }
+    _ = fs.close(file)
+}
+
+fn readSegments(file: fs.File, into: *Code) -> void {
+    var head: [64]u8 = undefined
+    if fs.pread(file, &head, 64, 0) != 64 || head[0] != 127 || head[1] != 69 || head[2] != 76 || head[3] != 70 || head[4] != 2 || head[16] != 2 || head[17] != 0 { return }
+    const start = number(&head, 32)
+    const count = @intCast(usize, head[56]) | @intCast(usize, head[57]) << 8
+    if count > 64 { return }
+    var segment: [56]u8 = undefined
+    var at: usize = 0
+    while at < count && into.*.segments < SEGMENTS {
+        if fs.pread(file, &segment, 56, @intCast(usize, start) + at * 56) != 56 { return }
+        at += 1
+        // (PT_LOAD, and what is in the file of it.)
+        if segment[0] != 1 || segment[1] != 0 || segment[2] != 0 || segment[3] != 0 { continue }
+        const from = number(&segment, 16)
+        into.*.offset[into.*.segments] = number(&segment, 8)
+        into.*.from[into.*.segments] = from
+        into.*.to[into.*.segments] = from +% number(&segment, 32)
+        into.*.segments += 1
+    }
+}
+
+fn number(bytes: [*]const u8, at: usize) -> u64 {
+    var value: u64 = 0
+    var index: usize = 8
+    while index > 0 {
+        index -= 1
+        value = value << 8 | @intCast(u64, bytes[at + index])
+    }
+    return value
+}
+
+// The function at `address` as path:line:name+0xOFFSET, into `into`
+// (NAMED_SIZE bytes): its length, 0 when it has none. `exact`: the place
+// itself; else a return address, which is after the call it belongs to.
+pub fn name(code: *const Code, address: u64, exact: bool, into: [*]u8) -> usize {
+    const place = if exact { address } else { address -% 1 }
+    var at: usize = 0
+    while at < code.*.segments {
+        if place >= code.*.from[at] && place < code.*.to[at] {
+            var length: usize = 0
+            const path: [*]const u8 = &code.*.path
+            return if crash.nameInProgramFile(path, @intCast(usize, place - code.*.from[at] + code.*.offset[at]), exact, into, &length) { length } else { 0 }
+        }
+        at += 1
+    }
+    return 0
+}
+
+// Whether a frame's name is one of the code that waits, locks and spawns
+// for a program: what called it is the place to show.
+pub fn isMachinery(frame: []const u8) -> bool {
+    return text.startsWith(frame, "std/src/task") || text.startsWith(frame, "std/src/sync") || text.startsWith(frame, "std/src/shared") || text.startsWith(frame, "std/bootstrap/thread")
+}
+
+// A site's place in the program, and what of std's was called there.
+pub const Place = struct {
+    length: usize
+    byLength: usize
+    name: [512]u8               // path:line:function+0xOFFSET of the program's own code
+    by: [64]u8                  // as `Channel.receive`; empty: nothing of std's was
+}
+
+pub fn placeName(place: *const Place) -> []const u8 {
+    const bytes: [*]const u8 = &place.*.name
+    return bytes[0..place.*.length]
+}
+
+pub fn placeBy(place: *const Place) -> []const u8 {
+    const bytes: [*]const u8 = &place.*.by
+    return bytes[0..place.*.byLength]
+}
+
+pub fn placeOf(code: *const Code, site: *const layout.Site, into: *Place) -> void {
+    into.*.length = 0
+    into.*.byLength = 0
+    var named: [NAMED_SIZE]u8 = undefined
+    const bytes: [*]u8 = &named
+    var at: usize = 0
+    while at < layout.FRAMES && site.*.frames[at] != 0 {
+        const length = name(code, site.*.frames[at], false, bytes)
+        at += 1
+        if length == 0 { continue }
+        const frame = bytes[0..length]
+        // (Without a frame of the program's own the outermost of std's.)
+        into.*.length = text.append(&into.*.name, 0, 512, frame)
+        if !isMachinery(frame) { return }
+        into.*.byLength = callee(frame, &into.*.by)
+    }
+}
+
+// `Channel.receive` of "std/src/sync/channel.mlx:218:Channel(u64).receive+0x1f",
+// a type's method; `raw.join` of "std/src/task/raw.mlx:79:join+0x1f", a
+// module's function.
+fn callee(frame: []const u8, into: [*]u8) -> usize {
+    var stem: usize = 0
+    var at: usize = 0
+    while at < frame.length && frame[at] != 58 {
+        if frame[at] == 47 { stem = at + 1 }
+        at += 1
+    }
+    const module = if text.endsWith(frame[stem..at], ".mlx") { frame[stem..at - 4] } else { frame[stem..at] }
+    at += 1
+    while at < frame.length && frame[at] != 58 { at += 1 }
+    if at >= frame.length { return 0 }
+    at += 1
+    const isMethod = isDotted(frame[at..frame.length])
+    var length: usize = 0
+    if !isMethod {
+        length = text.append(into, 0, 64, module)
+        length = text.append(into, length, 64, ".")
+    }
+    // (What a generic type was made with is left out.)
+    var depth: usize = 0
+    while at < frame.length && length < 64 && (depth != 0 || frame[at] != 43 && frame[at] != 32) {
+        if frame[at] == 40 { depth += 1 }
+        if depth == 0 {
+            into[length] = frame[at]
+            length += 1
+        }
+        if frame[at] == 41 && depth != 0 { depth -= 1 }
+        at += 1
+    }
+    return length
+}
+
+fn isDotted(name_: []const u8) -> bool {
+    var depth: usize = 0
+    for byte in name_ {
+        if byte == 40 { depth += 1 }
+        if byte == 41 && depth != 0 { depth -= 1 }
+        if depth == 0 && byte == 46 { return true }
+        if depth == 0 && byte == 43 { return false }
+    }
+    return false
+}
