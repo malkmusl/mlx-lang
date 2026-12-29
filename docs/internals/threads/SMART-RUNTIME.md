@@ -1191,6 +1191,18 @@ the code is right, for these reasons:
   not know of the pool's: on a worker the signal's default action would
   end it. And a worker started by a thread that blocks everything still
   hears a cancel (test 960).
+- **A fork** takes std's own words first (`std.thread`'s `aroundFork`,
+  from the program's first thread on): the pool's, the registry's, the
+  heap's. The child has one thread and a pool without workers. The
+  deques and records of the parent's other threads are dropped, unread;
+  its own thread's queued jobs stay. What other threads held or left in
+  the scopes the child's thread is in is taken out of them (`tree.alone`).
+  A job that ran on another thread is noted (`jobs.noteStrays`, before
+  the child's first worker or its first park) and its join ends the
+  child with a report. The one gap: a scope of a worker's that lies
+  under a job it stole while it joined, and is no ancestor of that job's
+  scope, may keep its word held when that job forks and the child goes
+  on past it.
 - **A program ends when `main` returns**, whatever threads it has: the
   start code calls `exit_group` (231; 94 on aarch64), not `exit`.
   Without it a pool's parked workers kept every program alive for a

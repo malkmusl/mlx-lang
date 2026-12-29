@@ -10,7 +10,8 @@
 #     them;
 #   - threads/task_checks: the reports of a program that breaks in a task
 #     (that it was one and where it was spawned, both arenas' sizes, whose
-#     arena an address is in), and what the debug runs find: a followed
+#     arena an address is in), of a forked child that joins a task of its
+#     parent's other threads, and what the debug runs find: a followed
 #     address of an ended task's value, a write to a freed block, a turn
 #     under a task that reads its values, a task on another thread's
 #     scope. Each of those ends quietly without the variable.
@@ -85,6 +86,8 @@ while [[ $run_index -lt $runs ]]; do
         says arena "in the values' arena of thread [1-9][0-9]*$"
         run turns 13 MLX_THREAD_CHECK=$level "$work/task_checks" turns
         run boundary 13 MLX_THREAD_CHECK=$level "$work/task_checks" boundary
+        run forked 13 MLX_THREAD_CHECK=$level "$work/task_checks" forked
+        says forked ': failed: std.task: a forked child waits for a task that ran on another thread of its parent'
     done
     for name in value block turn scope; do run "$name.quiet" 13 "$work/task_checks" $name; done
     run value 139 MLX_THREAD_CHECK=1 "$work/task_checks" value

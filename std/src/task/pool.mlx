@@ -136,6 +136,7 @@ fn prepare() -> void {
         if workers == 0 { workers = fromEnvironment("MLX_TASK_WORKERS") }
         if workers == 0 { workers = if allowed > 1 { allowed - 1 } else { 1 } }
         checks.begin(fromEnvironment("MLX_THREAD_CHECK") != 0)
+        threads.poolsFork = aroundFork
         if @atomicLoad(usize, &retireAfter, monotonic) == 0 { @atomicStore(usize, &retireAfter, RETIRE_AFTER, monotonic) }
         // (With one processor a spin only keeps from running whoever it
         // waits for.)
@@ -211,6 +212,82 @@ fn shake() -> void {
 pub fn workerTarget() -> usize {
     prepared()
     return @intCast(usize, target(@atomicLoad(u64, &state, acquire)))
+}
+
+// ------------------------------------------------------------------ a fork
+
+// 1: a forked child whose records noteStrays has not seen.
+var strays: @shared(u32) = 0
+
+// The pool in a process that forks (std.thread's aroundFork). Its words
+// are held over the fork; the child has one thread, and a pool without
+// workers but for that one, when it was a worker:
+//   - jobs that other threads had queued are not run in the child, which
+//     would do their work twice: the parent does it. What its own thread
+//     had queued stays, and runs at its join, or on the worker the next
+//     spawn brings;
+//   - a job that ran on another thread never ends in the child: whoever
+//     joins it, the end of its scope too, is told so by a report
+//     (parkOn). A child that calls execve or exits joins none;
+//   - the records and deques other threads worked on are left as they
+//     are, and their places start afresh.
+fn aroundFork(moment: u32) -> void {
+    if moment == threads.FORK_BEFORE {
+        words.lockWord(&configuring)
+        words.lockWord(&stack)
+        words.lockWord(&common)
+        return
+    }
+    var signals: usize = 0
+    var worker = false
+    if moment == threads.FORK_CHILD {
+        const address = locals.mine()
+        worker = address != 0 && locals.at(address).*.worker != 0
+        if worker { signals = ownerOf(locals.at(address).*.owner).*.signals }
+        alone(address, worker)
+    }
+    words.unlockWord(&common)
+    words.unlockWord(&stack)
+    words.unlockWord(&configuring)
+    // (The child of a task that runs a program: with the program's
+    // signals, not a worker's.)
+    if worker { system.signalsBack(signals) }
+}
+
+fn alone(address: usize, worker: bool) -> void {
+    const own = if address == 0 { 0 } else { locals.at(address).*.owner }
+    var index: usize = 0
+    while index < OWNERS {
+        const owner = ownerAt(index)
+        index += 1
+        if index > @intCast(usize, unsafe { places }) && index <= MOST_WORKERS || @intFromPtr(owner) == own { continue }
+        deques.forget(&owner.*.deque)
+        owner.*.slab = jobs.Slab.{ .free = [3]u32{ 0, 0, 0 }, .fresh = [3]u32{ 0, 0, 0 }, .end = [3]u32{ 0, 0, 0 }, .out = 0 }
+        owner.*.live = 0
+        owner.*.stacked = 0
+    }
+    const count: u32 = if worker { 1 } else { 0 }
+    unsafe {
+        parkedCount = 0
+        live = count
+        running = count
+        slots = 0
+    }
+    if own != 0 && !worker { @atomicStore(u32, &slots, @intCast(u32, 1) << @intCast(u5, ownerOf(own).*.number - @intCast(u32, MOST_WORKERS)), monotonic) }
+    @atomicStore(u32, &searching, 0, monotonic)
+    @atomicStore(u64, &state, @atomicLoad(u64, &state, monotonic) & TARGET * 0xFFFF | @intCast(u64, count) * ACTIVE, seq_cst)
+    @atomicStore(u32, &strays, 1, monotonic)
+    if address == 0 { return }
+    locals.at(address).*.id = threads.id()
+    tree.alone(locals.at(address))
+}
+
+// Before the child's first thread but one, and before its first wait for
+// a job.
+fn lookForStrays() -> void {
+    if @atomicLoad(u32, &strays, monotonic) == 0 { return }
+    @atomicStore(u32, &strays, 0, monotonic)
+    jobs.noteStrays()
 }
 
 // ------------------------------------------------------- a place of one's own
@@ -323,6 +400,7 @@ inline fn countIn() -> void {
 // The word is held over the start, so that two pushes start one worker
 // and no push relies on a start that may fail.
 fn start() -> bool {
+    lookForStrays()
     if unsafe { live >= bound } { return false }
     var index: usize = 0
     while index < MOST_WORKERS && ownerAt(index).*.live != 0 { index += 1 }
@@ -765,6 +843,8 @@ fn help(local: *Local, job: *Job) -> bool {
 fn parkOn(local: *Local, job: *Job) -> void {
     const scope = tree.at(job.*.scope)
     var deadline = scope.*.deadline
+    lookForStrays()
+    if @atomicLoad(u16, &job.*.ranOn, monotonic) == jobs.ELSEWHERE && !jobs.ended(@atomicLoad(u32, &job.*.state, acquire)) { mistaken("std.task: a forked child waits for a task that ran on another thread of its parent: it has no such thread (a child ends, or runs a program, before it joins its parent's tasks)") }
     beginBlock(local)
     while true {
         const seen = @atomicLoad(u32, &job.*.state, acquire)
