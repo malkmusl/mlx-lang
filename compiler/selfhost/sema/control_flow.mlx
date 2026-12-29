@@ -12,8 +12,10 @@ const classes = @import("./classes.mlx")
 const mismatch = @import("./mismatch.mlx")
 const array_lengths = @import("./array_lengths.mlx")
 const comptime_faults = @import("./comptime_faults.mlx")
+const predicates = @import("./predicates.mlx")
 const builtins = @import("../builtins.mlx")
 const ownership_table = @import("./ownership_table.mlx")
+const block_table = @import("./block_table.mlx")
 
 pub const Buffer = lexer.Buffer
 pub const Node = ast.Node
@@ -62,8 +64,124 @@ fn isVoid(types: *TypeStore, type_id: usize) -> bool {
 pub fn allowsFallthrough(types: *TypeStore, return_type: usize) -> bool {
     const value = types_module.get(types, return_type)
     if value.*.kind == types_module.Kind.void_type { return true }
+    if isOpenResult(types, return_type) { return true }
     if value.*.kind == types_module.Kind.error_union { return isVoid(types, value.*.rhs) }
     return false
+}
+
+// The result of a block whose type is still to be found: `anytype`, alone
+// or as what an error union holds (readBody). What its `return`s give is
+// taken down here instead of being compared with a type.
+var open_result: usize = 0
+var open_conflict = false
+
+fn isOpenResult(types: *TypeStore, return_type: usize) -> bool {
+    var target = types_module.get(types, return_type)
+    if target.*.kind == types_module.Kind.error_union { target = types_module.get(types, target.*.rhs) }
+    return target.*.kind == types_module.Kind.anytype_type
+}
+
+// One more value the block returns, of the type `found`: the result is
+// the type that takes them all.
+fn openResult(types: *TypeStore, found: usize) -> void {
+    if found == 0 || types_module.get(types, found).*.kind == types_module.Kind.noreturn_type { return }
+    if open_result == 0 || types_module.isCoercible(types, open_result, found) {
+        open_result = found
+    } else if !types_module.isCoercible(types, found, open_result) {
+        open_conflict = true
+    }
+}
+
+pub const Body = struct {
+    errors: usize
+    // Its one statement is an expression, whose value it gives.
+    yields: bool
+    // The result found, where the one asked for was open; 0 when its
+    // values have no type in common.
+    result: usize
+}
+
+// The body of a block literal, a function of its own whose parameters are
+// in `scope`: `return` leaves the block, no `break` and no `continue`
+// does, and a body that is one expression gives that expression's value
+// (spec/00-language/blocks.xml, Body). `return_type` may be open
+// (isOpenResult).
+pub fn readBody(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, scope: *Scope, body_index: usize, return_type: usize) -> Body {
+    var labels: [MAX_LOOPS]usize = undefined
+    var ended: [MAX_LOOPS]bool = undefined
+    var index: usize = 0
+    while index < MAX_LOOPS {
+        labels[index] = loop_labels[index]
+        ended[index] = loop_ended[index]
+        index += 1
+    }
+    const breaks = breaks_analyzed
+    const unselected = unselected_depth
+    const result = open_result
+    const conflict = open_conflict
+    open_result = 0
+    open_conflict = false
+    unselected_depth = 0
+    const value = yieldedValue(source, path, tokens, nodes, types, symbols, scope, body_index, return_type)
+    const flow = if value != ast.NONE {
+        returnStatement(source, path, tokens, nodes, types, symbols, scope, ast_store.Store.get(nodes, value), value, return_type, 0)
+    } else {
+        block(source, path, tokens, nodes, types, symbols, scope, body_index, return_type, 0)
+    }
+    var errors = flow.0
+    const void_type = types_module.primitive(types, types_module.Kind.void_type)
+    if errors == 0 && !flow.1 {
+        if isOpenResult(types, return_type) {
+            openResult(types, void_type)
+        } else if !allowsFallthrough(types, return_type) {
+            reportAt(source, path, tokens, ast_store.Store.get(nodes, body_index), "this block gives a value, and its body ends without one")
+            errors += 1
+        }
+    }
+    const found = if open_conflict { 0 } else { open_result }
+    if errors == 0 && isOpenResult(types, return_type) && found == 0 {
+        reportAt(source, path, tokens, ast_store.Store.get(nodes, body_index), "the values this block returns have no type in common")
+        errors += 1
+    }
+    open_result = result
+    open_conflict = conflict
+    unselected_depth = unselected
+    breaks_analyzed = breaks
+    index = 0
+    while index < MAX_LOOPS {
+        loop_labels[index] = labels[index]
+        loop_ended[index] = ended[index]
+        index += 1
+    }
+    return Body.{ .errors = errors, .yields = value != ast.NONE, .result = found }
+}
+
+// The expression whose value the body `body_index` gives: its one
+// statement, where that is an expression and the block gives a value; NONE
+// for every other body. (An assignment is no value: `total += x` in a
+// block whose result is open gives nothing. An error union in a block that
+// may fail is its result, so that `{ work(x) }` passes the error on.)
+fn yieldedValue(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, scope: *Scope, body_index: usize, return_type: usize) -> usize {
+    const body = ast_store.Store.get(nodes, body_index)
+    if body.tag != ast.Tag.block || body.rhs != 1 { return ast.NONE }
+    const statement = ast_store.Store.get(nodes, body.lhs)
+    const tag = statement.tag
+    const is_value = tag == ast.Tag.identifier || tag == ast.Tag.call_expression || tag == ast.Tag.field_expression || tag == ast.Tag.index_expression || tag == ast.Tag.slice_expression || tag == ast.Tag.unary_expression || tag == ast.Tag.binary_expression || tag == ast.Tag.builtin_call || tag == ast.Tag.unsafe_expression || tag == ast.Tag.aggregate_literal || tag == ast.Tag.array_literal || tag == ast.Tag.tuple_literal || tag == ast.Tag.integer_literal || tag == ast.Tag.float_literal || tag == ast.Tag.string_literal || tag == ast.Tag.character_literal || tag == ast.Tag.boolean_literal || tag == ast.Tag.null_literal
+    if !is_value { return ast.NONE }
+    if tag == ast.Tag.binary_expression && predicates.isAssignment(lexer.tokenAt(tokens, statement.mainToken).kind) { return ast.NONE }
+    if tag == ast.Tag.builtin_call {
+        const kind = builtins.lookup(source, tokens, statement.mainToken)
+        if kind == builtins.Kind.setEvalBranchQuota || kind == builtins.Kind.compileError { return ast.NONE }
+    }
+    const wanted = types_module.get(types, return_type)
+    if wanted.*.kind == types_module.Kind.void_type { return ast.NONE }
+    if !isOpenResult(types, return_type) && !allowsFallthrough(types, return_type) { return body.lhs }
+    const value = declarations.expressionWithReturn(source, path, tokens, nodes, types, symbols, scope, body.lhs, return_type)
+    if value.0 == 0 { return ast.NONE }
+    const found = types_module.get(types, value.0).*.kind
+    if found == types_module.Kind.void_type || found == types_module.Kind.noreturn_type { return ast.NONE }
+    if !isOpenResult(types, return_type) && found != types_module.Kind.error_union { return ast.NONE }
+    return body.lhs
 }
 
 fn bindLocal(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, scope: *Scope, declaration: usize, return_type: usize) -> usize {
@@ -84,6 +202,10 @@ fn bindLocal(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeS
     // type of `undefined` and `var x: Mising = 5` that of 5, and the
     // declaration passed. Only `[_]T` asks for the initializer's type.
     // The statement says what is wrong with the type (analyzeStatement).
+    if isBlockLiteral(nodes, node.rhs) {
+        classes.fail(source, path, tokens, ast_store.Store.get(nodes, node.rhs).mainToken, diagnostic.Code.invalid_block_use, classes.BLOCK_STORED)
+        return 1
+    }
     if node.lhs != ast.NONE && declared_type == 0 && !declarations.isInferredArray(source, tokens, nodes, node.lhs) { return 1 }
     const inferred = declarations.expressionWithReturn(source, path, tokens, nodes, types, symbols, scope, node.rhs, return_type)
     // (`[_]T`: an array of T's length, from an initializer that is one.)
@@ -93,6 +215,10 @@ fn bindLocal(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeS
     }
     if declared_type == 0 { declared_type = inferred.0 }
     if declared_type == 0 { return 1 }
+    if types_module.isBlock(types, declared_type) || types_module.isBlock(types, inferred.0) {
+        classes.fail(source, path, tokens, node.mainToken, diagnostic.Code.invalid_block_use, classes.BLOCK_STORED)
+        return 1
+    }
     // (`undefined` where no such value may be made up: sema/classes.mlx.)
     classes.flows(source, path, tokens, nodes, types, symbols, node.rhs, inferred.0, declared_type)
     var errors: usize = 0
@@ -135,6 +261,10 @@ fn bindLocal(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeS
     return errors
 }
 
+fn isBlockLiteral(nodes: *NodeStore, node_index: usize) -> bool {
+    return node_index != ast.NONE && ast_store.Store.get(nodes, node_index).tag == ast.Tag.block_literal
+}
+
 fn bindCapture(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, scope: *Scope, capture_index: usize, capture_type: usize) -> usize {
     const capture_node = ast_store.Store.get(nodes, capture_index)
     const token = lexer.tokenAt(tokens, capture_node.mainToken)
@@ -147,19 +277,27 @@ fn bindCapture(source: []const u8, path: []const u8, tokens: Buffer, nodes: *Nod
     return 0
 }
 
-fn analyzeReturn(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, scope: *Scope, node: Node, return_type: usize) -> usize {
+fn analyzeReturn(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, scope: *Scope, node: Node, value: usize, return_type: usize) -> usize {
     var target = return_type
     const return_value = types_module.get(types, return_type)
     if return_value.*.kind == types_module.Kind.error_union { target = return_value.*.rhs }
-    if node.rhs == ast.NONE {
+    if value == ast.NONE {
+        if isOpenResult(types, return_type) {
+            openResult(types, types_module.primitive(types, types_module.Kind.void_type))
+            return 0
+        }
         if isVoid(types, target) { return 0 }
         return 1
     }
-    const actual = declarations.expressionWithReturn(source, path, tokens, nodes, types, symbols, scope, node.rhs, return_type)
+    if isBlockLiteral(nodes, value) {
+        classes.fail(source, path, tokens, ast_store.Store.get(nodes, value).mainToken, diagnostic.Code.invalid_block_use, "a block cannot be returned")
+        return 1
+    }
+    const actual = declarations.expressionWithReturn(source, path, tokens, nodes, types, symbols, scope, value, return_type)
     if actual.0 == 0 { return 1 }
-    classes.flows(source, path, tokens, nodes, types, symbols, node.rhs, actual.0, target)
+    classes.flows(source, path, tokens, nodes, types, symbols, value, actual.0, target)
     if types_module.get(types, actual.0).*.copyability != types_module.Copyability.copyable && !types_module.holdsSharedPlace(types, actual.0) {
-        const result_node = ast_store.Store.get(nodes, node.rhs)
+        const result_node = ast_store.Store.get(nodes, value)
         if result_node.tag == ast.Tag.identifier || result_node.tag == ast.Tag.field_expression {
             reportCodeAt(source, path, tokens, result_node, diagnostic.Code.copy_noncopy, "non-copyable return value requires @move")
             const result_token = lexer.tokenAt(tokens, result_node.mainToken)
@@ -167,11 +305,21 @@ fn analyzeReturn(source: []const u8, path: []const u8, tokens: Buffer, nodes: *N
             return 1
         }
     }
-    if declarations.liftsToImmutable(source, path, tokens, nodes, types, symbols, scope, node.rhs, actual.0, target, return_type) { return 0 }
+    if declarations.liftsToImmutable(source, path, tokens, nodes, types, symbols, scope, value, actual.0, target, return_type) { return 0 }
     // A function typed `!T` fails with an error of any set, written out as
     // well as passed on by `try`.
     if types_module.isOpenErrorUnion(types, return_type) && types_module.get(types, actual.0).*.kind == types_module.Kind.error_set { return 0 }
-    if mismatch.say(source, path, tokens, nodes, types, symbols, node.rhs, actual.0, return_type) { return 1 }
+    if types_module.isBlock(types, actual.0) {
+        classes.fail(source, path, tokens, ast_store.Store.get(nodes, value).mainToken, diagnostic.Code.invalid_block_use, "a block cannot be returned")
+        return 1
+    }
+    if isOpenResult(types, return_type) {
+        const given = types_module.get(types, actual.0)
+        const holds_error = given.*.kind == types_module.Kind.error_union && types_module.get(types, return_type).*.kind == types_module.Kind.error_union
+        openResult(types, if holds_error { given.*.rhs } else { actual.0 })
+        return 0
+    }
+    if mismatch.say(source, path, tokens, nodes, types, symbols, value, actual.0, return_type) { return 1 }
     return 0
 }
 
@@ -279,6 +427,18 @@ fn noteBreak(source: []const u8, tokens: Buffer, label_token: usize, loop_depth:
     }
 }
 
+// Whether a `break` or a `continue` of the label `label_token` (NONE for
+// one without) at `loop_depth` names no loop of the block it stands in.
+fn leavesLiteral(source: []const u8, tokens: Buffer, label_token: usize, loop_depth: usize) -> bool {
+    if label_token == ast.NONE { return loop_depth == 0 }
+    var depth = loop_depth
+    while depth > 0 {
+        depth -= 1
+        if depth >= MAX_LOOPS || (loop_labels[depth] != ast.NONE && sameTokenText(source, tokens, label_token, loop_labels[depth])) { return false }
+    }
+    return true
+}
+
 fn isTrueLiteral(source: []const u8, tokens: Buffer, nodes: *NodeStore, node_index: usize) -> bool {
     if node_index == ast.NONE { return false }
     const node = ast_store.Store.get(nodes, node_index)
@@ -294,7 +454,13 @@ fn breakWords(tokens: Buffer, nodes: *NodeStore, block_index: usize) -> usize {
     var count: usize = 0
     var index = block_node.mainToken
     while index < block_node.endToken {
-        if lexer.tokenAt(tokens, index).kind == lexer.Kind.keyword_break { count += 1 }
+        const kind = lexer.tokenAt(tokens, index).kind
+        if kind == lexer.Kind.keyword_break { count += 1 }
+        // (A block literal's own loops are its own: readBody.)
+        if kind == lexer.Kind.pipe || kind == lexer.Kind.pipe_pipe || kind == lexer.Kind.left_brace {
+            const last = block_table.literalEnd(nodes, index)
+            if last != block_table.NONE { index = last }
+        }
         index += 1
     }
     return count
@@ -313,6 +479,19 @@ fn analyzeValueLoop(source: []const u8, path: []const u8, tokens: Buffer, nodes:
     if fault.length == 0 { return 0 }
     reportAt(source, path, tokens, value, fault)
     return 1
+}
+
+// `return VALUE` at `node`, or the value `node` a block's body gives.
+fn returnStatement(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, scope: *Scope, node: Node, value: usize, return_type: usize, loop_depth: usize) -> (usize, bool) {
+    const loop_errors = analyzeValueLoop(source, path, tokens, nodes, types, symbols, scope, value, return_type, loop_depth)
+    const errors = analyzeReturn(source, path, tokens, nodes, types, symbols, scope, node, value, return_type) + loop_errors
+    if errors > loop_errors {
+        const unknown = unknown_names.report(source, path, tokens, nodes, types, scope, value)
+        const miscalled = call_errors.report(source, path, tokens, nodes, types, symbols, scope, value, return_type)
+        const lengths = array_lengths.report(source, path, tokens, nodes, types, symbols, scope, value)
+        reportAt(source, path, tokens, node, if block_table.depth == 0 { "return value does not match function type" } else { "the value does not match what the block gives" })
+    }
+    return -> (errors, true)
 }
 
 fn analyzeStatement(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, scope: *Scope, node_index: usize, return_type: usize, loop_depth: usize) -> (usize, bool) {
@@ -338,19 +517,13 @@ fn analyzeStatement(source: []const u8, path: []const u8, tokens: Buffer, nodes:
         }
         return -> (errors, false)
     }
-    if node.tag == ast.Tag.return_statement {
-        const loop_errors = analyzeValueLoop(source, path, tokens, nodes, types, symbols, scope, node.rhs, return_type, loop_depth)
-        const errors = analyzeReturn(source, path, tokens, nodes, types, symbols, scope, node, return_type) + loop_errors
-        if errors > loop_errors {
-            const unknown = unknown_names.report(source, path, tokens, nodes, types, scope, node.rhs)
-            const miscalled = call_errors.report(source, path, tokens, nodes, types, symbols, scope, node.rhs, return_type)
-            const lengths = array_lengths.report(source, path, tokens, nodes, types, symbols, scope, node.rhs)
-            reportAt(source, path, tokens, node, "return value does not match function type")
-        }
-        return -> (errors, true)
-    }
+    if node.tag == ast.Tag.return_statement { return returnStatement(source, path, tokens, nodes, types, symbols, scope, node, node.rhs, return_type, loop_depth) }
     if node.tag == ast.Tag.break_statement || node.tag == ast.Tag.continue_statement {
         var errors: usize = 0
+        if block_table.depth > 0 && leavesLiteral(source, tokens, node.lhs, loop_depth) {
+            classes.fail(source, path, tokens, node.mainToken, diagnostic.Code.invalid_block_use, if node.tag == ast.Tag.break_statement { "`break` would leave the block: only `return` does" } else { "`continue` would leave the block: only `return` does" })
+            return -> (1, false)
+        }
         if loop_depth == 0 {
             reportAt(source, path, tokens, node, "`break` and `continue` belong in a loop")
             errors += 1

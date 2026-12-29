@@ -1,0 +1,481 @@
+// Block literals and the calls that take them (spec/00-language/
+// blocks.xml): `read` types a literal as the block its parameter takes,
+// `infer` finds the types of the `comptime T: type` parameters a call
+// leaves out, from its other arguments or from what a literal's body
+// gives. Typing (sema/declarations.mlx) asks for both where it meets the
+// call (block_table.reader); what they find is in sema/block_table.mlx,
+// for the ownership and the borrow walk and for the lowering.
+//
+// An error in a literal is said at its place and counted by
+// sema/classes.mlx: the literal keeps its type, so that the call around it
+// says nothing of its own.
+const lexer = @import("../lexer.mlx")
+const ast = @import("../ast/node.mlx")
+const ast_store = @import("../ast/store.mlx")
+const types_module = @import("../types.mlx")
+const symbols_module = @import("../symbols.mlx")
+const comptime_module = @import("../comptime.mlx")
+const diagnostic = @import("../diagnostic.mlx")
+const block_table = @import("./block_table.mlx")
+const block_types = @import("./block_types.mlx")
+const classes = @import("./classes.mlx")
+const declarations = @import("./declarations.mlx")
+const flow = @import("./control_flow.mlx")
+const literal_fit = @import("./literal_fit.mlx")
+const ownership_table = @import("./ownership_table.mlx")
+const type_names = @import("./type_names.mlx")
+
+const Buffer = lexer.Buffer
+const NodeStore = ast_store.Store
+const TypeStore = types_module.Store
+const SymbolStore = symbols_module.Store
+const Scope = symbols_module.Scope
+const Kind = types_module.Kind
+const Tag = ast.Tag
+const E4001 = diagnostic.Code.type_mismatch
+const E4016 = diagnostic.Code.invalid_block_use
+
+// Typing finds the two functions here (block_table.reader).
+pub fn install() -> void { block_table.reader = block_table.Reader.{ .read = read, .infer = infer } }
+
+// The literal `node_index` read as a block of the type `block_type`. False
+// only when it cannot be read at all.
+fn read(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, scope: *Scope, node_index: usize, block_type: usize) -> bool {
+    // (Typing asks for an expression's type more than once: a literal this
+    // reading of the body has seen, with the same bindings around it, is
+    // not read again.)
+    const seen = block_table.literalOf(nodes, node_index)
+    if seen != block_table.NONE && (block_table.literalAt(seen).*.failed || (block_table.literalAt(seen).*.blockType == block_type && sameBindings(symbols, scope, seen))) {
+        block_table.noteAgain(seen)
+        return true
+    }
+    const literal = block_table.note(scope.*.allocator, nodes, node_index, block_type)
+    if literal == block_table.NONE { return false }
+    const errors_before = classes.pendingErrors()
+    const node = ast_store.Store.get(nodes, node_index)
+    const shape = types_module.get(types, block_type).*.lhs
+    const wanted = types_module.get(types, shape).*.extraLength
+    const written = node.extra & ast.BLOCK_COUNT
+    if written != wanted {
+        sayCount(source, path, tokens, node.mainToken, wanted, written)
+        block_table.literalAt(literal).*.failed = true
+        return true
+    }
+    if !block_table.open(literal, symbols.*.length) {
+        classes.fail(source, path, tokens, node.mainToken, E4001, "block literals stand in each other more than 32 deep")
+        block_table.literalAt(literal).*.failed = true
+        return true
+    }
+    var block_scope = symbols_module.initChildScopeFromParent(scope, written + 8)
+    var parameter = node.lhs
+    var index: usize = 0
+    while parameter != ast.NONE && index < written {
+        bindParameter(source, path, tokens, nodes, types, symbols, &block_scope, parameter, types_module.extraAt(types, types_module.get(types, shape).*.extraStart + index))
+        parameter = ast_store.Store.get(nodes, parameter).next
+        index += 1
+    }
+    const body = flow.readBody(source, path, tokens, nodes, types, symbols, &block_scope, node.rhs, types_module.get(types, shape).*.lhs)
+    symbols_module.deinitScope(&block_scope)
+    block_table.close()
+    classes.noteErrors(body.errors)
+    const record = block_table.literalAt(literal)
+    record.*.yields = body.yields
+    record.*.result = body.result
+    record.*.failed = classes.pendingErrors() != errors_before
+    return true
+}
+
+// Whether every name the literal captures still stands for the binding it
+// stood for when it was read.
+fn sameBindings(symbols: *SymbolStore, scope: *Scope, literal: usize) -> bool {
+    var at = block_table.literalAt(literal).*.firstCapture
+    while at != block_table.NONE {
+        const capture = block_table.captureAt(at)
+        const found = symbols_module.lookup(scope, capture.*.namePointer, capture.*.nameLength)
+        if !found.0 || found.1 != capture.*.symbol { return false }
+        at = capture.*.next
+    }
+    return true
+}
+
+// The literal's parameter at `parameter`, of the type `type_id` the block
+// is given: `x`, `x: T` (T is that type), or `*x`, which says that x is a
+// pointer, as `for *x in items` does.
+fn bindParameter(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, scope: *Scope, parameter: usize, type_id: usize) -> void {
+    const node = ast_store.Store.get(nodes, parameter)
+    if node.lhs != ast.NONE {
+        const declared = declarations.resolveType(source, path, tokens, nodes, types, symbols, scope, node.lhs)
+        if declared == 0 {
+            classes.fail(source, path, tokens, node.mainToken, E4001, "this parameter's type could not be resolved")
+        } else if !types_module.isCoercible(types, type_id, declared) || !types_module.isCoercible(types, declared, type_id) {
+            sayTypes(source, path, tokens, types, symbols, node.mainToken, "the block is given a `", type_id, "` here, and this says `", declared)
+        }
+    }
+    if node.extra & 1 != 0 && types_module.get(types, type_id).*.kind != Kind.pointer {
+        sayTypes(source, path, tokens, types, symbols, node.mainToken, "`*` stands before a parameter that is a pointer, and the block is given a `", type_id, "", 0)
+    }
+    const token = lexer.tokenAt(tokens, node.mainToken)
+    const pointer = declarations.tokenPointer(source, tokens, node.mainToken)
+    var value = symbols_module.create(pointer, token.length, node.mainToken, type_id, 0, symbols_module.FLAG_CONSTANT | symbols_module.FLAG_PARAMETER, symbols_module.State.initialized)
+    const symbol = symbols_module.append(symbols, &value)
+    if !symbols_module.define(scope, pointer, token.length, symbol) { classes.fail(source, path, tokens, node.mainToken, diagnostic.Code.duplicate_symbol, "the block has a parameter of this name already") }
+    ownership_table.noteSymbol(@intFromPtr(nodes), parameter, symbol)
+    ownership_table.noteType(@intFromPtr(nodes), parameter, type_id)
+}
+
+fn sayCount(source: []const u8, path: []const u8, tokens: Buffer, token: usize, wanted: usize, written: usize) -> void {
+    var bytes: [128]u8 = undefined
+    var text: [*]u8 = undefined
+    unsafe { text = @ptrCast([*]u8, &bytes) }
+    var length: usize = 0
+    literal_fit.put(text, &length, "the block is given ")
+    literal_fit.putNumber(text, &length, wanted)
+    literal_fit.put(text, &length, if wanted == 1 { " value, and the literal has " } else { " values, and the literal has " })
+    literal_fit.putNumber(text, &length, written)
+    literal_fit.put(text, &length, if written == 1 { " parameter" } else { " parameters" })
+    classes.fail(source, path, tokens, token, E4001, bytes[0..length])
+}
+
+fn sayTypes(source: []const u8, path: []const u8, tokens: Buffer, types: *TypeStore, symbols: *SymbolStore, token: usize, first: []const u8, left: usize, second: []const u8, right: usize) -> void {
+    var bytes: [320]u8 = undefined
+    var text: [*]u8 = undefined
+    unsafe { text = @ptrCast([*]u8, &bytes) }
+    var length: usize = 0
+    literal_fit.put(text, &length, first)
+    type_names.write(types, symbols, left, text, &length, 160)
+    literal_fit.put(text, &length, second)
+    if right != 0 { type_names.write(types, symbols, right, text, &length, 300) }
+    literal_fit.put(text, &length, "`")
+    classes.fail(source, path, tokens, token, E4001, bytes[0..length])
+}
+
+// The declaration of the function a call names, and the module it is in.
+const Declared = struct {
+    source: []const u8
+    tokens: Buffer
+    nodes: *NodeStore
+    node: ast.Node
+}
+
+const MAX_OMITTED: usize = 8
+
+// The types of the type parameters the call `node_index` leaves out, of
+// the function `symbol_index` whose first `implicit` parameters are the
+// receiver's. A parameter `comptime T: type` is left out where the call
+// has too few arguments and the next one is no type. False when the call
+// leaves none out, or when one is not found (which is said).
+fn infer(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, scope: *Scope, node_index: usize, symbol_index: usize, implicit: usize, return_type: usize) -> bool {
+    const call = ast_store.Store.get(nodes, node_index)
+    const seen = block_table.callOf(nodes, call.mainToken)
+    if seen != block_table.NONE && block_table.isCurrent(seen) { return !block_table.hasFailed(seen) }
+    const symbol = symbols_module.symbolAt(symbols, symbol_index)
+    if symbol.*.declaration == ast.NONE || symbol.*.flags & symbols_module.FLAG_FUNCTION == 0 { return false }
+    const context = symbols_module.moduleContext(symbols, symbol.*.moduleId)
+    if context.nodesAddress == 0 || context.tokensAddress == 0 || context.scopeAddress == 0 { return false }
+    var function: Declared = undefined
+    function.source = context.sourcePointer[0..context.sourceLength]
+    unsafe {
+        function.nodes = @ptrFromInt(*NodeStore, context.nodesAddress)
+        function.tokens = @ptrFromInt(*Buffer, context.tokensAddress).*
+    }
+    function.node = ast_store.Store.get(function.nodes, symbol.*.declaration)
+    if function.node.tag != Tag.function_declaration { return false }
+    var omitted: [8]usize = undefined
+    const count = omittedParameters(source, path, tokens, nodes, types, symbols, scope, call, function, implicit, return_type, &omitted)
+    if count == 0 { return false }
+    const record = block_table.noteCall(scope.*.allocator, nodes, call.mainToken)
+    if record == block_table.NONE { return false }
+    const open_type = types_module.primitive(types, Kind.anytype_type)
+    var index: usize = 0
+    while index < count {
+        block_table.addInferred(record, omitted[index], open_type)
+        index += 1
+    }
+    index = 0
+    while index < count {
+        const found = fromArguments(source, path, tokens, nodes, types, symbols, scope, call, function, implicit, parameterAt(function, omitted[index]), return_type)
+        if found != 0 { block_table.setInferred(record, omitted[index], found) }
+        index += 1
+    }
+    index = 0
+    while index < count {
+        if block_table.omittedType(record, omitted[index]) == open_type {
+            const found = fromLiterals(source, path, tokens, nodes, types, symbols, scope, call, function, symbol_index, implicit, record, parameterAt(function, omitted[index]), return_type)
+            if found == 0 {
+                sayUnknown(source, path, tokens, nodes, call, function, parameterAt(function, omitted[index]))
+                block_table.setFailed(record)
+                return false
+            }
+            block_table.setInferred(record, omitted[index], found)
+        }
+        index += 1
+    }
+    return true
+}
+
+fn parameterAt(function: Declared, wanted: usize) -> usize {
+    var parameter = function.node.lhs
+    var index: usize = 0
+    while parameter != ast.NONE && index < wanted {
+        parameter = ast_store.Store.get(function.nodes, parameter).next
+        index += 1
+    }
+    return parameter
+}
+
+fn isTypeParameter(function: Declared, parameter: usize) -> bool {
+    const node = ast_store.Store.get(function.nodes, parameter)
+    if node.extra & 1 == 0 || node.lhs == ast.NONE { return false }
+    const annotation = ast_store.Store.get(function.nodes, node.lhs)
+    return (annotation.tag == Tag.named_type || annotation.tag == Tag.identifier) && isNamed(function, annotation.mainToken, "type")
+}
+
+fn isNamed(function: Declared, token_index: usize, name: []const u8) -> bool {
+    const token = lexer.tokenAt(function.tokens, token_index)
+    if token.length != name.length { return false }
+    const text = declarations.tokenPointer(function.source, function.tokens, token_index)
+    var index: usize = 0
+    while index < name.length {
+        if text[index] != name[index] { return false }
+        index += 1
+    }
+    return true
+}
+
+// The parameters the call leaves out, by number, in `omitted`: how many;
+// 0 when the arguments it has do not go with the others.
+fn omittedParameters(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, scope: *Scope, call: ast.Node, function: Declared, implicit: usize, return_type: usize, omitted: *[8]usize) -> usize {
+    var total: usize = 0
+    var parameter = function.node.lhs
+    while parameter != ast.NONE {
+        total += 1
+        parameter = ast_store.Store.get(function.nodes, parameter).next
+    }
+    if total <= call.extra + implicit { return 0 }
+    const missing = total - call.extra - implicit
+    if missing > MAX_OMITTED { return 0 }
+    const type_type = types_module.primitive(types, Kind.type_type)
+    var count: usize = 0
+    var argument = if call.extra == 0 { ast.NONE } else { call.rhs }
+    var index: usize = 0
+    parameter = function.node.lhs
+    while parameter != ast.NONE {
+        if index >= implicit {
+            var left_out = false
+            if count < missing && isTypeParameter(function, parameter) {
+                left_out = argument == ast.NONE || ast_store.Store.get(nodes, argument).tag == Tag.block_literal || declarations.expressionWithReturn(source, path, tokens, nodes, types, symbols, scope, argument, return_type).0 != type_type
+            }
+            if left_out {
+                omitted.*[count] = index
+                count += 1
+            } else {
+                if argument == ast.NONE { return 0 }
+                argument = ast_store.Store.get(nodes, argument).next
+            }
+        }
+        parameter = ast_store.Store.get(function.nodes, parameter).next
+        index += 1
+    }
+    return if count == missing { count } else { 0 }
+}
+
+// What the type parameter `wanted` is by the types of the arguments that
+// are no block literals, each held against its parameter's type as the
+// function writes it; 0 when none says. A number written out says only
+// that it is one: another argument's type goes before it, and alone it is
+// what it is in a `var`, an i64 or an f64.
+fn fromArguments(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, scope: *Scope, call: ast.Node, function: Declared, implicit: usize, wanted: usize, return_type: usize) -> usize {
+    const omissions = block_table.callOf(nodes, call.mainToken)
+    var written: usize = 0
+    var argument = if call.extra == 0 { ast.NONE } else { call.rhs }
+    var index: usize = 0
+    while argument != ast.NONE && index < call.extra {
+        const parameter = parameterAt(function, block_table.parameterOf(omissions, index, implicit))
+        if parameter == ast.NONE { return 0 }
+        const pattern = ast_store.Store.get(function.nodes, parameter)
+        if pattern.extra & 1 == 0 && pattern.lhs != ast.NONE && ast_store.Store.get(nodes, argument).tag != Tag.block_literal && mentions(function, pattern.lhs, wanted, 0) {
+            const given = declarations.expressionWithReturn(source, path, tokens, nodes, types, symbols, scope, argument, return_type).0
+            const found = typeIn(types, function, pattern.lhs, wanted, given, 0)
+            if found != 0 {
+                const kind = types_module.get(types, found).*.kind
+                if kind != Kind.comptime_int_type && kind != Kind.comptime_float_type && kind != Kind.null_type && kind != Kind.undefined_type { return found }
+                if written == 0 || kind == Kind.comptime_float_type { written = found }
+            }
+        }
+        argument = ast_store.Store.get(nodes, argument).next
+        index += 1
+    }
+    return held(types, written)
+}
+
+// The type a value of the type `found` is kept in: a number written out
+// is an i64 or an f64; 0 for `null` and `undefined`, which are of any.
+fn held(types: *TypeStore, found: usize) -> usize {
+    if found == 0 { return 0 }
+    const kind = types_module.get(types, found).*.kind
+    if kind == Kind.comptime_int_type { return types_module.integer(types, true, 64) }
+    if kind == Kind.comptime_float_type { return types_module.float(types, 64) }
+    if kind == Kind.null_type || kind == Kind.undefined_type { return 0 }
+    return found
+}
+
+fn isParameterName(function: Declared, node: ast.Node, parameter: usize) -> bool {
+    if node.tag != Tag.named_type && node.tag != Tag.identifier { return false }
+    const name = ast_store.Store.get(function.nodes, parameter).mainToken
+    const token = lexer.tokenAt(function.tokens, name)
+    return isNamed(function, node.mainToken, declarations.tokenPointer(function.source, function.tokens, name)[0..token.length])
+}
+
+// Whether the type written at `type_index` names the type parameter
+// `wanted`.
+fn mentions(function: Declared, type_index: usize, wanted: usize, depth: usize) -> bool {
+    if type_index == ast.NONE || depth > 32 { return false }
+    const node = ast_store.Store.get(function.nodes, type_index)
+    if isParameterName(function, node, wanted) { return true }
+    if node.tag == Tag.pointer_type || node.tag == Tag.many_pointer_type || node.tag == Tag.slice_type || node.tag == Tag.optional_type || node.tag == Tag.nocopy_type || node.tag == Tag.block_type { return mentions(function, node.lhs, wanted, depth + 1) }
+    if node.tag == Tag.array_type || node.tag == Tag.error_union_type { return mentions(function, node.rhs, wanted, depth + 1) }
+    const is_function = node.tag == Tag.function_type
+    if is_function && mentions(function, node.extra, wanted, depth + 1) { return true }
+    if !is_function && node.tag != Tag.tuple_type && node.tag != Tag.call_expression { return false }
+    var part = if node.tag == Tag.call_expression { node.rhs } else { node.lhs }
+    const count = if node.tag == Tag.call_expression { node.extra } else { node.rhs }
+    var index: usize = 0
+    while part != ast.NONE && index < count {
+        if mentions(function, part, wanted, depth + 1) { return true }
+        part = ast_store.Store.get(function.nodes, part).next
+        index += 1
+    }
+    return false
+}
+
+// What the type parameter `wanted` is when the type written at
+// `type_index` is `found`; 0 when the two have different shapes, or the
+// parameter is not in it. (Whether the argument fits is asked afterwards,
+// as it is of every argument.)
+fn typeIn(types: *TypeStore, function: Declared, type_index: usize, wanted: usize, found: usize, depth: usize) -> usize {
+    if type_index == ast.NONE || found == 0 || depth > 32 { return 0 }
+    const node = ast_store.Store.get(function.nodes, type_index)
+    if isParameterName(function, node, wanted) { return found }
+    const value = types_module.get(types, found)
+    if node.tag == Tag.nocopy_type { return typeIn(types, function, node.lhs, wanted, found, depth + 1) }
+    if node.tag == Tag.pointer_type { return if value.*.kind == Kind.pointer { typeIn(types, function, node.lhs, wanted, value.*.lhs, depth + 1) } else { 0 } }
+    if node.tag == Tag.many_pointer_type {
+        if value.*.kind == Kind.many_pointer { return typeIn(types, function, node.lhs, wanted, value.*.lhs, depth + 1) }
+        // (The address of an array is one of its first element.)
+        if value.*.kind == Kind.pointer && value.*.lhs != 0 && types_module.get(types, value.*.lhs).*.kind == Kind.array { return typeIn(types, function, node.lhs, wanted, types_module.get(types, value.*.lhs).*.lhs, depth + 1) }
+        return 0
+    }
+    if node.tag == Tag.slice_type { return if value.*.kind == Kind.slice { typeIn(types, function, node.lhs, wanted, value.*.lhs, depth + 1) } else { 0 } }
+    if node.tag == Tag.array_type { return if value.*.kind == Kind.array { typeIn(types, function, node.rhs, wanted, value.*.lhs, depth + 1) } else { 0 } }
+    // (An optional and an error union take what they hold, too.)
+    if node.tag == Tag.optional_type { return typeIn(types, function, node.lhs, wanted, if value.*.kind == Kind.optional { value.*.lhs } else { found }, depth + 1) }
+    if node.tag == Tag.error_union_type { return typeIn(types, function, node.rhs, wanted, if value.*.kind == Kind.error_union { value.*.rhs } else { found }, depth + 1) }
+    if node.tag == Tag.block_type { return if value.*.kind == Kind.block { typeIn(types, function, node.lhs, wanted, value.*.lhs, depth + 1) } else { 0 } }
+    if node.tag == Tag.function_type || node.tag == Tag.tuple_type {
+        const is_function = node.tag == Tag.function_type
+        const wanted_kind = if is_function { Kind.function } else { Kind.tuple }
+        if value.*.kind != wanted_kind || value.*.extraLength != node.rhs { return 0 }
+        var part = node.lhs
+        var index: usize = 0
+        while part != ast.NONE && index < node.rhs {
+            const inside = typeIn(types, function, part, wanted, types_module.extraAt(types, types_module.get(types, found).*.extraStart + index), depth + 1)
+            if inside != 0 { return inside }
+            part = ast_store.Store.get(function.nodes, part).next
+            index += 1
+        }
+        return if is_function { typeIn(types, function, node.extra, wanted, types_module.get(types, found).*.lhs, depth + 1) } else { 0 }
+    }
+    if node.tag == Tag.call_expression {
+        // `Box(T)`: what the instance `found` is was given for it.
+        const instance = types_module.instanceOfType(types, found)
+        if instance == types_module.NONE || types_module.instanceAt(types, instance).*.argumentCount != node.extra { return 0 }
+        var part = node.rhs
+        var index: usize = 0
+        while part != ast.NONE && index < node.extra {
+            const argument = types_module.instanceArgumentAt(types, types_module.instanceAt(types, instance).*.argumentsStart + index)
+            if argument.*.kind == @intCast(u8, @intFromEnum(comptime_module.Kind.type_value)) {
+                const inside = typeIn(types, function, part, wanted, argument.*.typeId, depth + 1)
+                if inside != 0 { return inside }
+            }
+            part = ast_store.Store.get(function.nodes, part).next
+            index += 1
+        }
+    }
+    return 0
+}
+
+// What the type parameter `wanted` is by the values a block literal gives,
+// where it is the result of the literal's parameter (`T`, or `!T`): the
+// literal is read with that result open. 0 when no literal says; a
+// literal with an error in it says `undefined`, which goes with any type,
+// so that nothing more is said of the call.
+fn fromLiterals(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, scope: *Scope, call: ast.Node, function: Declared, symbol_index: usize, implicit: usize, record: usize, wanted: usize, return_type: usize) -> usize {
+    const open_type = types_module.primitive(types, Kind.anytype_type)
+    var argument = if call.extra == 0 { ast.NONE } else { call.rhs }
+    var index: usize = 0
+    while argument != ast.NONE && index < call.extra {
+        const parameter = parameterAt(function, block_table.parameterOf(record, index, implicit))
+        if ast_store.Store.get(nodes, argument).tag == Tag.block_literal && parameter != ast.NONE && givesParameter(function, parameter, wanted) && isKnownBefore(types, function, record, parameter, open_type) {
+            const block_type = declarations.instanceParameterType(source, path, tokens, nodes, types, symbols, scope, call, symbols_module.symbolAt(symbols, symbol_index), implicit, index, return_type)
+            if block_type != 0 && types_module.isBlock(types, block_type) && read(source, path, tokens, nodes, types, symbols, scope, argument, block_type) {
+                const literal = block_table.literalAt(block_table.literalOf(nodes, argument))
+                if literal.*.failed { return types_module.primitive(types, Kind.undefined_type) }
+                return held(types, literal.*.result)
+            }
+        }
+        argument = ast_store.Store.get(nodes, argument).next
+        index += 1
+    }
+    return 0
+}
+
+// Whether the parameter `parameter` is a block whose result is the type
+// parameter `wanted`, alone or as what `!T` holds.
+fn givesParameter(function: Declared, parameter: usize, wanted: usize) -> bool {
+    const written = ast_store.Store.get(function.nodes, parameter).lhs
+    if written == ast.NONE || ast_store.Store.get(function.nodes, written).tag != Tag.block_type { return false }
+    const shape = ast_store.Store.get(function.nodes, ast_store.Store.get(function.nodes, written).lhs)
+    if shape.tag != Tag.function_type || shape.extra == ast.NONE { return false }
+    var result = ast_store.Store.get(function.nodes, shape.extra)
+    if result.tag == Tag.error_union_type && result.lhs == ast.NONE && result.rhs != ast.NONE { result = ast_store.Store.get(function.nodes, result.rhs) }
+    return isParameterName(function, result, wanted)
+}
+
+// Whether what the block at `parameter` is given names no type parameter
+// that is still to be found: its body cannot be read before that.
+fn isKnownBefore(types: *TypeStore, function: Declared, record: usize, parameter: usize, open_type: usize) -> bool {
+    const block_node = ast_store.Store.get(function.nodes, ast_store.Store.get(function.nodes, parameter).lhs)
+    const shape = ast_store.Store.get(function.nodes, block_node.lhs)
+    var other = function.node.lhs
+    var number: usize = 0
+    while other != ast.NONE {
+        if block_table.omittedType(record, number) == open_type {
+            var part = shape.lhs
+            var index: usize = 0
+            while part != ast.NONE && index < shape.rhs {
+                if mentions(function, part, other, 0) { return false }
+                part = ast_store.Store.get(function.nodes, part).next
+                index += 1
+            }
+        }
+        other = ast_store.Store.get(function.nodes, other).next
+        number += 1
+    }
+    return true
+}
+
+// "`T` of `f` could not be inferred: write it as an argument" at the
+// callee's name.
+fn sayUnknown(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, call: ast.Node, function: Declared, parameter: usize) -> void {
+    var bytes: [256]u8 = undefined
+    var text: [*]u8 = undefined
+    unsafe { text = @ptrCast([*]u8, &bytes) }
+    var length: usize = 0
+    const name = ast_store.Store.get(function.nodes, parameter).mainToken
+    literal_fit.put(text, &length, "`")
+    declarations.putToken(function.source, function.tokens, name, text, &length, 60)
+    literal_fit.put(text, &length, "` of `")
+    declarations.putToken(function.source, function.tokens, function.node.mainToken, text, &length, 140)
+    literal_fit.put(text, &length, "` could not be inferred: write it as an argument")
+    classes.fail(source, path, tokens, ast_store.Store.get(nodes, call.lhs).mainToken, E4001, bytes[0..length])
+}
