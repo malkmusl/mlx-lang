@@ -38,8 +38,9 @@
 // pixels in one piece instead.
 //
 // More than JOB_LEAST pixels are filtered over several frames, a part
-// each, under a progress dialog of this module's own (one thread: the
-// window shows the progress only between parts); its Cancel, Escape and
+// each, under a progress dialog of this module's own (the window shows
+// the progress only between parts; a part is as many pixels as take
+// about FRAME_TIME, by what the one before took); its Cancel, Escape and
 // close cross put the layer back as it was. The preview is made of the
 // part of the layer the canvas shows (and a little more), all of it at
 // every change (a filter about the whole rectangle: the whole layer).
@@ -98,9 +99,12 @@ const PAD: i32 = 14
 const MARGIN: i32 = 8
 // The most pixels a filter may read around a block.
 const MOST_MARGIN: i32 = 4096
-// Filtering more pixels than this is done over frames; a frame's part.
+// Filtering more pixels than this is done over frames; the first frame's
+// part, the least one, and the nanoseconds a part should take.
 pub const JOB_LEAST: u64 = 2097152
 const FRAME_PIXELS: u64 = 1048576
+const FRAME_LEAST: u64 = 262144
+const FRAME_TIME: u64 = 100000000
 // The preview covers this much more than the canvas shows.
 const VIEW_MORE: i32 = 16
 // Rectangles are held this far from the origin: grown and united they
@@ -120,8 +124,12 @@ const Job = struct {
     blocks: device_module.Blocks
     done: u64
     total: u64
-    // The layer as it was (a Device that shares its tiles).
+    // The pixels of the next frame's part.
+    part: u64
+    // The views it reads (Before): the layer as it was, and the selection
+    // (0: none).
     source: usize
+    mask: usize
     name: [64]u8
     nameLength: usize
     labels: [1][]const u8
@@ -329,14 +337,11 @@ fn filterBlock(job: *TileJob, before: Before, params: Params, margin: i32, locke
     job.write(done.?.made, done.?.stride, done.?.was, @intCast(usize, area.width))
 }
 
-// The next blocks of `blocks` of `target` filtered from `source`, the
-// layer as it was, until `budget` pixels were (0: all of them). `done.*`
-// grows by the pixels filtered. False without memory.
-fn filterBlocks(target: *Device, source: *Device, mask: ?*Device, params: *const Params, margin: i32, locked: bool, blocks: *Blocks, done: *u64, budget: u64) -> bool {
-    if device_module.finished(blocks) { return true }
-    const views = beforeOf(source, mask, blocks.*.area, margin)
-    if views == null { return false }
-    const before = views.?
+// The next blocks of `blocks` of `target` filtered from what `before`
+// shows, until `budget` pixels were (0: all of them). `done.*` grows by
+// the pixels filtered. False without memory.
+fn filterBlocks(target: *Device, before: Before, params: *const Params, margin: i32, locked: bool, blocks: *Blocks, done: *u64, budget: u64) -> bool {
+    const views = before
     const numbers = params.*
     var spent: u64 = 0
     var written = true
@@ -346,7 +351,7 @@ fn filterBlocks(target: *Device, source: *Device, mask: ?*Device, params: *const
             const jobs = claim.jobs()
             var index: usize = 0
             while index < jobs.length {
-                filterBlock(&jobs[index], before, numbers, margin, locked)
+                filterBlock(&jobs[index], views, numbers, margin, locked)
                 index += 1
             }
         }
@@ -354,7 +359,6 @@ fn filterBlocks(target: *Device, source: *Device, mask: ?*Device, params: *const
         written = claim.settle()
     }
     done.* += spent
-    dropBefore(before)
     return written
 }
 
@@ -394,9 +398,13 @@ fn filterWhole(target: *Device, source: *Device, mask: ?*Device, params: *const 
 fn filterArea(target: *Device, source: *Device, mask: ?*Device, params: *const Params, area: Rect, margin: i32, whole: bool, locked: bool) -> bool {
     if geom.isEmpty(area) { return true }
     if whole { return filterWhole(target, source, mask, params, area, locked) }
+    const before = beforeOf(source, mask, area, margin)
+    if before == null { return false }
     var blocks = device_module.blocksOf(target, area)
     var done: u64 = 0
-    return filterBlocks(target, source, mask, params, margin, locked, &blocks, &done, 0)
+    const written = filterBlocks(target, before.?, params, margin, locked, &blocks, &done, 0)
+    dropBefore(before.?)
+    return written
 }
 
 fn nameOf(app: *App, info: *const types.Info) -> []const u8 {
@@ -1044,11 +1052,11 @@ fn jobOf(app: *App) -> ?*Job {
 // started: the caller does it at once).
 fn startJob(app: *App, store: *Store, image: *Image, node: *Node, area: Rect, margin: i32, name: []const u8) -> bool {
     const job = &store.*.job
-    const source = device_module.copy(node.*.device.?)
-    if source == null { return false }
+    const before = beforeOf(node.*.device.?, maskOf(image), area, margin)
+    if before == null { return false }
     const hooks = dialogs.Hooks.{ .kind = KIND_JOB, .draw = drawJob, .key = null, .finish = finishJob, .tabs = false, .closable = true }
     if dialogs.host(app, hooks, 0) == null {
-        device_module.destroy(source.?)
+        dropBefore(before.?)
         return false
     }
     job.*.active = true
@@ -1059,14 +1067,31 @@ fn startJob(app: *App, store: *Store, image: *Image, node: *Node, area: Rect, ma
     job.*.blocks = device_module.blocksOf(node.*.device.?, area)
     job.*.done = 0
     job.*.total = pixelsOf(job.*.blocks.area)
-    job.*.source = @intFromPtr(source.?)
+    job.*.part = FRAME_PIXELS
+    job.*.source = @intFromPtr(before.?.source)
+    job.*.mask = if before.?.mask == null { 0 } else { @intFromPtr(before.?.mask.?) }
     const bytes: [*]u8 = &job.*.name
     job.*.nameLength = std.text.append(bytes, 0, 64, name)
     _ = ops.beginPixels(image, node)
     return true
 }
 
-fn sourceOf(job: *Job) -> *Device { return unsafe { @ptrFromInt(*Device, job.*.source) } }
+fn beforeIn(job: *Job) -> Before {
+    unsafe {
+        const layer = @ptrFromInt(@immutable(*const View), job.*.source)
+        if job.*.mask == 0 { return Before.{ .source = layer, .mask = null } }
+        return Before.{ .source = layer, .mask = @ptrFromInt(@immutable(*const View), job.*.mask) }
+    }
+}
+
+// The pixels to do in the next frame when `pixels` took `nanoseconds` in
+// this one: as many as FRAME_TIME is enough for, but not suddenly many
+// more (the first part meets tables that are made once).
+fn nextPart(pixels: u64, nanoseconds: u64) -> u64 {
+    if nanoseconds < FRAME_TIME / 4 { return pixels * 4 }
+    const part = @intFromFloat(u64, @floatFromInt(f64, pixels) * @floatFromInt(f64, FRAME_TIME) / @floatFromInt(f64, nanoseconds))
+    return if part < FRAME_LEAST { FRAME_LEAST } else { part }
+}
 
 // A frame's part of the job; true when it is over (all done, or it can
 // go no further).
@@ -1075,7 +1100,10 @@ fn work(app: *App, job: *Job) -> bool {
     const node = nodeOf(app, job.*.image, job.*.node)
     if doc == null || node == null { return true }
     const target = node.?.*.device.?
-    const done = filterBlocks(target, sourceOf(job), maskOf(doc.?.*.image), &job.*.params, job.*.margin, node.?.*.alphaLocked, &job.*.blocks, &job.*.done, FRAME_PIXELS)
+    const already = job.*.done
+    const started = std.time.monotonicNanoseconds()
+    const done = filterBlocks(target, beforeIn(job), &job.*.params, job.*.margin, node.?.*.alphaLocked, &job.*.blocks, &job.*.done, job.*.part)
+    job.*.part = nextPart(job.*.done - already, std.time.elapsedNanoseconds(started, std.time.monotonicNanoseconds()))
     if !done { noMemory(app) }
     api.canvasChanged(app)
     return !done || device_module.finished(&job.*.blocks)
@@ -1117,7 +1145,7 @@ fn finishJob(app: *App, level: usize, answer: usize) -> void {
     job.?.*.active = false
     const doc = documentOf(app, job.?.*.image)
     const node = nodeOf(app, job.?.*.image, job.?.*.node)
-    device_module.destroy(sourceOf(job.?))
+    dropBefore(beforeIn(job.?))
     if doc == null || node == null { return }
     const name: [*]const u8 = &job.?.*.name
     if answer == 0 && device_module.finished(&job.?.*.blocks) {
