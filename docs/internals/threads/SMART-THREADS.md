@@ -5269,7 +5269,8 @@ new ones".
     `std.os.brix.threadCreate`, `threadCreateOnArena` and `launch` take a
     record whose integers the kernel makes addresses of (a thread's
     entry, stack, thread pointer and arena; a program's arguments,
-    environment and roles): rows of T2 now (**80 rows in 14 modules**),
+    environment and roles): rows of T2 now (**80 rows in 14 modules**;
+    81 with `mapNodeAt`, which maps a file over what is at an address),
     with words of their own ("takes addresses as a record's integers"),
     and their 12 callers say `unsafe` (std.thread's and std.spawn's
     brixOS halves, mlxlibc's `pthread_create`, privd, four brixOS test
