@@ -506,6 +506,13 @@ first thread from another. `sysinfo threads [PID]` prints the list:
     process 221 thread 26419203 "raw-worker-0": blocked on a word at 0x410990, last on processor 0, 0.000 s, 219142 cycles in user mode
     process 221 thread 978948 "raw-worker-1": blocked on a word at 0x410990, last on processor 0, 0.000 s, 12304 cycles in user mode, held to processor 3, suspended
 
+`sysinfo processes` looks at the processes twice, a second apart, and
+says of each what Pulsar shows: the memory of its own, what it maps of
+files, shares and maps of devices, its threads, and where its processor
+time goes now.
+
+    process 35 voyager: 412.7 MiB its own, 96.2 MiB of files, 32.0 MiB shared; 45 threads; 142.3 % now: 118.0 % its own work, 21.4 % kernel, 2.9 % waiting for it; 73.112 s in all
+
 `system_info` (spec call 52, std.os.brix.systemInfo) says what the
 machine has and what the kernel did: the memory and what is free of it,
 the processors running the kernel, the uptime, and the kernel's counts
@@ -662,6 +669,16 @@ A physical page counts who holds it (`Frames.share`, `Frames.free`):
 - The archive's programs are pages of the boot image until written; a
   packed file's pages are its unpacked chunks' (archive.mlx `Store`),
   shared the same way by every program that runs, maps or copies it.
+- A mapping of a file (node_map, node_map_at; `Process.mapFile`) makes a
+  region and no page: each page is the file's as it is when it is first
+  touched, copy-on-write, and with it the others of its run of 64 that
+  the file has (`Process.filePage`; `imagePage` for a packed one). The
+  region (kind `FILE`) holds the file's node, so a file that is removed
+  lives as long as a part of a mapping does; a page the file has none
+  for, past its end or cut off since, is a zeroed one of the process's
+  own. mlxlibc's mmap of a file is one of the two, at a fixed address
+  too: a shared object's segments cost what the program touches of them,
+  their text once for all programs.
 
 ## Packed files
 
@@ -678,12 +695,14 @@ about half a percent of size against one stream (64 MiB of mixed data:
 The kernel (archive.mlx `Store`) keeps, per packed file, the pages of
 the chunks that were needed so far, under a directory frame of leaf
 frames of frame numbers. A chunk is unpacked where it is first read
-(`Vfs.read`), mapped (node_map), copied (`Vfs.copyRange`) or run (a
-page fault in a program's image), by the thread that needs it:
+(`Vfs.read`), copied (`Vfs.copyRange`) or touched (a page fault in a
+program's image or in a mapping of the file), by the thread that needs
+it:
 
 - **Without the kernel.** The call or fault that finds a chunk missing
-  (`Vfs.wants`, asked by `Descriptors.read`, node_map and the copies;
-  `Process.imagePage`) claims it (`Store.claim`: its pages and one of
+  (`Vfs.wants`, asked by `Descriptors.read` and the copies;
+  `Process.unpacksFirst`, by a write or a send of what lies in such a
+  mapping; `Process.imagePage`) claims it (`Store.claim`: its pages and one of
   four unpacking buffers) and ends as a call to make again
   (`wait.AGAIN`), or as a fault whose access is made again. On the way
   out to the program (trap.mlx `unpackClaimed`) the processor lets the
@@ -692,8 +711,11 @@ page fault in a program's image), by the thread that needs it:
   the kernel meanwhile; the processor that unpacks is away, its
   interrupts off, for one chunk (about 11 ms under QEMU's TCG, where
   the whole of a 400 MiB file took 17 to 20 s), then its timer shares
-  it as before. A second thread that needs the same chunk finds it
-  claimed and comes again; whoever publishes first is kept. A claim
+  it as before; what another processor's change of a space asks of it
+  (a TLB flush) it answers every 16 KiB meanwhile. A second thread that
+  needs the same chunk, or that finds the four buffers taken, sleeps
+  until the chunk is published, damaged or not, or a buffer is free
+  (`sleepForChunk`), and then comes again. A claim
   whose processor found nothing to run on its way out (the thread
   that asked ended) and halts is taken back by the next processor
   that claims: no chunk waits for a processor that sleeps. A call that
@@ -716,8 +738,8 @@ page fault in a program's image), by the thread that needs it:
   those files stay the archive's: somebody else reads them.)
 - **A program** started from a packed file costs what it touches: its
   whole pages are regions of kind `IMAGE` (regions.mlx; the file and
-  the page in the region's word), filled from the store at the first
-  touch, the text shared read-only with the store's frames, a writable
+  the page in the region's word), as a mapping of the file is, filled
+  from the store at the first touch, the text shared read-only with the store's frames, a writable
   segment's pages copy-on-write; only a segment's partial first and
   last pages and its bss are made at the start. fork shares them like
   any page, and a second start of the program finds its chunks there.
@@ -731,9 +753,10 @@ page fault in a program's image), by the thread that needs it:
   its checksum) is marked and said once in the log (`archive: NAME:
   chunk K is damaged (its packed bytes do not unpack): a read of it
   fails`): a read gives the bytes before it and then `io_error` (EIO),
-  a mapping of the file fails, a copy that begins at it, a clone and a
-  write are the same error (a file cut before the chunk is whole
-  again), a program that touches it ends by the fault (SIGSEGV), and
+  a mapping of the file fails from then on, a copy that begins at it, a
+  clone and a write are the same error (a file cut before the chunk is
+  whole again), a program that touches it, in its own image or in a
+  mapping made before, ends by the fault (SIGSEGV), and
   everything else goes on. No memory for a chunk is the same error for
   a read, `no_space` for a write, and tried again by the next.
 - A packed file that is written to becomes a file of its own that
@@ -4572,7 +4595,12 @@ the task manager, with two tabs chosen at the right of its header or with
 Ctrl+Tab and Ctrl+Shift+Tab. Processes: four cards on the window's glass
 (the processors' load and its last minute as a curve, the memory, the
 processes, the time since the start) above a table of the processes,
-sorted by any column, each with its load as a bar of the prism; End
+sorted by any column, each with its load as a bar of the prism (what the
+kernel took of it pale, and a column of its own where the window is wide
+enough) and the memory of its own, which is what its end gives back; the
+process chosen is told in the footer: what it maps of files, shares and
+maps of devices, its threads, and of its load its own work, the kernel's
+for it and the wait for the kernel while another processor had it. End
 process sends TERMINATE, Force quit KILL. GPU: the graphics card as
 /devices/gpu0 says it (std.gpucard.look, once a second with the
 processes' sample, the figures the differences of two looks): its name
@@ -4612,13 +4640,15 @@ no system: main.mlx gives it the host's events and a source of figures
 made-up machine whose card's record the kernel's own encoder writes, and
 reads the figures' words, the curve's columns and the bars' widths off
 the canvas. The processes' figures are the kernel's own, natively:
-process_list (call 57: a 64-byte record a process, its pid, parent, user,
-state, processor time and resident memory, its program's name) and
+process_list (call 57: a record a process, its pid, parent, user, state,
+its program's name, its own memory apart from files', shared and a
+device's, its processor time apart in user mode, in the kernel and
+waiting for it, its threads) and
 process_open (call 58: a handle to a process of the caller's user, or any
 for user 0), to which event_send ends it. The scheduler counts each
 process's processor time (its thread's) as it switches
-(Scheduler.charge); the memory is its space's present pages that are not
-a device's. On Linux the same app reads /proc (processes.mlx;
+(Scheduler.charge); the memory is counted where the space's entries are
+written (Space.holds). On Linux the same app reads /proc (processes.mlx;
 processes.brixos.mlx is the native path), and for the GPU tab amdgpu's
 files under /sys/class/drm into the same model (gpu.mlx beside the native
 gpu.brixos.mlx: the load from gpu_busy_percent, both memories, hwmon's

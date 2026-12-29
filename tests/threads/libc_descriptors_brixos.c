@@ -22,7 +22,8 @@
        it waits, a closed one; an entry of -1 waits as if it were not
        there, a state nobody asked for is not told; select over them,
        and over a closed one (EBADF);
-     - fopen, opendir and mmap through descriptors there;
+     - fopen, opendir and mmap through descriptors there; mmap of a
+       file opened only to be written says EACCES;
      - getrlimit's RLIMIT_NOFILE and sysconf's _SC_OPEN_MAX: 4,095;
      - a program this one's child becomes has descriptor 3000, and its
        close_range closes it there;
@@ -195,6 +196,14 @@ static void library(const char* path)
     unsigned char* mapped = mmap(0, 4096, PROT_READ, MAP_PRIVATE, 3000, 0);
     CHECK(mapped != MAP_FAILED && mapped[1] == 'E', "mmap of descriptor 3000");
     if (mapped != MAP_FAILED) munmap(mapped, 4096);
+    /* A file opened only to be written is not mapped: EACCES, not zeros. */
+    int blind = open("/temporary/descriptors-blind", O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    CHECK(blind >= 0 && write(blind, "word", 4) == 4, "a file opened to be written");
+    errno = 0;
+    mapped = mmap(0, 4096, PROT_READ, MAP_PRIVATE, blind, 0);
+    CHECK(mapped == MAP_FAILED && errno == EACCES, "mmap of a file opened to be written: errno %d", errno);
+    close(blind);
+    unlink("/temporary/descriptors-blind");
     if (failures == before) printf("fopen, opendir and mmap past descriptor 500 ok\n");
 }
 

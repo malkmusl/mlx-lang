@@ -235,6 +235,11 @@ bars and the dots from the pixels.
 - The two tabs, Processes and GPU, change by Ctrl+Tab, Ctrl+Shift+Tab and a
   click, and the keys that choose and end processes do nothing on the GPU
   tab.
+- A process's memory is its own, with what it shares told in the footer,
+  and its load is told apart into its own work, the kernel's and the wait
+  for the kernel; the parts never exceed the whole, also when the figures
+  were read while they grew. `sysinfo processes` says the same of the same
+  records.
 - The GPU tab goes through a card's life: no card, an idle one, one and two
   processes at work, a lost context, a ring left down, a record that does
   not say the card's work, no card again. Each has its own words, and a

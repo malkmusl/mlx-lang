@@ -282,6 +282,47 @@ kernel unpacks only the chunks that are read or run.
   archive with a damaged file. Reads, copies, writes and cuts at the
   damage are `io_error` and change nothing, what lies before it is had,
   and a write makes pages of the file's own.
+- `tests/925_kernel_space_counts_runtime.mlx`: what a process's memory is
+  said to be (its own pages apart from files', objects' and a device's)
+  is counted where a page table's entry is written. After each of 40,000
+  random steps of five processes (mapping, unmapping, branching, copying
+  a shared page, memory running out, a second processor that answers its
+  flushes late) the counts are what a walk over every table finds, each
+  file mapping holds its file once, and at the end no frame is lost.
+  Before that, what a file mapping is (node_map, node_map_at): no page
+  and no chunk at the call, each page the file's at the first touch,
+  zeros where the file was cut, a file without a name living on in its
+  mapping, one put at an address over what is there.
+- `tests/930_kernel_fixed_places_runtime.mlx`: a mapping put at an address
+  where the process has pages of no mapping (its program's segments, its
+  break, the stack it started with). It shows what was mapped and not the
+  page before it, whose frame is free again once every processor dropped
+  its translations; `exists` where it must not replace anything; no file
+  over the break or that stack; and no break raised into a mapping or the
+  loader.
+- `tests/931_kernel_memory_threads_runtime.mlx`: the memory calls and page
+  faults from eight processors at once, through the kernel's trap path.
+  Threads of the host stand for the processors, each with a cache of
+  translations that forgets only what the kernel tells it to. Programs of
+  up to four threads map memory, files that change meanwhile, packed files
+  and memory objects, unmap, move the break, branch, make threads, end and
+  stop each other for 24 rounds, every third with memory running out.
+  Every page touched says what its thread left there or what its file has;
+  a branch sees nothing its siblings wrote since it was made; no processor
+  has a translation of a freed frame. Every few turns the counts are held
+  against the tables, each frame's holders against the entries that name
+  it, each file's uses against its mappings and handles; after a round no
+  frame, change or claim is left. The kernel broken on purpose (a branch,
+  a copy or an unmap that does not wait for the other processors, a file's
+  hold or a count forgotten) fails it within a few rounds.
+- `tests/926_kernel_chunk_waits_runtime.mlx`: a fault on a chunk that
+  another processor unpacks, through the kernel's own trap path and
+  scheduler with the processor's operations played by the test. The
+  thread sleeps at its instruction until the chunk is published, damaged
+  or not, or a job is free; three processors that read one file together
+  come to the kernel a few times a chunk; no wake is lost where a halted
+  processor hears interrupts alone; and a processor that unpacks answers
+  the flushes asked of it again and again within the chunk.
 
 A program's ELF headers are the file's word too.
 `tests/659_kernel_elf_segment_bounds_runtime.mlx` holds that a segment or

@@ -10,6 +10,7 @@ const vfs = @import("../vfs.mlx")
 const wait = @import("../wait.mlx")
 const nodes = @import("./nodes.mlx")
 const terminal = @import("../terminal.mlx")
+const clock = @import("../clock.mlx")
 const NodeKind = vfs.NodeKind
 const process = @import("../process.mlx")
 const Frame = @import("../frame.mlx").Frame
@@ -295,12 +296,36 @@ pub fn change(p: *Process, handle: usize, address: usize) -> isize {
 // process_list: a record for each process (Listed.SIZE bytes each, the
 // first `capacity` of them, at `buffer`): its pid, its parent's, its user,
 // its state (Listed.READY, RUNNING, BLOCKED, STOPPED, ENDED), the
-// processor time it used (nanoseconds), the memory it holds (bytes: its
-// pages), its program's name (NUL-padded, cut at 32 bytes). The count of
+// processor time it used (nanoseconds), the memory it holds (bytes: the
+// pages of its own), its program's name (NUL-padded, cut at 32 bytes);
+// from byte 64 on what it maps of others' (bytes: files' pages, which are
+// there once however many map them, memory objects', a device's), and of
+// its processor time what it was in user mode and what it waited for the
+// kernel while another processor had it (nanoseconds; the rest is the
+// kernel's work for it), and how many threads it has (u32). The count of
 // processes there are. Every process may list them all (as `ps` does);
 // acting on one takes a handle (process_open).
+//
+// The record grew: the caller says in the upper half of `capacity` how
+// many bytes of it it knows (0: the 64 it began with, LEAST; a multiple
+// of 8), and has its records that far apart. What a caller asks for
+// beyond what the kernel knows reads zero.
 pub const Listed = struct {
-    pub const SIZE: usize = 64
+    pub const SIZE: usize = 128
+    pub const LEAST: usize = 64
+    pub const MOST: usize = 4096
+    pub const SIZE_SHIFT: u6 = 32
+
+    // The bytes of a record the caller asks for (0: no size there is),
+    // and what else `word` says.
+    pub fn sizeIn(word: usize) -> usize {
+        const size = word >> SIZE_SHIFT
+        if size == 0 { return LEAST }
+        return if size < LEAST || size > MOST || size % 8 != 0 { 0 } else { size }
+    }
+
+    pub fn countIn(word: usize) -> usize { return word & 0xFFFFFFFF }
+
     pub const READY: usize = 1
     pub const RUNNING: usize = 2
     pub const BLOCKED: usize = 3
@@ -320,32 +345,54 @@ fn listedState(table: *scheduler.Scheduler, q: *const Process) -> usize {
     return Listed.READY
 }
 
-// A process's record (Listed.SIZE bytes) into `bytes`.
+// A process's record (Listed.SIZE bytes) into `bytes`. (Its memory as
+// its space has counted it, its time as its threads have: nothing here
+// grows with what the process holds.)
 fn describe(table: *scheduler.Scheduler, q: *Process, bytes: [*]u8) -> void {
-    var zero: usize = 0
-    while zero < Listed.SIZE {
-        bytes[zero] = 0
-        zero += 1
-    }
+    Bytes.fill(bytes, Listed.SIZE, 0)
+    const holds = q.*.space.holds()
+    const use_ = table.useOf(q)
+    const time = clock.system()
     Bytes.write32(bytes, 0, q.*.pid)
     Bytes.write32(bytes, 4, q.*.parentPid)
     Bytes.write32(bytes, 8, q.*.user)
     Bytes.write32(bytes, 12, listedState(table, q))
-    Bytes.write64(bytes, 16, table.cpuTimeOf(q))
-    Bytes.write64(bytes, 24, q.*.space.residentPages() * 4096)
+    Bytes.write64(bytes, 16, use_.time)
+    Bytes.write64(bytes, 24, holds.own)
     const name: [*]u8 = unsafe { @ptrFromInt([*]u8, @intFromPtr(bytes) + 32) }
     _ = vfs.fileSystem().nameIn(q.*.programDirectory, q.*.program, name, Listed.NAME)
+    Bytes.write64(bytes, 64, holds.file)
+    Bytes.write64(bytes, 72, holds.object)
+    Bytes.write64(bytes, 80, holds.device)
+    Bytes.write64(bytes, 88, time.nanoseconds(use_.user))
+    Bytes.write64(bytes, 96, time.nanoseconds(use_.waited))
+    Bytes.write32(bytes, 104, q.*.threadCount)
+}
+
+// `size` bytes of `q`'s record to `buffer`, the caller's memory made
+// ready: what the kernel's record has not reads zero.
+fn storeRecord(table: *scheduler.Scheduler, q: *Process, buffer: usize, size: usize) -> void {
+    var record: [Listed.SIZE]u8 = undefined
+    const bytes: [*]u8 = &record
+    describe(table, q, bytes)
+    User.store(buffer, bytes, if size < Listed.SIZE { size } else { Listed.SIZE })
+    var k = Listed.SIZE
+    while k < size {
+        User.write64(buffer + k, 0)
+        k += 8
+    }
 }
 
 // process_self: the caller's own record (as process_list's) at `buffer`,
 // and its program's path at `path` (NUL-terminated; `capacity` bytes,
-// 0: not wanted): the path's length (0 when it does not fit).
-pub fn self_(p: *Process, buffer: usize, path: usize, capacity: usize) -> isize {
-    if !p.prepare(buffer, Listed.SIZE, true) { return Status.bad_address }
-    var record: [64]u8 = undefined
-    const bytes: [*]u8 = &record
-    describe(scheduler.processes(), p, bytes)
-    User.store(buffer, bytes, Listed.SIZE)
+// 0: not wanted): the path's length (0 when it does not fit). The upper
+// half of the last argument is the record's size, as process_list's.
+pub fn self_(p: *Process, buffer: usize, path: usize, sizes: usize) -> isize {
+    const size = Listed.sizeIn(sizes)
+    const capacity = Listed.countIn(sizes)
+    if size == 0 { return Status.invalid }
+    if !p.prepare(buffer, size, true) { return Status.bad_address }
+    storeRecord(scheduler.processes(), p, buffer, size)
     if capacity == 0 || p.*.program == vfs.Vfs.NONE { return 0 }
     // (What is written, worked out first: the directory's path, "/", the
     // name and the NUL, at most; only those pages are made the process's
@@ -372,8 +419,11 @@ pub fn self_(p: *Process, buffer: usize, path: usize, capacity: usize) -> isize 
     return @intCast(isize, length)
 }
 
-pub fn list(p: *Process, buffer: usize, capacity: usize) -> isize {
+pub fn list(p: *Process, buffer: usize, sizes: usize) -> isize {
     const table = scheduler.processes()
+    const size = Listed.sizeIn(sizes)
+    const capacity = Listed.countIn(sizes)
+    if size == 0 { return Status.invalid }
     var count: usize = 0
     var k: usize = 0
     while k < table.*.top {
@@ -381,12 +431,9 @@ pub fn list(p: *Process, buffer: usize, capacity: usize) -> isize {
         k += 1
         if q.*.state == ProcessState.free { continue }
         if count < capacity {
-            const at = buffer + count * Listed.SIZE
-            if !p.prepare(at, Listed.SIZE, true) { return Status.bad_address }
-            var record: [64]u8 = undefined
-            const bytes: [*]u8 = &record
-            describe(table, q, bytes)
-            User.store(at, bytes, Listed.SIZE)
+            const at = buffer + count * size
+            if !p.prepare(at, size, true) { return Status.bad_address }
+            storeRecord(table, q, at, size)
         }
         count += 1
     }

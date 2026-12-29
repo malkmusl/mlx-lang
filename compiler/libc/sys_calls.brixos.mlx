@@ -33,6 +33,7 @@ const EBADF: isize = -9
 const ECHILD: isize = -10
 const EAGAIN: isize = -11
 const ENOMEM: isize = -12
+const EACCES: isize = -13
 const EFAULT: isize = -14
 const EINVAL: isize = -22
 const ENOTTY: isize = -25
@@ -96,6 +97,40 @@ fn self_() -> brix.ProcessRecord {
     return record
 }
 
+// The process's pid and its user, asked of the kernel once: only this
+// process changes its user (setUser), and its pid never changes but in
+// the child of a branch, whose copy of the parent's is forgotten there. (Its
+// parent is asked about each time: it may end.) The user is known when
+// bit 32 of the word is set.
+const USER_KNOWN: u64 = 0x100000000
+var processId: u32 = 0 // (per run)
+var processUser: u64 = 0 // (per run)
+
+fn ownPid() -> usize {
+    const known = @atomicLoad(u32, &processId, monotonic)
+    if known != 0 { return @intCast(usize, known) }
+    const record = self_()
+    @atomicStore(u32, &processId, record.pid, monotonic)
+    return @intCast(usize, record.pid)
+}
+
+fn ownUser() -> usize {
+    const known = @atomicLoad(u64, &processUser, acquire)
+    if known != 0 { return @intCast(usize, known & 0xFFFFFFFF) }
+    const record = self_()
+    if record.pid == 0 { return 0 }
+    // (A thread that changes the user meanwhile has written it: its word
+    // stays.)
+    const kept = @cmpxchgStrong(u64, &processUser, 0, USER_KNOWN | @intCast(u64, record.user), acq_rel, acquire)
+    return if kept.0 { @intCast(usize, record.user) } else { @intCast(usize, kept.1 & 0xFFFFFFFF) }
+}
+
+fn setUser(user: usize, group: usize) -> isize {
+    const status = brix.setIdentity(user, group)
+    if status >= 0 { @atomicStore(u64, &processUser, USER_KNOWN | @intCast(u64, user & 0xFFFFFFFF), release) }
+    return host.asErrno(status)
+}
+
 // A thread's id as gettid says it (SMART-RUNTIME.md 4.4, X0): the pid
 // for the process's first thread, as Linux says it (foreign code tells
 // its main thread by `gettid() == getpid()`: WebKit's StackBounds), and
@@ -118,7 +153,7 @@ fn gettid() -> isize {
             @atomicStore(u32, &firstThread, me, release)
         }
     }
-    if me == first { return @intCast(isize, @intCast(usize, self_().pid)) }
+    if me == first { return @intCast(isize, ownPid()) }
     return @intCast(isize, @intCast(usize, me | OTHER_THREAD))
 }
 
@@ -130,7 +165,7 @@ fn nativeThreadOf(tid: usize) -> u32 {
     var native: u32 = 0
     if tid & @intCast(usize, OTHER_THREAD) != 0 && tid >> 31 == 0 {
         native = @intCast(u32, tid) & ~OTHER_THREAD
-    } else if tid != 0 && tid == @intCast(usize, self_().pid) {
+    } else if tid != 0 && tid == ownPid() {
         native = @atomicLoad(u32, &firstThread, acquire)
     }
     if native == 0 { return 0 }
@@ -784,16 +819,35 @@ fn control(descriptor: isize, request: usize, argument: usize) -> isize {
 
 fn mmap(address: usize, size: usize, protection: usize, flags: usize, descriptor: usize, offset: usize) -> isize {
     if size == 0 { return EINVAL }
+    // (A file's pages are the file's, each there when it is first touched:
+    // node_map, or node_map_at at a fixed place, a segment of a shared
+    // object in what the loader reserved for it.)
+    const file = if flags & MAP_ANONYMOUS == 0 { handleOf(descriptor) } else { 0 }
+    if flags & MAP_ANONYMOUS == 0 && file == 0 { return EBADF }
     var at: isize = 0
     if flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0 {
-        const keep: usize = if flags & MAP_FIXED_NOREPLACE != 0 { 2 } else { 0 }
-        at = unsafe { brix.call3(brix.MEMORY_MAP, address, size, 1 | keep) }
+        const how = brix.MemoryMap.FIXED | (if flags & MAP_FIXED_NOREPLACE != 0 { brix.MemoryMap.KEEP } else { 0 })
+        if file != 0 {
+            at = unsafe { brix.mapNodeAt(file, offset, size, address, how) }
+            if at >= 0 {
+                lockReserved()
+                forgetReserved(address, pageEnd(address, size))
+                unlockReserved()
+                return at
+            }
+            // (A damaged file, or one that was not opened to be read: no
+            // memory of zeros in its place.)
+            if at == -brix.Status.io_error { return -5 }
+            if at == -brix.Status.no_right { return EACCES }
+        }
+        if at != -brix.Status.exists { at = unsafe { brix.call3(brix.MEMORY_MAP, address, size, how) } }
         if at == -brix.Status.exists { return -17 }
     } else {
-        // A file's pages where the kernel puts them (node_map).
-        if flags & MAP_ANONYMOUS == 0 {
-            const mapped = brix.mapNode(handleOf(descriptor), offset, size)
+        if file != 0 {
+            const mapped = brix.mapNode(file, offset, size)
             if mapped >= 0 { return mapped }
+            if mapped == -brix.Status.io_error { return -5 }
+            if mapped == -brix.Status.no_right { return EACCES }
         }
         at = unsafe { brix.call3(brix.MEMORY_MAP, 0, size, 0) }
     }
@@ -804,8 +858,8 @@ fn mmap(address: usize, size: usize, protection: usize, flags: usize, descriptor
     forgetReserved(@bitCast(usize, at), end)
     if protection == PROT_NONE && flags & MAP_ANONYMOUS != 0 { reserveMapped(@bitCast(usize, at), end) }
     unlockReserved()
-    // A file's bytes read into memory of its own (a fixed place, or one
-    // node_map would not give).
+    // A file's bytes read into memory of its own (what node_map does not
+    // map: a pipe, an offset within a page).
     if flags & MAP_ANONYMOUS == 0 {
         var done: usize = 0
         while done < size {
@@ -934,7 +988,7 @@ fn kill(pid: isize, signal: usize) -> isize {
         k += 1
     }
     if handle == 0 {
-        const target = if pid <= 0 { @intCast(isize, @intCast(usize, self_().pid)) } else { pid }
+        const target = if pid <= 0 { @intCast(isize, ownPid()) } else { pid }
         const got = brix.processOpen(@intCast(u32, target))
         if got < 0 { return host.asErrno(got) }
         handle = @intCast(u32, got)
@@ -1552,7 +1606,7 @@ fn threadErrno(status: isize) -> isize {
 fn threadNamed(id: usize) -> u32 {
     if id == 0 { return 0 }
     if id & @intCast(usize, OTHER_THREAD) != 0 && id >> 31 == 0 { return @intCast(u32, id) & ~OTHER_THREAD }
-    if id == @intCast(usize, self_().pid) {
+    if id == ownPid() {
         const known = @atomicLoad(u32, &firstThread, acquire)
         if known != 0 { return known }
         const first = unsafe { brix.threadGet(0, brix.ThreadControl.EVENT_THREAD, 0, 0) }
@@ -1660,7 +1714,7 @@ fn clockGet(which: usize, into: usize) -> isize {
     if clock & 0x80000000 != 0 {
         const id = (~clock) >> 3
         if clock & 4 != 0 { return threadClock(id, into) }
-        if id != 0 && id != self_().pid { return EINVAL }
+        if id != 0 && @intCast(usize, id) != ownPid() { return EINVAL }
         ofProcess = true
     }
     if ofProcess {
@@ -1932,19 +1986,19 @@ fn dispatch(number: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize
     if number == 25 { return ENOMEM }
     if number == 12 { return if a1 == 0 { 0 } else { ENOMEM } }
     // The process.
-    if number == 39 { return @intCast(isize, @intCast(usize, self_().pid)) }
+    if number == 39 { return @intCast(isize, ownPid()) }
     if number == 186 { return gettid() }
     if number == 110 { return @intCast(isize, @intCast(usize, self_().parent)) }
-    if number == 102 || number == 107 || number == 104 || number == 108 { return @intCast(isize, @intCast(usize, self_().user)) }
-    if number == 105 { return host.asErrno(brix.setIdentity(a1, a1)) }
-    if number == 106 { return host.asErrno(brix.setIdentity(@intCast(usize, self_().user), a1)) }
-    if number == 117 { return host.asErrno(brix.setIdentity(a1 & 0xFFFFFFFF, a1 & 0xFFFFFFFF)) }
+    if number == 102 || number == 107 || number == 104 || number == 108 { return @intCast(isize, ownUser()) }
+    if number == 105 { return setUser(a1, a1) }
+    if number == 106 { return setUser(ownUser(), a1) }
+    if number == 117 { return setUser(a1 & 0xFFFFFFFF, a1 & 0xFFFFFFFF) }
     if number == 119 { return 0 }
     if number == 115 { return 0 }
     if number == 112 || number == 109 || number == 111 || number == 121 || number == 124 {
         // Sessions and groups: a group of its own on setsid.
         if number == 112 { _ = brix.joinGroup(0, 0) }
-        return @intCast(isize, @intCast(usize, self_().pid))
+        return @intCast(isize, ownPid())
     }
     if number == 60 {
         unsafe { brix.threadExit(a1, 0, 0) }
@@ -1961,12 +2015,17 @@ fn dispatch(number: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize
         // moment would stay held in it for good (its first mmap or
         // mprotect would wait forever), its table half changed.
         lockReserved()
+        // (Forgotten in the parent already, which asks again: a handler
+        // that runs in the child before this call is back would say the
+        // parent's.)
+        @atomicStore(u32, &processId, 0, monotonic)
         const branched = brix.branch()
         unlockReserved()
         if branched < 0 { return host.asErrno(branched) }
         if branched == 0 {
             childCount = 0
             @atomicStore(u32, &firstThread, brix.threadSelf(), release)
+            @atomicStore(u32, &processId, 0, monotonic)
             // The child's one thread, with the mask of the thread that
             // branched; nothing waits for it yet.
             signalEpoch += 1
@@ -1982,7 +2041,7 @@ fn dispatch(number: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize
     if number == 61 { return wait4(signed(a1), a2, a3) }
     if number == 62 { return kill(signed(a1), a2) }
     if number == 200 { return threadKill(a1, a2) }
-    if number == 234 { return if a1 == @intCast(usize, self_().pid) { threadKill(a2, a3) } else { ESRCH } }
+    if number == 234 { return if a1 == ownPid() { threadKill(a2, a3) } else { ESRCH } }
     if number == 13 { return sigaction(a1, a2, a3) }
     if number == 14 { return sigprocmask(a1, a2, a3) }
     if number == 131 || number == 15 { return 0 }
@@ -2012,7 +2071,7 @@ fn dispatch(number: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize
         if a1 == 16 { return ownName(a2) }
         return 0
     }
-    if number == 218 || number == 273 || number == 334 { return if number == 218 { @intCast(isize, @intCast(usize, self_().pid)) } else { 0 } }
+    if number == 218 || number == 273 || number == 334 { return if number == 218 { @intCast(isize, ownPid()) } else { 0 } }
     if number == 24 { return host.asErrno(brix.threadYield(0)) }
     if number == 142 || number == 144 { return 0 }
     if number == 203 { return setAffinity(a1, a2, a3) }

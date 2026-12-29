@@ -14,6 +14,8 @@
 #     libmlxc.so (every libc symbol it uses binds there; glibc is left the
 #     program start alone) and against glibc alone; both runs print the
 #     same, to stdout and to stderr;
+#   - compiler/libc/tests/mutexcalls.c: mutexes nobody waits for make no
+#     system call, and the recursive ones tell the threads apart;
 #   - the library as dynamic loader: run alone it says what it is; the
 #     glibc-linked program run under it (`libmlxc.so.1 PROGRAM`, no glibc
 #     in the process) prints the same again, now with dlopen of an Mlx
@@ -105,6 +107,18 @@ done
 cmp -s "$work/mainexit_mlx.out" "$work/mainexit_glibc.out" || fail "pthread_exit from main: libmlxc prints otherwise (glibc < > mlx): $(diff "$work/mainexit_glibc.out" "$work/mainexit_mlx.out" | to_end head -8)"
 grep -q '^atexit handler$' "$work/mainexit_mlx.out" || fail "pthread_exit from main: the atexit handler did not run"
 echo "ok   pthread_exit from main: the last thread ends the process as exit(0), as on glibc"
+
+# Mutexes nobody waits for: no system call (a seccomp filter says which),
+# and threads told apart by their own ids, in the child of a fork as well
+# (compiler/libc/tests/mutexcalls.c, under the loader: there the thread's
+# block is mlxlibc's own).
+gcc -O2 -Wall -Wextra compiler/libc/tests/mutexcalls.c -o "$work/mutexcalls" -pthread 2> "$work/gcc.log" || fail "gcc: $(head -5 "$work/gcc.log")"
+[[ ! -s "$work/gcc.log" ]] || fail "gcc warnings: $(head -5 "$work/gcc.log")"
+timeout 60 "$work/mutexcalls" > "$work/mutexcalls_glibc.out" 2>&1 || fail "mutexes on glibc: $(tail -3 "$work/mutexcalls_glibc.out")"
+chmod +x "$lib"
+timeout 60 env -i "$lib" "$work/mutexcalls" > "$work/mutexcalls_mlx.out" 2>&1 || fail "mutexes: $(tail -3 "$work/mutexcalls_mlx.out")"
+cmp -s "$work/mutexcalls_glibc.out" "$work/mutexcalls_mlx.out" || fail "mutexes: libmlxc prints otherwise (glibc < > mlx): $(diff "$work/mutexcalls_glibc.out" "$work/mutexcalls_mlx.out" | to_end head -8)"
+echo "ok   mutexes: free ones are taken and given back with no system call, by the thread's own id"
 
 # The library as the dynamic loader. Run alone it introduces itself.
 chmod +x "$lib"
