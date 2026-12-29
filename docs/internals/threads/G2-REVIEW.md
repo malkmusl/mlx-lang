@@ -107,7 +107,7 @@ arrays of owners, `@bitCast` and `unsafe`. `tests/threads/borrow_probes.txt`
 keeps 276 programs: 230 are refused with the code they name, and 46 run,
 21 of these with a counter of drops that must come out even and 25 with a
 check of what they read. The others were mistakes in the program, not in
-the compiler. **54 of them built with the compiler this pass began with
+the compiler. **55 of them built with the compiler this pass began with
 and are refused now**: the shapes of G1, G2 and G5 above, and three holes
 that no finding names:
 
