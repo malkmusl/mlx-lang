@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # The compiler's part of Smart Threads step 20, L5: sequential blocks and
 # the errors of `!T` (docs/internals/threads/SMART-THREADS.md, step 20;
-# spec/00-language/errors.xml, "Open" and "Numbers").
+# spec/00-language/blocks.xml; spec/00-language/errors.xml, "Open" and
+# "Numbers"). What a block does with the borrows of its call is in
+# tests/run_borrows.sh.
 #
 # A fixture says itself what it expects, as those of tests/run_classes.sh
 # do: a line of tests/threads/NAME.mlx that ends in
@@ -13,11 +15,23 @@
 #
 #   - refused: every expected error is reported, nothing else is, the
 #     compiler's exit status is not 0, and it says the same at -O0 and at
-#     -O3;
+#     -O3: e4016_store_block, e4016_block_type, e4016_block_takes_block
+#     (where a block and a block type may stand), e4016_block_to_plain_fn
+#     (a block is no function pointer), e4016_break_out_of_block,
+#     e4001_block_shape (the literal has the parameters and the result of
+#     the block it is given for), e6009_block_moves_capture,
+#     e6008_block_mutates_borrowed, e6007_block_keeps_parameter and
+#     e6007_block_passes_parameter (what a block may do with what it
+#     captures and is given);
 #   - runs, at -O0, -O2 and -O3, with no word of the compiler, exit 13:
 #     error_return_open_runtime (`return Failure.Broken` in `!T`),
 #     error_match_open_runtime (`match` on an open error union against
-#     the members of several error sets).
+#     the members of several error sets), block_foreach_runtime,
+#     block_trailing_runtime, block_argument_runtime, block_infer_runtime
+#     (the type parameters a call leaves out), block_heads_runtime (a `{`
+#     in the head of an `if`, `while`, `for` or `match` begins its body),
+#     block_values_runtime and block_captures_runtime (captures and results
+#     of every kind).
 #
 #   tests/run_blocks.sh [compiler]
 set -euo pipefail
@@ -109,6 +123,29 @@ runs() {
 # Errors in `!T`.
 runs error_return_open_runtime
 runs error_match_open_runtime
+
+# ---------------------------------------------------------------------------
+# Blocks, given and called.
+runs block_foreach_runtime
+runs block_trailing_runtime
+runs block_argument_runtime
+runs block_infer_runtime
+runs block_heads_runtime
+runs block_values_runtime
+runs block_captures_runtime
+
+# ---------------------------------------------------------------------------
+# What a block may be used for.
+refused e4016_store_block
+refused e4016_block_type
+refused e4016_block_takes_block
+refused e4016_block_to_plain_fn
+refused e4016_break_out_of_block
+refused e4001_block_shape
+refused e6009_block_moves_capture
+refused e6008_block_mutates_borrowed
+refused e6007_block_keeps_parameter
+refused e6007_block_passes_parameter
 
 if [[ $failures -ne 0 ]]; then
     echo "run_blocks.sh: $failures failure(s)"

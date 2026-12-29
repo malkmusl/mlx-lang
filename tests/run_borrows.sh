@@ -23,8 +23,9 @@
 #     borrow given back over a `defer` or a drop that changes its owner),
 #     e6008_owned_elements.mlx (an `@owned` address that is an element, a
 #     tuple's part or a field `@field` names)
-#     and e6008_block_same_call.mlx (a sequential block that changes an
-#     owner another argument of its call borrows);
+#     and e6008_block_same_call.mlx and e6008_block_same_call_ancestors.mlx
+#     (a sequential block that changes an owner another argument of its
+#     call borrows, by its name and through borrows of it);
 #   - MLX-E6007, a borrow is bound where it is declared:
 #     e6007_assign_borrow.mlx (assigned to a local, an element, a field, a
 #     module's variable), e6007_owner_from_borrow.mlx (a member of an
@@ -339,6 +340,10 @@ refused classes,walk e6008_given_back E6008 \
 # argument list of the call that receives the block.)
 refused classes,walk,blocks e6008_block_same_call E6008 \
     '    each(&list, |x| { @discardError(list.append(x.* + 1)) })' "$twice"
+refused classes,walk,blocks e6008_block_same_call_ancestors E6008 \
+    '    each(list.items(), |x| { @discardError(p.*.append(x.* + 1)) })' '`list` is borrowed twice in one argument list, once to be changed' \
+    '    each(q.*.names.items(), |x| { q.*.names.clear() })' '`box` is borrowed twice in one argument list, once to be changed'
+runs classes,walk,blocks block_const_use_beside_view_runtime
 
 # A borrow is bound where it is declared.
 bound='a borrow is bound where it is declared'
