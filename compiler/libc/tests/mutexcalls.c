@@ -5,7 +5,9 @@
 // takes its recursive locks thousands of times a second: with a gettid at
 // each, a tenth of its main thread was in the kernel.) And the ids a
 // recursive mutex compares are the threads' own: two threads exclude each
-// other, only the holder may unlock, and the child of a fork has its own.
+// other, only the holder may unlock, and the child of a fork has its own;
+// raise and pthread_kill of the calling thread reach it in a child the
+// library did not make as well.
 //
 // tools/check_mlxlibc.sh links it with gcc against libmlxc.so and against
 // glibc: both print the same. With "time" as its argument it prints what
@@ -137,6 +139,23 @@ static int child(void) {
     return bad;
 }
 
+// The child of a fork the library knows nothing of: it raises in its own
+// thread all the same, not in the parent's.
+static int unknownChild(void) {
+    int status = -1;
+    long pid;
+    signal(SIGUSR1, onSignal);
+    __asm__ volatile("syscall" : "=a"(pid) : "a"(SYS_fork) : "rcx", "r11", "memory");
+    if (pid == 0) {
+        int bad = raise(SIGUSR1) != 0 || raised != SIGUSR1;
+        raised = 0;
+        bad += pthread_kill(pthread_self(), SIGUSR1) != 0 || raised != SIGUSR1;
+        _exit(bad);
+    }
+    if (pid > 0) waitpid((pid_t)pid, &status, 0);
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
 static void *forks(void *name) {
     pthread_mutex_lock(&checking);
     int status = -1;
@@ -144,6 +163,7 @@ static void *forks(void *name) {
     if (pid == 0) _exit(child());
     waitpid(pid, &status, 0);
     printf("%s's fork: exit %d; its own: %d\n", (char *)name, WIFEXITED(status) ? WEXITSTATUS(status) : -1, pthread_mutex_unlock(&checking));
+    printf("%s's fork behind the library's back: exit %d\n", (char *)name, unknownChild());
     return 0;
 }
 

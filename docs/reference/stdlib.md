@@ -264,7 +264,8 @@ for its own). `compiler/libc/tests/mutexcalls.c`, run by the same script,
 puts a seccomp filter under a thread and goes through every way of the three
 kinds; it also checks that three threads exclude each other with a recursive
 one, that only the holder may give one back, and that a fork's child is told
-apart from the thread it copies.
+apart from the thread it copies, one made behind the library's back too:
+`raise` and `pthread_kill` of the calling thread ask the kernel for its id.
 
 `std.turns` (`std/src/turns.mlx`) gives back, at the start of each turn of an
 event loop, what the turn before allocated in the compiler's value arena:
