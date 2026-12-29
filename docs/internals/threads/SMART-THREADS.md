@@ -6656,7 +6656,11 @@ where it was built another way:
   threads against a model of a processor that keeps every translation it
   is not made to drop, and with every step of one processor put into
   every place of another's. Each order the part rests on was turned round
-  by hand once, and each time a test failed. What they cannot show: what
+  by hand once, and each time a test failed; for two of them (an answer
+  that reads the epoch only after it dropped its pages, a load that looks
+  whether there are tags before it enters the set) a stop was put into
+  the gap as well, which is a few instructions wide: without it only
+  chance would find them. What the tests cannot show: what
   a real processor does beside what its manual says of INVLPG, CR3 and
   the APIC. The tests above (`threadtest` part 4, the QEMU set) are not
   written.
