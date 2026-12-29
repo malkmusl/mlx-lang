@@ -6065,6 +6065,16 @@ steps find:
 `tools/check_lsp.py`'s `app/blocks.mlx`; `tools/ensure_compiler.sh` asks a
 compiler for blocks (`reads_blocks`).
 
+*Run* (2026-12-29, on the host): the bootstrap to its fixed point and
+`tools/check_bootstrap.sh`, which refuses a block in the compiler's
+closure from here on; (Ic) over the list of the commit before the step,
+962 items, 0 differ; `run_threads`, `run_blocks`, `run_borrows`,
+`run_ownership`, `run_classes`, `run_raw_boundary`, `check_std_sync` and
+the other runners of the language; every numbered test
+`run_std_modules.sh` runs with one line. *Not run*: anything on brixOS
+(the fixtures of blocks and of `std.sync` build for it) and on aarch64
+(they build; the emulator's library is not in this container).
+
 **Gate G2** stands before step 21: an adversarial review of
 `sema/borrows.mlx`, the capture table, the extents and the two new
 primitives, with the twelve fixes K1 to K12 as its starting list; and
