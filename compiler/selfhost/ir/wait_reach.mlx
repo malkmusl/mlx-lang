@@ -1,0 +1,645 @@
+// How the functions of a program wait, and what they do while they hold a
+// lock (spec/00-language/threads.xml, "Deadlocks"; spec/02-compiler/
+// pipeline.xml, ThreadCheck). Read from the lowered program once its
+// unreachable functions are gone, beside thread_reach.mlx, whose Program
+// says which functions there are and which address is a value; the driver
+// says what is wrong (driver/wait_report.mlx).
+//
+// Every function has the ways of waiting it may come to, and the lowest
+// level of a lock it may take:
+//
+//   - one that declares `blocking(K)` has K, whatever it does (whether
+//     that is true is asked of it: `hides`). A `bounded` one has the level
+//     of the guard it returns, or of the type it is a method of, or, where
+//     neither has one, LEAF; and one of any kind has the levels it comes
+//     to outside `unsafe`;
+//   - any other has the ways of all it calls, inside `unsafe` or not, of
+//     the literals of blocks that stand in it, a task's too (the runtime
+//     may run a task where it is spawned), but not a thread's;
+//   - a call through a pointer has those of every function of the
+//     pointer's type whose address is a value;
+//   - a function of a closure module (thread_table.closureModule) and one
+//     that ends the program have none, and the locks of the word layer,
+//     which have no level, none that is asked about.
+//
+// The function whose expression stands in place of a call of it is a node
+// of its own, so that what is said does not depend on what is inlined.
+const allocator_module = @import("../../../std/bootstrap/allocator.mlx")
+const vector = @import("../../../std/bootstrap/vector.mlx")
+const lir = @import("./lir.mlx")
+const wait_notes = @import("./wait_notes.mlx")
+const thread_reach = @import("./thread_reach.mlx")
+const ast = @import("../ast/node.mlx")
+const diagnostic = @import("../diagnostic.mlx")
+const loader_module = @import("../modules/loader.mlx")
+const thread_table = @import("../sema/thread_table.mlx")
+const unsafe_boundary = @import("../sema/unsafe_boundary.mlx")
+
+const NONE = lir.NONE
+
+// What a node may come to.
+pub const JOIN: u8 = 1
+pub const SIBLING: u8 = 2
+pub const RAW: u8 = 4
+// It calls a block its caller gave it (of a literal: the one around it).
+pub const CALLS_BLOCK: u8 = 8
+
+pub const Node = struct {
+    // The function's symbol; NONE of an expansion and of a type.
+    symbol: usize
+    // Where its name stands (module << 32 | byte offset); NONE of a type.
+    name: usize
+    // Whether the program has it and what it does counts.
+    counts: bool
+    // Of the code of a block literal, how it runs (lir.ENTRY_*, ENTRY_SCOPE
+    // of any that runs where it is called); NOT_LITERAL.
+    literal: u8
+    // The node the literal, or the expansion, stands in.
+    around: usize
+    declared: usize
+    ways: u8
+    level: usize
+    // The edges it has each by; NONE where it is its own.
+    joins: usize
+    waits: usize
+    locks: usize
+    calls: usize
+}
+pub const NOT_LITERAL: u8 = 255
+
+// `at`: the instruction, or the first of an expansion. NONE of an edge
+// from a type to a function of it.
+pub const Edge = struct {
+    from: usize
+    // NONE: a block that was given to `from` is called, or is handed on
+    // (then `passed` is the number of its wait_notes.Passed).
+    to: usize
+    at: usize
+    passed: usize
+    // A literal that stands there, not a call.
+    literal: bool
+    // Whether it stands in `unsafe` in a function that declares a kind: its
+    // author answers for how it waits.
+    vouched: bool
+}
+
+pub const Graph = struct {
+    ir: *lir.Lir
+    program: *thread_reach.Program
+    loader: *loader_module.Loader
+    notes: *wait_notes.Notes
+    // The program's functions by their symbols, then its expansions, then
+    // the types something is called through.
+    nodes: vector.Vector
+    firstExpansion: usize
+    firstType: usize
+    // In the order of their instructions; the types' come last.
+    edges: vector.Vector
+    ordered: usize
+    // The node each mark of a guard stands in.
+    markNodes: vector.Vector
+    // The instruction of each block's label (NONE), and the guard whose
+    // walk came to it last.
+    labels: [*]usize
+    walked: [*]usize
+    labelCount: usize
+    // The labels that walk has yet to go on from.
+    pending: vector.Vector
+}
+
+pub fn nodeAt(graph: *Graph, index: usize) -> *Node { unsafe { return @ptrCast(*Node, vector.Vector.at(graph.*.nodes, index)) } }
+pub fn edgeAt(graph: *Graph, index: usize) -> *Edge { unsafe { return @ptrCast(*Edge, vector.Vector.at(graph.*.edges, index)) } }
+fn expansionAt(ir: *lir.Lir, index: usize) -> *lir.Expansion { unsafe { return @ptrCast(*lir.Expansion, vector.Vector.at(ir.*.threads.*.expansions, index)) } }
+fn markNodeAt(graph: *Graph, index: usize) -> usize { unsafe { return @ptrCast(*usize, vector.Vector.at(graph.*.markNodes, index)).* } }
+
+// The path of the module, and the name, of what stands at `name`.
+pub fn pathOf(loader: *loader_module.Loader, name: usize) -> []const u8 { return loader_module.Loader.modulePath(loader, name >> 32) }
+pub fn nameOf(loader: *loader_module.Loader, name: usize) -> []const u8 { return diagnostic.nameAt(loader_module.Loader.moduleSource(loader, name >> 32), name & 4294967295) }
+
+fn same(left: []const u8, right: []const u8) -> bool { return thread_table.same(left, right) }
+
+// Whether the function named at `name` is a lock of the word layer, which
+// has no level and answers for no order.
+fn withoutLevel(loader: *loader_module.Loader, name: usize) -> bool {
+    const path = pathOf(loader, name)
+    if thread_table.isModule(path, "std/src/sync/word.mlx") || thread_table.isModule(path, "std/src/sync/park.mlx") { return true }
+    if !thread_table.isModule(path, "std/src/sync.mlx") { return false }
+    const text = nameOf(loader, name)
+    return same(text, "lock") || same(text, "lockWord")
+}
+
+// Whether the function runs the block it is given under a leaf: what the
+// block does is held to what a holder of one may do.
+pub fn runsUnderLeaf(loader: *loader_module.Loader, name: usize) -> bool {
+    if name == NONE { return false }
+    const path = pathOf(loader, name)
+    const text = nameOf(loader, name)
+    if thread_table.isModule(path, "std/src/sync.mlx") { return same(text, "call") }
+    return thread_table.isModule(path, "std/src/sync/lazy.mlx") && (same(text, "get") || same(text, "tryGet"))
+}
+
+// The function that lets the lock of the guard it is given go while it
+// waits.
+fn letsGo(loader: *loader_module.Loader, name: usize) -> bool {
+    return name != NONE && same(nameOf(loader, name), "wait") && thread_table.isModule(pathOf(loader, name), "std/src/sync/signal.mlx")
+}
+
+fn emptyNode() -> Node {
+    return Node.{ .symbol = NONE, .name = NONE, .counts = false, .literal = NOT_LITERAL, .around = NONE, .declared = ast.BLOCKING_NONE, .ways = 0, .level = wait_notes.NO_LEVEL, .joins = NONE, .waits = NONE, .locks = NONE, .calls = NONE }
+}
+
+fn addNode(graph: *Graph, node: Node) -> void {
+    unsafe { const added = vector.Vector.appendAt(&graph.*.nodes, @ptrCast([*]const u8, &node)) }
+}
+
+// How the function declares it waits: `level` as wait_notes.Declared has it.
+fn declare(graph: *Graph, node: *Node, kind: usize, level: usize) -> void {
+    node.*.declared = kind
+    if kind == ast.BLOCKING_JOIN { node.*.ways = JOIN }
+    if kind == ast.BLOCKING_SIBLING { node.*.ways = SIBLING }
+    if kind == ast.BLOCKING_RAW { node.*.ways = RAW }
+    if kind != ast.BLOCKING_BOUNDED || node.*.name == NONE { return }
+    node.*.level = level
+    if level == wait_notes.NO_LEVEL && !withoutLevel(graph.*.loader, node.*.name) { node.*.level = wait_notes.LEAF }
+}
+
+fn readNodes(graph: *Graph) -> void {
+    const ir = graph.*.ir
+    var symbol: usize = 0
+    while symbol < graph.*.program.*.functionCount {
+        var node = emptyNode()
+        node.symbol = symbol
+        const function = thread_reach.functionAt(graph.*.program, symbol)
+        node.counts = function.*.lives && !function.*.ends
+        const named = lir.getSymbol(ir, symbol)
+        if named.sourceModule != NONE {
+            node.name = (named.sourceModule << 32) | named.sourceOffset
+            if thread_table.closureModule(loader_module.Loader.modulePath(graph.*.loader, named.sourceModule)) { node.counts = false }
+        }
+        addNode(graph, node)
+        symbol += 1
+    }
+    graph.*.firstExpansion = graph.*.nodes.length
+    var expansion: usize = 0
+    while expansion < ir.*.threads.*.expansions.length {
+        const value = expansionAt(ir, expansion)
+        var node = emptyNode()
+        node.name = value.*.name
+        const path = pathOf(graph.*.loader, value.*.name)
+        node.counts = !thread_table.closureModule(path) && !thread_table.endsProgram(path, nameOf(graph.*.loader, value.*.name))
+        if node.counts && value.*.blocking != ast.BLOCKING_NONE { declare(graph, &node, value.*.blocking, value.*.level) }
+        addNode(graph, node)
+        expansion += 1
+    }
+    graph.*.firstType = graph.*.nodes.length
+    var at: usize = 0
+    while at < graph.*.notes.*.declared.length {
+        const declared = wait_notes.declaredAt(graph.*.notes, at)
+        if nodeAt(graph, declared.*.symbol).*.counts { declare(graph, nodeAt(graph, declared.*.symbol), declared.*.kind, declared.*.level) }
+        at += 1
+    }
+    at = 0
+    while at < lir.threadEntryCount(ir) {
+        const entry = lir.threadEntryAt(ir, at)
+        if entry.*.kind != lir.ENTRY_COMBINE && entry.*.kind != lir.ENTRY_RESULT_DROP { nodeAt(graph, entry.*.symbol).*.literal = entry.*.kind }
+        if entry.*.symbol == NONE { const called = typeNode(graph, entry.*.typeId) }
+        at += 1
+    }
+}
+
+fn addEdge(graph: *Graph, from: usize, to: usize, at: usize, literal: bool, passed: usize) -> void {
+    const edge = Edge.{ .from = from, .to = to, .at = at, .passed = passed, .literal = literal, .vouched = false }
+    unsafe { const added = vector.Vector.appendAt(&graph.*.edges, @ptrCast([*]const u8, &edge)) }
+}
+
+// The node of the type a pointer is called as.
+pub fn typeNode(graph: *Graph, type_id: usize) -> usize {
+    var index = graph.*.firstType
+    while index < graph.*.nodes.length {
+        // (`around` keeps the type's id.)
+        if nodeAt(graph, index).*.around == type_id { return index }
+        index += 1
+    }
+    var node = emptyNode()
+    node.counts = true
+    node.around = type_id
+    addNode(graph, node)
+    return index
+}
+
+// What the instruction at `index`, which stands in `node`, calls.
+// `indirect` and `passed`: the first of the notes on calls at or after it.
+fn readCalls(graph: *Graph, node: usize, index: usize, inst: lir.Inst, indirect: usize, passed: usize) -> void {
+    const ir = graph.*.ir
+    const functions = graph.*.program.*.functionCount
+    if inst.opcode == lir.Opcode.direct_call && inst.arg0 < functions { addEdge(graph, node, inst.arg0, index, false, NONE) }
+    if inst.opcode == lir.Opcode.call {
+        const calls = &ir.*.threads.*.indirect
+        unsafe {
+            if inst.flags & lir.FLAG_BLOCK != 0 {
+                addEdge(graph, node, NONE, index, false, NONE)
+            } else if indirect < calls.*.length && @ptrCast(*lir.IndirectCall, vector.Vector.at(calls.*, indirect)).*.call == index {
+                addEdge(graph, node, typeNode(graph, @ptrCast(*lir.IndirectCall, vector.Vector.at(calls.*, indirect)).*.typeId), index, false, NONE)
+            }
+        }
+    }
+    const literal = literalOf(ir, index)
+    if literal < functions {
+        const made = nodeAt(graph, literal)
+        if made.*.literal == NOT_LITERAL { made.*.literal = lir.ENTRY_SCOPE }
+        made.*.around = node
+        if made.*.literal != lir.ENTRY_THREAD { addEdge(graph, node, literal, index, true, NONE) }
+    }
+    if inst.opcode == lir.Opcode.external && lir.isAssembly(ir, inst) {
+        const block = lir.assemblyAt(ir, inst.arg0)
+        var fixup: usize = 0
+        while fixup < block.*.fixupCount {
+            unsafe { if block.*.fixups[fixup].symbol < functions { addEdge(graph, node, block.*.fixups[fixup].symbol, index, false, NONE) } }
+            fixup += 1
+        }
+    }
+    if passed < graph.*.notes.*.passed.length && wait_notes.passedAt(graph.*.notes, passed).*.call == index { addEdge(graph, node, NONE, index, false, passed) }
+}
+
+// The function of the block literal whose value the instruction makes;
+// NONE for any other instruction.
+fn literalOf(ir: *lir.Lir, index: usize) -> usize {
+    if index >= lir.instCount(ir) { return NONE }
+    const inst = lir.getInst(ir, index)
+    if inst.opcode != lir.Opcode.tuple_literal || inst.flags & lir.FLAG_BLOCK == 0 || inst.arg1 != 2 { return NONE }
+    const function = lir.getInst(ir, lir.getExtra(ir, inst.arg0))
+    return if function.opcode == lir.Opcode.func_sym { function.arg0 } else { NONE }
+}
+
+// How deep the expansions stand in one another (lower.mlx expands no more
+// than 32).
+const DEPTH: usize = 64
+
+fn readEdges(graph: *Graph) -> void {
+    const ir = graph.*.ir
+    const count = lir.instCount(ir)
+    const expansions = &ir.*.threads.*.expansions
+    const indirect_calls = &ir.*.threads.*.indirect
+    const passes = &graph.*.notes.*.passed
+    var stack: [64]usize = undefined
+    var depth: usize = 0
+    var function = NONE
+    var expansion: usize = 0
+    var indirect: usize = 0
+    var passed: usize = 0
+    var mark: usize = 0
+    var index: usize = 0
+    while index < count {
+        const inst = lir.getInst(ir, index)
+        const dead = inst.opcode == lir.Opcode.dead
+        if inst.opcode == lir.Opcode.label && inst.arg0 != NONE {
+            function = if inst.arg0 < graph.*.program.*.functionCount { inst.arg0 } else { NONE }
+            depth = 0
+        } else if inst.opcode == lir.Opcode.label && inst.arg1 < graph.*.labelCount {
+            unsafe { graph.*.labels[inst.arg1] = index }
+        }
+        while depth > 0 && expansionAt(ir, stack[depth - 1] - graph.*.firstExpansion).*.end <= index { depth -= 1 }
+        while expansion < expansions.*.length && expansionAt(ir, expansion).*.start <= index {
+            const node = graph.*.firstExpansion + expansion
+            if dead || function == NONE {
+                nodeAt(graph, node).*.counts = false
+            } else {
+                const around = if depth > 0 { stack[depth - 1] } else { function }
+                nodeAt(graph, node).*.around = around
+                addEdge(graph, around, node, index, false, NONE)
+                if expansionAt(ir, expansion).*.end > index && depth < DEPTH {
+                    stack[depth] = node
+                    depth += 1
+                }
+            }
+            expansion += 1
+        }
+        while indirect < indirect_calls.*.length && unsafe { @ptrCast(*lir.IndirectCall, vector.Vector.at(indirect_calls.*, indirect)).*.call } < index { indirect += 1 }
+        while passed < passes.*.length && (wait_notes.passedAt(graph.*.notes, passed).*.call == NONE || wait_notes.passedAt(graph.*.notes, passed).*.call < index) { passed += 1 }
+        var node = if dead { NONE } else { function }
+        if node != NONE && depth > 0 { node = stack[depth - 1] }
+        while mark < graph.*.notes.*.marks.length && wait_notes.markAt(graph.*.notes, mark).*.at <= index {
+            unsafe { const added = vector.Vector.appendAt(&graph.*.markNodes, @ptrCast([*]const u8, &node)) }
+            mark += 1
+        }
+        if node != NONE { readCalls(graph, node, index, inst, indirect, passed) }
+        index += 1
+    }
+    graph.*.ordered = graph.*.edges.length
+    // (A block handed to a function whose expression stands there: the
+    // edge to it, which is there already, says so.)
+    passed = 0
+    while passed < passes.*.length {
+        const value = wait_notes.passedAt(graph.*.notes, passed)
+        if value.*.expansion != NONE {
+            const start = expansionAt(ir, value.*.expansion).*.start
+            var edge = firstEdgeAt(graph, start)
+            while edge < graph.*.ordered && edgeAt(graph, edge).*.at == start {
+                if edgeAt(graph, edge).*.to == graph.*.firstExpansion + value.*.expansion { edgeAt(graph, edge).*.passed = passed }
+                edge += 1
+            }
+        }
+        passed += 1
+    }
+    var declared: usize = 0
+    while declared < graph.*.ordered {
+        const edge = edgeAt(graph, declared)
+        if edge.*.to != NONE && nodeAt(graph, edge.*.from).*.declared != ast.BLOCKING_NONE {
+            const place = placeOf(graph, edge)
+            edge.*.vouched = place != NONE && unsafe_boundary.insideUnsafe(loader_module.Loader.moduleSource(graph.*.loader, place >> 32), place & 4294967295)
+        }
+        declared += 1
+    }
+    var node = graph.*.firstType
+    while node < graph.*.nodes.length {
+        var at: usize = 0
+        while at < graph.*.program.*.values.length {
+            unsafe {
+                const value = @ptrCast(*lir.FunctionValue, vector.Vector.at(graph.*.program.*.values, at))
+                if thread_reach.mayHold(graph.*.program, nodeAt(graph, node).*.around, value.*.typeId) { addEdge(graph, node, value.*.symbol, NONE, false, NONE) }
+            }
+            at += 1
+        }
+        node += 1
+    }
+}
+
+// Gives the node of `edge` what the one it leads to may come to; whether
+// that was new.
+fn follow(graph: *Graph, number: usize) -> bool {
+    const edge = edgeAt(graph, number)
+    const from = nodeAt(graph, edge.*.from)
+    if !from.*.counts { return false }
+    var changed = false
+    if (edge.*.to == NONE || edge.*.passed != NONE) && from.*.ways & CALLS_BLOCK == 0 {
+        from.*.ways = from.*.ways | CALLS_BLOCK
+        from.*.calls = number
+        changed = true
+    }
+    if edge.*.to == NONE { return changed }
+    const to = nodeAt(graph, edge.*.to)
+    if !to.*.counts { return changed }
+    if to.*.level < from.*.level && !edge.*.vouched {
+        from.*.level = to.*.level
+        from.*.locks = number
+        changed = true
+    }
+    if edge.*.literal && to.*.ways & CALLS_BLOCK != 0 && from.*.ways & CALLS_BLOCK == 0 {
+        from.*.ways = from.*.ways | CALLS_BLOCK
+        from.*.calls = number
+        changed = true
+    }
+    if from.*.declared != ast.BLOCKING_NONE { return changed }
+    if to.*.ways & JOIN != 0 && from.*.ways & JOIN == 0 {
+        from.*.ways = from.*.ways | JOIN
+        from.*.joins = number
+        changed = true
+    }
+    if to.*.ways & SIBLING != 0 && from.*.ways & SIBLING == 0 {
+        from.*.ways = from.*.ways | SIBLING
+        from.*.waits = number
+        changed = true
+    }
+    // (Of a raw wait whoever calls it answers, not whoever calls that.)
+    if to.*.ways & RAW != 0 && from.*.ways & RAW == 0 && edge.*.from >= graph.*.firstType {
+        from.*.ways = from.*.ways | RAW
+        changed = true
+    }
+    return changed
+}
+
+// `program`'s functions, and how each waits.
+pub fn read(program: *thread_reach.Program, allocator: allocator_module.Allocator) -> Graph {
+    const ir = program.*.ir
+    var highest: usize = 0
+    var index: usize = 0
+    while index < lir.instCount(ir) {
+        const inst = lir.getInst(ir, index)
+        if inst.opcode == lir.Opcode.label && inst.arg0 == NONE && inst.arg1 != NONE && inst.arg1 > highest { highest = inst.arg1 }
+        index += 1
+    }
+    const labels = allocator.alloc((highest + 1) * @sizeOf(usize), @alignOf(usize)).?
+    const walked = allocator.alloc((highest + 1) * @sizeOf(usize), @alignOf(usize)).?
+    unsafe {
+        var graph = Graph.{
+            .ir = ir,
+            .program = program,
+            .loader = program.*.loader,
+            .notes = &ir.*.threads.*.waits,
+            .nodes = vector.Vector.init(allocator, @sizeOf(Node), @alignOf(Node), program.*.functionCount + 64),
+            .firstExpansion = 0,
+            .firstType = 0,
+            .edges = vector.Vector.init(allocator, @sizeOf(Edge), @alignOf(Edge), 1024),
+            .ordered = 0,
+            .markNodes = vector.Vector.init(allocator, @sizeOf(usize), @alignOf(usize), 16),
+            .labels = @ptrCast([*]usize, labels),
+            .walked = @ptrCast([*]usize, walked),
+            .labelCount = highest + 1,
+            .pending = vector.Vector.init(allocator, @sizeOf(usize), @alignOf(usize), 16),
+        }
+        index = 0
+        while index <= highest {
+            graph.labels[index] = NONE
+            graph.walked[index] = NONE
+            index += 1
+        }
+        readNodes(&graph)
+        readEdges(&graph)
+        var changed = true
+        while changed {
+            changed = false
+            var edge: usize = 0
+            while edge < graph.edges.length {
+                if follow(&graph, edge) { changed = true }
+                edge += 1
+            }
+        }
+        return graph
+    }
+}
+
+// The place of the call an edge is (module << 32 | byte offset); NONE for
+// one the compiler made.
+pub fn placeOf(graph: *Graph, edge: *const Edge) -> usize {
+    if edge.*.to != NONE && edge.*.to >= graph.*.firstExpansion && edge.*.to < graph.*.firstType { return expansionAt(graph.*.ir, edge.*.to - graph.*.firstExpansion).*.source }
+    if edge.*.at == NONE { return NONE }
+    return lir.sourceOf(graph.*.ir, edge.*.at)
+}
+
+// The first edge at or after the instruction `at`.
+fn firstEdgeAt(graph: *Graph, at: usize) -> usize {
+    var low: usize = 0
+    var high = graph.*.ordered
+    while low < high {
+        const middle = (low + high) / 2
+        if edgeAt(graph, middle).*.at < at { low = middle + 1 } else { high = middle }
+    }
+    return low
+}
+
+fn firstMarkAt(graph: *Graph, at: usize) -> usize {
+    var low: usize = 0
+    var high = graph.*.notes.*.marks.length
+    while low < high {
+        const middle = (low + high) / 2
+        if wait_notes.markAt(graph.*.notes, middle).*.at < at { low = middle + 1 } else { high = middle }
+    }
+    return low
+}
+
+// Whether the call of `edge` is Condition.wait's and is given the guard:
+// it lets the lock go while it waits.
+fn givenUp(graph: *Graph, guard: *const wait_notes.Guard, edge: *const Edge) -> bool {
+    if guard.*.address == NONE || edge.*.to == NONE || !letsGo(graph.*.loader, nodeAt(graph, edge.*.to).*.name) { return false }
+    const inst = lir.getInst(graph.*.ir, edge.*.at)
+    if inst.opcode != lir.Opcode.direct_call { return false }
+    var argument: usize = 0
+    while argument < inst.arg2 {
+        const value = lir.getExtra(graph.*.ir, inst.arg1 + argument)
+        if value == guard.*.address { return true }
+        if value != NONE && value < lir.instCount(graph.*.ir) {
+            // (A struct's binding holds its address.)
+            const loaded = lir.getInst(graph.*.ir, value)
+            if loaded.opcode == lir.Opcode.load && loaded.arg0 == guard.*.address { return true }
+        }
+        argument += 1
+    }
+    return false
+}
+
+// What a call under a guard breaks.
+pub const BREAKS_NOTHING: usize = 0
+pub const WAITS: usize = 1
+pub const CALLS: usize = 2
+pub const ORDER: usize = 3
+
+// What the holder of a lock at `level` does wrong at `edge`.
+pub fn breaks(graph: *Graph, level: usize, edge: *const Edge) -> usize {
+    if edge.*.to == NONE { return CALLS }
+    const to = nodeAt(graph, edge.*.to)
+    if to.*.counts && to.*.ways & (JOIN | SIBLING) != 0 { return WAITS }
+    if edge.*.passed != NONE || (edge.*.literal && to.*.ways & CALLS_BLOCK != 0) { return CALLS }
+    if !to.*.counts { return BREAKS_NOTHING }
+    if to.*.level <= level { return ORDER }
+    return BREAKS_NOTHING
+}
+
+// The places where the guard of the number `number` is held and something
+// is done that its holder may not: their edges go to `found`.
+pub fn walk(graph: *Graph, number: usize, found: *vector.Vector) -> void {
+    const guard = wait_notes.guardAt(graph.*.notes, number)
+    var first: usize = 0
+    while first < graph.*.notes.*.marks.length {
+        const begin = wait_notes.markAt(graph.*.notes, first)
+        if begin.*.guard != number || !begin.*.begins || markNodeAt(graph, first) == NONE {
+            first += 1
+            continue
+        }
+        const node = markNodeAt(graph, first)
+        var at = begin.*.at
+        var mark = first + 1
+        while true {
+            walkBlock(graph, guard, number, node, at, mark, found)
+            if graph.*.pending.length == 0 { break }
+            graph.*.pending.length -= 1
+            unsafe { at = @ptrCast(*usize, vector.Vector.at(graph.*.pending, graph.*.pending.length)).* }
+            mark = firstMarkAt(graph, at)
+        }
+        first += 1
+    }
+}
+
+// The block `block` follows one this guard's walk came through.
+fn enter(graph: *Graph, block: usize, number: usize) -> void {
+    if block >= graph.*.labelCount { return }
+    unsafe {
+        if graph.*.labels[block] == NONE || graph.*.walked[block] == number { return }
+        graph.*.walked[block] = number
+        const added = vector.Vector.appendAt(&graph.*.pending, @ptrCast([*]const u8, &graph.*.labels[block]))
+    }
+}
+
+// From the instruction `start`, before the mark `first_mark`, to where the
+// guard is let go or a branch goes on.
+fn walkBlock(graph: *Graph, guard: *const wait_notes.Guard, number: usize, node: usize, start: usize, first_mark: usize, found: *vector.Vector) -> void {
+    const ir = graph.*.ir
+    var index = start
+    var mark = first_mark
+    var edge = firstEdgeAt(graph, start)
+    while index < lir.instCount(ir) {
+        const inst = lir.getInst(ir, index)
+        if inst.opcode == lir.Opcode.label && index != start {
+            if inst.arg0 != NONE || inst.arg1 >= graph.*.labelCount { return }
+            unsafe {
+                if graph.*.walked[inst.arg1] == number { return }
+                graph.*.walked[inst.arg1] = number
+            }
+        }
+        var held = true
+        while mark < graph.*.notes.*.marks.length && wait_notes.markAt(graph.*.notes, mark).*.at <= index {
+            const value = wait_notes.markAt(graph.*.notes, mark)
+            if value.*.guard == number { held = value.*.begins }
+            mark += 1
+        }
+        if !held { return }
+        while edge < graph.*.ordered && edgeAt(graph, edge).*.at <= index {
+            const value = edgeAt(graph, edge)
+            if value.*.at == index && value.*.from == node && !givenUp(graph, guard, value) && breaks(graph, guard.*.level, value) != BREAKS_NOTHING { unsafe { const added = vector.Vector.appendAt(found, @ptrCast([*]const u8, &edge)) } }
+            edge += 1
+        }
+        if inst.opcode == lir.Opcode.br {
+            enter(graph, inst.arg0, number)
+            return
+        }
+        if inst.opcode == lir.Opcode.condbr || inst.opcode == lir.Opcode.icmp_br {
+            enter(graph, inst.arg1, number)
+            enter(graph, inst.arg2, number)
+            return
+        }
+        if inst.opcode == lir.Opcode.ret || inst.opcode == lir.Opcode.ret_slice || inst.opcode == lir.Opcode.ret_error || inst.opcode == lir.Opcode.ret_error_union || inst.opcode == lir.Opcode.unreachable_inst { return }
+        index += 1
+    }
+}
+
+// The edge of the block literal whose value is `value`; NONE for any other
+// value.
+pub fn literalEdge(graph: *Graph, value: usize) -> usize {
+    const literal = literalOf(graph.*.ir, value)
+    if literal == NONE { return NONE }
+    var edge = firstEdgeAt(graph, value)
+    while edge < graph.*.ordered && edgeAt(graph, edge).*.at == value {
+        if edgeAt(graph, edge).*.literal { return edge }
+        edge += 1
+    }
+    return NONE
+}
+
+pub const HIDES_NOTHING: usize = 0
+pub const HIDES_RAW: usize = 1
+pub const HIDES_JOIN: usize = 2
+pub const HIDES_SIBLING: usize = 3
+
+// Whether the function that `edge` is a call of says less than it does by
+// it, and which function that is: it declares no kind and calls a raw
+// wait, or it declares a kind that ends sooner than the wait it reaches,
+// and the call does not stand in `unsafe`. (A block that runs where it is
+// called is part of the function around it. A `sibling` wait may join, and
+// `raw` says nothing of who ends it. `bounded` and `kernel` are allowed in
+// the same places, and the level of a lock is seen through either.)
+pub fn hides(graph: *Graph, edge: *const Edge) -> (usize, usize) {
+    if edge.*.to == NONE || !nodeAt(graph, edge.*.from).*.counts || !nodeAt(graph, edge.*.to).*.counts { return -> (HIDES_NOTHING, NONE) }
+    const ways = nodeAt(graph, edge.*.to).*.ways
+    if ways & (JOIN | SIBLING | RAW) == 0 { return -> (HIDES_NOTHING, NONE) }
+    if ways & RAW != 0 {
+        var function = edge.*.from
+        while nodeAt(graph, function).*.declared == ast.BLOCKING_NONE && nodeAt(graph, function).*.literal == lir.ENTRY_SCOPE && nodeAt(graph, function).*.around != NONE { function = nodeAt(graph, function).*.around }
+        if nodeAt(graph, function).*.declared == ast.BLOCKING_NONE { return -> (HIDES_RAW, function) }
+    }
+    const declared = nodeAt(graph, edge.*.from).*.declared
+    if declared == ast.BLOCKING_NONE || declared == ast.BLOCKING_RAW || declared == ast.BLOCKING_SIBLING { return -> (HIDES_NOTHING, NONE) }
+    var hidden = HIDES_NOTHING
+    if ways & JOIN != 0 && declared != ast.BLOCKING_JOIN { hidden = HIDES_JOIN }
+    if ways & SIBLING != 0 { hidden = HIDES_SIBLING }
+    if hidden == HIDES_NOTHING || edge.*.vouched { return -> (HIDES_NOTHING, NONE) }
+    return -> (hidden, edge.*.from)
+}
