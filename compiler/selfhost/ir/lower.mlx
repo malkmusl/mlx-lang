@@ -4832,6 +4832,31 @@ const Placement = enum(u8) {
 // an f32 and a value an optional or a wide integer comes after
 // (narrowFloat, widenToType).
 fn lowerNodeAs(builder: *LirBuilder, node_index: usize, wanted: usize) -> usize {
+    return typedOptional(builder, node_index, lowerNodeGiven(builder, node_index, wanted), wanted)
+}
+
+// The value of `node_index`, given where the optional `wanted` of a
+// struct, union or array is taken. Such an optional is held by its address
+// (aggregate_copy.isMemoryType), and so is what it holds, at the same
+// address: which of the two an address is only the type of the value says.
+// An address read out of memory (a module's variable, a field, an element,
+// what a pointer points to) has none, and was taken for the payload: a
+// null given to a function, stored or returned arrived as present. So the
+// address says here that it is the optional's.
+fn typedOptional(builder: *LirBuilder, node_index: usize, value: usize, wanted: usize) -> usize {
+    if value == lir.NONE || !isTaggedOptional(builder, wanted) || !aggregate_copy.isMemoryType(builder.*.typeStore, wanted) { return value }
+    const given = valueType(builder, value)
+    if given != 0 && given != lir.NONE && types_store.Store.get(builder.*.typeStore, given).*.kind == types_store.Kind.optional { return value }
+    const own = expressionType(builder, node_index)
+    if own == 0 || own >= builder.*.typeStore.*.types.*.length || types_store.Store.get(builder.*.typeStore, own).*.kind != types_store.Kind.optional { return value }
+    var address = lir.initInst(lir.Opcode.gep, own)
+    address.arg0 = value
+    address.arg1 = lir.addInst(builder.*.lir, lir.constI(lir.NONE, 0))
+    address.arg2 = 1
+    return lir.addInst(builder.*.lir, address)
+}
+
+fn lowerNodeGiven(builder: *LirBuilder, node_index: usize, wanted: usize) -> usize {
     if wanted != 0 && isLoop(builder, node_index) {
         const loop = ast_store.Store.get(getNodes(builder), node_index)
         const outside = lir.setSource(builder.*.lir, (builder.*.currentModuleId << 32) | tokenStart(builder, loop.mainToken))
@@ -4841,8 +4866,14 @@ fn lowerNodeAs(builder: *LirBuilder, node_index: usize, wanted: usize) -> usize 
     }
     if isErrorUnionType(builder, wanted) { return lowerAsErrorUnion(builder, node_index, wanted) }
     if !mayBeUntyped(builder, node_index) || !takesNumber(builder, wanted) { return lowerNode(builder, node_index) }
-    if placement(builder, expressionType(builder, node_index), wanted) == Placement.unchanged { return lowerNode(builder, node_index) }
     const node = ast_store.Store.get(getNodes(builder), node_index)
+    const own = expressionType(builder, node_index)
+    // (An `if` or a `match` whose branches are of other words than the
+    // place, `if c { null } else { 5 }` for a `?u8`, and a tuple one of
+    // whose elements is, `(null, 5)` for a `(?u8, u8)`: each branch and
+    // element is made what the place takes.)
+    const parts = isPlaceType(builder, wanted) && (own == 0 || !sameWords(builder, own, wanted)) && (node.tag == ast.Tag.if_statement || node.tag == ast.Tag.match_statement || (node.tag == ast.Tag.tuple_literal && tupleTaken(builder, node, wanted) != 0))
+    if !parts && placement(builder, own, wanted) == Placement.unchanged { return lowerNode(builder, node_index) }
     const before = lir.setSource(builder.*.lir, (builder.*.currentModuleId << 32) | tokenStart(builder, node.mainToken))
     var value = lir.NONE
     if node.tag == ast.Tag.unsafe_expression {
@@ -4852,7 +4883,7 @@ fn lowerNodeAs(builder: *LirBuilder, node_index: usize, wanted: usize) -> usize 
     } else if node.tag == ast.Tag.match_statement {
         value = lowerMatch(builder, node_index, wanted)
     } else if node.tag == ast.Tag.tuple_literal {
-        value = lowerTupleLiteral(builder, node_index, wanted)
+        value = if parts { lowerTupleParts(builder, node, tupleTaken(builder, node, wanted)) } else { lowerTupleLiteral(builder, node_index, wanted) }
     } else {
         value = lowerIntegerAs(builder, node_index, wanted)
     }
@@ -4879,11 +4910,63 @@ fn isErrorUnionType(builder: *LirBuilder, type_id: usize) -> bool {
 // was the 5 of `if c { f() } else { 5 }`.)
 fn lowerAsErrorUnion(builder: *LirBuilder, node_index: usize, wanted: usize) -> usize {
     const given = expressionType(builder, node_index)
-    if given == 0 || given == wanted || isErrorUnionType(builder, given) || isUndefined(builder, node_index) { return lowerNode(builder, node_index) }
+    if isErrorUnionType(builder, given) { return errorUnionAs(builder, lowerNode(builder, node_index), given, wanted) }
+    if isUndefined(builder, node_index) { return lowerNode(builder, node_index) }
+    const node = ast_store.Store.get(getNodes(builder), node_index)
+    if given == 0 && node.tag == ast.Tag.if_statement { return lowerIf(builder, node_index, wanted) }
+    if given == 0 && node.tag == ast.Tag.match_statement { return lowerMatch(builder, node_index, wanted) }
+    if given == 0 && node.tag != ast.Tag.tuple_literal { return lowerNode(builder, node_index) }
     const payload_type = types_store.Store.get(builder.*.typeStore, wanted).*.rhs
-    const failed = types_store.Store.get(builder.*.typeStore, given).*.kind == types_store.Kind.error_set
+    const failed = given != 0 && types_store.Store.get(builder.*.typeStore, given).*.kind == types_store.Kind.error_set
     const value = if failed { lowerNode(builder, node_index) } else { widenToType(builder, narrowFloat(builder, lowerNodeAs(builder, node_index, payload_type), payload_type), payload_type) }
     return errorUnionOf(builder, value, failed, wanted)
+}
+
+// `value`, an error union `given`, as the error union `wanted`: itself
+// when their words are the same (sameWords), else (an `E!u8` where an
+// `E!?u8` is taken) its error, or its payload as the wanted one.
+fn errorUnionAs(builder: *LirBuilder, value: usize, given: usize, wanted: usize) -> usize {
+    if value == lir.NONE || sameWords(builder, given, wanted) { return value }
+    const payload_type = types_store.Store.get(builder.*.typeStore, wanted).*.rhs
+    const place = resultPlace(builder, wanted)
+    const failed_block = builder.*.blockCounter
+    const held_block = failed_block + 1
+    const end_block = failed_block + 2
+    builder.*.blockCounter += 3
+    var error_test = lir.initInst(lir.Opcode.error_test, lir.NONE)
+    error_test.arg0 = value
+    const error_value = lir.addInst(builder.*.lir, error_test)
+    lir.addInst(builder.*.lir, lir.condBranch(error_value, failed_block, held_block))
+    lir.addInst(builder.*.lir, lir.blockLabelInst(failed_block))
+    storeResult(builder, place, errorUnionOf(builder, error_value, true, wanted), 8)
+    lir.addInst(builder.*.lir, lir.branch(end_block))
+    lir.addInst(builder.*.lir, lir.blockLabelInst(held_block))
+    const payload = lowerFlatTupleField(builder, value, types_store.Store.get(builder.*.typeStore, given).*.rhs, 1)
+    storeResult(builder, place, errorUnionOf(builder, widenToType(builder, narrowFloat(builder, payload, payload_type), payload_type), false, wanted), 8)
+    lir.addInst(builder.*.lir, lir.branch(end_block))
+    lir.addInst(builder.*.lir, lir.blockLabelInst(end_block))
+    return loadResult(builder, place, wanted)
+}
+
+// Whether the words of a `given` are those a `wanted` has: false where
+// `wanted`, or a part of it, has a tag or a word more (`?u8` for a u8,
+// `(?u8, u8)` for a `(u8, u8)`), true where only what a word means differs
+// (`?*const T` for a `?*T`), and where nothing is known.
+fn sameWords(builder: *LirBuilder, given: usize, wanted: usize) -> bool {
+    if given == wanted || given == 0 || wanted == 0 || given >= builder.*.typeStore.*.types.*.length || wanted >= builder.*.typeStore.*.types.*.length { return true }
+    if isTaggedOptional(builder, wanted) { return isTaggedOptional(builder, given) && sameWords(builder, optionalPayloadType(builder, given), optionalPayloadType(builder, wanted)) }
+    if isWideType(builder, wanted) { return isWideType(builder, given) }
+    if isOptionalSlice(builder, wanted) { return typeWordCount(builder, given) == 2 }
+    const source = types_store.Store.get(builder.*.typeStore, given)
+    const target = types_store.Store.get(builder.*.typeStore, wanted)
+    if target.*.kind == types_store.Kind.error_union { return source.*.kind != types_store.Kind.error_union || sameWords(builder, source.*.rhs, target.*.rhs) }
+    if source.*.kind != types_store.Kind.tuple || target.*.kind != types_store.Kind.tuple || source.*.extraLength != target.*.extraLength { return true }
+    var element: usize = 0
+    while element < source.*.extraLength {
+        if !sameWords(builder, types_store.Store.extraAt(builder.*.typeStore, source.*.extraStart + element), types_store.Store.extraAt(builder.*.typeStore, target.*.extraStart + element)) { return false }
+        element += 1
+    }
+    return true
 }
 
 // The error union `wanted` of an error (`failed`) or of its payload.
@@ -5043,6 +5126,7 @@ fn narrowFloat(builder: *LirBuilder, value: usize, type_id: usize) -> usize {
 fn narrowTuple(builder: *LirBuilder, value: usize, type_id: usize) -> usize {
     const source_id = valueType(builder, value)
     if source_id == type_id || !isTupleType(builder, type_id) || !isTupleType(builder, source_id) { return value }
+    if !sameWords(builder, source_id, type_id) { return tupleAs(builder, value, source_id, type_id) }
     const words = typeWordCount(builder, source_id)
     var narrows = false
     var word: usize = 0
@@ -5067,6 +5151,49 @@ fn narrowTuple(builder: *LirBuilder, value: usize, type_id: usize) -> usize {
         if literal { component = narrowFloat(builder, component, types_store.Store.float(builder.*.typeStore, 32)) }
         lir.setExtra(builder.*.lir, start + word, component)
         word += 1
+    }
+    var result = lir.initInst(lir.Opcode.tuple_literal, type_id)
+    result.arg0 = start
+    result.arg1 = words
+    return lir.addInst(builder.*.lir, result)
+}
+
+// `value`, a tuple `source_id`, as the tuple `type_id`, whose elements have
+// words the source's have not: each element as its own place takes it.
+// (`-> (null, 3)` where a `(?u8, u8)` is returned had two words for three:
+// the 3 was the tag, and the second element whatever followed.)
+fn tupleAs(builder: *LirBuilder, value: usize, source_id: usize, type_id: usize) -> usize {
+    const words = typeWordCount(builder, type_id)
+    const start = builder.*.lir.*.extraData.*.length
+    var word: usize = 0
+    while word < words {
+        lir.addExtra(builder.*.lir, lir.NONE)
+        word += 1
+    }
+    const count = types_store.Store.get(builder.*.typeStore, type_id).*.extraLength
+    var element: usize = 0
+    var given_word: usize = 0
+    word = 0
+    while element < count {
+        const given = types_store.Store.extraAt(builder.*.typeStore, types_store.Store.get(builder.*.typeStore, source_id).*.extraStart + element)
+        const wanted = types_store.Store.extraAt(builder.*.typeStore, types_store.Store.get(builder.*.typeStore, type_id).*.extraStart + element)
+        const placed = widenToType(builder, narrowFloat(builder, lowerFlatTupleField(builder, value, given, given_word), wanted), wanted)
+        const element_words = typeWordCount(builder, wanted)
+        var component: usize = 0
+        while component < element_words {
+            var component_value = placed
+            if component > 0 {
+                var extract = lir.initInst(lir.Opcode.tuple_element, lir.NONE)
+                extract.arg0 = placed
+                extract.arg1 = component
+                component_value = lir.addInst(builder.*.lir, extract)
+            }
+            lir.setExtra(builder.*.lir, start + word, component_value)
+            word += 1
+            component += 1
+        }
+        given_word += typeWordCount(builder, given)
+        element += 1
     }
     var result = lir.initInst(lir.Opcode.tuple_literal, type_id)
     result.arg0 = start
@@ -5189,6 +5316,52 @@ fn lowerTupleLiteral(builder: *LirBuilder, node_index: usize, wanted: usize) -> 
     return lir.addInst(builder.*.lir, inst)
 }
 
+// The tuple type of as many elements as the literal `node` that a `wanted`
+// is or holds; 0 for another.
+fn tupleTaken(builder: *LirBuilder, node: ast.Node, wanted: usize) -> usize {
+    const taken = numberIn(builder, wanted)
+    return if isTupleType(builder, taken) && types_store.Store.get(builder.*.typeStore, taken).*.extraLength == node.rhs { taken } else { 0 }
+}
+
+// The tuple literal `node` as a `tuple_type`: each element made what its
+// place takes.
+fn lowerTupleParts(builder: *LirBuilder, node: ast.Node, tuple_type: usize) -> usize {
+    const words = typeWordCount(builder, tuple_type)
+    const start = builder.*.lir.*.extraData.*.length
+    var word: usize = 0
+    while word < words {
+        lir.addExtra(builder.*.lir, lir.NONE)
+        word += 1
+    }
+    var child = node.lhs
+    var element: usize = 0
+    word = 0
+    while child != ast.NONE && element < node.rhs {
+        const wanted = elementType(builder, tuple_type, element, child)
+        const value = widenToType(builder, narrowFloat(builder, lowerNodeAs(builder, child, wanted), wanted), wanted)
+        const element_words = typeWordCount(builder, wanted)
+        var component: usize = 0
+        while component < element_words {
+            var component_value = value
+            if component > 0 {
+                var extract = lir.initInst(lir.Opcode.tuple_element, lir.NONE)
+                extract.arg0 = value
+                extract.arg1 = component
+                component_value = lir.addInst(builder.*.lir, extract)
+            }
+            lir.setExtra(builder.*.lir, start + word, component_value)
+            word += 1
+            component += 1
+        }
+        child = ast_store.Store.get(getNodes(builder), child).next
+        element += 1
+    }
+    var result = lir.initInst(lir.Opcode.tuple_literal, tuple_type)
+    result.arg0 = start
+    result.arg1 = words
+    return lir.addInst(builder.*.lir, result)
+}
+
 // The type of the element `index` of a literal of the tuple type
 // `tuple_type` (its own node's where that is not known).
 fn elementType(builder: *LirBuilder, tuple_type: usize, index: usize, node_index: usize) -> usize {
@@ -5298,12 +5471,22 @@ fn optionalPayload(builder: *LirBuilder, value: usize, type_id: usize) -> usize 
 fn coerceToTaggedOptional(builder: *LirBuilder, given_value: usize, type_id: usize) -> usize {
     const given = valueType(builder, given_value)
     if given == type_id { return given_value }
-    if given != 0 && given != lir.NONE && types_store.Store.get(builder.*.typeStore, given).*.kind == types_store.Kind.optional { return given_value }
-    const is_null = given == types_store.Store.primitive(builder.*.typeStore, types_store.Kind.null_type)
     const payload_type = optionalPayloadType(builder, type_id)
+    // (An optional too: the `?T` a `??T` holds, else an optional whose
+    // words are this one's, `?*T` for `?*const T`, or whose payload is
+    // given on, `?(u8, u8)` for a `?(?u8, u8)`.)
+    if given != 0 && given != lir.NONE && given != payload_type && types_store.Store.get(builder.*.typeStore, given).*.kind == types_store.Kind.optional {
+        if sameWords(builder, given, type_id) || !isTaggedOptional(builder, given) { return given_value }
+        return optionalAs(builder, given_value, given, type_id)
+    }
+    const memory = aggregate_copy.isMemoryType(builder.*.typeStore, type_id)
+    // (`undefined` for one held by its address is storage of its own with
+    // nothing in it: there is no payload to copy, the 0 is no address.)
+    const nothing = memory && lir.getInst(builder.*.lir, given_value).opcode == lir.Opcode.const_i
+    const is_null = given == types_store.Store.primitive(builder.*.typeStore, types_store.Kind.null_type) || nothing
     // (A float literal where a `?f32` is wanted: the f32's bits.)
-    const value = narrowFloat(builder, given_value, payload_type)
-    if aggregate_copy.isMemoryType(builder.*.typeStore, type_id) {
+    const value = if is_null { given_value } else { widenToType(builder, narrowFloat(builder, given_value, payload_type), payload_type) }
+    if memory {
         var size = types_store.Store.sizeOf(builder.*.typeStore, type_id)
         if size < 8 { size = 8 }
         var allocation = lir.initInst(lir.Opcode.alloca, type_id)
@@ -5345,6 +5528,27 @@ fn coerceToTaggedOptional(builder: *LirBuilder, given_value: usize, type_id: usi
     result.arg0 = extra_start
     result.arg1 = payload_words + 1
     return lir.addInst(builder.*.lir, result)
+}
+
+// `value`, a tagged optional `given`, as the tagged optional `type_id`,
+// whose payload has other words: null stays null, a payload becomes the
+// one wanted.
+fn optionalAs(builder: *LirBuilder, value: usize, given: usize, type_id: usize) -> usize {
+    const place = resultPlace(builder, type_id)
+    const width = storageWidth(builder, type_id)
+    const present_block = builder.*.blockCounter
+    const absent_block = present_block + 1
+    const end_block = present_block + 2
+    builder.*.blockCounter += 3
+    lir.addInst(builder.*.lir, lir.condBranch(optionalTag(builder, value, given), present_block, absent_block))
+    lir.addInst(builder.*.lir, lir.blockLabelInst(present_block))
+    storeResult(builder, place, coerceToTaggedOptional(builder, optionalPayload(builder, value, given), type_id), width)
+    lir.addInst(builder.*.lir, lir.branch(end_block))
+    lir.addInst(builder.*.lir, lir.blockLabelInst(absent_block))
+    storeResult(builder, place, coerceToTaggedOptional(builder, lir.addInst(builder.*.lir, lir.constI(types_store.Store.primitive(builder.*.typeStore, types_store.Kind.null_type), 0)), type_id), width)
+    lir.addInst(builder.*.lir, lir.branch(end_block))
+    lir.addInst(builder.*.lir, lir.blockLabelInst(end_block))
+    return loadResult(builder, place, type_id)
 }
 
 // Whether a load of `type_id`'s first word sign-extends: an optional's
@@ -8145,6 +8349,7 @@ fn expressionTypeBare(builder: *LirBuilder, node_index: usize) -> usize {
         if count != node.rhs { return 0 }
         return types_store.Store.tuple(builder.*.typeStore, elements_start, count)
     }
+    if node.tag == ast.Tag.null_literal { return types_store.Store.primitive(builder.*.typeStore, types_store.Kind.null_type) }
     if node.tag == ast.Tag.aggregate_literal { return aggregateTypeFromPrefix(builder, node.lhs) }
     if node.tag == ast.Tag.block_literal {
         const literal = literalRecord(builder, node_index)
@@ -10311,7 +10516,7 @@ fn lowerSlotReturn(builder: *LirBuilder, value_node: usize) -> usize {
     builder.*.forwardModule = builder.*.currentModuleId
     builder.*.forwardedCall = ast.NONE
     var value = lowerNode(builder, value_node)
-    if value != lir.NONE && isTaggedOptional(builder, builder.*.currentReturnType) { value = widenToType(builder, value, builder.*.currentReturnType) }
+    if value != lir.NONE && isTaggedOptional(builder, builder.*.currentReturnType) { value = widenToType(builder, typedOptional(builder, value_node, value, builder.*.currentReturnType), builder.*.currentReturnType) }
     const forwarded = builder.*.forwardedCall == value_node
     builder.*.forwardCall = saved_call
     builder.*.forwardModule = saved_module
@@ -10686,6 +10891,7 @@ fn lowerIf(builder: *LirBuilder, node_index: usize, wanted: usize) -> usize {
 // own.
 fn resultType(builder: *LirBuilder, node_index: usize, wanted: usize) -> usize {
     const own = expressionType(builder, node_index)
+    if isPlaceType(builder, wanted) && (own == 0 || !sameWords(builder, own, wanted)) { return wanted }
     return if placement(builder, own, wanted) == Placement.converted { wanted } else { own }
 }
 
