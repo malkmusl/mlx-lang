@@ -123,7 +123,7 @@ fn op1(number: usize, a1: usize) -> isize {
         s.body("pub fn lock(id: usize) -> void {")
         s.body("pub fn unlockToUser() -> void {")
         s.body("pub fn poke(id: usize) -> void {", "simPokes |= @intCast(usize, 1) << @intCast(u6, id)")
-        s.body("pub fn wake(id: usize) -> void {")
+        s.body("pub fn wakeOne(me: usize) -> bool {", "return false")
         s.body("pub fn cover(deadline: usize) -> void {")
         s.body("pub fn arenaMark() -> usize {", "return 0")
         s.body("pub fn arenaRelease(mark: usize) -> void {")

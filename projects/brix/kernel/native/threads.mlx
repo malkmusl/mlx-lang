@@ -61,10 +61,9 @@ const SHARED: usize = 1
 const OWNER: usize = 2
 const WIDE: usize = 4
 const ALERTABLE: usize = 16
-// The holder's id in a word a thread waits for with OWNER, and the bit
-// a hand-over sets with it while others still wait.
+// The holder's id in a word a thread waits for with OWNER (a hand-over
+// sets bit 31 with it while others still wait: Scheduler.OTHERS_WAIT).
 const HOLDER: usize = 0x3FFFFFFF
-const OTHERS_WAIT: usize = 0x80000000
 // memory_wake's flag: the word is handed to the first thread woken.
 const HAND_OVER: usize = 2
 // A wait without a deadline; a wake of every waiter.
@@ -216,7 +215,7 @@ pub fn exit(outcome: *Outcome, p: *Process, t: *Thread, value: usize, base: usiz
 // another value, timed_out at the deadline (the monotonic clock's
 // nanoseconds; 0: do not wait; all ones: none), interrupted when the
 // process has an event the thread can take. The compare and the wait are
-// one step against every waker (the kernel's lock); the outcome is
+// one step against every waker (the word's bucket's lock); the outcome is
 // decided once and handed out once: the call made again after the wait
 // answers what was decided without reading the word again (a waiter that
 // looked again could find it equal once more and sleep with its wake
@@ -240,9 +239,9 @@ pub fn waitWord(outcome: *Outcome, p: *Process, t: *Thread, address: usize, expe
         if flags & WIDE != 0 && address & 7 != 0 { return Status.invalid }
     }
     if address & 3 != 0 { return Status.invalid }
-    if t.*.outcome != thread.Outcome.NONE {
+    if t.*.outcome != thread.Outcome.IDLE {
         const decided = t.callResult()
-        t.*.outcome = thread.Outcome.NONE
+        t.*.outcome = thread.Outcome.IDLE
         return decided
     }
     const wide = flags & WIDE != 0
@@ -270,9 +269,18 @@ pub fn waitWord(outcome: *Outcome, p: *Process, t: *Thread, address: usize, expe
     if deadline != FOREVER && clock.system().monotonic() >= deadline { return Status.timed_out }
     // (Where the call would wait: an alert kept for the thread.)
     if flags & ALERTABLE != 0 && t.*.alertWord != 0 && alerted(p, t) { return Status.interrupted }
-    table.wordWait(p, t, address, @intCast(u8, flags & (OWNER | ALERTABLE)), holder)
+    // (All of it once more where the wait can be ended from, against the
+    // wakers that do not have the kernel's lock.)
+    const until = if deadline == FOREVER { 0 } else { deadline }
+    const bucket = table.*.threads.bucket(p.*.space.root, address)
+    bucket.*.lock.take()
+    const begun = table.wordBegin(p, t, bucket, address, address, expected, wide, @intCast(u8, flags & (OWNER | ALERTABLE)), until)
+    if begun == scheduler.Scheduler.DIFFERS { return Status.would_block }
+    if begun == scheduler.Scheduler.EVENT { return Status.interrupted }
+    // (It waits now, or its wait was ended before it began to lend.)
+    if holder != 0 && t.*.wordKey != 0 { table.*.threads.lend(t.slot(), holder - 1) }
     outcome.*.kind = OutcomeKind.blocked
-    outcome.*.waiting = wait.Wait.on(wait.WaitKind.memory, 0, if deadline == FOREVER { 0 } else { deadline })
+    outcome.*.waiting = wait.Wait.on(wait.WaitKind.memory, 0, until)
     return wait.BLOCKED
 }
 
@@ -293,9 +301,7 @@ pub fn wakeWord(p: *Process, address: usize, count: usize, flags: usize) -> isiz
         // (The kernel's write: the page is the process's own first, a
         // copy on write made, a mapping it may only read refused.)
         if !p.prepare(address, 4, true) { return Status.bad_address }
-        const handed = scheduler.processes().wordHand(p, address, count)
-        User.write32(address, if handed.0 == 0 { 0 } else if handed.2 { handed.0 | OTHERS_WAIT } else { handed.0 })
-        return @intCast(isize, handed.1)
+        return @intCast(isize, scheduler.processes().wordHand(p, address, count, address))
     }
     if address & 3 != 0 { return Status.invalid }
     return @intCast(isize, scheduler.processes().wordWake(p, address, count))
@@ -358,8 +364,8 @@ pub fn requeueWord(p: *Process, source: usize, destination: usize, wakeCount: us
     if flags & SHARED != 0 { return Status.unsupported }
     if flags & ~compare != 0 || source & 3 != 0 || destination & 3 != 0 { return Status.invalid }
     if !p.prepare(source, 4, false) || !p.prepare(destination, 4, false) { return Status.bad_address }
-    if flags & compare != 0 && User.read32(source) != expected & 0xFFFFFFFF { return Status.would_block }
-    return @intCast(isize, scheduler.processes().wordRequeue(p, source, destination, wakeCount, if source == destination { 0 } else { requeueCount }))
+    const done = scheduler.processes().wordRequeue(p, source, destination, wakeCount, if source == destination { 0 } else { requeueCount }, source, flags & compare != 0, expected)
+    return if done == scheduler.Scheduler.DIFFERS_THERE { Status.would_block } else { @intCast(isize, done) }
 }
 
 // thread_yield: the processor to another thread that can run (`id`: a

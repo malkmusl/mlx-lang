@@ -28,8 +28,8 @@
 // for each part of the kernel is a later step). An idle processor
 // (halted, its timer stopped) is woken by an IPI (Vector.WAKE) when a
 // process can run, one for each process that can, not all of them
-// (`kickIdle`, `waking`); which are idle is a set of 256 bits
-// (processors.Mask), looked through a word at a time.
+// (`kickIdle`); which are idle, and which of them are on their way, says
+// one set (idlers.mlx).
 //
 // The local APICs are reached the way the firmware left them: their
 // registers in memory at 0xFEE00000 (xAPIC), or as model-specific
@@ -45,8 +45,10 @@ const Bytes = @import("./bytes.mlx").Bytes
 const console = @import("./console.mlx")
 const vfs = @import("./vfs.mlx")
 const processors_module = @import("./processors.mlx")
+const Idlers = @import("./idlers.mlx").Idlers
 const Mask = processors_module.Mask
 const counters = @import("./counters.mlx")
+const flushes = @import("./flushes.mlx")
 const Hold = counters.Hold
 
 // The local APIC's registers: offsets in its page (mapped uncached at its
@@ -127,12 +129,10 @@ pub const Processors = struct {
 
 var found: Processors = undefined // (per run)
 // Of the processors running the kernel: which idle (halted, the kernel
-// let go of), which were woken and have not looked for work since (and
-// how many), and each one's local APIC id (IPIs), block (its GS base:
+// let go of) and which were woken and have not looked for work since
+// (idlers.mlx), and each one's local APIC id (IPIs), block (its GS base:
 // layout.PerCpu) and arena (its base in the kernel's view).
-var idle: Mask = undefined // (per run)
-var woken: Mask = undefined // (per run)
-var waking: usize = 0 // (per run)
+var idlers: Idlers = undefined // (per run)
 var apic: PerProcessor(usize) = undefined // (per run)
 var blocks: PerProcessor(usize) = undefined // (per run)
 var arenas: PerProcessor(usize) = undefined // (per run)
@@ -434,7 +434,7 @@ fn take(id: usize, tick: bool, entered: usize) -> bool {
         // (A flush asked of this processor is answered while it waits,
         // its interrupts off: the one that changed a space may wait for
         // it, under the kernel's lock or without it.)
-        if @atomicLoad(usize, &flushAsked, monotonic) != 0 { answer(id) }
+        if @atomicLoad(usize, &flushes.asked, monotonic) != 0 { flushes.answer(id) }
         // (A time slice's end that need not be told after all.)
         if tick && quietTick() {
             if since != 0 { waitedCycles.at(id).* += cpu.Cpu.timestamp() - since }
@@ -466,7 +466,7 @@ fn take(id: usize, tick: bool, entered: usize) -> bool {
     // (SMART-RUNTIME.md 1.7). One load of one word, which says whether
     // a flush is asked of any processor: none is, while no process runs
     // threads on several.
-    if flushAsked != 0 { answer(id) }
+    if @atomicLoad(usize, &flushes.asked, monotonic) != 0 { flushes.answer(id) }
     var start = entered
     if since != 0 {
         const counter = cpu.Cpu.timestamp()
@@ -826,8 +826,7 @@ pub fn cover(deadline: usize) -> void {
     if waker == current + 1 { waker = 0 }
     const now = clock.system().monotonic()
     if covered(deadline, now) { return }
-    const other = idleProcessor()
-    if other.0 { wake(other.1) }
+    _ = wakeOne(current)
 }
 
 // Whether the devices may raise their interrupts as messages:
@@ -959,9 +958,7 @@ fn trampoline64(offset: usize) -> *usize { return unsafe { @ptrFromInt(*usize, l
 // scheduler makes afterwards, and the arenas the region does not hold) is half of
 // what is free at most (layout.Memory.othersFor).
 pub fn start(tableEach: usize) -> void {
-    idle.clear()
-    woken.clear()
-    waking = 0
+    idlers.clear()
     halted.fill(false)
     stale.fill(false)
     var each: usize = 0
@@ -1261,50 +1258,51 @@ pub fn joined(id: usize) -> void {
 }
 
 // Processor `id` idles from now on (`resting`), or no more: one that was
-// woken has looked for work (`waking` counts one fewer).
-pub fn rest(id: usize, resting: bool) -> void {
-    if resting {
-        idle.set(id)
-        return
-    }
-    idle.unset(id)
-    if woken.has(id) {
-        woken.unset(id)
-        waking -= 1
-    }
-}
+// woken has looked for work.
+pub fn rest(id: usize, resting: bool) -> void { if resting { idlers.enter(id) } else { _ = idlers.leave(id) } }
 
-// An idle processor other than this one: whether there is one, and
-// which (the lowest; a word of the set at a time).
-pub fn idleProcessor() -> (bool, usize) { return idle.firstBut(current) }
+// Whether a processor other than `me` idles.
+pub fn someIdle(me: usize) -> bool { return idlers.first(me).0 }
 
 // How many processors were woken and have not looked for work yet: a
 // process that can run has one of them coming already.
-pub fn wakingCount() -> usize { return waking }
+pub fn wakingCount() -> usize { return idlers.coming() }
 
-// Processor `id` woken (an IPI to its local APIC; it looks for a
-// process to run). It counts as awake from now on, and as coming for a
-// process until it has looked (`rest`).
-pub fn wake(id: usize) -> void {
-    if !found.usable { return }
-    idle.unset(id)
-    if !woken.has(id) {
-        woken.set(id)
-        waking += 1
+// An idle processor other than `me` woken (an IPI to its local APIC; it
+// looks for a process to run). False when none idles.
+pub fn wakeOne(me: usize) -> bool {
+    if !found.usable { return false }
+    while true {
+        const one = idlers.first(me)
+        if !one.0 { return false }
+        // (Another took it, or it woke: the next one.)
+        if idlers.claim(one.1) {
+            send(apic.at(one.1).*, 0x4000 | @intCast(u32, layout.Vector.WAKE))
+            return true
+        }
     }
-    send(apic.at(id).*, 0x4000 | @intCast(u32, layout.Vector.WAKE))
+    return false
 }
 
-// An idle processor of `set` other than this one woken, for a thread
-// that may run only on the set's processors (its affinity): none when one
-// of the set was woken already and has not looked yet (it takes the
-// thread, or finds it taken), or when none of the set idles (the thread
-// is taken where a time slice ends on one of them).
-pub fn wakeIn(set: *const Mask) -> void {
-    if woken.meets(set) { return }
-    const one = idle.firstIn(set, current)
-    if one.0 { wake(one.1) }
+// An idle processor of `set` other than `me` claimed, into `to`, for a
+// thread that may run only on the set's processors (its affinity): none
+// when one of the set was woken already and has not looked yet (it takes
+// the thread, or finds it taken), or when none of the set idles (the
+// thread is taken where a time slice ends on one of them).
+pub fn claimIn(set: *const Mask, me: usize, to: *Mask) -> void {
+    if !found.usable { return }
+    while true {
+        const one = idlers.firstIn(set, me)
+        if !one.0 { return }
+        if idlers.claim(one.1) {
+            to.set(one.1)
+            return
+        }
+    }
 }
+
+// The processors of `to`, which were claimed, woken.
+pub fn sendWakes(to: *const Mask) -> void { sendAll(to, layout.Vector.WAKE) }
 
 // Processor `id` brought into the kernel (the same interrupt, with
 // nothing noted of it: it runs a thread that was ended, or whose process
@@ -1483,23 +1481,6 @@ pub fn holdHere() -> void {
 // processor reach memory in their order). Completeness is read without
 // the lock; nothing gives up.
 
-// The count of changes.
-var flushEpoch: usize = 0
-// How many processors a flush is asked of and have not taken it (their
-// `wanted`): what an entry of the kernel looks at, one word for all of
-// them, before it looks at its own.
-var flushAsked: usize = 0
-// Each processor's: whether a flush is asked of it, the epoch it read at
-// its last answer, and how many flush interrupts it took; on a cache
-// line of its own.
-const Flush = struct {
-    wanted: usize
-    at: usize
-    taken: usize
-    rest: [5]usize
-}
-
-var flushes: PerProcessor(Flush) = undefined // (per run)
 // What the hold of the kernel that is on noted to send when it ends:
 // whether anything, and to which processors. (The holder's alone.)
 var flushNoted = false
@@ -1510,37 +1491,19 @@ var flushChanges: usize = 0
 // Nothing asked, nothing answered (at the start, before another
 // processor runs).
 pub fn armFlush() -> void {
-    flushes.fill(Flush.{ .wanted = 0, .at = 0, .taken = 0, .rest = [5]usize{ 0, 0, 0, 0, 0 } })
+    flushes.arm()
     flushTo.clear()
     flushNoted = false
-    flushAsked = 0
 }
 
-// Processor `id` answers a flush asked of it, when one is.
-pub fn answer(id: usize) -> void {
-    if @atomicLoad(usize, &flushes.items[id].wanted, monotonic) != 0 { answerNow(id) }
-}
-
-// The same for this processor, whichever it is, in the middle of a work
-// of its own without the kernel and with its interrupts off (a chunk of
-// a packed file it unpacks, trap.mlx): who changed a space waits for its
-// answer, and may have the kernel meanwhile.
-pub fn attend() -> void {
-    if @atomicLoad(usize, &flushAsked, monotonic) != 0 { answer(cpu.Cpu.id()) }
-}
-
-fn answerNow(id: usize) -> void {
-    const f = &flushes.items[id]
-    if @atomicRmw(usize, &f.*.wanted, xchg, 0, acquire) != 0 { _ = @atomicRmw(usize, &flushAsked, sub, 1, release) }
-    const epoch = @atomicLoad(usize, &flushEpoch, acquire)
-    unsafe { cpu.Cpu.usePageTables(cpu.Cpu.pageTables()) }
-    @atomicStore(usize, &f.*.at, epoch, release)
-}
+// A processor's answer (flushes.mlx).
+pub fn answer(id: usize) -> void { flushes.answer(id) }
+pub fn attend() -> void { flushes.attend() }
 
 // Vector.FLUSH came to processor `id` (taken before the kernel is asked
 // for, as a hold is): it answers, and the interrupt is over.
 pub fn flushHere(id: usize) -> void {
-    flushes.items[id].taken += 1
+    flushes.each[id].taken += 1
     answer(id)
     endOfInterrupt()
 }
@@ -1555,12 +1518,12 @@ pub fn noteFlush(loaded: *const Mask, asked: *Mask) -> usize {
     asked.* = loaded.*
     asked.unset(current)
     if asked.isEmpty() { return 0 }
-    const number = @atomicLoad(usize, &flushEpoch, monotonic) + 1
-    @atomicStore(usize, &flushEpoch, number, release)
+    const number = @atomicLoad(usize, &flushes.epoch, monotonic) + 1
+    @atomicStore(usize, &flushes.epoch, number, release)
     var id: usize = 0
     while id < found.running {
         if asked.has(id) {
-            if @atomicRmw(usize, &flushes.items[id].wanted, xchg, 1, release) == 0 { _ = @atomicRmw(usize, &flushAsked, add, 1, release) }
+            if @atomicRmw(usize, &flushes.each[id].wanted, xchg, 1, release) == 0 { _ = @atomicRmw(usize, &flushes.asked, add, 1, release) }
             flushTo.set(id)
         }
         id += 1
@@ -1574,18 +1537,20 @@ pub fn noteFlush(loaded: *const Mask, asked: *Mask) -> usize {
 pub fn flushed(number: usize, asked: *const Mask) -> bool {
     var id: usize = 0
     while id < found.running {
-        if asked.has(id) && @atomicLoad(usize, &flushes.items[id].at, acquire) < number { return false }
+        if asked.has(id) && @atomicLoad(usize, &flushes.each[id].at, acquire) < number { return false }
         id += 1
     }
     return true
 }
 
 // Vector.FLUSH to each processor of `to`.
-fn sendFlush(to: *const Mask) -> void {
+fn sendFlush(to: *const Mask) -> void { sendAll(to, layout.Vector.FLUSH) }
+
+fn sendAll(to: *const Mask, vector: usize) -> void {
     if !found.usable { return }
     var id: usize = 0
     while id < found.running {
-        if to.has(id) && apic.at(id).* != NO_ID { send(apic.at(id).*, 0x4000 | @intCast(u32, layout.Vector.FLUSH)) }
+        if to.has(id) && apic.at(id).* != NO_ID { send(apic.at(id).*, 0x4000 | @intCast(u32, vector)) }
         id += 1
     }
 }
@@ -1633,7 +1598,7 @@ pub fn flushInterrupts() -> usize {
     var total: usize = 0
     var id: usize = 0
     while id < found.running {
-        total += flushes.items[id].taken
+        total += flushes.each[id].taken
         id += 1
     }
     return total
