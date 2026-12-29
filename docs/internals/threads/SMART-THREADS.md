@@ -6202,6 +6202,17 @@ departs from the design and why.
   processor time of every run is within 2% of the serial loop's. A body that takes and
   frees 32 blocks, three workers: 7.4 us an item by std.heap's allocator,
   1.2 us by `std.shared.heap`; on one thread the cache costs 5 to 8%.
+- **Single-threaded**: (S)'s host half does not pass, on the trunk
+  either (d87a8ad85): it stops at `large-65536`, whose first passes pay
+  about 443,000 instructions once, so no pass count divides them. Its
+  operations were counted against that trunk one by one instead, the same
+  passes on both: an allocation of the heap's classes 2 instructions
+  fewer, a large block 3 fewer, `carve-32768` 4 fewer, all others but one
+  the same. The one is `turn`, which this count cannot tell: one and the
+  same program differs by up to 8,133 instructions between two runs of
+  100 turns (std.turns itself is as it was). The recorded numbers
+  (ba5ac68fe) are older than the trunk's own changes and want recording
+  again. The brixOS half was not run.
 - **Not done here**: h264, h265 and the splash crews, the fixtures of
   steps 21 and 25 run concurrently, Nebula's threshold (decision 5.14),
   the QEMU set and the lock's figures for G4: they need the language half
