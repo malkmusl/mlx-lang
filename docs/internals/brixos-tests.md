@@ -293,6 +293,29 @@ kernel unpacks only the chunks that are read or run.
   and no chunk at the call, each page the file's at the first touch,
   zeros where the file was cut, a file without a name living on in its
   mapping, one put at an address over what is there.
+- `tests/935_kernel_tagged_translations_runtime.mlx`: the translations
+  that processors keep under a tag of spaces they left, against changes
+  of those spaces. Four host threads run the kernel's own functions as
+  processors; what a processor's hardware does is a model that is as
+  unkind as a real one may be: it keeps every translation it is not made
+  to drop, reads ahead at any time, and acts on INVLPG and on a CR3 write
+  as the instructions are described. Processes of one and of four threads
+  begin, branch, end, map, unmap and break pages, and move from processor
+  to processor, 200,000 turns each: with the tags on, never on, switched
+  on and off in the middle beside a processor that has none, and with two
+  processes that do nothing but change five pages. No access goes through
+  a frame that was given back or is another process's, none finds what
+  was there before a change that was over, no processor uses the tables
+  of a space that is gone. Before that, in order: what a load keeps, what
+  it drops, and the check that finds a mark that is missing.
+- `tests/936_kernel_flush_ranges_runtime.mlx`: what a change has other
+  processors drop, and how they are told. The pages one by one up to 32,
+  everything of the space above that or when more changes came than are
+  written down, nothing for a space the processor has not loaded; one
+  command to all the others where more than half are asked and every
+  processor of the machine is known to run this kernel, else one to each,
+  in both modes of the local APIC; and the setting
+  `/system/settings/translation-tags` over several starts.
 - `tests/926_kernel_chunk_waits_runtime.mlx`: a fault on a chunk that
   another processor unpacks, through the kernel's own trap path and
   scheduler with the processor's operations played by the test. The

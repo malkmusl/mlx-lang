@@ -1,0 +1,450 @@
+// What a processor is told to drop when another one changed a space, and
+// how it is told (projects/brix/kernel/smp.mlx: noteFlush, the answers
+// and sendFlush), and the word that puts tagged translations on: the
+// kernel's own functions, one step after the other, with the processors'
+// instructions written down here (tests/run_std_modules.sh's
+// kernel_memory; 935 has the same functions on several threads at once).
+//
+// - the pages of a change are dropped one by one, up to 32 of them in all
+//   the changes since the last answer, each whole and none beside them;
+//   33, or more changes than are written down, and everything of the
+//   space is dropped at once; a change of a space the processor does not
+//   have loaded drops nothing; the change is over with the answer and not
+//   before it;
+// - more than half of the processors asked: one command to all the local
+//   APICs but the sender's, else a command to each one's own id, in both
+//   modes of the APIC; never the one command where a processor of the
+//   machine did not come in, was left out or is not known; one that was
+//   not asked ends the interrupt and does nothing else;
+// - /system/settings/translation-tags: nothing without it, `on` from the
+//   next look on and taken out at the start, `always` from the start,
+//   `off` for good, and nothing at all on a processor without PCID.
+// Exits 13.
+const std = @import("std")
+const crash = @import("std.crash")
+const layout = @import("../projects/brix/layout.mlx")
+const memory = @import("../projects/brix/kernel/memory.mlx")
+const process = @import("../projects/brix/kernel/process.mlx")
+const processors = @import("../projects/brix/kernel/processors.mlx")
+const console = @import("../projects/brix/kernel/console.mlx")
+const cpu = @import("../projects/brix/kernel/cpu.mlx")
+const smp = @import("../projects/brix/kernel/smp.mlx")
+const vfs = @import("../projects/brix/kernel/vfs.mlx")
+const Bytes = @import("../projects/brix/kernel/bytes.mlx").Bytes
+const Space = memory.Space
+const Page = memory.Page
+const Mask = processors.Mask
+const linux = std.os.linux
+
+const VIEW: usize = 0x100000000000
+const END: usize = 160 * 1024 * 1024
+// The local APIC's registers in the kernel's view (xAPIC mode).
+const APIC: usize = VIEW + 0xFEE00000
+const P: usize = Page.SIZE
+const AT: usize = process.Process.MMAP_BASE
+const CPUS: usize = 8
+const FLUSH: usize = layout.Vector.FLUSH
+// A command's bits: asserted, and to all but the sender's.
+const ASSERT: usize = 0x4000
+const OTHERS: usize = 0xC0000
+
+fn say(text: []const u8) -> void { _ = std.io.writeAll(std.io.stdout(), text) }
+
+// ---- the processors' instructions, written down ----
+
+var mine: usize = 0
+var pcid = false
+var cr3: [CPUS]usize = undefined
+// Since `quiet`: the pages dropped one by one, CR3 written, the commands
+// sent (x2APIC's register), the interrupts ended.
+var dropped: [64]usize = undefined
+var drops: usize = 0
+var loads: usize = 0
+var commands: [16]usize = undefined
+var sent: usize = 0
+var ended: usize = 0
+var tagsTaken: usize = 0
+
+fn quiet() -> void {
+    drops = 0
+    loads = 0
+    sent = 0
+    ended = 0
+}
+
+// The local APIC's id of processor `id`: not its number.
+fn apicOf(id: usize) -> usize { return 16 + 2 * id }
+
+fn one(op: usize, a1: usize) -> isize {
+    if op == layout.Op.CPU_ID { return @intCast(isize, mine) }
+    if op == layout.Op.READ_CR3 { return @bitCast(isize, cr3[mine]) }
+    if op == layout.Op.WRITE_CR3 {
+        cr3[mine] = a1 & 0x7FFFFFFFFFFFFFFF
+        loads += 1
+    } else if op == layout.Op.INVLPG {
+        if drops < dropped.length { dropped[drops] = a1 }
+        drops += 1
+    } else if op == layout.Op.TAGS {
+        tagsTaken += 1
+    } else if op == layout.Op.RDMSR {
+        if a1 == 0x802 { return @intCast(isize, apicOf(mine)) }
+    } else if op == layout.Op.INB {
+        return 0xFF
+    }
+    return 0
+}
+
+fn two(op: usize, a1: usize, a2: usize) -> isize {
+    // (The highest leaf, and leaf 1's ECX bit 17.)
+    if op == layout.Op.CPUID_AD && a1 == 0 { return 1 }
+    if op == layout.Op.CPUID && a1 == 1 && pcid { return @intCast(isize, 1) << 49 }
+    if op == layout.Op.WRMSR && a1 == 0x830 {
+        if sent < commands.length { commands[sent] = a2 }
+        sent += 1
+    }
+    if op == layout.Op.WRMSR && a1 == 0x80B { ended += 1 }
+    return 0
+}
+
+// ---- changes ----
+
+var spaces: [2]Space = undefined
+var sets: [2]Mask = undefined
+
+// Processor `id` has space `k` loaded.
+fn has(id: usize, k: usize) -> void {
+    mine = id
+    _ = spaces[k].activate(&sets[k])
+    mine = 0
+}
+
+// Processor 0 changed [from, to) of space `k`, which it has the kernel
+// for: the change's number.
+var askedNow: Mask = undefined
+fn changes(k: usize, from: usize, to: usize) -> usize {
+    smp.lock(0)
+    const number = smp.noteFlush(spaces[k], &sets[k], from, to, &askedNow)
+    smp.unlockToUser()
+    return number
+}
+
+// Processor 1 takes its interrupt: whether it dropped `pages` one by one
+// and wrote CR3 `whole` times, and the change is over by it.
+fn drop(number: usize, pages: usize, whole: usize) -> bool {
+    if smp.flushed(number, &askedNow) { return false }
+    quiet()
+    mine = 1
+    smp.flushHere(1)
+    mine = 0
+    return drops == pages && loads == whole && ended == 1 && smp.flushed(number, &askedNow)
+}
+
+// The pages dropped are the `count` from `first` on, in order.
+fn were(first: usize, count: usize) -> bool {
+    var k: usize = 0
+    while k < count {
+        if dropped[k] != first + k * P { return false }
+        k += 1
+    }
+    return true
+}
+
+fn ranges() -> u8 {
+    has(1, 0)
+    // One page, some, as many as are dropped one by one, one more.
+    if !drop(changes(0, AT, AT + P), 1, 0) || !were(AT, 1) { return 20 }
+    if !drop(changes(0, AT + 3 * P, AT + 8 * P), 5, 0) || !were(AT + 3 * P, 5) { return 21 }
+    if !drop(changes(0, AT, AT + 32 * P), 32, 0) || !were(AT, 32) { return 22 }
+    if !drop(changes(0, AT, AT + 33 * P), 0, 1) { return 23 }
+    if !drop(changes(0, 0, 1 << 47), 0, 1) { return 24 }
+    // From the middle of a page to the first byte of another: both whole.
+    if !drop(changes(0, AT + 5, AT + 2 * P + 1), 3, 0) || !were(AT, 3) { return 25 }
+    // Several before one answer: all of them, and the last is over with
+    // it.
+    _ = changes(0, AT, AT + P)
+    _ = changes(0, AT + P, AT + 2 * P)
+    if !drop(changes(0, AT + 2 * P, AT + 4 * P), 4, 0) || !were(AT, 4) { return 26 }
+    var k: usize = 0
+    var number: usize = 0
+    while k < 10 {
+        number = changes(0, AT + k * P, AT + (k + 1) * P)
+        k += 1
+    }
+    if !drop(number, 10, 0) || !were(AT, 10) { return 27 }
+    // (Eleven: more than are written down.)
+    k = 0
+    while k < 11 {
+        number = changes(0, AT + k * P, AT + (k + 1) * P)
+        k += 1
+    }
+    if !drop(number, 0, 1) { return 28 }
+    // Three of eleven pages: 33 in all.
+    _ = changes(0, AT, AT + 11 * P)
+    _ = changes(0, AT + 11 * P, AT + 22 * P)
+    if !drop(changes(0, AT + 22 * P, AT + 33 * P), 0, 1) { return 29 }
+    // Nothing is left of what was answered.
+    if !drop(changes(0, AT + 9 * P, AT + 10 * P), 1, 0) || !were(AT + 9 * P, 1) { return 30 }
+
+    // Processor 1 has the other space: what the first one's changes ask of
+    // it (it was in its set when they looked) drops nothing there, and is
+    // answered.
+    has(1, 1)
+    sets[0].set(1)
+    if !drop(changes(0, AT, AT + 40 * P), 0, 0) { return 31 }
+    // (Forty pages of a space that is not loaded are not counted.)
+    _ = changes(0, AT, AT + 40 * P)
+    if !drop(changes(1, AT + P, AT + 2 * P), 1, 0) || !were(AT + P, 1) { return 32 }
+    sets[0].unset(1)
+
+    // Nobody else has the space: over at once, and nothing is sent.
+    has(0, 0)
+    quiet()
+    if changes(0, AT, AT + P) != 0 || sent != 0 || !askedNow.isEmpty() { return 33 }
+    // One that was not asked and has the interrupt (all the others were
+    // sent it): ended, nothing dropped, nothing said to be answered.
+    const before = smp.flushInterrupts()
+    quiet()
+    mine = 2
+    smp.flushHere(2)
+    mine = 0
+    if ended != 1 || drops != 0 || loads != 0 || sent != 0 || smp.flushInterrupts() != before + 1 { return 34 }
+    return 0
+}
+
+// ---- commands ----
+
+// Processor 0 changes a space that processors 1 to `count` have loaded:
+// what is sent for it.
+fn sends(count: usize) -> bool {
+    sets[0].clear()
+    var id: usize = 1
+    while id <= count {
+        sets[0].set(id)
+        id += 1
+    }
+    quiet()
+    const number = changes(0, AT, AT + P)
+    if (number == 0) != (count == 0) { return false }
+    id = 1
+    while id <= count {
+        if smp.flushed(number, &askedNow) { return false }
+        mine = id
+        smp.answer(id)
+        mine = 0
+        id += 1
+    }
+    sets[0].clear()
+    return count == 0 || smp.flushed(number, &askedNow)
+}
+
+// One command to each of the first `count`, by its own id.
+fn each(count: usize) -> bool {
+    if !sends(count) || sent != count { return false }
+    var id: usize = 1
+    while id <= count {
+        if commands[id - 1] != (apicOf(id) << 32) | ASSERT | FLUSH { return false }
+        id += 1
+    }
+    return true
+}
+
+// One command for them all.
+fn atOnce(count: usize) -> bool { return sends(count) && sent == 1 && commands[0] == OTHERS | ASSERT | FLUSH }
+
+// A machine whose table lists `listed` processors (the first of them,
+// when `first`), `came` of which came in beside it.
+fn machine(listed: usize, first: bool, came: usize) -> void {
+    const found = smp.processors()
+    found.*.listed.clear()
+    // (The first one's id is known from the start on; it does not come in.)
+    mine = 0
+    smp.joined(0)
+    found.*.running = 1
+    found.*.came = 0
+    found.*.all = false
+    var id: usize = if first { 0 } else { 1 }
+    while id < listed {
+        found.*.listed.add(apicOf(id))
+        id += 1
+    }
+    id = 1
+    while id <= came {
+        mine = id
+        smp.joined(id)
+        id += 1
+    }
+    mine = 0
+    found.*.running = came + 1
+}
+
+fn command() -> u8 {
+    const found = smp.processors()
+    machine(8, true, 7)
+    if !found.*.all || found.*.running != 8 { return 40 }
+    const before = smp.flushWideCount()
+    if !each(1) || !each(4) || smp.flushWideCount() != before { return 41 }
+    if !atOnce(5) || !atOnce(6) || !atOnce(7) || smp.flushWideCount() != before + 3 { return 42 }
+    if !sends(0) || sent != 0 { return 43 }
+    // Two processors: the one other is named. Three: two of them are more
+    // than half.
+    machine(2, true, 1)
+    if !each(1) { return 44 }
+    machine(3, true, 2)
+    if !each(1) || !atOnce(2) { return 45 }
+
+    // Never where a processor of the machine is not this kernel's: one
+    // that did not come up,
+    machine(8, true, 6)
+    if found.*.all || !each(6) { return 46 }
+    // one of which the mode cannot say the id, one past the kernel's room,
+    machine(8, true, 6)
+    found.*.listed.beyond = 1
+    mine = 7
+    smp.joined(7)
+    mine = 0
+    if found.*.came != 7 || found.*.all || !each(7) { return 47 }
+    machine(8, true, 6)
+    found.*.listed.over = 1
+    mine = 7
+    smp.joined(7)
+    mine = 0
+    if found.*.all || !each(7) { return 48 }
+    // and none is started (the other processors are where the firmware
+    // left them).
+    machine(8, true, 0)
+    if found.*.all { return 49 }
+    // The table may leave the first one out: it is running all the same.
+    machine(8, false, 7)
+    if !found.*.all || !atOnce(7) { return 50 }
+    machine(8, false, 6)
+    if found.*.all || !each(6) { return 51 }
+
+    // The other mode of the APIC: the id's register and the command's, in
+    // memory (the last command is what is there).
+    machine(8, true, 7)
+    found.*.x2 = false
+    const high = unsafe { @ptrFromInt(*u32, APIC + 0x310) }
+    const low = unsafe { @ptrFromInt(*u32, APIC + 0x300) }
+    if !sends(4) || sent != 0 || @intCast(usize, high.*) != apicOf(4) << 24 || @intCast(usize, low.*) != ASSERT | FLUSH { return 52 }
+    if !sends(7) || sent != 0 || high.* != 0 || @intCast(usize, low.*) != OTHERS | ASSERT | FLUSH { return 53 }
+    found.*.x2 = true
+
+    // No local APIC that answers: nothing is sent (one processor runs).
+    found.*.usable = false
+    if !sends(7) || sent != 0 { return 54 }
+    found.*.usable = true
+    return 0
+}
+
+// ---- the setting ----
+
+const SETTING = "/system/settings/translation-tags\x00"
+var file: usize = 0
+
+fn writes(text: []const u8) -> bool {
+    const tree = vfs.fileSystem()
+    return tree.truncate(file, 0) == 0 && tree.write(file, 0, text.pointer, text.length) == @bitCast(isize, text.length)
+}
+
+fn length() -> usize { return vfs.fileSystem().node(file).*.size }
+
+// The kernel starts, with `text` in the setting's file (null: no file).
+fn starts(text: ?[]const u8) -> bool {
+    memory.allFrames().init()
+    const tree = vfs.fileSystem()
+    tree.init()
+    smp.armFlush()
+    if text != null {
+        var system = tree.lookup(vfs.Vfs.ROOT, "system".pointer, 6)
+        if system == vfs.Vfs.NONE { system = tree.addDirectory(vfs.Vfs.ROOT, "system", 0x1ED) }
+        var settings = tree.lookup(system, "settings".pointer, 8)
+        if settings == vfs.Vfs.NONE { settings = tree.addDirectory(system, "settings", 0x1ED) }
+        file = tree.create(vfs.NodeKind.file, 0x1A4)
+        if file == vfs.Vfs.NONE || tree.link(settings, "translation-tags".pointer, 16, file) < 0 || tree.resolve(vfs.Vfs.ROOT, SETTING.pointer) != @bitCast(isize, file) || !writes(text.?) { return false }
+    }
+    smp.start(0)
+    return true
+}
+
+// The word written while the system runs, and looked at.
+fn says(text: []const u8) -> bool {
+    if !writes(text) { return false }
+    smp.lookAtTags()
+    return length() == text.length
+}
+
+fn setting() -> u8 {
+    pcid = true
+    // No file.
+    if !starts(null) || memory.tagsOn() { return 60 }
+    smp.lookAtTags()
+    if memory.tagsOn() || memory.tagsOver() { return 61 }
+    // Nothing in it, and what is no word of it.
+    if !starts("") || memory.tagsOn() || !says("no\n") || !says("o") || !says("0n\n") || memory.tagsOn() || memory.tagsOver() { return 62 }
+    // On from the next look on; off for good.
+    if !writes("on\n") || memory.tagsOn() { return 63 }
+    smp.lookAtTags()
+    if !memory.tagsOn() { return 64 }
+    if !says("") || !memory.tagsOn() { return 65 }
+    if !says("off\n") || memory.tagsOn() || !memory.tagsOver() || !says("on") || !says("always") || memory.tagsOn() { return 66 }
+    // A start with `on` left from the run before: taken out, and without,
+    // also at the looks after it.
+    if !starts("on\n") || memory.tagsOn() || length() != 0 { return 67 }
+    smp.lookAtTags()
+    if memory.tagsOn() || !says("on\n") || !memory.tagsOn() { return 68 }
+    if !starts("always\n") || !memory.tagsOn() || length() != 7 { return 69 }
+    if !starts("off\n") || memory.tagsOn() || !says("always\n") || !memory.tagsOn() { return 70 }
+    // A processor without PCID: no word changes anything.
+    pcid = false
+    if !starts("always\n") || memory.tagsOn() || !says("on\n") || memory.tagsOn() || memory.tagsOver() { return 71 }
+    // (No processor loaded a space since: CR4 is as it was.)
+    return if tagsTaken == 0 { 0 } else { 72 }
+}
+
+pub fn main() -> u8 {
+    if layout.Memory.KERNEL_VIRTUAL != VIEW {
+        say("tests/run_std_modules.sh builds this test, with the kernel's view of memory at 0x100000000000\n")
+        return 1
+    }
+    if unsafe { linux.mmap(VIEW, END, 3, 0x2 | 0x20 | 0x4000 | 0x100000, -1, 0) } != @bitCast(isize, VIEW) { return 2 }
+    if unsafe { linux.mmap(APIC, P, 3, 0x2 | 0x20 | 0x100000, -1, 0) } != @bitCast(isize, APIC) { return 3 }
+    _ = crash.install()
+    cpu.host1 = one
+    cpu.host2 = two
+    const info = Bytes.pointer(layout.Blob.virtual(layout.Blob.BOOT_INFO))
+    const none = Bytes.pointer(layout.Memory.virtual(layout.Memory.FREE))
+    const magic = "BRIXFS03"
+    var k: usize = 0
+    while k < 8 {
+        none[k] = magic[k]
+        k += 1
+    }
+    Bytes.write64(none, 8, 0)
+    Bytes.write64(info, layout.Info.ARCHIVE_PHYS, layout.Memory.FREE)
+    Bytes.write64(info, layout.Info.ARCHIVE_SIZE, P)
+    Bytes.write64(info, layout.Info.FREE_PHYS, layout.Memory.FREE + P)
+    Bytes.write64(info, layout.Info.MBI, 0)
+    memory.allFrames().init()
+    k = 0
+    while k < CPUS {
+        cr3[k] = layout.Memory.BLOB + layout.Blob.PML4
+        k += 1
+    }
+    _ = console.logOnly(true)
+    vfs.fileSystem().init()
+    smp.armFlush()
+    const found = smp.processors()
+    found.*.usable = true
+    found.*.x2 = true
+    found.*.running = CPUS
+    spaces[0] = Space.create()
+    spaces[1] = Space.create()
+    sets[0].clear()
+    sets[1].clear()
+    var result = ranges()
+    if result == 0 { result = command() }
+    if result == 0 { result = setting() }
+    if result != 0 { return result }
+    say("the pages of a change are dropped one by one up to 32, everything above; one command where most processors are asked and all are the kernel's\n")
+    return 13
+}
