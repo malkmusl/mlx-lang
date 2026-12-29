@@ -1,0 +1,262 @@
+#!/usr/bin/env bash
+# Tasks and scopes (docs/internals/threads/SMART-THREADS.md, step 21, L6a;
+# spec/00-language/threads.xml; spec/04-stdlib/task.xml): std.task, what a
+# task's body may capture, and what a program that runs tasks is held to.
+#
+# A fixture says itself what it expects, as those of tests/run_blocks.sh
+# do: a line of tests/threads/NAME.mlx that ends in
+#
+#     // expect MLX-E7006: words      or      // expect MLX-W7002: words
+#
+# must be reported at that line, as an error or as a warning, with that
+# code and those words in its message.
+#
+#   - refused: every expected error is reported, no error stands at any
+#     other line of the file, the compiler's exit status is not 0, and it
+#     says the same at -O0 and at -O3;
+#   - warned: the program compiles with exactly the expected warnings, the
+#     same at every level, and exits 13;
+#   - runs, at -O0, -O2 and -O3: compiled without a word, exit 13;
+#   - traps, at the same levels: compiled without a word, ended by its
+#     crash report with the reason given here, and not by a status of its
+#     own;
+#   - `--report=threads` lists the variables a task reaches in std's modules
+#     too, which no warning names;
+#   - the tag of a union is looked at in a program that runs tasks and in
+#     no other (the trap is `ud1` with the reason 2: 0f b9 c2).
+#
+#   tests/run_tasks.sh [compiler]
+set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q), and after it
+# the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
+
+repo_root=$(cd "$(dirname "$0")/.." && pwd)
+cd "$repo_root"
+compiler=${1:-${MLX_COMPILER:-mlx-out/bin/compiler/mlx4}}
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+failures=0
+t=tests/threads
+
+pass() { echo "ok   $1"; }
+fail() { echo "FAIL $1"; failures=$((failures + 1)); }
+
+# expectations FILE KIND LETTER: what the compiler said about FILE (in
+# $work/said) against the file's `// expect MLX-LETTER` lines: every
+# expected KIND (error, warning) is there, and none stands at a line that
+# expects none. Prints what is wrong; status 0 when nothing is.
+expectations() {
+    local file=$1 kind=$2 letter=$3 wrong=0 number code words line
+    while IFS= read -r line; do
+        number=${line%%:*}
+        line=${line#*// expect MLX-}
+        code=${line%%: *}
+        words=${line#*: }
+        if ! grep -F -- "$file:$number:" "$work/said" | grep -F -- "$kind: MLX-$code: " | to_end grep -qF -- "$words"; then
+            echo "     $file:$number: expected $kind MLX-$code: $words"
+            wrong=1
+        fi
+    done < <(grep -n "// expect MLX-$letter" "$file")
+    while IFS= read -r line; do
+        number=${line#"$file":}
+        number=${number%%:*}
+        # (The line that ends a refused compile, at the file's start, and
+        # the one a function with an error in it ends with, at its name.)
+        if [[ $number == 1 ]] && grep -qE ':1:1: error: MLX-E4001: (declaration type|function body) could not be resolved$' <<< "$line"; then continue; fi
+        if grep -qE ': error: MLX-E4001: semantic analysis failed in function$' <<< "$line"; then continue; fi
+        if ! sed -n "${number}p" "$file" | to_end grep -q "// expect MLX-$letter"; then
+            echo "     not expected: $line"
+            wrong=1
+        fi
+    done < <(grep -F -- "$file:" "$work/said" | grep -F ": $kind: " | grep "^$file:" || true)
+    return $wrong
+}
+
+# refused NAME: tests/threads/NAME.mlx is refused with exactly its
+# expected errors, at every level.
+refused() {
+    local name=$1 file=$t/$1.mlx report level good=1
+    if "$compiler" --quiet "$file" -o "$work/refused" > "$work/said" 2>&1; then
+        fail "$name compiled; it is to be refused"
+        return
+    fi
+    if ! report=$(expectations "$file" error E); then
+        echo "$report"
+        good=0
+    fi
+    for level in -O0 -O3; do
+        "$compiler" --quiet "$level" "$file" -o "$work/refused" > "$work/said-again" 2>&1 || true
+        if ! cmp -s "$work/said" "$work/said-again"; then
+            echo "     the compiler says something else at $level"
+            good=0
+        fi
+    done
+    if [[ $good -eq 1 ]]; then pass "$name: refused, $(grep -c '// expect MLX-E' "$file") expected error(s)"; else fail "$name"; fi
+}
+
+# warned NAME: tests/threads/NAME.mlx compiles with exactly its expected
+# warnings, none of them in another file, and exits 13.
+warned() {
+    local name=$1 file=$t/$1.mlx level report status good
+    for level in -O0 -O2 -O3; do
+        status=0
+        good=1
+        "$compiler" --quiet "$level" "$file" -o "$work/$name$level" > "$work/said" 2>&1 || status=$?
+        if [[ $status -ne 0 ]]; then
+            fail "$name $level: the compiler exited $status and said: $(cat "$work/said")"
+            continue
+        fi
+        if ! report=$(expectations "$file" warning W); then
+            echo "$report"
+            good=0
+        fi
+        if grep -F ': warning: ' "$work/said" | to_end grep -qv "^$file:"; then
+            echo "     a warning in another file: $(grep -F ': warning: ' "$work/said" | grep -v "^$file:")"
+            good=0
+        fi
+        "$work/$name$level" || status=$?
+        if [[ $status -ne 13 ]]; then
+            echo "     the program exited $status"
+            good=0
+        fi
+        if [[ $good -eq 1 ]]; then pass "$name $level: $(grep -c '// expect MLX-W' "$file") expected warning(s), exit 13"; else fail "$name $level"; fi
+    done
+}
+
+# built NAME LEVEL: tests/threads/NAME.mlx compiles without a word.
+built() {
+    local name=$1 level=$2 status=0 output
+    output=$("$compiler" --quiet "$level" "$t/$name.mlx" -o "$work/$name$level" 2>&1) || status=$?
+    if [[ $status -ne 0 || -n "$output" ]]; then
+        fail "$name $level: the compiler exited $status and said: $output"
+        return 1
+    fi
+}
+
+# runs NAME: tests/threads/NAME.mlx compiles without a word and exits 13.
+runs() {
+    local name=$1 level status
+    for level in -O0 -O2 -O3; do
+        if ! built "$name" "$level"; then continue; fi
+        status=0
+        "$work/$name$level" || status=$?
+        if [[ $status -eq 13 ]]; then pass "$name $level"; else fail "$name $level exited $status"; fi
+    done
+}
+
+# traps NAME WORDS: tests/threads/NAME.mlx compiles without a word and ends
+# with the crash report, which says WORDS and names the file.
+traps() {
+    local name=$1 words=$2 level status output
+    for level in -O0 -O2 -O3; do
+        if ! built "$name" "$level"; then continue; fi
+        status=0
+        output=$("$work/$name$level" 2>&1) || status=$?
+        if [[ $status -ne 0 && $status -ne 13 && "$output" == *"$words"* && "$output" == *"$t/$name.mlx:"* ]]; then
+            pass "$name $level: ends with \"$words\""
+        else
+            fail "$name $level exited $status and said: $output"
+        fi
+    done
+}
+
+# ---------------------------------------------------------------------------
+# Scopes and tasks: results, errors, cancelling, the arena, the sugar.
+runs task_scope_sum_runtime
+runs task_sugar_runtime
+runs task_error_cancels_runtime
+runs task_error_handled_runtime
+runs task_cancel_before_start_runtime
+runs task_arena_runtime
+traps task_joined_twice_trap "std.task: a task was joined that had been joined already"
+
+# ---------------------------------------------------------------------------
+# The loops, against the same work done one after another.
+runs parallel_for_tiles_runtime
+runs parallel_chunks_buffer_runtime
+runs parallel_map_blur_runtime
+runs reduce_combine_pure_runtime
+traps parallel_chunks_size_zero_trap "std.task.parallel_chunks: the size of a piece is 0"
+traps parallel_map_overlap_trap "std.task.parallel_map: the source and the target overlap"
+
+# ---------------------------------------------------------------------------
+# What a body captures, and how long it stands still.
+runs task_captures_runtime
+runs param_alias_capture_runtime
+runs capture_view_inner_block_runtime
+runs owner_array_moved_into_task_runtime
+runs task_owns_moved_capture_runtime
+runs task_local_mutex_runtime
+runs scope_moves_outer_runtime
+warned w7001_large_capture
+refused e4016_task_param
+refused e4016_task_param_generic
+refused e4016_free_spawn
+refused e4016_capture_block
+refused e6001_no_extent_moves
+refused e6001_shared_inside_extent
+refused e6002_spawn_move_in_loop
+refused e6007_handle_escapes
+refused e6008_capture_inner_block
+refused e6009_capture_kinds
+refused e6009_var_shared_capture
+refused e6009_byvalue_owner_param_captured
+refused e6009_mixed_struct_in_each
+refused e7006_capture_slice
+refused e7006_result_local
+refused e7006_map_nonplain
+refused e7006_borrow_inside_extent
+refused e7013_scope_literal
+
+# ---------------------------------------------------------------------------
+# What a program that runs tasks is held to, in what it reaches.
+warned w7002_task_global
+warned w7002_reduce_combine
+warned w6002_regime_unreachable
+refused e6002_regime
+refused e7015_turns_in_task
+refused e7015_turn_in_scope
+runs tagged_union_check_runtime
+runs tagged_union_plain
+traps tagged_union_wrong_tag_trap "a member of a tagged union was read while its tag is another member's"
+
+# A program's bytes, one after another with a space around each.
+bytes_of() { od -An -v -tx1 "$1" | tr -s ' \n' ' '; }
+for level in -O0 -O2 -O3; do
+    if [[ ! -x "$work/tagged_union_plain$level" || ! -x "$work/tagged_union_wrong_tag_trap$level" ]]; then
+        fail "the tag check $level: a program is missing"
+        continue
+    fi
+    plain=$(bytes_of "$work/tagged_union_plain$level")
+    kept=$(bytes_of "$work/tagged_union_wrong_tag_trap$level")
+    if [[ "$plain" == *" 0f b9 c2 "* ]]; then
+        fail "the tag check $level: it is in a program without tasks"
+    elif [[ "$kept" != *" 0f b9 c2 "* ]]; then
+        fail "the tag check $level: it is not in a program that runs tasks"
+    else
+        pass "the tag check $level: in the program that runs tasks and not in the other"
+    fi
+done
+
+# What std's own code of a task touches is no warning of the program's, and
+# is in the list for who works on std, beside what the program's own does.
+report=$("$compiler" --quiet --report=threads $t/task_scope_sum_runtime.mlx 2> "$work/said") || report="failed: $report"
+if [[ "$report" == *"W7002 std/src/heap.mlx:"*" reaches global \`heap\` (written at \`std/src/heap.mlx:"*" places reach a variable that is written" && ! -s "$work/said" ]]; then
+    pass "--report=threads lists what std's code of a task touches"
+else
+    fail "--report=threads says: $(head -3 "$work/said") $(head -c 600 <<< "$report")"
+fi
+report=$("$compiler" --quiet --report=threads $t/w7002_task_global.mlx 2>&1) || report="failed: $report"
+if [[ "$report" == *"W7002 $t/w7002_task_global.mlx:"*" reaches global \`total\`"* && "$report" != *"warning"* ]]; then
+    pass "--report=threads lists what the program's own code of a task touches"
+else
+    fail "--report=threads says: $(head -c 600 <<< "$report")"
+fi
+
+if [[ $failures -ne 0 ]]; then
+    echo "run_tasks.sh: $failures failure(s)"
+    exit 1
+fi
+echo "run_tasks.sh: all checks passed"
