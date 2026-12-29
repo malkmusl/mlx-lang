@@ -6135,10 +6135,18 @@ for step 21; `projects/nebula/test.sh`, its 08_claim and 09_spread):
 - **W6002, W7005 and W7006 are 0 before and after**, for Linux and
   brixOS, `std.ui` included: steps 14 to 19 had paid for it.
 - **Step 26's base**: the blur (radius 5) through `nebula --script`,
-  serial, before this step: best of 9 runs 1345.0 ms, median 1461.5, with
-  a load average of 2.0 on 4 processors (other builds ran). After it, in
-  turn with the old program under a load of 16: 2323.8 and 2527.3 ms
-  against 2342.0 and 2458.6. Step 26 measures its one worker again.
+  serial, 9 runs each, on 4 processors of which other builds had a part:
+
+  | Program | Load average | Best | Median |
+  |---|---|---|---|
+  | before this step | 2.0 | 1345.0 ms | 1461.5 ms |
+  | before this step | 8.0 | 1130.1 ms | 1143.9 ms |
+  | after it, right after that | 7 | 1054.6 ms | 1070.2 ms |
+  | before this step | 3.1 | 1150.0 ms | 1172.9 ms |
+  | after it, right after that | 4 | 1087.2 ms | 1119.4 ms |
+
+  (The machine itself was faster at one time than at another, so step 26
+  measures its one worker again, in the same minutes as its four.)
 - **What cannot be spread was a fifth, and is a twentieth.** Of a blur's
   1.27 s of processor time the filter's jobs were 73%, the
   projection's 8%, the claim, the views and settling 2%; the rest was the
@@ -6150,8 +6158,10 @@ for step 21; `projects/nebula/test.sh`, its 08_claim and 09_spread):
   89% with one thread. Done by four threads of the test's kind, with
   parts as large as a quiet machine gives them (6 frames), the calling
   thread has 60 ms of its own besides its quarter of the jobs, 340 ms in
-  all: at best 3.5 times as fast as one. That is processor time; by the
-  clock it was not measured, the machine was not quiet.
+  all: at best 3.5 times as fast as one. That is processor time. By the
+  clock, with the other builds on the same processors, those four threads
+  took 438.4 ms at best and 483.1 in the median, 2.5 and 2.3 times as
+  fast: that step 26's 3 times are reached is not shown yet.
 - **Two gaps of the compiler** the code goes around. (a) A struct read
   out of a job is taken for a view into it, and in one struct with the
   working memory it makes a block of the job "keep" the claim (E6007):
