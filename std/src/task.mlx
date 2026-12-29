@@ -17,14 +17,26 @@
 // returns after every task spawned on its parameter; the parallel_* return
 // after every run of theirs.
 //
-// Where and when a task runs is run.mlx's. It is one of the threads' own
-// business: nothing here says more than that a task has ended.
-const run = @import("./task/run.mlx")
+// Where and when a task runs is the module's below that is `run` here: a
+// pool of threads (task/raw.mlx) on x86_64, on Linux and on brixOS, and
+// each at its spawn (task/run.mlx) where std has no threads. The two have
+// the same names and promises, and nothing here says more than that a task
+// has ended.
+const builtin = @import("builtin")
+const pooled = @import("./task/raw.mlx")
+const serial = @import("./task/run.mlx")
+const run = if comptime builtin.arch == builtin.Arch.x86_64 { pooled } else { serial }
 const thread = @import("std.thread")
 const crash = @import("./crash.mlx")
-const blocks = @import("./owned/block.mlx")
+const outcomes = @import("./task/outcome.mlx")
+const safe = @import("./task/threads.mlx")
 
-pub const Error = error { Cancelled }
+// (Scope has a method `thread`: what it names of that module has names of
+// its own.)
+const ThreadOptions = thread.Options
+const SpawnError = thread.SpawnError
+
+pub const Error = outcomes.Error
 
 // Which work goes first. `inherit`: the enclosing scope's.
 pub const Priority = enum(u8) { inherit, interactive, normal, background }
@@ -32,7 +44,7 @@ pub const Priority = enum(u8) { inherit, interactive, normal, background }
 // Which of a processor's kinds of core. `any`: chosen by load and energy.
 pub const CoreKind = enum(u8) { any, performance, efficient }
 
-pub const State = enum(u8) { queued, running, done, failed, cancelled }
+pub const State = outcomes.State
 
 pub const Options = struct {
     priority: Priority
@@ -92,6 +104,16 @@ pub const Scope = @sealed(@noncopy(struct {
     // processors of its own. (A deadline and a grain are the scope's.)
     pub noinline fn spawnWith(self: *const Self, options: Options, comptime T: type, body: @Task(fn() -> !T)) -> Handle(T) {
         return begin(T, unsafe { @intFromPtr(&self.*.held) }, @move(body), unsafe { @ptrFromInt(*const usize, @frameAddress() + 8).* })
+    }
+
+    // Starts a thread of its own whose result is `body`'s, on a stack and
+    // an arena of its own: work that waits, for a channel, another thread
+    // or the kernel, which a task may not. What the block uses it takes: a
+    // copy, or the value itself. The thread runs beside the scope's block
+    // until its function returns; at the scope's end it is asked to stop
+    // and joined (Thread, std/src/thread.mlx).
+    pub noinline blocking(sibling) fn thread(self: *const Self, comptime T: type, options: ThreadOptions, body: @Thread(fn() -> !T)) -> SpawnError!ThreadOf(T) {
+        return beside(T, unsafe { @intFromPtr(&self.*.held) }, options, @move(body), unsafe { @ptrFromInt(*const usize, @frameAddress() + 8).* })
     }
 
     // Ends what the scope still does: tasks not begun are dropped, the
@@ -347,6 +369,43 @@ fn begin(comptime T: type, scope_: usize, body: @Task(fn() -> !T), site: usize) 
     }
 }
 
+// A Safe Thread of the scope at `scope_`: its context goes into its node.
+fn beside(comptime T: type, scope_: usize, options: ThreadOptions, body: @Thread(fn() -> !T), site: usize) -> SpawnError!ThreadOf(T) {
+    if comptime builtin.arch != builtin.Arch.x86_64 { @compileError("Scope.thread: std has no threads on this architecture") }
+    const Of = Beside(T)
+    const runs: safe.Run = Of.start
+    var node: usize = 0
+    unsafe {
+        const words = @bitCast(Words, body)
+        const header = @ptrFromInt(*const Header, words.context)
+        const work = safe.Work.{ .run = runs, .context = words.context, .contextSize = @intCast(usize, header.*.size), .resultSize = @sizeOf(T), .drop = header.*.drop, .dropResult = header.*.dropResult, .site = site }
+        const spawned = safe.start(@ptrFromInt(*pooled.Scope, scope_), &options, &work, &node)
+        if spawned == thread.Spawned.outOfMemory { return SpawnError.OutOfMemory }
+        if spawned == thread.Spawned.tooManyThreads { return SpawnError.TooManyThreads }
+        return ThreadOf(T).adopt(node)
+    }
+}
+
+// As Runner, for a thread's block.
+fn Beside(comptime T: type) -> type {
+    return struct {
+        fn start(context: usize, result: usize) -> u32 {
+            const outcome: !void = finish(context, result)
+            return numberAt(@intFromPtr(&outcome))
+        }
+
+        fn finish(context: usize, result: usize) -> !void {
+            unsafe {
+                const words = Words.{ .function = @ptrFromInt(*const Header, context).*.function, .context = context }
+                const value = try callThread(T, @bitCast(@Thread(fn() -> !T), words))
+                @ptrFromInt(*T, result).* = @move(value)
+            }
+        }
+    }
+}
+
+inline fn callThread(comptime T: type, body: @Thread(fn() -> !T)) -> !T { return body() }
+
 // A task's function for run.mlx, made of its context alone: the header
 // names the block's.
 fn Runner(comptime T: type) -> type {
@@ -544,21 +603,8 @@ inline fn callChunk(comptime T: type, body: @TaskEach(fn(usize, []T) -> void), f
 inline fn callMap(comptime S: type, comptime T: type, body: @TaskEach(fn(usize, []const S, []T) -> void), first: usize, source: []const S, piece: []T) -> void { body(first, source, piece) }
 inline fn callMapped(comptime T: type, comptime A: type, body: @TaskEach(fn(*const T) -> A), item: *const T) -> A { return body(item) }
 
-// The value at `address`, moved from there.
-fn taken(comptime T: type, address: usize) -> T {
-    if comptime @isCopyable(T) { unsafe { return @ptrFromInt(*const T, address).* } }
-    unsafe { return blocks.moveOut(T, @ptrFromInt(*T, address)) }
-}
+fn ThreadOf(comptime T: type) -> type { return thread.Thread(T) }
 
-// The error's number in the error union at `address`, 0 when it holds a
-// value: its first word.
-inline fn numberAt(address: usize) -> u32 { unsafe { return @intCast(u32, @ptrFromInt(*const usize, address).*) } }
-
-// Returns the error of that number.
-noinline fn raise(mistake: u32) -> !void {
-    var outcome: !void = cancelled()
-    unsafe { @ptrFromInt(*usize, @intFromPtr(&outcome)).* = @intCast(usize, mistake) }
-    return outcome
-}
-
-fn cancelled() -> !void { return Error.Cancelled }
+fn taken(comptime T: type, address: usize) -> T { return outcomes.taken(T, address) }
+inline fn numberAt(address: usize) -> u32 { return outcomes.numberAt(address) }
+noinline fn raise(mistake: u32) -> !void { return outcomes.raise(mistake) }

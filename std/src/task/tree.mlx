@@ -43,6 +43,9 @@ pub const Scope = struct {
     failFast: u32               // 1: a job's error cancels the scope
     failures: u32               // jobs that failed
     slot: u32                   // the outside slot it gives back at its end, and 1 (0: none)
+    grain: usize                // the most items a loop in it hands out at a time (0: chosen)
+    threads: usize              // its Safe Threads (threads.mlx's Nodes, the opening thread's; 0: none)
+    ofThread: usize             // 1: a Safe Thread's own, which none of its code opened
 }
 
 pub inline fn at(address: usize) -> *Scope { unsafe { return @ptrFromInt(*Scope, address) } }
@@ -69,24 +72,43 @@ pub fn open(scope: *Scope, local: usize, failFast: bool, deadline: usize) -> voi
     scope.*.failFast = if failFast { 1 } else { 0 }
     scope.*.failures = 0
     scope.*.slot = 0
+    scope.*.grain = 0
+    scope.*.threads = 0
+    scope.*.ofThread = 0
     if local == 0 { return }
     const mine = locals.at(local)
     scope.*.outer = mine.*.scope
     scope.*.outerTold = mine.*.told
-    if mine.*.scope != 0 && mine.*.told == 0 {
-        const parent = at(mine.*.scope)
-        words.lockWord(lockOf(parent))
-        const next = parent.*.firstChild
-        scope.*.parent = mine.*.scope
-        scope.*.nextSibling = next
-        if next != 0 { at(next).*.previousSibling = @intFromPtr(scope) }
-        parent.*.firstChild = @intFromPtr(scope)
-        if isCancelled(parent) { scope.*.cancelled = 1 }
-        if parent.*.deadline != 0 && (deadline == 0 || parent.*.deadline < deadline) { scope.*.deadline = parent.*.deadline }
-        words.unlockWord(lockOf(parent))
-    }
+    if mine.*.scope != 0 { scope.*.grain = at(mine.*.scope).*.grain }
+    if mine.*.scope != 0 && mine.*.told == 0 { linkUnder(scope, at(mine.*.scope)) }
     mine.*.told = 0
     mine.*.scope = @intFromPtr(scope)
+}
+
+// `scope`, filled in and in no list yet, becomes a child of `parent`:
+// cancelled when that is, with the nearer of the two deadlines.
+pub fn linkUnder(scope: *Scope, parent: *Scope) -> void {
+    words.lockWord(lockOf(parent))
+    const next = parent.*.firstChild
+    scope.*.parent = @intFromPtr(parent)
+    scope.*.nextSibling = next
+    if next != 0 { at(next).*.previousSibling = @intFromPtr(scope) }
+    parent.*.firstChild = @intFromPtr(scope)
+    if isCancelled(parent) { scope.*.cancelled = 1 }
+    if parent.*.deadline != 0 && (scope.*.deadline == 0 || parent.*.deadline < scope.*.deadline) { scope.*.deadline = parent.*.deadline }
+    words.unlockWord(lockOf(parent))
+}
+
+// Out of its parent's list, under the parent's word: from here no walk
+// that begins above comes to it.
+pub fn unlink(scope: *Scope) -> void {
+    const parent = at(scope.*.parent)
+    words.lockWord(lockOf(parent))
+    const next = scope.*.nextSibling
+    const previous = scope.*.previousSibling
+    if next != 0 { at(next).*.previousSibling = previous }
+    if previous != 0 { at(previous).*.nextSibling = next } else { parent.*.firstChild = next }
+    words.unlockWord(lockOf(parent))
 }
 
 // The scope ends (every job of it has ended): its thread is back in the
@@ -95,15 +117,7 @@ pub fn open(scope: *Scope, local: usize, failFast: bool, deadline: usize) -> voi
 // parallel loop answers nothing: the code after it is told at its next
 // check point, and until then its waits are ones the cancel ends.)
 pub fn close(scope: *Scope, answers: bool) -> void {
-    if scope.*.parent != 0 {
-        const parent = at(scope.*.parent)
-        words.lockWord(lockOf(parent))
-        const next = scope.*.nextSibling
-        const previous = scope.*.previousSibling
-        if next != 0 { at(next).*.previousSibling = previous }
-        if previous != 0 { at(previous).*.nextSibling = next } else { parent.*.firstChild = next }
-        words.unlockWord(lockOf(parent))
-    }
+    if scope.*.parent != 0 { unlink(scope) }
     if scope.*.local == 0 { return }
     const mine = locals.at(scope.*.local)
     mine.*.scope = scope.*.outer
@@ -159,7 +173,8 @@ const LONGEST_LOOK: usize = 10000000
 // waits are looked at again until none is left, first after a short spin,
 // then after 50 us, and each time after twice as long, 10 ms at most: a
 // waiter leaves its call at a signal that finds it there, and reads the
-// cancel word before it enters one.
+// cancel word before it enters one. (Where no alert can be sent, nothing
+// is looked at again: the calls end by themselves.)
 fn endWaits(scope: *Scope) -> void {
     var endings: [32]Ending = undefined
     var never: u32 = 0
@@ -178,8 +193,7 @@ fn endWaits(scope: *Scope) -> void {
                 if ending.*.ticket == 0 {
                     system.wake(unsafe { @ptrFromInt(*u32, ending.*.word) }, 1)
                 } else {
-                    system.alert(ending.*.id, ending.*.word, ending.*.ticket)
-                    sent += 1
+                    if system.alert(ending.*.id, ending.*.word, ending.*.ticket) { sent += 1 }
                 }
                 one += 1
             }
