@@ -450,6 +450,10 @@ checks one encoder primitive (`lock xadd`) at the byte level.
 | `@arena`, `@pause`, `@cycles` | Specified (`<Arenas>`) and implemented on x86_64 and aarch64 (`tests/threads/arena_switch_runtime.mlx`, `cycles_pause_runtime.mlx`, `builtins_aarch64_runtime.mlx` in `tools/aarch64_linux_emulator.py`) |
 | `@arenaSwitch`, the frame probe, `--report=frames` | Specified and implemented on x86_64 (`tests/threads/arena_switch_runtime.mlx`, `stack_hole_runtime.mlx`); on aarch64 `@arenaSwitch` is refused with `MLX-E9001` (`arena_switch_aarch64.mlx`) |
 
+A program ends when `main` returns, whatever threads it still has
+(`tests/threads/main_ends_program.mlx`): a thread whose work is to be
+finished is joined before.
+
 Shared mutable state across threads goes through the atomics (and the
 locks built on them); state each thread keeps for itself goes in a
 `threadlocal`.
