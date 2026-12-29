@@ -140,11 +140,18 @@ literal) and their class is LOCAL.
 - A block value is **two words**: `(function, context)`.
 - The context starts with a 24-byte header: `size: u32` (the whole
   context, header included), `kind: u8` (1 block, 2 scope, 3 task,
-  4 each, 5 thread), three reserved bytes, `drop: usize` (the address
+  4 each, 5 thread), `reads: u8` (1: a capture leads into the frames or
+  the arena of the thread that wrote the literal), two reserved bytes,
+  `drop: usize` (the address
   of `__drop`, or 0), `resultDrop: usize` (the address of
   `__result_drop`, or 0: task and thread kinds whose result needs one).
   The captures follow: by reference `*const T`
   (`*T` when a sequential literal writes a `var`), by copy or move `T`.
+- **A task's header has 32 bytes** (as built in step 21): after
+  `resultDrop`, at byte 24, `function: usize`, the block's own, so that
+  the context's address is all std hands on: what runs the task finds the
+  function in the copy. The captures of a task and of an each body lie at
+  32-byte bounds of the context, whose copy has to lie at one too.
 - The block function is `fn(context: *Context, params...) -> R`
   (`*const Context` for the each kind); an aggregate result uses the
   result-slot convention (`FLAG_RETURN_SLOT`, `ir/lir.mlx:153-164`).
@@ -217,10 +224,10 @@ like any function's.
 | `Scope.thread` | `body: @Thread(fn() -> !T)` | none | `self` | context copied |
 | `parallel_for`, `parallel_for_at`, `parallel_try` | `body: @TaskEach(...)` | the call | `items` | `T` sendable (E7006); context in place |
 | `parallel_range` | `body: @TaskEach(fn(usize) -> void)` | the call | — | context in place |
-| `parallel_reduce` | `map: @TaskEach(fn(*const T) -> A)` | the call | `items` | `T` sendable, `A` plain (E7006); *proposed by G2's review, F5, not decided:* `combine` is a thread entry (R5: W7002 from step 21, E7008 from step 23; E7012; D3), and std may call it on any worker, in the tree order of the splits |
-| `parallel_chunks` *(proposed by G2's review, F6; 3.6 #17 of SMART-THREADS; not decided)* | `body: @TaskEach(fn(usize, []T) -> void)` | the call | `items` | `T` plain, MLX-E7006 checked per instance ("the items of `parallel_chunks` cross threads; field ... is LOCAL"); `size` 0 traps at entry; `items` is cut into the pieces `items[at .. at + min(size, items.len - at)]` for `at` = 0, `size`, 2·`size`, ... below `items.len`, computed without overflow (`at` advances while `items.len - at > size`; never `at + size` first); the last piece holds the rest; zero items give no run; each run gets its first index `at` and its own piece; context in place |
-| `parallel_map` *(the same)* | `body: @TaskEach(fn(usize, []const S, []T) -> void)` | the call | `source`, `target` | `S` and `T` plain, MLX-E7006 per instance; `size` 0 traps at entry; `target` is cut as `parallel_chunks` cuts `items`; every run gets the whole `source`, read-only, and its first index `at`; std traps at entry when the byte ranges `source.ptr .. source.ptr + source.len·@sizeOf(S)` and `target.ptr .. target.ptr + target.len·@sizeOf(T)` overlap (bytes, not indexes: `S` and `T` may differ in size; an empty range overlaps nothing; computed without overflow); context in place |
-| `pipeline` | `build: @Scope(fn(*const Pipeline(T)) -> !void)` | (the literal is the extent P) | — | `T` sendable; *proposed by G2's review, G7, not decided:* **called exactly once**; joins every stage before returning (so row 3 of the capture table holds for `build`: it may move a captured owner once) |
+| `parallel_reduce` | `map: @TaskEach(fn(*const T) -> A)` | the call | `items` | `T` sendable, `A` plain (E7006); `combine` is a thread entry (G2's F5; R5: W7002 from step 21, E7008 from step 23; E7012; D3), and std may call it on any worker, in the tree order of the splits |
+| `parallel_chunks` (G2's F6; 3.6 #17 of SMART-THREADS) | `body: @TaskEach(fn(usize, []T) -> void)` | the call | `items` | `T` plain, MLX-E7006 checked per instance ("the items of `parallel_chunks` cross threads; field ... is LOCAL"); `size` 0 traps at entry; `items` is cut into the pieces `items[at .. at + min(size, items.len - at)]` for `at` = 0, `size`, 2·`size`, ... below `items.len`, computed without overflow (`at` advances while `items.len - at > size`; never `at + size` first); the last piece holds the rest; zero items give no run; each run gets its first index `at` and its own piece; context in place |
+| `parallel_map` (the same) | `body: @TaskEach(fn(usize, []const S, []T) -> void)` | the call | `source`, `target` | `S` and `T` plain, MLX-E7006 per instance; `size` 0 traps at entry; `target` is cut as `parallel_chunks` cuts `items`; every run gets the whole `source`, read-only, and its first index `at`; std traps at entry when the byte ranges `source.ptr .. source.ptr + source.len·@sizeOf(S)` and `target.ptr .. target.ptr + target.len·@sizeOf(T)` overlap (bytes, not indexes: `S` and `T` may differ in size; an empty range overlaps nothing; computed without overflow); context in place |
+| `pipeline` | `build: @Scope(fn(*const Pipeline(T)) -> !void)` | (the literal is the extent P) | — | `T` sendable; **called exactly once** (G2's G7; the row is step 32's to add to the table); joins every stage before returning (so row 3 of the capture table holds for `build`: it may move a captured owner once) |
 | `Pipeline.stage` | `body: @TaskEach(fn(*T) -> void)` | P, when the receiver is P's parameter; none otherwise | `self` | context **copied** |
 | `Pipeline.run` | `source: @Block(fn() -> ?T)` | (sequential) | `self` | joins every stage before returning |
 | `std/src/sync.mlx`: `Once.call`, `Lazy.get` | `init: @Block(...)` | (sequential) | — | the block runs **under a leaf guard** (IF 6) |
@@ -284,6 +291,13 @@ method that takes `self: Self` consumes its receiver and is called as
 
 ### 5.1 `std.task` (`std/src/task.mlx`, `std/src/task/*.mlx`; step L6 with a serial implementation, S3 the pool, S4 the smart parts)
 
+**Built in step 21**, with a serial implementation, but for
+`Scope.thread` (step 22), `Channel` and `pipeline`. The types a call can
+tell need not be written (SMART-LANG 5): `s.spawn { ... }`,
+`task.parallel_for(xs) |*x| { ... }`. `spawnWith` takes a task's
+priority, kind, domain and affinity from its options; a deadline and a
+grain are the scope's, and one given there is not looked at.
+
 ```mlx
 pub const Error = error { Cancelled }
 pub const ChannelError = error { Closed, Cancelled }
@@ -323,7 +337,7 @@ pub blocking(join) fn parallel_range(start: usize, end: usize, body: @TaskEach(f
 pub blocking(join) fn parallel_reduce(comptime T: type, comptime A: type, items: []const T, identity: A,
                                       map: @TaskEach(fn(*const T) -> A), combine: fn(A, A) -> A) -> A
 pub blocking(join) fn pipeline(comptime T: type, options: Options, build: @Scope(fn(*const Pipeline(T)) -> !void)) -> !void   // S4
-// SMART-THREADS 3.4 and 3.6 #17, step 21; the signatures as G2's review proposes them (F6), not decided:
+// SMART-THREADS 3.4 and 3.6 #17, step 21:
 pub blocking(join) fn parallel_chunks(comptime T: type, items: []T, size: usize, body: @TaskEach(fn(usize, []T) -> void)) -> void
 pub blocking(join) fn parallel_map(comptime S: type, comptime T: type, source: []const S, target: []T, size: usize,
                                    body: @TaskEach(fn(usize, []const S, []T) -> void)) -> void
@@ -359,8 +373,7 @@ Semantics both sides rely on:
   `scopeAll`. What a thread returns after the scope's end cancelled it
   (usually `Cancelled`) is dropped: stopping its long-lived threads does
   not turn a scope's value into an error.
-- **`parallel_chunks` and `parallel_map`** *(proposed by G2's review, F6;
-  not decided)*: `size` 0 traps at entry; `items` (`target`) is cut into
+- **`parallel_chunks` and `parallel_map`** (G2's F6): `size` 0 traps at entry; `items` (`target`) is cut into
   the pieces `items[at .. at + min(size, items.len - at)]` for `at` = 0,
   `size`, 2·`size`, ... below `items.len`, computed without overflow; the
   last piece holds the rest and zero items give no run; `parallel_map`
@@ -370,9 +383,9 @@ Semantics both sides rely on:
   names the primitive and the reason; a trap inside a run (a checked
   index of `source` at the edge, probe `108`) is the body's and its
   report names the run's `at` (decision 5.4 (a)). Fixtures (in
-  `docs/internals/threads/probes/g2/fixtures/`, for step 21):
-  `e7006_map_nonplain`, `parallel_chunks_size_zero_trap`,
-  `parallel_map_overlap_bytes_trap`, `parallel_chunks_edges_runtime`.
+  `tests/threads/`): `e7006_map_nonplain`,
+  `parallel_chunks_size_zero_trap`, `parallel_map_overlap_trap`,
+  `parallel_chunks_buffer_runtime`, `parallel_map_blur_runtime`.
 - `parallel_*` join before they return; they take priority, kind, domain
   and grain from the innermost open scope of the calling thread; a
   cancelled enclosing scope stops the handing out of chunks (the caller
@@ -575,7 +588,7 @@ not reused**. Messages name the bindings and give the path or chain.
 | `MLX-E7012` | ForeignCallInThread | "task `path:line:task` reaches the extern `name` along ...; call it inside `unsafe`" | check | L7 |
 | `MLX-E7013` | SealedType | "`Scope` is sealed: only its home (`std/src/task.mlx`, `std/src/task/`) writes its literals and fields" · "a sealed type has no `undefined` value outside its home" · "`Mutex.unlockRaw` is not `pub`: a sealed type's own methods are called only in its home" (T3 types are E7004, IF 4) | sema | L3 |
 | `MLX-E7014` | — | retired | — | — |
-| `MLX-E7015` | ArenaReleasedUnderTasks | "`turns.turn` releases this thread's arena while tasks of this scope read `table` by reference" · "task `path:line:task` reaches `std.turns.begin`, which works on the main thread's arena; use std.thread.Turns" | sema (the scope form); check (the thread-entry form) | L6 |
+| `MLX-E7015` | ArenaReleasedUnderTasks | "`turns.turn` releases this thread's arena while tasks of this scope read `table` by reference" · "task `path:line:task` reaches `std.turns.begin`, which works on the main thread's arena; use std.thread.Turns" | check (both forms, as built: what a scope's body reaches is known only there) | L6 |
 | `MLX-E7016` | BlockingUnderGuard | "`parallel_for` waits for tasks (join) while guard `g` is live" · "block `body` is called while guard `g` is live" | check | L8 |
 | `MLX-E7017` | LockOrder | "locking level 2 while guard `g` of level 3 is live (through `a -> b`)" | check | L8 |
 | `MLX-E7018` | SiblingWaitInTask | "task `path:line:task` reaches `Channel.receive`, a wait for another task or thread, along `a -> b`; pass the value through a result, `task.pipeline`, or a Safe Thread" · "`f` calls a raw wait and declares no blocking kind" · "`f` is declared `blocking(bounded)` and reaches a sibling wait" | check | L8 |
@@ -603,8 +616,9 @@ the task or thread and the site:
 One run-time check is the **compiler's**: a by-value read of a member of
 a tagged union that holds an address compares the union's tag and traps
 on a mismatch (SMART-LANG 4.7). It is emitted only in a program in the
-safe-thread regime (IF 9.9); the trap is a `ud2` like a bounds trap, so
-std.crash's report needs nothing new.
+safe-thread regime (IF 9.9); as built the trap is a `ud1` with the
+reason 2, so that std.crash's report says "a member of a tagged union was
+read while its tag is another member's".
 
 **Debug runs** (`MLX_THREAD_CHECK=1`; the runtime's; they mitigate
 SMART-LANG's O2 and catch mistakes in the trusted base): a per-task
@@ -1312,7 +1326,7 @@ in IF 12.
 14. **IF 1, IF 12**: the step names; IF 12 closes the eleven points for
     the runtime side and lists eleven for the language side.
 
-### Proposed by G2's review (its follow-up; not decided, no gate passed)
+### Proposed by G2's review (its follow-up; built with steps 17 and 21)
 
 1. **IF 4, T1**: the rows of `parallel_chunks` and `parallel_map` with
    F6's six points (sizes 0, the last piece, overlap in bytes, MLX-E7006

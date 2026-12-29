@@ -6,7 +6,8 @@ new primitives, with the twelve fixes K1 to K12 as its starting list;
 and the owner's decisions 5.4 to 5.7 and 5.11." This is that review,
 prepared so that the build line does not wait for it. The preparation
 passed no gate and decided nothing. What was built of it since, the pass
-on the code and the decisions are in the next section.
+on the code and the decisions are in the next section; what steps 20 and
+21 built, and what the probes say of the compiler with tasks, in the last.
 
 `sema/borrows.mlx` did not exist when this was prepared (it exists now as a head start without its walk, see the check below): step 17 builds it now (the
 worktree `threads-l4` has its fixtures, the spec text of "Borrows" in
@@ -1108,9 +1109,9 @@ One line a finding (step; file; the sentence, in the document named;
 the fixtures in `probes/g2/fixtures/`). Steps 14, 15 and 32 are named
 where a finding belongs there. **Built**: F1, F3 (but for its block
 fixtures), F4, F8, F9, G1, G2, G4, G5 and G6, some with other fixture
-names than here ("The pass on the code" has the names in `tests/threads/`).
-**To build**: F2, F5, F6 and G3 in step 21, G7 in step 32, and what the
-lines of F3, F8, G4 and G5 say of steps 20 and 21.
+names than here ("The pass on the code" has the names in `tests/threads/`);
+F2, F5, F6 and G3 in step 21, with what the lines of F3, F8, G4 and G5 say
+of steps 20 and 21. **To build**: G7 in step 32.
 
 - **F1** — step 17; `sema/borrows.mlx` (the result rule), spec
   `ownership.xml` "Lives" third rule and "Escapes"; LANG 4.3 (b) "a
@@ -1196,3 +1197,48 @@ lines of F3, F8, G4 and G5 say of steps 20 and 21.
   the spec) and step 32 (`std/src/task.mlx` `pipeline`); IF 4
   "`pipeline` calls `build` exactly once"; `e6009_stage_moves_owner`,
   `pipeline_build_moves_once_runtime`.
+
+## The probes against the compiler of step 21
+
+What the lines above ask of step 21 is built (2026-12-29), its fixtures
+in `tests/run_tasks.sh` and `tests/threads/`. Where the plan's names were
+given up:
+
+| Finding | Fixtures as built |
+|---|---|
+| F2 | `e6008_capture_inner_block` (with probe `121`'s loop, and a `defer` of the scope), `capture_view_inner_block_runtime` |
+| F5 | `w7002_reduce_combine` (with probe `126`'s shape; an E7008 from step 23), `reduce_combine_pure_runtime` |
+| F6 | `e7006_map_nonplain`, `parallel_chunks_size_zero_trap`, `parallel_map_overlap_trap`; the edges are in `parallel_chunks_buffer_runtime` |
+| F8 | `e6009_mixed_struct_in_each` |
+| G3 | `e6009_byvalue_owner_param_captured`, `param_alias_capture_runtime` (a struct, a receiver, a tuple and an array; captured by reference, each run would read what another wrote, and the fixture ends with 1) |
+| G5 | `owner_array_moved_into_task_runtime` |
+| G7 | step 32's: neither the table nor the spec names `pipeline` before std has it |
+
+All 128 probes were compiled against that compiler, and what compiled was
+run. Each that speaks of what exists gets its verdict: the refusal with
+its code, or a program that is right. Not to be asked yet: `82` and `88`
+(step 25's E7016), `99` and `100` (`pipeline`), `32` and `120`
+(`Scope.thread`). `37` and `38` reach their variable only when the
+function is called, and the fixtures of W7002 do that. `43`, `44`, `71`,
+`81`, `91`, `124` and `125` are written in a syntax Mlx does not have;
+what they ask is asked by fixtures of steps 15, 17 and 21.
+
+One is accepted where the plan would refuse: `112`, a scope that gives
+back a view of an owner declared around it. A scope's body runs on the
+caller's thread and its value stays there, so the rule for a result that
+crosses (E7006) is not a scope's; that the view does not outlive its owner
+is the borrow rules', and they follow it out of the scope.
+
+**What the probes found in the step's own code**, and what was fixed:
+
+- a function that was given a `*const Scope` and spawned on it was
+  refused (E6007): a task's record keeps the scope's address, and nothing
+  said that it is gone with the scope (`task_scope_helper_runtime`);
+- a sealed owner as a task's result did not compile, for want of an
+  `undefined` value, nor did one as a scope's
+  (`task_result_owner_runtime`);
+- a scope whose body is one spawn gave back a handle
+  (`task_sugar_runtime`);
+- what `join` gave counted as a borrow of the handle, so an `@immutable`
+  address of a constant could not leave the scope
+  (`task_plain_values_runtime`).

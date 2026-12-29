@@ -1584,8 +1584,11 @@ Details:
   returns, whoever wins. Without the row a `Condition`, a `Channel` or a
   `Latch` could only be used at module level. **The owner's to confirm,
   with `SharedAllocator`'s row.**
-- *T1's trusted parameters are not exempt yet*: the table arrives with
-  step 21.
+- *T1's trusted parameters* (step 21): no row of its own for each. What
+  std.task's functions store is gone when the scope, the loop or the wait
+  has ended, so they stand beside `link` in `handsBack`, and a function
+  that is given a scope and spawns on it keeps nothing
+  (`task_scope_helper_runtime`).
 - *Inlining.* `ir/inline.mlx` notes whether a candidate's return
   expression calls anything (`Candidate.holdsCall`; a builtin that only
   gives its operand another type, as `@ptrCast`, is no call). An
@@ -1827,7 +1830,8 @@ module global unless:
   which cannot be declared `@shared` for two compiler generations).
 
 **Thread entries** are the literal bodies of the task kinds and, with
-K11, their `__drop` and `__result_drop`. *(Proposed by G2's review, F5; not decided.)* "A function value
+K11, their `__drop` and `__result_drop`, and, since step 21 (G2's F5),
+what is given to a T1 primitive as a function: "A function value
 given to a parameter of function type of a T1 primitive (today
 `combine` of `parallel_reduce`) is a thread entry, as a literal body
 is: R5 (W7002 from step 21, E7008 from step 23), E7012 and D3 start
@@ -1837,9 +1841,20 @@ approximation R5's write sets use for indirect calls). std may call
 `combine` on any worker, in the tree order of the splits." *(The last
 clause but one is the check of the follow-up's: a `combine` chosen at
 run time, probe `126`, names no function to start from.)* (probes `38`,
-`126`; fixtures `e7008_reduce_combine`, `reduce_combine_pure_runtime`.) The other choice, that std combines on
-the calling thread only after the last run, needs no rule and costs a
-serial merge; the owner picks one.
+`126`; fixtures `w7002_reduce_combine`, which becomes an E7008 with step
+23, and `reduce_combine_pure_runtime`.)
+
+*As built in step 21* (`ir/thread_reach.mlx`, `driver/thread_report.mlx`):
+"written" is said by a store, an atomic write, or the address taken of
+the variable, in any function that is in the program but the one that
+sets the initial values. An address that is only read through counts as
+well, so the warning may name a variable nobody writes; the note says
+where the address was taken. A call through a pointer goes to every
+address-taken function of its type. A task is not followed into
+functions that end the program (`thread_table.endsProgram`: std.crash's
+report touches what it likes) nor into std.turns, which E7015 speaks of.
+A variable of std's modules is no warning of the program's:
+`mlx4 --report=threads` lists it.
 
 **Outside the closure modules `unsafe` exempts nothing here (C2.8).**
 Round 2 let any `unsafe` block lift R5, which handed the exemption to
@@ -2110,8 +2125,7 @@ extent (§5.4).
   before it.
 - A name captured by an enclosing task literal keeps the row of its
   original binding when a nested literal captures it again.
-- **By-value parameters (K1).** *(Proposed by G2's review, G3; not
-  decided; worded again by the check of its follow-up.)* "A by-value
+- **By-value parameters (K1; G2's G3, built in step 21).** "A by-value
   parameter that row 7 takes (a `const`, copyable, of class plain,
   immutable or shared), whatever its type (a struct, an array, a tuple,
   an optional, a union, the receiver `self: Self`), is captured by copy,
@@ -2122,12 +2136,12 @@ extent (§5.4).
   wording, "a by-value parameter ... is captured by copy", read as
   written over the table, copied a by-value `owned.Box` (row 6) and a
   `Guard` (row 2) into a task, probe `127`.)* Probes `22`, `23`, `102`,
-  `127`; fixtures `w7001_byvalue_tuple_param_copied`,
-  `e6009_byvalue_owner_param_captured`, `param_alias_capture_runtime`.
+  `127`; fixtures `e6009_byvalue_owner_param_captured`,
+  `param_alias_capture_runtime`.
 - **Generic code.** The rows are decided for each generic instance, as
   §5.3 decides block kinds (`T = []const u8` is row 2, `T = u64` row 7,
-  probe `104`); until sema analyzes generic functions per instance, a
-  generic function holds no block literal in the regime (G4, §4.2).
+  probe `104`): sema types, walks and lowers a literal for each instance
+  (step 20), and so its captures.
 - **What row 2 costs (V12).** A task reads nothing LOCAL of its parent,
   not even read-only inside the extent that joins it: a `[]const u8`, a
   string in a plain `const` (type it `@immutable([]const u8)` and it is
@@ -2150,8 +2164,7 @@ enforces for the extent. *(G2's preparation, F2:
 as written R4 (d) holds the anchors only while the borrow binding is in
 scope lexically, and r5 covers captures by reference only; a view
 declared in an inner block of the scope body leaves its anchor free
-before the extent ends.)* *(Proposed by G2's review, F2; not decided;
-worded again by the check of its follow-up.)* "A capture of a borrow by
+before the extent ends.)* As built in step 21: "A capture of a borrow by
 value (row 5) is a borrow of every anchor it carries until the extent X
 ends, as a by-reference capture is (r5): R4 (d) and (d′) hold those
 anchors still everywhere in S (or P) that can run after the literal

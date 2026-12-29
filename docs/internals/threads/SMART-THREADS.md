@@ -861,7 +861,7 @@ Sizes: **small** (a few hundred lines, few files), **medium**, **large**
 | 19 (built, 2026-12-22, not yet run on brixOS; the wrapping of its callers waits for G1) | S2 | typed `std.sync`, `Region`, the shared heap, `@shared` declarations | S1b, K3, L4 | large | yes (decision 5.12) |
 | **C** | | **Structured concurrency** | | | |
 | 20 (built, 2026-12-29) | L5 | sequential blocks, the block syntax; errors returned and matched in `!T` | L4 | medium | yes, with K10 |
-| 21 | L6a | task, each and scope blocks; the capture table; the regime gate; `std.task` serial | L5 | large | **blocked until G2**: K1, K5, K11 and the two new primitives are unreviewed |
+| 21 (built, 2026-12-29; not yet run on brixOS) | L6a | task, each and scope blocks; the capture table; the regime gate; `std.task` serial | L5 | large | yes, after G2: with K1, K5, K11 and the two new primitives |
 | 22 | L6b + S2b | Safe Threads: the thread block kind, R5 as an error for their entries | L6a, S1b, S2 (K3) | large | after G2, with H4 |
 | 23 | L7 | R5 strict for tasks; `mlx-codemap threads` | L6b | medium + migration | yes |
 | 24 | N1 | Nebula's filters over tiles, on serial tasks | L7 | a migration of unknown size (step 14 counts it), then medium | when Nebula's closure counts no W6002 |
@@ -6009,8 +6009,7 @@ steps find:
   parameter of the last four is MLX-E4016 outside `std/src/task.mlx`
   (`thread_table.takesTasks`: every function of that module, which is not
   there yet; T1's rows narrow it). What their literals capture, and how,
-  is step 21's: as built a literal of any kind captures as a sequential
-  one does.
+  is step 21's.
 - **The context** is IF 2.3's: the header of 24 bytes, `drop` and
   `resultDrop` 0. A sequential capture is not one address a binding but
   one a word: a slice's pointer and length may lie apart in the frame. A
@@ -6079,12 +6078,12 @@ the owner's decisions 5.4 to 5.7 and 5.11, which are taken as
 recommended. Its review is `G2-REVIEW.md` (probes `probes/g2/`; findings
 in 4.8). The pass on `sema/borrows.mlx` as code is done and what it found
 is built ("The pass on the code" there, `tests/threads/borrow_probes.txt`).
-**What is left of the gate**: the probes that need a block literal, once
-step 20 is merged (`e6008_block_same_call`, waiting in
-`tests/run_borrows.sh`, and the two block fixtures of F3); F2, F5, F6 and
-G3 are step 21's to build.
+**The gate is closed**: steps 20 and 21 built what it left (the block
+fixtures of F3; F2, F5, F6 and G3), and its 128 probes were run against
+the compiler of step 21 (G2-REVIEW.md, "The probes against the compiler
+of step 21"). G7 is step 32's, with `pipeline`.
 
-**21. L6a: tasks and scopes, serial.** *Compiler*: the kinds `@Scope`,
+**21. L6a: tasks and scopes, serial** (built, 2026-12-29). *Compiler*: the kinds `@Scope`,
 `@Task`, `@TaskEach` and table T1, extents, the capture table of 2.3,
 sendable results and items (E7006), `__drop` and `__result_drop` as
 thread entries, the sealed `Scope`, the sugar, E7015, W7002 for task
@@ -6119,6 +6118,73 @@ byte-identical. *Files*: `sema/blocks.mlx`, `sema/thread_table.mlx`,
 `ir/lowering/blocks.mlx`, `ir/thread_check.mlx`, `ir/function_dce.mlx`
 and `driver/pipeline.mlx` (where the check runs and how its errors
 are reported), `std/src/task.mlx` and `task/` (new). Large.
+
+*As built*, where it differs or was left open:
+
+- **Where it is.** The kinds, T1 and T2 are in `sema/thread_table.mlx`,
+  which names std.task's functions and what each may do with its block;
+  what a literal captures and what stands still for how long in
+  `sema/captures.mlx` and `sema/borrow_walk.mlx`; the contexts, `__drop`
+  and `__result_drop` in `ir/lowering/blocks.mlx`. The whole-program part
+  is in two files instead of `ir/thread_check.mlx`, which keeps the call
+  check: `ir/thread_reach.mlx` reads what each function calls, stores and
+  touches (it knows nothing of tasks), `driver/thread_report.mlx` finds
+  the entries, follows them and speaks. Steps 22 and 23 build on the
+  first and add their entries and codes to the second.
+- **A task's context** has a header of 32 bytes: the block's function
+  stands in it at byte 24, so that std hands a task on as one address;
+  byte 5 says whether the captures lead into the spawning thread's arena
+  (`reads`, which E7015's run-time half and the pool ask). The captures
+  of every kind but the sequential lie at 32-byte bounds.
+- **`__result_drop`** is made only where the result has a `deinit`; a
+  scope, a loop and a wait keep nothing of what they are given (T1), so a
+  function that is given a `*const Scope` may spawn on it.
+- **The tag check** is lowered in every program and taken out again,
+  with its load and its compare, after the unreachable functions of a
+  program without tasks: the bytes of such a program are the same
+  (`tagged_union_plain`, compared by `run_tasks.sh`), and a program with
+  tasks has it in std's functions too. Its trap is `ud1` with the reason
+  2, so that a crash report can say what it was, not the `ud2` of IF 7.
+- **W7002** takes a variable to be written when a function other than the
+  one that sets the initial values stores to it, writes it atomically or
+  takes its address, and to be free when it is constant data, `@shared`
+  or an address that stands still. It is said for variables of the
+  program's own modules. What std's functions reach is not the program's
+  to change: `mlx4 --report=threads` lists it (about 170 places in a
+  program whose tasks allocate), and that list is the migration of steps
+  22 and 23.
+- **E7015** has both forms in the thread check: a scope's literal that
+  reaches `std.turns.turn` and holds a by-reference task is found there
+  as a task's body is.
+- **The regime gate** is asked of W6002 and W7005. W7006 is an error of
+  its own since step 15 made the raw boundary the default, so no site of
+  it is left to gate.
+- **The serial std.task** is `std/src/task/run.mlx`: the names and the
+  promises of the pool's raw interface (step 26), and std/src/task.mlx,
+  with the types and the blocks, stands on that module alone. A pool
+  takes its place at that one import.
+- **`Error.Cancelled`** of a task that was told of its cancel is the
+  answer to it, no failure; every other error is the scope's. A task's
+  own error keeps its name through `join` and through the scope's end.
+- **The sugar** also holds for a scope whose body is one spawn: it gives
+  nothing, where the expression rule of step 20 would give a handle.
+
+*Tests*: `tests/run_tasks.sh`, 52 fixtures and what its header says
+beside them, all in `tests/threads/`: the plan's names with `_runtime`
+where they run, `task_captures_runtime`,
+`task_plain_values_runtime`, `task_owns_moved_capture_runtime`,
+`task_result_owner_runtime`, `task_scope_helper_runtime`,
+`task_arena_runtime`, `task_sugar_runtime`, and those of F2, F5, F6, G3
+and G5. `tools/ensure_compiler.sh` asks a compiler for tasks
+(`runs_tasks`).
+
+*Not there*: `Scope.thread` (step 22), `pipeline` (step 32) and
+`Channel`; a pool, so nothing of this step ran two bodies at once: what
+the checks promise is proven by what they refuse, not by a race that did
+not happen. A struct, an array or a tuple of owners without a `deinit` of
+its own ends none of its fields' owners, in a task as elsewhere
+(ownership.xml): a task that gives up such a value it captured leaks them
+as any function does.
 
 **22. L6b with S2b: Safe Threads.** *Compiler*: the kind `@Thread`,
 its captures (by move or copy), R5 as **E7008 for thread entries**,
@@ -6827,9 +6893,9 @@ change).
 to K12 table and the brief for decisions 5.4 to 5.7 and 5.11. F1 to F11
 are the preparation's; G1 to G7 and the corrections to F1 to F6 are its
 check's (a second pass, probes `89` to `120`). **Built** in steps 14, 16
-and 17, with fixtures: F1, F3 (its block form waits for step 20), F4, F8
-(the class is transferable), F9, G1, G2, G4 (both ways), G5 and G6.
-**To build**: F2, F5, F6 and G3 in step 21, G7 in step 32. **Stated and
+and 17, with fixtures: F1, F3 (its block form in step 20), F4, F8
+(the class is transferable), F9, G1, G2, G4 (both ways), G5 and G6; in
+step 21: F2, F5, F6 and G3. **To build**: G7 in step 32. **Stated and
 left**: F7, F10, F11. The table has each finding as it was found.
 
 | | Finding (one line) | Proposed fix | Step |
