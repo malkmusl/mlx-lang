@@ -1503,7 +1503,12 @@ follows_borrows() {
         "e6008_mutate_while_borrowed.mlx:30:14: error: MLX-E6008: \`list\` is changed while \`v\`" \
         "e6007_assign_borrow.mlx:22:10: error: MLX-E6007: a borrow of \`list\` cannot be assigned" \
         "e6007_borrow_escapes_call.mlx:36:11: error: MLX-E6007: a borrow of \`list\` cannot be kept by \`stash\`" \
-        "e6008_module_value.mlx:16:11: error: MLX-E6008: \`cell\` is moved"; do
+        "e6008_module_value.mlx:16:11: error: MLX-E6008: \`cell\` is moved" \
+        "e6007_return_byvalue_param.mlx:19:16: error: MLX-E6007: a borrow of \`box\` cannot be returned" \
+        "e6008_operand_changed.mlx:44:19: error: MLX-E6008: \`list\` is changed by one operand" \
+        "e6008_for_operand_changed.mlx:13:20: error: MLX-E6008: \`list\` is changed while a \`for\` goes over a view into it" \
+        "e6008_plain_context.mlx:33:10: error: MLX-E6008: \`context\` is changed while \`view\`" \
+        "e6002_container_of_owners.mlx:16:18: error: MLX-E6002: non-copyable value requires @move"; do
         fixture=${place%%:*}
         output=$("$1" --quiet "tests/threads/$fixture" -o "$probe/refused" 2>&1) && works=0
         [[ "$output" == *"tests/threads/$place"* ]] || works=0
@@ -1844,7 +1849,7 @@ probes=(
     "lowers_threadlocals|threadlocal: each thread's area at its arena's end ([r15 + offset]), the main thread's mapped and started from the image in _start, __mlx_tls_image and __mlx_tls_size, @tlsImage(), refused where no area is (MLX-E9001), for an initial value the image cannot hold (MLX-E5001), after threadlocal other than var (MLX-E2001) and for an untyped number (MLX-E9001)"
     "tells_thread_locals|builtin.thread_locals (whether a threadlocal has a lowering where the program is built)"
     "types_memory_classes|the memory classes: @immutable, @shared, @owned, @local and @sealed as types, @threadClass, std.shared, @shared places through their addresses, a module-level var through init (MLX-E7011, MLX-E7010)"
-    "follows_borrows|the borrows: a view into a class-qualified value kept where it is declared (MLX-E6007), the value standing still while one is in use (MLX-E6008), in generic instances too, and std.owned"
+    "follows_borrows|the borrows: a view into a class-qualified value kept where it is declared (MLX-E6007), the value standing still while one is in use (MLX-E6008), under a \`for\` that goes over it, between the operands of one expression, through a plain value that holds its address, in generic instances too; containers of owners moved and not copied; and std.owned"
     "reads_blocks|blocks: \`@Block(fn(A...) -> R)\`, \`|x| { ... }\` as an argument and after a call, the type parameters a call leaves out (MLX-E4016, MLX-E6009), errors of any set in \`!T\`, and std.owned.List.each"
     "casts_bytes_to_words|@bitCast between bytes in memory and a float, a bool, an enum, an address, an optional or a wide integer (the value, not the bytes' address)"
     "lowers_enum_tags_at_their_type|@intFromEnum lowered as a number of the enum's tag type (an enum(i8)'s -2 below 0)"

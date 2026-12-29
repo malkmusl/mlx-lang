@@ -66,6 +66,8 @@ const MAX_LOOPS: usize = 32
 // a binding was read at.
 const BY_SYMBOL: usize = 9223372036854775808
 const BY_TOKEN: usize = 4611686018427387904
+// (The binding that holds what a `for` goes over: by the statement.)
+const BY_STATEMENT: usize = 2305843009213693952
 
 const Place = struct {
     // What `&place` borrows, and what an address read from it does.
@@ -85,6 +87,14 @@ const Place = struct {
     memory: bool
     // The place itself is declared `@owned`.
     owned: bool
+    // The place lies in memory that an address loaded from somewhere, or
+    // given by a call, points at: not (a part of) a binding, nor of what
+    // an address a binding holds points at.
+    through: bool
+    // The value read from the place is what a binding holds, or the
+    // address of a binding or of a part of one: it stays what it is while
+    // the operands beside it are read (borrows.operand).
+    steady: bool
 }
 
 // The function being walked.
@@ -109,6 +119,8 @@ var loop_deferred: [MAX_LOOPS]usize = undefined
 var loop_value: [MAX_LOOPS]borrows.Value = undefined
 // (A LOADED anchor a `break` value borrows, that ended with the block.)
 var loop_loaded: [MAX_LOOPS]bool = undefined
+// Whether the value the last walkValue gave is a steady one (Place).
+var value_steady = false
 
 fn get(node_index: usize) -> ast.Node { return ast_store.Store.get(nodes, node_index) }
 
@@ -201,12 +213,19 @@ fn nameOfSymbol(symbol: usize) -> []const u8 {
 // A value that is no place: its address is its own (a slice's, a
 // pointer's), and what is read of it is it.
 fn made(value: borrows.Value) -> Place {
-    return Place.{ .address = value, .loaded = value, .root = NONE, .base = NONE, .token = NONE, .memory = false, .owned = false }
+    return Place.{ .address = value, .loaded = value, .root = NONE, .base = NONE, .token = NONE, .memory = false, .owned = false, .through = true, .steady = false }
+}
+
+// The same for an address that stays what it is when `steady`.
+fn madeSteady(value: borrows.Value, steady: bool) -> Place {
+    var place = made(value)
+    place.steady = steady
+    return place
 }
 
 // What the address `value` points at; `from`: the place it was read from.
 fn behind(value: borrows.Value, from: *Place) -> Place {
-    return Place.{ .address = value, .loaded = value, .root = NONE, .base = from.*.base, .token = from.*.token, .memory = true, .owned = false }
+    return Place.{ .address = value, .loaded = value, .root = NONE, .base = from.*.base, .token = from.*.token, .memory = true, .owned = false, .through = !from.*.steady, .steady = false }
 }
 
 // The anchor for an address read back through `place`: the binding the
@@ -239,6 +258,16 @@ fn read(place: *Place, type_id: usize) -> borrows.Value {
     return borrows.none()
 }
 
+// The address of `place`, of type `type_id`: what it lies in; for a plain
+// value read from memory (a parameter, a field) from which an owner is
+// reached through a mutable address, a borrow of what it was read from.
+// (A class-qualified value that lies in no borrow is a module's: static.)
+fn addressOf(place: *Place, type_id: usize) -> borrows.Value {
+    if borrows.isBorrow(place.*.address) || !place.*.memory { return place.*.address }
+    if !has(type_id, borrow_types.TYPED) || has(type_id, borrow_types.QUALIFIED) { return place.*.address }
+    return borrows.of(loadedAnchor(place))
+}
+
 fn walkIdentifier(node_index: usize) -> Place {
     var place = made(borrows.none())
     place.token = get(node_index).mainToken
@@ -246,6 +275,8 @@ fn walkIdentifier(node_index: usize) -> Place {
     if !found.0 { return place }
     place.base = found.1
     place.memory = true
+    place.through = false
+    place.steady = true
     if !isLocal(found.1) { return place }
     place.root = found.1
     if !isParameter(found.1) { place.memory = false }
@@ -279,11 +310,12 @@ fn walkField(node_index: usize) -> Place {
     // from it is named after it.
     if base_type == 0 || isType(base_type) || kindOf(base_type) == Kind.module {
         place.memory = true
+        place.through = false
         return place
     }
     place = walk(node.lhs)
     const kind = kindOf(base_type)
-    if kind == Kind.slice { return made(read(&place, base_type)) }
+    if kind == Kind.slice { return madeSteady(read(&place, base_type), place.steady) }
     // (`p.field` for `p.*.field` in a generic function's body.)
     if types_module.isMemberPointer(types, base_type) && declarations.fieldTypeNamed(source, tokens, types, types_module.get(types, base_type).*.lhs, node.mainToken) != 0 {
         const address = read(&place, base_type)
@@ -291,21 +323,27 @@ fn walkField(node_index: usize) -> Place {
     }
     place.owned = ownedPlace(node_index)
     place.memory = true
+    place.steady = false
     return place
 }
 
 fn walkIndex(node_index: usize) -> Place {
     const node = get(node_index)
     const base_type = table.typeOf(node.lhs)
+    const in_place = base_type != 0 && (kindOf(base_type) == Kind.array || kindOf(base_type) == Kind.vector)
+    borrows.operandsBegin()
     var place = walk(node.lhs)
-    if base_type != 0 && (kindOf(base_type) == Kind.array || kindOf(base_type) == Kind.vector) {
-        const index = walkValue(node.rhs)
+    const address = if in_place { place.address } else { read(&place, base_type) }
+    borrows.operand(address, if in_place { !place.through } else { place.steady })
+    const index = walkValue(node.rhs)
+    borrows.operand(index, value_steady)
+    borrows.operandsEnd(node_index)
+    if in_place {
         place.memory = true
         place.owned = ownedPlace(node_index)
+        place.steady = false
         return place
     }
-    const address = read(&place, base_type)
-    const index = walkValue(node.rhs)
     return behind(address, &place)
 }
 
@@ -319,8 +357,8 @@ fn walkUnary(node_index: usize) -> Place {
         return behind(address, &from)
     }
     if operator == lexer.Kind.ampersand {
-        const place = walk(node.lhs)
-        return made(place.address)
+        var place = walk(node.lhs)
+        return madeSteady(addressOf(&place, table.typeOf(node.lhs)), !place.through)
     }
     return made(walkValue(node.lhs))
 }
@@ -343,11 +381,18 @@ fn walk(node_index: usize) -> Place {
     if node.tag == ast.Tag.binary_expression { return made(walkBinary(node_index)) }
     if node.tag == ast.Tag.slice_expression {
         const base_type = table.typeOf(node.lhs)
+        const in_place = base_type != 0 && kindOf(base_type) == Kind.array
+        borrows.operandsBegin()
         var place = walk(node.lhs)
-        const value = if base_type != 0 && kindOf(base_type) == Kind.array { place.address } else { read(&place, base_type) }
+        const value = if in_place { addressOf(&place, base_type) } else { read(&place, base_type) }
+        const steady = if in_place { !place.through } else { place.steady }
+        borrows.operand(value, steady)
         const lower = walkValue(node.rhs)
+        borrows.operand(lower, value_steady)
         const upper = walkValue(node.extra)
-        return made(value)
+        borrows.operand(upper, value_steady)
+        borrows.operandsEnd(node_index)
+        return madeSteady(value, steady)
     }
     if node.tag == ast.Tag.range_expression {
         const lower = walkValue(node.lhs)
@@ -364,9 +409,12 @@ fn walk(node_index: usize) -> Place {
 
 // The expression's value: what it borrows, by its type.
 fn walkValue(node_index: usize) -> borrows.Value {
+    value_steady = false
     if node_index == NONE { return borrows.none() }
     var place = walk(node_index)
-    return read(&place, table.typeOf(node_index))
+    const value = read(&place, table.typeOf(node_index))
+    value_steady = place.steady
+    return value
 }
 
 // ---------------------------------------------------------------------------
@@ -436,7 +484,7 @@ fn isDrop(callee: ast.Node, receiver: usize) -> bool {
     const found = table.symbolOf(receiver)
     if !found.0 || !isLocal(found.1) { return false }
     const type_id = table.typeOf(receiver)
-    return type_id != 0 && types_module.get(types, type_id).*.copyability != types_module.Copyability.copyable
+    return has(type_id, borrow_types.NONCOPY)
 }
 
 // The parameters of the function or the block literal `owner` that can be
@@ -451,7 +499,7 @@ fn declareParameters(owner: usize) -> void {
             const type_id = symbols_module.symbolAt(symbols, found.1).*.typeId
             if has(type_id, known) {
                 var flags: u8 = if has(type_id, borrow_types.OWNER) { borrows.PARAMETER | borrows.OWNER } else { borrows.PARAMETER }
-                if types_module.get(types, type_id).*.copyability != types_module.Copyability.copyable { flags = flags | borrows.DROPS }
+                if has(type_id, borrow_types.NONCOPY) { flags = flags | borrows.DROPS }
                 const anchor = borrows.anchor(keyOf(found.1), nameOfSymbol(found.1), flags)
             }
         }
@@ -527,6 +575,7 @@ fn walkCall(node_index: usize) -> borrows.Value {
     // or was made by a call that got one (borrows.Value.reading).
     var reading = true
     borrows.listBegin(borrows.CALL)
+    borrows.operandsBegin()
     if node.lhs != NONE {
         const callee = get(node.lhs)
         if callee.tag == ast.Tag.field_expression && callee.lhs != NONE && flags & (table.RECEIVER_POINTER | table.RECEIVER_VALUE) != 0 {
@@ -540,12 +589,13 @@ fn walkCall(node_index: usize) -> borrows.Value {
             } else {
                 var place = walk(receiver)
                 const by_address = flags & table.RECEIVER_POINTER != 0
-                const value = if by_address { place.address } else { read(&place, receiver_type) }
+                const value = if by_address { addressOf(&place, receiver_type) } else { read(&place, receiver_type) }
                 const parameter = parameterType(function_type, 0)
                 const mutable = borrow_types.changesOrigin(types, if parameter != 0 { parameter } else { receiver_type })
-                const contents = if by_address { !has(receiver_type, borrow_types.QUALIFIED) } else { !borrow_types.isAddressOfQualified(types, receiver_type) }
+                const contents = if !by_address { borrow_types.asksContents(types, receiver_type) } else if parameter != 0 { borrow_types.asksContents(types, parameter) } else { !has(receiver_type, borrow_types.QUALIFIED) }
                 argumentUse(value, receiver, mutable, contents, node_index)
                 if borrows.isBorrow(value) && !value.reading && !borrow_types.isConstAddressOfOwner(types, parameter) { reading = false }
+                borrows.operand(value, if by_address { !place.through } else { place.steady })
                 given = borrows.join(given, value)
                 if !by_address && borrows.isBorrow(value) { classes = classes | borrow_types.of(types, receiver_type) }
             }
@@ -560,6 +610,7 @@ fn walkCall(node_index: usize) -> borrows.Value {
         position = block_table.parameterOf(omissions, count, implicit)
         const literal = get(argument).tag == ast.Tag.block_literal
         const value = if literal { walkBlockLiteral(argument) } else { walkValue(argument) }
+        const steady = if literal { true } else { value_steady }
         const type_id = table.typeOf(argument)
         if literal || (type_id != 0 && types_module.isBlock(types, type_id)) {
             if borrows.isBorrow(value) {
@@ -571,16 +622,18 @@ fn walkCall(node_index: usize) -> borrows.Value {
         } else if borrows.isBorrow(value) {
             const parameter = parameterType(function_type, position)
             var mutable = borrow_types.changesOrigin(types, if parameter != 0 { parameter } else { type_id })
-            if mutable && parameter == 0 && writtenConst(callee_symbol.0, callee_symbol.1, position) { mutable = false }
-            argumentUse(value, argument, mutable, !borrow_types.isAddressOfQualified(types, type_id), argument)
+            if mutable && parameter == 0 && writtenConst(callee_symbol.0, callee_symbol.1, position) { mutable = borrow_types.changesBehind(types, type_id) }
+            argumentUse(value, argument, mutable, borrow_types.asksContents(types, type_id), argument)
             if !value.reading && !borrow_types.isConstAddressOfOwner(types, parameter) { reading = false }
             given = borrows.join(given, value)
             classes = classes | borrow_types.of(types, type_id)
         }
+        borrows.operand(value, steady)
         argument = get(argument).next
         count += 1
     }
     borrows.listEnd(node_index)
+    borrows.operandsEnd(node_index)
     // The result.
     const result = table.typeOf(node_index)
     const answers = borrow_types.of(types, result)
@@ -641,16 +694,27 @@ fn argumentAt(node: ast.Node, index: usize) -> usize {
 fn walkAtomic(node_index: usize, kind: builtins.Kind) -> Place {
     const node = get(node_index)
     const pointer = argumentAt(node, 1)
+    borrows.operandsBegin()
     var from = walk(pointer)
     const pointer_type = table.typeOf(pointer)
     const address = read(&from, pointer_type)
+    borrows.operand(address, from.steady)
     var place = behind(address, &from)
-    if kind == builtins.Kind.atomicLoad { return place }
+    if kind == builtins.Kind.atomicLoad {
+        borrows.operandsEnd(node_index)
+        return place
+    }
     var value_index: usize = 2
     if kind != builtins.Kind.atomicStore { value_index = 3 }
-    if value_index == 3 && kind != builtins.Kind.atomicRmw { const expected = walkValue(argumentAt(node, 2)) }
+    if value_index == 3 && kind != builtins.Kind.atomicRmw {
+        const expected = walkValue(argumentAt(node, 2))
+        borrows.operand(expected, value_steady)
+    }
     const stored = argumentAt(node, value_index)
-    borrows.assigned(walkValue(stored), stored, "")
+    const given = walkValue(stored)
+    borrows.operand(given, value_steady)
+    borrows.assigned(given, stored, "")
+    borrows.operandsEnd(node_index)
     if borrow_types.isMutableAddress(types, pointer_type) { useMutably(address, node_index) }
     // (`xchg` on an `@owned` word moves the old owner out: it is nobody's
     // borrow.)
@@ -668,17 +732,21 @@ fn walkAssembly(node_index: usize) -> borrows.Value {
     var argument = if node.lhs == NONE { NONE } else { get(node.lhs).next }
     var count: usize = 1
     borrows.listBegin(borrows.CALL)
+    borrows.operandsBegin()
     while argument != NONE && count < node.rhs {
         const value = walkValue(argument)
+        const steady = value_steady
         if borrows.isBorrow(value) {
             const type_id = table.typeOf(argument)
             argumentUse(value, argument, borrow_types.changesOrigin(types, type_id), !borrow_types.isAddressOfQualified(types, type_id), argument)
             given = borrows.join(given, value)
         }
+        borrows.operand(value, steady)
         argument = get(argument).next
         count += 1
     }
     borrows.listEnd(node_index)
+    borrows.operandsEnd(node_index)
     return if has(table.typeOf(node_index), borrow_types.ADDRESS) { given } else { borrows.none() }
 }
 
@@ -699,11 +767,15 @@ fn walkBuiltin(node_index: usize) -> Place {
     var value = borrows.none()
     var argument = node.lhs
     var count: usize = 0
+    borrows.operandsBegin()
     while argument != NONE && count < node.rhs {
-        value = borrows.join(value, walkValue(argument))
+        const given = walkValue(argument)
+        borrows.operand(given, value_steady)
+        value = borrows.join(value, given)
         argument = get(argument).next
         count += 1
     }
+    borrows.operandsEnd(node_index)
     // A cast inside `unsafe` makes a static value: the code answers for it.
     const cast = kind == builtins.Kind.ptrCast || kind == builtins.Kind.alignCast || kind == builtins.Kind.bitCast || kind == builtins.Kind.ptrFromInt
     if cast && unsafe_boundary.tokenInside(source, tokens, node.mainToken) { return made(borrows.none()) }
@@ -720,10 +792,12 @@ fn walkLiteral(node_index: usize) -> borrows.Value {
     const members = if aggregate { node.extra } else { node.rhs }
     var count: usize = 0
     borrows.listBegin(borrows.LITERAL)
+    borrows.operandsBegin()
     while member != NONE && count < members {
         const written = get(member)
         const initializer = if aggregate { written.rhs } else { member }
         const given = walkValue(initializer)
+        borrows.operand(given, value_steady)
         if borrows.isBorrow(given) {
             const member_type = if aggregate { declarations.fieldTypeNamed(source, tokens, types, type_id, written.mainToken) } else { table.typeOf(initializer) }
             borrows.listBorrow(given, borrow_types.changesOrigin(types, member_type))
@@ -733,6 +807,7 @@ fn walkLiteral(node_index: usize) -> borrows.Value {
         count += 1
     }
     borrows.listEnd(node_index)
+    borrows.operandsEnd(node_index)
     return value
 }
 
@@ -753,10 +828,10 @@ fn variableName(target: usize) -> []const u8 {
 
 fn walkAssignment(node_index: usize, operator: lexer.Kind) -> void {
     const node = get(node_index)
-    const value = walkValue(node.rhs)
-    if operator == lexer.Kind.equal && declarations.isDiscard(source, tokens, nodes, node.lhs) { return }
     const target = get(node.lhs)
     if target.tag == ast.Tag.identifier {
+        const value = walkValue(node.rhs)
+        if operator == lexer.Kind.equal && declarations.isDiscard(source, tokens, nodes, node.lhs) { return }
         const found = table.symbolOf(node.lhs)
         if operator == lexer.Kind.equal {
             if found.0 && isLocal(found.1) { borrows.moved(borrows.find(keyOf(found.1)), node_index, borrows.ASSIGNED) }
@@ -764,7 +839,14 @@ fn walkAssignment(node_index: usize, operator: lexer.Kind) -> void {
         }
         return
     }
+    // (The address of the target is taken before the right side runs: one
+    // reached through a borrow is held for it.)
+    borrows.operandsBegin()
+    const value = walkValue(node.rhs)
+    borrows.operand(value, value_steady)
     const place = walk(node.lhs)
+    borrows.operand(place.address, !place.through)
+    borrows.operandsEnd(node_index)
     useMutably(place.address, node_index)
     if operator == lexer.Kind.equal { borrows.assigned(value, node_index, variableName(node.lhs)) }
 }
@@ -776,9 +858,17 @@ fn walkBinary(node_index: usize) -> borrows.Value {
         walkAssignment(node_index, operator)
         return borrows.none()
     }
-    // (Pointer arithmetic gives a pointer into what the pointer borrows.)
+    // (Pointer arithmetic gives a pointer into what the pointer borrows.
+    // Numbers, as most operands are, hold nothing for each other.)
+    const held = has(table.typeOf(node.lhs), borrow_types.ADDRESS) || has(table.typeOf(node.rhs), borrow_types.ADDRESS)
+    if held { borrows.operandsBegin() }
     const left = walkValue(node.lhs)
+    if held { borrows.operand(left, value_steady) }
     const right = walkValue(node.rhs)
+    if held {
+        borrows.operand(right, value_steady)
+        borrows.operandsEnd(node_index)
+    }
     return borrows.join(left, right)
 }
 
@@ -830,7 +920,7 @@ fn walkMatch(node_index: usize) -> borrows.Value {
 fn bindLocal(symbol: usize, value: borrows.Value, node_index: usize) -> void {
     const type_id = symbols_module.symbolAt(symbols, symbol).*.typeId
     var flags: u8 = if has(type_id, borrow_types.OWNER) { borrows.OWNER } else { 0 }
-    if type_id != 0 && types_module.get(types, type_id).*.copyability != types_module.Copyability.copyable {
+    if has(type_id, borrow_types.NONCOPY) {
         flags = flags | borrows.DROPS
         if has(type_id, borrow_types.CHANGES) { flags = flags | borrows.CHANGES }
     }
@@ -891,16 +981,28 @@ fn walkLoop(node_index: usize) -> borrows.Value {
         // address of an element, one by value a value read from it.
         const iterable_type = table.typeOf(node.lhs)
         var place = walk(node.lhs)
-        if iterable_type != 0 && kindOf(iterable_type) != Kind.array {
+        const in_place = iterable_type != 0 && kindOf(iterable_type) == Kind.array
+        if !in_place {
             const address = read(&place, iterable_type)
             place = behind(address, &place)
         }
         place.memory = true
         place.owned = false
+        const by_address = node.extra != NONE && get(node.extra).extra & 1 != 0
+        // The view the loop goes over is held until it ends, whatever its
+        // captures are: by a binding without a name, which they are made
+        // from. (An array that is a part of a binding stays where it is;
+        // by value nothing is held of it.)
+        if !in_place || by_address || place.through {
+            const holder = borrows.bind(node_index | BY_STATEMENT, "", place.address, 0, node_index)
+            if holder != borrows.NONE {
+                place.address = borrows.of(holder)
+                if borrows.isBorrow(place.loaded) { place.loaded = place.address }
+            }
+        }
         if node.extra != NONE {
             const found = table.symbolOf(node.extra)
             if found.0 {
-                const by_address = get(node.extra).extra & 1 != 0
                 bindLocal(found.1, if by_address { place.address } else { read(&place, symbols_module.symbolAt(symbols, found.1).*.typeId) }, node.extra)
             }
         }

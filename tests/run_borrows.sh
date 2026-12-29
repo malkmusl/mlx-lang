@@ -61,8 +61,43 @@
 # struct's mutexes, changed beside each other), borrow_guard_runtime.mlx
 # (a borrow that is not copied, passed and returned with `@move`) and
 # optional_payload_address_runtime.mlx (a view of an owner in an
-# optional: `next.?.get()`) compile without a word and exit 13 at -O0 and
-# -O2.
+# optional: `next.?.get()`), borrow_return_through_byvalue_param_runtime.mlx
+# (a result reached through an address in a parameter given by value),
+# statement_head_view_runtime.mlx and index_view_const_runtime.mlx (the
+# view a statement's head or an index holds, beside what may stand beside
+# it), union_from_borrow_scoped_runtime.mlx,
+# move_container_of_owners_runtime.mlx (an array, an optional or an error
+# union of owners, moved) and borrow_plain_context_runtime.mlx (an owner
+# changed through a plain struct that holds its address) compile without a
+# word and exit 13 at -O0 and -O2.
+#
+# Fixtures that say themselves what they expect: at the end of a line of
+# tests/threads/NAME.mlx,
+#
+#     // expect MLX-E6008: words
+#
+# is the one error of the codes MLX-E6001, E6002, E6007 and E6008 the
+# compiler says at that line, whose message contains `words`; at every
+# other line it says none:
+#
+#   - e6007_return_byvalue_param.mlx: a view given back of what a parameter
+#     given by value holds, in every shape that holds it;
+#   - e6008_for_operand_changed.mlx: a list changed in the body of the
+#     `for` that goes over its view;
+#   - e6008_operand_changed.mlx: an owner changed or moved by one operand
+#     of an expression in which another borrows it (an index, a slice, an
+#     assignment, an operator, arguments, literals, an atomic);
+#   - e6008_owner_array_element_viewed.mlx, e6008_union_from_borrow.mlx,
+#     e6007_part_of_borrow.mlx: views through elements, payloads and parts;
+#   - e6002_container_of_owners.mlx: an array, an optional, an error union
+#     or a tuple of owners copied;
+#   - e6008_plain_context.mlx, e6008_plain_context_generic.mlx: an owner
+#     changed through a plain struct that holds its address, however many
+#     `const` steps lie between, in plain bodies and in instances.
+#
+# And tests/threads/borrow_probes.txt: small programs that try to get past
+# the rules, one shape each, every one refused with the codes written for
+# it, or run with its owners' drops counted.
 #
 # The call rule by itself, on a program made by hand, instruction by
 # instruction (tests/threads/borrow_arguments_lir.mlx, exits 13): what a
@@ -285,6 +320,102 @@ runs() {
     done
 }
 
+# marked NEEDS NAME: tests/threads/NAME.mlx is refused as its own
+# `// expect MLX-CODE: words` lines say, and the compiler says the same at
+# -O0 and at -O3. NEEDS as for `refused`.
+marked() {
+    local needs=$1 name=$2 file=$t/$2.mlx output status=0 lacking good=1 number rest code words found count=0 level
+    lacking=$(missing "$needs")
+    if [[ -n "$lacking" ]]; then
+        waits "$name: $lacking"
+        return
+    fi
+    output=$("$compiler" --quiet "$file" -o /dev/null 2>&1) || status=$?
+    if [[ $status -eq 0 ]]; then
+        fail "$name compiled"
+        return
+    fi
+    while IFS=: read -r number rest; do
+        rest=${rest#*// expect MLX-}
+        code=${rest%%:*}
+        words=${rest#*: }
+        count=$((count + 1))
+        if ! grep -E "^$file:$number:[0-9]+: error: MLX-$code: " <<< "$output" | to_end grep -qF -- "$words"; then
+            fail "$name: no '$file:$number: error: MLX-$code: $words' in: $output"
+            good=0
+        fi
+    done < <(grep -n '// expect MLX-' "$file")
+    found=$(grep -cE ': error: MLX-E(600[1278]): ' <<< "$output" || true)
+    if [[ $count -eq 0 || $found -ne $count ]]; then
+        fail "$name: $found errors of MLX-E6001, E6002, E6007 and E6008, not $count: $output"
+        good=0
+    fi
+    for level in -O0 -O3; do
+        if [[ "$("$compiler" --quiet "$level" "$file" -o /dev/null 2>&1 || true)" != "$output" ]]; then
+            fail "$name: the compiler says something else at $level"
+            good=0
+        fi
+    done
+    if [[ $good -eq 1 ]]; then pass "$name: refused at each of its $count places, and nowhere else"; fi
+}
+
+# probes NEEDS FILE: every program of tests/threads/FILE has the verdict
+# its head line has, at -O0 and at -O2.
+probes() {
+    local needs=$1 file=$t/$2 lacking level name wanted got output status good=0 bad=0 program
+    lacking=$(missing "$needs")
+    if [[ -n "$lacking" ]]; then
+        waits "$2: $lacking"
+        return
+    fi
+    mkdir -p "$work/probes"
+    awk -v dir="$work/probes" '
+        /^=== / {
+            if (out != "") close(out)
+            split(substr($0, 5), head, " [|] ")
+            out = dir "/" head[1] ".mlx"
+            if (head[1] in known) { print "twice " head[1]; exit 1 }
+            known[head[1]] = 1
+            print head[1] "\t" head[2] > (dir "/list")
+            next
+        }
+        out == "" { next }
+        $0 == "%owned" { print "const shared = @import(\"std.shared\")\nconst owned = @import(\"std.owned\")" > out; next }
+        $0 == "%main" { print "pub fn main() -> u8 { return 0 }" > out; next }
+        $0 == "%run" { print "pub fn main() -> u8 {\n    @discardError(run())\n    return @intCast(u8, r)\n}" > out; next }
+        $0 == "%counted" {
+            print "var drops: u64 = 0\nvar made: u64 = 0\nvar w: @shared(u64) = 0" > out
+            print "const Owner = @sealed(@noncopy(struct) {\n    word: @shared(*const u64)" > out
+            print "    pub fn init(word: @shared(*const u64)) -> Self {\n        made += 1\n        return Self.{ .word = word }\n    }" > out
+            print "    fn deinit(self: *Self) -> void { drops += 1 }\n})" > out
+            next
+        }
+        { print > out }
+    ' "$file"
+    program="$work/probe"
+    while IFS=$'\t' read -r name wanted; do
+        for level in -O0 -O2; do
+            status=0
+            output=$("$compiler" --quiet "$level" "$work/probes/$name.mlx" -o "$program" 2>&1) || status=$?
+            if [[ $status -eq 0 && -z "$output" ]]; then
+                "$program" > /dev/null 2>&1 || status=$?
+                got="runs $status"
+            else
+                got=$(grep -oE 'MLX-[EW][0-9]+' <<< "$output" | cut -c5- | sort -u | paste -sd,)
+                if [[ "$got" != E4001 ]]; then got=$(tr ',' '\n' <<< "$got" | sed '/^E4001$/d' | paste -sd,); fi
+                got="refuse $got"
+            fi
+            if [[ "$got" == "$wanted" ]]; then
+                good=$((good + 1))
+            else
+                fail "$2: $name $level: $got, not $wanted: $output"
+                bad=$((bad + 1))
+            fi
+        done
+    done < "$work/probes/list"
+    if [[ $bad -eq 0 && $good -ne 0 ]]; then pass "$2: $((good / 2)) programs, each refused or run as written, at -O0 and -O2"; fi
+}
+
 # ---------------------------------------------------------------------------
 # The call rule on a program made by hand, and the rules of a body told by
 # hand.
@@ -471,6 +602,27 @@ runs classes borrow_members_runtime
 runs classes borrow_guard_runtime
 runs classes optional_payload_address_runtime
 runs classes,coercions borrow_binding_runtime
+
+# ---------------------------------------------------------------------------
+# What a parameter given by value holds, the operands of one expression, a
+# `for`'s view, parts of a borrow, containers of owners, and an owner
+# reached through a plain value.
+marked classes,walk e6007_return_byvalue_param
+marked classes,walk e6008_for_operand_changed
+marked classes,walk e6008_operand_changed
+marked classes,walk e6008_owner_array_element_viewed
+marked classes,walk e6008_union_from_borrow
+marked classes,walk e6007_part_of_borrow
+marked classes,walk e6002_container_of_owners
+marked classes,walk e6008_plain_context
+marked classes,walk e6008_plain_context_generic
+runs classes borrow_return_through_byvalue_param_runtime
+runs classes statement_head_view_runtime
+runs classes index_view_const_runtime
+runs classes union_from_borrow_scoped_runtime
+runs classes move_container_of_owners_runtime
+runs classes borrow_plain_context_runtime
+probes classes,walk borrow_probes.txt
 
 if [[ $failures -ne 0 ]]; then
     echo "run_borrows.sh: $failures failure(s), $waiting waiting for another step"

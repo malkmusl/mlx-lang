@@ -39,11 +39,13 @@ const SAID: usize = 1024
 var said: [SAID]usize = undefined
 var said_count: usize = 0
 
-// The depth checks that wait for a layout: the pointee names a struct or
-// a union that is still being laid out where the address type is formed
-// (`Link { next: ?@owned(*Link) }`). settle() judges them when every
-// declaration is typed. None is left out: a program may have any number
-// of such types, so the table grows (tests/run_classes.sh, `linked`).
+// The checks that wait for a layout: the pointee of a qualified address
+// (the depth check) or the element of a container names a struct or a
+// union that is still being laid out where the type is formed
+// (`Link { next: ?@owned(*Link) }`, `Tree { kids: []Tree, root:
+// @owned(*u64) }`). settle() judges them when every declaration is typed.
+// None is left out: a program may have any number of such types, so the
+// table grows (tests/run_classes.sh, `linked`).
 const Waiting = struct {
     sourcePointer: [*]const u8
     sourceLength: usize
@@ -53,6 +55,12 @@ const Waiting = struct {
     end: usize
     judged: usize
     what: usize
+    // For WHAT_CONTAINER: the field's type, the aggregate it is in and
+    // the name that is declared with it.
+    fieldType: usize
+    aggregate: usize
+    namePointer: [*]const u8
+    nameLength: usize
 }
 var waiting: [*]Waiting = undefined
 var waiting_capacity: usize = 0
@@ -63,6 +71,8 @@ const WHAT_OWNER: usize = 0
 const WHAT_IMMUTABLE: usize = 1
 const WHAT_SHARED_ADDRESS: usize = 2
 const WHAT_SHARED_PLACE: usize = 3
+// Not a depth check: `judged` is the element type of a container's field.
+const WHAT_CONTAINER: usize = 4
 
 pub fn takeErrors() -> usize {
     const taken = errors
@@ -304,13 +314,20 @@ fn checkDepth(source: []const u8, path: []const u8, tokens: Buffer, types: *Type
         return
     }
     if !layoutPending(types, judged, 0) { return }
+    wait(source, path, tokens, types, token_index, judged, what, 0, 0, "")
+}
+
+// The type `judged` is asked about at the token again when its layout is
+// known (settle).
+fn wait(source: []const u8, path: []const u8, tokens: Buffer, types: *TypeStore, token_index: usize, judged: usize, what: usize, field_type: usize, aggregate: usize, name: []const u8) -> void {
+    const token = lexer.tokenAt(tokens, token_index)
     var index: usize = 0
     while index < waiting_count {
-        if waiting[index].start == token.start && waiting[index].judged == judged && @intFromPtr(waiting[index].pathPointer) == @intFromPtr(path.pointer) { return }
+        if waiting[index].start == token.start && waiting[index].judged == judged && waiting[index].what == what && waiting[index].aggregate == aggregate && @intFromPtr(waiting[index].pathPointer) == @intFromPtr(path.pointer) { return }
         index += 1
     }
     if !roomToWait(types) {
-        failAt(source, path, token.start, token.start + token.length, diagnostic.Code.shared_placement, "the compiler has no memory left to judge what this address reaches")
+        failAt(source, path, token.start, token.start + token.length, diagnostic.Code.shared_placement, "the compiler has no memory left to judge what this type holds")
         return
     }
     unsafe {
@@ -323,18 +340,24 @@ fn checkDepth(source: []const u8, path: []const u8, tokens: Buffer, types: *Type
             .end = token.start + token.length,
             .judged = judged,
             .what = what,
+            .fieldType = field_type,
+            .aggregate = aggregate,
+            .namePointer = @ptrCast([*]const u8, name),
+            .nameLength = name.length,
         }
     }
     waiting_count += 1
 }
 
-// The depth checks that waited for a layout, judged now that every
-// declaration is typed.
+// The checks that waited for a layout, judged now that every declaration
+// (of the program, or of the instance the lowering made) is typed.
 pub fn settle(types: *TypeStore, symbols: *SymbolStore) -> void {
     var index: usize = 0
     while index < waiting_count {
         const entry = waiting[index]
-        if types_module.classOf(types, entry.judged) == types_module.CLASS_LOCAL {
+        if entry.what == WHAT_CONTAINER {
+            if isMadeUp(types, entry.judged) { sayContainer(entry.sourcePointer[0..entry.sourceLength], entry.pathPointer[0..entry.pathLength], entry.start, entry.end, types, symbols, entry.fieldType, entry.aggregate, entry.namePointer[0..entry.nameLength]) }
+        } else if types_module.classOf(types, entry.judged) == types_module.CLASS_LOCAL {
             sayDepth(entry.sourcePointer[0..entry.sourceLength], entry.pathPointer[0..entry.pathLength], entry.start, entry.end, types, symbols, entry.judged, entry.what)
         }
         index += 1
@@ -463,9 +486,11 @@ fn qualityOf(types: *TypeStore, id: usize) -> []const u8 {
 //   - a union overlays its members, so a class-qualified, sealed or
 //     non-copyable member would be a class cast, a forged sealed value
 //     and a second owner;
-//   - a class-qualified type is not the element of an unsealed
+//   - a type `undefined` may not stand for (a class-qualified type, or a
+//     pointer to one, at any depth) is not the element of an unsealed
 //     container: a `[*]T` or `[]T` field of such a T hands out elements
-//     nobody made (the critic's K9).
+//     nobody made (the critic's K9), and a pointer nobody made reaches a
+//     sealed value nobody made.
 pub fn field(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, aggregate_id: usize, name: [*]const u8, name_length: usize, member: ast.Node, field_type: usize) -> void {
     if field_type == 0 { return }
     const aggregate = types_module.get(types, aggregate_id)
@@ -485,16 +510,68 @@ pub fn field(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeS
         return
     }
     const value = types_module.get(types, field_type)
-    if aggregate.*.flags & types_module.FLAG_SEALED == 0 && (value.*.kind == Kind.many_pointer || value.*.kind == Kind.slice) && value.*.flags & types_module.ADDRESS_CLASS_FLAGS == 0 && types_module.isClassQualified(types, value.*.lhs) {
-        literal_fit.put(text, &length, "a class-qualified type is not the element of an unsealed container: field `")
-        addName(text, &length, lexerPointer(source, tokens, member.mainToken), lexer.tokenAt(tokens, member.mainToken).length)
-        literal_fit.put(text, &length, ": ")
-        type_names.write(types, symbols, field_type, text, &length, length + 100)
-        literal_fit.put(text, &length, "` of `")
-        type_names.writeDeclaring(types, symbols, aggregate_id, name, name_length, text, &length, length + 60)
-        literal_fit.put(text, &length, "`")
-        fail(source, path, tokens, member.mainToken, diagnostic.Code.shared_placement, bytes[0..length])
+    if aggregate.*.flags & types_module.FLAG_SEALED == 0 && (value.*.kind == Kind.many_pointer || value.*.kind == Kind.slice) && value.*.flags & types_module.ADDRESS_CLASS_FLAGS == 0 {
+        var declared: []const u8 = ""
+        unsafe { declared = @ptrCast([*]const u8, name)[0..name_length] }
+        if isMadeUp(types, value.*.lhs) {
+            const token = lexer.tokenAt(tokens, member.mainToken)
+            sayContainer(source, path, token.start, token.start + token.length, types, symbols, field_type, aggregate_id, declared)
+        } else if madeUpPending(types, value.*.lhs, 0) {
+            wait(source, path, tokens, types, member.mainToken, value.*.lhs, WHAT_CONTAINER, field_type, aggregate_id, declared)
+        }
     }
+}
+
+// Whether an element of type `id` that nobody made is one the classes do
+// not allow: `id` is class-qualified, or `undefined` may not stand for it
+// (undefinedFault, asked as a module outside every home).
+fn isMadeUp(types: *TypeStore, id: usize) -> bool {
+    var culprit: usize = 0
+    return id != 0 && (types_module.isClassQualified(types, id) || undefinedFault(types, id, "", &culprit, 0) != 0)
+}
+
+// Whether the answer of isMadeUp is not known yet: a struct or a union
+// that `id` holds, or an address in it points at, is still being laid out.
+fn madeUpPending(types: *TypeStore, id: usize, depth: usize) -> bool {
+    if id == 0 || depth > types_module.MAX_VALUE_DEPTH { return false }
+    const value = types_module.get(types, id)
+    const kind = value.*.kind
+    if kind == Kind.pointer || kind == Kind.many_pointer || kind == Kind.slice { return layoutPending(types, value.*.lhs, 0) }
+    if kind == Kind.array || kind == Kind.vector || kind == Kind.optional { return madeUpPending(types, value.*.lhs, depth + 1) }
+    if kind == Kind.error_union { return madeUpPending(types, value.*.rhs, depth + 1) }
+    var index: usize = 0
+    if kind == Kind.tuple {
+        while index < types_module.get(types, id).*.extraLength {
+            if madeUpPending(types, types_module.extraAt(types, types_module.get(types, id).*.extraStart + index), depth + 1) { return true }
+            index += 1
+        }
+        return false
+    }
+    if kind != Kind.struct_type && kind != Kind.union_type { return false }
+    if value.*.flags & types_module.FLAG_LAYOUT_COMPLETE == 0 { return true }
+    while index < types_module.get(types, id).*.extraLength {
+        if madeUpPending(types, types_module.fieldAt(types, types_module.get(types, id).*.extraStart + index).*.typeId, depth + 1) { return true }
+        index += 1
+    }
+    return false
+}
+
+// MLX-E7011 for the field written at the bytes `start` to `end`, of type
+// `field_type` in `aggregate_id`, declared as `declared`.
+fn sayContainer(source: []const u8, path: []const u8, start: usize, end: usize, types: *TypeStore, symbols: *SymbolStore, field_type: usize, aggregate_id: usize, declared: []const u8) -> void {
+    var bytes: [320]u8 = undefined
+    var text: [*]u8 = undefined
+    unsafe { text = @ptrCast([*]u8, &bytes) }
+    var length: usize = 0
+    literal_fit.put(text, &length, if types_module.isClassQualified(types, types_module.get(types, field_type).*.lhs) { "a class-qualified type" } else { "a pointer to a class-qualified type" })
+    literal_fit.put(text, &length, " is not the element of an unsealed container: field `")
+    unsafe { addName(text, &length, @ptrCast([*]const u8, source[start..end]), end - start) }
+    literal_fit.put(text, &length, ": ")
+    type_names.write(types, symbols, field_type, text, &length, length + 100)
+    literal_fit.put(text, &length, "` of `")
+    unsafe { type_names.writeDeclaring(types, symbols, aggregate_id, @ptrCast([*]const u8, declared), declared.length, text, &length, length + 60) }
+    literal_fit.put(text, &length, "`")
+    failAt(source, path, start, end, diagnostic.Code.shared_placement, bytes[0..length])
 }
 
 fn lexerPointer(source: []const u8, tokens: Buffer, token_index: usize) -> [*]const u8 {
@@ -624,9 +701,15 @@ pub fn sealedMethod(source: []const u8, path: []const u8, tokens: Buffer, types:
 // What `undefined` may not stand for in a value of `id` (not through an
 // address): 1 a sealed type outside its home, 2 a class-qualified
 // address, 3 a pointer to a sealed type, 4 a pointer to a class-qualified
-// type; 0 nothing. `culprit` is the type the message names.
+// type, 5 more values held one in another than are looked through (in a
+// program that uses the classes: what lies deeper may be any of these);
+// 0 nothing. `culprit` is the type the message names.
 fn undefinedFault(types: *TypeStore, id: usize, path: []const u8, culprit: *usize, depth: usize) -> usize {
-    if id == 0 || depth > types_module.MAX_VALUE_DEPTH { return 0 }
+    if id == 0 { return 0 }
+    if depth > types_module.MAX_VALUE_DEPTH {
+        culprit.* = id
+        return if types.*.classesMade { 5 } else { 0 }
+    }
     const value = types_module.get(types, id)
     const kind = value.*.kind
     if kind == Kind.pointer || kind == Kind.many_pointer || kind == Kind.slice {
@@ -690,7 +773,7 @@ pub fn cast(source: []const u8, path: []const u8, tokens: Buffer, types: *TypeSt
 }
 
 fn castsClass(types: *TypeStore, id: usize) -> bool {
-    return id != 0 && (types_module.isClassQualified(types, id) || borrow_types.has(types, id, borrow_types.TYPED))
+    return id != 0 && (types_module.isClassQualified(types, id) || borrow_types.of(types, id) & (borrow_types.TYPED | borrow_types.REACHES) == borrow_types.TYPED)
 }
 
 fn isUndefined(nodes: *NodeStore, node_index: usize) -> bool {
@@ -736,6 +819,8 @@ pub fn flows(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeS
             literal_fit.put(text, &length, "a `@shared`")
         }
         literal_fit.put(text, &length, " address has no `undefined` value outside `unsafe`")
+    } else if fault == 5 {
+        literal_fit.put(text, &length, "a type that holds more than 64 values one in another has no `undefined` value outside `unsafe`: the compiler does not look deeper for a class-qualified one")
     } else {
         literal_fit.put(text, &length, "a pointer to `")
         type_names.write(types, symbols, culprit, text, &length, 160)
@@ -747,7 +832,9 @@ pub fn flows(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeS
 // An element of the many-pointer `container` taken by an index or a
 // range at the token (K9): the index is unchecked, so a `[*]T` of a
 // sealed T is indexed in T's home or in `unsafe`, and one of any other
-// class-qualified T in `unsafe` only.
+// class-qualified T in `unsafe` only; so is one of a T that `undefined`
+// may not stand for because it holds a pointer to such a type (at home
+// where that type is).
 pub fn uncheckedIndex(source: []const u8, path: []const u8, tokens: Buffer, types: *TypeStore, symbols: *SymbolStore, token_index: usize, container: usize) -> void {
     if container == 0 { return }
     const value = types_module.get(types, container)
@@ -755,7 +842,13 @@ pub fn uncheckedIndex(source: []const u8, path: []const u8, tokens: Buffer, type
     const element = value.*.lhs
     const sealed = isSealed(types, element)
     if sealed && atHome(types, element, path) { return }
-    if !sealed && !types_module.isClassQualified(types, element) { return }
+    var culprit: usize = 0
+    var pointer = false
+    if !sealed && !types_module.isClassQualified(types, element) {
+        const fault = undefinedFault(types, element, path, &culprit, 0)
+        if fault == 0 || (fault == 3 && atHome(types, culprit, path)) { return }
+        pointer = fault != 5
+    }
     if unsafe_boundary.tokenInside(source, tokens, token_index) { return }
     var bytes: [256]u8 = undefined
     var text: [*]u8 = undefined
@@ -770,7 +863,7 @@ pub fn uncheckedIndex(source: []const u8, path: []const u8, tokens: Buffer, type
     } else {
         literal_fit.put(text, &length, "` is indexed only in `unsafe`: the index is unchecked and `")
         type_names.write(types, symbols, element, text, &length, 200)
-        literal_fit.put(text, &length, "` is class-qualified")
+        literal_fit.put(text, &length, if pointer { "` holds a pointer to a class-qualified type" } else { "` is class-qualified" })
     }
     fail(source, path, tokens, token_index, diagnostic.Code.sealed_type, bytes[0..length])
 }

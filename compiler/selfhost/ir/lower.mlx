@@ -33,6 +33,7 @@ const borrows = @import("../sema/borrows.mlx")
 const borrow_types = @import("../sema/borrow_types.mlx")
 const block_table = @import("../sema/block_table.mlx")
 const functions = @import("../sema/functions.mlx")
+const literal_fit = @import("../sema/literal_fit.mlx")
 const thread_table = @import("../sema/thread_table.mlx")
 const builtins = @import("../builtins.mlx")
 const atomics = @import("../sema/builtins/atomics.mlx")
@@ -499,6 +500,10 @@ pub const LirBuilder = struct {
     // to by classTypeMet.
     instanceErrors: usize
     readOwner: usize
+    // The first type with one owner met in the body being lowered, one
+    // only an instance gives its types (classTypeMet; 0: none): what
+    // sayUnread names.
+    ownerMet: usize
     // Semantic analysis reads the body of every instance (readEveryBody).
     readsEveryBody: bool
     // How many callees are being expanded in place of their calls, one in
@@ -653,6 +658,7 @@ pub fn init(
             .currentGenericInstance = lir.NONE,
             .instanceErrors = 0,
             .readOwner = lir.NONE,
+            .ownerMet = 0,
             .readsEveryBody = false,
             .expansionDepth = 0,
             .currentMethodOwner = lir.NONE,
@@ -2191,7 +2197,11 @@ fn lowerAggregateMembers(builder: *LirBuilder, aggregate_index: usize, owner_typ
     var visited: usize = 0
     while member != ast.NONE && visited < aggregate.rhs {
         const value = ast_store.Store.get(nodes, member)
-        if value.tag == ast.Tag.function_declaration && !isGenericDeclaration(nodes, member) { lowerFunction(builder, member) }
+        if value.tag == ast.Tag.function_declaration && !isGenericDeclaration(nodes, member) {
+            builder.*.ownerMet = 0
+            lowerFunction(builder, member)
+            sayUnread(builder, member)
+        }
         if value.tag == ast.Tag.constant_declaration && value.rhs != ast.NONE {
             var nested_index = value.rhs
             var nested = ast_store.Store.get(nodes, nested_index)
@@ -2716,6 +2726,7 @@ pub fn generateGenericInstances(builder: *LirBuilder) -> void {
             if instance.*.ownerTypeId != 0 { builder.*.currentMethodOwner = instance.*.ownerTypeId }
             const declaration = instance.*.declaration
             const stopped_before = builder.*.unsupportedLoweringCount
+            builder.*.ownerMet = 0
             meetSignature(builder, instance_index)
             lowerFunction(builder, declaration)
             // (After the lowering, and not where the lowering stopped: what
@@ -2723,6 +2734,7 @@ pub fn generateGenericInstances(builder: *LirBuilder) -> void {
             // and semantic analysis, reading the same body first, would say
             // less of it and keep the lowering from being reached.)
             if builder.*.readsEveryBody && builder.*.unsupportedLoweringCount == stopped_before && !genericInstanceAt(builder, instance_index).*.read { readInstanceBody(builder, instance_index) }
+            sayUnread(builder, declaration)
             builder.*.scopeOverride = saved_scope
             builder.*.currentMethodOwner = saved_owner
             const restored = types_store.Store.setInstanceSalt(builder.*.typeStore, saved_salt)
@@ -2741,10 +2753,13 @@ pub fn generateGenericInstances(builder: *LirBuilder) -> void {
 // the call arguments that are borrows marked, before the first call that
 // passes one is lowered (spec/00-language/ownership.xml, Borrows, Calls).
 // A program without such a type reads nothing here, and its types are
-// made in the order they ever were; only where the raw boundary is asked
-// for is every such body read (readEveryBody).
+// made in the order they ever were; where the raw boundary is held, in
+// every compile but one with --raw-boundary=count, every such body is read
+// (readEveryBody), after its lowering.
 fn classTypeMet(builder: *LirBuilder, type_id: usize) -> void {
-    if type_id == 0 || !builder.*.typeStore.*.classesMade || !isUncheckedBody(builder) || builder.*.expansionDepth != 0 { return }
+    if type_id == 0 || !isUncheckedBody(builder) || builder.*.expansionDepth != 0 { return }
+    if builder.*.ownerMet == 0 && types_store.Store.get(builder.*.typeStore, type_id).*.copyability != types_store.Copyability.copyable { builder.*.ownerMet = type_id }
+    if !builder.*.typeStore.*.classesMade { return }
     if builder.*.currentGenericInstance != lir.NONE {
         if genericInstanceAt(builder, builder.*.currentGenericInstance).*.read { return }
         if borrow_types.takesPart(builder.*.typeStore, type_id) { readInstanceBody(builder, builder.*.currentGenericInstance) }
@@ -2756,9 +2771,49 @@ fn classTypeMet(builder: *LirBuilder, type_id: usize) -> void {
     if declaring != types_store.NONE { builder.*.instanceErrors += functions.analyzeLateInstance(builder.*.typeStore, builder.*.symbolStore, declaring) }
 }
 
+// The body just lowered, one only an instance gives its types, is one
+// semantic analysis did not read (--raw-boundary=count, and no
+// class-qualified type in it), and a value with one owner takes part in it:
+// that its moves and copies are not checked is said, or a second drop of
+// the value would go unseen (spec/00-language/ownership.xml, MoveStates,
+// Generic). A warning, as the rules' own are for such a type.
+fn sayUnread(builder: *LirBuilder, declaration: usize) -> void {
+    const met = builder.*.ownerMet
+    builder.*.ownerMet = 0
+    if met == 0 || builder.*.readsEveryBody || builder.*.unsupportedLoweringCount != 0 || !isInstanceBody(builder) { return }
+    if builder.*.currentGenericInstance != lir.NONE {
+        if genericInstanceAt(builder, builder.*.currentGenericInstance).*.read { return }
+    } else if builder.*.readOwner == builder.*.currentMethodOwner { return }
+    const token = ast_store.Store.get(getNodes(builder), declaration).mainToken
+    const start = tokenStart(builder, token)
+    const length = tokenLength(builder, token)
+    // (Kept by the warning: a message is not copied there.)
+    const memory = builder.*.allocator.alloc(480, 1)
+    if memory == null { return }
+    const text = memory.?
+    var written: usize = 0
+    literal_fit.put(text, &written, "the body of `")
+    unsafe { literal_fit.put(text, &written, tokenPointer(builder, token)[0..if length > 80 { 80 } else { length }]) }
+    literal_fit.put(text, &written, "` is not checked for moves and copies in this compile: with this instance's types it handles a value of `")
+    type_names.write(builder.*.typeStore, builder.*.symbolStore, met, text, &written, 330)
+    literal_fit.put(text, &written, "`, which has one owner")
+    diagnostic.warningFunction(genericSymbol(builder, builder.*.currentModuleId, declaration), tokenPointer(builder, token), length)
+    unsafe {
+        const said = diagnostic.warn(diagnostic.Code.copy_noncopy, "generic", start, start + length, text[0..written], currentPath(builder), builder.*.sourcePointer[0..builder.*.sourceLength])
+        diagnostic.warningFunction(diagnostic.NO_FUNCTION, @ptrCast([*]const u8, ""), 0)
+    }
+}
+
+// The checks of the memory classes that waited for the layout of a type
+// the lowering was the first to make are judged once everything is
+// lowered (sema/classes.mlx, settle; semantic analysis settles its own).
+pub fn settleClasses(builder: *LirBuilder) -> void {
+    classes.settle(builder.*.typeStore, builder.*.symbolStore)
+    builder.*.instanceErrors += classes.takeErrors()
+}
+
 // The types of the instance's signature and of its comptime arguments.
 fn meetSignature(builder: *LirBuilder, index: usize) -> void {
-    if !builder.*.typeStore.*.classesMade { return }
     const instance = genericInstanceAt(builder, index)
     const function_type = types_store.Store.get(builder.*.typeStore, instance.*.functionTypeId)
     classTypeMet(builder, function_type.*.lhs)

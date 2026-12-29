@@ -461,11 +461,8 @@ callable only inside `unsafe` and has no level (3.6, decision 6).
   (c) `var p: *u64 = undefined` read before it is assigned; (d) `[*]T`
   indexed without a bound (about 3,900 lines in 250 files of std); (e)
   `return &local`; (f) a value used after the turn that released it.
-  Sealed owners have none of (a) to (c) once G2's F1, F4, G1 and G2
-  are fixed (as written, a borrow of a by-value owner may be returned,
-  a view held by a `for` head or used in one expression with a change
-  of its owner outlives the change, and an aggregate or container of
-  pointers to a sealed type may be `undefined`: G2-REVIEW.md); `mlx-codemap threads PROGRAM`
+  Sealed owners have none of (a) to (c), now that G2's F1, F4, G1 and G2
+  are built (G2-REVIEW.md, "The pass on the code"); `mlx-codemap threads PROGRAM`
   lists per thread entry where (b) and (d) are possible.
 - **Traps, the deadlocks named in section 1, leaks through fields.**
 - **Restrictions of the first version**: the table in section 1 has
@@ -6078,9 +6075,14 @@ the other runners of the language; every numbered test
 **Gate G2** stands before step 21: an adversarial review of
 `sema/borrows.mlx`, the capture table, the extents and the two new
 primitives, with the twelve fixes K1 to K12 as its starting list; and
-the owner's decisions 5.4 to 5.7 and 5.11. Its review of the design is
-prepared in `G2-REVIEW.md` (probes `probes/g2/`; findings in 4.8); the
-pass on `sema/borrows.mlx` as code waits for step 17.
+the owner's decisions 5.4 to 5.7 and 5.11, which are taken as
+recommended. Its review is `G2-REVIEW.md` (probes `probes/g2/`; findings
+in 4.8). The pass on `sema/borrows.mlx` as code is done and what it found
+is built ("The pass on the code" there, `tests/threads/borrow_probes.txt`).
+**What is left of the gate**: the probes that need a block literal, once
+step 20 is merged (`e6008_block_same_call`, waiting in
+`tests/run_borrows.sh`, and the two block fixtures of F3); F2, F5, F6 and
+G3 are step 21's to build.
 
 **21. L6a: tasks and scopes, serial.** *Compiler*: the kinds `@Scope`,
 `@Task`, `@TaskEach` and table T1, extents, the capture table of 2.3,
@@ -6090,7 +6092,14 @@ entries, and **the regime gate, in `ir/thread_check.mlx` after
 unreachable-function removal** (`ir/function_dce.mlx`): a W6002, W7005
 or W7006 site recorded in a function that survives, in a program in
 the regime, is an error there (sema cannot decide it: reachability
-does not exist where sema reports); the tag check. *std*
+does not exist where sema reports). A site (`diagnostic.warningSite`)
+names its function as a sema symbol, `functionSymbol`, the generic
+function's for every instance, and is kept once a place; a LIR function
+carries the module and the byte of its name (`lir.setSymbolSource`), for
+an instance's LIR name differs. The gate joins the two by these and asks
+whether any instance survives. The rule `generic` of W6002 is one of
+these sites, and appears only in a compile with `--raw-boundary=count`;
+the tag check. *std*
 (`std/src/task.mlx`, `task/`): the API of IF 5.1 with a **serial**
 implementation (every task at its spawn, `parallel_*` inline, with the
 arena reset a run), `parallel_chunks` and `parallel_map` (3.4,
@@ -6812,20 +6821,23 @@ change).
 | O10 | `return Failure.X` in `!T` and `match` on an open union do not compile | step 20; 3.6 #20 |
 | O11 | the bounds not judgeable; the reserve dropped | decision 5.2; step 4; 3.6 #22 |
 
-### 4.8 What gate G2's preparation found (proposals; the gate is not passed)
+### 4.8 What gate G2's preparation found
 
 `G2-REVIEW.md` has each finding with its probes (`probes/g2/`), the K1
-to K12 table and the brief for decisions 5.4 to 5.7 and 5.11. The fixes
-below are proposed there; none is decided or built. F1 to F11 are the
-preparation's; G1 to G7 and the corrections to F1 to F6 are its check's
-(a second pass the same day, probes `89` to `120`).
+to K12 table and the brief for decisions 5.4 to 5.7 and 5.11. F1 to F11
+are the preparation's; G1 to G7 and the corrections to F1 to F6 are its
+check's (a second pass, probes `89` to `120`). **Built** in steps 14, 16
+and 17, with fixtures: F1, F3 (its block form waits for step 20), F4, F8
+(the class is transferable), F9, G1, G2, G4 (both ways), G5 and G6.
+**To build**: F2, F5, F6 and G3 in step 21, G7 in step 32. **Stated and
+left**: F7, F10, F11. The table has each finding as it was found.
 
 | | Finding (one line) | Proposed fix | Step |
 |---|---|---|---|
 | F1 | a borrow of a by-value owner or guard may be a result (its anchor is "a parameter") | a borrow made from a by-value parameter's own storage is a local's for the result rule; one loaded through an address the parameter holds stays the caller's (the first wording, "anchors of address type", refused r2's own `ctx.f` example) | L4 (17) |
 | F2 | a borrow captured by value (row 5) keeps its anchors still only while its binding is in scope | such a capture is a borrow of its anchors until the extent ends, as r5 is, for every extent that is a literal (S, and P of step 32), held wherever S can run after the literal: a loop around it and S's defers too (the follow-up's check, probe 121) | L6a (21); L12a (28) inherits it |
 | F3 | K4 misses a captured borrow binding of pointer type (`p = &list`) | K4 for every captured name, and for every ancestor (the step 17 head start's spec text already says "a captured name") | L4 (17) |
-| F4 | K9 misses aggregates, arrays and containers of pointers to sealed or class-qualified types (inside hole (c), but against the plan's bound on it) | E7010 for `undefined` of any type that holds one by value (**built** by step 16 in `threads-l3`, `undefinedFault`: the follow-up found the code ahead of the plan); the container rule for such elements (still open); the code stopped at 12 levels of nesting and accepted deeper types (the follow-up's check, `today/l3/undefined_depth.mlx`): since the join of steps 14 to 17 it goes to 64, as every other question about a type's value does (`MAX_VALUE_DEPTH`); what lies deeper is still accepted | L3 (16) |
+| F4 | K9 misses aggregates, arrays and containers of pointers to sealed or class-qualified types (inside hole (c), but against the plan's bound on it) | E7010 for `undefined` of any type that holds one by value (**built** by step 16 in `threads-l3`, `undefinedFault`: the follow-up found the code ahead of the plan); the container rule for such elements; the code stopped at 12 levels of nesting and accepted deeper types (the follow-up's check, `today/l3/undefined_depth.mlx`): it goes to 64, as every other question about a type's value does (`MAX_VALUE_DEPTH`), and refuses what lies deeper | L3 (16) |
 | F5 | `parallel_reduce`'s `combine` is no thread entry, and no document says it runs on the caller only | a function value given to a T1 primitive is a thread entry; one that is no function's name makes every address-taken function of its type one (the follow-up's check, probe 126) | L6a (21) |
 | F6 | the two primitives' rows lack six sentences | written into 3.4 here; IF 4 and 5.1 rows before step 21 | L6a (21) |
 | F7 | K3 covers `extern("syscall")`, not a C extern with an integer address | for the owner: W7006's rule for every extern call | L1 (15) |
@@ -6842,8 +6854,8 @@ preparation's; G1 to G7 and the corrections to F1 to F6 are its check's
 | G7 | T1's `pipeline` row does not say its build literal is called once | "called exactly once", as `scope`'s row | S4 (32) |
 
 **The follow-up** (G2-REVIEW.md, "The follow-up"): each finding's
-sentence is written where its rule lives (LANG, IF 4 and 5.1), marked as
-proposed, with a refused and an accepted fixture in
+sentence is written where its rule lives (LANG, IF 4 and 5.1), the unbuilt
+ones marked as proposed, with a refused and an accepted fixture in
 `probes/g2/fixtures/` and its check against the 120 probes; K4's words
 are the same in LANG, 2.2, 4.6 and step 17; G4 is described as a defect
 of the compiler as merged with its two ways out; the checklist of what
@@ -6856,7 +6868,8 @@ steps 16, 17 and 21 must build because of G2 closes G2-REVIEW.md.
 **How approval is staged.** *Now*: phase A (steps 1 to 13) with 5.1,
 5.2 and 5.3. *G1* (before the migrations of steps 14 and 15, counts in
 hand): 5.9, and 5.12 (step 19 builds on it). *G2* (before step 21,
-after the review of the analyses): 5.4 to 5.7 and 5.11. *G3* (before
+after the review of the analyses): 5.4 to 5.7 and 5.11, taken as
+recommended (G2-REVIEW.md). *G3* (before
 step 26, after the pool's models): 5.8 and 5.14. *G4* (before step
 27, after the models of the kernel's split lock): no decision; the
 owner sees the models and step 26's figures of the lock at `-smp 16`
@@ -6887,7 +6900,7 @@ and `64`. 5.10 and 5.13 block no step before phase D.
 
 | Open | Cost if left |
 |---|---|
-| **The twenty fixes of 4.6 are unreviewed**, and so are the two primitives of 3.6 #17 and the rule of step 28. Each fix was proposed by a critic and none attacked since. G2's preparation (4.8) attacked K1 to K12, the primitives and the rule of step 28 on paper: K4 and K9 fall short (F3, F4), K1 and K3 in part (G3, F7), K7 holds but step 14 as built leaves generic functions' bodies unchecked (G4), the rest hold; H1 to H8 are G3's and G4's | a fix that does not hold is found while its step is built, not before. Lowest risk: the one-sentence rules (H2, H5, K2, K5, K10). Highest: H1 and H3 in the pool, and K3's rule. H1 and H3 have host models since gate G3's preparation (G3-MODELS.md), which pass with rules the design had not written down (G3.1 to G3.7), now in RT 2.3 and 2.5; the follow-up's models (G3-MODELS.md 6) found two faults of S4's design (G3.8, G3.9, fixed in RT 2.5; its check found G3.9's fix incomplete, G3.13, completed there) and a hang that help adds (G3.10, stated; narrowing step 3 is the owner's); the models are sequentially consistent, so the machines' memory orders stay untested until the pool runs on them |
+| **The twenty fixes of 4.6 are unreviewed**, and so are the two primitives of 3.6 #17 and the rule of step 28. Each fix was proposed by a critic and none attacked since. G2's preparation (4.8) attacked K1 to K12, the primitives and the rule of step 28 on paper: K4 and K9 fell short (F3, F4) and are mended, K1 and K3 fall short in part (G3, step 21; F7, a stated gap), K7 holds and reaches the bodies of generic functions (G4), the rest hold; H1 to H8 are G3's and G4's | a fix that does not hold is found while its step is built, not before. Lowest risk: the one-sentence rules (H2, H5, K2, K5, K10). Highest: H1 and H3 in the pool, and K3's rule. H1 and H3 have host models since gate G3's preparation (G3-MODELS.md), which pass with rules the design had not written down (G3.1 to G3.7), now in RT 2.3 and 2.5; the follow-up's models (G3-MODELS.md 6) found two faults of S4's design (G3.8, G3.9, fixed in RT 2.5; its check found G3.9's fix incomplete, G3.13, completed there) and a hang that help adds (G3.10, stated; narrowing step 3 is the owner's); the models are sequentially consistent, so the machines' memory orders stay untested until the pool runs on them |
 | **QEMU was not run** for the designs' last rounds; the flush order, the park protocol and the join rule are host models | step 7 is the first real test of the kernel's hardest mechanism |
 | **Upcall and event handlers** run on whichever thread the kernel interrupts and are not thread entries for the compiler (LANG O3) | a handler that touches a global races with tasks unseen by R5; until typed registration exists a thread entry cannot register one (E7008) |
 | **Foreign calls inside old `unsafe` blocks** pass unmarked (LANG O7) | a C function that is not thread-safe, called from a task through one of std's 2,200 existing blocks, is found by review (`mlx-codemap threads` lists them), not by the compiler |

@@ -437,7 +437,10 @@ tests/threads/e6007_dropped_at_end.mlx:18:18: error: MLX-E6007: a borrow of `gua
 
 The last one is a view of what a mutex guards, returned by the function
 that locked: the guard's drop unlocks, so return the value
-(`guard.read().*`), or the guard itself (`return @move(guard)`).
+(`guard.read().*`), or the guard itself (`return @move(guard)`). The same
+holds for a view of what a parameter given by value owns, in whatever
+shape holds it (`tests/threads/e6007_return_byvalue_param.mlx`): take a
+pointer to the owner instead, or give the owner back.
 
 A call that passes a borrow to a function that keeps it is found on the
 lowered program (`compiler/selfhost/ir/thread_check.mlx`, on what the
@@ -466,7 +469,22 @@ tests/threads/e6008_same_call.mlx:25:9: error: MLX-E6008: `list` is borrowed twi
 tests/threads/e6008_change_by_value.mlx:35:13: error: MLX-E6008: `list` is changed through `writer` while `view`, a view into it, is in use
 tests/threads/e6008_given_back.mlx:23:12: error: MLX-E6008: `list` is changed by a `defer` that runs after this borrow of it is returned
 tests/threads/e6008_given_back.mlx:69:14: error: MLX-E6008: `list` is changed by the drop of `clearing` while `view`, a view into it, is in use
+tests/threads/e6008_for_operand_changed.mlx:13:20: error: MLX-E6008: `list` is changed while a `for` goes over a view into it
+tests/threads/e6008_operand_changed.mlx:44:19: error: MLX-E6008: `list` is changed by one operand of the expression in which another borrows it
+tests/threads/e6008_plain_context.mlx:33:10: error: MLX-E6008: `context` is changed while `view`, a view into it, is in use
 ```
+
+The last three have no second name for the list. A `for` holds the view it
+goes over until its last turn: collect what is to be added and add it
+after the loop. The operands of one expression are held beside each other,
+so `list.items()[grow(&list)]` would index what `grow` gave back: bind the
+number first (`const at = grow(&list)`), then take the view. And a plain
+struct that holds a list's address (`const Context = struct { list:
+*List(u64) }`) lets whoever is given it change the list, by value or by a
+`*const Context`: `wipe(context)` under a view of `context.*.list.*` is a
+change of the list. A struct that only reads holds the `*const List(u64)`,
+and is given away beside a view
+(`tests/threads/borrow_plain_context_runtime.mlx`).
 
 It is also what a module-level value of a class-qualified type gets when
 it is moved, assigned anew or deinitialized: it stays where it is as long
@@ -637,7 +655,8 @@ becomes `MLX-E6002`, or `MLX-E6001` for the move states. The rules of
 `--report=ownership` are `copy`, `drop`, `deinit`, `assign`, `moved`,
 `loop`, `try`, `defer`, `bitcast`, `atomic` (`MLX-W7005`, below) and `limit` (a function with more than
 96 non-copyable bindings at once, or loops nested deeper than 32: the
-rules say where they stop following, `tests/threads/e6002_binding_limit.mlx`);
+rules say where they stop following, `tests/threads/e6002_binding_limit.mlx`)
+and `generic` (the body of a generic function that was not read, below);
 a line `deinit-move PLACE
 FUNCTION` is no warning but an explicit `x.deinit()` on a whole local,
 which is a move of `x` from now on (the automatic drop no longer follows
@@ -645,6 +664,22 @@ it, so the program's code changes there). `tools/check_copies.sh` counts
 both over every program of `build.mlx`. The fixtures are
 `tests/threads/e6002_*.mlx` and `e6001_*.mlx`, each with its places and
 messages in `tests/run_ownership.sh`.
+
+The body of a generic function is read once for each instance, with the
+instance's types, when the lowering makes it; a place in it is said once
+(`tests/threads/e6001_generic_double_move.mlx`, `e6002_generic_copy.mlx`,
+`w6002_generic_body.mlx`). A compile with `--raw-boundary=count` reads
+only the instances a class-qualified type takes part in, and says which
+of the others handle a value with one owner
+(`tests/threads/w6002_generic_unread.mlx`):
+
+```text
+tests/threads/w6002_generic_unread.mlx:13:4: warning: MLX-W6002: the body of `pass` is not checked for moves and copies in this compile: with this instance's types it handles a value of `Owner`, which has one owner
+```
+
+A whole array, optional, error union or tuple of class-qualified owners is
+copied no more than one of them (`MLX-E6002`,
+`tests/threads/e6002_container_of_owners.mlx`): give it on with `@move`.
 
 What the compiler refused before stays an error. A use of a binding
 after its `@move` that the path states refuse too is `MLX-E6001` with
@@ -809,11 +844,11 @@ them.
 
 | Code | Refused | Fixtures |
 | --- | --- | --- |
-| `MLX-E7007` | a `@shared` place read, assigned or copied outside an atomic, also what a `@shared(*T)` points at; an atomic load, store or compare-exchange of an `@owned` word | `e7007_shared_direct.mlx`, `e7007_shared_copy.mlx`, `e7007_owned_atomic_load.mlx`, `e7007_shared_view.mlx` (an address in a place, read to reach what is behind it), `e7007_shared_generic.mlx` (in a generic function's body) |
+| `MLX-E7007` | a `@shared` place read, assigned or copied outside an atomic, also what a `@shared(*T)` points at; an atomic load, store or compare-exchange of an `@owned` word | `e7007_shared_direct.mlx`, `e7007_shared_copy.mlx`, `e7007_owned_atomic_load.mlx`, `e7007_shared_view.mlx` (an address in a place, read to reach what is behind it), `e7007_shared_generic.mlx` (in a generic function's body), `e7007_const_shared_local_read.mlx` (a local `const` of a `@shared` type) |
 | `MLX-E7009` | a write through an `@immutable` address; an `@owned` address (a field, a tuple's part, an element, what an address points at) read through a `const` path and then written | `e7009_write_immutable.mlx`, `e7009_owned_through_const.mlx`, `e7010_generic.mlx` |
-| `MLX-E7010` | a class conversion the table does not have; an `undefined` class-qualified address; an `undefined` pointer to a sealed or class-qualified type | `e7010_immutable_to_mut.mlx`, `e7010_local_to_immutable.mlx`, `e7010_constant_unknown.mlx` (a constant without static memory), `e7010_owned_undefined.mlx`, `e7010_undefined_pointer_to_sealed.mlx`, `e7010_generic.mlx` (the conversions and the store through an `@immutable` address in a generic function's body) |
-| `MLX-E7011` | a LOCAL address behind a qualified one or in a `@shared` place; a `@shared` place in a module `const`; a module-level owner; a `@local` type as a field; a class-qualified union member, many-pointer or container element | `e7011_shared_holds_local.mlx`, `e7011_shared_in_const.mlx`, `e7011_owned_pointee_local.mlx`, `e7011_global_owner.mlx`, `e7011_guard_in_field.mlx`, `e7011_union_member.mlx`, `e7011_owned_many_pointer.mlx`, `e7011_container_element.mlx` |
-| `MLX-E7013` | a sealed type's literal, field, `undefined` value or non-`pub` method outside its home; an unchecked index into a `[*]T` of one | `e7013_sealed_literal.mlx`, `e7013_sealed_undefined.mlx`, `e7013_sealed_method.mlx`, `e7013_sealed_generic.mlx` (the same rules in a generic function's body, which the lowering holds with sema's checks), `e7013_many_pointer_index.mlx`, `e7013_shared_allocator_literal.mlx` (the home of the first four is `tests/threads/support/sealed/vault.mlx` with `vault/inner.mlx`) |
+| `MLX-E7010` | a class conversion the table does not have; an `undefined` class-qualified address; an `undefined` pointer to a sealed or class-qualified type, or `undefined` for a value that holds one | `e7010_immutable_to_mut.mlx`, `e7010_local_to_immutable.mlx`, `e7010_constant_unknown.mlx` (a constant without static memory), `e7010_owned_undefined.mlx`, `e7010_undefined_pointer_to_sealed.mlx`, `e7010_undefined_holder.mlx` (at any depth, and beyond the depth the compiler looks through), `e7010_generic.mlx` (the conversions and the store through an `@immutable` address in a generic function's body) |
+| `MLX-E7011` | a LOCAL address behind a qualified one or in a `@shared` place; a `@shared` place in a module `const`; a module-level owner; a `@local` type as a field; a class-qualified union member, many-pointer or container element; a container element that holds a pointer to a class-qualified type | `e7011_shared_holds_local.mlx`, `e7011_shared_in_const.mlx`, `e7011_owned_pointee_local.mlx`, `e7011_global_owner.mlx`, `e7011_guard_in_field.mlx`, `e7011_union_member.mlx`, `e7011_owned_many_pointer.mlx`, `e7011_container_element.mlx`, `e7011_container_of_sealed_pointers.mlx`, `e7011_container_late.mlx` (a container only the lowering makes) |
+| `MLX-E7013` | a sealed type's literal, field, `undefined` value or non-`pub` method outside its home; an unchecked index into a `[*]T` of one, or of a T that holds a pointer to one | `e7013_sealed_literal.mlx`, `e7013_sealed_undefined.mlx`, `e7013_sealed_method.mlx`, `e7013_sealed_generic.mlx` (the same rules in a generic function's body, which the lowering holds with sema's checks), `e7013_many_pointer_index.mlx`, `e7013_many_pointer_of_sealed_pointers.mlx`, `e7013_shared_allocator_literal.mlx` (the home of the first four is `tests/threads/support/sealed/vault.mlx` with `vault/inner.mlx`) |
 | `MLX-W7005` | an atomic write through a `*const T` that is not shared (the rule `atomic` of `--report=ownership`, counted by `tools/check_copies.sh`) | `w7005_atomic_through_const.mlx` |
 
 `e6002_class_qualified.mlx` holds the copy rule, the drop rule and the move
@@ -823,8 +858,10 @@ found: `MLX-W6002` for the types that exist). `global_init_refused.mlx` holds wh
 module-level initializer through `init` does not take (`MLX-E9001`), and
 `global_init_runtime.mlx` what it does. The accepted programs run and exit
 13: `shared_atomic_runtime.mlx` (atomics on `&place`, a `const` struct
-changed through `*const`), `thread_class_runtime.mlx` (`@threadClass`,
-`@isSendable`), `sealed_home_runtime.mlx` (a sealed type used through its
+changed through `*const`), `const_shared_local_runtime.mlx` (a local
+`const` of a `@shared` type is a place), `thread_class_runtime.mlx` and
+`thread_class_mixed_runtime.mlx` (`@threadClass`, `@isSendable`),
+`undefined_plain_holder_runtime.mlx` (what may still be `undefined`), `sealed_home_runtime.mlx` (a sealed type used through its
 `pub` functions) and `shared_heap_runtime.mlx` (`std.shared.heap`).
 
 ## `MLX-E4001` (`TypeMismatch`): tuple return arity
