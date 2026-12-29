@@ -85,6 +85,10 @@
 #     threadlocal pruned) and exits 13 on x86_64 Linux at -O0 and -O2,
 #     where the constant is true and the value is kept in the area.
 #
+# The program's end: tests/threads/main_ends_program.mlx exits 13 at once
+# at -O0 and -O2, while a detached thread of it sleeps for a minute (main's
+# return ends the program, every thread of it, with main's result).
+#
 #   tests/run_threads.sh [compiler]
 set -euo pipefail
 
@@ -118,6 +122,8 @@ for name in arena_switch_runtime cycles_pause_runtime stack_hole_runtime arena_s
     runs "$name" -O2
 done
 runs arena_switch_export_runtime -O3
+runs main_ends_program -O0
+runs main_ends_program -O2
 for level in -O0 -O2 -O3; do runs arena_switch_inline "$level"; done
 output=$("$compiler" --quiet -O3 --report=frames enter main tests/threads/arena_switch_inline.mlx 2>&1 || true)
 if [[ "$output" == *"tests/threads/arena_switch_inline.mlx:"*":enter"* && "$output" == *"2 functions named"* ]]; then
