@@ -1546,7 +1546,11 @@ reads_blocks() {
 # fixture.
 runs_tasks() {
     local probe fixture place output works=1
-    passes_tests "$1" threads/task_captures_runtime threads/task_owns_moved_capture_runtime threads/tagged_union_check_runtime || return 1
+    passes_tests "$1" threads/task_captures_runtime threads/task_owns_moved_capture_runtime threads/task_local_mutex_runtime threads/tagged_union_check_runtime || return 1
+    probe=$(mktemp -d mlx-out/probe.XXXXXX)
+    "$1" --quiet --target=x86_64-brixos tests/threads/task_allocates_runtime.mlx -o "$probe/allocates" > /dev/null 2>&1 || works=0
+    rm -rf -- "$probe"
+    [[ $works == 1 ]] || return 1
     probe=$(mktemp -d mlx-out/probe.XXXXXX)
     for place in \
         "e7006_capture_slice.mlx:18:37: error: MLX-E7006: \`name\` is a LOCAL" \
