@@ -293,6 +293,13 @@ kernel unpacks only the chunks that are read or run.
   and no chunk at the call, each page the file's at the first touch,
   zeros where the file was cut, a file without a name living on in its
   mapping, one put at an address over what is there.
+- `tests/930_kernel_fixed_places_runtime.mlx`: a mapping put at an address
+  where the process has pages of no mapping (its program's segments, its
+  break, the stack it started with). It shows what was mapped and not the
+  page before it, whose frame is free again once every processor dropped
+  its translations; `exists` where it must not replace anything; no file
+  over the break or that stack; and no break raised into a mapping or the
+  loader.
 - `tests/926_kernel_chunk_waits_runtime.mlx`: a fault on a chunk that
   another processor unpacks, through the kernel's own trap path and
   scheduler with the processor's operations played by the test. The
