@@ -96,28 +96,36 @@
 # the first thread its processor may take (scan) or until enough are
 # found (runnableBeyond, noteQuiet, and only while a queued thread has a
 # mark: else the queue's count answers and no brief is read); the polled
-# waits, each asked once, when an entry of the kernel that may have ended
-# one came since they were last asked (poll; the restless ones, a timer's
-# or a fence's, whenever the polled waits are asked: by every pass that
+# waits (the terminal's, the keyboard's, the mouse's, poll's, and a `wait`
+# that names a device's node or a group: thread.mlx's Line.forKind), each
+# asked once, when an entry of the kernel that may have ended
+# one came since they were last asked (poll; the restless ones, a
+# fence's, whenever the polled waits are asked: by every pass that
 # looks for work for a processor with none, and by scan with a thread at
 # hand only once every thread that was ready at the last asking has been
 # taken and two ticks have come, so that a switch to a thread at hand
 # walks none of them; a walk begins with the newest wait and stops when
 # its pass has the ready threads it looks for, and goes to the end once
-# two ticks came since every wait was asked); the deadline heap's top
-# while its time
+# two ticks came since every wait was asked); the lists of the objects
+# that changed since the last look (wakeNoted, step 27's part (1):
+# waiters.mlx, those who wait for that pipe, socket, channel, process, for
+# a child, a chunk or a sound output, and nobody else's); the deadline
+# heap's top while its time
 # has come (expire); and, for an event a running thread has to take, the
 # threads the processors are on, while one was queued since the last
-# look (anyTold). A thread that waits on a word is on no line: a pass
-# reads nothing of it, however many there are. Each of those six walks
+# look (anyTold). A thread that waits on a word, or for an object that
+# did not change, is on no line: a pass reads nothing of it, however many
+# there are. Each of those seven walks
 # reads the threads' briefs (16 bytes a thread, all a walk reads of one
 # it does not open) and each lookup the process table, at one place, in
 # its loop, an entry a round, and counts the rounds its loop ran
 # (projects/brix/kernel/scheduler.mlx's find says how; rouse adds the
-# rounds of expire and poll to the pass under way). Before the figures
+# rounds of expire and poll to the pass under way, wakeNoted its own; one
+# made on the way out of the kernel, outside a pass, counts nowhere).
+# Before the figures
 # are taken, this script holds that with the code graph (tools/codemap):
-# each of the six walks (scan, runnableBeyond, noteQuiet, expire, poll,
-# anyTold) reads Threads.briefs at one place, as
+# each of the seven walks (scan, runnableBeyond, noteQuiet, expire, poll,
+# wakeNoted, anyTold) reads Threads.briefs at one place, as
 # const b = &self.*.threads.briefs[k], and opens no other entry than its
 # round's thread's: its process as &self.*.processes[b.*.process], its
 # record as &self.*.threads.records[k] and its Linux view as
@@ -346,9 +354,9 @@ codemap() { "$work/mlx-codemap" -C "$repo_root" "$@"; }
 scheduler_file=projects/brix/kernel/scheduler.mlx
 thread_file=projects/brix/kernel/thread.mlx
 passes="scan runnableBeyond nearestDeadline noteQuiet anyToTell"
-# (The walks: the passes that read briefs themselves and the three they
+# (The walks: the passes that read briefs themselves and the four they
 # share; the plain ones read no table.)
-walks="scan runnableBeyond noteQuiet expire poll anyTold"
+walks="scan runnableBeyond noteQuiet expire poll wakeNoted anyTold"
 plain="nearestDeadline anyToTell rouse"
 lookups="find child changed hasChild groupLives"
 codemap outline "$scheduler_file" | awk '$2 == "function" { print $1, $3 }' > "$work/functions"
@@ -433,7 +441,7 @@ others=$(cat "$work/brief-refs" "$work/record-refs" | awk -v s="$scheduler_file:
 [[ -z "$others" ]] || fail "the thread table's briefs or records are read outside scheduler.mlx and thread.mlx ($others): whether a pass reaches them is to be looked at, and this check told"
 views=$(awk -v s="$scheduler_file:" '/^projects\// && / read: / && index($0, s) != 1 { sub(/:.*/, ""); print }' "$work/view-refs" | sort -u | tr '\n' ' ')
 [[ -z "$views" ]] || fail "Scheduler.views is read outside scheduler.mlx ($views): the Linux layer reads its views through linux/threads.mlx"
-echo "ok   the code graph: the six walks of the passes each read the briefs at one place, a brief a round, and open only that thread's process, record and Linux view; nearestDeadline, anyToTell and rouse read no table; the five lookups each read the process table at one place; the passes reach no other reader (${reached# })"
+echo "ok   the code graph: the seven walks of the passes each read the briefs at one place, a brief a round, and open only that thread's process, record and Linux view; nearestDeadline, anyToTell and rouse read no table; the five lookups each read the process table at one place; the passes reach no other reader (${reached# })"
 output() { sed 's/\x1b\[K//g' "$work/serial.txt" | tr '\r' '\n'; }
 # Waits (up to $2 s, 600 by default) until the output has a line matching
 # $1; fails at once when the kernel stopped by a fault of its own (it

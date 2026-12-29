@@ -40,9 +40,12 @@
 //   while it is ready and not passed over, in the order the threads
 //   became ready, a thread a processor may not take yet (held, or held
 //   to other processors) keeping its place; the polled waits have the
-//   blocked threads that wait on no word, the restless ones apart; the
-//   deadline heap has the blocked threads with a deadline, the soonest
-//   on top; the counts (marked, running, alone) follow. Each is held
+//   blocked threads that wait for what nothing tells the scheduler of
+//   (Line.forKind; a `wait` on handles by the line it is given), the
+//   restless ones apart; the objects' lists (waiters.mlx) have a thread
+//   exactly while it is blocked, in no line, and it leaves every one of
+//   them however its wait ends; the deadline heap has the blocked
+//   threads with a deadline, the soonest on top; the counts (marked, running, alone) follow. Each is held
 //   against a model of its own after every step of a long random run of
 //   the table's transitions, with the table's own audit (Threads.check,
 //   which a running kernel answers through system_info), and the audit
@@ -76,6 +79,7 @@ const ThreadState = thread.ThreadState
 const Line = thread.Line
 const Broken = thread.Broken
 const WaitKind = @import("../../projects/brix/kernel/wait.mlx").WaitKind
+const waiters = @import("../../projects/brix/kernel/waiters.mlx")
 const Mask = @import("../../projects/brix/kernel/processors.mlx").Mask
 
 fn say(text: []const u8) -> void { _ = std.io.writeAll(std.io.stdout(), text) }
@@ -116,6 +120,10 @@ fn processesFor(processors: usize) -> usize { return 16 + 2 * (processors - 1) }
 var briefs: [Threads.MOST]Brief = undefined // (per run)
 var records: [Threads.MOST]Thread = undefined // (per run)
 var heap: [Threads.MOST]u32 = undefined // (per run)
+// The links of the slots the run below uses, and three objects' lists.
+var links: [SLOTS * waiters.EACH]waiters.Link = undefined // (per run)
+const OBJECTS: usize = 3
+var objects: [OBJECTS]waiters.List = undefined // (per run)
 
 // A table for `processors`, zeroed as the kernel's frames are (every slot
 // free, on no line, no id given yet).
@@ -133,7 +141,20 @@ fn fresh(table: *Threads, processors: usize) -> void {
         records[k].prev = 0
         records[k].heapAt = 0
         records[k].wordKey = 0
+        records[k].linked = 0
+        records[k].watchers.init()
         plain(k, Thread.RANK)
+        k += 1
+    }
+    k = 0
+    while k < SLOTS * waiters.EACH {
+        links[k] = waiters.Link.{ .next = 0, .prev = 0, .list = null }
+        k += 1
+    }
+    waiters.place(&links, SLOTS)
+    k = 0
+    while k < OBJECTS {
+        objects[k].init()
         k += 1
     }
     table.init(&briefs, &records, &heap, slots, processesFor(processors), processors)
@@ -461,19 +482,22 @@ fn lines() -> void {
     table.setPinned(1, false)
     expect("no mark left", table.marked, 0)
     queueIs("all but the running one", &table, [5]usize{ 1, 0, 3, 4, 0 }, 4)
-    // Waits: on handles (polled), on a timer's handle (restless), on a
-    // word (on no line) with a deadline, a sleep; the soonest deadline
-    // on the heap's top.
+    // Waits: on handles (a node's: polled; a fence's: restless), on a
+    // word (on no line) with a deadline, for a child (on no line, in the
+    // list of its process); the soonest deadline on the heap's top.
     table.become(1, ThreadState.running)
-    table.block(1, WaitKind.handles, 0, false)
+    table.block(1, WaitKind.handles, 0, Line.POLLED)
     table.become(0, ThreadState.running)
-    table.block(0, WaitKind.handles, 900, true)
+    table.block(0, WaitKind.handles, 900, Line.RESTLESS)
     table.become(3, ThreadState.running)
     table.enqueue(3, 0x5000, 0x1000)
-    table.block(3, WaitKind.memory, 700, false)
+    table.block(3, WaitKind.memory, 700, Line.NONE)
     table.become(4, ThreadState.running)
-    table.block(4, WaitKind.child, 0, false)
-    expect("the polled waits", table.lines[Line.POLLED].count, 2)
+    table.block(4, WaitKind.child, 0, Line.forKind(WaitKind.child))
+    table.link(4, 0, &objects[0])
+    expect("the polled waits", table.lines[Line.POLLED].count, 1)
+    expect("the wait for a child in its list", @intCast(usize, objects[0].first), 4 * waiters.EACH + 1)
+    expect("the audit with a linked thread", table.check(), 0)
     expect("the restless waits", table.lines[Line.RESTLESS].count, 1)
     expect("the waits with a deadline", table.timed, 2)
     expect("the soonest deadline", @intCast(usize, table.soonest()), 700)
@@ -495,6 +519,7 @@ fn lines() -> void {
     expect("no deadline left", @intCast(usize, table.soonest()), 0)
     expect("the restless waits after an end", table.lines[Line.RESTLESS].count, 0)
     expect("the polled waits after an end", table.lines[Line.POLLED].count, 1)
+    expect("nobody left in the list after an end", @intCast(usize, objects[0].first), 0)
     expect("the audit after the ends", table.check(), 0)
     // A ready thread let go (a process that never ran): out of the queue.
     table.release(3)
@@ -524,13 +549,32 @@ fn lines() -> void {
     expect("a queue's wrong end is found", table.check() >> 16, Broken.LINKS)
     table.lines[Line.READY].last = 2
     table.become(0, ThreadState.running)
-    table.block(0, WaitKind.sleep, 500, false)
+    table.block(0, WaitKind.sleep, 500, Line.NONE)
     table.become(1, ThreadState.running)
-    table.block(1, WaitKind.sleep, 600, false)
+    table.block(1, WaitKind.sleep, 600, Line.NONE)
     briefs[0].deadline = 800
     expect("a heap out of order is found", table.check() >> 16, Broken.ORDER)
     briefs[0].deadline = 500
     expect("the table whole again", table.check(), 0)
+    // A link that its list does not have, a thread that is linked and
+    // waits for nothing, a blocked thread on a line that is not its
+    // kind's.
+    table.link(0, 0, &objects[1])
+    table.link(1, 1, &objects[1])
+    expect("two threads in one list", table.check(), 0)
+    objects[1].last = 1
+    expect("a list's wrong end is found", table.check() >> 16, Broken.LISTED)
+    objects[1].last = @intCast(u32, waiters.EACH + 2)
+    table.become(1, ThreadState.ready)
+    expect("a thread made ready is in no list", @intCast(usize, objects[1].last), 1)
+    records[1].linked = 1
+    expect("a linked thread that does not wait is found", table.check() >> 16, Broken.LISTED)
+    records[1].linked = 0
+    briefs[0].line = Line.POLLED
+    expect("a wait on a line that is not its kind's is found", table.check() >> 16, Broken.LINE)
+    briefs[0].line = Line.NONE
+    table.become(0, ThreadState.ready)
+    expect("the table whole after the lists", table.check(), 0)
 }
 
 // The thread in `slot` (ready, as taken) waits on the word at `address`
@@ -539,7 +583,7 @@ fn lines() -> void {
 fn waitOn(table: *Threads, slot: usize, key: usize, address: usize) -> void {
     table.become(slot, ThreadState.running)
     table.enqueue(slot, key, address)
-    table.block(slot, WaitKind.memory, 0, false)
+    table.block(slot, WaitKind.memory, 0, Line.NONE)
 }
 
 // Its wait is over (a wake, as Scheduler.decide has it).
@@ -743,7 +787,9 @@ var modelState: [SLOTS]ThreadState = undefined // (per run)
 var modelFlags: [SLOTS]u8 = undefined // (per run)
 var modelKind: [SLOTS]WaitKind = undefined // (per run)
 var modelDeadline: [SLOTS]usize = undefined // (per run)
-var modelRestless: [SLOTS]bool = undefined // (per run)
+var modelLine: [SLOTS]u8 = undefined // (per run)
+// The lists it is linked into (a bit each of `objects`).
+var modelLinks: [SLOTS]usize = undefined // (per run)
 var modelQueue: [SLOTS]usize = undefined // (per run)
 var modelQueued: usize = 0 // (per run)
 // The word a thread waits on, and the thread it lends to while it does
@@ -886,16 +932,35 @@ fn agree(step: usize) -> void {
         if state == ThreadState.ready && modelFlags[k] & Brief.OUT == 0 && modelFlags[k] & Brief.HOLDS != 0 { marked += 1 }
         if state == ThreadState.ready && modelFlags[k] & Brief.OUT == Brief.SUSPENDED { alone += 1 }
         if state == ThreadState.blocked {
-            if modelKind[k] != WaitKind.memory {
-                if modelRestless[k] { restless += 1 } else { polled += 1 }
-            }
+            if modelLine[k] == Line.POLLED { polled += 1 }
+            if modelLine[k] == Line.RESTLESS { restless += 1 }
             if modelDeadline[k] != 0 {
                 timed += 1
                 if soonest == 0 || modelDeadline[k] < soonest { soonest = modelDeadline[k] }
             }
-            if modelDeadline[k] != 0 || modelKind[k] == WaitKind.handles || modelKind[k] == WaitKind.memory || modelKind[k] == WaitKind.pause { alone += 1 }
+            if modelDeadline[k] != 0 || modelKind[k] == WaitKind.handles || modelKind[k] == WaitKind.memory || modelKind[k] == WaitKind.pause || modelKind[k] == WaitKind.terminal { alone += 1 }
         }
         k += 1
+    }
+    // (Who is in each list: those the model has blocked and linked, and
+    // each once.)
+    var o: usize = 0
+    while o < OBJECTS {
+        var linked: usize = 0
+        var at = objects[o].first
+        while at != 0 {
+            const j = waiters.slotOf(at)
+            if modelState[j] != ThreadState.blocked || modelLinks[j] & (@intCast(usize, 1) << @intCast(u6, o)) == 0 || waiters.itemOf(at) != o { wrong = true }
+            linked += 1
+            at = waiters.following(at)
+        }
+        k = 0
+        while k < SLOTS {
+            if modelState[k] == ThreadState.blocked && modelLinks[k] & (@intCast(usize, 1) << @intCast(u6, o)) != 0 { linked -%= 1 }
+            k += 1
+        }
+        if linked != 0 { wrong = true }
+        o += 1
     }
     // (What is lent, and to whom.)
     modelLend()
@@ -955,7 +1020,8 @@ fn randomRun(steps: usize, lasting: bool) -> void {
         modelFlags[k] = 0
         modelKind[k] = WaitKind.none
         modelDeadline[k] = 0
-        modelRestless[k] = false
+        modelLine[k] = Line.NONE
+        modelLinks[k] = 0
         modelKey[k] = 0
         modelWord[k] = 0
         modelOwner[k] = 0
@@ -1020,10 +1086,10 @@ fn randomRun(steps: usize, lasting: bool) -> void {
             table.become(slot, ThreadState.stopped)
             modelBecome(slot, ThreadState.stopped)
         } else if state == ThreadState.running {
-            const kinds = [_]WaitKind{ WaitKind.handles, WaitKind.memory, WaitKind.child, WaitKind.sleep, WaitKind.pause, WaitKind.pipe_read }
-            const kind = kinds[random(6)]
+            const kinds = [_]WaitKind{ WaitKind.handles, WaitKind.memory, WaitKind.child, WaitKind.sleep, WaitKind.pause, WaitKind.pipe_read, WaitKind.terminal }
+            const kind = kinds[random(7)]
             const deadline = if lasting && random(8) != 0 { now + 1 + random(100000) } else if kind == WaitKind.sleep || random(3) == 0 { now + 1 + random(500) } else { 0 }
-            const restless = kind == WaitKind.handles && random(3) == 0
+            const line = if kind != WaitKind.handles { Line.forKind(kind) } else if random(3) == 0 { Line.RESTLESS } else if random(2) == 0 { Line.POLLED } else { Line.NONE }
             if kind == WaitKind.memory {
                 modelKey[slot] = 0x7000 + 0x1000 * random(3)
                 modelWord[slot] = 0x1000 + 4 * random(40)
@@ -1037,12 +1103,21 @@ fn randomRun(steps: usize, lasting: bool) -> void {
                     modelOwner[slot] = holder + 1
                 }
             }
-            table.block(slot, kind, deadline, restless)
+            table.block(slot, kind, deadline, line)
             modelLeave(slot)
             modelState[slot] = ThreadState.blocked
             modelKind[slot] = kind
             modelDeadline[slot] = deadline
-            modelRestless[slot] = restless
+            modelLine[slot] = line
+            modelLinks[slot] = 0
+            if line == Line.NONE && (kind == WaitKind.handles || kind == WaitKind.pipe_read) {
+                modelLinks[slot] = random(8)
+                var o: usize = 0
+                while o < OBJECTS {
+                    if modelLinks[slot] & (@intCast(usize, 1) << @intCast(u6, o)) != 0 { table.link(slot, o, &objects[o]) }
+                    o += 1
+                }
+            }
         } else if state == ThreadState.blocked && modelKind[slot] == WaitKind.memory && what == 12 {
             // (Its wait moved to another word: memory_requeue.)
             modelKey[slot] = 0x7000 + 0x1000 * random(3)
@@ -1191,7 +1266,8 @@ fn wordRun(steps: usize) -> void {
         modelFlags[k] = 0
         modelKind[k] = WaitKind.none
         modelDeadline[k] = 0
-        modelRestless[k] = false
+        modelLine[k] = Line.NONE
+        modelLinks[k] = 0
         modelKey[k] = 0
         modelWord[k] = 0
         modelOwner[k] = 0
@@ -1219,6 +1295,8 @@ fn wordRun(steps: usize) -> void {
             modelLeave(slot)
             modelState[slot] = ThreadState.blocked
             modelKind[slot] = WaitKind.memory
+            modelLine[slot] = Line.NONE
+            modelLinks[slot] = 0
             modelKey[slot] = key
             modelWord[slot] = address
             modelWaited[slot] = modelWaits

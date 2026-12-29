@@ -1,0 +1,244 @@
+// The lists of the threads that wait for an object
+// (docs/internals/threads/SMART-THREADS.md, step 27, part (1)). A pipe,
+// a channel's end, a socket, a process and a thread that handles name, a
+// process's own waits for its children, a sound output and the boot
+// archive's jobs each have one (`List`, in the object's own record). A
+// thread that waits for such an object is linked into its list and is on
+// no line of polled waits (thread.mlx's Line): no pass of the scheduler
+// visits it, and it is made ready where the object changes.
+//
+// How a wake goes. Two steps, in one hold of the kernel's lock:
+// - **the object says that it changed** (`changed`, `changedFor`,
+//   `ended`), at any point of the change, also before it is complete:
+//   that only puts its list among the noted ones, once, however often it
+//   is said. It costs a load for an object nobody waits for;
+// - **the scheduler goes through the noted lists** (Scheduler.wakeNoted)
+//   once nothing of the entry is under way any more: before a pass looks
+//   at the ready queue, and before the kernel is let go. Every thread
+//   linked in one is asked whether what it waits for holds now, and one
+//   for which it does is ready and in no list any more.
+// So a wake looks at the object as the entry leaves it, never at a half
+// made change, a burst of changes is one wake, and the modules of the
+// objects need nothing of the scheduler's. No list is noted while the
+// kernel is free; an interrupt that is taken inside an entry (a driver's
+// wait) notes lists and leaves them to the entry it interrupted.
+//
+// The links. A thread has EACH of them (Link), one for each handle a
+// `wait` can name; every other wait uses the first. They lie in a table
+// of their own beside the thread table, made with it (Scheduler.make):
+// to link a thread takes no memory, and nothing here can fail. A link is
+// named by its thread's slot and its place there, `slot * EACH + item +
+// 1`; 0 is none. A thread may be linked into one list several times (a
+// `wait` that names a pipe twice); its links there are neighbours, since
+// it is linked in one hold.
+//
+// The records the lists are in are never given back to anything else (a
+// pipe's and a channel's lie in frames that are kept, the others in
+// tables), so a list that is noted stays one whatever becomes of its
+// object. An object that ends says so (`ended`): its waits end or, where
+// a `wait` on handles names it, only that link goes, and the record's
+// next object begins with an empty list. (Everything here is under the
+// kernel's one lock.)
+const wait = @import("./wait.mlx")
+
+pub const Link = struct {
+    // Its neighbours in the list (0: none), and the list (null: it is in
+    // none).
+    next: u32
+    prev: u32
+    list: ?*List
+}
+
+pub const List = struct {
+    // Every one that waits may be concerned (`about`).
+    pub const EVERYONE: usize = 0xFFFFFFFFFFFFFFFF
+
+    // The one that waits longest, and the last.
+    first: u32
+    last: u32
+    // The next of the noted lists (null: the last, or not noted).
+    after: ?*List
+    // The object changed since the list was last gone through.
+    noted: bool
+    // The object is gone.
+    over: bool
+    // Whom the change concerns, where the object says so: a child's pid
+    // in the list of a process's waits for its children. EVERYONE where
+    // it does not, and where changes about several came together.
+    about: usize
+
+    // A record made for the first time: nobody waits. (Never again: the
+    // object's next life takes the list as it is.)
+    pub fn init(self: *Self) -> void {
+        self.*.first = 0
+        self.*.last = 0
+        self.*.after = null
+        self.*.noted = false
+        self.*.over = false
+        self.*.about = EVERYONE
+    }
+
+    // The object changed: whoever waits for it is asked again before the
+    // kernel is let go.
+    pub fn changed(self: *Self) -> void {
+        if self.*.first != 0 { self.note(EVERYONE) }
+    }
+
+    // The same, of a change that concerns only those that wait for
+    // `about` or for anyone.
+    pub fn changedFor(self: *Self, about: usize) -> void {
+        if self.*.first != 0 { self.note(about) }
+    }
+
+    // The object is gone: nobody is linked here once the list was gone
+    // through.
+    pub fn ended(self: *Self) -> void {
+        if self.*.first == 0 { return }
+        self.note(EVERYONE)
+        self.*.over = true
+    }
+
+    fn note(self: *Self, about: usize) -> void {
+        if self.*.noted {
+            if self.*.about != about { self.*.about = EVERYONE }
+            return
+        }
+        self.*.noted = true
+        self.*.about = about
+        self.*.after = null
+        if notedLast == null { notedFirst = self } else { notedLast.?.*.after = self }
+        notedLast = self
+    }
+}
+
+// What a list was noted for, as `take` hands it on.
+pub const Noted = struct {
+    list: ?*List
+    over: bool
+    about: usize
+}
+
+// A thread's links: one for each handle a `wait` can name.
+pub const EACH: usize = wait.HandleWait.MAX
+
+// The table (`places` links, EACH a slot of the thread table), and the
+// noted lists, the one that changed first first.
+var links: [*]Link = undefined // (per run)
+var places: usize = 0
+var notedFirst: ?*List = null
+var notedLast: ?*List = null
+
+// The table over `table` (zeroed) for `slots` threads; nothing is noted.
+pub fn place(table: [*]Link, slots: usize) -> void {
+    links = table
+    places = slots * EACH
+    notedFirst = null
+    notedLast = null
+}
+
+// Nothing is noted any more (every thread is gone, and out of the lists).
+pub fn forget() -> void {
+    while notedFirst != null { _ = take() }
+}
+
+pub fn slotOf(link: u32) -> usize { return (@intCast(usize, link) - 1) / EACH }
+
+pub fn itemOf(link: u32) -> usize { return (@intCast(usize, link) - 1) % EACH }
+
+// The name of link `item` of the thread in `slot`.
+pub fn nameOf(slot: usize, item: usize) -> u32 { return @intCast(u32, slot * EACH + item + 1) }
+
+// The link behind `link` in its list (0: none).
+pub fn following(link: u32) -> u32 { return links[@intCast(usize, link) - 1].next }
+
+// The first link behind `link` in its list that is another thread's (0:
+// none).
+pub fn beyond(link: u32) -> u32 {
+    const slot = slotOf(link)
+    var at = following(link)
+    while at != 0 && slotOf(at) == slot { at = following(at) }
+    return at
+}
+
+// Whether `link` is in `list`.
+pub fn isIn(link: u32, list: *const List) -> bool {
+    const at = links[@intCast(usize, link) - 1].list
+    return at != null && @intFromPtr(at.?) == @intFromPtr(list)
+}
+
+// Link `item` of the thread in `slot` at the end of `list` (it is in no
+// list).
+pub fn join(slot: usize, item: usize, list: *List) -> void {
+    const link = nameOf(slot, item)
+    const l = &links[slot * EACH + item]
+    l.*.next = 0
+    l.*.prev = list.*.last
+    l.*.list = list
+    if list.*.last != 0 { links[@intCast(usize, list.*.last) - 1].next = link } else { list.*.first = link }
+    list.*.last = link
+}
+
+// Link `item` of the thread in `slot` out of the list it is in (nothing
+// when it is in none).
+pub fn leave(slot: usize, item: usize) -> void {
+    const l = &links[slot * EACH + item]
+    if l.*.list == null { return }
+    const list = l.*.list.?
+    if l.*.prev != 0 { links[@intCast(usize, l.*.prev) - 1].next = l.*.next } else { list.*.first = l.*.next }
+    if l.*.next != 0 { links[@intCast(usize, l.*.next) - 1].prev = l.*.prev } else { list.*.last = l.*.prev }
+    l.*.next = 0
+    l.*.prev = 0
+    l.*.list = null
+}
+
+// The first `count` links of the thread in `slot` out of their lists.
+pub fn leaveAll(slot: usize, count: usize) -> void {
+    var item: usize = 0
+    while item < count {
+        leave(slot, item)
+        item += 1
+    }
+}
+
+// Whether a list is noted.
+pub fn anyNoted() -> bool { return notedFirst != null }
+
+// The list that was noted first, taken out of the noted ones, and what
+// for (a list of null: none is).
+pub fn take() -> Noted {
+    if notedFirst == null { return Noted.{ .list = null, .over = false, .about = List.EVERYONE } }
+    const list = notedFirst.?
+    notedFirst = list.*.after
+    if notedFirst == null { notedLast = null }
+    const noted = Noted.{ .list = list, .over = list.*.over, .about = list.*.about }
+    list.*.after = null
+    list.*.noted = false
+    list.*.over = false
+    list.*.about = List.EVERYONE
+    return noted
+}
+
+// For the thread table's audit (thread.Threads.check): whether link
+// `item` of the thread in `slot` stands right where it is: in no list and
+// with no neighbour, or in one whose neighbours and ends say so too.
+pub fn right(slot: usize, item: usize) -> bool {
+    const at = slot * EACH + item
+    const l = &links[at]
+    if l.*.list == null { return l.*.next == 0 && l.*.prev == 0 }
+    const list = l.*.list.?
+    const link = @intCast(u32, at + 1)
+    if @intCast(usize, l.*.prev) > places || @intCast(usize, l.*.next) > places { return false }
+    if l.*.prev == 0 {
+        if list.*.first != link { return false }
+    } else {
+        const before = &links[@intCast(usize, l.*.prev) - 1]
+        if before.*.next != link || !isIn(l.*.prev, list) { return false }
+    }
+    if l.*.next == 0 { return list.*.last == link }
+    const after = &links[@intCast(usize, l.*.next) - 1]
+    return after.*.prev == link && isIn(l.*.next, list)
+}
+
+// Whether link `item` of the thread in `slot` is in a list, and which
+// (null: none).
+pub fn listOf(slot: usize, item: usize) -> ?*List { return links[slot * EACH + item].list }

@@ -18,6 +18,8 @@ const process = @import("../process.mlx")
 const Process = process.Process
 const Thread = @import("../thread.mlx").Thread
 const ThreadState = @import("../thread.mlx").ThreadState
+const Line = @import("../thread.mlx").Line
+const waiters = @import("../waiters.mlx")
 const scheduler = @import("../scheduler.mlx")
 const memoryObjects = @import("../memoryobjects.mlx")
 const regions = @import("../regions.mlx")
@@ -225,6 +227,13 @@ pub fn anyReady(p: *Process, t: *const Thread) -> bool {
     return false
 }
 
+// Whether item `k` of what `p`'s thread `t` waits for has a state it
+// wants.
+pub fn itemReady(p: *Process, t: *const Thread, k: usize) -> bool {
+    const item = t.*.waitItems[k]
+    return stateOf(p, @intCast(usize, item.handle)) & item.want != 0
+}
+
 // Page `k` of the memory object `m` made as `frame` where it was read as
 // the zero frame (memoryobjects.mlx's madeAt, through spreadMade): each
 // process among its mappers maps the frame there instead
@@ -239,27 +248,91 @@ pub fn spreadMade(m: *memoryObjects.MemoryObject, k: usize, frame: usize) -> voi
     }
 }
 
-// Whether one of the handles `p`'s thread `t` waits for can reach a
-// wanted state with no entry of the kernel that counts as a change
-// (wait.mlx's change count): a timer's, which the clock makes readable,
-// and a graphics card's fence, which the card's ring passes; and any
-// kind this list does not know, so that a new kind of object is asked
-// at every pass until it is put where it belongs. (The others change in
-// a system call, a device's interrupt or the tick: a process, a group
-// and a thread by the scheduler, a channel, a pipe and memory by calls,
-// a socket by calls and the network's interrupts and tick, a node by
-// calls and its device's interrupts, a display's by display.noteChange.
-// A handle that names nothing is never ready.)
-pub fn anyRestless(p: *Process, t: *const Thread) -> bool {
+// The list of the object `handle` names, where a thread that waits for it
+// is linked (waiters.mlx); null for a handle that names nothing, or an
+// object that has none (listen says which those are, and how a wait for
+// them ends).
+pub fn listOf(p: *Process, handle: usize) -> ?*waiters.List {
+    const fd = descriptorOf(p, handle)
+    if fd < 0 { return null }
+    const slot = p.*.files.get(fd).?
+    if slot.*.kind == files.Kind.pipe_read || slot.*.kind == files.Kind.pipe_write || slot.*.kind == files.Kind.pipe_both { return &pipe.table().at(slot.*.index).*.waiters }
+    if slot.*.kind == files.Kind.channel { return &channel.table().at(slot.*.index).*.waiters[slot.*.index % 2] }
+    if slot.*.kind == files.Kind.socket { return &sockets.sockets().at(slot.*.index).*.waiters }
+    if slot.*.kind == files.Kind.process {
+        const q = scheduler.processes().find(slot.*.index)
+        if q == null { return null }
+        return &q.?.*.watchers
+    }
+    if slot.*.kind == files.Kind.thread {
+        const named = scheduler.processes().threadOf(@intCast(u32, slot.*.index))
+        if named == null { return null }
+        return &named.?.*.watchers
+    }
+    return null
+}
+
+// When the timer that item `k` of what `p`'s thread `t` waits for names
+// expires (0: it names none, does not wait for that, or the timer has no
+// deadline any more).
+fn timerOf(p: *Process, t: *const Thread, k: usize) -> usize {
+    if t.*.waitItems[k].want & State.READABLE == 0 { return 0 }
+    const fd = descriptorOf(p, @intCast(usize, t.*.waitItems[k].handle))
+    if fd < 0 { return 0 }
+    const slot = p.*.files.get(fd).?
+    if slot.*.kind != files.Kind.timer { return 0 }
+    const named = timer.table().at(slot.*.index)
+    if !named.armed() { return 0 }
+    return if named.*.deadline == 0 { 1 } else { named.*.deadline }
+}
+
+// The soonest of the timers `p`'s thread `t` waits for (0: none): when
+// its wait is looked at, whoever set the timer.
+pub fn nearestTimer(p: *Process, t: *const Thread) -> usize {
+    var nearest: usize = 0
     var k: usize = 0
     while k < t.*.waitCount {
-        const fd = descriptorOf(p, @intCast(usize, t.*.waitItems[k].handle))
+        const at = timerOf(p, t, k)
+        if at != 0 && (nearest == 0 || at < nearest) { nearest = at }
+        k += 1
+    }
+    return nearest
+}
+
+// `p`'s thread `t`, which waits for the handles of its waitItems from now
+// on, into the lists of the objects they name: the line of the thread
+// table it waits on. Line.NONE when each of them has a list, is a timer
+// (whose deadline the heap has: nearestTimer), has no state to wait for
+// (memory, a card's context and its memory) or names nothing (never
+// ready). With a node among them (a terminal, a keyboard, a display, a
+// sound output: a device's) or a group, which nothing tells the scheduler
+// of, the wait is asked as a whole (Line.POLLED) and is in no list; with
+// a graphics card's fence, which the card's ring passes with no entry of
+// the kernel, or a kind this does not know, it is asked at every pass
+// (Line.RESTLESS).
+pub fn listen(p: *Process, t: *const Thread) -> u8 {
+    const threads = &scheduler.processes().*.threads
+    const slot = t.slot()
+    var line = Line.NONE
+    var k: usize = 0
+    while k < t.*.waitCount {
+        const handle = @intCast(usize, t.*.waitItems[k].handle)
+        const fd = descriptorOf(p, handle)
         if fd >= 0 {
             const kind = p.*.files.get(fd).?.*.kind
-            const calm = kind == files.Kind.process || kind == files.Kind.group || kind == files.Kind.thread || kind == files.Kind.channel || kind == files.Kind.socket || kind == files.Kind.pipe_read || kind == files.Kind.pipe_write || kind == files.Kind.pipe_both || kind == files.Kind.node || kind == files.Kind.memory || kind == files.Kind.gpu || kind == files.Kind.gpu_memory
-            if !calm { return true }
+            if kind == files.Kind.node || kind == files.Kind.group {
+                if line == Line.NONE { line = Line.POLLED }
+            } else if kind == files.Kind.pipe_read || kind == files.Kind.pipe_write || kind == files.Kind.pipe_both || kind == files.Kind.channel || kind == files.Kind.socket || kind == files.Kind.process || kind == files.Kind.thread {
+                // (Two or more links of one wait in one list are
+                // neighbours there: waiters.mlx.)
+                const list = listOf(p, handle)
+                if list != null && line == Line.NONE && t.*.waitItems[k].want != 0 { threads.link(slot, k, list.?) }
+            } else if kind != files.Kind.timer && kind != files.Kind.memory && kind != files.Kind.gpu && kind != files.Kind.gpu_memory {
+                line = Line.RESTLESS
+            }
         }
         k += 1
     }
-    return false
+    if line != Line.NONE { threads.unlist(slot) }
+    return line
 }

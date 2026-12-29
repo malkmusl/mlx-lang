@@ -49,12 +49,28 @@
 //   0 every queued thread runs anywhere, now, and the queue's count
 //   answers without a walk;
 // - **the polled waits** (Line.POLLED, Line.RESTLESS) have a thread
-//   exactly while it is blocked and its wait is not on a word; which of
-//   the two is said where the wait begins (Scheduler.suspend): restless
-//   when what it waits for can come without an entry of the kernel;
+//   exactly while it is blocked on something nothing tells the scheduler
+//   of: the terminal and its session pair's control side, the keyboard,
+//   the mouse, poll, and a `wait` that names a handle of a device's node
+//   or of a group (Line.forKind; restless when what it waits for can
+//   come without an entry of the kernel: a graphics card's fence);
+// - **the lists of the objects** (step 27, part (1): waiters.mlx) have a
+//   thread, on no line, while it is blocked in a read or a write of a
+//   pipe, on a socket, for a child, for a chunk of a packed file, for
+//   room in a sound output, or in a `wait` whose handles name pipes,
+//   channels, sockets, processes, threads and timers: `linked` says how
+//   many of its links may be in one, and it leaves them all where it
+//   stops waiting, whatever ended the wait (takeOut);
+// - every other wait ends at one place that knows whom it readies: a
+//   word's by a wake, one for a signal or for any event where the event
+//   is sent, a sleep by its deadline, one for the process's other
+//   threads by the last of them;
 // - **the deadline heap** has a thread exactly while it is blocked with
 //   a deadline (a wait on a word too): a binary heap of slots, the
-//   soonest deadline first, each record saying its place (`heapAt`);
+//   soonest deadline first, each record saying its place (`heapAt`). The
+//   deadline a brief has is its wait's own or, when that is sooner, the
+//   one of a timer the wait names (Scheduler.expire tells the two
+//   apart);
 // - `running` counts the threads a processor is on, and `alone` those
 //   that go on without another process: a blocked one whose wait ends
 //   by itself (Brief.wakesAlone), and a ready one that is suspended
@@ -111,6 +127,7 @@
 // not a look at every other waiter for each. The audit holds the
 // buckets' order and the lists'.
 const wait = @import("./wait.mlx")
+const waiters = @import("./waiters.mlx")
 const layout = @import("../layout.mlx")
 const frame_module = @import("./frame.mlx")
 const Frame = frame_module.Frame
@@ -180,7 +197,9 @@ pub const Brief = struct {
     // Its process's index in Scheduler.processes.
     process: u16
     reserved2: u16
-    // Its wait's deadline (the record's waitingFor.deadline); 0: none.
+    // When its wait is looked at next whatever happens: its own deadline
+    // (the record's waitingFor.deadline), or that of a timer it names
+    // when that is sooner; 0: never.
     deadline: u64
 
     // Whether the wait of a blocked thread can end without another
@@ -203,8 +222,9 @@ pub const Brief = struct {
 // One of the table's lines: threads linked through their records (`next`
 // and `prev`: slots + 1; 0: none), the one longest on it first.
 pub const Line = struct {
-    // On none: it runs, waits on a word, is stopped or ended, or is
-    // ready and passed over (Brief.OUT).
+    // On none: it runs, waits for something that readies it itself (a
+    // word, an object with a list, an event, its deadline), is stopped or
+    // ended, or is ready and passed over (Brief.OUT).
     pub const NONE: u8 = 0
     // The ready queue.
     pub const READY: u8 = 1
@@ -212,10 +232,18 @@ pub const Line = struct {
     // have changed what one waits for (wait.mlx's change count).
     pub const POLLED: u8 = 2
     // The polled waits that are asked at every pass: what they wait for
-    // comes by the clock or from a device with no entry of the kernel
-    // (a timer's handle, a graphics card's fence).
+    // comes from a device with no entry of the kernel (a graphics card's
+    // fence).
     pub const RESTLESS: u8 = 3
     pub const KINDS: usize = 4
+
+    // The line of a wait of `kind`: POLLED for what nothing tells the
+    // scheduler of, NONE for every other (a `wait` on handles goes by the
+    // handles it names: native/objects.mlx's listen).
+    pub fn forKind(kind: wait.WaitKind) -> u8 { return if (ASKED >> @intCast(u5, @intFromEnum(kind))) & 1 != 0 { POLLED } else { NONE } }
+
+    // Those kinds, a bit each.
+    const ASKED: u32 = (1 << @intFromEnum(wait.WaitKind.terminal)) | (1 << @intFromEnum(wait.WaitKind.session_control)) | (1 << @intFromEnum(wait.WaitKind.keyboard)) | (1 << @intFromEnum(wait.WaitKind.mouse)) | (1 << @intFromEnum(wait.WaitKind.poll))
 
     first: u32
     last: u32
@@ -308,6 +336,12 @@ pub const Thread = struct {
     next: u32
     prev: u32
     heapAt: u32
+    // Its first `linked` links (waiters.mlx) may each be in an object's
+    // list; no other is. 0 for a thread that does not wait. And the
+    // threads whose `wait` names a handle to it (the record's own: every
+    // thread in the slot keeps the list).
+    linked: u32
+    watchers: waiters.List
     // The events sent to it alone (thread_event), the oldest first, which
     // its process's upcall takes on this thread, on its own stack, one an
     // upcall (trap.mlx's deliverThread); and how many such upcalls it is
@@ -595,6 +629,15 @@ pub const Broken = struct {
     // before one served by a higher rank; a thread that is lent a rank
     // and has no lender.
     pub const LENT: usize = 13
+    // The objects' lists: a thread that is linked and waits for no
+    // object, a link whose neighbours or whose list do not say it, or one
+    // in another list than the object's its wait names (Scheduler.audit).
+    pub const LISTED: usize = 14
+    // Nothing of the table: a wait that was over was found by the first
+    // processor's look at the waits nobody polls (Scheduler.recheck), so
+    // the object it waited for changed and did not say so. The low bits
+    // are the wait's kind.
+    pub const MISSED: usize = 15
 }
 
 // The table: a record and a brief a slot, and the counts its bounds are
@@ -822,7 +865,9 @@ pub const Threads = struct {
         if b.*.state == ThreadState.running {
             if self.*.running > 0 { self.*.running -= 1 }
         } else if b.*.state == ThreadState.blocked {
-            if self.*.records[slot].heapAt != 0 { self.unheap(slot) }
+            const t = &self.*.records[slot]
+            if t.*.heapAt != 0 { self.unheap(slot) }
+            if t.*.linked != 0 { self.unlist(slot) }
             if b.wakesAlone() && self.*.alone > 0 { self.*.alone -= 1 }
         } else if b.*.state == ThreadState.ready && b.*.flags & Brief.OUT == Brief.SUSPENDED {
             if self.*.alone > 0 { self.*.alone -= 1 }
@@ -858,20 +903,49 @@ pub const Threads = struct {
         b.*.waiting = wait.WaitKind.none
         b.*.deadline = 0
         self.putIn(slot)
+        // (A handle that names it is ready.)
+        if state == ThreadState.ended { self.*.records[slot].watchers.changed() }
     }
 
     // The thread in `slot` (the one its processor leaves) waits from now
     // on, for `kind` until `deadline` (0: none): in the heap when it has
-    // a deadline, and, unless it waits on a word, on a line of polled
-    // waits: the restless one when what it waits for can come without an
-    // entry of the kernel (`restless`).
-    pub fn block(self: *Self, slot: usize, kind: wait.WaitKind, deadline: usize, restless: bool) -> void {
+    // a deadline, and on `line`, the polled waits' it is asked on or
+    // Line.NONE (Line.forKind); who has a list it is in links it then
+    // (`link`).
+    pub fn block(self: *Self, slot: usize, kind: wait.WaitKind, deadline: usize, line: u8) -> void {
         const b = &self.*.briefs[slot]
         self.takeOut(slot)
         b.*.state = ThreadState.blocked
         b.*.waiting = kind
         b.*.deadline = @intCast(u64, deadline)
-        if kind != wait.WaitKind.memory { self.append(if restless { Line.RESTLESS } else { Line.POLLED }, slot) }
+        if line != Line.NONE { self.append(line, slot) }
+        if deadline != 0 { self.inHeap(slot) }
+        if b.wakesAlone() { self.*.alone += 1 }
+    }
+
+    // Link `item` of the thread in `slot`, which waits from now on (its
+    // `block` comes with it, in the same hold), into `list`: it waits for
+    // the object that list is of, until its wait ends (takeOut).
+    pub fn link(self: *Self, slot: usize, item: usize, list: *waiters.List) -> void {
+        const t = &self.*.records[slot]
+        waiters.join(slot, item, list)
+        if @intCast(usize, t.*.linked) <= item { t.*.linked = @intCast(u32, item + 1) }
+    }
+
+    // The thread in `slot` out of every object's list.
+    pub fn unlist(self: *Self, slot: usize) -> void {
+        const t = &self.*.records[slot]
+        waiters.leaveAll(slot, @intCast(usize, t.*.linked))
+        t.*.linked = 0
+    }
+
+    // The blocked thread in `slot` is looked at next at `deadline` (0:
+    // at no time): its place in the heap by that.
+    pub fn retime(self: *Self, slot: usize, deadline: usize) -> void {
+        const b = &self.*.briefs[slot]
+        if self.*.records[slot].heapAt != 0 { self.unheap(slot) }
+        if b.wakesAlone() && self.*.alone > 0 { self.*.alone -= 1 }
+        b.*.deadline = @intCast(u64, deadline)
         if deadline != 0 { self.inHeap(slot) }
         if b.wakesAlone() { self.*.alone += 1 }
     }
@@ -1178,6 +1252,7 @@ pub const Threads = struct {
             self.*.records[k].next = 0
             self.*.records[k].prev = 0
             self.*.records[k].heapAt = 0
+            self.unlist(k)
             self.*.records[k].wordKey = 0
             self.*.records[k].owner = 0
             self.*.records[k].lenders = 0
@@ -1263,6 +1338,10 @@ pub const Threads = struct {
         if b.*.flags & Brief.PINNED != 0 && self.*.pinned > 0 { self.*.pinned -= 1 }
         b.*.state = ThreadState.free
         b.*.flags = 0
+        // (Whoever still waits for a handle that named it, another thread
+        // having closed that one, waits for nothing of the slot's next
+        // thread.)
+        self.*.records[slot].watchers.ended()
         while self.*.top > 0 && self.*.briefs[self.*.top - 1].state == ThreadState.free { self.*.top -= 1 }
     }
 
@@ -1273,7 +1352,7 @@ pub const Threads = struct {
         if held { self.mark(slot, Brief.PINNED) } else { self.unmark(slot, Brief.PINNED) }
     }
 
-    fn broken(what: usize, slot: usize) -> usize { return (what << 16) | (slot + 1) }
+    pub fn broken(what: usize, slot: usize) -> usize { return (what << 16) | (slot + 1) }
 
     // Whether the table holds its own rules (the head of this file),
     // every slot, line, bucket and count looked at: 0, or what is wrong
@@ -1304,8 +1383,18 @@ pub const Threads = struct {
             const t = &self.*.records[k]
             var line = Line.NONE
             if b.*.state == ThreadState.ready && b.*.flags & Brief.OUT == 0 { line = Line.READY }
-            if b.*.state == ThreadState.blocked && b.*.waiting != wait.WaitKind.memory { line = if b.*.line == Line.RESTLESS { Line.RESTLESS } else { Line.POLLED } }
-            if b.*.line != line || b.*.line >= @intCast(u8, Line.KINDS) { return broken(Broken.LINE, k) }
+            if b.*.state == ThreadState.blocked { line = if b.*.waiting == wait.WaitKind.handles { b.*.line } else { Line.forKind(b.*.waiting) } }
+            if b.*.line != line || b.*.line >= @intCast(u8, Line.KINDS) || (line == Line.READY && b.*.state != ThreadState.ready) { return broken(Broken.LINE, k) }
+            // (On a line a thread is asked, and in no list; on none it
+            // waits, and may be in as many as its wait names.)
+            if t.*.linked != 0 {
+                if b.*.state != ThreadState.blocked || line != Line.NONE || @intCast(usize, t.*.linked) > waiters.EACH { return broken(Broken.LISTED, k) }
+                var item: usize = 0
+                while item < @intCast(usize, t.*.linked) {
+                    if !waiters.right(k, item) { return broken(Broken.LISTED, k) }
+                    item += 1
+                }
+            }
             if line == Line.NONE && (t.*.next != 0 || t.*.prev != 0) && b.*.state != ThreadState.free { return broken(Broken.LINKS, k) }
             onLine[@intCast(usize, line)] += 1
             const inHeap = b.*.state == ThreadState.blocked && b.*.deadline != 0

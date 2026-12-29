@@ -115,6 +115,9 @@ fn op1(number: usize, a1: usize) -> isize {
     with Source(root, "vfs.mlx") as s:
         s.body("pub fn retain(self: *Self, index: usize) -> void {")
         s.body("pub fn release(self: *Self, index: usize) -> void {")
+    with Source(root, "files.mlx") as s:
+        # (The kind of a descriptor's node: the file tree is not made.)
+        s.body("fn holdsSound(d: *const Descriptor) -> bool {", "return false")
     with Source(root, "smp.mlx") as s:
         s.body("pub fn unlock() -> void {")
         s.body("pub fn lock(id: usize) -> void {")
