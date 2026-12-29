@@ -449,6 +449,7 @@ fn mark() -> usize    unsafe fn unwind(to: usize) -> void   // the arena's fill,
 fn configure(workers: usize, retire: usize) -> void         // 0, 0: MLX_TASK_WORKERS or the processors, a second
 fn limit(most: usize) -> void                               // the bound on workers; 0: none, every task inline
 fn workers() -> usize    fn index() -> usize    fn figures(into: *Figures) -> void
+fn holdThieves(hook: ?fn(entry: u64) -> void) -> void       // a test's: called between a steal and its claim
 ```
 
 What each side keeps to:
@@ -459,7 +460,9 @@ What each side keeps to:
   They nest like frames. `spawn`, `join`, `release` and `close` are the
   opening thread's; `cancel`, `isCancelled` and `failures` anyone's who
   holds the address. The words may be read after `close` until the frame
-  goes.
+  goes; a `cancel` by a thread that is none of the scope's tasks must
+  have returned by then (it looks at the scope's waiters until each has
+  gone).
 - **A task from a block** (2.3): `run` is a function the typed layer
   makes per block type. It calls the block's function with the context's
   copy and `result` as its result slot, and answers 0 or the error's
@@ -506,6 +509,8 @@ What each side keeps to:
   returns when it passes, with an error (a negative answer). An answer
   that is no error is always handed on, also when the cancel or the
   deadline came with it: the bytes were read, the descriptor is open.
+  In code that was told of the cancel it is the plain call, made again
+  when a signal ends it: a late alert is no end of a cleanup's call.
 - **std.sync's waits** come here by themselves: the first `open` or
   `over` sets `std.sync`'s hook (`park.underScope`), and from then on a
   parked thread stands among its scope's waiters. In a task such a wait
