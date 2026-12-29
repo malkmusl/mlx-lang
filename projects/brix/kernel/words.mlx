@@ -1,0 +1,302 @@
+// The calls on words of memory without the kernel's one lock (step 27 of
+// docs/internals/threads/SMART-THREADS.md, part (2)): memory_wait,
+// memory_wake, memory_requeue and thread_yield, which are a lock's and a
+// park's way into the kernel. trap.mlx asks here first (`call`), before it
+// takes that lock. What they touch of the threads has locks of its own
+// (thread.mlx's head): the word's bucket, the deadline heap, the ready
+// queue. What is made here and what the same call does with the kernel's
+// lock (native/threads.mlx) is one thing: both begin, end and move the
+// waits by scheduler.mlx's wordBegin, wakeHeld, handHeld and requeueHeld.
+//
+// A call goes the old way (`Way.OLD`: trap.mlx takes the kernel, counts it
+// as Hold.WORD, and native/calls.mlx makes the call as if nothing had
+// happened) when it needs what is the kernel's:
+// - the word's page is not there, is a device's, or its entry is held by a
+//   change of the space that is not complete; for a call that writes the
+//   word (a hand-over) also when the entry has no write bit or says copy on
+//   write (a page shared with a branched process, a mapping the program may
+//   only read, a change that waits);
+// - a flag that needs more than the word: owner, and every call on a bucket
+//   in which a thread waits with it (what threads lend to each other is the
+//   kernel's), alertable, shared; and every argument the call refuses;
+// - a yield to a thread it names, and one that has no thread to give way to
+//   while a polled wait may be over (nobody else would look);
+// - the thread has an event to take, was ended, or its process stops.
+//
+// **The word** is read and written through the frame its page's entry
+// names, never through the program's address: that could fault, and a fault
+// needs the kernel. The frame stays the page's while this processor, whose
+// interrupts are off and which has the space loaded, has not answered a
+// flush: whoever takes the frame away waits for that answer before the
+// frame is another's (process.mlx's changes). Every wait for a lock
+// answers (spin.mlx). So between the walk of the page tables and the last
+// access of the word no lock is waited for.
+//
+// **After the thread sleeps** nothing of its record is this processor's.
+// It is in no hurry to take the kernel either: it takes the next thread off
+// the ready queue and enters that one's space, or, with none to take or
+// with a space its holder changes right now (memory.mlx's `bar`), leaves
+// the space it is in and only then asks for the kernel: whoever has that
+// may wait for the space to be empty.
+//
+// **Whoever is not told** is told by the order of two steps with a full
+// fence between them, on both sides: a thread is in the queue before it is
+// looked who idles (Scheduler.wakeFor), and a processor says it idles
+// before it looks at the queue once more; a deadline is in the heap before
+// it is looked whose timer is set and what the slices' ends are told
+// (smp.sooner), and both are said before the heap is looked at; the thread
+// taken is this processor's before it is looked whether an event waits for
+// it, and an event is written before it is looked who runs.
+const cpu = @import("./cpu.mlx")
+const clock = @import("./clock.mlx")
+const layout = @import("../layout.mlx")
+const memory = @import("./memory.mlx")
+const Page = memory.Page
+const process = @import("./process.mlx")
+const Process = process.Process
+const thread = @import("./thread.mlx")
+const Thread = thread.Thread
+const Outcome = thread.Outcome
+const Slept = thread.Slept
+const wait = @import("./wait.mlx")
+const scheduler = @import("./scheduler.mlx")
+const Scheduler = scheduler.Scheduler
+const smp = @import("./smp.mlx")
+const counters = @import("./counters.mlx")
+const Status = @import("./status.mlx").Status
+const calls = @import("./native/calls.mlx")
+const Call = calls.Call
+const threadcalls = @import("./native/threads.mlx")
+const frame_module = @import("./frame.mlx")
+const Frame = frame_module.Frame
+const Sse = frame_module.Sse
+
+// What became of an entry `call` was asked about.
+pub const Way = struct {
+    // None of these calls.
+    pub const OTHER: usize = 0
+    // Made: `frame` goes back to user mode.
+    pub const DONE: usize = 1
+    // To be made with the kernel, as it came.
+    pub const OLD: usize = 2
+    // The thread in `frame` goes on, but something waits for the kernel
+    // first: an event it has to take, its end, or the end of a process
+    // whose space this processor left.
+    pub const SETTLE: usize = 3
+    // The same, and the space of the thread in `frame` is not entered yet
+    // (Scheduler.enterSpace): this processor is in none.
+    pub const BARRED: usize = 4
+    // The caller's thread sleeps and there is none to take: this
+    // processor is on no thread and in no space, and looks for one with
+    // the kernel (Scheduler.switchTo).
+    pub const IDLE: usize = 5
+}
+
+// The entry of the current thread of processor `id` in `frame`, a system
+// call from user mode, when it is one on a word.
+pub fn call(frame: *Frame, id: usize) -> usize {
+    const number = frame.*.rax -% calls.NATIVE_BASE
+    if number < Call.MEMORY_WAIT || number > Call.MEMORY_REQUEUE || number == Call.THREAD_SELF || number == Call.THREAD_INFO { return Way.OTHER }
+    const table = scheduler.processes()
+    const t = table.threadAt(id)
+    // (It was ended, or its process stops: it gives way first.)
+    if @atomicLoad(u8, &t.*.notice, monotonic) != 0 { return Way.OLD }
+    const p = table.processAt(id)
+    const way = if number == Call.MEMORY_WAIT {
+        waitWord(table, frame, id, p, t)
+    } else if number == Call.MEMORY_WAKE {
+        wakeWord(table, frame, id, p)
+    } else if number == Call.THREAD_YIELD {
+        yield(table, frame, id, t)
+    } else {
+        requeueWord(table, frame, id, p)
+    }
+    if way != Way.OLD { counters.each(id).*.calls +%= 1 }
+    return way
+}
+
+// `result` of a call that is over, a number or a Status.
+fn answer(frame: *Frame, result: isize) -> usize {
+    frame.*.rax = @bitCast(usize, if Status.isStatus(result) { -Status.code(result) } else { result })
+    return Way.DONE
+}
+
+// Where the kernel reaches the word at `address` of `p`, by the frame of
+// its page (0: it does not, or not without the kernel: the head of this
+// file); `writes`: it is written there too. (Four and eight byte words at
+// addresses on their size: within the page.)
+fn reach(p: *const Process, address: usize, writes: bool) -> usize {
+    if address >= Process.USER_LIMIT { return 0 }
+    const e = p.*.space.pageEntry(address)
+    if e & Page.PRESENT == 0 || e & Page.USER == 0 || e & Page.DEVICE != 0 { return 0 }
+    if writes && (e & Page.WRITABLE == 0 || e & Page.COPY_ON_WRITE != 0) { return 0 }
+    return layout.Memory.virtual((e & Page.ADDRESS) | (address & (Page.SIZE - 1)))
+}
+
+// memory_wait(address, expected, deadline, flags) of the thread `t` of `p`
+// (native/threads.mlx's waitWord).
+fn waitWord(table: *Scheduler, frame: *Frame, id: usize, p: *Process, t: *Thread) -> usize {
+    const address = frame.*.rdi
+    const expected = frame.*.rsi
+    const deadline = frame.*.rdx
+    const flags = frame.*.r10
+    const wide = flags == threadcalls.WIDE
+    if (flags != 0 && !wide) || address & (if wide { 7 } else { 3 }) != 0 { return Way.OLD }
+    // (Its wait is over: what was decided. Interrupted is an event's or an
+    // alert's, which are the kernel's to say.)
+    const decided = @atomicLoad(u8, &t.*.outcome, acquire)
+    if decided != Outcome.IDLE { return if given(decided) { over(frame, t) } else { Way.OLD } }
+    const now = if deadline == 0 || deadline == threadcalls.FOREVER { 0 } else { clock.system().monotonic() }
+    if deadline <= now {
+        // (It waits no time: the word compared is all there is to do.)
+        if table.eventFor(p, t) { return Way.OLD }
+        const at = reach(p, address, false)
+        if at == 0 { return Way.OLD }
+        return answer(frame, if Scheduler.wordRead(at, wide) != (if wide { expected } else { expected & 0xFFFFFFFF }) { Status.would_block } else { Status.timed_out })
+    }
+    const until = if deadline == threadcalls.FOREVER { 0 } else { deadline }
+    const bucket = table.*.threads.bucket(p.*.space.root, address)
+    bucket.*.lock.take()
+    // (From here to the compare in wordBegin no lock is waited for.)
+    const at = if bucket.*.owners != 0 { 0 } else { reach(p, address, false) }
+    if at == 0 {
+        bucket.*.lock.leave()
+        return Way.OLD
+    }
+    const begun = table.wordBegin(p, t, bucket, address, at, expected, wide, 0, until)
+    if begun == Scheduler.DIFFERS { return answer(frame, Status.would_block) }
+    if begun == Scheduler.EVENT { return Way.OLD }
+    // It waits: everything that is kept of the thread is written before
+    // the last step, as Scheduler.suspend has it for the same wait.
+    t.*.context = frame.*
+    t.*.context.rip -= 2
+    t.*.inCall = true
+    t.*.waitingFor = wait.Wait.on(wait.WaitKind.memory, 0, until)
+    Sse.copy(t.*.sse, frame.sse())
+    table.charge(id)
+    const slept = table.*.threads.sleep(t.slot(), until)
+    if slept == Slept.ASLEEP {
+        const way = next(table, frame, id)
+        // (The kernel's idle loop looks at the deadlines itself.)
+        if begun == Scheduler.SOONEST && way != Way.IDLE { smp.sooner(id, until) }
+        return way
+    }
+    table.goesOnAt(id)
+    if slept == Slept.ENDED { return Way.SETTLE }
+    // (Somebody ended the wait before it slept.)
+    t.*.waitingFor = wait.Wait.none()
+    if given(@atomicLoad(u8, &t.*.outcome, acquire)) { return over(frame, t) }
+    frame.* = t.*.context
+    return Way.SETTLE
+}
+
+// Whether a wait that ended so is answered here.
+fn given(outcome: u8) -> bool { return outcome == Outcome.WOKEN || outcome == Outcome.HANDED || outcome == Outcome.TIMED_OUT }
+
+// The wait on a word of the running thread `t` is over, by its outcome,
+// which is handed out this once.
+fn over(frame: *Frame, t: *Thread) -> usize {
+    const result = t.callResult()
+    t.*.outcome = Outcome.IDLE
+    t.*.inCall = false
+    t.*.timedOut = false
+    return answer(frame, result)
+}
+
+// memory_wake(address, count, flags) (native/threads.mlx's wakeWord).
+fn wakeWord(table: *Scheduler, frame: *Frame, id: usize, p: *Process) -> usize {
+    const address = frame.*.rdi
+    const count = frame.*.rsi
+    const flags = frame.*.rdx
+    const hands = flags == threadcalls.HAND_OVER
+    if (flags != 0 && !hands) || address & 3 != 0 || (hands && count == 0) { return Way.OLD }
+    const key = p.*.space.root
+    const bucket = table.*.threads.bucket(key, address)
+    bucket.*.lock.take()
+    // (With a hand-over: from here to the word's write in handHeld no lock
+    // is waited for.)
+    const at = if hands && bucket.*.owners == 0 { reach(p, address, true) } else { 0 }
+    if bucket.*.owners != 0 || (hands && at == 0) {
+        bucket.*.lock.leave()
+        return Way.OLD
+    }
+    const done = if hands { table.handHeld(key, address, count, at) } else { table.wakeHeld(key, address, count) }
+    bucket.*.lock.leave()
+    table.wakeFor(id, done.1)
+    return answer(frame, @bitCast(isize, done.0))
+}
+
+// memory_requeue(source, destination, wake count, move count, expected,
+// flags) (native/threads.mlx's requeueWord).
+fn requeueWord(table: *Scheduler, frame: *Frame, id: usize, p: *Process) -> usize {
+    const source = frame.*.rdi
+    const destination = frame.*.rsi
+    const flags = frame.*.r9
+    if (flags != 0 && flags != threadcalls.COMPARE) || source & 3 != 0 || destination & 3 != 0 { return Way.OLD }
+    const key = p.*.space.root
+    const threads = &table.*.threads
+    threads.*.takeBoth(key, source, destination)
+    // (Both words' pages have to be there, as the call says; from here to
+    // the compare no lock is waited for.)
+    const free = threads.*.bucket(key, source).*.owners == 0 && threads.*.bucket(key, destination).*.owners == 0
+    const at = if free && reach(p, destination, false) != 0 { reach(p, source, false) } else { 0 }
+    if at == 0 {
+        threads.*.leaveBoth(key, source, destination)
+        return Way.OLD
+    }
+    if flags != 0 && Scheduler.wordRead(at, false) != frame.*.r8 & 0xFFFFFFFF {
+        threads.*.leaveBoth(key, source, destination)
+        return answer(frame, Status.would_block)
+    }
+    const done = table.requeueHeld(key, source, destination, frame.*.rdx, if source == destination { 0 } else { frame.*.r10 })
+    threads.*.leaveBoth(key, source, destination)
+    table.wakeFor(id, done.1)
+    return answer(frame, @bitCast(isize, done.0))
+}
+
+// thread_yield(0) of the thread `t`: another that can run takes its place.
+// (Like suspend's, a yield ends with 0 when the thread goes on.)
+fn yield(table: *Scheduler, frame: *Frame, id: usize, t: *Thread) -> usize {
+    if frame.*.rdi != 0 { return Way.OLD }
+    if @atomicLoad(usize, &table.*.threads.lines[thread.Line.READY].count, monotonic) == 0 { return if table.askDue() { Way.OLD } else { answer(frame, 0) } }
+    // Everything that is kept of the thread is written before it is in the
+    // queue, where another processor takes it at once.
+    t.*.context = frame.*
+    t.*.context.rax = 0
+    Sse.copy(t.*.sse, frame.sse())
+    table.charge(id)
+    const found = table.exchange(t.slot(), id)
+    if found == 0 || found == Scheduler.ENDED {
+        table.goesOnAt(id)
+        if found != 0 { return Way.SETTLE }
+        return if table.askDue() { Way.OLD } else { answer(frame, 0) }
+    }
+    // (The one that gave way waits for a processor now.)
+    table.wakeFor(id, 1)
+    return enter(table, frame, id, found - 1)
+}
+
+// The next thread for processor `id`, which is on none any more, into
+// `frame`.
+fn next(table: *Scheduler, frame: *Frame, id: usize) -> usize {
+    const found = table.takeReady(id)
+    if found == 0 {
+        table.leaveSpace(id)
+        return Way.IDLE
+    }
+    return enter(table, frame, id, found - 1)
+}
+
+// Processor `id` goes on with the thread in `slot`, which it just took off
+// the ready queue.
+fn enter(table: *Scheduler, frame: *Frame, id: usize, slot: usize) -> usize {
+    table.putOn(frame, id, slot)
+    if !table.loadSpace(id) { return Way.BARRED }
+    // (It is this processor's, and that is seen, before this looks for an
+    // event of its: whoever sends one looks who runs after it wrote it,
+    // Scheduler.anyTold.)
+    @fence(seq_cst)
+    const t = table.threadAt(id)
+    if @atomicLoad(u8, &t.*.notice, monotonic) != 0 || table.owes(id) || table.eventFor(table.processAt(id), t) { return Way.SETTLE }
+    return Way.DONE
+}

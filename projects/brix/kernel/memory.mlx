@@ -495,8 +495,38 @@ pub var objectZero: usize = 0 // (per run)
 var active: [layout.Memory.MAX_CPUS]usize = undefined // (per run)
 // The loaded set each processor is in: that of the space it loaded last
 // (a process's Process.loaded; null: none, the boot tables or nothing
-// yet), for Space.activate.
+// yet), for Space.activate. (Each processor writes its own of these two,
+// with the kernel or without it.)
 var loadedIn: [layout.Memory.MAX_CPUS]?*processors.Mask = undefined // (per run)
+
+// The space nobody begins to use without the kernel while its holder
+// changes it: the address of its loaded set (0: none is barred,
+// EVERY_SPACE: every one is). A change looks at the set before it writes
+// an entry (Process.elsewhere): with no other processor in it, what the
+// change drops is free at once and nobody is asked. A processor that
+// switches to a thread without the kernel could come into the set between
+// that look and the write, keep the old translation and use the frame that
+// is another's by then. So whoever looks bars the space first, until the
+// kernel is let go, and who comes in looks at the bar after it is in the
+// set (Space.load): one of the two sees the other.
+const EVERY_SPACE: usize = 1
+var barred: usize = 0
+
+// The space with the loaded set `set` barred, before that is looked at:
+// for the processor that has the kernel.
+pub fn bar(set: *const processors.Mask) -> void {
+    const now = @atomicLoad(usize, &barred, monotonic)
+    if now == @intFromPtr(set) || now == EVERY_SPACE { return }
+    _ = @atomicRmw(usize, &barred, xchg, if now == 0 { @intFromPtr(set) } else { EVERY_SPACE }, seq_cst)
+}
+
+// No space is, as the kernel is let go.
+pub fn unbar() -> void {
+    if @atomicLoad(usize, &barred, monotonic) != 0 { @atomicStore(usize, &barred, 0, release) }
+}
+
+// Processor `id`'s loaded set (null: none), for the kernel's audit.
+pub fn loadedSet(id: usize) -> ?*processors.Mask { return @atomicLoad(?*processors.Mask, &loadedIn[id], acquire) }
 
 pub fn allFrames() -> *Frames { return &frames }
 
@@ -574,28 +604,67 @@ pub const Space = struct {
     // `set` is the space's loaded set (its process's Process.loaded; null
     // for the boot tables): the processors whose CR3 is this space. This
     // is the one function that writes CR3 (Space.flush writes the same
-    // root again), so it keeps the sets: the processor leaves the set it
-    // was in and joins `set`. With no PCID a CR3 write drops every user
-    // translation, so a processor in a set may hold translations of that
-    // space, and one in none holds none (SMART-RUNTIME.md 1.7). The
-    // argument is not optional, so no caller can leave the sets behind.
-    // Whether the processor is all `set` holds now: true where nothing
-    // changed (the space was loaded already) or `set` has no other (or is
-    // none); false where it loaded the tables and another processor is in
-    // `set` too, which is right for a process whose threads run there and
-    // wrong for one with a single thread (Process.checkLoaded).
-    pub fn activate(self: Self, set: ?*processors.Mask) -> bool {
+    // root again), so it keeps the sets: the processor joins `set`, loads
+    // the tables and then leaves the set it was in, each by a locked
+    // instruction. In this order: a processor in no set holds no
+    // translation of the space (with no PCID a CR3 write drops every user
+    // translation, SMART-RUNTIME.md 1.7) and does not use its tables, so
+    // a process whose set is empty can go. The argument is not optional,
+    // so no caller can leave the sets behind. For a processor that has the
+    // kernel (`load` is for one that has not). The address of the set it
+    // left; 0 where it left none: the process of that one may wait for its
+    // processors to leave (Scheduler.quitSpace).
+    pub fn activate(self: Self, set: ?*processors.Mask) -> usize {
         const id = cpu.Cpu.id()
         if id >= layout.Memory.MAX_CPUS {
             unsafe { cpu.Cpu.usePageTables(self.root) }
-            return true
+            return 0
         }
-        if active[id] == self.root { return true }
+        if active[id] == self.root { return 0 }
+        if set != null && @intFromPtr(set.?) != setOf(id) { _ = set.?.enter(id) }
+        return self.swap(set, id)
+    }
+
+    // The same for processor `id` without the kernel, which switches to a
+    // thread of the space's process: BARRED, and nothing is loaded, where
+    // the kernel's holder changes the space right now (`bar`): then the
+    // thread waits for the kernel (scheduler.mlx).
+    pub const BARRED: usize = 1
+
+    pub fn load(self: Self, set: *processors.Mask, id: usize) -> usize {
+        if active[id] == self.root { return 0 }
+        if @intFromPtr(set) != setOf(id) {
+            _ = set.enter(id)
+            // (A locked instruction, then the look: `bar`.)
+            const now = @atomicLoad(usize, &barred, seq_cst)
+            if now != 0 && (now == @intFromPtr(set) || now == EVERY_SPACE) {
+                _ = set.quit(id)
+                return BARRED
+            }
+        }
+        return self.swap(set, id)
+    }
+
+    // Processor `id` leaves the space it is in, for the boot tables: the
+    // set it left (0: it was in none).
+    pub fn leave(id: usize) -> usize {
+        const tables = boot()
+        return if active[id] == tables.root { 0 } else { tables.swap(null, id) }
+    }
+
+    fn setOf(id: usize) -> usize { return if loadedIn[id] == null { 0 } else { @intFromPtr(loadedIn[id].?) } }
+
+    // The tables loaded by processor `id`, which is in `set` already, and
+    // the set it was in left.
+    fn swap(self: Self, set: ?*processors.Mask, id: usize) -> usize {
+        const left = setOf(id)
+        const joined = if set == null { 0 } else { @intFromPtr(set.?) }
         active[id] = self.root
-        const alone = processors.Mask.move(loadedIn[id], set, id)
-        loadedIn[id] = set
+        @atomicStore(?*processors.Mask, &loadedIn[id], set, release)
         unsafe { cpu.Cpu.usePageTables(self.root) }
-        return alone
+        if left == 0 || left == joined { return 0 }
+        _ = unsafe { @ptrFromInt(*processors.Mask, left) }.quit(id)
+        return left
     }
 
     fn entries(table: usize) -> [*]usize { return unsafe { @ptrFromInt([*]usize, layout.Memory.virtual(table)) } }

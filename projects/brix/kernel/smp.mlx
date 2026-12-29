@@ -361,7 +361,11 @@ pub fn waited() -> *Waits { return &waits }
 // interrupt is what makes a process ready, or sets a deadline): it is
 // never "nothing" while something waits. A deadline is no event: until
 // it comes the hint holds, then a tick looks. (Where one processor runs
-// the kernel nobody reads it, and it is not worked out: trap.mlx.)
+// the kernel nobody reads it, and it is not worked out: trap.mlx.) A
+// thread made ready, or a deadline set, without the kernel says so with a
+// full fence before it reads the hint, and who says "nothing" looks again
+// after it said it, a full fence between (Scheduler.nothingUntil): one of
+// the two sees the other.
 var mayRun: bool = true
 var quietUntil: usize = 0
 
@@ -375,6 +379,11 @@ pub fn quietTick() -> bool {
 
 // A process waits to run (until a time slice's end finds otherwise).
 pub fn noteChange() -> void { @atomicStore(bool, &mayRun, true, release) }
+
+// The same for a processor without the kernel, which made a thread ready
+// or set a deadline: written only where the hint says otherwise. (The
+// caller made a full fence since: nothingUntil.)
+pub fn raise() -> void { if !mayRunHint() { noteChange() } }
 
 // Whether the hint says a process may wait to run.
 pub fn mayRunHint() -> bool { return @atomicLoad(bool, &mayRun, acquire) }
@@ -514,6 +523,9 @@ pub fn unlockToUser() -> void { letGo(true) }
 fn letGo(user: bool) -> void {
     lockDepth -= 1
     if lockDepth != 0 { return }
+    // (A space changed in this hold is anybody's to come into again:
+    // memory.bar.)
+    memory.unbar()
     const now = cpu.Cpu.timestamp()
     const all = counters.all()
     // (A hold begins and ends on this processor, whose counter the
@@ -705,7 +717,8 @@ const LONGEST: usize = 1000000000
 // The processor whose timer is set for a wait's deadline (+ 1; 0: none),
 // and that deadline: one processor wakes for it, not every idle one (seven
 // that wake for one process's frame only queue for the kernel to find it
-// taken).
+// taken). `arm` writes them, with the kernel, the deadline while the first
+// says none; `covered` reads them without it too.
 var waker: usize = 0 // (per run)
 // Each processor: a fire of its timer set for a deadline is still to be
 // taken (disarm).
@@ -743,7 +756,7 @@ pub fn arm(deadline: usize) -> usize {
     if !found.usable || found.timerTicks == 0 { return Armed.NOT }
     if deadline == 0 { return quiet() }
     const now = clock.system().monotonic()
-    if covered(deadline, now) { return quiet() }
+    if covered(current, deadline, now) { return quiet() }
     var left: usize = if deadline > now { deadline - now } else { 0 }
     if left < SHORTEST { left = SHORTEST }
     if left > LONGEST { left = LONGEST }
@@ -756,8 +769,9 @@ pub fn arm(deadline: usize) -> usize {
     // kernel, trap after trap.)
     put(LVT_TIMER, @intCast(u32, layout.Vector.LAPIC_TIMER))
     put(TIMER_INITIAL, @intCast(u32, ticks))
-    waker = current + 1
-    wakerDeadline = deadline
+    _ = @atomicRmw(usize, &waker, xchg, 0, seq_cst)
+    @atomicStore(usize, &wakerDeadline, deadline, release)
+    @atomicStore(usize, &waker, current + 1, release)
     return Armed.ONCE
 }
 
@@ -769,12 +783,25 @@ fn quiet() -> usize {
     return Armed.QUIET
 }
 
-// Whether another processor's timer is set for a time no later than
-// `deadline` and still to come (`now`: the clock): then that one wakes
-// and looks, this one need not. (One whose time has passed has woken, or
-// went on with a process without its timer: it counts no more.)
-fn covered(deadline: usize, now: usize) -> bool {
-    return waker != 0 && waker != current + 1 && wakerDeadline <= deadline && (wakerDeadline >= now || now - wakerDeadline < SLICE)
+// Whether another processor's timer than `me`'s is set for a time no
+// later than `deadline` and still to come (`now`: the clock): then that
+// one wakes and looks, this one need not. (One whose time has passed has
+// woken, or went on with a process without its timer: it counts no more.
+// The two words are one processor's when the first reads the same after
+// the second.)
+fn covered(me: usize, deadline: usize, now: usize) -> bool {
+    const who = @atomicLoad(usize, &waker, acquire)
+    if who == 0 || who == me + 1 { return false }
+    const until = @atomicLoad(usize, &wakerDeadline, acquire)
+    if @atomicLoad(usize, &waker, acquire) != who { return false }
+    return until <= deadline && (until >= now || now - until < SLICE)
+}
+
+// Processor `id`'s timer is set for no deadline any more: said before it
+// reads which is the soonest (whoever sets a sooner one after that finds
+// it covered by nobody). With the kernel or without it.
+pub fn wakesNoMore(id: usize) -> void {
+    if @atomicLoad(usize, &waker, monotonic) == id + 1 { _ = @cmpxchgStrong(usize, &waker, id + 1, 0, seq_cst, monotonic) }
 }
 
 // After the halt: the deadline is this processor's no more (it looks now,
@@ -795,7 +822,7 @@ pub fn disarm(armed: usize) -> void {
         const vector = layout.Vector.LAPIC_TIMER
         if armed == Armed.ONCE && get(IRR + (vector / 32) * 0x10) & (@intCast(u32, 1) << @intCast(u5, vector % 32)) != 0 { stale.at(current).* = true }
     }
-    if waker == current + 1 { waker = 0 }
+    wakesNoMore(current)
 }
 
 // Processor `id`'s time slice ended while nothing waits to run (trap.mlx,
@@ -817,16 +844,28 @@ pub fn staleTick() -> bool {
     return was
 }
 
-// This processor goes on with a process while a wait has a `deadline`
+// Processor `id` goes on with a process while a wait has a `deadline`
 // (0: none) and no processor's timer is set for it (this one's was, or
 // the wait is new): an idle one is woken, which sets its own on its way
-// back to the halt.
-pub fn cover(deadline: usize) -> void {
+// back to the halt. (With the kernel or without it: the wait is in the
+// heap before this looks, and a processor whose timer is set no more
+// (disarm, wakesNoMore), or that is about to halt, looks at the heap after
+// it said so.)
+pub fn cover(id: usize, deadline: usize) -> void {
     if deadline == 0 || !found.usable || found.timerTicks == 0 { return }
-    if waker == current + 1 { waker = 0 }
-    const now = clock.system().monotonic()
-    if covered(deadline, now) { return }
-    _ = wakeOne(current)
+    @fence(seq_cst)
+    if covered(id, deadline, clock.system().monotonic()) { return }
+    _ = wakeOne(id)
+}
+
+// Processor `id` set the soonest of all deadlines, `deadline`, without the
+// kernel, and goes on with another thread: the slices' ends are told, and
+// an idle processor's timer covers it. (It is in the heap before this
+// looks, a full fence between: nothingUntil, cover.)
+pub fn sooner(id: usize, deadline: usize) -> void {
+    @fence(seq_cst)
+    raise()
+    cover(id, deadline)
 }
 
 // Whether the devices may raise their interrupts as messages:
@@ -1514,7 +1553,11 @@ pub fn flushHere(id: usize) -> void {
 // kernel is let go. The change's number, and in `asked` whom it waits
 // for; 0 when no other processor has the space loaded (nothing was
 // asked: the change is over).
+// (The entries are written before the set is read, a full fence between:
+// a processor that comes into the set after it, without the kernel, loads
+// the tables after the entries were written.)
 pub fn noteFlush(loaded: *const Mask, asked: *Mask) -> usize {
+    @fence(seq_cst)
     asked.* = loaded.*
     asked.unset(current)
     if asked.isEmpty() { return 0 }

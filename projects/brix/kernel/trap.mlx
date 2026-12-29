@@ -34,6 +34,8 @@ const scheduler = @import("./scheduler.mlx")
 const system = @import("./linux/system.mlx")
 const native = @import("./native/calls.mlx")
 const call = @import("./call.mlx")
+const words = @import("./words.mlx")
+const Way = words.Way
 const status_module = @import("./status.mlx")
 const shell = @import("./shell.mlx")
 const wait = @import("./wait.mlx")
@@ -164,6 +166,18 @@ pub export fn brix_trap(address: usize) -> void {
         nmiMet = true
         return
     }
+    // A call on a word of memory (a wait, a wake, a requeue, a yield: a
+    // lock's and a park's way into the kernel) is made without the
+    // kernel's lock, the switch to the next thread too (words.mlx).
+    const way = if call { words.call(frame, id) } else { Way.OTHER }
+    if way == Way.DONE {
+        smp.backToUser(id)
+        return
+    }
+    if way > Way.OLD {
+        finishWord(frame, id, way)
+        return
+    }
     if ownTick {
         if !smp.lockForTick(id, entered) {
             smp.tickAlone(id)
@@ -178,7 +192,8 @@ pub export fn brix_trap(address: usize) -> void {
     // is the call's, an interrupt in a driver's wait the call's or the
     // idle loop's that waits): a system call, a program's fault, or an
     // interrupt (a device's, a tick, an IPI, a non-maskable one).
-    smp.holdFor(if call { Hold.CALL } else if frame.*.vector < Exception.COUNT && frame.*.vector != Exception.NMI { Hold.FAULT } else { Hold.INTERRUPT })
+    // (A call on a word that needs the kernel is counted apart.)
+    smp.holdFor(if way == Way.OLD { Hold.WORD } else if call { Hold.CALL } else if frame.*.vector < Exception.COUNT && frame.*.vector != Exception.NMI { Hold.FAULT } else { Hold.INTERRUPT })
     // (Whether this entry ends a time slice: what can run is looked at
     // again on the way out; any other may have made a process ready.)
     const sliceEnd = user && (frame.*.vector == layout.Vector.LAPIC_TIMER || Irq.of(frame.*.vector) == Irq.TIMER)
@@ -191,6 +206,38 @@ pub export fn brix_trap(address: usize) -> void {
     if user && archive.files().*.claims != 0 {
         if archive.files().begin(id) { notice |= unpackClaimed(id) } else if archive.files().*.busy != 0 { sleepForChunk(frame) }
     }
+    wayOut(frame, id, user, notice, sliceEnd)
+}
+
+// A call on a word that was made without the kernel's lock (words.call,
+// which answered `way`), and what waits for the kernel after it: the
+// caller's thread sleeps and there was none to take, so that this
+// processor looks for one as an idle one does (its wait for the lock is
+// an idle processor's too); or the thread it goes on with has to take an
+// event, was ended, or has a space that was being changed.
+fn finishWord(frame: *Frame, id: usize, way: usize) -> void {
+    const table = scheduler.processes()
+    const idle = way == Way.IDLE
+    if idle { smp.halts(id, true) }
+    smp.lockAt(id, cpu.Cpu.timestamp())
+    if idle { smp.halts(id, false) }
+    smp.holdFor(if idle { Hold.IDLE } else { Hold.CALL })
+    smp.at(if idle { smp.Waits.IDLE } else { (table.processAt(id).*.pid << 32) | smp.Waits.SYSTEM_CALL | (native.NATIVE_BASE + native.Call.MEMORY_WAIT) })
+    table.settleOwed(id)
+    if idle {
+        next(frame, table.switchTo(frame))
+    } else if way == Way.BARRED {
+        table.enterSpace(id)
+    }
+    wayOut(frame, id, true, if idle { 0 } else { @intCast(usize, table.threadAt(id).*.notice) }, false)
+}
+
+// The way out of every entry that has the kernel, after what it is for:
+// back to where `frame` says, `user` mode or the kernel's idle halt or a
+// driver's wait, on processor `id`. `notice`: what the running thread's
+// record said as the entry came, and whether it waits for a change of its
+// space now; `sliceEnd`: the entry ends a time slice.
+fn wayOut(frame: *Frame, id: usize, user: bool, notice: usize, sliceEnd: bool) -> void {
     // The thread this processor ran was ended meanwhile (its process
     // ended on another processor, which sent the interrupt that brought
     // this one here), or its process was stopped: it gives way. (Its

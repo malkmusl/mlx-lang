@@ -108,10 +108,10 @@ fn op1(number: usize, a1: usize) -> isize {
         s.body("pub fn unmapNow(self: *Self, address: usize, length: usize) -> void {")
         s.body("pub fn releaseMemory(self: *Self) -> void {")
         s.body("pub fn releaseNodes(self: *Self) -> void {")
-        s.body("pub fn checkLoaded(self: *Self, id: usize) -> void {")
+        s.body("pub fn awaitLeft(self: *const Self) -> void {")
         s.end("\npub var simLow: usize = 0\npub var simHigh: usize = 0\n")
     with Source(root, "memory.mlx") as s:
-        s.body("pub fn activate(self: Self, set: ?*processors.Mask) -> bool {", "return true")
+        s.body("pub fn activate(self: Self, set: ?*processors.Mask) -> usize {", "return 0")
     with Source(root, "vfs.mlx") as s:
         s.body("pub fn retain(self: *Self, index: usize) -> void {")
         s.body("pub fn release(self: *Self, index: usize) -> void {")
@@ -124,7 +124,7 @@ fn op1(number: usize, a1: usize) -> isize {
         s.body("pub fn unlockToUser() -> void {")
         s.body("pub fn poke(id: usize) -> void {", "simPokes |= @intCast(usize, 1) << @intCast(u6, id)")
         s.body("pub fn wakeOne(me: usize) -> bool {", "return false")
-        s.body("pub fn cover(deadline: usize) -> void {")
+        s.body("pub fn cover(id: usize, deadline: usize) -> void {")
         s.body("pub fn arenaMark() -> usize {", "return 0")
         s.body("pub fn arenaRelease(mark: usize) -> void {")
         s.body("fn get(offset: usize) -> u32 {", "return 0")
