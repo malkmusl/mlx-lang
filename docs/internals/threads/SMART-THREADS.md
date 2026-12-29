@@ -6635,8 +6635,10 @@ where it was built another way:
   came in, none was left for its id or for want of room. Else, and where
   half of the processors or fewer are asked, a command each. A processor
   that was not asked ends the interrupt; one that is stopped has its
-  interrupts off. An idle one goes through the pass under the big lock
-  once until (4)'s idle loop is there. In x2APIC mode every command is
+  interrupts off. An idle one would go through the pass under the big
+  lock once, so a command each it is as long as a processor idles
+  (`smp.someIdle`); with (4)'s idle loop, which goes back to its halt
+  without the lock, that condition goes. In x2APIC mode every command is
   written behind an MFENCE and an LFENCE (`cpu.Msr.post`): the register
   does not wait for the stores before it, and an interrupt that came
   before what it is about (a flush asked, a hold) would find nothing to

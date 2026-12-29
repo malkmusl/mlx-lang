@@ -418,7 +418,7 @@ has the space loaded before the frame, or the page, is used again
 (smp.mlx: Vector.FLUSH and an epoch each processor answers, by dropping
 the change's pages one by one up to 32, everything of the space above
 that; one interrupt to all processors where more than half of them are
-asked; memory.mlx: held entries; process.mlx: `Change`, eight a process): an unmap keeps
+asked and none idles; memory.mlx: held entries; process.mlx: `Change`, eight a process): an unmap keeps
 its frames until every one answered; a page dropped in place, a
 copy-on-write break and a branch hold the calling thread on its way out
 of the kernel, the kernel let go; a write of the kernel's own completes

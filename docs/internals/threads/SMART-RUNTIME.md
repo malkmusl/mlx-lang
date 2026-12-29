@@ -836,7 +836,7 @@ to user mode is held; nothing gives up.
    it wakes (`scheduler.mlx:670-672`); the shorthand comes with an idle
    loop that goes back to its halt without the lock, in K5. (Built in
    step 27, ahead of that loop, for changes that more than half of the
-   running processors are asked for.)
+   running processors are asked for, while none of them idles.)
 
 The item is **complete** when `flushedAt >= N` for every processor in T:
 each took a request set after step 2, read the epoch after that, and

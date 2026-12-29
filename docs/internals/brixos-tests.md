@@ -320,7 +320,8 @@ kernel unpacks only the chunks that are read or run.
   everything of the space above that or when more changes came than are
   written down, nothing for a space the processor has not loaded; one
   command to all the others where more than half are asked and every
-  processor of the machine is known to run this kernel, else one to each,
+  processor of the machine is known to run this kernel and none idles,
+  else one to each,
   in both modes of the local APIC (x2APIC's command register behind the
   two fences it needs); on four threads, a processor that another one has
   stand still while a display's mode is set: it answers what was asked of
