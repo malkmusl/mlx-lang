@@ -34,7 +34,8 @@
 #     in the head of an `if`, `while`, `for` or `match` begins its body),
 #     block_values_runtime and block_captures_runtime (captures and results
 #     of every kind), owned_list_each_runtime (std.owned.List's `each` and
-#     `eachMut`).
+#     `eachMut`), sync_lazy_block_runtime (std.sync's `Once.call`,
+#     `Lazy.get` and `Lazy.tryGet`).
 #
 #   tests/run_blocks.sh [compiler]
 set -euo pipefail
@@ -137,6 +138,7 @@ runs block_heads_runtime
 runs block_values_runtime
 runs block_captures_runtime
 runs owned_list_each_runtime
+runs sync_lazy_block_runtime
 
 # ---------------------------------------------------------------------------
 # What a block may be used for.

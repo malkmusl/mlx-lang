@@ -5830,9 +5830,9 @@ boots eleven of them, was waiting for its turn when runs in QEMU were stopped
   Linux the window around the frame of the first typed lock the thread
   whose id is the process's takes). A thread std did not start is not
   checked. A trap is std.crash's `fail`: the report, status 1.
-- **What the language has not got yet**: no blocks (step 20:
-  `Once.callFn`, `Lazy.getFn`, `std.sync.lazyTryGetFn`); a method takes
-  no `comptime` parameter (`Ref(T).alloc(&region)`, `ref.get(&region)`
+- **What the language has not got yet**: no blocks (`Once.call`,
+  `Lazy.get` and `Lazy.tryGet` took functions until step 20); a method
+  takes no `comptime` parameter (`Ref(T).alloc(&region)`, `ref.get(&region)`
   for the interface's `region.alloc(T)`, `region.get(ref)`).
 - **Three rules of the compiler came with it.** A cast that only changes
   an address's class makes no instruction, so a redeclaration changes no

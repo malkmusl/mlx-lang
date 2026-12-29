@@ -971,7 +971,7 @@ there). Step 7 is on master (#47).
 
 In: the brixOS seam (wait.brixos.mlx on memory_wait, memory_wake,
 thread_yield; pages.brixos.mlx delegates, `release` one call);
-`std.sync` (`std/src/sync.mlx`: the word layer, `Lock`, `Once.callFn`;
+`std.sync` (`std/src/sync.mlx`: the word layer, `Lock`, `Once`;
 the four lock copies of sql, fontconfig, shaping and collation call it
 through one-`return` wrappers, so the inliner keeps a lock one call;
 sql's `threadId()` on brixOS is thread_self, asked once per thread and

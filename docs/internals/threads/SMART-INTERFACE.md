@@ -484,11 +484,10 @@ pub const LEAF: u16 = 0xFFFF
 As built (steps 8 and 19; `spec/04-stdlib/sync.xml` is the text): a word
 is a `@shared(*u32)`; `wait` has no deadline and answers nothing (its
 caller looks at the word again), `wake` answers nothing and is a plain
-function. A method takes no `comptime` parameter and there are no blocks
-yet, so `Region.alloc(T)` and `get(ref)` are `Ref(T).alloc(&region)`,
-`ref.get(&region)`, `getMut` and, of a FrozenRegion, `getFrozen`; `call`,
-`get` and `tryGet` are `Once.callFn`, `Lazy.getFn` and
-`std.sync.lazyTryGetFn` until step 20. `Mutex`, `RwLock` and `Lazy` have
+function. A method takes no `comptime` parameter, so `Region.alloc(T)` and
+`get(ref)` are `Ref(T).alloc(&region)`, `ref.get(&region)`, `getMut` and,
+of a FrozenRegion, `getFrozen`; `call`, `get` and `tryGet` take their
+blocks since step 20. `Mutex`, `RwLock` and `Lazy` have
 a `deinit` that ends the value they hold. A `Box` is one word, and its
 block begins with a count and its `SharedAllocator`, as `Shared`'s and
 `Frozen`'s do. `PiMutex` and `PiCondition` are `unsafe fn`s with no
@@ -497,7 +496,7 @@ level.
 | Type | Markers | Class | Members | Kind, level |
 |---|---|---|---|---|
 | `Lock` (untyped) | a plain struct of one `u32` until L3, then its word is `@shared` | shared | `lock(self: *const Lock) -> void`, `unlock(self: *const Lock) -> void`, `tryLock(self: *const Lock) -> bool` | `lock` is `blocking(bounded)`; no level, no guard: for trusted code that guards plain state inside `unsafe` |
-| `Once` | `@sealed(@noncopy(struct))`, `init() -> Once` one `return` of a literal | shared | `blocking(bounded) call(self: *const Once, init: @Block(fn() -> void)) -> void` (`callFn(self, f: fn() -> void)` before L5) | leaf; T1: its block runs under a leaf guard |
+| `Once` | `@sealed(@noncopy(struct))`, `init() -> Once` one `return` of a literal | shared | `blocking(bounded) call(self: *const Once, init: @Block(fn() -> void)) -> void` | leaf; T1: its block runs under a leaf guard |
 | `Lazy(T)` | the same | shared | `init() -> Self`; `blocking(bounded) get(self: *const Self, make: @Block(fn() -> T)) -> @immutable(*const T)`; `blocking(bounded) tryGet(self: *const Self, make: @Block(fn() -> !T)) -> !@immutable(*const T)` (on an error the `Lazy` stays empty and the next call tries again) | leaf; T1 as `Once`. T holds no LOCAL address. For a module-level `Lazy` the result is static. T's own `@shared` places are reached through the result (a `Channel` in a `Lazy` is sent on through it) |
 | `Mutex(T, level)` (`comptime level: u16`) | `@sealed(@noncopy(struct))`; state and data are `@shared` places | shared | `init(value: T) -> Self` (one `return` of a literal); `blocking(bounded) lock(self: *const Self) -> Guard(T, level)`; `tryLock(self: *const Self) -> TryGuard(T, level)`; `into(self: Self) -> T` | level; `Mutex(T, LEAF)` is a leaf |
 | `Guard(T, level)` | `@local(@sealed(@noncopy(struct)))`, `pub const lockLevel: u16 = level`, `deinit` unlocks | local | `data(self: *Self) -> *T`; `read(self: *const Self) -> *const T` | never a field, element or payload |
