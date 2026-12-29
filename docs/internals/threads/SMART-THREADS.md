@@ -6633,7 +6633,11 @@ where it was built another way:
   half of the processors or fewer are asked, a command each. A processor
   that was not asked ends the interrupt; one that is stopped has its
   interrupts off. An idle one goes through the pass under the big lock
-  once until (4)'s idle loop is there.
+  once until (4)'s idle loop is there. In x2APIC mode every command is
+  written behind an MFENCE and an LFENCE (`cpu.Msr.post`): the register
+  does not wait for the stores before it, and an interrupt that came
+  before what it is about (a flush asked, a hold) would find nothing to
+  do.
 - **Global pages** play no part: no table of the kernel's sets the G bit,
   so CR4.PGE, which the firmware may leave set, has nothing to keep, and
   INVLPG and the CR3 writes reach every translation.

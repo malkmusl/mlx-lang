@@ -321,7 +321,8 @@ kernel unpacks only the chunks that are read or run.
   written down, nothing for a space the processor has not loaded; one
   command to all the others where more than half are asked and every
   processor of the machine is known to run this kernel, else one to each,
-  in both modes of the local APIC; and the setting
+  in both modes of the local APIC (x2APIC's command register behind the
+  two fences it needs); and the setting
   `/system/settings/translation-tags` over several starts: `on` left in
   it is never followed by a start, which empties the file.
 - `tests/926_kernel_chunk_waits_runtime.mlx`: a fault on a chunk that
