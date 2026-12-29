@@ -1774,8 +1774,15 @@ part (1)" says what differs from the plan). Branch wt-pc-kernel,
   930_kernel_wait_list_cases_runtime.mlx,
   930_kernel_wait_lists_runtime.mlx,
   931_kernel_wait_lists_processors_runtime.mlx. Each statement that notes
-  a list was taken out in turn: the tests fail for every one but those
-  whose object is noted a second time in the same entry.
+  a list, or looks at the noted ones, was taken out in turn (some 60): the
+  tests fail for all but 19. For 18 of those the reading says why nothing
+  is missed: the object is noted again in the same entry, the noted lists
+  are looked at again right after, or nobody can wait for it there any
+  more. The last one is in tcp.mlx's `finishedNow`
+  (the far end resets a connection, or it times out): the tests' machine
+  has no network, so a thread that waits for such a socket is not tested.
+- With eight processors in place of four (the constant CPUS changed in a
+  copy) the random runs pass too.
 - threadtest's case `waits` (19 lines; tools/check_brix_threads.sh asks
   for 104 a count now, 100 above 8 processors) builds and has not run.
 
