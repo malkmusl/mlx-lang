@@ -16,7 +16,13 @@
 #     says the same at -O0 and at -O3;
 #   - warned: the program compiles with exactly the expected warnings, the
 #     same at every level, and exits 13;
-#   - runs, at -O0, -O2 and -O3: compiled without a word, exit 13;
+#   - runs, at -O0, -O2 and -O3: compiled without a word, exit 13, with
+#     the pool of threads std chooses; and the one of -O2 again with one
+#     worker, with seven, held to one processor, in a debug run
+#     (MLX_THREAD_CHECK=1) and watched for blocks nobody gave back
+#     (MLX_LEAK_CHECK=1), three times each: a race shows in some runs only.
+#     It compiles without a word for brixOS, and for aarch64, where the
+#     tasks run each at its spawn (std/src/task/run.mlx);
 #   - traps, at the same levels: compiled without a word, ended by its
 #     crash report with the reason given here, and not by a status of its
 #     own;
@@ -135,7 +141,8 @@ built() {
     fi
 }
 
-# runs NAME: tests/threads/NAME.mlx compiles without a word and exits 13.
+# runs NAME: tests/threads/NAME.mlx compiles without a word and exits 13,
+# whatever threads run its tasks.
 runs() {
     local name=$1 level status
     for level in -O0 -O2 -O3; do
@@ -144,6 +151,38 @@ runs() {
         "$work/$name$level" || status=$?
         if [[ $status -eq 13 ]]; then pass "$name $level"; else fail "$name $level exited $status"; fi
     done
+    if [[ -x "$work/$name-O2" ]]; then on_every_pool "$name" "$work/$name-O2"; fi
+    for level in x86_64-brixos aarch64-linux; do
+        status=0
+        "$compiler" --quiet --target="$level" "$t/$name.mlx" -o "$work/other" > "$work/said" 2>&1 || status=$?
+        if [[ $status -eq 0 && ! -s "$work/said" ]]; then pass "$name for $level"; else fail "$name for $level: the compiler exited $status and said: $(cat "$work/said")"; fi
+    done
+}
+
+# on_every_pool NAME PROGRAM: PROGRAM exits 13 on pools of every kind, and
+# gives back every block of the heap. (A clean environment: std.leaks
+# reads the first 8 KiB of it.)
+one=$(taskset -pc $$ | sed 's/.*: //; s/[,-].*//')
+on_every_pool() {
+    local name=$1 program=$2 good=1 turn how status
+    for turn in 1 2 3; do
+        for how in MLX_TASK_WORKERS=1 MLX_TASK_WORKERS=7 one MLX_THREAD_CHECK=1 MLX_LEAK_CHECK=1; do
+            status=0
+            if [[ $how == one ]]; then
+                timeout 120 taskset -c "$one" "$program" > "$work/pool.out" 2>&1 || status=$?
+            else
+                timeout 120 env -i PATH="$PATH" XDG_STATE_HOME="$work/state" XDG_RUNTIME_DIR="$work/runtime" "$how" "$program" > "$work/pool.out" 2>&1 || status=$?
+            fi
+            if [[ $status -ne 13 ]]; then
+                echo "     $how: exited $status: $(head -c 600 "$work/pool.out")"
+                good=0
+            elif [[ $how == MLX_LEAK_CHECK=1 && -s "$work/pool.out" ]] && ! grep -q ': no leaks; ' "$work/pool.out"; then
+                echo "     $how: $(head -c 600 "$work/pool.out")"
+                good=0
+            fi
+        done
+    done
+    if [[ $good -eq 1 ]]; then pass "$name on every pool"; else fail "$name on every pool"; fi
 }
 
 # traps NAME WORDS: tests/threads/NAME.mlx compiles without a word and ends
@@ -173,6 +212,7 @@ runs task_error_cancels_runtime
 runs task_error_handled_runtime
 runs task_cancel_before_start_runtime
 runs task_arena_runtime
+runs task_allocates_runtime
 traps task_joined_twice_trap "std.task: a task was joined that had been joined already"
 
 # ---------------------------------------------------------------------------

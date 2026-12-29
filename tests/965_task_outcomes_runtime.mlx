@@ -1,0 +1,270 @@
+// What a scope and a loop of std.task answer when their tasks run at the
+// same time (spec/04-stdlib/task.xml, Failure, Cancelling, Loops):
+//   - the error of a task nobody joined is the scope's answer also where
+//     the body handed on the `Cancelled` that a join told it, which came of
+//     that error; a body's own error stays the answer;
+//   - of several errors the one that came first in time;
+//   - a deadline cancels: a queued task does not begin after it, a scope
+//     that ends after it answers Cancelled, and so does a loop's caller;
+//   - a scope that gives its value although the one around it was
+//     cancelled has told nobody: the next check point does;
+//   - `parallel_try` answers its item's error, never the Cancelled the
+//     others were ended with; one that answers a cancel from outside has
+//     told its task, which ends cancelled and not failed;
+//   - a grain given to a scope holds for the loops in its tasks;
+//   - every item and every task sees a workerIndex below workerRows, and
+//     no two threads at once the same.
+// Many rounds each: which thread is first differs. Exits 13.
+const task = @import("std.task")
+const std = @import("std")
+
+const Failure = error { Broken, Later, Own }
+
+var gate: @shared(u32) = 0
+
+fn read(place: @shared(*u32)) -> u32 { return @atomicLoad(u32, place, acquire) }
+
+fn put(place: @shared(*u32), value: u32) -> void { @atomicStore(u32, place, value, release) }
+
+// Until `place` holds at least `value`, or the scope is cancelled.
+fn until(place: @shared(*u32), value: u32) -> !void {
+    while read(place) < value {
+        try task.checkpoint()
+        @pause()
+    }
+}
+
+fn number(outcome: !u32) -> u32 {
+    match outcome {
+        Failure.Broken => { return 101 }
+        Failure.Later => { return 102 }
+        Failure.Own => { return 103 }
+        task.Error.Cancelled => { return 104 }
+        else => { return 100 }
+    }
+}
+
+// The task on the left never ends by itself: the one on the right fails
+// and so cancels it. The body joins the left one first.
+fn siblings() -> !u32 {
+    return try task.scope(u32) |s| {
+        const left = s.spawn(u32) {
+            while true {
+                try task.checkpoint()
+                @pause()
+            }
+            return 1
+        }
+        const right = s.spawn(u32) { return Failure.Broken }
+        return try left.join() + try right.join()
+    }
+}
+
+fn bodysOwn() -> !u32 {
+    return try task.scope(u32) |s| {
+        const bad = s.spawn(void) { return Failure.Broken }
+        if bad.wait() != task.State.failed { return 1 }
+        return Failure.Own
+    }
+}
+
+// The second fails after the first has: it waits for its state.
+fn firstInTime() -> !u32 {
+    put(&gate, 0)
+    return try task.scopeAll(u32) |s| {
+        _ = s.spawn(void) {
+            try until(&gate, 1)
+            return Failure.Later
+        }
+        const early = s.spawn(void) { return Failure.Broken }
+        if early.wait() != task.State.failed { return 1 }
+        put(&gate, 1)
+        return 2
+    }
+}
+
+fn soon(nanoseconds: u64) -> task.Options {
+    var options = task.Options.default()
+    options.deadline = @intCast(u64, std.time.monotonicNanoseconds()) + nanoseconds
+    return options
+}
+
+fn passes(deadline: u64) -> void { while @intCast(u64, std.time.monotonicNanoseconds()) <= deadline { @pause() } }
+
+fn deadlines(begun: @shared(*u32)) -> !u32 {
+    const options = soon(200000)
+    const late = options.deadline
+    return try task.scopeWith(options, u32) |s| {
+        passes(late)
+        const never = s.spawn(void) { _ = @atomicRmw(u32, begun, add, 1, monotonic) }
+        if never.wait() != task.State.cancelled { return 1 }
+        return 2
+    }
+}
+
+// Nobody asks before the end.
+fn endsLate() -> !u32 {
+    const options = soon(100000)
+    const late = options.deadline
+    return try task.scopeWith(options, u32) |s| {
+        _ = s.spawn(void) { passes(late) }
+        return 2
+    }
+}
+
+fn loopsLate(items: []u32) -> !u32 {
+    const options = soon(100000)
+    const late = options.deadline
+    return try task.scopeWith(options, u32) |s| {
+        passes(late)
+        task.parallel_for(items) |item| { item.* += 1 }
+        return 2
+    }
+}
+
+// The inner scope handles its task's error and has a value, though the
+// outer one is cancelled by then.
+fn untold() -> !u32 {
+    return try task.scope(u32) |outer| {
+        outer.cancel()
+        return 7
+    }
+}
+
+fn withinCancelled() -> !u32 {
+    put(&gate, 0)
+    var seen: u32 = 0
+    try task.scope(void) |outer| {
+        const inner = outer.spawn(u32) {
+            const value = try task.scope(u32) |s| {
+                const bad = s.spawn(void) { return Failure.Broken }
+                _ = bad.wait()
+                put(&gate, 1)
+                while read(&gate) != 2 { @pause() }
+                return 5
+            }
+            if value != 5 { return 1 }
+            try task.checkpoint()
+            return 2
+        }
+        while read(&gate) != 1 { @pause() }
+        outer.cancel()
+        put(&gate, 2)
+        seen = if inner.wait() == task.State.cancelled { 1 } else { 2 }
+        if outer.failed() != 0 { seen = 3 }
+    }
+    return seen
+}
+
+fn tries(items: []u32, bad: u32) -> !u32 {
+    try task.parallel_try(items) |item| {
+        try task.checkpoint()
+        if item.* == bad { return Failure.Broken }
+    }
+    return 1
+}
+
+// A task's loop is cut short by its scope's cancel: the task was told.
+fn triesUnderCancel(items: []u32) -> !u32 {
+    put(&gate, 0)
+    return try task.scope(u32) |s| {
+        const loop = s.spawn(void) {
+            var numbers: [64]u32 = undefined
+            for *each, i in numbers[0..] { each.* = @intCast(u32, i) }
+            try task.parallel_try(numbers[0..]) |item| {
+                put(&gate, 1)
+                while true {
+                    try task.checkpoint()
+                    @pause()
+                }
+            }
+        }
+        while read(&gate) != 1 { @pause() }
+        s.cancel()
+        if loop.wait() != task.State.cancelled { return 1 }
+        if s.failed() != 0 { return 2 }
+        return 3
+    }
+}
+
+const ROWS: usize = 1026
+var rows: @shared([1026]u32) = undefined
+var clashes: @shared(u32) = 0
+
+fn row() -> void {
+    const at = task.workerIndex()
+    if at >= task.workerRows() || at >= ROWS {
+        _ = @atomicRmw(u32, &clashes, add, 1, monotonic)
+        return
+    }
+    if @atomicRmw(u32, &rows[at], add, 1, acquire) != 0 { _ = @atomicRmw(u32, &clashes, add, 1, monotonic) }
+    var turns: usize = 0
+    while turns < 50 {
+        @pause()
+        turns += 1
+    }
+    _ = @atomicRmw(u32, &rows[at], sub, 1, release)
+}
+
+fn rowsHold(items: []u32) -> !bool {
+    task.parallel_for(items) |item| { row() }
+    try task.scope(void) |s| {
+        var each: usize = 0
+        while each < 40 {
+            _ = s.spawn(void) { row() }
+            each += 1
+        }
+    }
+    return read(&clashes) == 0
+}
+
+// The pieces a grain of one makes: every item is a call of its own, so a
+// thread that waits for another item of the loop is not in its way.
+fn grains() -> !bool {
+    if task.workerRows() < 3 { return true }
+    var options = task.Options.default()
+    options.grain = 1
+    put(&gate, 0)
+    try task.scopeWith(options, void) |s| {
+        _ = s.spawn(void) {
+            var pair = [2]u32{ 0, 1 }
+            task.parallel_for(pair[0..]) |item| { _ = @atomicRmw(u32, &gate, add, 1, acq_rel) }
+        }
+    }
+    return read(&gate) == 2
+}
+
+fn check() -> !u8 {
+    var items: [500]u32 = undefined
+    var round: usize = 0
+    while round < 100 {
+        for *item, i in items[0..] { item.* = @intCast(u32, i) }
+        const view = items[0..]
+        if number(siblings()) != 101 { return 1 }
+        if number(bodysOwn()) != 103 { return 2 }
+        if number(firstInTime()) != 101 { return 3 }
+        if round % 4 == 0 {
+            var begun: @shared(u32) = 0
+            if number(deadlines(&begun)) != 104 || read(&begun) != 0 { return 4 }
+            if number(endsLate()) != 104 { return 5 }
+            if number(loopsLate(view)) != 104 || items[499] != 499 { return 6 }
+        }
+        if try untold() != 7 { return 7 }
+        if try withinCancelled() != 1 { return 8 }
+        if number(tries(view, 250)) != 101 { return 9 }
+        if try tries(view, 9999) != 1 { return 10 }
+        if try triesUnderCancel(view) != 3 { return 11 }
+        if !try rowsHold(view) { return 12 }
+        if !try grains() { return 14 }
+        round += 1
+    }
+    return 13
+}
+
+pub fn main() -> u8 {
+    var code: u8 = 0
+    const outcome = run(&code)
+    return code
+}
+
+fn run(code: *u8) -> !void { code.* = try check() }

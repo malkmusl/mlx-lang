@@ -291,8 +291,8 @@ method that takes `self: Self` consumes its receiver and is called as
 
 ### 5.1 `std.task` (`std/src/task.mlx`, `std/src/task/*.mlx`; step L6 with a serial implementation, S3 the pool, S4 the smart parts)
 
-**Built in step 21**, with a serial implementation, but for
-`Scope.thread` (step 22), `Channel` and `pipeline`. The types a call can
+**Built in step 21**, on the pool since step 26 (x86_64; serial on
+aarch64), but for `Scope.thread` (step 22), `Channel` and `pipeline`. The types a call can
 tell need not be written (SMART-LANG 5): `s.spawn { ... }`,
 `task.parallel_for(xs) |*x| { ... }`. `spawnWith` takes a task's
 priority, kind, domain and affinity from its options; a deadline and a
@@ -327,7 +327,8 @@ pub blocking(join) fn scope(comptime T: type, body: @Scope(fn(*const Scope) -> !
 pub blocking(join) fn scopeAll(comptime T: type, body: @Scope(fn(*const Scope) -> !T)) -> !T
 pub blocking(join) fn scopeWith(options: Options, comptime T: type, body: @Scope(fn(*const Scope) -> !T)) -> !T
 pub fn checkpoint() -> Error!void       // Error.Cancelled once the running task's scope, or a scope around it, is cancelled
-pub fn workerIndex() -> usize           // 0 .. workers-1; the calling thread's slot outside the pool
+pub fn workerIndex() -> usize           // a worker's place; workerRows() - 1 on every thread outside the pool
+pub fn workerRows() -> usize            // the rows of a table with one for each thread that may run a scope's tasks
 pub fn configure(config: Config) -> void    // workers, energy mode: SMART-RUNTIME 2.3, 2.5
 
 pub blocking(join) fn parallel_for(comptime T: type, items: []T, body: @TaskEach(fn(*T) -> void)) -> void
@@ -356,7 +357,12 @@ Semantics both sides rely on:
 - `scope`: on return of the body it joins every task and thread of the
   scope. The result is the body's value; or the body's error (the scope
   is cancelled first); or, fail fast, the first error of a task nobody
-  joined (the siblings are cancelled); or `Error.Cancelled`. `scopeAll`
+  joined (the siblings are cancelled); or `Error.Cancelled`. A body's
+  `Error.Cancelled` gives way to such a task's error: with tasks at the
+  same time `try left.join()` answers `Cancelled` because `right` failed,
+  and the scope's answer is `right`'s error. (std.task tells it by a
+  `match`, so in a program with std.task no two errors have the same
+  number.) `scopeAll`
   does not cancel on a task's error and returns the first one after all
   ended; `Scope.failed()` counts them.
 - `spawn` never fails. **A task that cannot be queued runs inline, at
@@ -427,8 +433,9 @@ it (`@import("std.task.raw")`); a program takes 5.1. It has x86_64 now,
 on Linux and brixOS; elsewhere the serial implementation stays.
 
 ```
+pub const Place = enum(usize, nonexhaustive) { none = 0 }   // an address: a type of its own, see below
 pub const Run = fn(context: usize, result: usize) -> u32    // 0: ended with a result; else its error's number
-pub const Drop = fn(address: usize) -> void
+pub const Drop = fn(place: Place) -> void
 pub const Work = struct {
     run: Run
     context: usize          // where the context is now
@@ -451,6 +458,8 @@ fn result(task: Task) -> usize                              // of a DONE one, un
 unsafe fn took(task: Task) -> void                          // moved out: release does not drop it
 unsafe fn release(scope: *Scope, task: Task) -> void        // an ended one's record goes back
 unsafe blocking(join) fn close(scope: *Scope) -> u32        // joins the rest; the first failed one's error
+unsafe blocking(join) fn end(scope: *Scope) -> u32          // the same; the caller itself says when it hands Cancelled on
+unsafe fn setGrain(scope: *Scope, items: usize) -> void     // of loops that name none, in it and below it
 unsafe fn cancel(scope: *Scope) -> void
 fn isCancelled(scope: *Scope) -> bool
 fn failures(scope: *Scope) -> u32
@@ -461,13 +470,22 @@ unsafe blocking(join) fn over(range: *Range) -> u32         // parallel_*
 fn mark() -> usize    unsafe fn unwind(to: usize) -> void   // the arena's fill, and back to it
 fn configure(workers: usize, retire: usize) -> void         // 0, 0: MLX_TASK_WORKERS or the processors, a second
 fn limit(most: usize) -> void                               // the bound on workers; 0: none, every task inline
-fn workers() -> usize    fn index() -> usize    fn figures(into: *Figures) -> void
+fn workers() -> usize    fn index() -> usize    fn rows() -> usize    fn figures(into: *Figures) -> void
 fn holdThieves(hook: ?fn(entry: u64) -> void) -> void       // a test's: called between a steal and its claim
 ```
 
 What each side keeps to:
 
-- **The scope** is 96 bytes in the caller's frame that nobody moves
+- **The two implementations**: `std/src/task/raw.mlx`, the pool, on
+  x86_64, and `std/src/task/run.mlx`, each task at its spawn, where std
+  has no threads (aarch64). `std/src/task.mlx` takes one of them when it
+  is compiled. What both speak of, `Work`, `Range` and the types of the
+  functions, is `std/src/task/work.mlx`. A `Drop`, `Begin` or `Merge`
+  takes its addresses as `Place`: the task check follows a call through a
+  function's address to every function of its type whose address the
+  program takes (SMART-LANG 5.10), and `fn(usize) -> void` is the type of
+  half the callbacks there are.
+- **The scope** is 104 bytes in the caller's frame that nobody moves
   between `open` and `close`. `open` makes it the calling thread's scope
   and a child of the one the thread was in; `close` puts that one back.
   They nest like frames. `spawn`, `join`, `release` and `close` are the
