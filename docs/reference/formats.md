@@ -127,7 +127,8 @@ adds three sections to it:
 
 - `.symtab` and `.strtab`: every function named where it is declared,
   `path:line:name` (the module's path as the compiler loaded it, the line
-  of the function's name), next to the runtime's own `_start` and
+  of the function's name; a block literal's function is `path:line:block`,
+  at the line the literal begins on), next to the runtime's own `_start` and
   `__mlx_*` routines, and one symbol where the constant tables' images
   start (`__mlx_constant_tables`) and one where the string literals do
   (`__mlx_string_literals`), so that the last function takes in neither.

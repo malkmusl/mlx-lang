@@ -19,13 +19,20 @@
 //              an assignment of what a borrow in scope was made from
 //              (moved, dropped, assigned); two borrows of one owner, one
 //              of them mutable, in one argument list or literal; a
-//              borrow and a move of one owner in one argument list; a
-//              borrow given back over a `defer` that changes what it was
-//              made from (givenBack).
+//              borrow and a move of one owner in one argument list; an
+//              operand that borrows an owner beside another operand of
+//              the same expression in which that owner is changed or
+//              moved (operandsEnd); a borrow given back over a `defer`
+//              that changes what it was made from (givenBack); a change,
+//              a move or an assignment of what a task of an open scope
+//              reads (hold).
 //   MLX-E6007  a borrow as the right side of an assignment (assigned), as
 //              a member of an owner's literal (ownerMember), as a result
 //              whose anchors are not all parameters, or of an owner type
-//              (returned); an owner that holds a borrow, moved.
+//              (returned), or a task's result; an owner that holds a
+//              borrow, moved.
+//   MLX-E7006  a borrow taken into a task when what it was made from may
+//              end before the task does (carried, owned).
 //
 // The words are those of tests/run_borrows.sh. A refusal is kept here
 // (refusalAt) for the walk to report at its node: nothing in this module
@@ -49,9 +56,15 @@ const MAX_BLOCKS: usize = 256
 const MAX_LISTS: usize = 16
 const MAX_ENTRIES: usize = 64
 const MAX_DEFERRED: usize = 256
+const MAX_EXPRESSIONS: usize = 32
+const MAX_OPERANDS: usize = 128
+const MAX_USES: usize = 512
+const MAX_HELD: usize = 128
+pub const MAX_LITERALS: usize = 32
 
 pub const E6007: u16 = 6007
 pub const E6008: u16 = 6008
+pub const E7006: u16 = 7006
 
 // What a binding is to the rules. An anchor is a binding something is
 // borrowed from: a local or a parameter of a class-qualified non-copyable
@@ -86,9 +99,13 @@ pub const MOVED: u8 = 0
 pub const DROPPED: u8 = 1
 pub const ASSIGNED: u8 = 2
 
-// What an argument list is.
+// What an argument list is. BODY is none: the statements of a block
+// literal, which stand in the list of the call it is given to and are no
+// arguments of it (what they do with a captured name the literal's own
+// entries say).
 pub const CALL: u8 = 0
 pub const LITERAL: u8 = 1
+pub const BODY: u8 = 2
 
 // What a value borrows: the bindings it was made from (none: no borrow).
 // `wide`: it was made from more bindings than are kept, and is treated as
@@ -126,6 +143,26 @@ var binding_node: [MAX_BINDINGS]usize = undefined
 var binding_gone: [MAX_BINDINGS]usize = undefined
 var binding_parent_count: [MAX_BINDINGS]usize = undefined
 var binding_parents: [MAX_BINDINGS * MAX_PARENTS]usize = undefined
+// The number of the last change of the binding, among the changes met so
+// far (0: none): what a block literal's body changes of what it captures
+// is what has a number from its reading (literalBegin, changedSince).
+var binding_changed: [MAX_BINDINGS]usize = undefined
+// The anchor is what a parameter of the function points at: there as long
+// as the call, wherever in the body it was met first.
+var binding_lent: [MAX_BINDINGS]bool = undefined
+var change_count: usize = 0
+// The bindings declared before the block literal that is being read, and
+// the changes by `defer`s in force there (0 outside one): what the block
+// gives back borrows from them as from its parameters.
+var literal_depth: usize = 0
+var literal_first: usize = 0
+var literal_deferred: usize = 0
+// (The `defer` bodies the literal itself stands in.)
+var literal_deferring: usize = 0
+// The same two of every literal being read, by its depth (1: the
+// outermost).
+var level_first: [MAX_LITERALS + 1]usize = undefined
+var level_deferred: [MAX_LITERALS + 1]usize = undefined
 var block_depth: usize = 0
 var block_start: [MAX_BLOCKS]usize = undefined
 var refusal_count: usize = 0
@@ -146,25 +183,134 @@ var entry_use: [MAX_ENTRIES]u8 = undefined
 // follows is the moved value itself.)
 var entry_open: [MAX_ENTRIES]bool = undefined
 
+// The expressions being read, one in another, each with the operands read
+// so far that borrow something (their values, and whether each is a
+// binding or its address: `steady`), and what was changed and moved while
+// the operands of the outermost one are read: each binding a mutable use
+// stands for, each binding moved. An operand's own uses are those between
+// `operand_first` and `operand_last`.
+var expression_depth: usize = 0
+var expression_operands: [MAX_EXPRESSIONS]usize = undefined
+var expression_uses: [MAX_EXPRESSIONS]usize = undefined
+var expression_refusals: [MAX_EXPRESSIONS]usize = undefined
+var expression_next: [MAX_EXPRESSIONS]usize = undefined
+var operand_count: usize = 0
+var operand_value: [MAX_OPERANDS]Value = undefined
+var operand_steady: [MAX_OPERANDS]bool = undefined
+var operand_first: [MAX_OPERANDS]usize = undefined
+var operand_last: [MAX_OPERANDS]usize = undefined
+var use_count: usize = 0
+var use_binding: [MAX_USES]usize = undefined
+var use_moves: [MAX_USES]bool = undefined
+
 // What the `defer`s in force change when they run: the bindings each
 // mutable use, move and drop in their bodies stands for, by symbol (an
 // anchor made in the body, LOADED, is made again where the value is that
 // is given back). Those of a block end with it.
 var deferred_count: usize = 0
 var deferred_symbol: [MAX_DEFERRED]usize = undefined
+// (Noted in an `errdefer`: it runs when an error is returned, and so
+// after no borrow that is.)
+var deferred_error: [MAX_DEFERRED]bool = undefined
 var defer_depth: usize = 0
+var error_defer_depth: usize = 0
 var block_deferred: [MAX_BLOCKS]usize = undefined
+
+// What the tasks spawned so far read of the function around their scope's
+// literal, until that one ends: the bindings, all declared before the
+// literal, and the literal's depth.
+var held_count: usize = 0
+var held_binding: [MAX_HELD]usize = undefined
+var held_level: [MAX_HELD]usize = undefined
 
 // A function's body begins: nothing is in scope.
 pub fn begin() -> void {
     deferred_count = 0
     defer_depth = 0
+    error_defer_depth = 0
+    held_count = 0
     binding_count = 0
     block_depth = 0
     refusal_count = 0
     list_depth = 0
     entry_count = 0
+    expression_depth = 0
+    operand_count = 0
+    use_count = 0
     over = false
+    change_count = 0
+    literal_depth = 0
+    literal_first = 0
+    literal_deferred = 0
+    literal_deferring = 0
+}
+
+pub const Literal = struct {
+    first: usize
+    deferred: usize
+    deferring: usize
+    changes: usize
+}
+
+// A block literal's body begins, and ends: what it was before.
+pub fn literalBegin() -> Literal {
+    const before = Literal.{ .first = literal_first, .deferred = literal_deferred, .deferring = literal_deferring, .changes = change_count }
+    literal_first = binding_count
+    literal_deferred = deferred_count
+    literal_deferring = defer_depth
+    literal_depth += 1
+    if literal_depth > MAX_LITERALS {
+        over = true
+        return before
+    }
+    level_first[literal_depth] = literal_first
+    level_deferred[literal_depth] = literal_deferred
+    return before
+}
+
+pub fn literalEnd(before: Literal) -> void {
+    literal_first = before.first
+    literal_deferred = before.deferred
+    literal_deferring = before.deferring
+    var index: usize = 0
+    var kept: usize = 0
+    while index < held_count {
+        if held_level[index] < literal_depth {
+            held_binding[kept] = held_binding[index]
+            held_level[kept] = held_level[index]
+            kept += 1
+        }
+        index += 1
+    }
+    held_count = kept
+    literal_depth -= 1
+}
+
+// How many literals the walk is in: what `hold` calls the innermost.
+pub fn literalDepth() -> usize { return literal_depth }
+
+// How many changes were met so far (changedSince).
+pub fn changes() -> usize { return change_count }
+
+// The function, or the block literal that is being read, gives `value`
+// back at `node`, by a `return` or as a block's value.
+pub fn returnedFrom(value: Value, node: usize, owner: bool) -> void {
+    returned(value, node, owner)
+    givenBack(value, node, literal_deferred, literal_first, false)
+}
+
+// Whether `binding` was changed since there were `changes` changes.
+pub fn changedSince(binding: usize, changes: usize) -> bool { return binding_changed[binding] > changes }
+
+// `binding` is changed, and all it stands for.
+fn noteChange(binding: usize) -> void {
+    change_count += 1
+    follow(binding, 0, READING)
+    var at: usize = 0
+    while at <= binding {
+        if reached[at] { binding_changed[at] = change_count }
+        at += 1
+    }
 }
 
 pub fn overflowed() -> bool { return over }
@@ -196,6 +342,13 @@ pub fn leaveBlock() -> void {
         if binding_gone[index] != NONE && binding_gone[index] > block_depth { binding_gone[index] = NONE }
         index += 1
     }
+    // (A block in an operand: what was changed of its own bindings is gone
+    // with them; what they stand for was noted beside them.)
+    index = 0
+    while index < use_count {
+        if use_binding[index] != NONE && use_binding[index] >= binding_count { use_binding[index] = NONE }
+        index += 1
+    }
     // (A block of a `defer`'s own body runs when that `defer` does.)
     if defer_depth == 0 { deferred_count = block_deferred[block_depth] }
 }
@@ -221,8 +374,16 @@ fn dropAll(first: usize) -> void {
 
 // The body of a `defer` begins and ends: what is changed in it is changed
 // when the block the `defer` stands in is left.
-pub fn deferBegin() -> void { defer_depth += 1 }
-pub fn deferEnd() -> void { defer_depth -= 1 }
+// `after_error`: it is an `errdefer`'s.
+pub fn deferBegin(after_error: bool) -> void {
+    defer_depth += 1
+    if after_error { error_defer_depth += 1 }
+}
+
+pub fn deferEnd(after_error: bool) -> void {
+    defer_depth -= 1
+    if after_error { error_defer_depth -= 1 }
+}
 
 // How many changes by `defer`s are in force.
 pub fn deferredCount() -> usize { return deferred_count }
@@ -240,6 +401,7 @@ fn noteDeferred(binding: usize) -> void {
                 return
             }
             deferred_symbol[deferred_count] = binding_symbol[at]
+            deferred_error[deferred_count] = error_defer_depth != 0
             deferred_count += 1
         }
         at += 1
@@ -252,7 +414,7 @@ fn noteDeferred(binding: usize) -> void {
 // `first` are dropped: refused when one of them changes what the borrow
 // was made from.
 pub fn givenBack(value: Value, node: usize, base: usize, first: usize, looped: bool) -> void {
-    if defer_depth != 0 { return }
+    if defer_depth != literal_deferring { return }
     var ending = first
     while ending < binding_count {
         if changesAtDrop(ending) {
@@ -280,7 +442,7 @@ pub fn givenBack(value: Value, node: usize, base: usize, first: usize, looped: b
             if !reached[at] { continue }
             var noted = base
             while noted < deferred_count {
-                if deferred_symbol[noted] == binding_symbol[at] {
+                if deferred_symbol[noted] == binding_symbol[at] && !deferred_error[noted] {
                     const refusal = refuse(E6008, node)
                     if refusal == null { return }
                     putName(refusal.?, nameOf(at))
@@ -308,17 +470,28 @@ fn declare(symbol: usize, name: []const u8, flags: u8) -> usize {
     binding_parent_count[index] = 0
     binding_node[index] = NONE
     binding_gone[index] = NONE
+    binding_changed[index] = 0
+    binding_lent[index] = false
     binding_count += 1
     return index
 }
 
+// (What a `for` goes over is held by a binding without a name: it is
+// called after what it was made from.)
 fn nameOf(binding: usize) -> []const u8 {
-    unsafe { return @ptrFromInt([*]const u8, binding_name_pointer[binding])[0..binding_name_length[binding]] }
+    var named = binding
+    while binding_name_length[named] == 0 && binding_parent_count[named] != 0 { named = binding_parents[named * MAX_PARENTS] }
+    unsafe { return @ptrFromInt([*]const u8, binding_name_pointer[named])[0..binding_name_length[named]] }
 }
 
 // A binding something can be borrowed from comes into scope.
 pub fn anchor(symbol: usize, name: []const u8, flags: u8) -> usize {
     return declare(symbol, name, ANCHOR | (flags & (PARAMETER | OWNER | LOADED | DROPS)))
+}
+
+// The anchor `binding` is what the function's caller lends it.
+pub fn lend(binding: usize) -> void {
+    if binding != NONE { binding_lent[binding] = true }
 }
 
 // The binding of `symbol` that is in scope (the innermost), NONE when the
@@ -499,13 +672,15 @@ pub fn anchorName(value: Value) -> []const u8 { return rootName(value) }
 // The flags of a binding (ANCHOR, BORROW, PARAMETER, OWNER, LOADED).
 pub fn flagsOf(binding: usize) -> u8 { return binding_flags[binding] }
 
-// Whether every anchor `binding` comes from is a parameter.
+// Whether every anchor `binding` comes from is a parameter; in a block
+// literal, one the block captures: what its own parameters point to is
+// lent to it for the one call.
 fn fromParameters(binding: usize) -> bool {
     reach(binding, 0)
     var at: usize = 0
     while at <= binding {
         const last = binding_flags[at] & BORROW == 0 || binding_parent_count[at] == 0
-        if reached[at] && last && binding_flags[at] & PARAMETER == 0 { return false }
+        if reached[at] && last && at >= literal_first && (literal_depth != 0 || binding_flags[at] & PARAMETER == 0) { return false }
         at += 1
     }
     return true
@@ -564,6 +739,19 @@ fn refuse(code: u16, node: usize) -> ?*Refusal {
 const BOUND: []const u8 = ": a borrow is bound where it is declared"
 const STAYS: []const u8 = ": an owner built around a borrow stays in the function that built it"
 const IN_USE: []const u8 = ", a view into it, is in use"
+const GONE_OVER: []const u8 = "a `for` goes over a view into it"
+const IN_TASKS: []const u8 = "while tasks spawned in this scope use it"
+
+// Who borrows what is changed, moved or assigned: the binding `other`, or
+// the `for` that goes over it.
+fn putHolder(refusal: *Refusal, other: usize) -> void {
+    if binding_name_length[other] == 0 {
+        put(refusal, GONE_OVER)
+        return
+    }
+    putName(refusal, nameOf(other))
+    put(refusal, IN_USE)
+}
 
 // `const name = value`: when the value is a borrow, the local is a borrow
 // binding of what the value was made from; its index (NONE: no borrow).
@@ -612,47 +800,64 @@ pub fn dropped(binding: usize, node: usize) -> void {
 // `until` and those behind that have a drop; `dropping`: it is its drop.
 fn changedBy(binding: usize, node: usize, until: usize, dropping: bool) -> void {
     noteDeferred(binding)
+    noteChange(binding)
+    noteUse(binding, false)
+    // (A binding with a name is told before the one a `for` holds.)
+    var holder = NONE
+    var changed = NONE
     var other: usize = 0
     while other < binding_count {
-        if other >= until && binding_flags[other] & DROPS == 0 {
-            other += 1
-            continue
-        }
-        if binding_flags[other] & BORROW != 0 && other != binding && !comesFrom(binding, other) {
-            // What the two share: the binding itself, or an ancestor of both.
-            var shared = NONE
-            if comesFrom(other, binding) {
-                shared = binding
-            } else {
-                var at: usize = 0
-                while at < binding_count && shared == NONE {
-                    if at != other && standsFor(binding, at) && comesFrom(other, at) { shared = at }
-                    at += 1
-                }
-            }
-            if shared != NONE {
-                const refusal = refuse(E6008, node)
-                if refusal != null {
-                    putName(refusal.?, nameOf(shared))
-                    put(refusal.?, " is changed ")
-                    if dropping {
-                        put(refusal.?, "by the drop of ")
-                        putName(refusal.?, nameOf(binding))
-                        put(refusal.?, " ")
-                    } else if shared != binding {
-                        put(refusal.?, "through ")
-                        putName(refusal.?, nameOf(binding))
-                        put(refusal.?, " ")
-                    }
-                    put(refusal.?, "while ")
-                    putName(refusal.?, nameOf(other))
-                    put(refusal.?, IN_USE)
-                }
-                return
+        const judged = other < until || binding_flags[other] & DROPS != 0
+        if judged && binding_flags[other] & BORROW != 0 && other != binding && !comesFrom(binding, other) {
+            const shared = sharedByUse(binding, other)
+            if shared != NONE && (holder == NONE || binding_name_length[holder] == 0) {
+                holder = other
+                changed = shared
             }
         }
         other += 1
     }
+    var by_tasks = false
+    if holder == NONE {
+        var held: usize = 0
+        while held < held_count && !by_tasks {
+            changed = sharedByUse(binding, held_binding[held])
+            by_tasks = changed != NONE
+            held += 1
+        }
+        if !by_tasks { return }
+    }
+    const refusal = refuse(E6008, node)
+    if refusal == null { return }
+    putName(refusal.?, nameOf(changed))
+    put(refusal.?, " is changed ")
+    if dropping {
+        put(refusal.?, "by the drop of ")
+        putName(refusal.?, nameOf(binding))
+        put(refusal.?, " ")
+    } else if changed != binding {
+        put(refusal.?, "through ")
+        putName(refusal.?, nameOf(binding))
+        put(refusal.?, " ")
+    }
+    if by_tasks {
+        put(refusal.?, IN_TASKS)
+        return
+    }
+    put(refusal.?, "while ")
+    putHolder(refusal.?, holder)
+}
+
+// What a mutable use of `binding` changes that `other` was made from: the
+// binding itself, or an ancestor of both (NONE: nothing).
+fn sharedByUse(binding: usize, other: usize) -> usize {
+    if comesFrom(other, binding) { return binding }
+    var at: usize = 0
+    while at < binding_count {
+        if at != other && standsFor(binding, at) && comesFrom(other, at) { return at }
+        at += 1
+    }
+    return NONE
 }
 
 // `binding` is moved, dropped by an explicit `deinit`, or assigned, at
@@ -661,6 +866,8 @@ fn changedBy(binding: usize, node: usize, until: usize, dropping: bool) -> void 
 pub fn moved(binding: usize, node: usize, how: u8) -> void {
     if binding == NONE { return }
     noteDeferred(binding)
+    noteChange(binding)
+    noteUse(binding, true)
     if binding_flags[binding] & BORROW != 0 && binding_flags[binding] & OWNER != 0 && how != ASSIGNED {
         const refusal = refuse(E6007, node)
         if refusal != null {
@@ -676,26 +883,135 @@ pub fn moved(binding: usize, node: usize, how: u8) -> void {
     } else {
         binding_gone[binding] = block_depth
     }
+    var holder = NONE
     var other: usize = 0
     while other < binding_count {
-        if binding_flags[other] & BORROW != 0 && other != binding && comesFrom(other, binding) {
-            const refusal = refuse(E6008, node)
-            if refusal != null {
-                putName(refusal.?, nameOf(binding))
-                if how == MOVED {
-                    put(refusal.?, " is moved while ")
-                } else if how == DROPPED {
-                    put(refusal.?, " is dropped while ")
-                } else {
-                    put(refusal.?, " is assigned while ")
-                }
-                putName(refusal.?, nameOf(other))
-                put(refusal.?, IN_USE)
-            }
-            return
-        }
+        if binding_flags[other] & BORROW != 0 && other != binding && comesFrom(other, binding) && (holder == NONE || binding_name_length[holder] == 0) { holder = other }
         other += 1
     }
+    if holder == NONE && !isHeld(binding) { return }
+    const refusal = refuse(E6008, node)
+    if refusal == null { return }
+    putName(refusal.?, nameOf(binding))
+    if how == MOVED {
+        put(refusal.?, " is moved ")
+    } else if how == DROPPED {
+        put(refusal.?, " is dropped ")
+    } else {
+        put(refusal.?, " is assigned ")
+    }
+    if holder == NONE {
+        put(refusal.?, IN_TASKS)
+        return
+    }
+    put(refusal.?, "while ")
+    putHolder(refusal.?, holder)
+}
+
+// Whether a task of an open scope reads `binding`, or what was made from
+// it.
+fn isHeld(binding: usize) -> bool {
+    var index: usize = 0
+    while index < held_count {
+        if comesFrom(held_binding[index], binding) { return true }
+        index += 1
+    }
+    return false
+}
+
+// A task spawned on the scope of the literal of depth `level` reads
+// `binding` at `node`: it may until that literal ends, whenever it runs.
+// So what it reads is not changed, moved or assigned from here on
+// (changedBy, moved); nor by a `defer` or an `errdefer` of the scope's
+// body, which runs before the tasks are waited for; nor earlier in what
+// runs again around the spawn (`repeated`: the number of changes there
+// were when the outermost loop in the scope's body began, NONE without
+// one), where the tasks of the last turn may still run.
+pub fn hold(binding: usize, level: usize, repeated: usize, node: usize) -> void {
+    if binding == NONE || level > MAX_LITERALS { return }
+    if held_count == MAX_HELD {
+        over = true
+        return
+    }
+    held_binding[held_count] = binding
+    held_level[held_count] = level
+    held_count += 1
+    reach(binding, 0)
+    var at = binding + 1
+    while at > 0 {
+        at -= 1
+        if !reached[at] { continue }
+        var by_defer = false
+        var noted = level_deferred[level]
+        while noted < deferred_count {
+            if deferred_symbol[noted] == binding_symbol[at] { by_defer = true }
+            noted += 1
+        }
+        if !by_defer && (repeated == NONE || !changedSince(at, repeated)) { continue }
+        const refusal = refuse(E6008, node)
+        if refusal == null { return }
+        putName(refusal.?, nameOf(at))
+        put(refusal.?, if by_defer { " is changed by a `defer` of this scope, which runs while its tasks still use it" } else { " is changed in the loop around this task, while tasks of its last turn may still use it" })
+        return
+    }
+}
+
+// The binding `binding`, a borrow, goes into a task at `node` with the
+// address it holds. The task may run until the literal of depth `level`
+// has ended (0: longer than this function), so what the borrow was made
+// from is declared outside that.
+pub fn carried(binding: usize, level: usize, node: usize) -> void {
+    if level > MAX_LITERALS { return }
+    const first = if level == 0 { 0 } else { level_first[level] }
+    reach(binding, first)
+    var at = binding + 1
+    while at > first {
+        at -= 1
+        const last = binding_flags[at] & BORROW == 0 || binding_parent_count[at] == 0
+        if !reached[at] || !last || (binding_lent[at] && level != 0) { continue }
+        const refusal = refuse(E7006, node)
+        if refusal == null { return }
+        putName(refusal.?, nameOf(binding))
+        put(refusal.?, " is a view into ")
+        putName(refusal.?, nameOf(at))
+        if level == 0 {
+            put(refusal.?, " and cannot be captured by a task whose scope this function does not end")
+        } else if binding_flags[at] & LOADED != 0 {
+            put(refusal.?, " and cannot be captured by a task: what that points at was read from memory, and this function does not know how long it lives")
+        } else {
+            put(refusal.?, " and cannot be captured by a task: ")
+            putName(refusal.?, nameOf(at))
+            put(refusal.?, " is declared in the scope's body, which ends before its tasks do")
+        }
+        return
+    }
+}
+
+// The binding `binding` is moved into a task at `node`: refused when it
+// holds a borrow, which stays where what it was made from is.
+pub fn owned(binding: usize, node: usize) -> void {
+    if binding == NONE { return }
+    if binding_flags[binding] & BORROW != 0 {
+        const refusal = refuse(E7006, node)
+        if refusal == null { return }
+        putName(refusal.?, nameOf(binding))
+        put(refusal.?, " holds a borrow of ")
+        putName(refusal.?, nameOf(rootOf(binding)))
+        put(refusal.?, " and cannot be moved into a task")
+        return
+    }
+    moved(binding, node, MOVED)
+}
+
+// `value` is the result of a task at `node`: no borrow, for the task's
+// scope hands it to whoever joins.
+pub fn answered(value: Value, node: usize) -> void {
+    if !isBorrow(value) { return }
+    const refusal = refuse(E6007, node)
+    if refusal == null { return }
+    put(refusal.?, "a borrow of ")
+    putName(refusal.?, rootName(value))
+    put(refusal.?, " cannot be a task's result: give back a value, or what owns one")
 }
 
 // `value` is the right side of an assignment at `node`; `variable`: the
@@ -751,11 +1067,11 @@ pub fn returned(value: Value, node: usize, owner: bool) -> void {
                 put(refusal.?, "what it points at was read from memory, and this function does not know how long that lives")
             } else {
                 putName(refusal.?, nameOf(root))
-                put(refusal.?, " ends with this function")
+                put(refusal.?, if literal_depth == 0 { " ends with this function" } else { " ends with this block" })
             }
             return
         }
-        const ending = droppedAtEnd(value.parents[index], 0)
+        const ending = droppedAtEnd(value.parents[index], literal_first)
         if ending != NONE {
             const refusal = refuse(E6007, node)
             if refusal == null { return }
@@ -763,7 +1079,7 @@ pub fn returned(value: Value, node: usize, owner: bool) -> void {
             putName(refusal.?, nameOf(ending))
             put(refusal.?, " cannot be returned: ")
             putName(refusal.?, nameOf(ending))
-            put(refusal.?, " is dropped when this function ends")
+            put(refusal.?, if literal_depth == 0 { " is dropped when this function ends" } else { " is dropped when this block ends" })
             return
         }
         index += 1
@@ -891,7 +1207,7 @@ pub fn listEnd(node: usize) -> void {
     list_depth -= 1
     const start = list_start[list_depth]
     const kind = list_kind[list_depth]
-    var first = start
+    var first = if kind == BODY { entry_count } else { start }
     var said = false
     while first < entry_count && !said {
         var second = first + 1
@@ -941,6 +1257,115 @@ pub fn listEnd(node: usize) -> void {
 }
 
 // ---------------------------------------------------------------------------
+// The operands of one expression. While a value that borrows an owner is
+// held for the operands after it (the slice `list.items()` for the index
+// of `list.items()[grow(&list)]`, the address `box.getMut().*.n` for the
+// right side of an assignment to it), it is bound nowhere, so no binding
+// stands in the way of the change.
+
+// An expression whose operands are held beside each other begins: a call,
+// a literal, an index, a range of a slice, an operator, an assignment.
+pub fn operandsBegin() -> void {
+    if expression_depth == MAX_EXPRESSIONS {
+        over = true
+        return
+    }
+    if expression_depth == 0 { use_count = 0 }
+    expression_operands[expression_depth] = operand_count
+    expression_uses[expression_depth] = use_count
+    expression_next[expression_depth] = use_count
+    expression_refusals[expression_depth] = refusal_count
+    expression_depth += 1
+}
+
+// An operand of the innermost expression was read: what was changed and
+// moved since the one before is its own. `steady`: the value is what a
+// binding holds, or the address of a binding or of a part of one. It
+// stays what it is whatever changes there, and only a move of the binding
+// leaves it behind.
+pub fn operand(value: Value, steady: bool) -> void {
+    if expression_depth == 0 { return }
+    const at = expression_depth - 1
+    const first = expression_next[at]
+    expression_next[at] = use_count
+    if !isBorrow(value) { return }
+    if operand_count == MAX_OPERANDS {
+        over = true
+        return
+    }
+    operand_value[operand_count] = value
+    operand_steady[operand_count] = steady
+    operand_first[operand_count] = first
+    operand_last[operand_count] = use_count
+    operand_count += 1
+}
+
+// The innermost expression ends at `node`: refused when an operand is a
+// borrow of what another one changes or moves, at any depth in it.
+pub fn operandsEnd(node: usize) -> void {
+    if expression_depth == 0 { return }
+    expression_depth -= 1
+    // (What a rule about one of the operands said already is not said
+    // again of the whole.)
+    var said = refusal_count != expression_refusals[expression_depth]
+    var index = expression_operands[expression_depth]
+    while index < operand_count && !said {
+        var use = expression_uses[expression_depth]
+        while use < use_count && !said {
+            const own = use >= operand_first[index] && use < operand_last[index]
+            if !own && use_binding[use] != NONE && (use_moves[use] || !operand_steady[index]) && madeFrom(operand_value[index], use_binding[use]) {
+                said = true
+                const refusal = refuse(E6008, node)
+                if refusal != null {
+                    putName(refusal.?, nameOf(use_binding[use]))
+                    put(refusal.?, if use_moves[use] { " is moved" } else { " is changed" })
+                    put(refusal.?, " by one operand of the expression in which another borrows it")
+                }
+            }
+            use += 1
+        }
+        index += 1
+    }
+    operand_count = expression_operands[expression_depth]
+}
+
+fn madeFrom(value: Value, binding: usize) -> bool {
+    if value.wide { return true }
+    var index: usize = 0
+    while index < value.count {
+        if comesFrom(value.parents[index], binding) { return true }
+        index += 1
+    }
+    return false
+}
+
+// `binding` is changed, or moved (`moves`), in the operand being read: it
+// is noted, and with a change all it stands for.
+fn noteUse(binding: usize, moves: bool) -> void {
+    if expression_depth == 0 { return }
+    if moves {
+        addUse(binding, true)
+        return
+    }
+    follow(binding, 0, READING)
+    var at: usize = 0
+    while at <= binding {
+        if reached[at] { addUse(at, false) }
+        at += 1
+    }
+}
+
+fn addUse(binding: usize, moves: bool) -> void {
+    if use_count == MAX_USES {
+        over = true
+        return
+    }
+    use_binding[use_count] = binding
+    use_moves[use_count] = moves
+    use_count += 1
+}
+
+// ---------------------------------------------------------------------------
 // The marks: which call arguments are borrows.
 
 // lir.MARK_CONTENTS, which this module does not import: what the callee
@@ -954,7 +1379,7 @@ pub const Mark = struct {
     module: usize
     instance: usize
     node: usize
-    // lir.MARK_CONTENTS, lir.MARK_BLOCK_CALL.
+    // lir.MARK_CONTENTS.
     flags: usize
     // What it borrows, as the program writes it.
     namePointer: [*]const u8

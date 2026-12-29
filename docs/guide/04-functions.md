@@ -205,6 +205,57 @@ function of three parameters, the second a function of two.
 
 (`tests/443_function_type_parameters_runtime.mlx` → 13)
 
+## Blocks
+
+A function that wants a piece of its caller's code takes a block: a
+parameter of the type `@Block(fn(A...) -> R)`, called like a function. The
+caller writes the block where it gives it, and the block uses the caller's
+own locals: it reads and changes them, nothing is copied and nothing is
+allocated.
+
+```mlx
+fn each(comptime T: type, items: []const T, body: @Block(fn(T) -> void)) -> void {
+    for item in items { body(item) }
+}
+
+fn fold(items: []const u32, first: u32, step: @Block(fn(u32, u32) -> u32)) -> u32 {
+    var result = first
+    each(items) |item| { result = step(result, item) }
+    return result
+}
+
+pub fn main() -> u8 {
+    const data = [4]u32{ 1, 2, 3, 4 }
+    var total: u32 = 0
+    each(data[0..4]) |item| { total += item }              // after the call: a trailing block
+    each(data[0..4], |item: u32| { total += item })        // the same, as an argument
+    if total != 20 { return 1 }
+    if fold(data[0..4], 3, |sum, item| { sum + item }) != 13 { return 2 }
+    return 13
+}
+```
+
+(`tests/threads/block_foreach_runtime.mlx`,
+`tests/threads/block_trailing_runtime.mlx` → 13)
+
+- `return` ends the block's run, not the function around it, and no
+  `break` or `continue` leaves a block. A body that is one expression
+  gives that expression's value.
+- `{ ... }` is a block without parameters: `retry(3) { connect() }`. In
+  the head of an `if`, `while`, `for` or `match` a `{` begins the body, as
+  ever; there a block goes into the parentheses: `if any(items, |x| { x > 3 }) {`.
+- The type parameters a call can tell from its arguments may be left out,
+  as `each` and `T` above: `T` is what `data[0..4]` says. This holds for
+  every function with a `comptime T: type`.
+- A block lives as long as the call it is given to. It is no value to
+  keep (MLX-E4016): it is called, or given on to another parameter that
+  takes a block. A callback that is kept is a function pointer, above.
+- A block may run more than once, so it gives away nothing non-copyable
+  it found outside (MLX-E6009), and it does not change the list it is
+  walking (MLX-E6008, `std.owned.List.each`).
+
+The rules are in `spec/00-language/blocks.xml`.
+
 ## `inline`/`noinline`
 
 The `inline` and `noinline` modifiers are a request/veto, not a semantic

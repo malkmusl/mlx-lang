@@ -971,7 +971,7 @@ there). Step 7 is on master (#47).
 
 In: the brixOS seam (wait.brixos.mlx on memory_wait, memory_wake,
 thread_yield; pages.brixos.mlx delegates, `release` one call);
-`std.sync` (`std/src/sync.mlx`: the word layer, `Lock`, `Once.callFn`;
+`std.sync` (`std/src/sync.mlx`: the word layer, `Lock`, `Once`;
 the four lock copies of sql, fontconfig, shaping and collation call it
 through one-`return` wrappers, so the inliner keeps a lock one call;
 sql's `threadId()` on brixOS is thread_self, asked once per thread and
@@ -1743,10 +1743,63 @@ tools/check_brix_waits.sh.)
 
 **What is not there.** The wrapping of the calls of `unsafe fn`s waits
 for gate G1. The two traps' compile-time forms are step 25's, blocks for
-`Once`, `Lazy` and the guards step 20's, a wait's place in its scope step
+`Once` and `Lazy` came with step 20, a wait's place in its scope is step
 24's. 25 of std's once flags and caches in 18 files stay plain: nothing
 synchronizes them, and step 23's strict R5 will refuse them to a task.
 `Region.receiveFrom` and `PiMutex` are `unsafe fn`s.
+
+## Smart Threads, phase C: step 20, L5 (blocks; errors in `!T`)
+
+docs/internals/threads/SMART-THREADS.md 4.4, step 20 ("As built");
+spec/00-language/blocks.xml is the text, docs/guide/04-functions.md the
+introduction. 2026-12-29.
+
+- `@Block(fn(A...) -> R)` is the type of a parameter that takes a block;
+  `|x| { ... }`, `{ ... }` and the block after a call are what it is
+  given. A block uses its function's locals by reference, lives as long
+  as the call (MLX-E4016), gives nothing away that it captured
+  (MLX-E6009), and is held to the borrows of the call it stands in
+  (MLX-E6008, MLX-E6007). No allocation: two words, and a record in the
+  frame.
+- A call leaves out a `comptime T: type` its arguments say.
+- `return Failure.Broken` in a function typed `!T`, and a `match` on an
+  open error union against the members of several sets.
+- std: `owned.List.each` and `eachMut`; `Once.call`, `Lazy.get` and
+  `Lazy.tryGet` take blocks.
+- mlx-codemap, mlx-lsp and the editor's colours read them.
+
+**What is not there.** An `errdefer` never runs, in a block as in a
+function.
+
+## Smart Threads, phase C: step 21, L6a (tasks and scopes)
+
+docs/internals/threads/SMART-THREADS.md, step 21 ("As built");
+spec/00-language/threads.xml, "Tasks", and spec/04-stdlib/task.xml are the
+text, docs/reference/stdlib.md the introduction. 2026-12-29.
+
+- `std.task`: `scope`, `scopeAll`, `scopeWith`, `spawn`, `Handle`,
+  `parallel_for`, `parallel_for_at`, `parallel_try`, `parallel_range`,
+  `parallel_reduce`, `parallel_chunks`, `parallel_map`, `checkpoint`,
+  cancelling, deadlines, `configure`, `workerIndex`. Tasks run **one
+  after another** on the thread that spawns them
+  (`std/src/task/run.mlx`); the pool of step 26 takes that file's place.
+- The compiler holds a task's body to a table: what crosses by copy, by
+  move, by reference (MLX-E7006, MLX-E6009, MLX-W7001), and what stands
+  still while tasks read it (MLX-E6008, MLX-E6007). A task's captures and
+  a result nobody took are dropped once.
+- What a task reaches through calls is read in the lowered program: a
+  written plain variable is MLX-W7002, `std.turns` MLX-E7015. In a program
+  with tasks MLX-W6002 and MLX-W7005 are errors in every function left,
+  and a member of a tagged union that holds an address is read behind a
+  look at its tag. A program without tasks compiles to the same bytes.
+- `mlx4 --report=threads FILE` lists what tasks reach, std's too.
+- `tests/run_tasks.sh` holds the fixtures.
+
+**What is not there.** Several threads at once (step 26). `Scope.thread`
+(with the thread kind's own rules). std's own variables that tasks reach,
+about 170 places in a program whose tasks allocate, are listed and not
+warned of (steps 22 and 23). A handle that leaves its scope is refused at
+the user's line, and once more in std's file.
 
 ## Smart Threads, phase C: step 26, S3, the pool itself (behind a raw interface)
 

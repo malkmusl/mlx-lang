@@ -466,10 +466,15 @@ use there is an error. A module's variable keeps the order of the text.
 value or takes one apart, and belongs in `unsafe`
 (`tests/threads/e6002_bitcast_outside_unsafe.mlx`).
 
-What the rules do not read yet: the body of a generic function (the
-methods of a generic type are read for each instance), and arrays,
-optionals and error unions of non-copyable types, which the type store
-still calls copyable. They follow 96 non-copyable bindings of a function
-at once and loops nested 32 deep; a function beyond that is told so
-(`MLX-W6002` at the first binding that is not followed,
-`tests/threads/e6002_binding_limit.mlx`) and is split.
+The body of a generic function is read once for each instance, with that
+instance's types: `fn twice(comptime T: type, one: T)` that moves `one`
+twice is refused when T has one owner and accepted when T is a `u64`
+(`tests/threads/e6001_generic_double_move.mlx`).
+
+What the rules do not read yet: arrays, optionals and error unions of
+non-copyable types without a class qualifier, which the type store still
+calls copyable (one of `std.owned`'s lists or boxes is moved as a whole,
+`tests/threads/e6002_container_of_owners.mlx`). They follow 96
+non-copyable bindings of a function at once and loops nested 32 deep; a
+function beyond that is told so (`MLX-W6002` at the first binding that is
+not followed, `tests/threads/e6002_binding_limit.mlx`) and is split.

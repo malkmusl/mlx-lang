@@ -9,8 +9,8 @@
 #   2. the import closure of compiler/selfhost/main.mlx (the depfile of that
 #      build) never reaches the std root, std/src/std.mlx, and no module of
 #      it uses a construct newer than two compiler generations (the list
-#      below: a `threadlocal` declaration, the arena builtins, @asm; the closure
-#      takes none until two canonical compilers have it,
+#      below: a `threadlocal` declaration, the arena builtins, @asm,
+#      blocks; the closure takes none until two canonical compilers have it,
 #      docs/internals/threads/SMART-THREADS.md, risk 6). Step 1 refuses
 #      such a construct only while the previous compiler lacks it, and
 #      step 3 cannot tell it among mlx0's errors, which it has at the base
@@ -99,14 +99,15 @@ fi
 # The constructs the closure takes no part of yet, each with the step that
 # added it (a name out of the list once two canonical compilers have it):
 # a `threadlocal var` declaration (Smart Threads step 9), @arena,
-# @arenaSwitch, @pause, @cycles, @tlsImage (steps 3 and 9) and inline
-# assembly, @asm (spec/00-language/asm.xml). Strings and
+# @arenaSwitch, @pause, @cycles, @tlsImage (steps 3 and 9), inline
+# assembly, @asm (spec/00-language/asm.xml), and blocks, @Block and
+# `|x| {` (step 20, spec/00-language/blocks.xml). Strings and
 # comments are left out; a declaration is matched anywhere on its line
 # (after `pub`, `inline`, `noinline`, or another declaration). And the
 # compiler of stage 1 has no symbol __mlx_tls_image (readelf -sW, where
 # there is one): the image is in every program whose closure declares a
 # threadlocal, used or not.
-newer='(^|[^[:alnum:]_])threadlocal[[:space:]]+var([^[:alnum:]_]|$)|@(arena|arenaSwitch|asm|pause|cycles|tlsImage)[[:space:]]*\('
+newer='(^|[^[:alnum:]_])threadlocal[[:space:]]+var([^[:alnum:]_]|$)|@(arena|arenaSwitch|asm|pause|cycles|tlsImage|Block)[[:space:]]*\(|\|[[:space:]]*\*?[[:alpha:]_][[:alnum:]_, *]*\|[[:space:]]*\{'
 if [[ -s "$work/closure.d" ]]; then
     : > "$work/newer"
     while read -r module; do
@@ -120,7 +121,7 @@ if [[ -s "$work/closure.d" ]]; then
     if [[ -s "$work/newer" ]]; then
         fail "a module of compiler/selfhost/main.mlx's import closure uses a construct newer than two compiler generations: $(head -n 3 "$work/newer" | paste -sd ';' -)"
     else
-        pass "no module of the closure declares a threadlocal or uses the arena builtins or @asm (newer than two compiler generations), and the compiler it builds has no thread-local image"
+        pass "no module of the closure declares a threadlocal or uses the arena builtins, @asm or blocks (newer than two compiler generations), and the compiler it builds has no thread-local image"
     fi
 fi
 

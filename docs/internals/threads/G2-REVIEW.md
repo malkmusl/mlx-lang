@@ -4,9 +4,10 @@ Gate G2 stands before step 21 (SMART-THREADS.md 4.4): "an adversarial
 review of `sema/borrows.mlx`, the capture table, the extents and the two
 new primitives, with the twelve fixes K1 to K12 as its starting list;
 and the owner's decisions 5.4 to 5.7 and 5.11." This is that review,
-prepared so that the build line does not wait for it. **It passes no
-gate and decides nothing**: the findings below go to the owner with the
-decisions, and the fixes it proposes are proposals.
+prepared so that the build line does not wait for it. The preparation
+passed no gate and decided nothing. What was built of it since, the pass
+on the code and the decisions are in the next section; what steps 20 and
+21 built, and what the probes say of the compiler with tasks, in the last.
 
 `sema/borrows.mlx` did not exist when this was prepared (it exists now as a head start without its walk, see the check below): step 17 builds it now (the
 worktree `threads-l4` has its fixtures, the spec text of "Borrows" in
@@ -20,6 +21,126 @@ LANG 3), and the two primitives `parallel_chunks` and `parallel_map`
 LANG 4.3 on F1 and F2 (its "Lives" rules are LANG's sentences), so those
 findings are findings on it too; on F3 it says more than LANG and closes
 it (see the check above).
+
+## The pass on the code (`sema/borrows.mlx` as merged with steps 16 and 17)
+
+This is item 3 of "What G2 still needs before it can pass": the findings
+that belong to steps 14, 16 and 17 held against the code, then an attack
+on the walk itself. Where a section below says "not decided" or "not
+built" of one of these findings, this section is the later word.
+
+**The decisions 5.4 to 5.7 and 5.11 are taken as recommended**: 5.4 (a),
+5.5 as written with F1, F4, G1, G2 and G4 fixed before step 21 (they
+are), 5.6 (a), 5.7 (a), 5.11 (a). F7 stays a stated gap: `W7006` asks for
+`unsafe` around `extern("syscall")`, not around a C extern that takes an
+integer address.
+
+### The findings
+
+"Before" is what the compiler with steps 16 and 17 merged did when this
+pass began, found by running the same programs through it.
+
+| | Before | Now | Fixtures (`tests/threads/`) | Spec |
+|---|---|---|---|---|
+| F1 | built, but for a view of an element or of a payload of a by-value parameter (`t[0].get()` of a `[2]Box`, `t.?.get()` of a `?Box`) | every shape is E6007, "a borrow of `b` cannot be returned: `b` is dropped when this function ends"; what is loaded through an address the parameter holds stays the caller's | `e6007_return_byvalue_param`, `borrow_return_through_byvalue_param_runtime` | `ownership.xml` Lives, Escapes |
+| F3 | built | the same, with two programs of F3's shape without a block (`const p = &list` beside `list.items()`). **The block form waits for step 20**: `e6008_block_same_call` is listed in `tests/run_borrows.sh` as waiting, `e6008_block_same_call_ancestors` and `block_const_use_beside_view_runtime` are in `probes/g2/fixtures/` | `borrow_probes.txt` `same_list_through_binding`, `same_list_through_two_bindings` | Frozen |
+| F4 | `undefined` refused to 64 levels and accepted beyond; the container rule asked only whether the element is class-qualified | beyond 64 levels refused; the container rule and the `[*]T` index rule take every element type `undefined` may not stand for, also for a type the lowering is the first to make | `e7010_undefined_holder`, `e7011_container_of_sealed_pointers`, `e7011_container_late`, `e7013_many_pointer_of_sealed_pointers`, `undefined_plain_holder_runtime` | `threads.xml` Depth, Placement, Undefined, Sealing |
+| F8 | transferable | the same | `thread_class_mixed_runtime` | ComputedClass |
+| F9 | built: the local lies in the frame, a read of it is E7007 | the same; the spec says it | `e7007_const_shared_local_read`, `const_shared_local_runtime` | SharedPlaces |
+| G1 | a `for` over a pointer capture (`for *x in list.items()`) was refused; one that binds by value (`for x in list.items() { list.append(x) }`) was not | a `for` holds the view it goes over. Mlx has no payload captures, so the half about `if`, `while` and `match` has nothing to refuse; it is to be built with captures, should they come | `e6008_for_operand_changed`, `statement_head_view_runtime` | Lives, "A for's view" |
+| G2 | argument lists only | the operands of a call, a literal, an index, a slice, an operator, an assignment and an atomic | `e6008_operand_changed`, `index_view_const_runtime` | Frozen, "One expression" |
+| G4 | way (a) in every compile that holds the raw boundary; nothing said in the one that does not | way (b) says it there; see below | `e6001_generic_double_move`, `e6002_generic_copy`, `generic_plain_instance_runtime`, `w6002_generic_body`, `w6002_generic_unread` | MoveStates, Generic |
+| G5 | R4 took an aggregate that holds an owner for non-copyable; copying it whole made second owners | the copy is E6002 too, for class-qualified owners | `e6008_owner_array_element_viewed`, `e6002_container_of_owners`, `move_container_of_owners_runtime` | CopyRule |
+| G6 | built | the same, with fixtures | `e6008_union_from_borrow`, `e6007_part_of_borrow`, `union_from_borrow_scoped_runtime` | Derived |
+
+**G2 is built narrower than its sentence in one place, on purpose.** An
+operand that is a binding as it stands, or the address of one, is not
+stale after a change: `fill(list, grow(list))` with `list: *List(u64)`
+passes the same address either way. Only a move of the binding is refused
+beside it. Whoever reads the sentence for step 21 should keep this.
+
+**The probes' own files** are written for the whole design, and most do
+not compile as they stand: they import `std.task`, write block literals,
+or use forms Mlx does not have (`catch`, payload captures). With the
+unused `std.task` import left out, `01`, `03`, `89`, `90`, `92`, `93`,
+`96` and `97` are refused with E6007 or E6008 at the place they mean, and
+`95`, which must pass, passes. The others that need no block literal
+(`02`, `63`, `64`, `91`, `94`, `114`, `122` to `125`, `128` among them)
+stop at a type or syntax error
+first, which proves nothing; their shapes were written again in the
+language as it is and are in the fixtures above. In `probes/g2/today/`
+the G4 programs (`generic_*`, `comptime_value_double_move`) and
+`l3/undefined_depth` are refused; the others still build, because they
+use plain types, which R4 leaves alone by design (LANG 4.4).
+
+### G4: both ways
+
+Way (a) is there for every program: each instance's body is read with its
+types after its lowering, by the move states, the copy and drop rules and
+the borrow walk. The one compile that does not is
+`--raw-boundary=count`, and there way (b) speaks: MLX-W6002, rule
+`generic`, at each function `isGeneric` names an instance of which handles
+a value with one owner.
+
+The count: `tools/check_copies.sh` over 370 programs of the build (std,
+the desktop, Nebula, the compiler) finds no W6002 and no W7005 place, in
+generic bodies too, so **there was no double move and no use after a drop
+in the tree to repair**. `tools/check_borrows.sh` over 961 programs finds
+no E6007 and no E6008; 52 of them do not compile for another reason, the
+number it was before this pass. The programs of `tests/` were not counted
+with `check_copies.sh --tests`.
+
+For step 21's gate: a warning site carries the function it lies in as a
+sema symbol (`functionSymbol`), the same for every instance, and is kept
+once a place. The function in the LIR carries its source instead
+(`setSymbolSource`: the module and the byte of its name), because an
+instance's LIR name differs. The gate joins the two by module and byte and
+asks whether **any** instance of the function survives.
+
+### The attack
+
+286 programs were written against the walk: owners in loops with `break`
+and `continue`, in `defer`, through optionals, error unions, tuples,
+unions and fields of fields, conditional moves, shadowing, labelled
+blocks, `comptime` branches, methods on temporaries, returns from nested
+blocks, function pointers, `threadlocal` and `@shared` places, slices of
+arrays of owners, `@bitCast` and `unsafe`. `tests/threads/borrow_probes.txt`
+keeps 276 programs: 230 are refused with the code they name, and 46 run,
+21 of these with a counter of drops that must come out even and 25 with a
+check of what they read. The others were mistakes in the program, not in
+the compiler. **55 of them built with the compiler this pass began with
+and are refused now**: the shapes of G1, G2 and G5 above, and three holes
+that no finding names:
+
+- **An owner reached through a plain struct.** `const Context = struct {
+  list: *List(u64) }` is no class-qualified type, so `wipe(context)`
+  changed the list under a view of it, by value, by `*const Context`,
+  through a slice or a union of them. Closed: r2 asks what can be reached
+  (LANG 4.3 (d′); `e6008_plain_context`, `borrow_plain_context_runtime`).
+- **A generic function's `*const T`** hid the same change
+  (`e6008_plain_context_generic`).
+- **`&c` of a by-value parameter that holds such an address**, and a
+  method called on it, were no borrows. Closed with the first.
+
+One refusal was wrong and is gone: a context whose callee makes the list
+behind it grow was taken to be kept (E6007).
+
+### What this pass leaves
+
+- **A false refusal.** What a callee keeps of what is read through a
+  parameter is one answer whatever the depth. A function that puts a
+  plain context into another plain value and hands that to a function that
+  makes a list behind it grow is refused at its caller (E6007). It refuses
+  too much, not too little (`ownership.xml`, Calls, Limit).
+- **Plain containers of plain owners.** A whole array, optional or error
+  union of a `@noncopy` type *without* a class qualifier can still be
+  copied, unwarned (`ownership.xml`, CopyRule, Limit).
+- **A function nobody calls** is held to the rules of its own body, but
+  not to what its calls keep: that check reads the lowered program, and an
+  unreachable function is not in it. It says nothing wrong of what runs; a
+  library's own tests must reach a function for its calls to be judged.
+- **Not looked at here**, because they are not built yet: the block forms
+  (step 20), F2, F5, F6 and G3 (step 21), G7 (step 32).
 
 ## The check of this preparation (a second agent, the same day)
 
@@ -615,6 +736,13 @@ whole language.
 
 ## What G2 still needs before it can pass
 
+**Where this stands** ("The pass on the code", above): item 1 is taken as
+recommended; of item 2, F1, F3, F4, F8, F9, G1, G2, G4, G5 and G6 are
+built, F7 is a stated gap, and F2, F5, F6, G3 and G7 have their sentences
+and are built by steps 21 and 32; item 3 is done for everything that needs
+no block literal. **What is left of the gate**: the probes with block
+literals, once step 20 is merged.
+
 1. The owner's decisions 5.4 to 5.7 and 5.11 (above).
 2. The findings F1 to F5 and G1 to G4 fixed in the design, or an answer
    from the owner that one is accepted as a stated limit (F5 and F7
@@ -627,6 +755,10 @@ whole language.
    as fixtures, and the rest when step 20 brings
    block literals. Each NOT REFUSED verdict above is a fixture that must
    turn into a refusal.
+   *Since step 20:* the probes of sequential blocks alone answer as this
+   review asks: `09` and `10` MLX-E6007, `53`, `54` and `55` MLX-E6008,
+   and `105`'s program without its import of `std.task` MLX-E6007. The
+   others name `std.task`, which is step 21's.
 
 ## The follow-up (a third pass: sentences, fixtures, rows, K4, G4)
 
@@ -975,7 +1107,11 @@ with this section for F2, F5, G1, G2, G3 and G6.
 
 One line a finding (step; file; the sentence, in the document named;
 the fixtures in `probes/g2/fixtures/`). Steps 14, 15 and 32 are named
-where a finding belongs there. All proposed, none decided.
+where a finding belongs there. **Built**: F1, F3 (but for its block
+fixtures), F4, F8, F9, G1, G2, G4, G5 and G6, some with other fixture
+names than here ("The pass on the code" has the names in `tests/threads/`);
+F2, F5, F6 and G3 in step 21, with what the lines of F3, F8, G4 and G5 say
+of steps 20 and 21. **To build**: G7 in step 32.
 
 - **F1** — step 17; `sema/borrows.mlx` (the result rule), spec
   `ownership.xml` "Lives" third rule and "Escapes"; LANG 4.3 (b) "a
@@ -1061,3 +1197,48 @@ where a finding belongs there. All proposed, none decided.
   the spec) and step 32 (`std/src/task.mlx` `pipeline`); IF 4
   "`pipeline` calls `build` exactly once"; `e6009_stage_moves_owner`,
   `pipeline_build_moves_once_runtime`.
+
+## The probes against the compiler of step 21
+
+What the lines above ask of step 21 is built (2026-12-29), its fixtures
+in `tests/run_tasks.sh` and `tests/threads/`. Where the plan's names were
+given up:
+
+| Finding | Fixtures as built |
+|---|---|
+| F2 | `e6008_capture_inner_block` (with probe `121`'s loop, and a `defer` of the scope), `capture_view_inner_block_runtime` |
+| F5 | `w7002_reduce_combine` (with probe `126`'s shape; an E7008 from step 23), `reduce_combine_pure_runtime` |
+| F6 | `e7006_map_nonplain`, `parallel_chunks_size_zero_trap`, `parallel_map_overlap_trap`; the edges are in `parallel_chunks_buffer_runtime` |
+| F8 | `e6009_mixed_struct_in_each` |
+| G3 | `e6009_byvalue_owner_param_captured`, `param_alias_capture_runtime` (a struct, a receiver, a tuple and an array; captured by reference, each run would read what another wrote, and the fixture ends with 1) |
+| G5 | `owner_array_moved_into_task_runtime` |
+| G7 | step 32's: neither the table nor the spec names `pipeline` before std has it |
+
+All 128 probes were compiled against that compiler, and what compiled was
+run. Each that speaks of what exists gets its verdict: the refusal with
+its code, or a program that is right. Not to be asked yet: `82` and `88`
+(step 25's E7016), `99` and `100` (`pipeline`), `32` and `120`
+(`Scope.thread`). `37` and `38` reach their variable only when the
+function is called, and the fixtures of W7002 do that. `43`, `44`, `71`,
+`81`, `91`, `124` and `125` are written in a syntax Mlx does not have;
+what they ask is asked by fixtures of steps 15, 17 and 21.
+
+One is accepted where the plan would refuse: `112`, a scope that gives
+back a view of an owner declared around it. A scope's body runs on the
+caller's thread and its value stays there, so the rule for a result that
+crosses (E7006) is not a scope's; that the view does not outlive its owner
+is the borrow rules', and they follow it out of the scope.
+
+**What the probes found in the step's own code**, and what was fixed:
+
+- a function that was given a `*const Scope` and spawned on it was
+  refused (E6007): a task's record keeps the scope's address, and nothing
+  said that it is gone with the scope (`task_scope_helper_runtime`);
+- a sealed owner as a task's result did not compile, for want of an
+  `undefined` value, nor did one as a scope's
+  (`task_result_owner_runtime`);
+- a scope whose body is one spawn gave back a handle
+  (`task_sugar_runtime`);
+- what `join` gave counted as a borrow of the handle, so an `@immutable`
+  address of a constant could not leave the scope
+  (`task_plain_values_runtime`).

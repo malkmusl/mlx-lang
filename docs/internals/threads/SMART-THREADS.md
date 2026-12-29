@@ -461,11 +461,8 @@ callable only inside `unsafe` and has no level (3.6, decision 6).
   (c) `var p: *u64 = undefined` read before it is assigned; (d) `[*]T`
   indexed without a bound (about 3,900 lines in 250 files of std); (e)
   `return &local`; (f) a value used after the turn that released it.
-  Sealed owners have none of (a) to (c) once G2's F1, F4, G1 and G2
-  are fixed (as written, a borrow of a by-value owner may be returned,
-  a view held by a `for` head or used in one expression with a change
-  of its owner outlives the change, and an aggregate or container of
-  pointers to a sealed type may be `undefined`: G2-REVIEW.md); `mlx-codemap threads PROGRAM`
+  Sealed owners have none of (a) to (c), now that G2's F1, F4, G1 and G2
+  are built (G2-REVIEW.md, "The pass on the code"); `mlx-codemap threads PROGRAM`
   lists per thread entry where (b) and (d) are possible.
 - **Traps, the deadlocks named in section 1, leaks through fields.**
 - **Restrictions of the first version**: the table in section 1 has
@@ -859,12 +856,12 @@ Sizes: **small** (a few hundred lines, few files), **medium**, **large**
 | 14 (parts 1 and 2 built and reviewed, 2026-12-22; part 3 done after G1, 2026-12-22: 110 places to 0, 132 with the numbered tests to 1, tests/387's copy left; its review: 107 more in nebula's own tests, to 0) | L0 | the warning channel; ownership conformance; the counts | M0 (may land first) | medium, then a migration sized by its own counts (G1: 110 places in 30 files, 5 explicit `deinit` calls that became moves) | yes, with K7's sentences (in step 14) |
 | 15 (built; wrapped after G1 and the default flipped, 2026-12-23: every compile holds the rules, the tree has no place; nothing of it run on brixOS) | L1 | the raw boundary: `unsafe fn`, casts, unions, tables T2/T3, raw system calls | C0, L0 (the channel) | medium, then wrapping (G1) | yes, with K2 and K3 (3.6 #1, #4) |
 | 16 (built, 2026-12-22) | L3 | the four classes, `@local`, `@sealed`; `std.shared` | L0, L1 | large | yes, with K9 and K11 (3.6 #12) |
-| 17 (built, 2026-12-22; one fixture waits for step 20's block literal) | L4 | borrows; `std.owned.Box`, `List` | L3 | large | yes, with K4 |
+| 17 (built, 2026-12-22) | L4 | borrows; `std.owned.Box`, `List` | L3 | large | yes, with K4 |
 | 18 | K3 | hand-over, priority inheritance, `memory_move` (`memory_requeue` as built), `thread_alert` (calls 90, 91, 95 and 101 as built) | K2 | medium | yes; built 2026-12-22 |
 | 19 (built, 2026-12-22, not yet run on brixOS; the wrapping of its callers waits for G1) | S2 | typed `std.sync`, `Region`, the shared heap, `@shared` declarations | S1b, K3, L4 | large | yes (decision 5.12) |
 | **C** | | **Structured concurrency** | | | |
-| 20 | L5 | sequential blocks, the block syntax; errors returned and matched in `!T` | L4 | medium | yes, with K10 |
-| 21 | L6a | task, each and scope blocks; the capture table; the regime gate; `std.task` serial | L5 | large | **blocked until G2**: K1, K5, K11 and the two new primitives are unreviewed |
+| 20 (built, 2026-12-29) | L5 | sequential blocks, the block syntax; errors returned and matched in `!T` | L4 | medium | yes, with K10 |
+| 21 (built, 2026-12-29; not yet run on brixOS) | L6a | task, each and scope blocks; the capture table; the regime gate; `std.task` serial | L5 | large | yes, after G2: with K1, K5, K11 and the two new primitives |
 | 22 | L6b + S2b | Safe Threads: the thread block kind, R5 as an error for their entries | L6a, S1b, S2 (K3) | large | after G2, with H4 |
 | 23 | L7 | R5 strict for tasks; `mlx-codemap threads` | L6b | medium + migration | yes |
 | 24 (built but for the task literal, 2026-12-29: the claim, the views, the loops with the bodies tasks will have) | N1 | Nebula's filters over tiles, on serial tasks | L7 | a migration of unknown size (step 14 counts it), then medium | when Nebula's closure counts no W6002 |
@@ -5368,8 +5365,7 @@ name"; its fixture `e6008_block_same_call` and its plan text still say
 shapes: `probes/g2/fixtures/e6008_block_same_call_ancestors.mlx`.) *Tests*
 (`tests/run_borrows.sh`): refused `threads/e6007_*`, `e6008_*` (among
 them `each(&list, |x| { list.append(...) })`, as
-`e6008_block_same_call.mlx`: the block literal it is written with
-arrives with step 20, so the runner lists it as waiting until then);
+`e6008_block_same_call.mlx`, whose block literal came with step 20);
 runs `owned_box_runtime`, `borrow_binding_runtime`. *Single-threaded*:
 (Ic), and no new diagnostic for any existing program. Large.
 
@@ -5383,8 +5379,7 @@ for what a function keeps, which is `RETURNED` as its inverse,
 `thread_check.mlx`, the inlining limit); `std/src/owned.mlx`, which std
 names as `std.owned`. A body with more than the walk follows is refused.
 `tests/run_borrows.sh` holds every fixture, each refused one at the
-default level, -O0 and -O3 with the same words; `e6008_block_same_call` alone waits, for step 20's block
-literal. Fixtures the text does not name: `e6007_borrow_as_number`,
+default level, -O0 and -O3 with the same words. Fixtures the text does not name: `e6007_borrow_as_number`,
 `e6007_generic_body`, `e6007_generic_body_call`, `e6007_inlined_call`,
 `e6008_generic_body`, `borrow_generic_runtime`, `borrow_numbers_runtime`,
 `borrow_rules_model` (the rules told by hand), `borrow_arguments_lir` (a
@@ -5831,9 +5826,9 @@ boots eleven of them, was waiting for its turn when runs in QEMU were stopped
   Linux the window around the frame of the first typed lock the thread
   whose id is the process's takes). A thread std did not start is not
   checked. A trap is std.crash's `fail`: the report, status 1.
-- **What the language has not got yet**: no blocks (step 20:
-  `Once.callFn`, `Lazy.getFn`, `std.sync.lazyTryGetFn`); a method takes
-  no `comptime` parameter (`Ref(T).alloc(&region)`, `ref.get(&region)`
+- **What the language has not got yet**: no blocks (`Once.call`,
+  `Lazy.get` and `Lazy.tryGet` took functions until step 20); a method
+  takes no `comptime` parameter (`Ref(T).alloc(&region)`, `ref.get(&region)`
   for the interface's `region.alloc(T)`, `region.get(ref)`).
 - **Three rules of the compiler came with it.** A cast that only changes
   an address's class makes no instruction, so a redeclaration changes no
@@ -5993,14 +5988,103 @@ else { 2 }` and `return match f(x) { ... }`), `error_return_open_runtime`,
 `error_match_open_runtime`; refused `e4016_*`,
 `e6009_block_moves_capture`. *Single-threaded*: (Ic). Medium.
 
+*As built* (`spec/00-language/blocks.xml` is the text). What the next
+steps find:
+
+- **Where it is.** The parser's flag is `trailingBlocks` of
+  `parser/state.mlx` (`openHead` clears it, `openBracket` sets it again
+  inside parentheses, brackets and braces; both give back what was). `sema/block_types.mlx`
+  says where a block type may stand, `sema/blocks.mlx` types a literal
+  (`read`) and finds the type parameters a call leaves out (`infer`),
+  `sema/block_table.mlx` keeps what both found for each literal and call
+  (the block type, the result, the captures, which of them the body
+  assigns), for the ownership walk, the borrow walk and the lowering.
+  `ir/lowering/blocks.mlx` has the context's layout and the queue of
+  block functions, `ir/lower.mlx` the names (`lowerBlockLiteral`,
+  `lowerBlockFunction`).
+- **The kinds.** `Kind.block`: `lhs` the function type, `bits` the kind
+  (`BLOCK_SEQUENTIAL`, `BLOCK_SCOPE`, `BLOCK_TASK`, `BLOCK_EACH`,
+  `BLOCK_THREAD`), two words, LOCAL, marked class-qualified, so the
+  borrow rules look at a program that has one; the scope, task and thread
+  kinds are non-copyable. All five are parsed, named and typed; a
+  parameter of the last four is MLX-E4016 outside `std/src/task.mlx`
+  (`thread_table.takesTasks`: every function of that module, which is not
+  there yet; T1's rows narrow it). What their literals capture, and how,
+  is step 21's.
+- **The context** is IF 2.3's: the header of 24 bytes, `drop` and
+  `resultDrop` 0. A sequential capture is not one address a binding but
+  one a word: a slice's pointer and length may lie apart in the frame. A
+  struct, union or array is an address already, and that is its capture,
+  one word, unless the block assigns the whole of it.
+- **No `MARK_BLOCK_CALL`.** The lowering marks the pair, the store of a
+  capture, the load of one and the call (`lir.FLAG_BLOCK`), and
+  `ir/escape.mlx` joins every block call with every block function of the
+  program: a capture or an argument of a block call escapes where one of
+  those functions lets it. The borrow walk asks nothing of a block's
+  call: no block is kept (E4016), so none is a call that keeps.
+- **Captures of sequential blocks**: E6009 for a move, an assignment, a
+  `deinit` or a `@move` of a captured non-copyable, in a block in a block
+  too; every captured name is a borrow in the argument list of the call
+  (K4), of the binding and its ancestors. A block's own address-typed
+  parameters, and what is read through them, are borrows anchored at the
+  literal (r4): `e6007_block_keeps_parameter`,
+  `e6007_block_passes_parameter`.
+- **Generic code**: a literal in a generic function or method is typed,
+  walked and lowered for each instance. A literal is lowered once for
+  each place its statement is (an instance, a pass of an `inline for`,
+  each exit a `defer` runs on), and has a function for each.
+- **Inference** is of any call that leaves out a `comptime T: type`, a
+  block or not. An untyped number alone gives an `i64` or an `f64`.
+- **Errors in `!T`**: a member is returned by its name, and matched. An
+  arm must take its own error only, and the sets of a program counted
+  from 1 each, so the sets of a program that names a member in a `match`
+  count on from each other (`sema/error_numbers.mlx`); every other
+  program keeps its numbers, which (Ic) asks for.
+- **A trailing block after a plain name**, `run { ... }`, beside the
+  plan's call and field, and after an element, `.*` and `.?`: the
+  statement before a `{` needs no line's end, so `steps[0] { ... }` would
+  be a value nobody uses and a block that runs once.
+- **std's first blocks**: `std.owned.List.each` and `eachMut`, and
+  `std.sync`'s `Once.call`, `Lazy.get` and `Lazy.tryGet`, which took
+  functions until now. The compiler's closure has none.
+- **Readers**: mlx-codemap uses the compiler's parser and resolves the
+  names in a literal, its parameters with the types the call gives them;
+  mlx-lsp and Observatory use its index; the editor's grammar has the
+  block types and the parameters. No formatter of Mlx is in the tree.
+- **Not of this step, found on the way**: an `errdefer` never runs (it is
+  parsed, typed and walked, and not lowered). Step 21's bodies fail
+  through `try`, so what they would undo in one has to be undone by a
+  `defer` until it is.
+
+*Tests*: `tests/run_blocks.sh` (its header names every fixture),
+`tests/run_borrows.sh` (`e6008_block_same_call`,
+`e6008_block_same_call_ancestors`, `block_const_use_beside_view_runtime`),
+`tools/check_lsp.py`'s `app/blocks.mlx`; `tools/ensure_compiler.sh` asks a
+compiler for blocks (`reads_blocks`).
+
+*Run* (2026-12-29, on the host): the bootstrap to its fixed point and
+`tools/check_bootstrap.sh`, which refuses a block in the compiler's
+closure from here on; (Ic) over the list of the commit before the step,
+962 items, 0 differ; `run_threads`, `run_blocks`, `run_borrows`,
+`run_ownership`, `run_classes`, `run_raw_boundary`, `check_std_sync` and
+the other runners of the language; every numbered test
+`run_std_modules.sh` runs with one line. *Not run*: anything on brixOS
+(the fixtures of blocks and of `std.sync` build for it) and on aarch64
+(they build; the emulator's library is not in this container).
+
 **Gate G2** stands before step 21: an adversarial review of
 `sema/borrows.mlx`, the capture table, the extents and the two new
 primitives, with the twelve fixes K1 to K12 as its starting list; and
-the owner's decisions 5.4 to 5.7 and 5.11. Its review of the design is
-prepared in `G2-REVIEW.md` (probes `probes/g2/`; findings in 4.8); the
-pass on `sema/borrows.mlx` as code waits for step 17.
+the owner's decisions 5.4 to 5.7 and 5.11, which are taken as
+recommended. Its review is `G2-REVIEW.md` (probes `probes/g2/`; findings
+in 4.8). The pass on `sema/borrows.mlx` as code is done and what it found
+is built ("The pass on the code" there, `tests/threads/borrow_probes.txt`).
+**The gate is closed**: steps 20 and 21 built what it left (the block
+fixtures of F3; F2, F5, F6 and G3), and its 128 probes were run against
+the compiler of step 21 (G2-REVIEW.md, "The probes against the compiler
+of step 21"). G7 is step 32's, with `pipeline`.
 
-**21. L6a: tasks and scopes, serial.** *Compiler*: the kinds `@Scope`,
+**21. L6a: tasks and scopes, serial** (built, 2026-12-29). *Compiler*: the kinds `@Scope`,
 `@Task`, `@TaskEach` and table T1, extents, the capture table of 2.3,
 sendable results and items (E7006), `__drop` and `__result_drop` as
 thread entries, the sealed `Scope`, the sugar, E7015, W7002 for task
@@ -6008,7 +6092,14 @@ entries, and **the regime gate, in `ir/thread_check.mlx` after
 unreachable-function removal** (`ir/function_dce.mlx`): a W6002, W7005
 or W7006 site recorded in a function that survives, in a program in
 the regime, is an error there (sema cannot decide it: reachability
-does not exist where sema reports); the tag check. *std*
+does not exist where sema reports). A site (`diagnostic.warningSite`)
+names its function as a sema symbol, `functionSymbol`, the generic
+function's for every instance, and is kept once a place; a LIR function
+carries the module and the byte of its name (`lir.setSymbolSource`), for
+an instance's LIR name differs. The gate joins the two by these and asks
+whether any instance survives. The rule `generic` of W6002 is one of
+these sites, and appears only in a compile with `--raw-boundary=count`;
+the tag check. *std*
 (`std/src/task.mlx`, `task/`): the API of IF 5.1 with a **serial**
 implementation (every task at its spawn, `parallel_*` inline, with the
 arena reset a run), `parallel_chunks` and `parallel_map` (3.4,
@@ -6028,6 +6119,73 @@ byte-identical. *Files*: `sema/blocks.mlx`, `sema/thread_table.mlx`,
 `ir/lowering/blocks.mlx`, `ir/thread_check.mlx`, `ir/function_dce.mlx`
 and `driver/pipeline.mlx` (where the check runs and how its errors
 are reported), `std/src/task.mlx` and `task/` (new). Large.
+
+*As built*, where it differs or was left open:
+
+- **Where it is.** The kinds, T1 and T2 are in `sema/thread_table.mlx`,
+  which names std.task's functions and what each may do with its block;
+  what a literal captures and what stands still for how long in
+  `sema/captures.mlx` and `sema/borrow_walk.mlx`; the contexts, `__drop`
+  and `__result_drop` in `ir/lowering/blocks.mlx`. The whole-program part
+  is in two files instead of `ir/thread_check.mlx`, which keeps the call
+  check: `ir/thread_reach.mlx` reads what each function calls, stores and
+  touches (it knows nothing of tasks), `driver/thread_report.mlx` finds
+  the entries, follows them and speaks. Steps 22 and 23 build on the
+  first and add their entries and codes to the second.
+- **A task's context** has a header of 32 bytes: the block's function
+  stands in it at byte 24, so that std hands a task on as one address;
+  byte 5 says whether the captures lead into the spawning thread's arena
+  (`reads`, which E7015's run-time half and the pool ask). The captures
+  of every kind but the sequential lie at 32-byte bounds.
+- **`__result_drop`** is made only where the result has a `deinit`; a
+  scope, a loop and a wait keep nothing of what they are given (T1), so a
+  function that is given a `*const Scope` may spawn on it.
+- **The tag check** is lowered in every program and taken out again,
+  with its load and its compare, after the unreachable functions of a
+  program without tasks: the bytes of such a program are the same
+  (`tagged_union_plain`, compared by `run_tasks.sh`), and a program with
+  tasks has it in std's functions too. Its trap is `ud1` with the reason
+  2, so that a crash report can say what it was, not the `ud2` of IF 7.
+- **W7002** takes a variable to be written when a function other than the
+  one that sets the initial values stores to it, writes it atomically or
+  takes its address, and to be free when it is constant data, `@shared`
+  or an address that stands still. It is said for variables of the
+  program's own modules. What std's functions reach is not the program's
+  to change: `mlx4 --report=threads` lists it (about 170 places in a
+  program whose tasks allocate), and that list is the migration of steps
+  22 and 23.
+- **E7015** has both forms in the thread check: a scope's literal that
+  reaches `std.turns.turn` and holds a by-reference task is found there
+  as a task's body is.
+- **The regime gate** is asked of W6002 and W7005. W7006 is an error of
+  its own since step 15 made the raw boundary the default, so no site of
+  it is left to gate.
+- **The serial std.task** is `std/src/task/run.mlx`: the names and the
+  promises of the pool's raw interface (step 26), and std/src/task.mlx,
+  with the types and the blocks, stands on that module alone. A pool
+  takes its place at that one import.
+- **`Error.Cancelled`** of a task that was told of its cancel is the
+  answer to it, no failure; every other error is the scope's. A task's
+  own error keeps its name through `join` and through the scope's end.
+- **The sugar** also holds for a scope whose body is one spawn: it gives
+  nothing, where the expression rule of step 20 would give a handle.
+
+*Tests*: `tests/run_tasks.sh`, 52 fixtures and what its header says
+beside them, all in `tests/threads/`: the plan's names with `_runtime`
+where they run, `task_captures_runtime`,
+`task_plain_values_runtime`, `task_owns_moved_capture_runtime`,
+`task_result_owner_runtime`, `task_scope_helper_runtime`,
+`task_arena_runtime`, `task_sugar_runtime`, and those of F2, F5, F6, G3
+and G5. `tools/ensure_compiler.sh` asks a compiler for tasks
+(`runs_tasks`).
+
+*Not there*: `Scope.thread` (step 22), `pipeline` (step 32) and
+`Channel`; a pool, so nothing of this step ran two bodies at once: what
+the checks promise is proven by what they refuse, not by a race that did
+not happen. A struct, an array or a tuple of owners without a `deinit` of
+its own ends none of its fields' owners, in a task as elsewhere
+(ownership.xml): a task that gives up such a value it captured leaks them
+as any function does.
 
 **22. L6b with S2b: Safe Threads.** *Compiler*: the kind `@Thread`,
 its captures (by move or copy), R5 as **E7008 for thread entries**,
@@ -6894,20 +7052,23 @@ change).
 | O10 | `return Failure.X` in `!T` and `match` on an open union do not compile | step 20; 3.6 #20 |
 | O11 | the bounds not judgeable; the reserve dropped | decision 5.2; step 4; 3.6 #22 |
 
-### 4.8 What gate G2's preparation found (proposals; the gate is not passed)
+### 4.8 What gate G2's preparation found
 
 `G2-REVIEW.md` has each finding with its probes (`probes/g2/`), the K1
-to K12 table and the brief for decisions 5.4 to 5.7 and 5.11. The fixes
-below are proposed there; none is decided or built. F1 to F11 are the
-preparation's; G1 to G7 and the corrections to F1 to F6 are its check's
-(a second pass the same day, probes `89` to `120`).
+to K12 table and the brief for decisions 5.4 to 5.7 and 5.11. F1 to F11
+are the preparation's; G1 to G7 and the corrections to F1 to F6 are its
+check's (a second pass, probes `89` to `120`). **Built** in steps 14, 16
+and 17, with fixtures: F1, F3 (its block form in step 20), F4, F8
+(the class is transferable), F9, G1, G2, G4 (both ways), G5 and G6; in
+step 21: F2, F5, F6 and G3. **To build**: G7 in step 32. **Stated and
+left**: F7, F10, F11. The table has each finding as it was found.
 
 | | Finding (one line) | Proposed fix | Step |
 |---|---|---|---|
 | F1 | a borrow of a by-value owner or guard may be a result (its anchor is "a parameter") | a borrow made from a by-value parameter's own storage is a local's for the result rule; one loaded through an address the parameter holds stays the caller's (the first wording, "anchors of address type", refused r2's own `ctx.f` example) | L4 (17) |
 | F2 | a borrow captured by value (row 5) keeps its anchors still only while its binding is in scope | such a capture is a borrow of its anchors until the extent ends, as r5 is, for every extent that is a literal (S, and P of step 32), held wherever S can run after the literal: a loop around it and S's defers too (the follow-up's check, probe 121) | L6a (21); L12a (28) inherits it |
 | F3 | K4 misses a captured borrow binding of pointer type (`p = &list`) | K4 for every captured name, and for every ancestor (the step 17 head start's spec text already says "a captured name") | L4 (17) |
-| F4 | K9 misses aggregates, arrays and containers of pointers to sealed or class-qualified types (inside hole (c), but against the plan's bound on it) | E7010 for `undefined` of any type that holds one by value (**built** by step 16 in `threads-l3`, `undefinedFault`: the follow-up found the code ahead of the plan); the container rule for such elements (still open); the code stopped at 12 levels of nesting and accepted deeper types (the follow-up's check, `today/l3/undefined_depth.mlx`): since the join of steps 14 to 17 it goes to 64, as every other question about a type's value does (`MAX_VALUE_DEPTH`); what lies deeper is still accepted | L3 (16) |
+| F4 | K9 misses aggregates, arrays and containers of pointers to sealed or class-qualified types (inside hole (c), but against the plan's bound on it) | E7010 for `undefined` of any type that holds one by value (**built** by step 16 in `threads-l3`, `undefinedFault`: the follow-up found the code ahead of the plan); the container rule for such elements; the code stopped at 12 levels of nesting and accepted deeper types (the follow-up's check, `today/l3/undefined_depth.mlx`): it goes to 64, as every other question about a type's value does (`MAX_VALUE_DEPTH`), and refuses what lies deeper | L3 (16) |
 | F5 | `parallel_reduce`'s `combine` is no thread entry, and no document says it runs on the caller only | a function value given to a T1 primitive is a thread entry; one that is no function's name makes every address-taken function of its type one (the follow-up's check, probe 126) | L6a (21) |
 | F6 | the two primitives' rows lack six sentences | written into 3.4 here; IF 4 and 5.1 rows before step 21 | L6a (21) |
 | F7 | K3 covers `extern("syscall")`, not a C extern with an integer address | for the owner: W7006's rule for every extern call | L1 (15) |
@@ -6924,8 +7085,8 @@ preparation's; G1 to G7 and the corrections to F1 to F6 are its check's
 | G7 | T1's `pipeline` row does not say its build literal is called once | "called exactly once", as `scope`'s row | S4 (32) |
 
 **The follow-up** (G2-REVIEW.md, "The follow-up"): each finding's
-sentence is written where its rule lives (LANG, IF 4 and 5.1), marked as
-proposed, with a refused and an accepted fixture in
+sentence is written where its rule lives (LANG, IF 4 and 5.1), the unbuilt
+ones marked as proposed, with a refused and an accepted fixture in
 `probes/g2/fixtures/` and its check against the 120 probes; K4's words
 are the same in LANG, 2.2, 4.6 and step 17; G4 is described as a defect
 of the compiler as merged with its two ways out; the checklist of what
@@ -6938,7 +7099,8 @@ steps 16, 17 and 21 must build because of G2 closes G2-REVIEW.md.
 **How approval is staged.** *Now*: phase A (steps 1 to 13) with 5.1,
 5.2 and 5.3. *G1* (before the migrations of steps 14 and 15, counts in
 hand): 5.9, and 5.12 (step 19 builds on it). *G2* (before step 21,
-after the review of the analyses): 5.4 to 5.7 and 5.11. *G3* (before
+after the review of the analyses): 5.4 to 5.7 and 5.11, taken as
+recommended (G2-REVIEW.md). *G3* (before
 step 26, after the pool's models): 5.8 and 5.14. *G4* (before step
 27, after the models of the kernel's split lock): no decision; the
 owner sees the models and step 26's figures of the lock at `-smp 16`
@@ -6969,7 +7131,7 @@ and `64`. 5.10 and 5.13 block no step before phase D.
 
 | Open | Cost if left |
 |---|---|
-| **The twenty fixes of 4.6 are unreviewed**, and so are the two primitives of 3.6 #17 and the rule of step 28. Each fix was proposed by a critic and none attacked since. G2's preparation (4.8) attacked K1 to K12, the primitives and the rule of step 28 on paper: K4 and K9 fall short (F3, F4), K1 and K3 in part (G3, F7), K7 holds but step 14 as built leaves generic functions' bodies unchecked (G4), the rest hold; H1 to H8 are G3's and G4's | a fix that does not hold is found while its step is built, not before. Lowest risk: the one-sentence rules (H2, H5, K2, K5, K10). Highest: H1 and H3 in the pool, and K3's rule. H1 and H3 have host models since gate G3's preparation (G3-MODELS.md), which pass with rules the design had not written down (G3.1 to G3.7), now in RT 2.3 and 2.5; the follow-up's models (G3-MODELS.md 6) found two faults of S4's design (G3.8, G3.9, fixed in RT 2.5; its check found G3.9's fix incomplete, G3.13, completed there) and a hang that help adds (G3.10, stated; narrowing step 3 is the owner's); the models are sequentially consistent, so the machines' memory orders stay untested until the pool runs on them |
+| **The twenty fixes of 4.6 are unreviewed**, and so are the two primitives of 3.6 #17 and the rule of step 28. Each fix was proposed by a critic and none attacked since. G2's preparation (4.8) attacked K1 to K12, the primitives and the rule of step 28 on paper: K4 and K9 fell short (F3, F4) and are mended, K1 and K3 fall short in part (G3, step 21; F7, a stated gap), K7 holds and reaches the bodies of generic functions (G4), the rest hold; H1 to H8 are G3's and G4's | a fix that does not hold is found while its step is built, not before. Lowest risk: the one-sentence rules (H2, H5, K2, K5, K10). Highest: H1 and H3 in the pool, and K3's rule. H1 and H3 have host models since gate G3's preparation (G3-MODELS.md), which pass with rules the design had not written down (G3.1 to G3.7), now in RT 2.3 and 2.5; the follow-up's models (G3-MODELS.md 6) found two faults of S4's design (G3.8, G3.9, fixed in RT 2.5; its check found G3.9's fix incomplete, G3.13, completed there) and a hang that help adds (G3.10, stated; narrowing step 3 is the owner's); the models are sequentially consistent, so the machines' memory orders stay untested until the pool runs on them |
 | **QEMU was not run** for the designs' last rounds; the flush order, the park protocol and the join rule are host models | step 7 is the first real test of the kernel's hardest mechanism |
 | **Upcall and event handlers** run on whichever thread the kernel interrupts and are not thread entries for the compiler (LANG O3) | a handler that touches a global races with tasks unseen by R5; until typed registration exists a thread entry cannot register one (E7008) |
 | **Foreign calls inside old `unsafe` blocks** pass unmarked (LANG O7) | a C function that is not thread-safe, called from a task through one of std's 2,200 existing blocks, is found by review (`mlx-codemap threads` lists them), not by the compiler |

@@ -1,0 +1,237 @@
+// Blocks in the LIR (spec/00-language/blocks.xml, Values): the layout of
+// a block's value and context, and the queue of the functions still to be
+// made of the block literals met. What names mean in a block's body is
+// the lowering's (ir/lower.mlx, lowerBlockLiteral, lowerBlockFunction).
+//
+// A block is two words, its function and the address of its context. The
+// context starts with a header, the same for every kind of block, and
+// holds the captures after it. It is a region of the frame the literal
+// stands in; std copies the one of a task or a thread, which may outlive
+// the statement.
+//
+// What a block captures by reference is the address of the binding's
+// storage, one word for each word the binding has (a slice's pointer and
+// its length may lie apart). (A struct, union or array is an address
+// already: that is the capture, unless the block assigns the whole of it.)
+// Of a scope's literal the address of a captured owner's drop flag
+// follows: the literal may move the owner, and the function around it asks
+// the flag. What a task has by copy or by move is the value: each word of
+// it where memory has it, and each struct, union or array whole
+// (sema/block_table.mlx says how each is captured). No address in a task's
+// context points into the context: std moves it.
+//
+// The block's function takes the context before its own parameters:
+//
+//     size: u32          the whole context, this header with it
+//     kind: u8           1 sequential, 2 scope, 3 task, 4 each, 5 thread
+//     reads: u8          1: it leads to values of the frames around the
+//                        literal (a capture by reference, an address)
+//     (2 bytes, 0)
+//     drop: usize        the function that drops the captures of a block
+//                        that never ran, 0 where there is nothing to drop
+//     resultDrop: usize  the function that drops a result nobody took, or 0
+//     function: usize    of a task and a thread only: the block's function,
+//                        so that the context alone is what a worker needs
+//     captures
+const allocator_module = @import("../../../../std/bootstrap/allocator.mlx")
+const vector = @import("../../../../std/bootstrap/vector.mlx")
+const lir = @import("../lir.mlx")
+const type_module = @import("../../sema/types/type.mlx")
+const types_store = @import("../../sema/types/store.mlx")
+
+const HEADER_SIZE: usize = 24
+const TASK_HEADER_SIZE: usize = 32
+// (In the first word.)
+const READS: usize = 1099511627776
+const DROP: usize = 8
+const RESULT_DROP: usize = 16
+const FUNCTION: usize = 24
+
+// The words of a block's value.
+pub const FUNCTION_WORD: usize = 0
+pub const CONTEXT_WORD: usize = 1
+
+// A block literal met, whose function is made later, as an instance of a
+// generic function is: where it stands, and what names mean there (the
+// bindings are kept by the lowering, `bindingCount` from `firstBinding`).
+pub const Pending = struct {
+    moduleId: usize
+    node: usize
+    symbolId: usize
+    // The function that drops what the block moved into its context
+    // (lir.NONE: nothing of it has a deinit).
+    dropSymbol: usize
+    blockType: usize
+    // Its body is one expression, whose value it gives.
+    yields: bool
+    genericInstance: usize
+    scopeAddress: usize
+    ownerTypeId: usize
+    salt: usize
+    enclosingOwners: [8]usize
+    enclosingOwnerCount: usize
+    firstBinding: usize
+    bindingCount: usize
+}
+
+pub fn initQueue(queue: *vector.Vector, allocator: allocator_module.Allocator) -> void {
+    vector.Vector.initAt(queue, allocator, @sizeOf(Pending), @alignOf(Pending), 8)
+}
+
+pub fn pendingAt(queue: *vector.Vector, index: usize) -> *Pending {
+    unsafe { return @ptrCast(*Pending, vector.Vector.at(queue.*, index)) }
+}
+
+pub fn addPending(queue: *vector.Vector, pending: *Pending) -> void {
+    unsafe { const appended = vector.Vector.appendAt(queue, @ptrCast([*]const u8, pending)) }
+}
+
+pub fn kindOf(types: *types_store.Store, block_type: usize) -> usize { return types_store.Store.get(types, block_type).*.bits }
+
+// What the function of a block of the kind is called in the executable's
+// symbol table: `path:line:block`.
+fn functionName(kind: usize) -> []const u8 {
+    if kind == type_module.BLOCK_SCOPE { return "scope" }
+    if kind == type_module.BLOCK_TASK { return "task" }
+    if kind == type_module.BLOCK_EACH { return "each" }
+    if kind == type_module.BLOCK_THREAD { return "thread" }
+    return "block"
+}
+
+// The symbol of the function of the `number`th literal lowered, which
+// begins at byte `offset` of its module. (Its name in the LIR has a byte
+// no declaration's has.)
+pub fn addFunction(ir: *lir.Lir, module_id: usize, offset: usize, kind: usize, number: usize) -> usize {
+    return addSymbol(ir, module_id, offset, functionName(kind), "|", number)
+}
+
+// The symbol of the function that drops the captures of a block of that
+// literal that never ran.
+pub fn addDrop(ir: *lir.Lir, module_id: usize, offset: usize, number: usize) -> usize {
+    return addSymbol(ir, module_id, offset, "__drop", "~", number)
+}
+
+fn addSymbol(ir: *lir.Lir, module_id: usize, offset: usize, name: []const u8, marked: []const u8, number: usize) -> usize {
+    var pointer: [*]const u8 = undefined
+    var mark: [*]const u8 = undefined
+    unsafe {
+        pointer = @ptrCast([*]const u8, name)
+        mark = @ptrCast([*]const u8, marked)
+    }
+    const symbol = lir.addGenericModuleSymbol(ir, module_id, mark, 1, number)
+    lir.setSymbolSource(ir, symbol, module_id, offset)
+    lir.setSymbolOwner(ir, symbol, pointer, name.length)
+    return symbol
+}
+
+// The address `offset` bytes after `base`.
+pub fn place(ir: *lir.Lir, base: usize, offset: usize) -> usize {
+    if offset == 0 { return base }
+    const distance = lir.addInst(ir, lir.constI(lir.NONE, offset))
+    var address = lir.initInst(lir.Opcode.gep, lir.NONE)
+    address.arg0 = base
+    address.arg1 = distance
+    address.arg2 = 1
+    return lir.addInst(ir, address)
+}
+
+fn storeWord(ir: *lir.Lir, base: usize, offset: usize, value: usize, flags: u8) -> void {
+    const address = place(ir, base, offset)
+    var store = lir.initInst(lir.Opcode.store, lir.NONE)
+    store.arg0 = address
+    store.arg1 = value
+    store.arg2 = 8
+    store.flags = flags
+    const stored = lir.addInst(ir, store)
+}
+
+// What the thread check starts from in a block of the kind
+// (lir.ENTRY_*); ENTRY_SCOPE for one the caller's thread runs.
+pub fn entryKind(kind: usize) -> u8 {
+    if kind == type_module.BLOCK_TASK { return lir.ENTRY_TASK }
+    if kind == type_module.BLOCK_EACH { return lir.ENTRY_EACH }
+    if kind == type_module.BLOCK_THREAD { return lir.ENTRY_THREAD }
+    return lir.ENTRY_SCOPE
+}
+
+// Whether std moves a context of the kind to where the block runs.
+pub fn isMoved(kind: usize) -> bool { return kind == type_module.BLOCK_TASK || kind == type_module.BLOCK_THREAD }
+
+// Whether a block of the kind may move what it captures by reference: a
+// scope's runs exactly once, as the statements around it do.
+pub fn runsOnce(kind: usize) -> bool { return kind == type_module.BLOCK_SCOPE }
+
+pub fn headerSize(kind: usize) -> usize { return if isMoved(kind) { TASK_HEADER_SIZE } else { HEADER_SIZE } }
+
+// A context in the frame for `words` words of captures, its header
+// written: nothing to drop. `reads`: the header's.
+pub fn addContext(ir: *lir.Lir, kind: usize, words: usize, reads: bool) -> usize {
+    const size = headerSize(kind) + words * 8
+    var region = lir.initInst(lir.Opcode.alloca, lir.NONE)
+    region.arg0 = size
+    region.arg1 = 1
+    const context = lir.addInst(ir, region)
+    const flags: usize = if reads { READS } else { 0 }
+    storeWord(ir, context, 0, lir.addInst(ir, lir.constI(lir.NONE, size | (kind << 32) | flags)), 0)
+    storeWord(ir, context, DROP, lir.addInst(ir, lir.constI(lir.NONE, 0)), 0)
+    storeWord(ir, context, RESULT_DROP, lir.addInst(ir, lir.constI(lir.NONE, 0)), 0)
+    return context
+}
+
+// The functions a task's header names: the block's own, the one that
+// drops what it moved, and the `deinit` of its result (lir.NONE for none).
+pub fn storeFunctions(ir: *lir.Lir, context: usize, function: usize, drop: usize, result_drop: usize) -> void {
+    storeWord(ir, context, FUNCTION, functionAddress(ir, function), 0)
+    if drop != lir.NONE { storeWord(ir, context, DROP, functionAddress(ir, drop), 0) }
+    if result_drop != lir.NONE { storeWord(ir, context, RESULT_DROP, functionAddress(ir, result_drop), 0) }
+}
+
+fn functionAddress(ir: *lir.Lir, symbol: usize) -> usize {
+    var function = lir.initInst(lir.Opcode.func_sym, lir.NONE)
+    function.arg0 = symbol
+    return lir.addInst(ir, function)
+}
+
+// Captured by reference, at the byte `offset` of the context: where the
+// storage of a binding's word is.
+pub fn storeCapture(ir: *lir.Lir, context: usize, offset: usize, address: usize) -> void {
+    storeWord(ir, context, offset, address, lir.FLAG_BLOCK)
+}
+
+pub fn loadCapture(ir: *lir.Lir, context: usize, offset: usize) -> usize {
+    const address = place(ir, context, offset)
+    var load = lir.initInst(lir.Opcode.load, lir.NONE)
+    load.arg0 = address
+    load.arg1 = 8
+    load.flags = lir.FLAG_BLOCK
+    return lir.addInst(ir, load)
+}
+
+// The block of the function `symbol` and `context`.
+pub fn addValue(ir: *lir.Lir, block_type: usize, symbol: usize, context: usize) -> usize {
+    const address = functionAddress(ir, symbol)
+    const start = ir.*.extraData.*.length
+    lir.addExtra(ir, address)
+    lir.addExtra(ir, context)
+    var pair = lir.initInst(lir.Opcode.tuple_literal, block_type)
+    pair.arg0 = start
+    pair.arg1 = 2
+    pair.flags = lir.FLAG_BLOCK
+    return lir.addInst(ir, pair)
+}
+
+pub fn wordOf(ir: *lir.Lir, value: usize, word: usize) -> usize {
+    var element = lir.initInst(lir.Opcode.tuple_element, lir.NONE)
+    element.arg0 = value
+    element.arg1 = word
+    return lir.addInst(ir, element)
+}
+
+// The parameter a block's function takes its context as. (An address: the
+// thread check follows what is read through it.)
+pub fn contextParameter(ir: *lir.Lir, types: *types_store.Store, number: usize) -> usize {
+    const byte = types_store.Store.integer(types, false, 8)
+    var parameter = lir.initInst(lir.Opcode.param, types_store.Store.pointer(types, byte, true, false, true))
+    parameter.arg0 = number
+    return lir.addInst(ir, parameter)
+}
