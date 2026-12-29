@@ -30,6 +30,14 @@
 // changes it, or anything made from it. A block may be called and given on
 // and nothing else, so no call keeps one, and none is marked.
 //
+// A task's block (threads.xml, TaskCaptures) may run until the scope it is
+// spawned on has ended: what it reads is held from the spawn to there
+// (borrows.hold). What it takes by move is moved where the literal stands,
+// and is an owner of the block's own in its body. The arguments of
+// std.task's functions that they keep until then, and say so
+// (thread_table.mlx, T1), are borrows of the list as others are, and not
+// marked.
+//
 // A program that uses no class-qualified type is not walked: `touched`
 // asks the types of the body first.
 //
@@ -52,6 +60,7 @@ const unsafe_boundary = @import("./unsafe_boundary.mlx")
 const borrows = @import("./borrows.mlx")
 const borrow_types = @import("./borrow_types.mlx")
 const classes = @import("./classes.mlx")
+const thread_table = @import("./thread_table.mlx")
 
 pub const Buffer = lexer.Buffer
 pub const NodeStore = ast_store.Store
@@ -108,14 +117,18 @@ var function_node: usize = NONE
 var instance: usize = NONE
 // The block literal being read (its node; NONE outside one), and the one
 // it stands in.
-const MAX_LITERALS: usize = 32
+const MAX_LITERALS: usize = borrows.MAX_LITERALS
 var literal_count: usize = 0
 var literal_node: [MAX_LITERALS]usize = undefined
+// (The loops open where it stands, and the changes met before it.)
+var literal_loops: [MAX_LITERALS]usize = undefined
+var literal_changes: [MAX_LITERALS]usize = undefined
 var returns_owner = false
 var loop_depth: usize = 0
 var loop_label: [MAX_LOOPS]usize = undefined
 var loop_base: [MAX_LOOPS]usize = undefined
 var loop_deferred: [MAX_LOOPS]usize = undefined
+var loop_changes: [MAX_LOOPS]usize = undefined
 var loop_value: [MAX_LOOPS]borrows.Value = undefined
 // (A LOADED anchor a `break` value borrows, that ended with the block.)
 var loop_loaded: [MAX_LOOPS]bool = undefined
@@ -241,7 +254,9 @@ fn loadedAnchor(place: *Place) -> usize {
     const key = keyOf(place.*.base)
     const known = borrows.find(key)
     if known != NONE { return known }
-    return borrows.anchor(key, nameOfSymbol(place.*.base), if isParameter(place.*.base) { borrows.PARAMETER } else { borrows.LOADED })
+    const anchor = borrows.anchor(key, nameOfSymbol(place.*.base), if isParameter(place.*.base) { borrows.PARAMETER } else { borrows.LOADED })
+    if isParameterOf(function_node, place.*.base) { borrows.lend(anchor) }
+    return anchor
 }
 
 // What a value of type `type_id` read from `place` borrows.
@@ -422,12 +437,14 @@ fn walkValue(node_index: usize) -> borrows.Value {
 
 // `value`, an argument written at `argument` of type `type_id`, given to
 // a parameter that may write through it when `mutable`: a use of what it
-// borrows, an entry of the argument list, and a mark for the lowering.
-// `said`: the node a refused mutable use is said at.
-fn argumentUse(value: borrows.Value, argument: usize, mutable: bool, contents: bool, said: usize) -> void {
+// borrows, an entry of the argument list, and a mark for the lowering
+// (not where the callee is `trusted` with it). `said`: the node a refused
+// mutable use is said at.
+fn argumentUse(value: borrows.Value, argument: usize, mutable: bool, contents: bool, trusted: bool, said: usize) -> void {
     if !borrows.isBorrow(value) { return }
     if mutable { useMutably(value, said) }
     borrows.listBorrow(value, mutable)
+    if trusted { return }
     borrows.mark(@intFromPtr(nodes), instance, argument, if contents { borrows.CONTENTS } else { 0 }, borrows.anchorName(value))
 }
 
@@ -507,6 +524,18 @@ fn declareParameters(owner: usize) -> void {
     }
 }
 
+// The function, or the block being read, gives `value` back.
+fn gives(value: borrows.Value, node_index: usize) -> void {
+    if literal_count != 0 {
+        const literal = block_table.literalOf(nodes, literal_node[literal_count - 1])
+        if literal != NONE && block_table.isTaskKind(block_table.literalAt(literal).*.kind) {
+            borrows.answered(value, node_index)
+            return
+        }
+    }
+    borrows.returnedFrom(value, node_index, returns_owner)
+}
+
 // The block literal at `node_index`, an argument of the list that is
 // open: its body read, and each binding it captures an entry of the list,
 // a mutable one when the body changes it. What the captures borrow, when
@@ -530,16 +559,21 @@ fn walkBlockLiteral(node_index: usize) -> borrows.Value {
         if borrows.find(keyOf(symbol)) == NONE && has(block_table.captureAt(at).*.typeId, borrow_types.TYPED) { const anchor = borrows.anchor(keyOf(symbol), nameOfSymbol(symbol), borrows.LOADED) }
         at = block_table.captureAt(at).*.next
     }
-    const before = borrows.literalBegin()
+    const task = block_table.isTaskKind(block_table.literalAt(literal).*.kind)
+    if task { moveCaptures(block_table.literalAt(literal)) }
     const outer_owner = returns_owner
     returns_owner = has(result, borrow_types.OWNER)
     literal_node[literal_count] = node_index
+    literal_loops[literal_count] = loop_depth
+    literal_changes[literal_count] = borrows.changes()
+    const before = borrows.literalBegin()
     literal_count += 1
     borrows.enterBlock()
     declareParameters(node_index)
+    if task { declareMoved(block_table.literalAt(literal)) }
     if block_table.literalAt(literal).*.yields {
         const value_index = get(node.rhs).lhs
-        borrows.returnedFrom(walkValue(value_index), value_index, returns_owner)
+        gives(walkValue(value_index), value_index)
     } else {
         walkBlock(node.rhs)
     }
@@ -547,6 +581,10 @@ fn walkBlockLiteral(node_index: usize) -> borrows.Value {
     literal_count -= 1
     returns_owner = outer_owner
     borrows.literalEnd(before)
+    if task {
+        holdCaptures(block_table.literalAt(literal))
+        return borrows.none()
+    }
     var given = borrows.none()
     const gives_address = result == 0 || has(result, borrow_types.ADDRESS)
     at = block_table.literalAt(literal).*.firstCapture
@@ -561,6 +599,86 @@ fn walkBlockLiteral(node_index: usize) -> borrows.Value {
     return given
 }
 
+// Whether the function the symbol names is one of std.task's that take a
+// task's block.
+fn isPrimitive(symbol: usize) -> bool {
+    const value = symbols_module.symbolAt(symbols, symbol)
+    if value.*.flags & symbols_module.FLAG_FUNCTION == 0 { return false }
+    const module = symbols_module.moduleContext(symbols, value.*.moduleId)
+    unsafe { return thread_table.primitive(module.pathPointer[0..module.pathLength], value.*.namePointer[0..value.*.nameLength], value.*.ownerTypeId != 0) != thread_table.PRIMITIVE_NONE }
+}
+
+// How deep in the literals being read the scope's literal is that the
+// task `literal` is spawned in (borrows.hold; 0: in none of them).
+fn levelOf(literal: *const block_table.Literal) -> usize {
+    if literal.*.scope == NONE { return 0 }
+    var level = literal_count
+    while level > 0 {
+        level -= 1
+        if literal_node[level] == block_table.literalAt(literal.*.scope).*.node { return level + 1 }
+    }
+    return 0
+}
+
+// The changes met before what runs again and again around the place being
+// read, in the body of the literal of depth `level`: its outermost loop
+// or block there (NONE: nothing does).
+fn repeatedIn(level: usize) -> usize {
+    var changes: usize = NONE
+    if literal_loops[level - 1] < loop_depth && literal_loops[level - 1] < MAX_LOOPS { changes = loop_changes[literal_loops[level - 1]] }
+    var inner = level
+    while inner < literal_count {
+        const literal = block_table.literalOf(nodes, literal_node[inner])
+        if literal != NONE && block_table.literalAt(literal).*.kind == types_module.BLOCK_SEQUENTIAL && literal_changes[inner] < changes { changes = literal_changes[inner] }
+        inner += 1
+    }
+    return changes
+}
+
+// What a task's literal moves into its context, moved where it stands.
+fn moveCaptures(literal: *const block_table.Literal) -> void {
+    var at = literal.*.firstCapture
+    while at != NONE {
+        const capture = block_table.captureAt(at)
+        if capture.*.mode == block_table.BY_MOVE { borrows.owned(borrows.find(keyOf(capture.*.symbol)), capture.*.node) }
+        at = capture.*.next
+    }
+}
+
+// The same as the block's own: what its body borrows from.
+fn declareMoved(literal: *const block_table.Literal) -> void {
+    var at = literal.*.firstCapture
+    while at != NONE {
+        const capture = block_table.captureAt(at)
+        if capture.*.mode == block_table.BY_MOVE && has(capture.*.typeId, borrow_types.QUALIFIED) {
+            const flags = borrows.DROPS | if has(capture.*.typeId, borrow_types.OWNER) { borrows.OWNER } else { 0 }
+            const anchor = borrows.anchor(keyOf(capture.*.symbol), nameOfSymbol(capture.*.symbol), flags)
+        }
+        at = capture.*.next
+    }
+}
+
+// What a task's literal reads of the function around it: borrowed in the
+// list it stands in, and held until its scope has ended.
+fn holdCaptures(literal: *const block_table.Literal) -> void {
+    const level = levelOf(literal)
+    var at = literal.*.firstCapture
+    while at != NONE {
+        const capture = block_table.captureAt(at)
+        at = capture.*.next
+        const binding = if capture.*.mode == block_table.BY_MOVE { borrows.NONE } else { borrows.find(keyOf(capture.*.symbol)) }
+        if binding == borrows.NONE { continue }
+        const view = borrows.flagsOf(binding) & borrows.BORROW != 0
+        // (A copy of a value that borrows nothing has no more to do with
+        // where it was copied from.)
+        if !view && capture.*.mode == block_table.BY_COPY { continue }
+        borrows.listBorrow(borrows.of(binding), false)
+        if literal.*.kind == types_module.BLOCK_EACH { continue }
+        if view { borrows.carried(binding, level, capture.*.node) }
+        if level != 0 { borrows.hold(binding, level, repeatedIn(level), capture.*.node) }
+    }
+}
+
 fn walkCall(node_index: usize) -> borrows.Value {
     const node = get(node_index)
     const flags = table.flagsOf(node_index)
@@ -568,6 +686,7 @@ fn walkCall(node_index: usize) -> borrows.Value {
     const function_type = if callee_type == 0 { 0 } else { types_module.calledAs(types, callee_type) }
     const omissions = block_table.callOf(nodes, node.mainToken)
     const callee_symbol = table.symbolOf(node_index)
+    const trusted = callee_symbol.0 && isPrimitive(callee_symbol.1)
     var given = borrows.none()
     var classes: usize = 0
     var position: usize = 0
@@ -593,7 +712,7 @@ fn walkCall(node_index: usize) -> borrows.Value {
                 const parameter = parameterType(function_type, 0)
                 const mutable = borrow_types.changesOrigin(types, if parameter != 0 { parameter } else { receiver_type })
                 const contents = if !by_address { borrow_types.asksContents(types, receiver_type) } else if parameter != 0 { borrow_types.asksContents(types, parameter) } else { !has(receiver_type, borrow_types.QUALIFIED) }
-                argumentUse(value, receiver, mutable, contents, node_index)
+                argumentUse(value, receiver, mutable, contents, trusted, node_index)
                 if borrows.isBorrow(value) && !value.reading && !borrow_types.isConstAddressOfOwner(types, parameter) { reading = false }
                 borrows.operand(value, if by_address { !place.through } else { place.steady })
                 given = borrows.join(given, value)
@@ -623,7 +742,7 @@ fn walkCall(node_index: usize) -> borrows.Value {
             const parameter = parameterType(function_type, position)
             var mutable = borrow_types.changesOrigin(types, if parameter != 0 { parameter } else { type_id })
             if mutable && parameter == 0 && writtenConst(callee_symbol.0, callee_symbol.1, position) { mutable = borrow_types.changesBehind(types, type_id) }
-            argumentUse(value, argument, mutable, borrow_types.asksContents(types, type_id), argument)
+            argumentUse(value, argument, mutable, borrow_types.asksContents(types, type_id), trusted, argument)
             if !value.reading && !borrow_types.isConstAddressOfOwner(types, parameter) { reading = false }
             given = borrows.join(given, value)
             classes = classes | borrow_types.of(types, type_id)
@@ -738,7 +857,7 @@ fn walkAssembly(node_index: usize) -> borrows.Value {
         const steady = value_steady
         if borrows.isBorrow(value) {
             const type_id = table.typeOf(argument)
-            argumentUse(value, argument, borrow_types.changesOrigin(types, type_id), !borrow_types.isAddressOfQualified(types, type_id), argument)
+            argumentUse(value, argument, borrow_types.changesOrigin(types, type_id), !borrow_types.isAddressOfQualified(types, type_id), false, argument)
             given = borrows.join(given, value)
         }
         borrows.operand(value, steady)
@@ -971,6 +1090,7 @@ fn walkLoop(node_index: usize) -> borrows.Value {
     loop_label[level] = node.endToken
     loop_base[level] = borrows.bindingCount()
     loop_deferred[level] = borrows.deferredCount()
+    loop_changes[level] = borrows.changes()
     loop_value[level] = borrows.none()
     loop_loaded[level] = false
     borrows.enterBlock()
@@ -1027,7 +1147,7 @@ fn walkStatement(node_index: usize) -> void {
         walkDeclaration(node_index)
     } else if node.tag == ast.Tag.return_statement {
         if node.rhs != NONE {
-            borrows.returnedFrom(walkValue(node.rhs), node.rhs, returns_owner)
+            gives(walkValue(node.rhs), node.rhs)
         }
     } else if node.tag == ast.Tag.break_statement {
         walkBreak(node_index)
@@ -1041,11 +1161,12 @@ fn walkStatement(node_index: usize) -> void {
         // (Its body runs when the scope ends: what it changes is changed
         // while the borrows declared before it are in scope, and after a
         // borrow is given back by a `return` or a `break` behind it. An
-        // `errdefer` runs when an error is returned, which is no borrow.)
-        const runs_after = node.tag == ast.Tag.defer_statement
-        if runs_after { borrows.deferBegin() }
+        // `errdefer` runs when an error is returned, which is no borrow;
+        // the tasks of a scope may still run then.)
+        const after_error = node.tag == ast.Tag.error_defer_statement
+        borrows.deferBegin(after_error)
         walkStatement(node.lhs)
-        if runs_after { borrows.deferEnd() }
+        borrows.deferEnd(after_error)
     } else if node.tag != ast.Tag.continue_statement {
         const value = walkValue(node_index)
     }
@@ -1072,7 +1193,7 @@ fn walkBlock(block_index: usize) -> void {
 
 fn say(code: u16, token_index: usize, message: []const u8) -> void {
     const token = lexer.tokenAt(tokens, token_index)
-    const name = if code == borrows.E6008 { diagnostic.Code.borrowed_owner_changed } else { diagnostic.Code.borrow_escapes }
+    const name = if code == borrows.E6008 { diagnostic.Code.borrowed_owner_changed } else if code == borrows.E7006 { diagnostic.Code.local_address_crosses_thread } else { diagnostic.Code.borrow_escapes }
     if !classes.firstTime(path, token.start, name, message) { return }
     const rendered = diagnostic.render(diagnostic.create(name, diagnostic.Phase.sema, diagnostic.Severity.failure, 0, token.start, token.start + token.length, message), path, source)
 }

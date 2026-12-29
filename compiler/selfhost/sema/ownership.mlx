@@ -67,6 +67,7 @@ const builtins = @import("../builtins.mlx")
 const predicates = @import("./predicates.mlx")
 const table = @import("./ownership_table.mlx")
 const block_table = @import("./block_table.mlx")
+const thread_table = @import("./thread_table.mlx")
 const unsafe_boundary = @import("./unsafe_boundary.mlx")
 const borrow_types = @import("./borrow_types.mlx")
 
@@ -157,9 +158,17 @@ var own_deinit = false
 var self_symbol: usize = NONE
 var field_count: usize = 0
 var field_tokens: [MAX_FIELDS]usize = undefined
-// The block literal whose body is being read (block_table.mlx's number;
-// NONE outside one).
-var in_literal: usize = NONE
+// The block literals whose bodies are being read, the innermost last
+// (block_table.mlx's numbers), and of each that is a scope's the states of
+// the first `literal_bindings` bindings where its body was left before its
+// end: that body runs exactly once, so what it moves is moved after it.
+const MAX_LITERALS: usize = 32
+var literal_depth: usize = 0
+var literal_stack: [32]usize = undefined
+var literal_bindings: [32]usize = undefined
+var literal_left: [32]bool = undefined
+// (MAX_LITERALS * MAX_BINDINGS states.)
+var literal_state: [3072]u8 = undefined
 var message_buffer: [384]u8 = undefined
 var function_name_pointer: [*]const u8 = undefined
 var function_name_length: usize = 0
@@ -539,18 +548,34 @@ fn useBinding(binding: usize, node_index: usize, context: u8) -> void {
     refuseState(node_index, binding, "moved", words("`", tokenText(get(node_index).mainToken), "` is moved on one path only"))
 }
 
-// Whether the name at `name_index` stands for a binding of the function
-// around the block literal that is being read.
-fn isCaptured(name_index: usize) -> bool {
-    if in_literal == NONE || get(name_index).tag != ast.Tag.identifier { return false }
+// How the name at `name_index`, moved, assigned or deinitialized where it
+// stands, reaches out of the block literals being read. A scope's body
+// runs exactly once, on this thread: it may do so to a binding of the
+// function around it. What was moved into a task is the task's own. Every
+// other block has what it captures only to use.
+const REACH_OWN: u8 = 0
+const REACH_REPEATED: u8 = 1
+const REACH_REFERENCE: u8 = 2
+const REACH_COPY: u8 = 3
+
+fn reachOf(name_index: usize) -> u8 {
+    if literal_depth == 0 || get(name_index).tag != ast.Tag.identifier { return REACH_OWN }
     const found = table.symbolOf(name_index)
-    if !found.0 { return false }
-    var at = block_table.literalAt(in_literal).*.firstCapture
-    while at != NONE {
-        if block_table.captureAt(at).*.symbol == found.1 { return true }
-        at = block_table.captureAt(at).*.next
+    if !found.0 { return REACH_OWN }
+    var level = literal_depth
+    while level > 0 {
+        level -= 1
+        const capture = block_table.captureOf(literal_stack[level], found.1)
+        if capture == NONE { return REACH_OWN }
+        const kind = block_table.literalAt(literal_stack[level]).*.kind
+        if kind == types_module.BLOCK_TASK || kind == types_module.BLOCK_THREAD {
+            const mode = block_table.captureAt(capture).*.mode
+            if mode == block_table.BY_MOVE { return REACH_OWN }
+            return if mode == block_table.BY_COPY { REACH_COPY } else { REACH_REFERENCE }
+        }
+        if kind != types_module.BLOCK_SCOPE { return REACH_REPEATED }
     }
-    return false
+    return REACH_OWN
 }
 
 // An error of the rules of blocks, said once a node.
@@ -561,21 +586,58 @@ fn refuseBlock(node_index: usize, code: diagnostic.Code, message: []const u8) ->
     const rendered = diagnostic.render(diagnostic.create(code, diagnostic.Phase.sema, diagnostic.Severity.failure, 0, token.start, token.start + token.length, message), path, source)
 }
 
-fn refuseCapture(node_index: usize, name_index: usize) -> void {
-    refuseBlock(node_index, diagnostic.Code.invalid_capture, words("`", tokenText(get(name_index).mainToken), "` cannot be moved, assigned or deinitialized in a block that may run more than once"))
+fn refuseCapture(node_index: usize, name_index: usize, reach: u8) -> void {
+    const name = tokenText(get(name_index).mainToken)
+    if reach == REACH_REPEATED {
+        refuseBlock(node_index, diagnostic.Code.invalid_capture, words("`", name, "` cannot be moved, assigned or deinitialized in a block that may run more than once"))
+        return
+    }
+    refuseBlock(node_index, diagnostic.Code.invalid_capture, words("a task cannot move, assign or deinitialize `", name, if reach == REACH_COPY { "`, which it captured by copy" } else { "`, which it captured by reference" }))
 }
 
-// A block literal's body, read where the literal stands.
+// A `return` in, or a `try` that leaves, the body of a scope literal: the
+// states there reach what follows the literal.
+fn leaveLiteral() -> void {
+    if literal_depth == 0 || literal_depth > MAX_LITERALS { return }
+    const level = literal_depth - 1
+    if block_table.literalAt(literal_stack[level]).*.kind != types_module.BLOCK_SCOPE { return }
+    var index: usize = 0
+    while index < literal_bindings[level] && index < binding_count {
+        const at = level * MAX_BINDINGS + index
+        literal_state[at] = if literal_left[level] { mergeState(literal_state[at], binding_state[index]) } else { binding_state[index] }
+        index += 1
+    }
+    literal_left[level] = true
+}
+
+// A block literal's body, read where the literal stands. What a task has
+// by move is moved out of the function around it here, and is a binding of
+// the body's own.
 fn walkLiteral(node_index: usize) -> void {
     const literal = block_table.literalOf(nodes, node_index)
-    if literal == NONE { return }
+    if literal == NONE || literal_depth >= MAX_LITERALS { return }
     const node = get(node_index)
-    const outer = in_literal
+    const kind = block_table.literalAt(literal).*.kind
     const lost_before = lost_node
-    in_literal = literal
     // (A `try` in the body leaves the block, not the argument list.)
     lost_node = NONE
+    var capture = if block_table.isTaskKind(kind) { block_table.literalAt(literal).*.firstCapture } else { NONE }
+    while capture != NONE {
+        const taken = block_table.captureAt(capture).*
+        if taken.mode == block_table.BY_MOVE { moveBinding(taken.node, taken.node, false) }
+        capture = taken.next
+    }
     const count = binding_count
+    literal_stack[literal_depth] = literal
+    literal_bindings[literal_depth] = count
+    literal_left[literal_depth] = false
+    literal_depth += 1
+    capture = if block_table.isTaskKind(kind) { block_table.literalAt(literal).*.firstCapture } else { NONE }
+    while capture != NONE {
+        const taken = block_table.captureAt(capture).*
+        if taken.mode == block_table.BY_MOVE { const tracked = track(taken.symbol, INITIALIZED, hasDrop(taken.typeId, 0), block_depth, taken.node) }
+        capture = taken.next
+    }
     var parameter = node.lhs
     while parameter != NONE {
         const found = table.symbolOf(parameter)
@@ -585,14 +647,23 @@ fn walkLiteral(node_index: usize) -> void {
         }
         parameter = get(parameter).next
     }
+    var falls = true
     if block_table.literalAt(literal).*.yields {
         walkExpression(get(node.rhs).lhs, CONSUMED)
     } else {
-        const falls = walkBlock(node.rhs)
+        falls = walkBlock(node.rhs)
     }
+    literal_depth -= 1
     binding_count = count
+    if literal_left[literal_depth] {
+        const states = literal_depth * MAX_BINDINGS
+        var index: usize = 0
+        while index < count {
+            binding_state[index] = if falls { mergeState(binding_state[index], literal_state[states + index]) } else { literal_state[states + index] }
+            index += 1
+        }
+    }
     lost_node = lost_before
-    in_literal = outer
 }
 
 fn isBlock(node_index: usize) -> bool {
@@ -603,8 +674,9 @@ fn isBlock(node_index: usize) -> bool {
 // `@move(b)` at `node_index`, or an explicit `b.deinit()` (the call):
 // it needs `b` initialized and leaves it moved.
 fn moveBinding(node_index: usize, name_index: usize, by_deinit: bool) -> void {
-    if isCaptured(name_index) {
-        refuseCapture(node_index, name_index)
+    const reach = reachOf(name_index)
+    if reach != REACH_OWN {
+        refuseCapture(node_index, name_index, reach)
         return
     }
     const binding = bindingOf(name_index, true)
@@ -921,6 +993,12 @@ fn walkBuiltin(node_index: usize, context: u8) -> void {
         return
     }
     if kind == builtins.Kind.compileError || kind == builtins.Kind.setEvalBranchQuota || kind == builtins.Kind.import { return }
+    // (std.task takes the blocks it is given apart, to hand them to the
+    // pool as two words.)
+    if kind == builtins.Kind.bitCast && thread_table.isTaskModule(path) && insideUnsafe(node.mainToken) {
+        const given = if node.lhs == NONE { NONE } else { get(node.lhs).next }
+        if given != NONE && isBlock(given) { return }
+    }
     if table.flagsOf(node_index) & table.BITCAST_OUTSIDE_UNSAFE != 0 {
         warnAt(node_index, "bitcast", "`@bitCast` from or to a non-copyable type outside unsafe: it makes a second owner of the value, or takes one apart", "wrap it in `unsafe { ... }` where that is meant")
     }
@@ -1082,8 +1160,9 @@ fn walkAssignment(node_index: usize) -> void {
         walkExpression(node.lhs, ADDRESS)
         return
     }
-    if isCaptured(node.lhs) && isNoncopy(table.typeOf(node.lhs)) {
-        refuseCapture(node.lhs, node.lhs)
+    const reach = if isNoncopy(table.typeOf(node.lhs)) { reachOf(node.lhs) } else { REACH_OWN }
+    if reach != REACH_OWN {
+        refuseCapture(node.lhs, node.lhs, reach)
         return
     }
     // The whole binding: it needs to be empty when its type has a drop.
@@ -1164,6 +1243,7 @@ fn walkExpression(node_index: usize, context: u8) -> void {
             }
             // (`try` takes the payload out of a fresh error union.)
             walkExpression(node.lhs, CONSUMED)
+            leaveLiteral()
             return
         }
         if operator == lexer.Kind.keyword_comptime {
@@ -1473,6 +1553,7 @@ fn walkStatement(node_index: usize) -> bool {
     }
     if node.tag == ast.Tag.return_statement {
         walkExpression(node.rhs, CONSUMED)
+        leaveLiteral()
         return false
     }
     if node.tag == ast.Tag.break_statement {
@@ -1564,7 +1645,7 @@ pub fn function(function_source: []const u8, function_path: []const u8, function
     refused_count = 0
     field_count = 0
     limit_said = false
-    in_literal = NONE
+    literal_depth = 0
     const node = get(declaration)
     function_name_pointer = declarations.tokenPointer(source, tokens, node.mainToken)
     function_name_length = lexer.tokenAt(tokens, node.mainToken).length

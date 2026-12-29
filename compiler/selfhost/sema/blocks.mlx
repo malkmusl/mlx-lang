@@ -18,11 +18,13 @@ const comptime_module = @import("../comptime.mlx")
 const diagnostic = @import("../diagnostic.mlx")
 const block_table = @import("./block_table.mlx")
 const block_types = @import("./block_types.mlx")
+const captures = @import("./captures.mlx")
 const classes = @import("./classes.mlx")
 const declarations = @import("./declarations.mlx")
 const flow = @import("./control_flow.mlx")
 const literal_fit = @import("./literal_fit.mlx")
 const ownership_table = @import("./ownership_table.mlx")
+const thread_table = @import("./thread_table.mlx")
 const type_names = @import("./type_names.mlx")
 
 const Buffer = lexer.Buffer
@@ -36,26 +38,36 @@ const E4001 = diagnostic.Code.type_mismatch
 const E4016 = diagnostic.Code.invalid_block_use
 
 // Typing finds the two functions here (block_table.reader).
-pub fn install() -> void { block_table.reader = block_table.Reader.{ .read = read, .infer = infer } }
+pub fn install() -> void { block_table.reader = block_table.Reader.{ .read = read, .infer = infer, .spawn = spawnOnScope } }
 
-// The literal `node_index` read as a block of the type `block_type`. False
-// only when it cannot be read at all.
-fn read(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, scope: *Scope, node_index: usize, block_type: usize) -> bool {
+// The literal `node_index`, an argument of the call `call` of the function
+// `symbol` (NONE when none is known), read as a block of the type
+// `block_type`. False only when it cannot be read at all.
+fn read(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, scope: *Scope, node_index: usize, block_type: usize, call: ast.Node, symbol: usize) -> bool {
     // (Typing asks for an expression's type more than once: a literal this
     // reading of the body has seen, with the same bindings around it, is
     // not read again.)
     const seen = block_table.literalOf(nodes, node_index)
     if seen != block_table.NONE && (block_table.literalAt(seen).*.failed || (block_table.literalAt(seen).*.blockType == block_type && sameBindings(symbols, scope, seen))) {
-        block_table.noteAgain(seen)
+        block_table.noteAgain(types, symbols, seen)
         return true
     }
     const literal = block_table.note(scope.*.allocator, nodes, node_index, block_type)
     if literal == block_table.NONE { return false }
     const errors_before = classes.pendingErrors()
-    const node = ast_store.Store.get(nodes, node_index)
+    var node = ast_store.Store.get(nodes, node_index)
     const shape = types_module.get(types, block_type).*.lhs
     const wanted = types_module.get(types, shape).*.extraLength
+    const kind = types_module.get(types, block_type).*.bits
+    if kind == types_module.BLOCK_SCOPE && wanted == 1 && node.extra & ast.BLOCK_COUNT == 0 {
+        // The scope of a literal that does not name it: the parameter the
+        // parser made for it, named by the literal's first token.
+        node.lhs = node_index + 1
+        node.extra = node.extra | 1
+        ast_store.Store.set(nodes, node_index, node)
+    }
     const written = node.extra & ast.BLOCK_COUNT
+    extent(source, tokens, nodes, symbols, scope, block_table.literalAt(literal), kind, call, symbol)
     if written != wanted {
         sayCount(source, path, tokens, node.mainToken, wanted, written)
         block_table.literalAt(literal).*.failed = true
@@ -69,6 +81,7 @@ fn read(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore,
     var block_scope = symbols_module.initChildScopeFromParent(scope, written + 8)
     var parameter = node.lhs
     var index: usize = 0
+    if written != 0 { block_table.literalAt(literal).*.parameter = symbols.*.length }
     while parameter != ast.NONE && index < written {
         bindParameter(source, path, tokens, nodes, types, symbols, &block_scope, parameter, types_module.extraAt(types, types_module.get(types, shape).*.extraStart + index))
         parameter = ast_store.Store.get(nodes, parameter).next
@@ -78,11 +91,102 @@ fn read(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore,
     symbols_module.deinitScope(&block_scope)
     block_table.close()
     classes.noteErrors(body.errors)
+    captures.judge(source, path, tokens, types, symbols, literal)
+    if block_table.isTaskKind(kind) { captures.crossing(source, path, tokens, nodes, types, symbols, call, block_table.literalAt(literal).*.primitive, if symbol == block_table.NONE { "" } else { nameOf(symbols, symbol) }, shape) }
     const record = block_table.literalAt(literal)
     record.*.yields = body.yields
     record.*.result = body.result
     record.*.failed = classes.pendingErrors() != errors_before
     return true
+}
+
+fn nameOf(symbols: *SymbolStore, symbol: usize) -> []const u8 {
+    const found = symbols_module.symbolAt(symbols, symbol)
+    unsafe { return found.*.namePointer[0..found.*.nameLength] }
+}
+
+// The primitive a block of the kind `kind` is given to, and the extent
+// that has: what is declared before it outlives every run of the block
+// (spec/00-language/threads.xml, Extents). A task spawned on a scope that
+// is the parameter of a literal being read has ended when that literal
+// has; on a scope from anywhere else it may outlive this function. The
+// parallel_* end every run before they return.
+fn extent(source: []const u8, tokens: Buffer, nodes: *NodeStore, symbols: *SymbolStore, scope: *Scope, record: *block_table.Literal, kind: usize, call: ast.Node, symbol: usize) -> void {
+    record.*.kind = kind
+    if symbol == block_table.NONE { return }
+    const called = symbols_module.symbolAt(symbols, symbol)
+    const module = symbols_module.moduleContext(symbols, called.*.moduleId)
+    var home: []const u8 = ""
+    unsafe { home = module.pathPointer[0..module.pathLength] }
+    record.*.primitive = thread_table.primitive(home, nameOf(symbols, symbol), called.*.ownerTypeId != 0)
+    if kind == types_module.BLOCK_EACH && record.*.primitive != thread_table.PRIMITIVE_NONE { record.*.outside = block_table.EVERYTHING }
+    if kind != types_module.BLOCK_TASK || record.*.primitive != thread_table.PRIMITIVE_SPAWN { return }
+    const callee = ast_store.Store.get(nodes, call.lhs)
+    if callee.tag != Tag.field_expression || callee.lhs == ast.NONE { return }
+    const receiver = ast_store.Store.get(nodes, callee.lhs)
+    if receiver.tag != Tag.identifier { return }
+    const found = symbols_module.lookup(scope, declarations.tokenPointer(source, tokens, receiver.mainToken), lexer.tokenAt(tokens, receiver.mainToken).length)
+    if !found.0 { return }
+    var level = block_table.depth
+    while level > 0 {
+        level -= 1
+        const around = block_table.literalAt(block_table.openAt(level))
+        if around.*.kind == types_module.BLOCK_SCOPE && around.*.parameter == found.1 {
+            record.*.scope = block_table.openAt(level)
+            record.*.outside = block_table.openSymbols(level)
+            return
+        }
+    }
+}
+
+// `task.spawn { ... }` names no scope: it spawns on the one of the
+// innermost scope literal around it that does not name its own, and the
+// call is made to say so (its receiver becomes that literal's parameter).
+// A task's body is none of the scope's text: a task that spawns has a
+// scope of its own. False when there is no such literal, which is said.
+fn spawnOnScope(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, scope: *Scope, call: ast.Node) -> bool {
+    const callee = ast_store.Store.get(nodes, call.lhs)
+    if callee.tag != Tag.field_expression || callee.lhs == ast.NONE { return true }
+    if !isText(source, tokens, callee.mainToken, "spawn") && !isText(source, tokens, callee.mainToken, "spawnWith") { return true }
+    var base = ast_store.Store.get(nodes, callee.lhs)
+    if base.tag != Tag.identifier && base.tag != Tag.field_expression { return true }
+    if !isTaskModule(types, symbols, declarations.expression(source, path, tokens, nodes, types, symbols, scope, callee.lhs).0) { return true }
+    var level = block_table.depth
+    while level > 0 {
+        level -= 1
+        const around = block_table.literalAt(block_table.openAt(level))
+        if block_table.isTaskKind(around.*.kind) { break }
+        const literal = ast_store.Store.get(nodes, around.*.node)
+        if around.*.kind == types_module.BLOCK_SCOPE && literal.lhs == around.*.node + 1 {
+            base.tag = Tag.identifier
+            base.mainToken = literal.mainToken
+            base.lhs = ast.NONE
+            ast_store.Store.set(nodes, callee.lhs, base)
+            return true
+        }
+    }
+    classes.failHelp(source, path, tokens, callee.mainToken, E4016, "`task.spawn` outside a scope literal", "a task is spawned on a scope, which ends it: write it in the body of `task.scope { ... }`, or on the scope that literal names, `task.scope |s| { s.spawn { ... } }`; a task that spawns opens a scope of its own")
+    return false
+}
+
+fn isText(source: []const u8, tokens: Buffer, token_index: usize, name: []const u8) -> bool {
+    const token = lexer.tokenAt(tokens, token_index)
+    if token.length != name.length { return false }
+    const text = declarations.tokenPointer(source, tokens, token_index)
+    var index: usize = 0
+    while index < name.length {
+        if text[index] != name[index] { return false }
+        index += 1
+    }
+    return true
+}
+
+// Whether `type_id` is the type of an import of std.task.
+fn isTaskModule(types: *TypeStore, symbols: *SymbolStore, type_id: usize) -> bool {
+    if type_id == 0 || types_module.get(types, type_id).*.kind != Kind.module || types_module.get(types, type_id).*.extraLength == 0 { return false }
+    const member = symbols_module.symbolAt(symbols, types_module.extraAt(types, types_module.get(types, type_id).*.extraStart))
+    const module = symbols_module.moduleContext(symbols, member.*.moduleId)
+    unsafe { return thread_table.isTaskModule(module.pathPointer[0..module.pathLength]) }
 }
 
 // Whether every name the literal captures still stands for the binding it
@@ -231,15 +335,7 @@ fn isTypeParameter(function: Declared, parameter: usize) -> bool {
 }
 
 fn isNamed(function: Declared, token_index: usize, name: []const u8) -> bool {
-    const token = lexer.tokenAt(function.tokens, token_index)
-    if token.length != name.length { return false }
-    const text = declarations.tokenPointer(function.source, function.tokens, token_index)
-    var index: usize = 0
-    while index < name.length {
-        if text[index] != name[index] { return false }
-        index += 1
-    }
-    return true
+    return isText(function.source, function.tokens, token_index, name)
 }
 
 // The parameters the call leaves out, by number, in `omitted`: how many;
@@ -417,7 +513,7 @@ fn fromLiterals(source: []const u8, path: []const u8, tokens: Buffer, nodes: *No
         const parameter = parameterAt(function, block_table.parameterOf(record, index, implicit))
         if ast_store.Store.get(nodes, argument).tag == Tag.block_literal && parameter != ast.NONE && givesParameter(function, parameter, wanted) && isKnownBefore(types, function, record, parameter, open_type) {
             const block_type = declarations.instanceParameterType(source, path, tokens, nodes, types, symbols, scope, call, symbols_module.symbolAt(symbols, symbol_index), implicit, index, return_type)
-            if block_type != 0 && types_module.isBlock(types, block_type) && read(source, path, tokens, nodes, types, symbols, scope, argument, block_type) {
+            if block_type != 0 && types_module.isBlock(types, block_type) && read(source, path, tokens, nodes, types, symbols, scope, argument, block_type, call, symbol_index) {
                 const literal = block_table.literalAt(block_table.literalOf(nodes, argument))
                 if literal.*.failed { return types_module.primitive(types, Kind.undefined_type) }
                 return held(types, literal.*.result)

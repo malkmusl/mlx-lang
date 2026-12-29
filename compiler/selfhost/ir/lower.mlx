@@ -85,6 +85,10 @@ pub const Binding = struct {
     // constant, not a load, so a checked product of two such is known to
     // fit (wide.highIsZero). Only set where those checks are made.
     highZero: bool
+    // Of a binding kept for a block: how the block has it
+    // (block_table.mlx), and in `componentsStart` and `dropFlagAddress`
+    // where its context does, in bytes.
+    captureMode: u8
 }
 
 const GenericArgument = struct {
@@ -2972,6 +2976,7 @@ fn pushBinding(builder: *LirBuilder, name_ptr: [*]const u8, name_len: usize, add
         .dropFlagAddress = lir.NONE,
         .frameStorage = false,
         .highZero = false,
+        .captureMode = 0,
     }
     unsafe {
         const appended = vector.Vector.appendAt(bindingsPointer(builder), @ptrCast([*]const u8, &b))
@@ -3005,6 +3010,7 @@ fn pushBindingComponents(builder: *LirBuilder, name_ptr: [*]const u8, name_len: 
         .dropFlagAddress = lir.NONE,
         .frameStorage = false,
         .highZero = false,
+        .captureMode = 0,
     }
     unsafe { const appended = vector.Vector.appendAt(bindingsPointer(builder), @ptrCast([*]const u8, &binding)) }
 }
@@ -3230,7 +3236,11 @@ fn setBindingDropFlag(builder: *LirBuilder, node_index: usize, value: usize) -> 
     const node = ast_store.Store.get(getNodes(builder), node_index)
     if node.tag != ast.Tag.identifier { return }
     const binding = findBindingRecord(builder, tokenPointer(builder, node.mainToken), tokenLength(builder, node.mainToken))
-    if @intFromPtr(binding) == 0 || binding.*.dropFlagAddress == lir.NONE { return }
+    if @intFromPtr(binding) != 0 { setDropFlag(builder, binding, value) }
+}
+
+fn setDropFlag(builder: *LirBuilder, binding: *Binding, value: usize) -> void {
+    if binding.*.dropFlagAddress == lir.NONE { return }
     const flag = lir.addInst(builder.*.lir, lir.constI(types_store.Store.primitive(builder.*.typeStore, types_store.Kind.bool_type), value))
     var store = lir.initInst(lir.Opcode.store, lir.NONE)
     store.arg0 = binding.*.dropFlagAddress
@@ -4197,52 +4207,76 @@ fn lowerBlockLiteral(builder: *LirBuilder, node_index: usize) -> usize {
         binding.dropFlagAddress = lir.NONE
         binding.frameStorage = false
         binding.directValue = false
+        binding.captureMode = block_table.BY_REFERENCE
         unsafe { const appended = vector.Vector.appendAt(builder.*.blockBindings, @ptrCast([*]const u8, &binding)) }
         index += 1
     }
     const count = builder.*.blockBindings.*.length - first
-    // Each capture's place in the context: a word for each word of the
-    // binding, the address of where it is stored; or one word, the address
-    // of a struct, union or array itself, unless the block assigns the
-    // whole of it.
+    const literal = block_table.literalAt(found).*
+    const kind = blocks.kindOf(builder.*.typeStore, literal.blockType)
+    // Each capture's place in the context, in bytes. By reference: a word
+    // for each word of the binding, the address of where it is stored; or
+    // one word, the address of a struct, union or array itself, unless the
+    // block assigns the whole of it; and for a scope, which may move an
+    // owner, its drop flag's. By copy and by move: the value
+    // (capturedWords).
     var words: usize = 0
-    var capture = block_table.literalAt(found).*.firstCapture
+    var drops = false
+    var reads = false
+    var capture = literal.firstCapture
     while capture != block_table.NONE {
         const kept = keptBinding(builder, block_table.captureAt(capture), first, count)
         if @intFromPtr(kept.0) != 0 {
-            kept.0.*.componentsStart = words
+            const type_id = kept.1.*.typeId
+            kept.0.*.componentsStart = blocks.headerSize(kind) + words * 8
             kept.0.*.componentCount = kept.1.*.componentCount
-            kept.0.*.directValue = !block_table.captureAt(capture).*.assigned && kept.1.*.componentCount == 1 && aggregate_copy.isMemoryType(builder.*.typeStore, kept.1.*.typeId)
-            words += kept.1.*.componentCount
+            kept.0.*.captureMode = block_table.captureAt(capture).*.mode
+            if block_table.leadsOut(builder.*.typeStore, block_table.captureAt(capture)) { reads = true }
+            if kept.0.*.captureMode == block_table.BY_REFERENCE {
+                kept.0.*.directValue = !block_table.captureAt(capture).*.assigned && kept.1.*.componentCount == 1 && aggregate_copy.isMemoryType(builder.*.typeStore, type_id)
+                words += kept.1.*.componentCount
+                if blocks.runsOnce(kind) && kept.1.*.dropFlagAddress != lir.NONE {
+                    kept.0.*.dropFlagAddress = blocks.headerSize(kind) + words * 8
+                    words += 1
+                }
+            } else {
+                words += capturedWords(builder, type_id, kept.1.*.componentCount)
+                if kept.0.*.captureMode == block_table.BY_MOVE && deinitOf(builder, type_id) != lir.NONE { drops = true }
+            }
         }
         capture = block_table.captureAt(capture).*.next
     }
-    const kind = blocks.kindOf(builder.*.typeStore, block_table.literalAt(found).*.blockType)
-    const context = blocks.addContext(builder.*.lir, kind, words)
-    capture = block_table.literalAt(found).*.firstCapture
+    const context = blocks.addContext(builder.*.lir, kind, words, reads)
+    capture = literal.firstCapture
     while capture != block_table.NONE {
         const kept = keptBinding(builder, block_table.captureAt(capture), first, count)
-        var component: usize = 0
-        while @intFromPtr(kept.0) != 0 && component < kept.0.*.componentCount {
-            var address = bindingComponentAt(builder, kept.1.*.componentsStart + component)
-            if kept.0.*.directValue {
-                var load = lir.initInst(lir.Opcode.load, lir.NONE)
-                load.arg0 = address
-                load.arg1 = 8
-                address = lir.addInst(builder.*.lir, load)
+        if @intFromPtr(kept.0) != 0 {
+            if kept.0.*.captureMode == block_table.BY_REFERENCE {
+                storeReference(builder, context, kept.0, kept.1)
+            } else {
+                storeCaptured(builder, context, kept.0.*.componentsStart, kept.1)
+                if kept.0.*.captureMode == block_table.BY_MOVE { setDropFlag(builder, kept.1, 0) }
             }
-            blocks.storeCapture(builder.*.lir, context, kept.0.*.componentsStart + component, address)
-            component += 1
         }
         capture = block_table.captureAt(capture).*.next
     }
-    const symbol = blocks.addFunction(builder.*.lir, builder.*.currentModuleId, tokenStart(builder, node.mainToken), kind, builder.*.blockFunctions.*.length)
+    const number = builder.*.blockFunctions.*.length
+    const offset = tokenStart(builder, node.mainToken)
+    const symbol = blocks.addFunction(builder.*.lir, builder.*.currentModuleId, offset, kind, number)
+    var drop_symbol = lir.NONE
+    if blocks.isMoved(kind) {
+        if drops { drop_symbol = blocks.addDrop(builder.*.lir, builder.*.currentModuleId, offset, number) }
+        const result = types_store.Store.get(builder.*.typeStore, types_store.Store.calledAs(builder.*.typeStore, literal.blockType)).*.lhs
+        const given = if types_store.Store.get(builder.*.typeStore, result).*.kind == types_store.Kind.error_union { types_store.Store.get(builder.*.typeStore, result).*.rhs } else { result }
+        blocks.storeFunctions(builder.*.lir, context, symbol, drop_symbol, deinitOf(builder, given))
+    }
     var pending = blocks.Pending.{
         .moduleId = builder.*.currentModuleId,
         .node = node_index,
         .symbolId = symbol,
-        .blockType = block_table.literalAt(found).*.blockType,
-        .yields = block_table.literalAt(found).*.yields,
+        .dropSymbol = drop_symbol,
+        .blockType = literal.blockType,
+        .yields = literal.yields,
         .genericInstance = if builder.*.expansionDepth == 0 { builder.*.currentGenericInstance } else { lir.NONE },
         .scopeAddress = builder.*.scopeOverride,
         .ownerTypeId = builder.*.currentMethodOwner,
@@ -4253,7 +4287,117 @@ fn lowerBlockLiteral(builder: *LirBuilder, node_index: usize) -> usize {
         .bindingCount = count,
     }
     blocks.addPending(builder.*.blockFunctions, &pending)
-    return blocks.addValue(builder.*.lir, block_table.literalAt(found).*.blockType, symbol, context)
+    return blocks.addValue(builder.*.lir, literal.blockType, symbol, context)
+}
+
+// A capture by reference: the addresses of the binding's words, or the
+// address the one word of an aggregate is.
+fn storeReference(builder: *LirBuilder, context: usize, kept: *Binding, binding: *Binding) -> void {
+    var component: usize = 0
+    while component < kept.*.componentCount {
+        var address = bindingComponentAt(builder, binding.*.componentsStart + component)
+        if kept.*.directValue { address = loadAddress(builder, address) }
+        blocks.storeCapture(builder.*.lir, context, kept.*.componentsStart + component * 8, address)
+        component += 1
+    }
+    if kept.*.dropFlagAddress != lir.NONE { blocks.storeCapture(builder.*.lir, context, kept.*.dropFlagAddress, binding.*.dropFlagAddress) }
+}
+
+fn loadAddress(builder: *LirBuilder, place: usize) -> usize {
+    var load = lir.initInst(lir.Opcode.load, lir.NONE)
+    load.arg0 = place
+    load.arg1 = 8
+    return lir.addInst(builder.*.lir, load)
+}
+
+// Where memory has the word `component` of a value of `count` words (a
+// tagged optional's tag is the byte after its payload,
+// appendComponentStorage).
+fn componentOffset(builder: *LirBuilder, type_id: usize, component: usize, count: usize) -> usize {
+    if component > 0 && component + 1 == count && isTaggedOptional(builder, type_id) { return types_store.Store.sizeOf(builder.*.typeStore, optionalPayloadType(builder, type_id)) }
+    return component * 8
+}
+
+// The type of the struct, union or array the word `word` of a value of
+// `type_id` is the address of; 0 for a word that is a value itself.
+fn wordMemoryType(builder: *LirBuilder, type_id: usize, word: usize) -> usize {
+    if type_id == 0 || type_id == lir.NONE { return 0 }
+    if aggregate_copy.isMemoryType(builder.*.typeStore, type_id) { return type_id }
+    const value = types_store.Store.get(builder.*.typeStore, type_id)
+    if value.*.kind == types_store.Kind.vector { return type_id }
+    if value.*.kind == types_store.Kind.error_union { return if word == 0 { 0 } else { wordMemoryType(builder, value.*.rhs, word - 1) } }
+    if isTaggedOptional(builder, type_id) { return if word >= typeWordCount(builder, value.*.lhs) { 0 } else { wordMemoryType(builder, value.*.lhs, word) } }
+    if value.*.kind != types_store.Kind.tuple { return 0 }
+    const count = value.*.extraLength
+    const start = value.*.extraStart
+    var element: usize = 0
+    var passed: usize = 0
+    while element < count {
+        const element_type = types_store.Store.extraAt(builder.*.typeStore, start + element)
+        const element_words = typeWordCount(builder, element_type)
+        if word < passed + element_words { return wordMemoryType(builder, element_type, word - passed) }
+        passed += element_words
+        element += 1
+    }
+    return 0
+}
+
+// The words of a context a value of `type_id`, of `count` words, takes by
+// copy or by move: its own, and after them each struct, union or array one
+// of them is the address of. (A value that is one such address is the
+// struct alone.)
+fn capturedWords(builder: *LirBuilder, type_id: usize, count: usize) -> usize {
+    var words = if count == 1 && wordMemoryType(builder, type_id, 0) != 0 { 0 } else { count }
+    var component: usize = 0
+    while component < count {
+        const held = wordMemoryType(builder, type_id, component)
+        if held != 0 { words += (types_store.Store.sizeOf(builder.*.typeStore, held) + 7) / 8 }
+        component += 1
+    }
+    return words
+}
+
+// The value of the binding, stored at the byte `start` of the context.
+fn storeCaptured(builder: *LirBuilder, context: usize, start: usize, binding: *Binding) -> void {
+    const type_id = binding.*.typeId
+    const count = binding.*.componentCount
+    var inside = if count == 1 && wordMemoryType(builder, type_id, 0) != 0 { start } else { start + count * 8 }
+    var component: usize = 0
+    while component < count {
+        const address = bindingComponentAt(builder, binding.*.componentsStart + component)
+        const held = wordMemoryType(builder, type_id, component)
+        if held != 0 {
+            aggregate_copy.emit(builder.*.lir, builder.*.typeStore, blocks.place(builder.*.lir, context, inside), loadAddress(builder, address), held)
+            inside += (types_store.Store.sizeOf(builder.*.typeStore, held) + 7) / 8 * 8
+        } else {
+            const width = componentWidth(builder, type_id, component, count)
+            var load = lir.initInst(lir.Opcode.load, if component == 0 { type_id } else { lir.NONE })
+            load.arg0 = address
+            load.arg1 = width
+            if component == 0 && loadsSigned(builder, type_id) { load.arg2 = 1 }
+            var store = lir.initInst(lir.Opcode.store, lir.NONE)
+            store.arg1 = addLoad(builder, load)
+            store.arg0 = blocks.place(builder.*.lir, context, start + componentOffset(builder, type_id, component, count))
+            store.arg2 = width
+            addStore(builder, store)
+        }
+        component += 1
+    }
+}
+
+// The `deinit` that ends a value of `type_id` by itself, as a symbol of
+// the LIR; lir.NONE for a type without one.
+fn deinitOf(builder: *LirBuilder, type_id: usize) -> usize {
+    if type_id == 0 || type_id == lir.NONE || types_store.Store.get(builder.*.typeStore, type_id).*.copyability == types_store.Copyability.copyable { return lir.NONE }
+    var method_index = lir.NONE
+    unsafe { method_index = aggregateMethodIndex(builder, type_id, @ptrCast([*]const u8, "deinit"), 6) }
+    if method_index == lir.NONE { return lir.NONE }
+    const method = symbols_store.Store.get(builder.*.symbolStore, method_index)
+    const known = knownLirSymbol(builder, method_index)
+    if known != lir.NONE { return known }
+    const symbol = lir.addMethodSymbol(builder.*.lir, method.*.moduleId, type_id, method.*.namePointer, method.*.nameLength)
+    noteLirSymbol(builder, method_index, symbol)
+    return symbol
 }
 
 // The binding a capture names, where it has storage: the one kept for the
@@ -4320,12 +4464,26 @@ fn lowerBlockFunction(builder: *LirBuilder, pending: blocks.Pending) -> void {
     var index: usize = 0
     while index < pending.bindingCount {
         var binding = blockBindingAt(builder, pending.firstBinding + index).*
-        const first_word = binding.componentsStart
+        const start = binding.componentsStart
+        const moved = binding.captureMode == block_table.BY_MOVE
+        const by_value = binding.captureMode != block_table.BY_REFERENCE
+        var inside = if binding.componentCount == 1 && wordMemoryType(builder, binding.typeId, 0) != 0 { start } else { start + binding.componentCount * 8 }
+        binding.captureMode = block_table.BY_REFERENCE
         binding.componentsStart = builder.*.bindingComponents.*.length
+        if binding.dropFlagAddress != lir.NONE { binding.dropFlagAddress = blocks.loadCapture(builder.*.lir, context, binding.dropFlagAddress) }
         var component: usize = 0
         while component < binding.componentCount {
-            var address = blocks.loadCapture(builder.*.lir, context, first_word + component)
-            if binding.directValue {
+            var address = lir.NONE
+            const held = if by_value { wordMemoryType(builder, binding.typeId, component) } else { 0 }
+            if !by_value {
+                address = blocks.loadCapture(builder.*.lir, context, start + component * 8)
+            } else if held != 0 {
+                address = blocks.place(builder.*.lir, context, inside)
+                inside += (types_store.Store.sizeOf(builder.*.typeStore, held) + 7) / 8 * 8
+            } else {
+                address = blocks.place(builder.*.lir, context, start + componentOffset(builder, binding.typeId, component, binding.componentCount))
+            }
+            if binding.directValue || held != 0 {
                 // (A place of its own for the address, as a local has.)
                 const slot = lir.addInst(builder.*.lir, lir.initInst(lir.Opcode.alloca, lir.NONE))
                 var bind = lir.initInst(lir.Opcode.store, lir.NONE)
@@ -4343,6 +4501,8 @@ fn lowerBlockFunction(builder: *LirBuilder, pending: blocks.Pending) -> void {
             component += 1
         }
         unsafe { const appended = vector.Vector.appendAt(builder.*.bindings, @ptrCast([*]const u8, &binding)) }
+        // (What was moved into the block is its own: dropped where it ends.)
+        if moved && binding.componentCount > 0 { appendAutoDrop(builder, ast.NONE, binding.address, binding.typeId) }
         index += 1
     }
     var parameter_node = node.lhs
@@ -4355,6 +4515,7 @@ fn lowerBlockFunction(builder: *LirBuilder, pending: blocks.Pending) -> void {
     }
     const result = if pending.yields { lowerReturn(builder, ast_store.Store.get(nodes, node.rhs).lhs) } else { lowerNode(builder, node.rhs) }
     endFunction(builder, outer)
+    if pending.dropSymbol != lir.NONE { lowerDropFunction(builder, pending) }
     const restored = lir.setSource(builder.*.lir, before)
     builder.*.bindingFloor = saved_floor
     builder.*.enclosingOwners = saved_enclosing
@@ -4364,6 +4525,31 @@ fn lowerBlockFunction(builder: *LirBuilder, pending: blocks.Pending) -> void {
     builder.*.currentMethodOwner = saved_owner
     const restored_salt = types_store.Store.setInstanceSalt(builder.*.typeStore, saved_salt)
     switchToModule(builder, saved_module)
+}
+
+// The function std calls with the context of a task that never ran: it
+// drops what the literal moved into it, as the block's end would.
+fn lowerDropFunction(builder: *LirBuilder, pending: blocks.Pending) -> void {
+    const void_type = types_store.Store.primitive(builder.*.typeStore, types_store.Kind.void_type)
+    const labelled = lir.addInst(builder.*.lir, lir.labelInst(void_type, pending.dropSymbol))
+    const outer = beginFunction(builder, void_type)
+    const context = blocks.contextParameter(builder.*.lir, builder.*.typeStore, builder.*.paramCounter)
+    builder.*.paramCounter += 1
+    var index = pending.bindingCount
+    while index > 0 {
+        index -= 1
+        const binding = blockBindingAt(builder, pending.firstBinding + index).*
+        if binding.captureMode == block_table.BY_MOVE && binding.componentCount == 1 {
+            const deinit = deinitOf(builder, binding.typeId)
+            if deinit != lir.NONE {
+                const address = blocks.place(builder.*.lir, context, binding.componentsStart)
+                const arguments_start = builder.*.lir.*.extraData.*.length
+                lir.addExtra(builder.*.lir, address)
+                const dropped = lir.addInst(builder.*.lir, lir.directCallInst(void_type, deinit, arguments_start, 1))
+            }
+        }
+    }
+    endFunction(builder, outer)
 }
 
 // Lowers a node; its instructions come from where its main token is (for
