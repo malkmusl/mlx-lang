@@ -1,0 +1,301 @@
+// The task pool's workers by its raw interface (std/src/task/raw.mlx;
+// docs/internals/threads/SMART-RUNTIME.md 2.3):
+//   - they retire when nothing is queued for a while and come back when
+//     something is, over and over, no result lost;
+//   - a pool that may have one thread, and one that may have none, run
+//     every job (the second in the thread that spawned it);
+//   - workers that wait in the kernel, or in a join, are replaced: jobs
+//     that only another job can release end;
+//   - jobs spawned from twenty threads at once, more than the pool has
+//     outside slots for, are exact, and every slot comes back;
+//   - a process held to one processor has one worker and every result.
+const raw = @import("std.task.raw")
+const crash = @import("std.crash")
+const thread = @import("std.thread")
+const sync = @import("std.sync")
+const tasks = @import("./support/task_raw.mlx")
+const time = @import("../std/bootstrap/time.mlx")
+
+fn triple(context: usize, result: usize) -> u32 {
+    tasks.put(result, tasks.number(context) * 3 + 1)
+    return 0
+}
+
+fn fib(context: usize, result: usize) -> u32 {
+    const n = tasks.number(context)
+    if n < 2 {
+        tasks.put(result, n)
+        return 0
+    }
+    var scope: raw.Scope = undefined
+    unsafe { raw.open(&scope, true, 0) }
+    var left = n - 1
+    const task = tasks.spawn(&scope, fib, @intFromPtr(&left), 8, 8)
+    var right = n - 2
+    var value: usize = 0
+    _ = fib(@intFromPtr(&right), @intFromPtr(&value))
+    tasks.put(result, value + tasks.take(&scope, task, 1000000000))
+    unsafe { _ = raw.close(&scope) }
+    return 0
+}
+
+fn batch(count: usize, seed: usize) -> bool {
+    var held: [64]raw.Task = undefined
+    var scope: raw.Scope = undefined
+    unsafe { raw.open(&scope, true, 0) }
+    var one: usize = 0
+    while one < count {
+        var number = seed + one
+        held[one] = tasks.spawn(&scope, triple, @intFromPtr(&number), 8, 8)
+        one += 1
+    }
+    var right = true
+    one = 0
+    while one < count {
+        if tasks.take(&scope, held[one], 0) != (seed + one) * 3 + 1 { right = false }
+        one += 1
+    }
+    return unsafe { raw.close(&scope) } == 0 && right
+}
+
+// Until no worker is left: whether that came within ten seconds.
+fn allEnded() -> bool {
+    var figures: raw.Figures = undefined
+    const until = time.monotonicNanoseconds() + 10000000000
+    while time.monotonicNanoseconds() < until {
+        raw.figures(&figures)
+        if figures.threads == 0 { return figures.parked == 0 && figures.searching == 0 && figures.blocked == 0 }
+        _ = time.sleepNanoseconds(200000)
+    }
+    return false
+}
+
+fn retires() -> usize {
+    raw.configure(3, 1000000)
+    var figures: raw.Figures = undefined
+    raw.figures(&figures)
+    const before = figures.starts
+    var round: usize = 0
+    while round < 150 {
+        if !batch(48, round) { return 1 }
+        // (Sometimes at once, sometimes around a worker's last moment,
+        // sometimes when all have ended.)
+        if round % 3 == 0 { if !allEnded() { return 2 } } else { _ = time.sleepNanoseconds(round * 13000) }
+        round += 1
+    }
+    if !allEnded() { return 3 }
+    raw.figures(&figures)
+    if figures.starts < before + 50 || figures.retirements != figures.starts { return 4 }
+    return 0
+}
+
+fn bounds() -> usize {
+    var figures: raw.Figures = undefined
+    raw.configure(3, 1000000)
+    raw.limit(1)
+    var round: usize = 0
+    while round < 200 {
+        if !batch(64, round) { return 10 }
+        raw.figures(&figures)
+        if figures.workers > 1 { return 11 }
+        round += 1
+    }
+    raw.limit(0)
+    if !allEnded() { return 12 }
+    raw.figures(&figures)
+    const starts = figures.starts
+    const inlined = figures.inlined
+    round = 0
+    while round < 200 {
+        if !batch(64, round) { return 13 }
+        round += 1
+    }
+    var n: usize = 18
+    var value: usize = 0
+    _ = fib(@intFromPtr(&n), @intFromPtr(&value))
+    if value != 2584 { return 14 }
+    raw.figures(&figures)
+    if figures.starts != starts || figures.inlined < inlined + 12800 { return 15 }
+    return 0
+}
+
+// ------------------------------------------------------- waits in the kernel
+
+var gate: u32 = 0
+
+inline fn gateWord() -> @shared(*u32) { unsafe { return @ptrCast(@shared(*u32), &gate) } }
+
+fn waitsAtGate(context: usize, result: usize) -> u32 {
+    const seen = @intCast(u32, tasks.number(context))
+    while @atomicLoad(u32, gateWord(), acquire) == seen { _ = raw.onWord(&gate, seen) }
+    return 0
+}
+
+fn opensGate(context: usize, result: usize) -> u32 {
+    _ = @atomicRmw(u32, gateWord(), add, 1, acq_rel)
+    sync.wake(gateWord(), 1000)
+    return 0
+}
+
+// Eight jobs wait for a ninth, on a pool that wants two workers: each one
+// that enters the kernel brings another. (The body only looks: it must
+// not run the ninth itself.)
+fn blocks() -> usize {
+    raw.configure(2, 0)
+    raw.limit(16)
+    var round: usize = 0
+    while round < 200 {
+        var scope: raw.Scope = undefined
+        unsafe { raw.open(&scope, true, 0) }
+        var seen = @intCast(usize, @atomicLoad(u32, gateWord(), acquire))
+        var one: usize = 0
+        while one < 8 {
+            _ = tasks.spawn(&scope, waitsAtGate, @intFromPtr(&seen), 8, 0)
+            one += 1
+        }
+        _ = tasks.spawn(&scope, opensGate, 0, 0, 0)
+        const until = time.monotonicNanoseconds() + 10000000000
+        while @intCast(usize, @atomicLoad(u32, gateWord(), acquire)) == seen {
+            @pause()
+            if time.monotonicNanoseconds() > until { return 20 }
+        }
+        if unsafe { raw.close(&scope) } != 0 { return 21 }
+        round += 1
+    }
+    return 0
+}
+
+// A job joins one that runs elsewhere and needs a third to begin: two
+// workers wanted, one parked in the join. Whatever comes first, the push
+// of the third job or the park, a worker comes for it.
+var third: @shared(u32) = 0
+var late: @shared(u32) = 0
+var ended: @shared(u32) = 0
+
+fn begins(context: usize, result: usize) -> u32 {
+    @atomicStore(u32, &third, 1, release)
+    return 0
+}
+
+fn needsThird(context: usize, result: usize) -> u32 {
+    @atomicStore(u32, &third, 2, release)
+    _ = tasks.spin(tasks.number(context), tasks.number(context) % 97 * 40)
+    var scope: raw.Scope = undefined
+    unsafe { raw.open(&scope, true, 0) }
+    _ = tasks.spawn(&scope, begins, 0, 0, 0)
+    const until = time.monotonicNanoseconds() + 10000000000
+    while @atomicLoad(u32, &third, acquire) != 1 {
+        @pause()
+        if time.monotonicNanoseconds() > until {
+            @atomicStore(u32, &late, 1, release)
+            break
+        }
+    }
+    return unsafe { raw.close(&scope) }
+}
+
+fn joinsSecond(context: usize, result: usize) -> u32 {
+    var scope: raw.Scope = undefined
+    unsafe { raw.open(&scope, true, 0) }
+    var seed = tasks.number(context)
+    const task = tasks.spawn(&scope, needsThird, @intFromPtr(&seed), 8, 0)
+    // (Until another thread has begun it.)
+    while @atomicLoad(u32, &third, acquire) == 0 { @pause() }
+    unsafe {
+        _ = raw.join(&scope, task)
+        _ = raw.close(&scope)
+    }
+    @atomicStore(u32, &ended, 1, release)
+    return 0
+}
+
+fn joins() -> usize {
+    raw.configure(2, 0)
+    raw.limit(16)
+    var round: usize = 0
+    while round < 3000 {
+        @atomicStore(u32, &third, 0, release)
+        @atomicStore(u32, &ended, 0, release)
+        var scope: raw.Scope = undefined
+        unsafe { raw.open(&scope, true, 0) }
+        var seed = round
+        _ = tasks.spawn(&scope, joinsSecond, @intFromPtr(&seed), 8, 0)
+        while @atomicLoad(u32, &ended, acquire) == 0 { @pause() }
+        if unsafe { raw.close(&scope) } != 0 { return 30 }
+        if @atomicLoad(u32, &late, acquire) != 0 { return 31 }
+        round += 1
+    }
+    return 0
+}
+
+// ----------------------------------------------------------- many spawners
+
+var wrong: @shared(u32) = 0
+
+fn spawner(argument: usize) -> void {
+    var round: usize = 0
+    while round < 60 {
+        if !batch(32, argument * 1000 + round) { @atomicStore(u32, &wrong, 1, release) }
+        round += 1
+    }
+    var n: usize = 14
+    var value: usize = 0
+    _ = fib(@intFromPtr(&n), @intFromPtr(&value))
+    if value != 377 { @atomicStore(u32, &wrong, 2, release) }
+}
+
+fn outside() -> usize {
+    raw.configure(3, 0)
+    var held: [20]thread.RawThread = undefined
+    var one: usize = 0
+    while one < 20 {
+        if unsafe { thread.spawnRawInto(thread.Start.default(spawner, one), &held[one]) } != thread.Spawned.started { return 40 }
+        one += 1
+    }
+    one = 0
+    while one < 20 {
+        held[one].join()
+        one += 1
+    }
+    if @atomicLoad(u32, &wrong, acquire) != 0 { return 41 }
+    var figures: raw.Figures = undefined
+    raw.figures(&figures)
+    if figures.slots != 0 || figures.records != 0 { return 42 }
+    return 0
+}
+
+// ----------------------------------------------------------- one processor
+
+fn alone() -> usize {
+    raw.configure(3, 1000000)
+    if !allEnded() { return 50 }
+    const before = thread.affinity()
+    var processor: usize = 0
+    while !before.has(processor) { processor += 1 }
+    if !thread.setAffinity(thread.CpuSet.only(processor)) { return 51 }
+    raw.configure(0, 0)
+    if raw.workers() != 1 { return 52 }
+    var round: usize = 0
+    while round < 200 {
+        if !batch(64, round) { return 53 }
+        round += 1
+    }
+    var n: usize = 20
+    var value: usize = 0
+    _ = fib(@intFromPtr(&n), @intFromPtr(&value))
+    if value != 6765 { return 54 }
+    _ = thread.setAffinity(before)
+    return 0
+}
+
+pub fn main() -> u8 {
+    _ = crash.install()
+    var part = retires()
+    if part == 0 { part = bounds() }
+    if part == 0 { part = blocks() }
+    if part == 0 { part = joins() }
+    if part == 0 { part = outside() }
+    if part == 0 { part = alone() }
+    if part != 0 { return @intCast(u8, 140 + part) }
+    return 13
+}
