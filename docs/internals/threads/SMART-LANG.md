@@ -350,7 +350,7 @@ and what each is under this design:
 | a member of a union that holds an address | untagged: every member access needs `unsafe`. Tagged: a by-value read is checked against the tag; a store and a member's address need `unsafe` (§4.7) |
 | a function of table T2; a literal or a field store of a type of table T3 | need `unsafe` (E7004, L1) |
 | a literal, a field or a non-`pub` method of a `@sealed` type | only in the type's home (E7013, L3) |
-| `undefined` | refused for sealed and class-qualified types (E7013, E7010), and, as step 16 is built (`threads-l3` 67bcdb1b7, `undefinedFault` in `sema/classes.mlx`), for any type that holds by value at any depth a sealed type, a class-qualified address or a pointer to a sealed or class-qualified type (G2's F4, its `undefined` half: the code says more than this row did). *(The check of the follow-up: "at any depth" is the intent, not the code. `undefinedFault` returns "no fault" past 12 levels of nesting (`depth > 12`), so `var a: [1][1][1][1][1][1][1][1][1][1][1][1][1][1]*const Safe = undefined` builds with step 16's own compiler, `probes/g2/today/l3/undefined_depth.mlx`; proposed: a type the test cannot finish judging is refused, not accepted. Since the join of steps 14 to 17 the test goes to 64 levels, as `classOf` and `isClassQualified` do, so that program is refused; what is done beyond 64 is the open half.)* for plain address types and T3 types: O2 (c). *(Proposed by G2's review, F4, its container half; not decided:)* "The container rule (MLX-E7011, Placement) and the `[*]T` index rule apply to every element type T that `undefined` may not stand for by the test step 16 builds: a field `[*]T` or `[]T` of an unsealed struct or union with such a T is refused, and so is an index of such a `[*]T` outside T's home or `unsafe`." |
+| `undefined` | refused for sealed and class-qualified types (E7013, E7010), and, as step 16 is built (`threads-l3` 67bcdb1b7, `undefinedFault` in `sema/classes.mlx`), for any type that holds by value at any depth a sealed type, a class-qualified address or a pointer to a sealed or class-qualified type (G2's F4, its `undefined` half: the code says more than this row did). The test looks through 64 values held one in another, and beyond that a program that uses the classes gets the answer that lets nothing through (E7010: "a type that holds more than 64 values one in another has no `undefined` value outside `unsafe`"; `classOf` says LOCAL there). For plain address types and T3 types: O2 (c). The container rule (MLX-E7011, Placement) and the `[*]T` index rule apply to every element type T that `undefined` may not stand for: a field `[*]T` or `[]T` of an unsealed struct or union with such a T is refused, and so is an index of such a `[*]T` outside T's home or `unsafe` (G2's F4; built; fixtures `e7011_container_of_sealed_pointers`, `e7011_container_late`, `e7010_undefined_holder`, `e7013_many_pointer_of_sealed_pointers`, `undefined_plain_holder_runtime`). |
 | an index, a slice or an offset of a `[*]T` | unchecked: O2 (d) |
 
 "Address-bearing" means: the type holds, not through a pointer, a
@@ -708,19 +708,15 @@ pub fn Guard(comptime T: type, comptime level: u16) -> type {
   weakest member, in the order `local` < `transferable` <
   `shared`/`immutable` < `plain`; a non-copyable aggregate whose
   addresses are all qualified is `transferable`; one with a `@shared`
-  place is `shared`. *(G2's F8 and its follow-up: the two clauses gave
-  a struct with a `@shared` place and an owner two classes. Step 16 as
-  built decides it (`threads-l3`, `threads.xml` "ComputedClass", the
-  weakest member in the order local, transferable, shared, immutable,
-  plain; `store.mlx` `classAt`): such a struct is `transferable`, and
-  `shared` comes before `immutable`. The code is the fact; both
-  readings are sound (G2-REVIEW.md, F8). Proposed by G2's review, not
-  decided, as the sentence here: "A tuple, struct or union takes its
-  weakest member in the order local < transferable < shared < immutable
-  < plain; a `@shared` place is a shared member like any other, so a
-  non-copyable struct that holds a `@shared` place and an owner is
-  transferable." Fixtures `e6009_mixed_struct_in_each`,
-  `thread_class_mixed_runtime`.)*
+  place is `shared`. G2's F8: the two clauses gave
+  a struct with a `@shared` place and an owner two classes, and the code
+  decides (`store.mlx` `classAt`, `threads.xml` "ComputedClass"): a
+  tuple, struct or union takes its weakest member in the order local <
+  transferable < shared < immutable < plain; a `@shared` place is a
+  shared member like any other, so a non-copyable struct that holds a
+  `@shared` place and an owner is transferable. Fixtures
+  `thread_class_mixed_runtime` and, with step 21's capture table,
+  `e6009_mixed_struct_in_each`.
 - **Depth (R1.7).** The class recursion stops at pointers, but a
   *qualified* pointer is checked when its type is formed: the pointee
   of `@owned(P)`, `@immutable(P)` and `@shared(P)`, and the content of
@@ -823,12 +819,12 @@ A **`@shared` place** is a global, local or field whose type is
    `var`").
 5. **Contents.** A `@shared(T)` holds no LOCAL address, at depth
    (**E7011**).
-   *(Proposed by G2's review, F9; not decided.)* "A local `const` of a type that holds a
-   `@shared` place is a place: it lies in the frame, its reads are
-   loads, and it is never folded into its initializer or kept as a
-   constant." K5's diagnostic tells the user to write such a `const`
-   (probe `25`; `today/const_atomic_fold.mlx` exits 1 today; fixtures
-   `const_shared_local_runtime`, `e7007_const_shared_local_read`).
+   **A local `const` of a type that holds a
+   `@shared` place is a place** (G2's F9, decided and built): it lies in
+   the frame, its reads are loads, and it is never folded into its
+   initializer or kept as a constant. K5's diagnostic tells the user to
+   write such a `const` (fixtures `const_shared_local_runtime`,
+   `e7007_const_shared_local_read`).
 6. **Module-level values.** A module-level binding of a class-qualified
    non-copyable type must be of class `shared` (**E7011** for an owner:
    V4), and it is never moved, reassigned or deinitialized (**E6008**;
@@ -1067,29 +1063,24 @@ bound; **a by-value receiver without `@move`** (`o.consume()` with
 each by value: write `for *o in xs`, which binds by pointer today,
 §1.4). A field of a copyable type (`o.data: u64`) is read as usual. In
 generic code the rule applies per instance, and the error names the
-instantiation chain. *(G2's follow-up, G4: not so in the code. The
-compiler as merged and step 14 as built (`threads-lang` 2ef2dc259,
-"MoveStates", "Generic") analyze the methods of a generic type per
-instance but not the body of a generic function, so neither this rule
-nor the move states reach it: `probes/g2/today/generic_copy_owner.mlx`
-drops one value three times, `generic_double_move.mlx` twice,
-`generic_use_after_move.mlx` reads a dropped value. Proposed by G2's
-review, not decided, "way (b)" first: "In a function sema does not
-analyze before it is instantiated (a function with a `comptime`
-parameter, a type or a value, or an `anytype` one: `isGeneric` in
-`sema/functions.mlx`; the check of the follow-up,
-`probes/g2/today/comptime_value_double_move.mlx`, drops a concrete
-`Owner` twice in a function whose only generic part is `comptime n:
-usize`), outside
-`unsafe`, and outside the functions of table T1 and the homes of sealed
-types (audited with T1), no expression has a non-copyable or
-class-qualified type or an address of one, and no block literal is
-written; the lowering checks it
-for each instance (MLX-W6002, rule `generic`: an error in the
-safe-thread regime, as every W6002)." "Way (a)", the lift: "L0's move
-states, its copy and drop rules and R4's walk run on each instance of a
-generic function, as they run on each instance of a generic type's
-methods." G2-REVIEW.md, "G4 in the compiler as merged", has the costs.)*
+instantiation chain. **As built (G2's G4, both ways).** Way
+(a), the lift: every compile that holds the raw boundary (every one but
+`--raw-boundary=count`) reads the body of each instance of a generic
+function, and of each method of an instance of a generic type, with the
+instance's types after its lowering (`functions.analyzeGenericInstance`,
+`analyzeLateInstance`): the move states, the copy and drop rules and
+R4's walk. An instance a class-qualified type takes part in is read
+before its first call that may pass a borrow, in every compile. The
+error stands at the body's line, once however many instances it is true
+of; it does not name the instantiation chain. Way (b), for the compile
+that does not read a body: `sayUnread` in `ir/lower.mlx` warns
+MLX-W6002, rule `generic`, at each function `isGeneric` names (a
+`comptime` type, a `comptime` value, an `anytype` parameter) an instance
+of which handles a value of a non-copyable type. Fixtures
+`e6001_generic_double_move`, `e6002_generic_copy`,
+`generic_plain_instance_runtime`, `w6002_generic_body`,
+`w6002_generic_unread`; `probes/g2/today/generic_*` and
+`comptime_value_double_move` are refused.
 
 **The drop rule (new in round 3).** It applies to types with an
 automatic drop: non-copyable types that declare `deinit`, and
@@ -1262,17 +1253,13 @@ again and is not stored a second time outside `unsafe`.
   one, although kept storage holds only static ones, I3; a load through
   a block parameter or through the address of a borrow binding can read
   a borrow, and the first version does not tell the cases apart);
-- an aggregate, tuple or optional built from a borrow; *(Proposed by G2's review, G6; not decided.)* "Any value
-  built from a borrow is a borrow of the same anchors: an aggregate, a
-  tuple, an optional, an error union or a union, whether by a literal or
-  by a coercion; and a part taken from such a value (a field or an
-  element read by value, a union or optional payload, what `.?`,
-  `orelse`, `catch` or `try` gives) is a borrow of the same anchors."
-  *(The last clause is the check of the follow-up's: `keep = pair.x` of
-  this section's own borrow binding `pair` is refused only if a field
-  read counts as a load through the address of a borrow binding, which
-  the text does not say, probe `128`.)* (probes `114`, `128`; fixtures
-  `e6008_union_from_borrow`, `union_from_borrow_scoped_runtime`);
+- any value built from a borrow (G2's G6, decided and built): an
+  aggregate, a tuple, an optional, an error union or a union, whether by
+  a literal or by a coercion; and a part taken from such a value (a field
+  or an element read by value, a union or optional payload, what `.?` or
+  `try` gives) is a borrow of the same anchors (fixtures
+  `e6008_union_from_borrow`, `e6007_part_of_borrow`,
+  `union_from_borrow_scoped_runtime`);
 - **the result of a call that received a borrow argument**, decided by
   the result's type alone. An *owner* is a non-copyable class-qualified
   type of class `immutable`, `shared` or `transferable`. The result is
@@ -1321,24 +1308,18 @@ again and is not stored a second time outside `unsafe`.
 
 **(b) Where a borrow may live.**
 
-- *(Proposed by G2's review, G1; not decided; worded again by the check
-  of its follow-up.)* "A borrow that is the operand of a `for`, or the
-  subject of an `if`, `while` or `match` that binds a capture, is held
-  by a borrow binding the statement declares, in scope for the body,
-  branch or prong that binds the captures (not for an `else` that binds
-  none of them); the item, index and payload captures are borrow
-  bindings with it as their parent. A pointer capture (`for *x in o`,
-  `if o |*p|`, `|*p|` in a prong) of a place that is no borrow is `&` of
-  that place's element or payload (r2 or r3 by the place's type, r6 of a
-  borrow binding), held the same way. A borrow in a condition that binds
-  nothing ends with the condition." *(The follow-up's first wording held
-  the binding for the `else` too, which refuses `if find(&list, k) |p|
-  { ... } else { try list.append(k) }`, probe `125`; and it covered a
-  pointer capture only over a borrow, so `for *b in boxes {
-  consume(@move(boxes)); ... b ... }` over a local array of owners
-  passed, probe `124`, `today/for_pointer_capture_local_array.mlx`
-  exits 99.)* (probes `89` to `91`, `94`, `124`, `125`; fixtures
-  `e6008_for_operand_changed`, `statement_head_view_runtime`);
+- (G2's G1, decided and built.) A borrow that is the operand of a `for`
+  is held by a borrow binding the statement declares, without a name, in
+  scope for the body; the item and pointer captures are borrow bindings
+  with it as their parent. A pointer capture (`for *x in o`) of a place
+  that is no borrow is `&` of that place's element (r2 or r3 by the
+  place's type, r6 of a borrow binding), held the same way. A borrow in
+  the condition of an `if` or a `while`, or in the subject of a `match`,
+  ends with the condition: Mlx has no payload captures, and the sentence
+  G2 proposed for them (the subject held for the branch that binds the
+  captures, not for an `else`) is to be built with them, should they
+  come (fixtures `e6008_for_operand_changed`,
+  `statement_head_view_runtime`);
 - in the local **declared with it** as its initializer (`const v =
   list.items()`, `var g = m.lock()`, `const pair = Pair.{ .x = v, .n =
   1 }`): a *borrow binding*, of any type, whose declaring block is
@@ -1353,18 +1334,18 @@ again and is not stored a second time outside `unsafe`.
   (`fn items(self: *const Self) -> []const T`): the caller treats the
   result as derived from its arguments (clauses 1 and 2 above see every
   such type).
-  *(Proposed by G2's review, F1; not decided.)* "A borrow made from a by-value
+  (G2's F1, decided and built.) A borrow made from a by-value
   parameter's own storage is, for this rule, a borrow of a local of the
-  function and is no result (MLX-E6007, "a borrow of `b`, a parameter
-  taken by value, dies with the call"): an address into the parameter's
-  bytes or into what a non-copyable parameter owns, that is r1, the
-  first clause of r2 or r3 applied to the parameter or to a part of it
-  reached without a pointer or a slice, r7 for a parameter of a `@local`
-  type, and what is derived from these. A borrow loaded through an
-  address or a slice the parameter holds (the `f` of a by-value `ctx`, a
-  part of a by-value `@immutable([]const u8)`) is the caller's and may be
-  the result." (probes `01` to `03`, `95` to `97`; fixtures
-  `e6007_return_byvalue_param`, `borrow_return_through_byvalue_param_runtime`)
+  function and is no result (MLX-E6007, "a borrow of `b` cannot be
+  returned: `b` is dropped when this function ends"): an address into the
+  parameter's bytes or into what a non-copyable parameter owns, that is
+  r1, the first clause of r2 or r3 applied to the parameter or to a part
+  of it reached without a pointer or a slice, r7 for a parameter of a
+  `@local` type, and what is derived from these. A borrow loaded through
+  an address or a slice the parameter holds (the `f` of a by-value `ctx`,
+  a part of a by-value `@immutable([]const u8)`) is the caller's and may
+  be the result (fixtures `e6007_return_byvalue_param`,
+  `borrow_return_through_byvalue_param_runtime`)
 
 **(c) Where a borrow may not go** (**E6007**): the right side of any
 assignment (`x = v`, `a[i] = s.spawn { ... }`, `g.data().*.name =
@@ -1419,6 +1400,21 @@ of its data, and a change of a value that a call made from a `*List`
 (fixtures `borrow_reading_call_runtime`, `e6008_reading_call`).
 **Unreviewed; the owner's to confirm.**
 
+*(As built after G2's attack on the merged code.)* **An owner reached
+through a plain value.** r2 asked of an address whether its pointee's
+type is class-qualified. `const Context = struct { list: *List(u64) }` is
+plain, so a parameter `context: *const Context` was no borrow, and
+`wipe(context)` changed the list under `const v =
+context.*.list.*.items()`. An address type from which a mutable address
+of a non-copyable class-qualified value is reached, by value or through
+plain addresses, counts for r2 as one whose pointee is class-qualified
+(`borrow_types.reaches`; not through an address of a memory class, and
+not through a type that is `@local` and `@sealed`). The tree has no
+place it refuses (`tools/check_borrows.sh`). And a generic function's
+`*const T` parameter counts as a mutable use when something behind it is
+mutable (fixtures `e6008_plain_context`, `e6008_plain_context_generic`,
+`borrow_plain_context_runtime`).
+
 Borrows of one parent that are all used as `const` coexist. std types
 whose methods must work while borrows of them are live (`Scope.spawn`,
 `Mutex.lock`, `Channel.send`) take `*const Self` and keep their mutable
@@ -1426,25 +1422,24 @@ state in `@shared` places, so `const a = s.spawn { ... }; const b =
 s.spawn { ... }` is fine. Two borrows of one owner, one of them
 mutable, in one argument list or one literal are E6008 (`f(&o,
 o.items())`), and so are a borrow of `o` and a move of `o`
-(`f(o.view(), @move(o))`). *(Proposed by G2's review, G2; not decided;
-worded again by the check of its follow-up.)* "In one expression, an
-operand whose value is a borrow of an owner `o`, and another operand of
-the same expression that contains, at any depth, a mutable use or a move
-of `o` (or whose value is a mutable borrow of `o`), are MLX-E6008. The
-operands are the receiver and the arguments of a call, the fields of a
-literal, the indexed or sliced value and its index or bounds, the
-operands of an operator, and the target and the value of an assignment
-(`=` and the compound ones; a target reached through a borrow of `o` is
-an operand whose value is that borrow). An operand whose value is no
-borrow (`list.items().len`, a `u64` loaded from a view) holds nothing
-for the rest of the expression." *(The follow-up's first wording, "in
-one full expression", either missed `92`, where `&list` is nested in
-`grow`'s own argument list, or, read at any depth, refused
-`list.append(list.items().len)`, probe `122`; and an assignment is no
-expression of its list: `box.getMut().*.n = rebuild(&box)` stores into
-the block `rebuild` gave back, probe `123`,
-`today/assign_target_then_mutable.mlx` exits 7.)* (probes `92`, `93`,
-`122`, `123`; fixtures `e6008_index_mutable`, `index_view_const_runtime`)
+(`f(o.view(), @move(o))`). (G2's G2, decided and built.) In one expression,
+an operand whose value is a borrow of an owner `o`, and another operand
+of the same expression that contains, at any depth, a mutable use or a
+move of `o`, are MLX-E6008. The operands are the receiver and the
+arguments of a call, the members of a literal, the indexed or sliced
+value and its index or bounds, the operands of an operator and of an
+atomic, and the target and the value of an assignment (`=` and the
+compound ones; a target reached through a borrow of `o` is an operand
+whose value is that borrow). An operand whose value is no borrow
+(`list.items().length`, a `u64` loaded from a view) holds nothing for the
+rest of the expression. *As built, one operand is judged less strictly
+than the sentence as G2 wrote it:* a binding named as it stands, or the
+address of one or of a part of it (`&list`, a parameter `list: *List`),
+is the same value whatever changes there, so it stands beside a change
+(`fill(list, grow(list))`) and only a move of the binding is refused
+beside it; what reads through it after the change reads the changed
+owner, which is what the program says (fixtures `e6008_operand_changed`,
+`index_view_const_runtime`)
 
 This is sound for local and parameter anchors: a class-qualified owner
 is reachable only through borrows (r2), borrows are never kept (c), so
@@ -1634,14 +1629,17 @@ r4-r6 only for blocks and borrow bindings, which are new. No type that
 exists today is class-qualified, so **R4 cannot refuse an existing
 program**. A `Guard` is `@local` and `@sealed`: `g.data()` is a borrow
 (CP11: `keep = g.data()` is an assignment of a borrow, E6007), and it is
-LOCAL, so it cannot be sent (E7006). *(Proposed by G2's review, G5; not decided.)* "For R4 and the capture table a type is
-non-copyable when it is, or holds by value (a field, an element, a
-payload, an optional's or error union's value), a non-copyable type,
-whatever copyability the type store gives it." Step 14 as built keeps
-an array, an optional and an error union of a non-copyable type
-copyable to the type store (`threads-lang`, `ownership.xml`), so
-without the sentence `&boxes[0]` of a `[2]owned.Box(u64)` is no borrow
-by r2 (probes `49`, `106`; fixtures `e6008_owner_array_element_viewed`,
+LOCAL, so it cannot be sent (E7006). (G2's G5, decided and built.) For R4 and the
+capture table a type is non-copyable when it is, or holds by value (a
+field, an element, a payload, an optional's or error union's value), a
+non-copyable type, whatever copyability the type store gives it
+(`borrow_types.NONCOPY`). The type store calls an array, an optional and
+an error union of a non-copyable type copyable, so `&boxes[0]` of a
+`[2]owned.Box(u64)` would be no borrow by r2, and `var other = boxes`
+would make second owners: the copy rule asks the same question for a
+class-qualified type (MLX-E6002; fixtures
+`e6008_owner_array_element_viewed`, `e6002_container_of_owners`,
+`move_container_of_owners_runtime`, and with step 21
 `owner_array_moved_into_task_runtime`).
 
 R4 leaves `std.ArrayList` as it is: LOCAL (its `Allocator`), not
