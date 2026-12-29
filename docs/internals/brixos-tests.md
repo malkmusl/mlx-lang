@@ -306,8 +306,15 @@ kernel unpacks only the chunks that are read or run.
   processes that do nothing but change five pages. No access goes through
   a frame that was given back or is another process's, none finds what
   was there before a change that was over, no processor uses the tables
-  of a space that is gone. Before that, in order: what a load keeps, what
-  it drops, and the check that finds a mark that is missing.
+  of a space that is gone. Fifty short rounds more change the setting at
+  the moments when another processor stands in the middle of a load or a
+  change. Before all that, in order: what a load keeps, what it drops,
+  and the check that finds a mark that is missing; and one processor's
+  load, change or end of a process stopped at each of the processor's
+  operations it makes, with another processor's whole action put there
+  (194 cases). An order of two plain accesses of memory with none of
+  those operations between them only the four threads can show, by
+  chance.
 - `tests/936_kernel_flush_ranges_runtime.mlx`: what a change has other
   processors drop, and how they are told. The pages one by one up to 32,
   everything of the space above that or when more changes came than are
@@ -315,7 +322,8 @@ kernel unpacks only the chunks that are read or run.
   command to all the others where more than half are asked and every
   processor of the machine is known to run this kernel, else one to each,
   in both modes of the local APIC; and the setting
-  `/system/settings/translation-tags` over several starts.
+  `/system/settings/translation-tags` over several starts: `on` left in
+  it is never followed by a start, which empties the file.
 - `tests/926_kernel_chunk_waits_runtime.mlx`: a fault on a chunk that
   another processor unpacks, through the kernel's own trap path and
   scheduler with the processor's operations played by the test. The
