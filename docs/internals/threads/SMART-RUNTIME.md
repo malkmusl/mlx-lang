@@ -1169,7 +1169,19 @@ the code is right, for these reasons:
   the two looks (test 957, `blocks`).
 - **A failed start holds nobody up**: a start is made under the parked
   stack's word, so two pushes start one worker and none counts on a
-  start that may fail.
+  start that may fail. After a refusal (no memory, the system's limit)
+  the next is tried a millisecond later: a program at its limit paid a
+  failed mapping and clone at every spawn.
+- **No memory for a record ends the program, with a report, at a
+  spawn** ("std.task: no memory for a task"): the caller holds the
+  record as its `Task`, and the result is in it. A loop needs none: when
+  a half's record cannot be had, that part goes on whole.
+- **Chunks of records never go back** (H3): they stay their size's for
+  the life of the process, wherever the text below has a chunk cache
+  that serves other things too.
+- **The main thread's stack** (step 3's quarter) is as long as
+  RLIMIT_STACK says where its first scope opens, at most 64 MiB, from
+  the end of its mapping: not 8 MiB from that scope's frame.
 - **The grain is measured from the start** (2.7): the first items run on
   the caller, one, two, four and so on, until 10 microseconds have
   passed; the grain is then 50 microseconds of such items, at most
@@ -1297,13 +1309,9 @@ slab**: a context above 4 KiB (W7001 warns) takes a block of the heap for
 the context alone, named by `large` and given back with the record. A deque can hold an entry of a job its joiner claimed long ago
 (below); whoever pops it reads the record's state word, and a slab is
 memory that stays, while a heap block may be another's or unmapped by
-then. A record that cannot be had makes the task
-run inline at its spawn, so `spawn` has no error (IF 5.1). Chunks come
-from the pool's chunk cache, which takes them from the page allocator and
-keeps them: no `memory_map`, no region, no unmap, no flush per scope. A
-chunk goes back only when its owner's deque is empty (a retiring worker;
-an outside slot given back, whose owner pops what is left of its deque
-first).
+then. `spawn` has no error (IF 5.1): a record that cannot be had ends
+the program (as built, above). Chunks are mappings of 64 KiB and stay their
+size's (G3.6, H3): no unmap, no flush per scope.
 A record goes back to the free list of the thread that took it, by that
 thread (as built, above).
 

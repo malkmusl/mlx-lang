@@ -84,6 +84,11 @@ var running: @shared(u32) = 0       // threads that may still read a deque
 var places: @shared(u32) = 0        // workers' places used so far
 var bound: @shared(u32) = 0         // the most workers at once
 var refusals: @shared(u32) = 0      // starts the system refused
+// When it last did, 0 since the last that came (under `stack`). It is not
+// asked again for REFUSED_FOR nanoseconds: a program at a limit would pay
+// a mapping and a clone that fail at every spawn.
+var refusedAt: @shared(u64) = 0
+const REFUSED_FOR: u64 = 1000000
 
 // The outside slots in use (a bit each), and how many ever were.
 var slots: @shared(u32) = 0
@@ -402,6 +407,7 @@ inline fn countIn() -> void {
 fn start() -> bool {
     lookForStrays()
     if unsafe { live >= bound } { return false }
+    if unsafe { refusedAt != 0 && time.monotonicNanoseconds() - refusedAt < REFUSED_FOR } { return false }
     var index: usize = 0
     while index < MOST_WORKERS && ownerAt(index).*.live != 0 { index += 1 }
     if index == MOST_WORKERS { return false }
@@ -417,8 +423,10 @@ fn start() -> bool {
     if !startThread(index) {
         owner.*.live = 0
         _ = @atomicRmw(u32, &refusals, add, 1, monotonic)
+        unsafe { refusedAt = time.monotonicNanoseconds() }
         return false
     }
+    unsafe { refusedAt = 0 }
     unsafe { live += 1 }
     unsafe { running += 1 }
     countIn()
@@ -479,6 +487,10 @@ fn anyQueued() -> bool {
     return false
 }
 
+// A test's: called by a thief that has an entry off another's deque and
+// has not claimed its job yet, where the system may stop it for any time.
+pub var thiefHolds: ?fn(entry: u64) -> void = null
+
 // The oldest entry of another's deque, each looked at once from a random
 // one on.
 fn stealAny(owner: *Owner) -> u64 {
@@ -499,7 +511,10 @@ fn stealAny(owner: *Owner) -> u64 {
             while true {
                 const entry = deques.steal(&other.*.deque)
                 if entry == deques.NONE { break }
-                if entry != deques.LOST { return entry }
+                if entry != deques.LOST {
+                    if thiefHolds != null { thiefHolds.?(entry) }
+                    return entry
+                }
                 @pause()
             }
         }
@@ -874,14 +889,12 @@ fn mistaken(reason: []const u8) -> void { crash.fail(reason) }
 
 // A record for a job of `scope` from the thread's own slab, else the
 // common one. (Without memory for a record there is no place for the
-// job's result: the program ends, with a report.)
+// task's result, nor for what the spawner is to hold: the program ends,
+// with a report.)
 fn record(owner: usize, work_: *const jobs.Work, scope: *Scope, parent: u32) -> *Job {
     if owner != 0 {
-        const address = jobs.make(&ownerOf(owner).*.slab, work_, @intFromPtr(scope), parent)
-        if address != 0 {
-            jobs.at(address).*.slab = @intCast(u16, ownerOf(owner).*.number)
-            return jobs.at(address)
-        }
+        const address = ownRecord(owner, work_, scope, parent)
+        if address != 0 { return jobs.at(address) }
     } else {
         words.lockWord(&common)
         const address = jobs.make(&ownerAt(COMMON).*.slab, work_, @intFromPtr(scope), parent)
@@ -893,6 +906,13 @@ fn record(owner: usize, work_: *const jobs.Work, scope: *Scope, parent: u32) -> 
     }
     mistaken("std.task: no memory for a task")
     return jobs.at(0)
+}
+
+// From the slab of `owner`: 0 when there is no memory.
+fn ownRecord(owner: usize, work_: *const jobs.Work, scope: *Scope, parent: u32) -> usize {
+    const address = jobs.make(&ownerOf(owner).*.slab, work_, @intFromPtr(scope), parent)
+    if address != 0 { jobs.at(address).*.slab = @intCast(u16, ownerOf(owner).*.number) }
+    return address
 }
 
 fn giveRecord(job: *Job) -> void {
@@ -1021,11 +1041,14 @@ pub inline fn wanted(owner: usize) -> bool {
     return !deques.holds(&ownerOf(owner).*.deque) && unsafe { @atomicLoad(u32, &bound, monotonic) } != 0
 }
 
-pub fn pushHalf(local: *Local, owner: usize, scope: *Scope, work_: *const jobs.Work) -> *Job {
-    const job = record(owner, work_, scope, if local.*.job == 0 { 0 } else { jobs.at(local.*.job).*.index })
-    jobs.publish(job, jobs.QUEUED)
-    offer(local, ownerOf(owner), job)
-    return job
+// The half's job, 0 when there is no memory for its record: the caller
+// goes on with the whole.
+pub fn pushHalf(local: *Local, owner: usize, scope: *Scope, work_: *const jobs.Work) -> usize {
+    const address = ownRecord(owner, work_, scope, if local.*.job == 0 { 0 } else { jobs.at(local.*.job).*.index })
+    if address == 0 { return 0 }
+    jobs.publish(jobs.at(address), jobs.QUEUED)
+    offer(local, ownerOf(owner), jobs.at(address))
+    return address
 }
 
 pub blocking(join) fn joinHalf(local: *Local, job: *Job) -> u32 {
