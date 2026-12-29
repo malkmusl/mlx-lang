@@ -256,6 +256,20 @@ it: the wrapper must run on the alternate stack all the same, the report must
 say that the stack ran out, name the function and say its recursion once, and
 `crashes.log` must have the crash.
 
+Of a thread that runs a task of std.task's pool the report says so ("in a
+task, on a worker of the pool", or "in a parallel loop") and, after the
+frames, where it was spawned; a full arena there names both sizes when a
+worker's arena and that of the thread whose scope it is differ; a memory
+fault in another thread's arena names the thread. `MLX_THREAD_CHECK=1`
+makes a program with tasks a debug run (spec/04-stdlib/thread.xml): what an
+ended task left and what a thread frees is overwritten (0xa5 in every
+byte), a freed block that is written before the task ends, a turn under a
+task that reads its values and a spawn on another thread's scope each end
+the program with a report. `MLX_TASK_WORKERS=N` sets the pool's workers
+(without it the processors the process may use, less one).
+`tools/check_std_task.sh` holds the pool's tests to all of it, and
+`tests/threads/task_costs.mlx` measures what a task costs.
+
 `std.turns` (`std/src/turns.mlx`) gives back, at the start of each turn of an
 event loop, what the turn before allocated in the compiler's value arena:
 `begin` finds the arena and notes its fill, `turn` puts the fill back. An
