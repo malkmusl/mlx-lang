@@ -78,6 +78,9 @@ pub const Params = node_module.Params
 const Node = node_module.Node
 const Image = image_module.Image
 const Device = device_module.Device
+const View = device_module.View
+const Blocks = device_module.Blocks
+const TileJob = device_module.TileJob
 const Rect = geom.Rect
 
 // The module's slot (the Filter menu's actions are module 6 of
@@ -93,8 +96,7 @@ const PANEL_WIDTH: i32 = 340
 const TITLE_HEIGHT: i32 = 36
 const PAD: i32 = 14
 const MARGIN: i32 = 8
-// A block's side, and the most pixels a filter may read around one.
-const BLOCK: i32 = 256
+// The most pixels a filter may read around a block.
 const MOST_MARGIN: i32 = 4096
 // Filtering more pixels than this is done over frames; a frame's part.
 pub const JOB_LEAST: u64 = 2097152
@@ -113,11 +115,9 @@ const Job = struct {
     image: u64
     node: u32
     params: node_module.Params
-    // What is filtered, where the next block starts, how far it is.
-    area: geom.Rect
+    // What is filtered, the blocks still to do, how far it is.
     margin: i32
-    x: i32
-    y: i32
+    blocks: device_module.Blocks
     done: u64
     total: u64
     // The layer as it was (a Device that shares its tiles).
@@ -182,14 +182,6 @@ fn pixelsOf(area: Rect) -> u64 {
     return @intCast(u64, area.width) * @intCast(u64, area.height)
 }
 
-// Where the block grid (BLOCK apart, through the device's origin) has its
-// line at or before `value`.
-fn gridLine(value: i32, origin: i32) -> i32 {
-    const offset = @intCast(i64, value) - @intCast(i64, origin)
-    const steps = if offset >= 0 { offset / @intCast(i64, BLOCK) } else { (offset - @intCast(i64, BLOCK) + 1) / @intCast(i64, BLOCK) }
-    return held64(@intCast(i64, origin) + steps * @intCast(i64, BLOCK))
-}
-
 // ---------------------------------------------------------------------------
 // Filtering a layer
 
@@ -241,58 +233,70 @@ fn withSelection(image: *Image, area: Rect) -> Rect {
     return geom.intersect(inside, selection.bounds(image.*.selection))
 }
 
-// Whether `height` rows of `width` words of two buffers (`a_stride` and
-// `b_stride` words from one row to the next) differ anywhere.
-fn differs(a: [*]const u32, a_stride: usize, b: [*]const u32, b_stride: usize, width: usize, height: usize) -> bool {
-    var row: usize = 0
-    while row < height {
-        const one = a + row * a_stride
-        const other = b + row * b_stride
-        var column: usize = 0
-        while column < width {
-            if one[column] != other[column] { return true }
-            column += 1
-        }
-        row += 1
-    }
-    return false
+// What filtering reads of the layer as it was and of the selection
+// (null: none), the same for every thread and unchanged while they read.
+const Before = struct {
+    source: @immutable(*const View)
+    mask: ?@immutable(*const View)
 }
 
-// Filters `block` of `target` (a rectangle inside one block of the grid,
-// or the whole layer's for a filter about the whole) from `source`, the
-// layer as it was, read with `margin` around it; mixed with what it was
-// by `mask`'s amounts, keeping alpha when `locked`. Only the target's
-// tiles that come out different are written. False without memory.
-fn filterBlock(target: *Device, source: *Device, mask: ?*Device, params: *const Params, block: Rect, margin: i32, locked: bool) -> bool {
-    if geom.isEmpty(block) { return true }
-    const pool = scratch.common()
-    const mark = scratch.mark(pool)
-    const wide = geom.grown(block, margin)
-    const stride = @intCast(usize, wide.width)
-    const width = @intCast(usize, block.width)
-    const height = @intCast(usize, block.height)
-    const buffer = scratch.words(pool, stride * @intCast(usize, wide.height))
-    const before = scratch.words(pool, width * height)
-    var amounts: ?[*]u8 = null
-    if mask != null { amounts = scratch.bytes(pool, width * height) }
-    if buffer == null || before == null || (mask != null && amounts == null) {
-        scratch.release(pool, mark)
-        return false
+// The views filtering `area` of `source` within `mask` reads: `margin`
+// more of the layer around it. Null without memory.
+fn beforeOf(source: *Device, mask: ?*Device, area: Rect, margin: i32) -> ?Before {
+    const layer = device_module.view(source, grownHeld(area, margin))
+    if layer == null { return null }
+    if mask == null { return Before.{ .source = layer.?, .mask = null } }
+    const amounts = device_module.view(mask.?, area)
+    if amounts == null {
+        device_module.dropView(layer.?)
+        return null
     }
-    device_module.readRect(source, wide, buffer.?, stride)
-    device_module.readRect(source, block, before.?, width)
-    if mask != null { mask_module.readBytes(mask.?, block, amounts.?, width) }
-    _ = filters.apply(params, buffer.?, stride, @intCast(usize, wide.height), stride)
+    return Before.{ .source = layer.?, .mask = amounts }
+}
+
+fn dropBefore(before: Before) -> void {
+    device_module.dropView(before.source)
+    if before.mask != null { device_module.dropView(before.mask.?) }
+}
+
+// An area filtered: its pixels from `made` on, `stride` words a row, and
+// what they were from `was` on, the area's width a row. In the working
+// memory of the pool it was made with.
+const Filtered = struct {
+    made: [*]u32
+    stride: usize
+    was: [*]u32
+}
+
+// Filters `area` of the layer as it was, read with `margin` around it;
+// mixed with what it was by the selection's amounts, keeping alpha when
+// `locked`. Null without memory. Any thread may do it, in a pool of its
+// own; it writes nothing else.
+fn filtered(before: *const Before, params: *const Params, area: Rect, margin: i32, locked: bool, pool: *scratch.Pool) -> ?Filtered {
+    const wide = geom.grown(area, margin)
+    const stride = @intCast(usize, wide.width)
+    const width = @intCast(usize, area.width)
+    const height = @intCast(usize, area.height)
+    const buffer = scratch.words(pool, stride * @intCast(usize, wide.height))
+    const was = scratch.words(pool, width * height)
+    const masked = before.*.mask != null
+    var amounts: ?[*]u8 = null
+    if masked { amounts = scratch.bytes(pool, width * height) }
+    if buffer == null || was == null || (masked && amounts == null) { return null }
+    device_module.viewRect(before.*.source, wide, buffer.?, stride)
+    device_module.viewRect(before.*.source, area, was.?, width)
+    if masked { mask_module.viewBytes(before.*.mask.?, area, amounts.?, width) }
+    _ = filters.applyIn(params, buffer.?, stride, @intCast(usize, wide.height), stride, pool)
     const inner = buffer.? + (@intCast(usize, margin) * stride + @intCast(usize, margin))
     var row: usize = 0
     while row < height {
         const line = inner + row * stride
-        const old = before.? + row * width
+        const old = was.? + row * width
         var column: usize = 0
         while column < width {
             var made = line[column]
             if locked { made = (made & 0x00FFFFFF) | (old[column] & 0xFF000000) }
-            if mask != null {
+            if masked {
                 const amount = @intCast(u32, amounts.?[row * width + column])
                 if amount != 255 { made = pixel.mix(old[column], made, amount) }
             }
@@ -303,67 +307,96 @@ fn filterBlock(target: *Device, source: *Device, mask: ?*Device, params: *const 
         }
         row += 1
     }
-    // The target's tiles over the block, each written when it changed.
+    return Filtered.{ .made = inner, .stride = stride, .was = was.? }
+}
+
+// One block of a claim filtered (see filtered()): only its tiles that
+// come out different are written. (The numbers are copied: a filter is
+// called through a pointer, which is given nothing of another thread's.)
+fn filterBlock(job: *TileJob, before: Before, params: Params, margin: i32, locked: bool) -> void {
+    const numbers = params
+    const area = job.block()
+    var working = scratch.local()
+    if working.pool == null {
+        job.fail()
+        return
+    }
+    const done = filtered(&before, &numbers, area, margin, locked, working.pool.?)
+    if done == null {
+        job.fail()
+        return
+    }
+    job.write(done.?.made, done.?.stride, done.?.was, @intCast(usize, area.width))
+}
+
+// The next blocks of `blocks` of `target` filtered from `source`, the
+// layer as it was, until `budget` pixels were (0: all of them). `done.*`
+// grows by the pixels filtered. False without memory.
+fn filterBlocks(target: *Device, source: *Device, mask: ?*Device, params: *const Params, margin: i32, locked: bool, blocks: *Blocks, done: *u64, budget: u64) -> bool {
+    if device_module.finished(blocks) { return true }
+    const views = beforeOf(source, mask, blocks.*.area, margin)
+    if views == null { return false }
+    const before = views.?
+    const numbers = params.*
+    var spent: u64 = 0
     var written = true
-    const origin_x = @intCast(i64, target.*.x)
-    const origin_y = @intCast(i64, target.*.y)
-    const first_tx = (@intCast(i64, block.x) - origin_x) >> 6
-    const last_tx = (@intCast(i64, block.x) + @intCast(i64, block.width) - 1 - origin_x) >> 6
-    var ty = (@intCast(i64, block.y) - origin_y) >> 6
-    const last_ty = (@intCast(i64, block.y) + @intCast(i64, block.height) - 1 - origin_y) >> 6
-    while ty <= last_ty {
-        var tx = first_tx
-        while tx <= last_tx {
-            const tile = geom.rect(held64(origin_x + tx * 64), held64(origin_y + ty * 64), 64, 64)
-            const part = geom.intersect(tile, block)
-            if !geom.isEmpty(part) {
-                const dx = @intCast(usize, part.x - block.x)
-                const dy = @intCast(usize, part.y - block.y)
-                const made = inner + (dy * stride + dx)
-                const was = before.? + (dy * width + dx)
-                if differs(made, stride, was, width, @intCast(usize, part.width), @intCast(usize, part.height)) {
-                    if !device_module.writeRect(target, part, made, stride) { written = false }
-                }
+    while written && !device_module.finished(blocks) && (budget == 0 || spent < budget) {
+        var claim = device_module.claimTiles(target, blocks, if budget == 0 { 0 } else { budget - spent })
+        {
+            const jobs = claim.jobs()
+            var index: usize = 0
+            while index < jobs.length {
+                filterBlock(&jobs[index], before, numbers, margin, locked)
+                index += 1
             }
-            tx += 1
         }
-        ty += 1
+        spent += claim.pixels()
+        written = claim.settle()
+    }
+    done.* += spent
+    dropBefore(before)
+    return written
+}
+
+// `area` of `target` filtered in one piece, for a filter about the whole
+// rectangle: its pixels are made at once, then put into the tiles.
+fn filterWhole(target: *Device, source: *Device, mask: ?*Device, params: *const Params, area: Rect, locked: bool) -> bool {
+    const before = beforeOf(source, mask, area, 0)
+    if before == null { return false }
+    const pool = scratch.common()
+    const mark = scratch.mark(pool)
+    const done = filtered(&before.?, params, area, 0, locked, pool)
+    dropBefore(before.?)
+    var written = done != null
+    var blocks = device_module.blocksOf(target, area)
+    while written && !device_module.finished(&blocks) {
+        var claim = device_module.claimTiles(target, &blocks, 0)
+        {
+            const jobs = claim.jobs()
+            var index: usize = 0
+            while index < jobs.length {
+                const part = jobs[index].block()
+                const dx = @intCast(usize, part.x - area.x)
+                const dy = @intCast(usize, part.y - area.y)
+                const width = @intCast(usize, area.width)
+                jobs[index].write(done.?.made + (dy * done.?.stride + dx), done.?.stride, done.?.was + (dy * width + dx), width)
+                index += 1
+            }
+        }
+        written = claim.settle()
     }
     scratch.release(pool, mark)
     return written
 }
 
-// The blocks of `area` on the grid through the target's origin, from
-// the one at (x.*, y.*) on (moved on as they are done), until `budget`
-// pixels were filtered (0: no end). False without memory; `done.*` grows
-// by the pixels filtered.
-fn filterBlocks(target: *Device, source: *Device, mask: ?*Device, params: *const Params, area: Rect, margin: i32, locked: bool, x: *i32, y: *i32, done: *u64, budget: u64) -> bool {
-    var spent: u64 = 0
-    while y.* < geom.bottom(area) {
-        while x.* < geom.right(area) {
-            if budget != 0 && spent >= budget { return true }
-            const block = geom.intersect(geom.rect(x.*, y.*, BLOCK, BLOCK), area)
-            if !filterBlock(target, source, mask, params, block, margin, locked) { return false }
-            spent += pixelsOf(block)
-            done.* += pixelsOf(block)
-            x.* = x.* + BLOCK
-        }
-        x.* = gridLine(area.x, target.*.x)
-        y.* = y.* + BLOCK
-    }
-    return true
-}
-
-// `area` of `target` filtered from `source` (see filterBlock): in blocks
-// with the margin, or in one piece for a filter about the whole. False
-// without memory.
+// `area` of `target` filtered from `source`: in blocks with the margin,
+// or in one piece for a filter about the whole. False without memory.
 fn filterArea(target: *Device, source: *Device, mask: ?*Device, params: *const Params, area: Rect, margin: i32, whole: bool, locked: bool) -> bool {
     if geom.isEmpty(area) { return true }
-    if whole { return filterBlock(target, source, mask, params, area, 0, locked) }
-    var x = gridLine(area.x, target.*.x)
-    var y = gridLine(area.y, target.*.y)
+    if whole { return filterWhole(target, source, mask, params, area, locked) }
+    var blocks = device_module.blocksOf(target, area)
     var done: u64 = 0
-    return filterBlocks(target, source, mask, params, area, margin, locked, &x, &y, &done, 0)
+    return filterBlocks(target, source, mask, params, margin, locked, &blocks, &done, 0)
 }
 
 fn nameOf(app: *App, info: *const types.Info) -> []const u8 {
@@ -392,14 +425,11 @@ fn nodeOf(app: *App, number: u64, id: u32) -> ?*Node {
 // Filters `node` of `image` with `params` now, as one step `name`. False
 // when it could not be done (the status bar says why; nothing changed).
 fn applyNow(app: *App, image: *Image, node: *Node, params: *const Params, area: Rect, margin: i32, whole: bool, name: []const u8) -> bool {
-    const source = device_module.copy(node.*.device.?)
-    if source == null {
-        noMemory(app)
-        return false
-    }
+    // (The layer is its own source: what is read of it is a view, which
+    // stays as the layer was.)
+    const device = node.*.device.?
     _ = ops.beginPixels(image, node)
-    const done = filterArea(node.*.device.?, source.?, maskOf(image), params, area, margin, whole, node.*.alphaLocked)
-    device_module.destroy(source.?)
+    const done = filterArea(device, device, maskOf(image), params, area, margin, whole, node.*.alphaLocked)
     if !done {
         _ = ops.cancelPixels(image, node)
         noMemory(app)
@@ -1025,12 +1055,10 @@ fn startJob(app: *App, store: *Store, image: *Image, node: *Node, area: Rect, ma
     job.*.image = image.*.number
     job.*.node = node.*.id
     job.*.params = store.*.last
-    job.*.area = area
     job.*.margin = margin
-    job.*.x = gridLine(area.x, node.*.device.?.*.x)
-    job.*.y = gridLine(area.y, node.*.device.?.*.y)
+    job.*.blocks = device_module.blocksOf(node.*.device.?, area)
     job.*.done = 0
-    job.*.total = pixelsOf(area)
+    job.*.total = pixelsOf(job.*.blocks.area)
     job.*.source = @intFromPtr(source.?)
     const bytes: [*]u8 = &job.*.name
     job.*.nameLength = std.text.append(bytes, 0, 64, name)
@@ -1047,10 +1075,10 @@ fn work(app: *App, job: *Job) -> bool {
     const node = nodeOf(app, job.*.image, job.*.node)
     if doc == null || node == null { return true }
     const target = node.?.*.device.?
-    const done = filterBlocks(target, sourceOf(job), maskOf(doc.?.*.image), &job.*.params, job.*.area, job.*.margin, node.?.*.alphaLocked, &job.*.x, &job.*.y, &job.*.done, FRAME_PIXELS)
+    const done = filterBlocks(target, sourceOf(job), maskOf(doc.?.*.image), &job.*.params, job.*.margin, node.?.*.alphaLocked, &job.*.blocks, &job.*.done, FRAME_PIXELS)
     if !done { noMemory(app) }
     api.canvasChanged(app)
-    return !done || job.*.y >= geom.bottom(job.*.area)
+    return !done || device_module.finished(&job.*.blocks)
 }
 
 fn drawJob(app: *App, level: usize, window: ui.Rect) -> void {
@@ -1092,7 +1120,7 @@ fn finishJob(app: *App, level: usize, answer: usize) -> void {
     device_module.destroy(sourceOf(job.?))
     if doc == null || node == null { return }
     const name: [*]const u8 = &job.?.*.name
-    if answer == 0 && job.?.*.y >= geom.bottom(job.?.*.area) {
+    if answer == 0 && device_module.finished(&job.?.*.blocks) {
         _ = ops.endPixels(doc.?.*.image, node.?, name[0..job.?.*.nameLength])
     } else {
         _ = ops.cancelPixels(doc.?.*.image, node.?)
