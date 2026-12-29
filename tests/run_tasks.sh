@@ -199,6 +199,7 @@ refused e6001_no_extent_moves
 refused e6001_shared_inside_extent
 refused e6002_spawn_move_in_loop
 refused e6007_handle_escapes
+refused e6007_task_returns_borrow
 refused e6008_capture_inner_block
 refused e6009_capture_kinds
 refused e6009_var_shared_capture
