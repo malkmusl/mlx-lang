@@ -415,8 +415,10 @@ once, by a wake, its deadline or an event the process can take). The
 threads of a process run on several processors at once, so a change
 that drops or narrows pages of its space reaches every processor that
 has the space loaded before the frame, or the page, is used again
-(smp.mlx: Vector.FLUSH and an epoch each processor answers; memory.mlx:
-held entries; process.mlx: `Change`, eight a process): an unmap keeps
+(smp.mlx: Vector.FLUSH and an epoch each processor answers, by dropping
+the change's pages one by one up to 32, everything of the space above
+that; one interrupt to all processors where more than half of them are
+asked; memory.mlx: held entries; process.mlx: `Change`, eight a process): an unmap keeps
 its frames until every one answered; a page dropped in place, a
 copy-on-write break and a branch hold the calling thread on its way out
 of the kernel, the kernel let go; a write of the kernel's own completes
@@ -646,6 +648,38 @@ not. tools/check_brix.sh runs the native test program's system_info
 lines (the words for a buffer of the record, of the record and the
 processors' room, and of the counters too); tools/check_brix_build.sh builds the brix group in brixOS on 2 GiB
 with two jobs.
+
+### Translations kept under tags (off)
+
+A processor that goes from one program to another drops every translation
+of addresses it had, and reads the page tables again when it comes back.
+Processors with PCID (Intel's for long, AMD's from Zen 3 on) can keep
+them under a tag. The kernel has that (memory.mlx's `Tags`: the last six
+spaces a processor ran), and it is off: it has run in tests on a host
+against a model of such a processor (tests/935), not on a processor that
+keeps tagged translations yet. A fault in it would be a program that
+reads or writes memory which is no longer its own, so a first try is
+made on a system whose disk may be lost. As root (`priv` for a shell of
+root's):
+
+    echo on > /system/settings/translation-tags
+
+counts from the next program that is started, until the machine starts
+again. The log says "brixOS: translation-tags: the processors keep the
+translations of the last spaces they ran from here on ...", or that the
+processor has no PCID (AMD's before Zen 3), which changes nothing;
+`sysinfo` has a line "translations kept of spaces left" with how many
+processors keep them, how many loads of a space kept what was there and
+how many dropped it. A start never follows `on`, and empties the file: a
+machine that did not come through the try starts as before it. `off` in
+the file ends a try at the next program that is started, `always` has
+every start keep tags. Without the file, the kernel does not touch the
+processors' setting (CR4) at all.
+
+"brixOS: a stale tag: ..." in the log is a mistake of the kernel's: a
+processor was about to use translations of a space that was changed. It
+dropped them, and no processor keeps any from there on, until the next
+start.
 
 ## Copy on write
 
