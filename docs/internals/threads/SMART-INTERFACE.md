@@ -494,11 +494,18 @@ What each side keeps to:
   adds to it and `merge(context, into, from)` puts a later piece's behind
   an earlier's: always in the items' order. The arena goes back after
   every call of `items`; a body that wants it back after every item
-  takes `mark` and `unwind`. The context is used in place.
+  takes `mark` and `unwind`. The context is used in place. A loop that
+  the enclosing scope's cancel cut short does not say so (`parallel_try`
+  asks `checkpoint` after it, and then its caller was told); the code
+  after it is told at its next check point or wait. `close` does say
+  so: a scope that the outer one's cancel ended answers Cancelled, and
+  its thread was told.
 - **`wait`** makes a kernel call that the scope's cancel ends: the call
   answers `system.INTERRUPTED` (EINTR, ALERTED) and `wait` answers false
   when the scope is cancelled. `deadline` is the scope's: the call
-  returns when it passes.
+  returns when it passes, with an error (a negative answer). An answer
+  that is no error is always handed on, also when the cancel or the
+  deadline came with it: the bytes were read, the descriptor is open.
 - **std.sync's waits** come here by themselves: the first `open` or
   `over` sets `std.sync`'s hook (`park.underScope`), and from then on a
   parked thread stands among its scope's waiters. In a task such a wait
