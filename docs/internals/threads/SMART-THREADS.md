@@ -859,11 +859,11 @@ Sizes: **small** (a few hundred lines, few files), **medium**, **large**
 | 14 (parts 1 and 2 built and reviewed, 2026-12-22; part 3 done after G1, 2026-12-22: 110 places to 0, 132 with the numbered tests to 1, tests/387's copy left; its review: 107 more in nebula's own tests, to 0) | L0 | the warning channel; ownership conformance; the counts | M0 (may land first) | medium, then a migration sized by its own counts (G1: 110 places in 30 files, 5 explicit `deinit` calls that became moves) | yes, with K7's sentences (in step 14) |
 | 15 (built; wrapped after G1 and the default flipped, 2026-12-23: every compile holds the rules, the tree has no place; nothing of it run on brixOS) | L1 | the raw boundary: `unsafe fn`, casts, unions, tables T2/T3, raw system calls | C0, L0 (the channel) | medium, then wrapping (G1) | yes, with K2 and K3 (3.6 #1, #4) |
 | 16 (built, 2026-12-22) | L3 | the four classes, `@local`, `@sealed`; `std.shared` | L0, L1 | large | yes, with K9 and K11 (3.6 #12) |
-| 17 (built, 2026-12-22; one fixture waits for step 20's block literal) | L4 | borrows; `std.owned.Box`, `List` | L3 | large | yes, with K4 |
+| 17 (built, 2026-12-22) | L4 | borrows; `std.owned.Box`, `List` | L3 | large | yes, with K4 |
 | 18 | K3 | hand-over, priority inheritance, `memory_move` (`memory_requeue` as built), `thread_alert` (calls 90, 91, 95 and 101 as built) | K2 | medium | yes; built 2026-12-22 |
 | 19 (built, 2026-12-22, not yet run on brixOS; the wrapping of its callers waits for G1) | S2 | typed `std.sync`, `Region`, the shared heap, `@shared` declarations | S1b, K3, L4 | large | yes (decision 5.12) |
 | **C** | | **Structured concurrency** | | | |
-| 20 | L5 | sequential blocks, the block syntax; errors returned and matched in `!T` | L4 | medium | yes, with K10 |
+| 20 (built, 2026-12-29) | L5 | sequential blocks, the block syntax; errors returned and matched in `!T` | L4 | medium | yes, with K10 |
 | 21 | L6a | task, each and scope blocks; the capture table; the regime gate; `std.task` serial | L5 | large | **blocked until G2**: K1, K5, K11 and the two new primitives are unreviewed |
 | 22 | L6b + S2b | Safe Threads: the thread block kind, R5 as an error for their entries | L6a, S1b, S2 (K3) | large | after G2, with H4 |
 | 23 | L7 | R5 strict for tasks; `mlx-codemap threads` | L6b | medium + migration | yes |
@@ -5367,8 +5367,7 @@ name"; its fixture `e6008_block_same_call` and its plan text still say
 shapes: `probes/g2/fixtures/e6008_block_same_call_ancestors.mlx`.) *Tests*
 (`tests/run_borrows.sh`): refused `threads/e6007_*`, `e6008_*` (among
 them `each(&list, |x| { list.append(...) })`, as
-`e6008_block_same_call.mlx`: the block literal it is written with
-arrives with step 20, so the runner lists it as waiting until then);
+`e6008_block_same_call.mlx`, whose block literal came with step 20);
 runs `owned_box_runtime`, `borrow_binding_runtime`. *Single-threaded*:
 (Ic), and no new diagnostic for any existing program. Large.
 
@@ -5382,8 +5381,7 @@ for what a function keeps, which is `RETURNED` as its inverse,
 `thread_check.mlx`, the inlining limit); `std/src/owned.mlx`, which std
 names as `std.owned`. A body with more than the walk follows is refused.
 `tests/run_borrows.sh` holds every fixture, each refused one at the
-default level, -O0 and -O3 with the same words; `e6008_block_same_call` alone waits, for step 20's block
-literal. Fixtures the text does not name: `e6007_borrow_as_number`,
+default level, -O0 and -O3 with the same words. Fixtures the text does not name: `e6007_borrow_as_number`,
 `e6007_generic_body`, `e6007_generic_body_call`, `e6007_inlined_call`,
 `e6008_generic_body`, `borrow_generic_runtime`, `borrow_numbers_runtime`,
 `borrow_rules_model` (the rules told by hand), `borrow_arguments_lir` (a
@@ -5991,6 +5989,79 @@ Failure.Broken => ..., else => ... }`. *Tests*: runs `block_foreach`,
 else { 2 }` and `return match f(x) { ... }`), `error_return_open_runtime`,
 `error_match_open_runtime`; refused `e4016_*`,
 `e6009_block_moves_capture`. *Single-threaded*: (Ic). Medium.
+
+*As built* (`spec/00-language/blocks.xml` is the text). What the next
+steps find:
+
+- **Where it is.** The parser's flag is `trailingBlocks` of
+  `parser/state.mlx` (`openHead` clears it, `openBracket` sets it again
+  inside parentheses, brackets and braces; both give back what was). `sema/block_types.mlx`
+  says where a block type may stand, `sema/blocks.mlx` types a literal
+  (`read`) and finds the type parameters a call leaves out (`infer`),
+  `sema/block_table.mlx` keeps what both found for each literal and call
+  (the block type, the result, the captures, which of them the body
+  assigns), for the ownership walk, the borrow walk and the lowering.
+  `ir/lowering/blocks.mlx` has the context's layout and the queue of
+  block functions, `ir/lower.mlx` the names (`lowerBlockLiteral`,
+  `lowerBlockFunction`).
+- **The kinds.** `Kind.block`: `lhs` the function type, `bits` the kind
+  (`BLOCK_SEQUENTIAL`, `BLOCK_SCOPE`, `BLOCK_TASK`, `BLOCK_EACH`,
+  `BLOCK_THREAD`), two words, LOCAL, marked class-qualified, so the
+  borrow rules look at a program that has one; the scope, task and thread
+  kinds are non-copyable. All five are parsed, named and typed; a
+  parameter of the last four is MLX-E4016 outside `std/src/task.mlx`
+  (`thread_table.takesTasks`: every function of that module, which is not
+  there yet; T1's rows narrow it). What their literals capture, and how,
+  is step 21's: as built a literal of any kind captures as a sequential
+  one does.
+- **The context** is IF 2.3's: the header of 24 bytes, `drop` and
+  `resultDrop` 0. A sequential capture is not one address a binding but
+  one a word: a slice's pointer and length may lie apart in the frame. A
+  struct, union or array is an address already, and that is its capture,
+  one word, unless the block assigns the whole of it.
+- **No `MARK_BLOCK_CALL`.** The lowering marks the pair, the store of a
+  capture, the load of one and the call (`lir.FLAG_BLOCK`), and
+  `ir/escape.mlx` joins every block call with every block function of the
+  program: a capture or an argument of a block call escapes where one of
+  those functions lets it. The borrow walk asks nothing of a block's
+  call: no block is kept (E4016), so none is a call that keeps.
+- **Captures of sequential blocks**: E6009 for a move, an assignment, a
+  `deinit` or a `@move` of a captured non-copyable, in a block in a block
+  too; every captured name is a borrow in the argument list of the call
+  (K4), of the binding and its ancestors. A block's own address-typed
+  parameters, and what is read through them, are borrows anchored at the
+  literal (r4): `e6007_block_keeps_parameter`,
+  `e6007_block_passes_parameter`.
+- **Generic code**: a literal in a generic function or method is typed,
+  walked and lowered for each instance. A literal is lowered once for
+  each place its statement is (an instance, a pass of an `inline for`,
+  each exit a `defer` runs on), and has a function for each.
+- **Inference** is of any call that leaves out a `comptime T: type`, a
+  block or not. An untyped number alone gives an `i64` or an `f64`.
+- **Errors in `!T`**: a member is returned by its name, and matched. An
+  arm must take its own error only, and the sets of a program counted
+  from 1 each, so the sets of a program that names a member in a `match`
+  count on from each other (`sema/error_numbers.mlx`); every other
+  program keeps its numbers, which (Ic) asks for.
+- **A trailing block after a plain name**, `run { ... }`, beside the
+  plan's call and field.
+- **std's first blocks**: `std.owned.List.each` and `eachMut`, and
+  `std.sync`'s `Once.call`, `Lazy.get` and `Lazy.tryGet`, which took
+  functions until now. The compiler's closure has none.
+- **Readers**: mlx-codemap uses the compiler's parser and resolves the
+  names in a literal, its parameters with the types the call gives them;
+  mlx-lsp and Observatory use its index; the editor's grammar has the
+  block types and the parameters. No formatter of Mlx is in the tree.
+- **Not of this step, found on the way**: an `errdefer` never runs (it is
+  parsed, typed and walked, and not lowered). Step 21's bodies fail
+  through `try`, so what they would undo in one has to be undone by a
+  `defer` until it is.
+
+*Tests*: `tests/run_blocks.sh` (its header names every fixture),
+`tests/run_borrows.sh` (`e6008_block_same_call`,
+`e6008_block_same_call_ancestors`, `block_const_use_beside_view_runtime`),
+`tools/check_lsp.py`'s `app/blocks.mlx`; `tools/ensure_compiler.sh` asks a
+compiler for blocks (`reads_blocks`).
 
 **Gate G2** stands before step 21: an adversarial review of
 `sema/borrows.mlx`, the capture table, the extents and the two new

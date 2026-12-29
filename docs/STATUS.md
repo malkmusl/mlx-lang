@@ -1743,10 +1743,34 @@ tools/check_brix_waits.sh.)
 
 **What is not there.** The wrapping of the calls of `unsafe fn`s waits
 for gate G1. The two traps' compile-time forms are step 25's, blocks for
-`Once`, `Lazy` and the guards step 20's, a wait's place in its scope step
+`Once` and `Lazy` came with step 20, a wait's place in its scope is step
 24's. 25 of std's once flags and caches in 18 files stay plain: nothing
 synchronizes them, and step 23's strict R5 will refuse them to a task.
 `Region.receiveFrom` and `PiMutex` are `unsafe fn`s.
+
+## Smart Threads, phase C: step 20, L5 (blocks; errors in `!T`)
+
+docs/internals/threads/SMART-THREADS.md 4.4, step 20 ("As built");
+spec/00-language/blocks.xml is the text, docs/guide/04-functions.md the
+introduction. 2026-12-29.
+
+- `@Block(fn(A...) -> R)` is the type of a parameter that takes a block;
+  `|x| { ... }`, `{ ... }` and the block after a call are what it is
+  given. A block uses its function's locals by reference, lives as long
+  as the call (MLX-E4016), gives nothing away that it captured
+  (MLX-E6009), and is held to the borrows of the call it stands in
+  (MLX-E6008, MLX-E6007). No allocation: two words, and a record in the
+  frame.
+- A call leaves out a `comptime T: type` its arguments say.
+- `return Failure.Broken` in a function typed `!T`, and a `match` on an
+  open error union against the members of several sets.
+- std: `owned.List.each` and `eachMut`; `Once.call`, `Lazy.get` and
+  `Lazy.tryGet` take blocks.
+- mlx-codemap, mlx-lsp and the editor's colours read them.
+
+**What is not there.** The task, each, thread and scope kinds are types
+only (step 21, behind gate G2). An `errdefer` never runs, in a block as in
+a function.
 
 ## brixOS kernel: the graphics card's power (stage 8, RX 580)
 

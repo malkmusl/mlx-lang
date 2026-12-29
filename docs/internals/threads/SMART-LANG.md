@@ -1971,6 +1971,11 @@ comments; those stay valid, since the modifier is recognized only as
 - A `{` on the next line never attaches: newline filtering gives a
   STATEMENT_END first.
 
+*As built (step 20):* the trailing block is also read after a plain name
+(`run { ... }`); inside parentheses or brackets in a head it is read
+again; and the payload capture of a head (`if x |v| {`) stays what it
+was, MLX-E2001: the one mechanism is there for it, its typing is not.
+
 **AST** (`ast/node.mlx:3-63`), new tags: `block_literal` (lhs = the first
 parameter `capture` node, rhs = the body, extra = count | flags:
 trailing, has_params); `class_type`, `marker_type`, `block_type` (lhs =
@@ -2003,7 +2008,10 @@ sequential and each kinds are copyable but second-class.
   analyzes the body with T open and takes the types of its `return`
   operands (`void` if none; they must agree). Explicit arguments always
   work (`task.scope(Picture, |s| ...)`). About 300 lines in
-  `sema/blocks.mlx`.
+  `sema/blocks.mlx`. *(As built, step 20: the pattern also goes through
+  arrays, error unions, tuples, function types and instances (`Box(T)`);
+  a number of no type says T last, as an `i64` or an `f64`; and it holds
+  for every call, with a block or without.)*
 - **Second-class.** In a callee, a block parameter can be called or
   passed to a parameter of the same kind. Storing, returning, comparing
   or putting a block in a field is **E4016**. Blocks are LOCAL, and a
@@ -2184,7 +2192,11 @@ context are IF 2.3. The compiler's part:
    expression (`ir/inline.mlx:110-153`), and a higher-order function
    with a loop is never one. A later, measured option: specialize a
    higher-order function per literal through the generic-instance
-   queue.
+   queue. *(As built, step 20: the escape analysis knows every function a
+   block can have, `lir.FLAG_BLOCK`, so what a block captures and is given
+   stays in the frame where none of them lets it out. A sequential
+   capture is one word for each word of the binding, a struct's, union's
+   or array's own address where the block does not assign the whole.)*
 4. **A scope literal** is called exactly once by its primitive; its
    body's state changes (moves) are the enclosing function's, and
    lowering treats it like a nested block for drop flags.
@@ -2924,7 +2936,7 @@ for x86_64-freestanding and aarch64-linux.
 | refused | `threads/e6007_assign_borrow.mlx` (`keep = list.items()`; `a[0] = box.get()`), `e6007_borrow_escapes_call.mlx` (`stash(list.items())`, the message names `saved`), `e6007_owner_from_borrow.mlx`, `e6007_launder_array.mlx` (R1.6, written with declarations: `one[0..]` and `view[0]` are borrows, the store into a global is refused) | E6007 |
 | refused | `threads/e6007_owner_wraps_borrow.mlx` (C2.3: `fn make()` returning `TestMutex(@shared(*u64)).init(&hits)`; a `TestMutex(@immutable([]const u8)).init(data.get())` that is then moved and returned; a user `wrap(v) -> Holder` with a non-copyable `Holder`, also around `&v[0]`; `wrap(f: *const Frozen(X))` that returns an owner around `f.get()`; the by-value `Ctx.{ .f = &frozen }` route) | E6007 at each move, send and return |
 | refused | `threads/e6007_generic_instance.mlx` (C2.6: `fn keep(comptime T: type, v: T)` stores `v`; called with `T = u64` it compiles, with a borrow argument it is refused, in one program) | E6007 for the one instance |
-| refused, once L5 is in | `threads/e6008_block_same_call.mlx` (K4: `each(&list, \|x\| { list.append(...) })`: the block's use of `list` is a borrow in the call's argument list beside `&list`). Written with L4; it needs L5's block literal, so `tests/run_borrows.sh` lists it as waiting until then | E6008 |
+| refused | `threads/e6008_block_same_call.mlx` (K4: `each(&list, \|x\| { list.append(...) })`: the block's use of `list` is a borrow in the call's argument list beside `&list`). In `tests/run_borrows.sh` | E6008 |
 | runs | `threads/owned_box_runtime.mlx`: a Box moved through three functions, borrowed in blocks, deinit counter 1 | exits 13 |
 | runs | `threads/borrow_binding_runtime.mlx`: a struct literal holding two borrows as a declaration's initializer; a test owner's `clone()` kept in an outer `var` and moved; a `TestMutex` around a borrowed address used where it is declared | exits 13 |
 | identity | every existing program (no class-qualified type) | byte-identical, no new diagnostic |
