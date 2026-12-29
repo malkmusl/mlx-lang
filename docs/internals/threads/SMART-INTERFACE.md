@@ -406,6 +406,123 @@ Semantics both sides rely on:
   parent that must go on after a task failed asks `handle.wait()` or
   `handle.state()` first and `try`s the `join` only when it is `done`.
 
+### 5.1a The pool's raw interface (`std/src/task/raw.mlx`; step 26, built)
+
+What 5.1's typed API stands on: a function's address, a context's and a
+result's, in place of a block and its types. Only std's own modules use
+it (`@import("std.task.raw")`); a program takes 5.1. It has x86_64 now,
+on Linux and brixOS; elsewhere the serial implementation stays.
+
+```
+pub const Run = fn(context: usize, result: usize) -> u32    // 0: ended with a result; else its error's number
+pub const Drop = fn(address: usize) -> void
+pub const Work = struct {
+    run: Run
+    context: usize          // where the context is now
+    contextSize: usize      // copied into the job record; 0: used where it is
+    result: usize           // where the result goes; 0: a place of resultSize bytes in the record
+    resultSize: usize
+    drop: usize             // a Drop's address: a context that never ran (0: nothing)
+    dropResult: usize       // a Drop's address: a result nobody took (0: nothing)
+    site: usize             // for the reports; 0: where raw.spawn returns to
+    reads: usize            // 1: the context leads to values of the spawning thread's arena
+}
+pub const Task = struct { entry: u64 }                      // the record and its generation
+
+unsafe fn open(scope: *Scope, failFast: bool, deadline: usize) -> void
+unsafe fn spawn(scope: *Scope, work: *const Work) -> Task
+unsafe blocking(join) fn join(scope: *Scope, task: Task) -> u32     // DONE, FAILED, CANCELLED
+fn state(task: Task) -> u32                                 // these and QUEUED, RUNNING
+fn mistake(task: Task) -> u32                               // the error's number
+fn result(task: Task) -> usize                              // of a DONE one, until release
+unsafe fn took(task: Task) -> void                          // moved out: release does not drop it
+unsafe fn release(scope: *Scope, task: Task) -> void        // an ended one's record goes back
+unsafe blocking(join) fn close(scope: *Scope) -> u32        // joins the rest; the first failed one's error
+unsafe fn cancel(scope: *Scope) -> void
+fn isCancelled(scope: *Scope) -> bool
+fn failures(scope: *Scope) -> u32
+fn checkpoint() -> bool                                     // true: cancelled, and the code was told
+unsafe blocking(kernel) fn wait(call: fn(argument: usize, deadline: usize) -> isize, argument: usize, answer: *isize) -> bool
+blocking(kernel) fn onWord(word: *u32, expected: u32) -> bool
+unsafe blocking(join) fn over(range: *Range) -> u32         // parallel_*
+fn mark() -> usize    unsafe fn unwind(to: usize) -> void   // the arena's fill, and back to it
+fn configure(workers: usize, retire: usize) -> void         // 0, 0: MLX_TASK_WORKERS or the processors, a second
+fn limit(most: usize) -> void                               // the bound on workers; 0: none, every task inline
+fn workers() -> usize    fn index() -> usize    fn figures(into: *Figures) -> void
+fn holdThieves(hook: ?fn(entry: u64) -> void) -> void       // a test's: called between a steal and its claim
+```
+
+What each side keeps to:
+
+- **The scope** is 96 bytes in the caller's frame that nobody moves
+  between `open` and `close`. `open` makes it the calling thread's scope
+  and a child of the one the thread was in; `close` puts that one back.
+  They nest like frames. `spawn`, `join`, `release` and `close` are the
+  opening thread's; `cancel`, `isCancelled` and `failures` anyone's who
+  holds the address. The words may be read after `close` until the frame
+  goes; a `cancel` by a thread that is none of the scope's tasks must
+  have returned by then (it looks at the scope's waiters until each has
+  gone).
+- **A task from a block** (2.3): `run` is a function the typed layer
+  makes per block type. It calls the block's function with the context's
+  copy and `result` as its result slot, and answers 0 or the error's
+  number: the error itself is the typed layer's to name again
+  (`mistake`, and `close`'s answer, are that number).
+  `contextSize` is the header's `size`, `drop` its `drop`, `dropResult`
+  its `resultDrop`. The copy in the record is the task's; the frame's is
+  dead after `spawn`. Context and result lie at 32-byte bounds.
+- **When `run` returns not 0** nothing of `result` is read or dropped.
+  A task that was told of its cancel and then returned an error ends
+  CANCELLED; every other error ends FAILED, counts in `failures`, and
+  cancels a `failFast` scope.
+- **`join`** may be called on a task until `release`, which every joined
+  task gets once (`close` releases the others). A `Task` used after its
+  `release` ends the program with a report: its generation is gone by.
+- **A task may run inside its own spawn** (5.1), so nothing that a task
+  waits for may be an act of its scope's body after the spawn: not a
+  word it writes, not the cancel it means to make. The case is rare and
+  so easily missed: every thread the pool may have (twice the
+  processors, or the target when that is more) sits in a kernel wait
+  when the task is spawned. A program that keeps more waits open than
+  that gives them threads of their own, or one task that waits for all.
+- **`reads`** tells `std.thread.Turns` in debug runs which tasks a turn
+  would pull the ground from. A task block with a capture by reference
+  gives 1.
+- **A range** (`Range`): `items(context, low, high, into)` runs the items
+  `low` to `high` and answers 0 or an error's number, which ends the
+  loop; `count`; `grain`, the most items a call gets once another thread
+  wants work (0: measured on the first items, then about 50 us, and at
+  most a share of an eighth for each thread). With `gathers` (a partial
+  result's bytes) `begin(context, into)` makes an empty one, `items`
+  adds to it and `merge(context, into, from)` puts a later piece's behind
+  an earlier's: always in the items' order. The arena goes back after
+  every call of `items`; a body that wants it back after every item
+  takes `mark` and `unwind`. The context is used in place. A loop that
+  the enclosing scope's cancel cut short does not say so (`parallel_try`
+  asks `checkpoint` after it, and then its caller was told); the code
+  after it is told at its next check point or wait. `close` does say
+  so: a scope that the outer one's cancel ended answers Cancelled, and
+  its thread was told.
+- **`wait`** makes a kernel call that the scope's cancel ends: the call
+  answers `system.INTERRUPTED` (EINTR, ALERTED) and `wait` answers false
+  when the scope is cancelled. `deadline` is the scope's: the call
+  returns when it passes, with an error (a negative answer). An answer
+  that is no error is always handed on, also when the cancel or the
+  deadline came with it: the bytes were read, the descriptor is open.
+  In code that was told of the cancel it is the plain call, made again
+  when a signal ends it: a late alert is no end of a cleanup's call.
+- **std.sync's waits** come here by themselves: the first `open` or
+  `over` sets `std.sync`'s hook (`park.underScope`), and from then on a
+  parked thread stands among its scope's waiters. In a task such a wait
+  ends the program with a report (E7018's second line).
+- **A foreign thread** (C's, one on another's arena) may do all of it:
+  its tasks run at their spawn and its scope is no child of anything.
+
+**What a thread gives back**: `std/src/shared/ends.mlx` has the hooks
+that `std.thread` calls at a thread's end and before a turn (`giveBack`,
+`atEnd`, `beforeTurn`); std/bootstrap/thread_block.mlx has the two that
+std.crash asks (`doing`, `holder`).
+
 ### 5.2 `std.thread` (`std/src/thread.mlx`; raw layer and `Turns` S1, `Thread(T)` S3)
 
 ```mlx
@@ -608,14 +725,20 @@ safe-thread regime (IF 9.9); the trap is a `ud2` like a bounds trap, so
 std.crash's report needs nothing new.
 
 **Debug runs** (`MLX_THREAD_CHECK=1`; the runtime's; they mitigate
-SMART-LANG's O2 and catch mistakes in the trusted base): a per-task
-reset poisons what the task left; the heap keeps a block freed by one
-thread from every other thread until the freeing thread's next task
-boundary or turn, and poisons it; on Linux frozen objects' pages are
-read-only (`mprotect`; a brixOS mapping has no protection of its own,
-`kernel/process.mlx:29-34`, so not there); each thread's arena range is
-registered, so a crash report says "an
-address in task X's arena".
+SMART-LANG's O2 and catch mistakes in the trusted base; built with the
+pool, step 26): a per-task reset poisons what the task left (every byte
+0xa5); the heap keeps a block freed by one thread from every other thread
+until the freeing thread's next task boundary or turn, poisons it, and
+ends the program when it was written meanwhile (at most 4,096 blocks and
+16 MiB a thread; a block above 2 MiB is unmapped at once; under
+`MLX_LEAK_CHECK=1` the debug allocator has the heap instead); a task is
+spawned on a scope that its thread has open; `Turns.turn` (the table
+above). They begin with the program's first scope. The reports say, with
+the variable or without, that the thread ran a task or a parallel loop
+and where it was spawned or begun, whose values' arena an address is in,
+and with it what a register full of 0xa5 is. *Not built*: frozen objects'
+pages read-only on Linux: a frozen value's handle count lies in the
+value's own block (std/src/owned/block.mlx), which every clone writes.
 
 ## 8. The native calls
 
@@ -1312,6 +1435,12 @@ in IF 12.
     step (F5, F10).
 14. **IF 1, IF 12**: the step names; IF 12 closes the eleven points for
     the runtime side and lists eleven for the language side.
+
+### Step 26, the pool (built 2026-12-29)
+
+1. **IF 5.1a** is new: the pool's raw interface as built, for the seam
+   under 5.1's typed API.
+2. **IF 7's debug runs** say what is built and its bounds.
 
 ### Proposed by G2's review (its follow-up; not decided, no gate passed)
 

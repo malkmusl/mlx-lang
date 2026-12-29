@@ -1,0 +1,190 @@
+// The ranges of parallel_* (docs/internals/threads/SMART-RUNTIME.md 2.7):
+// items 0 to count, cut lazily. A thread that works on a range takes a
+// grain of items at a time from its lower end; between two grains, when
+// more than a grain is left and somebody would take it (its deque is
+// empty, or a worker looks for work), it pushes the upper half as a job
+// and goes on with the lower. What nobody took it runs itself at the end,
+// the newest half first, which is the one next to its own.
+//
+// A range may gather one value (parallel_reduce): every thread's part
+// folds its items into a value of its own, which starts as the identity,
+// and the parts are merged in the order of the items: for an operation
+// that is associative the result is that of a loop.
+const locals = @import("./local.mlx")
+const jobs = @import("./job.mlx")
+const pool = @import("./pool.mlx")
+const tree = @import("./tree.mlx")
+const time = @import("../../bootstrap/time.mlx")
+
+// The items `low` to `high` run, in their order; what they gather is
+// folded into the value at `into`. 0, or an error's number: the items
+// after it are not run. (It puts the arena back after each item itself,
+// `unwind`; the range does after each grain.)
+pub const Items = fn(context: usize, low: usize, high: usize, into: usize) -> u32
+// The value at `into` made the identity.
+pub const Begin = fn(context: usize, into: usize) -> void
+// The value at `from` (of later items) folded into the one at `into`.
+pub const Merge = fn(context: usize, into: usize, from: usize) -> void
+
+pub const Range = struct {
+    items: Items
+    context: usize              // the caller's, used where it is: the call joins before it returns
+    count: usize
+    grain: usize                // items at a time; 0: chosen here
+    gathers: usize              // the bytes of the value each part gathers (0: none)
+    begin: ?Begin
+    merge: ?Merge
+    into: usize                 // where the range's value goes
+    site: usize
+    scope: usize                // set here
+    mistake: u32
+    reserved: u32
+}
+
+// Until it is known what an item costs: a grain is this much work at
+// most, and a range that ends within PROBE costs no job.
+const GRAIN_TIME: usize = 50000
+const PROBE: usize = 10000
+
+const Piece = struct {
+    range: usize
+    low: usize
+    high: usize
+}
+
+inline fn at(address: usize) -> *Range { unsafe { return @ptrFromInt(*Range, address) } }
+
+// Every item run, or those a cancel or an error left: the first error's
+// number, 0 for none. Whether the scope around the call was cancelled
+// its code sees at its next check point, or at a wait that ends.
+pub blocking(join) fn run(range: *Range) -> u32 {
+    // (The scope is a value of the arena's: back at once.)
+    const address = locals.mine()
+    if address == 0 { return runUnder(range, 0) }
+    const before = locals.mark(locals.at(address))
+    const mistake = runUnder(range, address)
+    locals.putBack(locals.at(address), before)
+    return mistake
+}
+
+noinline blocking(join) fn runUnder(range: *Range, address: usize) -> u32 {
+    range.*.mistake = 0
+    if range.*.gathers != 0 { range.*.begin.?(range.*.context, range.*.into) }
+    if range.*.count == 0 { return 0 }
+    var scope: tree.Scope = undefined
+    tree.open(&scope, address, false, 0)
+    range.*.scope = @intFromPtr(&scope)
+    if address == 0 {
+        range.*.mistake = range.*.items(range.*.context, 0, range.*.count, range.*.into)
+    } else {
+        const local = locals.at(address)
+        const outer = local.*.loop
+        local.*.loop = range.*.site
+        const low = if range.*.grain == 0 { probe(local, range, &scope) } else { 0 }
+        if low < range.*.count { part(local, range, &scope, low, range.*.count, range.*.into) }
+        local.*.loop = outer
+    }
+    _ = pool.close(&scope, false)
+    return range.*.mistake
+}
+
+// No grain given: the first items run here, one and then twice as many
+// and so on, until PROBE has passed: what they cost says the grain. (A
+// short loop is over by then.) The items run.
+fn probe(local: *locals.Local, range: *Range, scope: *tree.Scope) -> usize {
+    const before = locals.mark(local)
+    const started = time.monotonicNanoseconds()
+    var low: usize = 0
+    var next: usize = 1
+    while low < range.*.count {
+        if tree.isCancelled(scope) || tree.late(scope) { return range.*.count }
+        const left = range.*.count - low
+        const taken = if left < next { left } else { next }
+        const mistake = range.*.items(range.*.context, low, low + taken, range.*.into)
+        locals.putBack(local, before)
+        low += taken
+        if mistake != 0 {
+            range.*.mistake = mistake
+            return range.*.count
+        }
+        const passed = time.monotonicNanoseconds() - started
+        if passed >= PROBE {
+            var grain = low * GRAIN_TIME / passed
+            const share = range.*.count / (8 * (pool.workerTarget() + 1))
+            if grain > share { grain = share }
+            range.*.grain = if grain == 0 { 1 } else { grain }
+            return low
+        }
+        next = next * 2
+    }
+    return low
+}
+
+// The items `low` to `high` on this thread, but for the halves others
+// take meanwhile; what they gather goes to `into`.
+fn part(local: *locals.Local, range: *Range, scope: *tree.Scope, first: usize, last: usize, into: usize) -> void {
+    const before = locals.mark(local)
+    const grain = range.*.grain
+    var owner = pool.placeFor(local)
+    var low = first
+    var high = last
+    var halves: usize = 0
+    while low < high {
+        if tree.isCancelled(scope) || tree.late(scope) { break }
+        if high - low > grain && owner != 0 && pool.wanted(owner) {
+            const middle = low + (high - low) / 2
+            const half = push(local, range, scope, owner, middle, high)
+            if half != 0 {
+                jobs.at(half).*.next = halves
+                halves = half
+                high = middle
+                continue
+            }
+            // (No memory for its record: this part goes on whole, without
+            // asking the system again after each piece.)
+            owner = 0
+        }
+        const end = if high - low > grain { low + grain } else { high }
+        const mistake = range.*.items(range.*.context, low, end, into)
+        locals.putBack(local, before)
+        if mistake != 0 {
+            fail(range, scope, mistake)
+            break
+        }
+        low = end
+    }
+    while halves != 0 {
+        const half = jobs.at(halves)
+        halves = half.*.next
+        if pool.joinHalf(local, half) == jobs.DONE && range.*.gathers != 0 {
+            range.*.merge.?(range.*.context, into, half.*.result)
+            locals.putBack(local, before)
+        }
+        pool.giveHalf(half)
+    }
+}
+
+fn push(local: *locals.Local, range: *Range, scope: *tree.Scope, owner: usize, low: usize, high: usize) -> usize {
+    const before = locals.mark(local)
+    var piece = Piece.{ .range = @intFromPtr(range), .low = low, .high = high }
+    var work = jobs.Work.{ .run = runPiece, .context = @intFromPtr(&piece), .contextSize = @sizeOf(Piece), .result = 0, .resultSize = range.*.gathers, .drop = 0, .dropResult = 0, .site = range.*.site, .reads = 1 }
+    const half = pool.pushHalf(local, owner, scope, &work)
+    locals.putBack(local, before)
+    return half
+}
+
+fn runPiece(context: usize, result: usize) -> u32 {
+    unsafe {
+        const piece = @ptrFromInt(*const Piece, context)
+        const range = at(piece.*.range)
+        if range.*.gathers != 0 { range.*.begin.?(range.*.context, result) }
+        part(locals.at(locals.mine()), range, tree.at(range.*.scope), piece.*.low, piece.*.high, result)
+    }
+    return 0
+}
+
+// The first error is the range's, and no items are begun after it.
+fn fail(range: *Range, scope: *tree.Scope, mistake: u32) -> void {
+    _ = @cmpxchgStrong(u32, &range.*.mistake, 0, mistake, acq_rel, monotonic)
+    _ = tree.cancel(scope)
+}

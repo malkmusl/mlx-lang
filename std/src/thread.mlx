@@ -32,6 +32,9 @@ const sync = @import("./sync.mlx")
 const turns_module = @import("./turns.mlx")
 const time = @import("../bootstrap/time.mlx")
 const blocks = @import("../bootstrap/thread_block.mlx")
+const ends = @import("./shared/ends.mlx")
+const heap = @import("./heap.mlx")
+const host = @import("../bootstrap/os/host.mlx")
 
 pub const SpawnError = error { OutOfMemory, TooManyThreads, TooManyRegions }
 
@@ -46,6 +49,7 @@ pub const Turns = struct {
     }
 
     pub fn turn(self: *Turns) -> void {
+        if ends.beforeTurn != null { ends.beforeTurn.?(self.*.state.mark) }
         turns_module.turnThread(&self.*.state)
     }
 
@@ -278,6 +282,40 @@ fn takePair(stackSize: usize, span: usize, failed: *Spawned) -> usize {
     return key
 }
 
+// The moments of a fork (host.mlx's aroundFork).
+pub const FORK_BEFORE: u32 = 0
+pub const FORK_PARENT: u32 = 1
+pub const FORK_CHILD: u32 = 2
+
+// What std.task's pool does at them (null in a program without one).
+pub var poolsFork: ?fn(moment: u32) -> void = null
+var held: ?fn(moment: u32) -> void = null
+
+// A fork's child has one thread, a copy of the caller. What another one
+// was in the middle of stays so in the child for good, so std's own words
+// are taken first: the pool's, the registry, the heap's. (Theirs in that
+// order, as everywhere: the pool starts threads under its word.) The
+// other threads' pairs stay taken in the child: what the caller works on
+// may lie in their arenas.
+fn aroundFork(moment: u32) -> void {
+    if moment == FORK_BEFORE {
+        const pool = poolsFork
+        if pool != null { pool.?(moment) }
+        sync.lockWord(&registry)
+        held = pool
+        heap.holdForFork()
+        return
+    }
+    heap.letGoAfterFork()
+    const pool = held
+    if moment == FORK_CHILD {
+        const block = current()
+        if block != null { block.?.*.id = os.selfId() }
+    }
+    sync.unlockWord(&registry)
+    if pool != null { pool.?(moment) }
+}
+
 // Starts a thread: Spawned.started and the thread in `into`, or why not
 // (with nothing changed: an arena above 64 TiB + 8 asks the system
 // nothing).
@@ -299,7 +337,11 @@ pub unsafe fn spawnRawInto(start: Start, into: *RawThread) -> Spawned {
     if key == MOST_THREADS { return failed }
     const pair = unsafe { @ptrCast(*Pair, &pairs[key]) }
     // From the first spawn the closure reaches a std thread's block.
-    if blocks.threadBlock == null { blocks.threadBlock = blockAddress }
+    if blocks.threadBlock == null {
+        blocks.holder = holder
+        blocks.threadBlock = blockAddress
+        host.aroundFork(aroundFork)
+    }
     if span == 0 {
         pair.*.arena = start.arenaBase
         pair.*.arenaEnd = start.arenaEnd
@@ -354,6 +396,13 @@ fn run(key: usize) -> usize {
             block.*.contextLength = 0
             @ptrFromInt(*sync.Parked, base + blocks.PARK_AT).* = sync.Parked.init()
             @ptrFromInt(*sync.Held, base + blocks.HELD_AT).* = sync.Held.init()
+            // (std.task's words and the heap's cache: a kept pair holds
+            // the last thread's.)
+            var cleared = base + blocks.TASK_AT
+            while cleared < base + blocks.CONTEXT_AT {
+                @ptrFromInt(*usize, cleared).* = 0
+                cleared += 8
+            }
             // (The name the spawner gave it, for the system's lists too:
             // one call, and none for a thread without a name.)
             if block.*.name[0] != 0 { os.setName(&block.*.name) }
@@ -370,6 +419,12 @@ fn run(key: usize) -> usize {
     // (Each time: the kernel's record of it is the thread's.)
     if os.SIGNAL_STACK != 0 { os.useSignalStack(pair.*.stack - os.SIGNAL_STACK) }
     pair.*.entry(pair.*.argument)
+    // (On its own arena alone: a thread on another's has no block, and so
+    // nothing kept for it.)
+    if pair.*.span != 0 {
+        if ends.atEnd != null { ends.atEnd.?() }
+        if ends.giveBack != null { ends.giveBack.?() }
+    }
     return 0
 }
 
@@ -466,6 +521,20 @@ pub fn setName(name: []const u8) -> void {
     const block = current()
     if block != null { block.?.*.name = bytes }
     os.setName(&bytes)
+}
+
+// The block of the thread in whose arena `address` lies, one whose thread
+// ended among them (its pair is kept); 0: none.
+fn holder(address: usize) -> usize {
+    const count = @atomicLoad(usize, &pairCount, acquire)
+    var key: usize = 0
+    while key < count {
+        const pair = unsafe { @ptrCast(*const Pair, &pairs[key]) }
+        const arena = pair.*.arena
+        if pair.*.span != 0 && address >= arena && address < arena + pair.*.span { return arena + BLOCK_AT }
+        key += 1
+    }
+    return 0
 }
 
 // The calling thread's name as the system has it, into `into` (zeros

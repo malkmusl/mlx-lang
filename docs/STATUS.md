@@ -1748,6 +1748,33 @@ for gate G1. The two traps' compile-time forms are step 25's, blocks for
 synchronizes them, and step 23's strict R5 will refuse them to a task.
 `Region.receiveFrom` and `PiMutex` are `unsafe fn`s.
 
+## Smart Threads, phase C: step 26, S3, the pool itself (behind a raw interface)
+
+docs/internals/threads/SMART-THREADS.md 4.4, step 26 ("Step 26 as built,
+the pool itself"), SMART-INTERFACE.md 5.1a (the interface), 2026-12-29.
+**Run on the Linux host only**: it builds for brixOS and has not run
+there. No program uses it yet: tasks in the language come with steps 20
+to 25, whose serial `std.task` is to call it.
+
+- `std/src/task/`: workers started on demand and retired after a second
+  parked, a deque of jobs each, the park protocol, joins that help,
+  scopes with cancellation, `parallel_*` cut while somebody looks for
+  work. On aarch64 there is no pool.
+- `std.shared.heap` keeps free blocks for each thread.
+- `MLX_THREAD_CHECK=1`: debug runs (spec/04-stdlib/thread.xml).
+- A program ends when `main` returns, whatever threads it has (mlx4's
+  start code calls `exit_group`).
+- `tools/check_std_task.sh` (tests 955 to 963,
+  `tests/threads/task_checks.mlx`); `tests/threads/task_costs.mlx`
+  measures.
+
+**What is not there.** The typed API, the ports of the video decoders and
+the splash screen, the speedup threshold with Nebula's blur (decision
+5.14), priorities and groups (step 32). std's own calls that wait in the
+kernel do not tell the pool: a cancel does not end them and no other
+worker is brought for them. The frozen objects' read-only pages of the
+debug runs.
+
 ## brixOS kernel: the graphics card's power (stage 8, RX 580)
 
 Nothing of this section has run on the real card yet: it is built and

@@ -1,0 +1,321 @@
+// The scope tree and cancellation (docs/internals/threads/SMART-RUNTIME.md
+// 2.6, SMART-INTERFACE.md 5.1).
+//
+// A scope lies in the frame that opened it and is a child of the scope
+// its thread was in: a child links itself into its parent's list when it
+// opens and out when it closes, under the parent's word. The words nest
+// from the top down: a walk holds a scope's word while it takes a child's
+// (a child's frame lies in another thread's stack, and is there as long
+// as the child cannot unlink). Nothing is waited for and nothing is
+// called out while one is held.
+//
+// A cancel marks the scope and every scope below it: whoever sets a
+// scope's cancel word (a compare-exchange: one thread wins) walks down.
+// A scope that opens meanwhile is seen by the walk or sees the word when
+// it links. Then the canceller ends the waits under the marked scopes: a
+// thread that waits in the kernel, or for another thread, stands in its
+// scope's list of waiters.
+//
+// A cancel is delivered to a job once. Where std answers "cancelled" to
+// code under a cancelled scope it notes that the code was told
+// (Local.told); what a told job still runs is cleanup, and cleanup may
+// wait: its waits are plain ones, and a scope it opens is a root of its
+// own, which the cancel it was told of does not reach.
+const locals = @import("./local.mlx")
+const system = @import("./system.mlx")
+const parking = @import("../sync/park.mlx")
+const words = @import("../sync/word.mlx")
+const time = @import("../../bootstrap/time.mlx")
+
+pub const Scope = struct {
+    word: u32                   // the lock of the two lists below
+    cancelled: u32              // 1: cancelled
+    parent: usize               // the scope it is linked into (0: a root)
+    nextSibling: usize          // in the parent's list, under its word
+    previousSibling: usize
+    firstChild: usize
+    firstWaiter: usize          // the threads that wait under it (local.mlx's Locals)
+    deadline: usize             // monotonic nanoseconds: its own or its parent's, the nearer (0: none)
+    jobs: usize                 // its unjoined jobs, newest first (the opening thread's)
+    local: usize                // the opening thread's Local (0: a foreign thread)
+    outer: usize                // the scope that thread was in
+    outerTold: u32
+    failFast: u32               // 1: a job's error cancels the scope
+    failures: u32               // jobs that failed
+    slot: u32                   // the outside slot it gives back at its end, and 1 (0: none)
+}
+
+pub inline fn at(address: usize) -> *Scope { unsafe { return @ptrFromInt(*Scope, address) } }
+
+inline fn lockOf(scope: *Scope) -> @shared(*u32) { unsafe { return @ptrCast(@shared(*u32), &scope.*.word) } }
+
+pub inline fn isCancelled(scope: *Scope) -> bool { return @atomicLoad(u32, &scope.*.cancelled, acquire) != 0 }
+
+// The scope begins, on the thread of `local` (0: a foreign thread): from
+// here it is that thread's scope.
+pub fn open(scope: *Scope, local: usize, failFast: bool, deadline: usize) -> void {
+    scope.*.word = 0
+    scope.*.cancelled = 0
+    scope.*.parent = 0
+    scope.*.nextSibling = 0
+    scope.*.previousSibling = 0
+    scope.*.firstChild = 0
+    scope.*.firstWaiter = 0
+    scope.*.deadline = deadline
+    scope.*.jobs = 0
+    scope.*.local = local
+    scope.*.outer = 0
+    scope.*.outerTold = 0
+    scope.*.failFast = if failFast { 1 } else { 0 }
+    scope.*.failures = 0
+    scope.*.slot = 0
+    if local == 0 { return }
+    const mine = locals.at(local)
+    scope.*.outer = mine.*.scope
+    scope.*.outerTold = mine.*.told
+    if mine.*.scope != 0 && mine.*.told == 0 {
+        const parent = at(mine.*.scope)
+        words.lockWord(lockOf(parent))
+        const next = parent.*.firstChild
+        scope.*.parent = mine.*.scope
+        scope.*.nextSibling = next
+        if next != 0 { at(next).*.previousSibling = @intFromPtr(scope) }
+        parent.*.firstChild = @intFromPtr(scope)
+        if isCancelled(parent) { scope.*.cancelled = 1 }
+        if parent.*.deadline != 0 && (deadline == 0 || parent.*.deadline < deadline) { scope.*.deadline = parent.*.deadline }
+        words.unlockWord(lockOf(parent))
+    }
+    mine.*.told = 0
+    mine.*.scope = @intFromPtr(scope)
+}
+
+// The scope ends (every job of it has ended): its thread is back in the
+// scope it was in. `answers`: the caller hands "cancelled" on when the
+// outer scope's cancel ended this one, so its thread was told. (A
+// parallel loop answers nothing: the code after it is told at its next
+// check point, and until then its waits are ones the cancel ends.)
+pub fn close(scope: *Scope, answers: bool) -> void {
+    if scope.*.parent != 0 {
+        const parent = at(scope.*.parent)
+        words.lockWord(lockOf(parent))
+        const next = scope.*.nextSibling
+        const previous = scope.*.previousSibling
+        if next != 0 { at(next).*.previousSibling = previous }
+        if previous != 0 { at(previous).*.nextSibling = next } else { parent.*.firstChild = next }
+        words.unlockWord(lockOf(parent))
+    }
+    if scope.*.local == 0 { return }
+    const mine = locals.at(scope.*.local)
+    mine.*.scope = scope.*.outer
+    mine.*.told = scope.*.outerTold
+    if answers && scope.*.parent != 0 && isCancelled(scope) && isCancelled(at(scope.*.parent)) { mine.*.told = 1 }
+}
+
+// Cancels `scope` and what is below it, and ends the waits there: whether
+// this call was the one that did. (The scope is open while this runs: its
+// caller is its body, or one of its jobs.)
+pub fn cancel(scope: *Scope) -> bool {
+    if !@cmpxchgStrong(u32, &scope.*.cancelled, 0, 1, seq_cst, monotonic).0 { return false }
+    words.lockWord(lockOf(scope))
+    const waiters = markBelow(scope)
+    words.unlockWord(lockOf(scope))
+    if waiters { endWaits(scope) }
+    return true
+}
+
+// With the scope's word held: every scope below it marked; whether any
+// thread waits under one of them. (One that is marked already has a
+// canceller of its own, which walks from there.)
+fn markBelow(scope: *Scope) -> bool {
+    var waiters = scope.*.firstWaiter != 0
+    var child = scope.*.firstChild
+    while child != 0 {
+        const below = at(child)
+        if @cmpxchgStrong(u32, &below.*.cancelled, 0, 1, seq_cst, monotonic).0 {
+            words.lockWord(lockOf(below))
+            if markBelow(below) { waiters = true }
+            words.unlockWord(lockOf(below))
+        }
+        child = below.*.nextSibling
+    }
+    return waiters
+}
+
+// A wait the canceller ends: what to send and where. (Copied out under
+// the words, sent after they were let go.)
+const Ending = struct {
+    word: usize                 // the wait word (a kernel wait) or the park word
+    id: u32
+    ticket: u32                 // 0: a park word, granted CANCELLED already, to be woken
+}
+
+const AT_ONCE: usize = 32
+const FIRST_LOOK: usize = 256
+const NEXT_LOOK: usize = 50000
+const LONGEST_LOOK: usize = 10000000
+
+// Ends the waits under `scope` and what is below it. Where an alert can
+// be lost (Linux: a signal that lands before the call it was to end) the
+// waits are looked at again until none is left, first after a short spin,
+// then after 50 us, and each time after twice as long, 10 ms at most: a
+// waiter leaves its call at a signal that finds it there, and reads the
+// cancel word before it enters one.
+fn endWaits(scope: *Scope) -> void {
+    var endings: [32]Ending = undefined
+    var never: u32 = 0
+    var round: u32 = 1
+    var pause: usize = NEXT_LOOK
+    while true {
+        var sent: usize = 0
+        while true {
+            var count: usize = 0
+            words.lockWord(lockOf(scope))
+            gather(scope, &endings, &count, round)
+            words.unlockWord(lockOf(scope))
+            var one: usize = 0
+            while one < count {
+                const ending = &endings[one]
+                if ending.*.ticket == 0 {
+                    system.wake(unsafe { @ptrFromInt(*u32, ending.*.word) }, 1)
+                } else {
+                    system.alert(ending.*.id, ending.*.word, ending.*.ticket)
+                    sent += 1
+                }
+                one += 1
+            }
+            if count < AT_ONCE { break }
+        }
+        if !system.ALERTS_ARE_LOST || sent == 0 { return }
+        if round == 1 {
+            var turns: usize = 0
+            while turns < FIRST_LOOK {
+                @pause()
+                turns += 1
+            }
+        } else {
+            unsafe { system.wait(&never, 0, time.monotonicNanoseconds() + pause) }
+            pause = if pause < LONGEST_LOOK / 2 { pause * 2 } else { LONGEST_LOOK }
+        }
+        round += 1
+    }
+}
+
+// With the scope's word held: up to AT_ONCE waits not seen in this round.
+fn gather(scope: *Scope, endings: *[32]Ending, count: *usize, round: u32) -> void {
+    var waiter = scope.*.firstWaiter
+    while waiter != 0 && count.* < AT_ONCE {
+        const local = locals.at(waiter)
+        if local.*.waitRound != round {
+            local.*.waitRound = round
+            const ending = &endings.*[count.*]
+            if local.*.waitRecord != 0 {
+                // A wait for another thread: a grant or this cancel, by one
+                // compare-exchange (std.sync's park.mlx).
+                const record = unsafe { @ptrFromInt(*parking.Parked, local.*.waitRecord) }
+                if @cmpxchgStrong(u32, &record.*.state, parking.WAITING, parking.CANCELLED, acq_rel, acquire).0 {
+                    ending.*.word = @intFromPtr(&record.*.state)
+                    ending.*.id = 0
+                    ending.*.ticket = 0
+                    count.* += 1
+                }
+            } else {
+                ending.*.word = @intFromPtr(&local.*.waitWord)
+                ending.*.id = local.*.id
+                ending.*.ticket = @atomicLoad(u32, &local.*.waitWord, acquire)
+                if ending.*.ticket != 0 { count.* += 1 }
+            }
+        }
+        waiter = local.*.waitNext
+    }
+    var child = scope.*.firstChild
+    while child != 0 && count.* < AT_ONCE {
+        const below = at(child)
+        words.lockWord(lockOf(below))
+        gather(below, endings, count, round)
+        words.unlockWord(lockOf(below))
+        child = below.*.nextSibling
+    }
+}
+
+// The thread of `local` is about to wait: it stands among its scope's
+// waiters from here (its wait word, or its park record, is set already).
+pub fn enterWait(local: *locals.Local) -> void {
+    const scope = at(local.*.scope)
+    local.*.waitScope = local.*.scope
+    local.*.waitRound = 0
+    local.*.waitPrevious = 0
+    words.lockWord(lockOf(scope))
+    const next = scope.*.firstWaiter
+    local.*.waitNext = next
+    if next != 0 { locals.at(next).*.waitPrevious = @intFromPtr(local) }
+    scope.*.firstWaiter = @intFromPtr(local)
+    words.unlockWord(lockOf(scope))
+}
+
+pub fn leaveWait(local: *locals.Local) -> void {
+    const scope = at(local.*.waitScope)
+    words.lockWord(lockOf(scope))
+    const next = local.*.waitNext
+    const previous = local.*.waitPrevious
+    if next != 0 { locals.at(next).*.waitPrevious = previous }
+    if previous != 0 { locals.at(previous).*.waitNext = next } else { scope.*.firstWaiter = next }
+    words.unlockWord(lockOf(scope))
+    local.*.waitScope = 0
+    local.*.waitNext = 0
+    local.*.waitPrevious = 0
+}
+
+// In a forked child: the scopes its one thread is in, and those above,
+// without what threads that are not there held or left in them, their
+// words, their waits and the scopes they had opened.
+pub fn alone(local: *locals.Local) -> void {
+    var below: usize = 0
+    var open = local.*.scope
+    while open != 0 {
+        const scope = at(open)
+        keepOwn(scope, @intFromPtr(local), below)
+        below = open
+        open = if scope.*.parent != 0 { scope.*.parent } else if scope.*.local == @intFromPtr(local) { scope.*.outer } else { 0 }
+    }
+}
+
+// (A scope lies in its opener's frame until it is out of its parent's
+// list, so the list's frames are all there. One of the thread's own can
+// lie off the way up: a join it was in helped with a job of an outer one.)
+fn keepOwn(scope: *Scope, local: usize, below: usize) -> void {
+    var next = scope.*.firstChild
+    scope.*.word = 0
+    scope.*.firstWaiter = 0
+    scope.*.firstChild = 0
+    while next != 0 {
+        const child = next
+        next = at(child).*.nextSibling
+        if at(child).*.local != local && child != below { continue }
+        const first = scope.*.firstChild
+        at(child).*.previousSibling = 0
+        at(child).*.nextSibling = first
+        if first != 0 { at(first).*.previousSibling = child }
+        scope.*.firstChild = child
+        if child != below { keepOwn(at(child), local, 0) }
+    }
+}
+
+// Whether the scope's deadline has passed: then it is cancelled here.
+pub fn late(scope: *Scope) -> bool {
+    if scope.*.deadline == 0 || time.monotonicNanoseconds() < scope.*.deadline { return false }
+    _ = cancel(scope)
+    return true
+}
+
+// Whether the running code's scope is cancelled (its deadline looked at,
+// where it has one): the caller hands that answer on, so the code was
+// told.
+pub fn checkpoint(address: usize) -> bool {
+    if address == 0 { return false }
+    const local = locals.at(address)
+    if local.*.scope == 0 { return false }
+    const scope = at(local.*.scope)
+    if !isCancelled(scope) && !late(scope) { return false }
+    local.*.told = 1
+    return true
+}

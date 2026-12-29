@@ -592,6 +592,21 @@
 #                                       through dbus.loop: period timers
 #                                       against the clock, the stop handle,
 #                                       who holds a sound card
+#   tests/955_task_pool_jobs_runtime.mlx    std.task's pool through its
+#   tests/956_task_scopes_cancel_runtime.mlx  raw interface: jobs, scopes
+#   tests/957_task_pool_workers_runtime.mlx  and their cancel, workers,
+#   tests/958_task_ranges_runtime.mlx   parallel loops (several runs and
+#                                       the debug runs:
+#                                       tools/check_std_task.sh)
+#   tests/960_task_pool_process_runtime.mlx  the pool in its process: signals,
+#                                       forks
+#   tests/961_task_pool_straits_runtime.mlx  a stopped thief, deep stacks, no
+#                                       memory
+#   tests/962_task_pool_storm_runtime.mlx  everything at once, and the
+#                                       process's end in it
+#   tests/963_task_deque_runtime.mlx    the pool's deque under thieves
+#   tests/959_shared_heap_cache_runtime.mlx  std.shared.heap's cache of
+#                                       free blocks a thread
 #   tests/387_hash_map_runtime.mlx      std.HashMap, std.AutoHashMap,
 #   tests/388_array_list_runtime.mlx    std.StringHashMap, std.ArrayList and
 #   tests/389_hash_set_runtime.mlx      std.AutoHashSet under the leak check
@@ -949,6 +964,15 @@ run 783_kernel_system_program_runtime "which programs are brixOS's own (system_p
 run 785_bus_rights_runtime "what only the system's own programs have on MLXIPC (projects/desktop/ipc/policy.mlx): the desktop's services' names and the permissions notifications.manage, login.power and ipc.manage are the table's program's when it is one of the system's own, not a name's, a sandboxed app's or another system program's; the user's own rules take them away and cannot give them; a granted program has them; with the gate off all is as before; std.appid's beside and systemProgram on this process"
 run 944_notification_fate_runtime "a notification's bubble at a tick of beacon's (fate.mlx): dismissed a millisecond after the tick read the clock, it fades out from then on, and beacon goes on"
 run 949_init_durations_runtime "a service file's durations: the units, and a number of any length is the longest there is"
+run 955_task_pool_jobs_runtime "std.task's pool: 10^6 jobs in batches, taken by whichever thread, each result there once; joins that help inside recursion; contexts and results of every size, moved in and out; records used again and none left out"
+run 956_task_scopes_cancel_runtime "std.task's scopes: a cancel reaches every scope below and is told once, a job that never began dropped before it ends, a cut parallel loop telling nobody; the first error by order, one that cancels and one that does not; deadlines, and what a call brought at one handed on; waits in the kernel and for another thread ended from their first instruction on"
+run 957_task_pool_workers_runtime "std.task's workers: retired and started again, never above the bound, one more for each that waits in the kernel, woken for work and not for more, a job spawned at any step of a worker's way to its park run, one that ends as its joiner parks waking it; joins across threads that own no deque; 24 outside threads on 16 slots; one processor"
+run 958_task_ranges_runtime "std.task's parallel loops: every item once whatever the grain, sums and lists in the items' order, the first error ends it, rows within rows, the arena back after each run, with workers and with none"
+run 959_shared_heap_cache_runtime "std.shared.heap's cache a thread: blocks zeroed, aligned and apart among six threads that free each other's, the live bytes exact when they ended, 150 threads in turn on the first one's slabs, a heap emptied under it"
+run 960_task_pool_process_runtime "std.task's pool in its process: a worker takes none of the process's signals and still hears a cancel, whatever mask it was started with, and one that comes late does not end the call after it; a shorter time for parked workers holds for those parked already; forks while the other threads take and free blocks, queue jobs and park: the child's heap, pool, scopes and cancel"
+run 961_task_pool_straits_runtime "std.task's pool in straits: a thief stopped between its two compare-exchanges while its job's record is used thousands of times runs nothing; entries of joined jobs left in a deque are not run again; a joiner deep in its stack helps with nothing, on a main thread with a small stack too; a job queued while a joiner parks gets another worker; without memory for threads tasks run at their spawn, without any for records a loop goes on whole"
+run 962_task_pool_storm_runtime "std.task's pool under everything at once: seven threads that spawn, more workers than processors and their number changing, thieves that stop with an entry in their hand, batches, loops, cancelled trees of scopes and kernel waits, every result right and nothing left at the end; then the process ends in the middle of it, by its main thread, a worker or another thread"
+run 963_task_deque_runtime "the task pool's deque alone: its owner pops two or three entries under three thieves, four million times, and fills 300 deques through two grows: each entry taken once, none lost"
 run 910_resonance_system_runtime "what resonance asks of the system it runs on (projects/desktop/audio/system.mlx) through the loop it runs on (dbus.loop), built for the host: a period timer readable by its token and not before its period; however the reads fall, what it says it fired adds up to the periods that passed by the clock (none early, none lost, a pause of several periods caught up in one read); what fired before timerTaken dropped; two timers apart; closed, nothing wakes the loop; no period no timer, a period past the clock's end one that never comes; INT and TERM on the stop handle, each said once; who holds something the process that has it open, by its name from /proc, cut to the room given, nobody what nobody has; ALSA's cards and PulseAudio apps Linux's"
 run 786_compositor_lock_hotkey_runtime "the compositor's lock hotkey under keyboard-shortcuts-inhibit (windows.mlx, keyboardKey, built for the host): a window that took the hotkeys gets Super and the other hotkeys, the lock hotkey still runs the locker and does not reach the window, Super does not stay held; without an inhibitor as ever"
 run 890_card_canvas_kernels_runtime "Voyager's card canvas's kernels (projects/webkit/port/mlx/card), compiled by our Vulkan driver's shader compiler and run in the interpreter of the card's words, word for word the processor's reference: the sprite for every alpha, the quad through maps at chance with edges, masks and matrices, the blur against three boxes run"

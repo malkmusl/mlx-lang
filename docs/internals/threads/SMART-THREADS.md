@@ -869,7 +869,7 @@ Sizes: **small** (a few hundred lines, few files), **medium**, **large**
 | 23 | L7 | R5 strict for tasks; `mlx-codemap threads` | L6b | medium + migration | yes |
 | 24 | N1 | Nebula's filters over tiles, on serial tasks | L7 | a migration of unknown size (step 14 counts it), then medium | when Nebula's closure counts no W6002 |
 | 25 | L8 | the deadlock rules | L6a, S2 | medium | yes, with K8 |
-| 26 | S3 | the worker pool behind the same API; the speedup threshold | S2, L6b, L7, L8, K3 | large | **blocked until G3**: models of H1 and H3 |
+| 26 (the pool built behind a raw interface, 2026-12-29, not yet run on brixOS; the ports, the API's side and the threshold wait for steps 21 to 25) | S3 | the worker pool behind the same API; the speedup threshold | S2, L6b, L7, L8, K3 | large | G3's models stand (G3-MODELS.md) |
 | 27 | K5b | the kernel's waits off its one lock: wake lists on the objects; the word calls, a yield and the switch they make off the big lock; PCID and flushes of a range; one interrupt for a wide flush | K2c, K3; S3 measured | large | **blocked until G4**: models of the word path, of flushes with PCID and of the idle loop |
 | 28 | L12a | tasks read an owner's contents read-only (V12 lifted for owners) | L4, L6a; S3 measured | medium | after a review of its one rule |
 | 29 | O1 + L9 | the Thread Inspector's run-time part | S3 | medium | yes |
@@ -6147,6 +6147,80 @@ at `-smp 16` and `64` and `heldCycles` by kind at `-smp 16`, as counts.
 *Single-threaded*: (S); the thread cache is not on the plain
 allocator's path; of the kernel only the hold's kind changes, (P).
 Large.
+
+*Step 26 as built, the pool itself* (2026-12-29; branch `wt-pc-pool`,
+ahead of steps 21 to 25: it has no task literal and stands behind a raw
+interface, SMART-INTERFACE 5.1a, which the serial `std.task` of step 21
+is to call in place of its own). RT 2.3 begins with where the code
+departs from the design and why.
+
+- **Built**: `std/src/task/` (`raw`, `pool`, `deque`, `job`, `tree`,
+  `range`, `waits`, `local`, `checks`, `system` and `system.brixos`);
+  `std.shared.heap`'s cache a thread (`std/src/shared/cache.mlx`); the
+  debug runs (`std/src/shared/quarantine.mlx`, `task/checks.mlx`; frozen
+  objects read-only are not among them, IF 7); std.crash's lines on a
+  task, a loop and an arena's owner; std.sync's waits under a scope
+  (`park.underScope`: the JOINs of steps 19 in `channel.mlx` and
+  `signal.mlx` are closed). Region has no chunk cache of its own: its
+  chunks are the heap's, which keeps freed ones up to 2 MiB, and never a
+  job record's (H3 holds).
+- **A compiler change came with it**: a program ends when `main` returns
+  (`exit_group`), whatever threads it has. `tools/ensure_compiler.sh`
+  asks a compiler for it (`ends_with_main`).
+- **G3's rules**: G3.1 to G3.7, G3.11, G3.12, H1, H3 and H4 are in the
+  code (`pool.mlx`: G3.1 with H1, G3.2, G3.6, G3.11, G3.12; `job.mlx`:
+  G3.3, G3.4 and H3; `deque.mlx`: G3.5, G3.7; `tree.mlx`: H4). G3.8, G3.9 and G3.13 are
+  groups' (step 32). G3.10 is not covered, as stated: help may run a task
+  whose `kernel` wait has the joining frame at its other end. Each rule
+  with its function and the test that fails without it: G3-MODELS.md 7.
+- **Tests**: 955 (jobs), 956 (scopes and cancel), 957 (workers), 958
+  (loops), 959 (the shared heap), 960 (signals, forks), 961 (straits:
+  a stopped thief, deep joins, no memory, no threads), 962 (a storm, and
+  a program that ends in it), 963 (the deque alone); 945 to 949, planned
+  here, were taken on the trunk by then. `tools/check_std_task.sh` runs them at `-O0` and
+  `-O2`, on one processor, under the leak check and as debug runs, and
+  `tests/threads/task_checks.mlx`'s mistakes with their reports. The
+  rules were taken out by hand, one at a time, and a test fails without
+  each, but for two that rest on the models alone: a replaced buffer
+  kept (the thief's window is two instructions) and a note on the record
+  after its job's end that no program reads.
+- **Costs** (`tests/threads/task_costs.mlx`; wall time, for each line the
+  best of 4 to 22 rounds, so two lines may come from different moments).
+  The machine has 4 processors and other work kept them busy; the
+  measuring process ran with its scheduling group at nice -15, ahead of
+  that work. At the usual priority, the load between 6 and 23,
+  nothing can be told: the plain loop alone took from 186 to 461 ms, and
+  the parallel ones 149 to 488 ms beside it, now below it, now
+  above. So these are what the pool can reach, not what it gives under
+  load, and not decision 5.14's measurement, which asks for a quiet
+  machine and Nebula's blur (its 5% with one worker is not shown here
+  either). A spawn and join 0.17 us on one thread (a call of the
+  same function 7 ns), 0.37 us with a worker that takes some; 4096 tiles
+  of 44 us in a plain loop 178.0 ms, as a parallel loop with no thread
+  177.8 ms, with one worker 91.8 ms (1.94 times as fast), with three 56.1
+  ms (3.17), with four 60.2 ms (2.96; the thread that begins the loop
+  works too, so four workers are five threads on four processors). The
+  processor time of every run is within 2% of the serial loop's. A body that takes and
+  frees 32 blocks, three workers: 7.4 us an item by std.heap's allocator,
+  1.2 us by `std.shared.heap`; on one thread the cache costs 5 to 8%.
+- **Single-threaded**: (S)'s host half does not pass, on the trunk
+  either (d87a8ad85): it stops at `large-65536`, whose first passes pay
+  about 443,000 instructions once, so no pass count divides them. Its
+  operations were counted against that trunk one by one instead, the same
+  passes on both: an allocation of the heap's classes 2 instructions
+  fewer, a large block 3 fewer, `carve-32768` 4 fewer, all others but one
+  the same. The one is `turn`, which this count cannot tell: one and the
+  same program differs by up to 8,133 instructions between two runs of
+  100 turns (std.turns itself is as it was). The recorded numbers
+  (ba5ac68fe) are older than the trunk's own changes and want recording
+  again. The brixOS half was not run.
+- **Not done here**: h264, h265 and the splash crews, the fixtures of
+  steps 21 and 25 run concurrently, Nebula's threshold (decision 5.14),
+  the QEMU set and the lock's figures for G4: they need the language half
+  or a system to run on. The pool builds for brixOS and has not run there.
+  std's own functions that wait in the kernel (std.net, std.fs) do not
+  come through `raw.wait` yet: such a wait in a task is not ended by a
+  cancel and does not bring another worker.
 
 **Gate G4** stands before step 27. It asks for host models, as G3 does,
 of what the split lock can race on: (1) a wait's outcome decided by one

@@ -1,0 +1,1123 @@
+// The task pool (docs/internals/threads/SMART-RUNTIME.md 2.3 and 2.5):
+// workers that are started when work is there and end when none is, a
+// deque for each, the protocol by which a worker parks, and the join that
+// runs the job it waits for, or helps, or parks.
+//
+// What it promises about queued work: while a job is queued, a worker
+// looks for work, or a worker runs a job and looks when it ends, or a
+// wake or a start of a worker is on its way, or the job was run at its
+// spawn. The rules that make it true are numbered G3.1 to G3.13 in
+// docs/internals/threads/G3-MODELS.md, each with a model that fails
+// without it.
+//
+// The words of the pool: `state` (four counts of 16 bits: the workers
+// that are neither parked nor ended, those of them that are blocked, the
+// target, and the flags), `searching` (the workers that look for work),
+// and the parked stack under `stack`, its lock word. Every step below
+// that is "then" stores before it loads with a full barrier between (a
+// locked instruction, or a seq_cst store).
+//
+// A program reaches the pool through std.task; what is `pub` here is
+// between std's own modules (raw.mlx is the interface).
+const locals = @import("./local.mlx")
+const jobs = @import("./job.mlx")
+const deques = @import("./deque.mlx")
+const tree = @import("./tree.mlx")
+const system = @import("./system.mlx")
+const threads = @import("../thread.mlx")
+const words = @import("../sync/word.mlx")
+const crash = @import("../crash.mlx")
+const diagnostics = @import("../diagnostics.mlx")
+const checks = @import("./checks.mlx")
+const heap = @import("../heap.mlx")
+const ends = @import("../shared/ends.mlx")
+const time = @import("../../bootstrap/time.mlx")
+const pages = @import("../../bootstrap/os/pages.mlx")
+
+const Local = locals.Local
+const Job = jobs.Job
+const Scope = tree.Scope
+
+// The most workers a pool has (twice the most processors a system runs),
+// and the deques for threads that are no workers.
+pub const MOST_WORKERS: usize = 512
+pub const SLOTS: usize = 16
+const OWNERS: usize = 528
+// The slab of the threads that have no deque, under `common`'s word.
+const COMMON: usize = 528
+
+// The owner of a deque: a worker's place, or an outside slot. The table is
+// fixed: a thief may look at any of them at any time, whoever owns it by
+// then.
+pub const Owner = struct {
+    deque: deques.Deque
+    slab: jobs.Slab
+    number: u32
+    live: u32                   // a worker's place: 1 while a worker is counted in on it
+    parkWord: u32               // counts the wakes of the worker that parks here
+    stacked: u32                // 1: on the parked stack
+    seed: u32
+    ran: u32                    // jobs it ran, and how many of them were stolen or taken to help
+    stole: u32
+    helped: u32
+    signals: usize              // a worker's place: the signals the program blocks (system.mlx)
+    reserved: [6]u64
+}
+
+var owners: @shared([529]Owner) = undefined
+
+// The four counts of `state`, 16 bits each.
+const ACTIVE: u64 = 1
+const BLOCKED: u64 = 65536
+const TARGET: u64 = 4294967296
+const WORK: u64 = 281474976710656
+
+var state: @shared(u64) = 0
+var searching: @shared(u32) = 0
+
+// The parked stack and what is counted under its word.
+var stack: @shared(u32) = 0
+var parked: @shared([512]u32) = undefined
+var parkedCount: @shared(usize) = 0
+var live: @shared(u32) = 0          // workers counted in
+var running: @shared(u32) = 0       // threads that may still read a deque
+var places: @shared(u32) = 0        // workers' places used so far
+var bound: @shared(u32) = 0         // the most workers at once
+var refusals: @shared(u32) = 0      // starts the system refused
+// When it last did, 0 since the last that came (under `stack`). It is not
+// asked again for REFUSED_FOR nanoseconds: a program at a limit would pay
+// a mapping and a clone that fail at every spawn.
+var refusedAt: @shared(u64) = 0
+const REFUSED_FOR: u64 = 1000000
+
+// The outside slots in use (a bit each), and how many ever were.
+var slots: @shared(u32) = 0
+var slotsUsed: @shared(u32) = 0
+var common: @shared(u32) = 0
+
+var ready: @shared(u32) = 0
+var configuring: @shared(u32) = 0
+var wantedWorkers: @shared(usize) = 0
+var spins: @shared(u32) = 0
+var retireAfter: @shared(usize) = 0
+
+// What a test reads.
+var starts: @shared(u32) = 0
+var retirements: @shared(u32) = 0
+var inlined: @shared(u32) = 0
+
+const SPIN_TURNS: u32 = 1024
+const LOOK_EVERY: u32 = 16
+const RETIRE_AFTER: usize = 1000000000
+const IDLE_AFTER: usize = 50000000
+const MOST_TIME: usize = 18446744073709551615
+const KEEP_TOUCHED: usize = 8388608
+const WORKER_STACK: usize = 8388608
+const MOST_HELP: u32 = 32
+
+inline fn active(value: u64) -> u64 { return value & 0xFFFF }
+
+inline fn blocked(value: u64) -> u64 { return value >> 16 & 0xFFFF }
+
+inline fn target(value: u64) -> u64 { return value >> 32 & 0xFFFF }
+
+// The workers that run or look.
+inline fn runnable(value: u64) -> u64 { return if active(value) > blocked(value) { active(value) - blocked(value) } else { 0 } }
+
+inline fn ownerAt(index: usize) -> *Owner { unsafe { return @ptrCast(*Owner, &owners[index]) } }
+
+inline fn ownerOf(address: usize) -> *Owner { unsafe { return @ptrFromInt(*Owner, address) } }
+
+// ---------------------------------------------------------------- the size
+
+// Called once before the pool is first used, and by configure.
+fn prepare() -> void {
+    words.lockWord(&configuring)
+    if @atomicLoad(u32, &ready, acquire) == 0 {
+        const allowed = system.processors()
+        // The thread that waits in a join works too: with it the workers
+        // use every processor.
+        var workers = @atomicLoad(usize, &wantedWorkers, monotonic)
+        if workers == 0 { workers = fromEnvironment("MLX_TASK_WORKERS") }
+        if workers == 0 { workers = if allowed > 1 { allowed - 1 } else { 1 } }
+        checks.begin(fromEnvironment("MLX_THREAD_CHECK") != 0)
+        threads.poolsFork = aroundFork
+        if @atomicLoad(usize, &retireAfter, monotonic) == 0 { @atomicStore(usize, &retireAfter, RETIRE_AFTER, monotonic) }
+        // (With one processor a spin only keeps from running whoever it
+        // waits for.)
+        @atomicStore(u32, &spins, if allowed > 1 { SPIN_TURNS } else { 0 }, monotonic)
+        size(workers, allowed)
+        @atomicStore(u32, &ready, 1, release)
+    }
+    words.unlockWord(&configuring)
+}
+
+fn size(workers: usize, allowed: usize) -> void {
+    const wanted = if workers > MOST_WORKERS { MOST_WORKERS } else { workers }
+    var most = 2 * allowed
+    if most < wanted { most = wanted }
+    if most > MOST_WORKERS { most = MOST_WORKERS }
+    while true {
+        const old = @atomicLoad(u64, &state, monotonic)
+        const next = old & ~(TARGET * 0xFFFF) | @intCast(u64, wanted) * TARGET
+        if @cmpxchgWeak(u64, &state, old, next, seq_cst, monotonic).0 { break }
+    }
+    @atomicStore(u32, &bound, @intCast(u32, most), seq_cst)
+}
+
+fn fromEnvironment(name: []const u8) -> usize {
+    var text: [16]u8 = undefined
+    const length = diagnostics.environmentValue(name, &text, 16)
+    var value: usize = 0
+    var at: usize = 0
+    while at < length && at < 8 && text[at] >= 48 && text[at] <= 57 {
+        value = value * 10 + @intCast(usize, text[at] - 48)
+        at += 1
+    }
+    return value
+}
+
+pub inline fn prepared() -> void { if @atomicLoad(u32, &ready, acquire) == 0 { prepare() } }
+
+// The number of workers wanted (0: as many as the process may use
+// processors, less one) and how long a parked worker stays (0: a second),
+// also one that is parked already. Workers beyond a smaller number are
+// not woken again, and end when their time is up.
+pub fn configure(workers: usize, retire: usize) -> void {
+    words.lockWord(&configuring)
+    @atomicStore(usize, &wantedWorkers, workers, monotonic)
+    @atomicStore(usize, &retireAfter, if retire == 0 { RETIRE_AFTER } else { retire }, monotonic)
+    @atomicStore(u32, &ready, 0, release)
+    words.unlockWord(&configuring)
+    prepare()
+    shake()
+}
+
+// The most workers at once, below what the size gives (a test's: 0 is a
+// pool that gets no thread at all; a system's grant is one).
+pub fn limit(most: usize) -> void {
+    prepared()
+    @atomicStore(u32, &bound, @intCast(u32, if most > MOST_WORKERS { MOST_WORKERS } else { most }), seq_cst)
+    shake()
+}
+
+// Every parked worker looks at the pool's size and its time again.
+fn shake() -> void {
+    words.lockWord(&stack)
+    var at: usize = 0
+    while at < unsafe { parkedCount } {
+        const owner = ownerAt(@intCast(usize, unsafe { parked[at] }))
+        _ = @atomicRmw(u32, &owner.*.parkWord, add, 1, release)
+        system.wake(&owner.*.parkWord, 1)
+        at += 1
+    }
+    words.unlockWord(&stack)
+}
+
+pub fn workerTarget() -> usize {
+    prepared()
+    return @intCast(usize, target(@atomicLoad(u64, &state, acquire)))
+}
+
+// ------------------------------------------------------------------ a fork
+
+// 1: a forked child whose records noteStrays has not seen.
+var strays: @shared(u32) = 0
+
+// The pool in a process that forks (std.thread's aroundFork). Its words
+// are held over the fork; the child has one thread, and a pool without
+// workers but for that one, when it was a worker:
+//   - jobs that other threads had queued are not run in the child, which
+//     would do their work twice: the parent does it. What its own thread
+//     had queued stays, and runs at its join, or on the worker the next
+//     spawn brings;
+//   - a job that ran on another thread never ends in the child: whoever
+//     joins it, the end of its scope too, is told so by a report
+//     (parkOn). A child that calls execve or exits joins none;
+//   - the records and deques other threads worked on are left as they
+//     are, and their places start afresh.
+fn aroundFork(moment: u32) -> void {
+    if moment == threads.FORK_BEFORE {
+        words.lockWord(&configuring)
+        words.lockWord(&stack)
+        words.lockWord(&common)
+        return
+    }
+    var signals: usize = 0
+    var worker = false
+    if moment == threads.FORK_CHILD {
+        const address = locals.mine()
+        worker = address != 0 && locals.at(address).*.worker != 0
+        if worker { signals = ownerOf(locals.at(address).*.owner).*.signals }
+        alone(address, worker)
+    }
+    words.unlockWord(&common)
+    words.unlockWord(&stack)
+    words.unlockWord(&configuring)
+    // (The child of a task that runs a program: with the program's
+    // signals, not a worker's.)
+    if worker { system.signalsBack(signals) }
+}
+
+fn alone(address: usize, worker: bool) -> void {
+    const own = if address == 0 { 0 } else { locals.at(address).*.owner }
+    var index: usize = 0
+    while index < OWNERS {
+        const owner = ownerAt(index)
+        index += 1
+        if index > @intCast(usize, unsafe { places }) && index <= MOST_WORKERS || @intFromPtr(owner) == own { continue }
+        deques.forget(&owner.*.deque)
+        owner.*.slab = jobs.Slab.{ .free = [3]u32{ 0, 0, 0 }, .fresh = [3]u32{ 0, 0, 0 }, .end = [3]u32{ 0, 0, 0 }, .out = 0 }
+        owner.*.live = 0
+        owner.*.stacked = 0
+    }
+    const count: u32 = if worker { 1 } else { 0 }
+    unsafe {
+        parkedCount = 0
+        live = count
+        running = count
+        slots = 0
+    }
+    if own != 0 && !worker { @atomicStore(u32, &slots, @intCast(u32, 1) << @intCast(u5, ownerOf(own).*.number - @intCast(u32, MOST_WORKERS)), monotonic) }
+    @atomicStore(u32, &searching, 0, monotonic)
+    @atomicStore(u64, &state, @atomicLoad(u64, &state, monotonic) & TARGET * 0xFFFF | @intCast(u64, count) * ACTIVE, seq_cst)
+    @atomicStore(u32, &strays, 1, monotonic)
+    if address == 0 { return }
+    locals.at(address).*.id = threads.id()
+    tree.alone(locals.at(address))
+}
+
+// Before the child's first thread but one, and before its first wait for
+// a job.
+fn lookForStrays() -> void {
+    if @atomicLoad(u32, &strays, monotonic) == 0 { return }
+    @atomicStore(u32, &strays, 0, monotonic)
+    jobs.noteStrays()
+}
+
+// ------------------------------------------------------- a place of one's own
+
+// The deque of the thread of `local`: its own already, or an outside slot,
+// which the thread's outermost open scope gives back at its end (jobs of
+// any scope of the thread may be in it until then). 0: every slot is
+// taken; the thread's jobs run at their spawn.
+fn ownerFor(local: *Local) -> usize {
+    if local.*.owner != 0 { return local.*.owner }
+    while true {
+        const used = @atomicLoad(u32, &slots, monotonic)
+        var slot: u32 = 0
+        while slot < 16 && used >> @intCast(u5, slot) & 1 != 0 { slot += 1 }
+        if slot == 16 { return 0 }
+        if !@cmpxchgWeak(u32, &slots, used, used | @intCast(u32, 1) << @intCast(u5, slot), acquire, monotonic).0 { continue }
+        const owner = ownerAt(MOST_WORKERS + @intCast(usize, slot))
+        owner.*.number = @intCast(u32, MOST_WORKERS) + slot
+        var most = @atomicLoad(u32, &slotsUsed, monotonic)
+        while most <= slot && !@cmpxchgWeak(u32, &slotsUsed, most, slot + 1, release, monotonic).0 { most = @atomicLoad(u32, &slotsUsed, monotonic) }
+        local.*.owner = @intFromPtr(owner)
+        var outermost = tree.at(local.*.scope)
+        while outermost.*.outer != 0 { outermost = tree.at(outermost.*.outer) }
+        outermost.*.slot = slot + 1
+        return @intFromPtr(owner)
+    }
+    return 0
+}
+
+// The slot `scope` took goes back, after its owner's last pop (G3.12):
+// what is left in its deque are entries of jobs their joiner claimed.
+fn giveSlotBack(local: *Local, scope: *Scope) -> void {
+    const owner = ownerOf(local.*.owner)
+    drain(owner)
+    local.*.owner = 0
+    _ = @atomicRmw(u32, &slots, and, ~(@intCast(u32, 1) << @intCast(u5, scope.*.slot - 1)), release)
+    scope.*.slot = 0
+}
+
+fn drain(owner: *Owner) -> void { while deques.pop(&owner.*.deque) != deques.NONE {} }
+
+// ----------------------------------------------------------------- pushing
+
+// A job queued on its spawner's deque, and somebody there for it (G3's
+// step b): a searcher, one woken or started, or a worker that runs and
+// will look. With none to be had and none running it is run here.
+fn offer(local: *Local, owner: *Owner, job: *Job) -> void {
+    const entry = jobs.entryOf(job)
+    if !deques.push(&owner.*.deque, entry) {
+        if jobs.claim(job, entry) { execute(local, job, jobs.INLINE) }
+        return
+    }
+    // (The push ended with a full barrier. A set flag that is read here
+    // is either still set, or cleared by a worker whose second look is
+    // yet to come.)
+    if @atomicLoad(u64, &state, seq_cst) & WORK == 0 { _ = @atomicRmw(u64, &state, or, WORK, seq_cst) }
+    if @atomicLoad(u32, &searching, seq_cst) != 0 { return }
+    // (ENOUGH is no reason to run it here, even when the ones that ran
+    // have blocked since: each of them brought another as it did.)
+    if bring() != NOBODY { return }
+    if runnable(@atomicLoad(u64, &state, seq_cst)) != 0 { return }
+    const own = deques.pop(&owner.*.deque)
+    if own == deques.NONE { return }
+    const mine = jobs.named(own)
+    if !jobs.claim(mine, own) { return }
+    _ = @atomicRmw(u32, &inlined, add, 1, monotonic)
+    execute(local, mine, jobs.INLINE)
+}
+
+// What bring() came to.
+const CAME: u32 = 0         // a searcher is there now
+const ENOUGH: u32 = 1       // the target's number of workers run: each looks when its job ends
+const NOBODY: u32 = 2       // fewer run, and no other is to be had
+
+// One more worker that looks for work: a parked one woken, or one
+// started, when fewer than the target run.
+fn bring() -> u32 {
+    words.lockWord(&stack)
+    if @atomicLoad(u32, &searching, seq_cst) != 0 {
+        words.unlockWord(&stack)
+        return CAME
+    }
+    const value = @atomicLoad(u64, &state, seq_cst)
+    if runnable(value) >= target(value) {
+        words.unlockWord(&stack)
+        return ENOUGH
+    }
+    const count = unsafe { parkedCount }
+    if count != 0 {
+        const owner = ownerAt(@intCast(usize, unsafe { parked[count - 1] }))
+        unsafe { parkedCount = count - 1 }
+        @atomicStore(u32, &owner.*.stacked, 0, release)
+        countIn()
+        _ = @atomicRmw(u32, &owner.*.parkWord, add, 1, release)
+        words.unlockWord(&stack)
+        system.wake(&owner.*.parkWord, 1)
+        return CAME
+    }
+    const came = start()
+    words.unlockWord(&stack)
+    return if came { CAME } else { NOBODY }
+}
+
+inline fn countIn() -> void {
+    _ = @atomicRmw(u64, &state, add, ACTIVE, seq_cst)
+    _ = @atomicRmw(u32, &searching, add, 1, seq_cst)
+}
+
+// With the stack's word held: a worker's thread, counted once it exists.
+// The word is held over the start, so that two pushes start one worker
+// and no push relies on a start that may fail.
+fn start() -> bool {
+    lookForStrays()
+    if unsafe { live >= bound } { return false }
+    if unsafe { refusedAt != 0 && time.monotonicNanoseconds() - refusedAt < REFUSED_FOR } { return false }
+    var index: usize = 0
+    while index < MOST_WORKERS && ownerAt(index).*.live != 0 { index += 1 }
+    if index == MOST_WORKERS { return false }
+    const owner = ownerAt(index)
+    owner.*.number = @intCast(u32, index)
+    owner.*.live = 1
+    if index >= @intCast(usize, unsafe { places }) {
+        @atomicStore(u32, &places, @intCast(u32, index + 1), release)
+        // (Each place once: the heap keeps more freed mappings the more
+        // threads there are.)
+        heap.noteThreadStarted()
+    }
+    if !startThread(index) {
+        owner.*.live = 0
+        _ = @atomicRmw(u32, &refusals, add, 1, monotonic)
+        unsafe { refusedAt = time.monotonicNanoseconds() }
+        return false
+    }
+    unsafe { refusedAt = 0 }
+    unsafe { live += 1 }
+    unsafe { running += 1 }
+    countIn()
+    _ = @atomicRmw(u32, &starts, add, 1, monotonic)
+    return true
+}
+
+// (Its values, the start record and the name, go back at once.)
+fn startThread(index: usize) -> bool {
+    const address = locals.mine()
+    const before = if address == 0 { 0 } else { locals.mark(locals.at(address)) }
+    var begin = threads.Start.default(work, index)
+    begin.options.stackSize = WORKER_STACK
+    begin.options.name[0] = 116
+    begin.options.name[1] = 97
+    begin.options.name[2] = 115
+    begin.options.name[3] = 107
+    begin.options.name[4] = 32
+    var digits: usize = 1
+    var rest = index
+    while rest >= 10 {
+        rest = rest / 10
+        digits += 1
+    }
+    rest = index
+    while digits > 0 {
+        begin.options.name[4 + digits] = @intCast(u8, 48 + rest % 10)
+        rest = rest / 10
+        digits -= 1
+    }
+    var thread: threads.RawThread = undefined
+    // (Another worker blocks more than the program does.)
+    const blocks = system.blockSignals()
+    ownerAt(index).*.signals = if address != 0 && locals.at(address).*.worker != 0 { ownerOf(locals.at(address).*.owner).*.signals } else { blocks }
+    const started = unsafe { threads.spawnRawInto(begin, &thread) } == threads.Spawned.started
+    system.signalsBack(blocks)
+    if started { thread.detach() }
+    if address != 0 { locals.putBack(locals.at(address), before) }
+    return started
+}
+
+// ----------------------------------------------------------------- looking
+
+// Whether any deque holds an entry.
+fn anyQueued() -> bool {
+    var index: usize = 0
+    const workers = @intCast(usize, @atomicLoad(u32, &places, acquire))
+    while index < workers {
+        if deques.holds(&ownerAt(index).*.deque) { return true }
+        index += 1
+    }
+    index = 0
+    const outside = @intCast(usize, @atomicLoad(u32, &slotsUsed, acquire))
+    while index < outside {
+        if deques.holds(&ownerAt(MOST_WORKERS + index).*.deque) { return true }
+        index += 1
+    }
+    return false
+}
+
+// A test's: called by a thief that has an entry off another's deque and
+// has not claimed its job yet, where the system may stop it for any time.
+// (Its address, 0 for none.)
+pub var thiefHolds: @shared(usize) = 0
+
+// The oldest entry of another's deque, each looked at once from a random
+// one on.
+fn stealAny(owner: *Owner) -> u64 {
+    const workers = @intCast(usize, @atomicLoad(u32, &places, acquire))
+    const count = workers + @intCast(usize, @atomicLoad(u32, &slotsUsed, acquire))
+    if count == 0 { return deques.NONE }
+    var seed = owner.*.seed
+    if seed == 0 { seed = owner.*.number *% 2654435761 | 1 }
+    seed ^= seed << 13
+    seed ^= seed >> 17
+    seed ^= seed << 5
+    owner.*.seed = seed
+    var at = @intCast(usize, seed) % count
+    var looked: usize = 0
+    while looked < count {
+        const other = ownerAt(if at < workers { at } else { MOST_WORKERS + at - workers })
+        if other != owner {
+            while true {
+                const entry = deques.steal(&other.*.deque)
+                if entry == deques.NONE { break }
+                if entry != deques.LOST {
+                    const holds = @atomicLoad(usize, &thiefHolds, monotonic)
+                    if holds != 0 { unsafe { @ptrFromInt(fn(entry: u64) -> void, holds)(entry) } }
+                    return entry
+                }
+                @pause()
+            }
+        }
+        at += 1
+        if at == count { at = 0 }
+        looked += 1
+    }
+    return deques.NONE
+}
+
+// ----------------------------------------------------------------- workers
+
+fn work(index: usize) -> void {
+    // (Whoever started it counts it in with the word held.)
+    words.lockWord(&stack)
+    words.unlockWord(&stack)
+    const address = locals.mine()
+    const local = locals.at(address)
+    const owner = ownerAt(index)
+    system.workersSignals(owner.*.signals)
+    local.*.worker = 1
+    local.*.owner = @intFromPtr(owner)
+    const base = locals.mark(local)
+    // (Counted among the searchers here, and at each turn's start.)
+    while true {
+        var entry = stealAny(owner)
+        if entry == deques.NONE { entry = spin(owner) }
+        if entry == deques.NONE {
+            if rest(local, owner, base) { continue }
+            break
+        }
+        const job = jobs.named(entry)
+        if !jobs.claim(job, entry) { continue }
+        // The last searcher that takes a job while more is queued brings
+        // one more: a wide start fans out as a tree.
+        if @atomicRmw(u32, &searching, sub, 1, seq_cst) == 1 && anyQueued() { _ = bring() }
+        owner.*.stole +%= 1
+        execute(local, job, jobs.STOLEN)
+        while true {
+            const own = deques.pop(&owner.*.deque)
+            if own == deques.NONE { break }
+            const next = jobs.named(own)
+            if jobs.claim(next, own) { execute(local, next, jobs.LOCAL) }
+        }
+        _ = @atomicRmw(u32, &searching, add, 1, seq_cst)
+    }
+    atWorkersEnd(local, base)
+}
+
+fn spin(owner: *Owner) -> u64 {
+    var turns = @atomicLoad(u32, &spins, monotonic)
+    while turns != 0 {
+        var pause: u32 = 0
+        while pause < LOOK_EVERY {
+            @pause()
+            pause += 1
+        }
+        const entry = stealAny(owner)
+        if entry != deques.NONE { return entry }
+        turns -= LOOK_EVERY
+    }
+    return deques.NONE
+}
+
+// A worker that found nothing: parked until it is woken (true: it is a
+// searcher again) or its time is up (false: it was counted out and ends).
+fn rest(local: *Local, owner: *Owner, base: usize) -> bool {
+    // 1. On the parked stack and off the active ones, the flag cleared;
+    //    then it is no searcher any more.
+    words.lockWord(&stack)
+    const count = unsafe { parkedCount }
+    unsafe { @atomicStore(u32, &parked[count], owner.*.number, monotonic) }
+    unsafe { parkedCount = count + 1 }
+    @atomicStore(u32, &owner.*.stacked, 1, release)
+    _ = @atomicRmw(u64, &state, sub, ACTIVE, seq_cst)
+    _ = @atomicRmw(u64, &state, and, ~WORK, seq_cst)
+    words.unlockWord(&stack)
+    _ = @atomicRmw(u32, &searching, sub, 1, seq_cst)
+    // 2. Every deque once more. With something there it is a searcher
+    //    again; popped by a waker meanwhile, that one counted it in.
+    if anyQueued() {
+        _ = @atomicRmw(u64, &state, or, WORK, seq_cst)
+        words.lockWord(&stack)
+        if owner.*.stacked != 0 {
+            unstack(owner)
+            countIn()
+        }
+        words.unlockWord(&stack)
+        return true
+    }
+    // 3. The park. (Its time is looked at again after every wake: shake
+    //    comes when another was set.)
+    const now = time.monotonicNanoseconds()
+    var idleAt: usize = if hasToGive(local, base) { now + IDLE_AFTER } else { 0 }
+    while true {
+        const seen = @atomicLoad(u32, &owner.*.parkWord, acquire)
+        if @atomicLoad(u32, &owner.*.stacked, acquire) == 0 { return true }
+        const stays = @atomicLoad(usize, &retireAfter, monotonic)
+        const retireAt = if stays > MOST_TIME - now { MOST_TIME } else { now + stays }
+        const until = if idleAt != 0 && idleAt < retireAt { idleAt } else { retireAt }
+        const over = unsafe { @atomicLoad(u32, &live, monotonic) > @atomicLoad(u32, &bound, monotonic) }
+        if !over { unsafe { system.wait(&owner.*.parkWord, seen, until) } }
+        if @atomicLoad(u32, &owner.*.stacked, acquire) == 0 { return true }
+        const later = time.monotonicNanoseconds()
+        if idleAt != 0 && later >= idleAt {
+            giveBack(local, base)
+            idleAt = 0
+        }
+        if over || later >= retireAt { return !retire(owner) }
+    }
+    return true
+}
+
+// With the stack's word held.
+fn unstack(owner: *Owner) -> void {
+    var at: usize = 0
+    var last: usize = 0
+    unsafe { last = parkedCount - 1 }
+    while unsafe { parked[at] } != owner.*.number { at += 1 }
+    // (The order stays: the one parked last is woken first.)
+    while at < last {
+        unsafe { parked[at] = parked[at + 1] }
+        at += 1
+    }
+    unsafe { parkedCount = last }
+    @atomicStore(u32, &owner.*.stacked, 0, release)
+}
+
+// A park whose time is up. The stack's word decides: popped by a waker,
+// the worker is woken (false); else it is counted out for good, looks
+// once more (which saves the end of one thread and the start of another,
+// no more) and ends (true).
+fn retire(owner: *Owner) -> bool {
+    words.lockWord(&stack)
+    if owner.*.stacked == 0 {
+        words.unlockWord(&stack)
+        return false
+    }
+    unstack(owner)
+    owner.*.live = 0
+    unsafe { live -= 1 }
+    words.unlockWord(&stack)
+    if anyQueued() {
+        words.lockWord(&stack)
+        // (Its place may have a new worker by now.)
+        if owner.*.live == 0 && unsafe { live < bound } {
+            owner.*.live = 1
+            unsafe { live += 1 }
+            countIn()
+            words.unlockWord(&stack)
+            return false
+        }
+        words.unlockWord(&stack)
+    }
+    return true
+}
+
+// What a worker does last: nothing of the pool's is its own any more.
+// With the last thread go the deques' replaced buffers (G3.11).
+fn atWorkersEnd(local: *Local, base: usize) -> void {
+    if local.*.peak > base + KEEP_TOUCHED { giveBack(local, base) }
+    local.*.owner = 0
+    _ = @atomicRmw(u32, &retirements, add, 1, monotonic)
+    words.lockWord(&stack)
+    unsafe { running -= 1 }
+    if unsafe { running == 0 } {
+        var index: usize = 0
+        while index < OWNERS {
+            deques.dropKept(&ownerAt(index).*.deque)
+            index += 1
+        }
+    }
+    words.unlockWord(&stack)
+}
+
+const PAGE: usize = 4096
+
+// Whether a parked worker holds something it can do without: free blocks
+// of the heap (when the program has caches), or more than KEEP_TOUCHED
+// bytes of its arena touched above where it is now.
+fn hasToGive(local: *Local, base: usize) -> bool { return ends.giveBack != null || local.*.peak > base + KEEP_TOUCHED }
+
+fn giveBack(local: *Local, base: usize) -> void {
+    if ends.giveBack != null { ends.giveBack.?() }
+    if local.*.peak <= base + KEEP_TOUCHED { return }
+    const from = (base + PAGE - 1) / PAGE * PAGE
+    const to = local.*.peak / PAGE * PAGE
+    if to > from { unsafe { pages.release(from, to - from) } }
+    local.*.peak = 0
+}
+
+// ----------------------------------------------------------------- running
+
+// A claimed job, on the thread of `local`: run, or dropped when its scope
+// is cancelled.
+fn execute(local: *Local, job: *Job, how: u8) -> void {
+    job.*.how = how
+    if tree.isCancelled(tree.at(job.*.scope)) {
+        discard(job)
+        finish(job, jobs.CANCELLED)
+        return
+    }
+    const outerScope = local.*.scope
+    const outerJob = local.*.job
+    const outerTold = local.*.told
+    const outerLoop = local.*.loop
+    local.*.loop = 0
+    local.*.scope = job.*.scope
+    local.*.job = @intFromPtr(job)
+    local.*.told = 0
+    job.*.depth = if local.*.depth < 255 { @intCast(u8, local.*.depth) } else { 255 }
+    local.*.depth += 1
+    if local.*.owner != 0 {
+        const owner = ownerOf(local.*.owner)
+        job.*.ranOn = @intCast(u16, owner.*.number)
+        owner.*.ran +%= 1
+    }
+    const before = locals.mark(local)
+    const mistake = job.*.run(job.*.context, job.*.result)
+    const after = locals.mark(local)
+    if after > before { job.*.arenaBytes = if after - before > 0xFFFFFFFF { 0xFFFFFFFF } else { @intCast(u32, after - before) } }
+    locals.putBack(local, before)
+    if locals.poisons() { checks.atBoundary() }
+    const told = local.*.told
+    local.*.depth -= 1
+    local.*.told = outerTold
+    local.*.job = outerJob
+    local.*.loop = outerLoop
+    local.*.scope = outerScope
+    finish(job, outcome(job, mistake, told != 0))
+}
+
+// As execute, on a foreign thread: std knows no place for what it would
+// note of it, and cannot tell whose arena it is on.
+fn executeForeign(job: *Job) -> void {
+    job.*.how = jobs.INLINE
+    if tree.isCancelled(tree.at(job.*.scope)) {
+        discard(job)
+        finish(job, jobs.CANCELLED)
+        return
+    }
+    finish(job, outcome(job, job.*.run(job.*.context, job.*.result), false))
+}
+
+// The end state of a job whose function returned `mistake`. An error of a
+// job that was told of the cancel is the answer to it; every other is its
+// scope's (whose jobs it cancels when the scope fails fast).
+fn outcome(job: *Job, mistake: u32, told: bool) -> u32 {
+    if mistake == 0 { return jobs.DONE }
+    const scope = tree.at(job.*.scope)
+    job.*.mistake = mistake
+    if told && tree.isCancelled(scope) { return jobs.CANCELLED }
+    job.*.failure = @atomicRmw(u32, &scope.*.failures, add, 1, acq_rel) + 1
+    if scope.*.failFast != 0 { _ = tree.cancel(scope) }
+    return jobs.FAILED
+}
+
+fn discard(job: *Job) -> void {
+    if job.*.drop == 0 { return }
+    unsafe { @ptrFromInt(jobs.Drop, job.*.drop)(job.*.context) }
+}
+
+// The job's end: its state stored with one exchange, the last thing done
+// with the record (G3.6) but the wake on its word's address, when the
+// state before had a joiner's bit.
+fn finish(job: *Job, end: u32) -> void {
+    const word = &job.*.state
+    if @atomicRmw(u32, word, xchg, end, acq_rel) & jobs.PARKED != 0 { system.wake(word, system.ALL) }
+}
+
+// ----------------------------------------------------------------- joining
+
+// Until `job` has ended: it is run here when nobody has started it, at
+// any depth; else this thread helps with other jobs, within limits; else
+// it parks. (Three functions: the recursion of a program's joins goes
+// through the first alone, and its frames are what a level costs.)
+fn finishJob(local: *Local, job: *Job) -> void {
+    if jobs.ended(@atomicLoad(u32, &job.*.state, acquire)) { return }
+    const entry = jobs.entryOf(job)
+    if local.*.owner != 0 { trim(ownerOf(local.*.owner), entry) }
+    if jobs.claim(job, entry) {
+        execute(local, job, jobs.JOINED)
+        return
+    }
+    if help(local, job) { return }
+    parkOn(local, job)
+}
+
+// Entries of jobs that nobody can take any more, off the owner's end of
+// its deque, and `entry` itself when it is the newest (its job is about
+// to be claimed).
+fn trim(owner: *Owner, entry: u64) -> void {
+    while true {
+        const newest = deques.newest(&owner.*.deque)
+        if newest == deques.NONE || newest != entry && jobs.waits(newest) { return }
+        _ = deques.pop(&owner.*.deque)
+        if newest == entry { return }
+    }
+}
+
+// Other jobs, while `job` runs elsewhere: true when it has ended. A
+// thread that is no worker takes only from its own deque, so that one
+// long job of another's cannot hold it.
+fn help(local: *Local, job: *Job) -> bool {
+    var turns = @atomicLoad(u32, &spins, monotonic)
+    while true {
+        if jobs.ended(@atomicLoad(u32, &job.*.state, acquire)) { return true }
+        var entry: u64 = deques.NONE
+        if local.*.owner != 0 && local.*.helping < MOST_HELP && @frameAddress() > local.*.least {
+            const owner = ownerOf(local.*.owner)
+            entry = deques.pop(&owner.*.deque)
+            if entry == deques.NONE && local.*.worker != 0 { entry = stealAny(owner) }
+        }
+        if entry != deques.NONE {
+            const other = jobs.named(entry)
+            if jobs.claim(other, entry) {
+                local.*.helping += 1
+                ownerOf(local.*.owner).*.helped +%= 1
+                execute(local, other, jobs.HELPED)
+                local.*.helping -= 1
+                turns = @atomicLoad(u32, &spins, monotonic)
+            }
+            continue
+        }
+        if turns == 0 { return false }
+        var pause: u32 = 0
+        while pause < LOOK_EVERY {
+            @pause()
+            pause += 1
+        }
+        turns -= LOOK_EVERY
+    }
+    return false
+}
+
+// Parked on the job's state word until it has ended. The joiner's bit is
+// set by a compare-exchange from the value read (a plain store could put
+// back "running" over an end stored meanwhile), and after every return
+// the word is read again: a wake can be stale, from the job that had this
+// record before (G3.2). A worker counts as blocked meanwhile (G3.1).
+fn parkOn(local: *Local, job: *Job) -> void {
+    const scope = tree.at(job.*.scope)
+    var deadline = scope.*.deadline
+    lookForStrays()
+    if @atomicLoad(u16, &job.*.ranOn, monotonic) == jobs.ELSEWHERE && !jobs.ended(@atomicLoad(u32, &job.*.state, acquire)) { mistaken("std.task: a forked child waits for a task that ran on another thread of its parent: it has no such thread (a child ends, or runs a program, before it joins its parent's tasks)") }
+    beginBlock(local)
+    while true {
+        const seen = @atomicLoad(u32, &job.*.state, acquire)
+        if jobs.ended(seen) { break }
+        if seen & jobs.PARKED == 0 && !@cmpxchgStrong(u32, &job.*.state, seen, seen | jobs.PARKED, acq_rel, monotonic).0 { continue }
+        unsafe { system.wait(&job.*.state, seen | jobs.PARKED, deadline) }
+        if deadline != 0 && tree.late(scope) { deadline = 0 }
+    }
+    endBlock(local)
+}
+
+// The thread of `local` is about to wait in the kernel, or parks in a
+// join. A worker is no longer one that will look for work: when that
+// leaves too few while there is some, it brings another first.
+pub fn beginBlock(local: *Local) -> void {
+    if local.*.worker == 0 { return }
+    const value = @atomicRmw(u64, &state, add, BLOCKED, seq_cst) + BLOCKED
+    if value & WORK == 0 || runnable(value) >= target(value) || @atomicLoad(u32, &searching, seq_cst) != 0 { return }
+    _ = bring()
+}
+
+pub fn endBlock(local: *Local) -> void { if local.*.worker != 0 { _ = @atomicRmw(u64, &state, sub, BLOCKED, seq_cst) } }
+
+// ------------------------------------------------------- jobs of a scope
+
+fn mistaken(reason: []const u8) -> void { crash.fail(reason) }
+
+// A record for a job of `scope` from the thread's own slab, else the
+// common one. (Without memory for a record there is no place for the
+// task's result, nor for what the spawner is to hold: the program ends,
+// with a report.)
+fn record(owner: usize, work_: *const jobs.Work, scope: *Scope, parent: u32) -> *Job {
+    if owner != 0 {
+        const address = ownRecord(owner, work_, scope, parent)
+        if address != 0 { return jobs.at(address) }
+    } else {
+        words.lockWord(&common)
+        const address = jobs.make(&ownerAt(COMMON).*.slab, work_, @intFromPtr(scope), parent)
+        words.unlockWord(&common)
+        if address != 0 {
+            jobs.at(address).*.slab = @intCast(u16, COMMON)
+            return jobs.at(address)
+        }
+    }
+    mistaken("std.task: no memory for a task")
+    return jobs.at(0)
+}
+
+// From the slab of `owner`: 0 when there is no memory.
+fn ownRecord(owner: usize, work_: *const jobs.Work, scope: *Scope, parent: u32) -> usize {
+    const address = jobs.make(&ownerOf(owner).*.slab, work_, @intFromPtr(scope), parent)
+    if address != 0 { jobs.at(address).*.slab = @intCast(u16, ownerOf(owner).*.number) }
+    return address
+}
+
+fn giveRecord(job: *Job) -> void {
+    const slab = @intCast(usize, job.*.slab)
+    if slab != COMMON {
+        jobs.release(&ownerAt(slab).*.slab, job)
+        return
+    }
+    words.lockWord(&common)
+    jobs.release(&ownerAt(COMMON).*.slab, job)
+    words.unlockWord(&common)
+}
+
+// A job of `scope` from the scope's own thread: queued, or run (or
+// dropped) before this returns. It is the scope's until release.
+pub fn spawn(scope: *Scope, work_: *const jobs.Work, site: usize) -> *Job {
+    const address = scope.*.local
+    prepared()
+    if address == 0 {
+        const job = record(0, work_, scope, 0)
+        job.*.site = site
+        link(scope, job)
+        jobs.publish(job, jobs.RUNNING)
+        executeForeign(job)
+        return job
+    }
+    const local = locals.at(address)
+    if locals.poisons() && !within(local, scope) { mistaken("std.task: a task is spawned on a scope of another thread, or one that has ended") }
+    const owner = ownerFor(local)
+    const job = record(owner, work_, scope, if local.*.job == 0 { 0 } else { jobs.at(local.*.job).*.index })
+    job.*.site = site
+    link(scope, job)
+    if work_.*.reads != 0 { job.*.reads = locals.mark(local) }
+    if owner == 0 || tree.isCancelled(scope) {
+        jobs.publish(job, jobs.RUNNING)
+        execute(local, job, jobs.INLINE)
+        return job
+    }
+    jobs.publish(job, jobs.QUEUED)
+    offer(local, ownerOf(owner), job)
+    return job
+}
+
+// Whether `scope` is one the calling thread has open: the one it is in, or
+// an outer one of its own. (Asked in debug runs: a program's tasks cannot
+// reach another thread's scope, the compiler refuses the capture.)
+fn within(local: *Local, scope: *Scope) -> bool {
+    if locals.mine() != @intFromPtr(local) { return false }
+    var open = local.*.scope
+    while open != 0 {
+        if open == @intFromPtr(scope) { return true }
+        const next = tree.at(open)
+        if next.*.local != @intFromPtr(local) { return false }
+        open = next.*.outer
+    }
+    return false
+}
+
+fn link(scope: *Scope, job: *Job) -> void {
+    const next = scope.*.jobs
+    job.*.next = next
+    if next != 0 { jobs.at(next).*.previous = @intFromPtr(job) }
+    scope.*.jobs = @intFromPtr(job)
+}
+
+// Until `job` has ended: its state. A cancelled one says so to the code
+// that asked: it is told.
+pub blocking(join) fn join(scope: *Scope, job: *Job) -> u32 {
+    if scope.*.local != 0 { finishJob(locals.at(scope.*.local), job) }
+    const end = @atomicLoad(u32, &job.*.state, acquire) & ~jobs.PARKED
+    if end == jobs.CANCELLED && scope.*.local != 0 { _ = tree.checkpoint(scope.*.local) }
+    return end
+}
+
+// An ended job's record back: a result nobody took is dropped.
+pub fn release(scope: *Scope, job: *Job) -> void {
+    const next = job.*.next
+    const previous = job.*.previous
+    if next != 0 { jobs.at(next).*.previous = previous }
+    if previous != 0 { jobs.at(previous).*.next = next } else { scope.*.jobs = next }
+    dropResult(job)
+    giveRecord(job)
+}
+
+fn dropResult(job: *Job) -> void {
+    if job.*.dropResult == 0 || job.*.taken != 0 || @atomicLoad(u32, &job.*.state, monotonic) != jobs.DONE { return }
+    unsafe { @ptrFromInt(jobs.Drop, job.*.dropResult)(job.*.result) }
+}
+
+// The scope's end: every job it still has is joined (the newest first,
+// which its own thread's deque gives first), then the scope is out of the
+// tree. The error of the job that failed first among them: 0 when none
+// did. `answers`: tree.mlx's close.
+pub blocking(join) fn close(scope: *Scope, answers: bool) -> u32 {
+    var first: u32 = 0
+    var mistake: u32 = 0
+    while scope.*.jobs != 0 {
+        const job = jobs.at(scope.*.jobs)
+        if scope.*.local != 0 { finishJob(locals.at(scope.*.local), job) }
+        if job.*.failure != 0 && (first == 0 || job.*.failure < first) {
+            first = job.*.failure
+            mistake = job.*.mistake
+        }
+        release(scope, job)
+    }
+    if scope.*.slot != 0 { giveSlotBack(locals.at(scope.*.local), scope) }
+    tree.close(scope, answers)
+    return mistake
+}
+
+// ------------------------------------------------------- jobs of a range
+
+// (range.mlx's: a range's halves are kept by the frame that split them,
+// not in the scope's list, which is its own thread's.)
+
+// The deque this thread pushes on, 0 when it has none.
+pub fn placeFor(local: *Local) -> usize {
+    prepared()
+    return ownerFor(local)
+}
+
+// Whether a job pushed now would find a taker: the thread's deque is
+// empty, or a worker looks. Never in a pool that gets no thread.
+pub inline fn wanted(owner: usize) -> bool {
+    if @atomicLoad(u32, &searching, monotonic) != 0 { return true }
+    return !deques.holds(&ownerOf(owner).*.deque) && unsafe { @atomicLoad(u32, &bound, monotonic) } != 0
+}
+
+// The half's job, 0 when there is no memory for its record: the caller
+// goes on with the whole.
+pub fn pushHalf(local: *Local, owner: usize, scope: *Scope, work_: *const jobs.Work) -> usize {
+    const address = ownRecord(owner, work_, scope, if local.*.job == 0 { 0 } else { jobs.at(local.*.job).*.index })
+    if address == 0 { return 0 }
+    jobs.publish(jobs.at(address), jobs.QUEUED)
+    offer(local, ownerOf(owner), jobs.at(address))
+    return address
+}
+
+pub blocking(join) fn joinHalf(local: *Local, job: *Job) -> u32 {
+    finishJob(local, job)
+    return @atomicLoad(u32, &job.*.state, acquire) & ~jobs.PARKED
+}
+
+pub fn giveHalf(job: *Job) -> void { giveRecord(job) }
+
+// ---------------------------------------------------------------- figures
+
+// The calling worker's number, workerTarget() and more outside the pool.
+pub fn index() -> usize {
+    const address = locals.mine()
+    if address == 0 || locals.at(address).*.owner == 0 { return MOST_WORKERS + SLOTS }
+    return @intCast(usize, ownerOf(locals.at(address).*.owner).*.number)
+}
+
+// What the pool did and has (for tests and reports; moments' numbers).
+pub const Figures = struct {
+    workers: usize              // counted in
+    threads: usize              // that have not ended
+    parked: usize
+    blocked: usize
+    searching: usize
+    starts: usize
+    retirements: usize
+    refusals: usize
+    inlined: usize              // run at their spawn for want of a worker
+    ran: usize                  // by a thread with a deque
+    stolen: usize
+    helped: usize
+    records: usize              // job records in use
+    chunks: usize
+    slots: usize                // outside slots in use
+}
+
+pub fn figures(into: *Figures) -> void {
+    words.lockWord(&stack)
+    into.*.workers = @intCast(usize, unsafe { live })
+    into.*.threads = @intCast(usize, unsafe { running })
+    into.*.parked = unsafe { parkedCount }
+    words.unlockWord(&stack)
+    into.*.blocked = @intCast(usize, blocked(@atomicLoad(u64, &state, acquire)))
+    into.*.searching = @intCast(usize, @atomicLoad(u32, &searching, acquire))
+    into.*.starts = @intCast(usize, @atomicLoad(u32, &starts, acquire))
+    into.*.retirements = @intCast(usize, @atomicLoad(u32, &retirements, acquire))
+    into.*.refusals = @intCast(usize, @atomicLoad(u32, &refusals, acquire))
+    into.*.inlined = @intCast(usize, @atomicLoad(u32, &inlined, acquire))
+    into.*.ran = 0
+    into.*.stolen = 0
+    into.*.helped = 0
+    into.*.records = 0
+    var at: usize = 0
+    while at <= COMMON {
+        const owner = ownerAt(at)
+        into.*.ran += @intCast(usize, @atomicLoad(u32, &owner.*.ran, monotonic))
+        into.*.stolen += @intCast(usize, @atomicLoad(u32, &owner.*.stole, monotonic))
+        into.*.helped += @intCast(usize, @atomicLoad(u32, &owner.*.helped, monotonic))
+        into.*.records += @intCast(usize, @atomicLoad(u32, &owner.*.slab.out, monotonic))
+        at += 1
+    }
+    into.*.chunks = jobs.chunksMade()
+    var used = @atomicLoad(u32, &slots, acquire)
+    into.*.slots = 0
+    while used != 0 {
+        used &= used - 1
+        into.*.slots += 1
+    }
+}

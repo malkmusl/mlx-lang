@@ -1,0 +1,177 @@
+// The task pool's deque (docs/internals/threads/SMART-RUNTIME.md 2.3;
+// the rules' models are docs/internals/threads/probes/g3/deque.mlx and
+// steal.mlx): one owner pushes and pops at the bottom, any worker steals
+// at the top. Chase and Lev's deque.
+//
+// An entry is one word of 8 bytes: the record's index in the low half and
+// in the high half the generation the record had at the push (job.mlx).
+// So an entry that stays behind when its job was claimed by its joiner is
+// told from every later job of the same record.
+//
+//   - Its indices count for the life of the process and are never set
+//     back: the next owner of the deque goes on from them. Set back, a
+//     thief that read `top` before could take an index that holds another
+//     entry by then.
+//   - Three orders: a push stores the entry before `bottom`; a pop stores
+//     `bottom` before it loads `top` (a full barrier between, on x86_64
+//     too); a steal loads `top` before `bottom`.
+//   - Every buffer a grow replaced is kept until no worker lives
+//     (dropKept): a thief that read the buffer's address before two grows
+//     reads the first buffer after the second. So a deque that grew to
+//     2^k entries keeps as much again as its buffer.
+const pages = @import("../../bootstrap/os/pages.mlx")
+
+// What a steal answers beside an entry (whose generation is not 0).
+pub const NONE: u64 = 0
+pub const LOST: u64 = 1
+
+const FIRST: usize = 256
+const PAGE: usize = 4096
+
+// A buffer: its capacity (a power of two) and the address of the kept
+// buffer after it, then its entries.
+const Buffer = struct {
+    capacity: usize
+    next: usize
+}
+const HEAD: usize = 16
+
+// (Two words that different threads write lie on lines of their own.)
+pub const Deque = struct {
+    top: u64                    // thieves (and the owner's last entry), by compare-exchange
+    beside: [7]u64
+    bottom: u64                 // the owner's
+    buffer: usize               // the owner's; its address, 0 before the first push
+    kept: usize                 // the replaced buffers, a list
+    below: [5]u64
+}
+
+fn place(buffer: usize, index: u64) -> *u64 {
+    unsafe {
+        const mask = @ptrFromInt(*const Buffer, buffer).*.capacity - 1
+        return @ptrFromInt(*u64, buffer + HEAD + (@intCast(usize, index) & mask) * 8)
+    }
+}
+
+fn bytes(capacity: usize) -> usize { return (HEAD + capacity * 8 + PAGE - 1) / PAGE * PAGE }
+
+// The owner's: a buffer of twice the entries (the first: FIRST), the
+// entries copied to the same indices, the old one kept. False when there
+// is no memory for it.
+fn grow(deque: *Deque, top: u64, bottom: u64) -> bool {
+    const old = deque.*.buffer
+    const capacity = if old == 0 { FIRST } else { unsafe { @ptrFromInt(*const Buffer, old).*.capacity } * 2 }
+    const buffer = pages.map(bytes(capacity), false)
+    if buffer == 0 { return false }
+    unsafe { @ptrFromInt(*Buffer, buffer).*.capacity = capacity }
+    var at = top
+    while at < bottom {
+        @atomicStore(u64, place(buffer, at), @atomicLoad(u64, place(old, at), monotonic), monotonic)
+        at += 1
+    }
+    @atomicStore(usize, &deque.*.buffer, buffer, release)
+    if old != 0 {
+        // (Onto the list after the new buffer is the deque's: dropKept
+        // takes the whole list, and gives back what it finds on it.)
+        while true {
+            const head = @atomicLoad(usize, &deque.*.kept, monotonic)
+            unsafe { @ptrFromInt(*Buffer, old).*.next = head }
+            if @cmpxchgWeak(usize, &deque.*.kept, head, old, release, monotonic).0 { break }
+        }
+    }
+    return true
+}
+
+// The owner's: `entry` at the bottom. It ends with a full barrier, for
+// the pusher's look at the pool's words after it. False when the deque is
+// full and there is no memory to grow it.
+pub fn push(deque: *Deque, entry: u64) -> bool {
+    const bottom = @atomicLoad(u64, &deque.*.bottom, monotonic)
+    const top = @atomicLoad(u64, &deque.*.top, acquire)
+    var buffer = deque.*.buffer
+    if buffer == 0 || bottom - top >= @intCast(u64, unsafe { @ptrFromInt(*const Buffer, buffer).*.capacity }) {
+        if !grow(deque, top, bottom) { return false }
+        buffer = deque.*.buffer
+    }
+    @atomicStore(u64, place(buffer, bottom), entry, monotonic)
+    @atomicStore(u64, &deque.*.bottom, bottom + 1, seq_cst)
+    return true
+}
+
+// The owner's: the newest entry, NONE when there is none (or a thief was
+// faster with the last).
+pub fn pop(deque: *Deque) -> u64 {
+    const old = @atomicLoad(u64, &deque.*.bottom, monotonic)
+    // (`top` only grows: empty now is empty until the next push.)
+    if @atomicLoad(u64, &deque.*.top, monotonic) >= old { return NONE }
+    const bottom = old - 1
+    @atomicStore(u64, &deque.*.bottom, bottom, seq_cst)
+    const top = @atomicLoad(u64, &deque.*.top, seq_cst)
+    if top > bottom {
+        @atomicStore(u64, &deque.*.bottom, old, monotonic)
+        return NONE
+    }
+    const entry = @atomicLoad(u64, place(deque.*.buffer, bottom), monotonic)
+    if top < bottom { return entry }
+    // The last one: a thief may be at it.
+    const won = @cmpxchgStrong(u64, &deque.*.top, top, top + 1, seq_cst, monotonic).0
+    @atomicStore(u64, &deque.*.bottom, old, monotonic)
+    return if won { entry } else { NONE }
+}
+
+// The owner's: its newest entry, left where it is (NONE: none).
+pub fn newest(deque: *Deque) -> u64 {
+    const bottom = @atomicLoad(u64, &deque.*.bottom, monotonic)
+    if @atomicLoad(u64, &deque.*.top, monotonic) >= bottom { return NONE }
+    return @atomicLoad(u64, place(deque.*.buffer, bottom - 1), monotonic)
+}
+
+// Any worker's: the oldest entry, NONE when there is none, LOST when
+// another was faster (there may be more).
+pub fn steal(deque: *Deque) -> u64 {
+    const top = @atomicLoad(u64, &deque.*.top, seq_cst)
+    const bottom = @atomicLoad(u64, &deque.*.bottom, seq_cst)
+    if top >= bottom { return NONE }
+    const entry = @atomicLoad(u64, place(@atomicLoad(usize, &deque.*.buffer, acquire), top), monotonic)
+    if !@cmpxchgStrong(u64, &deque.*.top, top, top + 1, seq_cst, monotonic).0 { return LOST }
+    return entry
+}
+
+// Whether there is an entry (a moment's answer). (`top` first, as a steal
+// reads them.)
+pub fn holds(deque: *Deque) -> bool {
+    const top = @atomicLoad(u64, &deque.*.top, seq_cst)
+    return top < @atomicLoad(u64, &deque.*.bottom, seq_cst)
+}
+
+// How many entries there are (a moment's number).
+pub fn length(deque: *Deque) -> usize {
+    const top = @atomicLoad(u64, &deque.*.top, acquire)
+    const bottom = @atomicLoad(u64, &deque.*.bottom, acquire)
+    return if bottom > top { @intCast(usize, bottom - top) } else { 0 }
+}
+
+// No entry any more: a deque of a thread that is not there, in a forked
+// child, where no other thread is either.
+pub fn forget(deque: *Deque) -> void {
+    const top = @atomicLoad(u64, &deque.*.top, monotonic)
+    const bottom = @atomicLoad(u64, &deque.*.bottom, monotonic)
+    const end = if top > bottom { top } else { bottom }
+    @atomicStore(u64, &deque.*.top, end, monotonic)
+    @atomicStore(u64, &deque.*.bottom, end, monotonic)
+}
+
+// The replaced buffers given back: only while no worker lives and none
+// can start (the caller holds the pool's stack word), since a worker may
+// read from one it found before a grow.
+pub fn dropKept(deque: *Deque) -> void {
+    var buffer = @atomicRmw(usize, &deque.*.kept, xchg, 0, acquire)
+    while buffer != 0 {
+        unsafe {
+            const next = @ptrFromInt(*const Buffer, buffer).*.next
+            const size = bytes(@ptrFromInt(*const Buffer, buffer).*.capacity)
+            pages.unmap(buffer, size)
+            buffer = next
+        }
+    }
+}

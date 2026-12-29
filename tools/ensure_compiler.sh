@@ -1733,6 +1733,19 @@ assembles_texts() {
     grep -q 'tests/asm/effects.mlx:8:32: error: MLX-E8012: `mul` writes rdx' <<< "$output"
 }
 
+# Whether a program of $1 ends when main returns, with main's result,
+# while a thread of it still sleeps (earlier compilers left by Linux's
+# exit, which ends the one thread).
+ends_with_main() {
+    local probe status=0
+    probe=$(mktemp -d mlx-out/probe.XXXXXX)
+    if "$1" --quiet tests/threads/main_ends_program.mlx -o "$probe/probe" > /dev/null 2>&1; then
+        timeout 20 "$probe/probe" > /dev/null 2>&1 || status=$?
+    fi
+    rm -rf -- "$probe"
+    [[ $status -eq 13 ]]
+}
+
 # The probes with what each one stands for.
 probes=(
     "writes_shared_objects|--shared objects"
@@ -1836,6 +1849,7 @@ probes=(
     "refuses_raw_places|the raw boundary held in every compile: MLX-E7004 with what to write at each place outside unsafe, a call of an extern(\"syscall\") function among them; --raw-boundary=count for code written before; a generic body's other errors said as before"
     "fits_generic_arguments|an argument checked against the type a generic call's instance gives its parameter (MLX-E4001, MLX-E7004 for an \`unsafe fn\` given as a \`fn\`); table T2's std.os.brix threadCreate, threadCreateOnArena and launch"
     "assembles_texts|inline assembly: @asm (MLX-E8010 to MLX-E8013)"
+    "ends_with_main|the program ending when main returns, whatever threads it still has (exit_group)"
 )
 
 # What compiler $1 lacks, one feature per line (nothing when it has all).

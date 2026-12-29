@@ -1,0 +1,418 @@
+// Scopes and cancellation by the task pool's raw interface
+// (std/src/task/raw.mlx; docs/internals/threads/SMART-RUNTIME.md 2.6):
+//   - nested: tasks open scopes of their own, three deep; a cancel of the
+//     outermost reaches every one, a job that never began is dropped (its
+//     context's drop called once, before the job has ended: after that
+//     its record may be another's), one that ran is not;
+//   - told once: a job that was told of its cancel waits and opens scopes
+//     in its cleanup as if there were none; a parallel loop that the
+//     cancel cut short has told nobody: the next wait after it ends;
+//   - errors: the scope's error is that of the job that failed first,
+//     under fail-fast with its siblings cancelled, without it with every
+//     sibling run;
+//   - a deadline cancels, the outer scope's for the inner one too;
+//   - a wait in the kernel ends at the cancel, in every round of many,
+//     whether the cancel comes before the wait, at its start or into it;
+//     what a call brought as the deadline passed is handed on;
+//   - a body's wait for a channel ends at a job's cancel and at the
+//     scope's deadline.
+const raw = @import("std.task.raw")
+const crash = @import("std.crash")
+const leaks = @import("std.leaks")
+const tasks = @import("./support/task_raw.mlx")
+const sync = @import("std.sync")
+const shared = @import("std.shared")
+const time = @import("../std/bootstrap/time.mlx")
+
+var began: @shared(u32) = 0
+var dropped: @shared(u32) = 0
+var stopped: @shared(u32) = 0
+
+inline fn bump(word: @shared(*u32)) -> void { _ = @atomicRmw(u32, word, add, 1, acq_rel) }
+
+fn reset() -> void {
+    @atomicStore(u32, &began, 0, release)
+    @atomicStore(u32, &dropped, 0, release)
+    @atomicStore(u32, &stopped, 0, release)
+}
+
+fn dropOne(address: usize) -> void { bump(&dropped) }
+
+var waiting: [24]raw.Task = undefined
+var early: @shared(u32) = 0
+
+// The context is the job's place in `waiting`.
+fn dropsInTime(address: usize) -> void {
+    bump(&dropped)
+    if raw.state(unsafe { waiting[tasks.number(address)] }) >= raw.DONE { bump(&early) }
+}
+
+fn scopeAt(address: usize) -> *raw.Scope { unsafe { return @ptrFromInt(*raw.Scope, address) } }
+
+// A leaf: runs until it is told.
+fn untilTold(context: usize, result: usize) -> u32 {
+    bump(&began)
+    while !raw.checkpoint() { @pause() }
+    bump(&stopped)
+    return 7
+}
+
+fn spawnWithDrop(scope: *raw.Scope, run: raw.Run, value: usize) -> void {
+    var number = value
+    var drop: usize = 0
+    unsafe { drop = @intFromPtr(dropOne) }
+    var work = raw.Work.{ .run = run, .context = @intFromPtr(&number), .contextSize = 8, .result = 0, .resultSize = 0, .drop = drop, .dropResult = 0, .site = 0, .reads = 0 }
+    unsafe { _ = raw.spawn(scope, &work) }
+}
+
+const WIDE: usize = 6
+
+// A branch: a scope of its own with WIDE jobs, branches down to depth 0.
+fn branch(context: usize, result: usize) -> u32 {
+    const depth = tasks.number(context)
+    bump(&began)
+    var scope: raw.Scope = undefined
+    unsafe { raw.open(&scope, true, 0) }
+    var one: usize = 0
+    while one < WIDE {
+        if depth == 0 { spawnWithDrop(&scope, untilTold, 0) } else { spawnWithDrop(&scope, branch, depth - 1) }
+        one += 1
+    }
+    unsafe { _ = raw.close(&scope) }
+    if !raw.isCancelled(&scope) { return 9 }
+    bump(&stopped)
+    return 0
+}
+
+fn nested() -> usize {
+    var round: usize = 0
+    while round < 60 {
+        reset()
+        var scope: raw.Scope = undefined
+        unsafe { raw.open(&scope, true, 0) }
+        var one: usize = 0
+        while one < WIDE {
+            spawnWithDrop(&scope, branch, 2)
+            one += 1
+        }
+        // Cancelled when some have begun, more of them each round.
+        while @atomicLoad(u32, &began, acquire) < @intCast(u32, round % 4) { @pause() }
+        unsafe { raw.cancel(&scope) }
+        if unsafe { raw.close(&scope) } != 0 { return 1 }
+        // Every job that began has stopped; every other was dropped. (Each
+        // branch that began spawned WIDE.)
+        const ran = @atomicLoad(u32, &began, acquire)
+        if @atomicLoad(u32, &stopped, acquire) != ran { return 2 }
+        const lost = @atomicLoad(u32, &dropped, acquire)
+        if (ran + lost) % @intCast(u32, WIDE) != 0 || ran + lost == 0 { return 3 }
+        if raw.checkpoint() { return 4 }
+        round += 1
+    }
+    return 0
+}
+
+// ------------------------------------------------------------- told once
+
+// A cancel while the one worker is busy: the jobs queued behind it are
+// dropped, here or there.
+fn dropsFirst() -> usize {
+    raw.configure(1, 0)
+    reset()
+    @atomicStore(u32, &early, 0, release)
+    var scope: raw.Scope = undefined
+    unsafe { raw.open(&scope, true, 0) }
+    _ = tasks.spawn(&scope, untilTold, 0, 0, 0)
+    while @atomicLoad(u32, &began, acquire) == 0 { @pause() }
+    var drop: usize = 0
+    unsafe { drop = @intFromPtr(dropsInTime) }
+    var one: usize = 0
+    while one < 24 {
+        var work = raw.Work.{ .run = plain, .context = @intFromPtr(&one), .contextSize = 8, .result = 0, .resultSize = 0, .drop = drop, .dropResult = 0, .site = 0, .reads = 0 }
+        unsafe { waiting[one] = raw.spawn(&scope, &work) }
+        one += 1
+    }
+    unsafe { raw.cancel(&scope) }
+    unsafe { _ = raw.close(&scope) }
+    raw.configure(3, 0)
+    if @atomicLoad(u32, &dropped, acquire) != 24 { return 60 }
+    return if @atomicLoad(u32, &early, acquire) != 0 { 61 } else { 0 }
+}
+
+fn plain(context: usize, result: usize) -> u32 {
+    tasks.put(result, tasks.number(context) + 1)
+    return 0
+}
+
+var cleaned: @shared(u32) = 0
+
+fn cleansUp(context: usize, result: usize) -> u32 {
+    bump(&began)
+    while !raw.checkpoint() { @pause() }
+    // Told: a scope of the cleanup is a root, its jobs run, a wait in it
+    // waits (until its deadline here).
+    var scope: raw.Scope = undefined
+    unsafe { raw.open(&scope, true, 0) }
+    var number: usize = 41
+    const task = tasks.spawn(&scope, plain, @intFromPtr(&number), 8, 8)
+    const value = tasks.take(&scope, task, 0)
+    if raw.checkpoint() { return 8 }
+    unsafe { _ = raw.close(&scope) }
+    if raw.isCancelled(&scope) || value != 42 { return 9 }
+    bump(&cleaned)
+    return 5
+}
+
+fn toldOnce() -> usize {
+    var round: usize = 0
+    while round < 50 {
+        reset()
+        @atomicStore(u32, &cleaned, 0, release)
+        var scope: raw.Scope = undefined
+        unsafe { raw.open(&scope, true, 0) }
+        const one = tasks.spawn(&scope, cleansUp, 0, 0, 0)
+        const two = tasks.spawn(&scope, cleansUp, 0, 0, 0)
+        while @atomicLoad(u32, &began, acquire) == 0 { @pause() }
+        unsafe {
+            raw.cancel(&scope)
+            // (An error of a job that was told is no failure of its scope.)
+            if raw.join(&scope, one) != raw.CANCELLED || raw.join(&scope, two) != raw.CANCELLED { return 10 }
+            if raw.close(&scope) != 0 { return 11 }
+        }
+        if @atomicLoad(u32, &cleaned, acquire) != @atomicLoad(u32, &began, acquire) { return 12 }
+        round += 1
+    }
+    return 0
+}
+
+// ---------------------------------------------------------------- errors
+
+// Fails with 100 + its number when all three have begun and as many have
+// failed before it, or at the cancel.
+fn failsInTurn(context: usize, result: usize) -> u32 {
+    const number = @intCast(u32, tasks.number(context))
+    const scope = scopeAt(tasks.number(context + 8))
+    bump(&began)
+    while @atomicLoad(u32, &began, acquire) < 3 { @pause() }
+    while raw.failures(scope) != number { if raw.checkpoint() { return 1 } }
+    return 100 + number
+}
+
+fn errors() -> usize {
+    var round: usize = 0
+    while round < 100 {
+        reset()
+        var scope: raw.Scope = undefined
+        const failFast = round % 2 == 0
+        unsafe { raw.open(&scope, failFast, 0) }
+        // (Fewer than there are threads: each waits for the one before.)
+        var one: usize = 0
+        while one < 3 {
+            var given: [2]usize = [2]usize{ 2 - one, @intFromPtr(&scope) }
+            _ = tasks.spawn(&scope, failsInTurn, @intFromPtr(&given), 16, 0)
+            one += 1
+        }
+        while @atomicLoad(u32, &began, acquire) < 3 { @pause() }
+        const mistake = unsafe { raw.close(&scope) }
+        if mistake != 100 { return 20 }
+        if !failFast && raw.failures(&scope) != 3 { return 21 }
+        if failFast != raw.isCancelled(&scope) { return 22 }
+        round += 1
+    }
+    return 0
+}
+
+// ------------------------------------------------------------ a cut loop
+
+var never: u32 = 0
+var after: @shared(u32) = 0
+
+fn oneItem(context: usize, low: usize, high: usize, into: usize) -> u32 {
+    @atomicStore(u32, &began, 1, release)
+    _ = tasks.spin(low, 2000)
+    return 0
+}
+
+// A loop the cancel ends, then a wait nobody but the cancel ends.
+fn loopsThenWaits(context: usize, result: usize) -> u32 {
+    var range = raw.Range.{ .items = oneItem, .context = 0, .count = 100000000, .grain = 1, .gathers = 0, .begin = null, .merge = null, .into = 0, .site = 0, .scope = 0, .mistake = 0, .reserved = 0 }
+    if unsafe { raw.over(&range) } != 0 { return 1 }
+    while raw.onWord(&never, 0) {}
+    @atomicStore(u32, &after, 1, release)
+    return 2
+}
+
+fn cutLoop() -> usize {
+    var round: usize = 0
+    while round < 20 {
+        reset()
+        @atomicStore(u32, &after, 0, release)
+        var scope: raw.Scope = undefined
+        unsafe { raw.open(&scope, true, 0) }
+        const task = tasks.spawn(&scope, loopsThenWaits, 0, 0, 0)
+        while @atomicLoad(u32, &began, acquire) == 0 { @pause() }
+        unsafe { raw.cancel(&scope) }
+        const until = time.monotonicNanoseconds() + 10000000000
+        while @atomicLoad(u32, &after, acquire) == 0 {
+            @pause()
+            if time.monotonicNanoseconds() > until { return 25 }
+        }
+        // (An error of a job that was told.)
+        if unsafe { raw.join(&scope, task) } != raw.CANCELLED { return 26 }
+        if unsafe { raw.close(&scope) } != 0 { return 27 }
+        round += 1
+    }
+    return 0
+}
+
+// -------------------------------------------------------------- deadlines
+
+// A call that ends as the deadline passes, with `argument` brought or an
+// error.
+fn endsLate(argument: usize, deadline: usize) -> isize {
+    while time.monotonicNanoseconds() <= deadline { @pause() }
+    return @bitCast(isize, argument)
+}
+
+fn brings() -> usize {
+    var scope: raw.Scope = undefined
+    unsafe { raw.open(&scope, true, time.monotonicNanoseconds() + 1000000) }
+    var answer: isize = 0
+    if !unsafe { raw.wait(endsLate, 5, &answer) } || answer != 5 { return 36 }
+    if !raw.checkpoint() { return 37 }
+    unsafe { _ = raw.close(&scope) }
+    unsafe { raw.open(&scope, true, time.monotonicNanoseconds() + 1000000) }
+    if unsafe { raw.wait(endsLate, @bitCast(usize, @intCast(isize, -110)), &answer) } { return 38 }
+    unsafe { _ = raw.close(&scope) }
+    return 0
+}
+
+fn deadlines() -> usize {
+    reset()
+    const before = time.monotonicNanoseconds()
+    var outer: raw.Scope = undefined
+    unsafe { raw.open(&outer, true, before + 30000000) }
+    var inner: raw.Scope = undefined
+    unsafe { raw.open(&inner, true, before + 60000000000) }
+    _ = tasks.spawn(&inner, untilTold, 0, 0, 0)
+    _ = tasks.spawn(&inner, untilTold, 0, 0, 0)
+    if unsafe { raw.close(&inner) } != 0 { return 30 }
+    if !raw.isCancelled(&inner) { return 31 }
+    // (The outer one's own, seen at its body's next check point.)
+    if !raw.checkpoint() { return 35 }
+    if unsafe { raw.close(&outer) } != 0 || !raw.isCancelled(&outer) { return 32 }
+    const passed = time.monotonicNanoseconds() - before
+    if passed < 30000000 || passed > 20000000000 { return 33 }
+    if @atomicLoad(u32, &stopped, acquire) != @atomicLoad(u32, &began, acquire) { return 34 }
+    return 0
+}
+
+// ------------------------------------------------------- waits in the kernel
+
+fn sleeps(context: usize, result: usize) -> u32 {
+    bump(&began)
+    while raw.onWord(&never, 0) {}
+    if !raw.checkpoint() { return 6 }
+    bump(&stopped)
+    return 1
+}
+
+fn kernelWaits() -> usize {
+    // (A thread for each of the four, also with one processor: past the
+    // pool's bound one would wait on this thread, inside its spawn, for a
+    // cancel that comes after it.)
+    raw.limit(4)
+    var round: usize = 0
+    while round < 600 {
+        reset()
+        var scope: raw.Scope = undefined
+        // (Every fifth round the deadline ends them.)
+        unsafe { raw.open(&scope, true, if round % 20 == 19 { time.monotonicNanoseconds() + 2000000 } else { 0 }) }
+        var one: usize = 0
+        while one < 4 {
+            _ = tasks.spawn(&scope, sleeps, 0, 0, 0)
+            one += 1
+        }
+        if round % 20 != 19 {
+            const wanted = @intCast(u32, round % 4)
+            while @atomicLoad(u32, &began, acquire) < wanted { @pause() }
+            // From the wait's first instruction to well inside the call.
+            _ = tasks.spin(round, round % 7 * 1500)
+            unsafe { raw.cancel(&scope) }
+        }
+        if unsafe { raw.close(&scope) } != 0 { return 40 }
+        if @atomicLoad(u32, &stopped, acquire) != @atomicLoad(u32, &began, acquire) { return 41 }
+        round += 1
+    }
+    return 0
+}
+
+// ------------------------------------------------- waits for another thread
+
+const Cancels = struct { scope: usize }
+
+fn cancelsScope(context: usize, result: usize) -> u32 {
+    _ = tasks.spin(tasks.number(context), tasks.number(context) % 5 * 2000)
+    unsafe { raw.cancel(scopeAt(tasks.number(context + 8))) }
+    return 0
+}
+
+fn takes(channel: *const sync.Channel(usize)) -> sync.ChannelError!usize { return channel.receive() }
+
+fn siblings(into: *usize) -> shared.AllocError!void {
+    into.* = 50
+    var channel = try sync.Channel(usize).init(shared.heap, 2)
+    var round: usize = 0
+    while round < 1000 {
+        var scope: raw.Scope = undefined
+        const late = round % 50 == 49
+        unsafe { raw.open(&scope, true, if late { time.monotonicNanoseconds() + 1000000 } else { 0 }) }
+        if !late {
+            var given: [2]usize = [2]usize{ round, @intFromPtr(&scope) }
+            _ = tasks.spawn(&scope, cancelsScope, @intFromPtr(&given), 16, 0)
+        }
+        if takes(&channel) != sync.ChannelError.Cancelled {
+            into.* = 51
+            return
+        }
+        // (Told: the next wait would be a plain one.)
+        if raw.checkpoint() != true {
+            into.* = 52
+            return
+        }
+        if unsafe { raw.close(&scope) } != 0 {
+            into.* = 53
+            return
+        }
+        round += 1
+    }
+    into.* = 0
+}
+
+fn siblingWaits() -> usize {
+    var part: usize = 0
+    const outcome = siblings(&part)
+    return if outcome == shared.AllocError.OutOfMemory { 50 } else { part }
+}
+
+pub fn main() -> u8 {
+    _ = crash.install()
+    leaks.mark()
+    raw.configure(3, 0)
+    var part = nested()
+    if part == 0 { part = dropsFirst() }
+    if part == 0 { part = toldOnce() }
+    if part == 0 { part = errors() }
+    if part == 0 { part = cutLoop() }
+    if part == 0 { part = deadlines() }
+    if part == 0 { part = brings() }
+    if part == 0 { part = kernelWaits() }
+    if part == 0 { part = siblingWaits() }
+    if part != 0 { return @intCast(u8, 140 + part) }
+    var figures: raw.Figures = undefined
+    raw.figures(&figures)
+    if figures.records != 0 { return 98 }
+    if figures.slots != 0 { return 99 }
+    // (Under MLX_LEAK_CHECK=1; 0 without.)
+    if leaks.report() != 0 || leaks.problemCount() != 0 { return 97 }
+    return 13
+}

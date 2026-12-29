@@ -751,3 +751,41 @@ unless the owner wants batched thefts. The models stay sequentially
 consistent (section 5).
 
 Nothing in this section passes gate G3.
+
+## 7. Where the code holds the rules
+
+The pool as built (step 26, `std/src/task/`), read against every rule
+here, and each rule taken out of the code, one at a time, to see which
+test fails. "The model alone": no test can tell, for the reason given.
+What the tests are: 955 to 959 as step 26 lists them; 960 (signals,
+forks, a late alert), 961 (straits: a thief stopped between its two
+compare-exchanges by `raw.holdThieves`, entries left behind, joins deep
+in the stack, starts and records refused), 962 (a storm of all of it on
+more workers than processors, a program that ends in the middle), 963
+(the deque alone, four thieves).
+
+| Rule | Where | Without it |
+|---|---|---|
+| G3.1, H1 | `pool.mlx` `parkOn` calls `beginBlock`, which raises `blocked` and brings a worker when WORK is set and too few run | not counted: 957 (`joins`), 961; counted, nobody brought: 957, 961 (`aroundPark`) |
+| G3.2 | `parkOn`: the bit by a compare-exchange from the value read, the word read again after every return; `finish`: one exchange that returns the bit | 957 (`endsMeetParks`) hangs in most runs, 956 at times |
+| G3.3 | `job.mlx` `entryOf`, `claim`; the generation one more in `release`, never 0 | 961 (`stoppedThief`) |
+| G3.4 | every taker (`work`, `help`, `offer`, `finishJob` in `pool.mlx`) claims before it reads; `trim` reads the word alone (`jobs.waits`) | with G3.7's |
+| G3.5 | `deque.mlx` has no store that sets an index back, but `forget`, in a forked child with one thread; the table of deques (`pool.mlx` `owners`) is static | 957 |
+| G3.6 | `pool.mlx` `finish` is the last statement of `execute`, `executeForeign` and `finishJob`'s way through them; `outcome` and `discard` come before it. A large context goes back with the record, by the joiner (`job.mlx` `release`) | the outcome after it: 956, 962; the drop after it: 956 (`dropsFirst`); a note on the record after it (`arenaBytes`): the model alone, nobody reads it but a report |
+| G3.7 | the claims as G3.4; `deque.mlx` `push`, `pop`, `steal` in the three orders | no claim at a worker's pop: 961 (`entriesLeft`); none in a help: 956, 958, 962; a push, a pop or a steal out of order, the last pop without its exchange: 963 |
+| G3.8, G3.9, G3.13 | not built: thefts take one entry, there are no groups (step 32) | |
+| G3.10 | not covered, as 6.4 states: `help` runs whatever its deque or a theft gives | |
+| G3.11 | `deque.mlx` `grow` puts the old buffer on `kept`; `dropKept` runs under the parked stack's word, when no worker's thread is left (`pool.mlx` `atWorkersEnd`) | the model alone: the thief's window is two instructions |
+| G3.12 | `pool.mlx` `giveSlotBack` drains, forgets the owner, then clears the slot's bit. The drain itself is for the deque's room: an entry left there fails its claim | 957 |
+| H2 | `std/src/thread.mlx` `joinWithin` marks the pair kept after the exit word is 0; `takePair` takes one that is kept or detached with the exit word 0 | std.thread's tests |
+| H3 | `job.mlx` `addChunk`: a chunk's class is its address's low bits, for good, and nothing unmaps one | the model alone (nothing to take out) |
+| H4 | `waits.mlx` `kernel` and `underScope` link the thread in (`tree.mlx` `enterWait`), then read the cancel word; `cancel` marks, then `endWaits` | the second read left out: 956; the waits not ended: 956, 962 |
+| The push and the park (2.3, step b) | `offer`: entry, `bottom` with a full barrier, WORK, `searching`; `rest`: off `active`, WORK cleared, off `searching`, every deque again | no second look, or before the count goes down; WORK set after the look for a searcher (one run in ten); a set WORK relied on: 957, 961 |
+| The last searcher that takes a job brings another while more is queued | `work`, after its claim | 957, 961 |
+
+On x86-64 each pair of "store mine, then load yours" has its locked
+instruction (read in the machine code of test 957, `-O2`): `push` and
+`pop` store `bottom` with `xchg`, WORK, the counts and `searching`
+change with `lock` instructions, `parkOn` sets its bit with `lock
+cmpxchg`, `finish` is an `xchg`. The loads of `steal` need none there.
+aarch64 is serial until L11 and was not read.
