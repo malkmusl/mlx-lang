@@ -43,6 +43,14 @@
 // after the loop, and one a `defer` body moves is used by nothing after
 // that `defer`. Both were refused by the order of the text, and are.
 //
+// Blocks (spec/00-language/blocks.xml). A block literal's body is read
+// where the literal stands, from the states there: it may run no times,
+// or more than once, during the call that is given it. So it moves,
+// assigns and deinitializes nothing non-copyable that it captures
+// (MLX-E6009), and what follows it finds the states that were before it.
+// A block itself is called or given on, and used in no other way
+// (MLX-E4016).
+//
 // Not read: the bodies of generic functions (a parameter without a type,
 // or a comptime one), which sema does not type either. Not followed: a
 // function's non-copyable bindings beyond MAX_BINDINGS at once, and what
@@ -58,6 +66,7 @@ const diagnostic = @import("../diagnostic.mlx")
 const builtins = @import("../builtins.mlx")
 const predicates = @import("./predicates.mlx")
 const table = @import("./ownership_table.mlx")
+const block_table = @import("./block_table.mlx")
 const unsafe_boundary = @import("./unsafe_boundary.mlx")
 
 pub const Buffer = lexer.Buffer
@@ -147,6 +156,9 @@ var own_deinit = false
 var self_symbol: usize = NONE
 var field_count: usize = 0
 var field_tokens: [MAX_FIELDS]usize = undefined
+// The block literal whose body is being read (block_table.mlx's number;
+// NONE outside one).
+var in_literal: usize = NONE
 var message_buffer: [384]u8 = undefined
 var function_name_pointer: [*]const u8 = undefined
 var function_name_length: usize = 0
@@ -518,9 +530,74 @@ fn useBinding(binding: usize, node_index: usize, context: u8) -> void {
     refuseState(node_index, binding, "moved", words("`", tokenText(get(node_index).mainToken), "` is moved on one path only"))
 }
 
+// Whether the name at `name_index` stands for a binding of the function
+// around the block literal that is being read.
+fn isCaptured(name_index: usize) -> bool {
+    if in_literal == NONE || get(name_index).tag != ast.Tag.identifier { return false }
+    const found = table.symbolOf(name_index)
+    if !found.0 { return false }
+    var at = block_table.literalAt(in_literal).*.firstCapture
+    while at != NONE {
+        if block_table.captureAt(at).*.symbol == found.1 { return true }
+        at = block_table.captureAt(at).*.next
+    }
+    return false
+}
+
+// An error of the rules of blocks, said once a node.
+fn refuseBlock(node_index: usize, code: diagnostic.Code, message: []const u8) -> void {
+    if alreadyRefused(node_index) { return }
+    errors += 1
+    const token = lexer.tokenAt(tokens, placeToken(node_index))
+    const rendered = diagnostic.render(diagnostic.create(code, diagnostic.Phase.sema, diagnostic.Severity.failure, 0, token.start, token.start + token.length, message), path, source)
+}
+
+fn refuseCapture(node_index: usize, name_index: usize) -> void {
+    refuseBlock(node_index, diagnostic.Code.invalid_capture, words("`", tokenText(get(name_index).mainToken), "` cannot be moved, assigned or deinitialized in a block that may run more than once"))
+}
+
+// A block literal's body, read where the literal stands.
+fn walkLiteral(node_index: usize) -> void {
+    const literal = block_table.literalOf(nodes, node_index)
+    if literal == NONE { return }
+    const node = get(node_index)
+    const outer = in_literal
+    const lost_before = lost_node
+    in_literal = literal
+    // (A `try` in the body leaves the block, not the argument list.)
+    lost_node = NONE
+    const count = binding_count
+    var parameter = node.lhs
+    while parameter != NONE {
+        const found = table.symbolOf(parameter)
+        if found.0 {
+            const type_id = symbols_module.symbolAt(symbols, found.1).*.typeId
+            if isNoncopy(type_id) && kindOf(type_id) != types_module.Kind.function { const tracked = track(found.1, INITIALIZED, hasDrop(type_id, 0), block_depth, parameter) }
+        }
+        parameter = get(parameter).next
+    }
+    if block_table.literalAt(literal).*.yields {
+        walkExpression(get(node.rhs).lhs, CONSUMED)
+    } else {
+        const falls = walkBlock(node.rhs)
+    }
+    binding_count = count
+    lost_node = lost_before
+    in_literal = outer
+}
+
+fn isBlock(node_index: usize) -> bool {
+    const type_id = table.typeOf(node_index)
+    return type_id != 0 && types_module.isBlock(types, type_id)
+}
+
 // `@move(b)` at `node_index`, or an explicit `b.deinit()` (the call):
 // it needs `b` initialized and leaves it moved.
 fn moveBinding(node_index: usize, name_index: usize, by_deinit: bool) -> void {
+    if isCaptured(name_index) {
+        refuseCapture(node_index, name_index)
+        return
+    }
     const binding = bindingOf(name_index, true)
     if binding == NONE {
         const refused = refuseModuleValue(node_index, name_index, "moved")
@@ -753,6 +830,26 @@ fn pointee(type_id: usize) -> usize {
     return value.*.lhs
 }
 
+// A call's arguments. A block literal is read here, where the call takes
+// it, and a block is given on under its name.
+fn walkArguments(first: usize, count: usize) -> void {
+    const lost_before = lost_node
+    var argument = first
+    var walked: usize = 0
+    while argument != NONE && walked < count {
+        const node = get(argument)
+        if node.tag == ast.Tag.block_literal {
+            walkLiteral(argument)
+        } else if node.tag != ast.Tag.identifier || !isBlock(argument) || isNoncopy(table.typeOf(argument)) {
+            walkList(argument, 1, CONSUMED)
+            if isMoveCall(argument) || (!isPlace(argument) && hasDrop(table.typeOf(argument), 0)) { lost_node = argument }
+        }
+        argument = node.next
+        walked += 1
+    }
+    lost_node = lost_before
+}
+
 fn walkCall(node_index: usize) -> void {
     const node = get(node_index)
     const flags = table.flagsOf(node_index)
@@ -799,11 +896,11 @@ fn walkCall(node_index: usize) -> void {
                     warnOf(dropped, node_index, "deinit", "`deinit` is called by its qualified name: an explicit drop is written `binding.deinit()`, which moves the binding", "")
                 }
             }
-        } else {
+        } else if callee.tag != ast.Tag.identifier || !isBlock(node.lhs) {
             walkExpression(node.lhs, PLACE)
         }
     }
-    walkList(node.rhs, node.extra, CONSUMED)
+    walkArguments(node.rhs, node.extra)
     lost_node = lost_before
 }
 
@@ -976,6 +1073,10 @@ fn walkAssignment(node_index: usize) -> void {
         walkExpression(node.lhs, ADDRESS)
         return
     }
+    if isCaptured(node.lhs) && isNoncopy(table.typeOf(node.lhs)) {
+        refuseCapture(node.lhs, node.lhs)
+        return
+    }
     // The whole binding: it needs to be empty when its type has a drop.
     const binding = bindingOf(node.lhs, false)
     if binding == NONE {
@@ -998,6 +1099,7 @@ fn walkExpression(node_index: usize, context: u8) -> void {
     const node = get(node_index)
     checkValue(node_index, context)
     if node.tag == ast.Tag.identifier {
+        if isBlock(node_index) { refuseBlock(node_index, diagnostic.Code.invalid_block_use, words("the block `", tokenText(node.mainToken), "` is used as a value: a block is called, or given to a parameter that takes one")) }
         const binding = bindingOf(node_index, false)
         if binding != NONE { useBinding(binding, node_index, context) }
         return
@@ -1080,6 +1182,10 @@ fn walkExpression(node_index: usize, context: u8) -> void {
         }
         if predicates.isAssignment(operator) {
             walkAssignment(node_index)
+            return
+        }
+        if isBlock(node.lhs) || isBlock(node.rhs) {
+            refuseBlock(node_index, diagnostic.Code.invalid_block_use, "a block cannot be compared")
             return
         }
         walkExpression(node.lhs, PLACE)
@@ -1449,6 +1555,7 @@ pub fn function(function_source: []const u8, function_path: []const u8, function
     refused_count = 0
     field_count = 0
     limit_said = false
+    in_literal = NONE
     const node = get(declaration)
     function_name_pointer = declarations.tokenPointer(source, tokens, node.mainToken)
     function_name_length = lexer.tokenAt(tokens, node.mainToken).length
