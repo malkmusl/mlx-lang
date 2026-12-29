@@ -1550,7 +1550,7 @@ runs_tasks() {
     probe=$(mktemp -d mlx-out/probe.XXXXXX)
     for place in \
         "e7006_capture_slice.mlx:18:37: error: MLX-E7006: \`name\` is a LOCAL" \
-        "e6008_capture_inner_block.mlx:22:16: error: MLX-E6008: \`frozen\` is dropped while tasks spawned in this scope use it" \
+        "e6008_capture_inner_block.mlx:23:16: error: MLX-E6008: \`frozen\` is dropped while tasks spawned in this scope use it" \
         "e6007_handle_escapes.mlx:7:29: error: MLX-E6007: a scope does not give back" \
         "e6002_regime.mlx:12:18: error: MLX-E6002: this program runs tasks" \
         "e7015_turn_in_scope.mlx:21:19: error: MLX-E7015: \`std.turns.turn\` releases this thread's arena"; do

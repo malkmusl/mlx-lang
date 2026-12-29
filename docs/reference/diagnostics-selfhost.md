@@ -555,7 +555,7 @@ call.
 
 ```text
 tests/threads/e6008_list_each_changes_list.mlx:11:10: error: MLX-E6008: `list` is borrowed twice in one argument list, once to be changed
-tests/threads/e6007_block_keeps_parameter.mlx:23:33: error: MLX-E6007: a borrow of `x` cannot be stored in `kept`: a borrow is bound where it is declared
+tests/threads/e6007_block_keeps_parameter.mlx:28:33: error: MLX-E6007: a borrow of `x` cannot be stored in `kept`: a borrow is bound where it is declared
 ```
 
 `tests/run_blocks.sh` holds every place and message of the fixtures.
@@ -913,8 +913,8 @@ in the scope, a result owns what it leads to, and a move into a task is a
 move:
 
 ```text
-tests/threads/e6008_capture_inner_block.mlx:22:16: error: MLX-E6008: `frozen` is dropped while tasks spawned in this scope use it
-tests/threads/e6008_capture_inner_block.mlx:38:43: error: MLX-E6008: `again` is changed in the loop around this task, while tasks of its last turn may still use it
+tests/threads/e6008_capture_inner_block.mlx:23:16: error: MLX-E6008: `frozen` is dropped while tasks spawned in this scope use it
+tests/threads/e6008_capture_inner_block.mlx:39:43: error: MLX-E6008: `again` is changed in the loop around this task, while tasks of its last turn may still use it
 tests/threads/e6007_task_returns_borrow.mlx:16:65: error: MLX-E6007: a borrow of `outside` cannot be a task's result: give back a value, or what owns one
 tests/threads/e6007_handle_escapes.mlx:7:29: error: MLX-E6007: a scope does not give back `Handle(u64)`, which is `@local`
 tests/threads/e6001_no_extent_moves.mlx:16:17: error: MLX-E6001: use of moved value
