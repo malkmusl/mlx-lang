@@ -1142,6 +1142,57 @@ function's calls inside `unsafe` are its author's word: that is where
 
 ### 2.3 Inside the runtime
 
+**As built (step 26, 2026-12-29).** The modules are `std/src/task/`:
+`raw.mlx` (the interface, IF 5.1a), `pool.mlx` (workers, the park
+protocol, spawn, join, help), `deque.mlx`, `job.mlx` (records, slabs),
+`tree.mlx` (scopes, cancellation), `range.mlx` (`parallel_*`),
+`waits.mlx`, `local.mlx` (what the pool keeps of a thread, in its
+block), `checks.mlx` (the debug runs), `system.mlx` and
+`system.brixos.mlx`. Where this section, 2.4 to 2.7 and the code differ,
+the code is right, for these reasons:
+
+- **One deque a worker**, not one a priority: priorities are S4's.
+- **A free list belongs to one thread and has no compare-exchange.** A
+  record is taken by the thread whose scope the job is of and given back
+  by the same one (`release`, a scope's end, a split range's own frame);
+  a thief ends a job and never frees it. A context the record has no
+  room for goes back with the record, not from whoever ran the job.
+- **The outside slot goes with the thread's outermost open scope**, not
+  with the scope that took it: a job of an outer scope can lie in the
+  deque below one of an inner one.
+- **A push wakes or starts a worker only while fewer than the target
+  run** (one that waits in the kernel or in a join does not count as
+  running). When the target runs, nobody is brought: each of those looks
+  when its job ends. The spawner runs the job itself only when no worker
+  is to be had **and** none runs; a first version ran it whenever nobody
+  came and lost the parallel case where the target was reached between
+  the two looks (test 957, `blocks`).
+- **A failed start holds nobody up**: a start is made under the parked
+  stack's word, so two pushes start one worker and none counts on a
+  start that may fail.
+- **The grain is measured from the start** (2.7): the first items run on
+  the caller, one, two, four and so on, until 10 microseconds have
+  passed; the grain is then 50 microseconds of such items, at most
+  n / (8 x (workers + 1)). `std.time`'s monotonic clock is read once a
+  step of that probe and not after. It is not measured again every 64
+  chunks: a piece splits when a thief looks, whatever the grain made of
+  it.
+- **A canceller's second look** comes after a short spin and then after
+  50 microseconds, twice as long each time, to 10 ms at most (2.6 had a
+  flat 10 ms, which every lost signal cost in full).
+- **Linux's alert is signal 38**, and the pool takes it only when the
+  program has no handler of its own for it. With one, a cancel does not
+  end a kernel wait that is under way, and the wait ends by itself.
+- **A program ends when `main` returns**, whatever threads it has: the
+  start code calls `exit_group` (231; 94 on aarch64), not `exit`.
+  Without it a pool's parked workers kept every program alive for a
+  second.
+- **Not built, S4's or later**: priorities, groups and affinity (so G3.8,
+  G3.9 and G3.13 have nothing to hold), energy modes, domains in the
+  order of theft (a victim is taken in the table's order from a random
+  start), the kernel's `pool_watch`, `pipeline`, job times.
+
+
 Module layout: `std/src/task.mlx` (the API of IF 5.1) and `std/src/task/`:
 `pool.mlx`, `deque.mlx` (Chase-Lev), `job.mlx`, `slab.mlx`, `scope.mlx`,
 `parallel.mlx`, `pipeline.mlx`, `channel.mlx`, `cancel.mlx`, `policy.mlx`
@@ -1223,8 +1274,7 @@ const Job = struct {
 spawning thread's slabs: 64 KiB chunks in three size classes (256 B, 1
 KiB, 4 KiB of context and result). **A job's record is always in a
 slab**: a context above 4 KiB (W7001 warns) takes a block of the heap for
-the context alone, named by `large` and freed by whoever ran or dropped
-the job. A deque can hold an entry of a job its joiner claimed long ago
+the context alone, named by `large` and given back with the record. A deque can hold an entry of a job its joiner claimed long ago
 (below); whoever pops it reads the record's state word, and a slab is
 memory that stays, while a heap block may be another's or unmapped by
 then. A record that cannot be had makes the task
@@ -1234,9 +1284,8 @@ keeps them: no `memory_map`, no region, no unmap, no flush per scope. A
 chunk goes back only when its owner's deque is empty (a retiring worker;
 an outside slot given back, whose owner pops what is left of its deque
 first).
-A thief or a joiner frees a record into its owner's free list (an
-intrusive stack whose head holds a record index and a tag, so one 8-byte
-compare-exchange is ABA-safe).
+A record goes back to the free list of the thread that took it, by that
+thread (as built, above).
 
 **A take is a claim first** (gate G3; probe `g3/steal.mlx`). Whoever
 takes an entry from a deque (a pop, a steal, a range job's split)
@@ -1801,7 +1850,7 @@ grain, and work under about N x 10 µs does not get N workers.
     `SA_RESTART`); EINTR goes through the same wrapper. A signal that
     lands between (3) and (4) is lost. **The canceller confirms**: after
     it sent, it looks at the waiters it copied again, first after a short
-    spin and then every 10 ms, and sends again to each that is still
+    spin and then after 50 us, doubling to 10 ms, and sends again to each that is still
     linked with the same ticket; it goes on with its own work when none
     is. It is the thread that set the cancel word, whichever that is (a
     worker whose task failed, the body in `Scope.cancel`, a task that
