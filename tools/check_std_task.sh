@@ -15,7 +15,8 @@
 #     parent's other threads, and what the debug runs find: a followed
 #     address of an ended task's value, a write to a freed block, a turn
 #     under a task that reads its values, a task on another thread's
-#     scope. Each of those ends quietly without the variable.
+#     scope. Each of those but the first ends quietly without the
+#     variable; the first reads whatever stands there by then.
 # The fixtures of the language's rules for tasks, on pools of every size,
 # are tests/run_tasks.sh's.
 #
@@ -92,7 +93,15 @@ while [[ $run_index -lt $runs ]]; do
         run forked 13 MLX_THREAD_CHECK=$level "$work/task_checks" forked
         says forked ': failed: std.task: a forked child waits for a task that ran on another thread of its parent'
     done
-    for name in value block turn scope; do run "$name.quiet" 13 "$work/task_checks" $name; done
+    for name in block turn scope; do run "$name.quiet" 13 "$work/task_checks" $name; done
+    # (What stands at an ended task's value is its thread's to use again:
+    # the value still, or, where a worker ran the task, what the worker
+    # placed there since. The program may read either, or follow it into
+    # nothing; what it never reads without the checks is their poison.)
+    status=0
+    timeout 300 env -i PATH="$PATH" XDG_STATE_HOME="$work/state" XDG_RUNTIME_DIR="$work/runtime" "$work/task_checks" value > "$work/value.quiet.out" 2>&1 < /dev/null || status=$?
+    [[ $status -eq 13 || $status -eq 4 || $status -eq 139 ]] || fail "value.quiet exited $status" "$work/value.quiet.out"
+    ! grep -q '0xa5a5' "$work/value.quiet.out" || fail "value.quiet read the checks' poison" "$work/value.quiet.out"
     run value 139 MLX_THREAD_CHECK=1 "$work/task_checks" value
     says value '0xa5a5a5a5a5a5a5a5 is what'
     run block 1 MLX_THREAD_CHECK=1 "$work/task_checks" block

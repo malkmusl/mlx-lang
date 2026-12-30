@@ -6139,7 +6139,11 @@ are reported), `std/src/task.mlx` and `task/` (new). Large.
   of every kind but the sequential lie at 32-byte bounds.
 - **`__result_drop`** is made only where the result has a `deinit`; a
   scope, a loop and a wait keep nothing of what they are given (T1), so a
-  function that is given a `*const Scope` may spawn on it.
+  function that is given a `*const Scope` may spawn on it. What such a
+  function is given beside the scope it may hand to a task, so the call
+  counts as one that captures it: an `@shared` or `@immutable` address of
+  something in the scope's body is refused there (E7006), and what it
+  leads to stands still until the scope has ended (E6008).
 - **The tag check** is lowered in every program and taken out again,
   with its load and its compare, after the unreachable functions of a
   program without tasks: the bytes of such a program are the same
@@ -6170,7 +6174,7 @@ are reported), `std/src/task.mlx` and `task/` (new). Large.
 - **The sugar** also holds for a scope whose body is one spawn: it gives
   nothing, where the expression rule of step 20 would give a handle.
 
-*Tests*: `tests/run_tasks.sh`, 52 fixtures and what its header says
+*Tests*: `tests/run_tasks.sh`, 61 fixtures and what its header says
 beside them, all in `tests/threads/`: the plan's names with `_runtime`
 where they run, `task_captures_runtime`,
 `task_plain_values_runtime`, `task_owns_moved_capture_runtime`,
@@ -6179,6 +6183,14 @@ where they run, `task_captures_runtime`,
 and G5. `tools/ensure_compiler.sh` asks a compiler for tasks
 (`runs_tasks`).
 
+*Reviewed* (2026-12-30): what an attack on this step and on step 20 broke
+and what held is in G2-REVIEW.md, "The review of steps 20 and 21". After
+it, on the host: the bootstrap and `tools/check_bootstrap.sh`; (Ic) over the
+same list, 962 items, 0 differ; `run_raw_boundary` (1144 programs, no
+place), `run_threads`, `run_tasks` and the other runners named under
+*Run* below. `run_live`, whose clock is 100 times as fast, needs a machine
+that is not busy.
+
 *Not there*: `Scope.thread` (it came with step 22), `pipeline` (step 32)
 and a pool, so nothing of this step ran two bodies at once: what
 the checks promise is proven by what they refuse, not by a race that did
@@ -6186,6 +6198,20 @@ not happen. A struct, an array or a tuple of owners without a `deinit` of
 its own ends none of its fields' owners, in a task as elsewhere
 (ownership.xml): a task that gives up such a value it captured leaks them
 as any function does.
+*Left to who puts the pool in*: `tools/check_raw_wrappers.sh` lists 15
+places of `task/run.mlx` and 3 of `task.mlx`, helpers that make an address
+of an integer and are no `unsafe fn` (`scopeAt`, `jobAt`, `heldAt`,
+`copy`, ...). LANG 4.7 wants std.task off that list, and the pool's files
+have the same helpers.
+
+*Run* (2026-12-29, on the host): the bootstrap to its fixed point and
+`tools/check_bootstrap.sh`; (Ic) over the list of the trunk's commit before
+steps 20 and 21, 962 items, 0 differ; `run_tasks`, `run_blocks`, `run_borrows`,
+`run_classes`, `run_ownership`, `run_raw_boundary`, `run_threads`,
+`run_inline` and the other runners of the language, every
+numbered test `run_std_modules.sh` runs, `check_copies.sh`,
+`check_lsp.sh` and `check_overflow_report.sh`. *Not run*: anything on
+brixOS and on aarch64.
 
 **22. L6b with S2b: Safe Threads.** *Compiler*: the kind `@Thread`,
 its captures (by move or copy), R5 as **E7008 for thread entries**,
