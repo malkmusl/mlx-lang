@@ -1,0 +1,282 @@
+// What functions give back, for the plain views a task captures
+// (spec/00-language/threads.xml, TaskCaptures). `const v = list.items()`
+// may go into a task because `items` gives back a view into the list it is
+// given; a function that gives back a slice of a module's variable, or one
+// it loaded from somewhere, gives no such view, however it is called.
+//
+// The borrow walk (borrow_walk.mlx) reads every function whose result may
+// hold a plain address (borrow_types.mlx, LOOSE), and says here where the
+// results lead: into what the function's parameters lead to and constant
+// data, or elsewhere too; and which calls gave them, whose own functions
+// may be read later, or never. A captured view that came out of calls is
+// noted with them. When every body is read (ir/lower.mlx, settleClasses)
+// the notes are judged: a function leads elsewhere when one of the calls
+// its result comes from does, or calls what was not read.
+const allocator_module = @import("../../../std/bootstrap/allocator.mlx")
+const vector = @import("../../../std/bootstrap/vector.mlx")
+const diagnostic = @import("../diagnostic.mlx")
+const classes = @import("./classes.mlx")
+const literal_fit = @import("./literal_fit.mlx")
+
+pub const NONE: usize = 18446744073709551615
+
+// A function: its module's node store and its declaration there. All the
+// instances of a generic function are one, which leads elsewhere when one
+// of them does.
+const Function = struct {
+    nodes: usize
+    declaration: usize
+    // Its body was read; its result leads elsewhere.
+    read: bool
+    strays: bool
+    // The function before it in its bucket.
+    before: usize
+}
+
+// The result of `from` comes from a call of `to`.
+const Call = struct {
+    from: usize
+    to: usize
+}
+
+// The captured view `name`, at the bytes `start` to `end` of the file,
+// comes from a call of `function`.
+const Asked = struct {
+    function: usize
+    sourcePointer: [*]const u8
+    sourceLength: usize
+    pathPointer: [*]const u8
+    pathLength: usize
+    start: usize
+    end: usize
+    namePointer: [*]const u8
+    nameLength: usize
+    calleePointer: [*]const u8
+    calleeLength: usize
+}
+
+const BUCKETS: usize = 1024
+var ready = false
+var functions: vector.Vector = undefined
+var calls: vector.Vector = undefined
+var asked: vector.Vector = undefined
+var buckets: [1024]usize = undefined
+// Something found no memory: no view is taken for known.
+var lost = false
+
+// The functions the body being walked calls for a result that may hold a
+// plain address, one bit each of `borrows.Value.asks`.
+const MAX_CALLED: usize = 60
+var called: [60]usize = undefined
+var called_name: [60][*]const u8 = undefined
+var called_name_length: [60]usize = undefined
+var called_count: usize = 0
+
+// What `const` locals of the body that are no borrows hold
+// (`const w = values[1..]`): by symbol.
+const MAX_LOCALS: usize = 64
+var local_symbol: [64]usize = undefined
+var local_strays: [64]u8 = undefined
+var local_asks: [64]usize = undefined
+var local_count: usize = 0
+
+// What the function's results so far do.
+var result_strays = false
+var result_asks: usize = 0
+
+fn begin(allocator: allocator_module.Allocator) -> void {
+    if ready { return }
+    ready = true
+    functions = vector.Vector.init(allocator, @sizeOf(Function), @alignOf(Function), 256)
+    calls = vector.Vector.init(allocator, @sizeOf(Call), @alignOf(Call), 256)
+    asked = vector.Vector.init(allocator, @sizeOf(Asked), @alignOf(Asked), 16)
+    var index: usize = 0
+    while index < BUCKETS {
+        buckets[index] = NONE
+        index += 1
+    }
+}
+
+fn functionAt(index: usize) -> *Function {
+    unsafe { return @ptrCast(*Function, vector.Vector.at(functions, index)) }
+}
+
+fn callAt(index: usize) -> *Call {
+    unsafe { return @ptrCast(*Call, vector.Vector.at(calls, index)) }
+}
+
+fn askedAt(index: usize) -> *Asked {
+    unsafe { return @ptrCast(*Asked, vector.Vector.at(asked, index)) }
+}
+
+fn numberOf(nodes: usize, declaration: usize) -> usize {
+    const bucket = (declaration ^ (nodes >> 4)) % BUCKETS
+    var index = buckets[bucket]
+    while index != NONE {
+        const known = functionAt(index)
+        if known.*.declaration == declaration && known.*.nodes == nodes { return index }
+        index = known.*.before
+    }
+    var made = Function.{ .nodes = nodes, .declaration = declaration, .read = false, .strays = false, .before = buckets[bucket] }
+    unsafe {
+        if !vector.Vector.appendAt(&functions, @ptrCast([*]const u8, &made)) {
+            lost = true
+            return NONE
+        }
+    }
+    buckets[bucket] = functions.length - 1
+    return functions.length - 1
+}
+
+// The walk of a function's body begins.
+pub fn enter(allocator: allocator_module.Allocator) -> void {
+    begin(allocator)
+    called_count = 0
+    local_count = 0
+    result_strays = false
+    result_asks = 0
+}
+
+// The body calls the function declared at `declaration`: the bit its
+// result asks by (0: more functions are called than are followed).
+pub fn call(nodes: usize, declaration: usize, name_pointer: [*]const u8, name_length: usize) -> usize {
+    const function = numberOf(nodes, declaration)
+    if function == NONE { return 0 }
+    var index: usize = 0
+    var bit: usize = 1
+    while index < called_count {
+        if called[index] == function { return bit }
+        bit = bit * 2
+        index += 1
+    }
+    if called_count == MAX_CALLED { return 0 }
+    called[called_count] = function
+    called_name[called_count] = name_pointer
+    called_name_length[called_count] = name_length
+    called_count += 1
+    return bit
+}
+
+// The `const` local `symbol` holds a value that is no borrow.
+pub fn noteLocal(symbol: usize, strays: u8, asks: usize) -> void {
+    if local_count == MAX_LOCALS { return }
+    local_symbol[local_count] = symbol
+    local_strays[local_count] = strays
+    local_asks[local_count] = asks
+    local_count += 1
+}
+
+// What is known of the local `symbol`: whether anything is, and
+// Value.strays and Value.asks.
+pub fn localOf(symbol: usize) -> (bool, u8, usize) {
+    var index = local_count
+    while index > 0 {
+        index -= 1
+        if local_symbol[index] == symbol { return -> (true, local_strays[index], local_asks[index]) }
+    }
+    return -> (false, 0, 0)
+}
+
+// The function gives back a value that leads elsewhere (`strays`), or
+// where the calls `asks` do.
+pub fn gives(strays: bool, asks: usize) -> void {
+    result_strays = result_strays || strays
+    result_asks = result_asks | asks
+}
+
+// The body of the function declared at `declaration` is walked. `followed`:
+// the walk read all of it.
+pub fn leave(nodes: usize, declaration: usize, followed: bool) -> void {
+    const function = numberOf(nodes, declaration)
+    if function == NONE { return }
+    functionAt(function).*.read = true
+    if result_strays || !followed { functionAt(function).*.strays = true }
+    var index: usize = 0
+    var rest = result_asks
+    while index < called_count && rest != 0 {
+        if rest % 2 != 0 {
+            var made = Call.{ .from = function, .to = called[index] }
+            unsafe {
+                if !vector.Vector.appendAt(&calls, @ptrCast([*]const u8, &made)) { lost = true }
+            }
+        }
+        rest = rest / 2
+        index += 1
+    }
+}
+
+// The view `name`, captured at the bytes `start` to `end`, came out of the
+// calls `asks`.
+pub fn capture(source: []const u8, path: []const u8, start: usize, end: usize, name: []const u8, asks: usize) -> void {
+    var index: usize = 0
+    var rest = asks
+    while index < called_count && rest != 0 {
+        if rest % 2 != 0 {
+            unsafe {
+                var made = Asked.{
+                    .function = called[index],
+                    .sourcePointer = @ptrCast([*]const u8, source),
+                    .sourceLength = source.length,
+                    .pathPointer = @ptrCast([*]const u8, path),
+                    .pathLength = path.length,
+                    .start = start,
+                    .end = end,
+                    .namePointer = @ptrCast([*]const u8, name),
+                    .nameLength = name.length,
+                    .calleePointer = called_name[index],
+                    .calleeLength = called_name_length[index],
+                }
+                if !vector.Vector.appendAt(&asked, @ptrCast([*]const u8, &made)) { lost = true }
+            }
+        }
+        rest = rest / 2
+        index += 1
+    }
+}
+
+var words: [400]u8 = undefined
+var length: usize = 0
+
+fn put(text: []const u8) -> void { unsafe { literal_fit.put(@ptrCast([*]u8, &words), &length, text) } }
+
+fn putName(pointer: [*]const u8, count: usize) -> void {
+    put("`")
+    unsafe { put(pointer[0..if count > 60 { 60 } else { count }]) }
+    put("`")
+}
+
+// Every body is read: says of each captured view that came out of a call
+// what the function called may give back beside (classes.mlx counts it).
+pub fn settle() -> void {
+    if !ready || asked.length == 0 { return }
+    // (A function that calls itself for its result leads where its other
+    // results do.)
+    var changed = true
+    while changed {
+        changed = false
+        var index: usize = 0
+        while index < calls.length {
+            const from = functionAt(callAt(index).*.from)
+            const to = functionAt(callAt(index).*.to)
+            if !from.*.strays && (to.*.strays || !to.*.read) {
+                from.*.strays = true
+                changed = true
+            }
+            index += 1
+        }
+    }
+    var index: usize = 0
+    while index < asked.length {
+        const view = askedAt(index)
+        index += 1
+        const function = functionAt(view.*.function)
+        if function.*.read && !function.*.strays && !lost { continue }
+        length = 0
+        putName(view.*.namePointer, view.*.nameLength)
+        put(" is what ")
+        putName(view.*.calleePointer, view.*.calleeLength)
+        put(if function.*.read { " gave back, which may be no view into the owner it was given, and cannot be captured by a task" } else { " gave back, whose body the compiler does not read here, and cannot be captured by a task" })
+        unsafe { classes.failAt(view.*.sourcePointer[0..view.*.sourceLength], view.*.pathPointer[0..view.*.pathLength], view.*.start, view.*.end, diagnostic.Code.local_address_crosses_thread, words[0..length]) }
+    }
+    asked.length = 0
+}

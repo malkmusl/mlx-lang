@@ -1,0 +1,645 @@
+// Returned values that lead into the frame of the function that returns
+// them (MLX-E6011, spec/00-language/ownership.xml, "Frames"): the frame is
+// given back with the return, and what the caller is handed leads to
+// whatever the next call puts there.
+//
+// It reads the program as it was lowered, before a pass has moved or
+// expanded anything, so that every optimization level says the same. What
+// lies in the frame is an alloca without a size (a local of a word: a
+// number, an address, a slice or an optional in one or more of them, and a
+// parameter's own copy of it) or with arg1 == 1 (a `const` that is a copy
+// of a struct, a union or an array, and the words of a local that lie
+// together). What an alloca takes from the arena, a literal or a `var`,
+// outlives the function (docs/reference/abi.md) and is no part of this.
+//
+// For each function whose result may hold an address (or a struct by its
+// address), each value gets the storage it is an address into: an alloca or
+// a parameter, and how far into it. What is stored is followed by storage
+// and distance, so that a struct that holds a slice into the frame beside
+// others is known to, and its other fields are not taken for it. A local
+// that is given several values leads where any of them does: the order of a
+// body's statements is not looked at. A value that may be one of several
+// addresses keeps the one into the frame; where it is stored, handed on or
+// returned all of them count (collect). A call hands back what the callee's own summary says it does
+// (`id(&x)`, `Reader.init(buffer[0..])`); what a callee reads out of the
+// memory it is given, and what a function called through a pointer gives,
+// is not known here and is not said.
+const vector = @import("../../../std/bootstrap/vector.mlx")
+const mem = @import("../../../std/bootstrap/mem.mlx")
+const page_allocator = @import("../../../std/bootstrap/page_allocator.mlx")
+const lir = @import("./lir.mlx")
+const types_store = @import("../sema/types/store.mlx")
+const borrow_types = @import("../sema/borrow_types.mlx")
+const aggregate_copy = @import("./lowering/aggregate_copy.mlx")
+
+// Somewhere in a storage: how far is not known.
+const ANYWHERE: usize = 18446744073709551615
+
+// A returned value that leads into the frame.
+pub const Found = struct {
+    // The instruction that gives it to the caller, and the alloca it leads
+    // to.
+    at: usize
+    storage: usize
+    // The storage is a parameter's (its instruction stands where the
+    // function does, not where the parameter is named).
+    parameter: bool
+}
+
+// What lies `offset` bytes into the storage of an alloca: an address
+// `inside` bytes into `storage`.
+const Cell = struct {
+    offset: usize
+    storage: usize
+    inside: usize
+    next: usize
+}
+
+// The result of a function leads into its parameter: the result itself
+// (DIRECT), or what lies `offset` bytes into a struct it gives.
+const DIRECT: usize = 18446744073709551614
+const HandedBack = struct {
+    parameter: usize
+    offset: usize
+    next: usize
+}
+
+const Walk = struct {
+    ir: *lir.Lir
+    types: *types_store.Store
+    count: usize
+    // By instruction: the storage its value is an address into (lir.NONE:
+    // none of these), and how far.
+    storage: [*]usize
+    inside: [*]usize
+    // By instruction: the first cell of an alloca; of a function's label
+    // the first HandedBack of the function.
+    first: [*]usize
+    cells: vector.Vector
+    handed: vector.Vector
+    // By symbol: the label of its function.
+    labels: [*]usize
+    symbolCount: usize
+    // By type: whether a value of it may hold an address (0: not asked yet,
+    // 1: no, 2: yes).
+    leads: [*]usize
+    typeCount: usize
+    changed: bool
+}
+
+fn cellAt(w: *Walk, index: usize) -> *Cell { unsafe { return @ptrCast(*Cell, vector.Vector.at(w.*.cells, index)) } }
+fn handedAt(w: *Walk, index: usize) -> *HandedBack { unsafe { return @ptrCast(*HandedBack, vector.Vector.at(w.*.handed, index)) } }
+
+fn isLabel(inst: *lir.Inst) -> bool { return inst.*.opcode == lir.Opcode.label && inst.*.arg0 != lir.NONE }
+
+// Whether the alloca lies in the frame.
+fn inFrame(w: *Walk, index: usize) -> bool {
+    const inst = lir.instAt(w.*.ir, index)
+    return inst.*.opcode == lir.Opcode.alloca && (inst.*.arg0 == lir.NONE || inst.*.arg1 == 1)
+}
+
+fn isAlloca(w: *Walk, index: usize) -> bool { return index < w.*.count && lir.instAt(w.*.ir, index).*.opcode == lir.Opcode.alloca }
+
+// Whether a value of the type may hold an address (one without a type may).
+fn mayLead(w: *Walk, type_id: usize) -> bool {
+    if type_id == lir.NONE || type_id == 0 || type_id >= w.*.typeCount { return true }
+    if w.*.leads[type_id] == 0 { w.*.leads[type_id] = if borrow_types.holdsAddress(w.*.types, type_id) { 2 } else { 1 } }
+    return w.*.leads[type_id] == 2
+}
+
+// Whether a word of the type may be an address: of a struct, a union or an
+// array, which is held by its address, it is one whatever it holds.
+fn mayBeAddress(w: *Walk, type_id: usize) -> bool { return mayLead(w, type_id) || aggregate_copy.isMemoryType(w.*.types, type_id) }
+
+// Whether a result of the type holds a struct, a union or an array in a
+// word of its own, by its address (a tuple or an error union of one).
+fn holdsPlace(w: *Walk, type_id: usize, depth: usize) -> bool {
+    if type_id == 0 || type_id >= w.*.typeCount || depth > 8 { return false }
+    const value = types_store.Store.get(w.*.types, type_id)
+    if value.*.kind == types_store.Kind.error_union { return aggregate_copy.isMemoryType(w.*.types, value.*.rhs) || holdsPlace(w, value.*.rhs, depth + 1) }
+    if value.*.kind != types_store.Kind.tuple { return false }
+    var index: usize = 0
+    while index < types_store.Store.get(w.*.types, type_id).*.extraLength {
+        const part = types_store.Store.extraAt(w.*.types, types_store.Store.get(w.*.types, type_id).*.extraStart + index)
+        if aggregate_copy.isMemoryType(w.*.types, part) || holdsPlace(w, part, depth + 1) { return true }
+        index += 1
+    }
+    return false
+}
+
+fn kindOf(w: *Walk, type_id: usize) -> types_store.Kind {
+    if type_id == lir.NONE || type_id >= w.*.typeCount { return types_store.Kind.void_type }
+    return types_store.Store.get(w.*.types, type_id).*.kind
+}
+
+fn moved(offset: usize, by: usize) -> usize { return if offset == ANYWHERE || by == ANYWHERE { ANYWHERE } else { offset +% by } }
+
+// The value of `index` is an address into `storage`. (Of two storages the
+// one of the frame stays, else the first.)
+fn give(w: *Walk, index: usize, storage: usize, inside: usize) -> void {
+    if storage == lir.NONE { return }
+    if w.*.storage[index] == lir.NONE || (w.*.storage[index] != storage && inFrame(w, storage) && !inFrame(w, w.*.storage[index])) {
+        w.*.storage[index] = storage
+        w.*.inside[index] = inside
+        w.*.changed = true
+    } else if w.*.storage[index] == storage && w.*.inside[index] != inside && w.*.inside[index] != ANYWHERE {
+        w.*.inside[index] = ANYWHERE
+        w.*.changed = true
+    }
+}
+
+fn giveOf(w: *Walk, index: usize, from: usize, by: usize) -> void {
+    if from < w.*.count { give(w, index, w.*.storage[from], moved(w.*.inside[from], by)) }
+}
+
+// `offset` bytes into the storage of the alloca `at` lies an address
+// `inside` bytes into `storage`.
+fn put(w: *Walk, at: usize, offset: usize, storage: usize, inside: usize) -> void {
+    if storage == lir.NONE || !isAlloca(w, at) { return }
+    var cell = w.*.first[at]
+    var length: usize = 0
+    while cell != lir.NONE {
+        const held = cellAt(w, cell)
+        if held.*.offset == offset && held.*.storage == storage {
+            if held.*.inside != inside && held.*.inside != ANYWHERE {
+                held.*.inside = ANYWHERE
+                w.*.changed = true
+            }
+            return
+        }
+        length += 1
+        cell = held.*.next
+    }
+    // (A table of hundreds of addresses is not followed.)
+    if length >= 64 { return }
+    var made = Cell.{ .offset = offset, .storage = storage, .inside = inside, .next = w.*.first[at] }
+    unsafe {
+        if !vector.Vector.appendAt(&w.*.cells, @ptrCast([*]const u8, &made)) { return }
+    }
+    w.*.first[at] = w.*.cells.length - 1
+    w.*.changed = true
+}
+
+// The storages a value may be an address into, and how far, as `collect`
+// finds them.
+const MAX_SOURCES: usize = 16
+var source_storage: [16]usize = undefined
+var source_inside: [16]usize = undefined
+var source_count: usize = 0
+
+fn addSource(storage: usize, inside: usize) -> void {
+    var index: usize = 0
+    while index < source_count {
+        if source_storage[index] == storage {
+            if source_inside[index] != inside { source_inside[index] = ANYWHERE }
+            return
+        }
+        index += 1
+    }
+    if storage == lir.NONE || source_count == MAX_SOURCES { return }
+    source_storage[source_count] = storage
+    source_inside[source_count] = inside
+    source_count += 1
+}
+
+// Every storage the value may lead to: a local that is given several, and a
+// call that hands back one of several arguments, lead to all of them. The
+// value's own (storage, inside) comes first.
+fn collect(w: *Walk, value: usize) -> void {
+    source_count = 0
+    if value >= w.*.count || w.*.storage[value] == lir.NONE { return }
+    addSource(w.*.storage[value], w.*.inside[value])
+    collectMore(w, value, 6)
+}
+
+fn collectMore(w: *Walk, value: usize, depth: usize) -> void {
+    if value >= w.*.count || w.*.storage[value] == lir.NONE { return }
+    const inst = lir.instAt(w.*.ir, value)
+    const op = inst.*.opcode
+    if depth != 0 && (op == lir.Opcode.copy || op == lir.Opcode.cast || op == lir.Opcode.bitcast) {
+        collectMore(w, inst.*.arg0, depth - 1)
+    } else if op == lir.Opcode.load {
+        const at = w.*.storage[inst.*.arg0]
+        if !isAlloca(w, at) { return }
+        const offset = w.*.inside[inst.*.arg0]
+        var cell = w.*.first[at]
+        while cell != lir.NONE {
+            const held = cellAt(w, cell)
+            cell = held.*.next
+            if held.*.offset == offset || held.*.offset == ANYWHERE || offset == ANYWHERE { addSource(held.*.storage, held.*.inside) }
+        }
+    } else if depth != 0 && op == lir.Opcode.direct_call {
+        const label = labelOf(w, inst)
+        if label == lir.NONE { return }
+        var at = w.*.first[label]
+        while at != lir.NONE {
+            const entry = handedAt(w, at)
+            at = entry.*.next
+            if entry.*.offset != DIRECT || entry.*.parameter >= inst.*.arg2 { continue }
+            const argument = lir.getExtra(w.*.ir, inst.*.arg1 + entry.*.parameter)
+            if argument >= w.*.count || w.*.storage[argument] == lir.NONE { continue }
+            addSource(w.*.storage[argument], ANYWHERE)
+            collectMore(w, argument, depth - 1)
+        }
+    } else if depth == 0 || op == lir.Opcode.alloca || op == lir.Opcode.param {
+        addSource(w.*.storage[value], w.*.inside[value])
+    }
+}
+
+// What is read `offset` bytes into the storage of the alloca `at`.
+fn read(w: *Walk, index: usize, at: usize, offset: usize) -> void {
+    if !isAlloca(w, at) { return }
+    var cell = w.*.first[at]
+    while cell != lir.NONE {
+        const held = cellAt(w, cell)
+        cell = held.*.next
+        if held.*.offset == offset || held.*.offset == ANYWHERE || offset == ANYWHERE { give(w, index, held.*.storage, held.*.inside) }
+    }
+}
+
+// The `size` bytes at `from` are copied to `to`.
+fn copy(w: *Walk, to: usize, from: usize, size: usize) -> void {
+    if to >= w.*.count || from >= w.*.count { return }
+    const target = w.*.storage[to]
+    const source = w.*.storage[from]
+    if target == lir.NONE || source == lir.NONE || target == source || !isAlloca(w, target) || !isAlloca(w, source) { return }
+    const base = w.*.inside[from]
+    var cell = w.*.first[source]
+    while cell != lir.NONE {
+        const held = cellAt(w, cell).*
+        cell = held.next
+        const known = held.offset != ANYWHERE && base != ANYWHERE && size != ANYWHERE
+        if known && (held.offset < base || held.offset - base >= size) { continue }
+        put(w, target, if known { moved(w.*.inside[to], held.offset - base) } else { ANYWHERE }, held.storage, held.inside)
+    }
+}
+
+// The word `part` of the value `value` of several words.
+fn element(w: *Walk, index: usize, value: usize, part: usize) -> void {
+    var at = value
+    var steps: usize = 0
+    while at < w.*.count && steps < 16 {
+        const inst = lir.instAt(w.*.ir, at)
+        if inst.*.opcode == lir.Opcode.tuple_literal {
+            if part < inst.*.arg1 { giveOf(w, index, lir.getExtra(w.*.ir, inst.*.arg0 + part), 0) }
+            return
+        }
+        if inst.*.opcode != lir.Opcode.copy && inst.*.opcode != lir.Opcode.cast && inst.*.opcode != lir.Opcode.bitcast { break }
+        at = inst.*.arg0
+        steps += 1
+    }
+    if at >= w.*.count { return }
+    // (A slice's length, an error union's number: numbers.)
+    const type_id = lir.instAt(w.*.ir, at).*.typeId
+    const kind = kindOf(w, type_id)
+    if kind == types_store.Kind.slice && part != 0 { return }
+    if kind == types_store.Kind.error_union && part != 1 { return }
+    giveOf(w, index, at, 0)
+}
+
+fn labelOf(w: *Walk, inst: *lir.Inst) -> usize {
+    if inst.*.opcode != lir.Opcode.direct_call || inst.*.arg0 >= w.*.symbolCount { return lir.NONE }
+    return w.*.labels[inst.*.arg0]
+}
+
+fn call(w: *Walk, index: usize, inst: *lir.Inst) -> void {
+    const slot = inst.*.flags & lir.FLAG_RETURN_SLOT != 0
+    if slot { giveOf(w, index, lir.getExtra(w.*.ir, inst.*.arg1), 0) }
+    const label = labelOf(w, inst)
+    if label == lir.NONE { return }
+    var at = w.*.first[label]
+    while at != lir.NONE {
+        const entry = handedAt(w, at)
+        at = entry.*.next
+        if entry.*.parameter >= inst.*.arg2 { continue }
+        const argument = lir.getExtra(w.*.ir, inst.*.arg1 + entry.*.parameter)
+        if argument >= w.*.count || w.*.storage[argument] == lir.NONE { continue }
+        if entry.*.offset == DIRECT {
+            give(w, index, w.*.storage[argument], ANYWHERE)
+        } else if slot {
+            const result = lir.getExtra(w.*.ir, inst.*.arg1)
+            if result < w.*.count && w.*.storage[result] != lir.NONE {
+                collect(w, argument)
+                var source: usize = 0
+                while source < source_count {
+                    put(w, w.*.storage[result], moved(w.*.inside[result], entry.*.offset), source_storage[source], ANYWHERE)
+                    source += 1
+                }
+            }
+        }
+    }
+}
+
+// Whether the parameter word is the length of a slice: its first word has
+// the type, and this one follows it.
+fn isLengthWord(w: *Walk, index: usize) -> bool {
+    if index == 0 || lir.instAt(w.*.ir, index).*.typeId != lir.NONE { return false }
+    var before = index - 1
+    while before > 0 && lir.instAt(w.*.ir, before).*.opcode != lir.Opcode.param { before -= 1 }
+    return kindOf(w, lir.instAt(w.*.ir, before).*.typeId) == types_store.Kind.slice
+}
+
+fn step(w: *Walk, index: usize) -> void {
+    const inst = lir.instAt(w.*.ir, index)
+    const op = inst.*.opcode
+    if op == lir.Opcode.alloca {
+        give(w, index, index, 0)
+    } else if op == lir.Opcode.param {
+        if mayBeAddress(w, inst.*.typeId) && !isLengthWord(w, index) { give(w, index, index, 0) }
+    } else if op == lir.Opcode.copy || op == lir.Opcode.cast || op == lir.Opcode.bitcast || op == lir.Opcode.aggregate_copy || op == lir.Opcode.addr {
+        if mayBeAddress(w, inst.*.typeId) || op == lir.Opcode.cast { giveOf(w, index, inst.*.arg0, 0) }
+    } else if op == lir.Opcode.gep {
+        const by = if inst.*.arg1 < w.*.count { lir.instAt(w.*.ir, inst.*.arg1) } else { inst }
+        giveOf(w, index, inst.*.arg0, if by.*.opcode == lir.Opcode.const_i { by.*.arg0 *% inst.*.arg2 } else { ANYWHERE })
+    } else if op == lir.Opcode.add {
+        // (An address by a distance; and the distance, `a - b`, is none.)
+        giveOf(w, index, inst.*.arg0, ANYWHERE)
+        giveOf(w, index, inst.*.arg1, ANYWHERE)
+    } else if op == lir.Opcode.sub {
+        if inst.*.arg1 >= w.*.count || w.*.storage[inst.*.arg1] == lir.NONE { giveOf(w, index, inst.*.arg0, ANYWHERE) }
+    } else if op == lir.Opcode.tuple_literal {
+        var part: usize = 0
+        while part < inst.*.arg1 {
+            giveOf(w, index, lir.getExtra(w.*.ir, inst.*.arg0 + part), 0)
+            part += 1
+        }
+    } else if op == lir.Opcode.tuple_element {
+        if mayBeAddress(w, inst.*.typeId) { element(w, index, inst.*.arg0, inst.*.arg1) }
+    } else if op == lir.Opcode.error_payload || op == lir.Opcode.error_payload_part {
+        if mayBeAddress(w, inst.*.typeId) { giveOf(w, index, inst.*.arg0, 0) }
+    } else if op == lir.Opcode.load {
+        if inst.*.arg0 < w.*.count && w.*.storage[inst.*.arg0] != lir.NONE && inst.*.flags & lir.FLAG_NUMBER == 0 && mayBeAddress(w, inst.*.typeId) && (inst.*.arg1 == 0 || inst.*.arg1 >= 8) {
+            read(w, index, w.*.storage[inst.*.arg0], w.*.inside[inst.*.arg0])
+        }
+    } else if op == lir.Opcode.store {
+        if inst.*.arg0 < w.*.count && inst.*.arg1 < w.*.count && isAlloca(w, w.*.storage[inst.*.arg0]) {
+            collect(w, inst.*.arg1)
+            var source: usize = 0
+            while source < source_count {
+                put(w, w.*.storage[inst.*.arg0], w.*.inside[inst.*.arg0], source_storage[source], source_inside[source])
+                source += 1
+            }
+        }
+    } else if op == lir.Opcode.mem_copy {
+        copy(w, inst.*.arg0, inst.*.arg1, inst.*.arg2)
+    } else if op == lir.Opcode.direct_call || op == lir.Opcode.call {
+        call(w, index, inst)
+    }
+}
+
+// The alloca of the frame that an address into `storage` leads to: it, or
+// what lies in it (lir.NONE: none).
+fn frameOf(w: *Walk, storage: usize, depth: usize) -> usize {
+    if storage == lir.NONE || !isAlloca(w, storage) { return lir.NONE }
+    if inFrame(w, storage) { return storage }
+    if depth == 0 { return lir.NONE }
+    var cell = w.*.first[storage]
+    while cell != lir.NONE {
+        const held = cellAt(w, cell).*
+        cell = held.next
+        if held.storage == storage { continue }
+        const found = frameOf(w, held.storage, depth - 1)
+        if found != lir.NONE { return found }
+    }
+    return lir.NONE
+}
+
+fn parameterNumber(w: *Walk, label: usize, storage: usize) -> usize {
+    var at = label + 1
+    var number: usize = 0
+    while at <= storage {
+        const inst = lir.instAt(w.*.ir, at)
+        if inst.*.opcode == lir.Opcode.param {
+            if at == storage && inst.*.typeId != lir.NONE { return number }
+            if at == storage { return if number == 0 { 0 } else { number - 1 } }
+            if inst.*.typeId != lir.NONE { number += 1 }
+        }
+        at += 1
+    }
+    return lir.NONE
+}
+
+// The function gives back an address into its parameter `storage`.
+fn hand(w: *Walk, label: usize, storage: usize, offset: usize) -> void {
+    if storage == lir.NONE || lir.instAt(w.*.ir, storage).*.opcode != lir.Opcode.param { return }
+    const parameter = parameterNumber(w, label, storage)
+    if parameter == lir.NONE { return }
+    var at = w.*.first[label]
+    while at != lir.NONE {
+        const entry = handedAt(w, at)
+        if entry.*.parameter == parameter && entry.*.offset == offset { return }
+        at = entry.*.next
+    }
+    var made = HandedBack.{ .parameter = parameter, .offset = offset, .next = w.*.first[label] }
+    unsafe {
+        if !vector.Vector.appendAt(&w.*.handed, @ptrCast([*]const u8, &made)) { return }
+    }
+    w.*.first[label] = w.*.handed.length - 1
+}
+
+// Whether what stands where the storage was made is a statement's word and
+// no local's name (the value an `if` gives has a place too).
+pub fn isStatement(word: []const u8) -> bool {
+    return textIs(word, "if") || textIs(word, "while") || textIs(word, "match") || textIs(word, "return") || textIs(word, "fn") || textIs(word, "unsafe")
+}
+
+// The value a `for` gives its body: a copy of the element.
+pub fn isLoops(word: []const u8) -> bool { return textIs(word, "for") }
+
+fn textIs(text: []const u8, expected: []const u8) -> bool {
+    unsafe { return text.length == expected.length && mem.eql(@ptrCast([*]const u8, text), @ptrCast([*]const u8, expected), text.length) }
+}
+
+fn isResultSlot(w: *Walk, storage: usize) -> bool {
+    if storage == lir.NONE { return false }
+    const inst = lir.instAt(w.*.ir, storage)
+    return inst.*.opcode == lir.Opcode.param && inst.*.flags & lir.FLAG_RETURN_SLOT != 0
+}
+
+// Whether a parameter is put into the alloca as the function begins.
+fn isParameters(w: *Walk, storage: usize) -> bool {
+    var at = storage + 1
+    while at < w.*.count && !isLabel(lir.instAt(w.*.ir, at)) {
+        const inst = lir.instAt(w.*.ir, at)
+        if inst.*.opcode == lir.Opcode.store && inst.*.arg0 < w.*.count && w.*.storage[inst.*.arg0] == storage {
+            return inst.*.arg1 < w.*.count && lir.instAt(w.*.ir, inst.*.arg1).*.opcode == lir.Opcode.param
+        }
+        at += 1
+    }
+    return false
+}
+
+fn note(w: *Walk, found: *vector.Vector, at: usize, storage: usize) -> void {
+    if storage == lir.NONE { return }
+    var made = Found.{ .at = at, .storage = storage, .parameter = isParameters(w, storage) }
+    unsafe { const kept = vector.Vector.appendAt(found, @ptrCast([*]const u8, &made)) }
+}
+
+// The value `value` is given to the caller `offset` bytes into a struct
+// (DIRECT: as the result).
+fn given(w: *Walk, label: usize, at: usize, value: usize, offset: usize, found: *vector.Vector) -> void {
+    if value >= w.*.count || w.*.storage[value] == lir.NONE { return }
+    collect(w, value)
+    var frame = lir.NONE
+    var source: usize = 0
+    while source < source_count {
+        hand(w, label, source_storage[source], offset)
+        if frame == lir.NONE { frame = frameOf(w, source_storage[source], 4) }
+        source += 1
+    }
+    note(w, found, at, frame)
+}
+
+// What the instruction gives the caller: the operand of a return, and what
+// is written into the caller's storage for the result.
+fn results(w: *Walk, label: usize, index: usize, found: *vector.Vector) -> void {
+    const inst = lir.instAt(w.*.ir, index)
+    const op = inst.*.opcode
+    if op == lir.Opcode.ret || op == lir.Opcode.ret_error_union || op == lir.Opcode.ret_slice {
+        if inst.*.flags & lir.FLAG_RETURN_SLOT != 0 || inst.*.arg0 >= w.*.count { return }
+        const value = lir.instAt(w.*.ir, inst.*.arg0)
+        if value.*.opcode != lir.Opcode.tuple_literal {
+            given(w, label, index, inst.*.arg0, DIRECT, found)
+            return
+        }
+        var part: usize = 0
+        while part < value.*.arg1 {
+            given(w, label, index, lir.getExtra(w.*.ir, value.*.arg0 + part), DIRECT, found)
+            part += 1
+        }
+    } else if op == lir.Opcode.store {
+        if inst.*.arg0 < w.*.count && isResultSlot(w, w.*.storage[inst.*.arg0]) { given(w, label, index, inst.*.arg1, w.*.inside[inst.*.arg0], found) }
+    } else if op == lir.Opcode.mem_copy {
+        if inst.*.arg0 >= w.*.count || inst.*.arg1 >= w.*.count || !isResultSlot(w, w.*.storage[inst.*.arg0]) { return }
+        const source = w.*.storage[inst.*.arg1]
+        if source == lir.NONE || !isAlloca(w, source) { return }
+        const base = w.*.inside[inst.*.arg1]
+        var cell = w.*.first[source]
+        while cell != lir.NONE {
+            const held = cellAt(w, cell).*
+            cell = held.next
+            const known = held.offset != ANYWHERE && base != ANYWHERE
+            if known && (held.offset < base || held.offset - base >= inst.*.arg2) { continue }
+            hand(w, label, held.storage, if known { moved(w.*.inside[inst.*.arg0], held.offset - base) } else { ANYWHERE })
+            note(w, found, index, frameOf(w, held.storage, 4))
+        }
+    } else if op == lir.Opcode.direct_call && inst.*.flags & lir.FLAG_RETURN_SLOT != 0 {
+        const target = labelOf(w, inst)
+        const slot = lir.getExtra(w.*.ir, inst.*.arg1)
+        if target == lir.NONE || slot >= w.*.count || !isResultSlot(w, w.*.storage[slot]) { return }
+        var at = w.*.first[target]
+        while at != lir.NONE {
+            const entry = handedAt(w, at).*
+            at = entry.next
+            if entry.offset == DIRECT || entry.parameter >= inst.*.arg2 { continue }
+            given(w, label, index, lir.getExtra(w.*.ir, inst.*.arg1 + entry.parameter), entry.offset, found)
+        }
+    }
+}
+
+// The bodies between `label` and `end`, until nothing changes.
+fn follow(w: *Walk, label: usize, end: usize, found: *vector.Vector) -> void {
+    var index = label + 1
+    while index < end {
+        w.*.storage[index] = lir.NONE
+        w.*.inside[index] = 0
+        w.*.first[index] = lir.NONE
+        index += 1
+    }
+    w.*.cells.length = 0
+    w.*.changed = true
+    var turns: usize = 0
+    while w.*.changed && turns < 32 {
+        w.*.changed = false
+        index = label + 1
+        while index < end {
+            step(w, index)
+            index += 1
+        }
+        turns += 1
+    }
+    index = label + 1
+    while index < end {
+        results(w, label, index, found)
+        index += 1
+    }
+}
+
+// The returned values of the program that lead into the frame of the
+// function that returns them, in the order the program was lowered.
+pub fn find(ir: *lir.Lir, types: *types_store.Store, found: *vector.Vector) -> void {
+    const count = lir.instCount(ir)
+    const symbols = lir.symbolCount(ir)
+    if count == 0 { return }
+    const pages = page_allocator.init()
+    const type_count = types_store.Store.count(types)
+    const words = (count * 3 + symbols + type_count) * @sizeOf(usize)
+    const memory = pages.alloc(words, 8)
+    if memory == null { return }
+    unsafe {
+        const storage = @ptrCast([*]usize, memory.?)
+        var walk = Walk.{
+            .ir = ir,
+            .types = types,
+            .count = count,
+            .storage = storage,
+            .inside = @ptrFromInt([*]usize, @intFromPtr(storage) + count * 8),
+            .first = @ptrFromInt([*]usize, @intFromPtr(storage) + count * 16),
+            .cells = vector.Vector.init(found.*.allocator, @sizeOf(Cell), @alignOf(Cell), 256),
+            .handed = vector.Vector.init(found.*.allocator, @sizeOf(HandedBack), @alignOf(HandedBack), 256),
+            .labels = @ptrFromInt([*]usize, @intFromPtr(storage) + count * 24),
+            .symbolCount = symbols,
+            .leads = @ptrFromInt([*]usize, @intFromPtr(storage) + (count * 3 + symbols) * 8),
+            .typeCount = type_count,
+            .changed = false,
+        }
+        whole(&walk, found)
+    }
+    pages.free(memory.?, words, 8)
+}
+
+fn whole(w: *Walk, found: *vector.Vector) -> void {
+    var symbol: usize = 0
+    while symbol < w.*.symbolCount {
+        w.*.labels[symbol] = lir.NONE
+        symbol += 1
+    }
+    var index: usize = 0
+    while index < w.*.typeCount {
+        w.*.leads[index] = 0
+        index += 1
+    }
+    index = 0
+    while index < w.*.count {
+        const inst = lir.instAt(w.*.ir, index)
+        w.*.storage[index] = lir.NONE
+        w.*.first[index] = lir.NONE
+        if isLabel(inst) && inst.*.arg0 < w.*.symbolCount && w.*.labels[inst.*.arg0] == lir.NONE { w.*.labels[inst.*.arg0] = index }
+        index += 1
+    }
+    // (A caller is read again when a callee behind it turned out to hand
+    // back more.)
+    var handed: usize = 0
+    var turns: usize = 0
+    while turns == 0 || (w.*.handed.length != handed && turns < 8) {
+        handed = w.*.handed.length
+        found.*.length = 0
+        index = 0
+        while index < w.*.count {
+            const inst = lir.instAt(w.*.ir, index)
+            if !isLabel(inst) {
+                index += 1
+                continue
+            }
+            var end = index + 1
+            while end < w.*.count && !isLabel(lir.instAt(w.*.ir, end)) { end += 1 }
+            // (A result without an address in it is read when it holds a
+            // struct by its address. That copy out of the frame is the
+            // lowering's, lower.mlx, returnedValue: where it is missing
+            // the program is refused and not silently wrong.)
+            if inst.*.typeId != 0 && inst.*.typeId != lir.NONE && (mayLead(w, inst.*.typeId) || holdsPlace(w, inst.*.typeId, 0)) { follow(w, index, end, found) }
+            index = end
+        }
+        turns += 1
+    }
+}

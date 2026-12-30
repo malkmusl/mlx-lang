@@ -5,7 +5,7 @@
 `39_unhandled_error_union.mlx`, `40_error_payload_return_mismatch.mlx`,
 `41_error_nonvoid_missing_return.mlx`, `46_error_union_abi_runtime.mlx`,
 `79_defer_lifo_runtime.mlx`, `80_defer_break_runtime.mlx`,
-`81_errdefer_success_runtime.mlx`, `82_errdefer_requires_error_function.mlx`,
+`81_errdefer_success_runtime.mlx`, `82_errdefer_requires_error_function.mlx`, `983_errdefer_runtime.mlx`,
 `101_error_set_runtime.mlx`, `102_error_set_mismatch.mlx`,
 `103_error_set_duplicate.mlx`, `167_error_return_propagation_runtime.mlx`,
 `168_error_direct_return_runtime.mlx`
@@ -281,6 +281,25 @@ fn source() !u8 {
 ```
 
 (`tests/81_errdefer_success_runtime.mlx`)
+
+It undoes what was done so far when a later step fails:
+
+```mlx
+fn open(name: []const u8) -> !Table {
+    var table = try Table.create()
+    errdefer table.close()          // only when one of these fails
+    try table.read(name)
+    try table.check()
+    return table
+}
+```
+
+`errdefer` and `defer` run in one order, the last written first
+(`tests/983_errdefer_runtime.mlx`). The error may come through `try`,
+through `return Failure.Broken` or through `return other()` when `other`
+fails. The body of either cannot be left: no `return` and no `try` stands
+in it (`MLX-E4001`); an error in it is dealt with there, or dropped with
+`@discardError`.
 
 ```mlx
 fn main() u8 {

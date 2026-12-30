@@ -427,6 +427,13 @@ and refuses what would race:
   capture `MLX-E6009`.
 - What tasks read by reference is neither moved nor dropped before the
   scope has ended (`MLX-E6008`).
+- A `const` view into an owner declared around the scope (`const values =
+  list.items()` of an `std.owned.List`, `box.get()`) goes into a task as
+  the view: many tasks read the owner's elements where they lie, and the
+  owner stands still until the scope has ended
+  (`tests/threads/task_reads_list_runtime.mlx`). A view of an array, a
+  plain structure or an `std.ArrayList` does not: nothing holds those
+  still.
 - What a body reaches through calls is looked at in the lowered program: a
   plain module variable that something writes, std's too, is `MLX-E7008`, a
   foreign function outside `unsafe` `MLX-E7012`, the main thread's

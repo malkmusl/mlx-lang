@@ -352,7 +352,8 @@ app's look) and
 the records they serve and digits written straight into the caller's
 line (`tests/525_std_drawing_arena_runtime.mlx`). A `const` local's copy is a region of the function's frame
 instead (the same `alloca` with `arg1 == 1`): the frame-size estimate adds
-its bytes, and nothing of it may be handed back by address. A struct,
+its bytes, and nothing of it may be handed back by address. So is the
+value a `for` gives its body, a copy of the element. A struct,
 union or array result is copied into its caller's storage anyway (below),
 but a returned slice of an array held in such a local
 (`copy.bytes[0..2]`) would point into the frame: `return` rebases it onto
@@ -360,7 +361,11 @@ an arena copy of the whole local
 (`tests/265_aggregate_value_copy_runtime.mlx`). It does so only in a
 function that has such a local; a slice the local merely holds (a field of
 slice type) points elsewhere and comes back as it is
-(`tests/273_const_return_paths_runtime.mlx`).
+(`tests/273_const_return_paths_runtime.mlx`). Any other way to return an
+address into the frame, the slice in a field or an optional, or `&copy`
+itself, is the error `MLX-E6011`
+(`spec/00-language/ownership.xml`, "Frames";
+`tests/985_returned_addresses_runtime.mlx`).
 
 A 20-byte array exceeds the 16-byte register-return threshold, so it returns
 through caller-owned hidden memory instead:
@@ -445,6 +450,13 @@ registers instead, a word per register (`rax`, `rdx`, `rcx`, `r8`, `r9`,
 `r10`, `r11`, `rsi`, `rdi`; `x0` to `x7` on aarch64), so a tuple holding a
 slice and two integers comes back whole
 (`tests/311_wide_tuple_runtime.mlx`). Exported functions keep the C ABI.
+A result that is a tuple or an error union and has more words than there
+are registers (nine on x86_64, eight on aarch64) is refused with MLX-E9001:
+return a struct, which goes through the caller's storage.
+
+In memory a tuple has the layout of a struct with its elements as fields,
+and an error union is its tag word and then the payload at the payload's
+alignment, eight at least (`tests/981_tuple_and_error_union_places_runtime.mlx`).
 
 ## Error unions (`!T`) across the call boundary
 

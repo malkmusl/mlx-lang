@@ -1925,9 +1925,8 @@ introduction. 2026-12-29.
 - std: `owned.List.each` and `eachMut`; `Once.call`, `Lazy.get` and
   `Lazy.tryGet` take blocks.
 - mlx-codemap, mlx-lsp and the editor's colours read them.
-
-**What is not there.** An `errdefer` never runs, in a block as in a
-function.
+- An `errdefer` in a block or a task's body runs when the body fails, as
+  in a function (`tests/run_errdefer.sh`).
 
 ## Smart Threads, phase C: step 21, L6a (tasks and scopes)
 
@@ -1943,8 +1942,14 @@ text, docs/reference/stdlib.md the introduction. 2026-12-29.
   after another on the thread that spawns them (`std/src/task/run.mlx`).
 - The compiler holds a task's body to a table: what crosses by copy, by
   move, by reference (MLX-E7006, MLX-E6009, MLX-W7001), and what stands
-  still while tasks read it (MLX-E6008, MLX-E6007). A task's captures and
+  still while tasks read it (MLX-E6008, MLX-E6007). A `const` view into an
+  owner of the parent's (`list.items()`, `box.get()`) crosses as the view:
+  many tasks read one `std.owned.List` where it lies. A task's captures and
   a result nobody took are dropped once.
+- What a function returns does not lead into its own frame, in any
+  program (`return &local`, a slice or a struct that leads there):
+  MLX-E6011. An address into the frame that is stored in a module's
+  variable is not seen.
 - What a task reaches through calls is read in the lowered program: a
   written plain variable is MLX-E7008, a foreign function outside `unsafe`
   MLX-E7012, `std.turns` MLX-E7015. In a program

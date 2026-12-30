@@ -324,6 +324,8 @@ runs owner_array_moved_into_task_runtime
 runs task_owns_moved_capture_runtime
 runs task_local_mutex_runtime
 runs scope_moves_outer_runtime
+runs task_reads_list_runtime
+runs view_captures_runtime
 warned w7001_large_capture
 refused e4016_task_param
 refused e4016_task_param_generic
@@ -335,11 +337,14 @@ refused e6002_spawn_move_in_loop
 refused e6007_handle_escapes
 refused e6007_task_returns_borrow
 refused e6008_capture_inner_block
+refused e6008_capture_view
 refused e6009_capture_kinds
 refused e6009_var_shared_capture
 refused e6009_byvalue_owner_param_captured
 refused e6009_mixed_struct_in_each
 refused e7006_capture_slice
+refused e7006_capture_view
+refused e7006_capture_given_view
 refused e7006_result_local
 refused e7006_map_nonplain
 refused e7006_borrow_inside_extent

@@ -415,6 +415,15 @@ tests/338_statement_failures.mlx:22:11: error: MLX-E4001: invalid local declarat
 tests/338_statement_failures.mlx:23:5: error: MLX-E4001: `break` and `continue` belong in a loop
 ```
 
+The body of a `defer` or an `errdefer` runs while the function is being
+left, so it cannot be left itself (`tests/support/deferred_invalid`,
+`tests/run_errdefer.sh`): a `return` or a `try` in it, and a `break` or
+`continue` to a loop around it, are refused.
+
+```text
+tests/support/deferred_invalid/try_in_errdefer.mlx:10:16: error: MLX-E4001: the body of a `defer` or `errdefer` cannot be left: it runs while the function is left already, so no `return` or `try` stands in it, and no `break` or `continue` out of it
+```
+
 ## `MLX-E6007` (`BorrowEscapes`) and `MLX-E6008` (`BorrowedOwnerChanged`): borrows
 
 An address into a value of a class-qualified type (an `std.owned.Box` or
@@ -499,11 +508,51 @@ A function with more than the compiler follows (128 owners and borrows in
 scope at once, loops nested deeper than 32) is refused at its name, with
 MLX-E6007: split it. A number is never a borrow: `v.length` and `v[0]` of
 a `[]const u64` are stored where they are wanted
-(`tests/threads/borrow_numbers_runtime.mlx`).
+(`tests/threads/borrow_numbers_runtime.mlx`), and so is a value of any
+type that holds no address: `area = job.*.area` keeps nothing of the job,
+though a view lies beside the area, and neither do the pixels of a view
+copied by `std.mem.copy`
+(`tests/threads/borrow_plain_copies_runtime.mlx`). An address stays one
+when it passes for a number: put into a struct of numbers by
+`@intFromPtr`, or read as numbers through a cast or as bytes of the
+struct that holds it (`tests/threads/e6007_plain_copies.mlx`).
 
 The way out of a refusal is to end the borrow first: declare the view in a block of
 its own, or after the change. `tests/run_borrows.sh` holds every place
 and message of the fixtures.
+
+## `MLX-E6011` (`FrameReturned`): what is returned leads into the frame
+
+A function's frame is given back when it returns, so an address into it
+leads to whatever the next call puts there
+(`spec/00-language/ownership.xml`, "Frames"). In the frame lie the locals
+of a number, an address, a slice or an optional, the parameters' own
+copies, the value a `for` gives its body, and a `const` that is a copy of
+a struct or an array:
+
+```text
+tests/threads/e6011_frame_returned.mlx:15:5: error: MLX-E6011: what is returned leads to `x`, which lies in the function's frame and is gone with it
+tests/threads/e6011_frame_returned.mlx:23:5: error: MLX-E6011: what is returned leads to a parameter, which lies in the function's frame and is gone with it
+tests/threads/e6011_frame_returned.mlx:83:5: error: MLX-E6011: what is returned leads to `mine`, which lies in the function's frame and is gone with it
+tests/threads/e6011_frame_returned.mlx:98:26: error: MLX-E6011: what is returned leads to the value of a `for`, a copy of the element, which lies in the function's frame and is gone with it
+```
+
+The first is `return &x`; return the number, or take a `*u64` from the
+caller and write it there. The third is a view of `const mine =
+table.*`: return a view of `table`, or write `var mine = table.*`, whose
+memory outlives the function. The last is `for item in items { ... return
+&item }`: the element's own address is `&items[index]`.
+
+It is the same however the address goes back: through another local, in a
+struct's field, a tuple, an optional or an error union, or out of a call
+that hands back what it was given. A local array written out as a literal,
+and every `var` of a struct or an array, are not in the frame, and views
+of them may be returned (`tests/985_returned_addresses_runtime.mlx`).
+
+The compiler reads the program for it once it is lowered
+(`compiler/selfhost/ir/frame_returns.mlx`) and says every place at once.
+An address stored in a module's variable or through a parameter is not
+found.
 
 ## `MLX-E4016` (`InvalidBlockUse`) and `MLX-E6009` (`InvalidCapture`): blocks
 
@@ -879,7 +928,7 @@ below.
 would cross to another, as a capture, a result or an item:
 
 ```text
-tests/threads/e7006_capture_slice.mlx:18:37: error: MLX-E7006: `name` is a LOCAL `[]const u8` and cannot be captured by a task
+tests/threads/e7006_capture_slice.mlx:15:37: error: MLX-E7006: `name` is a LOCAL `[]const u8` and cannot be captured by a task
 tests/threads/e7006_borrow_inside_extent.mlx:17:35: error: MLX-E7006: `v` is a view into `frozen` and cannot be captured by a task: `frozen` is declared in the scope's body, which ends before its tasks do
 tests/threads/e7006_view_with_scope.mlx:42:25: error: MLX-E7006: a view of `frozen` cannot be given to a function along with the scope: `frozen` is declared in the scope's body, which ends before its tasks do
 tests/threads/e7006_view_with_scope.mlx:88:53: error: MLX-E7006: `p` is given to this block for the call alone, and cannot be captured by a task that may run after it
@@ -888,8 +937,32 @@ tests/threads/e7006_result_local.mlx:20:10: error: MLX-E7006: the items of `para
 tests/threads/e7006_result_local.mlx:21:10: error: MLX-E7006: `parallel_map` hands out pieces of values without addresses or owners, and `Row` is not one
 ```
 
-A slice is handed out with `task.parallel_for` or `task.parallel_chunks`,
-which give each run its own part; bytes a task only reads are frozen
+A view into an owner is the exception: a task reads its parent's
+`std.owned.List`, `Box` or `Frozen` where it lies, through a `const` view
+of it, when the owner is declared around the scope
+(`tests/threads/task_reads_list_runtime.mlx`):
+
+```mlx
+// `list` is an owned.List(u64), `total` a const Atomic(u64)
+const values = list.items()
+try task.scope(void) |s| {
+    _ = s.spawn(void) { total.add(sum(values[0..512])) }
+    _ = s.spawn(void) { total.add(sum(values[512..])) }
+}
+```
+
+A view that something other than the owner may stand behind is refused,
+and says why:
+
+```text
+tests/threads/e7006_capture_view.mlx:57:35: error: MLX-E7006: `deep` is a view into `named` and cannot be captured by a task: what `named` leads to may be written through another address meanwhile
+tests/threads/e7006_capture_view.mlx:125:33: error: MLX-E7006: `v` is a view into `list` and cannot be captured by a task whose scope this function does not end
+tests/threads/e7006_capture_given_view.mlx:35:35: error: MLX-E7006: `a` is what `global` gave back, which may be no view into the owner it was given, and cannot be captured by a task
+```
+
+Any other slice is handed out with `task.parallel_for` or
+`task.parallel_chunks`, which give each run its own part, or goes into an
+`owned.List` first; bytes a task only reads are frozen
 (`std.sync.freezeCopy`) and captured as the `Frozen` they are in, or as
 its view when it is declared around the scope; anything else is copied
 into a value without addresses. A string literal in the task's body is no
@@ -920,6 +993,8 @@ move:
 ```text
 tests/threads/e6008_capture_inner_block.mlx:23:16: error: MLX-E6008: `frozen` is dropped while tasks spawned in this scope use it
 tests/threads/e6008_capture_inner_block.mlx:39:43: error: MLX-E6008: `again` is changed in the loop around this task, while tasks of its last turn may still use it
+tests/threads/e6008_capture_view.mlx:36:14: error: MLX-E6008: `list` is changed while tasks spawned in this scope use it
+tests/threads/e6008_capture_view.mlx:86:41: error: MLX-E6008: `list` is changed by a `defer` of this scope, which runs while its tasks still use it
 tests/threads/e6007_task_returns_borrow.mlx:16:65: error: MLX-E6007: a borrow of `outside` cannot be a task's result: give back a value, or what owns one
 tests/threads/e6007_handle_escapes.mlx:7:29: error: MLX-E6007: a scope does not give back `Handle(u64)`, which is `@local`
 tests/threads/e6001_no_extent_moves.mlx:16:17: error: MLX-E6001: use of moved value
@@ -927,7 +1002,9 @@ tests/threads/e6002_spawn_move_in_loop.mlx:14:47: error: MLX-E6002: `box` is mov
 ```
 
 The second is a `var` declared outside the loop that spawns: declare it
-in the loop's body, and each turn has its own. The handle's message is
+in the loop's body, and each turn has its own. The third changes a list
+whose view a task has: neither the end of the block the view was bound in
+nor a `join` ends the hold, so change the list behind the scope. The handle's message is
 followed by one or two of `MLX-E7011` in `std/src/task.mlx`, of the
 instance that could not be made.
 

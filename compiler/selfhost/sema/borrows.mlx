@@ -33,7 +33,9 @@
 //              borrow, moved.
 //   MLX-E7006  a borrow taken into a task when what it was made from may
 //              end before the task does (carried, lentTo, owned), or given
-//              to a function that may spawn such a task (handed).
+//              to a function that may spawn such a task (handed), or, of a
+//              plain view, when it is not known to lead into an owner
+//              (shown).
 //
 // The words are those of tests/run_borrows.sh. A refusal is kept here
 // (refusalAt) for the walk to report at its node: nothing in this module
@@ -118,12 +120,28 @@ pub const BODY: u8 = 2
 // use of the value is no use of what it was made from: `guard.data()`
 // changes the guard, not the mutex `guard` was made from by `lock(self:
 // *const Self)`, nor the struct the mutex is a field of.
+//
+// `strays` and `asks` say what is not known of where the addresses in it
+// lead, beside into what it was made from: a plain view goes into a task
+// only when it leads there and nowhere else (shown). Of a value that holds
+// no such address they are 0.
 pub const Value = struct {
     count: usize
     parents: [MAX_PARENTS]usize
     wide: bool
     reading: bool
+    strays: u8
+    // The calls that gave it, by their numbers in the function (one bit
+    // each, sema/views.mlx): what they give back is known when their
+    // bodies are.
+    asks: usize
 }
+
+// An address in it may lead anywhere.
+pub const STRAYS: u8 = 1
+// It leads where a parameter of the function does that is no borrow
+// (`values: []const u64`): who else may write there, its caller knows.
+pub const PLAIN: u8 = 2
 
 pub const Refusal = struct {
     code: u16
@@ -159,6 +177,15 @@ var binding_own: [MAX_BINDINGS]u8 = undefined
 pub const OWN: u8 = 1
 pub const OWN_VIEW: u8 = 2
 pub const SCOPE: u8 = 3
+// What is known of the borrow binding's addresses (Value.strays, asks).
+var binding_strays: [MAX_BINDINGS]u8 = undefined
+var binding_asks: [MAX_BINDINGS]usize = undefined
+// The borrow binding is an address and nothing beside, and never assigned:
+// what is made from it leads where it leads, and not into the binding.
+var binding_view: [MAX_BINDINGS]bool = undefined
+// What the anchor holds is reached through borrows of it alone (an owner,
+// the address of one): nothing else writes there.
+var binding_vouched: [MAX_BINDINGS]bool = undefined
 var change_count: usize = 0
 // The bindings declared before the block literal that is being read, and
 // the changes by `defer`s in force there (0 outside one): what the block
@@ -183,6 +210,7 @@ var over = false
 var list_depth: usize = 0
 var list_kind: [MAX_LISTS]u8 = undefined
 var list_start: [MAX_LISTS]usize = undefined
+var list_refusals: [MAX_LISTS]usize = undefined
 var entry_count: usize = 0
 var entry_binding: [MAX_ENTRIES]usize = undefined
 // 0: a const borrow, 1: a mutable one, 2: a move, 3: a move into a
@@ -225,9 +253,8 @@ var defer_depth: usize = 0
 var error_defer_depth: usize = 0
 var block_deferred: [MAX_BLOCKS]usize = undefined
 
-// What the tasks spawned so far read of the function around their scope's
-// literal, until that one ends: the bindings, all declared before the
-// literal, and the literal's depth.
+// What the tasks spawned so far read of the function around them, until
+// their scope's literal ends: the bindings, and the literal's depth.
 var held_count: usize = 0
 var held_binding: [MAX_HELD]usize = undefined
 var held_level: [MAX_HELD]usize = undefined
@@ -346,6 +373,7 @@ pub fn leaveBlock() -> void {
     block_depth -= 1
     dropAll(block_start[block_depth])
     binding_count = block_start[block_depth]
+    keepHeld()
     var index: usize = 0
     while index < binding_count {
         if binding_gone[index] != NONE && binding_gone[index] > block_depth { binding_gone[index] = NONE }
@@ -360,6 +388,49 @@ pub fn leaveBlock() -> void {
     }
     // (A block of a `defer`'s own body runs when that `defer` does.)
     if defer_depth == 0 { deferred_count = block_deferred[block_depth] }
+}
+
+// What a task holds outlives the block it was spawned in, and the names in
+// that block do not: a view that goes stands for what it was made from.
+fn keepHeld() -> void {
+    var index: usize = 0
+    while index < held_count {
+        const binding = held_binding[index]
+        if binding < binding_count {
+            index += 1
+            continue
+        }
+        // (Its first parent takes its place, the others come behind.)
+        const parents = binding_parent_count[binding]
+        const level = held_level[index]
+        if parents == 0 {
+            held_count -= 1
+            held_binding[index] = held_binding[held_count]
+            held_level[index] = held_level[held_count]
+            continue
+        }
+        held_binding[index] = binding_parents[binding * MAX_PARENTS]
+        var at: usize = 1
+        while at < parents {
+            holdOne(binding_parents[binding * MAX_PARENTS + at], level)
+            at += 1
+        }
+    }
+}
+
+fn holdOne(binding: usize, level: usize) -> void {
+    var index: usize = 0
+    while index < held_count {
+        if held_binding[index] == binding && held_level[index] == level { return }
+        index += 1
+    }
+    if held_count == MAX_HELD {
+        over = true
+        return
+    }
+    held_binding[held_count] = binding
+    held_level[held_count] = level
+    held_count += 1
 }
 
 // Whether `binding` is a borrow binding whose drop may change what it was
@@ -482,6 +553,10 @@ fn declare(symbol: usize, name: []const u8, flags: u8) -> usize {
     binding_changed[index] = 0
     binding_lent[index] = false
     binding_own[index] = 0
+    binding_strays[index] = 0
+    binding_asks[index] = 0
+    binding_view[index] = false
+    binding_vouched[index] = false
     binding_count += 1
     return index
 }
@@ -510,6 +585,16 @@ pub fn own(binding: usize, what: u8) -> void {
     if binding != NONE { binding_own[binding] = what }
 }
 
+// What the anchor `binding` holds only borrows of it lead to.
+pub fn vouch(binding: usize) -> void {
+    if binding != NONE { binding_vouched[binding] = true }
+}
+
+// The borrow binding `binding` is an address alone and is never assigned.
+pub fn asView(binding: usize) -> void {
+    if binding != NONE { binding_view[binding] = true }
+}
+
 // The binding of `symbol` that is in scope (the innermost), NONE when the
 // rules know none.
 pub fn find(symbol: usize) -> usize {
@@ -526,6 +611,8 @@ pub fn none() -> Value {
     value.count = 0
     value.wide = false
     value.reading = false
+    value.strays = 0
+    value.asks = 0
     var index: usize = 0
     while index < MAX_PARENTS {
         value.parents[index] = NONE
@@ -541,8 +628,18 @@ pub fn of(binding: usize) -> Value {
     if binding != NONE {
         value.count = 1
         value.parents[0] = binding
+        value.strays = binding_strays[binding]
+        value.asks = binding_asks[binding]
     }
     return value
+}
+
+// The value, of which `strays` and `asks` are known (none: nothing else).
+pub fn leading(value: Value, strays: u8, asks: usize) -> Value {
+    var known_value = value
+    known_value.strays = strays
+    known_value.asks = asks
+    return known_value
 }
 
 pub fn isBorrow(value: Value) -> bool { return value.count != 0 || value.wide }
@@ -551,6 +648,8 @@ pub fn isBorrow(value: Value) -> bool { return value.count != 0 || value.wide }
 // members, the result of a call that was given both.
 pub fn join(first: Value, second: Value) -> Value {
     var value = first
+    value.strays = first.strays | second.strays
+    value.asks = first.asks | second.asks
     if second.wide { value.wide = true }
     if isBorrow(second) { value.reading = second.reading && (!isBorrow(first) || first.reading) }
     var index: usize = 0
@@ -784,6 +883,8 @@ pub fn bind(symbol: usize, name: []const u8, value: Value, flags: u8, node: usiz
     const index = declare(symbol, name, BORROW | (flags & (OWNER | DROPS | CHANGES)) | if value.reading { READING } else { 0 })
     if index == NONE { return NONE }
     binding_node[index] = node
+    binding_strays[index] = value.strays
+    binding_asks[index] = value.asks
     binding_parent_count[index] = value.count
     var at: usize = 0
     while at < value.count {
@@ -945,13 +1046,7 @@ fn isHeld(binding: usize) -> bool {
 // one), where the tasks of the last turn may still run.
 pub fn hold(binding: usize, level: usize, repeated: usize, node: usize) -> void {
     if binding == NONE || level > MAX_LITERALS { return }
-    if held_count == MAX_HELD {
-        over = true
-        return
-    }
-    held_binding[held_count] = binding
-    held_level[held_count] = level
-    held_count += 1
+    holdOne(binding, level)
     reach(binding, 0)
     var at = binding + 1
     while at > 0 {
@@ -1066,6 +1161,52 @@ pub fn lentTo(binding: usize, level: usize, node: usize) -> void {
     put(refusal.?, " is given to this block for the call alone, and cannot be captured by a task that may run after it")
 }
 
+// The binding `binding`, a plain view (`[]const u64`, `*const Row`), is
+// read by a task at `node` where it lies. Unlike an address of a memory
+// class it says nothing itself of who else writes there: the owner it
+// leads into does, which stands still while the view is in use. So what it
+// was made from is owners, and nothing in between ends before the task
+// does: until the literal of depth `level` has (0: longer than this
+// function; NONE: with the call the task's block is given to).
+pub fn shown(binding: usize, level: usize, node: usize) -> void {
+    if level != NONE && level > MAX_LITERALS { return }
+    const first = if level == NONE { binding_count } else if level == 0 { 0 } else { level_first[level] }
+    reach(binding, 0)
+    var at = binding + 1
+    while at > 0 {
+        at -= 1
+        if !reached[at] { continue }
+        const last = binding_flags[at] & BORROW == 0 || binding_parent_count[at] == 0
+        const ends = at >= first && !binding_lent[at] && (last || !binding_view[at])
+        const loaded = binding_flags[at] & LOADED != 0
+        if !ends && (!last || (level != 0 && binding_vouched[at] && !loaded)) { continue }
+        const refusal = refuse(E7006, node)
+        if refusal == null { return }
+        putName(refusal.?, nameOf(binding))
+        if at == binding {
+            put(refusal.?, " cannot be captured by a task")
+        } else {
+            put(refusal.?, " is a view into ")
+            putName(refusal.?, nameOf(at))
+            put(refusal.?, " and cannot be captured by a task")
+        }
+        if level == 0 {
+            put(refusal.?, " whose scope this function does not end")
+        } else if loaded {
+            put(refusal.?, ": what that points at was read from memory, and this function does not know how long it lives")
+        } else if ends {
+            put(refusal.?, ": ")
+            putName(refusal.?, nameOf(at))
+            put(refusal.?, " is declared in the scope's body, which ends before its tasks do")
+        } else {
+            put(refusal.?, ": what ")
+            putName(refusal.?, nameOf(at))
+            put(refusal.?, " leads to may be written through another address meanwhile")
+        }
+        return
+    }
+}
+
 // The binding `binding` is moved into a task at `node`: refused when it
 // holds a borrow, which stays where what it was made from is.
 pub fn owned(binding: usize, thread: bool, node: usize) -> void {
@@ -1175,7 +1316,7 @@ pub fn returned(value: Value, node: usize, owner: bool) -> void {
 // that goes is refused. (LOADED anchors among them: `loadedLeft`.)
 pub fn leaving(value: Value, base: usize, node: usize) -> Value {
     loaded_left = NONE
-    var kept = none()
+    var kept = leading(none(), value.strays, value.asks)
     kept.wide = value.wide
     var index: usize = 0
     while index < value.count {
@@ -1226,6 +1367,7 @@ pub fn listBegin(kind: u8) -> void {
     }
     list_kind[list_depth] = kind
     list_start[list_depth] = entry_count
+    list_refusals[list_depth] = refusal_count
     list_depth += 1
 }
 
@@ -1287,7 +1429,8 @@ pub fn listEnd(node: usize) -> void {
     const start = list_start[list_depth]
     const kind = list_kind[list_depth]
     var first = if kind == BODY { entry_count } else { start }
-    var said = false
+    // (What was said within the list is not said again of the whole.)
+    var said = refusal_count != list_refusals[list_depth]
     while first < entry_count && !said {
         var second = first + 1
         while second < entry_count && !said {

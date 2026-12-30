@@ -1553,7 +1553,7 @@ runs_tasks() {
     [[ $works == 1 ]] || return 1
     probe=$(mktemp -d mlx-out/probe.XXXXXX)
     for place in \
-        "e7006_capture_slice.mlx:18:37: error: MLX-E7006: \`name\` is a LOCAL" \
+        "e7006_capture_slice.mlx:15:37: error: MLX-E7006: \`name\` is a LOCAL" \
         "e6008_capture_inner_block.mlx:23:16: error: MLX-E6008: \`frozen\` is dropped while tasks spawned in this scope use it" \
         "e7006_view_with_scope.mlx:42:25: error: MLX-E7006: a view of \`frozen\` cannot be given to a function along with the scope" \
         "e6007_handle_escapes.mlx:7:29: error: MLX-E6007: a scope does not give back" \
@@ -1619,6 +1619,28 @@ reads_empty_tuples() {
     local output
     output=$(timeout 20 "$1" --quiet tests/support/literal_values_invalid/empty_tuple.mlx -o /dev/null 2>&1) && return 1
     [[ "$output" == *"empty_tuple.mlx:9:17: error: MLX-E4001: expected \`u8\`, found \`()\`"* ]]
+}
+
+# Whether $1 gives a task a view into an owner of its parent's and holds the
+# owner still for it (Smart Threads step L12a; spec/00-language/threads.xml,
+# Views): sixteen tasks that read one list, and a list changed while a task
+# has a view of it, refused.
+captures_views() {
+    local output
+    passes_tests "$1" threads/task_reads_list_runtime || return 1
+    output=$("$1" --quiet tests/threads/e6008_capture_view.mlx 2>&1) && return 1
+    [[ "$output" == *"tests/threads/e6008_capture_view.mlx:36:14: error: MLX-E6008: \`list\` is changed while tasks spawned in this scope use it"* ]]
+}
+
+# Whether $1 refuses a returned address that leads into the function's own
+# frame (MLX-E6011; spec/00-language/ownership.xml, Frames), and copies a
+# struct a `for` gives out of the frame when a tuple or an error union
+# takes it back (tests/985_returned_addresses_runtime.mlx exits 13).
+keeps_the_frame() {
+    local output
+    passes_tests "$1" 985_returned_addresses_runtime || return 1
+    output=$("$1" --quiet tests/threads/e6011_frame_returned.mlx 2>&1) && return 1
+    [[ "$output" == *"tests/threads/e6011_frame_returned.mlx:15:5: error: MLX-E6011: what is returned leads to \`x\`"* ]]
 }
 
 # Whether the programs $1 builds of tests/NAME.mlx, for each NAME after
@@ -1954,6 +1976,8 @@ probes=(
     "runs_safe_threads|Safe Threads: the body of Scope.thread, its captures by copy and by move, its own turns (std.thread.Turns), a function that gives back its handle, and what a thread's code reaches as errors (MLX-E7008, MLX-E7012)"
     "reads_empty_tuples|\`()\` where a value stands"
     "refuses_deadlocks|the deadlock rules: a wait under a guard (MLX-E7016), a lock against the levels (MLX-E7017), a task's wait for another task or thread (MLX-E7018)"
+    "captures_views|a view into an owner (\`list.items()\`, \`box.get()\`) captured by a task, the owner standing still until the scope ends (MLX-E6008, MLX-E7006)"
+    "keeps_the_frame|a returned address that leads into the function's own frame refused (MLX-E6011), and a struct a \`for\` gives copied out of it"
     "casts_bytes_to_words|@bitCast between bytes in memory and a float, a bool, an enum, an address, an optional or a wide integer (the value, not the bytes' address)"
     "lowers_enum_tags_at_their_type|@intFromEnum lowered as a number of the enum's tag type (an enum(i8)'s -2 below 0)"
     "types_loop_values|a loop used as a value typed where its breaks are (a local of its body, two words, a ?struct) and checked as a loop"

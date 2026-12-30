@@ -53,7 +53,10 @@
 #
 # What it may do: tests/threads/owned_box_runtime.mlx,
 # borrow_binding_runtime.mlx, borrow_numbers_runtime.mlx (a callee that
-# keeps numbers it read through a borrow), borrow_generic_runtime.mlx
+# keeps numbers it read through a borrow), borrow_plain_copies_runtime.mlx
+# (one that keeps structs of numbers and bytes it copied out of one; what
+# is an address after all is in e6007_plain_copies.mlx),
+# borrow_generic_runtime.mlx
 # (the instances of generic functions), borrow_pruned_runtime.mlx (what
 # an instance does not take of its function), borrow_members_runtime.mlx
 # (the ways a generic function's body names a field, which the lowering
@@ -97,7 +100,9 @@
 #
 # And tests/threads/borrow_probes.txt: small programs that try to get past
 # the rules, one shape each, every one refused with the codes written for
-# it, or run with its owners' drops counted.
+# it, or run with its owners' drops counted. In the same form
+# tests/threads/view_probes.txt: what a task reads of its parent's owned
+# data (Smart Threads step 28).
 #
 # The call rule by itself, on a program made by hand, instruction by
 # instruction (tests/threads/borrow_arguments_lir.mlx, exits 13): what a
@@ -595,6 +600,8 @@ fi
 # What a borrow may do; the owners.
 runs classes owned_box_runtime
 runs classes borrow_numbers_runtime
+runs classes borrow_plain_copies_runtime
+marked classes,walk e6007_plain_copies
 runs classes borrow_generic_runtime
 runs classes borrow_reading_call_runtime
 runs classes borrow_pruned_runtime
@@ -623,6 +630,8 @@ runs classes union_from_borrow_scoped_runtime
 runs classes move_container_of_owners_runtime
 runs classes borrow_plain_context_runtime
 probes classes,walk borrow_probes.txt
+# What a task reads of its parent's owned data.
+probes classes,walk view_probes.txt
 
 if [[ $failures -ne 0 ]]; then
     echo "run_borrows.sh: $failures failure(s), $waiting waiting for another step"

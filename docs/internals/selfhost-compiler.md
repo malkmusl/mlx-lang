@@ -550,8 +550,8 @@ value; the compiler's own LIR shrank by 5 % and its run by 17 % with both
 substantial per-function lowering state, including a `Binding` record per
 local (source name, one-to-three backing addresses for multi-part values,
 its type, and a `dropFlagAddress` for conditional-drop tracking), a
-`Cleanup` stack distinguishing `explicit` (`defer`/`errdefer`) from
-`auto_drop` cleanups, and `LoopTarget` records that pair a loop's break/
+`Cleanup` stack distinguishing `explicit` (`defer`), `on_error`
+(`errdefer`) and `auto_drop` cleanups, and `LoopTarget` records that pair a loop's break/
 continue blocks with its optional label — this is the concrete lowering
 machinery behind the spec's "Defer/errdefer do not survive into final LIR;
 Sema/lowering expands cleanup control flow before backend lowering"
@@ -838,9 +838,6 @@ its own):
   Enum forbids duplicate values. A function's constant reaches such tags
   since the fix. Refusing them may refuse enums the tree has; it is a
   change of its own.
-- An `errdefer`'s body never runs when the function returns an error
-  (`return Failed.Bad` or `try`): spec `control-flow.xml` ErrDefer has it
-  run on error propagation. Both compilers.
 - `@bitCast` between types of different sizes (`@bitCast([4]u8, w)` of a
   u64) is accepted.
 - A generic type that instantiates itself with a growing argument
@@ -1108,6 +1105,20 @@ length and the field of an optional struct was read wrong.
 `tests/run_loop_values.sh` runs both, and the programs of
 `tests/support/loop_value_invalid`, which are refused.
 
+**`defer` and `errdefer`.** Both are pushed on one `Cleanup` stack, with the
+automatic drops, and every way out of a block emits them from the top down to
+the depth it leaves (`emitDefersTo`), told how the function is left: through
+the end of a block, a `break`, a `continue` or a `return` of a result an
+`on_error` cleanup is passed over; through `try` and `return` of an error it is
+emitted as a `defer` is; through `return` of an error union, whose tag is known
+when the program runs, it is emitted behind a test of the tag, in its place
+among the others, so the order holds on both ways. While a body is emitted
+`runningCleanup` is its place on the stack, and a `return`, `try`, `break` or
+`continue` that would leave it is refused (`leavesDeferred`, MLX-E4001): the
+way out would emit the body again, without end. `tests/run_errdefer.sh` runs
+`tests/983_errdefer_runtime.mlx` and the refused programs of
+`tests/support/deferred_invalid`.
+
 **What `return` and `break` give, and the defers.** The value is the one the
 statement reaches; the cleanups run after it and change it no more. A struct,
 union or array is held by its address, so it is copied into the frame before a
@@ -1306,6 +1317,15 @@ pointer passed to a function that only reads or fills it stays, so the same
 loop runs its 2,000,000 passes in about 10&nbsp;MB. What does leave the
 function, a value stored into a global or one an older pass's pointer still
 reads, keeps going to the arena.
+
+**Returned addresses into the frame** (`ir/frame_returns.mlx`). Right after
+the lowering, before the inliner and `ir/escape.mlx` move anything, a walk
+follows each returned value back to the storage it leads to: a local's slot,
+a parameter's, or a frame region (a `const`'s copy, what a `for` gives). What
+the function gives back must not lie there; it is `MLX-E6011`, in every
+program (`tests/threads/e6011_frame_returned.mlx`). The walk reads the
+results the lowering made by itself as well, so a copy it forgot to take out
+of the frame shows up as the same error instead of as a wrong value.
 
 **Locals in callee-saved registers** (`ir/registers.mlx`). A local's
 8-byte slot that is used only as the address of whole-word loads and
@@ -1716,6 +1736,11 @@ convention the guide's `tests/` citations use):
 | `281_arena_capacity_runtime.mlx` | the aggregate arena holds more than 256 MiB of values (1 GiB of address space, `MAP_NORESERVE`): 320 MiB of 4 KiB locals fit; the compiler needs this for the largest programs |
 | `282_match_result_width_runtime.mlx` | a match's arms store its value at the match's width (as `if` expressions do): a u32 arm next to literal arms used to fill half the slot the result is loaded from |
 | `293_signed_result_runtime.mlx` | a narrow signed value an `if` or `match` made (or a `for` took from an array) is loaded sign-extended like any other: the result slot was loaded as an unsigned word, so a function returning a negative i32 from an `if` gave its caller a large positive number |
+| `980_optional_struct_values_runtime.mlx` | an optional of a struct, a union or an array passed on by value from memory stays null where it is null: the address read there was taken for a payload that is there, so `has(holder.axis)` was true of a null; and a value becomes an optional inside a tuple, an error union and a branch |
+| `981_tuple_and_error_union_places_runtime.mlx` | a tuple and an error union in memory have one layout, the type store's (`elementOffset`, `errorPayloadOffset`): the size of a tuple of narrow elements was counted from their bits and its words were written eight bytes apart, over the field after it; an error union as a field had the size of a word. A place of such a type is written through `storeComponent` and read through `loadComponent`, each word at its `wordPlace` |
+| `982_assignment_keeps_the_place_runtime.mlx` | `v = other` of a local struct, array, union or optional whose storage may have been pointed into (`pointedInto`) copies into that storage: the local was given the new value's storage, and `const p = &v` before it went on seeing the old one. `undefined` handed on as an argument is a place, no address 0 |
+| `983_errdefer_runtime.mlx` | an `errdefer` runs when an error leaves its block for the caller, through `try`, `return` of an error and `return` of a union that holds one, in its turn among the `defer`s and automatic drops, in functions, block literals and tasks (it was parsed, checked and never lowered) |
+| `985_returned_addresses_runtime.mlx` | a struct a `for` gives is a copy in the loop's frame region; a tuple or an error union that took it back from the function held the region's address, and the caller read a frame that was gone. The capture counts as frame storage now (`Binding.frameStorage`), as a `const`'s copy does, so `returnedValue` copies it out |
 | `182_selfhost_atomic_encoder_runtime.mlx` | `backend/x86_64/encoder.mlx` atomic instruction encoding |
 | `194_selfhost_lir_copy_propagation_runtime.mlx` | `ir/optimize.mlx`'s copy-propagation pass specifically |
 | `195_selfhost_encoder_rax_cache_runtime.mlx` | the backend's `rax`-caching optimization (see `cachedRaxLoads` metric in `driver/pipeline.mlx`) |

@@ -190,7 +190,7 @@ memory; phase E (step 34) the Linux adapter.
 
 | You cannot | Instead | Comes back |
 |---|---|---|
-| read the parent's data through a slice or a std container in a task (a string, an `ArrayList`), not even read-only (V12); a `const` plain value, an array included, can be read | the data as the items of `parallel_*`; the read-only source of `parallel_map`; a copy; frozen data; an `RwLock` | step 28 for what an owner holds (`owned.List`, `Box`); a plain slice: later |
+| read the parent's data through a plain slice or a std container in a task (a string, an `ArrayList`), not even read-only (V12); a `const` plain value, an array included, can be read, and so can what an owner holds (`owned.List`, `Box`, `Frozen`; step 28) | the data in an `owned.List`, read through a view of it; the items of `parallel_*`; the read-only source of `parallel_map`; a copy; frozen data; an `RwLock` | a plain slice: later |
 | wait in a task for another task or thread: no channel `send`/`receive`, no condition, semaphore, latch or event, no start of a Safe Thread; only `trySend`/`tryReceive` of copyable items | a result; a Safe Thread for the waiting side; producer and consumer between tasks is `task.pipeline` | step 32 (the pipeline) |
 | store a `Handle`: the loop that spawns N tasks and keeps N handles is refused (V2) | `parallel_for_at` over result slots | later (L12b) |
 | write a function that takes a task block, like `fanOut(s, body)` (V1) | the caller writes the `parallel_for` | later |
@@ -411,7 +411,8 @@ and K5; first matching row):
 | Captured name | `@Task` on a scope | `@TaskEach` (`parallel_*`) | `@Thread` |
 |---|---|---|---|
 | a block parameter | E4016 | E4016 | E4016 |
-| a LOCAL address or slice; a `Handle`, a `Guard`, the scope | **E7006** | **E7006** | **E7006** |
+| a `const` view into an owner declared outside (`list.items()`, `box.get()`; step 28) | the view by value; the owner stands still until the scope ends | the same, until the call ends | **E7006** |
+| any other LOCAL address or slice; a `Handle`, a `Guard`, the scope | **E7006** | **E7006** | **E7006** |
 | a `@shared` place; a **`const`** Mutex, Atomic, Channel, `Frozen`, `Shared` | by reference if declared outside the scope, else by move | by reference if declared outside the call, else E6009 | by move |
 | the same declared `var`, where the row says "by reference" | **E6009** "declare it `const` to share it" | E6009 | (by move) |
 | a borrow of an immutable or shared value (`const v = frozen.get()`) | its address by value, if what it borrows is declared outside | the same | E7006 |
@@ -461,7 +462,9 @@ callable only inside `unsafe` and has no level (3.6, decision 6).
   an unsealed std type that `unsafe` code later turns into an address;
   (c) `var p: *u64 = undefined` read before it is assigned; (d) `[*]T`
   indexed without a bound (about 3,900 lines in 250 files of std); (e)
-  `return &local`; (f) a value used after the turn that released it.
+  `return &local`: closed for what is returned since step 28
+  (MLX-E6011, in every program), open for an address into the frame that
+  is stored in a global; (f) a value used after the turn that released it.
   Sealed owners have none of (a) to (c), now that G2's F1, F4, G1 and G2
   are built (G2-REVIEW.md, "The pass on the code"); `mlx-codemap threads PROGRAM`
   lists per thread entry where (b) and (d) are possible.
@@ -869,7 +872,7 @@ Sizes: **small** (a few hundred lines, few files), **medium**, **large**
 | 25 (built, 2026-12-30; not yet run on brixOS) | L8 | the deadlock rules | L6a, S2 | medium | yes, with K8 |
 | 26 (built: the pool 2026-12-29, `std.task`, Nebula's loops and the ports on it 2026-12-30, the threshold met; not yet run on brixOS; open: the lock's figures for G4) | S3 | the worker pool behind the same API; the speedup threshold | S2, L6b, L7, L8, K3 | large | G3's models stand (G3-MODELS.md) |
 | 27 (built, 2026-12-30: all four parts in one kernel, the tags off; run in QEMU with 1, 4 and 16 processors and as the lean desktop image, not yet on a real machine) | K5b | the kernel's waits off its one lock: wake lists on the objects; the word calls, a yield and the switch they make off the big lock; PCID and flushes of a range; one interrupt for a wide flush | K2c, K3; S3 measured | large | **blocked until G4**: models of the word path, of flushes with PCID and of the idle loop |
-| 28 | L12a | tasks read an owner's contents read-only (V12 lifted for owners) | L4, L6a; S3 measured | medium | after a review of its one rule |
+| 28 (built, 2026-12-30) | L12a | tasks read an owner's contents read-only (V12 lifted for owners); beside it hole (e), what is returned into the frame (E6011) | L4, L6a; S3 measured | medium | after a review of its one rule: done (G2-REVIEW.md, "Step 28") |
 | 29 | O1 + L9 | the Thread Inspector's run-time part | S3 | medium | yes |
 | **D** | | **Smart scheduler** | | | |
 | 30 | K2b | `clock_info`: a clock without a call | K1 | small | yes |
@@ -5388,6 +5391,7 @@ names as `std.owned`. A body with more than the walk follows is refused.
 default level, -O0 and -O3 with the same words. Fixtures the text does not name: `e6007_borrow_as_number`,
 `e6007_generic_body`, `e6007_generic_body_call`, `e6007_inlined_call`,
 `e6008_generic_body`, `borrow_generic_runtime`, `borrow_numbers_runtime`,
+`borrow_plain_copies_runtime`, `e6007_plain_copies`,
 `borrow_rules_model` (the rules told by hand), `borrow_arguments_lir` (a
 program made by hand), tests/574. `tools/check_borrows.sh` counts
 MLX-E6007 and MLX-E6008 over the identity list's programs;
@@ -6057,10 +6061,10 @@ steps find:
   names in a literal, its parameters with the types the call gives them;
   mlx-lsp and Observatory use its index; the editor's grammar has the
   block types and the parameters. No formatter of Mlx is in the tree.
-- **Not of this step, found on the way**: an `errdefer` never runs (it is
-  parsed, typed and walked, and not lowered). Step 21's bodies fail
-  through `try`, so what they would undo in one has to be undone by a
-  `defer` until it is.
+- An `errdefer` in a block or a task's body runs when the body fails
+  through `try` or `return` of an error, as in a function
+  (`tests/run_errdefer.sh`); in a scope's body it runs before the scope
+  waits for its tasks, as the body's `defer`s do.
 
 *Tests*: `tests/run_blocks.sh` (its header names every fixture),
 `tests/run_borrows.sh` (`e6008_block_same_call`,
@@ -6528,15 +6532,15 @@ for step 21; `projects/nebula/test.sh`, its 08_claim and 09_spread):
   clock, with the other builds on the same processors, those four threads
   took 438.4 ms at best and 483.1 in the median, 2.5 and 2.3 times as
   fast: that step 26's 3 times are reached is not shown yet.
-- **Two gaps of the compiler** the code goes around. (a) A struct read
-  out of a job is taken for a view into it, and in one struct with the
-  working memory it makes a block of the job "keep" the claim (E6007):
-  `drawBlock` copies the area's four numbers. So does a `std.mem.copy` of
-  512 bytes and more, for which `core/device.mlx` has `copyRow`. (b) **A
-  wrong program**: an optional struct read from memory (a global, a
-  field, a copy of either) and passed by value arrives as present when it
-  is null; a local, a parameter and a literal arrive right. The
-  transforms' tables are therefore optional addresses.
+- **Two gaps of the compiler** came up here and are closed. (a) A struct
+  of plain numbers read out of a job was taken for a view into it, and a
+  `std.mem.copy` of 512 bytes and more for storing one (E6007): a copy
+  carries the type of what it copies now, and a tile's rows and a block's
+  area are copied as they are (`tests/threads/borrow_plain_copies_runtime`,
+  `e6007_plain_copies`). (b) A wrong program: an optional struct read from
+  memory (a global, a field, a copy of either) and passed by value arrived
+  as present when it was null (`tests/980_optional_struct_values_runtime.mlx`).
+  The transforms' tables are optional addresses, which cost no copy.
 - **When step 20 is merged**, `Lazy.getFn(make)` is gone: the eight uses
   become `get(|| { return make() })`.
 - **Left serial**: a filter about the whole rectangle (its pixels are one
@@ -7826,6 +7830,56 @@ table; reviewed like G2's before it is built. *Tests*: runs
 after the scope); refused: the parent appends inside the scope
 (E6008). *Single-threaded*: (Ic). Medium.
 
+*As built (2026-12-30).* The review (G2-REVIEW.md, "Step 28") found that
+the one sentence above leaves nine things open, H1 to H9, and the row is
+narrower and the compiler larger than "by the rules that exist after L4":
+
+- A binding that is a borrow of an owner may lead somewhere else as well
+  (one arm of an `if`, a second argument, a function that gives back a
+  slice of a global). What the walk assumes for the owner's sake is no
+  proof for the task's. Every value the borrow walk follows says whether
+  it may lead to what is no owner (`borrows.Value.strays`), and each
+  function whose result may hold a plain address says what it gives back
+  (`compiler/selfhost/sema/views.mlx`); a view that came out of a call is
+  judged when all bodies are read.
+- The owner is a binding of the function or a parameter whose own type is
+  its address, not one found in memory; it is declared outside the
+  extent, and there is one: a scope that came as a parameter has none.
+- The view's type holds no LOCAL address behind it. What a guard gives
+  stays refused.
+- The hold on an owner was lost when the block the view was bound in
+  ended and its number went to the next binding: a defect of step 21 for
+  its own rows, repaired.
+- `std.task.Scope` is `@local` (SMART-INTERFACE 5.1 had it shared):
+  otherwise a task of an inner scope could have spawned on the outer one.
+- `join` does not end the hold; the scope does. A task's result is still
+  no borrow and no view. Safe Threads take none.
+- An owner that crosses is asked that its `*const Self` methods write by
+  atomics or under a lock only (`spec/00-language/threads.xml`,
+  TaskCaptures); std's 104 were read for it.
+
+Fixtures: `task_reads_list_runtime`, `view_captures_runtime`,
+`e6008_capture_view`, `e7006_capture_view`, `e7006_capture_given_view`,
+and 63 probes in `tests/threads/view_probes.txt` (tests/run_tasks.sh,
+tests/run_borrows.sh).
+
+*Hole (e)*, planned as a warning from `ir/escape.mlx`'s facts, is the
+error MLX-E6011 ("what is returned leads to `x`, which lies in the
+function's frame and is gone with it"; `spec/00-language/ownership.xml`,
+Frames), by a walk of its own over the lowered program before any pass
+(`compiler/selfhost/ir/frame_returns.mlx`): the escape analysis asks
+whether something may outlive the frame and answers yes when it does not
+know, which would refuse right programs, and it runs behind the inliner,
+so that the levels would differ. An array or a struct made in a function
+lies in the arena, not the frame, and may be returned as before. An
+address into the frame stored in a global stays open. The walk looks at
+a result that holds a struct by its address too (a `!Point`, a tuple
+with one), which is mlx4's own to copy out of the frame, and found it
+missing in one place: a struct a `for` gives, returned from the loop in
+a tuple or an error union, was read out of the frame of the function
+that had returned (`sum(try find(rows), over(rows))`). It is copied out
+now as a `const`'s is (`tests/985_returned_addresses_runtime.mlx`).
+
 **29. O1 + L9: the Thread Inspector, run-time part.** Its data exists
 from step 26: workers, the task tree by scope, waits and locks, lost
 ownership, the pool. Under `MLX_TASKS=1` std.task shares a memory
@@ -7968,7 +8022,7 @@ left**: F7, F10, F11. The table has each finding as it was found.
 | | Finding (one line) | Proposed fix | Step |
 |---|---|---|---|
 | F1 | a borrow of a by-value owner or guard may be a result (its anchor is "a parameter") | a borrow made from a by-value parameter's own storage is a local's for the result rule; one loaded through an address the parameter holds stays the caller's (the first wording, "anchors of address type", refused r2's own `ctx.f` example) | L4 (17) |
-| F2 | a borrow captured by value (row 5) keeps its anchors still only while its binding is in scope | such a capture is a borrow of its anchors until the extent ends, as r5 is, for every extent that is a literal (S, and P of step 32), held wherever S can run after the literal: a loop around it and S's defers too (the follow-up's check, probe 121) | L6a (21); L12a (28) inherits it |
+| F2 | a borrow captured by value (row 5) keeps its anchors still only while its binding is in scope | such a capture is a borrow of its anchors until the extent ends, as r5 is, for every extent that is a literal (S, and P of step 32), held wherever S can run after the literal: a loop around it and S's defers too (the follow-up's check, probe 121) | L6a (21); L12a (28) inherits it, and found the hold lost when the view's own block ended and its number was used again (G2-REVIEW.md, H3; repaired for step 21's rows too) |
 | F3 | K4 misses a captured borrow binding of pointer type (`p = &list`) | K4 for every captured name, and for every ancestor (the step 17 head start's spec text already says "a captured name") | L4 (17) |
 | F4 | K9 misses aggregates, arrays and containers of pointers to sealed or class-qualified types (inside hole (c), but against the plan's bound on it) | E7010 for `undefined` of any type that holds one by value (**built** by step 16 in `threads-l3`, `undefinedFault`: the follow-up found the code ahead of the plan); the container rule for such elements; the code stopped at 12 levels of nesting and accepted deeper types (the follow-up's check, `today/l3/undefined_depth.mlx`): it goes to 64, as every other question about a type's value does (`MAX_VALUE_DEPTH`), and refuses what lies deeper | L3 (16) |
 | F5 | `parallel_reduce`'s `combine` is no thread entry, and no document says it runs on the caller only | a function value given to a T1 primitive is a thread entry; one that is no function's name makes every address-taken function of its type one (the follow-up's check, probe 126) | L6a (21) |
@@ -8014,7 +8068,7 @@ and `64`. 5.10 and 5.13 block no step before phase D.
 | 5.2 | **The bounds** | Thread table: 256 and 15 a further processor. One process: at most max(256, 2 x processors + 64) and never more than half the table. As many slots as the process table has entries are kept for first threads, so a full table never stops a program from starting. (These two replace the runtime design's "128 slots kept for user 0": that left every other user 128 slots in all at one processor and still let user 0's own programs fill the table.) At 1 / 4 / 16 / 64 processors: threads 256 / 301 / 481 / 1,201; one process 128 / 150 / 240 / 256; today's process table, one thread each, 16 / 22 / 46 / 142. When the table is full: `thread_create` answers `too_many` to everyone until a thread ends; a pool stops growing and runs what it has, serially at the worst; `pthread_create` answers EAGAIN; `process_spawn` works. All pools together 8 x processors counted threads, one pool at most 2 x processors (step 31); 4,095 handles a process (K6, built: 4.1; 255 before it, in the record), 64 items a wait; a worker retires after 1 s parked. What the desktop and the WebKit port need is not measured yet: today every process is one thread; WebKit's threads are counted when step 10 runs it | accept; all are single constants, and step 11's thread list shows the real numbers | step 4 (now) |
 | 5.3 | **C and C++ threads early (X0 in phase A)** | X0 is mlxlibc on the native calls, not Linux compatibility; it needs steps 6 and 7 and unblocks the WebKit port's threads. Alternative: after phase C, to keep phase A small | **early**: it is the third native model | step 10 (now) |
 | 5.4 | **What a trap inside a task does** (a failed bounds, arithmetic or tag check) | (a) It ends the process, as everywhere in Mlx, with a report that names the task, its spawn site and the worker. Costs nothing; one overflowing tile ends Nebula. (b) Contained (step S5, RT 8.3): only the trapped task ends, its parent gets `Trapped` at the join, under narrow conditions (a pool worker, no lock held, nothing of another task below on the stack). No compiler change; but no `deinit` of that task runs (its heap blocks and moved captures leak, reported as lost ownership), and "a trap ends the program" stops being true for task code | **(a) for the first version.** Decide (b) after Nebula runs on the pool, with its reports in hand | G2; again after step 26 |
-| 5.5 | **What the first version may call "safe": the six holes** (2.5) | Ship with all six open and stated (the recommendation), or close some first; each delays phase C by its cost. **(a) free under a live address, one heap**: in programs that run tasks, a block freed by a task goes back to other threads only after that task ended (the debug run's rule, always on). It stops a dangling slice from reaching another task's block; cost: the thread cache on the plain allocator's path in those programs (5.8), more memory held. **(b) forged integers in unsealed std types**: seal the types tasks reach, from step 15's report; size unknown until the report exists. **(c) `undefined` pointers**: zero them in programs that run tasks (a store a declaration; a read before assignment then faults at 0); small, unreviewed. **(d) unchecked `[*]T`**: index only inside `unsafe`; about 3,900 lines in 250 files of std to wrap. **(e) `return &local`**: a warning from `ir/escape.mlx`'s facts; small; existing programs are not known to be free of it. **(f) use after a turn**: no option; it is the same thread's own memory and cannot reach another thread | **open in the first version, with (e) as a warning beside step 28 and (a) decided at G3 together with 5.8**; `mlx-codemap threads` shows where (b) and (d) are reachable | G2 |
+| 5.5 | **What the first version may call "safe": the six holes** (2.5) | Ship with all six open and stated (the recommendation), or close some first; each delays phase C by its cost. **(a) free under a live address, one heap**: in programs that run tasks, a block freed by a task goes back to other threads only after that task ended (the debug run's rule, always on). It stops a dangling slice from reaching another task's block; cost: the thread cache on the plain allocator's path in those programs (5.8), more memory held. **(b) forged integers in unsealed std types**: seal the types tasks reach, from step 15's report; size unknown until the report exists. **(c) `undefined` pointers**: zero them in programs that run tasks (a store a declaration; a read before assignment then faults at 0); small, unreviewed. **(d) unchecked `[*]T`**: index only inside `unsafe`; about 3,900 lines in 250 files of std to wrap. **(e) `return &local`**: a warning from `ir/escape.mlx`'s facts; small; existing programs are not known to be free of it. (Built beside step 28, as the error MLX-E6011 and by a walk of its own.) **(f) use after a turn**: no option; it is the same thread's own memory and cannot reach another thread | **open in the first version, with (e) as a warning beside step 28 and (a) decided at G3 together with 5.8**; `mlx-codemap threads` shows where (b) and (d) are reachable | G2 |
 | 5.6 | **What a task may read** | (a) Ship step 21 with V12 (a task reads nothing LOCAL of its parent) and the two primitives `parallel_chunks` and `parallel_map`, which cover buffers cut in pieces and filters that read neighbours without a new rule; lift V12 for owners' contents in step 28, after the pool runs. (b) Without the two primitives: the owner's line works for tiles by value only, a flat buffer goes one element a call. (c) Hold step 21 until V12 is lifted: one more rule in the least reviewed part of the compiler before anything runs | **(a)**, the primitives being part of G2's review; if the review breaks one it is left out and listed on page one | G2 |
 | 5.7 | **A Safe Thread that does not stop** when its scope ends | (a) After `Options.stopMs` (5 s by default) a report names the thread and the process ends with status 70: bounded, never a hang. (b) Wait for ever: a hang nobody reports. (c) Let the scope return and leave the thread: breaks "nothing outlives its scope" | **(a)** | G2 (step 22) |
 | 5.8 | **Single-threaded speed against task bodies that allocate** | (a) The plain heap allocator keeps one lock and not one instruction more; code written for threads takes `std.shared.heap` (a cache a thread, no lock). Task bodies on the plain allocator slow each other down. (b) The cache on the plain path: a load and a branch on every allocation of every program. (c) The cache on the plain path only in programs that run tasks (the regime gate); it is also what 5.5 (a) needs | **(a)**: it keeps the working rule of 5.1; measure Nebula's bodies in step 26 and decide (c) then | G3 |
@@ -8083,7 +8137,9 @@ and `64`. 5.10 and 5.13 block no step before phase D.
    lock code and the tables carry it; `tools/check_bootstrap.sh` is
    the gate of steps 6 and 8.
 7. **Ergonomics**: V12 is the restriction every user meets first;
-   step 28 lifts it right after the pool runs.
+   step 28 lifts it for what an owner holds. A plain slice of the parent
+   still does not cross: data that many tasks read goes into an
+   `owned.List`.
 8. **The serial std.task of step 21 hides concurrency bugs** until S3
    runs the same fixtures in parallel; Safe Threads are concurrent from
    step 22.
