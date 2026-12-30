@@ -5,7 +5,7 @@
 #if USE(SKIA)
 #include "MlxSkiaPipeline.h"
 #include <algorithm>
-#include <wtf/CPUTime.h>
+#include <time.h>
 #include <wtf/Condition.h>
 #include <wtf/NeverDestroyed.h>
 #include <wtf/NumberOfCores.h>
@@ -205,9 +205,72 @@ bool mlxPaintsSoon()
     return MonotonicTime::now().secondsSinceEpoch().seconds() < s_soonUntil.load();
 }
 
+namespace {
+
+// (0 where a thread's clock cannot be read: nothing counted, no pace.)
+Seconds processorTimeOfThread()
+{
+    struct timespec time { };
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &time))
+        return 0_s;
+    return Seconds(time.tv_sec) + Seconds::fromNanoseconds(time.tv_nsec);
+}
+
+double processorsOfPace()
+{
+    static double processors = [] {
+        if (const char* variable = getenv("MLX_PAINT_PROCESSORS")) {
+            double value = atof(variable);
+            if (value >= 0 && value <= 64)
+                return value;
+        }
+        return 1.5;
+    }();
+    return processors;
+}
+
+// The account, in seconds of one processor: what frames may still spend
+// (little: an animation that rested does not run ahead for long) or, below
+// 0, have spent too much.
+constexpr double mostSaved = 0.05;
+constexpr Seconds longestWait = 250_ms;
+Lock s_paceLock;
+double s_account WTF_GUARDED_BY_LOCK(s_paceLock) { mostSaved };
+MonotonicTime s_accountAt WTF_GUARDED_BY_LOCK(s_paceLock);
+
+void fillAccount() WTF_REQUIRES_LOCK(s_paceLock)
+{
+    auto now = MonotonicTime::now();
+    if (s_accountAt)
+        s_account = std::min(mostSaved, s_account + (now - s_accountAt).seconds() * processorsOfPace());
+    s_accountAt = now;
+}
+
+} // namespace
+
+void MlxPace::spent(Seconds time)
+{
+    double processors = processorsOfPace();
+    if (!processors || !(time > 0_s))
+        return;
+    Locker locker { s_paceLock };
+    fillAccount();
+    s_account = std::max(-longestWait.seconds() * processors, s_account - time.seconds());
+}
+
+Seconds MlxPace::wait()
+{
+    double processors = processorsOfPace();
+    if (!processors || mlxPaintsSoon())
+        return 0_s;
+    Locker locker { s_paceLock };
+    fillAccount();
+    return s_account >= 0 ? 0_s : Seconds(-s_account / processors);
+}
+
 // (NaN: a caller counts.)
 MlxPaintingTime::MlxPaintingTime()
-    : m_started(std::exchange(s_counted, true) ? Seconds::nan() : CPUTime::forCurrentThread())
+    : m_started(std::exchange(s_counted, true) ? Seconds::nan() : processorTimeOfThread())
 {
 }
 
@@ -216,7 +279,9 @@ MlxPaintingTime::~MlxPaintingTime()
     if (m_started.isNaN())
         return;
     s_counted = false;
-    s_painted += (CPUTime::forCurrentThread() - m_started).nanosecondsAs<int64_t>();
+    auto spent = processorTimeOfThread() - m_started;
+    s_painted += spent.nanosecondsAs<int64_t>();
+    MlxPace::spent(spent);
 }
 
 Seconds MlxPaintingTime::total()

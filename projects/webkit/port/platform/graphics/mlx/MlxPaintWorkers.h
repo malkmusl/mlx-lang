@@ -1,10 +1,10 @@
 // The processors that painting on the CPU takes (PORT.md, "Painting's
 // processors"): one set of threads for all of it, a layer's tiles
-// (SkiaPaintingEngineMlx.cpp), the parts of a large area (MlxSkiaPipeline.h)
-// and the bands of a frame (MlxFramePainter.h), so that together they take no
-// more than they may: half of the machine's processors, all of them only
-// while somebody waits for the page (mlxPaintSoon). And what it costs, for
-// the pace of a page's updates (MlxPace.h).
+// (SkiaPaintingEngineMlx.cpp) and the parts of a large area
+// (MlxSkiaPipeline.h), so that together they take no more than they may:
+// half of the machine's processors, all of them only while somebody waits
+// for the page (mlxPaintSoon). And what frames cost, for the pace of a
+// page's updates and of its compositor's frames (MlxPace).
 #pragma once
 
 #if USE(SKIA)
@@ -71,9 +71,22 @@ private:
 void mlxPaintSoon(Seconds);
 bool mlxPaintsSoon();
 
-// The time that threads spend with painting, all of them together, since the
-// program's start: what runs while one of these is on a thread's stack. (One
-// within another counts once.)
+// The pace of frames nobody waits for (an animation that runs on and on):
+// what the threads spend on frames is taken from an account that fills by
+// one and a half processors' time (MLX_PAINT_PROCESSORS sets the number; 0:
+// no pace), and while it is overdrawn the next update of a page, and the
+// next frame of a compositor's animation, wait. Never while somebody waits
+// (mlxPaintsSoon).
+class MlxPace {
+public:
+    static void spent(Seconds processorTime);
+    // How long from now on; no longer than a quarter of a second.
+    static Seconds wait();
+};
+
+// The time that threads spend on frames, all of them together, since the
+// program's start: what runs while one of these is on a thread's stack (one
+// within another counts once). Taken from the pace's account.
 class MlxPaintingTime {
     WTF_MAKE_NONCOPYABLE(MlxPaintingTime);
 public:

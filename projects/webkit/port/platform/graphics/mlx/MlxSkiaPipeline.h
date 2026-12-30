@@ -21,8 +21,7 @@ uint64_t mlxSkiaPixelsInFloats();
 using MlxSkiaWorkSharer = void (*)(size_t count, void (*work)(void* context, size_t part), void* context);
 void setMlxSkiaWorkSharer(MlxSkiaWorkSharer);
 
-// Sets one that has the machine's other processors help
-// (SkiaPipelineWorkersMlx.cpp).
+// Sets one that has the painting threads help (MlxPaintWorkers.cpp).
 void startMlxSkiaPipelineWorkers();
 
 // MLX_TRACE_PIPELINES=SECONDS: what the pipelines cost, by their stages, on
