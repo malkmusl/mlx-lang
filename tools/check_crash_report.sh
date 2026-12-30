@@ -137,6 +137,13 @@ status=$?
 set -e
 [[ $status -eq 139 ]] || fail "crashy starved exited $status, not 139" "$work/starved.out"
 grep -q '^crashy: crashed: signal 11 touching 0x8 at 0x[0-9a-f]* (no memory to say more)$' "$work/starved.out" || fail "a crash without memory for its report does not say the signal, the address and the place" "$work/starved.out"
+# A failure then: its reason, which it brought along.
+set +e
+(ulimit -v 4194304 && XDG_STATE_HOME="$work/state_fault" exec "$work/crashy" memory) > "$work/memory.out" 2>&1
+status=$?
+set -e
+[[ $status -eq 1 ]] || fail "crashy memory exited $status, not 1" "$work/memory.out"
+grep -q '^crashy: failed: no memory for a drawer (no memory to say more)$' "$work/memory.out" || fail "a failure without memory for its report does not say its reason" "$work/memory.out"
 echo "ok   a report that fails part-way, before its reason, after it is out, twice or for want of memory still says the signal, the address and the frames it has"
 
 run values 132
