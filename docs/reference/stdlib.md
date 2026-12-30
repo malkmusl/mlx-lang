@@ -1671,7 +1671,9 @@ and writes a cache (`tests/353_fs_whole_files_runtime.mlx`):
 one of any length into an `ArrayList` (null when it could not be opened),
 `writeFile(path, bytes, length, mode)` writes one (made or emptied first),
 and `replaceFile(path, bytes, length, mode)` writes one whole or not at
-all: into `PATH.new`, made anew with `mode`, then renamed over `PATH`.
+all: into `PATH.new`, made anew with `mode`, then renamed over `PATH`
+(when the write or the renaming fails, `PATH.new` is removed and `PATH`
+is as it was).
 `makeDirectories(path, mode)` is `mkdir -p` (for a slice),
 `makeParents(path, mode)` makes the folders a file goes in, `isDirectory`
 follows links, and `executablePath(into, capacity)` is /proc/self/exe's
