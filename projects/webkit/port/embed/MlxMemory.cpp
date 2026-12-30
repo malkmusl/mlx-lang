@@ -4,15 +4,23 @@
 
 #include "CommonVM.h"
 #include "CoordinatedTileBuffer.h"
+#include "DOMWrapperWorld.h"
 #include "Document.h"
-#include "GarbageCollectionController.h"
+#include "JSDOMGlobalObject.h"
+#include "JSWindowProxy.h"
+#include "LocalFrame.h"
 #include "MemoryCache.h"
 #include "MemoryRelease.h"
 #include "MlxPicture.h"
+#include "Page.h"
+#include "WindowProxy.h"
 #include "port/MlxWebPort.h"
 #include "port/platform/graphics/mlx/MlxDarkImages.h"
 #include <JavaScriptCore/ExecutableAllocator.h>
+#include <JavaScriptCore/HeapIterationScope.h>
 #include <JavaScriptCore/JSLock.h>
+#include <JavaScriptCore/RegExp.h>
+#include <JavaScriptCore/SubspaceInlines.h>
 #include <JavaScriptCore/VM.h>
 #include <algorithm>
 #include <atomic>
@@ -27,6 +35,7 @@
 #include <wtf/RunLoop.h>
 #include <wtf/StdLibExtras.h>
 #include <wtf/WorkQueue.h>
+#include <wtf/text/CString.h>
 WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_BEGIN
 #include <skia/core/SkGraphics.h>
 WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_END
@@ -269,11 +278,88 @@ void watch()
     }
 }
 
+// A page that went is given back when nothing holds its document any more.
+// Four things held one past its time, github's whole page (its document,
+// 5000 nodes, 20 MB of JavaScript's objects) for as long as the program ran:
+//
+// - a pattern with named groups remembers the form of its results, which
+//   is one page's (JSC::RegExp's cached groups structure, a strong
+//   reference to a Structure of the page's global object), and patterns
+//   outlive pages: the VM keeps the last ones used, and the parsed code of
+//   every script, with its patterns, for the next page of the same site.
+//   Each is made to remember the form for a page that is there instead;
+// - a function being compiled anew is a root of the collection while its
+//   plan waits in the compilers' list. What the compilers have ready is
+//   put in place first;
+// - an object that is dead still holds what it refers to, a node and so its
+//   document, until its block is swept. A collection beside the page (the
+//   collector's thread marks, the page's finishes and sweeps bit by bit)
+//   does not come to its end while the page rests: asked for so, the page
+//   that went was all there a minute later. So it is collected and swept
+//   here and now, whenever the last collection was: some 20 to 40 ms of
+//   the main thread for github's heap, two seconds after the next page
+//   began;
+// - a document remembers what its scripts asked it by a selector, the list
+//   of elements found (Document's querySelectorAll results), until its tree
+//   changes, which a document that left never does again: the lists held
+//   their elements, and those the document's memory. (WebKit forgets them
+//   only when memory is short.) The documents that are in no frame forget
+//   them.
+static void forgetPagesOfPatterns(JSC::VM& vm)
+{
+    JSC::JSGlobalObject* shown = nullptr;
+    Page::forEachPage([&](Page& page) {
+        if (shown)
+            return;
+        if (auto* frame = dynamicDowncast<LocalFrame>(page.mainFrame())) {
+            if (auto* proxy = frame->windowProxy().existingJSWindowProxy(mainThreadNormalWorldSingleton()))
+                shown = proxy->window();
+        }
+    });
+    if (!shown)
+        return;
+    JSC::DeferGC deferGC(vm);
+    Vector<JSC::RegExp*> patterns;
+    {
+        JSC::HeapIterationScope iterationScope(vm.heap);
+        vm.heap.regExpSpace.forEachLiveCell([&](JSC::HeapCell* cell, JSC::HeapCell::Kind) {
+            auto* pattern = static_cast<JSC::RegExp*>(cell);
+            if (pattern->hasNamedCaptures())
+                patterns.append(pattern);
+        });
+    }
+    for (auto* pattern : patterns)
+        pattern->ensureGroupsStructure(vm, shown);
+}
+
+static void forgetAnswersOfDocumentsThatLeft()
+{
+    // (Held meanwhile: the last element let go may be the last thing that
+    // kept a document's memory.)
+    Vector<Ref<Document>> left;
+    for (auto& document : Document::allDocuments()) {
+        if (!document->frame())
+            left.append(document.get());
+    }
+    for (auto& document : left)
+        document->clearQuerySelectorAllResults();
+}
+
 void pageGone()
 {
     // (Another page may follow at once, a redirection's: the last counts.)
     static NeverDestroyed<RunLoop::Timer> collect(RunLoop::mainSingleton(), "MlxMemory::PageGone"_s, [] {
-        GarbageCollectionController::singleton().garbageCollectNowIfNotDoneRecently();
+        auto& vm = commonVM();
+        JSC::JSLockHolder locker(vm);
+        if (vm.heap.currentThreadIsDoingGCWork())
+            return;
+        auto start = MonotonicTime::now();
+        forgetPagesOfPatterns(vm);
+        forgetAnswersOfDocumentsThatLeft();
+        vm.heap.completeAllJITPlans();
+        vm.heap.collectNow(JSC::Sync, JSC::CollectionScope::Full);
+        if (isTraced())
+            fprintf(stderr, "memory: a page went: JavaScript's heap collected in %.1f ms, %u documents stay\n", (MonotonicTime::now() - start).milliseconds(), static_cast<unsigned>(Document::allDocuments().size()));
         static NeverDestroyed<RunLoop::Timer> trim(RunLoop::mainSingleton(), "MlxMemory::Trim"_s, trimHeaps);
         trim->startOneShot(1_s);
     });
@@ -340,6 +426,10 @@ void report(ASCIILiteral when)
     fprintf(stderr, "memory:   pictures' pixels: %.1f, %u dark ones of %.1f\n", megabytes(MlxPicture::keptBytes()), dark.remembered, megabytes(dark.rememberedBytes));
     fprintf(stderr, "memory:   Skia: %.1f glyphs, %.1f pictures\n", megabytes(SkGraphics::GetFontCacheUsed()), megabytes(SkGraphics::GetResourceCacheTotalBytesUsed()));
     fprintf(stderr, "memory:   %u documents\n", static_cast<unsigned>(Document::allDocuments().size()));
+    // (One that has left its frame and stays is held by somebody: how
+    // often, and by how many of its nodes.)
+    for (auto& document : Document::allDocuments())
+        fprintf(stderr, "memory:     %s: %s, held %u times and by %u nodes\n", document->url().string().left(80).utf8().data(), document->frame() ? "shown" : "left", document->refCount(), document->referencingNodeCount());
     for (unsigned log = 0; log < 64; ++log) {
         if (sizes.bytes[log] >= 1 * MB)
             fprintf(stderr, "memory:     blocks from %zu bytes: %zu of %.1f\n", static_cast<size_t>(1) << log, sizes.count[log], megabytes(sizes.bytes[log]));

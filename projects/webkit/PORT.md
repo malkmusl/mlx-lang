@@ -824,6 +824,21 @@ std's and mlxlibc's, which keep their empty slabs until they are told
 changed by 16 MB, and three seconds after a page went, when JavaScript's
 heap has been collected.
 
+A page that went (another committed in its frame, or its tab closed) is
+given back two seconds later, by `MlxMemory::pageGone`. Its document goes
+when nothing holds it, and four things did, github's whole page for as
+long as the program ran (5000 nodes, 20 MB of JavaScript's objects): a
+pattern with named groups, which remembers the form of its results in one
+page's world and outlives the page in the VM's caches (each is pointed at
+a page that is there); a function waiting in the compilers' list; dead
+objects not yet swept, since a collection beside the page does not come
+to its end while the page rests (so the heap is collected and swept there
+and then, 20 to 45 ms of the main thread for such a page); and the lists
+of elements the document remembers for its scripts' selectors, which
+WebKit forgets only when the tree changes or memory is short (the
+documents in no frame forget them). With `MLX_TRACE_MEMORY` each document
+is named with who holds it, so one that stays is seen.
+
 `MLX_TRACE_MEMORY=SECONDS` prints what the memory is made of that often,
 on standard error; `MLX_MEMORY_BRAKES=GENTLE,FIRM` sets the two limits in
 MB.
