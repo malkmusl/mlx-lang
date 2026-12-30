@@ -2,9 +2,10 @@
 # No fault ends a program without std.crash's report: the ways one once
 # did (tests/threads/crash_silent_ways.mlx, decoder_pool_ends.mlx), on
 # Linux:
-#   - the stack of a std.thread thread, and of a decoder's worker, runs
-#     out: the report is written on a stack of the thread's own;
-#   - the same for a worker whose starter had every signal blocked;
+#   - the stack of a std.thread thread, and of one of std.task's pool in a
+#     piece of a crew (a decoder's picture is one), runs out: the report
+#     is written on a stack of the thread's own;
+#   - the same for a pool's thread whose starter had every signal blocked;
 #   - a handler of another part stands before std.crash's and blocks every
 #     signal (JavaScriptCore's in Voyager): the report's own fault, at
 #     each place it is made to fail, is still told;
@@ -13,9 +14,9 @@
 #   - the report's reader has gone (a closed pipe): the crash is kept in
 #     crashes.log; standard error takes no more bytes for a while (a full
 #     pipe that does not block): the report comes whole;
-#   - a decoder's pool made and ended at once waits for its workers, also
-#     for those that have not run yet (the stack of one was given back
-#     before it began on it: a fault with no stack to tell it on).
+#   - a decoder's pool made and ended at once, and a crew ended right after
+#     its last piece was given: nothing of them runs after their end, whose
+#     memory is gone then.
 #
 #   tools/check_crash_silent.sh [compiler]
 set -euo pipefail
@@ -43,12 +44,12 @@ ways() {
     [[ $# -gt 0 ]] || grep -q '^  registers r8=.* rip=0x[0-9a-f]* rsp=0x[0-9a-f]*$' "$work/$mode.out" || fail "$mode $*: no registers" "$work/$mode.out"
 }
 
-for mode in raw export blocked; do
+for mode in raw piece blocked; do
     ways "$mode"
     grep -q '^ways: .*the stack ran out' "$work/$mode.out" || fail "$mode: the report does not say that the stack ran out" "$work/$mode.out"
     grep -q '^  at tests/threads/crash_silent_ways.mlx:[0-9]*:deeper+0x' "$work/$mode.out" || fail "$mode: the function is not named" "$work/$mode.out"
 done
-echo "ok   a thread's and a decoder worker's stack that ran out are reported, with every signal blocked by the starter too"
+echo "ok   a thread's stack that ran out is reported, and a pool's thread's in a crew's piece, with every signal blocked by the starter too"
 
 ways leader
 grep -q '^  at tests/threads/crash_silent_ways.mlx:[0-9]*:store+0x' "$work/leader.out" || fail "leader: the function is not named" "$work/leader.out"
@@ -97,4 +98,4 @@ done
 status=0
 timeout 60 taskset -c "$(taskset -pc $$ | sed 's/.*: //; s/[,-].*//')" "$work/pools" 60 > "$work/pools.out" 2>&1 || status=$?
 [[ $status -eq 13 ]] || fail "decoder_pool_ends on one processor ended with $status, not 13" "$work/pools.out"
-echo "ok   the pools of std.h264.decode and std.h265.decode made and ended at once, 60 times a run, on every processor and on one"
+echo "ok   the pools of std.h264.decode and std.h265.decode, and crews with pieces given, made and ended at once, 60 times a run, on every processor and on one"
