@@ -97,6 +97,11 @@ tests/threads/e7004_raw_system_call.mlx:17:21: error: MLX-E7004: `rawWrite` is a
 tests/threads/e7004_raw_system_call.mlx:17:21: help: write `unsafe { rawWrite(...) }` around the call alone, or call std's wrapper of it, which takes slices, typed pointers and handles
 ```
 
+A function that declares how it waits (`blocking(K) fn`) may put `unsafe`
+around a call to say that the wait it makes ends as K's do; the rules
+against deadlocks do not look behind it
+([Locks and waits](../reference/memory-and-concurrency.md#locks-and-waits)).
+
 Put the smallest expression that needs it inside `unsafe`, not the
 function's body: `const count = unsafe { rawWrite(1, 1, @intFromPtr(text.pointer), text.length) }`.
 A function that takes an address as an integer and hands it on is itself

@@ -431,6 +431,7 @@ Every std function that may wait declares how: `blocking(join)` (a join:
 the waiter helps), `bounded` (a lock: the holder never waits for the
 program), `kernel` (I/O), `sibling` (a wait for another thread's action:
 channel `send`/`receive`, `Condition.wait`, `Thread.join`).
+`tools/check_std_waits.sh` finds the one that does not.
 
 ```mlx
 var g = m.lock()
@@ -438,7 +439,7 @@ task.parallel_for(xs, |x| { ... })      // D1  MLX-E7016: `parallel_for` waits f
 var a = m3.lock(); var b = m2.lock()    // D2  MLX-E7017: locking level 2 while guard `a` of level 3 is live
 s.spawn { const line = try lines.receive() ... }
 // D3  MLX-E7018: task reaches `Channel.receive`, a wait for another task or thread;
-//     pass the value through a result, `task.pipeline`, or a Safe Thread
+//     pass the value through a result, or let a thread do the waiting
 ```
 
 A guard passed on by value (`hold(@move(g), ...)`) stays live in the
@@ -865,7 +866,7 @@ Sizes: **small** (a few hundred lines, few files), **medium**, **large**
 | 22 (built, 2026-12-30; not yet run on brixOS) | L6b + S2b | Safe Threads: the thread block kind, R5 as an error for their entries | L6a, S1b, S2 (K3) | large | after G2, with H4 |
 | 23 (built, 2026-12-30; not yet run on brixOS) | L7 | R5 strict for tasks; `mlx-codemap threads` | L6b | medium + migration | yes |
 | 24 (built, 2026-12-29: the claim and the views; its five loops are `parallel_for` since 2026-12-30, with step 26) | N1 | Nebula's filters over tiles, on serial tasks | L7 | a migration of unknown size (step 14 counts it), then medium | when Nebula's closure counts no W6002 |
-| 25 | L8 | the deadlock rules | L6a, S2 | medium | yes, with K8 |
+| 25 (built, 2026-12-30; not yet run on brixOS) | L8 | the deadlock rules | L6a, S2 | medium | yes, with K8 |
 | 26 (built: the pool 2026-12-29, `std.task`, Nebula's loops and the ports on it 2026-12-30, the threshold met; not yet run on brixOS; open: the lock's figures for G4) | S3 | the worker pool behind the same API; the speedup threshold | S2, L6b, L7, L8, K3 | large | G3's models stand (G3-MODELS.md) |
 | 27 (built, 2026-12-30: all four parts in one kernel, the tags off; run in QEMU with 1, 4 and 16 processors and as the lean desktop image, not yet on a real machine) | K5b | the kernel's waits off its one lock: wake lists on the objects; the word calls, a yield and the switch they make off the big lock; PCID and flushes of a range; one interrupt for a wide flush | K2c, K3; S3 measured | large | **blocked until G4**: models of the word path, of flushes with PCID and of the idle loop |
 | 28 | L12a | tasks read an owner's contents read-only (V12 lifted for owners) | L4, L6a; S3 measured | medium | after a review of its one rule |
@@ -6548,6 +6549,66 @@ value, K8), kinds and lock levels in `ir/thread_check.mlx`, E7016,
 E7017, E7018. *Tests*: refused `e7016_*` (with `hold(@move(g), ...)`),
 `e7017_*`, `e7018_*`; runs `mutex_counter` (16 tasks x 10^5
 increments, exact), `nested_parallel`. Medium.
+
+*Step 25 as built* (2026-12-30; spec/00-language/threads.xml,
+"Deadlocks", is the text; `tests/run_tasks.sh`, `tools/check_std_sync.sh`,
+`tools/check_std_waits.sh`):
+
+- **Files.** There is no `ir/thread_check.mlx`: what the lowering notes is
+  `ir/wait_notes.mlx`, how each function waits `ir/wait_reach.mlx`, what is
+  said `driver/wait_report.mlx`; they stand on `ir/thread_reach.mlx`'s
+  Program and run right after `driver/thread_report.mlx`.
+- **No marker instructions.** `guard_begin` and `guard_end` are notes
+  beside the instructions (`wait_notes.Mark`: at which instruction which
+  guard begins or ends), so a program's code is the same bytes with them
+  and nothing after the check has to skip them. The begin at a function's
+  entry (K8) is one. Beyond the plan a guard on its way is a guard too: a
+  result while the cleanups run, an argument until its call.
+- **Liveness** is a walk from each begin along the function's blocks to
+  its ends, over every way; there is no table of "maybe".
+- **A mark's ways are exactly K, its level is not.** The plan gave a
+  declared function K and, for a lock, the level of its guard. A
+  `blocking(kernel) fn` that takes a Mutex would then hide its level, and
+  a leaf (`Once.call`) that takes one would look like a leaf. Now the
+  level goes through every mark, and `unsafe` in a declared function hides
+  it with the wait. A `bounded` function with no level of its own is a
+  leaf.
+- **`bounded` and `kernel` are not told apart by E7018.** Both are allowed
+  in the same places, and std's kernel waits take locks.
+- **Under a leaf**: "its set must be empty" became: no typed lock, no leaf,
+  no wait for tasks or threads, no block that was handed in. The word
+  layer's locks have no level and are allowed (`Lock` inside `Once.call`
+  is how std makes its tables); so is a wait in the system.
+- **Drops.** At the end of a scope the compiler drops an owner behind its
+  drop flag, a moved one too. A drop that no way makes is taken out first,
+  by a walk along the flag; else every channel receiver handed to a thread
+  "waited" at the end of the function that gave it away.
+- **std.task calls the program's code by its address**, and by type every
+  `fn(usize) -> void` was then what a spawn may run. Those few places
+  (`execute`, `discard`, `runPiece` and their like) declare a kind and
+  stand in `unsafe`; the task's body is held to the guards around its
+  spawn through the literal at the call.
+- **The run-time halves** (IF 7): a wait for tasks under a typed lock was
+  not checked before, nor a wait of a task for another thread in the
+  serial std.task's terms; both are (`std/src/sync/held.mlx`: `empty`,
+  `free`, `only`, `attend`), on the pool and in the serial runner alike.
+- **IF 5's list of waits had holes**: std.http's server, std.net,
+  std.audio, std.x11, the Wayland transport, the terminal, std.spawn. The
+  check in tools finds them by the code graph and by the numbers of the
+  system calls that may sleep. Reads and writes of files declare nothing.
+- **Repaired in the tree**: std's own (the raw waits of std.task's pool,
+  `std.http.serve`); no program of projects/ breaks a rule.
+- **Not seen, and written down** (threads.xml, DeadlockLimits): rings of
+  waits among threads, loops over `trySend`, a wait in the system for this
+  program itself, raw threads, foreign code, `unsafe`; the drop, at a
+  spawn under a guard, of the captures of a task that never begins, where
+  its body would have handed them on (the run-time order trap finds it).
+  A task run at its spawn is always the new one, whose body was held to
+  the guards: a pop gives the newest entry. **Refused though
+  right**: a helper that takes `*Guard` and calls `Condition.wait`; a
+  `Condition.wait` in a block that uses the guard around it; a
+  `TryGuard` that does not hold; a call through a pointer whose type some
+  waiting function shares.
 
 **Gate G3** stands before step 26: the join-park round added to the
 model `probes/rt3/park.mlx`, and a model of a thief between its two

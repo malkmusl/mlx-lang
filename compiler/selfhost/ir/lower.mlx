@@ -35,6 +35,7 @@ const block_table = @import("../sema/block_table.mlx")
 const functions = @import("../sema/functions.mlx")
 const literal_fit = @import("../sema/literal_fit.mlx")
 const thread_table = @import("../sema/thread_table.mlx")
+const wait_notes = @import("./wait_notes.mlx")
 const unsafe_boundary = @import("../sema/unsafe_boundary.mlx")
 const builtins = @import("../builtins.mlx")
 const atomics = @import("../sema/builtins/atomics.mlx")
@@ -3194,6 +3195,7 @@ fn appendAutoDrop(builder: *LirBuilder, declaration: usize, address: usize, type
     lir.addInst(builder.*.lir, initialize)
     if builder.*.bindings.*.length > 0 {
         unsafe { @ptrCast(*Binding, vector.Vector.at(builder.*.bindings.*, builder.*.bindings.*.length - 1)).*.dropFlagAddress = initialized }
+        noteGuardBinding(builder, address, type_id)
     }
     var cleanup = Cleanup.{
         .kind = CleanupKind.auto_drop,
@@ -3209,10 +3211,103 @@ fn appendAutoDrop(builder: *LirBuilder, declaration: usize, address: usize, type
     }
 }
 
+fn waitNotes(builder: *LirBuilder) -> *wait_notes.Notes { return &builder.*.lir.*.threads.*.waits }
+
+// `pub const lockLevel` of a struct type; wait_notes.NO_LEVEL for a type
+// without one.
+fn lockLevel(builder: *LirBuilder, type_id: usize) -> usize {
+    if type_id == 0 || type_id == lir.NONE || types_store.Store.get(builder.*.typeStore, type_id).*.kind != types_store.Kind.struct_type { return wait_notes.NO_LEVEL }
+    var name: [*]const u8 = undefined
+    unsafe { name = @ptrCast([*]const u8, "lockLevel") }
+    const constant = symbols_store.Store.aggregateMethod(builder.*.symbolStore, type_id, name, 9)
+    if !constant.0 { return wait_notes.NO_LEVEL }
+    const symbol = symbols_store.Store.get(builder.*.symbolStore, constant.1)
+    if symbol.*.comptimeTag != @intCast(u8, @intFromEnum(comptime_value.Kind.integer)) || symbol.*.comptimeInteger < 0 || symbol.*.comptimeInteger > 65535 { return wait_notes.NO_LEVEL }
+    return @bitCast(usize, symbol.*.comptimeInteger)
+}
+
+// The level of the lock a value of the type holds: of a guard's type
+// (ir/wait_notes.mlx), wait_notes.NO_LEVEL of any other.
+fn guardLevel(builder: *LirBuilder, type_id: usize) -> usize {
+    if type_id == 0 || type_id == lir.NONE || types_store.Store.get(builder.*.typeStore, type_id).*.flags & types_store.FLAG_LOCAL == 0 { return wait_notes.NO_LEVEL }
+    return lockLevel(builder, type_id)
+}
+
+// The level of the lock that a function declared `blocking(kind)` takes
+// (wait_notes.Declared), of which `return_type` is the result.
+fn declaredLevel(builder: *LirBuilder, blocking: usize, return_type: usize) -> usize {
+    if blocking != ast.BLOCKING_BOUNDED { return wait_notes.NO_LEVEL }
+    const level = guardLevel(builder, return_type)
+    if level != wait_notes.NO_LEVEL || builder.*.currentMethodOwner == lir.NONE { return level }
+    return lockLevel(builder, builder.*.currentMethodOwner)
+}
+
+// The binding made last holds its lock from here on, when it is one of a
+// guard: `address` is its value's slot.
+fn noteGuardBinding(builder: *LirBuilder, address: usize, type_id: usize) -> void {
+    const level = guardLevel(builder, type_id)
+    if level == wait_notes.NO_LEVEL { return }
+    unsafe {
+        const binding = @ptrCast(*Binding, vector.Vector.at(builder.*.bindings.*, builder.*.bindings.*.length - 1))
+        const guard = wait_notes.Guard.{ .level = level, .namePointer = binding.*.namePointer, .nameLength = binding.*.nameLength, .source = builder.*.lir.*.currentSource.*, .flag = binding.*.dropFlagAddress, .address = address }
+        const noted = wait_notes.addGuard(waitNotes(builder), &guard, lir.instCount(builder.*.lir))
+    }
+}
+
+// The guard of the binding with the drop flag `flag` is held from here on,
+// or no more.
+fn markGuard(builder: *LirBuilder, flag: usize, begins: bool) -> void {
+    const guard = wait_notes.guardOf(waitNotes(builder), flag)
+    if guard != wait_notes.NONE { wait_notes.mark(waitNotes(builder), guard, lir.instCount(builder.*.lir), begins) }
+}
+
+// The value the expression `node_index`, of the type `type_id`, has just
+// given is a guard on its way to its next owner: held from here on, until
+// guardArrives is given the number this returns (wait_notes.NONE for a
+// value that is no guard).
+fn guardLeaves(builder: *LirBuilder, node_index: usize, type_id: usize) -> usize {
+    const level = guardLevel(builder, type_id)
+    if level == wait_notes.NO_LEVEL { return wait_notes.NONE }
+    const node = ast_store.Store.get(getNodes(builder), node_index)
+    var guard = wait_notes.Guard.{ .level = level, .namePointer = tokenPointer(builder, node.mainToken), .nameLength = 0, .source = (builder.*.currentModuleId << 32) | tokenStart(builder, node.mainToken), .flag = wait_notes.NONE, .address = wait_notes.NONE }
+    if node.tag == ast.Tag.builtin_call && node.lhs != ast.NONE {
+        // (`@move(g)`)
+        const moved = ast_store.Store.get(getNodes(builder), node.lhs)
+        if moved.tag == ast.Tag.identifier {
+            guard.namePointer = tokenPointer(builder, moved.mainToken)
+            guard.nameLength = tokenLength(builder, moved.mainToken)
+        }
+    }
+    return wait_notes.addGuard(waitNotes(builder), &guard, lir.instCount(builder.*.lir))
+}
+
+fn guardArrives(builder: *LirBuilder, guard: usize) -> void {
+    if guard != wait_notes.NONE { wait_notes.mark(waitNotes(builder), guard, lir.instCount(builder.*.lir), false) }
+}
+
+// Notes that the call written at `node`, made into the instruction `call`
+// or into the expansion of that number (lir.NONE for the other), hands a
+// block on that the function around it was given.
+fn notePassedBlock(builder: *LirBuilder, node: ast.Node, call: usize, expansion: usize) -> void {
+    var argument = node.rhs
+    while argument != ast.NONE {
+        const value = ast_store.Store.get(getNodes(builder), argument)
+        if value.tag == ast.Tag.identifier {
+            const binding = findBindingRecord(builder, tokenPointer(builder, value.mainToken), tokenLength(builder, value.mainToken))
+            if @intFromPtr(binding) != 0 && types_store.Store.isBlock(builder.*.typeStore, binding.*.typeId) {
+                wait_notes.pass(waitNotes(builder), call, expansion, tokenPointer(builder, value.mainToken), tokenLength(builder, value.mainToken))
+                return
+            }
+        }
+        argument = value.next
+    }
+}
+
 fn emitAutoDrop(builder: *LirBuilder, cleanup: *Cleanup) -> void {
     var method_index = lir.NONE
     unsafe { method_index = aggregateMethodIndex(builder, cleanup.*.typeId, @ptrCast([*]const u8, "deinit"), 6) }
     if method_index == lir.NONE { return }
+    markGuard(builder, cleanup.*.initialized, false)
     const method = symbols_store.Store.get(builder.*.symbolStore, method_index)
     var flag_load = lir.initInst(lir.Opcode.load, types_store.Store.primitive(builder.*.typeStore, types_store.Kind.bool_type))
     flag_load.arg0 = cleanup.*.initialized
@@ -3234,9 +3329,22 @@ fn emitAutoDrop(builder: *LirBuilder, cleanup: *Cleanup) -> void {
         noteLirSymbol(builder, method_index, symbol_id)
     }
     const void_type = types_store.Store.primitive(builder.*.typeStore, types_store.Kind.void_type)
-    lir.addInst(builder.*.lir, lir.directCallInst(void_type, symbol_id, arguments_start, 1))
+    const call = lir.addInst(builder.*.lir, lir.directCallInst(void_type, symbol_id, arguments_start, 1))
+    noteDrop(builder, cleanup, call)
     lir.addInst(builder.*.lir, lir.branch(end_block))
     lir.addInst(builder.*.lir, lir.blockLabelInst(end_block))
+}
+
+// Which binding the call drops, for what is said of the call: it is written
+// nowhere, and what stands at its place is the end of a scope.
+fn noteDrop(builder: *LirBuilder, cleanup: *Cleanup, call: usize) -> void {
+    if cleanup.*.bindingCount == 0 || cleanup.*.bindingCount > builder.*.bindings.*.length { return }
+    unsafe {
+        const binding = @ptrCast(*Binding, vector.Vector.at(builder.*.bindings.*, cleanup.*.bindingCount - 1))
+        if binding.*.nameLength == 0 || binding.*.dropFlagAddress != cleanup.*.initialized { return }
+        const offset = @intFromPtr(binding.*.namePointer) -% @intFromPtr(builder.*.sourcePointer)
+        if offset < 4294967295 { wait_notes.drop(waitNotes(builder), call, binding.*.namePointer, binding.*.nameLength, (builder.*.currentModuleId << 32) | offset, cleanup.*.initialized) }
+    }
 }
 
 fn setBindingDropFlag(builder: *LirBuilder, node_index: usize, value: usize) -> void {
@@ -3254,6 +3362,7 @@ fn setDropFlag(builder: *LirBuilder, binding: *Binding, value: usize) -> void {
     store.arg0 = binding.*.dropFlagAddress
     store.arg1 = flag
     lir.addInst(builder.*.lir, store)
+    markGuard(builder, binding.*.dropFlagAddress, value != 0)
 }
 
 // The cleanups from the innermost down to `depth`. A `defer`'s body is
@@ -4088,6 +4197,8 @@ fn lowerFunction(builder: *LirBuilder, node_index: usize) -> usize {
     if types_store.Store.get(builder.*.typeStore, return_type).*.kind == types_store.Kind.type_type { return lir.NONE }
     const function_symbol = addFunctionSymbol(builder, symbol_index, name_ptr, name_len)
     lir.setSymbolSource(builder.*.lir, function_symbol, builder.*.currentModuleId, tokenStart(builder, n.mainToken))
+    const blocking = ast.blockingKind(n)
+    if blocking != ast.BLOCKING_NONE { wait_notes.declare(waitNotes(builder), function_symbol, blocking, declaredLevel(builder, blocking, return_type)) }
     const returns_in_memory = aggregate_copy.isMemoryType(builder.*.typeStore, return_type)
     var label = lir.labelInst(return_type, function_symbol)
     if returns_in_memory { label.flags = lir.FLAG_RETURN_SLOT }
@@ -10133,7 +10244,8 @@ fn expandInlineCall(builder: *LirBuilder, candidate: inline_module.Candidate, sy
     // parameter or its module's, as when it is called.)
     builder.*.bindingFloor = saved_bindings
     const declaration = ast_store.Store.get(getNodes(builder), candidate.declaration)
-    lir.addExpansion(builder.*.lir, (candidate.moduleId << 32) | tokenStart(builder, declaration.mainToken))
+    const blocking = ast.blockingKind(declaration)
+    const expansion = lir.addExpansion(builder.*.lir, (candidate.moduleId << 32) | tokenStart(builder, declaration.mainToken), blocking, declaredLevel(builder, blocking, types_store.Store.get(builder.*.typeStore, function_type).*.lhs))
     var parameter = declaration.lhs
     var argument_index: usize = 0
     while parameter != ast.NONE && argument_index < argument_count {
@@ -10150,6 +10262,7 @@ fn expandInlineCall(builder: *LirBuilder, candidate: inline_module.Candidate, sy
     var result = lowerNodeAs(builder, candidate.returnExpression, declared_result)
     builder.*.expansionDepth -= 1
     if declared_result != 0 && declared_result != lir.NONE { result = widenToType(builder, narrowFloat(builder, result, declared_result), declared_result) }
+    lir.endExpansion(builder.*.lir, expansion)
     builder.*.bindings.*.length = saved_bindings
     builder.*.bindingFloor = saved_floor
     builder.*.bindingComponents.*.length = saved_components
@@ -10228,6 +10341,7 @@ fn lowerCallArguments(builder: *LirBuilder, node: ast.Node, generic_instance: us
         parameters_known = function_type.*.kind == types_store.Kind.function && function_type.*.extraLength == node.extra + implicit_count + block_table.omittedCount(omissions)
         parameters_start = function_type.*.extraStart
     }
+    const guards_before = waitNotes(builder).*.guards.length
     var child = node.rhs
     var source_argument_index: usize = 0
     while child != ast.NONE {
@@ -10240,6 +10354,7 @@ fn lowerCallArguments(builder: *LirBuilder, node: ast.Node, generic_instance: us
                 checkFlow(builder, child, wanted)
             }
             var argument = lir.NONE
+            var given_type: usize = 0
             if parameters_known {
                 // (A generic instance's type lists its comptime parameters
                 // too: an argument's parameter is at its place in the call.
@@ -10248,14 +10363,22 @@ fn lowerCallArguments(builder: *LirBuilder, node: ast.Node, generic_instance: us
                 const parameter_index = if generic_instance != lir.NONE { given_for } else { argument_count }
                 const parameter_type = types_store.Store.extraAt(builder.*.typeStore, parameters_start + parameter_index)
                 argument = widenToType(builder, narrowFloat(builder, lowerNodeAs(builder, child, parameter_type), parameter_type), parameter_type)
+                given_type = parameter_type
             } else {
                 argument = lowerNode(builder, child)
             }
             lir.setExtra(builder.*.lir, args_start + argument_count, argument)
             argument_count += 1
+            const leaving = guardLeaves(builder, child, if given_type != 0 { given_type } else { expressionType(builder, child) })
         }
         child = child_node.next
         source_argument_index += 1
+    }
+    // (The guards given to the call are the callee's from here on.)
+    var guard = guards_before
+    while guard < waitNotes(builder).*.guards.length {
+        if wait_notes.guardAt(waitNotes(builder), guard).*.flag == wait_notes.NONE { guardArrives(builder, guard) }
+        guard += 1
     }
     return CallArguments.{ .start = args_start, .count = argument_count }
 }
@@ -10323,7 +10446,9 @@ fn lowerSlotReturn(builder: *LirBuilder, value_node: usize) -> usize {
     // (`return undefined` leaves the storage as the caller made it.)
     const undefined_value = isUndefined(builder, value_node)
     if value != lir.NONE && !forwarded && !undefined_value { aggregate_copy.emit(builder.*.lir, builder.*.typeStore, builder.*.returnSlot, value, builder.*.currentReturnType) }
+    const leaving = guardLeaves(builder, value_node, builder.*.currentReturnType)
     emitDefersTo(builder, 0)
+    guardArrives(builder, leaving)
     var result = lir.retInst(builder.*.currentReturnType, builder.*.returnSlot)
     result.flags = lir.FLAG_RETURN_SLOT
     return lir.addInst(builder.*.lir, result)
@@ -10394,14 +10519,19 @@ fn lowerCall(builder: *LirBuilder, node_index: usize) -> usize {
             syscall_inst.arg2 = arguments.count - 1
             return lir.addInst(builder.*.lir, syscall_inst)
         }
+        const expansions = builder.*.lir.*.threads.*.expansions.length
         const expansion = tryExpandCall(builder, referenced.1, generic_instance, arguments, borrows.markCount() != 0 && noteBorrowArguments(builder, n, generic_instance, receiver, lir.NONE) != 0)
-        if expansion.expanded { return expansion.value }
+        if expansion.expanded {
+            notePassedBlock(builder, n, lir.NONE, expansions)
+            return expansion.value
+        }
     }
 
     const return_type_id = if generic_instance != lir.NONE { types_store.Store.get(builder.*.typeStore, genericInstanceAt(builder, generic_instance).*.functionTypeId).*.lhs } else { expressionType(builder, node_index) }
     if generic_instance != lir.NONE {
         const instance_call = addCall(builder, node_index, return_type_id, return_type_id, lir.NONE, genericInstanceAt(builder, generic_instance).*.symbolId, arguments)
         noteCombine(builder, referenced.1, n, arguments)
+        notePassedBlock(builder, n, instance_call, lir.NONE)
         if borrows.markCount() != 0 { const noted = noteBorrowArguments(builder, n, generic_instance, receiver, instance_call) }
         return instance_call
     }
@@ -10418,6 +10548,7 @@ fn lowerCall(builder: *LirBuilder, node_index: usize) -> usize {
             // Whether the callee takes storage for its result follows its
             // declaration, as in lowerFunction, not the call's type.
             const direct_call = addCall(builder, node_index, return_type_id, declaredReturnType(builder, referenced.1), lir.NONE, symbol_id, arguments)
+            notePassedBlock(builder, n, direct_call, lir.NONE)
             if borrows.markCount() != 0 { const noted = noteBorrowArguments(builder, n, generic_instance, receiver, direct_call) }
             return direct_call
         }
@@ -10441,6 +10572,7 @@ fn lowerCall(builder: *LirBuilder, node_index: usize) -> usize {
     }
     const indirect_call = addCall(builder, node_index, return_type_id, return_type_id, func_val, lir.NONE, arguments)
     lir.addIndirectCall(builder.*.lir, indirect_call, types_store.Store.calledAs(builder.*.typeStore, expressionType(builder, n.lhs)))
+    notePassedBlock(builder, n, indirect_call, lir.NONE)
     if borrows.markCount() != 0 { const noted = noteBorrowArguments(builder, n, generic_instance, receiver, indirect_call) }
     return indirect_call
 }
@@ -10575,8 +10707,11 @@ fn lowerBlock(builder: *LirBuilder, node_index: usize) -> usize {
     // so a name declared before it is seen again after it.
     const bindings_length = builder.*.bindings.*.length
     const components_length = builder.*.bindingComponents.*.length
+    var last = ast.Tag.block
+    var last_node = ast.NONE
     while child != ast.NONE {
         const cn = ast_store.Store.get(nodes, child)
+        const current = child
         last_val = lowerNode(builder, child)
         child = cn.next
         // What follows the branch an `if` known at compile time took, when
@@ -10588,8 +10723,14 @@ fn lowerBlock(builder: *LirBuilder, node_index: usize) -> usize {
         // where it is checked (an array length not known at compile time
         // there is refused, as sema refuses it in a plain function).
         if child != ast.NONE && cn.tag != ast.Tag.return_statement && cn.tag != ast.Tag.break_statement && cn.tag != ast.Tag.continue_statement && lastIsTerminator(builder) { break }
+        last = cn.tag
+        last_node = if child == ast.NONE { current } else { ast.NONE }
     }
+    // (A guard that is the block's value is held while its defers run.)
+    var leaving = wait_notes.NONE
+    if last_node != ast.NONE && builder.*.deferredNodes.*.length > defer_depth && (last == ast.Tag.call_expression || last == ast.Tag.builtin_call || last == ast.Tag.if_statement || last == ast.Tag.match_statement || last == ast.Tag.block) { leaving = guardLeaves(builder, last_node, expressionType(builder, last_node)) }
     emitDefersTo(builder, defer_depth)
+    guardArrives(builder, leaving)
     builder.*.deferredNodes.*.length = defer_depth
     builder.*.bindings.*.length = bindings_length
     builder.*.bindingComponents.*.length = components_length
@@ -11016,7 +11157,9 @@ fn lowerBreak(builder: *LirBuilder, node: ast.Node) -> usize {
         const known = if wanted != 0 || !mayBeUntyped(builder, node.rhs) { comptime_value.invalid() } else { lowerComptimeValue(builder, node.rhs) }
         noteBreak(builder, node.lhs, LoopBreak.{ .value = value, .node = node.rhs, .typeId = given, .known = known, .placed = wanted != 0, .block = end_block, .next = lir.NONE })
     }
+    const leaving = guardLeaves(builder, node.rhs, given)
     emitDefersTo(builder, target.deferDepth)
+    guardArrives(builder, leaving)
     return lir.addInst(builder.*.lir, lir.branch(end_block))
 }
 

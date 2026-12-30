@@ -445,6 +445,70 @@ A call through a function's address counts as a call of every function of
 its type whose address the program takes. Not covered: what `unsafe`
 code, `@asm` and foreign functions do.
 
+### Locks and waits
+
+A `std.sync.Mutex(T, level)` owns the value it guards. `lock()` gives a
+guard; while the guard lives the value is reached through it, and nowhere
+else. Three rules keep threads and tasks from waiting for each other for
+good. The compiler holds the whole program to them, through every call
+(`spec/00-language/threads.xml`, "Deadlocks"):
+
+```mlx
+var accounts = sync.Mutex(Accounts, 1).init(Accounts.empty())
+var journal = sync.Mutex(Journal, 2).init(Journal.empty())
+
+fn transfer(items: []Entry) -> void {
+    {
+        var book = accounts.lock()       // level 1
+        book.data().*.apply(items)
+        var lines = journal.lock()       // level 2: above 1, allowed
+        lines.data().*.append(items)
+    }                                    // both let go, the last one first
+    task.parallel_for(items) |item| { report(item) }
+}
+```
+
+- **Nothing waits for tasks or for another thread while it holds a lock**
+  (`MLX-E7016`). The `parallel_for` above stands behind the block of the
+  guards; within it, it would be refused. `g.deinit()` ends a guard
+  earlier. A function that holds a guard does not call a block it was
+  given either: `withLock(body)` cannot know what its caller's block waits
+  for. `Condition.wait(&guard)` lets that guard's lock go and is allowed.
+- **Locks are taken in rising levels** (`MLX-E7017`). Every mutex names a
+  number from 0 up, or `sync.LEAF`, under which no other lock is taken.
+  Taking the same lock twice, or two of one level, is a case of it.
+  Leave gaps between the numbers of a program's locks. `Once.call` and
+  `Lazy.get` run their block under a leaf.
+- **A task waits for no other task or thread** but by joining the tasks
+  it started (`MLX-E7018`): no `Channel.receive`, no `Condition.wait`, no
+  `Thread.join` in a task or an item of a loop. It may lock, and read a
+  file or a socket.
+
+A function of your own that waits needs no mark: the compiler finds what
+it calls. `blocking(K) fn` is for one that makes a wait of the word layer
+(`std.sync.wait`) or answers for one in `unsafe`; K says who ends the
+wait: `join` (tasks), `bounded` (the holder of a lock), `kernel` (the
+system), `sibling` (another thread or task). A mark that says less than
+the function does is `MLX-E7018`.
+
+What the compiler is told in `unsafe`, and what raw threads do, std.sync
+and std.task check again when the program runs, and end it with a report:
+"a typed lock at level 3 taken while one at level 5 is held", "a wait for
+tasks while a typed lock is held", "a task waits for another thread".
+
+What nothing prevents: threads that wait for each other in a ring of
+channels; a loop that calls `trySend` until somebody receives; a read,
+under a lock, of a pipe this same program would have to write. Two forms
+that would be right are refused: a helper that takes a guard's address
+and calls `Condition.wait` with it (give it the guard, and have it give
+it back), and a call through a function pointer under a guard where some
+function of that type waits.
+
+The fixtures are `tests/threads/e7016_*`, `e7017_*`, `e7018_*`,
+`mutex_counter_runtime.mlx`, `mutex_early_unlock_runtime.mlx`,
+`nested_parallel_runtime.mlx` and the two `*_trap.mlx` beside them
+(`tests/run_tasks.sh`).
+
 ### Volatile and data races
 
 ```xml
@@ -480,6 +544,7 @@ checks one encoder primitive (`lock xadd`) at the byte level.
 | `@atomicLoad`/`@atomicStore`/`@atomicRmw`/`@cmpxchgWeak`/`@cmpxchgStrong`/`@fence`, the six memory orders | Specified (names, call shapes, result types, operations, order rules) and implemented on x86_64 and aarch64 (`tests/295_atomics_runtime.mlx`); Stage 0 (mlx0) still rejects them |
 | Data race definition | Specified (non-atomic concurrent conflicting access with a write is UB); the atomics are the way to share mutable state across threads |
 | `std.task`: scopes, tasks and parallel loops | Specified (`spec/04-stdlib/task.xml`; the rules for a task's body in `spec/00-language/threads.xml`) and implemented, on a pool of threads on x86_64 and one task after another on aarch64 (`tests/run_tasks.sh`, `tools/check_std_task.sh`) |
+| `std.sync`: locks with levels, conditions, channels; the rules against deadlocks | Specified (`spec/04-stdlib/sync.xml`; `spec/00-language/threads.xml`, "Deadlocks") and implemented: checked at compile time over the whole program, and by std when it runs (`tests/run_tasks.sh`, `tools/check_std_sync.sh`) |
 | `@threadPointer`, `@spawnThread`, `@frameAddress` | Specified (call shapes, the thread pointer's place, the clone semantics, the frame's layout) and implemented on x86_64 and aarch64 (`tests/298_spawn_thread_runtime.mlx`, `tests/300_signed_pointer_loads_runtime.mlx`) |
 | `@arena`, `@pause`, `@cycles` | Specified (`<Arenas>`) and implemented on x86_64 and aarch64 (`tests/threads/arena_switch_runtime.mlx`, `cycles_pause_runtime.mlx`, `builtins_aarch64_runtime.mlx` in `tools/aarch64_linux_emulator.py`) |
 | `@arenaSwitch`, the frame probe, `--report=frames` | Specified and implemented on x86_64 (`tests/threads/arena_switch_runtime.mlx`, `stack_hole_runtime.mlx`); on aarch64 `@arenaSwitch` is refused with `MLX-E9001` (`arena_switch_aarch64.mlx`) |

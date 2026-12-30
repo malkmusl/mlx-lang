@@ -1957,6 +1957,35 @@ text, docs/reference/stdlib.md the introduction. 2026-12-29.
 **What is not there.** A handle that leaves its scope is refused at
 the user's line, and once more in std's file.
 
+## Smart Threads, phase C: step 25, L8 (the rules against deadlocks)
+
+docs/internals/threads/SMART-THREADS.md 4.4, step 25 ("Step 25 as
+built"); spec/00-language/threads.xml, "Deadlocks", is the text,
+docs/reference/memory-and-concurrency.md, "Locks and waits", the
+introduction. 2026-12-30. **Run on the Linux host only.**
+
+- The compiler refuses, over the whole program: a wait for tasks or for
+  another thread, or a call of a block that was handed in, while a
+  guard is live (MLX-E7016); a lock whose level is not above a live
+  guard's (MLX-E7017); a task that comes to a wait for another task or
+  thread, and a `blocking(K)` that says less than its function does
+  (MLX-E7018). A guard given to a function by value is live in it. The
+  rules put nothing into a program's code.
+- std: every function that waits declares how (`blocking(K)`);
+  `tools/check_std_waits.sh` finds one that does not.
+- When the program runs, std.sync and std.task check the same for what
+  stands in `unsafe`: new are a wait for tasks under a lock, and a wait
+  for another thread in a task of the serial runner.
+- `tests/run_tasks.sh` (`e7016_*`, `e7017_*`, `e7018_*`, 16 tasks that
+  count to 1,600,000 under one Mutex, loops in tasks three deep, two
+  traps).
+
+**What is not there.** Rings of waits among threads, and loops over
+`trySend`, are not prevented. A helper that takes a guard's address and
+calls `Condition.wait` is refused though it is right; so is a call
+through a function pointer under a guard where some function of that
+type waits.
+
 ## Smart Threads, phase C: step 22, L6b with S2b (Safe Threads)
 
 docs/internals/threads/SMART-THREADS.md, step 22 ("As built");

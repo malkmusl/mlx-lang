@@ -392,6 +392,36 @@ refused e6002_regime
 refused e6002_regime_ways
 refused e7015_turns_in_task
 refused e7015_turn_in_scope
+runs task_allocates_runtime
+
+# ---------------------------------------------------------------------------
+# The rules against deadlocks (step 25, L8; spec/00-language/threads.xml,
+# "Deadlocks"), and the traps behind them for what the compiler was told.
+refused e7016_join_under_guard
+refused e7016_parallel_under_guard
+refused e7016_block_under_guard
+refused e7016_drop_under_guard
+refused e7017_relock
+refused e7017_order_through_call
+refused e7017_bounded_under_leaf
+refused e7018_channel_in_task
+refused e7018_pipeline_of_tasks
+refused e7018_drop_in_task
+refused e7018_mark_hides_wait
+refused e7018_unmarked_raw_wait
+refused e7018_wait_inside_unsafe
+runs mutex_counter_runtime
+runs mutex_early_unlock_runtime
+runs nested_parallel_runtime
+traps join_under_hidden_guard_trap "std.sync: a wait for tasks while a typed lock is held (level 3)"
+traps task_waits_hidden_trap "std.task: a task waits for another thread"
+# (What a guard is, on which they stand.)
+refused e6001_guard_after_deinit
+refused e6002_guard_discarded
+refused e6007_guard_escapes
+refused e7006_send_guard
+
+# ---------------------------------------------------------------------------
 runs tagged_union_check_runtime
 runs tagged_union_plain
 traps tagged_union_wrong_tag_trap "a member of a tagged union was read while its tag is another member's"

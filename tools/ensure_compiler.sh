@@ -1586,6 +1586,26 @@ runs_safe_threads() {
         fixture=${place%%:*}
         output=$("$1" --quiet "tests/threads/$fixture" -o "$probe/refused" 2>&1) && works=0
         [[ "$output" == *"tests/threads/$place"* ]] || works=0
+    done
+    rm -rf "$probe"
+    [[ $works == 1 ]]
+}
+
+# Whether $1 refuses what may stop a program for good (Smart Threads step
+# L8; spec/00-language/threads.xml, Deadlocks): a wait under a guard, a
+# lock against the levels, a task's wait for another; and lets a guard
+# that ended be. tests/run_tasks.sh holds every fixture.
+refuses_deadlocks() {
+    local probe fixture place output works=1
+    passes_tests "$1" threads/mutex_early_unlock_runtime || return 1
+    probe=$(mktemp -d mlx-out/probe.XXXXXX)
+    for place in \
+        "e7016_drop_under_guard.mlx:21:11: error: MLX-E7016: \`deinit\` of \`waits\` waits for another thread" \
+        "e7017_bounded_under_leaf.mlx:18:30: error: MLX-E7017: locking level 9" \
+        "e7018_mark_hides_wait.mlx:14:10: error: MLX-E7018: \`bounded\` is declared"; do
+        fixture=${place%%:*}
+        output=$("$1" --quiet "tests/threads/$fixture" -o "$probe/refused" 2>&1) && works=0
+        [[ "$output" == *"tests/threads/$place"* ]] || works=0
         [[ $works == 1 ]] || break
     done
     rm -rf -- "$probe"
@@ -1933,6 +1953,7 @@ probes=(
     "runs_tasks|tasks: the bodies of std.task's scopes, tasks and loops, their captures by copy, by move and by reference (MLX-E7006, MLX-E6009, MLX-E6008, MLX-E6007), the views given to a function along with a scope, std.task called in a generic type's methods, what a task's code reaches (MLX-E7008 through whatever holds an address, MLX-E7012, MLX-E7015), and the tag of a union looked at in a program with tasks"
     "runs_safe_threads|Safe Threads: the body of Scope.thread, its captures by copy and by move, its own turns (std.thread.Turns), a function that gives back its handle, and what a thread's code reaches as errors (MLX-E7008, MLX-E7012)"
     "reads_empty_tuples|\`()\` where a value stands"
+    "refuses_deadlocks|the deadlock rules: a wait under a guard (MLX-E7016), a lock against the levels (MLX-E7017), a task's wait for another task or thread (MLX-E7018)"
     "casts_bytes_to_words|@bitCast between bytes in memory and a float, a bool, an enum, an address, an optional or a wide integer (the value, not the bytes' address)"
     "lowers_enum_tags_at_their_type|@intFromEnum lowered as a number of the enum's tag type (an enum(i8)'s -2 below 0)"
     "types_loop_values|a loop used as a value typed where its breaks are (a local of its body, two words, a ?struct) and checked as a loop"

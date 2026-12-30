@@ -1047,6 +1047,55 @@ the compiler's: the program ends with status 70 and a report that names
 the thread and its line (`spec/04-stdlib/thread.xml`, "End";
 `tests/threads/thread_stop_deadline.mlx`).
 
+## `MLX-E7016`, `MLX-E7017`, `MLX-E7018`: the rules against deadlocks
+
+`spec/00-language/threads.xml`, "Deadlocks", is the text;
+[Locks and waits](memory-and-concurrency.md#locks-and-waits) the
+introduction. All three are found in the lowered program, over any number
+of functions, stand at the call that breaks the rule, and end with a
+`help:` line. `tests/run_tasks.sh` holds the fixtures.
+
+`MLX-E7016`: while a lock's guard is live, something is called that waits
+for tasks or for another thread, or a block the function was given:
+
+```text
+tests/threads/e7016_join_under_guard.mlx:25:9: error: MLX-E7016: `deep` waits for tasks (join, through `deeper -> parallel_for`) while guard `guard` is live
+tests/threads/e7016_join_under_guard.mlx:71:31: error: MLX-E7016: `receive` waits for another thread (sibling) while guard `guard` is live
+tests/threads/e7016_drop_under_guard.mlx:21:11: error: MLX-E7016: `deinit` of `waits` waits for another thread (sibling) while guard `guard` is live
+tests/threads/e7016_block_under_guard.mlx:14:9: error: MLX-E7016: block `body` is called while guard `guard` is live
+tests/threads/e7016_block_under_guard.mlx:47:15: error: MLX-E7016: this block waits for tasks (join, through `parallel_for`) in `call`, which runs its block as the holder of a LEAF lock
+```
+
+Take what the wait needs out of the lock, end the guard (`g.deinit()`, or
+a block of its own around it), then wait. A value whose `deinit` waits and
+that is declared after the guard is dropped before it: declare it before
+the lock is taken. `while a guard is live` without a name is a guard on
+its way: a result under a `defer`, an argument before its call.
+
+`MLX-E7017`: a lock is taken whose level is not above the one of a guard
+that is live; the same lock again, two of one level, and any under a
+leaf, are cases of it:
+
+```text
+tests/threads/e7017_relock.mlx:20:30: error: MLX-E7017: locking level 3 while guard `guard` of level 3 is live
+tests/threads/e7017_order_through_call.mlx:27:11: error: MLX-E7017: locking level 2 while guard `guard` of level 7 is live (through `takesLow -> lock`)
+tests/threads/e7016_block_under_guard.mlx:43:15: error: MLX-E7017: locking level 1 in `call`, which runs its block as the holder of a LEAF lock (through `lock`)
+```
+
+`MLX-E7018`: a task comes to a wait that another thread or task ends; or
+a function says less of how it waits than it does:
+
+```text
+tests/threads/e7018_channel_in_task.mlx:18:79: error: MLX-E7018: task `tests/threads/e7018_channel_in_task.mlx:28:task` reaches `Channel(u64).receive`, a wait for another task or thread, along `receives -> take -> receive`
+tests/threads/e7018_mark_hides_wait.mlx:14:10: error: MLX-E7018: `bounded` is declared `blocking(bounded)` and reaches a sibling wait (through `waits -> wait`)
+tests/threads/e7018_unmarked_raw_wait.mlx:8:24: error: MLX-E7018: `waits` calls a raw wait and declares no blocking kind
+```
+
+A pipeline of tasks over channels is refused: give a stage a thread, or
+make it a loop over the items. In a function that declares a kind,
+`unsafe` around the call takes the answer for the wait from the compiler;
+the run-time checks of std.sync and std.task stay behind it.
+
 ## `MLX-E4001` (`TypeMismatch`): tuple return arity
 
 The guide's table cites `tests/09_type_errors.mlx` for `MLX-E4001`, but a

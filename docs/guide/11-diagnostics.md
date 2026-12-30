@@ -66,6 +66,7 @@ A compile-error fixture is checked with `tests/run_error.sh`:
 | `MLX-E4013` | `ShiftOverflow` | — |
 | `MLX-E4014` | `InvalidOperatorOperands` | — |
 | `MLX-E4015` | `InvalidCompoundAssignmentTarget` | — |
+| `MLX-E4016` | `InvalidBlockUse` | `tests/threads/e4016_block_type.mlx`, `e4016_store_block.mlx` and the other `e4016_*` fixtures — see [Functions](04-functions.md) |
 
 ## Comptime and reflection (`MLX-E5xxx`)
 
@@ -111,6 +112,9 @@ A compile-error fixture is checked with `tests/run_error.sh`:
 | `MLX-E7012` | `ForeignCallInThread` | `tests/threads/e7012_foreign_call.mlx`, `e7012_thread_foreign.mlx` |
 | `MLX-E7013` | `SealedType` | `tests/threads/e7013_sealed_literal.mlx`, `e7013_sealed_undefined.mlx`, `e7013_sealed_method.mlx`, `e7013_many_pointer_index.mlx`, `e7013_shared_allocator_literal.mlx` |
 | `MLX-E7015` | `ArenaReleasedUnderTasks` | `tests/threads/e7015_turns_in_task.mlx`, `e7015_turn_in_scope.mlx` |
+| `MLX-E7016` | `BlockingUnderGuard` | `tests/threads/e7016_join_under_guard.mlx`, `e7016_block_under_guard.mlx`, `e7016_drop_under_guard.mlx`, `e7016_parallel_under_guard.mlx` — see [Locks and waits](../reference/memory-and-concurrency.md#locks-and-waits) |
+| `MLX-E7017` | `LockOrder` | `tests/threads/e7017_relock.mlx`, `e7017_order_through_call.mlx`, `e7017_bounded_under_leaf.mlx` |
+| `MLX-E7018` | `SiblingWaitInTask` | `tests/threads/e7018_channel_in_task.mlx`, `e7018_mark_hides_wait.mlx`, `e7018_unmarked_raw_wait.mlx` and the other `e7018_*` fixtures |
 
 ## ABI, extern, target legality (`MLX-E8xxx`)
 

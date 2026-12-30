@@ -2288,6 +2288,11 @@ it changes code.
 
 ### 5.10 Deadlocks: what the compiler prevents
 
+As built (step 25, 2026-12-30) in spec/00-language/threads.xml,
+"Deadlocks"; what differs from this section is said in SMART-THREADS.md,
+"Step 25 as built": notes in place of marker instructions, levels that go
+through every mark, leaves, drops that are never made.
+
 **The `blocking(K)` modifier** (grammar §5.1) marks a function that may
 wait, with its kind on the function itself, so a free function is
 marked like a method (R1.9). The kinds, which std functions carry
@@ -3048,6 +3053,9 @@ in `unsafe`; the closure modules' globals inside `unsafe` (SMART-RUNTIME
 
 **L8: the deadlock rules, with the runtime's typed std.sync (S2).** The
 guard markers; kinds and levels in `thread_check`; E7016, E7017, E7018.
+(Built. The three that run end in `_runtime`; a channel's and a region's
+LOCAL element is refused by std's own words, `tools/check_std_sync.sh`,
+and not by E7006, so the two fixtures of that name are not there.)
 
 | Kind | Fixture | Expected |
 |---|---|---|

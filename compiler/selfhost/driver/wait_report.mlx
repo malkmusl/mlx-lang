@@ -1,0 +1,393 @@
+// The three rules against deadlocks (spec/00-language/threads.xml,
+// "Deadlocks"), checked once the program's unreachable functions are gone
+// and said where they are broken:
+//
+//   MLX-E7016  while a guard is held, its holder waits for tasks or for
+//              another thread, or calls a block it was given, of which it
+//              cannot know how it waits;
+//   MLX-E7017  while a guard is held, a lock is taken whose level is not
+//              above the guard's;
+//   MLX-E7018  a task reaches a wait for another task or thread; or a
+//              function hides how it waits: it calls a raw wait and
+//              declares no kind, or its `blocking(K)` is not what it does.
+//
+// How each function waits, and what stands between a guard's begin and its
+// end, is ir/wait_reach.mlx's. A program that holds no guard, runs no
+// thread, and neither declares a wait of its own nor has a raw one to call
+// is not looked at.
+const allocator_module = @import("../../../std/bootstrap/allocator.mlx")
+const vector = @import("../../../std/bootstrap/vector.mlx")
+const diagnostic = @import("../diagnostic.mlx")
+const modules = @import("../modules.mlx")
+const types_module = @import("../types.mlx")
+const symbols_module = @import("../symbols.mlx")
+const ast = @import("../ast/node.mlx")
+const thread_table = @import("../sema/thread_table.mlx")
+const lir = @import("../ir/lir.mlx")
+const thread_reach = @import("../ir/thread_reach.mlx")
+const wait_notes = @import("../ir/wait_notes.mlx")
+const wait_reach = @import("../ir/wait_reach.mlx")
+const thread_report = @import("./thread_report.mlx")
+
+const Loader = modules.Loader
+const Graph = wait_reach.Graph
+const Words = thread_report.Words
+const NONE = lir.NONE
+
+// Whether anything the rules are about is in the program.
+pub fn asked(ir: *lir.Lir, loader: *Loader) -> bool {
+    const notes = &ir.*.threads.*.waits
+    if notes.*.guards.length != 0 || lir.threadEntryCount(ir) != 0 { return true }
+    var at: usize = 0
+    while at < notes.*.declared.length {
+        if wait_notes.declaredAt(notes, at).*.kind == ast.BLOCKING_RAW { return true }
+        const symbol = lir.getSymbol(ir, wait_notes.declaredAt(notes, at).*.symbol)
+        if symbol.sourceModule != NONE && !thread_table.isStd(modules.modulePath(loader, symbol.sourceModule)) { return true }
+        at += 1
+    }
+    return false
+}
+
+// (A place that several functions, or several instances of one, come to is
+// said once.)
+var said: vector.Vector = undefined
+
+fn isSaid(place: usize) -> bool {
+    var at: usize = 0
+    while at < said.length {
+        unsafe { if @ptrCast(*usize, vector.Vector.at(said, at)).* == place { return true } }
+        at += 1
+    }
+    var value = place
+    unsafe { const added = vector.Vector.appendAt(&said, @ptrCast([*]const u8, &value)) }
+    return false
+}
+
+// What a function is asked about along the edges of wait_reach.Node.
+const JOINS: usize = 0
+const WAITS: usize = 1
+const LOCKS: usize = 2
+
+fn through(graph: *Graph, node: usize, what: usize) -> usize {
+    const value = wait_reach.nodeAt(graph, node)
+    if what == JOINS { return value.*.joins }
+    if what == WAITS { return value.*.waits }
+    return value.*.locks
+}
+
+fn putName(words: *Words, graph: *Graph, node: usize) -> void {
+    const value = wait_reach.nodeAt(graph, node)
+    if value.*.name == NONE { return }
+    if value.*.literal != wait_reach.NOT_LITERAL {
+        thread_report.put(words, "the block at ")
+        thread_report.putPlace(words, graph.*.loader, value.*.name)
+        return
+    }
+    thread_report.put(words, wait_reach.nameOf(graph.*.loader, value.*.name))
+}
+
+// The functions from the one after `node` to the one that waits, or takes
+// the lock, itself: `a -> b`; nothing where that is `node`. Whether it
+// said any. (Of a long way, its two ends.)
+fn putWay(words: *Words, graph: *Graph, node: usize, what: usize) -> bool {
+    var way: [64]usize = undefined
+    var length: usize = 0
+    var edge = through(graph, node, what)
+    while edge != NONE && length < 64 {
+        const next = wait_reach.edgeAt(graph, edge).*.to
+        if wait_reach.nodeAt(graph, next).*.name != NONE {
+            way[length] = next
+            length += 1
+        }
+        edge = through(graph, next, what)
+    }
+    var at: usize = 0
+    while at < length {
+        if at > 0 { thread_report.put(words, " -> ") }
+        if length > 12 && at == 6 {
+            thread_report.put(words, "... -> ")
+            at = length - 4
+        }
+        putName(words, graph, way[at])
+        at += 1
+    }
+    return length != 0
+}
+
+// ` (through `a -> b`)`, where the way has a function between.
+fn putThrough(words: *Words, graph: *Graph, node: usize, what: usize, before: []const u8, after: []const u8) -> void {
+    if through(graph, node, what) == NONE { return }
+    thread_report.put(words, before)
+    const any = putWay(words, graph, node, what)
+    thread_report.put(words, after)
+}
+
+fn putLevel(words: *Words, level: usize) -> void {
+    if level == wait_notes.LEAF { thread_report.put(words, "LEAF") } else { thread_report.putNumber(words, level) }
+}
+
+// What the edge calls, as the subject of a sentence.
+fn putCalled(words: *Words, graph: *Graph, edge: *const wait_reach.Edge) -> void {
+    const node = wait_reach.nodeAt(graph, edge.*.to)
+    if edge.*.literal { thread_report.put(words, "this block") } else if node.*.name == NONE { thread_report.put(words, "a function called through this pointer") } else {
+        thread_report.put(words, "`")
+        thread_report.put(words, wait_reach.nameOf(graph.*.loader, node.*.name))
+        thread_report.put(words, "`")
+        const dropped = if edge.*.at == NONE { NONE } else { wait_notes.dropOf(graph.*.notes, edge.*.at) }
+        if dropped != NONE {
+            const value = wait_notes.droppedAt(graph.*.notes, dropped)
+            thread_report.put(words, " of `")
+            unsafe { thread_report.put(words, value.*.namePointer[0..value.*.nameLength]) }
+            thread_report.put(words, "`")
+        }
+    }
+}
+
+// `guard `g``, or what a guard without a name is.
+fn putGuard(words: *Words, guard: *const wait_notes.Guard, level: bool) -> void {
+    if guard.*.nameLength != 0 {
+        thread_report.put(words, "guard `")
+        unsafe { thread_report.put(words, guard.*.namePointer[0..guard.*.nameLength]) }
+        thread_report.put(words, "`")
+    } else {
+        thread_report.put(words, "a guard")
+    }
+    if !level { return }
+    thread_report.put(words, " of level ")
+    putLevel(words, guard.*.level)
+}
+
+fn help(graph: *Graph, place: usize, message: []const u8) -> void {
+    const start = place & 4294967295
+    const source = modules.moduleSource(graph.*.loader, place >> 32)
+    const said_it = diagnostic.render(diagnostic.help(diagnostic.Phase.lowering, start, start + 1, message), modules.modulePath(graph.*.loader, place >> 32), source)
+}
+
+// What the holder of a guard does at `edge` that it may not. `leaf`: the
+// function that runs the block at `edge` under a leaf, where no guard is
+// its reason (NONE: `guard` is). How many errors.
+fn underGuard(graph: *Graph, edge: *const wait_reach.Edge, guard: *const wait_notes.Guard, leaf: usize) -> usize {
+    var place = wait_reach.placeOf(graph, edge)
+    if place == NONE { place = guard.*.source }
+    if place == NONE || isSaid(place) { return 0 }
+    const why = wait_reach.breaks(graph, guard.*.level, edge)
+    var words: Words = undefined
+    words.length = 0
+    if why == wait_reach.CALLS {
+        thread_report.put(&words, "block `")
+        if edge.*.passed != NONE {
+            const passed = wait_notes.passedAt(graph.*.notes, edge.*.passed)
+            unsafe { thread_report.put(&words, passed.*.namePointer[0..passed.*.nameLength]) }
+            thread_report.put(&words, "` is handed on")
+        } else {
+            thread_report.put(&words, calledBlock(graph, edge))
+            thread_report.put(&words, "` is called")
+        }
+    } else if why == wait_reach.WAITS {
+        const joins = wait_reach.nodeAt(graph, edge.*.to).*.ways & wait_reach.JOIN != 0
+        putCalled(&words, graph, edge)
+        thread_report.put(&words, if joins { " waits for tasks (join" } else { " waits for another thread (sibling" })
+        putThrough(&words, graph, edge.*.to, if joins { JOINS } else { WAITS }, ", through `", "`")
+        thread_report.put(&words, ")")
+    } else {
+        thread_report.put(&words, "locking level ")
+        putLevel(&words, wait_reach.nodeAt(graph, edge.*.to).*.level)
+    }
+    if leaf != NONE {
+        thread_report.put(&words, " in `")
+        thread_report.put(&words, wait_reach.nameOf(graph.*.loader, wait_reach.nodeAt(graph, leaf).*.name))
+        thread_report.put(&words, "`, which runs its block as the holder of a LEAF lock")
+    } else {
+        thread_report.put(&words, " while ")
+        putGuard(&words, guard, why == wait_reach.ORDER)
+        thread_report.put(&words, " is live")
+    }
+    if why == wait_reach.ORDER { putThrough(&words, graph, edge.*.to, LOCKS, " (through `", "`)") }
+    thread_report.sayAt(if why == wait_reach.ORDER { diagnostic.Code.lock_order } else { diagnostic.Code.blocking_under_guard }, place, &words, graph.*.loader)
+    if why == wait_reach.ORDER {
+        help(graph, place, "a thread takes its locks in rising levels, LEAF last: take the lower one first, let the guard go before, or give this lock a higher level")
+    } else if why == wait_reach.CALLS {
+        help(graph, place, "what the block waits for is not known here: call it before the lock is taken or after the guard is gone (`g.deinit()`), or take the lock in the block")
+    } else {
+        help(graph, place, "let the guard go before the wait (`g.deinit()`, or a block of its own around the guard), with what the wait needs taken out first")
+    }
+    return 1
+}
+
+// The name of the block that is called at `edge`, or by the literal there.
+fn calledBlock(graph: *Graph, edge: *const wait_reach.Edge) -> []const u8 {
+    var at = edge
+    var steps: usize = 0
+    while at.*.to != NONE && at.*.passed == NONE && steps < 64 {
+        const next = wait_reach.nodeAt(graph, at.*.to).*.calls
+        if next == NONE { return "" }
+        at = wait_reach.edgeAt(graph, next)
+        steps += 1
+    }
+    if at.*.passed != NONE {
+        const passed = wait_notes.passedAt(graph.*.notes, at.*.passed)
+        unsafe { return passed.*.namePointer[0..passed.*.nameLength] }
+    }
+    const place = wait_reach.placeOf(graph, at)
+    if place == NONE { return "" }
+    // (A call stands where its parenthesis does.)
+    const source = modules.moduleSource(graph.*.loader, place >> 32)
+    var start = place & 4294967295
+    while start > 0 && start <= source.length && diagnostic.nameAt(source, start - 1).length != 0 { start -= 1 }
+    return diagnostic.nameAt(source, start)
+}
+
+fn guards(graph: *Graph, allocator: allocator_module.Allocator) -> usize {
+    var errors: usize = 0
+    var found = vector.Vector.init(allocator, @sizeOf(usize), @alignOf(usize), 16)
+    var guard: usize = 0
+    while guard < graph.*.notes.*.guards.length {
+        found.length = 0
+        wait_reach.walk(graph, guard, &found)
+        var at: usize = 0
+        while at < found.length {
+            unsafe { errors += underGuard(graph, wait_reach.edgeAt(graph, @ptrCast(*usize, vector.Vector.at(found, at)).*), wait_notes.guardAt(graph.*.notes, guard), NONE) }
+            at += 1
+        }
+        guard += 1
+    }
+    return errors
+}
+
+// The blocks given to what runs them under a leaf (Once.call, Lazy.get).
+fn leaves(graph: *Graph) -> usize {
+    var leaf: wait_notes.Guard = undefined
+    leaf.level = wait_notes.LEAF
+    leaf.nameLength = 0
+    leaf.source = NONE
+    var errors: usize = 0
+    var at: usize = 0
+    while at < graph.*.ordered {
+        const call = wait_reach.edgeAt(graph, at)
+        if call.*.to != NONE && !call.*.literal && wait_reach.runsUnderLeaf(graph.*.loader, wait_reach.nodeAt(graph, call.*.to).*.name) {
+            const inst = lir.getInst(graph.*.ir, call.*.at)
+            var argument: usize = 0
+            while inst.opcode == lir.Opcode.direct_call && argument < inst.arg2 {
+                const made = wait_reach.literalEdge(graph, lir.getExtra(graph.*.ir, inst.arg1 + argument))
+                if made != NONE && wait_reach.breaks(graph, wait_notes.LEAF, wait_reach.edgeAt(graph, made)) != wait_reach.BREAKS_NOTHING { errors += underGuard(graph, wait_reach.edgeAt(graph, made), &leaf, call.*.to) }
+                argument += 1
+            }
+            if at + 1 < graph.*.ordered && wait_reach.edgeAt(graph, at + 1).*.at == call.*.at && wait_reach.edgeAt(graph, at + 1).*.to == NONE { errors += underGuard(graph, wait_reach.edgeAt(graph, at + 1), &leaf, call.*.to) }
+        }
+        at += 1
+    }
+    return errors
+}
+
+fn kindName(kind: usize) -> []const u8 {
+    if kind == ast.BLOCKING_JOIN { return "join" }
+    if kind == ast.BLOCKING_BOUNDED { return "bounded" }
+    if kind == ast.BLOCKING_KERNEL { return "kernel" }
+    if kind == ast.BLOCKING_SIBLING { return "sibling" }
+    return "raw"
+}
+
+// The functions that say less than they do.
+fn declarations(graph: *Graph) -> usize {
+    var errors: usize = 0
+    var at: usize = 0
+    while at < graph.*.ordered {
+        const edge = wait_reach.edgeAt(graph, at)
+        at += 1
+        const hidden = wait_reach.hides(graph, edge)
+        if hidden.0 == wait_reach.HIDES_NOTHING { continue }
+        const place = wait_reach.placeOf(graph, edge)
+        if place == NONE || isSaid(place) { continue }
+        const function = wait_reach.nodeAt(graph, hidden.1)
+        var words: Words = undefined
+        words.length = 0
+        if function.*.literal == wait_reach.NOT_LITERAL { thread_report.put(&words, "`") }
+        putName(&words, graph, hidden.1)
+        if function.*.literal == wait_reach.NOT_LITERAL { thread_report.put(&words, "`") }
+        if hidden.0 == wait_reach.HIDES_RAW {
+            thread_report.put(&words, " calls a raw wait and declares no blocking kind")
+        } else {
+            thread_report.put(&words, " is declared `blocking(")
+            thread_report.put(&words, kindName(function.*.declared))
+            const joins = hidden.0 == wait_reach.HIDES_JOIN
+            thread_report.put(&words, if joins { ")` and reaches a join" } else { ")` and reaches a sibling wait" })
+            thread_report.put(&words, " (through `")
+            if !edge.*.literal && wait_reach.nodeAt(graph, edge.*.to).*.name != NONE {
+                putName(&words, graph, edge.*.to)
+                if through(graph, edge.*.to, if joins { JOINS } else { WAITS }) != NONE { thread_report.put(&words, " -> ") }
+            }
+            const any = putWay(&words, graph, edge.*.to, if joins { JOINS } else { WAITS })
+            thread_report.put(&words, "`)")
+        }
+        thread_report.sayAt(diagnostic.Code.sibling_wait_in_task, place, &words, graph.*.loader)
+        help(graph, place, if hidden.0 == wait_reach.HIDES_RAW { "say who ends the wait: `blocking(sibling) fn` where another thread or task does, `bounded` where the holder of a lock does" } else { "declare the kind it reaches; `unsafe` around the call says that this wait ends as the declared kind's do" })
+        errors += 1
+    }
+    return errors
+}
+
+// A task that reaches a wait for another task or thread.
+fn tasks(graph: *Graph) -> usize {
+    const ir = graph.*.ir
+    var errors: usize = 0
+    var thread = false
+    var at: usize = 0
+    while at < lir.threadEntryCount(ir) {
+        const entry = lir.threadEntryAt(ir, at)
+        at += 1
+        if entry.*.kind == lir.ENTRY_SCOPE { continue }
+        // (What drops the captures and the result of a literal follows it.)
+        if entry.*.kind <= lir.ENTRY_THREAD { thread = entry.*.kind == lir.ENTRY_THREAD } else if entry.*.kind == lir.ENTRY_COMBINE { thread = false }
+        if thread { continue }
+        const node = if entry.*.symbol != NONE { entry.*.symbol } else { wait_reach.typeNode(graph, entry.*.typeId) }
+        const value = wait_reach.nodeAt(graph, node)
+        if !value.*.counts || value.*.ways & wait_reach.SIBLING == 0 { continue }
+        // The last call on the way that the program itself writes.
+        var place = NONE
+        var last = node
+        var edge = value.*.waits
+        while edge != NONE {
+            const found = wait_reach.placeOf(graph, wait_reach.edgeAt(graph, edge))
+            if found != NONE && (place == NONE || !thread_table.isStd(modules.modulePath(graph.*.loader, found >> 32))) { place = found }
+            last = wait_reach.edgeAt(graph, edge).*.to
+            edge = wait_reach.nodeAt(graph, last).*.waits
+        }
+        if place == NONE { place = entry.*.source }
+        // (Each task is told of, two that come to one place too.)
+        if isSaid(entry.*.source) { continue }
+        var words: Words = undefined
+        words.length = 0
+        thread_report.putEntry(&words, graph.*.loader, entry)
+        thread_report.put(&words, " reaches `")
+        putOwned(&words, graph, last)
+        thread_report.put(&words, "`, a wait for another task or thread")
+        // (Not where the task itself makes that call.)
+        if last != node && wait_reach.edgeAt(graph, value.*.waits).*.to != last { putThrough(&words, graph, node, WAITS, ", along `", "`") }
+        thread_report.sayAt(diagnostic.Code.sibling_wait_in_task, place, &words, graph.*.loader)
+        help(graph, place, "a task that waits may keep the thread that would end its wait: pass the value through a result, or let a thread do the waiting (std.thread)")
+        errors += 1
+    }
+    return errors
+}
+
+// `Channel.receive`: the function's name, after its type's.
+fn putOwned(words: *Words, graph: *Graph, node: usize) -> void {
+    const value = wait_reach.nodeAt(graph, node)
+    if value.*.symbol != NONE && value.*.literal == wait_reach.NOT_LITERAL {
+        const symbol = lir.getSymbol(graph.*.ir, value.*.symbol)
+        if symbol.ownerLength != 0 {
+            unsafe { thread_report.put(words, symbol.ownerPointer[0..symbol.ownerLength]) }
+            thread_report.put(words, ".")
+        }
+    }
+    putName(words, graph, node)
+}
+
+// Checks the program, whose unreachable functions are gone: how many
+// errors it has.
+pub fn check(ir: *lir.Lir, types: *types_module.Store, symbols: *symbols_module.Store, loader: *Loader, allocator: allocator_module.Allocator) -> usize {
+    said = vector.Vector.init(allocator, @sizeOf(usize), @alignOf(usize), 16)
+    var program = thread_reach.read(ir, types, symbols, loader, allocator)
+    var graph = wait_reach.read(&program, allocator)
+    return guards(&graph, allocator) + leaves(&graph) + declarations(&graph) + tasks(&graph)
+}

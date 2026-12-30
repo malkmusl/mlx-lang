@@ -69,9 +69,8 @@
 #     a function, a sealed type, however deep in it; what is not
 #     copyable), each with the words that say why.
 #
-# What of the step has no test here yet is said at the end of every run,
-# one WAITING line each with what it waits for (a step that is not
-# merged, or a part that is not built): nothing is skipped in silence.
+# The compile-time forms of the two traps (MLX-E7016, MLX-E7017) and the
+# rule on tasks (MLX-E7018) are tests/run_tasks.sh's.
 #
 #   tools/check_std_sync.sh [--runs N] [compiler]
 set -euo pipefail
@@ -205,4 +204,3 @@ echo "ok   the lock-order trap and the wait-under-a-lock trap: 7 mistakes, each 
 echo "ok   PiMutex and PiCondition: 160,000 additions, 1,000 hand-overs, 20,000 numbers under two conditions; sleepers moved from word to word; 4 mistakes, each one report and status 1 ($runs runs)"
 echo "ok   std.unicode's collation tables on first use by 8 threads: every primary right ($((runs * 20)) runs)"
 echo "ok   what does not compile: 12 programs, a Channel, a freezeCopy or a Ref of what they do not take"
-echo "WAITING the compile-time forms of the two traps (MLX-E7016, MLX-E7017): the deadlock rules (step 25, L8), not this step's"
