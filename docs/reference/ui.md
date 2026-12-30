@@ -394,6 +394,15 @@ the ownership rules in every function that touches it.
 folder of 40,000 files: pasted twice at once, cancelled, cut and pasted,
 and closed during the copy.
 
+The dock (`projects/desktop/dock/jobs.mlx`) hands what is dropped on a
+pinned folder, on its stack or on the trash, and Empty Trash, to the same
+requests: a drop returns at once, the folder or the trash carries a bar
+under its icon while its request runs (filled as far as the dropped
+paths are done), its menu has Cancel then, and the dock's lines about a
+drop ("orbit: moved to the trash", "orbit: dropped into ...") are
+written when the request has ended. A panel attends works with
+`panel.watchWork`, as std.ui's host does for a window.
+
 ## Tests
 
 `tests/284_ui_widgets_runtime.mlx` drives the widgets on a CPU canvas as
