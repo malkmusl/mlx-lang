@@ -47,6 +47,14 @@
 #     after the check follows its branch (block_order.mlx); not a block
 #     that returns, nor one that is the last already
 #     (MLX_CC_COLD_LAST=0 turns it off);
+#   - tests/savepoints.c: with MLX_CC_SAVE_POINTS=1 a function saves its
+#     callee-saved registers where its blocks first use them
+#     (save_points.mlx), so the short way
+#     out of `cached` neither saves nor restores, each register by
+#     itself (a parameter's on entry, the long way's where it starts); on
+#     entry when the long way joins the short one again (with
+#     MLX_CC_SAVE_POINTS=1; without, always on entry); no caller's
+#     register comes back changed;
 #   - separate compilation: every program again from objects (-c, one
 #     per .c file; the second file through an archive mlx-ar made, found
 #     by -L and -l) linked by mlx-cc, printing the same on mlxlibc (the
@@ -179,6 +187,33 @@ MLX_CC_COLD_LAST=0 MLX_CC_LIR_TRACE=1 "$cc" -c -o "$work/coldlast.o" "$tests/col
 "$cc" -o "$work/coldlast.on" "$tests/coldlast.c" 2> /dev/null && MLX_CC_COLD_LAST=0 "$cc" -o "$work/coldlast.off" "$tests/coldlast.c" 2> /dev/null || fail "coldlast.c does not build"
 [[ $("$work/coldlast.on") == $("$work/coldlast.off") && $("$work/coldlast.on") == $(head -1 "$tests/coldlast.expected") ]] || fail "coldlast: the program prints $("$work/coldlast.on") with the blocks moved, $("$work/coldlast.off") without, expected $(head -1 "$tests/coldlast.expected")"
 echo "ok   coldlast: 9 blocks that end in a crash are behind their functions' code, none in 3 functions without one, none with MLX_CC_COLD_LAST=0; the program prints the same"
+
+# The callee-saved registers saved where the blocks first use them: the
+# way out of `cached` before its first return holds no callee-saved
+# register, the way after it saves and restores them.
+MLX_CC_SAVE_POINTS=1 MLX_CC_LIR_TRACE=1 "$cc" -c -o "$work/savepoints.o" "$tests/savepoints.c" 2> "$work/savepoints.trace" || fail "savepoints.c does not compile with MLX_CC_SAVE_POINTS=1 and the LIR trace"
+saving() { sed -n "s/^lir: save points \([0-9]*\) of $1\$/\1/p" "$work/savepoints.trace"; }
+for name in cached param looped ends; do
+    [[ $(saving $name) == 1 ]] || fail "savepoints: $name saves at $(saving $name) labels, not at its one"
+done
+[[ $(saving two) == 2 ]] || fail "savepoints: two saves at $(saving two) labels, not at its two"
+for name in joins turns slow other; do
+    [[ $(saving $name) == 0 ]] || fail "savepoints: $name saves at $(saving $name) labels (a long way that joins the short one, a loop around both, no short way: on entry)"
+done
+# (`param` keeps its parameter in a callee-saved register: that one is
+# saved on entry, the long way's two where it starts.)
+objdump -d --no-show-raw-insn "$work/savepoints.o" | awk '/^[0-9a-f]+ <param>:/ { on = 1; next } /^[0-9a-f]+ <.*>:/ { on = 0 } on && NF > 1' > "$work/savepoints.param"
+[[ $(awk '{ print } $2 ~ /^ret/ { exit }' "$work/savepoints.param" | grep -cE '%(rbx|r1[2-5]),-?0x[0-9a-f]+\(%rbp\)') == 1 ]] || fail "savepoints: param does not save its one register on the short way: $(head -12 "$work/savepoints.param")"
+
+objdump -d --no-show-raw-insn "$work/savepoints.o" | awk '/^[0-9a-f]+ <cached>:/ { on = 1; next } /^[0-9a-f]+ <.*>:/ { on = 0 } on && NF > 1' > "$work/savepoints.cached"
+short=$(awk '{ print } $2 ~ /^ret/ { exit }' "$work/savepoints.cached")
+[[ -n "$short" && -z $(grep -E '%rbx|%r1[2-5]' <<< "$short") ]] || fail "savepoints: the short way out of cached touches a callee-saved register: $short"
+[[ $(grep -cE '%(rbx|r1[2-5]),-?0x[0-9a-f]+\(%rbp\)' "$work/savepoints.cached") -ge 1 ]] || fail "savepoints: cached saves no callee-saved register on its long way"
+MLX_CC_LIR_TRACE=1 "$cc" -c -o "$work/savepoints.o" "$tests/savepoints.c" 2> "$work/savepoints.trace" || fail "savepoints.c does not compile with the LIR trace"
+[[ -z $(grep '^lir: save points [1-9]' "$work/savepoints.trace") ]] || fail "savepoints: a label saves without MLX_CC_SAVE_POINTS=1"
+MLX_CC_SAVE_POINTS=1 "$cc" -o "$work/savepoints.on" "$tests/savepoints.c" 2> /dev/null && "$cc" -o "$work/savepoints.off" "$tests/savepoints.c" 2> /dev/null && MLX_CC_SAVE_POINTS=1 "$cc" -O2 -o "$work/savepoints.on2" "$tests/savepoints.c" 2> /dev/null || fail "savepoints.c does not build"
+[[ $("$work/savepoints.on") == $("$work/savepoints.off") && $("$work/savepoints.on2") == $("$work/savepoints.off") && $("$work/savepoints.on") == $(head -1 "$tests/savepoints.expected") ]] || fail "savepoints: the program prints $("$work/savepoints.on") with MLX_CC_SAVE_POINTS=1 ($("$work/savepoints.on2") at -O2), $("$work/savepoints.off") without, expected $(head -1 "$tests/savepoints.expected")"
+echo "ok   savepoints: 6 labels of 5 functions save callee-saved registers, 4 functions save on entry, cached's short way touches none and param's one, none without MLX_CC_SAVE_POINTS=1; no caller's register changes"
 
 # The variants: what each predefines, as gcc does.
 variants=0
@@ -338,7 +373,7 @@ for name in "${programs[@]}"; do
     one=$("$work/parts_check" "$work/sep/$name.o") || fail "$name.o: $one"
     [[ $one == "1 divided, 0 whole" ]] || whole+=("$name")
 done
-[[ "${whole[*]}" == "bootasm fileasm" ]] || fail "the objects not divided are those of ${whole[*]}, not bootasm's and fileasm's (their asm stands outside functions)"
+[[ "${whole[*]}" == "bootasm fileasm savepoints" ]] || fail "the objects not divided are those of ${whole[*]}, not bootasm's, fileasm's and savepoints' (their asm stands outside functions)"
 nm "$work/sep/objectparts.o" > "$work/objectparts.nm"
 for wanted in 't keptFunction' 'd keptVariable' 'r keptText' 'r texts' 'r handlers' 'R limits' 'W unreferenced'; do
     grep -q " $wanted\$" "$work/objectparts.nm" || fail "objectparts.o lacks '$wanted': $(cat "$work/objectparts.nm")"

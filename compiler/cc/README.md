@@ -374,7 +374,13 @@ compared in memory (`cmp BYTE PTR [rdi+5], 0x21`: the back end's
 that does not return (an assertion's crash) goes behind its function's
 other code, so the code after the check follows its branch
 (`compiler/selfhost/ir/block_order.mlx`, `MLX_CC_COLD_LAST=0`: not;
-`tests/coldlast.c`); the LIR trace counts both per function. An inline function of a header (a weak
+`tests/coldlast.c`). A function saves the callee-saved registers it
+keeps values in where its blocks first use them, and restores them only
+at the returns behind that, so a short way out (a cache's hit) pays for
+neither, with `MLX_CC_SAVE_POINTS=1` (`compiler/selfhost/ir/save_points.mlx`,
+`tests/savepoints.c`; not by default: JavaScriptCore's hot functions
+gain 0.07 % by it, they lack registers, not ways out). The LIR trace counts all three per
+function. An inline function of a header (a weak
 symbol) is still made in a unit that inlines every call of it, as a
 call would have it: another unit may call it with only its declaration
 in sight (WebCore's `*Inlines.h`). `MLX_CC_STATS` counts the calls

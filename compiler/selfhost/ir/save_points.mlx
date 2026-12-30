@@ -1,0 +1,358 @@
+// Where a function saves the callee-saved registers it keeps values in
+// (mark): not at its entry when the way through it that most calls take
+// never touches them.
+//
+// A function with a short way out and a long one (a cache's hit and its
+// miss, a check and the slow path behind it) keeps the long way's values
+// in callee-saved registers, and saved them all on entry and restored
+// them at every return, the short way's too. Here the blocks are told
+// apart, for each register by itself: the blocks S in which it holds the
+// function's values, and the others. A block is in S when it lies between the instruction
+// that makes a value with such a home (registers.mlx: a local's, a
+// parameter's, a value's) and the last that reads it, and when a block of
+// S goes on to it (once in S, the way never leaves it: every return there
+// restores, no return outside does). A block of S entered from outside S
+// saves the registers at its label; a block of S entered both from S and
+// from outside would save what is already the function's, so the blocks
+// outside that enter it are taken into S too, until none is left. A
+// register whose S holds the function's first block is saved on entry, as
+// it was (a parameter's home is: it is put there on entry).
+//
+// The edges are the branches' and the falling into the next block, and
+// more: what the backend may make of a jump (past blocks of nothing but
+// a branch on, State.jumpTarget; into the next block when that only
+// jumps on, nextBlockIs) is an edge here as well. An edge too many only
+// makes S larger.
+const allocator_module = @import("../../../std/bootstrap/allocator.mlx")
+const lir = @import("./lir.mlx")
+const operands = @import("./operands.mlx")
+const registers = @import("./registers.mlx")
+const control_flow_dce = @import("./control_flow_dce.mlx")
+
+// Each callee-saved register has its own S. A block label's mark: bit
+// h - 1 for the register of home h when the block is in its S, bit
+// SAVES + h - 1 when the block saves it at its label. The function
+// label's mark: the registers saved on entry.
+pub const SAVES: usize = 8
+
+// The callee-saved homes (registers.mlx: 1 to 5; the scratch homes and
+// the float homes above them are the caller's).
+const CALLEE_HOMES: usize = 5
+const ALL: usize = 31
+// The edges kept per block: two targets, each followed through at most
+// THREAD blocks that only jump on, and the next block twice.
+const THREAD: usize = 8
+const EDGES: usize = 2 * (THREAD + 1) + 2
+
+// The callee-saved registers the value of `index` is kept in: a bit each.
+fn calleeHome(ir: *lir.Lir, index: usize) -> usize {
+    var bits: usize = 0
+    var home = lir.registerHome(ir, index)
+    if home >= 1 && home <= CALLEE_HOMES { bits = bits | (@intCast(usize, 1) << @intCast(u6, home - 1)) }
+    home = lir.parameterHome(ir, index)
+    if home >= 1 && home <= CALLEE_HOMES { bits = bits | (@intCast(usize, 1) << @intCast(u6, home - 1)) }
+    home = registers.valueHome(ir, index)
+    if home >= 1 && home <= CALLEE_HOMES { bits = bits | (@intCast(usize, 1) << @intCast(u6, home - 1)) }
+    return bits
+}
+
+// (What may make no code: the backend's makesNoCode takes fewer.)
+fn quiet(opcode: lir.Opcode) -> bool {
+    return opcode == lir.Opcode.dead || opcode == lir.Opcode.alloca || opcode == lir.Opcode.const_i || opcode == lir.Opcode.const_f
+}
+
+const Work = struct {
+    ir: *lir.Lir
+    count: usize
+    blocks: usize
+    labels: usize
+    // Per instruction: its block; the last instruction reading it.
+    blockOf: [*]usize
+    last: [*]usize
+    // Per block: its label's instruction, the registers whose S it is
+    // in, its edges (EDGES each, NONE for none), the registers for which
+    // an edge from their S, and one from outside it, comes to it.
+    first: [*]usize
+    inside: [*]usize
+    edges: [*]usize
+    fromInside: [*]usize
+    fromOutside: [*]usize
+    // Per label number: its block.
+    blockAt: [*]usize
+}
+
+fn addEdge(w: *Work, block: usize, to: usize) -> void {
+    if to == lir.NONE || to >= w.*.blocks { return }
+    var at: usize = 0
+    while at < EDGES {
+        const have = w.*.edges[block * EDGES + at]
+        if have == to { return }
+        if have == lir.NONE {
+            w.*.edges[block * EDGES + at] = to
+            return
+        }
+        at += 1
+    }
+}
+
+// The first instruction of block `block` that may make code, NONE at its
+// end.
+fn firstCode(w: *Work, block: usize) -> usize {
+    var at = w.*.first[block] + 1
+    while at < w.*.count && w.*.blockOf[at] == block {
+        if !quiet(lir.getInst(w.*.ir, at).opcode) { return at }
+        at += 1
+    }
+    return lir.NONE
+}
+
+// A branch of `block` to the label `label`: the edge, and those to the
+// blocks a jump there may be sent on to. False: a label without a block.
+fn addTarget(w: *Work, block: usize, label: usize) -> bool {
+    if label >= w.*.labels || w.*.blockAt[label] == lir.NONE { return false }
+    var to = w.*.blockAt[label]
+    addEdge(w, block, to)
+    var steps: usize = 0
+    while steps < THREAD {
+        const at = firstCode(w, to)
+        if at == lir.NONE { break }
+        const next = lir.getInst(w.*.ir, at)
+        if next.opcode != lir.Opcode.br || next.arg0 >= w.*.labels || w.*.blockAt[next.arg0] == lir.NONE { break }
+        to = w.*.blockAt[next.arg0]
+        addEdge(w, block, to)
+        steps += 1
+    }
+    return true
+}
+
+fn link(w: *Work) -> bool {
+    var block: usize = 0
+    while block < w.*.blocks {
+        var at = w.*.first[block] + 1
+        var open = true
+        while at < w.*.count && w.*.blockOf[at] == block {
+            const inst = lir.getInst(w.*.ir, at)
+            if inst.opcode == lir.Opcode.br {
+                if !addTarget(w, block, inst.arg0) { return false }
+            } else if inst.opcode == lir.Opcode.condbr || inst.opcode == lir.Opcode.icmp_br {
+                if !addTarget(w, block, inst.arg1) || !addTarget(w, block, inst.arg2) { return false }
+            }
+            if inst.opcode != lir.Opcode.dead { open = !control_flow_dce.isTerminator(inst.opcode) }
+            at += 1
+        }
+        if block + 1 < w.*.blocks {
+            // Falling into the next block: at the block's open end, and
+            // when the next block's code begins with a jump on or it has
+            // none (the backend leaves the jump there out).
+            var falls = open
+            if !falls {
+                const next = firstCode(w, block + 1)
+                falls = next == lir.NONE || lir.getInst(w.*.ir, next).opcode == lir.Opcode.br
+            }
+            if falls { addEdge(w, block, block + 1) }
+        }
+        block += 1
+    }
+    return true
+}
+
+fn settle(w: *Work) -> void {
+    var changed = true
+    while changed {
+        changed = false
+        var block: usize = 0
+        while block < w.*.blocks {
+            w.*.fromInside[block] = 0
+            w.*.fromOutside[block] = 0
+            block += 1
+        }
+        block = 0
+        while block < w.*.blocks {
+            var at: usize = 0
+            while at < EDGES {
+                const to = w.*.edges[block * EDGES + at]
+                if to != lir.NONE {
+                    const here = w.*.inside[block]
+                    if w.*.inside[to] & here != here {
+                        w.*.inside[to] = w.*.inside[to] | here
+                        changed = true
+                    }
+                    w.*.fromInside[to] = w.*.fromInside[to] | here
+                    w.*.fromOutside[to] = w.*.fromOutside[to] | (ALL - here)
+                }
+                at += 1
+            }
+            block += 1
+        }
+        if changed { continue }
+        block = 0
+        while block < w.*.blocks {
+            var at: usize = 0
+            while at < EDGES {
+                const to = w.*.edges[block * EDGES + at]
+                if to != lir.NONE {
+                    // (The registers this block is outside the S of, and
+                    // `to` is entered from inside it as well.)
+                    const pulled = w.*.inside[to] & w.*.fromInside[to] & (ALL - w.*.inside[block])
+                    if pulled != 0 {
+                        w.*.inside[block] = w.*.inside[block] | pulled
+                        changed = true
+                    }
+                }
+                at += 1
+            }
+            block += 1
+        }
+    }
+}
+
+// Marks the labels of the LIR's one function in `marks` (an entry per
+// instruction). Returns how many saves were put at block labels; 0 when
+// the function saves all on entry as before (`marks` is then not to be
+// used): it keeps nothing in a callee-saved register, its first block
+// uses every one it keeps, or its shape is not known for sure.
+pub fn mark(ir: *lir.Lir, allocator: allocator_module.Allocator, marks: [*]usize) -> usize {
+    const count = lir.instCount(ir)
+    if count == 0 { return 0 }
+    // The blocks, and that there is one function.
+    var blocks: usize = 0
+    var functions: usize = 0
+    var labels: usize = 0
+    var homes = false
+    var index: usize = 0
+    while index < count {
+        const inst = lir.getInst(ir, index)
+        if inst.opcode == lir.Opcode.label {
+            blocks += 1
+            if inst.arg0 != lir.NONE {
+                functions += 1
+                if index != 0 { return 0 }
+            } else if inst.arg1 != lir.NONE && inst.arg1 + 1 > labels {
+                labels = inst.arg1 + 1
+            }
+        }
+        if calleeHome(ir, index) != 0 { homes = true }
+        index += 1
+    }
+    if functions != 1 || !homes || blocks < 2 || labels > 4 * count + 64 { return 0 }
+    const words = 2 * count + blocks * (4 + EDGES) + labels
+    const memory = allocator.alloc(words * @sizeOf(usize), @alignOf(usize)).?
+    var saving: usize = 0
+    unsafe {
+        const table = @ptrCast([*]usize, memory)
+        var w = Work.{ .ir = ir, .count = count, .blocks = blocks, .labels = labels, .blockOf = table, .last = table + count, .first = table + 2 * count, .inside = table + 2 * count + blocks, .fromInside = table + 2 * count + 2 * blocks, .fromOutside = table + 2 * count + 3 * blocks, .edges = table + 2 * count + 4 * blocks, .blockAt = table + 2 * count + (4 + EDGES) * blocks }
+        index = 0
+        while index < labels {
+            w.blockAt[index] = lir.NONE
+            index += 1
+        }
+        index = 0
+        while index < blocks * EDGES {
+            w.edges[index] = lir.NONE
+            index += 1
+        }
+        var block: usize = 0
+        var known = true
+        index = 0
+        while index < count {
+            const inst = lir.getInst(ir, index)
+            if inst.opcode == lir.Opcode.label {
+                if index != 0 { block += 1 }
+                w.first[block] = index
+                w.inside[block] = 0
+                if inst.arg0 == lir.NONE && inst.arg1 != lir.NONE {
+                    // (A label number twice: not a shape to rely on.)
+                    if w.blockAt[inst.arg1] != lir.NONE { known = false }
+                    w.blockAt[inst.arg1] = block
+                }
+            }
+            w.blockOf[index] = block
+            w.last[index] = index
+            index += 1
+        }
+        index = 0
+        while index < count {
+            operands.visit(ir, index, lir.getInst(ir, index), w.last, count, operands.LAST)
+            index += 1
+        }
+        // The first instruction reading each value (the last one seen
+        // going backward), in `marks` for now.
+        index = count
+        while index > 0 {
+            index -= 1
+            marks[index] = lir.NONE
+        }
+        index = count
+        while index > 0 {
+            index -= 1
+            operands.visit(ir, index, lir.getInst(ir, index), marks, count, operands.LAST)
+        }
+        // The blocks between a value with such a home and its last read.
+        index = 0
+        while index < count {
+            const bits = calleeHome(ir, index)
+            if bits != 0 {
+                const made = lir.getInst(ir, index)
+                // (A parameter is put in its home on entry, wherever its
+                // instruction is.)
+                if made.opcode == lir.Opcode.param { w.inside[0] = w.inside[0] | bits }
+                var end = w.last[index]
+                if end < index || end >= count { end = index }
+                var start = index
+                // (A local kept in a register: its alloca makes no code,
+                // the register is the local's from the first instruction
+                // that names it.)
+                if made.opcode == lir.Opcode.alloca && lir.registerHome(ir, index) != 0 && marks[index] != lir.NONE && marks[index] > index && marks[index] <= end { start = marks[index] }
+                block = w.blockOf[start]
+                while block <= w.blockOf[end] {
+                    w.inside[block] = w.inside[block] | bits
+                    block += 1
+                }
+            }
+            index += 1
+        }
+        index = 0
+        while index < count {
+            marks[index] = 0
+            index += 1
+        }
+        if known && link(&w) {
+            // (A register no block was found to use is saved on entry
+            // and restored at every return, as it was.)
+            var seen: usize = 0
+            block = 0
+            while block < blocks {
+                seen = seen | w.inside[block]
+                block += 1
+            }
+            block = 0
+            while block < blocks {
+                w.inside[block] = w.inside[block] | (ALL - seen)
+                block += 1
+            }
+            settle(&w)
+            // (The function's label with nothing after it: its first
+            // block's registers are saved with the entry's.)
+            if firstCode(&w, 0) == lir.NONE && w.inside[0] != w.inside[1] {
+                w.inside[0] = w.inside[0] | w.inside[1]
+                settle(&w)
+            }
+            marks[0] = w.inside[0]
+            block = 1
+            while block < blocks {
+                // (Entered from outside its S only: it saves. One that
+                // nothing comes to is never run.)
+                const saves = w.inside[block] & w.fromOutside[block] & (ALL - w.fromInside[block])
+                marks[w.first[block]] = w.inside[block] | (saves << SAVES)
+                var bit: usize = 0
+                while bit < CALLEE_HOMES {
+                    if saves & (@intCast(usize, 1) << @intCast(u6, bit)) != 0 { saving += 1 }
+                    bit += 1
+                }
+                block += 1
+            }
+        }
+    }
+    allocator.free(memory, words * @sizeOf(usize), @alignOf(usize))
+    return saving
+}
