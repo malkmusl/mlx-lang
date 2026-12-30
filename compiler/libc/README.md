@@ -78,7 +78,15 @@ and where it goes.
   `aligned_alloc`, `malloc_usable_size` on `std.general_purpose_allocator`
   with a 16-byte header per block. `malloc_trim` gives back the slabs with
   no block out and the freed large blocks it keeps; `malloc_stats` (in
-  `stdio.mlx`) prints what the heap has and what of it is out.
+  `stdio.mlx`) prints what the heap has and what of it is out. With
+  `MLX_LEAK_CHECK` set (or watched by MLX Observatory) the blocks come
+  from std's heap instead, which std.leaks watches: each is named by the
+  functions that asked, in the program's memory file (`mlx-codemap
+  memory`). `mmap`, `munmap` and `mremap` (`unistd.mlx`) note anonymous
+  mappings there by their caller, and a program says what else it holds
+  with `mlx_memory_note(purpose, bytes, reserved, own)` and
+  `mlx_memory_change`; `mlx_memory_watched`, `mlx_memory_mark` and
+  `mlx_memory_snapshot` are the rest of it (tools/check_leaks_cpp.sh).
 - **`string.mlx`**, **`ctype.mlx`**: the `mem*`/`str*` set (`memcpy`,
   `memmove` and `memset` of 64 bytes or more as `rep movsb`/`rep stosb`,
   machine code `sys.installFastMemory` puts on a page at the start:

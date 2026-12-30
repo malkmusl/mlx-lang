@@ -1005,7 +1005,45 @@ panels of `std.ui.wayland.panel` do) for a snapshot when only the GPU's
 memory changed. `mlx-codemap memory [PROGRAM]` and Memory under Findings in MLX
 Observatory read it: what the page blocks waste by size class, the holes
 between them and how scattered they are, what the GPU holds by heap and
-size class, and the places that hold the most or grow. The report also says when the compiler's value arena
+size class, and the places that hold the most or grow.
+
+A program of several images (the program, the C library, plugins) has a
+copy of std in each: the first that starts the watch leads, the others
+send their pages to it, and there is one table and one file. A C or C++
+program on mlxlibc is watched the same way: with `MLX_LEAK_CHECK` set,
+`malloc` and `operator new` take their blocks from the watched heap, and
+`mmap` notes each anonymous mapping by the functions that asked
+(`leaks.noteMapped`, `noteUnmapped`; mapping lines). What is neither a
+block nor such a mapping says what it is itself:
+
+```mlx
+leaks.note("frames of a film", in_use, reserved, leaks.OWN)     // pages of its own
+leaks.note("live objects", in_use, capacity, leaks.INSIDE)      // a view of memory counted already
+leaks.noteChange("tiles", more, less, leaks.OWN)                // counted as it goes
+```
+
+(from C: `mlx_memory_note`, `mlx_memory_change`, `mlx_memory_watched`,
+`mlx_memory_mark`, and `mlx_memory_snapshot`, which writes the file now
+and gives its path, for a copy to compare a later moment with.) The file
+has a purpose line for each, the leak check's own tables and the heap's
+free room among them, and the resident size of each of the system's
+mappings, so that a reader adds the named parts up against what is in
+memory and says the rest as not explained. It holds 32768 places; from
+1024 on a function stands as `@ADDRESS` with one name line for each
+address, and a cut line says what found no room (places, block lines
+beyond 65536, names, mappings beyond 8192). A snapshot of a large
+program takes a while (0.4 s for a browser with a hundred thousand
+blocks): the next one comes after five times as long, between 1 and 15
+seconds, and a took line says what the one before took.
+`mlx-codemap memory PROGRAM` (or a `.memory` file) prints the account,
+the areas (the places grouped by the first function that says what the
+memory is for: an allocator's and a container's frames are passed over)
+and the largest places, C++ names as they are written; `since FILE`
+compares with a copy kept earlier, `area TEXT` shows one area's places, a
+number that many (`tools/check_leaks_cpp.sh`: a C++ program with leaks
+through malloc, new, an allocator of its own and mmap).
+
+The report also says when the compiler's value arena
 grew by more than 64 KiB since the mark: a loop whose turns do not give
 their values back (`std.turns`) grows a program as a leak would (a loop on
 `std.turns` is not said). A block a program keeps on purpose until it
