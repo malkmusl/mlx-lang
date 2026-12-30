@@ -47,7 +47,9 @@
 #     (bracketed), exchanges text with wl-copy and wl-paste (an escape in
 #     a paste goes) and types two dropped files as quoted paths; a line
 #     selected there is the primary selection (wl-paste --primary), a
-#     middle click pastes it and wl-copy --primary's;
+#     middle click pastes it and wl-copy --primary's; under a program
+#     that never stops writing (`yes`) it still takes Ctrl+C at once and
+#     its loop is never away from its events for long (MLX_LOOP_SAY);
 #   - offers xdg-output (the output's size and name), idle-inhibit and
 #     xdg-activation (tokens only for the program with the keyboard, used
 #     once) to tools/wayland-extras-test;
@@ -1132,6 +1134,56 @@ SCRIPT
     echo "ok   the terminal copies a triple-clicked line and pastes it back, bracketed"
     echo "ok   the terminal pastes from wl-copy without the escape in it, and wl-paste reads its selection"
     echo "ok   files dropped on the terminal come as quoted paths"
+}
+
+# A program that never stops writing: the terminal takes its output in
+# stretches of some milliseconds and looks at its events between them, so
+# Ctrl+C reaches `yes` at once (it used to read until the pty was empty,
+# which under `yes` is never: no frame, no key, a processor at 100 %),
+# and the loop's own count (MLX_LOOP_SAY) says how long it was away from
+# its events at most.
+terminal_flood() {
+    cat > "$work/flood-inner.sh" <<SCRIPT
+#!/bin/sh
+trap : INT
+sleep 1
+date +%s%N > "$work/flood-started"
+yes
+date +%s%N > "$work/flood-stopped"
+SCRIPT
+    chmod +x "$work/flood-inner.sh"
+    cat > "$work/flood-client.sh" <<SCRIPT
+#!/bin/sh
+MLX_LOOP_SAY=1 exec "$work/vector" "$work/flood-inner.sh" 2> "$work/flood-loop.txt"
+SCRIPT
+    cat > "$work/terminal-flood.script" <<SCRIPT
+wait 4000
+mods 4
+down 29
+down 46
+up 46
+up 29
+mods 0
+wait 4000
+close
+SCRIPT
+    rm -f "$work/flood-started" "$work/flood-stopped"
+    local before after
+    before=$(date +%s%N)
+    stack_run terminal-flood "/bin/sh $work/flood-client.sh"
+    after=$(date +%s%N)
+    local log="$work/terminal-flood.log"
+    [[ -s "$work/flood-started" ]] || fail "terminal flood: yes did not start" "$log"
+    [[ -s "$work/flood-stopped" ]] || fail "terminal flood: Ctrl+C did not reach yes while it wrote" "$log"
+    # The key goes out 4 s after the host is up, yes starts a second
+    # after the terminal: it ran 2 to 4 seconds, not until the close.
+    local ran=$(( ($(cat "$work/flood-stopped") - $(cat "$work/flood-started")) / 1000000 ))
+    [[ $ran -lt 5000 ]] || fail "terminal flood: yes ran $ran ms, until the window closed and not until Ctrl+C" "$log"
+    local away
+    away=$(sed -n 's/^loop: longest away from its events \([0-9]*\) us.*/\1/p' "$work/flood-loop.txt")
+    [[ -n "$away" ]] || fail "terminal flood: the terminal did not say its loop's longest stretch" "$work/flood-loop.txt"
+    [[ $away -lt 500000 ]] || fail "terminal flood: the loop was away from its events for $away us" "$work/flood-loop.txt"
+    echo "ok   under yes the terminal takes Ctrl+C (yes ran $ran ms) and its loop is away from its events $((away / 1000)) ms at most"
 }
 
 # The primary selection (zwp_primary_selection): a line selected in the
@@ -2239,6 +2291,7 @@ smart_dock
 dock_workspaces
 dock_hover
 terminal_clipboard
+terminal_flood
 terminal_primary
 extras
 topbar

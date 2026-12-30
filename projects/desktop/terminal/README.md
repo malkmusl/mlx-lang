@@ -31,6 +31,14 @@ tools/check_terminal.sh              # the emulation, the drawing, the pty
   pixels at a time and the new lines drawn. The compositor is told that
   rectangle and composes it, not the window (`MLX_FRAMES_SAY=1` says each
   frame on the errors).
+- A program that never stops writing (`yes`, a `cat` of a large file)
+  does not stop the window: output is taken for 8 ms at a stretch, then
+  the window looks at its keys, its pointer and its frames and comes
+  back for the rest, which waits in the pty. Ctrl+C reaches such a
+  program at once. `MLX_LOOP_SAY=1` says on the errors, when the window
+  closes, how long its loop was away from its events at most
+  (`tools/check_desktop_clients.sh` holds it under half a second with
+  `yes` running).
 - The window follows the size its compositor configures, in whole cells,
   and the shell learns each new size (`TIOCSWINSZ`, so `stty size` and
   `$COLUMNS` follow). It starts at 80x24.

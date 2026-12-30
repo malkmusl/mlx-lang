@@ -165,7 +165,12 @@ pixels for text that scrolled, and returns the rectangle
 (`tests/471_terminal_cells_runtime.mlx`). With `MLX_FRAMES_SAY=1` in the
 environment every frame is said in a line on the program's errors
 (`frame: org.mlx.terminal 652x396 drawn in 153 us, changed 16x16 at
-110,22`), and kepler says what it composed for it.
+110,22`), and kepler says what it composed for it. With
+`MLX_LOOP_SAY=1` a window says one line when its loop ends: the longest
+time the loop was away from its wait (its handlers and draws between
+two looks at the events), the sum and the number of turns (`loop:
+longest away from its events 41466 us, in all 7910649 us in 336 turns`).
+That longest time is what a window that stands still is measured by.
 `std.ui.glyphs` has the small marks widgets use (check mark, arrows,
 chevron, cross, dot, magnifier, plus). `std.ui.vector` draws shapes
 smooth (anti-aliased) into an image: paths of lines and quadratic and
