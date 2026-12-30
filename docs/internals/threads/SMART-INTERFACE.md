@@ -1013,7 +1013,9 @@ the `blocking` kinds.
 
 Names: IF 2.3. A section `.mlx_tasks` (per literal: place, kind,
 captures and their modes, result type, extent) written by the compiler
-(L9); the runtime's event object and `mlx-codemap tasks` (O1); the
+(L9; as built: docs/reference/formats.md); the runtime's shared object and
+`mlx-codemap tasks` (O1; as built: spec/04-stdlib/task.xml, Watching, and
+RT 6.4); the
 static `mlx-codemap threads PROGRAM` (L7): per thread entry, the globals
 it reaches by class, the `unsafe` blocks it reaches, **the `extern`
 functions it reaches (inside `unsafe` or not)**, the unsealed std types

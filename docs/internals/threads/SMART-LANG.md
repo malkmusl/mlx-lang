@@ -3037,7 +3037,12 @@ guard markers; kinds and levels in `thread_check`; E7016, E7017, E7018.
 **L9: Observatory.** Names in the symbol table (L6); the `.mlx_tasks`
 section; `mlx-codemap tasks PROGRAM` with the runtime's O1; `crashes`
 grouped by task. Test: `tools/check_crash_report.sh` gets a case where a
-trap inside a task names `path:line:task` and the worker.
+trap inside a task names `path:line:task` and the worker. *As built*
+(step 29, 2026-12-30): `object/task_table.mlx` writes the section after
+the line table, from the lowering's list of block literals, for x86_64
+executables; `std.taskwatch.literals` reads it. Table T1 has two rows more
+for it, std.sync's `says` and `takesLock` (`sync/watched.mlx`), which hand
+a lock's address to the watch.
 
 **L10: Nebula, the first user.**
 
