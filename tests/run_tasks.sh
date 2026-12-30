@@ -6,7 +6,7 @@
 # A fixture says itself what it expects, as those of tests/run_blocks.sh
 # do: a line of tests/threads/NAME.mlx that ends in
 #
-#     // expect MLX-E7006: words      or      // expect MLX-W7002: words
+#     // expect MLX-E7006: words      or      // expect MLX-W7001: words
 #
 # must be reported at that line, as an error or as a warning, with that
 # code and those words in its message.
@@ -29,8 +29,11 @@
 #   - reports: what std.crash says of a program that breaks in a task or a
 #     loop (tests/threads/task_reports.mlx): the line of the program the
 #     task was spawned at or the loop begun, by whatever thread it ran;
-#   - `--report=threads` lists the variables a task reaches in std's modules
-#     too, which no warning names;
+#   - in_std: refused for what a task or a Safe Thread reaches in std: the
+#     errors stand at std's places, name the entry at the fixture's line
+#     marked `// here: refused` and no other, and there is one for each
+#     place that is given here; `--report=threads` lists the same places and
+#     refuses nothing;
 #   - the tag of a union is looked at in a program that runs tasks and in
 #     no other (the trap is `ud1` with the reason 2: 0f b9 c2).
 #
@@ -46,11 +49,7 @@
 #   - thread_std_reach: compiled for both systems without a word, and
 #     `--report=threads` has no place of std's for it;
 #   - late: ended with status 70 and the report of a thread that would not
-#     stop;
-#   - in_std: refused for what a thread reaches in std: the errors stand
-#     at std's places, name the thread at the fixture's line marked
-#     `// here: refused` and no other, and there is one for each place that
-#     is given here.
+#     stop.
 #
 #   tests/run_tasks.sh [compiler]
 set -euo pipefail
@@ -342,13 +341,45 @@ refused e7013_scope_literal
 
 # ---------------------------------------------------------------------------
 # What a program that runs tasks is held to, in what it reaches.
-warned w7002_task_global
-warned w7002_reduce_combine
+# in_std NAME KIND TARGET PLACES...: tests/threads/NAME.mlx is refused for
+# TARGET, by errors MLX-E7008 at std's places alone, of the entry of its
+# marked line (KIND: task, thread) alone, among them each of PLACES ("PATH
+# VARIABLE").
+in_std() {
+    local name=$1 kind=$2 target=$3 place good=1 line others
+    shift 3
+    line=$(grep -n '// here: refused' "$t/$name.mlx" | cut -d: -f1)
+    if "$compiler" --quiet --target="$target" "$t/$name.mlx" -o "$work/refused" > "$work/said" 2>&1; then
+        fail "$name compiled; it is to be refused"
+        return
+    fi
+    for place in "$@"; do
+        if ! grep "^${place% *}:" "$work/said" | grep -F ': error: MLX-E7008: ' | to_end grep -qF -- " reaches global \`${place#* }\` "; then
+            echo "     no error at ${place% *} for \`${place#* }\`"
+            good=0
+        fi
+    done
+    others=$(grep -F ': error: ' "$work/said" | grep -vF ": error: MLX-E7008: $kind \`$t/$name.mlx:$line:$kind\` reaches global " || true)
+    if [[ -n "$others" ]]; then
+        echo "     not expected: $others"
+        good=0
+    fi
+    if [[ $good -eq 1 ]]; then pass "$name: refused at $(grep -cF ': error: ' "$work/said") place(s) of std"; else fail "$name"; fi
+}
+
+refused e7008_task_global
+refused e7008_reduce_combine
+refused e7008_address_ways
+refused e7008_shared_parts
+refused e7012_foreign_call
+in_std e7008_task_std_global task x86_64-linux "std/src/diagnostics.mlx frameCount" "std/src/diagnostics.mlx frameStarted"
+in_std e7008_task_std_global task x86_64-brixos "std/src/diagnostics.mlx frameCount" "std/src/diagnostics.mlx frameStarted"
+runs globals_never_written_runtime
+runs shared_under_lock_runtime
 warned w6002_regime_unreachable
 refused e6002_regime
 refused e7015_turns_in_task
 refused e7015_turn_in_scope
-runs task_std_global
 runs tagged_union_check_runtime
 runs tagged_union_plain
 traps tagged_union_wrong_tag_trap "a member of a tagged union was read while its tag is another member's"
@@ -371,20 +402,19 @@ for level in -O0 -O2 -O3; do
     fi
 done
 
-# What std's own code of a task touches is no warning of the program's, and
-# is in the list for who works on std, beside what the program's own does.
-report=$("$compiler" --quiet --report=threads $t/task_std_global.mlx 2> "$work/said") || report="failed: $report"
-if [[ "$report" == *"W7002 std/src/diagnostics.mlx:"*" reaches global \`frameCount\` (written at \`std/src/diagnostics.mlx:"*" places reach a variable that is written" && ! -s "$work/said" ]]; then
-    pass "--report=threads lists what std's code of a task touches"
-else
-    fail "--report=threads says: $(head -3 "$work/said") $(head -c 600 <<< "$report")"
-fi
-report=$("$compiler" --quiet --report=threads $t/w7002_task_global.mlx 2>&1) || report="failed: $report"
-if [[ "$report" == *"W7002 $t/w7002_task_global.mlx:"*" reaches global \`total\`"* && "$report" != *"warning"* ]]; then
-    pass "--report=threads lists what the program's own code of a task touches"
-else
-    fail "--report=threads says: $(head -c 600 <<< "$report")"
-fi
+# What is refused is listed for who looks for all of it, and nothing is
+# refused then.
+for name in e7008_task_std_global e7008_task_global; do
+    path=$t/$name.mlx
+    variable=total
+    if [[ $name == e7008_task_std_global ]]; then path=std/src/diagnostics.mlx variable=frameCount; fi
+    report=$("$compiler" --quiet --report=threads $t/$name.mlx 2> "$work/said") || report="failed: $report"
+    if [[ "$report" == *"E7008 $path:"*" reaches global \`$variable\` (written at \`$path:"*" places reach a variable that is written" && ! -s "$work/said" ]]; then
+        pass "--report=threads lists what $name is refused for"
+    else
+        fail "--report=threads says of $name: $(head -3 "$work/said") $(head -c 600 <<< "$report")"
+    fi
+done
 
 # ---------------------------------------------------------------------------
 # Safe Threads.
@@ -451,31 +481,6 @@ late() {
     done
 }
 
-# in_std NAME TARGET PLACES...: tests/threads/NAME.mlx is refused for
-# TARGET, by errors MLX-E7008 at std's places alone, of the thread at its
-# marked line alone, among them each of PLACES ("PATH VARIABLE").
-in_std() {
-    local name=$1 target=$2 place good=1 line others
-    shift 2
-    line=$(grep -n '// here: refused' "$t/$name.mlx" | cut -d: -f1)
-    if "$compiler" --quiet --target="$target" "$t/$name.mlx" -o "$work/refused" > "$work/said" 2>&1; then
-        fail "$name compiled; it is to be refused"
-        return
-    fi
-    for place in "$@"; do
-        if ! grep "^${place% *}:" "$work/said" | grep -F ': error: MLX-E7008: ' | to_end grep -qF -- " reaches global \`${place#* }\` "; then
-            echo "     no error at ${place% *} for \`${place#* }\`"
-            good=0
-        fi
-    done
-    others=$(grep -F ': error: ' "$work/said" | grep -vF ": error: MLX-E7008: thread \`$t/$name.mlx:$line:thread\` reaches global " || true)
-    if [[ -n "$others" ]]; then
-        echo "     not expected: $others"
-        good=0
-    fi
-    if [[ $good -eq 1 ]]; then pass "$name: refused at $(grep -cF ': error: ' "$work/said") place(s) of std"; else fail "$name"; fi
-}
-
 threads thread_two_ends_runtime
 threads thread_error_unjoined_runtime
 threads scope_body_cancelled_in_receive_runtime
@@ -513,8 +518,8 @@ refused e7008_thread_global
 refused e7008_drop_entry
 refused e7011_thread_handle
 refused e7012_thread_foreign
-in_std e7008_thread_timeline x86_64-linux "std/src/diagnostics.mlx frameCount" "std/src/diagnostics.mlx frameStarted" "std/src/diagnostics.mlx framesWritten"
-in_std e7008_thread_upcall x86_64-brixos "std/bootstrap/os/upcalls.mlx handlers" "std/bootstrap/os/upcalls.mlx handled" "std/bootstrap/os/upcalls.mlx entries" "std/bootstrap/os/upcalls.mlx owner"
+in_std e7008_thread_timeline thread x86_64-linux "std/src/diagnostics.mlx frameCount" "std/src/diagnostics.mlx frameStarted" "std/src/diagnostics.mlx framesWritten"
+in_std e7008_thread_upcall thread x86_64-brixos "std/bootstrap/os/upcalls.mlx handlers" "std/bootstrap/os/upcalls.mlx handled" "std/bootstrap/os/upcalls.mlx entries" "std/bootstrap/os/upcalls.mlx owner"
 
 # Where std has no threads a program that starts one is refused in words.
 if "$compiler" --quiet --target=aarch64-linux $t/thread_two_ends_runtime.mlx -o "$work/other" > "$work/said" 2>&1; then

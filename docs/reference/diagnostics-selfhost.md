@@ -864,7 +864,7 @@ changed through `*const`), `const_shared_local_runtime.mlx` (a local
 `undefined_plain_holder_runtime.mlx` (what may still be `undefined`), `sealed_home_runtime.mlx` (a sealed type used through its
 `pub` functions) and `shared_heap_runtime.mlx` (`std.shared.heap`).
 
-## Tasks: `MLX-E7006`, `MLX-E7015`, `MLX-W7001`, `MLX-W7002`, and the codes of blocks and owners
+## Tasks: `MLX-E7006`, `MLX-E7008`, `MLX-E7012`, `MLX-E7015`, `MLX-W7001`, and the codes of blocks and owners
 
 A task (`s.spawn(T) { ... }`, `task.parallel_for(items) |*x| { ... }`;
 `spec/00-language/threads.xml`, "Tasks", and `spec/04-stdlib/task.xml`)
@@ -943,25 +943,47 @@ capture: `` `big` (8192 bytes) is copied into the task's context ``. A
 `const` of the function around the scope is captured by reference and is
 not warned of.
 
-The next two are found in the lowered program, in everything a task's
+The next three are found in the lowered program, in everything a task's
 body can call, over any number of functions, and stand at the place that
 does it:
 
 ```text
-tests/threads/w7002_task_global.mlx:15:39: warning: MLX-W7002: task `tests/threads/w7002_task_global.mlx:29:task` reaches global `total` (written at `tests/threads/w7002_task_global.mlx:41`) along `deep`
+tests/threads/e7008_task_global.mlx:15:48: error: MLX-E7008: task `tests/threads/e7008_task_global.mlx:29:task` reaches global `total` (written at `tests/threads/e7008_task_global.mlx:44`) along `deep -> deeper`
+tests/threads/e7008_address_ways.mlx:36:35: error: MLX-E7008: task `tests/threads/e7008_address_ways.mlx:36:task` reaches global `places`, which holds the address of `listed` (its address is taken at `tests/threads/e7008_address_ways.mlx:19`)
+tests/threads/e7012_foreign_call.mlx:10:45: error: MLX-E7012: task `tests/threads/e7012_foreign_call.mlx:15:task` reaches the extern `abs` along `deep`; call it inside `unsafe`
 tests/threads/e7015_turns_in_task.mlx:13:23: error: MLX-E7015: task `tests/threads/e7015_turns_in_task.mlx:11:task` reaches `std.turns.turn`, which works on the main thread's arena; use std.thread.Turns
 tests/threads/e7015_turn_in_scope.mlx:21:19: error: MLX-E7015: `std.turns.turn` releases this thread's arena while tasks of this scope read `table` by reference
 ```
 
-`MLX-W7002`: a plain module variable that something writes, or whose
-address is taken where the compiler does not follow it, in a function that
-a task reaches. Give the task what it needs as a capture, or declare the
-variable `@shared` or `threadlocal`, or put it in a `std.sync.Mutex`. A
-variable that is only read is not warned of. std's own variables are not
-warned of either while they are being moved to those forms;
-`mlx4 --report=threads FILE` lists them with the program's, one line a
-place (`W7002 PATH:LINE:COLUMN task ... reaches global ...`), and says how
-many there are.
+`MLX-E7008` (`ThreadReachesUnsynchronizedGlobal`): a plain module variable
+that something writes, or whose address is taken where the compiler does
+not follow it, in a function that a task reaches. The task runs beside
+whatever else the program does, so it is a race. What to write instead:
+
+- a number or a small struct the task only needs to know: a capture;
+- a counter, a flag, a lock word: `@shared(T)`, used through the atomics;
+- a table made at its first use: a `std.sync.Lazy(T)` in a `const` or a
+  `var`, asked with `lazy.get { return make() }`;
+- a table that grows: a `std.sync.Mutex(T, level)`, or `@shared(T)` under
+  a lock of your own, in `unsafe` where it is held;
+- a buffer for one computation: a local, or `threadlocal`.
+
+A variable that is only read is not said, whether it is declared `const`
+or `var`. An `unsafe` around the use does not help: it is the variable
+that says who may touch it. An error in a file of std means that the
+function of std named last in the way is the main thread's alone; the
+task's line is in the message, and the call belongs on the main thread.
+Within std's own modules that the compiler is built with
+(`codemap.layers`), which cannot say `@shared`, an `unsafe { }` around the
+use is the word for it, with a comment that says what keeps the variable
+for one thread at a time. `mlx4 --report=threads FILE` lists all of them,
+one line a place (`E7008 PATH:LINE:COLUMN task ... reaches global ...`),
+says how many there are and refuses nothing.
+
+`MLX-E7012` (`ForeignCallInThread`): a foreign function called outside
+`unsafe`, over any number of functions. The compiler does not see what C
+keeps in its own variables; an `unsafe` around the call says that the
+function may run on any thread.
 
 `MLX-E7015`: `std.turns`, or `std.thread`'s `Turns` in the body of a scope
 whose tasks read the arena. A task gets its arena put back by std.task and
@@ -998,8 +1020,8 @@ tests/threads/e7006_thread_handle.mlx:10:78: error: MLX-E7006: `one` holds a LOC
 A lock, a channel or a counter that several threads are to use goes behind
 an owner that each has a clone of: `std.sync.Shared(Mutex(...))`.
 
-And what its code reaches is refused, not warned of, in the program and in
-std:
+What its code reaches is held to a task's rules (above), in the program and
+in std:
 
 ```text
 tests/threads/e7008_thread_global.mlx:35:19: error: MLX-E7008: thread `tests/threads/e7008_thread_global.mlx:34:thread` reaches global `total` (written at `tests/threads/e7008_thread_global.mlx:51`)
@@ -1008,27 +1030,7 @@ std/src/diagnostics.mlx:1046:8: error: MLX-E7008: thread `tests/threads/e7008_th
 tests/threads/e7012_thread_foreign.mlx:28:24: error: MLX-E7012: thread `tests/threads/e7012_thread_foreign.mlx:27:thread` reaches the extern `rand`; call it inside `unsafe`
 ```
 
-`MLX-E7008` (`ThreadReachesUnsynchronizedGlobal`): a plain module variable
-that something writes, `MLX-W7002`'s rule. The thread runs beside
-whatever else the program does, so it is a race. Give the thread what it
-needs as a capture, declare the variable `@shared` or `threadlocal`, or
-put it in a `std.sync.Mutex`. An `unsafe` around the use does not help:
-it is the variable that says who may touch it. An error in a file of std
-(the third line above) means that the function of std named last in the
-way is the main thread's alone; the thread's line is in the message, and
-the call belongs on the main thread. Within std's own modules that the
-compiler is built with (`codemap.layers`), which cannot say `@shared`, an
-`unsafe { }` around the use is the word for it, with a comment that says
-what keeps the variable for one thread at a time.
-
-`MLX-E7012` (`ForeignCallInThread`): a foreign function called outside
-`unsafe`, over any number of functions. The compiler does not see what C
-keeps in its own variables; an `unsafe` around the call says that the
-function may run on any thread.
-
-`mlx4 --report=threads FILE` lists what threads reach beside what tasks
-do (`E7008 PATH:LINE:COLUMN thread ... reaches global ...`) and refuses
-nothing. The fixtures are in the last part of `tests/run_tasks.sh`.
+The fixtures are in the last part of `tests/run_tasks.sh`.
 
 A thread that does not end once its scope has asked it to is no error of
 the compiler's: the program ends with status 70 and a report that names

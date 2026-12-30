@@ -1546,7 +1546,7 @@ reads_blocks() {
 # fixture.
 runs_tasks() {
     local probe fixture place output works=1
-    passes_tests "$1" threads/task_captures_runtime threads/task_owns_moved_capture_runtime threads/task_local_mutex_runtime threads/tagged_union_check_runtime || return 1
+    passes_tests "$1" threads/task_captures_runtime threads/task_owns_moved_capture_runtime threads/task_local_mutex_runtime threads/tagged_union_check_runtime threads/globals_never_written_runtime || return 1
     probe=$(mktemp -d mlx-out/probe.XXXXXX)
     "$1" --quiet --target=x86_64-brixos tests/threads/task_allocates_runtime.mlx -o "$probe/allocates" > /dev/null 2>&1 || works=0
     rm -rf -- "$probe"
@@ -1557,6 +1557,9 @@ runs_tasks() {
         "e6008_capture_inner_block.mlx:23:16: error: MLX-E6008: \`frozen\` is dropped while tasks spawned in this scope use it" \
         "e6007_handle_escapes.mlx:7:29: error: MLX-E6007: a scope does not give back" \
         "e6002_regime.mlx:12:18: error: MLX-E6002: this program runs tasks" \
+        "e7008_address_ways.mlx:36:35: error: MLX-E7008: task \`tests/threads/e7008_address_ways.mlx:36:task\` reaches global \`places\`, which holds the address of \`listed\`" \
+        "e7008_shared_parts.mlx:23:21: error: MLX-E7008: task \`tests/threads/e7008_shared_parts.mlx:32:task\` reaches global \`slots\`" \
+        "e7012_foreign_call.mlx:10:45: error: MLX-E7012: task \`tests/threads/e7012_foreign_call.mlx:15:task\` reaches the extern \`abs\`" \
         "e7015_turn_in_scope.mlx:21:19: error: MLX-E7015: \`std.turns.turn\` releases this thread's arena"; do
         fixture=${place%%:*}
         output=$("$1" --quiet "tests/threads/$fixture" -o "$probe/refused" 2>&1) && works=0
@@ -1917,7 +1920,7 @@ probes=(
     "types_memory_classes|the memory classes: @immutable, @shared, @owned, @local and @sealed as types, @threadClass, std.shared, @shared places through their addresses, a module-level var through init (MLX-E7011, MLX-E7010)"
     "follows_borrows|the borrows: a view into a class-qualified value kept where it is declared (MLX-E6007), the value standing still while one is in use (MLX-E6008), under a \`for\` that goes over it, between the operands of one expression, through a plain value that holds its address, in generic instances too; containers of owners moved and not copied; and std.owned"
     "reads_blocks|blocks: \`@Block(fn(A...) -> R)\`, \`|x| { ... }\` as an argument and after a call, the type parameters a call leaves out (MLX-E4016, MLX-E6009), errors of any set in \`!T\`, and std.owned.List.each"
-    "runs_tasks|tasks: the bodies of std.task's scopes, tasks and loops, their captures by copy, by move and by reference (MLX-E7006, MLX-E6009, MLX-E6008, MLX-E6007), what a task's code reaches (MLX-W7002, MLX-E7015), and the tag of a union looked at in a program with tasks"
+    "runs_tasks|tasks: the bodies of std.task's scopes, tasks and loops, their captures by copy, by move and by reference (MLX-E7006, MLX-E6009, MLX-E6008, MLX-E6007), what a task's code reaches (MLX-E7008 through whatever holds an address, MLX-E7012, MLX-E7015), and the tag of a union looked at in a program with tasks"
     "runs_safe_threads|Safe Threads: the body of Scope.thread, its captures by copy and by move, its own turns (std.thread.Turns), a function that gives back its handle, and what a thread's code reaches as errors (MLX-E7008, MLX-E7012)"
     "casts_bytes_to_words|@bitCast between bytes in memory and a float, a bool, an enum, an address, an optional or a wide integer (the value, not the bytes' address)"
     "lowers_enum_tags_at_their_type|@intFromEnum lowered as a number of the enum's tag type (an enum(i8)'s -2 below 0)"

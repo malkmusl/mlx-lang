@@ -321,11 +321,11 @@ fn both() -> !u32 {
   struct as a copy, an owner (`std.owned.Box`, a clone of a
   `std.sync.Shared`) by move. An address of the frame around it, a slice or
   a pointer, does not cross (`MLX-E7006`).
-- A thread's code reaches no plain `var` of a module that something writes
-  (`MLX-E7008`), through any number of calls: pass the value, or make the
-  variable `@shared`, `threadlocal` or a `std.sync.Mutex`. A task's gets the
-  warning `MLX-W7002`.
-- A foreign function is called in a thread inside `unsafe` alone
+- A task's code, and a thread's, reaches no plain `var` of a module that
+  something writes (`MLX-E7008`), through any number of calls: pass the
+  value, or make the variable `@shared`, `threadlocal` or a
+  `std.sync.Mutex`; a table made at its first use is a `std.sync.Lazy`.
+- A foreign function is called in a task or a thread inside `unsafe` alone
   (`MLX-E7012`): you say that it may run beside the rest.
 - An error in one of them cancels the others and is the scope's. What is
   left when the body ends is asked to stop and waited for; `s.cancel()`,

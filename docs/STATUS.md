@@ -1788,15 +1788,15 @@ text, docs/reference/stdlib.md the introduction. 2026-12-29.
   still while tasks read it (MLX-E6008, MLX-E6007). A task's captures and
   a result nobody took are dropped once.
 - What a task reaches through calls is read in the lowered program: a
-  written plain variable is MLX-W7002, `std.turns` MLX-E7015. In a program
+  written plain variable is MLX-E7008, a foreign function outside `unsafe`
+  MLX-E7012, `std.turns` MLX-E7015. In a program
   with tasks MLX-W6002 and MLX-W7005 are errors in every function left,
   and a member of a tagged union that holds an address is read behind a
   look at its tag. A program without tasks compiles to the same bytes.
 - `mlx4 --report=threads FILE` lists what tasks reach, std's too.
 - `tests/run_tasks.sh` holds the fixtures.
 
-**What is not there.** std's own variables that tasks reach are listed
-and not warned of (step 23). A handle that leaves its scope is refused at
+**What is not there.** A handle that leaves its scope is refused at
 the user's line, and once more in std's file.
 
 ## Smart Threads, phase C: step 22, L6b with S2b (Safe Threads)
@@ -1859,9 +1859,7 @@ that use it.
 
 **What is not there.** The ports of the video decoders and the splash
 screen, the speedup threshold with Nebula's blur (decision 5.14),
-priorities and groups (step 32). The rules of steps 23 and 25: a written
-variable that tasks reach is a warning yet (MLX-W7002), and the program
-that has one races. std.io, std.fs and `std.time.sleepNanoseconds` in a
+priorities and groups (step 32), the rules of step 25. std.io, std.fs and `std.time.sleepNanoseconds` in a
 task do not end with its scope. The frozen objects' read-only pages of the
 debug runs.
 
