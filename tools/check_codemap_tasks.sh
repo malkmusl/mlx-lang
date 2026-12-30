@@ -8,6 +8,9 @@
 #   - the same program without the variable: its threads, as the system
 #     has them;
 #   - a thread that waits for a task that waits for it: said to;
+#   - Safe Threads that stand still (test 993's program): each under its
+#     scope with its name, how it goes and what it waits for, and what
+#     its block captures;
 #   - a program that was killed in the middle;
 #   - its picture written over with numbers that name nothing and sums that
 #     no word holds: whatever is said of it, the tool ends well;
@@ -36,6 +39,7 @@ fail() { echo "FAIL $1" >&2; [[ -f "${2:-}" ]] && cat "$2" >&2; exit 1; }
 "$compiler" --quiet tools/codemap/main.mlx -o "$work/codemap"
 "$compiler" --quiet tests/990_task_watch_runtime.mlx -o "$work/kitchen"
 "$compiler" --quiet tests/support/task_watch_ring.mlx -o "$work/ring"
+"$compiler" --quiet tests/993_task_watch_threads_runtime.mlx -o "$work/safe"
 
 mkdir -m 700 "$work/runtime"
 export XDG_RUNTIME_DIR="$work/runtime"
@@ -75,7 +79,7 @@ says() {
 }
 silent() { ! grep -q -E -- "$1" "$work/said.txt" || fail "said and should not be: $1" "$work/said.txt"; }
 # The line of the test `text` stands on.
-lineOf() { grep -n -m 1 -F -- "$1" tests/990_task_watch_runtime.mlx | cut -d: -f1; }
+lineOf() { grep -n -m 1 -F -- "$1" "${2:-tests/990_task_watch_runtime.mlx}" | cut -d: -f1; }
 
 look
 says 'no program is watched \(run one with MLX_TASKS=1\)'
@@ -127,6 +131,33 @@ says "^process $running is not watched \(MLX_TASKS=1 shows a program's tasks\): 
 silent '^scopes and tasks'
 goOn
 echo "ok   the threads of a program nobody watches"
+
+start 1 "$work/safe" program
+# (It says so before the last of its threads is in its wait.)
+for _ in $(seq 100); do
+  look safe
+  [[ $(grep -c 'waits .* for \(the end of thread host\|another thread (Channel.receive)\|task\)' "$work/said.txt") -lt 5 ]] || break
+  sleep 0.05
+done
+test993=tests/993_task_watch_threads_runtime.mlx
+line993() { lineOf "$1" "$test993"; }
+says '^  main: waits .* for the end of thread host; ' \
+  "^    at $test993:$(line993 'try host.join()'):scope \(Thread.join\)" \
+  "^  scope: 0 tasks, .*, opened by main  at $test993:[0-9]+:stands \(task.scope\)" \
+  "^    thread host: runs, .*, waits .* for task [0-9]+, which worker [0-9] runs  at $test993:$(line993 'named("host")'):scope$" \
+  "^      scope: 1 task, .*, opened by host  at $test993:[0-9]+:thread \(task.scope\)" \
+  "^        task [0-9]+: runs on worker [0-9], .* for the kernel \(task.sleep\)  at $test993:$(line993 'inner.spawn(void)'):scope" \
+  "^    thread waits: runs, .*, waits .* for another thread \(Channel.receive\)  at $test993:$(line993 'named("waits")'):scope$" \
+  "^    thread over: done, .*  at $test993:$(line993 'named("over")'):scope$" \
+  '^where the time of the tasks went' \
+  "^  $test993:$(line993 'named("one")'):scope: 1125 threads, .* in all, the longest .*, 1 failed$" \
+  '^    captures fails: bool by copy$'
+silent 'waiting for each other|half written|without a record'
+kill -9 "$running"
+wait "$running" 2>/dev/null || true
+running=
+exec 6<&- 7<&-
+echo "ok   Safe Threads under their scopes, and none that was joined"
 
 start 1 "$work/ring"
 # (It says so before it joins.)

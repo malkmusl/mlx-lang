@@ -2820,9 +2820,10 @@ Observatory's *Threads* draws it while the program runs. From its first
 scope or loop on it keeps, in memory it shares, a record for each thread
 (what it does now, since when, for which lock or task it waits, the typed
 locks it holds), each live task (where it was spawned, by which task, on
-which thread it ran and for how long) and each open scope; per place of the
-source how often and how long; and what was lost (an item left in a closed
-channel, a result nobody took). `std.taskwatch` reads it: it maps the
+which thread it ran and for how long), each open scope and each Safe Thread under
+the scope it was started on (its name, how it goes, until it is joined); per
+place of the source how often and how long; and what was lost (an item left
+in a closed channel, a result nobody took). `std.taskwatch` reads it: it maps the
 memory without the right to write, copies a record and takes the copy when
 its sequence word did not change meanwhile, so the program waits for
 nobody. The shared memory is brixOS's memory object behind the node
@@ -2835,7 +2836,7 @@ tables. `tests/990_task_watch_runtime.mlx` reads a known tree
 of tasks, waits and locks from another process, `991_task_watch_readers`
 holds readers that come, go and are killed to whole records of a busy
 program, `992_task_watch_ends` kills, crashes and forks the program and writes over
-its picture;
+its picture, `993_task_watch_threads` reads its Safe Threads;
 `tools/check_codemap_tasks.sh` holds the printed text to the same.
 
 ## URIs (`std.uri`)

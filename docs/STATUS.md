@@ -2105,13 +2105,13 @@ run there.
   process. `mlx-codemap crashes` counts by the task.
 - mlx4 writes `.mlx_tasks`: a program's block literals with their
   captures (docs/reference/formats.md).
-- Tests 990 to 992, `tools/check_codemap_tasks.sh`,
+- Tests 990 to 993, `tools/check_codemap_tasks.sh`,
   `tools/check_crash_report.sh`, `tools/check_observatory.sh`.
 
 **What is not there.** Per-processor lanes (the kernel's trace of its
 switches, O2), priorities, energy, domains and why a task ran where it ran
-(steps 31 to 33), what `mlx-codemap threads` is to say of a task's body
-(step 23). `.mlx_tasks` in programs mlx-ld links and in those for aarch64.
+(steps 31 to 33), what `mlx-codemap threads` says of a task's body (step
+23) beside the place it is spawned at. `.mlx_tasks` in programs mlx-ld links and in those for aarch64.
 
 ## brixOS kernel: the graphics card's power (stage 8, RX 580)
 

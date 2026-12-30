@@ -7937,8 +7937,12 @@ where the code departs from RT 6.1 to 6.3 and why).
   so far apart are two runs here). A watched task that does nothing costs
   five to eight times as much. Tiles of 43 us in a parallel loop: 42 to 44
   in all three, no difference to be seen. The wall times were too much the
-  machine's to say anything. The shared object is 824 KiB, whatever the
+  machine's to say anything. The shared object is 896 KiB, whatever the
   program does.
+- **Safe Threads** (step 22): `task/threads.mlx` tells of a thread's start,
+  its first step, its end and its release, and the tree has it under the
+  scope it was started on, with its name, how it goes and what it waits
+  for; `Thread.join` and a scope's end wait for "the end of thread NAME".
 - **Tests**: 990 (a known tree of tasks, waits and locks, read by another
   process while it stands: every record, its place, since when, the
   system's thread list beside it, what is left at the end), 991 (readers
@@ -7946,7 +7950,8 @@ where the code departs from RT 6.1 to 6.3 and why).
   whole is a mixture; without the word's second look the test fails), 992
   (killed at any moment, crashed in a task, forked, fuller than its
   tables; mode 0400 and another user refused; its picture written over
-  while it works);
+  while it works), 993 (Safe Threads: more of them started and joined than
+  the table has places, then three that stand still, each found by name);
   `tools/check_codemap_tasks.sh` (the text, a ring of waits, `.mlx_tasks`
   of a program that does not run); `tools/check_observatory.sh`'s last
   part (the view, by clicks).
