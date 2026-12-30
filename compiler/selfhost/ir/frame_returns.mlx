@@ -104,6 +104,11 @@ const Walk = struct {
     leads: [*]usize
     typeCount: usize
     changed: bool
+    // By instruction: the question (`asked`, the number of the last one)
+    // that has met it, so that a value two arguments are made of is
+    // followed once.
+    met: [*]usize
+    asked: usize
 }
 
 fn cellAt(w: *Walk, index: usize) -> *Cell { unsafe { return @ptrCast(*Cell, vector.Vector.at(w.*.cells, index)) } }
@@ -225,11 +230,21 @@ fn put(w: *Walk, at: usize, offset: usize, storage: usize, inside: usize) -> voi
 // behind its own, so of two lists the first is collected first.
 const MAX_SOURCES: usize = 32
 const MAX_LISTS: usize = 12
-// How far back a value is followed through what it is made of.
-const MAX_STEPS: usize = 8
+// How far back a value is followed through what it is made of. (Beyond it,
+// and in the last of the lists, the one storage a value is known by stands
+// for all.)
+const MAX_STEPS: usize = 256
 var source_storage: [384]usize = undefined
 var source_inside: [384]usize = undefined
 var source_count: [12]usize = undefined
+// The number of the question that is being collected into each.
+var source_question: [12]usize = undefined
+
+fn open(w: *Walk, list: usize) -> void {
+    w.*.asked += 1
+    source_question[list] = w.*.asked
+    source_count[list] = 0
+}
 
 fn sourceStorage(list: usize, index: usize) -> usize { return source_storage[list * MAX_SOURCES + index] }
 fn sourceInside(list: usize, index: usize) -> usize { return source_inside[list * MAX_SOURCES + index] }
@@ -256,7 +271,7 @@ fn collectArgument(w: *Walk, list: usize, argument: usize, from: usize) -> void 
     if from == DIRECT {
         collect(w, list, argument)
     } else {
-        source_count[list] = 0
+        open(w, list)
         collectIn(w, list, argument, from, 0, MAX_STEPS)
     }
 }
@@ -265,18 +280,20 @@ fn collectArgument(w: *Walk, list: usize, argument: usize, from: usize) -> void 
 // value of an `if`, and a call that hands back one of several arguments,
 // lead to all of them. The value's own (storage, inside) comes first.
 fn collect(w: *Walk, list: usize, value: usize) -> void {
-    source_count[list] = 0
+    open(w, list)
     if value >= w.*.count || w.*.storage[value] == lir.NONE { return }
     addSource(list, w.*.storage[value], w.*.inside[value])
     collectMore(w, list, value, 0, MAX_STEPS)
 }
 
-// (`by`: how far beyond the value.)
+// (`by`: how far beyond the value. Two ways to one value part at a call,
+// which hands an argument back from anywhere: `by` is the same on both.)
 fn collectMore(w: *Walk, list: usize, value: usize, by: usize, depth: usize) -> void {
-    if value >= w.*.count || w.*.storage[value] == lir.NONE { return }
+    if value >= w.*.count || w.*.storage[value] == lir.NONE || w.*.met[value] == source_question[list] { return }
+    w.*.met[value] = source_question[list]
     const inst = lir.instAt(w.*.ir, value)
     const op = inst.*.opcode
-    if depth == 0 || op == lir.Opcode.alloca || op == lir.Opcode.param {
+    if depth == 0 || list + 1 == MAX_LISTS || op == lir.Opcode.alloca || op == lir.Opcode.param {
         addSource(list, w.*.storage[value], moved(w.*.inside[value], by))
     } else if op == lir.Opcode.copy || op == lir.Opcode.cast || op == lir.Opcode.bitcast || op == lir.Opcode.aggregate_copy || op == lir.Opcode.addr || op == lir.Opcode.error_payload || op == lir.Opcode.error_payload_part {
         collectMore(w, list, inst.*.arg0, by, depth - 1)
@@ -296,21 +313,59 @@ fn collectMore(w: *Walk, list: usize, value: usize, by: usize, depth: usize) -> 
             at = entry.next
             if entry.offset != DIRECT || entry.parameter >= inst.*.arg2 { continue }
             const argument = lir.getExtra(w.*.ir, inst.*.arg1 + entry.parameter)
-            if entry.from != DIRECT { collectIn(w, list, argument, entry.from, by, depth - 1) } else { collectMore(w, list, argument, ANYWHERE, depth - 1) }
+            if entry.from == DIRECT {
+                collectMore(w, list, argument, ANYWHERE, depth - 1)
+            } else if !readBefore(w, label, at, entry.parameter) {
+                // (Of what it reads in one argument the places are the same.)
+                if !placesOf(w, list, argument, depth - 1) { continue }
+                var other = w.*.first[label]
+                while other != lir.NONE {
+                    const reads = handedAt(w, other).*
+                    other = reads.next
+                    if reads.offset == DIRECT && reads.parameter == entry.parameter && reads.from != DIRECT { collectBehind(w, list, reads.from, by) }
+                }
+            }
         }
     }
+}
+
+// Whether one of the entries of the function at `label` before `end` names
+// what it reads in the parameter too.
+fn readBefore(w: *Walk, label: usize, end: usize, parameter: usize) -> bool {
+    var at = w.*.first[label]
+    var last = false
+    while at != lir.NONE && at != end {
+        if last { return true }
+        const entry = handedAt(w, at).*
+        at = entry.next
+        last = entry.offset == DIRECT && entry.parameter == parameter && entry.from != DIRECT
+    }
+    return false
 }
 
 // Every storage that the address which lies `from` bytes into what
 // `argument` leads to (each of the places it may lead to) leads to itself,
 // beside the storages found already.
 fn collectIn(w: *Walk, list: usize, argument: usize, from: usize, by: usize, depth: usize) -> void {
-    if argument >= w.*.count || w.*.storage[argument] == lir.NONE { return }
+    if placesOf(w, list, argument, depth) { collectBehind(w, list, from, by) }
+}
+
+// The places that `argument` may lead to, in the list behind `list`; false
+// when there is none.
+fn placesOf(w: *Walk, list: usize, argument: usize, depth: usize) -> bool {
+    if argument >= w.*.count || w.*.storage[argument] == lir.NONE { return false }
     const places = list + 1
-    if places == MAX_LISTS { return }
-    source_count[places] = 0
+    if places == MAX_LISTS { return false }
+    open(w, places)
     addSource(places, w.*.storage[argument], w.*.inside[argument])
     collectMore(w, places, argument, 0, depth)
+    return true
+}
+
+// Where the addresses lead that lie `from` bytes into the places in the
+// list behind `list`.
+fn collectBehind(w: *Walk, list: usize, from: usize, by: usize) -> void {
+    const places = list + 1
     var place: usize = 0
     while place < source_count[places] {
         const at = sourceStorage(places, place)
@@ -329,7 +384,7 @@ fn collectIn(w: *Walk, list: usize, argument: usize, from: usize, by: usize, dep
 
 // What is read through the address `address`.
 fn read(w: *Walk, index: usize, address: usize) -> void {
-    source_count[0] = 0
+    open(w, 0)
     collectIn(w, 0, address, 0, 0, MAX_STEPS)
     var source: usize = 0
     while source < source_count[0] {
@@ -464,7 +519,7 @@ fn call(w: *Walk, index: usize, inst: *lir.Inst) -> void {
         if entry.*.offset == DIRECT && entry.*.from == DIRECT {
             give(w, index, w.*.storage[argument], ANYWHERE)
         } else if entry.*.offset == DIRECT {
-            source_count[0] = 0
+            open(w, 0)
             collectIn(w, 0, argument, entry.*.from, 0, MAX_STEPS)
             var source: usize = 0
             while source < source_count[0] {
@@ -771,7 +826,7 @@ pub fn find(ir: *lir.Lir, types: *types_store.Store, found: *vector.Vector) -> v
     if count == 0 { return }
     const pages = page_allocator.init()
     const type_count = types_store.Store.count(types)
-    const words = (count * 3 + symbols + type_count) * @sizeOf(usize)
+    const words = (count * 4 + symbols + type_count) * @sizeOf(usize)
     const memory = pages.alloc(words, 8)
     if memory == null { return }
     unsafe {
@@ -791,6 +846,8 @@ pub fn find(ir: *lir.Lir, types: *types_store.Store, found: *vector.Vector) -> v
             .leads = @ptrFromInt([*]usize, @intFromPtr(storage) + (count * 3 + symbols) * 8),
             .typeCount = type_count,
             .changed = false,
+            .met = @ptrFromInt([*]usize, @intFromPtr(storage) + (count * 3 + symbols + type_count) * 8),
+            .asked = 0,
         }
         whole(&walk, found)
     }
@@ -817,6 +874,7 @@ fn whole(w: *Walk, found: *vector.Vector) -> void {
         const inst = lir.instAt(w.*.ir, index)
         w.*.storage[index] = lir.NONE
         w.*.first[index] = lir.NONE
+        w.*.met[index] = 0
         if isLabel(inst) && inst.*.arg0 < w.*.symbolCount && w.*.labels[inst.*.arg0] == lir.NONE { w.*.labels[inst.*.arg0] = index }
         index += 1
     }
