@@ -495,6 +495,8 @@ thread a process, none of it observable with one thread but through
   one thread found with other processors in its set is said once
   ("brixOS: the loaded set ...", which check_brix_passes, smp,
   smp_many and regions fail on), made right, and the kernel goes on.
+  (Since step 27's part (2) the audit of the threads looks at the sets
+  instead, and its line is what those checks fail on.)
 - `Process.prepare(address, length, write)`: one walk of the tables a
   page; a call's write to a copy-on-write page copies it first, and a
   page read-only to the program is the call's bad address (the kernel
@@ -1768,7 +1770,8 @@ part (1)" says what differs from the plan). Branch wt-pc-kernel,
   the kernel's log says too).
 - Fixed with it, and older: a process whose `process_replace` waits for
   its other threads could have its memory freed while another processor
-  still ran in it, when an event came first (`Process.checkLoaded`).
+  still ran in it, when an event came first (`Process.checkLoaded`,
+  which part (2) took out).
 - Tests on the host, the kernel's own modules on a machine of one to four
   processors (tests/support/kernel_machine.mlx):
   930_kernel_wait_list_cases_runtime.mlx,
@@ -1799,6 +1802,60 @@ part (1)" says what differs from the plan). Branch wt-pc-kernel,
 - What a machine has and the host tests do not: the sound drivers' and
   the network card's interrupts (their functions are called by the test,
   not from an interrupt), a graphics card's fence.
+
+## Smart Threads, phase C: step 27, K5b, part (2) and the idle loop of part (4)
+
+docs/internals/threads/SMART-THREADS.md 4.3, step 27 (its two "As built"
+say what differs from the plan). Branch wt-pc-kernel, 2026-12-30. Host
+only: there was no QEMU, and nothing of it has booted.
+
+- memory_wait, memory_wake, memory_requeue and thread_yield, and the
+  switch to the next thread they make, take the kernel's one lock no
+  more (projects/brix/kernel/words.mlx, new): under a lock a bucket of
+  words, one of the deadline heap and one of the ready queue
+  (kernel/spin.mlx, new; the head of thread.mlx says what each keeps). A
+  call goes the old way, under the one lock, when its page is not there or
+  may not be written as it is, for the flags `owner` and `alertable`, for
+  a word whose bucket has an owner's wait, and when its thread has an
+  event to take. No call's meaning changes.
+- An idle processor that is woken takes a ready thread, runs it and halts
+  again without the one lock (`Scheduler.idles`; kernel/idlers.mlx, new:
+  who idles and who is on the way, by single locked instructions).
+- A processor joins a process's loaded set before it loads its tables and
+  leaves the old one after; an ended process's memory goes when the last
+  processor has left its set; a space that its holder changes is barred to
+  switches until the lock is let go (`memory.bar`).
+- `system_info` has 40 counters (the calls on words that took the lock,
+  their cycles, those that did not), sysinfo shows them; its audit of the
+  threads also looks at the processor each thread is on (16) and at the
+  loaded sets (17), and the kernel's log says once what it found.
+- Fixed on the way, in this step's own code: a waiter that was moved to
+  another word said for a moment that it waited on none; an event or a
+  deadline then readied it and left it linked in the bucket. Only test
+  932 found it.
+- Fixed as well, and older: a handler of a Linux signal turned a -4 in rax
+  into -12 on a thread that waited in no call, and its first sleep was
+  over at once when the call it interrupted had run out of time
+  (`deliverLinux`).
+- Tests on the host: 932_kernel_word_calls_runtime.mlx (new: four host
+  threads as processors, the kernel's own code from its trap path on,
+  about a million entries in its minute; which rules it fails without is
+  in SMART-THREADS.md), 933_kernel_late_deadline_runtime.mlx (new: a
+  deadline left to a sooner one's processor), 930 and 931 on the same
+  machine, tests/threads/thread_table.mlx. threadtest's case `words` (12 lines) is
+  built and has not run; tools/check_brix_threads.sh asks for 116 lines
+  a count now (112 above 8 processors).
+
+**What is not there.**
+
+- **Nothing of it ran on brixOS.** The first boot is the first run of the
+  calls, of the switch without the lock and of the idle loop on
+  processors with real interrupts, page tables and translations; the
+  host tests have the interrupts between two steps of a program and in the
+  halt only, and see page tables as a number.
+- Parts (3) (PCID, flushes of a range) and the rest of (4) (one interrupt
+  for a wide flush).
+- No figure: what the calls cost now, and what (P) says, needs a machine.
 
 ## brixOS kernel: the graphics card's power (stage 8, RX 580)
 

@@ -870,7 +870,7 @@ Sizes: **small** (a few hundred lines, few files), **medium**, **large**
 | 24 | N1 | Nebula's filters over tiles, on serial tasks | L7 | a migration of unknown size (step 14 counts it), then medium | when Nebula's closure counts no W6002 |
 | 25 | L8 | the deadlock rules | L6a, S2 | medium | yes, with K8 |
 | 26 | S3 | the worker pool behind the same API; the speedup threshold | S2, L6b, L7, L8, K3 | large | **blocked until G3**: models of H1 and H3 |
-| 27 (part (1) of 4 built, 2026-12-29; host tests only, not yet run on brixOS) | K5b | the kernel's waits off its one lock: wake lists on the objects; the word calls, a yield and the switch they make off the big lock; PCID and flushes of a range; one interrupt for a wide flush | K2c, K3; S3 measured | large | **blocked until G4**: models of the word path, of flushes with PCID and of the idle loop |
+| 27 (parts (1), (2) and the idle loop of (4) built, 2026-12-30; host tests only, not yet run on brixOS) | K5b | the kernel's waits off its one lock: wake lists on the objects; the word calls, a yield and the switch they make off the big lock; PCID and flushes of a range; one interrupt for a wide flush | K2c, K3; S3 measured | large | **blocked until G4**: models of the word path, of flushes with PCID and of the idle loop |
 | 28 | L12a | tasks read an owner's contents read-only (V12 lifted for owners) | L4, L6a; S3 measured | medium | after a review of its one rule |
 | 29 | O1 + L9 | the Thread Inspector's run-time part | S3 | medium | yes |
 | **D** | | **Smart scheduler** | | | |
@@ -1972,7 +1972,8 @@ one thread a process.
      goes on (nothing reads the set before step 7).
      `check_brix_passes.sh`, `check_brix_smp.sh`,
      `check_brix_smp_many.sh` and `check_brix_regions.sh` fail on the
-     line. A kernel planted to leave a processor in the set it left
+     line. (Step 27's part (2) took it out: a processor switches without
+     the lock now, and the audit of the threads looks at the sets.) A kernel planted to leave a processor in the set it left
      failed `check_brix_smp.sh` with it; one planted never to enter a
      set failed (P). A first form looked at every switch and took 176
      cycles more an interrupt at one phase.
@@ -3127,8 +3128,8 @@ and nobody gets a new or wider translation of that page. No timeout.
      every fault's, sixteen times.
   5. **Who is asked.** `Process.elsewhere`: a process with one thread
      and none that was ended from another processor and is not left yet
-     asks nobody without a look at its set (`checkLoaded` holds the
-     kernel to that); else the set less this processor
+     asks nobody without a look at its set (`checkLoaded` held the
+     kernel to that until step 27); else the set less this processor
      (`processors.Mask.anyBut`, written out: `firstBut` was some 140
      instructions a change).
   6. **The interrupts** go where the kernel is let go (`smp.letGo`), as
@@ -6318,7 +6319,7 @@ when it is there; a wake makes the thread ready under that lock and
 queues it only when neither it nor its process is marked; a resume, or
 the process's going on, queues it under that lock. The loaded set is
 changed with locked instructions (step 5's `processors.Mask.move`
-writes plainly, under the lock). These stay under the big lock:
+wrote plainly, under the lock). These stay under the big lock:
 `thread_create`, `thread_exit` (it frees a slot and changes the space;
 no step takes it off, 3.6 #26), every change of a space, faults,
 events, the passes and an idle processor's work (the disk, the polled
@@ -6368,7 +6369,8 @@ old way.
 `probes/g4`; each rule below is one whose removal a model catches). The
 text above says who decides and in which lock order; without the common
 lock these are also needed, and none of them is in the code of step 12
-or of step 18 as it is being built, which is right under the big lock:
+or of step 18, which was right under the big lock ("today" below is that
+code):
 - **The waiter arms before it looks.** Under the bucket's lock, taken
   before the walk, it writes `none` into its `outcome` with a locked
   instruction, then looks for an event or an end, then compares the word,
@@ -6547,6 +6549,128 @@ named here:
   count drift and a later wait take a lower `waited` than an earlier
   one in its bucket, and be woken first (L3).
 
+- **As built, part (2)** (branch `wt-pc-kernel`, 2026-12-30; the host's
+  tests only, nothing of it has run on a machine). `words.mlx` (new) has
+  the calls: `brix_trap` asks `words.call` before it asks for the lock,
+  and goes back to user mode, or takes the lock for the old way
+  (`Way.OLD`, counted as `Hold.WORD`), or takes it for what is left
+  after a call that is made (`finishWord`: an event of the thread it goes
+  on with, that thread's end, no thread to go on with). Both ways begin,
+  end and move a wait by the same functions of `scheduler.mlx`
+  (`wordBegin`, `wakeHeld`, `handHeld`, `requeueHeld`, the last three
+  under the caller's bucket locks). The locks are `spin.mlx`'s, whose wait
+  answers flushes (`flushes.mlx`, out of `smp.mlx` so that the thread
+  table can use it); who writes what under which is in the head of
+  `thread.mlx`. The rules above are kept as they stand; what is decided
+  where the text left a choice, or is otherwise:
+  - *An outcome has two resting values*: `IDLE` (in no wait) and `ARMED`
+    (undecided). `Threads.win` is the one compare-exchange, from `ARMED`,
+    so nobody decides a wait a thread is not in, and it is the only test
+    for "waits on a word" (R1): an event, an alert and an end ask it first
+    and the brief after.
+  - *A wake keeps the bucket until its thread is in the queue*, and the
+    queue's step looks at the thread's id too: both of the two ways the
+    text gives against a slot that is another's by then.
+  - *A move never says that the thread is in no bucket.* The record's key
+    is 0 once a thread has left its bucket for good, and a winner without
+    the bucket's lock (an event, an end, the deadline) takes the 0 for
+    that. `Threads.move` wrote it for a moment between the two buckets:
+    the winner made the thread ready and left it linked in the second one.
+    No model has this case, they move a thread in one step; test 932 found
+    it in five of six runs. A move and a new place by rank take the links
+    out and leave the key (`unhook`).
+  - *A space its holder changes is barred* (`memory.bar`). A change frees
+    at once when no other processor is in the loaded set
+    (`Process.elsewhere`), and a switch without the lock could come into
+    the set right after that look. So the look bars the space until the
+    lock is let go, a switch enters the set and then looks at the bar, and
+    one that finds it goes to the boot tables and asks for the lock
+    (`Way.BARRED`). Part (3)'s order (the marks, then the set) takes this
+    over for the tags.
+  - *Who leaves the last* (F3, F8, END_BY_SET). An ended process with a
+    processor on a thread of it, or in its loaded set, lingers
+    (`Scheduler.settle`). A processor that leaves such a set without the
+    lock notes it (`owed`) and settles it with the lock before it goes to
+    user mode. `Space.activate` and `Space.load` enter the new set, write
+    CR3, and leave the old one. `process_replace`, whose own space goes
+    while it runs, waits for the last ones on their way out
+    (`Process.awaitLeft`): they need no lock for that, a processor with no
+    thread leaves its space before it asks for the lock.
+  - *`Process.checkLoaded` is gone*: with one thread a process may for a
+    moment have two processors in its set, the one that let the thread go
+    and the one that took it. In its place the audit looks at every
+    processor's set (`Broken.LOADED`, 17), and the kernel says once what
+    the audit found ("brixOS: the audit of the threads found N at K"); the
+    QEMU set fails on that line where it failed on "the loaded set".
+  - *Whether a process can be let go where the first one starts over*
+    (`holdAll`) goes by the processors that are on its threads, not by the
+    threads' states, and in one hold of the queue's lock, which keeps the
+    others from being taken after it.
+  - *A thread that is made is not in the queue before its maker's entry
+    ends* (`Brief.NEW`, `Threads.admit`): its registers and handles are
+    written after its slot is given out, and a processor without the lock
+    would take it before.
+  - *A yield* that finds nobody to give way to answers at once, or goes
+    the old way when a polled wait may be over: nobody else would ask.
+    *A wait whose deadline has passed* only compares the word.
+  - *The counts* (R8): the calls that took no lock and the switches are
+    counted a processor (`counters.Each`); `system_info` has three words
+    more (37 to 39: the cycles and the holds of `Hold.WORD`, the calls
+    without the lock), `sysinfo` two lines.
+  - *Whoever sets the soonest deadline says so, whatever becomes of its
+    own wait.* A wait with a later deadline that is begun meanwhile leaves
+    it to the sooner one's processor to have a timer set (`SOONEST`); that
+    one has to say it although its own wait was over before its thread
+    slept (`smp.sooner`, `smp.cover`). Found by reading, with a test in a
+    fixed order (933).
+  - *The tests.* `tests/932_kernel_word_calls_runtime.mlx` runs the
+    kernel's own code, from `brix_trap` on, on four host threads that
+    stand for processors, for a minute and about a million entries (its
+    head says what the programs do and what is held against the kernel).
+    A processor is stopped for up to 5 ms now and then where the kernel
+    reads the clock, so that every order of two processors' steps there
+    can come. The interrupts come between two steps of a program and in the
+    idle halt; the page tables are a number, and a translation that is
+    stale is not seen. It was seen to fail with each of these rules taken
+    out of the kernel by hand, one at a time:
+    - a thread whose wait ends while it is on its processor yet is told
+      so there, and is not queued (two ways to leave it out); `on` is
+      cleared in the hold of the last step; the last step comes after the
+      last write to the record (w);
+    - the waiter arms before it looks (w), and compares under its
+      bucket's lock; a wake, a pass and a deadline decide by
+      compare-exchange (R2) (w); the armed outcome alone says that a
+      thread waits on a word (R1); a deadline is decided in the hold of
+      the heap (w); a wake counts the waits it decided and no other;
+    - a word that is handed over is written before its thread is ready
+      (w);
+    - two buckets are taken by their order (the processors wait for each
+      other); a move never says "in no bucket"; whoever takes a thread out
+      of its bucket looks again which it is in once it has the lock;
+    - a thread that a word call readied is told to an idle processor; a
+      soonest deadline is said to whoever has the timer for it; what is
+      marked in the queue is passed over; a processor loads the tables of
+      its thread before it leaves the old set, and says so when it was the
+      last in an ended process's.
+    (w: with the gap made wider in the kernel under test, some thousand
+    steps; the host rarely stops a thread inside so few instructions.)
+    It does *not* see the want of these: a thread that is taken is looked
+    at for an event of its (without it the event waits for the thread's
+    next entry); an idle processor looks at the queue again after it said
+    that it idles (who queues a thread raises the slices' hint as well, so
+    that it costs a slice at most); an alert reads the wait's flags under
+    the bucket's lock (a few instructions, not seen with the gap made
+    wider either); a space that is being changed is barred (it takes page
+    tables and translations). These four stand by the models and by
+    reading.
+    `threadtest`'s case `words` has the plan's cases for the machine and
+    has not run.
+  - *Older than this step and found by its test*: a signal's handler of
+    the Linux layer's turned a -4 in the rax of a thread that waited in
+    nothing into interrupted (a word call that had answered would block,
+    or a number of the program's own), and a wait of the handler's own
+    was over at once when the call it had interrupted had run out of time
+    (`deliverLinux`; the cases of 930).
 *(3) PCID and flushes of a range.* Where CPUID has PCID (leaf 1, ECX bit
 17), a processor gives each space it loads a tag (a few slots; a slot
 given to another space is loaded with a flush), and `Space.activate`
@@ -6605,6 +6729,31 @@ coming) leaves a second thread behind, and so does `kickIdle`'s count
 on the waker's side (one woken while the queue holds more than are
 coming), which can claim the processor already in its loop. So (2)'s
 wakes reach an idle processor without the big lock.
+
+- **As built, the idle loop** (2026-12-30, with part (2); the wide
+  flush's one interrupt is not built). `Scheduler.switchTo` still asks
+  once with the lock, enters the idle set, looks at the queue and says
+  what the slices' ends go by; then `Scheduler.idles` halts, answers
+  flushes, takes a thread and goes on with it, all without the lock. The
+  idle and the woken set are one (`idlers.mlx`: a processor's two bits in
+  one word, a claim is one compare-exchange, how many are coming is read
+  from the words). What is otherwise than the text:
+  - *An interrupt that only wakes takes no lock either*: `brix_trap`
+    ends a `WAKE` or a deadline's timer that met the idle halt
+    (`smp.brought`). Any other interrupt there has the lock, as before,
+    and sends the loop back to a look with it (`stirred`): it may have
+    changed what a polled wait is for.
+  - *A deadline comes first.* A processor that is brought out of its halt
+    looks at the heap before the queue: when the soonest deadline has come
+    and no other processor's timer is set for it, it goes to see to it
+    with the lock. The other way round it would run the thread it was
+    woken for, its timer gone with its halt, and the deadline would wait
+    for the end of a slice.
+  - *Who sets the soonest deadline without the lock* says so to the
+    slices' ends and to an idle processor whose timer covers it
+    (`smp.sooner`), each side with a full fence between what it writes
+    and what it looks at; and when its own wait was over before its thread
+    slept, it says what the soonest is now (part (2) above, 933).
 
 *Tests* (`threadtest` part 4, the QEMU set at `-smp 4`, `16` and `64`):
 200 threads in reads of 200 pipes, and a writer to each in turn: each

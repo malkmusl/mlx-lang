@@ -147,7 +147,7 @@ section is gone; each item changed the design where it points.
 | **No kernel stack per process**: a call that must wait leaves the process at its SYSCALL and makes it again when it runs | `wait.mlx:1-4`; `Scheduler.suspend` `scheduler.mlx:418-432` (`rip -= 2`, `inCall = true`) |
 | The scheduler scans the **whole process table** round robin, polling every blocked one's `canGo`; so do `runnableBeyond`, `nearestDeadline`, `anyToTell` and `noteQuiet`, which runs after every kernel entry while nothing waits | `scheduler.mlx:385` `canGo`, `:461` `scan`, `:490`, `:507`, `:554` `noteQuiet`, `:580`; `trap.mlx:152` |
 | The process table has 16 slots and 2 more a further processor, made once in contiguous frames (memory is fresh then) | `scheduler.mlx:40-41, 63-92` |
-| One kernel lock, a test-and-set word with no queue; **every entry takes it** but a time slice's end on another processor than the first while nothing waits | `smp.mlx:292-353` (`take`: a free lock is taken without a turn of the loop, `:318-320`); `trap.mlx:108-112, 122-129` |
+| One kernel lock, a test-and-set word with no queue; **every entry takes it** (until step 27's part (2): the word calls) but a time slice's end on another processor than the first while nothing waits | `smp.mlx:292-353` (`take`: a free lock is taken without a turn of the loop, `:318-320`); `trap.mlx:108-112, 122-129` |
 | **SYSCALL and the trap path run with interrupts off**; CR0.WP is on, so the kernel's own writes to a read-only page fault | `image/blob.mlx:137-138` (FMASK), `:144`; `trap.mlx:225-227` |
 | **The kernel reads and writes a program's memory through the program's own addresses**, after `prepare` made the pages present (no write flag; it backs any absent page of a region) | `process.mlx:523-534`; `native/calls.mlx:346`; `native/nodes.mlx:298`, `native/processes.mlx:127, 347` (inside loops) |
 | **It reads some arguments twice, in place**: a spawn checks each handle of its list and reads the list again to adopt them (the second reading is unwrapped with `.?`); `Process.strings` checks argv and envp, and `buildStack` measures and then copies them again from the program's memory; the Linux layer reads a path in place after `prepareString`. The native `open` copies its path first | `native/processes.mlx:171, 200-201`; `process.mlx:678-707, 738-750`; `linux/filecalls.mlx:294-310`; `native/nodes.mlx:88` |
@@ -496,7 +496,8 @@ own, not a futex copy:
 | interruption | signals, EINTR; a woken waiter can still get EINTR | an event the process can take, brought to its event thread; an alert only for a wait that asked for it (flag `alertable`); **a decided wait stays decided** |
 | requeue/op variants | REQUEUE, CMP_REQUEUE, WAKE_OP, ... | `memory_move` with an optional check |
 
-Kernel structures (in `thread.mlx`, all under the kernel lock at first):
+Kernel structures (in `thread.mlx`, all under the kernel lock at first;
+since step 27's part (2) under locks of their own, its head says which):
 
 - `MemoryWait` in the thread: key, address, expected, flags, bucket links.
 - `buckets: [256]Bucket` hashed by key; each a list ordered by priority,
@@ -659,7 +660,11 @@ Every `suspend` starts a wait clock; the readying adds it to
 ### 1.6 How it meets the scheduler and the one kernel lock
 
 **The lock stays.** Every thread, word and queue change happens under it,
-as process changes do now. User space keeps the kernel off the fast paths:
+as process changes do now (until step 27 of SMART-THREADS.md, whose part
+(2) is built: `memory_wait`, `memory_wake`, `memory_requeue`,
+`thread_yield`, the switch they make and an idle processor's next thread
+go without it, under locks of a word's bucket, the deadline heap and the
+ready queue). User space keeps the kernel off the fast paths:
 an uncontended lock is a compare-exchange in user memory; tasks move
 between workers through user-space deques; the kernel sees only parking,
 unparking and real waits. Exactly one path makes a processor wait for
@@ -724,8 +729,9 @@ lock's cost is measured per thread (`kernelWait`), per holder
    polled list of point 2 has the terminal, its control side, the
    keyboard, the mouse, `poll` and a `wait` that names a node or a
    group.) Then: word buckets and run queues with spin
-   locks of their own so that `memory_wait`, `memory_wake`, `thread_yield`
-   and `thread_exit` leave the big lock; per-processor queues with
+   locks of their own so that `memory_wait`, `memory_wake` and
+   `thread_yield` leave the big lock (built, 2026-12-30, part (2) there:
+   `kernel/words.mlx`, one run queue; `thread_exit` stays under it); per-processor queues with
    kernel-side stealing; **frames by domain** (first touch from the
    faulting processor's domain in `Process.fault`); PCID and flushes of a
    range; one IPI for a flush that goes to most processors (below).

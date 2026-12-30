@@ -587,10 +587,10 @@ The rules:
   the entry, and the change clears it and frees the frame under it.
 - **LEAVE_LAST** (added by the check): the switch writes CR3 and only
   then leaves the old space's set. Out of the set first, as
-  `Space.activate` does today (`processors.Mask.move` takes the processor
+  `Space.activate` did before step 27 (2) (`processors.Mask.move` takes the processor
   out of the old set, then CR3 is written, `memory.mlx:512-523`): A's set
   is empty, A ends by END_BY_SET's rule, and processor 1 is still on its
-  root until its CR3 write. A finding (F8).
+  root until its CR3 write. A finding (F8; built so: `Space.swap`).
 
 Speculative fills (added by the check; a third step of each loader,
 `.2` in a trail): at any moment a processor has a space loaded with its
@@ -1037,7 +1037,7 @@ holds it too.
 | the polled lines (`POLLED`, `RESTLESS`), a brief's `GONE`, `REMOTE`, `FIRST`, `top`, `used`, `others`, the processes | G | `block`, `release`, `take`, `endThreads`, `left` |
 | `worded`, step 18's `waits` | none of these: see L3 | `enqueue`, `dequeue`; step 18's `enqueue` |
 | a processor's `current` entry (`on`, `thread`), `startedAt`, `userMark` | its own processor; read by others | `switchFrom`, `charge`, `leaveEnded` |
-| a space's loaded set | locked instructions (step 27 (2)); part (4) | `Space.activate`, `processors.Mask.move` |
+| a space's loaded set | locked instructions (step 27 (2)); part (4) | `Space.activate`, `Space.load` (`processors.Mask.enter`, `quit`) |
 | `smp`'s idle and woken sets, `waking` | locked instructions; part (5) | `smp.rest`, `smp.wake` |
 
 ### Every path that holds two
@@ -1690,6 +1690,37 @@ all eleven, and changed:
   orders the text names are argued, not modelled); one wait, one wake,
   one kill or suspend each; F7 was modelled beside part (1), not inside
   it.
+
+## What the build of part (2) found beside the models
+
+Step 27's part (2) and the idle loop of part (4) are built (2026-12-30,
+SMART-THREADS.md, the two "As built" there; `tests/932_kernel_word_calls_runtime.mlx`
+runs the kernel's own code on four host threads). Four things the models
+and the review do not have:
+
+- **A move's in-between.** The models move a thread from one bucket to
+  the other in one step, and a winner without the bucket's lock reads the
+  bucket from the record. The code wrote the record in two: in no bucket,
+  then in the second. A winner that read in between took the thread for
+  out of every bucket, made it ready and left it linked. The record's key
+  now says "none" only where a wait has left its bucket for good
+  (`thread.mlx`, `unhook`).
+- **A change that asks nobody.** The models of part (4) have a flush that
+  reads the loaded set after its marks. Without tags a change reads the
+  set *before* it clears an entry, to learn whether it may free at once,
+  and a switch without the lock can come into the set in between. Such a
+  space is barred to switches until the lock is let go (`memory.bar`; the
+  bar and the set are a store and a load on each side with a locked
+  instruction between).
+- **A thread before it is made.** A slot given out was in the ready queue
+  at once, its registers written after; only the big lock kept it from
+  being run. It joins the queue at the end of the entry that made it
+  (`Threads.admit`).
+- **A deadline at an idle processor.** Part (5)'s loop takes a thread and
+  goes. The processor whose timer was set for the soonest deadline may be
+  the one that is woken for a thread: it has to see to a deadline that
+  has come first, or nobody does before a slice ends
+  (`Scheduler.deadlineCame`).
 
 ## What the owner sees at G4
 
