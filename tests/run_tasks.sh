@@ -167,6 +167,8 @@ traps() {
 runs task_scope_sum_runtime
 runs task_sugar_runtime
 runs task_scope_helper_runtime
+runs task_view_with_scope_runtime
+runs task_generic_runtime
 runs task_result_owner_runtime
 runs task_plain_values_runtime
 runs task_error_cancels_runtime
@@ -174,6 +176,7 @@ runs task_error_handled_runtime
 runs task_cancel_before_start_runtime
 runs task_arena_runtime
 traps task_joined_twice_trap "std.task: a task was joined that had been joined already"
+traps task_joined_long_ago_trap "std.task: a task was joined that had been joined already"
 
 # ---------------------------------------------------------------------------
 # The loops, against the same work done one after another.
@@ -188,6 +191,8 @@ traps parallel_map_overlap_trap "std.task.parallel_map: the source and the targe
 # What a body captures, and how long it stands still.
 runs task_captures_runtime
 runs param_alias_capture_runtime
+runs capture_alias_values_runtime
+runs task_spawn_in_defer_runtime
 runs capture_view_inner_block_runtime
 runs owner_array_moved_into_task_runtime
 runs task_owns_moved_capture_runtime
@@ -212,14 +217,18 @@ refused e7006_capture_slice
 refused e7006_result_local
 refused e7006_map_nonplain
 refused e7006_borrow_inside_extent
+refused e7006_view_with_scope
+refused e6008_view_with_scope
 refused e7013_scope_literal
 
 # ---------------------------------------------------------------------------
 # What a program that runs tasks is held to, in what it reaches.
 warned w7002_task_global
+warned w7002_reached_ways
 warned w7002_reduce_combine
 warned w6002_regime_unreachable
 refused e6002_regime
+refused e6002_regime_ways
 refused e7015_turns_in_task
 refused e7015_turn_in_scope
 runs tagged_union_check_runtime

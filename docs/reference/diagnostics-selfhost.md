@@ -881,6 +881,8 @@ would cross to another, as a capture, a result or an item:
 ```text
 tests/threads/e7006_capture_slice.mlx:18:37: error: MLX-E7006: `name` is a LOCAL `[]const u8` and cannot be captured by a task
 tests/threads/e7006_borrow_inside_extent.mlx:17:35: error: MLX-E7006: `v` is a view into `frozen` and cannot be captured by a task: `frozen` is declared in the scope's body, which ends before its tasks do
+tests/threads/e7006_view_with_scope.mlx:42:25: error: MLX-E7006: a view of `frozen` cannot be given to a function along with the scope: `frozen` is declared in the scope's body, which ends before its tasks do
+tests/threads/e7006_view_with_scope.mlx:88:53: error: MLX-E7006: `p` is given to this block for the call alone, and cannot be captured by a task that may run after it
 tests/threads/e7006_result_local.mlx:18:15: error: MLX-E7006: a task's result must be sendable: field `name: []const u8` of `Row` is LOCAL
 tests/threads/e7006_result_local.mlx:20:10: error: MLX-E7006: the items of `parallel_for` cross threads; field `out: *u64` of `Job` is LOCAL
 tests/threads/e7006_result_local.mlx:21:10: error: MLX-E7006: `parallel_map` hands out pieces of values without addresses or owners, and `Row` is not one
@@ -891,7 +893,10 @@ which give each run its own part; bytes a task only reads are frozen
 (`std.sync.freezeCopy`) and captured as the `Frozen` they are in, or as
 its view when it is declared around the scope; anything else is copied
 into a value without addresses. A string literal in the task's body is no
-capture.
+capture. A function that is given a scope may spawn a task there which
+keeps the views it is given beside it, so those are made of what is
+declared around the scope, too, and stand still until it has ended
+(`MLX-E6008`).
 
 `MLX-E6009`: the form of a capture. A task writes nothing it captured,
 the runs of a loop do not each take an owner, and what tasks share is a
