@@ -30,6 +30,22 @@ are overwritten. `sentinel` performs authentication and session setup;
 after a successful `Login` reply the greeter closes so its compositor can
 release the seat.
 
+The window does not wait for `sentinel`. The accounts are asked for when
+the window opens and are on the card when they have come ("Looking for
+accounts" until then; before, the window was not drawn for up to five
+seconds when the service was slow). A login is sent and the loop goes
+on, watching the login connection beside the display's (`login.mlx`:
+`askUsers`, `beginLogin` and `step`, on `std.ipc`'s `expect`, `take` and
+`overdue`): `sentinel` holds a refused password back for two seconds,
+during which the card says "Checking", the picture goes on being drawn,
+and the password field takes no keys (the password is wiped as soon as
+the call is sent, as before). Measured with a refusal held back two
+seconds, three runs each, `MLX_LOOP_SAY=1` (the longest time the loop
+did not look at its events, nested compositor, load 9): 2.04 to 2.09 s
+before, 0.10 to 0.11 s since. `tools/check_greeter.sh` holds it with
+`tools/lock-login-test` as the login service. Restart and Shut Down
+still wait for their answer in `shared/system_end.mlx`.
+
 Under the card are Restart and Shut Down: a click asks first, then calls
 `org.mlx.Login.Restart` or `PowerOff` (`projects/desktop/shared/system_end.mlx`).
 `sentinel` does it for the user who holds the seat, which is the

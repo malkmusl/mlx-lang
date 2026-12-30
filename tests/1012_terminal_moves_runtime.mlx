@@ -1,0 +1,280 @@
+// std.terminal moves its cells by blocks (a scrolled line moves the whole
+// screen one row; cell by cell that cost more than everything else a line
+// of output did). The moves overlap their source in every way a screen
+// makes them, so they are held here against a screen the test keeps
+// itself, a cell at a time, at chance:
+//
+// - lines scrolled up and down in a scroll region (line feeds at its
+//   bottom, CSI S, CSI T), lines put in and taken out at the cursor (CSI L,
+//   CSI M), characters put in and taken out in a line (CSI @, CSI P), by
+//   one and by many, on a narrow screen (rows shorter than the blocks
+//   std.mem.copy moves) and on a wide one;
+// - after every step each cell of the screen is the one the test's own
+//   screen has, a plain cell (width 1, its reserved byte 0);
+// - the lines that leave the top go into the history in their order: all
+//   of it is read back through the view, also once the ring has wrapped.
+//
+// Exits 13.
+const std = @import("std")
+const terminal = @import("std.terminal")
+
+var seed: u64 = 88172645463325252
+
+fn chance(below: usize) -> usize {
+    seed = seed ^ (seed << 13)
+    seed = seed ^ (seed >> 7)
+    seed = seed ^ (seed << 17)
+    return @intCast(usize, seed % @intCast(u64, below))
+}
+
+const MOST_COLUMNS: usize = 100
+const MOST_ROWS: usize = 20
+const HISTORY: usize = 37
+
+const Model = struct {
+    columns: usize
+    rows: usize
+    cells: [2000]u32
+    // The history: the lines that left, the newest last (a ring of
+    // HISTORY lines, as the screen keeps).
+    kept: [3700]u32
+    keptCount: usize
+    keptStart: usize
+}
+
+fn at(model: *Model, row: usize, column: usize) -> u32 { return model.*.cells[row * model.*.columns + column] }
+fn put(model: *Model, row: usize, column: usize, value: u32) -> void { model.*.cells[row * model.*.columns + column] = value }
+
+fn keep(model: *Model, row: usize) -> void {
+    var slot: usize = 0
+    if model.*.keptCount < HISTORY {
+        slot = (model.*.keptStart + model.*.keptCount) % HISTORY
+        model.*.keptCount += 1
+    } else {
+        slot = model.*.keptStart
+        model.*.keptStart = (model.*.keptStart + 1) % HISTORY
+    }
+    var column: usize = 0
+    while column < model.*.columns {
+        model.*.kept[slot * MOST_COLUMNS + column] = at(model, row, column)
+        column += 1
+    }
+}
+
+// Lines top..bottom up by count, blank ones coming in below; those that
+// leave the top of the whole screen are kept.
+fn up(model: *Model, top: usize, bottom: usize, count: usize, history: bool) -> void {
+    const lines = bottom - top + 1
+    const moved = if count > lines { lines } else { count }
+    if history && top == 0 {
+        var index: usize = 0
+        while index < moved {
+            keep(model, index)
+            index += 1
+        }
+    }
+    var row = top
+    while row <= bottom {
+        var column: usize = 0
+        while column < model.*.columns {
+            put(model, row, column, if row + moved <= bottom { at(model, row + moved, column) } else { 32 })
+            column += 1
+        }
+        row += 1
+    }
+}
+
+fn down(model: *Model, top: usize, bottom: usize, count: usize) -> void {
+    const lines = bottom - top + 1
+    const moved = if count > lines { lines } else { count }
+    var row = bottom + 1
+    while row > top {
+        row -= 1
+        var column: usize = 0
+        while column < model.*.columns {
+            put(model, row, column, if row >= top + moved { at(model, row - moved, column) } else { 32 })
+            column += 1
+        }
+    }
+}
+
+fn say(screen: *terminal.Screen, text: []const u8) -> void { terminal.feed(screen, text) }
+
+// "ESC [ first ; second final" (second 0: left out).
+fn control(screen: *terminal.Screen, first: usize, second: usize, final: u8) -> void {
+    var text: [32]u8 = undefined
+    const bytes: [*]u8 = &text
+    bytes[0] = 27
+    bytes[1] = 91
+    var length = std.text.appendUnsigned(bytes, 2, 32, first)
+    if second != 0 {
+        bytes[length] = 59
+        length = std.text.appendUnsigned(bytes, length + 1, 32, second)
+    }
+    bytes[length] = final
+    terminal.feed(screen, bytes[0..length + 1])
+}
+
+fn agree(screen: *terminal.Screen, model: *Model) -> bool {
+    var row: usize = 0
+    while row < model.*.rows {
+        var column: usize = 0
+        while column < model.*.columns {
+            const cell = terminal.visibleCell(screen, row, column)
+            if cell.*.codepoint != at(model, row, column) || cell.*.width != 1 || cell.*.reserved != 0 { return false }
+            column += 1
+        }
+        row += 1
+    }
+    return true
+}
+
+// The whole history through the view, a screenful of it at a time.
+fn historyAgrees(screen: *terminal.Screen, model: *Model) -> bool {
+    if screen.*.historyCount != model.*.keptCount { return false }
+    var line: usize = 0
+    while line < model.*.keptCount {
+        // Line `line` (the oldest is 0) as the view's top row.
+        terminal.resetView(screen)
+        terminal.scrollView(screen, @intCast(isize, model.*.keptCount - line))
+        const shown = if screen.*.viewOffset > model.*.rows { model.*.rows } else { screen.*.viewOffset }
+        var row: usize = 0
+        while row < shown && line + row < model.*.keptCount {
+            const slot = (model.*.keptStart + line + row) % HISTORY
+            var column: usize = 0
+            while column < model.*.columns {
+                if terminal.visibleCell(screen, row, column).*.codepoint != model.*.kept[slot * MOST_COLUMNS + column] { return false }
+                column += 1
+            }
+            row += 1
+        }
+        line += if shown == 0 { 1 } else { shown }
+    }
+    terminal.resetView(screen)
+    return true
+}
+
+fn run(columns: usize, rows: usize, steps: usize) -> u8 {
+    const allocator = std.heap.allocator()
+    const memory = allocator.alloc(@sizeOf(terminal.Screen), 16)
+    if memory == null { return 1 }
+    const screen: *terminal.Screen = unsafe { @ptrCast(*terminal.Screen, memory.?) }
+    if !terminal.init(screen, allocator, columns, rows, HISTORY) { return 2 }
+    const modelMemory = allocator.alloc(@sizeOf(Model), 16)
+    if modelMemory == null { return 3 }
+    const model: *Model = unsafe { @ptrCast(*Model, modelMemory.?) }
+    model.*.columns = columns
+    model.*.rows = rows
+    model.*.keptCount = 0
+    model.*.keptStart = 0
+    var index: usize = 0
+    while index < rows * columns {
+        model.*.cells[index] = 32
+        index += 1
+    }
+    // Every cell its own letter to begin with (no wrap: each is put at
+    // its place).
+    var row: usize = 0
+    while row < rows {
+        control(screen, row + 1, 1, 72)
+        var column: usize = 0
+        while column < columns {
+            const letter = @intCast(u8, 33 + (row * 7 + column * 3) % 90)
+            var one: [1]u8 = [1]u8{ letter }
+            const bytes: [*]u8 = &one
+            // (The last column would set the wrap: placed again each time.)
+            control(screen, row + 1, column + 1, 72)
+            terminal.feed(screen, bytes[0..1])
+            put(model, row, column, @intCast(u32, letter))
+            column += 1
+        }
+        row += 1
+    }
+    if !agree(screen, model) { return 4 }
+
+    var top: usize = 0
+    var bottom: usize = rows - 1
+    var step: usize = 0
+    while step < steps {
+        const what = chance(9)
+        const cursorRow = chance(rows)
+        const cursorColumn = chance(columns)
+        const count = if chance(3) == 0 { 1 } else { 1 + chance(if what >= 6 { columns + 3 } else { rows + 2 }) }
+        if what == 0 {
+            // Another scroll region (the cursor goes home with it).
+            top = chance(rows)
+            bottom = top + chance(rows - top)
+            if top == bottom {
+                top = 0
+                bottom = rows - 1
+            }
+            control(screen, top + 1, bottom + 1, 114)
+        } else if what == 1 {
+            // A line feed at the region's bottom: a line more.
+            control(screen, bottom + 1, cursorColumn + 1, 72)
+            say(screen, "\n")
+            up(model, top, bottom, 1, true)
+        } else if what == 2 {
+            control(screen, count, 0, 83)
+            up(model, top, bottom, count, true)
+        } else if what == 3 {
+            control(screen, count, 0, 84)
+            down(model, top, bottom, count)
+        } else if what == 4 {
+            // Lines put in at the cursor (inside the region only).
+            control(screen, cursorRow + 1, cursorColumn + 1, 72)
+            control(screen, count, 0, 76)
+            if cursorRow >= top && cursorRow <= bottom { down(model, cursorRow, bottom, count) }
+        } else if what == 5 {
+            control(screen, cursorRow + 1, cursorColumn + 1, 72)
+            control(screen, count, 0, 77)
+            if cursorRow >= top && cursorRow <= bottom { up(model, cursorRow, bottom, count, false) }
+        } else if what == 6 {
+            // Characters put in: the rest of the line to the right.
+            control(screen, cursorRow + 1, cursorColumn + 1, 72)
+            control(screen, count, 0, 64)
+            const moved = if count > columns - cursorColumn { columns - cursorColumn } else { count }
+            var column = columns
+            while column > cursorColumn {
+                column -= 1
+                put(model, cursorRow, column, if column >= cursorColumn + moved { at(model, cursorRow, column - moved) } else { 32 })
+            }
+        } else if what == 7 {
+            control(screen, cursorRow + 1, cursorColumn + 1, 72)
+            control(screen, count, 0, 80)
+            const moved = if count > columns - cursorColumn { columns - cursorColumn } else { count }
+            var column = cursorColumn
+            while column < columns {
+                put(model, cursorRow, column, if column + moved < columns { at(model, cursorRow, column + moved) } else { 32 })
+                column += 1
+            }
+        } else {
+            // A letter somewhere.
+            const letter = @intCast(u8, 65 + chance(26))
+            var one: [1]u8 = [1]u8{ letter }
+            const bytes: [*]u8 = &one
+            control(screen, cursorRow + 1, cursorColumn + 1, 72)
+            terminal.feed(screen, bytes[0..1])
+            put(model, cursorRow, cursorColumn, @intCast(u32, letter))
+        }
+        if !agree(screen, model) { return @intCast(u8, 20 + what) }
+        if step % 97 == 0 && !historyAgrees(screen, model) { return 30 }
+        step += 1
+    }
+    if !historyAgrees(screen, model) { return 31 }
+    // (The ring has wrapped: more lines left than it holds.)
+    if model.*.keptCount != HISTORY { return 32 }
+    terminal.deinit(screen)
+    return 0
+}
+
+pub fn main() -> u8 {
+    // Rows shorter than the blocks a copy moves, and longer ones.
+    var failed = run(7, 5, 3000)
+    if failed != 0 { return failed }
+    failed = run(40, 12, 3000)
+    if failed != 0 { return 40 + failed }
+    failed = run(MOST_COLUMNS, MOST_ROWS, 3000)
+    if failed != 0 { return 80 + failed }
+    return 13
+}

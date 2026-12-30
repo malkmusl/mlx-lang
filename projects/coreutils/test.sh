@@ -1576,6 +1576,32 @@ huge=99999999999999999999
 for key in "$huge" "1.$huge" "1,2.$huge" "$huge,$huge"; do
     diff <(timeout 10 "$bin_dir/sort" -k "$key" "$work_dir/sort1") <(/usr/bin/sort -k "$key" "$work_dir/sort1") > /dev/null || fail "sort -k $key output differs"
 done
+# The output is gathered 64 KiB at a time: many lines, a line longer than
+# the room, an empty one, and a device that takes nothing.
+{ seq 1 40000 | sed 's/$/ a line of some length to fill the room/'; head -c 200000 /dev/zero | tr '\0' x; echo; echo; echo b; } > "$work_dir/sort-long"
+"$bin_dir/sort" "$work_dir/sort-long" > "$work_dir/actual"
+LC_ALL=C /usr/bin/sort "$work_dir/sort-long" > "$work_dir/expected"
+cmp "$work_dir/actual" "$work_dir/expected" || fail 'sort of many and long lines differs'
+"$bin_dir/sort" -o "$work_dir/actual" "$work_dir/sort-long" && cmp "$work_dir/actual" "$work_dir/expected" || fail 'sort -o of many and long lines differs'
+if "$bin_dir/sort" "$work_dir/sort-long" > /dev/full 2> /dev/null; then fail 'sort to a full device should fail'; fi
+# What the options call equal comes out in the order of its bytes, -u keeps
+# the first of such lines, a number's sign counts when the sizes are the
+# same, zero is written many ways, a plus sign is no number's, and a
+# field without -t begins with the blanks before its word (-k with and
+# without b, at either end).
+printf '  b\nB\n b\nb\n  B\na\n' > "$work_dir/sort4"
+printf '7\n-7\n-0\n0\n00\n\n+5\n-.50\n.5\n -7x\n\t0,5\n1e2\n-\n.\n007\n' > "$work_dir/sort5"
+printf 'a  c 1\na b 2\nb   a 10\nb a 9\n  x  y\nx y\na\n\n a  -3 z\na 3 z\n' > "$work_dir/sort6"
+printf 'x,b, 2,q\nx,a,10,r\n,,,\ny, a,2\ny,a ,-2\nx\n' > "$work_dir/sort7"
+sort_same() {
+    file=$1
+    shift
+    cmp <("$bin_dir/sort" "$@" "$work_dir/$file") <(LC_ALL=C /usr/bin/sort "$@" "$work_dir/$file") > /dev/null || fail "sort $* $file output differs"
+}
+for flags in -f -b '-f -r' '-f -u' '-b -u' '-f -s' '-b -f'; do sort_same sort4 $flags; done
+for flags in -n '-n -r' '-n -u' '-n -s' '-n -b' -k1n '-k1,1n -u' '-k1nr' '-n -r -u'; do sort_same sort5 $flags; done
+for flags in -k2 -k2b -k2,2 -k2b,2 -k2.2 -k2.2b,3.1b -k2,3.0 -k2n -k3n,3 '-k2,2 -k3n' '-k2b,2 -u' '-s -k2' '-r -k2,2' -k1.2,2.1 -k4 '-b -k2,2' '-k2,2.2b' '-k2f,2 -k1r'; do sort_same sort6 $flags; done
+for flags in -k2 -k2,2 -k3n -k3b,3 '-k2,2 -k3n' -k2.2 -k2,3.1 '-k3,3 -u' -k5 '-k1,1 -k3nr'; do sort_same sort7 -t, $flags; done
 (cd "$work_dir" && timeout 10 "$bin_dir/split" -b "$huge" sort1 huge-) || fail 'split -b with a size past 64 bits'
 cmp "$work_dir/sort1" "$work_dir/huge-aa" || fail 'split -b with a size past 64 bits is not one file'
 for sum in '9223372036854775807 + 1' '-9223372036854775807 - 2' '9223372036854775807 * 2' '-9223372036854775808 / -1'; do

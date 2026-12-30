@@ -1,0 +1,377 @@
+// The lock's one question to the login service (projects/desktop/lock/
+// login.mlx: begin and step, taken when they are there instead of waited
+// for) against a bus the test plays itself, so that every message comes
+// from whom the test says and in the order it says. The lock opens on
+// one thing only: a reply "true" to the Unlock of this attempt, from the
+// connection the bus itself named as org.mlx.Login's owner for this
+// attempt. Held here:
+//
+// - the plain way: the bus names the owner, the Unlock goes to it with
+//   the user and the password, "true" allows and "false" denies, and the
+//   password is nowhere any more once the Unlock went (the caller's
+//   buffer, the page the message was built in, the connection's page);
+// - "true" with the serials the calls will have, sent before anything
+//   was asked, before the owner is named and after, by a connection that
+//   is not the owner: passed over, the attempt waits on and takes the
+//   owner's own answer;
+// - the owner named by somebody else than the bus, and that somebody's
+//   "true": passed over;
+// - the owner's "true" to a serial of the attempt before (it answered
+//   twice; it answered after the lock had stopped waiting): the next
+//   attempt, with a wrong password, is denied;
+// - an error instead of an answer, from the owner and from the bus, a
+//   name that is no connection's, the bus gone in the middle: no entry,
+//   and the next attempt begins anew;
+// - a second password while one is being checked is wiped and not sent.
+//
+// Exits 13.
+const std = @import("std")
+const ipc = @import("std.ipc")
+const login_module = @import("../projects/desktop/lock/login.mlx")
+
+const Login = login_module.Login
+
+const BUS: []const u8 = "org.freedesktop.DBus"
+const OWNER: []const u8 = ":1.7"
+const OTHER: []const u8 = ":1.9"
+const SECRET: []const u8 = "right-pass"
+const CAPACITY: usize = 64
+
+const Rig = struct {
+    login: *Login
+    // The bus's end: read through a client of its own, written as bytes
+    // (a message with any sender).
+    bus: *ipc.Client
+    busDescriptor: isize
+    secret: [CAPACITY]u8
+    frame: [1024]u8
+}
+
+fn secretOf(rig: *Rig) -> [*]u8 { return &rig.*.secret }
+
+fn environment() -> [*][*]const u8 {
+    unsafe { return @ptrFromInt([*][*]const u8, @intFromPtr(&noEnvironment)) }
+}
+var noEnvironment: [1]usize = [1]usize{ 0 }
+
+fn clientAt(allocator: std.allocator.Allocator) -> ?*ipc.Client {
+    const memory = allocator.alloc(@sizeOf(ipc.Client), 16)
+    if memory == null { return null }
+    unsafe { return @ptrCast(*ipc.Client, memory.?) }
+}
+
+fn lockClient(rig: *Rig) -> *ipc.Client {
+    unsafe { return @ptrCast(*ipc.Client, &rig.*.login.*.client) }
+}
+
+// A lock whose connection is one end of a pair, the test the other.
+fn open(rig: *Rig) -> bool {
+    const allocator = std.heap.allocator()
+    var ends: [2]i32 = [2]i32{ -1, -1 }
+    if std.linux.socket.socketPair(1, 1, 0, &ends) != 0 { return false }
+    login_module.init(rig.*.login, environment())
+    if !ipc.attach(lockClient(rig), allocator, @intCast(isize, ends[0])) { return false }
+    rig.*.login.*.connected = true
+    const bus = clientAt(allocator)
+    if bus == null || !ipc.attach(bus.?, allocator, @intCast(isize, ends[1])) { return false }
+    rig.*.bus = bus.?
+    rig.*.busDescriptor = @intCast(isize, ends[1])
+    return true
+}
+
+fn shut(rig: *Rig) -> void {
+    login_module.close(rig.*.login)
+    ipc.disconnect(rig.*.bus, std.heap.allocator())
+}
+
+// The password into the caller's buffer, as the lock's field holds it.
+fn typeIn(rig: *Rig, text: []const u8) -> usize {
+    var index: usize = 0
+    while index < CAPACITY {
+        rig.*.secret[index] = if index < text.length { text[index] } else { 0 }
+        index += 1
+    }
+    return text.length
+}
+
+fn wiped(bytes: [*]const u8, length: usize) -> bool {
+    var index: usize = 0
+    while index < length {
+        if bytes[index] != 0 { return false }
+        index += 1
+    }
+    return true
+}
+
+// Whether `text` stands anywhere in `bytes`.
+fn holds(bytes: [*]const u8, length: usize, text: []const u8) -> bool {
+    var at: usize = 0
+    while at + text.length <= length {
+        var same = true
+        var index: usize = 0
+        while index < text.length && same {
+            same = bytes[at + index] == text[index]
+            index += 1
+        }
+        if same { return true }
+        at += 1
+    }
+    return false
+}
+
+// A message to the lock from `sender`: a reply to `serial` with one
+// boolean, one string, or (kind ERROR) an error with a text.
+fn send(rig: *Rig, kind: u8, sender: []const u8, serial: u32, signature: []const u8, flag: bool, text: []const u8) -> bool {
+    var body: [128]u8 = undefined
+    const bytes: [*]u8 = &body
+    var writing: ipc.Writer = undefined
+    ipc.begin(&writing, bytes, 128)
+    if std.text.same(signature, "b") { ipc.putBool(&writing, flag) } else { ipc.putString(&writing, text) }
+    var message = ipc.newMessage(kind, 900 + serial)
+    message.replySerial = serial
+    message.signature = signature
+    if kind == ipc.ERROR { message.errorName = "org.freedesktop.DBus.Error.Failed" }
+    const frame: [*]u8 = &rig.*.frame
+    var framing: ipc.Writer = undefined
+    ipc.begin(&framing, frame, 1024)
+    ipc.write(&framing, &message, sender, bytes, writing.length)
+    if framing.failed { return false }
+    return std.io.writeAllBytes(std.io.File.{ .descriptor = rig.*.busDescriptor }, frame, framing.length)
+}
+
+fn answerBool(rig: *Rig, sender: []const u8, serial: u32, value: bool) -> bool { return send(rig, ipc.REPLY, sender, serial, "b", value, "") }
+fn answerName(rig: *Rig, sender: []const u8, serial: u32, name: []const u8) -> bool { return send(rig, ipc.REPLY, sender, serial, "s", false, name) }
+fn answerError(rig: *Rig, sender: []const u8, serial: u32) -> bool { return send(rig, ipc.ERROR, sender, serial, "s", false, "no") }
+
+// The lock's next call as the bus sees it: its serial (0: none came, or
+// not the one expected), for Unlock with the user and password it holds.
+fn called(rig: *Rig, member: []const u8, user: []const u8, password: []const u8) -> u32 {
+    var message: ipc.Message = undefined
+    if !ipc.next(rig.*.bus, &message, 1000) { return 0 }
+    if message.kind != ipc.CALL || !std.text.same(message.member, member) { return 0 }
+    if std.text.same(member, "Unlock") {
+        if !std.text.same(message.destination, "org.mlx.Login") || !std.text.same(message.signature, "ss") { return 0 }
+        var reading = ipc.reader(ipc.bodyOf(rig.*.bus, &message), message.bodyLength)
+        const sentUser = ipc.readString(&reading)
+        const sentPassword = ipc.readString(&reading)
+        if reading.failed || !std.text.same(sentUser, user) || !std.text.same(sentPassword, password) { return 0 }
+    } else if !std.text.same(message.destination, BUS) {
+        return 0
+    }
+    return message.serial
+}
+
+// What the lock makes of what has arrived (the messages are in its
+// socket when the write returned: a pair of one machine).
+fn step(rig: *Rig) -> u8 {
+    _ = ipc.waitReady(login_module.descriptor(rig.*.login), false, 200)
+    return login_module.step(rig.*.login)
+}
+
+fn begin(rig: *Rig, password: []const u8) -> u8 {
+    const length = typeIn(rig, password)
+    return login_module.begin(rig.*.login, "tester", secretOf(rig), length, CAPACITY)
+}
+
+// An attempt up to the Unlock: the bus names OWNER. The Unlock's serial
+// (0: something went another way).
+fn untilUnlock(rig: *Rig, password: []const u8) -> u32 {
+    if begin(rig, password) != login_module.PENDING { return 0 }
+    const asked = called(rig, "GetNameOwner", "", "")
+    if asked == 0 || !answerName(rig, BUS, asked, OWNER) { return 0 }
+    if step(rig) != login_module.PENDING { return 0 }
+    return called(rig, "Unlock", "tester", password)
+}
+
+// The plain way, and the password gone once the Unlock went.
+fn plain(rig: *Rig) -> u8 {
+    if !open(rig) { return 20 }
+    if login_module.pending(rig.*.login) || login_module.step(rig.*.login) != login_module.PENDING { return 21 }
+    if begin(rig, SECRET) != login_module.PENDING || !login_module.pending(rig.*.login) { return 22 }
+    // (Nothing came: nothing yet, and the password still waits for the
+    // owner's name.)
+    if login_module.step(rig.*.login) != login_module.PENDING { return 23 }
+    const asked = called(rig, "GetNameOwner", "", "")
+    if asked == 0 { return 24 }
+    if !answerName(rig, BUS, asked, OWNER) || step(rig) != login_module.PENDING { return 25 }
+    const unlock = called(rig, "Unlock", "tester", SECRET)
+    if unlock == 0 { return 26 }
+    if !wiped(secretOf(rig), CAPACITY) { return 27 }
+    const client = lockClient(rig)
+    if holds(client.*.out, ipc.MAX_MESSAGE, SECRET) || holds(ipc.connectionOf(client).*.output, ipc.MAX_MESSAGE, SECRET) { return 28 }
+    if login_module.step(rig.*.login) != login_module.PENDING { return 29 }
+    if !answerBool(rig, OWNER, unlock, true) || step(rig) != login_module.ALLOWED { return 30 }
+    if login_module.pending(rig.*.login) { return 31 }
+    // The answer is given once.
+    if login_module.step(rig.*.login) != login_module.PENDING { return 32 }
+    // A wrong one, on the same connection.
+    const second = untilUnlock(rig, "wrong")
+    if second == 0 || second == unlock { return 33 }
+    if !answerBool(rig, OWNER, second, false) || step(rig) != login_module.DENIED { return 34 }
+    shut(rig)
+    return 0
+}
+
+// "true" from a connection that is not the owner, at every moment.
+fn forged(rig: *Rig) -> u8 {
+    if !open(rig) { return 40 }
+    // Before anything was asked: the serials the calls will have.
+    var serial: u32 = 1
+    while serial <= 6 {
+        if !answerBool(rig, OTHER, serial, true) { return 41 }
+        serial += 1
+    }
+    if begin(rig, "wrong") != login_module.PENDING { return 42 }
+    if step(rig) != login_module.PENDING { return 43 }
+    const asked = called(rig, "GetNameOwner", "", "")
+    if asked == 0 { return 44 }
+    // While the bus is asked: "true" to that question and to the next
+    // serials, and the owner named by somebody who is not the bus.
+    if !answerBool(rig, OTHER, asked, true) || !answerBool(rig, OTHER, asked + 1, true) || !answerName(rig, OTHER, asked, OTHER) { return 45 }
+    if step(rig) != login_module.PENDING || !login_module.pending(rig.*.login) { return 46 }
+    // (The password was not sent to anybody on their word.)
+    var message: ipc.Message = undefined
+    if ipc.next(rig.*.bus, &message, 50) { return 47 }
+    // Even the service itself, before it was named for this attempt.
+    if !answerBool(rig, OWNER, asked + 1, true) || step(rig) != login_module.PENDING { return 48 }
+    if !answerName(rig, BUS, asked, OWNER) || step(rig) != login_module.PENDING { return 49 }
+    const unlock = called(rig, "Unlock", "tester", "wrong")
+    if unlock == 0 { return 50 }
+    // After the Unlock: "true" from the other connection, twice, and the
+    // name it would like to be the owner's.
+    if !answerBool(rig, OTHER, unlock, true) || !answerBool(rig, OTHER, unlock, true) || !answerName(rig, OTHER, asked, OTHER) { return 51 }
+    if step(rig) != login_module.PENDING || !login_module.pending(rig.*.login) { return 52 }
+    // The owner's own answer still counts, and it is "no".
+    if !answerBool(rig, OWNER, unlock, false) || step(rig) != login_module.DENIED { return 53 }
+    // Its "true" after that is nobody's: the next attempt is its own.
+    if !answerBool(rig, OWNER, unlock, true) { return 54 }
+    const next = untilUnlock(rig, "wrong")
+    if next == 0 { return 55 }
+    if !answerBool(rig, OWNER, unlock, true) || step(rig) != login_module.PENDING { return 56 }
+    if !answerBool(rig, OWNER, next, false) || step(rig) != login_module.DENIED { return 57 }
+    // The bus's own reply to an Unlock is no answer of the service.
+    const third = untilUnlock(rig, "wrong")
+    if third == 0 { return 58 }
+    if !answerBool(rig, BUS, third, true) { return 59 }
+    const result = step(rig)
+    if result == login_module.ALLOWED || result == login_module.PENDING { return 60 }
+    shut(rig)
+    return 0
+}
+
+// The service answers after the lock stopped waiting for it: its "true"
+// is not the next attempt's.
+fn late(rig: *Rig) -> u8 {
+    if !open(rig) { return 70 }
+    const first = untilUnlock(rig, SECRET)
+    if first == 0 { return 71 }
+    // Five seconds and no answer.
+    var waited: usize = 0
+    var result = login_module.PENDING
+    while waited < 70 && result == login_module.PENDING {
+        _ = std.time.sleepNanoseconds(100000000)
+        result = login_module.step(rig.*.login)
+        waited += 1
+    }
+    if result != login_module.UNAVAILABLE || waited < 45 { return 72 }
+    if login_module.pending(rig.*.login) { return 73 }
+    // Now it comes; the person meanwhile typed a wrong one.
+    if !answerBool(rig, OWNER, first, true) { return 74 }
+    if begin(rig, "wrong") != login_module.PENDING { return 75 }
+    if step(rig) != login_module.PENDING { return 76 }
+    const asked = called(rig, "GetNameOwner", "", "")
+    if asked == 0 || !answerName(rig, BUS, asked, OWNER) || step(rig) != login_module.PENDING { return 77 }
+    const second = called(rig, "Unlock", "tester", "wrong")
+    if second == 0 || second == first { return 78 }
+    if !answerBool(rig, OWNER, first, true) || step(rig) != login_module.PENDING { return 79 }
+    if !answerBool(rig, OWNER, second, false) || step(rig) != login_module.DENIED { return 80 }
+    shut(rig)
+    return 0
+}
+
+// No answer that is one: errors, a name that is nobody's, the bus gone.
+fn failures(rig: *Rig) -> u8 {
+    // The owner answers with an error.
+    if !open(rig) { return 90 }
+    var unlock = untilUnlock(rig, SECRET)
+    if unlock == 0 || !answerError(rig, OWNER, unlock) || step(rig) != login_module.UNAVAILABLE { return 91 }
+    // The bus does (the service is gone).
+    unlock = untilUnlock(rig, SECRET)
+    if unlock == 0 || !answerError(rig, BUS, unlock) || step(rig) != login_module.UNAVAILABLE { return 92 }
+    // An answer that is no boolean.
+    unlock = untilUnlock(rig, SECRET)
+    if unlock == 0 || !answerName(rig, OWNER, unlock, "true") || step(rig) != login_module.UNAVAILABLE { return 93 }
+    // The bus names nobody: the password is wiped unsent, the bus is
+    // opened anew next time.
+    if begin(rig, SECRET) != login_module.PENDING { return 94 }
+    var asked = called(rig, "GetNameOwner", "", "")
+    if asked == 0 || !answerError(rig, BUS, asked) || step(rig) != login_module.UNAVAILABLE { return 95 }
+    if !wiped(secretOf(rig), CAPACITY) || login_module.descriptor(rig.*.login) != -1 { return 96 }
+    ipc.disconnect(rig.*.bus, std.heap.allocator())
+
+    // A name that is no connection's (no ':').
+    if !open(rig) { return 97 }
+    if begin(rig, SECRET) != login_module.PENDING { return 98 }
+    asked = called(rig, "GetNameOwner", "", "")
+    if asked == 0 || !answerName(rig, BUS, asked, "org.mlx.Login") || step(rig) != login_module.UNAVAILABLE { return 99 }
+    if !wiped(secretOf(rig), CAPACITY) { return 100 }
+    ipc.disconnect(rig.*.bus, std.heap.allocator())
+
+    // The bus goes while the owner's name is waited for, and while the
+    // answer is.
+    if !open(rig) { return 101 }
+    if begin(rig, SECRET) != login_module.PENDING { return 102 }
+    ipc.disconnect(rig.*.bus, std.heap.allocator())
+    if step(rig) != login_module.UNAVAILABLE || !wiped(secretOf(rig), CAPACITY) || login_module.pending(rig.*.login) { return 103 }
+    if login_module.descriptor(rig.*.login) != -1 { return 104 }
+    if !open(rig) { return 105 }
+    if untilUnlock(rig, SECRET) == 0 { return 106 }
+    ipc.disconnect(rig.*.bus, std.heap.allocator())
+    if step(rig) != login_module.UNAVAILABLE || login_module.pending(rig.*.login) { return 107 }
+    if login_module.descriptor(rig.*.login) != -1 { return 108 }
+    return 0
+}
+
+// One attempt at a time.
+fn second(rig: *Rig) -> u8 {
+    if !open(rig) { return 110 }
+    const unlock = untilUnlock(rig, "wrong")
+    if unlock == 0 { return 111 }
+    var other: [CAPACITY]u8 = undefined
+    const bytes: [*]u8 = &other
+    var index: usize = 0
+    while index < CAPACITY {
+        other[index] = if index < SECRET.length { SECRET[index] } else { 0 }
+        index += 1
+    }
+    if login_module.begin(rig.*.login, "tester", bytes, SECRET.length, CAPACITY) != login_module.PENDING { return 112 }
+    if !wiped(bytes, CAPACITY) { return 113 }
+    // Nothing more was sent, and the first attempt's answer is the one.
+    var message: ipc.Message = undefined
+    if ipc.next(rig.*.bus, &message, 50) { return 114 }
+    if !answerBool(rig, OWNER, unlock, false) || step(rig) != login_module.DENIED { return 115 }
+    // Nothing to check is no attempt.
+    if begin(rig, "") != login_module.DENIED || login_module.pending(rig.*.login) { return 116 }
+    shut(rig)
+    return 0
+}
+
+pub fn main() -> u8 {
+    const allocator = std.heap.allocator()
+    const memory = allocator.alloc(@sizeOf(Rig), 16)
+    const loginMemory = allocator.alloc(@sizeOf(Login), 16)
+    if memory == null || loginMemory == null { return 2 }
+    const rig: *Rig = unsafe { @ptrCast(*Rig, memory.?) }
+    rig.*.login = unsafe { @ptrCast(*Login, loginMemory.?) }
+    var failed = plain(rig)
+    if failed != 0 { return failed }
+    failed = forged(rig)
+    if failed != 0 { return failed }
+    failed = failures(rig)
+    if failed != 0 { return failed }
+    failed = second(rig)
+    if failed != 0 { return failed }
+    failed = late(rig)
+    if failed != 0 { return failed }
+    return 13
+}

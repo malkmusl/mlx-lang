@@ -4,6 +4,8 @@
 #   tests/347_base64_runtime.mlx        std.base64 (RFC 4648 section 10)
 #   tests/348_md5_blake2_runtime.mlx    std.md5 (RFC 1321 A.5) and
 #                                       std.blake2 (RFC 7693, the KAT)
+#   tests/1042_md5_blake2_paths_runtime.mlx  both in the processor's
+#                                       words and in Mlx, the same
 #   tests/349_sha2_runtime.mlx          std.sha2's SHA-224 and SHA-384
 #                                       (FIPS 180-4's examples)
 #   tests/350_math_helpers_runtime.mlx  std.math's min, max, clamp,
@@ -79,6 +81,8 @@
 #   tests/366_jpeg_decode_runtime.mlx   std.jpeg's decoder: sampling,
 #                                       progressive, grey, CMYK, restarts,
 #                                       EXIF orientation, damage
+#   tests/1043_jpeg_video_rows_runtime.mlx  std.jpeg's encodeFrame: the rows
+#                                       by tasks, the bytes of encode()
 #   tests/661_jpeg_saved_markers_runtime.mlx  std.jpeg: 100000 saved
 #                                       APP1 markers kept in order, quickly
 #   tests/416_mp4_demux_runtime.mlx     std.mp4: plain and fragmented MP4 files,
@@ -642,8 +646,45 @@
 #                                       last value, cancel, attended
 #                                       across a close, never run by
 #                                       the loop
+#   tests/1000_fs_tree_steps_runtime.mlx  std.fs's trees in steps: a copy,
+#                                       a move and a removal counted and
+#                                       ended in the middle
+#   tests/1001_file_jobs_runtime.mlx    the desktop's file work beside a
+#                                       loop: requests in their order,
+#                                       stopped, closed on, the trash
+#   tests/1002_filemanager_visible_range_runtime.mlx  the file manager
+#                                       draws from the first visible item
+#   tests/1004_folder_reading_runtime.mlx  a folder read by a task, in
+#                                       parts or whole
+#   tests/1003_thumbs_task_runtime.mlx  the desktop's thumbnails made by
+#                                       a task: the cache, the marks,
+#                                       the bound, a changed folder
+#   tests/1030_codemap_parse_side_by_side_runtime.mlx
+#                                       tools/codemap/index.mlx: a tree's
+#                                       files parsed side by side, the
+#                                       index as if one after the other
+#   tests/1031_observatory_scene_bands_runtime.mlx
+#                                       projects/observatory/scene.mlx: the
+#                                       map drawn in bands of rows, the
+#                                       picture one thread draws
+#   tests/1032_observatory_disk_look_runtime.mlx
+#                                       projects/observatory/disk.mlx: the
+#                                       look at the files' times beside
+#                                       the window, the walk's answer
 #   tests/962_task_pool_storm_runtime.mlx  everything at once, and the
 #                                       process's end in it
+#   tests/1010_ipc_pending_runtime.mlx  a reply taken when it is there:
+#                                       the table of what is pending
+#   tests/1011_display_ask_runtime.mlx  the Display page's request to the
+#                                       compositor, not waited for
+#   tests/1012_terminal_moves_runtime.mlx  std.terminal's cells moved by
+#                                       blocks, as one at a time
+#   tests/1013_editor_lines_runtime.mlx  the desktop's editor: line starts
+#                                       kept at an edit, text moved by blocks
+#   tests/1014_lock_answers_runtime.mlx  the lock's question to the login
+#                                       service against a bus the test plays
+#   tests/1015_sound_recheck_runtime.mlx  the Sound page's word to the
+#                                       server at its due time, not before
 #   tests/963_task_deque_runtime.mlx    the pool's deque under thieves
 #   tests/964_task_one_processor_runtime.mlx  std.task on it: its park
 #   tests/965_task_outcomes_runtime.mlx  protocol from outside, what scopes
@@ -681,6 +722,18 @@
 #                                       variable replaced while pointed at
 #   tests/959_shared_heap_cache_runtime.mlx  std.shared.heap's cache of
 #                                       free blocks a thread
+#   tests/1040_flate_blocks_runtime.mlx  std.flate.blocks: deflate in
+#                                       independent blocks by tasks
+#   tests/1050_nebula_jobs_runtime.mlx  Nebula's files written and read
+#     by tasks beside the window (projects/nebula/app/jobs.mlx)
+#   tests/1052_nebula_file_actions_beside_runtime.mlx  Nebula's File menu
+#     while a file is written or read (Close, Quit, Save again, Cancel)
+#   tests/1053_nebula_save_while_painting_runtime.mlx  documents written
+#     by a task while edits drawn by chance go on: the file as at the order
+#   tests/1051_app_icons_beside_runtime.mlx  the launcher's icons made by
+#     a task, from the icon cache first (projects/desktop/shared/app_icons.mlx)
+#   tests/1041_png_save_tasks_runtime.mlx  std.png.saveFile of a picture
+#                                       filtered and compressed by tasks
 #   tests/387_hash_map_runtime.mlx      std.HashMap, std.AutoHashMap,
 #   tests/388_array_list_runtime.mlx    std.StringHashMap, std.ArrayList and
 #   tests/389_hash_set_runtime.mlx      std.AutoHashSet under the leak check
@@ -783,6 +836,7 @@ run() {
 }
 run 347_base64_runtime "base64, base64url, base32, base32hex, base16 and hex"
 run 348_md5_blake2_runtime "MD5 and BLAKE2b, plain, keyed and in pieces"
+run 1042_md5_blake2_paths_runtime "MD5 and BLAKE2b in the processor's words and in Mlx: the same, whole and in pieces"
 run 349_sha2_runtime "SHA-224 and SHA-384 (and SHA-1, SHA-256, SHA-512)"
 run 350_math_helpers_runtime "min, max, clamp, absolute, sqrt and smoothstep"
 run 447_math_inverse_runtime "sign, lerp, fmod, hypot, atan, atan2, asin, acos, sinh, cosh, tanh and powr: signed zeros, infinities and NaN, values against the correctly rounded doubles, identities over sweeps, fmod against the integers' remainder"
@@ -815,6 +869,7 @@ run 691_png_icon_file_runtime "an icon read at a path another program names: onl
 run 662_png_text_inflate_limit_runtime "a zTXt text inflated only up to the chunk memory limit as libpng does: 7999000 bytes read quietly, 8001000 \"zTXt: truncated\""
 run 366_jpeg_decode_runtime "JPEG images (4:2:0, progressive 4:2:2, grey, CMYK, restarts) decoded as libjpeg decodes them; EXIF orientation; damage"
 run 841_image_words_runtime "PNG, JPEG and WebP: the size from a file's first bytes, premultiplied words whole and at 1/2, 1/4 and 1/8, a file cut short, an animation's frames one at a time"
+run 1043_jpeg_video_rows_runtime "JPEG video frames with their rows coded by tasks: the bytes of one thread, whole, a band, one row; no arena, no heap left"
 run 661_jpeg_saved_markers_runtime "100000 empty APP1 segments saved, all of them in order, in well under two seconds of processor time; the list afresh after a reset"
 run 367_webp_decode_runtime "WebP images (lossy, lossless, alpha, animated) decoded as libwebp decodes them; incremental rows; damage; encoding"
 run 930_webp_transform_ranges_runtime "VP8's inverse transforms against libwebp's plain ones on coefficients of every size a file can ask for"
@@ -869,6 +924,12 @@ run 942_http_parameters_of_any_length_runtime "parameters longer than the room f
 run 383_mime_xml_text_runtime "media types by a file's extension and first bytes as GIO guesses; XML text escaped four ways and names checked as Name, NCName, QName, Nmtoken"
 run 384_crypto_mpi_rsa_runtime "integers of any size: hex, signed division both ways, powm, gcd, inverses, primes; RSA private keys: PKCS #1 and PSS signatures, OAEP and PKCS #1 encryption against Python's values, a key generated"
 run 385_flate_gzip_runtime "gzip files written and read in pieces, two members as one, a plain file as it is, trailing data left, damaged and truncated members refused"
+run 1040_flate_blocks_runtime "deflate in independent blocks by tasks: every length around a block's and a round's edges in each format read back whole, the joined check values right, one block or less as std.flate.compress, a stream in odd pieces as the buffer, the same bytes with one worker and with all"
+run 1041_png_save_tasks_runtime "a picture of more than a block written as a PNG by tasks, RGBA and RGB with a stride of its own, read back as it was; the same file with one worker"
+run 1050_nebula_jobs_runtime "Nebula's files written and read beside the window: a save writes the document as it was when asked, painted on meanwhile; a place that cannot be written and a cancelled save leave the file that was there; one file at a time, the same one asked twice written once; an autosave gives way; a broken and a missing file say what they said; the end waits for the file; no tile left"
+run 1052_nebula_file_actions_beside_runtime "Nebula's File menu while a file is written or read: Save returns at once and writes the picture as it was, Close and Quit wait for the file and ask when it was painted on since, a file that cannot be written keeps its document, Save twice writes the newer, Cancel leaves the file; Open brings the document when it is read, a damaged file its dialog; a task's end is for the document and image it was asked for, not for one made since at its place; Save and Revert at once, Open and a save over the file: in the order asked"
+run 1053_nebula_save_while_painting_runtime "Nebula's documents made by chance and written by a task while edits drawn by chance go on (fills, strokes, undo and redo, layers added, removed, merged, rotated, the image rotated and cropped): the file is byte for byte the one written in place at the order, in OpenRaster, KRA and PNG; the document ends the same with and without; as many tiles in use"
+run 1051_app_icons_beside_runtime "the launcher's icons made beside the loop: none read when asked for, the pixels loadIcon gives, a letter kept where there is no picture; from the cache the second time, a changed file made anew, cache files cut short not believed, the newer of two askings wins, a pipe as an icon is not opened"
 run 931_inflate_copy_runtime "an inflater copied at every byte of its stream goes on as the stream itself does"
 run 932_deflate_tune_chain_runtime "deflate tuned to chains of 0 to 3 makes streams that inflate again; the bound of nearly 2^64 bytes goes round as zlib's"
 run 933_inflate_prime_runtime "bits given to an inflater before its input are not given back as the input's bytes"
@@ -1115,6 +1176,20 @@ run 996_work_beside_close_runtime "work beside a loop ended from outside: a slee
 run 997_work_beside_wake_runtime "the wake of work beside a loop: works that spawned nothing have no thread and no descriptor; forty thousand posts while the loop is busy are one wake, every value in order; few wakes beside the values when the loop takes meanwhile; nothing posted, not ready; two loops' works apart, one closed and the other's work as it is; the handle waited on beside a pipe"
 run 998_work_beside_use_runtime "what a window does with its slow work, in both shapes the interface could have had: a directory of some nine hundred names read by a task in parts of 64 and a picture decoded at once, taken by the loop from places; gone on to another directory twenty times before the first was read, the second alone shown; what is no picture and no directory as failures; closed half read; the same reading with completion calls"
 run 999_work_beside_edges_runtime "work beside a loop at its edges: the end of a work taken once and after its last value, two thousand times against the task; a cancelled place ends what it holds at once, a thousand works replaced while they post leave nothing; works closed by their own close attended still when spawned on again (waited, posted); work begun from another's delivery fifty deep; a failure after posts; with every thread of the pool asleep the next work is not run by the spawning call and is delivered when one comes back"
+run 1000_fs_tree_steps_runtime "std.fs's trees in steps: a tree with a file of 9 MiB, a link and folders in folders copied step by step is what copyTree makes, files and bytes counted, the large file in several steps; ended in the middle of a file or between two, nothing at the target and the source whole; a copy into its own source through a link or with .. in the path not begun; a move on one file system done at once, to another one copied and only then removed; a removal counted, ended early"
+run 1001_file_jobs_runtime "the desktop's file work beside a loop (projects/desktop/shared/transfers.mlx): a tree copied by a task with its progress, second names, two requests in their order, one stopped in its first path and one after it, works closed during a copy, a move, failures counted, the trash"
+run 1002_filemanager_visible_range_runtime "the file manager's visible range from the scroll position: the items a drawing begins and ends with are the ones a walk over all 16,384 finds, grid and list, at every scroll position near the top and the end"
+run 1003_thumbs_task_runtime "the desktop's thumbnails beside a loop (projects/desktop/shared/thumbs.mlx): a picture made by a task and read back from the cache, no picture and a 400-megapixel header marked and not decoded, a batch of twelve ended by a changed folder, a picture replaced while the task reads it and a file that became a picture after its mark asked for again, the works closed on a batch"
+run 1004_folder_reading_runtime "a folder read beside a loop (projects/filemanager-shared/reading.mlx): 3,000 files, a folder, a program and two links read whole in one part and as they come with the first 256 first, a path that is no folder said so, asked again only the newest reading taken, the works closed during a reading"
+run 1010_ipc_pending_runtime "a call whose reply is taken when it is there (std.ipc.pending, std.ipc's expect, take and overdue): the table alone with the time handed in (found by its serial once, overdue in the order of the times, an asker gone takes its calls, a purpose asked again, a full table, a call put back); over a channel: three calls sent and none waited for, the answers in the service's order each with its purpose and asker, a signal between them handed over, a reply to a serial never asked passed over, the answer for an asker that went passed over, nothing there answered at once, a call never answered overdue after its patience and not before, the service gone"
+run 1011_display_ask_runtime "the settings program's Display page asks the compositor for a mode without waiting (display.mlx's begin and step against compositor/mode_change.mlx's listener): begin back at once with the request sent, nothing came while the compositor is at it, the answer when it gives one (set; not set with its reason), one request at a time, a silent compositor ended by the clock and one that went at once"
+run 1012_terminal_moves_runtime "std.terminal's cells moved by blocks, against a screen the test keeps a cell at a time, at chance: lines scrolled up and down in a scroll region, lines and characters put in and taken out by one and by many, on rows shorter and longer than the blocks a copy moves; every cell after every step, and the history the lines leave into, read back through the view once its ring has wrapped"
+run 1013_editor_lines_runtime "the desktop's editor keeps its line starts up to date at an edit and moves its text by blocks, against a text kept a byte at a time and the lines a reading of the whole text finds, at chance: selections of every size replaced, deleted and typed over, new lines, tabs, backspaces, undo and redo, more lines than the table holds, a text that does not fit"
+run 1014_lock_answers_runtime "the lock's question to the login service, taken when it is there (lock/login.mlx's begin and step), against a bus the test plays: the owner named by the bus, the Unlock to it, true allows and false denies, the password in no buffer once it went; true with the serials to come before anything was asked, before the owner is named and after, from another connection, and the owner named by somebody else, passed over; the service's true to the attempt before (answered twice, answered after five seconds of silence) not the next attempt's; errors, a name that is no connection's, the bus gone in the middle; a second password while one is checked wiped unsent"
+run 1015_sound_recheck_runtime "control's Sound page tells the server to ask the bus again a fifth of a second after a permission was switched, by a due time and not a sleep: not said before its time however often the tick looks, said once it has come, waited out and said by a window that closes meanwhile, nothing waited for when nothing is owed"
+run 1030_codemap_parse_side_by_side_runtime "the code index of a tree whose 97 files are read and parsed side by side is the index of the same files read one after the other: numbers in the walk's order, tokens, nodes, declarations and uses; a file of 2.6 MB; a file known before; a folder of five"
+run 1031_observatory_scene_bands_runtime "Observatory's map drawn on the processor in bands of rows, several at a time, is word for word the picture one thread draws: spheres, glows and lines at chance, a short last band, a view cut by the picture's edge, a small one, an empty one, the background as a tile; nothing outside the view written"
+run 1032_observatory_disk_look_runtime "Observatory's look at the disk beside its window (the newest time of 200 files and their folders, how many are there) answers what the walk on the calling thread answers: nothing to wait on before the first look, no second look while one is under way, a file written later, one taken away, a folder's time alone; a look forgotten answers nothing and the next one does; closed with 40,000 names under way"
 run 910_resonance_system_runtime "what resonance asks of the system it runs on (projects/desktop/audio/system.mlx) through the loop it runs on (dbus.loop), built for the host: a period timer readable by its token and not before its period; however the reads fall, what it says it fired adds up to the periods that passed by the clock (none early, none lost, a pause of several periods caught up in one read); what fired before timerTaken dropped; two timers apart; closed, nothing wakes the loop; no period no timer, a period past the clock's end one that never comes; INT and TERM on the stop handle, each said once; who holds something the process that has it open, by its name from /proc, cut to the room given, nobody what nobody has; ALSA's cards and PulseAudio apps Linux's"
 run 786_compositor_lock_hotkey_runtime "the compositor's lock hotkey under keyboard-shortcuts-inhibit (windows.mlx, keyboardKey, built for the host): a window that took the hotkeys gets Super and the other hotkeys, the lock hotkey still runs the locker and does not reach the window, Super does not stay held; without an inhibitor as ever"
 run 890_card_canvas_kernels_runtime "Voyager's card canvas's kernels (projects/webkit/port/mlx/card), compiled by our Vulkan driver's shader compiler and run in the interpreter of the card's words, word for word the processor's reference: the sprite for every alpha, the quad through maps at chance with edges, masks and matrices, the blur against three boxes run"
