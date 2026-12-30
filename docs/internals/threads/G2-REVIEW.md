@@ -1303,7 +1303,7 @@ The rule (SMART-THREADS.md 4.4 "28.", LANG's L12a): the capture table's
 second row takes a LOCAL value when it is a `const` borrow of an owner.
 Read as the plan writes it, "in the borrow walk's existing form", the rule
 had ten holes. Each question below was asked before the row was built,
-with a program for it in `tests/threads/view_probes.txt` (67 programs; the
+with a program for it in `tests/threads/view_probes.txt` (69 programs; the
 suite `tests/run_borrows.sh` compiles and runs them at two levels), and the
 longer ones in `task_reads_list_runtime`, `view_captures_runtime`,
 `e6008_capture_view`, `e7006_capture_view` and `e7006_capture_given_view`.
