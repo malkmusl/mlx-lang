@@ -86,6 +86,42 @@ processors give:
 | a scene of 1,500 primitives at 1400 x 900, the least of six frames | 940 to 1,080 ms | 360 to 620 ms |
 | this repository in the window, the frame log's raster time, the middle frame (7 and 11 frames) | 722 ms | 445 ms |
 
+## Watching the disk: the look is beside the window
+
+Every two seconds Observatory asks the file system for the time of every
+file it has read and of every folder they lie in, and reads the code
+again when the newest time or the number of files is another than it
+saw. For this repository that is 4,921 files and 468 folders, a
+status call each: 52 to 170 ms of the window's thread every two seconds
+on Linux with a warm cache (the same walk, fourteen runs on the shared
+machine, a load of 16); on brixOS, where each is a call to the file
+service, it was not measured. The look is now a task beside the window
+([`projects/observatory/disk.mlx`](../../projects/observatory/disk.mlx),
+`std.task`'s `Works` and `Work`): the window's thread copies the names
+(445 KB: 1.4 to 3 ms, up to 31 ms when it was put aside meanwhile, same
+runs) and takes the answer at `EVENT_WORK` (`tabs.diskLooked`); itself
+it asks only for the files of the open tabs. In a window on a tree of
+794 files the window's thread made some 950 status calls for each look
+before and none after (`strace -f`, calls counted by thread between two
+readings of the code). No second look begins while one is under way; a
+look that is under way when the code is read again answers nothing
+(`disk.forget`), because its files are those of before; the window's
+close cancels it and waits for its end. The two walks that
+`buildIndex` makes itself, before and after it resolves, are part of
+reading the code and stay where that is.
+
+The works are a module variable of `disk.mlx`, as the files program has
+its own: a record with owners inside `Codemap`, or a pointer to one, puts
+the whole state under the rules of a record that holds owners (MLX-E6008
+in every function that takes a view of it). The test is
+`tests/1032_observatory_disk_look_runtime.mlx` (in
+`tests/run_std_modules.sh`): the look beside against the walk on the
+calling thread on a tree of 200 files with times set by hand, a file
+written later, one taken away, a folder's time alone, a look forgotten,
+and a close with 40,000 names under way; in the window,
+`tools/check_observatory.sh`'s step 7 (nothing read again while nothing
+changes, once after a file is written) now goes through the task.
+
 ## Observatory read this repository again for ever
 
 Not a matter of tasks, but found on the way and mended first: see
@@ -121,6 +157,4 @@ The layout's rounds were tried in pieces (each point's push through the
 octree is a sum of its own; the result was the same bit for bit) and
 taken back: three rounds each way on this repository gave 2,102, 2,310
 and 2,490 ms on one thread against 2,243, 2,162 and 3,247 ms in pieces
-on the shared machine, no gain that could be shown. Watching the disk
-(a status call a file every two seconds) took 16 of 3,168 samples of a
-run on this repository on Linux and was left as it is.
+on the shared machine, no gain that could be shown.

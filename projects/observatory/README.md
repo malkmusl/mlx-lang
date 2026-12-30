@@ -31,7 +31,10 @@ in the status bar. There is nothing to read again by hand: files changed
 on disk (by Git, another editor or a save) are read again by themselves.
 (Every two seconds the app looks at the times of the files it has read
 and of their folders, and compares them with what it saw when it had read
-the code: all the files, those that only an import reaches too.)
+the code: all the files, those that only an import reaches too. The look
+is a task beside the window, [`disk.mlx`](disk.mlx): some 5,400 status
+calls for this repository that the window's thread does not make; it
+asks only for the files of the open tabs.)
 
 At the top of the sidebar, *Programs* is the explorer, as an IDE has
 one: the program shown (a click lists them all to choose from) and under
@@ -806,7 +809,8 @@ of popping up.
   std.math's sines, roots and clamping), makes the frame's primitives and places labels
   so none covers another; [`navigation.mlx`](navigation.mlx) (reading,
   selecting, searching), [`input.mlx`](input.mlx), [`drawing.mlx`](drawing.mlx)
-  and [`detail.mlx`](detail.mlx) (the panels), [`tabs.mlx`](tabs.mlx),
+  and [`detail.mlx`](detail.mlx) (the panels), [`tabs.mlx`](tabs.mlx)
+  with [`disk.mlx`](disk.mlx) (the look at the files' times, a task),
   [`editor_view.mlx`](editor_view.mlx) and [`assist.mlx`](assist.mlx) (the
   editor), [`lists.mlx`](lists.mlx), [`filters.mlx`](filters.mlx),
   [`project.mlx`](project.mlx) and [`actions.mlx`](actions.mlx) (the
