@@ -176,6 +176,7 @@ runs task_error_handled_runtime
 runs task_cancel_before_start_runtime
 runs task_arena_runtime
 traps task_joined_twice_trap "std.task: a task was joined that had been joined already"
+traps task_joined_long_ago_trap "std.task: a task was joined that had been joined already"
 
 # ---------------------------------------------------------------------------
 # The loops, against the same work done one after another.
