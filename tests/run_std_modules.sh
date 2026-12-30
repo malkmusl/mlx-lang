@@ -4,6 +4,8 @@
 #   tests/347_base64_runtime.mlx        std.base64 (RFC 4648 section 10)
 #   tests/348_md5_blake2_runtime.mlx    std.md5 (RFC 1321 A.5) and
 #                                       std.blake2 (RFC 7693, the KAT)
+#   tests/1042_md5_blake2_paths_runtime.mlx  both in the processor's
+#                                       words and in Mlx, the same
 #   tests/349_sha2_runtime.mlx          std.sha2's SHA-224 and SHA-384
 #                                       (FIPS 180-4's examples)
 #   tests/350_math_helpers_runtime.mlx  std.math's min, max, clamp,
@@ -752,6 +754,7 @@ run() {
 }
 run 347_base64_runtime "base64, base64url, base32, base32hex, base16 and hex"
 run 348_md5_blake2_runtime "MD5 and BLAKE2b, plain, keyed and in pieces"
+run 1042_md5_blake2_paths_runtime "MD5 and BLAKE2b in the processor's words and in Mlx: the same, whole and in pieces"
 run 349_sha2_runtime "SHA-224 and SHA-384 (and SHA-1, SHA-256, SHA-512)"
 run 350_math_helpers_runtime "min, max, clamp, absolute, sqrt and smoothstep"
 run 447_math_inverse_runtime "sign, lerp, fmod, hypot, atan, atan2, asin, acos, sinh, cosh, tanh and powr: signed zeros, infinities and NaN, values against the correctly rounded doubles, identities over sweeps, fmod against the integers' remainder"
