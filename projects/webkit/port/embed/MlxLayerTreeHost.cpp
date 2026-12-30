@@ -312,16 +312,13 @@ private:
         : DisplayRefreshMonitor(displayID)
         , m_observer([this](MonotonicTime) { return tick(); })
     {
-        // As WebDisplayRefreshMonitor, ticks more after the last asked for:
-        // a client that wants fewer frames than the display has (30 a
-        // second, the fewest WebCore asks for by ticks) lets those between
-        // its own pass, and without more it would wait for ever, scheduled,
-        // for its next update. One at 60 a second; at 240 seven (with one,
-        // a page's first update never came).
-        unsigned rate = MlxDisplayLink::framesPerSecond();
+        // As WebDisplayRefreshMonitor: one tick more after the last asked
+        // for. A client that wants fewer frames than the others (30 a
+        // second) lets the tick between its own pass, and without another
+        // it would wait for ever, scheduled, for its next update.
         {
             Locker locker { lock() };
-            setMaxUnscheduledFireCount(rate > 60 ? rate / 30 - 1 : 1);
+            setMaxUnscheduledFireCount(1);
         }
         MlxDisplayLink::singleton().add(m_observer);
     }
@@ -335,55 +332,54 @@ private:
         return m_running.load();
     }
 
-    // A tick that finds the main thread still in the refresh of the one
-    // before (an update that takes longer than a frame of the display's) is
-    // not lost, as DisplayRefreshMonitor would have it: if the next refresh
-    // is asked for when that one ends, it is late, and comes then
-    // (refreshLate), not at the tick after. However many ticks passed, one
-    // refresh: never more refreshes than ticks. (Asked for before the tick
-    // or after: most pages call requestAnimationFrame at the end of a
-    // callback that takes its time.)
+    // On a display faster than the page's updates (60 a second) only the
+    // ticks they come with are passed on, every other one at 120: any other
+    // would use up the request, and the monitor's count of ticks nobody
+    // asked for, without an update of it; then the clock stops with the
+    // page still waiting, and no animation frame ever comes again. A tick
+    // that finds the main thread still in the refresh of the one before (an
+    // update that takes longer than a frame of the display's) is not lost,
+    // as DisplayRefreshMonitor would have it: if the next refresh is asked
+    // for when that one ends, it is late, and comes then (refreshLate), not
+    // at the tick after. However many ticks passed, one refresh: never more
+    // refreshes than ticks. (Asked for before the tick or after: most pages
+    // call requestAnimationFrame at the end of a callback that takes its
+    // time.)
     void displayLinkFired(const DisplayUpdate& update) final
     {
+        if (!update.relevantForUpdateFrequency(m_preferredFramesPerSecond.load()))
+            return;
         {
             Locker locker { lock() };
             if (!isPreviousFrameDone() && !mlxChainIsSerial()) {
-                if (!m_ticksKept++)
-                    m_firstKept = update.updateIndex;
+                m_kept = update;
                 MLX_CHAIN("link", "tick: the main thread is in the refresh before, this one is kept");
             } else {
                 // (A tick kept until now is this one's past: its refresh
                 // would be a second one in the same frame.)
-                m_ticksKept = 0;
+                m_kept = std::nullopt;
                 MLX_CHAIN("link", "tick%s", isScheduled() ? ": refresh sent to the main thread" : " (no refresh asked for)");
             }
         }
         DisplayRefreshMonitor::displayLinkFired(update);
     }
 
+    void adjustPreferredFramesPerSecond(FramesPerSecond framesPerSecond) final
+    {
+        m_preferredFramesPerSecond = framesPerSecond;
+    }
+
     // The refresh of a tick kept, once the main thread is through with the
-    // one before: of the first tick kept that a client wants (at 120 a
-    // second a page's updates come with every other tick; with one it does
-    // not want, the request would be used up, no update made of it, and
-    // the page stand still). None of them wanted: the request stands, and
-    // the next tick answers it. A task of its own for the main thread: the
-    // window's turn is between the two, with the frame of the update just
-    // made and the input that came during it.
+    // one before. A task of its own for the main thread: the window's turn
+    // is between the two, with the frame of the update just made and the
+    // input that came during it.
     void refreshLate()
     {
         std::optional<DisplayUpdate> late;
         {
             Locker locker { lock() };
-            unsigned kept = std::exchange(m_ticksKept, 0);
-            if (!kept || !isScheduled() || !isPreviousFrameDone())
-                return;
-            unsigned rate = MlxDisplayLink::framesPerSecond();
-            for (unsigned i = 0; i < std::min(kept, rate) && !late; ++i) {
-                DisplayUpdate update { (m_firstKept + i) % rate, rate };
-                if (update.relevantForUpdateFrequency(maxClientPreferredFramesPerSecond().value_or(rate)))
-                    late = update;
-            }
-            if (!late)
+            late = std::exchange(m_kept, std::nullopt);
+            if (!late || !isScheduled() || !isPreviousFrameDone())
                 return;
             setIsScheduled(false);
             setIsPreviousFrameDone(false);
@@ -415,10 +411,10 @@ private:
     MlxDisplayLinkObserver m_observer;
     std::atomic<bool> m_running { false };
     unsigned m_updateIndex { 0 };
-    // The ticks kept for a late refresh, and the first one's index. (Under
-    // lock().)
-    unsigned m_ticksKept { 0 };
-    unsigned m_firstKept { 0 };
+    // The most frames a second a client wants (the main thread's to set).
+    std::atomic<FramesPerSecond> m_preferredFramesPerSecond { FullSpeedFramesPerSecond };
+    // The tick kept for a late refresh. (Under lock().)
+    std::optional<DisplayUpdate> m_kept;
 };
 
 // ---------------------------------------------------------------------------

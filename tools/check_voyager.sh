@@ -109,8 +109,8 @@
 #      its tiles and its frame within one tick); unseen.html, whose
 #      animation frames change nothing in view, rests at a third of the
 #      rate at most, and runs faster again after a click; on a display of
-#      120 and of 240 frames a second (MLX_REFRESH_RATE) the page's
-#      animation frames come all the same;
+#      120 and of 240 frames a second (MLX_REFRESH_RATE) a page whose
+#      main thread is busy (busy.html) keeps its animation frames;
 #  24. WebGL (M8): projects/voyager/tests/webgl.html's canvas, a triangle
 #      turning on green drawn from requestAnimationFrame (ANGLE on Vulkan,
 #      the drawing buffer read back into the canvas' layer each frame),
@@ -916,17 +916,19 @@ for prevent in 0 1; do
 done
 echo "ok   a wheel over a listener that may prevent it: the first step is the page's and the rest scroll at once; a page that prevents hears every step first ($cancelable of $heard) and nothing scrolls"
 # 23b3: a display faster than the page's updates (MLX_REFRESH_RATE: 60
-# updates a second with every second tick, with every fourth): a tick that
-# is not one of the page's uses up no request of its, or no animation frame
-# ever comes again.
+# updates a second with every second tick, with every fourth), and a main
+# thread other tasks keep busy (busy.html): a tick that is not one of the
+# page's uses up no request of its, one that is and finds the main thread
+# busy is not the last, or no animation frame ever comes again.
 for display in 120 240; do
-    write_runner "$work/voyager-display" repaint.html MLX_REFRESH_RATE=$display MLX_TRACE_COMPOSITOR=2
-    printf 'wait 7000\nclose\n' > "$work/display.script"
+    write_runner "$work/voyager-display" busy.html MLX_REFRESH_RATE=$display MLX_TRACE_COMPOSITOR=2
+    printf 'wait 9000\nclose\n' > "$work/display.script"
     run_scenario display "$work/display.script" "$work/voyager-display"
     log=$work/voyager.log
-    raf=$(grep -o "^voyager: title raf:[0-9]*" "$log" | cut -d: -f3 | sort -n | tail -1)
-    (( ${raf:-0} >= 30 )) || { cat "$log" >&2; fail "the page stood still on a display of $display frames a second (${raf:-no} animation frames a second)"; }
-    echo "ok   on a display of $display frames a second a page repainting from script has $raf animation frames a second"
+    seconds=$(grep -o "^voyager: title busy:[0-9]*" "$log" | cut -d: -f3 | tr '\n' ' ')
+    least=$(tr ' ' '\n' <<< "$seconds" | sed '/^$/d' | sort -n | head -1)
+    (( $(wc -w <<< "$seconds") >= 3 && ${least:-0} >= 5 )) || { cat "$log" >&2; fail "the page stood still on a display of $display frames a second (animation frames in each second: ${seconds:-none})"; }
+    echo "ok   on a display of $display frames a second a page with a busy main thread keeps its animation frames (in each second: ${seconds% })"
 done
 # (The trace of the last: a frame that is ready goes into the window before
 # WebCore's loop turns, but never two without a turn between them, or a

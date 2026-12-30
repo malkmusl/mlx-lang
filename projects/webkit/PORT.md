@@ -1183,42 +1183,43 @@ What WebKit has for compositing, and what the port takes:
   painted, and from then on the next update may run; where WebKitGTK's
   `LayerTreeHost::didComposite` is told after the frame's painting and
   before its swap, this is one step earlier, and safe for the same reason:
-  what the compositor paints from then on is its own (`CoordinatedSceneState`'s
-  committed layers, read by its thread alone; pending state is the main
-  thread's, under the layers' locks). One ahead at most: the update after
-  the next waits (`m_isWaitingForRenderer`) until the compositor has taken
-  the next, so no queue grows; an update that is ready while a frame paints
-  has its frame begun as that one ends (`beginNextUpdatesFrameLocked`), not
-  after a turn of the queue. `Page::didCompleteRenderingUpdateDisplay`
-  keeps its meaning: called when the update's frame is painted and handed
-  over (`didCompositeRenderingUpdate`). The clock: an update that became due
-  while the one before was not yet taken runs at once when it is, not at the
-  next tick; a tick that finds the main thread busy with the last refresh
-  is kept, not dropped (`MlxDisplayRefreshMonitor::displayLinkFired`,
-  `refreshLate`: if a refresh is asked for when the one before is done,
-  before the tick or, as most pages do, at the end of a long callback, it
-  runs once, however many ticks passed, as the main thread's next task: the
-  window's turn is between the two, so input is heard and the frame just
-  made is shown), so `requestAnimationFrame` keeps the display's rhythm: one callback a
-  refresh, no more than one a tick over time. The kept refresh is of a tick
-  that the page's updates come with: on a display faster than 60 a second
-  they come with every other tick or fewer (`relevantForUpdateFrequency`),
-  and one of another tick would use the request up without an update, and
-  the page stand still; for the same reason the clock goes on for as many
-  ticks after the last asked for as lie between two updates. Voyager
-  shows a frame before it turns WebCore's loop again (`showFrameFirst` in
-  engine.cpp: the window's frame-ready event is answered first; one turn
-  at most held back, then WebCore's loop turns before another frame goes
-  first, however fast they come), since the next update now sits in that
-  loop when a frame becomes ready. Resize, a hidden page, a compositor
-  changed (CPU and card), forced dark mode, video, WebGL and canvas layers
-  go through the same take as before: their state is committed with the
-  update's. Two things that were rare with one step after the other are
-  the chain's to keep apart. A frame for a video's
-  picture alone, between an update and its frame (its tiles still painted)
-  or in the middle of one, takes the layers' damage with it, and the
-  update's frame would show nothing of what changed: the damage is kept
-  and is the update's frame's again (`oweDamage`, `payDamageOwed`;
+  what the compositor paints from then on is its own
+  (`CoordinatedSceneState`'s committed layers, read by its thread alone;
+  pending state is the main thread's, under the layers' locks). One ahead
+  at most: the update after the next waits (`m_isWaitingForRenderer`)
+  until the compositor has taken the next, so no queue grows; an update
+  that is ready while a frame paints has its frame begun as that one ends
+  (`beginNextUpdatesFrameLocked`), not after a turn of the queue.
+  `Page::didCompleteRenderingUpdateDisplay` keeps its meaning: called when
+  the update's frame is painted and handed over
+  (`didCompositeRenderingUpdate`). The clock: an update that became due
+  while the one before was not yet taken runs at once when it is, not at
+  the next tick; a tick that finds the main thread busy with the last
+  refresh is kept, not dropped
+  (`MlxDisplayRefreshMonitor::displayLinkFired`, `refreshLate`: if a
+  refresh is asked for when the one before is done, before the tick or, as
+  most pages do, at the end of a long callback, it runs once, however many
+  ticks passed, as the main thread's next task: the window's turn is
+  between the two, so input is heard and the frame just made is shown), so
+  `requestAnimationFrame` keeps the display's rhythm: one callback a
+  refresh, no more than one a tick over time. On a display faster than 60
+  a second only the ticks the page's updates come with are passed on,
+  every other one at 120 (`relevantForUpdateFrequency`): any other would
+  use up the page's request, or the count of ticks nobody asked for after
+  which the clock stops, without an update of it, and the page would stand
+  still for good. Voyager shows a frame before it turns WebCore's loop
+  again (`showFrameFirst` in engine.cpp: the window's frame-ready event is
+  answered first; one turn at most held back, then WebCore's loop turns
+  before another frame goes first, however fast they come), since the next
+  update now sits in that loop when a frame becomes ready. Resize, a
+  hidden page, a compositor changed (CPU and card), forced dark mode,
+  video, WebGL and canvas layers go through the same take as before: their
+  state is committed with the update's. Two things that were rare with one
+  step after the other are the chain's to keep apart. A frame for a
+  video's picture alone, between an update and its frame (its tiles still
+  painted) or in the middle of one, takes the layers' damage with it, and
+  the update's frame would show nothing of what changed: the damage is
+  kept and is the update's frame's again (`oweDamage`, `payDamageOwed`;
   tests/beside.html). And a WebGL canvas on the GPU's compositor has three
   textures: the one drawn into, the one handed over with the last update,
   and the one before, which the compositor may still be painting its frame
