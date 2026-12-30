@@ -4,6 +4,12 @@
 // dependency on dbus-daemon or libdbus. Account data is copied out of the
 // receive buffer before another message can replace it. A Login call's
 // body and both outgoing buffers are overwritten once sent.
+//
+// Nothing the greeter's window asks here is waited for: `askUsers` and
+// `beginLogin` send the question, the connection (`descriptor`) is a watch
+// of the window's loop, and `step` takes what came (std.ipc's expect, take
+// and overdue). The login service holds a refused password back for two
+// seconds, and the window goes on drawing meanwhile.
 const std = @import("std")
 const ipc = @import("std.ipc")
 const system_end = @import("../shared/system_end.mlx")
@@ -17,6 +23,22 @@ pub const MAX_USERS: usize = 64
 pub const LOGIN_UNAVAILABLE: u8 = 0
 pub const LOGIN_DENIED: u8 = 1
 pub const LOGIN_STARTED: u8 = 2
+// beginLogin: sent, the answer comes through `step`.
+pub const LOGIN_PENDING: u8 = 3
+
+// What `step` found: nothing yet, the accounts (in `users`; or that they
+// could not be had), or the login's answer (in `result`).
+pub const TOOK_NOTHING: u8 = 0
+pub const TOOK_USERS: u8 = 1
+pub const TOOK_NO_USERS: u8 = 2
+pub const TOOK_LOGIN: u8 = 3
+
+const ASKED_USERS: u32 = 1
+const ASKED_LOGIN: u32 = 2
+// How long each answer is waited for (milliseconds): the accounts, and a
+// login (the service's two seconds for a "no", and its queue).
+const USERS_PATIENCE: usize = 5000
+const LOGIN_PATIENCE: usize = 10000
 
 pub const User = struct {
     name: [64]u8
@@ -35,6 +57,8 @@ pub const Service = struct {
     client: ipc.Client
     connected: bool
     environment: [*][*]const u8
+    // The questions that have no answer yet.
+    calls: ipc.Calls
 }
 
 fn bytesAt(address: usize) -> [*]u8 { unsafe { return @ptrFromInt([*]u8, address) } }
@@ -96,6 +120,7 @@ pub fn parseUsers(body: [*]const u8, length: usize, users: *Users) -> bool {
 pub fn init(service: *Service, environment: [*][*]const u8) -> void {
     service.*.connected = false
     service.*.environment = environment
+    ipc.pending.init(&service.*.calls)
 }
 
 // The system bus's address: DBUS_SYSTEM_BUS_ADDRESS's unix:path=, else
@@ -106,6 +131,8 @@ fn clientOf(service: *Service) -> *ipc.Client { unsafe { return @ptrCast(*ipc.Cl
 
 pub fn connect(service: *Service) -> bool {
     if service.*.connected { ipc.disconnect(clientOf(service), std.heap.allocator()) }
+    // (What the old connection was asked is nobody's any more.)
+    ipc.pending.init(&service.*.calls)
     service.*.connected = ipc.connectClient(clientOf(service), std.heap.allocator(), busPath(service))
     return service.*.connected
 }
@@ -117,15 +144,88 @@ pub fn close(service: *Service) -> void {
 
 fn noBody() -> [*]const u8 { unsafe { return @ptrCast([*]const u8, "") } }
 
-// ListUsers() -> a(ssss): the accounts a person may log in as.
-pub fn listUsers(service: *Service, users: *Users) -> bool {
-    users.*.count = 0
+// The connection to watch while a question is open (-1: none).
+pub fn descriptor(service: *Service) -> isize {
+    return if service.*.connected { ipc.descriptorOfClient(clientOf(service)) } else { -1 }
+}
+
+// Whether a question has no answer yet (the loop ticks while one has, for
+// the time after which it counts as unanswered).
+pub fn waiting(service: *const Service) -> bool { return ipc.pending.waiting(&service.*.calls) > 0 }
+
+// ListUsers() -> a(ssss): asks for the accounts a person may log in as.
+// False when the question could not be sent; else `step` says TOOK_USERS
+// or TOOK_NO_USERS.
+pub fn askUsers(service: *Service) -> bool {
     if !service.*.connected && !connect(service) { return false }
     const client = clientOf(service)
     const serial = ipc.call(client, NAME, PATH, INTERFACE, "ListUsers", "", noBody(), 0)
+    return ipc.expect(&service.*.calls, serial, ASKED_USERS, 0, USERS_PATIENCE)
+}
+
+// Takes what came, without waiting: one finished question each call
+// (TOOK_NOTHING when none is; call again until then). The accounts are
+// copied into `users`, a login's answer into `result`.
+pub fn step(service: *Service, users: *Users, result: *u8) -> u8 {
+    if !service.*.connected { return TOOK_NOTHING }
+    const client = clientOf(service)
     var reply: ipc.Message = undefined
-    if serial == 0 || !ipc.waitReply(client, serial, &reply, 5000) || reply.kind != ipc.REPLY || !std.text.same(reply.signature, "a(ssss)") { return false }
-    return parseUsers(ipc.bodyOf(client, &reply), reply.bodyLength, users)
+    var call: ipc.Asked = undefined
+    var taken = ipc.take(client, &service.*.calls, &reply, &call)
+    while taken != ipc.TAKEN_NOTHING {
+        if taken == ipc.TAKEN_ANSWER {
+            if call.purpose == ASKED_USERS {
+                if reply.kind == ipc.REPLY && std.text.same(reply.signature, "a(ssss)") && parseUsers(ipc.bodyOf(client, &reply), reply.bodyLength, users) { return TOOK_USERS }
+                users.*.count = 0
+                return TOOK_NO_USERS
+            }
+            result.* = LOGIN_UNAVAILABLE
+            if reply.kind == ipc.REPLY && std.text.same(reply.signature, "b") {
+                var reading = ipc.reader(ipc.bodyOf(client, &reply), reply.bodyLength)
+                const accepted = ipc.readBool(&reading)
+                if !reading.failed { result.* = if accepted { LOGIN_STARTED } else { LOGIN_DENIED } }
+            }
+            return TOOK_LOGIN
+        }
+        // A signal or a call: not the greeter's business; what it carried
+        // is closed.
+        var index: usize = 0
+        while index < reply.descriptors {
+            const carried = ipc.descriptorOf(client, index)
+            if carried >= 0 { ipc.closeDescriptor(carried) }
+            index += 1
+        }
+        taken = ipc.take(client, &service.*.calls, &reply, &call)
+    }
+    // The bus went, or a question is older than its time.
+    var late = ipc.overdue(&service.*.calls, &call)
+    if !late && client.*.closed && ipc.pending.waiting(&service.*.calls) > 0 {
+        late = ipc.pending.overdue(&service.*.calls, 18446744073709551615, &call)
+    }
+    if !late { return TOOK_NOTHING }
+    if call.purpose == ASKED_USERS {
+        users.*.count = 0
+        return TOOK_NO_USERS
+    }
+    result.* = LOGIN_UNAVAILABLE
+    return TOOK_LOGIN
+}
+
+// The accounts, waited for (a program with nothing else to do meanwhile).
+pub fn listUsers(service: *Service, users: *Users) -> bool {
+    users.*.count = 0
+    if !askUsers(service) { return false }
+    var result: u8 = LOGIN_UNAVAILABLE
+    while true {
+        const took = step(service, users, &result)
+        if took == TOOK_USERS { return true }
+        if took == TOOK_NO_USERS { return false }
+        if took == TOOK_NOTHING {
+            const left = ipc.patience(&service.*.calls)
+            _ = ipc.waitReady(descriptor(service), false, if left < 0 { 0 } else { left })
+        }
+    }
+    return false
 }
 
 // Restart() or PowerOff() (`kind`: system_end's RESTART or SHUT_DOWN):
@@ -145,9 +245,11 @@ fn wipe(bytes: [*]u8, length: usize) -> void {
     }
 }
 
-// Login(user, password, session) -> b: whether the session started. The
+// Login(user, password, session) -> b: asks for the session. The
 // password is wiped from every buffer once the call is sent.
-pub fn login(service: *Service, user: []const u8, password: []const u8, session: []const u8) -> u8 {
+// LOGIN_PENDING: `step` brings the answer (whether the session started);
+// LOGIN_UNAVAILABLE: the question could not be sent.
+pub fn beginLogin(service: *Service, user: []const u8, password: []const u8, session: []const u8) -> u8 {
     if !service.*.connected && !connect(service) { return LOGIN_UNAVAILABLE }
     const client = clientOf(service)
     var body: [1024]u8 = undefined
@@ -166,10 +268,22 @@ pub fn login(service: *Service, user: []const u8, password: []const u8, session:
     wipe(bodyBytes, 1024)
     wipe(client.*.out, ipc.MAX_MESSAGE)
     wipe(ipc.connectionOf(client).*.output, ipc.MAX_MESSAGE)
-    var reply: ipc.Message = undefined
-    if serial == 0 || !ipc.waitReply(client, serial, &reply, 10000) || reply.kind != ipc.REPLY || !std.text.same(reply.signature, "b") { return LOGIN_UNAVAILABLE }
-    var reading = ipc.reader(ipc.bodyOf(client, &reply), reply.bodyLength)
-    const accepted = ipc.readBool(&reading)
-    if reading.failed { return LOGIN_UNAVAILABLE }
-    return if accepted { LOGIN_STARTED } else { LOGIN_DENIED }
+    if !ipc.expect(&service.*.calls, serial, ASKED_LOGIN, 0, LOGIN_PATIENCE) { return LOGIN_UNAVAILABLE }
+    return LOGIN_PENDING
+}
+
+// The same, waited for.
+pub fn login(service: *Service, user: []const u8, password: []const u8, session: []const u8) -> u8 {
+    var result = beginLogin(service, user, password, session)
+    if result != LOGIN_PENDING { return result }
+    var users: Users = undefined
+    while true {
+        const took = step(service, &users, &result)
+        if took == TOOK_LOGIN { return result }
+        if took == TOOK_NOTHING {
+            const left = ipc.patience(&service.*.calls)
+            _ = ipc.waitReady(descriptor(service), false, if left < 0 { 0 } else { left })
+        }
+    }
+    return LOGIN_UNAVAILABLE
 }
