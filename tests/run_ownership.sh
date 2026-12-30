@@ -484,7 +484,8 @@ for level in -O0 -O2; do
     while IFS=: read -r line rest; do
         wanted=$((wanted + 1))
         words=${rest#*// expect }
-        grep -qE "^$frames:$line:[0-9]+: error: " <<< "$output" && grep -F "$frames:$line:" <<< "$output" | grep -qF "error: $words" || missing+=" $line"
+        said=$(grep -E "^$frames:$line:[0-9]+: error: " <<< "$output" || true)
+        [[ "$said" == *"error: $words"* ]] || missing+=" $line"
     done < <(grep -n '// expect MLX-E6011' "$frames")
     said=$(grep -c ': error: ' <<< "$output" || true)
     if [[ $status -eq 10 && -z "$missing" && $wanted -gt 0 && $said -eq $wanted ]]; then
