@@ -1999,6 +1999,19 @@ neither, PlatformMlx defines the platform half itself:
   window.
 - **An end.** A load WebCore drops cancels its stream at once (HTTP/2), or
   closes its connection (HTTP/1.1).
+- **Pings** (`navigator.sendBeacon`, `<a ping>`, reports of a violated
+  policy: the loader strategy's `startPingLoad`) have no loader and go by
+  `MlxNetwork::fetch`, so a page that goes away right after it sent one
+  does not take it back. JSON to another origin is asked for first (the
+  CORS preflight) and not sent on elsewhere by a redirect
+  (tests/network's beacon.html).
+- **A media file** (`<video src>` without a media source) is asked for
+  without WebCore keeping its bytes: the player has them, and the memory
+  cache would answer a second player of the URL while that one still
+  asks, before it listens. Such an element never got its file and held
+  the page's load event till it was found stalled, three seconds
+  (tests/media.html in tools/check_voyager.sh's part 26; www.bild.de's
+  consent script does it).
 - **Checked** by tools/check_webkit_mlx_network.sh (41 of 41):
   tests/network/crowd.html loads three hundred scripts, then sixty short
   answers beside an endless one that it reads slowly and drops, from

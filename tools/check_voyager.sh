@@ -997,6 +997,7 @@ printf 'wait 5000\nshot %s\nwait 2000\nshot %s\nwait 2000\nshot %s\nwait 2000\ns
 run_scenario media "$work/media.script" "$work/voyager-media"
 log=$work/voyager.log
 grep -q "^voyager: title media:playing" "$log" || { cat "$log" >&2; fail "the video did not start playing (no media:playing title)"; }
+grep -q "^voyager: title media:again" "$log" || { cat "$log" >&2; fail "a second player of the same file did not get it (no media:again title)"; }
 ended=$(grep -o "^voyager: title media:ended:[0-9]*" "$log" | tail -1 | cut -d: -f4)
 [[ -n "$ended" ]] && (( ended >= 5 && ended <= 7 )) || { cat "$log" >&2; fail "the video did not end at its 6 s (${ended:-no end})"; }
 playing_shot media || fail "the page was not green while the video played"
