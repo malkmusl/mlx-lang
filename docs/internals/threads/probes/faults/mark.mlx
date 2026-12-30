@@ -1,0 +1,507 @@
+// Faults without the kernel's one lock, part (1): a change of a space
+// under the lock against faults that are made without it
+// (docs/internals/threads/FAULTS.md, "The mark and the claim").
+//
+// One space, one page of it in an anonymous region, its entry empty. Three
+// processors:
+//
+//   actor 0, the change (memory_unmap, then memory_map at the same place,
+//     each in a hold of the lock G of its own): G taken; the space
+//     claimed: the bar set (memory.bar), then every other processor's mark
+//     read until none names the space; the region taken out; the page's
+//     entry dropped when there is one (its frame freed); G let go, and the
+//     bar with it. Then the same for the new mapping: the region is there
+//     again, of a new generation, and its page must read zeros.
+//   actors 1 and 2, threads of the process that touch the page: without G
+//     the processor's mark set, then the bar read; barred: the mark
+//     cleared and the old way (below); else the region read, the entry
+//     read, the entry written by a compare-exchange from empty to the
+//     processor's own cleared frame, and the mark cleared. Whoever finds
+//     the region gone, or the bar, goes the old way: G taken, the space
+//     claimed as a change claims it, region and entry read, the entry
+//     written, G let go.
+//
+// What must hold: an entry that is there was made under the region as it
+// is now (STALE otherwise: a page where the program has no mapping, or a
+// page of the mapping before in the new one, which reads its old bytes);
+// no entry is written over (OVERWRITTEN: the frame under it is lost, and
+// what a thread wrote to it); every frame is in its stock, in the entry,
+// or freed by the change, once (LOST); and nobody waits for ever
+// (deadlock). The rules, each taken away by a variant the model must
+// then fail:
+//   MARK_THEN_BAR   a fault sets its mark, then reads the bar, with a
+//                   locked instruction between (variant: the read first,
+//                   what a store held in the buffer allows)
+//   BAR_THEN_MARKS  a claim sets the bar, then reads the marks, the same
+//                   (variant: the read first)
+//   WAIT_MARKS      a claim waits until no mark names the space (variant:
+//                   it goes on at once)
+//   UNMARK_LAST     a fault clears its mark after its last write to the
+//                   space (variant: before the entry is written)
+//   ENTRY_BY_CAS    a fault without G writes an entry by compare-exchange
+//                   from empty (variant: a plain store after the read)
+//   OLD_WAY_CLAIMS  a fault made with G claims the space before it writes
+//                   (variant: it holds G alone)
+//   DIVERT_UNMARKS  a fault that goes the old way clears its mark before
+//                   it asks for G (variant: it keeps it until the end)
+// MARK_THEN_BAR and UNMARK_LAST are taken away twice: with one fault (the
+// change then drops its page too early, or not at all) and with two (a
+// fault that holds G then writes over the other's entry first).
+// Bound: one unmap and one map, two faults, every interleaving;
+// sequentially consistent (a missing fence is the reversed order it
+// allows). Not covered: the frames' stocks (stock.mlx), tables that are
+// not there (table.mlx), a second space (the bar then names every space:
+// more faults go the old way, none goes wrong by it).
+//
+// Exits 13 when every run found what it must, 2 otherwise.
+const bootstrap = @import("../../../../../std/bootstrap/root.mlx")
+const linux = bootstrap.linux
+
+const W: usize = 20
+const ACTORS: usize = 3
+
+const G: usize = 0
+const BAR: usize = 1
+const MARK: usize = 2      // MARK + i, i = 1, 2 (word 2 unused)
+const REGION: usize = 5    // its generation: 1, 0 (unmapped), 2
+const ENTRY: usize = 6     // 0, or the frame (1, 2) + 4 * the generation
+const CPC: usize = 7
+const FPC: usize = 7       // FPC + i
+const GEN: usize = 9       // GEN + i: the region as the fault read it
+const STOCK: usize = 11    // STOCK + i: its frame is in its stock
+const FREED: usize = 13    // FREED + i: the change freed the frame
+const REPORT: usize = 15   // REPORT + i: the program's fault was said
+const WON: usize = 17      // WON + i: whether its compare-exchange took
+
+const STALE: usize = 2
+const OVERWRITTEN: usize = 3
+const LOST: usize = 4
+
+var markThenBar = true
+var barThenMarks = true
+var waitMarks = true
+var unmarkLast = true
+var entryByCas = true
+var oldWayClaims = true
+var divertUnmarks = true
+// Whether the second thread touches the page too.
+var both = true
+// How often a claim found a mark set and waited (a good run's window).
+var met: usize = 0
+
+fn verdict(code: usize) -> []const u8 {
+    if code == 0 { return "nothing" }
+    if code == STALE { return "a page made under a mapping that is gone" }
+    if code == OVERWRITTEN { return "an entry written over" }
+    if code == LOST { return "a frame lost or held twice" }
+    if code == 5 { return "a deadlock" }
+    return "the table full"
+}
+
+fn start(s: *[W]usize) -> void {
+    var k: usize = 0
+    while k < W {
+        s.*[k] = 0
+        k += 1
+    }
+    s.*[REGION] = 1
+    s.*[STOCK + 1] = 1
+    s.*[STOCK + 2] = 1
+    if !both { s.*[FPC + 2] = 20 }
+}
+
+fn marksClear(s: *[W]usize, but: usize) -> bool {
+    var i: usize = 1
+    while i <= 2 {
+        if i != but && s.*[MARK + i] != 0 { return false }
+        i += 1
+    }
+    return true
+}
+
+// The page as it must be in every state: made under the region as it is
+// (but between the two writes of one change, the region's and the
+// entry's).
+fn sound(s: *[W]usize) -> usize {
+    if s.*[ENTRY] != 0 && s.*[CPC] != 4 && s.*[ENTRY] / 4 != s.*[REGION] { return STALE }
+    return MOVED
+}
+
+fn change(s: *[W]usize, alt: usize) -> usize {
+    if alt != 0 { return STAY }
+    const pc = s.*[CPC]
+    if pc == 0 || pc == 6 {
+        if s.*[G] != 0 { return STAY }
+        s.*[G] = 1
+        s.*[CPC] = pc + 1
+    } else if pc == 1 || pc == 7 {
+        // (As proposed: the bar, then the marks. The variant reads the
+        // marks until it sees none, and sets the bar after that.)
+        if !barThenMarks && !marksClear(s, 0) { return STAY }
+        if barThenMarks { s.*[BAR] = 1 }
+        s.*[CPC] = pc + 1
+    } else if pc == 2 || pc == 8 {
+        if barThenMarks {
+            if waitMarks && !marksClear(s, 0) {
+                met += 1
+                return STAY
+            }
+        } else {
+            s.*[BAR] = 1
+        }
+        s.*[CPC] = pc + 1
+    } else if pc == 3 {
+        s.*[REGION] = 0
+        s.*[CPC] = 4
+    } else if pc == 4 {
+        if s.*[ENTRY] != 0 {
+            s.*[FREED + (s.*[ENTRY] & 3)] += 1
+            s.*[ENTRY] = 0
+        }
+        s.*[CPC] = 5
+    } else if pc == 9 {
+        s.*[REGION] = 2
+        s.*[CPC] = 10
+    } else if pc == 5 || pc == 10 {
+        s.*[BAR] = 0
+        s.*[G] = 0
+        s.*[CPC] = pc + 1
+    } else {
+        return STAY
+    }
+    return sound(s)
+}
+
+fn fault(s: *[W]usize, i: usize, alt: usize) -> usize {
+    if alt != 0 { return STAY }
+    const pc = s.*[FPC + i]
+    var to: usize = 0
+    if pc == 0 {
+        if markThenBar {
+            s.*[MARK + i] = 1
+            to = 1
+        } else {
+            to = if s.*[BAR] != 0 { @intCast(usize, 10) } else { @intCast(usize, 2) }
+        }
+    } else if pc == 1 {
+        to = if s.*[BAR] != 0 { @intCast(usize, 10) } else { @intCast(usize, 3) }
+    } else if pc == 2 {
+        s.*[MARK + i] = 1
+        to = 3
+    } else if pc == 3 {
+        s.*[GEN + i] = s.*[REGION]
+        to = if s.*[REGION] == 0 { @intCast(usize, 10) } else { @intCast(usize, 4) }
+    } else if pc == 4 {
+        if s.*[ENTRY] != 0 {
+            to = 6
+        } else {
+            if !unmarkLast { s.*[MARK + i] = 0 }
+            to = 5
+        }
+    } else if pc == 5 {
+        if s.*[ENTRY] == 0 || !entryByCas {
+            if s.*[ENTRY] != 0 { return OVERWRITTEN }
+            s.*[ENTRY] = i + 4 * s.*[GEN + i]
+            s.*[STOCK + i] = 0
+        }
+        to = 6
+    } else if pc == 6 {
+        s.*[MARK + i] = 0
+        to = 20
+    } else if pc == 10 {
+        if divertUnmarks { s.*[MARK + i] = 0 }
+        to = 11
+    } else if pc == 11 {
+        if s.*[G] != 0 { return STAY }
+        s.*[G] = 1 + i
+        to = if oldWayClaims { @intCast(usize, 12) } else { @intCast(usize, 14) }
+    } else if pc == 12 {
+        s.*[BAR] = 1
+        to = 13
+    } else if pc == 13 {
+        if !marksClear(s, i) { return STAY }
+        to = 14
+    } else if pc == 14 {
+        s.*[GEN + i] = s.*[REGION]
+        s.*[WON + i] = if s.*[ENTRY] == 0 { @intCast(usize, 1) } else { @intCast(usize, 0) }
+        to = 15
+    } else if pc == 15 {
+        if s.*[GEN + i] == 0 {
+            s.*[REPORT + i] = 1
+        } else if s.*[WON + i] != 0 {
+            if s.*[ENTRY] != 0 { return OVERWRITTEN }
+            s.*[ENTRY] = i + 4 * s.*[GEN + i]
+            s.*[STOCK + i] = 0
+        }
+        to = 16
+    } else if pc == 16 {
+        s.*[MARK + i] = 0
+        s.*[BAR] = 0
+        s.*[G] = 0
+        to = 20
+    } else {
+        return STAY
+    }
+    s.*[FPC + i] = to
+    return sound(s)
+}
+
+fn step(s: *[W]usize, actor: usize, alt: usize) -> usize {
+    if actor == 0 { return change(s, alt) }
+    return fault(s, actor, alt)
+}
+
+fn ended(s: *[W]usize) -> usize {
+    if s.*[CPC] != 11 || s.*[FPC + 1] != 20 || s.*[FPC + 2] != 20 { return 5 }
+    var i: usize = 1
+    while i <= 2 {
+        const mapped: usize = if s.*[ENTRY] != 0 && s.*[ENTRY] & 3 == i { 1 } else { 0 }
+        if s.*[STOCK + i] + mapped + s.*[FREED + i] != 1 { return LOST }
+        i += 1
+    }
+    return 0
+}
+
+fn configure() -> void {
+    markThenBar = true
+    barThenMarks = true
+    waitMarks = true
+    unmarkLast = true
+    entryByCas = true
+    oldWayClaims = true
+    divertUnmarks = true
+    both = true
+}
+
+pub fn main() -> u8 {
+    var good = true
+    configure()
+    met = 0
+    if !run("every rule", 0) { good = false }
+    say("    (a claim waited for a mark in ")
+    sayNumber(met)
+    say(" steps tried)\n")
+    if met == 0 { good = false }
+    configure()
+    markThenBar = false
+    both = false
+    if !run("MARK_THEN_BAR off, one fault", STALE) { good = false }
+    configure()
+    markThenBar = false
+    if !run("MARK_THEN_BAR off, two faults", OVERWRITTEN) { good = false }
+    configure()
+    barThenMarks = false
+    if !run("BAR_THEN_MARKS off", STALE) { good = false }
+    configure()
+    waitMarks = false
+    if !run("WAIT_MARKS off", STALE) { good = false }
+    configure()
+    unmarkLast = false
+    both = false
+    if !run("UNMARK_LAST off, one fault", STALE) { good = false }
+    configure()
+    unmarkLast = false
+    if !run("UNMARK_LAST off, two faults", OVERWRITTEN) { good = false }
+    configure()
+    entryByCas = false
+    if !run("ENTRY_BY_CAS off", OVERWRITTEN) { good = false }
+    configure()
+    oldWayClaims = false
+    if !run("OLD_WAY_CLAIMS off", OVERWRITTEN) { good = false }
+    configure()
+    divertUnmarks = false
+    if !run("DIVERT_UNMARKS off", 5) { good = false }
+    if good {
+        say("faults, the mark and the claim: every run as expected\n")
+        _ = unsafe { linux.syscall1(231, 13) }
+        return 13
+    }
+    say("faults, the mark and the claim: a run NOT as expected\n")
+    _ = unsafe { linux.syscall1(231, 2) }
+    return 2
+}
+
+// ---- The explorer (the same in each model of this directory) ----------
+//
+// Every state the model can reach from its start is visited once, depth
+// first: at each state every actor's next step is tried, its main step
+// (alt 0) and its other one (alt 1: an interrupt taken, or a flush asked
+// of it answered in a loop that answers). A step answers STAY (it cannot
+// be made now: a lock taken, an answer not come), MOVED, or a violation's
+// code. A state where no step can be made is an end: `ended` says whether
+// it is a good one (every actor done, nothing left behind) or a deadlock,
+// a lost wake. States are told apart by a 64-bit fingerprint of their
+// words (hash compaction: two states with one fingerprint would count as
+// one; at the sizes below the chance is below 10^-6, and it can only hide
+// a state, never invent a violation). On a violation the steps that led
+// to it are printed, actor.alt each.
+
+const STAY: usize = 0
+const MOVED: usize = 1
+const DEPTH: usize = 400
+const TABLE: usize = 4194304
+
+var stack: [DEPTH][W]usize = undefined
+var tried: [DEPTH]usize = undefined
+var seen: [TABLE]usize = undefined
+var states: usize = 0
+var deepest: usize = 0
+var cut: usize = 0
+var probe: [W]usize = undefined
+
+fn fingerprint(s: *[W]usize) -> usize {
+    var h: usize = 14695981039346656037
+    var k: usize = 0
+    while k < W {
+        h = (h ^ s.*[k]) *% 1099511628211
+        h = h ^ (h >> 29)
+        k += 1
+    }
+    if h == 0 { h = 1 }
+    return h
+}
+
+fn remember(s: *[W]usize) -> bool {
+    const h = fingerprint(s)
+    var at = h & (TABLE - 1)
+    while seen[at] != 0 {
+        if seen[at] == h { return false }
+        at = (at + 1) & (TABLE - 1)
+    }
+    seen[at] = h
+    states += 1
+    return true
+}
+
+// 0 when the state is good; else a violation's code.
+fn examine(d: usize) -> usize {
+    var c: usize = 0
+    while c < ACTORS * 2 {
+        probe = stack[d]
+        const r = step(&probe, c / 2, c % 2)
+        if r != STAY { return 0 }
+        c += 1
+    }
+    return ended(&stack[d])
+}
+
+fn trail(depth: usize, last: usize) -> void {
+    say("\n    steps (actor.alt):")
+    var k: usize = 0
+    while k < depth {
+        sayStep(tried[k] - 1)
+        k += 1
+    }
+    sayStep(last)
+    say("\n")
+}
+
+fn sayStep(c: usize) -> void {
+    var text: [5]u8 = undefined
+    text[0] = 32
+    text[1] = @intCast(u8, 48 + c / 2)
+    text[2] = 46
+    text[3] = @intCast(u8, 48 + c % 2)
+    _ = unsafe { linux.syscall3(1, 1, @intFromPtr(&text), 4) }
+}
+
+// Every state from the start: 0, or the first violation's code.
+fn explore() -> usize {
+    var k: usize = 0
+    while k < TABLE {
+        seen[k] = 0
+        k += 1
+    }
+    states = 0
+    deepest = 0
+    cut = 0
+    start(&stack[0])
+    _ = remember(&stack[0])
+    var r = examine(0)
+    if r != 0 {
+        trail(0, 0)
+        return r
+    }
+    var depth: usize = 0
+    tried[0] = 0
+    while true {
+        if tried[depth] >= ACTORS * 2 {
+            if depth == 0 { break }
+            depth -= 1
+            continue
+        }
+        const c = tried[depth]
+        tried[depth] += 1
+        stack[depth + 1] = stack[depth]
+        r = step(&stack[depth + 1], c / 2, c % 2)
+        if r == STAY { continue }
+        if r != MOVED {
+            trail(depth, c)
+            return r
+        }
+        if !remember(&stack[depth + 1]) { continue }
+        if states > TABLE / 4 * 3 {
+            say("    the table is full\n")
+            return 99
+        }
+        if depth + 2 >= DEPTH {
+            cut += 1
+            continue
+        }
+        depth += 1
+        if depth > deepest { deepest = depth }
+        tried[depth] = 0
+        r = examine(depth)
+        if r != 0 {
+            trail(depth - 1, tried[depth - 1] - 1)
+            return r
+        }
+    }
+    return 0
+}
+
+fn digits(value: usize, into: *[24]u8) -> usize {
+    var n = value
+    var k: usize = 24
+    while true {
+        k -= 1
+        into.*[k] = @intCast(u8, 48 + n % 10)
+        n /= 10
+        if n == 0 { break }
+    }
+    return k
+}
+
+fn say(text: []const u8) -> void { _ = unsafe { linux.syscall3(1, 1, @intFromPtr(text.pointer), text.length) } }
+
+fn sayNumber(value: usize) -> void {
+    var text: [24]u8 = undefined
+    const from = digits(value, &text)
+    _ = unsafe { linux.syscall3(1, 1, @intFromPtr(&text) + from, 24 - from) }
+}
+
+// One run of the model as configured: its name, what it must find (0 for
+// nothing), what it found. Whether the two agree.
+fn run(name: []const u8, expected: usize) -> bool {
+    say(name)
+    say(": ")
+    const found = explore()
+    say("states ")
+    sayNumber(states)
+    say(", depth ")
+    sayNumber(deepest)
+    if cut != 0 {
+        say(", cut at the depth bound ")
+        sayNumber(cut)
+    }
+    say(", found ")
+    say(verdict(found))
+    say(", expected ")
+    say(verdict(expected))
+    if found == expected {
+        say(": as expected\n")
+        return true
+    }
+    say(": NOT AS EXPECTED\n")
+    return false
+}
