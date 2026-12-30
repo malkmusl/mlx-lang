@@ -671,7 +671,9 @@ declared kind is what its callers see, and it is a trust mark; an
 undeclared function has the union of the kinds of **every function it
 calls, inside `unsafe` or not** (std's existing `unsafe` blocks, written
 for casts, hide no wait), through indirect calls by a type-based
-approximation, and of the block literals it is given. A declared
+approximation, and of the block literals it is given. The LEVEL of a lock
+goes through a declared function too, unless the call stands in `unsafe`;
+`bounded` and `kernel` are not told apart (as built, step 25). A declared
 function whose calls outside `unsafe` reach a kind other than its own is
 E7018 (a mark cannot hide a wait); what a declared function calls
 inside `unsafe` is its author's assertion, and that is the only place
