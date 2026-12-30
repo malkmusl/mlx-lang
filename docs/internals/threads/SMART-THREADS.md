@@ -7058,8 +7058,9 @@ G4-MODELS.md, F6.) Without PCID a load writes CR3 as
 today, and an answer drops pages the same way. **The tags stay off
 until this part's tests have passed on
 a processor that keeps tagged translations** (KVM or bare metal): QEMU's
-TCG empties its whole TLB at every CR3 write, whatever the tag, so in
-the QEMU set a missed mark never shows old bytes. Until then a load
+TCG empties its whole TLB at every CR3 write, and has no PCID at all as
+of 8.2.2 (leaf 1's ECX bit 17 is not in its table of what it emulates),
+so the QEMU set shows nothing of this part. Until then a load
 flushes where CPUID has PCID too. What switches them on is a setting,
 no constant, so that a machine can try them without another kernel:
 `/system/settings/translation-tags` ("As built", below).
@@ -7137,7 +7138,7 @@ big lock is held by the word calls only on the old way. A page two
 threads read on two processors, unmapped and mapped again to another
 frame while one of them is parked on the boot tables, never shows the
 old bytes, with a kernel with the tags and one without. **The tags'
-bookkeeping**, which TCG does not hide: each slot keeps the space's
+bookkeeping** (under KVM: TCG has no PCID): each slot keeps the space's
 change count as of its last drop or answer, a load without a flush
 checks that it is the space's count, and where it is not the kernel
 says "brixOS: a stale tag ..." once (console and log), a line the QEMU
@@ -7249,7 +7250,8 @@ leaves open, and where it was built another way:
   the APIC. Of the tests above, `threadtest`'s part 4 has the word calls
   and the wake lists; its cases for the flushes and the tags are not
   written. `BRIX_THREADS_TAGS=1 tools/check_brix_threads.sh` boots the
-  whole set with the tags on.
+  whole set with the tags on, where the processor has them
+  (`BRIX_THREADS_ACCEL=kvm`; QEMU's own has not).
 
 *As built, the parts together* (branch `wt-pc-kjoin`, 2026-12-30; host
 tests only). Part (3) was built while the big lock guarded every load and
@@ -7578,7 +7580,7 @@ and `64`. 5.10 and 5.13 block no step before phase D.
 | **Kernel waits on devices are polled** (the terminal and its session pair's control side, the keyboard, the mouse, `poll`, a framebuffer); waits on other objects, `child` waits included, are polled until step 27 (K5b's wake lists); from K2c only once a change | 200 Safe Threads in reads are 200 polls for each pipe write or key press until step 27, and for each key press after it |
 | **A processor loses its TLB at every switch of space** while the tags are off (a flush itself drops the pages of its range, up to 32, and a wide one is one interrupt: step 27's (3) and (4), built) | a threaded C program has a flush at every first write to a file-mapped page (shared objects after `dlopen`): such a break drops one page on each processor that runs the process, still an interrupt and its round trip; a processor without PCID still loses its TLB at every switch of space, and so does every processor until the tags are on (below) |
 | **One ready queue for all processors** under one spin lock, from step 27 until K5c, which has no date | at 64 processors every switch and every wake takes that lock; K4b splits it by class, not by processor |
-| **PCID's tags are not seen under QEMU's TCG**, which empties its whole TLB at every CR3 write | they stay off, unless `/system/settings/translation-tags` says otherwise, until step 27's tests have passed on a processor that keeps tagged translations (KVM or bare metal), which is not at hand; until then their correctness rests on G4's model (4), on test 935 (the kernel's functions against a model of such a processor) and on the kernel's checks of their bookkeeping |
+| **PCID's tags cannot run under QEMU's TCG**, which has no PCID (8.2.2) | they stay off, unless `/system/settings/translation-tags` says otherwise, until step 27's tests have passed on a processor that keeps tagged translations (KVM or bare metal), which is not at hand; until then their correctness rests on G4's model (4), on tests 935, 932 and 931 (the kernel's functions against models of such processors) and on the kernel's checks of their bookkeeping |
 | **One `wait` takes 64 items.** Thread handles share a process's 4,095 slots (K6, built: 4.1), but `wait.HandleWait.MAX` and the items' room in the thread record are what they were | programs that want more than 64 threads, or handles of any kind, among the items of one `wait` make several waits; std's threads take none. mlxlibc's poll and select of more than 64 wait on one lot of 64 at a time, 10 ms each, so a descriptor of another lot is seen up to 10 ms late and the program wakes a hundred times a second while it waits |
 | **The tables behind the handles** did not grow with K6: 32 streams, 32 channels and 32 timers in the whole system, 4,096 memory objects | one process could not hold 4,096 memory objects before K6 (63, then 254, a process); two can between them now, and `memory_object` answers `no_memory` to everyone until one lets go |
 | **aarch64** | std.task is correct and serial there until L11, which has no date (decision 5.13) |

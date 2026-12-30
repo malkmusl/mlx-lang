@@ -84,10 +84,10 @@
 # BRIX_THREADS_TAGS=1 boots with translations kept under tags (the word
 # `always` in the image's settings/translation-tags; projects/brix/
 # README.md): the kernel says so, sysinfo names every processor, and no
-# load finds a change that had not marked its tag. (QEMU's TCG drops every
-# translation at each write of CR3 whatever the tag: what runs is the
-# kernel's side of it, not a processor that keeps them. Where QEMU's
-# -cpu max has no PCID the check fails and says that.)
+# load finds a change that had not marked its tag. QEMU's own processor
+# (TCG) has no PCID as of 8.2.2: there the check stops at the first boot
+# and says that nothing can run with tags. BRIX_THREADS_ACCEL=kvm takes
+# the host's processor instead (tcg,thread=multi without it).
 # Beside its verdict each count's line says what threadtest measured,
 # for a log to hold (figures, not bounds: nothing here fails by them):
 # the entries the scheduler's passes visit a kernel entry, in
@@ -217,11 +217,15 @@ for n in "${counts[@]}"; do
     current=$n
     mkfifo "$work/input"
     : > "$work/serial.txt"
-    qemu-system-x86_64 -m $(( n > 16 ? 1024 : 512 ))M -smp "$n" -cpu max -accel tcg,thread=multi -display none -monitor none -no-reboot -serial stdio \
+    qemu-system-x86_64 -m $(( n > 16 ? 1024 : 512 ))M -smp "$n" -cpu max -accel "${BRIX_THREADS_ACCEL:-tcg,thread=multi}" -display none -monitor none -no-reboot -serial stdio \
         -kernel "$work/brix.img" < "$work/input" > "$work/serial.txt" 2>&1 &
     qemu_pid=$!
     exec 3> "$work/input"
     wait_for '^root@brix:[^#]*# $' 1 600
+    if [[ -n "${BRIX_THREADS_TAGS:-}" ]]; then
+        ! grep -aq '^brixOS: translation-tags: this processor cannot' "$work/serial.txt" || fail "-smp $n: this QEMU's -cpu max has no PCID: nothing can run with tags (BRIX_THREADS_ACCEL=kvm where the host has it)"
+        grep -aq '^brixOS: translation-tags: the processors keep the translations ' "$work/serial.txt" || fail "-smp $n: the kernel did not turn the tags on"
+    fi
     printf 'threadtest %s\r' "$scale" >&3
     wait_for '^threadtest: [0-9]* failures$' 1 "$limit"
     wait_for '^root@brix:[^#]*# $' 2 120
@@ -362,8 +366,6 @@ for n in "${counts[@]}"; do
     grep -aq '^tlmain 13$' "$work/serial.txt" || fail "-smp $n: the main thread's threadlocals were not as the image, or not one per arena"
     grep -aq '^stackhole 13$' "$work/serial.txt" || fail "-smp $n: a thread's stack ran past its hole, or its fault was not the hole's"
     if [[ -n "${BRIX_THREADS_TAGS:-}" ]]; then
-        ! grep -aq '^brixOS: translation-tags: this processor cannot' "$work/serial.txt" || fail "-smp $n: QEMU's -cpu max has no PCID: nothing ran with tags"
-        grep -aq '^brixOS: translation-tags: the processors keep the translations ' "$work/serial.txt" || fail "-smp $n: the kernel did not turn the tags on"
         tags=$(output | grep -a "^translations kept of spaces left: on $n processors; " | tail -1) || fail "-smp $n: sysinfo does not say that $n processors keep tags"
         [[ "$tags" =~ \;\ [1-9][0-9]*\ loads\ kept\ them, ]] || fail "-smp $n: no load of a space kept what was under its tag ($tags)"
         ! grep -aq 'a stale tag' "$work/serial.txt" || fail "-smp $n: a load found a change that had not marked its tag"

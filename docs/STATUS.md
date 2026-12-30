@@ -1898,9 +1898,9 @@ wt-pc-kjoin, 2026-12-30. Host only: this kernel has not booted.
 
 - **It has not booted.** tools/check_brix_threads.sh is the first run;
   `BRIX_THREADS_TAGS=1` before it boots its image with the tags on. QEMU's
-  TCG empties its translations at every CR3 write, so with it the tags'
-  bookkeeping is checked, not a processor that keeps them: they stay off
-  until they ran on one (KVM or a machine).
+  own processor (TCG, 8.2.2) has no PCID, so that needs KVM
+  (`BRIX_THREADS_ACCEL=kvm`) or a machine: the tags stay off until they
+  ran on one.
 - threadtest has no cases of its own for the flushes and the tags (the
   plan's part 4).
 - No figure of what a kept translation or a page's flush saves.
