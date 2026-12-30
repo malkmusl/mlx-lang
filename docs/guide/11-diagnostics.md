@@ -106,6 +106,9 @@ A compile-error fixture is checked with `tests/run_error.sh`:
 | `MLX-E7010` | `InvalidClassConversion` | `tests/threads/e7010_immutable_to_mut.mlx`, `e7010_local_to_immutable.mlx`, `e7010_owned_undefined.mlx`, `e7010_undefined_pointer_to_sealed.mlx` |
 | `MLX-E7011` | `SharedPlacement` | `tests/threads/e7011_shared_holds_local.mlx`, `e7011_owned_pointee_local.mlx` and the other `e7011_*` fixtures |
 | `MLX-E7013` | `SealedType` | `tests/threads/e7013_sealed_literal.mlx`, `e7013_sealed_undefined.mlx`, `e7013_sealed_method.mlx`, `e7013_many_pointer_index.mlx`, `e7013_shared_allocator_literal.mlx` |
+| `MLX-E7016` | `BlockingUnderGuard` | `tests/threads/e7016_join_under_guard.mlx`, `e7016_block_under_guard.mlx`, `e7016_drop_under_guard.mlx`, `e7016_parallel_under_guard.mlx` — see [Locks and waits](../reference/memory-and-concurrency.md#locks-and-waits) |
+| `MLX-E7017` | `LockOrder` | `tests/threads/e7017_relock.mlx`, `e7017_order_through_call.mlx`, `e7017_bounded_under_leaf.mlx` |
+| `MLX-E7018` | `SiblingWaitInTask` | `tests/threads/e7018_channel_in_task.mlx`, `e7018_mark_hides_wait.mlx`, `e7018_unmarked_raw_wait.mlx` and the other `e7018_*` fixtures |
 
 ## ABI, extern, target legality (`MLX-E8xxx`)
 
