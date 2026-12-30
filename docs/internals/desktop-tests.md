@@ -363,6 +363,20 @@ window. `tools/check_audio.sh` runs it against `resonance` on the session's
 bus; after the click, the server's state must name that output and the place
 must show it as the one played to.
 
+Neither place waits for the server. Both ask for its state again and
+again (the bar every three seconds, every half second while its popup is
+open; the page every half second), and both used to wait for the answer
+on the window's own thread, the bar up to half a second and the page up
+to a whole one: a server that was busy or stopped held the clock, the
+pointer and the sliders. Now the request goes out (`std.audio.askStatus`),
+the window's loop watches the connection, and the state is taken when it
+is there (`takeStatus`). `sound_chooser topbar --stalled` and `settings
+--stalled` hold it: with the server stopped by the check, ten of the
+bar's seconds and ten of the page's ticks must take under 100 ms together
+(they took ten seconds each before, and take none now). The page's fifth
+of a second of sleep after a recording permission was switched is a due
+time its tick looks at.
+
 ## Running them
 
 Three scripts compile and run most of this page's tests, named here by their
