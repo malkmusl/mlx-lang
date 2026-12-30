@@ -1102,9 +1102,13 @@ before, locked, dead, again, after = (load(name) for name in ("before", "locked"
 teal = (30, 110, 90)
 # Locked: the lock surface over everything (the terminal's corner too).
 assert near(locked(100, 100), teal) and near(locked(10, 10), teal) and near(locked(1000, 750), teal), (locked(100, 100), locked(10, 10))
-# The locker gone: no window, only the background (the same as beside
-# the terminal before).
-assert not near(before(100, 100), before(900, 100)) and near(dead(100, 100), before(900, 100)), (before(100, 100), dead(100, 100), before(900, 100))
+# The locker gone: no window and no lock surface, only the background
+# (as it was beside the terminal before; where the terminal was, neither
+# the terminal nor the locker's colour. The default background is not one
+# colour, so a place is held against the same place).
+assert not near(dead(100, 100), before(100, 100)) and not near(dead(100, 100), teal), (before(100, 100), dead(100, 100))
+for place in ((10, 10), (900, 100), (1000, 750)):
+    assert near(dead(*place), before(*place)), (place, dead(*place), before(*place))
 assert near(again(100, 100), teal) and near(after(100, 100), before(100, 100)), (again(100, 100), after(100, 100))
 PY
 echo "ok   the session lock: only the locker shows and gets the keys; a dead locker leaves it locked; the next one unlocks"
