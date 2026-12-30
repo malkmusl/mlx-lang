@@ -438,6 +438,11 @@ a save; a file is read into an image of its own, a broken and a missing
 one say what reading them in place says; a reading given up tells its
 asker at once and the next file is read after it; the end of the program
 waits for the file being written, and no tile is left of the copies.
+Files written and read after pauses, each by a thread of the pool that
+is new (the test lets a thread without work end after 5 ms; it is a
+second otherwise), do not make the blocks out of the heap grow
+(`std.leaks`): a thread that ends keeps nothing, not its copy of the
+table of formats either (`formats.forgetList`).
 
 `tests/1052_nebula_file_actions_beside_runtime.mlx`: the File menu over
 those tasks, played with scripts (`projects/nebula/actions/file.mlx`).
@@ -453,6 +458,24 @@ picture; a cancelled save leaves the file as it was and says "Not
 saved". Open returns at once and the document comes when the file is
 read; a damaged file brings the dialog it always brought, a cancelled
 opening says "Not opened", the same file asked twice is opened once.
+What a task ends with is for the document it was asked for as it was
+then: Revert asked and the document closed while its file is read
+changes none of the documents made since, not the one that has the
+closed one's place in memory either; Save and Revert at once make the
+document what Save wrote (a file is read after the writings asked for
+before it); a file asked to be opened and saved over by another document
+before it was read opens as it was.
+
+`tests/1053_nebula_save_while_painting_runtime.mlx`: documents made by
+chance (sizes, layers of noise) and each written by a task while edits
+drawn by chance go on: fills, brush strokes, undo and redo, layers
+added, removed, merged, raised, hidden, mirrored and rotated, groups,
+clones and masks, the whole image rotated, mirrored and cropped. The
+file the task wrote is byte for byte the file the same document gave
+when written in place at the moment of the order, in OpenRaster, KRA and
+PNG; the same edits played with a file written beside them and without
+end in the same document; and as many tiles are in use afterwards.
+Arguments run more documents by hand (the first chance, how many).
 
 `tests/1051_app_icons_beside_runtime.mlx`: the launcher's icons
 (`projects/desktop/shared/app_icons.mlx`), over a data directory the test
@@ -463,9 +486,11 @@ is not asked for again. Asked again after the list was read anew, every
 icon comes from the cache (`$XDG_CACHE_HOME/mlx/icons`) and none from its
 file; an icon file that changed is made anew while the others still come
 from the cache; cache files cut short are not believed; of two askings in
-a row the newer one's icons are the list's.
+a row the newer one's icons are the list's; an entry whose icon is no
+file (a pipe nobody writes into) is not opened, keeps its letter, and
+the asking ends.
 
-All three are in `tests/run_std_modules.sh`. Nebula's own tests
+All four are in `tests/run_std_modules.sh`. Nebula's own tests
 (`projects/nebula/test.sh`) run the File menu through the same tasks: a
 program without a window waits for each file, so a script goes on with
 the file written.
