@@ -77,3 +77,21 @@ once each time that changes, and what a mode asked for came to:
 tests/492_display_page_runtime.mlx holds the page's reading of the file
 and the way it asks; tools/check_brix_modes_desktop.sh opens the page
 with the pointer on brixOS and changes the mode from it.
+
+## What the window waits for
+
+The window does not wait for another program's answer on its own thread
+where a page asks one again and again: the Display page's request to the
+compositor (above), the Sound page's state from MLX Audio and the Apps
+page's list and choices on the session bus are sent, the window's loop
+watches their connections (`std.ui.host.watch`: 1 Display, 2 Sound,
+3 Apps), and the answers are taken when they are there; one that does
+not come in its time is ended by the window's tick. The Apps page waited
+a second for the bus in every second it was shown, and two at a choice
+(`tools/check_apps_page.sh`: with the bus stopped no step of the page
+takes over 100 ms).
+
+What still waits: the Network page's calls to nexus on Linux (on brixOS
+the page reads the kernel's own word and asks nobody), the Appearance
+page's one call to the portal at a click (a second at most), and the
+first connection to a bus that is stopped (the handshake waits).
