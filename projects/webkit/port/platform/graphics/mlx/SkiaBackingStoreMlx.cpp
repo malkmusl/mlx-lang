@@ -91,6 +91,72 @@ static bool cutToClip(const SkRect& clip, SkRect& tile, SkRect& source)
     return true;
 }
 
+// Which of a layer's tiles a canvas can show at all: those that touch its
+// clip, taken once in the layer's own coordinates, and the frame's damage.
+// Plain comparisons of rectangles: asked of the canvas tile by tile
+// (quickReject), each was mapped through the matrix, and the tree behind
+// every backdrop filter is walked once more, all its tiles asked again. For
+// a layer that is moved and scaled only, the clip in its coordinates is
+// plain arithmetic too; else the canvas is asked, with the layer's matrix
+// set in it. (The clip's bounds are a little wide, and of a turned layer
+// wider: more tiles than needed are drawn then, under the clip, never
+// fewer.)
+class MlxTilesInView {
+public:
+    // CANVAS draws the layer through its own matrix, or through MATRIX
+    // after that: the one the damage is seen through.
+    MlxTilesInView(SkCanvas& canvas, const SkMatrix* matrix, const SkiaDamageRegion* damage)
+        : m_matrix(matrix ? *matrix : canvas.getLocalToDeviceAs3x3())
+        , m_damage(damage)
+        , m_plain(isPlain(m_matrix))
+    {
+        SkMatrix whole = matrix ? SkMatrix::Concat(canvas.getLocalToDeviceAs3x3(), *matrix) : m_matrix;
+        if (isPlain(whole)) {
+            auto device = canvas.getDeviceClipBounds();
+            if (!device.isEmpty()) {
+                device.outset(1, 1);
+                m_clip = SkRect::MakeLTRB((device.fLeft - whole.getTranslateX()) / whole.getScaleX(), (device.fTop - whole.getTranslateY()) / whole.getScaleY(),
+                    (device.fRight - whole.getTranslateX()) / whole.getScaleX(), (device.fBottom - whole.getTranslateY()) / whole.getScaleY());
+            }
+        } else if (matrix) {
+            SkAutoCanvasRestore restore(&canvas, true);
+            canvas.concat(*matrix);
+            m_clip = canvas.getLocalClipBounds();
+        } else
+            m_clip = canvas.getLocalClipBounds();
+    }
+
+    bool none() const { return m_clip.isEmpty(); }
+    const SkRect& clip() const { return m_clip; }
+
+    // TILE's rectangle on the device.
+    SkRect onDevice(const SkRect& tile) const
+    {
+        if (!m_plain)
+            return m_matrix.mapRect(tile);
+        float scaleX = m_matrix.getScaleX();
+        float scaleY = m_matrix.getScaleY();
+        float moveX = m_matrix.getTranslateX();
+        float moveY = m_matrix.getTranslateY();
+        return SkRect::MakeLTRB(tile.fLeft * scaleX + moveX, tile.fTop * scaleY + moveY, tile.fRight * scaleX + moveX, tile.fBottom * scaleY + moveY);
+    }
+
+    bool shows(const SkRect& tile) const
+    {
+        if (tile.fLeft >= m_clip.fRight || tile.fRight <= m_clip.fLeft || tile.fTop >= m_clip.fBottom || tile.fBottom <= m_clip.fTop)
+            return false;
+        return !m_damage || m_damage->intersects(onDevice(tile));
+    }
+
+private:
+    static bool isPlain(const SkMatrix& matrix) { return matrix.isScaleTranslate() && matrix.getScaleX() > 0 && matrix.getScaleY() > 0; }
+
+    const SkMatrix m_matrix;
+    const SkiaDamageRegion* const m_damage;
+    const bool m_plain;
+    SkRect m_clip { SkRect::MakeEmpty() };
+};
+
 void SkiaBackingStore::paintToCanvas(SkCanvas& canvas, const SkPaint& paint, const SkiaDamageRegion* damageRegion)
 {
     if (m_tiles.isEmpty())
@@ -99,14 +165,15 @@ void SkiaBackingStore::paintToCanvas(SkCanvas& canvas, const SkPaint& paint, con
     auto matrix = canvas.getLocalToDeviceAs3x3();
     auto sampling = samplingOptionsForMatrix(matrix);
     auto constraint = requiresStrictSourceConstraint(sampling) ? SkCanvas::kStrict_SrcRectConstraint : SkCanvas::kFast_SrcRectConstraint;
-    auto clip = canvas.getLocalClipBounds();
+    // (The damage, not only the clip's bounds: two damaged rectangles far
+    // apart make a clip as large as the frame.)
+    MlxTilesInView view(canvas, nullptr, damageRegion);
+    if (view.none())
+        return;
+    const auto& clip = view.clip();
     SkPaint tilePaint = paint;
     for (auto& tile : m_tiles.values()) {
-        if (canvas.quickReject(tile.rect()))
-            continue;
-        // (The damage, not only the clip's bounds: two damaged rectangles
-        // far apart make a clip as large as the frame.)
-        if (damageRegion && !damageRegion->intersects(matrix.mapRect(tile.rect())))
+        if (!view.shows(tile.rect()))
             continue;
         auto image = tile.image();
         if (!image)
@@ -128,11 +195,12 @@ void SkiaBackingStore::appendImageSetEntries(SkCanvas& canvas, const SkMatrix& c
     if (damageRegion && !ctm.invert(&inverse))
         return;
     FloatRect layer { { }, m_size };
-    SkAutoCanvasRestore restore(&canvas, true);
-    canvas.concat(ctm);
-    auto clip = canvas.getLocalClipBounds();
+    MlxTilesInView view(canvas, &ctm, damageRegion);
+    if (view.none())
+        return;
+    const auto& clip = view.clip();
     for (auto& tile : m_tiles.values()) {
-        if (canvas.quickReject(tile.rect()))
+        if (!view.shows(tile.rect()))
             continue;
         auto image = tile.image();
         if (!image)
@@ -146,7 +214,7 @@ void SkiaBackingStore::appendImageSetEntries(SkCanvas& canvas, const SkMatrix& c
             images.append(SkCanvas::ImageSetEntry(image, source, destination, matrixIndex, opacity, edges, false));
             continue;
         }
-        auto device = ctm.mapRect(destination);
+        auto device = view.onDevice(destination);
         if (!damageRegion->intersects(device))
             continue;
         damageRegion->forEachDamagedSubRect(device, destination, source, inverse, [&](const SkRect& subSource, const SkRect& subDestination) {

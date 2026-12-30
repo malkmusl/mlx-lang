@@ -904,7 +904,16 @@ What WebKit has for compositing, and what the port takes:
   the same, whatever else the frame's damage touches: a spinner in a
   dialog that blurs the whole page (1060x760) filters for 2 ms a frame
   instead of 280. What is under the backdrop is still painted, and the
-  result composited, each frame. The surfaces' memory goes from one frame
+  result composited, each frame the backdrop's area is damaged in: a
+  backdrop that the canvas shows nothing of (out of its clip, as every
+  other backdrop is while one backdrop's surface is painted, or out of the
+  frame's damage) gets no surface, and nothing is painted for it. (Before,
+  each backdrop on a page painted all those before it again, and those
+  theirs: 36 frosted boxes on a page were one frame in nine seconds, and
+  are 60 a second at 4 ms each.) Which of a layer's tiles a canvas shows is
+  found by comparing rectangles in the layer's own coordinates
+  (`MlxTilesInView` in `SkiaBackingStoreMlx.cpp`), the clip mapped there
+  once for a layer instead of every tile mapped to the device. The surfaces'' memory goes from one frame
   to the next (`MlxSurfaceMemory`: 4 blocks and 24 MiB at most, what
   nobody took for two seconds back to the heap): fetched new and cleared
   twice for every frame, it was a quarter to two fifths of what composing
@@ -1073,9 +1082,9 @@ What WebKit has for compositing, and what the port takes:
   costs more than its share runs slower, not on more processors. Never
   while somebody waits. An animation out of sight rests: after 30 frames
   in a row that changed no pixel the compositor looks at it four times a
-  second, and after 90 rendering updates in a row that asked for no frame
-  the page's updates come ten times a second, both until a frame shows
-  something again or somebody waits. `MLX_TRACE_COMPOSITOR` says each
+  second, and a second and a half after the last frame that changed one the
+  page's rendering updates come ten times a second, both until a frame
+  shows something again or somebody waits. `MLX_TRACE_COMPOSITOR` says each
   update's wait.
 - **Scrolling off the main thread**: `ThreadedScrollingCoordinator` with
   `ScrollingTreeCoordinated` (WebKit's, `ENABLE_ASYNC_SCROLLING`,

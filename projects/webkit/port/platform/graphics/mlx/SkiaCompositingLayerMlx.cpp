@@ -389,6 +389,61 @@ static sk_sp<SkImage> MakeWithFilter(WebCore::MlxRasterCompositingContext*, sk_s
 }
 }
 
+// What lies behind a backdrop filter is painted into a surface of the
+// filter's area: the backdrop root's layers up to the one with the filter.
+// Every layer with a backdrop filter among them had its own painted in
+// turn, whether it lies in that area or not, and so on for each one before
+// it: the walks doubled with every filter on a page (36 frosted boxes side
+// by side: a frame that never ended), and in the frame itself each was
+// painted anew wherever the damage was. So the surface a backdrop asks for
+// is none when its canvas shows nothing of the backdrop (the clip, which
+// the file has just set to the backdrop's area, is empty, or all of it is
+// out of the frame's damage), and the file paints nothing for it.
+//
+// The file names the surface's origin where it asks for one, in three
+// places: the name stands for the one asking here. A backdrop's is the one
+// place with a canvas, a context and an alignment in the layer's own
+// coordinates (a filtered layer's surface is aligned to the device, and is
+// left alone: layers below it may be where the walk of a backdrop ends);
+// where the file has none of these, they are the empty ones here.
+namespace WebCore {
+struct MlxNotThere { };
+static constexpr MlxNotThere canvas;
+static constexpr MlxNotThere context;
+static constexpr MlxNotThere alignment;
+
+static bool mlxIsBackdrops(MlxNotThere) { return false; }
+template<typename Alignment> static bool mlxIsBackdrops(Alignment aligned) { return aligned == Alignment::LocalCoordinates; }
+
+struct MlxSurfaceWanted {
+    template<typename Canvas, typename Context, typename Alignment>
+    MlxSurfaceWanted(Canvas&, Context&, Alignment) { }
+    template<typename Context, typename Alignment>
+    MlxSurfaceWanted(SkCanvas& target, Context& painting, Alignment aligned)
+    {
+        if (!mlxIsBackdrops(aligned))
+            return;
+        auto clip = target.getDeviceClipBounds();
+        if (clip.isEmpty())
+            showsNothing = true;
+        else if (const auto* damage = painting.damageRegionOrNull())
+            showsNothing = !damage->intersects(SkRect::Make(clip));
+    }
+    bool showsNothing { false };
+};
+}
+
+namespace SkSurfaces {
+static sk_sp<SkSurface> RenderTarget(WebCore::MlxRasterCompositingContext* context, skgpu::Budgeted budgeted, const SkImageInfo& imageInfo, int samples, const WebCore::MlxSurfaceWanted& wanted, const SkSurfaceProps* surfaceProps)
+{
+    if (wanted.showsNothing)
+        return nullptr;
+    return RenderTarget(context, budgeted, imageInfo, samples, kTopLeft_GrSurfaceOrigin, surfaceProps);
+}
+}
+
 #define PlatformDisplay MlxRasterCompositingDisplay
+#define kTopLeft_GrSurfaceOrigin MlxSurfaceWanted(canvas, context, alignment)
 #include "platform/graphics/skia/SkiaCompositingLayer.cpp"
+#undef kTopLeft_GrSurfaceOrigin
 #undef PlatformDisplay
