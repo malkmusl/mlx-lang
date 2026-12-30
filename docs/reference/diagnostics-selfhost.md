@@ -1050,6 +1050,13 @@ whatever else the program does, so it is a race. What to write instead:
   a lock of your own, in `unsafe` where it is held;
 - a buffer for one computation: a local, or `threadlocal`.
 
+A `threadlocal` stays when a task ends, and the next task on the worker
+finds what lies there. So the code is also said where a task stores an
+address in one ("leaves an address in the threadlocal `last`, which the
+next task on its worker finds"; tests/threads/e7008_threadlocal_address.mlx):
+keep a value there, or a constant; a block of the heap that all tasks of
+the worker use is written inside `unsafe`.
+
 A variable that is only read is not said, whether it is declared `const`
 or `var`. An `unsafe` around the use does not help: it is the variable
 that says who may touch it. An error in a file of std means that the

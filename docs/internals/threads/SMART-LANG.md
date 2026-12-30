@@ -1862,6 +1862,16 @@ report touches what it likes) nor into std.turns, which E7015 speaks of.
 A variable of std's modules is no warning of the program's:
 `mlx4 --report=threads` lists it.
 
+*A `threadlocal` and a task, as built:* a store of an address without a
+class into one, outside `unsafe`, is E7008 (`thread_reach.keep`,
+`thread_report.keptAddresses`), unless it is a constant, a function or a
+module variable's; so is a call that is given the address of a
+`threadlocal` that is an address itself. The rule is on the type, so a
+block of the heap needs `unsafe` as well. It is asked of tasks alone: a
+Safe Thread's area goes with it, and what it leaves there in its own turns
+is O2 (e), as for a local. A store through the address of a structure that
+is a `threadlocal` is not seen, and is O2 (e) too.
+
 *As built in step 22, for thread entries:* E7008 and E7012 are errors,
 for std's variables and foreign calls as for the program's: a thread runs
 beside the rest from its first day, so there is no list of exceptions.

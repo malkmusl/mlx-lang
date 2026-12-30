@@ -381,6 +381,7 @@ in_std() {
 }
 
 refused e7008_task_global
+refused e7008_threadlocal_address
 refused e7008_reduce_combine
 refused e7008_address_ways
 refused e7008_reached_ways
