@@ -2722,7 +2722,12 @@ hold("the six words of the leakage's counters are Linux's for Polaris 10, in its
 hold("smu7_enable_sclk_mclk_dpm: the handshakes off, the levels on, the counters", int(in_order(levels_c, ["smu7_disable_handshake_uvd(hwmgr)", "PPSMC_MSG_MCLKDPM_Enable", "MC_SEQ_CNTL_3, CAC_EN, 0x1", "ixLCAC_MC0_CNTL, 0x5"])), 1)
 switch_text = function_body(power_text, "fn memorySwitch")
 hold("memorySwitch: the marks, the handshakes, the microcode's kind, the levels on, the boot level alone, the counters, the levels above it", int(in_order(switch_text, ["KEPT_MARK, place, mark", "SMU7_UVD_MCLK_HANDSHAKE_DISABLE | SMU7_VCE_MCLK_HANDSHAKE_DISABLE", "tell(e, p, p.*.memoryFfc, 0)", "tell(e, p, PPSMC_MSG_MCLKDPM_Enable, 0)", "memoryEnable(e, p, p.*.memoryBootLevel)", "memoryCounters(e, p)", "memoryEnable(e, p, level)", "memoryHolds(e, p)"])), 1)
-hold("memoryBack: the boot level's mask, its clock, the levels off, the words", int(in_order(function_body(power_text, "fn memoryBack"), ["PPSMC_MSG_MCLKDPM_SetEnabledMask", "!memoryReached(e, p, p.*.memoryBootLevel)", "PPSMC_MSG_MCLKDPM_Disable", "p.*.memoryLevels = !off\n    memoryWords(e, p)"])), 1)
+# (memoryBack's way down begins at the mask; before it stands the short way
+# for levels that are off already. The words are put back in memoryWas,
+# which goes by the SMC's status first.)
+way_down = function_body(power_text, "fn memoryBack")
+way_down = way_down[way_down.index("PPSMC_MSG_MCLKDPM_SetEnabledMask"):]
+hold("memoryBack: the boot level's mask, its clock, the levels off, the words", int(in_order(way_down, ["PPSMC_MSG_MCLKDPM_SetEnabledMask", "!memoryReached(e, p, p.*.memoryBootLevel)", "PPSMC_MSG_MCLKDPM_Disable", "return memoryWas(e, p)"]) and "memoryWords(" not in way_down and in_order(function_body(power_text, "fn memoryWas"), ["p.*.memoryLevels = memoryRuns(e)", "memoryWords(e, p)"])), 1)
 print("stage 8's messages (%d) and the memory clock's switch: %d numbers and facts of gpu_power.mlx held against Linux's files, %d wrong" % (messages, held - power_before, bad - power_bad_before))
 # ---- The engines' files on the generated modules: each constant that
 # names a generated register, field or enum value names the one of its own
