@@ -8081,8 +8081,9 @@ repair is a look at the ready queue before a processor idles
     looks once in 64 sleeps. A thread that sleeps for a timer or a
     device never finds one, so a machine at rest goes to its halts as
     before.
-  - *Until when*: not past the soonest deadline, and not at all with
-    one processor.
+  - *Until when*: not past the soonest deadline, also one that is set
+    while it looks (below, "Looked through"), and not at all with one
+    processor.
 - **Who is told** (the new rule; model `part6_look`, G4-MODELS.md,
   "After the gate"; `tests/937`). The processor that looks says so in
   the set of processors on their way (`idlers.mlx`, `come`): a wake
@@ -8177,6 +8178,80 @@ repair is a look at the ready queue before a processor idles
   itself still takes the kernel's lock for a word's sleep (the 0.15),
   and a wake still wakes the lowest idle processor, not the one the
   thread ran on last.
+- **Looked through** (the same day, by a second reader who tried to
+  break it; QEMU again, the host busier: its load was 3.5 to 7).
+  - *Found and repaired: a deadline set while a processor looks.* The
+    look read the soonest deadline once, as it began. A thread on
+    another processor that then waits with a sooner one and goes on
+    with another thread asks for a timer (`smp.cover`) and finds no idle
+    processor: the one that looks is none. It looked on for its whole
+    time, up to 100 µs past that deadline, where on its way to the halt
+    it would have set its timer for it. Now `smp.cover` counts every
+    deadline it finds with nobody's timer set, and the look reads the
+    heap again where that count changed (the count before the heap; the
+    deadline is in the heap before it is counted). `tests/938` has the
+    order: before, the look lasted 49,900 ns with a deadline 10,000 ns
+    away; now it ends there.
+  - *Tried and held* (`tests/938`, the same machine in a fixed order): a
+    flush asked of the processor that looks is answered at its next
+    look; a thread held to that processor is taken by it and no idle
+    one is sent an interrupt; a thread held to the idle processor alone
+    has that one sent the interrupt, and the one that looks passes it
+    over and takes its own; a suspended thread resumed by a call with
+    the kernel is left to the processor that looks by that call's way
+    out (the polled waits a way out finds over are made ready by it, so
+    the processor that comes finds them in the queue: none is left
+    unasked); with one processor none looks; the words of `idlers.mlx`
+    for a processor beyond the 32nd. By reading: a process that ends
+    while a processor looks in its space keeps its memory until that
+    one leaves (`lingers`, as for any processor on its way out), a
+    replaced or freed one waits for it (`Process.awaitLeft`), nothing of
+    the thread that slept is read by the look.
+  - *A machine at rest, by the host's own count.* The ten idle seconds
+    of the program above (three threads, deadlines 16 ms away), three
+    sessions of each kernel in turns: QEMU took 2.07, 1.98 and 1.73
+    seconds of the host's processors before the look and 2.13, 1.88 and
+    1.40 with it (a halted processor of the guest costs the host
+    nothing, one that looks costs it whole); the idle loop held the
+    kernel 4,009, 3,994 and 4,057 times before and 3,954, 4,160 and
+    4,083 times with it; 0.10 to 0.12 seconds of user mode both. No
+    difference is shown.
+  - *The gain, again.* Five sessions of each kernel in turns, the whole
+    bench: one pair (ten figures each) 21,100 [16,900 to 49,000] before
+    the look and 185,600 [21,200 to 299,700] with it; two pairs 35,800
+    [9,600 to 143,400] and 223,200 [29,200 to 310,400]; the idle loop's
+    holds of the kernel in a session 9,500 to 32,800 and 3,700 to
+    10,400. Both columns are lower than above because the host was
+    busier; the lowest run with the look is as slow as the tree before
+    it, so under a host that takes the other processor away the gain
+    is gone, as said. Wakes, the clock, mappings and touched pages show
+    no difference these runs can tell (one thread: 206,700 and 238,300,
+    250,300 and 251,500, 84,300 and 81,300, 86,600 and 88,500; four
+    threads spread by a factor of two in both columns).
+  - *Left open by this reading.* (1) The idle work of the kernel (what
+    changed goes to the disk, `volume.commitIdle`, `trimAll`) is done
+    only by a processor whose look with the kernel finds nothing to run.
+    A pair whose looks always find the partner no longer goes that way,
+    so what its threads wrote stays uncommitted until one of them rests
+    for longer than a look, though other processors idle all the while.
+    A thread that computes and writes without sleeping had that before;
+    a pair had not. A halted processor woken for work that waits would
+    close both, and is not built. (2) `Process.awaitLeft`, with the
+    kernel held (a program replaced, every process freed), waits for a
+    processor that looks in that space until its look is over: up to
+    100 µs of the lock where it was a few instructions. (3) The time a
+    processor looks is charged to nobody (its thread was charged before
+    it slept, `busy` counts no look), so a processor's times in
+    system_info are lower than what it burned by the looks in vain.
+    (4) While a queued thread waits that the processor may not take
+    (held to another one that is busy), every round of the look takes
+    the queue's lock and walks to it. (5) `tools/check_brix.sh` fails
+    on this tree and on the trunk alike at its eleventh step (it calls
+    /system/programs/printf, which no tree has), and a copy with that
+    line changed to the shell's echo passes two more steps and fails at
+    the list of /devices, which has `sound` now: the check is behind
+    the tree in two places that have nothing to do with threads, and
+    its later steps were not run.
 
 ### 4.5 Phases D and E (steps 30 to 34)
 
