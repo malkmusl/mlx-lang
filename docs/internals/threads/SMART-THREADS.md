@@ -7995,8 +7995,20 @@ kernel's audit finds nothing.
 - **What stays under the lock**: page faults, files, a change of an
   address space, processes and their ends, handles and channels, and the
   idle loop whenever a wait is polled for.
-- **(P) on this tree** (five runs, medians, instructions; the record of
-  before phase C in brackets): one processor: a call 3,850 (3,595), a
+- **Before and after, with threads at once.** The kernel before step 27
+  (dda09ba7a) and this one, built by one compiler, run one program (QEMU,
+  four processors on four of the host's; a second's worth, medians of
+  three runs in turns). Threads that hand a word to each other and wait:
+  one pair 60,000 before and 49,000 now, two pairs at once 20,300 and
+  130,900. Wakes nobody waits for: one thread 137,000 and 225,000, four
+  172,000 and 785,000. Readings of the clock: one thread 133,000 and
+  255,000, four 156,000 and 879,000. Pages first touched, still under the
+  lock: one thread 88,000 and 88,000, four 66,000 and 70,000. So what
+  left the lock grows with the processors where it did not, one pair alone
+  is a fifth slower (not looked into), and faults do not grow.
+- **(P) on this tree** (five runs, medians, instructions; in brackets the
+  record of 2026-12-17, older than phase B's last steps and so not phase
+  C's own share, which is in the next point): one processor: a call 3,850 (3,595), a
   fault 9,170 (8,723), an interrupt 13,705 (10,175), the idle loop 3,062
   (4,471). Four: a call 5,018 (7,291), a fault 10,326 (9,293), an
   interrupt 10,358 (4,880), the idle loop 2,737 (3,281). So calls with
@@ -8005,6 +8017,13 @@ kernel's audit finds nothing.
   call, the fault and the interrupt with one processor, the fault and
   the ticks that take the lock (2 for a bound of 1) with four. Nothing
   was recorded anew.
+- **Phase C's own share of (P)**, against a run directly before it: one
+  processor: a call 3,816 to 3,850, a fault 9,135 to 9,170, an interrupt
+  12,122 to 13,705, the idle loop 4,597 to 3,062. Four: a call 7,310 to
+  5,018, a fault 9,793 to 10,326, an interrupt 5,661 to 10,358 but 872 of
+  them for 2,014, the idle loop 3,959 to 2,737. Calls, faults and
+  interrupts of the whole workload together: 0.8 percent more with one
+  processor, 30 percent less with four.
 - **Voyager**, linked again with this tree's libraries (the C library's
   threads, `std`'s codecs and painting): on Linux it loads a page of
   GitHub, comes to rest at 0 % of a processor and plays the page of
