@@ -197,6 +197,16 @@ done
 MLX_CC_COMPARE_LOADS=0 MLX_CC_LIR_TRACE=1 "$cc" -c -o "$work/compareloads.o" "$tests/compareloads.c" 2> "$work/compareloads.trace" || fail "compareloads.c does not compile with MLX_CC_COMPARE_LOADS=0"
 [[ -z $(grep '^lir: compares in memory [1-9]' "$work/compareloads.trace") ]] || fail "compareloads: MLX_CC_COMPARE_LOADS=0 still compares in memory"
 echo "ok   compareloads: 39 loads read by a branch alone are compared in memory, 9 that may not be are not, none with MLX_CC_COMPARE_LOADS=0"
+# (The register a compare in memory reads must hold its value at the
+# branch: libpas's min heap, where it was rax with something else in it.
+# The function still compares in memory; what it prints is checked with
+# the other programs, and here against the build without.)
+MLX_CC_LIR_TRACE=1 "$cc" -c -o "$work/compareloadslive.o" "$tests/compareloadslive.c" 2> "$work/compareloadslive.trace" || fail "compareloadslive.c does not compile with the LIR trace"
+live=$(sed -n 's/^lir: compares in memory \([0-9]*\) of add$/\1/p' "$work/compareloadslive.trace")
+[[ ${live:-0} -ge 2 ]] || fail "compareloadslive: add compares ${live:-no} loads in memory (the capacities' compare is not among them)"
+"$cc" -o "$work/compareloadslive.on" "$tests/compareloadslive.c" 2> /dev/null && MLX_CC_COMPARE_LOADS=0 "$cc" -o "$work/compareloadslive.off" "$tests/compareloadslive.c" 2> /dev/null || fail "compareloadslive.c does not build"
+[[ $("$work/compareloadslive.on") == $("$work/compareloadslive.off") && $("$work/compareloadslive.on") == $(head -1 "$tests/compareloadslive.expected") ]] || fail "compareloadslive: prints $("$work/compareloadslive.on"), with MLX_CC_COMPARE_LOADS=0 $("$work/compareloadslive.off"), expected $(head -1 "$tests/compareloadslive.expected")"
+echo "ok   compareloadslive: a value compared with a load in memory is read where it is at the branch (libpas's min heap)"
 
 # A crash's block behind its function's other code: the function's code
 # ends in the call and ud2, no jump over them on the way that goes on.

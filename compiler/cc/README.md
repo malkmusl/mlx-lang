@@ -408,7 +408,8 @@ that its `allocate` keeps no copy, no zeroing and no place of the
 configuration. A load read by nothing but the branch after it is
 compared in memory (`cmp BYTE PTR [rdi+5], 0x21`: the back end's
 `State.compareLoads`, `MLX_CC_COMPARE_LOADS=0`: not;
-`tests/compareloads.c`), and a block that ends in a call of a function
+`tests/compareloads.c`; `tests/compareloadslive.c` is the case of a value
+whose last reader is the comparison), and a block that ends in a call of a function
 that does not return (an assertion's crash) goes behind its function's
 other code, so the code after the check follows its branch
 (`compiler/selfhost/ir/block_order.mlx`, `MLX_CC_COLD_LAST=0`: not;
