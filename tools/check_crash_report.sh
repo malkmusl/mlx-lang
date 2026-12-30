@@ -8,6 +8,9 @@
 #     function they happened in and the functions that called it;
 #   - what the program said it was doing (crash.context, contextAt) is
 #     said after the reason, and left out when its memory is gone;
+#   - a trap in a task names the literal, `path:line:task`, the worker of
+#     the pool that ran it and where it was spawned, and `mlx-codemap
+#     crashes` counts such crashes by the task;
 #   - each crash is kept as a line in $XDG_STATE_HOME/mlx/crashes.log,
 #     the context with the reason;
 #   - a report whose handler fails (made to, at each place: naming a
@@ -157,6 +160,30 @@ grep -q '^crashy: crashed: segmentation fault touching 0x10$' "$work/where.out" 
 grep -q '^  while ' "$work/where.out" && fail "a context in unmapped memory was read" "$work/where.out"
 grep -q '^  at tests/support/crash_report.mlx:21:store+0x' "$work/where.out" || fail "the crash with a gone context does not name store" "$work/where.out"
 echo "ok   a context whose memory is gone is left out of the report"
+
+# A task that fails: the literal's function is named after its place, and
+# of one a worker of the pool ran the worker and the place it came from are
+# said; `mlx-codemap crashes` puts the crashes of one task together.
+"$compiler" --quiet tests/support/crash_report_task.mlx -o "$work/crashy_task" || fail "the task probe does not build"
+run_task() {
+    set +e
+    XDG_STATE_HOME="$work/state_task" timeout 60 "$work/crashy_task" "$1" > "$work/task.$1.out" 2>&1
+    status=$?
+    set -e
+    [[ $status -eq 132 ]] || fail "crashy_task $1 exited $status, not 132" "$work/task.$1.out"
+}
+run_task typed
+grep -q '^  at tests/support/crash_report_task.mlx:17:task+0x[0-9a-f]* at tests/support/crash_report_task.mlx:18$' "$work/task.typed.out" || fail "a failed check in a task literal is not placed in path:line:task" "$work/task.typed.out"
+run_task worker
+run_task worker
+grep -q '^  on thread [0-9]* "task [0-9]*"$' "$work/task.worker.out" || fail "the report does not name the worker's thread" "$work/task.worker.out"
+grep -q '^  in a task, on a worker of the pool$' "$work/task.worker.out" || fail "the report does not say that a worker ran the task" "$work/task.worker.out"
+grep -q '^  at tests/support/crash_report_task.mlx:24:reads+0x[0-9a-f]* at tests/support/crash_report_task.mlx:25$' "$work/task.worker.out" || fail "the task's failure is not placed in reads, line 25" "$work/task.worker.out"
+grep -q '^  spawned at tests/support/crash_report_task.mlx:36:worker+0x[0-9a-f]* at tests/support/crash_report_task.mlx:39$' "$work/task.worker.out" || fail "the report does not say where the task was spawned" "$work/task.worker.out"
+"$compiler" --quiet tools/codemap/main.mlx -o "$work/codemap" || fail "mlx-codemap does not build"
+XDG_STATE_HOME="$work/state_task" "$work/codemap" -C "$repo_root" crashes tests/support/crash_report_task.mlx > "$work/task.crashes" || fail "mlx-codemap crashes failed"
+grep -q '^task spawned at tests/support/crash_report_task.mlx:36:4: function worker .* (crashy_task crashed in it 2x)$' "$work/task.crashes" || fail "mlx-codemap crashes does not put the crashes of a task together" "$work/task.crashes"
+echo "ok   a task's failure names path:line:task, the worker and where the task was spawned; mlx-codemap crashes counts them by task"
 
 log="$work/state/mlx/crashes.log"
 [[ -f "$log" ]] || fail "no crashes.log"
