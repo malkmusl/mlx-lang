@@ -8252,6 +8252,130 @@ repair is a look at the ready queue before a processor idles
     the list of /devices, which has `sound` now: the check is behind
     the tree in two places that have nothing to do with threads, and
     its later steps were not run.
+**Faults without the lock: the design** (2026-12-30; `FAULTS.md`, with
+its models in `probes/faults/`; written before any kernel code: what
+was built is the next paragraph's). "Faults do not
+grow" above is the kernel's one lock held for the whole of a fault.
+What the design found and proposes:
+
+- **Where the time goes** (probes in a copy of the kernel, thrown away).
+  Under QEMU a first touch holds the lock for 359,000 of the host's
+  cycles, 302,600 of them clearing its 16 pages: `rep movsb`, which QEMU
+  runs, and `-icount` counts, byte by byte. With one thread the lock is
+  held for 93 percent of the second, so a second thread has nothing to
+  gain. In the workload of `tools/check_brix_passes.sh` first touches of
+  anonymous memory are 15 percent of the faults and two thirds of their
+  instructions.
+- **The clearing by words** (`rep stosq`; tried, not committed): a fault
+  9,170 to 4,283 instructions with one processor, 10,326 to 5,412 with
+  four; pages first touched a second 89,300 to 298,900 with one thread
+  and 74,800 to 245,300 with four (medians of three runs in turns, a
+  shared host). That gain is QEMU's and the counter's: a real processor
+  clears a page in one fast operation either way. Four threads stay
+  slower than one.
+- **The shape chosen**, over a lock for each space, a sequence count
+  with compare-exchange, and a lock for each table: each processor marks
+  the space it makes a fault in without the lock; who changes a space
+  under the lock names it in a word beside `memory.bar`'s and waits for
+  the marks; entries and tables are written by compare-exchange from
+  empty, cleared before they are linked; frames come from a stock for
+  each processor, refilled in batches from one list with its own lock,
+  and are cleared under no lock. Everything else (a page of a file or of
+  a packed file, a copy-on-write break of a threaded process, a
+  program's mistake, a page that a change which waits still holds)
+  takes the lock as now.
+- **Models** (`probes/faults/run.sh`: `mark`, `table`, `stock`,
+  `holders`, `reap`): every interleaving of each, with the rules and
+  with each rule taken away; all five find nothing with them and the
+  fault without.
+- **Read once more to break it** (the same day; `FAULTS.md`, section 9).
+  What changed: the claim got a word of its own, because the bar also
+  sends a processor that switches to a thread without the lock to the
+  lock, and a claim at every fault of the old kind would have cost
+  threaded programs what step 27 gave them; a function that reads an
+  entry and then writes claims before the read (`Space.map` writes over
+  what is there; shown in `mark.mlx`); a claim waits also when the word
+  already names every space (shown); the changes' reaping keeps writing
+  without a claim, which is right because a held entry is not an empty
+  one (`reap.mlx`); the list of who writes a space, a region or a bound
+  today is in the document, with `Regions.insertDisjoint`, the usual
+  path of `memory_map`, which the first list missed; the frames'
+  holders stay plain until F5, the only step that needs them atomic;
+  memory is said to be out only when no frame is in a hand, since for a
+  fault that answer ends the program; a mark, a stock's lock and a hand
+  are never held where a processor stops or stands still.
+- **Steps**: F0 the clearing, F1 frames without the lock, F2 the mark
+  and the claim with no fault that uses them, F3 first touches, F5
+  copy-on-write breaks of a process alone in its space; each with its
+  tests, in `FAULTS.md`, section 7.
+- **Not shown**: any figure of the kernel with F1 to F3 (nothing is
+  built); the aim of four threads at 2.5 times one is an estimate from
+  what stays under the lock in the bench (`memory_map` and
+  `memory_unmap`, a tenth of a second's work, measured with one thread;
+  with four the unmap's freeing moves into the reaping, under the lock
+  too and counted elsewhere, so the aim has no margin); nothing on a
+  real machine.
+
+**Faults without the lock: as built** (2026-12-30; `FAULTS.md`, section
+10, has the figures, the changes to the design and what is open). Steps
+F0 to F3 are in the kernel: a page is cleared by words, frames come
+from a stock for each processor, a hold that changes a space claims it,
+and a program's first touch of anonymous memory is made without the
+kernel's lock (`faults.mlx`), sixteen pages a fault. `system_info` has
+five words for it and `sysinfo` a line.
+
+- **Measured** (QEMU, four processors on a shared host of four; no real
+  machine): pages first touched a second, one thread 82,700 to 348,900,
+  four threads 65,500 to 471,200, four processes 41,400 to 557,700
+  (medians of six samples in turns with the trunk). Four threads make
+  more than one now, 1.35 times by the medians and 2 times at the
+  host's quietest; the aim was 2.5 and is not reached. A fault with one
+  processor is 3,503 instructions for 6,384.
+- **Whose gain**: one thread's is mostly the clearing by words and the
+  fault around, and the clearing's part is QEMU's. What is the
+  kernel's own: the lock is held for faults a quarter as long with four
+  threads and hardly at all with four processes (143 holds for 41,143),
+  and the waits for the kernel fall from 8.8 s to 3.9 s and from 36 s
+  to 0.15 s in a run.
+- **What still takes the lock**: 6 to 10 percent of a threaded
+  program's first touches, when another thread of it maps or unmaps at
+  that moment or an unmap waits for other processors. Copy-on-write
+  breaks were none of them, so step F5 is not built.
+- **What costs more**: a call that changes a space, 163 to 250
+  instructions (a tenth of a one-page map; 117 to 204 since the last
+  reading, below); a first write to a one-page mapping, 420 against
+  the kernel with the clearing alone.
+- **Read for races** (the same day; `FAULTS.md`, 10.6): no race found
+  in the kernel. Test 931 failed by chance since these faults run
+  beside its audit (5 of 14 runs on a loaded host; the audit's
+  comparison was at fault, not the count) and compares now where no
+  processor has frames in its hand. Five rules could be taken out with
+  every test passing (the second read of an entry after a claim in
+  `prepare` and `prepareRead`, the wait of a claim that says every
+  space, a claim that outlasts an entry inside its hold, the claims of
+  `mmapAt` and `brk`); `tests/940_kernel_fault_schedules_runtime.mlx`
+  notices each now.
+- **Read as a whole** (the same day; `FAULTS.md`, 10.7). A fault
+  without the lock no longer goes to the lock because some change of
+  the space waits for other processors: the entry says what the count
+  of changes said, and that look was nineteen in twenty of the faults
+  that still took the lock (2,947 to 3,158 a run of the bench before,
+  29 to 115 after, nearly all for a claim; the lock held for faults
+  2.5 to 3.0 x 10^9 cycles before, 0.09 to 0.52 after). The claim
+  reads the loaded set's four words written out: 46 instructions of
+  every call that changes a space back (a map of one page 2,255 for
+  the trunk's 2,106). Measured again on a host with a load of 9 to 17:
+  four threads make 0.90 of one thread's pages (0.67 as handed over,
+  0.44 for the trunk), four processes 1.1; **not the 1.35 written
+  above, and not more than one thread**. On that host four threads of
+  `wake`, which takes no lock at all, made 1.1 to 1.2 times one
+  thread's calls where they made 3.5 times on a quiet one, so the
+  host bounds these figures and the aim of 2.5 is neither reached nor
+  refuted. `wake`, `clock` and `pair` are the trunk's (22 to 25
+  samples each). Of the system's checks, costs, regions, session,
+  crash and libc pass; `check_brix.sh`, `check_brix_unpack.sh` and
+  `check_brix_handles.sh` stop where they stop with the trunk's
+  kernel.
 
 ### 4.5 Phases D and E (steps 30 to 34)
 

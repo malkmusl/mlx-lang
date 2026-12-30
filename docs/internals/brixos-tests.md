@@ -358,6 +358,45 @@ kernel unpacks only the chunks that are read or run.
   for a change of its own; and the setting
   `/system/settings/translation-tags` over several starts: `on` left in
   it is never followed by a start, which empties the file.
+- `tests/937_kernel_frame_stocks_runtime.mlx`: the frames by themselves
+  (`memory.mlx`'s `Frames` and `Stock`; docs/internals/threads/FAULTS.md,
+  step F1). Every frame handed out once, from the lowest up and zeroed;
+  all of them given back are free, each found once by a walk, and no
+  stock is above its bounds; the last one back is the next one out; a
+  frame held twice; a page that was never handed out; frames in another
+  processor's stock found when the list and the processor's own stock
+  are empty, memory out after the last of them; a hand's frames cleared,
+  those that come back kept as cleared and handed out zeroed without
+  being cleared again; memory not said to be out while another processor
+  (a second thread) has frames in its hand; and 40,000 steps by chance on
+  four stocks with the free memory counted beside.
+- `tests/938_kernel_space_claims_runtime.mlx`: the claim of a space and
+  the processors' marks (`memory.mlx`'s `claim`, `markFor`, `unmark`;
+  FAULTS.md, step F2), threads as processors. A mark is turned away from
+  a space the kernel's holder claimed, and from every space once it
+  claimed two, and taken again when the kernel was let go; the audit's
+  look at a mark (`markWrong`); a writer of a space that forgot its claim
+  is counted by the tests' kernel (`claimsChecked`; 931 runs with it on
+  and ends with none); a claim waits for a mark that was set before it;
+  three processors mark two spaces 30,000 times each while a fourth
+  claims one, the other or both, and never are both inside; a holder that
+  waits for a mark that stays stops at the system's end.
+- `tests/939_kernel_quiet_faults_runtime.mlx`: the steps of a page fault
+  made without the kernel's one lock (`memory.mlx`'s `Space.makeUnlocked`
+  with a processor's hand and its mark, which `faults.mlx` puts together;
+  FAULTS.md, step F3), threads as processors. A first touch in a new part
+  of the addresses makes three tables and sixteen zeroed pages out of a
+  hand of nineteen frames; a run ends at the end of what holds the
+  address, at a page that is there and at the end of the page's table; a
+  page that is there is said so when it allows the access and left to the
+  kernel when not; an entry held for a change is never written; a hand
+  too small for the tables loses no frame; four processors make faults on
+  the same pages by chance while a fifth claims the space and drops them,
+  3,000 rounds (a page is made by exactly one, the others' frames go
+  back, nobody writes under the claim); memory that is out; and at the
+  end as many frames are free as before. The whole way from the trap is
+  931's, which ends with faults of both kinds; the programs' view is
+  threadtest's case `touch` (tools/check_brix_threads.sh).
 - `tests/926_kernel_chunk_waits_runtime.mlx`: a fault on a chunk that
   another processor unpacks, through the kernel's own trap path and
   scheduler with the processor's operations played by the test. The

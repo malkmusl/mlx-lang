@@ -1,0 +1,460 @@
+// Faults without the kernel's one lock, part (3): the frames' stocks, one
+// a processor, and the one list they are filled from, each with a lock of
+// its own (docs/internals/threads/FAULTS.md, "Frames").
+//
+// Two frames are free, both in processor A's stock; the list is empty and
+// processor B's stock too. Three processors, none needs the lock G:
+//
+//   actor 0, A, gives a batch back (its stock is full): its stock's lock
+//     taken, then the list's; the frames moved and the move counted; both
+//     let go.
+//   actor 1, B, wants a frame: the count of moves read; the list looked at
+//     under its lock; then A's stock under A's lock (B holds none of its
+//     own meanwhile); with nothing found and a move counted since, the
+//     same again; with nothing found and no move, memory is out.
+//   actor 2, whoever is asked how much memory is free (system_info): the
+//     list's lock taken, the list's frames and then each stock's counted.
+//
+// What must hold: B is not told that memory is out while a frame was free
+// all along (OUT); what is said to be free is what was free at one moment
+// of the count (COUNT: not a batch less while it is carried from a stock
+// to the list); every frame is in a stock, in the list or B's, once
+// (LOST); nobody waits for ever. The rules, each taken away by a variant
+// the model must then fail:
+//   TAKES_ELSEWHERE  who finds its stock and the list empty takes from
+//                    the other processors' stocks (variant: it says out)
+//   LOOKS_AGAIN      ... and looks again when a batch moved since it
+//                    began (variant: it looks once)
+//   MOVE_UNDER_BOTH  a batch moves between a stock and the list under
+//                    both locks, the stock's taken first (variant: the
+//                    stock's lock let go before the list's is taken)
+//   COUNT_UNDER_LIST the free frames are counted under the list's lock
+//                    (variant: under none)
+// Bound: one batch given back, one frame wanted, one count, every
+// interleaving; sequentially consistent (every step is under a lock or
+// one atomic access). Not covered: the holders' counts (holders.mlx),
+// the clearing of frames (table.mlx).
+//
+// Exits 13 when every run found what it must, 2 otherwise.
+const bootstrap = @import("../../../../../std/bootstrap/root.mlx")
+const linux = bootstrap.linux
+
+const W: usize = 20
+const ACTORS: usize = 3
+
+const SA: usize = 0       // frames in A's stock
+const LC: usize = 1       // frames in the list
+const HAND: usize = 2     // frames A carries, in neither (the variant)
+const LA: usize = 3       // A's stock's lock: 0 free, else its holder + 1
+const LL: usize = 4       // the list's lock
+const MOVES: usize = 5
+const GOT: usize = 6
+const APC: usize = 7
+const BPC: usize = 8
+const CPC: usize = 9
+const SAW: usize = 10     // the moves as B read them
+const SUM: usize = 11     // the count so far
+const FIRST: usize = 12   // the frames free as the count began
+const ROUNDS: usize = 13
+
+const OUT: usize = 2
+const COUNT: usize = 3
+const LOST: usize = 4
+
+var takesElsewhere = true
+var looksAgain = true
+var moveUnderBoth = true
+var countUnderList = true
+var wants = true
+var counts = true
+// How often B looked again (a good run's window).
+var met: usize = 0
+
+fn verdict(code: usize) -> []const u8 {
+    if code == 0 { return "nothing" }
+    if code == OUT { return "memory said to be out with a frame free" }
+    if code == COUNT { return "free memory counted wrong" }
+    if code == LOST { return "a frame lost or held twice" }
+    if code == 5 { return "a deadlock" }
+    return "the table full"
+}
+
+fn start(s: *[W]usize) -> void {
+    var k: usize = 0
+    while k < W {
+        s.*[k] = 0
+        k += 1
+    }
+    s.*[SA] = 2
+    if !wants { s.*[BPC] = 20 }
+    if !counts { s.*[CPC] = 20 }
+}
+
+fn free(s: *[W]usize) -> usize { return s.*[SA] + s.*[LC] + s.*[HAND] }
+
+fn gives(s: *[W]usize, alt: usize) -> usize {
+    if alt != 0 { return STAY }
+    const pc = s.*[APC]
+    if pc == 0 {
+        if s.*[LA] != 0 { return STAY }
+        s.*[LA] = 1
+        s.*[APC] = if moveUnderBoth { @intCast(usize, 1) } else { @intCast(usize, 5) }
+    } else if pc == 1 {
+        if s.*[LL] != 0 { return STAY }
+        s.*[LL] = 1
+        s.*[APC] = 2
+    } else if pc == 2 {
+        s.*[LC] += s.*[SA]
+        s.*[SA] = 0
+        s.*[MOVES] += 1
+        s.*[APC] = 3
+    } else if pc == 3 {
+        s.*[LL] = 0
+        s.*[APC] = 4
+    } else if pc == 4 {
+        s.*[LA] = 0
+        s.*[APC] = 20
+    } else if pc == 5 {
+        // (The variant: out of the stock into the hand, the stock let go.)
+        s.*[HAND] = s.*[SA]
+        s.*[SA] = 0
+        s.*[LA] = 0
+        s.*[APC] = 6
+    } else if pc == 6 {
+        if s.*[LL] != 0 { return STAY }
+        s.*[LL] = 1
+        s.*[APC] = 7
+    } else if pc == 7 {
+        s.*[LC] += s.*[HAND]
+        s.*[HAND] = 0
+        s.*[MOVES] += 1
+        s.*[LL] = 0
+        s.*[APC] = 20
+    } else {
+        return STAY
+    }
+    return MOVED
+}
+
+fn takes(s: *[W]usize, alt: usize) -> usize {
+    if alt != 0 { return STAY }
+    const pc = s.*[BPC]
+    if pc == 0 {
+        s.*[SAW] = s.*[MOVES]
+        s.*[BPC] = 1
+    } else if pc == 1 {
+        if s.*[LL] != 0 { return STAY }
+        s.*[LL] = 2
+        s.*[BPC] = 2
+    } else if pc == 2 {
+        s.*[LL] = 0
+        if s.*[LC] != 0 {
+            s.*[LC] -= 1
+            s.*[GOT] = 1
+            s.*[BPC] = 20
+        } else if takesElsewhere {
+            s.*[BPC] = 3
+        } else {
+            if free(s) != 0 { return OUT }
+            s.*[BPC] = 20
+        }
+    } else if pc == 3 {
+        if s.*[LA] != 0 { return STAY }
+        s.*[LA] = 2
+        s.*[BPC] = 4
+    } else if pc == 4 {
+        s.*[LA] = 0
+        if s.*[SA] != 0 {
+            s.*[SA] -= 1
+            s.*[GOT] = 1
+            s.*[BPC] = 20
+        } else {
+            s.*[BPC] = 5
+        }
+    } else if pc == 5 {
+        if looksAgain && s.*[MOVES] != s.*[SAW] && s.*[ROUNDS] < 3 {
+            met += 1
+            s.*[ROUNDS] += 1
+            s.*[BPC] = 0
+        } else {
+            if free(s) != 0 { return OUT }
+            s.*[BPC] = 20
+        }
+    } else {
+        return STAY
+    }
+    return MOVED
+}
+
+fn counter(s: *[W]usize, alt: usize) -> usize {
+    if alt != 0 { return STAY }
+    const pc = s.*[CPC]
+    if pc == 0 {
+        if countUnderList {
+            if s.*[LL] != 0 { return STAY }
+            s.*[LL] = 3
+        }
+        s.*[CPC] = 1
+    } else if pc == 1 {
+        s.*[SUM] = s.*[LC]
+        s.*[FIRST] = free(s)
+        s.*[CPC] = 2
+    } else if pc == 2 {
+        s.*[SUM] += s.*[SA]
+        // (Frames only leave here, B's: between what was free as the
+        // count began and what is free now.)
+        if s.*[SUM] > s.*[FIRST] || s.*[SUM] < free(s) { return COUNT }
+        s.*[CPC] = 3
+    } else if pc == 3 {
+        if countUnderList { s.*[LL] = 0 }
+        s.*[CPC] = 20
+    } else {
+        return STAY
+    }
+    return MOVED
+}
+
+fn step(s: *[W]usize, actor: usize, alt: usize) -> usize {
+    if actor == 0 { return gives(s, alt) }
+    if actor == 1 { return takes(s, alt) }
+    return counter(s, alt)
+}
+
+fn ended(s: *[W]usize) -> usize {
+    if s.*[APC] != 20 || s.*[BPC] != 20 || s.*[CPC] != 20 { return 5 }
+    if free(s) + s.*[GOT] != 2 { return LOST }
+    return 0
+}
+
+fn configure() -> void {
+    takesElsewhere = true
+    looksAgain = true
+    moveUnderBoth = true
+    countUnderList = true
+    wants = true
+    counts = true
+}
+
+pub fn main() -> u8 {
+    var good = true
+    configure()
+    met = 0
+    if !run("every rule", 0) { good = false }
+    say("    (B looked again in ")
+    sayNumber(met)
+    say(" steps tried)\n")
+    if met == 0 { good = false }
+    configure()
+    takesElsewhere = false
+    counts = false
+    if !run("TAKES_ELSEWHERE off", OUT) { good = false }
+    configure()
+    looksAgain = false
+    counts = false
+    if !run("LOOKS_AGAIN off", OUT) { good = false }
+    configure()
+    moveUnderBoth = false
+    counts = false
+    if !run("MOVE_UNDER_BOTH off, a frame wanted", OUT) { good = false }
+    configure()
+    moveUnderBoth = false
+    wants = false
+    if !run("MOVE_UNDER_BOTH off, the count", COUNT) { good = false }
+    configure()
+    countUnderList = false
+    wants = false
+    if !run("COUNT_UNDER_LIST off", COUNT) { good = false }
+    if good {
+        say("faults, the stocks: every run as expected\n")
+        _ = unsafe { linux.syscall1(231, 13) }
+        return 13
+    }
+    say("faults, the stocks: a run NOT as expected\n")
+    _ = unsafe { linux.syscall1(231, 2) }
+    return 2
+}
+
+// ---- The explorer (the same in each model of this directory) ----------
+//
+// Every state the model can reach from its start is visited once, depth
+// first: at each state every actor's next step is tried, its main step
+// (alt 0) and its other one (alt 1: an interrupt taken, or a flush asked
+// of it answered in a loop that answers). A step answers STAY (it cannot
+// be made now: a lock taken, an answer not come), MOVED, or a violation's
+// code. A state where no step can be made is an end: `ended` says whether
+// it is a good one (every actor done, nothing left behind) or a deadlock,
+// a lost wake. States are told apart by a 64-bit fingerprint of their
+// words (hash compaction: two states with one fingerprint would count as
+// one; at the sizes below the chance is below 10^-6, and it can only hide
+// a state, never invent a violation). On a violation the steps that led
+// to it are printed, actor.alt each.
+
+const STAY: usize = 0
+const MOVED: usize = 1
+const DEPTH: usize = 400
+const TABLE: usize = 4194304
+
+var stack: [DEPTH][W]usize = undefined
+var tried: [DEPTH]usize = undefined
+var seen: [TABLE]usize = undefined
+var states: usize = 0
+var deepest: usize = 0
+var cut: usize = 0
+var probe: [W]usize = undefined
+
+fn fingerprint(s: *[W]usize) -> usize {
+    var h: usize = 14695981039346656037
+    var k: usize = 0
+    while k < W {
+        h = (h ^ s.*[k]) *% 1099511628211
+        h = h ^ (h >> 29)
+        k += 1
+    }
+    if h == 0 { h = 1 }
+    return h
+}
+
+fn remember(s: *[W]usize) -> bool {
+    const h = fingerprint(s)
+    var at = h & (TABLE - 1)
+    while seen[at] != 0 {
+        if seen[at] == h { return false }
+        at = (at + 1) & (TABLE - 1)
+    }
+    seen[at] = h
+    states += 1
+    return true
+}
+
+// 0 when the state is good; else a violation's code.
+fn examine(d: usize) -> usize {
+    var c: usize = 0
+    while c < ACTORS * 2 {
+        probe = stack[d]
+        const r = step(&probe, c / 2, c % 2)
+        if r != STAY { return 0 }
+        c += 1
+    }
+    return ended(&stack[d])
+}
+
+fn trail(depth: usize, last: usize) -> void {
+    say("\n    steps (actor.alt):")
+    var k: usize = 0
+    while k < depth {
+        sayStep(tried[k] - 1)
+        k += 1
+    }
+    sayStep(last)
+    say("\n")
+}
+
+fn sayStep(c: usize) -> void {
+    var text: [5]u8 = undefined
+    text[0] = 32
+    text[1] = @intCast(u8, 48 + c / 2)
+    text[2] = 46
+    text[3] = @intCast(u8, 48 + c % 2)
+    _ = unsafe { linux.syscall3(1, 1, @intFromPtr(&text), 4) }
+}
+
+// Every state from the start: 0, or the first violation's code.
+fn explore() -> usize {
+    var k: usize = 0
+    while k < TABLE {
+        seen[k] = 0
+        k += 1
+    }
+    states = 0
+    deepest = 0
+    cut = 0
+    start(&stack[0])
+    _ = remember(&stack[0])
+    var r = examine(0)
+    if r != 0 {
+        trail(0, 0)
+        return r
+    }
+    var depth: usize = 0
+    tried[0] = 0
+    while true {
+        if tried[depth] >= ACTORS * 2 {
+            if depth == 0 { break }
+            depth -= 1
+            continue
+        }
+        const c = tried[depth]
+        tried[depth] += 1
+        stack[depth + 1] = stack[depth]
+        r = step(&stack[depth + 1], c / 2, c % 2)
+        if r == STAY { continue }
+        if r != MOVED {
+            trail(depth, c)
+            return r
+        }
+        if !remember(&stack[depth + 1]) { continue }
+        if states > TABLE / 4 * 3 {
+            say("    the table is full\n")
+            return 99
+        }
+        if depth + 2 >= DEPTH {
+            cut += 1
+            continue
+        }
+        depth += 1
+        if depth > deepest { deepest = depth }
+        tried[depth] = 0
+        r = examine(depth)
+        if r != 0 {
+            trail(depth - 1, tried[depth - 1] - 1)
+            return r
+        }
+    }
+    return 0
+}
+
+fn digits(value: usize, into: *[24]u8) -> usize {
+    var n = value
+    var k: usize = 24
+    while true {
+        k -= 1
+        into.*[k] = @intCast(u8, 48 + n % 10)
+        n /= 10
+        if n == 0 { break }
+    }
+    return k
+}
+
+fn say(text: []const u8) -> void { _ = unsafe { linux.syscall3(1, 1, @intFromPtr(text.pointer), text.length) } }
+
+fn sayNumber(value: usize) -> void {
+    var text: [24]u8 = undefined
+    const from = digits(value, &text)
+    _ = unsafe { linux.syscall3(1, 1, @intFromPtr(&text) + from, 24 - from) }
+}
+
+// One run of the model as configured: its name, what it must find (0 for
+// nothing), what it found. Whether the two agree.
+fn run(name: []const u8, expected: usize) -> bool {
+    say(name)
+    say(": ")
+    const found = explore()
+    say("states ")
+    sayNumber(states)
+    say(", depth ")
+    sayNumber(deepest)
+    if cut != 0 {
+        say(", cut at the depth bound ")
+        sayNumber(cut)
+    }
+    say(", found ")
+    say(verdict(found))
+    say(", expected ")
+    say(verdict(expected))
+    if found == expected {
+        say(": as expected\n")
+        return true
+    }
+    say(": NOT AS EXPECTED\n")
+    return false
+}
