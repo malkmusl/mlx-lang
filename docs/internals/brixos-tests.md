@@ -336,9 +336,15 @@ kernel unpacks only the chunks that are read or run.
   threads as waits were ended by a wake. The machine itself says when a
   thread is on two processors, when one runs that is stopped, suspended
   or over, when a processor idles beside a ready thread or a deadline no
-  timer is set for, and when the processors wait for each other. Each of
-  these was seen to fail with the rule behind it taken out of the kernel
-  (SMART-THREADS.md, step 27).
+  timer is set for, and when the processors wait for each other. Which
+  of the kernel's rules it was seen to fail without, and which it does
+  not see the want of, is in SMART-THREADS.md, step 27.
+- `tests/933_kernel_late_deadline_runtime.mlx` is one order of events on
+  that machine that chance does not find: a wait with a later deadline is
+  begun on a second processor, and the wait with the soonest one is ended,
+  while the first processor is between that wait's begin and its last
+  step. The idle processor has to be told of the later deadline all the
+  same.
 
 A program's ELF headers are the file's word too.
 `tests/659_kernel_elf_segment_bounds_runtime.mlx` holds that a segment or
