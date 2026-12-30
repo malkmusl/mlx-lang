@@ -1373,7 +1373,14 @@ What WebKit has for compositing, and what the port takes:
   frame, and learns of that when it reads what came during the last turn,
   after its first chance to draw; and once a frame was drawn the turn is
   due, however fast frames come. A frame the desktop has not asked for by
-  then does not hold up the page: the next takes its place. Resize, a
+  then does not hold up the page: the next takes its place. Where the card
+  copies the frame for the window (`fetchFrame`, above) the two meet: the
+  window's draw, which the loop waited for, asks for the copy and paints
+  nothing yet, the frame is no longer a new one once the card has the copy
+  (`startFetch`; the time line's "window takes the frame (fetched...)"), so
+  the loop's next wake turns it and the page's next update runs beside the
+  card; the draw that finds the frame there comes with the fetch's end.
+  Resize, a
   hidden page, a compositor changed (CPU and card), forced dark mode,
   video, WebGL and canvas layers go through the same take as before: their
   state is committed with the update's. Two things that were rare with one
