@@ -1161,12 +1161,13 @@ What WebKit has for compositing, and what the port takes:
   update and the next frame go on beside it; the frame after that one waits
   until the copy is there, so that no more than two are at the card. A
   window that goes on shows the frame an update of the page's later, and
-  with a busy page half as many as it could, so where the card is quick
-  (the last ones there within 8 ms, `quickCard`) the window's draw does
-  wait for it, and the compositor's thread alone goes on. A
-  frame of another size than the window's, the first in new buffers and
-  one that the card refuses are waited for as they are taken
-  (`presentFrame`), and with `MLX_COMPOSITOR_PRESENT=wait` all are. On a CPU's device (lavapipe, llvmpipe,
+  a busy page's fewer of them (a fifth fewer on a news page scrolled), so
+  where the card is quick (the last ones there within 8 ms, `quickCard`)
+  the window's draw does wait for it, and the compositor's thread alone
+  goes on. A frame of another size than the window's, the first in new
+  buffers and one that the card refuses are waited for as they are taken
+  (`presentFrame`), and with `MLX_COMPOSITOR_PRESENT=wait` all are.
+  On a CPU's device (lavapipe, llvmpipe,
   SwiftShader) frames are read back by default, since there the copy is
   the processor's too and the take waits for the frame's drawing, which
   the asynchronous read leaves to the device's threads (on lavapipe the
@@ -1343,8 +1344,8 @@ readings and subtracts: `MlxLayerTreeHost::gpuFigures()` (frames with
 their flush, tiles' wait, wait and composing; the page's updates on the
 main thread; frames taken, with the time from the window's asking until
 they were there, the time ANGLE's work was given to the card and the
-card's over the frame and its copy into the window; and what our Vulkan driver
-counted, `mlxVulkanFigures` of libmlxvulkan). Voyager keeps the last
+card's over the frame and its copy into the window; and what our Vulkan
+driver counted, `mlxVulkanFigures` of libmlxvulkan). Voyager keeps the last
 spans in which a page moved for `voyager://gpu` and says each as a line
 (projects/voyager/README.md). With `MLX_TRACE_COMPOSITOR` the port also
 says once which of ANGLE's features are on (`ANGLE: N of M features on:

@@ -3066,9 +3066,9 @@ bool MlxLayerTreeHost::takeFrame(uint32_t* pixels, int width, int height, int st
 // that no more than two are at the card.
 //
 // A window that turned its loop meanwhile would show the frame an update of
-// the page's later, and with a busy page half as many as it could: where the
-// card is quick, as the last ones say, the window's thread waits for it
-// (quickCard at most).
+// the page's later, and a busy page's fewer of them: where the card is quick,
+// as the last ones say, the window's thread waits for it (quickCard at
+// most).
 //
 // What cannot be fetched, a frame of another size than the window's, the
 // first in new buffers, one the card refuses, is presented as it was, waited
