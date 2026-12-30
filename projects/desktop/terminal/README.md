@@ -39,6 +39,15 @@ tools/check_terminal.sh              # the emulation, the drawing, the pty
   closes, how long its loop was away from its events at most
   (`tools/check_desktop_clients.sh` holds it under half a second with
   `yes` running).
+- A line that scrolls the screen moves the screen's cells one row.
+  `std.terminal` moves them by blocks (rows are copied whole, a cleared
+  line is made by doubling): a scrolled line costs 1.9 to 2.4 µs on 80 x
+  24 cells, 4.2 to 4.6 µs on 120 x 40 and 11 to 12 µs on 240 x 70, where
+  moving a cell at a time cost 22 to 30, 56 to 64 and 136 to 248 µs
+  (200,000 lines of `y`, three runs, load 10 to 11). 100,000 lines of
+  `yes` take the window 0.23 to 0.39 s of its loop instead of 1.7 to
+  2.4 s. `tests/1012_terminal_moves_runtime.mlx` holds the moves against
+  a screen kept a cell at a time.
 - The window follows the size its compositor configures, in whole cells,
   and the shell learns each new size (`TIOCSWINSZ`, so `stty size` and
   `$COLUMNS` follow). It starts at 80x24.

@@ -162,7 +162,12 @@ compared as before, where a whole frame drawn into the kept one would be
 all damage. `std.ui.terminal.update` is such a draw: it keeps
 what each cell shows, draws the cells that changed, moves rows of
 pixels for text that scrolled, and returns the rectangle
-(`tests/471_terminal_cells_runtime.mlx`). With `MLX_FRAMES_SAY=1` in the
+(`tests/471_terminal_cells_runtime.mlx`). The screen under it,
+`std.terminal`, moves its cells by blocks when lines scroll or
+characters are put in and taken out (a scrolled line: about 2 µs on 80 x
+24 cells); `tests/1012_terminal_moves_runtime.mlx` holds every such move
+against a screen the test keeps a cell at a time, and the history the
+lines leave into. With `MLX_FRAMES_SAY=1` in the
 environment every frame is said in a line on the program's errors
 (`frame: org.mlx.terminal 652x396 drawn in 153 us, changed 16x16 at
 110,22`), and kepler says what it composed for it. With
