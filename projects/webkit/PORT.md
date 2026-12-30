@@ -855,9 +855,10 @@ which waits for a lock it holds itself when it is the first to see a loss,
 and what it holds of a lost device's work is let go of before a context goes
 (port/angle/lost_work.cpp says why). A frame presented directly copies only
 what changed into the window's buffer when that holds the frame before.
-tools/check_voyager_driver.sh runs the trial, the pages and a device lost
-at each of a row of submits on Linux; the card's model refuses submits and
-memory on demand as well (projects/brix/vulkan/README.md, `library/host.mlx`).
+tools/check_voyager_driver.sh runs all of it on Linux but the return after
+a pause: the trial, the pages, a device lost at each of a row of submits,
+and on the card's model submits refused and memory that is not there, once
+and several times (projects/brix/vulkan/README.md, `library/host.mlx`).
 
 **What stands on our own driver** (projects/brix/vulkan, "What is reported
 is what is built"), seen on the host's model of the card, not on the card:
