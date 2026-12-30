@@ -21,6 +21,7 @@ const brix = std.os.brix
 const socket = std.linux.socket
 const event = std.linux.event
 const dns = @import("./net/dns.mlx")
+const kernel = @import("./sync/kernel.mlx")
 
 pub const Family = enum(u8) {
     ipv4,
@@ -46,6 +47,9 @@ pub const ECONNREFUSED: isize = -111
 // device, the link down, no address, or no gateway to it).
 pub const ENETUNREACH: isize = -101
 pub const EINVAL: isize = -22
+// The task that waited was cancelled, or its scope's deadline passed
+// (std.task): the wait ended for that alone.
+pub const ECANCELED: isize = kernel.CANCELLED
 const EIO: isize = -5
 const EAFNOSUPPORT: isize = -97
 
@@ -76,6 +80,19 @@ blocking(kernel) fn waitFor(handle: brix.Handle, want: u32, deadline: usize) -> 
         return result > 0
     }
     return false
+}
+
+// The same under a scope of std.task (kernel.scoped()), by the scope's
+// cancel too: above 0 when the socket is ready, 0 at `until` (0: none),
+// ECANCELED, or another number below 0.
+blocking(kernel) fn waitUnder(fd: isize, writable: bool, until: usize) -> isize {
+    if comptime builtin.os == builtin.Os.brixos {
+        var items: [1]brix.WaitItem = undefined
+        items[0] = brix.WaitItem.{ .handle = handleOf(fd), .want = if writable { brix.State.WRITABLE | brix.State.PEER_GONE } else { brix.State.READABLE }, .seen = 0, .reserved = 0 }
+        const result = kernel.anyOf(@intFromPtr(&items), 1, until)
+        return if result < 0 && result != ECANCELED { EIO } else { result }
+    }
+    return kernel.ready(fd, writable, until)
 }
 
 fn handleOf(fd: isize) -> brix.Handle { return @intCast(brix.Handle, @bitCast(usize, fd) & 0xFFFFFFFF) }
@@ -491,7 +508,10 @@ pub blocking(kernel) fn connect(address: *const Address, timeoutMs: isize) -> is
     const fd = connectBegin(address)
     if fd < 0 { return fd }
     var result: isize = 0
-    if comptime builtin.os == builtin.Os.brixos {
+    if kernel.scoped() {
+        const ready = waitUnder(fd, true, kernel.moment(timeoutMs))
+        if ready <= 0 { result = if ready == 0 { ETIMEDOUT } else { ready } }
+    } else if comptime builtin.os == builtin.Os.brixos {
         if !waitFor(handleOf(fd), brix.State.WRITABLE | brix.State.PEER_GONE, deadlineAfter(timeoutMs)) { result = ETIMEDOUT }
     } else {
         const ready = event.waitReady(fd, true, timeoutMs)
@@ -540,9 +560,48 @@ pub fn listen(address: *const Address, backlog: usize) -> isize {
     return fd
 }
 
+// What acceptUnder has the kernel do.
+const Accept = struct {
+    listener: isize
+    address: usize
+    length: usize
+}
+
+fn acceptOnce(argument: usize, deadline: usize) -> isize {
+    const what = unsafe { @ptrFromInt(*const Accept, argument) }
+    return unsafe { socket.accept4(what.*.listener, what.*.address, what.*.length, socket.SOCK_CLOEXEC) }
+}
+
+// accept under a scope of std.task. (Another may take the connection
+// between the wait and the call, which then waits itself.)
+fn acceptUnder(listener: isize, peer: *Address) -> isize {
+    while true {
+        const ready = waitUnder(listener, false, 0)
+        if ready < 0 { return ready }
+        if comptime builtin.os == builtin.Os.brixos {
+            var from: brix.SocketAddress = undefined
+            const accepted = brix.socketAccept(handleOf(listener), &from)
+            if accepted >= 0 {
+                peer.* = ipv4(from.address[0], from.address[1], from.address[2], from.address[3], @intCast(u16, from.port & 0xFFFF))
+                return accepted
+            }
+            if accepted != -brix.Status.would_block && accepted != -brix.Status.interrupted { return EIO }
+            continue
+        }
+        var raw: [28]u8 = undefined
+        var length: u32 = 28
+        var what = Accept.{ .listener = listener, .address = @intFromPtr(&raw), .length = @intFromPtr(&length) }
+        const fd = kernel.call(acceptOnce, @intFromPtr(&what))
+        if fd >= 0 { _ = fromSockaddr(&raw, @intCast(usize, length), peer) }
+        return fd
+    }
+    return EIO
+}
+
 // The next connection of a listening socket: its descriptor (blocking,
 // close on exec), or -errno; the peer's address in `peer`.
 pub blocking(kernel) fn accept(listener: isize, peer: *Address) -> isize {
+    if kernel.scoped() { return acceptUnder(listener, peer) }
     if comptime builtin.os == builtin.Os.brixos {
         while true {
             var from: brix.SocketAddress = undefined
@@ -580,8 +639,23 @@ pub fn localAddress(fd: isize, out: *Address) -> bool {
     return fromSockaddr(bytes, @intCast(usize, length), out)
 }
 
-// Sends all of `data`; false when the connection failed.
+// send under a scope of std.task.
+fn sendUnder(fd: isize, data: []const u8) -> bool {
+    var sent: usize = 0
+    while sent < data.length {
+        if waitUnder(fd, true, 0) < 0 { return false }
+        const now = sendNow(fd, data[sent..data.length])
+        if now == EAGAIN { continue }
+        if now <= 0 { return false }
+        sent += @intCast(usize, now)
+    }
+    return true
+}
+
+// Sends all of `data`; false when the connection failed, or when the task
+// that sends was cancelled before all of it was away.
 pub blocking(kernel) fn send(fd: isize, data: []const u8) -> bool {
+    if kernel.scoped() { return sendUnder(fd, data) }
     var sent: usize = 0
     if comptime builtin.os == builtin.Os.brixos {
         while sent < data.length {
@@ -605,9 +679,21 @@ pub blocking(kernel) fn send(fd: isize, data: []const u8) -> bool {
     return true
 }
 
+// receive under a scope of std.task.
+fn receiveUnder(fd: isize, into: [*]u8, room: usize) -> isize {
+    while true {
+        const ready = waitUnder(fd, false, 0)
+        if ready < 0 { return ready }
+        const got = receiveNow(fd, into, room)
+        if got != EAGAIN { return got }
+    }
+    return EIO
+}
+
 // Some bytes, at least one unless the peer closed (0) or the connection
-// failed (-errno).
+// failed (-errno; ECANCELED: the task that waits was cancelled).
 pub blocking(kernel) fn receive(fd: isize, into: [*]u8, room: usize) -> isize {
+    if kernel.scoped() { return receiveUnder(fd, into, room) }
     if comptime builtin.os == builtin.Os.brixos {
         while true {
             const taken = brix.socketReceive(handleOf(fd), into[0..room], null)
@@ -651,7 +737,10 @@ pub fn receiveNow(fd: isize, into: [*]u8, room: usize) -> isize {
 }
 
 // Whether bytes can be received within `timeoutMs` (negative: wait).
+// (False too when the task that waits was cancelled: a loop that waits in
+// slices has a check point.)
 pub blocking(kernel) fn readable(fd: isize, timeoutMs: isize) -> bool {
+    if timeoutMs != 0 && kernel.scoped() { return waitUnder(fd, false, kernel.moment(timeoutMs)) > 0 }
     // (brixOS: the peer's end and a connection that failed are readable
     // too; the receive that follows says which.)
     if comptime builtin.os == builtin.Os.brixos { return waitFor(handleOf(fd), brix.State.READABLE, deadlineAfter(timeoutMs)) }
@@ -703,14 +792,16 @@ pub fn resolve(name: []const u8, port: u16, found: [*]Address, max: usize, timeo
 // names up (a server failure, the query refused: a resolver without a
 // way out says so) and no other answered, or because the text is no
 // name a server could be asked for (an empty part between its dots, a
-// part longer than 63 bytes, more than 253 in all).
+// part longer than 63 bytes, more than 253 in all), or because the task
+// that asked was cancelled (std.task) before an answer came.
 pub const Lookup = enum(u8) {
     found,
     no_server,
     no_answer,
     no_name,
     unable,
-    bad_name
+    bad_name,
+    cancelled
 }
 
 // resolve, and into `why` what became of it: a program can say why a
