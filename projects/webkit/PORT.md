@@ -1535,6 +1535,15 @@ system's EGL:
   (LLVM, libstdc++) are glibc's, which mlxlibc's loader binds lazily
   (`RTLD_LAZY`, as the Khronos loader opens drivers) with the glibc names
   they call (compiler/libc/gnu.mlx).
+- **A pass's commands are ANGLE's own until it ends**
+  (`ANGLE_USE_CUSTOM_VULKAN_RENDER_PASS_CMD_BUFFERS` and
+  `…_OUTSIDE_RENDER_PASS_CMD_BUFFERS`, on by default in ANGLE's GN build,
+  which WebKit's CMake does not read): not a secondary command buffer
+  each. In those a pass that a clear under a scissor begins has no push
+  constants when it is not the submit's first, and its draws are lost on
+  our driver (a secondary begins with none, as Vulkan says; lavapipe
+  keeps the primary's): of two frames composed in one submit the second
+  one's change was missing.
 - **The context: GraphicsContextGLMlx.** WebKit's `GraphicsContextGLANGLE`
   (its drawing buffer a texture of a framebuffer object, multisampled or
   not, preserved or not) with the platform part GTK's and WPE's
