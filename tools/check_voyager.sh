@@ -110,7 +110,10 @@
 #      animation frames change nothing in view, rests at a third of the
 #      rate at most, and runs faster again after a click; on a display of
 #      120 and of 240 frames a second (MLX_REFRESH_RATE) a page whose
-#      main thread is busy (busy.html) keeps its animation frames;
+#      main thread is busy (busy.html) keeps its animation frames, and on
+#      a desktop that asks for the window's frames 60 times a second
+#      WebCore's loop never turns over a frame that waits to be drawn, nor
+#      waits for the window more than twice;
 #  24. WebGL (M8): projects/voyager/tests/webgl.html's canvas, a triangle
 #      turning on green drawn from requestAnimationFrame (ANGLE on Vulkan,
 #      the drawing buffer read back into the canvas' layer each frame),
@@ -922,7 +925,7 @@ echo "ok   a wheel over a listener that may prevent it: the first step is the pa
 # busy is not the last, or no animation frame ever comes again.
 for display in 120 240; do
     write_runner "$work/voyager-display" busy.html MLX_REFRESH_RATE=$display MLX_TRACE_COMPOSITOR=2
-    printf 'wait 9000\nclose\n' > "$work/display.script"
+    printf 'display 60\nwait 9000\nclose\n' > "$work/display.script"
     run_scenario display "$work/display.script" "$work/voyager-display"
     log=$work/voyager.log
     seconds=$(grep -o "^voyager: title busy:[0-9]*" "$log" | cut -d: -f3 | tr '\n' ' ')
@@ -930,12 +933,22 @@ for display in 120 240; do
     (( $(wc -w <<< "$seconds") >= 3 && ${least:-0} >= 5 )) || { cat "$log" >&2; fail "the page stood still on a display of $display frames a second (animation frames in each second: ${seconds:-none})"; }
     echo "ok   on a display of $display frames a second a page with a busy main thread keeps its animation frames (in each second: ${seconds% })"
 done
-# (The trace of the last: a frame that is ready goes into the window before
-# WebCore's loop turns, but never two without a turn between them, or a
-# window slower than its frames would leave the page standing.)
-held=$(awk '/^chain .* the window draws first/ { held++; if (held > most) most = held; all++ } /^chain .* loop turn begins/ { held = 0 } END { print most + 0, all + 0 }' "$log")
-(( ${held% *} == 1 && ${held#* } >= 30 )) || { cat "$log" >&2; fail "frames shown first without a turn of the page's loop between them: ${held% *} in a row (of ${held#* })"; }
-echo "ok   a frame goes into the window before the page's next turn, one at a time (${held#* } times)"
+# (The trace of the last, on a desktop that asks for the window's frames 60
+# times a second: WebCore's loop does not turn over a frame that already
+# waited when the last turn ended, or the page's next update replaces it
+# unseen; it does once the window drew, or had its turn twice and could not
+# (the first time it reads that the desktop asks): never longer, or a window
+# slower than its frames would leave the page standing.)
+read -r held all waited over <<< "$(awk '
+    /^chain .* compositor +frame: handed to the window/ { ready = $2 }
+    /^chain .* window +takes the frame/ { ready = 0; drawn = 1 }
+    /^chain .* loop turn ends/ { waits = ready && ready < $2 - 1; drawn = 0; held = 0 }
+    /^chain .* the window draws first/ { if (++held > most) most = held; all++ }
+    /^chain .* loop turn begins/ { if (waits) { times++; if (!drawn && held < 2) over++ } waits = 0; held = 0 }
+    END { print most + 0, all + 0, times + 0, over + 0 }' "$log")"
+(( held <= 2 && all >= 30 )) || { cat "$log" >&2; fail "the page's loop waited for the window $held times in a row (of $all)"; }
+(( waited >= 5 && over == 0 )) || { cat "$log" >&2; fail "the page's loop turned over a frame the window had not drawn $over times (of $waited)"; }
+echo "ok   a frame goes into the window before the page's next turn ($waited waited at a turn's end), and holds it up twice at most ($all times)"
 # 23c: an animation nobody can see rests (its frames change no pixel:
 # ten a second after a second and a half), and runs again while somebody
 # waits: a click.

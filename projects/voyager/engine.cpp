@@ -536,15 +536,12 @@ struct Engine {
     int paintedTab { 0 };
     const MlxLayerTreeHost* paintedHost { nullptr };
     IntSize paintedSize;
-    // A frame of the shown tab's compositor waits to be put into the
-    // window before the main thread's other work (showFrameFirst).
-    bool showsFrameFirst { false };
-    // (From then until the window was woken again: its tick does not turn
-    // the loop either.)
+    // WebCore's loop waits while a frame of the shown tab's compositor is
+    // put into the window (showFrameFirst): until the window was woken
+    // again, its tick does not turn the loop either.
     bool turnWaitsForFrame { false };
-    // (WebCore's loop has not turned since a frame went first: no other
-    // goes first before it has.)
-    bool turnIsOwed { false };
+    // (How often it has waited since it last turned.)
+    unsigned waits { 0 };
     // VOYAGER_TRACE: the shown tab's compositor's counts last written.
     unsigned tracedPaints { 0 };
     unsigned tracedFrames { 0 };
@@ -903,11 +900,9 @@ void engineResize(Engine* engine, int width, int height)
 // largest damage (MlxLayerTreeHost::LastSecond), and the frames a second.
 // When nothing changed between two of them that is no frame rate, and the
 // line ends "idle between, in the last second N": the frames made).
-int engineCycle(Engine* engine)
+static int turnLoop(Engine* engine)
 {
-    if (engine->turnWaitsForFrame)
-        return 1;
-    engine->turnIsOwed = false;
+    engine->waits = 0;
     if (mlxTracesChain())
         mlxSayOfChain("main", "loop turn begins");
     RunLoop::cycle();
@@ -970,22 +965,24 @@ int engineDescriptor(Engine* engine)
 // thread turns WebCore's loop, where the page's next update (script,
 // style, layout: tens of milliseconds on a large page) may be waiting:
 // 1 when the window is to draw first and be woken again for the rest.
-// Once for a frame: a window that cannot draw now (the desktop has not
-// asked for its next frame yet) does not hold up the page. And once for a
-// turn: where drawing the window takes longer than the compositor's next
-// frame of a video or an animation (a large window, a slow machine), a new
-// one is ready each time, and WebCore's loop would never turn.
+// Twice between two turns at most: the window's loop draws and then reads
+// what the desktop sent, so that the desktop's asking for the next frame,
+// come during the last turn, is not known before the second time. A window
+// that still cannot draw then (not asked yet) does not hold up the page;
+// and once a frame was drawn the turn is due (enginePaint): where drawing
+// takes longer than the compositor's next frame of a video or an
+// animation (a large window, a slow machine), a new one is ready each
+// time, and WebCore's loop would never turn.
+constexpr unsigned mostWaits = 2;
 static bool showFrameFirst(Engine& engine)
 {
     Tab* shown = engine.shown;
-    if (mlxChainIsSerial() || !engine.compositing || engine.turnIsOwed || !shown || !shown->host || !shown->host->hasNewFrame())
+    if (mlxChainIsSerial() || !engine.compositing || engine.waits >= mostWaits || !shown || !shown->host || !shown->host->hasNewFrame())
         return false;
-    if (std::exchange(engine.showsFrameFirst, true))
-        return false;
+    ++engine.waits;
     if (mlxTracesChain())
         mlxSayOfChain("main", "a frame is ready: the window draws first");
     engine.turnWaitsForFrame = true;
-    engine.turnIsOwed = true;
     signalWindow(engine);
     return true;
 }
@@ -999,7 +996,19 @@ int engineWake(Engine* engine)
     if (showFrameFirst(*engine))
         return 1;
     engine->turnWaitsForFrame = false;
-    return engineCycle(engine);
+    return turnLoop(engine);
+}
+
+// The window's clock, for what wakes nobody. It is due right after a wake
+// that turned the loop for longer than its interval, before the window has
+// drawn: a frame that came in that turn goes first here, too, or the page's
+// next update runs in this one and the frame after replaces it unseen (a
+// third of bild.de's under a script's scroll).
+int engineCycle(Engine* engine)
+{
+    if (engine->turnWaitsForFrame || showFrameFirst(*engine))
+        return 1;
+    return turnLoop(engine);
 }
 
 int engineDamage(Engine* engine, int* rects, int capacity)
@@ -1115,7 +1124,8 @@ void enginePaint(Engine* engine, uint32_t* pixels, int width, int height, int st
         engine->damage.append(IntRect(0, 0, width, height));
         return;
     }
-    engine->showsFrameFirst = false;
+    if (engine->turnWaitsForFrame)
+        engine->waits = mostWaits;
     if (tab->host->takeFrame(pixels, width, height, stride, engine->damage, intact)) {
         engine->paintedTab = tab->id;
         engine->paintedHost = tab->host.get();

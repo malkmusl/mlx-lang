@@ -1208,10 +1208,15 @@ What WebKit has for compositing, and what the port takes:
   use up the page's request, or the count of ticks nobody asked for after
   which the clock stops, without an update of it, and the page would stand
   still for good. Voyager shows a frame before it turns WebCore's loop
-  again (`showFrameFirst` in engine.cpp: the window's frame-ready event is
-  answered first; one turn at most held back, then WebCore's loop turns
-  before another frame goes first, however fast they come), since the next
-  update now sits in that loop when a frame becomes ready. Resize, a
+  again (`showFrameFirst` in engine.cpp, at the window's wake and at its
+  clock, which is due right after a turn longer than its interval), since
+  the next update now sits in that loop when a frame becomes ready, and its
+  frame would replace this one unseen. The loop waits twice at most between
+  two turns: the window draws only when the desktop has asked for its next
+  frame, and learns of that when it reads what came during the last turn,
+  after its first chance to draw; and once a frame was drawn the turn is
+  due, however fast frames come. A frame the desktop has not asked for by
+  then does not hold up the page: the next takes its place. Resize, a
   hidden page, a compositor changed (CPU and card), forced dark mode,
   video, WebGL and canvas layers go through the same take as before: their
   state is committed with the update's. Two things that were rare with one

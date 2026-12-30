@@ -359,7 +359,8 @@ scrolling: the first step of a wheel's sequence is the page's, the rest
 scroll at once. Three more scenarios hold what a page making its next
 update while the last is painted could break:
 [`tests/busy.html`](tests/busy.html) on displays of 120 and 240 frames a
-second (a page with a busy main thread never stands still),
+second (a page with a busy main thread never stands still, and no update
+of it runs over a frame that the window could still draw),
 [`tests/beside.html`](tests/beside.html) (a page beside a video that
 plays: no old pixels stay) and
 [`tests/webgllate.html`](tests/webgllate.html) (a canvas drawn by WebGL
