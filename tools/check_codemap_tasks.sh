@@ -12,6 +12,7 @@
 #     scope with its name, how it goes and what it waits for, and what
 #     its block captures;
 #   - a program that was killed in the middle;
+#   - its threads called what a terminal would obey;
 #   - its picture written over with numbers that name nothing and sums that
 #     no word holds: whatever is said of it, the tool ends well;
 #   - a program that does not run: its block literals, from its file, a
@@ -154,6 +155,11 @@ says '^  main: waits .* for the end of thread host; ' \
   "^  $test993:$(line993 'named("one")'):scope: 1125 threads, .* in all, the longest .*, 1 failed$" \
   '^    captures fails: bool by copy$'
 silent 'waiting for each other|half written|without a record'
+# (A thread may be called anything. The picture's copy takes its place.)
+sed -i 's/host/\x1b[2J/g' "$XDG_RUNTIME_DIR/mlx/tasks/"*"-$running.tasks"
+look "$running"
+says '^    thread \?\[2J: runs, '
+silent $'\x1b'
 kill -9 "$running"
 wait "$running" 2>/dev/null || true
 running=
@@ -181,9 +187,9 @@ look "$pid"
 says "^ring \(pid $pid, was ended after "
 echo "ok   a program that was killed"
 
-# (The header's page stays: a picture of another version is not read.)
 picture=$(find "$XDG_RUNTIME_DIR/mlx/tasks" -name "ring-$pid.tasks")
 chmod 600 "$picture"
+# (The header's page stays: a picture of another version is not read.)
 size=$(($(stat -c %s "$picture") - 4096))
 for byte in 376 377 002 200 020; do
   head -c "$size" /dev/zero | tr '\0' "\\$byte" | dd of="$picture" bs=4096 seek=1 conv=notrunc status=none
