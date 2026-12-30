@@ -435,6 +435,12 @@ stack builds it. The rest is asked with plain values.
 is told never goes back, although the processors' counters may differ:
 four threads ask while the counter goes to and fro.
 
+`tests/950_kernel_clock_rate_runtime.mlx` holds that the counter's rate is
+measured right at boot on a processor that is taken away while the timer
+runs (a virtual machine on a busy host): a disturbed shot is refused and
+another one fired. Before, such a boot took 2100 MHz for up to 30934 and
+its clock went that much too slowly.
+
 `tests/488_kernel_random_runtime.mlx` holds the random number generator:
 its block function against RFC 8439's vector and `std.crypto`, that it
 calls itself fit for secrets only when keyed from words a working source

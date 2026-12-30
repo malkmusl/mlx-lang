@@ -416,6 +416,10 @@
 #   tests/943_kernel_clock_told_runtime.mlx
 #                                       the clock brixOS tells a program
 #                                       never goes back (clock.mlx, told)
+#   tests/950_kernel_clock_rate_runtime.mlx
+#                                       the counter's rate at boot, measured
+#                                       while the processor is taken away
+#                                       (clock.mlx, Measured)
 #   tests/794_kernel_outside_words_overflow_runtime.mlx
 #                                       words from outside the kernel at
 #                                       2^63 and 2^64 - 1
@@ -919,6 +923,7 @@ run 633_kernel_linux_signal_restart_runtime "brixOS's Linux signals (linux/syste
 run 634_kernel_linux_timespec_runtime "brixOS's Linux timespec (linux/system.mlx, System.timespecValue), built for the host: ordinary values their nanoseconds, the largest that fits itself, one more and LONG_MAX seconds (sleep infinity) forever (-1) instead of a wrapped -1 that returned at once; a negative tv_sec, a tv_nsec of 10^9 or more EINVAL"
 run 635_kernel_linux_clock_nanosleep_runtime "brixOS's Linux clock_nanosleep (linux/system.mlx, System.sleepLength), built for the host: relative times as given on either clock; TIMER_ABSTIME until that time of MONOTONIC, BOOTTIME or REALTIME, 0 when it has passed; forever kept; another clock or flag EINVAL"
 run 943_kernel_clock_told_runtime "the clock brixOS tells a program (clock.mlx, told), built for the host: a processor whose counter is behind is told what another was told already, and four threads that ask at once see it never go back"
+run 950_kernel_clock_rate_runtime "the rate of the time-stamp counter as brixOS measures it at boot (clock.mlx, Measured), built for the host: a shot of the PIT whose begin or end the processor missed is refused, one it was away in the middle of is right, and several say together what each alone does not"
 run 794_kernel_outside_words_overflow_runtime "words from outside the kernel (a program's, a disk's, a counter's) at 2^63 and 2^64 - 1 in the sums and products the kernel makes with them"
 run 946_kernel_card_numbers_runtime "the kernel's side of the card and numbers it does not choose, against the RX 580 as a table: sizes, offsets and counts at the ends of 31, 32, 63 and 64 bits, every word of a stream, clocks that are apart"
 run 636_kernel_pipe_atomic_write_runtime "brixOS's pipes (pipe.mlx Pipe.writableFor, files.mlx Descriptors.write), built for the host over the kernel's pipe and descriptor tables: 3900 bytes in, a non-blocking write of 200 would_block with nothing taken and one of 196 taken whole; a full pipe writable for nothing; a write longer than PIPE_BUF takes what fits"
