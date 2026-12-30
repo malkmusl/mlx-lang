@@ -13,7 +13,8 @@ projects/.../main.mlx -o ...`) and is checked by a script under `tools/`.
     `tools/check_wayland_protocols.sh`.
   - `dock/`, `launcher/`, `topbar/`, `settings/`, `files/`: the desktop's
     clients (the dock, the application launcher, the top bar, the
-    settings and the file manager); `tools/check_desktop_clients.sh`.
+    settings and the file manager); `tools/check_desktop_clients.sh`,
+    `tools/check_apps_page.sh` (Control's Apps page against a slow bus).
     The compositor's README describes them.
   - [`terminal/`](desktop/terminal/README.md): the terminal emulator, a
     window around `std.terminal` and `std.ui.terminal`;

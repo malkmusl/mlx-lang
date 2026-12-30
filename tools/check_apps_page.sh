@@ -76,14 +76,18 @@ quick "$work/refused.out" "a refused choice"
 echo "ok   a choice the bus refuses: its reason is on the page, the list as it was"
 
 # The bus stopped while the page is shown.
+# (The page's two ends are taken at once under numbers of our own: bash
+# forgets PAGE the moment the program ends, and a page that ended early
+# is then told as that, with what it said, not as an unbound variable.)
 coproc PAGE { "$work/bin/control" stalled 2>&1; }
 page_pid=$PAGE_PID
-read -r -t 10 line <&"${PAGE[0]}" && [[ "$line" == ready ]] || fail "the page was not ready: ${line:-nothing}" "$work/bus.log"
+{ exec {page_out}<&"${PAGE[0]:-}" {page_in}>&"${PAGE[1]:-}"; } 2> /dev/null || fail "the page ended before it was asked anything" "$work/bus.log"
+read -r -t 10 line <&"$page_out" && [[ "$line" == ready ]] || fail "the page was not ready: ${line:-nothing}" "$work/bus.log"
 kill -STOP "$bus_pid"
 start=$(date +%s%N)
-echo go >&"${PAGE[1]}"
+echo go >&"$page_in"
 : > "$work/stalled.out"
-while read -r -t 15 line <&"${PAGE[0]}"; do
+while read -r -t 15 line <&"$page_out"; do
     [[ "$line" == stalled ]] && break
     echo "$line" >> "$work/stalled.out"
 done
@@ -92,8 +96,8 @@ kill -CONT "$bus_pid"
 [[ "${line:-}" == stalled ]] || fail "the page did not come through three seconds of a stopped bus" "$work/stalled.out"
 [[ "$spent" -lt 3600 ]] || fail "three seconds of ticks took $spent ms with the bus stopped" "$work/stalled.out"
 grep -qx "shown as no MLXIPC" "$work/stalled.out" || fail "the page did not say that the bus is silent" "$work/stalled.out"
-echo go >&"${PAGE[1]}"
-while read -r -t 15 line <&"${PAGE[0]}"; do echo "$line" >> "$work/stalled.out"; done
+echo go >&"$page_in"
+while read -r -t 15 line <&"$page_out"; do echo "$line" >> "$work/stalled.out"; done
 wait "$page_pid" 2> /dev/null || fail "the page ended badly after the bus ran again" "$work/stalled.out"
 page_pid=
 grep -qx "again MLXIPC" "$work/stalled.out" || fail "the list did not come back when the bus ran again" "$work/stalled.out"
