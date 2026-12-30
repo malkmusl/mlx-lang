@@ -55,7 +55,8 @@ ignition --size 3840x2160 --bench 60          # set-up and frame times
 `--story` plays a boot as a script would tell it: units starting every
 0.3 s, the bar filling, the splash told to quit at 8.8 s and fading out
 (9.4 s of frames). `--threads N` draws with N threads (default: one for
-each processor).
+each processor, eight at most): the splash's own and N - 1 of std.task's
+pool.
 
 ## On brixOS
 
@@ -253,7 +254,8 @@ it into memory, and what changed is copied to the screen.
 | `paint.mlx` | the surface, packed colour arithmetic, sparks, glows, lines, copies |
 | `logo.mlx` | the MLX letters as shaded facets (std.ui.vector) and their glow |
 | `state.mlx` | the scene's data, shared by the drawing modules |
-| `bands.mlx` | sorting a recorded frame into bands, the threads drawing them, tiles back from the backdrop and out to the screen |
+| `bands.mlx` | sorting a recorded frame into bands, drawing one, tiles back from the backdrop and out to the screen |
+| `crew.mlx`, `crew.brixos.mlx` | a frame's bands drawn by several threads (std.task); on brixOS by one |
 | `captions.mlx` | lines of text laid out once and laid over each frame |
 | `backdrop.mlx` | the night, and baking the still parts into it |
 | `orbits.mlx` | turning rings, arcs, glints, the code graph's atoms, the dial, dust, stars |
