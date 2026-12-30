@@ -81,6 +81,13 @@
 # each count's serial log is kept as threads-smpN.log (the boot without
 # XSAVE's as threads-smpfxsave.log), the line editor's redraws taken out; a count that fails leaves its log there as far as
 # it got. Without it no log is kept.
+# BRIX_THREADS_TAGS=1 boots with translations kept under tags (the word
+# `always` in the image's settings/translation-tags; projects/brix/
+# README.md): the kernel says so, sysinfo names every processor, and no
+# load finds a change that had not marked its tag. (QEMU's TCG drops every
+# translation at each write of CR3 whatever the tag: what runs is the
+# kernel's side of it, not a processor that keeps them. Where QEMU's
+# -cpu max has no PCID the check fails and says that.)
 # Beside its verdict each count's line says what threadtest measured,
 # for a log to hold (figures, not bounds: nothing here fails by them):
 # the entries the scheduler's passes visit a kernel entry, in
@@ -171,7 +178,12 @@ figures() { grep -a -- "^$1" "$work/serial.txt" | sed 's/^.*: //' | paste -sd ' 
 # program's signal frames (the boot without XSAVE).
 "$compiler" --quiet --target=x86_64-brixos tests/threads/vector_state_brixos.mlx -o "$work/vectorstate"
 "$compiler" --quiet projects/brix/tools/vectors/main.mlx -o "$work/linux-vectors"
-"$work/brix-image" "$work/kernel" "$work/brix.img" "flux=$work/flux" "threadtest=$work/threadtest" "sysinfo=$work/sysinfo" "spawnraw=$work/spawnraw" "synclock=$work/synclock" "crashfull=$work/crashfull" "threadturns=$work/threadturns" "syncpark=$work/syncpark" "identity=$work/identity" "filesthreads=$work/filesthreads" "threadchurn=$work/threadchurn" "threadcontrol=$work/threadcontrol" "crashtwo=$work/crashtwo" "crashthread=$work/crashthread" "heaplarge=$work/heaplarge" "tinypage=$work/tinypage" "diagthreads=$work/diagthreads" "tlthreads=$work/tlthreads" "tlmain=$work/tlmain" "stackhole=$work/stackhole" "vectorstate=$work/vectorstate" "linux-vectors=$work/linux-vectors"
+settings=()
+if [[ -n "${BRIX_THREADS_TAGS:-}" ]]; then
+    echo always > "$work/translation-tags"
+    settings=("settings/translation-tags=$work/translation-tags")
+fi
+"$work/brix-image" "$work/kernel" "$work/brix.img" ${settings[@]+"${settings[@]}"} "flux=$work/flux" "threadtest=$work/threadtest" "sysinfo=$work/sysinfo" "spawnraw=$work/spawnraw" "synclock=$work/synclock" "crashfull=$work/crashfull" "threadturns=$work/threadturns" "syncpark=$work/syncpark" "identity=$work/identity" "filesthreads=$work/filesthreads" "threadchurn=$work/threadchurn" "threadcontrol=$work/threadcontrol" "crashtwo=$work/crashtwo" "crashthread=$work/crashthread" "heaplarge=$work/heaplarge" "tinypage=$work/tinypage" "diagthreads=$work/diagthreads" "tlthreads=$work/tlthreads" "tlmain=$work/tlmain" "stackhole=$work/stackhole" "vectorstate=$work/vectorstate" "linux-vectors=$work/linux-vectors"
 echo "ok   the kernel, threadtest, std's thread tests and the image build"
 
 # Waits (up to $3 s, 120 by default) until the output has $2 lines
@@ -349,6 +361,14 @@ for n in "${counts[@]}"; do
     grep -aq '^tlthreads 13$' "$work/serial.txt" || fail "-smp $n: two spawnRaw threads did not count in threadlocals of their own"
     grep -aq '^tlmain 13$' "$work/serial.txt" || fail "-smp $n: the main thread's threadlocals were not as the image, or not one per arena"
     grep -aq '^stackhole 13$' "$work/serial.txt" || fail "-smp $n: a thread's stack ran past its hole, or its fault was not the hole's"
+    if [[ -n "${BRIX_THREADS_TAGS:-}" ]]; then
+        ! grep -aq '^brixOS: translation-tags: this processor cannot' "$work/serial.txt" || fail "-smp $n: QEMU's -cpu max has no PCID: nothing ran with tags"
+        grep -aq '^brixOS: translation-tags: the processors keep the translations ' "$work/serial.txt" || fail "-smp $n: the kernel did not turn the tags on"
+        tags=$(output | grep -a "^translations kept of spaces left: on $n processors; " | tail -1) || fail "-smp $n: sysinfo does not say that $n processors keep tags"
+        [[ "$tags" =~ \;\ [1-9][0-9]*\ loads\ kept\ them, ]] || fail "-smp $n: no load of a space kept what was under its tag ($tags)"
+        ! grep -aq 'a stale tag' "$work/serial.txt" || fail "-smp $n: a load found a change that had not marked its tag"
+        echo "     -smp $n: $tags"
+    fi
     grep -aqE '^brixOS: x87, SSE and AVX state by XSAVE, [0-9]+ bytes a thread, XCR0 0x[0-9a-f]+ ' "$work/serial.txt" || fail "-smp $n: the kernel did not keep the vector state by XSAVE on -cpu max"
     grep -aq '^vectorstate 13$' "$work/serial.txt" || fail "-smp $n: the threads' YMM registers or their upcalls' context records were not as they set them"
     vectors=$(grep -a '^vector_state: ' "$work/serial.txt" | paste -sd '|' -)

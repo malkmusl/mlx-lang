@@ -27,6 +27,14 @@
 // ends the rest. A page a program shares with the kernel's accesses by
 // its frame (a word that is waited on without the kernel's lock) is the
 // frame itself, mapped a second time (`sharePage`).
+//
+// The translations (`remembers`; 932). A processor keeps what it read in
+// the page tables, each under the tag CR3 had, and forgets only what the
+// kernel's own instructions make it forget: a page (INVLPG), what is under
+// a tag (CR3 written). It reads ahead of the program too, right before
+// and right after its CR3 changes. The programs go to some pages through
+// them (`works`): the same addresses in every program, whose words say
+// whose they are and how often the page was replaced.
 const std = @import("std")
 const threads = @import("std.thread")
 const layout = @import("../../projects/brix/layout.mlx")
@@ -126,6 +134,19 @@ pub const Wrong = struct {
     pub const TABLES: usize = 57
     // An idle processor, a deadline, and no timer set for it.
     pub const UNCOVERED: usize = 58
+    // A word that a program read through its processor's translation is
+    // another program's, another page's, or from before a change that was
+    // over; or one written there is gone.
+    pub const STALE: usize = 70
+    // Tables that are nobody's in use, or a frame that is, through a
+    // translation that was kept.
+    pub const FREED: usize = 71
+    // A translation of another space than the one that is loaded.
+    pub const TAG: usize = 72
+    // CR3 with a tag, or with what is under it kept, where that is none.
+    pub const CR3: usize = 73
+    // A page a program may use, and its access ended.
+    pub const REFUSED: usize = 74
 }
 
 pub var wrong: usize = 0
@@ -183,11 +204,14 @@ pub var now: usize = 1000000000
 // machine's own firmware takes away.)
 fn time() -> usize {
     if inTurns { return now }
-    if program != null && acting == CPUS && me() < CPUS {
-        const r = chance(16000)
-        if r < 160 { yieldHost() } else if r < 164 { _ = std.time.sleepNanoseconds(200000) } else if r == 164 { _ = std.time.sleepNanoseconds(5000000) }
-    }
+    stalls(16000)
     return std.time.monotonicNanoseconds()
+}
+
+fn stalls(seldom_: usize) -> void {
+    if program == null || acting != CPUS || me() >= CPUS { return }
+    const r = chance(seldom_)
+    if r < 160 { yieldHost() } else if r < 164 { _ = std.time.sleepNanoseconds(200000) } else if r == 164 { _ = std.time.sleepNanoseconds(5000000) }
 }
 
 pub fn me() -> usize {
@@ -313,7 +337,16 @@ fn halt(id: usize) -> void {
 fn one(op: usize, a1: usize) -> isize {
     if op == layout.Op.CPU_ID { return @bitCast(isize, me()) }
     if op == layout.Op.WRITE_CR3 {
-        if me() < CPUS { @atomicStore(usize, &roots[me()], a1, seq_cst) }
+        if me() < CPUS { loads(me(), a1) }
+        return 0
+    }
+    if op == layout.Op.INVLPG {
+        if me() < CPUS { forgets(me(), a1 / memory.Page.SIZE) }
+        return 0
+    }
+    if op == layout.Op.TAGS {
+        if roots[me()] & 0xFFF != 0 { bad(Wrong.CR3, me(), roots[me()]) }
+        tagged[me()] = true
         return 0
     }
     if op == layout.Op.READ_CR3 { return if me() < CPUS { @bitCast(isize, @atomicLoad(usize, &roots[me()], seq_cst)) } else { 0 } }
@@ -340,7 +373,7 @@ fn one(op: usize, a1: usize) -> isize {
     }
     if op == layout.Op.RESUME { resumes(a1) }
     if op == layout.Op.STOP { stands() }
-    if op == layout.Op.READ_CR2 { return @bitCast(isize, NOWHERE) }
+    if op == layout.Op.READ_CR2 { return if me() < CPUS { @bitCast(isize, faulted[me()]) } else { @bitCast(isize, NOWHERE) } }
     return if op == layout.Op.INB { 0xFF } else { 0 }
 }
 
@@ -351,14 +384,318 @@ pub const NOWHERE: usize = 0x10
 pub var alone: ?fn() -> void = null
 
 fn two(op: usize, a1: usize, a2: usize) -> isize {
-    // (An interrupt sent: x2APIC's command register, 0x830.)
+    // (An interrupt sent: x2APIC's command register, 0x830; to the one it
+    // names, or to all but the sender.)
     if op == layout.Op.WRMSR && a1 == 0x830 {
         const what = if a2 & 0xFF == layout.Vector.FLUSH { FLUSH } else if a2 & 0xFF == layout.Vector.STOP { STOP } else { WAKE }
-        if a2 >> 32 < CPUS { _ = @atomicRmw(usize, &pending[a2 >> 32], or, what, release) }
+        const all = (a2 >> 18) & 3 == 3
+        const from = me()
+        var k: usize = 0
+        while k < CPUS {
+            if if all { k != from } else { a2 >> 32 == k } { _ = @atomicRmw(usize, &pending[k], or, what, release) }
+            k += 1
+        }
     }
+    // (The highest leaf, and leaf 1's ECX bit 17: it can keep tags.)
+    if remembers && op == layout.Op.CPUID_AD { return if a1 == 0 { 1 } else { 0 } }
+    if remembers && op == layout.Op.CPUID { return if a1 == 1 { @intCast(isize, 1) << 49 } else { 0 } }
     if timed && op == layout.Op.WRMSR && a1 == 0x832 { vectors[me()] = a2 }
     if timed && op == layout.Op.WRMSR && a1 == 0x838 { @atomicStore(usize, &due[me()], if a2 == 0 { 0 } else { std.time.monotonicNanoseconds() + a2 }, release) }
     return 0
+}
+
+// ---- a processor's translations ----
+
+// Whether the processors have them (a test's own, before `boot`), and the
+// round from which on the kernel keeps them under tags (0: never).
+pub var remembers = false
+pub var tagsFrom: usize = 0
+
+const TAGS: usize = 8
+const LINES: usize = 64
+const Line = struct {
+    // The page's number, its entry as it was read, and the space whose
+    // tables that was in (its serial number).
+    page: usize
+    entry: usize
+    space: usize
+    // The tag's epoch as of then: another, and the line is forgotten.
+    epoch: usize
+}
+// What a processor may keep of the tables themselves, to walk from there:
+// the table of the field's pages.
+const Upper = struct {
+    table: usize
+    epoch: usize
+}
+
+// By processor and tag.
+var lines: [CPUS * TAGS * LINES]Line = undefined
+var uppers: [CPUS * TAGS]Upper = undefined
+var epochs: [CPUS * TAGS]usize = undefined
+// Whether CR4 has the tags on; the space CR3 names, by its serial number
+// as it was loaded; the address of the last access that faulted.
+var tagged: [CPUS]bool = undefined
+var spaces: [CPUS]usize = undefined
+var faulted: [CPUS]usize = undefined
+
+fn tagOf(id: usize) -> usize { return id * TAGS + (roots[id] & 0xFFF) }
+
+// Whether the tables CR3 names are still those of the space that was
+// loaded: a processor may walk them at any time.
+fn sound(id: usize) -> bool {
+    const root = roots[id] & memory.Page.ADDRESS
+    const space = memory.Space.{ .root = root }
+    if root == memory.Space.boot().root { return true }
+    if memory.allFrames().holderCount(root) != 0 && space.serial() == spaces[id] { return true }
+    bad(Wrong.FREED, id, root)
+    return false
+}
+
+fn tableAt(entry: usize, index: usize) -> usize { return @atomicLoad(usize, &unsafe { @ptrFromInt([*]usize, layout.Memory.virtual(entry & memory.Page.ADDRESS)) }[index & 511], acquire) }
+
+// The entry of `address`, one of the field's, as processor `id`'s own walk
+// finds it (0: none).
+fn walks(id: usize, address: usize) -> usize {
+    const root = roots[id] & memory.Page.ADDRESS
+    if root == 0 || root == memory.Space.boot().root || !sound(id) { return 0 }
+    const upper = &uppers[tagOf(id)]
+    var last = upper.*.table
+    if upper.*.epoch != epochs[tagOf(id)] {
+        const third = tableAt(root, address >> 39)
+        if third & memory.Page.PRESENT == 0 { return 0 }
+        const second = tableAt(third, address >> 30)
+        if second & memory.Page.PRESENT == 0 { return 0 }
+        last = tableAt(second, address >> 21)
+        if last & memory.Page.PRESENT == 0 { return 0 }
+        last &= memory.Page.ADDRESS
+        upper.* = Upper.{ .table = last, .epoch = epochs[tagOf(id)] }
+    }
+    if memory.allFrames().holderCount(last) == 0 {
+        bad(Wrong.FREED, 100 + id, last)
+        return 0
+    }
+    return tableAt(last, address >> 12)
+}
+
+// The same with what the processor remembers, which it goes by without a
+// look at the tables; what it finds there it remembers, when the page is
+// there.
+fn translates(id: usize, address: usize) -> usize {
+    const page = address / memory.Page.SIZE
+    const line = &lines[tagOf(id) * LINES + page % LINES]
+    if line.*.page == page && line.*.epoch == epochs[tagOf(id)] {
+        if line.*.space != spaces[id] { bad(Wrong.TAG, id, line.*.space) }
+        return line.*.entry
+    }
+    const entry = walks(id, address)
+    if entry & memory.Page.PRESENT != 0 { line.* = Line.{ .page = page, .entry = entry, .space = spaces[id], .epoch = epochs[tagOf(id)] } }
+    return entry
+}
+
+fn forgets(id: usize, page: usize) -> void {
+    const line = &lines[tagOf(id) * LINES + page % LINES]
+    if line.*.page == page { line.*.epoch = 0 }
+    // (Of the tables it forgets all it has under the tag.)
+    uppers[tagOf(id)].epoch = 0
+}
+
+// A processor's read of a page of the field that no program asked for.
+fn readsAhead(id: usize) -> void { _ = translates(id, FIELD + chance(FIELD_PAGES) * memory.Page.SIZE) }
+
+// CR3 written. (Before it is, and after, the processor reads ahead, and
+// the host may leave it standing there.)
+fn loads(id: usize, value: usize) -> void {
+    const root = value & memory.Page.ADDRESS
+    if !remembers {
+        @atomicStore(usize, &roots[id], value, seq_cst)
+        return
+    }
+    const keeps = value >> 63 != 0
+    if (!tagged[id] && (value & 0xFFF != 0 || keeps)) || value & 0xFFF >= TAGS { bad(Wrong.CR3, id, value) }
+    if roots[id] != 0 {
+        stalls(4000)
+        if sound(id) { readsAhead(id) }
+    }
+    @atomicStore(usize, &roots[id], value & ~(@intCast(usize, 1) << 63), seq_cst)
+    spaces[id] = memory.Space.{ .root = root }.serial()
+    if !keeps { epochs[tagOf(id)] += 1 }
+    if sound(id) { readsAhead(id) }
+    stalls(8000)
+}
+
+// Every translation the processor may use now, however old it is, is of
+// the space that is loaded and names a frame that is somebody's: one given
+// away before this processor answered would be read and written through
+// it.
+fn holdsAll(id: usize) -> void {
+    const tag = tagOf(id)
+    var k: usize = 0
+    while k < LINES {
+        const line = &lines[tag * LINES + k]
+        k += 1
+        if line.*.epoch != epochs[tag] { continue }
+        if line.*.space != spaces[id] { bad(Wrong.TAG, 100 + id, line.*.space) }
+        if memory.allFrames().holderCount(line.*.entry & memory.Page.ADDRESS) == 0 { bad(Wrong.FREED, 200 + id, line.*.entry) }
+    }
+}
+
+// The pages every program has at the same place, its own each, and goes
+// to through its processor's translations.
+pub const FIELD: usize = 0x300000000
+const FIELD_PAGES: usize = 12
+
+// What the test knows of a house's field, for its threads all at once.
+const Field = struct {
+    // Which house's (0: the hand's), for the words in it.
+    name: usize
+    // How often each page was replaced, twice each: odd while a call that
+    // does is under way.
+    count: [FIELD_PAGES]usize
+    // How many of its threads are at a word of it that says the count, and
+    // the count of the last such word (NEVER: none yet).
+    busy: [FIELD_PAGES]usize
+    wrote: [FIELD_PAGES]usize
+    // The words it had from the hand as it was made (the hand's own: what
+    // is in them now).
+    from: [FIELD_PAGES]usize
+    // Who replaces some of it (0: nobody), and what.
+    changer: usize
+    first: usize
+    pages: usize
+}
+const NEVER: usize = 0xFFFFFFFFFFFFFFFF
+
+var fields: [MOST]Field = undefined
+// How often the programs went to their fields, replaced a part, met a page
+// that was not there or not writable.
+pub var visits: usize = 0
+pub var replaced: usize = 0
+pub var refused: usize = 0
+
+// A word of a field: whose, which page's, and the page's count as it was
+// written, or, where nobody waited for a change to be over, LOOSE.
+const LOOSE: usize = 0x80000000
+
+fn wordOf(name: usize, k: usize, count: usize) -> usize { return 0xA500000000000000 | (name << 40) | (k << 32) | count }
+
+fn newField(h: usize) -> void {
+    const it = &fields[h]
+    // (Eight bits each: the house, and which taking of the place it is.)
+    it.*.name = if h == 0 { 0 } else { (h & 0xFF) << 8 | (houses[h].serial & 0x7F) | 0x80 }
+    it.*.changer = 0
+    var k: usize = 0
+    while k < FIELD_PAGES {
+        it.*.count[k] = 0
+        it.*.busy[k] = 0
+        it.*.wrote[k] = NEVER
+        it.*.from[k] = if h == 0 { 0 } else { fields[0].from[k] }
+        k += 1
+    }
+}
+
+fn frameWord(entry: usize) -> *usize { return unsafe { @ptrFromInt(*usize, layout.Memory.virtual(entry & memory.Page.ADDRESS) + 0x808) } }
+
+// Thread `n` in `f` on processor `id` goes to some pages of its program's
+// field, or replaces some. True when that was an entry of the kernel (then
+// it may be anywhere): the call that replaces some (`replaces`), whose
+// answer is for `worked`, or a fault, after which it goes on where it was.
+pub fn works(id: usize, n: usize, f: *Frame) -> bool {
+    const it = &fields[ones[n].house]
+    if ones[n].house != 0 && chance(6) == 0 && @cmpxchgStrong(usize, &it.*.changer, 0, n, seq_cst, monotonic).0 {
+        it.*.first = chance(FIELD_PAGES)
+        it.*.pages = 1 + chance(FIELD_PAGES - it.*.first)
+        var k = it.*.first
+        while k < it.*.first + it.*.pages {
+            _ = @atomicRmw(usize, &it.*.count[k], add, 1, seq_cst)
+            while @atomicLoad(usize, &it.*.busy[k], seq_cst) != 0 { yieldHost() }
+            k += 1
+        }
+        _ = @atomicRmw(usize, &replaced, add, 1, monotonic)
+        makes(f, n, NATIVE + 16, FIELD + it.*.first * memory.Page.SIZE, it.*.pages * memory.Page.SIZE, 1, 0, 0, 0)
+        return true
+    }
+    var times = 1 + chance(5)
+    while times != 0 {
+        times -= 1
+        const k = chance(FIELD_PAGES)
+        const write = chance(3) == 0
+        if !visit(id, it, ones[n].house, k, write) {
+            _ = @atomicRmw(usize, &refused, add, 1, monotonic)
+            // (The page's first use, or the first write since a branch: the
+            // kernel's to see to, and the thread comes back here.)
+            faulted[id] = FIELD + k * memory.Page.SIZE + 0x808
+            ones[n].op = Op.NOTHING
+            enter(f, 14, if write { 6 } else { 4 })
+            return true
+        }
+    }
+    return false
+}
+
+// Whether thread `n` is in the call that replaces a part of its field.
+pub fn replaces(n: usize) -> bool { return fields[ones[n].house].changer == n }
+
+// The call of `works` that replaced a part of the field is over: from here
+// on nobody may find what was there before.
+pub fn worked(n: usize, answer: isize) -> void {
+    const it = &fields[ones[n].house]
+    if it.*.changer != n || answer != @bitCast(isize, FIELD + it.*.first * memory.Page.SIZE) {
+        bad(Wrong.REFUSED, n, @bitCast(usize, -answer))
+        return
+    }
+    var k = it.*.first
+    while k < it.*.first + it.*.pages {
+        _ = @atomicRmw(usize, &it.*.count[k], add, 1, seq_cst)
+        k += 1
+    }
+    @atomicStore(usize, &it.*.changer, 0, seq_cst)
+}
+
+// Page `k` of `it` read, or written; false: the processor has no such
+// translation, and faults.
+fn visit(id: usize, it: *Field, h: usize, k: usize, write: bool) -> bool {
+    _ = @atomicRmw(usize, &visits, add, 1, monotonic)
+    const address = FIELD + k * memory.Page.SIZE
+    const before = @atomicLoad(usize, &it.*.count[k], seq_cst)
+    if !write {
+        const wrote = @atomicLoad(usize, &it.*.wrote[k], seq_cst)
+        const entry = translates(id, address)
+        if entry & memory.Page.PRESENT == 0 { return false }
+        const v = @atomicLoad(usize, frameWord(entry), seq_cst)
+        if h == 0 {
+            // (Its one thread knows each word, on whichever processor.)
+            if v != it.*.from[k] { bad(Wrong.STALE, k, v) }
+            return true
+        }
+        const same = @atomicLoad(usize, &it.*.count[k], seq_cst) == before
+        if v >> 32 == wordOf(it.*.name, k, 0) >> 32 {
+            // (While it is being replaced, the word of before.)
+            if v & LOOSE == 0 && v & 0xFFFFFFFF < before - before % 2 { bad(Wrong.STALE, 100 + k, v) }
+            return true
+        }
+        // Nothing yet, or, never replaced nor written by this program,
+        // what the hand had there as it made it, and nothing the hand
+        // wrote since.
+        if v != 0 && (before > 1 || v != it.*.from[k]) { bad(Wrong.STALE, 200 + k, v) }
+        if same && wrote == before { bad(Wrong.STALE, 300 + k, v) }
+        return true
+    }
+    // (Whoever replaces it waits until nobody is here: then the word says
+    // the count. Else, while a call replaces it, LOOSE: it is written to
+    // the frame of before or to the new one.)
+    _ = @atomicRmw(usize, &it.*.busy[k], add, 1, seq_cst)
+    const steady = before % 2 == 0 && @atomicLoad(usize, &it.*.count[k], seq_cst) == before
+    if !steady { _ = @atomicRmw(usize, &it.*.busy[k], sub, 1, seq_cst) }
+    const entry = translates(id, address)
+    const there = entry & memory.Page.PRESENT != 0 && entry & memory.Page.WRITABLE != 0
+    if there {
+        if h == 0 { it.*.from[k] = wordOf(0, k, (it.*.from[k] + 1) & 0x7FFFFFFF) }
+        @atomicStore(usize, frameWord(entry), if h == 0 { it.*.from[k] } else { wordOf(it.*.name, k, if steady { before } else { LOOSE }) }, seq_cst)
+        if steady { @atomicStore(usize, &it.*.wrote[k], before, seq_cst) }
+    }
+    if steady { _ = @atomicRmw(usize, &it.*.busy[k], sub, 1, seq_cst) }
+    return there
 }
 
 var area: [CPUS * 16384 + 8192]u8 = undefined
@@ -592,6 +929,9 @@ pub fn takeOne(h: usize) -> usize {
     var n: usize = 1
     while n < MOST && ones[n].used { n += 1 }
     if n < MOST {
+        // (The last thread there may have ended in a call that replaced
+        // some of the field: nobody goes on with that.)
+        if fields[h].changer == n { fields[h].changer = MOST }
         ones[n].used = true
         ones[n].house = h
         ones[n].id = 0
@@ -1242,6 +1582,7 @@ fn branches(f: *Frame, n: usize) -> bool {
         dropHouse(h)
         return false
     }
+    newField(h)
     // (What the parent holds the child holds too, but for the handles of
     // processes and groups, which its own calls say.)
     const from = &houses[ones[n].house]
@@ -1527,6 +1868,7 @@ fn quietHand(f: *Frame) -> void {
         smp.unlockToUser()
         stops = 0
     }
+    if remembers && chance(3) == 0 && works(me(), 0, f) { return }
     const r = chance(80)
     if r < 6 {
         sweep()
@@ -1665,7 +2007,8 @@ pub fn acts(id: usize) -> void {
         // (The interrupt a stop sends is there before the stop is said:
         // one that is taken already made the thread give way.)
         if @atomicLoad(u32, &halting[h], seq_cst) != 0 && @atomicLoad(usize, &pending[id], seq_cst) == 0 && @atomicLoad(u32, &halting[h], seq_cst) != 0 { bad(Wrong.RUNS, n, 3000 + h) }
-        if roots[id] != scheduler.processes().processAt(id).*.space.root { bad(Wrong.TABLES, n, id) }
+        if roots[id] & memory.Page.ADDRESS != scheduler.processes().processAt(id).*.space.root { bad(Wrong.TABLES, n, id) }
+        if remembers && chance(4) == 0 { holdsAll(id) }
         if stepped != null { stepped.?(id, n) }
     }
     if rip == UPCALL {
@@ -2072,7 +2415,7 @@ fn looksAtTables() -> void {
     const table = scheduler.processes()
     var k: usize = 0
     while k < CPUS {
-        const root = @atomicLoad(usize, &roots[k], seq_cst)
+        const root = @atomicLoad(usize, &roots[k], seq_cst) & memory.Page.ADDRESS
         var there = root == 0 || root == memory.Space.boot().root
         var p: usize = 0
         while p < table.*.top && !there {
@@ -2152,6 +2495,7 @@ fn courses() -> void {
 
 fn beginsRound() -> void {
     closing = false
+    if tagsFrom != 0 && rounds == tagsFrom { memory.startTags() }
     crowd = 1 + chance(crowds)
     roundUntil = if inTurns { steps + length } else { std.time.monotonicNanoseconds() + length * 1000000 }
 }
@@ -2258,6 +2602,25 @@ pub fn boot(processors: usize) -> u8 {
     if unsafe { linux.mmap(VIEW, END, 3, 0x1 | 0x20 | 0x4000 | 0x100000, -1, 0) } != @bitCast(isize, VIEW) { return 2 }
     if unsafe { linux.mmap(USER, 2 * MOST * ROOM, 3, 0x2 | 0x20 | 0x4000 | 0x100000, -1, 0) } != @bitCast(isize, USER) { return 2 }
     if !makeCode() { return 2 }
+    var at: usize = 0
+    while at < CPUS {
+        roots[at] = 0
+        spaces[at] = 0
+        tagged[at] = false
+        faulted[at] = NOWHERE
+        at += 1
+    }
+    at = 0
+    while at < CPUS * TAGS {
+        epochs[at] = 1
+        uppers[at].epoch = 0
+        at += 1
+    }
+    at = 0
+    while at < CPUS * TAGS * LINES {
+        lines[at].epoch = 0
+        at += 1
+    }
     cpu.host1 = one
     cpu.host2 = two
     cpu.hostTime = time
@@ -2275,7 +2638,14 @@ pub fn boot(processors: usize) -> u8 {
     smp.processors().*.x2 = true
     if timed { smp.processors().*.timerTicks = SLICE_LENGTH }
     smp.armFlush()
+    // (Every processor of the machine is the kernel's.)
+    smp.processors().*.listed.clear()
     var k: usize = 0
+    while k < processors {
+        smp.processors().*.listed.add(k)
+        k += 1
+    }
+    k = 0
     while k < CPUS {
         seeds[k] = 88172645463325252 + k * 7919
         pending[k] = 0
@@ -2283,13 +2653,14 @@ pub fn boot(processors: usize) -> u8 {
         halted[k] = false
         stackAt[k] = 0
         turns_[k] = 0
-        roots[k] = 0
         due[k] = 0
         vectors[k] = 0
         alerted[k] = 0
         if k < processors {
             acting = k
             smp.joined(k)
+            // (The first does not come in: it is there.)
+            if k == 0 { smp.processors().*.came = 0 }
             smp.arenas.at(k).* = @intFromPtr(&arenas[k])
         }
         k += 1
@@ -2357,6 +2728,8 @@ pub fn makeHand() -> ?*Process {
     const p = made.?
     p.*.space = memory.Space.create()
     _ = p.*.regions.insertDisjoint(regions.Region.{ .start = USER, .end = USER + 2 * MOST * ROOM, .kind = regions.Kind.ANONYMOUS, .object = 0 })
+    if remembers { _ = p.*.regions.insertDisjoint(regions.Region.{ .start = FIELD, .end = FIELD + FIELD_PAGES * memory.Page.SIZE, .kind = regions.Kind.ANONYMOUS, .object = 0 }) }
+    newField(0)
     const t = table.mainThreadOf(p)
     t.*.context.setStart(place(START, 0), areaOf(0) + STACK - 8)
     t.*.context.r15 = 0
@@ -2450,5 +2823,24 @@ pub fn report() -> void {
         }
         k += 1
     }
+    say("\n")
+    if !remembers { return }
+    say("     pages gone to through a translation ")
+    number(visits)
+    say(", faults ")
+    number(refused)
+    say(", parts replaced ")
+    number(replaced)
+    say("; changes that asked others ")
+    number(smp.flushChangeCount())
+    say(", by one command to all ")
+    number(smp.flushWideCount())
+    const tags = memory.tagCounts()
+    say("; loads that kept what was under a tag ")
+    number(tags.kept)
+    say(", that dropped it for a change ")
+    number(tags.drops)
+    say(", marks ")
+    number(tags.marks)
     say("\n")
 }
