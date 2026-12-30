@@ -12,7 +12,8 @@
 #   - Safe Threads that stand still (test 993's program): each under its
 #     scope with its name, how it goes and what it waits for, and what
 #     its block captures;
-#   - a program that was killed in the middle;
+#   - a program that was killed in the middle, and one whose number another
+#     process has;
 #   - its threads called what a terminal would obey;
 #   - its picture written over with numbers that name nothing and sums that
 #     no word holds: whatever is said of it, the tool ends well;
@@ -193,8 +194,26 @@ look "$pid"
 says "^ring \(pid $pid, was ended after "
 echo "ok   a program that was killed"
 
+# (The system gives its number to another process: here the picture gets
+# the number of one that began after it.)
 picture=$(find "$XDG_RUNTIME_DIR/mlx/tasks" -name "ring-$pid.tasks")
 chmod 600 "$picture"
+sleep 300 &
+running=$!
+printf "$(printf '\\%03o\\%03o\\%03o\\%03o' $((running & 255)) $((running >> 8 & 255)) $((running >> 16 & 255)) $((running >> 24 & 255)))" |
+  dd of="$picture" bs=1 seek=16 conv=notrunc status=none
+mv "$picture" "${picture%/*}/ring-$running.tasks"
+picture=${picture%/*}/ring-$running.tasks
+pid=$running
+look ring
+says "^ring \(pid $pid, was ended after "
+look
+says "^ring \(pid $pid, was ended after "
+kill "$running"
+wait "$running" 2>/dev/null || true
+running=
+echo "ok   a program whose number another process has"
+
 # (The header's page stays: a picture of another version is not read.)
 size=$(($(stat -c %s "$picture") - 4096))
 for byte in 376 377 002 200 020; do
