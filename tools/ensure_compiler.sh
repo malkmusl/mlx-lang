@@ -1561,6 +1561,7 @@ runs_tasks() {
         "e7008_address_ways.mlx:36:35: error: MLX-E7008: task \`tests/threads/e7008_address_ways.mlx:36:task\` reaches global \`places\`, which holds the address of \`listed\`" \
         "e7008_shared_parts.mlx:23:21: error: MLX-E7008: task \`tests/threads/e7008_shared_parts.mlx:32:task\` reaches global \`slots\`" \
         "e7008_threadlocal_address.mlx:29:10: error: MLX-E7008: task \`tests/threads/e7008_threadlocal_address.mlx:50:task\` leaves an address in the threadlocal \`last\`" \
+        "e7008_hook_variable.mlx:11:29: error: MLX-E7008: task \`tests/threads/e7008_hook_variable.mlx:14:task\` reaches global \`count\`" \
         "e7012_foreign_call.mlx:10:45: error: MLX-E7012: task \`tests/threads/e7012_foreign_call.mlx:15:task\` reaches the extern \`abs\`" \
         "e7015_turn_in_scope.mlx:21:19: error: MLX-E7015: \`std.turns.turn\` releases this thread's arena"; do
         fixture=${place%%:*}
