@@ -5,6 +5,7 @@
 #include "MlxCardCanvas.h"
 
 #if USE(COORDINATED_GRAPHICS) && USE(SKIA)
+#include "port/platform/graphics/mlx/PlatformDisplayMlx.h"
 #include <array>
 #include <atomic>
 #include <cmath>
@@ -32,6 +33,7 @@ WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_END
 #include <wtf/NeverDestroyed.h>
 #include <wtf/SetForScope.h>
 #include <wtf/Vector.h>
+#include <wtf/text/MakeString.h>
 
 namespace WebCore {
 
@@ -64,9 +66,9 @@ public:
         m_card = mlxweb_card_open(asked, reason, sizeof(reason));
         says = says || asked || getenv("MLX_TRACE_COMPOSITOR");
         if (m_card && says)
-            fprintf(stderr, "compositing on the card: %s%s\n", mlxweb_card_name(m_card), mlxweb_card_own(m_card) ? " (our driver)" : "");
+            mlxSayOfGPU(makeString("compositing on the card: "_s, String::fromUTF8(mlxweb_card_name(m_card)), mlxweb_card_own(m_card) ? " (our driver)"_s : ""_s, "; the tiles are painted by the processor"_s).utf8().data());
         else if (says)
-            fprintf(stderr, "compositing on the processor: the card canvas is off: %s\n", reason);
+            mlxSayOfGPU(makeString("compositing on the processor: the card canvas is off: "_s, String::fromUTF8(reason)).utf8().data());
         m_off = !m_card;
         return m_card;
     }
@@ -81,7 +83,7 @@ public:
             mlxweb_card_why(m_card, text, sizeof(text));
             reason = text;
         }
-        fprintf(stderr, "compositing on the processor from here on: the card canvas is off: %s\n", reason);
+        mlxSayOfGPU(makeString("compositing on the processor from here on: the card canvas is off: "_s, String::fromUTF8(reason)).utf8().data());
         mlxweb_card_close(m_card);
         m_card = 0;
         m_off = true;

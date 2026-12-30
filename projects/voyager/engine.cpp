@@ -1425,7 +1425,8 @@ constexpr auto windowSystem = "Wayland"_s;
 constexpr auto voyagerFullVersion = ASCIILiteral::fromLiteralUnsafe(VOYAGER_VERSION "." VOYAGER_BUILD);
 
 // The facts voyager://version shows, label and value, in its order (the
-// about page takes "Voyager" and "Engine" of them).
+// about page takes "Voyager" and "Engine" of them), but for those of the
+// moment, which come last (addCompositingFacts).
 Vector<std::pair<CString, CString>>& facts()
 {
     static NeverDestroyed<Vector<std::pair<CString, CString>>> facts;
@@ -1511,9 +1512,31 @@ extern "C" void voyager_page(const char* url, const char* const* facts, size_t c
 // selected), voyager.mlx's over std.xdg.open; 0 when nothing could be.
 extern "C" uint32_t voyager_open_file(const char* path, uint32_t show);
 
+// How pages are composed as the page asks: by the graphics card or by the
+// processor, why, and who paints their tiles (of the tab shown; any, while
+// none is).
+void addCompositingFacts(const Engine& engine, Vector<std::pair<CString, CString>>& facts)
+{
+    const Tab* tab = engine.shown;
+    if (!tab && !engine.tabs.isEmpty())
+        tab = engine.tabs.begin()->value.get();
+    if (!tab)
+        return;
+    String way = "by the processor, as one picture (--no-compositing)"_s;
+    String tiles = "none"_s;
+    if (tab->host) {
+        way = tab->host->wayInWords();
+        tiles = tab->host->tilesInWords();
+        if (auto again = tab->host->gpuTriedAgainIn())
+            way = makeString(way, "; the graphics card is tried again in "_s, static_cast<int>(again->seconds()) + 1, " s"_s);
+    }
+    facts.append({ CString("Pages composed"), way.utf8() });
+    facts.append({ CString("Tiles painted"), tiles.utf8() });
+}
+
 // A request of voyager:: the icon from the build, every other page made by
 // pages.mlx.
-void answerInternal(MlxSchemeTask& task)
+void answerInternal(const Engine& engine, MlxSchemeTask& task)
 {
     const URL& url = task.url();
     if (equalLettersIgnoringASCIICase(url.host(), "about"_s) && url.path() == "/icon.png"_s) {
@@ -1550,7 +1573,9 @@ void answerInternal(MlxSchemeTask& task)
             downloadFacts.append({ download.name.utf8(), what.utf8() });
         }
     }
-    auto& shownFacts = downloadsPage ? downloadFacts : facts();
+    auto ownFacts = facts();
+    addCompositingFacts(engine, ownFacts);
+    auto& shownFacts = downloadsPage ? downloadFacts : ownFacts;
     Vector<const char*> pairs;
     for (auto& fact : shownFacts) {
         pairs.append(fact.first.data());
@@ -1676,7 +1701,7 @@ int main(int argc, char** argv)
         fprintf(stderr, "voyager: profile %s, cache %s\n", MlxProfile::dataDirectory().utf8().data(), MlxProfile::cacheDirectory().utf8().data());
     // The internal pages.
     gatherFacts(argc, argv);
-    MlxSchemeHandler::registerScheme("voyager"_s, answerInternal);
+    MlxSchemeHandler::registerScheme("voyager"_s, [](MlxSchemeTask& task) { answerInternal(engine, task); });
     // Each download's end, on standard error (tools/check_voyager.sh).
     MlxDownloads::setObserver([](const MlxDownloads::Download* changed) {
         if (!changed)

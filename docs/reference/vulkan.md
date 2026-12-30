@@ -485,6 +485,15 @@ left out there.
   command buffers, viewports turned over or beginning outside the target,
   several vertex buffers, push constants, instances, `gl_FragCoord` and
   `gl_FrontFacing`, and submits larger than one of the kernel's.
+- `tests/939_vulkan_long_command_buffers_runtime.mlx` holds command buffers
+  of any length: 9000 draws in one render pass, each with another pipeline,
+  viewport and colour, in the primary and in a secondary, copies of 4096 rows
+  sixteen times and sets bound 40000 times. They take more words than the
+  kernel copies for one submit (1 MiB), so `vkQueueSubmit` gives them in
+  parts, and the picture must be what the draws one after the other make it.
+  A draw whose state is as it was must take three words. On a card with
+  room for two submits the driver has to sleep on the fences of its earlier
+  work until there is room, never on the clock.
 - `tests/868_vulkan_descriptors_runtime.mlx` holds descriptor sets: uniform
   buffers in sets 0 to 3, one of the sets empty and one with dynamic offsets,
   two hundred draws with an offset each, sets written between submits,
@@ -497,7 +506,9 @@ left out there.
   and refuse each one that is not reported.
 - `tests/879_vulkan_export_formats_runtime.mlx` holds what a fragment shader
   exports against the formats the card is told: more outputs than targets,
-  an unused target before a used one, a depth alone. On the card an export to
+  an unused target before a used one, a depth alone; and two targets of one
+  draw with a blending and a write mask each (independentBlend, the one
+  feature the driver reports). On the card an export to
   a target without a format never ends, and a target without a format before
   one that has one stops it; the host card refuses both.
 

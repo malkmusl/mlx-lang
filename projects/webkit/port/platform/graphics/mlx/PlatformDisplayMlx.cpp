@@ -16,7 +16,9 @@
 #include "config.h"
 #include "PlatformDisplayMlx.h"
 
+#include "BitmapTexturePool.h"
 #include "GLContext.h"
+#include "GLContextWrapper.h"
 #include "GLDisplay.h"
 #include "PlatformDisplay.h"
 #include <EGL/egl.h>
@@ -26,8 +28,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wtf/Lock.h>
 #include <wtf/MainThread.h>
+#include <wtf/MonotonicTime.h>
 #include <wtf/NeverDestroyed.h>
+#include <wtf/RunLoop.h>
 #include <wtf/TZoneMallocInlines.h>
 #include <wtf/text/MakeString.h>
 
@@ -51,39 +56,168 @@ private:
     Type type() const final { return Type::Surfaceless; }
 };
 
-// The reason, once there is one (the first's, kept for good).
+// The reason while the GPU is given up.
 static std::atomic<const char*> s_gpuGivenUp { nullptr };
+
+// The way back: how often it was given up in a row (come back for less than
+// PAUSE_AT_MOST in between), when it came back last, and when it is tried
+// next.
+static constexpr Seconds firstPause { 10_s };
+static constexpr Seconds pauseAtMost { 10_min };
+static Lock s_returnLock;
+static unsigned s_gaveUpInARow WTF_GUARDED_BY_LOCK(s_returnLock) { 0 };
+static MonotonicTime s_cameBack WTF_GUARDED_BY_LOCK(s_returnLock);
+static std::optional<MonotonicTime> s_triedNext WTF_GUARDED_BY_LOCK(s_returnLock);
+static void (*s_letGo)() { nullptr };
+static void (*s_back)() { nullptr };
+// Displays made so far: a thread's Skia context is of one of them.
+static std::atomic<unsigned> s_displays { 0 };
 
 const char* mlxGPUGivenUp()
 {
     return s_gpuGivenUp.load(std::memory_order_acquire);
 }
 
-void mlxSayOfGPU(const char* line)
+std::optional<Seconds> mlxGPUTriedAgainIn()
 {
-    fprintf(stderr, "%s\n", line);
+    if (!mlxGPUGivenUp())
+        return std::nullopt;
+    Locker locker { s_returnLock };
+    if (!s_triedNext)
+        return std::nullopt;
+    return std::max(0_s, *s_triedNext - MonotonicTime::now());
+}
+
+void mlxWhenGPUReturns(void (*letGo)(), void (*back)())
+{
+    s_letGo = letGo;
+    s_back = back;
+}
+
+void mlxNoteOfGPU(const char* line)
+{
     mlxweb_card_note(line, strlen(line));
 }
 
-void mlxGiveUpGPU(const char* reason)
+void mlxSayOfGPU(const char* line)
 {
+    fprintf(stderr, "%s\n", line);
+    mlxNoteOfGPU(line);
+}
+
+// What WebKit's texture pool keeps to itself, read through a pointer to the
+// member taken where C++ lets a private member be named: an explicit
+// instantiation's arguments.
+template<typename Tag, typename Tag::Type member>
+struct MlxPoolMember {
+    friend typename Tag::Type mlxPoolMember(Tag) { return member; }
+};
+struct MlxPoolLock {
+    using Type = Lock BitmapTexturePool::*;
+    friend Type mlxPoolMember(MlxPoolLock);
+};
+struct MlxPoolBytes {
+    using Type = uint64_t BitmapTexturePool::*;
+    friend Type mlxPoolMember(MlxPoolBytes);
+};
+struct MlxPoolTolerance {
+    using Type = Seconds BitmapTexturePool::*;
+    friend Type mlxPoolMember(MlxPoolTolerance);
+};
+struct MlxPoolRelease {
+    using Type = void (BitmapTexturePool::*)();
+    friend Type mlxPoolMember(MlxPoolRelease);
+};
+template struct MlxPoolMember<MlxPoolLock, &BitmapTexturePool::m_lock>;
+template struct MlxPoolMember<MlxPoolBytes, &BitmapTexturePool::m_poolSizeInBytes>;
+template struct MlxPoolMember<MlxPoolTolerance, &BitmapTexturePool::m_releaseUnusedSecondsTolerance>;
+template struct MlxPoolMember<MlxPoolRelease, &BitmapTexturePool::releaseUnusedTexturesTimerFired>;
+
+bool mlxFreeUnusedTextures() WTF_IGNORES_THREAD_SAFETY_ANALYSIS
+{
+    ASSERT(isMainThread());
+    if (!PlatformDisplay::sharedDisplayIfExists())
+        return true;
+    auto& pool = BitmapTexturePool::singleton();
+    auto& lock = pool.*mlxPoolMember(MlxPoolLock { });
+    auto& tolerance = pool.*mlxPoolMember(MlxPoolTolerance { });
+    // (Unused for less than no time: every one that is unused.)
+    Seconds before;
+    {
+        Locker locker { lock };
+        before = std::exchange(tolerance, -1_s);
+    }
+    (pool.*mlxPoolMember(MlxPoolRelease { }))();
+    Locker locker { lock };
+    if (tolerance == -1_s)
+        tolerance = before;
+    return !(pool.*mlxPoolMember(MlxPoolBytes { }));
+}
+
+// The end of a pause: a new display instead of the one given up. The old
+// one's textures have to be gone first, all of them: a name of the old
+// one's that a layer still holds would be another texture of the new one's.
+static void tryGPUAgain()
+{
+    ASSERT(isMainThread());
+    mlxDropLostWork();
+    if (s_letGo)
+        s_letGo();
+    if (!mlxFreeUnusedTextures()) {
+        RunLoop::mainSingleton().dispatchAfter(1_s, tryGPUAgain);
+        return;
+    }
+    mlxEndANGLEDisplay();
+    s_gpuGivenUp.store(nullptr, std::memory_order_release);
+    if (!mlxEnsureSharedDisplay()) {
+        mlxGiveUpGPU("no Vulkan device came up");
+        return;
+    }
+    {
+        Locker locker { s_returnLock };
+        s_cameBack = MonotonicTime::now();
+    }
+    if (s_back)
+        s_back();
+}
+
+void mlxGiveUpGPU(const char* reason, MlxGPUReturn returns)
+{
+    // (Never freed: once a loss, ten seconds apart at least.)
     char* kept = strdup(reason);
     const char* none = nullptr;
     if (!s_gpuGivenUp.compare_exchange_strong(none, kept, std::memory_order_acq_rel)) {
         free(kept);
         return;
     }
-    mlxSayOfGPU(makeString("webkit: the GPU is given up, pages are composed on the CPU from here on: "_s, String::fromLatin1(kept)).latin1().data());
+    // (Before a context goes: its pages are on their way to the CPU.)
+    mlxDropLostWork();
+    std::optional<Seconds> pause;
+    {
+        Locker locker { s_returnLock };
+        if (s_cameBack && MonotonicTime::now() - s_cameBack > pauseAtMost)
+            s_gaveUpInARow = 0;
+        if (returns == MlxGPUReturn::Later) {
+            pause = std::min(pauseAtMost, firstPause * (1 << std::min(s_gaveUpInARow, 10u)));
+            ++s_gaveUpInARow;
+            s_triedNext = MonotonicTime::now() + *pause;
+        } else
+            s_triedNext = std::nullopt;
+    }
+    if (!pause) {
+        mlxSayOfGPU(makeString("webkit: the GPU is given up, pages are composed on the CPU from here on: "_s, String::fromLatin1(kept)).latin1().data());
+        return;
+    }
+    mlxSayOfGPU(makeString("webkit: the GPU is given up, pages are composed on the CPU: "_s, String::fromLatin1(kept), "; it is tried again in "_s, static_cast<int>(pause->seconds()), " s"_s).latin1().data());
+    RunLoop::mainSingleton().dispatchAfter(*pause, tryGPUAgain);
 }
 
 bool mlxEnsureSharedDisplay()
 {
     if (mlxGPUGivenUp())
         return false;
-    static bool usable = [] {
-        RELEASE_ASSERT(isMainThread());
-        if (PlatformDisplay::sharedDisplayIfExists())
-            return true;
+    RELEASE_ASSERT(isMainThread());
+    if (!PlatformDisplay::sharedDisplayIfExists()) {
         auto* angle = mlxANGLEDisplay();
         if (!angle)
             return false;
@@ -91,11 +225,11 @@ bool mlxEnsureSharedDisplay()
         if (!display)
             return false;
         PlatformDisplay::setSharedDisplay(makeUnique<PlatformDisplayMlx>(display.releaseNonNull()));
-        // (The sharing context: every compositor's context shares its
-        // textures, as BitmapTexturePool's are, with it.)
-        return !!PlatformDisplay::sharedDisplay().sharingGLContext();
-    }();
-    return usable;
+        ++s_displays;
+    }
+    // (The sharing context: every compositor's context shares its
+    // textures, as BitmapTexturePool's are, with it.)
+    return !!PlatformDisplay::sharedDisplay().sharingGLContext();
 }
 
 // Ganesh's GL functions: ANGLE's GLES (GLES's assembly: the generic one
@@ -110,10 +244,11 @@ static sk_sp<const GrGLInterface> skiaGLInterface()
 }
 
 // A thread's GL context for Ganesh (offscreen, sharing the display's
-// textures) and its GrDirectContext.
+// textures) and its GrDirectContext, on the DISPLAY-th display.
 struct MlxSkiaGLContext {
     WTF_MAKE_TZONE_ALLOCATED_INLINE(MlxSkiaGLContext);
 public:
+    unsigned display { 0 };
     std::unique_ptr<GLContext> glContext;
     sk_sp<GrDirectContext> grContext;
 };
@@ -148,8 +283,15 @@ GLContext* PlatformDisplay::skiaGLContext()
             s_skiaGLContext->grContext->abandonContext();
         return s_skiaGLContext->glContext.get();
     }
+    // (One of a display that is gone goes too.)
+    if (s_skiaGLContext && s_skiaGLContext->display != s_displays.load()) {
+        if (s_skiaGLContext->grContext)
+            s_skiaGLContext->grContext->abandonContext();
+        s_skiaGLContext = nullptr;
+    }
     if (!s_skiaGLContext) {
         s_skiaGLContext = makeUnique<MlxSkiaGLContext>();
+        s_skiaGLContext->display = s_displays.load();
         auto glContext = GLContext::createOffscreen(*this);
         if (glContext && glContext->makeContextCurrent() && contextIsES3()) {
             GrContextOptions options;
