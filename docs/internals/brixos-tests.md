@@ -358,6 +358,18 @@ kernel unpacks only the chunks that are read or run.
   for a change of its own; and the setting
   `/system/settings/translation-tags` over several starts: `on` left in
   it is never followed by a start, which empties the file.
+- `tests/937_kernel_frame_stocks_runtime.mlx`: the frames by themselves
+  (`memory.mlx`'s `Frames` and `Stock`; docs/internals/threads/FAULTS.md,
+  step F1). Every frame handed out once, from the lowest up and zeroed;
+  all of them given back are free, each found once by a walk, and no
+  stock is above its bounds; the last one back is the next one out; a
+  frame held twice; a page that was never handed out; frames in another
+  processor's stock found when the list and the processor's own stock
+  are empty, memory out after the last of them; a hand's frames cleared,
+  those that come back kept as cleared and handed out zeroed without
+  being cleared again; memory not said to be out while another processor
+  (a second thread) has frames in its hand; and 40,000 steps by chance on
+  four stocks with the free memory counted beside.
 - `tests/926_kernel_chunk_waits_runtime.mlx`: a fault on a chunk that
   another processor unpacks, through the kernel's own trap path and
   scheduler with the processor's operations played by the test. The

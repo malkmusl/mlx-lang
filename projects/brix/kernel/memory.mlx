@@ -3,7 +3,11 @@
 // the GiB the boot tables map, the kernel maps the rest itself at its
 // start, a page directory of 2 MiB pages a GiB under the boot PDPT that
 // every space shares), but for the boot archive's pages where it lies
-// there (Frames.archiveStart); freed ones are kept on a list. A frame can be shared
+// there (Frames.archiveStart); freed ones are kept in a stock each
+// processor has and, beyond that, on a list of batches, each with a small
+// lock of its own, so that a frame is taken and given back with the
+// kernel's one lock or without it (Stock, below; the design is
+// docs/internals/threads/FAULTS.md, 4.5). A frame can be shared
 // (by address spaces after a fork, by files): it counts who holds it and
 // is free when the last one lets it go; a shared page is copied when one
 // of them writes to it (copy on write). Page tables are reached through
@@ -11,6 +15,8 @@
 const layout = @import("../layout.mlx")
 const cpu = @import("./cpu.mlx")
 const processors = @import("./processors.mlx")
+const flushes = @import("./flushes.mlx")
+const Spin = @import("./spin.mlx").Spin
 const Bytes = @import("./bytes.mlx").Bytes
 
 // Past the physical addresses a processor has (52 bits): what firmware or
@@ -67,6 +73,82 @@ pub const Span = struct {
     end: usize
 }
 
+// A processor's stock of free frames: those that came back as they were
+// left (`dirtyFrames`) and a few that are cleared (`cleanFrames`: all
+// zero, in no table and under no pointer of the kernel since), under a
+// small lock of its own (S). A processor takes from its own stock and
+// gives back to it, with the kernel's lock or without; another one comes
+// here only when it finds no frame anywhere else (Frames.elsewhere). So
+// the lock is the processor's own nearly always, and no processor waits
+// for another to take a frame.
+//
+// The order of the locks: after the kernel's one lock and the thread
+// table's small ones (thread.mlx), a stock's lock, then the list's
+// (Frames.list), then a processor's ranges to flush. Never two stocks'
+// at once. Both are held for a few words with the interrupts off, and
+// nothing is waited for under them but, under a stock's, the list's.
+//
+// `hands` counts how often the processor took frames into its hand
+// without the kernel's lock and gave back what was left (Frames.handTake,
+// handGive): odd while it has a hand. Frames in a hand are in no stock
+// and not on the list, and some come back: so nobody says that memory is
+// out while a count is odd or has moved (Frames.elsewhere).
+pub const Stock = struct {
+    pub const DIRTY: usize = 64
+    pub const CLEAN: usize = 24
+
+    lock: Spin
+    clean: usize
+    dirty: usize
+    // How many of the frames as they came, the first of `dirtyFrames`,
+    // were never handed out: the stock took them off the spans (at most
+    // a batch, when it was empty) and they count as the spans' rest for
+    // whoever asks what came back (Frames.freeFrames).
+    fresh: usize
+    hands: usize
+    cleanFrames: [CLEAN]usize
+    dirtyFrames: [DIRTY]usize
+    // (Twelve cache lines each, so that no two processors' stocks share
+    // one wherever the array starts.)
+    rest: [3]usize
+}
+
+var stocks: [layout.Memory.MAX_CPUS]Stock = undefined // (per run)
+// How many of the stocks were ever used: the first processors'.
+var stocked: usize = 0
+// The processor that has the kernel's one lock (smp.mlx's take says so):
+// whose stock allocate and free go to. A caller that had the wrong one
+// here would use another processor's stock, under that stock's lock: it
+// would be slower, not wrong.
+pub var withKernel: usize = 0
+
+fn stockOf(id: usize) -> *Stock {
+    var now = @atomicLoad(usize, &stocked, monotonic)
+    while id >= now {
+        const got = @cmpxchgStrong(usize, &stocked, now, id + 1, seq_cst, monotonic)
+        if got.0 { break }
+        now = got.1
+    }
+    return &stocks[id]
+}
+
+// Processor `id`'s stock: its cleared frames, and those as they came
+// (system_info's audit, and the tests).
+pub fn stockClean(id: usize) -> usize { return @atomicLoad(usize, &stocks[id].clean, monotonic) }
+pub fn stockDirty(id: usize) -> usize { return @atomicLoad(usize, &stocks[id].dirty, monotonic) }
+
+// Whether every stock is within its bounds (the kernel's audit: a count
+// above them is a frame written past the stock's own).
+pub fn stocksGood() -> bool {
+    const most = @atomicLoad(usize, &stocked, monotonic)
+    var id: usize = 0
+    while id < most {
+        if stockClean(id) > Stock.CLEAN || stockDirty(id) > Stock.DIRTY { return false }
+        id += 1
+    }
+    return true
+}
+
 pub const Frames = struct {
     // A frame is held by at most this many (sharing more copies it).
     pub const MAX_HOLDERS: usize = 0xFFFF
@@ -102,10 +184,22 @@ pub const Frames = struct {
     // the image there before the kernel ran), so all it can do about a
     // machine that keeps something there is say it (main.mlx).
     outside: usize
-    freeList: usize
-    freeCount: usize
+    // The frames in no stock: batches of BATCH, each kept in its first
+    // frame (the next batch's first frame, how many others, and their
+    // addresses: the others are not read to be taken, nor written to be
+    // given back), and how many frames they are; with the spans above,
+    // under `list` (L). A stock that is empty takes one batch, or the
+    // next frames of the spans; one that is full gives one: the lock is
+    // held for a batch's link, not for its frames.
+    list: Spin
+    batches: usize
+    listed: usize
     // How many hold each frame (a u16 per frame, in frames of their own).
+    // Written by the kernel's holder alone, and for a frame in its hand
+    // by the processor that has it (Frames.hold).
     holders: [*]u16
+
+    pub const BATCH: usize = 32
 
     // Memory from the Multiboot information: mem_upper (KiB above 1 MiB),
     // and the memory map (flag 6) where the loader gives one: the RAM
@@ -133,8 +227,7 @@ pub const Frames = struct {
         tagging = Tagging.NOT_YET
         missed = 0
         self.*.next = cpu.BootInfo.get(layout.Info.FREE_PHYS)
-        self.*.freeList = 0
-        self.*.freeCount = 0
+        self.empty()
         self.*.spanCount = 0
         self.*.outside = 0
         self.*.archiveStart = 0
@@ -191,6 +284,26 @@ pub const Frames = struct {
         self.*.holders = unsafe { @ptrFromInt([*]u16, layout.Memory.virtual(self.*.next)) }
         Bytes.zeroWords(layout.Memory.virtual(self.*.next), countBytes)
         self.*.next += countBytes
+    }
+
+    // No frame came back yet: the list and every stock empty (at the
+    // start, before another processor runs; a test that lays out the
+    // spans itself begins with this too).
+    pub fn empty(self: *Self) -> void {
+        self.*.list = Spin.free()
+        self.*.batches = 0
+        self.*.listed = 0
+        var id: usize = 0
+        while id < layout.Memory.MAX_CPUS {
+            stocks[id].lock = Spin.free()
+            stocks[id].clean = 0
+            stocks[id].dirty = 0
+            stocks[id].fresh = 0
+            stocks[id].hands = 0
+            id += 1
+        }
+        stocked = 0
+        withKernel = 0
     }
 
     // The Multiboot memory map at `address` (`length` bytes): entries of
@@ -293,16 +406,90 @@ pub const Frames = struct {
     pub fn totalBytes(self: *const Self) -> usize { return self.*.total }
 
     // What has never been handed out (the current span's rest and the
-    // spans after it) and what came back.
-    pub fn freeBytes(self: *const Self) -> usize {
-        var bytes = self.*.freeCount * Page.SIZE
+    // spans after it) and what came back: the list's frames and every
+    // stock's, read under the list's lock. A batch moves between a stock
+    // and the list under both locks, so it is never in neither; frames in
+    // a processor's hand count as taken. With nothing running the figure
+    // is exact.
+    pub fn freeBytes(self: *Self) -> usize {
+        self.*.list.take()
+        var bytes = self.elsewhereThanSpans() * Page.SIZE
         if self.*.span < self.*.spanCount && self.*.next < self.*.spans[self.*.span].end { bytes += self.*.spans[self.*.span].end - self.*.next }
         var k = self.*.span + 1
         while k < self.*.spanCount {
             bytes += self.*.spans[k].end - self.*.spans[k].start
             k += 1
         }
+        self.*.list.leave()
         return bytes
+    }
+
+    // How many frames came back and are free: the list's and the stocks',
+    // but what a stock took off the spans and never handed out.
+    pub fn freeFrames(self: *Self) -> usize {
+        self.*.list.take()
+        var count = self.elsewhereThanSpans()
+        const most = @atomicLoad(usize, &stocked, monotonic)
+        var k: usize = 0
+        while k < most {
+            count -= @atomicLoad(usize, &stocks[k].fresh, monotonic)
+            k += 1
+        }
+        self.*.list.leave()
+        return count
+    }
+
+    // Every frame that came back and is free told to `each`, one by one:
+    // how many. For an audit made while nothing else takes or gives a
+    // frame (a test's: it holds the kernel and no processor has a hand).
+    pub fn walkFree(self: *Self, each: fn(frame: usize) -> void) -> usize {
+        var count: usize = 0
+        self.*.list.take()
+        var head = self.*.batches
+        while head != 0 {
+            const batch = words(head)
+            each(head)
+            var k: usize = 0
+            while k < batch[1] {
+                each(batch[2 + k])
+                k += 1
+            }
+            count += batch[1] + 1
+            head = batch[0]
+        }
+        self.*.list.leave()
+        const most = @atomicLoad(usize, &stocked, monotonic)
+        var id: usize = 0
+        while id < most {
+            const s = &stocks[id]
+            s.*.lock.take()
+            var k = s.*.fresh
+            while k < s.*.dirty {
+                each(s.*.dirtyFrames[k])
+                k += 1
+            }
+            count += s.*.dirty - s.*.fresh
+            k = 0
+            while k < s.*.clean {
+                each(s.*.cleanFrames[k])
+                k += 1
+            }
+            count += s.*.clean
+            s.*.lock.leave()
+            id += 1
+        }
+        return count
+    }
+
+    fn elsewhereThanSpans(self: *const Self) -> usize {
+        var count = self.*.listed
+        const most = @atomicLoad(usize, &stocked, monotonic)
+        var k: usize = 0
+        while k < most {
+            count += @atomicLoad(usize, &stocks[k].clean, monotonic) + @atomicLoad(usize, &stocks[k].dirty, monotonic)
+            k += 1
+        }
+        return count
     }
 
     // `next` into the next span when its own is used up; false when
@@ -316,18 +503,184 @@ pub const Frames = struct {
         return true
     }
 
-    // A zeroed frame's physical address; 0 when memory is out.
+    // ---- the stocks and the list (each function says which lock its
+    // caller holds) ----
+
+    fn words(frame: usize) -> [*]usize { return unsafe { @ptrFromInt([*]usize, layout.Memory.virtual(frame)) } }
+
+    // The stock `s`, which is empty of frames as they came, takes a batch
+    // off the list, or the next frames of the spans (so that they are
+    // taken from the lowest up, as before the stocks); nothing when
+    // there is neither. S is held; L is taken here. The stock's count is
+    // written under L and its frames after it: nobody reads them without
+    // S, and the count is what free memory is told by.
+    fn refill(self: *Self, s: *Stock) -> void {
+        self.*.list.take()
+        const head = self.*.batches
+        if head != 0 {
+            const batch = words(head)
+            const others = batch[1]
+            self.*.batches = batch[0]
+            self.*.listed -= others + 1
+            @atomicStore(usize, &s.*.dirty, others + 1, monotonic)
+            self.*.list.leave()
+            var k: usize = 0
+            while k < others {
+                s.*.dirtyFrames[k] = batch[2 + k]
+                k += 1
+            }
+            s.*.dirtyFrames[others] = head
+            return
+        }
+        var count: usize = 0
+        var first: usize = 0
+        if self.advance() {
+            count = (self.*.spans[self.*.span].end - self.*.next) / Page.SIZE
+            if count > BATCH { count = BATCH }
+            first = self.*.next
+            self.*.next += count * Page.SIZE
+            @atomicStore(usize, &s.*.fresh, count, monotonic)
+            @atomicStore(usize, &s.*.dirty, count, monotonic)
+        }
+        self.*.list.leave()
+        var k: usize = 0
+        while k < count {
+            s.*.dirtyFrames[k] = first + (count - 1 - k) * Page.SIZE
+            k += 1
+        }
+    }
+
+    // The stock `s`, which is full, gives the BATCH frames that came last
+    // to the list. S is held; L is taken here, after the batch was
+    // written into its first frame.
+    fn giveBatch(self: *Self, s: *Stock) -> void {
+        const head = s.*.dirtyFrames[Stock.DIRTY - 1]
+        const batch = words(head)
+        var k: usize = 0
+        while k < BATCH - 1 {
+            batch[2 + k] = s.*.dirtyFrames[Stock.DIRTY - BATCH + k]
+            k += 1
+        }
+        batch[1] = BATCH - 1
+        self.*.list.take()
+        batch[0] = self.*.batches
+        self.*.batches = head
+        self.*.listed += BATCH
+        @atomicStore(usize, &s.*.dirty, Stock.DIRTY - BATCH, monotonic)
+        self.*.list.leave()
+    }
+
+    // A frame of `s` as it came, the one that came last (0: none). S is
+    // held.
+    fn popDirty(s: *Stock) -> usize {
+        const n = s.*.dirty
+        if n == 0 { return 0 }
+        const frame = s.*.dirtyFrames[n - 1]
+        @atomicStore(usize, &s.*.dirty, n - 1, monotonic)
+        if s.*.fresh >= n { @atomicStore(usize, &s.*.fresh, n - 1, monotonic) }
+        return frame
+    }
+
+    fn popClean(s: *Stock) -> usize {
+        const n = s.*.clean
+        if n == 0 { return 0 }
+        const frame = s.*.cleanFrames[n - 1]
+        @atomicStore(usize, &s.*.clean, n - 1, monotonic)
+        return frame
+    }
+
+    // `frame`, free, into `s`. S is held.
+    fn put(self: *Self, s: *Stock, frame: usize) -> void {
+        if s.*.dirty == Stock.DIRTY { self.giveBatch(s) }
+        const n = s.*.dirty
+        s.*.dirtyFrames[n] = frame
+        @atomicStore(usize, &s.*.dirty, n + 1, monotonic)
+    }
+
+    // The sum of the processors' counts of hands, and in `odd` whether
+    // one of them has a hand now.
+    fn handsNow(odd: *bool) -> usize {
+        const most = @atomicLoad(usize, &stocked, monotonic)
+        var sum: usize = 0
+        var k: usize = 0
+        while k < most {
+            const count = @atomicLoad(usize, &stocks[k].hands, seq_cst)
+            if count & 1 != 0 { odd.* = true }
+            sum +%= count
+            k += 1
+        }
+        return sum
+    }
+
+    // A frame for a processor whose own stock, the list and the spans
+    // gave none: out of any stock, a cleared one too; 0 when memory is
+    // out. That is an answer with a price (a program's fault that gets it
+    // ends the program), so it is given only after a look at the list and
+    // at every stock during which no processor had frames in its hand and
+    // none took or gave back a hand: the counts only grow, so a sum that
+    // stayed, with no count odd, is every count as it was. While one has
+    // a hand the look is made again, the flushes asked of this processor
+    // answered: a processor with a hand waits for a stock's lock and the
+    // list's and for nothing else, so it is done soon. No lock is held
+    // between the looks, and one stock's at a time in them.
+    fn elsewhere(self: *Self) -> usize {
+        while true {
+            var odd = false
+            const before = handsNow(&odd)
+            const most = @atomicLoad(usize, &stocked, monotonic)
+            var k: usize = 0
+            while k < most {
+                const s = &stocks[k]
+                s.*.lock.take()
+                // (The first stock asks the list and the spans once more:
+                // a batch may have come back since the caller looked.)
+                if k == 0 && s.*.dirty == 0 { self.refill(s) }
+                var frame = popDirty(s)
+                if frame == 0 { frame = popClean(s) }
+                s.*.lock.leave()
+                if frame != 0 { return frame }
+                k += 1
+            }
+            var after = false
+            if !odd && handsNow(&after) == before && !after { return 0 }
+            flushes.attend()
+            cpu.Cpu.relax()
+        }
+        return 0
+    }
+
+    // A frame as it came, for the kernel's holder: out of its
+    // processor's stock (filled from the list when empty), a cleared one
+    // when there is no other, else from wherever one is (elsewhere); 0
+    // when memory is out.
+    fn take(self: *Self) -> usize {
+        const s = stockOf(withKernel)
+        s.*.lock.take()
+        if s.*.dirty == 0 { self.refill(s) }
+        var frame = popDirty(s)
+        if frame == 0 { frame = popClean(s) }
+        s.*.lock.leave()
+        return if frame != 0 { frame } else { self.elsewhere() }
+    }
+
+    // A zeroed frame's physical address; 0 when memory is out. (One of
+    // the stock's cleared frames when it has one: those are zero
+    // already.)
     pub fn allocate(self: *Self) -> usize {
-        var frame: usize = 0
-        if self.*.freeList != 0 {
-            frame = self.*.freeList
-            self.*.freeList = Bytes.read64(Bytes.pointer(layout.Memory.virtual(frame)), 0)
-            self.*.freeCount -= 1
-        } else if self.advance() {
-            frame = self.*.next
-            self.*.next += Page.SIZE
-        } else {
-            return 0
+        const s = stockOf(withKernel)
+        s.*.lock.take()
+        var frame = popClean(s)
+        if frame != 0 {
+            s.*.lock.leave()
+            self.*.holders[frame / Page.SIZE] = 1
+            return frame
+        }
+        if s.*.dirty == 0 { self.refill(s) }
+        frame = popDirty(s)
+        s.*.lock.leave()
+        if frame == 0 {
+            frame = self.elsewhere()
+            if frame == 0 { return 0 }
         }
         Bytes.zeroWords(layout.Memory.virtual(frame), Page.SIZE)
         self.*.holders[frame / Page.SIZE] = 1
@@ -337,39 +690,104 @@ pub const Frames = struct {
     // A frame as allocate gives it but with its bytes as they were: for
     // the kernel's own records, each written before it is read (a region
     // table's directory and leaves, regions.mlx), never for a frame a
-    // program or a device sees. 0 when memory is out. (allocate's body
-    // again, not a call from it: a page fault takes allocate, and its
-    // cost stays what it was.)
+    // program or a device sees. 0 when memory is out.
     pub fn allocateUnzeroed(self: *Self) -> usize {
-        var frame: usize = 0
-        if self.*.freeList != 0 {
-            frame = self.*.freeList
-            self.*.freeList = Bytes.read64(Bytes.pointer(layout.Memory.virtual(frame)), 0)
-            self.*.freeCount -= 1
-        } else if self.advance() {
-            frame = self.*.next
-            self.*.next += Page.SIZE
-        } else {
-            return 0
-        }
-        self.*.holders[frame / Page.SIZE] = 1
+        const frame = self.take()
+        if frame != 0 { self.*.holders[frame / Page.SIZE] = 1 }
         return frame
     }
+
+    // ---- a processor's hand: frames for a page fault it makes without
+    // the kernel's lock (faults.mlx) ----
+
+    // Up to `want` cleared frames for processor `id`, this one, into
+    // `into`: how many. They are held by nobody yet (`hold` says so for
+    // each that goes into a table); what is left goes back with handGive,
+    // which every handTake is followed by, also one that got none.
+    // Cleared here, under no lock, what the stock had not cleared. Only
+    // the processor's own stock, the list and the spans are asked: with
+    // too few the fault is made with the kernel's lock, whose allocate
+    // looks everywhere.
+    pub fn handTake(self: *Self, id: usize, into: [*]usize, want: usize) -> usize {
+        const s = stockOf(id)
+        // (A locked instruction: whoever looks for the last frame reads
+        // the count after it, or found the frames before.)
+        _ = @atomicRmw(usize, &s.*.hands, add, 1, seq_cst)
+        s.*.lock.take()
+        var got: usize = 0
+        while got < want {
+            const frame = popClean(s)
+            if frame == 0 { break }
+            into[got] = frame
+            got += 1
+        }
+        const cleared = got
+        while got < want {
+            if s.*.dirty == 0 { self.refill(s) }
+            const frame = popDirty(s)
+            if frame == 0 { break }
+            into[got] = frame
+            got += 1
+        }
+        s.*.lock.leave()
+        var k = cleared
+        while k < got {
+            Bytes.zeroWords(layout.Memory.virtual(into[k]), Page.SIZE)
+            k += 1
+        }
+        return got
+    }
+
+    // The `count` frames of `from` that the hand of processor `id` did
+    // not use, cleared still and in no table, back into its stock; and
+    // the hand is over.
+    pub fn handGive(self: *Self, id: usize, from: [*]const usize, count: usize) -> void {
+        const s = stockOf(id)
+        if count != 0 {
+            s.*.lock.take()
+            var k: usize = 0
+            while k < count {
+                const n = s.*.clean
+                if n < Stock.CLEAN {
+                    s.*.cleanFrames[n] = from[k]
+                    @atomicStore(usize, &s.*.clean, n + 1, monotonic)
+                } else {
+                    self.put(s, from[k])
+                }
+                k += 1
+            }
+            s.*.lock.leave()
+        }
+        _ = @atomicRmw(usize, &s.*.hands, add, 1, seq_cst)
+    }
+
+    // A frame of a hand is held once (it goes into a table), or by
+    // nobody again (another processor's entry was there first, and the
+    // frame, which nobody saw, stays in the hand).
+    pub fn hold(self: *Self, frame: usize, held: bool) -> void { self.*.holders[frame / Page.SIZE] = if held { 1 } else { 0 } }
 
     // `count` frames one after the other (for a device that wants them
     // so), zeroed: the first one's address; 0 when there are not that
     // many left in one piece.
     pub fn allocateContiguous(self: *Self, count: usize) -> usize {
-        if !self.advance() { return 0 }
+        self.*.list.take()
+        if !self.advance() {
+            self.*.list.leave()
+            return 0
+        }
         // (In one span: the next one when the rest of this is too short,
         // the rest left as it is; a device asks early, from a big span.)
         if self.*.spans[self.*.span].end - self.*.next < count * Page.SIZE {
-            if self.*.span + 1 >= self.*.spanCount || self.*.spans[self.*.span + 1].end - self.*.spans[self.*.span + 1].start < count * Page.SIZE { return 0 }
+            if self.*.span + 1 >= self.*.spanCount || self.*.spans[self.*.span + 1].end - self.*.spans[self.*.span + 1].start < count * Page.SIZE {
+                self.*.list.leave()
+                return 0
+            }
             self.*.span += 1
             self.*.next = self.*.spans[self.*.span].start
         }
         const first = self.*.next
         self.*.next += count * Page.SIZE
+        self.*.list.leave()
         var k: usize = 0
         while k < count {
             Bytes.zeroWords(layout.Memory.virtual(first + k * Page.SIZE), Page.SIZE)
@@ -389,7 +807,8 @@ pub const Frames = struct {
         return true
     }
 
-    // A holder lets the frame go; it is free when it was the last.
+    // A holder lets the frame go; it is free when it was the last, and
+    // joins the stock of the processor that has the kernel.
     pub fn free(self: *Self, frame: usize) -> void {
         const at = frame / Page.SIZE
         if self.*.holders[at] > 1 {
@@ -397,10 +816,35 @@ pub const Frames = struct {
             return
         }
         self.*.holders[at] = 0
-        Bytes.write64(Bytes.pointer(layout.Memory.virtual(frame)), 0, self.*.freeList)
-        self.*.freeList = frame
-        self.*.freeCount += 1
+        const s = stockOf(withKernel)
+        s.*.lock.take()
+        self.put(s, frame)
+        s.*.lock.leave()
     }
+
+    // The same for many frames in one go (a range of pages unmapped, a
+    // space freed): the stock is taken once (`freeing`), each frame let
+    // go into it (`freeInto`), and given back (`freed`), where `free`
+    // took and gave the lock for every frame, two atomic writes each.
+    // Between the two the caller frees by freeInto alone and waits for
+    // nothing.
+    pub fn freeing(self: *Self) -> *Stock {
+        const s = stockOf(withKernel)
+        s.*.lock.take()
+        return s
+    }
+
+    pub fn freeInto(self: *Self, s: *Stock, frame: usize) -> void {
+        const at = frame / Page.SIZE
+        if self.*.holders[at] > 1 {
+            self.*.holders[at] -= 1
+            return
+        }
+        self.*.holders[at] = 0
+        self.put(s, frame)
+    }
+
+    pub fn freed(self: *Self, s: *Stock) -> void { s.*.lock.leave() }
 }
 
 // A device's memory (a controller's registers, the framebuffer) in the
@@ -1253,6 +1697,10 @@ pub const Space = struct {
         const large: usize = 0x80
         var any = false
         var address = from
+        // (The frames go into the processor's stock in one take of its
+        // lock: Frames.freeing.)
+        var stock: ?*Stock = null
+        if !hold { stock = frames.freeing() }
         while address < to && address < half {
             const e3 = top[(address >> 39) & 511]
             if e3 & Page.PRESENT == 0 {
@@ -1278,13 +1726,14 @@ pub const Space = struct {
                 if hold {
                     slot.* = Page.hold(slot.*, change)
                 } else {
-                    if slot.* & Page.DEVICE == 0 { frames.free(slot.* & Page.ADDRESS) }
+                    if slot.* & Page.DEVICE == 0 { frames.freeInto(stock.?, slot.* & Page.ADDRESS) }
                     slot.* = 0
                 }
                 any = true
             }
             address += Page.SIZE
         }
+        if stock != null { frames.freed(stock.?) }
         return any
     }
 
@@ -1298,6 +1747,7 @@ pub const Space = struct {
         const half: usize = @intCast(usize, 256) << 39
         const large: usize = 0x80
         var address = from
+        const stock = frames.freeing()
         while address < to && address < half {
             const e3 = top[(address >> 39) & 511]
             if e3 & Page.PRESENT == 0 {
@@ -1319,11 +1769,12 @@ pub const Space = struct {
             const pt: [*]usize = unsafe { @ptrFromInt([*]usize, view + (e1 & Page.ADDRESS)) }
             const slot = &pt[(address >> 12) & 511]
             if Page.held(slot.*) && Page.heldBy(slot.*) == change {
-                if slot.* & Page.DEVICE == 0 { frames.free(slot.* & Page.ADDRESS) }
+                if slot.* & Page.DEVICE == 0 { frames.freeInto(stock, slot.* & Page.ADDRESS) }
                 slot.* = 0
             }
             address += Page.SIZE
         }
+        frames.freed(stock)
     }
 
     // `length` bytes from `from` into the space at `address`, pages made as
@@ -1572,6 +2023,7 @@ pub const Space = struct {
     // table dropped (an INVLPG would do that too, a page's address the
     // kernel leaves alone would not).
     pub fn destroy(self: Self) -> void {
+        const stock = frames.freeing()
         var i: usize = 0
         while i < 256 {
             const pdpt = next(self.root, i, false)
@@ -1589,21 +2041,22 @@ pub const Space = struct {
                                     const value = entries(pt)[l]
                                     // (A held entry's frame too: no processor
                                     // has the space loaded any more.)
-                                    if value != 0 && value & Page.DEVICE == 0 { frames.free(value & Page.ADDRESS) }
+                                    if value != 0 && value & Page.DEVICE == 0 { frames.freeInto(stock, value & Page.ADDRESS) }
                                     l += 1
                                 }
-                                frames.free(pt)
+                                frames.freeInto(stock, pt)
                             }
                             k += 1
                         }
-                        frames.free(pd)
+                        frames.freeInto(stock, pd)
                     }
                     j += 1
                 }
-                frames.free(pdpt)
+                frames.freeInto(stock, pdpt)
             }
             i += 1
         }
-        frames.free(self.root)
+        frames.freeInto(stock, self.root)
+        frames.freed(stock)
     }
 }
