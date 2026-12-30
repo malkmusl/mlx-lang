@@ -29,9 +29,8 @@ const tables = @import("./tables.mlx")
 const cabacTables = @import("../h264/tables.mlx")
 const bits_module = @import("../h264/bits.mlx")
 const allocator_module = @import("../../bootstrap/allocator.mlx")
-const thread_os = @import("../thread_os.mlx")
+const crews = @import("../task/crew.mlx")
 const waits = @import("../../bootstrap/os/wait.mlx")
-const heap = @import("../heap.mlx")
 
 pub const Allocator = allocator_module.Allocator
 pub const Bits = bits_module.Bits
@@ -146,11 +145,11 @@ const CtbInfo = struct {
 
 pub const Decoder = struct {
     allocator: Allocator
-    // The slots' frames: the decoder's own, or (a Pool's workers) the
+    // The slots' frames: the decoder's own, or (a Pool's seats) the
     // pool's.
     frames: [*]Frame
     ownsFrames: bool
-    // A Pool's worker: waits for references' rows, tells its progress.
+    // A Pool's, beside others: waits for references' rows, tells its progress.
     threaded: bool
     // CTB rows loop filtered so far (in raster order without tiles, else
     // at the picture's end); whether SAO may apply (rows are kept for
@@ -3971,7 +3970,7 @@ fn awaitCounter(counter: *u32, writing: *u32, needed: u32) -> void {
         const have = @atomicLoad(u32, counter, acquire)
         if have >= needed { return }
         if @atomicLoad(u32, writing, acquire) == 0 { return }
-        waits.wait(counter, have)
+        crews.sleepOn(counter, have)
     }
 }
 
@@ -4096,26 +4095,27 @@ fn loadSlice(d: *Decoder, h: *h265.Decoder, nal: [*]const u8, length: usize, pps
 
 // ---- Decoding on threads (a Pool) ----
 //
-// A Pool decodes several pictures at once, each on a worker thread of its
-// own (frame threading), as std.h264.decode's does: submit() takes the
+// A Pool decodes several pictures at once, each on a thread of std.task's
+// pool (frame threading), as std.h264.decode's does: submit() takes the
 // picture std.h265 started, reads its slice headers and builds its
 // reference lists on the caller's thread (std.h265's state is the
-// caller's) and hands the slice data to a worker. A worker's motion
+// caller's) and hands the slice data to a crew (task/crew.mlx), which
+// begins the pictures in the order they came. A picture's motion
 // compensation waits for the rows of a reference picture still being
 // decoded that it reads (the rows loop filtered: the filters run a CTB
 // row behind the decoding), and temporal motion vectors for the
 // collocated picture's motion. A slot's frame is written again only when
 // the pictures reading it and its last decode are done; awaitSlot() waits
-// for a slot's picture before it is read. Workers allocate nothing (the
-// caller's thread sizes everything), and they block every signal but a
-// fault's.
+// for a slot's picture before it is read, and like every wait of the
+// caller's thread decodes a picture meanwhile when more are waiting than
+// the crew can begin. Decoding
+// allocates nothing (the caller's thread sizes everything in submit()).
 
-pub const MAX_THREADS: usize = 16
+pub const MAX_THREADS: usize = crews.MOST
 // Pictures in flight at most.
 const JOBS: usize = 18
-const STACK_SIZE: usize = 1048576
 
-// What a worker needs of a slice segment: its header, the reference
+// What decoding needs of a slice segment: its header, the reference
 // lists, its PPS, and its RBSP (after the header).
 const SliceJob = struct {
     header: Header
@@ -4133,8 +4133,8 @@ const SliceJob = struct {
 }
 
 const Job = struct {
-    // 1 when no worker has it (finished or never given).
-    done: u32
+    // 1 from the picture's submit until it is decoded.
+    busy: u32
     slot: usize
     poc: i32
     sps: h265.Sps
@@ -4150,30 +4150,19 @@ const Job = struct {
     status: Status
 }
 
-const Seat = struct {
-    // The Pool's address (see std.h264.decode's Seat).
-    pool: usize
-    d: *Decoder
-    stack: usize
-    // The thread's id, zeroed by the kernel when it ends.
-    tid: u32
-}
-
 pub const Pool = struct {
     allocator: Allocator
     // Reads the slice headers on the caller's thread; owns the frames.
     root: *Decoder
+    // The pictures, by their numbers: picture n is jobs[n % JOBS].
+    crew: crews.Crew
+    // What decodes on each seat of the crew: `threads` for the pool's
+    // tasks, the one after them for the caller's own thread.
     threads: usize
-    seats: [MAX_THREADS]Seat
-    // Decodes on the caller's thread when there are no threads.
-    inline_: *Decoder
+    seats: [MAX_THREADS + 1]*Decoder
     jobs: [*]Job
-    // Pictures submitted and taken by workers; `signal` counts changes
-    // the workers wait on, `quit` ends them.
-    submitted: u32
-    taken: u32
-    signal: u32
-    quit: u32
+    // The picture decoded into each slot last.
+    numbers: [h265.SLOTS]u32
     // Pictures std.h265 gave out, held (h.holdOutputs) until decoded:
     // slots and POCs, oldest first; the slot nextReady() gave last,
     // released at the next call (h265.SLOTS: none).
@@ -4183,8 +4172,9 @@ pub const Pool = struct {
     given: usize
 }
 
-// A pool of `threads` workers (0: every picture decoded in submit(), on
-// the caller's thread); null without memory.
+// A pool that decodes up to `threads` pictures at once beside the one the
+// caller's thread does while it waits (0: every picture is decoded in
+// submit()); null without memory.
 pub fn createPool(allocator: Allocator, threads: usize) -> ?*Pool {
     const memory = allocator.alloc(@sizeOf(Pool), 16)
     if memory == null { return null }
@@ -4199,98 +4189,46 @@ pub fn createPool(allocator: Allocator, threads: usize) -> ?*Pool {
     }
     pool.*.root = root.?
     const jobs = allocator.alloc(JOBS * @sizeOf(Job), 16)
-    const helper = createSharing(allocator, root.?.*.frames)
-    if jobs == null || helper == null {
+    const own = createSharing(allocator, root.?.*.frames)
+    if jobs == null || own == null {
+        if jobs != null { allocator.free(jobs.?, JOBS * @sizeOf(Job), 16) }
+        if own != null { destroy(own.?) }
         destroy(root.?)
         allocator.free(memory.?, @sizeOf(Pool), 16)
         return null
     }
     zero(jobs.?, JOBS * @sizeOf(Job))
     unsafe { pool.*.jobs = @ptrCast([*]Job, jobs.?) }
-    var k: usize = 0
-    while k < JOBS {
-        pool.*.jobs[k].done = 1
-        k += 1
-    }
-    pool.*.inline_ = helper.?
     pool.*.given = h265.SLOTS
-    const wanted = if threads > MAX_THREADS { MAX_THREADS } else { threads }
-    while pool.*.threads < wanted {
-        if !startWorker(pool, pool.*.threads) { break }
+    unsafe { crews.open(&pool.*.crew, threads, decodeNumber, @intFromPtr(pool)) }
+    while pool.*.threads < pool.*.crew.seats {
+        const seat = createSharing(allocator, root.?.*.frames)
+        if seat == null { break }
+        seat.?.*.threaded = true
+        pool.*.seats[pool.*.threads] = seat.?
         pool.*.threads += 1
     }
+    // (Without memory for more: fewer at once.)
+    pool.*.crew.seats = pool.*.threads
+    own.?.*.threaded = pool.*.threads != 0
+    pool.*.seats[pool.*.threads] = own.?
     return pool
 }
 
-fn startWorker(pool: *Pool, index: usize) -> bool {
-    const seat = &pool.*.seats[index]
-    const d = createSharing(pool.*.allocator, pool.*.root.*.frames)
-    if d == null { return false }
-    const stack = pool.*.allocator.alloc(STACK_SIZE, 4096)
-    if stack == null {
-        destroy(d.?)
-        return false
-    }
-    d.?.*.threaded = true
-    seat.*.pool = @intFromPtr(pool)
-    seat.*.d = d.?
-    seat.*.stack = @intFromPtr(stack.?)
-    seat.*.tid = 0
-    // The heap and the tiny pages told of the thread first (they keep
-    // what a free would unmap in every processor that runs the process).
-    heap.noteThreadStarted()
-    // (std's threads of the system: clone on Linux, thread_create on
-    // brixOS; the kernel clears the id word at the thread's end.)
-    if !unsafe { thread_os.startExport(mlx_h265_decode_worker, @intFromPtr(seat), seat.*.stack + STACK_SIZE, &seat.*.tid) } {
-        pool.*.allocator.free(stack.?, STACK_SIZE, 4096)
-        destroy(d.?)
-        return false
-    }
-    return true
+// Picture `number` decoded on `seat`: a piece of the crew.
+fn decodeNumber(context: usize, seat: usize, number: u32) -> void {
+    const pool = unsafe { @ptrFromInt(*Pool, context) }
+    runJob(pool.*.seats[seat], &pool.*.jobs[@intCast(usize, number) % JOBS])
 }
 
-// A worker thread: an export, so that in a plugin the thread has an
-// aggregate arena of its own (see std.h264.decode's worker).
-export fn mlx_h265_decode_worker(argument: usize) -> usize {
-    var seat: *Seat = unsafe { @ptrFromInt(*Seat, argument) }
-    // Every signal left to the process's other threads but a fault's,
-    // which the crash report takes here (thread_os.leaveSignals).
-    thread_os.leaveSignals()
-    var pool: *Pool = unsafe { @ptrFromInt(*Pool, seat.*.pool) }
-    while true {
-        const signal = @atomicLoad(u32, &pool.*.signal, acquire)
-        if @atomicLoad(u32, &pool.*.quit, acquire) != 0 {
-            thread_os.endExport()
-            return 0
-        }
-        const taken = @atomicLoad(u32, &pool.*.taken, acquire)
-        if taken != @atomicLoad(u32, &pool.*.submitted, acquire) {
-            const swapped = @cmpxchgWeak(u32, &pool.*.taken, taken, taken +% 1, acq_rel, acquire)
-            if swapped.0 { runJob(seat.*.d, &pool.*.jobs[@intCast(usize, taken) % JOBS]) }
-            continue
-        }
-        waits.wait(&pool.*.signal, signal)
-    }
-    return 0
-}
-
-fn awaitZero(word: *u32) -> void {
-    while true {
-        const value = @atomicLoad(u32, word, acquire)
-        if value == 0 { return }
-        waits.wait(word, value)
-    }
-}
-
-fn awaitJob(job: *Job) -> void {
-    while @atomicLoad(u32, &job.*.done, acquire) == 0 { waits.wait(&job.*.done, 0) }
-}
+// Waits until `word` is 0, which picture `last` or one before it sets.
+fn awaitZero(pool: *Pool, word: *u32, last: u32) -> void { unsafe { crews.until(&pool.*.crew, word, last) } }
 
 // Waits until every picture submitted is decoded.
 pub fn drain(pool: *Pool) -> void {
     var k: usize = 0
     while k < JOBS {
-        awaitJob(&pool.*.jobs[k])
+        awaitZero(pool, &pool.*.jobs[k].busy, pool.*.crew.given -% 1)
         k += 1
     }
 }
@@ -4298,7 +4236,7 @@ pub fn drain(pool: *Pool) -> void {
 // Waits until the picture in `slot` is decoded (before reading it).
 pub fn awaitSlot(pool: *Pool, slot: usize) -> void {
     if slot >= h265.SLOTS { return }
-    awaitZero(&pool.*.root.*.frames[slot].writing)
+    awaitZero(pool, &pool.*.root.*.frames[slot].writing, pool.*.numbers[slot])
 }
 
 pub fn poolPlanes(pool: *Pool, slot: usize) -> Planes { return planes(pool.*.root, slot) }
@@ -4308,25 +4246,11 @@ pub fn poolPlanes(pool: *Pool, slot: usize) -> Planes { return planes(pool.*.roo
 pub fn poolPlanes8(pool: *Pool, slot: usize, y: *[*]const u8, cb: *[*]const u8, cr: *[*]const u8) -> bool { return planes8(pool.*.root, slot, y, cb, cr) }
 
 pub fn destroyPool(pool: *Pool) -> void {
-    drain(pool)
-    @atomicStore(u32, &pool.*.quit, 1, release)
-    _ = @atomicRmw(u32, &pool.*.signal, add, 1, acq_rel)
-    waits.wake(&pool.*.signal, waits.ALL)
+    unsafe { crews.close(&pool.*.crew) }
     const a = pool.*.allocator
     var k: usize = 0
-    while k < pool.*.threads {
-        const seat = &pool.*.seats[k]
-        // The kernel zeroes the id and wakes it (a shared futex) when the
-        // thread has ended; its stack is free then.
-        while true {
-            const tid = @atomicLoad(u32, &seat.*.tid, acquire)
-            if tid == 0 { break }
-            thread_os.waitExit(&seat.*.tid, tid, 0, 0)
-        }
-        var stack: [*]u8 = undefined
-        unsafe { stack = @ptrFromInt([*]u8, seat.*.stack) }
-        a.free(stack, STACK_SIZE, 4096)
-        destroy(seat.*.d)
+    while k <= pool.*.threads {
+        destroy(pool.*.seats[k])
         k += 1
     }
     k = 0
@@ -4339,7 +4263,6 @@ pub fn destroyPool(pool: *Pool) -> void {
         k += 1
     }
     unsafe { a.free(@ptrCast([*]u8, pool.*.jobs), JOBS * @sizeOf(Job), 16) }
-    destroy(pool.*.inline_)
     destroy(pool.*.root)
     unsafe { a.free(@ptrCast([*]u8, pool), @sizeOf(Pool), 16) }
 }
@@ -4379,7 +4302,7 @@ fn reserveJob(pool: *Pool, job: *Job, slices: usize, bytes: usize) -> bool {
 
 // Starts decoding the picture std.h265 started (h.picture) from the
 // access unit's bytes (decodePicture's arguments): its slice segments'
-// headers read and reference lists built now, the rest on a worker (or
+// headers read and reference lists built now, the rest on the pool (or
 // now, without threads). The bytes may be reused when it returns.
 pub fn submit(pool: *Pool, h: *h265.Decoder, bytes: [*]const u8) -> Status {
     const root = pool.*.root
@@ -4392,19 +4315,18 @@ pub fn submit(pool: *Pool, h: *h265.Decoder, bytes: [*]const u8) -> Status {
     if !decodable(sps) { return Status.unsupported }
     // A new size: what is in flight first (the maps are made again).
     if root.*.mapBytes != 0 && (sps.*.width != root.*.width || sps.*.height != root.*.height || sps.*.log2CtbSize != root.*.log2Ctb || sps.*.std.chroma_format_idc != root.*.chromaFormat) { drain(pool) }
-    if !prepare(root, sps, pps) || !prepareSize(pool.*.inline_, sps) { return Status.noMemory }
+    if !prepare(root, sps, pps) { return Status.noMemory }
     var k: usize = 0
-    while k < pool.*.threads {
-        if !prepareSize(pool.*.seats[k].d, sps) { return Status.noMemory }
+    while k <= pool.*.threads {
+        if !prepareSize(pool.*.seats[k], sps) { return Status.noMemory }
         k += 1
     }
-    const sequence = pool.*.submitted
-    const job = &pool.*.jobs[@intCast(usize, sequence) % JOBS]
-    awaitJob(job)
+    const job = &pool.*.jobs[@intCast(usize, pool.*.crew.given) % JOBS]
+    awaitZero(pool, &job.*.busy, pool.*.crew.given -% @intCast(u32, JOBS))
     // The slot's last decode and the pictures reading it as a reference.
     const frame = &root.*.frames[slot]
-    awaitZero(&frame.*.writing)
-    awaitZero(&frame.*.readers)
+    awaitZero(pool, &frame.*.writing, pool.*.numbers[slot])
+    awaitZero(pool, &frame.*.readers, pool.*.crew.given -% 1)
     if !startFrame(root, slot, picture.*.poc, sps) { return Status.noMemory }
     root.*.slot = slot
     root.*.frame = frame
@@ -4466,15 +4388,10 @@ pub fn submit(pool: *Pool, h: *h265.Decoder, bytes: [*]const u8) -> Status {
     frame.*.progress = 0
     frame.*.motionRows = 0
     @atomicStore(u32, &frame.*.writing, 1, release)
-    @atomicStore(u32, &job.*.done, 0, release)
-    if pool.*.threads == 0 {
-        runJob(pool.*.inline_, job)
-        return job.*.status
-    }
-    @atomicStore(u32, &pool.*.submitted, sequence +% 1, release)
-    _ = @atomicRmw(u32, &pool.*.signal, add, 1, acq_rel)
-    waits.wake(&pool.*.signal, 1)
-    return Status.ok
+    @atomicStore(u32, &job.*.busy, 1, release)
+    pool.*.numbers[slot] = pool.*.crew.given
+    unsafe { crews.give(&pool.*.crew) }
+    return if pool.*.threads == 0 { job.*.status } else { Status.ok }
 }
 
 // Decodes a job's picture on `d`, then lets go of the slots it read and
@@ -4499,7 +4416,7 @@ fn runJob(d: *Decoder, job: *Job) -> void {
             d.*.refCount[1] = slice.*.refCount[1]
             d.*.noBackwardPred = slice.*.noBackwardPred
             d.*.pps = &slice.*.pps
-            // The RBSP is the job's (the worker's reader owns no bytes).
+            // The RBSP is the job's (the seat's reader owns no bytes).
             d.*.bits.bytes = &job.*.bytes[slice.*.offset]
             d.*.bits.capacity = 0
             d.*.bits.length = slice.*.length
@@ -4529,8 +4446,8 @@ fn runJob(d: *Decoder, job: *Job) -> void {
     waits.wake(&frame.*.writing, waits.ALL)
     waits.wake(&frame.*.progress, waits.ALL)
     waits.wake(&frame.*.motionRows, waits.ALL)
-    @atomicStore(u32, &job.*.done, 1, release)
-    waits.wake(&job.*.done, waits.ALL)
+    @atomicStore(u32, &job.*.busy, 0, release)
+    waits.wake(&job.*.busy, waits.ALL)
 }
 
 // The next picture to present (std.h265.nextOutput's, with the pool's
@@ -4557,7 +4474,9 @@ pub fn nextReady(pool: *Pool, h: *h265.Decoder, slot: *usize, poc: *i32) -> bool
     // picture being started.
     var room: usize = 0
     if h265.SLOTS > @intCast(usize, h.*.dpbPictures) + 2 { room = h265.SLOTS - @intCast(usize, h.*.dpbPictures) - 2 }
-    if room > pool.*.threads + 1 { room = pool.*.threads + 1 }
+    // (Of those as many as each thread is at, as many again for them to go
+    // on with while the caller is at a picture itself, and that one.)
+    if room > 2 * pool.*.threads + 1 { room = 2 * pool.*.threads + 1 }
     const first = pool.*.outputSlots[0]
     const decoded = @atomicLoad(u32, &pool.*.root.*.frames[first].writing, acquire) == 0
     if !decoded && pool.*.outputCount <= room && !h.*.flushing { return false }

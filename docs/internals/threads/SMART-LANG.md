@@ -242,7 +242,7 @@ keep their counter-programs (R1.1 to R1.14, CP1 to CP20).
 | aarch64 bumps a global `__mlx_arena_base` in the helper `__mlx_arena_alloc`. | `backend/aarch64/codegen/runtime.mlx:6-10, 109-170` |
 | Aggregates come from the arena; `escape.mlx` moves those that cannot outlive their frame into the frame. It runs inside `optimize` (`ir/optimize.mlx:116-117`) for whole programs, which `pipeline.mlx:298` runs at every level; callees first; parameters get `ESCAPES`/`CONTENTS`. | `ir/lir.mlx:36-44`; `ir/escape.mlx:1-36, 56-65` |
 | Raw threads: `@spawnThread` is Linux clone (syscall 56) on every x86_64 target, brixOS included, and the child **inherits r14/r15**. `@threadPointer` is `fs:[0]`. | `memory.mlx:126-171`; `ir/lower.mlx:3446-3480` |
-| Users of raw threads, none with `unsafe` around the spawn: h264, h265, the splash crew, mlxlibc pthreads, tests 298 and 315 (six). | `std/src/h264/decode.mlx:5081`, `std/src/h265/decode.mlx:4241`, `projects/desktop/splash/bands.mlx:84`, `compiler/libc/pthread.mlx:294` |
+| Users of raw threads, none with `unsafe` around the spawn: h264, h265, the splash crew, mlxlibc pthreads, tests 298 and 315 (six; since S3 the first three run on the task pool). | `std/src/h264/decode.mlx:5081`, `std/src/h265/decode.mlx:4241`, `projects/desktop/splash/bands.mlx:84`, `compiler/libc/pthread.mlx:294` |
 | Atomics: `@atomicLoad`, `@atomicStore`, `@atomicRmw` (`xchg add sub and nand or xor max min`), `@cmpxchgWeak`/`Strong` returning `(bool, T)`, `@fence`; on integers, bools, enums, pointers and optional pointers. | spec `atomics-tls.xml:3-17`; `sema/builtins/atomics.mlx:30-37` |
 | `threadlocal` is parsed, flagged and rejected with E9001 (until L2; since, lowered on x86_64: §6.4, SMART-THREADS step 9). | `parser/syntax.mlx:151`; `sema/symbols/collect.mlx:24`; `ir/lower.mlx:580-592` |
 | Unsafe is a token-level scan for `@ptrCast`/`@ptrFromInt` outside `unsafe {` (E7004), run before declaration analysis. Sema keeps no "inside `unsafe`" fact, but it walks the nodes that would give it: `unsafe_block` opens a child scope, `unsafe_expression` is passed through. | `sema/unsafe_boundary.mlx:15-49`; `driver/pipeline.mlx:227-232`; `sema/control_flow.mlx:429`; `sema/declarations.mlx:1270` |
@@ -2499,9 +2499,8 @@ The raw boundary is `unsafe` (R8):
   (syscall 56, `codegen/memory.mlx:140-171`, with no target test), which
   goes through the compatibility layer. L1 makes it **W7004** on brixOS
   targets; once `std.thread.spawnRaw` runs on `thread_create` (step S1)
-  it becomes E7004 there. Its users: h264 and h265 move to `std.task`
-  (S3); the splash crew is off on brixOS
-  (`projects/desktop/splash/brixos.mlx:558-559`); mlxlibc takes
+  it becomes E7004 there. Its users: h264, h265 and the splash have left
+  it for the task pool (S3, built); mlxlibc takes
   `thread_create` on brixOS (X1); tests 298 and 315 stay Linux tests.
 - **Migration:** the six raw call sites wrap their spawn in `unsafe`:
   `std/src/h264/decode.mlx:5081`, `std/src/h265/decode.mlx:4241`,
@@ -2510,11 +2509,11 @@ The raw boundary is `unsafe` (R8):
   **a raw spawn does not put a program in the safe-thread regime** (IF
   1): the WebKit port (which reaches h264's spawn through
   `projects/webkit/port/mlx/media.mlx:17`) and the desktop get no
-  `thread_check`, no new diagnostic and no changed code (R1.10). Once
-  S3 ports h264's crew to std.task, a program that reaches the decoder
-  runs tasks and is in the regime like any other: it then pays
-  `thread_check`'s compile time (§11), and nothing at run time that std
-  does not ask for.
+  `thread_check`, no new diagnostic and no changed code (R1.10). That
+  holds since S3 too: the decoders' pictures run on the task pool, but by
+  its raw interface (IF 5.1a), for a picture outlives the call that
+  begins it and waits for an earlier one, which no task may. The splash
+  uses task blocks and is in the regime.
 
 **The raw layer of std** is `std.thread.spawnRaw(start: Start)` (IF
 5.2): natively `thread_create` (86) with a start record, on Linux
@@ -3258,7 +3257,7 @@ Probe names are in `critic2/` unless they start with `lang3/`.
 | R1.9c | a value whose `deinit` waits (`Thread`'s join), dropped at a block's end before an earlier guard's unlock | refused / gone | automatic drops are calls for D1-D3: **E7016**. And `Thread(T)` has no `deinit` any more |
 | R1.9d | a task retries `trySend` while its only receiver helps in a join | **outside**, stated | not a blocking wait; O4. E7018's text no longer advises a retry loop |
 | R1.9e | kernel I/O under a guard whose other end is this program | **outside**, stated | allowed; O4; the runtime reports it over 10 ms |
-| R1.10 | WebKit and the desktop pulled into the threaded regime by h264's and the splash's raw spawns; W7003 in every build | gone | the gate is a task or thread block literal; `@spawnThread` does not count; W7003 does not exist (IF 9.9) |
+| R1.10 | WebKit and the desktop pulled into the threaded regime by h264's and the splash's raw spawns; W7003 in every build | gone | the gate is a task or thread block literal; `@spawnThread` and the pool's raw interface do not count; W7003 does not exist (IF 9.9) |
 | R1.12 | a raw thread with `tls = 0` enters an export of a linked program and faults on `fs:[8]` | gone | the prologue reads no FS; it is unchanged (IF 9.5) |
 | R1.13a | a `Thread(R)` in a struct field is never joined | safe | Safe Threads are bound to a scope, which cancels and joins them; `Thread(T)` is a borrow with no `deinit` (§5.11) |
 | R1.13b | `Outcome(R)` read by field for a non-copyable R | gone | `join() -> !T` unwrapped by `try`; `wait()` and `state()` return a plain enum (§5.8) |

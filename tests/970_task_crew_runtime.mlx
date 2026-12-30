@@ -1,0 +1,424 @@
+// Kept work and crews (std/src/task/raw.mlx's openKept and what follows
+// it, std/src/task/crew.mlx): work that goes on in the task pool after the
+// call that began it returned.
+//   - the pieces of a crew begin in the order of their numbers, no more of
+//     them at once than it has seats and one for its owner, no two on one
+//     seat, and each is done when until or close returns, whatever the
+//     pool has of threads: one, two, seven, fewer than the crew has seats,
+//     or none that it could get;
+//   - each piece may wait for the ones before it, a step at a time, as a
+//     video's pictures do: every one of them ends;
+//   - they go on while the owner does something else, with one seat too,
+//     and a task that waits by sleepOn leaves its worker's place to
+//     another: with a pool of one, the task it waits for runs;
+//   - an owner that sleeps until a piece is done that has not begun has it
+//     begun by the thread that ends another, before that thread turns to
+//     other tasks, one of which waits for the piece;
+//   - tasks of a kept scope hand in others, from the pool's threads and
+//     from many of the program's at once, and closeKept returns when none
+//     is left;
+//   - a join that helps with other tasks takes none of these, which may
+//     be long;
+//   - on an arena of its own, as a plugin's export has one for each call,
+//     the main thread is foreign to the pool: its tasks run at their
+//     spawn, a crew it gives work to runs in the pool, and back on its own
+//     arena it is what it was.
+const raw = @import("std.task.raw")
+const crews = @import("std.task.crew")
+const crash = @import("std.crash")
+const leaks = @import("std.leaks")
+const thread = @import("std.thread")
+const pages = @import("../std/bootstrap/os/pages.mlx")
+const waits = @import("../std/bootstrap/os/wait.mlx")
+const time = @import("../std/bootstrap/time.mlx")
+const linux = @import("../std/bootstrap/os/linux.mlx")
+const tasks = @import("./support/task_raw.mlx")
+
+const SYS_alarm: usize = 37
+const PIECES: u32 = 400
+const STEPS: u32 = 12
+
+// What the pieces of a crew write.
+const Film = struct {
+    crew: crews.Crew
+    began: u32                 // how many have begun
+    running: u32
+    most: u32                  // the most that ran at once
+    wrong: u32
+    seats: [17]u32             // 1: a piece is on it
+    steps: [400]u32            // how far each has come
+    busy: [400]u32             // 1 until it is done
+    sums: [400]usize
+}
+
+var film: Film = undefined
+
+fn note(what: u32) -> void { _ = @cmpxchgStrong(u32, &film.wrong, 0, what, acq_rel, monotonic) }
+
+// Piece `number`: STEPS steps, each after the same step of the two before
+// it, and a sum that goes from piece to piece.
+fn piece(context: usize, seat: usize, number: u32) -> void {
+    const own = unsafe { @ptrFromInt(*Film, context) }
+    const at = @intCast(usize, number)
+    if own != &film { note(1) }
+    if seat > own.*.crew.seats { note(2) }
+    if @atomicRmw(u32, &own.*.seats[seat], xchg, 1, acq_rel) != 0 { note(3) }
+    const now = @atomicRmw(u32, &own.*.running, add, 1, acq_rel) + 1
+    var most = @atomicLoad(u32, &own.*.most, monotonic)
+    while most < now && !@cmpxchgWeak(u32, &own.*.most, most, now, monotonic, monotonic).0 { most = @atomicLoad(u32, &own.*.most, monotonic) }
+    // (Taken in order, but the one that took a number may come here after
+    // the one that took the next: as many as there are seats apart.)
+    const place = @atomicRmw(u32, &own.*.began, add, 1, acq_rel)
+    if place + 17 < number || number + 17 < place { note(4) }
+    var step: u32 = 0
+    while step < STEPS {
+        var back: usize = 1
+        while back <= 2 && back <= at {
+            while true {
+                const seen = @atomicLoad(u32, &own.*.steps[at - back], acquire)
+                if seen > step { break }
+                crews.sleepOn(&own.*.steps[at - back], seen)
+            }
+            back += 1
+        }
+        if tasks.spin(at + 1, 200 * (at % 5)) == 0 { note(5) }
+        if step + 1 == STEPS { own.*.sums[at] = if at == 0 { 1 } else { own.*.sums[at - 1] + at } }
+        @atomicStore(u32, &own.*.steps[at], step + 1, release)
+        waits.wake(&own.*.steps[at], waits.ALL)
+        step += 1
+    }
+    _ = @atomicRmw(u32, &own.*.running, sub, 1, acq_rel)
+    @atomicStore(u32, &own.*.seats[seat], 0, release)
+    @atomicStore(u32, &own.*.busy[at], 0, release)
+    waits.wake(&own.*.busy[at], waits.ALL)
+}
+
+// All pieces on a crew of `seats`, `ahead` of them handed out before the
+// first of these is waited for. 0, or what went wrong.
+fn show(seats: usize, ahead: u32) -> u32 {
+    film.began = 0
+    film.running = 0
+    film.most = 0
+    film.wrong = 0
+    var at: usize = 0
+    while at < 17 {
+        film.seats[at] = 0
+        at += 1
+    }
+    at = 0
+    while at < 400 {
+        film.steps[at] = 0
+        film.busy[at] = 0
+        film.sums[at] = 0
+        at += 1
+    }
+    unsafe { crews.open(&film.crew, seats, piece, @intFromPtr(&film)) }
+    var number: u32 = 0
+    while number < PIECES {
+        if number >= ahead { unsafe { crews.until(&film.crew, &film.busy[@intCast(usize, number - ahead)], number - ahead) } }
+        if number >= ahead && film.steps[@intCast(usize, number - ahead)] != STEPS { return 6 }
+        @atomicStore(u32, &film.busy[@intCast(usize, number)], 1, release)
+        unsafe { crews.give(&film.crew) }
+        if seats == 0 && film.busy[@intCast(usize, number)] != 0 { return 7 }
+        number += 1
+    }
+    unsafe { crews.close(&film.crew) }
+    if film.wrong != 0 { return 10 + film.wrong }
+    if film.began != PIECES || film.running != 0 { return 8 }
+    if @intCast(usize, film.most) > seats + 1 { return 9 }
+    if film.sums[399] != 1 + 399 * 400 / 2 { return 10 }
+    return 0
+}
+
+// ---------------------------------------------------- without the owner's help
+
+// True when `word` holds `value` within ten seconds; nothing is helped.
+fn comesTo(word: @shared(*u32), value: u32) -> bool {
+    const until = time.monotonicNanoseconds() + 10000000000
+    while @atomicLoad(u32, word, acquire) != value {
+        if time.monotonicNanoseconds() > until { return false }
+        @pause()
+    }
+    return true
+}
+
+var ended: @shared(u32) = 0
+
+// (The first one keeps the seat until every other's job came, found it
+// taken and ended, where there is a worker to run them: what goes on after
+// it is by what it does at its end alone.)
+fn counts(context: usize, seat: usize, number: u32) -> void {
+    const own = unsafe { @ptrFromInt(*crews.Crew, context) }
+    if number == 0 && raw.workers() > 1 {
+        while @atomicLoad(u32, &own.*.given, acquire) != 50 || @atomicLoad(u32, &own.*.kept.left, acquire) != 1 { @pause() }
+    }
+    _ = tasks.spin(@intCast(usize, number), 20000)
+    _ = @atomicRmw(u32, &ended, add, 1, acq_rel)
+}
+
+// Fifty pieces on one seat, whose owner only looks on.
+fn goesOn() -> bool {
+    @atomicStore(u32, &ended, 0, release)
+    var crew: crews.Crew = undefined
+    unsafe { crews.open(&crew, 1, counts, @intFromPtr(&crew)) }
+    var number: u32 = 0
+    while number < 50 {
+        unsafe { crews.give(&crew) }
+        number += 1
+    }
+    const all = comesTo(&ended, 50)
+    unsafe { crews.close(&crew) }
+    return all
+}
+
+var gate: u32 = 0
+var past: @shared(u32) = 0
+
+fn sleeps(context: usize, result: usize) -> u32 {
+    while @atomicLoad(u32, &gate, acquire) == 0 { crews.sleepOn(&gate, 0) }
+    @atomicStore(u32, &past, 1, release)
+    return 0
+}
+
+fn opens(context: usize, result: usize) -> u32 {
+    @atomicStore(u32, &gate, 1, release)
+    waits.wake(&gate, waits.ALL)
+    return 0
+}
+
+// Two kept tasks, the first of which waits for the second.
+fn replaces() -> bool {
+    @atomicStore(u32, &gate, 0, release)
+    @atomicStore(u32, &past, 0, release)
+    var two: raw.Kept = undefined
+    unsafe { raw.openKept(&two) }
+    var work = raw.Work.{ .run = sleeps, .context = 0, .contextSize = 0, .result = 0, .resultSize = 0, .drop = 0, .dropResult = 0, .site = 0, .reads = 0 }
+    unsafe { raw.push(&two, &work) }
+    work.run = opens
+    unsafe { raw.push(&two, &work) }
+    const both = comesTo(&past, 1)
+    if both { unsafe { raw.closeKept(&two) } }
+    return both
+}
+
+fn holds(context: usize, seat: usize, number: u32) -> void {
+    const own = unsafe { @ptrFromInt(*crews.Crew, context) }
+    if number == 0 { while @atomicLoad(u32, &own.*.waiting, acquire) == 0 { @pause() } }
+    if number < 2 { return }
+    _ = opens(0, 0)
+    @atomicStore(u32, &third, 0, release)
+    waits.wake(&third, waits.ALL)
+}
+
+var third: u32 = 0
+
+// One thread, which does piece 0 of three while a task that waits for
+// piece 2 stands before the others in the queue: the owner sleeps, and
+// the thread does the pieces first. (Else the alarm ends the program.)
+fn before() -> void {
+    raw.configure(1, 0)
+    raw.limit(1)
+    @atomicStore(u32, &gate, 0, release)
+    var two: raw.Kept = undefined
+    var crew: crews.Crew = undefined
+    @atomicStore(u32, &third, 1, release)
+    unsafe {
+        crews.open(&crew, 3, holds, @intFromPtr(&crew))
+        crews.give(&crew)
+    }
+    while @atomicLoad(u32, &crew.seated, acquire) == 0 { @pause() }
+    unsafe {
+        raw.openKept(&two)
+        const work = raw.Work.{ .run = sleeps, .context = 0, .contextSize = 0, .result = 0, .resultSize = 0, .drop = 0, .dropResult = 0, .site = 0, .reads = 0 }
+        raw.push(&two, &work)
+        crews.give(&crew)
+        crews.give(&crew)
+        crews.until(&crew, &third, 2)
+        crews.close(&crew)
+        raw.closeKept(&two)
+    }
+}
+
+// --------------------------------------------------------------- kept tasks
+
+var kept: raw.Kept = undefined
+var ran: @shared(usize) = 0
+
+// A task that hands in two more, `context` generations deep.
+fn divides(context: usize, result: usize) -> u32 {
+    var below = tasks.number(context)
+    _ = @atomicRmw(usize, &ran, add, 1, monotonic)
+    if below == 0 { return 0 }
+    below -= 1
+    hand(below)
+    hand(below)
+    return 0
+}
+
+fn hand(generations: usize) -> void {
+    var context = generations
+    const work = raw.Work.{ .run = divides, .context = @intFromPtr(&context), .contextSize = 8, .result = 0, .resultSize = 0, .drop = 0, .dropResult = 0, .site = 0, .reads = 0 }
+    unsafe { raw.push(&kept, &work) }
+}
+
+fn hands(argument: usize) -> void {
+    var one: usize = 0
+    while one < argument {
+        hand(3)
+        one += 1
+    }
+}
+
+fn storm() -> bool {
+    @atomicStore(usize, &ran, 0, release)
+    unsafe { raw.openKept(&kept) }
+    var threads: [6]thread.RawThread = undefined
+    var one: usize = 0
+    while one < 6 {
+        if unsafe { thread.spawnRawInto(thread.Start.default(hands, 300), &threads[one]) } != thread.Spawned.started { return false }
+        one += 1
+    }
+    hands(300)
+    one = 0
+    while one < 6 {
+        threads[one].join()
+        one += 1
+    }
+    unsafe { raw.closeKept(&kept) }
+    return @atomicLoad(usize, &ran, acquire) == 7 * 300 * 15
+}
+
+// ------------------------------------------------------------- a join's help
+
+var stage: @shared(u32) = 0
+var joining: @shared(usize) = 0         // the worker that joins, and 1
+var under_: @shared(u32) = 0            // pieces that ran on it meanwhile
+var pieces: @shared(u32) = 0
+
+fn lasts(context: usize, result: usize) -> u32 {
+    while @atomicLoad(u32, &stage, acquire) == 0 { @pause() }
+    return 0
+}
+
+fn joins(context: usize, result: usize) -> u32 {
+    var scope: raw.Scope = undefined
+    unsafe { raw.open(&scope, true, 0) }
+    const task = tasks.spawn(&scope, lasts, 0, 0, 0)
+    // (Until another thread has it, so that the join can only help.)
+    while raw.state(task) == raw.QUEUED { @pause() }
+    @atomicStore(usize, &joining, raw.index() + 1, seq_cst)
+    unsafe { _ = raw.join(&scope, task) }
+    @atomicStore(usize, &joining, 0, seq_cst)
+    unsafe {
+        raw.release(&scope, task)
+        _ = raw.close(&scope)
+    }
+    return 0
+}
+
+fn aside(context: usize, seat: usize, number: u32) -> void {
+    if raw.index() + 1 == @atomicLoad(usize, &joining, seq_cst) { _ = @atomicRmw(u32, &under_, add, 1, monotonic) }
+    _ = tasks.spin(@intCast(usize, number), 3000)
+    if @atomicRmw(u32, &pieces, add, 1, acq_rel) + 1 == 200 { @atomicStore(u32, &stage, 1, release) }
+}
+
+fn helps() -> bool {
+    @atomicStore(u32, &stage, 0, release)
+    @atomicStore(u32, &pieces, 0, release)
+    @atomicStore(u32, &under_, 0, release)
+    @atomicStore(usize, &joining, 0, release)
+    var crew: crews.Crew = undefined
+    unsafe { crews.open(&crew, 3, aside, 0) }
+    var scope: raw.Scope = undefined
+    unsafe { raw.open(&scope, true, 0) }
+    const task = tasks.spawn(&scope, joins, 0, 0, 0)
+    while @atomicLoad(usize, &joining, seq_cst) == 0 && raw.state(task) != raw.DONE { @pause() }
+    var number: u32 = 0
+    while number < 200 {
+        unsafe { crews.give(&crew) }
+        number += 1
+    }
+    unsafe {
+        crews.close(&crew)
+        _ = raw.close(&scope)
+    }
+    return @atomicLoad(u32, &pieces, acquire) == 200 && @atomicLoad(u32, &under_, acquire) == 0
+}
+
+// ------------------------------------------------------------ another arena
+
+fn triple(context: usize, result: usize) -> u32 {
+    tasks.put(result, tasks.number(context) * 3)
+    return 0
+}
+
+const ARENA: usize = 1048576
+
+noinline fn elsewhere() -> u32 {
+    if raw.mark() != 0 { return 1 }
+    var scope: raw.Scope = undefined
+    unsafe { raw.open(&scope, true, 0) }
+    var seven: usize = 7
+    const task = tasks.spawn(&scope, triple, @intFromPtr(&seven), 8, 8)
+    if raw.state(task) != raw.DONE { return 2 }
+    if tasks.take(&scope, task, 0) != 21 { return 3 }
+    unsafe { _ = raw.close(&scope) }
+    return show(3, 8)
+}
+
+fn exported() -> u32 {
+    if raw.mark() == 0 { return 101 }
+    const memory = pages.map(ARENA, false)
+    if memory == 0 { return 102 }
+    unsafe { @ptrFromInt(*usize, memory).* = memory + 64 }
+    const before = @arena()
+    unsafe { @arenaSwitch(memory, memory + ARENA) }
+    const failed = elsewhere()
+    unsafe { @arenaSwitch(before.0, before.1) }
+    unsafe { pages.unmap(memory, ARENA) }
+    if failed != 0 { return failed }
+    return if raw.mark() == 0 { 103 } else { 0 }
+}
+
+// --------------------------------------------------------------------------
+
+pub fn main() -> u8 {
+    _ = crash.install()
+    leaks.mark()
+    _ = unsafe { linux.syscall1(SYS_alarm, 120) }
+    const sizes = [3]usize{ 1, 2, 7 }
+    var size: usize = 0
+    while size < 3 {
+        raw.configure(sizes[size], 0)
+        var failed = show(3, 8)
+        if failed != 0 { return @intCast(u8, 20 + failed) }
+        failed = show(16, 18)
+        if failed != 0 { return @intCast(u8, 40 + failed) }
+        failed = show(1, 1)
+        if failed != 0 { return @intCast(u8, 60 + failed) }
+        failed = show(0, 1)
+        if failed != 0 { return @intCast(u8, 80 + failed) }
+        if !storm() { return 2 }
+        if !goesOn() { return 6 }
+        if !replaces() { return 7 }
+        // (A task that waits for its own on another thread: two workers.)
+        var round: usize = 0
+        while sizes[size] > 1 && round < 12 {
+            if !helps() { return 3 }
+            round += 1
+        }
+        size += 1
+    }
+    before()
+    raw.configure(3, 0)
+    const failed = exported()
+    if failed != 0 { return @intCast(u8, 100 + failed) }
+    // No thread to be had: every piece is done when it is given.
+    raw.configure(3, 1000000)
+    raw.limit(0)
+    const crewless = show(3, 1)
+    if crewless != 0 { return @intCast(u8, 120 + crewless) }
+    if !storm() { return 4 }
+    if leaks.report() != 0 || leaks.problemCount() != 0 { return 5 }
+    return 13
+}

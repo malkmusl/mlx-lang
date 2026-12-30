@@ -1,0 +1,180 @@
+// A crew: numbered pieces of work that one thread hands out (its owner,
+// as a video decoder's caller does with the pictures) and that go on
+// after the call that did so returned, several at once, on the threads of
+// the task pool. They begin in the order of their numbers, at most
+// `seats` of them at a time beside the one the owner itself does while it
+// waits (help).
+//
+//     crew.open(&own, seats, piece, context)
+//     ... what piece number own.given needs, written ...
+//     crew.give(&own)                        // piece(context, seat, number) runs somewhere
+//     crew.until(&own, &word, number)        // until that piece, or one before it, has set `word` to 0
+//     crew.close(&own)                       // every piece has ended
+//
+// A piece may wait for one with a smaller number (std.h264's motion
+// compensation reads rows of a picture that another decodes), by sleepOn.
+// A task may not wait for another in general: the other may have no
+// thread, or lie under this one on its stack. Here neither can be:
+//   - the numbers are taken in their order, by a thread that then runs the
+//     piece at once. So all smaller ones have run or run, the smallest of
+//     those that run waits for none, and it goes on whatever the pool has
+//     of threads;
+//   - a piece joins nothing and spawns nothing, so no other lies on its
+//     stack, and a join that helps takes none of these jobs (pool.mlx's
+//     help).
+//
+// Where std has no pool (aarch64), and with one of no threads, there are no
+// seats: the owner does every piece itself, give returns when it is done.
+//
+// Every address is the caller's to answer for, and that a crew stays where
+// it is until close returns.
+const builtin = @import("builtin")
+const crash = @import("../crash.mlx")
+const work_ = @import("./work.mlx")
+const pooled = @import("./raw.mlx")
+const serial = @import("./run.mlx")
+const run = if comptime builtin.arch == builtin.Arch.x86_64 { pooled } else { serial }
+
+// The most seats a crew has.
+pub const MOST: usize = 16
+// Numbers wrap: one is before another when it is less than this behind.
+const HALF: u32 = 0x80000000
+
+// Piece `number`, on `seat`: 0 to seats - 1, and `seats` for the owner's
+// own. No two pieces are on one seat at once, so what a piece works with
+// is kept by its seat.
+pub const Piece = fn(context: usize, seat: usize, number: u32) -> void
+
+pub const Crew = struct {
+    kept: run.Kept
+    piece: Piece
+    context: usize
+    seats: usize
+    given: u32                  // pieces handed out, and taken (both wrap)
+    taken: u32
+    seated: u32                 // the seats in use, a bit each
+    waiting: u32                // 1: the owner sleeps until a piece is done that has not begun
+}
+
+// A crew at a place that stays until close returns.
+pub unsafe fn open(crew: *Crew, seats: usize, piece: Piece, context: usize) -> void {
+    crew.*.piece = piece
+    crew.*.context = context
+    crew.*.seats = if seats == 0 || run.workers() == 0 { 0 } else if seats > MOST { MOST } else { seats }
+    crew.*.given = 0
+    crew.*.taken = 0
+    crew.*.seated = 0
+    crew.*.waiting = 0
+    unsafe { run.openKept(&crew.*.kept) }
+}
+
+// Piece number `given` may begin.
+pub unsafe fn give(crew: *Crew) -> void {
+    _ = @atomicRmw(u32, &crew.*.given, add, 1, seq_cst)
+    if crew.*.seats == 0 {
+        _ = unsafe { help(crew) }
+        return
+    }
+    offer(crew)
+}
+
+// Whether a piece nobody has begun is left.
+fn waits(crew: *Crew) -> bool { return @atomicLoad(u32, &crew.*.taken, seq_cst) != @atomicLoad(u32, &crew.*.given, seq_cst) }
+
+// The next piece is the caller's: false when none is left.
+fn take(crew: *Crew, number: *u32) -> bool {
+    while true {
+        const taken = @atomicLoad(u32, &crew.*.taken, acquire)
+        if taken == @atomicLoad(u32, &crew.*.given, acquire) { return false }
+        if @cmpxchgWeak(u32, &crew.*.taken, taken, taken +% 1, acq_rel, monotonic).0 {
+            number.* = taken
+            return true
+        }
+    }
+    return false
+}
+
+// The owner does a piece nobody has begun, on its own seat: false when
+// none is left.
+pub unsafe fn help(crew: *Crew) -> bool {
+    var number: u32 = 0
+    if !take(crew, &number) { return false }
+    crew.*.piece(crew.*.context, crew.*.seats, number)
+    return true
+}
+
+// The owner's wait until `word` is 0, which piece `last` or one before it
+// sets and wakes. It does pieces meanwhile, but only while each seat has
+// another one to go on with: the owner is the one that gives new ones,
+// and threads that run out of them while it is at one of its own lose
+// more than it wins.
+//
+// So `last` may not have begun when the owner goes to sleep. Then a seat
+// is in use, and the thread on it goes on with the crew's pieces, past
+// whatever else the pool has to do, as long as the owner is `waiting`:
+// either the owner sees no seat in use after it said so, and does a piece
+// itself, or that thread sees the word after it left its seat.
+pub unsafe blocking(join) fn until(crew: *Crew, word: *u32, last: u32) -> void {
+    while true {
+        const value = @atomicLoad(u32, word, acquire)
+        if value == 0 { return }
+        const taken = @atomicLoad(u32, &crew.*.taken, acquire)
+        if @intCast(usize, crew.*.given -% taken) >= crew.*.seats && unsafe { help(crew) } { continue }
+        const begun = last -% taken >= HALF
+        if !run.isHere(&crew.*.kept) { crash.fail("std.task: a forked child waits for work of its parent's threads (task/crew.mlx): it has no such thread") }
+        if begun {
+            run.sleepOn(word, value)
+            continue
+        }
+        @atomicStore(u32, &crew.*.waiting, 1, seq_cst)
+        if @atomicLoad(u32, &crew.*.seated, seq_cst) != 0 || !unsafe { help(crew) } { run.sleepOn(word, value) }
+        @atomicStore(u32, &crew.*.waiting, 0, monotonic)
+    }
+}
+
+// A piece's wait while `word` holds `expected`; it looks again after.
+pub blocking(join) fn sleepOn(word: *u32, expected: u32) -> void { run.sleepOn(word, expected) }
+
+// Every piece that was given is done, and no job of the crew is left.
+pub unsafe blocking(join) fn close(crew: *Crew) -> void {
+    while unsafe { help(crew) } {}
+    unsafe { run.closeKept(&crew.*.kept) }
+}
+
+fn offer(crew: *Crew) -> void {
+    const what = work_.Work.{ .run = turn, .context = @intFromPtr(crew), .contextSize = 0, .result = 0, .resultSize = 0, .drop = 0, .dropResult = 0, .site = @intFromPtr(crew.*.piece), .reads = 0 }
+    unsafe { run.push(&crew.*.kept, &what) }
+}
+
+// One of the pool's jobs: one piece, not all there are, so that other
+// tasks get their turn of the thread (unless the owner waits: until). A
+// job that finds every seat taken leaves its piece to them: whoever rises
+// looks for one after it, and a job that looked at the seats before that
+// was pushed after its piece was given.
+fn turn(context: usize, result: usize) -> u32 {
+    _ = result
+    const crew = unsafe { @ptrFromInt(*Crew, context) }
+    while true {
+        const seat = sit(crew)
+        if seat == crew.*.seats { return 0 }
+        var number: u32 = 0
+        if take(crew, &number) { crew.*.piece(crew.*.context, seat, number) }
+        _ = @atomicRmw(u32, &crew.*.seated, and, ~(@intCast(u32, 1) << @intCast(u5, seat)), seq_cst)
+        if !waits(crew) { return 0 }
+        if @atomicLoad(u32, &crew.*.waiting, seq_cst) == 0 { break }
+    }
+    offer(crew)
+    return 0
+}
+
+// A free seat, now this thread's: `seats` when there is none.
+fn sit(crew: *Crew) -> usize {
+    while true {
+        const seated = @atomicLoad(u32, &crew.*.seated, seq_cst)
+        var seat: usize = 0
+        while seat < crew.*.seats && seated >> @intCast(u5, seat) & 1 != 0 { seat += 1 }
+        if seat == crew.*.seats { return seat }
+        if @cmpxchgWeak(u32, &crew.*.seated, seated, seated | @intCast(u32, 1) << @intCast(u5, seat), seq_cst, monotonic).0 { return seat }
+    }
+    return 0
+}

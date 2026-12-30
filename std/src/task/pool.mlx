@@ -44,7 +44,8 @@ const Scope = tree.Scope
 pub const MOST_WORKERS: usize = 512
 pub const SLOTS: usize = 16
 const OWNERS: usize = 528
-// The slab of the threads that have no deque, under `common`'s word.
+// The slab of the threads that have no deque and of the kept scopes, and
+// these scopes' deque: both under `common`'s word, but for the thieves.
 const COMMON: usize = 528
 
 // The owner of a deque: a worker's place, or an outside slot. The table is
@@ -224,6 +225,9 @@ pub fn workerTarget() -> usize {
 
 // 1: a forked child whose records noteStrays has not seen.
 var strays: @shared(u32) = 0
+// How many forks lie between this process and the one the program began in.
+var forks: @shared(u32) = 0
+pub const ELSEWHERE: []const u8 = "std.task: a forked child waits for a task that ran on another thread of its parent: it has no such thread (a child ends, or runs a program, before it joins its parent's tasks)"
 
 // The pool in a process that forks (std.thread's aroundFork). Its words
 // are held over the fork; the child has one thread, and a pool without
@@ -272,6 +276,7 @@ fn alone(address: usize, worker: bool) -> void {
         owner.*.live = 0
         owner.*.stacked = 0
     }
+    deques.forget(&ownerAt(COMMON).*.deque)
     const count: u32 = if worker { 1 } else { 0 }
     unsafe {
         parkedCount = 0
@@ -283,6 +288,7 @@ fn alone(address: usize, worker: bool) -> void {
     @atomicStore(u32, &searching, 0, monotonic)
     @atomicStore(u64, &state, @atomicLoad(u64, &state, monotonic) & TARGET * 0xFFFF | @intCast(u64, count) * ACTIVE, seq_cst)
     @atomicStore(u32, &strays, 1, monotonic)
+    _ = @atomicRmw(u32, &forks, add, 1, monotonic)
     if address == 0 { return }
     locals.at(address).*.id = threads.id()
     tree.alone(locals.at(address))
@@ -346,21 +352,26 @@ fn offer(local: *Local, owner: *Owner, job: *Job) -> void {
         if jobs.claim(job, entry) { execute(local, job, jobs.INLINE) }
         return
     }
-    // (The push ended with a full barrier. A set flag that is read here
-    // is either still set, or cleared by a worker whose second look is
-    // yet to come.)
-    if @atomicLoad(u64, &state, seq_cst) & WORK == 0 { _ = @atomicRmw(u64, &state, or, WORK, seq_cst) }
-    if @atomicLoad(u32, &searching, seq_cst) != 0 { return }
-    // (ENOUGH is no reason to run it here, even when the ones that ran
-    // have blocked since: each of them brought another as it did.)
-    if bring() != NOBODY { return }
-    if runnable(@atomicLoad(u64, &state, seq_cst)) != 0 { return }
+    if noticed() { return }
     const own = deques.pop(&owner.*.deque)
     if own == deques.NONE { return }
     const mine = jobs.named(own)
     if !jobs.claim(mine, own) { return }
     _ = @atomicRmw(u32, &inlined, add, 1, monotonic)
     execute(local, mine, jobs.INLINE)
+}
+
+// After a push: whether somebody looks for work, or will.
+fn noticed() -> bool {
+    // (The push ended with a full barrier. A set flag that is read here
+    // is either still set, or cleared by a worker whose second look is
+    // yet to come.)
+    if @atomicLoad(u64, &state, seq_cst) & WORK == 0 { _ = @atomicRmw(u64, &state, or, WORK, seq_cst) }
+    if @atomicLoad(u32, &searching, seq_cst) != 0 { return true }
+    // (ENOUGH is no reason to run it here, even when the ones that ran
+    // have blocked since: each of them brought another as it did.)
+    if bring() != NOBODY { return true }
+    return runnable(@atomicLoad(u64, &state, seq_cst)) != 0
 }
 
 // What bring() came to.
@@ -485,7 +496,7 @@ fn anyQueued() -> bool {
         if deques.holds(&ownerAt(MOST_WORKERS + index).*.deque) { return true }
         index += 1
     }
-    return false
+    return deques.holds(&ownerAt(COMMON).*.deque)
 }
 
 // A test's: called by a thief that has an entry off another's deque and
@@ -494,10 +505,11 @@ fn anyQueued() -> bool {
 pub var thiefHolds: @shared(usize) = 0
 
 // The oldest entry of another's deque, each looked at once from a random
-// one on.
-fn stealAny(owner: *Owner) -> u64 {
+// one on; the kept scopes' among them for `whole`.
+fn stealAny(owner: *Owner, whole: bool) -> u64 {
     const workers = @intCast(usize, @atomicLoad(u32, &places, acquire))
-    const count = workers + @intCast(usize, @atomicLoad(u32, &slotsUsed, acquire))
+    const several = workers + @intCast(usize, @atomicLoad(u32, &slotsUsed, acquire))
+    const count = if whole { several + 1 } else { several }
     if count == 0 { return deques.NONE }
     var seed = owner.*.seed
     if seed == 0 { seed = owner.*.number *% 2654435761 | 1 }
@@ -508,7 +520,7 @@ fn stealAny(owner: *Owner) -> u64 {
     var at = @intCast(usize, seed) % count
     var looked: usize = 0
     while looked < count {
-        const other = ownerAt(if at < workers { at } else { MOST_WORKERS + at - workers })
+        const other = ownerAt(if at < workers { at } else if at < several { MOST_WORKERS + at - workers } else { COMMON })
         if other != owner {
             while true {
                 const entry = deques.steal(&other.*.deque)
@@ -543,7 +555,7 @@ fn work(index: usize) -> void {
     const base = locals.mark(local)
     // (Counted among the searchers here, and at each turn's start.)
     while true {
-        var entry = stealAny(owner)
+        var entry = stealAny(owner, true)
         if entry == deques.NONE { entry = spin(owner) }
         if entry == deques.NONE {
             if rest(local, owner, base) { continue }
@@ -575,7 +587,7 @@ fn spin(owner: *Owner) -> u64 {
             @pause()
             pause += 1
         }
-        const entry = stealAny(owner)
+        const entry = stealAny(owner, true)
         if entry != deques.NONE { return entry }
         turns -= LOOK_EVERY
     }
@@ -685,7 +697,7 @@ fn atWorkersEnd(local: *Local, base: usize) -> void {
     unsafe { running -= 1 }
     if unsafe { running == 0 } {
         var index: usize = 0
-        while index < OWNERS {
+        while index <= COMMON {
             deques.dropKept(&ownerAt(index).*.deque)
             index += 1
         }
@@ -784,9 +796,14 @@ fn discard(job: *Job) -> void {
 
 // The job's end: its state stored with one exchange, the last thing done
 // with the record (G3.6) but the wake on its word's address, when the
-// state before had a joiner's bit.
+// state before had a joiner's bit. (A kept scope's job has no joiner: its
+// record is still this thread's then.)
 fn finish(job: *Job, end: u32) -> void {
     const word = &job.*.state
+    if job.*.kept != 0 {
+        endKept(job)
+        return
+    }
     if @atomicRmw(u32, word, xchg, end, acq_rel) & jobs.PARKED != 0 { system.wake(word, system.ALL) }
 }
 
@@ -822,7 +839,8 @@ fn trim(owner: *Owner, entry: u64) -> void {
 
 // Other jobs, while `job` runs elsewhere: true when it has ended. A
 // thread that is no worker takes only from its own deque, so that one
-// long job of another's cannot hold it.
+// long job of another's cannot hold it; and a worker takes none of a kept
+// scope's, which may be long and wait for one another.
 fn help(local: *Local, job: *Job) -> bool {
     var turns = @atomicLoad(u32, &spins, monotonic)
     while true {
@@ -831,7 +849,7 @@ fn help(local: *Local, job: *Job) -> bool {
         if local.*.owner != 0 && local.*.helping < MOST_HELP && @frameAddress() > local.*.least {
             const owner = ownerOf(local.*.owner)
             entry = deques.pop(&owner.*.deque)
-            if entry == deques.NONE && local.*.worker != 0 { entry = stealAny(owner) }
+            if entry == deques.NONE && local.*.worker != 0 { entry = stealAny(owner, false) }
         }
         if entry != deques.NONE {
             const other = jobs.named(entry)
@@ -864,7 +882,7 @@ fn parkOn(local: *Local, job: *Job) -> void {
     const scope = tree.at(job.*.scope)
     var deadline = scope.*.deadline
     lookForStrays()
-    if @atomicLoad(u16, &job.*.ranOn, monotonic) == jobs.ELSEWHERE && !jobs.ended(@atomicLoad(u32, &job.*.state, acquire)) { mistaken("std.task: a forked child waits for a task that ran on another thread of its parent: it has no such thread (a child ends, or runs a program, before it joins its parent's tasks)") }
+    if @atomicLoad(u16, &job.*.ranOn, monotonic) == jobs.ELSEWHERE && !jobs.ended(@atomicLoad(u32, &job.*.state, acquire)) { mistaken(ELSEWHERE) }
     beginBlock(local)
     while true {
         const seen = @atomicLoad(u32, &job.*.state, acquire)
@@ -1037,6 +1055,93 @@ pub blocking(join) fn close(scope: *Scope, answers: bool) -> u32 {
     if scope.*.slot != 0 { giveSlotBack(locals.at(scope.*.local), scope) }
     tree.close(scope, answers)
     return mistake
+}
+
+// ------------------------------------------------- jobs of a kept scope
+
+// A scope for work that goes on after the call that began it returned (a
+// decoder's pictures): it lies where its owner keeps it, not in a frame,
+// is no thread's scope and nobody's child, and its jobs come from any
+// thread, one of its own jobs too. Nobody joins them: each gives its
+// record back, and the owner waits until none is left.
+pub const Kept = struct {
+    scope: Scope                // (first: a job's scope is the address of both)
+    left: u32                   // jobs that have not ended
+    process: u32                // `forks` when it was opened
+}
+
+pub fn openKept(kept: *Kept) -> void {
+    prepared()
+    tree.open(&kept.*.scope, 0, false, 0)
+    kept.*.left = 0
+    kept.*.process = @atomicLoad(u32, &forks, monotonic)
+}
+
+pub fn isHere(kept: *const Kept) -> bool { return kept.*.process == @atomicLoad(u32, &forks, monotonic) }
+
+// A job, oldest first among those of every kept scope: queued, or run
+// before this returns where no worker is there nor to be had.
+pub fn push(kept: *Kept, what: *const jobs.Work, site: usize) -> void {
+    _ = @atomicRmw(u32, &kept.*.left, add, 1, monotonic)
+    const owner = ownerAt(COMMON)
+    var queued = false
+    words.lockWord(&common)
+    const address = jobs.make(&owner.*.slab, what, @intFromPtr(kept), 0)
+    if address != 0 {
+        const job = jobs.at(address)
+        job.*.slab = @intCast(u16, COMMON)
+        job.*.site = site
+        job.*.kept = 1
+        jobs.publish(job, jobs.QUEUED)
+        queued = deques.push(&owner.*.deque, jobs.entryOf(job))
+    }
+    words.unlockWord(&common)
+    if address == 0 { mistaken("std.task: no memory for a task") }
+    var entry = jobs.entryOf(jobs.at(address))
+    if queued {
+        if noticed() { return }
+        // (The newest, this one or one another thread pushed meanwhile,
+        // which then finds this one.)
+        words.lockWord(&common)
+        entry = deques.pop(&owner.*.deque)
+        words.unlockWord(&common)
+        if entry == deques.NONE { return }
+    }
+    const job = jobs.named(entry)
+    if !jobs.claim(job, entry) { return }
+    _ = @atomicRmw(u32, &inlined, add, 1, monotonic)
+    const local = locals.mine()
+    if local == 0 { executeForeign(job) } else { execute(locals.at(local), job, jobs.INLINE) }
+}
+
+// (The count is the last of the scope that is touched, but for a wake on
+// its address: the owner may take the memory back then.)
+fn endKept(job: *Job) -> void {
+    const left = unsafe { &@ptrFromInt(*Kept, job.*.scope).*.left }
+    giveRecord(job)
+    if @atomicRmw(u32, left, sub, 1, acq_rel) == 1 { system.wake(left, system.ALL) }
+}
+
+// Until every job of it has ended. (In a forked child those of the parent
+// never do.)
+pub blocking(join) fn closeKept(kept: *Kept) -> void {
+    while true {
+        const left = @atomicLoad(u32, &kept.*.left, acquire)
+        if left == 0 { return }
+        if !isHere(kept) { mistaken(ELSEWHERE) }
+        sleepOn(&kept.*.left, left)
+    }
+}
+
+// Asleep while `word` holds `expected`, for work that waits for another
+// job's: a wait that no cancel ends, a worker counted as blocked for its
+// time. (Whoever calls it knows that what it waits for is running, on
+// another thread's stack, and waits for nothing that this one holds.)
+pub blocking(join) fn sleepOn(word: *u32, expected: u32) -> void {
+    const address = locals.mine()
+    if address != 0 { beginBlock(locals.at(address)) }
+    unsafe { system.wait(word, expected, system.NEVER) }
+    if address != 0 { endBlock(locals.at(address)) }
 }
 
 // ------------------------------------------------------- jobs of a range

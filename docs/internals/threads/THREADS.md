@@ -214,6 +214,9 @@ followed by ENOSYS (`:386-389`).
 
 ### 1.4 What already runs threads (all on Linux, all sharing the main arena)
 
+(The decoders and the splash are on std.task's pool since step 26 of
+SMART-THREADS.md; what follows is how they were.)
+
 - `std/src/h264/decode.mlx:5065-5112` and `std/src/h265/decode.mlx:4241`:
   workers started with `@spawnThread`, Linux futexes, and
   rt_sigprocmask in the worker. The worker is an `export fn`, so in a
@@ -257,9 +260,10 @@ for C threads that call exports. What breaks is everything around it:
 2. **std.turns frees other threads' live values.** `turns.turn()` stores
    the loop's mark back into the shared fill (`std/src/turns.mlx:206-225`).
    Everything another thread allocated since then is handed out again, and
-   with `MLX_ARENA_POISON=1` it is overwritten. This is already a latent
-   bug: the splash crew and the decoder workers share the arena of a main
-   thread that may run a turns loop.
+   with `MLX_ARENA_POISON=1` it is overwritten. This was already a latent
+   bug: the splash crew and the decoder workers shared the arena of a main
+   thread that may run a turns loop. (Both are the task pool's now, whose
+   workers have arenas of their own.)
 3. **Capacity and blame.** The 1 GiB is shared. A worker that never
    releases fills it for everyone, and the `ud2` happens in whichever
    thread comes next. std.crash's "arena full" path (`std/src/crash.mlx:304-311`)
