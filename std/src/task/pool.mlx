@@ -510,6 +510,20 @@ fn anyQueued() -> bool {
 // (Its address, 0 for none.)
 pub var thiefHolds: @shared(usize) = 0
 
+fn stealFrom(other: *Owner) -> u64 {
+    while true {
+        const entry = deques.steal(&other.*.deque)
+        if entry == deques.NONE { return entry }
+        if entry != deques.LOST {
+            const holds = @atomicLoad(usize, &thiefHolds, monotonic)
+            if holds != 0 { unsafe { @ptrFromInt(fn(entry: u64) -> void, holds)(entry) } }
+            return entry
+        }
+        @pause()
+    }
+    return deques.NONE
+}
+
 // The oldest entry of another's deque, each looked at once from a random
 // one on; the kept scopes' among them for `whole`.
 fn stealAny(owner: *Owner, whole: bool) -> u64 {
@@ -528,16 +542,8 @@ fn stealAny(owner: *Owner, whole: bool) -> u64 {
     while looked < count {
         const other = ownerAt(if at < workers { at } else if at < several { MOST_WORKERS + at - workers } else { COMMON })
         if other != owner {
-            while true {
-                const entry = deques.steal(&other.*.deque)
-                if entry == deques.NONE { break }
-                if entry != deques.LOST {
-                    const holds = @atomicLoad(usize, &thiefHolds, monotonic)
-                    if holds != 0 { unsafe { @ptrFromInt(fn(entry: u64) -> void, holds)(entry) } }
-                    return entry
-                }
-                @pause()
-            }
+            const entry = stealFrom(other)
+            if entry != deques.NONE { return entry }
         }
         at += 1
         if at == count { at = 0 }
@@ -1098,9 +1104,13 @@ pub blocking(join) fn close(scope: *Scope, answers: bool) -> u32 {
 // record back, and the owner waits until none is left.
 pub const Kept = struct {
     scope: Scope                // (first: a job's scope is the address of both)
-    left: u32                   // jobs that have not ended
+    left: u32                   // jobs that have not ended, and CLOSING
     process: u32                // `forks` when it was opened
 }
+
+// In `left` once its owner waits for the last: the end of each job wakes
+// the owner then, not only the last one's.
+const CLOSING: u32 = 0x80000000
 
 pub fn openKept(kept: *Kept) -> void {
     prepared()
@@ -1152,22 +1162,46 @@ pub fn push(kept: *Kept, what: *const jobs.Work, site: usize) -> void {
 fn endKept(job: *Job) -> void {
     const left = unsafe { &@ptrFromInt(*Kept, job.*.scope).*.left }
     giveRecord(job)
-    if @atomicRmw(u32, left, sub, 1, acq_rel) == 1 { system.wake(left, system.ALL) }
+    if @atomicRmw(u32, left, sub, 1, acq_rel) & CLOSING != 0 { system.wake(left, system.ALL) }
 }
 
 // Until every job of it has ended. (In a forked child those of the parent
 // never do.)
+//
+// On a worker the owner is one of the threads that run them, and there may
+// be no other: every worker the pool may have can stand here, or wait for
+// a task that does. So it runs what kept jobs are queued, whosever they
+// are (one of its own may be behind them), and sleeps only while its own
+// run elsewhere. One of those may queue another as it ends, on a thread
+// that goes on with something else: its end wakes the owner, who looks
+// again. What a job run here waits for (sleepOn) is not under it on this
+// stack: an owner that is itself in a kept job runs none.
 pub blocking(join) fn closeKept(kept: *Kept) -> void {
+    _ = @atomicRmw(u32, &kept.*.left, or, CLOSING, acq_rel)
     while true {
         const left = @atomicLoad(u32, &kept.*.left, acquire)
-        if left == 0 {
+        if left == CLOSING {
             // (No thread's scope, so none is back in another one.)
             if kept.*.scope.shown != 0 { watch.closed(@intCast(u32, kept.*.scope.shown), 0, 0) }
             return
         }
         if !isHere(kept) { mistaken(ELSEWHERE) }
-        sleepOn(&kept.*.left, left)
+        if !runsKept() { sleepOn(&kept.*.left, left) }
     }
+}
+
+// The oldest job of the kept scopes run by the calling worker: false on
+// another thread, in a kept job, or when none is queued.
+fn runsKept() -> bool {
+    const address = locals.mine()
+    if address == 0 || locals.at(address).*.worker == 0 { return false }
+    const local = locals.at(address)
+    if local.*.job != 0 && jobs.at(local.*.job).*.taken == jobs.KEPT { return false }
+    const entry = stealFrom(ownerAt(COMMON))
+    if entry == deques.NONE { return false }
+    const job = jobs.named(entry)
+    if jobs.claim(job, entry) { execute(local, job, jobs.HELPED) }
+    return true
 }
 
 // Asleep while `word` holds `expected`, for work that waits for another
