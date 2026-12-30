@@ -348,6 +348,7 @@ refused e7006_capture_given_view
 refused e7006_result_local
 refused e7006_map_nonplain
 refused e7006_borrow_inside_extent
+refused e7006_work_beside_captures
 refused e7006_view_with_scope
 refused e6008_view_with_scope
 # (A program's own module at a path that ends as std.task's does, with a
@@ -413,6 +414,7 @@ in_std() {
 }
 
 refused e7008_task_global
+refused e7008_work_beside_reach
 refused e7008_threadlocal_address
 refused e7008_hook_variable
 refused e7008_reduce_combine

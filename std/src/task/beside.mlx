@@ -1,0 +1,334 @@
+// Work beside a loop: what std.task's Works and Work(T) (std/src/task.mlx)
+// stand on, in addresses and sizes in place of types.
+//
+// A scope ends when its tasks have ended, so a loop that takes events (a
+// window's) can run tasks within one turn and no longer. What takes
+// longer than a turn (a directory read, a picture decoded, a search)
+// goes on beside the loop: each piece of work is a task of the pool
+// under a kept scope of its own (pool.mlx), which lies on the heap for
+// as long as the task may touch it. The task hands what it made back
+// through that record; the loop's thread takes it from there when it
+// next turns, and is woken for it.
+//
+// Who does what:
+//
+//   the loop's thread   opens and closes the engine, begins work, lets it
+//                       go, takes values, and frees every record. Only
+//                       it reads and writes the lists of works.
+//   the work's task     posts values to its own record (under the
+//                       record's word), says how it ended, and raises the
+//                       engine's wake. It touches the record and the
+//                       engine until its job has ended, and not after.
+//
+// So a record is freed when two things are true: no Work names it any
+// more (the loop let it go, or began another in its place), and its job
+// has ended (restsKept). Whichever comes last is seen by the loop's
+// thread: at the next work it begins (reap), or at the engine's close,
+// which cancels every task and waits for each. A record that a Work
+// still names when its engine closes stays, with what was posted to it,
+// until that Work lets go.
+//
+// The wake is one object a loop waits on beside its other descriptors
+// (wake.mlx), made when a loop first asks for it. `posted` keeps a post
+// from costing a system call while the loop has not looked since the
+// last one: a thousand posts before a turn are one wake. A loop that
+// never asks has none, and an engine nothing was begun on is not there
+// at all (std.task's Works holds no address then).
+//
+// Every address is the caller's to answer for: std.task's typed layer is
+// what programs use.
+const builtin = @import("builtin")
+const crash = @import("../crash.mlx")
+const shared = @import("../shared.mlx")
+const words = @import("../sync/word.mlx")
+const wake = @import("./wake.mlx")
+const work_ = @import("./work.mlx")
+const pooled = @import("./raw.mlx")
+const serial = @import("./run.mlx")
+const run = if comptime builtin.arch == builtin.Arch.x86_64 { pooled } else { serial }
+
+// How a work stands.
+pub const RUNNING: u32 = 1
+pub const DONE: u32 = 2
+pub const FAILED: u32 = 3
+
+// `descriptor` while the loop has not asked for a wake.
+const NONE: usize = 0xFFFFFFFFFFFFFFFF
+
+const NO_MEMORY: []const u8 = "std.task: no memory for work beside a loop"
+
+pub const Engine = struct {
+    posted: u32                 // 1: something was posted since the loop last looked
+    reserved: u32
+    descriptor: usize           // the wake the loop waits on (wake.mlx's number; NONE: not asked for)
+    first: usize                // its works, newest first (the loop's thread's)
+}
+
+pub const Begun = struct {
+    kept: run.Kept              // (first) the scope its task runs under
+    engine: usize               // whose it is; 0 once that closed (the loop's thread's)
+    wakes: usize                // the same, for the task: never changed
+    next: usize                 // the engine's list (the loop's thread's)
+    word: u32                   // the lock of `first` and `last`
+    state: u32                  // RUNNING, DONE or FAILED
+    mistake: u32                // FAILED: the error's number
+    stopped: u32                // 1: cancelled, and nothing of it is delivered
+    named: u32                  // 1: a Work names it (the loop's thread's)
+    joined: u32                 // 1: its kept scope is closed (the loop's thread's)
+    first: usize                // values posted and not taken, oldest first
+    last: usize
+    size: usize                 // a value's bytes
+    drop: usize                 // a work_.Drop for a value nobody takes (0: nothing to do)
+}
+
+// A posted value: these words, then its bytes.
+const Node = struct {
+    next: usize
+    reserved: usize
+}
+
+const HEAD: usize = 16
+
+inline fn engineAt(address: usize) -> *Engine { unsafe { return @ptrFromInt(*Engine, address) } }
+inline fn begunAt(address: usize) -> *Begun { unsafe { return @ptrFromInt(*Begun, address) } }
+inline fn nodeAt(address: usize) -> *Node { unsafe { return @ptrFromInt(*Node, address) } }
+inline fn lockOf(begun: *Begun) -> @shared(*u32) { unsafe { return @ptrCast(@shared(*u32), &begun.*.word) } }
+inline fn nodeSize(size: usize) -> usize { return HEAD + ((size + 15) & ~@intCast(usize, 15)) }
+
+fn take(length: usize) -> usize {
+    const memory = shared.heap.alloc(length, 16)
+    if memory == null { crash.fail(NO_MEMORY) }
+    return @intFromPtr(memory.?)
+}
+
+fn give(address: usize, length: usize) -> void { unsafe { shared.heap.free(@ptrFromInt([*]u8, address), length, 16) } }
+
+// ------------------------------------------------------ the loop's thread
+
+// An engine with no work and no wake.
+pub fn open() -> usize {
+    const engine = engineAt(take(@sizeOf(Engine)))
+    engine.*.posted = 0
+    engine.*.reserved = 0
+    engine.*.descriptor = NONE
+    engine.*.first = 0
+    return @intFromPtr(engine)
+}
+
+// A work of `engine` whose values have `size` bytes (and at most 16 of
+// alignment), running from here on as far as the loop can tell: `start`
+// hands its task in.
+pub unsafe fn begin(of: usize, size: usize, drop: usize) -> usize {
+    const engine = engineAt(of)
+    unsafe { reap(engine) }
+    const begun = begunAt(take(@sizeOf(Begun)))
+    unsafe { run.openKept(&begun.*.kept) }
+    begun.*.engine = @intFromPtr(engine)
+    begun.*.wakes = @intFromPtr(engine)
+    begun.*.next = engine.*.first
+    begun.*.word = 0
+    begun.*.state = RUNNING
+    begun.*.mistake = 0
+    begun.*.stopped = 0
+    begun.*.named = 1
+    begun.*.joined = 0
+    begun.*.first = 0
+    begun.*.last = 0
+    begun.*.size = size
+    begun.*.drop = drop
+    engine.*.first = @intFromPtr(begun)
+    return @intFromPtr(begun)
+}
+
+// The task of `begun`: queued for the pool, or run before this returns
+// where no thread is to be had for it (std without threads, a pool that
+// may start none). Its function gets the record's address as the place
+// of its result.
+pub noinline unsafe fn start(begun: usize, work: *const work_.Work) -> void { unsafe { run.push(&begunAt(begun).*.kept, work) } }
+
+// Whether a value posted to the work waits to be taken.
+pub fn waits(of: usize) -> bool {
+    const begun = begunAt(of)
+    words.lockWord(lockOf(begun))
+    const node = begun.*.first
+    words.unlockWord(lockOf(begun))
+    return node != 0
+}
+
+// The oldest value posted to `begun` and not taken: the address of its
+// bytes, 0 when there is none. `taken` gives its memory back once they
+// were moved out.
+pub unsafe fn next(of: usize) -> usize {
+    const begun = begunAt(of)
+    words.lockWord(lockOf(begun))
+    const node = begun.*.first
+    if node != 0 {
+        begun.*.first = nodeAt(node).*.next
+        if begun.*.first == 0 { begun.*.last = 0 }
+    }
+    words.unlockWord(lockOf(begun))
+    return if node == 0 { 0 } else { node + HEAD }
+}
+
+pub unsafe fn taken(begun: usize, place: usize) -> void { give(place - HEAD, nodeSize(begunAt(begun).*.size)) }
+
+// RUNNING until its task said how it ended; every value it posted was
+// posted before.
+pub fn stateOf(begun: usize) -> u32 { return @atomicLoad(u32, &begunAt(begun).*.state, acquire) }
+
+pub fn mistakeOf(begun: usize) -> u32 { return begunAt(begun).*.mistake }
+
+// No Work names `begun` from here on: it is cancelled, nothing of it is
+// delivered, and its record goes when its task has ended. (The loop does
+// not wait for that.)
+pub unsafe fn letGo(of: usize) -> void {
+    const begun = begunAt(of)
+    begun.*.named = 0
+    unsafe { stop(begun) }
+    if begun.*.engine == 0 { unsafe { end(begun) } }
+}
+
+unsafe blocking(kernel) fn stop(begun: *Begun) -> void {
+    if @atomicRmw(u32, &begun.*.stopped, xchg, 1, seq_cst) == 0 { unsafe { run.cancelKept(&begun.*.kept) } }
+}
+
+// The record of a work nobody names goes: its task has ended, or is
+// waited for here.
+unsafe blocking(join) fn end(begun: *Begun) -> void {
+    if begun.*.joined == 0 { unsafe { run.closeKept(&begun.*.kept) } }
+    var node = begun.*.first
+    while node != 0 {
+        const after = nodeAt(node).*.next
+        if begun.*.drop != 0 { unsafe { @ptrFromInt(work_.Drop, begun.*.drop)(work_.placeOf(node + HEAD)) } }
+        give(node, nodeSize(begun.*.size))
+        node = after
+    }
+    give(@intFromPtr(begun), @sizeOf(Begun))
+}
+
+// The works that nobody names and whose tasks have ended go.
+unsafe fn reap(engine: *Engine) -> void {
+    var link: *usize = &engine.*.first
+    while link.* != 0 {
+        const begun = begunAt(link.*)
+        if begun.*.named == 0 && run.restsKept(&begun.*.kept) {
+            link.* = begun.*.next
+            unsafe { end(begun) }
+        } else {
+            link = &begun.*.next
+        }
+    }
+}
+
+// The engine ends: every work of it is cancelled, and each task waited
+// for (one that waits in the kernel through std.task or std.sync was
+// woken by the cancel; one that computes ends at its next check point).
+// What a Work still names stays its own, with the values posted to it.
+pub unsafe blocking(join) fn close(of: usize) -> void {
+    const engine = engineAt(of)
+    var at = engine.*.first
+    while at != 0 {
+        unsafe { stop(begunAt(at)) }
+        at = begunAt(at).*.next
+    }
+    at = engine.*.first
+    while at != 0 {
+        const begun = begunAt(at)
+        at = begun.*.next
+        if begun.*.named == 0 {
+            unsafe { end(begun) }
+        } else {
+            unsafe { run.closeKept(&begun.*.kept) }
+            begun.*.joined = 1
+            begun.*.engine = 0
+            begun.*.next = 0
+        }
+    }
+    const descriptor = engine.*.descriptor
+    if descriptor != NONE { wake.close(@bitCast(isize, descriptor)) }
+    give(@intFromPtr(engine), @sizeOf(Engine))
+}
+
+// What the loop waits on, with its other descriptors, to be readable:
+// made at the first call. Negative when the system gives none (and where
+// std has no threads: nothing is posted while the loop sleeps).
+pub fn handle(of: usize) -> isize {
+    const engine = engineAt(of)
+    var descriptor = @atomicLoad(usize, &engine.*.descriptor, seq_cst)
+    if descriptor == NONE {
+        const made = wake.make()
+        if made < 0 { return -1 }
+        descriptor = @bitCast(usize, made)
+        @atomicStore(usize, &engine.*.descriptor, descriptor, seq_cst)
+        // (What was posted before there was a wake: the store above and
+        // a poster's exchange of `posted` are both sequenced, so one of
+        // the two sees the other.)
+        if @atomicLoad(u32, &engine.*.posted, seq_cst) != 0 { wake.raise(made) }
+    }
+    return wake.waits(@bitCast(isize, descriptor))
+}
+
+// The loop looks: whether something was posted since it last did. From
+// here a post wakes it again, so what it takes after this call misses
+// nothing. (The wake first, then the word: a post between the two finds
+// the word set and raises nothing, and is among what the loop takes.)
+pub fn looked(of: usize) -> bool {
+    const engine = engineAt(of)
+    const descriptor = @atomicLoad(usize, &engine.*.descriptor, seq_cst)
+    if descriptor != NONE { wake.clear(@bitCast(isize, descriptor)) }
+    return @atomicRmw(u32, &engine.*.posted, xchg, 0, seq_cst) != 0
+}
+
+// For a loop of the program's own: until something is posted, or
+// `timeoutMs` passed (negative: no limit); what `looked` says then.
+pub blocking(kernel) fn wait(of: usize, timeoutMs: isize) -> bool {
+    const engine = engineAt(of)
+    if @atomicLoad(u32, &engine.*.posted, seq_cst) == 0 && handle(of) >= 0 {
+        _ = wake.wait(@bitCast(isize, @atomicLoad(usize, &engine.*.descriptor, seq_cst)), timeoutMs)
+    }
+    return looked(of)
+}
+
+// ----------------------------------------------------------- the work's task
+
+// Whether the work at `begun` was cancelled: what it posts would be
+// dropped.
+pub fn isStopped(begun: usize) -> bool { return @atomicLoad(u32, &begunAt(begun).*.stopped, acquire) != 0 }
+
+// Room for a value of the work at `begun`: where its bytes go, 0 when
+// the work was cancelled. `post` hands it to the loop.
+pub unsafe fn room(begun: usize) -> usize {
+    if isStopped(begun) { return 0 }
+    return take(nodeSize(begunAt(begun).*.size)) + HEAD
+}
+
+pub unsafe fn post(begun: usize, place: usize) -> void {
+    const own = begunAt(begun)
+    const node = place - HEAD
+    nodeAt(node).*.next = 0
+    nodeAt(node).*.reserved = 0
+    words.lockWord(lockOf(own))
+    if own.*.last == 0 { own.*.first = node } else { nodeAt(own.*.last).*.next = node }
+    own.*.last = node
+    words.unlockWord(lockOf(own))
+    signal(own)
+}
+
+// The task of the work at `begun` ends, with the error of that number
+// (0: none). The last thing it does with the record but the pool's count.
+pub unsafe fn ended(begun: usize, mistake: u32) -> void {
+    const own = begunAt(begun)
+    own.*.mistake = mistake
+    @atomicStore(u32, &own.*.state, if mistake == 0 { DONE } else { FAILED }, release)
+    signal(own)
+}
+
+// The loop is woken, unless it was and has not looked since, or the work
+// is one it gave up.
+fn signal(begun: *Begun) -> void {
+    if @atomicLoad(u32, &begun.*.stopped, acquire) != 0 { return }
+    const engine = engineAt(begun.*.wakes)
+    if @atomicRmw(u32, &engine.*.posted, xchg, 1, seq_cst) != 0 { return }
+    const descriptor = @atomicLoad(usize, &engine.*.descriptor, seq_cst)
+    if descriptor != NONE { wake.raise(@bitCast(isize, descriptor)) }
+}

@@ -1,0 +1,288 @@
+// Work beside a loop (std.task's Works and Work(T); std/src/task.mlx,
+// std/src/task/beside.mlx): what a loop that takes events starts and goes
+// on, and what it takes of it later.
+//
+//   - a task's result is the one value the loop takes, on the thread that
+//     spawned it, and the loop is woken for it without asking in between;
+//   - what a body posts through its port is taken in the order it was
+//     posted, and the end is seen after the last value;
+//   - a body's error is the work's failure, and nothing is taken of it;
+//   - the newest wins: spawning on a place again cancels what it ran, the
+//     one that waited and the one that was done and not taken yet, and no
+//     value of either is ever taken;
+//   - places of their own run at once and do not replace each other;
+//   - `cancel` ends the work of a view that is gone;
+//   - an owner goes into the task and its result comes back as one: every
+//     value that was made is dropped once, taken or not.
+const std = @import("std")
+const task = @import("std.task")
+const owned = @import("std.owned")
+const shared = @import("std.shared")
+
+const Failure = error { NotThere }
+
+// Values that count how many were made and how many ended.
+var made: @shared(u32) = 0
+var dropped: @shared(u32) = 0
+// What the bodies that wait look at.
+var gate: @shared(u32) = 0
+var began: @shared(u32) = 0
+
+const Parcel = @noncopy(struct {
+    number: u32
+
+    pub fn make(number: u32) -> Self {
+        _ = @atomicRmw(u32, &made, add, 1, monotonic)
+        return Self.{ .number = number }
+    }
+
+    pub fn deinit(self: *Self) -> void { _ = @atomicRmw(u32, &dropped, add, 1, monotonic) }
+})
+
+// The loop's wait: until `work` is no longer running, at most ten seconds.
+fn untilEnded(comptime T: type, works: *task.Works, work: *const task.Work(T)) -> bool {
+    const limit = std.time.monotonicNanoseconds() + 10000000000
+    while work.state() == task.WorkState.running {
+        _ = works.wait(100)
+        if std.time.monotonicNanoseconds() > limit { return false }
+    }
+    return true
+}
+
+fn result() -> u8 {
+    var works = task.Works.init()
+    var sum = task.Work(u64).init()
+    const count: u64 = 100000
+    sum.spawn(&works) {
+        var total: u64 = 0
+        var at: u64 = 0
+        while at < count {
+            total += at
+            at += 1
+        }
+        return total
+    }
+    // (Woken, not polling: one wait without a limit.)
+    while !sum.has() {
+        if !works.wait(-1) { return 1 }
+    }
+    if sum.take() != 4999950000 { return 2 }
+    if !untilEnded(u64, &works, &sum) || sum.state() != task.WorkState.done { return 3 }
+    if sum.has() { return 4 }
+    works.deinit()
+    // The value is the place's own after its works closed too.
+    if sum.state() != task.WorkState.done { return 5 }
+    sum.deinit()
+    return 0
+}
+
+fn fails() -> !u32 { return Failure.NotThere }
+
+fn failure() -> u8 {
+    var works = task.Works.init()
+    var work = task.Work(u32).init()
+    work.spawn(&works) { return try fails() }
+    if !untilEnded(u32, &works, &work) { return 1 }
+    if work.state() != task.WorkState.failed { return 2 }
+    if work.has() { return 3 }
+    var named = false
+    const outcome: !void = work.failure()
+    match outcome {
+        Failure.NotThere => { named = true }
+        else => {}
+    }
+    if !named { return 4 }
+    // A place that failed runs again.
+    work.spawn(&works) { return 7 }
+    if !untilEnded(u32, &works, &work) || work.state() != task.WorkState.done { return 5 }
+    if !work.has() || work.take() != 7 { return 6 }
+    @discardError(work.failure())
+    work.deinit()
+    works.deinit()
+    return 0
+}
+
+fn order() -> u8 {
+    var works = task.Works.init()
+    var numbers = task.Work(u32).init()
+    numbers.spawnWith(&works) |out| {
+        var at: u32 = 0
+        while at < 1000 {
+            try out.post(at)
+            at += 1
+        }
+    }
+    var next: u32 = 0
+    const limit = std.time.monotonicNanoseconds() + 10000000000
+    while next < 1000 {
+        _ = works.wait(100)
+        while numbers.has() {
+            if numbers.take() != next { return 1 }
+            next += 1
+        }
+        if std.time.monotonicNanoseconds() > limit { return 2 }
+    }
+    if !untilEnded(u32, &works, &numbers) || numbers.state() != task.WorkState.done { return 3 }
+    if numbers.has() { return 4 }
+    numbers.deinit()
+    works.deinit()
+    return 0
+}
+
+// A parcel once the gate is open; the cancel ends the wait.
+fn waited(number: u32) -> !Parcel {
+    _ = @atomicRmw(u32, &began, add, 1, acq_rel)
+    while @atomicLoad(u32, &gate, acquire) == 0 { try task.sleep(1000000) }
+    return Parcel.make(number)
+}
+
+fn newest() -> u8 {
+    var works = task.Works.init()
+    var place = task.Work(Parcel).init()
+    @atomicStore(u32, &gate, 0, release)
+    @atomicStore(u32, &began, 0, release)
+    // One that waits is replaced while it waits.
+    place.spawn(&works) { return try waited(1) }
+    while @atomicLoad(u32, &began, acquire) == 0 { _ = std.time.sleepNanoseconds(100000) }
+    place.spawn(&works) { return Parcel.make(2) }
+    if !untilEnded(Parcel, &works, &place) { return 1 }
+    if !place.has() { return 2 }
+    var first = place.take()
+    if first.number != 2 || place.has() { return 3 }
+    // One that is done and was not taken is replaced: its value is never
+    // taken, however long the loop waits.
+    place.spawn(&works) { return Parcel.make(3) }
+    if !untilEnded(Parcel, &works, &place) { return 4 }
+    place.spawn(&works) { return try waited(4) }
+    _ = works.wait(20)
+    if place.has() { return 5 }
+    @atomicStore(u32, &gate, 1, release)
+    if !untilEnded(Parcel, &works, &place) || !place.has() { return 6 }
+    var second = place.take()
+    if second.number != 4 { return 7 }
+    // Twenty in a row, none of them waited for: the last one's value alone.
+    var round: u32 = 10
+    while round < 30 {
+        const number = round
+        place.spawn(&works) { return Parcel.make(number) }
+        round += 1
+    }
+    if !untilEnded(Parcel, &works, &place) || !place.has() { return 8 }
+    var last = place.take()
+    if last.number != 29 { return 9 }
+    if place.has() { return 10 }
+    place.deinit()
+    works.deinit()
+    return 0
+}
+
+fn several() -> u8 {
+    var works = task.Works.init()
+    var one = task.Work(u32).init()
+    var two = task.Work(u32).init()
+    var three = task.Work(Parcel).init()
+    @atomicStore(u32, &gate, 0, release)
+    @atomicStore(u32, &began, 0, release)
+    three.spawn(&works) { return try waited(30) }
+    one.spawn(&works) { return 10 }
+    two.spawn(&works) { return 20 }
+    // The two that do not wait end while the third does.
+    if !untilEnded(u32, &works, &one) || !untilEnded(u32, &works, &two) { return 1 }
+    if three.state() != task.WorkState.running { return 2 }
+    if !one.has() || !two.has() || one.take() != 10 || two.take() != 20 { return 3 }
+    @atomicStore(u32, &gate, 1, release)
+    if !untilEnded(Parcel, &works, &three) || !three.has() { return 4 }
+    var third = three.take()
+    if third.number != 30 { return 5 }
+    one.deinit()
+    two.deinit()
+    three.deinit()
+    works.deinit()
+    return 0
+}
+
+fn cancelled() -> u8 {
+    var works = task.Works.init()
+    var place = task.Work(Parcel).init()
+    // A work that posted and goes on: cancelled, nothing is taken, and it
+    // is idle.
+    @atomicStore(u32, &gate, 0, release)
+    place.spawnWith(&works) |out| {
+        try out.post(Parcel.make(50))
+        while @atomicLoad(u32, &gate, acquire) == 0 { try task.sleep(1000000) }
+        try out.post(Parcel.make(51))
+    }
+    _ = works.wait(1000)
+    place.cancel()
+    if place.state() != task.WorkState.idle || place.has() { return 1 }
+    // A cancel of nothing, twice.
+    place.cancel()
+    place.cancel()
+    place.deinit()
+    works.deinit()
+    return 0
+}
+
+// The bytes of `text` twice over, as an owner the task makes.
+fn doubled(text: *const owned.List(u8)) -> !owned.List(u8) {
+    var twice = owned.List(u8).init(shared.heap)
+    var round: u32 = 0
+    while round < 2 {
+        var at: usize = 0
+        while at < text.*.items().length {
+            try twice.append(text.*.items()[at])
+            at += 1
+        }
+        round += 1
+    }
+    return @move(twice)
+}
+
+fn owners(status: *u8) -> !void {
+    var works = task.Works.init()
+    var place = task.Work(owned.List(u8)).init()
+    var name = owned.List(u8).init(shared.heap)
+    try name.append(97)
+    try name.append(98)
+    try name.append(99)
+    // (`name` is the task's from here: the function has it no more.)
+    place.spawn(&works) { return try doubled(&name) }
+    if !untilEnded(owned.List(u8), &works, &place) {
+        status.* = 1
+        return
+    }
+    if !place.has() {
+        status.* = 2
+        return
+    }
+    var twice = place.take()
+    const bytes = twice.items()
+    if bytes.length != 6 || bytes[0] != 97 || bytes[2] != 99 || bytes[3] != 97 || bytes[5] != 99 {
+        status.* = 3
+        return
+    }
+    place.deinit()
+    works.deinit()
+    status.* = 0
+}
+
+pub fn main() -> u8 {
+    var status = result()
+    if status != 0 { return 20 + status }
+    status = failure()
+    if status != 0 { return 30 + status }
+    status = order()
+    if status != 0 { return 40 + status }
+    status = newest()
+    if status != 0 { return 50 + status }
+    status = several()
+    if status != 0 { return 70 + status }
+    status = cancelled()
+    if status != 0 { return 80 + status }
+    status = 9
+    @discardError(owners(&status))
+    if status != 0 { return 90 + status }
+    // Every parcel that was made ended, taken or not.
+    if @atomicLoad(u32, &made, acquire) == 0 || @atomicLoad(u32, &made, acquire) != @atomicLoad(u32, &dropped, acquire) { return 100 }
+    return 13
+}

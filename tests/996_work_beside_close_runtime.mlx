@@ -1,0 +1,300 @@
+// Work beside a loop that is ended from outside (std.task's Works and
+// Work(T); std/src/task/beside.mlx): by the loop that lets it go, and by
+// the works' end when the window closes.
+//
+//   - a work that sleeps for a minute, one that waits for a pipe nobody
+//     writes and one that computes between check points are cancelled and
+//     gone within a moment, and each body learns of it as Error.Cancelled;
+//   - `Works.deinit` with all three under way, and with a stream that
+//     posts as fast as it can, returns within a moment, and no body runs
+//     after it;
+//   - work that waits for a thread of the pool when the works end never
+//     runs, and what it was given ends with it;
+//   - what a place holds of values posted before the end can be taken
+//     after it;
+//   - works that are a field of a window's state spawn again after their
+//     end.
+// Exits 13.
+const std = @import("std")
+const task = @import("std.task")
+
+// A second and a half: what a cancel and a close may take here, a
+// hundred times what they do take.
+const MOMENT: usize = 1500000000
+
+var began: @shared(u32) = 0
+var cancelled: @shared(u32) = 0
+var finished: @shared(u32) = 0
+// Tokens: one is made for each body, and ends when the body has, run or
+// not.
+var tokens: @shared(u32) = 0
+var ended: @shared(u32) = 0
+
+const Token = @noncopy(struct {
+    reserved: u32
+
+    pub fn make() -> Self {
+        _ = @atomicRmw(u32, &tokens, add, 1, monotonic)
+        return Self.{ .reserved = 0 }
+    }
+
+    pub fn deinit(self: *Self) -> void { _ = @atomicRmw(u32, &ended, add, 1, monotonic) }
+})
+
+fn clock() -> usize { return std.time.monotonicNanoseconds() }
+
+fn reset() -> void {
+    @atomicStore(u32, &began, 0, release)
+    @atomicStore(u32, &cancelled, 0, release)
+    @atomicStore(u32, &finished, 0, release)
+}
+
+fn untilBegan(count: u32) -> bool {
+    const limit = clock() + 10000000000
+    while @atomicLoad(u32, &began, acquire) < count {
+        _ = std.time.sleepNanoseconds(100000)
+        if clock() > limit { return false }
+    }
+    return true
+}
+
+fn untilCancelled(count: u32) -> bool {
+    const limit = clock() + MOMENT
+    while @atomicLoad(u32, &cancelled, acquire) < count {
+        _ = std.time.sleepNanoseconds(100000)
+        if clock() > limit { return false }
+    }
+    return true
+}
+
+// What a body's end was: counted.
+fn noted(outcome: !void) -> !void {
+    match outcome {
+        task.Error.Cancelled => { _ = @atomicRmw(u32, &cancelled, add, 1, acq_rel) }
+        else => { _ = @atomicRmw(u32, &finished, add, 1, acq_rel) }
+    }
+    return outcome
+}
+
+fn sleeps() -> !void {
+    _ = @atomicRmw(u32, &began, add, 1, acq_rel)
+    try task.sleep(60000000000)
+}
+
+fn reads(descriptor: isize) -> !void {
+    _ = @atomicRmw(u32, &began, add, 1, acq_rel)
+    _ = try task.ready(descriptor, false, -1)
+}
+
+// Steps of a few microseconds, a check point after each.
+fn computes() -> !void {
+    _ = @atomicRmw(u32, &began, add, 1, acq_rel)
+    var total: u64 = 1
+    while true {
+        var at: u64 = 0
+        while at < 20000 {
+            total = total *% 6364136223846793005 +% at
+            at += 1
+        }
+        try task.checkpoint()
+    }
+}
+
+// The three kinds of work, each cancelled by its place.
+fn eachCancelled(pipe: isize) -> u8 {
+    var works = task.Works.init()
+    var way: u32 = 0
+    while way < 3 {
+        reset()
+        var place = task.Work(u32).init()
+        const token = Token.make()
+        const which = way
+        place.spawn(&works) {
+            const kept = &token
+            if which == 0 { try noted(sleeps()) }
+            if which == 1 { try noted(reads(pipe)) }
+            if which == 2 { try noted(computes()) }
+            return 1
+        }
+        if !untilBegan(1) { return 1 }
+        const before = clock()
+        place.cancel()
+        if clock() - before > MOMENT { return 2 }
+        if !untilCancelled(1) { return 3 }
+        if place.state() != task.WorkState.idle || place.has() { return 4 }
+        place.deinit()
+        way += 1
+    }
+    works.deinit()
+    return 0
+}
+
+// All of them under way, and a stream: the works end.
+fn closed(pipe: isize) -> u8 {
+    reset()
+    // (Four at once, three of them in the kernel: a pool has twice as
+    // many threads as the process has processors at most, which is two
+    // where it has one.)
+    var config = task.Config.default()
+    config.workers = 4
+    task.configure(config)
+    var works = task.Works.init()
+    var first = task.Work(u32).init()
+    var second = task.Work(u32).init()
+    var third = task.Work(u32).init()
+    var stream = task.Work(u64).init()
+    first.spawn(&works) {
+        try noted(sleeps())
+        return 1
+    }
+    second.spawn(&works) {
+        try noted(reads(pipe))
+        return 2
+    }
+    const token = Token.make()
+    stream.spawnWith(&works) |out| {
+        const kept = &token
+        _ = @atomicRmw(u32, &began, add, 1, acq_rel)
+        var number: u64 = 0
+        while true {
+            try out.post(number)
+            number += 1
+            // (Not faster than a loop that does not look takes memory.)
+            if number % 1000 == 0 { try task.sleep(1000000) }
+        }
+    }
+    // (Last: on a pool of one thread the others have begun and wait in
+    // the kernel when this one, which never does, begins.)
+    third.spawn(&works) {
+        try noted(computes())
+        return 3
+    }
+    if !untilBegan(4) { return 1 }
+    while !stream.has() { _ = works.wait(100) }
+    const before = clock()
+    works.deinit()
+    if clock() - before > MOMENT { return 2 }
+    // Joined: every body has ended by now, the three by the cancel.
+    if @atomicLoad(u32, &cancelled, acquire) != 3 || @atomicLoad(u32, &finished, acquire) != 0 { return 3 }
+    if @atomicLoad(u32, &tokens, acquire) != @atomicLoad(u32, &ended, acquire) { return 4 }
+    if first.state() != task.WorkState.failed || first.has() { return 5 }
+    var named = false
+    const outcome: !void = first.failure()
+    match outcome {
+        task.Error.Cancelled => { named = true }
+        else => {}
+    }
+    if !named { return 6 }
+    // What the stream posted before the end is the place's still, in its
+    // order.
+    if stream.state() != task.WorkState.failed || !stream.has() { return 7 }
+    var next: u64 = 0
+    while stream.has() {
+        if stream.take() != next { return 8 }
+        next += 1
+    }
+    first.deinit()
+    second.deinit()
+    third.deinit()
+    stream.deinit()
+    task.configure(task.Config.default())
+    return 0
+}
+
+// More work than the pool has threads: what waits for one never runs.
+fn queued() -> u8 {
+    reset()
+    var config = task.Config.default()
+    config.workers = 1
+    task.configure(config)
+    var works = task.Works.init()
+    var first = task.Work(u32).init()
+    var second = task.Work(u32).init()
+    var third = task.Work(u32).init()
+    var fourth = task.Work(u32).init()
+    const made = @atomicLoad(u32, &tokens, acquire)
+    const one = Token.make()
+    first.spawn(&works) {
+        const kept = &one
+        try noted(sleeps())
+        return 1
+    }
+    const two = Token.make()
+    second.spawn(&works) {
+        const kept = &two
+        try noted(sleeps())
+        return 2
+    }
+    const three = Token.make()
+    third.spawn(&works) {
+        const kept = &three
+        try noted(sleeps())
+        return 3
+    }
+    const four = Token.make()
+    fourth.spawn(&works) {
+        const kept = &four
+        try noted(sleeps())
+        return 4
+    }
+    if !untilBegan(1) { return 1 }
+    const before = clock()
+    works.deinit()
+    if clock() - before > MOMENT { return 2 }
+    // (The one thread ran one of them; a worker that blocks brings
+    // another, so more may have begun. None after the end.)
+    const ran = @atomicLoad(u32, &began, acquire)
+    if ran == 0 || ran > 4 || @atomicLoad(u32, &cancelled, acquire) != ran { return 3 }
+    if @atomicLoad(u32, &tokens, acquire) != made + 4 || @atomicLoad(u32, &tokens, acquire) != @atomicLoad(u32, &ended, acquire) { return 4 }
+    _ = std.time.sleepNanoseconds(20000000)
+    if @atomicLoad(u32, &began, acquire) != ran { return 5 }
+    first.deinit()
+    second.deinit()
+    third.deinit()
+    fourth.deinit()
+    task.configure(task.Config.default())
+    return 0
+}
+
+// A window's state: its works are a field, ended and used again.
+const Window = struct {
+    works: task.Works
+    place: task.Work(u32)
+}
+
+fn rounds(window: *Window) -> u8 {
+    var round: u32 = 0
+    while round < 3 {
+        const number = round
+        window.*.place.spawn(&window.*.works) { return number + 70 }
+        while !window.*.place.has() { _ = window.*.works.wait(100) }
+        if window.*.place.take() != round + 70 { return 1 }
+        window.*.works.close()
+        round += 1
+    }
+    window.*.place.cancel()
+    return 0
+}
+
+fn again() -> u8 {
+    var window = Window.{ .works = task.Works.init(), .place = task.Work(u32).init() }
+    return rounds(&window)
+}
+
+pub fn main() -> u8 {
+    // (A wait that nobody ends: the test is killed, not hung.)
+    _ = unsafe { std.linux.syscall1(37, 60) }
+    const made = std.fs.makePipe()
+    if made == null { return 1 }
+    const pipe = made.?.readDescriptor
+    var status = eachCancelled(pipe)
+    if status != 0 { return 20 + status }
+    status = closed(pipe)
+    if status != 0 { return 30 + status }
+    status = queued()
+    if status != 0 { return 40 + status }
+    status = again()
+    if status != 0 { return 60 + status }
+    if @atomicLoad(u32, &tokens, acquire) != @atomicLoad(u32, &ended, acquire) { return 50 }
+    return 13
+}

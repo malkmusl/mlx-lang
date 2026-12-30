@@ -1,0 +1,247 @@
+// The wake of work beside a loop (std.task's Works; std/src/task/beside.mlx,
+// std/src/task/wake.mlx): what the loop pays for it.
+//
+//   - works that never spawned anything have no thread, no descriptor and
+//     no memory: the process has one thread still, and the next
+//     descriptor it opens is the one it would have had;
+//   - forty thousand values posted while the loop is busy are one wake:
+//     the handle is ready once, `look` says so once, and every value is
+//     taken in its order; with the loop taking meanwhile the wakes are
+//     far fewer than the values;
+//   - when nothing was posted the handle is not ready and a wait is the
+//     whole of its time;
+//   - two loops' works: what is posted to one does not wake the other,
+//     and closing one leaves the other's work as it is;
+//   - the works' handle is a descriptor a loop waits on beside its own
+//     (here with a pipe, as std.ui's panel does with its socket).
+// Exits 13.
+const std = @import("std")
+const task = @import("std.task")
+const net = @import("std.net")
+const poll = @import("std.net.poll")
+
+const COUNT: u32 = 40000
+
+var gate: @shared(u32) = 0
+
+fn clock() -> usize { return std.time.monotonicNanoseconds() }
+
+// The number after `name` in /proc/self/status.
+fn statusNumber(name: []const u8) -> usize {
+    var text: [4096]u8 = undefined
+    const path = "/proc/self/status\0"
+    const file = std.fs.open(path.pointer, std.fs.READ_ONLY, 0)
+    const got = std.fs.read(file, &text, 4096)
+    _ = std.fs.close(file)
+    if got <= 0 { return 0 }
+    const length = @bitCast(usize, got)
+    var at: usize = 0
+    while at + name.length < length {
+        var same = at == 0 || text[at - 1] == 10
+        var index: usize = 0
+        while same && index < name.length {
+            if text[at + index] != name[index] { same = false }
+            index += 1
+        }
+        if same {
+            var place = at + name.length
+            while place < length && (text[place] < 48 || text[place] > 57) { place += 1 }
+            var value: usize = 0
+            while place < length && text[place] >= 48 && text[place] <= 57 {
+                value = value * 10 + @intCast(usize, text[place] - 48)
+                place += 1
+            }
+            return value
+        }
+        at += 1
+    }
+    return 0
+}
+
+// The descriptor the process would be given next.
+fn nextDescriptor() -> isize {
+    const made = std.fs.makePipe()
+    if made == null { return -1 }
+    _ = std.fs.close(std.fs.File.{ .descriptor = made.?.readDescriptor })
+    _ = std.fs.close(std.fs.File.{ .descriptor = made.?.writeDescriptor })
+    return made.?.readDescriptor
+}
+
+const Window = struct {
+    works: task.Works
+    numbers: task.Work(u32)
+    names: task.Work(u32)
+}
+
+// A window that starts no work, looks and closes.
+fn nothing() -> u8 {
+    const descriptor = nextDescriptor()
+    var window = Window.{ .works = task.Works.init(), .numbers = task.Work(u32).init(), .names = task.Work(u32).init() }
+    if window.numbers.has() || window.numbers.state() != task.WorkState.idle { return 1 }
+    if window.works.look() { return 2 }
+    window.numbers.cancel()
+    window.works.close()
+    if statusNumber("Threads:") != 1 { return 3 }
+    if nextDescriptor() != descriptor { return 4 }
+    return 0
+}
+
+// Whether `descriptor` can be read now.
+fn ready(descriptor: isize) -> bool { return net.readable(descriptor, 0) }
+
+fn burst() -> u8 {
+    var works = task.Works.init()
+    var numbers = task.Work(u32).init()
+    @atomicStore(u32, &gate, 0, release)
+    numbers.spawnWith(&works) |out| {
+        var at: u32 = 0
+        while at < COUNT {
+            try out.post(at)
+            at += 1
+        }
+        @atomicStore(u32, &gate, 1, release)
+        // (It has not ended yet: the end is a wake of its own.)
+        while @atomicLoad(u32, &gate, acquire) == 1 { try task.sleep(1000000) }
+    }
+    // The loop is busy while all of them are posted.
+    const limit = clock() + 10000000000
+    while @atomicLoad(u32, &gate, acquire) == 0 {
+        _ = std.time.sleepNanoseconds(1000000)
+        if clock() > limit { return 1 }
+    }
+    const handle = works.handle()
+    if handle < 0 || !ready(handle) { return 2 }
+    // One wake for all of them.
+    if !works.look() { return 3 }
+    if works.look() || ready(handle) { return 4 }
+    var next: u32 = 0
+    while numbers.has() {
+        if numbers.take() != next { return 5 }
+        next += 1
+    }
+    if next != COUNT { return 6 }
+    // Nothing posted: a wait is its whole time, and says so.
+    const before = clock()
+    if works.wait(30) { return 7 }
+    if clock() - before < 25000000 { return 8 }
+    // The end wakes.
+    @atomicStore(u32, &gate, 2, release)
+    if !works.wait(5000) { return 9 }
+    if numbers.state() != task.WorkState.done { return 10 }
+    numbers.deinit()
+    works.deinit()
+    return 0
+}
+
+// The loop takes while the work posts: every value, in order, and wakes
+// that are few beside them.
+fn stream() -> u8 {
+    var works = task.Works.init()
+    var numbers = task.Work(u32).init()
+    numbers.spawnWith(&works) |out| {
+        var at: u32 = 0
+        while at < COUNT {
+            try out.post(at)
+            at += 1
+        }
+    }
+    var next: u32 = 0
+    var wakes: u32 = 0
+    const limit = clock() + 20000000000
+    while numbers.state() == task.WorkState.running || numbers.has() {
+        if works.wait(1000) { wakes += 1 }
+        // (What a loop does with them: a little, for each.)
+        while numbers.has() {
+            if numbers.take() != next { return 1 }
+            next += 1
+        }
+        if clock() > limit { return 2 }
+    }
+    if next != COUNT { return 3 }
+    if wakes == 0 || wakes > COUNT / 4 { return 4 }
+    numbers.deinit()
+    works.deinit()
+    return 0
+}
+
+fn two() -> u8 {
+    var first = Window.{ .works = task.Works.init(), .numbers = task.Work(u32).init(), .names = task.Work(u32).init() }
+    var second = Window.{ .works = task.Works.init(), .numbers = task.Work(u32).init(), .names = task.Work(u32).init() }
+    @atomicStore(u32, &gate, 0, release)
+    // The second's work waits; the first's ends.
+    second.numbers.spawn(&second.works) {
+        while @atomicLoad(u32, &gate, acquire) == 0 { try task.sleep(1000000) }
+        return 2
+    }
+    first.numbers.spawn(&first.works) { return 1 }
+    first.names.spawn(&first.works) { return 11 }
+    const limit = clock() + 10000000000
+    while !first.numbers.has() || !first.names.has() {
+        _ = first.works.wait(100)
+        if clock() > limit { return 1 }
+    }
+    // Nothing of it reached the other loop.
+    if second.works.look() || second.works.wait(0) || second.numbers.has() { return 2 }
+    if first.numbers.take() != 1 || first.names.take() != 11 { return 3 }
+    // The first window closes; the second's work is under way still.
+    first.works.close()
+    if second.numbers.state() != task.WorkState.running { return 4 }
+    @atomicStore(u32, &gate, 1, release)
+    if !second.works.wait(5000) { return 5 }
+    if !second.numbers.has() || second.numbers.take() != 2 { return 6 }
+    second.works.close()
+    return 0
+}
+
+// A loop of its own: it waits on the works' handle and on a pipe at once.
+fn beside() -> u8 {
+    const made = std.fs.makePipe()
+    if made == null { return 1 }
+    var works = task.Works.init()
+    var answer = task.Work(u32).init()
+    const handle = works.handle()
+    var set: poll.Set = undefined
+    if !poll.init(&set, std.heap.allocator()) { return 2 }
+    _ = set.add(made.?.readDescriptor, true, false)
+    _ = set.add(handle, true, false)
+    // Nothing yet: neither is ready.
+    if set.wait(10) != 0 { return 3 }
+    answer.spawn(&works) { return 42 }
+    if set.wait(5000) != 1 { return 4 }
+    if !works.look() || !answer.has() || answer.take() != 42 { return 5 }
+    // Looked at: the handle is not ready any more, though the work's end
+    // may wake once more.
+    const limit = clock() + 10000000000
+    while answer.state() == task.WorkState.running {
+        _ = works.wait(100)
+        if clock() > limit { return 6 }
+    }
+    _ = works.look()
+    if set.wait(10) != 0 { return 7 }
+    poll.free(&set)
+    answer.deinit()
+    works.deinit()
+    _ = std.fs.close(std.fs.File.{ .descriptor = made.?.readDescriptor })
+    _ = std.fs.close(std.fs.File.{ .descriptor = made.?.writeDescriptor })
+    return 0
+}
+
+pub fn main() -> u8 {
+    // (First: no thread of the pool has been started yet.)
+    var status = nothing()
+    if status != 0 { return 20 + status }
+    status = burst()
+    if status != 0 { return 30 + status }
+    status = stream()
+    if status != 0 { return 50 + status }
+    status = two()
+    if status != 0 { return 60 + status }
+    status = beside()
+    if status != 0 { return 70 + status }
+    // And after all of it works that start nothing take no descriptor.
+    const descriptor = nextDescriptor()
+    var works = task.Works.init()
+    works.close()
+    if nextDescriptor() != descriptor { return 80 }
+    return 13
+}
