@@ -603,6 +603,10 @@ desktop names apps: `identify` gives a Flatpak app's id (from
 `/proc/PID/root/.flatpak-info`, then sandboxed) or its program's name
 (`/proc/PID/exe`, without a `-bin` at its end). MLXIPC's permissions and
 MLX Audio's PulseAudio socket name apps with it.
+`systemProgram` says whether a connection's holder is one of the desktop's
+own programs: on brixOS the kernel's mark, on Linux a file beside the
+asker's own (`beside`), and that very file (`sameFile`): a Flatpak app or a
+program in a container with a file of the same name is never one.
 `std.pulse` (`std/src/pulse.mlx`) has the numbers of PulseAudio's
 native protocol (the version, the packet descriptor, the commands, the
 errors, the subscription facilities) and `std.pulse.tagstruct` writes and

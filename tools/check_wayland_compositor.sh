@@ -1429,7 +1429,7 @@ echo "ok   control' Network page joins a Wi-Fi network (a wrong passphrase is re
 # lines: "Remember this decision" at y 153, Allow at (422, 198)). Both are
 # clicked: the app records and ipc.conf keeps the answer. Then
 # control' Apps page (the category at y 149) lists the app's
-# microphone as allowed; Deny (at (662, 186)) is clicked: ipc.conf says
+# microphone as allowed; Deny (at (662, 307)) is clicked: ipc.conf says
 # so.
 if command -v bwrap > /dev/null && bwrap --bind / / true 2> /dev/null; then
     "$compiler" --quiet projects/desktop/permissions/main.mlx -o "$work/scope"
@@ -1476,7 +1476,7 @@ pointer 124 149
 press 272
 release 272
 wait 1000
-pointer 662 186
+pointer 662 307
 press 272
 release 272
 wait 1500
