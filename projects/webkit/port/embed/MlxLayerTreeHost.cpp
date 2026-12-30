@@ -1937,7 +1937,10 @@ private:
             SkMatrix matrix = getTotalMatrix();
             if (entry.fMatrixIndex >= 0)
                 matrix.preConcat(preViewMatrices[entry.fMatrixIndex]);
-            if (!entry.fImage || !entry.fImage->peekPixels(nullptr) || !matrix.isScaleTranslate() || matrix.getScaleX() <= 0 || matrix.getScaleY() <= 0)
+            // (Its pixels are there whoever draws it: an image of pixels, or
+            // a picture, which makes them for the thread that asks first.
+            // Not asked where they are: a picture's would stay for good.)
+            if (!entry.fImage || (entry.fImage->isLazyGenerated() && !MlxPicture::isOne(*entry.fImage)) || !matrix.isScaleTranslate() || matrix.getScaleX() <= 0 || matrix.getScaleY() <= 0)
                 return false;
             bool sprite = asSprite(matrix, entry.fSrcRect, entry.fDstRect);
             SkRect drawn = matrix.mapRect(entry.fDstRect);
