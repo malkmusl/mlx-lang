@@ -210,8 +210,9 @@
 # tools/gpu_registers_generate.py from Linux's headers and Mesa's register
 # database at fixed tags, and held against them by tests/519 and 520): in
 # gpu_engines.mlx, gpu_smc_sdma.mlx, gpu_compute.mlx, gpu_graphics.mlx,
-# gpu_first_space.mlx, gpu_power.mlx (stage 8: its registers; its other
-# numbers, the SMC's messages and tables and the ROM's, are held by
+# gpu_first_space.mlx, gpu_power.mlx and gpu_power_memory.mlx (stage 8:
+# their registers, the SMC's messages by number and the memory clock's
+# switch; the other numbers, the SMC's tables and the ROM's, are held by
 # tests/543 against a second writing) and tests/support/engine_card.mlx a
 # register, field
 # or enum value is `const NAME: usize = module.NAME`, and a golden table's
@@ -2691,6 +2692,38 @@ for name in ("READ", "WRITE", "EXECUTE"):
     hold("gpu_map's %s (the spec)" % name, work_value(name), STAGE67_LINUX.get(name))
 hold("WHY_RING_DOWN (the spec's why 4, std.gpucard)", work_value("WHY_RING_DOWN"), int(re.search(r"pub const RING_DOWN: u32 = (\d+)", gpucard_text).group(1)))
 print("the programs' work: %d numbers of gpu_work.mlx held against Linux's and Mesa's files, the spec and std.gpucard, %d wrong" % (held - calls_before, bad - calls_bad_before))
+# ---- Stage 8's messages, and the memory clock's switch (gpu_power.mlx,
+# gpu_power_memory.mlx, against smu7_ppsmc.h, smu7.h, smu74.h,
+# smu7_hwmgr.c and polaris10_smumgr.c): every message and answer by its
+# number, the three soft registers' places, the handshakes' bits, the bit
+# of the sequencer's word 13, the six words of the leakage's counters in
+# their order, and the order of the switch: the handshakes off before the
+# levels go on, the counters after them, the highest level's mask last; on
+# the way back the boot level's mask, its clock, then the levels off. (What
+# Linux's display code writes for its marks is in no file here.)
+power_before = held
+power_bad_before = bad
+power_text = open(os.path.join(here, "gpu_power.mlx")).read()
+messages = 0
+for name, value in re.findall(r"^pub const (PPSMC_\w+): usize = (0x[0-9A-Fa-f]+)$", power_text, re.M):
+    messages += 1
+    hold("%s is smu7_ppsmc.h's" % name, int(value, 0), ppsmc.get(name))
+hold("the messages of the memory clock's switch are among them", int(all("pub const %s: usize" % n in power_text for n in ("PPSMC_MSG_MCLKDPM_SetEnabledMask", "PPSMC_MSG_MCLKDPM_Enable", "PPSMC_MSG_MCLKDPM_Disable", "PPSMC_MSG_SetVBITimeout", "PPSMC_HasDisplay", "PPSMC_MSG_EnableFFC", "PPSMC_MSG_DisableFFC"))), 1)
+for field_name in ("PreVBlankGap", "VBlankTimeout", "VoltageChangeTimeout", "HandshakeDisables"):
+    hold("Soft__%s is SMU74_SoftRegisters'" % field_name, number_of(power_text, "Soft__" + field_name), c_struct_offset(smu74_h, "SMU74_SoftRegisters", field_name))
+for name in ("SMU7_VCE_SCLK_HANDSHAKE_DISABLE", "SMU7_UVD_MCLK_HANDSHAKE_DISABLE", "SMU7_VCE_MCLK_HANDSHAKE_DISABLE"):
+    hold("%s is smu7.h's" % name, number_of(power_text, name), smu7_h.get(name))
+hold("smu7_check_mc_firmware asks bit 23 of the word 13", int("ixMC_IO_DEBUG_UP_13" in c_function(text_of("smu7_hwmgr.c"), "static int smu7_check_mc_firmware") and "if (tmp & (1 << 23)) {" in c_function(text_of("smu7_hwmgr.c"), "static int smu7_check_mc_firmware") and "pub const UP_13_FFC: usize = 1 << 23\n" in power_text), 1)
+levels_c = c_function(text_of("smu7_hwmgr.c"), "static int smu7_enable_sclk_mclk_dpm")
+polaris_c = levels_c[levels_c.index("} else {\n\t\t\tcgs_write_ind_register(hwmgr->device, CGS_IND_REG__SMC, ixLCAC_MC0_CNTL, 0x5);"):]
+counters_c = [(a, int(v, 16)) for a, v in re.findall(r"CGS_IND_REG__SMC, (ixLCAC_\w+), (0x[0-9a-f]+)\)", polaris_c) if v != "0x400009"]
+counters_ours = [(a, int(v, 16)) for a, v in re.findall(r"\[_\]usize\{ (ixLCAC_\w+), (0x[0-9a-f]+) \}", power_text[power_text.index("const LCAC = "):].split("\n")[0])]
+hold("the six words of the leakage's counters are Linux's for Polaris 10, in its order", int(len(counters_c) == 6 and counters_ours == counters_c), 1)
+hold("smu7_enable_sclk_mclk_dpm: the handshakes off, the levels on, the counters", int(in_order(levels_c, ["smu7_disable_handshake_uvd(hwmgr)", "PPSMC_MSG_MCLKDPM_Enable", "MC_SEQ_CNTL_3, CAC_EN, 0x1", "ixLCAC_MC0_CNTL, 0x5"])), 1)
+switch_text = function_body(power_text, "fn memorySwitch")
+hold("memorySwitch: the marks, the handshakes, the microcode's kind, the levels on, the boot level alone, the counters, the levels above it", int(in_order(switch_text, ["KEPT_MARK, place, mark", "SMU7_UVD_MCLK_HANDSHAKE_DISABLE | SMU7_VCE_MCLK_HANDSHAKE_DISABLE", "tell(e, p, p.*.memoryFfc, 0)", "tell(e, p, PPSMC_MSG_MCLKDPM_Enable, 0)", "memoryEnable(e, p, p.*.memoryBootLevel)", "memoryCounters(e, p)", "memoryEnable(e, p, level)", "memoryHolds(e, p)"])), 1)
+hold("memoryBack: the boot level's mask, its clock, the levels off, the words", int(in_order(function_body(power_text, "fn memoryBack"), ["PPSMC_MSG_MCLKDPM_SetEnabledMask", "!memoryReached(e, p, p.*.memoryBootLevel)", "PPSMC_MSG_MCLKDPM_Disable", "p.*.memoryLevels = !off\n    memoryWords(e, p)"])), 1)
+print("stage 8's messages (%d) and the memory clock's switch: %d numbers and facts of gpu_power.mlx held against Linux's files, %d wrong" % (messages, held - power_before, bad - power_bad_before))
 # ---- The engines' files on the generated modules: each constant that
 # names a generated register, field or enum value names the one of its own
 # name, in the block whose Linux header has that name with that number; no
@@ -2717,7 +2750,7 @@ def header_number(module, enum, name):
         return block_masks[module].get(name + "_MASK")
     return block_regs[module].get("mm" + name)
 
-moved_files = ("gpu_engines.mlx", "gpu_smc_sdma.mlx", "gpu_compute.mlx", "gpu_graphics.mlx", "gpu_first_space.mlx", "gpu_power.mlx")
+moved_files = ("gpu_engines.mlx", "gpu_smc_sdma.mlx", "gpu_compute.mlx", "gpu_graphics.mlx", "gpu_first_space.mlx", "gpu_power.mlx", "gpu_power_memory.mlx")
 del ALIASES[:]
 for name in moved_files:
     constants(open(os.path.join(here, name)).read())

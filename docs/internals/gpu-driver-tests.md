@@ -271,10 +271,23 @@ card's own PowerPlay table.
   for word as it was. The guard on the card's temperature lowers the clock
   at its limit and raises it again ten degrees below, counting a level only
   once the clock read is that level's.
+  The same test holds the memory clock's switch, on a card whose SMC model
+  takes the messages for it and moves the memory clock itself: the whole way
+  up in its order with every word as it is when a message comes, each message
+  refused and unanswered in turn, each word that does not keep, a clock that
+  does not come, comes late or is another one, frames that stop or come
+  slower, an underflow, a sequencer that stops, card memory that reads
+  otherwise; the timer's tick taking it back after 30 seconds, at once when
+  the picture stops, and at the guard's limit; a mode's change, a display's
+  mode, the machine going down, and a start that finds the memory's levels
+  on. Each ends with every register and word as before, or, where the clock
+  does not come down, with all it runs by in place. Last a boot that is
+  asked for it by a setting, with the mark it leaves and takes away.
 - `tests/544_gpu_power_memory_runtime.mlx`: the memory clock's side by
   itself: the hands that record what a ROM table would write and make no
-  write, the table's two requests, and the display's gap with each bound
-  that refuses it.
+  write, following the memory sequencer's index and data; the own timings of
+  all levels put together, with each refusal; the table's two requests, and
+  the display's gap with each bound that refuses it.
 
 The display clock is another matter: `tests/499_gpu_dp_clock_runtime.mlx`
 and `tests/511_gpu_review_items_runtime.mlx`, above.

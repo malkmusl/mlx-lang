@@ -1988,15 +1988,17 @@ debug runs.
 
 ## brixOS kernel: the graphics card's power (stage 8, RX 580)
 
-Nothing of this section has run on the real card yet: it is built and
-held by host tests against a model of the card's controller (the SMC)
+The stage itself has run on the real card: the engine clock is at
+1300 MHz there (its owner's word, 30 December 2026). THE MEMORY CLOCK'S
+SWITCH HAS NOT, nor has 'gpuclock memory show' been read there. All of it
+is held by host tests against a model of the card's controller (the SMC)
 and a ROM made up in the test (tests/543_gpu_engines_power_runtime.mlx,
 tests/544_gpu_power_memory_runtime.mlx), and read against Linux v6.6
 (smu7_hwmgr.c, polaris10_smumgr.c, smu7_thermal.c, ppatomctrl.c,
 smu7_ppsmc.h, smu74_discrete.h, pptable_v1_0.h, atombios.h). The code:
 projects/brix/kernel/gpu_power.mlx and beside it gpu_power_stretch.mlx,
-gpu_power_fan.mlx, gpu_power_memory.mlx, gpu_power_mode.mlx; the call is
-system_graphics' what 2 to 12 (spec/04-stdlib/os/brix.xml, call 87;
+gpu_power_fan.mlx, gpu_power_memory.mlx, gpu_power_mode.mlx,
+gpu_power_boot.mlx; the call is system_graphics' what 2 to 13 (spec/04-stdlib/os/brix.xml, call 87;
 kernel/native/gpuclock.mlx); the tool is projects/brix/tools/gpuclock.
 
 What a default boot does (stage 8, as before this work): P1 reads the
@@ -2029,12 +2031,14 @@ New at a default boot:
 - One line reads the fan and changes nothing ("gpu: the fan, read and
   not changed: ..."): its mode, duty, speed and the card's fan table.
 
-By request only (never at a boot), with `gpuclock` from the first
+By request only (never at a boot, but for the memory clock where a file
+asks for it, below), with `gpuclock` from the first
 process or a process of user 0; every other processor is held still for
 a change, about a second, and each request has one line in the kernel's
 log:
 
     gpuclock show            read only: mode, level, clock read back,
+                             the memory clock and how it stands,
                              temperature, the guard's counts, the fan
     gpuclock boot|top|auto   the boot level alone; the highest level
                              alone (the boot's mode); every level, the
@@ -2051,20 +2055,32 @@ log:
     gpuclock fan firmware    the fan back in the firmware's mode (mode
                              and lowest duty's temperature first, then
                              PPSMC_StopFanControl, then the SMC's table)
-    gpuclock memory show     M1: the card's memory levels, what the SMC
-                             holds for them and the timings the ROM's
-                             own table (DynamicMemorySettings) gives,
-                             run with hands that record and write
-                             nothing; nothing of the card changes
-    gpuclock memory top      M2: the SMC's side of a memory clock's
-                             switch put in place (memory levels enabled
-                             for activity, the display's gap,
-                             PPSMC_MSG_SetVBITimeout, PPSMC_HasDisplay),
-                             each word read back; the arbiter's timings
-                             in the SMC's RAM are held against a fresh
-                             run of the ROM's table and no timing is
-                             made up; the memory clock is NOT switched
-    gpuclock memory boot     that taken back
+    gpuclock memory show     the card's memory levels, what the SMC
+                             holds for them, the timings the ROM's own
+                             table (DynamicMemorySettings) gives, run
+                             with hands that record and write nothing,
+                             and what a switch goes by; nothing of the
+                             card changes
+    gpuclock memory top      the memory clock switched to the highest
+                             level of the card's table: every bound held
+                             first and the ROM's timings against those
+                             in the SMC's RAM (refused with nothing
+                             written), then in Linux's order the memory's
+                             own timings, the display's gap and marks,
+                             PPSMC_MSG_MCLKDPM_Enable, the boot level
+                             alone, each level above it alone in turn;
+                             after each the clock read back from the
+                             SMC, the frames, the underflow bit, the
+                             sequencer and a part of the card's memory
+                             looked at. Anything else than expected takes
+                             all of it back at once
+    gpuclock memory keep     it stays. Without it the timer's tick takes
+                             the clock back 30 seconds after the switch;
+                             for that time the tick looks at the frames
+                             and the underflow bit, and takes it back at
+                             once when one of them says no
+    gpuclock memory boot     back: the boot level's mask, its clock read
+                             back, the levels off, every word as it was
     gpuclock order one       no matter of the clock: the order of the
                              programs' work on compute ring 0 while the
                              display's process works on the card
@@ -2090,18 +2106,39 @@ minute after half an hour of work, one in ten minutes after an hour more;
 none while the card is idle), and Pulsar's GPU tab has the last minute in
 two lines under its cards (tests/541). Both have run on the models only.
 
-Every way back gives the fan back first and takes the memory side back
-before the stage's own tables; the guard takes the memory side back
-before it lowers the clock.
+Every way back gives the fan back first and takes the memory clock down
+before anything of the stage's own: a mode's change, a display's mode
+about to be set, the machine going down, and the guard at its limit (a
+step a turn of the tick, the engine clock with the same reading after
+it). None of them raises it again. Where the clock does not come down, or
+the SMC stops answering with its memory levels on, nothing it runs by is
+taken from under it (the timings, the gap, the SMC's power management),
+the engine clock alone goes to its boot level, and the line says so.
+
+A boot switches the memory clock by itself only where
+/system/settings/gpu-memory-clock has the word `top` in it
+(gpu_power_boot.mlx): once the stages ran, without the confirmation and
+with the same half minute's watch. It writes gpu-memory-clock-began beside
+the file, committed, before it begins, and takes it away when the switch
+came to a good end; a boot that finds it does not try, and one whose
+settings are on no disk does not either.
 
 What remains:
 
-- The first run on the real card, in the order `show`, `boot`, `top`,
-  `auto`, then the fan, then `memory show`; its lines decide what is
-  next.
-- M3, the memory clock's switch itself (the memory's own timings
-  written, the SMC's memory levels switched on): not built. It waits for
-  the real card's 'gpu: memory show:' lines.
+- The memory clock on the real card: 'gpuclock memory show' first (its
+  lines say whether the card is within the bounds, whether the ROM's
+  timings are those in the SMC's RAM, which own timings the card already
+  holds), then 'memory top' with the log open and work saved. What only
+  the card can say: whether its memory, its sequencer's microcode (the
+  firmware's; Linux loads its own before anything uses the memory, this
+  kernel does not) and the SMC's firmware make the change in the display's
+  blank. A hang there is not undone by any register: power off.
+- The display's marks for the higher memory clock are the safe ones Linux
+  writes before a change, not worked out for the clock that then runs;
+  the memory clock does not go up and down with the card's work (the
+  highest level alone, as the mode 'top' does with the engine's), and the
+  card's idle draw is higher for it.
+- The modes `boot` and `auto` and the fan's control on the real card.
 - The fan under the SMC's control does not stop when the card is cool
   (Linux's PPSMC_MSG_EnableZeroRpm is not sent), and the control is
   started by the table (FAN_CONTROL_TABLE); Linux starts its fuzzy

@@ -2434,8 +2434,8 @@ Info.STAGE):
   writes the SMC its table and the arbiter's timings, each read back,
   and switches the SMC's power management on with engine levels and
   voltage control alone, the boot level alone enabled; the memory clock
-  is not set (the arbiter's table is the one part of the memory side the
-  SMC cannot do without). A
+  is not set by the stage (the arbiter's table is the one part of the
+  memory side the SMC cannot do without). A
   message for something the stage does without that the SMC's firmware
   does not know (its answer 0xfe) is no failure, as under Linux, and the
   line names it: 0x317, the EDC controller switched off, is known to none
@@ -2516,33 +2516,71 @@ Info.STAGE):
   again. Nobody has run this on the card yet: ask for it with the log
   open, and watch the duty in `gpuclock show`.
   The memory clock stays where the firmware left it (300 MHz on the
-  RX 580 here): the switch itself is not built. What is built is reached
-  by request alone, never at a boot (kernel/gpu_power_memory.mlx and the
-  end of kernel/gpu_power.mlx; system_graphics' what 8 to 10).
-  `gpuclock memory show` changes nothing and writes into the kernel's log
-  ("gpu: memory show: ...") the memory levels of the card's own
-  PowerPlay table, what the SMC's table holds for them, the memory
-  arbiter's timings and the memory's own timings for each level as the
-  ROM's DynamicMemorySettings gives them, and the display's vertical
-  blank as the SMC would be told of it. The ROM's table is run for that
-  with hands that record its register writes and make none; the lines
-  name every register the run for the memory's own timings would write
-  and the word it would leave there, which nobody has seen on the card
-  yet and which the switch needs. `gpuclock memory top` puts the SMC's
-  side of a switch in place (the memory levels as Linux fills them where
-  they are switched, the display's gap, the frame's time and the display
-  told to the SMC; each word read back, each message held against the
-  SMC's yes) and refuses, with nothing written, a level above the card's
-  own hard limit, a voltage the rail's table does not have, a display
-  that is not exactly one controller with a vertical blank of 450
-  microseconds or more, and arbiter timings that are not the ones in the
-  SMC's memory; `gpuclock memory boot` takes it back, and so do a mode's
-  change, the guard's lowering and the machine going down. Still to
-  build for the switch: the memory's own timings written for real
-  (Linux's atomctrl_set_ac_timing_ai), the memory levels switched on
-  (smu7_enable_sclk_mclk_dpm), the highest level alone enabled with the
-  clock read back, and the memory's part of the guard's lowering and of
-  the way down. Ask for `memory show` first, with the log open.
+  RX 580 here) until it is asked for (kernel/gpu_power_memory.mlx, the end
+  of kernel/gpu_power.mlx, whose head says what is done and why;
+  system_graphics' what 8 to 10 and 13). Nobody has run the switch on a
+  card yet: read `gpuclock memory show`'s lines first, save your work, and
+  know that a memory controller that hangs in the switch takes the picture
+  with it and may only come back when the machine's power is off.
+
+      gpuclock memory show     what a switch would go by, into the log
+      gpuclock memory top      the switch
+      gpuclock memory keep     it stays: within 30 seconds
+      gpuclock memory boot     back to the clock the firmware left
+
+  `memory show` changes nothing and writes into the kernel's log ("gpu:
+  memory show: ...") the memory levels of the card's own PowerPlay table,
+  what the SMC's table holds for them, the memory arbiter's timings and
+  the memory's own timings for each level as the ROM's
+  DynamicMemorySettings gives them (run with hands that record its writes
+  and make none), whether the card holds the own timings already, the
+  memory module, the sequencer and the version of its microcode, the
+  display's marks for a memory clock's change, and the display's vertical
+  blank as the SMC would be told of it; the last line says whether the
+  card's levels are within the bounds of `memory top`.
+  `memory top` refuses, with nothing written, a level above the card's own
+  hard limit, a voltage the rail's table does not have, a card at 71 C or
+  more, a memory module the ROM does not name, a display that is not
+  exactly one controller with a vertical blank of 450 microseconds or
+  more, and timings or levels in the SMC's memory that are not this
+  kernel's. Then it goes as Linux goes (the memory's own timings the card
+  does not hold yet, the display's gap and the frame's time told, the
+  display's marks at their safe value, the memory levels switched on, the
+  boot level alone), and enables each level above it alone in turn, with
+  the clock read back from the SMC and the frames, the underflow bit, the
+  sequencer and 64 KiB of the card's memory looked at after each. It is one line in
+  the log: "gpu: memory top: the memory clock is switched: 300.00 MHz
+  before, ... MHz now, as the SMC says it (level ... of the card's table,
+  alone enabled, at VDDC ... mV, VDDCI ... mV, MVDD ... mV asked for); ...
+  without 'gpuclock memory keep' in 30 seconds it is taken back". Whatever
+  does not go as it is to takes everything back at once ("gpu: memory top:
+  failed at: ...; the way back: the boot level alone asked for, its clock
+  read back, ..., its levels switched off, ... words written for it ... as
+  they were"). For the 30 seconds the timer's tick looks at the frames and
+  the underflow bit; without `memory keep` it takes the clock back at
+  their end ("gpu: the memory clock taken back by the kernel's tick:
+  ..."). `gpuclock show` has the memory clock as it was read back and the
+  seconds left, and Pulsar's GPU page the memory clock.
+  A change of the engine clock's mode, a display's mode about to be set,
+  the guard at its limit and the machine going down take the memory clock
+  back first, and nothing raises it again by itself: ask again. Where it
+  does not come down the log says "the clock did not come down" (or, from
+  the tick, "IT DID NOT COME DOWN"): what it runs by stays in place, the
+  engine clock alone goes to its boot level, and `memory boot` tries again.
+  A boot does it by itself where the word is in a file (as root, on a
+  system installed on a disk):
+
+      echo top > /system/settings/gpu-memory-clock
+
+  ("gpu: the memory clock at this boot: /system/settings/gpu-memory-clock
+  says top; ..."; no `memory keep` is waited for, the picture is watched
+  all the same). `rm` of that file ends it from the next boot on. So that
+  a machine that hangs in the switch does not hang at every start, the
+  boot writes /system/settings/gpu-memory-clock-began to the disk first
+  and takes it away when the switch came to a good end; a boot that finds
+  it does not try, and says so. `rm` it to have the next boot try again.
+  A reset within the first half minute leaves it too. With 7 held at the
+  start stage 8 is left out, and this with it.
 Once stage 7's V1 passed (in the system's request at a boot without a
 digit, or while the kernel started with 7 held), the kernel serves
 programs the native calls 80 to 85 on the card (kernel/gpu_work.mlx;
