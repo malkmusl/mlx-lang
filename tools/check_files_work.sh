@@ -13,7 +13,7 @@
 #   - a folder cut and pasted into another folder is moved whole, and
 #     cancelled or not nothing of it is lost;
 #   - the window closed during a copy ends within a moment, and nothing
-#     half copied is left;
+#     half copied is left; nothing is started after the close;
 #   - a folder that changed is read again beside the window with the
 #     selection kept by name, and a folder opened lists every entry;
 #   - what is clicked while a folder is read again stays selected;
@@ -63,7 +63,7 @@ window() {
     XDG_RUNTIME_DIR=$runtime "$work/test-host" host-files "$work/us.xkb" "$work/$name.script" 1100x700 > "$work/$name.host" 2>&1 &
     host_pid=$!
     for _ in $(seq 1 50); do [[ -S "$runtime/host-files" ]] && break; sleep 0.1; done
-    env -i PATH="$PATH" HOME="$work/$name" XDG_RUNTIME_DIR="$runtime" WAYLAND_DISPLAY=host-files LANG=en_US.UTF-8 \
+    env -i PATH="$PATH" HOME="$work/$name" XDG_RUNTIME_DIR="$runtime" WAYLAND_DISPLAY=host-files LANG=en_US.UTF-8 ${window_env:-} \
         timeout 40 "$work/polaris" "$work/$name/Here" > "$work/$name.log" 2>&1 || status=$?
     wait "$host_pid" || true
     rm -rf -- "$runtime"
@@ -166,6 +166,28 @@ took=$(( ($(date +%s%N) - start) / 1000000 ))
 # (Of these, 2,350 ms are the script before its close and the host's start.)
 [[ $took -le 4500 ]] || fail "the window closed during a copy took $took ms from its start to its end"
 echo "ok   the window closed during a copy: ended at once, nothing half copied left"
+
+# Closed later in the copy, when the window has read its folder again
+# for the copy's first change: ending the copy changes the folder once
+# more (the half copied tree goes), and the loop still has a tick to hand
+# out after the close. Nothing is started then: no task runs while the
+# program ends, and the leak check names no block of the works, of a
+# reading or of the file work.
+home late
+window_env=MLX_LEAK_CHECK=1
+window late <<SCRIPT
+wait 1500
+$select_tree
+$copy
+$paste
+wait 1200
+close
+SCRIPT
+window_env=
+[[ $(count "$work/late/Here/Tree") -eq 40000 ]] || fail "the source of a copy the window closed on is not whole"
+[[ ! -e "$work/late/Here/Tree 2" || $(count "$work/late/Here/Tree 2") -eq 40000 ]] || fail "a window closed late in a copy left $(count "$work/late/Here/Tree 2") files of the half copied folder"
+! grep -q 'task/beside.mlx\|filemanager-shared/reading.mlx\|shared/transfers.mlx\|shared/thumbs.mlx' "$work/late.log" || fail "work was started after the window had closed, or left memory behind" "$work/late.log"
+echo "ok   the window closed late in a copy: nothing is started after the close, no memory of the work is left"
 
 # Pictures: a folder of six PNG files and one that is none, with an empty
 # thumbnail cache. The window's tick does not ask for them: each one made
