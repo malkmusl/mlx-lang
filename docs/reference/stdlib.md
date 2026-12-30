@@ -106,6 +106,21 @@ and `freeName` (a name nothing in a folder has: "photo 2.png"). Nothing is
 overwritten, and nothing is copied into itself
 (`tests/291_fs_tree_runtime.mlx`).
 
+The same three run in steps for a program that shows how far a copy is
+and lets it be stopped (a file manager, beside its window):
+`copyTreeBegin`, `moveTreeBegin` or `removeTreeBegin` fill a `TreeWalk`,
+each `treeStep` does one entry (a file with up to `TREE_PIECE`, 4 MiB, of
+its bytes: a large file takes several steps) and `treeEnd` closes it and
+says whether all of it was done. Between two steps the walk's `files`,
+`bytes` and `failed` say what is done, and the caller may end it: a copy
+ended early removes what it made at the target, so nothing half stays,
+and a move to another file system removes at the source only once
+everything is whole at the target (ended while it copies, the source is
+as it was; a move on one file system is a rename, done when it begins).
+The walk waits for the disk and for nothing else: it knows no task and no
+thread, so the caller's check point between two steps is the way to
+cancel it (`tests/1000_fs_tree_steps_runtime.mlx`).
+
 `std.xml` (`std/src/xml.mlx`) and `std.wayland` (`std/src/wayland.mlx` and
 `std/src/wayland/`) are implemented as Stage-1 extensions. They are imported
 by their own names (`@import("std.xml")`, `@import("std.wayland")`) and are
