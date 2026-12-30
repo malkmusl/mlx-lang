@@ -190,8 +190,8 @@ Descriptors, limits and lengths:
   `madvise` refuse a start that is not on a page (`EINVAL`) and a range
   that leaves the user's half or wraps (`ENOMEM`).
 - `tests/651_kernel_linux_getrandom_length_runtime.mlx`: `getrandom` gives
-  at most 32 MiB less one byte a call, as Linux does, which bounds the
-  time one call holds the kernel.
+  at most 65,536 bytes a call and the native `random_fill` 4096, which
+  bounds the time one call holds the kernel.
 
 ## The file tree
 

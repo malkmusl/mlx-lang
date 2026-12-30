@@ -482,8 +482,9 @@
 #                                       pinned for the card copied for the
 #                                       child, the parent's kept
 #   tests/651_kernel_linux_getrandom_length_runtime.mlx
-#                                       brixOS's Linux getrandom: at most
-#                                       32 MiB - 1 bytes a call
+#                                       brixOS's random_fill and Linux
+#                                       getrandom: at most 4096 and 65536
+#                                       bytes a call
 #   tests/652_kernel_vfs_attach_name_length_runtime.mlx
 #                                       brixOS's tree: a disk's name longer
 #                                       than an entry holds refused
@@ -1095,7 +1096,7 @@ run 641_kernel_linux_rlimit_runtime "brixOS's Linux getrlimit and prlimit64 (lin
 run 642_kernel_linux_madvise_range_runtime "brixOS's Linux mprotect and madvise (linux/system.mlx, System.memoryRangeError), built for the host: a start off a page EINVAL, ranges in the user's half to its end 0, ranges past the user's end, above it or wrapping ENOMEM"
 run 643_kernel_linux_utimensat_runtime "brixOS's Linux utimensat (linux/filecalls.mlx, FileCalls.timesKind), built for the host: NULL and UTIME_NOW (with UTIME_OMIT) now, any time of the caller's choosing given (the owner's alone), both UTIME_OMIT nothing, a tv_nsec of 10^9 or more EINVAL"
 run 650_kernel_branch_pinned_page_runtime "brixOS's process_branch (memory.mlx, Space.copiedAtBranch, the rule of shareTable), built for the host: a writable page held by more than the process (pinned for the card by gpu_memory_of) copied for the child and kept writable in the parent; one held by the process alone, read-only or copy-on-write pages shared as before"
-run 651_kernel_linux_getrandom_length_runtime "brixOS's Linux getrandom (linux/system.mlx, System.randomLength), built for the host: up to 33554431 bytes all of what is asked, above it (32 MiB, 1 GiB, all ones) 33554431, as Linux gives a call"
+run 651_kernel_linux_getrandom_length_runtime "how much one call of brixOS's generator gives (random.mlx), built for the host: random_fill all of what is asked up to 4096 bytes and 4096 above, the Linux layer's getrandom the same with 65536, so that no call holds the kernel for long"
 run 652_kernel_vfs_attach_name_length_runtime "brixOS's tree (vfs.mlx, Vfs.attach), built for the host: names of 1, 10 and 59 bytes attached as entries, names of 0, 60, 100 and 255 bytes (ext2's and brixfs's lengths from the disk) refused with nothing written past the 64-byte entry"
 run 653_kernel_usb_mouse_descriptor_bounds_runtime "brixOS's USB mouse (hidmouse.mlx), built for the host: an ordinary mouse's descriptor read; constant fields whose size times count would wrap the report's fill to 2^64 - 8, 2^20 data fields of a bit, a field of 65 bits and a count of 4097 refused; x and y after 8000 bits of padding taken; the most padding a descriptor can say puts them far behind without a wrap, and a report is passed over there"
 run 654_kernel_ext2_file_size_bound_runtime "brixOS's ext2 (projects/brix/ext2.mlx, Ext2.sizeFits, which Ext2Volume.stub applies), built for the host: sizes up to 12 + per + per^2 + per^3 blocks fit and one byte more does not, for blocks of 1, 2 and 4 KiB; an i_size_high of 0xFFFFFFFF and 2^64-1 do not; a 4 GiB file in 1 KiB blocks does"
