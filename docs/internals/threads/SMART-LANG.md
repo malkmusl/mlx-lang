@@ -2107,7 +2107,7 @@ primitive it is given to:
 
 | The literal is an argument of | Its extent X |
 |---|---|
-| `s.spawn`, `s.spawnWith`, where the receiver is written as **the parameter of a scope literal S** (its name, or the sugar) | S: `scope` joins every task spawned on its scope before it returns |
+| `s.spawn`, where the receiver is written as **the parameter of a scope literal S** (its name, or the sugar) | S: `scope` joins every task spawned on its scope before it returns |
 | the same with any other receiver (a `*const Scope` parameter of the enclosing function, a field, a call's result, an alias `const t = s`) | **none**: the task may outlive this function's frame |
 | `task.parallel_for`, `parallel_for_at`, `parallel_try`, `parallel_range`, `parallel_reduce` | the call: it joins before it returns |
 | `p.stage`, where the receiver is the parameter of a pipeline literal P | P (`p.run` ends every stage before it returns, and P's body cannot outlive `pipeline`) |
@@ -2276,9 +2276,11 @@ context are IF 2.3. The compiler's part:
 - **No dynamic spawn.** A spawn needs a `*const Scope`, which exists
   only inside a scope literal and in functions handed one for the
   duration of a call.
-- **The automatic choice can be overridden (R1.13).** `scopeWith` and
-  `spawnWith` take `task.Options`: priority, core kind, memory domain,
-  a hard processor set, a deadline, the grain (IF 5.1); `Scope.thread`
+- **The automatic choice can be overridden (R1.13).** `scopeWith`
+  takes `task.Options`: priority, core kind, memory domain,
+  a hard processor set, a deadline, the grain (IF 5.1; a single task
+  takes none: `Scope.spawnWith` took them and did nothing with any, and
+  is gone); `Scope.thread`
   takes `std.thread.Options` (IF 5.2). They are plain values; the
   language adds nothing for them.
 - **No join deadlock** needs IF 5.1's join rule from the pool's first

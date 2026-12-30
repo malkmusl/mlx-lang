@@ -220,7 +220,7 @@ like any function's.
 | Function (module `std/src/task.mlx` unless said) | Block parameter | Extent of that block | Trusted | Other |
 |---|---|---|---|---|
 | `scope`, `scopeAll`, `scopeWith` | `body: @Scope(fn(*const Scope) -> !T)` | (the literal is the extent S of spawns on its parameter) | — | called exactly once; joins every task and thread of the scope before returning |
-| `Scope.spawn`, `Scope.spawnWith` | `body: @Task(fn() -> !T)` | S, when the receiver is written as the parameter of scope literal S (its name, or the sugar of SMART-LANG 5.1); none otherwise | `self` | context copied |
+| `Scope.spawn` | `body: @Task(fn() -> !T)` | S, when the receiver is written as the parameter of scope literal S (its name, or the sugar of SMART-LANG 5.1); none otherwise | `self` | context copied |
 | `Scope.thread` | `body: @Thread(fn() -> !T)` | none | `self` | context copied |
 | `parallel_for`, `parallel_for_at`, `parallel_try` | `body: @TaskEach(...)` | the call | `items` | `T` sendable (E7006); context in place |
 | `parallel_range` | `body: @TaskEach(fn(usize) -> void)` | the call | — | context in place |
@@ -295,9 +295,10 @@ method that takes `self: Self` consumes its receiver and is called as
 aarch64), but for `Channel` (std.sync has it) and `pipeline`; `Scope.thread`
 in step 22, on the pool. The types a call can
 tell need not be written (SMART-LANG 5): `s.spawn { ... }`,
-`task.parallel_for(xs) |*x| { ... }`. `spawnWith` takes a task's
-priority, kind, domain and affinity from its options; a deadline and a
-grain are the scope's, and one given there is not looked at.
+`task.parallel_for(xs) |*x| { ... }`. Options are a scope's
+(`scopeWith`): a deadline and a grain, which are kept to, and a priority, a kind of core, a domain and processors, which
+the pool does not go by yet. A single task has none: `Scope.spawnWith`,
+which took them for one task and did nothing with any, is gone.
 
 ```mlx
 pub const Error = error { Cancelled }
