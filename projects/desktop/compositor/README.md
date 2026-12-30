@@ -40,7 +40,21 @@ goes from the splash to the desktop with no text console in between.
   prism's colours glowing over the tint). They go to
   ~/.config/mlx/appearance.conf, which every app follows (std.ui.theme's
   accent and surfaces, the top bar, the dock, notifications); control's
-  Appearance page chooses the wallpaper and the colour.
+  Appearance page chooses the wallpaper and the colour. The first
+  background is made before the first frame. Every later one (another
+  wallpaper or colour, another size of the output) is made beside the
+  loop when the processor composes: reading, decoding and scaling a
+  wallpaper took the loop 270 to 320 ms in which nothing was read and
+  nothing drawn (a PNG of 1180 by 760 to 1920 by 1080), and its longest
+  turn is 2 ms now (20 ms on a loaded machine: the copy of the picture
+  that came). Until the new one is there the frames show the one they
+  have, stretched when the output's size changed; a change that follows
+  before it came gives the unfinished one up. It is a task of std.task
+  whose picture owns its pixels (`shared/picture.mlx`, which the locker
+  and the greeter can use for their backdrop), and the loop waits on its
+  wake beside its clients (`background` in the loop's counts).
+  `tests/1021_compositor_background_beside_runtime.mlx` holds it. With
+  the card's renderer backgrounds are made in place, as before.
 - Title bars are tinted glass: translucent (`title-opacity`, 84% by
   default) over what is behind them, blurred (`title-blur`), in the
   desktop's colours unless `border-color` names one; the focused window's

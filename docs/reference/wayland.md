@@ -624,6 +624,15 @@ rounded corners), whose loops a desktop of plain rectangles does not
 run; it also holds the choice between the two ways to the figures it is
 given (frames in tasks known as the slower ones: none in tasks but each
 sixteenth) and the tiles' work to going back when the loop ends.
+`tests/1021_compositor_background_beside_runtime.mlx` holds the
+background that is made beside the loop (another wallpaper, colour or
+size of the output; `background.mlx`, `shared/picture.mlx`): the frames
+keep the picture they have until the new one has come, which is byte for
+byte the one made in place, with its scheme; a file that is no picture
+or is gone, twenty changes a turn apart, the output resized meanwhile,
+the loop ending with one under way, the card's renderer (nothing beside
+the loop), and the blurred backdrop the locker and the greeter can ask
+for.
 `tests/290_compositor_commit_damage_runtime.mlx` commits random frames
 with their damage: the part copied must leave the surface with the pixels
 and the opacity of a whole copy, and nothing from outside the damage.

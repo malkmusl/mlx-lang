@@ -1,0 +1,179 @@
+// A picture of the desktop that is made beside a loop: the backdrop
+// (backdrop.mlx: the wallpaper scaled to cover a size, or the aurora of
+// the colours), with the scheme it gives, as a value that owns its pixels
+// and so can go from the task that made it to the loop that shows it.
+//
+// Reading a wallpaper's file, decoding it and scaling it takes a quarter
+// of a second and more (measured: 270 to 320 ms for a PNG of 1180 by 760
+// made to cover 1920 by 1080); done inside a loop's turn, nothing is read
+// and nothing drawn for that long. `begin` has it made by a task of
+// std.task's works (Works, Work(T)): the loop goes on with the picture it
+// has and takes the new one when it is posted. A picture asked for again
+// before the last one came cancels that one (a place's newest wins); it
+// is given up at the check point between the file and the scaling.
+//
+// std.png's Image cannot be such a value: its pixels are a plain address
+// with the allocator beside it, which a task may neither take in nor
+// give back (MLX-E7006).
+//
+// Who uses it: the compositor for its background
+// (compositor/background.mlx); the locker and the greeter can, for the
+// blurred backdrop behind their card (`backdropRequest`, `image`).
+//
+//     // the window's state, on the heap as every state of std.ui:
+//     works: task.Works
+//     backdrop: task.Work(picture.Picture)
+//     shown: picture.Picture                  // picture.none() until one came
+//     // once, after the host is made:
+//     work.attend(host, state.*.works.wake())
+//     // when the size is known, and when it changes:
+//     picture.begin(&state.*.backdrop, &state.*.works, picture.backdropRequest(environment, width, height))
+//     // in EVENT_WORK:
+//     while state.*.backdrop.has() {
+//         state.*.shown.deinit()
+//         state.*.shown = state.*.backdrop.take()
+//         ui_scheme.setFallback(&state.*.shown.scheme)
+//     }
+//     _ = state.*.backdrop.takeEnd()
+//     // drawing: the plain colour of the scheme while shown.width is 0,
+//     // then  var view = picture.image(&state.*.shown)
+//     //       canvas.drawImageRect(canvas, &view, x, y, side, side, 255)
+//     // in EVENT_CLOSED:  work.close(host, wake)  state.*.backdrop.cancel()
+//     //                   state.*.shown.deinit()
+const std = @import("std")
+const task = @import("std.task")
+const owned = @import("std.owned")
+const shared = @import("std.shared")
+const png = @import("std.png")
+const ui_scheme = @import("std.ui.scheme")
+const backdrop = @import("./backdrop.mlx")
+
+// What a picture is made of: the wallpaper's file (NUL-terminated, empty:
+// none, the colours make it), the colour chosen (0: the wallpaper's, else
+// the default), the size, and for a backdrop behind a card the blur's
+// radius (0: sharp) with how much of the brightness is kept (of 256).
+// Plain values: a task takes a copy.
+pub const Request = struct {
+    wallpaper: [256]u8
+    seed: u32
+    width: usize
+    height: usize
+    blur: usize
+    keep: u32
+}
+
+// The picture: `width` by `height` opaque pixels (0xAARRGGBB, rows
+// `width` apart), the scheme taken from it, and whether the wallpaper made
+// it (false: none was named, or its file could not be read or decoded,
+// and the colours did). Its pixels are its own: it is moved, not copied,
+// and `deinit` gives them back.
+pub const Picture = @noncopy(struct {
+    pixels: owned.List(u32)
+    width: usize
+    height: usize
+    scheme: ui_scheme.Scheme
+    wallpaper: bool
+
+    pub fn deinit(self: *Self) -> void {
+        self.*.pixels.deinit()
+        self.*.width = 0
+        self.*.height = 0
+    }
+})
+
+// No picture yet: nothing is allocated for it.
+pub fn none() -> Picture {
+    return Picture.{ .pixels = owned.List(u32).init(shared.heap), .width = 0, .height = 0, .scheme = ui_scheme.fromSeed(ui_scheme.DEFAULT_ACCENT), .wallpaper = false }
+}
+
+// The request for a size, sharp, as the compositor's background is.
+pub fn request(wallpaper: *const [256]u8, seed: u32, width: usize, height: usize) -> Request {
+    return Request.{ .wallpaper = wallpaper.*, .seed = seed, .width = width, .height = height, .blur = 0, .keep = 256 }
+}
+
+// The request for the backdrop of a full-screen surface of `width` by
+// `height` (the locker's, the greeter's), as backdrop.drawBackdrop makes
+// it: the wallpaper and the colour of the user's compositor.conf, a square
+// of a quarter of the screen's longer side, blurred and a little darker.
+// It is drawn scaled to that side, centred.
+pub fn backdropRequest(environment: [*][*]const u8, width: i32, height: i32) -> Request {
+    var config: backdrop.Config = undefined
+    backdrop.readConfig(environment, &config)
+    const side = if width > height { width } else { height }
+    const size = @intCast(usize, if side / 4 > 16 { side / 4 } else { 16 })
+    return Request.{ .wallpaper = config.wallpaper, .seed = config.seed, .width = size, .height = size, .blur = 6, .keep = 200 }
+}
+
+// The picture of a request, made here and now: on whatever thread calls,
+// which a task or a thread beside a loop should be. Error.Cancelled when
+// the task was cancelled before the scaling began; no memory is an error
+// as well. The pixels are the ones backdrop.make gives for the same
+// wallpaper, colour and size (and backdrop.blur after it).
+pub fn make(asked: *const Request) -> !Picture {
+    var made = none()
+    made.scheme = ui_scheme.fromSeed(if asked.*.seed != 0 { asked.*.seed } else { ui_scheme.DEFAULT_ACCENT })
+    const count = asked.*.width * asked.*.height
+    var index: usize = 0
+    while index < count {
+        try made.pixels.append(4278190080)
+        index += 1
+    }
+    made.width = asked.*.width
+    made.height = asked.*.height
+    if count == 0 { return @move(made) }
+    const allocator = std.heap.allocator()
+    const path: [*]const u8 = &asked.*.wallpaper
+    var image: png.Image = undefined
+    if path[0] != 0 && backdrop.load(path, allocator, &image) {
+        // (The decoded file goes back whether the rest was done or
+        // given up.)
+        const outcome: !void = scaled(&made, asked, &image)
+        png.deinit(&image)
+        try outcome
+        made.wallpaper = true
+    } else {
+        const scheme = made.scheme
+        backdrop.aurora(made.pixels.itemsMut().pointer, asked.*.width, asked.*.height, &scheme)
+    }
+    if asked.*.blur != 0 {
+        var work = owned.List(u32).init(shared.heap)
+        index = 0
+        while index < count {
+            try work.append(0)
+            index += 1
+        }
+        backdrop.blur(made.pixels.itemsMut().pointer, work.itemsMut().pointer, asked.*.width, asked.*.height, asked.*.blur, asked.*.keep)
+    }
+    return @move(made)
+}
+
+// The decoded wallpaper into the picture: its colours, unless one was
+// chosen, and its pixels covering the size. (A work that was asked again
+// meanwhile ends here, before the longer half.)
+fn scaled(made: *Picture, asked: *const Request, image: *const png.Image) -> !void {
+    try task.checkpoint()
+    if asked.*.seed == 0 { made.*.scheme = ui_scheme.fromImage(image.*.pixels, image.*.width, image.*.height, image.*.width) }
+    backdrop.cover(made.*.pixels.itemsMut().pointer, asked.*.width, asked.*.height, image)
+}
+
+// Has the picture of `asked` made beside the loop of `works` and posted
+// to `place`: the loop takes it when it has been woken (`place.has()`,
+// `place.take()`, then `place.takeEnd()`). What the place was making
+// before is cancelled, and nothing of it is taken.
+pub fn begin(place: *const task.Work(Picture), works: *const task.Works, asked: Request) -> void {
+    place.spawn(works) { return try make(&asked) }
+}
+
+// The picture as std.png's Image, for what draws one (std.ui.canvas's
+// drawImageRect). It is a view: the pixels stay the picture's, the image
+// is not to be given to png.deinit, and it is gone with the picture.
+pub fn image(shown: *Picture) -> png.Image {
+    var view: png.Image = undefined
+    // (The address alone: an Image holds no borrow, which is why the
+    // caller answers for the picture outliving it.)
+    unsafe { view.pixels = @ptrFromInt([*]u32, @intFromPtr(shown.*.pixels.itemsMut().pointer)) }
+    view.width = shown.*.width
+    view.height = shown.*.height
+    view.allocator = std.heap.allocator()
+    return view
+}

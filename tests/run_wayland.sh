@@ -58,7 +58,7 @@ done
 # against forged names, and the gate (the window lists, capture, the
 # session lock, data control, layer surfaces) for nobody's client and for
 # the compositor's own.
-for test in tests/268_compositor_damage_runtime.mlx tests/270_compositor_input_region_runtime.mlx tests/290_compositor_commit_damage_runtime.mlx tests/446_compositor_framebuffer_runtime.mlx tests/690_compositor_client_requests_runtime.mlx tests/703_compositor_title_counter_runtime.mlx tests/784_compositor_rights_runtime.mlx tests/1020_compositor_frame_tasks_runtime.mlx; do
+for test in tests/268_compositor_damage_runtime.mlx tests/270_compositor_input_region_runtime.mlx tests/290_compositor_commit_damage_runtime.mlx tests/446_compositor_framebuffer_runtime.mlx tests/690_compositor_client_requests_runtime.mlx tests/703_compositor_title_counter_runtime.mlx tests/784_compositor_rights_runtime.mlx tests/1020_compositor_frame_tasks_runtime.mlx tests/1021_compositor_background_beside_runtime.mlx; do
     if ! "$compiler" --quiet "$test" -o "$work/test" 2> "$work/errors"; then
         echo "FAIL (compile) $test"
         cat "$work/errors"
