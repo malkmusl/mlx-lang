@@ -1,0 +1,368 @@
+// Work beside a loop at its edges (std.task's Works and Work(T);
+// std/src/task.mlx, std/src/task/beside.mlx): what a review tried to
+// break.
+//
+//   - the end of a work is taken after its last value: a loop that asks
+//     `takeEnd` when nothing waits has had every value by then, however
+//     the task's last post and its end fall between the loop's
+//     questions; and it is told once;
+//   - a place that is cancelled ends what it holds at once, not when the
+//     next work is begun: a result nobody takes does not stay;
+//   - what a cancelled task still posts ends where it is posted, and a
+//     thousand works replaced while they post leave no value behind;
+//   - works closed by their own `close` are attended still when they are
+//     spawned on again: what a loop waits on is asked for each time
+//     (`task.waited`), and there is nothing to wait on before the first
+//     spawn and after a close;
+//   - work is begun from the delivery of another's result, fifty deep;
+//   - a work that fails after it posted: the values first, then the end
+//     and the failure;
+//   - a loop is never held up by what it begins: with every thread the
+//     pool may have in a wait, the next work is not run by the spawning
+//     call (it would sleep there) but waits for the first worker that
+//     comes back, and is delivered then;
+//   - works closed while some of their work waited for a thread: no
+//     place says `running` after the close, each has failed with
+//     Error.Cancelled, and each end is taken.
+const std = @import("std")
+const task = @import("std.task")
+const net = @import("std.net")
+
+const Failure = error { Broke }
+
+var made: @shared(u32) = 0
+var dropped: @shared(u32) = 0
+
+const Parcel = @noncopy(struct {
+    number: u32
+
+    pub fn make(number: u32) -> Self {
+        _ = @atomicRmw(u32, &made, add, 1, monotonic)
+        return Self.{ .number = number }
+    }
+
+    pub fn deinit(self: *Self) -> void { _ = @atomicRmw(u32, &dropped, add, 1, monotonic) }
+})
+
+fn madeNow() -> u32 { return @atomicLoad(u32, &made, acquire) }
+fn droppedNow() -> u32 { return @atomicLoad(u32, &dropped, acquire) }
+
+// The end after the last value, two thousand times: the body posts a few
+// and ends at once, the loop asks as a window does.
+fn endAfterLast() -> u8 {
+    var works = task.Works.init()
+    var place = task.Work(u32).init()
+    var round: u32 = 0
+    while round < 2000 {
+        const parts: u32 = 1 + round % 5
+        place.spawnWith(&works) |out| {
+            var at: u32 = 0
+            while at < parts {
+                try out.post(at)
+                at += 1
+            }
+        }
+        var taken: u32 = 0
+        var ended = false
+        const limit = std.time.monotonicNanoseconds() + 10000000000
+        while !ended {
+            // (No wait: the questions race the task on purpose.)
+            while place.has() {
+                if place.take() != taken { return 1 }
+                taken += 1
+            }
+            if place.takeEnd() {
+                ended = true
+                if taken != parts { return 2 }
+            }
+            if std.time.monotonicNanoseconds() > limit { return 3 }
+        }
+        if place.takeEnd() { return 4 }
+        if place.state() != task.WorkState.done { return 5 }
+        round += 1
+    }
+    place.deinit()
+    works.deinit()
+    return 0
+}
+
+fn untilEnded(comptime T: type, works: *task.Works, work: *const task.Work(T)) -> bool {
+    const limit = std.time.monotonicNanoseconds() + 10000000000
+    while work.state() == task.WorkState.running {
+        _ = works.wait(100)
+        if std.time.monotonicNanoseconds() > limit { return false }
+    }
+    return true
+}
+
+// A result that is never taken ends with the cancel, while the works go
+// on and nothing else is spawned.
+fn cancelEndsAtOnce() -> u8 {
+    var works = task.Works.init()
+    var place = task.Work(Parcel).init()
+    const before = droppedNow()
+    place.spawnWith(&works) |out| {
+        try out.post(Parcel.make(1))
+        try out.post(Parcel.make(2))
+        try out.post(Parcel.make(3))
+    }
+    if !untilEnded(Parcel, &works, &place) { return 1 }
+    if droppedNow() != before { return 2 }
+    place.cancel()
+    if droppedNow() != before + 3 { return 3 }
+    if place.state() != task.WorkState.idle || place.has() || place.takeEnd() { return 4 }
+    place.deinit()
+    works.deinit()
+    return 0
+}
+
+// Replaced while it posts: nothing of an older work is taken, and every
+// parcel that was made has ended when the works are closed.
+fn replacedWhilePosting() -> u8 {
+    var works = task.Works.init()
+    var place = task.Work(Parcel).init()
+    const madeBefore = madeNow()
+    const droppedBefore = droppedNow()
+    var round: u32 = 0
+    while round < 1000 {
+        const mine = round
+        place.spawnWith(&works) |out| {
+            var at: u32 = 0
+            while at < 64 {
+                try out.post(Parcel.make(mine))
+                at += 1
+            }
+        }
+        while place.has() {
+            var parcel = place.take()
+            if parcel.number != round { return 1 }
+        }
+        round += 1
+    }
+    place.cancel()
+    works.close()
+    if madeNow() - madeBefore != droppedNow() - droppedBefore { return 2 }
+    return 0
+}
+
+// What a loop of another module does with the works' token.
+fn attendedAcrossClose() -> u8 {
+    var works = task.Works.init()
+    var place = task.Work(u32).init()
+    const token = works.wake().token()
+    if task.waited(token) >= 0 { return 1 }
+    if task.posted(token) { return 2 }
+    var round: u32 = 0
+    while round < 3 {
+        place.spawn(&works) { return 7 }
+        const handle = task.waited(token)
+        if handle < 0 { return 3 }
+        const limit = std.time.monotonicNanoseconds() + 10000000000
+        var got = false
+        while !got {
+            if net.readable(task.waited(token), 100) && task.posted(token) {
+                while place.has() {
+                    if place.take() != 7 { return 4 }
+                    got = true
+                }
+            }
+            if std.time.monotonicNanoseconds() > limit { return 5 }
+        }
+        works.close()
+        if task.waited(token) >= 0 { return 6 }
+        if task.posted(token) { return 7 }
+        round += 1
+    }
+    place.deinit()
+    return 0
+}
+
+// Each result's delivery begins the next work.
+fn fromDelivery() -> u8 {
+    var works = task.Works.init()
+    var place = task.Work(u32).init()
+    var other = task.Work(u32).init()
+    place.spawn(&works) { return 0 }
+    var seen: u32 = 0
+    const limit = std.time.monotonicNanoseconds() + 20000000000
+    while seen < 50 {
+        _ = works.wait(100)
+        while place.has() {
+            const value = place.take()
+            if value != seen { return 1 }
+            seen += 1
+            // (On the place that delivered, and on another.)
+            if seen < 50 { place.spawn(&works) { return value + 1 } }
+            other.spawn(&works) { return value }
+        }
+        while other.has() { _ = other.take() }
+        if std.time.monotonicNanoseconds() > limit { return 2 }
+    }
+    place.deinit()
+    other.deinit()
+    works.deinit()
+    return 0
+}
+
+fn breaks() -> !void { return Failure.Broke }
+
+fn failsAfterPosts() -> u8 {
+    var works = task.Works.init()
+    var place = task.Work(u32).init()
+    place.spawnWith(&works) |out| {
+        try out.post(1)
+        try out.post(2)
+        try breaks()
+    }
+    var taken: u32 = 0
+    var ended = false
+    const limit = std.time.monotonicNanoseconds() + 10000000000
+    while !ended {
+        _ = works.wait(100)
+        while place.has() {
+            taken += place.take()
+        }
+        if place.takeEnd() { ended = true }
+        if std.time.monotonicNanoseconds() > limit { return 1 }
+    }
+    if taken != 3 { return 2 }
+    if place.state() != task.WorkState.failed { return 3 }
+    var named = false
+    const outcome: !void = place.failure()
+    match outcome {
+        Failure.Broke => { named = true }
+        else => {}
+    }
+    if !named { return 4 }
+    place.deinit()
+    works.deinit()
+    return 0
+}
+
+var began: @shared(u32) = 0
+
+fn naps() -> !u32 {
+    _ = @atomicRmw(u32, &began, add, 1, acq_rel)
+    try task.sleep(400000000)
+    return 1
+}
+
+// The pool of one worker (and the one more it brings for one that
+// blocks), all of them asleep; then one more work.
+fn neverHere() -> u8 {
+    var config = task.Config.default()
+    config.workers = 1
+    task.configure(config)
+    @atomicStore(u32, &began, 0, release)
+    var works = task.Works.init()
+    var a = task.Work(u32).init()
+    var b = task.Work(u32).init()
+    var c = task.Work(u32).init()
+    var d = task.Work(u32).init()
+    var quick = task.Work(u32).init()
+    var longest: usize = 0
+    var at: u32 = 0
+    while at < 4 {
+        const before = std.time.monotonicNanoseconds()
+        if at == 0 { a.spawn(&works) { return try naps() } }
+        if at == 1 { b.spawn(&works) { return try naps() } }
+        if at == 2 { c.spawn(&works) { return try naps() } }
+        if at == 3 { d.spawn(&works) { return try naps() } }
+        const took = std.time.monotonicNanoseconds() - before
+        if took > longest { longest = took }
+        // (Time for a worker to take it and fall asleep, where one is free.)
+        _ = std.time.sleepNanoseconds(20000000)
+        at += 1
+    }
+    // Not all four began: the pool has no more threads to give.
+    const asleep = @atomicLoad(u32, &began, acquire)
+    if asleep == 0 { return 1 }
+    const before = std.time.monotonicNanoseconds()
+    quick.spawn(&works) { return 5 }
+    const took = std.time.monotonicNanoseconds() - before
+    if took > longest { longest = took }
+    // A spawn is a few microseconds; a nap run in its place is 400 ms.
+    if longest > 200000000 { return 2 }
+    const limit = std.time.monotonicNanoseconds() + 20000000000
+    while !quick.has() {
+        _ = works.wait(100)
+        if std.time.monotonicNanoseconds() > limit { return 3 }
+    }
+    if quick.take() != 5 { return 4 }
+    works.close()
+    a.deinit()
+    b.deinit()
+    c.deinit()
+    d.deinit()
+    quick.deinit()
+    task.configure(task.Config.default())
+    return 0
+}
+
+fn sleeps() -> !u32 {
+    try task.sleep(60000000000)
+    return 1
+}
+
+fn wasCancelled(place: *const task.Work(u32)) -> bool {
+    var named = false
+    const outcome: !void = place.failure()
+    match outcome {
+        task.Error.Cancelled => { named = true }
+        else => {}
+    }
+    return named
+}
+
+// Works closed with more work than the pool had threads for: no place
+// says that it runs still, the one whose task slept and the one whose
+// task never came to run have failed alike, and each end is taken.
+fn closedUnrun() -> u8 {
+    var config = task.Config.default()
+    config.workers = 1
+    task.configure(config)
+    var works = task.Works.init()
+    var a = task.Work(u32).init()
+    var b = task.Work(u32).init()
+    var c = task.Work(u32).init()
+    var d = task.Work(u32).init()
+    a.spawn(&works) { return try sleeps() }
+    _ = std.time.sleepNanoseconds(10000000)
+    b.spawn(&works) { return try sleeps() }
+    _ = std.time.sleepNanoseconds(10000000)
+    c.spawn(&works) { return try sleeps() }
+    _ = std.time.sleepNanoseconds(10000000)
+    d.spawn(&works) { return try sleeps() }
+    _ = std.time.sleepNanoseconds(10000000)
+    works.close()
+    if a.state() != task.WorkState.failed || b.state() != task.WorkState.failed || c.state() != task.WorkState.failed || d.state() != task.WorkState.failed { return 1 }
+    if !wasCancelled(&a) || !wasCancelled(&b) || !wasCancelled(&c) || !wasCancelled(&d) { return 2 }
+    if !a.takeEnd() || !b.takeEnd() || !c.takeEnd() || !d.takeEnd() { return 3 }
+    if a.takeEnd() || d.takeEnd() { return 4 }
+    a.deinit()
+    b.deinit()
+    c.deinit()
+    d.deinit()
+    task.configure(task.Config.default())
+    return 0
+}
+
+pub fn main() -> u8 {
+    var step = endAfterLast()
+    if step != 0 { return 20 + step }
+    step = cancelEndsAtOnce()
+    if step != 0 { return 30 + step }
+    step = replacedWhilePosting()
+    if step != 0 { return 40 + step }
+    step = attendedAcrossClose()
+    if step != 0 { return 50 + step }
+    step = fromDelivery()
+    if step != 0 { return 60 + step }
+    step = failsAfterPosts()
+    if step != 0 { return 70 + step }
+    step = neverHere()
+    if step != 0 { return 80 + step }
+    step = closedUnrun()
+    if step != 0 { return 90 + step }
+    return 13
+}

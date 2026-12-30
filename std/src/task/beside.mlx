@@ -23,10 +23,12 @@
 // So a record is freed when two things are true: no Work names it any
 // more (the loop let it go, or began another in its place), and its job
 // has ended (restsKept). Whichever comes last is seen by the loop's
-// thread: at the next work it begins (reap), or at the engine's close,
-// which cancels every task and waits for each. A record that a Work
-// still names when its engine closes stays, with what was posted to it,
-// until that Work lets go.
+// thread: at the next work it begins or lets go (reap), or at the
+// engine's close, which cancels every task and waits for each. The
+// values of a work that was let go do not wait for that: they end at
+// once (letGo), and what its task still posts ends in `post`. A record
+// that a Work still names when its engine closes stays, with what was
+// posted to it, until that Work lets go.
 //
 // The wake is one object a loop waits on beside its other descriptors
 // (wake.mlx), made when a loop first asks for it. `posted` keeps a post
@@ -75,6 +77,8 @@ pub const Begun = struct {
     stopped: u32                // 1: cancelled, and nothing of it is delivered
     named: u32                  // 1: a Work names it (the loop's thread's)
     joined: u32                 // 1: its kept scope is closed (the loop's thread's)
+    told: u32                   // 1: the loop was told that it is over (the loop's thread's)
+    reserved: u32
     first: usize                // values posted and not taken, oldest first
     last: usize
     size: usize                 // a value's bytes
@@ -132,6 +136,8 @@ pub unsafe fn begin(of: usize, size: usize, drop: usize) -> usize {
     begun.*.stopped = 0
     begun.*.named = 1
     begun.*.joined = 0
+    begun.*.told = 0
+    begun.*.reserved = 0
     begun.*.first = 0
     begun.*.last = 0
     begun.*.size = size
@@ -140,11 +146,13 @@ pub unsafe fn begin(of: usize, size: usize, drop: usize) -> usize {
     return @intFromPtr(begun)
 }
 
-// The task of `begun`: queued for the pool, or run before this returns
-// where no thread is to be had for it (std without threads, a pool that
-// may start none). Its function gets the record's address as the place
-// of its result.
-pub noinline unsafe fn start(begun: usize, work: *const work_.Work) -> void { unsafe { run.push(&begunAt(begun).*.kept, work) } }
+// The task of `begun`: queued for the pool, and never run by the calling
+// thread while the pool has a worker, however busy they all are (the
+// loop is not held up by what it begins: it waits for the first worker
+// that is free). Only where no thread is to be had at all (std without
+// threads, a pool that may start none) it runs before this returns. Its
+// function gets the record's address as the place of its result.
+pub noinline unsafe fn start(begun: usize, work: *const work_.Work) -> void { unsafe { run.pushAside(&begunAt(begun).*.kept, work) } }
 
 // Whether a value posted to the work waits to be taken.
 pub fn waits(of: usize) -> bool {
@@ -176,33 +184,69 @@ pub unsafe fn taken(begun: usize, place: usize) -> void { give(place - HEAD, nod
 // posted before.
 pub fn stateOf(begun: usize) -> u32 { return @atomicLoad(u32, &begunAt(begun).*.state, acquire) }
 
+// Whether the work's task has ended and every value it posted was taken:
+// nothing more comes of it. True once for a work. (The state first: what
+// a task posts it posts before it says that it ended, so a list found
+// empty after that stays empty.)
+pub fn over(of: usize) -> bool {
+    const begun = begunAt(of)
+    if begun.*.told != 0 || stateOf(of) == RUNNING || waits(of) { return false }
+    begun.*.told = 1
+    return true
+}
+
 pub fn mistakeOf(begun: usize) -> u32 { return begunAt(begun).*.mistake }
 
-// No Work names `begun` from here on: it is cancelled, nothing of it is
-// delivered, and its record goes when its task has ended. (The loop does
-// not wait for that.)
+// No Work names `begun` from here on: it is cancelled, and nothing of it
+// is delivered. What was posted and not taken ends here, on the loop's
+// thread (a picture nobody looks at does not wait for the next work to
+// be begun); what its task posts from now on ends where it is posted.
+// The record goes when the task has ended: here when it has, otherwise
+// at the next work begun or let go, or at the engine's close. (The loop
+// does not wait for the task.)
 pub unsafe fn letGo(of: usize) -> void {
     const begun = begunAt(of)
     begun.*.named = 0
     unsafe { stop(begun) }
-    if begun.*.engine == 0 { unsafe { end(begun) } }
+    words.lockWord(lockOf(begun))
+    const node = begun.*.first
+    begun.*.first = 0
+    begun.*.last = 0
+    words.unlockWord(lockOf(begun))
+    unsafe { drain(begun, node) }
+    if begun.*.engine == 0 {
+        unsafe { end(begun) }
+    } else {
+        unsafe { reap(engineAt(begun.*.engine)) }
+    }
 }
 
-unsafe blocking(kernel) fn stop(begun: *Begun) -> void {
-    if @atomicRmw(u32, &begun.*.stopped, xchg, 1, seq_cst) == 0 { unsafe { run.cancelKept(&begun.*.kept) } }
-}
-
-// The record of a work nobody names goes: its task has ended, or is
-// waited for here.
-unsafe blocking(join) fn end(begun: *Begun) -> void {
-    if begun.*.joined == 0 { unsafe { run.closeKept(&begun.*.kept) } }
-    var node = begun.*.first
+// The values from `node` on end, and their memory goes back.
+unsafe fn drain(begun: *Begun, from: usize) -> void {
+    var node = from
     while node != 0 {
         const after = nodeAt(node).*.next
         if begun.*.drop != 0 { unsafe { @ptrFromInt(work_.Drop, begun.*.drop)(work_.placeOf(node + HEAD)) } }
         give(node, nodeSize(begun.*.size))
         node = after
     }
+}
+
+// (In a forked child the task is the parent's: there is no thread here
+// that a cancel could reach, and none to answer it. The child that goes
+// on to close the works is told so by the pool, as one that comes to the
+// end of a scope is.)
+unsafe blocking(kernel) fn stop(begun: *Begun) -> void {
+    if @atomicRmw(u32, &begun.*.stopped, xchg, 1, seq_cst) != 0 { return }
+    if !run.isHere(&begun.*.kept) { return }
+    unsafe { run.cancelKept(&begun.*.kept) }
+}
+
+// The record of a work nobody names goes: its task has ended, or is
+// waited for here.
+unsafe blocking(join) fn end(begun: *Begun) -> void {
+    if begun.*.joined == 0 { unsafe { run.closeKept(&begun.*.kept) } }
+    unsafe { drain(begun, begun.*.first) }
     give(@intFromPtr(begun), @sizeOf(Begun))
 }
 
@@ -223,8 +267,10 @@ unsafe fn reap(engine: *Engine) -> void {
 // The engine ends: every work of it is cancelled, and each task waited
 // for (one that waits in the kernel through std.task or std.sync was
 // woken by the cancel; one that computes ends at its next check point).
-// What a Work still names stays its own, with the values posted to it.
-pub unsafe blocking(join) fn close(of: usize) -> void {
+// What a Work still names stays its own, with the values posted to it;
+// one whose task never came to run (it waited for a thread of the pool)
+// has failed, with the error of the number `cancelled`.
+pub unsafe blocking(join) fn close(of: usize, cancelled: u32) -> void {
     const engine = engineAt(of)
     var at = engine.*.first
     while at != 0 {
@@ -239,6 +285,10 @@ pub unsafe blocking(join) fn close(of: usize) -> void {
             unsafe { end(begun) }
         } else {
             unsafe { run.closeKept(&begun.*.kept) }
+            if stateOf(@intFromPtr(begun)) == RUNNING {
+                begun.*.mistake = cancelled
+                @atomicStore(u32, &begun.*.state, FAILED, release)
+            }
             begun.*.joined = 1
             begun.*.engine = 0
             begun.*.next = 0
@@ -302,15 +352,25 @@ pub unsafe fn room(begun: usize) -> usize {
     return take(nodeSize(begunAt(begun).*.size)) + HEAD
 }
 
+// (Whether the work was cancelled is asked under the record's word, as
+// letGo empties the list under it: a value is in the list before the
+// loop let go, and ended by it, or ends here.)
 pub unsafe fn post(begun: usize, place: usize) -> void {
     const own = begunAt(begun)
     const node = place - HEAD
     nodeAt(node).*.next = 0
     nodeAt(node).*.reserved = 0
     words.lockWord(lockOf(own))
-    if own.*.last == 0 { own.*.first = node } else { nodeAt(own.*.last).*.next = node }
-    own.*.last = node
+    const stopped = @atomicLoad(u32, &own.*.stopped, seq_cst) != 0
+    if !stopped {
+        if own.*.last == 0 { own.*.first = node } else { nodeAt(own.*.last).*.next = node }
+        own.*.last = node
+    }
     words.unlockWord(lockOf(own))
+    if stopped {
+        unsafe { drain(own, node) }
+        return
+    }
     signal(own)
 }
 
