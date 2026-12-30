@@ -11,7 +11,9 @@
 #   - link_check at the linker's edges (weak symbols, relocations,
 #     sections of the kinds gcc writes), each program run;
 #   - what mlx-ld leaves when it fails, the disk is full or an input
-#     changes under it, and how little memory it takes.
+#     changes under it, and how little memory it takes;
+#   - the program's own addresses are in its file, constants in a segment
+#     only read, and what mlx-ld says of its parts.
 #
 #   tools/check_link.sh [compiler]
 set -euo pipefail
@@ -546,6 +548,55 @@ EOF_C
     bss_size=$(stat -c %s "$work/bss")
     (( bss_size < 1048576 )) || fail "a program with 16 MiB of zero data is $bss_size bytes"
     echo "ok   zero data is in memory only, not in the file"
+
+    # The program is at a fixed address: the addresses of its own functions
+    # and variables that data holds are in the file, those of a library's
+    # are not (0 until the start). Data nobody writes is in a segment that
+    # is only read: writing there ends the program.
+    cat > "$work/words.c" <<'EOF_C'
+#include <stdio.h>
+#include <unistd.h>
+int own = 6;
+static int add(int x) { return x + own; }
+int (*mine)(int) = add;
+int *variable = &own;
+int (*theirs)(void) = getpid;
+const int constants[4] = { 11, 12, 13, 14 };
+int main(int argc, char **argv) {
+    if (argc > 1) *(volatile int *)&constants[1] = 5;
+    printf("%d %d %d %d\n", mine(1), *variable, theirs() == getpid(), constants[2]);
+    return 0;
+}
+EOF_C
+    (cd "$work" && gcc -c -fPIE -O1 words.c && ./mlx-ld -o words words.o) || fail "mlx-ld does not link words.o"
+    [[ "$("$work/words")" == "7 6 1 13" ]] || fail "words prints '$("$work/words")'"
+    status=0
+    { "$work/words" write; } > /dev/null 2>&1 || status=$?
+    [[ $status == 139 ]] || fail "a program that writes its constants exits $status, not by a segmentation fault"
+    if command -v readelf > /dev/null && command -v nm > /dev/null; then
+        readelf -SW "$work/words" > "$work/words.sections"
+        addressof() { nm "$work/words" | awk -v name="$1" '$3 == name { print "0x" $1 }'; }
+        # inFile NAME: the word at the variable NAME in the program's file.
+        inFile() {
+            local address offset start
+            address=$(addressof "$1")
+            read -r start offset < <(sed 's/^ *\[ *[0-9]*\]//' "$work/words.sections" | awk '$1 == ".data" { print "0x" $3, "0x" $4 }')
+            word $((address - start + offset)) 8 "$work/words"
+        }
+        [[ $(inFile mine) == $(($(addressof add))) && $(inFile variable) == $(($(addressof own))) ]] || fail "the address of the program's own function or variable is not in its file"
+        [[ $(inFile theirs) == 0 ]] || fail "the address of a library's function is in the file"
+        grep -qE ' \.rodata +PROGBITS .* A +0 ' "$work/words.sections" || fail "the program's constants are not in a section only read"
+    fi
+    echo "ok   the program's own addresses are in its file, its constants in a segment only read"
+
+    # What stays and what went, on the standard output: nothing goes of
+    # objects that are not divided into parts.
+    (cd "$work" && ./mlx-ld -o words.why --why-live=add --print-gc-sections words.o > why.out) || fail "mlx-ld does not link with --why-live and --print-gc-sections"
+    grep -q '^        0           0 bytes: functions nobody refers to$' "$work/why.out" || fail "--print-gc-sections says something went of an undivided object: $(head -3 "$work/why.out")"
+    grep -q '^add: not in the program, or of an object that is not divided into parts$' "$work/why.out" || fail "--why-live says otherwise of an undivided object: $(tail -3 "$work/why.out")"
+    (cd "$work" && ./mlx-ld -o words.all --no-gc-sections words.o) || fail "mlx-ld does not link with --no-gc-sections"
+    cmp -s "$work/words" "$work/words.why" && cmp -s "$work/words" "$work/words.all" || fail "the reports, or keeping all of undivided objects, change the program"
+    echo "ok   --why-live, --print-gc-sections and --no-gc-sections"
 else
     echo "skip gcc objects: no gcc"
 fi

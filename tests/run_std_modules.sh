@@ -211,6 +211,11 @@
 #                                       more digits than a word holds
 #   tests/795_linker_damaged_object_runtime.mlx  mlx-ld's reader: objects
 #                                       that say sizes no program has
+#   tests/927_linker_parts_runtime.mlx  mlx-ld and objects divided into
+#                                       parts: what the program has of them
+#   tests/928_object_parts_runtime.mlx  an object divided into parts, as
+#                                       mlx-cc writes it, and what is
+#                                       wrong with one that is not sound
 #   tests/392_demangle_runtime.mlx     std.demangle: C++ names as c++filt
 #                                       writes them, and mlx-cc's own
 #   tests/413_git_runtime.mlx          std.git: names, deltas, commits, the
@@ -795,7 +800,9 @@ run 948_damaged_web_fonts_runtime "fonts with offsets below 0, an element that e
 run 790_wide_saturating_runtime "+| -| *| <<| of u64, i64, usize and isize stop at the type's bounds at run time as at compile time"
 run 794_http_cache_wide_numbers_runtime "the port's HTTP cache with an Age of 26 digits, and entries whose lengths and times wrap round 2^64: no entry, the fresh one stays"
 run 794_outside_numbers_runtime "a Strict-Transport-Security max-age of more digits than a word holds, and one past the last moment there is"
+run 927_linker_parts_runtime "two objects divided into parts, linked and run: what main, the init functions and what is kept refer to and nothing else, one of two weak definitions, equal literals once, the program's own addresses in its file and in a segment only read, the symbols and lines of what is there; the same as a unit and with everything kept, the reports; objects that are divided wrongly refused"
 run 795_linker_damaged_object_runtime "objects whose sections, symbols and relocations say sizes, alignments and places of 2^63 and 2^64 - 1: refused by the linker, a sound one read"
+run 928_object_parts_runtime "an object divided into parts goes through its file and back; bytes, labels and references in no part, parts one over the other and references past their part are each found"
 run 376_http_auth_runtime "HTTP authentication: challenges told apart, Basic tokens, Digest responses (RFC 2617's example) and Authorization values"
 run 377_http_cookies_runtime "cookies read with libsoup's rules, written back and matched; a jar's policies, SameSite, prefixes, expiry, third parties and cookies.txt"
 run 378_http_hsts_runtime "HSTS: Strict-Transport-Security read strictly, policies and their expiry, an enforcer's hosts and subdomains, its changes and file"

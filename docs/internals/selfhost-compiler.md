@@ -1481,23 +1481,38 @@ undefined) and its relocations (the x86_64 ABI's `R_X86_64_64`, `PC32`,
 `PLT32` and the `GOTPCREL` family), writes the standard ELF64 `ET_REL`
 file from them and reads one back, gcc's included (the allocated
 sections kept by kind, `.eh_frame` and the notes dropped, a common
-symbol given zero data of its own). `archive.mlx` reads and writes `ar`
+symbol given zero data of its own; data without the write flag is
+`.rodata`). An object may be divided into parts: every function,
+variable, table and literal is one, with a symbol that has its size, and
+in `st_other` its alignment and whether an equal one may take its place;
+no reference leaves a part but by another part's symbol, and the section
+`.mlx_parts` (not loaded) says so and names the parts that stay whoever
+refers to them. `archive.mlx` reads and writes `ar`
 archives as GNU ar makes them, long names through the `//` member;
 `compiler/cc/ar.mlx` is `mlx-ar` on top of it.
 
 `link.mlx` takes objects and archives (a member is included once a
 symbol it defines is needed, until nothing more is), resolves the global
 symbols (a strong definition over a weak one, two strong ones an
-error), and places everything: `_start` first, then every object's code
-(16-byte aligned), the data sections as entries of the data area. A
-relative reference to a function or variable of the program is patched
+error), finds the parts the program needs (`link_parts.mlx`) and places
+them: `_start` first, then every object's code, the data nobody writes
+(`.rodata`, literals) in a segment that is only read, the rest in the data
+area. What refers to a part and so keeps it begins at `main`, the init
+and exit functions, the parts an object says stay and every object that
+is not divided, whose sections are a part each; one of several weak
+definitions is taken, and what only the others refer to is left out with
+them; equal literals are placed once. The parts keep the order of the
+objects and of their places in them. A relative reference to a function or variable of the program is patched
 to its distance; one to a name no object defines is an import: a call
 goes to a stub (`jmp [rip + GOT slot]`) and a `lea` of its address
 becomes a `mov` from the slot; a GOT-relative reference to a name of the
 program reads a word of the data area. The addresses held by data
-(`R_X86_64_64`) and those words are written at start by `__mlxcc_init`,
-which the linker generates and which then calls the objects'
-`.init_array` functions; `_start` calls it before `main(argc, argv,
+(`R_X86_64_64`) and those words are in the file, for the program is at a
+fixed address: the pages of its tables stay the file's, shared and given
+back like any other. Those of imports are written at start by
+`__mlxcc_init` (a table that holds one is in the data for that), which
+the linker generates and which then calls the objects' `.init_array`
+functions; `_start` calls it before `main(argc, argv,
 envp)` and exits with main's result. The program is then
 `elf64_dynamic`'s, with the libraries and the interpreter the caller
 names.
@@ -1514,7 +1529,10 @@ The linker holds neither its input nor its output in memory (Voyager's:
 - `link.mlx` goes through the objects once for each thing that must be
   known before the next can be: names, placement, definitions,
   relocations (imports, stubs, GOT words), then the image, an object's
-  code relocated in the buffer it is written from.
+  code and data relocated in the buffer they are written from.
+- `link_parts.mlx` looks through a divided object's parts when it is
+  their turn, all that wait in one object at once. A part is 16 bytes in
+  memory, a symbol of such an object 4 (the number of its part).
 - `link_tables.mlx` writes `.symtab`, `.strtab` and `.mlx_lines` from the
   objects' own records, in a pass more. (`.mlx_tasks` is mlx4's own
   executables': an object says nothing of its block literals yet.)
@@ -1539,6 +1557,15 @@ and a crash report that names it. None leaves a program. An archive that
 was cut short before is refused too: what its lost members defined would
 be taken for imports. So is a section aligned to more than 1 GiB.
 
+Whether an object divided into parts is what `relocatable.mlx` says one is,
+`parts_check.mlx` tells (`parts_check OBJECT.o...`): every byte, label and
+reference in a part, no two parts at one place, no reference by a section or
+past the part it names. `tools/check_cc.sh` and `tools/check_cpp.sh` hold the
+object of every test program of mlx-cc to it;
+`tests/928_object_parts_runtime.mlx` writes a sound object, reads it back with
+the sizes, alignments and literals it had, and gives the check one with each
+mistake.
+
 `relocatable.read`, the object model's own reader, refuses an object whose
 numbers no program has: a size, a place or a distance of more than 2^40 bytes,
 an alignment that is no power of two or more than 2^30.
@@ -1551,6 +1578,17 @@ values gave wrapped offsets. The linker reads its inputs through
 `link_input.read` instead, which this test does not call: that one checks that
 a section's contents lie within the file and that an alignment is at most
 1 GiB.
+
+`mlx-ld --print-gc-sections` says how many parts a program goes without
+(copies of a definition it has, what nobody refers to, equal literals),
+of how many bytes, and names the largest; `--why-live=NAME` what refers
+to a part, what refers to that, back to where it begins;
+`--no-gc-sections` links everything, to compare.
+`tests/927_linker_parts_runtime.mlx` links two divided objects
+made in the test and runs the program: what is there and what is not, the
+addresses in the file, the literals, the symbol and line tables, the
+reports, the same as a unit, and objects refused whose parts overlap, go
+past their section or refer to no part.
 
 The encoder gives the linker `restart` (its own code, half a million
 instructions for a large program, comes in pieces) and `appendBytes`
