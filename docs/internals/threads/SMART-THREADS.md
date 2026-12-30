@@ -6255,7 +6255,8 @@ same bytes. *Tests*: runs `thread_two_ends`, `thread_stop_deadline`
   a program that has none of them keeps its bytes; one with std's heap
   keeps its code, with its variables 16 bytes lower (a hook was an
   optional function); one with std.crash's handler has 584 bytes more,
-  the report's words for a thread.
+  the report's words for a thread, and one with raw threads another
+  kilobyte (shared/ends' hooks, with their messages).
   `mlx4 --report=threads` lists no place of std's for a thread that
   allocates, and lists none for a task that does.
 - **Turns.** E7015 refused `std.thread.Turns` in a thread's own code, for
