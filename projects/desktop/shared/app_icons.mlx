@@ -1,0 +1,438 @@
+// The icons of apps (apps.mlx's list) made beside a loop: the launcher
+// shows its window at once, each app as a tile with its letter, and each
+// icon comes into its tile when it is there. Reading, inflating and
+// scaling the icons of a hundred and forty apps takes a third of a
+// second (measured: 315 to 360 ms); done in the loop's turn, nothing is
+// typed and nothing shown for that long.
+//
+//     // once, before the panel runs (the program's works):
+//     panel_module.watchWork(panel, task.waited, task.posted, works.wake().token())
+//     // when the list was scanned, and when it changed:
+//     _ = app_icons.begin(apps, &works, environment, size)
+//     // in EVENT_WORK:
+//     if app_icons.worked(apps) { panel.*.dirty = true }
+//     // drawing: apps_module.hasIcon(app, size) ? the picture : the letter
+//     // when the program goes:  app_icons.close()
+//
+// One task makes the icons of one asking, in two rounds. First the ones
+// that are in the cache, every one of them, so that what was shown
+// before is shown again within a few milliseconds; then the others, each
+// read from its PNG file, scaled, posted, and written into the cache for
+// the next time. Asking again (the list changed) ends the task at the
+// icon it is at and starts one for the new list: the newest list wins.
+//
+// The cache: $XDG_CACHE_HOME/mlx/icons (~/.cache/mlx/icons), a file an
+// icon and size, named by the MD5 of the icon file's path and the size,
+// holding the scaled pixels with the icon file's size and time of change
+// in front: another file under the same name, or the same one changed,
+// is read anew. A cache file is written whole (std.fs.replaceFile) and
+// believed only when its length and its head are right; it holds
+// nothing that is not in the icon's file. Without a cache directory the
+// icons are just made each time.
+//
+// What goes to the task is bytes (the icon names with their places in
+// the list, the directories icons are looked for in), what comes back
+// are pixels that own their memory: the list itself and std.png's Image
+// stay on the loop's thread (a task may take in neither, MLX-E7006).
+// The place of the task is a variable of the module, as thumbs.mlx's is:
+// a program has one list of apps.
+const std = @import("std")
+const task = @import("std.task")
+const owned = @import("std.owned")
+const shared = @import("std.shared")
+const xdg = @import("std.xdg")
+const png = @import("std.png")
+const md5 = @import("std.md5")
+const apps_module = @import("./apps.mlx")
+
+const Apps = apps_module.Apps
+const Path = apps_module.Path
+
+// An icon made: the app's place in the list (and which asking it was
+// for), `size` x `size` pixels (none: no file of it could be read, the
+// letter stays), and the file it was read from.
+pub const Icon = @noncopy(struct {
+    app: u32
+    asking: u32
+    size: u32
+    cached: bool
+    pixels: owned.List(u32)
+    file: owned.List(u8)
+
+    pub fn deinit(self: *Self) -> void {
+        self.*.pixels.deinit()
+        self.*.file.deinit()
+    }
+})
+
+var making: task.Work(Icon) = task.Work(Icon).init()
+// Which asking is the newest (the loop's thread alone counts and reads
+// it: what an older task posted is not taken into the list).
+var asking: u32 = 0
+var running: bool = false
+// How many icons came from the cache and how many were made, since the
+// last begin() (for a log line, and for the tests).
+var fromCache: usize = 0
+var fromFiles: usize = 0
+
+const MAGIC: u32 = 0x49584C4D
+const HEAD: usize = 24
+
+// ---------------------------------------------------------------------------
+// Bytes for the task
+
+fn addByte(bytes: *owned.List(u8), byte: u8) -> bool {
+    const appended: shared.AllocError!void = bytes.*.append(byte)
+    match appended {
+        shared.AllocError.OutOfMemory => { return false }
+        else => { return true }
+    }
+}
+
+fn addNumber(bytes: *owned.List(u8), value: usize, width: usize) -> bool {
+    var index: usize = 0
+    while index < width {
+        if !addByte(bytes, @intCast(u8, (value >> @intCast(u6, index * 8)) & 255)) { return false }
+        index += 1
+    }
+    return true
+}
+
+// `text` with its length (two bytes) in front.
+fn addText(bytes: *owned.List(u8), text: []const u8) -> bool {
+    if text.length > 65535 || !addNumber(bytes, text.length, 2) { return false }
+    for byte in text {
+        if !addByte(bytes, byte) { return false }
+    }
+    return true
+}
+
+fn numberAt(bytes: []const u8, at: usize, width: usize) -> usize {
+    var value: usize = 0
+    var index: usize = 0
+    while index < width {
+        value |= @intCast(usize, bytes[at + index]) << @intCast(u6, index * 8)
+        index += 1
+    }
+    return value
+}
+
+// The text at `at` (its length in front) and `at` moved past it; ""
+// with `at` at the end when the bytes are short.
+fn textAt(bytes: []const u8, at: *usize) -> []const u8 {
+    if at.* + 2 > bytes.length {
+        at.* = bytes.length
+        return ""
+    }
+    const length = numberAt(bytes, at.*, 2)
+    const start = at.* + 2
+    if start + length > bytes.length {
+        at.* = bytes.length
+        return ""
+    }
+    at.* = start + length
+    return bytes[start..start + length]
+}
+
+// ---------------------------------------------------------------------------
+// The task
+
+fn pathText(path: *Path) -> []const u8 {
+    const bytes: [*]const u8 = unsafe { @ptrCast([*]const u8, path) }
+    return bytes[0..path.*.length]
+}
+
+fn decimal(path: *Path, value: usize) -> void {
+    var digits: [24]u8 = undefined
+    const bytes: [*]u8 = &digits
+    apps_module.pathAdd(path, bytes[0..std.text.appendUnsigned(bytes, 0, 24, value)])
+}
+
+// The file of icon `name` into `file`: the name itself when it is a
+// path, else the first of the theme's sizes that is there in one of
+// `directories` (texts one after the other), else the pixmaps'. False
+// when there is none.
+fn resolve(name: []const u8, directories: []const u8, file: *Path) -> bool {
+    apps_module.pathClear(file)
+    if name.length == 0 { return false }
+    if name[0] == 47 {
+        apps_module.pathAdd(file, name)
+        return std.fs.exists(apps_module.pathEnd(file))
+    }
+    var at: usize = 0
+    while at < directories.length {
+        const base = textAt(directories, &at)
+        if base.length == 0 { continue }
+        var index: usize = 0
+        while index < 10 {
+            const pixels = apps_module.iconSizeAt(index)
+            apps_module.pathClear(file)
+            apps_module.pathAdd(file, base)
+            apps_module.pathAdd(file, "/icons/hicolor/")
+            decimal(file, pixels)
+            apps_module.pathAdd(file, "x")
+            decimal(file, pixels)
+            apps_module.pathAdd(file, "/apps/")
+            apps_module.pathAdd(file, name)
+            apps_module.pathAdd(file, ".png")
+            if std.fs.exists(apps_module.pathEnd(file)) { return true }
+            index += 1
+        }
+    }
+    apps_module.pathClear(file)
+    apps_module.pathAdd(file, "/usr/share/pixmaps/")
+    apps_module.pathAdd(file, name)
+    apps_module.pathAdd(file, ".png")
+    return std.fs.exists(apps_module.pathEnd(file))
+}
+
+// Where the cache keeps the icon of `file` at `size`.
+fn cacheFile(cache: []const u8, file: *Path, size: usize, into: *Path) -> void {
+    apps_module.pathClear(into)
+    apps_module.pathAdd(into, cache)
+    apps_module.pathAdd(into, "/")
+    var hex: [32]u8 = undefined
+    md5.md5Hex(pathText(file), &hex)
+    const bytes: [*]u8 = &hex
+    apps_module.pathAdd(into, bytes[0..32])
+    apps_module.pathAdd(into, "-")
+    decimal(into, size)
+    apps_module.pathAdd(into, ".icon")
+}
+
+fn ownedCopy(text: []const u8, into: *owned.List(u8)) -> !void {
+    for byte in text { try into.*.append(byte) }
+}
+
+// The cached pixels of `file` at `size` into `icon`, when the cache has
+// them for the file as it is now (`status`). False: not there, or not to
+// be believed.
+fn readCached(cache: []const u8, file: *Path, status: *const std.fs.Stat, size: usize, icon: *Icon) -> !bool {
+    if cache.length == 0 { return false }
+    var kept: Path = undefined
+    cacheFile(cache, file, size, &kept)
+    const read = std.fs.readFileAlloc(apps_module.pathEnd(&kept), std.heap.allocator())
+    if read == null { return false }
+    var contents = read.?
+    const bytes = contents.items[0..contents.length]
+    var good = bytes.length == HEAD + size * size * 4
+    good = good && numberAt(bytes, 0, 4) == @intCast(usize, MAGIC) && numberAt(bytes, 4, 4) == size
+    good = good && numberAt(bytes, 8, 8) == @bitCast(usize, status.*.size) && numberAt(bytes, 16, 8) == @bitCast(usize, status.*.modifiedSeconds)
+    if good {
+        var at: usize = HEAD
+        while at < bytes.length {
+            const added: shared.AllocError!void = icon.*.pixels.append(@intCast(u32, numberAt(bytes, at, 4)))
+            match added {
+                shared.AllocError.OutOfMemory => {
+                    contents.deinit()
+                    return shared.AllocError.OutOfMemory
+                }
+                else => {}
+            }
+            at += 4
+        }
+    }
+    contents.deinit()
+    return good
+}
+
+// The pixels of `icon` into the cache for `file` as it is now. (Not
+// written: the icon is made again the next time.)
+fn writeCached(cache: []const u8, file: *Path, status: *const std.fs.Stat, size: usize, icon: *const Icon) -> void {
+    if cache.length == 0 { return }
+    var bytes = owned.List(u8).init(shared.heap)
+    var whole = addNumber(&bytes, @intCast(usize, MAGIC), 4) && addNumber(&bytes, size, 4)
+    whole = whole && addNumber(&bytes, @bitCast(usize, status.*.size), 8) && addNumber(&bytes, @bitCast(usize, status.*.modifiedSeconds), 8)
+    for word in icon.*.pixels.items() {
+        whole = whole && addNumber(&bytes, @intCast(usize, word), 4)
+    }
+    if whole {
+        var kept: Path = undefined
+        cacheFile(cache, file, size, &kept)
+        // (384 = 0600. A file left half by a full disk is not believed:
+        // its length is wrong.)
+        _ = std.fs.replaceFile(apps_module.pathEnd(&kept), bytes.items().pointer, bytes.items().length, 384)
+    }
+    bytes.deinit()
+}
+
+// The icon of `file` read, inflated and scaled to `size` into `icon`.
+// False when the file is no picture that can be read.
+fn readIcon(file: *Path, size: usize, icon: *Icon) -> !bool {
+    const allocator = std.heap.allocator()
+    var image: png.Image = undefined
+    if png.loadFile(&image, apps_module.pathEnd(file), allocator) != png.Status.ok { return false }
+    var scaled: png.Image = undefined
+    const status = png.scale(&scaled, &image, size, size, allocator)
+    png.deinit(&image)
+    if status != png.Status.ok { return false }
+    var index: usize = 0
+    var whole = true
+    while index < size * size && whole {
+        const added: shared.AllocError!void = icon.*.pixels.append(scaled.pixels[index])
+        match added {
+            shared.AllocError.OutOfMemory => { whole = false }
+            else => {}
+        }
+        index += 1
+    }
+    png.deinit(&scaled)
+    if !whole { return shared.AllocError.OutOfMemory }
+    return true
+}
+
+fn emptyIcon(app: usize, mine: u32, size: usize) -> Icon {
+    return Icon.{ .app = @intCast(u32, app), .asking = mine, .size = @intCast(u32, size), .cached = false, .pixels = owned.List(u32).init(shared.heap), .file = owned.List(u8).init(shared.heap) }
+}
+
+// In a task: the icons `request` names (see begin), posted one by one.
+fn make(request: *const owned.List(u8), out: *const task.Port(Icon)) -> !void {
+    const bytes = request.*.items()
+    if bytes.length < 8 { return }
+    const mine = @intCast(u32, numberAt(bytes, 0, 4))
+    const size = numberAt(bytes, 4, 4)
+    var at: usize = 8
+    const cache = textAt(bytes, &at)
+    const directories = textAt(bytes, &at)
+    // What the cache has, all of it first. (The places of the others'
+    // records are kept for the second round.)
+    var others = owned.List(u32).init(shared.heap)
+    var file: Path = undefined
+    var status: std.fs.Stat = undefined
+    while at + 4 <= bytes.length {
+        const record = at
+        const app = numberAt(bytes, at, 4)
+        at += 4
+        const name = textAt(bytes, &at)
+        var icon = emptyIcon(app, mine, size)
+        var found = false
+        if resolve(name, directories, &file) && std.fs.status(apps_module.pathEnd(&file), &status) == 0 {
+            found = try readCached(cache, &file, &status, size, &icon)
+            if found {
+                icon.cached = true
+                try ownedCopy(pathText(&file), &icon.file)
+                try out.post(@move(icon))
+            } else {
+                icon.deinit()
+                try others.append(@intCast(u32, record))
+            }
+        } else {
+            // (No file: the letter stays, and the loop knows it was
+            // looked for.)
+            try out.post(@move(icon))
+        }
+    }
+    for record in others.items() {
+        try task.checkpoint()
+        var place = @intCast(usize, record)
+        const app = numberAt(bytes, place, 4)
+        place += 4
+        const name = textAt(bytes, &place)
+        var icon = emptyIcon(app, mine, size)
+        if resolve(name, directories, &file) && std.fs.status(apps_module.pathEnd(&file), &status) == 0 {
+            const read = try readIcon(&file, size, &icon)
+            if read {
+                try ownedCopy(pathText(&file), &icon.file)
+                writeCached(cache, &file, &status, size, &icon)
+            } else {
+                icon.pixels.clear()
+            }
+        }
+        try out.post(@move(icon))
+    }
+    others.deinit()
+}
+
+// ---------------------------------------------------------------------------
+// The loop's side
+
+// Has the icon of every app that can be started and has none at `size`
+// yet made by a task of `works` (see the header); an asking before it
+// that still runs is ended. False when nothing was started (no such app,
+// or no memory): nothing comes then.
+pub fn begin(apps: *Apps, works: *const task.Works, environment: [*][*]const u8, size: usize) -> bool {
+    asking += 1
+    fromCache = 0
+    fromFiles = 0
+    var request = owned.List(u8).init(shared.heap)
+    var whole = addNumber(&request, @intCast(usize, asking), 4) && addNumber(&request, size, 4)
+    // The cache's directory, made now (448 = 0700): the task only writes
+    // files into it.
+    var cache: Path = undefined
+    const cache_bytes: [*]u8 = &cache.bytes
+    cache.length = xdg.path(environment, xdg.CACHE, "/mlx/icons", cache_bytes, 1000)
+    if cache.length > 0 && !std.fs.makeDirectories(pathText(&cache), 448) { cache.length = 0 }
+    whole = whole && addText(&request, pathText(&cache))
+    // The directories icons are looked for in, as texts in one text.
+    var directories = owned.List(u8).init(shared.heap)
+    var base: Path = undefined
+    var index: usize = 0
+    while apps_module.dataDirectory(apps, index, &base) {
+        if base.length > 0 { whole = whole && addText(&directories, pathText(&base)) }
+        index += 1
+    }
+    whole = whole && addText(&request, directories.items())
+    directories.deinit()
+    var wanted: usize = 0
+    index = 0
+    while index < apps.*.count {
+        const app = apps_module.appAt(apps, index)
+        if apps_module.iconWanted(app, size) {
+            whole = whole && addNumber(&request, index, 4) && addText(&request, apps_module.iconNameOf(app))
+            wanted += 1
+        }
+        index += 1
+    }
+    if !whole || wanted == 0 {
+        // (Nothing to make: an older asking's task is for a list that is
+        // gone.)
+        making.cancel()
+        running = false
+        request.deinit()
+        return false
+    }
+    running = true
+    making.spawnWith(works) |out| { try make(&request, out) }
+    return true
+}
+
+// In EVENT_WORK: the icons that came go into the list. Whether one did,
+// or the asking ended: the tiles are drawn again then.
+pub fn worked(apps: *Apps) -> bool {
+    var came = false
+    while making.has() {
+        var icon = making.take()
+        if icon.asking == asking && @intCast(usize, icon.app) < apps.*.count {
+            const app = apps_module.appAt(apps, @intCast(usize, icon.app))
+            const size = @intCast(usize, icon.size)
+            if icon.pixels.items().length == size * size && size > 0 {
+                if apps_module.takeIcon(apps, app, size, icon.pixels.items(), icon.file.items()) {
+                    if icon.cached { fromCache += 1 } else { fromFiles += 1 }
+                }
+            } else {
+                apps_module.noIcon(app, size)
+            }
+            came = true
+        }
+        icon.deinit()
+    }
+    if making.takeEnd() {
+        running = false
+        came = true
+    }
+    return came
+}
+
+// Whether icons are still being made.
+pub fn busy() -> bool { return running }
+
+// How many icons the last asking took from the cache, and made from
+// their files, so far.
+pub fn cachedCount() -> usize { return fromCache }
+pub fn madeCount() -> usize { return fromFiles }
+
+// The program goes (after its works were closed): the place is given up.
+pub fn close() -> void {
+    making.cancel()
+    running = false
+}
