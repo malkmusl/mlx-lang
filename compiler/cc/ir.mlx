@@ -2463,6 +2463,11 @@ fn inlineCost(n: usize, limit: usize) -> usize {
     // load or two: `return !!(flags & f)` of OptionSet is 54 nodes, 15
     // of them operations.)
     var total: usize = if inlineFree(k) { 0 } else { 1 }
+    // (`*&x`, how the C++ front end writes a reference bound to an
+    // object, a member through `this` of a local, a struct's member
+    // moved: the object itself, no load. skvx::join, two member moves,
+    // is 88 nodes, 43 of them such.)
+    if k == ast.DEREF && node.*.lhs != 0 && ast.node(node.*.lhs).*.kind == ast.ADDR { total = 0 }
     if k == ast.BLOCK || k == ast.STMT_EXPR {
         var item = node.*.body
         while item != 0 && total <= limit {
@@ -2498,6 +2503,37 @@ fn inlineCost(n: usize, limit: usize) -> usize {
     return total
 }
 
+// The nodes of a leaf inlined (inlineLeaf): twice a body's with calls. A
+// member moved is an assignment per scalar and a dereference or two
+// each (skvx::join of two 8-byte halves is 60 nodes; a call of it costs
+// more instructions than its body does once its places are slots).
+const INLINE_LEAF_COST: usize = 96
+// Marks a cached cost (Obj.inlineCost) as a leaf's.
+const INLINE_LEAF: usize = 1 << 20
+
+// Whether the body `n` is a leaf: no call, no loop, no switch, no jump to
+// a label (member moves, arithmetic, a condition: skvx::join, a vector's
+// lanes added, an accessor). A leaf within INLINE_LEAF_COST is inlined down to
+// INLINE_TINY_DEPTH as a tiny body is: nothing of it is inlined further,
+// so the depth it stands at costs the caller its nodes once (the budget
+// counts them), and Skia's operators, which reach their leaves seven and
+// more calls deep, were left with a call per lane pair.
+fn inlineLeaf(n: usize) -> bool {
+    if n == 0 { return true }
+    const node = ast.node(n)
+    const k = node.*.kind
+    if k == ast.FUNCALL || k == ast.FOR || k == ast.DO || k == ast.SWITCH || k == ast.GOTO || k == ast.LABEL || k == ast.ASM || k == ast.ATOMIC { return false }
+    if k == ast.BLOCK || k == ast.STMT_EXPR {
+        var item = node.*.body
+        while item != 0 {
+            if !inlineLeaf(item) { return false }
+            item = ast.node(item).*.next
+        }
+        return true
+    }
+    return inlineLeaf(node.*.lhs) && inlineLeaf(node.*.rhs) && inlineLeaf(node.*.cond) && inlineLeaf(node.*.then) && inlineLeaf(node.*.els) && inlineLeaf(node.*.init) && inlineLeaf(node.*.inc)
+}
+
 fn inlineFree(k: u8) -> bool {
     return k == ast.VAR || k == ast.NUM || k == ast.CAST || k == ast.ADDR || k == ast.MEMBER || k == ast.COMMA || k == ast.EXPR_STMT
 }
@@ -2526,18 +2562,22 @@ fn inlineCandidate(n: usize) -> usize {
     if !f.*.isDefinition || f.*.body == 0 || !f.*.isFunction || f.*.beingInlined || f.*.isNoinline { return 0 }
     if f.*.vaArea != 0 || f.*.entryOf != 0 || f.*.name == names.D_MAIN { return 0 }
     const saying = trace && f.*.isAlwaysInline
-    const limit = if f.*.isAlwaysInline { INLINE_ALWAYS_COST } else { INLINE_COST }
+    var limit = if f.*.isAlwaysInline { INLINE_ALWAYS_COST } else { INLINE_COST }
     var cost: usize = 0
+    var leaf = false
     if f.*.inlineCost != 0 {
-        cost = @intCast(usize, f.*.inlineCost) - 1
+        cost = (@intCast(usize, f.*.inlineCost) & (INLINE_LEAF - 1)) - 1
+        leaf = @intCast(usize, f.*.inlineCost) & INLINE_LEAF != 0
     } else {
         cost = inlineCost(f.*.body, INLINE_ALWAYS_COST)
         if cost > INLINE_ALWAYS_COST { cost = INLINE_ALWAYS_COST + 1 }
-        f.*.inlineCost = @intCast(u32, cost + 1)
+        leaf = cost <= INLINE_LEAF_COST && inlineLeaf(f.*.body)
+        f.*.inlineCost = @intCast(u32, (cost + 1) | (if leaf { INLINE_LEAF } else { 0 }))
     }
-    if inlineDepth >= INLINE_DEPTH && cost > INLINE_TINY_COST { return 0 }
+    if leaf && limit < INLINE_LEAF_COST { limit = INLINE_LEAF_COST }
+    if inlineDepth >= INLINE_DEPTH && cost > INLINE_TINY_COST && !leaf { return 0 }
     if cost > limit || inlineBudget + cost > INLINE_BUDGET {
-        if trace && f.*.isAlwaysInline { traceRefusal(f, if cost > limit { "too big" } else { "the caller's budget" }) }
+        if trace && f.*.isAlwaysInline { traceRefusal(f, base.join(if cost > limit { "too big: " } else { "the caller's budget: " }, base.decimal(@intCast(u64, cost)))) }
         return 0
     }
     // The result: a scalar of the call's type, or a struct in registers
@@ -4215,11 +4255,15 @@ pub fn genFunction(fn_obj: usize) -> bool {
     // one slot per member; promotePlaces takes what that leaves.)
     const splitHere = split.onlyFunctionLength == 0 || holds(base.nameOf(ast.obj(fn_obj).*.symbol), base.bytes(split.onlyFunctionPointer, split.onlyFunctionLength))
     const entry = placeholderStart + PLACEHOLDERS
-    if splitHere { const first = split.run(ir(), entry) }
+    var split_more = if splitHere { split.run(ir(), entry) } else { 0 }
     promotePlaces()
+    // (Again while either finds something: a place split may leave slots
+    // that hold addresses, a closure's references to the caller's locals,
+    // and those locals are split once the slots are seen to hold nothing
+    // else.)
     var again: usize = 0
-    while again < 4 && forwardSlotAddresses() {
-        if splitHere { const more = split.run(ir(), entry) }
+    while again < 4 && (forwardSlotAddresses() || split_more != 0) {
+        split_more = if splitHere { split.run(ir(), entry) } else { 0 }
         promotePlaces()
         again += 1
     }

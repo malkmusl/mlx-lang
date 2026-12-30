@@ -93,6 +93,27 @@ MLX_CC_SPLIT_FUNCTION=k_rects MLX_CC_SPLIT_LIMIT=2 MLX_CC_STATS=1 "$cc" -std=c++
 grep -q "; 2 places split into " "$work/splitplaces_some.err" || fail "splitplaces: MLX_CC_SPLIT_FUNCTION=k_rects MLX_CC_SPLIT_LIMIT=2 does not split 2 places: $(grep -a 'places split' "$work/splitplaces_some.err" | head -2)"
 echo "ok   splitplaces: rectangles and boxes are slots, escaped, volatile, atomic and assembly members stay in memory, and the switches hold"
 
+# Leaves inlined at any depth (ir.inlineLeaf): the sum of two nested
+# vectors, its leaves eight calls down, is left with no call and no frame
+# place; a noinline leaf and a body with a loop stay calls there.
+MLX_CC_LIR_TRACE=1 "$cc" -std=c++20 -c -o "$work/inlineleaves.o" "$tests/inlineleaves.cpp" 2> "$work/inlineleaves.trace" || fail "inlineleaves.cpp does not compile with the LIR trace"
+calls_of() {
+    awk -v f="lir optimized $1:" '$0 == f {on = 1; next} on && /^lir/ {exit} on && ($2 == "direct_call" || $2 == "call" || $2 == "frame_local") {n++} END {print n + 0}' "$work/inlineleaves.trace"
+}
+grep -q "^lir optimized k_deep:" "$work/inlineleaves.trace" || fail "inlineleaves: the trace does not show k_deep"
+for name in k_deep k_noted; do
+    left=$(calls_of "$name")
+    [[ $left == 0 ]] || fail "inlineleaves: $name keeps $left calls or frame places"
+done
+for name in k_kept k_looped; do
+    left=$(calls_of "$name")
+    [[ $left == 2 ]] || fail "inlineleaves: $name has $left calls (its two are to stay)"
+done
+MLX_CC_INLINE=0 "$cc" -std=c++20 -o "$work/inlineleaves_off" "$tests/inlineleaves.cpp" 2> "$work/inlineleaves_off.cc" || fail "inlineleaves does not compile with MLX_CC_INLINE=0"
+run inlineleaves_off "$work/inlineleaves_off" "$work/inlineleaves_off.out"
+cmp -s "$tests/inlineleaves.expected" "$work/inlineleaves_off.out" || fail "inlineleaves prints otherwise with MLX_CC_INLINE=0"
+echo "ok   inlineleaves: leaves are inlined eight calls down, a noinline one and a loop stay calls"
+
 # Separate compilation: the mangled names link across objects, and the
 # library's members come in as needed (-x c++, or -lmlxcpp, says the
 # objects are C++).

@@ -324,7 +324,13 @@ syntax tree; 600 for one declared `always_inline`; never one declared
 `noinline`, variadic, or recursive into itself) is lowered as the body
 in place of the call, to a depth of 4 and 20000 nodes a caller
 (libpas's always_inline chains, which pass their configurations as
-structs by value, fit). The arguments are stored into the parameters,
+structs by value, fit). A *leaf* (a body with no call, no loop, no
+switch and no jump to a label: member moves and arithmetic, skvx::join,
+a lane's sum) of up to 96 nodes is inlined at any depth down to 24, as
+the tiny bodies are: nothing of it is inlined further, and Skia's
+operators reach their leaves seven and more calls down. `*&x`, how the
+front end writes a reference bound to an object, counts for nothing.
+The arguments are stored into the parameters,
 which are locals of the caller from then on (slots, or places of its
 frame below its own locals; a struct's bytes copied into its place), a
 `return` stores the result into a slot (a struct is made into the
