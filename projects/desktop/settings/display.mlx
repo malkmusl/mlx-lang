@@ -119,6 +119,16 @@ pub const Display = struct {
     answer: [160]u8
     answerLength: usize
     answerSet: bool
+    // A request the compositor has not answered yet (begin and step): its
+    // connection (0: none is open), the one call that waits on it, how
+    // long it may wait (milliseconds; ASK_WAIT), and what was asked for,
+    // for the line said when the answer is here.
+    asker: usize
+    calls: ipc.Calls
+    patience: usize
+    askedWidth: u32
+    askedHeight: u32
+    askedGerman: bool
     // The line said last of what the page shows (said again only when it
     // is another: for whoever reads the program's errors).
     told: [256]u8
@@ -240,6 +250,9 @@ pub fn init(display: *Display, environment: [*][*]const u8) -> void {
     display.*.answerLength = 0
     display.*.answerSet = false
     display.*.toldLength = 0
+    display.*.asker = 0
+    display.*.patience = @intCast(usize, ASK_WAIT)
+    ipc.pending.init(&display.*.calls)
     defaults(display)
     // $XDG_RUNTIME_DIR/$WAYLAND_DISPLAY.display (WAYLAND_DISPLAY may be a
     // path of its own).
@@ -564,37 +577,101 @@ fn keepAnswer(display: *Display, set: bool, text: []const u8) -> void {
     display.*.answerSet = set
 }
 
+fn askerOf(display: *Display) -> *ipc.Client {
+    unsafe { return @ptrFromInt(*ipc.Client, display.*.asker) }
+}
+
+// Whether a request has no answer yet, and its connection for the
+// window's loop to watch (-1: none).
+pub fn asking(display: *const Display) -> bool { return display.*.asker != 0 }
+pub fn descriptor(display: *Display) -> isize {
+    return if display.*.asker != 0 { ipc.descriptorOfClient(askerOf(display)) } else { -1 }
+}
+
 // Asks the compositor for `mode` at once (brixOS): it sets it and puts
-// the question whether to keep it on the screen. What came of it is the
-// page's answer (answerOf); true when the display runs it now. The
-// compositor's file is read again after it.
-pub fn ask(display: *Display, mode: *const Mode, german: bool, allocator: std.allocator.Allocator) -> bool {
-    if display.*.askLength == 0 { return false }
-    const descriptor = dbus.connect(askOf(display))
-    if descriptor < 0 {
+// the question whether to keep it on the screen. That takes a second on
+// a Radeon and may take the card's twenty, so the page does not wait for
+// it: true when the request is with the compositor (`step` takes the
+// answer when it is there, the window's loop watching `descriptor`),
+// false when it could not be asked (answerOf says why). One request at a
+// time.
+pub fn begin(display: *Display, mode: *const Mode, german: bool, allocator: std.allocator.Allocator) -> bool {
+    if display.*.askLength == 0 || display.*.asker != 0 { return false }
+    const connection = dbus.connect(askOf(display))
+    if connection < 0 {
         keepAnswer(display, false, if german { "Der Compositor nimmt gerade keine Anfrage an." } else { "The compositor takes no request now." })
         return false
     }
     const memory = allocator.alloc(@sizeOf(ipc.Client), 16)
     if memory == null {
-        ipc.closeDescriptor(descriptor)
+        ipc.closeDescriptor(connection)
         return false
     }
     const client: *ipc.Client = unsafe { @ptrCast(*ipc.Client, memory.?) }
-    var set = false
-    if ipc.attach(client, allocator, descriptor) {
-        var body: [12]u8 = undefined
-        const bytes: [*]u8 = &body
-        var writing: ipc.Writer = undefined
-        ipc.begin(&writing, bytes, 12)
-        ipc.putU32(&writing, mode.*.width)
-        ipc.putU32(&writing, mode.*.height)
-        ipc.putU32(&writing, mode.*.millihertz)
-        const serial = ipc.call(client, "org.mlx.Display", "/org/mlx/Display", "org.mlx.Display", "Ask", "uuu", bytes, writing.length)
-        var reply: ipc.Message = undefined
-        if serial == 0 || !ipc.waitReply(client, serial, &reply, ASK_WAIT) {
-            keepAnswer(display, false, if german { "Der Compositor hat nicht geantwortet." } else { "The compositor did not answer." })
-        } else if reply.kind == ipc.ERROR {
+    if !ipc.attach(client, allocator, connection) {
+        ipc.closeDescriptor(connection)
+        allocator.free(memory.?, @sizeOf(ipc.Client), 16)
+        return false
+    }
+    display.*.asker = @intFromPtr(client)
+    display.*.askedWidth = mode.*.width
+    display.*.askedHeight = mode.*.height
+    display.*.askedGerman = german
+    ipc.pending.init(&display.*.calls)
+    var body: [12]u8 = undefined
+    const bytes: [*]u8 = &body
+    var writing: ipc.Writer = undefined
+    ipc.begin(&writing, bytes, 12)
+    ipc.putU32(&writing, mode.*.width)
+    ipc.putU32(&writing, mode.*.height)
+    ipc.putU32(&writing, mode.*.millihertz)
+    const serial = ipc.call(client, "org.mlx.Display", "/org/mlx/Display", "org.mlx.Display", "Ask", "uuu", bytes, writing.length)
+    if !ipc.expect(&display.*.calls, serial, 1, 0, display.*.patience) {
+        keepAnswer(display, false, if german { "Der Compositor hat nicht geantwortet." } else { "The compositor did not answer." })
+        finish(display, allocator)
+        return false
+    }
+    keepAnswer(display, false, if german { "Angefragt: der Compositor setzt den Modus." } else { "Asked: the compositor is setting the mode." })
+    return true
+}
+
+// The request is over: what came of it is said for whoever reads the
+// program's errors, the connection is closed, and the compositor's file
+// is read again.
+fn finish(display: *Display, allocator: std.allocator.Allocator) -> void {
+    var said: [256]u8 = undefined
+    const line: [*]u8 = &said
+    var length = std.text.append(line, 0, 256, "control: display: asked for ")
+    length = writeNumber(line, length, display.*.askedWidth)
+    length = std.text.append(line, length, 256, "x")
+    length = writeNumber(line, length, display.*.askedHeight)
+    length = std.text.append(line, length, 256, ": ")
+    length = std.text.append(line, length, 254, answerOf(display))
+    line[length] = 10
+    _ = std.io.eprint(line[0..length + 1])
+    const client = askerOf(display)
+    display.*.asker = 0
+    ipc.pending.init(&display.*.calls)
+    ipc.disconnect(client, allocator)
+    unsafe { allocator.free(@ptrFromInt([*]u8, @intFromPtr(client)), @sizeOf(ipc.Client), 16) }
+    _ = refresh(display, allocator)
+}
+
+// Takes the compositor's answer if it is there, without waiting: true
+// when the request ended at this call (answered, or the compositor went
+// or stayed silent past its time); answerOf says what came of it and
+// answerSet whether the display runs the mode now. Called when the
+// connection is readable and on the page's ticks.
+pub fn step(display: *Display, allocator: std.allocator.Allocator) -> bool {
+    if display.*.asker == 0 { return false }
+    const client = askerOf(display)
+    const german = display.*.askedGerman
+    var reply: ipc.Message = undefined
+    var call: ipc.Asked = undefined
+    var taken = ipc.take(client, &display.*.calls, &reply, &call)
+    while taken == ipc.TAKEN_OTHER { taken = ipc.take(client, &display.*.calls, &reply, &call) }
+    if taken == ipc.TAKEN_ANSWER {
+        if reply.kind == ipc.ERROR {
             var reading = ipc.reader(ipc.bodyOf(client, &reply), reply.bodyLength)
             const why = ipc.readString(&reading)
             var text: [160]u8 = undefined
@@ -604,27 +681,29 @@ pub fn ask(display: *Display, mode: *const Mode, german: bool, allocator: std.al
             length = std.text.append(out, length, 160, ".")
             keepAnswer(display, false, out[0..length])
         } else {
-            set = true
             keepAnswer(display, true, if german { "Gesetzt: auf dem Bildschirm behalten oder zurück." } else { "Set: keep it or go back on the screen." })
         }
-        // (Said for whoever reads the program's errors.)
-        var said: [256]u8 = undefined
-        const line: [*]u8 = &said
-        var length = std.text.append(line, 0, 256, "control: display: asked for ")
-        length = writeNumber(line, length, mode.*.width)
-        length = std.text.append(line, length, 256, "x")
-        length = writeNumber(line, length, mode.*.height)
-        length = std.text.append(line, length, 256, ": ")
-        length = std.text.append(line, length, 254, answerOf(display))
-        line[length] = 10
-        _ = std.io.eprint(line[0..length + 1])
-        ipc.disconnect(client, allocator)
-    } else {
-        ipc.closeDescriptor(descriptor)
+        finish(display, allocator)
+        return true
     }
-    allocator.free(memory.?, @sizeOf(ipc.Client), 16)
-    _ = refresh(display, allocator)
-    return set
+    if client.*.closed || ipc.overdue(&display.*.calls, &call) {
+        keepAnswer(display, false, if german { "Der Compositor hat nicht geantwortet." } else { "The compositor did not answer." })
+        finish(display, allocator)
+        return true
+    }
+    return false
+}
+
+// The same, waited for (a program with nothing else to do meanwhile):
+// true when the display runs the mode now.
+pub fn ask(display: *Display, mode: *const Mode, german: bool, allocator: std.allocator.Allocator) -> bool {
+    if !begin(display, mode, german, allocator) { return false }
+    while display.*.asker != 0 {
+        const left = ipc.patience(&display.*.calls)
+        _ = ipc.waitReady(descriptor(display), false, if left < 0 { 0 } else { left })
+        _ = step(display, allocator)
+    }
+    return display.*.answerSet
 }
 
 // The page; the y after it.
@@ -697,15 +776,17 @@ fn drawAtOnce(display: *Display, page: *const Page, top: i32) -> i32 {
             continue
         }
         const length = rowLabel(mode, page.*.german, bytes)
-        if page_module.choiceRow(page, y, ITEM_MODE + 1 + index, bytes[0..length], mode.*.runs) && !mode.*.runs && changesAtOnce(display) { chosen = index }
+        // (While a request is with the compositor another is not made.)
+        if page_module.choiceRow(page, y, ITEM_MODE + 1 + index, bytes[0..length], mode.*.runs) && !mode.*.runs && changesAtOnce(display) && !asking(display) { chosen = index }
         y += page_module.px(page, page_module.CHOICE_ROW)
         index += 1
     }
     if chosen < MAX_MODES {
-        // Asked for once the rows are laid out (asking reads the
-        // compositor's file again: the next frame shows what came of it).
+        // Asked for once the rows are laid out; the answer is taken by
+        // `step` when it is there (the compositor's file is read again
+        // then: the frame after shows what came of it).
         const mode = modeAt(display, chosen).*
-        _ = ask(display, &mode, page.*.german, std.heap.allocator())
+        _ = begin(display, &mode, page.*.german, std.heap.allocator())
     }
     if display.*.answerLength > 0 { y = page_module.note(page, y, answerOf(display)) }
     if !changesAtOnce(display) {

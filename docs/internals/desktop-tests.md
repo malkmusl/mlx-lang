@@ -161,6 +161,26 @@ Without a keymap, or after one that cannot be read, the keys mean what
 their names say. Asking must leave the keymap's state untouched, or the
 next key typed would come out wrong.
 
+## The lock's answer
+
+Umbra asks the login service one thing, and takes the answer when it is
+there (`projects/desktop/lock/login.mlx`: `begin` and `step`).
+`tests/1014_lock_answers_runtime.mlx` plays the bus itself, so that every
+message comes from whom the test says and in the order it says, and holds
+what opens the lock: a reply "true" to this attempt's Unlock from the
+connection the bus itself named as the service for this attempt, and
+nothing else. "True" with the serials the calls will have, sent before
+anything was asked, before the owner is named and after, by another
+connection or by the service to a serial of the attempt before (it
+answered twice, or after the lock had stopped waiting for it): passed
+over, and a wrong password after it is denied. An owner named by
+somebody who is not the bus, an error from the service or the bus, a name
+that is no connection's, the bus gone in the middle: no entry, and the
+next attempt begins anew. The password is in no buffer once the Unlock
+went, and a second one typed while the first is checked is wiped unsent.
+(The window's side of it, with the real bus and a forger on it, is
+`tools/check_lock.sh`.)
+
 ## Display settings
 
 On brixOS the display's mode can change while the desktop runs.
@@ -187,6 +207,35 @@ whether a change applies at once or at the next start. A request,
 the page must tell each answer from the others: set, refused, another mode
 waiting, no such mode, not allowed, failed. An asker that is not the
 settings program is let go unheard.
+
+`tests/1011_display_ask_runtime.mlx` holds that the page does not wait
+for the answer. Setting a mode takes a second on a Radeon and may take
+the card's twenty, and the page's window must go on meanwhile: `begin`
+returns with the request sent, `step` says nothing came while the
+compositor is at it and hands the answer over when it is there, a second
+request is not made while one waits, a compositor that never answers
+ends the request by the clock and one that goes ends it at once.
+
+## The editor's text
+
+Comet and Observatory edit with `projects/desktop/shared/editor.mlx`: one
+block of text and a table of where each line starts. A key used to move
+all the text after the cursor a byte at a time and then read the whole
+text again for its lines, 2.9 to 9 ms a key in a text of 4 MiB (more than
+a frame at 144 Hz, for every letter). The text now moves by blocks, and
+the table is brought up to date from the edit itself: the lines that
+began in what went are taken out, those the new text begins are put in,
+the later ones move by the difference. A letter in the middle of 4 MiB
+costs 0.12 to 0.13 ms, at its start 0.3 to 0.5 ms, at its end 0.2 µs.
+When the table is full (more lines than it holds) the whole text is read
+as before.
+
+`tests/1013_editor_lines_runtime.mlx` holds both against the plain way,
+at chance: selections of every size replaced, deleted, typed over, new
+lines, tabs, backspaces, undo and redo, each step compared a byte at a
+time with a text the test keeps itself and with the line starts a
+reading of the whole text finds; then more lines than the table holds,
+and a text that does not fit.
 
 ## Apps, the dock and the panels
 
@@ -333,6 +382,42 @@ person does, the top bar's popup and the settings' Sound page, without a
 window. `tools/check_audio.sh` runs it against `resonance` on the session's
 bus; after the click, the server's state must name that output and the place
 must show it as the one played to.
+
+Neither place waits for the server. Both ask for its state again and
+again (the bar every three seconds, every half second while its popup is
+open; the page every half second), and both used to wait for the answer
+on the window's own thread, the bar up to half a second and the page up
+to a whole one: a server that was busy or stopped held the clock, the
+pointer and the sliders. Now the request goes out (`std.audio.askStatus`),
+the window's loop watches the connection, and the state is taken when it
+is there (`takeStatus`). `sound_chooser topbar --stalled` and `settings
+--stalled` hold it: with the server stopped by the check, ten of the
+bar's seconds and ten of the page's ticks must take under 100 ms together
+(they took ten seconds each before, and take none now). The page's fifth
+of a second of sleep after a recording permission was switched is a due
+time its tick looks at.
+
+`tests/1015_sound_recheck_runtime.mlx` holds that due time: the server is
+told to ask the bus again when the fifth of a second is over and not
+before, however often the tick looks and wherever the window is by then
+(a page left at once keeps the window ticking until the word went, where
+it first went out at the moment the page was left, before the bus had
+read the file); a window that closes meanwhile waits the rest out and
+says it.
+
+Control's Apps page asks the session bus for the apps' permissions every
+second while it is shown and sends it every choice. It takes the answers
+when they are there (the window's loop watches the connection); it waited
+a second for the list in every second, and two at a choice, on the
+window's thread. `tools/check_apps_page.sh` runs the page without its
+window (`tests/support/apps_page.mlx`, under Control's name beside the
+bus, which is what gives it `ipc.manage`) against synapse: the list as the
+bus has it; a choice that is the bus's rule in `ipc.conf` and in the list
+the page asks for after its answer; a choice the bus refuses, whose reason
+is the page's; and the bus stopped for three seconds of the page's ticks,
+in which no step of the page (a question, a choice, a look) may take over
+100 ms, after whose first second the page says that there is no MLXIPC,
+and after which the list is there again.
 
 ## Running them
 

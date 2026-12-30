@@ -1,0 +1,265 @@
+// For tools/check_login_delay.sh: asks org.mlx.Login on several
+// connections of its own and says when each answer came, to the
+// millisecond. sentinel answers a refused password two seconds late and
+// checks no other password meanwhile, whoever asks and for whomever: the
+// times this program prints are what the check holds against that rule.
+//
+//     login-delay-test STEP...
+//
+//     login C USER PASSWORD   Login on connection C (0 to 7, opened when
+//                             first named); the session asked for is
+//                             /bin/true
+//     unlock C USER PASSWORD  Unlock on connection C
+//     list C                  ListUsers on connection C
+//     sleep MS                goes on taking answers for MS milliseconds
+//     close C                 closes connection C (its answers are lost)
+//     wait                    until every call still open has its answer
+//                             (30 s at most)
+//
+// Each answer is a line: "answer N MEMBER AT TOOK RESULT", N the call's
+// number in the order sent (from 1), AT the milliseconds since the program
+// started, TOOK those since the call was sent, RESULT true, false, reply
+// (an answer that is no boolean) or the error's name. A call that never
+// got one: "lost N MEMBER".
+const std = @import("std")
+const ipc = @import("std.ipc")
+
+const NAME: []const u8 = "org.mlx.Login"
+const PATH: []const u8 = "/org/mlx/Login"
+const CONNECTIONS: usize = 8
+const CALLS_MOST: usize = 64
+
+const Sent = struct {
+    open: bool
+    connection: usize
+    member: u8
+    at: usize
+}
+
+const State = struct {
+    clients: [CONNECTIONS]?*ipc.Client
+    calls: [CONNECTIONS]ipc.Calls
+    sent: [CALLS_MOST]Sent
+    count: usize
+    started: usize
+    path: []const u8
+}
+
+const MEMBER_LOGIN: u8 = 1
+const MEMBER_UNLOCK: u8 = 2
+const MEMBER_LIST: u8 = 3
+
+fn say(text: []const u8) -> void { const ignored = std.io.writeAll(std.io.stdout(), text) }
+
+fn sayNumber(value: usize) -> void {
+    var digits: [24]u8 = undefined
+    const bytes: [*]u8 = &digits
+    const length = std.text.appendUnsigned(bytes, 0, 24, value)
+    say(bytes[0..length])
+}
+
+fn memberName(member: u8) -> []const u8 {
+    return if member == MEMBER_LOGIN { "Login" } else if member == MEMBER_UNLOCK { "Unlock" } else { "ListUsers" }
+}
+
+fn callsOf(state: *State, connection: usize) -> *ipc.Calls {
+    unsafe { return @ptrFromInt(*ipc.Calls, @intFromPtr(state) + @offsetOf(State, "calls") + connection * @sizeOf(ipc.Calls)) }
+}
+
+fn clientOf(state: *State, connection: usize) -> ?*ipc.Client {
+    if connection >= CONNECTIONS { return null }
+    if state.*.clients[connection] != null { return state.*.clients[connection] }
+    const allocator = std.heap.allocator()
+    const memory = allocator.alloc(@sizeOf(ipc.Client), 16)
+    if memory == null { return null }
+    var client: *ipc.Client = undefined
+    unsafe { client = @ptrCast(*ipc.Client, memory.?) }
+    if !ipc.connectClient(client, allocator, state.*.path) { return null }
+    state.*.clients[connection] = client
+    ipc.pending.init(callsOf(state, connection))
+    return client
+}
+
+// Sends one call and remembers it as number count + 1.
+fn ask(state: *State, connection: usize, member: u8, user: []const u8, password: []const u8) -> bool {
+    const client = clientOf(state, connection)
+    if client == null || state.*.count == CALLS_MOST { return false }
+    var body: [1400]u8 = undefined
+    const bytes: [*]u8 = &body
+    var writing: ipc.Writer = undefined
+    ipc.begin(&writing, bytes, 1400)
+    var signature: []const u8 = ""
+    if member != MEMBER_LIST {
+        ipc.putString(&writing, user)
+        ipc.putString(&writing, password)
+        signature = "ss"
+        if member == MEMBER_LOGIN {
+            ipc.putString(&writing, "/bin/true")
+            signature = "sss"
+        }
+    }
+    if writing.failed { return false }
+    const serial = ipc.call(client.?, NAME, PATH, NAME, memberName(member), signature, bytes, writing.length)
+    if !ipc.expect(callsOf(state, connection), serial, @intCast(u32, state.*.count), 0, 30000) { return false }
+    state.*.sent[state.*.count] = Sent.{ .open = true, .connection = connection, .member = member, .at = std.time.milliseconds() }
+    state.*.count += 1
+    return true
+}
+
+fn answered(state: *State, client: *ipc.Client, number: usize, reply: *const ipc.Message) -> void {
+    const sent = state.*.sent[number]
+    state.*.sent[number].open = false
+    const now = std.time.milliseconds()
+    say("answer ")
+    sayNumber(number + 1)
+    say(" ")
+    say(memberName(sent.member))
+    say(" ")
+    sayNumber(now - state.*.started)
+    say(" ")
+    sayNumber(now - sent.at)
+    say(" ")
+    if reply.*.kind == ipc.ERROR {
+        say(reply.*.errorName)
+    } else if std.text.same(reply.*.signature, "b") {
+        var reading = ipc.reader(ipc.bodyOf(client, reply), reply.*.bodyLength)
+        say(if ipc.readBool(&reading) && !reading.failed { "true" } else { "false" })
+    } else {
+        say("reply")
+    }
+    say("\n")
+}
+
+// Takes what came on every connection, without waiting.
+fn takeAll(state: *State) -> void {
+    var connection: usize = 0
+    while connection < CONNECTIONS {
+        if state.*.clients[connection] != null {
+            const client = state.*.clients[connection].?
+            var reply: ipc.Message = undefined
+            var call: ipc.Asked = undefined
+            var taken = ipc.take(client, callsOf(state, connection), &reply, &call)
+            while taken != ipc.TAKEN_NOTHING {
+                if taken == ipc.TAKEN_ANSWER { answered(state, client, @intCast(usize, call.purpose), &reply) }
+                taken = ipc.take(client, callsOf(state, connection), &reply, &call)
+            }
+        }
+        connection += 1
+    }
+}
+
+fn openCalls(state: *State) -> usize {
+    var open: usize = 0
+    var index: usize = 0
+    while index < state.*.count {
+        if state.*.sent[index].open { open += 1 }
+        index += 1
+    }
+    return open
+}
+
+// Goes on taking answers for `duration` milliseconds, or, with `all`,
+// until none is open. It looks every two milliseconds: the times it
+// prints are that exact, and it runs for seconds only.
+fn pump(state: *State, duration: usize, all: bool) -> void {
+    const until = std.time.milliseconds() + duration
+    while std.time.milliseconds() < until {
+        takeAll(state)
+        if all && openCalls(state) == 0 { return }
+        const slept = std.time.sleepNanoseconds(2000000)
+    }
+    takeAll(state)
+}
+
+fn closeConnection(state: *State, connection: usize) -> void {
+    if connection >= CONNECTIONS || state.*.clients[connection] == null { return }
+    ipc.disconnect(state.*.clients[connection].?, std.heap.allocator())
+    state.*.clients[connection] = null
+    var index: usize = 0
+    while index < state.*.count {
+        if state.*.sent[index].open && state.*.sent[index].connection == connection {
+            state.*.sent[index].open = false
+            say("closed ")
+            sayNumber(index + 1)
+            say(" ")
+            say(memberName(state.*.sent[index].member))
+            say("\n")
+        }
+        index += 1
+    }
+}
+
+fn numberAt(arguments: [][*]const u8, index: usize, value: *usize) -> bool {
+    if index >= std.process.count(arguments) { return false }
+    const parsed = std.parse.unsigned(std.process.argument(arguments, index))
+    if !parsed.valid { return false }
+    value.* = parsed.value
+    return true
+}
+
+fn textAt(arguments: [][*]const u8, index: usize) -> []const u8 {
+    if index >= std.process.count(arguments) { return "" }
+    return std.string.asSlice(std.process.argument(arguments, index))
+}
+
+pub fn main(arguments: [][*]const u8) -> u8 {
+    const memory = std.heap.allocator().alloc(@sizeOf(State), 16)
+    if memory == null { return 2 }
+    var state: *State = undefined
+    unsafe { state = @ptrCast(*State, memory.?) }
+    var index: usize = 0
+    while index < CONNECTIONS {
+        state.*.clients[index] = null
+        index += 1
+    }
+    state.*.count = 0
+    state.*.started = std.time.milliseconds()
+    state.*.path = ipc.systemPath(std.process.environmentEntries(arguments), ipc.MLX_SYSTEM_BUS)
+    const count = std.process.count(arguments)
+    var at: usize = 1
+    while at < count {
+        const step = textAt(arguments, at)
+        var number: usize = 0
+        if std.text.same(step, "login") || std.text.same(step, "unlock") {
+            if !numberAt(arguments, at + 1, &number) || at + 3 >= count { return 2 }
+            if !ask(state, number, if std.text.same(step, "login") { MEMBER_LOGIN } else { MEMBER_UNLOCK }, textAt(arguments, at + 2), textAt(arguments, at + 3)) {
+                say("login-delay-test: a call could not be sent\n")
+                return 1
+            }
+            at += 4
+        } else if std.text.same(step, "list") {
+            if !numberAt(arguments, at + 1, &number) { return 2 }
+            if !ask(state, number, MEMBER_LIST, "", "") {
+                say("login-delay-test: a call could not be sent\n")
+                return 1
+            }
+            at += 2
+        } else if std.text.same(step, "sleep") {
+            if !numberAt(arguments, at + 1, &number) { return 2 }
+            pump(state, number, false)
+            at += 2
+        } else if std.text.same(step, "close") {
+            if !numberAt(arguments, at + 1, &number) { return 2 }
+            closeConnection(state, number)
+            at += 2
+        } else if std.text.same(step, "wait") {
+            pump(state, 30000, true)
+            at += 1
+        } else {
+            say("login-delay-test: unknown step\n")
+            return 2
+        }
+    }
+    index = 0
+    while index < state.*.count {
+        if state.*.sent[index].open {
+            say("lost ")
+            sayNumber(index + 1)
+            say(" ")
+            say(memberName(state.*.sent[index].member))
+            say("\n")
+        }
+        index += 1
+    }
+    return 0
+}

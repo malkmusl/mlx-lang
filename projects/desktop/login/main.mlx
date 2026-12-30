@@ -27,6 +27,13 @@
 // Linux), never a name the caller gives. Only the person who holds the
 // seat (or root) has their password checked. Password hashes are checked
 // in authentication.mlx without libc and every copied password is wiped.
+//
+// A refused password costs two seconds, and the cost is the whole
+// service's, not one caller's: the "no" is sent two seconds after the
+// check, and until then no other Login or Unlock is looked at, whichever
+// connection asks and for whichever user (the gate, below). Nothing else
+// waits for it: the loop goes on answering ListUsers, login1 and the
+// power calls, and takes its children's ends.
 // session.mlx starts the process only after dropping every root
 // credential and reports exec failure to the parent.
 const std = @import("std")
@@ -71,6 +78,16 @@ const UNLOCK_CALL: u8 = 2
 // (org.mlx.IPC.Check), then, for Unlock, who its caller is.
 const ASKED_PERMISSION: u8 = 1
 const ASKED_CALLER: u8 = 2
+// The bus has answered and the call waits for its turn at the gate; and
+// the call was refused and its "no" is sent when `due` has come.
+const WAITS_TURN: u8 = 3
+const REFUSED: u8 = 4
+// What the log says when a late "no" is sent (not before: the log tells
+// nobody sooner than the caller).
+const NOTE_NONE: u8 = 0
+const NOTE_CREDENTIALS: u8 = 1
+const NOTE_NOT_THE_USER: u8 = 2
+const NOTE_UNLOCK: u8 = 3
 const PENDING_MOST: usize = 8
 const PASSWORD_MOST: usize = 1024
 const SESSION_MOST: usize = 256
@@ -96,6 +113,13 @@ const Pending = struct {
     passwordLength: usize
     session: [SESSION_MOST]u8
     sessionLength: usize
+    // The user the bus named as an Unlock's caller, the call's place in
+    // the order the calls came, and, once refused, when its "no" is sent
+    // (milliseconds on the monotonic clock) and what the log says then.
+    caller: u32
+    order: usize
+    due: usize
+    note: u8
 }
 
 const Login = struct {
@@ -127,6 +151,18 @@ const Login = struct {
     greeterGid: u32
     greeter: spawn_module.Child
     pending: [PENDING_MOST]Pending
+    // THE GATE. After a refused Login or Unlock no other one is looked at
+    // before this time (milliseconds on the monotonic clock; 0: open).
+    // It belongs to the service, not to a caller, a connection or a
+    // user: asking on several connections, closing one and asking again,
+    // or asking for someone else all wait at the same gate, so guesses
+    // come no faster than one every two seconds. A caller that goes does
+    // not open it.
+    gateUntil: usize
+    // How many protected calls came (the next one's place in the order).
+    arrivals: usize
+    // When the greeter that ended is started again (0: not waited for).
+    greeterDue: usize
 }
 
 fn clientOf(login: *Login) -> *ipc.Client {
@@ -175,17 +211,24 @@ fn release(pending: *Pending) -> void {
     pending.*.userLength = 0
     pending.*.passwordLength = 0
     pending.*.sessionLength = 0
+    pending.*.asked = 0
+    pending.*.note = NOTE_NONE
     pending.*.used = false
+}
+
+// What a call carried is wiped as soon as it was looked at; the place
+// itself may stay for the late "no".
+fn wipeSecrets(pending: *Pending) -> void {
+    wipe(pendingBytes(pending, @offsetOf(Pending, "user")), users_module.NAME_MOST)
+    wipe(pendingBytes(pending, @offsetOf(Pending, "password")), PASSWORD_MOST)
+    wipe(pendingBytes(pending, @offsetOf(Pending, "session")), SESSION_MOST)
+    pending.*.userLength = 0
+    pending.*.passwordLength = 0
+    pending.*.sessionLength = 0
 }
 
 fn say(login: *Login, text: []const u8) -> void {
     if login.*.verbose { const ignored = std.io.writeAll(std.io.stdout(), text) }
-}
-
-// Sleeps `milliseconds` (the delay after a wrong password).
-fn sleep(milliseconds: usize) -> void {
-    var spec: [2]usize = [2]usize{ milliseconds / 1000, (milliseconds % 1000) * 1000000 }
-    const slept = unsafe { std.linux.syscall2(std.linux.SYS_nanosleep, @intFromPtr(&spec), 0) }
 }
 
 fn busAddress(login: *Login) -> []const u8 {
@@ -223,6 +266,8 @@ fn startGreeter(login: *Login) -> bool {
 }
 
 fn stopGreeter(login: *Login) -> void {
+    // (A restart that was waited for is not wanted any more.)
+    login.*.greeterDue = 0
     if !login.*.greeter.started() { return }
     const child = login.*.greeter
     login.*.greeter = spawn_module.Child.none()
@@ -315,55 +360,159 @@ fn listUsers(login: *Login, call: *const ipc.Message) -> void {
     std.heap.allocator().free(memory.?, ipc.MAX_MESSAGE, 16)
 }
 
-// Performs a call only after MLXIPC allowed login.session. `caller` is
-// the user the bus says an Unlock's caller is (Login does not ask).
-fn perform(login: *Login, call: *const ipc.Message, pending: *Pending, caller: u32) -> void {
+// What looking at a call comes to: "yes", a plain "no" at once (nothing
+// was checked and nothing is learnt from it), or the late "no" that
+// closes the gate.
+const ANSWER_NO: u8 = 0
+const ANSWER_YES: u8 = 1
+const ANSWER_LATE_NO: u8 = 2
+
+// Looks at a call, only after MLXIPC allowed login.session and only at
+// its turn at the gate. `pending.caller` is the user the bus says an
+// Unlock's caller is (Login does not ask).
+fn decide(login: *Login, pending: *Pending) -> u8 {
     const user = pendingUser(pending)
     if pending.*.kind == LOGIN_CALL {
-        if login.*.activeLength > 0 {
-            replyBool(login, call, false)
-            return
-        }
+        if login.*.activeLength > 0 { return ANSWER_NO }
         const index = users_module.find(usersOf(login), user)
         if index >= login.*.users.count {
-            sleep(FAILURE_DELAY_MS)
-            say(login, "login: credentials refused\n")
-            replyBool(login, call, false)
-            return
+            pending.*.note = NOTE_CREDENTIALS
+            return ANSWER_LATE_NO
         }
         const checked = authenticate(login, user, pendingPassword(pending))
         if checked != ALLOWED {
-            sleep(FAILURE_DELAY_MS)
-            say(login, "login: credentials refused\n")
-            replyBool(login, call, false)
-            return
+            pending.*.note = NOTE_CREDENTIALS
+            return ANSWER_LATE_NO
         }
         stopGreeter(login)
         const started = startSession(login, index, pendingSession(pending))
         if started != ALLOWED && !startGreeter(login) { login.*.running = false }
-        replyBool(login, call, started == ALLOWED)
-        return
+        return if started == ALLOWED { ANSWER_YES } else { ANSWER_NO }
     }
     // Unlock: the caller must name the person who holds the seat and be
     // that person (root may ask for them). Anyone else gets the slow "no"
     // of a wrong password, and no password is checked for them.
     var active: [*]const u8 = undefined
     unsafe { active = @ptrCast([*]const u8, &login.*.active) }
-    if login.*.activeLength == 0 || !std.text.same(active[0..login.*.activeLength], user) {
-        sleep(FAILURE_DELAY_MS)
-        replyBool(login, call, false)
-        return
-    }
-    if caller != 0 && caller != login.*.activeUid {
-        sleep(FAILURE_DELAY_MS)
-        say(login, "login: unlock refused: the caller is not the session's user\n")
-        replyBool(login, call, false)
-        return
+    if login.*.activeLength == 0 || !std.text.same(active[0..login.*.activeLength], user) { return ANSWER_LATE_NO }
+    if pending.*.caller != 0 && pending.*.caller != login.*.activeUid {
+        pending.*.note = NOTE_NOT_THE_USER
+        return ANSWER_LATE_NO
     }
     const checked = authenticate(login, user, pendingPassword(pending))
-    if checked != ALLOWED { sleep(FAILURE_DELAY_MS) }
-    say(login, if checked == ALLOWED { "login: unlock allowed\n" } else { "login: unlock refused\n" })
-    replyBool(login, call, checked == ALLOWED)
+    if checked != ALLOWED {
+        pending.*.note = NOTE_UNLOCK
+        return ANSWER_LATE_NO
+    }
+    say(login, "login: unlock allowed\n")
+    return ANSWER_YES
+}
+
+// The call a waiting place stands for, to answer it.
+fn callOf(pending: *Pending) -> ipc.Message {
+    var call = ipc.newMessage(ipc.CALL, pending.*.serial)
+    call.flags = pending.*.flags
+    call.sender = senderOf(pending)
+    return call
+}
+
+// A call's turn at the open gate. A refusal closes the gate for
+// FAILURE_DELAY_MS from now, which is after the check (the time the
+// check itself took is not taken off), and its "no" waits for that
+// moment; every other answer goes out at once.
+fn perform(login: *Login, pending: *Pending) -> void {
+    const outcome = decide(login, pending)
+    wipeSecrets(pending)
+    if outcome == ANSWER_LATE_NO {
+        pending.*.asked = REFUSED
+        pending.*.due = std.time.milliseconds() + FAILURE_DELAY_MS
+        login.*.gateUntil = pending.*.due
+        return
+    }
+    var call = callOf(pending)
+    replyBool(login, &call, outcome == ANSWER_YES)
+    release(pending)
+}
+
+// The gate's work, each turn of the loop: the refusals whose time has
+// come are sent, and while the gate is open the calls that wait are
+// looked at in the order they came, until one is refused (which closes
+// it again) or none waits.
+fn attendGate(login: *Login) -> void {
+    var now = std.time.milliseconds()
+    var slot: usize = 0
+    while slot < PENDING_MOST {
+        const pending = pendingAt(login, slot)
+        if pending.*.used && pending.*.asked == REFUSED && now >= pending.*.due {
+            if pending.*.note == NOTE_CREDENTIALS {
+                say(login, "login: credentials refused\n")
+            } else if pending.*.note == NOTE_NOT_THE_USER {
+                say(login, "login: unlock refused: the caller is not the session's user\n")
+            } else if pending.*.note == NOTE_UNLOCK {
+                say(login, "login: unlock refused\n")
+            }
+            var call = callOf(pending)
+            replyBool(login, &call, false)
+            release(pending)
+        }
+        slot += 1
+    }
+    while login.*.running && now >= login.*.gateUntil {
+        login.*.gateUntil = 0
+        var next: usize = PENDING_MOST
+        slot = 0
+        while slot < PENDING_MOST {
+            const pending = pendingAt(login, slot)
+            if pending.*.used && pending.*.asked == WAITS_TURN && (next == PENDING_MOST || pending.*.order < pendingAt(login, next).*.order) { next = slot }
+            slot += 1
+        }
+        if next == PENDING_MOST { return }
+        perform(login, pendingAt(login, next))
+        now = std.time.milliseconds()
+    }
+}
+
+// A connection left the bus: what it asked and nobody has looked at yet
+// is dropped unlooked-at, and a "no" it will not hear is not kept. The
+// gate stays as it is: leaving does not buy the next guess.
+fn askerGone(login: *Login, name: []const u8) -> void {
+    var slot: usize = 0
+    while slot < PENDING_MOST {
+        const pending = pendingAt(login, slot)
+        if pending.*.used && std.text.same(senderOf(pending), name) { release(pending) }
+        slot += 1
+    }
+}
+
+// How long the loop may wait (milliseconds; -1: until something comes):
+// to the next late "no", to the gate's opening when a call waits for it,
+// to the greeter's restart.
+fn untilDue(login: *Login) -> isize {
+    var due: usize = login.*.greeterDue
+    var slot: usize = 0
+    while slot < PENDING_MOST {
+        const pending = pendingAt(login, slot)
+        if pending.*.used {
+            var at: usize = 0
+            if pending.*.asked == REFUSED { at = pending.*.due }
+            // (An open gate with a call waiting: at once.)
+            if pending.*.asked == WAITS_TURN { at = if login.*.gateUntil == 0 { 1 } else { login.*.gateUntil } }
+            if at != 0 && (due == 0 || at < due) { due = at }
+        }
+        slot += 1
+    }
+    if due == 0 { return -1 }
+    const now = std.time.milliseconds()
+    return if due <= now { 0 } else { @intCast(isize, due - now) }
+}
+
+// What is due by the clock, after every wait.
+fn attend(login: *Login) -> void {
+    attendGate(login)
+    if login.*.greeterDue != 0 && std.time.milliseconds() >= login.*.greeterDue {
+        login.*.greeterDue = 0
+        if login.*.running && login.*.activeLength == 0 && !startGreeter(login) { login.*.running = false }
+    }
 }
 
 fn sessionGone(login: *Login) -> void {
@@ -383,9 +532,11 @@ fn greeterGone(login: *Login) -> void {
     login.*.greeter = spawn_module.Child.none()
     login1.sessionEnded(login1Of(login))
     say(login, "login: greeter ended\n")
+    // Started again half a second later (a greeter that cannot run
+    // does not spin), by the loop's clock: nobody waits for it.
     if login.*.activeLength == 0 {
-        sleep(500)
-        if !startGreeter(login) { login.*.running = false }
+        login.*.greeterDue = std.time.milliseconds() + 500
+        if login.*.greeterDue == 0 { login.*.greeterDue = 1 }
     }
 }
 
@@ -439,6 +590,11 @@ fn askPermission(login: *Login, call: *const ipc.Message, body: [*]const u8, kin
     }
     const pending = pendingAt(login, slot)
     pending.*.kind = kind
+    pending.*.caller = 0
+    pending.*.due = 0
+    pending.*.note = NOTE_NONE
+    pending.*.order = login.*.arrivals
+    login.*.arrivals += 1
     pending.*.serial = call.*.serial
     pending.*.flags = call.*.flags
     pending.*.senderLength = std.text.append(pendingBytes(pending, @offsetOf(Pending, "sender")), 0, SENDER_MOST, call.*.sender)
@@ -483,7 +639,9 @@ fn permissionAnswered(login: *Login, reply: *const ipc.Message) -> bool {
     var slot: usize = 0
     while slot < PENDING_MOST {
         const pending = pendingAt(login, slot)
-        if pending.*.used && pending.*.check == reply.*.replySerial {
+        // (Only a place that still waits for the bus: a second message
+        // with the serial of a question already answered is nobody's.)
+        if pending.*.used && (pending.*.asked == ASKED_PERMISSION || pending.*.asked == ASKED_CALLER) && pending.*.check == reply.*.replySerial {
             const fromBus = reply.*.kind == ipc.REPLY && std.text.same(reply.*.sender, BUS_NAME)
             var call = ipc.newMessage(ipc.CALL, pending.*.serial)
             call.flags = pending.*.flags
@@ -497,7 +655,10 @@ fn permissionAnswered(login: *Login, reply: *const ipc.Message) -> bool {
                     known = !reading.failed
                 }
                 if known {
-                    perform(login, &call, pending, caller)
+                    // Its turn comes at the gate (attendGate).
+                    pending.*.caller = caller
+                    pending.*.asked = WAITS_TURN
+                    return true
                 } else {
                     sendError(login, &call, "org.freedesktop.DBus.Error.AccessDenied", "the bus could not name the caller's user")
                     say(login, "login: unlock refused: the caller's user is not known\n")
@@ -519,7 +680,8 @@ fn permissionAnswered(login: *Login, reply: *const ipc.Message) -> bool {
                 sendError(login, &call, "org.freedesktop.DBus.Error.AccessDenied", "the bus could not name the caller's user")
                 say(login, "login: unlock refused: the caller's user is not known\n")
             } else {
-                perform(login, &call, pending, 0)
+                pending.*.asked = WAITS_TURN
+                return true
             }
             release(pending)
             return true
@@ -594,7 +756,10 @@ fn dispatch(login: *Login) -> void {
             const name = ipc.readString(&reading)
             const old = ipc.readString(&reading)
             const new = ipc.readString(&reading)
-            if !reading.failed { login1.nameChanged(login1Of(login), name, old, new) }
+            if !reading.failed {
+                login1.nameChanged(login1Of(login), name, old, new)
+                if new.length == 0 && name.length > 0 && name[0] == 58 { askerGone(login, name) }
+            }
         } else if (header.kind == ipc.REPLY || header.kind == ipc.ERROR) && header.replySerial != 0 {
             const handled = permissionAnswered(login, &header)
             if !handled { const ignored = login1.answered(login1Of(login), clientOf(login), &header, seatPid(login) > 0) }
@@ -693,15 +858,24 @@ fn wait(login: *Login, signals: isize) -> void {
             items[count] = brix.WaitItem.{ .handle = @intCast(u32, login.*.greeter.id), .want = brix.State.ENDED, .seen = 0, .reserved = 0 }
             count += 1
         }
-        const woken = brix.wait(items[0..count], brix.FOREVER)
+        // (Until the next thing that is due by the clock, if any.)
+        const patience = untilDue(login)
+        var deadline: usize = brix.FOREVER
+        if patience >= 0 {
+            const now = brix.clock(brix.Clock.MONOTONIC)
+            if @bitCast(usize, patience) <= (brix.FOREVER - now) / 1000000 { deadline = now + @bitCast(usize, patience) * 1000000 }
+        }
+        const woken = brix.wait(items[0..count], deadline)
         reapSession(login)
         if login.*.running && woken > 0 && items[0].seen & (brix.State.READABLE | brix.State.PEER_GONE) != 0 { dispatch(login) }
+        if login.*.running { attend(login) }
         return
     }
     var entries: [2]u64 = undefined
     entries[0] = @intCast(u64, @bitCast(u32, @intCast(i32, ipc.descriptorOfClient(clientOf(login))))) | (1 << 32)
     entries[1] = @intCast(u64, @bitCast(u32, @intCast(i32, signals))) | (1 << 32)
-    const waited = unsafe { std.linux.syscall3(std.linux.SYS_poll, @intFromPtr(&entries), 2, 18446744073709551615) }
+    // (Until the next thing that is due by the clock; -1: forever.)
+    const waited = unsafe { std.linux.syscall3(std.linux.SYS_poll, @intFromPtr(&entries), 2, @bitCast(usize, untilDue(login))) }
     if waited < 0 { return }
     if ready(entries[1]) {
         var number = takeSignal(signals)
@@ -715,6 +889,7 @@ fn wait(login: *Login, signals: isize) -> void {
         }
     }
     if login.*.running && ready(entries[0]) { dispatch(login) }
+    if login.*.running { attend(login) }
 }
 
 fn parseId(text: []const u8, value: *u32) -> bool {
@@ -809,6 +984,9 @@ fn run(arguments: [][*]const u8) -> !void {
     login.*.greeterUid = greeterUid
     login.*.greeterGid = greeterGid
     login.*.greeter = spawn_module.Child.none()
+    login.*.gateUntil = 0
+    login.*.arrivals = 0
+    login.*.greeterDue = 0
     login1.init(login1Of(login), ttyPath, allowTestDevice, login.*.environment)
     var pendingIndex: usize = 0
     while pendingIndex < PENDING_MOST {
@@ -825,6 +1003,7 @@ fn run(arguments: [][*]const u8) -> !void {
     say(login, "login: org.mlx.Login and org.freedesktop.login1 on the system bus; waiting for the greeter\n")
     if !startGreeter(login) { try fail("sentinel: could not start the greeter compositor", Failure.NoGreeter) }
     dispatch(login)
+    attend(login)
     while login.*.running { wait(login, signals) }
     stopGreeter(login)
     if signals >= 0 { _ = std.fs.closeResult(signals) }
