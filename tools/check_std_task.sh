@@ -3,8 +3,8 @@
 # it (docs/internals/threads/SMART-THREADS.md step 26; SMART-INTERFACE.md
 # 5.1 and 5.1a), on Linux, each several times (a race shows in some runs
 # only):
-#   - 955 to 958, 960 to 970, 975 and 977 as they are, at -O0 and -O2, and held to one
-#     processor;
+#   - 955 to 958, 960 to 970, 975, 977 and 978 as they are, at -O0 and
+#     -O2, and held to one processor;
 #   - 955, 956, 958, 959, 965, 966, 968 and 970 under MLX_LEAK_CHECK=1: every
 #     block given back, no bad free;
 #   - the same under MLX_THREAD_CHECK=1: the debug runs find nothing in
@@ -42,7 +42,7 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 fail() { echo "FAIL $1" >&2; [[ -f "${2:-}" ]] && cat "$2" >&2; exit 1; }
 
-pool="955_task_pool_jobs 956_task_scopes_cancel 957_task_pool_workers 958_task_ranges 960_task_pool_process 961_task_pool_straits 962_task_pool_storm 963_task_deque 964_task_one_processor 965_task_outcomes 966_task_cancel_waits 967_task_join_recursion 968_task_typed_storm 969_task_arena_retires 970_task_crew 975_task_grain_measured 977_task_crew_in_tasks"
+pool="955_task_pool_jobs 956_task_scopes_cancel 957_task_pool_workers 958_task_ranges 960_task_pool_process 961_task_pool_straits 962_task_pool_storm 963_task_deque 964_task_one_processor 965_task_outcomes 966_task_cancel_waits 967_task_join_recursion 968_task_typed_storm 969_task_arena_retires 970_task_crew 975_task_grain_measured 977_task_crew_in_tasks 978_task_fork_at_first_scope"
 for test in $pool 959_shared_heap_cache; do
     for level in O0 O2; do
         "$compiler" --quiet "-$level" "tests/${test}_runtime.mlx" -o "$work/$test.$level" > "$work/$test.build" 2>&1 || fail "$test does not build at -$level" "$work/$test.build"

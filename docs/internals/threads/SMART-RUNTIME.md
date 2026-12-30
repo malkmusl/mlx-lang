@@ -1235,7 +1235,10 @@ the code is right, for these reasons:
   hears a cancel (test 960).
 - **A fork** takes std's own words first (`std.thread`'s `aroundFork`,
   from the program's first thread on): the pool's, the registry's, the
-  heap's. The child has one thread and a pool without workers. The
+  heap's. The pool makes itself known to it with the registry's word
+  held, before it takes a word of its own for the first time, so that a
+  fork while another thread opens the program's first scope finds a pool
+  whose words it can take, or none until it is over (test 978). The child has one thread and a pool without workers. The
   deques and records of the parent's other threads are dropped, unread;
   its own thread's queued jobs stay. What other threads held or left in
   the scopes the child's thread is in is taken out of them (`tree.alone`).

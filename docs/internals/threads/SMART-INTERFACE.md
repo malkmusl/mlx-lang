@@ -600,8 +600,9 @@ What each side keeps to:
   first: workers take it, joins that help do not (it may be long, and one
   piece may wait for another). Where no worker is to be had `push` runs
   it, and an owner that closes in a task runs what is queued itself, its
-  own or another's: every worker may be in such a task. A forked child has none of it (`isHere` says so; `closeKept` there
-  ends the program with a report, if some was left).
+  own or another's: every worker may be in such a task. A forked child
+  has none of it (`isHere` says so; `closeKept` there ends the program
+  with a report, if some was left).
 - **`sleepOn`** is a wait of one piece for another's word: no cancel ends
   it, and a worker in it counts as blocked. Whoever uses it must know
   that what it waits for has a thread and waits for nothing it holds.
