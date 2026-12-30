@@ -804,8 +804,12 @@ plain C as predefined macros (`__builtin_memcpy`, `__builtin_expect`,
 `tests/builtins.c` against gcc; `__builtin_frame_address(n)` and
 `__builtin_return_address(n)` walk the rbp chain every function keeps).
 `<mmintrin.h>`, `<xmmintrin.h>` and `<emmintrin.h>` give all of
-x86-64's baseline intrinsics, MMX's, SSE's and SSE2's, over unions of
-lanes (`__m64`, `__m128`, `__m128d`, `__m128i`, 16-byte aligned); each
+x86-64's baseline intrinsics, MMX's, SSE's and SSE2's, over an `__m64`
+that is a union of lanes and `__m128`, `__m128d` and `__m128i` that are
+GCC's vector types (of four floats, two doubles, two long longs; see
+below; `.__f`, `.__q`, `.__i`, `.__b`, ... name such a vector's bytes
+as lanes of another type); `__MMX__`, `__SSE__`, `__SSE2__`,
+`__SSE_MATH__` and `__SSE2_MATH__` are predefined, as GCC's are; each
 SSE one is its instruction: `__builtin_mlxcc_asm(text, a, b, c)` runs
 the assembled text with a, b and c in rdi, rsi and rdx and rax its
 result, so `_mm_add_epi8` is two `movdqu`, a `paddb` and a `movdqu`
@@ -820,9 +824,38 @@ conversions, the roundings, `pcmpgtq`; the horizontal sums and dot
 products lane by lane). `tests/ssebaseline.c` and `tests/sse4.c` print
 what gcc's build does, `tests/fixedasm.c` the builtin alone,
 `tests/cpp/ssebaseline.cpp` in C++. SIMDe's native x86 path compiles
-on them (`SIMDE_X86_SSE2_NATIVE`, which WebKit's port defines). `__SSE__` and `__SSE2__` are not
-predefined, there being no GCC vector types, which code testing them
-takes to come with the intrinsics. C++20's three-way comparison `<=>`
+on them (`SIMDE_X86_SSE2_NATIVE`, which WebKit's port defines). GCC's vector
+types (`__attribute__((vector_size(N)))`, `vector.mlx`) are there: a
+vector of integer or floating lanes is a value of N bytes (aligned to
+N, 16 at most), with `+ - * / %`, `& | ^ ~`, `<< >>` (by a scalar or
+a vector), unary `-` and (C++) `!`, the six comparisons (a vector of
+0 and -1 lanes of the signed integer of the lanes' size), `++`/`--`,
+the compound assignments, a scalar operand spread over the lanes,
+`v[i]`, and casts between vectors and integers of one size. Where SSE2
+has the instruction the operation is that instruction on 16 (8, 4)
+bytes at a time (`paddd`, `mulps`, `pcmpgtw`, a shift by a count,
+`cmpltps`; an unsigned comparison by turning the sign bits; a multiply
+of 32-bit lanes by two `pmuludq`), else lane by lane (a divide or a
+multiply of 8- and 64-bit integers, a shift by a vector, a compare of
+64-bit lanes); `MLX_CC_VECTOR_LANES=1` does all lane by lane, to tell
+a fault of the packed forms. A vector is a record to the rest of the
+compiler: a volatile one is read and written whole, a union or
+`memcpy` sees its bytes, it is passed as a struct of its lanes is
+(two registers, where gcc passes one xmm register: objects of the two
+compilers do not exchange vectors by value), and C++ mangles it
+`Dv<lanes>_<element>`. In C++, as G++ has them: `V{a, b}`, `V()`,
+`V(x)`, `a && b` and `a || b` lane by lane (both sides evaluated) and
+`c ? a : b` on a vector condition, which selects lanes (C refuses
+it). Signed against unsigned lanes compute in the unsigned type.
+`__builtin_convertvector(v, V)` converts each lane (lane by lane).
+Not there: `__builtin_shuffle`, `__builtin_shufflevector`, an
+alignment above 16; a vector as the condition of `if` or a loop is not
+refused (nor is a struct).
+`tests/vectors.c`, `tests/vectoredges.c` (NaN, signed zero, volatile,
+puns, setjmp, every lane width), `tests/vectorsteps.c`,
+`tests/vectorpacked.c` (the instructions, in the object) and
+`tests/cpp/vectors.cpp` (Skia's SkVx pattern) print what gcc's build
+does. C++20's three-way comparison `<=>`
 (`tests/cpp/compare.cpp`) gives a class's operator function or, between
 numbers and pointers, a `std::strong_ordering` (`partial_ordering` for
 floating point) from `<compare>`; `a < b` of a class with only
@@ -965,7 +998,7 @@ overloaded rather than redeclared. `__attribute__((weak))` and C++17
 without effect, as an unknown `#pragma` is; `__builtin_sqrt`,
 `__builtin_roundevenf` and the other math builtins call libm (roundeven
 as rint); GCC's `__ATOMIC_*` orders are predefined; `vector_size`
-(GCC's vector types) is refused rather than ignored. A braced list is
+(GCC's vector types) makes a vector type (see above). A braced list is
 an argument too (`f({a, b})`: overloads take it as a conversion to a
 class, or to a scalar when it has one element at most; a template
 deduces nothing from it; the parameter's type is made from it once the
@@ -1303,16 +1336,16 @@ into every C++ program by itself as `libmlxcpp.a` from `$MLX_CC_LIB`,
   family is x87 code of mlxlibc's own (`tests/ldouble_math.c` compares
   both C libraries with gcc's output).
 - No variable-length arrays, `_Atomic` qualifier (the `__atomic_*` and
-  `__sync_*` builtins are there), `_Complex`, GCC vector types. A
+  `__sync_*` builtins are there), `_Complex`. A
   thread-local variable is the program's own (local exec): one in a
   shared library is not supported. Inline
   `asm` has no floating-point register operands (`x`, `t`; the
   intrinsics headers get by with `__builtin_mlxcc_asm`), no `asm goto`,
   no data naming a symbol and no other sections; the x87 instructions,
   and of AVX only the VEX.128 ones the WebAssembly interpreter uses,
-  are assembled. No `_Float16`; and with no GCC vector
-  types `__SSE__` and `__SSE2__` are not predefined, though the
-  intrinsics are there.
+  are assembled. No `_Float16`. A vector type's value lives in
+  memory (its operations load and store it), not in an xmm register
+  across operations.
 - Three kinds of arguments are not passed as the System V ABI passes
   them, though our caller and our callee agree (`va_arg` too): the
   second half of an `__int128` or of a `_BitInt` of 65 to 128 bits goes

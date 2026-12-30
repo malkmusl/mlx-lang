@@ -80,19 +80,22 @@ mlx-cc compiles both as released now:
   path was there. SSE2 is x86-64's baseline: every compiler for it has
   the intrinsics and SIMDe takes that path, as WebKit expects. mlx-cc's
   <mmintrin.h>, <xmmintrin.h> and <emmintrin.h> now have all of MMX's,
-  SSE's and SSE2's intrinsics (unions of lanes, the compiler having no
-  vector registers; compiler/cc/tests/ssebaseline.c and
+  SSE's and SSE2's intrinsics (compiler/cc/tests/ssebaseline.c and
   tests/cpp/ssebaseline.cpp), and the port tells SIMDe so with
   `-DSIMDE_X86_SSE2_NATIVE` beside `-DSIMDE_NO_VECTOR` (build.mlx): a
   command-line define of SIMDe's own configuration that turns a code
-  path on, to what it is with any x86-64 compiler. mlx-cc does not
-  predefine `__SSE2__` itself: it has no GCC vector types, and code that
-  tests `__SSE__` or `__SSE2__` takes them to come with the intrinsics
-  (Skia's SkSwizzler_opts.inc divides and compares `__m128` values with
-  the operators), so that would turn on code mlx-cc cannot compile.
-  Without `__SSE2__` SIMDe's half floats are its portable ones (GCC 12's
-  `_Float16` on SSE2 being another of mlx-cc's gaps), which WebKit does
-  not use.
+  path on, to what it is with any x86-64 compiler. mlx-cc now has GCC's
+  vector types too (`vector_size`, compiler/cc/vector.mlx; `__m128`,
+  `__m128d` and `__m128i` are such types, kept in memory) and predefines
+  `__MMX__`, `__SSE__` and `__SSE2__` as GCC does on x86-64: WTF's
+  `CPU(X86_SSE2)` paths, fast_float's and Skia's SSE2 paths (SkVx on the
+  vector types, the blitters, SkSwizzler_opts.inc's `__m128` divided and
+  compared with the operators) are compiled as with any x86-64 compiler,
+  and `-DSKVX_DISABLE_SIMD` is gone from Skia's flags (skia.mlx, which
+  says what stays portable). With `__SSE2__` and GCC 12 SIMDe would take
+  `_Float16` for its half floats, a type mlx-cc has not: the port keeps
+  them portable with `-DSIMDE_FLOAT16_API=1` (SIMDe's own configuration
+  macro, its `SIMDE_FLOAT16_API_PORTABLE`), which WebKit does not use.
 
 ## Where it stands
 

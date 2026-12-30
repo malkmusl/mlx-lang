@@ -1,8 +1,9 @@
 /* <emmintrin.h>: the SSE2 intrinsics, all of them (x86-64's baseline:
    SIMDe's native x86 path, which WebKit's SIMD helpers take on x86-64,
-   uses them; mlx-cc does not predefine __SSE2__, having no GCC vector
-   types: <mmintrin.h>), over __m128d and __m128i that are unions of their
-   lanes (the compiler has no vector registers). Each is its instruction
+   uses them; __SSE2__ is predefined), over __m128d and __m128i that are
+   GCC's vectors of two doubles and two long longs (kept in memory: the
+   compiler has no vector registers; `.__q`, `.__i`, `.__b`, ... name the
+   bytes as lanes of another type, mlx-cc's vector.mlx). Each is its instruction
    (__builtin_mlxcc_asm: the operands' bytes loaded into xmm0 and xmm1,
    the instruction, the result stored; inlined, that is all a call is),
    those with an immediate macros of a statement expression, the ones
@@ -19,21 +20,8 @@
 #include <string.h>
 #include <xmmintrin.h>
 
-typedef union __attribute__((__aligned__(16))) {
-    double __d[2];
-    long long __q[2];
-    unsigned long long __uq[2];
-} __m128d;
-typedef union __attribute__((__aligned__(16))) {
-    long long __q[2];
-    unsigned long long __uq[2];
-    int __i[4];
-    unsigned int __ui[4];
-    short __s[8];
-    unsigned short __us[8];
-    signed char __b[16];
-    unsigned char __ub[16];
-} __m128i;
+typedef double __m128d __attribute__((__vector_size__(16), __may_alias__));
+typedef long long __m128i __attribute__((__vector_size__(16), __may_alias__));
 typedef __m128d __m128d_u;
 typedef __m128i __m128i_u;
 
