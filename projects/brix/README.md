@@ -418,7 +418,7 @@ has the space loaded before the frame, or the page, is used again
 (smp.mlx: Vector.FLUSH and an epoch each processor answers, by dropping
 the change's pages one by one up to 32, everything of the space above
 that; one interrupt to all processors where more than half of them are
-asked and none idles; memory.mlx: held entries; process.mlx: `Change`, eight a process): an unmap keeps
+asked; memory.mlx: held entries; process.mlx: `Change`, eight a process): an unmap keeps
 its frames until every one answered; a page dropped in place, a
 copy-on-write break and a branch hold the calling thread on its way out
 of the kernel, the kernel let go; a write of the kernel's own completes
@@ -656,7 +656,7 @@ of addresses it had, and reads the page tables again when it comes back.
 Processors with PCID (Intel's for long, AMD's from Zen 3 on) can keep
 them under a tag. The kernel has that (memory.mlx's `Tags`: the last six
 spaces a processor ran), and it is off: it has run in tests on a host
-against a model of such a processor (tests/935), not on a processor that
+against models of such processors (tests/935, 932, 931), not on a processor that
 keeps tagged translations yet. A fault in it would be a program that
 reads or writes memory which is no longer its own, so a first try is
 made on a system whose disk may be lost. As root (`priv` for a shell of
@@ -673,7 +673,9 @@ processors keep them, how many loads of a space kept what was there and
 how many dropped it. A start never follows `on`, and empties the file: a
 machine that did not come through the try starts as before it. `off` in
 the file ends a try at the next program that is started, `always` has
-every start keep tags. Without the file, the kernel does not touch the
+every start keep tags (in an image: a FILE with that word, given to
+brix-image as `settings/translation-tags=FILE`; `BRIX_THREADS_TAGS=1`
+before tools/check_brix_threads.sh does so). Without the file, the kernel does not touch the
 processors' setting (CR4) at all.
 
 "brixOS: a stale tag: ..." in the log is a mistake of the kernel's: a

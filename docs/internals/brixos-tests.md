@@ -303,7 +303,8 @@ kernel unpacks only the chunks that are read or run.
 - `tests/931_kernel_memory_threads_runtime.mlx`: the memory calls and page
   faults from eight processors at once, through the kernel's trap path.
   Threads of the host stand for the processors, each with a cache of
-  translations that forgets only what the kernel tells it to. Programs of
+  translations that forgets only what the kernel tells it to (an INVLPG, a
+  CR3 write as the manuals have it), with tags and without. Programs of
   up to four threads map memory, files that change meanwhile, packed files
   and memory objects, unmap, move the break, branch, make threads, end and
   stop each other for 24 rounds, every third with memory running out.
@@ -323,7 +324,8 @@ kernel unpacks only the chunks that are read or run.
   to drop, reads ahead at any time, and acts on INVLPG and on a CR3 write
   as the instructions are described. Processes of one and of four threads
   begin, branch, end, map, unmap and break pages, and move from processor
-  to processor, 200,000 turns each: with the tags on, never on, switched
+  to processor, their spaces loaded and left with the kernel's lock and
+  without it, 200,000 turns each: with the tags on, never on, switched
   on and off in the middle beside a processor that has none, and with two
   processes that do nothing but change five pages. No access goes through
   a frame that was given back or is another process's, none finds what
@@ -334,7 +336,7 @@ kernel unpacks only the chunks that are read or run.
   and the check that finds a mark that is missing; and one processor's
   load, change or end of a process stopped at each of the processor's
   operations it makes, with another processor's whole action put there
-  (194 cases). An order of two plain accesses of memory with none of
+  (230 cases). An order of two plain accesses of memory with none of
   those operations between them only the four threads can show, by
   chance.
 - `tests/936_kernel_flush_ranges_runtime.mlx`: what a change has other
@@ -392,7 +394,19 @@ kernel unpacks only the chunks that are read or run.
   names the thread whose wait answered 0, a waiter does not sleep on past
   the wake that followed a change, its deadline or its alert, none is
   timed out early, and at a program's end its wakes have said as many
-  threads as waits were ended by a wake. The machine itself says when a
+  threads as waits were ended by a wake. Its processors remember
+  translations here, and the tables they went through, without tags in
+  the first half of the rounds and with them in the second; they read
+  ahead at every load of a space and forget by the kernel's INVLPG and CR3
+  writes alone. The programs read and write a field of pages, at the same
+  addresses in each, of which a part is mapped anew now and then. It is
+  wrong (the number is the exit code) when a word of before a finished
+  change is read (70), a frame, a table or a root that is nobody's any more
+  is used (71), a translation of another space is under a tag (72), CR3
+  gets what the processor would refuse (73), or a change that must go is
+  refused (74); and a run in which a missed mark ended the tags, or in
+  which nothing was kept, dropped or asked, is no proof (69). The machine
+  itself says when a
   thread is on two processors, when one runs that is stopped, suspended
   or over, when a processor idles beside a ready thread or a deadline no
   timer is set for, and when the processors wait for each other. Which
@@ -410,7 +424,9 @@ kernel unpacks only the chunks that are read or run.
   written, and every other processor stops.
 - `tests/934_kernel_idle_interrupt_runtime.mlx`: an interrupt taken in the
   idle halt at the moment a thread is made ready for that processor. What
-  the interrupt changed is looked at before the thread goes on.
+  the interrupt changed is looked at before the thread goes on. And a
+  flush's interrupt in that halt while another processor has the kernel:
+  answered, and the processor halts again without asking for the lock.
 - `tests/934_kernel_deadline_next_wait_runtime.mlx`: the thread table
   alone, by two host threads, until the deadline pass and a wake have met
   at one wait 200,000 times: the pass never ends the wait after it.

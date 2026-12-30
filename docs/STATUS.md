@@ -1807,7 +1807,7 @@ part (1)" says what differs from the plan). Branch wt-pc-kernel,
 
 docs/internals/threads/SMART-THREADS.md 4.3, step 27 (its two "As built"
 say what differs from the plan). Branch wt-pc-kernel, 2026-12-30. Host
-only: there was no QEMU, and nothing of it has booted.
+tests only here.
 
 - memory_wait, memory_wake, memory_requeue and thread_yield, and the
   switch to the next thread they make, take the kernel's one lock no
@@ -1857,14 +1857,53 @@ only: there was no QEMU, and nothing of it has booted.
 
 **What is not there.**
 
-- **Nothing of it ran on brixOS.** The first boot is the first run of the
-  calls, of the switch without the lock and of the idle loop on
-  processors with real interrupts, page tables and translations; the
-  host tests have the interrupts between two steps of a program and in the
-  halt only, and see page tables as a number.
-- Parts (3) (PCID, flushes of a range) and the rest of (4) (one interrupt
-  for a wide flush).
+- What the host tests have not: interrupts anywhere but between two steps
+  of a program and in the halt.
 - No figure: what the calls cost now, and what (P) says, needs a machine.
+
+## Smart Threads, phase C: step 27, K5b, all parts together (flushes of a range, tags, one interrupt)
+
+docs/internals/threads/SMART-THREADS.md 4.3, step 27 ("As built: (3), and
+the one interrupt of (4)" and "As built, the parts together"). Branch
+wt-pc-kjoin, 2026-12-30. Host only: this kernel has not booted.
+
+- A processor that is asked to forget translations drops the pages of the
+  change one by one, up to 32, and everything of the space above that
+  (projects/brix/kernel/flushes.mlx, new). More than half of the running
+  processors are asked by one interrupt command, idle ones among them:
+  they answer and halt again without the kernel's one lock.
+- With `/system/settings/translation-tags` a processor with PCID keeps the
+  translations of the last six spaces it ran under a tag (memory.mlx,
+  `Tags`). Off without the file; README, "Translations kept under tags".
+- Loads and leaves of a space happen without the one lock now, beside its
+  changes, its end and the giving of its tag. What each of these rests on
+  instead is in SMART-THREADS.md; where in the code, in G4-MODELS.md, "The
+  rules in the code". A process's memory goes when the last processor has
+  left its loaded set, whichever threads it had.
+- The audit of the loaded sets judges no processor in the middle of a
+  switch (`memory.switchesOf`); before, one that the host had stopped there
+  for more than 50 ms was called wrong.
+- `system_info` has 45 counters (the tags' four and the interrupts to all
+  others at once); sysinfo shows them.
+- Tests on the host: 932 has processors that remember translations and
+  forget by the kernel's own instructions alone, half of its rounds with
+  tags; 931's memory threads run with tags too; 935 (tags) loads and
+  leaves without the lock as well, with one step of a processor put into
+  every place of another's (230 cases); 936 (ranges, the one interrupt, the
+  setting); 934 has a flush's interrupt meet the idle halt. Which rule
+  each was seen to fail without is in SMART-THREADS.md, with the two that
+  932 does not see.
+
+**What is not there.**
+
+- **It has not booted.** tools/check_brix_threads.sh is the first run;
+  `BRIX_THREADS_TAGS=1` before it boots its image with the tags on. QEMU's
+  TCG empties its translations at every CR3 write, so with it the tags'
+  bookkeeping is checked, not a processor that keeps them: they stay off
+  until they ran on one (KVM or a machine).
+- threadtest has no cases of its own for the flushes and the tags (the
+  plan's part 4).
+- No figure of what a kept translation or a page's flush saves.
 
 ## Smart Threads, phase C: step 20, L5 (blocks; errors in `!T`)
 

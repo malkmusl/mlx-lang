@@ -867,7 +867,7 @@ Sizes: **small** (a few hundred lines, few files), **medium**, **large**
 | 24 (built but for the task literal, 2026-12-29: the claim, the views, the loops with the bodies tasks will have) | N1 | Nebula's filters over tiles, on serial tasks | L7 | a migration of unknown size (step 14 counts it), then medium | when Nebula's closure counts no W6002 |
 | 25 | L8 | the deadlock rules | L6a, S2 | medium | yes, with K8 |
 | 26 (the pool built behind a raw interface, 2026-12-29, not yet run on brixOS; the ports, the API's side and the threshold wait for steps 21 to 25) | S3 | the worker pool behind the same API; the speedup threshold | S2, L6b, L7, L8, K3 | large | G3's models stand (G3-MODELS.md) |
-| 27 (parts (1), (2) and the idle loop of (4) built, 2026-12-30; host tests only, not yet run on brixOS) | K5b | the kernel's waits off its one lock: wake lists on the objects; the word calls, a yield and the switch they make off the big lock; PCID and flushes of a range; one interrupt for a wide flush | K2c, K3; S3 measured | large | **blocked until G4**: models of the word path, of flushes with PCID and of the idle loop |
+| 27 (built, 2026-12-30: all four parts in one kernel, the tags off; the joined kernel has run in host tests only, not yet on brixOS) | K5b | the kernel's waits off its one lock: wake lists on the objects; the word calls, a yield and the switch they make off the big lock; PCID and flushes of a range; one interrupt for a wide flush | K2c, K3; S3 measured | large | **blocked until G4**: models of the word path, of flushes with PCID and of the idle loop |
 | 28 | L12a | tasks read an owner's contents read-only (V12 lifted for owners) | L4, L6a; S3 measured | medium | after a review of its one rule |
 | 29 | O1 + L9 | the Thread Inspector's run-time part | S3 | medium | yes |
 | **D** | | **Smart scheduler** | | | |
@@ -4454,8 +4454,8 @@ no pool budget (those are step 31).
   the table's slots and threads, the three lines' and the heap's
   counts, the threads waiting on words, and `Threads.check`'s answer;
   std's `KernelCounters`, `sysinfo` (a line "thread table: ...") and
-  the spec's call 52 have the same 37 (42, and 315 words, since step
-  27's (3)). (6) The test is a `threadtest`
+  the spec's call 52 have the same 37 (45, and 318 words, since step
+  27). (6) The test is a `threadtest`
   case, `parked`, in `tools/check_brix_threads.sh`: it measures the
   passes' entries a kernel entry (2,000 rounds of a yield and a
   refused close, so switches are in it), then parks threads of its own
@@ -6935,8 +6935,10 @@ named here:
     the set right after that look. So the look bars the space until the
     lock is let go, a switch enters the set and then looks at the bar, and
     one that finds it goes to the boot tables and asks for the lock
-    (`Way.BARRED`). Part (3)'s order (the marks, then the set) takes this
-    over for the tags.
+    (`Way.BARRED`). Where a tag may hold translations of the space every
+    change goes part (3)'s way (the marks, then the set) and none frees at
+    once; the bar then keeps out the processor that has never had the
+    space ("As built, the parts together" below).
   - *Who leaves the last* (F3, F8, END_BY_SET). An ended process with a
     processor on a thread of it, or in its loaded set, lingers
     (`Scheduler.settle`). A processor that leaves such a set without the
@@ -6980,8 +6982,8 @@ named here:
     A processor is stopped for up to 5 ms now and then where the kernel
     reads the clock, so that every order of two processors' steps there
     can come. The interrupts come between two steps of a program and in the
-    idle halt; the page tables are a number, and a translation that is
-    stale is not seen. It was seen to fail with each of these rules taken
+    idle halt. (Since the parts are together its processors have a
+    translation cache too, below.) It was seen to fail with each of these rules taken
     out of the kernel by hand, one at a time:
     - a thread whose wait ends while it is on its processor yet is told
       so there, and is not queued (two ways to leave it out); `on` is
@@ -7010,9 +7012,7 @@ named here:
     that it idles (who queues a thread raises the slices' hint as well, so
     that it costs a slice at most); an alert reads the wait's flags under
     the bucket's lock (a few instructions, not seen with the gap made
-    wider either); a space that is being changed is barred (it takes page
-    tables and translations). These four stand by the models and by
-    reading.
+    wider either). These three stand by the models and by reading.
     Four tests with 934 in a fixed order, or of one step many thousand
     times, are of the review of this part (G4-MODELS.md, "The rules in the
     code": every rule with its place, and what was found): a fault of the
@@ -7089,8 +7089,7 @@ on the waker's side (one woken while the queue holds more than are
 coming), which can claim the processor already in its loop. So (2)'s
 wakes reach an idle processor without the big lock.
 
-- **As built, the idle loop** (2026-12-30, with part (2); the wide
-  flush's one interrupt is not built). `Scheduler.switchTo` still asks
+- **As built, the idle loop** (2026-12-30, with part (2)). `Scheduler.switchTo` still asks
   once with the lock, enters the idle set, looks at the queue and says
   what the slices' ends go by; then `Scheduler.idles` halts, answers
   flushes, takes a thread and goes on with it, all without the lock. The
@@ -7099,7 +7098,9 @@ wakes reach an idle processor without the big lock.
   from the words). What is otherwise than the text:
   - *An interrupt that only wakes takes no lock either*: `brix_trap`
     ends a `WAKE` or a deadline's timer that met the idle halt
-    (`smp.brought`). Any other interrupt there has the lock, as before,
+    (`smp.brought`), and a `FLUSH`, which it answers first: a wide flush
+    brings an idle processor out of its halt and back into it, and the
+    lock is not asked for (934). Any other interrupt there has the lock, as before,
     and sends the loop back to a look with it (`stirred`): it may have
     changed what a polled wait is for.
   - *A deadline comes first.* A processor that is brought out of its halt
@@ -7171,10 +7172,8 @@ instruction. (Is): of the list, only the kernel's bytes change.
 `native/objects.mlx`; `projects/brix/tools/threadtest/main.mlx`. No call
 changes. Large.
 
-*As built: (3), and the one interrupt of (4)* (the idle loop of (4) is
-not in it; nothing of it has run on a machine or under QEMU yet, only
-its functions on the host, below). What the text above leaves open, and
-where it was built another way:
+*As built: (3), and the one interrupt of (4)*. What the text above
+leaves open, and where it was built another way:
 
 - **A space's own words** lie in its PML4, in entries of the kernel's
   half that nothing is mapped through: the serial number, a count of its
@@ -7194,9 +7193,10 @@ where it was built another way:
 - **A change of a process with one thread** has to hold what it takes out
   only where a tag may still have it (`Process.reaches`, `Space.kept`);
   with the tags off it frees at once as before. A process with several
-  threads holds it whenever more than one processor runs, whoever has the
-  space loaded at that moment: which processors do is known only after
-  the entries are written.
+  threads holds it where another processor has the space loaded, or a tag
+  may have it; else it frees at once, and the bar keeps the others out of
+  the space until the lock is let go. Which processors are asked is known
+  only after the entries are written.
 - **An entry of the kernel's half that becomes another** (a device's
   window) is in every space's tables, so it marks every slot of every
   processor (`memory.Device.enter`). The plan did not have this case.
@@ -7212,10 +7212,8 @@ where it was built another way:
   came in, none was left for its id or for want of room. Else, and where
   half of the processors or fewer are asked, a command each. A processor
   that was not asked ends the interrupt; one that is stopped has its
-  interrupts off. An idle one would go through the pass under the big
-  lock once, so a command each it is as long as a processor idles
-  (`smp.someIdle`); with (4)'s idle loop, which goes back to its halt
-  without the lock, that condition goes. In x2APIC mode every command is
+  interrupts off; an idle one looks once whether there is a thread for it
+  and halts again without the big lock. In x2APIC mode every command is
   written behind an MFENCE and an LFENCE (`cpu.Msr.post`): the register
   does not wait for the stores before it, and an interrupt that came
   before what it is about (a flush asked, a hold) would find nothing to
@@ -7248,8 +7246,109 @@ where it was built another way:
   the gap as well, which is a few instructions wide: without it only
   chance would find them. What the tests cannot show: what
   a real processor does beside what its manual says of INVLPG, CR3 and
-  the APIC. The tests above (`threadtest` part 4, the QEMU set) are not
-  written.
+  the APIC. Of the tests above, `threadtest`'s part 4 has the word calls
+  and the wake lists; its cases for the flushes and the tags are not
+  written. `BRIX_THREADS_TAGS=1 tools/check_brix_threads.sh` boots the
+  whole set with the tags on.
+
+*As built, the parts together* (branch `wt-pc-kjoin`, 2026-12-30; host
+tests only). Part (3) was built while the big lock guarded every load and
+leave of a space. Part (2) made those move without it: a word call's
+switch, a yield's, and an idle processor's next thread load a space at any
+moment, beside a change of it, its end and the giving of its tag. Each
+place that rested on the lock, and what it rests on now:
+
+- **The change** (`smp.noteFlush`; steps 1 to 7 stand in its comment): the
+  entries, a full fence, the marks (`Space.mark`, whose last step is a
+  locked instruction), then the loaded set, read word by word with
+  acquire loads; each processor in it is told its pages, the epoch is
+  counted on, each is asked. **The load** (`Space.swap`): into the set by
+  a locked instruction, the mark taken by a locked instruction, CR3, out
+  of the old set by a locked instruction. A processor the change does not
+  find came after the read, so it reads the new tables and takes the
+  mark; or it has left, and CR3 named other tables before that.
+- **No answer inside a load.** A load runs with the interrupts off, waits
+  for no lock and so answers nothing between the set and CR3. A request
+  that comes then stays (`wanted`) for the next answer, which goes by the
+  space that is loaded by then.
+- **Who may be asked** is read from the set alone: a processor in a word
+  call has a program's space loaded and is in its set; it answers in a
+  wait for a small lock (`spin.mlx`), or ends the call and takes the
+  interrupt in user mode. One in the idle loop is on the boot tables and in no
+  set; it answers what was asked of it before it left at the first turn.
+  One that was asked and left the space since answers all the same:
+  nobody is taken out of the set of those asked.
+- **Free at once or hold** (`Process.reaches`): `elsewhere` bars the space
+  and then looks at the set, `kept` looks at the holders after that. A
+  processor enters the holders before it leaves the set, so one that is
+  gone from the set is found among the holders. Without tags the bar
+  alone closes the rest: a processor that comes into the set after the
+  look finds the bar and goes to the boot tables.
+- **A tag's place** is its own processor's alone, given and taken with the
+  interrupts off; another processor writes only its mark. The serial
+  number is written before the mark is taken, and a change reads the
+  serial number before it marks: a slot that is given to a space in
+  between is either found and marked, or loaded with a flush, which every
+  slot's first load is.
+- **A space left and loaded again without the lock** meets the same
+  count: `CHANGES` moves before the marks and after, a load that finds a
+  change under way drops, and one that finds the count moved with no mark
+  says so and ends the tags (936's and 935's rule, unchanged). A space's
+  own count and marks are one change's at a time, under the big lock.
+- **END_BY_SET** (`Scheduler.settle`): the memory of an ended process goes
+  when no other processor is in its set, whichever threads it had. Whoever leaves
+  a set without the lock looks whether that process lingers, notes it
+  (`owed`) and settles it with the lock before it goes to user mode. The
+  end writes `lingers` and then reads the set, the leaver leaves the set
+  and then reads `lingers`, each with a full fence between: one of the
+  two sees the other. `process_replace` waits for the last one
+  (`Process.awaitLeft`) before it lets go what its changes held and frees
+  the old space.
+- **LEAVE_LAST** (`Space.swap`): CR3, then out of the old set. It is the
+  one function that writes CR3 with another space.
+- **Page tables** are freed in one place, `Space.destroy`, with the
+  space. What a processor remembers of the upper levels (the
+  paging-structure caches) goes the way of the translations: without tags
+  the CR3 write that came before it left the set dropped both; with them
+  it is used under that tag alone, whose slot names a serial number no
+  later space has, and the first load of whatever space gets the tag next
+  drops both kinds. INVLPG for a page drops the upper levels too, so a
+  change's answer is no exception.
+- **The locks**: a wait for a bucket's, the heap's or the queue's lock
+  answers flushes, so the lock of a processor's list of what it is told
+  to drop (`flushes.mlx`, `Asked`) is taken with any other held. It is the
+  last of all: a few words are copied under it, with the interrupts off,
+  and nothing is waited for.
+- **The audit of the loaded sets** (`Scheduler.loadedSets`) can meet a
+  processor in the middle of a switch, in two sets, and one that the
+  machine under it leaves standing there for long. Each counts its
+  switches (`switching`, odd inside one), and only one that was in none
+  before and began none since is judged.
+
+*What 932 shows of it.* Its eight processors have a translation cache
+now: tagged, 64 lines and 8 tags each, last-level tables remembered as
+well as pages, filled by every access and ahead of any (before and after
+a load of CR3 too), and emptied only by the kernel's own INVLPG and CR3
+writes as the manuals have them. Each program has a field of pages at the
+same addresses as every other's, which its threads read and write while
+they use their words, and of which one at a time has a part mapped anew
+in place; programs branch, end and are replaced meanwhile; half of the
+rounds without tags, half with them. An
+access through a translation from before a change that was over, a table
+or a root that was freed, or a tag that has another space's lines, ends
+the test at once. Taken out of the kernel by hand, one at a time:
+
+| Rule | tags off, then on | tags on from the start |
+|---|---|---|
+| END_BY_SET (`settle` does not look at the set) | caught | caught |
+| LEAVE_LAST (out of the old set before CR3) | caught | caught |
+| the bar (a load does not look at it) | caught | **not caught**: `kept` makes nearly every change wait for answers |
+| nobody asked; one processor left out of the asked | caught | caught |
+| no mark | caught by the kernel's own check, and by a stale word with that check off | |
+| a new space's tag not dropped | caught | |
+| `reaches` without `kept` | | caught |
+| the set read before the marks | **not caught** here; 935 catches it | |
+| a wide flush sent to one processor alone | **not caught** here (it only delays: the others answer at their next entry); 936 catches it | |
 
 **28. L12a: a task reads its parent's owned data** (V12 lifted for
 what an owner holds; a plain LOCAL slice still does not cross; LANG
