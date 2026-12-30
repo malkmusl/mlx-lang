@@ -1488,7 +1488,8 @@ The linker holds neither its input nor its output in memory (Voyager's:
   relocations (imports, stubs, GOT words), then the image, an object's
   code relocated in the buffer it is written from.
 - `link_tables.mlx` writes `.symtab`, `.strtab` and `.mlx_lines` from the
-  objects' own records, in a pass more.
+  objects' own records, in a pass more. (`.mlx_tasks` is mlx4's own
+  executables': an object says nothing of its block literals yet.)
 - `link_output.mlx` writes the file, in order through one buffer, to
   `PATH.mlx-new`, renamed over `PATH` when it is whole: a link that fails, is
   killed or finds the disk full leaves the program before it, never part

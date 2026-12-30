@@ -123,7 +123,7 @@ there needs glibc. `tests/run_foreign.sh` checks that, and runs
 ## Symbol table and line table
 
 After an executable is written, `compiler/selfhost/object/symbol_table.mlx`
-adds three sections to it:
+adds three sections to it, and a fourth to a program with block literals:
 
 - `.symtab` and `.strtab`: every function named where it is declared,
   `path:line:name` (the module's path as the compiler loaded it, the line
@@ -137,6 +137,22 @@ adds three sections to it:
   `"MLXLINES"`, the number of entries and of files (u32 each), then per
   entry the code offset from `.text`, the file and the line (u32 each,
   lines from 1), then the files' paths, each ended by a NUL.
+- `.mlx_tasks`: the program's block literals, those given to std.task,
+  std.thread or a function of its own that takes one
+  (`compiler/selfhost/object/task_table.mlx`; x86_64 executables that mlx4
+  writes itself). `"MLXTASKS"`, the number of literals and of captures
+  (u32 each); per literal twelve u32: its function's code offset from
+  `.text` (0xFFFFFFFF: none of its own), its path, line, column and last
+  line, its kind (1 block, 2 scope, 3 task, 4 each, 5 thread), the type it
+  gives, what ends every run of it (1 the call that takes it, 2 the scope
+  literal named next, 3 nothing its place shows), the number of that scope
+  literal, its first capture, how many it has, and the bytes of its
+  context; per capture three u32: its name, its type and how it is taken
+  (1 by reference, 2 by copy, 3 by move); then the texts, each ended by a
+  NUL, which paths, types and names give the first byte of. The section is
+  loaded with nothing: a program's code and memory are the same without it.
+  `std.taskwatch.literals` reads it, and `mlx-codemap tasks PROGRAM` prints
+  it of a program that does not run.
 
 The crash handler of every program and of mlxlibc
 (`std/src/crash.mlx`) reads both from the file each address is in
@@ -145,6 +161,16 @@ and writes each frame as `path:line:name+0xOFFSET at path:line`;
 three ways and checks the lines it names. The sampling profiler
 `mlx-profile` (`tools/profile/`) names the functions it samples the same
 way; `tools/check_profile.sh` profiles `tests/support/profile_busy.mlx`.
+
+## A watched program's tasks
+
+What a program under `MLX_TASKS=1` shares (spec/04-stdlib/task.xml,
+Watching) is one object of memory: a header of a page (`MLXTSKS1`, the
+version, the process, the counts), then tables of records of a fixed size:
+threads, tasks, scopes, places and shared values. The sizes, the fields and
+the numbers of each state are `std/src/task/watch/layout.mlx`, which the
+writer and the readers share; a change of it raises `VERSION`, and a reader
+opens only its own.
 
 ## Shared objects
 

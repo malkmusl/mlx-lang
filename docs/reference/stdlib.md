@@ -267,7 +267,8 @@ ended task left and what a thread frees is overwritten (0xa5 in every
 byte), a freed block that is written before the task ends, a turn under a
 task that reads its values and a spawn on another thread's scope each end
 the program with a report. `MLX_TASK_WORKERS=N` sets the pool's workers
-(without it the processors the process may use, less one).
+(without it the processors the process may use, less one); `MLX_TASKS=1`
+shows what the tasks do while the program runs ([Tasks](#tasks-stdtask)).
 `tools/check_std_task.sh` holds the pool's tests to all of it, and
 `tests/threads/task_costs.mlx` measures what a task costs.
 
@@ -2768,6 +2769,26 @@ result, into its item, or to `std.shared.heap`. The type parameters are
 left out where the arguments and the bodies say them. What is refused, and
 what to write instead: [`diagnostics-selfhost.md`](diagnostics-selfhost.md),
 "Tasks".
+
+A program that runs with `MLX_TASKS=1` shows what its threads and tasks do
+to the other programs of its user: `mlx-codemap tasks` prints it,
+Observatory's *Threads* draws it while the program runs. From its first
+scope or loop on it keeps, in memory it shares, a record for each thread
+(what it does now, since when, for which lock or task it waits, the typed
+locks it holds), each live task (where it was spawned, by which task, on
+which thread it ran and for how long) and each open scope; per place of the
+source how often and how long; and what was lost (an item left in a closed
+channel, a result nobody took). `std.taskwatch` reads it: it maps the
+memory without the right to write, copies a record and takes the copy when
+its sequence word did not change meanwhile, so the program waits for
+nobody. The shared memory is brixOS's memory object behind the node
+`/temporary/mlx/tasks/PROGRAM-PID`, on Linux a file in
+`$XDG_RUNTIME_DIR/mlx/tasks` that only the user may read (the superuser
+too, as every file). `tests/990_task_watch_runtime.mlx` reads a known tree
+of tasks, waits and locks from another process, `991_task_watch_readers`
+holds readers that come, go and are killed to whole records of a busy
+program, `992_task_watch_ends` kills, crashes and forks the program;
+`tools/check_codemap_tasks.sh` holds the printed text to the same.
 
 ## URIs (`std.uri`)
 
