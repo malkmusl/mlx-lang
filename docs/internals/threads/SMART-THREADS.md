@@ -6195,7 +6195,8 @@ have the same helpers.
 `tools/check_bootstrap.sh`; (Ic) over the list of the trunk's commit before
 steps 20 and 21, 962 items, 0 differ; `run_tasks`, `run_blocks`, `run_borrows`,
 `run_classes`, `run_ownership`, `run_raw_boundary`, `run_threads`,
-`run_inline` and the other runners of the language, `check_copies.sh`,
+`run_inline` and the other runners of the language, every
+numbered test `run_std_modules.sh` runs, `check_copies.sh`,
 `check_lsp.sh` and `check_overflow_report.sh`. *Not run*: anything on
 brixOS and on aarch64.
 
