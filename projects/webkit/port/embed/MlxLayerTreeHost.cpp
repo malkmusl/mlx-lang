@@ -1943,6 +1943,12 @@ void MlxLayerTreeHost::flushCompositingState(const OptionSet<CompositionReason>&
         if (platformLayer->hasPendingBackingStoreTileUpdates())
             withTiles.append(WTF::move(platformLayer));
     }
+    if (skia) {
+        if (reasons.contains(CompositionReason::RenderingUpdate))
+            payDamageOwed();
+        else
+            oweDamage();
+    }
     for (auto& layer : withTiles)
         layer->processPendingBackingStoreTileUpdates();
 }
@@ -1976,7 +1982,51 @@ MLX_SKIA_LAYER_MEMBER(MlxLayerMaskImage, sk_sp<SkImage>, m_maskImage)
 MLX_SKIA_LAYER_MEMBER(MlxLayerMask, RefPtr<SkiaCompositingLayer>, m_mask)
 MLX_SKIA_LAYER_MEMBER(MlxLayerReplica, RefPtr<SkiaCompositingLayer>, m_replica)
 MLX_SKIA_LAYER_MEMBER(MlxLayerBackingStore, std::unique_ptr<SkiaBackingStore>, m_backingStore)
+MLX_SKIA_LAYER_MEMBER(MlxLayerDamage, std::optional<Damage>, m_layerDamage)
 #undef MLX_SKIA_LAYER_MEMBER
+
+// A frame for a video's picture (or a scroll of the scrolling thread's)
+// alone takes the layers' damage with it, of the update the main thread is
+// making too, or of the one whose tiles are still painted; what changed
+// there, the tiles, the filters and the images, comes with the update's own
+// frame (CoordinatedPlatformLayer::flushCompositingStateOnSkiaTarget). That
+// frame would have no damage of it any more: beside a video that plays, the
+// page kept its old pixels until something else painted over them. So the
+// damage taken early is kept, and is the update's frame's again.
+void MlxLayerTreeHost::oweDamage()
+{
+    auto owe = [&](CoordinatedPlatformLayer& layer) {
+        auto& target = layer.ensureSkiaTarget();
+        auto& damage = target.*mlxPrivateMember(MlxLayerDamage { });
+        // (A layer that shows nothing but such a picture has it by now.)
+        if (!damage || (target.contentsBuffer() && !(target.*mlxPrivateMember(MlxLayerBackingStore { }))))
+            return;
+        auto& owed = m_damageOwed.add(&layer, std::nullopt).iterator->value;
+        if (owed)
+            owed->add(*damage);
+        else
+            owed = *damage;
+    };
+    owe(m_rootLayer.get());
+    for (auto& layer : m_committedLayers)
+        owe(layer.get());
+}
+
+void MlxLayerTreeHost::payDamageOwed()
+{
+    if (m_damageOwed.isEmpty())
+        return;
+    auto pay = [&](CoordinatedPlatformLayer& layer) {
+        auto owed = m_damageOwed.take(&layer);
+        if (owed)
+            layer.ensureSkiaTarget().addDamage(WTF::move(*owed));
+    };
+    pay(m_rootLayer.get());
+    for (auto& layer : m_committedLayers)
+        pay(layer.get());
+    // (A layer gone meanwhile: the frame's walk finds its place itself.)
+    m_damageOwed.clear();
+}
 
 static void mlxPrepareRasterMask(SkiaCompositingLayer& mask)
 {
@@ -2941,6 +2991,7 @@ void MlxLayerTreeHost::leaveCompositor()
         for (auto& layer : m_committedLayers)
             layer->invalidateTarget();
         mlxForgetFilterResults();
+        m_damageOwed.clear();
         m_target = { };
         m_gpu = nullptr;
         m_card = nullptr;

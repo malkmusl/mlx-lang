@@ -287,6 +287,8 @@ private:
     void flushPendingState();
     void commitScene();
     void flushCompositingState(const OptionSet<CompositionReason>&);
+    void oweDamage();
+    void payDamageOwed();
     void requestCompositionForRenderingUpdate();
     void scheduleFrameLocked() WTF_REQUIRES_LOCK(m_stateLock);
     void renderFrame();
@@ -370,6 +372,10 @@ private:
     HashSet<Ref<CoordinatedPlatformLayer>> m_pendingLayers WTF_GUARDED_BY_LOCK(m_pendingLayersLock);
     HashSet<Ref<CoordinatedPlatformLayer>> m_pendingLayersToRemove WTF_GUARDED_BY_LOCK(m_pendingLayersLock);
     HashSet<Ref<CoordinatedPlatformLayer>> m_committedLayers;
+    // The damage frames without a rendering update took of layers whose
+    // change comes with the next one (oweDamage; the layers' addresses
+    // only, compared with those committed. Compositor thread).
+    HashMap<CoordinatedPlatformLayer*, std::optional<Damage>> m_damageOwed;
     Lock m_sceneStateLock;
     std::atomic<bool> m_didChangeLayers { false };
     std::atomic<unsigned> m_pendingTiles { 0 };

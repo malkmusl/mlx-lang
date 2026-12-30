@@ -126,6 +126,9 @@
 #      "textures T") come back to one tab's (BitmapTexturePool's unused
 #      textures released on the main thread's run loop, whichever page
 #      asked for them first).
+#  25b. a page that changes beside a video that plays (beside.html): all
+#      of its changes are shown, though the video's pictures make frames
+#      of their own between an update of the page and that update's.
 #  26. videos: a file played by itself to its end, H.264 (media.html) and
 #      H.265 (hevc.html), decoded on the CPU here; and a page that plays
 #      through a media source (mse.html): a script's play() far inside the
@@ -995,6 +998,17 @@ else
         fi
     fi
 fi
+# 25b: a page that changes beside a video that plays (beside.html): the
+# video's pictures make frames between an update of the page and that
+# update's own, which is to show all the update changed.
+write_runner "$work/voyager-beside" beside.html
+printf 'wait 14000\nshot %s\nclose\n' "$work/beside.ppm" > "$work/beside.script"
+run_scenario beside "$work/beside.script" "$work/voyager-beside"
+log=$work/voyager.log
+grep -qxF "voyager: title beside:done" "$log" || { cat "$log" >&2; fail "the page beside a video did not come to its end"; }
+[[ -n "$(box_of "$work/beside.ppm" 0000c0)" ]] || { cat "$log" >&2; fail "the page beside a video is not on the screen"; }
+[[ -z "$(box_of "$work/beside.ppm" c00000)$(box_of "$work/beside.ppm" a00000)" ]] || { cat "$log" >&2; fail "beside a video that plays the page kept old pixels ($(box_of "$work/beside.ppm" c00000), $(box_of "$work/beside.ppm" a00000))"; }
+echo "ok   beside a video that plays the page's changes are all shown"
 # 26: a video playing by itself (media.html: WebKit's test.mp4 of 6 s,
 # H.264 with a silent AAC track, through the port's media engine; no
 # sound server here, so the clock runs by the wall, and no GPU decoder
