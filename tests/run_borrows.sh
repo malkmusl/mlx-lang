@@ -53,7 +53,10 @@
 #
 # What it may do: tests/threads/owned_box_runtime.mlx,
 # borrow_binding_runtime.mlx, borrow_numbers_runtime.mlx (a callee that
-# keeps numbers it read through a borrow), borrow_generic_runtime.mlx
+# keeps numbers it read through a borrow), borrow_plain_copies_runtime.mlx
+# (one that keeps structs of numbers and bytes it copied out of one; what
+# is an address after all is in e6007_plain_copies.mlx),
+# borrow_generic_runtime.mlx
 # (the instances of generic functions), borrow_pruned_runtime.mlx (what
 # an instance does not take of its function), borrow_members_runtime.mlx
 # (the ways a generic function's body names a field, which the lowering
@@ -595,6 +598,8 @@ fi
 # What a borrow may do; the owners.
 runs classes owned_box_runtime
 runs classes borrow_numbers_runtime
+runs classes borrow_plain_copies_runtime
+marked classes,walk e6007_plain_copies
 runs classes borrow_generic_runtime
 runs classes borrow_reading_call_runtime
 runs classes borrow_pruned_runtime

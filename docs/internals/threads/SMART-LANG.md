@@ -1571,7 +1571,14 @@ Details:
   `into.* = try channel.receive()` (step 19). A load from the
   function's own storage is followed whatever its type, so an address
   laundered through a local integer is still seen
-  (`borrow_numbers_runtime`, `e6007_borrow_as_number`).
+  (`borrow_numbers_runtime`, `e6007_borrow_as_number`). A copy of memory
+  carries the type of what it copies, so a struct of numbers read out of
+  a job, and `std.mem.copy`, whose blocks are arrays of bytes, keep
+  nothing either; what they were copied from is followed on by marks of
+  its own (`HELD_PLAIN`, `HELD_POINTED`, `HELD_PUNNED` in `escape.mlx`),
+  so that an address among the numbers, made one or read as one through a
+  cast, is still seen (`borrow_plain_copies_runtime`,
+  `e6007_plain_copies`).
 - *A system call keeps nothing* (step 19). The solve took it for a call
   into code the compiler does not see, so every lock of a borrowed object
   was refused: `m.lock()` hands the address of its word to a futex. A

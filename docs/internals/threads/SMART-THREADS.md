@@ -5382,6 +5382,7 @@ names as `std.owned`. A body with more than the walk follows is refused.
 default level, -O0 and -O3 with the same words. Fixtures the text does not name: `e6007_borrow_as_number`,
 `e6007_generic_body`, `e6007_generic_body_call`, `e6007_inlined_call`,
 `e6008_generic_body`, `borrow_generic_runtime`, `borrow_numbers_runtime`,
+`borrow_plain_copies_runtime`, `e6007_plain_copies`,
 `borrow_rules_model` (the rules told by hand), `borrow_arguments_lir` (a
 program made by hand), tests/574. `tools/check_borrows.sh` counts
 MLX-E6007 and MLX-E6008 over the identity list's programs;
@@ -6321,15 +6322,15 @@ for step 21; `projects/nebula/test.sh`, its 08_claim and 09_spread):
   clock, with the other builds on the same processors, those four threads
   took 438.4 ms at best and 483.1 in the median, 2.5 and 2.3 times as
   fast: that step 26's 3 times are reached is not shown yet.
-- **Two gaps of the compiler** the code goes around. (a) A struct read
-  out of a job is taken for a view into it, and in one struct with the
-  working memory it makes a block of the job "keep" the claim (E6007):
-  `drawBlock` copies the area's four numbers. So does a `std.mem.copy` of
-  512 bytes and more, for which `core/device.mlx` has `copyRow`. (b) **A
-  wrong program**: an optional struct read from memory (a global, a
-  field, a copy of either) and passed by value arrives as present when it
-  is null; a local, a parameter and a literal arrive right. The
-  transforms' tables are therefore optional addresses.
+- **Two gaps of the compiler** came up here and are closed. (a) A struct
+  of plain numbers read out of a job was taken for a view into it, and a
+  `std.mem.copy` of 512 bytes and more for storing one (E6007): a copy
+  carries the type of what it copies now, and a tile's rows and a block's
+  area are copied as they are (`tests/threads/borrow_plain_copies_runtime`,
+  `e6007_plain_copies`). (b) A wrong program: an optional struct read from
+  memory (a global, a field, a copy of either) and passed by value arrived
+  as present when it was null (`tests/980_optional_struct_values_runtime.mlx`).
+  The transforms' tables are optional addresses, which cost no copy.
 - **When step 20 is merged**, `Lazy.getFn(make)` is gone: the eight uses
   become `get(|| { return make() })`.
 - **Left serial**: a filter about the whole rectangle (its pixels are one

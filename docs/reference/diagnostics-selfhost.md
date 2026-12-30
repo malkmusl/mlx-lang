@@ -508,7 +508,14 @@ A function with more than the compiler follows (128 owners and borrows in
 scope at once, loops nested deeper than 32) is refused at its name, with
 MLX-E6007: split it. A number is never a borrow: `v.length` and `v[0]` of
 a `[]const u64` are stored where they are wanted
-(`tests/threads/borrow_numbers_runtime.mlx`).
+(`tests/threads/borrow_numbers_runtime.mlx`), and so is a value of any
+type that holds no address: `area = job.*.area` keeps nothing of the job,
+though a view lies beside the area, and neither do the pixels of a view
+copied by `std.mem.copy`
+(`tests/threads/borrow_plain_copies_runtime.mlx`). An address stays one
+when it passes for a number: put into a struct of numbers by
+`@intFromPtr`, or read as numbers through a cast or as bytes of the
+struct that holds it (`tests/threads/e6007_plain_copies.mlx`).
 
 The way out of a refusal is to end the borrow first: declare the view in a block of
 its own, or after the change. `tests/run_borrows.sh` holds every place
