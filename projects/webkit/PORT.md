@@ -3072,8 +3072,9 @@ What M2 found, and how the port meets it without a patch:
 - **What M6 leaves.** A `text/plain` document crashes in
   TextDocumentParser (its fake `<meta>`'s QualifiedName is null in its
   unified unit: mlx-cc's static initialization order, to be found); the
-  test server's echo answers in HTML meanwhile. Pings and beacons are
-  refused, a Blob is not sent over a WebSocket, DNS prefetch and the
+  test server's echo answers in HTML meanwhile. A Blob is not sent over
+  a WebSocket, a `fetch` with `keepalive` ends with its page, DNS
+  prefetch and the
   network state notifier are stubs (their `STUB` lines). mlx-cc gaps
   M6 met and went around: two `static` functions of one name in one
   unified unit are merged silently (MlxNetwork's `tracing` renamed), and

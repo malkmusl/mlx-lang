@@ -644,6 +644,8 @@ static RefPtr<Page> makePage(IntSize viewSize, MlxFrameLoaderClient** client, Lo
         settings.setAcceleratedCompositingEnabled(false);
     // (A link's download attribute, as WebKit2's ports have it on.)
     settings.setDownloadAttributeEnabled(true);
+    // (navigator.sendBeacon, as WebKit's preferences have it.)
+    settings.setBeaconAPIEnabled(true);
     // (WebKitTestRunner's: TestController::resetPreferencesToConsistentValues.)
     settings.setStandardFontFamily("Times"_s);
     settings.setFixedFontFamily("Courier"_s);
