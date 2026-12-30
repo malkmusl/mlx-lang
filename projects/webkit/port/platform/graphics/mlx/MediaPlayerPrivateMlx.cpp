@@ -245,6 +245,11 @@ static const MediaTime& frameSlack()
 // Decoding that cannot keep up works ahead of the clock by what makes its
 // pictures come out in time, by no more than this (seconds).
 static constexpr double longestLead = 0.5;
+// Pictures that came out late are counted up to so many, and from so many
+// on those no other picture needs are not decoded (from one on they are
+// decoded without their loop filter).
+static constexpr double mostLate = 4;
+static constexpr double lateToLeaveOut = 2;
 
 // How long a decoder is kept that decodes nothing (its player does not
 // play, or nobody sees it), and what all the players that do not play may
@@ -468,6 +473,11 @@ struct MediaPlayerPrivateMlx::VideoDecoding {
     // come out in time: the decoder gives them in their order, some
     // pictures after each was decoded.
     double lead { 0 };
+    // How many of the last pictures came out after their time (one that
+    // came in time takes an eighth off, one left out for it a whole):
+    // what is left out goes by it, long before a sample is behind the
+    // clock itself.
+    double late { 0 };
     // When a video far behind may look for a key picture ahead again.
     MonotonicTime nextLookAhead;
     MediaTime lastShownTime { MediaTime::invalidTime() };
@@ -1918,6 +1928,7 @@ void MediaPlayerPrivateMlx::videoLoop()
             video.catchingUp = false;
             video.skippedSlot = std::nullopt;
             video.lead = 0;
+            video.late = 0;
             video.lastShownTime = MediaTime::invalidTime();
         }
         if (sample) {
@@ -2016,6 +2027,7 @@ void MediaPlayerPrivateMlx::wake(VideoDecoding& video)
 {
     video.asleep = false;
     video.lead = 0;
+    video.late = 0;
     video.skippedSlot = std::nullopt;
     auto samples = std::exchange(video.sinceSync, { });
     bool ended = false;
@@ -2209,6 +2221,16 @@ bool MediaPlayerPrivateMlx::skipLateSample(VideoDecoding& video, MediaSampleMlx&
     auto now = clockTime();
     if (video.catchingUp && end <= now)
         return !isReferencePicture(sample);
+    // Pictures come out late: the next ones no other needs are left out,
+    // which is what brings the others back in time. One for each that was
+    // late: with pictures missing the others come out of the stream's
+    // order later still, and would keep this going by themselves.
+    if (video.late >= lateToLeaveOut && !isReferencePicture(sample)) {
+        video.late -= 1;
+        ++m_droppedFrames;
+        ++video.undecoded;
+        return true;
+    }
     if (end > now + MediaTime::createWithDouble(video.lead))
         return false;
     if (m_demuxer && end + MediaTime(1, 2) < now && MonotonicTime::now() >= video.nextLookAhead) {
@@ -2278,7 +2300,7 @@ void MediaPlayerPrivateMlx::decodeVideoSample(VideoDecoding& video, Ref<MediaSam
     }
     // Pictures came late of late: those no other needs without their loop
     // filter, before any is left out (skipLateSample).
-    if (video.kind == 2 && video.lead > 0.02 && !isReferencePicture(sample.get())) {
+    if (video.kind == 2 && (video.lead > 0.02 || video.late >= 1) && !isReferencePicture(sample.get())) {
         mlxweb_video_leave_unfiltered(video.decoder);
         ++video.unfiltered;
     }
@@ -2384,6 +2406,7 @@ void MediaPlayerPrivateMlx::presentDueFrames(VideoDecoding& video)
                 auto behind = clockTime() - frame.time;
                 // (More lead while they come late, less while early.)
                 video.lead = std::clamp(video.lead + behind.toDouble() * 0.25, 0.0, longestLead);
+                video.late = behind > MediaTime::zeroTime() ? std::min(video.late + 1, mostLate) : std::max(video.late - 0.125, 0.0);
                 if (behind >= MediaTime::zeroTime() && late) {
                     ++m_droppedFrames;
                     late = std::nullopt;
