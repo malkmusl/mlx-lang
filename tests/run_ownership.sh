@@ -69,6 +69,14 @@
 #     before (2 and 13); tests/03_move.mlx is refused as before (a module's
 #     variable keeps the order of the text).
 #
+# What is returned leads into no frame (MLX-E6011, every program):
+#
+#   - tests/threads/e6011_frame_returned.mlx refused at each line that says
+#     so with its words, and nowhere else, at -O0 and -O2 alike;
+#   - tests/985_returned_addresses_runtime.mlx, what may be returned though
+#     it is an address or was read through one, compiles without a word and
+#     exits 13 at -O0 and -O2.
+#
 # The counts: tools/check_copies.sh counts three fixtures given by their
 # arguments (the places by rule, the deinit-move, every place with its
 # function and program), and takes a step of build.mlx and an item of the
@@ -463,6 +471,27 @@ for level in -O0 -O2; do
     silent move_first_met_runtime tests/threads/move_first_met_runtime.mlx 13 "$level"
     silent generic_plain_instance_runtime tests/threads/generic_plain_instance_runtime.mlx 13 "$level"
     silent w6002_generic_unread "$generic" 13 "$level"
+done
+# ---------------------------------------------------------------------------
+# What is returned leads into no frame.
+frames=tests/threads/e6011_frame_returned.mlx
+for level in -O0 -O2; do
+    silent 985_returned_addresses_runtime tests/985_returned_addresses_runtime.mlx 13 "$level"
+    status=0
+    output=$("$compiler" --quiet "$level" "$frames" -o "$work/frames" 2>&1) || status=$?
+    wanted=0
+    missing=""
+    while IFS=: read -r line rest; do
+        wanted=$((wanted + 1))
+        words=${rest#*// expect }
+        grep -qE "^$frames:$line:[0-9]+: error: " <<< "$output" && grep -F "$frames:$line:" <<< "$output" | grep -qF "error: $words" || missing+=" $line"
+    done < <(grep -n '// expect MLX-E6011' "$frames")
+    said=$(grep -c ': error: ' <<< "$output" || true)
+    if [[ $status -eq 10 && -z "$missing" && $wanted -gt 0 && $said -eq $wanted ]]; then
+        pass "e6011_frame_returned $level: refused at its $wanted places and nowhere else"
+    else
+        fail "e6011_frame_returned $level: exit $status, $said errors for $wanted places, not as written at lines:$missing"
+    fi
 done
 silent 219_autodrop_reinitialize_runtime tests/219_autodrop_reinitialize_runtime.mlx 2
 silent 399_generic_noncopy_autodrop_runtime tests/399_generic_noncopy_autodrop_runtime.mlx 13

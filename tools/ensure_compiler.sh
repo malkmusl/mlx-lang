@@ -1549,7 +1549,7 @@ runs_tasks() {
     passes_tests "$1" threads/task_captures_runtime threads/task_owns_moved_capture_runtime threads/tagged_union_check_runtime || return 1
     probe=$(mktemp -d mlx-out/probe.XXXXXX)
     for place in \
-        "e7006_capture_slice.mlx:18:37: error: MLX-E7006: \`name\` is a LOCAL" \
+        "e7006_capture_slice.mlx:15:37: error: MLX-E7006: \`name\` is a LOCAL" \
         "e6008_capture_inner_block.mlx:23:16: error: MLX-E6008: \`frozen\` is dropped while tasks spawned in this scope use it" \
         "e6007_handle_escapes.mlx:7:29: error: MLX-E6007: a scope does not give back" \
         "e6002_regime.mlx:12:18: error: MLX-E6002: this program runs tasks" \
@@ -1561,6 +1561,28 @@ runs_tasks() {
     done
     rm -rf -- "$probe"
     [[ $works == 1 ]]
+}
+
+# Whether $1 gives a task a view into an owner of its parent's and holds the
+# owner still for it (Smart Threads step L12a; spec/00-language/threads.xml,
+# Views): sixteen tasks that read one list, and a list changed while a task
+# has a view of it, refused.
+captures_views() {
+    local output
+    passes_tests "$1" threads/task_reads_list_runtime || return 1
+    output=$("$1" --quiet tests/threads/e6008_capture_view.mlx 2>&1) && return 1
+    [[ "$output" == *"tests/threads/e6008_capture_view.mlx:36:14: error: MLX-E6008: \`list\` is changed while tasks spawned in this scope use it"* ]]
+}
+
+# Whether $1 refuses a returned address that leads into the function's own
+# frame (MLX-E6011; spec/00-language/ownership.xml, Frames), and copies a
+# struct a `for` gives out of the frame when a tuple or an error union
+# takes it back (tests/985_returned_addresses_runtime.mlx exits 13).
+keeps_the_frame() {
+    local output
+    passes_tests "$1" 985_returned_addresses_runtime || return 1
+    output=$("$1" --quiet tests/threads/e6011_frame_returned.mlx 2>&1) && return 1
+    [[ "$output" == *"tests/threads/e6011_frame_returned.mlx:15:5: error: MLX-E6011: what is returned leads to \`x\`"* ]]
 }
 
 # Whether the programs $1 builds of tests/NAME.mlx, for each NAME after
@@ -1893,6 +1915,8 @@ probes=(
     "follows_borrows|the borrows: a view into a class-qualified value kept where it is declared (MLX-E6007), the value standing still while one is in use (MLX-E6008), under a \`for\` that goes over it, between the operands of one expression, through a plain value that holds its address, in generic instances too; containers of owners moved and not copied; and std.owned"
     "reads_blocks|blocks: \`@Block(fn(A...) -> R)\`, \`|x| { ... }\` as an argument and after a call, the type parameters a call leaves out (MLX-E4016, MLX-E6009), errors of any set in \`!T\`, and std.owned.List.each"
     "runs_tasks|tasks: the bodies of std.task's scopes, tasks and loops, their captures by copy, by move and by reference (MLX-E7006, MLX-E6009, MLX-E6008, MLX-E6007), what a task's code reaches (MLX-W7002, MLX-E7015), and the tag of a union looked at in a program with tasks"
+    "captures_views|a view into an owner (\`list.items()\`, \`box.get()\`) captured by a task, the owner standing still until the scope ends (MLX-E6008, MLX-E7006)"
+    "keeps_the_frame|a returned address that leads into the function's own frame refused (MLX-E6011), and a struct a \`for\` gives copied out of it"
     "casts_bytes_to_words|@bitCast between bytes in memory and a float, a bool, an enum, an address, an optional or a wide integer (the value, not the bytes' address)"
     "lowers_enum_tags_at_their_type|@intFromEnum lowered as a number of the enum's tag type (an enum(i8)'s -2 below 0)"
     "types_loop_values|a loop used as a value typed where its breaks are (a local of its body, two words, a ?struct) and checked as a loop"
