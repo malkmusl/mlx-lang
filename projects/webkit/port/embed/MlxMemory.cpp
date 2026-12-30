@@ -11,6 +11,7 @@
 #include "MlxPicture.h"
 #include "port/MlxWebPort.h"
 #include "port/platform/graphics/mlx/MlxDarkImages.h"
+#include <JavaScriptCore/ExecutableAllocator.h>
 #include <JavaScriptCore/JSLock.h>
 #include <JavaScriptCore/VM.h>
 #include <algorithm>
@@ -34,6 +35,10 @@ WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_END
 // own.)
 extern "C" int malloc_trim(size_t);
 extern "C" void malloc_stats();
+// (The C library's part of std.leaks: whether the process's memory is
+// watched, and what a part of it is for.)
+extern "C" int mlx_memory_watched();
+extern "C" void mlx_memory_note(const char* purpose, size_t bytes, size_t reserved, int own);
 
 namespace WebCore {
 
@@ -121,6 +126,52 @@ static void release(Critical critical)
     trimHeaps();
 }
 
+// ---------------------------------------------------------------------------
+// Under the leak check
+
+void watchBlocks()
+{
+    if (!mlx_memory_watched())
+        return;
+    // WebKit's own heap hands blocks out of pages it maps itself, which no
+    // watch sees into. Told so before it is first asked, it takes every
+    // block from the C library's malloc, which under the check is the
+    // watched heap: each block is then named by the functions that asked.
+    setenv("Malloc", "1", 0);
+    if (WTF::isFastMallocEnabled())
+        fprintf(stderr, "memory: WebKit's heap was in use before the leak check could take its place: its blocks are not named (Malloc=1 in the environment does it)\n");
+}
+
+// What the parts say of themselves, for the memory file: views of memory
+// that the blocks and mappings account for already, by what it is for.
+static void noteParts()
+{
+    if (!mlx_memory_watched())
+        return;
+    {
+        auto& vm = commonVM();
+        JSC::JSLockHolder locker(vm);
+        mlx_memory_note("JavaScript heap: objects in use, of its blocks", vm.heap.size(), vm.heap.capacity(), 0);
+        mlx_memory_note("JavaScript heap: beside its blocks (buffers, strings, code)", vm.heap.extraMemorySize(), vm.heap.extraMemorySize(), 0);
+    }
+    auto code = JSC::ExecutableAllocator::committedByteCount();
+    mlx_memory_note("JavaScript machine code", code, code, 0);
+    size_t tiles = CoordinatedTileBuffer::getMemoryUsage();
+    mlx_memory_note("layer tiles", tiles, tiles, 0);
+    auto cache = MemoryCache::singleton().getStatistics();
+    mlx_memory_note("cache: pictures, of that decoded", cache.images.decodedSize, cache.images.size, 0);
+    mlx_memory_note("cache: scripts", cache.scripts.size, cache.scripts.size, 0);
+    mlx_memory_note("cache: style sheets", cache.cssStyleSheets.size, cache.cssStyleSheets.size, 0);
+    mlx_memory_note("cache: fonts", cache.fonts.size, cache.fonts.size, 0);
+    size_t pixels = MlxPicture::keptBytes();
+    mlx_memory_note("pictures' pixels kept", pixels, pixels, 0);
+    mlx_memory_note("dark pictures remembered", mlxDarkImagesCount().rememberedBytes, mlxDarkImagesCount().rememberedBytes, 0);
+    mlx_memory_note("Skia: glyphs", SkGraphics::GetFontCacheUsed(), SkGraphics::GetFontCacheLimit(), 0);
+    mlx_memory_note("Skia: pictures and paths", SkGraphics::GetResourceCacheTotalBytesUsed(), SkGraphics::GetResourceCacheTotalByteLimit(), 0);
+    size_t documents = Document::allDocuments().size();
+    mlx_memory_note("documents alive (a count, not bytes)", documents, documents, 0);
+}
+
 static constexpr Seconds lengthOfLook = 5_s;
 
 // Every five seconds: the machine's own shortage, whoever takes the memory
@@ -128,6 +179,7 @@ static constexpr Seconds lengthOfLook = 5_s;
 // can go), and how large this process has grown.
 static void look()
 {
+    noteParts();
     auto left = mlxweb_memory_left();
     if (left < 10)
         MemoryPressureHandler::singleton().triggerMemoryPressureEvent(left < 5);

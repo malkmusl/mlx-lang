@@ -8,6 +8,12 @@ namespace WebCore {
 
 namespace MlxMemory {
 
+// Under the leak check (MLX_LEAK_CHECK, or watched by MLX Observatory):
+// WebKit's own heap takes its blocks from the watched one, so that the
+// memory file names who asked for each. First in main, before anything of
+// WebKit is asked for memory; nothing without the check.
+void watchBlocks();
+
 // Bounds the caches and starts the watch (once; on the main thread, before
 // the first page).
 void watch();
