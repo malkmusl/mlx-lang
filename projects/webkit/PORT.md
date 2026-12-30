@@ -40,7 +40,7 @@ Four ways to choose without patching, in this order of preference:
 1. **Configuration**: a `USE_*`/`ENABLE_*` off where WebKit supports it
    (video, WebRTC, XSLT), on where WebKit's generic code is enough.
 2. **Source selection**: compiling WebKit's generic files and the
-   platform files of another port that fit (Skia's graphics, the BMP, GIF
+   platform files of another port that fit (Skia's graphics, the BMP
    and ICO decoders, the Adwaita theme, the PlayStation port's
    accessibility stubs, `platform/unix`), and not compiling the ones that
    do not (the soup network code, `FontCacheSkia.cpp`).
@@ -828,7 +828,7 @@ port in the tarball that builds WebCore without GLib).
 | Compositing | `USE_COORDINATED_GRAPHICS` and `USE_TEXTURE_MAPPER` on (since M8), layers composited on the GPU by TextureMapper over ANGLE's GLES (since M8's third part), on the CPU by `SkiaCompositingLayer` without a Vulkan device or on a CPU's (lavapipe), unless `MLX_COMPOSITING=gpu`; asynchronous scrolling on a scrolling thread | WPE's and GTK's layers, tiles, TextureMapper and scrolling tree as they are ("Compositing") |
 | WebGL | `ENABLE_WEBGL` and `USE_ANGLE` (since M8): `GraphicsContextGLANGLE` with the port's GraphicsContextGLMlx, ANGLE on Vulkan (libmlxvulkan.so) | ANGLE is WebKit's WebGL everywhere; Vulkan is what std.gpu speaks, and lavapipe runs it without a GPU ("WebGL") |
 | Network | neither `USE_SOUP` nor `USE_CURL` | A load is the embedder's (`LoaderStrategy`), over std.http and std.tls |
-| Images | WebCore's `ScalableImageDecoder`, with our PNG, JPEG and WebP decoders; WebKit's BMP, GIF, ICO as they are | WebCore's decoders call libpng, libjpeg, libwebp; ours call std.png, std.jpeg, std.webp, when the picture is painted ("Images") |
+| Images | WebCore's `ScalableImageDecoder`, with our PNG, JPEG, WebP and GIF decoders; WebKit's BMP and ICO as they are | WebCore's decoders call libpng, libjpeg, libwebp; ours call std.png, std.jpeg, std.webp, std.gif, when the picture is painted ("Images") |
 | Colour | `USE_LCMS` off, colour management in our decoders (std.colorprofile) | Little CMS is only the decoders' |
 | Fonts | Skia's typefaces and our font manager over std.fontconfig | below |
 | Text paths | `USE_FONT_VARIANT_VIA_FEATURES` off (GTK and WPE: on) | Kerned and shaped text goes to the complex (HarfBuzz) path through FontCascade::codePath, since GTK's and WPE's own branch for it is under `PLATFORM()`; GLib's layout tests expect it kerned |
@@ -874,7 +874,8 @@ each is made ("Compositing" and "Images" below):
 
 - a tile of nothing has no pixels, and tiles of one colour share one's;
 - a picture's pixels go when nobody drew it for a minute, sooner while
-  there are more than 48 MB of them;
+  there are more than 48 MB of them; what animations are played in likewise,
+  with 48 MB of its own;
 - a page at rest for four seconds keeps its last frame and not the target
   of the next; a tab behind the others for ten seconds keeps neither its
   frame nor its tiles (they are painted before it is shown again);
@@ -1817,12 +1818,14 @@ page, 5.6 s on the slowest.
 `ScalableImageDecoder::create`, which picks a decoder by the data's
 signature among `BMPImageDecoder`, `GIFImageDecoder`, `ICOImageDecoder`,
 `JPEGImageDecoder`, `PNGImageDecoder`, `WEBPImageDecoder`, including
-each by its name. BMP, GIF and ICO are WebKit's own C++ readers:
-compiled as they are. PNG, JPEG and WebP are the port's own classes of
-the same names (port/platform/image-decoders/PNGImageDecoder.h and the
-others), found first on the include path: `MlxImageDecoder`, a subclass
-of `ScalableImageDecoder` as WebKit's are, over std.png, std.jpeg and
-std.webp; WebKit's png/, jpeg/ and webp/ directories are not compiled.
+each by its name. BMP and ICO are WebKit's own C++ readers: compiled as
+they are. PNG, JPEG, WebP and GIF are the port's own classes of the same
+names (port/platform/image-decoders/PNGImageDecoder.h and the others):
+`MlxImageDecoder`, a subclass of `ScalableImageDecoder` as WebKit's are,
+over std.png, std.jpeg, std.webp and std.gif; WebKit's png/, jpeg/, webp/
+and gif/ are not compiled. The first three are found first on the include
+path; ScalableImageDecoderMlx.cpp, which is WebKit's ScalableImageDecoder.cpp
+with it, has the port's GIFImageDecoder seen instead of WebKit's.
 ImageBackingStoreSkia.cpp is compiled as it is.
 
 **Nothing is decoded before it is painted, and nothing of it on the main
@@ -1868,10 +1871,24 @@ A picture that is still coming is shown as far as it has come, a
 progressive JPEG as its scans refine it; a file that is cut off or
 damaged keeps the rows that are good.
 
-An animated WebP's frames are each made of those before, so the decoder
-keeps one canvas and goes on from frame to frame: the next one ahead of
-its time on the decoding thread (`ImageFrameAnimator` asks for it), never
-all of them. The frames of an animated PNG are not read yet (its first
+The frames of an animated WebP or GIF are each made of those before, so the
+decoder keeps one picture and goes on from frame to frame (`MlxAnimation`):
+the next one ahead of its time on the decoding thread
+(`ImageFrameAnimator` asks for it), never all of them. The frame that is
+shown is asked for by the painting while the next one is on its way: it is
+decoded before that one, and the last two frames are kept, so that neither
+way round the animation has to be played from its start. WebCore throws
+its decoder away with the pictures it decoded when its cache is full or a
+page is hidden, and makes another one for the same file later: that one
+goes on with the same `MlxAnimation`, found by the file. An animation out
+of sight is not played (WebKit's `ImageFrameAnimator` stops at the first
+frame nobody draws), and what it is played in, three of its pictures, is
+given back like other pixels, the one its frames are made in last
+("How much is kept"). Whether a GIF file is an animation is known when all
+of it is there; until then its first frame is shown as far as it has come.
+(With WebKit's own GIF decoder the frame shown was decoded on the main
+thread, in the middle of painting: 7 % of its time on a news site with
+fourteen of them.) The frames of an animated PNG are not read yet (its first
 picture is shown), nor are the files' colour profiles
 (std.colorprofile).
 
@@ -1886,10 +1903,15 @@ the picture is decoded again, from its file, by the same threads. Skia
 hands out a picture's pixels without saying for how long
 (`SkImage::peekPixels`), so whoever wants them asks `MlxPicture::pixels`;
 those of a picture that Skia itself peeked into stay. A picture under 16 KB
-and an animation's frame stay as well. When the memory runs short ("Memory"
-above) all that lie unused go at once. An animation's canvas
-is at most 8K video's (2^25 pixels): some five of them are there while it
-plays, and a header may claim 2 GB for each.
+stays as well. What animations are played in is counted apart: the last two
+frames go after a minute out of sight, sooner while all together is more than
+48 MB; the picture the frames are made in goes only where that is not enough,
+or after five minutes, as the next frame then takes all since the last one
+that hides those before it. When the memory runs short ("Memory" above) all
+that lie unused go at once. An animation's picture is at most 8K video's (2^25
+pixels; of a larger GIF file the first frame is shown, a larger WebP is no
+picture): some five of them are there while it plays, and a header may claim
+2 GB for each.
 
 ### Fonts and text
 

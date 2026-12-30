@@ -174,6 +174,8 @@ static void noteParts()
     mlx_memory_note("cache: fonts", cache.fonts.size, cache.fonts.size, 0);
     size_t pixels = MlxPicture::keptBytes();
     mlx_memory_note("pictures' pixels kept", pixels, pixels, 0);
+    size_t played = MlxAnimation::playedBytes();
+    mlx_memory_note("what animations are played in", played, played, 0);
     mlx_memory_note("dark pictures remembered", mlxDarkImagesCount().rememberedBytes, mlxDarkImagesCount().rememberedBytes, 0);
     mlx_memory_note("Skia: glyphs", SkGraphics::GetFontCacheUsed(), SkGraphics::GetFontCacheLimit(), 0);
     mlx_memory_note("Skia: pictures and paths", SkGraphics::GetResourceCacheTotalBytesUsed(), SkGraphics::GetResourceCacheTotalByteLimit(), 0);
@@ -423,7 +425,7 @@ void report(ASCIILiteral when)
     part("style sheets", cache.cssStyleSheets);
     part("fonts", cache.fonts);
     auto dark = mlxDarkImagesCount();
-    fprintf(stderr, "memory:   pictures' pixels: %.1f, %u dark ones of %.1f\n", megabytes(MlxPicture::keptBytes()), dark.remembered, megabytes(dark.rememberedBytes));
+    fprintf(stderr, "memory:   pictures' pixels: %.1f, animations %.1f, %u dark ones of %.1f\n", megabytes(MlxPicture::keptBytes()), megabytes(MlxAnimation::playedBytes()), dark.remembered, megabytes(dark.rememberedBytes));
     fprintf(stderr, "memory:   Skia: %.1f glyphs, %.1f pictures\n", megabytes(SkGraphics::GetFontCacheUsed()), megabytes(SkGraphics::GetResourceCacheTotalBytesUsed()));
     fprintf(stderr, "memory:   %u documents\n", static_cast<unsigned>(Document::allDocuments().size()));
     // (One that has left its frame and stays is held by somebody: how
