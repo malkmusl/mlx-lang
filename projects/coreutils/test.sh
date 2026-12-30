@@ -1576,6 +1576,14 @@ huge=99999999999999999999
 for key in "$huge" "1.$huge" "1,2.$huge" "$huge,$huge"; do
     diff <(timeout 10 "$bin_dir/sort" -k "$key" "$work_dir/sort1") <(/usr/bin/sort -k "$key" "$work_dir/sort1") > /dev/null || fail "sort -k $key output differs"
 done
+# The output is gathered 64 KiB at a time: many lines, a line longer than
+# the room, an empty one, and a device that takes nothing.
+{ seq 1 40000 | sed 's/$/ a line of some length to fill the room/'; head -c 200000 /dev/zero | tr '\0' x; echo; echo; echo b; } > "$work_dir/sort-long"
+"$bin_dir/sort" "$work_dir/sort-long" > "$work_dir/actual"
+LC_ALL=C /usr/bin/sort "$work_dir/sort-long" > "$work_dir/expected"
+cmp "$work_dir/actual" "$work_dir/expected" || fail 'sort of many and long lines differs'
+"$bin_dir/sort" -o "$work_dir/actual" "$work_dir/sort-long" && cmp "$work_dir/actual" "$work_dir/expected" || fail 'sort -o of many and long lines differs'
+if "$bin_dir/sort" "$work_dir/sort-long" > /dev/full 2> /dev/null; then fail 'sort to a full device should fail'; fi
 (cd "$work_dir" && timeout 10 "$bin_dir/split" -b "$huge" sort1 huge-) || fail 'split -b with a size past 64 bits'
 cmp "$work_dir/sort1" "$work_dir/huge-aa" || fail 'split -b with a size past 64 bits is not one file'
 for sum in '9223372036854775807 + 1' '-9223372036854775807 - 2' '9223372036854775807 * 2' '-9223372036854775808 / -1'; do
