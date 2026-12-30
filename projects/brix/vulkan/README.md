@@ -533,7 +533,11 @@ driver in it:
 - `library/host.mlx`: a test build (`./mlx build vulkan-host-card`), over the
   host's card, described as the kernel describes one that serves programs
   and held to its bounds for a process. `MLX_VULKAN_CARD` chooses it; it is
-  in nothing that ships.
+  in nothing that ships. It fails on demand as the card and the kernel can:
+  a submit lost (`MLX_VULKAN_CARD_LOSE=N`, and `N:M` the M-th of each device
+  that follows), submits refused (`MLX_VULKAN_CARD_REFUSE=N:M`) and memory
+  that is not there (`MLX_VULKAN_CARD_NO_MEMORY=N:M`), so that a program's
+  way on is seen without a card (the settings are at the file's top).
 - `library/borrowed.mlx`: in the test build, a system's driver offered as if
   it were ours, to lose its device at a submit of one's choice.
 
