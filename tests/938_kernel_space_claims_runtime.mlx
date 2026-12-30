@@ -1,0 +1,383 @@
+// The claim of a space and the processors' marks (projects/brix/kernel/
+// memory.mlx's claim, markFor and unmark: docs/internals/threads/FAULTS.md,
+// 4.1 and step F2), built for the host (tests/run_std_modules.sh's
+// kernel_memory), threads as processors: what keeps a page fault made
+// without the kernel's lock and a change of the space made with it apart.
+//
+// - a processor's mark is turned away from a space the kernel's holder
+//   claimed, and from every space once the holder claimed two; another
+//   space's is not; the kernel let go (smp.mlx's unlock), nothing is
+//   claimed and every mark is taken again;
+// - the audit's look (markWrong): no mark is right, a mark in a fault
+//   that names a space the processor has loaded is right, one that names
+//   a space it has not loaded is wrong;
+// - a writer of a space that forgot its claim is found where the tests'
+//   kernel looks (claimsChecked): a page mapped into a space another
+//   processor has loaded with no claim counts once; mapped after the
+//   claim, and into a space no other processor has loaded, it does not;
+// - a claim waits for a mark that was set before it: the holder goes on
+//   only after the marked processor took its mark away;
+// - three processors that mark two spaces 30,000 times each while a
+//   fourth claims one, the other or both 3,000 times: never is a
+//   processor inside its marked stretch while the holder is inside its
+//   claimed one for that space;
+// - a mark that is never taken away while the system ends: the holder
+//   that waits for it stops (the processor's STOP), and does not go on.
+// Exits 13.
+const std = @import("std")
+const threads = @import("std.thread")
+const crash = @import("std.crash")
+const layout = @import("../projects/brix/layout.mlx")
+const memory = @import("../projects/brix/kernel/memory.mlx")
+const process = @import("../projects/brix/kernel/process.mlx")
+const processors = @import("../projects/brix/kernel/processors.mlx")
+const console = @import("../projects/brix/kernel/console.mlx")
+const cpu = @import("../projects/brix/kernel/cpu.mlx")
+const smp = @import("../projects/brix/kernel/smp.mlx")
+const vfs = @import("../projects/brix/kernel/vfs.mlx")
+const Bytes = @import("../projects/brix/kernel/bytes.mlx").Bytes
+const Space = memory.Space
+const Page = memory.Page
+const Mask = processors.Mask
+const linux = std.os.linux
+
+const VIEW: usize = 0x100000000000
+const END: usize = 160 * 1024 * 1024
+const APIC: usize = VIEW + 0xFEE00000
+const P: usize = Page.SIZE
+const AT: usize = process.Process.MMAP_BASE
+const CPUS: usize = 4
+
+fn say(text: []const u8) -> void { _ = std.io.writeAll(std.io.stdout(), text) }
+
+fn yield() -> void { _ = unsafe { linux.syscall0(24) } }
+
+threadlocal var mine: usize = 0
+var cr3: [CPUS]usize = undefined
+var halted: [CPUS]bool = [CPUS]bool{ false, false, false, false }
+
+fn one(op: usize, a1: usize) -> isize {
+    if op == layout.Op.CPU_ID { return @intCast(isize, mine) }
+    if op == layout.Op.READ_CR3 { return @bitCast(isize, cr3[mine]) }
+    if op == layout.Op.WRITE_CR3 {
+        cr3[mine] = a1 & 0x7FFFFFFFFFFFFFFF
+    } else if op == layout.Op.INB {
+        return 0xFF
+    } else if op == layout.Op.PAUSE {
+        yield()
+    } else if op == layout.Op.STOP {
+        // (It never comes back.)
+        @atomicStore(bool, &halted[mine], true, release)
+        while true { _ = unsafe { linux.syscall0(34) } }
+    }
+    return 0
+}
+
+fn two(op: usize, a1: usize, a2: usize) -> isize { return 0 }
+
+var spaces: [3]Space = undefined
+var sets: [3]Mask = undefined
+
+// This thread is processor `id` from here, with space `k` loaded.
+fn become(id: usize, k: usize) -> void {
+    mine = id
+    _ = spaces[k].activate(&sets[k])
+}
+
+// Marks turned away and taken, by one thread that is each processor in
+// turn.
+fn turns() -> u8 {
+    // (Processor 1 has space 0 loaded, processor 2 space 1.)
+    become(1, 0)
+    become(2, 1)
+    mine = 0
+    if memory.claimedNow() { return 10 }
+    // Nothing claimed: a mark is taken, and is right while it is there.
+    if !memory.markFor(1, &sets[0]) || memory.markWrong(1) { return 11 }
+    memory.unmark(1)
+    if memory.markWrong(1) { return 12 }
+    // One that names a space the processor has not loaded is wrong.
+    if !memory.markFor(1, &sets[1]) || !memory.markWrong(1) { return 14 }
+    memory.unmark(1)
+    if memory.markWrong(1) { return 15 }
+    // Space 0 claimed: its marks are turned away, space 1's are not.
+    smp.lock(0)
+    memory.claim(&sets[0])
+    if !memory.claimedNow() { return 16 }
+    if memory.markFor(1, &sets[0]) { return 17 }
+    if !memory.markFor(2, &sets[1]) { return 18 }
+    memory.unmark(2)
+    // (Claimed again by the same hold: nothing changes.)
+    memory.claim(&sets[0])
+    if memory.markFor(1, &sets[0]) { return 19 }
+    if !memory.markFor(2, &sets[1]) { return 20 }
+    memory.unmark(2)
+    // A second space claimed: every space is, a third one too.
+    memory.claim(&sets[1])
+    if memory.markFor(1, &sets[0]) || memory.markFor(2, &sets[1]) || memory.markFor(2, &sets[2]) { return 21 }
+    // (No mark is left by one that was turned away.)
+    if memory.markWrong(1) || memory.markWrong(2) { return 22 }
+    smp.unlockToUser()
+    if memory.claimedNow() { return 23 }
+    if !memory.markFor(1, &sets[0]) { return 24 }
+    memory.unmark(1)
+    if !memory.markFor(2, &sets[1]) { return 25 }
+    memory.unmark(2)
+    return 0
+}
+
+// A writer that forgot its claim.
+fn forgets() -> u8 {
+    const frames = memory.allFrames()
+    const flags = Page.PRESENT | Page.WRITABLE | Page.USER
+    memory.claimsChecked = true
+    if memory.forgottenClaims() != 0 { return 30 }
+    smp.lock(0)
+    // (Space 2 is loaded by no processor: its builder writes it as it
+    // likes.)
+    var frame = frames.allocate()
+    if frame == 0 || !spaces[2].map(AT, frame, flags) || memory.forgottenClaims() != 0 { return 31 }
+    // Space 0, which processor 1 has loaded, written with no claim.
+    frame = frames.allocate()
+    if frame == 0 || !spaces[0].map(AT, frame, flags) { return 32 }
+    if memory.forgottenClaims() != 1 { return 33 }
+    // ... and after the claim.
+    memory.claim(&sets[0])
+    frame = frames.allocate()
+    if frame == 0 || !spaces[0].map(AT + P, frame, flags) { return 34 }
+    if !spaces[0].drop(AT + P, false, 0) { return 35 }
+    if memory.forgottenClaims() != 1 { return 36 }
+    smp.unlockToUser()
+    // The kernel let go, the claim is over: the next writer needs its
+    // own.
+    smp.lock(0)
+    if !spaces[0].drop(AT, false, 0) { return 37 }
+    if memory.forgottenClaims() != 2 { return 38 }
+    smp.unlockToUser()
+    memory.claimsChecked = false
+    return 0
+}
+
+// A claim waits for a mark.
+var marked: usize = 0
+var wanted: usize = 0
+var released: usize = 0
+
+fn marker(argument: usize) -> void {
+    become(1, 0)
+    if !memory.markFor(1, &sets[0]) { _ = unsafe { linux.syscall1(231, 99) } }
+    @atomicStore(usize, &marked, 1, seq_cst)
+    while @atomicLoad(usize, &wanted, seq_cst) == 0 { yield() }
+    // (The holder is in its claim by now, or about to be: it waits
+    // either way.)
+    var k: usize = 0
+    while k < 3000 {
+        yield()
+        k += 1
+    }
+    @atomicStore(usize, &released, 1, seq_cst)
+    memory.unmark(1)
+}
+
+fn waits() -> u8 {
+    var made: threads.RawThread = undefined
+    if unsafe { threads.spawnRawInto(threads.Start.default(marker, 0), &made) } != threads.Spawned.started { return 40 }
+    while @atomicLoad(usize, &marked, seq_cst) == 0 { yield() }
+    smp.lock(0)
+    @atomicStore(usize, &wanted, 1, seq_cst)
+    memory.claim(&sets[0])
+    if @atomicLoad(usize, &released, seq_cst) != 1 { return 41 }
+    if memory.markFor(1, &sets[0]) { return 42 }
+    smp.unlockToUser()
+    return 0
+}
+
+// Marks and claims at once.
+const MARKS: usize = 30000
+const CLAIMS: usize = 3000
+var inside: [CPUS]usize = [CPUS]usize{ 0, 0, 0, 0 }
+var holding: [2]usize = [2]usize{ 0, 0 }
+var bad: usize = 0
+var taken: [CPUS]usize = [CPUS]usize{ 0, 0, 0, 0 }
+var turned: [CPUS]usize = [CPUS]usize{ 0, 0, 0, 0 }
+var done: usize = 0
+var going: usize = 0
+
+// Processor 1 and 2 run space 0, processor 3 space 1.
+fn spaceOf(id: usize) -> usize { return if id == 3 { 1 } else { 0 } }
+
+fn faulter(id: usize) -> void {
+    const k = spaceOf(id)
+    become(id, k)
+    while @atomicLoad(usize, &going, seq_cst) == 0 { yield() }
+    var round: usize = 0
+    while round < MARKS {
+        if memory.markFor(id, &sets[k]) {
+            @atomicStore(usize, &inside[id], 1, seq_cst)
+            if @atomicLoad(usize, &holding[k], seq_cst) != 0 { _ = @atomicRmw(usize, &bad, add, 1, seq_cst) }
+            if round % 7 == 0 { yield() }
+            if @atomicLoad(usize, &holding[k], seq_cst) != 0 { _ = @atomicRmw(usize, &bad, add, 1, seq_cst) }
+            @atomicStore(usize, &inside[id], 0, seq_cst)
+            memory.unmark(id)
+            taken[id] += 1
+        } else {
+            turned[id] += 1
+            yield()
+        }
+        round += 1
+    }
+    _ = @atomicRmw(usize, &done, add, 1, seq_cst)
+}
+
+fn held(k: usize) -> void {
+    @atomicStore(usize, &holding[k], 1, seq_cst)
+    var id: usize = 1
+    while id < CPUS {
+        if spaceOf(id) == k && @atomicLoad(usize, &inside[id], seq_cst) != 0 { _ = @atomicRmw(usize, &bad, add, 1, seq_cst) }
+        id += 1
+    }
+}
+
+fn together() -> u8 {
+    var made: [CPUS]threads.RawThread = undefined
+    var id: usize = 1
+    while id < CPUS {
+        if unsafe { threads.spawnRawInto(threads.Start.default(faulter, id), &made[id]) } != threads.Spawned.started { return 50 }
+        id += 1
+    }
+    mine = 0
+    @atomicStore(usize, &going, 1, seq_cst)
+    var round: usize = 0
+    // (As long as a faulter runs, and CLAIMS rounds at least.)
+    while round < CLAIMS || @atomicLoad(usize, &done, seq_cst) < CPUS - 1 {
+        smp.lock(0)
+        const what = round % 3
+        if what != 1 {
+            memory.claim(&sets[0])
+            held(0)
+        }
+        if what != 0 {
+            memory.claim(&sets[1])
+            held(1)
+            // (Both claimed: every space is, the first one still.)
+            if what == 2 { held(0) }
+        }
+        if round % 5 == 0 { yield() }
+        @atomicStore(usize, &holding[0], 0, seq_cst)
+        @atomicStore(usize, &holding[1], 0, seq_cst)
+        smp.unlockToUser()
+        if memory.claimedNow() { return 51 }
+        if round % 4 == 0 { yield() }
+        round += 1
+    }
+    if @atomicLoad(usize, &bad, seq_cst) != 0 { return 52 }
+    id = 1
+    while id < CPUS {
+        if taken[id] + turned[id] != MARKS || taken[id] == 0 { return 53 }
+        if memory.markWrong(id) { return 54 }
+        id += 1
+    }
+    return 0
+}
+
+// A mark that stays, and the system's end.
+var stays: usize = 0
+var claims: usize = 0
+var went: usize = 0
+
+fn stayer(argument: usize) -> void {
+    become(2, 0)
+    if !memory.markFor(2, &sets[0]) { _ = unsafe { linux.syscall1(231, 98) } }
+    @atomicStore(usize, &stays, 1, seq_cst)
+    while true { _ = unsafe { linux.syscall0(34) } }
+}
+
+fn claimer(argument: usize) -> void {
+    mine = 3
+    smp.lock(3)
+    @atomicStore(usize, &claims, 1, seq_cst)
+    memory.claim(&sets[0])
+    @atomicStore(usize, &went, 1, seq_cst)
+}
+
+fn ends() -> u8 {
+    var made: [2]threads.RawThread = undefined
+    if unsafe { threads.spawnRawInto(threads.Start.default(stayer, 0), &made[0]) } != threads.Spawned.started { return 60 }
+    while @atomicLoad(usize, &stays, seq_cst) == 0 { yield() }
+    if unsafe { threads.spawnRawInto(threads.Start.default(claimer, 0), &made[1]) } != threads.Spawned.started { return 61 }
+    while @atomicLoad(usize, &claims, seq_cst) == 0 { yield() }
+    var k: usize = 0
+    while k < 2000 {
+        yield()
+        k += 1
+    }
+    // (It waits, and did not stop by itself.)
+    if @atomicLoad(usize, &went, seq_cst) != 0 || @atomicLoad(bool, &halted[3], acquire) { return 62 }
+    // Processor 2 ends the system.
+    @atomicStore(usize, &memory.ending, 2 + 1, release)
+    k = 0
+    while !@atomicLoad(bool, &halted[3], acquire) {
+        yield()
+        k += 1
+        if k > 50000000 { return 63 }
+    }
+    if @atomicLoad(usize, &went, seq_cst) != 0 { return 64 }
+    return 0
+}
+
+pub fn main() -> u8 {
+    const result = checks()
+    _ = unsafe { linux.syscall1(231, @intCast(usize, result)) }
+    return result
+}
+
+fn checks() -> u8 {
+    if layout.Memory.KERNEL_VIRTUAL != VIEW {
+        say("tests/run_std_modules.sh builds this test, with the kernel's view of memory at 0x100000000000\n")
+        return 1
+    }
+    if unsafe { linux.mmap(VIEW, END, 3, 0x2 | 0x20 | 0x4000 | 0x100000, -1, 0) } != @bitCast(isize, VIEW) { return 2 }
+    if unsafe { linux.mmap(APIC, P, 3, 0x2 | 0x20 | 0x100000, -1, 0) } != @bitCast(isize, APIC) { return 3 }
+    _ = crash.install()
+    cpu.host1 = one
+    cpu.host2 = two
+    const info = Bytes.pointer(layout.Blob.virtual(layout.Blob.BOOT_INFO))
+    const none = Bytes.pointer(layout.Memory.virtual(layout.Memory.FREE))
+    const magic = "BRIXFS03"
+    var k: usize = 0
+    while k < 8 {
+        none[k] = magic[k]
+        k += 1
+    }
+    Bytes.write64(none, 8, 0)
+    Bytes.write64(info, layout.Info.ARCHIVE_PHYS, layout.Memory.FREE)
+    Bytes.write64(info, layout.Info.ARCHIVE_SIZE, P)
+    Bytes.write64(info, layout.Info.FREE_PHYS, layout.Memory.FREE + P)
+    Bytes.write64(info, layout.Info.MBI, 0)
+    memory.allFrames().init()
+    k = 0
+    while k < CPUS {
+        cr3[k] = layout.Memory.BLOB + layout.Blob.PML4
+        k += 1
+    }
+    _ = console.logOnly(true)
+    vfs.fileSystem().init()
+    smp.armFlush()
+    const found = smp.processors()
+    found.*.usable = false
+    found.*.running = CPUS
+    k = 0
+    while k < 3 {
+        spaces[k] = Space.create()
+        sets[k].clear()
+        k += 1
+    }
+    var result = turns()
+    if result == 0 { result = forgets() }
+    if result == 0 { result = waits() }
+    if result == 0 { result = together() }
+    if result == 0 { result = ends() }
+    if result != 0 { return result }
+    say("a mark is turned away from a claimed space and from every space after two claims; a claim waits for a mark; a forgotten claim is counted; a holder that waits for a mark stops at the system's end\n")
+    return 13
+}

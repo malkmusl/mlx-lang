@@ -223,6 +223,7 @@ pub const Frames = struct {
             }
             id += 1
         }
+        armClaims()
         nextSerial = 4
         tagging = Tagging.NOT_YET
         missed = 0
@@ -1004,10 +1005,175 @@ pub fn bar(set: *const processors.Mask) -> void {
     _ = @atomicRmw(usize, &barred, xchg, if now == 0 { @intFromPtr(set) } else { EVERY_SPACE }, seq_cst)
 }
 
-// No space is, as the kernel is let go.
+// No space is, as the kernel is let go; and none is claimed (`claim`,
+// below).
 pub fn unbar() -> void {
     if @atomicLoad(usize, &barred, monotonic) != 0 { @atomicStore(usize, &barred, 0, release) }
+    if @atomicLoad(usize, &claim_word.space, monotonic) != 0 { @atomicStore(usize, &claim_word.space, 0, release) }
 }
+
+// ---- The claim and the marks: a page fault made without the kernel's
+// one lock against a change of the space made with it
+// (docs/internals/threads/FAULTS.md, 4.1; faults.mlx makes the faults).
+//
+// A processor that makes a fault without the lock sets its *mark* to the
+// space (the address of its loaded set) by a locked instruction, and
+// reads `claimed` after it: where that names the space, or every space,
+// it takes its mark away, having written nothing, and makes the fault
+// with the lock. Else, until it takes the mark away, it reads the
+// space's regions, bounds and tables, and writes entries that are all
+// zero, by compare-exchange, and nothing else.
+//
+// The kernel's holder *claims* a space before it writes anything of it
+// (a region, a bound, an entry, a table, a count), and before it reads
+// an entry it then writes by: it names the space in `claimed` by a
+// locked instruction and reads the marks after it, and waits until no
+// other processor's mark names the space. One of the two sees the other:
+// the fault finds the claim, or the claim waits for the fault's last
+// write. The claim ends where the bar does, when the kernel is let go
+// (unbar); a hold that let the kernel go in its middle claims again.
+//
+// It is a word of its own and not the bar: the bar also turns away a
+// processor that only switches to a thread of the space, and with a
+// claim at every page the kernel makes for a call those switches would
+// all take the kernel's lock.
+//
+// Who writes without a claim: the builder of a space no thread runs in
+// yet; and what lets a complete change go (Space.reapRange, finishBreak),
+// which writes only entries that are held or there, where a fault
+// without the lock writes only entries that are all zero.
+//
+// The claim's wait ends: a marked processor has its interrupts off,
+// waits for nothing and takes no lock until it takes its mark away. It
+// answers the flushes asked of this processor meanwhile, as every wait
+// with the interrupts off does. One thing can leave a mark for good, a
+// fault of the kernel's own in the marked stretch: that processor ends
+// the system (smp.stopAllBut says so here, `ending`), and a holder that
+// waits for its mark stops with it.
+const Claim = struct {
+    // (A line of its own: every processor that makes a fault reads the
+    // word, and nothing else should take the line from them.)
+    before: [8]usize
+    space: usize
+    after: [7]usize
+}
+
+var claim_word: Claim = Claim.{ .before = [8]usize{ 0, 0, 0, 0, 0, 0, 0, 0 }, .space = 0, .after = [7]usize{ 0, 0, 0, 0, 0, 0, 0 } }
+
+const Mark = struct {
+    // The loaded set of the space the processor makes a fault in without
+    // the kernel's lock; 0: none.
+    space: usize
+    // How often it began such a fault, and ended one: odd while it is in
+    // one. (The kernel's audit: with the count even, and the same before
+    // and after, the mark is 0.)
+    faults: usize
+    rest: [6]usize
+}
+
+var marks: [layout.Memory.MAX_CPUS]Mark = undefined // (per run)
+// The processor that ends the system, and one: 0 while none does.
+pub var ending: usize = 0
+// Whether the functions that write a space look whether it was claimed
+// (the tests' kernel: a writer that forgot its claim is a failed test
+// there, where it would be a rare wrong page on a machine), and how many
+// did not find it so.
+pub var claimsChecked: bool = false
+var forgotten: usize = 0
+
+// No claim and no mark (at the start, before another processor runs).
+pub fn armClaims() -> void {
+    @atomicStore(usize, &claim_word.space, 0, release)
+    var id: usize = 0
+    while id < layout.Memory.MAX_CPUS {
+        marks[id].space = 0
+        marks[id].faults = 0
+        id += 1
+    }
+    ending = 0
+    forgotten = 0
+}
+
+// The space with the loaded set `set` claimed by the kernel's holder,
+// before it writes anything of it. Nothing when this hold claimed it
+// before and no other since: the word has kept faults out of it from
+// then on. In every other case it waits for the marks, also when the
+// word said every space already (a hold that claimed two other spaces
+// has not waited for this one's).
+pub fn claim(set: *const processors.Mask) -> void {
+    const now = @atomicLoad(usize, &claim_word.space, monotonic)
+    if now == @intFromPtr(set) { return }
+    // (A locked instruction, then the marks. Where the word says every
+    // space, the one that made it so was this hold's, before.)
+    if now != EVERY_SPACE { _ = @atomicRmw(usize, &claim_word.space, xchg, if now == 0 { @intFromPtr(set) } else { EVERY_SPACE }, seq_cst) }
+    // The processors of the set, read after the word was written: one
+    // that makes a fault in the space is in its set since before its
+    // mark, and one that comes into the set later marks later still, and
+    // finds the claim.
+    const me = withKernel
+    var w: usize = 0
+    while w < processors.WORDS {
+        var word = @atomicLoad(usize, &set.*.words[w], seq_cst)
+        while word != 0 {
+            const id = w * 64 + processors.lowest(word)
+            word &= word - 1
+            if id != me && @atomicLoad(usize, &marks[id].space, seq_cst) == @intFromPtr(set) { awaitMark(id, @intFromPtr(set), me) }
+        }
+        w += 1
+    }
+}
+
+fn awaitMark(id: usize, set: usize, me: usize) -> void {
+    while @atomicLoad(usize, &marks[id].space, seq_cst) == set {
+        flushes.attend()
+        const ends = @atomicLoad(usize, &ending, monotonic)
+        if ends != 0 && ends != me + 1 {
+            cpu.Cpu.stop()
+            while true {}
+        }
+        cpu.Cpu.relax()
+    }
+}
+
+// Whether a space is claimed now (by the kernel's holder, who asks).
+pub fn claimedNow() -> bool { return @atomicLoad(usize, &claim_word.space, monotonic) != 0 }
+
+// Processor `id`, this one, begins a fault in the space with the loaded
+// set `set` without the kernel's lock: its mark set, then the claim
+// read. False, with the mark taken away again, where the space is
+// claimed: the fault is made with the lock.
+pub fn markFor(id: usize, set: *const processors.Mask) -> bool {
+    const m = &marks[id]
+    @atomicStore(usize, &m.*.faults, m.*.faults +% 1, release)
+    _ = @atomicRmw(usize, &m.*.space, xchg, @intFromPtr(set), seq_cst)
+    const now = @atomicLoad(usize, &claim_word.space, seq_cst)
+    if now == 0 || (now != @intFromPtr(set) && now != EVERY_SPACE) { return true }
+    unmark(id)
+    return false
+}
+
+// Its last write to the space is made.
+pub fn unmark(id: usize) -> void {
+    const m = &marks[id]
+    @atomicStore(usize, &m.*.space, 0, release)
+    @atomicStore(usize, &m.*.faults, m.*.faults +% 1, release)
+}
+
+// Whether processor `id` has a mark it should not have (the kernel's
+// audit): one outside a fault, or one that names a space the processor
+// has not loaded. Its count of faults is read before and after: what was
+// seen while the count moved says nothing.
+pub fn markWrong(id: usize) -> bool {
+    const before = @atomicLoad(usize, &marks[id].faults, seq_cst)
+    const mark = @atomicLoad(usize, &marks[id].space, seq_cst)
+    if mark == 0 { return false }
+    const inside = unsafe { @ptrFromInt(*const processors.Mask, mark) }.has(id)
+    if @atomicLoad(usize, &marks[id].faults, seq_cst) != before { return false }
+    return before & 1 == 0 || !inside
+}
+
+// How many writers of a space did not find it claimed (claimsChecked).
+pub fn forgottenClaims() -> usize { return forgotten }
 
 // Processor `id`'s loaded set (null: none), for the kernel's audit.
 pub fn loadedSet(id: usize) -> ?*processors.Mask { return @atomicLoad(?*processors.Mask, &loadedIn[id], acquire) }
@@ -1471,6 +1637,27 @@ pub const Space = struct {
 
     fn entries(table: usize) -> [*]usize { return unsafe { @ptrFromInt([*]usize, layout.Memory.virtual(table)) } }
 
+    // The space is about to be written by the kernel's holder: where the
+    // tests' kernel looks (claimsChecked), a space is claimed, or no
+    // other processor has this one loaded (its builder's, before a thread
+    // runs in it; a process with one thread on this processor claims
+    // all the same, which this cannot see: it finds a claim forgotten
+    // where it matters, not everywhere). A space knows its root and not
+    // its loaded set, so "a space is claimed" is all it can ask. The
+    // regions' writers ask the same through their process.
+    pub fn written(self: Self) -> void {
+        if !claimsChecked || claimedNow() { return }
+        const mine = self.serial()
+        var id: usize = 0
+        while id < layout.Memory.MAX_CPUS {
+            if id != withKernel && active[id] == mine {
+                forgotten += 1
+                return
+            }
+            id += 1
+        }
+    }
+
     // The table `index` of `table` points to, made when `create`; 0 when
     // there is none.
     fn next(table: usize, index: usize, create: bool) -> usize {
@@ -1499,6 +1686,7 @@ pub const Space = struct {
     // Maps the page at `address` to `frame` with `flags`; false when
     // memory for a table is out.
     pub fn map(self: Self, address: usize, frame: usize, flags: usize) -> bool {
+        if claimsChecked { self.written() }
         const slot = self.entry(address, true)
         if slot == null { return false }
         // (Never over a held entry, whose frame outlives a change that
@@ -1666,6 +1854,7 @@ pub const Space = struct {
     // caller then has the processor forget it, or all of the space's:
     // flush).
     pub fn drop(self: Self, address: usize, hold: bool, change: usize) -> bool {
+        if claimsChecked { self.written() }
         const slot = self.entry(address, false)
         if slot == null || slot.?.* & Page.PRESENT == 0 { return false }
         self.changed(slot.?.*, 0)
@@ -1691,6 +1880,7 @@ pub const Space = struct {
     // the kernel's, and an entry of a large page (none in a program's
     // half) is passed over, not read as a table.
     pub fn dropRange(self: Self, from: usize, to: usize, hold: bool, change: usize) -> bool {
+        if claimsChecked { self.written() }
         const view = layout.Memory.KERNEL_VIRTUAL
         const top: [*]usize = unsafe { @ptrFromInt([*]usize, view + self.root) }
         const half: usize = @intCast(usize, 256) << 39
@@ -1829,6 +2019,7 @@ pub const Space = struct {
     // spaces (the caller makes the processor forget the old mappings);
     // the root is 0 when memory is out (what was made is freed again).
     pub fn clone(self: Self) -> Space {
+        if claimsChecked { self.written() }
         const copy = Space.create()
         if !copy.isValid() { return copy }
         var i: usize = 0
@@ -1962,6 +2153,7 @@ pub const Space = struct {
     // The same for the page whose entry is `slot` (slotOf's: a fault has
     // walked the tables once already).
     pub fn breakAt(self: Self, slot: *usize, address: usize, hold: bool, old: *usize, fresh: *usize) -> usize {
+        if claimsChecked { self.written() }
         const value = slot.*
         if value & Page.PRESENT == 0 || value & Page.COPY_ON_WRITE == 0 { return BREAK_NONE }
         const frame = value & Page.ADDRESS

@@ -370,6 +370,17 @@ kernel unpacks only the chunks that are read or run.
   being cleared again; memory not said to be out while another processor
   (a second thread) has frames in its hand; and 40,000 steps by chance on
   four stocks with the free memory counted beside.
+- `tests/938_kernel_space_claims_runtime.mlx`: the claim of a space and
+  the processors' marks (`memory.mlx`'s `claim`, `markFor`, `unmark`;
+  FAULTS.md, step F2), threads as processors. A mark is turned away from
+  a space the kernel's holder claimed, and from every space once it
+  claimed two, and taken again when the kernel was let go; the audit's
+  look at a mark (`markWrong`); a writer of a space that forgot its claim
+  is counted by the tests' kernel (`claimsChecked`; 931 runs with it on
+  and ends with none); a claim waits for a mark that was set before it;
+  three processors mark two spaces 30,000 times each while a fourth
+  claims one, the other or both, and never are both inside; a holder that
+  waits for a mark that stays stops at the system's end.
 - `tests/926_kernel_chunk_waits_runtime.mlx`: a fault on a chunk that
   another processor unpacks, through the kernel's own trap path and
   scheduler with the processor's operations played by the test. The
