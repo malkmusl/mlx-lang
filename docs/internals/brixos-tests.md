@@ -430,7 +430,8 @@ kernel unpacks only the chunks that are read or run.
   idle halt at the moment a thread is made ready for that processor. What
   the interrupt changed is looked at before the thread goes on. And a
   flush's interrupt in that halt while another processor has the kernel:
-  answered, and the processor halts again without asking for the lock.
+  answered, and the processor halts again without asking for the lock, also
+  while a thread waits for the terminal and a call was made since.
 - `tests/934_kernel_deadline_next_wait_runtime.mlx`: the thread table
   alone, by two host threads, until the deadline pass and a wake have met
   at one wait 200,000 times: the pass never ends the wait after it.

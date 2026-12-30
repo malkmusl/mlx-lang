@@ -7099,11 +7099,18 @@ wakes reach an idle processor without the big lock.
   from the words). What is otherwise than the text:
   - *An interrupt that only wakes takes no lock either*: `brix_trap`
     ends a `WAKE` or a deadline's timer that met the idle halt
-    (`smp.brought`), and a `FLUSH`, which it answers first: a wide flush
-    brings an idle processor out of its halt and back into it, and the
-    lock is not asked for (934). Any other interrupt there has the lock, as before,
-    and sends the loop back to a look with it (`stirred`): it may have
-    changed what a polled wait is for.
+    (`smp.brought`), and a `FLUSH`, which it answers first. Any other
+    interrupt there has the lock, as before, and sends the loop back to a
+    look with it (`stirred`): it may have changed what a polled wait is for.
+  - *A flush's interrupt alone ends a halt, but no round* (`smp.halt`, 934): the
+    processor halts again and looks for nothing, not at the queue either,
+    and stays among the idle ones all the while. So whoever made a thread
+    ready, set a deadline or changed what a polled wait is for found it
+    there and saw to it, or woke it. A look would be harmless where nothing
+    is polled; where a program waits for a keyboard, a terminal or a card,
+    which is always so on a desktop, each look after a call of anybody's is
+    one with the lock, and a wide flush would send every idle processor
+    there at once.
   - *A deadline comes first.* A processor that is brought out of its halt
     looks at the heap before the queue: when the soonest deadline has come
     and no other processor's timer is set for it, it goes to see to it
@@ -7213,8 +7220,8 @@ leaves open, and where it was built another way:
   came in, none was left for its id or for want of room. Else, and where
   half of the processors or fewer are asked, a command each. A processor
   that was not asked ends the interrupt; one that is stopped has its
-  interrupts off; an idle one looks once whether there is a thread for it
-  and halts again without the big lock. In x2APIC mode every command is
+  interrupts off; an idle one halts again and looks for nothing ("As built,
+  the idle loop"). In x2APIC mode every command is
   written behind an MFENCE and an LFENCE (`cpu.Msr.post`): the register
   does not wait for the stores before it, and an interrupt that came
   before what it is about (a flush asked, a hold) would find nothing to
