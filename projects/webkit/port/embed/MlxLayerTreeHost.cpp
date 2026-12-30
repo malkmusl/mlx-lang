@@ -1181,6 +1181,18 @@ void MlxLayerTreeHost::configure(Settings& settings)
     settings.setAcceleratedCompositingEnabled(true);
     settings.setForceCompositingMode(true);
     settings.setAcceleratedCompositingForFixedPositionEnabled(true);
+    // (The page's scrolling coordinator, MlxScrollingCoordinator, is made
+    // only with this setting, as WebKit2's WebPage sets it. Nothing set it:
+    // a page has no scrolling tree, and every step of a wheel is a scroll,
+    // its events and a rendering update on the main thread. With
+    // MLX_SCROLLING=thread it is set and the scrolling thread moves the
+    // layers; not yet without being asked: the scrollbars' layers are
+    // then raster images, which the GPU's compositor cannot paint
+    // (CoordinatedPlatformLayerBufferSkiaImage::paintToTextureMapper is
+    // not to be reached: Voyager aborts with its first frame there). The
+    // CPU's compositor paints them.)
+    const char* scrolling = getenv("MLX_SCROLLING");
+    settings.setScrollingCoordinatorEnabled(scrolling && !strcmp(scrolling, "thread"));
     settings.setAsyncFrameScrollingEnabled(true);
     settings.setAsyncOverflowScrollingEnabled(true);
     settings.setPropagateDamagingInformation(true);
@@ -3200,6 +3212,43 @@ void MlxLayerTreeHost::composite(SkCanvas& canvas, Vector<IntRect>* damage)
 // ---------------------------------------------------------------------------
 // Wheel events (EventDispatcher's, WebKit2)
 
+// A wheel's sequence of steps is the page's to stop at its first step only.
+// Where a listener of the page may prevent the wheel's scrolling (not
+// passive: the scrolling tree answers "synchronous"), every step went
+// through the main thread, its scripts and a whole rendering update before
+// anything moved: so scrolled all of a large video site. A touchpad's
+// gesture is free after its first event if the page let that one pass
+// (WebKit's WheelScrollGestureState, wheelEventGesturesBecomeNonBlocking); a
+// wheel has no gesture, each step is an event alone. Here its steps are one
+// sequence while they follow each other within a quarter of a second: the
+// first goes to the page as before, and if the page did not prevent it, the
+// rest move the layers on the scrolling thread at once and reach the page's
+// listeners afterwards, no longer to be prevented (as a passive listener
+// hears them, and as Chromium treats a wheel's sequence). A page that
+// prevented the first hears every step first, as before.
+// Whether this step, which the tree wants synchronous, is such a later one.
+bool MlxLayerTreeHost::wheelFollowsOneLetPass()
+{
+    if (mlxChainIsSerial())
+        return false;
+    auto now = MonotonicTime::now();
+    bool follows = now - std::exchange(m_wheelBefore, now) < 250_ms;
+    if (!follows) {
+        m_wheelSequence = WheelSequence::Asked;
+        return false;
+    }
+    return m_wheelSequence == WheelSequence::LetPass;
+}
+
+// What the page did with a step it could prevent.
+void MlxLayerTreeHost::wheelAnswered(bool prevented)
+{
+    if (prevented)
+        m_wheelSequence = WheelSequence::Prevented;
+    else if (m_wheelSequence == WheelSequence::Asked)
+        m_wheelSequence = WheelSequence::LetPass;
+}
+
 void MlxLayerTreeHost::handleWheelEvent(LocalFrame& frame, const PlatformWheelEvent& event)
 {
     mlxPaintSoon(1_s);
@@ -3207,11 +3256,18 @@ void MlxLayerTreeHost::handleWheelEvent(LocalFrame& frame, const PlatformWheelEv
     OptionSet<WheelEventProcessingSteps> mainThreadSteps { WheelEventProcessingSteps::SynchronousScrolling, WheelEventProcessingSteps::BlockingDOMEventDispatch };
     RefPtr tree = mainThreadScrollingTree();
     if (!tree || !is<ThreadedScrollingTree>(*tree) || m_mode == Mode::Synchronous) {
+        MLX_CHAIN("main", "wheel: no scrolling tree of a thread's, the main thread scrolls");
         frame.eventHandler().handleWheelEvent(event, mainThreadSteps);
         return;
     }
     auto steps = tree->determineWheelEventProcessing(event);
     bool useMainThread = steps.contains(WheelEventProcessingSteps::SynchronousScrolling);
+    if (useMainThread && steps.contains(WheelEventProcessingSteps::BlockingDOMEventDispatch) && wheelFollowsOneLetPass()) {
+        steps = { WheelEventProcessingSteps::AsyncScrolling, WheelEventProcessingSteps::NonBlockingDOMEventDispatch };
+        useMainThread = false;
+        MLX_CHAIN("main", "wheel: the page let the sequence's first step pass, this one scrolls at once");
+    } else if (useMainThread)
+        MLX_CHAIN("main", "wheel: the page is asked first (steps %u, the sequence's state %u)", static_cast<unsigned>(steps.toRaw()), static_cast<unsigned>(m_wheelSequence));
     // (A gesture's later events go to the scrolling thread to its end.)
     if ((event.phase() == PlatformWheelEventPhase::Changed || event.phase() == PlatformWheelEventPhase::Ended) && tree->isUserScrollInProgressAtEventLocation(event))
         useMainThread = false;
@@ -3222,8 +3278,11 @@ void MlxLayerTreeHost::handleWheelEvent(LocalFrame& frame, const PlatformWheelEv
                 return;
             RefPtr page = m_page.get();
             RefPtr frame = page ? page->localMainFrame() : nullptr;
-            if (frame)
-                frame->eventHandler().handleWheelEvent(event, steps - WheelEventProcessingSteps::AsyncScrolling);
+            if (!frame)
+                return;
+            auto result = frame->eventHandler().handleWheelEvent(event, steps - WheelEventProcessingSteps::AsyncScrolling);
+            if (steps.contains(WheelEventProcessingSteps::BlockingDOMEventDispatch))
+                wheelAnswered(result.second.contains(EventHandling::DefaultPrevented));
         });
     };
     auto threadedTree = downcast<ThreadedScrollingTree>(tree.releaseNonNull());

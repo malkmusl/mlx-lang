@@ -324,6 +324,8 @@ private:
     static HashSet<MlxLayerTreeHost*>& allHosts();
     static void forEachHost(void (MlxLayerTreeHost::*)());
     void didTakeRenderingUpdate();
+    bool wheelFollowsOneLetPass();
+    void wheelAnswered(bool prevented);
     void didCompositeRenderingUpdate();
     void beginNextUpdatesFrameLocked() WTF_REQUIRES_LOCK(m_stateLock);
     bool updateWaitsForPace();
@@ -383,6 +385,11 @@ private:
     // (When the update that runs was wanted: when it began, or when it was
     // due while the compositor still showed the one before.)
     MonotonicTime m_updateWanted;
+    // A wheel's sequence of steps (main thread): when the last step came
+    // that the page could prevent, and what the page did with the first.
+    enum class WheelSequence : uint8_t { Asked, LetPass, Prevented };
+    MonotonicTime m_wheelBefore;
+    WheelSequence m_wheelSequence { WheelSequence::Asked };
     // The updates' pace (updateWaitsForPace): the one that waits, when the
     // last began, and how long after the last frame that changed a pixel
     // the page's updates rest.

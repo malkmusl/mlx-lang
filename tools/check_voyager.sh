@@ -882,6 +882,33 @@ raf=$(grep -o "^voyager: title raf:[0-9]*" "$log" | tail -3 | cut -d: -f3 | sort
 composed=$(grep "^voyager: compositor paints " "$log" | tail -3 | awk '{ print $NF }' | sort -n | tail -1)
 awk -v fps="$composed" -v rate="$rate" 'BEGIN { exit !(fps >= rate * 0.75) }' || { cat "$log" >&2; fail "the repainting page's frames were not composed near the display's rate ($composed frames a second, $raf animation frames)"; }
 echo "ok   a page repainting from script runs at the display's rate: $raf animation frames a second, $composed frames composed"
+# 23b2: a wheel over a page whose listener may prevent the scrolling. The
+# first step of the wheel's sequence is the page's to prevent; when the
+# page lets it pass, the steps that follow within a quarter of a second
+# scroll on the scrolling thread at once and the listener hears them
+# afterwards, no longer able to prevent them. A page that prevents hears
+# every step first, and nothing scrolls. (The title: steps heard, those
+# that could be prevented, the position.)
+for prevent in 0 1; do
+    # (With the page's scrolling tree, which is not yet the default, and
+    # the compositor it works with: projects/webkit/PORT.md.)
+    write_runner "$work/voyager-wheel" "file://$repo_root/projects/voyager/tests/wheel.html?prevent=$prevent" MLX_SCROLLING=thread MLX_COMPOSITING=cpu
+    {
+        printf 'wait 3000\npointer %d %d\n' "$(( page_x0 + 300 ))" "$(( page_y0 + 300 ))"
+        for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do printf 'scroll 2560\nwait 20\n'; done
+        printf 'wait 2000\nclose\n'
+    } > "$work/wheel.script"
+    run_scenario wheel "$work/wheel.script" "$work/voyager-wheel"
+    log=$work/voyager.log
+    wheel=$(grep -o "^voyager: title wheel:[0-9:]*" "$log" | tail -1 | cut -d: -f3-)
+    IFS=: read -r heard cancelable position <<< "${wheel:-0:0:0}"
+    if (( prevent )); then
+        (( heard >= 10 && cancelable == heard && position == 0 )) || { cat "$log" >&2; fail "a page that prevents the wheel did not hear every step first (heard $heard, to prevent $cancelable, scrolled to $position)"; }
+    else
+        (( heard >= 10 && cancelable >= 1 && cancelable * 2 <= heard && position >= 100 )) || { cat "$log" >&2; fail "the wheel's steps after one the page let pass still waited for the page (heard $heard, to prevent $cancelable, scrolled to $position)"; }
+    fi
+done
+echo "ok   a wheel over a listener that may prevent it: the first step is the page's and the rest scroll at once; a page that prevents hears every step first ($cancelable of $heard) and nothing scrolls"
 # 23c: an animation nobody can see rests (its frames change no pixel:
 # ten a second after a second and a half), and runs again while somebody
 # waits: a click.

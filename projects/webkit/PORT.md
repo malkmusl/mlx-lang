@@ -1265,7 +1265,39 @@ What WebKit has for compositing, and what the port takes:
   needs them), and the scrolling tree moves the layers'
   positions in the compositor's scene, with fixed and sticky nodes kept
   in place, without a rendering update: no tile is painted for a scroll
-  unless new tiles come into view. Keys and a scrollbar's drag go
+  unless new tiles come into view. NOT IN EFFECT YET in Voyager: the page
+  has its scrolling coordinator only with
+  `Settings::scrollingCoordinatorEnabled` (WebKit2's WebPage sets it),
+  which the port did not set, as the frame chain's measurement showed: a
+  page has no scrolling tree, and every step of a wheel is a scroll, its
+  events and a rendering update on the main thread. `MLX_SCROLLING=thread`
+  sets it (`MlxLayerTreeHost::configure`): the wheel's events are then
+  handled on the scrolling thread (300 of 300 on two large sites, the
+  main thread's share of a processor 75 % to 51 % on one of them for the
+  same pictures shown), on the CPU's compositor. On the GPU's compositor
+  Voyager aborts with its first frame: the scrollbars' layers have raster
+  images for contents (ScrollerCoordinatedMlx.cpp), which TextureMapper
+  cannot paint (`CoordinatedPlatformLayerBufferSkiaImage::paintToTextureMapper`
+  is not to be reached). That is to be repaired before it is the
+  default. And what it does not reach either way: Voyager's window reads
+  its events and commits its frames on the thread that is WebCore's main
+  thread, so while a script runs there no wheel event arrives and no
+  frame is shown, whatever the scrolling thread and the compositor could
+  do (measured: a page whose script blocks 300 ms at a time shows 3 to 5
+  pictures a second under the wheel, with either way of scrolling). That
+  needs the window on a
+  thread of its own. A wheel over a page whose listener
+  may prevent the scrolling (not passive: the scrolling tree answers
+  "synchronous") sends its first step to the page, as WebKit does; the
+  steps that follow within a quarter of a second are one sequence with
+  it: if the page let the first pass they move the layers on the
+  scrolling thread at once and reach the listeners afterwards, no longer
+  to be prevented (`MlxLayerTreeHost::wheelFollowsOneLetPass`: what
+  WebKit's `WheelScrollGestureState` does for a touchpad's gesture, and
+  Chromium for a wheel's sequence; before, every step of a wheel over
+  such a page, a large video site's whole list, was a script and a
+  rendering update on the main thread before anything moved). A page
+  that prevented the first step hears every step first. Keys and a scrollbar's drag go
   through the main thread (EventHandler, the scroll animators), which
   hands the new position to the scrolling tree: the layers move, and
   only what comes into view is painted.

@@ -350,7 +350,13 @@ writes the time line of its frame chain (tick, update, tiles, the
 compositor's frame, the window's take, wheel events), which
 `tools/voyager_chain.py LOG` turns into the table of who waited for whom
 (projects/webkit/PORT.md, "The frame chain"); `MLX_FRAME_CHAIN=serial` is
-the chain's order before, to compare with.
+the chain's order before, to compare with, and `MLX_SCROLLING=thread`
+gives a page its scrolling tree (the wheel's steps on the scrolling
+thread; with the CPU's compositor only, see PORT.md).
+`tools/check_voyager.sh` plays a wheel over
+[`tests/wheel.html`](tests/wheel.html), whose listener may prevent the
+scrolling: the first step of a wheel's sequence is the page's, the rest
+scroll at once.
 
 `VOYAGER_SCREENSHOTS_WEB=1` adds the pictures of real sites
 (`wikipedia.png`, `hn-forced-dark.png`; Voyager's environment is the

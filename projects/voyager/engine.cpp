@@ -234,6 +234,7 @@ constexpr int pointerRelease = 2;
 struct Tab;
 Tab* openTab(Engine&, bool foreground, LocalFrame* opener = nullptr);
 void keepDark(Engine&, Tab&);
+uint32_t groundOf(const Engine&);
 
 // The chrome client of a tab: its layers are its compositor's (the tab's
 // MlxLayerTreeHost: the layer factory, the root layer, the rendering
@@ -644,6 +645,10 @@ Tab* makeTab(Engine& engine, LocalFrame* opener)
     settings.setScriptEnabled(true);
     if (engine.compositing) {
         tab->host = makeUnique<MlxLayerTreeHost>(*tab->page, MlxLayerTreeHost::Mode::Threaded);
+        // (Its ground before its first frame: a frame composed before the
+        // page's first update, for the tab shown or its size, was white
+        // on a dark desktop, once in a few runs of a loaded machine.)
+        tab->host->setGround(groundOf(engine));
         tab->host->setCountsTextures(engine.trace);
         // (With VOYAGER_TRACE, where the first tab composes and why: the
         // Vulkan device and whether it is a CPU's.)

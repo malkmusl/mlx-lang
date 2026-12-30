@@ -119,6 +119,11 @@ unsigned MlxPaintWorkers::forSharing() const
 // waits, or more of them are at work than may be from now on.)
 void MlxPaintWorkers::paintTiles()
 {
+    // (The thread's time for all the tiles it takes, asked of the system
+    // twice: asked around each tile, an update of seventy tiles was 280
+    // system calls, a tenth of the samples of a profile while a large
+    // page scrolled.)
+    MlxPaintingTime time;
     while (true) {
         Function<void()> tile;
         {
@@ -130,7 +135,6 @@ void MlxPaintWorkers::paintTiles()
             tile = m_tiles.takeFirst();
         }
         PaintsPart part;
-        MlxPaintingTime time;
         tile();
     }
 }
