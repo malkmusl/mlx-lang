@@ -75,8 +75,8 @@
 # BRIX_THREADS_SCALE is the share of threadtest's long loops that runs,
 # in percent (100 without it: 100,000 rounds of a page dropped in place,
 # 1,000 threads made and joined, 64 threads that each take a lock
-# 1,000,000 times; all four counts take under two minutes
-# on a host with two processors).
+# 1,000,000 times; without those locks, which were not timed, all four
+# counts take under two minutes on a host with two processors).
 # BRIX_THREADS_LOG is a directory (made when it is not there) in which
 # each count's serial log is kept as threads-smpN.log (the boot without
 # XSAVE's as threads-smpfxsave.log), the line editor's redraws taken out; a count that fails leaves its log there as far as
