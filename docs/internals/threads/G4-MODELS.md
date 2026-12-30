@@ -28,7 +28,10 @@ under eight seconds together (builds included), and print what they
 printed before the join, line for line. The follow-up (the section
 before the last) adds five models to the same script: `f7_take`,
 `r5_on`, `r1_event`, `l1_relend`, `open_cases`, each exiting 13 when it
-passes; all eleven pass, about twelve seconds together.
+passes; all eleven pass, about twelve seconds together. Run again on
+2026-12-30 beside the kernel with all of step 27's parts (their raw
+system calls stand in `unsafe` since, which the compiler asks for now):
+all eleven pass and print the same, line for line.
 
 **How they explore.** Not as `probes/rt2/epoch.mlx` and `probes/rt3/park.mlx`
 do, host threads run against each other for a while, which finds a window
