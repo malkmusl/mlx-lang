@@ -1,0 +1,255 @@
+// The ranges behind parallel_* by the task pool's raw interface
+// (std/src/task/range.mlx; docs/internals/threads/SMART-RUNTIME.md 2.7):
+//   - every item is run exactly once, whatever the grain, the count and
+//     the workers (none among them);
+//   - what the parts gather is merged in the order of the items: an
+//     operation that is associative and not commutative gives the loop's
+//     result;
+//   - an error ends the range, which answers that error;
+//   - a cancel around the call ends it, and the caller is told;
+//   - ranges in the items of a range;
+//   - the arena is after the call where it was before, and items that
+//     fill it do not add up.
+const raw = @import("std.task.raw")
+const crash = @import("std.crash")
+const leaks = @import("std.leaks")
+const tasks = @import("./support/task_raw.mlx")
+const time = @import("../std/bootstrap/time.mlx")
+
+const MOST: usize = 200000
+var marks: @shared([200000]u8) = undefined
+
+fn clear() -> void {
+    var at: usize = 0
+    while at < MOST {
+        @atomicStore(u8, &marks[at], 0, monotonic)
+        at += 1
+    }
+}
+
+fn markItems(context: usize, low: usize, high: usize, into: usize) -> u32 {
+    var at = low
+    while at < high {
+        _ = @atomicRmw(u8, &marks[at], add, 1, monotonic)
+        at += 1
+    }
+    return 0
+}
+
+fn rangeOf(items: raw.Items, context: usize, count: usize, grain: usize) -> raw.Range {
+    return raw.Range.{ .items = items, .context = context, .count = count, .grain = grain, .gathers = 0, .begin = null, .merge = null, .into = 0, .site = 0, .scope = 0, .mistake = 0, .reserved = 0 }
+}
+
+fn onceEach() -> bool {
+    const counts = [7]usize{0, 1, 2, 7, 1000, 65537, 200000}
+    const grains = [6]usize{0, 1, 3, 64, 5000, 1000000}
+    var which: usize = 0
+    while which < 42 {
+        const count = counts[which % 7]
+        var grain = grains[which / 7]
+        if count > 1000 && grain == 1 { grain = 2 }
+        clear()
+        var range = rangeOf(markItems, 0, count, grain)
+        if unsafe { raw.over(&range) } != 0 { return false }
+        var at: usize = 0
+        while at < MOST {
+            if @atomicLoad(u8, &marks[at], monotonic) != (if at < count { @intCast(u8, 1) } else { @intCast(u8, 0) }) { return false }
+            at += 1
+        }
+        which += 1
+    }
+    return true
+}
+
+// A text's hash by parts: (value, power); two parts in order are
+// value1 * power2 + value2, power1 * power2.
+fn hashItems(context: usize, low: usize, high: usize, into: usize) -> u32 {
+    var value = tasks.number(into)
+    var power = tasks.number(into + 8)
+    var at = low
+    while at < high {
+        value = value *% 1000003 +% (at *% 2654435761 +% 7)
+        power = power *% 1000003
+        at += 1
+    }
+    tasks.put(into, value)
+    tasks.put(into + 8, power)
+    return 0
+}
+
+fn hashBegin(context: usize, into: usize) -> void {
+    tasks.put(into, 0)
+    tasks.put(into + 8, 1)
+}
+
+fn hashMerge(context: usize, into: usize, from: usize) -> void {
+    const power = tasks.number(from + 8)
+    tasks.put(into, tasks.number(into) *% power +% tasks.number(from))
+    tasks.put(into + 8, tasks.number(into + 8) *% power)
+}
+
+fn inOrder() -> bool {
+    var round: usize = 0
+    while round < 300 {
+        const count = round * 173 + round % 5
+        const grain = round % 9 * 11
+        var serial: [2]usize = [2]usize{ 0, 1 }
+        _ = hashItems(0, 0, count, @intFromPtr(&serial))
+        var gathered: [2]usize = [2]usize{ 5, 5 }
+        var range = rangeOf(hashItems, 0, count, grain)
+        range.gathers = 16
+        range.begin = hashBegin
+        range.merge = hashMerge
+        range.into = @intFromPtr(&gathered)
+        if unsafe { raw.over(&range) } != 0 { return false }
+        if gathered[0] != serial[0] || gathered[1] != serial[1] { return false }
+        round += 1
+    }
+    return true
+}
+
+// Item `context` fails with 77.
+fn failsAt(context: usize, low: usize, high: usize, into: usize) -> u32 {
+    if context >= low && context < high { return 77 }
+    _ = tasks.spin(low, 200)
+    return 0
+}
+
+fn failing() -> bool {
+    var round: usize = 0
+    while round < 300 {
+        var range = rangeOf(failsAt, round * 31, 10000, 1 + round % 40)
+        if round % 7 == 0 { range.grain = 0 }
+        if unsafe { raw.over(&range) } != 77 { return false }
+        // (Its error is its own: the scope around it goes on.)
+        if raw.checkpoint() { return false }
+        round += 1
+    }
+    return true
+}
+
+var begun: @shared(u32) = 0
+
+fn slowly(context: usize, low: usize, high: usize, into: usize) -> u32 {
+    _ = @atomicRmw(u32, &begun, add, 1, acq_rel)
+    _ = tasks.spin(low, 20000)
+    return 0
+}
+
+fn cancelsSoon(context: usize, result: usize) -> u32 {
+    while @atomicLoad(u32, &begun, acquire) < 3 { @pause() }
+    unsafe { raw.cancel(@ptrFromInt(*raw.Scope, tasks.number(context))) }
+    return 0
+}
+
+fn cancelled() -> bool {
+    var round: usize = 0
+    while round < 50 {
+        @atomicStore(u32, &begun, 0, release)
+        var scope: raw.Scope = undefined
+        unsafe { raw.open(&scope, true, 0) }
+        var address = @intFromPtr(&scope)
+        _ = tasks.spawn(&scope, cancelsSoon, @intFromPtr(&address), 8, 0)
+        var range = rangeOf(slowly, 0, 1000000, 1)
+        if unsafe { raw.over(&range) } != 0 { return false }
+        if !raw.checkpoint() { return false }
+        if unsafe { raw.close(&scope) } != 0 { return false }
+        round += 1
+    }
+    return true
+}
+
+fn rowOf(context: usize, low: usize, high: usize, into: usize) -> u32 {
+    var row = low
+    while row < high {
+        var range = rangeOf(cellOf, row, 40, 1)
+        _ = unsafe { raw.over(&range) }
+        row += 1
+    }
+    return 0
+}
+
+fn cellOf(context: usize, low: usize, high: usize, into: usize) -> u32 {
+    var cell = low
+    while cell < high {
+        _ = @atomicRmw(u8, &marks[context * 40 + cell], add, 1, monotonic)
+        cell += 1
+    }
+    return 0
+}
+
+fn rows() -> bool {
+    clear()
+    var range = rangeOf(rowOf, 0, 1000, 1)
+    if unsafe { raw.over(&range) } != 0 { return false }
+    var at: usize = 0
+    while at < 40000 {
+        if @atomicLoad(u8, &marks[at], monotonic) != 1 { return false }
+        at += 1
+    }
+    return true
+}
+
+// Items that leave 64 KiB each in the arena: 20,000 of them would be more
+// than a gigabyte, the arena's size.
+const Page = struct { words: [8192]usize }
+
+noinline fn filled(value: usize) -> Page {
+    var page: Page = undefined
+    page.words[value % 8192] = value
+    page.words[8191] = value + 1
+    return page
+}
+
+var summed: @shared(u64) = 0
+
+fn fills(context: usize, low: usize, high: usize, into: usize) -> u32 {
+    var at = low
+    while at < high {
+        const before = raw.mark()
+        const page = filled(at)
+        _ = @atomicRmw(u64, &summed, add, @intCast(u64, page.words[8191]), monotonic)
+        unsafe { raw.unwind(before) }
+        at += 1
+    }
+    return 0
+}
+
+fn arena() -> bool {
+    @atomicStore(u64, &summed, 0, release)
+    var range = rangeOf(fills, 0, 40000, 4)
+    const before = raw.mark()
+    if unsafe { raw.over(&range) } != 0 { return false }
+    return raw.mark() == before && @atomicLoad(u64, &summed, acquire) == 800020000
+}
+
+fn all() -> usize {
+    if !onceEach() { return 1 }
+    if !inOrder() { return 2 }
+    if !failing() { return 3 }
+    if !rows() { return 4 }
+    if !arena() { return 5 }
+    return 0
+}
+
+pub fn main() -> u8 {
+    _ = crash.install()
+    leaks.mark()
+    raw.configure(3, 0)
+    var part = all()
+    if part == 0 && !cancelled() { part = 6 }
+    if part == 0 {
+        // Without a thread: on the caller alone.
+        raw.limit(0)
+        part = all()
+        if part != 0 { part += 10 }
+    }
+    if part != 0 { return @intCast(u8, 140 + part) }
+    var figures: raw.Figures = undefined
+    raw.figures(&figures)
+    if figures.records != 0 { return 98 }
+    if figures.slots != 0 { return 99 }
+    // (Under MLX_LEAK_CHECK=1; 0 without.)
+    if leaks.report() != 0 || leaks.problemCount() != 0 { return 97 }
+    return 13
+}

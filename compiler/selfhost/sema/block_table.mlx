@@ -1,0 +1,533 @@
+// What semantic analysis leaves of the blocks of a program
+// (spec/00-language/blocks.xml): for each block literal the block it is
+// and what it captures, for each call that leaves `comptime T: type`
+// parameters out the types they stand for. The ownership and the borrow
+// walk read it while the body it was found in is read, the lowering
+// afterwards.
+//
+// An entry is keyed as a borrow's mark is (sema/borrows.mlx): the node
+// store's address, the instance the body was read for, and the place, here
+// the token a literal or a call's list begins at. A generic function's
+// body has one entry for each instance.
+//
+// Typing (sema/declarations.mlx) meets the literals and the calls, and
+// reading a literal's body needs the statements (sema/control_flow.mlx),
+// which are over it: it reaches sema/blocks.mlx through `reader`, which
+// functions.mlx sets.
+const allocator_module = @import("../../../std/bootstrap/allocator.mlx")
+const vector = @import("../../../std/bootstrap/vector.mlx")
+const lexer = @import("../lexer.mlx")
+const ast = @import("../ast/node.mlx")
+const ast_store = @import("../ast/store.mlx")
+const types_module = @import("../types.mlx")
+const symbols_module = @import("../symbols.mlx")
+const borrow_types = @import("./borrow_types.mlx")
+
+const Allocator = allocator_module.Allocator
+const NodeStore = ast_store.Store
+
+pub const NONE: usize = 18446744073709551615
+
+pub const Reader = struct {
+    // Reads the literal `node` as a block of the type `block_type`, which
+    // the call `call` of the function `symbol` (NONE where none is known)
+    // is given; false when it is none (what is wrong is said, and counted
+    // by classes.mlx).
+    read: fn(source: []const u8, path: []const u8, tokens: lexer.Buffer, nodes: *NodeStore, types: *types_module.Store, symbols: *symbols_module.Store, scope: *symbols_module.Scope, node: usize, block_type: usize, call: ast.Node, symbol: usize) -> bool
+    // Finds the types of the type parameters the call `node` of the
+    // function `symbol` leaves out; false when it leaves none out, or when
+    // one of them is not known (which is said).
+    infer: fn(source: []const u8, path: []const u8, tokens: lexer.Buffer, nodes: *NodeStore, types: *types_module.Store, symbols: *symbols_module.Store, scope: *symbols_module.Scope, node: usize, symbol: usize, implicit: usize, return_type: usize) -> bool
+    // Gives the call `call`, where it is `task.spawn { ... }`, the scope it
+    // spawns on; false when there is none (which is said).
+    spawn: fn(source: []const u8, path: []const u8, tokens: lexer.Buffer, nodes: *NodeStore, types: *types_module.Store, symbols: *symbols_module.Store, scope: *symbols_module.Scope, call: ast.Node) -> bool
+}
+pub var reader: Reader = undefined
+
+pub const Literal = struct {
+    nodes: usize
+    instance: usize
+    token: usize
+    // The last token of its body.
+    endToken: usize
+    node: usize
+    // Which reading of a body found it (enter).
+    reading: usize
+    blockType: usize
+    // The type its values have, of a block whose result was open
+    // (blocks.mlx, infer); 0 of every other.
+    result: usize
+    // Its body is one expression, whose value it gives.
+    yields: bool
+    failed: bool
+    // The kind of block it is (types.mlx, BLOCK_*), the primitive that
+    // takes it (thread_table.mlx, PRIMITIVE_*), and of a task the scope
+    // literal it is spawned in (NONE: another block's, or a scope handed
+    // about).
+    kind: usize
+    primitive: usize
+    scope: usize
+    // The locals of a smaller number are declared outside the extent of
+    // the block: the scope literal its scope is the parameter of, or the
+    // call that takes it. 0: it has none, so nothing is.
+    outside: usize
+    // Its first parameter's symbol, of a scope literal the scope.
+    parameter: usize
+    // Its captures, in the order its body names them (Capture.next).
+    firstCapture: usize
+    lastCapture: usize
+    // The literal before it in its bucket (literal_buckets).
+    before: usize
+}
+
+// A binding of the function around the literal that its body names.
+pub const Capture = struct {
+    symbol: usize
+    namePointer: [*]const u8
+    nameLength: usize
+    typeId: usize
+    // Where the body names it first: the identifier, and its token.
+    node: usize
+    token: usize
+    // How the block has it (BY_REFERENCE, BY_COPY, BY_MOVE).
+    mode: u8
+    // The literal's body assigns the whole binding (`p = ...`).
+    assigned: bool
+    next: usize
+}
+
+// How a block has what it captures (spec/00-language/blocks.xml,
+// TaskCaptures). By reference: the binding of the function around it,
+// which a task only reads. By copy: a copy in the block's context, which
+// it only reads. By move: the value itself, the block's own variable.
+pub const BY_REFERENCE: u8 = 0
+pub const BY_COPY: u8 = 1
+pub const BY_MOVE: u8 = 2
+
+// What `Literal.outside` is where everything is declared outside.
+pub const EVERYTHING: usize = 18446744073709551615
+
+// A call that leaves type parameters out: the pairs (parameter, type) in
+// `inferred`.
+const Call = struct {
+    nodes: usize
+    instance: usize
+    token: usize
+    reading: usize
+    failed: bool
+    first: usize
+    count: usize
+    // The call before it in its bucket (call_buckets).
+    before: usize
+}
+
+const Inferred = struct {
+    parameter: usize
+    typeId: usize
+}
+
+var ready = false
+var literals: vector.Vector = undefined
+var captures: vector.Vector = undefined
+var calls: vector.Vector = undefined
+var inferred: vector.Vector = undefined
+// The newest literal and the newest call of each bucket, by the token
+// they begin at.
+const BUCKETS: usize = 1024
+var literal_buckets: [1024]usize = undefined
+var call_buckets: [1024]usize = undefined
+// The body being read: the instance it is read for, and its number among
+// all that were read.
+var instance: usize = NONE
+var reading: usize = 0
+var has_literals = false
+var last_reading: usize = 0
+// The literals whose bodies are being read, each in the one before it,
+// and how many symbols there were when each was begun: a local of an
+// earlier number is one of the function around it.
+const MAX_OPEN: usize = 32
+var open_literals: [32]usize = undefined
+var open_symbols: [32]usize = undefined
+pub var depth: usize = 0
+
+fn begin(allocator: Allocator) -> void {
+    if ready { return }
+    ready = true
+    literals = vector.Vector.init(allocator, @sizeOf(Literal), @alignOf(Literal), 32)
+    captures = vector.Vector.init(allocator, @sizeOf(Capture), @alignOf(Capture), 64)
+    calls = vector.Vector.init(allocator, @sizeOf(Call), @alignOf(Call), 32)
+    inferred = vector.Vector.init(allocator, @sizeOf(Inferred), @alignOf(Inferred), 32)
+    var bucket: usize = 0
+    while bucket < BUCKETS {
+        literal_buckets[bucket] = NONE
+        call_buckets[bucket] = NONE
+        bucket += 1
+    }
+}
+
+pub const Reading = struct {
+    instance: usize
+    number: usize
+    depth: usize
+    literals: bool
+}
+
+// A function's body is read, for the instance `read_instance` (NONE for a
+// function that is not generic): what was read before.
+pub fn enter(read_instance: usize) -> Reading {
+    const before = Reading.{ .instance = instance, .number = reading, .depth = depth, .literals = has_literals }
+    instance = read_instance
+    last_reading += 1
+    reading = last_reading
+    depth = 0
+    has_literals = false
+    return before
+}
+
+pub fn leave(before: Reading) -> void {
+    instance = before.instance
+    reading = before.number
+    depth = before.depth
+    has_literals = before.literals
+}
+
+// Whether the body being read has a block literal.
+pub fn hasLiterals() -> bool { return has_literals }
+
+// The body of the literal `index` is read, with `symbol_count` symbols
+// made before its own. False when it stands in too many others.
+pub fn open(index: usize, symbol_count: usize) -> bool {
+    if depth >= MAX_OPEN { return false }
+    open_literals[depth] = index
+    open_symbols[depth] = symbol_count
+    depth += 1
+    return true
+}
+
+pub fn close() -> void { depth -= 1 }
+
+// The open literal at `level` (0 the outermost), and how many symbols
+// there were when it was begun.
+pub fn openAt(level: usize) -> usize { return open_literals[level] }
+pub fn openSymbols(level: usize) -> usize { return open_symbols[level] }
+
+// Whether what the block has of the capture leads to a value of the
+// functions around it: it is there by reference, or is or holds an
+// address.
+pub fn leadsOut(types: *types_module.Store, capture: *const Capture) -> bool {
+    return capture.*.mode == BY_REFERENCE || borrow_types.has(types, capture.*.typeId, borrow_types.ADDRESS)
+}
+
+pub fn isTaskKind(kind: usize) -> bool { return kind == types_module.BLOCK_TASK || kind == types_module.BLOCK_EACH || kind == types_module.BLOCK_THREAD }
+
+// A local `symbol` is named by the identifier `node`, at `token`: a
+// capture of every open literal it was declared outside of.
+pub fn noteName(types: *types_module.Store, symbol: usize, value: *symbols_module.Symbol, node: usize, token: usize) -> void {
+    var at = depth
+    while at > 0 {
+        at -= 1
+        if symbol >= open_symbols[at] { return }
+        const literal = open_literals[at]
+        addCapture(literal, symbol, value.*.namePointer, value.*.nameLength, value.*.typeId, node, token, modeOf(types, literal, symbol, value))
+    }
+}
+
+// How the literal has the local `symbol` (the rows of SMART-LANG's table
+// of captures; what a row refuses is said by captures.mlx). A sequential
+// block and a scope's have everything by reference. A task has
+//   - a place several threads touch, and an owner of the classes shared
+//     and immutable, by reference where it outlives the task, else by move;
+//   - any other owner by move;
+//   - a `const` that outlives the task by reference; but a parameter by
+//     copy, for its caller may write what it stands for meanwhile;
+//   - everything else by copy.
+// An owner a block that runs many times would move is refused; it is by
+// reference here.
+fn modeOf(types: *types_module.Store, literal_index: usize, symbol: usize, value: *symbols_module.Symbol) -> u8 {
+    const literal = literalAt(literal_index)
+    if !isTaskKind(literal.*.kind) || value.*.typeId == 0 { return BY_REFERENCE }
+    const outlives = symbol < literal.*.outside
+    const type_id = value.*.typeId
+    const type_kind = types_module.get(types, type_id).*.kind
+    if type_kind == types_module.Kind.type_type || type_kind == types_module.Kind.module { return BY_REFERENCE }
+    if isPlace(types, type_id) || borrow_types.has(types, type_id, borrow_types.NONCOPY) || types_module.get(types, type_id).*.copyability != types_module.Copyability.copyable {
+        if literal.*.kind == types_module.BLOCK_EACH || (outlives && standsStill(types, type_id)) { return BY_REFERENCE }
+        return BY_MOVE
+    }
+    if outlives && value.*.flags & symbols_module.FLAG_CONSTANT != 0 && value.*.flags & symbols_module.FLAG_PARAMETER == 0 { return BY_REFERENCE }
+    return BY_COPY
+}
+
+fn isPlace(types: *types_module.Store, type_id: usize) -> bool { return types_module.get(types, type_id).*.flags & types_module.FLAG_SHARED_PLACE != 0 }
+
+// Whether several threads may use a value of the type where it is: a
+// `@shared` place, or an owner of the class shared or immutable.
+pub fn standsStill(types: *types_module.Store, type_id: usize) -> bool {
+    if isPlace(types, type_id) { return true }
+    const class = types_module.classOf(types, type_id)
+    return class == types_module.CLASS_SHARED || class == types_module.CLASS_IMMUTABLE
+}
+
+// The innermost task literal being read that captures the local `symbol`
+// and may only read it: its capture; NONE where the local may be written
+// as it may outside (or is a task's own, by move).
+pub fn readOnly(symbol: usize) -> usize {
+    var at = depth
+    while at > 0 {
+        at -= 1
+        if symbol >= open_symbols[at] { return NONE }
+        const literal = literalAt(open_literals[at])
+        if isTaskKind(literal.*.kind) {
+            const capture = captureOf(open_literals[at], symbol)
+            return if capture == NONE || captureAt(capture).*.mode == BY_MOVE { NONE } else { capture }
+        }
+    }
+    return NONE
+}
+
+// Whether the local `symbol` was moved into a task literal being read: it
+// is the task's own variable there, however it was declared.
+pub fn isOwn(symbol: usize) -> bool {
+    var at = depth
+    while at > 0 {
+        at -= 1
+        if symbol >= open_symbols[at] { return false }
+        if isTaskKind(literalAt(open_literals[at]).*.kind) {
+            const capture = captureOf(open_literals[at], symbol)
+            return capture != NONE && captureAt(capture).*.mode == BY_MOVE
+        }
+    }
+    return false
+}
+
+pub fn captureOf(literal: usize, symbol: usize) -> usize {
+    var at = literalAt(literal).*.firstCapture
+    while at != NONE {
+        if captureAt(at).*.symbol == symbol { return at }
+        at = captureAt(at).*.next
+    }
+    return NONE
+}
+
+// The local `symbol`, named just before, is assigned.
+pub fn noteAssigned(symbol: usize) -> void {
+    var at = depth
+    while at > 0 {
+        at -= 1
+        if symbol >= open_symbols[at] { return }
+        var capture = literalAt(open_literals[at]).*.firstCapture
+        while capture != NONE {
+            if captureAt(capture).*.symbol == symbol { captureAt(capture).*.assigned = true }
+            capture = captureAt(capture).*.next
+        }
+    }
+}
+
+pub fn literalAt(index: usize) -> *Literal {
+    unsafe { return @ptrCast(*Literal, vector.Vector.at(literals, index)) }
+}
+
+pub fn captureAt(index: usize) -> *Capture {
+    unsafe { return @ptrCast(*Capture, vector.Vector.at(captures, index)) }
+}
+
+fn callAt(index: usize) -> *Call {
+    unsafe { return @ptrCast(*Call, vector.Vector.at(calls, index)) }
+}
+
+fn inferredAt(index: usize) -> *Inferred {
+    unsafe { return @ptrCast(*Inferred, vector.Vector.at(inferred, index)) }
+}
+
+// The literal that begins at `token`, as the body read for `of_instance`
+// has it; NONE when that body has not been read.
+pub fn findLiteral(nodes: usize, of_instance: usize, token: usize) -> usize {
+    if !ready { return NONE }
+    var index = literal_buckets[token % BUCKETS]
+    while index != NONE {
+        const literal = literalAt(index)
+        if literal.*.token == token && literal.*.nodes == nodes && literal.*.instance == of_instance { return index }
+        index = literal.*.before
+    }
+    return NONE
+}
+
+// The literal `node` of the body being read, as this reading found it.
+pub fn literalOf(nodes: *NodeStore, node: usize) -> usize {
+    const found = findLiteral(@intFromPtr(nodes), instance, ast_store.Store.get(nodes, node).mainToken)
+    if found == NONE || literalAt(found).*.reading != reading { return NONE }
+    return found
+}
+
+// Where the literal that begins at `token` ends, in whichever body it was
+// read; NONE for a token no literal begins at.
+pub fn literalEnd(nodes: *NodeStore, token: usize) -> usize {
+    if !ready { return NONE }
+    var index = literal_buckets[token % BUCKETS]
+    while index != NONE {
+        const literal = literalAt(index)
+        if literal.*.token == token && literal.*.nodes == @intFromPtr(nodes) { return literal.*.endToken }
+        index = literal.*.before
+    }
+    return NONE
+}
+
+// The place of the literal `node` of the body being read, made when it has
+// none.
+pub fn note(allocator: Allocator, nodes: *NodeStore, node: usize, block_type: usize) -> usize {
+    begin(allocator)
+    has_literals = true
+    const written = ast_store.Store.get(nodes, node)
+    var index = findLiteral(@intFromPtr(nodes), instance, written.mainToken)
+    if index == NONE {
+        var made = Literal.{ .nodes = @intFromPtr(nodes), .instance = instance, .token = written.mainToken, .endToken = written.endToken, .node = node, .reading = reading, .blockType = block_type, .result = 0, .yields = false, .failed = false, .kind = 0, .primitive = 0, .scope = NONE, .outside = 0, .parameter = NONE, .firstCapture = NONE, .lastCapture = NONE, .before = literal_buckets[written.mainToken % BUCKETS] }
+        unsafe {
+            if !vector.Vector.appendAt(&literals, @ptrCast([*]const u8, &made)) { return NONE }
+        }
+        index = literals.length - 1
+        literal_buckets[written.mainToken % BUCKETS] = index
+    }
+    const literal = literalAt(index)
+    literal.*.reading = reading
+    literal.*.blockType = block_type
+    literal.*.result = 0
+    literal.*.yields = false
+    literal.*.failed = false
+    literal.*.kind = 0
+    literal.*.primitive = 0
+    literal.*.scope = NONE
+    literal.*.outside = 0
+    literal.*.parameter = NONE
+    literal.*.firstCapture = NONE
+    literal.*.lastCapture = NONE
+    return index
+}
+
+fn addCapture(literal_index: usize, symbol: usize, name_pointer: [*]const u8, name_length: usize, type_id: usize, node: usize, token: usize, mode: u8) -> void {
+    if captureOf(literal_index, symbol) != NONE { return }
+    const literal = literalAt(literal_index)
+    var made = Capture.{ .symbol = symbol, .namePointer = name_pointer, .nameLength = name_length, .typeId = type_id, .node = node, .token = token, .mode = mode, .assigned = false, .next = NONE }
+    unsafe {
+        if !vector.Vector.appendAt(&captures, @ptrCast([*]const u8, &made)) { return }
+    }
+    if literal.*.lastCapture == NONE {
+        literal.*.firstCapture = captures.length - 1
+    } else {
+        captureAt(literal.*.lastCapture).*.next = captures.length - 1
+    }
+    literal.*.lastCapture = captures.length - 1
+}
+
+// A literal already read is met again: what it captures the literals
+// around it do too.
+pub fn noteAgain(types: *types_module.Store, symbols: *symbols_module.Store, literal_index: usize) -> void {
+    var at = literalAt(literal_index).*.firstCapture
+    while at != NONE {
+        const capture = captureAt(at)
+        const next = capture.*.next
+        const assigned = capture.*.assigned
+        const symbol = capture.*.symbol
+        noteName(types, symbol, symbols_module.symbolAt(symbols, symbol), capture.*.node, capture.*.token)
+        if assigned { noteAssigned(symbol) }
+        at = next
+    }
+}
+
+fn findCall(nodes: usize, of_instance: usize, token: usize) -> usize {
+    if !ready { return NONE }
+    var index = call_buckets[token % BUCKETS]
+    while index != NONE {
+        const call = callAt(index)
+        if call.*.token == token && call.*.nodes == nodes && call.*.instance == of_instance { return index }
+        index = call.*.before
+    }
+    return NONE
+}
+
+// The call whose list begins at `token` leaves type parameters out: they
+// follow (addInferred). Its number.
+pub fn noteCall(allocator: Allocator, nodes: *NodeStore, token: usize) -> usize {
+    begin(allocator)
+    var index = findCall(@intFromPtr(nodes), instance, token)
+    if index == NONE {
+        var made = Call.{ .nodes = @intFromPtr(nodes), .instance = instance, .token = token, .reading = reading, .failed = false, .first = 0, .count = 0, .before = call_buckets[token % BUCKETS] }
+        unsafe {
+            if !vector.Vector.appendAt(&calls, @ptrCast([*]const u8, &made)) { return NONE }
+        }
+        index = calls.length - 1
+        call_buckets[token % BUCKETS] = index
+    }
+    callAt(index).*.reading = reading
+    callAt(index).*.failed = false
+    callAt(index).*.first = inferred.length
+    callAt(index).*.count = 0
+    return index
+}
+
+// Whether this reading of the body has the call's types already, and
+// whether one of them could not be found.
+pub fn isCurrent(call_index: usize) -> bool { return callAt(call_index).*.reading == reading }
+pub fn hasFailed(call_index: usize) -> bool { return call_index != NONE && callAt(call_index).*.failed }
+pub fn setFailed(call_index: usize) -> void { callAt(call_index).*.failed = true }
+
+pub fn addInferred(call_index: usize, parameter: usize, type_id: usize) -> void {
+    if call_index == NONE { return }
+    var made = Inferred.{ .parameter = parameter, .typeId = type_id }
+    unsafe {
+        if vector.Vector.appendAt(&inferred, @ptrCast([*]const u8, &made)) { callAt(call_index).*.count += 1 }
+    }
+}
+
+// The type of the left out parameter `parameter`, now found.
+pub fn setInferred(call_index: usize, parameter: usize, type_id: usize) -> void {
+    const call = callAt(call_index)
+    var index: usize = 0
+    while index < call.*.count {
+        const found = inferredAt(call.*.first + index)
+        if found.*.parameter == parameter { found.*.typeId = type_id }
+        index += 1
+    }
+}
+
+// The call as the body being read has it, and as the body read for
+// `of_instance` has it; NONE for one that leaves nothing out.
+pub fn callOf(nodes: *NodeStore, token: usize) -> usize { return findCall(@intFromPtr(nodes), instance, token) }
+pub fn callIn(nodes: usize, of_instance: usize, token: usize) -> usize { return findCall(nodes, of_instance, token) }
+
+pub fn omittedCount(call_index: usize) -> usize {
+    if call_index == NONE { return 0 }
+    return callAt(call_index).*.count
+}
+
+// The type the call's left out parameter `parameter` stands for; 0 for a
+// parameter the call has an argument for.
+pub fn omittedType(call_index: usize, parameter: usize) -> usize {
+    if call_index == NONE { return 0 }
+    const call = callAt(call_index)
+    var index: usize = 0
+    while index < call.*.count {
+        const found = inferredAt(call.*.first + index)
+        if found.*.parameter == parameter { return found.*.typeId }
+        index += 1
+    }
+    return 0
+}
+
+// The parameter the call's argument `argument` is given for, where the
+// first `implicit` parameters take no argument of the list.
+pub fn parameterOf(call_index: usize, argument: usize, implicit: usize) -> usize {
+    var parameter = implicit
+    var left = argument
+    if call_index == NONE { return parameter + left }
+    while true {
+        if omittedType(call_index, parameter) != 0 {
+            parameter += 1
+        } else if left == 0 {
+            return parameter
+        } else {
+            left -= 1
+            parameter += 1
+        }
+    }
+    return parameter
+}

@@ -210,6 +210,16 @@ pub const FLAG_C_CALL: u8 = 4
 // On a C call (FLAG_C_CALL): its callee's prototype takes a fixed list
 // of arguments, so no variadic callee reads al and the backend leaves it.
 pub const FLAG_FIXED_ARGUMENTS: u8 = 8
+// On the instructions a block is made of and called by (ir/lowering/
+// blocks.mlx): the tuple_literal of its function and its context, the
+// store of a capture into the context and the function's load of it, and
+// the call through a block. A block is only called while the call it was
+// given to runs (a task's, which runs later, holds addresses only of what
+// outlives its scope, and its context is copied within the call), and
+// every block's function is in the program, so what
+// becomes of the captures and of the arguments is read from the functions
+// (escape.mlx). No code depends on it.
+pub const FLAG_BLOCK: u8 = 16
 // On an external_value: it writes nothing but its result's register (a
 // client's address of a global object), so it is no call to the
 // register allocation and the backend's cache (resultOnly).
@@ -219,8 +229,9 @@ pub const FLAG_RESULT_ONLY: u8 = 32
 // (escape.mlx, keepLoaded). No code depends on it.
 pub const FLAG_NUMBER: u8 = 64
 // On a function's label: the addresses it stores are taken out again
-// before the call that reached it returns (table T1,
-// sema/thread_table.mlx), so the thread check takes it to keep nothing
+// before the call that reached it returns, or, of std.task's, before the
+// scope they are of ends (table T1, sema/thread_table.mlx, handsBack), so
+// the thread check takes it to keep nothing
 // (escape.mlx, hold). No code depends on it.
 pub const FLAG_HANDS_BACK: u8 = 128
 
@@ -248,6 +259,8 @@ pub fn isChecked(inst: Inst) -> bool {
 // byte, where a plain trap is ud2; AArch64: udf with the reason as its
 // immediate), and std.crash and the kernel's report read it back.
 pub const TRAP_OVERFLOW: usize = 1
+// (A member of a tagged union read while the tag is another's.)
+pub const TRAP_TAG: usize = 2
 
 // A place of the code outside the instructions' order (a function's
 // cold end: the traps of its checked operations) and the source it
@@ -453,9 +466,6 @@ pub const BorrowMark = struct {
 // checked there): an address the callee reads through it and keeps counts
 // as kept too.
 pub const MARK_CONTENTS: usize = 1
-// The call is of a block: a block does not outlive the call that was
-// given it, so a call through its pointer keeps nothing.
-pub const MARK_BLOCK_CALL: usize = 2
 // Set by escape.mlx: what is kept is an address read through the argument.
 pub const MARK_KEPT_THROUGH: usize = 4
 
@@ -526,6 +536,70 @@ pub const AssemblyBlock = struct {
     lineCount: usize
 }
 
+// What the thread check (ir/thread_check.mlx) reads beside the
+// instructions (spec/02-compiler/pipeline.xml, ThreadCheck). The lowering
+// notes it as it goes; a program that starts no task has no entry, and
+// the rest is not looked at.
+pub const ThreadNotes = struct {
+    // ThreadEntry.
+    entries: vector.Vector
+    // The functions whose address is a value (FunctionValue).
+    values: vector.Vector
+    // The calls through a function pointer (IndirectCall), in the order of
+    // their instructions.
+    indirect: vector.Vector
+    // The calls whose callee's expression stands in their place
+    // (Expansion), in the order of their instructions.
+    expansions: vector.Vector
+    // The instructions that test the tag of a tagged union before a
+    // member is read (TagCheck).
+    tagChecks: vector.Vector
+}
+
+// The code of a block literal: of a task kind, what a thread runs first.
+pub const ENTRY_TASK: u8 = 0
+pub const ENTRY_EACH: u8 = 1
+pub const ENTRY_THREAD: u8 = 2
+// The function that drops the captures of a task that never ran.
+pub const ENTRY_DROP: u8 = 3
+// The `deinit` of a task's result nobody takes.
+pub const ENTRY_RESULT_DROP: u8 = 4
+// The `combine` of a reduction.
+pub const ENTRY_COMBINE: u8 = 5
+// A scope's body: no thread's first function, but what E7015 is asked
+// about.
+pub const ENTRY_SCOPE: u8 = 6
+
+pub const ThreadEntry = struct {
+    kind: u8
+    // The function (NONE, of a combine that is no function's name: every
+    // function of the type `typeId` whose address is a value).
+    symbol: usize
+    typeId: usize
+    // Where the literal, or combine's argument, begins (module << 32 |
+    // byte offset).
+    source: usize
+    // Of a scope the number of its literal (sema/block_table.mlx), of a
+    // task that of the scope it is spawned in (NONE: a call's own).
+    scope: usize
+    // A capture that leads out of the task (its length is 0 where none
+    // does), and whether it is there by reference.
+    capturePointer: [*]const u8
+    captureLength: usize
+    byReference: bool
+}
+
+pub const FunctionValue = struct { symbol: usize, typeId: usize }
+pub const IndirectCall = struct { call: usize, typeId: usize }
+
+// The expression of the function whose name stands at `name` (module << 32
+// | byte offset) in place of a call of it: its instructions begin at
+// `start`.
+pub const Expansion = struct { start: usize, name: usize, source: usize }
+
+// The instructions from `first` up to, not including, `end`.
+pub const TagCheck = struct { first: usize, end: usize }
+
 pub const Lir = struct {
     instructions: *vector.Vector
     extraData: *vector.Vector
@@ -566,6 +640,7 @@ pub const Lir = struct {
     coldMarks: *vector.Vector
     // The blocks of the program's @asm (AssemblyBlock).
     assemblies: *vector.Vector
+    threads: *ThreadNotes
 }
 
 // The largest frame the x86_64 backend enters without its probe.
@@ -600,6 +675,12 @@ pub fn initCapacity(allocator: Allocator, instruction_capacity: usize, extra_cap
         vector.Vector.initAt(cold_marks, allocator, @sizeOf(ColdMark), @alignOf(ColdMark), 16)
         const assemblies = @ptrCast(*vector.Vector, allocator.alloc(@sizeOf(vector.Vector), @alignOf(vector.Vector)).?)
         vector.Vector.initAt(assemblies, allocator, @sizeOf(AssemblyBlock), @alignOf(AssemblyBlock), 1)
+        const threads = @ptrCast(*ThreadNotes, allocator.alloc(@sizeOf(ThreadNotes), @alignOf(ThreadNotes)).?)
+        vector.Vector.initAt(&threads.*.entries, allocator, @sizeOf(ThreadEntry), @alignOf(ThreadEntry), 1)
+        vector.Vector.initAt(&threads.*.values, allocator, @sizeOf(FunctionValue), @alignOf(FunctionValue), 1)
+        vector.Vector.initAt(&threads.*.indirect, allocator, @sizeOf(IndirectCall), @alignOf(IndirectCall), 1)
+        vector.Vector.initAt(&threads.*.expansions, allocator, @sizeOf(Expansion), @alignOf(Expansion), 1)
+        vector.Vector.initAt(&threads.*.tagChecks, allocator, @sizeOf(TagCheck), @alignOf(TagCheck), 1)
         return Lir.{
             .instructions = instructions,
             .extraData = extra_data,
@@ -618,6 +699,7 @@ pub fn initCapacity(allocator: Allocator, instruction_capacity: usize, extra_cap
             .borrowMarks = borrow_marks,
             .coldMarks = cold_marks,
             .assemblies = assemblies,
+            .threads = threads,
         }
     }
 }
@@ -672,6 +754,57 @@ pub fn setSource(lir: *Lir, source: usize) -> usize {
 pub fn setSourceOf(lir: *Lir, index: usize, source: usize) -> void {
     if index >= lir.*.sources.*.length { return }
     unsafe { @ptrCast(*usize, vector.Vector.at(lir.*.sources.*, index)).* = source }
+}
+
+pub fn addThreadEntry(lir: *Lir, entry: *const ThreadEntry) -> void {
+    unsafe { const added = vector.Vector.appendAt(&lir.*.threads.*.entries, @ptrCast([*]const u8, entry)) }
+}
+
+pub fn threadEntryCount(lir: *Lir) -> usize { return lir.*.threads.*.entries.length }
+
+pub fn threadEntryAt(lir: *Lir, index: usize) -> *ThreadEntry {
+    unsafe { return @ptrCast(*ThreadEntry, vector.Vector.at(lir.*.threads.*.entries, index)) }
+}
+
+// The address of the function `symbol`, of the type `type_id`, is a value
+// of the program.
+pub fn addFunctionValue(lir: *Lir, symbol: usize, type_id: usize) -> void {
+    const value = FunctionValue.{ .symbol = symbol, .typeId = type_id }
+    unsafe { const added = vector.Vector.appendAt(&lir.*.threads.*.values, @ptrCast([*]const u8, &value)) }
+}
+
+pub fn addIndirectCall(lir: *Lir, call: usize, type_id: usize) -> void {
+    const value = IndirectCall.{ .call = call, .typeId = type_id }
+    unsafe { const added = vector.Vector.appendAt(&lir.*.threads.*.indirect, @ptrCast([*]const u8, &value)) }
+}
+
+// The instructions added from now on are those of the function named at
+// `name`, for a call of it.
+pub fn addExpansion(lir: *Lir, name: usize) -> void {
+    const value = Expansion.{ .start = lir.*.instructions.*.length, .name = name, .source = lir.*.currentSource.* }
+    unsafe { const added = vector.Vector.appendAt(&lir.*.threads.*.expansions, @ptrCast([*]const u8, &value)) }
+}
+
+pub fn addTagCheck(lir: *Lir, first: usize) -> void {
+    const value = TagCheck.{ .first = first, .end = lir.*.instructions.*.length }
+    unsafe { const added = vector.Vector.appendAt(&lir.*.threads.*.tagChecks, @ptrCast([*]const u8, &value)) }
+}
+
+// Takes the tests of the tags out again.
+pub fn dropTagChecks(lir: *Lir) -> void {
+    const checks = &lir.*.threads.*.tagChecks
+    var at: usize = 0
+    while at < checks.*.length {
+        unsafe {
+            const check = @ptrCast(*TagCheck, vector.Vector.at(checks.*, at))
+            var index = check.*.first
+            while index < check.*.end {
+                setInst(lir, index, initInst(Opcode.dead, NONE))
+                index += 1
+            }
+        }
+        at += 1
+    }
 }
 
 pub inline fn borrowMarkCount(lir: *Lir) -> usize {

@@ -24,6 +24,14 @@
 // Pixel loops go by tile (tileRead, tileWrite: 4096 words, row after row)
 // or by rectangle (readRect, writeRect into a buffer of the caller's);
 // pixel() and setPixel() are for single places.
+//
+// A device belongs to one thread: looking a tile up remembers it, writing
+// one changes the map and the counts. Work over many tiles that several
+// threads may share goes through two things made here. A View is what a
+// device shows in an area, for any thread to read and for nobody to
+// write. A claim (claimTiles) hands out new tiles for a part of a device
+// as a list of jobs, a block of 4 x 4 tiles each; a job may be done by any
+// thread, and the claim's settle() puts what they made into the device.
 const std = @import("std")
 const geom = @import("./geom.mlx")
 const tilepool = @import("./tilepool.mlx")
@@ -141,21 +149,42 @@ pub fn copyWords(target: [*]u32, source: [*]const u32, count: usize) -> void {
     unsafe { std.mem.copy(@ptrCast([*]u8, target), @ptrCast([*]const u8, source), count * 4) }
 }
 
-fn newTile(device: *Device, value: u32) -> ?*Tile {
+// copyWords() for a part of a tile's row, word after word and two at a
+// time: what the thread rules let read the pixels of a view, because it
+// is numbers it moves (std.mem.copy moves longer pieces as blocks, of
+// which the rules do not know that they hold no address).
+fn copyRow(target: [*]u32, source: [*]const u32, count: usize) -> void {
+    const pairs = count / 2
+    unsafe {
+        const to = @ptrCast([*]u64, target)
+        const from = @ptrCast([*]const u64, source)
+        var pair: usize = 0
+        while pair < pairs {
+            to[pair] = from[pair]
+            pair += 1
+        }
+    }
+    if count & 1 != 0 { target[count - 1] = source[count - 1] }
+}
+
+// A tile one holds, its pixels not set.
+fn emptyTile() -> ?*Tile {
     const memory = tilepool.take(@sizeOf(Tile))
     if memory == null { return null }
     const tile: *Tile = unsafe { @ptrCast(*Tile, memory.?) }
     tile.*.refs = 1
-    fillWords(tilePixels(tile), TILE_PIXELS, value)
     return tile
 }
 
-fn copyOfTile(device: *Device, source: *Tile) -> ?*Tile {
-    const memory = tilepool.take(@sizeOf(Tile))
-    if memory == null { return null }
-    const tile: *Tile = unsafe { @ptrCast(*Tile, memory.?) }
-    tile.*.refs = 1
-    copyWords(tilePixels(tile), tilePixels(source), TILE_PIXELS)
+fn newTile(value: u32) -> ?*Tile {
+    const tile = emptyTile()
+    if tile != null { fillWords(tilePixels(tile.?), TILE_PIXELS, value) }
+    return tile
+}
+
+fn copyOfTile(source: *Tile) -> ?*Tile {
+    const tile = emptyTile()
+    if tile != null { copyWords(tilePixels(tile.?), tilePixels(source), TILE_PIXELS) }
     return tile
 }
 
@@ -328,7 +357,7 @@ pub fn tileWrite(device: *Device, tx: i32, ty: i32) -> ?[*]u32 {
     const tile = lookup(device, key)
     note(device, key, tile)
     if tile == null {
-        const made = newTile(device, device.*.defaultPixel)
+        const made = newTile(device.*.defaultPixel)
         if made == null { return null }
         if !place(device, key, made) {
             release(device.*.allocator, made)
@@ -337,7 +366,7 @@ pub fn tileWrite(device: *Device, tx: i32, ty: i32) -> ?[*]u32 {
         return tilePixels(made.?)
     }
     if tile.?.*.refs > 1 {
-        const own = copyOfTile(device, tile.?)
+        const own = copyOfTile(tile.?)
         if own == null { return null }
         if !place(device, key, own) {
             release(device.*.allocator, own)
@@ -506,27 +535,32 @@ fn readInside(device: *Device, area: Rect, into: [*]u32, stride: usize) -> void 
     const bottom = top + area.height
     var ty = top >> 6
     while ty <= (bottom - 1) >> 6 {
-        const row0 = larger(top, ty * TILE)
-        const row1 = smaller(bottom, ty * TILE + TILE)
         var tx = left >> 6
         while tx <= (right - 1) >> 6 {
-            const col0 = larger(left, tx * TILE)
-            const col1 = smaller(right, tx * TILE + TILE)
-            const span = @intCast(usize, col1 - col0)
-            const source = tileRead(device, tx, ty)
-            var row = row0
-            while row < row1 {
-                const target = into + (@intCast(usize, row - top) * stride + @intCast(usize, col0 - left))
-                if source == null {
-                    fillWords(target, span, device.*.defaultPixel)
-                } else {
-                    copyWords(target, source.? + @intCast(usize, ((row & 63) << 6) | (col0 & 63)), span)
-                }
-                row += 1
-            }
+            readPart(tileRead(device, tx, ty), device.*.defaultPixel, tx, ty, left, top, right, bottom, into, stride)
             tx += 1
         }
         ty += 1
+    }
+}
+
+// What tile (tx, ty), its pixels `source` (null: all `blank`), has of the
+// rectangle from (left, top) to (right, bottom) (in its device's own
+// places), into a buffer of that rectangle's pixels.
+fn readPart(source: ?[*]const u32, blank: u32, tx: i32, ty: i32, left: i32, top: i32, right: i32, bottom: i32, into: [*]u32, stride: usize) -> void {
+    const col0 = larger(left, tx * TILE)
+    const col1 = smaller(right, tx * TILE + TILE)
+    const row1 = smaller(bottom, ty * TILE + TILE)
+    const span = @intCast(usize, col1 - col0)
+    var row = larger(top, ty * TILE)
+    while row < row1 {
+        const target = into + (@intCast(usize, row - top) * stride + @intCast(usize, col0 - left))
+        if source == null {
+            fillWords(target, span, blank)
+        } else {
+            copyRow(target, source.? + @intCast(usize, ((row & 63) << 6) | (col0 & 63)), span)
+        }
+        row += 1
     }
 }
 
@@ -982,4 +1016,557 @@ pub fn destroyChange(change: *Change) -> void {
     }
     if change.*.count > 0 { unsafe { allocator.free(@ptrCast([*]u8, change.*.entries), change.*.count * @sizeOf(Memento), 16) } }
     unsafe { allocator.free(@ptrCast([*]u8, change), @sizeOf(Change), 16) }
+}
+
+// ---------------------------------------------------------------------------
+// Views
+
+// A place of a view's table: a tile's key and its pixels (null: the place
+// is empty).
+const Slot = struct {
+    key: u64
+    pixels: ?@immutable(*const [4096]u32)
+}
+
+// What a device showed in an area when the view was made. The view holds
+// a reference on each of its tiles, and a tile that more than one holds
+// is never written: whoever writes the device meanwhile writes copies.
+// So its pixels are the same for its whole life, and any thread may read
+// them. Looking a tile up writes nothing.
+pub const View = @sealed(struct {
+    // The device's place and default.
+    x: i32
+    y: i32
+    blank: u32
+    // The tiles by a hash of their keys, the next free place after it
+    // when that one is taken: at least half of the 2^(64 - shift) places
+    // are empty.
+    shift: u6
+    slots: @immutable([]const Slot)
+})
+
+const VIEW_HEAD: usize = (@sizeOf(View) + 15) / 16 * 16
+
+fn slotOf(shift: u6, key: u64) -> usize { return @intCast(usize, (key *% 0x9E3779B97F4A7C15) >> shift) }
+
+fn putSlot(slots: [*]Slot, places: usize, shift: u6, key: u64, tile: *Tile) -> void {
+    tile.*.refs += 1
+    var index = slotOf(shift, key)
+    unsafe {
+        while slots[index].pixels != null { index = (index + 1) & (places - 1) }
+        slots[index] = Slot.{ .key = key, .pixels = @ptrCast(@immutable(*const [4096]u32), &tile.*.pixels) }
+    }
+}
+
+// What `device` shows in `area` (outside it a view may say the default
+// where the device has a tile), for any thread to read. Made and ended
+// (dropView) on the device's thread. Null without memory.
+pub fn view(device: *Device, area: Rect) -> ?@immutable(*const View) {
+    const inside = reachable(device, area)
+    const empty = geom.isEmpty(inside)
+    const held = device.*.tiles.count()
+    const tx0 = if empty { 0 } else { (inside.x - device.*.x) >> 6 }
+    const ty0 = if empty { 0 } else { (inside.y - device.*.y) >> 6 }
+    const tx1 = if empty { -1 } else { (inside.x - device.*.x + inside.width - 1) >> 6 }
+    const ty1 = if empty { -1 } else { (inside.y - device.*.y + inside.height - 1) >> 6 }
+    const window = @intCast(u64, tx1 - tx0 + 1) * @intCast(u64, ty1 - ty0 + 1)
+    const few = window <= @intCast(u64, held)
+    const most = if few { @intCast(usize, window) } else { held }
+    var bits: u32 = 1
+    while (@intCast(usize, 1) << @intCast(u6, bits)) < most * 2 { bits += 1 }
+    const places = @intCast(usize, 1) << @intCast(u6, bits)
+    const shift = @intCast(u6, 64 - bits)
+    const memory = std.heap.allocator().alloc(VIEW_HEAD + places * @sizeOf(Slot), 16)
+    if memory == null { return null }
+    const slots: [*]Slot = unsafe { @ptrCast([*]Slot, memory.? + VIEW_HEAD) }
+    var index: usize = 0
+    while index < places {
+        unsafe { slots[index] = Slot.{ .key = 0, .pixels = null } }
+        index += 1
+    }
+    // The places of the area asked one by one, or every tile there is
+    // asked whether it is one of them, whichever are fewer.
+    if few {
+        var ty = ty0
+        while ty <= ty1 {
+            var tx = tx0
+            while tx <= tx1 {
+                const key = tileKey(tx, ty)
+                const tile = lookup(device, key)
+                if tile != null { putSlot(slots, places, shift, key, tile.?) }
+                tx += 1
+            }
+            ty += 1
+        }
+    } else {
+        var entries = device.*.tiles.iterator()
+        while true {
+            const entry = entries.next()
+            if entry == null { break }
+            const key = entry.?.key.*
+            const tx = keyX(key)
+            const ty = keyY(key)
+            if tx >= tx0 && tx <= tx1 && ty >= ty0 && ty <= ty1 { putSlot(slots, places, shift, key, tileAt(entry.?.value.*)) }
+        }
+    }
+    unsafe {
+        const made: *View = @ptrCast(*View, memory.?)
+        made.* = View.{ .x = device.*.x, .y = device.*.y, .blank = device.*.defaultPixel, .shift = shift, .slots = @ptrCast(@immutable([]const Slot), slots[0..places]) }
+        return @ptrCast(@immutable(*const View), made)
+    }
+}
+
+// The view is over: nobody reads it any more.
+pub fn dropView(old: @immutable(*const View)) -> void {
+    const allocator = std.heap.allocator()
+    const places = old.*.slots.length
+    var index: usize = 0
+    while index < places {
+        unsafe {
+            const pixels = old.*.slots[index].pixels
+            if pixels != null { release(allocator, @ptrFromInt(*Tile, @intFromPtr(pixels.?) - @offsetOf(Tile, "pixels"))) }
+        }
+        index += 1
+    }
+    unsafe { allocator.free(@ptrFromInt([*]u8, @intFromPtr(old)), VIEW_HEAD + places * @sizeOf(Slot), 16) }
+}
+
+// A view's place, and what its pixels without a tile are.
+pub fn viewX(of: *const View) -> i32 { return of.*.x }
+pub fn viewY(of: *const View) -> i32 { return of.*.y }
+pub fn viewDefault(of: *const View) -> u32 { return of.*.blank }
+
+// tileRead of a view.
+pub fn viewTile(of: *const View, tx: i32, ty: i32) -> ?[*]const u32 {
+    const key = tileKey(tx, ty)
+    var index = slotOf(of.*.shift, key)
+    while of.*.slots[index].pixels != null {
+        if of.*.slots[index].key == key { return of.*.slots[index].pixels.? }
+        index = (index + 1) & (of.*.slots.length - 1)
+    }
+    return null
+}
+
+// pixel() of a view.
+pub fn viewPixel(of: *const View, x: i32, y: i32) -> u32 {
+    if geom.isEmpty(reachableFrom(of.*.x, of.*.y, geom.rect(x, y, 1, 1))) { return of.*.blank }
+    const lx = x - of.*.x
+    const ly = y - of.*.y
+    const tile = viewTile(of, lx >> 6, ly >> 6)
+    if tile == null { return of.*.blank }
+    return tile.?[@intCast(usize, ((ly & 63) << 6) | (lx & 63))]
+}
+
+// touches() of a view.
+pub fn viewTouches(of: *const View, area: Rect) -> bool {
+    const inside = reachableFrom(of.*.x, of.*.y, area)
+    if geom.isEmpty(inside) { return false }
+    const tx0 = (inside.x - of.*.x) >> 6
+    const ty0 = (inside.y - of.*.y) >> 6
+    const tx1 = (inside.x - of.*.x + inside.width - 1) >> 6
+    const ty1 = (inside.y - of.*.y + inside.height - 1) >> 6
+    if @intCast(u64, tx1 - tx0 + 1) * @intCast(u64, ty1 - ty0 + 1) > @intCast(u64, of.*.slots.length) {
+        // (An area of more places than the table has: every tile asked
+        // whether it is one of them.)
+        var index: usize = 0
+        while index < of.*.slots.length {
+            const key = of.*.slots[index].key
+            const tx = keyX(key)
+            const ty = keyY(key)
+            if of.*.slots[index].pixels != null && tx >= tx0 && tx <= tx1 && ty >= ty0 && ty <= ty1 { return true }
+            index += 1
+        }
+        return false
+    }
+    var ty = ty0
+    while ty <= ty1 {
+        var tx = tx0
+        while tx <= tx1 {
+            if viewTile(of, tx, ty) != null { return true }
+            tx += 1
+        }
+        ty += 1
+    }
+    return false
+}
+
+// readRect() of a view.
+pub fn viewRect(of: *const View, area: Rect, into: [*]u32, stride: usize) -> void {
+    if geom.isEmpty(area) { return }
+    const inside = reachableFrom(of.*.x, of.*.y, area)
+    if inside.width != area.width || inside.height != area.height {
+        fillRows(into, stride, area, of.*.blank)
+        if geom.isEmpty(inside) { return }
+    }
+    const first = into + offsetOf(area, inside, stride)
+    const left = inside.x - of.*.x
+    const top = inside.y - of.*.y
+    const right = left + inside.width
+    const bottom = top + inside.height
+    var ty = top >> 6
+    while ty <= (bottom - 1) >> 6 {
+        var tx = left >> 6
+        while tx <= (right - 1) >> 6 {
+            readPart(viewTile(of, tx, ty), of.*.blank, tx, ty, left, top, right, bottom, first, stride)
+            tx += 1
+        }
+        ty += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Claims
+
+// The side of a job's block, 4 x 4 tiles: what is read around a block (a
+// blur's margin) is read once for all of them.
+pub const JOB: i32 = 256
+
+// The most jobs of one claim: 4096 tiles, 64 MiB, a picture of 4096 x
+// 4096. A larger part of a device is claimed piece after piece.
+const CLAIM: usize = 256
+
+// The blocks of a rectangle on a device's grid of JOB x JOB pixels, row
+// after row, each cut to the rectangle: blocksOf(), then claimTiles()
+// until finished().
+pub const Blocks = struct {
+    area: Rect
+    originX: i32
+    originY: i32
+    // The next block's place on the grid (the image's places).
+    x: i64
+    y: i64
+}
+
+fn gridLine(value: i32, origin: i32) -> i64 {
+    return ((@intCast(i64, value) - @intCast(i64, origin)) >> 8 << 8) + @intCast(i64, origin)
+}
+
+// The blocks of what `device` reaches of `area`.
+pub fn blocksOf(device: *Device, area: Rect) -> Blocks {
+    const inside = reachable(device, area)
+    return Blocks.{ .area = inside, .originX = device.*.x, .originY = device.*.y, .x = gridLine(inside.x, device.*.x), .y = gridLine(inside.y, device.*.y) }
+}
+
+// Whether every block was claimed.
+pub fn finished(blocks: *const Blocks) -> bool {
+    return geom.isEmpty(blocks.*.area) || blocks.*.y >= @intCast(i64, blocks.*.area.y) + @intCast(i64, blocks.*.area.height)
+}
+
+fn nextBlock(blocks: *Blocks, into: *Rect) -> void {
+    const area = &blocks.*.area
+    const right = @intCast(i64, area.*.x) + @intCast(i64, area.*.width)
+    const bottom = @intCast(i64, area.*.y) + @intCast(i64, area.*.height)
+    const x0 = larger64(blocks.*.x, @intCast(i64, area.*.x))
+    const y0 = larger64(blocks.*.y, @intCast(i64, area.*.y))
+    const x1 = smaller64(blocks.*.x + @intCast(i64, JOB), right)
+    const y1 = smaller64(blocks.*.y + @intCast(i64, JOB), bottom)
+    into.*.x = @intCast(i32, x0)
+    into.*.y = @intCast(i32, y0)
+    into.*.width = @intCast(i32, x1 - x0)
+    into.*.height = @intCast(i32, y1 - y0)
+    blocks.*.x += @intCast(i64, JOB)
+    if blocks.*.x >= right {
+        blocks.*.x = gridLine(area.*.x, blocks.*.originX)
+        blocks.*.y += @intCast(i64, JOB)
+    }
+}
+
+fn pixelsOf(area: Rect) -> u64 { return @intCast(u64, area.width) * @intCast(u64, area.height) }
+
+// Whether `height` rows of `width` words of two buffers (`a_stride` and
+// `b_stride` words from one row to the next) differ anywhere.
+pub fn differs(a: [*]const u32, a_stride: usize, b: [*]const u32, b_stride: usize, width: usize, height: usize) -> bool {
+    var row: usize = 0
+    while row < height {
+        const one = a + row * a_stride
+        const other = b + row * b_stride
+        var column: usize = 0
+        while column < width {
+            if one[column] != other[column] { return true }
+            column += 1
+        }
+        row += 1
+    }
+    return false
+}
+
+// What a job made of a claimed tile.
+const UNTOUCHED: u8 = 0
+const WRITTEN: u8 = 1
+// (every pixel the device's default: such a place holds no tile)
+const BLANK: u8 = 2
+
+// One block of a claim, for one thread to make: block() says which part
+// of the image it is, write() takes its pixels, fail() says there was no
+// memory to make them. The tiles are new ones that nobody but the claim
+// knows, and no two jobs have one in common; what a job writes is its
+// tiles and its own record, nothing of the device.
+pub const TileJob = @sealed(struct {
+    area: Rect
+    // The device's place and default.
+    x: i32
+    y: i32
+    blank: u32
+    // The first of the block's tiles, and how many there are.
+    tx: i32
+    ty: i32
+    across: usize
+    count: usize
+    // For each tile the new one, the one its place holds where the
+    // block covers a part of it only (0: none; a reference is held on
+    // it), and what became of it.
+    tiles: [16]usize
+    kept: [16]usize
+    fates: [16]u8
+    failed: bool
+
+    pub fn block(self: *const Self) -> Rect { return self.*.area }
+
+    // The place of the device, through which its tiles' grid goes.
+    pub fn originX(self: *const Self) -> i32 { return self.*.x }
+    pub fn originY(self: *const Self) -> i32 { return self.*.y }
+
+    pub fn fail(self: *Self) -> void { self.*.failed = true }
+
+    // The block all one pixel.
+    pub fn fill(self: *Self, value: u32) -> void {
+        const left = self.*.area.x - self.*.x
+        const top = self.*.area.y - self.*.y
+        var index: usize = 0
+        while index < self.*.count {
+            const tx = self.*.tx + @intCast(i32, index % self.*.across)
+            const ty = self.*.ty + @intCast(i32, index / self.*.across)
+            const col0 = larger(left, tx * TILE) - tx * TILE
+            const col1 = smaller(left + self.*.area.width - tx * TILE, TILE)
+            const row0 = larger(top, ty * TILE) - ty * TILE
+            const row1 = smaller(top + self.*.area.height - ty * TILE, TILE)
+            self.*.fates[index] = floodTile(self.*.tiles[index], self.*.kept[index], self.*.blank, value, @intCast(usize, col0), @intCast(usize, row0), @intCast(usize, col1 - col0), @intCast(usize, row1 - row0))
+            index += 1
+        }
+    }
+
+    // The block's pixels from `from`, `stride` words a row. With `was`
+    // (`was_stride` words a row), the pixels that were there before,
+    // the tiles over which the two are the same stay as they are.
+    pub fn write(self: *Self, from: [*]const u32, stride: usize, was: ?[*]const u32, was_stride: usize) -> void {
+        const left = self.*.area.x - self.*.x
+        const top = self.*.area.y - self.*.y
+        var index: usize = 0
+        while index < self.*.count {
+            const tx = self.*.tx + @intCast(i32, index % self.*.across)
+            const ty = self.*.ty + @intCast(i32, index / self.*.across)
+            const col0 = larger(left, tx * TILE)
+            const col1 = tx * TILE + smaller(left + self.*.area.width - tx * TILE, TILE)
+            const row0 = larger(top, ty * TILE)
+            const row1 = ty * TILE + smaller(top + self.*.area.height - ty * TILE, TILE)
+            const width = @intCast(usize, col1 - col0)
+            const height = @intCast(usize, row1 - row0)
+            const dx = @intCast(usize, col0 - left)
+            const dy = @intCast(usize, row0 - top)
+            const made = from + (dy * stride + dx)
+            if was == null || differs(made, stride, was.? + (dy * was_stride + dx), was_stride, width, height) {
+                self.*.fates[index] = fillTile(self.*.tiles[index], self.*.kept[index], self.*.blank, made, stride, @intCast(usize, col0 & 63), @intCast(usize, row0 & 63), width, height)
+            }
+            index += 1
+        }
+    }
+})
+
+// The tile at `address` begun: what it keeps of its place when `count` of
+// its pixels are to be written, the pixels of the one at `kept` (0:
+// `blank`).
+fn beginTile(address: usize, kept: usize, blank: u32, count: usize) -> void {
+    if count == TILE_PIXELS { return }
+    const pixels = tilePixels(tileAt(address))
+    if kept != 0 { copyWords(pixels, tilePixels(tileAt(kept)), TILE_PIXELS) } else { fillWords(pixels, TILE_PIXELS, blank) }
+}
+
+// The tile at `address` made: `width` x `height` pixels from (column, row)
+// on from `from`. What it came out as.
+fn fillTile(address: usize, kept: usize, blank: u32, from: [*]const u32, stride: usize, column: usize, first: usize, width: usize, height: usize) -> u8 {
+    beginTile(address, kept, blank, width * height)
+    const pixels = tilePixels(tileAt(address))
+    var row: usize = 0
+    while row < height {
+        copyRow(pixels + ((first + row) * 64 + column), from + row * stride, width)
+        row += 1
+    }
+    return if uniform(tileAt(address), blank) { BLANK } else { WRITTEN }
+}
+
+// The same with one pixel for all.
+fn floodTile(address: usize, kept: usize, blank: u32, value: u32, column: usize, first: usize, width: usize, height: usize) -> u8 {
+    if value == blank && (kept == 0 || width * height == TILE_PIXELS) { return BLANK }
+    beginTile(address, kept, blank, width * height)
+    const pixels = tilePixels(tileAt(address))
+    var row: usize = 0
+    while row < height {
+        fillWords(pixels + ((first + row) * 64 + column), width, value)
+        row += 1
+    }
+    return if uniform(tileAt(address), blank) { BLANK } else { WRITTEN }
+}
+
+// Tiles handed out for a part of a device (claimTiles), as jobs. Made and
+// settled on the device's thread; between the two the jobs may be done by
+// any threads, each by one, and the device is not touched.
+pub const TileClaim = @local(@sealed(@noncopy(struct) {
+    // The device, the jobs' memory (0: none) and how many there are.
+    target: usize
+    memory: usize
+    count: usize
+    whole: bool
+
+    // (A list of no jobs still has an address.)
+    pub fn jobs(self: *Self) -> []TileJob {
+        unsafe { return @ptrFromInt([*]TileJob, if self.*.count > 0 { self.*.memory } else { 16 })[0..self.*.count] }
+    }
+
+    // The pixels of all its jobs.
+    pub fn pixels(self: *Self) -> u64 {
+        var total: u64 = 0
+        var index: usize = 0
+        while index < self.*.count {
+            total += pixelsOf(self.*.jobs()[index].area)
+            index += 1
+        }
+        return total
+    }
+
+    // Puts the tiles the jobs made into the device, as one write each
+    // (noted by a change that is open); a tile nothing was written into
+    // goes back, and so does one of nothing but the default, whose place
+    // is empty then. False when memory ran out, here, in claimTiles() or
+    // in a job (what was made is in the device all the same). A claim
+    // that was not settled is settled where it ends.
+    pub fn settle(self: *Self) -> bool {
+        if self.*.memory != 0 {
+            unsafe {
+                if !settleJobs(@ptrFromInt(*Device, self.*.target), @ptrFromInt([*]TileJob, self.*.memory), self.*.count) { self.*.whole = false }
+            }
+            self.*.memory = 0
+            self.*.count = 0
+        }
+        return self.*.whole
+    }
+
+    pub fn deinit(self: *Self) -> void { _ = self.*.settle() }
+}))
+
+// The tiles of `count` jobs into the device, the jobs' memory back.
+fn settleJobs(target: *Device, jobs: [*]TileJob, count: usize) -> bool {
+    var whole = true
+    var index: usize = 0
+    while index < count {
+        const job = jobs + index
+        if job.*.failed { whole = false }
+        var tile: usize = 0
+        while tile < job.*.count {
+            const key = tileKey(job.*.tx + @intCast(i32, tile % job.*.across), job.*.ty + @intCast(i32, tile / job.*.across))
+            if !settleTile(target, key, job.*.tiles[tile], job.*.fates[tile]) { whole = false }
+            if job.*.kept[tile] != 0 { release(target.*.allocator, tileAt(job.*.kept[tile])) }
+            tile += 1
+        }
+        index += 1
+    }
+    unsafe { std.heap.allocator().free(@ptrFromInt([*]u8, @intFromPtr(jobs)), count * @sizeOf(TileJob), 16) }
+    return whole
+}
+
+fn settleTile(device: *Device, key: u64, address: usize, fate: u8) -> bool {
+    const allocator = device.*.allocator
+    const made = tileAt(address)
+    if fate == UNTOUCHED {
+        release(allocator, made)
+        return true
+    }
+    const old = lookup(device, key)
+    if fate == BLANK {
+        release(allocator, made)
+        if old == null { return true }
+        note(device, key, old)
+        _ = place(device, key, null)
+        release(allocator, old)
+        return true
+    }
+    note(device, key, old)
+    if !place(device, key, made) {
+        release(allocator, made)
+        return false
+    }
+    release(allocator, old)
+    return true
+}
+
+// New tiles for the next blocks of `blocks`: as many as reach `pixels`
+// pixels (0: no end), at most CLAIM. The device stays as it is until
+// settle(). Without memory a claim of no jobs, whose settle() says false.
+pub fn claimTiles(target: *Device, blocks: *Blocks, pixels: u64) -> TileClaim {
+    var ahead = blocks.*
+    var count: usize = 0
+    var reached: u64 = 0
+    var area: Rect = undefined
+    while !finished(&ahead) && count < CLAIM && (pixels == 0 || reached < pixels) {
+        nextBlock(&ahead, &area)
+        reached += pixelsOf(area)
+        count += 1
+    }
+    const address = @intFromPtr(target)
+    if count == 0 { return TileClaim.{ .target = address, .memory = 0, .count = 0, .whole = true } }
+    const memory = std.heap.allocator().alloc(count * @sizeOf(TileJob), 16)
+    if memory == null { return TileClaim.{ .target = address, .memory = 0, .count = 0, .whole = false } }
+    const jobs: [*]TileJob = unsafe { @ptrCast([*]TileJob, memory.?) }
+    var whole = true
+    var index: usize = 0
+    while index < count {
+        nextBlock(blocks, &area)
+        if !openJob(target, jobs + index, &area, whole) { whole = false }
+        index += 1
+    }
+    // (Not one job without all its tiles.)
+    if !whole {
+        _ = settleJobs(target, jobs, count)
+        return TileClaim.{ .target = address, .memory = 0, .count = 0, .whole = false }
+    }
+    return TileClaim.{ .target = address, .memory = @intFromPtr(memory.?), .count = count, .whole = true }
+}
+
+// The job of block `area`, with a new tile for each place it covers, and a
+// hold on the old one where it covers a part only. With `filled` false,
+// and when memory runs out (false then), a job that holds no more tiles.
+fn openJob(target: *Device, job: *TileJob, area: *const Rect, filled: bool) -> bool {
+    const left = area.*.x - target.*.x
+    const top = area.*.y - target.*.y
+    const right = left + area.*.width
+    const bottom = top + area.*.height
+    job.*.area = area.*
+    job.*.x = target.*.x
+    job.*.y = target.*.y
+    job.*.blank = target.*.defaultPixel
+    job.*.tx = left >> 6
+    job.*.ty = top >> 6
+    job.*.across = @intCast(usize, ((right - 1) >> 6) - job.*.tx + 1)
+    job.*.count = 0
+    job.*.failed = false
+    if !filled { return true }
+    const down = @intCast(usize, ((bottom - 1) >> 6) - job.*.ty + 1)
+    while job.*.count < job.*.across * down {
+        const at = job.*.count
+        const made = emptyTile()
+        if made == null { return false }
+        const tx = job.*.tx + @intCast(i32, at % job.*.across)
+        const ty = job.*.ty + @intCast(i32, at / job.*.across)
+        job.*.tiles[at] = @intFromPtr(made.?)
+        job.*.kept[at] = 0
+        job.*.fates[at] = UNTOUCHED
+        if tx * TILE < left || right - tx * TILE < TILE || ty * TILE < top || bottom - ty * TILE < TILE {
+            const old = lookup(target, tileKey(tx, ty))
+            if old != null {
+                retain(old)
+                job.*.kept[at] = @intFromPtr(old.?)
+            }
+        }
+        job.*.count += 1
+    }
+    return true
 }

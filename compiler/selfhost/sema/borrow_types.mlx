@@ -23,11 +23,12 @@ pub const ADDRESS: usize = 1
 // The type is class-qualified: a local of it can be borrowed from.
 pub const QUALIFIED: usize = 2
 // The type is, or holds by value, an unqualified address of a
-// class-qualified type: a value of it that was read from anywhere is a
-// borrow (root 2).
+// class-qualified type, or one from which a mutable address of an owner is
+// reached (`*const C` of `const C = struct { list: *List(u64) }`): a value
+// of it that was read from anywhere is a borrow (root 2).
 pub const TYPED: usize = 4
-// An owner: non-copyable, class-qualified, of class immutable, shared or
-// transferable.
+// An owner: non-copyable (NONCOPY), class-qualified, of class immutable,
+// shared or transferable.
 pub const OWNER: usize = 8
 // The type is, or holds by value, an `@owned` address.
 pub const OWNED: usize = 16
@@ -49,6 +50,14 @@ const KNOWN: usize = 1024
 // and a sealed `@local` type answers for itself: what the guard of a lock
 // changes is no view's business (std's `lock` takes `*const Self`).
 pub const CHANGES: usize = 2048
+// The type is non-copyable to the rules: it is, or holds by value (a
+// field, an element, a payload, the value of an optional or of an error
+// union), a non-copyable type. (The type store calls an array, an optional
+// and an error union of owners copyable.)
+pub const NONCOPY: usize = 4096
+// It is TYPED for what is reached from it alone: no address of it points
+// at a class-qualified type itself.
+pub const REACHES: usize = 8192
 
 const MAX_SEEN: usize = 128
 
@@ -61,6 +70,23 @@ var seen_count: usize = 0
 // not kept.)
 var unsettled = false
 
+// What `reaches` found out about a type, one byte a type, and the types it
+// is still to look at. (Both as long as `memo`.)
+const WAY_NONE: u8 = 1
+const WAY_FOUND: u8 = 2
+const WAY_MET: u8 = 3
+var way: [*]u8 = undefined
+// What `leads` found out about a type, one byte a type (LED_*), and the
+// mark of a type it has met on its way.
+const LED_SCOPE_KNOWN: u8 = 1
+const LED_SCOPE: u8 = 2
+const LED_VIEW_KNOWN: u8 = 4
+const LED_VIEW: u8 = 8
+const LED_MET: u8 = 16
+var led: [*]u8 = undefined
+var met: [*]usize = undefined
+var met_count: usize = 0
+
 // `std.shared.SharedAllocator`.
 fn isSharedAllocator(types: *TypeStore, type_id: usize) -> bool {
     const value = types_module.get(types, type_id)
@@ -68,13 +94,16 @@ fn isSharedAllocator(types: *TypeStore, type_id: usize) -> bool {
     return value.*.copyability == types_module.Copyability.copyable && thread_table.isSharedAllocatorHome(types_module.homeOf(types, type_id))
 }
 
-// The by-value answers (ADDRESS, TYPED, OWNED, HAS_*) of the type.
+// The by-value answers (ADDRESS, TYPED, OWNED, HAS_*, NONCOPY) of the type.
 fn held(types: *TypeStore, type_id: usize, depth: usize) -> usize {
-    if type_id == 0 || depth > types_module.MAX_VALUE_DEPTH { return 0 }
+    if type_id == 0 { return 0 }
+    // (Deeper than is read: the answers that let nothing through.)
+    if depth > types_module.MAX_VALUE_DEPTH { return ADDRESS | TYPED | NONCOPY }
     const value = types_module.get(types, type_id)
     const kind = value.*.kind
     var found: usize = 0
     if value.*.flags & types_module.FLAG_LOCAL != 0 { found = ADDRESS }
+    if kind != Kind.function && value.*.copyability != types_module.Copyability.copyable { found = found | NONCOPY }
     if kind == Kind.pointer || kind == Kind.many_pointer || kind == Kind.slice {
         const class = types_module.addressClass(types, type_id)
         if class == types_module.FLAG_IMMUTABLE { return found | ADDRESS | HAS_IMMUTABLE }
@@ -196,10 +225,83 @@ fn changes(types: *TypeStore, type_id: usize) -> bool {
     return false
 }
 
+// Whether the plain address type `type_id` lets its holder write to an
+// owner: it is not `const`, and what it points at is an owner or holds one.
+fn writesOwner(types: *TypeStore, type_id: usize) -> bool {
+    const value = types_module.get(types, type_id)
+    if value.*.flags & types_module.FLAG_CONSTANT != 0 || !types_module.isClassQualified(types, value.*.lhs) { return false }
+    return held(types, value.*.lhs, 0) & NONCOPY != 0
+}
+
+// `type_id` is to be looked at, once; whether it is known to lead to an
+// owner.
+fn meet(type_id: usize) -> bool {
+    if type_id == 0 || way[type_id] == WAY_NONE || way[type_id] == WAY_MET { return false }
+    if way[type_id] == WAY_FOUND { return true }
+    way[type_id] = WAY_MET
+    met[met_count] = type_id
+    met_count += 1
+    return false
+}
+
+// Whether a mutable address of an owner is reached from a value of the
+// type, by value or through plain addresses. (Behind an address of a memory
+// class its own rules hold.) Every type is met once, so the list holds them
+// all; when none leads to an owner that is known of each of them.
+fn reaches(types: *TypeStore, type_id: usize) -> bool {
+    if way[type_id] == WAY_NONE { return false }
+    met_count = 0
+    var whole = true
+    var found = meet(type_id)
+    var at: usize = 0
+    while at < met_count && !found {
+        const id = met[at]
+        at += 1
+        const value = types_module.get(types, id)
+        const kind = value.*.kind
+        if kind == Kind.pointer || kind == Kind.many_pointer || kind == Kind.slice {
+            if types_module.addressClass(types, id) != 0 { continue }
+            found = writesOwner(types, id) || meet(value.*.lhs)
+        } else if kind == Kind.array || kind == Kind.vector || kind == Kind.optional {
+            found = meet(value.*.lhs)
+        } else if kind == Kind.error_union {
+            found = meet(value.*.rhs)
+        } else if kind == Kind.tuple {
+            var index: usize = 0
+            while index < value.*.extraLength && !found {
+                found = meet(types_module.extraAt(types, value.*.extraStart + index))
+                index += 1
+            }
+        } else if kind == Kind.struct_type || kind == Kind.union_type {
+            const audited = types_module.FLAG_LOCAL | types_module.FLAG_SEALED
+            if value.*.flags & audited == audited || isSharedAllocator(types, id) { continue }
+            if value.*.flags & types_module.FLAG_LAYOUT_COMPLETE == 0 {
+                whole = false
+                continue
+            }
+            var index: usize = 0
+            while index < value.*.extraLength && !found {
+                found = meet(types_module.fieldAt(types, value.*.extraStart + index).*.typeId)
+                index += 1
+            }
+        }
+    }
+    at = 0
+    while at < met_count {
+        if way[met[at]] == WAY_MET { way[met[at]] = if found || !whole { 0 } else { WAY_NONE } }
+        at += 1
+    }
+    if found { way[type_id] = WAY_FOUND }
+    if !found && !whole { unsettled = true }
+    return found
+}
+
 fn workOut(types: *TypeStore, type_id: usize) -> usize {
     var found = KNOWN | held(types, type_id, 0)
     seen_count = 0
     if changes(types, type_id) { found = found | CHANGES }
+    // (Without memory for the lists it is taken to.)
+    if found & (ADDRESS | TYPED | LOCAL | CHANGES) == ADDRESS | CHANGES && (memo_capacity < types_module.count(types) || reaches(types, type_id)) { found = found | TYPED | REACHES }
     const value = types_module.get(types, type_id)
     if value.*.flags & types_module.FLAG_LOCAL != 0 { found = found | LOCAL }
     if !types_module.isClassQualified(types, type_id) { return found }
@@ -207,37 +309,51 @@ fn workOut(types: *TypeStore, type_id: usize) -> usize {
     seen_count = 0
     found = found | deep(types, type_id)
     const class = types_module.classOf(types, type_id)
-    const kind = types_module.get(types, type_id).*.kind
-    if kind != Kind.function && types_module.get(types, type_id).*.copyability != types_module.Copyability.copyable && class != types_module.CLASS_LOCAL && class != types_module.CLASS_PLAIN { found = found | OWNER }
+    if found & NONCOPY != 0 && class != types_module.CLASS_LOCAL && class != types_module.CLASS_PLAIN { found = found | OWNER }
     return found
+}
+
+// Makes the lists long enough for every type there is. Answers false when
+// there is no memory for them.
+fn room(types: *TypeStore) -> bool {
+    const store = @intFromPtr(types)
+    if store != memo_store {
+        memo_capacity = 0
+        memo_store = store
+    }
+    if memo_capacity >= types_module.count(types) { return true }
+    var capacity: usize = if memo_capacity == 0 { 1024 } else { memo_capacity }
+    while capacity < types_module.count(types) { capacity *= 2 }
+    // (The answers, the types to look at, and two bytes a type.)
+    const words = capacity * 2 + capacity / @sizeOf(usize) * 2
+    const memory = types.*.allocator.alloc(words * @sizeOf(usize), @alignOf(usize))
+    if memory == null { return false }
+    unsafe {
+        const grown = @ptrCast([*]usize, memory.?)
+        const ways = @ptrCast([*]u8, @ptrCast(*u8, &grown[capacity * 2]))
+        const leads_to = @ptrCast([*]u8, @ptrCast(*u8, &ways[capacity]))
+        var index: usize = 0
+        while index < capacity {
+            grown[index] = if index < memo_capacity { memo[index] } else { 0 }
+            ways[index] = if index < memo_capacity { way[index] } else { 0 }
+            leads_to[index] = if index < memo_capacity { led[index] } else { 0 }
+            index += 1
+        }
+        if memo_capacity != 0 { types.*.allocator.free(@ptrCast([*]u8, memo), (memo_capacity * 2 + memo_capacity / @sizeOf(usize) * 2) * @sizeOf(usize), @alignOf(usize)) }
+        memo = grown
+        met = @ptrCast([*]usize, @ptrCast(*usize, &grown[capacity]))
+        way = ways
+        led = leads_to
+    }
+    memo_capacity = capacity
+    return true
 }
 
 // The answers of the type, together. (Asked when the types of a body are
 // complete, so what is kept stays true.)
 pub fn of(types: *TypeStore, type_id: usize) -> usize {
     if type_id == 0 || !types.*.classesMade { return 0 }
-    const store = @intFromPtr(types)
-    if type_id >= memo_capacity || store != memo_store {
-        if store != memo_store {
-            memo_capacity = 0
-            memo_store = store
-        }
-        var capacity: usize = if memo_capacity == 0 { 1024 } else { memo_capacity }
-        while capacity <= type_id { capacity *= 2 }
-        const memory = types.*.allocator.alloc(capacity * @sizeOf(usize), @alignOf(usize))
-        if memory == null { return workOut(types, type_id) }
-        unsafe {
-            const grown = @ptrCast([*]usize, memory.?)
-            var index: usize = 0
-            while index < capacity {
-                grown[index] = if index < memo_capacity { memo[index] } else { 0 }
-                index += 1
-            }
-            if memo_capacity != 0 { types.*.allocator.free(@ptrCast([*]u8, memo), memo_capacity * @sizeOf(usize), @alignOf(usize)) }
-            memo = grown
-        }
-        memo_capacity = capacity
-    }
+    if !room(types) { return workOut(types, type_id) }
     if memo[type_id] != 0 { return memo[type_id] }
     unsettled = false
     const found = workOut(types, type_id)
@@ -250,6 +366,113 @@ pub fn has(types: *TypeStore, type_id: usize, answer: usize) -> bool { return of
 // Whether the type takes part in the rules at all: a body none of whose
 // types does is not walked.
 pub fn takesPart(types: *TypeStore, type_id: usize) -> bool { return of(types, type_id) & (QUALIFIED | TYPED | LOCAL) != 0 }
+
+// std.task's `Scope`, the one type of its home that is sealed, not copied
+// and not `@local` (0: the program has none so far), and how many of the
+// program's sealed types were asked.
+var scope_type: usize = 0
+var sealed_asked: usize = 0
+var scope_store: usize = 0
+
+fn scopeType(types: *TypeStore) -> usize {
+    if scope_store != @intFromPtr(types) {
+        scope_store = @intFromPtr(types)
+        scope_type = 0
+        sealed_asked = 0
+    }
+    while sealed_asked < types_module.sealedCount(types) && scope_type == 0 {
+        const id = types_module.sealedAt(types, sealed_asked)
+        const value = types_module.get(types, id)
+        if value.*.kind == Kind.struct_type && value.*.flags & types_module.FLAG_LOCAL == 0 && value.*.copyability != types_module.Copyability.copyable && thread_table.isTaskModule(types_module.homeOf(types, id)) { scope_type = id }
+        sealed_asked += 1
+    }
+    return scope_type
+}
+
+// Whether the type is the address of a scope.
+pub fn isScopeAddress(types: *TypeStore, type_id: usize) -> bool {
+    if type_id == 0 || scopeType(types) == 0 { return false }
+    const value = types_module.get(types, type_id)
+    return value.*.kind == Kind.pointer && value.*.lhs == scope_type
+}
+
+fn meetLed(type_id: usize) -> void {
+    if type_id == 0 || led[type_id] & LED_MET != 0 { return }
+    led[type_id] = led[type_id] | LED_MET
+    met[met_count] = type_id
+    met_count += 1
+}
+
+// Whether a value of the type leads to a scope (`scope`), or to an
+// `@immutable` or a `@shared` address: is one, holds one, points at one, or
+// is a function or a block that is given one or gives one.
+fn leads(types: *TypeStore, type_id: usize, scope: bool) -> bool {
+    if type_id == 0 { return false }
+    // (Without memory for the lists it is taken to.)
+    if !room(types) { return true }
+    const known = if scope { LED_SCOPE_KNOWN } else { LED_VIEW_KNOWN }
+    const answer = if scope { LED_SCOPE } else { LED_VIEW }
+    if led[type_id] & known != 0 { return led[type_id] & answer != 0 }
+    met_count = 0
+    var whole = true
+    var found = false
+    meetLed(type_id)
+    var at: usize = 0
+    while at < met_count && !found {
+        const id = met[at]
+        at += 1
+        const value = types_module.get(types, id)
+        const kind = value.*.kind
+        if kind == Kind.pointer || kind == Kind.many_pointer || kind == Kind.slice {
+            const class = types_module.addressClass(types, id)
+            if !scope && (class == types_module.FLAG_IMMUTABLE || class == types_module.FLAG_SHARED) { found = true }
+            meetLed(value.*.lhs)
+        } else if kind == Kind.array || kind == Kind.vector || kind == Kind.optional || kind == Kind.block {
+            meetLed(value.*.lhs)
+        } else if kind == Kind.error_union {
+            meetLed(value.*.rhs)
+        } else if kind == Kind.tuple || kind == Kind.function {
+            if kind == Kind.function { meetLed(value.*.lhs) }
+            var index: usize = 0
+            while index < value.*.extraLength {
+                meetLed(types_module.extraAt(types, value.*.extraStart + index))
+                index += 1
+            }
+        } else if kind == Kind.struct_type || kind == Kind.union_type {
+            if scope && id == scope_type { found = true }
+            if isSharedAllocator(types, id) { continue }
+            if value.*.flags & types_module.FLAG_LAYOUT_COMPLETE == 0 {
+                whole = false
+                continue
+            }
+            var index: usize = 0
+            while index < value.*.extraLength {
+                meetLed(types_module.fieldAt(types, value.*.extraStart + index).*.typeId)
+                index += 1
+            }
+        }
+    }
+    // (When none of them leads there, that is known of each.)
+    at = 0
+    while at < met_count {
+        led[met[at]] = led[met[at]] & ~LED_MET
+        if !found && whole { led[met[at]] = led[met[at]] | known }
+        at += 1
+    }
+    if found { led[type_id] = led[type_id] | known | answer }
+    return found
+}
+
+// Whether the program has a type a scope is of: without one no call is
+// given a scope.
+pub fn hasScopes(types: *TypeStore) -> bool { return scopeType(types) != 0 }
+
+// Whether a function that is given a value of the type may spawn a task on
+// a scope it was not itself given to end.
+pub fn leadsToScope(types: *TypeStore, type_id: usize) -> bool { return scopeType(types) != 0 && leads(types, type_id, true) }
+
+// Whether it may read an `@immutable` or a `@shared` address out of it.
+pub fn leadsToView(types: *TypeStore, type_id: usize) -> bool { return leads(types, type_id, false) }
 
 // Whether to give away a value of the type is a mutable use of what it was
 // made from (CHANGES; an `@owned` address that is not `const` is written
@@ -283,4 +506,49 @@ pub fn isAddressOfQualified(types: *TypeStore, type_id: usize) -> bool {
     if value.*.kind == Kind.optional { return isAddressOfQualified(types, value.*.lhs) }
     if value.*.kind != Kind.pointer && value.*.kind != Kind.many_pointer && value.*.kind != Kind.slice { return false }
     return types_module.isClassQualified(types, value.*.lhs)
+}
+
+// Whether an address (or an optional of one) of the type, given as a
+// `const` one, lets its holder change what it was made from all the same:
+// a mutable address is held by what it points at.
+pub fn changesBehind(types: *TypeStore, type_id: usize) -> bool {
+    if type_id == 0 { return true }
+    const value = types_module.get(types, type_id)
+    if value.*.kind == Kind.optional { return changesBehind(types, value.*.lhs) }
+    if value.*.kind != Kind.pointer && value.*.kind != Kind.many_pointer && value.*.kind != Kind.slice { return true }
+    return value.*.lhs == 0 || has(types, value.*.lhs, CHANGES)
+}
+
+// Whether a call that is given a value of the type is asked what the callee
+// reads through it and keeps. It is not when every address the value holds
+// is a borrow in the callee by its type (TYPED): what is read through one
+// is a borrow there too, and the callee's own rules hold for it.
+pub fn asksContents(types: *TypeStore, type_id: usize) -> bool { return holdsLoose(types, type_id, 0) }
+
+fn holdsLoose(types: *TypeStore, type_id: usize, depth: usize) -> bool {
+    if type_id == 0 || depth > types_module.MAX_VALUE_DEPTH { return true }
+    const value = types_module.get(types, type_id)
+    const kind = value.*.kind
+    if value.*.flags & types_module.FLAG_LOCAL != 0 { return true }
+    if kind == Kind.pointer || kind == Kind.many_pointer || kind == Kind.slice {
+        return types_module.addressClass(types, type_id) != 0 || !has(types, type_id, TYPED)
+    }
+    if kind == Kind.array || kind == Kind.vector || kind == Kind.optional { return holdsLoose(types, value.*.lhs, depth + 1) }
+    if kind == Kind.error_union { return holdsLoose(types, value.*.rhs, depth + 1) }
+    if kind == Kind.anytype_type || kind == Kind.function { return true }
+    var index: usize = 0
+    if kind == Kind.tuple {
+        while index < types_module.get(types, type_id).*.extraLength {
+            if holdsLoose(types, types_module.extraAt(types, types_module.get(types, type_id).*.extraStart + index), depth + 1) { return true }
+            index += 1
+        }
+    } else if kind == Kind.struct_type || kind == Kind.union_type {
+        if value.*.flags & types_module.FLAG_LAYOUT_COMPLETE == 0 { return true }
+        if isSharedAllocator(types, type_id) { return false }
+        while index < types_module.get(types, type_id).*.extraLength {
+            if holdsLoose(types, types_module.fieldAt(types, types_module.get(types, type_id).*.extraStart + index).*.typeId, depth + 1) { return true }
+            index += 1
+        }
+    }
+    return false
 }

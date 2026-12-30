@@ -1503,7 +1503,12 @@ follows_borrows() {
         "e6008_mutate_while_borrowed.mlx:30:14: error: MLX-E6008: \`list\` is changed while \`v\`" \
         "e6007_assign_borrow.mlx:22:10: error: MLX-E6007: a borrow of \`list\` cannot be assigned" \
         "e6007_borrow_escapes_call.mlx:36:11: error: MLX-E6007: a borrow of \`list\` cannot be kept by \`stash\`" \
-        "e6008_module_value.mlx:16:11: error: MLX-E6008: \`cell\` is moved"; do
+        "e6008_module_value.mlx:16:11: error: MLX-E6008: \`cell\` is moved" \
+        "e6007_return_byvalue_param.mlx:19:16: error: MLX-E6007: a borrow of \`box\` cannot be returned" \
+        "e6008_operand_changed.mlx:44:19: error: MLX-E6008: \`list\` is changed by one operand" \
+        "e6008_for_operand_changed.mlx:13:20: error: MLX-E6008: \`list\` is changed while a \`for\` goes over a view into it" \
+        "e6008_plain_context.mlx:33:10: error: MLX-E6008: \`context\` is changed while \`view\`" \
+        "e6002_container_of_owners.mlx:16:18: error: MLX-E6002: non-copyable value requires @move"; do
         fixture=${place%%:*}
         output=$("$1" --quiet "tests/threads/$fixture" -o "$probe/refused" 2>&1) && works=0
         [[ "$output" == *"tests/threads/$place"* ]] || works=0
@@ -1511,6 +1516,61 @@ follows_borrows() {
     done
     rm -rf -- "$probe"
     [[ $works == 1 ]]
+}
+
+# Whether $1 reads blocks (Smart Threads step L5; spec/00-language/
+# blocks.xml), which std.owned's List takes in `each`: a literal and a
+# trailing block, the type parameters a call leaves out, a match of an open
+# error union against several error sets, and each of the two codes by one
+# place it refuses. tests/run_blocks.sh holds every fixture.
+reads_blocks() {
+    local probe fixture place output works=1
+    passes_tests "$1" threads/block_trailing_runtime threads/block_infer_runtime threads/error_match_open_runtime threads/owned_list_each_runtime || return 1
+    probe=$(mktemp -d mlx-out/probe.XXXXXX)
+    for place in \
+        "e4016_block_type.mlx:5:4: error: MLX-E4016: a block cannot be returned" \
+        "e6009_block_moves_capture.mlx:15:17: error: MLX-E6009: \`b\` cannot be moved"; do
+        fixture=${place%%:*}
+        output=$("$1" --quiet "tests/threads/$fixture" -o "$probe/refused" 2>&1) && works=0
+        [[ "$output" == *"tests/threads/$place"* ]] || works=0
+        [[ $works == 1 ]] || break
+    done
+    rm -rf -- "$probe"
+    [[ $works == 1 ]]
+}
+
+# Whether $1 compiles tasks (Smart Threads step L6a; spec/00-language/
+# threads.xml, Tasks): the program that std.task is made of, a task's
+# captures by the table, and the codes of what may not cross and of what
+# its code reaches, each by one place. tests/run_tasks.sh holds every
+# fixture.
+runs_tasks() {
+    local probe fixture place output works=1
+    passes_tests "$1" threads/task_captures_runtime threads/task_owns_moved_capture_runtime threads/tagged_union_check_runtime threads/task_generic_runtime || return 1
+    probe=$(mktemp -d mlx-out/probe.XXXXXX)
+    for place in \
+        "e7006_capture_slice.mlx:18:37: error: MLX-E7006: \`name\` is a LOCAL" \
+        "e6008_capture_inner_block.mlx:23:16: error: MLX-E6008: \`frozen\` is dropped while tasks spawned in this scope use it" \
+        "e7006_view_with_scope.mlx:42:25: error: MLX-E7006: a view of \`frozen\` cannot be given to a function along with the scope" \
+        "e6007_handle_escapes.mlx:7:29: error: MLX-E6007: a scope does not give back" \
+        "e6002_regime.mlx:12:18: error: MLX-E6002: this program runs tasks" \
+        "e7015_turn_in_scope.mlx:21:19: error: MLX-E7015: \`std.turns.turn\` releases this thread's arena"; do
+        fixture=${place%%:*}
+        output=$("$1" --quiet "tests/threads/$fixture" -o "$probe/refused" 2>&1) && works=0
+        [[ "$output" == *"tests/threads/$place"* ]] || works=0
+        [[ $works == 1 ]] || break
+    done
+    rm -rf -- "$probe"
+    [[ $works == 1 ]]
+}
+
+# Whether $1 comes to an end over `()` where a value stands (tests/support/
+# literal_values_invalid/empty_tuple.mlx, which it refuses); older ones
+# counted its elements for ever.
+reads_empty_tuples() {
+    local output
+    output=$(timeout 20 "$1" --quiet tests/support/literal_values_invalid/empty_tuple.mlx -o /dev/null 2>&1) && return 1
+    [[ "$output" == *"empty_tuple.mlx:9:17: error: MLX-E4001: expected \`u8\`, found \`()\`"* ]]
 }
 
 # Whether the programs $1 builds of tests/NAME.mlx, for each NAME after
@@ -1705,7 +1765,10 @@ refuses_raw_places() {
 # parameters fits the type the call's instance gives it (an integer is no
 # `*u8`, an `unsafe fn` no `fn`): earlier compilers took it as it was. And
 # table T2 has std.os.brix's threadCreate, threadCreateOnArena and launch,
-# whose records hold addresses as integers.
+# whose records hold addresses as integers, and mapNodeAt, which maps over
+# what is at an address. (A compiler without that last row also refuses a
+# right program that has just so many symbols: its store of them moved
+# when it grew, tests/150_selfhost_symbols_runtime.mlx.)
 fits_generic_arguments() {
     local probe output ok=0
     probe=$(mktemp -d mlx-out/probe.XXXXXX)
@@ -1718,6 +1781,7 @@ fits_generic_arguments() {
     "$1" --quiet tests/threads/generic_argument_runtime.mlx -o "$probe/fits" > /dev/null 2>&1 || ok=1
     output=$("$1" --quiet tests/threads/e7004_table_os.mlx -o "$probe/refused" 2>&1) && ok=1
     grep -q 'error: MLX-E7004: `std.os.brix.threadCreate` takes addresses as a record' <<< "$output" || ok=1
+    grep -q 'error: MLX-E7004: `std.os.brix.mapNodeAt`' <<< "$output" || ok=1
     rm -rf -- "$probe"
     return $ok
 }
@@ -1731,6 +1795,19 @@ assembles_texts() {
     passes_tests "$1" 900_asm_operands_runtime 909_asm_arena_signal_runtime 918_asm_narrow_results_runtime || return 1
     output=$("$1" --quiet tests/asm/effects.mlx -o /dev/null 2>&1) && return 1
     grep -q 'tests/asm/effects.mlx:8:32: error: MLX-E8012: `mul` writes rdx' <<< "$output"
+}
+
+# Whether a program of $1 ends when main returns, with main's result,
+# while a thread of it still sleeps (earlier compilers left by Linux's
+# exit, which ends the one thread).
+ends_with_main() {
+    local probe status=0
+    probe=$(mktemp -d mlx-out/probe.XXXXXX)
+    if "$1" --quiet tests/threads/main_ends_program.mlx -o "$probe/probe" > /dev/null 2>&1; then
+        timeout 20 "$probe/probe" > /dev/null 2>&1 || status=$?
+    fi
+    rm -rf -- "$probe"
+    [[ $status -eq 13 ]]
 }
 
 # The probes with what each one stands for.
@@ -1823,7 +1900,10 @@ probes=(
     "lowers_threadlocals|threadlocal: each thread's area at its arena's end ([r15 + offset]), the main thread's mapped and started from the image in _start, __mlx_tls_image and __mlx_tls_size, @tlsImage(), refused where no area is (MLX-E9001), for an initial value the image cannot hold (MLX-E5001), after threadlocal other than var (MLX-E2001) and for an untyped number (MLX-E9001)"
     "tells_thread_locals|builtin.thread_locals (whether a threadlocal has a lowering where the program is built)"
     "types_memory_classes|the memory classes: @immutable, @shared, @owned, @local and @sealed as types, @threadClass, std.shared, @shared places through their addresses, a module-level var through init (MLX-E7011, MLX-E7010)"
-    "follows_borrows|the borrows: a view into a class-qualified value kept where it is declared (MLX-E6007), the value standing still while one is in use (MLX-E6008), in generic instances too, and std.owned"
+    "follows_borrows|the borrows: a view into a class-qualified value kept where it is declared (MLX-E6007), the value standing still while one is in use (MLX-E6008), under a \`for\` that goes over it, between the operands of one expression, through a plain value that holds its address, in generic instances too; containers of owners moved and not copied; and std.owned"
+    "reads_blocks|blocks: \`@Block(fn(A...) -> R)\`, \`|x| { ... }\` as an argument and after a call, the type parameters a call leaves out (MLX-E4016, MLX-E6009), errors of any set in \`!T\`, and std.owned.List.each"
+    "runs_tasks|tasks: the bodies of std.task's scopes, tasks and loops, their captures by copy, by move and by reference (MLX-E7006, MLX-E6009, MLX-E6008, MLX-E6007), the views given to a function along with a scope, std.task called in a generic type's methods, what a task's code reaches (MLX-W7002, MLX-E7015), and the tag of a union looked at in a program with tasks"
+    "reads_empty_tuples|\`()\` where a value stands"
     "casts_bytes_to_words|@bitCast between bytes in memory and a float, a bool, an enum, an address, an optional or a wide integer (the value, not the bytes' address)"
     "lowers_enum_tags_at_their_type|@intFromEnum lowered as a number of the enum's tag type (an enum(i8)'s -2 below 0)"
     "types_loop_values|a loop used as a value typed where its breaks are (a local of its body, two words, a ?struct) and checked as a loop"
@@ -1834,8 +1914,9 @@ probes=(
     "keeps_the_raw_boundary|the raw boundary: \`unsafe fn\` and its type, \`blocking(K) fn\`, tables T2 and T3, --report=raw-boundary and --report=raw-wrappers"
     "forwards_loads_by_class|a float and an integer read from the same bytes (an extern union's members) as two values, each in a register of its class"
     "refuses_raw_places|the raw boundary held in every compile: MLX-E7004 with what to write at each place outside unsafe, a call of an extern(\"syscall\") function among them; --raw-boundary=count for code written before; a generic body's other errors said as before"
-    "fits_generic_arguments|an argument checked against the type a generic call's instance gives its parameter (MLX-E4001, MLX-E7004 for an \`unsafe fn\` given as a \`fn\`); table T2's std.os.brix threadCreate, threadCreateOnArena and launch"
+    "fits_generic_arguments|an argument checked against the type a generic call's instance gives its parameter (MLX-E4001, MLX-E7004 for an \`unsafe fn\` given as a \`fn\`); table T2's std.os.brix threadCreate, threadCreateOnArena, launch and mapNodeAt; a symbol store that does not move"
     "assembles_texts|inline assembly: @asm (MLX-E8010 to MLX-E8013)"
+    "ends_with_main|the program ending when main returns, whatever threads it still has (exit_group)"
 )
 
 # What compiler $1 lacks, one feature per line (nothing when it has all).

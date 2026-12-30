@@ -412,6 +412,34 @@ arena with an area of its own) and
 with an address; `tests/run_threads.sh` runs them with the refused
 fixtures.
 
+### Tasks
+
+`std.task` ([`stdlib.md`](stdlib.md), "Tasks") is the way to use several
+threads without starting one: `task.scope { task.spawn { ... } }` and the
+loops `parallel_for`, `parallel_chunks`, `parallel_map`, `parallel_reduce`.
+The compiler knows a task's body (`spec/00-language/threads.xml`, "Tasks")
+and refuses what would race:
+
+- What a body uses of the function around it is captured by a table:
+  numbers and structs by copy, owners by move, a `const` owner or `@shared`
+  place by reference where the scope ends first. An address of one
+  thread's (a slice, a pointer, an iterator) is `MLX-E7006`, a write to a
+  capture `MLX-E6009`.
+- What tasks read by reference is neither moved nor dropped before the
+  scope has ended (`MLX-E6008`).
+- What a body reaches through calls is looked at in the lowered program: a
+  plain module variable that something writes is the warning `MLX-W7002`,
+  the main thread's `std.turns` the error `MLX-E7015`.
+- In a program that holds a task the ownership warnings `MLX-W6002` and
+  `MLX-W7005` are errors in every function that is left in it, and reading
+  a member of a tagged union that holds an address looks at the tag first
+  (`spec/00-language/unsafe.xml`, "UnionTag"; `ud1` with the reason 2). A
+  program without tasks compiles to the same bytes as before.
+
+A call through a function's address counts as a call of every function of
+its type whose address the program takes. Not covered: what `unsafe`
+code, `@asm` and foreign functions do.
+
 ### Volatile and data races
 
 ```xml
@@ -446,9 +474,14 @@ checks one encoder primitive (`lock xadd`) at the byte level.
 | `threadlocal`, `@tlsImage` | Specified (`<TLS>`: the area at the arena's end, the layout, the image) and implemented on x86_64 (`tests/186_threadlocal_runtime.mlx`, `tests/threads/threadlocal_main_runtime.mlx`); refused with `MLX-E9001` in plugins, shared objects, freestanding programs and on aarch64 |
 | `@atomicLoad`/`@atomicStore`/`@atomicRmw`/`@cmpxchgWeak`/`@cmpxchgStrong`/`@fence`, the six memory orders | Specified (names, call shapes, result types, operations, order rules) and implemented on x86_64 and aarch64 (`tests/295_atomics_runtime.mlx`); Stage 0 (mlx0) still rejects them |
 | Data race definition | Specified (non-atomic concurrent conflicting access with a write is UB); the atomics are the way to share mutable state across threads |
+| `std.task`: scopes, tasks and parallel loops | Specified (`spec/04-stdlib/task.xml`; the rules for a task's body in `spec/00-language/threads.xml`) and implemented, one task after another on the thread that spawns it (`tests/run_tasks.sh`) |
 | `@threadPointer`, `@spawnThread`, `@frameAddress` | Specified (call shapes, the thread pointer's place, the clone semantics, the frame's layout) and implemented on x86_64 and aarch64 (`tests/298_spawn_thread_runtime.mlx`, `tests/300_signed_pointer_loads_runtime.mlx`) |
 | `@arena`, `@pause`, `@cycles` | Specified (`<Arenas>`) and implemented on x86_64 and aarch64 (`tests/threads/arena_switch_runtime.mlx`, `cycles_pause_runtime.mlx`, `builtins_aarch64_runtime.mlx` in `tools/aarch64_linux_emulator.py`) |
 | `@arenaSwitch`, the frame probe, `--report=frames` | Specified and implemented on x86_64 (`tests/threads/arena_switch_runtime.mlx`, `stack_hole_runtime.mlx`); on aarch64 `@arenaSwitch` is refused with `MLX-E9001` (`arena_switch_aarch64.mlx`) |
+
+A program ends when `main` returns, whatever threads it still has
+(`tests/threads/main_ends_program.mlx`): a thread whose work is to be
+finished is joined before.
 
 Shared mutable state across threads goes through the atomics (and the
 locks built on them); state each thread keeps for itself goes in a

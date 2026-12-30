@@ -293,6 +293,28 @@ kernel unpacks only the chunks that are read or run.
   and no chunk at the call, each page the file's at the first touch,
   zeros where the file was cut, a file without a name living on in its
   mapping, one put at an address over what is there.
+- `tests/930_kernel_fixed_places_runtime.mlx`: a mapping put at an address
+  where the process has pages of no mapping (its program's segments, its
+  break, the stack it started with). It shows what was mapped and not the
+  page before it, whose frame is free again once every processor dropped
+  its translations; `exists` where it must not replace anything; no file
+  over the break or that stack; and no break raised into a mapping or the
+  loader.
+- `tests/931_kernel_memory_threads_runtime.mlx`: the memory calls and page
+  faults from eight processors at once, through the kernel's trap path.
+  Threads of the host stand for the processors, each with a cache of
+  translations that forgets only what the kernel tells it to. Programs of
+  up to four threads map memory, files that change meanwhile, packed files
+  and memory objects, unmap, move the break, branch, make threads, end and
+  stop each other for 24 rounds, every third with memory running out.
+  Every page touched says what its thread left there or what its file has;
+  a branch sees nothing its siblings wrote since it was made; no processor
+  has a translation of a freed frame. Every few turns the counts are held
+  against the tables, each frame's holders against the entries that name
+  it, each file's uses against its mappings and handles; after a round no
+  frame, change or claim is left. The kernel broken on purpose (a branch,
+  a copy or an unmap that does not wait for the other processors, a file's
+  hold or a count forgotten) fails it within a few rounds.
 - `tests/926_kernel_chunk_waits_runtime.mlx`: a fault on a chunk that
   another processor unpacks, through the kernel's own trap path and
   scheduler with the processor's operations played by the test. The
@@ -471,6 +493,12 @@ stack builds it. The rest is asked with plain values.
 `tests/943_kernel_clock_told_runtime.mlx` holds that the clock a program
 is told never goes back, although the processors' counters may differ:
 four threads ask while the counter goes to and fro.
+
+`tests/950_kernel_clock_rate_runtime.mlx` holds that the counter's rate is
+measured right at boot on a processor that is taken away while the timer
+runs (a virtual machine on a busy host): a disturbed shot is refused and
+another one fired. Before, such a boot took 2100 MHz for up to 30934 and
+its clock went that much too slowly.
 
 `tests/488_kernel_random_runtime.mlx` holds the random number generator:
 its block function against RFC 8439's vector and `std.crypto`, that it

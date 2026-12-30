@@ -97,6 +97,8 @@ expect bitcast_float_generic 'bitcast_float_generic.mlx:3:53: error: MLX-E4001: 
 expect bitcast_large 'bitcast_large.mlx:3:28: error: MLX-E4001: the value of this expression does not fit in `u8`'
 expect wide_run_time 'wide_run_time.mlx:5:21: error: MLX-E4001: an integer worked out where the program runs does not become a `i128` by itself'
 expect large_range 'large_range.mlx:5:12: error: MLX-E4001: the value of this expression does not fit in `u8`'
+expect empty_tuple 'empty_tuple.mlx:9:17: error: MLX-E4001: expected `u8`, found `()`'
+expect empty_tuple 'empty_tuple.mlx:8:20: error: MLX-E4001: @intCast takes 2 arguments, not 0'
 
 if [[ $failures -ne 0 ]]; then
     echo "$failures literal checks failed"

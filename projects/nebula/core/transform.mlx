@@ -66,11 +66,13 @@
 //     mean always, of the pixels the samples fall into (not shrinking:
 //     the one nearest pixel).
 //
-// Work goes block by block (squares of 64 x 64: the result's tiles in two
-// passes, the image's own squares pixel by pixel), each reading the source
-// rectangle it needs into memory of core/scratch.mlx: never the layer as
-// a whole. A block none of the source's tiles reaches is the source's
-// default and is not computed. Outside its tiles the source is its
+// Work goes block by block (the jobs of a claim of the result's tiles,
+// core/device.mlx, which any thread can do) and in a block square by
+// square (64 x 64: the result's tiles in two passes, the image's own
+// squares pixel by pixel), each reading the source rectangle it needs
+// into memory of core/scratch.mlx: never the layer as a whole. A square
+// none of the source's tiles reaches is the source's default and is not
+// computed. Outside its tiles the source is its
 // default pixel, so a mask (opaque greys) is transformed like a layer.
 // A result pixel is the same wherever the result device sits and however
 // the area is cut into calls: places are worked out from the image's
@@ -81,12 +83,14 @@
 // in a colour space other than the pixels' own (the weighing is in the
 // 8 bit values as they are, not in linear light).
 const std = @import("std")
+const sync = @import("std.sync")
 const math = @import("std.math")
 const device_module = @import("./device.mlx")
 const geom = @import("./geom.mlx")
 const scratch = @import("./scratch.mlx")
 
 pub const Device = device_module.Device
+const View = device_module.View
 pub const Rect = geom.Rect
 
 // The filters (see above), and how many there are for a list of them
@@ -749,29 +753,52 @@ pub fn rotatedRect(about: Rect) -> Rect {
     return geom.rect(about.x, about.y, about.height, about.width)
 }
 
+// One block of a claim: the source's pixels (dx, dy) to the left of and
+// above it.
+fn moveBlock(job: *device_module.TileJob, source: @immutable(*const View), dx: i32, dy: i32) -> void {
+    const area = job.block()
+    const from = geom.moved(area, -dx, -dy)
+    if !device_module.viewTouches(source, from) {
+        job.fill(device_module.viewDefault(source))
+        return
+    }
+    const width = @intCast(usize, area.width)
+    var own = scratch.local()
+    if own.pool == null {
+        job.fail()
+        return
+    }
+    const buffer = scratch.words(own.pool.?, width * @intCast(usize, area.height))
+    if buffer == null {
+        job.fail()
+        return
+    }
+    device_module.viewRect(source, from, buffer.?, width)
+    job.write(buffer.?, width, null, 0)
+}
+
 // The pixels of `part` in `device` are those of `source` (dx, dy) to the
 // left of and above them, block by block.
-fn moveInto(device: *Device, source: *Device, part: Rect, dx: i32, dy: i32, pool: *scratch.Pool) -> bool {
+fn moveInto(device: *Device, source: *Device, part: Rect, dx: i32, dy: i32) -> bool {
     if geom.isEmpty(part) { return true }
-    const mark = scratch.mark(pool)
-    const buffer = scratch.words(pool, device_module.TILE_PIXELS)
-    if buffer == null {
-        scratch.release(pool, mark)
-        return false
-    }
+    const seen = device_module.view(source, geom.moved(part, -dx, -dy))
+    if seen == null { return false }
+    const before = seen.?
+    var blocks = device_module.blocksOf(device, part)
     var whole = true
-    var walk = blocksOf(device.*.x, device.*.y, part)
-    var block: Rect = undefined
-    while next(&walk, &block) {
-        const from = geom.moved(block, -dx, -dy)
-        if !device_module.touches(source, from) {
-            if !device_module.fill(device, block, source.*.defaultPixel) { whole = false }
-        } else {
-            device_module.readRect(source, from, buffer.?, @intCast(usize, block.width))
-            if !store(device, block, buffer.?) { whole = false }
+    while whole && !device_module.finished(&blocks) {
+        var claim = device_module.claimTiles(device, &blocks, 0)
+        {
+            const jobs = claim.jobs()
+            var index: usize = 0
+            while index < jobs.length {
+                moveBlock(&jobs[index], before, dx, dy)
+                index += 1
+            }
         }
+        whole = claim.settle()
     }
-    scratch.release(pool, mark)
+    device_module.dropView(before)
     return whole
 }
 
@@ -788,13 +815,12 @@ pub fn offset(device: *Device, area: Rect, dx: i32, dy: i32) -> bool {
     if !device_module.touches(device, area) { return true }
     const kept = device_module.copy(device)
     if kept == null { return false }
-    const pool = scratch.common()
     // Four parts: what stays inside moves by (mx, my); what would leave
     // on the right or below comes from a width or a height back.
-    var whole = moveInto(device, kept.?, geom.rect(area.x + mx, area.y + my, area.width - mx, area.height - my), mx, my, pool)
-    whole = whole && moveInto(device, kept.?, geom.rect(area.x, area.y + my, mx, area.height - my), mx - area.width, my, pool)
-    whole = whole && moveInto(device, kept.?, geom.rect(area.x + mx, area.y, area.width - mx, my), mx, my - area.height, pool)
-    whole = whole && moveInto(device, kept.?, geom.rect(area.x, area.y, mx, my), mx - area.width, my - area.height, pool)
+    var whole = moveInto(device, kept.?, geom.rect(area.x + mx, area.y + my, area.width - mx, area.height - my), mx, my)
+    whole = whole && moveInto(device, kept.?, geom.rect(area.x, area.y + my, mx, area.height - my), mx - area.width, my)
+    whole = whole && moveInto(device, kept.?, geom.rect(area.x + mx, area.y, area.width - mx, my), mx, my - area.height)
+    whole = whole && moveInto(device, kept.?, geom.rect(area.x, area.y, mx, my), mx - area.width, my - area.height)
     if !whole { _ = device_module.assign(device, kept.?) }
     device_module.destroy(kept.?)
     return whole
@@ -834,13 +860,24 @@ fn kernel(filter: u8, at: f64) -> f64 {
 
 // The weights of BICUBIC's four and LANCZOS3's six pixels in a row for
 // each 1024th of a pixel the place lies past the second (third) of them,
-// each row summing to 1: the pixel by pixel path looks them up. Filled at
-// the first use.
+// each row summing to 1: the pixel by pixel path looks them up. Made at
+// the first use, and never written after.
 const PHASES: usize = 1024
 const PHASES_IN_ONE: f64 = 1024.0
-var cubicWeights: [4100]f32 = undefined
-var lanczosWeights: [6150]f32 = undefined
-var weightsReady: bool = false
+
+const Weights = struct {
+    cubic: [4100]f32
+    lanczos: [6150]f32
+}
+
+var weightTables = sync.Lazy(Weights).init()
+
+fn makeWeights() -> Weights {
+    var made: Weights = undefined
+    fillWeights(&made.cubic, BICUBIC, 4)
+    fillWeights(&made.lanczos, LANCZOS3, 6)
+    return made
+}
 
 fn fillWeights(table: [*]f32, filter: u8, taps: usize) -> void {
     const before = @floatFromInt(f64, taps / 2 - 1)
@@ -920,10 +957,9 @@ const BATCH_PIXELS: usize = 65536
 // The convenience functions make no result of more pixels than this.
 const MOST_RESULT: i64 = 4294967296
 
-const Job = struct {
-    source: *Device
-    into: *Device
-    pool: *scratch.Pool
+// What there is to know of a resampling but for the source's pixels: the
+// same for every block.
+pub const Plan = struct {
     // From a place of the result to the source's.
     inverse: Matrix
     affine: bool
@@ -932,50 +968,46 @@ const Job = struct {
     blank: u32
     // Whether the source is transparent where it has no tile.
     clear: bool
-    // The source's tiles, and the rectangle around them all.
-    keys: [*]const u64
-    keyCount: usize
+    // The rectangle around the source's tiles.
     extent: Rect
-    // Doubles for cutting (CUT_WORK and 4 for a box).
-    work: [*]f64
     // How many source pixels a step right and a step down in the result
-    // are (an affine matrix: everywhere; else in the block at hand).
+    // are, for an affine matrix.
     spanX: f64
     spanY: f64
 }
 
-// Whether any of the source's tiles lies in `area`.
-fn anyTile(job: *Job, area: Rect) -> bool {
-    if geom.isEmpty(area) || job.*.keyCount == 0 { return false }
-    const left = @intCast(i64, area.x) - @intCast(i64, job.*.source.*.x)
-    const top = @intCast(i64, area.y) - @intCast(i64, job.*.source.*.y)
-    const tx0 = left >> 6
-    const ty0 = top >> 6
-    const tx1 = (left + @intCast(i64, area.width) - 1) >> 6
-    const ty1 = (top + @intCast(i64, area.height) - 1) >> 6
-    // Few places: asked one by one. Many: every tile asked whether it is
-    // one of them (a window near a vanishing line spans millions).
-    if (tx1 - tx0 + 1) * (ty1 - ty0 + 1) <= 16 { return device_module.touches(job.*.source, area) }
-    var index: usize = 0
-    while index < job.*.keyCount {
-        const tx = @intCast(i64, device_module.keyX(job.*.keys[index]))
-        const ty = @intCast(i64, device_module.keyY(job.*.keys[index]))
-        if tx >= tx0 && tx <= tx1 && ty >= ty0 && ty <= ty1 { return true }
-        index += 1
-    }
-    return false
+// One thread's work at a block of the result (a tile job's, JOB x JOB
+// pixels): what it knows, its memory, and the pixels it has made.
+const Work = struct {
+    plan: Plan
+    pool: *scratch.Pool
+    // Doubles for cutting (CUT_WORK and 4 for a box).
+    doubles: [*]f64
+    // The plan's spans, or those of the square at hand (measure).
+    spanX: f64
+    spanY: f64
+    // The block and its pixels, `area.width` words a row; not one of them
+    // is set as long as nothing but blank squares were met (`drawn`).
+    area: Rect
+    pixels: [*]u32
+    drawn: bool
 }
 
-// A block's pixels into the result; a block that is all the result's
-// default makes no tile.
-fn store(into: *Device, block: Rect, pixels: [*]const u32) -> bool {
-    const width = @intCast(usize, block.width)
-    const count = width * @intCast(usize, block.height)
-    const blank = into.*.defaultPixel
-    var index: usize = 0
-    while index < count && pixels[index] == blank { index += 1 }
-    if index == count { return device_module.fill(into, block, blank) }
-    return device_module.writeRect(into, block, pixels, width)
+// A square's pixels (its width a row) into the block's.
+fn store(work: *Work, square: Rect, from: [*]const u32) -> void {
+    const area = &work.*.area
+    const stride = @intCast(usize, area.*.width)
+    if !work.*.drawn {
+        device_module.fillWords(work.*.pixels, stride * @intCast(usize, area.*.height), work.*.plan.blank)
+        work.*.drawn = true
+    }
+    const width = @intCast(usize, square.width)
+    const first = work.*.pixels + (@intCast(usize, square.y - area.*.y) * stride + @intCast(usize, square.x - area.*.x))
+    var row: usize = 0
+    while row < @intCast(usize, square.height) {
+        device_module.copyWords(first + row * stride, from + row * width, width)
+        row += 1
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -984,11 +1016,11 @@ fn store(into: *Device, block: Rect, pixels: [*]const u32) -> bool {
 // The source rectangle the pixels of `block` are made from, with `reach`
 // pixels around for the filter. False: no pixel of the block has a source
 // (all of it lies behind the vanishing line or too far out).
-fn footprint(job: *Job, block: Rect, reach: i32, need: *Rect) -> bool {
-    const box = job.*.work + CUT_WORK
+fn footprint(job: *Work, block: Rect, reach: i32, need: *Rect) -> bool {
+    const box = job.*.doubles + CUT_WORK
     const left = @floatFromInt(f64, block.x)
     const top = @floatFromInt(f64, block.y)
-    if !boxOf(&job.*.inverse, left, top, left + @floatFromInt(f64, block.width), top + @floatFromInt(f64, block.height), job.*.work, box) { return false }
+    if !boxOf(&job.*.plan.inverse, left, top, left + @floatFromInt(f64, block.width), top + @floatFromInt(f64, block.height), job.*.doubles, box) { return false }
     // A place p reads the pixels from floor(p - 0.5) on.
     const x0 = @intFromFloat(i32, @floor(box[0] - 0.5)) - reach
     const y0 = @intFromFloat(i32, @floor(box[1] - 0.5)) - reach
@@ -1001,8 +1033,8 @@ fn footprint(job: *Job, block: Rect, reach: i32, need: *Rect) -> bool {
 // How many source pixels a step right and a step down in the result are
 // at (x, y): into the job's spans where more than they hold. False: the
 // place has no source.
-fn measure(job: *Job, x: f64, y: f64) -> bool {
-    const n = &job.*.inverse
+fn measure(job: *Work, x: f64, y: f64) -> bool {
+    const n = &job.*.plan.inverse
     const w = n.*.g * x + n.*.h * y + n.*.i
     if !(w > 0.0) { return false }
     const sx = (n.*.a * x + n.*.b * y + n.*.c) / w
@@ -1029,18 +1061,18 @@ fn samplesFor(span: f64) -> usize {
 
 // NEAREST: each result pixel is the source pixel its middle falls into,
 // as it is.
-fn nearestBlock(job: *Job, block: Rect, need: Rect, window: [*]const u32, out: [*]u32) -> void {
-    const na = job.*.inverse.a
-    const nb = job.*.inverse.b
-    const nc = job.*.inverse.c
-    const nd = job.*.inverse.d
-    const ne = job.*.inverse.e
-    const nf = job.*.inverse.f
-    const ng = job.*.inverse.g
-    const nh = job.*.inverse.h
-    const ni = job.*.inverse.i
-    const affine = job.*.affine
-    const blank = job.*.blank
+fn nearestBlock(job: *Work, block: Rect, need: Rect, window: [*]const u32, out: [*]u32) -> void {
+    const na = job.*.plan.inverse.a
+    const nb = job.*.plan.inverse.b
+    const nc = job.*.plan.inverse.c
+    const nd = job.*.plan.inverse.d
+    const ne = job.*.plan.inverse.e
+    const nf = job.*.plan.inverse.f
+    const ng = job.*.plan.inverse.g
+    const nh = job.*.plan.inverse.h
+    const ni = job.*.plan.inverse.i
+    const affine = job.*.plan.affine
+    const blank = job.*.plan.blank
     const stride = @intCast(usize, need.width)
     const last_x = @intCast(i64, need.width) - 1
     const last_y = @intCast(i64, need.height) - 1
@@ -1087,18 +1119,18 @@ fn nearestBlock(job: *Job, block: Rect, need: Rect, window: [*]const u32, out: [
 // BILINEAR: the four pixels around the place, weighed by how near each
 // is, in whole numbers (a place to a 4096th of a pixel; the weights of
 // the four add up to 2^24).
-fn bilinearBlock(job: *Job, block: Rect, need: Rect, window: [*]const u32, out: [*]u32) -> void {
-    const na = job.*.inverse.a
-    const nb = job.*.inverse.b
-    const nc = job.*.inverse.c
-    const nd = job.*.inverse.d
-    const ne = job.*.inverse.e
-    const nf = job.*.inverse.f
-    const ng = job.*.inverse.g
-    const nh = job.*.inverse.h
-    const ni = job.*.inverse.i
-    const affine = job.*.affine
-    const blank = job.*.blank
+fn bilinearBlock(job: *Work, block: Rect, need: Rect, window: [*]const u32, out: [*]u32) -> void {
+    const na = job.*.plan.inverse.a
+    const nb = job.*.plan.inverse.b
+    const nc = job.*.plan.inverse.c
+    const nd = job.*.plan.inverse.d
+    const ne = job.*.plan.inverse.e
+    const nf = job.*.plan.inverse.f
+    const ng = job.*.plan.inverse.g
+    const nh = job.*.plan.inverse.h
+    const ni = job.*.plan.inverse.i
+    const affine = job.*.plan.affine
+    const blank = job.*.plan.blank
     const stride = @intCast(usize, need.width)
     // The last place whose right and lower neighbours are in the window.
     const last_x = (@intCast(i64, need.width) - 1) * 4096 - 1
@@ -1177,28 +1209,29 @@ fn bilinearBlock(job: *Job, block: Rect, need: Rect, window: [*]const u32, out: 
 // weighed by the table's weight of its column times that of its row. The
 // window is `weighed` here: alpha and colour times alpha, four floats a
 // pixel (weighRow), so that a pixel is not taken apart sixteen times.
-fn weighedBlock(job: *Job, block: Rect, need: Rect, weighed: [*]const f32, sums: [*]f32, out: [*]u32) -> void {
-    const na = job.*.inverse.a
-    const nb = job.*.inverse.b
-    const nc = job.*.inverse.c
-    const nd = job.*.inverse.d
-    const ne = job.*.inverse.e
-    const nf = job.*.inverse.f
-    const ng = job.*.inverse.g
-    const nh = job.*.inverse.h
-    const ni = job.*.inverse.i
-    const affine = job.*.affine
+fn weighedBlock(job: *Work, block: Rect, need: Rect, weighed: [*]const f32, sums: [*]f32, out: [*]u32) -> void {
+    const na = job.*.plan.inverse.a
+    const nb = job.*.plan.inverse.b
+    const nc = job.*.plan.inverse.c
+    const nd = job.*.plan.inverse.d
+    const ne = job.*.plan.inverse.e
+    const nf = job.*.plan.inverse.f
+    const ng = job.*.plan.inverse.g
+    const nh = job.*.plan.inverse.h
+    const ni = job.*.plan.inverse.i
+    const affine = job.*.plan.affine
     // The blank pixel as sums.
-    const blank_a = @floatFromInt(f32, job.*.blank >> 24)
-    const blank_r = blank_a * @floatFromInt(f32, (job.*.blank >> 16) & 255)
-    const blank_g = blank_a * @floatFromInt(f32, (job.*.blank >> 8) & 255)
-    const blank_b = blank_a * @floatFromInt(f32, job.*.blank & 255)
+    const blank_a = @floatFromInt(f32, job.*.plan.blank >> 24)
+    const blank_r = blank_a * @floatFromInt(f32, (job.*.plan.blank >> 16) & 255)
+    const blank_g = blank_a * @floatFromInt(f32, (job.*.plan.blank >> 8) & 255)
+    const blank_b = blank_a * @floatFromInt(f32, job.*.plan.blank & 255)
     const width = @intCast(usize, block.width)
     var taps: usize = 4
-    var table: [*]const f32 = &cubicWeights
-    if job.*.filter == LANCZOS3 {
+    const held = weightTables.get(|| { return makeWeights() })
+    var table: [*]const f32 = &held.*.cubic
+    if job.*.plan.filter == LANCZOS3 {
         taps = 6
-        table = &lanczosWeights
+        table = &held.*.lanczos
     }
     const before = @intCast(i64, taps / 2 - 1)
     const stride = @intCast(usize, need.width) * 4
@@ -1299,27 +1332,27 @@ fn weighedBlock(job: *Job, block: Rect, need: Rect, weighed: [*]const f32, sums:
 // spread over it, one per source pixel under it in each direction
 // (samplesFor): bilinear ones (`smooth`) or, for BOX, the pixels the
 // samples fall into. A sample without a source counts as the blank pixel.
-fn sampledBlock(job: *Job, block: Rect, need: Rect, window: [*]const u32, out: [*]u32, smooth: bool) -> void {
-    const na = job.*.inverse.a
-    const nb = job.*.inverse.b
-    const nc = job.*.inverse.c
-    const nd = job.*.inverse.d
-    const ne = job.*.inverse.e
-    const nf = job.*.inverse.f
-    const ng = job.*.inverse.g
-    const nh = job.*.inverse.h
-    const ni = job.*.inverse.i
-    const affine = job.*.affine
+fn sampledBlock(job: *Work, block: Rect, need: Rect, window: [*]const u32, out: [*]u32, smooth: bool) -> void {
+    const na = job.*.plan.inverse.a
+    const nb = job.*.plan.inverse.b
+    const nc = job.*.plan.inverse.c
+    const nd = job.*.plan.inverse.d
+    const ne = job.*.plan.inverse.e
+    const nf = job.*.plan.inverse.f
+    const ng = job.*.plan.inverse.g
+    const nh = job.*.plan.inverse.h
+    const ni = job.*.plan.inverse.i
+    const affine = job.*.plan.affine
     const count_x = samplesFor(job.*.spanX)
     const count_y = samplesFor(job.*.spanY)
     const step_x = 1.0 / @floatFromInt(f64, count_x)
     const step_y = 1.0 / @floatFromInt(f64, count_y)
     const unit: u64 = if smooth { 16777216 } else { 1 }
     const total = unit * count_x * count_y
-    const blank_a = unit * @intCast(u64, job.*.blank >> 24)
-    const blank_r = blank_a * @intCast(u64, (job.*.blank >> 16) & 255)
-    const blank_g = blank_a * @intCast(u64, (job.*.blank >> 8) & 255)
-    const blank_b = blank_a * @intCast(u64, job.*.blank & 255)
+    const blank_a = unit * @intCast(u64, job.*.plan.blank >> 24)
+    const blank_r = blank_a * @intCast(u64, (job.*.plan.blank >> 16) & 255)
+    const blank_g = blank_a * @intCast(u64, (job.*.plan.blank >> 8) & 255)
+    const blank_b = blank_a * @intCast(u64, job.*.plan.blank & 255)
     const stride = @intCast(usize, need.width)
     const last_x = (@intCast(i64, need.width) - 1) * 4096 - 1
     const last_y = (@intCast(i64, need.height) - 1) * 4096 - 1
@@ -1412,12 +1445,12 @@ fn sampledBlock(job: *Job, block: Rect, need: Rect, window: [*]const u32, out: [
 
 // One result pixel whose source window is too large to read (next to a
 // vanishing line): the mean of the most samples there are, each read
-// from the device by itself.
-fn lonePixel(job: *Job, at_x: i32, at_y: i32) -> bool {
-    const n = &job.*.inverse
+// from the source by itself.
+fn lonePixel(job: *Work, source: @immutable(*const View), at_x: i32, at_y: i32) -> void {
+    const n = &job.*.plan.inverse
     const count = @intFromFloat(usize, MOST_SAMPLES)
     const step = 1.0 / MOST_SAMPLES
-    const blank = job.*.blank
+    const blank = job.*.plan.blank
     var sa: u64 = 0
     var sr: u64 = 0
     var sg: u64 = 0
@@ -1434,7 +1467,7 @@ fn lonePixel(job: *Job, at_x: i32, at_y: i32) -> bool {
                 const sx = (n.*.a * x + n.*.b * y + n.*.c) / w
                 const sy = (n.*.d * x + n.*.e * y + n.*.f) / w
                 if sx > -FAR && sx < FAR && sy > -FAR && sy < FAR {
-                    p = device_module.pixel(job.*.source, @intFromFloat(i32, @floor(sx)), @intFromFloat(i32, @floor(sy)))
+                    p = device_module.viewPixel(source, @intFromFloat(i32, @floor(sx)), @intFromFloat(i32, @floor(sy)))
                 }
             }
             const alpha = @intCast(u64, p >> 24)
@@ -1446,19 +1479,22 @@ fn lonePixel(job: *Job, at_x: i32, at_y: i32) -> bool {
         }
         j += 1
     }
-    return device_module.fill(job.*.into, geom.rect(at_x, at_y, 1, 1), settled(sa, sr, sg, sb, count * count))
+    var made = settled(sa, sr, sg, sb, count * count)
+    store(job, geom.rect(at_x, at_y, 1, 1), &made)
 }
 
-// One block of the result, pixel by pixel. False when memory ran out.
-fn generalBlock(job: *Job, block: Rect) -> bool {
-    const filter = job.*.filter
+// One square of the result, pixel by pixel (one without a source stays
+// blank). False when memory ran out.
+fn generalBlock(job: *Work, source: @immutable(*const View), block: Rect) -> bool {
+    const filter = job.*.plan.filter
     const reach: i32 = if filter == BICUBIC { 2 } else if filter == LANCZOS3 { 3 } else { 1 }
     var need: Rect = undefined
-    if !footprint(job, block, reach, &need) || !anyTile(job, need) {
-        return device_module.fill(job.*.into, block, job.*.blank)
-    }
+    if !footprint(job, block, reach, &need) || !device_module.viewTouches(source, need) { return true }
     if @intCast(i64, need.width) * @intCast(i64, need.height) > WINDOW_PIXELS {
-        if block.width == 1 && block.height == 1 { return lonePixel(job, block.x, block.y) }
+        if block.width == 1 && block.height == 1 {
+            lonePixel(job, source, block.x, block.y)
+            return true
+        }
         var first = block
         var second = block
         if block.width >= block.height {
@@ -1470,9 +1506,9 @@ fn generalBlock(job: *Job, block: Rect) -> bool {
             second.y = block.y + first.height
             second.height = block.height - first.height
         }
-        return generalBlock(job, first) && generalBlock(job, second)
+        return generalBlock(job, source, first) && generalBlock(job, source, second)
     }
-    if !job.*.affine {
+    if !job.*.plan.affine {
         // A perspective shrinks more the farther away: the block is
         // sampled as the corner that shrinks most of the image's square of
         // 64 x 64 it lies in needs (the square's, not the block's: the
@@ -1501,7 +1537,7 @@ fn generalBlock(job: *Job, block: Rect) -> bool {
         return false
     }
     const count = @intCast(usize, need.width) * @intCast(usize, need.height)
-    device_module.readRect(job.*.source, need, window.?, @intCast(usize, need.width))
+    device_module.viewRect(source, need, window.?, @intCast(usize, need.width))
     if filter == NEAREST {
         nearestBlock(job, block, need, window.?, out.?)
     } else if filter == BOX || job.*.spanX > SHRINK_FOR_BOX || job.*.spanY > SHRINK_FOR_BOX {
@@ -1518,9 +1554,9 @@ fn generalBlock(job: *Job, block: Rect) -> bool {
         weighRow(window.?, count, weighed.?)
         weighedBlock(job, block, need, weighed.?, sums.?, out.?)
     }
-    const whole = store(job.*.into, block, out.?)
+    store(job, block, out.?)
     scratch.release(pool, mark)
-    return whole
+    return true
 }
 
 // ---------------------------------------------------------------------------
@@ -1528,12 +1564,18 @@ fn generalBlock(job: *Job, block: Rect) -> bool {
 
 // One direction's table of contributions: for each result pixel the first
 // source pixel that makes it, how many do, and the weight of each (they
-// add up to 1), `stride` weights a result pixel.
-const Axis = struct {
-    first: [*]i32
-    count: [*]i32
-    weights: [*]f32
+// add up to 1), `stride` weights a result pixel. Built once and then only
+// read, by any thread.
+pub const Axis = struct {
+    first: @immutable([]const i32)
+    count: @immutable([]const i32)
+    weights: @immutable([]const f32)
     stride: usize
+}
+
+// The weights from place `at` on.
+fn weightsAt(axis: *const Axis, at: usize) -> [*]const f32 {
+    unsafe { return @ptrCast([*]const f32, &axis.*.weights[at]) }
 }
 
 // The most source pixels one result pixel is made of when a result pixel
@@ -1549,8 +1591,8 @@ fn tableStride(filter: u8, step: f64) -> usize {
 // the filter by as much; one that shrinks by more than 2x, and BOX, count
 // each source pixel by the part of it under the result pixel. `clamped`:
 // source pixels before `low` and from `high` on count as the nearest one
-// inside (a picture's edge repeated). False without memory.
-fn buildAxis(pool: *scratch.Pool, axis: *Axis, start: i32, length: usize, scale: f64, shift: f64, filter: u8, clamped: bool, low: i32, high: i32) -> bool {
+// inside (a picture's edge repeated). In memory of `pool`; null without.
+pub fn buildAxis(pool: *scratch.Pool, start: i32, length: usize, scale: f64, shift: f64, filter: u8, clamped: bool, low: i32, high: i32) -> ?@immutable(*const Axis) {
     const step = if scale < 0.0 { -scale } else { scale }
     const boxed = filter == BOX || step > SHRINK_FOR_BOX
     const stretch = if step > 1.0 { step } else { 1.0 }
@@ -1559,11 +1601,8 @@ fn buildAxis(pool: *scratch.Pool, axis: *Axis, start: i32, length: usize, scale:
     const first = scratch.ints(pool, length)
     const count = scratch.ints(pool, length)
     const weights = floats(pool, length * stride)
-    if first == null || count == null || weights == null { return false }
-    axis.*.first = first.?
-    axis.*.count = count.?
-    axis.*.weights = weights.?
-    axis.*.stride = stride
+    const memory = scratch.bytes(pool, @sizeOf(Axis))
+    if first == null || count == null || weights == null || memory == null { return null }
     var index: usize = 0
     while index < length {
         const center = scale * (@floatFromInt(f64, start) + @floatFromInt(f64, index) + 0.5) + shift
@@ -1628,7 +1667,16 @@ fn buildAxis(pool: *scratch.Pool, axis: *Axis, start: i32, length: usize, scale:
         }
         index += 1
     }
-    return true
+    unsafe {
+        const made: *Axis = @ptrCast(*Axis, memory.?)
+        made.* = Axis.{
+            .first = @ptrCast(@immutable([]const i32), first.?[0..length]),
+            .count = @ptrCast(@immutable([]const i32), count.?[0..length]),
+            .weights = @ptrCast(@immutable([]const f32), weights.?[0..length * stride]),
+            .stride = stride,
+        }
+        return @ptrCast(@immutable(*const Axis), made)
+    }
 }
 
 // `count` pixels as alpha and colour times alpha, four floats each.
@@ -1663,7 +1711,7 @@ fn acrossRow(axis: *const Axis, at: usize, width: usize, row: [*]const f32, low:
         var g: f32 = 0.0
         var b: f32 = 0.0
         if to > from {
-            var weight = axis.*.weights + (entry * stride + @intCast(usize, from - first))
+            var weight = weightsAt(axis, entry * stride + @intCast(usize, from - first))
             var pixel = row + @intCast(usize, from - low) * 4
             var left = @intCast(usize, to - from)
             while left > 0 {
@@ -1725,9 +1773,10 @@ fn settleRows(sums: [*]const f32, width: usize, height: usize, out: [*]u32, stri
     }
 }
 
-// One block of the result from the two tables (its columns are the x
-// table's entries from `at_x` on, its rows the y table's from `at_y`).
-fn scaleBlock(job: *Job, block: Rect, xs: *const Axis, ys: *const Axis, at_x: usize, at_y: usize) -> bool {
+// One tile of the result from the two tables (its columns are the x
+// table's entries from `at_x` on, its rows the y table's from `at_y`); one
+// without a source stays blank.
+fn scaleBlock(job: *Work, source: @immutable(*const View), block: Rect, xs: *const Axis, ys: *const Axis, at_x: usize, at_y: usize) -> bool {
     const width = @intCast(usize, block.width)
     const height = @intCast(usize, block.height)
     // The source columns and rows the block is made of.
@@ -1749,14 +1798,12 @@ fn scaleBlock(job: *Job, block: Rect, xs: *const Axis, ys: *const Axis, at_x: us
         if first + ys.*.count[at_y + index] > row1 { row1 = first + ys.*.count[at_y + index] }
         index += 1
     }
-    if !anyTile(job, geom.rect(col0, row0, col1 - col0, row1 - row0)) {
-        return device_module.fill(job.*.into, block, job.*.blank)
-    }
-    const clear = job.*.clear
+    if !device_module.viewTouches(source, geom.rect(col0, row0, col1 - col0, row1 - row0)) { return true }
+    const clear = job.*.plan.clear
     if clear {
         // Transparent where no tile is: what lies outside the tiles'
         // rectangle adds nothing and is not read.
-        const extent = job.*.extent
+        const extent = job.*.plan.extent
         if col0 < extent.x { col0 = extent.x }
         if col1 > extent.x + extent.width { col1 = extent.x + extent.width }
         if row0 < extent.y { row0 = extent.y }
@@ -1787,9 +1834,9 @@ fn scaleBlock(job: *Job, block: Rect, xs: *const Axis, ys: *const Axis, at_x: us
         var rows = @intCast(i32, rows_at_once)
         if rows > row1 - row { rows = row1 - row }
         const batch = geom.rect(col0, row, col1 - col0, rows)
-        const empty = !anyTile(job, batch)
+        const empty = !device_module.viewTouches(source, batch)
         if !empty {
-            device_module.readRect(job.*.source, batch, read.?, wide)
+            device_module.viewRect(source, batch, read.?, wide)
         } else if !clear {
             // Rows of nothing but the default (a mask's, outside its
             // tiles): weighed as any such row read would be (the same
@@ -1797,7 +1844,7 @@ fn scaleBlock(job: *Job, block: Rect, xs: *const Axis, ys: *const Axis, at_x: us
             // all of them.
             index = 0
             while index < wide {
-                weighRow(&job.*.blank, 1, weighed.? + index * 4)
+                weighRow(&job.*.plan.blank, 1, weighed.? + index * 4)
                 index += 1
             }
             acrossRow(xs, at_x, width, weighed.?, col0, col1, line.?)
@@ -1816,60 +1863,144 @@ fn scaleBlock(job: *Job, block: Rect, xs: *const Axis, ys: *const Axis, at_x: us
         row += rows
     }
     settleRows(sums.?, width, height, out.?, width)
-    const whole = store(job.*.into, block, out.?)
+    store(job, block, out.?)
     scratch.release(pool, mark)
-    return whole
+    return true
 }
 
-// All of `area` in two passes, in strips whose tables stay small.
-fn scaleArea(job: *Job, area: Rect) -> bool {
-    const pool = job.*.pool
-    const filter = job.*.filter
-    const scale_x = job.*.inverse.a
-    const scale_y = job.*.inverse.e
-    var strip_w = @intCast(i32, TABLE_WEIGHTS / tableStride(filter, job.*.spanX))
-    var strip_h = @intCast(i32, TABLE_WEIGHTS / tableStride(filter, job.*.spanY))
-    if strip_w < 64 { strip_w = 64 }
-    if strip_h < 64 { strip_h = 64 }
+// One block of a claim made by `plan`: in two passes from the tables,
+// whose first entries are the column `left` and the row `top`, or pixel
+// by pixel without them.
+pub fn drawBlock(job: *device_module.TileJob, source: @immutable(*const View), plan: Plan, xs: ?@immutable(*const Axis), ys: ?@immutable(*const Axis), left: i32, top: i32) -> void {
+    const area = job.block()
+    var own = scratch.local()
+    if own.pool == null {
+        job.fail()
+        return
+    }
+    const pool = own.pool.?
+    const doubles = scratch.doubles(pool, CUT_WORK + 4)
+    const pixels = scratch.words(pool, @intCast(usize, area.width) * @intCast(usize, area.height))
+    if doubles == null || pixels == null {
+        job.fail()
+        return
+    }
+    // (The area by its numbers: a struct read out of the job counts as a
+    // view into it, and what holds one may not reach the working memory.)
+    var work = Work.{ .plan = plan, .pool = pool, .doubles = doubles.?, .spanX = plan.spanX, .spanY = plan.spanY, .area = geom.rect(area.x, area.y, area.width, area.height), .pixels = pixels.?, .drawn = false }
+    var square: Rect = undefined
     var whole = true
-    var x = area.x
-    while whole && x < area.x + area.width {
-        const w = if area.x + area.width - x < strip_w { area.x + area.width - x } else { strip_w }
-        const outer = scratch.mark(pool)
-        var xs: Axis = undefined
-        whole = buildAxis(pool, &xs, x, @intCast(usize, w), scale_x, job.*.inverse.c, filter, false, 0, 0)
-        var y = area.y
-        while whole && y < area.y + area.height {
-            const h = if area.y + area.height - y < strip_h { area.y + area.height - y } else { strip_h }
-            const inner = scratch.mark(pool)
-            var ys: Axis = undefined
-            whole = buildAxis(pool, &ys, y, @intCast(usize, h), scale_y, job.*.inverse.f, filter, false, 0, 0)
-            if whole {
-                var walk = blocksOf(job.*.into.*.x, job.*.into.*.y, geom.rect(x, y, w, h))
-                var block: Rect = undefined
-                while whole && next(&walk, &block) {
-                    whole = scaleBlock(job, block, &xs, &ys, @intCast(usize, block.x - x), @intCast(usize, block.y - y))
-                }
-            }
-            scratch.release(pool, inner)
-            y += h
+    if xs != null && ys != null {
+        var walk = blocksOf(job.originX(), job.originY(), area)
+        while whole && next(&walk, &square) {
+            whole = scaleBlock(&work, source, square, xs.?, ys.?, @intCast(usize, square.x - left), @intCast(usize, square.y - top))
         }
-        scratch.release(pool, outer)
-        x += w
+    } else {
+        // In the image's own squares, not the result device's tiles: what
+        // a perspective decides for a square (generalBlock) is the same
+        // wherever the result device sits and however the area is cut.
+        var walk = blocksOf(0, 0, area)
+        while whole && next(&walk, &square) { whole = generalBlock(&work, source, square) }
+    }
+    if !whole {
+        job.fail()
+    } else if work.drawn {
+        job.write(work.pixels, @intCast(usize, area.width), null, 0)
+    } else {
+        job.fill(plan.blank)
+    }
+}
+
+// All of `area` of `into`, claim after claim (see drawBlock).
+fn drawArea(into: *Device, area: Rect, source: @immutable(*const View), plan: Plan, xs: ?@immutable(*const Axis), ys: ?@immutable(*const Axis), left: i32, top: i32) -> bool {
+    var blocks = device_module.blocksOf(into, area)
+    var whole = true
+    while whole && !device_module.finished(&blocks) {
+        var claim = device_module.claimTiles(into, &blocks, 0)
+        {
+            const jobs = claim.jobs()
+            var index: usize = 0
+            while index < jobs.length {
+                drawBlock(&jobs[index], source, plan, xs, ys, left, top)
+                index += 1
+            }
+        }
+        whole = claim.settle()
     }
     return whole
 }
 
-// Whether the two-pass path's source pixel numbers for `area` stay well
-// inside what an i32 holds.
-fn scaleFits(job: *Job, area: Rect) -> bool {
-    const n = &job.*.inverse
+// The end of the strip of at most `most` pixels from `from` on (up to
+// `end`): on the grid of blocks through `origin`, so that no block is cut
+// in two.
+fn stripEnd(from: i32, end: i32, most: i32, origin: i32) -> i32 {
+    const side = @intCast(i64, device_module.JOB)
+    const line = ((@intCast(i64, from) + @intCast(i64, most) - @intCast(i64, origin)) & -side) + @intCast(i64, origin)
+    if line >= @intCast(i64, end) { return end }
+    return @intCast(i32, line)
+}
+
+// All of `area` in two passes, in strips whose tables stay small.
+fn scaleArea(into: *Device, area: Rect, source: @immutable(*const View), plan: Plan) -> bool {
+    const pool = scratch.common()
+    const side = device_module.JOB
+    var strip_w = @intCast(i32, TABLE_WEIGHTS / tableStride(plan.filter, plan.spanX))
+    var strip_h = @intCast(i32, TABLE_WEIGHTS / tableStride(plan.filter, plan.spanY))
+    if strip_w < side { strip_w = side }
+    if strip_h < side { strip_h = side }
+    var whole = true
+    var x = area.x
+    while whole && x < area.x + area.width {
+        const right = stripEnd(x, area.x + area.width, strip_w, into.*.x)
+        const outer = scratch.mark(pool)
+        const xs = buildAxis(pool, x, @intCast(usize, right - x), plan.inverse.a, plan.inverse.c, plan.filter, false, 0, 0)
+        whole = xs != null
+        var y = area.y
+        while whole && y < area.y + area.height {
+            const bottom = stripEnd(y, area.y + area.height, strip_h, into.*.y)
+            const inner = scratch.mark(pool)
+            const ys = buildAxis(pool, y, @intCast(usize, bottom - y), plan.inverse.e, plan.inverse.f, plan.filter, false, 0, 0)
+            whole = ys != null && drawArea(into, geom.rect(x, y, right - x, bottom - y), source, plan, xs, ys, x, y)
+            scratch.release(pool, inner)
+            y = bottom
+        }
+        scratch.release(pool, outer)
+        x = right
+    }
+    return whole
+}
+
+// Whether `area` can go in two passes: the matrix only scales and moves,
+// does not shrink too much, and the source pixel numbers stay well inside
+// what an i32 holds.
+pub fn scales(plan: *const Plan, area: Rect) -> bool {
+    const n = &plan.*.inverse
+    if !plan.*.affine || plan.*.filter == NEAREST || n.*.b != 0.0 || n.*.d != 0.0 || plan.*.spanX > MOST_SHRINK || plan.*.spanY > MOST_SHRINK { return false }
     const room = FAR - 8.0 * MOST_SHRINK
     const x0 = n.*.a * @floatFromInt(f64, area.x) + n.*.c
     const x1 = n.*.a * @floatFromInt(f64, area.x + area.width) + n.*.c
     const y0 = n.*.e * @floatFromInt(f64, area.y) + n.*.f
     const y1 = n.*.e * @floatFromInt(f64, area.y + area.height) + n.*.f
     return x0 > -room && x0 < room && x1 > -room && x1 < room && y0 > -room && y0 < room && y1 > -room && y1 < room
+}
+
+// How `source` goes under `matrix`, sampled with `filter`. False when the
+// matrix has no inverse.
+pub fn planOf(source: *Device, matrix: *const Matrix, filter: u8, plan: *Plan) -> bool {
+    const n = &plan.*.inverse
+    if !invert(matrix, n) { return false }
+    plan.*.affine = isAffine(n)
+    if plan.*.affine && n.*.i != 1.0 {
+        const i = n.*.i
+        n.* = Matrix.{ .a = n.*.a / i, .b = n.*.b / i, .c = n.*.c / i, .d = n.*.d / i, .e = n.*.e / i, .f = n.*.f / i, .g = 0.0, .h = 0.0, .i = 1.0 }
+    }
+    plan.*.filter = if filter > BOX { BILINEAR } else { filter }
+    plan.*.clear = source.*.defaultPixel >> 24 == 0
+    plan.*.blank = if plan.*.clear && plan.*.filter != NEAREST { 0 } else { source.*.defaultPixel }
+    plan.*.extent = device_module.extent(source)
+    plan.*.spanX = @sqrt(n.*.a * n.*.a + n.*.d * n.*.d)
+    plan.*.spanY = @sqrt(n.*.b * n.*.b + n.*.e * n.*.e)
+    return true
 }
 
 // ---------------------------------------------------------------------------
@@ -1890,57 +2021,21 @@ fn scaleFits(job: *Job, area: Rect) -> bool {
 pub fn resample(source: *Device, into: *Device, matrix: *const Matrix, filter: u8, area: Rect) -> bool {
     if geom.isEmpty(area) { return true }
     if @intFromPtr(source) == @intFromPtr(into) || !sane(area) { return false }
-    var job: Job = undefined
-    if !invert(matrix, &job.inverse) { return false }
-    job.affine = isAffine(&job.inverse)
-    if job.affine && job.inverse.i != 1.0 {
-        const i = job.inverse.i
-        job.inverse = Matrix.{ .a = job.inverse.a / i, .b = job.inverse.b / i, .c = job.inverse.c / i, .d = job.inverse.d / i, .e = job.inverse.e / i, .f = job.inverse.f / i, .g = 0.0, .h = 0.0, .i = 1.0 }
+    var plan: Plan = undefined
+    if !planOf(source, matrix, filter, &plan) { return false }
+    if isTranslation(&plan.inverse) {
+        return moveInto(into, source, area, -@intFromFloat(i32, plan.inverse.c), -@intFromFloat(i32, plan.inverse.f))
     }
-    const pool = scratch.common()
-    if isTranslation(&job.inverse) {
-        return moveInto(into, source, area, -@intFromFloat(i32, job.inverse.c), -@intFromFloat(i32, job.inverse.f), pool)
-    }
-    job.source = source
-    job.into = into
-    job.pool = pool
-    job.filter = if filter > BOX { BILINEAR } else { filter }
-    job.clear = source.*.defaultPixel >> 24 == 0
-    job.blank = if job.clear && job.filter != NEAREST { 0 } else { source.*.defaultPixel }
-    if device_module.tileCount(source) == 0 { return device_module.fill(into, area, job.blank) }
-    var keys = std.ArrayList(u64).init(source.*.allocator)
-    if !device_module.keys(source, &keys) { return false }
-    job.keys = keys.items().pointer
-    job.keyCount = keys.count()
-    job.extent = device_module.extent(source)
-    job.spanX = @sqrt(job.inverse.a * job.inverse.a + job.inverse.d * job.inverse.d)
-    job.spanY = @sqrt(job.inverse.b * job.inverse.b + job.inverse.e * job.inverse.e)
-    if !weightsReady {
-        fillWeights(&cubicWeights, BICUBIC, 4)
-        fillWeights(&lanczosWeights, LANCZOS3, 6)
-        weightsReady = true
-    }
-    const mark = scratch.mark(pool)
-    const work = scratch.doubles(pool, CUT_WORK + 4)
-    if work == null {
-        scratch.release(pool, mark)
-        return false
-    }
-    job.work = work.?
+    if device_module.tileCount(source) == 0 { return device_module.fill(into, area, plan.blank) }
+    const seen = device_module.view(source, plan.extent)
+    if seen == null { return false }
     var whole = true
-    if job.affine && job.filter != NEAREST && job.inverse.b == 0.0 && job.inverse.d == 0.0 && job.spanX <= MOST_SHRINK && job.spanY <= MOST_SHRINK && scaleFits(&job, area) {
-        whole = scaleArea(&job, area)
+    if scales(&plan, area) {
+        whole = scaleArea(into, area, seen.?, plan)
     } else {
-        // In the image's own squares, not the result device's tiles: what
-        // a perspective decides for a square (below) is the same wherever
-        // the result device sits and however the area is cut.
-        var walk = blocksOf(0, 0, area)
-        var block: Rect = undefined
-        while whole && next(&walk, &block) {
-            whole = generalBlock(&job, block)
-        }
+        whole = drawArea(into, area, seen.?, plan, null, null, 0, 0)
     }
-    scratch.release(pool, mark)
+    device_module.dropView(seen.?)
     return whole
 }
 
@@ -2075,19 +2170,20 @@ pub fn scalePixels(source: [*]const u32, sw: usize, sh: usize, sstride: usize, i
     const kind = if filter > BOX { BILINEAR } else { filter }
     const pool = scratch.common()
     const mark = scratch.mark(pool)
-    var xs: Axis = undefined
-    var ys: Axis = undefined
     var band = BATCH_PIXELS / dw
     if band < 1 { band = 1 }
     if band > dh { band = dh }
-    const made = buildAxis(pool, &xs, 0, dw, @floatFromInt(f64, sw) / @floatFromInt(f64, dw), 0.0, kind, true, 0, @intCast(i32, sw)) && buildAxis(pool, &ys, 0, dh, @floatFromInt(f64, sh) / @floatFromInt(f64, dh), 0.0, kind, true, 0, @intCast(i32, sh))
+    const across = buildAxis(pool, 0, dw, @floatFromInt(f64, sw) / @floatFromInt(f64, dw), 0.0, kind, true, 0, @intCast(i32, sw))
+    const down = buildAxis(pool, 0, dh, @floatFromInt(f64, sh) / @floatFromInt(f64, dh), 0.0, kind, true, 0, @intCast(i32, sh))
     const sums = floats(pool, dw * band * 4)
     const line = floats(pool, dw * 4)
     const weighed = floats(pool, sw * 4)
-    if !made || sums == null || line == null || weighed == null {
+    if across == null || down == null || sums == null || line == null || weighed == null {
         scratch.release(pool, mark)
         return false
     }
+    const xs = across.?
+    const ys = down.?
     // A band of result rows at a time: each source row it needs is made
     // as wide as the result and added to the rows it is part of.
     while y < dh {
@@ -2097,20 +2193,20 @@ pub fn scalePixels(source: [*]const u32, sw: usize, sh: usize, sstride: usize, i
             sums.?[index] = 0.0
             index += 1
         }
-        var row0 = ys.first[y]
-        var row1 = row0 + ys.count[y]
+        var row0 = ys.*.first[y]
+        var row1 = row0 + ys.*.count[y]
         index = 1
         while index < rows {
-            const first = ys.first[y + index]
+            const first = ys.*.first[y + index]
             if first < row0 { row0 = first }
-            if first + ys.count[y + index] > row1 { row1 = first + ys.count[y + index] }
+            if first + ys.*.count[y + index] > row1 { row1 = first + ys.*.count[y + index] }
             index += 1
         }
         var row = row0
         while row < row1 {
             weighRow(source + @intCast(usize, row) * sstride, sw, weighed.?)
-            acrossRow(&xs, 0, dw, weighed.?, 0, @intCast(i32, sw), line.?)
-            downInto(sums.?, dw, rows, line.?, row, &ys, y)
+            acrossRow(xs, 0, dw, weighed.?, 0, @intCast(i32, sw), line.?)
+            downInto(sums.?, dw, rows, line.?, row, ys, y)
             row += 1
         }
         settleRows(sums.?, dw, rows, into + y * dstride, dstride)

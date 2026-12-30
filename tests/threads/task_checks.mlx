@@ -1,0 +1,270 @@
+// What a program with tasks says when it breaks, and what the debug runs
+// (MLX_THREAD_CHECK=1) find: tools/check_std_task.sh runs each of these
+// by its name and looks at the report. With a name the program is to end
+// with the crash's status; the quiet ones, and each mistake without the
+// variable, end with 13.
+//
+//   crashed   a task fails a bounds check: the report says that it was a
+//             task and where it was spawned
+//   sizes     a thread of a 64 KiB arena runs a parallel loop of one item
+//             that needs 100 KiB: the full arena's report names its size
+//             and the workers'
+//   value     the address of a value of an ended task is followed
+//   block     a task writes a block after it freed it
+//   turn      Turns.turn() with a task about that reads the turn's values
+//   turns     the same with one that reads older values: no mistake
+//   scope     a task spawned on another thread's scope
+//   arena     an address in another thread's arena that no page has
+//   boundary  blocks freed by a task are the heap's after it: no mistake
+//   forked    a forked child closes a scope one of whose tasks runs on
+//             another thread of its parent: the child ends with a report
+const std = @import("std")
+const crash = @import("std.crash")
+const heap = @import("std.heap")
+const raw = @import("std.task.raw")
+const shared = @import("std.shared")
+const thread = @import("std.thread")
+const pages = @import("../../std/bootstrap/os/pages.mlx")
+const linux = @import("../../std/bootstrap/os/linux.mlx")
+const support = @import("../support/task_raw.mlx")
+
+fn is(given: [*]const u8, name: []const u8) -> bool {
+    var at: usize = 0
+    while at < name.length {
+        if given[at] != name[at] { return false }
+        at += 1
+    }
+    return given[at] == 0
+}
+
+// One scope, one task, joined.
+fn alone(run: raw.Run, context: usize) -> usize {
+    var scope: raw.Scope = undefined
+    unsafe { raw.open(&scope, true, 0) }
+    const value = support.take(&scope, support.spawn(&scope, run, @intFromPtr(&context), 8, 8), 0)
+    unsafe { _ = raw.close(&scope) }
+    return value
+}
+
+// ------------------------------------------------------------------ crashed
+
+fn reachesBeyond(context: usize, into: usize) -> u32 {
+    const values = [2]usize{ 1, 2 }
+    support.put(into, values[support.number(context)])
+    return 0
+}
+
+fn spawnsIt() -> usize { return alone(reachesBeyond, 7) }
+
+// -------------------------------------------------------------------- sizes
+
+noinline fn needs(seed: usize) -> usize {
+    var values: [12800]usize = undefined
+    values[seed] = seed
+    return @intFromPtr(&values) + values[seed]
+}
+
+fn body(context: usize, low: usize, high: usize, into: usize) -> u32 {
+    support.put(context, needs(low))
+    return 0
+}
+
+fn loops(argument: usize) -> void {
+    var range = raw.Range.{ .items = body, .context = argument, .count = 1, .grain = 1, .gathers = 0, .begin = null, .merge = null, .into = 0, .site = 0, .scope = 0, .mistake = 0, .reserved = 0 }
+    unsafe { _ = raw.over(&range) }
+}
+
+fn sizes() -> bool {
+    var word: usize = 0
+    var start = thread.Start.default(loops, @intFromPtr(&word))
+    start.options.arenaSize = 65536
+    var held: thread.RawThread = undefined
+    if unsafe { thread.spawnRawInto(start, &held) } != thread.Spawned.started { return false }
+    held.join()
+    return word != 0
+}
+
+// -------------------------------------------------------------------- value
+
+const Link = struct {
+    next: usize
+    value: usize
+}
+
+// (Its result is the address of a value of its own: what the compiler
+// refuses, kept in an integer.)
+fn leaves(context: usize, into: usize) -> u32 {
+    var second = Link.{ .next = 0, .value = support.number(context) }
+    var first = Link.{ .next = @intFromPtr(&second), .value = 0 }
+    support.put(into, @intFromPtr(&first))
+    return 0
+}
+
+fn follows() -> usize {
+    const first = alone(leaves, 13)
+    unsafe {
+        const next = @ptrFromInt(*const Link, first).*.next
+        return @ptrFromInt(*const Link, next).*.value
+    }
+}
+
+// -------------------------------------------------------------------- block
+
+fn writesLate(context: usize, into: usize) -> u32 {
+    const allocator = heap.allocator()
+    const block = allocator.rawAlloc(96, 8).?
+    allocator.rawFree(block, 96, 8)
+    block[40] = 1
+    support.put(into, 1)
+    return 0
+}
+
+// --------------------------------------------------------------------- turn
+
+fn reads(context: usize, into: usize) -> u32 {
+    support.put(into, support.number(support.number(context)))
+    return 0
+}
+
+fn turns(older: bool) -> bool {
+    var before: [4]usize = undefined
+    before[1] = 13
+    var turn = thread.Turns.begin(false)
+    var after: [4]usize = undefined
+    after[1] = 13
+    // (Both on the arena, the first below the turn's mark.)
+    const place = if older { @intFromPtr(&before[1]) } else { @intFromPtr(&after[1]) }
+    return spawnsAndTurns(&turn, place, older)
+}
+
+noinline fn spawnsAndTurns(turn: *thread.Turns, place: usize, older: bool) -> bool {
+    // (The scope is the caller's to keep: below the mark.)
+    unsafe { raw.open(&outer, true, 0) }
+    var work = raw.Work.{ .run = reads, .context = @intFromPtr(&place), .contextSize = 8, .result = 0, .resultSize = 8, .drop = 0, .dropResult = 0, .site = 0, .reads = if older { 0 } else { 1 } }
+    const task = unsafe { raw.spawn(&outer, &work) }
+    turn.*.turn()
+    const value = support.take(&outer, task, 0)
+    unsafe { _ = raw.close(&outer) }
+    return value == 13 || !older
+}
+
+var outer: raw.Scope = undefined
+
+// -------------------------------------------------------------------- scope
+
+fn spawnsOnIt(argument: usize) -> void {
+    unsafe {
+        const scope = @ptrFromInt(*raw.Scope, argument)
+        var own: raw.Scope = undefined
+        raw.open(&own, true, 0)
+        _ = support.spawn(scope, writesNothing, 0, 0, 8)
+        _ = raw.close(&own)
+    }
+}
+
+fn writesNothing(context: usize, into: usize) -> u32 { return 0 }
+
+fn others() -> bool {
+    var scope: raw.Scope = undefined
+    unsafe { raw.open(&scope, true, 0) }
+    var held: thread.RawThread = undefined
+    if unsafe { thread.spawnRawInto(thread.Start.default(spawnsOnIt, @intFromPtr(&scope)), &held) } != thread.Spawned.started { return false }
+    held.join()
+    unsafe { _ = raw.close(&scope) }
+    return true
+}
+
+// -------------------------------------------------------------------- arena
+
+var hole: @shared(usize) = 0
+
+// (A page taken out of the thread's own arena, far above its values.)
+fn makesHole(argument: usize) -> void {
+    const page = (@arena().0 + 67108864) & ~@intCast(usize, 4095)
+    unsafe { pages.unmap(page, 4096) }
+    @atomicStore(usize, &hole, page, release)
+    while @atomicLoad(usize, &hole, acquire) != 0 { pages.yield() }
+}
+
+fn touches() -> usize {
+    var held: thread.RawThread = undefined
+    if unsafe { thread.spawnRawInto(thread.Start.default(makesHole, 0), &held) } != thread.Spawned.started { return 0 }
+    while @atomicLoad(usize, &hole, acquire) == 0 { pages.yield() }
+    return support.number(@atomicLoad(usize, &hole, acquire))
+}
+
+// ----------------------------------------------------------------- boundary
+
+fn frees(context: usize, into: usize) -> u32 {
+    const allocator = heap.allocator()
+    var round: usize = 0
+    while round < 100 {
+        const block = allocator.rawAlloc(96, 8)
+        allocator.rawFree(block.?, 96, 8)
+        const other = shared.heap.alloc(3000, 8)
+        shared.heap.free(other.?, 3000, 8)
+        round += 1
+    }
+    support.put(into, 13)
+    return 0
+}
+
+fn boundary() -> bool {
+    var round: usize = 0
+    // (One before the first scope: the heap is not guarded yet.)
+    const block = heap.allocator().rawAlloc(64, 8).?
+    while round < 100 {
+        if alone(frees, 0) != 13 { return false }
+        round += 1
+    }
+    heap.allocator().rawFree(block, 64, 8)
+    raw.configure(1, 0)
+    _ = alone(frees, 0)
+    return heap.liveBytes() <= 64
+}
+
+// ------------------------------------------------------------------- forked
+
+var stage: @shared(u32) = 0
+
+fn untilStage2(context: usize, into: usize) -> u32 {
+    @atomicStore(u32, &stage, 1, release)
+    while @atomicLoad(u32, &stage, acquire) != 2 { @pause() }
+    return 0
+}
+
+// The child's exit status.
+fn forked() -> usize {
+    var scope: raw.Scope = undefined
+    unsafe { raw.open(&scope, true, 0) }
+    var context: usize = 0
+    _ = support.spawn(&scope, untilStage2, @intFromPtr(&context), 8, 0)
+    while @atomicLoad(u32, &stage, acquire) == 0 { @pause() }
+    const child = linux.process.fork()
+    if child == 0 {
+        unsafe { _ = raw.close(&scope) }
+        linux.exitGroup(0)
+    }
+    var status: usize = 0
+    _ = linux.process.waitProcess(child, &status, 0)
+    @atomicStore(u32, &stage, 2, release)
+    unsafe { _ = raw.close(&scope) }
+    return status >> 8 & 255
+}
+
+pub fn main(arguments: [][*]const u8) -> u8 {
+    _ = crash.install()
+    if arguments.length < 2 { return 1 }
+    const name = arguments[1]
+    if is(name, "crashed") { return if spawnsIt() == 0 { 13 } else { 2 } }
+    if is(name, "sizes") { return if sizes() { 13 } else { 3 } }
+    if is(name, "value") { return if follows() == 13 { 13 } else { 4 } }
+    if is(name, "block") { return if alone(writesLate, 0) == 1 { 13 } else { 5 } }
+    if is(name, "turn") { return if turns(false) { 13 } else { 6 } }
+    if is(name, "turns") { return if turns(true) { 13 } else { 7 } }
+    if is(name, "scope") { return if others() { 13 } else { 8 } }
+    if is(name, "arena") { return @intCast(u8, touches() % 2) }
+    if is(name, "forked") { return if forked() == 1 { 13 } else { 10 } }
+    if is(name, "boundary") { return if boundary() { 13 } else { 9 } }
+    return 1
+}

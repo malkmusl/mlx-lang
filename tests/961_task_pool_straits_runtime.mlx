@@ -1,0 +1,460 @@
+// The task pool in straits, by its raw interface (std/src/task/raw.mlx;
+// docs/internals/threads/G3-MODELS.md, SMART-RUNTIME.md 2.3):
+//   - a thief stopped between its two compare-exchanges, after which its
+//     job is joined, the scope gone and the record another job's, thousands
+//     of times over: it runs nothing, and the job that has the record then
+//     is run once;
+//   - entries of jobs their joiner took, left in a worker's deque: neither
+//     its next look into it nor its help runs one again;
+//   - a joiner too deep in its stack to help, on the main thread whatever
+//     its stack's limit and wherever its first scope opened, and on a
+//     worker: it runs nothing but the job it joins;
+//   - a job queued while a worker is on its way from the join's look
+//     around to its park: another worker comes in its place;
+//   - no memory for a thread: every task runs at its spawn, and workers
+//     come again when there is some; none for the record of a loop's half:
+//     the loop goes on whole.
+const raw = @import("std.task.raw")
+const crash = @import("std.crash")
+const tasks = @import("./support/task_raw.mlx")
+const linux = @import("../std/bootstrap/os/linux.mlx")
+const time = @import("../std/bootstrap/time.mlx")
+
+const process = linux.process
+const SYS_alarm: usize = 37
+
+// Whether `word` reaches `count` within thirty seconds.
+fn comes(word: @shared(*u32), count: u32) -> bool {
+    const until = time.monotonicNanoseconds() + 30000000000
+    while @atomicLoad(u32, word, acquire) < count {
+        if time.monotonicNanoseconds() > until { return false }
+        _ = time.sleepNanoseconds(1000)
+    }
+    return true
+}
+
+// ---------------------------------------------------------- a stopped thief
+
+// 0: thieves pass; 1: the next one stops here; 2: it has stopped, with
+// `heldEntry`; 3: it may go, and says 4 when it does.
+var hold: @shared(u32) = 0
+var heldEntry: @shared(u64) = 0
+var lastEntry: @shared(u64) = 0
+
+fn stops(entry: u64) -> void {
+    @atomicStore(u64, &lastEntry, entry, release)
+    if !@cmpxchgStrong(u32, &hold, 1, 2, acq_rel, monotonic).0 { return }
+    @atomicStore(u64, &heldEntry, entry, release)
+    while @atomicLoad(u32, &hold, acquire) != 3 { @pause() }
+    @atomicStore(u32, &hold, 4, release)
+}
+
+var ran: @shared(u32) = 0
+var ranThrough: @shared(u64) = 0
+
+fn counts(context: usize, result: usize) -> u32 {
+    if tasks.number(context) == 77 { @atomicStore(u64, &ranThrough, @atomicLoad(u64, &lastEntry, acquire), release) }
+    _ = @atomicRmw(u32, &ran, add, 1, acq_rel)
+    tasks.put(result, tasks.number(context) * 3 + 1)
+    return 0
+}
+
+// One job a thief has the entry of and no claim to; joined here, its
+// scope closed, its record used by others.
+noinline fn underThief(number: usize) -> bool {
+    var scope: raw.Scope = undefined
+    unsafe { raw.open(&scope, true, 0) }
+    var context = number
+    const task = tasks.spawn(&scope, counts, @intFromPtr(&context), 8, 8)
+    if !comes(&hold, 2) { return false }
+    // (The entry is off the deque: the join claims the job by its word.)
+    const right = tasks.take(&scope, task, 0) == number * 3 + 1
+    return unsafe { raw.close(&scope) } == 0 && right && @atomicLoad(u64, &heldEntry, acquire) == task.entry
+}
+
+fn stoppedThief() -> usize {
+    raw.configure(1, 0)
+    raw.limit(1)
+    raw.holdThieves(stops)
+    var round: usize = 0
+    while round < 40 {
+        @atomicStore(u32, &ran, 0, release)
+        @atomicStore(u32, &hold, 1, release)
+        if !underThief(round) { return 1 }
+        // (The stopped one is the pool's only worker, and counts as one
+        // that looks: these run at their joins.)
+        var one: usize = 0
+        var scope: raw.Scope = undefined
+        unsafe { raw.open(&scope, true, 0) }
+        while one < 3000 {
+            var context = one
+            if tasks.take(&scope, tasks.spawn(&scope, counts, @intFromPtr(&context), 8, 8), 0) != one * 3 + 1 { return 2 }
+            one += 1
+        }
+        // The record once more, its job queued as the thief goes on: its
+        // claim is of another generation.
+        var context: usize = 77
+        const task = tasks.spawn(&scope, counts, @intFromPtr(&context), 8, 8)
+        if task.entry & 0xFFFFFFFF != @atomicLoad(u64, &heldEntry, acquire) & 0xFFFFFFFF { return 3 }
+        @atomicStore(u32, &hold, 3, release)
+        // (Not joined here in half of the rounds: the thief comes back for
+        // its entry.)
+        if round % 2 == 0 && (!comes(&ran, 3002) || @atomicLoad(u64, &ranThrough, acquire) != task.entry) { return 4 }
+        if tasks.take(&scope, task, 0) != 232 { return 5 }
+        if unsafe { raw.close(&scope) } != 0 { return 6 }
+        if !comes(&hold, 4) { return 8 }
+        if @atomicLoad(u32, &ran, acquire) != 3002 { return 7 }
+        round += 1
+    }
+    raw.holdThieves(null)
+    return 0
+}
+
+// ----------------------------------------------------------- entries left
+
+var gone: @shared(u32) = 0
+
+// Begun by the other worker; ends when its parent has joined the rest
+// and helps, here with whatever its deque holds.
+fn outlasts(context: usize, result: usize) -> u32 {
+    @atomicStore(u32, &stage, 1, release)
+    _ = comes(&gone, 1)
+    _ = tasks.spin(1, 2000)
+    return 0
+}
+
+// Three jobs joined in the order of their spawns: the first two are
+// claimed by their words, and their entries stay below the third's.
+fn leaves(context: usize, result: usize) -> u32 {
+    var scope: raw.Scope = undefined
+    unsafe { raw.open(&scope, true, 0) }
+    var other: raw.Task = undefined
+    const helps = tasks.number(context) % 2 == 0
+    if helps {
+        other = tasks.spawn(&scope, outlasts, 0, 0, 0)
+        _ = comes(&stage, 1)
+    }
+    var held: [3]raw.Task = undefined
+    var one: usize = 0
+    while one < 3 {
+        var number = one
+        held[one] = tasks.spawn(&scope, counts, @intFromPtr(&number), 8, 8)
+        one += 1
+    }
+    one = 0
+    while one < 3 {
+        if tasks.take(&scope, held[one], 0) != one * 3 + 1 { @atomicStore(u32, &ran, 1000, release) }
+        one += 1
+    }
+    @atomicStore(u32, &gone, 1, release)
+    if helps { unsafe { _ = raw.join(&scope, other) } }
+    unsafe { return raw.close(&scope) }
+}
+
+fn entriesLeft() -> usize {
+    raw.configure(2, 0)
+    raw.limit(2)
+    var round: usize = 0
+    while round < 400 {
+        @atomicStore(u32, &ran, 0, release)
+        @atomicStore(u32, &gone, 0, release)
+        @atomicStore(u32, &stage, 0, release)
+        var scope: raw.Scope = undefined
+        unsafe { raw.open(&scope, true, 0) }
+        const task = tasks.spawn(&scope, leaves, @intFromPtr(&round), 8, 0)
+        while raw.state(task) != raw.DONE { _ = time.sleepNanoseconds(1000) }
+        // (The worker looks into its deque after the job.)
+        _ = time.sleepNanoseconds(20000)
+        if unsafe { raw.close(&scope) } != 0 { return 11 }
+        if @atomicLoad(u32, &ran, acquire) != 3 { return 12 }
+        round += 1
+    }
+    return 0
+}
+
+// ------------------------------------------------------------- deep stacks
+
+const SYS_prlimit64: usize = 302
+const RLIMIT_STACK: usize = 3
+
+var busy: @shared(u32) = 0
+var ranOn: @shared(u32) = 0
+var deepRan: @shared(u32) = 0
+
+// At least `bytes` of stack below the caller, then `then`.
+noinline fn below(floor: usize, then: fn() -> usize) -> usize {
+    if @frameAddress() <= floor { return then() }
+    return below(floor, then) +% 1 -% 1
+}
+
+fn nothing() -> usize { return 1 }
+
+// Needs 400 KiB of stack.
+fn needsStack(context: usize, result: usize) -> u32 {
+    @atomicStore(u32, &ranOn, @intCast(u32, raw.index()), release)
+    _ = below(@frameAddress() - 409600, nothing)
+    @atomicStore(u32, &deepRan, 1, release)
+    return 0
+}
+
+fn staysBusy(context: usize, result: usize) -> u32 {
+    @atomicStore(u32, &busy, 1, release)
+    _ = time.sleepNanoseconds(3000000)
+    return 0
+}
+
+// Joins a job that runs on the pool's one worker, with another queued
+// that its own stack has no room for.
+fn joinsDeep() -> usize {
+    raw.configure(1, 0)
+    raw.limit(1)
+    @atomicStore(u32, &busy, 0, release)
+    @atomicStore(u32, &deepRan, 0, release)
+    var scope: raw.Scope = undefined
+    unsafe { raw.open(&scope, true, 0) }
+    const first = tasks.spawn(&scope, staysBusy, 0, 0, 0)
+    if !comes(&busy, 1) { return 2 }
+    _ = tasks.spawn(&scope, needsStack, 0, 0, 0)
+    if unsafe { raw.join(&scope, first) } != raw.DONE { return 3 }
+    // (Not joined before it ran: a join runs its own job at any depth.)
+    if !comes(&deepRan, 1) { return 4 }
+    if @atomicLoad(u32, &ranOn, acquire) != 0 { return 5 }
+    unsafe { _ = raw.close(&scope) }
+    return 0
+}
+
+// In a child, whose main thread is this one, before the test's first
+// scope: a stack of 1 MiB. `shallow`: a scope was open far up before.
+fn mainsStack(shallow: bool) -> usize {
+    const child = process.fork()
+    if child == 0 {
+        var limit: [2]usize = [2]usize{ 1048576, 1048576 }
+        if unsafe { linux.syscall4(SYS_prlimit64, 0, RLIMIT_STACK, @intFromPtr(&limit), 0) } != 0 { linux.exitGroup(1) }
+        if shallow {
+            var scope: raw.Scope = undefined
+            unsafe {
+                raw.open(&scope, true, 0)
+                _ = raw.close(&scope)
+            }
+        }
+        linux.exitGroup(below(@frameAddress() - 800000, joinsDeep))
+    }
+    var status: usize = 0
+    if process.waitProcess(child, &status, 0) != child { return 9 }
+    // (A signal: the stack ran out.)
+    return if status & 127 != 0 { 8 } else { status >> 8 & 255 }
+}
+
+// ------------------------------------------------- queued around a park
+
+var stage: @shared(u32) = 0
+var late: @shared(u32) = 0
+
+fn begins(context: usize, result: usize) -> u32 {
+    @atomicStore(u32, &stage, 3, release)
+    return 0
+}
+
+// Begun by one worker; when the other is in its join, and before it can
+// have parked, queues a job that this one does not come to.
+fn queuesThird(context: usize, result: usize) -> u32 {
+    @atomicStore(u32, &stage, 1, release)
+    while @atomicLoad(u32, &stage, acquire) != 2 { @pause() }
+    _ = tasks.spin(tasks.number(context), tasks.number(context) % 8 * 300)
+    var scope: raw.Scope = undefined
+    unsafe { raw.open(&scope, true, 0) }
+    _ = tasks.spawn(&scope, begins, 0, 0, 0)
+    if !comes(&stage, 3) { @atomicStore(u32, &late, 1, release) }
+    return unsafe { raw.close(&scope) }
+}
+
+var seed: usize = 0
+
+fn joinsInside() -> usize {
+    var scope: raw.Scope = undefined
+    unsafe { raw.open(&scope, true, 0) }
+    const task = tasks.spawn(&scope, queuesThird, @intFromPtr(&seed), 8, 0)
+    while @atomicLoad(u32, &stage, acquire) != 1 { @pause() }
+    @atomicStore(u32, &stage, 2, release)
+    unsafe {
+        _ = raw.join(&scope, task)
+        return @intCast(usize, raw.close(&scope))
+    }
+}
+
+// (Deep in a worker's 8 MiB, so that its join helps with nothing.)
+fn joinsQueuer(context: usize, result: usize) -> u32 { return @intCast(u32, below(@frameAddress() - 6500000, joinsInside)) }
+
+fn aroundPark() -> usize {
+    raw.configure(2, 0)
+    raw.limit(4)
+    var round: usize = 0
+    while round < 400 {
+        @atomicStore(u32, &stage, 0, release)
+        seed = round
+        var scope: raw.Scope = undefined
+        unsafe { raw.open(&scope, true, 0) }
+        const task = tasks.spawn(&scope, joinsQueuer, 0, 0, 0)
+        while raw.state(task) != raw.DONE {
+            if raw.state(task) == raw.FAILED { return 21 }
+            _ = time.sleepNanoseconds(1000)
+        }
+        if unsafe { raw.close(&scope) } != 0 { return 22 }
+        if @atomicLoad(u32, &late, acquire) != 0 { return 23 }
+        round += 1
+    }
+    return 0
+}
+
+// ------------------------------------------------------------- no memory
+
+const RLIMIT_AS: usize = 9
+const EVERY: usize = 18446744073709551615
+
+// The bytes the process has mapped: /proc/self/statm's first number, in
+// pages.
+fn mapped() -> usize {
+    var text: [64]u8 = undefined
+    const file = linux.open("/proc/self/statm\x00".pointer, 0, 0)
+    if file < 0 { return 0 }
+    const got = linux.read(file, unsafe { @ptrCast([*]u8, &text) }, 63)
+    linux.close(file)
+    var pages: usize = 0
+    var at: usize = 0
+    while got > 0 && at < @bitCast(usize, got) && text[at] >= 48 && text[at] <= 57 {
+        pages = pages * 10 + @intCast(usize, text[at] - 48)
+        at += 1
+    }
+    return pages * 4096
+}
+
+// `beyond` bytes more than now, or all. (std says "out of memory" on the
+// errors each time; those lines are not this test's.)
+var errors: isize = -1
+
+fn mayMap(beyond: usize) -> bool {
+    if errors < 0 { errors = linux.dup(2) }
+    const quiet = if beyond == EVERY { errors } else { linux.open("/dev/null\x00".pointer, 1, 0) }
+    if quiet < 0 { return false }
+    _ = linux.dup2(quiet, 2)
+    if beyond != EVERY {
+        linux.close(quiet)
+        // (The main thread's stack grows by new pages: a megabyte of
+        // them now, while they are to be had.)
+        _ = below(@frameAddress() - 1000000, nothing)
+    }
+    var limit: [2]usize = [2]usize{ if beyond == EVERY { EVERY } else { mapped() + beyond }, EVERY }
+    return unsafe { linux.syscall4(SYS_prlimit64, 0, RLIMIT_AS, @intFromPtr(&limit), 0) } == 0
+}
+
+// Long enough that a pool wants a worker for each that is queued.
+fn sleeps(context: usize, result: usize) -> u32 {
+    _ = time.sleepNanoseconds(200000)
+    tasks.put(result, tasks.number(context) * 3 + 1)
+    return 0
+}
+
+fn many(count: usize) -> bool {
+    var right = true
+    var one: usize = 0
+    while one < count {
+        var scope: raw.Scope = undefined
+        unsafe { raw.open(&scope, true, 0) }
+        var held: [16]raw.Task = undefined
+        var each: usize = 0
+        while each < 16 {
+            var context = one + each
+            held[each] = tasks.spawn(&scope, sleeps, @intFromPtr(&context), 8, 8)
+            each += 1
+        }
+        each = 0
+        while each < 16 {
+            if tasks.take(&scope, held[each], 0) != (one + each) * 3 + 1 { right = false }
+            each += 1
+        }
+        if unsafe { raw.close(&scope) } != 0 { right = false }
+        one += 1
+    }
+    return right
+}
+
+fn noThreads() -> usize {
+    var figures: raw.Figures = undefined
+    raw.configure(2, 100000)
+    const until = time.monotonicNanoseconds() + 30000000000
+    while true {
+        raw.figures(&figures)
+        if figures.threads == 0 { break }
+        if time.monotonicNanoseconds() > until { return 30 }
+        _ = time.sleepNanoseconds(100000)
+    }
+    // (Two workers' stacks and arenas are kept from before; a third would
+    // be a new mapping.)
+    raw.configure(8, 100000000)
+    raw.limit(8)
+    const before = figures
+    if !mayMap(4000000) { return 31 }
+    const began = time.monotonicNanoseconds()
+    const right = many(20)
+    raw.figures(&figures)
+    if !mayMap(EVERY) { return 32 }
+    if !right { return 33 }
+    if figures.refusals == before.refusals { return 34 }
+    // (Asked again after a millisecond, not at each of 320 spawns.)
+    if figures.refusals - before.refusals > (time.monotonicNanoseconds() - began) / 1000000 + 1 { return 37 }
+    if !many(20) { return 35 }
+    raw.figures(&figures)
+    return if figures.starts == before.starts { 36 } else { 0 }
+}
+
+// Each part of the loop gathers into 40,000 bytes, a mapping of its own.
+const GATHERED: usize = 40000
+
+fn sums(context: usize, low: usize, high: usize, into: usize) -> u32 {
+    var at = low
+    while at < high {
+        tasks.put(into, tasks.number(into) + at)
+        _ = tasks.spin(at, 300)
+        at += 1
+    }
+    return 0
+}
+
+fn empty(context: usize, into: usize) -> void { tasks.put(into, 0) }
+
+fn joined(context: usize, into: usize, from: usize) -> void { tasks.put(into, tasks.number(into) + tasks.number(from)) }
+
+fn noRecords() -> usize {
+    raw.configure(2, 1000000000)
+    raw.limit(2)
+    var gathered: [5000]usize = undefined
+    var round: usize = 0
+    while round < 20 {
+        const short = round % 2 == 1
+        if short && !mayMap(0) { return 40 }
+        var range = raw.Range.{ .items = sums, .context = 0, .count = 20000, .grain = 10, .gathers = GATHERED, .begin = empty, .merge = joined, .into = @intFromPtr(&gathered), .site = 0, .scope = 0, .mistake = 0, .reserved = 0 }
+        const mistake = unsafe { raw.over(&range) }
+        if short && !mayMap(EVERY) { return 41 }
+        if mistake != 0 || gathered[0] != 199990000 { return 42 }
+        round += 1
+    }
+    return 0
+}
+
+pub fn main() -> u8 {
+    _ = crash.install()
+    // (What hangs ends by SIGALRM.)
+    _ = unsafe { linux.syscall1(SYS_alarm, 240) }
+    // (First: the main thread's stack is looked at when its first scope
+    // opens.)
+    var part = mainsStack(true)
+    if part == 0 { part = mainsStack(false) }
+    if part != 0 { return @intCast(u8, 150 + part) }
+    part = stoppedThief()
+    if part == 0 { part = entriesLeft() }
+    if part == 0 { part = aroundPark() }
+    if part == 0 { part = noThreads() }
+    if part == 0 { part = noRecords() }
+    if part != 0 { return @intCast(u8, 140 + part) }
+    return 13
+}

@@ -437,7 +437,10 @@ tests/threads/e6007_dropped_at_end.mlx:18:18: error: MLX-E6007: a borrow of `gua
 
 The last one is a view of what a mutex guards, returned by the function
 that locked: the guard's drop unlocks, so return the value
-(`guard.read().*`), or the guard itself (`return @move(guard)`).
+(`guard.read().*`), or the guard itself (`return @move(guard)`). The same
+holds for a view of what a parameter given by value owns, in whatever
+shape holds it (`tests/threads/e6007_return_byvalue_param.mlx`): take a
+pointer to the owner instead, or give the owner back.
 
 A call that passes a borrow to a function that keeps it is found on the
 lowered program (`compiler/selfhost/ir/thread_check.mlx`, on what the
@@ -466,7 +469,22 @@ tests/threads/e6008_same_call.mlx:25:9: error: MLX-E6008: `list` is borrowed twi
 tests/threads/e6008_change_by_value.mlx:35:13: error: MLX-E6008: `list` is changed through `writer` while `view`, a view into it, is in use
 tests/threads/e6008_given_back.mlx:23:12: error: MLX-E6008: `list` is changed by a `defer` that runs after this borrow of it is returned
 tests/threads/e6008_given_back.mlx:69:14: error: MLX-E6008: `list` is changed by the drop of `clearing` while `view`, a view into it, is in use
+tests/threads/e6008_for_operand_changed.mlx:13:20: error: MLX-E6008: `list` is changed while a `for` goes over a view into it
+tests/threads/e6008_operand_changed.mlx:44:19: error: MLX-E6008: `list` is changed by one operand of the expression in which another borrows it
+tests/threads/e6008_plain_context.mlx:33:10: error: MLX-E6008: `context` is changed while `view`, a view into it, is in use
 ```
+
+The last three have no second name for the list. A `for` holds the view it
+goes over until its last turn: collect what is to be added and add it
+after the loop. The operands of one expression are held beside each other,
+so `list.items()[grow(&list)]` would index what `grow` gave back: bind the
+number first (`const at = grow(&list)`), then take the view. And a plain
+struct that holds a list's address (`const Context = struct { list:
+*List(u64) }`) lets whoever is given it change the list, by value or by a
+`*const Context`: `wipe(context)` under a view of `context.*.list.*` is a
+change of the list. A struct that only reads holds the `*const List(u64)`,
+and is given away beside a view
+(`tests/threads/borrow_plain_context_runtime.mlx`).
 
 It is also what a module-level value of a class-qualified type gets when
 it is moved, assigned anew or deinitialized: it stays where it is as long
@@ -486,6 +504,61 @@ a `[]const u64` are stored where they are wanted
 The way out of a refusal is to end the borrow first: declare the view in a block of
 its own, or after the change. `tests/run_borrows.sh` holds every place
 and message of the fixtures.
+
+## `MLX-E4016` (`InvalidBlockUse`) and `MLX-E6009` (`InvalidCapture`): blocks
+
+A block (`list.each |x| { ... }`; `spec/00-language/blocks.xml`) runs
+while the function it is given to runs, on the locals of the function it
+stands in. `MLX-E4016` is said where it could live longer than that, or
+be somewhere no call takes one:
+
+```text
+tests/threads/e4016_store_block.mlx:7:11: error: MLX-E4016: a block cannot be stored: it is called, or given to a function that takes one, while the call it was written for runs
+tests/threads/e4016_store_block.mlx:20:14: error: MLX-E4016: a block cannot be compared
+tests/threads/e4016_store_block.mlx:28:45: error: MLX-E4016: the block `body` is used as a value: a block is called, or given to a parameter that takes one
+tests/threads/e4016_block_type.mlx:5:4: error: MLX-E4016: a block cannot be returned
+tests/threads/e4016_block_type.mlx:9:12: error: MLX-E4016: a `@Task` parameter can be declared only by std.task's primitives
+tests/threads/e4016_block_takes_block.mlx:3:16: error: MLX-E4016: a block type cannot take a block
+tests/threads/e4016_block_to_plain_fn.mlx:12:10: error: MLX-E4016: `once` takes no block here
+tests/threads/e4016_break_out_of_block.mlx:13:25: error: MLX-E4016: `break` would leave the block: only `return` does
+```
+
+`takes no block here` is also what a call says whose next line was meant
+as a statement of its own: `f(x) {` gives the block to `f`. A function
+pointer that is to be kept is an `fn`, with what it needs in an argument.
+To stop a walk early, end each run with `return` and keep the answer in a
+`var` of the function around the block, or write the loop.
+
+`MLX-E6009`: a block may run more than once, so it gives away nothing it
+captured:
+
+```text
+tests/threads/e6009_block_moves_capture.mlx:15:17: error: MLX-E6009: `b` cannot be moved, assigned or deinitialized in a block that may run more than once
+```
+
+Declare the value in the block, or move it before or after the call.
+
+A literal that does not have the shape its block type gives it is
+`MLX-E4001`, and so is a type parameter that the arguments of the call
+do not say:
+
+```text
+tests/threads/e4001_block_shape.mlx:8:9: error: MLX-E4001: the block is given 1 value, and the literal has 2 parameters
+tests/threads/e4001_block_shape.mlx:10:10: error: MLX-E4001: the block is given a `u32` here, and this says `u8`
+tests/threads/e4001_block_shape.mlx:12:23: error: MLX-E4001: this block gives a value, and its body ends without one
+```
+
+What a block does with the borrows around it is `MLX-E6008`, and an
+address it is given and keeps is `MLX-E6007`, as above: a block that
+changes the list it walks is a second borrow in the argument list of the
+call.
+
+```text
+tests/threads/e6008_list_each_changes_list.mlx:11:10: error: MLX-E6008: `list` is borrowed twice in one argument list, once to be changed
+tests/threads/e6007_block_keeps_parameter.mlx:28:33: error: MLX-E6007: a borrow of `x` cannot be stored in `kept`: a borrow is bound where it is declared
+```
+
+`tests/run_blocks.sh` holds every place and message of the fixtures.
 
 ## `MLX-E7004` (`UnsafeOperationOutsideUnsafeBlock`): pointer casts outside unsafe
 
@@ -582,7 +655,8 @@ becomes `MLX-E6002`, or `MLX-E6001` for the move states. The rules of
 `--report=ownership` are `copy`, `drop`, `deinit`, `assign`, `moved`,
 `loop`, `try`, `defer`, `bitcast`, `atomic` (`MLX-W7005`, below) and `limit` (a function with more than
 96 non-copyable bindings at once, or loops nested deeper than 32: the
-rules say where they stop following, `tests/threads/e6002_binding_limit.mlx`);
+rules say where they stop following, `tests/threads/e6002_binding_limit.mlx`)
+and `generic` (the body of a generic function that was not read, below);
 a line `deinit-move PLACE
 FUNCTION` is no warning but an explicit `x.deinit()` on a whole local,
 which is a move of `x` from now on (the automatic drop no longer follows
@@ -590,6 +664,22 @@ it, so the program's code changes there). `tools/check_copies.sh` counts
 both over every program of `build.mlx`. The fixtures are
 `tests/threads/e6002_*.mlx` and `e6001_*.mlx`, each with its places and
 messages in `tests/run_ownership.sh`.
+
+The body of a generic function is read once for each instance, with the
+instance's types, when the lowering makes it; a place in it is said once
+(`tests/threads/e6001_generic_double_move.mlx`, `e6002_generic_copy.mlx`,
+`w6002_generic_body.mlx`). A compile with `--raw-boundary=count` reads
+only the instances a class-qualified type takes part in, and says which
+of the others handle a value with one owner
+(`tests/threads/w6002_generic_unread.mlx`):
+
+```text
+tests/threads/w6002_generic_unread.mlx:13:4: warning: MLX-W6002: the body of `pass` is not checked for moves and copies in this compile: with this instance's types it handles a value of `Owner`, which has one owner
+```
+
+A whole array, optional, error union or tuple of class-qualified owners is
+copied no more than one of them (`MLX-E6002`,
+`tests/threads/e6002_container_of_owners.mlx`): give it on with `@move`.
 
 What the compiler refused before stays an error. A use of a binding
 after its `@move` that the path states refuse too is `MLX-E6001` with
@@ -754,11 +844,11 @@ them.
 
 | Code | Refused | Fixtures |
 | --- | --- | --- |
-| `MLX-E7007` | a `@shared` place read, assigned or copied outside an atomic, also what a `@shared(*T)` points at; an atomic load, store or compare-exchange of an `@owned` word | `e7007_shared_direct.mlx`, `e7007_shared_copy.mlx`, `e7007_owned_atomic_load.mlx`, `e7007_shared_view.mlx` (an address in a place, read to reach what is behind it), `e7007_shared_generic.mlx` (in a generic function's body) |
+| `MLX-E7007` | a `@shared` place read, assigned or copied outside an atomic, also what a `@shared(*T)` points at; an atomic load, store or compare-exchange of an `@owned` word | `e7007_shared_direct.mlx`, `e7007_shared_copy.mlx`, `e7007_owned_atomic_load.mlx`, `e7007_shared_view.mlx` (an address in a place, read to reach what is behind it), `e7007_shared_generic.mlx` (in a generic function's body), `e7007_const_shared_local_read.mlx` (a local `const` of a `@shared` type) |
 | `MLX-E7009` | a write through an `@immutable` address; an `@owned` address (a field, a tuple's part, an element, what an address points at) read through a `const` path and then written | `e7009_write_immutable.mlx`, `e7009_owned_through_const.mlx`, `e7010_generic.mlx` |
-| `MLX-E7010` | a class conversion the table does not have; an `undefined` class-qualified address; an `undefined` pointer to a sealed or class-qualified type | `e7010_immutable_to_mut.mlx`, `e7010_local_to_immutable.mlx`, `e7010_constant_unknown.mlx` (a constant without static memory), `e7010_owned_undefined.mlx`, `e7010_undefined_pointer_to_sealed.mlx`, `e7010_generic.mlx` (the conversions and the store through an `@immutable` address in a generic function's body) |
-| `MLX-E7011` | a LOCAL address behind a qualified one or in a `@shared` place; a `@shared` place in a module `const`; a module-level owner; a `@local` type as a field; a class-qualified union member, many-pointer or container element | `e7011_shared_holds_local.mlx`, `e7011_shared_in_const.mlx`, `e7011_owned_pointee_local.mlx`, `e7011_global_owner.mlx`, `e7011_guard_in_field.mlx`, `e7011_union_member.mlx`, `e7011_owned_many_pointer.mlx`, `e7011_container_element.mlx` |
-| `MLX-E7013` | a sealed type's literal, field, `undefined` value or non-`pub` method outside its home; an unchecked index into a `[*]T` of one | `e7013_sealed_literal.mlx`, `e7013_sealed_undefined.mlx`, `e7013_sealed_method.mlx`, `e7013_sealed_generic.mlx` (the same rules in a generic function's body, which the lowering holds with sema's checks), `e7013_many_pointer_index.mlx`, `e7013_shared_allocator_literal.mlx` (the home of the first four is `tests/threads/support/sealed/vault.mlx` with `vault/inner.mlx`) |
+| `MLX-E7010` | a class conversion the table does not have; an `undefined` class-qualified address; an `undefined` pointer to a sealed or class-qualified type, or `undefined` for a value that holds one | `e7010_immutable_to_mut.mlx`, `e7010_local_to_immutable.mlx`, `e7010_constant_unknown.mlx` (a constant without static memory), `e7010_owned_undefined.mlx`, `e7010_undefined_pointer_to_sealed.mlx`, `e7010_undefined_holder.mlx` (at any depth, and beyond the depth the compiler looks through), `e7010_generic.mlx` (the conversions and the store through an `@immutable` address in a generic function's body) |
+| `MLX-E7011` | a LOCAL address behind a qualified one or in a `@shared` place; a `@shared` place in a module `const`; a module-level owner; a `@local` type as a field; a class-qualified union member, many-pointer or container element; a container element that holds a pointer to a class-qualified type | `e7011_shared_holds_local.mlx`, `e7011_shared_in_const.mlx`, `e7011_owned_pointee_local.mlx`, `e7011_global_owner.mlx`, `e7011_guard_in_field.mlx`, `e7011_union_member.mlx`, `e7011_owned_many_pointer.mlx`, `e7011_container_element.mlx`, `e7011_container_of_sealed_pointers.mlx`, `e7011_container_late.mlx` (a container only the lowering makes) |
+| `MLX-E7013` | a sealed type's literal, field, `undefined` value or non-`pub` method outside its home; an unchecked index into a `[*]T` of one, or of a T that holds a pointer to one | `e7013_sealed_literal.mlx`, `e7013_sealed_undefined.mlx`, `e7013_sealed_method.mlx`, `e7013_sealed_generic.mlx` (the same rules in a generic function's body, which the lowering holds with sema's checks), `e7013_many_pointer_index.mlx`, `e7013_many_pointer_of_sealed_pointers.mlx`, `e7013_shared_allocator_literal.mlx` (the home of the first four is `tests/threads/support/sealed/vault.mlx` with `vault/inner.mlx`) |
 | `MLX-W7005` | an atomic write through a `*const T` that is not shared (the rule `atomic` of `--report=ownership`, counted by `tools/check_copies.sh`) | `w7005_atomic_through_const.mlx` |
 
 `e6002_class_qualified.mlx` holds the copy rule, the drop rule and the move
@@ -768,9 +858,131 @@ found: `MLX-W6002` for the types that exist). `global_init_refused.mlx` holds wh
 module-level initializer through `init` does not take (`MLX-E9001`), and
 `global_init_runtime.mlx` what it does. The accepted programs run and exit
 13: `shared_atomic_runtime.mlx` (atomics on `&place`, a `const` struct
-changed through `*const`), `thread_class_runtime.mlx` (`@threadClass`,
-`@isSendable`), `sealed_home_runtime.mlx` (a sealed type used through its
+changed through `*const`), `const_shared_local_runtime.mlx` (a local
+`const` of a `@shared` type is a place), `thread_class_runtime.mlx` and
+`thread_class_mixed_runtime.mlx` (`@threadClass`, `@isSendable`),
+`undefined_plain_holder_runtime.mlx` (what may still be `undefined`), `sealed_home_runtime.mlx` (a sealed type used through its
 `pub` functions) and `shared_heap_runtime.mlx` (`std.shared.heap`).
+
+## Tasks: `MLX-E7006`, `MLX-E7015`, `MLX-W7001`, `MLX-W7002`, and the codes of blocks and owners
+
+A task (`s.spawn(T) { ... }`, `task.parallel_for(items) |*x| { ... }`;
+`spec/00-language/threads.xml`, "Tasks", and `spec/04-stdlib/task.xml`)
+may run on another thread, and after the statement that spawned it. What
+its body may use of the function around it, and in which form, is one
+table (TaskCaptures): numbers and structs by copy, owners by move, `const`
+owners and `@shared` places of the function by reference where the scope
+ends before they do. `tests/run_tasks.sh` holds every place and message
+below.
+
+`MLX-E7006` (`NotSendable`): a value whose address belongs to one thread
+would cross to another, as a capture, a result or an item:
+
+```text
+tests/threads/e7006_capture_slice.mlx:18:37: error: MLX-E7006: `name` is a LOCAL `[]const u8` and cannot be captured by a task
+tests/threads/e7006_borrow_inside_extent.mlx:17:35: error: MLX-E7006: `v` is a view into `frozen` and cannot be captured by a task: `frozen` is declared in the scope's body, which ends before its tasks do
+tests/threads/e7006_view_with_scope.mlx:42:25: error: MLX-E7006: a view of `frozen` cannot be given to a function along with the scope: `frozen` is declared in the scope's body, which ends before its tasks do
+tests/threads/e7006_view_with_scope.mlx:88:53: error: MLX-E7006: `p` is given to this block for the call alone, and cannot be captured by a task that may run after it
+tests/threads/e7006_result_local.mlx:18:15: error: MLX-E7006: a task's result must be sendable: field `name: []const u8` of `Row` is LOCAL
+tests/threads/e7006_result_local.mlx:20:10: error: MLX-E7006: the items of `parallel_for` cross threads; field `out: *u64` of `Job` is LOCAL
+tests/threads/e7006_result_local.mlx:21:10: error: MLX-E7006: `parallel_map` hands out pieces of values without addresses or owners, and `Row` is not one
+```
+
+A slice is handed out with `task.parallel_for` or `task.parallel_chunks`,
+which give each run its own part; bytes a task only reads are frozen
+(`std.sync.freezeCopy`) and captured as the `Frozen` they are in, or as
+its view when it is declared around the scope; anything else is copied
+into a value without addresses. A string literal in the task's body is no
+capture. A function that is given a scope may spawn a task there which
+keeps the views it is given beside it, so those are made of what is
+declared around the scope, too, and stand still until it has ended
+(`MLX-E6008`).
+
+`MLX-E6009`: the form of a capture. A task writes nothing it captured,
+the runs of a loop do not each take an owner, and what tasks share is a
+`const`:
+
+```text
+tests/threads/e6009_capture_kinds.mlx:17:29: error: MLX-E6009: a task cannot write `n`, which it captured by copy
+tests/threads/e6009_capture_kinds.mlx:33:39: error: MLX-E6009: `b` is non-copyable and this body runs once per item
+tests/threads/e6009_var_shared_capture.mlx:9:21: error: MLX-E6009: `total` is a `var`, which could be assigned anew while a task uses it: declare it `const` to share it
+```
+
+A number the tasks count in is an `Atomic(u64)` or a `Mutex` in a `const`
+(a `@shared` value changes through its own functions, not by assignment),
+or the task's result.
+
+`MLX-E6008`, `MLX-E6007`, `MLX-E6001`, `MLX-E6002`: the owners. What a task
+reads where it is stands still until the scope has ended, a handle stays
+in the scope, a result owns what it leads to, and a move into a task is a
+move:
+
+```text
+tests/threads/e6008_capture_inner_block.mlx:23:16: error: MLX-E6008: `frozen` is dropped while tasks spawned in this scope use it
+tests/threads/e6008_capture_inner_block.mlx:39:43: error: MLX-E6008: `again` is changed in the loop around this task, while tasks of its last turn may still use it
+tests/threads/e6007_task_returns_borrow.mlx:16:65: error: MLX-E6007: a borrow of `outside` cannot be a task's result: give back a value, or what owns one
+tests/threads/e6007_handle_escapes.mlx:7:29: error: MLX-E6007: a scope does not give back `Handle(u64)`, which is `@local`
+tests/threads/e6001_no_extent_moves.mlx:16:17: error: MLX-E6001: use of moved value
+tests/threads/e6002_spawn_move_in_loop.mlx:14:47: error: MLX-E6002: `box` is moved inside a loop: the next iteration would move it again
+```
+
+The second is a `var` declared outside the loop that spawns: declare it
+in the loop's body, and each turn has its own. The handle's message is
+followed by one or two of `MLX-E7011` in `std/src/task.mlx`, of the
+instance that could not be made.
+
+`MLX-E4016`: a task's block has no place outside std.task, and a task no
+place outside a scope:
+
+```text
+tests/threads/e4016_task_param.mlx:6:8: error: MLX-E4016: a `@Task` parameter can be declared only by std.task's primitives
+tests/threads/e4016_free_spawn.mlx:8:14: error: MLX-E4016: `task.spawn` outside a scope literal
+```
+
+A function that is to spawn takes the scope, `fn fill(s: *const
+task.Scope, ...)`; what it captures moves or is copied, as it does not end
+the scope.
+
+`MLX-W7001`: a capture by copy of more than 4,096 bytes, said once per
+capture: `` `big` (8192 bytes) is copied into the task's context ``. A
+`const` of the function around the scope is captured by reference and is
+not warned of.
+
+The next two are found in the lowered program, in everything a task's
+body can call, over any number of functions, and stand at the place that
+does it:
+
+```text
+tests/threads/w7002_task_global.mlx:15:39: warning: MLX-W7002: task `tests/threads/w7002_task_global.mlx:29:task` reaches global `total` (written at `tests/threads/w7002_task_global.mlx:41`) along `deep`
+tests/threads/e7015_turns_in_task.mlx:13:23: error: MLX-E7015: task `tests/threads/e7015_turns_in_task.mlx:11:task` reaches `std.turns.turn`, which works on the main thread's arena; use std.thread.Turns
+tests/threads/e7015_turn_in_scope.mlx:21:19: error: MLX-E7015: `std.turns.turn` releases this thread's arena while tasks of this scope read `table` by reference
+```
+
+`MLX-W7002`: a plain module variable that something writes, or whose
+address is taken where the compiler does not follow it, in a function that
+a task reaches. Give the task what it needs as a capture, or declare the
+variable `@shared` or `threadlocal`, or put it in a `std.sync.Mutex`. A
+variable that is only read is not warned of. std's own variables are not
+warned of either while they are being moved to those forms;
+`mlx4 --report=threads FILE` lists them with the program's, one line a
+place (`W7002 PATH:LINE:COLUMN task ... reaches global ...`), and says how
+many there are.
+
+`MLX-E7015`: `std.turns`, or `std.thread`'s `Turns` in the body of a scope
+whose tasks read the arena. A task gets its arena put back by std.task and
+needs neither; a loop of frames opens its scope within the frame.
+
+A program that holds a task also has no unread ownership warning: a
+`MLX-W6002` or `MLX-W7005` in a function that is left in it is an error,
+beside the warning:
+
+```text
+tests/threads/e6002_regime.mlx:12:18: error: MLX-E6002: this program runs tasks: W6002 at `tests/threads/e6002_regime.mlx:12` is an error
+tests/threads/e6002_regime.mlx:21:39: error: MLX-E7007: this program runs tasks: W7005 at `tests/threads/e6002_regime.mlx:21` is an error
+```
+
+The same places in a function nothing calls stay warnings
+(`tests/threads/w6002_regime_unreachable.mlx`).
 
 ## `MLX-E4001` (`TypeMismatch`): tuple return arity
 

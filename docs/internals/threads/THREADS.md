@@ -1407,7 +1407,10 @@ pub fn monotonic() -> u64
 - Branching a threaded process: std's `process.branch` wrapper (and
   mlxlibc's fork) take the heap lock and the tinypage lock around
   `process_branch`, and release them in both parent and child. Without
-  that, a lock another thread held would stay held in the child.
+  that, a lock another thread held would stay held in the child. As
+  built: `std.linux.process.fork` and `std.os.brix`'s `branch` call
+  `std.thread`'s `aroundFork`, set with the program's first thread
+  (SMART-RUNTIME 2.3); mlxlibc's own fork is mlxlibc's.
 
 ### 6.7 Linked programs and foreign threads
 

@@ -1,0 +1,149 @@
+// The heap in the threads' debug runs (MLX_THREAD_CHECK=1;
+// docs/internals/threads/SMART-RUNTIME.md 2.3): a block a thread frees is
+// overwritten and kept from every thread until that thread's next task
+// boundary or turn (release), or until the thread holds MOST_BLOCKS or
+// MOST_BYTES of them. So a use of a block after its free meets
+// overwritten bytes and not another thread's data; and a block written
+// meanwhile, which the compiler cannot see (docs/internals/threads/
+// SMART-LANG.md, O2), ends the program with a report when it goes back.
+//
+// It stands before std.heap as the leak check's debug allocator does
+// (heap.guardWith), and gives way to it: with both asked for the leak
+// check has the heap, which overwrites freed blocks too and keeps none
+// back. A block above LARGEST goes at once: its mapping goes with it,
+// and a use of it is a fault of its own. A foreign thread's frees go at
+// once.
+const crash = @import("../crash.mlx")
+const heap = @import("../heap.mlx")
+const allocator_module = @import("../../bootstrap/allocator.mlx")
+const blocks = @import("../../bootstrap/thread_block.mlx")
+const mem = @import("../../bootstrap/mem.mlx")
+const pages = @import("../../bootstrap/os/pages.mlx")
+const main_stack = @import("../sync/main_stack.mlx")
+
+const Allocator = allocator_module.Allocator
+
+const MOST_BLOCKS: usize = 4096
+const MOST_BYTES: usize = 16777216
+const LARGEST: usize = 2097152
+pub const POISON: u8 = 165
+
+const Entry = struct {
+    address: usize
+    length: usize
+    alignment: usize
+}
+
+const HeldBack = struct {
+    entries: usize              // MOST_BLOCKS Entries, 0: not mapped yet
+    count: usize
+    bytes: usize
+    emptied: usize              // the heap's count of deinits they are from
+}
+
+var ofMain: @shared(HeldBack) = undefined
+// The guard, an Allocator, where the heap reads it: written once, before
+// it stands there.
+var guard: @shared([5]usize) = undefined
+var standing: @shared(u32) = 0
+
+// From now on, in this process. False: the leak check has the heap.
+pub fn begin() -> bool {
+    if !@cmpxchgStrong(u32, &standing, 0, 1, acq_rel, acquire).0 { return true }
+    if comptime @sizeOf(Allocator) != 40 { @compileError("std.shared: the guard's place is not an Allocator's size") }
+    const place = unsafe { @ptrCast(*Allocator, &guard) }
+    const inner = heap.rawUnwatched()
+    place.* = Allocator.{ .context = inner.context, .allocFn = alloc, .resizeFn = resize, .remapFn = remap, .freeFn = free }
+    return heap.guardWith(place)
+}
+
+fn mine() -> usize {
+    if comptime blocks.HELD_BACK_AT + @sizeOf(HeldBack) > blocks.CONTEXT_AT { @compileError("std.shared: what a thread holds back does not fit its block") }
+    const block = blocks.current()
+    if block != 0 { return block - blocks.BLOCK_AT + blocks.HELD_BACK_AT }
+    return if main_stack.holds(@frameAddress()) { @intFromPtr(&ofMain) } else { 0 }
+}
+
+inline fn entryAt(held: *const HeldBack, index: usize) -> *Entry { unsafe { return @ptrFromInt(*Entry, held.*.entries + index * @sizeOf(Entry)) } }
+
+fn alloc(context: *anyopaque, length: usize, alignment: usize) -> ?[*]u8 { return heap.rawUnwatched().rawAlloc(length, alignment) }
+
+fn resize(context: *anyopaque, memory: [*]u8, length: usize, alignment: usize, new_length: usize) -> bool { return heap.rawUnwatched().rawResize(memory, length, alignment, new_length) }
+
+// (Always a new block where it cannot stay: the old one is held back.)
+fn remap(context: *anyopaque, memory: [*]u8, length: usize, alignment: usize, new_length: usize) -> ?[*]u8 {
+    if resize(context, memory, length, alignment, new_length) { return memory }
+    const replacement = alloc(context, new_length, alignment)
+    if replacement == null { return null }
+    mem.copy(replacement.?, memory, if length < new_length { length } else { new_length })
+    free(context, memory, length, alignment)
+    return replacement
+}
+
+fn free(context: *anyopaque, memory: [*]u8, length: usize, alignment: usize) -> void {
+    const own = if length == 0 || length > LARGEST { 0 } else { mine() }
+    if own == 0 {
+        heap.rawUnwatched().rawFree(memory, length, alignment)
+        return
+    }
+    const held = unsafe { @ptrFromInt(*HeldBack, own) }
+    if held.*.count == MOST_BLOCKS || held.*.bytes + length > MOST_BYTES { giveBack(held) }
+    if held.*.entries == 0 {
+        held.*.entries = pages.map(MOST_BLOCKS * @sizeOf(Entry), false)
+        if held.*.entries == 0 {
+            heap.rawUnwatched().rawFree(memory, length, alignment)
+            return
+        }
+    }
+    if held.*.count == 0 { held.*.emptied = heap.emptied(heap.base()) }
+    mem.set(memory, POISON, length)
+    entryAt(held, held.*.count).* = Entry.{ .address = @intFromPtr(memory), .length = length, .alignment = alignment }
+    held.*.count += 1
+    held.*.bytes += length
+}
+
+// The calling thread is at a task boundary or a turn: what it freed goes
+// back to the heap.
+pub fn release() -> void {
+    const own = mine()
+    if own == 0 { return }
+    giveBack(unsafe { @ptrFromInt(*HeldBack, own) })
+}
+
+// The thread ends: its table goes as well.
+pub fn atEnd() -> void {
+    const own = mine()
+    if own == 0 { return }
+    const held = unsafe { @ptrFromInt(*HeldBack, own) }
+    giveBack(held)
+    if held.*.entries != 0 { unsafe { pages.unmap(held.*.entries, MOST_BLOCKS * @sizeOf(Entry)) } }
+    held.*.entries = 0
+}
+
+fn giveBack(held: *HeldBack) -> void {
+    const count = held.*.count
+    if count == 0 { return }
+    const gone = held.*.emptied != heap.emptied(heap.base())
+    var index: usize = 0
+    while index < count && !gone {
+        const entry = entryAt(held, index)
+        if !untouched(entry.*.address, entry.*.length) { crash.fail("std.heap: a block was written after this thread freed it, before the task or the turn that freed it ended (MLX_THREAD_CHECK=1)") }
+        unsafe { heap.rawUnwatched().rawFree(@ptrFromInt([*]u8, entry.*.address), entry.*.length, entry.*.alignment) }
+        index += 1
+    }
+    held.*.count = 0
+    held.*.bytes = 0
+}
+
+fn untouched(address: usize, length: usize) -> bool {
+    var at: usize = 0
+    while at + 8 <= length {
+        if unsafe { @ptrFromInt(*const u64, address + at).* } != 0xA5A5A5A5A5A5A5A5 { return false }
+        at += 8
+    }
+    while at < length {
+        if unsafe { @ptrFromInt(*const u8, address + at).* } != POISON { return false }
+        at += 1
+    }
+    return true
+}

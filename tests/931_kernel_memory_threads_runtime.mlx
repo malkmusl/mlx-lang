@@ -1,0 +1,1466 @@
+// The kernel's memory calls and page faults from several processors at
+// once: the trap path, scheduler, spaces, file tree and store of
+// projects/brix/kernel over memory of the test's own
+// (tests/run_std_modules.sh's kernel_memory), eight threads here for
+// eight processors, each with a cache of translations that forgets only
+// what the kernel tells it to (its tables loaded again, a page
+// invalidated), as a processor's does, and that takes an interrupt when
+// it comes to it.
+//
+// Programs of up to four threads run on them and do, by chance: map
+// memory, files that are written, cut and grown meanwhile, packed files
+// and memory objects, where the kernel puts them and at places of their
+// own, over what is there or only where nothing is; reserve and unmap;
+// move the break; write to files, also from a packed file's pages that
+// nobody unpacked yet; branch, make threads, end, end each other, stop
+// each other. Every page a thread touches has to say what that thread
+// left there, or what its file or object says: nobody else's bytes, none
+// lost to a copy on write. A page the threads of a program share says no
+// less than its writer said it wrote, and in a branch what it said when
+// the branch was made, for good. A translation a processor has, however
+// old, names a frame that is held.
+//
+// Every few turns, with the kernel's lock held: the thread table's own
+// rules, each space's counts against a walk over its tables, no frame in
+// more tables than it has holders, no free frame in any, each file held
+// as often as mappings and handles name it, each processor noted where
+// its tables are. After each round every process is gone: no change
+// waits, no claim is left, no page of an object, and the frames that are
+// not free are those of before and the store's. In every third round
+// memory runs out in the middle of all that. Exits 13.
+const std = @import("std")
+const threads = @import("std.thread")
+const crash = @import("std.crash")
+const layout = @import("../projects/brix/layout.mlx")
+const chunks = @import("../projects/brix/chunks.mlx")
+const archive = @import("../projects/brix/kernel/archive.mlx")
+const memory = @import("../projects/brix/kernel/memory.mlx")
+const regions = @import("../projects/brix/kernel/regions.mlx")
+const process = @import("../projects/brix/kernel/process.mlx")
+const scheduler = @import("../projects/brix/kernel/scheduler.mlx")
+const thread = @import("../projects/brix/kernel/thread.mlx")
+const trap = @import("../projects/brix/kernel/trap.mlx")
+const events = @import("../projects/brix/kernel/events.mlx")
+const console = @import("../projects/brix/kernel/console.mlx")
+const files = @import("../projects/brix/kernel/files.mlx")
+const cpu = @import("../projects/brix/kernel/cpu.mlx")
+const smp = @import("../projects/brix/kernel/smp.mlx")
+const vfs = @import("../projects/brix/kernel/vfs.mlx")
+const objects = @import("../projects/brix/kernel/memoryobjects.mlx")
+const native_objects = @import("../projects/brix/kernel/native/objects.mlx")
+const Status = @import("../projects/brix/kernel/status.mlx").Status
+const Bytes = @import("../projects/brix/kernel/bytes.mlx").Bytes
+const frame_module = @import("../projects/brix/kernel/frame.mlx")
+const Frame = frame_module.Frame
+const Process = process.Process
+const ProcessState = process.ProcessState
+const ThreadState = thread.ThreadState
+const Page = memory.Page
+const linux = std.os.linux
+
+fn say(text: []const u8) -> void { _ = std.io.writeAll(std.io.stdout(), text) }
+
+fn number(value: usize) -> void {
+    var digits: [20]u8 = undefined
+    var at: usize = 20
+    var rest = value
+    while true {
+        at -= 1
+        digits[at] = @intCast(u8, 48 + rest % 10)
+        rest /= 10
+        if rest == 0 { break }
+    }
+    say(digits[at..20])
+}
+
+const P: usize = Page.SIZE
+const VIEW: usize = 0x100000000000
+const END: usize = 256 * 1024 * 1024
+const RECORD: usize = archive.Archive.NAME_CAPACITY + 24
+const CPUS: usize = 8
+const ROUNDS: usize = 24
+const STEPS: usize = 12000
+const SECOND: usize = 1000000000
+
+// ---- the programs' addresses ----
+
+const CODE: usize = 0x400000
+// A page of its own for each thread: what a call reads and writes there
+// is written by the kernel for real (memory of the test at the same
+// address), and its stack.
+const SCRATCH: usize = 0x30000000
+// The bytes programs write into files, and the packed file of the round
+// (an IMAGE region of each program): the test has them there too.
+const DATA: usize = 0x38000000
+const PACKED: usize = 0x39000000
+const COMMON: usize = 0x3A000000
+const BREAK: usize = 0x3B000000
+const WINDOW: usize = 0x40000000
+const WINDOW_STEP: usize = 0x100000
+
+const FILE_PAGES: usize = 40
+const PACKED_PAGES: usize = 3 * archive.PAGES
+const PACKED_SIZE: usize = PACKED_PAGES * P
+const ROOM: usize = 2 * 1024 * 1024
+const NONE: u8 = 0
+const ANON: u8 = 1
+const FILE: u8 = 2
+const PACKS: u8 = 3
+const OBJECT: u8 = 4
+const RESERVED: u8 = 5
+
+// What a page says (its second word): whose it is.
+const ANON_TAG: usize = 0xA100000000000000
+const FILE_TAG: usize = 0x52000000000000A5
+const COMMON_TAG: usize = 0xC300000000000000
+const OBJECT_TAG: usize = 0x0C00000000000000
+
+fn fileWord(file: usize, page: usize) -> usize { return FILE_TAG | ((file + 1) << 48) | ((page + 1) << 32) | 0x5A5A00 }
+
+// ---- what a thread knows ----
+
+const PAGES: usize = 24
+const SLOTS: usize = 5
+const COMMON_SLOT: usize = 100
+const BREAK_SLOT: usize = 101
+const SEATS: usize = 32
+
+// A range of a thread's own: what each page is (`from`: a file's page and
+// file, an object's), and what the thread wrote there last (0: nothing).
+const Slot = struct {
+    at: usize
+    pages: usize
+    kind: [PAGES]u8
+    from: [PAGES]u32
+    value: [PAGES]usize
+}
+
+const Model = struct {
+    seed: usize
+    serial: usize
+    // The call it is in (its number, 0: none), its registers, what it is
+    // for, and what it changes.
+    call: usize
+    a: [5]usize
+    what: usize
+    slot: usize
+    first: usize
+    count: usize
+    kind: u8
+    from: u32
+    // The page it is at: a slot, a page of it, whether it writes; and how
+    // often it came back to it.
+    touching: bool
+    writes: bool
+    tries: usize
+    stack: usize
+    mark: usize
+    // Its process's generation of branches, its seat (a page of COMMON
+    // and a window of its own), how many threads it made.
+    generation: usize
+    seat: usize
+    made: usize
+    mine: usize
+    seen: [SEATS]usize
+    frozen: [SEATS]bool
+    // For a branch: what its parent read at the seats of its siblings
+    // once the branch was made (0: not said): the branch has nothing
+    // newer. Its process's first thread; and the least the seat it looks
+    // at must say now.
+    newest: [SEATS]usize
+    team: usize
+    floor: usize
+    ownsBreak: bool
+    child: usize
+    victim: usize
+    keeper: bool
+    leaves: bool
+    slots: [SLOTS]Slot
+    grown: Slot
+}
+
+// What the seats of each process wrote last, told beside the memory under
+// test (as a word in a page they share would).
+var written: [4 * MODELS]usize = undefined
+
+const MODELS: usize = 1024
+var models: [MODELS]Model = undefined
+var nextModel: usize = 0
+var steps: usize = 0
+var budget: usize = 0
+var tight = false
+var objectNumbers: usize = 0
+const WARM: usize = 1024
+var round: usize = 0
+var roundFile: usize = 0
+var plain: [PACKED_SIZE]u8 = undefined
+var image: [ROOM]u8 = undefined
+
+// What a run did, by kind of work.
+const DID: usize = 25
+var did: [DID]usize = undefined
+
+fn done(what: usize) -> void { _ = @atomicRmw(usize, &did[what], add, 1, monotonic) }
+
+fn fail(what: usize, a: usize, b: usize) -> void {
+    say("check ")
+    number(what)
+    say(" failed: ")
+    number(a)
+    say(", ")
+    number(b)
+    say(" (round ")
+    number(round)
+    say(", step ")
+    number(steps)
+    say(", free ")
+    number(memory.allFrames().freeBytes() / 4096)
+    say(")\n")
+    _ = unsafe { linux.syscall1(231, 100 + what) }
+}
+
+// ---- the processors ----
+
+var stacks: [CPUS]usize = undefined
+var acting: usize = CPUS
+
+fn me() -> usize {
+    if acting < CPUS { return acting }
+    var here: usize = 0
+    const at = @intFromPtr(&here)
+    var k: usize = 0
+    while k < CPUS {
+        const base = @atomicLoad(usize, &stacks[k], monotonic)
+        if at < base + 4096 && base - at < 0x100000 { return k }
+        k += 1
+    }
+    return 0
+}
+
+const FLUSH: usize = 1
+const WAKE: usize = 2
+var pending: [CPUS]usize = undefined
+var faults: [CPUS]usize = undefined
+var roots: [CPUS]usize = undefined
+var block: [64]usize = undefined
+var arenas: [CPUS]usize = undefined
+var over = false
+
+// A processor's translations: what it read in the page tables, until it
+// is told to forget.
+const TRANSLATIONS: usize = 256
+const Translation = struct {
+    page: usize
+    entry: usize
+    epoch: usize
+}
+var caches: [CPUS * TRANSLATIONS]Translation = undefined
+var epochs: [CPUS]usize = undefined
+
+fn cached(id: usize, page: usize) -> *Translation { return &caches[id * TRANSLATIONS + page % TRANSLATIONS] }
+
+fn forget(id: usize, address: usize) -> void {
+    const t = cached(id, address / P)
+    if t.*.page == address / P { t.*.epoch = 0 }
+}
+
+fn table(entry: usize) -> [*]usize { return unsafe { @ptrFromInt([*]usize, layout.Memory.virtual(entry & Page.ADDRESS)) } }
+
+// The entry of `address` as the processor's own walk finds it.
+fn walked(root: usize, address: usize) -> usize {
+    if root == 0 { return 0 }
+    const e3 = @atomicLoad(usize, &table(root)[(address >> 39) & 511], acquire)
+    if e3 & Page.PRESENT == 0 { return 0 }
+    const e2 = @atomicLoad(usize, &table(e3)[(address >> 30) & 511], acquire)
+    if e2 & Page.PRESENT == 0 { return 0 }
+    const e1 = @atomicLoad(usize, &table(e2)[(address >> 21) & 511], acquire)
+    if e1 & Page.PRESENT == 0 { return 0 }
+    return @atomicLoad(usize, &table(e1)[(address >> 12) & 511], acquire)
+}
+
+fn translated(id: usize, address: usize) -> usize {
+    const t = cached(id, address / P)
+    if t.*.page == address / P && t.*.epoch == epochs[id] { return t.*.entry }
+    const entry = walked(roots[id], address)
+    if entry & Page.PRESENT != 0 { t.* = Translation.{ .page = address / P, .entry = entry, .epoch = epochs[id] } }
+    return entry
+}
+
+fn one(op: usize, a1: usize) -> isize {
+    if op == layout.Op.CPU_ID { return @bitCast(isize, me()) }
+    if op == layout.Op.READ_CR2 { return @bitCast(isize, faults[me()]) }
+    if op == layout.Op.READ_CR3 { return @bitCast(isize, roots[me()]) }
+    if op == layout.Op.WRITE_CR3 {
+        const id = me()
+        roots[id] = a1
+        epochs[id] += 1
+        return 0
+    }
+    if op == layout.Op.INVLPG {
+        forget(me(), a1)
+        return 0
+    }
+    if op == layout.Op.RDMSR { return if a1 == 0x802 { @bitCast(isize, me()) } else if a1 == cpu.Msr.GS_BASE { @bitCast(isize, @intFromPtr(&block)) } else { 0 } }
+    if op == layout.Op.PAUSE {
+        _ = unsafe { linux.syscall0(24) }
+        return 0
+    }
+    if op == layout.Op.WAIT {
+        // The halt: until another processor sends an interrupt. One that
+        // lasts while a thread is ready was a wake that got lost.
+        const id = me()
+        var until = std.time.monotonicNanoseconds() + 10 * SECOND
+        while @atomicLoad(usize, &pending[id], acquire) == 0 && !@atomicLoad(bool, &over, acquire) {
+            if std.time.monotonicNanoseconds() > until {
+                var slot: usize = 0
+                while slot < scheduler.processes().*.threads.top {
+                    const b = &scheduler.processes().*.threads.briefs[slot]
+                    if b.*.state == ThreadState.ready && b.*.flags & thread.Brief.OUT == 0 { fail(1, id, slot) }
+                    slot += 1
+                }
+                until = std.time.monotonicNanoseconds() + 10 * SECOND
+            }
+            _ = unsafe { linux.syscall0(24) }
+        }
+        interrupts(id)
+        return 0
+    }
+    return if op == layout.Op.INB { 0xFF } else { 0 }
+}
+
+fn two(op: usize, a1: usize, a2: usize) -> isize {
+    if op == layout.Op.WRMSR && a1 == 0x830 {
+        const vector = a2 & 0xFF
+        if a2 >> 32 < CPUS { _ = @atomicRmw(usize, &pending[a2 >> 32], or, if vector == layout.Vector.FLUSH { FLUSH } else { WAKE }, release) }
+    }
+    return 0
+}
+
+fn interrupts(id: usize) -> void {
+    if @atomicRmw(usize, &pending[id], xchg, 0, acquire) & FLUSH != 0 { smp.flushHere(id) }
+}
+
+var area: [CPUS * 4096 + 4096]u8 = undefined
+
+fn frameOf(id: usize) -> *Frame { return Frame.at(((@intFromPtr(&area) + 4095) & ~@intCast(usize, 4095)) + id * 4096 + 3072) }
+
+fn enter(id: usize, vector: usize, code: usize) -> void {
+    const f = frameOf(id)
+    f.*.vector = vector
+    f.*.code = code
+    trap.brix_trap(@intFromPtr(f))
+}
+
+// ---- a thread's turn ----
+
+const Call = struct {
+    pub const CLOSE: usize = 0x4000
+    pub const WAIT: usize = 0x4000 + 3
+    pub const READ: usize = 0x4000 + 4
+    pub const WRITE: usize = 0x4000 + 5
+    pub const MAP: usize = 0x4000 + 16
+    pub const UNMAP: usize = 0x4000 + 17
+    pub const OBJECT: usize = 0x4000 + 18
+    pub const MAP_OBJECT: usize = 0x4000 + 19
+    pub const BRANCH: usize = 0x4000 + 21
+    pub const EXIT: usize = 0x4000 + 23
+    pub const CHANGE: usize = 0x4000 + 24
+    pub const SEND: usize = 0x4000 + 25
+    pub const NODE_MAP: usize = 0x4000 + 38
+    pub const OPEN: usize = 0x4000 + 58
+    pub const NODE_SET: usize = 0x4000 + 60
+    pub const THREAD: usize = 0x4000 + 88
+    pub const THREAD_EXIT: usize = 0x4000 + 89
+    pub const YIELD: usize = 0x4000 + 93
+    pub const NODE_MAP_AT: usize = 0x4000 + 112
+    pub const BREAK: usize = 12
+}
+
+// What a call is for (settle), and the places of `did`.
+const PLAIN: usize = 0
+const OVER_WINDOW: usize = 1
+const KEEP_WINDOW: usize = 2
+const DROP_WINDOW: usize = 3
+const RESERVE: usize = 4
+const PLACE: usize = 5
+const DROP_SLOT: usize = 6
+const GROW: usize = 7
+const INTO_FILE: usize = 8
+const READS: usize = 9
+const FROM_PACKED: usize = 10
+const BRANCHES: usize = 11
+const MAKES: usize = 12
+const TAKES: usize = 13
+const OPENS: usize = 14
+const SENDS: usize = 15
+const MAKES_OBJECT: usize = 16
+const PLACES_OBJECT: usize = 17
+const TOUCHES: usize = 18
+const FAULTS: usize = 19
+const SIBLINGS: usize = 20
+const COPIES: usize = 21
+const AUDITS: usize = 22
+const LEAVES: usize = 23
+const GUESSES: usize = 24
+
+// The handles each program starts with: two files that are mapped, one
+// that is only written, the round's packed one.
+var handles: [4]usize = undefined
+
+fn chance(m: *Model, below: usize) -> usize {
+    m.*.seed ^= m.*.seed << 13
+    m.*.seed ^= m.*.seed >> 7
+    m.*.seed ^= m.*.seed << 17
+    return (m.*.seed >> 11) % below
+}
+
+fn calls(id: usize, m: *Model, what: usize, call: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize) -> void {
+    m.*.call = call
+    m.*.what = what
+    m.*.a[0] = a1
+    m.*.a[1] = a2
+    m.*.a[2] = a3
+    m.*.a[3] = a4
+    m.*.a[4] = a5
+    const f = frameOf(id)
+    f.*.rax = call
+    f.*.rdi = a1
+    f.*.rsi = a2
+    f.*.rdx = a3
+    f.*.r10 = a4
+    f.*.r8 = a5
+    f.*.r9 = 0
+    m.*.mark = chance(m, 1 << 40)
+    f.*.rbx = m.*.mark
+    f.*.rip = CODE + 2
+    // (The thread this call makes starts with the caller's registers.)
+    f.*.r13 = 0
+    if what == BRANCHES || what == MAKES { models[m.*.first].mark = m.*.mark }
+    if what == BRANCHES { f.*.r13 = m.*.first }
+    done(what)
+    enter(id, layout.Vector.SYSCALL, 0)
+}
+
+fn clean(s: *Slot) -> void {
+    s.*.pages = 0
+    var k: usize = 0
+    while k < PAGES {
+        s.*.kind[k] = NONE
+        s.*.value[k] = 0
+        k += 1
+    }
+}
+
+fn newModel() -> usize {
+    const n = @atomicRmw(usize, &nextModel, add, 1, monotonic)
+    if n >= MODELS { return MODELS }
+    const m = &models[n]
+    m.*.seed = 88172645463325252 + n * 7919 + @atomicLoad(usize, &steps, monotonic) * 104729
+    m.*.serial = 0
+    m.*.call = 0
+    m.*.touching = false
+    m.*.tries = 0
+    m.*.stack = SCRATCH + n * P + 2040
+    var k: usize = 0
+    m.*.mark = 0
+    m.*.generation = 0
+    m.*.seat = 0
+    m.*.made = 0
+    m.*.mine = 0
+    m.*.ownsBreak = false
+    m.*.team = n
+    m.*.floor = 0
+    k = 0
+    while k < 4 {
+        written[n * 4 + k] = 0
+        k += 1
+    }
+    m.*.child = 0
+    m.*.keeper = false
+    m.*.leaves = false
+    k = 0
+    while k < SEATS {
+        m.*.seen[k] = 0
+        m.*.frozen[k] = false
+        m.*.newest[k] = 0
+        k += 1
+    }
+    k = 0
+    while k < SLOTS {
+        clean(&m.*.slots[k])
+        k += 1
+    }
+    clean(&m.*.grown)
+    return n
+}
+
+// Its window: slot 0, at a place of its own.
+fn seated(m: *Model, seat: usize) -> void {
+    m.*.seat = seat
+    m.*.slots[0].at = WINDOW + seat * WINDOW_STEP
+    m.*.slots[0].pages = PAGES
+}
+
+// A thread's registers as it starts.
+fn starting(f: *Frame, n: usize) -> void {
+    f.setStart(CODE, models[n].stack)
+    f.*.r15 = n
+    f.*.r14 = n * 77 + 5
+    f.*.rbx = models[n].mark
+}
+
+fn failed(m: *Model, what: usize, result: isize) -> void {
+    // (Where memory runs out the program ends: what the call left of the
+    // range is not said.)
+    if tight {
+        m.*.leaves = true
+        return
+    }
+    fail(what, m.*.what, @bitCast(usize, -result))
+}
+
+fn mappedIn(s: *const Slot, first: usize, count: usize) -> usize {
+    var found: usize = 0
+    var k = first
+    while k < first + count {
+        if s.*.kind[k] != NONE { found += 1 }
+        k += 1
+    }
+    return found
+}
+
+fn fills(s: *Slot, first: usize, count: usize, kind: u8, from: u32) -> void {
+    var k: usize = 0
+    while k < count {
+        s.*.kind[first + k] = kind
+        s.*.from[first + k] = if kind == OBJECT { from } else { from + @intCast(u32, k) }
+        s.*.value[first + k] = 0
+        k += 1
+    }
+}
+
+// The call the thread was in is over, its answer `result`.
+fn settle(id: usize, n: usize, m: *Model, result: isize) -> void {
+    const what = m.*.what
+    m.*.call = 0
+    const s = if m.*.slot < SLOTS { &m.*.slots[m.*.slot] } else { &m.*.grown }
+    if what == OVER_WINDOW {
+        if result != @bitCast(isize, s.*.at + m.*.first * P) {
+            failed(m, 10, result)
+            return
+        }
+        fills(s, m.*.first, m.*.count, m.*.kind, m.*.from)
+    } else if what == KEEP_WINDOW {
+        const taken = mappedIn(s, m.*.first, m.*.count) != 0
+        if taken && result == -Status.code(Status.exists) { return }
+        if taken || result != @bitCast(isize, s.*.at + m.*.first * P) {
+            failed(m, 11, result)
+            return
+        }
+        fills(s, m.*.first, m.*.count, m.*.kind, m.*.from)
+    } else if what == DROP_WINDOW {
+        if result != 0 {
+            failed(m, 12, result)
+            return
+        }
+        fills(s, m.*.first, m.*.count, NONE, 0)
+    } else if what == RESERVE {
+        if result == -Status.code(Status.exists) && mappedIn(s, m.*.first, m.*.count) != 0 { return }
+        if result != @bitCast(isize, s.*.at + m.*.first * P) {
+            failed(m, 13, result)
+            return
+        }
+        fills(s, m.*.first, m.*.count, RESERVED, 0)
+    } else if what == PLACE || what == PLACES_OBJECT {
+        if result <= 0 {
+            if what == PLACES_OBJECT { m.*.victim = m.*.a[0] }
+            failed(m, 14, result)
+            return
+        }
+        s.*.at = @bitCast(usize, result)
+        s.*.pages = m.*.count
+        fills(s, 0, m.*.count, m.*.kind, m.*.from)
+        if what == PLACES_OBJECT { calls(id, m, PLAIN, Call.CLOSE, m.*.a[0], 0, 0, 0, 0) }
+    } else if what == DROP_SLOT {
+        if result != 0 {
+            failed(m, 15, result)
+            return
+        }
+        clean(s)
+    } else if what == GROW {
+        if result != @bitCast(isize, m.*.a[0]) {
+            failed(m, 16, result)
+            return
+        }
+        const pages = (m.*.a[0] - BREAK) / P
+        if pages > s.*.pages { fills(s, s.*.pages, pages - s.*.pages, ANON, 0) }
+        s.*.pages = pages
+    } else if what == INTO_FILE || what == FROM_PACKED {
+        if result < 0 { failed(m, 17, result) }
+    } else if what == READS {
+        if result != 4096 {
+            failed(m, 18, result)
+            return
+        }
+        const bytes: [*]const u8 = unsafe { @ptrFromInt([*]const u8, SCRATCH + n * P) }
+        var k: usize = 0
+        while k < P {
+            if bytes[k] != plain[m.*.a[3] + k] { fail(19, m.*.a[3], k) }
+            k += 1
+        }
+    } else if what == BRANCHES {
+        if result > 0 { m.*.child = @bitCast(usize, result) }
+        if result == 0 { fail(20, n, 0) }
+        if result > 0 {
+            done(COPIES)
+            var k = 4 * m.*.generation
+            while k < 4 * m.*.generation + 4 {
+                const entry = translated(id, COMMON + k * P)
+                if k != m.*.seat && entry & Page.PRESENT != 0 { @atomicStore(usize, &models[m.*.first].newest[k], @atomicLoad(usize, unsafe { @ptrFromInt(*usize, layout.Memory.virtual(entry & Page.ADDRESS) + 8) }, acquire), release) }
+                k += 1
+            }
+        }
+    } else if what == MAKES {
+        if result >= 0 { m.*.made += 1 }
+    } else if what == TAKES {
+        // (Its child ended and is taken, or did not yet.)
+        if result == 0 { m.*.child = 0 }
+    } else if what == OPENS {
+        if result > 0 {
+            m.*.victim = @bitCast(usize, result)
+            calls(id, m, SENDS, Call.SEND, m.*.victim, if chance(m, 3) == 0 { @intCast(usize, events.Event.HALT) } else { @intCast(usize, events.Event.KILL) }, 0, 0, 0)
+        }
+    } else if what == SENDS {
+        calls(id, m, PLAIN, Call.CLOSE, m.*.victim, 0, 0, 0, 0)
+    } else if what == MAKES_OBJECT {
+        if result <= 0 {
+            failed(m, 21, result)
+            return
+        }
+        calls(id, m, PLACES_OBJECT, Call.MAP_OBJECT, @bitCast(usize, result), 0, m.*.count * P, 1, 0)
+    }
+}
+
+// What the page says that a thread touches, and what it writes there.
+fn looks(n: usize, m: *Model, slot: usize, k: usize, write: bool, word: *usize) -> void {
+    const v = @atomicLoad(usize, word, acquire)
+    if slot == COMMON_SLOT {
+        // (A seat's thread counts up. In a branch the seats before it
+        // are nobody's: what they said at the first look they say for
+        // good.)
+        if v != 0 && v >> 48 != (COMMON_TAG >> 48 | k) { fail(30, k, v) }
+        if k == m.*.seat {
+            if v != m.*.mine { fail(31, v & 0xFFFFFFFF, m.*.mine & 0xFFFFFFFF) }
+            if write {
+                m.*.mine = COMMON_TAG | (k << 48) | ((v & 0xFFFFFFFF) + 1)
+                @atomicStore(usize, word, m.*.mine, release)
+                @atomicStore(usize, &written[m.*.team * 4 + k % 4], m.*.mine, release)
+            }
+            return
+        }
+        done(SIBLINGS)
+        if v < m.*.seen[k] { fail(32, k, m.*.seen[k] & 0xFFFFFFFF) }
+        if v < m.*.floor { fail(39, k, m.*.floor & 0xFFFFFFFF) }
+        const newest = @atomicLoad(usize, &m.*.newest[k], acquire)
+        if k < 4 * m.*.generation && newest != 0 && v > newest { fail(29, k, v & 0xFFFFFFFF) }
+        if m.*.frozen[k] && v != m.*.seen[k] { fail(33, k, v & 0xFFFFFFFF) }
+        m.*.seen[k] = v
+        if k < 4 * m.*.generation { m.*.frozen[k] = true }
+        return
+    }
+    const s = if slot == BREAK_SLOT { &m.*.grown } else { &m.*.slots[slot] }
+    const kind = s.*.kind[k]
+    const from = @intCast(usize, s.*.from[k])
+    if kind == OBJECT {
+        const tag = OBJECT_TAG | ((from & 0xFFFF) << 40) | (k << 32)
+        if v != 0 && v >> 32 != tag >> 32 { fail(34, k, v) }
+        m.*.serial += 1
+        if write { @atomicStore(usize, word, tag | (m.*.serial & 0xFFFFFFFF), release) }
+        return
+    }
+    if s.*.value[k] != 0 {
+        if v != s.*.value[k] { fail(35, @intCast(usize, kind), v) }
+    } else if kind == ANON {
+        if v != 0 { fail(36, k, v) }
+    } else if kind == FILE {
+        // (Of the file's word any bytes: one may be written just now.)
+        if v & ~fileWord(from >> 16, from & 0xFFFF) != 0 { fail(37, from, v) }
+    } else {
+        if v != (if from < PACKED_PAGES { Bytes.read64(&plain, from * P + 8) } else { 0 }) { fail(38, from, v) }
+    }
+    if write {
+        m.*.serial += 1
+        s.*.value[k] = ANON_TAG | (n << 40) | (m.*.serial & 0xFFFFFFFF)
+        @atomicStore(usize, word, s.*.value[k], release)
+    }
+}
+
+// The thread goes to page `k` of its slot (or of COMMON, or its break).
+fn touches(m: *Model, slot: usize, k: usize, write: bool) -> void {
+    m.*.slot = slot
+    m.*.first = k
+    m.*.writes = write
+    m.*.touching = true
+    m.*.tries = 0
+    done(TOUCHES)
+}
+
+fn placeOf(m: *const Model) -> usize {
+    if m.*.slot == COMMON_SLOT { return COMMON + m.*.first * P }
+    if m.*.slot == BREAK_SLOT { return BREAK + m.*.first * P }
+    return m.*.slots[m.*.slot].at + m.*.first * P
+}
+
+// What it maps next, and from where: `m`'s kind and from.
+fn picks(m: *Model) -> void {
+    const what = chance(m, 10)
+    m.*.kind = if what < 4 { ANON } else if what < 8 { FILE } else { PACKS }
+    m.*.from = if what < 4 { 0 } else if what < 8 { @intCast(u32, (chance(m, 2) << 16) | chance(m, FILE_PAGES)) } else { @intCast(u32, chance(m, PACKED_PAGES + 4)) }
+}
+
+fn handleFor(m: *const Model) -> usize { return if m.*.kind == PACKS { handles[3] } else { handles[@intCast(usize, m.*.from >> 16)] } }
+
+fn ends(id: usize, m: *Model) -> void {
+    if m.*.seat % 4 == 0 || chance(m, 6) == 0 {
+        calls(id, m, LEAVES, Call.EXIT, 0, 0, 0, 0, 0)
+    } else {
+        // (Its last mapping goes with it.)
+        const s = &m.*.slots[1 + chance(m, SLOTS - 1)]
+        calls(id, m, LEAVES, Call.THREAD_EXIT, 7, s.*.at, s.*.pages * P, 0, 0)
+    }
+}
+
+// A sibling, at the next seat.
+fn makes(id: usize, n: usize, m: *Model) -> void {
+    const c = newModel()
+    if c == MODELS { return }
+    const its = &models[c]
+    its.*.generation = m.*.generation
+    its.*.team = m.*.team
+    its.*.newest = m.*.newest
+    its.*.seen = m.*.seen
+    its.*.frozen = m.*.frozen
+    its.*.seen[m.*.seat] = m.*.mine
+    seated(its, m.*.seat + 1 + m.*.made)
+    const record = Bytes.pointer(SCRATCH + n * P)
+    var k: usize = 0
+    while k < 96 {
+        record[k] = 0
+        k += 1
+    }
+    Bytes.write64(record, 0, CODE)
+    Bytes.write64(record, 8, its.*.stack + 8)
+    Bytes.write64(record, 56, 1)
+    Bytes.write64(record, 64, c * 77 + 5)
+    Bytes.write64(record, 72, c)
+    m.*.first = c
+    calls(id, m, MAKES, Call.THREAD, SCRATCH + n * P, 96, 0, 0, 0)
+}
+
+// What the thread does next.
+fn chooses(id: usize, n: usize, m: *Model) -> void {
+    const at = @atomicRmw(usize, &steps, add, 1, monotonic)
+    if m.*.leaves || at >= budget {
+        ends(id, m)
+        return
+    }
+    if m.*.seat % 4 == 0 && m.*.made < 3 && chance(m, 12) == 0 {
+        makes(id, n, m)
+        return
+    }
+    const what = chance(m, 1000)
+    if what < 440 {
+        const slot = chance(m, SLOTS + 1)
+        const s = if slot == SLOTS { &m.*.grown } else { &m.*.slots[slot] }
+        if s.*.pages == 0 { return }
+        const k = chance(m, s.*.pages)
+        if s.*.kind[k] == NONE || s.*.kind[k] == RESERVED { return }
+        touches(m, if slot == SLOTS { BREAK_SLOT } else { slot }, k, chance(m, 5) < 2)
+        return
+    }
+    if what < 640 {
+        // (Reads: half of the time of the seats of its generation and the
+        // one before, whose threads may still write in the process it
+        // branched from.)
+        const seats = 4 * m.*.generation + 4
+        const near = if chance(m, 2) == 0 && seats > 8 { seats - 8 } else { 0 }
+        if chance(m, 5) < 2 { touches(m, COMMON_SLOT, m.*.seat, true) } else { touches(m, COMMON_SLOT, near + chance(m, seats - near), false) }
+        return
+    }
+    if what < 750 {
+        // Its window: over what is there, only where nothing is, or gone.
+        const s = &m.*.slots[0]
+        m.*.slot = 0
+        m.*.first = chance(m, PAGES)
+        m.*.count = 1 + chance(m, PAGES - m.*.first)
+        const address = s.*.at + m.*.first * P
+        const how = chance(m, 10)
+        if how < 3 {
+            calls(id, m, DROP_WINDOW, Call.UNMAP, address, m.*.count * P, 0, 0, 0)
+        } else if how == 3 {
+            calls(id, m, RESERVE, Call.MAP, address, m.*.count * P, 5, 0, 0)
+        } else {
+            picks(m)
+            const flags: usize = if how < 6 { 3 } else { 1 }
+            if m.*.kind == ANON {
+                calls(id, m, if how < 6 { KEEP_WINDOW } else { OVER_WINDOW }, Call.MAP, address, m.*.count * P, flags, 0, 0)
+            } else {
+                calls(id, m, if how < 6 { KEEP_WINDOW } else { OVER_WINDOW }, Call.NODE_MAP_AT, handleFor(m), @intCast(usize, m.*.from & 0xFFFF) * P, m.*.count * P - chance(m, P), address, flags)
+            }
+        }
+        return
+    }
+    if what < 810 {
+        // A mapping where the kernel puts it, or one of them gone.
+        m.*.slot = 1 + chance(m, SLOTS - 1)
+        const s = &m.*.slots[m.*.slot]
+        if s.*.pages != 0 {
+            calls(id, m, DROP_SLOT, Call.UNMAP, s.*.at, s.*.pages * P, 0, 0, 0)
+            return
+        }
+        m.*.count = 1 + chance(m, PAGES)
+        if chance(m, 5) == 0 {
+            m.*.kind = OBJECT
+            m.*.from = @intCast(u32, @atomicRmw(usize, &objectNumbers, add, 1, monotonic) & 0xFFFF)
+            calls(id, m, MAKES_OBJECT, Call.OBJECT, m.*.count * P, 0, 0, 0, 0)
+            return
+        }
+        picks(m)
+        if m.*.kind == ANON { calls(id, m, PLACE, Call.MAP, 0, m.*.count * P, 0, 0, 0) } else { calls(id, m, PLACE, Call.NODE_MAP, handleFor(m), @intCast(usize, m.*.from & 0xFFFF) * P, m.*.count * P, 0, 0) }
+        return
+    }
+    if what < 825 {
+        if !m.*.ownsBreak { return }
+        m.*.slot = BREAK_SLOT
+        calls(id, m, GROW, Call.BREAK, BREAK + chance(m, PAGES) * P, 0, 0, 0, 0)
+        return
+    }
+    if what < 860 {
+        const which = chance(m, 2)
+        if chance(m, 3) == 0 {
+            calls(id, m, INTO_FILE, Call.NODE_SET, handles[which], 2, chance(m, FILE_PAGES * P), 0, 0)
+        } else {
+            const offset = chance(m, (FILE_PAGES - 6) * P / 8) * 8
+            calls(id, m, INTO_FILE, Call.WRITE, handles[which], DATA + which * FILE_PAGES * P + offset, 8 + chance(m, 6 * P / 8 - 1) * 8, offset, 0)
+        }
+        return
+    }
+    if what < 875 {
+        // The packed file read by a call, or its bytes written into a file
+        // from where the program has them mapped.
+        const offset = chance(m, PACKED_PAGES - 3) * P + chance(m, P)
+        if chance(m, 2) == 0 { calls(id, m, READS, Call.READ, handles[3], SCRATCH + n * P, P, offset, 0) } else { calls(id, m, FROM_PACKED, Call.WRITE, handles[2], PACKED + offset, 1 + chance(m, 2 * P), chance(m, 4 * P), 0) }
+        return
+    }
+    if what < 890 {
+        if m.*.child != 0 {
+            calls(id, m, TAKES, Call.CHANGE, m.*.child, SCRATCH + n * P, 0, 0, 0)
+            return
+        }
+        if m.*.generation >= SEATS / 4 - 1 || chance(m, 2) == 0 { return }
+        const c = newModel()
+        if c == MODELS { return }
+        const its = &models[c]
+        const seed = its.*.seed
+        its.* = m.*
+        its.*.seed = seed
+        its.*.generation += 1
+        its.*.seen[m.*.seat] = m.*.mine
+        its.*.frozen[m.*.seat] = true
+        its.*.seat = 4 * its.*.generation
+        its.*.team = c
+        its.*.mine = 0
+        its.*.made = 0
+        its.*.child = 0
+        m.*.first = c
+        calls(id, m, BRANCHES, Call.BRANCH, 0, 0, 0, 0, 0)
+        return
+    }
+    if what < 903 {
+        // Some process: ended, or stopped until the test lets it go on.
+        const all = scheduler.processes()
+        const pid = @atomicLoad(usize, &all.*.processes[chance(m, all.*.capacity)].pid, monotonic)
+        if pid > scheduler.Scheduler.FIRST_PID { calls(id, m, OPENS, Call.OPEN, pid, 0, 0, 0, 0) }
+        return
+    }
+    if what == 903 {
+        ends(id, m)
+        return
+    }
+    if what < 940 {
+        calls(id, m, PLAIN, Call.YIELD, 0, 0, 0, 0, 0)
+        return
+    }
+    enter(id, layout.Vector.LAPIC_TIMER, 0)
+}
+
+// What a processor may do at any time: a page of its process's looked up
+// that the program did not ask for (a sibling's window, or one where the
+// kernel puts mappings).
+fn guesses(id: usize, m: *Model) -> void {
+    var k: usize = 0
+    while k < 3 {
+        const page = chance(m, PAGES)
+        const address = if k == 0 { Process.MMAP_BASE + chance(m, 512) * P } else { WINDOW + (4 * m.*.generation + chance(m, 4)) * WINDOW_STEP + page * P }
+        if translated(id, address) & Page.PRESENT != 0 { done(GUESSES) }
+        k += 1
+    }
+}
+
+// Every translation the processor has in user mode, however old, names a
+// frame that is held: one given to somebody else before this processor
+// answered would be read and written through it.
+fn holdsAll(id: usize) -> void {
+    var k: usize = 0
+    while k < TRANSLATIONS {
+        const t = &caches[id * TRANSLATIONS + k]
+        if t.*.epoch == epochs[id] && memory.allFrames().holderCount(t.*.entry & Page.ADDRESS) == 0 { fail(48, t.*.page, t.*.entry) }
+        k += 1
+    }
+}
+
+fn turn(id: usize, seed: *usize) -> void {
+    const f = frameOf(id)
+    // An interrupt that waits is taken within a few turns.
+    seed.* = seed.* * 1103515245 + 12345 & 0x7FFFFFFF
+    const waits = @atomicLoad(usize, &pending[id], acquire) != 0
+    if waits || (seed.* >> 12) % 8 == 0 { holdsAll(id) }
+    if waits && (seed.* >> 9) % 4 == 0 {
+        enter(id, if @atomicRmw(usize, &pending[id], xchg, 0, acquire) & FLUSH != 0 { layout.Vector.FLUSH } else { layout.Vector.WAKE }, 0)
+        return
+    }
+    if f.*.r13 != 0 && f.*.rip == CODE + 2 && f.*.rax == 0 {
+        // The branch: a thread of its own from here on.
+        const c = f.*.r13
+        if c >= MODELS { fail(40, c, id) }
+        f.*.r15 = c
+        f.*.r14 = c * 77 + 5
+        f.*.r13 = 0
+        f.*.rip = CODE
+        models[c].call = 0
+        return
+    }
+    const n = f.*.r15
+    if n >= MODELS || f.*.r14 != n * 77 + 5 { fail(41, n, f.*.r14) }
+    const m = &models[n]
+    if f.*.rsp != m.*.stack || f.*.rbx != m.*.mark { fail(42, n, f.*.rsp) }
+    if f.*.rip == CODE + 2 {
+        if m.*.call == 0 { fail(43, n, 0) }
+        f.*.rip = CODE
+        f.*.r13 = 0
+        settle(id, n, m, @bitCast(isize, f.*.rax))
+        return
+    }
+    if f.*.rip != CODE { fail(44, n, f.*.rip) }
+    if m.*.call != 0 {
+        // (Made again: as it was.)
+        if f.*.rax != m.*.call || f.*.rdi != m.*.a[0] || f.*.rsi != m.*.a[1] || f.*.rdx != m.*.a[2] || f.*.r10 != m.*.a[3] || f.*.r8 != m.*.a[4] { fail(45, n, m.*.call) }
+        f.*.rip += 2
+        enter(id, layout.Vector.SYSCALL, 0)
+        return
+    }
+    if m.*.keeper {
+        keeps(id, n, m)
+        return
+    }
+    guesses(id, m)
+    if m.*.touching {
+        const address = placeOf(m)
+        // (What a sibling said it wrote, before the page is looked at.)
+        m.*.floor = if m.*.slot == COMMON_SLOT && m.*.first >= 4 * m.*.generation { @atomicLoad(usize, &written[m.*.team * 4 + m.*.first % 4], acquire) } else { 0 }
+        const entry = translated(id, address)
+        if entry & Page.PRESENT != 0 && entry & Page.USER != 0 && (!m.*.writes || entry & Page.WRITABLE != 0) {
+            const frame = entry & Page.ADDRESS
+            if memory.allFrames().holderCount(frame) == 0 { fail(46, n, frame) }
+            m.*.touching = false
+            looks(n, m, m.*.slot, m.*.first, m.*.writes, unsafe { @ptrFromInt(*usize, layout.Memory.virtual(frame) + 8) })
+            return
+        }
+        m.*.tries += 1
+        if m.*.tries > 1000 { fail(47, n, address) }
+        forget(id, address)
+        faults[id] = address
+        done(FAULTS)
+        enter(id, 14, 4 | (if m.*.writes { @intCast(usize, 2) } else { 0 }) | (entry & Page.PRESENT))
+        return
+    }
+    chooses(id, n, m)
+}
+
+// ---- what holds at any time ----
+
+const FRAMES: usize = END / P
+var references: [FRAMES]u16 = undefined
+var before: [FRAMES]bool = undefined
+var taken: usize = 0
+
+var turnsKept: usize = 0
+var nodes: [4]usize = undefined
+
+fn walk(root: usize) -> memory.Holds {
+    var found = memory.Holds.{ .own = 0, .file = 0, .object = 0, .device = 0 }
+    if root == 0 { return found }
+    var a: usize = 0
+    while a < 256 {
+        const e3 = table(root)[a]
+        a += 1
+        if e3 & Page.PRESENT == 0 { continue }
+        var b: usize = 0
+        while b < 512 {
+            const e2 = table(e3)[b]
+            b += 1
+            if e2 & Page.PRESENT == 0 { continue }
+            var c: usize = 0
+            while c < 512 {
+                const e1 = table(e2)[c]
+                c += 1
+                if e1 & Page.PRESENT == 0 { continue }
+                var d: usize = 0
+                while d < 512 {
+                    const e = table(e1)[d]
+                    d += 1
+                    if e & Page.PRESENT == 0 { continue }
+                    references[(e & Page.ADDRESS) / P] += 1
+                    if e & Page.DEVICE != 0 { found.device += P } else if e & Page.SHARED != 0 { found.object += P } else if e & Page.FILE != 0 { found.file += P } else { found.own += P }
+                }
+            }
+        }
+    }
+    return found
+}
+
+// With the kernel's lock held: how many programs there are; a check that
+// fails ends the test.
+fn audit() -> usize {
+    done(AUDITS)
+    const all = scheduler.processes()
+    const broken = all.*.threads.check()
+    if broken != 0 { fail(50, broken >> 16, broken & 0xFFFF) }
+    var k: usize = 0
+    while k < FRAMES {
+        references[k] = 0
+        k += 1
+    }
+    var many: usize = 0
+    var maps: [4]usize = undefined
+    k = 0
+    while k < 4 {
+        maps[k] = 0
+        k += 1
+    }
+    k = 0
+    while k < all.*.capacity {
+        const p = &all.*.processes[k]
+        k += 1
+        if p.*.state == ProcessState.free { continue }
+        if p.*.pid != scheduler.Scheduler.FIRST_PID { many += 1 }
+        if p.*.state == ProcessState.zombie && !tight && p.*.ending.kind == events.Event.FAULT { fail(51, p.*.pid, @intCast(usize, p.*.ending.detail)) }
+        if p.*.state == ProcessState.stopped { all.send(p, events.Event.RESUME, 0, 0) }
+        const told = p.*.space.holds()
+        const found = walk(p.*.space.root)
+        if told.own != found.own || told.file != found.file { fail(52, if told.own != found.own { told.own } else { told.file }, if told.own != found.own { found.own } else { found.file }) }
+        if told.object != found.object || told.device != found.device { fail(53, told.object, found.object) }
+        var ofFiles: usize = 0
+        var position = p.*.regions.firstFrom(0)
+        while position != regions.NONE {
+            const region = p.*.regions.at(position)
+            if region.*.kind == regions.Kind.FILE {
+                ofFiles += 1
+                var j: usize = 0
+                while j < 4 {
+                    if regions.Image.fileOf(region.*.object) == nodes[j] { maps[j] += 1 }
+                    j += 1
+                }
+            }
+            position = p.*.regions.next(position)
+        }
+        if ofFiles != p.*.fileRegions { fail(54, ofFiles, p.*.fileRegions) }
+        var fd: isize = 0
+        while fd < 64 {
+            const d = p.*.files.get(fd)
+            if d != null && d.?.*.kind == files.Kind.node {
+                var j: usize = 0
+                while j < 4 {
+                    if d.?.*.index == nodes[j] { maps[j] += 1 }
+                    j += 1
+                }
+            }
+            fd += 1
+        }
+        var id: usize = 0
+        while id < CPUS {
+            if p.*.space.root != 0 && (roots[id] == p.*.space.root) != p.*.loaded.has(id) { fail(55, id, p.*.pid) }
+            id += 1
+        }
+    }
+    k = 0
+    while k < 4 {
+        if vfs.fileSystem().node(nodes[k]).*.opens != maps[k] { fail(56, vfs.fileSystem().node(nodes[k]).*.opens, maps[k]) }
+        k += 1
+    }
+    const frames = memory.allFrames()
+    k = 0
+    while k < FRAMES {
+        if @intCast(usize, references[k]) > frames.holderCount(k * P) { fail(57, k, @intCast(usize, references[k])) }
+        k += 1
+    }
+    var free: usize = 0
+    var frame = frames.*.freeList
+    while frame != 0 {
+        if frames.holderCount(frame) != 0 { fail(58, frame, 0) }
+        frame = Bytes.read64(Bytes.pointer(layout.Memory.virtual(frame)), 0)
+        free += 1
+        if free > FRAMES { fail(59, free, 0) }
+    }
+    if free != frames.*.freeCount { fail(60, free, frames.*.freeCount) }
+    return many
+}
+
+// The frames that are the store's: files' pages and the tables that name
+// them.
+fn stored(file: usize) -> void {
+    const store = archive.files()
+    const root = @intCast(usize, store.*.roots[file])
+    if root == 0 { return }
+    before[root] = true
+    const leaf = Bytes.read32(Bytes.pointer(layout.Memory.virtual(root * P)), 0)
+    if leaf != 0 { before[leaf] = true }
+    var k: usize = 0
+    while k < PACKED_PAGES {
+        const frame = store.page(file, k)
+        if frame != 0 { before[frame / P] = true }
+        k += 1
+    }
+}
+
+// Every program is gone: what is left is what was there before (`first`:
+// noted now).
+fn settled(first: bool) -> void {
+    const tree = vfs.fileSystem()
+    var k: usize = 0
+    while k < 3 {
+        if tree.truncate(nodes[k], 0) != 0 { fail(61, k, 0) }
+        k += 1
+    }
+    if process.changesWaiting() != 0 { fail(62, process.changesWaiting(), 0) }
+    if archive.files().*.claims != 0 { fail(63, archive.files().*.claims, 0) }
+    if objects.pagesMade() != 0 { fail(64, objects.pagesMade(), 0) }
+    const frames = memory.allFrames()
+    while taken != 0 {
+        const next = Bytes.read64(Bytes.pointer(layout.Memory.virtual(taken)), 0)
+        frames.free(taken)
+        taken = next
+    }
+    stored(roundFile)
+    k = layout.Memory.FREE / P
+    while k < FRAMES {
+        const held = frames.holderCount(k * P) != 0
+        if first { before[k] = held }
+        if held != before[k] { fail(65, k, if held { 1 } else { 0 }) }
+        k += 1
+    }
+}
+
+// ---- the rounds ----
+
+// A program with one thread; false when there is no memory for it.
+fn spawns() -> bool {
+    const all = scheduler.processes()
+    const made = all.create(0)
+    if made == null { return false }
+    const p = made.?
+    p.*.space = memory.Space.create()
+    p.*.events.native = true
+    p.*.breakStart = BREAK
+    p.*.breakEnd = BREAK
+    const ANONYMOUS = regions.Kind.ANONYMOUS
+    var good = p.*.space.isValid()
+    if good { good = p.*.regions.insertDisjoint(regions.Region.{ .start = SCRATCH, .end = SCRATCH + MODELS * P, .kind = ANONYMOUS, .object = 0 }) }
+    if good { good = p.*.regions.insertDisjoint(regions.Region.{ .start = DATA, .end = DATA + 2 * FILE_PAGES * P, .kind = ANONYMOUS, .object = 0 }) }
+    if good { good = p.*.regions.insertDisjoint(regions.Region.{ .start = PACKED, .end = PACKED + PACKED_SIZE, .kind = regions.Kind.IMAGE, .object = regions.Image.word(roundFile, 0, false) }) }
+    if good { good = p.*.regions.insertDisjoint(regions.Region.{ .start = COMMON, .end = COMMON + SEATS * P, .kind = ANONYMOUS, .object = 0 }) }
+    const n = newModel()
+    if !good || n == MODELS {
+        p.releaseMemory()
+        all.discard(p)
+        return false
+    }
+    var k: usize = 0
+    while k < 4 {
+        const fd = p.*.files.openNode(nodes[k], if k == 3 { files.Open.READ_ONLY } else { files.Open.READ_WRITE })
+        const handle = native_objects.handleOf(p, fd)
+        if handles[k] != 0 && handle != handles[k] { fail(70, handle, handles[k]) }
+        handles[k] = handle
+        k += 1
+    }
+    models[n].ownsBreak = true
+    seated(&models[n], 0)
+    starting(&all.recordOf(@intCast(usize, p.*.mainThread)).*.context, n)
+    return true
+}
+
+fn begins() -> void {
+    tight = round % 3 == 2
+    roundFile = round
+    nextModel = CPUS
+    steps = 0
+    budget = STEPS
+    var name: [2]u8 = undefined
+    name[0] = 112
+    name[1] = @intCast(u8, 65 + roundFile)
+    const tree = vfs.fileSystem()
+    nodes[3] = tree.lookup(tree.lookup(tree.lookup(vfs.Vfs.ROOT, "system".pointer, 6), "programs".pointer, 8), &name, 2)
+    if nodes[3] == vfs.Vfs.NONE { fail(71, round, 0) }
+    var k: usize = 0
+    while k < 3 {
+        if !spawns() { fail(72, k, 0) }
+        k += 1
+    }
+    if tight {
+        while memory.allFrames().freeBytes() > 700 * P {
+            const frame = memory.allFrames().allocateUnzeroed()
+            Bytes.write64(Bytes.pointer(layout.Memory.virtual(frame)), 0, taken)
+            taken = frame
+        }
+    }
+}
+
+// The first process's threads: one that looks on, and one for each other
+// processor at the end.
+fn keeps(id: usize, n: usize, m: *Model) -> void {
+    if n != 0 {
+        calls(id, m, PLAIN, Call.WAIT, 0, 0, 0xFFFFFFFFFFFFFFFF, 0, 0)
+        return
+    }
+    turnsKept += 1
+    if turnsKept % 4 != 0 {
+        calls(id, m, PLAIN, Call.YIELD, 0, 0, 0, 0, 0)
+        return
+    }
+    const all = scheduler.processes()
+    smp.lock(id)
+    if audit() == 0 {
+        if @atomicLoad(usize, &steps, monotonic) < budget {
+            if !spawns() && !tight { fail(73, 0, 0) }
+        } else {
+            settled(round == 0)
+            round += 1
+            if round == ROUNDS {
+                // The end: every processor comes out of the kernel, a
+                // thread for each.
+                @atomicStore(bool, &over, true, release)
+                var slot: usize = 0
+                while slot < all.*.threads.top {
+                    if all.*.threads.briefs[slot].state == ThreadState.blocked { all.*.threads.become(slot, ThreadState.ready) }
+                    slot += 1
+                }
+            } else {
+                begins()
+            }
+        }
+    }
+    all.kickIdle()
+    smp.unlockToUser()
+    if @atomicLoad(bool, &over, acquire) {
+        var k: usize = 0
+        while k < CPUS {
+            _ = @atomicRmw(usize, &pending[k], or, WAKE, release)
+            k += 1
+        }
+    }
+}
+
+fn processor(id: usize) -> void {
+    var here: usize = 0
+    @atomicStore(usize, &stacks[id], @intFromPtr(&here), release)
+    var turns = threads.Turns.begin(false)
+    var seed = id * 7919 + 17
+    smp.lock(id)
+    if !scheduler.processes().switchTo(frameOf(id)) { fail(74, id, 0) }
+    smp.unlockToUser()
+    while !@atomicLoad(bool, &over, acquire) {
+        turns.turn()
+        turn(id, &seed)
+    }
+}
+
+// ---- the machine ----
+
+fn put(index: usize, offset: usize, stored_: usize) -> void {
+    const place = 16 + index * RECORD
+    image[place] = 112
+    image[place + 1] = @intCast(u8, 65 + index)
+    Bytes.write64(&image, place + archive.Archive.NAME_CAPACITY, offset)
+    Bytes.write64(&image, place + archive.Archive.NAME_CAPACITY + 8, PACKED_SIZE)
+    Bytes.write64(&image, place + archive.Archive.NAME_CAPACITY + 16, stored_)
+}
+
+fn boot() -> u8 {
+    var state: usize = 88172645463325252
+    var k: usize = 0
+    while k < PACKED_SIZE {
+        state = state ^ (state << 13)
+        state = state ^ (state >> 7)
+        state = state ^ (state << 17)
+        plain[k] = @intCast(u8, (state >> 20) & (if (k >> 12) & 1 == 0 { 0x0F } else { 0x07 }))
+        k += 1
+    }
+    const magic = "BRIXFS03"
+    k = 0
+    while k < 8 {
+        image[k] = magic[k]
+        k += 1
+    }
+    Bytes.write64(&image, 8, ROUNDS)
+    const first = Page.up(16 + ROUNDS * RECORD)
+    const large = chunks.pack(&plain, PACKED_SIZE, unsafe { @ptrFromInt([*]u8, @intFromPtr(&image) + first) }, ROOM - first, 6, std.heap.allocator())
+    if large == 0 { return 3 }
+    // (The same bytes for each round's file, in pages of their own: those
+    // of a chunk that is unpacked are free frames.)
+    k = 0
+    while k < ROUNDS {
+        put(k, first + k * Page.up(large), large)
+        Bytes.copy(Bytes.pointer(layout.Memory.virtual(layout.Memory.FREE) + first + k * Page.up(large)), unsafe { @ptrFromInt([*]const u8, @intFromPtr(&image) + first) }, large)
+        k += 1
+    }
+    Bytes.copy(Bytes.pointer(layout.Memory.virtual(layout.Memory.FREE)), &image, first)
+    // (What the programs' calls read and write, at their addresses.)
+    if unsafe { linux.mmap(SCRATCH, 0x0A000000, 3, 0x2 | 0x20 | 0x4000 | 0x100000, -1, 0) } != @bitCast(isize, SCRATCH) { return 4 }
+    Bytes.copy(Bytes.pointer(PACKED), &plain, PACKED_SIZE)
+    k = 0
+    while k < 2 * FILE_PAGES * P / 8 {
+        Bytes.write64(Bytes.pointer(DATA), k * 8, fileWord(k * 8 / P / FILE_PAGES, k * 8 / P % FILE_PAGES))
+        k += 1
+    }
+    const info = Bytes.pointer(layout.Blob.virtual(layout.Blob.BOOT_INFO))
+    Bytes.write64(info, layout.Info.ARCHIVE_PHYS, layout.Memory.FREE)
+    Bytes.write64(info, layout.Info.ARCHIVE_SIZE, first + ROUNDS * Page.up(large))
+    Bytes.write64(info, layout.Info.FREE_PHYS, layout.Memory.FREE)
+    // (The loader's word for how much there is, KiB above the first MiB:
+    // 160 MiB in all without one.)
+    const loader = layout.Memory.FREE - P
+    Bytes.write32(Bytes.pointer(layout.Memory.virtual(loader)), 0, 1)
+    Bytes.write32(Bytes.pointer(layout.Memory.virtual(loader)), 8, (END - 0x100000) / 1024)
+    Bytes.write64(info, layout.Info.MBI, loader)
+    memory.allFrames().init()
+    frame_module.Sse.setUp()
+    acting = 0
+    smp.processors().*.running = 1
+    smp.processors().*.usable = true
+    smp.processors().*.x2 = true
+    smp.armFlush()
+    k = 0
+    while k < CPUS {
+        acting = k
+        smp.joined(k)
+        smp.arenas.at(k).* = @intFromPtr(&arenas[k])
+        pending[k] = 0
+        roots[k] = 0
+        epochs[k] = 1
+        stacks[k] = 0
+        k += 1
+    }
+    k = 0
+    while k < CPUS * TRANSLATIONS {
+        caches[k].page = 0
+        caches[k].epoch = 0
+        k += 1
+    }
+    acting = 0
+    _ = console.logOnly(true)
+    vfs.fileSystem().init()
+    scheduler.processes().init()
+    objects.table().init()
+    objects.spreadMade = native_objects.spreadMade
+    // (The object table grows by a frame when more live than ever before,
+    // for good: as large at the start as the programs here need it.)
+    k = 0
+    while k < WARM {
+        if objects.table().create(1) != k { return 8 }
+        k += 1
+    }
+    while k > 0 {
+        k -= 1
+        objects.table().release(k)
+    }
+    k = 0
+    while k < 3 {
+        nodes[k] = vfs.fileSystem().create(vfs.NodeKind.file, 0x180)
+        const name: u8 = @intCast(u8, 97 + k)
+        if nodes[k] == vfs.Vfs.NONE || vfs.fileSystem().link(vfs.Vfs.ROOT, unsafe { @ptrCast([*]const u8, &name) }, 1, nodes[k]) != 0 { return 5 }
+        handles[k] = 0
+        k += 1
+    }
+    handles[3] = 0
+    const all = scheduler.processes()
+    const keeper = all.create(0)
+    if keeper == null { return 6 }
+    keeper.?.*.space = memory.Space.create()
+    keeper.?.*.events.native = true
+    k = 0
+    while k < CPUS {
+        const slot = if k == 0 { keeper.?.*.mainThread } else { all.createThread(keeper.?) }
+        const n = newModel()
+        models[n].keeper = true
+        starting(&all.recordOf(@intCast(usize, slot)).*.context, n)
+        k += 1
+    }
+    k = 0
+    while k < DID {
+        did[k] = 0
+        k += 1
+    }
+    k = 0
+    while k < FRAMES {
+        before[k] = false
+        k += 1
+    }
+    begins()
+    acting = CPUS
+    return 0
+}
+
+fn tells(what: usize, words: []const u8) -> void {
+    number(did[what])
+    say(words)
+}
+
+pub fn main() -> u8 {
+    if layout.Memory.KERNEL_VIRTUAL != VIEW {
+        say("tests/run_std_modules.sh builds this test, with the kernel's view of memory at 0x100000000000\n")
+        return 1
+    }
+    if unsafe { linux.mmap(VIEW, END, 3, 0x2 | 0x20 | 0x4000 | 0x100000, -1, 0) } != @bitCast(isize, VIEW) { return 2 }
+    _ = crash.install()
+    cpu.host1 = one
+    cpu.host2 = two
+    const result = boot()
+    if result != 0 { return result }
+    var made: [CPUS]threads.RawThread = undefined
+    var k: usize = 0
+    while k < CPUS {
+        if unsafe { threads.spawnRawInto(threads.Start.default(processor, k), &made[k]) } != threads.Spawned.started { return 7 }
+        k += 1
+    }
+    k = 0
+    while k < CPUS {
+        made[k].join()
+        k += 1
+    }
+    say("     ")
+    tells(TOUCHES, " pages looked at, ")
+    tells(FAULTS, " faults, ")
+    tells(COPIES, " branches, ")
+    tells(MAKES, " threads, ")
+    tells(SENDS, " ended or stopped by another, ")
+    tells(AUDITS, " audits, ")
+    number(smp.flushChangeCount())
+    say(" changes waited for processors\n")
+    k = 0
+    while k < DID {
+        if did[k] == 0 { fail(80, k, 0) }
+        k += 1
+    }
+    say("eight processors map, fault, branch, unmap and end programs at once: no byte of another's, every count as the tables have it, no frame lost\n")
+    return 13
+}

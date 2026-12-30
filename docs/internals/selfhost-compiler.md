@@ -1705,7 +1705,7 @@ convention the guide's `tests/` citations use):
 | `146_selfhost_parser_runtime.mlx` | `parser.mlx` end-to-end parsing into the `ast/store.mlx` node store |
 | `148_selfhost_types_runtime.mlx` | `types.mlx` type interning/layout |
 | `149_selfhost_type_resolution_runtime.mlx` | resolving syntax type expressions to interned `Type`s |
-| `150_selfhost_symbols_runtime.mlx` | `symbols.mlx` scope/symbol table construction |
+| `150_selfhost_symbols_runtime.mlx` | `symbols.mlx` scope/symbol table construction; a symbol keeps its address while more are made |
 | `152_selfhost_function_flow_sema_runtime.mlx` | `sema/functions.mlx` + `sema/control_flow.mlx` body analysis |
 | `153_selfhost_builtins_runtime.mlx` | `sema/builtins/` registry arity/result typing |
 | `154_selfhost_move_sema_runtime.mlx` | move/ownership state transitions in `sema/symbols/symbol.mlx` |

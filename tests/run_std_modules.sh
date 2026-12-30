@@ -416,6 +416,10 @@
 #   tests/943_kernel_clock_told_runtime.mlx
 #                                       the clock brixOS tells a program
 #                                       never goes back (clock.mlx, told)
+#   tests/950_kernel_clock_rate_runtime.mlx
+#                                       the counter's rate at boot, measured
+#                                       while the processor is taken away
+#                                       (clock.mlx, Measured)
 #   tests/794_kernel_outside_words_overflow_runtime.mlx
 #                                       words from outside the kernel at
 #                                       2^63 and 2^64 - 1
@@ -592,6 +596,21 @@
 #                                       through dbus.loop: period timers
 #                                       against the clock, the stop handle,
 #                                       who holds a sound card
+#   tests/955_task_pool_jobs_runtime.mlx    std.task's pool through its
+#   tests/956_task_scopes_cancel_runtime.mlx  raw interface: jobs, scopes
+#   tests/957_task_pool_workers_runtime.mlx  and their cancel, workers,
+#   tests/958_task_ranges_runtime.mlx   parallel loops (several runs and
+#                                       the debug runs:
+#                                       tools/check_std_task.sh)
+#   tests/960_task_pool_process_runtime.mlx  the pool in its process: signals,
+#                                       forks
+#   tests/961_task_pool_straits_runtime.mlx  a stopped thief, deep stacks, no
+#                                       memory
+#   tests/962_task_pool_storm_runtime.mlx  everything at once, and the
+#                                       process's end in it
+#   tests/963_task_deque_runtime.mlx    the pool's deque under thieves
+#   tests/959_shared_heap_cache_runtime.mlx  std.shared.heap's cache of
+#                                       free blocks a thread
 #   tests/387_hash_map_runtime.mlx      std.HashMap, std.AutoHashMap,
 #   tests/388_array_list_runtime.mlx    std.StringHashMap, std.ArrayList and
 #   tests/389_hash_set_runtime.mlx      std.AutoHashSet under the leak check
@@ -628,6 +647,14 @@
 #   tests/723_kernel_vfs_packed_files_runtime.mlx
 #                                       brixOS's file tree over damaged
 #                                       packed files (kernel_memory)
+#   tests/930_kernel_fixed_places_runtime.mlx
+#                                       brixOS's mappings at an address of
+#                                       the program's, over what no mapping
+#                                       holds (kernel_memory)
+#   tests/931_kernel_memory_threads_runtime.mlx
+#                                       brixOS's memory calls and page
+#                                       faults from eight processors at once
+#                                       (kernel_memory)
 #   tests/901_kernel_sound_node_runtime.mlx
 #                                       brixOS's /devices/sound: a node an
 #                                       output, one writer, the record
@@ -896,6 +923,7 @@ run 633_kernel_linux_signal_restart_runtime "brixOS's Linux signals (linux/syste
 run 634_kernel_linux_timespec_runtime "brixOS's Linux timespec (linux/system.mlx, System.timespecValue), built for the host: ordinary values their nanoseconds, the largest that fits itself, one more and LONG_MAX seconds (sleep infinity) forever (-1) instead of a wrapped -1 that returned at once; a negative tv_sec, a tv_nsec of 10^9 or more EINVAL"
 run 635_kernel_linux_clock_nanosleep_runtime "brixOS's Linux clock_nanosleep (linux/system.mlx, System.sleepLength), built for the host: relative times as given on either clock; TIMER_ABSTIME until that time of MONOTONIC, BOOTTIME or REALTIME, 0 when it has passed; forever kept; another clock or flag EINVAL"
 run 943_kernel_clock_told_runtime "the clock brixOS tells a program (clock.mlx, told), built for the host: a processor whose counter is behind is told what another was told already, and four threads that ask at once see it never go back"
+run 950_kernel_clock_rate_runtime "the rate of the time-stamp counter as brixOS measures it at boot (clock.mlx, Measured), built for the host: a shot of the PIT whose begin or end the processor missed is refused, one it was away in the middle of is right, and several say together what each alone does not"
 run 794_kernel_outside_words_overflow_runtime "words from outside the kernel (a program's, a disk's, a counter's) at 2^63 and 2^64 - 1 in the sums and products the kernel makes with them"
 run 946_kernel_card_numbers_runtime "the kernel's side of the card and numbers it does not choose, against the RX 580 as a table: sizes, offsets and counts at the ends of 31, 32, 63 and 64 bits, every word of a stream, clocks that are apart"
 run 636_kernel_pipe_atomic_write_runtime "brixOS's pipes (pipe.mlx Pipe.writableFor, files.mlx Descriptors.write), built for the host over the kernel's pipe and descriptor tables: 3900 bytes in, a non-blocking write of 200 would_block with nothing taken and one of 196 taken whole; a full pipe writable for nothing; a write longer than PIPE_BUF takes what fits"
@@ -949,6 +977,15 @@ run 783_kernel_system_program_runtime "which programs are brixOS's own (system_p
 run 785_bus_rights_runtime "what only the system's own programs have on MLXIPC (projects/desktop/ipc/policy.mlx): the desktop's services' names and the permissions notifications.manage, login.power and ipc.manage are the table's program's when it is one of the system's own, not a name's, a sandboxed app's or another system program's; the user's own rules take them away and cannot give them; a granted program has them; with the gate off all is as before; std.appid's beside and systemProgram on this process"
 run 944_notification_fate_runtime "a notification's bubble at a tick of beacon's (fate.mlx): dismissed a millisecond after the tick read the clock, it fades out from then on, and beacon goes on"
 run 949_init_durations_runtime "a service file's durations: the units, and a number of any length is the longest there is"
+run 955_task_pool_jobs_runtime "std.task's pool: 10^6 jobs in batches, taken by whichever thread, each result there once; joins that help inside recursion; contexts and results of every size, moved in and out; records used again and none left out"
+run 956_task_scopes_cancel_runtime "std.task's scopes: a cancel reaches every scope below and is told once, a job that never began dropped before it ends, a cut parallel loop telling nobody; the first error by order, one that cancels and one that does not; deadlines, and what a call brought at one handed on; waits in the kernel and for another thread ended from their first instruction on"
+run 957_task_pool_workers_runtime "std.task's workers: retired and started again, never above the bound, one more for each that waits in the kernel, woken for work and not for more, a job spawned at any step of a worker's way to its park run, one that ends as its joiner parks waking it; joins across threads that own no deque; 24 outside threads on 16 slots; one processor"
+run 958_task_ranges_runtime "std.task's parallel loops: every item once whatever the grain, sums and lists in the items' order, the first error ends it, rows within rows, the arena back after each run, with workers and with none"
+run 959_shared_heap_cache_runtime "std.shared.heap's cache a thread: blocks zeroed, aligned and apart among six threads that free each other's, the live bytes exact when they ended, 150 threads in turn on the first one's slabs, a heap emptied under it"
+run 960_task_pool_process_runtime "std.task's pool in its process: a worker takes none of the process's signals and still hears a cancel, whatever mask it was started with, and one that comes late does not end the call after it; a shorter time for parked workers holds for those parked already; forks while the other threads take and free blocks, queue jobs and park: the child's heap, pool, scopes and cancel"
+run 961_task_pool_straits_runtime "std.task's pool in straits: a thief stopped between its two compare-exchanges while its job's record is used thousands of times runs nothing; entries of joined jobs left in a deque are not run again; a joiner deep in its stack helps with nothing, on a main thread with a small stack too; a job queued while a joiner parks gets another worker; without memory for threads tasks run at their spawn, without any for records a loop goes on whole"
+run 962_task_pool_storm_runtime "std.task's pool under everything at once: seven threads that spawn, more workers than processors and their number changing, thieves that stop with an entry in their hand, batches, loops, cancelled trees of scopes and kernel waits, every result right and nothing left at the end; then the process ends in the middle of it, by its main thread, a worker or another thread"
+run 963_task_deque_runtime "the task pool's deque alone: its owner pops two or three entries under three thieves, four million times, and fills 300 deques through two grows: each entry taken once, none lost"
 run 910_resonance_system_runtime "what resonance asks of the system it runs on (projects/desktop/audio/system.mlx) through the loop it runs on (dbus.loop), built for the host: a period timer readable by its token and not before its period; however the reads fall, what it says it fired adds up to the periods that passed by the clock (none early, none lost, a pause of several periods caught up in one read); what fired before timerTaken dropped; two timers apart; closed, nothing wakes the loop; no period no timer, a period past the clock's end one that never comes; INT and TERM on the stop handle, each said once; who holds something the process that has it open, by its name from /proc, cut to the room given, nobody what nobody has; ALSA's cards and PulseAudio apps Linux's"
 run 786_compositor_lock_hotkey_runtime "the compositor's lock hotkey under keyboard-shortcuts-inhibit (windows.mlx, keyboardKey, built for the host): a window that took the hotkeys gets Super and the other hotkeys, the lock hotkey still runs the locker and does not reach the window, Super does not stay held; without an inhibitor as ever"
 run 890_card_canvas_kernels_runtime "Voyager's card canvas's kernels (projects/webkit/port/mlx/card), compiled by our Vulkan driver's shader compiler and run in the interpreter of the card's words, word for word the processor's reference: the sprite for every alpha, the quad through maps at chance with edges, masks and matrices, the blur against three boxes run"
@@ -1001,6 +1038,8 @@ kernel_memory() {
 kernel_memory 722_kernel_archive_store_runtime "the kernel's store of packed files (projects/brix/kernel/archive.mlx, Store) over its own frames (memory.mlx), real threads as four processors: every chunk's bytes, a chunk with a flipped byte, tables and sizes that lie, two records of the same bytes, memory out, claims left lying and taken back, chunks made by a claim and a fetch at once while other programs write over what came back; every frame accounted for, none free twice"
 kernel_memory 723_kernel_vfs_packed_files_runtime "the kernel's file tree (projects/brix/kernel/vfs.mlx) over an archive with damaged packed files: reads, copies, writes and cuts at a damaged chunk are io_error and change nothing, what lies before it is had, memory out is no_space, a write makes pages of the file's own"
 kernel_memory 925_kernel_space_counts_runtime "what a process's memory is said to be (projects/brix/kernel/memory.mlx, Space.holds) against a walk over every page table, after each of 40,000 random steps of five processes: mappings, objects, a packed program's pages, files mapped that change meanwhile, a device's, branches, copies, memory out, a second processor answering its flushes in its own time; what the kernel places lies over no mapping the program put there; and a file's mapping (node_map, node_map_at): no page and no chunk at the call, each page the file's at its first touch, zeros where the file was cut, the file held by it"
+kernel_memory 930_kernel_fixed_places_runtime "a mapping put where the process has pages of no mapping (its program's segments, its break, the stack it started with; projects/brix/kernel/process.mlx, mapFixed): a file there is what is read and the page before it free again, once another processor that has it answered; exists with KEEP, touched or not; a file over the break or the stack refused, memory there zeros; the break not raised into a mapping or the loader"
+kernel_memory 931_kernel_memory_threads_runtime "brixOS's memory calls and page faults from eight processors at once (threads, each with a cache of translations that forgets only what the kernel tells it to), through the kernel's trap path: programs of up to four threads map memory, changing files, packed files and memory objects anywhere, over what is there or only where nothing is, reserve, unmap, move the break, branch, make threads, end and stop each other, also with memory out in the middle: every page says what its thread left there or its file has, a branch nothing its siblings wrote since, a processor's old translation names a held frame; the counts, holders, files' uses and the thread table right whenever looked at; no frame, change or claim left after a round"
 kernel_memory 926_kernel_chunk_waits_runtime "a fault on a chunk of a packed file that another processor unpacks, through the kernel's trap path and scheduler: the thread sleeps at its instruction until the chunk is published, damaged or not, or a job is free, and is told by nothing else; three processors and eleven threads over one file come to the kernel a few times a chunk; a kill ends one that sleeps so; a processor that unpacks answers its flushes meanwhile"
 kernel_memory 930_kernel_wait_list_cases_runtime "the kernel's wake lists (projects/brix/kernel/waiters.mlx) on a machine of one processor: 120 threads in reads of 120 pipes, 120 in waits for channels, 60 in reads of sockets, 16 that wait for a child each: a change readies the one thread that waits for it and nobody else, and the scheduler's passes visit none that waits; a signal, an alert and an alert before the read each end a read; a handler of the Linux layer's leaves the rax of a thread that is in no call as it was, and one that ends a sleep whose time had come sleeps as long as it asks for; a suspended thread and a stopped process's do not run until they go on; a child that leaves a group ends the wait for it; an event that can be taken from now on (the upcall set or over, its kinds, its thread's end) ends the event thread's read; the room a sound driver makes, or its device's going, ends the write that waits for it"
 kernel_memory 930_kernel_wait_lists_runtime "the kernel's wake lists under chance, eight processors in turns (tests/support/kernel_machine.mlx: the kernel from its trap path on, programs that read, write, wait, connect, branch, end, stop and suspend each other): after each of 720,000 entries every wait that is over is ready, whoever became ready had a reason, nobody who does not wait is in a list, nothing noted is left, no processor sleeps while a thread could run; and at each round's end nothing is left of the programs"

@@ -25,6 +25,12 @@
 // A filter that reads around a pixel (a blur) needs the pixels around a
 // block: each block is mixed with a margin as wide as all such filters of
 // the image reach together, and what is stale grows by it too.
+//
+// The layers are not read while they are mixed: the thread of the window
+// first takes down what each shows and how it is laid on what is below it
+// (Step: its pixels as views, core/device.mlx, its numbers copied). A
+// block is made from the steps alone, into the tiles of a claim, so that
+// any thread can make it.
 const std = @import("std")
 const device_module = @import("./device.mlx")
 const mask_module = @import("./mask.mlx")
@@ -40,8 +46,9 @@ const generators = @import("../generators/registry.mlx")
 pub const Image = image_module.Image
 pub const Node = node_module.Node
 pub const Rect = geom.Rect
+const View = device_module.View
+const Params = node_module.Params
 
-const BLOCK: i32 = 256
 // Clones of clones this deep show nothing (a ring of them would never end).
 const DEEPEST: usize = 24
 
@@ -65,21 +72,281 @@ fn hasMasks(node: *Node) -> bool {
     return false
 }
 
-// The masks of `node` applied to its `width` x `height` pixels of `area`.
-fn applyMasks(image: *Image, node: *Node, area: Rect, layer: [*]u32, pool: *scratch.Pool) -> void {
+// What a step shows.
+// its pixels, the overlay painted over them
+const PAINT: u8 = 0
+// the steps inside it, laid over nothing
+const GROUP: u8 = 1
+// what a generator makes
+const FILL: u8 = 2
+// what the step inside it shows, moved
+const MOVED: u8 = 3
+// what is below it, filtered (and it is not laid on it but mixed in)
+const FILTER: u8 = 4
+
+// A shown node taken down: how it is laid on what is below it, what it
+// shows, and the masks over that. Made once and then only read; a list
+// goes from the lowest to the topmost (`next`), and so do masks.
+pub const Step = struct {
+    kind: u8
+    blend: u16
+    opacity: u8
+    // Laid only where something is below it.
+    inherits: bool
+    next: ?@immutable(*const Step)
+    // A group's steps, a moved step.
+    inside: ?@immutable(*const Step)
+    masks: ?@immutable(*const Mask)
+    // A paint layer: its pixels, the overlay with the selection it keeps
+    // to, and whether the overlay keeps the alpha.
+    pixels: ?@immutable(*const View)
+    overlay: ?@immutable(*const View)
+    overlayOpacity: u8
+    overlayBlend: u16
+    overlayLocked: bool
+    // Where a filter filters; what the overlay keeps to.
+    amounts: ?@immutable(*const View)
+    params: ?@immutable(*const Params)
+    // How far a moved step is moved; how large a fill's image is.
+    x: i32
+    y: i32
+}
+
+// A mask over what a step shows: without `params` its alpha is taken down
+// to the amounts, with them it is filtered where they say.
+const Mask = struct {
+    amounts: @immutable(*const View)
+    params: ?@immutable(*const Params)
+    next: ?@immutable(*const Mask)
+}
+
+// Taking steps down: their memory comes from `pool` (the caller gives it
+// back, after drop()).
+const Taker = struct {
+    image: *Image
+    pool: *scratch.Pool
+}
+
+fn keepStep(taker: *Taker, step: Step) -> ?@immutable(*const Step) {
+    const memory = scratch.bytes(taker.*.pool, @sizeOf(Step))
+    if memory == null { return null }
+    unsafe {
+        const made: *Step = @ptrCast(*Step, memory.?)
+        made.* = step
+        return @ptrCast(@immutable(*const Step), made)
+    }
+}
+
+fn keepParams(taker: *Taker, params: *const Params) -> ?@immutable(*const Params) {
+    const memory = scratch.bytes(taker.*.pool, @sizeOf(Params))
+    if memory == null { return null }
+    unsafe {
+        const made: *Params = @ptrCast(*Params, memory.?)
+        made.* = params.*
+        return @ptrCast(@immutable(*const Params), made)
+    }
+}
+
+fn dropMask(mask: ?@immutable(*const Mask)) -> void {
+    var at = mask
+    while at != null {
+        device_module.dropView(at.?.*.amounts)
+        at = at.?.*.next
+    }
+}
+
+// The steps from `first` on are over: their views go.
+pub fn drop(first: ?@immutable(*const Step)) -> void {
+    var at = first
+    while at != null {
+        const step = at.?
+        if step.*.pixels != null { device_module.dropView(step.*.pixels.?) }
+        if step.*.overlay != null { device_module.dropView(step.*.overlay.?) }
+        if step.*.amounts != null { device_module.dropView(step.*.amounts.?) }
+        dropMask(step.*.masks)
+        drop(step.*.inside)
+        at = at.?.*.next
+    }
+}
+
+// The masks of `node` over `area`.
+fn takeMasks(taker: *Taker, node: *Node, area: Rect) -> ?@immutable(*const Mask) {
+    var first: ?@immutable(*const Mask) = null
+    const items = node.*.children.items()
+    var index = items.length
+    while index > 0 {
+        index -= 1
+        const child = items[index]
+        const kind = child.*.kind
+        if !child.*.visible || child.*.device == null || (kind != node_module.TRANSPARENCY_MASK && kind != node_module.FILTER_MASK) { continue }
+        const amounts = device_module.view(child.*.device.?, area)
+        if amounts == null { continue }
+        var params: ?@immutable(*const Params) = null
+        if kind == node_module.FILTER_MASK { params = keepParams(taker, &child.*.params) }
+        const memory = if kind == node_module.FILTER_MASK && params == null { null } else { scratch.bytes(taker.*.pool, @sizeOf(Mask)) }
+        if memory == null {
+            device_module.dropView(amounts.?)
+            continue
+        }
+        unsafe {
+            const made: *Mask = @ptrCast(*Mask, memory.?)
+            made.* = Mask.{ .amounts = amounts.?, .params = params, .next = first }
+            first = @ptrCast(@immutable(*const Mask), made)
+        }
+    }
+    return first
+}
+
+// What `node` shows in `area`, with its masks, as a step before `next`.
+// Null: nothing at all.
+fn take(taker: *Taker, node: *Node, area: Rect, depth: usize, next: ?@immutable(*const Step)) -> ?@immutable(*const Step) {
+    if depth > DEEPEST { return null }
+    const image = taker.*.image
+    const kind = node.*.kind
+    var step = Step.{
+        .kind = PAINT,
+        .blend = node.*.blend,
+        .opacity = node.*.opacity,
+        .inherits = node.*.inheritAlpha,
+        .next = next,
+        .inside = null,
+        .masks = null,
+        .pixels = null,
+        .overlay = null,
+        .overlayOpacity = node.*.overlayOpacity,
+        .overlayBlend = node.*.overlayBlend,
+        .overlayLocked = node.*.alphaLocked,
+        .amounts = null,
+        .params = null,
+        .x = 0,
+        .y = 0,
+    }
+    if kind == node_module.GROUP {
+        step.kind = GROUP
+        step.inside = takeAll(taker, node, area, depth + 1, null)
+    } else if kind == node_module.FILL {
+        step.kind = FILL
+        step.x = image.*.width
+        step.y = image.*.height
+        step.params = keepParams(taker, &node.*.params)
+        if step.params == null { return null }
+    } else if kind == node_module.CLONE {
+        const source = node_module.find(image.*.root, node.*.cloneOf)
+        if source == null || node_module.isMask(source.?.*.kind) || source.?.*.kind == node_module.FILTER { return null }
+        step.kind = MOVED
+        if node.*.device != null {
+            step.x = node.*.device.?.*.x
+            step.y = node.*.device.?.*.y
+        }
+        step.inside = take(taker, source.?, geom.moved(area, -step.x, -step.y), depth + 1, null)
+        if step.inside == null { return null }
+    } else if kind == node_module.FILTER || node_module.isMask(kind) {
+        return null
+    } else {
+        var source = node.*.device
+        if node.*.substitute != null { source = node.*.substitute }
+        if source == null { return null }
+        const painted = node.*.overlay != null && device_module.touches(node.*.overlay.?, area)
+        if !painted && source.?.*.defaultPixel == 0 && !device_module.touches(source.?, area) { return null }
+        step.pixels = device_module.view(source.?, area)
+        if step.pixels == null { return null }
+        if painted {
+            step.overlay = device_module.view(node.*.overlay.?, area)
+            if node.*.overlayMasked && image.*.selected { step.amounts = device_module.view(image.*.selection, area) }
+        }
+    }
+    step.masks = takeMasks(taker, node, area)
+    return kept(taker, step)
+}
+
+// The step in the pool, or null with nothing of it left.
+fn kept(taker: *Taker, step: Step) -> ?@immutable(*const Step) {
+    const made = keepStep(taker, step)
+    if made == null {
+        if step.pixels != null { device_module.dropView(step.pixels.?) }
+        if step.overlay != null { device_module.dropView(step.overlay.?) }
+        if step.amounts != null { device_module.dropView(step.amounts.?) }
+        dropMask(step.masks)
+        drop(step.inside)
+    }
+    return made
+}
+
+// The children of `group` over `area`, before `next`. (From the topmost
+// down: a step is whole when it is made, and is never written again.)
+fn takeAll(taker: *Taker, group: *Node, area: Rect, depth: usize, next: ?@immutable(*const Step)) -> ?@immutable(*const Step) {
+    var first = next
+    const items = group.*.children.items()
+    var index = items.length
+    while index > 0 {
+        index -= 1
+        const child = items[index]
+        const kind = child.*.kind
+        if node_module.isMask(kind) || !child.*.visible || child.*.opacity == 0 { continue }
+        if kind == node_module.GROUP && child.*.passThrough && !hasMasks(child) {
+            first = takeAll(taker, child, area, depth + 1, first)
+            continue
+        }
+        const step = if kind == node_module.FILTER { takeFilter(taker, child, area, first) } else { take(taker, child, area, depth, first) }
+        if step != null { first = step }
+    }
+    return first
+}
+
+fn takeFilter(taker: *Taker, node: *Node, area: Rect, next: ?@immutable(*const Step)) -> ?@immutable(*const Step) {
+    if node.*.device == null || filters.find(node.*.params.id) == null { return null }
+    const params = keepParams(taker, &node.*.params)
+    if params == null { return null }
+    const amounts = device_module.view(node.*.device.?, area)
+    if amounts == null { return null }
+    var step = Step.{
+        .kind = FILTER,
+        .blend = node.*.blend,
+        .opacity = node.*.opacity,
+        .inherits = false,
+        .next = next,
+        .inside = null,
+        .masks = null,
+        .pixels = null,
+        .overlay = null,
+        .overlayOpacity = 0,
+        .overlayBlend = 0,
+        .overlayLocked = false,
+        .amounts = amounts,
+        .params = params,
+        .x = 0,
+        .y = 0,
+    }
+    return kept(taker, step)
+}
+
+// What the image shows over `area`, in memory of `pool`: drop() before
+// that goes back.
+pub fn stepsOf(image: *Image, area: Rect, pool: *scratch.Pool) -> ?@immutable(*const Step) {
+    var taker = Taker.{ .image = image, .pool = pool }
+    return takeAll(&taker, image.*.root, area, 0, null)
+}
+
+// ---------------------------------------------------------------------------
+// From steps to pixels: any thread, with a pool of its own; nothing is
+// written but the pixels asked for.
+
+// `masks` applied to the `area.width` x `area.height` pixels of `area`.
+fn cover(masks: ?@immutable(*const Mask), area: Rect, layer: [*]u32, pool: *scratch.Pool) -> void {
     const width = @intCast(usize, area.width)
     const count = width * @intCast(usize, area.height)
-    for child in node.*.children.items() {
-        if !node_module.isMask(child.*.kind) || !child.*.visible || child.*.device == null { continue }
-        if child.*.kind != node_module.TRANSPARENCY_MASK && child.*.kind != node_module.FILTER_MASK { continue }
+    var at = masks
+    while at != null {
+        const mask = at.?
+        at = at.?.*.next
         const mark = scratch.mark(pool)
         const amounts = scratch.bytes(pool, count)
         if amounts == null {
             scratch.release(pool, mark)
             continue
         }
-        mask_module.readBytes(child.*.device.?, area, amounts.?, width)
-        if child.*.kind == node_module.TRANSPARENCY_MASK {
+        mask_module.viewBytes(mask.*.amounts, area, amounts.?, width)
+        if mask.*.params == null {
             var index: usize = 0
             while index < count {
                 const amount = @intCast(u32, amounts.?[index])
@@ -93,7 +360,7 @@ fn applyMasks(image: *Image, node: *Node, area: Rect, layer: [*]u32, pool: *scra
             const filtered = scratch.words(pool, count)
             if filtered != null {
                 device_module.copyWords(filtered.?, layer, count)
-                if filters.apply(&child.*.params, filtered.?, width, @intCast(usize, area.height), width) {
+                if filters.applyIn(mask.*.params.?, filtered.?, width, @intCast(usize, area.height), width, pool) {
                     var index: usize = 0
                     while index < count {
                         const amount = @intCast(u32, amounts.?[index])
@@ -107,92 +374,75 @@ fn applyMasks(image: *Image, node: *Node, area: Rect, layer: [*]u32, pool: *scra
     }
 }
 
-// What `node` shows in `area` (its own pixels, overlay and masks; not its
-// opacity and blend mode) into `layer`, area.width words a row. False:
-// nothing at all (`layer` is not written then).
-pub fn content(image: *Image, node: *Node, area: Rect, layer: [*]u32, pool: *scratch.Pool, depth: usize) -> bool {
+// What `step` shows in `area` (not its opacity and blend mode) into
+// `layer`, area.width words a row. False: nothing at all (`layer` is not
+// written then).
+fn show(step: @immutable(*const Step), area: Rect, layer: [*]u32, pool: *scratch.Pool) -> bool {
     const width = @intCast(usize, area.width)
     const height = @intCast(usize, area.height)
     const count = width * height
-    const kind = node.*.kind
-    if depth > DEEPEST { return false }
-    if kind == node_module.GROUP {
+    const kind = step.*.kind
+    if kind == GROUP {
         device_module.fillWords(layer, count, 0)
-        children(image, node, area, layer, pool, depth + 1)
-    } else if kind == node_module.FILL {
-        _ = generators.render(&node.*.params, area, layer, width, image.*.width, image.*.height)
-    } else if kind == node_module.CLONE {
-        const source = node_module.find(image.*.root, node.*.cloneOf)
-        if source == null || node_module.isMask(source.?.*.kind) || source.?.*.kind == node_module.FILTER { return false }
-        var dx: i32 = 0
-        var dy: i32 = 0
-        if node.*.device != null {
-            dx = node.*.device.?.*.x
-            dy = node.*.device.?.*.y
-        }
-        if !content(image, source.?, geom.moved(area, -dx, -dy), layer, pool, depth + 1) { return false }
-    } else if kind == node_module.FILTER || node_module.isMask(kind) {
-        return false
+        lay(step.*.inside, area, layer, pool)
+    } else if kind == FILL {
+        _ = generators.renderIn(step.*.params.?, area, layer, width, step.*.x, step.*.y, pool)
+    } else if kind == MOVED {
+        if !show(step.*.inside.?, geom.moved(area, -step.*.x, -step.*.y), layer, pool) { return false }
     } else {
-        var source = node.*.device
-        if node.*.substitute != null { source = node.*.substitute }
-        if source == null { return false }
-        const painted = node.*.overlay != null && device_module.touches(node.*.overlay.?, area)
-        if !painted && source.?.*.defaultPixel == 0 && !device_module.touches(source.?, area) { return false }
-        device_module.readRect(source.?, area, layer, width)
+        const painted = step.*.overlay != null && device_module.viewTouches(step.*.overlay.?, area)
+        if !painted && device_module.viewDefault(step.*.pixels.?) == 0 && !device_module.viewTouches(step.*.pixels.?, area) { return false }
+        device_module.viewRect(step.*.pixels.?, area, layer, width)
         if painted {
             const mark = scratch.mark(pool)
             const over = scratch.words(pool, count)
             var amounts: ?[*]u8 = null
-            if node.*.overlayMasked && image.*.selected {
+            if step.*.amounts != null {
                 amounts = scratch.bytes(pool, count)
-                if amounts != null { mask_module.readBytes(image.*.selection, area, amounts.?, width) }
+                if amounts != null { mask_module.viewBytes(step.*.amounts.?, area, amounts.?, width) }
             }
             if over != null {
-                device_module.readRect(node.*.overlay.?, area, over.?, width)
-                const flags: u32 = if node.*.alphaLocked { blend.FLAG_ALPHA_LOCK } else { 0 }
+                device_module.viewRect(step.*.overlay.?, area, over.?, width)
+                const flags: u32 = if step.*.overlayLocked { blend.FLAG_ALPHA_LOCK } else { 0 }
                 var row: usize = 0
                 while row < height {
                     var line: ?[*]const u8 = null
                     if amounts != null { line = amounts.? + row * width }
-                    blend.compositeSpan(node.*.overlayBlend, layer + row * width, over.? + row * width, width, @intCast(u32, node.*.overlayOpacity), line, flags)
+                    blend.compositeSpan(step.*.overlayBlend, layer + row * width, over.? + row * width, width, @intCast(u32, step.*.overlayOpacity), line, flags)
                     row += 1
                 }
             }
             scratch.release(pool, mark)
         }
     }
-    applyMasks(image, node, area, layer, pool)
+    cover(step.*.masks, area, layer, pool)
     return true
 }
 
-// The children of `group` mixed over the `area` of `into` (area.width
+// The steps from `first` on laid over the `area` of `into` (area.width
 // words a row), the lowest first.
-pub fn children(image: *Image, group: *Node, area: Rect, into: [*]u32, pool: *scratch.Pool, depth: usize) -> void {
+fn lay(first: ?@immutable(*const Step), area: Rect, into: [*]u32, pool: *scratch.Pool) -> void {
     const width = @intCast(usize, area.width)
     const height = @intCast(usize, area.height)
     const count = width * height
-    for child in group.*.children.items() {
-        const kind = child.*.kind
-        if node_module.isMask(kind) || !child.*.visible || child.*.opacity == 0 { continue }
-        if kind == node_module.GROUP && child.*.passThrough && !hasMasks(child) {
-            children(image, child, area, into, pool, depth + 1)
-            continue
-        }
+    var at = first
+    while at != null {
+        const step = at.?
+        at = at.?.*.next
         const mark = scratch.mark(pool)
         const layer = scratch.words(pool, count)
         if layer == null {
             scratch.release(pool, mark)
             continue
         }
-        const opacity = @intCast(u32, child.*.opacity)
-        if kind == node_module.FILTER {
+        const opacity = @intCast(u32, step.*.opacity)
+        if step.*.kind == FILTER {
             // What is below, filtered, where the layer's mask says.
             device_module.copyWords(layer.?, into, count)
             const amounts = scratch.bytes(pool, count)
-            if amounts != null && child.*.device != null && filters.apply(&child.*.params, layer.?, width, height, width) {
-                mask_module.readBytes(child.*.device.?, area, amounts.?, width)
-                if child.*.blend == blend.NORMAL {
+            if amounts != null && filters.applyIn(step.*.params.?, layer.?, width, height, width, pool) {
+                mask_module.viewBytes(step.*.amounts.?, area, amounts.?, width)
+                if step.*.blend == blend.NORMAL {
                     var index: usize = 0
                     while index < count {
                         const amount = pixel.mul(@intCast(u32, amounts.?[index]), opacity)
@@ -202,21 +452,69 @@ pub fn children(image: *Image, group: *Node, area: Rect, into: [*]u32, pool: *sc
                 } else {
                     var row: usize = 0
                     while row < height {
-                        blend.compositeSpan(child.*.blend, into + row * width, layer.? + row * width, width, opacity, amounts.? + row * width, blend.FLAG_ALPHA_LOCK)
+                        blend.compositeSpan(step.*.blend, into + row * width, layer.? + row * width, width, opacity, amounts.? + row * width, blend.FLAG_ALPHA_LOCK)
                         row += 1
                     }
                 }
             }
-        } else if content(image, child, area, layer.?, pool, depth) {
-            const flags: u32 = if child.*.inheritAlpha { blend.FLAG_ALPHA_LOCK } else { 0 }
+        } else if show(step, area, layer.?, pool) {
+            const flags: u32 = if step.*.inherits { blend.FLAG_ALPHA_LOCK } else { 0 }
             var row: usize = 0
             while row < height {
-                blend.compositeSpan(child.*.blend, into + row * width, layer.? + row * width, width, opacity, null, flags)
+                blend.compositeSpan(step.*.blend, into + row * width, layer.? + row * width, width, opacity, null, flags)
                 row += 1
             }
         }
         scratch.release(pool, mark)
     }
+}
+
+// One block of the projection: the steps laid over nothing, `reach` more
+// around it for the filters among them.
+pub fn drawBlock(job: *device_module.TileJob, steps: ?@immutable(*const Step), reach: i32) -> void {
+    const wide = geom.grown(job.block(), reach)
+    const stride = @intCast(usize, wide.width)
+    const count = stride * @intCast(usize, wide.height)
+    var own = scratch.local()
+    if own.pool == null {
+        job.fail()
+        return
+    }
+    const pool = own.pool.?
+    const buffer = scratch.words(pool, count)
+    if buffer == null {
+        job.fail()
+        return
+    }
+    device_module.fillWords(buffer.?, count, 0)
+    lay(steps, wide, buffer.?, pool)
+    job.write(buffer.? + (@intCast(usize, reach) * stride + @intCast(usize, reach)), stride, null, 0)
+}
+
+// ---------------------------------------------------------------------------
+
+// What `node` shows in `area` (its own pixels, overlay and masks; not its
+// opacity and blend mode) into `layer`, area.width words a row. False:
+// nothing at all (`layer` is not written then).
+pub fn content(image: *Image, node: *Node, area: Rect, layer: [*]u32, pool: *scratch.Pool, depth: usize) -> bool {
+    const mark = scratch.mark(pool)
+    var taker = Taker.{ .image = image, .pool = pool }
+    const step = take(&taker, node, area, depth, null)
+    const shown = step != null && show(step.?, area, layer, pool)
+    drop(step)
+    scratch.release(pool, mark)
+    return shown
+}
+
+// The children of `group` mixed over the `area` of `into` (area.width
+// words a row), the lowest first.
+pub fn children(image: *Image, group: *Node, area: Rect, into: [*]u32, pool: *scratch.Pool, depth: usize) -> void {
+    const mark = scratch.mark(pool)
+    var taker = Taker.{ .image = image, .pool = pool }
+    const steps = takeAll(&taker, group, area, depth, null)
+    lay(steps, area, into, pool)
+    drop(steps)
+    scratch.release(pool, mark)
 }
 
 // Brings the projection up to date where the image is stale. The image's
@@ -228,28 +526,24 @@ pub fn update(image: *Image) -> Rect {
     image.*.dirty = geom.empty()
     if geom.isEmpty(area) { return area }
     const pool = scratch.common()
-    var y = area.y
-    while y < geom.bottom(area) {
-        const height = if geom.bottom(area) - y < BLOCK { geom.bottom(area) - y } else { BLOCK }
-        var x = area.x
-        while x < geom.right(area) {
-            const width = if geom.right(area) - x < BLOCK { geom.right(area) - x } else { BLOCK }
-            const block = geom.rect(x, y, width, height)
-            const wide = geom.grown(block, reach)
-            const stride = @intCast(usize, wide.width)
-            const count = stride * @intCast(usize, wide.height)
-            const mark = scratch.mark(pool)
-            const buffer = scratch.words(pool, count)
-            if buffer != null {
-                device_module.fillWords(buffer.?, count, 0)
-                children(image, image.*.root, wide, buffer.?, pool, 0)
-                _ = device_module.writeRect(image.*.projection, block, buffer.? + (@intCast(usize, reach) * stride + @intCast(usize, reach)), stride)
+    const mark = scratch.mark(pool)
+    const steps = stepsOf(image, geom.grown(area, reach), pool)
+    var blocks = device_module.blocksOf(image.*.projection, area)
+    var whole = true
+    while whole && !device_module.finished(&blocks) {
+        var claim = device_module.claimTiles(image.*.projection, &blocks, 0)
+        {
+            const jobs = claim.jobs()
+            var index: usize = 0
+            while index < jobs.length {
+                drawBlock(&jobs[index], steps, reach)
+                index += 1
             }
-            scratch.release(pool, mark)
-            x += width
         }
-        y += height
+        whole = claim.settle()
     }
+    drop(steps)
+    scratch.release(pool, mark)
     image_module.noteUpdate(image, area)
     return area
 }

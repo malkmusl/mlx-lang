@@ -96,6 +96,7 @@ pub const App = state.App
 pub const Canvas = state.Canvas
 pub const Document = state.Document
 pub const Image = image_module.Image
+const View = device_module.View
 pub const Device = device_module.Device
 pub const Allocator = std.allocator.Allocator
 
@@ -620,74 +621,91 @@ fn halve(upper: [*]const u32, stride: usize, out: [*]u32, count: usize) -> void 
     }
 }
 
-// Makes tile (tx, ty) of level `level` (1 and up) from the level above.
-// False without memory.
-fn buildTile(record: *Record, image: *Image, level: usize, tx: i32, ty: i32) -> bool {
-    var source = image.*.projection
-    if level > 1 {
-        if !ensureLevel(record, image, level - 1, tx * 128, ty * 128, 128, 128) { return false }
-        source = record.*.levels[level - 2].?
-    }
-    const target = device_module.tileWrite(record.*.levels[level - 1].?, tx, ty)
-    if target == null { return false }
-    // How much of the 128 x 128 pixels above is inside the image.
-    const wide = smaller(128, levelSize(image.*.width, level - 1) - tx * 128)
-    const tall = smaller(128, levelSize(image.*.height, level - 1) - ty * 128)
+// The default of a level's pixels. A tile of nothing else is not kept
+// (core/device.mlx's claims), and one that is not there counts as not
+// made: so it is no transparent pixel halve() makes of a transparent
+// picture, which are 0.
+const NOT_MADE: u32 = 1
+
+// The 64 x 64 pixels of a level's tile (tx, ty) into `out` (`stride` words
+// a row) from the 128 x 128 `above` them, of which `wide` x `tall` are
+// inside the picture (more: all). `room`: for those pixels.
+fn halveTile(above: @immutable(*const View), tx: i32, ty: i32, wide: i32, tall: i32, out: [*]u32, stride: usize, room: [*]u32) -> void {
     // Inside the image, where the four tiles above are there: from their
     // pixels where they lie (the projection and the levels sit at the
     // image's corner, tile on tile), a quarter of the tile from each.
-    if wide == 128 && tall == 128 && source.*.x == 0 && source.*.y == 0 {
-        const t0 = device_module.tileRead(source, tx * 2, ty * 2)
-        const t1 = device_module.tileRead(source, tx * 2 + 1, ty * 2)
-        const t2 = device_module.tileRead(source, tx * 2, ty * 2 + 1)
-        const t3 = device_module.tileRead(source, tx * 2 + 1, ty * 2 + 1)
+    if wide >= 128 && tall >= 128 && device_module.viewX(above) == 0 && device_module.viewY(above) == 0 {
+        const t0 = device_module.viewTile(above, tx * 2, ty * 2)
+        const t1 = device_module.viewTile(above, tx * 2 + 1, ty * 2)
+        const t2 = device_module.viewTile(above, tx * 2, ty * 2 + 1)
+        const t3 = device_module.viewTile(above, tx * 2 + 1, ty * 2 + 1)
         if t0 != null && t1 != null && t2 != null && t3 != null {
             var row: usize = 0
             while row < 32 {
-                const out = target.? + row * 64
-                halve(t0.? + row * 128, 64, out, 32)
-                halve(t1.? + row * 128, 64, out + 32, 32)
-                halve(t2.? + row * 128, 64, out + 2048, 32)
-                halve(t3.? + row * 128, 64, out + 2080, 32)
+                const upper = out + row * stride
+                const lower = out + (row + 32) * stride
+                halve(t0.? + row * 128, 64, upper, 32)
+                halve(t1.? + row * 128, 64, upper + 32, 32)
+                halve(t2.? + row * 128, 64, lower, 32)
+                halve(t3.? + row * 128, 64, lower + 32, 32)
                 row += 1
             }
-            return true
+            return
         }
     }
     // Otherwise from a copy, the image's last column and row doubled
     // beyond it: a pixel at the edge is the mean of those there are.
-    const pool = scratch.common()
-    const mark = scratch.mark(pool)
-    const above = scratch.words(pool, 128 * 128)
-    if above == null {
-        scratch.release(pool, mark)
-        // Not left there blank: a tile that is there counts as made.
-        device_module.dropTile(record.*.levels[level - 1].?, tx, ty)
-        return false
-    }
-    device_module.readRect(source, geom.rect(tx * 128, ty * 128, 128, 128), above.?, 128)
+    device_module.viewRect(above, geom.rect(tx * 128, ty * 128, 128, 128), room, 128)
     if wide > 0 && wide < 128 {
         var row: usize = 0
         while row < 128 {
-            above.?[row * 128 + @intCast(usize, wide)] = above.?[row * 128 + @intCast(usize, wide - 1)]
+            room[row * 128 + @intCast(usize, wide)] = room[row * 128 + @intCast(usize, wide - 1)]
             row += 1
         }
     }
-    if tall > 0 && tall < 128 { device_module.copyWords(above.? + @intCast(usize, tall) * 128, above.? + @intCast(usize, tall - 1) * 128, 128) }
+    if tall > 0 && tall < 128 { device_module.copyWords(room + @intCast(usize, tall) * 128, room + @intCast(usize, tall - 1) * 128, 128) }
     var row: usize = 0
     while row < 64 {
-        halve(above.? + row * 256, 128, target.? + row * 64, 64)
+        halve(room + row * 256, 128, out + row * stride, 64)
         row += 1
     }
-    scratch.release(pool, mark)
-    return true
+}
+
+// One block of a claim of a level's tiles, from the level above it, which
+// is `wide` x `tall` pixels.
+fn halveBlock(job: *device_module.TileJob, above: @immutable(*const View), wide: i32, tall: i32) -> void {
+    const area = job.block()
+    const stride = @intCast(usize, area.width)
+    var own = scratch.local()
+    if own.pool == null {
+        job.fail()
+        return
+    }
+    const pixels = scratch.words(own.pool.?, stride * @intCast(usize, area.height))
+    const room = scratch.words(own.pool.?, 128 * 128)
+    if pixels == null || room == null {
+        job.fail()
+        return
+    }
+    var y: i32 = 0
+    while y < area.height {
+        var x: i32 = 0
+        while x < area.width {
+            const tx = (area.x + x) >> 6
+            const ty = (area.y + y) >> 6
+            halveTile(above, tx, ty, wide - tx * 128, tall - ty * 128, pixels.? + (@intCast(usize, y) * stride + @intCast(usize, x)), stride, room.?)
+            x += 64
+        }
+        y += 64
+    }
+    job.write(pixels.?, stride, null, 0)
 }
 
 // Level `level` (1 and up) is up to date in its pixels (x, y, width,
 // height). False without memory.
 fn ensureLevel(record: *Record, image: *Image, level: usize, x: i32, y: i32, width: i32, height: i32) -> bool {
     if record.*.levels[level - 1] == null {
-        record.*.levels[level - 1] = device_module.create(record.*.allocator, 0)
+        record.*.levels[level - 1] = device_module.create(record.*.allocator, NOT_MADE)
         if record.*.levels[level - 1] == null { return false }
     }
     const device = record.*.levels[level - 1].?
@@ -696,18 +714,45 @@ fn ensureLevel(record: *Record, image: *Image, level: usize, x: i32, y: i32, wid
     const x1 = smaller(x + width, levelSize(image.*.width, level))
     const y1 = smaller(y + height, levelSize(image.*.height, level))
     if x1 <= x0 || y1 <= y0 { return true }
+    // The tiles there that are not made, and the pixels around them all.
+    var missing = geom.empty()
     var ty = y0 >> 6
     while ty <= (y1 - 1) >> 6 {
         var tx = x0 >> 6
         while tx <= (x1 - 1) >> 6 {
-            if device_module.tileRead(device, tx, ty) == null {
-                if !buildTile(record, image, level, tx, ty) { return false }
-            }
+            if device_module.tileRead(device, tx, ty) == null { missing = geom.unite(missing, geom.rect(tx * 64, ty * 64, 64, 64)) }
             tx += 1
         }
         ty += 1
     }
-    return true
+    if geom.isEmpty(missing) { return true }
+    const wanted = geom.rect(missing.x * 2, missing.y * 2, missing.width * 2, missing.height * 2)
+    var source = image.*.projection
+    if level > 1 {
+        if !ensureLevel(record, image, level - 1, wanted.x, wanted.y, wanted.width, wanted.height) { return false }
+        source = record.*.levels[level - 2].?
+    }
+    const seen = device_module.view(source, wanted)
+    if seen == null { return false }
+    const above = seen.?
+    const wide = levelSize(image.*.width, level - 1)
+    const tall = levelSize(image.*.height, level - 1)
+    var blocks = device_module.blocksOf(device, missing)
+    var whole = true
+    while whole && !device_module.finished(&blocks) {
+        var claim = device_module.claimTiles(device, &blocks, 0)
+        {
+            const jobs = claim.jobs()
+            var index: usize = 0
+            while index < jobs.length {
+                halveBlock(&jobs[index], above, wide, tall)
+                index += 1
+            }
+        }
+        whole = claim.settle()
+    }
+    device_module.dropView(above)
+    return whole
 }
 
 // ---------------------------------------------------------------------------

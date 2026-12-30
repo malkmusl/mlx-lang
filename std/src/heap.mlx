@@ -48,13 +48,16 @@ pub const Allocator = allocator_module.Allocator
 pub const Heap = gpa.Heap
 
 // The shared part of the header page: a state word (0 not made, 1 being
-// made, 2 ready), the debug allocator watching the heap (0: none), the
-// heap itself from HEAP_AT on (the watch word so lies WATCH_BEFORE bytes
-// before the heap, which is the interface's context).
+// made, 2 ready), who watches the heap (0: nobody), how
+// often the heap was emptied (deinit), the heap itself from HEAP_AT on
+// (the watch word so lies WATCH_BEFORE bytes before the heap, which is
+// the interface's context).
 const STATE_AT: usize = 0
 const WATCH_AT: usize = 8
+const EMPTIED_AT: usize = 16
 const HEAP_AT: usize = 64
 const WATCH_BEFORE: usize = HEAP_AT - WATCH_AT
+const EMPTIED_BEFORE: usize = HEAP_AT - EMPTIED_AT
 // This image's own heap, where the region cannot be had: a page laid out
 // as the header page is (zero to begin with, as undefined data is).
 var ownRegion: [512]usize = undefined
@@ -124,9 +127,17 @@ pub fn pointer() -> *Heap {
 // given back: 1123 ms before the watch word, 1130 with it, 1174 with
 // the calls).
 //
-// The debug allocator watching the heap of `context`, as an allocator.
+// Who watches the heap of `context`, as an allocator: the debug allocator
+// whose address the watch word is, or with bit 0 the guard (guardWith).
 fn debugOf(context: *anyopaque) -> Allocator {
-    unsafe { return debug.interface(@ptrFromInt(*debug.DebugAllocator, @ptrFromInt(*usize, @intFromPtr(context) - WATCH_BEFORE).*)) }
+    unsafe { return watcher(@ptrFromInt(*usize, @intFromPtr(context) - WATCH_BEFORE).*) }
+}
+
+fn watcher(word: usize) -> Allocator {
+    unsafe {
+        if word & 1 != 0 { return @ptrFromInt(*const Allocator, word - 1).* }
+        return debug.interface(@ptrFromInt(*debug.DebugAllocator, word))
+    }
 }
 
 fn zeroedAlloc(context: *anyopaque, length: usize, alignment: usize) -> ?[*]u8 {
@@ -211,9 +222,7 @@ fn zeroed(address: usize) -> Allocator {
 pub fn allocator() -> Allocator {
     make()
     const watching = @atomicLoad(usize, watchWord(), acquire)
-    if watching != 0 {
-        unsafe { return debug.interface(@ptrFromInt(*debug.DebugAllocator, watching)) }
-    }
+    if watching != 0 { return watcher(watching) }
     return zeroed(heap)
 }
 
@@ -243,6 +252,14 @@ pub fn watch(state: *debug.DebugAllocator) -> void {
     @atomicStore(usize, watchWord(), @intFromPtr(state), release)
 }
 
+// The same with an allocator of the caller's over rawUnwatched(), which
+// stays where it is (std/src/shared/quarantine.mlx, the threads' debug
+// runs): false when the heap is watched already, and stays so.
+pub fn guardWith(guard: *const Allocator) -> bool {
+    make()
+    return @cmpxchgStrong(usize, watchWord(), 0, @intFromPtr(guard) | 1, acq_rel, monotonic).0
+}
+
 pub fn unwatch() -> void {
     make()
     @atomicStore(usize, watchWord(), 0, release)
@@ -267,10 +284,30 @@ pub fn footprint(address: usize, length: usize, alignment: usize) -> usize {
     return gpa.footprint(heapAt(heap), address, length, alignment)
 }
 
+// Set by the threads' caches of free blocks (std/src/shared/cache.mlx):
+// the calling thread's cache tells the heap what it has not told yet,
+// and gives its blocks back when `blocks` says so.
+pub var settleCache: ?fn(blocks: bool) -> void = null
+
+// What a cache in front of the heap looks at on each call: the heap's
+// address, and there whether it is watched (then the cache stands aside)
+// and how often it was emptied (then what the cache holds is gone).
+pub inline fn base() -> usize {
+    if heap == 0 { make() }
+    return heap
+}
+
+pub inline fn isWatched(address: usize) -> bool { return wordAt(address - WATCH_BEFORE).* != 0 }
+
+pub inline fn emptied(address: usize) -> usize { return wordAt(address - EMPTIED_BEFORE).* }
+
 // The bytes the program holds through the heap, its slabs and its large
-// blocks out.
+// blocks out. (Another thread's cache may have some yet to tell: exact
+// once the threads that took blocks have ended.)
 pub fn liveBytes() -> usize {
     make()
+    const settle = settleCache
+    if settle != null { settle.?(false) }
     return gpa.liveBytes(heapAt(heap))
 }
 
@@ -296,6 +333,27 @@ pub fn noteThreadStarted() -> void {
     tiny.noteThreadStarted()
 }
 
+// Every lock of the heap's (the debug allocator's that watches it, its
+// own, the tiny pages') taken by the calling thread, which is about to
+// fork: no other thread can be in the middle of anything when the child
+// becomes a copy of this one alone. letGoAfterFork in the parent and in
+// the child. (std.thread's, which has one fork at a time.)
+var forksWatch: usize = 0
+
+pub fn holdForFork() -> void {
+    make()
+    forksWatch = @atomicLoad(usize, watchWord(), acquire)
+    if forksWatch != 0 && forksWatch & 1 == 0 { debug.lock(unsafe { @ptrFromInt(*debug.DebugAllocator, forksWatch) }) }
+    gpa.hold(heapAt(heap))
+    tiny.hold()
+}
+
+pub fn letGoAfterFork() -> void {
+    tiny.letGo()
+    gpa.letGo(heapAt(heap))
+    if forksWatch != 0 && forksWatch & 1 == 0 { debug.unlock(unsafe { @ptrFromInt(*debug.DebugAllocator, forksWatch) }) }
+}
+
 // The freed large mappings the heap keeps at the moment, and their bytes.
 pub fn keptCount() -> usize {
     make()
@@ -311,5 +369,8 @@ pub fn keptBytes() -> usize {
 // the program's to free); the heap is empty afterwards and usable again.
 pub fn deinit() -> void {
     make()
+    const settle = settleCache
+    if settle != null { settle.?(true) }
+    wordAt(heap - EMPTIED_BEFORE).* += 1
     gpa.deinit(heapAt(heap))
 }

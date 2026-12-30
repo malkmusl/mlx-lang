@@ -1,0 +1,302 @@
+// The task pool's job records (docs/internals/threads/SMART-RUNTIME.md
+// 2.3) and the slabs they come from.
+//
+// A record is one of 256 bytes, 1 KiB or 4 KiB in a chunk of 64 KiB: a
+// head, then the place of the result, then the context. A chunk that held
+// records holds records of its size for the life of the process, and a
+// record's generation only counts up: an entry that stayed in a deque
+// after its job was claimed, or a thief stopped between its two
+// compare-exchanges, always finds a record's state word there and the
+// generation tells whether the record is still that job's (gate G3's H3;
+// docs/internals/threads/probes/g3/steal.mlx).
+//
+// Records are taken and given back by one thread, the one whose scope
+// (or split range) the job belongs to: the free lists have no lock. The
+// slab of the threads that have no deque (COMMON in pool.mlx) is under a
+// lock word of its own.
+const pages = @import("../../bootstrap/os/pages.mlx")
+const shared = @import("../shared.mlx")
+
+// A job's states. The high bit beside them: a joiner is parked on the
+// word, and whoever ends the job wakes it.
+pub const FREE: u32 = 0
+pub const QUEUED: u32 = 1
+pub const RUNNING: u32 = 2
+pub const DONE: u32 = 3
+pub const FAILED: u32 = 4
+pub const CANCELLED: u32 = 5
+pub const PARKED: u32 = 0x80000000
+
+// A job's function: `context` is the address of the context's copy in the
+// record (or of the caller's context, where it was given to be used in
+// place), `result` where the result goes. 0: it ended with a result;
+// else its error's number.
+pub const Run = fn(context: usize, result: usize) -> u32
+
+// Called with the address of a context that never ran, or of a result
+// nobody took.
+pub const Drop = fn(address: usize) -> void
+
+pub const Job = struct {
+    state: u32                  // with the generation one word for a compare-exchange
+    generation: u32
+    run: Run
+    context: usize
+    result: usize
+    scope: usize                // tree.mlx's Scope
+    next: usize                 // the jobs of a scope (or of a split range), newest first
+    previous: usize
+    drop: usize                 // a Drop's address, 0: none
+    dropResult: usize
+    site: usize                 // the return address of the spawn
+    large: usize                // a block of the heap, for what the record has no room for (0: none)
+    parent: u32                 // the record of the job that spawned it (0: none)
+    index: u32                  // the record's own
+    failure: u32                // of a failed one: how many had failed in its scope with it
+    mistake: u32                // and its error's number
+    arenaBytes: u32             // what it left in its thread's arena
+    slab: u16                   // whose slab it came from (an Owner's number)
+    ranOn: u16                  // the Owner on which it ran (NOWHERE: a thread without one)
+    size: u8                    // which of the three sizes
+    how: u8                     // LOCAL and the others below
+    depth: u8                   // how many jobs lay under it on its stack
+    taken: u8                   // 1: its result was taken
+    reads: usize                // its context leads to values of its spawner's arena below here (0: to none)
+}
+
+pub const NOWHERE: u16 = 0xFFFF
+// In a forked child: on a thread of the parent, which is not there.
+pub const ELSEWHERE: u16 = 0xFFFE
+
+// How a job came to its thread.
+pub const LOCAL: u8 = 0         // the thread's own deque
+pub const STOLEN: u8 = 1
+pub const HELPED: u8 = 2        // taken by a join that waited for another
+pub const JOINED: u8 = 3        // by the join that waits for it
+pub const INLINE: u8 = 4        // at its spawn
+
+const HEAD: usize = 128
+const CHUNK: usize = 65536
+const CHUNKS: usize = 65536
+const SIZES: usize = 3
+// Records of the smallest size in a chunk: a record's index names a chunk
+// and a place in it.
+const PLACES: usize = 256
+// What a record's result and context are aligned to.
+const ALIGNMENT: usize = 32
+
+// Every chunk's address, with its records' size (the shift: 8, 10 or 12)
+// in the low bits. (Entries are written once.)
+var chunks: @shared([65536]usize) = undefined
+var chunkCount: @shared(u32) = 0
+
+pub const Slab = struct {
+    free: [3]u32                // the first free record of each size (its index; 0: none)
+    fresh: [3]u32               // the next record never used, and the end of its chunk's
+    end: [3]u32
+    out: u32                    // records in use
+}
+
+inline fn shift(size: usize) -> usize { return 8 + 2 * size }
+
+pub inline fn at(address: usize) -> *Job { unsafe { return @ptrFromInt(*Job, address) } }
+
+// The record an entry names.
+pub inline fn named(entry: u64) -> *Job {
+    const index = @intCast(usize, entry & 0xFFFFFFFF) - 1
+    const chunk = @atomicLoad(usize, unsafe { @ptrCast(*usize, &chunks[index / PLACES]) }, acquire)
+    return at(chunk / PLACES * PLACES + ((index % PLACES) << @intCast(u6, chunk % PLACES)))
+}
+
+pub inline fn entryOf(job: *const Job) -> u64 { return @intCast(u64, job.*.generation) << 32 | @intCast(u64, job.*.index) }
+
+pub inline fn whole(job: *Job) -> *u64 { unsafe { return @ptrCast(*u64, &job.*.state) } }
+
+pub inline fn ended(state: u32) -> bool { return state & ~PARKED >= DONE }
+
+// The job of `entry` is this thread's to run or to drop: one
+// compare-exchange from queued to running, against the generation the
+// entry was pushed with. Until it succeeds nothing else of the record is
+// read.
+pub inline fn claim(job: *Job, entry: u64) -> bool {
+    const generation = entry & 0xFFFFFFFF00000000
+    return @cmpxchgStrong(u64, whole(job), generation | @intCast(u64, QUEUED), generation | @intCast(u64, RUNNING), acq_rel, monotonic).0
+}
+
+// Whether the job of `entry` still waits to be taken.
+pub inline fn waits(entry: u64) -> bool { return @atomicLoad(u64, whole(named(entry)), monotonic) == (entry & 0xFFFFFFFF00000000 | @intCast(u64, QUEUED)) }
+
+inline fn rounded(length: usize) -> usize { return (length + ALIGNMENT - 1) & ~(ALIGNMENT - 1) }
+
+// The size of record for a result and a context (its room taken into
+// account), SIZES when none has the room.
+inline fn sizeFor(length: usize) -> usize {
+    if length <= 256 - HEAD { return 0 }
+    if length <= 1024 - HEAD { return 1 }
+    if length <= 4096 - HEAD { return 2 }
+    return SIZES
+}
+
+// The most bytes a record has room for.
+pub const ROOM: usize = 4096 - HEAD
+
+// A record of `size`, FREE, its generation the one it will be pushed
+// with: 0 when there is no memory for a chunk.
+fn take(slab: *Slab, size: usize) -> usize {
+    const first = slab.*.free[size]
+    if first != 0 {
+        const job = named(@intCast(u64, first))
+        slab.*.free[size] = @intCast(u32, job.*.next)
+        slab.*.out += 1
+        return @intFromPtr(job)
+    }
+    if slab.*.fresh[size] == slab.*.end[size] && !addChunk(slab, size) { return 0 }
+    const index = slab.*.fresh[size]
+    slab.*.fresh[size] = index + 1
+    slab.*.out += 1
+    const job = named(@intCast(u64, index))
+    job.*.index = index
+    job.*.generation = 1
+    job.*.size = @intCast(u8, size)
+    return @intFromPtr(job)
+}
+
+fn addChunk(slab: *Slab, size: usize) -> bool {
+    const memory = pages.map(CHUNK, false)
+    if memory == 0 { return false }
+    const number = @intCast(usize, @atomicRmw(u32, &chunkCount, add, 1, monotonic))
+    if number >= CHUNKS {
+        _ = @atomicRmw(u32, &chunkCount, sub, 1, monotonic)
+        unsafe { pages.unmap(memory, CHUNK) }
+        return false
+    }
+    @atomicStore(usize, unsafe { @ptrCast(*usize, &chunks[number]) }, memory | shift(size), release)
+    const first = @intCast(u32, number * PLACES + 1)
+    slab.*.fresh[size] = first
+    slab.*.end[size] = first + @intCast(u32, CHUNK >> @intCast(u6, shift(size)))
+    return true
+}
+
+// What a job is made of.
+pub const Work = struct {
+    run: Run
+    context: usize              // where the context is now
+    contextSize: usize          // copied into the record; 0: used where it is
+    result: usize               // where the result goes; 0: a place of resultSize bytes in the record
+    resultSize: usize
+    drop: usize                 // the address of a Drop, for a context that never ran (0: nothing to do)
+    dropResult: usize           // the same for a result nobody took
+    site: usize                 // the spawn's return address, for the reports (0: where raw.spawn returns to)
+    reads: usize                // 1: the context holds addresses of the spawning thread's values
+}
+
+// A record filled from `work`, FREE still (publish makes it a job): its
+// address, 0 when there is no memory.
+pub fn make(slab: *Slab, work: *const Work, scope: usize, parent: u32) -> usize {
+    const resultRoom = if work.*.result != 0 { 0 } else { rounded(work.*.resultSize) }
+    const needed = resultRoom + work.*.contextSize
+    var large: usize = 0
+    if needed > ROOM {
+        large = block(needed)
+        if large == 0 { return 0 }
+    }
+    const address = take(slab, if large != 0 { 0 } else { sizeFor(needed) })
+    if address == 0 {
+        if large != 0 { giveBlock(large) }
+        return 0
+    }
+    const places = if large != 0 { large } else { address + HEAD }
+    const job = at(address)
+    job.*.run = work.*.run
+    job.*.result = if work.*.result != 0 { work.*.result } else { places }
+    if work.*.contextSize == 0 {
+        job.*.context = work.*.context
+    } else {
+        job.*.context = places + resultRoom
+        copy(places + resultRoom, work.*.context, work.*.contextSize)
+    }
+    job.*.scope = scope
+    job.*.next = 0
+    job.*.previous = 0
+    job.*.drop = work.*.drop
+    job.*.dropResult = work.*.dropResult
+    job.*.site = work.*.site
+    job.*.large = large
+    job.*.parent = parent
+    job.*.failure = 0
+    job.*.mistake = 0
+    job.*.arenaBytes = 0
+    job.*.ranOn = NOWHERE
+    job.*.how = LOCAL
+    job.*.depth = 0
+    job.*.taken = 0
+    job.*.reads = 0
+    return address
+}
+
+// The record becomes a job: whoever reads its word QUEUED (or RUNNING,
+// for one that starts here and now) sees all of it.
+pub inline fn publish(job: *Job, state: u32) -> void { @atomicStore(u32, &job.*.state, state, release) }
+
+// An ended job's record goes back to the slab it came from: its next
+// job has the next generation (never 0: an entry is not 0 and not 1).
+pub fn release(slab: *Slab, job: *Job) -> void {
+    if job.*.large != 0 { giveBlock(job.*.large) }
+    const next = job.*.generation +% 1
+    const generation: u32 = if next == 0 { 1 } else { next }
+    @atomicStore(u64, whole(job), @intCast(u64, generation) << 32 | @intCast(u64, FREE), release)
+    const size = @intCast(usize, job.*.size)
+    job.*.next = @intCast(usize, slab.*.free[size])
+    slab.*.free[size] = job.*.index
+    slab.*.out -= 1
+}
+
+// A block of the heap for `length` bytes: before them its whole length.
+fn block(length: usize) -> usize {
+    const memory = shared.heap.alloc(length + ALIGNMENT, ALIGNMENT)
+    if memory == null { return 0 }
+    const address = @intFromPtr(memory.?)
+    unsafe { @ptrFromInt(*usize, address).* = length + ALIGNMENT }
+    return address + ALIGNMENT
+}
+
+fn giveBlock(address: usize) -> void {
+    const from = address - ALIGNMENT
+    unsafe { shared.heap.free(@ptrFromInt([*]u8, from), @ptrFromInt(*const usize, from).*, ALIGNMENT) }
+}
+
+fn copy(to: usize, from: usize, length: usize) -> void {
+    var done: usize = 0
+    while done + 8 <= length {
+        unsafe { @ptrFromInt(*usize, to + done).* = @ptrFromInt(*const usize, from + done).* }
+        done += 8
+    }
+    while done < length {
+        unsafe { @ptrFromInt(*u8, to + done).* = @ptrFromInt(*const u8, from + done).* }
+        done += 1
+    }
+}
+
+// In a forked child, before it has a second thread: every job that is
+// running is noted as ELSEWHERE. (The caller's own are among them, on its
+// stack: it ends those, and joins none of them.)
+pub fn noteStrays() -> void {
+    const count = @intCast(usize, @atomicLoad(u32, &chunkCount, acquire))
+    var number: usize = 0
+    while number < count && number < CHUNKS {
+        const chunk = @atomicLoad(usize, unsafe { @ptrCast(*usize, &chunks[number]) }, acquire)
+        number += 1
+        // (0: a thread had counted it and not yet entered it.)
+        if chunk == 0 { continue }
+        const step = @intCast(usize, 1) << @intCast(u6, chunk % PLACES)
+        var place = chunk / PLACES * PLACES
+        const end = place + CHUNK
+        while place < end {
+            if @atomicLoad(u32, &at(place).*.state, monotonic) & ~PARKED == RUNNING { at(place).*.ranOn = ELSEWHERE }
+            place += step
+        }
+    }
+}
+
+// Chunks taken in all (they stay).
+pub fn chunksMade() -> usize { return @intCast(usize, @atomicLoad(u32, &chunkCount, acquire)) }

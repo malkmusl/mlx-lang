@@ -31,13 +31,14 @@
 // Pattern generator samples its tile bilinearly: shrunk far below its
 // size a tile shimmers (there is no smaller copy of it to read).
 const std = @import("std")
+const sync = @import("std.sync")
 const math = @import("std.math")
 const geom = @import("../core/geom.mlx")
+const scratch = @import("../core/scratch.mlx")
 const pixel = @import("../core/pixel.mlx")
 const device_module = @import("../core/device.mlx")
 const types = @import("../filters/types.mlx")
 const noise = @import("./noise.mlx")
-const table_module = @import("../core/table.mlx")
 
 pub const Params = types.Params
 pub const Rect = geom.Rect
@@ -102,9 +103,15 @@ const TILES = [18]Tile{
 const SEED: u64 = 0x6E6562756C61
 
 // The block of all tiles (0: not taken yet), the permutation behind it,
-// and which tiles are drawn (a bit each).
-var block: usize = 0
-var drawn: u64 = 0
+// and which tiles are drawn (a bit each). Whoever asks for a tile holds
+// the lock until it is drawn; a tile that is drawn is never written
+// again, so it is read without the lock.
+const Drawn = struct {
+    block: usize
+    tiles: u64
+}
+
+var drawn = sync.Mutex(Drawn, sync.LEAF).init(Drawn.{ .block = 0, .tiles = 0 })
 
 // How many built-in patterns there are.
 pub fn count() -> usize { return PATTERNS }
@@ -141,19 +148,21 @@ pub fn pattern(index: usize, width: *usize, height: *usize) -> ?[*]const u32 {
     width.* = 0
     height.* = 0
     if index >= PATTERNS { return null }
-    if block == 0 {
+    var held = drawn.lock()
+    const now = held.data()
+    if now.*.block == 0 {
         const memory = std.heap.allocator().alloc(offsetOf(PATTERNS) * 4 + noise.PERMUTATION, 16)
         if memory == null { return null }
-        block = @intFromPtr(memory.?)
-        noise.permute(permutation(), SEED)
+        now.*.block = @intFromPtr(memory.?)
+        noise.permute(permutationOf(now.*.block), SEED)
     }
-    const tiles: [*]u32 = unsafe { @ptrFromInt([*]u32, block) }
+    const tiles: [*]u32 = unsafe { @ptrFromInt([*]u32, now.*.block) }
     const pixels = tiles + offsetOf(index)
     const size = sizeOf(index)
     const bit = @intCast(u64, 1) << @intCast(u64, index)
-    if drawn & bit == 0 {
-        draw(index, pixels, size)
-        drawn |= bit
+    if now.*.tiles & bit == 0 {
+        draw(index, pixels, size, permutationOf(now.*.block))
+        now.*.tiles |= bit
     }
     width.* = size
     height.* = size
@@ -161,7 +170,7 @@ pub fn pattern(index: usize, width: *usize, height: *usize) -> ?[*]const u32 {
 }
 
 // The grain patterns' permutation, after the tiles in the block.
-fn permutation() -> [*]u8 {
+fn permutationOf(block: usize) -> [*]u8 {
     return unsafe { @ptrFromInt([*]u8, block + offsetOf(PATTERNS) * 4) }
 }
 
@@ -356,11 +365,10 @@ fn brickColor(front: u32, x: usize, y: usize) -> u32 {
     return pixel.pack(255, pixel.red(front) * scale / 255, pixel.green(front) * scale / 255, pixel.blue(front) * scale / 255)
 }
 
-fn draw(index: usize, into: [*]u32, size: usize) -> void {
+fn draw(index: usize, into: [*]u32, size: usize, table: [*]const u8) -> void {
     const back = TILES[index].back
     const front = TILES[index].front
     const grainy = index == PAPER || index == WOOD || index == CLOUDS || index == WEAVE || index == NOISE
-    const table = permutation()
     var y: usize = 0
     while y < size {
         var x: usize = 0
@@ -391,32 +399,6 @@ inline fn around(value: i64, period: i64) -> i64 {
 
 inline fn radians(degrees: f64) -> f64 {
     return degrees * math.pi / 180.0
-}
-
-// The generators' descriptions as heap copies (see noise.mlx's header),
-// one for each of these.
-const PATTERN_ROWS: usize = 0
-const SCREENTONE_ROWS: usize = 1
-const MULTIGRID_ROWS: usize = 2
-const CHECKER_ROWS: usize = 3
-const STRIPES_ROWS: usize = 4
-
-var kept: [5]table_module.Kept = [5]table_module.Kept{
-    table_module.Kept.{ .address = 0, .length = 0 },
-    table_module.Kept.{ .address = 0, .length = 0 },
-    table_module.Kept.{ .address = 0, .length = 0 },
-    table_module.Kept.{ .address = 0, .length = 0 },
-    table_module.Kept.{ .address = 0, .length = 0 },
-}
-
-fn rowsOf(which: usize) -> []const types.Param {
-    const place = &kept[which]
-    if place.*.address != 0 { return table_module.rows(types.Param, place) }
-    if which == PATTERN_ROWS { return table_module.keep(types.Param, place, PATTERN_PARAMS[0..]) }
-    if which == SCREENTONE_ROWS { return table_module.keep(types.Param, place, SCREENTONE_PARAMS[0..]) }
-    if which == MULTIGRID_ROWS { return table_module.keep(types.Param, place, MULTIGRID_PARAMS[0..]) }
-    if which == CHECKER_ROWS { return table_module.keep(types.Param, place, CHECKER_PARAMS[0..]) }
-    return table_module.keep(types.Param, place, STRIPES_PARAMS[0..])
 }
 
 // Every pixel of `area` is `value`.
@@ -465,10 +447,10 @@ fn sample(tile: [*]const u32, size: usize, u: f64, v: f64) -> u32 {
 // `scale` times its size, turned by `rotation` degrees (clockwise on the
 // screen) about the image's corner and moved by the offset. At scale 1,
 // no turn and whole offsets the image's pixels are the tile's own.
-pub fn renderPattern(params: *const Params, area_x: i32, area_y: i32, area_width: i32, area_height: i32, into: [*]u32, stride: usize, image_width: i32, image_height: i32) -> void {
+pub fn renderPattern(params: *const Params, area_x: i32, area_y: i32, area_width: i32, area_height: i32, into: [*]u32, stride: usize, image_width: i32, image_height: i32, pool: *scratch.Pool) -> void {
     const area = geom.rect(area_x, area_y, area_width, area_height)
     if geom.isEmpty(area) { return }
-    const rows = rowsOf(PATTERN_ROWS)
+    const rows = PATTERN_PARAMS[0..]
     const index = @intFromFloat(usize, numberOf(params, rows, 0) + 0.5)
     const scale = numberOf(params, rows, 1)
     const angle = radians(numberOf(params, rows, 2))
@@ -535,10 +517,10 @@ fn screenValue(lines: bool, shape: u32, fu: f64, fv: f64) -> f64 {
 // turned by `rotation` degrees. Brightness says how much is ink: at
 // -100 everything, at 100 nothing; contrast how hard the dots' edges
 // are (at 100 as hard as a pixel allows).
-pub fn renderScreentone(params: *const Params, area_x: i32, area_y: i32, area_width: i32, area_height: i32, into: [*]u32, stride: usize, image_width: i32, image_height: i32) -> void {
+pub fn renderScreentone(params: *const Params, area_x: i32, area_y: i32, area_width: i32, area_height: i32, into: [*]u32, stride: usize, image_width: i32, image_height: i32, pool: *scratch.Pool) -> void {
     const area = geom.rect(area_x, area_y, area_width, area_height)
     if geom.isEmpty(area) { return }
-    const rows = rowsOf(SCREENTONE_ROWS)
+    const rows = SCREENTONE_PARAMS[0..]
     const lines = noise.isOn(numberOf(params, rows, 0))
     const shape = @intFromFloat(u32, numberOf(params, rows, 1) + 0.5)
     const cell = 100.0 / numberOf(params, rows, 2)
@@ -605,10 +587,10 @@ pub const MULTIGRID_PARAMS = [9]types.Param{
 // lines is numbered by the strips it lies in, family by family; the sum
 // of those numbers modulo the dimensions picks its colour from colour 1
 // to colour 2. The lines are drawn over it, `width` pixels wide.
-pub fn renderMultigrid(params: *const Params, area_x: i32, area_y: i32, area_width: i32, area_height: i32, into: [*]u32, stride: usize, image_width: i32, image_height: i32) -> void {
+pub fn renderMultigrid(params: *const Params, area_x: i32, area_y: i32, area_width: i32, area_height: i32, into: [*]u32, stride: usize, image_width: i32, image_height: i32, pool: *scratch.Pool) -> void {
     const area = geom.rect(area_x, area_y, area_width, area_height)
     if geom.isEmpty(area) { return }
-    const rows = rowsOf(MULTIGRID_ROWS)
+    const rows = MULTIGRID_PARAMS[0..]
     const families = @intFromFloat(usize, numberOf(params, rows, 0) + 0.5)
     const spacing = numberOf(params, rows, 1)
     const offset = numberOf(params, rows, 2)
@@ -677,10 +659,10 @@ pub const CHECKER_PARAMS = [3]types.Param{
 
 // The Checker generator: squares of `size` pixels from the image's
 // corner, colour 1 where the corner's square is.
-pub fn renderChecker(params: *const Params, area_x: i32, area_y: i32, area_width: i32, area_height: i32, into: [*]u32, stride: usize, image_width: i32, image_height: i32) -> void {
+pub fn renderChecker(params: *const Params, area_x: i32, area_y: i32, area_width: i32, area_height: i32, into: [*]u32, stride: usize, image_width: i32, image_height: i32, pool: *scratch.Pool) -> void {
     const area = geom.rect(area_x, area_y, area_width, area_height)
     if geom.isEmpty(area) { return }
-    const rows = rowsOf(CHECKER_ROWS)
+    const rows = CHECKER_PARAMS[0..]
     const size = @intFromFloat(i64, numberOf(params, rows, 0) + 0.5)
     const first = colorOf(numberOf(params, rows, 1))
     const second = colorOf(numberOf(params, rows, 2))
@@ -715,10 +697,10 @@ pub const STRIPES_PARAMS = [4]types.Param{
 // `width` pixels wide, at `angle` degrees (0: across, one under the
 // other), colour 1 from the image's corner on. Where an edge crosses a
 // pixel the pixel is the mix of what it covers.
-pub fn renderStripes(params: *const Params, area_x: i32, area_y: i32, area_width: i32, area_height: i32, into: [*]u32, stride: usize, image_width: i32, image_height: i32) -> void {
+pub fn renderStripes(params: *const Params, area_x: i32, area_y: i32, area_width: i32, area_height: i32, into: [*]u32, stride: usize, image_width: i32, image_height: i32, pool: *scratch.Pool) -> void {
     const area = geom.rect(area_x, area_y, area_width, area_height)
     if geom.isEmpty(area) { return }
-    const rows = rowsOf(STRIPES_ROWS)
+    const rows = STRIPES_PARAMS[0..]
     const width = numberOf(params, rows, 0)
     const angle = radians(numberOf(params, rows, 1))
     const first = colorOf(numberOf(params, rows, 2))

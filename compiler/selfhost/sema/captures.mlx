@@ -1,0 +1,232 @@
+// What a task may take of the function around it (spec/00-language/
+// threads.xml, TaskCaptures), and what may cross to a task as an item or
+// come back as a result.
+//
+// How a block has each binding it names is decided where the name is read
+// (block_table.mlx, modeOf). `judge` says which of them it may not have,
+// once the whole body is read; `crossing` holds the types a primitive
+// hands from thread to thread to the class its contract asks for
+// (thread_table.mlx, T1).
+const lexer = @import("../lexer.mlx")
+const ast = @import("../ast/node.mlx")
+const ast_store = @import("../ast/store.mlx")
+const types_module = @import("../types.mlx")
+const symbols_module = @import("../symbols.mlx")
+const diagnostic = @import("../diagnostic.mlx")
+const block_table = @import("./block_table.mlx")
+const borrow_types = @import("./borrow_types.mlx")
+const classes = @import("./classes.mlx")
+const literal_fit = @import("./literal_fit.mlx")
+const thread_table = @import("./thread_table.mlx")
+const type_names = @import("./type_names.mlx")
+
+const Buffer = lexer.Buffer
+const NodeStore = ast_store.Store
+const TypeStore = types_module.Store
+const SymbolStore = symbols_module.Store
+const E4016 = diagnostic.Code.invalid_block_use
+const E6009 = diagnostic.Code.invalid_capture
+const E7006 = diagnostic.Code.local_address_crosses_thread
+
+const NONE: usize = 18446744073709551615
+
+// The largest capture copied into a task's context without a word.
+const LARGE_COPY: usize = 4096
+
+// Where the message is built.
+var words: [512]u8 = undefined
+var length: usize = 0
+
+fn begin() -> void { length = 0 }
+fn put(text: []const u8) -> void { unsafe { literal_fit.put(@ptrCast([*]u8, &words), &length, text) } }
+fn putNumber(value: usize) -> void { unsafe { literal_fit.putNumber(@ptrCast([*]u8, &words), &length, value) } }
+fn putType(types: *TypeStore, symbols: *SymbolStore, type_id: usize) -> void { unsafe { type_names.write(types, symbols, type_id, @ptrCast([*]u8, &words), &length, length + 80) } }
+fn putLocal(types: *TypeStore, symbols: *SymbolStore, type_id: usize) -> void { unsafe { classes.describeLocal(types, symbols, type_id, @ptrCast([*]u8, &words), &length, 0) } }
+
+fn putName(capture: *block_table.Capture) -> void {
+    put("`")
+    unsafe { put(capture.*.namePointer[0..if capture.*.nameLength > 60 { 60 } else { capture.*.nameLength }]) }
+    put("`")
+}
+
+// "a task" and "a thread", as the messages say it.
+pub fn blockName(kind: usize) -> []const u8 { return if kind == types_module.BLOCK_THREAD { "a thread" } else { "a task" } }
+
+// What the literal's body names of the function around it.
+pub fn judge(source: []const u8, path: []const u8, tokens: Buffer, types: *TypeStore, symbols: *SymbolStore, literal_index: usize) -> void {
+    const literal = block_table.literalAt(literal_index)
+    if !block_table.isTaskKind(literal.*.kind) { return }
+    const kind = literal.*.kind
+    const outside = literal.*.outside
+    var at = literal.*.firstCapture
+    while at != NONE {
+        const capture = block_table.captureAt(at)
+        judgeCapture(source, path, tokens, types, symbols, capture, kind, outside)
+        at = capture.*.next
+    }
+}
+
+fn judgeCapture(source: []const u8, path: []const u8, tokens: Buffer, types: *TypeStore, symbols: *SymbolStore, capture: *block_table.Capture, kind: usize, outside: usize) -> void {
+    const type_id = capture.*.typeId
+    if type_id == 0 { return }
+    const value = types_module.get(types, type_id)
+    if value.*.kind == types_module.Kind.type_type || value.*.kind == types_module.Kind.module { return }
+    begin()
+    if value.*.kind == types_module.Kind.block {
+        put("the block ")
+        putName(capture)
+        put(" cannot be captured by ")
+        put(blockName(kind))
+        classes.fail(source, path, tokens, capture.*.token, E4016, words[0..length])
+        return
+    }
+    if types_module.classOf(types, type_id) == types_module.CLASS_LOCAL {
+        putName(capture)
+        if types_module.isAddress(types, type_id) {
+            put(" is a LOCAL `")
+            putType(types, symbols, type_id)
+            put("`")
+        } else {
+            put(" holds a LOCAL address, ")
+            putLocal(types, symbols, type_id)
+            put(",")
+        }
+        put(" and cannot be captured by ")
+        put(blockName(kind))
+        classes.failHelp(source, path, tokens, capture.*.token, E7006, words[0..length], "hand its elements out with task.parallel_for or parallel_chunks, copy what the task needs into a value without addresses, or freeze it (std.sync.freezeCopy, Frozen.fromBox)")
+        return
+    }
+    const outlives = capture.*.symbol < outside
+    const owner = value.*.flags & types_module.FLAG_SHARED_PLACE != 0 || borrow_types.has(types, type_id, borrow_types.NONCOPY)
+    if owner {
+        if outlives && block_table.standsStill(types, type_id) {
+            const flags = symbols_module.symbolAt(symbols, capture.*.symbol).*.flags
+            if flags & symbols_module.FLAG_CONSTANT != 0 { return }
+            putName(capture)
+            put(" is a `var`, which could be assigned anew while ")
+            put(blockName(kind))
+            put(" uses it: declare it `const` to share it")
+            classes.fail(source, path, tokens, capture.*.token, E6009, words[0..length])
+            return
+        }
+        if kind != types_module.BLOCK_EACH { return }
+        putName(capture)
+        put(" is non-copyable and this body runs once per item")
+        classes.failHelp(source, path, tokens, capture.*.token, E6009, words[0..length], "read what the body needs of it before the call, or share it: a `const` Mutex, Atomic or Frozen is captured by reference")
+        return
+    }
+    if capture.*.mode != block_table.BY_COPY { return }
+    const size = types_module.sizeOf(types, type_id)
+    if size <= LARGE_COPY { return }
+    putName(capture)
+    put(" (")
+    putNumber(size)
+    put(" bytes) is copied into the task's context")
+    const token = lexer.tokenAt(tokens, capture.*.token)
+    if diagnostic.warn(diagnostic.Code.large_task_capture, "capture", token.start, token.start + token.length, words[0..length], path, source) { diagnostic.warningHelp(token.start, token.start + token.length, "a `const` declared outside the scope is read where it is", path, source) }
+}
+
+// Whether the place written at `node_index` is, or is a part of, a
+// binding a task being read captures and may only read: said, as the
+// write of it that it is.
+pub fn refusedWrite(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, scope: *symbols_module.Scope, node_index: usize) -> bool {
+    if block_table.depth == 0 || node_index == ast.NONE { return false }
+    var at = ast_store.Store.get(nodes, node_index)
+    // (`p.*` and `p[i]` of an address are the address's to allow.)
+    while (at.tag == ast.Tag.field_expression || at.tag == ast.Tag.index_expression) && at.lhs != ast.NONE { at = ast_store.Store.get(nodes, at.lhs) }
+    if at.tag != ast.Tag.identifier { return false }
+    const token = lexer.tokenAt(tokens, at.mainToken)
+    var name: [*]const u8 = undefined
+    unsafe { name = @ptrFromInt([*]const u8, @intFromPtr(@ptrCast([*]const u8, source)) + token.start) }
+    const found = symbols_module.lookup(scope, name, token.length)
+    if !found.0 { return false }
+    const capture = block_table.readOnly(found.1)
+    if capture == NONE { return false }
+    const held = types_module.get(types, block_table.captureAt(capture).*.typeId).*.kind
+    if at.mainToken != ast_store.Store.get(nodes, node_index).mainToken && (held == types_module.Kind.pointer || held == types_module.Kind.many_pointer || held == types_module.Kind.slice) { return false }
+    begin()
+    put("a task cannot write ")
+    putName(block_table.captureAt(capture))
+    put(if block_table.captureAt(capture).*.mode == block_table.BY_COPY { ", which it captured by copy" } else { ", which it captured by reference" })
+    classes.failHelp(source, path, tokens, at.mainToken, E6009, words[0..length], "give the value back as the task's result, write through an item of parallel_for, or share an Atomic or a Mutex")
+    return true
+}
+
+// What the primitive `primitive`, called as `call`, hands across threads
+// by the block of the shape `shape`: said where a type may not cross.
+pub fn crossing(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, call: ast.Node, primitive: usize, name: []const u8, shape: usize) -> void {
+    const token = ast_store.Store.get(nodes, call.lhs).mainToken
+    if primitive == thread_table.PRIMITIVE_SCOPE {
+        // (A handle, or a guard: what it stands for ends with the scope.)
+        const result = resultOf(types, shape)
+        if result == 0 || types_module.get(types, result).*.flags & types_module.FLAG_LOCAL == 0 { return }
+        begin()
+        put("a scope does not give back `")
+        putType(types, symbols, result)
+        put("`, which is `@local`")
+        classes.failHelp(source, path, tokens, token, diagnostic.Code.borrow_escapes, words[0..length], "join the task in the scope's body, and give back its result")
+        return
+    }
+    if primitive == thread_table.PRIMITIVE_SPAWN {
+        const result = resultOf(types, shape)
+        if types_module.classOf(types, result) == types_module.CLASS_LOCAL { sayCrossing(source, path, tokens, types, symbols, token, "a task's result must be sendable: ", "", result) }
+        return
+    }
+    const first = types_module.get(types, shape).*.extraStart
+    if primitive == thread_table.PRIMITIVE_EACH {
+        const item = itemOf(types, types_module.extraAt(types, first + types_module.get(types, shape).*.extraLength - 1))
+        if types_module.classOf(types, item) == types_module.CLASS_LOCAL { sayCrossing(source, path, tokens, types, symbols, token, "the items of `", name, item) }
+        return
+    }
+    if primitive == thread_table.PRIMITIVE_REDUCE {
+        const item = itemOf(types, types_module.extraAt(types, first))
+        if types_module.classOf(types, item) == types_module.CLASS_LOCAL { sayCrossing(source, path, tokens, types, symbols, token, "the items of `", name, item) }
+        needPlain(source, path, tokens, types, symbols, token, name, "gathers", types_module.get(types, shape).*.lhs)
+        return
+    }
+    if primitive == thread_table.PRIMITIVE_CHUNKS || primitive == thread_table.PRIMITIVE_MAP {
+        var index: usize = 1
+        while index < types_module.get(types, shape).*.extraLength {
+            needPlain(source, path, tokens, types, symbols, token, name, "hands out pieces of", itemOf(types, types_module.extraAt(types, types_module.get(types, shape).*.extraStart + index)))
+            index += 1
+        }
+    }
+}
+
+// What a block of the shape gives when it does not fail.
+fn resultOf(types: *TypeStore, shape: usize) -> usize {
+    const result = types_module.get(types, shape).*.lhs
+    if result == 0 { return 0 }
+    return if types_module.get(types, result).*.kind == types_module.Kind.error_union { types_module.get(types, result).*.rhs } else { result }
+}
+
+// What the address or the slice `type_id` leads to.
+fn itemOf(types: *TypeStore, type_id: usize) -> usize {
+    const value = types_module.get(types, type_id)
+    return if value.*.kind == types_module.Kind.pointer || value.*.kind == types_module.Kind.slice { value.*.lhs } else { type_id }
+}
+
+fn sayCrossing(source: []const u8, path: []const u8, tokens: Buffer, types: *TypeStore, symbols: *SymbolStore, token: usize, first: []const u8, name: []const u8, judged: usize) -> void {
+    begin()
+    put(first)
+    if name.length != 0 {
+        put(name)
+        put("` cross threads; ")
+    }
+    putLocal(types, symbols, judged)
+    put(" is LOCAL")
+    classes.fail(source, path, tokens, token, E7006, words[0..length])
+}
+
+fn needPlain(source: []const u8, path: []const u8, tokens: Buffer, types: *TypeStore, symbols: *SymbolStore, token: usize, name: []const u8, what: []const u8, judged: usize) -> void {
+    if judged == 0 || types_module.classOf(types, judged) == types_module.CLASS_PLAIN { return }
+    begin()
+    put("`")
+    put(name)
+    put("` ")
+    put(what)
+    put(" values without addresses or owners, and `")
+    putType(types, symbols, judged)
+    put("` is not one")
+    classes.fail(source, path, tokens, token, E7006, words[0..length])
+}

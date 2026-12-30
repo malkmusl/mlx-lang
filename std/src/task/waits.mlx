@@ -1,0 +1,158 @@
+// Waits under a scope that its cancel, or its deadline, ends
+// (docs/internals/threads/SMART-RUNTIME.md 2.6): a wait in the kernel,
+// and a wait for another thread (std.sync's channels, conditions and the
+// rest). The thread stands among its scope's waiters while it waits
+// (tree.mlx), where the canceller finds it.
+//
+// Code that was told of its cancel waits as if there were no scope: what
+// it still does is cleanup.
+const locals = @import("./local.mlx")
+const pool = @import("./pool.mlx")
+const system = @import("./system.mlx")
+const tree = @import("./tree.mlx")
+const parking = @import("../sync/park.mlx")
+const words = @import("../sync/word.mlx")
+const crash = @import("../crash.mlx")
+const time = @import("../../bootstrap/time.mlx")
+
+// The tickets of the process's waits in the kernel: no two that are open
+// at once have the same, on whatever thread (0: no wait).
+var tickets: @shared(u32) = 0
+
+var alertsReady: @shared(u32) = 0
+
+fn ticket() -> u32 {
+    while true {
+        const next = @atomicRmw(u32, &tickets, add, 1, monotonic) +% 1
+        if next != 0 { return next }
+    }
+    return 0
+}
+
+// (Again when two threads are the first at once: the same handler.)
+fn readyAlerts() -> void {
+    if @atomicLoad(u32, &alertsReady, acquire) != 0 { return }
+    system.prepareAlerts()
+    @atomicStore(u32, &alertsReady, 1, release)
+}
+
+// `call`(argument, deadline), a call that waits in the kernel, made so
+// that a cancel of the running code's scope ends it: true with what it
+// answered in `answer`, or false when the scope is cancelled (before the
+// call, or the cancel ended it). The call is one that a signal ends on
+// Linux and an alert on brixOS (a read, a write, a wait on an event or a
+// word that takes alerts), and answers system.INTERRUPTED then; ended by
+// anything else it is made again. `deadline` is the scope's (monotonic
+// nanoseconds, 0: none): the call returns when it passes, with an error
+// (a negative answer). An answer that is none was brought by the call,
+// bytes read or a descriptor accepted, and is handed on whatever passed
+// meanwhile: the cancel is told at the next check point.
+//
+//   1. the cancel word;
+//   2. a fresh ticket in the thread's wait word, and the thread among the
+//      scope's waiters;
+//   3. the cancel word again: a canceller that did not see the waiter set
+//      it before;
+//   4. the call;
+//   5. the ticket cleared, the thread out of the list.
+//
+// A worker counts as blocked while it is in the call, and brings another
+// to its place first when there is work.
+pub blocking(kernel) fn kernel(call: fn(argument: usize, deadline: usize) -> isize, argument: usize, answer: *isize) -> bool {
+    const address = locals.mine()
+    if address == 0 {
+        plain(call, argument, answer)
+        return true
+    }
+    const local = locals.at(address)
+    if local.*.scope == 0 || local.*.told != 0 {
+        pool.beginBlock(local)
+        plain(call, argument, answer)
+        pool.endBlock(local)
+        return true
+    }
+    readyAlerts()
+    const scope = tree.at(local.*.scope)
+    while true {
+        if tree.checkpoint(address) { return false }
+        local.*.waitRecord = 0
+        @atomicStore(u32, &local.*.waitWord, ticket(), release)
+        tree.enterWait(local)
+        var made = false
+        if @atomicLoad(u32, &scope.*.cancelled, seq_cst) == 0 {
+            pool.beginBlock(local)
+            answer.* = call(argument, scope.*.deadline)
+            pool.endBlock(local)
+            made = true
+        }
+        @atomicStore(u32, &local.*.waitWord, 0, release)
+        tree.leaveWait(local)
+        if made && (answer.* >= 0 || answer.* != system.INTERRUPTED && !tree.late(scope)) { return true }
+    }
+    return false
+}
+
+// The call where no cancel ends it: outside every scope, or in code that
+// was told. It is made again here too: an alert for a wait that ended by
+// itself meanwhile may arrive in the call after it.
+fn plain(call: fn(argument: usize, deadline: usize) -> isize, argument: usize, answer: *isize) -> void {
+    answer.* = system.INTERRUPTED
+    while answer.* == system.INTERRUPTED { answer.* = call(argument, 0) }
+}
+
+// A wait on a word under a scope, while `word` holds `expected`: false
+// when the scope is cancelled (its deadline too), true after a wake, or
+// for no reason.
+const WordWait = struct {
+    word: usize
+    expected: u32
+}
+
+fn waitOnWord(argument: usize, deadline: usize) -> isize {
+    unsafe {
+        const what = @ptrFromInt(*const WordWait, argument)
+        return system.waitAlertable(@ptrFromInt(*u32, what.*.word), what.*.expected, deadline)
+    }
+}
+
+pub blocking(kernel) fn onWord(word: *u32, expected: u32) -> bool {
+    var what = WordWait.{ .word = @intFromPtr(word), .expected = expected }
+    var answer: isize = 0
+    return kernel(waitOnWord, @intFromPtr(&what), &answer)
+}
+
+// std.sync's hook (park.mlx's underScope): the wait of a thread for
+// another, on its park record, which is WAITING in its object's list by
+// now. Under a scope that can still be cancelled the wait is made here:
+// true when the record is granted or cancelled. False: no such scope, the
+// caller waits.
+fn underScope(record: *parking.Parked) -> bool {
+    const address = locals.mine()
+    if address == 0 { return false }
+    const local = locals.at(address)
+    // (A task waits for no other: it may lie buried under this one on its
+    // stack, or have no thread at all. The compiler's MLX-E7018 behind it.)
+    if local.*.depth != 0 { crash.fail("std.task: a task waits for another thread (a channel, a condition, a join of a thread): only a scope's body and a thread may") }
+    if local.*.scope == 0 || local.*.told != 0 { return false }
+    const scope = tree.at(local.*.scope)
+    var deadline = scope.*.deadline
+    local.*.waitRecord = @intFromPtr(record)
+    tree.enterWait(local)
+    // (Cancelled before it was in the list: by itself.)
+    if @atomicLoad(u32, &scope.*.cancelled, seq_cst) != 0 { _ = parking.cancel(record) }
+    while true {
+        const state = @atomicLoad(u32, &record.*.state, acquire)
+        if state != parking.WAITING { break }
+        unsafe { system.wait(&record.*.state, parking.WAITING, deadline) }
+        if deadline != 0 && tree.late(scope) { deadline = 0 }
+    }
+    tree.leaveWait(local)
+    local.*.waitRecord = 0
+    if @atomicLoad(u32, &record.*.state, acquire) == parking.CANCELLED && tree.isCancelled(scope) { local.*.told = 1 }
+    return true
+}
+
+// From the first scope on, std.sync's waits ask here.
+pub fn attend() -> void {
+    if parking.underScope == null { parking.underScope = underScope }
+}
