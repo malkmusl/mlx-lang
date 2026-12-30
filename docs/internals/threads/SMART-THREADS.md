@@ -6183,7 +6183,12 @@ and G5. `tools/ensure_compiler.sh` asks a compiler for tasks
 (`runs_tasks`).
 
 *Reviewed* (2026-12-30): what an attack on this step and on step 20 broke
-and what held is in G2-REVIEW.md, "The review of steps 20 and 21".
+and what held is in G2-REVIEW.md, "The review of steps 20 and 21". After
+it, on the host: the bootstrap and `tools/check_bootstrap.sh`; (Ic) over the
+same list, 962 items, 0 differ; `run_raw_boundary` (1144 programs, no
+place), `run_threads`, `run_tasks` and the other runners named under
+*Run* below. `run_live`, whose clock is 100 times as fast, needs a machine
+that is not busy.
 
 *Not there*: `Scope.thread` (step 22), `pipeline` (step 32) and
 `Channel`; a pool, so nothing of this step ran two bodies at once: what

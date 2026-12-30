@@ -1289,7 +1289,7 @@ What is not this step's, and stands:
 - a module-level `const` whose initializer runs a function that cannot be
   worked out at compile time ends in E3004, "unresolved backend symbol",
   without a place;
-- hole (b) of SMART-THREADS.md 2.5 is as wide as it says: some 40 public
+- hole (b) of SMART-THREADS.md 2.5 is as wide as it says: some 60 public
   types of std keep an address in a `usize` (`displays.Screen`,
   `pixels.Target`, `webp.Animation`, ...), are plain to the classes, and
   two tasks may each have a copy.
