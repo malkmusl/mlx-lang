@@ -87,7 +87,11 @@ alpha, so it does not show that.
   or "Opening NAME…" with a Cancel beside it. The file is whole or as it
   was: written as `NAME.new`, then put in its place, also when the disk
   fills, the save is cancelled or the program ends. One file is written
-  at a time, in the order asked; a save stops an autosave being written;
+  at a time, in the order asked (a file is read while another is
+  written, but one and the same file is read after the writings asked for
+  before and written after the readings); what a task ends with goes to
+  the document it was asked for and to no other that has its place since;
+  a save stops an autosave being written;
   Close and Quit wait for a document's file and ask when it was painted
   on since; a file that could not be written says so and keeps its
   document open and changed. With a 4000 x 3000 image of four layers of
