@@ -205,7 +205,7 @@ echo "ok   files and directories in the tmpfs: write, append, move, copy, link, 
 
 # One place in the file for a program and what it starts, and for both
 # descriptors of 2>&1.
-type_line '{ /system/programs/printf "hello\n"; echo X; /system/programs/printf "Y\n"; } > log; cat log | tr "\n" .; echo; { ls /none; echo Z; } > log 2>&1; wc -l < log; rm log'
+type_line '{ /system/programs/echo hello; echo X; /system/programs/echo Y; } > log; cat log | tr "\n" .; echo; { ls /none; echo Z; } > log 2>&1; wc -l < log; rm log'
 wait_for '^hello.X.Y.$'
 wait_for '^2$'
 echo "ok   one log written by the shell and the programs it starts, in order"
@@ -219,7 +219,7 @@ echo "ok   the umask, /devices/null, /devices/zero"
 type_line 'echo linux > /temporary/l; linux-cat /tmp/l; linux-cat /dev/null; linux-cat /etc/passwd; linux-ls /dev'
 wait_for '^linux$'
 wait_for '^root:x:0:0:root:/users/root:/system/programs/flux$'
-wait_for '^console  disk0[[:space:]]*framebuffer  keyboard  klog  mouse  null  tty  zero$'
+wait_for '^console  disk0[[:space:]]*framebuffer  keyboard  klog  mouse  null  sound  tty  zero$'
 echo "ok   Linux programs' /tmp, /dev and /etc/passwd"
 
 type_line 'cat /system/programs/flux > big; before=$(stat -f -c %f .); cp big copy; after=$(stat -f -c %f .); echo shared $(( before - after < 64 )) $(wc -c < copy)'

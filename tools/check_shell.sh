@@ -259,6 +259,18 @@ set -e
 cmp -s "$work/dash.out" "$work/mlx.out" || { diff "$work/dash.out" "$work/mlx.out" > "$work/diff.txt" || true; fail "the script's output differs from dash" "$work/diff.txt"; }
 echo "ok   a script by path: as dash (exit 3)"
 
+# What cannot be read whole is no script, not an empty one that ends well
+# (a folder here; a damaged program in brixOS: check_brix_unpack.sh).
+set +e
+timeout 10 "$sh" "$work" > "$work/mlx.out" 2>&1
+folder_status=$?
+timeout 10 "$sh" "$work/none.sh" > "$work/none.out" 2>&1
+none_status=$?
+set -e
+[[ $folder_status -eq 126 && $none_status -eq 127 ]] || fail "a folder as a script ends with $folder_status, a missing one with $none_status" "$work/mlx.out"
+grep -q 'cannot read' "$work/mlx.out" || fail "a folder as a script is not said to be unreadable" "$work/mlx.out"
+echo "ok   a script that cannot be read is said to be so (126), a missing one too (127)"
+
 sed -i "1s|.*|#!$sh|" "$work/script.sh"
 chmod +x "$work/script.sh"
 set +e
