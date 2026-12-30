@@ -8121,6 +8121,16 @@ six words for it and `sysinfo` a line.
 - **What costs more**: a call that changes a space, 190 to 270
   instructions (a tenth of a one-page map); a first write to a one-page
   mapping, 420 against the kernel with the clearing alone.
+- **Read for races** (the same day; `FAULTS.md`, 10.6): no race found
+  in the kernel. Test 931 failed by chance since these faults run
+  beside its audit (5 of 14 runs on a loaded host; the audit's
+  comparison was at fault, not the count) and compares now where no
+  processor has frames in its hand. Five rules could be taken out with
+  every test passing (the second read of an entry after a claim in
+  `prepare` and `prepareRead`, the wait of a claim that says every
+  space, a claim that outlasts an entry inside its hold, the claims of
+  `mmapAt` and `brk`); `tests/940_kernel_fault_schedules_runtime.mlx`
+  notices each now.
 
 ### 4.5 Phases D and E (steps 30 to 34)
 

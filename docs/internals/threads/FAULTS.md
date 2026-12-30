@@ -1289,8 +1289,16 @@ section says how and why, and it is the code that holds.
   times); memory out; every frame back. It fails with the claim's read
   in `markFor` made blind, and with the compare-exchange replaced by a
   store (check 41: a page written under a claim, or made twice).
+- `tests/940_kernel_fault_schedules_runtime.mlx` (the review, 10.6):
+  a fault that stands at its mark while the holder makes a call on the
+  same memory and goes on in the claim's wait, one schedule a call:
+  `prepare` for a write and for a read, `prepareRead`, a fault with the
+  lock, `memory_unmap`, the break lowered, a branch, a third space
+  claimed in one hold; and a second entry of the kernel inside a hold,
+  which does not end the hold's claim.
 - `tests/931_kernel_memory_threads_runtime.mlx` runs with
-  `claimsChecked` and ends with both kinds of fault (8,387 without the
+  `claimsChecked`, compares its audit's counts where no processor has a
+  hand (10.6) and ends with both kinds of fault (8,387 without the
   lock, 24,039 with it in one run).
 - `threadtest`'s case `touch`, ten lines
   (`tools/check_brix_threads.sh` counts 128 up to 8 processors, 124
@@ -1434,6 +1442,94 @@ words are there.
   calls of `claim` in nested functions, a load and a compare each
   behind a call the compiler does not fold.
 - `check_brix_passes.sh`'s figure for a fault, as above.
+
+### 10.6 The review of the races
+
+A second reader went through every word two processors share (the
+marks and the claim, the entries, the counts, the stocks, the list, the
+hands, the regions and the break's bounds, `changeCount`, the loaded
+sets) and through the schedules of section 9 once more, without leaning
+on this document. It found no race in the kernel and no frame in two
+hands or in none. What it found is in the tests.
+
+**931 failed by chance since F3.** Its audit holds the kernel's lock
+and compared each space's count with a walk over its tables, and the
+free frames walked with the free frames counted. A fault without the
+lock runs beside the audit: it writes a page and then the count, and
+its stock takes a batch off the list between the audit's walk of the
+list and its walk of the stocks (32 frames walked twice), or its hand
+is out at one look and back at the other. At the branch's head 5 of 14
+runs ended with check 60 on a loaded host; walked and counted again in
+the same hold the numbers agreed each time, so the kernel's count was
+right and the check was not. Now the audit compares where the sum of
+the hands' counts (`Frames.handsStill`) was the same before and after
+with no processor's hand out, looks again up to 200 times, and says how
+many comparisons it left out (0 to 12 of 47,000 to 135,000 in 13 runs,
+all passed). With more than a tenth left out, or none made, it fails.
+
+**Rules that no test noticed.** Each rule below was taken out of a copy
+of the kernel, one at a time, and the host tests run against the copy
+(931 as it is now; some of its earlier "noticed" were the failure
+above):
+
+| the rule taken out | noticed by |
+|---|---|
+| a hand's frames are cleared | 937, 939, 931 |
+| `Process.fault` claims | 931 (a count or a forgotten claim, checks 52 and 82); 940 (the call did not wait) |
+| `forkFrom` claims the parent | 931 (a forgotten claim, check 82); 940 (the branch did not wait) |
+| the region's kind is asked before a fault makes a page | 931 |
+| a frame is held before the entry's compare-exchange | 939, 931 |
+| the counts are added atomically | by chance: 939 in 5 runs of 6, 931 in 1 of 6 |
+| the claim's word is written by a locked exchange | 939 (not 938, not 931) |
+| the mark is written by a locked exchange | 938, 939 |
+| "out" only after a stable look at the hands | 937 (not 939, 931) |
+| the hands' count is kept | 937, by standing still (not 939) |
+| `prepare` and `prepareRead` claim and read the entry again | **none before**; 940 (checks 14, 24) |
+| a claim at "every space" waits for the marks | **none before**; 940 (check 94) |
+| the claim ends with the hold's last entry, not with one inside it | **none before**; 940 (check 112) |
+| the claim waits for a mark at all | 938; 940 (check 54) |
+| `mmapAt` claims | **none before**; 940 (check 101) |
+| `brk` claims | **none before**; 931 (check 82), 940 (check 101) |
+| a fault goes to the lock while `changeCount` is not zero | none, and none is owed: the reaper's own rule (it writes only held and present entries, 9.3) is enough, and this one is the second line |
+| `memory_unmap` claims | none, and none is owed: `removeRange`, which it calls, claims before anything is written |
+| a frame is held by nobody again when the compare-exchange lost | none, and none is owed: the frame stays in the hand, and whoever takes it next writes its count |
+
+The five in bold are why `tests/940_kernel_fault_schedules_runtime.mlx`
+was written and why `Process.mmapAt` and `Process.brk` ask
+`Space.written()` where they write a region and the break's end
+themselves (a load and a branch each while `claimsChecked` is off, and
+only the tests' kernel turns it on). Without `prepare`'s second read
+the kernel maps a page over the one a thread has just made and
+written: the thread's write is gone and its frame is in no table. 931
+passed with the rule out: its threads meet that window too rarely.
+
+940 makes each schedule on one thread of the host: processor 1 takes
+its hand and sets its mark, processor 0 takes the kernel and makes the
+call, and the pause in the claim's wait is where processor 1 makes its
+pages and writes them. It cannot put one processor between another's
+load and store; that stays with the tests that run threads (938, 939,
+931).
+
+Not shown by any test, and said here instead:
+
+- Everything about real processors that the host's threads and QEMU's
+  do not show: the order of a store and a load in two processors (the
+  mark's and the claim's exchanges are locked instructions, which the
+  tests see only as "not a plain store"), a non-maskable interrupt in
+  the middle of a fault (one that meets the kernel is only taken note
+  of, `trap.mlx`; read, not tested).
+
+Seen and left, because they cost speed and not safety:
+
+- `Process.load` for a new process claims a second space in the
+  spawner's hold. From then to the end of that hold the claim says
+  every space, and every fault of every process goes to the lock.
+- A fault takes its hand of nineteen frames, and clears those the
+  stock had not cleared, before it asks whether the space is claimed
+  and whether the page is anonymous memory at all; one that is turned
+  away has done that for nothing.
+
+RUNS
 
 ## Checked for this document
 

@@ -31,8 +31,12 @@
 // not free are those of before and the store's. In every third round
 // memory runs out in the middle of all that. A program's first touch of
 // a page of its anonymous memory is made without the kernel's lock
-// (faults.mlx), beside all of that: the checks are the same, and at the
-// end some faults were made that way and some were turned away. Exits 13.
+// (faults.mlx), beside all of that: the checks are the same (a count is
+// compared with a walk where no processor had frames in its hand
+// meanwhile, since such a fault writes a page and then the count and
+// moves frames between its stock and the list with no lock of the
+// audit's), and at the end some faults were made that way and some were
+// turned away. Exits 13.
 const std = @import("std")
 const threads = @import("std.thread")
 const crash = @import("std.crash")
@@ -1034,7 +1038,7 @@ var taken: usize = 0
 var turnsKept: usize = 0
 var nodes: [4]usize = undefined
 
-fn walk(root: usize) -> memory.Holds {
+fn walk(root: usize, noted: bool) -> memory.Holds {
     var found = memory.Holds.{ .own = 0, .file = 0, .object = 0, .device = 0 }
     if root == 0 { return found }
     var a: usize = 0
@@ -1057,7 +1061,7 @@ fn walk(root: usize) -> memory.Holds {
                     const e = table(e1)[d]
                     d += 1
                     if e & Page.PRESENT == 0 { continue }
-                    references[(e & Page.ADDRESS) / P] += 1
+                    if noted { references[(e & Page.ADDRESS) / P] += 1 }
                     if e & Page.DEVICE != 0 { found.device += P } else if e & Page.SHARED != 0 { found.object += P } else if e & Page.FILE != 0 { found.file += P } else { found.own += P }
                 }
             }
@@ -1065,6 +1069,14 @@ fn walk(root: usize) -> memory.Holds {
     }
     return found
 }
+
+// How often the audit looks again for a moment in which no processor has
+// a hand (faults.mlx), and how many of its comparisons of a count with a
+// walk were made in such a moment and how many were left out because
+// none came (only the kernel's holder writes them).
+const LOOKS: usize = 200
+var seen: usize = 0
+var unseen: usize = 0
 
 // With the kernel's lock held: how many programs there are; a check that
 // fails ends the test.
@@ -1093,10 +1105,32 @@ fn audit() -> usize {
         if p.*.pid != scheduler.Scheduler.FIRST_PID { many += 1 }
         if p.*.state == ProcessState.zombie && !tight && p.*.ending.kind == events.Event.FAULT { fail(51, p.*.pid, @intCast(usize, p.*.ending.detail)) }
         if p.*.state == ProcessState.stopped { all.send(p, events.Event.RESUME, 0, 0) }
-        const told = p.*.space.holds()
-        const found = walk(p.*.space.root)
-        if told.own != found.own || told.file != found.file { fail(52, if told.own != found.own { told.own } else { told.file }, if told.own != found.own { found.own } else { found.file }) }
-        if told.object != found.object || told.device != found.device { fail(53, told.object, found.object) }
+        // (A fault without the kernel's lock writes a page and then the
+        // count, beside this: the two are compared where no processor
+        // had a hand from before the count was read until after the
+        // walk.)
+        var told = p.*.space.holds()
+        var found = told
+        var tries: usize = 0
+        while true {
+            const still = memory.allFrames().handsStill()
+            told = p.*.space.holds()
+            found = walk(p.*.space.root, false)
+            if still != memory.Frames.NO_SUM && memory.allFrames().handsStill() == still { break }
+            tries += 1
+            if tries == LOOKS { break }
+            cpu.Cpu.relax()
+        }
+        // (Each frame a table names noted once, whatever was looked at
+        // again above.)
+        _ = walk(p.*.space.root, true)
+        if tries == LOOKS {
+            unseen += 1
+        } else {
+            seen += 1
+            if told.own != found.own || told.file != found.file { fail(52, if told.own != found.own { told.own } else { told.file }, if told.own != found.own { found.own } else { found.file }) }
+            if told.object != found.object || told.device != found.device { fail(53, told.object, found.object) }
+        }
         var ofFiles: usize = 0
         var position = p.*.regions.firstFrom(0)
         while position != regions.NONE {
@@ -1146,10 +1180,30 @@ fn audit() -> usize {
         if @intCast(usize, references[k]) > frames.holderCount(k * P) { fail(57, k, @intCast(usize, references[k])) }
         k += 1
     }
-    freeSeen = 0
-    const free = frames.walkFree(freeOne)
-    if free != freeSeen || free > FRAMES { fail(59, free, freeSeen) }
-    if free != frames.freeFrames() { fail(60, free, frames.freeFrames()) }
+    // (The free frames walked and counted: the same number where no
+    // processor took a hand or gave one back meanwhile. A stock that
+    // takes a batch off the list between the walk of the list and the
+    // walk of the stocks has its frames walked twice.)
+    var tries: usize = 0
+    while true {
+        const still = frames.handsStill()
+        freeSeen = 0
+        const free = frames.walkFree(freeOne)
+        if free != freeSeen { fail(59, free, freeSeen) }
+        const counted = frames.freeFrames()
+        if still != memory.Frames.NO_SUM && frames.handsStill() == still {
+            seen += 1
+            if free > FRAMES { fail(59, free, FRAMES) }
+            if free != counted { fail(60, free, counted) }
+            break
+        }
+        tries += 1
+        if tries == LOOKS {
+            unseen += 1
+            break
+        }
+        cpu.Cpu.relax()
+    }
     return many
 }
 
@@ -1539,6 +1593,14 @@ pub fn main() -> u8 {
     number(quick.away)
     say(" went with the lock after all\n")
     if quick.made == 0 || quick.away == 0 { fail(83, quick.made, quick.away) }
+    // The audits' counts against their walks: compared where no processor
+    // had a hand meanwhile, which is nearly always.
+    say("     ")
+    number(seen)
+    say(" counts compared with a walk, ")
+    number(unseen)
+    say(" left out (a processor had a hand at every look)\n")
+    if seen == 0 || unseen * 10 > seen { fail(84, seen, unseen) }
     say("eight processors map, fault, branch, unmap and end programs at once: no byte of another's, every count as the tables have it, no frame lost\n")
     return 13
 }
