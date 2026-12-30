@@ -62,6 +62,8 @@ __attribute__((weak)) int mine(void) { return 1; }
 int trailing(void) __attribute__((weak));
 int trailing(void) { return 2; }
 __attribute__((weak)) int theirs(void) { return 3; }
+/* (Its call is a call, small as it is: the other file's stands for it.) */
+static int theirsTwice(void) { return theirs() * 2; }
 int count __attribute__((weak)) = 5;
 int countOfOther(void);
 __attribute__((weak)) int unreferenced(void) { return 6; }
@@ -88,7 +90,7 @@ int main(void)
     int total = 0;
     for (int i = -1; i < 9; i++) total = total * 3 + choose(i);
     printf("%d\n", total);
-    printf("%d %d %d %d %d\n", mine(), trailing(), theirs(), count, countOfOther());
+    printf("%d %d %d %d %d %d\n", mine(), trailing(), theirs(), theirsTwice(), count, countOfOther());
     printf("%d %d\n", handlers[0](4), handlers[1](2) + handlers[2](1));
     printf("%d %.2Lf %s\n", limits[0] + limits[1], wide * 2.25L, __func__);
     return 0;
