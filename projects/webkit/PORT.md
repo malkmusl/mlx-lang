@@ -802,9 +802,9 @@ blocks out of pages it maps itself, which no watch sees into, so under
 the check `MlxMemory::watchBlocks` (first in the engine's main) sets
 bmalloc's own switch for the system's malloc before WebKit's heap is
 first asked; mlxlibc's malloc is then the watched heap, and every block
-is in the memory file with the functions that asked (twelve deep: past
-fastMalloc, a vector's growth and `new` to the WebCore or JavaScriptCore
-function). The mappings WebKit asks for itself (the JIT's region, the
+is in the memory file with the functions that asked (eight to ten deep:
+past libpas, fastMalloc, a vector's growth and `new` to the WebCore or
+JavaScriptCore function). The mappings WebKit asks for itself (the JIT's region, the
 structure heap, thread stacks) are there by their callers with what of
 each is in memory, and every five seconds `noteParts` says what the
 parts hold as purposes: JavaScript's heap in use and reserved, machine
@@ -812,8 +812,11 @@ code, the layers' tiles, the cache by kind, the pictures' pixels, Skia's
 caches. The reader adds it up against the resident size (the program's
 file, libraries and shared memory by the system's mappings) and says the
 rest as not explained. A page takes about four times as long to load
-that way, and the memory is larger by the check's own tables (a quarter
-kilobyte a block); nothing changes without the variable.
+that way, the memory is larger by the check's own tables (somewhat over a
+quarter kilobyte a block: 184 MB for a page of 660,000 blocks), a
+snapshot of such a page takes seconds, and a collection of JavaScript's
+heap is slower, so what a page leaves behind goes later than without the
+check; nothing changes without the variable.
 
 Giving back takes three heaps: libpas (its scavenger works by itself),
 std's and mlxlibc's, which keep their empty slabs until they are told
