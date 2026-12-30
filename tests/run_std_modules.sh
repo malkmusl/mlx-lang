@@ -621,6 +621,14 @@
 #   tests/968_task_typed_storm_runtime.mlx  at once, the arenas and the
 #   tests/969_task_arena_retires_runtime.mlx  workers' end, work that
 #   tests/970_task_crew_runtime.mlx     outlives the call that began it
+#   tests/975_task_grain_measured_runtime.mlx  the grain of a loop that was
+#                                       given none
+#   tests/977_task_crew_in_tasks_runtime.mlx  crews of the tasks' own on
+#                                       every worker there is
+#   tests/978_task_fork_at_first_scope_runtime.mlx  forks while the pool
+#                                       begins on another thread
+#   tests/979_task_short_waits_runtime.mlx  a task's sleeps and deadlines
+#                                       of less than a millisecond
 #   tests/980_optional_struct_values_runtime.mlx  optionals of structs read
 #                                       from memory and passed by value
 #   tests/981_tuple_and_error_union_places_runtime.mlx  tuples and error
@@ -1030,6 +1038,10 @@ run 968_task_typed_storm_runtime "std.task's typed interface under everything at
 run 969_task_arena_retires_runtime "ten million runs of a loop that each make a KiB in the values' arena, with 64 workers, one and none, hold one run's a thread; after a burst the workers have ended within two seconds, and the next ones' take no new mapping; a hundred loops, joins and waits on sockets leave the asking thread's arena where it was; MLX_THREAD_CHECK=1 overwrites each byte of what is put back"
 run 970_task_crew_runtime "numbered pieces of work that go on after the call that gave them (std.task.crew, the video decoders'), on pools of one, two and seven workers and of none: begun in their order, never two on a seat, waiting for one another; a worker that sleeps in one replaced, one an owner sleeps for begun before the pool's other tasks; tasks that hand in others from seven threads; a join that takes none of them; an owner in another arena; all of it given back"
 run 971_task_record_generations_runtime "the generation of a task pool's record: an entry of an earlier job claims nothing, and a record that has had all 2^32 is not used again"
+run 975_task_grain_measured_runtime "a loop without a grain measures it as long as it runs: one slow item at its start does not leave a million cheap ones in calls of one, and items that become slow, or were so before the cheap ones, are taken few at a time; a grain that was given stays"
+run 977_task_crew_in_tasks_runtime "crews that tasks open and close while every worker of the pool is in such a task, one, two and more of them, and inside recursion: whoever closes one runs what of its own is still queued, and nothing of another's that would wait for it"
+run 978_task_fork_at_first_scope_runtime "two hundred processes that fork while another of their threads opens the first scope, each at another moment of it: the child opens scopes of its own"
+run 979_task_short_waits_runtime "a task sleeps a hundred microseconds, and a deadline of two hundred ends a longer sleep: neither takes a millisecond, neither is over too soon"
 run 980_optional_struct_values_runtime "an optional of a struct, a union or an array passed on by value: read from a variable, a field, an element, a constant's copy, captured, returned, given to a job and back, it is null or a value as it was; a value that is none yet becomes one inside a tuple, an error union's payload and a branch too"
 run 981_tuple_and_error_union_places_runtime "a tuple and an error union in memory: as a field between two bytes, an element, an optional's payload, a variable of the module with a value, kept by a block and by jobs, each element in its own width at its own offset and the next field untouched; an element written alone and its address; a struct that comes back in one is the caller's own; arrays of u12 and i5"
 run 982_assignment_keeps_the_place_runtime "an assignment to a local struct, array, union or optional writes the place its address, a slice of it or a method's receiver was taken of; undefined assigned writes nothing, and handed on it is a place"

@@ -1,0 +1,308 @@
+// Crews that tasks open and close (std/src/task/crew.mlx;
+// docs/internals/threads/SMART-INTERFACE.md 5.1a), on a pool that has no
+// worker beside those that close one: a crew's last jobs wait in the
+// pool's queue when the pieces are done already, and whoever closes it on
+// a worker runs them, for nobody else may be there. With one worker, and
+// with two whose tasks close theirs at the same time, and with tasks that
+// open crews inside recursion on every processor. And how long a
+// close takes goes with the number of jobs that wait, not with its square.
+const std = @import("std")
+const task = @import("std.task")
+const crews = @import("std.task.crew")
+const raw = @import("std.task.raw")
+const crash = @import("std.crash")
+
+const Both = struct { there: @shared(u32) }
+
+fn piece(context: usize, seat: usize, number: u32) -> void { _ = @atomicRmw(u32, unsafe { @ptrFromInt(*u32, context) }, add, 1, monotonic) }
+
+// `count` pieces on a crew of this task's own: how many ran.
+fn pieces(count: u32) -> u32 {
+    var ran: u32 = 0
+    var crew: crews.Crew = undefined
+    unsafe { crews.open(&crew, 2, piece, @intFromPtr(&ran)) }
+    var given: u32 = 0
+    while given < count {
+        unsafe { crews.give(&crew) }
+        given += 1
+    }
+    unsafe { crews.close(&crew) }
+    return @atomicLoad(u32, &ran, acquire)
+}
+
+// Two tasks at once at most, each on a worker: the caller joins them only
+// when both began.
+fn together(tasks: u32) -> !bool {
+    const both = Both.{ .there = 0 }
+    return try task.scope(bool) |s| {
+        const one = s.spawn(u32) {
+            _ = @atomicRmw(u32, &both.there, add, 1, acq_rel)
+            while @atomicLoad(u32, &both.there, acquire) < tasks { @pause() }
+            return pieces(3)
+        }
+        if tasks == 2 {
+            const two = s.spawn(u32) {
+                _ = @atomicRmw(u32, &both.there, add, 1, acq_rel)
+                while @atomicLoad(u32, &both.there, acquire) < 2 { @pause() }
+                return pieces(3)
+            }
+            while @atomicLoad(u32, &both.there, acquire) < 2 { _ = std.time.sleepNanoseconds(1000) }
+            if try two.join() != 3 { return false }
+        }
+        while @atomicLoad(u32, &both.there, acquire) < tasks { _ = std.time.sleepNanoseconds(1000) }
+        return try one.join() == 3
+    }
+}
+
+const Steps = struct {
+    kept: raw.Kept
+    done: [6]u32
+    left: u32
+}
+const Step = struct { steps: usize, number: usize }
+
+fn hand(steps: *Steps, run: raw.Run, context: usize) -> void {
+    const what = raw.Work.{ .run = run, .context = context, .contextSize = 0, .result = 0, .resultSize = 0, .drop = 0, .dropResult = 0, .site = 0, .reads = 0 }
+    unsafe { raw.push(&steps.*.kept, &what) }
+}
+
+fn crewsInScope() -> !void {
+    try task.scope(void) |s| {
+        const one = s.spawn(u32) { return pieces(3) }
+        const two = s.spawn(u32) { return pieces(3) }
+        _ = try one.join()
+        _ = try two.join()
+    }
+}
+
+fn step(context: usize, result: usize) -> u32 {
+    const own = unsafe { @ptrFromInt(*const Step, context) }
+    const steps = unsafe { @ptrFromInt(*Steps, own.*.steps) }
+    if own.*.number > 0 {
+        const before = &steps.*.done[own.*.number - 1]
+        while @atomicLoad(u32, before, acquire) == 0 { raw.sleepOn(before, 0) }
+    }
+    @discardError(crewsInScope())
+    const word = &steps.*.done[own.*.number]
+    @atomicStore(u32, word, 1, release)
+    std.linux.thread.futexWake(word, 1000, true)
+    return 0
+}
+
+fn ordered() -> bool {
+    var steps: Steps = undefined
+    var each: [6]Step = undefined
+    unsafe { raw.openKept(&steps.kept) }
+    var number: usize = 0
+    while number < 6 {
+        steps.done[number] = 0
+        number += 1
+    }
+    number = 0
+    while number < 6 {
+        each[number] = Step.{ .steps = @intFromPtr(&steps), .number = number }
+        hand(&steps, step, @intFromPtr(&each[number]))
+        number += 1
+    }
+    unsafe { raw.closeKept(&steps.kept) }
+    return @atomicLoad(u32, &steps.done[5], acquire) == 1
+}
+
+fn another(context: usize, result: usize) -> u32 {
+    const steps = unsafe { @ptrFromInt(*Steps, context) }
+    if @atomicRmw(u32, &steps.*.left, sub, 1, acq_rel) > 1 { hand(steps, another, context) }
+    return 0
+}
+
+fn chained() -> u32 {
+    var steps: Steps = undefined
+    unsafe { raw.openKept(&steps.kept) }
+    steps.left = 40
+    hand(&steps, another, @intFromPtr(&steps))
+    unsafe { raw.closeKept(&steps.kept) }
+    return @atomicLoad(u32, &steps.left, acquire)
+}
+
+fn chains() -> !u32 {
+    return try task.scope(u32) |s| {
+        const one = s.spawn(u32) { return chained() }
+        const two = s.spawn(u32) { return chained() }
+        const three = s.spawn(u32) { return chained() }
+        return try one.join() + try two.join() + try three.join()
+    }
+}
+
+// 0 at first, 1: work was handed in, 2: it runs, 3: its owner is through.
+var stage: @shared(u32) = 0
+var overslept: @shared(u32) = 0
+
+const Pair = struct {
+    kept: raw.Kept
+    left: u32
+    pauses: usize
+}
+
+fn handPair(pair: *Pair) -> void {
+    const what = raw.Work.{ .run = first, .context = @intFromPtr(pair), .contextSize = 0, .result = 0, .resultSize = 0, .drop = 0, .dropResult = 0, .site = 0, .reads = 0 }
+    unsafe { raw.push(&pair.*.kept, &what) }
+}
+
+// The first of the two hands the second in.
+fn first(context: usize, result: usize) -> u32 {
+    const pair = unsafe { @ptrFromInt(*Pair, context) }
+    if @atomicRmw(u32, &pair.*.left, sub, 1, acq_rel) == 1 { return 0 }
+    @atomicStore(u32, &stage, 2, release)
+    var pause: usize = 0
+    while pause < pair.*.pauses {
+        @pause()
+        pause += 1
+    }
+    handPair(pair)
+    return 0
+}
+
+fn closesPair(pauses: usize) -> u32 {
+    var pair: Pair = undefined
+    unsafe { raw.openKept(&pair.kept) }
+    pair.left = 2
+    pair.pauses = pauses
+    handPair(&pair)
+    @atomicStore(u32, &stage, 1, release)
+    var looks: usize = 0
+    while @atomicLoad(u32, &stage, acquire) != 2 && looks < 2000 {
+        @pause()
+        looks += 1
+    }
+    unsafe { raw.closeKept(&pair.kept) }
+    @atomicStore(u32, &stage, 3, release)
+    return @atomicLoad(u32, &pair.left, acquire)
+}
+
+// The owner is the caller, the only worker runs the first of the pair and
+// then the second or a task that is at work until the owner is through,
+// 200 ms at most.
+fn besides(pauses: usize) -> !u32 {
+    @atomicStore(u32, &stage, 0, release)
+    return try task.scope(u32) |s| {
+        const begins = s.spawn(u32) {
+            while @atomicLoad(u32, &stage, acquire) == 0 { @pause() }
+            return 0
+        }
+        const owner = s.spawn(u32) { return closesPair(pauses) }
+        const busy = s.spawn(u32) {
+            const until = std.time.monotonicNanoseconds() + 200000000
+            while @atomicLoad(u32, &stage, acquire) != 3 {
+                if std.time.monotonicNanoseconds() > until {
+                    _ = @atomicRmw(u32, &overslept, add, 1, monotonic)
+                    break
+                }
+                @pause()
+            }
+            return 0
+        }
+        std.time.sleepNanoseconds(20000)
+        const left = try owner.join()
+        return left + try busy.join() + try begins.join()
+    }
+}
+
+// Every piece's job is still queued when the owner closes: the one worker
+// has another task until then. How long the close takes, in nanoseconds.
+fn leftOver() -> !usize {
+    @atomicStore(u32, &stage, 0, release)
+    return try task.scope(usize) |s| {
+        const busy = s.spawn(u32) {
+            @atomicStore(u32, &stage, 1, release)
+            while @atomicLoad(u32, &stage, acquire) != 2 { @pause() }
+            return 0
+        }
+        while @atomicLoad(u32, &stage, acquire) != 1 { std.time.sleepNanoseconds(1000) }
+        var ran: u32 = 0
+        var crew: crews.Crew = undefined
+        unsafe { crews.open(&crew, 2, piece, @intFromPtr(&ran)) }
+        var given: u32 = 0
+        while given < 30000 {
+            unsafe { crews.give(&crew) }
+            given += 1
+        }
+        const from = std.time.monotonicNanoseconds()
+        unsafe { crews.close(&crew) }
+        const took = std.time.monotonicNanoseconds() - from
+        @atomicStore(u32, &stage, 2, release)
+        _ = try busy.join()
+        return if ran == 30000 { took } else { 60000000000 }
+    }
+}
+
+fn tree(depth: u32) -> !u32 {
+    const own = pieces(2)
+    if depth == 0 { return own }
+    return try task.scope(u32) |s| {
+        const left = s.spawn(u32) { return try tree(depth - 1) }
+        const right = s.spawn(u32) { return try tree(depth - 1) }
+        return own + try left.join() + try right.join()
+    }
+}
+
+fn sized(workers: usize) -> void {
+    var config = task.Config.default()
+    config.workers = workers
+    task.configure(config)
+    raw.limit(workers)
+}
+
+fn all(code: *u8) -> !void {
+    var workers: u32 = 1
+    while workers <= 2 {
+        code.* = @intCast(u8, workers)
+        sized(@intCast(usize, workers))
+        var round: usize = 0
+        while round < 500 {
+            if !try together(workers) { return }
+            round += 1
+        }
+        workers += 1
+    }
+    workers = 1
+    while workers <= 4 {
+        code.* = @intCast(u8, 2 + workers)
+        sized(@intCast(usize, workers))
+        var round: usize = 0
+        while round < 20 {
+            if try tree(6) != 254 { return }
+            round += 1
+        }
+        round = 0
+        while round < 200 {
+            if !ordered() || try chains() != 0 { return }
+            round += 1
+        }
+        workers += 1
+    }
+    code.* = 8
+    sized(1)
+    var round: usize = 0
+    while round < 20000 && @atomicLoad(u32, &overslept, monotonic) < 3 {
+        if try besides(10 + round % 20) != 0 { return }
+        round += 1
+    }
+    // (A busy machine may keep the owner from its processor that long too,
+    // but hardly three times.)
+    if @atomicLoad(u32, &overslept, monotonic) >= 3 { return }
+    // (Milliseconds; some seven seconds if each of the owner's looks began
+    // at the oldest entry.)
+    code.* = 9
+    if try leftOver() > 2000000000 { return }
+    var figures: raw.Figures = undefined
+    raw.figures(&figures)
+    code.* = if figures.records == 0 { 13 } else { 7 }
+}
+
+pub fn main() -> u8 {
+    _ = crash.install()
+    // (A crew that waits for ever is ended by the alarm: status 142.)
+    _ = unsafe { std.linux.syscall1(37, 60) }
+    var code: u8 = 0
+    @discardError(all(&code))
+    return code
+}

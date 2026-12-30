@@ -1210,10 +1210,22 @@ the code is right, for these reasons:
 - **The grain is measured from the start** (2.7): the first items run on
   the caller, one, two, four and so on, until 10 microseconds have
   passed; the grain is then 50 microseconds of such items, at most
-  n / (8 x (workers + 1)). `std.time`'s monotonic clock is read once a
-  step of that probe and not after. It is not measured again every 64
-  chunks: a piece splits when a thief looks, whatever the grain made of
-  it.
+  n / (8 x (workers + 1)). From then on every call for a grain is
+  measured (`std.time`'s monotonic clock read once a call, some 50
+  microseconds apart), not one in 64: the grain rises, two or four times
+  at once, while a whole one takes less than 12.5 microseconds, and goes
+  to what 50 microseconds hold when a call takes 200 or more. The first
+  items alone decide nothing: one of them that makes a value for the
+  loop, or whose thread loses its processor, left a grain of one, and a
+  loop of ten million cheap items made millions of jobs, each level of
+  halves on the stack under the ones before it. **Each part of the range
+  has a grain of its own**, and a half begins with one item: with one
+  grain for all, threads that found the rest of a list cheap handed the
+  one at its slow beginning 3,000 of its items in one call, which nobody
+  can take a part of. What the parts share is how small a half is worth a
+  job (`Range.grain`, which rises with the greatest), and that only until
+  two calls of a part in a row took their time (test 975). A grain the
+  program gave stays.
 - **A canceller's second look** comes after a short spin and then after
   50 microseconds, twice as long each time, to 10 ms at most (2.6 had a
   flat 10 ms, which every lost signal cost in full).
@@ -1230,7 +1242,10 @@ the code is right, for these reasons:
   hears a cancel (test 960).
 - **A fork** takes std's own words first (`std.thread`'s `aroundFork`,
   from the program's first thread on): the pool's, the registry's, the
-  heap's. The child has one thread and a pool without workers. The
+  heap's. The pool makes itself known to it with the registry's word
+  held, before it takes a word of its own for the first time, so that a
+  fork while another thread opens the program's first scope finds a pool
+  whose words it can take, or none until it is over (test 978). The child has one thread and a pool without workers. The
   deques and records of the parent's other threads are dropped, unread;
   its own thread's queued jobs stay. What other threads held or left in
   the scopes the child's thread is in is taken out of them (`tree.alone`).

@@ -135,8 +135,13 @@ inline fn ownerOf(address: usize) -> *Owner { unsafe { return @ptrFromInt(*Owner
 
 // ---------------------------------------------------------------- the size
 
+// Before a word of the pool's is taken for the first time: a fork's child
+// would find it held by a thread it does not have.
+fn knowsForks() -> void { if ends.forkHook() == 0 { unsafe { threads.whenForking(aroundFork) } } }
+
 // Called once before the pool is first used, and by configure.
 fn prepare() -> void {
+    knowsForks()
     words.lockWord(&configuring)
     if @atomicLoad(u32, &ready, acquire) == 0 {
         const allowed = system.processors()
@@ -147,7 +152,6 @@ fn prepare() -> void {
         if workers == 0 { workers = if allowed > 1 { allowed - 1 } else { 1 } }
         checks.begin(fromEnvironment("MLX_THREAD_CHECK") != 0)
         watch.start(fromEnvironment("MLX_TASKS") != 0, workers, allowed, tree.shownOf)
-        ends.atForks(aroundFork)
         if @atomicLoad(usize, &retireAfter, monotonic) == 0 { @atomicStore(usize, &retireAfter, RETIRE_AFTER, monotonic) }
         // (With one processor a spin only keeps from running whoever it
         // waits for.)
@@ -190,6 +194,7 @@ pub inline fn prepared() -> void { if @atomicLoad(u32, &ready, acquire) == 0 { p
 // also one that is parked already. Workers beyond a smaller number are
 // not woken again, and end when their time is up.
 pub fn configure(workers: usize, retire: usize) -> void {
+    knowsForks()
     words.lockWord(&configuring)
     @atomicStore(usize, &wantedWorkers, workers, monotonic)
     @atomicStore(usize, &retireAfter, if retire == 0 { RETIRE_AFTER } else { retire }, monotonic)
@@ -1098,9 +1103,15 @@ pub blocking(join) fn close(scope: *Scope, answers: bool) -> u32 {
 // record back, and the owner waits until none is left.
 pub const Kept = struct {
     scope: Scope                // (first: a job's scope is the address of both)
-    left: u32                   // jobs that have not ended
+    left: u32                   // jobs that have not ended, and CLOSING
     process: u32                // `forks` when it was opened
 }
+
+// In `left` when its owner is about to look for a queued job for the last
+// time before it sleeps: the next job that ends takes it out and wakes
+// the owner. (Out, so that the word is another one even when a new job
+// came for the one that ended.)
+const CLOSING: u32 = 0x80000000
 
 pub fn openKept(kept: *Kept) -> void {
     prepared()
@@ -1152,22 +1163,64 @@ pub fn push(kept: *Kept, what: *const jobs.Work, site: usize) -> void {
 fn endKept(job: *Job) -> void {
     const left = unsafe { &@ptrFromInt(*Kept, job.*.scope).*.left }
     giveRecord(job)
-    if @atomicRmw(u32, left, sub, 1, acq_rel) == 1 { system.wake(left, system.ALL) }
+    while true {
+        const old = @atomicLoad(u32, left, monotonic)
+        if @cmpxchgWeak(u32, left, old, (old & ~CLOSING) - 1, acq_rel, monotonic).0 {
+            if old & CLOSING != 0 { system.wake(left, system.ALL) }
+            return
+        }
+    }
 }
 
 // Until every job of it has ended. (In a forked child those of the parent
 // never do.)
+//
+// The owner runs those that are queued itself: every worker the pool may
+// have can stand here, or wait for a task that does. Only its own, for
+// what another scope's wait for (sleepOn) may be waiting for this thread;
+// its own wait for older ones of theirs alone, which it takes first. It
+// sleeps while they run elsewhere, and looks again when one has ended,
+// which may have queued another.
+//
+// (It goes through the queue once and on from where it was: there is an
+// entry for each piece a decoder gave while the workers were busy. Before
+// it sleeps it looks at all of it, for an entry taken off the queue's end
+// makes room for a newer one that lies before that place.)
 pub blocking(join) fn closeKept(kept: *Kept) -> void {
+    var at: u64 = 0
     while true {
-        const left = @atomicLoad(u32, &kept.*.left, acquire)
-        if left == 0 {
+        while @atomicLoad(u32, &kept.*.left, acquire) != 0 && runsOwn(kept, &at) {}
+        const left = @atomicRmw(u32, &kept.*.left, or, CLOSING, acq_rel) | CLOSING
+        if left == CLOSING {
             // (No thread's scope, so none is back in another one.)
             if kept.*.scope.shown != 0 { watch.closed(@intCast(u32, kept.*.scope.shown), 0, 0) }
             return
         }
         if !isHere(kept) { mistaken(ELSEWHERE) }
-        sleepOn(&kept.*.left, left)
+        at = 0
+        if !runsOwn(kept, &at) { sleepOn(&kept.*.left, left) }
     }
+}
+
+// The oldest queued job of `kept` from the place `at` on run by the
+// calling thread, and `at` past it: false when there is none. (A record of
+// this deque's is made and given back under `common`, so whose it is can
+// be read there.)
+fn runsOwn(kept: *Kept, at: *u64) -> bool {
+    const owner = ownerAt(COMMON)
+    words.lockWord(&common)
+    var entry = deques.after(&owner.*.deque, at)
+    while entry != deques.NONE {
+        const job = jobs.named(entry)
+        if job.*.scope == @intFromPtr(kept) && jobs.claim(job, entry) { break }
+        entry = deques.after(&owner.*.deque, at)
+    }
+    trim(owner, deques.NONE)
+    words.unlockWord(&common)
+    if entry == deques.NONE { return false }
+    const local = locals.mine()
+    if local == 0 { executeForeign(jobs.named(entry)) } else { execute(locals.at(local), jobs.named(entry), jobs.HELPED) }
+    return true
 }
 
 // Asleep while `word` holds `expected`, for work that waits for another

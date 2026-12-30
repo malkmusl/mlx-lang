@@ -22,10 +22,18 @@ const work_ = @import("./work.mlx")
 const Range = work_.Range
 const placeOf = work_.placeOf
 
-// Until it is known what an item costs: a grain is this much work at
-// most, and a range that ends within PROBE costs no job.
+// Of a loop that was given no grain: a grain is about this much work, and
+// a range that ends within PROBE costs no job.
 const GRAIN_TIME: usize = 50000
 const PROBE: usize = 10000
+
+// What a range's `reserved` says while it runs: its grain is chosen here,
+// and measured as long as it runs.
+const CHOSEN: u32 = 1
+
+// So many calls of a part in a row that took their time say what its items
+// cost (one may have been its thread's that lost its processor).
+const SURE: u32 = 2
 
 const Piece = struct {
     range: usize
@@ -57,6 +65,7 @@ noinline blocking(join) fn runUnder(range: *Range, address: usize) -> u32 {
     tree.open(&scope, address, false, 0)
     range.*.scope = @intFromPtr(&scope)
     if range.*.grain == 0 { range.*.grain = scope.grain }
+    range.*.reserved = if range.*.grain == 0 { CHOSEN } else { 0 }
     if address == 0 {
         range.*.mistake = unsafe { range.*.items(range.*.context, 0, range.*.count, range.*.into) }
     } else {
@@ -66,7 +75,7 @@ noinline blocking(join) fn runUnder(range: *Range, address: usize) -> u32 {
         if scope.shown != 0 { watch.loops(@intCast(u32, scope.shown), range.*.count, range.*.grain) }
         const low = if range.*.grain == 0 { probe(local, range, &scope) } else { 0 }
         if scope.shown != 0 { watch.loops(@intCast(u32, scope.shown), range.*.count, range.*.grain) }
-        if low < range.*.count { part(local, range, &scope, low, range.*.count, range.*.into) }
+        if low < range.*.count { part(local, range, &scope, low, range.*.count, range.*.grain, range.*.into) }
         local.*.loop = outer
     }
     _ = pool.close(&scope, false)
@@ -95,10 +104,9 @@ blocking(kernel) fn probe(local: *locals.Local, range: *Range, scope: *tree.Scop
         }
         const passed = time.monotonicNanoseconds() - started
         if passed >= PROBE {
-            var grain = low * GRAIN_TIME / passed
-            const share = range.*.count / (8 * (pool.workerTarget() + 1))
-            if grain > share { grain = share }
-            range.*.grain = if grain == 0 { 1 } else { grain }
+            const grain = low * GRAIN_TIME / passed
+            const most = share(range)
+            range.*.grain = if grain > most { most } else if grain == 0 { 1 } else { grain }
             return low
         }
         next = next * 2
@@ -106,24 +114,52 @@ blocking(kernel) fn probe(local: *locals.Local, range: *Range, scope: *tree.Scop
     return low
 }
 
-// The items `low` to `high` on this thread, but for the halves others
-// take meanwhile; what they gather goes to `into`.
-blocking(join) fn part(local: *locals.Local, range: *Range, scope: *tree.Scope, first: usize, last: usize, into: usize) -> void {
+// The most items a grain chosen here has: an eighth of what each thread
+// would get.
+fn share(range: *const Range) -> usize {
+    const most = range.*.count / (8 * (pool.workerTarget() + 1))
+    return if most == 0 { 1 } else { most }
+}
+
+// The items `first` to `last` on this thread, but for the halves others
+// take meanwhile; what they gather goes to `into`. `begins`: the grain of
+// the first call.
+//
+// A grain chosen here is this part's own and measured call by call: it
+// rises while a call is over too soon, and goes down at once when one
+// takes too long. Each half begins with one item again. For what the
+// items of one place cost says little about those of another: a call for
+// as many as are cheap elsewhere may be a second's work that no thread
+// can take a part of. And the first items of a range may say little about
+// the rest: what they used for the first time was made then, their pages
+// came in, or their thread lost its processor in the middle.
+//
+// How small a half is worth a job says this part's own grain too, but
+// only once its calls took their time. Until then it is what the others
+// found, the range's `grain`, which rises with the greatest: a range of
+// ten million cheap items whose first was slow would be cut to pieces of
+// a few, each with a level of the stack under the ones before it.
+blocking(join) fn part(local: *locals.Local, range: *Range, scope: *tree.Scope, first: usize, last: usize, begins: usize, into: usize) -> void {
     const before = locals.mark(local)
-    const grain = range.*.grain
+    const chosen = range.*.reserved == CHOSEN
+    var grain = begins
+    // (The calls in a row that took their time.)
+    var slow: u32 = if chosen { 0 } else { SURE }
+    var since: usize = 0
     var owner = pool.placeFor(local)
     var low = first
     var high = last
     var halves: usize = 0
     while low < high {
         if tree.isCancelled(scope) || tree.late(scope) { break }
-        if high - low > grain && owner != 0 && pool.wanted(owner) {
+        if high - low > grain && (slow >= SURE || high - low > @atomicLoad(usize, &range.*.grain, monotonic)) && owner != 0 && pool.wanted(owner) {
             const middle = low + (high - low) / 2
             const half = push(local, range, scope, owner, middle, high)
             if half != 0 {
                 jobs.at(half).*.next = halves
                 halves = half
                 high = middle
+                since = 0
                 continue
             }
             // (No memory for its record: this part goes on whole, without
@@ -131,12 +167,30 @@ blocking(join) fn part(local: *locals.Local, range: *Range, scope: *tree.Scope, 
             owner = 0
         }
         const end = if high - low > grain { low + grain } else { high }
+        // (The clock once a call: it ends where the next one begins, but
+        // for what a half pushed in between took.)
+        if chosen && since == 0 { since = time.monotonicNanoseconds() }
         const mistake = unsafe { range.*.items(range.*.context, low, end, into) }
         locals.putBack(local, before)
         if scope.*.shown != 0 { watch.passed(@intCast(u32, scope.*.shown), end - low) }
         if mistake != 0 {
             fail(range, scope, mistake)
             break
+        }
+        if chosen {
+            const now = time.monotonicNanoseconds()
+            const passed = now - since
+            since = now
+            if passed < GRAIN_TIME / 4 {
+                slow = 0
+                grain = more(range, grain, end - low, passed)
+            } else {
+                if slow < SURE { slow += 1 }
+                if passed >= GRAIN_TIME * 4 {
+                    grain = grain / (passed / GRAIN_TIME)
+                    if grain == 0 { grain = 1 }
+                }
+            }
         }
         low = end
     }
@@ -149,6 +203,19 @@ blocking(join) fn part(local: *locals.Local, range: *Range, scope: *tree.Scope, 
         }
         pool.giveHalf(half)
     }
+}
+
+// A part's next grain after a call for `taken` items that took `passed`
+// nanoseconds, less than a quarter of a grain's time: up to four times
+// `grain`. The range's rises at once to what a grain's time would hold.
+fn more(range: *Range, grain: usize, taken: usize, passed: usize) -> usize {
+    const most = share(range)
+    const times = GRAIN_TIME / (passed + 1)
+    const found = if taken > most / times { most } else { taken * times }
+    if found > @atomicLoad(usize, &range.*.grain, monotonic) { @atomicStore(usize, &range.*.grain, found, monotonic) }
+    if taken < grain || grain >= most { return grain }
+    const next = if times < 16 { 2 } else { 4 }
+    return if grain > most / next { most } else { grain * next }
 }
 
 fn push(local: *locals.Local, range: *Range, scope: *tree.Scope, owner: usize, low: usize, high: usize) -> usize {
@@ -165,7 +232,7 @@ blocking(join) fn runPiece(context: usize, result: usize) -> u32 {
         const piece = @ptrFromInt(*const Piece, context)
         const range = at(piece.*.range)
         if range.*.gathers != 0 { range.*.begin.?(placeOf(range.*.context), placeOf(result)) }
-        part(locals.at(locals.mine()), range, tree.at(range.*.scope), piece.*.low, piece.*.high, result)
+        part(locals.at(locals.mine()), range, tree.at(range.*.scope), piece.*.low, piece.*.high, if range.*.reserved == CHOSEN { 1 } else { range.*.grain }, result)
     }
     return 0
 }
