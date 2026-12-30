@@ -322,7 +322,7 @@ for n in "${counts[@]}"; do
         diff "$work/expected" "$work/first.txt" > "$work/diff" || fail "-smp $n: the handles tool says otherwise (< expected, > brixOS): $(cat "$work/diff")"
     fi
     (( $(grep -ac '^ok   orders: ' "$work/second.txt") == 9 )) || fail "-smp $n: the second run's orders case has 9 lines to say, and said $(grep -ac '^ok   orders: ' "$work/second.txt")"
-    ! grep -aE 'the kernel stopped|the loaded set of process|every process waits for another|the first process ended' "$work/serial.txt" > /dev/null || fail "-smp $n: the kernel said something went wrong"
+    ! grep -aE 'the kernel stopped|the audit of the threads found|every process waits for another|the first process ended' "$work/serial.txt" > /dev/null || fail "-smp $n: the kernel said something went wrong"
     echo "ok   -smp $n: the handles tool at $scale% ($(grep -ac '^ok   ' "$work/first.txt") lines), and its orders case again in a second process"
 done
 echo "PASS"

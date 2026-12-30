@@ -110,7 +110,7 @@ for n in "${counts[@]}"; do
     output > "$work/serial.text"
     mv "$work/serial.text" "$work/serial.txt"
     (( n == 1 )) || grep -aq "^brixOS: smp: $n processors listed, $n running\$" "$work/serial.txt" || fail "-smp $n: the other processors did not start"
-    ! grep -aE 'the kernel stopped|the loaded set of process|every process waits for another|the first process ended' "$work/serial.txt" > /dev/null || fail "-smp $n: the kernel said something went wrong"
+    ! grep -aE 'the kernel stopped|the audit of the threads found|every process waits for another|the first process ended' "$work/serial.txt" > /dev/null || fail "-smp $n: the kernel said something went wrong"
     for name in syncmutex syncheld syncrwlock synccondition frozenshare channelmpmc channelcancel regionsend regionprocess allowed syncpi; do said "$name" 13; done
     grep -aqE '^channel_cancel: 100000 rounds on 16 threads: [0-9]+ received, [0-9]+ cancelled, none both, none neither$' "$work/serial.txt" || fail "-smp $n: channel_cancel did not say how its rounds went"
     grep -aqE '^channel_cancel: storm: 60000 numbers to 6 receivers under [0-9]+ cancels, each number once$' "$work/serial.txt" || fail "-smp $n: channel_cancel did not say how its storm went"

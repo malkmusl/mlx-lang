@@ -170,12 +170,11 @@
 # fails there (a fault of the kernel's own); the kernel that is measured
 # is built with APART false, which leaves no code of it.
 #
-# Every run, of either kernel, also fails on the kernel's line that a
-# process's loaded set was wrong (step 5 of the plan: process.mlx's
-# checkLoaded, where a processor loads the tables of a process with one
-# thread and finds another processor in its set; the kernel says it
-# once, makes it right and goes on). A kernel planted to leave a
-# processor in the set it left said it at -smp 4 (check_brix_smp.sh).
+# Every run, of either kernel, also fails on the kernel's line that its
+# audit of the threads found something (scheduler.mlx's tableWords, made
+# where sysinfo asks for the counters): the queue, the heap, the words'
+# buckets, and whether each processor is in the loaded set of the space
+# it has loaded and in no other.
 #
 # The figures of a run, the counters' differences over the workload
 # (sysinfo before and after it):
@@ -490,9 +489,8 @@ run() {
     wait "$qemu_pid" 2> /dev/null || true
     qemu_pid=
     output > "$work/run.txt"
-    # (A process's loaded set the kernel found wrong: process.mlx's
-    # checkLoaded, which says it once and goes on.)
-    ! grep -q '^brixOS: the loaded set ' "$work/run.txt" || fail "the kernel found a loaded set wrong: $(grep '^brixOS: the loaded set ' "$work/run.txt")"
+    # (The kernel's audit of its threads, which it says once.)
+    ! grep -q '^brixOS: the audit of the threads found ' "$work/run.txt" || fail "the kernel's audit found something: $(grep '^brixOS: the audit of the threads found ' "$work/run.txt")"
     # Each program as check_brix.sh has it: native 7, the others 0;
     # every coreutils program run to the end (its last line, and more
     # lines than there are programs); the three floats alike.

@@ -70,8 +70,8 @@ wait "$qemu_pid" 2> /dev/null || true
 qemu_pid=
 output > "$work/serial.text"
 mv "$work/serial.text" "$work/serial.txt"
-found=$(grep -a -m 1 'brixOS: page fault\|crashed\|every process waits\|brixOS: the loaded set' "$work/serial.txt" || true)
-[[ -z $found ]] || fail "a fault on the way (or a loaded set the kernel found wrong): $found"
+found=$(grep -a -m 1 'brixOS: page fault\|crashed\|every process waits\|brixOS: the audit of the threads found' "$work/serial.txt" || true)
+[[ -z $found ]] || fail "a fault on the way (or the kernel's audit of its threads): $found"
 grep -aEq '^failed: ' "$work/serial.txt" && fail "the stress found something wrong: $(grep -a -m 1 '^failed: ' "$work/serial.txt")"
 grep -aq '^regions: 0 failures$' "$work/serial.txt" || fail "the stress did not end with no failures"
 grep -aq '^ended 0$' "$work/serial.txt" || fail "the stress did not exit 0"

@@ -32,7 +32,7 @@
 # tool, the kernel's count of mappings placed at addresses given back (0
 # after the single-threaded run, above 0 after the other), no change of
 # a space left waiting, and no line of the kernel about a fault of its
-# own or a loaded set gone wrong.
+# own or of its audit of the threads.
 #
 #   tools/check_brix_places.sh [compiler] [PROCESSORS...]
 #
@@ -136,7 +136,7 @@ for n in "${counts[@]}"; do
     last=$(grep -a '^mappings placed at addresses given back: ' "$work/serial.txt" | tail -n 1)
     [[ "$first" == "mappings placed at addresses given back: 0" ]] || fail "-smp $n: a mapping was placed at an address given back before any process had a second thread ($first)"
     [[ "$last" != "mappings placed at addresses given back: 0" ]] || fail "-smp $n: no mapping was placed at an address given back in a process with threads"
-    ! grep -aE 'the kernel stopped|the loaded set of process|every process waits for another|the first process ended' "$work/serial.txt" > /dev/null || fail "-smp $n: the kernel said something went wrong"
+    ! grep -aE 'the kernel stopped|the audit of the threads found|every process waits for another|the first process ended' "$work/serial.txt" > /dev/null || fail "-smp $n: the kernel said something went wrong"
     flushes=$(grep -a '^flushes of spaces on several processors: ' "$work/serial.txt" | tail -n 1)
     [[ "$flushes" == *", 0 waiting" ]] || fail "-smp $n: changes of a space still wait for an answer ($flushes)"
     if (( n == 1 )); then

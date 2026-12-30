@@ -38,7 +38,12 @@
 # on a channel or wait for a child (what ends one wait readies that
 # thread and no other, and the scheduler's passes visit no more entries
 # for them), one thread that waits for 64 things, and an event, an alert,
-# a suspension, a stop and a close that meet a thread in its read. And
+# a suspension, a stop and a close that meet a thread in its read; and
+# its part (2): the calls on a word of memory without the kernel's one
+# lock (64 threads at 16 locks with exact counts, a hand-over, a deadline
+# and an alert that meet one wait, kills, stops and a suspension among
+# waits and wakes, a word on a page the kernel may not write as it is,
+# and the kernel's count of the calls that take its lock). And
 # "sysinfo threads [PID]" says the program's three named threads, and
 # std.thread's setAffinity, setName and times do the same through std
 # (tests/threads/thread_control.mlx). The vector registers
@@ -59,7 +64,7 @@
 # threads a process may have (the kernel's table for that many
 # processors), every line of the tool, and at the end the kernel's own
 # figures: no change of a space left waiting, no line of the kernel
-# about a fault of its own or a loaded set gone wrong; with one
+# about a fault of its own or of its audit of the threads; with one
 # processor no flush interrupt at all (a program without threads on
 # other processors asks nobody).
 #
@@ -69,7 +74,8 @@
 # without XSAVE follows them).
 # BRIX_THREADS_SCALE is the share of threadtest's long loops that runs,
 # in percent (100 without it: 100,000 rounds of a page dropped in place,
-# 1,000 threads made and joined; all four counts take under two minutes
+# 1,000 threads made and joined, 64 threads that each take a lock
+# 1,000,000 times; all four counts take under two minutes
 # on a host with two processors).
 # BRIX_THREADS_LOG is a directory (made when it is not there) in which
 # each count's serial log is kept as threads-smpN.log (the boot without
@@ -245,7 +251,7 @@ for n in "${counts[@]}"; do
     ! grep -a '^FAIL ' "$work/serial.txt" > /dev/null || fail "-smp $n: threadtest says a case failed"
     (( $(grep -ac '^threadtest: 0 failures$' "$work/serial.txt") == 2 )) || fail "-smp $n: threadtest did not end with 0 failures, twice"
     # (`latency` runs by itself at up to 8 processors: four lines more.)
-    lines=$(( n <= 8 ? 104 : 100 ))
+    lines=$(( n <= 8 ? 116 : 112 ))
     (( $(grep -ac '^ok   ' "$work/serial.txt") == lines )) || fail "-smp $n: threadtest has $lines lines to say, and said $(grep -ac '^ok   ' "$work/serial.txt")"
     # (Step 18's three: a hand-over then an alert and an event before the
     # waiter runs, a hand-over with no waiter, an alert whose word moved
@@ -253,6 +259,11 @@ for n in "${counts[@]}"; do
     grep -aq '^ok   handover: handed the word, then sent an alert and an event before it runs, the waiter.s wait answers 0 and it holds the word; the event.s upcall runs and the alert ends its next wait$' "$work/serial.txt" || fail "-smp $n: threadtest did not say that a waiter handed its word holds it whatever comes before it runs"
     grep -aq '^ok   handover: with no waiter the word is left 0$' "$work/serial.txt" || fail "-smp $n: threadtest did not say that a hand-over with no waiter leaves 0"
     grep -aq '^ok   alert: one whose word moved on does nothing$' "$work/serial.txt" || fail "-smp $n: threadtest did not say that an alert whose word moved on does nothing"
+    # (Step 27's part (2): the calls on a word go without the kernel's
+    # lock, a wait has one outcome, nobody runs that is stopped.)
+    grep -aq '^ok   words: 64 threads lock and unlock 16 locks, and no count under one is lost$' "$work/serial.txt" || fail "-smp $n: threadtest did not say that no count under a lock is lost"
+    grep -aq '^ok   words: a hand-over, a deadline and an alert that meet one wait give one outcome, and the word names the waiter exactly then$' "$work/serial.txt" || fail "-smp $n: threadtest did not say that a wait on a word has one outcome"
+    grep -aq "^ok   words: a plain wait, a wake and a move take the kernel's one lock no more\$" "$work/serial.txt" || fail "-smp $n: threadtest did not say that a plain wait goes without the kernel's lock"
     # (Step 12: with every thread slot parked on a word, the scheduler's
     # passes visit no more entries a kernel entry than with none, and
     # the kernel's audit of its thread table finds nothing.)
@@ -306,7 +317,7 @@ for n in "${counts[@]}"; do
     grep -aq '^threads: 3$' "$work/serial.txt" || fail "-smp $n: sysinfo threads PID does not count the program's three threads"
     grep -aqE '^process [0-9]+ thread [0-9]+ \(no name\): running on processor [0-9]+, ' "$work/serial.txt" || fail "-smp $n: sysinfo threads does not say its own thread running"
     grep -aq "^threads made until too_many: $(bound "$n")\$" "$work/serial.txt" || fail "-smp $n: a process's bound of threads is not $(bound "$n")"
-    ! grep -aE 'the kernel stopped|the loaded set of process|every process waits for another|the first process ended|a wait was over and nobody said so' "$work/serial.txt" > /dev/null || fail "-smp $n: the kernel said something went wrong"
+    ! grep -aE 'the kernel stopped|the audit of the threads found|every process waits for another|the first process ended|a wait was over and nobody said so' "$work/serial.txt" > /dev/null || fail "-smp $n: the kernel said something went wrong"
     grep -aq '^spawnraw 13$' "$work/serial.txt" || fail "-smp $n: std.thread's spawnRaw test did not exit 13"
     grep -aq '^synclock 13$' "$work/serial.txt" || fail "-smp $n: std.sync's lock test did not exit 13"
     grep -aq "^crashfull: crashed: illegal instruction (the values' arena is full: 64 MiB of values" "$work/serial.txt" || fail "-smp $n: std.crash did not report the thread arena's size"
