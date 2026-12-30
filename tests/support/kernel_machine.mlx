@@ -5,7 +5,7 @@
 // path (trap.brix_trap), block, are woken, take events, end. What the
 // programs do is chance; what the kernel did with them is held against
 // the rules of a wait (tests/930, one processor after the other; 931,
-// all at once).
+// all at once). A test may bring programs of its own (`program`; 932).
 //
 // The processors. Each has a trap frame, the registers of the thread it
 // runs, and what waits at its local APIC (`pending`). Between two
@@ -24,7 +24,9 @@
 // over all of it, whose pages the kernel makes as in any program. The
 // first process, which nothing ends, is the hand: it branches the others
 // and sends them events, lets the stopped go on, takes the ended and
-// ends the rest.
+// ends the rest. A page a program shares with the kernel's accesses by
+// its frame (a word that is waited on without the kernel's lock) is the
+// frame itself, mapped a second time (`sharePage`).
 const std = @import("std")
 const threads = @import("std.thread")
 const layout = @import("../../projects/brix/layout.mlx")
@@ -110,6 +112,18 @@ pub const Wrong = struct {
     pub const EARLY: usize = 52
     // The kernel left itself for a program at no entry's frame.
     pub const RESUMED: usize = 53
+    // No processor made a step for long: they wait for each other.
+    pub const STUCK: usize = 54
+    // A thread in user mode on two processors.
+    pub const TWICE: usize = 55
+    // One that ended, whose process is stopped, or that is suspended, in
+    // user mode.
+    pub const RUNS: usize = 56
+    // A processor in user mode, or in none, in a space that is not its
+    // thread's, or gone.
+    pub const TABLES: usize = 57
+    // An idle processor, a deadline, and no timer set for it.
+    pub const UNCOVERED: usize = 58
 }
 
 pub var wrong: usize = 0
@@ -161,7 +175,13 @@ pub var over = false
 // The time, in turns; the kernel's counter is nanoseconds.
 pub var now: usize = 1000000000
 
-fn time() -> usize { return if inTurns { now } else { std.time.monotonicNanoseconds() } }
+// (The kernel reads it where a thread leaves a processor and where one
+// takes it: there the host may put another of its threads on at times.)
+fn time() -> usize {
+    if inTurns { return now }
+    if program != null && acting == CPUS && me() < CPUS && chance(100) == 0 { yieldHost() }
+    return std.time.monotonicNanoseconds()
+}
 
 pub fn me() -> usize {
     if acting < CPUS { return acting }
@@ -177,6 +197,35 @@ pub fn me() -> usize {
     return CPUS
 }
 
+// ---- a test's own programs ----
+
+// What thread `n`, in `f` on processor `id`, does next, its last call's
+// answer in rax: one call, or none; false: what the others here do.
+// Every process's but the hand's (null: none has any).
+pub var program: ?fn(id: usize, n: usize, f: *Frame) -> bool = null
+// Asked before each step of a thread in user mode, and at each look at the
+// kernel (which has its lock then), where all run at once.
+pub var stepped: ?fn(id: usize, n: usize) -> void = null
+pub var judge: ?fn() -> void = null
+// How many processes there are at once, at most (a round has its own
+// number of them, `crowd`).
+pub var crowds: usize = 1
+var crowd: usize = 1
+// Whether the processors' own timers are as the kernel sets them, and not
+// just a slice's end every now and then: when each fires next (0: never),
+// and what it is told in the vector's register.
+pub var timed = false
+var due: [CPUS]usize = undefined
+var vectors: [CPUS]usize = undefined
+const PERIODIC: usize = 0x20000
+// What each processor's tables are (0: none loaded yet).
+var roots: [CPUS]usize = undefined
+// Each thread: the processor it is in user mode on, plus one (0: none).
+// Each house: whether its process was stopped, and nothing sent that would
+// let it go on.
+var inUser: [MOST]u32 = undefined
+var halting: [MOST]u32 = undefined
+
 // What waits at each processor's local APIC.
 const FLUSH: usize = 1
 const WAKE: usize = 2
@@ -190,7 +239,7 @@ pub var halts: usize = 0
 var steps: usize = 0
 var rounds: usize = 0
 
-fn yieldHost() -> void { _ = unsafe { linux.syscall0(24) } }
+pub fn yieldHost() -> void { _ = unsafe { linux.syscall0(24) } }
 
 fn endHost() -> void { _ = unsafe { linux.syscall1(60, 0) } }
 
@@ -254,6 +303,15 @@ fn halt(id: usize) -> void {
 
 fn one(op: usize, a1: usize) -> isize {
     if op == layout.Op.CPU_ID { return @bitCast(isize, me()) }
+    if op == layout.Op.WRITE_CR3 {
+        if me() < CPUS { @atomicStore(usize, &roots[me()], a1, seq_cst) }
+        return 0
+    }
+    if op == layout.Op.READ_CR3 { return if me() < CPUS { @bitCast(isize, @atomicLoad(usize, &roots[me()], seq_cst)) } else { 0 } }
+    // (The interrupts that wait, a bit each: the timer's.)
+    if timed && op == layout.Op.RDMSR && a1 == 0x820 + layout.Vector.LAPIC_TIMER / 32 {
+        return if @atomicLoad(usize, &pending[me()], acquire) & SLICE != 0 { @intCast(isize, 1) << @intCast(u6, layout.Vector.LAPIC_TIMER % 32) } else { 0 }
+    }
     if op == layout.Op.RDMSR { return if a1 == 0x802 { @bitCast(isize, me()) } else if a1 == cpu.Msr.GS_BASE { @bitCast(isize, @intFromPtr(&block)) } else { 0 } }
     if op == layout.Op.PAUSE {
         if acting < CPUS { return 0 }
@@ -288,6 +346,8 @@ fn two(op: usize, a1: usize, a2: usize) -> isize {
         const what = if a2 & 0xFF == layout.Vector.FLUSH { FLUSH } else { WAKE }
         if a2 >> 32 < CPUS { _ = @atomicRmw(usize, &pending[a2 >> 32], or, what, release) }
     }
+    if timed && op == layout.Op.WRMSR && a1 == 0x832 { vectors[me()] = a2 }
+    if timed && op == layout.Op.WRMSR && a1 == 0x838 { @atomicStore(usize, &due[me()], if a2 == 0 { 0 } else { std.time.monotonicNanoseconds() + a2 }, release) }
     return 0
 }
 
@@ -313,6 +373,7 @@ pub fn innerOf(id: usize) -> *Frame {
 pub fn enter(f: *Frame, vector: usize, code: usize) -> void {
     f.*.vector = vector
     f.*.code = code
+    if f.fromUser() && f.*.r15 < MOST { @atomicStore(u32, &inUser[f.*.r15], 0, seq_cst) }
     if f.fromUser() { enterBy(trap.brix_trap, @intFromPtr(f)) } else { trap.brix_trap(@intFromPtr(f)) }
 }
 
@@ -493,7 +554,7 @@ fn locks(word: *u32) -> void {
 fn unlocks(word: *u32) -> void { @atomicStore(u32, word, 0, release) }
 
 // A thread's place for one of house `h` (MOST: none free).
-fn takeOne(h: usize) -> usize {
+pub fn takeOne(h: usize) -> usize {
     locks(&tables)
     var n: usize = 1
     while n < MOST && ones[n].used { n += 1 }
@@ -522,6 +583,7 @@ fn takeHouse() -> usize {
         houses[h].threads = 1
         houses[h].count = 0
         houses[h].lock = 0
+        halting[h] = 0
         alive += 1
     }
     unlocks(&tables)
@@ -718,7 +780,8 @@ fn begins(id: usize, n: usize, f: *Frame) -> void {
         house.*.begun = true
         house.*.pid = table.ownerOfThread(t.slot()).*.pid
         const r = chance(10)
-        house.*.style = if r < 4 { PLAIN } else if r < 6 { CLAIMS } else if r < 8 { CALLED } else { HANDLES }
+        // (A program of a test's own does not take what waits in a queue.)
+        house.*.style = if r < 4 { PLAIN } else if r < 6 { if program != null { PLAIN } else { CLAIMS } } else if r < 8 { CALLED } else { HANDLES }
         house.*.setup = 1
     }
     if house.*.setup != 0 {
@@ -750,6 +813,7 @@ fn begins(id: usize, n: usize, f: *Frame) -> void {
         native(f, n, Op.OTHER, 26, if house.*.style == CLAIMS { @intCast(usize, kinds) } else { 0 }, 0, 0, 0)
         return
     }
+    if program != null && program.?(id, n, f) { return }
     const room = house.*.count + 8 < BAG
     if chance(40) == 0 && seldom(f, n, h, room) { return }
     const r = chance(200)
@@ -1065,6 +1129,18 @@ fn five(f: *Frame, n: usize, op: u8, call: usize, a1: usize, a2: usize, a3: usiz
     enter(f, layout.Vector.SYSCALL, 0)
 }
 
+// The call `number` of thread `n` in `f`, for a test's own programs.
+pub fn makes(f: *Frame, n: usize, number_: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize, a6: usize) -> void { five(f, n, Op.OTHER, number_ - NATIVE, a1, a2, a3, a4, a5, a6) }
+
+// A while in user mode.
+pub fn pauses(times: usize) -> void {
+    var k: usize = 0
+    while k < times {
+        _ = @atomicLoad(u32, &tables, seq_cst)
+        k += 1
+    }
+}
+
 // What the kernel has `handle` of house `h` name (a child's pid, a
 // channel's end); EVER: nothing any more.
 fn indexOf(h: usize, handle: usize) -> usize {
@@ -1114,7 +1190,7 @@ pub fn startsThread(f: *Frame, n: usize, m: usize, detached: bool) -> void {
     native(f, n, Op.THREAD, 88, at, 96, 0, 0)
 }
 
-fn ends(f: *Frame, n: usize, h: usize) -> void {
+pub fn ends(f: *Frame, n: usize, h: usize) -> void {
     _ = @atomicRmw(usize, &houses[h].threads, sub, 1, monotonic)
     @atomicStore(u32, &ones[n].id, 0, monotonic)
     ones[n].used = false
@@ -1124,6 +1200,8 @@ fn ends(f: *Frame, n: usize, h: usize) -> void {
 // A branch of `n`'s process: the child is a thread of a house of its own.
 fn branches(f: *Frame, n: usize) -> bool {
     if @atomicLoad(usize, &alive, monotonic) >= HOUSES_MOST { return false }
+    // (A word shared by its frame is one process's: `sharePage`.)
+    if program != null && ones[n].house != 0 { return false }
     const h = takeHouse()
     if h == MOST { return false }
     const m = takeOne(h)
@@ -1363,6 +1441,10 @@ fn hand(f: *Frame) -> void {
         if sweeps % 3 == 0 { home(f, 0, Op.OTHER, 62, EVER, 9, 0, 0) } else if sweeps % 3 == 1 { home(f, 0, Op.OTHER, 61, EVER, 0, 1, 0) } else { native(f, 0, Op.OTHER, 93, 0, 0, 0, 0) }
         return
     }
+    if program != null {
+        quietHand(f)
+        return
+    }
     const r = chance(40)
     if r < 4 {
         sweep()
@@ -1380,6 +1462,54 @@ fn hand(f: *Frame) -> void {
     if r < 26 && houses[h].used && houses[h].pid != 0 {
         const what = chance(20)
         home(f, 0, Op.OTHER, 62, houses[h].pid, if what == 0 { 9 } else if what < 8 { 28 } else if what < 14 { 10 } else if what < 16 { 19 } else { 17 }, 0, 0)
+        return
+    }
+    native(f, 0, Op.OTHER, 93, 0, 0, 0, 0)
+}
+
+// The house the hand sent a stop to in its last call (0: none).
+var stops: usize = 0
+
+// The hand of a test's own programs: fewer events, and it sleeps at times,
+// so that processors idle.
+fn quietHand(f: *Frame) -> void {
+    if stops != 0 {
+        // (The stop is complete, the processors its threads were on told,
+        // where the kernel says that it is stopped.)
+        smp.lock(me())
+        const p = scheduler.processes().find(houses[stops].pid)
+        if p != null && p.?.*.state == process.ProcessState.stopped { @atomicStore(u32, &halting[stops], 1, seq_cst) }
+        smp.unlockToUser()
+        stops = 0
+    }
+    const r = chance(80)
+    if r < 6 {
+        sweep()
+        if @atomicLoad(usize, &alive, monotonic) < crowd && branches(f, 0) { return }
+    }
+    if r < 10 {
+        var h: usize = 0
+        while h < MOST {
+            @atomicStore(u32, &halting[h], 0, seq_cst)
+            h += 1
+        }
+        home(f, 0, Op.OTHER, 62, EVER, 18, 0, 0)
+        return
+    }
+    if r < 13 {
+        home(f, 0, Op.OTHER, 61, EVER, 0, 11, 0)
+        return
+    }
+    const h = 1 + chance(crowds)
+    if r < 17 && houses[h].used && houses[h].pid != 0 {
+        const what = chance(60)
+        const stop = what >= 40 && what < 57
+        if stop { stops = h }
+        home(f, 0, Op.OTHER, 62, houses[h].pid, if what == 0 { 9 } else if stop { 19 } else if what < 10 && houses[h].style != PLAIN { 10 } else { 28 }, 0, 0)
+        return
+    }
+    if r < 40 {
+        native(f, 0, Op.SLEEP, 3, 0, 0, clock.system().monotonic() + chance(300000), 0)
         return
     }
     native(f, 0, Op.OTHER, 93, 0, 0, 0, 0)
@@ -1481,6 +1611,19 @@ pub fn acts(id: usize) -> void {
         return
     }
     const rip = f.*.rip
+    // (The child of a branch is its parent's copy until it says who it
+    // is, below.)
+    if rip != place(HOME, n) + 2 || f.*.r13 == 0 || f.*.rax != 0 {
+        const where = @atomicRmw(u32, &inUser[n], xchg, @intCast(u32, id) + 1, seq_cst)
+        if where != 0 && @intCast(usize, where) != id + 1 { bad(Wrong.TWICE, n, id) }
+        const h = ones[n].house
+        if program != null && !ones[n].used { bad(Wrong.RUNS, n, 0) }
+        // (The interrupt a stop sends is there before the stop is said:
+        // one that is taken already made the thread give way.)
+        if @atomicLoad(u32, &halting[h], seq_cst) != 0 && @atomicLoad(usize, &pending[id], seq_cst) == 0 && @atomicLoad(u32, &halting[h], seq_cst) != 0 { bad(Wrong.RUNS, n, h) }
+        if roots[id] != scheduler.processes().processAt(id).*.space.root { bad(Wrong.TABLES, n, id) }
+        if stepped != null { stepped.?(id, n) }
+    }
     if rip == UPCALL {
         // The upcall: what waits is taken from the queue, then it
         // returns.
@@ -1684,9 +1827,9 @@ fn isOver(n: usize, p: *Process, view: *const linux_threads.LinuxThread, w: *con
     // to be left by one.)
     if w.*.kind == WaitKind.alone {
         var k: usize = 0
-        while k < CPUS {
-            const at = table.*.current.at(k)
-            if table.*.threads.onProcessor(at.*.thread) == k + 1 && &table.*.processes[table.*.threads.briefs[at.*.thread].process] == p && table.*.threads.briefs[at.*.thread].state == ThreadState.ended { return false }
+        while k < table.*.threads.top {
+            const b = &table.*.threads.briefs[k]
+            if b.*.state == ThreadState.ended && table.*.threads.onProcessor(k) != 0 && &table.*.processes[b.*.process] == p { return false }
             k += 1
         }
         return true
@@ -1742,7 +1885,10 @@ fn look(step: bool) -> void {
                 const late = b.*.deadline != 0 && @intCast(usize, b.*.deadline) <= at
                 if !late { bad(Wrong.MISSED, @intCast(usize, @intFromEnum(b.*.waiting)), slot) }
             }
-            if table.eventFor(p, t) && !polled { bad(Wrong.MISSED, 100 + @intCast(usize, @intFromEnum(b.*.waiting)), slot) }
+            // (One on a word that another processor decided just now, without
+            // the kernel's lock, is ready next.)
+            const undecided = b.*.waiting != WaitKind.memory || @atomicLoad(u8, &t.*.outcome, seq_cst) == thread.Outcome.ARMED
+            if table.eventFor(p, t) && undecided && !polled { bad(Wrong.MISSED, 100 + @intCast(usize, @intFromEnum(b.*.waiting)), slot) }
         } else {
             if t.*.linked != 0 { bad(Wrong.LINKED, slot, @intCast(usize, t.*.linked)) }
         }
@@ -1834,6 +1980,17 @@ fn atRest() -> void {
     const held = @atomicLoad(usize, &table.*.threads.pinned, seq_cst) != 0
     const told = smp.mayRunHint() || smp.wakingCount() != 0
     const asleep = sleeper()
+    // (A deadline to come that no processor's timer is set for, while no
+    // timer has fired that the host did not bring yet.)
+    const soonest = @intCast(usize, table.*.threads.soonest())
+    const at = clock.system().monotonic()
+    var uncovered = timed && soonest > at && !smp.covered(CPUS, soonest, at)
+    k = 0
+    while k < CPUS {
+        const fires = @atomicLoad(usize, &due[k], seq_cst)
+        if fires != 0 && fires <= at + 1000000 { uncovered = false }
+        k += 1
+    }
     @fence(seq_cst)
     k = 0
     while k < CPUS {
@@ -1842,6 +1999,25 @@ fn atRest() -> void {
     }
     restful += 1
     if ready != 0 && !held && !told && asleep < CPUS { bad(Wrong.ASLEEP, ready, asleep) }
+    if uncovered && smp.wakingCount() == 0 && asleep < CPUS { bad(Wrong.UNCOVERED, asleep, soonest) }
+}
+
+// Every processor's tables are the kernel's own or those of a process that
+// is still there. (Under the kernel's lock, without which none goes.)
+fn looksAtTables() -> void {
+    const table = scheduler.processes()
+    var k: usize = 0
+    while k < CPUS {
+        const root = @atomicLoad(usize, &roots[k], seq_cst)
+        var there = root == 0 || root == memory.Space.boot().root
+        var p: usize = 0
+        while p < table.*.top && !there {
+            if table.*.processes[p].state != process.ProcessState.free && table.*.processes[p].space.root == root { there = true }
+            p += 1
+        }
+        if !there { bad(Wrong.TABLES, 1000 + k, root) }
+        k += 1
+    }
 }
 
 // The kernel's own audit of its thread table and of the lists.
@@ -1857,6 +2033,8 @@ pub fn looks(id: usize, step: bool) -> void {
     smp.lock(id)
     look(step)
     if !step || steps % 16 == 0 { audit() }
+    if !step { looksAtTables() }
+    if !step && judge != null { judge.?() }
     smp.unlockToUser()
 }
 
@@ -1866,6 +2044,7 @@ pub fn looks(id: usize, step: bool) -> void {
 pub fn starts(id: usize) -> void { enterBy(startsHere, id) }
 
 export fn startsHere(id: usize) -> void {
+    if timed && id != 0 { smp.startTimer() }
     smp.lock(id)
     if !scheduler.processes().switchTo(frameOf(id)) { bad(Wrong.SWITCH, id, 0) }
     scheduler.processes().kickIdle()
@@ -1909,6 +2088,7 @@ fn courses() -> void {
 
 fn beginsRound() -> void {
     closing = false
+    crowd = 1 + chance(crowds)
     roundUntil = if inTurns { steps + length } else { std.time.monotonicNanoseconds() + length * 1000000 }
 }
 
@@ -1944,7 +2124,7 @@ fn runs(id: usize) -> void {
             }
             if chance(12) == 0 { pending[1 + chance(CPUS - 1)] |= SLICE }
             give(id, chance(CPUS))
-        } else if step % 512 == 0 {
+        } else if step % (if program != null { 64 } else { 512 }) == 0 {
             looks(id, false)
         }
     }
@@ -1965,13 +2145,36 @@ fn processor(id: usize) -> void {
 
 // The interrupts of the machine's timers, where all run at once.
 fn timers() -> void {
+    // (The steps at the last look, and when they last were more.)
+    var made: usize = 0
+    var since = std.time.monotonicNanoseconds()
+    var ticked = since
     while !@atomicLoad(bool, &over, acquire) {
-        _ = std.time.sleepNanoseconds(1000000)
-        _ = @atomicRmw(usize, &pending[0], or, TICK, release)
-        var k: usize = 1
+        _ = std.time.sleepNanoseconds(if timed { 50000 } else { 1000000 })
+        const at = std.time.monotonicNanoseconds()
+        if !timed || at - ticked > 2000000 {
+            ticked = at
+            _ = @atomicRmw(usize, &pending[0], or, TICK, release)
+        }
+        var k: usize = 0
         while k < CPUS {
-            _ = @atomicRmw(usize, &pending[k], or, SLICE, release)
+            if !timed && k != 0 { _ = @atomicRmw(usize, &pending[k], or, SLICE, release) }
+            const fires = @atomicLoad(usize, &due[k], acquire)
+            if fires != 0 && fires <= at {
+                const again = if vectors[k] & PERIODIC != 0 { at + 2000000 } else { 0 }
+                // (Unless it was set anew meanwhile.)
+                if @cmpxchgStrong(usize, &due[k], fires, again, seq_cst, monotonic).0 { _ = @atomicRmw(usize, &pending[k], or, SLICE, release) }
+            }
             k += 1
+        }
+        const count = @atomicLoad(usize, &steps, monotonic)
+        if count != made {
+            made = count
+            since = at
+        } else if at - since > 10 * SECOND {
+            bad(Wrong.STUCK, 0, 0)
+            report()
+            _ = unsafe { linux.syscall1(231, Wrong.STUCK) }
         }
     }
 }
@@ -1983,7 +2186,8 @@ pub fn boot(processors: usize) -> u8 {
         say("tests/run_std_modules.sh builds this test, with the kernel's view of memory at 0x100000000000\n")
         return 1
     }
-    if unsafe { linux.mmap(VIEW, END, 3, 0x2 | 0x20 | 0x4000 | 0x100000, -1, 0) } != @bitCast(isize, VIEW) { return 2 }
+    // (Shared, so that a page of it can be mapped a second time.)
+    if unsafe { linux.mmap(VIEW, END, 3, 0x1 | 0x20 | 0x4000 | 0x100000, -1, 0) } != @bitCast(isize, VIEW) { return 2 }
     if unsafe { linux.mmap(USER, 2 * MOST * ROOM, 3, 0x2 | 0x20 | 0x4000 | 0x100000, -1, 0) } != @bitCast(isize, USER) { return 2 }
     if !makeCode() { return 2 }
     cpu.host1 = one
@@ -2001,6 +2205,7 @@ pub fn boot(processors: usize) -> u8 {
     smp.processors().*.running = 1
     smp.processors().*.usable = true
     smp.processors().*.x2 = true
+    if timed { smp.processors().*.timerTicks = SLICE_LENGTH }
     smp.armFlush()
     var k: usize = 0
     while k < CPUS {
@@ -2010,6 +2215,9 @@ pub fn boot(processors: usize) -> u8 {
         halted[k] = false
         stackAt[k] = 0
         turns_[k] = 0
+        roots[k] = 0
+        due[k] = 0
+        vectors[k] = 0
         alerted[k] = 0
         if k < processors {
             acting = k
@@ -2043,6 +2251,8 @@ pub fn boot(processors: usize) -> u8 {
     while k < MOST {
         ones[k].used = false
         houses[k].used = false
+        inUser[k] = 0
+        halting[k] = 0
         k += 1
     }
     k = 0
@@ -2052,6 +2262,23 @@ pub fn boot(processors: usize) -> u8 {
     }
     return if scheduler.processes().*.threads.capacity > SLOTS { 4 } else { 0 }
 }
+
+// A timer's slice in its ticks, which are nanoseconds here.
+const SLICE_LENGTH: usize = 10000000
+
+// The page of the running thread's process at `address`, which the kernel
+// made (its own, writable), is from now on the same memory in the
+// program's view as its frame is in the kernel's. False when it is not
+// there. (`clearPage` first, before the kernel is asked to make it: what
+// the last process at that address left there is another's by now.)
+pub fn sharePage(id: usize, address: usize) -> bool {
+    const e = scheduler.processes().processAt(id).*.space.pageEntry(address)
+    if e & memory.Page.PRESENT == 0 || e & memory.Page.WRITABLE == 0 { return false }
+    const at = unsafe { linux.syscall5(25, VIEW + (e & memory.Page.ADDRESS), 0, 4096, 3, address) }
+    return at == @bitCast(isize, address)
+}
+
+pub fn clearPage(address: usize) -> bool { return unsafe { linux.mmap(address, 4096, 3, 0x2 | 0x20 | 0x10, -1, 0) } == @bitCast(isize, address) }
 
 // The first process: the hand, thread 0, which has not run.
 pub fn makeHand() -> ?*Process {

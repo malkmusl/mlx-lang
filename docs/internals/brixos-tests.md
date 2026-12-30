@@ -321,6 +321,24 @@ kernel unpacks only the chunks that are read or run.
   child's group and of how a program takes its events make ready, that it
   is that one alone, and that the scheduler's passes visit nobody
   who waits.
+- `tests/932_kernel_word_calls_runtime.mlx` brings programs of its own to
+  that machine, whose threads use words of memory as the C library and
+  std do: two locks, one lock that is handed over, words that count up,
+  waiters moved from one to another and to a lock, deadlines, alerts,
+  while the first process sends events, stops, continues and kills. The
+  page with the words is the same memory for the program and for the
+  kernel, which reaches a word by its frame, and each processor has a
+  timer that fires when the kernel set it to. The test holds the calls to
+  what a program may rely on: a lock is one thread's, a word handed over
+  names the thread whose wait answered 0, a waiter does not sleep on past
+  the wake that followed a change, its deadline or its alert, none is
+  timed out early, and at a program's end its wakes have said as many
+  threads as waits were ended by a wake. The machine itself says when a
+  thread is on two processors, when one runs that is stopped, suspended
+  or over, when a processor idles beside a ready thread or a deadline no
+  timer is set for, and when the processors wait for each other. Each of
+  these was seen to fail with the rule behind it taken out of the kernel
+  (SMART-THREADS.md, step 27).
 
 A program's ELF headers are the file's word too.
 `tests/659_kernel_elf_segment_bounds_runtime.mlx` holds that a segment or

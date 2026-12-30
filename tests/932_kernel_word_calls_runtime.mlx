@@ -1,0 +1,807 @@
+// The calls on a word of memory and the switch to the next thread without
+// the kernel's one lock (projects/brix/kernel/words.mlx, scheduler.mlx's
+// idles), by the kernel's own code on four processors at once
+// (tests/support/kernel_machine.mlx: each a thread of the host's, which
+// takes its interrupts between two steps of a program and in the idle
+// halt). For a minute, in rounds: programs of two to six threads lock and
+// unlock two locks of the C library's kind and one that is handed over,
+// wait for a word to change, change it and wake all who wait, move the
+// waiters of one word to another or to a lock, each way round, let a wait
+// time out, end one by an alert, suspend each other, hold themselves to
+// some processors, yield, sleep; meanwhile the first process sends them
+// events, stops them and lets them go on, and kills some; and in every
+// other program any call the machine knows comes in between, threads that
+// come and go and a process_replace among them.
+//
+// Held against it, at each step and at each look at the kernel:
+// - whoever has a lock has it alone, and a wait on a word that is handed
+//   over which answers 0 finds its own id in the word;
+// - no waiter sleeps on a word that has changed once the wake that
+//   followed the change is over, none longer than its deadline, none
+//   after an alert to it, and never all threads of a program for good;
+// - a wait times out at its deadline or later;
+// - the wakes of a program that ran to its end say as many threads as
+//   there were waits a wake ended: each wait has one outcome;
+// - no thread is on two processors, none runs that ended, is stopped or
+//   suspended, or on a processor it is not held to, and each processor is
+//   in the space of its thread;
+// - no processor idles beside a ready thread or a deadline nobody's timer
+//   is set for, when no other is in the kernel's code;
+// - the kernel's audit of its queue, heap, buckets and loaded sets holds,
+//   and at the end of a round nothing is left of any program.
+const crash = @import("std.crash")
+const machine = @import("./support/kernel_machine.mlx")
+const layout = @import("../projects/brix/layout.mlx")
+const scheduler = @import("../projects/brix/kernel/scheduler.mlx")
+const process = @import("../projects/brix/kernel/process.mlx")
+const thread = @import("../projects/brix/kernel/thread.mlx")
+const clock = @import("../projects/brix/kernel/clock.mlx")
+const Frame = @import("../projects/brix/kernel/frame.mlx").Frame
+const ThreadState = thread.ThreadState
+const Outcome = thread.Outcome
+
+const chance = machine.chance
+const bad = machine.bad
+
+// What a check that failed says (beside machine.Wrong).
+const Wrong = struct {
+    // Two in one lock, a word handed over to another, a count under a lock.
+    pub const LOCK: usize = 60
+    pub const HANDED: usize = 61
+    // An answer the call may not have.
+    pub const ANSWER: usize = 62
+    // A waiter that a wake should have reached, that is past its deadline,
+    // that was sent an alert; a program whose threads all wait for good.
+    pub const LOST: usize = 63
+    pub const LATE: usize = 64
+    pub const DEAF: usize = 65
+    pub const DEAD: usize = 66
+    // Wakes and waits that do not add up.
+    pub const COUNTS: usize = 67
+    // A page of a program's that the kernel did not make as told.
+    pub const PAGE: usize = 68
+}
+
+// The words of a program, in a page of its own (machine.sharePage). The
+// two locks (0: free; 1: held; 2: held and somebody may wait); the lock
+// that is handed over (0, or the holder's id, with OTHERS while more may
+// wait); two words that count up, whose waiters may be moved; one of eight
+// bytes that does. Three of them fall into other buckets than their
+// neighbours or into the same: whichever.
+const LOCKS: usize = 2
+const HANDS: usize = 0x80
+const COUNTS: usize = 0x100
+const WIDE: usize = 0x200
+const OTHERS: usize = 0x80000000
+
+fn pageOf(h: usize) -> usize { return machine.USER + (machine.MOST + h) * machine.ROOM + 0x2000 }
+
+fn lockAt(h: usize, k: usize) -> usize { return pageOf(h) + 0x40 * k }
+
+// Of the three that count up, `k`: 2 is the wide one.
+fn countAt(h: usize, k: usize) -> usize { return if k == 2 { pageOf(h) + WIDE } else { pageOf(h) + COUNTS + 0x44 * k } }
+
+fn word(at: usize) -> *u32 { return unsafe { @ptrFromInt(*u32, at) } }
+
+fn load(at: usize) -> usize { return @intCast(usize, @atomicLoad(u32, word(at), seq_cst)) }
+
+fn swap(at: usize, value: usize) -> usize { return @intCast(usize, @atomicRmw(u32, word(at), xchg, @intCast(u32, value), seq_cst)) }
+
+fn turns(at: usize, from: usize, to: usize) -> bool { return @cmpxchgStrong(u32, word(at), @intCast(u32, from), @intCast(u32, to), seq_cst, monotonic).0 }
+
+fn counted(h: usize, k: usize) -> usize {
+    if k == 2 { return @atomicLoad(usize, unsafe { @ptrFromInt(*usize, countAt(h, k)) }, seq_cst) }
+    return load(countAt(h, k))
+}
+
+// One up: what it is then.
+fn counts(h: usize, k: usize) -> usize {
+    if k == 2 { return @atomicRmw(usize, unsafe { @ptrFromInt(*usize, countAt(h, k)) }, add, 1, seq_cst) + 1 }
+    return @intCast(usize, @atomicRmw(u32, word(countAt(h, k)), add, 1, seq_cst)) + 1
+}
+
+// What the test keeps of a program.
+const House = struct {
+    serial: usize
+    // It runs to its end undisturbed by calls of other kinds: its counts
+    // have to be right.
+    clean: bool
+    // Its threads that did not finish, those that may wait for good now;
+    // how many it had and how many are through with everything.
+    alive: usize
+    sleepers: usize
+    made: usize
+    through: usize
+    // How many steps each thread makes.
+    length: usize
+    // Threads its wakes woke, and waits a wake ended.
+    woken: usize
+    returned: usize
+    // Who is in each lock (the third: the one handed over), how often each
+    // was taken, counted by who takes it and under the lock.
+    inside: [3]usize
+    taken: [3]usize
+    under: [3]usize
+    // How many threads are between a change of each counting word and the
+    // end of the wake that follows it.
+    owing: [3]usize
+    // How often waiters were moved to each of them: one that comes back to
+    // the word it began to wait on may find it changed.
+    into: [3]usize
+}
+
+// What a thread does (`stage`): the call whose answer comes next.
+const Stage = struct {
+    pub const NONE: usize = 0
+    pub const PAGE: usize = 1
+    pub const MADE: usize = 2
+    pub const LOCK_WAIT: usize = 3
+    pub const HAND_WAIT: usize = 4
+    pub const INSIDE: usize = 5
+    pub const UNLOCK: usize = 6
+    pub const COUNT_WAIT: usize = 7
+    pub const COUNT_WAKE: usize = 8
+    pub const MOVE_TO_LOCK: usize = 9
+    pub const MOVE: usize = 10
+    pub const OTHER: usize = 11
+    pub const ALERT_WAIT: usize = 12
+    pub const ALERT: usize = 13
+    pub const SUSPEND: usize = 14
+    pub const HOLD: usize = 15
+    pub const LAST: usize = 16
+    pub const LAST_ALERT: usize = 17
+    pub const GONE: usize = 18
+    pub const RESUME: usize = 19
+}
+
+const Worker = struct {
+    // Its id in the kernel.
+    id: usize
+    house: usize
+    stage: usize
+    left: usize
+    // The lock it takes or has, and whether it said that others wait.
+    lock: usize
+    others: bool
+    // What it does inside, and what it waits for: the word (`COUNTED` + 0
+    // to 2, or others), the value, the deadline (EVER: none).
+    more: usize
+    waits: usize
+    value: usize
+    until: usize
+    into: usize
+    forGood: bool
+    // Moved on by each step of it in user mode.
+    serial: usize
+    // The ticket of the wait an alert may end (0: in none), the last one,
+    // and the last one an alert was sent with and the call was over.
+    alertable: usize
+    ticket: usize
+    alerted: usize
+    // Who suspends it (0: nobody), and whether the call was over.
+    holder: usize
+    held: bool
+    // The processors it runs on.
+    set: usize
+    target: usize
+}
+
+const COUNTED: usize = 1
+
+var workers: [machine.MOST]Worker = undefined
+var mine: [machine.MOST]House = undefined
+
+// What was done, for the line at the end.
+var finished_: usize = 0
+var handed: usize = 0
+var outcomes: [4]usize = undefined
+
+const MEMORY_WAIT: usize = machine.NATIVE + 90
+const MEMORY_WAKE: usize = machine.NATIVE + 91
+const YIELD: usize = machine.NATIVE + 93
+const REQUEUE: usize = machine.NATIVE + 95
+const THREAD_SET: usize = machine.NATIVE + 96
+const ALERT: usize = machine.NATIVE + 101
+const WAIT: usize = machine.NATIVE + 3
+const EXIT: usize = machine.NATIVE + 23
+
+const EVER: usize = machine.EVER
+const WOULD_BLOCK: isize = -4
+const TIMED_OUT: isize = -5
+const INTERRUPTED: isize = -12
+
+fn call(f: *Frame, n: usize, stage: usize, number: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize, a6: usize) -> void {
+    workers[n].stage = stage
+    machine.makes(f, n, number, a1, a2, a3, a4, a5, a6)
+}
+
+fn waits(f: *Frame, n: usize, stage: usize, what: usize, address: usize, value: usize, until: usize, flags: usize) -> void {
+    const w = &workers[n]
+    w.*.waits = what
+    w.*.value = value
+    w.*.until = until
+    call(f, n, stage, MEMORY_WAIT, address, value, until, flags, 0, 0)
+}
+
+// A deadline: soon mostly, at times none (`ever`: there may be none).
+fn moment(ever: bool) -> usize {
+    const r = chance(16)
+    if ever && r < 8 { return EVER }
+    const now = clock.system().monotonic()
+    if r < 12 { return now + 1 + chance(60000) }
+    return now + chance(2000000)
+}
+
+// The answer of a wait on a word, held against what it may be; whether a
+// wake ended it.
+fn over(n: usize, answer: isize) -> bool {
+    const w = &workers[n]
+    w.*.waits = 0
+    if answer == 0 {
+        _ = @atomicRmw(usize, &mine[w.*.house].returned, add, 1, seq_cst)
+        _ = @atomicRmw(usize, &outcomes[0], add, 1, monotonic)
+        return true
+    }
+    if answer == TIMED_OUT {
+        if w.*.until == EVER || clock.system().monotonic() < w.*.until { bad(machine.Wrong.EARLY, n, w.*.until) }
+        _ = @atomicRmw(usize, &outcomes[1], add, 1, monotonic)
+    } else if answer == INTERRUPTED {
+        _ = @atomicRmw(usize, &outcomes[2], add, 1, monotonic)
+    } else if answer == WOULD_BLOCK {
+        _ = @atomicRmw(usize, &outcomes[3], add, 1, monotonic)
+    } else {
+        bad(Wrong.ANSWER, n, @bitCast(usize, -answer))
+    }
+    return false
+}
+
+// ---- the locks ----
+
+fn enters(n: usize, k: usize) -> void {
+    const w = &workers[n]
+    const h = &mine[w.*.house]
+    w.*.lock = k
+    if @atomicRmw(usize, &h.*.inside[k], xchg, n, seq_cst) != 0 { bad(Wrong.LOCK, k, n) }
+    _ = @atomicRmw(usize, &h.*.taken[k], add, 1, monotonic)
+    // (Read, a while, written: two at once lose one.)
+    const seen = h.*.under[k]
+    if chance(20) == 0 { machine.yieldHost() }
+    h.*.under[k] = seen + 1
+}
+
+fn leaves(n: usize, k: usize) -> void {
+    if @atomicRmw(usize, &mine[workers[n].house].inside[k], xchg, 0, seq_cst) != n { bad(Wrong.LOCK, k, n) }
+}
+
+// Thread `n` wants lock `k` (0, 1); `asleep`: it waited for it, or was
+// moved to it, and others may wait still.
+fn takes(f: *Frame, n: usize, k: usize, asleep: bool) -> bool {
+    const w = &workers[n]
+    const at = lockAt(w.*.house, k)
+    w.*.lock = k
+    if (!asleep && turns(at, 0, 1)) || swap(at, 2) == 0 {
+        enters(n, k)
+        return inside(f, n)
+    }
+    waits(f, n, Stage.LOCK_WAIT, 10 + k, at, 2, moment(mine[w.*.house].clean), 0)
+    return true
+}
+
+fn takesHanded(f: *Frame, n: usize) -> bool {
+    const w = &workers[n]
+    const at = pageOf(w.*.house) + HANDS
+    w.*.lock = 2
+    while true {
+        const now = load(at)
+        if now == 0 {
+            if turns(at, 0, w.*.id) {
+                enters(n, 2)
+                return inside(f, n)
+            }
+        } else if now & OTHERS != 0 || turns(at, now, now | OTHERS) {
+            waits(f, n, Stage.HAND_WAIT, 12, at, now | OTHERS, moment(mine[w.*.house].clean), 0)
+            return true
+        }
+    }
+}
+
+// What a thread that has its lock does there: one call, or none, and then
+// what comes next.
+fn inside(f: *Frame, n: usize) -> bool {
+    const w = &workers[n]
+    const h = w.*.house
+    const r = chance(10)
+    if w.*.lock == 0 && r < 4 {
+        // The waiters of a counting word go to the lock, which is its
+        // waiters' now: the first of them when it is left.
+        _ = swap(lockAt(h, 0), 2)
+        const k = chance(2)
+        w.*.more = k
+        _ = @atomicRmw(usize, &mine[h].owing[k], add, 1, seq_cst)
+        w.*.value = counts(h, k)
+        call(f, n, Stage.MOVE_TO_LOCK, REQUEUE, countAt(h, k), lockAt(h, 0), 0, EVER, w.*.value, 2)
+        return true
+    }
+    if r < 6 {
+        call(f, n, Stage.INSIDE, YIELD, 0, 0, 0, 0, 0, 0)
+        return true
+    }
+    if r < 7 {
+        call(f, n, Stage.INSIDE, WAIT, 0, 0, clock.system().monotonic() + chance(20000), 0, 0, 0)
+        return true
+    }
+    return unlocks(f, n)
+}
+
+fn unlocks(f: *Frame, n: usize) -> bool {
+    const w = &workers[n]
+    const h = w.*.house
+    leaves(n, w.*.lock)
+    if w.*.lock == 2 {
+        const at = pageOf(h) + HANDS
+        if turns(at, w.*.id, 0) { return next(f, n) }
+        call(f, n, Stage.UNLOCK, MEMORY_WAKE, at, 1, 2, 0, 0, 0)
+        return true
+    }
+    if swap(lockAt(h, w.*.lock), 0) == 2 {
+        call(f, n, Stage.UNLOCK, MEMORY_WAKE, lockAt(h, w.*.lock), 1, 0, 0, 0, 0)
+        return true
+    }
+    return next(f, n)
+}
+
+// ---- the words that count up ----
+
+// Whether thread `n` may wait for good: another of its program does not
+// (it changes the words as it finishes, at the latest).
+fn mayStay(h: usize) -> bool { return mine[h].clean && @atomicLoad(usize, &mine[h].sleepers, seq_cst) < @atomicLoad(usize, &mine[h].alive, seq_cst) }
+
+fn staysBegin(n: usize) -> bool {
+    const h = workers[n].house
+    _ = @atomicRmw(usize, &mine[h].sleepers, add, 1, seq_cst)
+    if mayStay(h) {
+        workers[n].forGood = true
+        return true
+    }
+    _ = @atomicRmw(usize, &mine[h].sleepers, sub, 1, seq_cst)
+    return false
+}
+
+fn staysEnd(n: usize) -> void {
+    if workers[n].forGood { _ = @atomicRmw(usize, &mine[workers[n].house].sleepers, sub, 1, seq_cst) }
+    workers[n].forGood = false
+}
+
+fn waitsForChange(f: *Frame, n: usize) -> void {
+    const w = &workers[n]
+    const h = w.*.house
+    const k = chance(3)
+    var until = moment(false)
+    w.*.into = @atomicLoad(usize, &mine[h].into[k], seq_cst)
+    if chance(2) == 0 && staysBegin(n) { until = EVER }
+    const value = counted(h, k)
+    // (Asked again after the value: who finishes changes it after it said
+    // that it does.)
+    if until == EVER && !mayStay(h) {
+        staysEnd(n)
+        until = moment(false)
+    }
+    if chance(10) == 0 { machine.yieldHost() }
+    waits(f, n, Stage.COUNT_WAIT, COUNTED + k, countAt(h, k), value, until, if k == 2 { 4 } else { 0 })
+}
+
+fn changes(f: *Frame, n: usize, k: usize, stage: usize) -> void {
+    const w = &workers[n]
+    const h = w.*.house
+    w.*.more = k
+    _ = @atomicRmw(usize, &mine[h].owing[k], add, 1, seq_cst)
+    _ = counts(h, k)
+    call(f, n, stage, MEMORY_WAKE, countAt(h, k), EVER, 0, 0, 0, 0)
+}
+
+fn changed(n: usize, answer: isize) -> void {
+    const w = &workers[n]
+    const h = &mine[w.*.house]
+    if answer < 0 { bad(Wrong.ANSWER, n, @bitCast(usize, -answer)) } else { _ = @atomicRmw(usize, &h.*.woken, add, @bitCast(usize, answer), seq_cst) }
+    _ = @atomicRmw(usize, &h.*.owing[w.*.more], sub, 1, seq_cst)
+}
+
+// ---- alerts, suspends ----
+
+fn alertAt(n: usize) -> usize { return machine.areaOf(n) + machine.ALERT_WORD }
+
+// A wait that only an alert ends.
+fn waitsForAlert(f: *Frame, n: usize) -> void {
+    const w = &workers[n]
+    if !staysBegin(n) {
+        call(f, n, Stage.OTHER, YIELD, 0, 0, 0, 0, 0, 0)
+        return
+    }
+    w.*.ticket += 1
+    @atomicStore(u32, word(alertAt(n)), @intCast(u32, w.*.ticket), seq_cst)
+    @atomicStore(usize, &w.*.alertable, w.*.ticket, seq_cst)
+    if !mayStay(w.*.house) {
+        @atomicStore(usize, &w.*.alertable, 0, seq_cst)
+        staysEnd(n)
+        call(f, n, Stage.OTHER, YIELD, 0, 0, 0, 0, 0, 0)
+        return
+    }
+    waits(f, n, Stage.ALERT_WAIT, 13, alertAt(n), w.*.ticket, EVER, 16)
+}
+
+// Another thread of `n`'s program that waits for an alert, from `from` on
+// (MOST: none).
+fn listener(n: usize, from: usize) -> usize {
+    var m = from
+    while m < machine.MOST {
+        if m != n && machine.ones[m].used && machine.ones[m].house == workers[n].house && workers[m].house == workers[n].house && @atomicLoad(usize, &workers[m].alertable, seq_cst) != 0 { return m }
+        m += 1
+    }
+    return machine.MOST
+}
+
+fn alerts(f: *Frame, n: usize, m: usize, stage: usize) -> void {
+    const w = &workers[n]
+    w.*.target = m
+    w.*.value = load(alertAt(m))
+    call(f, n, stage, ALERT, workers[m].id, alertAt(m), w.*.value, 0, 0, 0)
+}
+
+fn didAlert(n: usize, answer: isize) -> void {
+    const w = &workers[n]
+    if answer != 0 {
+        if answer != -6 { bad(Wrong.ANSWER, n, @bitCast(usize, -answer)) }
+        return
+    }
+    var now = @atomicLoad(usize, &workers[w.*.target].alerted, seq_cst)
+    while now < w.*.value {
+        const got = @cmpxchgStrong(usize, &workers[w.*.target].alerted, now, w.*.value, seq_cst, monotonic)
+        if got.0 { break }
+        now = got.1
+    }
+}
+
+// One of a higher number suspended for a while (never the other way, or
+// two could suspend each other).
+fn suspends(f: *Frame, n: usize) -> bool {
+    const w = &workers[n]
+    var m = n + 1 + chance(8)
+    const last = m + 40
+    while m < machine.MOST && m < last {
+        if machine.ones[m].used && machine.ones[m].house == w.*.house && workers[m].house == w.*.house && workers[m].id != 0 && @cmpxchgStrong(usize, &workers[m].holder, 0, n, seq_cst, monotonic).0 {
+            w.*.target = m
+            call(f, n, Stage.SUSPEND, THREAD_SET, workers[m].id, 0x100 | 11, 0, 0, 0, 0)
+            return true
+        }
+        m += 1
+    }
+    return false
+}
+
+// ---- a thread's steps ----
+
+// Between two calls: the next thing, one call (false: one of the machine's
+// own). Once a call is made the thread may be on another processor, and
+// `f` is another's.
+fn next(f: *Frame, n: usize) -> bool {
+    const w = &workers[n]
+    const h = w.*.house
+    if mine[h].clean {
+        if w.*.left == 0 {
+            _ = @atomicRmw(usize, &mine[h].alive, sub, 1, seq_cst)
+            w.*.target = 0
+            changes(f, n, 0, Stage.LAST)
+            return true
+        }
+        w.*.left -= 1
+    } else if chance(8) == 0 {
+        return false
+    }
+    const r = chance(100)
+    if r < 34 {
+        return takes(f, n, chance(LOCKS), false)
+    } else if r < 50 {
+        return takesHanded(f, n)
+    } else if r < 66 {
+        waitsForChange(f, n)
+    } else if r < 78 {
+        changes(f, n, chance(3), Stage.COUNT_WAKE)
+    } else if r < 84 {
+        // Some of the waiters of one word to the other, or some woken by
+        // the same call.
+        const k = chance(2)
+        _ = @atomicRmw(usize, &mine[h].into[1 - k], add, 1, seq_cst)
+        w.*.more = if chance(3) == 0 { 1 + chance(2) } else { 0 }
+        call(f, n, Stage.MOVE, REQUEUE, countAt(h, k), countAt(h, 1 - k), w.*.more, if w.*.more == 0 { 1 + chance(4) } else { 0 }, 0, 0)
+    } else if r < 88 {
+        call(f, n, Stage.OTHER, YIELD, 0, 0, 0, 0, 0, 0)
+    } else if r < 90 {
+        call(f, n, Stage.OTHER, WAIT, 0, 0, clock.system().monotonic() + chance(100000), 0, 0, 0)
+    } else if r < 94 && mine[h].clean {
+        const m = listener(n, 1 + chance(machine.MOST - 1))
+        if m < machine.MOST { alerts(f, n, m, Stage.ALERT) } else { waitsForAlert(f, n) }
+    } else if r < 97 && mine[h].clean && suspends(f, n) {
+        return true
+    } else {
+        // Held to some processors from now on, to all mostly.
+        const all: usize = (1 << machine.CPUS) - 1
+        w.*.set = if chance(3) != 0 { all } else { 1 + chance(all) }
+        const at = machine.areaOf(n) + machine.ACTION
+        machine.put64(at, w.*.set)
+        machine.put64(at + 8, 0)
+        machine.put64(at + 16, 0)
+        machine.put64(at + 24, 0)
+        call(f, n, Stage.HOLD, THREAD_SET, w.*.id, 0x100 | 2, at, 0, 0, 0)
+    }
+    return true
+}
+
+fn begins(n: usize, h: usize, id: usize) -> void {
+    const w = &workers[n]
+    w.* = Worker.{ .id = id, .house = h, .stage = Stage.NONE, .left = mine[h].length, .lock = 0, .others = false, .more = 0, .waits = 0, .value = 0, .until = 0, .into = 0, .forGood = false, .serial = w.*.serial + 1, .alertable = 0, .ticket = 0, .alerted = 0, .holder = 0, .held = false, .set = (1 << machine.CPUS) - 1, .target = 0 }
+}
+
+// Thread `n` starts another of its program (0: as many as there are to be).
+fn starts(f: *Frame, n: usize) -> bool {
+    const h = workers[n].house
+    if workers[n].more == 0 { return false }
+    workers[n].more -= 1
+    const m = machine.takeOne(h)
+    if m == machine.MOST { return false }
+    workers[m].id = 0
+    workers[m].house = 0
+    _ = @atomicRmw(usize, &mine[h].alive, add, 1, seq_cst)
+    mine[h].made += 1
+    _ = @atomicRmw(usize, &machine.houses[h].threads, add, 1, monotonic)
+    workers[n].stage = Stage.MADE
+    machine.startsThread(f, n, m, true)
+    return true
+}
+
+fn steps(id: usize, n: usize, f: *Frame) -> bool {
+    const w = &workers[n]
+    const h = machine.ones[n].house
+    const kernelId = @intCast(usize, scheduler.processes().threadAt(id).*.id)
+    if mine[h].serial != machine.houses[h].serial {
+        // (The program's first thread, its only one: its page first.)
+        mine[h] = House.{ .serial = machine.houses[h].serial, .clean = chance(3) != 0, .alive = 1, .sleepers = 0, .made = 1, .through = 0, .length = 20 + chance(400), .woken = 0, .returned = 0, .inside = [3]usize{ 0, 0, 0 }, .taken = [3]usize{ 0, 0, 0 }, .under = [3]usize{ 0, 0, 0 }, .owing = [3]usize{ 0, 0, 0 }, .into = [3]usize{ 0, 0, 0 } }
+        begins(n, h, kernelId)
+        w.*.more = 1 + chance(5)
+        if !machine.clearPage(pageOf(h)) { bad(Wrong.PAGE, h, 0) }
+        call(f, n, Stage.PAGE, MEMORY_WAKE, pageOf(h), 1, 2, 0, 0, 0)
+        return true
+    }
+    if w.*.id != kernelId || w.*.house != h { begins(n, h, kernelId) }
+    const answer = @bitCast(isize, f.*.rax)
+    const stage = w.*.stage
+    w.*.stage = Stage.NONE
+    if stage == Stage.PAGE {
+        if answer != 0 || !machine.sharePage(id, pageOf(h)) { bad(Wrong.PAGE, h, f.*.rax) }
+        if starts(f, n) { return true }
+    } else if stage == Stage.MADE {
+        if answer <= 0 {
+            _ = @atomicRmw(usize, &mine[h].alive, sub, 1, seq_cst)
+            mine[h].made -= 1
+        }
+        if starts(f, n) { return true }
+    } else if stage == Stage.LOCK_WAIT {
+        const woken = over(n, answer)
+        if !woken && !mine[h].clean && chance(4) == 0 { return next(f, n) }
+        return takes(f, n, w.*.lock, true)
+    } else if stage == Stage.HAND_WAIT {
+        if over(n, answer) {
+            if load(pageOf(h) + HANDS) & ~OTHERS != w.*.id { bad(Wrong.HANDED, n, load(pageOf(h) + HANDS)) }
+            _ = @atomicRmw(usize, &handed, add, 1, monotonic)
+            enters(n, 2)
+            return inside(f, n)
+        }
+        if mine[h].clean || chance(4) != 0 { return takesHanded(f, n) }
+    } else if stage == Stage.INSIDE {
+        return unlocks(f, n)
+    } else if stage == Stage.UNLOCK {
+        if answer < 0 || answer > 1 { bad(Wrong.ANSWER, n, f.*.rax) } else { _ = @atomicRmw(usize, &mine[h].woken, add, @bitCast(usize, answer), seq_cst) }
+    } else if stage == Stage.COUNT_WAIT {
+        const k = w.*.waits - COUNTED
+        const woken = over(n, answer)
+        if answer == WOULD_BLOCK && counted(h, k) == w.*.value { bad(Wrong.ANSWER, n, 4) }
+        staysEnd(n)
+        // (It may have been moved to the first lock, and be the one the
+        // lock's last holder woke: it takes the lock, as a condition's
+        // waiter does, and wakes the next.)
+        if k != 2 && woken { return takes(f, n, 0, true) }
+    } else if stage == Stage.COUNT_WAKE {
+        changed(n, answer)
+    } else if stage == Stage.MOVE_TO_LOCK {
+        if answer == WOULD_BLOCK {
+            // (Another changed the word since: its waiters are woken.)
+            w.*.stage = Stage.MOVE_TO_LOCK
+            w.*.others = true
+            call(f, n, Stage.MOVE_TO_LOCK, MEMORY_WAKE, countAt(h, w.*.more), EVER, 0, 0, 0, 0)
+            return true
+        }
+        changed(n, if w.*.others || answer < 0 { answer } else { 0 })
+        w.*.others = false
+        return unlocks(f, n)
+    } else if stage == Stage.MOVE {
+        if answer < 0 { bad(Wrong.ANSWER, n, @bitCast(usize, -answer)) } else if w.*.more != 0 { _ = @atomicRmw(usize, &mine[h].woken, add, @bitCast(usize, answer), seq_cst) }
+    } else if stage == Stage.ALERT_WAIT {
+        if over(n, answer) || answer != INTERRUPTED { bad(Wrong.ANSWER, n, f.*.rax) }
+        @atomicStore(usize, &w.*.alertable, 0, seq_cst)
+        staysEnd(n)
+    } else if stage == Stage.ALERT {
+        didAlert(n, answer)
+    } else if stage == Stage.SUSPEND {
+        // (Then it is on no processor, until it is let go on.)
+        if answer == 0 { @atomicStore(bool, &workers[w.*.target].held, true, seq_cst) }
+        machine.pauses(chance(400))
+        if answer == 0 { @atomicStore(bool, &workers[w.*.target].held, false, seq_cst) }
+        call(f, n, Stage.RESUME, THREAD_SET, workers[w.*.target].id, 0x100 | 12, 0, 0, 0, 0)
+        return true
+    } else if stage == Stage.RESUME {
+        // (Another may suspend it now.)
+        @atomicStore(usize, &workers[w.*.target].holder, 0, seq_cst)
+    } else if stage == Stage.HOLD {
+        if answer != 0 { bad(Wrong.ANSWER, n, @bitCast(usize, -answer)) }
+        if w.*.set & (@intCast(usize, 1) << @intCast(u6, id)) == 0 { bad(machine.Wrong.RUNS, n, 2000 + id) }
+    } else if stage == Stage.LAST || stage == Stage.LAST_ALERT {
+        // It finishes: every word changed once more, for who waits for
+        // good, and each who waits for an alert sent one.
+        if stage == Stage.LAST {
+            changed(n, answer)
+            w.*.target += 1
+            if w.*.target < 3 {
+                changes(f, n, w.*.target, Stage.LAST)
+                return true
+            }
+            w.*.target = 0
+        } else {
+            didAlert(n, answer)
+        }
+        const m = listener(n, w.*.target + 1)
+        if m < machine.MOST {
+            alerts(f, n, m, Stage.LAST_ALERT)
+            return true
+        }
+        ends(f, n)
+        return true
+    } else if stage == Stage.GONE {
+        ends(f, n)
+        return true
+    }
+    return next(f, n)
+}
+
+// The end of a thread that finished; the program's last one adds up.
+fn ends(f: *Frame, n: usize) -> void {
+    const w = &workers[n]
+    const at = w.*.house
+    const h = &mine[at]
+    // (Not while another suspends it.)
+    if !@cmpxchgStrong(usize, &w.*.holder, 0, n, seq_cst, monotonic).0 {
+        call(f, n, Stage.GONE, YIELD, 0, 0, 0, 0, 0, 0)
+        return
+    }
+    @atomicStore(usize, &w.*.id, 0, seq_cst)
+    if @atomicRmw(usize, &h.*.through, add, 1, seq_cst) + 1 != h.*.made {
+        machine.ends(f, n, at)
+        return
+    }
+    if h.*.woken != h.*.returned { bad(Wrong.COUNTS, h.*.woken, h.*.returned) }
+    var k: usize = 0
+    while k < 3 {
+        if h.*.taken[k] != h.*.under[k] || h.*.inside[k] != 0 { bad(Wrong.LOCK, 10 + k, h.*.taken[k] - h.*.under[k]) }
+        k += 1
+    }
+    _ = @atomicRmw(usize, &finished_, add, 1, monotonic)
+    machine.makes(f, n, EXIT, 0, 0, 0, 0, 0, 0)
+}
+
+// Before each step of thread `n` in user mode on processor `id`.
+fn stepped(id: usize, n: usize) -> void {
+    const w = &workers[n]
+    @atomicStore(usize, &w.*.serial, w.*.serial + 1, seq_cst)
+    if n == 0 || w.*.id != @intCast(usize, scheduler.processes().threadAt(id).*.id) { return }
+    if @atomicLoad(bool, &w.*.held, seq_cst) { bad(machine.Wrong.RUNS, n, w.*.holder) }
+    if w.*.stage != Stage.HOLD && w.*.set & (@intCast(usize, 1) << @intCast(u6, id)) == 0 { bad(machine.Wrong.RUNS, n, 1000 + id) }
+}
+
+// ---- a look at the kernel ----
+
+// Whether the thread in `slot` waits on a word now, as thread `n` of the
+// test, undecided.
+fn sleeps(slot: usize, n: usize) -> bool {
+    const threads = &scheduler.processes().*.threads
+    return threads.*.briefs[slot].state == ThreadState.blocked && @atomicLoad(u8, &threads.*.records[slot].outcome, seq_cst) == Outcome.ARMED && @intCast(usize, threads.*.records[slot].id) == @atomicLoad(usize, &workers[n].id, seq_cst)
+}
+
+const SLOW: usize = 3000000000
+
+// By a processor that has the kernel's lock, while the others make their
+// calls on words without it: what is said of a waiter is what is so
+// between two looks at which it sleeps in the same wait.
+fn judge() -> void {
+    const table = scheduler.processes()
+    const now = clock.system().monotonic()
+    var slot: usize = 0
+    while slot < table.*.threads.top {
+        const at = slot
+        slot += 1
+        const t = &table.*.threads.records[at]
+        const n = t.*.context.r15
+        if n == 0 || n >= machine.MOST || !sleeps(at, n) { continue }
+        const w = &workers[n]
+        if table.*.processes[table.*.threads.briefs[at].process].state != process.ProcessState.alive { continue }
+        const serial = @atomicLoad(usize, &w.*.serial, seq_cst)
+        if !sleeps(at, n) { continue }
+        const what = w.*.waits
+        const h = w.*.house
+        var wrong: usize = 0
+        if what >= COUNTED && what < COUNTED + 3 {
+            const k = what - COUNTED
+            if counted(h, k) != w.*.value && @atomicLoad(usize, &mine[h].owing[k], seq_cst) == 0 && t.*.wordAddress == countAt(h, k) && @atomicLoad(usize, &mine[h].into[k], seq_cst) == w.*.into { wrong = Wrong.LOST }
+        } else if what == 13 {
+            if @atomicLoad(usize, &w.*.alerted, seq_cst) >= w.*.value { wrong = Wrong.DEAF }
+        }
+        if wrong == 0 && what != 0 && w.*.until != EVER && w.*.until + SLOW < now { wrong = Wrong.LATE }
+        if wrong != 0 && sleeps(at, n) && @atomicLoad(usize, &w.*.serial, seq_cst) == serial { bad(wrong, n, what) }
+    }
+    // (Every thread of a program that runs undisturbed waits for good, at
+    // one moment: between two looks at which each does, in the same wait.)
+    var h: usize = 1
+    while h <= CROWD {
+        if mine[h].clean && machine.houses[h].used && mine[h].serial == machine.houses[h].serial {
+            const first = allStay(h)
+            if first != 0 && allStay(h) == first { bad(Wrong.DEAD, h, 0) }
+        }
+        h += 1
+    }
+}
+
+// Whether each thread of the program `h` waits for good now: the sum of
+// their steps, plus one (0: not each).
+fn allStay(h: usize) -> usize {
+    const table = scheduler.processes()
+    var sum: usize = 1
+    var count: usize = 0
+    var n: usize = 1
+    while n < machine.MOST {
+        if machine.ones[n].used && machine.ones[n].house == h {
+            const w = &workers[n]
+            const id = @atomicLoad(usize, &w.*.id, seq_cst)
+            if id == 0 || w.*.house != h || w.*.waits == 0 || w.*.until != EVER { return 0 }
+            const slot = (id & 0xFFF) - 1
+            if !sleeps(slot, n) || table.*.processes[table.*.threads.briefs[slot].process].state != process.ProcessState.alive { return 0 }
+            sum += @atomicLoad(usize, &w.*.serial, seq_cst)
+            count += 1
+        }
+        n += 1
+    }
+    return if count == 0 { 0 } else { sum }
+}
+
+const CROWD: usize = 5
+
+pub fn main() -> u8 {
+    _ = crash.install()
+    machine.program = steps
+    machine.stepped = stepped
+    machine.judge = judge
+    machine.crowds = CROWD
+    machine.timed = true
+    var result = machine.boot(machine.CPUS)
+    if result == 0 { result = machine.run(false, 60, 900, 88172645463325252) }
+    machine.report()
+    machine.say("     programs that ran to their end ")
+    machine.number(finished_)
+    machine.say(", words handed over ")
+    machine.number(handed)
+    machine.say("; waits woken, timed out, interrupted, not begun")
+    var k: usize = 0
+    while k < 4 {
+        machine.say(" ")
+        machine.number(outcomes[k])
+        k += 1
+    }
+    machine.say("\n")
+    return if result != 0 { result } else { 13 }
+}
