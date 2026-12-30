@@ -46,8 +46,9 @@
 #     brixOS without a word;
 #   - thread_forked: a forked child that waits for its parent's Safe Thread
 #     ends with a report;
-#   - thread_std_reach: compiled for both systems without a word, and
-#     `--report=threads` has no place of std's for it;
+#   - thread_std_reach, and task_std_libraries for what a task calls:
+#     compiled for both systems without a word, and `--report=threads` has
+#     no place of std's for them;
 #   - late: ended with status 70 and the report of a thread that would not
 #     stop.
 #
@@ -376,6 +377,7 @@ in_std e7008_task_std_global task x86_64-linux "std/src/diagnostics.mlx frameCou
 in_std e7008_task_std_global task x86_64-brixos "std/src/diagnostics.mlx frameCount" "std/src/diagnostics.mlx frameStarted"
 runs globals_never_written_runtime
 runs shared_under_lock_runtime
+runs std_libraries_runtime
 warned w6002_regime_unreachable
 refused e6002_regime
 refused e7015_turns_in_task
@@ -490,13 +492,15 @@ threads thread_allocates_runtime
 threads thread_guide_runtime
 threads turn_beside_threads_runtime
 threads thread_std_waits_runtime
-for target in x86_64-linux x86_64-brixos; do
-    report=$("$compiler" --quiet --target=$target --report=threads $t/thread_std_reach.mlx 2>&1) || report="failed: $report"
-    if [[ "$report" == "tasks: 0 places reach a variable that is written" ]] && "$compiler" --quiet --target=$target $t/thread_std_reach.mlx -o "$work/reach" > "$work/said" 2>&1 && [[ ! -s "$work/said" ]]; then
-        pass "thread_std_reach for $target: a thread may use what it uses of std"
-    else
-        fail "thread_std_reach for $target: $(head -c 900 <<< "$report")"
-    fi
+for name in thread_std_reach task_std_libraries; do
+    for target in x86_64-linux x86_64-brixos; do
+        report=$("$compiler" --quiet --target=$target --report=threads $t/$name.mlx 2>&1) || report="failed: $report"
+        if [[ "$report" == "tasks: 0 places reach a variable that is written" ]] && "$compiler" --quiet --target=$target $t/$name.mlx -o "$work/reach" > "$work/said" 2>&1 && [[ ! -s "$work/said" ]]; then
+            pass "$name for $target: it may use what it uses of std"
+        else
+            fail "$name for $target: $(head -c 900 <<< "$report")"
+        fi
+    done
 done
 late thread_stop_deadline 'std.task: the thread "deaf" (' 'still runs 60 ms after it was asked to stop (Options.stopMs)' 'the thread that listens ended'
 for level in -O0 -O2 -O3; do
