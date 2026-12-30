@@ -376,7 +376,8 @@ JSValues while they are copied: a pointer cut at that byte would be
 found nowhere and freed (tests/cpp/pointerwords.cpp scans its own stack).
 A place with an access from such a word into the next (a packed member)
 stays in memory. A function that calls setjmp is the stack machine's and
-has no LIR. mlx-cc has no exceptions, so no landing pad reads a place. A slot that
+has no LIR. A try (-fexceptions) is such a function, a throw a longjmp to it: there
+are no landing pads, and none reads a place. A slot that
 only ever holds one address into one place (a reference to a member
 bound in an inlined body, `const V& a = v.lo`) is that address: its
 loads are the member, and its stores go when the place is split; a slot
