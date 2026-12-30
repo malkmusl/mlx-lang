@@ -6271,6 +6271,7 @@ same bytes. *Tests*: runs `thread_two_ends`, `thread_stop_deadline`
 with `_runtime` where they run; beside them `thread_captures_runtime`,
 `thread_cancel_waits_runtime`, `thread_allocates_runtime`,
 `thread_guide_runtime`, `thread_std_waits_runtime`, `thread_std_reach`,
+`thread_forked` (a child that would wait for its parent's thread),
 `turn_beside_threads_runtime`,
 `thread_joined_twice_trap`, `e6001_thread_captures`,
 `e7006_thread_captures`, `e7006_thread_handle`, `e7006_thread_view`,

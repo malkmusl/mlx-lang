@@ -32,6 +32,8 @@
 #     watched for blocks nobody gave back, with a pool of one worker and
 #     of seven and held to one processor, three times each; compiled for
 #     brixOS without a word;
+#   - thread_forked: a forked child that waits for its parent's Safe Thread
+#     ends with a report;
 #   - thread_std_reach: compiled for both systems without a word, and
 #     `--report=threads` has no place of std's for it;
 #   - late: ended with status 70 and the report of a thread that would not
@@ -384,6 +386,16 @@ for target in x86_64-linux x86_64-brixos; do
     fi
 done
 late thread_stop_deadline 'std.task: the thread "deaf" (' 'still runs 60 ms after it was asked to stop (Options.stopMs)' 'the thread that listens ended'
+for level in -O0 -O2 -O3; do
+    if ! built thread_forked "$level"; then continue; fi
+    status=0
+    timeout 60 "$work/thread_forked$level" > "$work/said" 2>&1 || status=$?
+    if [[ $status -eq 13 && $(grep -c 'failed: std.task: a forked child waits for a Safe Thread of its parent' "$work/said") -eq 2 ]]; then
+        pass "thread_forked $level: a child that joins one, and one that ends its scope, end with the report"
+    else
+        fail "thread_forked $level exited $status and said: $(head -c 900 "$work/said")"
+    fi
+done
 traps thread_joined_twice_trap "std.thread: a thread was joined that had been joined already"
 refused e6001_thread_captures
 refused e7006_thread_captures
