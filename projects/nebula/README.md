@@ -76,7 +76,29 @@ alpha, so it does not show that.
   of saving a 4000 x 3000 picture, a quarter to a third is left in the
   window's thread (PNG 5.1 s to 1.5 s, ORA 9.1 s to 2.8 s, KRA 5.0 s to
   1.9 s, TIFF 3.9 s to 1.2 s; the rest runs on the other processors).
-  The save itself still runs in the window's thread. An ORA or KRA file
+  Files are written and read beside the window
+  ([`app/jobs.mlx`](app/jobs.mlx), tasks of `std.task`): Save, Export,
+  the autosave, Open and Revert return at once and the window goes on.
+  A save writes a copy of the document as it was when it was asked for
+  ([`core/snapshot.mlx`](core/snapshot.mlx): the layers' maps of tiles
+  and no pixels; a tile painted on meanwhile is one tile more, 16 KiB,
+  while the file is written), so a person paints on, and the document
+  counts as saved as of that copy. The status bar says "Saving NAME… 40 %"
+  or "Opening NAME…" with a Cancel beside it. The file is whole or as it
+  was: written as `NAME.new`, then put in its place, also when the disk
+  fills, the save is cancelled or the program ends. One file is written
+  at a time, in the order asked; a save stops an autosave being written;
+  Close and Quit wait for a document's file and ask when it was painted
+  on since; a file that could not be written says so and keeps its
+  document open and changed. With a 4000 x 3000 image of four layers of
+  noise (a 56 MB ORA; on a machine busy with other work) the window's
+  loop stood 37 to 52 s at Save, 8 to 11 s at Export to PNG, 9 to 13 s
+  at an autosave and 1.4 to 1.8 s at Open; it now stands 3 to 12 ms at
+  the asking (the copy: 1.4 to 5.9 ms in the mean, no tile more) and 2 ms
+  when the read image comes, and the file is there after 25 to 53 s of
+  painting on. The program's memory peak is the same (490 to 494 MB). Not beside the window yet: recovering autosaves
+  at the start, and a reading is not stopped inside a decoder.
+  An ORA or KRA file
   holds the picture of the whole as a second PNG as large as the image
   (`mergedimage.png`: OpenRaster asks for it, so a saved document keeps
   it); the autosaved copies, which only Nebula reads, leave it out
