@@ -1152,7 +1152,21 @@ What WebKit has for compositing, and what the port takes:
   whose shown buffer the compositor keeps until the next frame draws in two
   buffers in turn, and what went into the other one changed is missing in
   this one too; tools/check_voyager.sh's steps.html), at most 32 pieces of
-  it, or their bounds where those are cheaper (`piecesToCopy`). On a CPU's device (lavapipe, llvmpipe,
+  it, or their bounds where those are cheaper (`piecesToCopy`). Nobody waits
+  for the card meanwhile: Voyager's window asks for the frame it is about
+  to draw (`fetchFrame`; std.ui.host's `later` holds the window's draws and
+  its buffers), the compositor's thread submits the copy between two frames
+  (`startFetch`), a thread waits for its fence and wakes the window, whose
+  draw then finds the frame in its buffer (`takeFetched`). The page's next
+  update and the next frame go on beside it; the frame after that one waits
+  until the copy is there, so that no more than two are at the card. A
+  window that goes on shows the frame an update of the page's later, and
+  with a busy page half as many as it could, so where the card is quick
+  (the last ones there within 8 ms, `quickCard`) the window's draw does
+  wait for it, and the compositor's thread alone goes on. A
+  frame of another size than the window's, the first in new buffers and
+  one that the card refuses are waited for as they are taken
+  (`presentFrame`), and with `MLX_COMPOSITOR_PRESENT=wait` all are. On a CPU's device (lavapipe, llvmpipe,
   SwiftShader) frames are read back by default, since there the copy is
   the processor's too and the take waits for the frame's drawing, which
   the asynchronous read leaves to the device's threads (on lavapipe the
@@ -1327,10 +1341,11 @@ the paint, the wait for the update's tiles) and its damage's bounds,
 The same times as sums of the process, for a reader that takes two
 readings and subtracts: `MlxLayerTreeHost::gpuFigures()` (frames with
 their flush, tiles' wait, wait and composing; the page's updates on the
-main thread; frames taken, with the time ANGLE's work was given to the
-card and the card's copy into the window; and what our Vulkan driver
-counted, `mlxVulkanFigures` of libmlxvulkan). Voyager says them as one
-line every three seconds and on `voyager://gpu`
+main thread; frames taken, with the time from the window's asking until
+they were there, the time ANGLE's work was given to the card and the
+card's over the frame and its copy into the window; and what our Vulkan driver
+counted, `mlxVulkanFigures` of libmlxvulkan). Voyager keeps the last
+spans in which a page moved for `voyager://gpu` and says each as a line
 (projects/voyager/README.md). With `MLX_TRACE_COMPOSITOR` the port also
 says once which of ANGLE's features are on (`ANGLE: N of M features on:
 ...`) and what the environment asked of them

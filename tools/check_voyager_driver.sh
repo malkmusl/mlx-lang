@@ -24,6 +24,8 @@
 #        MLX_VULKAN_CARD_NO_MEMORY=N:M
 #                                   M askings for memory from the N-th find
 #                                   none (host)
+#        MLX_VULKAN_CARD_SLOW=N     a submit's fence signals N microseconds
+#                                   after the one before (host)
 #        MLX_VULKAN_CARD_ANYWAY=1   the driver although it lacks commands
 #        MLX_VULKAN_CARD_GO_ON=1    a command it lacks answers VK_SUCCESS
 #        MLX_WEBGL=1                WebGL on our own driver (what it has of it)
@@ -66,7 +68,15 @@
 #      --no-memory's: the program's good end and the picture our driver
 #      draws without a fault (the page begun anew on the card, or the fault
 #      one the driver's own memory blocks take), or the CPU's where the log
-#      says that the page went there (refused again, or in the trial).
+#      says that the page went there (refused again, or in the trial);
+#   7. Voyager's window (TREE's voyager, when it is built) on the test host
+#      (tools/wayland-test-host), which keeps the shown buffer until the
+#      next frame, as our compositor does on the card: every square of
+#      projects/voyager/tests/steps.html is seen, the frames copied into
+#      the window's two buffers by our driver, on a card that takes its
+#      time (so that two frames go to it in one submit), fetched ahead of
+#      the window's draw and waited for by it; and with a submit lost
+#      while frames are fetched.
 # What it does not show: the real card. The host's card is a model of it.
 #
 # The program names its libraries by absolute paths; the test library takes
@@ -369,5 +379,53 @@ faulty() {
 }
 faulty "submit refused" MLX_VULKAN_CARD_REFUSE "this submit is refused" $refuse
 faulty "no memory" MLX_VULKAN_CARD_NO_MEMORY "host card: no memory" $no_memory
+# Voyager's window: forty squares become blue, one a frame.
+voyager=$webkit/mlx-out/webkit/mlx/bin/voyager
+# window NAME WHAT [ENV=VALUE]...: says how it went; its log in window-NAME.log.
+window() {
+    local name=$1 what=$2 host status=0 blue
+    shift 2
+    mkdir -p "$work/$name-runtime" "$work/config/mlx"
+    chmod 700 "$work/$name-runtime"
+    # (The page's own colours: a dark desktop's page is made dark.)
+    echo "color-scheme = light" > "$work/config/mlx/appearance.conf"
+    printf 'hold\ntitle steps done\nwait 6000\nshot %s\nclose\n' "$work/$name.ppm" > "$work/$name.script"
+    XDG_RUNTIME_DIR=$work/$name-runtime "$work/test-host" "$name" "$work/us.xkb" "$work/$name.script" 1000x700 > "$work/$name-host.log" 2>&1 &
+    host=$!
+    for _ in $(seq 1 50); do [[ -S "$work/$name-runtime/$name" ]] && break; sleep 0.1; done
+    in_place env -i HOME="$work/home" FONTCONFIG_FILE="$work/fonts.conf" XDG_CONFIG_HOME="$work/config" XDG_RUNTIME_DIR="$work/$name-runtime" WAYLAND_DISPLAY="$name" MLX_VULKAN_CARD=host MLX_COMPOSITING=gpu MLX_COMPOSITOR_TRIAL=0 VOYAGER_TRACE=1 MLX_TRACE_COMPOSITOR=1 "$@" \
+        timeout 120 nice -n 5 "$voyager" "file://$repo_root/projects/voyager/tests/steps.html" > /dev/null 2> "$work/$name.log" || status=$?
+    wait "$host" || status=host
+    blue=$(python3 -I -c 'import sys
+data = open(sys.argv[1], "rb").read()
+width, height = map(int, data.split(maxsplit=3)[1:3])
+pixels = data[-width * height * 3:]
+print(sum(pixels[k:k + 3] == b"\0\0\xff" for k in range(0, len(pixels), 3)))' "$work/$name.ppm" 2> /dev/null)
+    if [[ $status == 0 && ${blue:-0} -eq $(( 40 * 20 * 20 )) ]] && grep -aq "^voyager: title steps done$" "$work/$name.log"; then
+        said=$what
+        return 0
+    fi
+    bad "$what: exit $status, ${blue:-no} blue pixels of $(( 40 * 20 * 20 ))"
+    return 1
+}
+if [[ ! -x "$voyager" ]]; then
+    echo "     Voyager is not built ($voyager): its window was not looked at"
+elif ! command -v xkbcli > /dev/null || ! "${MLX_COMPILER:-mlx-out/bin/compiler/mlx4}" --quiet tools/wayland-test-host/main.mlx -o "$work/test-host"; then
+    bad "Voyager's window: no xkbcli, or tools/wayland-test-host does not compile"
+else
+    xkbcli compile-keymap --layout us > "$work/us.xkb"
+    if window fetched "a window of two buffers on a card that takes its time" MLX_VULKAN_CARD_SLOW=20000; then
+        # (How many depends on the machine: a frame is shown for several steps
+        # where the model of the card draws slowly.)
+        fetched=$(grep -ac "^compositor take 0.0 ms (fetched in" "$work/fetched.log")
+        if [[ $fetched -ge 3 ]]; then good "$said: every frame's change is seen, $fetched frames fetched while neither thread waited"; else bad "$said: $fetched frames were fetched"; fi
+    fi
+    if window waited "the same with MLX_COMPOSITOR_PRESENT=wait" MLX_VULKAN_CARD_SLOW=4000 MLX_COMPOSITOR_PRESENT=wait; then
+        if grep -aq "(fetched in" "$work/waited.log"; then bad "$said: frames were fetched"; else good "$said: every frame's change is seen, each waited for"; fi
+    fi
+    if window lost "submit 40 lost while the window's frames are fetched" MLX_VULKAN_CARD_SLOW=4000 MLX_VULKAN_CARD_LOSE=40; then
+        good "$said: $(grep -aq "this submit is lost" "$work/lost.log" && echo "the page goes on, every frame's change is seen" || echo "not reached")"
+    fi
+fi
 echo "check_voyager_driver.sh: $passed passed, $failed failed"
 [[ $failed -eq 0 ]]

@@ -57,9 +57,10 @@
 #      the engine writes an internal page's text); about:about is
 #      voyager://about again, an unknown voyager://nothing a 404 page
 #      ("Not Found"), voyager:// the index ("Voyager Pages"),
-#      voyager://gpu "Voyager Graphics" with how pages are composed and a
-#      frame's figures, which VOYAGER_TRACE also says as a line every
-#      three seconds ("voyager: gpu: composed ..."); on a dark
+#      voyager://gpu "Voyager Graphics" with how pages are composed and,
+#      once a page has moved, a frame's figures (looked at in 23b), which
+#      VOYAGER_TRACE also says as a line every three seconds ("voyager:
+#      gpu: composed ..."); on a dark
 #      desktop voyager://about is in its own dark design (the theme's dark
 #      background), not forced dark; voyager://version shows the
 #      profile Voyager keeps its data in ($XDG_DATA_HOME/voyager, here
@@ -675,9 +676,9 @@ echo "ok   about:about is voyager://about"
 grep -q "^voyager: url voyager://nothing$" "$log" && grep -q "^voyager: title Not Found$" "$log" || { cat "$log" >&2; fail "an unknown voyager: page is no 404 page"; }
 grep -q "^voyager: title Voyager Pages$" "$log" || { cat "$log" >&2; fail "voyager:// is not the index of the pages"; }
 echo "ok   voyager://nothing is a 404 page, voyager:// the index"
-grep -q "^voyager: title Voyager Graphics$" "$log" && grep -q "^voyager: tab 1 text Pages composed	by the " "$log" && grep -q "^voyager: tab 1 text Frames a second	[0-9.]*$" "$log" && grep -q "^voyager: tab 1 text Composing, a frame	[0-9.]* ms$" "$log" || { cat "$log" >&2; fail "voyager://gpu does not show how pages are composed and a frame's figures"; }
-grep -q "^voyager: gpu: composed by the .*; a frame: update [0-9.]* tiles [0-9.]* flush [0-9.]* compose [0-9.]* wait [0-9.]* ms; a frame taken: " "$log" || { cat "$log" >&2; fail "VOYAGER_TRACE has no line of the frames' figures (voyager: gpu: ...)"; }
-echo "ok   voyager://gpu shows how pages are composed and a frame's figures; VOYAGER_TRACE says them as a line"
+grep -q "^voyager: title Voyager Graphics$" "$log" && grep -q "^voyager: tab 1 text Pages composed	by the " "$log" && grep -q "^voyager: tab 1 text Figures	none yet" "$log" || { cat "$log" >&2; fail "voyager://gpu does not show how pages are composed, and that none has moved"; }
+grep -q "^voyager: gpu: composed by the .*; about, [0-9.]* s: fps [0-9.]* .*; a frame: update [0-9.]* tiles [0-9.]* flush [0-9.]* compose [0-9.]* wait [0-9.]* ms; a frame taken: " "$log" || { cat "$log" >&2; fail "VOYAGER_TRACE has no line of the frames' figures (voyager: gpu: ...)"; }
+echo "ok   voyager://gpu shows how pages are composed; VOYAGER_TRACE says a frame's figures as a line"
 write_runner "$work/voyager-internal-dark" voyager://about MLX_COLOR_SCHEME=dark
 printf 'wait 10000\nshot %s\nclose\n' "$work/about-dark.ppm" > "$work/internal-dark.script"
 run_scenario internal-dark "$work/internal-dark.script" "$work/voyager-internal-dark"
@@ -885,14 +886,18 @@ echo "ok   CSS animations of transform and opacity run on the compositor thread:
 # frame, a third of the rate, when the clock gave a tick only to those that
 # had asked before its sleep.)
 write_runner "$work/voyager-repaint" repaint.html
-printf 'wait 9000\nclose\n' > "$work/repaint.script"
+{ printf 'wait 9000\n'; ctrl 20; printf 'type voyager://gpu\nenter\nwait 4000\nshot %s\nclose\n' "$work/gpu.ppm"; } > "$work/repaint.script"
 run_scenario repaint "$work/repaint.script" "$work/voyager-repaint"
 log=$work/voyager.log
 raf=$(grep -o "^voyager: title raf:[0-9]*" "$log" | tail -3 | cut -d: -f3 | sort -n | tail -1)
 (( ${raf:-0} >= rate * 3 / 4 )) || { cat "$log" >&2; fail "a page repainting from script did not run near the display's rate (${raf:-no} frames a second, the display's $rate)"; }
-composed=$(grep "^voyager: compositor paints " "$log" | tail -3 | awk '{ print $NF }' | sort -n | tail -1)
+composed=$(sed '/^voyager: tab 2 opened/,$d' "$log" | grep "^voyager: compositor paints " | tail -3 | awk '{ print $NF }' | sort -n | tail -1)
 awk -v fps="$composed" -v rate="$rate" 'BEGIN { exit !(fps >= rate * 0.75) }' || { cat "$log" >&2; fail "the repainting page's frames were not composed near the display's rate ($composed frames a second, $raf animation frames)"; }
 echo "ok   a page repainting from script runs at the display's rate: $raf animation frames a second, $composed frames composed"
+# (Then voyager://gpu in a tab of its own: that page's frames, in full and
+# as rows of three seconds each, not voyager://gpu's own.)
+grep -q "^voyager: tab 2 text Page	file$" "$log" && grep -q "^voyager: tab 2 text Frames shown a second	[1-9][0-9.]*$" "$log" && grep -q "^voyager: tab 2 text Composing, a frame	[0-9.]* ms$" "$log" && grep -q "^voyager: tab 2 text When	Page	Shown a second	" "$log" && grep -q "^voyager: tab 2 text [0-9]* s ago	file	[1-9]" "$log" && ! grep -q "^voyager: tab 2 text [0-9]* s ago	gpu	" "$log" || { cat "$log" >&2; fail "voyager://gpu does not show the frames of the page that moved in the tab before"; }
+echo "ok   voyager://gpu, opened after it, shows what that page's frames cost, a row for every three seconds"
 # 23c: an animation nobody can see rests (its frames change no pixel:
 # ten a second after a second and a half), and runs again while somebody
 # waits: a click.
@@ -914,7 +919,7 @@ echo "ok   an animation out of sight rests at $rested animation frames a second,
 held_blue() { # NAME [ENV=VALUE]...: the pixels of the squares' blue in the last picture
     local name=$1
     shift
-    printf 'hold\nwait 14000\nshot %s\nclose\n' "$work/$name.ppm" > "$work/$name.script"
+    printf 'hold\ntitle steps done\nwait 2000\nshot %s\nclose\n' "$work/$name.ppm" > "$work/$name.script"
     : > "$work/voyager.log"
     write_runner "$work/voyager-$name" steps.html "$@"
     "$work/test-host" "host-$name" "$work/us.xkb" "$work/$name.script" 1000x700 > "$work/$name-host.log" 2>&1 &

@@ -620,7 +620,11 @@ driver in it:
   a submit lost (`MLX_VULKAN_CARD_LOSE=N`, and `N:M` the M-th of each device
   that follows), submits refused (`MLX_VULKAN_CARD_REFUSE=N:M`) and memory
   that is not there (`MLX_VULKAN_CARD_NO_MEMORY=N:M`), so that a program's
-  way on is seen without a card (the settings are at the file's top).
+  way on is seen without a card (the settings are at the file's top). It
+  draws while a submit is made, so a fence has signalled when the submit
+  returns; `MLX_VULKAN_CARD_SLOW=N` signals each N microseconds after the
+  one before, as a card that draws beside the processor does: what a
+  program does while it waits is seen with it.
 - `library/borrowed.mlx`: in the test build, a system's driver offered as if
   it were ours, to lose its device at a submit of one's choice.
 

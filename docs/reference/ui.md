@@ -159,7 +159,10 @@ only what changed and names it with `host.damage`, or says
 and then (Nebula while a stroke is painted) says before each frame which
 it will be: off again, the frame is drawn whole into the other buffer and
 compared as before, where a whole frame drawn into the kept one would be
-all damage. `std.ui.terminal.update` is such a draw: it keeps
+all damage. An app whose pixels something else writes (the graphics card
+a browser's page) says `host.later(host, true)` from its draw, before it
+has drawn: the frame waits, and no buffer changes, until the app says
+`false`, which draws it. `std.ui.terminal.update` is a draw of parts: it keeps
 what each cell shows, draws the cells that changed, moves rows of
 pixels for text that scrolled, and returns the rectangle
 (`tests/471_terminal_cells_runtime.mlx`). With `MLX_FRAMES_SAY=1` in the
