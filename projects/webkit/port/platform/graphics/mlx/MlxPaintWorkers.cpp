@@ -4,8 +4,8 @@
 
 #if USE(SKIA)
 #include "MlxSkiaPipeline.h"
+#include "port/MlxWebPort.h"
 #include <algorithm>
-#include <time.h>
 #include <wtf/Condition.h>
 #include <wtf/NeverDestroyed.h>
 #include <wtf/NumberOfCores.h>
@@ -207,13 +207,12 @@ bool mlxPaintsSoon()
 
 namespace {
 
-// (0 where a thread's clock cannot be read: nothing counted, no pace.)
+// (As the system counts it, asked through the port's Mlx side: brixOS
+// answers the C library's clock of a thread with the time that passed,
+// waits and all. 0 where it does not say: nothing counted, no pace.)
 Seconds processorTimeOfThread()
 {
-    struct timespec time { };
-    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &time))
-        return 0_s;
-    return Seconds(time.tv_sec) + Seconds::fromNanoseconds(time.tv_nsec);
+    return Seconds::fromNanoseconds(mlxweb_thread_time());
 }
 
 double processorsOfPace()
