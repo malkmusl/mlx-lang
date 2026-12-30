@@ -1,0 +1,531 @@
+// After gate G4 (SMART-THREADS.md, "A pair of threads"): a processor whose
+// thread sleeps on a word looks at the ready queue for a moment before it
+// goes the way to its idle halt (projects/brix/kernel/scheduler.mlx's
+// looksFor, looks.mlx), against threads made ready meanwhile and beside a
+// processor that idles as part (5) has it.
+//
+//   actor 0, the processor that looks, interrupts off. It says it is on
+//     its way (the woken set, one locked instruction: idlers.mlx's come),
+//     then looks: the queue's lock, the first queued thread taken, the
+//     lock let go; again, until it has a thread or its time is up (actor
+//     4 says when: at any moment). Then it says it comes no more (out of
+//     the woken set), and without a thread looks once more. With a
+//     thread it reads the queue's count and, where that is above the
+//     processors on their way, wakes an idle one (wakeFor); without one
+//     it idles, as actor 1 does.
+//   actor 1, an idle processor, as scheduler.mlx's idles has the round:
+//     into the idle set (a locked instruction), a look at the queue, the
+//     halt (`sti; hlt`, one step: an interrupt that came before ends it at
+//     once); woken, out of the idle and woken sets, the queue's lock, the
+//     first thread taken; with one, the count read and an idle processor
+//     woken as above; without one, round again.
+//   actors 2 and 3, a wake without the kernel's lock that makes thread 1
+//     or 2 ready: the queue's lock, the thread queued, the lock let go,
+//     then the queue's count read, then the woken set: where more threads
+//     are queued than processors are on their way, an idle processor is
+//     claimed (out of the idle set, into the woken one, one locked
+//     instruction) and sent an interrupt (Scheduler.wakeFor).
+//   actor 4, the clock: the look's time is up.
+//
+// What must hold, where nothing can move any more: no thread is queued
+// while a processor runs none (a lost wake). The rules, each taken away
+// by a variant that the model must then fail:
+//   PASS_ON      with a thread taken it has the next processor told of
+//                what is queued (variant: it does not)
+//   AFTER_LEAVE  it reads the queue's count for that after it said it
+//                comes no more (variant: the count, then the word: a
+//                wake in between saw it coming and left the thread to it)
+//   IDLE_LOOK    after a look in vain it goes the idle round, which looks
+//                at the queue once more when the processor is in the idle
+//                set (variant: into the set and to the halt)
+//   AFTER_QUEUE  a wake queues the thread, then reads the count and the
+//                woken set (variant: it reads them first)
+// And two that are no rules of safety, run to say so (nothing is lost
+// without them either):
+//   COMES        the processor says that it is on its way (variant: it
+//                only looks). What the word is for: without it every wake
+//                sends the idle processor an interrupt, for a thread the
+//                one that looks takes.
+//   LAST_LOOK    it looks once more after it said it comes no more
+//                (variant: its last look is the one its time ended in).
+//                What a wake left to it in between is found by the idle
+//                round's look in any case; the last look saves the way
+//                there, which takes the kernel's lock.
+// Bound: one processor that looks, one that idles, two threads made
+// ready by two wakes; the looks and the idle round repeat as often as the
+// states let them (every reachable state is visited). Not covered: a
+// thread held to some processors, a polled wait, a deadline (part (5)'s
+// and the kernel tests'), the flush answered at each look (part (3)'s),
+// more processors.
+//
+// Exits 13 when every run found what it must, 2 otherwise.
+const bootstrap = @import("../../../../../std/bootstrap/root.mlx")
+const linux = bootstrap.linux
+
+const W: usize = 24
+const ACTORS: usize = 5
+
+const IDLE: usize = 0
+const WOKEN: usize = 1
+const QLOCK: usize = 2
+const QUEUE: usize = 3
+const TIMEUP: usize = 4
+// A processor's words, from 8 + id * 5.
+const PC: usize = 0
+const HALTED: usize = 1
+const IRQ: usize = 2
+const RUNS: usize = 3
+const TMP: usize = 4
+// A wake's, from 18 + j * 2; the clock's at 22.
+const WPC: usize = 18
+const WTMP: usize = 19
+const CPC: usize = 22
+
+const LOST: usize = 2
+const DEADLOCK: usize = 3
+
+var lastLook = true
+var passOn = true
+var afterLeave = true
+var idleLook = true
+var afterQueue = true
+var comes = true
+
+fn verdict(code: usize) -> []const u8 {
+    if code == 0 { return "nothing" }
+    if code == LOST { return "a lost wake (a thread left behind while a processor runs none)" }
+    if code == DEADLOCK { return "a deadlock" }
+    return "the table full"
+}
+
+fn at(id: usize, word: usize) -> usize { return 8 + id * 5 + word }
+
+fn bit(id: usize) -> usize { return @intCast(usize, 1) << @intCast(u6, id) }
+
+fn ones(x: usize) -> usize { return (x & 1) + ((x >> 1) & 1) }
+
+fn start(s: *[W]usize) -> void {
+    var k: usize = 0
+    while k < W {
+        s.*[k] = 0
+        k += 1
+    }
+    // (The processor that looks begins there; the other with its round.)
+    s.*[at(0, PC)] = 70
+}
+
+// An idle processor claimed (out of the idle set, into the woken set, one
+// locked instruction) and sent its interrupt. Whether one was.
+fn wakeOne(s: *[W]usize) -> bool {
+    var id: usize = 0
+    while id < 2 {
+        if s.*[IDLE] & bit(id) != 0 {
+            s.*[IDLE] &= ~bit(id)
+            s.*[WOKEN] |= bit(id)
+            s.*[at(id, IRQ)] = 1
+            return true
+        }
+        id += 1
+    }
+    return false
+}
+
+// The first queued thread: 1, 2, or 0.
+fn first(s: *[W]usize) -> usize {
+    if s.*[QUEUE] & 1 != 0 { return 1 }
+    if s.*[QUEUE] & 2 != 0 { return 2 }
+    return 0
+}
+
+fn processor(s: *[W]usize, id: usize, alt: usize) -> usize {
+    const pc = s.*[at(id, PC)]
+    if alt != 0 {
+        if s.*[at(id, IRQ)] == 0 { return STAY }
+        // (An interrupt with interrupts on: in the halt, or running a
+        // thread. In the kernel's code it waits.)
+        if s.*[at(id, HALTED)] != 0 {
+            s.*[at(id, IRQ)] = 0
+            s.*[at(id, HALTED)] = 0
+            return MOVED
+        }
+        if s.*[at(id, RUNS)] != 0 && pc == 40 {
+            s.*[at(id, IRQ)] = 0
+            return MOVED
+        }
+        return STAY
+    }
+    if pc == 40 { return STAY }
+    // ---- the look before the halt ----
+    if pc == 70 {
+        if comes { s.*[WOKEN] |= bit(id) }
+        s.*[at(id, PC)] = 71
+    } else if pc == 71 || pc == 75 || pc == 8 {
+        if s.*[QLOCK] != 0 { return STAY }
+        s.*[QLOCK] = id + 1
+        s.*[at(id, PC)] = pc + 100
+    } else if pc == 171 || pc == 175 || pc == 108 {
+        const t = first(s)
+        if t != 0 {
+            s.*[QUEUE] &= ~bit(t - 1)
+            s.*[at(id, RUNS)] = t
+        }
+        s.*[at(id, PC)] = pc + 100
+    } else if pc == 271 {
+        s.*[QLOCK] = 0
+        if s.*[at(id, RUNS)] != 0 {
+            s.*[at(id, PC)] = 76
+        } else if s.*[TIMEUP] != 0 {
+            s.*[at(id, PC)] = 74
+        } else {
+            s.*[at(id, PC)] = 71
+        }
+    } else if pc == 74 {
+        // (It comes no more; then the last look, where there is one.)
+        s.*[WOKEN] &= ~bit(id)
+        s.*[at(id, PC)] = if lastLook { @intCast(usize, 75) } else { @intCast(usize, 79) }
+    } else if pc == 275 {
+        s.*[QLOCK] = 0
+        s.*[at(id, PC)] = 79
+    } else if pc == 79 {
+        // (With a thread: the next processor told. Without: it idles.)
+        s.*[at(id, PC)] = if s.*[at(id, RUNS)] != 0 { @intCast(usize, 77) } else { @intCast(usize, 0) }
+    } else if pc == 76 {
+        // (A thread taken in a look: it comes no more, then the count;
+        // without AFTER_LEAVE the count, then the word.)
+        if afterLeave {
+            s.*[WOKEN] &= ~bit(id)
+            s.*[at(id, PC)] = 77
+        } else if passOn {
+            s.*[at(id, TMP)] = ones(s.*[QUEUE])
+            s.*[at(id, PC)] = 80
+        } else {
+            s.*[at(id, PC)] = 80
+        }
+    } else if pc == 80 {
+        s.*[WOKEN] &= ~bit(id)
+        s.*[at(id, PC)] = if passOn { @intCast(usize, 78) } else { @intCast(usize, 40) }
+    } else if pc == 77 {
+        // (wakeFor: the queue's count, then the processors on their way.)
+        if passOn {
+            s.*[at(id, TMP)] = ones(s.*[QUEUE])
+            s.*[at(id, PC)] = 78
+        } else {
+            s.*[at(id, PC)] = 40
+        }
+    } else if pc == 78 {
+        if s.*[at(id, TMP)] > ones(s.*[WOKEN]) { _ = wakeOne(s) }
+        s.*[at(id, TMP)] = 0
+        s.*[at(id, PC)] = 40
+    // ---- the idle round ----
+    } else if pc == 0 {
+        s.*[IDLE] |= bit(id)
+        s.*[at(id, PC)] = if idleLook { @intCast(usize, 1) } else { @intCast(usize, 2) }
+    } else if pc == 1 {
+        // (readyFor: one look under the queue's lock, taken as one step
+        // with it: nothing is changed.)
+        if s.*[QLOCK] != 0 { return STAY }
+        s.*[at(id, PC)] = if first(s) != 0 { @intCast(usize, 7) } else { @intCast(usize, 2) }
+    } else if pc == 2 {
+        if s.*[at(id, IRQ)] != 0 {
+            s.*[at(id, IRQ)] = 0
+        } else {
+            s.*[at(id, HALTED)] = 1
+        }
+        s.*[at(id, PC)] = 7
+    } else if pc == 7 {
+        if s.*[at(id, HALTED)] != 0 { return STAY }
+        s.*[IDLE] &= ~bit(id)
+        s.*[WOKEN] &= ~bit(id)
+        s.*[at(id, PC)] = 8
+    } else if pc == 208 {
+        s.*[QLOCK] = 0
+        s.*[at(id, PC)] = if s.*[at(id, RUNS)] != 0 { @intCast(usize, 77) } else { @intCast(usize, 0) }
+    } else {
+        return STAY
+    }
+    return MOVED
+}
+
+fn waker(s: *[W]usize, j: usize, alt: usize) -> usize {
+    if alt != 0 { return STAY }
+    const pc = s.*[WPC + j * 2]
+    const t = j + 1
+    if pc == 0 {
+        s.*[WPC + j * 2] = if afterQueue { @intCast(usize, 1) } else { @intCast(usize, 4) }
+    } else if pc == 1 {
+        if s.*[QLOCK] != 0 { return STAY }
+        s.*[QLOCK] = 10 + j
+        s.*[WPC + j * 2] = 2
+    } else if pc == 2 {
+        s.*[QUEUE] |= bit(t - 1)
+        s.*[WPC + j * 2] = 3
+    } else if pc == 3 {
+        s.*[QLOCK] = 0
+        s.*[WPC + j * 2] = if afterQueue { @intCast(usize, 4) } else { @intCast(usize, 9) }
+    } else if pc == 4 {
+        // (Without AFTER_QUEUE the thread it is about to queue is counted
+        // as if it were there: the look is what comes too early.)
+        s.*[WTMP + j * 2] = ones(s.*[QUEUE]) + (if afterQueue { @intCast(usize, 0) } else { @intCast(usize, 1) })
+        s.*[WPC + j * 2] = 5
+    } else if pc == 5 {
+        if s.*[WTMP + j * 2] > ones(s.*[WOKEN]) { _ = wakeOne(s) }
+        s.*[WTMP + j * 2] = 0
+        s.*[WPC + j * 2] = if afterQueue { @intCast(usize, 9) } else { @intCast(usize, 1) }
+    } else {
+        return STAY
+    }
+    return MOVED
+}
+
+fn clock(s: *[W]usize, alt: usize) -> usize {
+    if alt != 0 || s.*[CPC] != 0 { return STAY }
+    s.*[TIMEUP] = 1
+    s.*[CPC] = 1
+    return MOVED
+}
+
+fn step(s: *[W]usize, actor: usize, alt: usize) -> usize {
+    if actor < 2 { return processor(s, actor, alt) }
+    if actor < 4 { return waker(s, actor - 2, alt) }
+    return clock(s, alt)
+}
+
+fn ended(s: *[W]usize) -> usize {
+    var id: usize = 0
+    while id < 2 {
+        if s.*[at(id, RUNS)] == 0 && s.*[QUEUE] != 0 { return LOST }
+        id += 1
+    }
+    if s.*[WPC] == 9 && s.*[WPC + 2] == 9 && s.*[CPC] == 1 { return 0 }
+    return DEADLOCK
+}
+
+fn configure() -> void {
+    lastLook = true
+    passOn = true
+    afterLeave = true
+    idleLook = true
+    afterQueue = true
+    comes = true
+}
+
+pub fn main() -> u8 {
+    var good = true
+    configure()
+    if !run("every rule", 0) { good = false }
+    configure()
+    passOn = false
+    if !run("PASS_ON off", LOST) { good = false }
+    configure()
+    afterLeave = false
+    if !run("AFTER_LEAVE off", LOST) { good = false }
+    configure()
+    idleLook = false
+    if !run("IDLE_LOOK off", LOST) { good = false }
+    configure()
+    afterQueue = false
+    if !run("AFTER_QUEUE off", LOST) { good = false }
+    configure()
+    comes = false
+    if !run("COMES off (no rule of safety)", 0) { good = false }
+    configure()
+    lastLook = false
+    if !run("LAST_LOOK off (no rule of safety)", 0) { good = false }
+    configure()
+    comes = false
+    lastLook = false
+    if !run("COMES and LAST_LOOK off (no rules of safety)", 0) { good = false }
+    if good {
+        say("the look before the halt: every run as expected\n")
+        _ = unsafe { linux.syscall1(231, 13) }
+        return 13
+    }
+    say("the look before the halt: a run NOT as expected\n")
+    _ = unsafe { linux.syscall1(231, 2) }
+    return 2
+}
+
+// ---- The explorer (the same in each model of this directory) ----------
+//
+// Every state the model can reach from its start is visited once, depth
+// first: at each state every actor's next step is tried, its main step
+// (alt 0) and its other one (alt 1: an interrupt taken, or a flush asked
+// of it answered in a loop that answers). A step answers STAY (it cannot
+// be made now: a lock taken, an answer not come), MOVED, or a violation's
+// code. A state where no step can be made is an end: `ended` says whether
+// it is a good one (every actor done, nothing left behind) or a deadlock,
+// a lost wake. States are told apart by a 64-bit fingerprint of their
+// words (hash compaction: two states with one fingerprint would count as
+// one; at the sizes below the chance is below 10^-6, and it can only hide
+// a state, never invent a violation). On a violation the steps that led
+// to it are printed, actor.alt each.
+
+const STAY: usize = 0
+const MOVED: usize = 1
+const DEPTH: usize = 400
+const TABLE: usize = 4194304
+
+var stack: [DEPTH][W]usize = undefined
+var tried: [DEPTH]usize = undefined
+var seen: [TABLE]usize = undefined
+var states: usize = 0
+var deepest: usize = 0
+var cut: usize = 0
+var probe: [W]usize = undefined
+
+fn fingerprint(s: *[W]usize) -> usize {
+    var h: usize = 14695981039346656037
+    var k: usize = 0
+    while k < W {
+        h = (h ^ s.*[k]) *% 1099511628211
+        h = h ^ (h >> 29)
+        k += 1
+    }
+    if h == 0 { h = 1 }
+    return h
+}
+
+fn remember(s: *[W]usize) -> bool {
+    const h = fingerprint(s)
+    var at = h & (TABLE - 1)
+    while seen[at] != 0 {
+        if seen[at] == h { return false }
+        at = (at + 1) & (TABLE - 1)
+    }
+    seen[at] = h
+    states += 1
+    return true
+}
+
+// 0 when the state is good; else a violation's code.
+fn examine(d: usize) -> usize {
+    var c: usize = 0
+    while c < ACTORS * 2 {
+        probe = stack[d]
+        const r = step(&probe, c / 2, c % 2)
+        if r != STAY { return 0 }
+        c += 1
+    }
+    return ended(&stack[d])
+}
+
+fn trail(depth: usize, last: usize) -> void {
+    say("\n    steps (actor.alt):")
+    var k: usize = 0
+    while k < depth {
+        sayStep(tried[k] - 1)
+        k += 1
+    }
+    sayStep(last)
+    say("\n")
+}
+
+fn sayStep(c: usize) -> void {
+    var text: [5]u8 = undefined
+    text[0] = 32
+    text[1] = @intCast(u8, 48 + c / 2)
+    text[2] = 46
+    text[3] = @intCast(u8, 48 + c % 2)
+    _ = unsafe { linux.syscall3(1, 1, @intFromPtr(&text), 4) }
+}
+
+// Every state from the start: 0, or the first violation's code.
+fn explore() -> usize {
+    var k: usize = 0
+    while k < TABLE {
+        seen[k] = 0
+        k += 1
+    }
+    states = 0
+    deepest = 0
+    cut = 0
+    start(&stack[0])
+    _ = remember(&stack[0])
+    var r = examine(0)
+    if r != 0 {
+        trail(0, 0)
+        return r
+    }
+    var depth: usize = 0
+    tried[0] = 0
+    while true {
+        if tried[depth] >= ACTORS * 2 {
+            if depth == 0 { break }
+            depth -= 1
+            continue
+        }
+        const c = tried[depth]
+        tried[depth] += 1
+        stack[depth + 1] = stack[depth]
+        r = step(&stack[depth + 1], c / 2, c % 2)
+        if r == STAY { continue }
+        if r != MOVED {
+            trail(depth, c)
+            return r
+        }
+        if !remember(&stack[depth + 1]) { continue }
+        if states > TABLE / 4 * 3 {
+            say("    the table is full\n")
+            return 99
+        }
+        if depth + 2 >= DEPTH {
+            cut += 1
+            continue
+        }
+        depth += 1
+        if depth > deepest { deepest = depth }
+        tried[depth] = 0
+        r = examine(depth)
+        if r != 0 {
+            trail(depth - 1, tried[depth - 1] - 1)
+            return r
+        }
+    }
+    return 0
+}
+
+fn digits(value: usize, into: *[24]u8) -> usize {
+    var n = value
+    var k: usize = 24
+    while true {
+        k -= 1
+        into.*[k] = @intCast(u8, 48 + n % 10)
+        n /= 10
+        if n == 0 { break }
+    }
+    return k
+}
+
+fn say(text: []const u8) -> void { _ = unsafe { linux.syscall3(1, 1, @intFromPtr(text.pointer), text.length) } }
+
+fn sayNumber(value: usize) -> void {
+    var text: [24]u8 = undefined
+    const from = digits(value, &text)
+    _ = unsafe { linux.syscall3(1, 1, @intFromPtr(&text) + from, 24 - from) }
+}
+
+// One run of the model as configured: its name, what it must find (0 for
+// nothing), what it found. Whether the two agree.
+fn run(name: []const u8, expected: usize) -> bool {
+    say(name)
+    say(": ")
+    const found = explore()
+    say("states ")
+    sayNumber(states)
+    say(", depth ")
+    sayNumber(deepest)
+    if cut != 0 {
+        say(", cut at the depth bound ")
+        sayNumber(cut)
+    }
+    say(", found ")
+    say(verdict(found))
+    say(", expected ")
+    say(verdict(expected))
+    if found == expected {
+        say(": as expected\n")
+        return true
+    }
+    say(": NOT AS EXPECTED\n")
+    return false
+}
