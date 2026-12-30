@@ -20,6 +20,10 @@
 #        MLX_VULKAN_CARD_SAY=1      a line for every submit
 #        MLX_VULKAN_TRACE=1         every Vulkan command, every error
 #        MLX_VULKAN_CARD_LOSE=N     the N-th submit is lost, as a hang loses it
+#        MLX_VULKAN_CARD_REFUSE=N:M M submits from the N-th are refused (host)
+#        MLX_VULKAN_CARD_NO_MEMORY=N:M
+#                                   M askings for memory from the N-th find
+#                                   none (host)
 #        MLX_VULKAN_CARD_ANYWAY=1   the driver although it lacks commands
 #        MLX_VULKAN_CARD_GO_ON=1    a command it lacks answers VK_SUCCESS
 #        MLX_WEBGL=1                WebGL on our own driver (what it has of it)
@@ -32,7 +36,7 @@
 #                                                  under a second once built: what
 #                                                  ANGLE stops at next, with ANGLE's
 #                                                  own file and line
-#   tools/check_voyager_driver.sh [--webkit TREE] [--size WxH] [--lose "N..."] [--keep DIR] [PAGE...]
+#   tools/check_voyager_driver.sh [--webkit TREE] [--size WxH] [--lose "N..."] [--refuse "N:M..."] [--no-memory "N:M..."] [--keep DIR] [PAGE...]
 #                                                  the check (below)
 #     --webkit TREE: a checkout with a finished WebKit build
 #     (mlx-out/webkit), this one by default; only read. WEBCORE_DUMP=PROGRAM:
@@ -54,7 +58,13 @@
 #   5. the device lost at each of --lose's submits (over lavapipe, offered
 #      as our own): the line, the program's good end, the picture of
 #      MLX_COMPOSITING=cpu or, the submit not reached, lavapipe's. On
-#      composited.html, which has layers of every kind.
+#      composited.html, which has layers of every kind;
+#   6. on our driver over the host's card, the same page with submits
+#      refused at each of --refuse's places and with no memory at each of
+#      --no-memory's: the program's good end and the picture our driver
+#      draws without a fault (the page begun anew on the card, or the fault
+#      one the driver's own memory blocks take), or the CPU's where the log
+#      says that the page went there (refused again, or in the trial).
 # What it does not show: the real card. The host's card is a model of it.
 #
 # The program names its libraries by absolute paths; the test library takes
@@ -72,6 +82,8 @@ fail() { echo "FAIL $1" >&2; exit 1; }
 webkit=$repo_root
 size=320x240
 lose="0 1 2 3 4 5 6 7 8 10 12"
+refuse="1:1 3:1 5:1 6:1 7:1 7:2 7:5 400:1"
+no_memory="1:1 3:1 5:1 8:1 9:1 5:4 9:3 400:1"
 keep=""
 run=""
 trial=""
@@ -83,6 +95,8 @@ while [[ $# -gt 0 ]]; do
         --webkit) webkit=$(cd "$2" && pwd) || exit 1; shift ;;
         --size) size=$2; shift ;;
         --lose) lose=$2; shift ;;
+        --refuse) refuse=$2; shift ;;
+        --no-memory) no_memory=$2; shift ;;
         --keep) keep=$2; shift ;;
         --run) run=$2; shift ;;
         --trial) trial=$2; shift ;;
@@ -293,7 +307,7 @@ fi
 for n in $lose; do
     status=0
     page "$work/way-lost" borrowed "$layers" MLX_COMPOSITOR_TRIAL=1 MLX_VULKAN_CARD_LOSE="$n" || status=$?
-    given=$(grep -ac "the GPU is given up" "$work/way-lost.log")
+    given=$(grep -ac "^webkit: the GPU is given up" "$work/way-lost.log")
     lost=$(grep -ac "this submit is lost" "$work/way-lost.log")
     # (The last submits may be lost after the picture was read.)
     against=way-cpu
@@ -304,5 +318,32 @@ for n in $lose; do
         bad "submit $n: lost $lost, given up $given times, exit $status, $said"
     fi
 done
+
+# What the card or the kernel does not take of one page: a submit, memory.
+# The page is begun anew on the card, or goes to the CPU, and its picture is
+# the one of that way without a fault.
+page "$work/way-ours" host "$layers" || bad "composited: exit $? with our driver"
+# faulty WHAT SETTING LINE N...: the page with SETTING=N for each N, LINE the
+# host card's line of the fault.
+faulty() {
+    local what=$1 setting=$2 line=$3 n status hit away anew against said
+    shift 3
+    for n in "$@"; do
+        status=0
+        page "$work/way-faulty" host "$layers" "$setting=$n" || status=$?
+        hit=$(grep -ac "$line" "$work/way-faulty.log")
+        away=$(grep -acE "^webkit: the GPU is given up|it goes on on the processor" "$work/way-faulty.log")
+        anew=$(grep -ac "it is begun anew on the graphics card" "$work/way-faulty.log")
+        against=way-ours
+        [[ $away -eq 0 ]] || against=way-cpu
+        if said=$(compare "$work/way-faulty.png" "$work/$against.png") && [[ $status -eq 0 ]]; then
+            good "$what $n: $([[ $hit -eq 0 ]] && echo "not reached" || { [[ $away -ne 0 ]] && echo "the CPU goes on" || { [[ $anew -ne 0 ]] && echo "the page begun anew on the card" || echo "the driver goes on"; }; }), $said"
+        else
+            bad "$what $n: $hit times, begun anew $anew, to the CPU $away, exit $status, $said (against $against)"
+        fi
+    done
+}
+faulty "submit refused" MLX_VULKAN_CARD_REFUSE "this submit is refused" $refuse
+faulty "no memory" MLX_VULKAN_CARD_NO_MEMORY "host card: no memory" $no_memory
 echo "check_voyager_driver.sh: $passed passed, $failed failed"
 [[ $failed -eq 0 ]]

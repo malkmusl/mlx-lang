@@ -812,22 +812,53 @@ GPU since its third part ("On the GPU" below), on any Vulkan device
 ("Compositing on the card without a graphics ring"), and on the CPU where
 there is no card either, or when asked.
 
-**The GPU given up.** Our own driver for the RX 580 is new, so with it the
-compositor first draws a picture of everything it draws with and holds it
-against what it must be (`MlxGPUTrial.h`; `MLX_COMPOSITOR_TRIAL=1` does so
-for every driver, `=0` for none). A wrong picture, a GL error in a frame, or
-a device that is lost gives the GPU up for the process, with one line
-(`webkit: the GPU is given up, pages are composed on the CPU from here on:
-...`), and the CPU's compositor goes on: a `CoordinatedPlatformLayer` hands
-its state over once, so the layers of every frame of the page are made anew
-(`MlxLayerTreeHost::goOnOnCPU`), and the last frame stays in the window
-until the CPU's first. ANGLE's display is made without its clean-up thread
-(`asyncGarbageCleanup`), which waits for a lock it holds itself when it is
-the first to see the loss. Both verdicts, the trial's and this one, are on
-standard error and on brixOS in the kernel's log as well (`mlxSayOfGPU`,
-`mlxweb_card_note`): that log is what is read of a boot. A frame presented
-directly copies only what changed into the window's buffer when that holds
-the frame before. tools/check_voyager_driver.sh runs all of it on Linux.
+**The GPU given up, and tried again.** Our own driver for the RX 580 is new,
+so with it the compositor first draws a picture of everything it draws with
+and holds it against what it must be (`MlxGPUTrial.h`;
+`MLX_COMPOSITOR_TRIAL=1` does so for every driver, `=0` for none). What
+fails after that is one of three things:
+
+- *One page's frame.* A GL error in it (our driver, or brixOS's kernel,
+  refused a submit, or there was no memory left for a surface or a filter)
+  is that page's alone: its compositor and its layers are begun anew on the
+  card at once, since a `CoordinatedPlatformLayer` hands its state over once
+  (`MlxLayerTreeHost::goOnAfterGPU`, `changeCompositor`). When it happens to
+  the page again within a minute, that page goes on on the CPU and is tried
+  on the card again after 30 s, then after twice as long each time, ten
+  minutes at most; the other pages stay on the card.
+- *The device.* Lost, or none that came up: the GPU is given up for all
+  pages (`mlxGiveUpGPU`), which go on on the CPU, the last frame staying in
+  the window until the CPU's first, and it is tried again with a new device
+  after 10 s, twice as long after each loss that follows soon, ten minutes at
+  most. ANGLE's display and its device end first, once nothing holds their
+  textures (`tryGPUAgain`, `mlxEndANGLEDisplay`), and the next display has
+  another key (`EGL_PLATFORM_ANGLE_DISPLAY_KEY_ANGLE`), as ANGLE answers with
+  the same display for the same attributes. WebGL contexts of the old device
+  are lost to their pages, as a browser's are.
+- *The trial's picture is wrong.* The driver draws wrong, and would again:
+  the GPU is given up for good.
+
+Each change is one line on standard error and on brixOS in the kernel's log
+as well (`mlxSayOfGPU`, `mlxweb_card_note`; that log is what is read of a
+boot, and takes a few lines of a process):
+
+```
+compositor: pages are composed by the graphics card (Vulkan device AMD Radeon RX 580 (Polaris 10), our own driver); their tiles are painted by the processor and uploaded
+webkit: the GPU is given up, pages are composed on the CPU: its device was lost; it is tried again in 10 s
+compositor: out of memory (GL error 0x0505) in a frame of this page: it is begun anew on the graphics card
+```
+
+`voyager://about` and `voyager://version` say how pages are composed now and
+where their tiles are painted, with the time until the card is tried again.
+ANGLE's display is made without its clean-up thread (`asyncGarbageCleanup`),
+which waits for a lock it holds itself when it is the first to see a loss,
+and what it holds of a lost device's work is let go of before a context goes
+(port/angle/lost_work.cpp says why). A frame presented directly copies only
+what changed into the window's buffer when that holds the frame before.
+tools/check_voyager_driver.sh runs all of it on Linux but the return after
+a pause: the trial, the pages, a device lost at each of a row of submits,
+and on the card's model submits refused and memory that is not there, once
+and several times (projects/brix/vulkan/README.md, `library/host.mlx`).
 
 **What stands on our own driver** (projects/brix/vulkan, "What is reported
 is what is built"), seen on the host's model of the card, not on the card:
@@ -842,8 +873,10 @@ the window's pages), with nothing allocated or mapped. The device lost at
 any submit ends in the CPU's picture.
 
 - Tiles are painted on the CPU there: Ganesh asks for OpenGL ES 3
-  (`contextIsES3`, PlatformDisplayMlx.cpp), which wants mip levels, array
-  images and queries of the driver.
+  (`contextIsES3`, PlatformDisplayMlx.cpp), for which ANGLE wants two more
+  things of the driver before it says 3.0 and a context of 3.0 many more
+  (projects/brix/vulkan/README.md, "What OpenGL ES 3.0 asks", each with an
+  estimate).
 - WebGL is not offered there: a page that asks is told there is none (one
   line in the log), as on the CPU's path before. The driver has one level,
   one layer and one sample an image and draws triangles alone, and ANGLE

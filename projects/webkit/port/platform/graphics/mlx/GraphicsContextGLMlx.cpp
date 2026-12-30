@@ -111,18 +111,30 @@ bool mlxGPUDriverIsOurs()
     return ours;
 }
 
-// ANGLE's display on Vulkan, initialized once for the process (each
-// context its own of it; the GPU compositor's contexts too:
-// PlatformDisplayMlx.h). ANGLE's device asked for
+// ANGLE's display on Vulkan, one for the process at a time (each context
+// its own of it; the GPU compositor's contexts too: PlatformDisplayMlx.h),
+// initialized when it is first asked for; another after the device of the
+// one before was lost (mlxEndANGLEDisplay). ANGLE's device asked for
 // VK_EXT_external_memory_host (its feature supportsExternalMemoryHost,
 // which ANGLE turns on by itself for OpenCL only), so the GPU compositor
 // can copy its frames into the window's buffer on the device
 // (port/angle/vulkan_present.cpp); where the driver has no such
 // extension, ANGLE's device cannot be made with it, and the display is
 // made without.
+static Lock s_angleLock;
+static bool s_angleAsked WTF_GUARDED_BY_LOCK(s_angleLock) { false };
+static EGLDisplay s_angleDisplay WTF_GUARDED_BY_LOCK(s_angleLock) { EGL_NO_DISPLAY };
+// (Which display of the process's it is: ANGLE gives the same one again for
+// the same attributes, terminated or not, and this is one of them.)
+static EGLAttrib s_angleKey WTF_GUARDED_BY_LOCK(s_angleLock) { 0 };
+
 void* mlxANGLEDisplay()
 {
-    static EGLDisplay display = [] {
+    Locker locker { s_angleLock };
+    if (std::exchange(s_angleAsked, true))
+        return s_angleDisplay;
+    s_angleDisplay = [&]() -> EGLDisplay {
+        assertIsHeld(s_angleLock);
         // (Without ANGLE's thread that cleans up behind finished work:
         // where it is the first to see that the device was lost, it waits
         // for good for a lock it holds itself (CleanUpThread::handleError
@@ -139,7 +151,8 @@ void* mlxANGLEDisplay()
         for (bool withHostMemory : { true, false }) {
             Vector<EGLAttrib> attributes {
                 EGL_PLATFORM_ANGLE_TYPE_ANGLE, EGL_PLATFORM_ANGLE_TYPE_VULKAN_ANGLE,
-                EGL_PLATFORM_ANGLE_NATIVE_PLATFORM_TYPE_ANGLE, EGL_PLATFORM_SURFACELESS_MESA
+                EGL_PLATFORM_ANGLE_NATIVE_PLATFORM_TYPE_ANGLE, EGL_PLATFORM_SURFACELESS_MESA,
+                EGL_PLATFORM_ANGLE_DISPLAY_KEY_ANGLE, s_angleKey
             };
             if (withHostMemory)
                 attributes.appendList(std::initializer_list<EGLAttrib> { EGL_FEATURE_OVERRIDES_ENABLED_ANGLE, reinterpret_cast<EGLAttrib>(hostMemory) });
@@ -157,7 +170,46 @@ void* mlxANGLEDisplay()
         }
         return EGL_NO_DISPLAY;
     }();
-    return display;
+    return s_angleDisplay;
+}
+
+// (port/angle/lost_work.cpp: compiled as ANGLE's own sources are.)
+extern "C" void mlxANGLEDropLostWork(void* eglDisplay);
+
+// What the display holds of a lost device's work, let go of while the
+// contexts the work is of are still there.
+void mlxDropLostWork()
+{
+    EGLDisplay display;
+    {
+        Locker locker { s_angleLock };
+        display = s_angleDisplay;
+    }
+    if (display != EGL_NO_DISPLAY)
+        mlxANGLEDropLostWork(display);
+}
+
+// The display given up, with its device and all that is on it, and the next
+// one asked for a new one's. The contexts still made on it (a canvas's, lost
+// long since) stay handles that name nothing: no context of the next display
+// has their numbers, as it is not the same display.
+void mlxEndANGLEDisplay()
+{
+    ASSERT(isMainThread());
+    EGLDisplay display;
+    {
+        Locker locker { s_angleLock };
+        display = std::exchange(s_angleDisplay, EGL_NO_DISPLAY);
+        s_angleAsked = false;
+        ++s_angleKey;
+    }
+    if (display == EGL_NO_DISPLAY)
+        return;
+    if (auto* current = GLContextWrapper::currentContext())
+        current->didUnmakeContextCurrent();
+    EGL_MakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    PlatformDisplay::destroySharedDisplay();
+    EGL_Terminate(display);
 }
 
 // (port/angle/vulkan_device_type.cpp: compiled with vulkan/vulkan.h.)
@@ -166,15 +218,22 @@ extern "C" bool mlxVulkanDeviceIsCPU(void* physicalDevice, char* name, size_t);
 bool mlxANGLEDeviceIsCPU(const char** name)
 {
     static char deviceName[256];
-    static bool isCPU = [] {
-        auto display = static_cast<EGLDisplay>(mlxANGLEDisplay());
-        EGLAttrib device = 0;
-        EGLAttrib physicalDevice = 0;
-        if (!display || !EGL_QueryDisplayAttribEXT(display, EGL_DEVICE_EXT, &device) || !device
-            || !EGL_QueryDeviceAttribEXT(reinterpret_cast<EGLDeviceEXT>(device), EGL_VULKAN_PHYSICAL_DEVICE_ANGLE, &physicalDevice) || !physicalDevice)
-            return false;
-        return mlxVulkanDeviceIsCPU(reinterpret_cast<void*>(physicalDevice), deviceName, sizeof(deviceName));
-    }();
+    static Lock lock;
+    static EGLDisplay asked WTF_GUARDED_BY_LOCK(lock) { EGL_NO_DISPLAY };
+    static bool isCPU WTF_GUARDED_BY_LOCK(lock) { false };
+    auto display = static_cast<EGLDisplay>(mlxANGLEDisplay());
+    Locker locker { lock };
+    if (display && display != asked) {
+        asked = display;
+        isCPU = [&] {
+            EGLAttrib device = 0;
+            EGLAttrib physicalDevice = 0;
+            if (!EGL_QueryDisplayAttribEXT(display, EGL_DEVICE_EXT, &device) || !device
+                || !EGL_QueryDeviceAttribEXT(reinterpret_cast<EGLDeviceEXT>(device), EGL_VULKAN_PHYSICAL_DEVICE_ANGLE, &physicalDevice) || !physicalDevice)
+                return false;
+            return mlxVulkanDeviceIsCPU(reinterpret_cast<void*>(physicalDevice), deviceName, sizeof(deviceName));
+        }();
+    }
     if (name)
         *name = deviceName;
     return isCPU;
@@ -225,9 +284,9 @@ bool GraphicsContextGLANGLE::makeContextCurrent()
 
 void GraphicsContextGLANGLE::checkGPUStatus()
 {
-    // (The device lost: the page hears of it as webglcontextlost, and no
-    // context follows, createWebProcessGraphicsContextGL.)
-    if (mlxGPUGivenUp() && !m_contextLost)
+    // (The device lost: the page hears of it as webglcontextlost, and gets
+    // no other until the GPU is back, createWebProcessGraphicsContextGL.)
+    if ((mlxGPUGivenUp() || m_displayObj != mlxANGLEDisplay()) && !m_contextLost)
         forceContextLost();
 }
 

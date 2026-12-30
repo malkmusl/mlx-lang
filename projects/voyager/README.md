@@ -216,14 +216,14 @@ repository's), the toolchain, the commit, the user agent and where the
 profile and the cache are.</td>
 <td width="50%"><img src="screenshots/about-light.png" alt="voyager://about"><br>
 <b>voyager://about</b> (or <code>about:about</code>), the page Voyager
-starts with: its icon, version and engine.</td>
+starts with: its icon, version and engine, and how pages are composed.</td>
 </tr>
 </table>
 
 | Page | What it shows |
 | --- | --- |
 | `voyager://` | the index of Voyager's pages |
-| `voyager://about` | Voyager, its version and engine |
+| `voyager://about` | Voyager, its version and engine, and what composes pages and paints their tiles now: the graphics card or the processor, and why |
 | `voyager://version` | everything about this build, as `chrome://version` |
 | `voyager://downloads` | the downloads, with the popover's actions |
 

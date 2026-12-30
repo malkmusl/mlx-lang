@@ -243,7 +243,8 @@ extern "C" bool mlxVulkanPresenterMakeImage(void* presenter, int width, int heig
 // the rest; the whole when there are none, or too many. Waits for the copy:
 // 1 when it is done, 0 when the memory cannot be imported or the copy
 // cannot be made (the caller reads the frame instead), -1 when the device
-// is lost, or does not end the copy: the caller gives the GPU up.
+// is lost, or does not end the copy: the caller gives the GPU up; -2 when the
+// driver refused the copy as it was submitted.
 extern "C" int mlxVulkanPresenterCopy(void* presenter, uint32_t glLayout, uint32_t* layoutAfter, uint32_t* pixels, int width, int height, int stride, const int* rectangles, int rectangleCount, void (*lock)(void*), void (*unlock)(void*), void* lockContext)
 {
     auto& p = *static_cast<Presenter*>(presenter);
@@ -336,6 +337,7 @@ extern "C" int mlxVulkanPresenterCopy(void* presenter, uint32_t glLayout, uint32
     found->lastUsed = p.copies;
     VkBuffer buffer = found->buffer;
     VkResult result = VK_SUCCESS;
+    bool refused = false;
     {
         VkImageLayout layout = vulkanLayout(glLayout);
         VkCommandBufferBeginInfo begin { };
@@ -403,6 +405,7 @@ extern "C" int mlxVulkanPresenterCopy(void* presenter, uint32_t glLayout, uint32
             lock(lockContext);
             result = vkQueueSubmit(p.queue, 1, &submit, p.fence);
             unlock(lockContext);
+            refused = result != VK_SUCCESS;
             clock_gettime(CLOCK_MONOTONIC, &t1);
             if (result == VK_SUCCESS) {
                 result = vkWaitForFences(p.device, 1, &p.fence, VK_TRUE, copyWaitNanoseconds);
@@ -417,7 +420,7 @@ extern "C" int mlxVulkanPresenterCopy(void* presenter, uint32_t glLayout, uint32
         }
     }
     if (result != VK_ERROR_DEVICE_LOST && result != VK_TIMEOUT)
-        return result == VK_SUCCESS;
+        return refused ? -2 : result == VK_SUCCESS;
     // (Lost, the device has stopped, and the window's memory is free of
     // it. Not ended, the copy may still write there: it keeps its hold.)
     p.lost = true;

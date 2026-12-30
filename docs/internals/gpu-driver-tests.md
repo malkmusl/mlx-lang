@@ -317,7 +317,9 @@ and a place in the rings' work. Six native calls work on it, 80 to 85
   that could touch it; a fault loses the context that caused it alone. The
   limits a process has, the order of the ring's work with the display's
   first, the display's picture given as memory to one context, and the
-  figures of the card's work are held here too.
+  figures of the card's work are held here too. A submit there is no room
+  for is told busy at once, the display's as well: the program sleeps on its
+  own fences (test 939), never the kernel with its lock held.
 - `tests/946_kernel_card_numbers_runtime.mlx`: the same calls with sizes,
   offsets, addresses and counts at the ends of 31, 32, 63 and 64 bits:
   refused or right, with nothing left behind. Two processors whose clocks are
