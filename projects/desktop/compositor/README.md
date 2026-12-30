@@ -1214,6 +1214,24 @@ frame where it took 21, the top bar committing 1.3 ms where it took 22, a
 maximized window committing 16 ms where it took 42, the whole screen 6 ms
 where it took 32, the bar's blur made anew 4.4 ms where it took 21.
 
+A kept blur reads what is drawn before its surface and nothing else, so
+damage that is a surface's own pixels (a terminal's line) takes nothing
+of that surface's blur, nor of the blur of a surface drawn before it, and
+the part of one blur that is drawn again widens only the blurs drawn
+after it. (Two blurred windows one over the other used to take a part
+for each other's part, round after round, until the damage was all of
+both: a character typed into a maximized terminal with another terminal
+behind it composed the whole 1920 by 1080 output, 33 ms a frame and 508
+ms of processor time a second in a nested session at 17 characters a
+second on a busy machine. It now composes the line and the title bar's
+strip above it, 1920 by 62, at 14 to 17 ms a frame and 122 ms a second.
+`tests/268_compositor_damage_runtime.mlx` types into such a pair and
+holds the damage to the line's surroundings and the frame to the one
+composed from scratch.) What is left of that frame is the title bar: a
+translucent bar's blur is not kept by the processor's renderer, so damage
+within the blur's reach of a bar takes the whole bar and blurs it anew,
+and a terminal's first lines are within that reach.
+
 A client says what its commit changed (`wl_surface.damage`,
 `damage_buffer`), and the CPU renderer takes it at its word when the
 buffer is the size of the one before and no viewport scales it: only that
