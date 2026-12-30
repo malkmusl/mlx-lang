@@ -6989,14 +6989,17 @@ where the code departs from RT 6.1 to 6.3 and why).
   of a busy program, some killed while they read: no copy said to be
   whole is a mixture; without the word's second look the test fails), 992
   (killed at any moment, crashed in a task, forked, fuller than its
-  tables; mode 0400 and another user refused);
+  tables; mode 0400 and another user refused; its picture written over
+  while it works);
   `tools/check_codemap_tasks.sh` (the text, a ring of waits, `.mlx_tasks`
   of a program that does not run); `tools/check_observatory.sh`'s last
   part (the view, by clicks).
 - **Not shown to hold**: nothing of it has run on brixOS (it compiles:
-  std, 992, `mlx-codemap`, Observatory). The same user can change the
-  Linux file's mode and write into it; the program's own mapping cannot
-  be kept from that, and the reader checks every number it uses. A ring
+  std, 992, `mlx-codemap`, Observatory). On Linux "a reader cannot write into it" holds for
+  what maps it as `std.taskwatch` does and for other users, not for a
+  process of the same user that changes the file's mode: that one can
+  spoil the picture (no number in it leads the program or a reader out of
+  its tables, 992) and end the program by cutting the file short. A ring
   is looked for along the first holder that waits itself, so one through
   the second reader of a RwLock is not found.
 

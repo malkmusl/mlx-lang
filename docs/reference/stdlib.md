@@ -2784,10 +2784,14 @@ its sequence word did not change meanwhile, so the program waits for
 nobody. The shared memory is brixOS's memory object behind the node
 `/temporary/mlx/tasks/PROGRAM-PID`, on Linux a file in
 `$XDG_RUNTIME_DIR/mlx/tasks` that only the user may read (the superuser
-too, as every file). `tests/990_task_watch_runtime.mlx` reads a known tree
+too, as every file). A handle on brixOS has no right to write; on Linux
+the same user could change the file's mode and write into it, which spoils
+the picture, and no number in it leads the program or a reader out of its
+tables. `tests/990_task_watch_runtime.mlx` reads a known tree
 of tasks, waits and locks from another process, `991_task_watch_readers`
 holds readers that come, go and are killed to whole records of a busy
-program, `992_task_watch_ends` kills, crashes and forks the program;
+program, `992_task_watch_ends` kills, crashes and forks the program and writes over
+its picture;
 `tools/check_codemap_tasks.sh` holds the printed text to the same.
 
 ## URIs (`std.uri`)
