@@ -371,6 +371,7 @@ in_std() {
 refused e7008_task_global
 refused e7008_reduce_combine
 refused e7008_address_ways
+refused e7008_atomic_const_view
 refused e7008_shared_parts
 refused e7012_foreign_call
 in_std e7008_task_std_global task x86_64-linux "std/src/diagnostics.mlx frameCount" "std/src/diagnostics.mlx frameStarted"
