@@ -385,6 +385,7 @@ refused e7008_threadlocal_address
 refused e7008_hook_variable
 refused e7008_reduce_combine
 refused e7008_address_ways
+refused e7008_written_through_address
 refused e7008_reached_ways
 refused e7008_atomic_const_view
 refused e7008_shared_parts
@@ -393,6 +394,7 @@ refused e7012_foreign_call
 in_std e7008_task_std_global task x86_64-linux "std/src/diagnostics.mlx frameCount" "std/src/diagnostics.mlx frameStarted"
 in_std e7008_task_std_global task x86_64-brixos "std/src/diagnostics.mlx frameCount" "std/src/diagnostics.mlx frameStarted"
 runs globals_never_written_runtime
+runs read_through_address_runtime
 runs shared_under_lock_runtime
 runs std_libraries_runtime
 warned w6002_regime_unreachable

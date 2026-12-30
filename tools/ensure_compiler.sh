@@ -1546,7 +1546,7 @@ reads_blocks() {
 # fixture.
 runs_tasks() {
     local probe fixture place output works=1
-    passes_tests "$1" threads/task_captures_runtime threads/task_owns_moved_capture_runtime threads/task_local_mutex_runtime threads/tagged_union_check_runtime threads/globals_never_written_runtime threads/task_generic_runtime || return 1
+    passes_tests "$1" threads/task_captures_runtime threads/task_owns_moved_capture_runtime threads/task_local_mutex_runtime threads/tagged_union_check_runtime threads/globals_never_written_runtime threads/read_through_address_runtime threads/task_generic_runtime || return 1
     probe=$(mktemp -d mlx-out/probe.XXXXXX)
     "$1" --quiet --target=x86_64-brixos tests/threads/task_allocates_runtime.mlx -o "$probe/allocates" > /dev/null 2>&1 || works=0
     rm -rf -- "$probe"
@@ -1560,7 +1560,10 @@ runs_tasks() {
         "e6002_regime.mlx:12:18: error: MLX-E6002: this program runs tasks" \
         "e7008_address_ways.mlx:36:35: error: MLX-E7008: task \`tests/threads/e7008_address_ways.mlx:36:task\` reaches global \`places\`, which holds the address of \`listed\`" \
         "e7008_shared_parts.mlx:23:21: error: MLX-E7008: task \`tests/threads/e7008_shared_parts.mlx:32:task\` reaches global \`slots\`" \
-        "e7008_threadlocal_address.mlx:29:10: error: MLX-E7008: task \`tests/threads/e7008_threadlocal_address.mlx:50:task\` leaves an address in the threadlocal \`last\`" \
+        "e7008_threadlocal_address.mlx:37:10: error: MLX-E7008: task \`tests/threads/e7008_threadlocal_address.mlx:61:task\` leaves an address in the threadlocal \`last\`" \
+        "e7008_threadlocal_address.mlx:87:21: error: MLX-E7008: task \`tests/threads/e7008_threadlocal_address.mlx:81:task\` leaves an address in the threadlocal \`seat\`" \
+        "e7008_written_through_address.mlx:44:34: error: MLX-E7008: task \`tests/threads/e7008_written_through_address.mlx:44:task\` reaches global \`pair\`" \
+        "e7008_atomic_const_view.mlx:15:35: error: MLX-E7008: task \`tests/threads/e7008_atomic_const_view.mlx:15:task\` reaches global \`counted\`" \
         "e7008_hook_variable.mlx:11:29: error: MLX-E7008: task \`tests/threads/e7008_hook_variable.mlx:14:task\` reaches global \`count\`" \
         "e7012_foreign_call.mlx:10:45: error: MLX-E7012: task \`tests/threads/e7012_foreign_call.mlx:15:task\` reaches the extern \`abs\`" \
         "e7015_turn_in_scope.mlx:21:19: error: MLX-E7015: \`std.turns.turn\` releases this thread's arena"; do

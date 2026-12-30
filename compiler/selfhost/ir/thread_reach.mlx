@@ -27,6 +27,7 @@ const thread_check = @import("./thread_check.mlx")
 const diagnostic = @import("../diagnostic.mlx")
 const types_store = @import("../sema/types/store.mlx")
 const borrow_types = @import("../sema/borrow_types.mlx")
+const aggregate_copy = @import("./lowering/aggregate_copy.mlx")
 const symbols_store = @import("../sema/symbols/store.mlx")
 const symbol_module = @import("../sema/symbols/symbol.mlx")
 const block_table = @import("../sema/block_table.mlx")
@@ -58,15 +59,17 @@ pub const Access = struct {
     base: usize
 }
 
-// The instruction `at` of `function` stores an address in the `threadlocal`
-// whose symbol is `symbol`, or hands on the address of one that is an
-// address; `base` made the variable's own.
+// The instruction `base` of `function` makes the address of the
+// `threadlocal` whose symbol is `symbol`, which may hold addresses; `at`
+// leaves one there through it, outside `unsafe` (NONE: none does;
+// UNASKED: not looked for yet).
 pub const Kept = struct {
     function: usize
     symbol: usize
     at: usize
     base: usize
 }
+const UNASKED: usize = 18446744073709551614
 
 const Function = struct {
     // Whether the program has it.
@@ -79,6 +82,9 @@ const Function = struct {
     // Of an `extern` function, the program's own that is exported under
     // its name; NONE for any other.
     own: usize
+    // The instruction it begins with (its label); NONE for one the program
+    // has no body of.
+    start: usize
     firstEdge: usize
     edgeCount: usize
     firstAccess: usize
@@ -127,6 +133,8 @@ pub const Program = struct {
     edges: vector.Vector
     accesses: vector.Vector
     kept: vector.Vector
+    // The parameters already looked at in this question (writes).
+    asked: vector.Vector
     // The functions whose address is a value, each once for each type.
     values: vector.Vector
     // The functions reached, in the order they were found.
@@ -171,6 +179,7 @@ pub fn read(ir: *lir.Lir, types: *types_store.Store, symbols: *symbols_store.Sto
             .edges = vector.Vector.init(allocator, @sizeOf(Edge), @alignOf(Edge), 256),
             .accesses = vector.Vector.init(allocator, @sizeOf(Access), @alignOf(Access), 256),
             .kept = vector.Vector.init(allocator, @sizeOf(Kept), @alignOf(Kept), 1),
+            .asked = vector.Vector.init(allocator, @sizeOf(usize), @alignOf(usize), 1),
             .values = vector.Vector.init(allocator, @sizeOf(lir.FunctionValue), @alignOf(lir.FunctionValue), 64),
             .queue = @ptrCast([*]usize, queue_memory),
             .reached = 0,
@@ -180,7 +189,7 @@ pub fn read(ir: *lir.Lir, types: *types_store.Store, symbols: *symbols_store.Sto
         }
         var symbol: usize = 0
         while symbol < function_count {
-            program.functions[symbol] = Function.{ .lives = false, .entry = false, .ends = false, .own = lir.NONE, .firstEdge = 0, .edgeCount = 0, .firstAccess = 0, .accessCount = 0, .pass = 0, .caller = lir.NONE, .through = lir.NONE }
+            program.functions[symbol] = Function.{ .lives = false, .entry = false, .ends = false, .own = lir.NONE, .start = lir.NONE, .firstEdge = 0, .edgeCount = 0, .firstAccess = 0, .accessCount = 0, .pass = 0, .caller = lir.NONE, .through = lir.NONE }
             symbol += 1
         }
         var entry: usize = 0
@@ -190,8 +199,9 @@ pub fn read(ir: *lir.Lir, types: *types_store.Store, symbols: *symbols_store.Sto
             entry += 1
         }
         readVariables(&program, global_count)
-        readFunctions(&program)
+        findFunctions(&program)
         bindImports(&program)
+        readFunctions(&program)
         followLinks(&program)
         readValues(&program)
         return program
@@ -248,18 +258,27 @@ fn isShared(program: *Program, type_id: usize, depth: usize) -> bool {
 // The type of what the address `value` names in the variable it leads to,
 // member by member and element by element; 0 where that is not known.
 fn partOf(program: *Program, value: usize) -> usize {
+    const base = thread_check.addressBase(program.*.ir, value)
+    return if base == lir.NONE || base >= lir.instCount(program.*.ir) { 0 } else { partIn(program, value, base, variableType(program, base)) }
+}
+
+// The type of the variable whose address the instruction makes; 0 for any
+// other.
+fn variableType(program: *Program, base: usize) -> usize {
+    const inst = lir.getInst(program.*.ir, base)
+    var symbol = lir.NONE
+    if inst.opcode == lir.Opcode.global_address { symbol = lir.getGlobal(program.*.ir, inst.arg0).symbolIndex }
+    if inst.opcode == lir.Opcode.tls_address { symbol = lir.threadLocalAt(program.*.ir, inst.arg0) }
+    return if symbol == lir.NONE { 0 } else { symbols_store.Store.get(program.*.symbols, symbol).*.typeId }
+}
+
+// The type of what `value` names, an address made of the one of a `whole`
+// that `base` is; 0 where that is not known.
+fn partIn(program: *Program, value: usize, base: usize, whole_type: usize) -> usize {
+    if value == base { return whole_type }
     const ir = program.*.ir
     const inst = lir.getInst(ir, value)
-    if inst.opcode == lir.Opcode.global_address {
-        const symbol = lir.getGlobal(ir, inst.arg0).symbolIndex
-        return if symbol == lir.NONE { 0 } else { symbols_store.Store.get(program.*.symbols, symbol).*.typeId }
-    }
-    if inst.opcode == lir.Opcode.tls_address {
-        const symbol = lir.threadLocalAt(ir, inst.arg0)
-        return if symbol == lir.NONE { 0 } else { symbols_store.Store.get(program.*.symbols, symbol).*.typeId }
-    }
-    if inst.arg0 == lir.NONE || inst.arg0 >= lir.instCount(ir) { return 0 }
-    const outer = partOf(program, inst.arg0)
+    const outer = partIn(program, inst.arg0, base, whole_type)
     if inst.opcode != lir.Opcode.gep || outer == 0 { return outer }
     const whole = types_store.Store.get(program.*.types, outer)
     if whole.*.kind == types_store.Kind.array { return if inst.arg2 == types_store.Store.sizeOf(program.*.types, whole.*.lhs) { whole.*.lhs } else { 0 } }
@@ -345,7 +364,207 @@ fn touch(program: *Program, function: usize, used: usize, address: usize, how: u
     // or into an inline function's body.)
     if variableAt(program, global).*.partly && isShared(program, partOf(program, address), 0) { return }
     const base = thread_check.addressBase(program.*.ir, address)
-    access(program, function, global, if how == TAKES && lir.sourceOf(program.*.ir, base) != lir.NONE { base } else { used }, base, how, starting)
+    var done = how
+    if how == TAKES && !starting && !variableAt(program, global).*.free && !variableAt(program, global).*.written {
+        // (Nothing has written it so far, and through this address nobody
+        // does either: a read.)
+        program.*.asked.length = 0
+        if writes(program, functionAt(program, function).*.start, base, variableType(program, base), false) == lir.NONE { done = READS }
+    }
+    access(program, function, global, if done == TAKES && lir.sourceOf(program.*.ir, base) != lir.NONE { base } else { used }, base, done, starting)
+}
+
+// An address and where it goes in its function: `made`, the instruction
+// that makes it (or the parameter it is given as), then the slots of the
+// frame that hold it (`const seat = &seats[0]` stores it in one, and each
+// `seat` loads it), each with the type of what the address there names.
+const MOST_PLACES: usize = 8
+const Followed = struct {
+    made: usize
+    types: [MOST_PLACES]usize
+    slots: [MOST_PLACES]usize
+    count: usize
+    // Which writes count: of an address alone that is no constant (what is
+    // left in a `threadlocal`), or every one.
+    addresses: bool
+}
+
+// Whether `value` is the address followed, or one made of it; and the type
+// of what it names (of the whole where the part is not known).
+fn leads(program: *Program, followed: *const Followed, value: usize) -> (bool, usize) {
+    const ir = program.*.ir
+    if value == lir.NONE || value >= lir.instCount(ir) { return (false, 0) }
+    const base = thread_check.addressBase(ir, value)
+    if base == lir.NONE || base >= lir.instCount(ir) { return (false, 0) }
+    var whole = lir.NONE
+    if base == followed.*.made { whole = followed.*.types[0] } else if lir.getInst(ir, base).opcode == lir.Opcode.load {
+        var at: usize = 1
+        while at < followed.*.count {
+            if followed.*.slots[at] == lir.getInst(ir, base).arg0 { whole = followed.*.types[at] }
+            at += 1
+        }
+    }
+    if whole == lir.NONE { return (false, 0) }
+    const part = partIn(program, value, base, whole)
+    return (true, if part == 0 { whole } else { part })
+}
+
+// Whether `value` is the address of a slot the followed address lies in:
+// whoever has it may come to the other.
+fn ofSlot(program: *Program, followed: *const Followed, value: usize) -> bool {
+    if followed.*.count == 1 || value == lir.NONE || value >= lir.instCount(program.*.ir) { return false }
+    const base = thread_check.addressBase(program.*.ir, value)
+    var at: usize = 1
+    while at < followed.*.count {
+        if followed.*.slots[at] == base { return true }
+        at += 1
+    }
+    return false
+}
+
+// Whether a write of what `type_id` is asked about.
+fn matters(program: *Program, followed: *const Followed, type_id: usize) -> bool {
+    return if followed.*.addresses { type_id == 0 || (borrow_types.holdsAddress(program.*.types, type_id) && types_store.Store.classOf(program.*.types, type_id) == types_store.CLASS_LOCAL) } else { !isShared(program, type_id, 0) }
+}
+
+// Whether the followed address, or one made of it that matters, or the
+// address of a slot it lies in, is `value`.
+fn handsOn(program: *Program, followed: *const Followed, value: usize) -> bool {
+    const held = leads(program, followed, value)
+    return ofSlot(program, followed, value) || (held.0 && matters(program, followed, held.1))
+}
+
+// Whether an address handed on as a value of the type leaves none in a
+// `threadlocal`: a `const` one is stored through inside `unsafe` alone,
+// which that rule accepts. (Of a variable's it says nothing: an atomic
+// writes through it too, and so does a cast; those are followed.)
+fn onlyRead(followed: *const Followed, types: *types_store.Store, type_id: usize) -> bool {
+    if !followed.*.addresses || type_id == 0 || type_id == lir.NONE { return false }
+    const value = types_store.Store.get(types, type_id)
+    if value.*.kind == types_store.Kind.optional && borrow_types.isAddressAlone(types, type_id) { return onlyRead(followed, types, value.*.lhs) }
+    return (value.*.kind == types_store.Kind.pointer || value.*.kind == types_store.Kind.many_pointer || value.*.kind == types_store.Kind.slice) && value.*.flags & types_store.FLAG_CONSTANT != 0
+}
+
+// Whether the parameter is a struct, a union or an array given by value,
+// which the callee has where it lies and only reads (one that is given up
+// is not: whoever has it drops it there).
+fn byValue(types: *types_store.Store, type_id: usize) -> bool {
+    if type_id == 0 || type_id == lir.NONE { return false }
+    return types_store.Store.get(types, type_id).*.copyability == types_store.Copyability.copyable && aggregate_copy.isMemoryType(types, type_id)
+}
+
+// The parameter the function `called` has its argument word `position` as;
+// NONE where the program has no body of it.
+fn parameterAt(program: *Program, called: usize, position: usize) -> usize {
+    const symbol = bodyOf(program, called)
+    if !lives(program, symbol) { return lir.NONE }
+    var at = functionAt(program, symbol).*.start + 1
+    while at < lir.instCount(program.*.ir) {
+        const inst = lir.getInst(program.*.ir, at)
+        if inst.opcode == lir.Opcode.label && inst.arg0 != lir.NONE { return lir.NONE }
+        if inst.opcode == lir.Opcode.param && inst.arg0 == position { return at }
+        at += 1
+    }
+    return lir.NONE
+}
+
+// Whether a write that counts is made through the address the call gives
+// as its argument word `position`, by the callee or by one it calls.
+fn givenAway(program: *Program, followed: *const Followed, called: usize, position: usize, type_id: usize) -> bool {
+    const parameter = parameterAt(program, called, position)
+    if parameter == lir.NONE { return true }
+    const inst = lir.getInst(program.*.ir, parameter)
+    if inst.flags & lir.FLAG_RETURN_SLOT != 0 { return true }
+    if byValue(program.*.types, inst.typeId) || onlyRead(followed, program.*.types, inst.typeId) { return false }
+    // (A number made of the address: nobody knows where it goes.)
+    if inst.typeId == lir.NONE || !borrow_types.isAddressAlone(program.*.types, inst.typeId) { return true }
+    var at: usize = 0
+    while at < program.*.asked.length {
+        if unsafe { @ptrCast(*usize, vector.Vector.at(program.*.asked, at)).* } == parameter { return false }
+        at += 1
+    }
+    unsafe { const added = vector.Vector.appendAt(&program.*.asked, @ptrCast([*]const u8, &parameter)) }
+    return writes(program, functionAt(program, bodyOf(program, called)).*.start, parameter, type_id, followed.*.addresses) != lir.NONE
+}
+
+// The instruction that writes, in the function that begins at `start`,
+// through the address `made` makes of something of the type, or hands the
+// address on to where that may be done; NONE where it is only read
+// through. (`addresses`: Followed.)
+fn writes(program: *Program, start: usize, made: usize, type_id: usize, addresses: bool) -> usize {
+    const ir = program.*.ir
+    var followed: Followed = undefined
+    followed.made = made
+    followed.types[0] = type_id
+    followed.count = 1
+    followed.addresses = addresses
+    const outermost = lir.getInst(ir, made).opcode == lir.Opcode.tls_address
+    var known: usize = 0
+    // (A slot found late may have been loaded further up, in a loop.)
+    while known != followed.count {
+        known = followed.count
+        var at = start + 1
+        while at < lir.instCount(ir) {
+            const inst = lir.getInst(ir, at)
+            if inst.opcode == lir.Opcode.label && inst.arg0 != lir.NONE { break }
+            if writesAt(program, &followed, inst) && !(outermost && insideUnsafe(program, at)) { return at }
+            at += 1
+        }
+    }
+    return lir.NONE
+}
+
+fn writesAt(program: *Program, followed: *Followed, inst: lir.Inst) -> bool {
+    const ir = program.*.ir
+    const op = inst.opcode
+    if op == lir.Opcode.store || op == lir.Opcode.atomic_store || op == lir.Opcode.atomic_rmw || op == lir.Opcode.cmpxchg {
+        const value = if op == lir.Opcode.cmpxchg { inst.arg2 } else { inst.arg1 }
+        const into = leads(program, followed, inst.arg0)
+        if into.0 && matters(program, followed, into.1) && !(followed.*.addresses && stays(program, value, 0)) { return true }
+        if !handsOn(program, followed, value) { return false }
+        const place = lir.getInst(ir, inst.arg0)
+        if op != lir.Opcode.store || inst.flags & lir.FLAG_BLOCK != 0 || place.opcode != lir.Opcode.alloca || place.arg0 != lir.NONE || ofSlot(program, followed, value) { return true }
+        var at: usize = 1
+        while at < followed.*.count {
+            if followed.*.slots[at] == inst.arg0 { return false }
+            at += 1
+        }
+        if followed.*.count == MOST_PLACES { return true }
+        followed.*.slots[followed.*.count] = inst.arg0
+        followed.*.types[followed.*.count] = leads(program, followed, value).1
+        followed.*.count += 1
+        return false
+    }
+    if op == lir.Opcode.mem_copy {
+        const into = leads(program, followed, inst.arg0)
+        if into.0 && matters(program, followed, into.1) && !(followed.*.addresses && (inConstant(program, inst.arg1) || literalStays(program, inst.arg1, into.1))) { return true }
+        return ofSlot(program, followed, inst.arg0) || ofSlot(program, followed, inst.arg1)
+    }
+    if op == lir.Opcode.direct_call {
+        var at: usize = 0
+        while at < inst.arg2 {
+            const given = lir.getExtra(ir, inst.arg1 + at)
+            const held = leads(program, followed, given)
+            if ofSlot(program, followed, given) || (held.0 && matters(program, followed, held.1) && givenAway(program, followed, inst.arg0, at, held.1)) { return true }
+            at += 1
+        }
+        return false
+    }
+    if op == lir.Opcode.call || op == lir.Opcode.syscall || op == lir.Opcode.external || op == lir.Opcode.clone_thread || op == lir.Opcode.tuple_literal {
+        const first = if op == lir.Opcode.clone_thread || op == lir.Opcode.tuple_literal { inst.arg0 } else { inst.arg1 }
+        const count = if op == lir.Opcode.clone_thread || op == lir.Opcode.tuple_literal { inst.arg1 } else { inst.arg2 }
+        if op == lir.Opcode.tuple_literal && inst.flags & lir.FLAG_BLOCK == 0 && onlyRead(followed, program.*.types, inst.typeId) { return false }
+        var at: usize = 0
+        while at < count {
+            if handsOn(program, followed, lir.getExtra(ir, first + at)) { return true }
+            at += 1
+        }
+        return false
+    }
+    if op == lir.Opcode.ret || op == lir.Opcode.ret_slice || op == lir.Opcode.ret_error_union { return inst.flags & lir.FLAG_RETURN_SLOT == 0 && !onlyRead(followed, program.*.types, inst.typeId) && handsOn(program, followed, inst.arg0) }
+    // (An address that is counted with: touch.)
+    if op == lir.Opcode.add || op == lir.Opcode.sub || op == lir.Opcode.mul || op == lir.Opcode.bit_and || op == lir.Opcode.bit_or || op == lir.Opcode.bit_xor || op == lir.Opcode.shl || op == lir.Opcode.shr { return !followed.*.addresses && (handsOn(program, followed, inst.arg0) || handsOn(program, followed, inst.arg1)) }
+    return op == lir.Opcode.aggregate_copy && ofSlot(program, followed, inst.arg0)
 }
 
 // Whether what the instruction makes is there as long as the program: null
@@ -428,32 +647,28 @@ fn literalStays(program: *Program, source: usize, type_id: usize) -> bool {
     return true
 }
 
-// The instruction `used` stores something in the memory at `address`
-// (`stay`: what stays as long as the program; `source`: a copy of what
-// lies there), or (`taken`) hands that address on. Noted where it lies in a `threadlocal` and is an address of
-// no memory class: the place outlives a task on its worker, and what a
-// task has an address of need not.
-fn keep(program: *Program, function: usize, used: usize, address: usize, stay: bool, source: usize, taken: bool) -> void {
-    const ir = program.*.ir
-    if stay || ir.*.threads.*.locals.length == 0 || address == lir.NONE || address >= lir.instCount(ir) { return }
-    const base = thread_check.addressBase(ir, address)
-    if base == lir.NONE || base >= lir.instCount(ir) || lir.getInst(ir, base).opcode != lir.Opcode.tls_address { return }
-    const symbol = lir.threadLocalAt(ir, lir.getInst(ir, base).arg0)
+// The instruction `base` makes the address of a `threadlocal`: noted where
+// that may hold an address of no memory class. The place outlives a task
+// on its worker, and what a task has an address of need not.
+fn keep(program: *Program, function: usize, base: usize, offset: usize) -> void {
+    const symbol = lir.threadLocalAt(program.*.ir, offset)
     if symbol == lir.NONE { return }
-    var part = partOf(program, address)
-    if part == 0 { part = symbols_store.Store.get(program.*.symbols, symbol).*.typeId }
-    if taken && !borrow_types.isAddressAlone(program.*.types, part) { return }
-    if source != lir.NONE && literalStays(program, source, part) { return }
-    if !borrow_types.holdsAddress(program.*.types, part) || types_store.Store.classOf(program.*.types, part) != types_store.CLASS_LOCAL { return }
-    const value = Kept.{ .function = function, .symbol = symbol, .at = used, .base = base }
+    const type_id = symbols_store.Store.get(program.*.symbols, symbol).*.typeId
+    if !borrow_types.holdsAddress(program.*.types, type_id) || types_store.Store.classOf(program.*.types, type_id) != types_store.CLASS_LOCAL { return }
+    const value = Kept.{ .function = function, .symbol = symbol, .at = UNASKED, .base = base }
     unsafe { const added = vector.Vector.appendAt(&program.*.kept, @ptrCast([*]const u8, &value)) }
 }
 
 pub fn keptAt(program: *Program, index: usize) -> *Kept { unsafe { return @ptrCast(*Kept, vector.Vector.at(program.*.kept, index)) } }
 
-// Whether the entry asked last reaches the store, outside `unsafe`.
-pub fn keeps(program: *Program, value: *const Kept) -> bool {
-    return functionAt(program, value.*.function).*.pass == program.*.pass && !insideUnsafe(program, value.*.at) && !insideUnsafe(program, value.*.base)
+// Whether the entry asked last reaches code that leaves an address there.
+pub fn keeps(program: *Program, value: *Kept) -> bool {
+    if functionAt(program, value.*.function).*.pass != program.*.pass || insideUnsafe(program, value.*.base) { return false }
+    if value.*.at == UNASKED {
+        program.*.asked.length = 0
+        value.*.at = writes(program, functionAt(program, value.*.function).*.start, value.*.base, variableType(program, value.*.base), true)
+    }
+    return value.*.at != lir.NONE
 }
 
 // The instruction `at` uses the variable through the address `base` makes.
@@ -481,6 +696,18 @@ fn ofHooks(program: *Program, global: usize) -> bool {
 // hooks.
 pub fn callsHook(program: *Program, function: usize) -> bool { return program.*.ownHooks && thread_table.callsOwnHooks(modulePathOf(program, function)) }
 
+fn findFunctions(program: *Program) -> void {
+    var index: usize = 0
+    while index < lir.instCount(program.*.ir) {
+        const inst = lir.getInst(program.*.ir, index)
+        if inst.opcode == lir.Opcode.label && inst.arg0 != lir.NONE && inst.arg0 < program.*.functionCount {
+            functionAt(program, inst.arg0).*.lives = true
+            functionAt(program, inst.arg0).*.start = index
+        }
+        index += 1
+    }
+}
+
 fn readFunctions(program: *Program) -> void {
     const ir = program.*.ir
     const count = lir.instCount(ir)
@@ -494,7 +721,6 @@ fn readFunctions(program: *Program) -> void {
         if inst.opcode == lir.Opcode.label && inst.arg0 != lir.NONE && inst.arg0 < program.*.functionCount {
             function = inst.arg0
             const record = functionAt(program, function)
-            record.*.lives = true
             record.*.firstEdge = program.*.edges.length
             record.*.firstAccess = program.*.accesses.length
             const symbol = lir.getSymbol(ir, function)
@@ -523,6 +749,10 @@ fn readInstruction(program: *Program, function: usize, index: usize, inst: lir.I
         touch(program, function, index, inst.arg0, READS, starting)
         return
     }
+    if op == lir.Opcode.tls_address {
+        keep(program, function, index, inst.arg0)
+        return
+    }
     if starting && op == lir.Opcode.store {
         const holder = variableOf(program, inst.arg0)
         const held = variableOf(program, inst.arg1)
@@ -531,14 +761,12 @@ fn readInstruction(program: *Program, function: usize, index: usize, inst: lir.I
     if op == lir.Opcode.store || op == lir.Opcode.atomic_store || op == lir.Opcode.atomic_rmw || op == lir.Opcode.cmpxchg {
         touch(program, function, index, inst.arg0, WRITES, starting)
         touch(program, function, index, inst.arg1, TAKES, starting)
-        if op != lir.Opcode.atomic_rmw { keep(program, function, index, inst.arg0, stays(program, if op == lir.Opcode.cmpxchg { inst.arg2 } else { inst.arg1 }, 0), lir.NONE, false) }
         if op == lir.Opcode.cmpxchg { touch(program, function, index, inst.arg2, TAKES, starting) }
         return
     }
     if op == lir.Opcode.mem_copy {
         touch(program, function, index, inst.arg0, WRITES, starting)
         touch(program, function, index, inst.arg1, READS, starting)
-        keep(program, function, index, inst.arg0, inConstant(program, inst.arg1), inst.arg1, false)
         return
     }
     // (An address that is counted with is a number from there on, and what
@@ -580,7 +808,6 @@ fn readInstruction(program: *Program, function: usize, index: usize, inst: lir.I
         var at: usize = 0
         while at < inst.arg2 {
             touch(program, function, index, lir.getExtra(ir, inst.arg1 + at), TAKES, starting)
-            keep(program, function, index, lir.getExtra(ir, inst.arg1 + at), false, lir.NONE, true)
             at += 1
         }
         return
