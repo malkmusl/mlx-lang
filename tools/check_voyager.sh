@@ -1255,8 +1255,9 @@ echo "ok   typing into text areas of a generic family and of -webkit-body and a 
 # leaves it and the sidebar starts folded (the page 972 wide, not 800). On
 # the test host alone (no output described: the screen is the window's
 # size) the window made 1300 x 800 is told to the page, kept in
-# voyager.conf, and the size Voyager starts with the next time. What is
-# no address is refused before a window opens.
+# voyager.conf, and the size Voyager starts with the next time (not the
+# size of a maximized window); a press is told its place in the window
+# (event.screenX), the sidebar open or folded. What is no address is refused before a window opens.
 facts_of() { grep -o "window-facts $2 $3 .*" "$1" | to_end head -1 | sed "s/^window-facts $2 $3 //"; }
 write_runner "$work/voyager-window" window.html
 {
@@ -1309,6 +1310,18 @@ told=$(facts_of "$log" 0 head)
 told=$(facts_of "$log" 1 resize)
 [[ "$told" == "inner 1080x760 outer 1300x800 screen 1300x800 free 1300x800 "* ]] || { cat "$log" >&2; fail "the window made 1300x800: the page is told \"$told\""; }
 grep -qx "window = 1300x800" "$work/window-config/mlx/voyager.conf" || fail "the window's size (1300x800) is not kept in voyager.conf"
+# A press is told where it is in the page and in the window, with the
+# sidebar open and once it is folded (Ctrl+Shift+B); and a window that is
+# maximized when it closes keeps the size it had before.
+printf 'wait 4000\npointer 400 300\npress 272\nrelease 272\nwait 500\ndown 29\ndown 42\ndown 48\nup 48\nup 42\nup 29\nwait 1500\npress 272\nrelease 272\nwait 500\nmaximize 1700 1000\nwait 1500\nclose\n' > "$work/window-press.script"
+run_on_host window-press "$work/window-press.script" "$work/voyager-window"
+log=$work/voyager.log
+for told in "at 180,260 on the screen 400,300" "at 352,260 on the screen 400,300"; do
+    grep -q "window-facts 1 press $told$" "$log" || { cat "$log" >&2; fail "a press is not told $told"; }
+done
+[[ $(facts_of "$log" 1 resize) != "" ]] && grep -q "window-facts 1 resize inner [0-9]*x960 outer 1700x1000 " "$log" || { cat "$log" >&2; fail "the maximized window (1700x1000) is not told to the page"; }
+grep -qx "window = 1300x800" "$work/window-config/mlx/voyager.conf" || fail "voyager.conf keeps the size of a maximized window: $(grep window "$work/window-config/mlx/voyager.conf")"
+echo "ok   a press is told its place in the window, the sidebar open or folded; a maximized window's size is not kept"
 printf 'wait 3000\nclose\n' > "$work/window-again.script"
 run_on_host window-again "$work/window-again.script" "$work/voyager-window"
 log=$work/voyager.log

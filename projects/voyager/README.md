@@ -48,17 +48,19 @@ Closing the last tab closes the window.
 ## The window
 
 The window opens 1440 by 900, smaller where the desktop leaves it less,
-and the next time at the size it was last given: `window = 1680x1000` in
-`~/.config/mlx/voyager.conf` (`--size WIDTHxHEIGHT` asks for one size
-this once). Where it is too narrow to leave a page 1000 pixels beside
-the open sidebar, the sidebar starts folded.
+and the next time at the size it was last given (maximized, the size it
+had before): `window = 1680x1000` in `~/.config/mlx/voyager.conf`
+(`--size WIDTHxHEIGHT` asks for one size this once). Where it is too
+narrow to leave a page 1000 pixels beside the open sidebar, the sidebar
+starts folded.
 
 A page is told a desktop browser's window from its first script on: the
 first page is loaded when the compositor has given the window its size,
 `innerWidth` is the page's, `outerWidth` the window's, `screen.width`
 and `screen.availWidth` the output's and the part of it the desktop
-leaves to windows (std.ui.host's `screen`), and the pointer is a mouse
-(`hover`, `pointer: fine`). Sites that send what is narrow or touched to
+leaves to windows (std.ui.host's `screen`), a press's `screenX` its place
+in the window (no program is told where on the screen its window is), and
+the pointer is a mouse (`hover`, `pointer: fine`). Sites that send what is narrow or touched to
 their pages for telephones so send Voyager their desktop's
 ([`projects/webkit/PORT.md`](../webkit/PORT.md), "What a page is told of
 its window"; `tools/check_voyager.sh`, part 28). The pictures on this

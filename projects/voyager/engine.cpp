@@ -528,7 +528,7 @@ struct Engine {
     // when the window has its first size (engineBegin).
     FloatRect window;
     FloatRect pageInWindow;
-    String firstTarget;
+    CString firstTarget;
     int firstTab { 0 };
     bool dark { false };
     // Forced dark allowed: a page painted dark on a dark desktop, where
@@ -936,13 +936,13 @@ void enginePlace(Engine* engine, const int* facts)
 // The page Voyager was started with, once (VoyagerEngine's begin).
 void engineBegin(Engine* engine)
 {
-    String target = std::exchange(engine->firstTarget, String());
+    CString target = std::exchange(engine->firstTarget, CString());
     Tab* tab = tabOf(engine, std::exchange(engine->firstTab, 0));
     if (!tab || target.isNull())
         return;
     if (engine->trace)
         fprintf(stderr, "voyager: first load at %dx%d in a window of %dx%d\n", engine->size.width(), engine->size.height(), static_cast<int>(engine->window.width()), static_cast<int>(engine->window.height()));
-    loadInto(tab, target.utf8().data());
+    loadInto(tab, target.data());
 }
 
 // One turn of WebCore's loop (timers, loads, tasks: every tab's); 1 when
@@ -1165,6 +1165,8 @@ void enginePointer(Engine* engine, int kind, int x, int y, int button, unsigned 
     if (!tab)
         return;
     IntPoint position(x, y);
+    // (event.screenX: the page's place in the window added.)
+    IntPoint onScreen = tab->chrome->rootViewToScreen(position);
     MlxLayerTreeHost::somebodyWaits();
     if (engine->trace && kind != pointerMotion)
         fprintf(stderr, "voyager: pointer %s %d at %d,%d\n", kind == pointerPress ? "press" : "release", button, x, y);
@@ -1201,9 +1203,9 @@ void enginePointer(Engine* engine, int kind, int x, int y, int button, unsigned 
         tab->lastPress = now;
         tab->lastPressPosition = position;
         tab->pressedButton = pressed;
-        handler.handleMousePressEvent(PlatformMouseEvent(position, position, pressed, PlatformEvent::Type::MousePressed, tab->clickCount, modifiersOf(modifiers), now, 0, SyntheticClickType::NoTap, MouseEventInputSource::UserDriven));
+        handler.handleMousePressEvent(PlatformMouseEvent(position, onScreen, pressed, PlatformEvent::Type::MousePressed, tab->clickCount, modifiersOf(modifiers), now, 0, SyntheticClickType::NoTap, MouseEventInputSource::UserDriven));
     } else if (kind == pointerRelease)
-        handler.handleMouseReleaseEvent(PlatformMouseEvent(position, position, buttonOf(button), PlatformEvent::Type::MouseReleased, tab->clickCount, modifiersOf(modifiers), now, 0, SyntheticClickType::NoTap, MouseEventInputSource::UserDriven));
+        handler.handleMouseReleaseEvent(PlatformMouseEvent(position, onScreen, buttonOf(button), PlatformEvent::Type::MouseReleased, tab->clickCount, modifiersOf(modifiers), now, 0, SyntheticClickType::NoTap, MouseEventInputSource::UserDriven));
     if (engine->trace && kind == pointerRelease) {
         auto& selection = tab->frame->selection().selection();
         auto result = tab->frame->eventHandler().hitTestResultAtPoint(LayoutPoint(position), { HitTestRequest::Type::ReadOnly, HitTestRequest::Type::Active });
@@ -1211,7 +1213,7 @@ void enginePointer(Engine* engine, int kind, int x, int y, int button, unsigned 
         fprintf(stderr, "voyager: selection none %d caret %d editable %d; hit %s\n", selection.isNone(), selection.isCaret(), !!selection.rootEditableElement(), node ? node->nodeName().utf8().data() : "nothing");
     }
     if (kind == pointerMotion)
-        handler.handleMouseMoveEvent(PlatformMouseEvent(position, position, button ? buttonOf(button) : MouseButton::None, PlatformEvent::Type::MouseMoved, 0, modifiersOf(modifiers), now, 0, SyntheticClickType::NoTap, MouseEventInputSource::UserDriven));
+        handler.handleMouseMoveEvent(PlatformMouseEvent(position, onScreen, button ? buttonOf(button) : MouseButton::None, PlatformEvent::Type::MouseMoved, 0, modifiersOf(modifiers), now, 0, SyntheticClickType::NoTap, MouseEventInputSource::UserDriven));
     tab->dirty = true;
 }
 
@@ -1224,7 +1226,7 @@ void engineWheel(Engine* engine, int x, int y, int deltaX, int deltaY)
         fprintf(stderr, "voyager: wheel %d,%d at %d,%d\n", deltaX, deltaY, x, y);
     IntPoint position(x, y);
     // (WebCore's wheel deltas point the other way: positive scrolls up.)
-    PlatformWheelEvent event(position, position, -deltaX, -deltaY, -deltaX / 40.0f, -deltaY / 40.0f, PlatformWheelEventGranularity::ScrollByPixelWheelEvent, false, false, false, false);
+    PlatformWheelEvent event(position, tab->chrome->rootViewToScreen(position), -deltaX, -deltaY, -deltaX / 40.0f, -deltaY / 40.0f, PlatformWheelEventGranularity::ScrollByPixelWheelEvent, false, false, false, false);
     // (To the scrolling thread first: it scrolls the layers, the main
     // thread does not paint.)
     if (tab->host)
@@ -1804,7 +1806,7 @@ int main(int argc, char** argv)
         fprintf(stderr, "voyager: the page has no main frame\n");
         return 1;
     }
-    engine.firstTarget = String::fromUTF8(target);
+    engine.firstTarget = CString(target);
     engine.firstTab = first->id;
 
     VoyagerEngine table {
