@@ -1,0 +1,237 @@
+// The kernel stopped by a fault of its own that meets a processor without
+// the kernel's lock (projects/brix/kernel/trap.mlx's stop): in a call on a
+// word of memory, or on an idle processor's way to a thread, with a small
+// lock held. The report has to be made whoever has the kernel, and nothing
+// may be waited for that will not come.
+//
+// The kernel's own code on a machine of three processors
+// (tests/support/kernel_machine.mlx), by one thread of the host; each case
+// in a process of its own, since the kernel stops in it for good. What the
+// others do meanwhile they do where the stopping processor waits for them.
+const std = @import("std")
+const machine = @import("./support/kernel_machine.mlx")
+const layout = @import("../projects/brix/layout.mlx")
+const console = @import("../projects/brix/kernel/console.mlx")
+const clock = @import("../projects/brix/kernel/clock.mlx")
+const cpu = @import("../projects/brix/kernel/cpu.mlx")
+const scheduler = @import("../projects/brix/kernel/scheduler.mlx")
+const smp = @import("../projects/brix/kernel/smp.mlx")
+const Bytes = @import("../projects/brix/kernel/bytes.mlx").Bytes
+const Frame = @import("../projects/brix/kernel/frame.mlx").Frame
+const linux = std.os.linux
+
+const PROTECTION: usize = 13
+const PAGE_FAULT: usize = 14
+// Looks at something that waits, and no end of them.
+const FOREVER_LOOKS: usize = 1000000
+const CASES: usize = 6
+
+var now: usize = 1000000000
+var which: usize = 0
+var failed: u8 = 0
+var looks: usize = 0
+var usual: ?fn(number: usize, a1: usize) -> isize = null
+var usualTwo: ?fn(number: usize, a1: usize, a2: usize) -> isize = null
+// What happens where the processor that stops waits for the others: once.
+var meanwhile: ?fn() -> void = null
+// Whether a byte went to the serial line while another processor had not
+// been told to stop.
+var early = false
+
+fn check(holds: bool, code: u8, more: usize) -> void {
+    if holds || failed != 0 { return }
+    failed = code
+    machine.say("     case ")
+    machine.number(which)
+    machine.say(" fails at ")
+    machine.number(@intCast(usize, code))
+    machine.say(": ")
+    machine.number(more)
+    machine.say("\n")
+}
+
+fn time() -> usize {
+    now += 20000
+    return now
+}
+
+fn end(code: usize) -> void { _ = unsafe { linux.syscall1(231, code) } }
+
+fn one(op: usize, a1: usize) -> isize {
+    if op == layout.Op.PAUSE {
+        looks += 1
+        if looks > FOREVER_LOOKS {
+            check(false, 60, machine.acting)
+            end(1)
+        }
+        if meanwhile != null {
+            const what = meanwhile.?
+            meanwhile = null
+            what()
+        }
+        return 0
+    }
+    return usual.?(op, a1)
+}
+
+fn two(op: usize, a1: usize, a2: usize) -> isize {
+    if op == layout.Op.OUTB && telling && !told() { early = true }
+    return usualTwo.?(op, a1, a2)
+}
+
+var telling = false
+
+// Whether each other processor that stands not yet was told to.
+fn told() -> bool {
+    var k: usize = 1
+    while k < 3 {
+        if machine.pending[k] & machine.STOP == 0 && machine.stood >> @intCast(u6, k) & 1 == 0 { return false }
+        k += 1
+    }
+    return true
+}
+
+// How often the kernel's log has `text`.
+fn said(text: []const u8) -> usize {
+    var log: [65536]u8 = undefined
+    const length = console.logRead(0, &log, 65536)
+    var count: usize = 0
+    var k: usize = 0
+    while k + text.length <= length {
+        var same: usize = 0
+        while same < text.length && log[k + same] == text[same] { same += 1 }
+        if same == text.length { count += 1 }
+        k += 1
+    }
+    return count
+}
+
+const STOPPED = "the kernel stopped"
+
+var second: [8192]u8 = undefined
+
+// The kernel's registers at a second fault, elsewhere than the first.
+fn other() -> *Frame {
+    const f = Frame.at((@intFromPtr(&second) + 4095) & ~@intCast(usize, 63))
+    Bytes.copy(Bytes.pointer(@intFromPtr(f)), Bytes.pointer(@intFromPtr(machine.innerOf(1))), @sizeOf(Frame))
+    f.*.rip = 0x7000
+    return f
+}
+
+fn stands(id: usize) -> bool { return machine.stood >> @intCast(u6, id) & 1 != 0 }
+
+// The second processor's own fault, while the first one stops it.
+fn failsToo() -> void {
+    machine.acting = 1
+    machine.faults(other(), PROTECTION)
+    machine.acting = 0
+    check(stands(1), 21, machine.stood)
+}
+
+// A second fault of the first processor, before its report.
+// (It stands in the second one: the first is never gone back to.)
+fn failsAgain() -> void {
+    machine.faults(other(), PAGE_FAULT)
+    machine.goBack(0)
+}
+
+// The others take the interrupt that tells them to stop.
+fn bothStop() -> void {
+    machine.acting = 1
+    machine.faults(machine.frameOf(1), layout.Vector.STOP)
+    machine.acting = 2
+    machine.faults(machine.innerOf(2), layout.Vector.STOP)
+    machine.acting = 0
+}
+
+fn runs() -> void {
+    const queue = &scheduler.processes().*.threads.queue
+    const inner = machine.innerOf(0)
+    if which == 1 || which == 2 {
+        // In the middle of a word's call, the ready queue's lock held; the
+        // kernel is another's.
+        machine.acting = 1
+        smp.lock(1)
+        machine.acting = 0
+        queue.*.take()
+        machine.faults(inner, if which == 1 { PAGE_FAULT } else { PROTECTION })
+        check(smp.holds(1), 10, 0)
+        // (And that one goes on to the end of its entry, unless it needs
+        // the lock that is gone, and stops on its way out.)
+        machine.acting = 1
+        smp.unlockToUser()
+        check(machine.pending[1] & machine.STOP != 0, 11, machine.pending[1])
+    } else if which == 3 {
+        // Another one fails while it is told to stop: one report.
+        meanwhile = failsToo
+        machine.faults(inner, PROTECTION)
+        check(said("0x7000") == 0, 12, 0)
+    } else if which == 4 {
+        // This one fails again before its report: the first fault's.
+        meanwhile = failsAgain
+        machine.faults(inner, PROTECTION)
+        check(said("general protection") == 1 && said("0x7000") == 0, 13, said("0x7000"))
+    } else if which == 5 {
+        // With the kernel's lock, on an address that is no process's page.
+        smp.lock(0)
+        machine.faults(inner, PAGE_FAULT)
+        // Who waits for the kernel then stops where it waits.
+        machine.acting = 2
+        machine.faults(machine.innerOf(2), 32)
+        check(stands(2), 14, machine.stood)
+        machine.acting = 0
+    } else {
+        // The others stop at once: it does not wait its time out.
+        meanwhile = bothStop
+        const before = now
+        machine.faults(inner, PROTECTION)
+        check(machine.stood == 7 && now - before < 100000000, 15, now - before)
+    }
+    machine.acting = 0
+    check(stands(0), 30, machine.stood)
+    check(said(STOPPED) == 1, 31, said(STOPPED))
+    check(said("0x1000") >= 1, 32, 0)
+    check(!early, 33, 0)
+}
+
+fn inChild() -> u8 {
+    const result = machine.boot(3)
+    if result != 0 { return result }
+    usual = cpu.host1
+    usualTwo = cpu.host2
+    cpu.host1 = one
+    cpu.host2 = two
+    cpu.hostTime = time
+    clock.system().calibrate()
+    if machine.makeHand() == null { return 5 }
+    machine.starts(0)
+    machine.startsThread(machine.frameOf(0), 0, 1, true)
+    machine.acting = 1
+    machine.starts(1)
+    machine.acting = 0
+    telling = true
+    looks = 0
+    runs()
+    return if failed != 0 { failed } else if machine.wrong != 0 { @intCast(u8, machine.wrong) } else { 0 }
+}
+
+pub fn main() -> u8 {
+    which = 1
+    while which <= CASES {
+        const child = unsafe { linux.syscall0(57) }
+        if child < 0 { return 3 }
+        if child == 0 { return inChild() }
+        var status: u32 = 0
+        while unsafe { linux.syscall4(61, @bitCast(usize, child), @intFromPtr(&status), 0, 0) } != child {}
+        if status != 0 {
+            machine.say("     case ")
+            machine.number(which)
+            machine.say(" ended with ")
+            machine.number(@intCast(usize, status))
+            machine.say("\n")
+            return 1
+        }
+        which += 1
+    }
+    return 13
+}
