@@ -85,8 +85,10 @@ pub const Span = struct {
 // The order of the locks: after the kernel's one lock and the thread
 // table's small ones (thread.mlx), a stock's lock, then the list's
 // (Frames.list), then a processor's ranges to flush. Never two stocks'
-// at once. Both are held for a few words with the interrupts off, and
-// nothing is waited for under them but, under a stock's, the list's.
+// at once. Both are held for a few words with the interrupts off (the
+// list's for a walk over all of it once memory was used up and a piece
+// of several frames is wanted: Frames.runBack), and nothing is waited for
+// under them but, under a stock's, the list's.
 //
 // `hands` counts how often the processor took frames into its hand
 // without the kernel's lock and gave back what was left (Frames.handTake,
@@ -151,7 +153,9 @@ pub fn stocksGood() -> bool {
 
 pub const Frames = struct {
     // A frame is held by at most this many (sharing more copies it).
-    pub const MAX_HOLDERS: usize = 0xFFFF
+    pub const MAX_HOLDERS: usize = 0xFFFE
+    // What `runBack` writes for a frame of the list while it looks.
+    const LISTED: u16 = 0xFFFF
     // (Room for a firmware's map of many pieces, and for the one more a
     // boot archive among them makes, cut out of the middle of one.)
     pub const MAX_SPANS: usize = 16
@@ -781,27 +785,17 @@ pub const Frames = struct {
     pub fn hold(self: *Self, frame: usize, held: bool) -> void { self.*.holders[frame / Page.SIZE] = if held { 1 } else { 0 } }
 
     // `count` frames one after the other (for a device that wants them
-    // so), zeroed: the first one's address; 0 when there are not that
-    // many left in one piece.
+    // so, and a connection's rings), zeroed: the first one's address; 0
+    // when there are not that many in one piece. From the memory never
+    // handed out while it has a piece that long, else from what came
+    // back.
     pub fn allocateContiguous(self: *Self, count: usize) -> usize {
+        if count == 0 { return 0 }
         self.*.list.take()
-        if !self.advance() {
-            self.*.list.leave()
-            return 0
-        }
-        // (In one span: the next one when the rest of this is too short,
-        // the rest left as it is; a device asks early, from a big span.)
-        if self.*.spans[self.*.span].end - self.*.next < count * Page.SIZE {
-            if self.*.span + 1 >= self.*.spanCount || self.*.spans[self.*.span + 1].end - self.*.spans[self.*.span + 1].start < count * Page.SIZE {
-                self.*.list.leave()
-                return 0
-            }
-            self.*.span += 1
-            self.*.next = self.*.spans[self.*.span].start
-        }
-        const first = self.*.next
-        self.*.next += count * Page.SIZE
+        var first = self.runFresh(count)
+        if first == 0 { first = self.runBack(count) }
         self.*.list.leave()
+        if first == 0 { return 0 }
         var k: usize = 0
         while k < count {
             Bytes.zeroWords(layout.Memory.virtual(first + k * Page.SIZE), Page.SIZE)
@@ -809,6 +803,111 @@ pub const Frames = struct {
             k += 1
         }
         return first
+    }
+
+    // `count` frames in one piece off the spans (0: none that long). In
+    // one span: the next one when the rest of this is too short, the rest
+    // left as it is; a device asks early, from a big span. L is held.
+    fn runFresh(self: *Self, count: usize) -> usize {
+        if !self.advance() { return 0 }
+        if self.*.spans[self.*.span].end - self.*.next < count * Page.SIZE {
+            if self.*.span + 1 >= self.*.spanCount || self.*.spans[self.*.span + 1].end - self.*.spans[self.*.span + 1].start < count * Page.SIZE { return 0 }
+            self.*.span += 1
+            self.*.next = self.*.spans[self.*.span].start
+        }
+        const first = self.*.next
+        self.*.next += count * Page.SIZE
+        return first
+    }
+
+    // `count` frames in one piece out of the list, the lowest there are
+    // (0: none; what lies in the processors' stocks is not looked at).
+    // Without this a machine whose memory had been used up once had no
+    // piece for a connection's rings ever after, though nearly all of it
+    // was free again. It walks the whole list and every frame's count of
+    // holders, some milliseconds a GiB, and is the last thing tried. L is
+    // held, and the kernel; a frame of the list is nobody's, so nobody
+    // else reads or writes its count of holders meanwhile (a fault
+    // without the kernel's lock writes those of its own hand).
+    fn runBack(self: *Self, count: usize) -> usize {
+        if self.*.listed < count { return 0 }
+        const holders = self.*.holders
+        var head = self.*.batches
+        while head != 0 {
+            const batch = words(head)
+            holders[head / Page.SIZE] = LISTED
+            var k: usize = 0
+            while k < batch[1] {
+                holders[batch[2 + k] / Page.SIZE] = LISTED
+                k += 1
+            }
+            head = batch[0]
+        }
+        const all = self.*.end / Page.SIZE
+        var first: usize = 0
+        var length: usize = 0
+        var at: usize = 0
+        while at < all {
+            if holders[at] == LISTED {
+                holders[at] = 0
+                if first == 0 {
+                    length += 1
+                    if length == count { first = (at + 1 - count) * Page.SIZE }
+                }
+            } else {
+                length = 0
+            }
+            at += 1
+        }
+        if first != 0 { self.takeOffList(first, first + count * Page.SIZE) }
+        return first
+    }
+
+    // The frames from `from` to `to`, all of them of the list, taken off
+    // it: each batch keeps the others, under the last of them when its
+    // own first frame goes. L is held.
+    fn takeOffList(self: *Self, from: usize, to: usize) -> void {
+        var left = (to - from) / Page.SIZE
+        self.*.listed -= left
+        var before: usize = 0
+        var head = self.*.batches
+        while head != 0 && left > 0 {
+            const batch = words(head)
+            const next = batch[0]
+            const others = batch[1]
+            var kept: usize = 0
+            var k: usize = 0
+            while k < others {
+                const frame = batch[2 + k]
+                if frame < from || frame >= to {
+                    batch[2 + kept] = frame
+                    kept += 1
+                }
+                k += 1
+            }
+            left -= others - kept
+            batch[1] = kept
+            var now = head
+            if head >= from && head < to {
+                left -= 1
+                now = 0
+                if kept > 0 {
+                    now = batch[2 + kept - 1]
+                    const moved = words(now)
+                    moved[0] = next
+                    moved[1] = kept - 1
+                    k = 0
+                    while k < kept - 1 {
+                        moved[2 + k] = batch[2 + k]
+                        k += 1
+                    }
+                }
+                const place = if now != 0 { now } else { next }
+                if before == 0 { self.*.batches = place } else { words(before)[0] = place }
+            }
+            if now != 0 { before = now }
+            head = next
+        }
     }
 
     // A frame of RAM that was never handed out (a page of the boot

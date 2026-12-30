@@ -3449,9 +3449,9 @@ The kernel's stack (kernel/net) runs on it:
   listened and ended can listen there again at once.
 - rings.mlx: the rings' memory (16 KiB in frames one after the other),
   kept for the next socket when a socket goes: frames in a run come
-  only from memory never used before, so a ring freed frame by frame
-  was lost for every later ring (after 32 connections for each free
-  MiB no socket could be opened).
+  from memory never used before, and when that has no piece so long the
+  kernel walks all that came back to find one
+  (memory.mlx's allocateContiguous).
 - linux/socketcalls.mlx: Linux's socket calls (socket, connect
   (EINPROGRESS and SO_ERROR for a non-blocking one, as std.net makes
   them), bind, listen, accept, sendto, recvfrom, shutdown, the names and

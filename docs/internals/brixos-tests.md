@@ -368,8 +368,9 @@ kernel unpacks only the chunks that are read or run.
   are empty, memory out after the last of them; a hand's frames cleared,
   those that come back kept as cleared and handed out zeroed without
   being cleared again; memory not said to be out while another processor
-  (a second thread) has frames in its hand; and 40,000 steps by chance on
-  four stocks with the free memory counted beside.
+  (a second thread) has frames in its hand; 40,000 steps by chance on
+  four stocks with the free memory counted beside; and frames in one
+  piece out of what came back, off the list and nothing else off it.
 - `tests/938_kernel_space_claims_runtime.mlx`: the claim of a space and
   the processors' marks (`memory.mlx`'s `claim`, `markFor`, `unmark`;
   FAULTS.md, step F2), threads as processors. A mark is turned away from

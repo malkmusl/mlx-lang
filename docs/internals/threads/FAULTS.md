@@ -471,7 +471,8 @@ figure is exact, as the tests that compare it before and after need.
 
 **Unchanged for their callers**: `allocate` (a cleared frame: one of the
 stock's, else one cleared now), `allocateUnzeroed`, `allocateContiguous`
-(from the spans, under L), `reclaim` (a page of the boot archive joins
+(from the spans, under L; since 2026-12-30 out of the list when no span
+has a piece that long: section 10.8), `reclaim` (a page of the boot archive joins
 the caller's stock), `share`, `free`, `holderCount`.
 
 **Model**: `probes/faults/stock.mlx`, `probes/faults/holders.mlx`.
@@ -1714,6 +1715,32 @@ turned away): to size it the region must be read, and that is under
 the mark, where no lock may be taken. `Process.load` claiming a second
 space in the spawner's hold. The `claimsChecked` look in `mmapAt` and
 `brk` (four instructions a map).
+
+### 10.8 Frames in one piece, once memory was used up
+
+`allocateContiguous` handed out memory that no one had ever used, and
+nothing else. On a machine whose memory had been used up once it found
+none ever after, though nearly all of it was free again: a socket needs
+16 KiB in one piece and a connection as much again, so no connection was
+made until the next start, but for as many as had been open at one time
+before (rings.mlx keeps those). `tools/check_brix_handles.sh` met it when
+its case `memory` ran to its end again: the case `refused` after it could
+not connect to its own machine.
+
+It now looks in the list when no span has a piece that long
+(`Frames.runBack`): every frame of the list is marked in its count of
+holders, the counts are read from the lowest frame up for the first run
+that is long enough, and the frames of the run leave their batches
+(`takeOffList`). What lies in the stocks is not looked at. The walk costs
+what the memory is large, some milliseconds a GiB, with the list's lock
+and the kernel's held; it is made only when the untouched memory has no
+piece, and rings.mlx keeps what it got. A frame can be held by 65,534
+now, one fewer, since 65,535 is the mark.
+
+Tested by 937 (runs of four out of 300 frames given back by chance until
+there is none, each step walked and counted; every second frame held:
+none of two) and by the two cases of the handles tool, one after the
+other and twice, at 512 MiB in QEMU.
 
 ## Checked for this document
 
