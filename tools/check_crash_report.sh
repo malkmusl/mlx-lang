@@ -385,12 +385,13 @@ echo "ok   the program's one definition of an inline function two objects have i
 # webcore-dump did. mlxlibc's handler has the 64 KiB value arena of a
 # --stack-arena export for its whole run: naming every frame (C++ names
 # demangled) must not run it out, and the handler died of exactly that
-# before (a failed check in nameInImage).
+# before (a failed check in nameInImage). Nothing calls the million: the
+# linker is told to keep what nobody refers to.
 awk -v n=1000000 'BEGIN { for (i = 0; i < n; i++) printf "int many_%d(int x) { return x + %d; }\n", i, i; printf "int many_functions(int x) { return many_%d(x) - %d; }\n", n - 1, n - 1 }' > "$work/many.c"
 "$work/cc/mlx-cc" -c "$work/many.c" -o "$work/many.o" 2> "$work/many.err" || fail "the million functions do not compile" "$work/many.err"
 rm -f "$work/many.c"
 "$work/cc/mlx-cc" -fno-inline -c tests/support/crash_report_scale.cpp -o "$work/cc/scale.o" 2> "$work/scale.err" || fail "the scale probe does not compile" "$work/scale.err"
-"$work/cc/mlx-cc" "$work/cc/scale.o" "$work/many.o" -o "$work/cc/crash_scale" --dynamic-linker="$loader" 2>> "$work/scale.err" || fail "the scale probe does not link" "$work/scale.err"
+"$work/cc/mlx-cc" -Wl,--no-gc-sections "$work/cc/scale.o" "$work/many.o" -o "$work/cc/crash_scale" --dynamic-linker="$loader" 2>> "$work/scale.err" || fail "the scale probe does not link" "$work/scale.err"
 rm -f "$work/many.o"
 if command -v readelf > /dev/null; then
     symbols=$(readelf -SW "$work/cc/crash_scale" | awk '$2 == ".symtab" { print $6 }')
