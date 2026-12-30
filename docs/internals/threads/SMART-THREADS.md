@@ -861,12 +861,12 @@ Sizes: **small** (a few hundred lines, few files), **medium**, **large**
 | 19 (built, 2026-12-22, not yet run on brixOS; the wrapping of its callers waits for G1) | S2 | typed `std.sync`, `Region`, the shared heap, `@shared` declarations | S1b, K3, L4 | large | yes (decision 5.12) |
 | **C** | | **Structured concurrency** | | | |
 | 20 (built, 2026-12-29) | L5 | sequential blocks, the block syntax; errors returned and matched in `!T` | L4 | medium | yes, with K10 |
-| 21 (built, 2026-12-29; not yet run on brixOS) | L6a | task, each and scope blocks; the capture table; the regime gate; `std.task` serial | L5 | large | yes, after G2: with K1, K5, K11 and the two new primitives |
+| 21 (built, 2026-12-29, on the pool since step 26; not yet run on brixOS) | L6a | task, each and scope blocks; the capture table; the regime gate; `std.task` serial | L5 | large | yes, after G2: with K1, K5, K11 and the two new primitives |
 | 22 | L6b + S2b | Safe Threads: the thread block kind, R5 as an error for their entries | L6a, S1b, S2 (K3) | large | after G2, with H4 |
 | 23 | L7 | R5 strict for tasks; `mlx-codemap threads` | L6b | medium + migration | yes |
-| 24 (built but for the task literal, 2026-12-29: the claim, the views, the loops with the bodies tasks will have) | N1 | Nebula's filters over tiles, on serial tasks | L7 | a migration of unknown size (step 14 counts it), then medium | when Nebula's closure counts no W6002 |
+| 24 (built, 2026-12-29: the claim and the views; its five loops are `parallel_for` since 2026-12-30, with step 26) | N1 | Nebula's filters over tiles, on serial tasks | L7 | a migration of unknown size (step 14 counts it), then medium | when Nebula's closure counts no W6002 |
 | 25 | L8 | the deadlock rules | L6a, S2 | medium | yes, with K8 |
-| 26 (the pool built behind a raw interface, 2026-12-29, not yet run on brixOS; the ports, the API's side and the threshold wait for steps 21 to 25) | S3 | the worker pool behind the same API; the speedup threshold | S2, L6b, L7, L8, K3 | large | G3's models stand (G3-MODELS.md) |
+| 26 (the pool built 2026-12-29, `std.task` and Nebula's loops on it 2026-12-30; not yet run on brixOS; open: the ports, the threshold; built ahead of steps 23 and 25, whose rules are not enforced yet) | S3 | the worker pool behind the same API; the speedup threshold | S2, L6b, L7, L8, K3 | large | G3's models stand (G3-MODELS.md) |
 | 27 | K5b | the kernel's waits off its one lock: wake lists on the objects; the word calls, a yield and the switch they make off the big lock; PCID and flushes of a range; one interrupt for a wide flush | K2c, K3; S3 measured | large | **blocked until G4**: models of the word path, of flushes with PCID and of the idle loop |
 | 28 | L12a | tasks read an owner's contents read-only (V12 lifted for owners) | L4, L6a; S3 measured | medium | after a review of its one rule |
 | 29 | O1 + L9 | the Thread Inspector's run-time part | S3 | medium | yes |
@@ -6249,17 +6249,14 @@ migration of unknown size, then medium.
 *Step 24 as built* (2026-12-29; everything but the literal, which waits
 for step 21; `projects/nebula/test.sh`, its 08_claim and 09_spread):
 
-- **What is left is one line a loop.** Five loops go over a claim, each
-  with a serial loop whose body is one call that takes the job and
-  values: the filters (`filterBlocks`), the projection
+- **Five loops go over a claim**, written first as serial loops whose body
+  is one call that takes the job and values, and `task.parallel_for`
+  since step 26: the filters (`filterBlocks`), the projection
   (`core/render.mlx` `update`), moved and drawn transforms
   (`core/transform.mlx` `moveInto`, `drawArea`), and the canvas's smaller
-  pictures (`ui/canvasview.mlx` `ensureLevel`). With `const task =
-  @import("std.task")` each becomes `task.parallel_for(claim.jobs(),
-  |job| { filterBlock(job, before, numbers, margin, locked) })`, and
-  nothing else changes. Written so, over a serial `parallel_for` that
-  takes a `@Block`, the program compiles with step 20's compiler and
-  makes the same pictures (08, 09, 15, 53 and 72 pass).
+  pictures (`ui/canvasview.mlx` `ensureLevel`). Each is
+  `task.parallel_for(claim.jobs(), |job| { filterBlock(job, before,
+  numbers, margin, locked) })`; nothing else changed.
 - **The claim takes new tiles and puts them in when it settles**; it does
   not break the sharing of the old ones first, as the text above and
   7.4 of SMART-RUNTIME had it. So no pixel is copied that a job
@@ -6463,13 +6460,95 @@ departs from the design and why.
   100 turns (std.turns itself is as it was). The recorded numbers
   (ba5ac68fe) are older than the trunk's own changes and want recording
   again. The brixOS half was not run.
-- **Not done here**: h264, h265 and the splash crews, the fixtures of
-  steps 21 and 25 run concurrently, Nebula's threshold (decision 5.14),
-  the QEMU set and the lock's figures for G4: they need the language half
-  or a system to run on. The pool builds for brixOS and has not run there.
-  std's own functions that wait in the kernel (std.net, std.fs) do not
-  come through `raw.wait` yet: such a wait in a task is not ended by a
-  cancel and does not bring another worker.
+- **Not done here**: h264, h265 and the splash crews, Nebula's threshold
+  (decision 5.14), step 25's fixtures, the QEMU set and the lock's figures
+  for G4. The pool builds for brixOS and has not run there.
+
+*Step 26 as built, `std.task` on the pool* (2026-12-30; branch
+`wt-pc-join`). `std/src/task.mlx` stands on `std/src/task/raw.mlx` on
+x86_64, Linux and brixOS, and on `std/src/task/run.mlx` on aarch64; one
+import, chosen when it is compiled.
+
+- **`parallel_reduce`'s gathering**: a loop that gathers gives each of its
+  pieces an accumulator in the piece's own job record, begun with the
+  identity; a piece's is merged behind the one it was cut from, always the
+  earlier items first. So the result is that of a loop in the items'
+  order for every associative `combine`, whatever was cut and whoever took
+  it. Of several errors the first **in time** is the scope's (IF 5.1); no
+  loop promises the error of the lowest item.
+- **`Error.Cancelled` hides nothing.** With tasks at the same time a body
+  that does `try left.join()` is told `Cancelled` because `right` has
+  failed. `right`'s error is the scope's answer then (task.xml, Failure).
+- **Steps 23 and 25 were to come before** and have not: a written global a
+  task reaches is the warning W7002 for a program's variables, and std's
+  are in `--report=threads` alone. In Nebula those are 325 places, none in
+  Nebula, std.ui or std's font and picture code: all lie below an
+  allocation or a crash (std.live with its bus and profile, std.leaks,
+  std.crash, std.diagnostics, the heap, the page allocators, the thread
+  block). They were not gone through one by one here; that is steps 22
+  and 23. A program that has a W7002 races now, where it did not on the
+  serial `std.task`.
+- **A compiler change**: std.leaks' watch and std.live's sampler reach
+  `std.turns` under every allocation, and so every task that allocates in
+  a program that installs std.crash was refused with E7015. They ask for
+  the main thread first and are no such reach
+  (`task_allocates_runtime`).
+- **A false way through a type.** The reach of a task goes through a
+  function's address to every function of its type, and `Allocator.rawFree`
+  led through FreeType's `fn(usize, usize) -> void` to brixOS's thread
+  entry, and with it to all a thread may run: four W7002 in Nebula, for
+  brixOS alone. The entry has a type of its own now
+  (`std/src/thread_os.brixos.mlx`), as the raw layer's `Drop` has.
+- **std's waits in the kernel** end with the scope and bring a worker:
+  IF 5.1a lists which, which not, and why. `task.sleep` and `task.ready`
+  are new.
+- **The caller's arena.** A struct written down as a value lies in the
+  arena of the turn, the description of a loop, of a task and of a wait in
+  the kernel too: some 150 bytes a `parallel_for`, 100 a wait on a socket.
+  They put the arena back, the waits through std.task's hook, which knows
+  whether the arena is the thread's own (tests/969; Nebula's tests 15, 37
+  and 63 allow its transforms and the times it shows next to nothing). What
+  stays is a scope's record, 112 bytes: what its block gives back may lie
+  after it.
+- **Nebula's five loops** are `parallel_for`. Every one of its 45 filters
+  (as a preview and applied, on two sizes of picture) and its transforms
+  gives the bytes the serial program gave: 220 pictures compared.
+- **A level of recursion through a scope costs 18 KiB of stack**, not the
+  2.75 that RT 2.3 measured on a runner alone; RT 7.2 says why. 8 MiB hold
+  some 450 levels.
+- **The tests the step names**: `task_one_processor` is tests/964,
+  `task_join_recursion` 967 (and `deep` in `task_reports.mlx`),
+  `task_cancel_nested` and `task_cancel_cleanup_io` 966 (by the raw
+  interface 956), `task_parallel_arena_inline` and `task_pool_retires` 969
+  (957 and 958), `heap_shared_cache` 959, `crash_task_arena_size` `arena`
+  in `tests/threads/task_reports.mlx` (`sizes` in `task_checks.mlx`). 965
+  holds each outcome of a scope, 968 everything at once.
+  `tests/run_tasks.sh` runs every fixture of step 21 on the pool std
+  chooses, on one worker, on seven, on one processor, as a debug run and
+  with its heap watched, three times each.
+- **Identity, (Is), does not hold for the pool**, and is not made to: a
+  program without threads has 536 bytes more of zeroed data since the pool
+  (the hook of a fork, two of the thread block that std.crash asks, its
+  two records of what a thread was at, two words of std.heap, the main
+  thread's cache of std.shared.heap and its ends), so the addresses of its
+  globals differ; its code is the same instructions, as long as before.
+  It is zeroed memory of pages the program has anyway. Taking it away for
+  programs that never import std.thread or std.task is not simple: the
+  fork's wrapper has to look at the hook where it is called, and whether
+  a program has threads is not known where std/bootstrap is written;
+  mlx4 lays out every global of every module a program imports, used or
+  not. Leaving out those nothing names is a change of the compiler that
+  alters every program once, and a step of its own.
+  `std.task` on the pool adds nothing to that. What std.net and std.spawn
+  gained: a program that reaches one of them has std.sync's word
+  `underScope` (16 bytes, with what aligns it) where it had none before,
+  and a load and a branch at each of their waits. Compared before and
+  after: 173 of the 982 programs of `check_threads_identity.sh` (those of
+  the desktop, of brixOS and the Observatory, the tests that name one of
+  these modules, every twelfth other test). 113 are the same to the byte,
+  7 do not compile outside a build, 53 differ: 50 reach std.net, std.spawn
+  or std.task, 3 contain the compiler's changed module. The whole list was
+  not run.
 
 **Gate G4** stands before step 27. It asks for host models, as G3 does,
 of what the split lock can race on: (1) a wait's outcome decided by one
