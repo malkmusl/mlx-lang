@@ -858,7 +858,12 @@ compilers do not exchange vectors by value), and C++ mangles it
 `Dv<lanes>_<element>`. In C++, as G++ has them: `V{a, b}`, `V()`,
 `V(x)`, `a && b` and `a || b` lane by lane (both sides evaluated) and
 `c ? a : b` on a vector condition, which selects lanes (C refuses
-it). Signed against unsigned lanes compute in the unsigned type.
+it). Signed against unsigned lanes compute in the unsigned type. What
+an operator makes is a value, not an object (`decltype(a + b)` is the
+vector type, `a += b` is `a`), and an object of a class becomes a vector
+through its conversion function only. `vector_size` is read after a type,
+a variable's, a member's or a parameter's name and an alias's; elsewhere,
+and as `[[gnu::vector_size(N)]]`, it is an error, never passed over.
 `__builtin_convertvector(v, V)` converts each lane (lane by lane).
 A vector an instruction works on stays a place of the frame (the
 instruction takes its address, which keeps `split.mlx` off it), so each

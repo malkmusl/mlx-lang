@@ -208,15 +208,17 @@ static inline __m128 _mm_cvtpu16_ps(__m64 a) { return _mm_set_ps(a.__us[3], a.__
 static inline __m128 _mm_cvtpi8_ps(__m64 a) { return _mm_set_ps(a.__b[3], a.__b[2], a.__b[1], a.__b[0]); }
 static inline __m128 _mm_cvtpu8_ps(__m64 a) { return _mm_set_ps(a.__ub[3], a.__ub[2], a.__ub[1], a.__ub[0]); }
 static inline __m128 _mm_cvtpi32x2_ps(__m64 a, __m64 b) { return _mm_set_ps((float)b.__i[1], (float)b.__i[0], (float)a.__i[1], (float)a.__i[0]); }
+/* (cvtps2pi, then packssdw and packsswb: what no int holds, 0x80000000, is
+   the least number, also when it is large.) */
 static inline __m64 _mm_cvtps_pi16(__m128 a) {
     __m64 r; int i;
-    for (i = 0; i < 4; i++) { double d = __mlxcc_rint(a.__f[i]); r.__s[i] = d >= 32767.0 ? 32767 : d <= -32768.0 ? -32768 : d == d ? (short)d : -32768; }
+    for (i = 0; i < 4; i++) { int v = __mlxcc_cvt32(__mlxcc_rint(a.__f[i])); r.__s[i] = v > 32767 ? 32767 : v < -32768 ? -32768 : v; }
     return r;
 }
 static inline __m64 _mm_cvtps_pi8(__m128 a) {
     __m64 r; int i;
     r.__q = 0;
-    for (i = 0; i < 4; i++) { double d = __mlxcc_rint(a.__f[i]); r.__b[i] = d >= 127.0 ? 127 : d <= -128.0 ? -128 : d == d ? (signed char)d : -128; }
+    for (i = 0; i < 4; i++) { int v = __mlxcc_cvt32(__mlxcc_rint(a.__f[i])); r.__b[i] = v > 127 ? 127 : v < -128 ? -128 : v; }
     return r;
 }
 
