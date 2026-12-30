@@ -633,8 +633,8 @@
 #                                       error union returned, and parts of it
 #   tests/987_error_unions_in_tuples_runtime.mlx  values and errors given
 #                                       for elements that are error unions
-#   tests/988_loop_values_of_words_runtime.mlx  the value of a loop of
-#     three words or more, whichever of its breaks ends it
+#   tests/988_loop_values_of_words_runtime.mlx  a loop's value of three
+#                                       words or more, whichever break ends it
 #   tests/959_shared_heap_cache_runtime.mlx  std.shared.heap's cache of
 #                                       free blocks a thread
 #   tests/387_hash_map_runtime.mlx      std.HashMap, std.AutoHashMap,
