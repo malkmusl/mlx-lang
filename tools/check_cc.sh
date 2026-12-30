@@ -37,6 +37,11 @@
 #     LIR of `allocate` after optimization there is no copy of it and no
 #     zeroing left (region_loads.mlx), and its frame holds no place
 #     (frame.mlx);
+#   - tests/compareloads.c: a load read only by the branch after it is
+#     compared in memory (cmp BYTE PTR [rdi+5], 0x21), one read of the
+#     load's width, where the constant is one its bytes can hold; not a
+#     value read twice, a float, a bit field or a register's
+#     (MLX_CC_COMPARE_LOADS=0 turns it off);
 #   - separate compilation: every program again from objects (-c, one
 #     per .c file; the second file through an archive mlx-ar made, found
 #     by -L and -l) linked by mlx-cc, printing the same on mlxlibc (the
@@ -132,6 +137,22 @@ left=$(awk '/^lir optimized allocate:/ {on = 1; next} on && /^lir/ {exit} on && 
 frame=$(sed -n 's/^lir: frame of allocate: [0-9]* bytes compacted to \([0-9]*\),.*/\1/p' "$work/pasconfig.trace")
 [[ $frame == 0 ]] || fail "pasconfig: allocate's frame keeps ${frame:-all its} bytes of places"
 echo "ok   pasconfig: allocate copies and zeroes no configuration, and its frame holds no place"
+
+# A load read only by the branch after it: compared in memory, where the
+# constant is one its bytes can hold; not a value read twice, a float, a
+# bit field, a register's, a constant out of the bytes' range.
+MLX_CC_LIR_TRACE=1 "$cc" -c -o "$work/compareloads.o" "$tests/compareloads.c" 2> "$work/compareloads.trace" || fail "compareloads.c does not compile with the LIR trace"
+compared() { sed -n "s/^lir: compares in memory \([0-9]*\) of $1\$/\1/p" "$work/compareloads.trace"; }
+for name in b_eq b_ne b_ge b_lt b_gt255 b_eq255 sb_lt sb_ge sb_eq sb_ne sb_gt h_eq h_lt h_ge sh_lt sh_gt sh_eq w_eq w_lt w_ge w_eqm1 sw_lt sw_ge sw_eq sw_le q_eq q_lt q_ge sq_lt sq_le p_eq q_ltr sq_ltr idx_b idx_w ptr_b ptr_nb ptr_sq; do
+    [[ $(compared $name) == 1 ]] || fail "compareloads: $name compares $(compared $name) loads in memory, not its one"
+done
+[[ $(compared twice) == 4 ]] || fail "compareloads: twice compares $(compared twice) loads in memory, not its four"
+for name in b_eq256 b_ltm1 sb_eq200 q_gt sq_gt both flt bitf reg; do
+    [[ $(compared $name) == 0 ]] || fail "compareloads: $name compares $(compared $name) loads in memory (a constant its bytes cannot hold, a value read twice, a float, a bit field or a register)"
+done
+MLX_CC_COMPARE_LOADS=0 MLX_CC_LIR_TRACE=1 "$cc" -c -o "$work/compareloads.o" "$tests/compareloads.c" 2> "$work/compareloads.trace" || fail "compareloads.c does not compile with MLX_CC_COMPARE_LOADS=0"
+[[ -z $(grep '^lir: compares in memory [1-9]' "$work/compareloads.trace") ]] || fail "compareloads: MLX_CC_COMPARE_LOADS=0 still compares in memory"
+echo "ok   compareloads: 39 loads read by a branch alone are compared in memory, 9 that may not be are not, none with MLX_CC_COMPARE_LOADS=0"
 
 # The variants: what each predefines, as gcc does.
 variants=0
