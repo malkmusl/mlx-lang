@@ -188,6 +188,14 @@ the page must tell each answer from the others: set, refused, another mode
 waiting, no such mode, not allowed, failed. An asker that is not the
 settings program is let go unheard.
 
+`tests/1011_display_ask_runtime.mlx` holds that the page does not wait
+for the answer. Setting a mode takes a second on a Radeon and may take
+the card's twenty, and the page's window must go on meanwhile: `begin`
+returns with the request sent, `step` says nothing came while the
+compositor is at it and hands the answer over when it is there, a second
+request is not made while one waits, a compositor that never answers
+ends the request by the clock and one that goes ends it at once.
+
 ## Apps, the dock and the panels
 
 The dock, the launcher and the top bar must agree on what an app is.

@@ -38,7 +38,17 @@ On brixOS a mode is set at once, and kept only when you say so:
    [`../compositor/mode_change.mlx`](../compositor/mode_change.mlx)); the
    compositor asks the kernel, and the screen takes the mode at once.
    The page says what came of it under the list ("Set: keep it or go
-   back on the screen", or "Not set: " and why).
+   back on the screen", or "Not set: " and why). It does not wait for
+   that: the request is sent ("Asked: the compositor is setting the
+   mode"), the window's loop watches the request's connection
+   (`std.ui.host.watch`), and the answer is taken when it is there
+   (`display.mlx`: `begin` and `step`, on `std.ipc`'s `expect`, `take`
+   and `overdue`). A compositor that stays silent is given 45 seconds,
+   by the clock of the page's tick; while a request waits another is not
+   made. Before, the window stood still for as long as the compositor
+   took (1.50 s with one that takes 1.5 s, three runs; 32 µs since) and
+   for the 45 seconds with one that did not answer.
+   `tests/1011_display_ask_runtime.mlx` holds it.
 3. On the new picture the compositor asks "Keep this display mode?" with
    the seconds left. Enter or Keep keeps it, also for the next boots;
    Escape or Go back brings the mode before back. Without an answer the
