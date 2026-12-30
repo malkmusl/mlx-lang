@@ -9,6 +9,7 @@
 #   - the same program without the variable: its threads, as the system
 #     has them;
 #   - a thread that waits for a task that waits for it: said to;
+#   - a crew's owner, which waits for a piece and not for the kernel;
 #   - Safe Threads that stand still (test 993's program): each under its
 #     scope with its name, how it goes and what it waits for, and what
 #     its block captures;
@@ -43,6 +44,7 @@ fail() { echo "FAIL $1" >&2; [[ -f "${2:-}" ]] && cat "$2" >&2; exit 1; }
 "$compiler" --quiet tools/codemap/main.mlx -o "$work/codemap"
 "$compiler" --quiet tests/990_task_watch_runtime.mlx -o "$work/kitchen"
 "$compiler" --quiet tests/support/task_watch_ring.mlx -o "$work/ring"
+"$compiler" --quiet tests/support/task_watch_crew.mlx -o "$work/crew"
 "$compiler" --quiet tests/993_task_watch_threads_runtime.mlx -o "$work/safe"
 
 # Without MLX_TASKS a hook is a load and a branch where it stands, and no
@@ -172,6 +174,19 @@ wait "$running" 2>/dev/null || true
 running=
 exec 6<&- 7<&-
 echo "ok   Safe Threads under their scopes, and none that was joined"
+
+start 1 "$work/crew"
+# (The owner goes to sleep after the piece has begun.)
+for _ in $(seq 100); do
+  look crew
+  ! grep -q '^  main: waits' "$work/said.txt" || break
+  sleep 0.05
+done
+says '^  main: waits .* for another thread \(crew.until\)' \
+  '^  worker 0 \(thread [0-9]+\): runs task 1, ' \
+  '^    task 1: runs on worker 0, .*  at tests/support/task_watch_crew.mlx:[0-9]+:draws$'
+goOn
+echo "ok   a crew's owner that waits for a piece"
 
 start 1 "$work/ring"
 # (It says so before it joins.)
