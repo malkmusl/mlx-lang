@@ -1,0 +1,168 @@
+// A folder read beside a window's loop: the body of a task (std.task's
+// Work(Part)) that reads a directory and asks each entry what it is,
+// which is the part of opening a folder that waits for the disk, and
+// posts what it found in parts the window takes in its EVENT_WORK.
+//
+// Two ways, said in the request:
+//   - as they come: the first FIRST entries at once, then what gathered
+//     every 100 ms, then the rest: a folder being opened shows its rows
+//     while the disk still answers;
+//   - whole: one part at the end: a folder read again keeps what it
+//     shows until the new reading is complete.
+// The window sorts what it has (the order is its own business) and
+// keeps the selection by name.
+//
+// A task of the pool: Works runs those, and one reading at a time (a
+// window shows one folder; asking again cancels the one before) holds
+// one of the pool's threads while it waits for the disk.
+const std = @import("std")
+const task = @import("std.task")
+const owned = @import("std.owned")
+const shared = @import("std.shared")
+
+// What a reading posts: the entries' records one after the other.
+pub const Part = struct {
+    bytes: owned.List(u8)
+    count: usize
+    // The folder could not be opened (the part is empty then).
+    unreadable: bool
+}
+
+// An entry, as the task found it. Its name is bytes of the part
+// (`nameOf`): where, not a view of them, since a record must not outlive
+// the part it was read from.
+pub const Record = struct {
+    nameAt: usize
+    nameLength: usize
+    directory: bool
+    executable: bool
+    link: bool
+    size: isize
+    modified: isize
+}
+
+// The first part of a reading shown as it comes, and the time between
+// the parts after it (nanoseconds).
+pub const FIRST: usize = 256
+const BETWEEN: u64 = 100000000
+
+const DIRECTORY: u8 = 1
+const EXECUTABLE: u8 = 2
+const LINK: u8 = 4
+
+fn addByte(bytes: *owned.List(u8), byte: u8) -> bool {
+    const appended: shared.AllocError!void = bytes.*.append(byte)
+    match appended {
+        shared.AllocError.OutOfMemory => { return false }
+        else => { return true }
+    }
+}
+
+fn addNumber(bytes: *owned.List(u8), value: usize, width: usize) -> bool {
+    var index: usize = 0
+    while index < width {
+        if !addByte(bytes, @intCast(u8, (value >> @intCast(u6, index * 8)) & 255)) { return false }
+        index += 1
+    }
+    return true
+}
+
+fn numberAt(bytes: []const u8, at: usize, width: usize) -> usize {
+    var value: usize = 0
+    var index: usize = 0
+    while index < width {
+        value |= @intCast(usize, bytes[at + index]) << @intCast(u6, index * 8)
+        index += 1
+    }
+    return value
+}
+
+// The request the task owns: how to post, and the folder's path.
+pub fn request(path: []const u8, as_they_come: bool, into: *owned.List(u8)) -> bool {
+    if !addByte(into, if as_they_come { 1 } else { 0 }) { return false }
+    for byte in path {
+        if !addByte(into, byte) { return false }
+    }
+    return addByte(into, 0)
+}
+
+// The record at `at` of a part's bytes into `record`, and `at` moved
+// past it; false at the end.
+pub fn next(bytes: []const u8, at: *usize, record: *Record) -> bool {
+    if at.* + 19 > bytes.length { return false }
+    const flags = bytes[at.*]
+    const length = numberAt(bytes, at.* + 17, 2)
+    if at.* + 19 + length > bytes.length { return false }
+    record.*.directory = flags & DIRECTORY != 0
+    record.*.executable = flags & EXECUTABLE != 0
+    record.*.link = flags & LINK != 0
+    record.*.size = @bitCast(isize, numberAt(bytes, at.* + 1, 8))
+    record.*.modified = @bitCast(isize, numberAt(bytes, at.* + 9, 8))
+    record.*.nameAt = at.* + 19
+    record.*.nameLength = length
+    at.* += 19 + length
+    return true
+}
+
+pub fn nameOf(bytes: []const u8, record: *const Record) -> []const u8 { return bytes[record.*.nameAt..record.*.nameAt + record.*.nameLength] }
+
+fn empty() -> Part { return Part.{ .bytes = owned.List(u8).init(shared.heap), .count = 0, .unreadable = false } }
+
+// The task's body: `spawnWith(works) |out| { try reading.read(&request, out) }`.
+// It ends early, with Error.Cancelled, when the window asked again or
+// closed; without memory for a part it ends with what it had posted.
+pub fn read(asked: *const owned.List(u8), out: *const task.Port(Part)) -> !void {
+    const bytes = asked.*.items()
+    const as_they_come = bytes[0] != 0
+    var part = empty()
+    const directory = std.fs.open(bytes[1..bytes.length].pointer, std.fs.READ_ONLY | std.fs.DIRECTORY | std.fs.CLOSE_ON_EXEC, 0)
+    if !std.fs.isValid(directory) {
+        part.unreadable = true
+        try out.post(@move(part))
+        return
+    }
+    defer { _ = std.fs.close(directory) }
+    var buffer: [16384]u8 = undefined
+    var reader = std.fs.entries(directory, &buffer, 16384)
+    var entry: std.fs.Entry = undefined
+    var status: std.fs.Stat = undefined
+    var first = as_they_come
+    var posted = std.time.monotonicNanoseconds()
+    var seen: usize = 0
+    while std.fs.nextEntry(&reader, &entry) {
+        if std.fs.isDotName(entry.name) || entry.name.length == 0 || entry.name.length > 65535 { continue }
+        seen += 1
+        if seen % 64 == 0 { try task.checkpoint() }
+        // What the entry is: itself when it is a link whose target is
+        // gone, else what the link leads to.
+        var flags: u8 = if entry.kind == 10 { LINK } else { 0 }
+        if entry.kind == 4 { flags |= DIRECTORY }
+        var size: isize = 0
+        var modified: isize = 0
+        var found = std.fs.statusFrom(directory, entry.name.pointer, &status, false) == 0
+        if !found { found = std.fs.statusFrom(directory, entry.name.pointer, &status, true) == 0 }
+        if found {
+            flags &= ~DIRECTORY
+            if status.mode & 61440 == 16384 { flags |= DIRECTORY } else if status.mode & 73 != 0 { flags |= EXECUTABLE }
+            size = status.size
+            modified = status.modifiedSeconds
+        }
+        var whole = addByte(&part.bytes, flags) && addNumber(&part.bytes, @bitCast(usize, size), 8) && addNumber(&part.bytes, @bitCast(usize, modified), 8) && addNumber(&part.bytes, entry.name.length, 2)
+        var index: usize = 0
+        while whole && index < entry.name.length {
+            whole = addByte(&part.bytes, entry.name.pointer[index])
+            index += 1
+        }
+        if !whole { return }
+        part.count += 1
+        if !as_they_come { continue }
+        const now = std.time.monotonicNanoseconds()
+        if (first && part.count == FIRST) || now - posted >= BETWEEN {
+            try out.post(@move(part))
+            part = empty()
+            first = false
+            posted = now
+        }
+    }
+    try out.post(@move(part))
+}

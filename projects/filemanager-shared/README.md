@@ -23,3 +23,13 @@ That canvas supports the desktop and Android
 Vulkan paint-command stream as well as packed/padded CPU buffers for the
 fallback path. The platform frontends retain their own filesystem and input
 adapters; visual decisions stay in this directory.
+
+`ui.firstVisible` says which item is the first in view for a scroll
+position, so a frontend draws from there and stops at the bottom instead
+of visiting every entry (`tests/1002_filemanager_visible_range_runtime.mlx`).
+
+`reading.mlx` is the reading of a folder as a task beside the window's
+loop (std.task's `Work`): `read` posts the entries' records in parts, as
+they come or whole, and `next`/`nameOf` take a part apart. The desktop
+file manager uses it (`projects/desktop/files/folder.mlx`); the test is
+`tests/1004_folder_reading_runtime.mlx`.

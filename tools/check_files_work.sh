@@ -14,6 +14,8 @@
 #     cancelled or not nothing of it is lost;
 #   - the window closed during a copy ends within a moment, and nothing
 #     half copied is left;
+#   - a folder that changed is read again beside the window with the
+#     selection kept by name, and a folder opened lists every entry;
 #   - a folder of pictures gets its thumbnails made beside the window
 #     (projects/desktop/shared/thumbs.mlx), a file that is no picture its
 #     mark.
@@ -188,5 +190,52 @@ marked=$(find "$work/pictures/.cache/thumbnails/fail/mlx" -name '*.png' | wc -l)
 [[ $made -eq 6 && $marked -eq 1 ]] || fail "six pictures and a file that is none: $made thumbnails in the cache, $marked marked as failed"
 [[ -z "$(find "$work/pictures/.cache/thumbnails" -name '*.tmp')" ]] || fail "a half written thumbnail was left"
 echo "ok   a folder of six pictures: their thumbnails are made beside the window and are in the cache, the file that is none is marked"
+
+# Reading a folder: Many (3,000 files) and three files beside it. b.txt
+# is selected; another program then makes 0-first.txt, which sorts before
+# it and takes its place in the grid. The folder is read again beside the
+# window and b.txt is still the selected one: Delete puts it into the
+# trash, not what lies where it lay. Then Many is opened, everything in
+# it selected and put into the trash: every one of its entries was
+# listed.
+mkdir -p "$work/reading/Here/Many"
+(cd "$work/reading/Here/Many" && seq -f 'm%04g' 1 3000 | xargs touch)
+touch "$work/reading/Here/b.txt" "$work/reading/Here/c.txt" "$work/reading/Here/d.txt"
+(sleep 4; touch "$work/reading/Here/0-first.txt") &
+window reading <<SCRIPT
+wait 1500
+pointer 390 100
+press 272
+release 272
+wait 300
+shot $work/reading-1.ppm
+wait 5000
+shot $work/reading-2.ppm
+down 111
+up 111
+wait 1500
+pointer 272 100
+press 272
+release 272
+wait 60
+press 272
+release 272
+wait 2000
+down 29
+down 30
+up 30
+up 29
+wait 300
+down 111
+up 111
+wait 6000
+close
+SCRIPT
+wait
+trash="$work/reading/.local/share/Trash/files"
+cmp -s "$work/reading-1.ppm" "$work/reading-2.ppm" && fail "the file another program made did not show"
+[[ -e "$trash/b.txt" && -e "$work/reading/Here/0-first.txt" && -e "$work/reading/Here/c.txt" ]] || fail "the selection did not stay on b.txt when the folder was read again: $(ls "$trash" | head -3 | tr '\n' ' ')"
+[[ $(count "$trash") -eq 3001 && $(count "$work/reading/Here/Many") -eq 0 ]] || fail "not every entry of the folder of 3,000 was listed: $(count "$trash") in the trash, $(count "$work/reading/Here/Many") left"
+echo "ok   a folder read again keeps its selection by name; a folder of 3,000 opened lists every entry"
 
 echo "PASS check_files_work"

@@ -421,6 +421,21 @@ made and read back from the cache, the marks of failure, the large
 picture not decoded, a batch ended by a changed folder, the works closed
 on a batch.
 
+The file manager reads the folder it shows the same way
+(`projects/filemanager-shared/reading.mlx`): a pool task reads the
+directory and asks every entry what it is, and posts the records in
+parts. A folder being opened shows its first 256 entries at once and the
+rest as it comes, every 100 ms, each time in the order the folder is
+sorted by; a folder read again (it changed, F5, after a paste) keeps what
+it shows until the new reading is whole, then has its selection and its
+cursor back by name and is scrolled where it was. Asking again ends the
+reading before. What makes or renames an entry says which name to select
+when the reading brings it (`folder.selectWhenRead`). While something
+points at entries by their place (a press, the menu, renaming) the parts
+wait. `tests/1004_folder_reading_runtime.mlx` runs the reading without a
+window: whole and in parts, what each entry is, a path that is no
+folder, asked again during a reading, the works closed during one.
+
 ## Tests
 
 `tests/284_ui_widgets_runtime.mlx` drives the widgets on a CPU canvas as

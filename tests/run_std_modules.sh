@@ -630,6 +630,8 @@
 #                                       stopped, closed on, the trash
 #   tests/1002_filemanager_visible_range_runtime.mlx  the file manager
 #                                       draws from the first visible item
+#   tests/1004_folder_reading_runtime.mlx  a folder read by a task, in
+#                                       parts or whole
 #   tests/1003_thumbs_task_runtime.mlx  the desktop's thumbnails made by
 #                                       a task: the cache, the marks,
 #                                       the bound, a changed folder
@@ -1090,6 +1092,7 @@ run 1000_fs_tree_steps_runtime "std.fs's trees in steps: a tree with a file of 9
 run 1001_file_jobs_runtime "the desktop's file work beside a loop (projects/desktop/shared/transfers.mlx): a tree copied by a task with its progress, second names, two requests in their order, one stopped in its first path and one after it, works closed during a copy, a move, failures counted, the trash"
 run 1002_filemanager_visible_range_runtime "the file manager's visible range from the scroll position: the items a drawing begins and ends with are the ones a walk over all 16,384 finds, grid and list, at every scroll position near the top and the end"
 run 1003_thumbs_task_runtime "the desktop's thumbnails beside a loop (projects/desktop/shared/thumbs.mlx): a picture made by a task and read back from the cache, no picture and a 400-megapixel header marked and not decoded, a batch of twelve ended by a changed folder, the works closed on a batch"
+run 1004_folder_reading_runtime "a folder read beside a loop (projects/filemanager-shared/reading.mlx): 3,000 files, a folder, a program and two links read whole in one part and as they come with the first 256 first, a path that is no folder said so, asked again only the newest reading taken, the works closed during a reading"
 run 910_resonance_system_runtime "what resonance asks of the system it runs on (projects/desktop/audio/system.mlx) through the loop it runs on (dbus.loop), built for the host: a period timer readable by its token and not before its period; however the reads fall, what it says it fired adds up to the periods that passed by the clock (none early, none lost, a pause of several periods caught up in one read); what fired before timerTaken dropped; two timers apart; closed, nothing wakes the loop; no period no timer, a period past the clock's end one that never comes; INT and TERM on the stop handle, each said once; who holds something the process that has it open, by its name from /proc, cut to the room given, nobody what nobody has; ALSA's cards and PulseAudio apps Linux's"
 run 786_compositor_lock_hotkey_runtime "the compositor's lock hotkey under keyboard-shortcuts-inhibit (windows.mlx, keyboardKey, built for the host): a window that took the hotkeys gets Super and the other hotkeys, the lock hotkey still runs the locker and does not reach the window, Super does not stay held; without an inhibitor as ever"
 run 890_card_canvas_kernels_runtime "Voyager's card canvas's kernels (projects/webkit/port/mlx/card), compiled by our Vulkan driver's shader compiler and run in the interpreter of the card's words, word for word the processor's reference: the sprite for every alpha, the quad through maps at chance with edges, masks and matrices, the blur against three boxes run"
