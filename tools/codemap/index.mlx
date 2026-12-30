@@ -21,6 +21,7 @@ const lexer = @import("../../compiler/selfhost/lexer.mlx")
 const parser_module = @import("../../compiler/selfhost/parser.mlx")
 const token_module = @import("../../compiler/selfhost/lexer/token.mlx")
 const arena_allocator = @import("../../std/bootstrap/arena_allocator.mlx")
+const task = @import("std.task")
 const resolve_module = @import("./resolve.mlx")
 const cpp_module = @import("./cpp.mlx")
 
@@ -454,9 +455,24 @@ pub fn addFile(index: *Index, path: []const u8) -> u32 {
     const known = findFile(index, path)
     if known != NONE { return known }
     if index.*.fileCount >= MAX_FILES { return NONE }
-    // Read it.
-    const copy = index.*.allocator.alloc(path.length + 1, 1)
-    if copy == null { return NONE }
+    var text: Text = undefined
+    if !readText(index, path, index.*.allocator, &text) { return NONE }
+    return addRead(index, path, text.path, text.source, text.length)
+}
+
+// A file's path and text in memory of `allocator`, both with a 0 after
+// them.
+const Text = struct {
+    path: [*]u8
+    source: [*]u8
+    length: usize
+}
+
+// Reads the file at `path` (an editor's text of it instead, where there is
+// one); false when it cannot be read. Nothing of the index is written.
+fn readText(index: *Index, path: []const u8, allocator: Allocator, out: *Text) -> bool {
+    const copy = allocator.alloc(path.length + 1, 1)
+    if copy == null { return false }
     const bytes = copy.?
     var at: usize = 0
     while at < path.length {
@@ -464,31 +480,34 @@ pub fn addFile(index: *Index, path: []const u8) -> u32 {
         at += 1
     }
     bytes[path.length] = 0
+    out.*.path = bytes
     const overlay = overlayFor(index, path)
     if overlay != 18446744073709551615 {
         const given: *const Overlay = unsafe { @ptrFromInt(*const Overlay, index.*.overlays + overlay * @sizeOf(Overlay)) }
-        const text = index.*.allocator.alloc(given.*.sourceLength + 1, 16)
-        if text == null { return NONE }
+        const text = allocator.alloc(given.*.sourceLength + 1, 16)
+        if text == null { return false }
         var copied: usize = 0
         while copied < given.*.sourceLength {
             text.?[copied] = given.*.source[copied]
             copied += 1
         }
         text.?[given.*.sourceLength] = 0
-        return addRead(index, path, bytes, text.?, given.*.sourceLength)
+        out.*.source = text.?
+        out.*.length = given.*.sourceLength
+        return true
     }
     const file = std.fs.open(bytes, 0, 0)
-    if !std.fs.isValid(file) { return NONE }
+    if !std.fs.isValid(file) { return false }
     var status: std.fs.Stat = undefined
     if std.fs.fileStatus(file, &status) != 0 || status.size < 0 {
         _ = std.fs.close(file)
-        return NONE
+        return false
     }
     const size = @intCast(usize, status.size)
-    const memory = index.*.allocator.alloc(size + 1, 16)
+    const memory = allocator.alloc(size + 1, 16)
     if memory == null {
         _ = std.fs.close(file)
-        return NONE
+        return false
     }
     const source = memory.?
     var got: usize = 0
@@ -500,7 +519,9 @@ pub fn addFile(index: *Index, path: []const u8) -> u32 {
     }
     _ = std.fs.close(file)
     source[got] = 0
-    return addRead(index, path, bytes, source, got)
+    out.*.source = source
+    out.*.length = got
+    return true
 }
 
 // A file read: into the table, parsed.
@@ -607,48 +628,57 @@ fn parseFile(index: *Index, file: u32) -> void {
 
 // A list's capacity after giving the arena back what it does not use (at
 // least one item, so it can grow again).
-fn fitted(index: *Index, items: [*]u8, capacity: usize, length: usize, size: usize) -> usize {
+fn fitted(allocator: Allocator, items: [*]u8, capacity: usize, length: usize, size: usize) -> usize {
     const kept = if length > 0 { length } else { 1 }
-    if kept < capacity && index.*.allocator.rawResize(items, capacity * size, 16, kept * size) { return kept }
+    if kept < capacity && allocator.rawResize(items, capacity * size, 16, kept * size) { return kept }
     return capacity
 }
 
 // Lexes and parses a file's text; where its lines start.
 fn parseText(index: *Index, file: u32) -> void {
-    const record = fileAt(index, file)
+    parseRecord(fileAt(index, file), index.*.allocator)
+}
+
+// The same for a record alone, with the memory from `allocator`: nothing
+// of the index is read or written, so the files of a tree are parsed side
+// by side (parseTree), each thread with its own part of the arena.
+fn parseRecord(record: *FileRecord, allocator: Allocator) -> void {
     const source = record.*.source[0..record.*.sourceLength]
-    lexer.scanAllLengthInto(tokensOf(record), index.*.allocator, source, record.*.sourceLength)
+    lexer.scanAllLengthInto(tokensOf(record), allocator, source, record.*.sourceLength)
     // The tokens and then the nodes are the arena's last block while they
     // are made: what their estimates left over goes back to it.
     const tokens = tokensOf(record)
-    tokens.*.capacity = fitted(index, tokens.*.items, tokens.*.capacity, tokens.*.length, tokens.*.elementSize)
-    parser_module.initStoreAt(nodesOf(record), index.*.allocator, record.*.sourceLength / 8 + 64)
+    tokens.*.capacity = fitted(allocator, tokens.*.items, tokens.*.capacity, tokens.*.length, tokens.*.elementSize)
+    parser_module.initStoreAt(nodesOf(record), allocator, record.*.sourceLength / 8 + 64)
     var parser = parser_module.initLength(source, record.*.sourceLength, record.*.tokens, nodesOf(record))
     record.*.root = parser_module.parse(&parser)
     record.*.parseErrors = parser.errorCount
     const nodes = nodesOf(record)
-    nodes.*.capacity = fitted(index, nodes.*.items, nodes.*.capacity, nodes.*.length, @sizeOf(parser_module.Node))
+    nodes.*.capacity = fitted(allocator, nodes.*.items, nodes.*.capacity, nodes.*.length, @sizeOf(parser_module.Node))
     // Every node unresolved to begin with.
     const count = record.*.nodes.length
-    const memory = index.*.allocator.alloc(count * 4 + 4, 16)
+    const memory = allocator.alloc(count * 4 + 4, 16)
     unsafe { record.*.nodeSymbols = @ptrCast([*]u32, memory.?) }
     var at: usize = 0
     while at < count {
         record.*.nodeSymbols[at] = NONE
         at += 1
     }
-    lineTable(index, file)
+    linesOf(record, allocator)
 }
 
 // Where a file's lines start.
 fn lineTable(index: *Index, file: u32) -> void {
-    const record = fileAt(index, file)
+    linesOf(fileAt(index, file), index.*.allocator)
+}
+
+fn linesOf(record: *FileRecord, allocator: Allocator) -> void {
     const source = record.*.source[0..record.*.sourceLength]
     var lines: usize = 1
     for byte in source {
         if byte == 10 { lines += 1 }
     }
-    const starts = index.*.allocator.alloc(lines * 4 + 4, 16)
+    const starts = allocator.alloc(lines * 4 + 4, 16)
     unsafe { record.*.lineStarts = @ptrCast([*]u32, starts.?) }
     record.*.lineStarts[0] = 0
     var line: usize = 1
@@ -855,8 +885,60 @@ fn isSkippedDirectory(name: []const u8) -> bool {
     return sameBytes(name, ".git") || sameBytes(name, "mlx-out") || sameBytes(name, "zig-out") || sameBytes(name, ".zig-cache") || sameBytes(name, "node_modules") || sameBytes(name, ".claude")
 }
 
-// Every .mlx file under directory `path`.
+// Every .mlx file under directory `path`: the tree is walked first, then
+// its files are read and parsed side by side (parseTree), and then they
+// get their numbers in the order the walk found them, as if each had been
+// read where it was found.
 pub fn addTree(index: *Index, path: []const u8) -> void {
+    const arena = arenaOf(index)
+    const mark = arena.*.offset
+    var found = Found.{ .names = 0, .used = 0, .capacity = 0, .count = 0 }
+    walkTree(index, path, &found)
+    if found.count == 0 {
+        arena.*.offset = mark
+        return
+    }
+    parseTree(index, &found, mark)
+}
+
+// The paths a walk found, one after the other with a 0 after each, at the
+// arena's end (the block grows in place; it goes when the files are in).
+const Found = struct {
+    names: usize
+    used: usize
+    capacity: usize
+    count: usize
+}
+
+fn foundPath(index: *Index, found: *Found, path: []const u8) -> void {
+    if index.*.fileCount + found.*.count >= MAX_FILES { return }
+    const allocator = index.*.allocator
+    if found.*.used + path.length + 1 > found.*.capacity {
+        var capacity = if found.*.capacity == 0 { 65536 } else { found.*.capacity * 2 }
+        while capacity < found.*.used + path.length + 1 { capacity = capacity * 2 }
+        if found.*.names == 0 {
+            const memory = allocator.alloc(capacity, 16)
+            if memory == null { return }
+            found.*.names = @intFromPtr(memory.?)
+        } else {
+            const grown = allocator.rawRemap(unsafe { @ptrFromInt([*]u8, found.*.names) }, found.*.capacity, 16, capacity)
+            if grown == null { return }
+            found.*.names = @intFromPtr(grown.?)
+        }
+        found.*.capacity = capacity
+    }
+    const bytes: [*]u8 = unsafe { @ptrFromInt([*]u8, found.*.names + found.*.used) }
+    var at: usize = 0
+    while at < path.length {
+        bytes[at] = path[at]
+        at += 1
+    }
+    bytes[path.length] = 0
+    found.*.used += path.length + 1
+    found.*.count += 1
+}
+
+fn walkTree(index: *Index, path: []const u8, found: *Found) -> void {
     var buffer: [1100]u8 = undefined
     const bytes: [*]u8 = &buffer
     if path.length > 1000 { return }
@@ -886,13 +968,248 @@ pub fn addTree(index: *Index, path: []const u8) -> void {
             }
             const full = bytes[0..path.length + 1 + length]
             if kind == 4 && !isSkippedDirectory(entry) {
-                addTree(index, full)
+                walkTree(index, full, found)
             } else if kind == 8 && length > 4 && sameBytes(entry[length - 4..length], ".mlx") {
-                _ = addFile(index, full)
+                foundPath(index, found, full)
             }
         }
     }
     _ = std.fs.close(std.fs.File.{ .descriptor = handle })
+}
+
+// ---------------------------------------------------------------------------
+// Parsing a tree's files side by side
+
+// A thread's part of the arena while a tree is parsed: memory is taken
+// from it as from the arena itself (the last block grows and shrinks in
+// place, which the token and node lists count on), and when it is full the
+// thread takes the next part from the arena, or more room behind this
+// one where nothing was taken after it. The arena's own offset is moved by
+// compare and exchange alone while the parts are out.
+const Piece = struct {
+    arena: usize
+    // Where the part lies in the arena (bytes from its start).
+    base: usize
+    capacity: usize
+    offset: usize
+}
+
+const PIECE_BYTES: usize = 8388608
+// Fewer files than this are parsed one after the other: a small tree
+// starts no thread.
+const SIDE_BY_SIDE: usize = 32
+
+// Room of `bytes` from the arena's end for a thread (its place in the
+// arena; NODE_NONE: the arena is full).
+fn claimRoom(arena: *arena_allocator.Arena, bytes: usize) -> usize {
+    while true {
+        const seen = @atomicLoad(usize, &arena.*.offset, acquire)
+        const start = (seen + 15) / 16 * 16
+        const end = start +% bytes
+        if end > arena.*.capacity || bytes > arena.*.capacity { return NODE_NONE }
+        if @cmpxchgWeak(usize, &arena.*.offset, seen, end, acq_rel, acquire).0 { return start }
+    }
+    return NODE_NONE
+}
+
+fn pieceAlloc(context: *anyopaque, length: usize, alignment: usize) -> ?[*]u8 {
+    unsafe {
+        const piece = @ptrCast(*Piece, context)
+        const arena = @ptrFromInt(*arena_allocator.Arena, piece.*.arena)
+        const memory = @intFromPtr(arena.*.memory)
+        const step = if alignment <= 1 { 1 } else { alignment }
+        var start = (memory + piece.*.base + piece.*.offset + step - 1) / step * step - memory - piece.*.base
+        if start + length > piece.*.capacity {
+            // More room behind this part, where it is the arena's last.
+            const end = piece.*.base + piece.*.capacity
+            const more = if start + length - piece.*.capacity > PIECE_BYTES { start + length - piece.*.capacity } else { PIECE_BYTES }
+            if piece.*.capacity > 0 && end +% more <= arena.*.capacity && more <= arena.*.capacity && @cmpxchgStrong(usize, &arena.*.offset, end, end + more, acq_rel, acquire).0 {
+                piece.*.capacity += more
+            } else {
+                const room = if length + step + 16 > PIECE_BYTES { length + step + 16 } else { PIECE_BYTES }
+                const base = claimRoom(arena, room)
+                if base == NODE_NONE { return null }
+                piece.*.base = base
+                piece.*.capacity = room
+                piece.*.offset = 0
+                start = (memory + base + step - 1) / step * step - memory - base
+            }
+        }
+        piece.*.offset = start + length
+        return @ptrFromInt([*]u8, memory + piece.*.base + start)
+    }
+}
+
+fn pieceResize(context: *anyopaque, memory: [*]u8, length: usize, alignment: usize, new_length: usize) -> bool {
+    unsafe {
+        const piece = @ptrCast(*Piece, context)
+        const arena = @ptrFromInt(*arena_allocator.Arena, piece.*.arena)
+        const start = @intFromPtr(memory) -% @intFromPtr(arena.*.memory) -% piece.*.base
+        // Not this part's last block: it stays as it is.
+        if start +% length != piece.*.offset || start >= piece.*.capacity { return new_length <= length }
+        if start + new_length > piece.*.capacity {
+            const end = piece.*.base + piece.*.capacity
+            const more = if start + new_length - piece.*.capacity > PIECE_BYTES { start + new_length - piece.*.capacity } else { PIECE_BYTES }
+            if end +% more > arena.*.capacity || more > arena.*.capacity { return false }
+            if !@cmpxchgStrong(usize, &arena.*.offset, end, end + more, acq_rel, acquire).0 { return false }
+            piece.*.capacity += more
+        }
+        piece.*.offset = start + new_length
+        return true
+    }
+}
+
+fn pieceRemap(context: *anyopaque, memory: [*]u8, length: usize, alignment: usize, new_length: usize) -> ?[*]u8 {
+    if pieceResize(context, memory, length, alignment, new_length) { return memory }
+    const replacement = pieceAlloc(context, new_length, alignment)
+    if replacement == null { return null }
+    const result = replacement.?
+    const count = if length < new_length { length } else { new_length }
+    var at: usize = 0
+    while at < count {
+        result[at] = memory[at]
+        at += 1
+    }
+    return result
+}
+
+fn pieceFree(context: *anyopaque, memory: [*]u8, length: usize, alignment: usize) -> void {}
+
+// One file of a tree to read and parse: the index (its address), the row
+// of parts, the name and the record to fill. A job writes its record and
+// its thread's part and nothing else; the index it only reads (the
+// editor's texts). Made here alone, so the addresses are what they say.
+pub const ParseJob = @sealed(struct {
+    index: usize
+    pieces: usize
+    rows: usize
+    name: usize
+    nameLength: usize
+    record: usize
+    read: bool
+
+    pub fn run(self: *Self) -> void {
+        var row = task.workerIndex()
+        if row >= self.*.rows { row = self.*.rows - 1 }
+        unsafe {
+            const index = @ptrFromInt(*Index, self.*.index)
+            const piece = @ptrFromInt(*Piece, self.*.pieces + row * @sizeOf(Piece))
+            const allocator = Allocator.{
+                .context = @ptrCast(*anyopaque, piece),
+                .allocFn = pieceAlloc,
+                .resizeFn = pieceResize,
+                .remapFn = pieceRemap,
+                .freeFn = pieceFree,
+            }
+            const record = @ptrFromInt(*FileRecord, self.*.record)
+            const path = @ptrFromInt([*]const u8, self.*.name)[0..self.*.nameLength]
+            var text: Text = undefined
+            if !readText(index, path, allocator, &text) { return }
+            record.*.path = text.path
+            record.*.pathLength = path.length
+            record.*.source = text.source
+            record.*.sourceLength = text.length
+            record.*.loaded = false
+            record.*.isC = false
+            record.*.refStart = 0
+            record.*.refEnd = 0
+            parseRecord(record, allocator)
+            self.*.read = true
+        }
+    }
+})
+
+// The files `found` names: read and parsed, then into the table in their
+// order. (`mark`: the arena's offset before the walk; the names lie from
+// there.)
+fn parseTree(index: *Index, found: *Found, mark: usize) -> void {
+    const arena = arenaOf(index)
+    const allocator = index.*.allocator
+    const count = found.*.count
+    // Few files: one after the other, each read where the table has it.
+    // (Their names are copied out of the arena's end first: the files'
+    // memory goes where the names lay.)
+    if count < SIDE_BY_SIDE {
+        const pages = std.page_allocator.init()
+        const kept = pages.alloc(found.*.used, 16)
+        if kept == null { return }
+        const names = kept.?
+        var at: usize = 0
+        while at < found.*.used {
+            names[at] = unsafe { @ptrFromInt([*]u8, found.*.names) }[at]
+            at += 1
+        }
+        arena.*.offset = mark
+        var start: usize = 0
+        var file: usize = 0
+        while file < count {
+            var end = start
+            while names[end] != 0 { end += 1 }
+            _ = addFile(index, names[start..end])
+            start = end + 1
+            file += 1
+        }
+        pages.free(names, found.*.used, 16)
+        return
+    }
+    // The jobs, the records they fill and a part of the arena for each
+    // thread. (The records are copied into the table afterwards: a file
+    // that cannot be read, or is there already, gets no number.)
+    const rows = task.workerRows()
+    const jobs_memory = allocator.alloc(count * @sizeOf(ParseJob), 16)
+    const records_memory = allocator.alloc(count * @sizeOf(FileRecord), 16)
+    const pieces_memory = allocator.alloc(rows * @sizeOf(Piece), 16)
+    if jobs_memory == null || records_memory == null || pieces_memory == null { return }
+    const jobs: [*]ParseJob = unsafe { @ptrCast([*]ParseJob, jobs_memory.?) }
+    const pieces: [*]Piece = unsafe { @ptrCast([*]Piece, pieces_memory.?) }
+    var row: usize = 0
+    while row < rows {
+        pieces[row] = Piece.{ .arena = @intFromPtr(arena), .base = 0, .capacity = 0, .offset = 0 }
+        row += 1
+    }
+    var start: usize = 0
+    var file: usize = 0
+    while file < count {
+        const name: [*]const u8 = unsafe { @ptrFromInt([*]const u8, found.*.names + start) }
+        var length: usize = 0
+        while name[length] != 0 { length += 1 }
+        jobs[file] = ParseJob.{
+            .index = @intFromPtr(index),
+            .pieces = @intFromPtr(pieces),
+            .rows = rows,
+            .name = @intFromPtr(name),
+            .nameLength = length,
+            .record = @intFromPtr(records_memory.?) + file * @sizeOf(FileRecord),
+            .read = false,
+        }
+        start += length + 1
+        file += 1
+    }
+    task.parallel_for(jobs[0..count]) |job| { job.run() }
+    // What the last part did not use goes back to the arena; a part that
+    // is asked again later (a list that grows) takes new room.
+    row = 0
+    while row < rows {
+        if pieces[row].capacity > 0 && pieces[row].base + pieces[row].capacity == arena.*.offset { arena.*.offset = pieces[row].base + pieces[row].offset }
+        pieces[row].capacity = pieces[row].offset
+        row += 1
+    }
+    // Into the table, in the walk's order.
+    file = 0
+    while file < count {
+        const from: *FileRecord = unsafe { @ptrFromInt(*FileRecord, jobs[file].record) }
+        if jobs[file].read && index.*.fileCount < MAX_FILES && findFile(index, from.*.path[0..from.*.pathLength]) == NONE {
+            const id = @intCast(u32, index.*.fileCount)
+            index.*.fileCount += 1
+            const record = fileAt(index, id)
+            record.* = from.*
+            var slot = fileSlot(index, from.*.path[0..from.*.pathLength])
+            while index.*.fileTable[slot] != NONE { slot = (slot + 1) % FILE_SLOTS }
+            index.*.fileTable[slot] = id
+            record.*.symbol = addSymbol(index, FILE, id, 0, 0, record.*.root, NONE)
+        }
+        file += 1
+    }
 }
 
 // Declarations of every file (imports load more files: until none is

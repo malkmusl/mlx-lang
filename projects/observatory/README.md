@@ -29,6 +29,12 @@ groups in a translucent sidebar, the name, Build, the history (*Since
 HEAD*, with Commit) and a search field in the toolbar, and where you are
 in the status bar. There is nothing to read again by hand: files changed
 on disk (by Git, another editor or a save) are read again by themselves.
+(Every two seconds the app looks at the times of the files it has read
+and of their folders, and compares them with what it saw when it had read
+the code: all the files, those that only an import reaches too. The look
+is a task beside the window, [`disk.mlx`](disk.mlx): some 5,400 status
+calls for this repository that the window's thread does not make; it
+asks only for the files of the open tabs.)
 
 At the top of the sidebar, *Programs* is the explorer, as an IDE has
 one: the program shown (a click lists them all to choose from) and under
@@ -798,8 +804,12 @@ of popping up.
 
 - [`tools/codemap/index.mlx`](../../tools/codemap/index.mlx) reads every
   `.mlx` file under the root with the compiler's own lexer and parser. It
-  resolves each name to what it declares. For the whole repository (700
-  files, 64,000 declarations, 340,000 uses) that takes about 1.5 seconds.
+  resolves each name to what it declares. The files of a tree are read
+  and parsed side by side, in tasks, and numbered in the order they were
+  found ([`docs/internals/observatory-tasks.md`](../../docs/internals/observatory-tasks.md));
+  resolving is one file after the other. For the whole repository (4,900
+  files, 686,000 declarations, 3,900,000 uses) that takes about 2.3
+  seconds on four processors.
 - [`graph.mlx`](graph.mlx) makes the tree of nodes (folders, files,
   declarations, members), works out a node's connections and ranks search
   matches. [`layout.mlx`](layout.mlx) lays the tree out:
@@ -816,7 +826,8 @@ of popping up.
   std.math's sines, roots and clamping), makes the frame's primitives and places labels
   so none covers another; [`navigation.mlx`](navigation.mlx) (reading,
   selecting, searching), [`input.mlx`](input.mlx), [`drawing.mlx`](drawing.mlx)
-  and [`detail.mlx`](detail.mlx) (the panels), [`tabs.mlx`](tabs.mlx),
+  and [`detail.mlx`](detail.mlx) (the panels), [`tabs.mlx`](tabs.mlx)
+  with [`disk.mlx`](disk.mlx) (the look at the files' times, a task),
   [`editor_view.mlx`](editor_view.mlx) and [`assist.mlx`](assist.mlx) (the
   editor), [`lists.mlx`](lists.mlx), [`filters.mlx`](filters.mlx),
   [`project.mlx`](project.mlx) and [`actions.mlx`](actions.mlx) (the
@@ -833,7 +844,8 @@ of popping up.
   Then it puts what the 2D canvas drew (panels, labels) over them. The panel
   (`std.ui.wayland.panel`) runs it through its `scene` hook, in the same
   frame after the canvas. Without Vulkan, `scene.drawCpu` draws the same
-  picture on the CPU.
+  picture on the CPU, in bands of rows on as many processors as there
+  are ([`docs/internals/observatory-tasks.md`](../../docs/internals/observatory-tasks.md)).
 
 The compiler puts struct literals and structs returned by value in an arena
 that is never freed. See
@@ -1022,6 +1034,10 @@ committed).
    on *Watch threads*), and looks for the two in the panel; shows the
    threads of the same program started without `MLX_TASKS`, and what is
    left of one that was ended.
+7. Runs the app on a tree with a file that only an import reaches, in a
+   folder the walk of the tree leaves out (as `mlx-out/version.mlx` in
+   this repository): the code is read once and not again while nothing
+   changes on disk, and once more after a file is written.
 
 `tools/check_codemap_tasks.sh` checks `mlx-codemap tasks` on programs that
 stand still while it looks: a known tree of tasks, waits and locks, a

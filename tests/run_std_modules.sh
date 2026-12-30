@@ -655,6 +655,18 @@
 #   tests/1003_thumbs_task_runtime.mlx  the desktop's thumbnails made by
 #                                       a task: the cache, the marks,
 #                                       the bound, a changed folder
+#   tests/1030_codemap_parse_side_by_side_runtime.mlx
+#                                       tools/codemap/index.mlx: a tree's
+#                                       files parsed side by side, the
+#                                       index as if one after the other
+#   tests/1031_observatory_scene_bands_runtime.mlx
+#                                       projects/observatory/scene.mlx: the
+#                                       map drawn in bands of rows, the
+#                                       picture one thread draws
+#   tests/1032_observatory_disk_look_runtime.mlx
+#                                       projects/observatory/disk.mlx: the
+#                                       look at the files' times beside
+#                                       the window, the walk's answer
 #   tests/962_task_pool_storm_runtime.mlx  everything at once, and the
 #                                       process's end in it
 #   tests/1010_ipc_pending_runtime.mlx  a reply taken when it is there:
@@ -1136,6 +1148,9 @@ run 1012_terminal_moves_runtime "std.terminal's cells moved by blocks, against a
 run 1013_editor_lines_runtime "the desktop's editor keeps its line starts up to date at an edit and moves its text by blocks, against a text kept a byte at a time and the lines a reading of the whole text finds, at chance: selections of every size replaced, deleted and typed over, new lines, tabs, backspaces, undo and redo, more lines than the table holds, a text that does not fit"
 run 1014_lock_answers_runtime "the lock's question to the login service, taken when it is there (lock/login.mlx's begin and step), against a bus the test plays: the owner named by the bus, the Unlock to it, true allows and false denies, the password in no buffer once it went; true with the serials to come before anything was asked, before the owner is named and after, from another connection, and the owner named by somebody else, passed over; the service's true to the attempt before (answered twice, answered after five seconds of silence) not the next attempt's; errors, a name that is no connection's, the bus gone in the middle; a second password while one is checked wiped unsent"
 run 1015_sound_recheck_runtime "control's Sound page tells the server to ask the bus again a fifth of a second after a permission was switched, by a due time and not a sleep: not said before its time however often the tick looks, said once it has come, waited out and said by a window that closes meanwhile, nothing waited for when nothing is owed"
+run 1030_codemap_parse_side_by_side_runtime "the code index of a tree whose 97 files are read and parsed side by side is the index of the same files read one after the other: numbers in the walk's order, tokens, nodes, declarations and uses; a file of 2.6 MB; a file known before; a folder of five"
+run 1031_observatory_scene_bands_runtime "Observatory's map drawn on the processor in bands of rows, several at a time, is word for word the picture one thread draws: spheres, glows and lines at chance, a short last band, a view cut by the picture's edge, a small one, an empty one, the background as a tile; nothing outside the view written"
+run 1032_observatory_disk_look_runtime "Observatory's look at the disk beside its window (the newest time of 200 files and their folders, how many are there) answers what the walk on the calling thread answers: nothing to wait on before the first look, no second look while one is under way, a file written later, one taken away, a folder's time alone; a look forgotten answers nothing and the next one does; closed with 40,000 names under way"
 run 910_resonance_system_runtime "what resonance asks of the system it runs on (projects/desktop/audio/system.mlx) through the loop it runs on (dbus.loop), built for the host: a period timer readable by its token and not before its period; however the reads fall, what it says it fired adds up to the periods that passed by the clock (none early, none lost, a pause of several periods caught up in one read); what fired before timerTaken dropped; two timers apart; closed, nothing wakes the loop; no period no timer, a period past the clock's end one that never comes; INT and TERM on the stop handle, each said once; who holds something the process that has it open, by its name from /proc, cut to the room given, nobody what nobody has; ALSA's cards and PulseAudio apps Linux's"
 run 786_compositor_lock_hotkey_runtime "the compositor's lock hotkey under keyboard-shortcuts-inhibit (windows.mlx, keyboardKey, built for the host): a window that took the hotkeys gets Super and the other hotkeys, the lock hotkey still runs the locker and does not reach the window, Super does not stay held; without an inhibitor as ever"
 run 890_card_canvas_kernels_runtime "Voyager's card canvas's kernels (projects/webkit/port/mlx/card), compiled by our Vulkan driver's shader compiler and run in the interpreter of the card's words, word for word the processor's reference: the sprite for every alpha, the quad through maps at chance with edges, masks and matrices, the blur against three boxes run"
