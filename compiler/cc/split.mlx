@@ -27,6 +27,18 @@
 // other register class is a bitcast: bits are moved, never converted, so
 // a signalling NaN and a negative zero pass as they are.
 //
+// A word that holds a pointer or a 64-bit integer by the C type of the
+// object in the place (or by an 8-byte access, in a byte array something
+// is constructed in) is one atom whatever else reaches into it: the byte
+// an empty std::optional or a union stores beside the pointer it later
+// holds is put into the word, a union's narrow member read from it, with
+// masks and shifts. Cut at that byte the pointer would stand nowhere
+// whole, neither in a register nor in the frame, and a collector that
+// scans the stack conservatively (JavaScriptCore's) would free the object
+// under it at the next call; nor would a copy of the word from or to
+// memory be one move any more, which what other threads read and write
+// (a JSValue) must be. Such a copy keeps both its sides whole.
+//
 // What keeps a place in memory, on purpose: its address stored, passed
 // to a call that is not inlined, captured, given to inline assembly or to
 // any other `external` (the vector operations of part C among them: a
@@ -54,6 +66,7 @@
 const base = @import("./base.mlx")
 const ir = @import("./ir.mlx")
 const irgen = @import("./irgen.mlx")
+const types = @import("./types.mlx")
 const lir = @import("../../compiler/selfhost/ir/lir.mlx")
 const operands = @import("../../compiler/selfhost/ir/operands.mlx")
 
@@ -89,7 +102,16 @@ const P_REASON: usize = 8
 // The bytes its accesses reach (a frame_local's size is at least 8: a
 // 4-byte local's says more than the local has).
 const P_EXTENT: usize = 9
-const P_WORDS: usize = 10
+// Its words (bit k: the one of the 8 bytes from k on, k a multiple of 8)
+// that stay whole; that an access reads or writes whole; that an access
+// other than a copy does as an integer; that hold a pointer or a 64-bit
+// integer by the object's type; that are bytes of char arrays only.
+const P_WHOLE: usize = 10
+const P_EIGHT: usize = 11
+const P_SCALAR: usize = 12
+const P_POINTER: usize = 13
+const P_STORAGE: usize = 14
+const P_WORDS: usize = 15
 
 // An atom's words: its offset in the place, its width, its form, whether
 // anything writes a defined value to it, its slot + 1.
@@ -137,6 +159,8 @@ var kinds: usize = 0 // (per run)
 var pieceMasks: usize = 0 // (per run)
 var memoryFed: usize = 0 // (per run)
 var firstTarget: usize = 0 // (per run)
+// (A byte per load of memory: it reads a word that stays whole.)
+var wholeLoads: usize = 0 // (per run)
 var map: usize = 0 // (per run)
 var pieceStart: usize = 0 // (per run)
 var places: usize = 0 // (per run)
@@ -155,6 +179,10 @@ var operandCapacity: usize = 0 // (per run)
 var slotPlace: usize = 0 // (per run)
 var slotOffset: usize = 0 // (per run)
 var failed = false // (per run)
+// The places by their frame offset (findPlaces' hash table).
+var placeKeys: usize = 0 // (per run)
+var placeSlots: usize = 0 // (per run)
+var placeCapacity: usize = 0 // (per run)
 
 fn word(table: usize, index: usize) -> usize { return base.getWord(table + index * 8) }
 fn setWord(table: usize, index: usize, value: usize) -> void { base.putWord(table + index * 8, value) }
@@ -193,6 +221,7 @@ const WHY_ZEROING: usize = 5
 const WHY_USE: usize = 6
 const WHY_UNWRITTEN: usize = 7
 const WHY_LIMIT: usize = 8
+const WHY_ACROSS: usize = 9
 
 fn why(reason: usize) -> []const u8 {
     if reason == WHY_SHAPE { return "above rbp, of no known size or over 64 bytes" }
@@ -202,6 +231,7 @@ fn why(reason: usize) -> []const u8 {
     if reason == WHY_ZEROING { return "a zeroing not inside it or whose result is read" }
     if reason == WHY_USE { return "its address used by something other than a load or store" }
     if reason == WHY_UNWRITTEN { return "nothing here stores to it" }
+    if reason == WHY_ACROSS { return "an access reaches into a pointer's word from outside it" }
     return "MLX_CC_SPLIT_LIMIT"
 }
 
@@ -369,6 +399,9 @@ fn findPlaces() -> void {
     while capacity < total * 2 { capacity *= 2 }
     const keys = base.scratch(capacity * 8)
     const slots = base.scratch(capacity * 8)
+    placeKeys = keys
+    placeSlots = slots
+    placeCapacity = capacity
     places = base.scratch(total * P_WORDS * 8)
     i = 0
     while i < count {
@@ -517,6 +550,13 @@ fn checkUses() -> void {
     }
 }
 
+// The boundaries that would fall inside a word that stays whole (the
+// seven after each word's first byte): there are none.
+fn insideWhole(p: usize) -> usize { return placeWord(p, P_WHOLE) *% 254 }
+
+// Whether the word at `offset` stays whole.
+fn isWhole(p: usize, offset: usize) -> bool { return offset & 7 == 0 && offset < MAX_BYTES && (placeWord(p, P_WHOLE) >> @intCast(u6, offset)) & 1 != 0 }
+
 // The bits of a place's boundaries from `offset` on, `width` of them.
 fn boundsAt(p: usize, offset: usize, width: usize) -> usize {
     return (placeWord(p, P_BOUND) >> @intCast(u6, offset)) & ((@intCast(usize, 1) << @intCast(u6, width)) - 1)
@@ -524,7 +564,7 @@ fn boundsAt(p: usize, offset: usize, width: usize) -> usize {
 
 fn addBounds(p: usize, offset: usize, bits: usize) -> bool {
     const before = placeWord(p, P_BOUND)
-    const after = before | (bits << @intCast(u6, offset))
+    const after = before | ((bits << @intCast(u6, offset)) & ~insideWhole(p))
     if after == before { return false }
     setPlaceWord(p, P_BOUND, after)
     return true
@@ -536,10 +576,70 @@ fn noteAccess(p: usize, offset: usize, width: usize) -> void {
     if offset + width < MAX_BYTES { const end = addBounds(p, offset + width, bit) }
 }
 
-// The accesses of the places still to be split, their kinds, and the
-// boundaries they draw; then the two sides of every copy divided alike,
-// and no atom of 3, 5, 6 or 7 bytes.
-fn divide() -> void {
+// The object of type `ty` that starts `offset` bytes into the place `p`:
+// which of the place's words its pointers and 64-bit integers are, and
+// which bytes only char arrays are (storage something is constructed in).
+fn markWords(p: usize, ty: usize, offset: usize) -> void {
+    const k = types.kind(ty)
+    const size = @intCast(usize, types.size(ty))
+    if size == 0 || size > MAX_BYTES || offset + size > MAX_BYTES { return }
+    if k == types.STRUCT || k == types.UNION {
+        var m = types.at(ty).*.members
+        while m != 0 {
+            const member = types.member(m)
+            markWords(p, member.*.ty, offset + @intCast(usize, member.*.offset))
+            m = member.*.next
+        }
+        return
+    }
+    if k == types.ARRAY {
+        const element = types.baseOf(ty)
+        const step = @intCast(usize, types.size(element))
+        if step == 1 {
+            setPlaceWord(p, P_STORAGE, placeWord(p, P_STORAGE) | rangeMask(offset, size))
+            return
+        }
+        var at: usize = 0
+        while step != 0 && at + step <= size {
+            markWords(p, element, offset + at)
+            at += step
+        }
+        return
+    }
+    if k == types.FLOAT || k == types.DOUBLE || k == types.LDOUBLE || size < 8 || offset & 7 != 0 { return }
+    var at: usize = 0
+    while at + 8 <= size {
+        const bit: usize = 1
+        setPlaceWord(p, P_POINTER, placeWord(p, P_POINTER) | (bit << @intCast(u6, offset + at)))
+        at += 8
+    }
+}
+
+// The object of type `ty` at the frame offset `offset` (ir.placeTypes
+// says every local's; 0: of no one type, taken as bytes).
+pub fn noteObject(offset: usize, ty: usize) -> void {
+    var at = (offset *% 2654435761) & (placeCapacity - 1)
+    while word(placeKeys, at) != 0 {
+        if word(placeKeys, at) == offset + 1 {
+            const p = word(placeSlots, at)
+            if placeWord(p, P_OK) != 0 { markWords(p, ty, 0) }
+            return
+        }
+        at = (at + 1) & (placeCapacity - 1)
+    }
+}
+
+// An access of a place noted: the bytes, and the word if it is one.
+fn noteBytes(p: usize, offset: usize, width: usize, scalar: bool) -> void {
+    setPlaceWord(p, P_ACCESSED, placeWord(p, P_ACCESSED) | rangeMask(offset, width))
+    if width != 8 || offset & 7 != 0 || offset >= MAX_BYTES { return }
+    const bit: usize = 1
+    setPlaceWord(p, P_EIGHT, placeWord(p, P_EIGHT) | (bit << @intCast(u6, offset)))
+    if scalar { setPlaceWord(p, P_SCALAR, placeWord(p, P_SCALAR) | (bit << @intCast(u6, offset))) }
+}
+
+// The accesses of the places still to be split and their kinds.
+fn collectAccesses() -> void {
     var i: usize = 0
     while i < count {
         const inst = oldInst(i)
@@ -549,17 +649,14 @@ fn divide() -> void {
             // (The address a slot keeps of a split place: nothing reads it.)
             setWord(kinds, i, K_ADDRESS)
         } else if inst.opcode == lir.Opcode.load && splitPlace(inst.arg0) != 0 {
-            const p = splitPlace(inst.arg0) - 1
-            setWord(kinds, i, if isCopyLoad(i) { K_COPY_LOAD } else { K_LOAD })
-            noteAccess(p, word(offsetOf, inst.arg0), inst.arg1)
-            setPlaceWord(p, P_ACCESSED, placeWord(p, P_ACCESSED) | rangeMask(word(offsetOf, inst.arg0), inst.arg1))
+            const copied = isCopyLoad(i)
+            setWord(kinds, i, if copied { K_COPY_LOAD } else { K_LOAD })
+            noteBytes(splitPlace(inst.arg0) - 1, word(offsetOf, inst.arg0), inst.arg1, !copied && !isFloatType(inst.typeId))
         } else if inst.opcode == lir.Opcode.store {
             const copied = isCopyLoad(inst.arg1) && oldInst(inst.arg1).arg1 == inst.arg2
             if splitPlace(inst.arg0) != 0 {
-                const p = splitPlace(inst.arg0) - 1
                 setWord(kinds, i, if copied { K_COPY_STORE } else { K_STORE })
-                noteAccess(p, word(offsetOf, inst.arg0), inst.arg2)
-                setPlaceWord(p, P_ACCESSED, placeWord(p, P_ACCESSED) | rangeMask(word(offsetOf, inst.arg0), inst.arg2))
+                noteBytes(splitPlace(inst.arg0) - 1, word(offsetOf, inst.arg0), inst.arg2, !copied && inst.arg1 < count && !isFloatType(oldInst(inst.arg1).typeId))
                 if copied && splitPlace(oldInst(inst.arg1).arg0) == 0 {
                     setWord(kinds, inst.arg1, K_MEMORY_LOAD)
                     if word(firstTarget, inst.arg1) == 0 { setWord(firstTarget, inst.arg1, i + 1) }
@@ -569,8 +666,138 @@ fn divide() -> void {
                 if splitPlace(oldInst(inst.arg1).arg0) != 0 { setWord(kinds, i, K_COPY_STORE) }
             }
         } else if inst.opcode == lir.Opcode.external && inst.arg0 & 255 == irgen.EXT_MEMZERO && inst.arg2 == 1 && splitPlace(lir.getExtra(program, inst.arg1)) != 0 {
-            const address = lir.getExtra(program, inst.arg1)
             setWord(kinds, i, K_ZERO)
+        }
+        i += 1
+    }
+}
+
+// The words that stay whole: by the objects' types, then both sides of
+// every copy of such a word. A place with an access across one's edge
+// stays in memory (a packed struct's member copied from a pointer): how
+// many do.
+fn keepWhole() -> usize {
+    var p: usize = 0
+    while p < placeCount {
+        if placeWord(p, P_OK) != 0 {
+            // (A word of a char array when an integer access takes it
+            // whole.)
+            var storage = placeWord(p, P_STORAGE)
+            storage &= storage >> 1
+            storage &= storage >> 2
+            storage &= storage >> 4
+            setPlaceWord(p, P_WHOLE, placeWord(p, P_EIGHT) & (placeWord(p, P_POINTER) | (storage & placeWord(p, P_SCALAR))))
+        }
+        p += 1
+    }
+    var refused: usize = 0
+    var changed = true
+    while changed {
+        changed = false
+        var i: usize = 0
+        while i < count {
+            if word(kinds, i) == K_COPY_STORE && oldInst(i).arg2 == 8 {
+                const inst = oldInst(i)
+                const source = oldInst(inst.arg1)
+                const to = splitPlace(inst.arg0)
+                const from = splitPlace(source.arg0)
+                const toWhole = to != 0 && isWhole(to - 1, word(offsetOf, inst.arg0))
+                // (The load of a word from memory: the mark goes over to
+                // what else its value is stored into.)
+                const fromWhole = if from != 0 { isWhole(from - 1, word(offsetOf, source.arg0)) } else { base.get8(wholeLoads + inst.arg1) != 0 }
+                if toWhole != fromWhole {
+                    if !toWhole && to != 0 {
+                        if keepWord(to - 1, word(offsetOf, inst.arg0)) { changed = true } else { refused += 1 }
+                    } else if !fromWhole && from != 0 {
+                        if keepWord(from - 1, word(offsetOf, source.arg0)) { changed = true } else { refused += 1 }
+                    } else if !fromWhole {
+                        base.put8(wholeLoads + inst.arg1, 1)
+                        changed = true
+                    }
+                }
+            }
+            i += 1
+        }
+    }
+    // An access from one word into the next, one of them whole.
+    var i: usize = 0
+    while i < count {
+        const kind = word(kinds, i)
+        const inst = oldInst(i)
+        if kind == K_LOAD || kind == K_COPY_LOAD {
+            if refuseAcross(inst.arg0, inst.arg1) { refused += 1 }
+        } else if (kind == K_STORE || kind == K_COPY_STORE) && splitPlace(inst.arg0) != 0 {
+            if refuseAcross(inst.arg0, inst.arg2) { refused += 1 }
+        }
+        i += 1
+    }
+    return refused
+}
+
+// The word at `offset` of the place kept whole, for what it is copied
+// from or to is; the place refused when it is no word there.
+fn keepWord(p: usize, offset: usize) -> bool {
+    if offset & 7 != 0 || offset >= MAX_BYTES {
+        refuse(p, WHY_ACROSS)
+        return false
+    }
+    const bit: usize = 1
+    setPlaceWord(p, P_WHOLE, placeWord(p, P_WHOLE) | (bit << @intCast(u6, offset)))
+    return true
+}
+
+fn refuseAcross(address: usize, width: usize) -> bool {
+    const p = splitPlace(address)
+    if p == 0 { return false }
+    const offset = word(offsetOf, address)
+    const low = offset & 7
+    if low == 0 || low + width <= 8 { return false }
+    if !isWhole(p - 1, offset - low) && !isWhole(p - 1, offset - low + 8) { return false }
+    refuse(p - 1, WHY_ACROSS)
+    return true
+}
+
+// The accesses of the places to be split, the words that stay whole, and
+// the boundaries the accesses draw; then the two sides of every copy
+// divided alike, and no atom of 3, 5, 6 or 7 bytes. How many places are
+// refused after all.
+fn divide() -> usize {
+    var refused: usize = 0
+    collectAccesses()
+    ir.placeTypes()
+    while true {
+        const more = keepWhole()
+        if more == 0 { break }
+        // (Without those places, anew: what a copy to or from them is has
+        // changed.)
+        refused = 1
+        var i: usize = 0
+        while i < count {
+            setWord(kinds, i, K_PLAIN)
+            setWord(memoryFed, i, 0)
+            setWord(firstTarget, i, 0)
+            base.put8(wholeLoads + i, 0)
+            i += 1
+        }
+        var p: usize = 0
+        while p < placeCount {
+            setPlaceWord(p, P_ACCESSED, 0)
+            setPlaceWord(p, P_EIGHT, 0)
+            setPlaceWord(p, P_SCALAR, 0)
+            p += 1
+        }
+        collectAccesses()
+    }
+    var i: usize = 0
+    while i < count {
+        const kind = word(kinds, i)
+        const inst = oldInst(i)
+        if kind == K_LOAD || kind == K_COPY_LOAD {
+            noteAccess(splitPlace(inst.arg0) - 1, word(offsetOf, inst.arg0), inst.arg1)
+        } else if (kind == K_STORE || kind == K_COPY_STORE) && splitPlace(inst.arg0) != 0 {
+            noteAccess(splitPlace(inst.arg0) - 1, word(offsetOf, inst.arg0), inst.arg2)
+        } else if kind == K_ZERO {
+            const address = lir.getExtra(program, inst.arg1)
             noteAccess(splitPlace(address) - 1, word(offsetOf, address), inst.arg0 >> 8)
         }
         i += 1
@@ -589,12 +816,13 @@ fn divide() -> void {
                 const from = splitPlace(source.arg0)
                 if to != 0 {
                     const there = boundsAt(to - 1, word(offsetOf, inst.arg0), width)
-                    const here = if from != 0 { boundsAt(from - 1, word(offsetOf, source.arg0), width) } else { word(pieceMasks, inst.arg1) }
-                    const both = there | here
+                    const here = if from != 0 { boundsAt(from - 1, word(offsetOf, source.arg0), width) } else { 0 }
+                    // (The copy's own, too: a side inside a word that
+                    // stays whole has none.)
+                    const both = there | here | word(pieceMasks, inst.arg1)
                     if addBounds(to - 1, word(offsetOf, inst.arg0), both) { changed = true }
-                    if from != 0 {
-                        if addBounds(from - 1, word(offsetOf, source.arg0), both) { changed = true }
-                    } else if both != here {
+                    if from != 0 && addBounds(from - 1, word(offsetOf, source.arg0), both) { changed = true }
+                    if both != word(pieceMasks, inst.arg1) {
                         setWord(pieceMasks, inst.arg1, both)
                         changed = true
                     }
@@ -630,6 +858,35 @@ fn divide() -> void {
             p += 1
         }
     }
+    return refused
+}
+
+// The atom of place `p` that holds the byte at `offset` (NONE: none).
+fn atomOver(p: usize, offset: usize) -> usize {
+    var a = placeWord(p, P_FIRST)
+    const end = a + placeWord(p, P_ATOMS)
+    while a < end {
+        if atomWord(a, A_OFFSET) <= offset && offset < atomWord(a, A_OFFSET) + atomWord(a, A_WIDTH) { return a }
+        a += 1
+    }
+    return lir.NONE
+}
+
+// The atom that the `width` bytes at `offset` are a part of, and not all
+// (a word that stays whole; NONE: they are atoms themselves).
+fn wordAround(p: usize, offset: usize, width: usize) -> usize {
+    const a = atomOver(p, offset)
+    if a == lir.NONE || atomWord(a, A_WIDTH) <= width { return lir.NONE }
+    if !isWidth(width) || offset + width > atomWord(a, A_OFFSET) + atomWord(a, A_WIDTH) { failed = true }
+    return a
+}
+
+// The bytes of the copy's load `index` from its byte `done` on that are
+// one piece.
+fn pieceWidth(index: usize, done: usize, width: usize) -> usize {
+    var end = done + 1
+    while end < width && (word(pieceMasks, index) >> @intCast(u6, end)) & 1 == 0 { end += 1 }
+    return end - done
 }
 
 // The atom of place `p` that starts at `offset` (NONE: none does).
@@ -736,6 +993,24 @@ fn makeAtoms() -> void {
                 if to != 0 && from != 0 {
                     var done: usize = 0
                     while done < inst.arg2 {
+                        // (Inside a word that stays whole: no atom, and no
+                        // form, of the copy's own.)
+                        const outerA = wordAround(from - 1, word(offsetOf, source.arg0) + done, pieceWidth(inst.arg1, done, inst.arg2))
+                        const outerB = wordAround(to - 1, word(offsetOf, inst.arg0) + done, pieceWidth(inst.arg1, done, inst.arg2))
+                        if outerA != lir.NONE || outerB != lir.NONE {
+                            const a = if outerA != lir.NONE { outerA } else { atomAt(from - 1, word(offsetOf, source.arg0) + done) }
+                            const b = if outerB != lir.NONE { outerB } else { atomAt(to - 1, word(offsetOf, inst.arg0) + done) }
+                            if a == lir.NONE || b == lir.NONE || failed {
+                                failed = true
+                                return
+                            }
+                            if atomWord(a, A_DEFINED) != 0 && atomWord(b, A_DEFINED) == 0 {
+                                setAtomWord(b, A_DEFINED, 1)
+                                changed = true
+                            }
+                            done += pieceWidth(inst.arg1, done, inst.arg2)
+                            continue
+                        }
                         const a = atomAt(from - 1, word(offsetOf, source.arg0) + done)
                         const b = atomAt(to - 1, word(offsetOf, inst.arg0) + done)
                         if a == lir.NONE || b == lir.NONE || atomWord(a, A_WIDTH) != atomWord(b, A_WIDTH) {
@@ -771,7 +1046,7 @@ fn defineRange(p: usize, offset: usize, width: usize) -> void {
     var a = placeWord(p, P_FIRST)
     const end = a + placeWord(p, P_ATOMS)
     while a < end {
-        if atomWord(a, A_OFFSET) >= offset && atomWord(a, A_OFFSET) < offset + width { setAtomWord(a, A_DEFINED, 1) }
+        if atomWord(a, A_OFFSET) + atomWord(a, A_WIDTH) > offset && atomWord(a, A_OFFSET) < offset + width { setAtomWord(a, A_DEFINED, 1) }
         a += 1
     }
 }
@@ -901,6 +1176,36 @@ fn storeAtom(a: usize, value: usize) -> void {
     const stored = add(lir.Opcode.store, lir.NONE, atomWord(a, A_SLOT) - 1, value, lir.NONE)
 }
 
+// The bits of the atom `a` from its byte `at` on, as the low bits of an
+// unsigned value (those above are the atom's; NONE: nothing defined).
+fn extractBits(a: usize, at: usize) -> usize {
+    const value = readAtom(a)
+    if value == lir.NONE { return lir.NONE }
+    const bits = bitsOf(value, atomWord(a, A_FORM), atomWord(a, A_WIDTH))
+    return if at > 0 { add(lir.Opcode.shr, ir.tU64, bits, constant(at * 8), lir.NONE) } else { bits }
+}
+
+// The low `width` bytes of `bits` put into the atom `a` from its byte
+// `at` on, the rest of it kept.
+fn insertBits(a: usize, at: usize, width: usize, bits: usize) -> void {
+    if atomWord(a, A_DEFINED) == 0 { return }
+    const size = atomWord(a, A_WIDTH)
+    const old_bits = bitsOf(readAtom(a), atomWord(a, A_FORM), size)
+    var whole = add(lir.Opcode.bit_and, ir.tU64, old_bits, constant(keptMask(at, width)), lir.NONE)
+    const inst = lir.getInst(program, bits)
+    if inst.opcode != lir.Opcode.const_i || inst.arg0 & lowBits(width) != 0 {
+        var part = if inst.opcode == lir.Opcode.const_i { constant(inst.arg0 & lowBits(width)) } else { extend(bits, ir.tU64, width, false) }
+        if at > 0 { part = add(lir.Opcode.shl, ir.tU64, part, constant(at * 8), lir.NONE) }
+        whole = add(lir.Opcode.bit_or, ir.tU64, whole, part, lir.NONE)
+    }
+    storeAtom(a, ofBits(whole, atomWord(a, A_FORM), size))
+}
+
+fn lowBits(width: usize) -> usize { return if width >= 8 { 18446744073709551615 } else { (@intCast(usize, 1) << @intCast(u6, width * 8)) - 1 } }
+
+// All bits but those of the `width` bytes from `at` on.
+fn keptMask(at: usize, width: usize) -> usize { return ~(lowBits(width) << @intCast(u6, at * 8)) }
+
 // A load of a split place that is no copy's: the value of the load's
 // type made of the atoms it covers.
 fn rewriteLoad(inst: lir.Inst) -> usize {
@@ -909,6 +1214,13 @@ fn rewriteLoad(inst: lir.Inst) -> usize {
     const width = inst.arg1
     const float = isFloatType(inst.typeId)
     const signed = inst.arg2 & 1 != 0 && width < 8
+    const around = wordAround(p, offset, width)
+    if around != lir.NONE {
+        // A part of a word that stays whole.
+        var bits = extractBits(around, offset - atomWord(around, A_OFFSET))
+        if bits == lir.NONE { bits = add(lir.Opcode.const_i, ir.tU64, 0, lir.NONE, lir.NONE) }
+        return if float { add(lir.Opcode.bitcast, inst.typeId, bits, lir.NONE, lir.NONE) } else { extend(bits, inst.typeId, width, signed) }
+    }
     const first = atomAt(p, offset)
     if first == lir.NONE {
         failed = true
@@ -963,6 +1275,11 @@ fn rewriteStore(inst: lir.Inst) -> void {
     }
     const valueType = lir.getInst(program, value).typeId
     const float = isFloatType(valueType)
+    const around = wordAround(p, offset, width)
+    if around != lir.NONE {
+        insertBits(around, offset - atomWord(around, A_OFFSET), width, if float { add(lir.Opcode.bitcast, ir.tU64, value, lir.NONE, lir.NONE) } else { value })
+        return
+    }
     const first = atomAt(p, offset)
     if first == lir.NONE {
         failed = true
@@ -1015,6 +1332,15 @@ fn rewriteCopyLoad(index: usize, inst: lir.Inst) -> void {
     setWord(pieceStart, index, pieceCount)
     var done: usize = 0
     while done < inst.arg1 {
+        const piece = pieceWidth(index, done, inst.arg1)
+        const around = wordAround(p, offset + done, piece)
+        if around != lir.NONE {
+            // (A part of a word that stays whole.)
+            const bits = extractBits(around, offset + done - atomWord(around, A_OFFSET))
+            addPiece(if bits == lir.NONE { bits } else { extend(bits, ir.tU64, piece, false) }, FORM_UNSIGNED, piece)
+            done += piece
+            continue
+        }
         const a = atomAt(p, offset + done)
         if a == lir.NONE {
             failed = true
@@ -1045,13 +1371,15 @@ fn rewriteMemoryLoad(index: usize, inst: lir.Inst) -> void {
     setWord(pieceStart, index, pieceCount)
     var done: usize = 0
     while done < inst.arg1 {
-        const a = atomAt(p, offset + done)
+        const piece = pieceWidth(index, done, inst.arg1)
+        const inside = wordAround(p, offset + done, piece) != lir.NONE
+        const a = if inside { 0 } else { atomAt(p, offset + done) }
         if a == lir.NONE {
             failed = true
             return
         }
-        const form = atomWord(a, A_FORM)
-        const width = atomWord(a, A_WIDTH)
+        const form = if inside { FORM_UNSIGNED } else { atomWord(a, A_FORM) }
+        const width = if inside { piece } else { atomWord(a, A_WIDTH) }
         addPiece(add(lir.Opcode.load, slotType(form, width), addressAt(address, done), width, if form == FORM_SIGNED { 1 } else { 0 }), form, width)
         done += width
     }
@@ -1080,13 +1408,21 @@ fn rewriteCopyStore(inst: lir.Inst) -> void {
     }
     const offset = word(offsetOf, inst.arg0)
     while done < inst.arg2 {
-        const a = atomAt(to - 1, offset + done)
         const width = base.getWord(pieces + piece * 24 + 16)
+        const value = base.getWord(pieces + piece * 24)
+        const around = wordAround(to - 1, offset + done, width)
+        if around != lir.NONE {
+            // (Into a part of a word that stays whole.)
+            if value != lir.NONE { insertBits(around, offset + done - atomWord(around, A_OFFSET), width, bitsOf(value, base.getWord(pieces + piece * 24 + 8), width)) }
+            done += width
+            piece += 1
+            continue
+        }
+        const a = atomAt(to - 1, offset + done)
         if a == lir.NONE || atomWord(a, A_WIDTH) != width {
             failed = true
             return
         }
-        const value = base.getWord(pieces + piece * 24)
         if value != lir.NONE { storeAtom(a, convert(value, base.getWord(pieces + piece * 24 + 8), atomWord(a, A_FORM), width)) }
         done += width
         piece += 1
@@ -1102,7 +1438,14 @@ fn rewriteZero(inst: lir.Inst) -> void {
     var a = placeWord(p, P_FIRST)
     const end = a + placeWord(p, P_ATOMS)
     while a < end {
-        if atomWord(a, A_OFFSET) >= offset && atomWord(a, A_OFFSET) < offset + size {
+        const start = atomWord(a, A_OFFSET)
+        const wide = atomWord(a, A_WIDTH)
+        if start + wide > offset && start < offset + size && (start < offset || start + wide > offset + size) {
+            // (A part of a word that stays whole.)
+            const from = if start < offset { offset } else { start }
+            const till = if start + wide > offset + size { offset + size } else { start + wide }
+            insertBits(a, from - start, till - from, add(lir.Opcode.const_i, ir.tU64, 0, lir.NONE, lir.NONE))
+        } else if start >= offset && start < offset + size {
             const zero = add(lir.Opcode.const_i, ir.tU64, 0, lir.NONE, lir.NONE)
             storeAtom(a, if atomWord(a, A_FORM) == FORM_FLOAT { add(lir.Opcode.bitcast, slotType(FORM_FLOAT, atomWord(a, A_WIDTH)), zero, lir.NONE, lir.NONE) } else { zero })
         }
@@ -1228,6 +1571,7 @@ fn prepare() -> void {
     pieceMasks = base.scratch(count * 8)
     memoryFed = base.scratch(count * 8)
     firstTarget = base.scratch(count * 8)
+    wholeLoads = base.scratch(count + 8)
     map = base.scratch(count * 8)
     pieceStart = base.scratch(count * 8)
     pieces = 0
@@ -1388,14 +1732,22 @@ pub fn run(lirProgram: *lir.Lir, entry: usize) -> usize {
         }
         p += 1
     }
+    if chosen != 0 && !failed && divide() != 0 {
+        chosen = 0
+        p = 0
+        while p < placeCount {
+            if placeWord(p, P_OK) != 0 { chosen += 1 }
+            p += 1
+        }
+    }
     if ir.trace { sayKept() }
     if chosen == 0 || failed {
         base.releaseScratch(mark)
         return 0
     }
-    divide()
     makeAtoms()
     if failed {
+        gaveUp += 1
         base.releaseScratch(mark)
         return 0
     }

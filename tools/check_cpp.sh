@@ -93,6 +93,15 @@ MLX_CC_SPLIT_FUNCTION=k_rects MLX_CC_SPLIT_LIMIT=2 MLX_CC_STATS=1 "$cc" -std=c++
 grep -q "; 2 places split into " "$work/splitplaces_some.err" || fail "splitplaces: MLX_CC_SPLIT_FUNCTION=k_rects MLX_CC_SPLIT_LIMIT=2 does not split 2 places: $(grep -a 'places split' "$work/splitplaces_some.err" | head -2)"
 echo "ok   splitplaces: rectangles and boxes are slots, escaped, volatile, atomic and assembly members stay in memory, and the switches hold"
 
+# A word that holds a pointer is one slot whatever else reaches into it
+# (an empty optional's byte, a union's narrow member): the collector's
+# scan of the stack must find it whole (the program itself looks).
+MLX_CC_LIR_TRACE=1 "$cc" -std=c++20 -c -o "$work/pointerwords.o" "$tests/pointerwords.cpp" 2> "$work/pointerwords.trace" || fail "pointerwords.cpp does not compile with the LIR trace"
+grep -q "^lir:   split: the place at [0-9]* of 16 bytes: 0:u8 8:u1$" "$work/pointerwords.trace" || fail "pointerwords: no optional's pointer is one slot beside its flag"
+grep -q "^lir:   split: the place at [0-9]* of 16 bytes: 0:i4 4:i4 8:u8$" "$work/pointerwords.trace" || fail "pointerwords: a pair's two ints and its pointer are not three slots"
+grep -q "stays: an access reaches into a pointer's word from outside it$" "$work/pointerwords.trace" || fail "pointerwords: the packed member copied from a pointer's word is not left in memory"
+echo "ok   pointerwords: a pointer's word is one slot, its neighbours their own, and a packed one stays in memory"
+
 # Leaves inlined at any depth (ir.inlineLeaf): the sum of two nested
 # vectors, its leaves eight calls down, is left with no call and no frame
 # place; a noinline leaf and a body with a loop stay calls there.

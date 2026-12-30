@@ -365,8 +365,18 @@ inline assembly or a variable index; a volatile or atomic access (those
 are other instructions than load and store); an access that reaches
 outside it; a place nothing stores to; one over 64 bytes; another split
 place whose accessed bytes overlap it; the values of the packed-vector
-lowering. A function that calls setjmp is the stack machine's and has no
-LIR. mlx-cc has no exceptions, so no landing pad reads a place. A slot that
+lowering. A word of the object that holds a pointer or a 64-bit integer
+by its C type (or that an 8-byte access takes whole, in a char array
+something is constructed in) is one atom, whatever else reaches into it:
+the byte an empty optional stores beside the pointer it later holds is
+masked into the word, a union's narrow member shifted out of it, and a
+copy keeps the word whole on both its sides. JavaScriptCore's collector
+scans registers and stack for pointers, and its other threads read
+JSValues while they are copied: a pointer cut at that byte would be
+found nowhere and freed (tests/cpp/pointerwords.cpp scans its own stack).
+A place with an access from such a word into the next (a packed member)
+stays in memory. A function that calls setjmp is the stack machine's and
+has no LIR. mlx-cc has no exceptions, so no landing pad reads a place. A slot that
 only ever holds one address into one place (a reference to a member
 bound in an inlined body, `const V& a = v.lo`) is that address: its
 loads are the member, and its stores go when the place is split; a slot
