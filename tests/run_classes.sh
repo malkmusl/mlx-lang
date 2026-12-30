@@ -25,7 +25,8 @@
 #     e7007_shared_view (an address in a place is read to reach what is
 #     behind it),
 #     e7007_owned_atomic_load, e7011_shared_holds_local,
-#     e7011_shared_in_const, e7011_owned_pointee_local (the depth check),
+#     e7011_shared_in_const, e7011_shared_in_threadlocal,
+#     e7011_owned_pointee_local (the depth check),
 #     e7011_global_owner, e7011_guard_in_field, e7011_literal_element,
 #     e7011_union_member,
 #     e7011_owned_many_pointer, e7011_container_element (K9),
@@ -198,7 +199,7 @@ runs() {
 for name in e7009_write_immutable e7009_owned_through_const e7009_generic_member \
     e7010_immutable_to_mut e7010_local_to_immutable e7010_owned_undefined e7010_undefined_pointer_to_sealed \
     e7010_constant_unknown e7007_shared_direct e7007_shared_copy e7007_shared_view e7007_owned_atomic_load \
-    e7011_shared_holds_local e7011_shared_in_const e7011_owned_pointee_local e7011_global_owner \
+    e7011_shared_holds_local e7011_shared_in_const e7011_shared_in_threadlocal e7011_owned_pointee_local e7011_global_owner \
     e7011_guard_in_field e7011_literal_element e7011_union_member e7011_owned_many_pointer e7011_container_element \
     e7013_sealed_literal e7013_sealed_undefined e7013_sealed_method e7013_many_pointer_index \
     e7011_container_of_sealed_pointers e7011_container_late e7010_undefined_holder \

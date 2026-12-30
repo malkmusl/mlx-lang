@@ -1862,6 +1862,21 @@ report touches what it likes) nor into std.turns, which E7015 speaks of.
 A variable of std's modules is no warning of the program's:
 `mlx4 --report=threads` lists it.
 
+*A `threadlocal` and a task, as built:* a store of an address without a
+class into one, outside `unsafe`, is E7008 (`thread_reach.keep`,
+`thread_report.keptAddresses`), unless it is a constant, a function or a
+module variable's. The threadlocal's own address is followed
+(`thread_reach.writes`): through the slots of the frame that hold it, and
+into the body of a function that is given it as a `*T` (a method's
+`self`). What a store leaves through it there is said at the call; where
+it goes on to what is not followed (a structure, a result, a call through
+a pointer, a foreign function), it is said there. The same walk decides
+whether the address of a module variable that nothing writes by name is
+only read through. The rule is on the type, so a
+block of the heap needs `unsafe` as well. It is asked of tasks alone: a
+Safe Thread's area goes with it, and what it leaves there in its own turns
+is O2 (e), as for a local.
+
 *As built in step 22, for thread entries:* E7008 and E7012 are errors,
 for std's variables and foreign calls as for the program's: a thread runs
 beside the rest from its first day, so there is no list of exceptions.
@@ -1869,7 +1884,8 @@ The exemption for closure modules is asked at the place where the
 variable's address was made, so a `*T` made in `unsafe` may be used
 outside it. Two rules keep calls through a pointer from reaching what
 they cannot: a module of std that calls through hooks calls std's own
-functions (`thread_table.callsOwnHooks`), and the functions the system
+functions (`thread_table.callsOwnHooks`; the functions that set a hook are
+`unsafe fn`s, table T2 where the source cannot say so), and the functions the system
 enters a program with are nobody's callees (`systemEnters`). A foreign
 function called through its address is E7012 as well.
 

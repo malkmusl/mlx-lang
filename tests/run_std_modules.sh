@@ -621,6 +621,8 @@
 #   tests/968_task_typed_storm_runtime.mlx  at once, the arenas and the
 #   tests/969_task_arena_retires_runtime.mlx  workers' end, work that
 #   tests/970_task_crew_runtime.mlx     outlives the call that began it
+#   tests/972_scope_inside_turns_runtime.mlx  a loop's turns in a scope that
+#                                       was opened after the loop began
 #   tests/975_task_grain_measured_runtime.mlx  the grain of a loop that was
 #                                       given none
 #   tests/977_task_crew_in_tasks_runtime.mlx  crews of the tasks' own on
@@ -1038,6 +1040,7 @@ run 968_task_typed_storm_runtime "std.task's typed interface under everything at
 run 969_task_arena_retires_runtime "ten million runs of a loop that each make a KiB in the values' arena, with 64 workers, one and none, hold one run's a thread; after a burst the workers have ended within two seconds, and the next ones' take no new mapping; a hundred loops, joins and waits on sockets leave the asking thread's arena where it was; MLX_THREAD_CHECK=1 overwrites each byte of what is put back"
 run 970_task_crew_runtime "numbered pieces of work that go on after the call that gave them (std.task.crew, the video decoders'), on pools of one, two and seven workers and of none: begun in their order, never two on a seat, waiting for one another; a worker that sleeps in one replaced, one an owner sleeps for begun before the pool's other tasks; tasks that hand in others from seven threads; a join that takes none of them; an owner in another arena; all of it given back"
 run 971_task_record_generations_runtime "the generation of a task pool's record: an entry of an earlier job claims nothing, and a record that has had all 2^32 is not used again"
+run 972_scope_inside_turns_runtime "a loop that began its turns before a scope of std.task turns in the scope's body, on the main thread and on a Safe Thread, a scope in a scope: what the arena held when the scope was opened stays, the scope's own record among it, and a turn behind the scope goes back to where the loop began"
 run 975_task_grain_measured_runtime "a loop without a grain measures it as long as it runs: one slow item at its start does not leave a million cheap ones in calls of one, and items that become slow, or were so before the cheap ones, are taken few at a time; a grain that was given stays"
 run 977_task_crew_in_tasks_runtime "crews that tasks open and close while every worker of the pool is in such a task, one, two and more of them, and inside recursion: whoever closes one runs what of its own is still queued, and nothing of another's that would wait for it"
 run 978_task_fork_at_first_scope_runtime "two hundred processes that fork while another of their threads opens the first scope, each at another moment of it: the child opens scopes of its own"

@@ -413,15 +413,20 @@ in_std() {
 }
 
 refused e7008_task_global
+refused e7008_threadlocal_address
+refused e7008_hook_variable
 refused e7008_reduce_combine
 refused e7008_address_ways
+refused e7008_written_through_address
 refused e7008_reached_ways
 refused e7008_atomic_const_view
 refused e7008_shared_parts
+refused e7008_extern_export
 refused e7012_foreign_call
 in_std e7008_task_std_global task x86_64-linux "std/src/diagnostics.mlx frameCount" "std/src/diagnostics.mlx frameStarted"
 in_std e7008_task_std_global task x86_64-brixos "std/src/diagnostics.mlx frameCount" "std/src/diagnostics.mlx frameStarted"
 runs globals_never_written_runtime
+runs read_through_address_runtime
 runs shared_under_lock_runtime
 runs std_libraries_runtime
 warned w6002_regime_unreachable
@@ -438,6 +443,7 @@ refused e7016_join_under_guard
 refused e7016_parallel_under_guard
 refused e7016_block_under_guard
 refused e7016_drop_under_guard
+refused e7016_extern_export
 refused e7017_relock
 refused e7017_order_through_call
 refused e7017_bounded_under_leaf
@@ -568,6 +574,7 @@ threads thread_cancel_waits_runtime
 threads thread_allocates_runtime
 threads thread_guide_runtime
 threads turn_beside_threads_runtime
+threads callbacks_beside_threads_runtime
 threads thread_std_waits_runtime
 for name in thread_std_reach task_std_libraries; do
     for target in x86_64-linux x86_64-brixos; do
@@ -594,6 +601,8 @@ traps thread_joined_twice_trap "std.thread: a thread was joined that had been jo
 refused e6001_thread_captures
 refused e7006_thread_captures
 refused e7006_thread_handle
+refused e7006_turns_of_another_thread
+refused e7013_turns_made_by_hand
 refused e7006_thread_view
 refused e7008_thread_global
 refused e7008_drop_entry
