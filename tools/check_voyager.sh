@@ -968,7 +968,7 @@ for display in 120 240; do
     run_scenario display "$work/display.script" "$work/voyager-display"
     log=$work/voyager.log
     seconds=$(grep -o "^voyager: title busy:[0-9]*" "$log" | cut -d: -f3 | tr '\n' ' ')
-    least=$(tr ' ' '\n' <<< "$seconds" | sed '/^$/d' | sort -n | head -1)
+    least=$(tr ' ' '\n' <<< "$seconds" | sed '/^$/d' | sort -n | to_end head -1)
     (( $(wc -w <<< "$seconds") >= 3 && ${least:-0} >= 5 )) || { cat "$log" >&2; fail "the page stood still on a display of $display frames a second (animation frames in each second: ${seconds:-none})"; }
     echo "ok   on a display of $display frames a second a page with a busy main thread keeps its animation frames (in each second: ${seconds% })"
 done
