@@ -148,6 +148,9 @@
 #                                       alpha, animation (demuxer), rows
 #                                       done incrementally, damage; the
 #                                       encoder's round trip
+#   tests/368_gif_decode_runtime.mlx    std.gif: frames in every order,
+#                                       against a plain compositor; damage;
+#                                       files still coming
 #   tests/370_http_headers_runtime.mlx  std.http.headers (libsoup's header
 #                                       lists, q-values and parameters)
 #   tests/371_http_protocol_runtime.mlx
@@ -875,6 +878,7 @@ run 841_image_words_runtime "PNG, JPEG and WebP: the size from a file's first by
 run 1043_jpeg_video_rows_runtime "JPEG video frames with their rows coded by tasks: the bytes of one thread, whole, a band, one row; no arena, no heap left"
 run 661_jpeg_saved_markers_runtime "100000 empty APP1 segments saved, all of them in order, in well under two seconds of processor time; the list afresh after a reset"
 run 367_webp_decode_runtime "WebP images (lossy, lossless, alpha, animated) decoded as libwebp decodes them; incremental rows; damage; encoding"
+run 368_gif_decode_runtime "GIF pictures and animations: every frame as a plain compositor makes it, in order, backwards and after a rest; files cut short and still coming; full tables, strings that hold themselves"
 run 930_webp_transform_ranges_runtime "VP8's inverse transforms against libwebp's plain ones on coefficients of every size a file can ask for"
 run 370_http_headers_runtime "HTTP header lists, q-values, parameters (RFC 5987) read and written as libsoup does"
 run 371_http_protocol_runtime "WebSocket keys, frames, masks and UTF-8; chunk sizes; public suffixes; MIME sniffing"
@@ -1053,6 +1057,7 @@ run 869_vulkan_threads_runtime "our Vulkan driver called by five threads at once
 run 870_vulkan_vertex_formats_runtime "every vertex format our Vulkan driver reports and a shader reads as floats, 32 of them, over the host card (and lavapipe): from its own offset and stride and with a stride of 0, held against the specification's conversion; what is reported is what is taken, for every format of Vulkan 1.0"
 run 871_vulkan_refusals_runtime "what our Vulkan driver does not do, it says: 54 ways a pipeline, an image, a view, a sampler, a layout, a pass and a command ask for what is not built, each an error with its reason and no handle, nothing left behind, the next picture right"
 run 872_vulkan_command_rooms_runtime "what one command of our Vulkan driver takes of its thread's arena of values, which ends the program at 1 MiB (compiler/libc/vulkan/dispatch.mlx): a thousand copies, barriers, cleared rectangles, descriptors, images of 4096 rows, sixteen pipelines in one call, a hundred secondary command buffers, command buffers in one submit and fences waited for, each under a quarter of it, the pictures right with what the compiler gives back overwritten"
+run 886_vulkan_figures_runtime "what our Vulkan driver counts of its own work for a program's line of its frames, over the host card: a submit and its words when the card takes them, draws, passes and copies with their bytes as they are recorded, a command buffer never given counted as that, three frames three times one, a reading into less room"
 run 939_vulkan_long_command_buffers_runtime "command buffers of any length on our Vulkan driver, over the host card (and lavapipe): 9000 draws in one render pass, each with other state, in the primary and in a secondary, copies of 4096 rows sixteen times, sets bound 40000 times; given to the kernel in parts, every pixel right, and a draw whose state is as it was takes three words"
 run 875_shader_modules_runtime "our Vulkan driver's shader compiler on what ANGLE gives a driver: 212 SPIR-V modules (ANGLE's own, those of WebKit's test pages of canvas, compositing and WebGL, and of two pages of GLSL ES written for it), each compiled with a layout, run on the model of the card with made-up vertices, quads, blocks and textures, its 150000 numbers held against an interpreter of the SPIR-V; a compiler that subtracted for adding is caught"
 run 945_vulkan_numbers_of_any_size_runtime "our Vulkan driver given sizes, offsets and counts at the ends of 31, 32, 63 and 64 bits: refused with an error, the program goes on and the next picture is right"

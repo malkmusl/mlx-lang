@@ -174,6 +174,8 @@ static void noteParts()
     mlx_memory_note("cache: fonts", cache.fonts.size, cache.fonts.size, 0);
     size_t pixels = MlxPicture::keptBytes();
     mlx_memory_note("pictures' pixels kept", pixels, pixels, 0);
+    size_t played = MlxAnimation::playedBytes();
+    mlx_memory_note("what animations are played in", played, played, 0);
     mlx_memory_note("dark pictures remembered", mlxDarkImagesCount().rememberedBytes, mlxDarkImagesCount().rememberedBytes, 0);
     mlx_memory_note("Skia: glyphs", SkGraphics::GetFontCacheUsed(), SkGraphics::GetFontCacheLimit(), 0);
     mlx_memory_note("Skia: pictures and paths", SkGraphics::GetResourceCacheTotalBytesUsed(), SkGraphics::GetResourceCacheTotalByteLimit(), 0);
@@ -181,9 +183,7 @@ static void noteParts()
     mlx_memory_note("documents alive (a count, not bytes)", documents, documents, 0);
 }
 
-static constexpr Seconds lengthOfLook = 5_s;
-
-// Every five seconds: the machine's own shortage, whoever takes the memory
+// Every look (five seconds): the machine's own shortage, whoever takes the memory
 // (WebKit2's MemoryPressureMonitor: from 90 of 100 in use, from 95 all that
 // can go), and how large this process has grown.
 static void look()
@@ -231,6 +231,17 @@ static void look()
     }
 }
 
+static RunLoop::Timer& looks()
+{
+    static NeverDestroyed<RunLoop::Timer> timer(RunLoop::mainSingleton(), "MlxMemory::Look"_s, look);
+    return timer.get();
+}
+
+void setLengthOfLook(Seconds length)
+{
+    looks().startRepeating(length);
+}
+
 void watch()
 {
     static bool done;
@@ -267,8 +278,7 @@ void watch()
     });
     pressure.install();
 
-    static NeverDestroyed<RunLoop::Timer> looks(RunLoop::mainSingleton(), "MlxMemory::Look"_s, look);
-    looks->startRepeating(lengthOfLook);
+    setLengthOfLook(5_s);
 
     if (isTraced()) {
         static NeverDestroyed<RunLoop::Timer> trace(RunLoop::mainSingleton(), "MlxMemory::Trace"_s, [] {
@@ -423,7 +433,7 @@ void report(ASCIILiteral when)
     part("style sheets", cache.cssStyleSheets);
     part("fonts", cache.fonts);
     auto dark = mlxDarkImagesCount();
-    fprintf(stderr, "memory:   pictures' pixels: %.1f, %u dark ones of %.1f\n", megabytes(MlxPicture::keptBytes()), dark.remembered, megabytes(dark.rememberedBytes));
+    fprintf(stderr, "memory:   pictures' pixels: %.1f, animations %.1f, %u dark ones of %.1f\n", megabytes(MlxPicture::keptBytes()), megabytes(MlxAnimation::playedBytes()), dark.remembered, megabytes(dark.rememberedBytes));
     fprintf(stderr, "memory:   Skia: %.1f glyphs, %.1f pictures\n", megabytes(SkGraphics::GetFontCacheUsed()), megabytes(SkGraphics::GetResourceCacheTotalBytesUsed()));
     fprintf(stderr, "memory:   %u documents\n", static_cast<unsigned>(Document::allDocuments().size()));
     // (One that has left its frame and stays is held by somebody: how

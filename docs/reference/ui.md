@@ -159,7 +159,10 @@ only what changed and names it with `host.damage`, or says
 and then (Nebula while a stroke is painted) says before each frame which
 it will be: off again, the frame is drawn whole into the other buffer and
 compared as before, where a whole frame drawn into the kept one would be
-all damage. `std.ui.terminal.update` is such a draw: it keeps
+all damage. An app whose pixels something else writes (the graphics card
+a browser's page) says `host.later(host, true)` from its draw, before it
+has drawn: the frame waits, and no buffer changes, until the app says
+`false`, which draws it. `std.ui.terminal.update` is a draw of parts: it keeps
 what each cell shows, draws the cells that changed, moves rows of
 pixels for text that scrolled, and returns the rectangle
 (`tests/471_terminal_cells_runtime.mlx`). The screen under it,
@@ -273,7 +276,9 @@ itself asks with `panel.offerGpu()` before `connect`; on Android the
 activity always looks for Vulkan.
 The app asks the platform through the host: `redraw`, `setTick`,
 `width`/`height`, `insets` (the system bars' space), `scale` (pixels per
-logical pixel), `typed` and `modifiers` (the current key; `thirdLevel`:
+logical pixel), `screen` (a `std.ui.app.Screen`: the output's size and the
+part of it the desktop leaves to windows, in logical pixels; all 0 until
+the compositor has described an output, on Android the window's size), `typed` and `modifiers` (the current key; `thirdLevel`:
 the key types its third level, AltGr's, and the keyboard leaves Control
 and Alt out of `modifiers` for it), `modifiersOfKey` (the modifiers any
 key holds in the keymap's layout in use, Right Alt Alt on US and AltGr

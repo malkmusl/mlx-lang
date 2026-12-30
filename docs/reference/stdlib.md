@@ -678,7 +678,9 @@ for seeking. mlx-capture's recordings use both
 go through are checked against the system's libraries' pixels:
 `tests/365_png_decode_runtime.mlx` (std.png), `tests/366_jpeg_decode_runtime.mlx`
 (std.jpeg's decoder, against libjpeg-turbo), `tests/367_webp_decode_runtime.mlx`
-(std.webp: lossy, lossless, alpha, animation, against libwebp) and
+(std.webp: lossy, lossless, alpha, animation, against libwebp),
+`tests/368_gif_decode_runtime.mlx` (std.gif: frames in any order, against a
+plain compositor of browsers' rules) and
 `tests/373_colorprofile_runtime.mlx` (std.colorprofile's transforms, against
 Little CMS).
 
@@ -701,8 +703,8 @@ of their own:
   can ask for, in chroma for the smaller ones; the whole transform and the
   first coefficient alone must take any value without ending the program.
 
-A program that shows pictures from the net asks `std.png`, `std.jpeg` and
-`std.webp` in the same way (`std.pixels`, `std/src/pixels.mlx`):
+A program that shows pictures from the net asks `std.png`, `std.jpeg`,
+`std.webp` and `std.gif` in the same way (`std.pixels`, `std/src/pixels.mlx`):
 
 ```mlx
 const jpeg = @import("std.jpeg")
@@ -735,6 +737,17 @@ coming: the rows are those its bytes hold (of a progressive JPEG all of
 them as soon as the first scan is there). `webp.Animation` gives an animation's
 frames as words one at a time, each decoded when `frameWords` asks for it.
 `tests/841_image_words_runtime.mlx` checks all of it.
+
+`std.gif` (`std/src/gif.mlx`) has the same: `gif.header`, `gif.decodeWords`
+(the first frame) and `gif.Animation`. A GIF file does not say at its start
+whether it is an animation: `header.animated` is always true, and
+`gif.beginAnimation`, which wants the whole file, tells how many frames there
+are, how long each stays (`gif.frameDuration`) and how often they are played
+(`loops`, 0 for ever). `gif.frameWords` gives any frame: the next one costs
+only its own rows, an earlier one is made anew from the last frame before it
+that nothing shines through; the one it gave last costs nothing.
+`gif.restAnimation` gives back what the animation is decoded with, until the
+next frame is asked for.
 
 `std.png` (`std/src/png.mlx`) decodes PNG images into premultiplied ARGB
 words (`0xAARRGGBB`, the `wl_shm` and compositor convention), for icons

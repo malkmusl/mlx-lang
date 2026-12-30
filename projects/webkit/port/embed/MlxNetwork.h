@@ -88,11 +88,13 @@ public:
     static void preconnect(const ResourceRequest&);
 
     // A request run with no loader (a download, a download resumed):
-    // redirects followed, the response (or the error) given to the handler
-    // on the main thread, then, when it answers true, the body to the
-    // receiver.
+    // redirects followed (those the redirect handler, when there is one,
+    // says yes to: another is an error), the response (or the error) given
+    // to the handler on the main thread, then, when it answers true, the
+    // body to the receiver.
     using ResponseHandler = Function<bool(const ResourceError&, const ResourceResponse&)>;
-    static void fetch(const ResourceRequest&, ResponseHandler&&, Ref<BodyReceiver>&&);
+    using RedirectHandler = Function<bool(const ResourceRequest& next)>;
+    static void fetch(const ResourceRequest&, ResponseHandler&&, Ref<BodyReceiver>&&, RedirectHandler&& = { });
 
     // The page's cookie jar over the Mlx side's (document.cookie).
     WEBCORE_EXPORT static Ref<CookieJar> cookieJar();

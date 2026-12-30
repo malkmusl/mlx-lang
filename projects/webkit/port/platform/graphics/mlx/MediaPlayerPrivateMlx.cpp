@@ -539,7 +539,12 @@ void MediaPlayerPrivateMlx::load(const URL& url, const LoadOptions&)
     }
     m_resourceClient = MlxMediaResourceClient::create(*this);
     ResourceRequest request { URL { url } };
-    m_resource = m_loader->requestResource(WTF::move(request), PlatformMediaResourceLoader::BufferData);
+    // (No option to keep the bytes, as in GStreamer's source: WebCore's
+    // memory cache would hold a second copy of the file, and a second
+    // player of the URL would be answered out of it while it still asks,
+    // before it is the resource's client: the answer was lost, and the
+    // element held the page's load event till it was found stalled, 3 s.)
+    m_resource = m_loader->requestResource(WTF::move(request), 0);
     if (!m_resource) {
         setNetworkState(MediaPlayer::NetworkState::NetworkError);
         return;

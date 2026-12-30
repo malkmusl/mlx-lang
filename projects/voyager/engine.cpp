@@ -95,6 +95,8 @@
 #include "port/embed/MlxMemory.h"
 #include "port/embed/MlxDownloads.h"
 #include "port/embed/MlxLayerTreeHost.h"
+#include "port/embed/MlxChromeClient.h"
+#include "port/platform/mlx/PlatformScreenMlx.h"
 #include <wtf/text/StringToIntegerConversion.h>
 #include "FileChooser.h"
 #include <wtf/FileSystem.h>
@@ -131,6 +133,7 @@ static const unsigned char voyagerIcon[] = { 0 };
 #include <wtf/MainThread.h>
 #include <wtf/NeverDestroyed.h>
 #include <wtf/RunLoop.h>
+#include <wtf/Threading.h>
 #include <wtf/text/CString.h>
 
 using namespace WebCore;
@@ -218,6 +221,21 @@ struct VoyagerEngine {
     // The tab the desktop's media controls asked to show (MPRIS Raise:
     // the one whose page plays), 0 for none.
     int (*raised)(Engine*);
+    // Where the pages are (FACTS, eight numbers in the window's pixels):
+    // the window's width and height, the page's left and top in it, the
+    // screen's width and height and the part of it the desktop leaves to
+    // windows (0 by 0 each: not known). Again when one of them changed.
+    void (*place)(Engine*, const int* facts);
+    // The window has its first size (resize, place): the page Voyager was
+    // started with is loaded now, not before (a page asks for the window's
+    // width in its first script).
+    void (*begin)(Engine*);
+    // Before paint, into pixels that hold a frame painted before (KEPT): 1
+    // when the graphics card copies the page's next frame there now. Then
+    // nothing is painted into the window's buffers until awaits answers 0,
+    // which the descriptor wakes the window for; then paint. 0: paint now.
+    int (*fetch)(Engine*, uint32_t* pixels, int width, int height, int stride);
+    int (*awaits)(Engine*);
 };
 
 // The modifiers as voyager.mlx gives them.
@@ -234,13 +252,16 @@ constexpr int pointerRelease = 2;
 struct Tab;
 Tab* openTab(Engine&, bool foreground, LocalFrame* opener = nullptr);
 void keepDark(Engine&, Tab&);
+uint32_t groundOf(const Engine&);
 
-// The chrome client of a tab: its layers are its compositor's (the tab's
+// The chrome client of a tab (the port's MlxChromeClient: the window, the
+// screen and the pointer as a desktop browser's, enginePlace): its layers
+// are its compositor's (the tab's
 // MlxLayerTreeHost: the layer factory, the root layer, the rendering
 // update on the frame clock, asynchronous scrolling); a new window
 // (window.open, a `target=_blank` link: MlxFrameLoaderClient's
 // dispatchCreatePage) is a new tab, shown.
-class VoyagerChromeClient final : public EmptyChromeClient {
+class VoyagerChromeClient final : public MlxChromeClient {
 public:
     VoyagerChromeClient(Engine& engine, Tab& tab, bool& dirty, RefPtr<Page>& page, std::unique_ptr<MlxLayerTreeHost>& host)
         : m_engine(engine)
@@ -288,7 +309,7 @@ private:
         if (m_host)
             MlxLayerTreeHost::ensureScrollbarsController(page, area);
         else
-            EmptyChromeClient::ensureScrollbarsController(page, area, update);
+            ChromeClient::ensureScrollbarsController(page, area, update);
     }
     RefPtr<ScrollingCoordinator> createScrollingCoordinator(Page& page) const final { return MlxLayerTreeHost::createScrollingCoordinator(page); }
 
@@ -475,6 +496,8 @@ struct Tab {
     RefPtr<Page> page;
     RefPtr<LocalFrame> frame;
     MlxFrameLoaderClient* client { nullptr };
+    // Its chrome client (the page's own; told the window's place).
+    MlxChromeClient* chrome { nullptr };
     // Its compositor (made after the page, let go after it).
     std::unique_ptr<MlxLayerTreeHost> host;
     bool dirty { true };
@@ -508,6 +531,13 @@ struct Engine {
     // The tabs the media controls asked to show, for the window.
     Vector<int> raised;
     IntSize size;
+    // The window and the page's part of it (enginePlace; empty before the
+    // window said them), and the page Voyager was started with, loaded
+    // when the window has its first size (engineBegin).
+    FloatRect window;
+    FloatRect pageInWindow;
+    CString firstTarget;
+    int firstTab { 0 };
     bool dark { false };
     // Forced dark allowed: a page painted dark on a dark desktop, where
     // voyager.conf has its site so; how often its rules came.
@@ -535,6 +565,14 @@ struct Engine {
     int paintedTab { 0 };
     const MlxLayerTreeHost* paintedHost { nullptr };
     IntSize paintedSize;
+    // WebCore's loop waits while a frame of the shown tab's compositor is
+    // put into the window (showFrameFirst): until the window was woken
+    // again, its tick does not turn the loop either.
+    bool turnWaitsForFrame { false };
+    // (How often it has waited since it last turned.)
+    unsigned waits { 0 };
+    // The tab whose frame the window waits for (engineFetch), 0 none.
+    int fetchedTab { 0 };
     // VOYAGER_TRACE: the shown tab's compositor's counts last written.
     unsigned tracedPaints { 0 };
     unsigned tracedFrames { 0 };
@@ -616,7 +654,11 @@ Tab* makeTab(Engine& engine, LocalFrame* opener)
     Tab* tab = owned.get();
     tab->id = engine.nextId++;
     auto configuration = pageConfigurationWithEmptyClients(std::nullopt, PAL::SessionID::defaultSessionID());
-    configuration.chromeClient = makeUniqueRef<VoyagerChromeClient>(engine, *tab, tab->dirty, tab->page, tab->host);
+    auto chrome = makeUniqueRef<VoyagerChromeClient>(engine, *tab, tab->dirty, tab->page, tab->host);
+    // (The window's place from its first script on: outerWidth.)
+    chrome->setWindow(engine.window, engine.pageInWindow);
+    tab->chrome = chrome.ptr();
+    configuration.chromeClient = WTF::move(chrome);
     configuration.editorClient = makeUniqueRef<VoyagerEditorClient>();
     // The profile's: the cookie jar, web sockets, web storage, IndexedDB.
     MlxProfile::configure(configuration);
@@ -638,6 +680,10 @@ Tab* makeTab(Engine& engine, LocalFrame* opener)
     settings.setScriptEnabled(true);
     if (engine.compositing) {
         tab->host = makeUnique<MlxLayerTreeHost>(*tab->page, MlxLayerTreeHost::Mode::Threaded);
+        // (Its ground before its first frame: a frame composed before the
+        // page's first update, for the tab shown or its size, was white
+        // on a dark desktop, once in a few runs of a loaded machine.)
+        tab->host->setGround(groundOf(engine));
         tab->host->setCountsTextures(engine.trace);
         // (With VOYAGER_TRACE, where the first tab composes and why: the
         // Vulkan device and whether it is a CPU's.)
@@ -652,6 +698,7 @@ Tab* makeTab(Engine& engine, LocalFrame* opener)
         MlxLayerTreeHost::configure(settings);
     } else
         settings.setAcceleratedCompositingEnabled(false);
+    MlxChromeClient::configure(settings);
     settings.setLoadsImagesAutomatically(true);
     settings.setAllowFileAccessFromFileURLs(true);
     settings.setUsesBackForwardCache(false);
@@ -773,6 +820,30 @@ int loadInto(Tab* tab, const char* target)
     return 1;
 }
 
+// The connection the first page is asked for on, begun while the window
+// opens: the names looked up, TCP and TLS are done when the page's load
+// begins (engineBegin), which waits for the window's size.
+void connectAhead(const URL& url)
+{
+    if (!url.protocolIsInHTTPFamily())
+        return;
+    ResourceRequest request { URL { url } };
+    request.setFirstPartyForCookies(url);
+    MlxNetwork::preconnect(request);
+}
+
+// The list of the machine's fonts read on a thread of its own, while the
+// compositor and the window come up: the first page's style asks for a
+// font at once, and would read some sixty files for it on the main thread
+// (the first time; later the directories' cache).
+void readFontsAhead()
+{
+    mlxweb_fonts_environment();
+    Thread::create("Fonts"_s, [] {
+        mlxweb_fonts_load();
+    })->detach();
+}
+
 // A tab of its own (TARGET loaded in it, none when empty): its id, 0
 // when it could not be made.
 int engineOpen(Engine* engine, const char* target)
@@ -877,6 +948,305 @@ void engineResize(Engine* engine, int width, int height)
     }
 }
 
+// The window's and the screen's sizes for the pages (VoyagerEngine's
+// place): each tab's chrome client has the window, the port's screen
+// (PlatformScreenMlx.h: screen.width, the device-width media queries) the
+// output. Of a screen the window system did not describe, the window is
+// what is known: the screen is then as large as the window (never the
+// page's part alone, which would make outerWidth larger than the screen).
+void enginePlace(Engine* engine, const int* facts)
+{
+    FloatRect window(0, 0, facts[0], facts[1]);
+    FloatRect page(facts[2], facts[3], engine->size.width(), engine->size.height());
+    if (window != engine->window || page != engine->pageInWindow) {
+        engine->window = window;
+        engine->pageInWindow = page;
+        for (auto& tab : engine->tabs.values())
+            tab->chrome->setWindow(window, page);
+    }
+    MlxScreen screen;
+    screen.rect = facts[4] > 0 && facts[5] > 0 ? FloatRect(0, 0, facts[4], facts[5]) : window;
+    screen.availableRect = facts[4] > 0 && facts[5] > 0 && facts[6] > 0 && facts[7] > 0 ? FloatRect(0, 0, facts[6], facts[7]) : screen.rect;
+    if (screen.rect == mlxScreen().rect && screen.availableRect == mlxScreen().availableRect)
+        return;
+    setMlxScreen(screen);
+    if (engine->trace)
+        fprintf(stderr, "voyager: screen %dx%d, free %dx%d%s\n", static_cast<int>(screen.rect.width()), static_cast<int>(screen.rect.height()), static_cast<int>(screen.availableRect.width()), static_cast<int>(screen.availableRect.height()), facts[4] > 0 && facts[5] > 0 ? "" : " (the window's: no output described)");
+    // (The device-width media queries of the pages there are.)
+    for (auto& tab : engine->tabs.values())
+        tab->page->screenPropertiesDidChange();
+}
+
+// The page Voyager was started with, once (VoyagerEngine's begin).
+void engineBegin(Engine* engine)
+{
+    CString target = std::exchange(engine->firstTarget, CString());
+    Tab* tab = tabOf(engine, std::exchange(engine->firstTab, 0));
+    if (!tab || target.isNull())
+        return;
+    if (engine->trace)
+        fprintf(stderr, "voyager: first load at %dx%d in a window of %dx%d\n", engine->size.width(), engine->size.height(), static_cast<int>(engine->window.width()), static_cast<int>(engine->window.height()));
+    loadInto(tab, target.data());
+}
+
+// ---------------------------------------------------------------------
+// The frames in figures, for the test on the real machine: every three
+// seconds in which frames were made, what a frame cost (noteGPUFigures).
+// With VOYAGER_TRACE each is a line; the last ones in which a page moved
+// are kept, with the page's site, and are a table on voyager://gpu
+// (addGPUFacts): a page scrolled, then that page opened in another tab, and
+// one photograph of it says where the time went. Sums of the process's
+// compositors (MlxLayerTreeHost::gpuFigures) and of our Vulkan driver
+// (libmlxvulkan's mlxVulkanFigures), two readings subtracted.
+
+struct GPUReading {
+    MlxLayerTreeHost::GPUFigures figures;
+    MonotonicTime at;
+};
+
+struct GPUSpan {
+    double seconds { 0 };
+    uint64_t frames { 0 };
+    double fps { 0 };
+    // Frames the window showed a second, and the longest time between two
+    // of them (milliseconds; a second and more is a page at rest).
+    double shown { 0 };
+    double apart { 0 };
+    // Milliseconds a frame (an update, a frame taken).
+    double update { 0 };
+    double tiles { 0 };
+    double flush { 0 };
+    double compose { 0 };
+    double wait { 0 };
+    uint64_t takes { 0 };
+    double take { 0 };
+    uint64_t fetches { 0 };
+    double fetch { 0 };
+    uint64_t presents { 0 };
+    double submit { 0 };
+    double copy { 0 };
+    double presentedMB { 0 };
+    // Our driver's, a frame; `driver` false with another driver or none.
+    bool driver { false };
+    double submits { 0 };
+    double words { 0 };
+    double draws { 0 };
+    double passes { 0 };
+    double copies { 0 };
+    double copiedMB { 0 };
+    double inSubmit { 0 };
+    double waits { 0 };
+    double waiting { 0 };
+    uint64_t noRoom { 0 };
+};
+
+// Three seconds in which the page of SITE moved (fewer, one at least, when
+// another tab was shown then).
+struct GPUMoment {
+    MonotonicTime at;
+    CString site;
+    GPUSpan span;
+};
+static Vector<GPUMoment> s_moments;
+constexpr size_t mostMoments = 12;
+// (Fewer frames are a caret's or a spinner's.)
+constexpr uint64_t framesOfAMoment = 10;
+
+// The longest time between two frames shown since it was last asked, and
+// when the last was.
+static Seconds s_framesApart;
+static MonotonicTime s_frameShownAt;
+
+static GPUSpan gpuSpan(const GPUReading& before, const GPUReading& after)
+{
+    GPUSpan span;
+    auto& a = before.figures;
+    auto& b = after.figures;
+    span.seconds = (after.at - before.at).seconds();
+    span.frames = b.frames - a.frames;
+    double frames = std::max<uint64_t>(span.frames, 1);
+    if (span.seconds > 0)
+        span.fps = span.frames / span.seconds;
+    span.update = (b.update - a.update).milliseconds() / std::max<uint64_t>(b.updates - a.updates, 1);
+    span.tiles = (b.tiles - a.tiles).milliseconds() / frames;
+    span.flush = (b.flush - a.flush).milliseconds() / frames;
+    span.compose = (b.compose - a.compose).milliseconds() / frames;
+    span.wait = (b.wait - a.wait).milliseconds() / frames;
+    span.takes = b.takes - a.takes;
+    span.take = (b.take - a.take).milliseconds() / std::max<uint64_t>(span.takes, 1);
+    if (span.seconds > 0)
+        span.shown = span.takes / span.seconds;
+    span.fetches = b.fetches - a.fetches;
+    span.fetch = (b.fetch - a.fetch).milliseconds() / std::max<uint64_t>(span.fetches, 1);
+    span.presents = b.presents - a.presents;
+    double presents = std::max<uint64_t>(span.presents, 1);
+    span.submit = (b.submit - a.submit).milliseconds() / presents;
+    span.copy = (b.copy - a.copy).milliseconds() / presents;
+    span.presentedMB = (b.presentedBytes - a.presentedBytes) / 1048576.0 / presents;
+    span.driver = b.driverNumbers >= 10 && a.driverNumbers == b.driverNumbers;
+    if (span.driver) {
+        auto of = [&](unsigned k) { return static_cast<double>(b.driver[k] - a.driver[k]); };
+        span.submits = of(0) / frames;
+        span.words = of(1) / frames;
+        span.inSubmit = of(2) / 1e6 / frames;
+        span.waits = of(3) / frames;
+        span.waiting = of(4) / 1e6 / frames;
+        span.draws = of(5) / frames;
+        span.passes = of(6) / frames;
+        span.copies = of(7) / frames;
+        span.copiedMB = of(8) / 1048576.0 / frames;
+        span.noRoom = b.driver[9] - a.driver[9];
+    }
+    return span;
+}
+
+static GPUReading gpuReading()
+{
+    return { MlxLayerTreeHost::gpuFigures(), MonotonicTime::now() };
+}
+
+// The page of TAB: its site (its host, or its scheme where it has none) and
+// whether it is one of Voyager's own.
+struct GPUPage {
+    int tab { 0 };
+    CString site;
+    bool own { false };
+};
+
+static GPUPage pageOf(const Tab& tab)
+{
+    RefPtr document = tab.frame->document();
+    if (!document)
+        return { tab.id, CString(""), true };
+    const URL& url = document->url();
+    return { tab.id, (url.host().isEmpty() ? url.protocol().toString() : url.host().toString()).utf8(), url.isEmpty() || url.protocolIs("voyager"_s) };
+}
+
+static void sayGPUSpan(const Tab& shown, const CString& site, const GPUSpan& span)
+{
+    char card[200] = "";
+    if (span.driver)
+        snprintf(card, sizeof(card), "; our driver a frame: %.1f submits %.0f words %.0f draws %.1f passes %.0f copies %.2f MB, in the card's submit %.2f ms, %.1f waits %.2f ms, no room %llu times", span.submits, span.words, span.draws, span.passes, span.copies, span.copiedMB, span.inSubmit, span.waits, span.waiting, static_cast<unsigned long long>(span.noRoom));
+    char taken[200] = "";
+    if (span.fetches)
+        snprintf(taken, sizeof(taken), ", there %.2f ms after it was asked for", span.fetch);
+    size_t length = strlen(taken);
+    if (span.presents)
+        snprintf(taken + length, sizeof(taken) - length, ", given to the card in %.2f and drawn and copied by it %.2f ms later (%.2f MB)", span.submit, span.copy, span.presentedMB);
+    fprintf(stderr, "voyager: gpu: composed %s, tiles painted %s; %s, %.1f s: fps %.1f (%llu frames), shown %.1f, at most %.0f ms apart; a frame: update %.1f tiles %.1f flush %.1f compose %.1f wait %.1f ms; a frame taken: %.2f ms%s%s\n",
+        shown.host->wayInWords().utf8().data(), shown.host->tilesInWords().utf8().data(), site.data(), span.seconds, span.fps, static_cast<unsigned long long>(span.frames), span.shown, span.apart,
+        span.update, span.tiles, span.flush, span.compose, span.wait, span.take, taken, card);
+}
+
+// (A cycle of the engine's, with SHOWN the tab shown. A span ends with its
+// tab's being shown too, and is the page's of that tab.)
+static void noteGPUFigures(const Engine& engine, const Tab& shown, MonotonicTime now)
+{
+    static GPUReading last = gpuReading();
+    static NeverDestroyed<GPUPage> before;
+    auto page = std::exchange(before.get(), pageOf(shown));
+    bool left = page.tab && page.tab != shown.id;
+    auto lasted = now - last.at;
+    if (lasted < 3_s && !left)
+        return;
+    auto reading = gpuReading();
+    auto span = gpuSpan(last, reading);
+    last = reading;
+    span.apart = std::exchange(s_framesApart, 0_s).milliseconds();
+    if (!span.frames)
+        return;
+    if (engine.trace)
+        sayGPUSpan(shown, page.site, span);
+    if (span.frames < framesOfAMoment || lasted < 1_s || page.own)
+        return;
+    if (s_moments.size() == mostMoments)
+        s_moments.removeAt(0);
+    s_moments.append({ now, WTF::move(page.site), span });
+}
+
+// A frame of a page goes to the window now.
+static void noteFrameShown()
+{
+    auto now = MonotonicTime::now();
+    auto apart = now - std::exchange(s_frameShownAt, now);
+    if (apart < 1_s)
+        s_framesApart = std::max(s_framesApart, apart);
+}
+
+static CString gpuNumber(const char* format, double value)
+{
+    char text[64];
+    snprintf(text, sizeof(text), format, value);
+    return CString(text);
+}
+
+// voyager://gpu's rows: the last moment in which a page moved, every figure,
+// and then the last moments, the newest first, a row each: its label begins
+// with a bar, a bar is between its cells, and a star before the cell of the
+// thread that took longest over a frame (the page's updates; the tiles'
+// painting; the compositor; the card).
+static void addGPUFacts(Vector<std::pair<CString, CString>>& facts)
+{
+    auto add = [&](const char* label, CString&& value) { facts.append({ CString(label), WTF::move(value) }); };
+    auto now = MonotonicTime::now();
+    if (s_moments.isEmpty())
+        add("Figures", CString("none yet: no page has moved since Voyager began"));
+    else {
+        auto& moment = s_moments.last();
+        auto& span = moment.span;
+        add("Page", CString(moment.site));
+        add("Frames shown a second", gpuNumber("%.1f", span.shown));
+        add("Longest time between two of them", gpuNumber("%.0f ms", span.apart));
+        add("Frames composed a second", gpuNumber("%.1f", span.fps));
+        add("Update of the page, each", gpuNumber("%.1f ms", span.update));
+        add("Wait for tiles, a frame", gpuNumber("%.1f ms", span.tiles));
+        add("Layers taken and tiles uploaded (flush), a frame", gpuNumber("%.1f ms", span.flush));
+        add("Composing, a frame", gpuNumber("%.1f ms", span.compose));
+        add("Wait for the frame's pixels, a frame", gpuNumber("%.1f ms", span.wait));
+        add("Taking a frame holds the window's thread", gpuNumber("%.2f ms", span.take));
+        if (span.fetches)
+            add("A frame is there after the window asked for it", gpuNumber("%.2f ms", span.fetch));
+        if (span.presents) {
+            add("Giving a frame's work to the card", gpuNumber("%.2f ms", span.submit));
+            add("The card draws it and copies it into the window", gpuNumber("%.2f ms", span.copy));
+            add("Copied into the window, a frame", gpuNumber("%.2f MB", span.presentedMB));
+        }
+        if (span.driver) {
+            add("Our driver: submits a frame", gpuNumber("%.1f", span.submits));
+            add("Our driver: words of commands a frame", gpuNumber("%.0f", span.words));
+            add("Our driver: draws a frame", gpuNumber("%.0f", span.draws));
+            add("Our driver: render passes a frame", gpuNumber("%.1f", span.passes));
+            add("Our driver: copies a frame", gpuNumber("%.0f", span.copies));
+            add("Our driver: copied by the card a frame (uploads and the window)", gpuNumber("%.2f MB", span.copiedMB));
+            add("Our driver: in the card's submit, a frame", gpuNumber("%.2f ms", span.inSubmit));
+            add("Our driver: waits for the card a frame", gpuNumber("%.1f", span.waits));
+            add("Our driver: waiting for the card, a frame", gpuNumber("%.2f ms", span.waiting));
+            add("Our driver: submits the card had no room for", gpuNumber("%.0f", static_cast<double>(span.noRoom)));
+        } else
+            add("Our driver", CString("not in use (another driver's counts are not known)"));
+    }
+    for (const char* variable : { "ANGLE_FEATURE_OVERRIDES_ENABLED", "ANGLE_FEATURE_OVERRIDES_DISABLED", "MLX_COMPOSITING", "MLX_PAINTING" }) {
+        if (const char* value = getenv(variable); value && *value)
+            add(variable, CString(value));
+    }
+    if (s_moments.isEmpty())
+        return;
+    add("|When", CString("Page|Shown a second|Longest apart|Composed a second|Update|Tiles|Compositor|Card|Held|Submits|Draws|MB copied"));
+    for (size_t k = s_moments.size(); k--;) {
+        auto& moment = s_moments[k];
+        auto& span = moment.span;
+        double compositor = span.flush + span.compose + span.wait;
+        double longest = std::max({ span.update, span.tiles, compositor, span.copy });
+        auto cell = [&](double time) { return gpuNumber(time == longest ? "*%.1f ms" : "%.1f ms", time); };
+        char row[400];
+        int length = snprintf(row, sizeof(row), "%s|%.1f|%.0f ms|%.1f|%s|%s|%s|%s|%.2f ms", moment.site.data(), span.shown, span.apart, span.fps, cell(span.update).data(), cell(span.tiles).data(), cell(compositor).data(), span.presents ? cell(span.copy).data() : "", span.take);
+        if (span.driver && length > 0 && static_cast<size_t>(length) < sizeof(row))
+            snprintf(row + length, sizeof(row) - length, "|%.1f|%.0f|%.2f", span.submits, span.draws, span.copiedMB);
+        add(gpuNumber("|%.0f s ago", (now - moment.at).seconds()).data(), CString(row));
+    }
+}
+
+
 // One turn of WebCore's loop (timers, loads, tasks: every tab's); 1 when
 // the compositor of the tab shown has a frame to show. (Each page's
 // rendering update runs on the frame clock: its compositor's
@@ -889,9 +1259,14 @@ void engineResize(Engine* engine, int width, int height)
 // largest damage (MlxLayerTreeHost::LastSecond), and the frames a second.
 // When nothing changed between two of them that is no frame rate, and the
 // line ends "idle between, in the last second N": the frames made).
-int engineCycle(Engine* engine)
+static int turnLoop(Engine* engine)
 {
+    engine->waits = 0;
+    if (mlxTracesChain())
+        mlxSayOfChain("main", "loop turn begins");
     RunLoop::cycle();
+    if (mlxTracesChain())
+        mlxSayOfChain("main", "loop turn ends");
     if (!engine->compositing) {
         // Each page's rendering update (scroll and resize events,
         // animation frames, intersection observers), at most every 30 ms;
@@ -918,6 +1293,7 @@ int engineCycle(Engine* engine)
         return 0;
     keepDark(*engine, *shown);
     auto now = MonotonicTime::now();
+    noteGPUFigures(*engine, *shown, now);
     if (engine->trace && now - engine->lastTrace >= 500_ms) {
         unsigned paints = shown->host->paints();
         unsigned frames = shown->host->frames();
@@ -945,13 +1321,54 @@ int engineDescriptor(Engine* engine)
     return engine->wakeDescriptor;
 }
 
+// A frame the compositor has made is put into the window before the main
+// thread turns WebCore's loop, where the page's next update (script,
+// style, layout: tens of milliseconds on a large page) may be waiting:
+// 1 when the window is to draw first and be woken again for the rest.
+// Twice between two turns at most: the window's loop draws and then reads
+// what the desktop sent, so that the desktop's asking for the next frame,
+// come during the last turn, is not known before the second time. A window
+// that still cannot draw then (not asked yet) does not hold up the page;
+// and once a frame was drawn the turn is due (enginePaint): where drawing
+// takes longer than the compositor's next frame of a video or an
+// animation (a large window, a slow machine), a new one is ready each
+// time, and WebCore's loop would never turn.
+constexpr unsigned mostWaits = 2;
+static bool showFrameFirst(Engine& engine)
+{
+    Tab* shown = engine.shown;
+    if (mlxChainIsSerial() || !engine.compositing || engine.waits >= mostWaits || !shown || !shown->host || !shown->host->hasNewFrame())
+        return false;
+    ++engine.waits;
+    if (mlxTracesChain())
+        mlxSayOfChain("main", "a frame is ready: the window draws first");
+    engine.turnWaitsForFrame = true;
+    signalWindow(engine);
+    return true;
+}
+
 // The window's descriptor was readable: what the main thread was handed
 // done; 1 when a frame is ready.
 int engineWake(Engine* engine)
 {
     char drained[256];
     while (read(engine->wakeDescriptor, drained, sizeof(drained)) > 0) { }
-    return engineCycle(engine);
+    if (showFrameFirst(*engine))
+        return 1;
+    engine->turnWaitsForFrame = false;
+    return turnLoop(engine);
+}
+
+// The window's clock, for what wakes nobody. It is due right after a wake
+// that turned the loop for longer than its interval, before the window has
+// drawn: a frame that came in that turn goes first here, too, or the page's
+// next update runs in this one and the frame after replaces it unseen (a
+// third of bild.de's under a script's scroll).
+int engineCycle(Engine* engine)
+{
+    if (engine->turnWaitsForFrame || showFrameFirst(*engine))
+        return 1;
+    return turnLoop(engine);
 }
 
 int engineDamage(Engine* engine, int* rects, int capacity)
@@ -1044,6 +1461,33 @@ void paintWhole(Engine* engine, Tab* tab, uint32_t* pixels, int width, int heigh
     view->paint(context, IntRect(0, 0, width, height));
 }
 
+// Whether the window's pixels, of SIZE, were last given a frame of TAB's
+// compositor.
+static bool holdsFrameOf(const Engine& engine, const Tab* tab, const IntSize& size)
+{
+    return tab && engine.paintedTab == tab->id && engine.paintedHost == tab->host.get() && engine.paintedSize == size;
+}
+
+int engineFetch(Engine* engine, uint32_t* pixels, int width, int height, int stride)
+{
+    Tab* tab = engine->shown;
+    if (!tab || !tab->host || !holdsFrameOf(*engine, tab, IntSize(width, height)) || !tab->host->fetchFrame(pixels, width, height, stride))
+        return 0;
+    engine->fetchedTab = tab->id;
+    return 1;
+}
+
+// (A tab closed meanwhile let go of its compositor, which waited for the
+// card.)
+int engineAwaits(Engine* engine)
+{
+    Tab* tab = tabOf(engine, engine->fetchedTab);
+    if (tab && tab->host && tab->host->fetching())
+        return 1;
+    engine->fetchedTab = 0;
+    return 0;
+}
+
 // The tab shown into the window's pixels: the last frame its compositor
 // composed (the page's own painting is the compositor's layers'), and its
 // damage for the window (engineDamage). Until the first frame, the
@@ -1056,7 +1500,7 @@ void enginePaint(Engine* engine, uint32_t* pixels, int width, int height, int st
 {
     Tab* tab = engine->shown;
     engine->damage.clear();
-    bool intact = kept && tab && engine->paintedTab == tab->id && engine->paintedHost == tab->host.get() && engine->paintedSize == IntSize(width, height);
+    bool intact = kept && holdsFrameOf(*engine, tab, IntSize(width, height));
     engine->paintedTab = 0;
     engine->paintedHost = nullptr;
     if (!tab)
@@ -1067,10 +1511,14 @@ void enginePaint(Engine* engine, uint32_t* pixels, int width, int height, int st
         engine->damage.append(IntRect(0, 0, width, height));
         return;
     }
+    if (engine->turnWaitsForFrame)
+        engine->waits = mostWaits;
     if (tab->host->takeFrame(pixels, width, height, stride, engine->damage, intact)) {
         engine->paintedTab = tab->id;
         engine->paintedHost = tab->host.get();
         engine->paintedSize = IntSize(width, height);
+        if (!engine->damage.isEmpty())
+            noteFrameShown();
         return;
     }
     uint32_t background = groundOf(*engine);
@@ -1097,6 +1545,8 @@ void enginePointer(Engine* engine, int kind, int x, int y, int button, unsigned 
     if (!tab)
         return;
     IntPoint position(x, y);
+    // (event.screenX: the page's place in the window added.)
+    IntPoint onScreen = tab->chrome->rootViewToScreen(position);
     MlxLayerTreeHost::somebodyWaits();
     if (engine->trace && kind != pointerMotion)
         fprintf(stderr, "voyager: pointer %s %d at %d,%d\n", kind == pointerPress ? "press" : "release", button, x, y);
@@ -1133,9 +1583,9 @@ void enginePointer(Engine* engine, int kind, int x, int y, int button, unsigned 
         tab->lastPress = now;
         tab->lastPressPosition = position;
         tab->pressedButton = pressed;
-        handler.handleMousePressEvent(PlatformMouseEvent(position, position, pressed, PlatformEvent::Type::MousePressed, tab->clickCount, modifiersOf(modifiers), now, 0, SyntheticClickType::NoTap, MouseEventInputSource::UserDriven));
+        handler.handleMousePressEvent(PlatformMouseEvent(position, onScreen, pressed, PlatformEvent::Type::MousePressed, tab->clickCount, modifiersOf(modifiers), now, 0, SyntheticClickType::NoTap, MouseEventInputSource::UserDriven));
     } else if (kind == pointerRelease)
-        handler.handleMouseReleaseEvent(PlatformMouseEvent(position, position, buttonOf(button), PlatformEvent::Type::MouseReleased, tab->clickCount, modifiersOf(modifiers), now, 0, SyntheticClickType::NoTap, MouseEventInputSource::UserDriven));
+        handler.handleMouseReleaseEvent(PlatformMouseEvent(position, onScreen, buttonOf(button), PlatformEvent::Type::MouseReleased, tab->clickCount, modifiersOf(modifiers), now, 0, SyntheticClickType::NoTap, MouseEventInputSource::UserDriven));
     if (engine->trace && kind == pointerRelease) {
         auto& selection = tab->frame->selection().selection();
         auto result = tab->frame->eventHandler().hitTestResultAtPoint(LayoutPoint(position), { HitTestRequest::Type::ReadOnly, HitTestRequest::Type::Active });
@@ -1143,7 +1593,7 @@ void enginePointer(Engine* engine, int kind, int x, int y, int button, unsigned 
         fprintf(stderr, "voyager: selection none %d caret %d editable %d; hit %s\n", selection.isNone(), selection.isCaret(), !!selection.rootEditableElement(), node ? node->nodeName().utf8().data() : "nothing");
     }
     if (kind == pointerMotion)
-        handler.handleMouseMoveEvent(PlatformMouseEvent(position, position, button ? buttonOf(button) : MouseButton::None, PlatformEvent::Type::MouseMoved, 0, modifiersOf(modifiers), now, 0, SyntheticClickType::NoTap, MouseEventInputSource::UserDriven));
+        handler.handleMouseMoveEvent(PlatformMouseEvent(position, onScreen, button ? buttonOf(button) : MouseButton::None, PlatformEvent::Type::MouseMoved, 0, modifiersOf(modifiers), now, 0, SyntheticClickType::NoTap, MouseEventInputSource::UserDriven));
     tab->dirty = true;
 }
 
@@ -1156,7 +1606,7 @@ void engineWheel(Engine* engine, int x, int y, int deltaX, int deltaY)
         fprintf(stderr, "voyager: wheel %d,%d at %d,%d\n", deltaX, deltaY, x, y);
     IntPoint position(x, y);
     // (WebCore's wheel deltas point the other way: positive scrolls up.)
-    PlatformWheelEvent event(position, position, -deltaX, -deltaY, -deltaX / 40.0f, -deltaY / 40.0f, PlatformWheelEventGranularity::ScrollByPixelWheelEvent, false, false, false, false);
+    PlatformWheelEvent event(position, tab->chrome->rootViewToScreen(position), -deltaX, -deltaY, -deltaX / 40.0f, -deltaY / 40.0f, PlatformWheelEventGranularity::ScrollByPixelWheelEvent, false, false, false, false);
     // (To the scrolling thread first: it scrolls the layers, the main
     // thread does not paint.)
     if (tab->host)
@@ -1581,7 +2031,13 @@ void answerInternal(const Engine& engine, MlxSchemeTask& task)
     }
     auto ownFacts = facts();
     addCompositingFacts(engine, ownFacts);
-    auto& shownFacts = downloadsPage ? downloadFacts : ownFacts;
+    Vector<std::pair<CString, CString>> gpuFacts;
+    bool gpuPage = equalLettersIgnoringASCIICase(url.host(), "gpu"_s);
+    if (gpuPage) {
+        addCompositingFacts(engine, gpuFacts);
+        addGPUFacts(gpuFacts);
+    }
+    auto& shownFacts = downloadsPage ? downloadFacts : gpuPage ? gpuFacts : ownFacts;
     Vector<const char*> pairs;
     for (auto& fact : shownFacts) {
         pairs.append(fact.first.data());
@@ -1659,6 +2115,8 @@ int main(int argc, char** argv)
         }
     }
 
+    readFontsAhead();
+
     static Engine engine;
     engine.size = size;
     engine.trace = getenv("VOYAGER_TRACE");
@@ -1722,16 +2180,23 @@ int main(int argc, char** argv)
         else if (!download.received && download.path.isEmpty())
             fprintf(stderr, "voyager: download of %s as %s\n", download.url.utf8().data(), download.name.utf8().data());
     });
-    // The first tab, opened by the engine (the window shows it).
+    // (What was given is checked now, before a tab is made and a window
+    // opens.)
+    if (!urlOf(target).isValid()) {
+        fprintf(stderr, "voyager: %s is no URL\n", target);
+        return 2;
+    }
+    connectAhead(urlOf(target));
+    // The first tab, opened by the engine (the window shows it). Its page
+    // is loaded when the window has its first size (engineBegin: a page's
+    // first script asks how wide the window is).
     Tab* first = openTab(engine, true);
     if (!first) {
         fprintf(stderr, "voyager: the page has no main frame\n");
         return 1;
     }
-    if (!loadInto(first, target)) {
-        fprintf(stderr, "voyager: %s is no URL\n", target);
-        return 2;
-    }
+    engine.firstTarget = CString(target);
+    engine.firstTab = first->id;
 
     VoyagerEngine table {
         &engine, engineOpen, engineClose, engineSelect, engineOpened, engineLoad, engineResize, engineCycle, enginePaint,
@@ -1739,7 +2204,8 @@ int main(int argc, char** argv)
         engineReload, engineStop, engineLoading, engineSetDark, engineForcedDark,
         engineChooser, engineChoose, engineSetDownloads, engineDownloadCount, engineDownload,
         engineDownloadPath, engineDownloadType, engineDownloadAction,
-        engineDescriptor, engineWake, engineDamage, engineRaised
+        engineDescriptor, engineWake, engineDamage, engineRaised,
+        enginePlace, engineBegin, engineFetch, engineAwaits
     };
     // main's arguments, then the environment with MLX_CANVAS=cpu (the
     // window drawn into wl_shm buffers on the CPU, which the engine

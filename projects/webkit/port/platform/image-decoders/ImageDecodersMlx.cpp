@@ -1,7 +1,8 @@
-// The Mlx port's PNG, JPEG and WebP decoders: MlxImageDecoder with the
-// format of each.
+// The Mlx port's PNG, JPEG, WebP and GIF decoders: MlxImageDecoder with
+// the format of each.
 #include "config.h"
 
+#include "GIFImageDecoder.h"
 #include "JPEGImageDecoder.h"
 #include "PNGImageDecoder.h"
 #include "WEBPImageDecoder.h"
@@ -21,6 +22,11 @@ JPEGImageDecoder::JPEGImageDecoder(AlphaOption alphaOption, GammaAndColorProfile
 
 WEBPImageDecoder::WEBPImageDecoder(AlphaOption alphaOption, GammaAndColorProfileOption gammaAndColorProfileOption)
     : MlxImageDecoder(MLXWEB_IMAGE_WEBP, "webp"_s, alphaOption, gammaAndColorProfileOption)
+{
+}
+
+GIFImageDecoder::GIFImageDecoder(AlphaOption alphaOption, GammaAndColorProfileOption gammaAndColorProfileOption)
+    : MlxImageDecoder(MLXWEB_IMAGE_GIF, "gif"_s, alphaOption, gammaAndColorProfileOption)
 {
 }
 
