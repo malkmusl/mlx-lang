@@ -6,6 +6,8 @@
 #     while the window is open: every name reaches the loop as
 #     EVENT_WORK, in parts of 64, and the program ends itself when the
 #     last has come;
+#   - works closed with their own close and spawned on again are
+#     attended still (the loop asks for their wake each turn);
 #   - clicks while it reads ask again each time: the newest reading alone
 #     is shown, with every name of it;
 #   - a window closed while its work waits in the kernel for a minute
@@ -61,6 +63,13 @@ events=$(sed 's/.* parts, \([0-9]*\) events/\1/' <<< "$line")
 [[ $events -ge 1 && $events -le $((parts + 1)) ]] || fail "$events events for $parts parts" "$work/once.log"
 echo "ok   $names names read by a task reach the window's loop in $parts parts ($events EVENT_WORK), and it ends"
 
+window twice --twice tests <<'SCRIPT'
+wait 5000
+close
+SCRIPT
+[[ $(grep -c "^work: read $names names in " "$work/twice.log") -eq 2 ]] || fail "works closed by their own close and spawned on again: the second reading did not reach the loop" "$work/twice.log"
+echo "ok   works closed by their own close and spawned on again are attended still: both readings whole"
+
 window again tests <<'SCRIPT'
 wait 500
 pointer 100 60
@@ -74,7 +83,8 @@ wait 800
 close
 SCRIPT
 [[ $(grep -c '^work: read ' "$work/again.log") -ge 1 ]] || fail "nothing read" "$work/again.log"
-if grep '^work: read ' "$work/again.log" | grep -qv "^work: read $names names in $parts parts, "; then
+grep '^work: read ' "$work/again.log" > "$work/again.read"
+if grep -qv "^work: read $names names in $parts parts, " "$work/again.read"; then
     fail "a reading that was asked for again showed something of the one before" "$work/again.log"
 fi
 grep -q '^work: closed, ' "$work/again.log" || fail "the window did not say that it closed" "$work/again.log"
