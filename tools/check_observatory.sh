@@ -13,7 +13,11 @@
 #   - drawn alike on the GPU (lavapipe) and on the CPU (MLX_CANVAS=cpu),
 #     and with the nodes placed and the tiles binned by the GPU (G4);
 #   - Memory under Findings reads a program's memory as std.leaks writes
-#     it: its places on the tree's functions, its blocks and the holes.
+#     it: its places on the tree's functions, its blocks and the holes;
+#   - Threads runs the program shown with its tasks watched (a click on
+#     Watch threads) and shows it while it runs: a task that holds a typed
+#     lock and one that waits for it, in the functions of the tree; the
+#     threads of a process nobody watches; and one that was ended.
 # The app runs under tools/wayland-test-host; MLX_CODEMAP_TRACE makes it
 # say what it read and selected.
 #
@@ -298,7 +302,7 @@ echo "ok   the command line: rewrite dropped and counted (preview, --apply)"
 # The app at 1180x760, its sidebar from the top: Programs (the row at y
 # 55, opened its choices 20 apart from y 78; under it the explorer's rows
 # 20 apart from y 78: app, lib), View, then the group rows 26 apart from
-# y 219 (Alles, app, lib) and Color by with Machine code at y 717.
+# y 219 (Alles, app, lib) and Color by with Machine code at y 743.
 # Selecting greet opens lib in the explorer; a click on lib closes it
 # again, so the rows below are where they were.
 cat > "$work/app.script" <<SCRIPT
@@ -331,7 +335,7 @@ wait 200
 press 272
 release 272
 wait 1000
-pointer 100 717
+pointer 100 743
 press 272
 release 272
 wait 500
@@ -407,13 +411,13 @@ run() {
     grep -A1 "^codemap: selected tree/app/$" "$log" | to_end grep -q "^codemap: related out 1 in 1$" || fail "codemap ($name): the app group should depend on the lib group (and lib/bad.mlx on app)" "$log"
     # Its check box leaves lib out: its declarations, and the workarounds
     # in it; the crash (through main in app) stays.
-    grep -q "^codemap: shown [0-9]* nodes, findings 0 0 [0-9]* 2 1 [0-9]* [0-9]* [0-9]* 2 [0-9]* 0 [0-9]* [0-9]*$" "$log" || fail "codemap ($name): at first everything is shown" "$log"
-    grep -q "^codemap: shown [0-9]* nodes, findings 0 0 [0-9]* 0 1 [0-9]* [0-9]* [0-9]* 0 [0-9]* 0 [0-9]* [0-9]*$" "$log" || fail "codemap ($name): the lib group's check box did not leave it out" "$log"
+    grep -q "^codemap: shown [0-9]* nodes, findings 0 0 [0-9]* 2 1 [0-9]* [0-9]* [0-9]* 2 [0-9]* 0 [0-9]* [0-9]* [0-9]*$" "$log" || fail "codemap ($name): at first everything is shown" "$log"
+    grep -q "^codemap: shown [0-9]* nodes, findings 0 0 [0-9]* 0 1 [0-9]* [0-9]* [0-9]* 0 [0-9]* 0 [0-9]* [0-9]* [0-9]*$" "$log" || fail "codemap ($name): the lib group's check box did not leave it out" "$log"
     grep -q "^codemap: flying to tree/app/$" "$log" || fail "codemap ($name): the camera did not fly to the group still shown" "$log"
     if [[ -n "${have_git:-}" ]]; then
         grep -q "^codemap: trend 2 commits, counted 2$" "$log" || fail "codemap ($name): the workarounds of both commits (history) are not read" "$log"
         grep -q "^codemap: diff since HEAD~1: 0 added, 1 changed, 0 removed$" "$log" || fail "codemap ($name): greet should be changed since HEAD~1" "$log"
-        grep -q "^codemap: shown [0-9]* nodes, findings 0 0 [0-9]* 2 1 [0-9]* [0-9]* [0-9]* 2 [0-9]* 0 1 [0-9]*$" "$log" || fail "codemap ($name): the finding Changed should hold greet" "$log"
+        grep -q "^codemap: shown [0-9]* nodes, findings 0 0 [0-9]* 2 1 [0-9]* [0-9]* [0-9]* 2 [0-9]* 0 1 [0-9]* [0-9]*$" "$log" || fail "codemap ($name): the finding Changed should hold greet" "$log"
     fi
     # A query in the search: of the functions calling greet only main is
     # left (lib is left out, and the program app is shown).
@@ -820,3 +824,139 @@ wait "$host_pid" || fail "keys: the test host failed" "$keys/host.log"
 rm -rf -- "$runtime"
 [[ "$(head -1 "$keys/tree/lib/a.mlx")" == 'pub fn @{@-greet() -> u8 { return 1 }' ]] || fail "keys: AltGr, Ctrl+Alt or - did not type (the file: $(head -1 "$keys/tree/lib/a.mlx"))" "$keys/app.log"
 echo "ok   keys: AltGr and Ctrl+Alt type @ and {, the - key types - in the editor"
+
+# Threads: a program of two tasks, one keeps a typed lock and the other
+# waits for it. A click on Threads and one on Watch threads run it with its
+# tasks watched, and its threads show; then, played by a script: of the
+# same program started without MLX_TASKS its two threads, as the system has
+# them, and one ended while it is shown keeps its picture.
+threads="$work/threads"
+mkdir -p "$threads/tree/till" "$threads/tree/lib" "$threads/bin"
+cp "$tree/lib/helper.mlx" "$threads/tree/lib/helper.mlx"
+cat > "$threads/tree/till/main.mlx" <<'MLX'
+const std = @import("std")
+const raw = @import("std.task.raw")
+const sync = @import("std.sync")
+const helper = @import("../lib/helper.mlx")
+
+const Till = sync.Mutex(usize, 1)
+var till = Till.init(1)
+
+fn keeps(context: usize, result: usize) -> u32 {
+    var guard = till.lock()
+    guard.data().* += 1
+    _ = std.time.sleepNanoseconds(60000000000)
+    return 0
+}
+
+fn pays(context: usize, result: usize) -> u32 {
+    _ = std.time.sleepNanoseconds(100000000)
+    var guard = till.lock()
+    guard.data().* += helper.greet(1)
+    return 0
+}
+
+fn begin(scope: *raw.Scope, run: raw.Run) -> void {
+    var work = raw.Work.{ .run = run, .context = 0, .contextSize = 0, .result = 0, .resultSize = 0, .drop = 0, .dropResult = 0, .site = 0, .reads = 0 }
+    unsafe { _ = raw.spawn(scope, &work) }
+}
+
+pub fn main() -> u8 {
+    var scope: raw.Scope = undefined
+    unsafe { raw.configure(2, 0) }
+    unsafe { raw.open(&scope, true, 0) }
+    begin(&scope, keeps)
+    begin(&scope, pays)
+    unsafe { _ = raw.close(&scope) }
+    return 0
+}
+MLX
+"$compiler" --quiet "$threads/tree/till/main.mlx" -o "$threads/bin/till"
+# The sidebar as above: the list of programs opened, till chosen; Threads,
+# the last finding; the button under what the finding is about.
+cat > "$threads/click.script" <<SCRIPT
+wait 4000
+pointer 100 55
+press 272
+release 272
+wait 500
+pointer 100 98
+press 272
+release 272
+wait 2000
+pointer 100 687
+press 272
+release 272
+wait 1000
+pointer 900 201
+press 272
+release 272
+wait 4000
+shot $threads/watched.ppm
+close
+SCRIPT
+printf 'wait 120000\nclose\n' > "$threads/hold.script"
+runtime=$(mktemp -d)
+# Runs the app on the tree of the till: watch NAME SCRIPT [VARIABLE=VALUE ...]
+watch() {
+    local name=$1 script=$2
+    shift 2
+    XDG_RUNTIME_DIR=$runtime "$work/test-host" "host-$name" "$work/us.xkb" "$script" > "$threads/$name-host.log" 2>&1 &
+    host_pid=$!
+    for _ in $(seq 1 50); do [[ -S "$runtime/host-$name" ]] && break; sleep 0.1; done
+    status=0
+    env -i PATH="$PATH" HOME="$threads" XDG_RUNTIME_DIR="$runtime" WAYLAND_DISPLAY="host-$name" MLX_CANVAS=cpu MLX_CODEMAP_TRACE=1 MLX_CODEMAP_STILL=1 \
+        MLX_CODEMAP_BINARIES="$threads/bin" "$@" timeout 60 "$work/mlx-observatory" "$threads/tree" > "$threads/$name.log" 2>&1 || status=$?
+    kill "$host_pid" 2> /dev/null || true
+    wait "$host_pid" 2> /dev/null || true
+    [[ $status -eq 0 ]] || fail "threads ($name): the app exited with status $status" "$threads/$name.log"
+}
+watch click "$threads/click.script"
+grep -q "^codemap: program till$" "$threads/click.log" || fail "threads: the program till was not chosen" "$threads/click.log"
+grep -q "^codemap: run till$" "$threads/click.log" || fail "threads: Watch threads did not run the program" "$threads/click.log"
+shown=$(grep "^codemap: threads of till pid [0-9]*: system threads 2, threads 2, tasks 2, scopes 1, waits 1, locks 1, places 4, not in the code 0$" "$threads/click.log" | tail -1) || true
+[[ -n "$shown" ]] || fail "threads: the two tasks, the lock and the wait are not shown" "$threads/click.log"
+watched=${shown#*pid }
+watched=${watched%%:*}
+kill "$watched" 2> /dev/null || true
+python3 - "$threads/watched.ppm" <<'PY' || fail "threads: the panel does not show what the threads do" "$threads/click.log"
+import sys
+data = open(sys.argv[1], 'rb').read()
+header, size, depth, pixels = data.split(b'\n', 3)
+width, height = map(int, size.split())
+def at(x, y): return tuple(pixels[(y * width + x) * 3:(y * width + x) * 3 + 3])
+# The bars under main (green its start, then amber: it waits) and under
+# the worker (green: it is in its task).
+def like(pixel, color): return max(abs(a - b) for a, b in zip(pixel, color)) < 24
+green, amber = (92, 190, 128), (232, 178, 72)
+rows = [[at(x, y) for x in range(880, 1156, 4)] for y in range(220, 720)]
+waits = [row for row in rows if sum(like(p, amber) for p in row) > len(row) * 0.8]
+works = [row for row in rows if sum(like(p, green) for p in row) > len(row) * 0.9]
+assert len(waits) >= 3, len(waits)
+assert len(works) >= 3, len(works)
+PY
+XDG_RUNTIME_DIR=$runtime "$threads/bin/till" &
+unwatched=$!
+cat > "$threads/play.demo" <<DEMO
+program till
+settle
+finding threads
+process $unwatched
+wait 700
+watch threads
+wait 2500
+metric locks
+wait 2200
+shot locks
+stop
+wait 2500
+shot over
+quit
+DEMO
+watch play "$threads/hold.script" MLX_CODEMAP_DEMO="$threads/play.demo" MLX_CODEMAP_DEMO_OUT="$threads"
+kill "$unwatched" 2> /dev/null || true
+wait "$unwatched" 2> /dev/null || true
+rm -rf -- "$runtime"
+grep -q "^codemap: threads of unwatched pid $unwatched: system threads 2, threads 0, tasks 0, " "$threads/play.log" || fail "threads: a process nobody watches does not show its threads" "$threads/play.log"
+sed -n '/^codemap: run ended /,$p' "$threads/play.log" | to_end grep -q "^codemap: threads of till pid [0-9]*: system threads 0, threads 2, tasks 2, scopes 1, waits 1, locks 1, " || fail "threads: a program that was ended does not keep its picture" "$threads/play.log"
+echo "ok   threads: a program run with its tasks watched, its lock and who waits for it; a process nobody watches; one that ended"

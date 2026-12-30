@@ -82,7 +82,7 @@ test990=tests/990_task_watch_runtime.mlx
 says '^threads' \
   '^  courier: waits .* for another thread \(Channel.receive\); .* in 1 wait$' \
   "^    at $test990:$(lineOf 'fn takes('):takes \(Channel.receive\)" \
-  '^  main: runs code outside every task' \
+  "^  main: runs its scope's own code" \
   '^scopes and tasks' \
   "^  scope: 5 tasks, .*, opened by main  at $test990:[0-9]+:program \(raw.open\)" \
   "^    task [0-9]+: runs on worker [0-9], .* waits .* for task [0-9]+, which worker [0-9] runs  at $test990:$(lineOf 'spawns(scope, holder)'):builds" \
