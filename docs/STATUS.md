@@ -1848,7 +1848,7 @@ tests only here.
   thread was ended by a process_replace went on twice.
 - Tests on the host: 932_kernel_word_calls_runtime.mlx (new: eight host
   threads as processors, the kernel's own code from its trap path on,
-  about a million entries in its minute; which rules it fails without is
+  more than a million entries in a minute and a half; which rules it fails without is
   in SMART-THREADS.md), 933_kernel_late_deadline_runtime.mlx (new: a
   deadline left to a sooner one's processor), 930 and 931 on the same
   machine, tests/threads/thread_table.mlx. threadtest's case `words` (12 lines) is
@@ -1886,8 +1886,9 @@ wt-pc-kjoin, 2026-12-30. Host only: this kernel has not booted.
 - `system_info` has 45 counters (the tags' four and the interrupts to all
   others at once); sysinfo shows them.
 - Tests on the host: 932 has processors that remember translations and
-  forget by the kernel's own instructions alone, half of its rounds with
-  tags; 931's memory threads run with tags too; 935 (tags) loads and
+  forget by the kernel's own instructions alone, the last third of its
+  rounds with tags; 931's memory threads run with tags too, as many rounds
+  without as before (24); 935 (tags) loads and
   leaves without the lock as well, with one step of a processor put into
   every place of another's (243 cases); 936 (ranges, the one interrupt, the
   setting); 934 has a flush's interrupt meet the idle halt. Which rule

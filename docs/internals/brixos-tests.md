@@ -307,10 +307,11 @@ kernel unpacks only the chunks that are read or run.
   faults from eight processors at once, through the kernel's trap path.
   Threads of the host stand for the processors, each with a cache of
   translations that forgets only what the kernel tells it to (an INVLPG, a
-  CR3 write as the manuals have it), with tags and without. Programs of
+  CR3 write as the manuals have it), without tags for 24 rounds, as a
+  processor runs that has none, and with them for 12. Programs of
   up to four threads map memory, files that change meanwhile, packed files
   and memory objects, unmap, move the break, branch, make threads, end and
-  stop each other for 24 rounds, every third with memory running out.
+  stop each other, every third round with memory running out.
   Every page touched says what its thread left there or what its file has;
   a branch sees nothing its siblings wrote since it was made; no processor
   has a translation of a freed frame. Every few turns the counts are held
@@ -399,8 +400,8 @@ kernel unpacks only the chunks that are read or run.
   the wake that followed a change, its deadline or its alert, none is
   timed out early, and at a program's end its wakes have said as many
   threads as waits were ended by a wake. Its processors remember
-  translations here, and the tables they went through, without tags in
-  the first half of the rounds and with them in the second; they read
+  translations here, and the tables they went through, without tags for
+  60 rounds, as a processor runs that has none, and with them for 30; they read
   ahead at every load of a space and forget by the kernel's INVLPG and CR3
   writes alone. The programs read and write a field of pages, at the same
   addresses in each, of which a part is mapped anew now and then. It is

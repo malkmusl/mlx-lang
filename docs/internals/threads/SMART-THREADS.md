@@ -6977,8 +6977,8 @@ named here:
     fixed order (933).
   - *The tests.* `tests/932_kernel_word_calls_runtime.mlx` runs the
     kernel's own code, from `brix_trap` on, on eight host threads that
-    stand for processors, for a minute and about a million entries (its
-    head says what the programs do and what is held against the kernel).
+    stand for processors, for a minute and a half and more than a million
+    entries (its head says what the programs do and what is held against the kernel).
     A processor is stopped for up to 5 ms now and then where the kernel
     reads the clock, so that every order of two processors' steps there
     can come. The interrupts come between two steps of a program and in the
@@ -7341,8 +7341,9 @@ a load of CR3 too), and emptied only by the kernel's own INVLPG and CR3
 writes as the manuals have them. Each program has a field of pages at the
 same addresses as every other's, which its threads read and write while
 they use their words, and of which one at a time has a part mapped anew
-in place; programs branch, end and are replaced meanwhile; half of the
-rounds without tags, half with them. An
+in place; programs branch, end and are replaced meanwhile; 60 rounds
+without tags, the way of every processor that has none, then 30 with
+them (30 and 30 where the table below was made). An
 access through a translation from before a change that was over, a table
 or a root that was freed, or a tag that has another space's lines, ends
 the test at once. Taken out of the kernel by hand, one at a time:
