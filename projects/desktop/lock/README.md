@@ -38,6 +38,19 @@ socket's credentials on Linux), and sentinel checks the password only
 when that user holds the seat and is the one named. A wrong `USER` keeps
 the screen locked; it cannot unlock for someone else.
 
+The window does not wait for the answer. Sentinel holds a "no" back for
+two seconds, and the bus or the service may take up to five to answer at
+all; umbra sends its question and goes back to its loop, which watches
+the login connection beside the display's (`login.mlx`: `begin` and
+`step`, on `std.ipc`'s `expect`, `take` and `overdue`). Meanwhile the
+card says "Checking", the picture goes on being drawn (an appearance
+change, the pointer), and the field takes no keys: what is typed while a
+password is checked is dropped and wiped, not kept for the next attempt.
+One attempt is under way at a time. Before, the window stood still for
+the whole wait (2.01 s in three runs with a refusal held back two
+seconds, measured with `MLX_LOOP_SAY=1` as the longest time the loop did
+not look at its events; 17 to 21 ms since).
+
 The mutable password field, the outgoing message body and the pages the
 message was built in and queued on are overwritten before the client
 waits for the login service's reply. The
@@ -53,6 +66,10 @@ that denial keeps the lock, success releases it, neither password reaches
 a log, and an appearance change repaints the full-screen surface. While
 the wrong password is asked, `tools/lock-login-test/forger.mlx` sends
 umbra replies `true` from another connection: the lock stays. The
+stand-in holds its refusal back two seconds (`LOCK_LOGIN_TEST_DELAY`):
+the check fails when umbra's loop was away from its events for half a
+second, when the card does not show that it is checking, or when a key
+typed meanwhile ends up in the next password. The
 bus's log shows umbra as a native (`mlx`) client and the stand-in service
 as a D-Bus one, the bus between them. A small direct client also verifies
 that the field, message, and transport pages contain only zeroes after an

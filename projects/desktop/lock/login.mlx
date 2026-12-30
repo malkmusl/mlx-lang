@@ -18,6 +18,14 @@
 // owns org.mlx.Login now (on the system bus only root owns a name), and
 // only that connection's reply is the answer; the bus stamps every
 // message with its real sender. A reply from anyone else is passed over.
+//
+// Nothing here waits: the lock's window goes on drawing and taking its
+// events while the bus names the service and the service checks the
+// password and holds a "no" back for its two seconds. `begin` sends the
+// first question, `step` takes what came whenever the connection
+// (`descriptor`, a watch of the window's loop) is readable or a tick
+// passed, and says PENDING until the answer is there or its time is over
+// (std.ipc's expect, take and overdue).
 const std = @import("std")
 const ipc = @import("std.ipc")
 
@@ -36,11 +44,32 @@ const OWNER_MOST: usize = 64
 pub const DENIED: u8 = 0
 pub const ALLOWED: u8 = 1
 pub const UNAVAILABLE: u8 = 2
+// No answer yet: `step` again when the connection is readable or a tick
+// passed.
+pub const PENDING: u8 = 3
+
+// What the one call that waits was for.
+const ASKED_OWNER: u32 = 1
+const ASKED_UNLOCK: u32 = 2
 
 pub const Login = struct {
     client: ipc.Client
     connected: bool
     environment: [*][*]const u8
+    // The question that has no answer yet (one at most), and what the
+    // attempt needs when the bus has named the service: who asks, and
+    // the caller's password where the caller keeps it (the field's own
+    // bytes: no second copy is made before the call is built), all of it
+    // wiped when the call went or the attempt ended.
+    calls: ipc.Calls
+    busy: bool
+    user: [64]u8
+    userLength: usize
+    secret: [*]u8
+    secretLength: usize
+    secretCapacity: usize
+    owner: [OWNER_MOST]u8
+    ownerLength: usize
 }
 
 fn clientOf(login: *Login) -> *ipc.Client {
@@ -64,6 +93,20 @@ fn wipe(bytes: [*]u8, length: usize) -> void {
 pub fn init(login: *Login, environment: [*][*]const u8) -> void {
     login.*.environment = environment
     login.*.connected = false
+    login.*.busy = false
+    login.*.userLength = 0
+    login.*.secretLength = 0
+    login.*.secretCapacity = 0
+    login.*.ownerLength = 0
+    ipc.pending.init(&login.*.calls)
+}
+
+// Whether an attempt has no answer yet.
+pub fn pending(login: *const Login) -> bool { return login.*.busy }
+
+// The connection to watch while an attempt is pending (-1: none).
+pub fn descriptor(login: *Login) -> isize {
+    return if login.*.connected { ipc.descriptorOfClient(clientOf(login)) } else { -1 }
 }
 
 fn connect(login: *Login) -> bool {
@@ -92,43 +135,37 @@ fn wipeSent(client: *ipc.Client) -> void {
     if !ipc.isNative(client) { wipe(client.*.peer.out, ipc.MAX_MESSAGE) }
 }
 
-// The reply or error to the call `serial` that `sender` (a unique name)
-// or the bus itself sent, within `milliseconds` in all; what anyone else
-// sent as a reply to it is passed over, as every other message is. False
-// when none came in time or the connection ended.
-fn answerOf(client: *ipc.Client, serial: u32, sender: []const u8, reply: *ipc.Message, milliseconds: usize) -> bool {
-    const until = std.time.milliseconds() + milliseconds
-    var now = std.time.milliseconds()
-    while now < until && ipc.next(client, reply, @intCast(isize, until - now)) {
-        if (reply.*.kind == ipc.REPLY || reply.*.kind == ipc.ERROR) && reply.*.replySerial == serial && (std.text.same(reply.*.sender, sender) || std.text.same(reply.*.sender, BUS)) { return true }
-        now = std.time.milliseconds()
+fn userBytes(login: *Login) -> [*]u8 { return &login.*.user }
+fn ownerBytes(login: *Login) -> [*]u8 { return &login.*.owner }
+
+// The attempt is over: the password's bytes (all of the caller's buffer)
+// and what was kept of the attempt are wiped, on every way out.
+fn finish(login: *Login, result: u8) -> u8 {
+    if login.*.secretCapacity > 0 { wipe(login.*.secret, login.*.secretCapacity) }
+    login.*.secretLength = 0
+    login.*.secretCapacity = 0
+    wipe(userBytes(login), 64)
+    login.*.userLength = 0
+    wipe(ownerBytes(login), OWNER_MOST)
+    login.*.ownerLength = 0
+    login.*.busy = false
+    ipc.pending.init(&login.*.calls)
+    return result
+}
+
+// Begins an attempt: asks the bus which connection owns org.mlx.Login
+// now (whose answer will count, before the password goes anywhere).
+// PENDING, or the answer at once when there is nothing to wait for.
+// `secret` is mutable on purpose and must stay where it is until the
+// attempt ends: every way out wipes all of its capacity, the ordinary
+// one as soon as the Unlock call is sent, before the service's delayed
+// answer.
+pub fn begin(login: *Login, user: []const u8, secret: [*]u8, length: usize, capacity: usize) -> u8 {
+    if login.*.busy {
+        // One attempt at a time: a second password is not kept.
+        if capacity <= 4096 && secret != login.*.secret { wipe(secret, capacity) }
+        return PENDING
     }
-    return false
-}
-
-// Asks the bus which connection owns org.mlx.Login now: its unique name
-// into `owner` (OWNER_MOST bytes), the length; 0 when nobody does, the
-// bus did not say, or what it said is no unique name.
-fn serviceOwner(client: *ipc.Client, owner: [*]u8) -> usize {
-    var body: [64]u8 = undefined
-    var bytes: [*]u8 = undefined
-    unsafe { bytes = @ptrCast([*]u8, &body) }
-    var writing: ipc.Writer = undefined
-    ipc.begin(&writing, bytes, 64)
-    ipc.putString(&writing, NAME)
-    const serial = ipc.call(client, BUS, BUS_PATH, BUS, "GetNameOwner", "s", bytes, writing.length)
-    var reply: ipc.Message = undefined
-    if serial == 0 || !answerOf(client, serial, BUS, &reply, BUS_WAIT) || reply.kind != ipc.REPLY || !std.text.same(reply.signature, "s") { return 0 }
-    var reading = ipc.reader(ipc.bodyOf(client, &reply), reply.bodyLength)
-    const name = ipc.readString(&reading)
-    if reading.failed || name.length < 2 || name.length > OWNER_MOST || name[0] != 58 { return 0 }
-    return std.text.append(owner, 0, OWNER_MOST, name)
-}
-
-// `secret` is mutable on purpose: every return path wipes all of its
-// capacity, and the ordinary path does so immediately after the MLXIPC call,
-// before waiting for the daemon's delayed answer.
-pub fn unlock(login: *Login, user: []const u8, secret: [*]u8, length: usize, capacity: usize) -> u8 {
     if capacity > 4096 || length > capacity {
         wipe(secret, if capacity <= 4096 { capacity } else { 0 })
         return DENIED
@@ -137,51 +174,147 @@ pub fn unlock(login: *Login, user: []const u8, secret: [*]u8, length: usize, cap
         wipe(secret, capacity)
         return DENIED
     }
-    if !connect(login) {
-        wipe(secret, capacity)
-        return UNAVAILABLE
-    }
-    // Whose answer will count, before the password goes anywhere.
-    var owner: [OWNER_MOST]u8 = undefined
-    var ownerBytes: [*]u8 = undefined
-    unsafe { ownerBytes = @ptrCast([*]u8, &owner) }
-    const ownerLength = serviceOwner(clientOf(login), ownerBytes)
-    if ownerLength == 0 {
-        // No login service, or the bus is gone (a send that failed does
-        // not say which): the next attempt opens the bus anew.
-        wipe(secret, capacity)
+    login.*.secret = secret
+    login.*.secretLength = length
+    login.*.secretCapacity = capacity
+    if !connect(login) { return finish(login, UNAVAILABLE) }
+    login.*.userLength = std.text.append(userBytes(login), 0, 64, user)
+    ipc.pending.init(&login.*.calls)
+    var body: [64]u8 = undefined
+    var bytes: [*]u8 = undefined
+    unsafe { bytes = @ptrCast([*]u8, &body) }
+    var writing: ipc.Writer = undefined
+    ipc.begin(&writing, bytes, 64)
+    ipc.putString(&writing, NAME)
+    const client = clientOf(login)
+    const serial = ipc.call(client, BUS, BUS_PATH, BUS, "GetNameOwner", "s", bytes, writing.length)
+    if !ipc.expect(&login.*.calls, serial, ASKED_OWNER, 0, BUS_WAIT) {
+        // The bus is gone (a send that failed does not say more): the
+        // next attempt opens it anew.
+        const result = finish(login, UNAVAILABLE)
         close(login)
-        return UNAVAILABLE
+        return result
     }
+    login.*.busy = true
+    return PENDING
+}
 
+// The bus named the service's connection: the Unlock call goes out and
+// the password is wiped everywhere.
+fn sendUnlock(login: *Login) -> u8 {
     var body: [640]u8 = undefined
     var bytes: [*]u8 = undefined
     unsafe { bytes = @ptrCast([*]u8, &body) }
     var writing: ipc.Writer = undefined
     ipc.begin(&writing, bytes, 640)
-    ipc.putString(&writing, user)
-    ipc.putString(&writing, secret[0..length])
+    ipc.putString(&writing, userBytes(login)[0..login.*.userLength])
+    ipc.putString(&writing, login.*.secret[0..login.*.secretLength])
     if writing.failed {
         wipe(bytes, 640)
-        wipe(secret, capacity)
-        return DENIED
+        return finish(login, DENIED)
     }
     const client = clientOf(login)
     const serial = ipc.call(client, NAME, PATH, NAME, "Unlock", "ss", bytes, writing.length)
     wipe(bytes, 640)
-    wipe(secret, capacity)
+    wipe(login.*.secret, login.*.secretCapacity)
+    login.*.secretLength = 0
     wipeSent(client)
-    if serial == 0 {
+    if !ipc.expect(&login.*.calls, serial, ASKED_UNLOCK, 0, ANSWER_WAIT) {
+        const result = finish(login, UNAVAILABLE)
         close(login)
-        return UNAVAILABLE
+        return result
     }
+    return PENDING
+}
 
+// One answer to the pending question, from whom it may come.
+fn answered(login: *Login, call: *const ipc.Asked, reply: *const ipc.Message) -> u8 {
+    const client = clientOf(login)
+    if call.*.purpose == ASKED_OWNER {
+        // The bus itself says who owns the name; what anyone else sent
+        // with that serial is passed over and the question waits on.
+        if !std.text.same(reply.*.sender, BUS) {
+            _ = ipc.pending.put(&login.*.calls, call.*)
+            return PENDING
+        }
+        var length: usize = 0
+        if reply.*.kind == ipc.REPLY && std.text.same(reply.*.signature, "s") {
+            var reading = ipc.reader(ipc.bodyOf(client, reply), reply.*.bodyLength)
+            const name = ipc.readString(&reading)
+            if !reading.failed && name.length >= 2 && name.length <= OWNER_MOST && name[0] == 58 { length = std.text.append(ownerBytes(login), 0, OWNER_MOST, name) }
+        }
+        if length == 0 {
+            // No login service, or the bus did not say: the next attempt
+            // opens the bus anew.
+            const result = finish(login, UNAVAILABLE)
+            close(login)
+            return result
+        }
+        login.*.ownerLength = length
+        return sendUnlock(login)
+    }
     // The service's own reply alone is the answer (an error, the bus's
-    // among them, is none); a "true" from another connection is not.
-    var reply: ipc.Message = undefined
-    if !answerOf(client, serial, ownerBytes[0..ownerLength], &reply, ANSWER_WAIT) || reply.kind != ipc.REPLY || !std.text.same(reply.sender, ownerBytes[0..ownerLength]) || !std.text.same(reply.signature, "b") { return UNAVAILABLE }
-    var reading = ipc.reader(ipc.bodyOf(client, &reply), reply.bodyLength)
+    // among them, is none); a "true" from another connection is not, and
+    // the question waits on for the service's.
+    const owner = ownerBytes(login)[0..login.*.ownerLength]
+    const fromOwner = std.text.same(reply.*.sender, owner)
+    if !fromOwner && !std.text.same(reply.*.sender, BUS) {
+        _ = ipc.pending.put(&login.*.calls, call.*)
+        return PENDING
+    }
+    if !fromOwner || reply.*.kind != ipc.REPLY || !std.text.same(reply.*.signature, "b") { return finish(login, UNAVAILABLE) }
+    var reading = ipc.reader(ipc.bodyOf(client, reply), reply.*.bodyLength)
     const allowed = ipc.readBool(&reading)
-    if reading.failed { return UNAVAILABLE }
-    return if allowed { ALLOWED } else { DENIED }
+    if reading.failed { return finish(login, UNAVAILABLE) }
+    return finish(login, if allowed { ALLOWED } else { DENIED })
+}
+
+// Takes what came for the pending attempt, without waiting: PENDING
+// while its answer is not there, else the answer, once. Called when the
+// connection is readable and on the window's ticks (a question nobody
+// answered in its time, or a connection that ended, is UNAVAILABLE).
+pub fn step(login: *Login) -> u8 {
+    if !login.*.busy { return PENDING }
+    const client = clientOf(login)
+    var reply: ipc.Message = undefined
+    var call: ipc.Asked = undefined
+    var taken = ipc.take(client, &login.*.calls, &reply, &call)
+    while taken != ipc.TAKEN_NOTHING {
+        if taken == ipc.TAKEN_ANSWER {
+            const result = answered(login, &call, &reply)
+            if result != PENDING || !login.*.busy { return result }
+        } else {
+            // A signal or a call: not this program's business; what it
+            // carried is closed.
+            var index: usize = 0
+            while index < reply.descriptors {
+                const carried = ipc.descriptorOf(client, index)
+                if carried >= 0 { ipc.closeDescriptor(carried) }
+                index += 1
+            }
+        }
+        taken = ipc.take(client, &login.*.calls, &reply, &call)
+    }
+    if client.*.closed || ipc.overdue(&login.*.calls, &call) {
+        const asked = if client.*.closed { ASKED_OWNER } else { call.purpose }
+        const result = finish(login, UNAVAILABLE)
+        // The bus did not answer: opened anew next time. (The service
+        // not answering leaves the connection as it is, as before.)
+        if asked == ASKED_OWNER { close(login) }
+        return result
+    }
+    return PENDING
+}
+
+// The whole attempt at once, for a program that has nothing else to do
+// meanwhile (tools/lock-login-test/client.mlx): begin, then step as the
+// connection becomes readable, until the answer.
+pub fn unlock(login: *Login, user: []const u8, secret: [*]u8, length: usize, capacity: usize) -> u8 {
+    var result = begin(login, user, secret, length, capacity)
+    while result == PENDING && login.*.busy {
+        const left = ipc.patience(&login.*.calls)
+        _ = ipc.waitReady(descriptor(login), false, if left < 0 { 0 } else { left })
+        result = step(login)
+    }
+    return result
 }
