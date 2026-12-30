@@ -46,7 +46,37 @@
 //     tiny <TAB> pages <TAB> blocks <TAB> bytes <TAB> empty pages
 //     place <TAB> index <TAB> blocks <TAB> bytes <TAB> mapped <TAB> since the mark <TAB> kept <TAB> function <TAB> function ...
 //     block <TAB> address (hex) <TAB> bytes <TAB> place <TAB> 0 | 1 since the mark | 2 kept <TAB> mapped
-//     map <TAB> start (hex) <TAB> end (hex) <TAB> permissions <TAB> path
+//     map <TAB> start (hex) <TAB> end (hex) <TAB> permissions <TAB> path <TAB> resident KiB
+//
+// (the resident size where the system says it for each mapping:
+// /proc/self/smaps), and what does not come through an allocator:
+//
+//     mapping <TAB> start (hex) <TAB> bytes <TAB> 0 | 1 since the mark <TAB> function <TAB> function ...
+//     purpose <TAB> 0 | 1 its own pages <TAB> bytes <TAB> reserved <TAB> times noted <TAB> name <TAB> function
+//     name <TAB> address (hex) <TAB> function
+//     cut <TAB> what <TAB> count <TAB> bytes
+//
+// A mapping is one a program asked the system for itself (the C library's
+// mmap tells noteMapped, with the functions that asked). A purpose is what
+// an allocator that maps its own pages, or a part of the program that
+// knows what its memory is for, says with note() or noteChange(): so many
+// bytes for this, of so many reserved; `its own pages` when no block or
+// mapping above accounts for them (those are added up; the others are a
+// view of memory counted already: a collector's live objects inside the
+// blocks it took). The check's own tables and the free room in the heap's
+// slabs are written as purposes too, so that a reader can add all parts
+// up, compare the sum with the resident size and say the rest as not
+// explained. With more than INLINE_PLACES places a function in a place or
+// mapping line is `@ADDRESS` and named once in a name line (a browser's
+// 20000 places name the same few thousand functions). A cut line says
+// what a snapshot left out for want of room in its tables: nothing is
+// dropped unsaid.
+//
+// One watch for a process: in a process of several images that each have
+// this module (a C program: the C library, and the shared objects written
+// in Mlx it loads), the first to start watches and writes the file; the
+// others find its debug allocator beside the process's heap
+// (std.heap.watcher) and have their page allocator tell it.
 //
 // and with a GPU context open (std.gpu notes its device memory through
 // std.diagnostics):
@@ -105,6 +135,9 @@ var state: debug.DebugAllocator = undefined
 // is 2: an acquire load on x86_64).
 var watching: u32 = 0
 const WATCHING: u32 = 2
+// Another image of the process watches: this one's pages are told to its
+// debug allocator, and nothing else of this module does anything.
+const FOLLOWING: u32 = 3
 // The value arena (0: not found) and its fill at the mark; the turns
 // std.turns had released then (the mark's under `writing`).
 var arena: usize = 0
@@ -115,6 +148,11 @@ var releasedMark: usize = 0
 // import it back, an import cycle mlx0 cannot analyze). Given once, at
 // install, before a thread is started.
 var describer: ?debug.Describe = null
+// The same for the snapshots, which name thousands of addresses at once
+// (std.crash's describeForSnapshot reads the process's mappings once for
+// each namingSerial, not once an address); null: `describer`.
+var snapshotDescriber: ?debug.Describe = null
+var naming: usize = 0
 // The lock word of the mark and the snapshots (0 free, 1 held, 2 held and
 // waited for): a snapshot from afterNote or tick that finds it held is
 // skipped, the one being written says the same.
@@ -130,10 +168,25 @@ pub fn describeWith(describe: debug.Describe) -> void {
     if watching == WATCHING { state.describe = describe }
 }
 
+pub fn describeSnapshotsWith(describe: debug.Describe) -> void {
+    snapshotDescriber = describe
+}
+
+// Counts the snapshots and reports: what is named under one number may be
+// named from one reading of the process's mappings.
+pub fn namingSerial() -> usize {
+    return naming
+}
+
+// Whether the process is watched, by this image or another.
+pub fn watched() -> bool {
+    return watching >= WATCHING
+}
+
 // Watches the page allocator when MLX_LEAK_CHECK is set (and not 0); true
 // when it does.
 pub fn watch() -> bool {
-    if watching == WATCHING { return true }
+    if watching >= WATCHING { return true }
     var flags: diagnostics.StartFlags = undefined
     diagnostics.readStartFlags(&flags)
     return watchWith(&flags)
@@ -141,7 +194,7 @@ pub fn watch() -> bool {
 
 // watch, with the start's variables as std.crash.install read them.
 pub fn watchWith(flags: *diagnostics.StartFlags) -> bool {
-    if watching == WATCHING { return true }
+    if watching >= WATCHING { return true }
     if flags.*.leakCheck == 0 { return false }
     var output: usize = 2
     if flags.*.leakCheck == 2 {
@@ -156,14 +209,14 @@ pub fn watchWith(flags: *diagnostics.StartFlags) -> bool {
 
 // Watches it whatever the environment says (tests).
 pub fn watchAlways() -> void {
-    if watching != WATCHING { _ = start(2, false) }
+    if watching < WATCHING { _ = start(2, false) }
 }
 
 // Watches from now on (a live watcher's memory bit): the heap's blocks
 // from before, freed, are counted as such (fromBeforeCount); true when
 // watching.
 pub fn watchFromNow() -> bool {
-    if watching != WATCHING { _ = start(2, true) }
+    if watching < WATCHING { _ = start(2, true) }
     return watching == WATCHING
 }
 
@@ -172,7 +225,15 @@ pub fn watchFromNow() -> bool {
 // is done).
 fn start(output: usize, from_now: bool) -> bool {
     if !@cmpxchgStrong(u32, &watching, 0, 1, acquire, monotonic).0 {
-        while @atomicLoad(u32, &watching, acquire) != WATCHING { pages.yield() }
+        while @atomicLoad(u32, &watching, acquire) < WATCHING { pages.yield() }
+        return false
+    }
+    // Another image watches the process's heap already: this image's
+    // pages go to its debug allocator, and it writes the one file.
+    const there = heap.watcher()
+    if there != 0 {
+        unsafe { debug.watchPages(@ptrFromInt(*debug.DebugAllocator, there)) }
+        @atomicStore(u32, &watching, FOLLOWING, release)
         return false
     }
     // The pages watched, and the heap's blocks through the debug
@@ -220,6 +281,7 @@ pub fn mark() -> void {
     if watching != WATCHING || state.passUnknown { return }
     hold()
     debug.mark(&state)
+    mappingMark = mappingSerial
     arenaMark = if arena != 0 { unsafe { turns.fillWord(arena).* } } else { 0 }
     releasedMark = turns.released()
     snapshotHeld()
@@ -324,7 +386,7 @@ pub fn turnMemory(on: bool) -> void {
 // went by, from the main thread.
 pub fn lookTick() -> void {
     if watching != WATCHING || !recording || buffers == 0 || !onMainThread() { return }
-    if diagnostics.now() < lastSnapshot + SNAPSHOT_EVERY { return }
+    if nowNs() < snapshotNs + snapshotGap { return }
     snapshotUnlessHeld()
 }
 
@@ -450,25 +512,28 @@ fn namePlace(frames: [*]const usize) -> usize {
 // ---------------------------------------------------------------------------
 // Snapshots
 
-const SNAPSHOT_EVERY: usize = 1
 // Blocks noted between looks at the clock.
 const CHECK_EVERY: usize = 32
 const DEPTH: usize = 12
-const PLACES: usize = 4096
-const PLACE_SLOTS: usize = 8192
+// The places a snapshot tells apart (a browser with a page open has some
+// 20000), and up to how many it names each function where it stands.
+const PLACES: usize = 32768
+const PLACE_SLOTS: usize = 65536
+const INLINE_PLACES: usize = 1024
 const MAX_BLOCK_LINES: usize = 65536
-const NAME_SLOTS: usize = 16384
-const NAME_TEXT: usize = 1048576
-// One mapping: the header and places, the block lines, /proc/self/maps,
-// the tables, the names.
-const OUT_SIZE: usize = 4194304
-const BLOCKS_AT: usize = 4194304
+const NAME_SLOTS: usize = 131072
+const NAME_TEXT: usize = 12582912
+// One mapping, of which a program touches what it needs: the header, the
+// purposes, places, mappings and names; the block lines; the system's
+// list of mappings; the tables; the names.
+const OUT_SIZE: usize = 16777216
+const BLOCKS_AT: usize = OUT_SIZE
 const BLOCKS_SIZE: usize = 4194304
-const MAPS_AT: usize = 8388608
-const MAPS_SIZE: usize = 1048576
-const TABLES_AT: usize = 9437184
+const MAPS_AT: usize = BLOCKS_AT + BLOCKS_SIZE
+const MAPS_SIZE: usize = 2097152
+const TABLES_AT: usize = MAPS_AT + MAPS_SIZE
 const SLOTS_AT: usize = 0
-const STACKS_AT: usize = 32768
+const STACKS_AT: usize = PLACE_SLOTS * 4
 const COUNTS_AT: usize = STACKS_AT + PLACES * DEPTH * 8
 const NAMES_AT: usize = TABLES_AT + COUNTS_AT + PLACES * 8 * 5
 const NAME_VALUES_AT: usize = NAMES_AT + NAME_SLOTS * 8
@@ -486,6 +551,13 @@ var lastSnapshot: usize = 0
 var snapshotNs: usize = 0
 var events: usize = 0
 var nameUsed: usize = 0
+var nameCount: usize = 0
+// The functions a snapshot could not name for want of room.
+var namesLost: usize = 0
+// The least time between two snapshots (ns): a second, and twenty times
+// what the last one took, so that a program with a million blocks spends a
+// twentieth of its time on them at most.
+var snapshotGap: usize = 1000000000
 // The GPU's allocations and frees at the last snapshot.
 var gpuChanges: usize = 0
 
@@ -505,16 +577,12 @@ fn halves(address: usize) -> [*]u32 {
 // and the memory to make it in. (Without a state directory there is no
 // file: the snapshots go into the live segment alone.)
 fn prepareSnapshots() -> void {
-    // std.live keeps the snapshot's size as a number of its own (it cannot
-    // import this module): the two say the same, or the build stops.
-    if comptime live.SNAPSHOT_SIZE != BUFFERS_SIZE {
-        @compileError("std.live.SNAPSHOT_SIZE is not std.leaks' BUFFERS_SIZE: change both")
-    }
     snapshotLength = diagnostics.liveFile(&snapshotPath, ".memory")
     snapshotPid = host.processId()
     const mapping = pages.map(BUFFERS_SIZE, false)
     if mapping == 0 { return }
     placeTable = pages.map(PLACE_TABLE_SLOTS * 16, false)
+    mappings = pages.map(MAPPINGS * MAPPING_WORDS * 8, false)
     buffers = mapping
     const keys = words(buffers + NAMES_AT)
     var slot: usize = 0
@@ -530,7 +598,7 @@ fn prepareSnapshots() -> void {
 pub fn tick() -> void {
     if watching != WATCHING || buffers == 0 { return }
     if diagnostics.gpuCount(5) + diagnostics.gpuCount(6) == gpuChanges { return }
-    if diagnostics.now() < lastSnapshot + SNAPSHOT_EVERY { return }
+    if nowNs() < snapshotNs + snapshotGap { return }
     snapshotUnlessHeld()
 }
 
@@ -549,7 +617,7 @@ fn afterNote(watched: usize, address: usize, length: usize, freed: bool, stack: 
     if !main && live.address() == 0 { return }
     const now = nowNs()
     @atomicStore(usize, &eventTime, now, monotonic)
-    if !main || now < snapshotNs + 1000000000 * SNAPSHOT_EVERY { return }
+    if !main || now < snapshotNs + snapshotGap { return }
     snapshotUnlessHeld()
 }
 
@@ -592,34 +660,71 @@ fn nameOf(address: usize, start: *usize) -> usize {
         }
         slot = (slot + 1) & mask
     }
-    var length: usize = 0
-    if nameUsed + 8192 < NAME_TEXT {
-        var described: usize = 0
-        if describer != null { describer.?(address, bytes(buffers + NAME_TEXT_AT + nameUsed), &described) }
-        while length < described && text[nameUsed + length] != 43 && text[nameUsed + length] != 32 { length += 1 }
-        // The allocators' own frames are no news (std.heap's, which hands
-        // its calls over while watched, among them), nor std.gpu's.
-        var at: usize = 0
-        while at + 14 <= length {
-            if text_module.same(text[nameUsed + at..nameUsed + at + 14], "allocator.mlx:") { length = 0 }
-            at += 1
-        }
-        at = 0
-        while at + 17 <= length {
-            if text_module.same(text[nameUsed + at..nameUsed + at + 17], "std/src/heap.mlx:") { length = 0 }
-            at += 1
-        }
-        at = 0
-        while at + 13 <= length {
-            if text_module.same(text[nameUsed + at..nameUsed + at + 13], "/src/gpu.mlx:") { length = 0 }
-            at += 1
-        }
+    // No room for another: not named, and said (a cut line).
+    if nameUsed + 8192 >= NAME_TEXT || nameCount * 2 >= NAME_SLOTS {
+        namesLost += 1
+        return 0
     }
+    var length: usize = 0
+    var described: usize = 0
+    const describe = if snapshotDescriber != null { snapshotDescriber } else { describer }
+    if describe != null { describe.?(address, bytes(buffers + NAME_TEXT_AT + nameUsed), &described) }
+    while length < described && length < 4000 && text[nameUsed + length] != 43 && text[nameUsed + length] != 32 { length += 1 }
+    // The allocators' own frames are no news (std.heap's, which hands
+    // its calls over while watched, among them; the C library's malloc
+    // and mmap, which are how a C program asks), nor std.gpu's.
+    const name = text[nameUsed..nameUsed + length]
+    if holds(name, "allocator.mlx:") || holds(name, "std/src/heap.mlx:") || holds(name, "/src/gpu.mlx:") || holds(name, "std/src/leaks.mlx:") || holds(name, "libc/heap.mlx:") || ends(name, ":mmap") || ends(name, ":mmap64") || ends(name, ":mremap") { length = 0 }
     start.* = nameUsed
     keys[slot] = address
     values[slot] = (nameUsed << 16) | length
     nameUsed += length
+    nameCount += 1
     return length
+}
+
+fn holds(text: []const u8, part: []const u8) -> bool {
+    var at: usize = 0
+    while at + part.length <= text.length {
+        if text_module.same(text[at..at + part.length], part) { return true }
+        at += 1
+    }
+    return false
+}
+
+fn ends(text: []const u8, part: []const u8) -> bool {
+    return text.length >= part.length && text_module.same(text[text.length - part.length..text.length], part)
+}
+
+// The functions of a stack into a line: each named where it stands, or as
+// `@ADDRESS` (named once, in a name line) when `by_reference`.
+fn putStack(out: [*]u8, length: *usize, frames: [*]const usize, depth_most: usize, by_reference: bool) -> void {
+    var depth: usize = 0
+    while depth < depth_most && frames[depth] != 0 {
+        var start: usize = 0
+        const named = nameOf(frames[depth], &start)
+        if named > 0 {
+            if by_reference {
+                diagnostics.put(out, length, "\t@")
+                putHex(out, length, frames[depth])
+            } else {
+                diagnostics.put(out, length, "\t")
+                diagnostics.putBytes(out, length, bytes(buffers + NAME_TEXT_AT + start), named)
+            }
+        }
+        depth += 1
+    }
+}
+
+fn putCut(out: [*]u8, length: *usize, what: []const u8, count: usize, size: usize) -> void {
+    if count == 0 { return }
+    diagnostics.put(out, length, "cut\t")
+    diagnostics.put(out, length, what)
+    diagnostics.put(out, length, "\t")
+    diagnostics.putNumber(out, length, count)
+    diagnostics.put(out, length, "\t")
+    diagnostics.putNumber(out, length, size)
+    diagnostics.put(out, length, "\n")
 }
 
 // Writes the program's memory as it is now (see the top), with `writing`
@@ -627,7 +732,9 @@ fn nameOf(address: usize, start: *usize) -> usize {
 fn snapshotHeld() -> void {
     if watching != WATCHING || buffers == 0 { return }
     lastSnapshot = diagnostics.now()
-    snapshotNs = nowNs()
+    const began = nowNs()
+    snapshotNs = began
+    naming += 1
     const out = bytes(buffers)
     const blocks_out = bytes(buffers + BLOCKS_AT)
     const tables = buffers + TABLES_AT
@@ -649,6 +756,11 @@ fn snapshotHeld() -> void {
     var live_blocks: usize = 0
     var live_bytes: usize = 0
     var mapped_bytes: usize = 0
+    // What found no room: blocks of places beyond PLACES, blocks without
+    // a line.
+    var placeless_blocks: usize = 0
+    var placeless_bytes: usize = 0
+    var lineless_blocks: usize = 0
     debug.lock(&state)
     var index: usize = 0
     while index < state.recordCount {
@@ -656,7 +768,7 @@ fn snapshotHeld() -> void {
         if debug.isLive(record) {
             const frames: [*]const usize = &record.*.allocated
             // Its place: the blocks allocated along the same functions.
-            var at = debug.stackHash(frames) & (PLACE_SLOTS - 1)
+            var at = record.*.stack & (PLACE_SLOTS - 1)
             var place = PLACES
             while slots[at] != 0 && place == PLACES {
                 const candidate = @intCast(usize, slots[at]) - 1
@@ -683,25 +795,29 @@ fn snapshotHeld() -> void {
                 fresh[place] = 0
                 kept[place] = 0
             }
-            if place == PLACES { place = PLACES - 1 }
             // A heap block takes its size class; a page block its tiny
             // pages or whole pages.
             const whole = if heap.owns(record.*.address) { heap.footprint(record.*.address, record.*.length, record.*.alignment) } else { page_allocator.footprint(record.*.address, record.*.length) }
-            counts[place] += 1
-            sizes[place] += record.*.length
-            pages[place] += whole
             var flag: usize = 0
             if record.*.serial == 0 {
                 flag = 2
             } else if debug.isNew(&state, record) {
                 flag = 1
             }
-            if flag == 1 { fresh[place] += 1 }
-            if flag == 2 { kept[place] += 1 }
             live_blocks += 1
             live_bytes += record.*.length
             mapped_bytes += whole
-            if block_lines < MAX_BLOCK_LINES && blocks_length + 96 < BLOCKS_SIZE {
+            if place == PLACES {
+                placeless_blocks += 1
+                placeless_bytes += whole
+            } else {
+                counts[place] += 1
+                sizes[place] += record.*.length
+                pages[place] += whole
+                if flag == 1 { fresh[place] += 1 }
+                if flag == 2 { kept[place] += 1 }
+            }
+            if place != PLACES && block_lines < MAX_BLOCK_LINES && blocks_length + 96 < BLOCKS_SIZE {
                 diagnostics.put(blocks_out, &blocks_length, "block\t")
                 putHex(blocks_out, &blocks_length, record.*.address)
                 diagnostics.put(blocks_out, &blocks_length, "\t")
@@ -714,6 +830,8 @@ fn snapshotHeld() -> void {
                 diagnostics.putNumber(blocks_out, &blocks_length, whole)
                 diagnostics.put(blocks_out, &blocks_length, "\n")
                 block_lines += 1
+            } else {
+                lineless_blocks += 1
             }
         }
         index += 1
@@ -721,6 +839,7 @@ fn snapshotHeld() -> void {
     const allocations = state.allocations
     const frees = state.frees
     const peak = state.peakBytes
+    const own_tables = state.recordCount * @sizeOf(debug.Record) + state.slotCapacity * 4 + debug.FREED_KEPT * 4
     debug.unlock(&state)
 
     // The header.
@@ -731,7 +850,7 @@ fn snapshotHeld() -> void {
     diagnostics.putBytes(out, &length, name_bytes, diagnostics.programName(name_bytes, 128))
     diagnostics.put(out, &length, "\t")
     diagnostics.putNumber(out, &length, host.processId())
-    const numbers: [9]usize = [9]usize{ lastSnapshot, allocations, frees, live_blocks, live_bytes, mapped_bytes, peak, unsafe { turns.used(arena) }, residentKiB() }
+    const numbers: [9]usize = [9]usize{ lastSnapshot, allocations, frees, live_blocks, live_bytes, mapped_bytes, peak, unsafe { turns.used(arena) }, host.residentBytes() / 1024 }
     for number in numbers {
         diagnostics.put(out, &length, "\t")
         diagnostics.putNumber(out, &length, number)
@@ -748,30 +867,346 @@ fn snapshotHeld() -> void {
     }
     diagnostics.put(out, &length, "\n")
     // The places, their functions named.
+    const by_reference = place_count > INLINE_PLACES
     var place: usize = 0
-    while place < place_count && length + 16384 < OUT_SIZE {
-        diagnostics.put(out, &length, "place\t")
-        diagnostics.putNumber(out, &length, place)
-        const values: [5]usize = [5]usize{ counts[place], sizes[place], pages[place], fresh[place], kept[place] }
-        for value in values {
-            diagnostics.put(out, &length, "\t")
-            diagnostics.putNumber(out, &length, value)
-        }
-        var depth: usize = 0
-        while depth < DEPTH && stacks[place * DEPTH + depth] != 0 {
-            var start: usize = 0
-            const named = nameOf(stacks[place * DEPTH + depth], &start)
-            if named > 0 {
+    var unwritten: usize = 0
+    var unwritten_bytes: usize = 0
+    while place < place_count {
+        if length + 4194304 < OUT_SIZE {
+            diagnostics.put(out, &length, "place\t")
+            diagnostics.putNumber(out, &length, place)
+            const values: [5]usize = [5]usize{ counts[place], sizes[place], pages[place], fresh[place], kept[place] }
+            for value in values {
                 diagnostics.put(out, &length, "\t")
-                diagnostics.putBytes(out, &length, bytes(buffers + NAME_TEXT_AT + start), named)
+                diagnostics.putNumber(out, &length, value)
             }
-            depth += 1
+            putStack(out, &length, words(tables + STACKS_AT + place * DEPTH * 8), DEPTH, by_reference)
+            diagnostics.put(out, &length, "\n")
+        } else {
+            unwritten += 1
+            unwritten_bytes += pages[place]
         }
-        diagnostics.put(out, &length, "\n")
         place += 1
     }
+    length = mappingLines(out, length, by_reference)
+    length = purposeLines(out, length, own_tables + place_count * (DEPTH * 8 + 40) + PLACE_SLOTS * 4 + nameUsed + nameCount * 16 + mappingCount * MAPPING_WORDS * 8)
+    if by_reference { length = nameLines(out, length) }
+    putCut(out, &length, "places", placeless_blocks, placeless_bytes)
+    putCut(out, &length, "place lines", unwritten, unwritten_bytes)
+    putCut(out, &length, "block lines", lineless_blocks, 0)
+    putCut(out, &length, "names", namesLost, 0)
+    putCut(out, &length, "mappings", mappingsLost, 0)
     if diagnostics.gpuNoted() && length + 65536 < OUT_SIZE { length = gpuLines(out, length, blocks_out, &blocks_length) }
     writeSnapshot(out, length, blocks_out, blocks_length)
+    const took = nowNs() - began
+    snapshotGap = if took * 20 > 1000000000 { took * 20 } else { 1000000000 }
+}
+
+// ---------------------------------------------------------------------------
+// Mappings a program asks the system for itself
+
+// Each: its start, its length, its number (after the mark's: since the
+// mark), a word unused, and the functions that asked.
+const MAPPINGS: usize = 8192
+const MAPPING_WORDS: usize = 16
+var mappings: usize = 0
+var mappingCount: usize = 0
+var mappingLock: u32 = 0
+var mappingSerial: usize = 0
+var mappingMark: usize = 0
+var mappingsLost: usize = 0
+
+fn lockMappings() -> void {
+    while !@cmpxchgStrong(u32, &mappingLock, 0, 1, acquire, monotonic).0 { pages.yield() }
+}
+
+fn unlockMappings() -> void {
+    @atomicStore(u32, &mappingLock, 0, release)
+}
+
+fn mappingAt(index: usize) -> [*]usize {
+    return words(mappings + index * MAPPING_WORDS * 8)
+}
+
+// The return addresses above the caller, along the frame pointers (as the
+// debug allocator's capture).
+fn captureInto(into: [*]usize) -> void {
+    var frame = @frameAddress()
+    var count: usize = 0
+    var skipped = false
+    while count < DEPTH && frame != 0 && frame & 7 == 0 {
+        const frame_words = words(frame)
+        const back = frame_words[1]
+        if back < 4096 { break }
+        if skipped {
+            into[count] = back
+            count += 1
+        }
+        skipped = true
+        const next = frame_words[0]
+        if next <= frame || next - frame > 1048576 { break }
+        frame = next
+    }
+    while count < DEPTH {
+        into[count] = 0
+        count += 1
+    }
+}
+
+// A mapping the program asked the system for (the C library's mmap, for
+// memory that is no file's): kept with the functions that asked. One put
+// over part of another takes that part.
+pub fn noteMapped(address: usize, length: usize) -> void {
+    if watching != WATCHING || !recording || mappings == 0 || length == 0 { return }
+    lockMappings()
+    forgetRange(address, length)
+    if mappingCount < MAPPINGS {
+        const entry = mappingAt(mappingCount)
+        mappingSerial += 1
+        entry[0] = address
+        entry[1] = length
+        entry[2] = mappingSerial
+        entry[3] = 0
+        captureInto(words(@intFromPtr(entry) + 32))
+        mappingCount += 1
+    } else {
+        mappingsLost += 1
+    }
+    unlockMappings()
+}
+
+// A range given back to the system (munmap), whole mappings or parts.
+pub fn noteUnmapped(address: usize, length: usize) -> void {
+    if watching != WATCHING || mappings == 0 || length == 0 { return }
+    lockMappings()
+    forgetRange(address, length)
+    unlockMappings()
+}
+
+// Takes [address, address + length) out of the mappings noted: one inside
+// it goes, one that reaches into it is cut, one around it becomes two.
+fn forgetRange(address: usize, length: usize) -> void {
+    const end = address + length
+    var index: usize = 0
+    while index < mappingCount {
+        const entry = mappingAt(index)
+        const from = entry[0]
+        const to = from + entry[1]
+        if to <= address || from >= end {
+            index += 1
+        } else if from >= address && to <= end {
+            mappingCount -= 1
+            if index != mappingCount { mem.copy(bytes(@intFromPtr(entry)), bytes(@intFromPtr(mappingAt(mappingCount))), MAPPING_WORDS * 8) }
+        } else if from >= address {
+            entry[0] = end
+            entry[1] = to - end
+            index += 1
+        } else {
+            entry[1] = address - from
+            if to > end && mappingCount < MAPPINGS {
+                const rest = mappingAt(mappingCount)
+                mem.copy(bytes(@intFromPtr(rest)), bytes(@intFromPtr(entry)), MAPPING_WORDS * 8)
+                rest[0] = end
+                rest[1] = to - end
+                mappingCount += 1
+            }
+            index += 1
+        }
+    }
+}
+
+fn mappingLines(out: [*]u8, at: usize, by_reference: bool) -> usize {
+    var length = at
+    if mappings == 0 { return length }
+    lockMappings()
+    var index: usize = 0
+    while index < mappingCount && length + 2097152 < OUT_SIZE {
+        const entry = mappingAt(index)
+        diagnostics.put(out, &length, "mapping\t")
+        putHex(out, &length, entry[0])
+        diagnostics.put(out, &length, "\t")
+        diagnostics.putNumber(out, &length, entry[1])
+        diagnostics.put(out, &length, if entry[2] > mappingMark { "\t1" } else { "\t0" })
+        putStack(out, &length, words(@intFromPtr(entry) + 32), DEPTH, by_reference)
+        diagnostics.put(out, &length, "\n")
+        index += 1
+    }
+    unlockMappings()
+    return length
+}
+
+// The names of the functions the lines above refer to.
+fn nameLines(out: [*]u8, at: usize) -> usize {
+    var length = at
+    const keys = words(buffers + NAMES_AT)
+    const values = words(buffers + NAME_VALUES_AT)
+    var slot: usize = 0
+    while slot < NAME_SLOTS {
+        const named = values[slot] & 65535
+        if keys[slot] != 0 && named != 0 && length + named + 64 < OUT_SIZE {
+            diagnostics.put(out, &length, "name\t")
+            putHex(out, &length, keys[slot])
+            diagnostics.put(out, &length, "\t")
+            diagnostics.putBytes(out, &length, bytes(buffers + NAME_TEXT_AT + (values[slot] >> 16)), named)
+            diagnostics.put(out, &length, "\n")
+        }
+        slot += 1
+    }
+    return length
+}
+
+// ---------------------------------------------------------------------------
+// What memory is for
+
+// A purpose's pages are its own (no block or mapping the check sees
+// accounts for them), or it is a view of memory counted already.
+pub const INSIDE: usize = 0
+pub const OWN: usize = 1
+
+// The table, the process's (its address beside the heap: every image
+// notes into the same): a lock word, then NOTES entries of NOTE_WORDS
+// words: taken, kind, bytes, reserved, times noted, the function that
+// noted it first, the name (NUL-padded).
+const NOTES: usize = 255
+const NOTE_WORDS: usize = 16
+const NOTE_NAME: usize = 79
+const NOTES_AT: usize = 128
+const NOTES_BYTES: usize = 32768
+
+fn notesTable(make: bool) -> usize {
+    const word = heap.notesWord()
+    const table = @atomicLoad(usize, word, acquire)
+    if table != 0 || !make { return table }
+    const made = pages.map(NOTES_BYTES, false)
+    if made == 0 { return 0 }
+    if @cmpxchgStrong(usize, word, 0, made, acq_rel, acquire).0 { return made }
+    unsafe { pages.unmap(made, NOTES_BYTES) }
+    return @atomicLoad(usize, word, acquire)
+}
+
+fn noteEntry(table: usize, index: usize) -> [*]usize {
+    return words(table + NOTES_AT + index * NOTE_WORDS * 8)
+}
+
+// The entry of `purpose`, made when there is none (0: the table is full),
+// with the table's lock held.
+fn noteFind(table: usize, purpose: []const u8, kind: usize, from: usize) -> usize {
+    const wanted = if purpose.length < NOTE_NAME { purpose.length } else { NOTE_NAME }
+    var index: usize = 0
+    while index < NOTES {
+        const entry = noteEntry(table, index)
+        const name = bytes(@intFromPtr(entry) + 48)
+        if entry[0] == 0 {
+            entry[1] = kind
+            entry[2] = 0
+            entry[3] = 0
+            entry[4] = 0
+            entry[5] = from
+            mem.copy(name, purpose.pointer, wanted)
+            name[wanted] = 0
+            entry[0] = 1
+            return @intFromPtr(entry)
+        }
+        if name[wanted] == 0 && text_module.same(name[0..wanted], purpose[0..wanted]) { return @intFromPtr(entry) }
+        index += 1
+    }
+    return 0
+}
+
+fn lockNotes(table: usize) -> void {
+    while !@cmpxchgStrong(usize, &words(table)[0], 0, 1, acquire, monotonic).0 { pages.yield() }
+}
+
+fn unlockNotes(table: usize) -> void {
+    @atomicStore(usize, &words(table)[0], 0, release)
+}
+
+// The function that called the caller (the return address in the frame
+// above this one's).
+fn callerOf(frame: usize) -> usize {
+    if frame == 0 || frame & 7 != 0 { return 0 }
+    return words(frame)[1]
+}
+
+// Says what memory is for: `bytes` in use of `reserved` taken, under the
+// name `purpose` (at most 79 bytes; the same name again replaces the
+// numbers), `kind` OWN or INSIDE. Nothing unless the process is watched.
+pub fn note(purpose: []const u8, bytes: usize, reserved: usize, kind: usize) -> void {
+    if watching < WATCHING { return }
+    const table = notesTable(true)
+    if table == 0 { return }
+    const from = callerOf(@frameAddress())
+    lockNotes(table)
+    const found = noteFind(table, purpose, kind, from)
+    if found != 0 {
+        const entry = words(found)
+        entry[1] = kind
+        entry[2] = bytes
+        entry[3] = reserved
+        entry[4] += 1
+    }
+    unlockNotes(table)
+}
+
+// The same for an allocator that counts as it goes: `more` bytes taken,
+// `less` given back, in use and reserved alike.
+pub fn noteChange(purpose: []const u8, more: usize, less: usize, kind: usize) -> void {
+    if watching < WATCHING { return }
+    const table = notesTable(true)
+    if table == 0 { return }
+    const from = callerOf(@frameAddress())
+    lockNotes(table)
+    const found = noteFind(table, purpose, kind, from)
+    if found != 0 {
+        const entry = words(found)
+        entry[2] = if entry[2] + more > less { entry[2] + more - less } else { 0 }
+        entry[3] = if entry[3] + more > less { entry[3] + more - less } else { 0 }
+        entry[4] += 1
+    }
+    unlockNotes(table)
+}
+
+fn putPurpose(out: [*]u8, length: *usize, kind: usize, size: usize, reserved: usize, times: usize, name: []const u8) -> void {
+    diagnostics.put(out, length, "purpose")
+    const values: [4]usize = [4]usize{ kind, size, reserved, times }
+    for value in values {
+        diagnostics.put(out, length, "\t")
+        diagnostics.putNumber(out, length, value)
+    }
+    diagnostics.put(out, length, "\t")
+    diagnostics.put(out, length, name)
+}
+
+// The purposes noted, and the two this module knows itself: what the
+// check's own tables take (`tables`, and the snapshot's text), and the
+// room in the heap's slabs that no block has.
+fn purposeLines(out: [*]u8, at: usize, tables: usize) -> usize {
+    var length = at
+    putPurpose(out, &length, OWN, tables + length, tables + length, 0, "the leak check's own tables")
+    diagnostics.put(out, &length, "\n")
+    const slack = heap.slackBytes()
+    putPurpose(out, &length, OWN, slack, slack, 0, "std.heap: free room in its slabs")
+    diagnostics.put(out, &length, "\n")
+    const table = notesTable(false)
+    if table == 0 { return length }
+    var index: usize = 0
+    while index < NOTES && length + 8192 < OUT_SIZE {
+        const entry = noteEntry(table, index)
+        if entry[0] == 0 { break }
+        const name = bytes(@intFromPtr(entry) + 48)
+        var name_length: usize = 0
+        while name_length < NOTE_NAME && name[name_length] != 0 { name_length += 1 }
+        putPurpose(out, &length, entry[1], entry[2], entry[3], entry[4], name[0..name_length])
+        var start: usize = 0
+        const named = if entry[5] != 0 { nameOf(entry[5], &start) } else { 0 }
+        if named > 0 {
+            diagnostics.put(out, &length, "\t")
+            diagnostics.putBytes(out, &length, bytes(buffers + NAME_TEXT_AT + start), named)
+        }
+        diagnostics.put(out, &length, "\n")
+        index += 1
+    }
+    return length
 }
 
 // The functions of a GPU place, named.
@@ -895,22 +1330,6 @@ fn gpuLines(out: [*]u8, at: usize, blocks_out: [*]u8, blocks_length: *usize) -> 
     return length
 }
 
-fn residentKiB() -> usize {
-    var text: [128]u8 = undefined
-    const text_bytes: [*]u8 = &text
-    const got = fs.readFile("/proc/self/statm".pointer, text_bytes, 127)
-    // size, then resident (pages).
-    var at: usize = 0
-    while at < got && text[at] != 32 { at += 1 }
-    at += 1
-    var pages: usize = 0
-    while at < got && text[at] >= 48 && text[at] <= 57 {
-        pages = pages * 10 + @intCast(usize, text[at] - 48)
-        at += 1
-    }
-    return pages * 4
-}
-
 // The header and places, the blocks, the mappings, one after the other
 // (the blocks and the mappings' lines moved down behind the header): into
 // PATH.part, then renamed into place, and into the live segment while it
@@ -940,57 +1359,96 @@ fn writeSnapshot(out: [*]u8, length: usize, blocks_out: [*]u8, blocks_length: us
 }
 
 // The mappings, as map lines, moved to `into` (below them in the
-// buffers); their length.
+// buffers); their length. From /proc/self/smaps, which says how much of
+// each is in memory; where that cannot be read, /proc/self/maps, and the
+// lines end at the path.
 fn mapLines(into: [*]u8) -> usize {
     var lines_length: usize = 0
+    const RAW: usize = 65536
     const maps = bytes(buffers + MAPS_AT)
+    const lines = bytes(buffers + MAPS_AT + RAW)
+    const room = MAPS_SIZE - RAW
     // (brixOS has no list of mappings: none are written.)
-    const maps_file = host.open("/proc/self/maps".pointer, 0, 0)
-    if maps_file >= 0 {
-        var got: usize = 0
-        while got < MAPS_SIZE / 2 {
-            const count = unsafe { host.read(maps_file, @intFromPtr(maps) + got, MAPS_SIZE / 2 - got) }
-            if count <= 0 { break }
-            got += @bitCast(usize, count)
-        }
-        _ = host.close(maps_file)
-        const lines = bytes(buffers + MAPS_AT + MAPS_SIZE / 2)
+    var sized = true
+    var maps_file = host.open("/proc/self/smaps".pointer, 0, 0)
+    if maps_file < 0 {
+        sized = false
+        maps_file = host.open("/proc/self/maps".pointer, 0, 0)
+    }
+    if maps_file < 0 { return 0 }
+    var held: usize = 0
+    var open_line = false
+    var lost: usize = 0
+    while true {
+        const count = unsafe { host.read(maps_file, @intFromPtr(maps) + held, RAW - held) }
+        if count <= 0 { break }
+        held += @bitCast(usize, count)
+        // The whole lines read so far; the rest stays for the next read.
         var start: usize = 0
-        while start < got && lines_length + 4200 < MAPS_SIZE / 2 {
+        while true {
             var end = start
-            while end < got && maps[end] != 10 { end += 1 }
-            // lo-hi perms offset device inode path
-            diagnostics.put(lines, &lines_length, "map\t")
-            var field: usize = 0
-            var at = start
-            while at < end && field < 2 {
-                if maps[at] == 45 && field == 0 {
-                    lines[lines_length] = 9
-                    lines_length += 1
-                } else if maps[at] == 32 {
-                    field += 1
-                    lines[lines_length] = 9
-                    lines_length += 1
+            while end < held && maps[end] != 10 { end += 1 }
+            if end >= held { break }
+            const first = maps[start]
+            if (first >= 48 && first <= 57) || (first >= 97 && first <= 102) {
+                // lo-hi perms offset device inode path
+                if open_line {
+                    diagnostics.put(lines, &lines_length, "\n")
+                    open_line = false
+                }
+                if lines_length + 4400 < room {
+                    diagnostics.put(lines, &lines_length, "map\t")
+                    var field: usize = 0
+                    var at = start
+                    while at < end && field < 2 {
+                        if maps[at] == 45 && field == 0 {
+                            lines[lines_length] = 9
+                            lines_length += 1
+                        } else if maps[at] == 32 {
+                            field += 1
+                            lines[lines_length] = 9
+                            lines_length += 1
+                        } else {
+                            lines[lines_length] = maps[at]
+                            lines_length += 1
+                        }
+                        at += 1
+                    }
+                    // The permissions ended the second field; then skip
+                    // offset, device and inode to the path.
+                    var skipped: usize = 0
+                    while at < end && skipped < 3 {
+                        while at < end && maps[at] != 32 { at += 1 }
+                        while at < end && maps[at] == 32 { at += 1 }
+                        skipped += 1
+                    }
+                    const path_length = if end - at < 4000 { end - at } else { 4000 }
+                    diagnostics.putBytes(lines, &lines_length, bytes(@intFromPtr(maps) + at), path_length)
+                    open_line = true
                 } else {
+                    lost += 1
+                }
+            } else if open_line && end - start > 4 && maps[start] == 82 && maps[start + 1] == 115 && maps[start + 2] == 115 && maps[start + 3] == 58 {
+                // "Rss:   NUMBER kB"
+                var at = start + 4
+                while at < end && maps[at] == 32 { at += 1 }
+                diagnostics.put(lines, &lines_length, "\t")
+                while at < end && maps[at] >= 48 && maps[at] <= 57 {
                     lines[lines_length] = maps[at]
                     lines_length += 1
+                    at += 1
                 }
-                at += 1
             }
-            // The permissions ended the second field; then skip offset,
-            // device and inode to the path.
-            var skipped: usize = 0
-            while at < end && skipped < 3 {
-                while at < end && maps[at] != 32 { at += 1 }
-                while at < end && maps[at] == 32 { at += 1 }
-                skipped += 1
-            }
-            diagnostics.putBytes(lines, &lines_length, bytes(@intFromPtr(maps) + at), end - at)
-            diagnostics.put(lines, &lines_length, "\n")
             start = end + 1
         }
-        mem.copy(into, lines, lines_length)
+        if start == 0 && held == RAW { start = held }
+        mem.copy(maps, bytes(@intFromPtr(maps) + start), held - start)
+        held -= start
     }
+    _ = host.close(maps_file)
+    if open_line { diagnostics.put(lines, &lines_length, "\n") }
+    putCut(lines, &lines_length, "maps", lost, 0)
+    mem.copy(into, lines, lines_length)
     return lines_length
 }
 
@@ -1012,4 +1470,15 @@ pub fn writeNow() -> void {
     hold()
     snapshotHeld()
     letGo()
+}
+
+// The snapshot's file (PATH's first `capacity` bytes, NUL-ended); its
+// length, 0 when there is none: a C program that wants to keep a moment's
+// snapshot beside the next copies it from here.
+pub fn snapshotFile(into: [*]u8, capacity: usize) -> usize {
+    if watching != WATCHING || snapshotLength == 0 || snapshotLength + 1 > capacity { return 0 }
+    const path: [*]const u8 = &snapshotPath
+    mem.copy(into, path, snapshotLength)
+    into[snapshotLength] = 0
+    return snapshotLength
 }
