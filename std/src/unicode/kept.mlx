@@ -1,0 +1,110 @@
+// The strings std.unicode hands out by address and never takes back: a
+// property's name, a converter's, the default locale's ID, a currency's
+// name in UTF-16. ICU's callers keep such an address for as long as the
+// program runs, so each string is copied once, the first time it is asked
+// for, and that copy is given to whoever asks again, on whatever thread.
+//
+// A list of them is a table of chains by the bytes' hash. An entry is
+// whole before it stands in its chain and is never changed or taken out
+// after, so looking one up takes no lock: a thread that adds one puts it
+// before the others with one compare-and-swap, and looks at what came in
+// between when another thread was first.
+const m = @import("std.unicode.memory")
+const utf = @import("std.unicode.utf")
+
+const CHAINS: usize = 256
+
+// An entry: the next one of its chain, its text's hash and length, the
+// UTF-16 units of the copy (0 for a copy in bytes), then the text's bytes
+// with a NUL, then the units with one.
+const NEXT: usize = 0
+const HASH: usize = 8
+const LENGTH: usize = 16
+const UNITS: usize = 24
+const TEXT: usize = 32
+
+// The tables (0: none yet): of texts as bytes, of texts in UTF-16.
+var narrow: @shared(usize) = 0
+var wide: @shared(usize) = 0
+
+fn word(address: usize) -> @shared(*usize) { return unsafe { @ptrFromInt(@shared(*usize), address) } }
+
+fn chainsOf(table: @shared(*usize)) -> usize {
+    const there = @atomicLoad(usize, table, acquire)
+    if there != 0 { return there }
+    const made = m.alloc(CHAINS * 8)
+    return if made == 0 { 0 } else { m.publish(table, made) }
+}
+
+fn unitsAt(entry: usize) -> usize { return entry + TEXT + (m.getWord(entry + LENGTH) + 2) / 2 * 2 }
+
+fn make(text: []const u8, hash: usize, inUnits: bool) -> usize {
+    const count = if inUnits { utf.units16Of(text) } else { 0 }
+    const entry = m.alloc(TEXT + text.length + 2 + (if inUnits { count * 2 + 2 } else { 0 }))
+    if entry == 0 { return 0 }
+    m.putWord(entry + HASH, hash)
+    m.putWord(entry + LENGTH, text.length)
+    m.putWord(entry + UNITS, count)
+    m.copy(entry + TEXT, @intFromPtr(text.pointer), text.length)
+    if inUnits {
+        var to = unitsAt(entry)
+        var at: usize = 0
+        while at < text.length {
+            const decoded = utf.decode8(text, at)
+            var pair: [2]u16 = undefined
+            const written = utf.encode16(decoded.codepoint, &pair)
+            var k: usize = 0
+            while k < written {
+                m.put16(to, pair[k])
+                to += 2
+                k += 1
+            }
+            at += decoded.length
+        }
+    }
+    return entry
+}
+
+// The entry of `text` in the table; 0 when there is no memory for it.
+fn entryOf(table: @shared(*usize), text: []const u8, inUnits: bool) -> usize {
+    const chains = chainsOf(table)
+    if chains == 0 { return 0 }
+    var hash: usize = 5381
+    for byte in text { hash = (hash *% 33) ^ @intCast(usize, byte) }
+    const head = word(chains + hash % CHAINS * 8)
+    var first = @atomicLoad(usize, head, acquire)
+    var seen: usize = 0
+    var made: usize = 0
+    while true {
+        var entry = first
+        while entry != seen {
+            if m.getWord(entry + HASH) == hash && m.same(m.bytes(entry + TEXT, m.getWord(entry + LENGTH)), text) {
+                m.release(made)
+                return entry
+            }
+            entry = m.getWord(entry + NEXT)
+        }
+        if made == 0 { made = make(text, hash, inUnits) }
+        if made == 0 { return 0 }
+        m.putWord(made + NEXT, first)
+        const placed = @cmpxchgStrong(usize, head, first, made, acq_rel, acquire)
+        if placed.0 { return made }
+        seen = first
+        first = placed.1
+    }
+    return 0
+}
+
+// The C string of `text`'s bytes; 0 when there is no memory.
+pub fn bytes(text: []const u8) -> usize {
+    const entry = entryOf(&narrow, text, false)
+    return if entry == 0 { 0 } else { entry + TEXT }
+}
+
+// UTF-8 `text` as a UTF-16 string that ends in NUL, its units into
+// `count`; 0 when there is no memory.
+pub fn units(text: []const u8, count: *usize) -> usize {
+    const entry = entryOf(&wide, text, true)
+    count.* = if entry == 0 { 0 } else { m.getWord(entry + UNITS) }
+    return if entry == 0 { 0 } else { unitsAt(entry) }
+}
