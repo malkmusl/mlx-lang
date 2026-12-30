@@ -1784,7 +1784,9 @@ text, docs/reference/stdlib.md the introduction. 2026-12-29.
   (`std/src/task/run.mlx`); the pool of step 26 takes that file's place.
 - The compiler holds a task's body to a table: what crosses by copy, by
   move, by reference (MLX-E7006, MLX-E6009, MLX-W7001), and what stands
-  still while tasks read it (MLX-E6008, MLX-E6007). A task's captures and
+  still while tasks read it (MLX-E6008, MLX-E6007). A `const` view into an
+  owner of the parent's (`list.items()`, `box.get()`) crosses as the view:
+  many tasks read one `std.owned.List` where it lies. A task's captures and
   a result nobody took are dropped once.
 - What a task reaches through calls is read in the lowered program: a
   written plain variable is MLX-W7002, `std.turns` MLX-E7015. In a program
