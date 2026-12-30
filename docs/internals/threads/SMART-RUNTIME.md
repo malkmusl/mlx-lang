@@ -1210,10 +1210,15 @@ the code is right, for these reasons:
 - **The grain is measured from the start** (2.7): the first items run on
   the caller, one, two, four and so on, until 10 microseconds have
   passed; the grain is then 50 microseconds of such items, at most
-  n / (8 x (workers + 1)). `std.time`'s monotonic clock is read once a
-  step of that probe and not after. It is not measured again every 64
-  chunks: a piece splits when a thief looks, whatever the grain made of
-  it.
+  n / (8 x (workers + 1)). From then on every call for a grain is
+  measured (`std.time`'s monotonic clock read once a call, some 50
+  microseconds apart), not one in 64: the grain doubles while a whole one
+  takes less than 12.5 microseconds, and goes to what 50 microseconds
+  hold when a call takes 200 or more. The first items alone decide
+  nothing: one of them that makes a value for the loop, or whose thread
+  loses its processor, left a grain of one, and a loop of ten million
+  cheap items made millions of jobs, each level of halves on the stack
+  under the ones before it (test 975). A grain the program gave stays.
 - **A canceller's second look** comes after a short spin and then after
   50 microseconds, twice as long each time, to 10 ms at most (2.6 had a
   flat 10 ms, which every lost signal cost in full).

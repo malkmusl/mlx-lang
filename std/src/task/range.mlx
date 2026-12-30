@@ -22,10 +22,16 @@ const work_ = @import("./work.mlx")
 const Range = work_.Range
 const placeOf = work_.placeOf
 
-// Until it is known what an item costs: a grain is this much work at
-// most, and a range that ends within PROBE costs no job.
+// Of a loop that was given no grain: a grain is about this much work, and
+// a range that ends within PROBE costs no job.
 const GRAIN_TIME: usize = 50000
 const PROBE: usize = 10000
+
+// What a range's `reserved` says while it runs: its grain is chosen here,
+// and measured as long as it runs.
+const CHOSEN: u32 = 1
+
+inline fn grainOf(range: *Range) -> usize { return @atomicLoad(usize, &range.*.grain, monotonic) }
 
 const Piece = struct {
     range: usize
@@ -57,6 +63,7 @@ noinline blocking(join) fn runUnder(range: *Range, address: usize) -> u32 {
     tree.open(&scope, address, false, 0)
     range.*.scope = @intFromPtr(&scope)
     if range.*.grain == 0 { range.*.grain = scope.grain }
+    range.*.reserved = if range.*.grain == 0 { CHOSEN } else { 0 }
     if address == 0 {
         range.*.mistake = unsafe { range.*.items(range.*.context, 0, range.*.count, range.*.into) }
     } else {
@@ -95,10 +102,9 @@ blocking(kernel) fn probe(local: *locals.Local, range: *Range, scope: *tree.Scop
         }
         const passed = time.monotonicNanoseconds() - started
         if passed >= PROBE {
-            var grain = low * GRAIN_TIME / passed
-            const share = range.*.count / (8 * (pool.workerTarget() + 1))
-            if grain > share { grain = share }
-            range.*.grain = if grain == 0 { 1 } else { grain }
+            const grain = low * GRAIN_TIME / passed
+            const most = share(range)
+            range.*.grain = if grain > most { most } else if grain == 0 { 1 } else { grain }
             return low
         }
         next = next * 2
@@ -106,17 +112,47 @@ blocking(kernel) fn probe(local: *locals.Local, range: *Range, scope: *tree.Scop
     return low
 }
 
+// The most items a grain chosen here has: an eighth of what each thread
+// would get.
+fn share(range: *const Range) -> usize {
+    const most = range.*.count / (8 * (pool.workerTarget() + 1))
+    return if most == 0 { 1 } else { most }
+}
+
+// The grain again, after a call for `taken` items that took `passed`
+// nanoseconds. The first items may say little about the rest: what they
+// used for the first time was made then, their pages came in, or their
+// thread lost its processor in the middle. A grain of a few cheap items
+// that stayed for a whole loop would make a job of every few, each with
+// a level of the stack under the ones before it. So it doubles while a
+// whole one is over too soon (one slow item among many puts nothing off
+// for long), and goes down at once when one takes too long. Two threads
+// that measure at once may each miss what the other wrote: the next call
+// measures again.
+fn measured(range: *Range, taken: usize, passed: usize) -> void {
+    const grain = grainOf(range)
+    if passed < GRAIN_TIME / 4 {
+        const most = share(range)
+        if taken > grain / 2 && grain < most { @atomicStore(usize, &range.*.grain, if grain > most / 2 { most } else { grain * 2 }, monotonic) }
+    } else if passed >= GRAIN_TIME * 4 {
+        const fewer = taken / (passed / GRAIN_TIME)
+        if fewer < grain { @atomicStore(usize, &range.*.grain, if fewer == 0 { 1 } else { fewer }, monotonic) }
+    }
+}
+
 // The items `low` to `high` on this thread, but for the halves others
 // take meanwhile; what they gather goes to `into`.
 blocking(join) fn part(local: *locals.Local, range: *Range, scope: *tree.Scope, first: usize, last: usize, into: usize) -> void {
     const before = locals.mark(local)
-    const grain = range.*.grain
+    const chosen = range.*.reserved == CHOSEN
+    var since: usize = 0
     var owner = pool.placeFor(local)
     var low = first
     var high = last
     var halves: usize = 0
     while low < high {
         if tree.isCancelled(scope) || tree.late(scope) { break }
+        const grain = grainOf(range)
         if high - low > grain && owner != 0 && pool.wanted(owner) {
             const middle = low + (high - low) / 2
             const half = push(local, range, scope, owner, middle, high)
@@ -124,6 +160,7 @@ blocking(join) fn part(local: *locals.Local, range: *Range, scope: *tree.Scope, 
                 jobs.at(half).*.next = halves
                 halves = half
                 high = middle
+                since = 0
                 continue
             }
             // (No memory for its record: this part goes on whole, without
@@ -131,12 +168,20 @@ blocking(join) fn part(local: *locals.Local, range: *Range, scope: *tree.Scope, 
             owner = 0
         }
         const end = if high - low > grain { low + grain } else { high }
+        // (Once a call: it ends where the next one begins, but for what a
+        // half pushed in between took.)
+        if chosen && since == 0 { since = time.monotonicNanoseconds() }
         const mistake = unsafe { range.*.items(range.*.context, low, end, into) }
         locals.putBack(local, before)
         if scope.*.shown != 0 { watch.passed(@intCast(u32, scope.*.shown), end - low) }
         if mistake != 0 {
             fail(range, scope, mistake)
             break
+        }
+        if chosen {
+            const now = time.monotonicNanoseconds()
+            measured(range, end - low, now - since)
+            since = now
         }
         low = end
     }
