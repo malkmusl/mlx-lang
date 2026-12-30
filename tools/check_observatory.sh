@@ -825,6 +825,32 @@ rm -rf -- "$runtime"
 [[ "$(head -1 "$keys/tree/lib/a.mlx")" == 'pub fn @{@-greet() -> u8 { return 1 }' ]] || fail "keys: AltGr, Ctrl+Alt or - did not type (the file: $(head -1 "$keys/tree/lib/a.mlx"))" "$keys/app.log"
 echo "ok   keys: AltGr and Ctrl+Alt type @ and {, the - key types - in the editor"
 
+# A file that only an import reaches (in mlx-out, a folder the walk of the
+# tree leaves out, as compiler/selfhost/main.mlx imports mlx-out/version.mlx):
+# the look at the disk every two seconds counts it too, and what it compares
+# with must have counted it. The code is read once, and not again while
+# nothing changes; a file written then is read again, once.
+still="$work/still"
+mkdir -p "$still/tree/app" "$still/tree/mlx-out"
+printf 'pub const number: u8 = 1\n' > "$still/tree/mlx-out/version.mlx"
+printf 'const version = @import("../mlx-out/version.mlx")\npub fn main() -> u8 { return version.number }\n' > "$still/tree/app/main.mlx"
+printf 'wait 9000\nclose\n' > "$still/app.script"
+runtime=$(mktemp -d)
+XDG_RUNTIME_DIR=$runtime "$work/test-host" host-still "$work/us.xkb" "$still/app.script" > "$still/host.log" 2>&1 &
+host_pid=$!
+for _ in $(seq 1 50); do [[ -S "$runtime/host-still" ]] && break; sleep 0.1; done
+(sleep 5; printf 'pub fn more() -> u8 { return 2 }\n' > "$still/tree/app/more.mlx") &
+writer_pid=$!
+env -i PATH="$PATH" HOME="$still" XDG_RUNTIME_DIR="$runtime" WAYLAND_DISPLAY=host-still MLX_CANVAS=cpu MLX_CODEMAP_TRACE=1 MLX_CODEMAP_STILL=1 \
+    timeout 60 "$work/mlx-observatory" "$still/tree" > "$still/app.log" 2>&1 || fail "still: the app failed" "$still/app.log"
+wait "$host_pid" || fail "still: the test host failed" "$still/host.log"
+wait "$writer_pid"
+rm -rf -- "$runtime"
+[[ "$(grep -c '^codemap: read 2 files, ' "$still/app.log")" == 1 ]] || fail "still: the two files (one only imported) were not read once" "$still/app.log"
+[[ "$(grep -c '^codemap: read again$' "$still/app.log")" == 1 ]] || fail "still: the code is read again once, after the file written, and not while nothing changes" "$still/app.log"
+[[ "$(grep -c '^codemap: read 3 files, ' "$still/app.log")" == 1 ]] || fail "still: the file written was not read" "$still/app.log"
+echo "ok   still: a file only an import reaches does not make the code read again for ever; a new file does, once"
+
 # Threads: a program of two tasks, one keeps a typed lock and the other
 # waits for it. A click on Threads and one on Watch threads run it with its
 # tasks watched, and its threads show; then, played by a script: of the

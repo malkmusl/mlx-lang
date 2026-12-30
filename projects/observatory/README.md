@@ -29,6 +29,9 @@ groups in a translucent sidebar, the name, Build, the history (*Since
 HEAD*, with Commit) and a search field in the toolbar, and where you are
 in the status bar. There is nothing to read again by hand: files changed
 on disk (by Git, another editor or a save) are read again by themselves.
+(Every two seconds the app looks at the times of the files it has read
+and of their folders, and compares them with what it saw when it had read
+the code: all the files, those that only an import reaches too.)
 
 At the top of the sidebar, *Programs* is the explorer, as an IDE has
 one: the program shown (a click lists them all to choose from) and under
@@ -1005,6 +1008,10 @@ committed).
    on *Watch threads*), and looks for the two in the panel; shows the
    threads of the same program started without `MLX_TASKS`, and what is
    left of one that was ended.
+7. Runs the app on a tree with a file that only an import reaches, in a
+   folder the walk of the tree leaves out (as `mlx-out/version.mlx` in
+   this repository): the code is read once and not again while nothing
+   changes on disk, and once more after a file is written.
 
 `tools/check_codemap_tasks.sh` checks `mlx-codemap tasks` on programs that
 stand still while it looks: a known tree of tasks, waits and locks, a
