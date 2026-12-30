@@ -2748,6 +2748,47 @@ Built exactly as the existing views are:
   crashes' are); selecting one draws lines to the task bodies it spawned
   and colours them by the time they took; contended locks glow.
 
+### 6.4 O1 as built (step 29, 2026-12-30)
+
+6.1 to 6.3 are the design. The code differs from them so:
+
+- **No reporter thread on Linux, and none that reports on brixOS.** Each
+  thread writes its own record where the thing happens, so the picture is
+  never older than the last event and nobody has to be woken for it. On
+  brixOS one thread answers the node and sleeps otherwise.
+- **No text snapshot.** The tools map the memory on Linux as on brixOS
+  (6.2's file once a second would be a second format, a thread and a
+  second of delay for the same numbers). The lines of 6.2 are what
+  `mlx-codemap tasks` prints, in words.
+- **The object** is 824 KiB: 640 threads, 4,096 live tasks, 1,024 open
+  scopes, 768 places, 1,024 shared values; what found no room is counted.
+  Places are one table for spawns, scopes, loops, locks, waits, values
+  and losses: a kind, eight return addresses, a count, times. Which of
+  the addresses is the program's own line their names say, in the reader.
+- **Locks have no records of their own**: a thread's record names the
+  first eight it holds and the one it waits for, and the reader puts
+  holders and waiters together. So a lock nobody holds or wants costs
+  nothing and is not listed; its place is.
+- **Waits show without `MLX_TASK_CHECK=1`**: the edges are in the threads'
+  records, and the reader looks for the ring. A program that deadlocks is
+  seen to, not ended.
+- **Not there, for want of its data**: per-processor lanes and why a task
+  ran on a processor (O2, step 32), energy, domains, priorities and steals
+  by distance (steps 31 to 33), queued time apart from the time since the
+  spawn (both times are in the record), heap counters (std.heap has none
+  per lock site), "a told task that waits over 100 ms".
+- **The static side** beside a spawn's place is what `.mlx_tasks` has: what
+  the block takes with it, how, and what it gives. The five lists of
+  `mlx-codemap threads` are step 23's and join when they exist.
+- **On the map** a place's function is marked and coloured by its tasks'
+  time or its locks' waits. No line runs from a spawn to a task's body: a
+  block's body is no node of the code graph, it lies in the function that
+  spawns it.
+- **Linux**: without `XDG_RUNTIME_DIR` the file lies below the state
+  directory. A program linked by mlx-ld and one for aarch64 have no
+  `.mlx_tasks` (there is no pool on aarch64); a position-independent one
+  has no names for its places.
+
 ---
 
 ## 7. Plan, tests, risks, Nebula

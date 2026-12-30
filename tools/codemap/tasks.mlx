@@ -1,0 +1,1604 @@
+// The threads and tasks of the programs that run (std.taskwatch): which
+// programs are watched (they run with MLX_TASKS=1), and of one of them its
+// threads and what each does, the tree of its scopes and tasks, who waits
+// for whom, the locks and who holds them, what was lost, and its places by
+// the time they took. Of a program nobody watches there are its threads,
+// as the system has them: raw ones and those of C code too.
+//
+// `mlx-codemap tasks` (cmd_tasks.mlx) prints it, Observatory's *Threads*
+// (projects/observatory/threads_view.mlx) shows it live. A reading copies
+// what the program shows and does the rest on the copy, so the program is
+// neither stopped nor slowed, and a record that names one which is gone
+// meanwhile finds nothing instead of something else.
+//
+//     var tasks: tasks_module.Tasks = undefined
+//     tasks_module.init(&tasks, allocator)
+//     tasks_module.list(&tasks)                the watched programs
+//     tasks_module.show(&tasks, pid)           one of them, or any process
+//     tasks_module.refresh(&tasks)             the same one again
+//
+// The records keep the places they have in the program's tables (from 1;
+// layout.mlx): threads[place - 1], with a kind of 0 where nothing is.
+const std = @import("std")
+const watch = @import("std.taskwatch")
+const index_module = @import("./index.mlx")
+const crashes_module = @import("./crashes.mlx")
+const memory = std.mem
+const text = std.text
+
+pub const layout = watch.layout
+pub const Allocator = std.allocator.Allocator
+
+const PROGRAMS: usize = 256
+const PROCESSES: usize = 4096
+const SYSTEM_THREADS: usize = 2048
+const LITERALS: usize = 1048576
+// How deep the tree is followed: past it a scope's tasks are left out.
+const DEEPEST: u32 = 40
+// So many ended or waiting tasks of one place, and more, are one row.
+const MANY: u32 = 4
+const LOCKS: usize = 1024
+pub const NONE: usize = 4294967295
+
+// Row.kind.
+pub const SCOPE: u32 = 1
+pub const TASK: u32 = 2
+pub const GROUP: u32 = 3            // `count` tasks of one place, in one state
+
+// A line of the tree.
+pub const Row = struct {
+    kind: u32
+    place: u32                      // the scope, the task, or a group's first
+    depth: u32
+    count: u32
+    time: u64                       // what a group's tasks ran, all together
+}
+
+// A thread that waits.
+pub const Wait = struct {
+    thread: u32
+    holder: u32                     // who has what it waits for; 0: nobody that is known
+    holders: u32                    // (a lock's readers are many)
+    ring: bool                      // the threads wait for each other, round about
+}
+
+// A typed lock that is held.
+pub const Lock = struct {
+    object: u64
+    holder: u32
+    holders: u32
+    site: u32
+    level: u32
+    since: u64
+    waiting: u32
+}
+
+pub const Tasks = struct {
+    allocator: Allocator
+    german: bool
+    programs: [*]watch.Program
+    programCount: usize
+    processes: [*]watch.SystemProcess
+    processCount: usize
+    // The one shown: 0, none. `view` 0: nobody watches it.
+    pid: u32
+    runs: bool
+    view: usize
+    now: u64                        // when it was read
+    code: watch.Code
+    literals: watch.literals.Literals
+    literalRoom: [*]u8
+    threads: [*]watch.Thread
+    tasks: [*]watch.Task
+    scopes: [*]watch.Scope
+    sites: [*]watch.Site
+    threadCount: usize
+    taskCount: usize
+    scopeCount: usize
+    torn: usize                     // records that were being written each time
+    running: usize                  // of the tasks
+    queued: usize
+    over: usize
+    // A site's place, named once: `path:line:function` with the line of the
+    // call, the function's own name with the line it is declared on, and
+    // what of std's was called. Sites that say the same are one place, the
+    // first of them (0: not named yet), and its numbers are all of theirs.
+    first: [*]u32
+    names: [*]u8
+    nameLength: [*]u32
+    functions: [*]u8
+    functionLength: [*]u32
+    by: [*]u8
+    byLength: [*]u32
+    // The declaration of a site's function in the code read
+    // (declarationOf), asked for once: UNKNOWN before that.
+    declared: [*]u32
+    // The tree.
+    rows: [*]Row
+    rowCount: usize
+    firstTask: [*]u32               // of a scope (0: of none), and the next one's
+    nextTask: [*]u32
+    firstScope: [*]u32              // of a scope (0: of none) that no task opened
+    taskScope: [*]u32               // of a task
+    nextScope: [*]u32
+    emitted: [*]u8                  // tasks, then scopes
+    waits: [*]Wait
+    waitCount: usize
+    locks: [*]Lock
+    lockCount: usize
+    // The places by the time they took, the most first.
+    order: [*]u32
+    orderCount: usize
+    // The values of Shared and Frozen handles, by the site that made them.
+    values: usize
+    valueBytes: u64
+    siteValues: [*]u32
+    siteBytes: [*]u64
+    // The process's threads, as the system has them.
+    system: [*]watch.SystemThread
+    systemCount: usize
+    keys: [*]u64
+}
+
+const NAME: usize = 256
+const BY: usize = 64
+const UNKNOWN: u32 = 4294967294
+
+fn room(allocator: Allocator, count: usize, size: usize) -> usize { return @intFromPtr(allocator.alloc(count * size + 8, 16).?) }
+
+pub fn init(tasks: *Tasks, allocator: Allocator) -> void {
+    tasks.*.allocator = allocator
+    tasks.*.german = false
+    tasks.*.programCount = 0
+    tasks.*.processCount = 0
+    tasks.*.pid = 0
+    tasks.*.runs = false
+    tasks.*.view = 0
+    tasks.*.now = 0
+    tasks.*.code.segments = 0
+    tasks.*.literals.count = 0
+    unsafe {
+        tasks.*.programs = @ptrFromInt([*]watch.Program, room(allocator, PROGRAMS, @sizeOf(watch.Program)))
+        tasks.*.processes = @ptrFromInt([*]watch.SystemProcess, room(allocator, PROCESSES, @sizeOf(watch.SystemProcess)))
+        tasks.*.literalRoom = @ptrFromInt([*]u8, room(allocator, LITERALS, 1))
+        tasks.*.threads = @ptrFromInt([*]watch.Thread, room(allocator, layout.THREADS, @sizeOf(watch.Thread)))
+        tasks.*.tasks = @ptrFromInt([*]watch.Task, room(allocator, layout.TASKS, @sizeOf(watch.Task)))
+        tasks.*.scopes = @ptrFromInt([*]watch.Scope, room(allocator, layout.SCOPES, @sizeOf(watch.Scope)))
+        tasks.*.sites = @ptrFromInt([*]watch.Site, room(allocator, layout.SITES, @sizeOf(watch.Site)))
+        tasks.*.first = @ptrFromInt([*]u32, room(allocator, layout.SITES, 4))
+        tasks.*.names = @ptrFromInt([*]u8, room(allocator, layout.SITES, NAME))
+        tasks.*.nameLength = @ptrFromInt([*]u32, room(allocator, layout.SITES, 4))
+        tasks.*.functions = @ptrFromInt([*]u8, room(allocator, layout.SITES, NAME))
+        tasks.*.functionLength = @ptrFromInt([*]u32, room(allocator, layout.SITES, 4))
+        tasks.*.by = @ptrFromInt([*]u8, room(allocator, layout.SITES, BY))
+        tasks.*.byLength = @ptrFromInt([*]u32, room(allocator, layout.SITES, 4))
+        tasks.*.declared = @ptrFromInt([*]u32, room(allocator, layout.SITES, 4))
+        tasks.*.rows = @ptrFromInt([*]Row, room(allocator, layout.TASKS + layout.SCOPES, @sizeOf(Row)))
+        tasks.*.firstTask = @ptrFromInt([*]u32, room(allocator, layout.SCOPES + 1, 4))
+        tasks.*.nextTask = @ptrFromInt([*]u32, room(allocator, layout.TASKS + 1, 4))
+        tasks.*.firstScope = @ptrFromInt([*]u32, room(allocator, layout.SCOPES + 1, 4))
+        tasks.*.taskScope = @ptrFromInt([*]u32, room(allocator, layout.TASKS + 1, 4))
+        tasks.*.nextScope = @ptrFromInt([*]u32, room(allocator, layout.SCOPES + 1, 4))
+        tasks.*.emitted = @ptrFromInt([*]u8, room(allocator, layout.TASKS + layout.SCOPES, 1))
+        tasks.*.waits = @ptrFromInt([*]Wait, room(allocator, layout.THREADS, @sizeOf(Wait)))
+        tasks.*.locks = @ptrFromInt([*]Lock, room(allocator, LOCKS, @sizeOf(Lock)))
+        tasks.*.order = @ptrFromInt([*]u32, room(allocator, layout.SITES, 4))
+        tasks.*.siteValues = @ptrFromInt([*]u32, room(allocator, layout.SITES + 1, 4))
+        tasks.*.siteBytes = @ptrFromInt([*]u64, room(allocator, layout.SITES + 1, 8))
+        tasks.*.system = @ptrFromInt([*]watch.SystemThread, room(allocator, SYSTEM_THREADS, @sizeOf(watch.SystemThread)))
+        tasks.*.keys = @ptrFromInt([*]u64, room(allocator, layout.TASKS, 8))
+    }
+    empty(tasks)
+}
+
+fn empty(tasks: *Tasks) -> void {
+    tasks.*.threadCount = 0
+    tasks.*.taskCount = 0
+    tasks.*.scopeCount = 0
+    tasks.*.torn = 0
+    tasks.*.running = 0
+    tasks.*.queued = 0
+    tasks.*.over = 0
+    tasks.*.rowCount = 0
+    tasks.*.waitCount = 0
+    tasks.*.lockCount = 0
+    tasks.*.orderCount = 0
+    tasks.*.values = 0
+    tasks.*.valueBytes = 0
+    tasks.*.systemCount = 0
+}
+
+// ------------------------------------------------------------- the programs
+
+// The watched programs of this user, and its processes.
+pub fn list(tasks: *Tasks) -> void {
+    const programs = watch.programs(tasks.*.programs[0..PROGRAMS])
+    tasks.*.programCount = if programs < PROGRAMS { programs } else { PROGRAMS }
+    const processes = watch.processes(tasks.*.processes[0..PROCESSES])
+    tasks.*.processCount = if processes < PROCESSES { processes } else { PROCESSES }
+}
+
+pub fn programName(tasks: *const Tasks, which: usize) -> []const u8 { return watch.system.nameOf(&tasks.*.programs[which]) }
+
+// Which of the watched programs has `pid`: programCount, none.
+pub fn programOf(tasks: *const Tasks, pid: u32) -> usize {
+    var which: usize = 0
+    while which < tasks.*.programCount && tasks.*.programs[which].pid != pid { which += 1 }
+    return which
+}
+
+// The process named `name` (the last part of a path does), or whose number
+// it is: 0 when there is none. Of several the watched one that began last,
+// before one that is over and one nobody watches.
+pub fn find(tasks: *const Tasks, name: []const u8) -> u32 {
+    if name.length == 0 { return 0 }
+    var digits: usize = 0
+    var pid: usize = 0
+    while digits < name.length && digits < 10 && name[digits] >= 48 && name[digits] <= 57 {
+        pid = pid * 10 + @intCast(usize, name[digits] - 48)
+        digits += 1
+    }
+    if digits == name.length { return if pid < 4294967295 { @intCast(u32, pid) } else { 0 } }
+    var start = name.length
+    while start > 0 && name[start - 1] != 47 { start -= 1 }
+    const last = name[start..name.length]
+    var best = newest(tasks, last)
+    if best != 0 { return best }
+    var which: usize = 0
+    while which < tasks.*.processCount {
+        const process = &tasks.*.processes[which]
+        which += 1
+        const known = watch.system.processName(process)
+        // (The system cuts a long name.)
+        if isNamed(known, last) || known.length >= 15 && text.startsWith(last, known) { best = process.*.pid }
+    }
+    return best
+}
+
+// The watched program named `name` (empty: any) that began last, one that
+// runs before one that is over: 0, there is none.
+pub fn newest(tasks: *const Tasks, name: []const u8) -> u32 {
+    var best: u32 = 0
+    var bestBegan: u64 = 0
+    var bestRuns = false
+    var which: usize = 0
+    while which < tasks.*.programCount {
+        const program = &tasks.*.programs[which]
+        which += 1
+        if name.length != 0 && !isNamed(watch.system.nameOf(program), name) { continue }
+        const view = watch.open(program)
+        if view == 0 { continue }
+        const began = watch.headerOf(view).*.started
+        watch.close(view)
+        const running = program.*.runs != 0
+        if best == 0 || running && !bestRuns || running == bestRuns && began > bestBegan {
+            best = program.*.pid
+            bestBegan = began
+            bestRuns = running
+        }
+    }
+    return best
+}
+
+// (`name.mlx` names the program `name`, as everywhere here.)
+fn isNamed(known: []const u8, name: []const u8) -> bool {
+    return known.length != 0 && (text.same(known, name) || text.endsWith(name, ".mlx") && text.same(known, name[0..name.length - 4]))
+}
+
+// ----------------------------------------------------------------- reading
+
+// Shows the process `pid` from now on, watched or not: false when it is no
+// process of this user's that can be seen.
+pub fn show(tasks: *Tasks, pid: u32) -> bool {
+    hide(tasks)
+    if pid == 0 { return false }
+    tasks.*.pid = pid
+    tasks.*.view = watch.openPid(@intCast(usize, pid))
+    if tasks.*.view != 0 {
+        watch.openCode(tasks.*.view, &tasks.*.code)
+        // (A file that is newer than the program is another program's.)
+        if tasks.*.code.segments == 0 || !watch.literals.open(watch.programPath(tasks.*.view), tasks.*.literalRoom[0..LITERALS], &tasks.*.literals) { tasks.*.literals.count = 0 }
+        var site: usize = 0
+        while site < layout.SITES {
+            tasks.*.first[site] = 0
+            site += 1
+        }
+        forget(tasks)
+    }
+    refresh(tasks)
+    return tasks.*.view != 0 || tasks.*.systemCount != 0
+}
+
+pub fn hide(tasks: *Tasks) -> void {
+    if tasks.*.view != 0 { watch.close(tasks.*.view) }
+    tasks.*.view = 0
+    tasks.*.pid = 0
+    tasks.*.runs = false
+    tasks.*.now = 0
+    tasks.*.code.segments = 0
+    tasks.*.literals.count = 0
+    empty(tasks)
+}
+
+// Reads the one shown again.
+pub fn refresh(tasks: *Tasks) -> void {
+    empty(tasks)
+    if tasks.*.pid == 0 { return }
+    // (Watched after its first task was: a program that began to use
+    // std.task a moment ago.)
+    if tasks.*.view == 0 {
+        const view = watch.openPid(@intCast(usize, tasks.*.pid))
+        if view != 0 {
+            watch.close(view)
+            _ = show(tasks, tasks.*.pid)
+            return
+        }
+    }
+    tasks.*.runs = watch.runs(@intCast(usize, tasks.*.pid))
+    if tasks.*.runs {
+        const count = watch.threads(@intCast(usize, tasks.*.pid), tasks.*.system[0..SYSTEM_THREADS])
+        tasks.*.systemCount = if count < SYSTEM_THREADS { count } else { SYSTEM_THREADS }
+    }
+    if tasks.*.view == 0 { return }
+    copyRecords(tasks)
+    gather(tasks)
+    plant(tasks)
+    findLocks(tasks)
+    findWaits(tasks)
+    rank(tasks)
+}
+
+fn copyRecords(tasks: *Tasks) -> void {
+    const view = tasks.*.view
+    var place: u32 = 1
+    while @intCast(usize, place) <= layout.THREADS {
+        const into = &tasks.*.threads[@intCast(usize, place) - 1]
+        const got = watch.threadAt(view, place, into)
+        if got == watch.WHOLE { tasks.*.threadCount += 1 } else { into.*.kind = 0 }
+        if got == watch.TORN { tasks.*.torn += 1 }
+        place += 1
+    }
+    place = 1
+    while @intCast(usize, place) <= layout.TASKS {
+        const into = &tasks.*.tasks[@intCast(usize, place) - 1]
+        const got = watch.taskAt(view, place, into)
+        if got == watch.WHOLE {
+            tasks.*.taskCount += 1
+            if into.*.state == layout.RUNNING_TASK { tasks.*.running += 1 } else if into.*.state == layout.QUEUED { tasks.*.queued += 1 } else { tasks.*.over += 1 }
+        } else {
+            into.*.state = 0
+        }
+        if got == watch.TORN { tasks.*.torn += 1 }
+        place += 1
+    }
+    place = 1
+    while @intCast(usize, place) <= layout.SCOPES {
+        const into = &tasks.*.scopes[@intCast(usize, place) - 1]
+        const got = watch.scopeAt(view, place, into)
+        if got == watch.WHOLE { tasks.*.scopeCount += 1 } else { into.*.kind = 0 }
+        if got == watch.TORN { tasks.*.torn += 1 }
+        place += 1
+    }
+    place = 1
+    while @intCast(usize, place) <= layout.SITES {
+        const into = &tasks.*.sites[@intCast(usize, place) - 1]
+        if watch.siteAt(view, place, into) != watch.WHOLE { into.*.kind = 0 } else { name(tasks, place) }
+        tasks.*.siteValues[@intCast(usize, place)] = 0
+        tasks.*.siteBytes[@intCast(usize, place)] = 0
+        place += 1
+    }
+    tasks.*.siteValues[0] = 0
+    tasks.*.siteBytes[0] = 0
+    var index: usize = 0
+    while index < layout.VALUES {
+        var value: watch.Value = undefined
+        if watch.valueAt(view, index, &value) == watch.WHOLE {
+            const site = if @intCast(usize, value.site) <= layout.SITES { @intCast(usize, value.site) } else { 0 }
+            tasks.*.siteValues[site] += 1
+            // (Sums of numbers from another program wrap, here and below: a
+            // spoiled picture shows nonsense and ends nobody.)
+            tasks.*.siteBytes[site] = tasks.*.siteBytes[site] +% value.bytes
+            tasks.*.values += 1
+            tasks.*.valueBytes = tasks.*.valueBytes +% value.bytes
+        }
+        index += 1
+    }
+    // A program that is over stopped its clock when it ended; one that was
+    // killed says nothing of it: it went on until the last thing it wrote,
+    // or until it was last read while it ran.
+    const head = watch.headerOf(view)
+    if tasks.*.runs {
+        tasks.*.now = @intCast(u64, std.time.monotonicNanoseconds())
+    } else if watch.count(&head.*.ended) != 0 {
+        tasks.*.now = watch.count(&head.*.ended)
+    } else {
+        const last = lastWritten(tasks)
+        if last > tasks.*.now { tasks.*.now = last }
+    }
+}
+
+fn lastWritten(tasks: *const Tasks) -> u64 {
+    var last = watch.headerOf(tasks.*.view).*.started
+    var at: usize = 0
+    while at < layout.THREADS {
+        if tasks.*.threads[at].kind != 0 && tasks.*.threads[at].since > last { last = tasks.*.threads[at].since }
+        at += 1
+    }
+    at = 0
+    while at < layout.TASKS {
+        const task = &tasks.*.tasks[at]
+        if task.*.state != 0 {
+            if task.*.spawned > last { last = task.*.spawned }
+            if task.*.started > last { last = task.*.started }
+            if task.*.ended > last { last = task.*.ended }
+        }
+        at += 1
+    }
+    return last
+}
+
+pub fn threadOf(tasks: *const Tasks, place: u32) -> ?*const watch.Thread {
+    if place == 0 || @intCast(usize, place) > layout.THREADS || tasks.*.threads[@intCast(usize, place) - 1].kind == 0 { return null }
+    return &tasks.*.threads[@intCast(usize, place) - 1]
+}
+
+pub fn taskOf(tasks: *const Tasks, place: u32) -> ?*const watch.Task {
+    if place == 0 || @intCast(usize, place) > layout.TASKS || tasks.*.tasks[@intCast(usize, place) - 1].state == 0 { return null }
+    return &tasks.*.tasks[@intCast(usize, place) - 1]
+}
+
+pub fn scopeOf(tasks: *const Tasks, place: u32) -> ?*const watch.Scope {
+    if place == 0 || @intCast(usize, place) > layout.SCOPES || tasks.*.scopes[@intCast(usize, place) - 1].kind == 0 { return null }
+    return &tasks.*.scopes[@intCast(usize, place) - 1]
+}
+
+pub fn siteOf(tasks: *const Tasks, place: u32) -> ?*const watch.Site {
+    if place == 0 || @intCast(usize, place) > layout.SITES || tasks.*.sites[@intCast(usize, place) - 1].kind == 0 { return null }
+    return &tasks.*.sites[@intCast(usize, place) - 1]
+}
+
+// The record of the thread the system calls `id`: 0, it has none (it never
+// ran a task, opened a scope or took a typed lock).
+pub fn placeOfThread(tasks: *const Tasks, id: u32) -> u32 {
+    var at: usize = 0
+    while at < layout.THREADS {
+        if tasks.*.threads[at].kind != 0 && tasks.*.threads[at].id == id { return @intCast(u32, at + 1) }
+        at += 1
+    }
+    return 0
+}
+
+// The system's own of the thread at `place`: systemCount, none.
+pub fn systemOf(tasks: *const Tasks, id: u32) -> usize {
+    var at: usize = 0
+    while at < tasks.*.systemCount && tasks.*.system[at].id != id { at += 1 }
+    return at
+}
+
+// ---------------------------------------------------------------- the tree
+
+// A time and a record's place in one word, so that sorting the words puts
+// the records in the times' order: 52 bits of nanoseconds are 52 days.
+fn keyOf(time: u64, base: u64, at: usize) -> u64 {
+    const passed = if time > base { time - base } else { 0 }
+    return (if passed < 4503599627370495 { passed } else { 4503599627370495 }) << 12 | @intCast(u64, at)
+}
+
+// The lists each scope's tasks and scopes hang in, in the order they were
+// spawned and opened, and the rows from them.
+fn plant(tasks: *Tasks) -> void {
+    const base = watch.headerOf(tasks.*.view).*.started
+    var at: usize = 0
+    while at <= layout.SCOPES {
+        tasks.*.firstTask[at] = 0
+        tasks.*.firstScope[at] = 0
+        at += 1
+    }
+    at = 0
+    while at <= layout.TASKS {
+        tasks.*.taskScope[at] = 0
+        at += 1
+    }
+    at = 0
+    while at < layout.TASKS + layout.SCOPES {
+        tasks.*.emitted[at] = 0
+        at += 1
+    }
+    var count: usize = 0
+    at = 0
+    while at < layout.TASKS {
+        if tasks.*.tasks[at].state != 0 {
+            tasks.*.keys[count] = keyOf(tasks.*.tasks[at].spawned, base, at)
+            count += 1
+        }
+        at += 1
+    }
+    memory.sortU64(tasks.*.keys, count)
+    while count > 0 {
+        count -= 1
+        const place = @intCast(u32, tasks.*.keys[count] & 4095) + 1
+        const home = if scopeOf(tasks, tasks.*.tasks[@intCast(usize, place) - 1].scope) != null { @intCast(usize, tasks.*.tasks[@intCast(usize, place) - 1].scope) } else { 0 }
+        tasks.*.nextTask[@intCast(usize, place)] = tasks.*.firstTask[home]
+        tasks.*.firstTask[home] = place
+    }
+    at = 0
+    while at < layout.SCOPES {
+        if tasks.*.scopes[at].kind != 0 {
+            tasks.*.keys[count] = keyOf(tasks.*.scopes[at].opened, base, at)
+            count += 1
+        }
+        at += 1
+    }
+    memory.sortU64(tasks.*.keys, count)
+    while count > 0 {
+        count -= 1
+        const place = @intCast(u32, tasks.*.keys[count] & 4095) + 1
+        const scope = &tasks.*.scopes[@intCast(usize, place) - 1]
+        const list_ = if taskOf(tasks, scope.*.task) != null { &tasks.*.taskScope[@intCast(usize, scope.*.task)] } else if scopeOf(tasks, scope.*.parent) != null && scope.*.parent != place { &tasks.*.firstScope[@intCast(usize, scope.*.parent)] } else { &tasks.*.firstScope[0] }
+        tasks.*.nextScope[@intCast(usize, place)] = list_.*
+        list_.* = place
+    }
+    var scope = tasks.*.firstScope[0]
+    while scope != 0 {
+        growScope(tasks, scope, 0)
+        scope = tasks.*.nextScope[@intCast(usize, scope)]
+    }
+    growTasks(tasks, 0, 0)
+    // (A record read before and one read after a change may name each
+    // other: those stand alone.)
+    at = 0
+    while at < layout.SCOPES {
+        if tasks.*.scopes[at].kind != 0 { growScope(tasks, @intCast(u32, at + 1), 0) }
+        at += 1
+    }
+    at = 0
+    while at < layout.TASKS {
+        if tasks.*.tasks[at].state != 0 { growTask(tasks, @intCast(u32, at + 1), 0) }
+        at += 1
+    }
+}
+
+fn row(tasks: *Tasks, kind: u32, place: u32, depth: u32, count: u32, time: u64) -> void {
+    if tasks.*.rowCount >= layout.TASKS + layout.SCOPES { return }
+    tasks.*.rows[tasks.*.rowCount] = Row.{ .kind = kind, .place = place, .depth = depth, .count = count, .time = time }
+    tasks.*.rowCount += 1
+}
+
+fn growScope(tasks: *Tasks, place: u32, depth: u32) -> void {
+    const mark = &tasks.*.emitted[layout.TASKS + @intCast(usize, place) - 1]
+    if mark.* != 0 || depth > DEEPEST { return }
+    mark.* = 1
+    row(tasks, SCOPE, place, depth, 1, 0)
+    growTasks(tasks, place, depth + 1)
+    var inner = tasks.*.firstScope[@intCast(usize, place)]
+    while inner != 0 {
+        growScope(tasks, inner, depth + 1)
+        inner = tasks.*.nextScope[@intCast(usize, inner)]
+    }
+}
+
+fn growTask(tasks: *Tasks, place: u32, depth: u32) -> void {
+    const mark = &tasks.*.emitted[@intCast(usize, place) - 1]
+    if mark.* != 0 || depth > DEEPEST { return }
+    mark.* = 1
+    row(tasks, TASK, place, depth, 1, 0)
+    var inner = tasks.*.taskScope[@intCast(usize, place)]
+    while inner != 0 {
+        growScope(tasks, inner, depth + 1)
+        inner = tasks.*.nextScope[@intCast(usize, inner)]
+    }
+}
+
+pub fn ranFor(tasks: *const Tasks, task: *const watch.Task) -> u64 {
+    if task.*.started == 0 { return 0 }
+    if task.*.ended >= task.*.started { return task.*.ended - task.*.started }
+    return since(tasks, task.*.started)
+}
+
+// How long ago `then` was.
+pub fn since(tasks: *const Tasks, then: u64) -> u64 { return if tasks.*.now > then { tasks.*.now - then } else { 0 } }
+
+fn alike(tasks: *const Tasks, one: u32, other: u32) -> bool {
+    const left = &tasks.*.tasks[@intCast(usize, one) - 1]
+    const right = &tasks.*.tasks[@intCast(usize, other) - 1]
+    return left.*.site == right.*.site && left.*.state == right.*.state && left.*.kind == right.*.kind && left.*.body == right.*.body && tasks.*.taskScope[@intCast(usize, other)] == 0
+}
+
+fn growTasks(tasks: *Tasks, scope: u32, depth: u32) -> void {
+    var place = tasks.*.firstTask[@intCast(usize, scope)]
+    while place != 0 {
+        const next = tasks.*.nextTask[@intCast(usize, place)]
+        if tasks.*.emitted[@intCast(usize, place) - 1] == 0 && !growGroup(tasks, place, depth) { growTask(tasks, place, depth) }
+        place = next
+    }
+}
+
+// The tasks of `first`'s kind that do nothing now, in one row: false when
+// they are few, or run.
+fn growGroup(tasks: *Tasks, first: u32, depth: u32) -> bool {
+    if tasks.*.tasks[@intCast(usize, first) - 1].state == layout.RUNNING_TASK || tasks.*.taskScope[@intCast(usize, first)] != 0 { return false }
+    var count: u32 = 0
+    var time: u64 = 0
+    var place = first
+    while place != 0 {
+        if tasks.*.emitted[@intCast(usize, place) - 1] == 0 && alike(tasks, first, place) {
+            count += 1
+            time = time +% ranFor(tasks, &tasks.*.tasks[@intCast(usize, place) - 1])
+        }
+        place = tasks.*.nextTask[@intCast(usize, place)]
+    }
+    if count < MANY { return false }
+    place = first
+    while place != 0 {
+        if alike(tasks, first, place) { tasks.*.emitted[@intCast(usize, place) - 1] = 1 }
+        place = tasks.*.nextTask[@intCast(usize, place)]
+    }
+    row(tasks, GROUP, first, depth, count, time)
+    return true
+}
+
+// -------------------------------------------------------- locks and waits
+
+fn findLocks(tasks: *Tasks) -> void {
+    var at: usize = 0
+    while at < layout.THREADS {
+        const thread = &tasks.*.threads[at]
+        at += 1
+        if thread.*.kind == 0 { continue }
+        const held = heldOf(thread)
+        var one: usize = 0
+        while one < held {
+            const lock = &thread.*.held[one]
+            one += 1
+            var known: usize = 0
+            while known < tasks.*.lockCount && tasks.*.locks[known].object != lock.*.object { known += 1 }
+            if known < tasks.*.lockCount {
+                tasks.*.locks[known].holders += 1
+                if lock.*.since < tasks.*.locks[known].since {
+                    tasks.*.locks[known].since = lock.*.since
+                    tasks.*.locks[known].holder = @intCast(u32, at)
+                    tasks.*.locks[known].site = lock.*.site
+                }
+            } else if known < LOCKS {
+                tasks.*.locks[known] = Lock.{ .object = lock.*.object, .holder = @intCast(u32, at), .holders = 1, .site = lock.*.site, .level = lock.*.level, .since = lock.*.since, .waiting = 0 }
+                tasks.*.lockCount += 1
+            }
+        }
+    }
+}
+
+// The locks of a thread that its record names.
+pub fn heldOf(thread: *const watch.Thread) -> usize { return if @intCast(usize, thread.*.heldCount) < layout.HELD { @intCast(usize, thread.*.heldCount) } else { layout.HELD } }
+
+fn findWaits(tasks: *Tasks) -> void {
+    var at: usize = 0
+    while at < layout.THREADS {
+        const thread = &tasks.*.threads[at]
+        at += 1
+        if thread.*.kind == 0 || thread.*.state != layout.WAITS { continue }
+        var holders: u32 = 0
+        const holder = holderFor(tasks, @intCast(u32, at), &holders)
+        tasks.*.waits[tasks.*.waitCount] = Wait.{ .thread = @intCast(u32, at), .holder = holder, .holders = holders, .ring = false }
+        tasks.*.waitCount += 1
+        if isForLock(thread) {
+            var lock: usize = 0
+            while lock < tasks.*.lockCount && tasks.*.locks[lock].object != thread.*.waitObject { lock += 1 }
+            if lock < tasks.*.lockCount { tasks.*.locks[lock].waiting += 1 }
+        }
+    }
+    var one: usize = 0
+    while one < tasks.*.waitCount {
+        tasks.*.waits[one].ring = inRing(tasks, tasks.*.waits[one].thread)
+        one += 1
+    }
+}
+
+pub fn isForLock(thread: *const watch.Thread) -> bool { return thread.*.waitKind == layout.FOR_LOCK || thread.*.waitKind == layout.FOR_READERS }
+
+// Who the thread at `place` waits for: the one that has its lock (of
+// several one that waits itself, the first else), or that runs its task.
+fn holderFor(tasks: *const Tasks, place: u32, count: *u32) -> u32 {
+    const thread = &tasks.*.threads[@intCast(usize, place) - 1]
+    count.* = 0
+    if thread.*.waitKind == layout.FOR_TASK {
+        const task = taskOf(tasks, thread.*.waitTask)
+        if task == null || task.?.*.state != layout.RUNNING_TASK || threadOf(tasks, task.?.*.ranOn) == null { return 0 }
+        count.* = 1
+        return task.?.*.ranOn
+    }
+    if !isForLock(thread) { return 0 }
+    var first: u32 = 0
+    var waiting: u32 = 0
+    var at: usize = 0
+    while at < layout.THREADS {
+        const other = &tasks.*.threads[at]
+        at += 1
+        if other.*.kind == 0 { continue }
+        const held = heldOf(other)
+        var one: usize = 0
+        while one < held {
+            // (A writer that waits for the readers has the lock itself.)
+            if other.*.held[one].object == thread.*.waitObject && (@intCast(u32, at) != place || thread.*.waitKind == layout.FOR_LOCK) {
+                count.* += 1
+                if first == 0 { first = @intCast(u32, at) }
+                if waiting == 0 && other.*.state == layout.WAITS { waiting = @intCast(u32, at) }
+                break
+            }
+            one += 1
+        }
+    }
+    return if waiting != 0 { waiting } else { first }
+}
+
+// Whether the thread at `place` waits for itself in the end. The records
+// were read one after the other, so the ring is one only when each of its
+// threads still waits as it did.
+fn inRing(tasks: *const Tasks, place: u32) -> bool {
+    var steps: usize = 0
+    var at = place
+    while steps < layout.THREADS {
+        var count: u32 = 0
+        at = holderFor(tasks, at, &count)
+        if at == 0 || tasks.*.threads[@intCast(usize, at) - 1].state != layout.WAITS { return false }
+        steps += 1
+        if at == place { return stillWaits(tasks, place, steps) }
+    }
+    return false
+}
+
+fn stillWaits(tasks: *const Tasks, place: u32, steps: usize) -> bool {
+    var at = place
+    var left = steps
+    while left > 0 {
+        var again: watch.Thread = undefined
+        const before = &tasks.*.threads[@intCast(usize, at) - 1]
+        if watch.threadAt(tasks.*.view, at, &again) != watch.WHOLE || again.state != layout.WAITS || again.since != before.*.since || again.waitObject != before.*.waitObject { return false }
+        var count: u32 = 0
+        at = holderFor(tasks, at, &count)
+        left -= 1
+    }
+    return true
+}
+
+// -------------------------------------------------------------- the places
+
+// The numbers of the sites that are one place, together; and what is not
+// over yet with what is.
+fn gather(tasks: *Tasks) -> void {
+    var at: usize = 0
+    while at < layout.THREADS {
+        const thread = &tasks.*.threads[at]
+        at += 1
+        if thread.*.kind == 0 || thread.*.state != layout.WAITS || siteOf(tasks, thread.*.waitSite) == null { continue }
+        const site = &tasks.*.sites[@intCast(usize, thread.*.waitSite) - 1]
+        if site.*.kind == layout.AT_LOCK { site.*.contended = site.*.contended +% 1 } else { site.*.count = site.*.count +% 1 }
+        took(site, since(tasks, thread.*.since))
+    }
+    at = 0
+    while at < layout.TASKS {
+        const task = &tasks.*.tasks[at]
+        at += 1
+        if task.*.state == layout.RUNNING_TASK && siteOf(tasks, task.*.site) != null { took(&tasks.*.sites[@intCast(usize, task.*.site) - 1], ranFor(tasks, task)) }
+    }
+    at = 0
+    while at < layout.SCOPES {
+        const scope = &tasks.*.scopes[at]
+        at += 1
+        if scope.*.kind != 0 && siteOf(tasks, scope.*.site) != null { took(&tasks.*.sites[@intCast(usize, scope.*.site) - 1], since(tasks, scope.*.opened)) }
+    }
+    at = 0
+    while at < layout.SITES {
+        const site = &tasks.*.sites[at]
+        at += 1
+        if site.*.kind == 0 || @intCast(usize, tasks.*.first[at - 1]) == at { continue }
+        const place = @intCast(usize, tasks.*.first[at - 1])
+        const into = &tasks.*.sites[place - 1]
+        into.*.count = into.*.count +% site.*.count
+        into.*.contended = into.*.contended +% site.*.contended
+        into.*.held = into.*.held +% site.*.held
+        into.*.failed = into.*.failed +% site.*.failed
+        into.*.cancelled = into.*.cancelled +% site.*.cancelled
+        into.*.time = into.*.time +% site.*.time
+        if site.*.longest > into.*.longest { into.*.longest = site.*.longest }
+        if site.*.longestHeld > into.*.longestHeld { into.*.longestHeld = site.*.longestHeld }
+        tasks.*.siteValues[place] += tasks.*.siteValues[at]
+        tasks.*.siteBytes[place] = tasks.*.siteBytes[place] +% tasks.*.siteBytes[at]
+    }
+}
+
+fn took(site: *watch.Site, time: u64) -> void {
+    site.*.time = site.*.time +% time
+    if time > site.*.longest { site.*.longest = time }
+}
+
+fn rank(tasks: *Tasks) -> void {
+    var count: usize = 0
+    var at: usize = 0
+    while at < layout.SITES {
+        if tasks.*.sites[at].kind != 0 && @intCast(usize, tasks.*.first[at]) == at + 1 {
+            tasks.*.keys[count] = keyOf(weightOf(&tasks.*.sites[at]), 0, at)
+            count += 1
+        }
+        at += 1
+    }
+    memory.sortU64(tasks.*.keys, count)
+    at = 0
+    while at < count {
+        tasks.*.order[at] = @intCast(u32, tasks.*.keys[count - 1 - at] & 4095) + 1
+        at += 1
+    }
+    tasks.*.orderCount = count
+}
+
+pub fn isLoss(kind: u32) -> bool { return kind >= layout.AT_LOSS && kind < layout.AT_LOSS + @intCast(u32, layout.LOSSES) }
+
+fn weightOf(site: *const watch.Site) -> u64 { return if site.*.kind == layout.AT_VALUE || isLoss(site.*.kind) || site.*.time == 0 { site.*.count } else { site.*.time } }
+
+// A site's place as `path:line:function`, empty when the program's file
+// does not name it.
+pub fn placeName(tasks: *const Tasks, site: u32) -> []const u8 {
+    if siteOf(tasks, site) == null { return "" }
+    const at = @intCast(usize, site) - 1
+    return tasks.*.names[at * NAME..at * NAME + @intCast(usize, tasks.*.nameLength[at])]
+}
+
+// Its function, as it is declared (crashes.declarationOf finds it by that).
+pub fn placeFunction(tasks: *const Tasks, site: u32) -> []const u8 {
+    if siteOf(tasks, site) == null { return "" }
+    const at = @intCast(usize, site) - 1
+    return tasks.*.functions[at * NAME..at * NAME + @intCast(usize, tasks.*.functionLength[at])]
+}
+
+// What of std's was called there, as `Channel.receive`.
+pub fn placeBy(tasks: *const Tasks, site: u32) -> []const u8 {
+    if siteOf(tasks, site) == null { return "" }
+    const at = @intCast(usize, site) - 1
+    return tasks.*.by[at * BY..at * BY + @intCast(usize, tasks.*.byLength[at])]
+}
+
+// Names the site at `place`, once: what it is called never changes.
+fn name(tasks: *Tasks, place: u32) -> void {
+    const at = @intCast(usize, place) - 1
+    if tasks.*.first[at] != 0 { return }
+    var found: watch.Place = undefined
+    watch.placeOf(&tasks.*.code, &tasks.*.sites[at], &found)
+    // `path:line:function+0xOFFSET at path:line`: the function as it is
+    // declared, and with the line of the call instead.
+    const whole = watch.placeName(&found)
+    const function = until(whole, "+0x")
+    const from = until(whole, " at ")
+    var into = line(tasks.*.functions[at * NAME..at * NAME + NAME])
+    put(&into, whole[0..function])
+    tasks.*.functionLength[at] = @intCast(u32, into.length)
+    into = line(tasks.*.names[at * NAME..at * NAME + NAME])
+    if from + 4 < whole.length {
+        var own = function
+        while own > 0 && whole[own - 1] != 58 { own -= 1 }
+        put(&into, whole[from + 4..whole.length])
+        put(&into, ":")
+        put(&into, whole[own..function])
+    } else {
+        put(&into, whole[0..function])
+    }
+    tasks.*.nameLength[at] = @intCast(u32, into.length)
+    tasks.*.byLength[at] = @intCast(u32, text.append(tasks.*.by + at * BY, 0, BY, watch.placeBy(&found)))
+    // (One nothing names stays alone.)
+    tasks.*.first[at] = place
+    if into.length == 0 { return }
+    var other: usize = 0
+    while other < layout.SITES {
+        const before = @intCast(u32, other + 1)
+        if other != at && tasks.*.first[other] == before && tasks.*.sites[other].kind == tasks.*.sites[at].kind && text.same(placeName(tasks, before), placeName(tasks, place)) && text.same(placeBy(tasks, before), placeBy(tasks, place)) {
+            tasks.*.first[at] = before
+            return
+        }
+        other += 1
+    }
+}
+
+fn until(whole: []const u8, mark: []const u8) -> usize {
+    var at: usize = 0
+    while at + mark.length <= whole.length {
+        if text.same(whole[at..at + mark.length], mark) { return at }
+        at += 1
+    }
+    return whole.length
+}
+
+// The code was read again: its declarations are looked for anew.
+pub fn forget(tasks: *Tasks) -> void {
+    var site: usize = 0
+    while site < layout.SITES {
+        tasks.*.declared[site] = UNKNOWN
+        site += 1
+    }
+}
+
+// The declaration of the function a site is in: index_module.NONE when the
+// code read has none.
+pub fn declarationOf(tasks: *Tasks, index: *index_module.Index, site: u32) -> u32 {
+    if siteOf(tasks, site) == null { return index_module.NONE }
+    const known = &tasks.*.declared[@intCast(usize, site) - 1]
+    if known.* == UNKNOWN { known.* = crashes_module.declarationOf(index, placeFunction(tasks, site)) }
+    return known.*
+}
+
+// What the places of each declaration took, for a view of the code: of
+// `count` symbols the nanoseconds of the tasks spawned and the parallel
+// loops begun there, of the waits for typed locks and of the other waits,
+// and how many places it has. `outside`: places in code that is not read.
+pub const Times = struct {
+    count: usize
+    tasks: [*]u64
+    locks: [*]u64
+    waits: [*]u64
+    places: [*]u32
+    outside: usize
+}
+
+pub fn noTimes() -> Times { return Times.{ .count = 0, .tasks = undefined, .locks = undefined, .waits = undefined, .places = undefined, .outside = 0 } }
+
+// Works them out for every symbol of `index`.
+pub fn measure(tasks: *Tasks, index: *index_module.Index, times: *Times) -> void {
+    if index.*.symbolCount > times.*.count {
+        if times.*.count != 0 {
+            unsafe {
+                tasks.*.allocator.free(@ptrCast([*]u8, times.*.tasks), times.*.count * 8 + 8, 16)
+                tasks.*.allocator.free(@ptrCast([*]u8, times.*.locks), times.*.count * 8 + 8, 16)
+                tasks.*.allocator.free(@ptrCast([*]u8, times.*.waits), times.*.count * 8 + 8, 16)
+                tasks.*.allocator.free(@ptrCast([*]u8, times.*.places), times.*.count * 4 + 8, 16)
+            }
+        }
+        times.*.count = index.*.symbolCount + 4096
+        unsafe {
+            times.*.tasks = @ptrFromInt([*]u64, room(tasks.*.allocator, times.*.count, 8))
+            times.*.locks = @ptrFromInt([*]u64, room(tasks.*.allocator, times.*.count, 8))
+            times.*.waits = @ptrFromInt([*]u64, room(tasks.*.allocator, times.*.count, 8))
+            times.*.places = @ptrFromInt([*]u32, room(tasks.*.allocator, times.*.count, 4))
+        }
+    }
+    var symbol: usize = 0
+    while symbol < times.*.count {
+        times.*.tasks[symbol] = 0
+        times.*.locks[symbol] = 0
+        times.*.waits[symbol] = 0
+        times.*.places[symbol] = 0
+        symbol += 1
+    }
+    times.*.outside = 0
+    var at: usize = 0
+    while at < tasks.*.orderCount {
+        const place = tasks.*.order[at]
+        const site = &tasks.*.sites[@intCast(usize, place) - 1]
+        const declaration = declarationOf(tasks, index, place)
+        at += 1
+        if declaration == index_module.NONE {
+            times.*.outside += 1
+            continue
+        }
+        symbol = @intCast(usize, declaration)
+        times.*.places[symbol] += 1
+        if site.*.kind == layout.AT_SPAWN || site.*.kind == layout.AT_LOOP {
+            times.*.tasks[symbol] = times.*.tasks[symbol] +% site.*.time
+        } else if site.*.kind == layout.AT_LOCK {
+            times.*.locks[symbol] = times.*.locks[symbol] +% site.*.time
+        } else if site.*.kind == layout.AT_WAIT {
+            times.*.waits[symbol] = times.*.waits[symbol] +% site.*.time
+        }
+    }
+}
+
+// The block literal a task runs, or that is spawned at a place: its number
+// in `literals`, or NONE.
+pub fn literalOfTask(tasks: *const Tasks, task: *const watch.Task) -> usize { return if task.*.body == 0 || tasks.*.literals.count == 0 { NONE } else { watch.literals.of(&tasks.*.literals, task.*.body) } }
+
+pub fn literalOfSite(tasks: *const Tasks, site: u32) -> usize {
+    if tasks.*.literals.count == 0 { return NONE }
+    // A live task of the place says which it is; without one the literal
+    // that begins on the place's line does.
+    var at: usize = 0
+    while at < layout.TASKS {
+        if tasks.*.tasks[at].state != 0 && tasks.*.tasks[at].site == site { return literalOfTask(tasks, &tasks.*.tasks[at]) }
+        at += 1
+    }
+    const place = placeName(tasks, site)
+    var function = place.length
+    while function > 0 && place[function - 1] != 58 { function -= 1 }
+    if function < 2 { return NONE }
+    var start = function - 1
+    while start > 0 && place[start - 1] != 58 { start -= 1 }
+    if start < 2 { return NONE }
+    var line: usize = 0
+    at = start
+    while at < function - 1 {
+        line = line * 10 + @intCast(usize, place[at] - 48)
+        at += 1
+    }
+    var which: usize = 0
+    var literal: watch.literals.Literal = undefined
+    while watch.literals.literalAt(&tasks.*.literals, which, &literal) {
+        if @intCast(usize, literal.line) == line && literal.kind != watch.literals.BLOCK && text.same(literal.path, place[0..start - 1]) { return which }
+        which += 1
+    }
+    return NONE
+}
+
+// --------------------------------------------------------------- in words
+
+// A line being written.
+pub const Text = struct {
+    bytes: [*]u8
+    length: usize
+    room: usize
+}
+
+pub fn line(room_: []u8) -> Text { return Text.{ .bytes = room_.pointer, .length = 0, .room = room_.length } }
+pub fn written(into: *const Text) -> []const u8 { return into.*.bytes[0..into.*.length] }
+pub fn put(into: *Text, value: []const u8) -> void { into.*.length = text.append(into.*.bytes, into.*.length, into.*.room, value) }
+pub fn putNumber(into: *Text, value: u64) -> void { into.*.length = text.appendUnsigned(into.*.bytes, into.*.length, into.*.room, @intCast(usize, value)) }
+
+pub fn say(tasks: *const Tasks, english: []const u8, german: []const u8) -> []const u8 { return if tasks.*.german { german } else { english } }
+
+// `count` of a thing, with the word for one or for several.
+fn putCount(into: *Text, count: u64, one: []const u8, several: []const u8) -> void {
+    putNumber(into, count)
+    put(into, " ")
+    put(into, if count == 1 { one } else { several })
+}
+
+// Nanoseconds, in three figures or so: 850 ns, 12.3 µs, 4.21 ms, 71.2 s,
+// 12 min 5 s, 3 h 12 min.
+pub fn putTime(tasks: *const Tasks, into: *Text, nanoseconds: u64) -> void {
+    if nanoseconds < 1000 {
+        putNumber(into, nanoseconds)
+        put(into, " ns")
+    } else if nanoseconds < 1000000 {
+        putParts(tasks, into, nanoseconds, 1000)
+        put(into, " µs")
+    } else if nanoseconds < 1000000000 {
+        putParts(tasks, into, nanoseconds, 1000000)
+        put(into, " ms")
+    } else if nanoseconds < 120000000000 {
+        putParts(tasks, into, nanoseconds, 1000000000)
+        put(into, " s")
+    } else {
+        const seconds = nanoseconds / 1000000000
+        if seconds < 7200 {
+            putNumber(into, seconds / 60)
+            put(into, " min ")
+            putNumber(into, seconds % 60)
+            put(into, " s")
+        } else {
+            putNumber(into, seconds / 3600)
+            put(into, " h ")
+            putNumber(into, seconds % 3600 / 60)
+            put(into, " min")
+        }
+    }
+}
+
+fn putParts(tasks: *const Tasks, into: *Text, value: u64, unit: u64) -> void {
+    putNumber(into, value / unit)
+    if value / unit >= 100 { return }
+    put(into, if tasks.*.german { "," } else { "." })
+    const hundredths = value % unit * 100 / unit
+    putNumber(into, hundredths / 10)
+    if value / unit < 10 { putNumber(into, hundredths % 10) }
+}
+
+pub fn putBytes(tasks: *const Tasks, into: *Text, bytes: u64) -> void {
+    if bytes < 1024 {
+        putNumber(into, bytes)
+        put(into, " B")
+    } else if bytes < 1048576 {
+        putParts(tasks, into, bytes, 1024)
+        put(into, " KiB")
+    } else {
+        putParts(tasks, into, bytes, 1048576)
+        put(into, " MiB")
+    }
+}
+
+// A site: where it is, and what was called there.
+pub fn putPlace(tasks: *const Tasks, into: *Text, site: u32) -> void {
+    const place = placeName(tasks, site)
+    if place.length != 0 {
+        put(into, place)
+        return
+    }
+    const known = siteOf(tasks, site)
+    if known == null {
+        put(into, "?")
+    } else {
+        // (Nothing names it: the address its call returns to.)
+        put(into, "0x")
+        into.*.length = text.appendHex(into.*.bytes, into.*.length, into.*.room, @intCast(usize, known.?.*.frames[0]))
+    }
+}
+
+// Who a thread is: its name, or a worker's number, or its own.
+pub fn putThread(tasks: *const Tasks, into: *Text, place: u32) -> void {
+    const thread = threadOf(tasks, place)
+    if thread == null {
+        put(into, "?")
+        return
+    }
+    const bytes: [*]const u8 = &thread.?.*.name
+    var length: usize = 0
+    while length < 16 && bytes[length] != 0 { length += 1 }
+    if thread.?.*.kind == layout.WORKER {
+        put(into, say(tasks, "worker ", "Worker "))
+        putNumber(into, @intCast(u64, thread.?.*.number))
+    } else if length != 0 {
+        put(into, bytes[0..length])
+    } else if thread.?.*.id == tasks.*.pid {
+        put(into, "main")
+    } else {
+        put(into, "thread ")
+        putNumber(into, @intCast(u64, thread.?.*.id))
+    }
+}
+
+pub fn putTask(tasks: *const Tasks, into: *Text, place: u32) -> void {
+    const task = taskOf(tasks, place)
+    if task == null {
+        put(into, say(tasks, "a task", "einen Task"))
+        return
+    }
+    put(into, if task.?.*.kind == layout.PIECE { say(tasks, "piece ", "Teil ") } else { say(tasks, "task ", "Task ") })
+    putNumber(into, @intCast(u64, task.?.*.index))
+}
+
+// The program: how it goes, its workers, its tasks.
+pub fn putProgram(tasks: *const Tasks, into: *Text) -> void {
+    const head = watch.headerOf(tasks.*.view)
+    put(into, watch.programName(tasks.*.view))
+    put(into, " (pid ")
+    putNumber(into, @intCast(u64, tasks.*.pid))
+    const state = watch.number(&head.*.state)
+    if tasks.*.runs {
+        put(into, say(tasks, ", runs for ", ", läuft seit "))
+    } else if state == layout.CRASHED {
+        put(into, say(tasks, ", crashed after ", ", abgestürzt nach "))
+    } else if state == layout.ENDED {
+        put(into, say(tasks, ", ended after ", ", zu Ende nach "))
+    } else {
+        put(into, say(tasks, ", was ended after ", ", wurde beendet nach "))
+    }
+    putTime(tasks, into, since(tasks, head.*.started))
+    put(into, ")")
+}
+
+// The pool's figures.
+pub fn putPool(tasks: *const Tasks, into: *Text) -> void {
+    const head = watch.headerOf(tasks.*.view)
+    const starts = watch.number(&head.*.starts)
+    const retirements = watch.number(&head.*.retirements)
+    putCount(into, @intCast(u64, starts - (if retirements < starts { retirements } else { starts })), say(tasks, "worker", "Worker"), say(tasks, "workers", "Worker"))
+    put(into, say(tasks, " for ", " für "))
+    putNumber(into, @intCast(u64, watch.number(&head.*.target)))
+    put(into, if watch.number(&head.*.target) == 1 { say(tasks, " place on ", " Platz auf ") } else { say(tasks, " places on ", " Plätze auf ") })
+    putCount(into, @intCast(u64, watch.number(&head.*.processors)), say(tasks, "processor", "Prozessor"), say(tasks, "processors", "Prozessoren"))
+    put(into, "; ")
+    putNumber(into, watch.count(&head.*.tasks))
+    put(into, say(tasks, " tasks spawned: ", " Tasks gestartet: "))
+    putNumber(into, @intCast(u64, tasks.*.running))
+    put(into, say(tasks, " run, ", " laufen, "))
+    putNumber(into, @intCast(u64, tasks.*.queued))
+    put(into, say(tasks, " wait for a worker, ", " warten auf einen Worker, "))
+    putNumber(into, @intCast(u64, tasks.*.over))
+    put(into, say(tasks, " ended and not joined", " zu Ende und nicht abgeholt"))
+}
+
+// What the pool had no room for, was refused or gave up: empty when there
+// was nothing of it.
+pub fn putMissing(tasks: *const Tasks, into: *Text) -> void {
+    const head = watch.headerOf(tasks.*.view)
+    missing(into, watch.count(&head.*.cancels), say(tasks, "scope cancelled", "Scope abgebrochen"), say(tasks, "scopes cancelled", "Scopes abgebrochen"))
+    missing(into, @intCast(u64, watch.number(&head.*.refusals)), say(tasks, "worker the system refused", "Worker, den das System ablehnte"), say(tasks, "workers the system refused", "Worker, die das System ablehnte"))
+    missing(into, @intCast(u64, watch.number(&head.*.retirements)), say(tasks, "worker ended", "Worker zu Ende"), say(tasks, "workers ended", "Worker zu Ende"))
+    missing(into, watch.count(&head.*.tasksUnseen), say(tasks, "task without a record", "Task ohne Eintrag"), say(tasks, "tasks without a record", "Tasks ohne Eintrag"))
+    missing(into, watch.count(&head.*.scopesUnseen), say(tasks, "scope without a record", "Scope ohne Eintrag"), say(tasks, "scopes without a record", "Scopes ohne Eintrag"))
+    missing(into, watch.count(&head.*.threadsUnseen), say(tasks, "thread without a record", "Thread ohne Eintrag"), say(tasks, "threads without a record", "Threads ohne Eintrag"))
+    missing(into, watch.count(&head.*.sitesUnseen), say(tasks, "time a place without a record", "Mal eine Stelle ohne Eintrag"), say(tasks, "times a place without a record", "Mal eine Stelle ohne Eintrag"))
+    missing(into, watch.count(&head.*.valuesUnseen), say(tasks, "value without a record", "Wert ohne Eintrag"), say(tasks, "values without a record", "Werte ohne Eintrag"))
+    missing(into, @intCast(u64, tasks.*.torn), say(tasks, "record half written", "Eintrag halb geschrieben"), say(tasks, "records half written", "Einträge halb geschrieben"))
+}
+
+fn missing(into: *Text, count: u64, one: []const u8, several: []const u8) -> void {
+    if count == 0 { return }
+    if into.*.length != 0 { put(into, ", ") }
+    putCount(into, count, one, several)
+}
+
+// Whether a thread takes items of a parallel loop it began itself.
+pub fn inLoop(tasks: *const Tasks, thread: *const watch.Thread) -> bool {
+    const scope = scopeOf(tasks, thread.*.scope)
+    return thread.*.state == layout.OWN && scope != null && scope.?.*.kind == layout.LOOP
+}
+
+// What the thread at `place` does, and since when.
+pub fn putDoing(tasks: *const Tasks, into: *Text, place: u32) -> void {
+    const thread = threadOf(tasks, place)
+    if thread == null { return }
+    const state = thread.?.*.state
+    if state == layout.WAITS {
+        putWait(tasks, into, place)
+        return
+    }
+    if state == layout.RUNS {
+        put(into, say(tasks, "runs ", "führt "))
+        putTask(tasks, into, thread.?.*.task)
+        if thread.?.*.depth > 1 {
+            put(into, say(tasks, " on top of ", " über "))
+            putNumber(into, @intCast(u64, thread.?.*.depth - 1))
+        }
+        if tasks.*.german { put(into, " aus") }
+    } else if state == layout.LOOKS {
+        put(into, say(tasks, "looks for work", "sucht Arbeit"))
+    } else if state == layout.RESTS {
+        put(into, say(tasks, "rests", "ruht"))
+    } else {
+        // (Its own part of a loop is no task: it takes items as the tasks do.)
+        const scope = scopeOf(tasks, thread.?.*.scope)
+        if inLoop(tasks, thread.?) {
+            put(into, say(tasks, "works on its parallel loop", "arbeitet an seiner parallelen Schleife"))
+        } else if scope != null {
+            put(into, say(tasks, "runs its scope's own code", "führt den eigenen Code seines Scopes aus"))
+        } else {
+            put(into, say(tasks, "runs code outside every task", "führt Code außerhalb aller Tasks aus"))
+        }
+    }
+    if state != layout.OWN {
+        put(into, ", ")
+        putTime(tasks, into, since(tasks, thread.?.*.since))
+    }
+}
+
+// What the thread at `place` waits for, for how long, and who has it.
+pub fn putWait(tasks: *const Tasks, into: *Text, place: u32) -> void {
+    const thread = threadOf(tasks, place)
+    if thread == null { return }
+    put(into, say(tasks, "waits ", "wartet "))
+    putTime(tasks, into, since(tasks, thread.?.*.since))
+    put(into, say(tasks, " for ", " auf "))
+    const kind = thread.?.*.waitKind
+    var holders: u32 = 0
+    const holder = holderFor(tasks, place, &holders)
+    if kind == layout.FOR_TASK {
+        putTask(tasks, into, thread.?.*.waitTask)
+        if holder != 0 {
+            put(into, say(tasks, ", which ", ", ausgeführt von "))
+            putThread(tasks, into, holder)
+            if !tasks.*.german { put(into, " runs") }
+        }
+    } else if isForLock(thread.?) {
+        put(into, if kind == layout.FOR_READERS { say(tasks, "the readers of the lock 0x", "die Leser des Locks 0x") } else { say(tasks, "the lock 0x", "den Lock 0x") })
+        into.*.length = text.appendHex(into.*.bytes, into.*.length, into.*.room, @intCast(usize, thread.?.*.waitObject))
+        if holder != 0 {
+            put(into, say(tasks, ", which ", ", gehalten von "))
+            putThread(tasks, into, holder)
+            if holders > 1 {
+                put(into, say(tasks, " and ", " und "))
+                putNumber(into, @intCast(u64, holders - 1))
+                put(into, say(tasks, " more have", " weiteren"))
+            } else if !tasks.*.german {
+                put(into, " has")
+            }
+        }
+    } else if kind == layout.FOR_MAKER {
+        put(into, say(tasks, "a Lazy's value another thread makes", "den Wert eines Lazy, den ein anderer Thread erzeugt"))
+    } else if kind == layout.FOR_THREAD {
+        put(into, say(tasks, "another thread", "einen anderen Thread"))
+        const by = placeBy(tasks, thread.?.*.waitSite)
+        if by.length != 0 {
+            put(into, " (")
+            put(into, by)
+            put(into, ")")
+        }
+    } else {
+        put(into, say(tasks, "the kernel", "den Kernel"))
+        const by = placeBy(tasks, thread.?.*.waitSite)
+        if by.length != 0 {
+            put(into, " (")
+            put(into, by)
+            put(into, ")")
+        }
+    }
+}
+
+// What a thread did so far.
+pub fn putCounts(tasks: *const Tasks, into: *Text, place: u32) -> void {
+    const thread = threadOf(tasks, place)
+    if thread == null { return }
+    if thread.?.*.ran != 0 { putRan(tasks, into, thread.?) }
+    if thread.?.*.waits != 0 {
+        if thread.?.*.ran != 0 { put(into, ", ") }
+        putTime(tasks, into, waitedOf(tasks, thread.?))
+        if tasks.*.german {
+            put(into, " gewartet (")
+            putNumber(into, thread.?.*.waits)
+            put(into, " Mal)")
+        } else {
+            put(into, " in ")
+            putCount(into, thread.?.*.waits, "wait", "waits")
+        }
+    }
+}
+
+fn putRan(tasks: *const Tasks, into: *Text, thread: *const watch.Thread) -> void {
+    putCount(into, thread.*.ran, say(tasks, "task", "Task"), say(tasks, "tasks", "Tasks"))
+    if thread.*.stole != 0 || thread.*.helped != 0 {
+        put(into, " (")
+        if thread.*.stole != 0 {
+            putNumber(into, thread.*.stole)
+            put(into, say(tasks, " stolen", " gestohlen"))
+            if thread.*.helped != 0 { put(into, ", ") }
+        }
+        if thread.*.helped != 0 {
+            putNumber(into, thread.*.helped)
+            put(into, say(tasks, " while it joined", " beim Warten auf einen anderen"))
+        }
+        put(into, ")")
+    }
+    put(into, ", ")
+    putTime(tasks, into, busyOf(tasks, thread))
+    put(into, say(tasks, " at work", " Arbeit"))
+}
+
+// The nanoseconds a thread was in tasks, and waited, with what it does now.
+pub fn busyOf(tasks: *const Tasks, thread: *const watch.Thread) -> u64 { return thread.*.busy +% (if thread.*.state == layout.RUNS { since(tasks, thread.*.since) } else { 0 }) }
+pub fn waitedOf(tasks: *const Tasks, thread: *const watch.Thread) -> u64 { return thread.*.waited +% (if thread.*.state == layout.WAITS { since(tasks, thread.*.since) } else { 0 }) }
+
+pub fn stateName(tasks: *const Tasks, state: u32) -> []const u8 {
+    if state == layout.QUEUED { return say(tasks, "waits for a worker", "wartet auf einen Worker") }
+    if state == layout.RUNNING_TASK { return say(tasks, "runs", "läuft") }
+    if state == layout.DONE { return say(tasks, "done", "fertig") }
+    if state == layout.FAILED { return say(tasks, "failed", "fehlgeschlagen") }
+    return say(tasks, "cancelled", "abgebrochen")
+}
+
+// A row of the tree without its place.
+pub fn putRow(tasks: *const Tasks, into: *Text, which: usize) -> void {
+    const shown = tasks.*.rows[which]
+    if shown.kind == SCOPE {
+        const scope = scopeOf(tasks, shown.place)
+        if scope == null { return }
+        if scope.?.*.kind == layout.LOOP {
+            put(into, say(tasks, "parallel loop: ", "parallele Schleife: "))
+            putNumber(into, scope.?.*.done)
+            put(into, say(tasks, " of ", " von "))
+            putNumber(into, scope.?.*.count)
+            put(into, say(tasks, " items, ", " Elementen, "))
+            putNumber(into, scope.?.*.grain)
+            put(into, say(tasks, " at a time", " auf einmal"))
+        } else {
+            put(into, say(tasks, "scope: ", "Scope: "))
+            putCount(into, scope.?.*.tasks, say(tasks, "task", "Task"), say(tasks, "tasks", "Tasks"))
+        }
+        put(into, ", ")
+        putTime(tasks, into, since(tasks, scope.?.*.opened))
+        put(into, say(tasks, ", opened by ", ", geöffnet von "))
+        putThread(tasks, into, scope.?.*.thread)
+        if scope.?.*.cancelled != 0 {
+            put(into, say(tasks, ", cancelled ", ", abgebrochen vor "))
+            putTime(tasks, into, since(tasks, scope.?.*.cancelled))
+            if !tasks.*.german { put(into, " ago") }
+        }
+        if scope.?.*.deadline != 0 {
+            if scope.?.*.deadline > tasks.*.now {
+                put(into, say(tasks, ", time until ", ", Zeit noch "))
+                putTime(tasks, into, scope.?.*.deadline - tasks.*.now)
+            } else {
+                put(into, say(tasks, ", out of time", ", Zeit abgelaufen"))
+            }
+        }
+        return
+    }
+    const task = &tasks.*.tasks[@intCast(usize, shown.place) - 1]
+    if shown.kind == GROUP {
+        putNumber(into, @intCast(u64, shown.count))
+        put(into, if task.*.kind == layout.PIECE { say(tasks, " pieces: ", " Teile: ") } else { say(tasks, " tasks: ", " Tasks: ") })
+        put(into, if task.*.state == layout.QUEUED { say(tasks, "wait for a worker", "warten auf einen Worker") } else { stateName(tasks, task.*.state) })
+        if shown.time != 0 {
+            put(into, ", ")
+            putTime(tasks, into, shown.time)
+            put(into, say(tasks, " together", " zusammen"))
+        }
+        return
+    }
+    putTask(tasks, into, shown.place)
+    put(into, ": ")
+    put(into, stateName(tasks, task.*.state))
+    if task.*.state == layout.RUNNING_TASK && threadOf(tasks, task.*.ranOn) != null {
+        put(into, say(tasks, " on ", " auf "))
+        putThread(tasks, into, task.*.ranOn)
+    }
+    put(into, ", ")
+    putTime(tasks, into, if task.*.started != 0 { ranFor(tasks, task) } else { since(tasks, task.*.spawned) })
+    if task.*.state == layout.RUNNING_TASK && threadOf(tasks, task.*.ranOn) != null {
+        const thread = threadOf(tasks, task.*.ranOn).?
+        if thread.*.state == layout.WAITS && thread.*.task == shown.place {
+            put(into, ", ")
+            putWait(tasks, into, task.*.ranOn)
+        }
+    }
+    if task.*.mistake != 0 {
+        put(into, say(tasks, ", error ", ", Fehler "))
+        putNumber(into, @intCast(u64, task.*.mistake))
+    }
+}
+
+pub fn rowSite(tasks: *const Tasks, which: usize) -> u32 {
+    const shown = tasks.*.rows[which]
+    if shown.kind == SCOPE { return tasks.*.scopes[@intCast(usize, shown.place) - 1].site }
+    return tasks.*.tasks[@intCast(usize, shown.place) - 1].site
+}
+
+// A lock that is held, without where it was taken.
+pub fn putLock(tasks: *const Tasks, into: *Text, which: usize) -> void {
+    const lock = tasks.*.locks[which]
+    put(into, "0x")
+    into.*.length = text.appendHex(into.*.bytes, into.*.length, into.*.room, @intCast(usize, lock.object))
+    if lock.level & (layout.READING - 1) != 0 {
+        put(into, say(tasks, " of level ", " der Ebene "))
+        putNumber(into, @intCast(u64, lock.level & (layout.READING - 1)))
+    }
+    put(into, if lock.level & layout.READING != 0 { say(tasks, ": read by ", ": gelesen von ") } else { say(tasks, ": held by ", ": gehalten von ") })
+    putThread(tasks, into, lock.holder)
+    if lock.holders > 1 {
+        put(into, say(tasks, " and ", " und "))
+        putNumber(into, @intCast(u64, lock.holders - 1))
+        put(into, say(tasks, " more", " weiteren"))
+    }
+    put(into, say(tasks, " for ", " seit "))
+    putTime(tasks, into, since(tasks, lock.since))
+    if lock.waiting != 0 {
+        put(into, ", ")
+        putNumber(into, @intCast(u64, lock.waiting))
+        put(into, if lock.waiting == 1 { say(tasks, " waits for it", " wartet darauf") } else { say(tasks, " wait for it", " warten darauf") })
+    }
+}
+
+pub fn lossName(tasks: *const Tasks, loss: usize) -> []const u8 {
+    if loss == layout.LOST_ITEM { return say(tasks, "left in a channel at its end", "beim Ende eines Kanals noch darin") }
+    if loss == layout.LOST_SEND { return say(tasks, "sent to a channel that was closed or cancelled", "an einen geschlossenen oder abgebrochenen Kanal gesendet") }
+    if loss == layout.LOST_CONTEXT { return say(tasks, "what a task cancelled before it ran would have used", "was ein vor seinem Lauf abgebrochener Task benutzt hätte") }
+    return say(tasks, "results nobody took", "Ergebnisse, die niemand nahm")
+}
+
+// What happened at a place, by its kind.
+pub fn putSite(tasks: *const Tasks, into: *Text, place: u32) -> void {
+    const known = siteOf(tasks, place)
+    if known == null { return }
+    const site = known.?
+    const kind = site.*.kind
+    if kind == layout.AT_SPAWN {
+        putCount(into, site.*.count, say(tasks, "task", "Task"), say(tasks, "tasks", "Tasks"))
+        put(into, ", ")
+        putTime(tasks, into, site.*.time)
+        put(into, say(tasks, " in all, the longest ", " insgesamt, der längste "))
+        putTime(tasks, into, site.*.longest)
+        const failed = say(tasks, "failed", "fehlgeschlagen")
+        missing(into, site.*.failed, failed, failed)
+        const cancelled = say(tasks, "cancelled", "abgebrochen")
+        missing(into, site.*.cancelled, cancelled, cancelled)
+    } else if kind == layout.AT_SCOPE {
+        putCount(into, site.*.count, say(tasks, "scope", "Scope"), say(tasks, "scopes", "Scopes"))
+        putLongest(tasks, into, site)
+    } else if kind == layout.AT_LOOP {
+        putCount(into, site.*.count, say(tasks, "parallel loop", "parallele Schleife"), say(tasks, "parallel loops", "parallele Schleifen"))
+        putLongest(tasks, into, site)
+    } else if kind == layout.AT_LOCK {
+        put(into, say(tasks, "taken ", "genommen "))
+        putCount(into, site.*.count, say(tasks, "time", "Mal"), say(tasks, "times", "Mal"))
+        if site.*.contended != 0 {
+            put(into, ", ")
+            putCount(into, site.*.contended, say(tasks, "wait for it: ", "Mal gewartet: "), say(tasks, "waits for it: ", "Mal gewartet: "))
+            putTime(tasks, into, site.*.time)
+            put(into, say(tasks, " in all, the longest ", " insgesamt, das längste "))
+            putTime(tasks, into, site.*.longest)
+        }
+        if site.*.held != 0 {
+            put(into, say(tasks, ", held ", ", gehalten "))
+            putTime(tasks, into, site.*.held)
+            put(into, say(tasks, ", at most ", ", höchstens "))
+            putTime(tasks, into, site.*.longestHeld)
+        }
+    } else if kind == layout.AT_WAIT {
+        putCount(into, site.*.count, say(tasks, "wait", "Mal gewartet"), say(tasks, "waits", "Mal gewartet"))
+        putLongest(tasks, into, site)
+    } else if kind == layout.AT_VALUE {
+        putCount(into, site.*.count, say(tasks, "shared value", "geteilter Wert"), say(tasks, "shared values", "geteilte Werte"))
+        put(into, say(tasks, " made, ", " erzeugt, "))
+        putNumber(into, @intCast(u64, tasks.*.siteValues[@intCast(usize, place)]))
+        put(into, say(tasks, " still there, ", " noch da, "))
+        putBytes(tasks, into, tasks.*.siteBytes[@intCast(usize, place)])
+    } else if isLoss(kind) {
+        putNumber(into, site.*.count)
+        put(into, " ")
+        put(into, lossName(tasks, @intCast(usize, kind - layout.AT_LOSS)))
+    }
+}
+
+fn putLongest(tasks: *const Tasks, into: *Text, site: *const watch.Site) -> void {
+    if site.*.time == 0 { return }
+    put(into, ", ")
+    putTime(tasks, into, site.*.time)
+    put(into, say(tasks, " in all, the longest ", " insgesamt, das längste "))
+    putTime(tasks, into, site.*.longest)
+}
+
+// What a block literal captures, and how: `rows by reference, name by copy`.
+pub fn putCaptures(tasks: *const Tasks, into: *Text, which: usize) -> void {
+    var literal: watch.literals.Literal = undefined
+    if !watch.literals.literalAt(&tasks.*.literals, which, &literal) { return }
+    putCapturesOf(tasks, &tasks.*.literals, into, &literal)
+}
+
+pub fn putCapturesOf(tasks: *const Tasks, literals: *const watch.literals.Literals, into: *Text, literal: *const watch.literals.Literal) -> void {
+    if literal.*.captures == 0 {
+        put(into, say(tasks, "captures nothing", "nimmt nichts mit"))
+        return
+    }
+    put(into, say(tasks, "captures ", "nimmt mit: "))
+    var one: usize = 0
+    while one < literal.*.captures {
+        var capture: watch.literals.Capture = undefined
+        if !watch.literals.captureAt(literals, literal.*.first + one, &capture) { return }
+        if one != 0 { put(into, ", ") }
+        put(into, capture.name)
+        put(into, ": ")
+        put(into, capture.typeName)
+        put(into, if capture.mode == watch.literals.BY_COPY { say(tasks, " by copy", " als Kopie") } else if capture.mode == watch.literals.BY_MOVE { say(tasks, " by move", " übergeben") } else { say(tasks, " by reference", " als Verweis") })
+        one += 1
+    }
+}
+
+// What the system says of a thread.
+pub fn putSystem(tasks: *const Tasks, into: *Text, which: usize) -> void {
+    const thread = &tasks.*.system[which]
+    const state = thread.*.state
+    if state == watch.system.RUNS {
+        put(into, say(tasks, "runs", "läuft"))
+    } else if state == watch.system.READY {
+        put(into, say(tasks, "is ready", "ist bereit"))
+    } else if state == watch.system.STOPPED {
+        put(into, say(tasks, "is stopped", "ist angehalten"))
+    } else if state == watch.system.OVER {
+        put(into, say(tasks, "is over", "ist zu Ende"))
+    } else {
+        put(into, say(tasks, "sleeps", "schläft"))
+        put(into, whyOf(tasks, thread.*.why))
+        if thread.*.word != 0 {
+            put(into, " 0x")
+            into.*.length = text.appendHex(into.*.bytes, into.*.length, into.*.room, @intCast(usize, thread.*.word))
+        }
+    }
+    if thread.*.processor != watch.system.NO_PROCESSOR {
+        put(into, say(tasks, ", processor ", ", Prozessor "))
+        putNumber(into, @intCast(u64, thread.*.processor))
+    }
+    put(into, ", ")
+    putTime(tasks, into, thread.*.time)
+    put(into, say(tasks, " run", " gelaufen"))
+    if thread.*.ready != 0 {
+        put(into, ", ")
+        putTime(tasks, into, thread.*.ready)
+        put(into, say(tasks, " kept waiting", " warten gelassen"))
+    }
+    if thread.*.turns != 0 {
+        put(into, ", ")
+        putCount(into, thread.*.turns, say(tasks, "turn", "Mal dran"), say(tasks, "turns", "Mal dran"))
+    }
+}
+
+fn whyOf(tasks: *const Tasks, why: u32) -> []const u8 {
+    if why == watch.system.WHY_MEMORY { return say(tasks, " for another thread", ", wartet auf einen anderen Thread") }
+    if why == watch.system.WHY_TIME { return say(tasks, " for a time", " eine Zeit lang") }
+    if why == watch.system.WHY_HANDLES { return say(tasks, " for one of its handles", ", wartet auf eines seiner Handles") }
+    if why == watch.system.WHY_INPUT { return say(tasks, " for input or output", ", wartet auf Ein- oder Ausgabe") }
+    if why == watch.system.WHY_PROCESS { return say(tasks, " for a process's end", ", wartet auf das Ende eines Prozesses") }
+    if why == watch.system.WHY_KERNEL { return say(tasks, " in the kernel", " im Kernel") }
+    return ""
+}

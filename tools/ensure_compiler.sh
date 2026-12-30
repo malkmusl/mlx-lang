@@ -1797,6 +1797,19 @@ keeps_the_raw_boundary() {
     return $ok
 }
 
+# Whether $1 writes the table of a program's block literals (.mlx_tasks,
+# compiler/selfhost/object/task_table.mlx), and takes the calls std's
+# locks tell the Thread Inspector with as calls that keep no borrow
+# (sema/thread_table.mlx, handsBack: std/src/sync/watched.mlx); earlier
+# compilers refuse a program that locks a typed lock (MLX-E6007).
+tells_of_block_literals() {
+    local probe ok=1
+    probe=$(mktemp -d mlx-out/probe.XXXXXX)
+    if "$1" --quiet tests/threads/task_local_mutex_runtime.mlx -o "$probe/run" > /dev/null 2>&1 && grep -q MLXTASKS "$probe/run"; then ok=0; fi
+    rm -rf -- "$probe"
+    return $ok
+}
+
 # Whether $1 forwards a load to a load of its own register class only
 # (tests/559_loads_by_class_runtime.mlx exits 13); older compilers made
 # one value of a float and an integer read from the same bytes one after
@@ -1978,6 +1991,7 @@ probes=(
     "refuses_deadlocks|the deadlock rules: a wait under a guard (MLX-E7016), a lock against the levels (MLX-E7017), a task's wait for another task or thread (MLX-E7018)"
     "captures_views|a view into an owner (\`list.items()\`, \`box.get()\`) captured by a task, the owner standing still until the scope ends (MLX-E6008, MLX-E7006)"
     "keeps_the_frame|a returned address that leads into the function's own frame refused (MLX-E6011), and a struct a \`for\` gives copied out of it"
+    "tells_of_block_literals|the table of a program's block literals (.mlx_tasks), and table T1's rows for what std's locks tell the Thread Inspector"
     "casts_bytes_to_words|@bitCast between bytes in memory and a float, a bool, an enum, an address, an optional or a wide integer (the value, not the bytes' address)"
     "lowers_enum_tags_at_their_type|@intFromEnum lowered as a number of the enum's tag type (an enum(i8)'s -2 below 0)"
     "types_loop_values|a loop used as a value typed where its breaks are (a local of its body, two words, a ?struct) and checked as a loop"

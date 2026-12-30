@@ -252,6 +252,13 @@ crash. `timezone.mlx` (`std.timezone`) gives local time from `$TZ` or
 `/etc/localtime` (TZif files and POSIX rules) and the civil calendar. See
 `docs/reference/stdlib.md`.
 
+`task.mlx` (`std.task`) with `task/` divides work into tasks: `raw.mlx`
+and `pool.mlx` are the pool of threads, `tree.mlx` the scopes, `range.mlx`
+the loops. `task/watch.mlx` with `task/watch/` writes what they do into
+shared memory when the program runs with `MLX_TASKS=1`;
+`sync/watched.mlx` is how the typed locks and the channels tell it, and
+`taskwatch.mlx` (`std.taskwatch`) reads it from another process.
+
 `unicode.mlx` (`std.unicode`) with `unicode/` is Unicode and CLDR's
 locale data in Mlx: `std.unicode.utf` (UTF-8 and UTF-16, no tables),
 `.properties`, `.casing`, `.normalize`, `.breaks`, `.collation` (with

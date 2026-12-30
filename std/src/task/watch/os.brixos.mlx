@@ -1,0 +1,161 @@
+// The memory a watched program shares (../watch.mlx), on brixOS: a memory
+// object, and a listener node /temporary/mlx/tasks/PROGRAM-PID that hands
+// it out (os.mlx is Linux's: a mapped file).
+//
+// Whoever opens the node gets a channel, and over it a handle of the
+// object that has the right to read it and no other: the kernel refuses
+// such a handle a mapping that writes. The node's mode lets the program's
+// own user open it (and the system's user, whom no mode stops); the
+// thread that answers looks at who asks as well. That thread exists in a
+// watched program alone and sleeps in between: nobody who reads makes a
+// thread of the program's do anything.
+const brix = @import("../../../bootstrap/os/brix.mlx")
+const host = @import("../../../bootstrap/os/host.mlx")
+const fs = @import("../../../bootstrap/fs.mlx")
+const text = @import("../../../bootstrap/text.mlx")
+const threads = @import("../../thread.mlx")
+const locals = @import("../local.mlx")
+const names = @import("./names.mlx")
+
+pub const EXTENSION: []const u8 = ""
+pub const DIRECTORY: []const u8 = "/temporary/mlx/tasks"
+// The one byte of the message that brings the handle.
+pub const HERE: u8 = 84
+const ANSWERER_STACK: usize = 65536
+const ANSWERER_ARENA: usize = 1048576
+
+var object: @shared(u32) = 0
+var listener: @shared(u32) = 0
+var path: @shared([384]u8) = undefined
+var pathLength: @shared(usize) = 0
+var user: @shared(u32) = 0
+
+pub fn make(size: usize, name: []const u8) -> usize {
+    if name.length > 256 { return 0 }
+    const made = brix.memoryObject(size)
+    if made < 0 { return 0 }
+    const address = brix.mapObject(@intCast(u32, made), 0, size, brix.Map.WRITE)
+    if address < 0 {
+        _ = brix.close(@intCast(u32, made))
+        return 0
+    }
+    unsafe {
+        const into = @ptrCast([*]u8, &path)
+        object = @intCast(u32, made)
+        user = @intCast(u32, host.userId())
+        var length = text.append(into, 0, 384, DIRECTORY)
+        length = text.append(into, length, 384, "/")
+        length = text.append(into, length, 384, name)
+        length = text.append(into, length, 384, "-")
+        pathLength = text.appendUnsigned(into, length, 384, host.processId())
+    }
+    prune(name)
+    return @bitCast(usize, address)
+}
+
+// The node, and the thread that answers. (Without either the program runs
+// on, and nobody can look.)
+pub fn show() -> void {
+    // (Everybody's directories, where each takes out only what is theirs.)
+    makeShared("/temporary/mlx")
+    makeShared(DIRECTORY)
+    _ = brix.remove(0, own())
+    const heard = brix.listen(0, own(), 0x180)
+    if heard <= 0 { return }
+    unsafe { listener = @intCast(u32, heard) }
+    var begin = threads.Start.default(answer, 0)
+    begin.options.stackSize = ANSWERER_STACK
+    begin.options.arenaSize = ANSWERER_ARENA
+    const called: []const u8 = "watched"
+    var at: usize = 0
+    while at < called.length {
+        begin.options.name[at] = called[at]
+        at += 1
+    }
+    var thread: threads.RawThread = undefined
+    if unsafe { threads.spawnRawInto(begin, &thread) } != threads.Spawned.started {
+        _ = brix.remove(0, own())
+        return
+    }
+    thread.detach()
+}
+
+fn own() -> []const u8 { unsafe { return @ptrCast([*]const u8, &path)[0..pathLength] } }
+
+fn makeShared(directory: []const u8) -> void {
+    if brix.make(0, directory, brix.NodeKind.DIRECTORY, 0x3FF, "") < 0 { return }
+    // (Whatever the program's mask for new files.)
+    _ = brix.nodeSetAt(0, directory, brix.NodeSet.MODE, 0x3FF, 0)
+}
+
+fn answer(argument: usize) -> void {
+    const local = locals.at(locals.mine())
+    const before = locals.mark(local)
+    while hand() { locals.putBack(local, before) }
+}
+
+// One who asks waited for and answered: false when the listener is gone.
+fn hand() -> bool {
+    var hears: u32 = 0
+    unsafe { hears = listener }
+    var items: [1]brix.WaitItem = undefined
+    items[0] = brix.WaitItem.{ .handle = hears, .want = brix.State.READABLE, .seen = 0, .reserved = 0 }
+    const waited = brix.wait(items[0..1], brix.FOREVER)
+    if waited < 0 { return waited == -brix.Status.interrupted }
+    var bytes: [4]u8 = undefined
+    var handles: [1]u32 = [1]u32{ 0 }
+    var sizes: [2]u32 = [2]u32{ 0, 0 }
+    const got = brix.receive(hears, bytes[0..4], handles[0..1], &sizes)
+    if got < 0 { return got == -brix.Status.would_block || got == -brix.Status.interrupted }
+    if sizes[1] != 1 { return true }
+    const asker = handles[0]
+    var peer: brix.Peer = undefined
+    if brix.channelPeer(asker, &peer) >= 0 && (peer.user == 0 || peer.user == unsafe { user }) {
+        const reads = brix.duplicate(unsafe { object }, brix.Rights.READ | brix.Rights.TRANSFER)
+        if reads > 0 {
+            bytes[0] = HERE
+            handles[0] = @intCast(u32, reads)
+            // (One that went away already leaves the handle here.)
+            if brix.send(asker, bytes[0..1], handles[0..1]) < 0 { _ = brix.close(handles[0]) }
+        }
+    }
+    _ = brix.close(asker)
+    return true
+}
+
+pub fn forget(address: usize, size: usize) -> void {
+    unsafe {
+        _ = brix.unmap(address, size)
+        if listener != 0 { _ = brix.close(listener) }
+        _ = brix.close(object)
+        listener = 0
+        object = 0
+    }
+}
+
+// The node goes with the program: nobody would answer there. (A reader
+// that has the object keeps it.)
+pub fn over() -> void { if unsafe { listener } != 0 { _ = brix.remove(0, own()) } }
+
+// Nodes of runs of `name` that are over: a program that was ended leaves
+// its own behind.
+fn prune(name: []const u8) -> void {
+    var room: [64]u8 = undefined
+    _ = text.zeroTerminated(&room, 64, DIRECTORY)
+    const directory = fs.open(&room, 0, 0)
+    if !fs.isValid(directory) { return }
+    const parent = brix.open(0, DIRECTORY, brix.Open.READ, 0)
+    var records: [4096]u8 = undefined
+    var reader = fs.entries(directory, &records, 4096)
+    var entry: fs.Entry = undefined
+    while parent > 0 && fs.nextEntry(&reader, &entry) {
+        const node = entry.name.pointer[0..entry.name.length]
+        const pid = names.pidOf(node, name, EXTENSION)
+        if pid == 0 { continue }
+        const opened = brix.processOpen(@intCast(u32, pid))
+        if opened == -brix.Status.not_found { _ = brix.remove(@intCast(u32, parent), node) }
+        if opened > 0 { _ = brix.close(@intCast(u32, opened)) }
+    }
+    if parent > 0 { _ = brix.close(@intCast(u32, parent)) }
+    _ = fs.close(directory)
+}

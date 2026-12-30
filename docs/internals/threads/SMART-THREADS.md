@@ -873,7 +873,7 @@ Sizes: **small** (a few hundred lines, few files), **medium**, **large**
 | 26 (built: the pool 2026-12-29, `std.task`, Nebula's loops and the ports on it 2026-12-30, the threshold met; not yet run on brixOS; open: the lock's figures for G4) | S3 | the worker pool behind the same API; the speedup threshold | S2, L6b, L7, L8, K3 | large | G3's models stand (G3-MODELS.md) |
 | 27 (built, 2026-12-30: all four parts in one kernel, the tags off; run in QEMU with 1, 4 and 16 processors and as the lean desktop image, not yet on a real machine) | K5b | the kernel's waits off its one lock: wake lists on the objects; the word calls, a yield and the switch they make off the big lock; PCID and flushes of a range; one interrupt for a wide flush | K2c, K3; S3 measured | large | **blocked until G4**: models of the word path, of flushes with PCID and of the idle loop |
 | 28 (built, 2026-12-30) | L12a | tasks read an owner's contents read-only (V12 lifted for owners); beside it hole (e), what is returned into the frame (E6011) | L4, L6a; S3 measured | medium | after a review of its one rule: done (G2-REVIEW.md, "Step 28") |
-| 29 | O1 + L9 | the Thread Inspector's run-time part | S3 | medium | yes |
+| 29 (built, 2026-12-30, not yet run on brixOS) | O1 + L9 | the Thread Inspector's run-time part | S3 | medium | yes |
 | **D** | | **Smart scheduler** | | | |
 | 30 | K2b | `clock_info`: a clock without a call | K1 | small | yes |
 | 31 | K4b | priority classes, placement by topology, the pools' budget (calls 96, 101) | K3, K4a, K2c, K5b | large | yes |
@@ -7891,6 +7891,73 @@ tasks`; `projects/observatory/threads_view.mlx`, which also shows step
 reports and the profiler in step 8, the list in step 11, the static
 view in step 23, the kernel's full accounting in step 31, the lanes in
 O2. Medium.
+
+*Step 29 as built* (2026-12-30, branch `wt-pc-inspect`; RT 6.4 says
+where the code departs from RT 6.1 to 6.3 and why).
+
+- **The program's side**: `std/src/task/watch.mlx` writes, with
+  `task/watch/` (`layout`: the records; `os` and `os.brixos`: the shared
+  memory); `sync/watched.mlx` is how the typed locks, the parking lot, the
+  channels, Lazy, Shared and Frozen tell it. The pool's files (`pool`,
+  `tree`, `waits`, `range`) call it in lines of their own: `if watch.on()
+  { watch.begins(local, job) }`. The program's end is told by std.live's
+  hook after `main`, a crash by the handler, a thread's end by
+  `shared/ends.mlx`.
+- **The reader's side**: `std.taskwatch` (spec/04-stdlib/task.xml,
+  Watching), with `find` and `find.brixos` (the watched programs, the
+  user's processes, a process's threads), `code` (a place's name from the
+  program's file) and `literals` (`.mlx_tasks`). `mlx-codemap tasks
+  [PROGRAM|PID]` is `tools/codemap/tasks.mlx` and `cmd_tasks.mlx`;
+  Observatory's *Threads* is `projects/observatory/threads_view.mlx`, the
+  fourteenth finding, with *Watch threads*, *Color by Task time* and *Lock
+  waits*, and any process's threads.
+- **L9**: `.mlx_tasks` (docs/reference/formats.md; `object/task_table.mlx`)
+  is in no loaded segment: 139 programs without a block literal are byte
+  for byte what they were, and one with literals differs in the section
+  alone. `mlx-codemap crashes` counts the crashes in tasks by the task
+  (`path:line:task`); `tools/check_crash_report.sh` has the case.
+- **What a program without the variable pays**, counted in instructions
+  (`mlx-profile --count`, the trunk of ca8c212fc beside it): a spawn and
+  join on one thread 1,726, 1,675 there; a typed lock taken and given back
+  445, 432 there; a scope opened and closed 296, 275 there. That is a load
+  and a branch at each place: one where a task is spawned, one where it
+  begins, one at its end, one where its record goes back, and one each
+  where a lock is taken and given. Once a program, before its first scope,
+  the environment is read once more (as it is for `MLX_TASK_WORKERS` and
+  `MLX_THREAD_CHECK`): 10 to 14 instructions for each byte of it, 174,000
+  with one of 12 KiB. A program without tasks has none of it, but for the
+  load at its end if it is one that std.live follows.
+- **What one with it pays** (`tests/threads/task_costs.mlx`, the process's
+  processor time for each task, the best of nine rounds, the trunk and
+  this branch in turns on a machine loaded to 30 and more; the trunk,
+  without the variable, with it): a spawn and join on one thread 174, 178
+  and 916 ns; with one worker 343, 355 and 1,770; a thousand spawned and
+  joined by the scope, one worker, 211, 201 and 1,695; three workers 289,
+  197 and 1,454 (that without the variable is no faster than the trunk:
+  so far apart are two runs here). A watched task that does nothing costs
+  five to eight times as much. Tiles of 43 us in a parallel loop: 42 to 44
+  in all three, no difference to be seen. The wall times were too much the
+  machine's to say anything. The shared object is 824 KiB, whatever the
+  program does.
+- **Tests**: 990 (a known tree of tasks, waits and locks, read by another
+  process while it stands: every record, its place, since when, the
+  system's thread list beside it, what is left at the end), 991 (readers
+  of a busy program, some killed while they read: no copy said to be
+  whole is a mixture; without the word's second look the test fails), 992
+  (killed at any moment, crashed in a task, forked, fuller than its
+  tables; mode 0400 and another user refused; its picture written over
+  while it works);
+  `tools/check_codemap_tasks.sh` (the text, a ring of waits, `.mlx_tasks`
+  of a program that does not run); `tools/check_observatory.sh`'s last
+  part (the view, by clicks).
+- **Not shown to hold**: nothing of it has run on brixOS (it compiles:
+  std, 992, `mlx-codemap`, Observatory). On Linux "a reader cannot write into it" holds for
+  what maps it as `std.taskwatch` does and for other users, not for a
+  process of the same user that changes the file's mode: that one can
+  spoil the picture (no number in it leads the program or a reader out of
+  its tables, 992) and end the program by cutting the file short. A ring
+  is looked for along the first holder that waits itself, so one through
+  the second reader of a RwLock is not found.
 
 ### 4.5 Phases D and E (steps 30 to 34)
 

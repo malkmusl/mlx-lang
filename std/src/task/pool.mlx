@@ -31,6 +31,8 @@ const crash = @import("../crash.mlx")
 const diagnostics = @import("../diagnostics.mlx")
 const checks = @import("./checks.mlx")
 const work_ = @import("./work.mlx")
+const watch = @import("./watch.mlx")
+const watching = @import("./watch/layout.mlx")
 const heap = @import("../heap.mlx")
 const ends = @import("../shared/ends.mlx")
 const time = @import("../../bootstrap/time.mlx")
@@ -144,6 +146,7 @@ fn prepare() -> void {
         if workers == 0 { workers = fromEnvironment("MLX_TASK_WORKERS") }
         if workers == 0 { workers = if allowed > 1 { allowed - 1 } else { 1 } }
         checks.begin(fromEnvironment("MLX_THREAD_CHECK") != 0)
+        watch.start(fromEnvironment("MLX_TASKS") != 0, workers, allowed, tree.shownOf)
         ends.atForks(aroundFork)
         if @atomicLoad(usize, &retireAfter, monotonic) == 0 { @atomicStore(usize, &retireAfter, RETIRE_AFTER, monotonic) }
         // (With one processor a spin only keeps from running whoever it
@@ -252,6 +255,7 @@ fn aroundFork(moment: u32) -> void {
     var signals: usize = 0
     var worker = false
     if moment == threads.FORK_CHILD {
+        watch.forked()
         const address = locals.mine()
         worker = address != 0 && locals.at(address).*.worker != 0
         if worker { signals = ownerOf(locals.at(address).*.owner).*.signals }
@@ -435,6 +439,7 @@ fn start() -> bool {
     }
     if !startThread(index) {
         owner.*.live = 0
+        if watch.on() { watch.refused() }
         _ = @atomicRmw(u32, &refusals, add, 1, monotonic)
         unsafe { refusedAt = time.monotonicNanoseconds() }
         return false
@@ -553,13 +558,18 @@ fn work(index: usize) -> void {
     system.workersSignals(owner.*.signals)
     local.*.worker = 1
     local.*.owner = @intFromPtr(owner)
+    if watch.on() { watch.workerBegins(local, owner.*.number) }
     const base = locals.mark(local)
     // (Counted among the searchers here, and at each turn's start.)
     while true {
         var entry = stealAny(owner, true)
         if entry == deques.NONE { entry = spin(owner) }
         if entry == deques.NONE {
-            if rest(local, owner, base) { continue }
+            if watch.on() { watch.rests(local) }
+            if rest(local, owner, base) {
+                if watch.on() { watch.looks(local) }
+                continue
+            }
             break
         }
         const job = jobs.named(entry)
@@ -694,6 +704,7 @@ fn retire(owner: *Owner) -> bool {
 fn atWorkersEnd(local: *Local, base: usize) -> void {
     if local.*.peak > base + KEEP_TOUCHED { giveBack(local, base) }
     local.*.owner = 0
+    if watch.on() { watch.workerEnds() }
     _ = @atomicRmw(u32, &retirements, add, 1, monotonic)
     words.lockWord(&stack)
     unsafe { running -= 1 }
@@ -735,6 +746,7 @@ blocking(kernel) fn execute(local: *Local, job: *Job, how: u8) -> void {
     job.*.how = how
     const scope = tree.at(job.*.scope)
     if tree.isCancelled(scope) || tree.late(scope) {
+        if watch.on() { watch.dropped(job) }
         discard(job)
         finish(job, jobs.CANCELLED)
         return
@@ -754,6 +766,7 @@ blocking(kernel) fn execute(local: *Local, job: *Job, how: u8) -> void {
         job.*.ranOn = @intCast(u16, owner.*.number)
         owner.*.ran +%= 1
     }
+    if watch.on() { watch.begins(local, job) }
     const before = locals.mark(local)
     const mistake = unsafe { job.*.run(job.*.context, job.*.result) }
     const after = locals.mark(local)
@@ -766,7 +779,9 @@ blocking(kernel) fn execute(local: *Local, job: *Job, how: u8) -> void {
     local.*.job = outerJob
     local.*.loop = outerLoop
     local.*.scope = outerScope
-    finish(job, outcome(job, mistake, told != 0))
+    const end = outcome(job, mistake, told != 0)
+    if watch.on() { watch.ended(@intFromPtr(local), job, end) }
+    finish(job, end)
 }
 
 // As execute, on a foreign thread: std knows no place for what it would
@@ -775,11 +790,14 @@ blocking(kernel) fn executeForeign(job: *Job) -> void {
     job.*.how = jobs.INLINE
     const scope = tree.at(job.*.scope)
     if tree.isCancelled(scope) || tree.late(scope) {
+        if watch.on() { watch.dropped(job) }
         discard(job)
         finish(job, jobs.CANCELLED)
         return
     }
-    finish(job, outcome(job, unsafe { job.*.run(job.*.context, job.*.result) }, false))
+    const end = outcome(job, unsafe { job.*.run(job.*.context, job.*.result) }, false)
+    if watch.on() { watch.ended(0, job, end) }
+    finish(job, end)
 }
 
 // The end state of a job whose function returned `mistake`. An error of a
@@ -806,7 +824,7 @@ blocking(kernel) fn discard(job: *Job) -> void {
 // record is still this thread's then.)
 fn finish(job: *Job, end: u32) -> void {
     const word = &job.*.state
-    if job.*.kept != 0 {
+    if job.*.taken == jobs.KEPT {
         endKept(job)
         return
     }
@@ -889,6 +907,7 @@ blocking(join) fn parkOn(local: *Local, job: *Job) -> void {
     var deadline = scope.*.deadline
     lookForStrays()
     if @atomicLoad(u16, &job.*.ranOn, monotonic) == jobs.ELSEWHERE && !jobs.ended(@atomicLoad(u32, &job.*.state, acquire)) { mistaken(ELSEWHERE) }
+    if watch.on() { watch.waitsFor(local, job) }
     beginBlock(local)
     while true {
         const seen = @atomicLoad(u32, &job.*.state, acquire)
@@ -898,6 +917,7 @@ blocking(join) fn parkOn(local: *Local, job: *Job) -> void {
         if deadline != 0 && tree.late(scope) { deadline = 0 }
     }
     endBlock(local)
+    if watch.on() { watch.goesOn(local) }
 }
 
 // The thread of `local` is about to wait in the kernel, or parks in a
@@ -945,6 +965,7 @@ fn ownRecord(owner: usize, what: *const jobs.Work, scope: *Scope, parent: u32) -
 }
 
 fn giveRecord(job: *Job) -> void {
+    if job.*.shown != 0 { watch.released(job) }
     const slab = @intCast(usize, job.*.slab)
     if slab != COMMON {
         jobs.release(&ownerAt(slab).*.slab, job)
@@ -964,6 +985,7 @@ pub fn spawn(scope: *Scope, what: *const jobs.Work, site: usize) -> *Job {
         const job = record(0, what, scope, 0)
         job.*.site = site
         link(scope, job)
+        if watch.on() { watch.spawned(0, job, what.*.contextSize, watching.SPAWNED) }
         jobs.publish(job, jobs.RUNNING)
         executeForeign(job)
         return job
@@ -975,6 +997,7 @@ pub fn spawn(scope: *Scope, what: *const jobs.Work, site: usize) -> *Job {
     job.*.site = site
     link(scope, job)
     if what.*.reads != 0 { job.*.reads = locals.mark(local) }
+    if watch.on() { watch.spawned(address, job, what.*.contextSize, watching.SPAWNED) }
     if owner == 0 || tree.isCancelled(scope) {
         jobs.publish(job, jobs.RUNNING)
         execute(local, job, jobs.INLINE)
@@ -1029,6 +1052,7 @@ pub fn release(scope: *Scope, job: *Job) -> void {
 
 blocking(kernel) fn dropResult(job: *Job) -> void {
     if job.*.dropResult == 0 || job.*.taken != 0 || @atomicLoad(u32, &job.*.state, monotonic) != jobs.DONE { return }
+    if watch.on() { watch.unread(job) }
     unsafe { @ptrFromInt(jobs.Drop, job.*.dropResult)(work_.placeOf(job.*.result)) }
 }
 
@@ -1099,7 +1123,8 @@ pub fn push(kept: *Kept, what: *const jobs.Work, site: usize) -> void {
         const job = jobs.at(address)
         job.*.slab = @intCast(u16, COMMON)
         job.*.site = site
-        job.*.kept = 1
+        job.*.taken = jobs.KEPT
+        if watch.on() { watch.spawned(locals.mine(), job, what.*.contextSize, watching.SPAWNED) }
         jobs.publish(job, jobs.QUEUED)
         queued = deques.push(&owner.*.deque, jobs.entryOf(job))
     }
@@ -1135,7 +1160,11 @@ fn endKept(job: *Job) -> void {
 pub blocking(join) fn closeKept(kept: *Kept) -> void {
     while true {
         const left = @atomicLoad(u32, &kept.*.left, acquire)
-        if left == 0 { return }
+        if left == 0 {
+            // (No thread's scope, so none is back in another one.)
+            if kept.*.scope.shown != 0 { watch.closed(@intCast(u32, kept.*.scope.shown), 0, 0) }
+            return
+        }
         if !isHere(kept) { mistaken(ELSEWHERE) }
         sleepOn(&kept.*.left, left)
     }
@@ -1175,6 +1204,7 @@ pub inline fn wanted(owner: usize) -> bool {
 pub fn pushHalf(local: *Local, owner: usize, scope: *Scope, what: *const jobs.Work) -> usize {
     const address = ownRecord(owner, what, scope, if local.*.job == 0 { 0 } else { jobs.at(local.*.job).*.index })
     if address == 0 { return 0 }
+    if watch.on() { watch.spawned(@intFromPtr(local), jobs.at(address), what.*.contextSize, watching.PIECE) }
     jobs.publish(jobs.at(address), jobs.QUEUED)
     offer(local, ownerOf(owner), jobs.at(address))
     return address

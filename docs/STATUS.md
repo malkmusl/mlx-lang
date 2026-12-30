@@ -2088,6 +2088,31 @@ step 25. std.io, std.fs and `std.time.sleepNanoseconds` in a
 task do not end with its scope. The frozen objects' read-only pages of the
 debug runs.
 
+## Smart Threads, phase C: step 29, O1 + L9, the Thread Inspector
+
+docs/internals/threads/SMART-THREADS.md 4.4, step 29 ("Step 29 as
+built"), SMART-RUNTIME.md 6.4, 2026-12-30. **Run on the Linux host only**:
+std's part, `mlx-codemap` and Observatory compile for brixOS and have not
+run there.
+
+- `MLX_TASKS=1 PROGRAM` shows its threads, scopes, tasks, waits and typed
+  locks to its user's other processes while it runs, in shared memory
+  (brixOS: a memory object behind `/temporary/mlx/tasks/PROGRAM-PID`;
+  Linux: a file below `$XDG_RUNTIME_DIR/mlx/tasks`). `std.taskwatch` reads
+  it and stops nobody.
+- `mlx-codemap tasks [PROGRAM|PID]`; Observatory's *Threads*, *Watch
+  threads*, *Color by Task time* and *Lock waits*, and the threads of any
+  process. `mlx-codemap crashes` counts by the task.
+- mlx4 writes `.mlx_tasks`: a program's block literals with their
+  captures (docs/reference/formats.md).
+- Tests 990 to 992, `tools/check_codemap_tasks.sh`,
+  `tools/check_crash_report.sh`, `tools/check_observatory.sh`.
+
+**What is not there.** Per-processor lanes (the kernel's trace of its
+switches, O2), priorities, energy, domains and why a task ran where it ran
+(steps 31 to 33), what `mlx-codemap threads` is to say of a task's body
+(step 23). `.mlx_tasks` in programs mlx-ld links and in those for aarch64.
+
 ## brixOS kernel: the graphics card's power (stage 8, RX 580)
 
 Nothing of this section has run on the real card yet: it is built and

@@ -606,6 +606,10 @@
 #                                       forks
 #   tests/961_task_pool_straits_runtime.mlx  a stopped thief, deep stacks, no
 #                                       memory
+#   tests/990_task_watch_runtime.mlx    a program's tasks as another process
+#   tests/991_task_watch_readers_runtime.mlx  sees them (MLX_TASKS=1,
+#   tests/992_task_watch_ends_runtime.mlx  std.taskwatch): the picture, its
+#                                       readers, how programs end
 #   tests/962_task_pool_storm_runtime.mlx  everything at once, and the
 #                                       process's end in it
 #   tests/963_task_deque_runtime.mlx    the pool's deque under thieves
@@ -1021,6 +1025,9 @@ run 981_tuple_and_error_union_places_runtime "a tuple and an error union in memo
 run 982_assignment_keeps_the_place_runtime "an assignment to a local struct, array, union or optional writes the place its address, a slice of it or a method's receiver was taken of; undefined assigned writes nothing, and handed on it is a place"
 run 983_errdefer_runtime "an errdefer runs when an error leaves its block for the caller, through try, a returned error and a returned union that holds one, in its turn among the defers and automatic drops, and on no other way; in functions, methods, block literals and the bodies of tasks (tests/run_errdefer.sh has what is refused)"
 run 985_returned_addresses_runtime "literals, slices of copies and handed-back addresses returned stay whole after the frame is gone; a struct a for gives comes back whole from the loop, alone, as an error union's payload and in a tuple (tests/run_ownership.sh has what is refused, MLX-E6011)"
+run 990_task_watch_runtime "a program's tasks as another process sees them (MLX_TASKS=1, std.taskwatch): a known tree of scopes and tasks, who runs each and where it was spawned, by function; the join, the kernel wait, the lock with its holder and the channel that others wait for, since when; the system's own thread list agreeing; the end's counts, the longest time a lock was held, items lost with their channel; without the variable nothing"
+run 991_task_watch_readers_runtime "readers of a busy program's tasks: every copy of a record that is said to be whole fits together, readers killed while they read, the program's sums right"
+run 992_task_watch_ends_runtime "the picture of a program that is killed at any moment, that crashes in a task, that forks, that has more tasks and scopes than the tables hold; what it left taken away by the next; written over by a process that took the right while the program works on; its user reads it and may not write it, another user neither"
 run 910_resonance_system_runtime "what resonance asks of the system it runs on (projects/desktop/audio/system.mlx) through the loop it runs on (dbus.loop), built for the host: a period timer readable by its token and not before its period; however the reads fall, what it says it fired adds up to the periods that passed by the clock (none early, none lost, a pause of several periods caught up in one read); what fired before timerTaken dropped; two timers apart; closed, nothing wakes the loop; no period no timer, a period past the clock's end one that never comes; INT and TERM on the stop handle, each said once; who holds something the process that has it open, by its name from /proc, cut to the room given, nobody what nobody has; ALSA's cards and PulseAudio apps Linux's"
 run 786_compositor_lock_hotkey_runtime "the compositor's lock hotkey under keyboard-shortcuts-inhibit (windows.mlx, keyboardKey, built for the host): a window that took the hotkeys gets Super and the other hotkeys, the lock hotkey still runs the locker and does not reach the window, Super does not stay held; without an inhibitor as ever"
 run 890_card_canvas_kernels_runtime "Voyager's card canvas's kernels (projects/webkit/port/mlx/card), compiled by our Vulkan driver's shader compiler and run in the interpreter of the card's words, word for word the processor's reference: the sprite for every alpha, the quad through maps at chance with edges, masks and matrices, the blur against three boxes run"
