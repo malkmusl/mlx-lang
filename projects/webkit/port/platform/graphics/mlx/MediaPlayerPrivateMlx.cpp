@@ -246,9 +246,25 @@ static const MediaTime& frameSlack()
 // pictures come out in time, by no more than this (seconds).
 static constexpr double longestLead = 0.5;
 
+// How long a decoder is kept that decodes nothing (its player does not
+// play, or nobody sees it), and what all the players that do not play may
+// hold of decoded pictures meanwhile.
+static constexpr Seconds standingTime { 1.5_s };
+static constexpr size_t standingBytes = 64 * 1024 * 1024;
+// A video that a canvas took a picture of is decoded for so long after.
+static constexpr Seconds paintedTime { 2_s };
+// paint() waits this long for a picture that is on its way.
+static constexpr Seconds paintWait { 250_ms };
+// A video that is seen again decodes what it left out for so long without
+// showing anything; then what comes is shown, late as it is.
+static constexpr Seconds catchUpTime { 1_s };
+// The samples kept from a key picture on.
+static constexpr size_t keptSamples = 4000;
+
 // The memory of the pictures shown, used again from picture to picture:
 // a 1080p one is 8 MB, which a mapping of its own would have to be
-// faulted in for each time.
+// faulted in for each time. One is kept for the next picture: with the
+// one on the screen no more than two are in use.
 class FrameMemory final : public ThreadSafeRefCounted<FrameMemory> {
 public:
     static Ref<FrameMemory> create(size_t size) { return adoptRef(*new FrameMemory(size)); }
@@ -281,7 +297,7 @@ public:
     }
 
     // No other picture comes: the last one, which a player that ended or
-    // stands keeps on show, holds its own memory and not that of four.
+    // stands keeps on show, holds its own memory and not another's too.
     void close()
     {
         Vector<void*> free;
@@ -304,7 +320,7 @@ private:
     {
         {
             Locker locker { m_lock };
-            if (!m_closed && m_free.size() < 4) {
+            if (!m_closed && m_free.isEmpty()) {
                 m_free.append(bytes);
                 return;
             }
@@ -426,12 +442,25 @@ struct MediaPlayerPrivateMlx::VideoDecoding {
     uint32_t kind { 0 };
     bool decoderTried { false };
     bool unsupported { false };
-    // The GPU's decoder gave no picture back.
+    // The GPU's decoder gave no picture back; it was left for the CPU's.
     bool failed { false };
+    bool leftGPU { false };
+    // Its share of the decoders' threads is the larger one.
+    bool first { false };
     std::array<Frame, 64> slots;
-    // The samples since the last key picture, while the GPU decodes: what
-    // the CPU's decoder begins with when the GPU's fails.
+    // The samples since the last key picture (none when they were too
+    // many: lostSync): what the decoder begins with that comes in place
+    // of another, the CPU's for a GPU's that fails, and a new one when
+    // the video is seen again.
     Vector<Ref<MediaSampleMlx>> sinceSync;
+    bool lostSync { false };
+    // Nobody sees the video, since when: nothing is decoded.
+    bool asleep { false };
+    MonotonicTime asleepSince;
+    unsigned unseen { 0 };
+    // Seen again, since when: pictures of times gone by are not shown.
+    bool catchingUp { false };
+    MonotonicTime wokenAt;
     // The last picture given out but not shown, for being before the
     // seek's target.
     std::optional<uint32_t> skippedSlot;
@@ -439,11 +468,17 @@ struct MediaPlayerPrivateMlx::VideoDecoding {
     // come out in time: the decoder gives them in their order, some
     // pictures after each was decoded.
     double lead { 0 };
+    // When a video far behind may look for a key picture ahead again.
+    MonotonicTime nextLookAhead;
     MediaTime lastShownTime { MediaTime::invalidTime() };
     MonotonicTime lastShown;
-    FloatSize shownSize;
+    IntSize shownSize;
     RefPtr<FrameMemory> memory;
-    // For the trace: pictures decoded and read, and the time they took.
+    // For the trace: pictures decoded and read, and the time they took;
+    // of those left out for time's sake, how many were not decoded, and
+    // how many were decoded without their loop filter.
+    unsigned undecoded { 0 };
+    unsigned unfiltered { 0 };
     unsigned decodes { 0 };
     unsigned reads { 0 };
     Seconds decodeTime;
@@ -452,11 +487,14 @@ struct MediaPlayerPrivateMlx::VideoDecoding {
     unsigned traced { 0 };
 };
 
+std::atomic<unsigned> MediaPlayerPrivateMlx::s_players;
+
 MediaPlayerPrivateMlx::MediaPlayerPrivateMlx(MediaPlayer* player)
     : m_player(player)
     , m_logger(Logger::create(this))
 {
     m_weakThis = WeakPtr { *this };
+    ++s_players;
 #if USE(COORDINATED_GRAPHICS)
     m_layerProxy = CoordinatedPlatformLayerBufferProxy::create();
 #endif
@@ -465,6 +503,7 @@ MediaPlayerPrivateMlx::MediaPlayerPrivateMlx(MediaPlayer* player)
 MediaPlayerPrivateMlx::~MediaPlayerPrivateMlx()
 {
     cancelLoad();
+    --s_players;
 }
 
 void MediaPlayerPrivateMlx::load(const String& urlString)
@@ -934,16 +973,111 @@ std::optional<VideoFrameMetadata> MediaPlayerPrivateMlx::videoFrameMetadata()
     metadata.presentedFrames = shown;
     Locker locker { m_frameLock };
     if (m_lastFrame) {
-        metadata.width = m_lastFrame->size().width();
-        metadata.height = m_lastFrame->size().height();
+        metadata.width = m_lastNaturalSize.width();
+        metadata.height = m_lastNaturalSize.height();
         metadata.mediaTime = m_lastFrameTime.toDouble();
     }
     return metadata;
 }
 
+// ---- Who sees it ----
+
+// (A video that is not in the page at all has no viewport it is near: its
+// first picture is shown all the same, what a canvas takes of it later
+// makes it seen.)
+bool MediaPlayerPrivateMlx::isSeen() const
+{
+    if (m_apart.load() || MonotonicTime::now() - m_paintedAt.load() < paintedTime)
+        return true;
+    if (!m_pageVisible.load())
+        return false;
+    return m_gathering.load() || (m_nearViewport.load() && !m_boxEmpty.load() && !m_hidden.load());
+}
+
+// A thread that waits looks again.
+void MediaPlayerPrivateMlx::sightChanged()
+{
+    {
+        Locker locker { m_lock };
+        m_condition.notifyAll();
+    }
+    if (m_parked && m_behindSight.load() && isSeen())
+        showAgain();
+}
+
 void MediaPlayerPrivateMlx::setPageIsVisible(bool visible)
 {
-    m_pageVisible = visible;
+    if (m_pageVisible.exchange(visible) != visible)
+        sightChanged();
+}
+
+void MediaPlayerPrivateMlx::setViewportVisibility(ViewportVisibility visibility)
+{
+    bool apart = visibility == ViewportVisibility::VisibleInFullscreen || visibility == ViewportVisibility::VisibleInPictureInPicture;
+    bool changed = m_apart.exchange(apart) != apart;
+    bool near = visibility != ViewportVisibility::NotVisible;
+    changed |= m_nearViewport.exchange(near) != near;
+    if (changed)
+        sightChanged();
+}
+
+void MediaPlayerPrivateMlx::setPresentationSize(const IntSize& size)
+{
+    if (m_boxEmpty.exchange(size.isEmpty()) != size.isEmpty())
+        sightChanged();
+}
+
+void MediaPlayerPrivateMlx::setGathering(bool gathering)
+{
+    if (m_gathering.exchange(gathering) != gathering)
+        sightChanged();
+}
+
+bool MediaPlayerPrivateMlx::setSight(const Sight& sight)
+{
+    m_fillsWindow = sight.fillsWindow;
+    m_drawnSize = static_cast<uint64_t>(std::max(0, sight.drawn.width())) << 32 | static_cast<uint32_t>(std::max(0, sight.drawn.height()));
+    if (!sight.hidden) {
+        m_hiddenSince = std::nullopt;
+        if (m_hidden.exchange(false))
+            sightChanged();
+        return false;
+    }
+    if (m_hidden.load())
+        return false;
+    auto now = MonotonicTime::now();
+    if (!m_hiddenSince)
+        m_hiddenSince = now;
+    if (now - *m_hiddenSince < hiddenWait())
+        return true;
+    m_hidden = true;
+    sightChanged();
+    return false;
+}
+
+bool MediaPlayerPrivateMlx::hasPicture() const
+{
+    Locker locker { m_frameLock };
+    return m_lastFrame;
+}
+
+// The picture at the clock's time anew, for a player that stands and gave
+// its decoder back: as a seek to where it is.
+void MediaPlayerPrivateMlx::showAgain()
+{
+    unpark();
+    {
+        Locker locker { m_lock };
+        if (m_playing || m_waitingForTarget)
+            return;
+        goTo(m_clockBase);
+    }
+#if ENABLE(MEDIA_SOURCE)
+    if (m_mediaSource)
+        m_mediaSource->reenqueueMediaForTime(currentTime());
+#endif
+    startThreads();
+    becomeIdle();
 }
 
 void MediaPlayerPrivateMlx::play()
@@ -1086,9 +1220,36 @@ void MediaPlayerPrivateMlx::paint(GraphicsContext& context, const FloatRect& rec
 {
     if (!hasVideo())
         return;
+    // (A canvas, or a picture of the page: the page's own layer has the
+    // pictures from show().)
+    auto now = MonotonicTime::now();
+    m_paintedAt = now;
+    auto wanted = context.getCTM().mapRect(rect).size();
+    auto isSmall = [&] {
+        return m_lastFrame && m_lastFrame->size() != m_lastNaturalSize && (wanted.width() > m_lastFrame->size().width() || wanted.height() > m_lastFrame->size().height());
+    };
     RefPtr<NativeImage> frame;
+    bool waits = m_behindSight.load();
+    bool small = false;
     {
         Locker locker { m_frameLock };
+        small = isSmall();
+        frame = m_lastFrame;
+    }
+    auto drawn = m_drawnSize.load();
+    if (wanted.width() > static_cast<uint32_t>(drawn >> 32) || wanted.height() > static_cast<uint32_t>(drawn))
+        m_wholeUntil = now + paintedTime;
+    if (frame && (waits || small)) {
+        // A picture nobody waited for is behind the clock, and one read
+        // for a small box has too few pixels: the right one is awaited,
+        // for no longer than the page may stand.
+        if (paused() && (small || m_parked))
+            showAgain();
+        else
+            sightChanged();
+        Locker locker { m_frameLock };
+        while ((m_behindSight.load() || isSmall()) && MonotonicTime::now() < now + paintWait)
+            m_frameCondition.waitUntil(m_frameLock, now + paintWait);
         frame = m_lastFrame;
     }
     if (frame) {
@@ -1268,9 +1429,6 @@ void MediaPlayerPrivateMlx::stopThreads()
 
 // ---- Players that do not play ----
 
-// The players that do not play and yet keep their decoder.
-static constexpr size_t idleLimit = 3;
-
 // The one that stands longest first.
 Vector<MediaPlayerPrivateMlx*>& MediaPlayerPrivateMlx::idlePlayers()
 {
@@ -1282,15 +1440,39 @@ void MediaPlayerPrivateMlx::becomeIdle()
 {
     idlePlayers().removeFirst(this);
     idlePlayers().append(this);
+    m_idleSince = MonotonicTime::now();
     parkIdlePlayers();
 }
 
+// Those that stand for standingTime, and before that the ones that stand
+// longest while all together hold more than standingBytes. (One that is
+// still to show a picture is looked at when it did: firstFrameDone.)
 void MediaPlayerPrivateMlx::parkIdlePlayers()
 {
     auto players = idlePlayers();
     players.removeAllMatching([](auto* player) { return !player->canPark(); });
-    for (size_t index = 0; index + idleLimit < players.size(); ++index)
-        players[index]->park();
+    size_t held = 0;
+    for (auto* player : players)
+        held += player->m_decoderBytes.load();
+    auto now = MonotonicTime::now();
+    std::optional<Seconds> next;
+    for (auto* player : players) {
+        auto left = player->m_idleSince + standingTime - now;
+        if (left > 0_s && held <= standingBytes) {
+            next = std::min(next.value_or(left), left);
+            continue;
+        }
+        held -= std::min(held, player->m_decoderBytes.load());
+        player->park();
+    }
+    static bool waits;
+    if (!next || waits)
+        return;
+    waits = true;
+    RunLoop::mainSingleton().dispatchAfter(*next + 10_ms, [] {
+        waits = false;
+        parkIdlePlayers();
+    });
 }
 
 // Whether it has threads to give back, and nothing is asked of them (a
@@ -1361,22 +1543,26 @@ RefPtr<MediaSampleMlx> MediaPlayerPrivateMlx::nextSample(Stream& stream, bool& e
     return nullptr;
 }
 
-// A thread's next sample, waited for: null at the stream's end (`ended`)
-// or when the thread is to end.
-RefPtr<MediaSampleMlx> MediaPlayerPrivateMlx::takeSample(Stream& stream, unsigned& generation, bool& ended)
+// A thread's next sample, waited for. (`dozes`: the video's thread, with
+// samples it did not decode.)
+auto MediaPlayerPrivateMlx::takeSample(Stream& stream, unsigned& generation, RefPtr<MediaSampleMlx>& sample, bool dozes) -> Taken
 {
-    ended = false;
     bool told = false;
     Locker locker { m_lock };
     while (true) {
         if (m_threadsShouldExit)
-            return nullptr;
+            return Taken::Nothing;
+        if (dozes && stream.generation == generation && isSeen())
+            return Taken::Sight;
         bool wanted = m_playing || (m_showFrame && &stream == &m_video);
         if (wanted && stream.track && !stream.ended && !m_waitingForTarget) {
             generation = stream.generation;
-            RefPtr sample = nextSample(stream, ended);
-            if (sample || ended)
-                return sample;
+            bool ended = false;
+            sample = nextSample(stream, ended);
+            if (sample)
+                return Taken::Sample;
+            if (ended)
+                return Taken::End;
             // Nothing to play: the element looks at what is buffered (and
             // waits) now, not at its next look.
             if (m_clockRunning && !told) {
@@ -1425,22 +1611,30 @@ void MediaPlayerPrivateMlx::streamEnded(Stream& stream, unsigned generation)
 void MediaPlayerPrivateMlx::checkEnded()
 {
     auto total = duration();
+    RefPtr player = m_player.get();
+    // One that begins again at once goes on playing: the element seeks to
+    // the start, and would take a player that stands for one that was
+    // paused.
+    bool loops = player && player->isLooping();
     {
         Locker locker { m_lock };
         if (!m_playing || (m_audio.track && !m_audio.ended) || (m_video.track && !m_video.ended))
             return;
         MEDIA_TRACE("ended, %u frames shown, %u dropped", m_shownFrames.load(), m_droppedFrames.load());
         stopClock();
-        m_playing = false;
+        loops = loops && m_rate > 0;
+        m_playing = loops;
         if (total.isValid() && !total.isPositiveInfinite())
             m_clockBase = total;
         m_condition.notifyAll();
     }
     m_ended = true;
-    if (RefPtr player = m_player.get()) {
+    if (player)
         player->timeChanged();
+    if (loops)
+        return;
+    if (player)
         player->playbackStateChanged();
-    }
     becomeIdle();
     MediaSessionMlx::singleton().playbackChanged();
 }
@@ -1451,10 +1645,9 @@ void MediaPlayerPrivateMlx::audioLoop()
 {
     AudioDecoding audio;
     while (true) {
-        bool ended = false;
         unsigned generation = 0;
-        RefPtr sample = takeSample(m_audio, generation, ended);
-        if (!sample && !ended)
+        RefPtr<MediaSampleMlx> sample;
+        if (takeSample(m_audio, generation, sample) == Taken::Nothing)
             break;
         if (generation != audio.generation) {
             audio.generation = generation;
@@ -1707,15 +1900,22 @@ void MediaPlayerPrivateMlx::videoLoop()
 {
     VideoDecoding video;
     while (true) {
-        bool ended = false;
-        unsigned generation = 0;
-        RefPtr sample = takeSample(m_video, generation, ended);
-        if (!sample && !ended)
+        unsigned generation = video.generation;
+        RefPtr<MediaSampleMlx> sample;
+        auto taken = takeSample(m_video, generation, sample, video.asleep && !video.lostSync);
+        if (taken == Taken::Nothing)
             break;
+        if (taken == Taken::Sight) {
+            wake(video);
+            continue;
+        }
         if (generation != video.generation) {
             discardFrames(video);
             video.generation = generation;
             video.sinceSync.clear();
+            video.lostSync = false;
+            video.asleep = false;
+            video.catchingUp = false;
             video.skippedSlot = std::nullopt;
             video.lead = 0;
             video.lastShownTime = MediaTime::invalidTime();
@@ -1726,19 +1926,139 @@ void MediaPlayerPrivateMlx::videoLoop()
         }
         // The pictures still held for reordering (and, on the CPU's
         // decoder, being decoded) come out at the end.
-        if (video.stream) {
+        if (video.stream && !video.asleep) {
             mlxweb_media_h264_flush(video.stream);
             presentDueFrames(video);
             presentLastFrame(video);
         }
         streamEnded(m_video, generation);
     }
-    if (video.decoder)
-        mlxweb_video_close(video.decoder);
+    closeVideoDecoder(video);
     if (video.stream)
         mlxweb_media_h264_destroy(video.stream);
-    if (video.memory)
-        video.memory->close();
+}
+
+// Whether the samples need not be decoded: nobody sees the video, which
+// plays and has a picture to stand for it meanwhile. (One that stands
+// shows the picture it was sought at: a script may look at it any time.)
+bool MediaPlayerPrivateMlx::canDoze()
+{
+    if (isSeen() || !hasPicture())
+        return false;
+    Locker locker { m_lock };
+    return m_playing;
+}
+
+void MediaPlayerPrivateMlx::keepSample(VideoDecoding& video, MediaSampleMlx& sample)
+{
+    if (sample.isSync()) {
+        video.sinceSync.clear();
+        video.lostSync = false;
+    } else if (video.sinceSync.size() >= keptSamples) {
+        video.sinceSync.clear();
+        video.lostSync = true;
+    }
+    if (!video.lostSync)
+        video.sinceSync.append(sample);
+}
+
+// A sample nobody sees the picture of: its time waited for, as if it were
+// shown, and the decoder given back when that goes on. Comes back early
+// when the video is seen again.
+void MediaPlayerPrivateMlx::doze(VideoDecoding& video, MediaSampleMlx& sample)
+{
+    if (!video.asleep) {
+        video.asleep = true;
+        video.asleepSince = MonotonicTime::now();
+        video.unseen = 0;
+        video.catchingUp = false;
+        discardFrames(video);
+        video.skippedSlot = std::nullopt;
+        MEDIA_TRACE("nobody sees the video from %.3f s on: it is not decoded", sample.presentationTime().toDouble());
+    }
+    ++video.unseen;
+    auto time = sample.presentationTime();
+    while (true) {
+        {
+            Locker locker { m_lock };
+            if (m_video.generation != video.generation)
+                return;
+            m_behindSight = true;
+            firstFrameDone();
+            while (true) {
+                if (m_threadsShouldExit || m_video.generation != video.generation || (!video.lostSync && isSeen()))
+                    return;
+                if (m_clockRunning && time <= clockTime() + frameSlack())
+                    return;
+                auto wait = 250_ms;
+                if (m_clockRunning)
+                    wait = std::clamp(Seconds((time - clockTime()).toDouble() / std::max(m_rate, 0.0625)), 2_ms, wait);
+                if (video.decoder) {
+                    auto left = video.asleepSince + standingTime - MonotonicTime::now();
+                    if (left <= 0_s)
+                        break;
+                    wait = std::min(wait, left);
+                } else if (!m_clockRunning) {
+                    m_condition.wait(m_lock);
+                    continue;
+                }
+                m_condition.waitFor(m_lock, wait);
+            }
+        }
+        MEDIA_TRACE("its decoder ends: it was not seen for %.1f s", standingTime.seconds());
+        closeVideoDecoder(video);
+    }
+}
+
+// The video is seen again: decoded from the last key picture on, and
+// shown from the clock's time on.
+void MediaPlayerPrivateMlx::wake(VideoDecoding& video)
+{
+    video.asleep = false;
+    video.lead = 0;
+    video.skippedSlot = std::nullopt;
+    auto samples = std::exchange(video.sinceSync, { });
+    bool ended = false;
+    {
+        Locker locker { m_lock };
+        if (m_video.generation != video.generation)
+            return;
+        ended = m_video.ended;
+        MEDIA_TRACE("the video is seen again at %.3f s: %u pictures were not decoded, %zu lie behind the last key picture", clockTime().toDouble(), video.unseen, samples.size());
+        if (m_clockRunning) {
+            video.catchingUp = true;
+            video.wokenAt = MonotonicTime::now();
+        } else {
+            // It stands: its picture as after a seek there.
+            m_displayFrom = m_clockBase;
+            m_showFrame = true;
+        }
+    }
+    for (auto& sample : samples) {
+        {
+            Locker locker { m_lock };
+            if (m_threadsShouldExit || m_video.generation != video.generation)
+                return;
+        }
+        keepSample(video, sample.get());
+        if (skipLateSample(video, sample.get()))
+            continue;
+        openVideoDecoder(video);
+        if (!decodePicture(video, sample.get(), !sample->isNonDisplaying()))
+            useCPUVideoDecoder(video);
+    }
+    if (!ended || !video.stream)
+        return;
+    mlxweb_media_h264_flush(video.stream);
+    presentDueFrames(video);
+    video.catchingUp = false;
+    if (video.skippedSlot) {
+        presentFrame(video, *video.skippedSlot, video.slots[*video.skippedSlot]);
+        video.skippedSlot = std::nullopt;
+    }
+    Locker locker { m_lock };
+    if (m_video.generation == video.generation)
+        firstFrameDone();
 }
 
 // What comes from here on is read with `configuration`: the pictures of
@@ -1777,6 +2097,24 @@ void MediaPlayerPrivateMlx::openVideoDecoder(VideoDecoding& video)
     mlxweb_video_report(video.decoder, reinterpret_cast<uint8_t*>(report), sizeof(report));
     MEDIA_TRACE("video decoder opened (%s)", report);
     video.kind = mlxweb_video_kind(video.decoder);
+    if (video.kind == 1 && video.leftGPU && mlxweb_video_use_cpu(video.decoder))
+        video.kind = mlxweb_video_kind(video.decoder);
+}
+
+// The decoder and the memory of its pictures given back; the next picture
+// that is decoded must need none before it.
+void MediaPlayerPrivateMlx::closeVideoDecoder(VideoDecoding& video)
+{
+    if (video.decoder)
+        mlxweb_video_close(video.decoder);
+    video.decoder = 0;
+    video.kind = 0;
+    video.decoderTried = false;
+    video.first = false;
+    m_decoderBytes = 0;
+    if (video.memory)
+        video.memory->close();
+    video.memory = nullptr;
 }
 
 // What the decoder says of itself, and which one it is now (media.mlx
@@ -1789,7 +2127,7 @@ void MediaPlayerPrivateMlx::traceVideoDecoder(VideoDecoding& video)
         MEDIA_TRACE("video decoder: %s", report);
     if (auto kind = mlxweb_video_kind(video.decoder); kind != video.kind) {
         video.kind = kind;
-        video.sinceSync.clear();
+        video.leftGPU = true;
     }
 }
 
@@ -1799,7 +2137,7 @@ void MediaPlayerPrivateMlx::traceVideoDecoder(VideoDecoding& video)
 void MediaPlayerPrivateMlx::useCPUVideoDecoder(VideoDecoding& video)
 {
     video.failed = false;
-    auto samples = std::exchange(video.sinceSync, { });
+    auto samples = video.sinceSync;
     bool taken = mlxweb_video_use_cpu(video.decoder);
     traceVideoDecoder(video);
     if (!taken) {
@@ -1812,13 +2150,26 @@ void MediaPlayerPrivateMlx::useCPUVideoDecoder(VideoDecoding& video)
         decodePicture(video, sample.get(), !sample->isNonDisplaying() && !(video.lastShownTime.isValid() && sample->presentationTime() <= video.lastShownTime));
 }
 
-// Whether other pictures are decoded from this H.264 sample: its first
-// slice's nal_ref_idc.
+// The highest temporal sub-layer of an H.265 stream: its SPS's
+// sps_max_sub_layers_minus1 (none without one).
+static std::optional<unsigned> highestSubLayer(const MediaTrackConfigurationMlx& configuration)
+{
+    std::optional<unsigned> highest;
+    for (auto& set : configuration.parameterSets) {
+        if (set.size() > 2 && ((set[0] >> 1) & 63) == 33)
+            highest = std::max(highest.value_or(0), (set[2] >> 1) & 7u);
+    }
+    return highest;
+}
+
+// Whether other pictures are decoded from this sample: of H.264 its first
+// slice's nal_ref_idc; of H.265 a picture of the highest sub-layer whose
+// type says that none of its sub-layer needs it.
 static bool isReferencePicture(const MediaSampleMlx& sample)
 {
     auto& configuration = sample.configuration();
-    if (configuration.codec != MLXWEB_MEDIA_H264)
-        return true;
+    bool isH265 = configuration.codec == MLXWEB_MEDIA_H265;
+    auto highest = isH265 ? highestSubLayer(configuration) : std::nullopt;
     auto bytes = sample.bytes().span();
     size_t prefix = configuration.nalLengthSize;
     while (bytes.size() > prefix) {
@@ -1828,8 +2179,11 @@ static bool isReferencePicture(const MediaSampleMlx& sample)
         bytes = bytes.subspan(prefix);
         if (!length || length > bytes.size())
             return true;
-        unsigned type = bytes[0] & 31;
-        if (type >= 1 && type <= 5)
+        if (isH265) {
+            unsigned type = (bytes[0] >> 1) & 63;
+            if (type < 32)
+                return length < 2 || type > 14 || (type & 1) || !highest || (bytes[1] & 7u) != *highest + 1;
+        } else if (unsigned type = bytes[0] & 31; type >= 1 && type <= 5)
             return (bytes[0] >> 5) & 3;
         bytes = bytes.subspan(length);
     }
@@ -1844,12 +2198,28 @@ static bool isReferencePicture(const MediaSampleMlx& sample)
 bool MediaPlayerPrivateMlx::skipLateSample(VideoDecoding& video, MediaSampleMlx& sample)
 {
     Locker locker { m_lock };
-    if (!m_clockRunning || m_showFrame || m_video.generation != video.generation)
+    if (m_video.generation != video.generation)
         return false;
-    auto now = clockTime();
     auto end = sample.presentationEndTime();
+    // On the way to a seek's target no picture is shown: only what others
+    // need is decoded. (But for the last ones before it, of which one is
+    // shown when the target is the end.)
+    if (m_showFrame || !m_clockRunning)
+        return end + MediaTime(1, 2) < m_displayFrom && !isReferencePicture(sample);
+    auto now = clockTime();
+    if (video.catchingUp && end <= now)
+        return !isReferencePicture(sample);
     if (end > now + MediaTime::createWithDouble(video.lead))
         return false;
+    if (m_demuxer && end + MediaTime(1, 2) < now && MonotonicTime::now() >= video.nextLookAhead) {
+        video.nextLookAhead = MonotonicTime::now() + 1_s;
+        auto& track = *m_video.track;
+        if (mlxweb_media_seek_on(m_demuxer, track.index, static_cast<uint64_t>(std::max<int64_t>(0, now.toTimeScale(track.timescale).timeValue())) + track.editMediaTime)) {
+            ++m_droppedFrames;
+            ++video.undecoded;
+            return true;
+        }
+    }
 #if ENABLE(MEDIA_SOURCE)
     if (m_mediaSource && end + MediaTime(1, 2) < now) {
         auto it = m_queues.find(m_video.track->id);
@@ -1865,6 +2235,7 @@ bool MediaPlayerPrivateMlx::skipLateSample(VideoDecoding& video, MediaSampleMlx&
                 for (size_t i = 0; i + 1 < skipped; ++i)
                     it->value.samples.removeFirst();
                 m_droppedFrames += skipped;
+                video.undecoded += skipped;
                 return true;
             }
         }
@@ -1873,6 +2244,7 @@ bool MediaPlayerPrivateMlx::skipLateSample(VideoDecoding& video, MediaSampleMlx&
     if (isReferencePicture(sample))
         return false;
     ++m_droppedFrames;
+    ++video.undecoded;
     return true;
 }
 
@@ -1889,13 +2261,27 @@ void MediaPlayerPrivateMlx::decodeVideoSample(VideoDecoding& video, Ref<MediaSam
             return;
         extend(m_video, sample->presentationEndTime());
     }
+    keepSample(video, sample.get());
+    if (video.asleep || canDoze()) {
+        doze(video, sample.get());
+        return;
+    }
     if (skipLateSample(video, sample.get()))
         return;
     openVideoDecoder(video);
-    if (sample->isSync() || video.sinceSync.size() > 1000)
-        video.sinceSync.clear();
-    if (video.kind == 1)
-        video.sinceSync.append(sample.copyRef());
+    // The one that is heard, or that the window is full of, goes before
+    // the others.
+    bool first = m_fillsWindow.load() || (m_streamVolume.load() && hasAudio());
+    if (video.decoder && first != video.first) {
+        video.first = first;
+        mlxweb_video_set_first(video.decoder, first);
+    }
+    // Pictures came late of late: those no other needs without their loop
+    // filter, before any is left out (skipLateSample).
+    if (video.kind == 2 && video.lead > 0.02 && !isReferencePicture(sample.get())) {
+        mlxweb_video_leave_unfiltered(video.decoder);
+        ++video.unfiltered;
+    }
     if (!decodePicture(video, sample.get(), display))
         useCPUVideoDecoder(video);
     traceFrames(video);
@@ -1936,6 +2322,7 @@ bool MediaPlayerPrivateMlx::decodePicture(VideoDecoding& video, MediaSampleMlx& 
     video.decodeTime += MonotonicTime::now() - before;
     ++video.decodes;
     mlxweb_media_h264_finish_picture(video.stream);
+    m_decoderBytes = mlxweb_video_memory(video.decoder);
     if (video.kind == 1)
         traceVideoDecoder(video);
     if (status != MLXWEB_MEDIA_OK) {
@@ -1986,6 +2373,13 @@ void MediaPlayerPrivateMlx::presentDueFrames(VideoDecoding& video)
                 video.skippedSlot = slot;
                 continue;
             }
+            if (video.catchingUp && m_clockRunning && !m_showFrame) {
+                if (frame.end() <= clockTime() && MonotonicTime::now() - video.wokenAt < catchUpTime) {
+                    video.skippedSlot = slot;
+                    continue;
+                }
+                video.catchingUp = false;
+            }
             if (!m_showFrame && m_clockRunning) {
                 auto behind = clockTime() - frame.time;
                 // (More lead while they come late, less while early.)
@@ -2033,23 +2427,22 @@ void MediaPlayerPrivateMlx::presentLastFrame(VideoDecoding& video)
 
 // The picture in the decoder's slot: read as BGRA into a Skia raster
 // image now (the slot may be reused by the next picture), shown when its
-// time comes.
+// time comes. Shown much smaller than it is, it is read that much smaller
+// at once: whole pixels of its own, the rest is the compositor's.
 void MediaPlayerPrivateMlx::presentFrame(VideoDecoding& video, uint32_t slot, const Frame& frame)
 {
-    // In a page that is not seen a picture a second is enough.
-    if (!m_pageVisible && MonotonicTime::now() - video.lastShown < 1_s) {
-        Locker locker { m_lock };
-        if (!m_showFrame) {
-            waitForClock(frame.time, m_video, video.generation);
-            return;
-        }
-    }
-    int width = mlxweb_video_width(video.decoder);
-    int height = mlxweb_video_height(video.decoder);
-    if (width <= 0 || height <= 0) {
+    IntSize natural(mlxweb_video_width(video.decoder), mlxweb_video_height(video.decoder));
+    if (natural.isEmpty()) {
         ++m_corruptedFrames;
         return;
     }
+    uint32_t by = 1;
+    if (MonotonicTime::now() >= m_wholeUntil.load()) {
+        auto drawn = m_drawnSize.load();
+        by = std::max(1u, mlxweb_video_divisor(video.decoder, static_cast<uint32_t>(drawn >> 32), static_cast<uint32_t>(drawn)));
+    }
+    int width = (natural.width() + by - 1) / by;
+    int height = (natural.height() + by - 1) / by;
     size_t rowBytes = static_cast<size_t>(width) * 4;
     size_t size = rowBytes * height;
     if (!video.memory || video.memory->size() != size) {
@@ -2060,7 +2453,7 @@ void MediaPlayerPrivateMlx::presentFrame(VideoDecoding& video, uint32_t slot, co
     void* pixels = nullptr;
     auto data = video.memory->take(pixels);
     auto before = MonotonicTime::now();
-    bool read = mlxweb_video_read_frame(video.decoder, slot, pixels, rowBytes);
+    bool read = mlxweb_video_read_frame(video.decoder, slot, by, pixels, rowBytes);
     video.readTime += MonotonicTime::now() - before;
     ++video.reads;
     if (video.kind == 1)
@@ -2081,19 +2474,22 @@ void MediaPlayerPrivateMlx::presentFrame(VideoDecoding& video, uint32_t slot, co
         if (!m_showFrame && !waitForClock(frame.time, m_video, video.generation))
             return;
     }
-    show(video, nativeImage.releaseNonNull(), frame);
+    show(video, nativeImage.releaseNonNull(), frame, natural);
 }
 
-void MediaPlayerPrivateMlx::show(VideoDecoding& video, Ref<NativeImage>&& image, const Frame& frame)
+void MediaPlayerPrivateMlx::show(VideoDecoding& video, Ref<NativeImage>&& image, const Frame& frame, const IntSize& natural)
 {
-    auto size = FloatSize(image->size());
     {
         Locker locker { m_frameLock };
         m_lastFrame = image.copyRef();
+        m_lastNaturalSize = natural;
         m_lastFrameTime = frame.time;
+        m_behindSight = false;
+        m_frameCondition.notifyAll();
     }
-    if (size != video.shownSize) {
-        video.shownSize = size;
+    if (natural != video.shownSize) {
+        video.shownSize = natural;
+        FloatSize size { natural };
         callOnMainThread([weakThis = m_weakThis, size] {
             RefPtr protectedThis = weakThis.get();
             if (!protectedThis || protectedThis->m_naturalSize == size)
@@ -2132,10 +2528,12 @@ void MediaPlayerPrivateMlx::presentBlack(VideoDecoding& video)
     std::fill_n(pixels, static_cast<size_t>(width) * height, 0xff000000);
     auto image = SkImages::RasterFromData(SkImageInfo::Make(width, height, kBGRA_8888_SkColorType, kOpaque_SkAlphaType, SkColorSpace::MakeSRGB()), WTF::move(data), rowBytes);
     if (RefPtr nativeImage = image ? NativeImage::create(WTF::move(image)) : nullptr)
-        show(video, nativeImage.releaseNonNull(), Frame { });
+        show(video, nativeImage.releaseNonNull(), Frame { }, IntSize(width, height));
 }
 
-// Every 120 pictures: how many, where the clock is, and what a picture
+// Every 120 pictures: how many, where the clock is, what was left out for
+// time's sake (of the dropped ones those not even decoded; those decoded
+// without their loop filter), what the decoder holds, and what a picture
 // costs in its thread.
 void MediaPlayerPrivateMlx::traceFrames(VideoDecoding& video)
 {
@@ -2150,7 +2548,13 @@ void MediaPlayerPrivateMlx::traceFrames(VideoDecoding& video)
         Locker locker { m_lock };
         time = clockTime();
     }
-    MEDIA_TRACE("frames: %u shown, %u dropped, %u broken, at %.3f s (%.1f ms to decode, %.1f ms to read, %dx%d, the %s)", m_shownFrames.load(), m_droppedFrames.load(), m_corruptedFrames.load(), time.toDouble(), video.decodeTime.milliseconds() / std::max(1u, video.decodes), video.readTime.milliseconds() / std::max(1u, video.reads), static_cast<int>(mlxweb_video_width(video.decoder)), static_cast<int>(mlxweb_video_height(video.decoder)), video.kind == 1 ? "GPU" : "CPU");
+    IntSize read;
+    {
+        Locker locker { m_frameLock };
+        if (m_lastFrame)
+            read = m_lastFrame->size();
+    }
+    MEDIA_TRACE("frames: %u shown, %u dropped (%u not decoded), %u not filtered, %u broken, at %.3f s, %zu KiB of pictures (%.1f ms to decode, %.1f ms to read, %dx%d of %dx%d, the %s)", m_shownFrames.load(), m_droppedFrames.load(), video.undecoded, video.unfiltered, m_corruptedFrames.load(), time.toDouble(), m_decoderBytes.load() / 1024, video.decodeTime.milliseconds() / std::max(1u, video.decodes), video.readTime.milliseconds() / std::max(1u, video.reads), read.width(), read.height(), static_cast<int>(mlxweb_video_width(video.decoder)), static_cast<int>(mlxweb_video_height(video.decoder)), video.kind == 1 ? "GPU" : "CPU");
     video.decodes = 0;
     video.reads = 0;
     video.decodeTime = { };
