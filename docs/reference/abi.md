@@ -358,8 +358,12 @@ union or array result is copied into its caller's storage anyway (below),
 but a returned slice of an array held in such a local
 (`copy.bytes[0..2]`) would point into the frame: `return` rebases it onto
 an arena copy of the whole local
-(`tests/265_aggregate_value_copy_runtime.mlx`). It does so only in a
-function that has such a local; a slice the local merely holds (a field of
+(`tests/265_aggregate_value_copy_runtime.mlx`). A local tuple or error union
+that something points at lies in the frame as well, with the structs and
+arrays it holds, and is copied out in the same way: the whole, an element, a
+slice of one, or what is read through the pointer
+(`tests/986_returned_parts_of_locals_runtime.mlx`). `return` does so only in
+a function that has such a local; a slice the local merely holds (a field of
 slice type) points elsewhere and comes back as it is
 (`tests/273_const_return_paths_runtime.mlx`). Any other way to return an
 address into the frame, the slice in a field or an optional, or `&copy`
