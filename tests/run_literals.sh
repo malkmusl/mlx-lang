@@ -96,6 +96,7 @@ expect bitcast_float 'bitcast_float.mlx:4:29: error: MLX-E4001: a float of no ty
 expect bitcast_float_generic 'bitcast_float_generic.mlx:3:53: error: MLX-E4001: a float of no type has the bits of an `f64`, and `u16` is not of its size'
 expect bitcast_large 'bitcast_large.mlx:3:28: error: MLX-E4001: the value of this expression does not fit in `u8`'
 expect wide_run_time 'wide_run_time.mlx:5:21: error: MLX-E4001: an integer worked out where the program runs does not become a `i128` by itself'
+expect tuple_run_time 'tuple_run_time.mlx:5:38: error: MLX-E4001: an integer worked out where the program runs does not become a `(*const u64, ...)` by itself: give it a type where it is made'
 expect large_range 'large_range.mlx:5:12: error: MLX-E4001: the value of this expression does not fit in `u8`'
 expect empty_tuple 'empty_tuple.mlx:9:17: error: MLX-E4001: expected `u8`, found `()`'
 expect empty_tuple 'empty_tuple.mlx:8:20: error: MLX-E4001: @intCast takes 2 arguments, not 0'
