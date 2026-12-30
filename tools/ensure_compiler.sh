@@ -1563,8 +1563,9 @@ runs_tasks() {
         "e7008_threadlocal_address.mlx:37:10: error: MLX-E7008: task \`tests/threads/e7008_threadlocal_address.mlx:65:task\` leaves an address in the threadlocal \`last\`" \
         "e7008_threadlocal_address.mlx:91:21: error: MLX-E7008: task \`tests/threads/e7008_threadlocal_address.mlx:85:task\` leaves an address in the threadlocal \`seat\`" \
         "e7008_threadlocal_address.mlx:95:33: error: MLX-E7008: task \`tests/threads/e7008_threadlocal_address.mlx:85:task\` leaves an address in the threadlocal \`last\`" \
-        "e7008_written_through_address.mlx:50:34: error: MLX-E7008: task \`tests/threads/e7008_written_through_address.mlx:50:task\` reaches global \`pair\`" \
-        "e7008_written_through_address.mlx:72:65: error: MLX-E7008: task \`tests/threads/e7008_written_through_address.mlx:72:task\` reaches global \`behind\`" \
+        "e7008_written_through_address.mlx:56:34: error: MLX-E7008: task \`tests/threads/e7008_written_through_address.mlx:56:task\` reaches global \`pair\`" \
+        "e7008_written_through_address.mlx:78:65: error: MLX-E7008: task \`tests/threads/e7008_written_through_address.mlx:78:task\` reaches global \`behind\`" \
+        "e7008_written_through_address.mlx:79:38: error: MLX-E7008: task \`tests/threads/e7008_written_through_address.mlx:79:task\` reaches global \`whole\`" \
         "e7008_atomic_const_view.mlx:15:35: error: MLX-E7008: task \`tests/threads/e7008_atomic_const_view.mlx:15:task\` reaches global \`counted\`" \
         "e7008_hook_variable.mlx:11:29: error: MLX-E7008: task \`tests/threads/e7008_hook_variable.mlx:14:task\` reaches global \`count\`" \
         "e7012_foreign_call.mlx:10:45: error: MLX-E7012: task \`tests/threads/e7012_foreign_call.mlx:15:task\` reaches the extern \`abs\`" \
