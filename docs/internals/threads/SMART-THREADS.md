@@ -7944,24 +7944,27 @@ where the code departs from RT 6.1 to 6.3 and why).
   process while it stands: every record, its place, since when, the
   system's thread list beside it, what is left at the end), 991 (readers
   of a busy program, some killed while they read: no copy said to be
-  whole is a mixture; without the word's second look the test fails), 992
-  (killed at any moment, crashed in a task, forked, become another program
-  by execve, fuller than its tables; mode 0400 and another user refused; its picture written over
-  while it works), 993 (Safe Threads: more of them started and joined than
-  the table has places, then three that stand still, each found by name),
-  994 (a watched program leaves no more in its thread's arena than an
-  unwatched one; a lock reached by more ways than the table has places is
-  counted whole; the program's file, which a picture names, broken in every
-  number its reader uses);
-  `tools/check_codemap_tasks.sh` (the text, a ring of waits, `.mlx_tasks`
-  of a program that does not run); `tools/check_observatory.sh`'s last
-  part (the view, by clicks).
+  whole is a mixture, also of two values that had one address; without
+  the word's second look the test fails), 992 (killed at any moment,
+  crashed in a task, forked, become another program by execve, fuller
+  than its tables; mode 0400 and another user refused; its picture
+  written over while it works), 993 (Safe Threads: more of them started
+  and joined than the table has places, then three that stand still, each
+  found by name; what counts as a cancelled scope), 994 (a watched
+  program leaves no more in its thread's arena than an unwatched one; a
+  lock reached by more ways than the table has places is counted whole;
+  the program's file, which a picture names, broken in every number its
+  reader uses);
+  `tools/check_codemap_tasks.sh` (the text, a crew's owner, a ring of
+  waits, `.mlx_tasks` of a program that does not run);
+  `tools/check_observatory.sh`'s last part (the view, by clicks).
 - **Not shown to hold**: nothing of it has run on brixOS (it compiles:
-  std, 992, `mlx-codemap`, Observatory). On Linux "a reader cannot write into it" holds for
-  what maps it as `std.taskwatch` does and for other users, not for a
-  process of the same user that changes the file's mode: that one can
-  spoil the picture (no number in it leads the program or a reader out of
-  its tables, 992) and end the program by cutting the file short. A ring
+  std, 992, `mlx-codemap`, Observatory). On Linux "a reader cannot write
+  into it" holds for what maps it as `std.taskwatch` does and for other
+  users, not for a process of the same user that changes the file's mode:
+  that one can spoil the picture (no number in it leads the program or a
+  reader out of its tables, 992) and end the program by cutting the file
+  short. A ring
   is looked for along the first holder that waits itself, so one through
   the second reader of a RwLock is not found.
 
