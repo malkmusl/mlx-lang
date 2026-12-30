@@ -1,0 +1,167 @@
+// What std.task's workers keep and give back
+// (docs/internals/threads/SMART-RUNTIME.md 2.3, 2.8, 7.2:
+// task_parallel_arena_inline and task_pool_retires):
+//   - ten million runs of a loop that each make a value of 1 KiB, with 64
+//     workers, with one and with none: the same sum, and the process never
+//     holds more than one run's for each thread (ten million would be ten
+//     gigabytes);
+//   - after a burst of work the workers have ended within two seconds by
+//     themselves; the next bursts start them on the stacks and arenas of
+//     the ones before: the process has no more mappings than after the
+//     first, and gets no larger.
+// Exits 13.
+const std = @import("std")
+const task = @import("std.task")
+const raw = @import("std.task.raw")
+const process = std.linux.process
+
+const Page = struct { words: [128]u64 }
+
+noinline fn page(value: u64) -> Page {
+    var made: Page = undefined
+    made.words[0] = value
+    made.words[127] = value + 1
+    return made
+}
+
+noinline fn sum(p: Page) -> u64 { return p.words[0] + p.words[127] }
+
+const RUNS: usize = 10000000
+
+fn number(text: []const u8, name: []const u8) -> usize {
+    var at: usize = 0
+    while at + name.length < text.length && !std.text.same(text[at..at + name.length], name) { at += 1 }
+    at += name.length
+    while at < text.length && (text[at] < 48 || text[at] > 57) { at += 1 }
+    var value: usize = 0
+    while at < text.length && text[at] >= 48 && text[at] <= 57 {
+        value = value * 10 + @intCast(usize, text[at] - 48)
+        at += 1
+    }
+    return value
+}
+
+// A figure of the kernel's about this process (kilobytes).
+fn status(name: []const u8) -> usize {
+    var bytes: [4096]u8 = undefined
+    const path = "/proc/self/status\0"
+    const file = std.fs.open(path.pointer, std.fs.READ_ONLY, 0)
+    const got = std.fs.read(file, &bytes, 4096)
+    _ = std.fs.close(file)
+    if got <= 0 { return 0 }
+    return number(bytes[0..@bitCast(usize, got)], name)
+}
+
+fn mappings() -> usize {
+    var bytes: [4096]u8 = undefined
+    const path = "/proc/self/maps\0"
+    const file = std.fs.open(path.pointer, std.fs.READ_ONLY, 0)
+    var lines: usize = 0
+    while true {
+        const got = std.fs.read(file, &bytes, 4096)
+        if got <= 0 { break }
+        for byte in bytes[0..@bitCast(usize, got)] { if byte == 10 { lines += 1 } }
+    }
+    _ = std.fs.close(file)
+    return lines
+}
+
+const Total = struct { sum: @shared(u64) }
+
+fn loops(workers: usize) -> u8 {
+    if workers == 0 { raw.limit(0) } else {
+        var config = task.Config.default()
+        config.workers = workers
+        task.configure(config)
+    }
+    const before = status("VmHWM:")
+    const total = Total.{ .sum = 0 }
+    task.parallel_range(0, RUNS) |at| {
+        const made = sum(page(@intCast(u64, at)))
+        // (Few of the runs write the one word all share.)
+        if made % 1024 == 1 { _ = @atomicRmw(u64, &total.sum, add, made, monotonic) }
+    }
+    const after = status("VmHWM:")
+    // Those with (2 at + 1) % 1024 = 1: every 512th.
+    const count: u64 = @intCast(u64, (RUNS + 511) / 512)
+    if @atomicLoad(u64, &total.sum, acquire) != 512 * count * (count - 1) + count { return 2 }
+    // (A thread's stack, arena and heap touch some 100 KiB.)
+    if after < before || after - before > 1000 + workers * 200 { return 3 }
+    return 13
+}
+
+fn burst(ended: @shared(*u32)) -> !void {
+    try task.scope(void) |s| {
+        var each: usize = 0
+        while each < 200 {
+            _ = s.spawn(void) {
+                try task.sleep(200000)
+                _ = @atomicRmw(u32, ended, add, 1, monotonic)
+            }
+            each += 1
+        }
+    }
+}
+
+fn alone() -> bool {
+    const start = std.time.monotonicNanoseconds()
+    while status("Threads:") != 1 {
+        if std.time.monotonicNanoseconds() - start > 2000000000 { return false }
+        _ = std.time.sleepNanoseconds(5000000)
+    }
+    return true
+}
+
+fn retires() -> u8 {
+    const ended: @shared(u32) = 0
+    var lines: usize = 0
+    var size: usize = 0
+    var round: u32 = 0
+    while round < 6 {
+        @discardError(burst(&ended))
+        if @atomicLoad(u32, &ended, acquire) != 200 * (round + 1) { return 4 }
+        // (The first with the time a parked worker has by default, a second.)
+        if !alone() { return 5 }
+        if round == 0 {
+            var config = task.Config.default()
+            config.retireMs = 20
+            task.configure(config)
+        } else if round == 1 {
+            lines = mappings()
+            size = status("VmSize:")
+        } else if round > 1 {
+            if mappings() > lines { return 6 }
+            if status("VmSize:") > size { return 7 }
+        }
+        round += 1
+    }
+    var figures: raw.Figures = undefined
+    raw.figures(&figures)
+    if figures.starts < 6 || figures.retirements != figures.starts { return 8 }
+    return 13
+}
+
+const WAYS: usize = 4
+
+fn run(way: usize) -> u8 {
+    _ = unsafe { std.linux.syscall1(37, 100) }
+    if way == 0 { return loops(64) }
+    if way == 1 { return loops(1) }
+    if way == 2 { return loops(0) }
+    return retires()
+}
+
+pub fn main() -> u8 {
+    var way: usize = 0
+    while way < WAYS {
+        const pid = process.fork()
+        if pid < 0 { return 1 }
+        if pid == 0 { std.linux.exitGroup(@intCast(usize, run(way))) }
+        var ended: usize = 0
+        if process.waitProcess(pid, &ended, 0) != pid { return 2 }
+        const said: usize = if ended & 127 != 0 { 9 } else { ended >> 8 & 15 }
+        if ended != 13 << 8 { return @intCast(u8, 20 + way * 20 + said) }
+        way += 1
+    }
+    return 13
+}
