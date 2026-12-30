@@ -8052,7 +8052,7 @@ What the design found and proposes:
 - **The shape chosen**, over a lock for each space, a sequence count
   with compare-exchange, and a lock for each table: each processor marks
   the space it makes a fault in without the lock; who changes a space
-  under the lock sets the bar that `memory.bar` already is and waits for
+  under the lock names it in a word beside `memory.bar`'s and waits for
   the marks; entries and tables are written by compare-exchange from
   empty, cleared before they are linked; frames come from a stock for
   each processor, refilled in batches from one list with its own lock,
@@ -8061,9 +8061,25 @@ What the design found and proposes:
   program's mistake, a space with a change that waits) takes the lock
   as now.
 - **Models** (`probes/faults/run.sh`: `mark`, `table`, `stock`,
-  `holders`): every interleaving of each, with the rules and with each
-  rule taken away; all four find nothing with them and the fault
-  without.
+  `holders`, `reap`): every interleaving of each, with the rules and
+  with each rule taken away; all five find nothing with them and the
+  fault without.
+- **Read once more to break it** (the same day; `FAULTS.md`, section 9).
+  What changed: the claim got a word of its own, because the bar also
+  sends a processor that switches to a thread without the lock to the
+  lock, and a claim at every fault of the old kind would have cost
+  threaded programs what step 27 gave them; a function that reads an
+  entry and then writes claims before the read (`Space.map` writes over
+  what is there; shown in `mark.mlx`); a claim waits also when the word
+  already names every space (shown); the changes' reaping keeps writing
+  without a claim, which is right because a held entry is not an empty
+  one (`reap.mlx`); the list of who writes a space, a region or a bound
+  today is in the document, with `Regions.insertDisjoint`, the usual
+  path of `memory_map`, which the first list missed; the frames'
+  holders stay plain until F5, the only step that needs them atomic;
+  memory is said to be out only when no frame is in a hand, since for a
+  fault that answer ends the program; a mark, a stock's lock and a hand
+  are never held where a processor stops or stands still.
 - **Steps**: F0 the clearing, F1 frames without the lock, F2 the mark
   and the claim with no fault that uses them, F3 first touches, F5
   copy-on-write breaks of a process alone in its space; each with its
@@ -8071,8 +8087,10 @@ What the design found and proposes:
 - **Not shown**: any figure of the kernel with F1 to F3 (nothing is
   built); the aim of four threads at 2.5 times one is an estimate from
   what stays under the lock in the bench (`memory_map` and
-  `memory_unmap`, a tenth of a second's work); nothing on a real
-  machine.
+  `memory_unmap`, a tenth of a second's work, measured with one thread;
+  with four the unmap's freeing moves into the reaping, under the lock
+  too and counted elsewhere, so the aim has no margin); nothing on a
+  real machine.
 
 ### 4.5 Phases D and E (steps 30 to 34)
 
