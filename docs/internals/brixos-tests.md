@@ -423,6 +423,33 @@ kernel unpacks only the chunks that are read or run.
   while the first processor is between that wait's begin and its last
   step. The idle processor has to be told of the later deadline all the
   same.
+- `tests/937_kernel_look_before_halt_runtime.mlx`, on the same machine in
+  a fixed order: the look at the ready queue before a processor idles
+  (looks.mlx, Scheduler.looksFor). The second processor acts where the
+  first one reads the clock in its look, or halts: a thread woken there
+  is taken by the processor that looks and no idle one is sent an
+  interrupt; a second one has the idle processor told by its wake; one
+  left queued is told by the processor that looked, after it said it
+  comes no more; a look in vain lasts what the way to the halt cost, and
+  that way is measured; without hope a processor looks once in 64 sleeps;
+  a look ends at the soonest deadline. It fails with each of these taken
+  out of looksFor: the word that it comes, the word that it comes no more
+  before the count is read, the count's wake, the deadline.
+- `tests/938_kernel_look_meanwhile_runtime.mlx`, the same machine and
+  order: what else happens while a processor looks. A deadline set
+  meanwhile that is sooner than the look's end, with no idle processor
+  whose timer could be set for it, ends the look where it is (the look
+  read the soonest deadline once, as it began, and went on for its whole
+  time past the new one before this test: smp.cover counts what it finds
+  uncovered, and the look reads the heap again where the count changed).
+  A flush asked of the processor is answered at its next look. A thread
+  held to the processor that looks is taken by it, and no idle one is
+  sent an interrupt; one held to the idle processor alone has that one
+  sent the interrupt, and the processor that looks passes it over and
+  takes its own. A suspended thread resumed by a call with the kernel is
+  left to the processor that looks by that call's way out. Where one
+  processor runs none looks. The words of idlers.mlx for a processor
+  beyond the 32nd.
 - `tests/934_kernel_crash_without_lock_runtime.mlx`: a fault of the
   kernel's own on a processor that has not the kernel's lock, while others
   run programs, wait for the lock, have it or fault too. One report is

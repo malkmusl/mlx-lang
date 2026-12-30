@@ -1,0 +1,390 @@
+// What else happens while a processor looks at the ready queue before it
+// idles (projects/brix/kernel/scheduler.mlx's looksFor, looks.mlx): the
+// things a look must not keep waiting, and the threads it may not take.
+//
+// The kernel's own code on a machine of three processors
+// (tests/support/kernel_machine.mlx), by one thread of the host in a fixed
+// order, as tests/937_kernel_look_before_halt_runtime.mlx has it: the
+// first processor's thread waits on its word with nothing else to run
+// there; where that processor reads the clock in its look, the second
+// processor acts.
+//
+// - A deadline set meanwhile that is sooner than the look's end, while no
+//   processor idles whose timer could be set for it: the look ends where
+//   that deadline is, not where it was to end as it began.
+// - A flush asked of the processor meanwhile is answered within the look.
+// - A thread held to the processor that looks, woken meanwhile: taken by
+//   it, and no idle processor is sent an interrupt.
+// - A thread held to the idle processor alone, woken meanwhile: that one
+//   is sent the interrupt, and the processor that looks passes the thread
+//   over and takes its own, woken after it.
+// - A suspended thread whose wait is over, resumed meanwhile by a call
+//   that has the kernel: the way out of that call leaves it to the
+//   processor that looks.
+// - Where one processor runs, none looks.
+// - The words that say who comes, for a processor beyond the 32nd.
+const std = @import("std")
+const crash = @import("std.crash")
+const machine = @import("./support/kernel_machine.mlx")
+const layout = @import("../projects/brix/layout.mlx")
+const clock = @import("../projects/brix/kernel/clock.mlx")
+const cpu = @import("../projects/brix/kernel/cpu.mlx")
+const scheduler = @import("../projects/brix/kernel/scheduler.mlx")
+const smp = @import("../projects/brix/kernel/smp.mlx")
+const thread = @import("../projects/brix/kernel/thread.mlx")
+const looks = @import("../projects/brix/kernel/looks.mlx")
+const flushes = @import("../projects/brix/kernel/flushes.mlx")
+const processors = @import("../projects/brix/kernel/processors.mlx")
+const Idlers = @import("../projects/brix/kernel/idlers.mlx").Idlers
+
+const WAIT: usize = machine.NATIVE + 90
+const WAKE: usize = machine.NATIVE + 91
+const SELF: usize = machine.NATIVE + 92
+const SET: usize = machine.NATIVE + 96
+// thread_set's items, for a thread named by its id.
+const AFFINITY: usize = 0x100 | 2
+const SUSPEND: usize = 0x100 | 11
+const RESUME: usize = 0x100 | 12
+const COST: usize = 50000
+
+var now: usize = 1000000000
+var failed: u8 = 0
+
+fn check(holds: bool, code: u8, more: usize) -> void {
+    if holds || failed != 0 { return }
+    failed = code
+    machine.say("     case ")
+    machine.number(@intCast(usize, code))
+    machine.say(" fails: ")
+    machine.number(more)
+    machine.say("\n")
+}
+
+fn wordOf(n: usize) -> usize { return machine.areaOf(n) + machine.WORD }
+
+fn on(id: usize) -> usize { return machine.frameOf(id).*.r15 }
+
+fn call(id: usize, number: usize, a1: usize, a2: usize, a3: usize) -> void {
+    const f = machine.frameOf(id)
+    f.*.rax = number
+    f.*.rdi = a1
+    f.*.rsi = a2
+    f.*.rdx = a3
+    f.*.r10 = 0
+    f.*.r8 = 0
+    f.*.r9 = 0
+    f.*.rip = machine.place(machine.HOME, f.*.r15) + 2
+    machine.enter(f, layout.Vector.SYSCALL, 0)
+}
+
+// The second processor's thread makes a call, in the middle of what the
+// first one does.
+fn second(number: usize, a1: usize, a2: usize, a3: usize) -> usize {
+    machine.acting = 1
+    call(1, number, a1, a2, a3)
+    machine.acting = 0
+    return machine.frameOf(1).*.rax
+}
+
+// The third processor idles, or does not (as its idle loop would say it);
+// what was sent to it is taken.
+fn third(idles: bool) -> void {
+    machine.acting = 2
+    smp.rest(2, idles)
+    machine.pending[2] = 0
+    machine.acting = 0
+}
+
+// What happens while the first processor looks, one step at each of its
+// readings of the clock, and what was seen of the look: the clock at its
+// first and its last reading.
+const Meanwhile = struct {
+    pub const NOTHING: usize = 0
+    // Thread 2 is woken and taken by the second processor, whose own
+    // thread waits until a deadline that is sooner than the look's end.
+    pub const SOONER: usize = 1
+    // A flush is asked of the processor that looks; then: it answered.
+    pub const FLUSH: usize = 2
+    pub const ANSWERED: usize = 3
+    // The word `theirs` is woken once: a thread held to the processor
+    // that looks.
+    pub const OWN: usize = 4
+    // The same: a thread held to the third processor; then the first
+    // one's own thread, on `mine`.
+    pub const OTHERS: usize = 5
+    pub const MINE: usize = 6
+    // The thread `resumed` goes on, by a call with the kernel.
+    pub const RESUMES: usize = 7
+}
+var meanwhile: usize = Meanwhile.NOTHING
+var lookFrom: usize = 0
+var lookTo: usize = 0
+var looked: usize = 0
+// How many processors are on their way while the first one looks.
+var coming: usize = 1
+var theirs: usize = 0
+var mine: usize = 0
+var resumed: usize = 0
+// The deadline the second processor's thread waits with, by the kernel's
+// clock, and the counter as it comes.
+var deadline: usize = 0
+var comes: usize = 0
+// The flush asked, and of whom.
+var flush: usize = 0
+var flushOf: processors.Mask = undefined
+
+fn time() -> usize {
+    now += 100
+    if machine.acting != 0 || smp.wakingCount() != coming || smp.inHalt(0) { return now }
+    if lookFrom == 0 { lookFrom = now }
+    lookTo = now
+    looked += 1
+    const what = meanwhile
+    meanwhile = Meanwhile.NOTHING
+    if what == Meanwhile.SOONER {
+        check(second(WAKE, wordOf(2), 1, 0) == 1, 20, 0)
+        check(machine.pending[0] == 0 && machine.pending[2] == 0 && smp.wakingCount() == 1, 21, smp.wakingCount())
+        deadline = clock.system().monotonic() + 10000
+        comes = now + 10000
+        _ = second(WAIT, wordOf(1), 0, deadline)
+        // (It took thread 2, and nobody idles whose timer could be set.)
+        check(on(1) == 2 && machine.pending[0] == 0 && machine.pending[2] == 0, 22, on(1))
+    } else if what == Meanwhile.FLUSH {
+        const p = scheduler.processes().processAt(1)
+        machine.acting = 1
+        flush = smp.noteFlush(p.*.space, &p.*.loaded, 0x7000000000, 0x7000001000, &flushOf)
+        machine.acting = 0
+        machine.pending[0] = 0
+        check(flush != 0 && flushOf.has(0) && !smp.flushed(flush, &flushOf), 30, flush)
+        meanwhile = Meanwhile.ANSWERED
+    } else if what == Meanwhile.ANSWERED {
+        check(smp.flushed(flush, &flushOf), 31, flushes.each[0].at)
+    } else if what == Meanwhile.OWN {
+        check(second(WAKE, theirs, 1, 0) == 1, 40, machine.frameOf(1).*.rax)
+        check(machine.pending[0] == 0 && machine.pending[2] == 0 && smp.wakingCount() == 1, 41, machine.pending[2])
+    } else if what == Meanwhile.OTHERS {
+        check(second(WAKE, theirs, 1, 0) == 1, 50, machine.frameOf(1).*.rax)
+        check(machine.pending[0] == 0 && machine.pending[2] != 0 && smp.wakingCount() == 2, 51, smp.wakingCount())
+        coming = 2
+        meanwhile = Meanwhile.MINE
+    } else if what == Meanwhile.MINE {
+        check(second(WAKE, mine, 1, 0) == 1, 52, machine.frameOf(1).*.rax)
+        check(machine.pending[0] == 0 && smp.wakingCount() == 2, 53, smp.wakingCount())
+    } else if what == Meanwhile.RESUMES {
+        check(second(SET, resumed, RESUME, 0) == 0, 60, machine.frameOf(1).*.rax)
+        check(machine.pending[0] == 0 && machine.pending[2] == 0 && smp.wakingCount() == 1, 61, machine.pending[2])
+    }
+    return now
+}
+
+// Where the first processor halts: its thread, on `mine`, is woken, and
+// the interrupt that brings the processor out is taken.
+var halts: usize = 0
+
+fn halted() -> void {
+    halts += 1
+    if halts > 20 {
+        check(false, 70, halts)
+        _ = unsafe { std.os.linux.syscall1(231, 70) }
+    }
+    check(second(WAKE, mine, 1, 0) == 1, 71, machine.frameOf(1).*.rax)
+    check(machine.pending[0] != 0, 72, machine.pending[2])
+    machine.pending[0] = 0
+    machine.enter(machine.innerOf(0), layout.Vector.WAKE, 0)
+}
+
+// The first processor's thread waits on `word`, for good; where the wait
+// is over the thread that goes on there is told how its own ended.
+fn waits(word: usize) -> void {
+    lookFrom = 0
+    lookTo = 0
+    looked = 0
+    mine = word
+    call(0, WAIT, word, 0, machine.EVER)
+    again(machine.EVER)
+}
+
+// (The kernel has a call that waited made again.)
+fn again(until: usize) -> void {
+    const n = on(0)
+    if machine.frameOf(0).*.rip == machine.place(machine.HOME, n) { call(0, WAIT, wordOf(n), 0, until) }
+}
+
+fn hopes(cost: usize, hope: usize) -> void {
+    looks.of(0).*.cost = cost
+    looks.of(0).*.hope = hope
+    looks.of(0).*.passed = 0
+}
+
+// The set of processors a program names, at `at`: those of `bits`.
+fn set(at: usize, bits: usize) -> void {
+    machine.put64(at, bits)
+    machine.put64(at + 8, 0)
+    machine.put64(at + 16, 0)
+    machine.put64(at + 24, 0)
+}
+
+// The words of who idles and who comes, by themselves: a processor of the
+// second word looks.
+fn beyond() -> void {
+    var words: Idlers = undefined
+    words.clear()
+    words.come(40)
+    check(words.coming() == 1 && !words.first(0).0, 90, words.coming())
+    words.enter(41)
+    var some: processors.Mask = undefined
+    some.clear()
+    some.set(40)
+    some.set(41)
+    // (One of the set comes: nobody is claimed for a thread held to it.)
+    check(!words.firstIn(&some, 0).0, 91, 0)
+    some.unset(40)
+    const one = words.firstIn(&some, 0)
+    check(one.0 && one.1 == 41 && words.first(0).1 == 41, 92, one.1)
+    check(!words.claim(40) && words.leave(40) && words.coming() == 0, 93, words.coming())
+    check(words.claim(41) && words.coming() == 1 && words.leave(41), 94, words.coming())
+}
+
+pub fn main() -> u8 {
+    _ = crash.install()
+    // (The processors' timers are there: a deadline is somebody's to set
+    // one for, smp.cover.)
+    machine.timed = true
+    const result = machine.boot(3)
+    if result != 0 { return result }
+    cpu.hostTime = time
+    clock.system().calibrate()
+    machine.alone = halted
+    if machine.makeHand() == null { return 5 }
+    machine.starts(0)
+    if on(0) != 0 { return 6 }
+    var ids: [5]usize = undefined
+    call(0, SELF, 0, 0, 0)
+    ids[0] = machine.frameOf(0).*.rax
+    var n: usize = 1
+    while n <= 4 {
+        machine.startsThread(machine.frameOf(0), 0, n, true)
+        ids[n] = machine.get32(machine.areaOf(0) + machine.ID_WORD)
+        check(ids[n] != 0 && ids[n] != ids[n - 1], 9, n)
+        n += 1
+    }
+    // (The words' pages: made by a wait that finds another value.)
+    n = 0
+    while n <= 4 {
+        call(0, WAIT, wordOf(n), 1, machine.EVER)
+        n += 1
+    }
+    // Threads 2, 3 and 4 sleep, 3 and 4 on one word, 3 first; thread 1 is
+    // on the second processor.
+    machine.acting = 1
+    machine.starts(1)
+    check(on(1) == 1, 10, on(1))
+    call(1, WAIT, wordOf(1), 0, machine.EVER)
+    check(on(1) == 2, 11, on(1))
+    call(1, WAIT, wordOf(2), 0, machine.EVER)
+    check(on(1) == 3, 12, on(1))
+    call(1, WAIT, wordOf(3), 0, machine.EVER)
+    check(on(1) == 4, 13, on(1))
+    machine.acting = 0
+    call(0, WAKE, wordOf(1), 1, 0)
+    machine.acting = 1
+    call(1, WAIT, wordOf(3), 0, machine.EVER)
+    check(on(1) == 1, 14, on(1))
+    // (Thread 1 is told how its wait ended: the kernel has the call made
+    // again.)
+    call(1, WAIT, wordOf(1), 0, machine.EVER)
+    check(on(1) == 1 && machine.frameOf(1).*.rax == 0, 8, machine.frameOf(1).*.rax)
+    machine.acting = 0
+    const table = scheduler.processes()
+    const ready = &table.*.threads.lines[thread.Line.READY].count
+    check(ready.* == 0 && halts == 0 && smp.wakingCount() == 0, 15, ready.*)
+    const look = looks.of(0)
+    const sets = machine.areaOf(0) + machine.ADDRESS
+
+    // Where one processor runs, none looks.
+    hopes(COST, looks.FULL)
+    const running = smp.processors().*.running
+    smp.processors().*.running = 1
+    check(table.looksFor(0) == 0 && looked == 0 && look.*.found == 0 && look.*.vain == 0, 16, looked)
+    smp.processors().*.running = running
+
+    // A sooner deadline set while it looks, and no processor idles: the
+    // look ends there. The thread that waited with it timed out, which
+    // the first processor finds with the kernel, before any halt.
+    hopes(COST, 1)
+    meanwhile = Meanwhile.SOONER
+    lookFrom = 0
+    looked = 0
+    call(0, WAIT, wordOf(0), 0, machine.EVER)
+    check(looked != 0 && lookFrom < comes && lookTo >= comes - 200 && lookTo <= comes + 300, 23, lookTo - lookFrom)
+    check(on(0) == 1 && halts == 0 && look.*.vain == 1 && look.*.found == 0, 24, on(0))
+    again(deadline)
+    check(on(0) == 1 && machine.frameOf(0).*.rax != 0 && smp.wakingCount() == 0, 25, machine.frameOf(0).*.rax)
+    // (Thread 1 is on the first processor, thread 2 on the second; 0, 3
+    // and 4 sleep.)
+
+    // A flush asked of it while it looks: answered at its next look, not
+    // when it has the kernel again. In vain: the halt, and the wake there.
+    hopes(COST, 1)
+    meanwhile = Meanwhile.FLUSH
+    waits(wordOf(1))
+    check(on(0) == 1 && machine.frameOf(0).*.rax == 0 && halts == 1 && look.*.vain == 2 && meanwhile == Meanwhile.NOTHING, 32, halts)
+    check(smp.wakingCount() == 0 && ready.* == 0, 33, smp.wakingCount())
+
+    // Thread 3, held to the first processor, woken while that looks: it
+    // comes for it, and the idle one is sent nothing.
+    set(sets, 1)
+    call(0, SET, ids[3], AFFINITY, sets)
+    check(machine.frameOf(0).*.rax == 0 && table.*.threads.pinned == 1, 42, machine.frameOf(0).*.rax)
+    third(true)
+    hopes(COST, 1)
+    theirs = wordOf(3)
+    meanwhile = Meanwhile.OWN
+    waits(wordOf(1))
+    check(on(0) == 3 && machine.frameOf(0).*.rax == 0 && halts == 1 && look.*.found == 1, 43, on(0))
+    check(smp.wakingCount() == 0 && smp.someIdle(0) && machine.pending[2] == 0 && ready.* == 0, 44, smp.wakingCount())
+
+    // Thread 4, held to the third processor, woken while the first looks:
+    // the third is sent the interrupt. The first passes thread 4 over and
+    // takes its own, woken after it, for which nobody else is told.
+    set(sets, 4)
+    call(0, SET, ids[4], AFFINITY, sets)
+    check(machine.frameOf(0).*.rax == 0 && table.*.threads.pinned == 2, 54, machine.frameOf(0).*.rax)
+    hopes(COST, 1)
+    theirs = wordOf(3)
+    meanwhile = Meanwhile.OTHERS
+    waits(wordOf(3))
+    coming = 1
+    check(on(0) == 3 && machine.frameOf(0).*.rax == 0 && halts == 1 && look.*.found == 2, 55, on(0))
+    check(ready.* == 1 && smp.wakingCount() == 1 && machine.pending[0] == 0, 56, smp.wakingCount())
+    third(false)
+    // (Thread 4 runs anywhere again, and the first processor takes it
+    // where its thread sleeps: no look.)
+    set(sets, 7)
+    call(0, SET, ids[4], AFFINITY, sets)
+    check(machine.frameOf(0).*.rax == 0, 57, machine.frameOf(0).*.rax)
+    looked = 0
+    call(0, WAIT, wordOf(3), 0, machine.EVER)
+    check(on(0) == 4 && looked == 0 && ready.* == 0 && smp.wakingCount() == 0, 58, on(0))
+    again(machine.EVER)
+    check(on(0) == 4 && machine.frameOf(0).*.rax == 0, 59, machine.frameOf(0).*.rax)
+
+    // Thread 0 suspended, and woken: it is passed over. Resumed while the
+    // first processor looks, by a call that has the kernel: the way out
+    // of that call leaves it to the processor that comes.
+    call(0, SET, ids[0], SUSPEND, 0)
+    check(machine.frameOf(0).*.rax == 0, 62, machine.frameOf(0).*.rax)
+    call(0, WAKE, wordOf(0), 1, 0)
+    check(machine.frameOf(0).*.rax == 1 && ready.* == 0, 63, ready.*)
+    third(true)
+    hopes(COST, 1)
+    resumed = ids[0]
+    meanwhile = Meanwhile.RESUMES
+    waits(wordOf(4))
+    check(on(0) == 0 && machine.frameOf(0).*.rax == 0 && halts == 1 && look.*.found == 3, 64, on(0))
+    check(smp.wakingCount() == 0 && smp.someIdle(0) && machine.pending[2] == 0 && ready.* == 0, 65, smp.wakingCount())
+
+    beyond()
+    if failed != 0 { return failed }
+    return if machine.wrong != 0 { @intCast(u8, machine.wrong) } else { 13 }
+}
