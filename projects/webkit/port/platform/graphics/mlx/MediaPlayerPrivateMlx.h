@@ -25,12 +25,20 @@
 // first picture after it is shown at once, paused or not, and the sound
 // waits for it.
 //
-// A player that does not play keeps its threads, its decoder, its
-// pictures and its stream on MLX Audio, to go on at once. Only a few
-// players of the process do (idleLimit): the ones that stand longest give
-// all of it back (park) and get it again when they play or are sought. A
-// page with many videos would hold a decoder each otherwise, and so would
-// every video a page has dropped whose element is not collected.
+// Only what is seen is decoded. A video outside the window, in a tab
+// behind another, covered or without a size (isSeen) takes its samples at
+// their time as before, so that its clock, its sound and its end go on,
+// but keeps them from the last key picture on instead of decoding them
+// (doze), and decodes what it kept when it is seen again (wake), the
+// pictures of times gone by unshown. What a canvas or the page's script
+// takes pictures from counts as seen.
+//
+// A player that does not play, and one that is not seen, has its decoder
+// for a moment (standingTime), to go on at once, and all that stand
+// together 64 MiB of decoded pictures; then it is given back, with the
+// threads and the stream on MLX Audio of one that does not play (park),
+// and comes back when it plays, is sought or seen. The decoders' own
+// threads are the process's, shared by all players (media.mlx's crew).
 #pragma once
 
 #if ENABLE(VIDEO)
@@ -107,6 +115,24 @@ public:
     uint64_t nextLogIdentifier() { return ++m_lastLogIdentifier; }
 #endif
 
+    // What the reader sees of the video in the page (MlxVideoSight).
+    struct Sight {
+        // Outside the window, covered or transparent.
+        bool hidden { false };
+        // Half of the window or more is the video.
+        bool fillsWindow { false };
+        // The display's pixels it is shown on; empty when not known.
+        IntSize drawn;
+    };
+    // True when this is to be asked again after hiddenWait(): a video is
+    // hidden once it was for as long.
+    bool setSight(const Sight&);
+    static Seconds hiddenWait() { return 500_ms; }
+    // Whether the process has a player at all.
+    static bool anyVideo() { return s_players; }
+    bool hasPicture() const;
+    bool hasVideo() const final;
+
 private:
     // MediaPlayerPrivateInterface.
     constexpr MediaPlayerType mediaPlayerType() const final { return MediaPlayerType::GStreamer; }
@@ -128,9 +154,12 @@ private:
     void play() final;
     void pause() final;
     FloatSize naturalSize() const final { return m_naturalSize; }
-    bool hasVideo() const final;
     bool hasAudio() const final;
     void setPageIsVisible(bool) final;
+    void setViewportVisibility(ViewportVisibility) final;
+    void setPresentationSize(const IntSize&) final;
+    void startVideoFrameMetadataGathering() final { setGathering(true); }
+    void stopVideoFrameMetadataGathering() final { setGathering(false); }
     MediaTime duration() const final;
     MediaTime currentTime() const final;
     Ref<MediaTimePromise> seekToTarget(const SeekTarget&) final;
@@ -202,7 +231,10 @@ private:
     bool waitForClock(const MediaTime&, const Stream&, unsigned generation) WTF_REQUIRES_LOCK(m_lock);
     RefPtr<MediaSampleMlx> nextSample(Stream&, bool& ended) WTF_REQUIRES_LOCK(m_lock);
 
-    RefPtr<MediaSampleMlx> takeSample(Stream&, unsigned& generation, bool& ended);
+    // What takeSample came back with: a sample, the stream's end, that a
+    // dozing video is seen again, or nothing, the thread is to end.
+    enum class Taken : uint8_t { Sample, End, Sight, Nothing };
+    Taken takeSample(Stream&, unsigned& generation, RefPtr<MediaSampleMlx>&, bool dozes = false);
     void streamEnded(Stream&, unsigned generation);
     void startThreads();
     void stopThreads();
@@ -215,6 +247,12 @@ private:
     bool canPark() const;
     void park();
     void unpark();
+    void showAgain();
+
+    // Whether the video's pictures are looked at, by anyone (any thread).
+    bool isSeen() const;
+    void sightChanged();
+    void setGathering(bool);
 
     void audioLoop();
     void playAudioSample(AudioDecoding&, MediaSampleMlx&);
@@ -223,17 +261,22 @@ private:
     void writeAudio(AudioDecoding&, const MediaTime&, std::span<const float>);
 
     void videoLoop();
+    bool canDoze();
+    void doze(VideoDecoding&, MediaSampleMlx&);
+    void wake(VideoDecoding&);
+    void keepSample(VideoDecoding&, MediaSampleMlx&);
     void decodeVideoSample(VideoDecoding&, Ref<MediaSampleMlx>&&);
     bool decodePicture(VideoDecoding&, MediaSampleMlx&, bool display);
     bool skipLateSample(VideoDecoding&, MediaSampleMlx&);
     void openVideoDecoder(VideoDecoding&);
+    void closeVideoDecoder(VideoDecoding&);
     void traceVideoDecoder(VideoDecoding&);
     void useCPUVideoDecoder(VideoDecoding&);
     void configureVideo(VideoDecoding&, MediaTrackConfigurationMlx&);
     void discardFrames(VideoDecoding&);
     void presentDueFrames(VideoDecoding&);
     void presentFrame(VideoDecoding&, uint32_t slot, const Frame&);
-    void show(VideoDecoding&, Ref<NativeImage>&&, const Frame&);
+    void show(VideoDecoding&, Ref<NativeImage>&&, const Frame&, const IntSize& natural);
     void presentLastFrame(VideoDecoding&);
     void presentBlack(VideoDecoding&);
     void traceFrames(VideoDecoding&);
@@ -272,6 +315,8 @@ private:
     bool m_threadsShouldExit WTF_GUARDED_BY_LOCK(m_lock) { false };
     // The threads were told to end and have not been waited for (park).
     bool m_parked { false };
+    // Since when it does not play.
+    MonotonicTime m_idleSince;
     // The demuxer (port/mlx/media.mlx's) of a file.
     size_t m_demuxer WTF_GUARDED_BY_LOCK(m_lock) { 0 };
     Stream m_audio WTF_GUARDED_BY_LOCK(m_lock);
@@ -309,10 +354,36 @@ private:
 
     // The volume of the sound's stream, in 1/65536.
     std::atomic<uint32_t> m_streamVolume { 65536 };
-    std::atomic<bool> m_pageVisible { true };
 
-    Lock m_frameLock;
+    // What isSeen() is made of: the page is not behind another tab; the
+    // video lies in or near the viewport, or is shown apart from the page
+    // (the whole screen, a window of its own); its box has a size; it is
+    // not hidden in the page (setSight; since when it is, the main
+    // thread's); the page's script asks for each picture; when a picture
+    // was last taken by paint(), and until when it takes whole ones.
+    std::atomic<bool> m_pageVisible { true };
+    std::atomic<bool> m_nearViewport { false };
+    std::atomic<bool> m_apart { false };
+    std::atomic<bool> m_boxEmpty { false };
+    std::atomic<bool> m_hidden { false };
+    std::optional<MonotonicTime> m_hiddenSince;
+    std::atomic<bool> m_gathering { false };
+    std::atomic<MonotonicTime> m_paintedAt { MonotonicTime { } };
+    std::atomic<MonotonicTime> m_wholeUntil { MonotonicTime { } };
+    std::atomic<bool> m_fillsWindow { false };
+    std::atomic<uint64_t> m_drawnSize { 0 };
+    // The picture shown is older than the clock because nobody looked.
+    std::atomic<bool> m_behindSight { false };
+    // The bytes of the decoder's pictures.
+    std::atomic<size_t> m_decoderBytes { 0 };
+    static std::atomic<unsigned> s_players;
+
+    mutable Lock m_frameLock;
+    Condition m_frameCondition;
+    // The picture shown, maybe read smaller than the video is
+    // (m_lastNaturalSize).
     RefPtr<NativeImage> m_lastFrame WTF_GUARDED_BY_LOCK(m_frameLock);
+    IntSize m_lastNaturalSize WTF_GUARDED_BY_LOCK(m_frameLock);
     MediaTime m_lastFrameTime WTF_GUARDED_BY_LOCK(m_frameLock);
     RefPtr<CoordinatedPlatformLayerBufferProxy> m_layerProxy;
     // Pictures shown, not shown because they came too late (decoded or

@@ -31,6 +31,7 @@ const bits_module = @import("../h264/bits.mlx")
 const allocator_module = @import("../../bootstrap/allocator.mlx")
 const crews = @import("../task/crew.mlx")
 const waits = @import("../../bootstrap/os/wait.mlx")
+const share = @import("../codec_share.mlx")
 
 pub const Allocator = allocator_module.Allocator
 pub const Bits = bits_module.Bits
@@ -53,14 +54,21 @@ const PART_nLx2N: u32 = 6
 const PART_nRx2N: u32 = 7
 
 // A slot's picture: its planes and, for later pictures' temporal motion
-// vectors, its motion per 4x4 block.
+// vectors, its motion, all in one block of memory (one mapping, which
+// goes back to the system when it is freed). Temporal prediction reads
+// the motion of one 4x4 block in each 16x16 (8.5.3.2.8: the coordinates
+// are rounded down to multiples of 16), so only that is kept, 21 bytes
+// for 256 samples; the motion of every 4x4 block, which the picture's own
+// prediction and loop filter read, is the Decoder's.
 pub const Frame = struct {
     allocated: bool
+    memory: [*]u8
+    bytes: usize
     planes: [3][*]u16
     sizes: [3]usize
     width: u32
     height: u32
-    // Per 4x4 block: the motion of list 0 and 1 (x, y), the reference
+    // Per 16x16 block: the motion of list 0 and 1 (x, y), the reference
     // index (-1: none), the referenced picture's POC and whether it was
     // long-term; intra.
     mv: [*]i16
@@ -68,7 +76,6 @@ pub const Frame = struct {
     refPoc: [*]i32
     refLong: [*]u8
     intra: [*]u8
-    blocks: usize
     bitDepth: u32
     // The conformance window of its SPS: luma samples cropped left, top,
     // right, bottom.
@@ -202,10 +209,21 @@ pub const Decoder = struct {
     edges: [*]u8
     bsV: [*]u8
     bsH: [*]u8
+    // The motion of list 0 and 1 (x, y), the reference index (-1: none)
+    // and the referenced picture's POC.
+    mv: [*]i16
+    refIdx: [*]i8
+    refPoc: [*]i32
     mapBytes: usize
-    // A copy of the deblocked picture for SAO.
+    // The deblocked rows SAO still reads, those of three CTB rows: luma
+    // row y of the picture is row y % saoRows of the copy (chroma rows
+    // likewise, of half as many).
     saoCopy: [3][*]u16
     saoBytes: usize
+    saoRows: u32
+    // The picture is left as it is before the loop filters (a picture
+    // that is no reference, when there is no time for them).
+    unfiltered: bool
     // The picture.
     slot: usize
     frame: *Frame
@@ -268,11 +286,10 @@ pub const Decoder = struct {
     out8: [3][*]u8
     out8Bytes: [3]usize
     decoded: u64
-    // What prepare() last sized for: the std.h265 decoder, its parameter
-    // sets' generation, the PPS.
-    preparedFor: usize
-    preparedGeneration: u32
-    preparedPps: usize
+    // The parameter sets prepareStream() last ran for.
+    prepared: bool
+    preparedSps: h265.Sps
+    preparedPps: h265.Pps
 }
 
 fn zero(target: [*]u8, count: usize) -> void {
@@ -289,6 +306,15 @@ fn copyBytes(target: [*]u8, source: [*]const u8, count: usize) -> void {
         target[index] = source[index]
         index += 1
     }
+}
+
+fn sameBytes(a: [*]const u8, b: [*]const u8, count: usize) -> bool {
+    var index: usize = 0
+    while index < count {
+        if a[index] != b[index] { return false }
+        index += 1
+    }
+    return true
 }
 
 fn clip3(low: i32, high: i32, value: i32) -> i32 {
@@ -339,19 +365,7 @@ fn createSharing(allocator: Allocator, frames: [*]Frame) -> ?*Decoder {
 
 fn freeFrame(d: *Decoder, frame: *Frame) -> void {
     if !frame.*.allocated { return }
-    const a = d.*.allocator
-    var c: usize = 0
-    while c < 3 {
-        if frame.*.sizes[c] != 0 { unsafe { a.free(@ptrCast([*]u8, frame.*.planes[c]), frame.*.sizes[c] * 2, 16) } }
-        c += 1
-    }
-    unsafe {
-        a.free(@ptrCast([*]u8, frame.*.mv), frame.*.blocks * 8, 16)
-        a.free(@ptrCast([*]u8, frame.*.refIdx), frame.*.blocks * 2, 16)
-        a.free(@ptrCast([*]u8, frame.*.refPoc), frame.*.blocks * 8, 16)
-    }
-    a.free(frame.*.refLong, frame.*.blocks * 2, 16)
-    a.free(frame.*.intra, frame.*.blocks, 16)
+    d.*.allocator.free(frame.*.memory, frame.*.bytes, 16)
     frame.*.allocated = false
 }
 
@@ -376,15 +390,11 @@ fn freeMaps(d: *Decoder) -> void {
     a.free(d.*.edges, blocks, 16)
     a.free(d.*.bsV, blocks, 16)
     a.free(d.*.bsH, blocks, 16)
-    var c: usize = 0
-    while c < 3 {
-        if d.*.saoBytes != 0 {
-            const size = if c == 0 { d.*.saoBytes } else { d.*.saoBytes / 4 }
-            unsafe { a.free(@ptrCast([*]u8, d.*.saoCopy[c]), size * 2, 16) }
-        }
-        if d.*.out8Bytes[c] != 0 { a.free(d.*.out8[c], d.*.out8Bytes[c], 16) }
-        d.*.out8Bytes[c] = 0
-        c += 1
+    unsafe {
+        a.free(@ptrCast([*]u8, d.*.mv), blocks * 8, 16)
+        a.free(@ptrCast([*]u8, d.*.refIdx), blocks * 2, 16)
+        a.free(@ptrCast([*]u8, d.*.refPoc), blocks * 8, 16)
+        a.free(@ptrCast([*]u8, d.*.saoCopy[0]), d.*.saoBytes, 16)
     }
     d.*.saoBytes = 0
     d.*.mapBytes = 0
@@ -400,6 +410,11 @@ pub fn destroy(d: *Decoder) -> void {
         unsafe { d.*.allocator.free(@ptrCast([*]u8, d.*.frames), h265.SLOTS * @sizeOf(Frame), 16) }
     }
     freeMaps(d)
+    var c: usize = 0
+    while c < 3 {
+        if d.*.out8Bytes[c] != 0 { d.*.allocator.free(d.*.out8[c], d.*.out8Bytes[c], 16) }
+        c += 1
+    }
     bits_module.deinit(&d.*.bits)
     unsafe { d.*.allocator.free(@ptrCast([*]u8, d), @sizeOf(Decoder), 16) }
 }
@@ -572,38 +587,41 @@ const VERT2: [4]u8 = [4]u8{ 0, 16, 1, 17 }
 
 // ---- The sequence and the picture ----
 
-// Sizes everything for the SPS and PPS: false without memory.
+// Everything sized and set for the SPS and PPS: false without memory.
 fn prepare(d: *Decoder, sps: *h265.Sps, pps: *h265.Pps) -> bool {
-    if !prepareSize(d, sps) { return false }
+    if !prepareMaps(d, sps) { return false }
     prepareStream(d, sps, pps)
     return true
 }
 
+// The geometry of the SPS's pictures and the samples' depths, which are
+// all that reading a slice header takes.
+fn setSize(d: *Decoder, sps: *h265.Sps) -> void {
+    const s = &sps.*.std
+    d.*.width = sps.*.width
+    d.*.height = sps.*.height
+    d.*.chromaFormat = s.*.chroma_format_idc
+    d.*.log2Ctb = sps.*.log2CtbSize
+    d.*.ctbSize = @intCast(u32, 1) << @intCast(u5, d.*.log2Ctb)
+    d.*.ctbW = (d.*.width + d.*.ctbSize - 1) / d.*.ctbSize
+    d.*.ctbH = (d.*.height + d.*.ctbSize - 1) / d.*.ctbSize
+    d.*.ctbCount = d.*.ctbW * d.*.ctbH
+    d.*.blocksW = (d.*.width + 3) / 4
+    d.*.blocksH = (d.*.height + 3) / 4
+    d.*.bitDepth = @intCast(u32, s.*.bit_depth_luma_minus8) + 8
+    d.*.bitDepthC = @intCast(u32, s.*.bit_depth_chroma_minus8) + 8
+}
+
 // The maps sized for the SPS's pictures (allocating): false without
 // memory.
-fn prepareSize(d: *Decoder, sps: *h265.Sps) -> bool {
-    const s = &sps.*.std
-    const log2Ctb = sps.*.log2CtbSize
-    const width = sps.*.width
-    const height = sps.*.height
-    const ctbSize = @intCast(u32, 1) << @intCast(u5, log2Ctb)
-    const ctbW = (width + ctbSize - 1) / ctbSize
-    const ctbH = (height + ctbSize - 1) / ctbSize
-    const sameSize = d.*.mapBytes != 0 && d.*.width == width && d.*.height == height && d.*.log2Ctb == log2Ctb && d.*.chromaFormat == s.*.chroma_format_idc
+fn prepareMaps(d: *Decoder, sps: *h265.Sps) -> bool {
+    const sameSize = d.*.mapBytes != 0 && d.*.width == sps.*.width && d.*.height == sps.*.height && d.*.log2Ctb == sps.*.log2CtbSize && d.*.chromaFormat == sps.*.std.chroma_format_idc
     if !sameSize {
         // (Frames keep their size until reused: those still to be output
         // are read after the new sequence began.)
         freeMaps(d)
-        d.*.width = width
-        d.*.height = height
-        d.*.chromaFormat = s.*.chroma_format_idc
-        d.*.log2Ctb = log2Ctb
-        d.*.ctbSize = ctbSize
-        d.*.ctbW = ctbW
-        d.*.ctbH = ctbH
-        d.*.ctbCount = ctbW * ctbH
-        d.*.blocksW = (width + 3) / 4
-        d.*.blocksH = (height + 3) / 4
+        d.*.prepared = false
+        setSize(d, sps)
         const blocks = @intCast(usize, d.*.blocksW * d.*.blocksH)
         const a = d.*.allocator
         const count = @intCast(usize, d.*.ctbCount)
@@ -622,6 +640,16 @@ fn prepareSize(d: *Decoder, sps: *h265.Sps) -> bool {
         const edges = a.alloc(blocks, 16)
         const bsV = a.alloc(blocks, 16)
         const bsH = a.alloc(blocks, 16)
+        const mv = a.alloc(blocks * 8, 16)
+        const refIdx = a.alloc(blocks * 2, 16)
+        const refPoc = a.alloc(blocks * 8, 16)
+        // (Three CTB rows of luma, then half of each kind of chroma's.)
+        const rows = d.*.ctbSize * 3
+        const lumaCopy = @intCast(usize, d.*.width * rows)
+        const chromaCopy = if d.*.chromaFormat == 0 { @intCast(usize, 0) } else { @intCast(usize, (d.*.width / 2) * (rows / 2)) }
+        const copyBytesOf = (lumaCopy + chromaCopy * 2) * 2
+        const saoCopy = a.alloc(copyBytesOf, 16)
+        if mv == null || refIdx == null || refPoc == null || saoCopy == null { return false }
         if rsToTs == null || tsToRs == null || tileId == null || ctbs == null || zscan == null || qp == null || ctDepth == null || skip == null || predMode == null || intraMode == null || noFilter == null || coded == null || edges == null || bsV == null || bsH == null { return false }
         unsafe {
             d.*.rsToTs = @ptrCast([*]u32, rsToTs.?)
@@ -641,18 +669,16 @@ fn prepareSize(d: *Decoder, sps: *h265.Sps) -> bool {
         d.*.bsV = bsV.?
         d.*.bsH = bsH.?
         d.*.mapBytes = blocks
-        const lumaSize = @intCast(usize, width * height)
-        var c: usize = 0
-        while c < 3 {
-            const size = if c == 0 { lumaSize } else { chromaSize(d) }
-            if size != 0 {
-                const memory = a.alloc(size * 2, 16)
-                if memory == null { return false }
-                unsafe { d.*.saoCopy[c] = @ptrCast([*]u16, memory.?) }
-            }
-            c += 1
+        unsafe {
+            d.*.mv = @ptrCast([*]i16, mv.?)
+            d.*.refIdx = @ptrCast([*]i8, refIdx.?)
+            d.*.refPoc = @ptrCast([*]i32, refPoc.?)
+            d.*.saoCopy[0] = @ptrCast([*]u16, saoCopy.?)
         }
-        d.*.saoBytes = lumaSize
+        d.*.saoCopy[1] = &d.*.saoCopy[0][lumaCopy]
+        d.*.saoCopy[2] = &d.*.saoCopy[0][lumaCopy + chromaCopy]
+        d.*.saoRows = rows
+        d.*.saoBytes = copyBytesOf
     }
     return true
 }
@@ -660,6 +686,12 @@ fn prepareSize(d: *Decoder, sps: *h265.Sps) -> bool {
 // What the SPS and PPS set (allocating nothing): bit depths, block
 // sizes, tiles, scaling factors.
 fn prepareStream(d: *Decoder, sps: *h265.Sps, pps: *h265.Pps) -> void {
+    unsafe {
+        if d.*.prepared && sameBytes(@ptrCast([*]const u8, sps), @ptrCast([*]const u8, &d.*.preparedSps), @sizeOf(h265.Sps)) && sameBytes(@ptrCast([*]const u8, pps), @ptrCast([*]const u8, &d.*.preparedPps), @sizeOf(h265.Pps)) { return }
+        copyBytes(@ptrCast([*]u8, &d.*.preparedSps), @ptrCast([*]const u8, sps), @sizeOf(h265.Sps))
+        copyBytes(@ptrCast([*]u8, &d.*.preparedPps), @ptrCast([*]const u8, pps), @sizeOf(h265.Pps))
+    }
+    d.*.prepared = true
     const s = &sps.*.std
     d.*.bitDepth = @intCast(u32, s.*.bit_depth_luma_minus8) + 8
     d.*.bitDepthC = @intCast(u32, s.*.bit_depth_chroma_minus8) + 8
@@ -816,45 +848,61 @@ fn prepareScaling(d: *Decoder, sps: *h265.Sps, pps: *h265.Pps) -> void {
     }
 }
 
+// 16x16 blocks in `samples` samples.
+fn motionBlocks(samples: u32) -> usize { return @intCast(usize, (samples + 15) / 16) }
+
+// How many pictures a free slot keeps its frame for: a stream takes as
+// many slots as it has references and pictures waiting, and more only now
+// and then.
+const REST: u32 = 24
+
+// Frames of slots nothing has used for a while go back.
+fn restFrames(d: *Decoder, h: *h265.Decoder) -> void {
+    var slot: usize = 0
+    while slot < h265.SLOTS {
+        const frame = &d.*.frames[slot]
+        if frame.*.allocated && !h.*.frames[slot].used && d.*.nextId -% frame.*.id > REST {
+            if @atomicLoad(u32, &frame.*.writing, acquire) == 0 && @atomicLoad(u32, &frame.*.readers, acquire) == 0 { freeFrame(d, frame) }
+        }
+        slot += 1
+    }
+}
+
 fn ensureFrame(d: *Decoder, slot: usize) -> bool {
     const frame = &d.*.frames[slot]
     frame.*.bitDepth = d.*.bitDepth
     if frame.*.allocated && frame.*.width == d.*.width && frame.*.height == d.*.height && frame.*.sizes[1] == chromaSize(d) { return true }
     freeFrame(d, frame)
-    const a = d.*.allocator
-    const blocks = @intCast(usize, d.*.blocksW * d.*.blocksH)
-    var c: usize = 0
-    while c < 3 {
-        const size = if c == 0 { @intCast(usize, d.*.width * d.*.height) } else { chromaSize(d) }
-        frame.*.sizes[c] = size
-        if size != 0 {
-            const memory = a.alloc(size * 2, 16)
-            if memory == null { return false }
-            unsafe { frame.*.planes[c] = @ptrCast([*]u16, memory.?) }
-        } else {
-            frame.*.planes[c] = frame.*.planes[0]
-        }
-        c += 1
-    }
-    const mv = a.alloc(blocks * 8, 16)
-    const refIdx = a.alloc(blocks * 2, 16)
-    const refPoc = a.alloc(blocks * 8, 16)
-    const refLong = a.alloc(blocks * 2, 16)
-    const intra = a.alloc(blocks, 16)
-    if mv == null || refIdx == null || refPoc == null || refLong == null || intra == null { return false }
+    const blocks = motionBlocks(d.*.width) * motionBlocks(d.*.height)
+    const luma = @intCast(usize, d.*.width * d.*.height)
+    const chroma = chromaSize(d)
+    const samples = (luma + chroma * 2) * 2
+    // The planes, then the POCs (at a multiple of 4), the vectors, the
+    // rest.
+    const pocsAt = (samples + 3) & ~@intCast(usize, 3)
+    const bytes = pocsAt + blocks * 21
+    const memory = d.*.allocator.alloc(bytes, 16)
+    if memory == null { return false }
+    frame.*.memory = memory.?
+    frame.*.bytes = bytes
     unsafe {
-        frame.*.mv = @ptrCast([*]i16, mv.?)
-        frame.*.refIdx = @ptrCast([*]i8, refIdx.?)
-        frame.*.refPoc = @ptrCast([*]i32, refPoc.?)
+        frame.*.planes[0] = @ptrCast([*]u16, memory.?)
+        frame.*.refPoc = @ptrCast([*]i32, &memory.?[pocsAt])
+        frame.*.mv = @ptrCast([*]i16, &memory.?[pocsAt + blocks * 8])
+        frame.*.refIdx = @ptrCast([*]i8, &memory.?[pocsAt + blocks * 16])
     }
-    frame.*.refLong = refLong.?
-    frame.*.intra = intra.?
-    frame.*.blocks = blocks
+    frame.*.refLong = &memory.?[pocsAt + blocks * 18]
+    frame.*.intra = &memory.?[pocsAt + blocks * 20]
+    frame.*.planes[1] = if chroma != 0 { &frame.*.planes[0][luma] } else { frame.*.planes[0] }
+    frame.*.planes[2] = if chroma != 0 { &frame.*.planes[0][luma + chroma] } else { frame.*.planes[0] }
+    frame.*.sizes[0] = luma
+    frame.*.sizes[1] = chroma
+    frame.*.sizes[2] = chroma
     frame.*.width = d.*.width
     frame.*.height = d.*.height
     frame.*.allocated = true
     // A picture never decoded (a missing reference) is mid grey.
-    c = 0
+    var c: usize = 0
     while c < 3 {
         const middle = @intCast(u16, 1) << @intCast(u4, (if c == 0 { d.*.bitDepth } else { d.*.bitDepthC }) - 1)
         var k: usize = 0
@@ -1338,13 +1386,20 @@ fn buildLists(d: *Decoder, h: *h265.Decoder) -> void {
     }
 }
 
+// Whether a slot has a picture that this one can be predicted from: one
+// of its size.
+fn readable(d: *Decoder, slot: usize) -> bool {
+    const frame = &d.*.frames[slot]
+    return frame.*.allocated && frame.*.width == d.*.width && frame.*.height == d.*.height && frame.*.sizes[1] == chromaSize(d)
+}
+
 // A slot std.h265 named (NO_SLOT: a missing reference) as one with a
 // frame: the missing one's own (grey) when it has none.
 fn slotOf(d: *Decoder, slot: u8) -> usize {
-    if slot != h265.NO_SLOT && @intCast(usize, slot) < h265.SLOTS && d.*.frames[@intCast(usize, slot)].allocated { return @intCast(usize, slot) }
+    if slot != h265.NO_SLOT && @intCast(usize, slot) < h265.SLOTS && readable(d, @intCast(usize, slot)) { return @intCast(usize, slot) }
     var k: usize = 0
     while k < h265.SLOTS {
-        if k != d.*.slot && d.*.frames[k].allocated { return k }
+        if k != d.*.slot && readable(d, k) { return k }
         k += 1
     }
     return d.*.slot
@@ -2705,12 +2760,11 @@ fn wrap16(value: i32) -> i32 {
 
 // The motion of the current picture's 4x4 block `at`.
 fn motionOf(d: *Decoder, at: usize, out: *Motion) -> void {
-    const frame = d.*.frame
     var list: usize = 0
     while list < 2 {
-        out.*.ref[list] = @intCast(i32, frame.*.refIdx[at * 2 + list])
-        out.*.mv[list][0] = @intCast(i32, frame.*.mv[at * 4 + list * 2])
-        out.*.mv[list][1] = @intCast(i32, frame.*.mv[at * 4 + list * 2 + 1])
+        out.*.ref[list] = @intCast(i32, d.*.refIdx[at * 2 + list])
+        out.*.mv[list][0] = @intCast(i32, d.*.mv[at * 4 + list * 2])
+        out.*.mv[list][1] = @intCast(i32, d.*.mv[at * 4 + list * 2 + 1])
         list += 1
     }
 }
@@ -2750,15 +2804,15 @@ fn temporalMv(d: *Decoder, xCb: i32, yCb: i32, xPb: i32, yPb: i32, nPbW: i32, nP
     const xBr = xPb + nPbW
     const yBr = yPb + nPbH
     if shr(yCb, log2Ctb) == shr(yBr, log2Ctb) && yBr < @intCast(i32, d.*.height) && xBr < @intCast(i32, d.*.width) {
-        if colocated(d, col, (xBr >> 4) << 4, (yBr >> 4) << 4, refIdx, x, out) { return true }
+        if colocated(d, col, xBr >> 4, yBr >> 4, refIdx, x, out) { return true }
     }
-    return colocated(d, col, ((xPb + (nPbW >> 1)) >> 4) << 4, ((yPb + (nPbH >> 1)) >> 4) << 4, refIdx, x, out)
+    return colocated(d, col, (xPb + (nPbW >> 1)) >> 4, (yPb + (nPbH >> 1)) >> 4, refIdx, x, out)
 }
 
-// The collocated motion vectors (8.5.3.2.9) of the block at (x, y) in
+// The collocated motion vectors (8.5.3.2.9) of the 16x16 block (x, y) of
 // `col`.
 fn colocated(d: *Decoder, col: *Frame, x: i32, y: i32, refIdx: i32, list: usize, out: *[2]i32) -> bool {
-    const at = blockAt(d, x, y)
+    const at = @intCast(usize, y) * motionBlocks(col.*.width) + @intCast(usize, x)
     if col.*.intra[at] != 0 { return false }
     const ref0 = col.*.refIdx[at * 2]
     const ref1 = col.*.refIdx[at * 2 + 1]
@@ -3022,7 +3076,10 @@ fn amvp(d: *Decoder, xCb: i32, yCb: i32, nCbS: i32, xPb: i32, yPb: i32, nPbW: i3
     if !isScaled {
         if hasB {
             hasA = true
-            mvA = mvB
+            // (Number by number: a pair given to one of two variables here
+            // would be a value of the arena.)
+            mvA[0] = mvB[0]
+            mvA[1] = mvB[1]
         }
         hasB = false
         k = 2
@@ -3038,21 +3095,25 @@ fn amvp(d: *Decoder, xCb: i32, yCb: i32, nCbS: i32, xPb: i32, yPb: i32, nPbW: i3
     candidates[1][1] = 0
     var count: u32 = 0
     if hasA {
-        candidates[0] = mvA
+        candidates[0][0] = mvA[0]
+        candidates[0][1] = mvA[1]
         count = 1
     }
     if hasB && (!hasA || mvA[0] != mvB[0] || mvA[1] != mvB[1]) {
-        candidates[count] = mvB
+        candidates[count][0] = mvB[0]
+        candidates[count][1] = mvB[1]
         count += 1
     }
     if count < 2 && flag == count && d.*.header.temporalMvp {
         var mvCol: [2]i32 = undefined
         if temporalMv(d, xCb, yCb, xPb, yPb, nPbW, nPbH, refIdx, x, &mvCol) {
-            candidates[count] = mvCol
+            candidates[count][0] = mvCol[0]
+            candidates[count][1] = mvCol[1]
             count += 1
         }
     }
-    out.* = candidates[flag]
+    out.*[0] = candidates[flag][0]
+    out.*[1] = candidates[flag][1]
 }
 
 // prediction_unit() (7.3.8.6) and the block predicted into the picture.
@@ -3171,7 +3232,8 @@ fn mvdCoding(d: *Decoder, out: *[2]i32) -> void {
     }
 }
 
-// The motion into the current picture's 4x4 blocks.
+// The motion into the current picture's 4x4 blocks, that of the first of
+// each 16x16 into its frame too.
 fn storeMotion(d: *Decoder, x0: i32, y0: i32, w: i32, h: i32, motion: *Motion) -> void {
     const frame = d.*.frame
     var by = y0 >> 2
@@ -3179,17 +3241,28 @@ fn storeMotion(d: *Decoder, x0: i32, y0: i32, w: i32, h: i32, motion: *Motion) -
         var bx = x0 >> 2
         while bx < (x0 + w) >> 2 {
             const at = @intCast(usize, by * @intCast(i32, d.*.blocksW) + bx)
+            const kept = (bx | by) & 3 == 0
+            const to = @intCast(usize, by >> 2) * motionBlocks(d.*.width) + @intCast(usize, bx >> 2)
             var list: usize = 0
             while list < 2 {
                 const ref = motion.*.ref[list]
-                frame.*.refIdx[at * 2 + list] = @intCast(i8, ref)
-                frame.*.mv[at * 4 + list * 2] = @intCast(i16, if ref >= 0 { motion.*.mv[list][0] } else { 0 })
-                frame.*.mv[at * 4 + list * 2 + 1] = @intCast(i16, if ref >= 0 { motion.*.mv[list][1] } else { 0 })
-                frame.*.refPoc[at * 2 + list] = if ref >= 0 { d.*.refPocs[list][@intCast(usize, ref)] } else { 0 }
-                frame.*.refLong[at * 2 + list] = if ref >= 0 && d.*.refLong[list][@intCast(usize, ref)] { 1 } else { 0 }
+                const mvx = @intCast(i16, if ref >= 0 { motion.*.mv[list][0] } else { 0 })
+                const mvy = @intCast(i16, if ref >= 0 { motion.*.mv[list][1] } else { 0 })
+                const poc = if ref >= 0 { d.*.refPocs[list][@intCast(usize, ref)] } else { 0 }
+                d.*.refIdx[at * 2 + list] = @intCast(i8, ref)
+                d.*.mv[at * 4 + list * 2] = mvx
+                d.*.mv[at * 4 + list * 2 + 1] = mvy
+                d.*.refPoc[at * 2 + list] = poc
+                if kept {
+                    frame.*.refIdx[to * 2 + list] = @intCast(i8, ref)
+                    frame.*.mv[to * 4 + list * 2] = mvx
+                    frame.*.mv[to * 4 + list * 2 + 1] = mvy
+                    frame.*.refPoc[to * 2 + list] = poc
+                    frame.*.refLong[to * 2 + list] = if ref >= 0 && d.*.refLong[list][@intCast(usize, ref)] { 1 } else { 0 }
+                }
                 list += 1
             }
-            frame.*.intra[at] = 0
+            if kept { frame.*.intra[to] = 0 }
             bx += 1
         }
         by += 1
@@ -3204,9 +3277,9 @@ fn markIntra(d: *Decoder, x0: i32, y0: i32, size: i32) -> void {
         var bx = x0 >> 2
         while bx < (x0 + size) >> 2 {
             const at = @intCast(usize, by * @intCast(i32, d.*.blocksW) + bx)
-            frame.*.refIdx[at * 2] = -1
-            frame.*.refIdx[at * 2 + 1] = -1
-            frame.*.intra[at] = 1
+            d.*.refIdx[at * 2] = -1
+            d.*.refIdx[at * 2 + 1] = -1
+            if (bx | by) & 3 == 0 { frame.*.intra[@intCast(usize, by >> 2) * motionBlocks(d.*.width) + @intCast(usize, bx >> 2)] = 1 }
             bx += 1
         }
         by += 1
@@ -3409,7 +3482,9 @@ fn predictInter(d: *Decoder, xPb: i32, yPb: i32, w: i32, h: i32, motion: *Motion
                 const luma = yPb + h + (mvy >> 2) + 4
                 const chroma = 2 * ((yPb >> 1) + (h >> 1) + (mvy >> 3) + 2)
                 const needed = clip3(0, @intCast(i32, d.*.height), maximum(luma, chroma))
-                awaitCounter(&frame.*.progress, &frame.*.writing, @intCast(u32, needed))
+                // (The picture itself stands in for one that is missing:
+                // slotOf. Its rows are not waited for.)
+                if frame != d.*.frame { awaitCounter(&frame.*.progress, &frame.*.writing, @intCast(u32, needed)) }
             }
             list += 1
         }
@@ -3504,29 +3579,28 @@ fn predictInter(d: *Decoder, xPb: i32, yPb: i32, w: i32, h: i32, motion: *Motion
 // The boundary strength of the edge between 4x4 blocks `p` and `q`
 // (8.7.2.4); `transform` whether it is a transform block edge.
 fn boundaryStrength(d: *Decoder, p: usize, q: usize, transform: bool) -> u8 {
-    const frame = d.*.frame
     if d.*.predMode[p] == MODE_INTRA || d.*.predMode[q] == MODE_INTRA { return 2 }
     if transform && (d.*.coded[p] != 0 || d.*.coded[q] != 0) { return 1 }
     // The motion: the pictures referenced and the vectors.
-    const pr0 = frame.*.refIdx[p * 2] >= 0
-    const pr1 = frame.*.refIdx[p * 2 + 1] >= 0
-    const qr0 = frame.*.refIdx[q * 2] >= 0
-    const qr1 = frame.*.refIdx[q * 2 + 1] >= 0
+    const pr0 = d.*.refIdx[p * 2] >= 0
+    const pr1 = d.*.refIdx[p * 2 + 1] >= 0
+    const qr0 = d.*.refIdx[q * 2] >= 0
+    const qr1 = d.*.refIdx[q * 2 + 1] >= 0
     const pCount = (if pr0 { 1 } else { 0 }) + (if pr1 { 1 } else { 0 })
     const qCount = (if qr0 { 1 } else { 0 }) + (if qr1 { 1 } else { 0 })
     if pCount != qCount { return 1 }
-    const mv = frame.*.mv
+    const mv = d.*.mv
     if pCount == 1 {
         const pl: usize = if pr0 { 0 } else { 1 }
         const ql: usize = if qr0 { 0 } else { 1 }
-        if frame.*.refPoc[p * 2 + pl] != frame.*.refPoc[q * 2 + ql] { return 1 }
+        if d.*.refPoc[p * 2 + pl] != d.*.refPoc[q * 2 + ql] { return 1 }
         if far(mv, p * 4 + pl * 2, q * 4 + ql * 2) { return 1 }
         return 0
     }
-    const p0 = frame.*.refPoc[p * 2]
-    const p1 = frame.*.refPoc[p * 2 + 1]
-    const q0 = frame.*.refPoc[q * 2]
-    const q1 = frame.*.refPoc[q * 2 + 1]
+    const p0 = d.*.refPoc[p * 2]
+    const p1 = d.*.refPoc[p * 2 + 1]
+    const q0 = d.*.refPoc[q * 2]
+    const q1 = d.*.refPoc[q * 2 + 1]
     if p0 == q0 && p0 == p1 && q0 == q1 {
         // All four the same picture: either pairing close enough.
         const straight = far(mv, p * 4, q * 4) || far(mv, p * 4 + 2, q * 4 + 2)
@@ -3792,14 +3866,18 @@ fn keepRows(d: *Decoder, first: i32, end: i32) -> void {
     while c < components {
         const scale: i32 = if c == 0 { 0 } else { 1 }
         const pw = @intCast(usize, @intCast(i32, d.*.width) >> @intCast(u5, scale))
-        const from = @intCast(usize, first >> @intCast(u5, scale)) * pw
-        const to = @intCast(usize, end >> @intCast(u5, scale)) * pw
-        const source = d.*.frame.*.planes[c]
-        const target = d.*.saoCopy[c]
-        var k = from
-        while k < to {
-            target[k] = source[k]
-            k += 1
+        const rows = @intCast(usize, d.*.saoRows >> @intCast(u5, scale))
+        var y = @intCast(usize, first >> @intCast(u5, scale))
+        const last = @intCast(usize, end >> @intCast(u5, scale))
+        while y < last {
+            const source: [*]u16 = &d.*.frame.*.planes[c][y * pw]
+            const target: [*]u16 = &d.*.saoCopy[c][y % rows * pw]
+            var k: usize = 0
+            while k < pw {
+                target[k] = source[k]
+                k += 1
+            }
+            y += 1
         }
         c += 1
     }
@@ -3810,8 +3888,8 @@ fn saoRow(d: *Decoder, row: u32) -> void {
     const components: u32 = if d.*.chromaFormat == 0 { 1 } else { 3 }
     var c: u32 = 0
     while c < components {
-        const source = d.*.saoCopy[c]
         const plane = d.*.frame.*.planes[c]
+        const rows = @intCast(i32, d.*.saoRows) >> @intCast(u5, if c == 0 { 0 } else { 1 })
         const scale: i32 = if c == 0 { 0 } else { 1 }
         const pw = @intCast(i32, d.*.width) >> @intCast(u5, scale)
         const ph = @intCast(i32, d.*.height) >> @intCast(u5, scale)
@@ -3872,13 +3950,18 @@ fn saoRow(d: *Decoder, row: u32) -> void {
             while y < y1 {
                 var x = x0
                 const edgeRow = y == y0 || y == y1 - 1
+                const source: [*]u16 = &d.*.saoCopy[c][@intCast(usize, y % rows * pw)]
+                const above: [*]u16 = &d.*.saoCopy[c][@intCast(usize, (if y == 0 { 0 } else { y - 1 }) % rows * pw)]
+                const below: [*]u16 = &d.*.saoCopy[c][@intCast(usize, (y + 1) % rows * pw)]
+                const sourceA = if dyA < 0 { above } else if dyA > 0 { below } else { source }
+                const sourceB = if dyB < 0 { above } else if dyB > 0 { below } else { source }
                 while x < x1 {
                     if anyNoFilter && d.*.noFilter[blockAt(d, shl(x, scale), shl(y, scale))] != 0 {
                         x += 1
                         continue
                     }
                     const at = @intCast(usize, y * pw + x)
-                    const value = @intCast(i32, source[at])
+                    const value = @intCast(i32, source[@intCast(usize, x)])
                     if kind == 1 {
                         const band = bands[@intCast(usize, value >> bandShift)]
                         plane[at] = @intCast(u16, clip3(0, maxValue, value + offsets[@intCast(usize, band)]))
@@ -3894,8 +3977,8 @@ fn saoRow(d: *Decoder, row: u32) -> void {
                             usable = saoNeighbour(d, xl, yl, shl(ax, scale), shl(ay, scale)) && saoNeighbour(d, xl, yl, shl(bx, scale), shl(by2, scale))
                         }
                         if usable {
-                            const a = @intCast(i32, source[@intCast(usize, ay * pw + ax)])
-                            const b = @intCast(i32, source[@intCast(usize, by2 * pw + bx)])
+                            const a = @intCast(i32, sourceA[@intCast(usize, ax)])
+                            const b = @intCast(i32, sourceB[@intCast(usize, bx)])
                             var edge = 2 + (if value > a { 1 } else if value < a { -1 } else { 0 }) + (if value > b { 1 } else if value < b { -1 } else { 0 })
                             if edge <= 2 { edge = if edge == 2 { 0 } else { edge + 1 } }
                             plane[at] = @intCast(u16, clip3(0, maxValue, value + offsets[@intCast(usize, edge)]))
@@ -3919,6 +4002,10 @@ fn filterRow(d: *Decoder, row: u32) -> void {
     const ctb = @intCast(i32, d.*.ctbSize)
     const height = @intCast(i32, d.*.height)
     const last = row + 1 == d.*.ctbH
+    if d.*.unfiltered {
+        publish(d, &d.*.frame.*.progress, if last { d.*.height } else { (row + 1) * d.*.ctbSize })
+        return
+    }
     const top = @intCast(i32, row) * ctb
     const bottom = minimum(top + ctb, height)
     deblock(d, top >> 2, (bottom + 3) >> 2)
@@ -4008,7 +4095,7 @@ fn startFrame(d: *Decoder, slot: usize, poc: i32, sps: *h265.Sps) -> bool {
     frame.*.crop[2] = sps.*.cropRight
     frame.*.crop[3] = sps.*.cropBottom
     frame.*.id = d.*.nextId
-    d.*.nextId += 1
+    d.*.nextId +%= 1
     return true
 }
 
@@ -4049,13 +4136,9 @@ pub fn decodePicture(d: *Decoder, h: *h265.Decoder, bytes: [*]const u8) -> Statu
     if !decodable(sps) { return Status.unsupported }
     d.*.sps = sps
     d.*.pps = pps
-    if d.*.mapBytes == 0 || d.*.preparedFor != @intFromPtr(h) || d.*.preparedGeneration != h.*.generation || d.*.preparedPps != @intFromPtr(pps) {
-        if !prepare(d, sps, pps) { return Status.noMemory }
-        d.*.preparedFor = @intFromPtr(h)
-        d.*.preparedGeneration = h.*.generation
-        d.*.preparedPps = @intFromPtr(pps)
-    }
+    if !prepare(d, sps, pps) { return Status.noMemory }
     const slot = picture.*.slot
+    restFrames(d, h)
     if !startFrame(d, slot, picture.*.poc, sps) { return Status.noMemory }
     startPicture(d, slot, picture.*.poc)
     var failed = false
@@ -4108,12 +4191,22 @@ fn loadSlice(d: *Decoder, h: *h265.Decoder, nal: [*]const u8, length: usize, pps
 // the pictures reading it and its last decode are done; awaitSlot() waits
 // for a slot's picture before it is read, and like every wait of the
 // caller's thread decodes a picture meanwhile when more are waiting than
-// the crew can begin. Decoding
-// allocates nothing (the caller's thread sizes everything in submit()).
+// the crew can begin.
+//
+// A picture is decoded with a Decoder of std.codec_share's, its maps
+// sized to the picture at hand: as many as pictures are decoded at once
+// in the whole program. A pool that is one of the program's videos
+// (createPoolAmong) has its seats and its bound of waiting pictures from
+// there too.
 
 pub const MAX_THREADS: usize = crews.MOST
 // Pictures in flight at most.
 const JOBS: usize = 18
+// Pictures given out by std.h265 and waiting in the pool for their
+// decoding, at most (as std.h264.decode's); past WAITING_BYTES in all the
+// program's videos together, one.
+pub const WAITING: usize = 3
+pub const WAITING_BYTES: usize = 33554432
 
 // What decoding needs of a slice segment: its header, the reference
 // lists, its PPS, and its RBSP (after the header).
@@ -4147,6 +4240,7 @@ const Job = struct {
     byteCapacity: usize
     // The slots the picture reads (a bit each).
     readers: u32
+    unfiltered: bool
     status: Status
 }
 
@@ -4156,13 +4250,20 @@ pub const Pool = struct {
     root: *Decoder
     // The pictures, by their numbers: picture n is jobs[n % JOBS].
     crew: crews.Crew
-    // What decodes on each seat of the crew: `threads` for the pool's
-    // tasks, the one after them for the caller's own thread.
+    // The most pictures at once beside the caller's own. `budget`: the
+    // pool is one of the program's videos, which have so many together
+    // (0: it has `threads` to itself); `first` among them or not.
     threads: usize
-    seats: [MAX_THREADS + 1]*Decoder
+    budget: usize
+    first: bool
     jobs: [*]Job
     // The picture decoded into each slot last.
     numbers: [h265.SLOTS]u32
+    // 1 when a picture had no memory to be decoded with, which the next
+    // submit() says.
+    exhausted: u32
+    // The next picture submitted is not loop filtered (leaveUnfiltered).
+    unfiltered: bool
     // Pictures std.h265 gave out, held (h.holdOutputs) until decoded:
     // slots and POCs, oldest first; the slot nextReady() gave last,
     // released at the next call (h265.SLOTS: none).
@@ -4175,7 +4276,14 @@ pub const Pool = struct {
 // A pool that decodes up to `threads` pictures at once beside the one the
 // caller's thread does while it waits (0: every picture is decoded in
 // submit()); null without memory.
-pub fn createPool(allocator: Allocator, threads: usize) -> ?*Pool {
+pub fn createPool(allocator: Allocator, threads: usize) -> ?*Pool { return makePool(allocator, threads, 0) }
+
+// A pool that is one of the program's videos: together they decode
+// `budget` pictures at once (std.codec_share says who has how many, and
+// bounds what they keep waiting); null without memory.
+pub fn createPoolAmong(allocator: Allocator, budget: usize) -> ?*Pool { return makePool(allocator, 0, if budget == 0 { 1 } else { budget }) }
+
+fn makePool(allocator: Allocator, threads: usize, budget: usize) -> ?*Pool {
     const memory = allocator.alloc(@sizeOf(Pool), 16)
     if memory == null { return null }
     var pool: *Pool = undefined
@@ -4189,10 +4297,7 @@ pub fn createPool(allocator: Allocator, threads: usize) -> ?*Pool {
     }
     pool.*.root = root.?
     const jobs = allocator.alloc(JOBS * @sizeOf(Job), 16)
-    const own = createSharing(allocator, root.?.*.frames)
-    if jobs == null || own == null {
-        if jobs != null { allocator.free(jobs.?, JOBS * @sizeOf(Job), 16) }
-        if own != null { destroy(own.?) }
+    if jobs == null {
         destroy(root.?)
         allocator.free(memory.?, @sizeOf(Pool), 16)
         return null
@@ -4200,25 +4305,58 @@ pub fn createPool(allocator: Allocator, threads: usize) -> ?*Pool {
     zero(jobs.?, JOBS * @sizeOf(Job))
     unsafe { pool.*.jobs = @ptrCast([*]Job, jobs.?) }
     pool.*.given = h265.SLOTS
-    unsafe { crews.open(&pool.*.crew, threads, decodeNumber, @intFromPtr(pool)) }
-    while pool.*.threads < pool.*.crew.seats {
-        const seat = createSharing(allocator, root.?.*.frames)
-        if seat == null { break }
-        seat.?.*.threaded = true
-        pool.*.seats[pool.*.threads] = seat.?
-        pool.*.threads += 1
-    }
-    // (Without memory for more: fewer at once.)
-    pool.*.crew.seats = pool.*.threads
-    own.?.*.threaded = pool.*.threads != 0
-    pool.*.seats[pool.*.threads] = own.?
+    pool.*.budget = budget
+    share.use(share.H265)
+    if budget != 0 { share.join() }
+    pool.*.threads = if budget != 0 { share.seats(budget, false) } else if threads > MAX_THREADS { MAX_THREADS } else { threads }
+    unsafe { crews.open(&pool.*.crew, pool.*.threads, decodeNumber, @intFromPtr(pool)) }
     return pool
 }
 
-// Picture `number` decoded on `seat`: a piece of the crew.
+// Whether the pool goes before the program's other videos (share.WEIGHT_FIRST)
+// or is one among them (WEIGHT_COMMON): the caller's thread says so,
+// between its pictures.
+pub fn setWeight(pool: *Pool, weight: u32) -> void {
+    const first = weight >= share.WEIGHT_FIRST
+    if pool.*.budget == 0 || first == pool.*.first { return }
+    pool.*.first = first
+    share.setFirst(first)
+}
+
+// The next picture submitted is left as it is before the loop filters: a
+// caller with too little time says so of a picture that is no reference
+// (its own samples suffer a little, no other picture's do).
+pub fn leaveUnfiltered(pool: *Pool) -> void { pool.*.unfiltered = true }
+
+// Picture `number` of the pool: a piece of its crew, on whatever thread,
+// with a Decoder that is this picture's until it is decoded.
 fn decodeNumber(context: usize, seat: usize, number: u32) -> void {
+    _ = seat
     const pool = unsafe { @ptrFromInt(*Pool, context) }
-    runJob(pool.*.seats[seat], &pool.*.jobs[@intCast(usize, number) % JOBS])
+    const job = &pool.*.jobs[@intCast(usize, number) % JOBS]
+    var scratch = share.takeScratch(share.H265)
+    if scratch == 0 {
+        const made = createSharing(share.allocator(), pool.*.root.*.frames)
+        if made != null { scratch = @intFromPtr(made.?) }
+    }
+    var decoded = false
+    if scratch != 0 {
+        const d = unsafe { @ptrFromInt(*Decoder, scratch) }
+        d.*.frames = pool.*.root.*.frames
+        // (Beside others: progress is told to those waiting for it.)
+        d.*.threaded = pool.*.threads != 0 || pool.*.budget != 0
+        if prepareMaps(d, &job.*.sps) {
+            runJob(d, job)
+            decoded = true
+        }
+        if !share.keepScratch(share.H265, scratch) { destroy(d) }
+    }
+    if !decoded {
+        // No memory: the picture stays what its slot held.
+        job.*.status = Status.noMemory
+        @atomicStore(u32, &pool.*.exhausted, 1, release)
+    }
+    finishJob(pool.*.root.*.frames, job)
 }
 
 // Waits until `word` is 0, which picture `last` or one before it sets.
@@ -4241,19 +4379,38 @@ pub fn awaitSlot(pool: *Pool, slot: usize) -> void {
 
 pub fn poolPlanes(pool: *Pool, slot: usize) -> Planes { return planes(pool.*.root, slot) }
 
-// planes8() of a slot's picture decoded by the pool (its 8-bit planes,
-// kept until the next call).
-pub fn poolPlanes8(pool: *Pool, slot: usize, y: *[*]const u8, cb: *[*]const u8, cr: *[*]const u8) -> bool { return planes8(pool.*.root, slot, y, cb, cr) }
+// The bytes of the pool's frames, for a caller that bounds what several
+// pools hold.
+pub fn poolBytes(pool: *Pool) -> usize {
+    var bytes: usize = 0
+    var slot: usize = 0
+    while slot < h265.SLOTS {
+        const frame = &pool.*.root.*.frames[slot]
+        if frame.*.allocated { bytes += frame.*.bytes }
+        slot += 1
+    }
+    return bytes
+}
 
 pub fn destroyPool(pool: *Pool) -> void {
+    // (Every picture submitted is decoded first.)
     unsafe { crews.close(&pool.*.crew) }
+    while pool.*.outputCount > 0 { _ = takeOutput(pool) }
+    if pool.*.budget != 0 {
+        if pool.*.first { share.setFirst(false) }
+        share.leave()
+    }
+    // The codec's last video gives back what its pictures were decoded
+    // with.
+    if share.unuse(share.H265) {
+        while true {
+            const scratch = share.takeScratch(share.H265)
+            if scratch == 0 { break }
+            destroy(unsafe { @ptrFromInt(*Decoder, scratch) })
+        }
+    }
     const a = pool.*.allocator
     var k: usize = 0
-    while k <= pool.*.threads {
-        destroy(pool.*.seats[k])
-        k += 1
-    }
-    k = 0
     while k < JOBS {
         const job = &pool.*.jobs[k]
         if job.*.sliceCapacity != 0 {
@@ -4313,13 +4470,15 @@ pub fn submit(pool: *Pool, h: *h265.Decoder, bytes: [*]const u8) -> Status {
     const pps = h265.ppsAt(h, @intCast(usize, picture.*.ppsId))
     if !sps.*.present || !pps.*.present { return Status.corrupt }
     if !decodable(sps) { return Status.unsupported }
-    // A new size: what is in flight first (the maps are made again).
-    if root.*.mapBytes != 0 && (sps.*.width != root.*.width || sps.*.height != root.*.height || sps.*.log2CtbSize != root.*.log2Ctb || sps.*.std.chroma_format_idc != root.*.chromaFormat) { drain(pool) }
-    if !prepare(root, sps, pps) { return Status.noMemory }
-    var k: usize = 0
-    while k <= pool.*.threads {
-        if !prepareSize(pool.*.seats[k], sps) { return Status.noMemory }
-        k += 1
+    if @atomicRmw(u32, &pool.*.exhausted, xchg, 0, acquire) != 0 { return Status.noMemory }
+    setSize(root, sps)
+    // One of the program's videos: as many seats as it has now.
+    if pool.*.budget != 0 {
+        const seats = share.seats(pool.*.budget, pool.*.first)
+        if seats != pool.*.threads {
+            pool.*.threads = seats
+            unsafe { crews.reseat(&pool.*.crew, seats) }
+        }
     }
     const job = &pool.*.jobs[@intCast(usize, pool.*.crew.given) % JOBS]
     awaitZero(pool, &job.*.busy, pool.*.crew.given -% @intCast(u32, JOBS))
@@ -4327,6 +4486,7 @@ pub fn submit(pool: *Pool, h: *h265.Decoder, bytes: [*]const u8) -> Status {
     const frame = &root.*.frames[slot]
     awaitZero(pool, &frame.*.writing, pool.*.numbers[slot])
     awaitZero(pool, &frame.*.readers, pool.*.crew.given -% 1)
+    restFrames(root, h)
     if !startFrame(root, slot, picture.*.poc, sps) { return Status.noMemory }
     root.*.slot = slot
     root.*.frame = frame
@@ -4337,6 +4497,8 @@ pub fn submit(pool: *Pool, h: *h265.Decoder, bytes: [*]const u8) -> Status {
     job.*.sliceCount = 0
     job.*.used = 0
     job.*.readers = 0
+    job.*.unfiltered = pool.*.unfiltered
+    pool.*.unfiltered = false
     job.*.status = Status.ok
     var index: usize = 0
     while index < picture.*.sliceCount {
@@ -4391,12 +4553,13 @@ pub fn submit(pool: *Pool, h: *h265.Decoder, bytes: [*]const u8) -> Status {
     @atomicStore(u32, &job.*.busy, 1, release)
     pool.*.numbers[slot] = pool.*.crew.given
     unsafe { crews.give(&pool.*.crew) }
-    return if pool.*.threads == 0 { job.*.status } else { Status.ok }
+    // (Without seats it is decoded by now.)
+    return if @atomicLoad(u32, &job.*.busy, acquire) == 0 { job.*.status } else { Status.ok }
 }
 
-// Decodes a job's picture on `d`, then lets go of the slots it read and
-// of its own.
+// Decodes a job's picture on `d`.
 fn runJob(d: *Decoder, job: *Job) -> void {
+    d.*.unfiltered = job.*.unfiltered
     if job.*.sliceCount > 0 {
         prepareStream(d, &job.*.sps, &job.*.slices[0].pps)
         startPicture(d, job.*.slot, job.*.poc)
@@ -4432,7 +4595,10 @@ fn runJob(d: *Decoder, job: *Job) -> void {
         publish(d, &d.*.frame.*.motionRows, d.*.frame.*.height)
         publish(d, &d.*.frame.*.progress, d.*.frame.*.height)
     }
-    const frames = d.*.frames
+}
+
+// A job is over: it lets go of the slots its picture read and of its own.
+fn finishJob(frames: [*]Frame, job: *Job) -> void {
     var reference: usize = 0
     while reference < h265.SLOTS {
         if job.*.readers & (@intCast(u32, 1) << @intCast(u5, reference)) != 0 {
@@ -4450,12 +4616,27 @@ fn runJob(d: *Decoder, job: *Job) -> void {
     waits.wake(&job.*.busy, waits.ALL)
 }
 
-// The next picture to present (std.h265.nextOutput's, with the pool's
-// decoding behind it): pictures given out by std.h265 wait in the pool,
-// their slots held, until decoded, so that the caller goes on submitting
-// meanwhile; true with its slot and POC once the oldest is decoded, or
-// (waiting for it) when as many wait as the slots allow or the stream is
-// being flushed. The slot is the caller's until the next call.
+// The oldest picture waiting taken out: its slot.
+fn takeOutput(pool: *Pool) -> usize {
+    const slot = pool.*.outputSlots[0]
+    if pool.*.budget != 0 { share.letGo(pool.*.root.*.frames[slot].bytes) }
+    var k: usize = 1
+    while k < pool.*.outputCount {
+        pool.*.outputSlots[k - 1] = pool.*.outputSlots[k]
+        pool.*.outputPocs[k - 1] = pool.*.outputPocs[k]
+        k += 1
+    }
+    pool.*.outputCount -= 1
+    return slot
+}
+
+// The next picture to present (std.h265.nextOutput's, with the
+// pool's decoding behind it): pictures given out by std.h265 wait in the
+// pool, their slots held, until decoded, so that the caller goes on
+// submitting meanwhile; true with its slot and POC once the oldest is
+// decoded, or (waiting for it) when as many wait as may (WAITING, and
+// what the slots allow) or the stream is being flushed. The slot is the
+// caller's until the next call.
 pub fn nextReady(pool: *Pool, h: *h265.Decoder, slot: *usize, poc: *i32) -> bool {
     if pool.*.given < h265.SLOTS {
         h265.releaseSlot(h, pool.*.given)
@@ -4468,28 +4649,21 @@ pub fn nextReady(pool: *Pool, h: *h265.Decoder, slot: *usize, poc: *i32) -> bool
         pool.*.outputSlots[pool.*.outputCount] = outSlot
         pool.*.outputPocs[pool.*.outputCount] = outPoc
         pool.*.outputCount += 1
+        if pool.*.budget != 0 { share.hold(pool.*.root.*.frames[outSlot].bytes) }
     }
     if pool.*.outputCount == 0 { return false }
     // Slots std.h265 leaves for held pictures: SLOTS less its DPB and the
     // picture being started.
     var room: usize = 0
     if h265.SLOTS > @intCast(usize, h.*.dpbPictures) + 2 { room = h265.SLOTS - @intCast(usize, h.*.dpbPictures) - 2 }
-    // (Of those as many as each thread is at, as many again for them to go
-    // on with while the caller is at a picture itself, and that one.)
-    if room > 2 * pool.*.threads + 1 { room = 2 * pool.*.threads + 1 }
+    if room > WAITING { room = WAITING }
+    if room > 1 && pool.*.budget != 0 && share.held() > WAITING_BYTES { room = 1 }
     const first = pool.*.outputSlots[0]
     const decoded = @atomicLoad(u32, &pool.*.root.*.frames[first].writing, acquire) == 0
     if !decoded && pool.*.outputCount <= room && !h.*.flushing { return false }
     awaitSlot(pool, first)
-    slot.* = first
     poc.* = pool.*.outputPocs[0]
-    var k: usize = 1
-    while k < pool.*.outputCount {
-        pool.*.outputSlots[k - 1] = pool.*.outputSlots[k]
-        pool.*.outputPocs[k - 1] = pool.*.outputPocs[k]
-        k += 1
-    }
-    pool.*.outputCount -= 1
+    slot.* = takeOutput(pool)
     pool.*.given = first
     return true
 }

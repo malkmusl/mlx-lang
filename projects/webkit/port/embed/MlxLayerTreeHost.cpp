@@ -50,6 +50,7 @@
 #include "ThreadedScrollingCoordinator.h"
 #include "ThreadedScrollingTree.h"
 #include "port/embed/MlxCardCanvas.h"
+#include "port/embed/MlxVideoSight.h"
 #include "port/platform/graphics/mlx/MlxDarkImages.h"
 #include "port/platform/graphics/mlx/MlxDarkMode.h"
 #include "port/platform/graphics/mlx/MlxGPUTrial.h"
@@ -1297,6 +1298,7 @@ void MlxLayerTreeHost::updateRendering()
     m_compositionRequired = false;
     m_pendingResize = false;
     m_updateWanted = { };
+    MlxVideoSight::look(*page, m_size);
     page->didUpdateRendering();
     // (Images no layer shows any more let go.)
     m_imageBackingStores.removeIf([](auto& entry) {

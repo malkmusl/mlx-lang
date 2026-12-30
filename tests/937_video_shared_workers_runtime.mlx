@@ -1,0 +1,647 @@
+// std.codec_share, std.gpu.convert, mp4.seekOn: what a page of videos
+// decodes with.
+//
+// Three videos that have three pictures at once together on std.task's
+// pool, a picture of each in turn: two H.264 ones, WebKit's test.mp4 (Main
+// profile, CAVLC) and, first among them, support/media/h264_high.mp4 (made by x264 through ffmpeg's libx264
+// from a zoom into the Mandelbrot set, 176x144: CABAC, 8x8 transform, two
+// slices a picture, B pictures as references, weighted, four references, a
+// key picture every 20), and an H.265 one
+// (support/media/h265_main10_stream.mlx). Each comes out bit for
+// bit as its reference decoding; no video has more pictures waiting than
+// WAITING, nor more frames than its references, those and the one being
+// started take, however many threads there are; a frame's motion is at most
+// 14 bytes per 4x4 block; the one that is first has the seats and the
+// others none beside it, and two that take the first place from each other
+// between their pictures still come out bit for bit; when the videos are
+// gone nothing is kept for them. Decoding takes nothing from the compiler's value arena: the
+// pool's threads live as long as the program, and what they take from
+// theirs (256 MiB in a plugin) they never give back.
+//
+// A stream that begins without its first pictures and lacks one here and
+// there comes to its end (its crew does not stand still). Pictures that
+// are no reference left without their loop filter change themselves and no
+// other.
+//
+// std.gpu.convert: pictures of samples at random, 8 bits, 8 and 10 bits in
+// words, sizes odd and even, divided by 1 to 8, each matrix and range: the
+// SSE2 text's pixels are those of the loops in Mlx, whole they are
+// gvideo.convertI420's, divided each is the conversion of its box's means;
+// nothing is written past a row.
+//
+// mp4.seekOn goes on to the last key picture before a time, never back.
+// Exits 13 when every check holds, else the number of the first check
+// that failed.
+const std = @import("std")
+const mp4 = @import("std.mp4")
+const h264 = @import("std.h264")
+const d4 = @import("std.h264.decode")
+const h265 = @import("std.h265")
+const d5 = @import("std.h265.decode")
+const share = @import("std.codec_share")
+const crc = @import("std.crc")
+const crash = @import("std.crash_os")
+const gvideo = @import("std.gpu.video")
+const convert = @import("std.gpu.convert")
+const fs = @import("../std/bootstrap/fs.mlx")
+const hevc = @import("./support/media/h265_main10_stream.mlx")
+
+const Allocator = std.allocator.Allocator
+
+// A file, its samples, and the CRC-32 of its reference decoding.
+const File = struct {
+    movie: mp4.Movie
+    data: [*]const u8
+    video: usize
+    count: usize
+    offsets: [MOST_PICTURES]usize
+    sizes: [MOST_PICTURES]usize
+    crc: u32
+}
+const MOST_PICTURES: usize = 182
+
+var main_: File = undefined
+var high: File = undefined
+var samples: mp4.Samples = undefined
+
+fn openFile(file: *File, name: [*]const u8, reference: u32, allocator: Allocator) -> bool {
+    const loaded = fs.readFileAlloc(name, allocator)
+    if loaded == null { return false }
+    file.*.data = unsafe { @ptrCast([*]const u8, loaded.?.items) }
+    file.*.crc = reference
+    file.*.count = 0
+    mp4.init(&file.*.movie, allocator)
+    var used: usize = 0
+    if mp4.parse(&file.*.movie, file.*.data, loaded.?.length, &samples, &used) != mp4.Status.ok { return false }
+    file.*.video = mp4.trackOfKind(&file.*.movie, mp4.KIND_VIDEO)
+    if file.*.video >= mp4.MAX_TRACKS { return false }
+    var sample: mp4.Sample = undefined
+    while mp4.nextSample(&file.*.movie, file.*.video, &sample) {
+        if file.*.count == MOST_PICTURES { return false }
+        file.*.offsets[file.*.count] = sample.offset
+        file.*.sizes[file.*.count] = sample.size
+        file.*.count += 1
+    }
+    return true
+}
+
+// ---- The videos ----
+
+// Which samples of its file a video is given.
+const Lack = enum(u8) {
+    none
+    first
+    some
+}
+
+const Video4 = struct {
+    file: *File
+    h: *h264.Decoder
+    pool: *d4.Pool
+    next: usize
+    total: u32
+    outputs: usize
+    mostFrames: usize
+    // A picture per slot is no reference; and what came out: whether it
+    // was one, its CRC.
+    loose: [h264.SLOTS]bool
+    looseOutputs: [MOST_PICTURES]bool
+    crcs: [MOST_PICTURES]u32
+}
+
+fn open4(v: *Video4, file: *File, allocator: Allocator, budget: usize) -> bool {
+    const h = h264.create(allocator)
+    const pool = d4.createPoolAmong(allocator, budget)
+    if h == null || pool == null { return false }
+    v.*.file = file
+    v.*.h = h.?
+    v.*.pool = pool.?
+    v.*.next = 0
+    v.*.total = 0
+    v.*.outputs = 0
+    v.*.mostFrames = 0
+    const track = mp4.track(&file.*.movie, file.*.video)
+    var set: []const u8 = undefined
+    var sets: usize = 0
+    while mp4.parameterSet(track, sets, &set) {
+        if h264.parameterSet(v.*.h, &set[0], set.length) != h264.Status.ok { return false }
+        sets += 1
+    }
+    return true
+}
+
+fn close4(v: *Video4) -> void {
+    d4.destroyPool(v.*.pool)
+    h264.destroy(v.*.h)
+}
+
+fn take4(v: *Video4) -> void {
+    var slot: usize = 0
+    var poc: i32 = 0
+    while d4.nextReady(v.*.pool, v.*.h, &slot, &poc) {
+        const p = d4.poolPlanes(v.*.pool, slot)
+        const luma = @intCast(usize, p.width) * @intCast(usize, p.height)
+        var own = crc.crc32(0, p.y, luma)
+        own = crc.crc32(own, p.cb, luma / 4)
+        own = crc.crc32(own, p.cr, luma / 4)
+        v.*.total = crc.crc32(v.*.total, p.y, luma)
+        v.*.total = crc.crc32(v.*.total, p.cb, luma / 4)
+        v.*.total = crc.crc32(v.*.total, p.cr, luma / 4)
+        if v.*.outputs < MOST_PICTURES {
+            v.*.looseOutputs[v.*.outputs] = v.*.loose[slot]
+            v.*.crcs[v.*.outputs] = own
+        }
+        v.*.outputs += 1
+    }
+}
+
+// Whether the access unit's first slice is of no reference picture.
+fn isLoose(bytes: [*]const u8, size: usize) -> bool {
+    var at: usize = 0
+    while at + 4 < size {
+        const length = @intCast(usize, bytes[at]) << 24 | @intCast(usize, bytes[at + 1]) << 16 | @intCast(usize, bytes[at + 2]) << 8 | @intCast(usize, bytes[at + 3])
+        const kind = bytes[at + 4] & 31
+        if kind == 1 || kind == 5 { return bytes[at + 4] & 0x60 == 0 }
+        at += length + 4
+    }
+    return false
+}
+
+// One picture more, or the stream's end (false).
+fn step4(v: *Video4, lack: Lack, unfiltered: bool) -> bool {
+    const file = v.*.file
+    if v.*.next == file.*.count { return false }
+    const index = v.*.next
+    v.*.next += 1
+    const lacks = (lack == Lack.first && index < 7) || (lack == Lack.some && (index < 3 || index % 11 == 5))
+    const bytes: [*]const u8 = &file.*.data[file.*.offsets[index]]
+    const size = file.*.sizes[index]
+    if !lacks && h264.accessUnit(v.*.h, bytes, size, 4) == h264.Status.ok {
+        const loose = isLoose(bytes, size)
+        v.*.loose[v.*.h.*.picture.slot] = loose
+        if unfiltered && loose { d4.leaveUnfiltered(v.*.pool) }
+        _ = d4.submit(v.*.pool, v.*.h, bytes)
+        h264.finishPicture(v.*.h)
+    }
+    if v.*.next == file.*.count { h264.flush(v.*.h) }
+    take4(v)
+    var frames: usize = 0
+    var slot: usize = 0
+    while slot < h264.SLOTS {
+        if v.*.pool.*.root.*.frames[slot].allocated { frames += 1 }
+        slot += 1
+    }
+    if frames > v.*.mostFrames { v.*.mostFrames = frames }
+    return true
+}
+
+// The H.265 stream's access units, on a pool.
+const Video5 = struct {
+    h: *h265.Decoder
+    pool: *d5.Pool
+    au: [*]u8
+    at: usize
+    length: usize
+    hasSlice: bool
+    total: u32
+    outputs: usize
+    // As Video4's; the access unit's first slice says it (its picture is
+    // of the only temporal sub-layer: an even type is no reference).
+    isLoose: bool
+    loose: [h265.SLOTS]bool
+    looseOutputs: [10]bool
+    crcs: [10]u32
+}
+
+fn take5(v: *Video5) -> void {
+    var slot: usize = 0
+    var poc: i32 = 0
+    while d5.nextReady(v.*.pool, v.*.h, &slot, &poc) {
+        const p = d5.poolPlanes(v.*.pool, slot)
+        var own: u32 = 0
+        unsafe {
+            own = crc.crc32(0, @ptrCast([*]const u8, p.y), 64 * 64 * 2)
+            v.*.total = crc.crc32(v.*.total, @ptrCast([*]const u8, p.y), 64 * 64 * 2)
+            v.*.total = crc.crc32(v.*.total, @ptrCast([*]const u8, p.cb), 32 * 32 * 2)
+            v.*.total = crc.crc32(v.*.total, @ptrCast([*]const u8, p.cr), 32 * 32 * 2)
+        }
+        if v.*.outputs < 10 {
+            v.*.looseOutputs[v.*.outputs] = v.*.loose[slot]
+            v.*.crcs[v.*.outputs] = own
+        }
+        v.*.outputs += 1
+    }
+}
+
+fn submit5(v: *Video5, unfiltered: bool) -> void {
+    if v.*.length > 0 && h265.accessUnit(v.*.h, v.*.au, v.*.length, 0) == h265.Status.ok {
+        v.*.loose[v.*.h.*.picture.slot] = v.*.isLoose
+        if unfiltered && v.*.isLoose { d5.leaveUnfiltered(v.*.pool) }
+        _ = d5.submit(v.*.pool, v.*.h, v.*.au)
+        h265.finishPicture(v.*.h)
+    }
+    v.*.length = 0
+    v.*.hasSlice = false
+}
+
+// One picture more, or the stream's end (false).
+fn step5(v: *Video5, unfiltered: bool) -> bool {
+    var nal: h265.Nal = undefined
+    while true {
+        const before = v.*.at
+        if !h265.nextAnnexB(&hevc.stream, hevc.LENGTH, &v.*.at, &nal) {
+            if v.*.length == 0 { return false }
+            submit5(v, unfiltered)
+            h265.flush(v.*.h)
+            take5(v)
+            return true
+        }
+        if v.*.hasSlice && ((nal.kind < 32 && hevc.stream[nal.offset + 2] & 0x80 != 0) || (nal.kind >= 32 && nal.kind <= 34)) {
+            // (The next picture's: read again then.)
+            v.*.at = before
+            submit5(v, unfiltered)
+            take5(v)
+            return true
+        }
+        v.*.au[v.*.length] = 0
+        v.*.au[v.*.length + 1] = 0
+        v.*.au[v.*.length + 2] = 1
+        var k: usize = 0
+        while k < nal.length {
+            v.*.au[v.*.length + 3 + k] = hevc.stream[nal.offset + k]
+            k += 1
+        }
+        v.*.length += nal.length + 3
+        if nal.kind < 32 {
+            v.*.hasSlice = true
+            v.*.isLoose = nal.kind <= 14 && nal.kind & 1 == 0
+        }
+    }
+}
+
+fn open5(v: *Video5, allocator: Allocator, budget: usize) -> bool {
+    const h = h265.create(allocator)
+    const pool = d5.createPoolAmong(allocator, budget)
+    const au = allocator.alloc(hevc.LENGTH * 2, 16)
+    if h == null || pool == null || au == null { return false }
+    v.*.h = h.?
+    v.*.pool = pool.?
+    v.*.au = au.?
+    v.*.at = 0
+    v.*.length = 0
+    v.*.hasSlice = false
+    v.*.total = 0
+    v.*.outputs = 0
+    return true
+}
+
+fn close5(v: *Video5, allocator: Allocator) -> void {
+    d5.destroyPool(v.*.pool)
+    h265.destroy(v.*.h)
+    allocator.free(v.*.au, hevc.LENGTH * 2, 16)
+}
+
+// Bytes taken from this thread's value arena (it decodes pictures too,
+// while it waits for the others).
+fn arenaFill() -> usize {
+    const arena = @arena()
+    return unsafe { @ptrFromInt(*usize, arena.0).* } - arena.0
+}
+
+var a: Video4 = undefined
+var b: Video4 = undefined
+var c: Video5 = undefined
+var d: Video5 = undefined
+
+fn together(allocator: Allocator) -> u8 {
+    const crew: usize = 3
+    if share.seats(crew, false) != 2 || share.seats(crew, true) != 2 || share.seats(1, true) != 0 { return 20 }
+    if !open4(&a, &main_, allocator, crew) || !open4(&b, &high, allocator, crew) { return 21 }
+    if share.seats(crew, false) != 0 || share.seats(4, false) != 1 { return 20 }
+    d4.setWeight(b.pool, share.WEIGHT_FIRST)
+    if !open5(&c, allocator, crew) { return 22 }
+    if share.seats(crew, false) != 0 || share.seats(crew, true) != 2 { return 20 }
+    const filled = arenaFill()
+    var more = true
+    while more {
+        more = false
+        if step4(&a, Lack.none, false) { more = true }
+        if step4(&b, Lack.none, false) { more = true }
+        if step5(&c, false) { more = true }
+        if a.pool.*.outputCount > d4.WAITING || b.pool.*.outputCount > d4.WAITING || c.pool.*.outputCount > d5.WAITING { return 23 }
+    }
+    if arenaFill() - filled > 256 { return 19 }
+    if a.pool.*.threads != 0 || b.pool.*.threads != 2 || c.pool.*.threads != 0 { return 18 }
+    if a.outputs != main_.count || b.outputs != high.count || c.outputs != 10 { return 24 }
+    if a.total != main_.crc || b.total != high.crc { return 25 }
+    if c.total != hevc.ALL { return 26 }
+    if a.mostFrames > @intCast(usize, a.h.*.dpbFrames) + d4.WAITING + 2 { return 27 }
+    if b.mostFrames > @intCast(usize, b.h.*.dpbFrames) + d4.WAITING + 2 { return 27 }
+    // What a frame has beyond its samples.
+    var slot: usize = 0
+    while slot < h264.SLOTS {
+        const frame = &a.pool.*.root.*.frames[slot]
+        const luma = @intCast(usize, frame.*.width * frame.*.height)
+        if frame.*.allocated && frame.*.bytes > luma / 2 * 3 + luma / 16 * 14 { return 28 }
+        slot += 1
+    }
+    slot = 0
+    while slot < h265.SLOTS {
+        const frame = &c.pool.*.root.*.frames[slot]
+        const luma = @intCast(usize, frame.*.width * frame.*.height)
+        if frame.*.allocated && frame.*.bytes > luma * 3 + luma / 16 * 14 { return 29 }
+        slot += 1
+    }
+    if d4.poolBytes(a.pool) == 0 { return 30 }
+    close4(&a)
+    close4(&b)
+    // What pictures were decoded with: H.264's went with its last video,
+    // H.265's is kept while it has one.
+    if share.held() != 0 || share.seats(crew, false) != 2 { return 31 }
+    if share.kept(share.H264) != 0 || share.kept(share.H265) == 0 { return 32 }
+    close5(&c, allocator)
+    if share.kept(share.H265) != 0 { return 33 }
+
+    // The first place changing hands between the pictures: each crew's
+    // seats go up and down while its pictures are in flight.
+    if !open4(&a, &main_, allocator, 6) || !open4(&b, &high, allocator, 6) { return 45 }
+    var turn: usize = 0
+    more = true
+    while more {
+        d4.setWeight(a.pool, if turn % 7 < 3 { share.WEIGHT_FIRST } else { share.WEIGHT_COMMON })
+        d4.setWeight(b.pool, if turn % 7 == 4 || turn % 7 == 5 { share.WEIGHT_FIRST } else { share.WEIGHT_COMMON })
+        more = step4(&a, Lack.none, false)
+        if step4(&b, Lack.none, false) { more = true }
+        turn += 1
+    }
+    if a.outputs != main_.count || b.outputs != high.count || a.total != main_.crc || b.total != high.crc { return 46 }
+    close4(&a)
+    close4(&b)
+    if share.held() != 0 || share.kept(share.H264) != 0 || share.seats(crew, false) != 2 { return 47 }
+
+    // Streams that lack pictures.
+    if !open4(&a, &main_, allocator, crew) || !open4(&b, &high, allocator, crew) { return 34 }
+    more = true
+    while more {
+        more = false
+        if step4(&a, Lack.first, false) { more = true }
+        if step4(&b, Lack.some, false) { more = true }
+    }
+    close4(&a)
+    close4(&b)
+    if share.held() != 0 { return 35 }
+
+    // Pictures no other needs, without their loop filter.
+    if !open4(&a, &high, allocator, crew) || !open4(&b, &high, allocator, crew) { return 36 }
+    more = true
+    while more {
+        more = step4(&a, Lack.none, false)
+        if step4(&b, Lack.none, true) { more = true }
+    }
+    if a.outputs != high.count || b.outputs != high.count || a.total != high.crc { return 37 }
+    var loose: usize = 0
+    var changed: usize = 0
+    var k: usize = 0
+    while k < high.count {
+        if b.looseOutputs[k] { loose += 1 }
+        if a.crcs[k] != b.crcs[k] {
+            if !b.looseOutputs[k] { return 38 }
+            changed += 1
+        }
+        k += 1
+    }
+    if loose == 0 || changed == 0 { return 39 }
+    if !open5(&d, allocator, crew) { return 40 }
+    while step5(&d, true) {}
+    if d.outputs != 10 { return 41 }
+    changed = 0
+    k = 0
+    while k < 10 {
+        if d.crcs[k] != c.crcs[k] {
+            if !d.looseOutputs[k] { return 42 }
+            changed += 1
+        }
+        k += 1
+    }
+    if changed == 0 { return 43 }
+    close5(&d, allocator)
+    close4(&a)
+    close4(&b)
+    if share.kept(share.H264) != 0 || share.kept(share.H265) != 0 || share.held() != 0 { return 44 }
+    return 0
+}
+
+// ---- The conversion ----
+
+var state: u32 = 2463534242
+fn random() -> u32 {
+    state = state ^ (state << 13)
+    state = state ^ (state >> 17)
+    state = state ^ (state << 5)
+    return state
+}
+
+const WIDE: usize = 208
+const PLANE: usize = 208 * 80
+var narrow: [3][PLANE]u8 = undefined
+var words: [3][PLANE]u16 = undefined
+var native: [(WIDE + 8) * 80 * 4]u8 = undefined
+var looped: [(WIDE + 8) * 80 * 4]u8 = undefined
+var scratch: [8192]u8 = undefined
+var conversion: gvideo.Conversion = undefined
+
+fn clear() -> void {
+    var k: usize = 0
+    while k < (WIDE + 8) * 80 * 4 {
+        native[k] = 7
+        looped[k] = 7
+        k += 1
+    }
+}
+
+// The mean of a plane's box as convert's header has it.
+fn meanOf(plane: usize, x0: usize, x1: usize, y0: usize, y1: usize) -> u8 {
+    var sum: u32 = 0
+    var y = y0
+    while y < y1 {
+        var x = x0
+        while x < x1 {
+            sum += @intCast(u32, narrow[plane][y * WIDE + x])
+            x += 1
+        }
+        y += 1
+    }
+    const count = @intCast(u32, (x1 - x0) * (y1 - y0))
+    return @intCast(u8, (sum + count / 2) / count)
+}
+
+fn least(x: usize, y: usize) -> usize { return if x < y { x } else { y } }
+
+fn conversionOf(width: usize, height: usize, kind: u32) -> u8 {
+    if convert.scratchSize(width) > 8192 - 16 { return 60 }
+    const room: [*]u8 = &scratch[(16 - @intFromPtr(&scratch) % 16) % 16]
+    var picture: convert.Picture = undefined
+    picture.lumaStride = WIDE
+    picture.chromaStride = WIDE
+    picture.width = width
+    picture.height = height
+    picture.wide = kind != 0
+    picture.depth = if kind == 2 { 10 } else { 8 }
+    if kind == 0 {
+        picture.y = @intFromPtr(&narrow[0])
+        picture.cb = @intFromPtr(&narrow[1])
+        picture.cr = @intFromPtr(&narrow[2])
+    } else {
+        picture.y = @intFromPtr(&words[0])
+        picture.cb = @intFromPtr(&words[1])
+        picture.cr = @intFromPtr(&words[2])
+    }
+    var plane: usize = 0
+    while plane < 3 {
+        var k: usize = 0
+        while k < PLANE {
+            // (Runs of the ends of the range among the rest.)
+            const pick = random()
+            const value = if pick & 7 == 0 { 0 } else if pick & 7 == 1 { 255 } else { pick >> 8 & 255 }
+            narrow[plane][k] = @intCast(u8, value)
+            words[plane][k] = @intCast(u16, if kind == 2 { value * 4 + (pick >> 16 & 3) } else { value })
+            k += 1
+        }
+        plane += 1
+    }
+    var by: usize = 1
+    while by <= convert.MOST {
+        clear()
+        const stride = (WIDE + 8) * 4
+        convert.plain = false
+        convert.convert(&conversion, &picture, by, &native, stride, room)
+        convert.plain = true
+        convert.convert(&conversion, &picture, by, &looped, stride, room)
+        convert.plain = false
+        const columns = convert.divided(width, by)
+        const rows = convert.divided(height, by)
+        var k: usize = 0
+        while k < (WIDE + 8) * 80 * 4 {
+            if native[k] != looped[k] { return 61 }
+            if (k / stride >= rows || k % stride >= columns * 4) && native[k] != 7 { return 62 }
+            k += 1
+        }
+        if by == 1 && kind == 0 {
+            gvideo.convertI420(&conversion, &narrow[0], WIDE, &narrow[1], &narrow[2], WIDE, width, height, &looped, stride)
+            k = 0
+            while k < (WIDE + 8) * 80 * 4 {
+                if native[k] != looped[k] { return 63 }
+                k += 1
+            }
+        }
+        // (Past a half every pixel is a box's mean, chroma's box half
+        // the size; checked through a picture of one such pixel.)
+        if by > 2 && kind == 0 {
+            var row: usize = 0
+            while row < rows {
+                var x: usize = 0
+                while x < columns {
+                    const right = least((x + 1) * by, width)
+                    const bottom = least((row + 1) * by, height)
+                    var one = [3]u8{ meanOf(0, x * by, right, row * by, bottom), 0, 0 }
+                    one[1] = meanOf(1, x * by / 2, least((right + 1) / 2, (width + 1) / 2), row * by / 2, least((bottom + 1) / 2, (height + 1) / 2))
+                    one[2] = meanOf(2, x * by / 2, least((right + 1) / 2, (width + 1) / 2), row * by / 2, least((bottom + 1) / 2, (height + 1) / 2))
+                    var pixel: [4]u8 = undefined
+                    gvideo.convertI420(&conversion, &one[0], 1, &one[1], &one[2], 1, 1, 1, &pixel, 4)
+                    var channel: usize = 0
+                    while channel < 4 {
+                        if native[row * stride + x * 4 + channel] != pixel[channel] { return 64 }
+                        channel += 1
+                    }
+                    x += 1
+                }
+                row += 1
+            }
+        }
+        by += 1
+    }
+    return 0
+}
+
+fn conversions() -> u8 {
+    const widths = [4]usize{ 176, 173, 18, 1 }
+    const heights = [4]usize{ 64, 71, 2, 1 }
+    var matrix: u32 = 0
+    while matrix < 2 {
+        var range: u32 = 0
+        while range < 2 {
+            gvideo.conversionFor(&conversion, if matrix == 0 { gvideo.MATRIX_BT601 } else { gvideo.MATRIX_BT709 }, range == 1)
+            var size: usize = 0
+            while size < 4 {
+                var kind: u32 = 0
+                while kind < 3 {
+                    const status = conversionOf(widths[size], heights[size], kind)
+                    if status != 0 { return status }
+                    kind += 1
+                }
+                size += 1
+            }
+            range += 1
+        }
+        matrix += 1
+    }
+    // The most that leaves a sample a pixel, both ways.
+    if convert.divisor(2880, 1620, 740, 417) != 3 || convert.divisor(2880, 1620, 2880, 1620) != 1 { return 65 }
+    if convert.divisor(1920, 1080, 0, 0) != 1 || convert.divisor(1920, 1080, 20, 20) != convert.MOST { return 66 }
+    if convert.divisor(1920, 1080, 480, 1080) != 1 || convert.divisor(640, 360, 1920, 1080) != 1 { return 67 }
+    return 0
+}
+
+// ---- The demuxer ----
+
+fn seeking() -> u8 {
+    // The key pictures and their times.
+    var keys: [MOST_PICTURES]usize = undefined
+    var times: [MOST_PICTURES]u64 = undefined
+    var count: usize = 0
+    var index: usize = 0
+    var sample: mp4.Sample = undefined
+    const movie = &high.movie
+    const video = high.video
+    const last = high.count - 1
+    mp4.seek(movie, video, 0)
+    while mp4.nextSample(movie, video, &sample) {
+        if sample.sync {
+            keys[count] = index
+            count += 1
+        }
+        times[index] = sample.dts
+        index += 1
+    }
+    if index != high.count || count != 3 { return 70 }
+    // From each key picture on: to the last one there is.
+    mp4.seek(movie, video, 0)
+    if !mp4.nextSample(movie, video, &sample) { return 71 }
+    if !mp4.seekOn(movie, video, times[last]) { return 72 }
+    if !mp4.nextSample(movie, video, &sample) || !sample.sync || sample.dts != times[keys[count - 1]] { return 73 }
+    // Nothing between it and the end, nor before it: it stays.
+    if mp4.seekOn(movie, video, times[last]) { return 74 }
+    if mp4.seekOn(movie, video, 0) { return 75 }
+    if keys[count - 1] < last {
+        if !mp4.nextSample(movie, video, &sample) || sample.dts != times[keys[count - 1] + 1] { return 76 }
+    }
+    // To the one before a time just before the last.
+    mp4.seek(movie, video, 0)
+    if !mp4.nextSample(movie, video, &sample) { return 77 }
+    if !mp4.seekOn(movie, video, times[keys[count - 1]] - 1) { return 78 }
+    if !mp4.nextSample(movie, video, &sample) || sample.dts != times[keys[count - 2]] { return 79 }
+    return 0
+}
+
+pub fn main() -> u8 {
+    const allocator: Allocator = std.heap.allocator()
+    mp4.initSamples(&samples, allocator)
+    if !openFile(&main_, "projects/webkit/upstream/Tools/TestWebKitAPI/Resources/test.mp4\x00".pointer, 0xa5b78f29, allocator) || main_.count != 182 { return 1 }
+    if !openFile(&high, "tests/support/media/h264_high.mp4\x00".pointer, 0xd04faf63, allocator) || high.count != 48 { return 2 }
+    var status = together(allocator)
+    if status == 0 { status = conversions() }
+    if status == 0 { status = seeking() }
+    // (The whole program: a check that failed leaves the crew running.)
+    if status != 0 { crash.exit(@intCast(usize, status)) }
+    return 13
+}

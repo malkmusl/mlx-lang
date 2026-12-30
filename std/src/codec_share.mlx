@@ -1,0 +1,151 @@
+// std.codec_share: what the video decoders of a program have in common
+// (std.h264.decode, std.h265.decode). Their pictures are pieces of crews
+// on std.task's pool, one crew a video; here is what makes many videos
+// cost what they should together:
+//
+//   - the seats of each. A video that is one of the program's (the
+//     codecs' createPoolAmong) decodes with the others at most `budget`
+//     pictures at once: the one that is first (the one that is heard, the
+//     one the window is full of) has them all, the others what is left;
+//   - the pictures that wait decoded to be shown, counted in bytes for
+//     all of them, so that they have one bound;
+//   - the memory a picture is decoded with (a codec's tables of the
+//     picture's size, some MiB for a large one): as many as pictures are
+//     decoded at once, whatever the number of videos, kept from picture to
+//     picture and given back when the codec's last video ends.
+//
+// Every word here is atomic: videos come and go on any thread.
+const heap = @import("./heap.mlx")
+const allocator_module = @import("../bootstrap/allocator.mlx")
+
+pub const Allocator = allocator_module.Allocator
+
+// Whose scratch memory it is.
+pub const H264: usize = 0
+pub const H265: usize = 1
+const KINDS: usize = 2
+
+// A video among others, and the one that goes first (setWeight of the
+// codecs).
+pub const WEIGHT_COMMON: u32 = 1
+pub const WEIGHT_FIRST: u32 = 4
+
+// Scratch memories kept at most, of each kind: more than are in use at
+// once only after a burst.
+const KEPT: usize = 24
+
+var videos: @shared(u32) = 0
+var firsts: @shared(u32) = 0
+var waiting: @shared(usize) = 0
+var users: @shared([KINDS]u32) = [KINDS]u32{ 0, 0 }
+var keeps: @shared([KINDS][KEPT]usize) = undefined
+var keptReady: @shared(u32) = 0
+
+// What scratch memory is made with: an allocator every thread may ask.
+pub fn allocator() -> Allocator { return heap.allocator() }
+
+// One more video of the program's, one less; and one that becomes first
+// or stops being it.
+pub fn join() -> void { _ = @atomicRmw(u32, &videos, add, 1, acq_rel) }
+
+pub fn leave() -> void { _ = @atomicRmw(u32, &videos, sub, 1, acq_rel) }
+
+pub fn setFirst(first: bool) -> void {
+    if first { _ = @atomicRmw(u32, &firsts, add, 1, acq_rel) } else { _ = @atomicRmw(u32, &firsts, sub, 1, acq_rel) }
+}
+
+// The seats a video's crew has now, of `budget` pictures at once for all
+// the videos. The caller's own thread decodes too while it waits for the
+// crew, so a video counts one more than its seats: the first has all but
+// that one, the others share what there is while none is first, and
+// beside one that is first each decodes on its own thread alone. (So
+// more videos than `budget` decode more than `budget` pictures at once:
+// one each, the least a video can have.)
+pub fn seats(budget: usize, first: bool) -> usize {
+    if budget <= 1 { return 0 }
+    if first { return budget - 1 }
+    if @atomicLoad(u32, &firsts, acquire) != 0 { return 0 }
+    var count = @intCast(usize, @atomicLoad(u32, &videos, acquire))
+    if count == 0 { count = 1 }
+    const each = budget / count
+    return if each == 0 { 0 } else { each - 1 }
+}
+
+// The bytes of decoded pictures the videos keep waiting to be shown.
+pub fn hold(bytes: usize) -> void { _ = @atomicRmw(usize, &waiting, add, bytes, monotonic) }
+
+pub fn letGo(bytes: usize) -> void { _ = @atomicRmw(usize, &waiting, sub, bytes, monotonic) }
+
+pub fn held() -> usize { return @atomicLoad(usize, &waiting, monotonic) }
+
+fn place(kind: usize, index: usize) -> *usize { unsafe { return @ptrCast(*usize, &keeps[kind][index]) } }
+
+// The table starts empty (once: whoever comes first clears it, the others
+// wait the moment that takes).
+fn prepare() -> void {
+    while true {
+        const state = @atomicLoad(u32, &keptReady, acquire)
+        if state == 2 { return }
+        if state == 0 && @cmpxchgWeak(u32, &keptReady, 0, 1, acq_rel, acquire).0 {
+            var kind: usize = 0
+            while kind < KINDS {
+                var index: usize = 0
+                while index < KEPT {
+                    @atomicStore(usize, place(kind, index), 0, release)
+                    index += 1
+                }
+                kind += 1
+            }
+            @atomicStore(u32, &keptReady, 2, release)
+            return
+        }
+    }
+}
+
+// One more user of the kind's scratch memory (a video's pool), one less:
+// true when it was the last, and the caller gives back what is kept
+// (takeScratch until there is none).
+pub fn use(kind: usize) -> void {
+    prepare()
+    _ = unsafe { @atomicRmw(u32, &users[kind], add, 1, acq_rel) }
+}
+
+pub fn unuse(kind: usize) -> bool { return unsafe { @atomicRmw(u32, &users[kind], sub, 1, acq_rel) } == 1 }
+
+// A kept scratch memory of the kind, now the caller's: 0 when none is
+// kept (the caller makes one).
+pub fn takeScratch(kind: usize) -> usize {
+    var index: usize = 0
+    while index < KEPT {
+        const word = place(kind, index)
+        const address = @atomicLoad(usize, word, acquire)
+        if address != 0 && @cmpxchgWeak(usize, word, address, 0, acq_rel, acquire).0 { return address }
+        index += 1
+    }
+    return 0
+}
+
+// How many of the kind are kept now.
+pub fn kept(kind: usize) -> usize {
+    var count: usize = 0
+    var index: usize = 0
+    while index < KEPT {
+        if @atomicLoad(usize, place(kind, index), acquire) != 0 { count += 1 }
+        index += 1
+    }
+    return count
+}
+
+// Keeps a scratch memory for the next picture: false when the table is
+// full or the kind has no user left, and the caller gives it back
+// itself.
+pub fn keepScratch(kind: usize, address: usize) -> bool {
+    if unsafe { @atomicLoad(u32, &users[kind], acquire) } == 0 { return false }
+    var index: usize = 0
+    while index < KEPT {
+        const word = place(kind, index)
+        if @atomicLoad(usize, word, acquire) == 0 && @cmpxchgWeak(usize, word, 0, address, acq_rel, acquire).0 { return true }
+        index += 1
+    }
+    return false
+}
