@@ -11,10 +11,13 @@
 // as the picture has and gives as many back, and memory the system hands
 // out anew costs it a fault every few tiles and the clearing of them all.
 //
-// One pool for the program, for the thread that paints: other threads
-// write into tiles it took for them (core/device.mlx, claimTiles) and
-// take none. core/device.mlx is its only caller.
+// One pool for the program and all its threads, behind a lock: the thread
+// that paints takes most tiles, and a task that reads a file or ends the
+// copy of a document it wrote (app/jobs.mlx) takes and gives its own. The
+// lock is a leaf: a block's 16 MiB are asked of the heap and given back
+// to it outside the lock. core/device.mlx is its only caller.
 const std = @import("std")
+const sync = @import("std.sync")
 
 const BLOCK: usize = 16777216
 const BLOCKS: usize = 240
@@ -38,113 +41,190 @@ const Block = struct {
     free: usize
 }
 
-var blocks: [240]Block = undefined
-var count: usize = 0
-var tile_bytes: usize = 0
-var per_block: usize = 0
-var live: usize = 0
-// The block looked at first.
-var current: usize = 0
-// The blocks no tile of which is in use.
-var empty_blocks: usize = 0
+// What the lock guards. (Zeroed program data: no block, no tile.)
+const State = struct {
+    blocks: [240]Block
+    count: usize
+    tile_bytes: usize
+    per_block: usize
+    live: usize
+    // The block looked at first.
+    current: usize
+    // The blocks no tile of which is in use.
+    empty_blocks: usize
+}
+
+var pool = sync.Mutex(State, sync.LEAF).init(State.{ .blocks = undefined, .count = 0, .tile_bytes = 0, .per_block = 0, .live = 0, .current = 0, .empty_blocks = 0 })
 
 fn slotAt(address: usize) -> *Slot { unsafe { return @ptrFromInt(*Slot, address) } }
 
 // Tiles in use, and the blocks they are cut from (with the empty ones
 // that are kept).
-pub fn liveTiles() -> usize { return live }
-pub fn blockCount() -> usize { return count }
+pub fn liveTiles() -> usize {
+    var guard = pool.lock()
+    return guard.data().*.live
+}
 
-fn takeFrom(index: usize) -> usize {
-    const block = &blocks[index]
+pub fn blockCount() -> usize {
+    var guard = pool.lock()
+    return guard.data().*.count
+}
+
+fn takeFrom(state: *State, index: usize) -> usize {
+    const block = &state.*.blocks[index]
     var address: usize = 0
     if block.*.free != 0 {
         address = block.*.free
         block.*.free = slotAt(address).*.next
-    } else if block.*.fresh < per_block {
-        address = block.*.memory + block.*.fresh * tile_bytes
+    } else if block.*.fresh < state.*.per_block {
+        address = block.*.memory + block.*.fresh * state.*.tile_bytes
         block.*.fresh += 1
     } else {
         return 0
     }
-    if block.*.used == 0 { empty_blocks -= 1 }
+    if block.*.used == 0 { state.*.empty_blocks -= 1 }
     block.*.used += 1
     slotAt(address).*.block = index
     return address
 }
 
-// Memory for one tile of `bytes` (the same size at every call; its second
-// word is the pool's until it is given back). Null without memory.
-pub fn take(bytes: usize) -> ?[*]u8 {
-    if tile_bytes == 0 {
-        tile_bytes = (bytes + 15) & ~@intCast(usize, 15)
-        per_block = BLOCK / tile_bytes
+// A tile of the blocks there are (0: all are full, or `bytes` is more
+// than a tile's).
+fn takeHeld(bytes: usize) -> usize {
+    var guard = pool.lock()
+    const state = guard.data()
+    if state.*.tile_bytes == 0 {
+        state.*.tile_bytes = (bytes + 15) & ~@intCast(usize, 15)
+        state.*.per_block = BLOCK / state.*.tile_bytes
     }
-    if bytes > tile_bytes { return null }
+    if bytes > state.*.tile_bytes { return 0 }
     var address: usize = 0
-    if current < count && blocks[current].memory != 0 { address = takeFrom(current) }
+    if state.*.current < state.*.count && state.*.blocks[state.*.current].memory != 0 { address = takeFrom(state, state.*.current) }
     var index: usize = 0
-    var empty = count
-    while address == 0 && index < count {
-        if blocks[index].memory == 0 {
-            if empty == count { empty = index }
-        } else {
-            address = takeFrom(index)
-            if address != 0 { current = index }
+    while address == 0 && index < state.*.count {
+        if state.*.blocks[index].memory != 0 {
+            address = takeFrom(state, index)
+            if address != 0 { state.*.current = index }
         }
         index += 1
     }
+    if address != 0 { state.*.live += 1 }
+    return address
+}
+
+// The new block at `memory` joins the pool and gives its first tile (0:
+// the list of blocks is full, the block is the caller's to free).
+fn takeNew(memory: usize) -> usize {
+    var guard = pool.lock()
+    const state = guard.data()
+    var empty = state.*.count
+    var index: usize = 0
+    while index < state.*.count {
+        if state.*.blocks[index].memory == 0 {
+            empty = index
+            break
+        }
+        index += 1
+    }
+    if empty == state.*.count && state.*.count >= BLOCKS { return 0 }
+    state.*.blocks[empty] = Block.{ .memory = memory, .used = 0, .fresh = 0, .free = 0 }
+    if empty == state.*.count { state.*.count += 1 }
+    state.*.empty_blocks += 1
+    state.*.current = empty
+    const address = takeFrom(state, empty)
+    if address != 0 { state.*.live += 1 }
+    return address
+}
+
+// Whether a tile of `bytes` could come from a new block.
+fn fits(bytes: usize) -> bool {
+    var guard = pool.lock()
+    const state = guard.data()
+    return bytes <= state.*.tile_bytes
+}
+
+// Memory for one tile of `bytes` (the same size at every call; its second
+// word is the pool's until it is given back). Null without memory.
+pub fn take(bytes: usize) -> ?[*]u8 {
+    var address = takeHeld(bytes)
     if address == 0 {
-        if empty == count && count >= BLOCKS { return null }
+        if !fits(bytes) { return null }
+        // (Two threads that find the blocks full at once each bring one:
+        // the second is an empty block more, which trim() takes back.)
         const memory = std.heap.allocator().alloc(BLOCK, 4096)
         if memory == null { return null }
-        blocks[empty] = Block.{ .memory = @intFromPtr(memory.?), .used = 0, .fresh = 0, .free = 0 }
-        if empty == count { count += 1 }
-        empty_blocks += 1
-        current = empty
-        address = takeFrom(empty)
+        address = takeNew(@intFromPtr(memory.?))
+        if address == 0 {
+            std.heap.allocator().free(memory.?, BLOCK, 4096)
+            return null
+        }
     }
-    live += 1
     unsafe { return @ptrFromInt([*]u8, address) }
 }
 
-// Empty blocks back to the heap until no more are left than one for every
+// The blocks trim() took out of the pool, for the caller to give to the
+// heap once the lock is let go (a tile given back empties one block at
+// most; where two threads each brought a block there may be one more).
+const FREED: usize = 8
+
+const Freed = struct {
+    count: usize
+    memory: [8]usize
+}
+
+// Empty blocks out of the pool until no more are left than one for every
 // SPARE in use; the last ones first, so that the list grows short.
-fn trim() -> void {
+fn trim(state: *State, freed: *Freed) -> void {
     var held: usize = 0
     var index: usize = 0
-    while index < count {
-        if blocks[index].memory != 0 { held += 1 }
+    while index < state.*.count {
+        if state.*.blocks[index].memory != 0 { held += 1 }
         index += 1
     }
-    while empty_blocks > (held - empty_blocks) / SPARE && index > 0 {
+    while state.*.empty_blocks > (held - state.*.empty_blocks) / SPARE && index > 0 && freed.*.count < FREED {
         index -= 1
-        const block = &blocks[index]
+        const block = &state.*.blocks[index]
         if block.*.memory != 0 && block.*.used == 0 {
-            unsafe { std.heap.allocator().free(@ptrFromInt([*]u8, block.*.memory), BLOCK, 4096) }
+            freed.*.memory[freed.*.count] = block.*.memory
+            freed.*.count += 1
             block.*.memory = 0
             block.*.free = 0
             block.*.fresh = 0
             held -= 1
-            empty_blocks -= 1
+            state.*.empty_blocks -= 1
         }
     }
-    while count > 0 && blocks[count - 1].memory == 0 { count -= 1 }
-    if current >= count { current = 0 }
+    while state.*.count > 0 && state.*.blocks[state.*.count - 1].memory == 0 { state.*.count -= 1 }
+    if state.*.current >= state.*.count { state.*.current = 0 }
+}
+
+fn giveTo(state: *State, address: usize, freed: *Freed) -> void {
+    const index = slotAt(address).*.block
+    if index >= state.*.count || state.*.blocks[index].memory == 0 { return }
+    const block = &state.*.blocks[index]
+    slotAt(address).*.next = block.*.free
+    block.*.free = address
+    block.*.used -= 1
+    state.*.live -= 1
+    if block.*.used == 0 {
+        state.*.empty_blocks += 1
+        trim(state, freed)
+    }
+}
+
+fn giveHeld(address: usize, freed: *Freed) -> void {
+    var guard = pool.lock()
+    giveTo(guard.data(), address, freed)
 }
 
 // A tile's memory back to the pool.
 pub fn give(memory: [*]u8) -> void {
-    const address = @intFromPtr(memory)
-    const index = slotAt(address).*.block
-    if index >= count || blocks[index].memory == 0 { return }
-    const block = &blocks[index]
-    slotAt(address).*.next = block.*.free
-    block.*.free = address
-    block.*.used -= 1
-    live -= 1
-    if block.*.used == 0 {
-        empty_blocks += 1
-        trim()
+    var freed: Freed = undefined
+    freed.count = 0
+    giveHeld(@intFromPtr(memory), &freed)
+    var index: usize = 0
+    while index < freed.count {
+        unsafe { std.heap.allocator().free(@ptrFromInt([*]u8, freed.memory[index]), BLOCK, 4096) }
+        index += 1
     }
 }
