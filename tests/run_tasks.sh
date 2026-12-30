@@ -371,6 +371,7 @@ threads thread_captures_runtime
 threads thread_cancel_waits_runtime
 threads thread_allocates_runtime
 threads thread_guide_runtime
+threads turn_beside_threads_runtime
 late thread_stop_deadline 'std.task: the thread "deaf" (' 'still runs 60 ms after it was asked to stop (Options.stopMs)' 'the thread that listens ended'
 traps thread_joined_twice_trap "std.thread: a thread was joined that had been joined already"
 refused e6001_thread_captures
