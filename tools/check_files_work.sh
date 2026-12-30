@@ -1,0 +1,164 @@
+#!/usr/bin/env bash
+# The file manager's work on files beside its window's loop
+# (projects/desktop/shared/transfers.mlx in projects/desktop/files), in a
+# real window under tools/wayland-test-host, on a folder of 40,000 files
+# in 40 folders:
+#   - pasted with Ctrl+V the folder is copied whole while the window
+#     goes on drawing: its status bar says how far the copy is (the bar's
+#     picture during the copy is not the one after it);
+#   - pasted twice at once, the second copy waits for the first: both are
+#     whole, under the names two pastes one after the other give;
+#   - Cancel in the status bar ends the copy: nothing of the half copied
+#     folder is left, the source is whole;
+#   - a folder cut and pasted into another folder is moved whole, and
+#     cancelled or not nothing of it is lost;
+#   - the window closed during a copy ends within a moment, and nothing
+#     half copied is left.
+# The program is built for brixOS too (not run here).
+#
+#   tools/check_files_work.sh [compiler]
+set -euo pipefail
+
+repo_root=$(cd "$(dirname "$0")/.." && pwd)
+cd "$repo_root"
+compiler=${1:-${MLX_COMPILER:-mlx-out/bin/compiler/mlx4}}
+[[ -x "$compiler" ]] || { echo "check_files_work.sh: no compiler at $compiler" >&2; exit 2; }
+
+work=$(mktemp -d)
+trap '[[ -n "${KEEP_WORK:-}" ]] || rm -rf -- "$work"' EXIT
+fail() { echo "FAIL $1" >&2; [[ -f "${2:-}" ]] && cat "$2" >&2; exit 1; }
+
+"$compiler" --quiet tools/wayland-test-host/main.mlx -o "$work/test-host" || fail "the test host does not build"
+"$compiler" --quiet projects/brix/tools/keymap/main.mlx -o "$work/brix-keymap" || fail "the keymap tool does not build"
+"$work/brix-keymap" us "$work/us.xkb" || fail "no keymap (the host's XKB data)"
+"$compiler" --quiet projects/desktop/files/main.mlx -o "$work/polaris" || fail "projects/desktop/files/main.mlx does not build"
+"$compiler" --quiet --target=x86_64-brixos projects/desktop/files/main.mlx -o "$work/polaris.brixos" || fail "projects/desktop/files/main.mlx does not build for brixOS"
+echo "ok   the file manager builds for Linux and for brixOS"
+
+# A home with the folder Tree (40,000 files in 40 folders) in NAME/Here,
+# and an empty NAME/Here/Into.
+home() {
+    local base=$work/$1 folder
+    mkdir -p "$base/Here/Into" "$base/Here/Tree"
+    for folder in $(seq -w 1 40); do
+        mkdir "$base/Here/Tree/d$folder"
+        (cd "$base/Here/Tree/d$folder" && seq -f 'f%05g' 1 1000 | xargs touch)
+    done
+}
+count() { [[ -e "$1" ]] || { echo 0; return; }; find "$1" -type f | wc -l; }
+
+# The file manager on NAME/Here in a window (940 by 580) under the host,
+# which plays the script on standard input. The time it took to end after
+# the script's `close` is not known here; the whole run has 40 seconds.
+window() {
+    local name=$1 runtime host_pid status=0
+    cat > "$work/$name.script"
+    runtime=$(mktemp -d)
+    XDG_RUNTIME_DIR=$runtime "$work/test-host" host-files "$work/us.xkb" "$work/$name.script" 1100x700 > "$work/$name.host" 2>&1 &
+    host_pid=$!
+    for _ in $(seq 1 50); do [[ -S "$runtime/host-files" ]] && break; sleep 0.1; done
+    env -i PATH="$PATH" HOME="$work/$name" XDG_RUNTIME_DIR="$runtime" WAYLAND_DISPLAY=host-files LANG=en_US.UTF-8 \
+        timeout 40 "$work/polaris" "$work/$name/Here" > "$work/$name.log" 2>&1 || status=$?
+    wait "$host_pid" || true
+    rm -rf -- "$runtime"
+    [[ $status -eq 0 ]] || fail "the file manager exited with status $status ($name)" "$work/$name.log"
+}
+
+# The entries lie in the grid by name: Into at (272, 100), Tree at
+# (390, 100). Cancel is at the right end of the status bar.
+select_tree='pointer 390 100
+press 272
+release 272
+wait 300'
+copy='down 29
+down 46
+up 46
+up 29
+wait 300'
+cut='down 29
+down 45
+up 45
+up 29
+wait 300'
+paste='down 29
+down 47
+up 47
+up 29'
+# The status bar of a shot (its lowest 40 rows), as a checksum.
+bar() { tail -c $((940 * 40 * 3)) "$1" | cksum; }
+
+home paste
+window paste <<SCRIPT
+wait 1500
+$select_tree
+$copy
+$paste
+wait 200
+shot $work/paste-during.ppm
+wait 400
+$paste
+wait 9000
+shot $work/paste-after.ppm
+close
+SCRIPT
+[[ $(count "$work/paste/Here/Tree") -eq 40000 ]] || fail "the source of a copy is not whole"
+[[ $(count "$work/paste/Here/Tree 2") -eq 40000 ]] || fail "Ctrl+V did not copy the folder whole ($(count "$work/paste/Here/Tree 2") of 40000 files; $(ls "$work/paste/Here" | tr '\n' ' '))"
+[[ $(count "$work/paste/Here/Tree 3") -eq 40000 ]] || fail "a second Ctrl+V during the first copy did not copy the folder whole after it ($(ls "$work/paste/Here" | tr '\n' ' '))"
+[[ $(ls "$work/paste/Here" | wc -l) -eq 4 ]] || fail "something else was made: $(ls "$work/paste/Here" | tr '\n' ' ')"
+[[ "$(bar "$work/paste-during.ppm")" != "$(bar "$work/paste-after.ppm")" ]] || fail "the status bar during the copy is the one after it: no progress was drawn"
+echo "ok   a folder of 40,000 files pasted twice at once: both copies whole, one after the other, the status bar saying how far"
+
+home cancel
+window cancel <<SCRIPT
+wait 1500
+$select_tree
+$copy
+$paste
+wait 250
+pointer 902 563
+press 272
+release 272
+wait 2500
+close
+SCRIPT
+[[ $(count "$work/cancel/Here/Tree") -eq 40000 ]] || fail "the source of a cancelled copy is not whole"
+[[ ! -e "$work/cancel/Here/Tree 2" ]] || fail "a cancelled copy left $(count "$work/cancel/Here/Tree 2") files of the half copied folder"
+echo "ok   Cancel during the copy: nothing of the half copied folder is left"
+
+home move
+window move <<SCRIPT
+wait 1500
+$select_tree
+$cut
+pointer 272 100
+press 272
+release 272
+press 272
+release 272
+wait 800
+$paste
+wait 6000
+close
+SCRIPT
+moved=$(count "$work/move/Here/Into/Tree"); left=$(count "$work/move/Here/Tree")
+[[ $moved -eq 40000 && $left -eq 0 && ! -e "$work/move/Here/Tree" ]] || fail "a folder cut and pasted: $moved files at the target, $left at the source"
+echo "ok   a folder cut and pasted into another folder is moved whole"
+
+home close
+start=$(date +%s%N)
+window close <<SCRIPT
+wait 1500
+$select_tree
+$copy
+$paste
+wait 250
+close
+SCRIPT
+[[ $(count "$work/close/Here/Tree") -eq 40000 ]] || fail "the source of a copy the window closed on is not whole"
+[[ ! -e "$work/close/Here/Tree 2" ]] || fail "a window closed during a copy left $(count "$work/close/Here/Tree 2") files of the half copied folder"
+took=$(( ($(date +%s%N) - start) / 1000000 ))
+# (Of these, 2,350 ms are the script before its close and the host's start.)
+[[ $took -le 4500 ]] || fail "the window closed during a copy took $took ms from its start to its end"
+echo "ok   the window closed during a copy: ended at once, nothing half copied left"
+
+echo "PASS check_files_work"

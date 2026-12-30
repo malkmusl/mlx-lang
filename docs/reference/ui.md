@@ -370,6 +370,30 @@ works closed by their own `close` deliver the next reading too, clicks
 that ask again show the newest reading alone, and a window closed while
 its work waits in the kernel for a minute ends at once.
 
+The file manager (`projects/desktop/files`) works on files this way.
+Copying, moving, trashing, deleting, putting back and emptying the trash
+are requests to `projects/desktop/shared/transfers.mlx`: one runs at a
+time as a pool task over std.fs's trees in steps, those handed in
+meanwhile wait in their order, and the status bar says how far the
+running one is ("Copying 3 of 12, 2400 files, 1.2 GB") beside a Cancel
+button. A copy is a pool task and not a Safe Thread: `task.Works` runs
+pool tasks, a thread needs a `Scope` that a handler cannot hold open,
+and one request at a time holds one of the pool's threads while it
+waits for the disk. Cancel and a closing window end the request at its
+next step (a file, or 4 MiB of a large one): the item it was at is
+removed at the target, the items done stay, and a move has removed
+nothing at the source that is not whole at the target. What failed is
+said in the same words as before, when the request has ended; the folder
+is read again then. The window's state holds the jobs (plain
+bookkeeping); the works and the task's place are a variable of
+`changes.mlx`, because a struct that holds a place of work is held to
+the ownership rules in every function that touches it.
+`tests/1001_file_jobs_runtime.mlx` runs the requests without a window
+(order, second names, stopping, closing, moves, failures, the trash);
+`tools/check_files_work.sh` runs the file manager in a window on a
+folder of 40,000 files: pasted twice at once, cancelled, cut and pasted,
+and closed during the copy.
+
 ## Tests
 
 `tests/284_ui_widgets_runtime.mlx` drives the widgets on a CPU canvas as
