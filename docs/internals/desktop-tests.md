@@ -196,6 +196,27 @@ compositor is at it and hands the answer over when it is there, a second
 request is not made while one waits, a compositor that never answers
 ends the request by the clock and one that goes ends it at once.
 
+## The editor's text
+
+Comet and Observatory edit with `projects/desktop/shared/editor.mlx`: one
+block of text and a table of where each line starts. A key used to move
+all the text after the cursor a byte at a time and then read the whole
+text again for its lines, 2.9 to 9 ms a key in a text of 4 MiB (more than
+a frame at 144 Hz, for every letter). The text now moves by blocks, and
+the table is brought up to date from the edit itself: the lines that
+began in what went are taken out, those the new text begins are put in,
+the later ones move by the difference. A letter in the middle of 4 MiB
+costs 0.12 to 0.13 ms, at its start 0.3 to 0.5 ms, at its end 0.2 µs.
+When the table is full (more lines than it holds) the whole text is read
+as before.
+
+`tests/1013_editor_lines_runtime.mlx` holds both against the plain way,
+at chance: selections of every size replaced, deleted, typed over, new
+lines, tabs, backspaces, undo and redo, each step compared a byte at a
+time with a text the test keeps itself and with the line starts a
+reading of the whole text finds; then more lines than the table holds,
+and a text that does not fit.
+
 ## Apps, the dock and the panels
 
 The dock, the launcher and the top bar must agree on what an app is.
