@@ -381,6 +381,9 @@ private:
     bool m_waitingForTiles WTF_GUARDED_BY_LOCK(m_stateLock) { false };
     // (Since when, and how long the update to be shown next waited.)
     MonotonicTime m_waitingForTilesSince WTF_GUARDED_BY_LOCK(m_stateLock);
+    // When the last two rendering updates asked for their frames.
+    MonotonicTime m_updateAsked WTF_GUARDED_BY_LOCK(m_stateLock);
+    MonotonicTime m_updateAskedBefore WTF_GUARDED_BY_LOCK(m_stateLock);
     Seconds m_waitedForTiles WTF_GUARDED_BY_LOCK(m_stateLock);
     bool m_notifyRenderingUpdate WTF_GUARDED_BY_LOCK(m_stateLock) { false };
     // (The frames in a row that only an animation wanted and that changed

@@ -1507,6 +1507,7 @@ void MlxLayerTreeHost::requestCompositionForRenderingUpdate()
     }
     m_isWaitingForRenderer = true;
     Locker locker { m_stateLock };
+    m_updateAskedBefore = std::exchange(m_updateAsked, MonotonicTime::now());
     addReasonLocked(CompositionReason::RenderingUpdate, m_updateWanted);
     m_notifyRenderingUpdate = true;
     if (m_pendingTiles.load())
@@ -1552,7 +1553,20 @@ bool MlxLayerTreeHost::displayLinkFired(MonotonicTime now)
         Locker locker { m_stateLock };
         tree = m_scrollingTree;
         bool onlyWaitingForTiles = m_waitingForTiles && m_reasons.containsOnly({ CompositionReason::RenderingUpdate });
-        if (!m_reasons.isEmpty() && m_visible.load() && !m_frameScheduled && !m_frameInProgress && !onlyWaitingForTiles && !animationWaitsLocked(now)) {
+        // (An update's frame is composed the moment the update is made and
+        // its tiles are done, and that frame moves the compositor's own
+        // animations too: a frame for them at the tick as well would be a
+        // second one for the same picture on the display, every tick, on a
+        // page that has such an animation and paints. So no frame now
+        // while an update's tiles are being painted, unless they take
+        // longer than a tick, and none for an animation alone while the
+        // page has made an update in each of the last two ticks: this
+        // tick's is on its way. A page that stops is found out a tick
+        // later.)
+        auto tick = 1_s / MlxDisplayLink::framesPerSecond();
+        bool tilesComeSoon = m_waitingForTiles && now < m_waitingForTilesSince + tick;
+        bool updateComesSoon = m_reasons.containsOnly({ CompositionReason::Animation }) && now < m_updateAsked + tick * 1.5 && m_updateAsked < m_updateAskedBefore + tick * 1.5;
+        if (!m_reasons.isEmpty() && m_visible.load() && !m_frameScheduled && !m_frameInProgress && !onlyWaitingForTiles && !tilesComeSoon && !updateComesSoon && !animationWaitsLocked(now)) {
             m_frameScheduled = true;
             m_compositorQueue->dispatch([this] { renderFrame(); });
         }
