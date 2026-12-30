@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 # Every function of std that waits says who ends its wait (`blocking(K) fn`:
 # spec/00-language/unsafe.xml, "Blocking"; the kinds: spec/00-language/
-# threads.xml, "Deadlocks"). A function that calls one of std.sync's raw
-# waits and declares nothing is the compiler's to find (MLX-E7018). What it
-# cannot see is a call straight into the system: those modules
-# (std/bootstrap/os) are of the compiler's own closure and declare
-# nothing. So this check asks the code graph (mlx-codemap) for every
-# caller in std of a function of theirs that may sleep, and reads std for
-# the numbers of the system calls that may: each such function has a kind,
-# or stands below with why its call does not wait.
+# threads.xml, "Deadlocks"). In a program it compiles the compiler finds
+# the function that calls a raw wait and declares nothing (MLX-E7018). It
+# does not see one that no program uses, nor a call straight into the
+# system: those modules (std/bootstrap/os) are of the compiler's own
+# closure and declare nothing. So this check asks the code graph
+# (mlx-codemap) for every caller in std of a `blocking(raw) fn` and of a
+# function of theirs that may sleep, and reads std for the numbers of the
+# system calls that may: each such function has a kind, or stands below
+# with why its call does not wait.
 #
 # Not asked about: reads and writes of files (they end by themselves), the
 # closure's modules (thread_table.closureModule: their locks are held
@@ -57,13 +58,16 @@ exceptions=(
     "std/src/wayland/transport/backend.mlx:lockPath|LOCK_NB"
 )
 
+# The raw waits of std under the tree $1: "FILE:FUNCTION".
+raws() { (cd "$1" && grep -rnE --include='*.mlx' '^ *(pub |export |inline |noinline |unsafe )*blocking\(raw\) fn ' std/src || true) | sed -E 's/^([^:]*):[0-9]+:.*blocking\(raw\) fn ([A-Za-z0-9_]*).*/\1:\2/' | sort -u; }
+
 # Every caller of those functions in std under the tree $1, and every line
 # of it that writes such a number: "FILE LINE".
 places() {
     local tree=$1 wait
-    for wait in "${waits[@]}"; do
-        [[ -f $tree/std/bootstrap/${wait%%:*} ]] || continue
-        "$work/mlx-codemap" -C "$tree" callers "std/bootstrap/$wait" > "$work/callers"
+    for wait in "${waits[@]/#/std/bootstrap/}" $(raws "$1"); do
+        [[ -f $tree/${wait%%:*} ]] || continue
+        "$work/mlx-codemap" -C "$tree" callers "$wait" > "$work/callers"
         sed -nE 's/^(std\/src\/[^:]*):([0-9]+):[0-9]+: .*/\1 \2/p' "$work/callers"
     done
     (cd "$tree" && grep -rnE --include='*.mlx' "syscall[0-9]\([^/]*\b$numbers\b" std/src || true) | sed -E 's/^([^:]*):([0-9]+):.*/\1 \2/'
@@ -105,9 +109,15 @@ pub blocking(sibling) fn says(word: *u32) -> void { _ = waits.wait(word, 0) }
 pub fn sleeps() -> void {
     const answer = unsafe { linux.syscall2(linux.SYS_nanosleep, 0, 0) }
 }
+
+pub unsafe blocking(raw) fn bare(word: *u32) -> void { _ = waits.wait(word, 0) }
+
+pub fn passesOn(word: *u32) -> void { unsafe { bare(word) } }
 MLX
 places "$work/tree" | functions "$work/tree" > "$work/own"
-if [[ "$(cat "$work/own")" != "std/src/late.mlx:says sibling
+if [[ "$(cat "$work/own")" != "std/src/late.mlx:bare raw
+std/src/late.mlx:passesOn none
+std/src/late.mlx:says sibling
 std/src/late.mlx:silent none
 std/src/late.mlx:sleeps none" ]]; then
     echo "FAIL the check does not find a function that waits and says nothing:" >&2
