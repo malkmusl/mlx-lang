@@ -10,7 +10,7 @@
 #
 # tools/login-test/delay-client.mlx asks on connections of its own and
 # says when each answer came; the times are held against the rule here. A
-# private system bus and private account files; no session is started.
+# private system bus and private account files; no session starts.
 #
 # Usage: tools/check_login_delay.sh [compiler]
 set -euo pipefail
@@ -48,7 +48,8 @@ mlx-two:x:1003:1003:MLX Two:/nonexistent:/bin/sh
 mlx-three:x:1004:1004:MLX Three:/nonexistent:/bin/sh
 PASSWD
 printf 'mlx-test:x:1000:mlx-test\n' > "$work/group"
-# (The password of all three is "test-password"; the check never sends it.)
+# (The password of all three is "test-password"; it is sent once, behind a
+# refusal, where the session it asks for cannot start.)
 hash='$6$mlxlogintestsalt$/D8RVzVywVfzqDWu6Wm7IjBcNOG2nnjZYQF075LGH3qLA9EwBUX5j5nxpAnuoS7QeGMw1xLBsOI3j/1DSu65I0:20000:0:99999:7:::'
 printf 'mlx-test:%s\nmlx-two:%s\nmlx-three:%s\n' "$hash" "$hash" "$hash" > "$work/shadow"
 chmod 600 "$work/shadow"
@@ -82,6 +83,18 @@ ask same login 0 mlx-test a login 0 mlx-test b login 0 mlx-test c wait
 ask twice login 0 mlx-test a sleep 100 close 0 login 1 mlx-test b sleep 100 close 1 login 2 mlx-test c wait
 ask kinds login 0 mlx-test w sleep 300 login 1 mlx-missing x unlock 2 mlx-test y wait
 ask many login 0 mlx-test a login 1 mlx-test a login 2 mlx-test a login 3 mlx-test a login 4 mlx-test a login 5 mlx-test a login 6 mlx-test a login 7 mlx-test a login 0 mlx-two a login 1 mlx-two a sleep 4500
+# (The gate of the last run's refusal opens, and what it left waiting is
+# dropped with its askers, before the next ones are timed from an open gate.)
+sleep 2.5
+# The right password behind a wrong one learns nothing sooner either: it
+# is looked at when the gate opens. (The session it asks for cannot start
+# here, so its answer is "false" at once then; "true" would do as well.)
+ask right login 0 mlx-test wrong sleep 300 login 1 mlx-test test-password wait
+sleep 2.5
+# Guesses in three waves, the askers of the first two gone before any
+# answer: four at once and closed, four more with two of them closed, two
+# more. One guess is looked at every two seconds whoever stays to hear.
+ask waves login 0 mlx-test a login 1 mlx-two a login 2 mlx-three a login 3 mlx-test b sleep 150 close 0 close 1 close 2 close 3 login 4 mlx-test c login 5 mlx-two c login 6 mlx-three c login 7 mlx-test d sleep 150 close 4 close 5 login 0 mlx-test e login 1 mlx-test f sleep 6500
 
 python3 - "$work" <<'PY'
 import pathlib, sys
@@ -153,8 +166,27 @@ if any(result == "true" for (_, _, _, result) in many.values()) or len(refused) 
     fail("ten guesses at once came faster than one in two seconds", "many")
 busy = sum(1 for (_, _, _, result) in many.values() if result == "org.mlx.Login.Error.Busy")
 print(f"ok   ten guesses at once: {len(refused)} refusals in 4.5 s (after {', '.join(str(at) for at in refused)} ms), {busy} turned away as busy")
+
+# The right password asked 300 ms into a refusal: no answer of any kind
+# before the gate opens (a "yes" sooner would tell a guesser which of
+# several guesses sent together was the one).
+right = answers("right")
+if right.get(1, ("", 0, 0, ""))[3] != "false" or right[1][1] < DELAY:
+    fail("the refusal before the right password came early", "right")
+if 2 not in right or right[2][3] not in ("true", "false") or right[2][1] < DELAY:
+    fail("the right password behind a refusal was looked at before the gate opened", "right")
+print(f"ok   the right password behind a refusal is answered after {right[2][1]} ms, when the gate opens")
+
+# Three waves with the first askers gone: the first guess looked at was
+# one nobody stayed to hear, so the k-th refusal that is heard comes no
+# sooner than k + 1 times two seconds after the run began.
+waves = answers("waves")
+heard = sorted(at for (_, at, _, result) in waves.values() if result == "false")
+if any(result == "true" for (_, _, _, result) in waves.values()) or len(heard) > 2 or any(at < DELAY * (place + 2) for place, at in enumerate(heard)):
+    fail("guesses in waves with their askers gone came faster than one in two seconds", "waves")
+print(f"ok   ten guesses in three waves, the first askers gone: {len(heard)} refusals heard in 6.8 s (after {', '.join(str(at) for at in heard)} ms)")
 PY
 
 kill -0 "$login_pid" 2> /dev/null || { echo "FAIL sentinel did not stay up" >&2; cat "$work/login.log" >&2; exit 1; }
-! grep -Eq 'wrong|w1|w2|w3' "$work/login.log" "$work/bus.log" || { echo "FAIL a password reached a log" >&2; exit 1; }
+! grep -Eq 'wrong|w1|w2|w3|test-password' "$work/login.log" "$work/bus.log" || { echo "FAIL a password reached a log" >&2; exit 1; }
 echo "all sentinel delay checks passed"
