@@ -6838,9 +6838,9 @@ import, chosen when it is compiled.
   work"): `raw.openKept`, `push`, `closeKept`, `sleepOn`. A kept scope
   lies where its owner keeps it; its jobs are on a deque of their own
   under the pool's lock, any thread hands them in, nobody joins them, and
-  a join that helps takes none of them. An owner that closes on a worker
-  does take them: with every worker the pool may have in a task that
-  closes a crew, nobody else is left to (test 977).
+  a join that helps takes none of them. An owner that closes does take
+  its own: with every worker the pool may have in a task that closes a
+  crew, nobody else is left to (test 977).
 - **The crew** (`std/src/task/crew.mlx`) makes numbered pieces of that:
   begun in the order of their numbers by a thread that runs them at once,
   at most `seats` of them (16) beside the owner's own. That order is what
