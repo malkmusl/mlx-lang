@@ -445,6 +445,13 @@ registers instead, a word per register (`rax`, `rdx`, `rcx`, `r8`, `r9`,
 `r10`, `r11`, `rsi`, `rdi`; `x0` to `x7` on aarch64), so a tuple holding a
 slice and two integers comes back whole
 (`tests/311_wide_tuple_runtime.mlx`). Exported functions keep the C ABI.
+A result that is a tuple or an error union and has more words than there
+are registers (nine on x86_64, eight on aarch64) is refused with MLX-E9001:
+return a struct, which goes through the caller's storage.
+
+In memory a tuple has the layout of a struct with its elements as fields,
+and an error union is its tag word and then the payload at the payload's
+alignment, eight at least (`tests/981_tuple_and_error_union_places_runtime.mlx`).
 
 ## Error unions (`!T`) across the call boundary
 
