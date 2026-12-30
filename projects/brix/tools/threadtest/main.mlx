@@ -104,6 +104,19 @@
 //             and one on a mapping without writing is refused; the
 //             kernel's one lock is taken only by the calls that need it,
 //             and its audit finds nothing after all that
+//   touch     (docs/internals/threads/FAULTS.md: the first touch of a
+//             page of anonymous memory, made without the kernel's one
+//             lock) four threads touch pages of their own that lie
+//             between each other's, each zero before it is written, and
+//             after the rounds free memory is what it was after the
+//             first; all four touch the same pages at once; they touch
+//             while the caller maps and unmaps beside them, drops runs
+//             of their pages in place, has the kernel write fresh pages
+//             for a call, and branches (the branch sees zero or the
+//             writers' marks); process_exit and process_replace while a
+//             process's threads map and touch; four processes at once;
+//             and the kernel's count of the faults made without its
+//             lock
 //   latency   (by itself where at most 8 processors run, and anywhere
 //             by its name) with every processor busy in user mode,
 //             how long from a write to a channel, and to a pipe, until
@@ -375,7 +388,7 @@ export fn onUpcall(context: usize, sent: usize) -> void {
 
 fn entryOf(which: usize) -> usize {
     return unsafe {
-        if which == 0 { @intFromPtr(parked) } else if which == 1 { @intFromPtr(adder) } else if which == 2 { @intFromPtr(ponger) } else if which == 3 { @intFromPtr(waker) } else if which == 4 { @intFromPtr(reader) } else if which == 5 { @intFromPtr(writer) } else if which == 6 { @intFromPtr(watcher) } else if which == 7 { @intFromPtr(second) } else if which == 8 { @intFromPtr(toucher) } else if which == 9 { @intFromPtr(never) } else if which == 10 { @intFromPtr(flipper) } else if which == 11 { @intFromPtr(spinner) } else if which == 12 { @intFromPtr(leaver) } else if which == 13 { @intFromPtr(replacer) } else if which == 14 { @intFromPtr(counter) } else if which == 15 { @intFromPtr(pinned) } else if which == 16 { @intFromPtr(mover) } else if which == 17 { @intFromPtr(ticker) } else if which == 18 { @intFromPtr(resumer) } else if which == 19 { @intFromPtr(taker) } else if which == 20 { @intFromPtr(burner) } else if which == 21 { @intFromPtr(lagger) } else if which == 22 { @intFromPtr(waiter) } else if which == 23 { @intFromPtr(alertee) } else if which == 25 { @intFromPtr(blocker) } else if which == 26 { @intFromPtr(crowded) } else if which == 27 { @intFromPtr(entering) } else if which == 28 { @intFromPtr(echoer) } else if which == 29 { @intFromPtr(locker) } else if which == 30 { @intFromPtr(meeter) } else if which == 31 { @intFromPtr(later) } else if which == 32 { @intFromPtr(passer) } else { @intFromPtr(sleeperOn) }
+        if which == 0 { @intFromPtr(parked) } else if which == 1 { @intFromPtr(adder) } else if which == 2 { @intFromPtr(ponger) } else if which == 3 { @intFromPtr(waker) } else if which == 4 { @intFromPtr(reader) } else if which == 5 { @intFromPtr(writer) } else if which == 6 { @intFromPtr(watcher) } else if which == 7 { @intFromPtr(second) } else if which == 8 { @intFromPtr(toucher) } else if which == 9 { @intFromPtr(never) } else if which == 10 { @intFromPtr(flipper) } else if which == 11 { @intFromPtr(spinner) } else if which == 12 { @intFromPtr(leaver) } else if which == 13 { @intFromPtr(replacer) } else if which == 14 { @intFromPtr(counter) } else if which == 15 { @intFromPtr(pinned) } else if which == 16 { @intFromPtr(mover) } else if which == 17 { @intFromPtr(ticker) } else if which == 18 { @intFromPtr(resumer) } else if which == 19 { @intFromPtr(taker) } else if which == 20 { @intFromPtr(burner) } else if which == 21 { @intFromPtr(lagger) } else if which == 22 { @intFromPtr(waiter) } else if which == 23 { @intFromPtr(alertee) } else if which == 25 { @intFromPtr(blocker) } else if which == 26 { @intFromPtr(crowded) } else if which == 27 { @intFromPtr(entering) } else if which == 28 { @intFromPtr(echoer) } else if which == 29 { @intFromPtr(locker) } else if which == 30 { @intFromPtr(meeter) } else if which == 31 { @intFromPtr(later) } else if which == 32 { @intFromPtr(passer) } else if which == 33 { @intFromPtr(firstToucher) } else if which == 34 { @intFromPtr(loopToucher) } else if which == 35 { @intFromPtr(mapToucher) } else { @intFromPtr(sleeperOn) }
     }
 }
 
@@ -3179,6 +3192,347 @@ fn sharedWords() -> void {
     _ = brix.close(@intCast(u32, object))
 }
 
+// ---- touch: the first touch of a page of anonymous memory, which a
+// processor makes without the kernel's one lock
+// (docs/internals/threads/FAULTS.md) ----
+
+const TOUCHERS: usize = 4
+// The pages the touchers share, and where they are.
+const SHARED: usize = 1024
+var touched: usize = 0 // (per run)
+var touchBad: u32 = 0 // (per run)
+var touchStop: u32 = 0 // (per run)
+var touchLoops: u32 = 0 // (per run)
+
+// What toucher `which` leaves in page `k`.
+fn markOf(which: usize, k: usize) -> u32 { return @intCast(u32, 0xC0000000 | (which << 20) | k) }
+
+// Whether page `k` of the shared pages is nobody's to write (every
+// eighth: it reads zero whatever happens beside it).
+fn nobodys(k: usize) -> bool { return k % 8 == 7 }
+
+// Whether the page at `page` reads zero at both ends.
+fn zeroPage(page: usize) -> bool { return peek(page) == 0 && peek(page + PAGE - 4) == 0 }
+
+// Its pages of the shared ones (every TOUCHERS-th: its neighbours are
+// the other threads'), once each: zero before it writes its mark.
+export fn firstToucher(which: usize, pages: usize) -> void {
+    _ = @atomicRmw(u32, &arrived, add, 1, acq_rel)
+    until(&gate, 1)
+    const base = @atomicLoad(usize, &touched, acquire)
+    var k: usize = which
+    while k < pages {
+        if !zeroPage(base + k * PAGE) { _ = @atomicRmw(u32, &touchBad, add, 1, acq_rel) }
+        poke(base + k * PAGE, markOf(which, k))
+        k += TOUCHERS
+    }
+    unsafe { brix.threadExit(0, 0, 0) }
+}
+
+// The same over and over while the caller changes the memory under it
+// (touchChanged): a page of its own reads zero or its mark, and the last
+// word of every page zero; a page that is nobody's reads zero.
+export fn loopToucher(which: usize, pages: usize) -> void {
+    const base = @atomicLoad(usize, &touched, acquire)
+    while @atomicLoad(u32, &touchStop, acquire) == 0 {
+        var k: usize = 0
+        while k < pages {
+            const page = base + k * PAGE
+            if nobodys(k) {
+                if !zeroPage(page) { _ = @atomicRmw(u32, &touchBad, add, 1, acq_rel) }
+            } else if k % TOUCHERS == which {
+                const seen = peek(page)
+                if (seen != 0 && seen != markOf(which, k)) || peek(page + PAGE - 4) != 0 { _ = @atomicRmw(u32, &touchBad, add, 1, acq_rel) }
+                poke(page, markOf(which, k))
+            }
+            k += 1
+        }
+        _ = @atomicRmw(u32, &touchLoops, add, 1, acq_rel)
+    }
+    unsafe { brix.threadExit(0, 0, 0) }
+}
+
+// `rounds` rounds (0: without end) of a mapping of 256 pages made,
+// every page of it found zero and written, and unmapped: how many pages
+// were not zero.
+fn mapRounds(rounds: usize) -> usize {
+    var wrong: usize = 0
+    var round: usize = 0
+    while rounds == 0 || round < rounds {
+        const at = brix.map(256 * PAGE)
+        if at <= 0 { return wrong + 1 }
+        const base = @bitCast(usize, at)
+        var k: usize = 0
+        while k < 256 {
+            if !zeroPage(base + k * PAGE) { wrong += 1 }
+            poke(base + k * PAGE, 0xD0000000 + @intCast(u32, k))
+            poke(base + k * PAGE + PAGE - 4, 0xD1D1D1D1)
+            k += 1
+        }
+        _ = unsafe { brix.unmap(base, 256 * PAGE) }
+        round += 1
+    }
+    return wrong
+}
+
+export fn mapToucher(rounds: usize, unused: usize) -> void {
+    const wrong = mapRounds(rounds)
+    if wrong != 0 { _ = @atomicRmw(u32, &touchBad, add, @intCast(u32, wrong), acq_rel) }
+    unsafe { brix.threadExit(0, 0, 0) }
+}
+
+fn freeNow() -> usize {
+    var info: brix.SystemInfo = undefined
+    _ = brix.systemInfo(&info)
+    return info.free
+}
+
+// Threads touch pages of their own that lie between each other's.
+fn touchFirst() -> void {
+    const rounds = 60 * scale / 100 + 2
+    var wrong: usize = 0
+    var freeAfterFirst: usize = 0
+    var freeAtEnd: usize = 0
+    @atomicStore(u32, &touchBad, 0, release)
+    var round: usize = 0
+    while round < rounds {
+        const base = @bitCast(usize, brix.map(SHARED * PAGE))
+        @atomicStore(u32, &gate, 0, release)
+        @atomicStore(u32, &arrived, 0, release)
+        @atomicStore(usize, &touched, base, release)
+        var w: usize = 0
+        while w < TOUCHERS {
+            if start(entryOf(33), w, SHARED, w) < 0 { wrong += 1 }
+            w += 1
+        }
+        until(&arrived, @intCast(u32, TOUCHERS))
+        @atomicStore(u32, &gate, 1, release)
+        w = 0
+        while w < TOUCHERS {
+            if !join(w, 20000) { wrong += 1 }
+            w += 1
+        }
+        var k: usize = 0
+        while k < SHARED {
+            if peek(base + k * PAGE) != markOf(k % TOUCHERS, k) || peek(base + k * PAGE + PAGE - 4) != 0 { wrong += 1 }
+            k += 1
+        }
+        _ = unsafe { brix.unmap(base, SHARED * PAGE) }
+        // (The first round made the tables for these addresses, which
+        // stay the space's: from then on a round gives back all it took.
+        // A change of the space that another processor has to answer
+        // holds its frames until it did: waited for.)
+        if round == 0 || round == rounds - 1 {
+            var c: brix.KernelCounters = undefined
+            var tries: usize = 0
+            while tries < 200 && brix.kernelCounters(&c) >= 28 && c.changesWaiting != 0 {
+                sleep(10)
+                tries += 1
+            }
+            if round == 0 { freeAfterFirst = freeNow() } else { freeAtEnd = freeNow() }
+        }
+        round += 1
+    }
+    wrong += @intCast(usize, @atomicLoad(u32, &touchBad, acquire))
+    result("touch: threads touch pages of their own between each other's, each zero before it is written", wrong == 0, wrong)
+    line("touch: free memory after the first round", freeAfterFirst)
+    line("touch: free memory after the last", freeAtEnd)
+    // (Other programs' memory is in it: the shell's and this program's
+    // own stay what they are meanwhile. Not less than a megabyte gone: a
+    // page lost a round would be the rounds' megabytes.)
+    result("touch: free memory after the rounds is what it was after the first", freeAtEnd + 1024 * 1024 >= freeAfterFirst, if freeAfterFirst > freeAtEnd { freeAfterFirst - freeAtEnd } else { 0 })
+}
+
+// All of them touch the same pages at once.
+fn touchOne() -> void {
+    const pages: usize = 512
+    const rounds = 40 * scale / 100 + 1
+    var wrong: usize = 0
+    var round: usize = 0
+    while round < rounds {
+        const base = @bitCast(usize, brix.map(pages * PAGE))
+        @atomicStore(u32, &gate, 0, release)
+        @atomicStore(u32, &arrived, 0, release)
+        @atomicStore(usize, &fresh, base, release)
+        var w: usize = 0
+        while w < TOUCHERS {
+            if start(entryOf(8), w, pages, w) < 0 { wrong += 1 }
+            w += 1
+        }
+        until(&arrived, @intCast(u32, TOUCHERS))
+        @atomicStore(u32, &gate, 1, release)
+        w = 0
+        while w < TOUCHERS {
+            if !join(w, 20000) { wrong += 1 }
+            w += 1
+        }
+        var n: usize = 0
+        while n < pages {
+            if peek(base + n * PAGE) != 0x44332211 || peek(base + n * PAGE + PAGE - 4) != 0 { wrong += 1 }
+            n += 1
+        }
+        _ = unsafe { brix.unmap(base, pages * PAGE) }
+        round += 1
+    }
+    result("touch-one: every thread's byte is in every page they all touch at once", wrong == 0, wrong)
+}
+
+// Whether every shared page says zero or its writer's mark (a branch's
+// look, and the caller's at the end).
+fn sharedGood(base: usize) -> usize {
+    var wrong: usize = 0
+    var k: usize = 0
+    while k < SHARED {
+        const seen = peek(base + k * PAGE)
+        if nobodys(k) {
+            if seen != 0 { wrong += 1 }
+        } else if seen != 0 && seen != markOf(k % TOUCHERS, k) {
+            wrong += 1
+        }
+        if peek(base + k * PAGE + PAGE - 4) != 0 { wrong += 1 }
+        k += 1
+    }
+    return wrong
+}
+
+// They touch while the caller maps and unmaps beside them, drops their
+// pages in place, branches, and has the kernel write fresh pages.
+fn touchChanged() -> void {
+    const rounds = 300 * scale / 100 + 8
+    const base = @bitCast(usize, brix.map(SHARED * PAGE))
+    @atomicStore(usize, &touched, base, release)
+    @atomicStore(u32, &touchBad, 0, release)
+    @atomicStore(u32, &touchStop, 0, release)
+    @atomicStore(u32, &touchLoops, 0, release)
+    var failed: usize = 0
+    var w: usize = 0
+    while w < TOUCHERS {
+        if start(entryOf(34), w, SHARED, w) < 0 { failed += 1 }
+        w += 1
+    }
+    var beside: usize = 0
+    var branches: usize = 0
+    var written: usize = 0
+    var round: usize = 0
+    while round < rounds {
+        // A run of the shared pages dropped in place: given anew, zeroed,
+        // when touched. (What a toucher wrote there is gone, which is
+        // what it asked for: zero or its mark is all it may read.)
+        const from = (round * 37) % (SHARED - 16)
+        if unsafe { brix.call3(brix.MEMORY_MAP, base + from * PAGE, 16 * PAGE, FIXED) } != @bitCast(isize, base + from * PAGE) { failed += 1 }
+        // A mapping beside them made, touched and unmapped.
+        beside += mapRounds(1)
+        // The kernel writes into pages nobody touched: system_info's
+        // words over the end of one page into the next.
+        const fresh_at = @bitCast(usize, brix.map(4 * PAGE))
+        const into = unsafe { @ptrFromInt([*]usize, fresh_at + PAGE - 64) }
+        if brix.systemInfoWords(into, 17) < 17 || into[0] == 0 || into[2] == 0 || into[9] > into[8] || !zeroPage(fresh_at + 2 * PAGE) || !zeroPage(fresh_at + 3 * PAGE) || peek(fresh_at) != 0 { written += 1 }
+        _ = unsafe { brix.unmap(fresh_at, 4 * PAGE) }
+        // A branch: what it sees of the shared pages is zero or their
+        // writers', and its own writes are its own.
+        if round % 16 == 5 {
+            const child = brix.branch()
+            if child == 0 {
+                var wrong = sharedGood(base)
+                var k: usize = 0
+                while k < SHARED {
+                    poke(base + k * PAGE, 0xEEEEEEEE)
+                    k += 1
+                }
+                k = 0
+                while k < SHARED {
+                    if peek(base + k * PAGE) != 0xEEEEEEEE { wrong += 1 }
+                    k += 1
+                }
+                wrong += mapRounds(2)
+                brix.exit(if wrong == 0 { 0 } else { 61 })
+            }
+            if child < 0 || ended(child) != 0 { branches += 1 }
+        }
+        round += 1
+    }
+    // (Every toucher went round at least once more after the last
+    // change.)
+    const seen = @atomicLoad(u32, &touchLoops, acquire)
+    var spins: usize = 0
+    while @atomicLoad(u32, &touchLoops, acquire) < seen + 2 * @intCast(u32, TOUCHERS) && spins < 20000000 { turnOf(&spins) }
+    @atomicStore(u32, &touchStop, 1, release)
+    w = 0
+    while w < TOUCHERS {
+        if !join(w, 20000) { failed += 1 }
+        w += 1
+    }
+    const bad = @intCast(usize, @atomicLoad(u32, &touchBad, acquire)) + sharedGood(base) + failed
+    _ = unsafe { brix.unmap(base, SHARED * PAGE) }
+    line("touch-unmap: rounds of the touchers", @intCast(usize, @atomicLoad(u32, &touchLoops, acquire)))
+    result("touch-unmap: pages touched while another thread maps, unmaps and drops pages beside them are zero or their writer's", bad == 0 && beside == 0, bad + beside)
+    result("touch-branch: a branch made meanwhile sees zero or the writers', and its own writes", branches == 0, branches)
+    result("touch-call: the kernel writes fresh pages for a call while threads touch their neighbours", written == 0, written)
+}
+
+// A child whose threads map and touch without end, until `how`: the
+// process ends from a thread (33), or its program is replaced (44).
+fn touchEnded(replace: bool) -> usize {
+    const child = brix.branch()
+    if child == 0 {
+        var k: usize = 0
+        while k < TOUCHERS {
+            if start(entryOf(35), 0, 0, k) < 0 { brix.exit(50) }
+            k += 1
+        }
+        if replace {
+            sleep(40)
+            replaceNow()
+            brix.exit(52)
+        }
+        if start(entryOf(12), 33, 40, TOUCHERS) < 0 { brix.exit(50) }
+        _ = join(TOUCHERS, 0)
+        brix.exit(51)
+    }
+    return ended(child)
+}
+
+// Four processes at once, each mapping and touching.
+fn touchFour() -> void {
+    const rounds = 40 * scale / 100 + 1
+    var children: [4]isize = undefined
+    var k: usize = 0
+    while k < 4 {
+        children[k] = brix.branch()
+        if children[k] == 0 { brix.exit(if mapRounds(rounds) == 0 { 0 } else { 61 }) }
+        k += 1
+    }
+    var wrong: usize = 0
+    k = 0
+    while k < 4 {
+        if children[k] < 0 || ended(children[k]) != 0 { wrong += 1 }
+        k += 1
+    }
+    result("touch-four: four processes map and touch at once, every page zero first", wrong == 0, wrong)
+}
+
+fn touches() -> void {
+    var before: brix.KernelCounters = undefined
+    var after: brix.KernelCounters = undefined
+    const have = brix.kernelCounters(&before)
+    touchFirst()
+    touchOne()
+    touchChanged()
+    var how = touchEnded(false)
+    result("touch-end: process_exit while its threads touch fresh pages", how == 33, how)
+    how = touchEnded(true)
+    result("touch-replace: process_replace while its threads touch fresh pages", how == 44, how)
+    touchFour()
+    _ = brix.kernelCounters(&after)
+    line("touch: faults that made pages without the kernel's lock", after.quietFaults -% before.quietFaults)
+    line("touch: of them found the page there", after.quietFaultsThere -% before.quietFaultsThere)
+    line("touch: began so and went with the lock", after.quietFaultsAway -% before.quietFaultsAway)
+    line("touch: holds of the kernel's lock for a fault", after.faults -% before.faults)
+    // (Nearly every first touch above: the pages of the first two cases
+    // alone are more than this bound.)
+    result("touch: first touches are made without the kernel's one lock", have >= @intCast(isize, brix.KernelCounters.WORDS) && after.quietFaults -% before.quietFaults >= 200, after.quietFaults -% before.quietFaults)
+}
+
 // Which calls take the kernel's one lock: the kernel's own count of them.
 // (Other programs' are in it too: a few.)
 fn quietCalls() -> void {
@@ -3505,6 +3859,7 @@ pub fn main(arguments: [][*]const u8) -> u8 {
     if runs(only, "parked") { parkedAll() }
     if runs(only, "waits") { waitLists() }
     if runs(only, "words") { wordCalls() }
+    if runs(only, "touch") { touches() }
     // (By itself only where at most 8 processors run: beyond that the
     // check's QEMU has several times its host's processors, and what
     // would be measured is the host's scheduler. By its name anywhere.)

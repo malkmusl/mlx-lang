@@ -381,6 +381,22 @@ kernel unpacks only the chunks that are read or run.
   three processors mark two spaces 30,000 times each while a fourth
   claims one, the other or both, and never are both inside; a holder that
   waits for a mark that stays stops at the system's end.
+- `tests/939_kernel_quiet_faults_runtime.mlx`: the steps of a page fault
+  made without the kernel's one lock (`memory.mlx`'s `Space.makeUnlocked`
+  with a processor's hand and its mark, which `faults.mlx` puts together;
+  FAULTS.md, step F3), threads as processors. A first touch in a new part
+  of the addresses makes three tables and sixteen zeroed pages out of a
+  hand of nineteen frames; a run ends at the end of what holds the
+  address, at a page that is there and at the end of the page's table; a
+  page that is there is said so when it allows the access and left to the
+  kernel when not; an entry held for a change is never written; a hand
+  too small for the tables loses no frame; four processors make faults on
+  the same pages by chance while a fifth claims the space and drops them,
+  3,000 rounds (a page is made by exactly one, the others' frames go
+  back, nobody writes under the claim); memory that is out; and at the
+  end as many frames are free as before. The whole way from the trap is
+  931's, which ends with faults of both kinds; the programs' view is
+  threadtest's case `touch` (tools/check_brix_threads.sh).
 - `tests/926_kernel_chunk_waits_runtime.mlx`: a fault on a chunk that
   another processor unpacks, through the kernel's own trap path and
   scheduler with the processor's operations played by the test. The

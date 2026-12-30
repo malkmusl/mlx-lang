@@ -267,7 +267,7 @@ for n in "${counts[@]}"; do
     ! grep -a '^FAIL ' "$work/serial.txt" > /dev/null || fail "-smp $n: threadtest says a case failed"
     (( $(grep -ac '^threadtest: 0 failures$' "$work/serial.txt") == 2 )) || fail "-smp $n: threadtest did not end with 0 failures, twice"
     # (`latency` runs by itself at up to 8 processors: four lines more.)
-    lines=$(( n <= 8 ? 118 : 114 ))
+    lines=$(( n <= 8 ? 128 : 124 ))
     (( $(grep -ac '^ok   ' "$work/serial.txt") == lines )) || fail "-smp $n: threadtest has $lines lines to say, and said $(grep -ac '^ok   ' "$work/serial.txt")"
     # (Step 18's three: a hand-over then an alert and an event before the
     # waiter runs, a hand-over with no waiter, an alert whose word moved
@@ -280,6 +280,13 @@ for n in "${counts[@]}"; do
     grep -aq '^ok   words: 64 threads lock and unlock 16 locks, and no count under one is lost$' "$work/serial.txt" || fail "-smp $n: threadtest did not say that no count under a lock is lost"
     grep -aq '^ok   words: a hand-over, a deadline and an alert that meet one wait give one outcome, and the word names the waiter exactly then$' "$work/serial.txt" || fail "-smp $n: threadtest did not say that a wait on a word has one outcome"
     grep -aq "^ok   words: a plain wait, a wake and a move take the kernel's one lock no more\$" "$work/serial.txt" || fail "-smp $n: threadtest did not say that a plain wait goes without the kernel's lock"
+    # (docs/internals/threads/FAULTS.md: the first touch of a page of
+    # anonymous memory is made without the kernel's one lock, zeroed,
+    # beside every change of the space.)
+    grep -aq "^ok   touch: threads touch pages of their own between each other's, each zero before it is written\$" "$work/serial.txt" || fail "-smp $n: threadtest did not say that every page is zero before it is written"
+    grep -aq '^ok   touch: free memory after the rounds is what it was after the first$' "$work/serial.txt" || fail "-smp $n: threadtest did not say that the rounds gave back what they took"
+    grep -aq "^ok   touch-unmap: pages touched while another thread maps, unmaps and drops pages beside them are zero or their writer's\$" "$work/serial.txt" || fail "-smp $n: threadtest did not say what pages touched beside a change read"
+    grep -aq "^ok   touch: first touches are made without the kernel's one lock\$" "$work/serial.txt" || fail "-smp $n: threadtest did not say that first touches go without the kernel's lock"
     # (Step 12: with every thread slot parked on a word, the scheduler's
     # passes visit no more entries a kernel entry than with none, and
     # the kernel's audit of its thread table finds nothing.)
