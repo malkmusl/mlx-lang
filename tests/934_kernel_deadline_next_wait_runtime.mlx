@@ -1,0 +1,217 @@
+// The deadline pass decides the wait whose place in the heap it takes, and
+// never the thread's next one (projects/brix/kernel/thread.mlx: due, untime
+// and win).
+//
+// Two host threads stand for two processors. One makes the pass over and
+// over, as the first processor's tick does. The other is a processor whose
+// thread waits on a word until a moment that has come already, is woken at
+// once, goes on without having slept, and waits on a second word, with no
+// deadline this time. Whoever wakes a thread takes it out of the heap, and
+// looks first, without the heap's lock, whether it is in there at all. The
+// pass has to decide a wait before the thread's place says that it is in
+// none. Decided after that, the thread can be woken, go on and begin its
+// next wait in between, and that one ends timed out, before its time or
+// though it has none.
+//
+// The table's real functions, in the order the calls on words use them
+// (scheduler.mlx's wordBegin and wakeHeld). Many other threads wait with
+// far deadlines, so that taking one out of the heap takes a while.
+const std = @import("std")
+const crash = @import("std.crash")
+const threads = @import("std.thread")
+const thread = @import("../projects/brix/kernel/thread.mlx")
+const wait = @import("../projects/brix/kernel/wait.mlx")
+const waiters = @import("../projects/brix/kernel/waiters.mlx")
+const Threads = thread.Threads
+const Thread = thread.Thread
+const Brief = thread.Brief
+const ThreadState = thread.ThreadState
+const Line = thread.Line
+const Outcome = thread.Outcome
+const Slept = thread.Slept
+
+const SLOTS: usize = 256
+const KEY: usize = 0x5000
+const FIRST: usize = 0x200000
+const SECOND: usize = 0x200100
+const OTHERS: usize = 0x300000
+// The first word's deadline, the pass's time, and the others' deadlines.
+const PAST: usize = 1
+const NOW: usize = 10
+const FAR: usize = 1000000
+// How often the pass has to come to a place whose wait the wake had decided
+// already, which is where the two can go wrong; and the rounds they get for
+// it (on a host that has little time for them).
+const MET: usize = 200000
+const ROUNDS: usize = 20000000
+
+var briefs: [SLOTS]Brief = undefined
+var records: [SLOTS]Thread = undefined
+var heap: [SLOTS]u32 = undefined
+var links: [SLOTS * waiters.EACH]waiters.Link = undefined
+var table: Threads = undefined
+var over = false
+// Places the pass took out of the heap; waits it ended, and the wake.
+var passes: usize = 0
+var timedOut: usize = 0
+var woken: usize = 0
+
+fn say(text: []const u8) -> void { _ = std.io.writeAll(std.io.stdout(), text) }
+
+fn number(value: usize) -> void {
+    var digits: [20]u8 = undefined
+    var at: usize = 20
+    var rest = value
+    while true {
+        at -= 1
+        digits[at] = @intCast(u8, 48 + rest % 10)
+        rest /= 10
+        if rest == 0 { break }
+    }
+    say(digits[at..20])
+}
+
+// The table empty, and every slot of it a thread that runs.
+fn fresh() -> bool {
+    var k: usize = 0
+    while k < SLOTS {
+        briefs[k].state = ThreadState.free
+        briefs[k].waiting = wait.WaitKind.none
+        briefs[k].flags = 0
+        briefs[k].line = Line.NONE
+        briefs[k].deadline = 0
+        briefs[k].on = 0
+        records[k].id = 0
+        records[k].next = 0
+        records[k].prev = 0
+        records[k].heapAt = 0
+        records[k].linked = 0
+        k += 1
+    }
+    k = 0
+    while k < SLOTS * waiters.EACH {
+        links[k] = waiters.Link.{ .next = 0, .prev = 0, .list = null }
+        k += 1
+    }
+    waiters.place(&links, SLOTS)
+    table.init(&briefs, &records, &heap, SLOTS, SLOTS, 1)
+    k = 0
+    while k < SLOTS {
+        if @intCast(usize, table.take(k, true, 0)) != k { return false }
+        records[k].init()
+        records[k].watchers.init()
+        k += 1
+    }
+    table.admit()
+    k = 0
+    while k < SLOTS {
+        table.run(k, k)
+        k += 1
+    }
+    return true
+}
+
+// The thread in `slot` waits on the word at `address` until `deadline`.
+fn begins(slot: usize, address: usize, deadline: usize) -> void {
+    const bucket = table.bucket(KEY, address)
+    bucket.*.lock.take()
+    table.arm(slot, KEY, address, 0)
+    table.enqueue(slot)
+    if deadline != 0 { _ = table.timeWord(slot, deadline) }
+    bucket.*.lock.leave()
+}
+
+// A wake on the word at `address`, where the thread in slot 0 waits or did:
+// whether this ended its wait.
+fn wakes(address: usize) -> bool {
+    const bucket = table.bucket(KEY, address)
+    bucket.*.lock.take()
+    const at = table.waiter(KEY, address, 0, true)
+    var won = false
+    if at != 0 {
+        const id = records[0].id
+        won = table.win(0, Outcome.WOKEN)
+        if won {
+            table.drop(0)
+            _ = table.end(0, id)
+        }
+    }
+    bucket.*.lock.leave()
+    return won
+}
+
+// The last step of slot 0's wait, once whoever ended it has said so: how it
+// ended (0: it went to sleep all the same).
+fn goesOn(deadline: usize) -> u8 {
+    while !@atomicLoad(bool, &records[0].readied, acquire) { _ = @cycles() }
+    if table.sleep(0, deadline) != Slept.STAYS { return 0 }
+    const outcome = @atomicLoad(u8, &records[0].outcome, acquire)
+    records[0].outcome = Outcome.IDLE
+    return outcome
+}
+
+fn pass(argument: usize) -> void {
+    while !@atomicLoad(bool, &over, acquire) {
+        if table.due(NOW).0 != 0 { _ = @atomicRmw(usize, &passes, add, 1, monotonic) }
+    }
+}
+
+fn met() -> usize { return @atomicLoad(usize, &passes, monotonic) -| timedOut }
+
+fn rounds() -> u8 {
+    var round: usize = 0
+    while round < ROUNDS && met() < MET {
+        begins(0, FIRST, PAST)
+        // (Now and then the pass comes first.)
+        if round % 256 == 0 {
+            var k: usize = 2000
+            while k > 0 {
+                _ = @cycles()
+                k -= 1
+            }
+        }
+        const mine = wakes(FIRST)
+        const first = goesOn(PAST)
+        if first != (if mine { Outcome.WOKEN } else { Outcome.TIMED_OUT }) { return 1 }
+        if mine { woken += 1 } else { timedOut += 1 }
+        begins(0, SECOND, 0)
+        var k: usize = round % 64
+        while k > 0 {
+            _ = @cycles()
+            k -= 1
+        }
+        // (Nobody else ends this one.)
+        if !wakes(SECOND) { return 2 }
+        if goesOn(0) != Outcome.WOKEN { return 3 }
+        round += 1
+    }
+    return 0
+}
+
+pub fn main() -> u8 {
+    _ = crash.install()
+    if !fresh() { return 4 }
+    var k: usize = 1
+    while k < SLOTS {
+        begins(k, OTHERS + k * 4, FAR + (k * 7919) % 100000)
+        if table.sleep(k, FAR + (k * 7919) % 100000) != Slept.ASLEEP { return 5 }
+        k += 1
+    }
+    if table.check() != 0 { return 6 }
+    var passing: threads.RawThread = undefined
+    if unsafe { threads.spawnRawInto(threads.Start.default(pass, 0), &passing) } != threads.Spawned.started { return 7 }
+    const result = rounds()
+    @atomicStore(bool, &over, true, release)
+    passing.join()
+    say("     waits a wake ended ")
+    number(woken)
+    say(", the pass ")
+    number(timedOut)
+    say(", the pass came to a wait just woken ")
+    number(met())
+    say(" times\n")
+    if result != 0 { return result }
+    if table.check() != 0 { return 8 }
+    // (Both won, and the two met, or the host showed nothing.)
+    return if timedOut != 0 && met() > MET / 100 { 13 } else { 9 }
+}
