@@ -112,6 +112,10 @@
 #      its tiles and its frame within one tick); unseen.html, whose
 #      animation frames change nothing in view, rests at a third of the
 #      rate at most, and runs faster again after a click;
+#      projects/voyager/tests/steps.html, whose frames change one square
+#      each, in a window whose shown buffer stays with the compositor (so
+#      that the frames go out in two buffers in turn): every square is
+#      seen, the frames copied by the processor and by the card;
 #  24. WebGL (M8): projects/voyager/tests/webgl.html's canvas, a triangle
 #      turning on green drawn from requestAnimationFrame (ANGLE on Vulkan,
 #      the drawing buffer read back into the canvas' layer each frame),
@@ -901,6 +905,41 @@ rested=$(awk '/^voyager: pointer press /{ exit } /^voyager: title raf:/{ split($
 woken=$(awk '/^voyager: pointer press /{ after = 1 } after && /^voyager: title raf:/{ split($0, part, ":"); if (part[3] + 0 > most) most = part[3] + 0 } END { print most + 0 }' "$log")
 (( woken > rested )) || { cat "$log" >&2; fail "the animation out of sight did not run faster after a click ($woken animation frames a second, $rested at rest)"; }
 echo "ok   an animation out of sight rests at $rested animation frames a second, and runs at $woken after a click"
+# 23d: a compositor that shows a window's buffers in place, as ours does on
+# the graphics card, keeps the shown one until the next frame (the test
+# host's `hold`): the window draws in two buffers in turn, and each has to
+# get what the frames in the other one changed. Forty squares become blue,
+# one a frame (steps.html), and all are seen: the frames copied into the
+# buffers by the processor, and with a Vulkan driver by the card.
+held_blue() { # NAME [ENV=VALUE]...: the pixels of the squares' blue in the last picture
+    local name=$1
+    shift
+    printf 'hold\nwait 14000\nshot %s\nclose\n' "$work/$name.ppm" > "$work/$name.script"
+    : > "$work/voyager.log"
+    write_runner "$work/voyager-$name" steps.html "$@"
+    "$work/test-host" "host-$name" "$work/us.xkb" "$work/$name.script" 1000x700 > "$work/$name-host.log" 2>&1 &
+    local host_pid=$!
+    for _ in $(seq 1 50); do [[ -S "$XDG_RUNTIME_DIR/host-$name" ]] && break; sleep 0.1; done
+    WAYLAND_DISPLAY="host-$name" timeout 60 "$work/voyager-$name" > /dev/null
+    wait "$host_pid" || { cat "$work/$name-host.log" >&2; fail "the test host failed ($name)"; }
+    grep -q "^voyager: title steps done$" "$work/voyager.log" || { cat "$work/voyager.log" >&2; fail "steps.html did not come to its end ($name)"; }
+    python3 -I -c 'import sys
+data = open(sys.argv[1], "rb").read()
+width, height = map(int, data.split(maxsplit=3)[1:3])
+pixels = data[-width * height * 3:]
+print(sum(pixels[k:k + 3] == b"\0\0\xff" for k in range(0, len(pixels), 3)))' "$work/$name.ppm"
+}
+squares=$(( 40 * 20 * 20 ))
+blue=$(held_blue steps MLX_COMPOSITING=cpu) || exit 1
+(( blue == squares )) || fail "a window of two buffers in turn does not show what every frame changed (blue $blue pixels, not $squares)"
+by="the processor"
+if [[ ${MLX_COMPOSITING:-} != cpu && ${MLX_COMPOSITING:-} != card && -n "$(ls /usr/share/vulkan/icd.d/*.json /etc/vulkan/icd.d/*.json 2> /dev/null)${VK_DRIVER_FILES:-}" ]]; then
+    blue=$(held_blue steps-card MLX_COMPOSITING=gpu MLX_COMPOSITOR_PRESENT=gpu MLX_TRACE_COMPOSITOR=1) || exit 1
+    grep -q "^presenter: import " "$work/voyager.log" || { cat "$work/voyager.log" >&2; fail "MLX_COMPOSITOR_PRESENT=gpu: no frame was copied into the window by the card"; }
+    (( blue == squares )) || fail "a window of two buffers in turn does not show what every frame changed, copied by the card (blue $blue pixels, not $squares)"
+    by="the processor and by the card"
+fi
+echo "ok   a window whose shown buffer is held shows what each of forty frames changed, copied by $by"
 # 24: WebGL on the frame clock (no Vulkan driver manifest: said, and skipped).
 if [[ -z "$(ls /usr/share/vulkan/icd.d/*.json /etc/vulkan/icd.d/*.json 2> /dev/null)" && -z "${VK_DRIVER_FILES:-}" ]]; then
     echo "skip WebGL: no Vulkan driver manifest (install mesa-vulkan-drivers for lavapipe)"

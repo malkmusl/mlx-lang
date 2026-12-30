@@ -649,36 +649,33 @@ public:
         return false;
     }
 
-    // The frame's WIDTH x HEIGHT top left into PIXELS (STRIDE words a row:
-    // the window's buffer) by the GPU, of it only RECTS when there are any
-    // (PIXELS holds the rest); false when it cannot (the caller reads it
-    // instead, if the frame holds).
-    // The damage of the frames since the last one taken, each pixel once:
-    // two frames' damage overlaps (a page that scrolls: all of the page's
-    // part in each), and the card copied every rectangle given, a row at
-    // a time, up to 1.7 times the window's bytes for a frame of bild.de
-    // while it scrolls. More than eight pieces are their bounds: a piece
-    // more is a packet more for each of its rows.
-    static Vector<IntRect> presentedOnce(const Vector<IntRect>& rects, int width, int height)
+    // REGION as the rectangles the card copies, no pixel in two of them (a
+    // scrolled page's frames each damage all of it: copied as it came, their
+    // damage was up to twice the window). The card copies a row at a time,
+    // so a row more costs a packet: the bounds are copied where that is
+    // less in all, a row counted as 2 KB (an estimate, not measured on the
+    // card), and where the pieces are more than a copy takes.
+    static Vector<IntRect> piecesToCopy(const SkRegion& region)
     {
-        SkRegion region;
-        for (auto rect : rects) {
-            rect.intersect(IntRect(0, 0, width, height));
-            if (!rect.isEmpty())
-                region.op(SkIRect::MakeXYWH(rect.x(), rect.y(), rect.width(), rect.height()), SkRegion::kUnion_Op);
+        constexpr uint64_t rowBytes = 2048;
+        constexpr size_t mostPieces = 32;
+        Vector<IntRect> pieces;
+        uint64_t cost = 0;
+        for (SkRegion::Iterator piece(region); !piece.done(); piece.next()) {
+            const auto& rect = piece.rect();
+            pieces.append(IntRect(rect.x(), rect.y(), rect.width(), rect.height()));
+            cost += rect.height() * (rect.width() * 4ull + rowBytes);
         }
-        Vector<IntRect> once;
-        if (region.isEmpty())
-            return once;
-        for (SkRegion::Iterator piece(region); !piece.done(); piece.next())
-            once.append(IntRect(piece.rect().x(), piece.rect().y(), piece.rect().width(), piece.rect().height()));
-        if (once.size() > 8) {
-            auto bounds = region.getBounds();
-            once = { IntRect(bounds.x(), bounds.y(), bounds.width(), bounds.height()) };
-        }
-        return once;
+        auto bounds = region.getBounds();
+        if (pieces.size() > mostPieces || (pieces.size() > 1 && cost >= bounds.height() * (bounds.width() * 4ull + rowBytes)))
+            pieces = { IntRect(bounds.x(), bounds.y(), bounds.width(), bounds.height()) };
+        return pieces;
     }
 
+    // The frame's WIDTH x HEIGHT top left into PIXELS (STRIDE words a row:
+    // the window's buffer) by the GPU, of it only RECTS when there are any
+    // (within the frame; PIXELS holds the rest); false when it cannot (the
+    // caller reads it instead, if the frame holds).
     bool present(uint32_t* pixels, int width, int height, int stride, const Vector<IntRect>& rects)
     {
         if (!presenter || presentImage == EGL_NO_IMAGE_KHR || !color)
@@ -698,7 +695,7 @@ public:
         width = std::min(width, size.width());
         height = std::min(height, size.height());
         Vector<int, 128> rectangles;
-        for (auto& rect : presentedOnce(rects, width, height))
+        for (auto& rect : rects)
             rectangles.appendList({ rect.x(), rect.y(), rect.width(), rect.height() });
         int copied = mlxVulkanPresenterCopy(presenter, layout, &after, pixels, width, height, stride, rectangles.span().data(), static_cast<int>(rectangles.size() / 4), lock, unlock, eglDisplay);
         auto t2 = MonotonicTime::now();
@@ -2871,6 +2868,37 @@ void MlxLayerTreeHost::setFrameReadyCallback(Function<void()>&& callback)
     m_frameReady = WTF::move(callback);
 }
 
+// What PIXELS, one of the window's buffers (STRIDE words a row), lacks of
+// the last frame, of SIZE: what changed since the embedder took one, which
+// every buffer lacks, and what this one was behind by already: a window's
+// frames go out in its buffers in turn while the desktop's compositor keeps
+// the one it shows. The caller writes it there: from then on PIXELS lacks
+// nothing.
+SkRegion MlxLayerTreeHost::takenLacks(uint32_t* pixels, int stride, const IntSize& size)
+{
+    auto whole = SkIRect::MakeWH(size.width(), size.height());
+    SkRegion changed;
+    if (m_frameDamageFull)
+        changed.setRect(whole);
+    else {
+        for (const auto& rect : m_frameDamage)
+            changed.op(SkIRect::MakeXYWH(rect.x(), rect.y(), rect.width(), rect.height()), SkRegion::kUnion_Op);
+        changed.op(whole, SkRegion::kIntersect_Op);
+    }
+    for (auto& each : m_taken)
+        each.lacks.op(changed, SkRegion::kUnion_Op);
+    size_t index = m_taken.findIf([&](auto& each) { return each.pixels == pixels && each.stride == stride; });
+    SkRegion lacks(whole);
+    if (index != notFound) {
+        lacks = m_taken[index].lacks;
+        m_taken.removeAt(index);
+    }
+    m_taken.insert(0, Taken { pixels, stride, SkRegion() });
+    if (m_taken.size() > 3)
+        m_taken.shrink(3);
+    return lacks;
+}
+
 bool MlxLayerTreeHost::takeFrame(uint32_t* pixels, int width, int height, int stride, Vector<IntRect>& damage, bool intact)
 {
     if (m_presentsDirectly)
@@ -2884,36 +2912,14 @@ bool MlxLayerTreeHost::takeFrame(uint32_t* pixels, int width, int height, int st
     if (!intact || m_frame.size != IntSize(width, height))
         m_taken.shrink(0);
     else {
-        // What changed since the last take, every buffer lacks.
-        auto whole = SkIRect::MakeWH(width, height);
-        SkRegion changed;
-        if (m_frameDamageFull)
-            changed.setRect(whole);
-        else {
-            for (const auto& rect : m_frameDamage)
-                changed.op(SkIRect::MakeXYWH(rect.x(), rect.y(), rect.width(), rect.height()), SkRegion::kUnion_Op);
-            changed.op(whole, SkRegion::kIntersect_Op);
-        }
-        for (auto& each : m_taken)
-            each.lacks.op(changed, SkRegion::kUnion_Op);
-        size_t index = m_taken.findIf([&](auto& each) { return each.pixels == pixels && each.stride == stride; });
-        Taken taken { pixels, stride, SkRegion(whole) };
-        if (index != notFound) {
-            taken = m_taken[index];
-            m_taken.removeAt(index);
-        }
-        // This one lacks them no longer.
+        auto lacks = takenLacks(pixels, stride, IntSize(width, height));
         size_t copied = 0;
-        for (SkRegion::Iterator each(taken.lacks); !each.done(); each.next()) {
+        for (SkRegion::Iterator each(lacks); !each.done(); each.next()) {
             const auto& rect = each.rect();
             for (int y = rect.fTop; y < rect.fBottom; ++y)
                 memcpy(pixels + static_cast<size_t>(y) * stride + rect.fLeft, m_frame.pixels.span().data() + static_cast<size_t>(y) * width + rect.fLeft, static_cast<size_t>(rect.width()) * 4);
             copied += static_cast<size_t>(rect.width()) * rect.height();
         }
-        taken.lacks.setEmpty();
-        m_taken.insert(0, WTF::move(taken));
-        if (m_taken.size() > 3)
-            m_taken.shrink(3);
         if (m_frameDamageFull)
             damage = { IntRect(0, 0, width, height) };
         else
@@ -2956,7 +2962,7 @@ bool MlxLayerTreeHost::takeFrame(uint32_t* pixels, int width, int height, int st
 // thread, between its frames, the last frame copied by the GPU into PIXELS
 // (the window's buffer, imported into ANGLE's device), what is past the
 // frame its ground; read back there if the copy fails. (INTACT, PIXELS holding
-// the frame taken before: only what changed since is copied. With that
+// a frame taken before: only what it lacks of this one is copied. With that
 // compositor gone the frame stays in the window until the next one's first.)
 bool MlxLayerTreeHost::presentFrame(uint32_t* pixels, int width, int height, int stride, Vector<IntRect>& damage, bool intact)
 {
@@ -2978,9 +2984,15 @@ bool MlxLayerTreeHost::presentFrame(uint32_t* pixels, int width, int height, int
         int copyWidth = std::min(width, m_frame.size.width());
         int copyHeight = std::min(height, m_frame.size.height());
         auto started = MonotonicTime::now();
-        bool part = intact && !m_frameDamageFull && m_frame.size == IntSize(width, height);
-        bool nothing = part && m_frameDamage.isEmpty();
-        if (!nothing && !m_gpu->present(pixels, copyWidth, copyHeight, stride, part ? m_frameDamage : Vector<IntRect> { })) {
+        // (The main thread, whose m_taken is, waits for this.)
+        SkRegion lacks;
+        bool part = intact && m_frame.size == IntSize(width, height);
+        if (part)
+            lacks = takenLacks(pixels, stride, m_frame.size);
+        else
+            m_taken.shrink(0);
+        bool nothing = part && lacks.isEmpty();
+        if (!nothing && !m_gpu->present(pixels, copyWidth, copyHeight, stride, GPUCompositor::piecesToCopy(lacks))) {
             if (mlxGPUGivenUp() || !m_gpu->holds() || !m_gpu->read(IntRect(0, 0, copyWidth, copyHeight), pixels, stride)) {
                 lost = true;
                 return;
@@ -3011,6 +3023,7 @@ bool MlxLayerTreeHost::presentFrame(uint32_t* pixels, int width, int height, int
         taken = true;
     });
     if (lost) {
+        m_taken.shrink(0);
         m_compositorQueue->dispatchSync([this] { stopComposingOnGPU(); });
         return intact;
     }

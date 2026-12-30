@@ -534,13 +534,15 @@ private:
     Vector<IntRect> m_frameDamage WTF_GUARDED_BY_LOCK(m_frameLock);
     bool m_frameDamageFull WTF_GUARDED_BY_LOCK(m_frameLock) { true };
     // The pixels frames were taken into, the last first, and where they are
-    // not the frame that was taken last. (The main thread's.)
+    // not the frame that was taken last. (The main thread's; and the
+    // compositor thread's while that waits for it, presentFrame.)
     struct Taken {
         uint32_t* pixels;
         int stride;
         SkRegion lacks;
     };
     Vector<Taken> m_taken;
+    SkRegion takenLacks(uint32_t* pixels, int stride, const IntSize&) WTF_REQUIRES_LOCK(m_frameLock);
     // Whether the next frame may paint only what changed since the last.
     bool m_frameValid WTF_GUARDED_BY_LOCK(m_frameLock) { false };
     // Whether m_frame is to be taken.
