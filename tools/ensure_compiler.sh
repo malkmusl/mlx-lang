@@ -1875,6 +1875,8 @@ fits_generic_arguments() {
     grep -q 'error: MLX-E7004: `std.os.brix.mapNodeAt`' <<< "$output" || ok=1
     output=$("$1" --quiet tests/threads/e7004_runtime_hooks.mlx -o "$probe/refused" 2>&1) && ok=1
     grep -q 'error: MLX-E7004: `std.turns.keepWith` is given a function the runtime calls' <<< "$output" || ok=1
+    grep -q 'error: MLX-E7004: `std.live.describeWith` is given a function the runtime calls' <<< "$output" || ok=1
+    grep -q 'error: MLX-E7004: `host.onInterrupted` is given a function the runtime calls' <<< "$output" || ok=1
     rm -rf -- "$probe"
     return $ok
 }
