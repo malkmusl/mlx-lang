@@ -405,6 +405,20 @@ it first went out at the moment the page was left, before the bus had
 read the file); a window that closes meanwhile waits the rest out and
 says it.
 
+Control's Apps page asks the session bus for the apps' permissions every
+second while it is shown and sends it every choice. It takes the answers
+when they are there (the window's loop watches the connection); it waited
+a second for the list in every second, and two at a choice, on the
+window's thread. `tools/check_apps_page.sh` runs the page without its
+window (`tests/support/apps_page.mlx`, under Control's name beside the
+bus, which is what gives it `ipc.manage`) against synapse: the list as the
+bus has it; a choice that is the bus's rule in `ipc.conf` and in the list
+the page asks for after its answer; a choice the bus refuses, whose reason
+is the page's; and the bus stopped for three seconds of the page's ticks,
+in which no step of the page (a question, a choice, a look) may take over
+100 ms, after whose first second the page says that there is no MLXIPC,
+and after which the list is there again.
+
 ## Running them
 
 Three scripts compile and run most of this page's tests, named here by their
