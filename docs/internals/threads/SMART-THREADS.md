@@ -7995,6 +7995,20 @@ kernel's audit finds nothing.
 - **What stays under the lock**: page faults, files, a change of an
   address space, processes and their ends, handles and channels, and the
   idle loop whenever a wait is polled for.
+- **(P) on this tree** (five runs, medians, instructions; the record of
+  before phase C in brackets): one processor: a call 3,850 (3,595), a
+  fault 9,170 (8,723), an interrupt 13,705 (10,175), the idle loop 3,062
+  (4,471). Four: a call 5,018 (7,291), a fault 10,326 (9,293), an
+  interrupt 10,358 (4,880), the idle loop 2,737 (3,281). So calls with
+  several processors and the idle loop are cheaper, everything else is
+  dearer, and `tools/check_brix_passes.sh` fails at five bounds: the
+  call, the fault and the interrupt with one processor, the fault and
+  the ticks that take the lock (2 for a bound of 1) with four. Nothing
+  was recorded anew.
+- **Voyager**, linked again with this tree's libraries (the C library's
+  threads, `std`'s codecs and painting): on Linux it loads a page of
+  GitHub, comes to rest at 0 % of a processor and plays the page of
+  `tests/tone.html` to its end. Not run on brixOS with this tree.
 
 ### 4.5 Phases D and E (steps 30 to 34)
 
