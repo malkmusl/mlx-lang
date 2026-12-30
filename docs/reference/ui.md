@@ -425,6 +425,9 @@ blending and clipping. The Files app's parts have their own:
 for Wayland and Android to its breakpoints (a sidebar or rail on wide
 screens, a drawer on compact ones, Search and the sidebar toggle always
 reachable, density scaling sizes but not the breakpoint);
+`tests/1002_filemanager_visible_range_runtime.mlx` holds the range of
+items a drawing visits (`firstVisible`, from the scroll position, to the
+first item below the content) to what a walk over every item finds;
 `tests/289_canvas_mobile_buffer_runtime.mlx` draws into a padded
 RGBA_8888 buffer at its row stride, swapping red and blue only there and
 never writing the padding; `tests/285_filemanager_trash_runtime.mlx`
