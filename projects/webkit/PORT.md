@@ -873,8 +873,10 @@ the window's pages), with nothing allocated or mapped. The device lost at
 any submit ends in the CPU's picture.
 
 - Tiles are painted on the CPU there: Ganesh asks for OpenGL ES 3
-  (`contextIsES3`, PlatformDisplayMlx.cpp), which wants mip levels, array
-  images and queries of the driver.
+  (`contextIsES3`, PlatformDisplayMlx.cpp), for which ANGLE wants two more
+  things of the driver before it says 3.0 and a context of 3.0 many more
+  (projects/brix/vulkan/README.md, "What OpenGL ES 3.0 asks", each with an
+  estimate).
 - WebGL is not offered there: a page that asks is told there is none (one
   line in the log), as on the CPU's path before. The driver has one level,
   one layer and one sample an image and draws triangles alone, and ANGLE

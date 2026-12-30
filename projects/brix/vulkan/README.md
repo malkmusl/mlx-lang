@@ -221,7 +221,8 @@ instance-level command of 1.0 and 1.1 (all of them queries); at stage
 (a) the device had `vkDestroyDevice` and `vkGetDeviceQueue` alone (stage
 (b), below, adds its commands); every other command is not exported
 (the loader gets 0, never a wrong function).
-What the device says is only what works: every feature false (also
+What the device says is only what works: every feature false but
+independentBlend where there is a graphics ring (also
 robustBufferAccess, 1.0's one required feature, until the card shows it
 checks a buffer's range: the study's 11.5), no format feature and no
 image format until stage (c), one queue family (compute and transfer, one
@@ -466,9 +467,8 @@ draws take none; `tests/872` holds the heavy commands to a quarter of it.
 and formats it is told; `tests/870` asks for every vertex format of Vulkan
 1.0 and holds the answer against what a pipeline takes, `tests/871` asks for
 54 things that are not built and holds the refusals. ANGLE gives a context
-of OpenGL ES 2.0 on this driver, with all that WebKit's compositor asks; ES
-3.0 wants more than one mip level, array and 3D images, more formats and
-occlusion queries.
+of OpenGL ES 2.0 on this driver, with all that WebKit's compositor asks;
+what it wants for ES 3.0 is listed below ("What OpenGL ES 3.0 asks").
 
 Vulkan 1.0 demands more than is built, and there is no word in it to say so:
 the limits of an image's levels, layers and sizes are the specification's
@@ -519,6 +519,85 @@ components a shader does not read). Three things were found that way and
 taken over: PA_SC_MODE_CNTL_1, DB_EQAA and DB_COUNT_CONTROL in the
 preamble, the alpha of formats without one, the row of 256 bytes. No code
 of Mesa's is in the driver, and nothing of this is needed to build it.
+
+## What OpenGL ES 3.0 asks
+
+Skia's painter on the card (Ganesh, which would paint a page's tiles there
+instead of the processor) is given a context by WebKit's port only when
+ANGLE makes one of OpenGL ES 3 (`contextIsES3`, projects/webkit/port/
+platform/graphics/mlx/PlatformDisplayMlx.cpp). ANGLE's Vulkan back end
+decides the version in `Renderer::getMaxSupportedESVersion`
+(src/libANGLE/renderer/vulkan/vk_renderer.cpp), from the features, limits
+and extensions of the device; its limits come from vk_caps_utils.cpp, its
+formats from vk_format_table_autogen.cpp. Read there, against driver.mlx.
+The estimates are working days of one who knows the driver, with the host
+card's model and a test each, without the card's own answer; they are
+judgement, not measurement.
+
+**The gates.** Without any one of them ANGLE answers ES 2.0.
+
+| What ANGLE asks | Here | What it takes | Days |
+| --- | --- | --- | ---: |
+| `provokingVertexLast` of VK_EXT_provoking_vertex (flat shading by GL's rule) | lacks | the extension's name, feature and property structures, the pipeline's chained structure, PA_SU_SC_MODE_CNTL's PROVOKING_VTX_LAST, the model's flat inputs taken from the last vertex. ANGLE then asks for the last vertex in every pipeline, ES 2.0's too: every pipeline's word changes, so the card's own answer is wanted first | 2 |
+| `standardSampleLocations` | has | | |
+| `independentBlend` | has | each target had its own CB_BLENDn_CONTROL and its nibble of CB_TARGET_MASK already; reported with a graphics ring, taken by vkCreateDevice (`tests/879`, 90) | done |
+| transform feedback: `transformFeedback` of VK_EXT_transform_feedback, or the feature `vertexPipelineStoresAndAtomics`, by which ANGLE emulates it (the vertex shader stores the captured outputs into storage buffers) | lacks both | the emulation: the compiler takes a store to a storage buffer in a vertex shader (a compute shader's alone today), the wave writes it a vertex, the model does; no atomics are in ANGLE's emulation. The extension instead is the card's stream-out (VGT_STRMOUT registers, buffer filled sizes, a query): three times that. Neither the compositor nor Ganesh captures anything: it is the gate alone | 4 |
+| 12 uniform blocks a stage (`maxPerStageDescriptorUniformBuffers` less ANGLE's one) | has (16) | | |
+| 64 vertex output components (`maxVertexOutputComponents`, less 4 with the transform feedback extension) | has (64; 68 with the extension, the card takes 128) | | |
+
+ES 3.1 above it wants 12 storage buffers a stage (the driver says 8) and
+compute shaders through ANGLE; nothing here asks for it.
+
+**What a context of ES 3.0 then uses.** ANGLE does not ask for these: it
+takes them for given, as it takes mipmaps and cube maps at ES 2.0. The
+driver refuses each where it is made, with a line.
+
+| What | Here | What it takes | Days |
+| --- | --- | --- | ---: |
+| Mip levels: images of more than one level, views of a range of levels, the samplers' LODs, `textureLod`, `textureGrad` and a bias in shaders | one level; the compiler samples at level 0 | image.mlx and tiling.mlx's levels, the descriptor's BASE_LEVEL and LAST_LEVEL, copies a level, the level chosen from the differences between pixels (which the compiler has), the model's texture unit. Ganesh draws scaled-down images through mipmaps | 8 |
+| `glGenerateMipmap`, `glBlitFramebuffer` | no vkCmdBlitImage, no format says it can be blitted | ANGLE blits level to level when the format's features say so and scales on the processor when not (TextureVk::generateMipmap), and draws a framebuffer's blit itself when it cannot be blitted (FramebufferVk::blit): right without, slow. vkCmdBlitImage as a drawn rectangle with a sampler | 3 |
+| Array images, images of three dimensions, cube maps (ES 2.0's already) | two dimensions, one layer | where a pixel lies (tiling.mlx), the view types, the descriptor's type and depth; the compiler compiles them and they were never run. The compositor and Ganesh use none | 8 |
+| Views of another format than the image's, and a view's component mapping (texture swizzle) | refused, identity | the descriptor's swizzle words | 2 |
+| Multisampling: renderbuffers of 4 samples, their resolve (vkCmdResolveImage, VK_KHR_depth_stencil_resolve's modes) | one sample; ANGLE then says MAX_SAMPLES 1 and does not lower the version; Ganesh antialiases by coverage | the card's tiled multisampled surfaces, sample masks and locations, resolves | 15 |
+| Formats of colour images (below) | 6 of ES 3.0's | | 9 |
+| Samplers that compare (shadow samplers) | refused; a sampler's LOD bounds are not looked at | the sampler's DEPTH_COMPARE_FUNC; the compiler's compare is there | 2 |
+| Primitive restart (ES 3.0's fixed index) | refused | VGT_MULTI_PRIM_IB_RESET_EN and _INDX, the model | 1 |
+| Points and lines (ES 2.0's already) | triangles alone | the topologies, point size and line width in the setup block, the model's rules for both | 5 |
+| Rasterizer discard | refused | a bit of PA_CL_CLIP_CNTL | 1 |
+| Integer vertex attributes, and inputs at the centroid (the centre, with one sample) | float-read formats and R32_UINT; centroid refused | graphics.mlx's `vertexFormat`, a decoration | 2 |
+| Occlusion queries (ANY_SAMPLES_PASSED): vkCreateQueryPool, vkDestroyQueryPool, vkCmdBeginQuery, vkCmdEndQuery, vkCmdResetQueryPool, vkGetQueryPoolResults | none of the commands | DB_COUNT_CONTROL, the ZPASS_DONE events and their memory, the results | 4 |
+| Copies and blits of depth and stencil images (`glBlitFramebuffer` with depth, read-backs of depth) | refused | the micro-tiled planes copied by address | 3 |
+| Eight colour targets, uniform buffers with dynamic offsets, instanced draws with a rate by instance, 32-bit indices, pixel buffers (buffer to image and back), flat inputs, integers, `texelFetch`, size queries, switches in shaders | has | | |
+
+ES 3.0's sized colour formats, by ANGLE's table (the first Vulkan format of
+each that the device has is taken, and a texture none of whose formats it
+has cannot be made):
+
+- there: R8, RG8, RGB8 (as RGBA8), RGB565, RGBA4 (as RGBA8), RGB5_A1,
+  RGBA8, DEPTH_COMPONENT16, 24 and 32F, DEPTH24_STENCIL8 and
+  DEPTH32F_STENCIL8 (as D32_SFLOAT and D32_SFLOAT_S8_UINT), ETC2 RGB8,
+  RGB8 with punch-through alpha and RGBA8 (ANGLE decodes them to RGBA8);
+- missing, each a format of the colour block and of the texture unit with
+  its number type, its export word and the model: the signed normalized
+  R8, RG8 and RGBA8 (1 day); RGB10_A2 and RGB10_A2UI (1); SRGB8_ALPHA8,
+  SRGB8 and the three sRGB ETC2 formats through it (2: the curve in the
+  colour block and in sampling); R16F, RG16F, RGBA16F, R32F, RG32F, RGBA32F
+  and RGB16F and RGB32F through them (2); R11F_G11F_B10F and RGB9_E5,
+  sampled alone (1); the integer formats R, RG and RGBA of 8, 16 and 32
+  bits, signed and unsigned, the RGB ones through RGBA (2: targets that do
+  not blend, integer exports and fetches); EAC R11 and RG11, signed and
+  unsigned, which ANGLE decodes to R16 and RG16 UNORM and SNORM or to 16F
+  (with those).
+
+Together about 70 days, of which the two gates left are 6 and what Ganesh
+would use first beside them (mip levels, the blit, sRGB and float formats)
+another 15. A context of ES 3.0 that lacks the rest would be
+offered to pages' WebGL 2 as well, which the port keeps from this driver
+today as it keeps WebGL 1 (PORT.md, "What stands on our own driver").
+The shorter way to tiles painted on the card is not ES 3.0: Skia's GL
+backend also runs on ES 2.0 with the extensions ANGLE gives there, and
+whether the port's demand for ES 3 can be dropped for our driver was not
+tried.
 
 ## The driver in the Vulkan library (library/)
 
@@ -762,8 +841,9 @@ the interpreter of stage (b), built ahead of it.
   driver.
 - (c) Graphics: built (above) as far as ANGLE and WebKit's compositor
   ask, proven on the host card. What remains: the card's own answers, then
-  mip levels, array and 3D images, more formats, blits, points and lines,
-  primitive restart, queries (ES 3.0).
+  what ES 3.0 asks (the list above: two gates, mip levels, array and 3D
+  images, more formats, blits, points and lines, primitive restart,
+  queries).
 - (d) What std.gpu's clients use beyond compute: sharing, the display in
   place, timestamps, floats in compute, swapchains.
 - (e) Vulkan 1.0 as required: textures, tiling, every mandatory format,

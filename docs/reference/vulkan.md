@@ -506,7 +506,9 @@ left out there.
   and refuse each one that is not reported.
 - `tests/879_vulkan_export_formats_runtime.mlx` holds what a fragment shader
   exports against the formats the card is told: more outputs than targets,
-  an unused target before a used one, a depth alone. On the card an export to
+  an unused target before a used one, a depth alone; and two targets of one
+  draw with a blending and a write mask each (independentBlend, the one
+  feature the driver reports). On the card an export to
   a target without a format never ends, and a target without a format before
   one that has one stops it; the host card refuses both.
 
