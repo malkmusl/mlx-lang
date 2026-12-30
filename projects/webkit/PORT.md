@@ -1243,10 +1243,15 @@ What WebKit has for compositing, and what the port takes:
   queue, take, paint and window times, its period, how long both threads
   work, at once and neither, and what updates waited for). Measured on
   recordings of two large sites scrolled by script (3620x1000, a shared
-  machine with 4 processors, serial and ahead in turns): updates a second
-  14 to 34 and 28 to 56 on the CPU's compositor, 26 to 38 and 45 to 50 on
-  the card's path; before, the main thread waited for the compositor 40 %
-  of the time and both never worked at once.
+  machine with 4 processors, the engine before the chain and this one in
+  turns, two runs each): animation frames a second from 18 and 16 to 26
+  and 30 on the one, from 29 and 31 to 46 and 49 on the other on the CPU's
+  compositor (the window showed 122 and 106 pictures in 6.4 seconds, now
+  182 and 217; 175 and 185, now 294 and 313); from 21 and 19 to 36 and 37,
+  and from 36 and 38 to 52 and 46 on the card's path (a model of it: not
+  the card). Before, the main thread waited for the compositor 40 % of the
+  time and both never worked at once. A wheel's scroll is as fast as it
+  was: its steps still take the main thread's turn (below).
 - **Painting's processors** (`MlxPaintWorkers.h`): one set of threads
   paints the layers' tiles and the parts of large areas (the pipeline's
   rows, shared by whoever paints: the compositor's frame, a tile). A thread
