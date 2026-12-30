@@ -69,7 +69,8 @@ port=$(head -1 "$work/server.port")
 [[ -n "$port" ]] || fail "the test server did not start: $(cat "$work/server.log")"
 site=127.0.0.1:$port
 
-# The compositor's output is 1024x768, Voyager's window (960x640) at
+# The compositor's output is 1024x768, Voyager's window (960x640: --size,
+# the pictures' size, not the 1440x900 it opens with by itself) at
 # (24, 24) of it; the page under the toolbar (40) right of the open
 # sidebar (220).
 wx=24; wy=24
@@ -93,7 +94,7 @@ write_runner() {
     cat > "$runner" << EOF
 #!/bin/sh
 export HOME="$home" XDG_STATE_HOME="$home/.local/state" XDG_DOWNLOAD_DIR="$home/Downloads" VOYAGER_TRACE=1 $*
-exec "$voyager" "$url" 2>> "$work/voyager-\$\$.log"
+exec "$voyager" --size 960x640 "$url" 2>> "$work/voyager-\$\$.log"
 EOF
     chmod +x "$runner"
 }

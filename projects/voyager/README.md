@@ -45,6 +45,32 @@ A tab a page opens (`window.open`, a `target=_blank` link) is shown at
 once; a link opened with the middle button or Ctrl+click stays behind.
 Closing the last tab closes the window.
 
+## The window
+
+The window opens 1440 by 900, smaller where the desktop leaves it less,
+and the next time at the size it was last given: `window = 1680x1000` in
+`~/.config/mlx/voyager.conf` (`--size WIDTHxHEIGHT` asks for one size
+this once). Where it is too narrow to leave a page 1000 pixels beside
+the open sidebar, the sidebar starts folded.
+
+A page is told a desktop browser's window from its first script on: the
+first page is loaded when the compositor has given the window its size,
+`innerWidth` is the page's, `outerWidth` the window's, `screen.width`
+and `screen.availWidth` the output's and the part of it the desktop
+leaves to windows (std.ui.host's `screen`), and the pointer is a mouse
+(`hover`, `pointer: fine`). Sites that send what is narrow or touched to
+their pages for telephones so send Voyager their desktop's
+([`projects/webkit/PORT.md`](../webkit/PORT.md), "What a page is told of
+its window"; `tools/check_voyager.sh`, part 28). The pictures on this
+page are of a window of 960 by 640 (`tools/voyager_screenshots.sh`).
+
+What WebKit's own browsers switch on for their pages is on in Voyager
+as far as the port has it: pictures with `loading=lazy` are fetched as
+they come near the window, `visualViewport`, `navigator.sendBeacon`,
+`navigator.permissions`, `CompressionStream`, WebKit's site quirks
+(PORT.md lists what is still missing beside Epiphany: service workers,
+notifications, Web Audio, element fullscreen, VP9 among them).
+
 Scrolling and CSS animations of `transform` and `opacity` run on the
 compositor thread (PORT.md, M8): the wheel moves the page's layers without
 painting it again on the main thread, and the animation above turns at

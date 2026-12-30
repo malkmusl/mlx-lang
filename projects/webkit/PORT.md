@@ -699,6 +699,95 @@ embedder's part. tools/check_webkit_mlx_network.sh's
 user-agent page checks the header and navigator.userAgent;
 tools/check_voyager.sh Voyager's string.
 
+### What a page is told of its window
+
+Sites choose between their desktop and their telephone pages by what the
+first script finds: `innerWidth`, the width media queries, `outerWidth`,
+`screen.width`, whether the pointer is a mouse. Each has one source:
+
+- *The chrome client* is the port's own, whole:
+  `port/embed/MlxChromeClient` derives from `ChromeClient` itself and
+  answers every one of its pure functions (WebCore's `EmptyChromeClient`
+  declares its answers `final`, and a page with one is a "utility page":
+  `Page::isUtilityPage`, which leaves it out of the memory pressure
+  handler's count of pages and of the performance monitor). The embedder
+  says where its window and its page are with `setWindow(window, page)`,
+  both in the screen's coordinates as far as it knows them: `windowRect`
+  (`outerWidth`, `outerHeight`, `screenX`), `pageRect`, and the way from
+  the root view to the screen and back are answered of them. The pointer
+  is a mouse (`hoverSupportedByPrimaryPointingDevice`,
+  `pointerCharacteristicsOfPrimaryPointingDevice` fine, and of all
+  devices: the `hover` and `pointer` media queries), Tab goes to links.
+  What it does not show yet, it refuses plainly: `alert`, `confirm` and
+  `prompt` return at once (false, no text), there is no pop-up menu of
+  the platform's (the theme draws `<select>` itself), no colour or date
+  picker, no printing. Voyager's client derives from it and adds its
+  tabs, its file chooser, its compositor; webcore-dump's is still an
+  `EmptyChromeClient` whose `final` members it overrides, which mlx-cc
+  accepts and a conforming compiler would not.
+- *The screen* is `PlatformScreenMlx.cpp`'s: `setMlxScreen` (the screen
+  and the part of it windows may use, in CSS pixels) from the embedder,
+  `screen.width`, `height`, `availWidth`, `availHeight` and the
+  `device-width` media queries from it (`Page::screenPropertiesDidChange`
+  when it changes). Until it is set the view's own size is answered, as a
+  view has no other (webcore-dump).
+- *Voyager* gives both from its window (std.ui.host): the engine's table
+  has `place(window, page's corner, screen, free area)`, called at the
+  window's every size, and `begin()`, called once, at the first size the
+  compositor gave the window, which is when the first page's load starts
+  (the address on the command line is checked before the window opens:
+  what is no address ends Voyager with a message and status 2). A tab
+  made later has the page's size from its making. The screen is the
+  output's (`std.ui.host.screen`: wl_output's current mode by its scale,
+  and the part the desktop leaves to windows, xdg_toplevel's
+  configure_bounds); a compositor that describes no output leaves the
+  screen the window's own size, so that `outerWidth` is never more than
+  `screen.width`. The window opens 1440 by 900 (the size it was last
+  given, kept in voyager.conf, the next time), within the desktop's
+  bounds, and the sidebar starts folded where the open one would leave
+  the page less than 1000 pixels (projects/voyager/window.mlx).
+
+tools/check_voyager.sh's part 28 holds a page (projects/voyager/tests/
+window.html) to these from its first script on, on a desktop of 1600 by
+1000 and one of 1024 by 768.
+
+*What WebKit's browsers switch on.* WebCore's settings start as an
+embedder with no browser round it would want them; WebKit's own layer
+sets some two hundred preferences over them
+(UnifiedWebPreferences.yaml's `WebKit` defaults), and a page in an
+embedder that sets none finds a browser of some years ago.
+`MlxChromeClient::configure(settings)` sets those that need nothing of
+the embedder: `loading=lazy` for pictures and frames (a news site's two
+hundred pictures are fetched as they come within a window's height of
+the window, not all with the page), `window.visualViewport`,
+`navigator.sendBeacon`, `navigator.userActivation`,
+`navigator.permissions` (WebCore's own controller: everything is still
+to be asked for), `DataTransfer.items`, `CompressionStream`, WebKit's
+quirks for the sites it knows, resizable text areas, and for a page
+nobody sees timers once a second and CSS animations at rest. Compared
+with Epiphany (WebKitGTK 2.52) by a page that asks some 180 such
+questions, what still differs: no service workers, Cache API, shared
+workers, notifications, `navigator.clipboard`, geolocation, media
+devices, wake lock, `OffscreenCanvas`, WebCodecs, Web Audio, element
+fullscreen and PDF viewer (each needs a part of the embedder or of the
+port that is not there), and VP8, VP9, Opus, Vorbis, FLAC and MP3 do not
+play where H.264, H.265 and AAC do; Voyager answers a mouse and no touch
+events, Epiphany on a seat without a pointer the opposite.
+tools/check_voyager.sh's part 29 (projects/voyager/tests/features.html)
+holds what is switched on.
+
+WebKit's LazyLoadImageObserver.cpp is compiled as the port's
+port/html/LazyLoadImageObserverMlx.cpp, the same file with one statement
+written another way: mlx-cc does not evaluate the object of a static
+member function called through one (`a()->b().f(x)`, `f` static) and yet
+destroys that object's temporaries, here a `Ref<Document>` out of a
+register nothing was put into, which ended the program at the first
+lazy picture in view. lists/webcore-mlx-replaced.txt names such a file
+(`PATH OTHER REASON`): unified.mlx includes OTHER in PATH's place in its
+bundle, so that one bundle is compiled again and no other (a source in
+webcore-mlx-skipped.txt moves every later source of its directory into
+another bundle). The entry goes when mlx-cc is corrected.
+
 ## The shape of the port
 
 ### The base: JSCOnly, grown to WebCore
@@ -2230,7 +2319,7 @@ the Mlx side's port/mlx/crypto.mlx (MlxWebPort.h's `mlxweb_crypto_*`):
 | What | PlatformMlx |
 |---|---|
 | MIME types | `MIMETypeRegistryMlx.cpp` (a table, std.xdg's shared-mime-info later), not xdgmime |
-| Screen, user agent | `PlatformScreenMlx.cpp`, `UserAgentMlx.cpp` (as PlayStation's PlatformScreenPlayStation.cpp, UserAgentPlayStation.cpp) |
+| Screen, user agent | `PlatformScreenMlx.cpp` (the embedder's screen: `setMlxScreen`, "What a page is told of its window"), `UserAgentMlx.cpp` (as PlayStation's PlatformScreenPlayStation.cpp, UserAgentPlayStation.cpp) |
 | Input events | `PlatformKeyboardEvent`, `PlatformMouseEvent`, `PlatformWheelEvent` made by the embedder from Wayland's events (std.xkb for key symbols); `PlatformKeyboardEventMlx.cpp` for the key names and codes |
 | Clipboard | `Pasteboard` through the embedder's `PasteboardStrategy` over the Wayland data device (M5); until then `PasteboardMlx.cpp`, a clipboard of the process's own (plain text, HTML, URLs, custom data); drag and drop off until then |
 | Cursors | WebCore's generic `Cursor` (no platform cursor) until the embedder sets the compositor's shapes (M5) |
@@ -2978,12 +3067,13 @@ What M2 found, and how the port meets it without a patch:
     thread beside it, would end that.
   - The frame clock is 60 Hz (`MLX_REFRESH_RATE`), not the output's
     (wl_output's mode, wp_presentation's feedback).
-  - The chrome clients (Voyager's, webcore-dump's) derive from WebCore's
-    EmptyChromeClient and override members it declares `final`
+  - webcore-dump's chrome client derives from WebCore's
+    EmptyChromeClient and overrides members it declares `final`
     (`attachRootGraphicsLayer`, `triggerRenderingUpdate`,
-    `displayRefreshMonitorFactory` and others, as `createWindow` already
-    was): mlx-cc accepts it, a conforming compiler would not. A
-    ChromeClient of the port's own, whole, is the way out.
+    `displayRefreshMonitorFactory` and others): mlx-cc accepts it, a
+    conforming compiler would not. Voyager's is the port's own, whole
+    (`MlxChromeClient`, "What a page is told of its window"); the test
+    program's is to follow.
   - Overlay scrollbars are not shown (as before M8: no
     ScrollbarsControllerGeneric to fade them in, whose `create` is a
     second definition of ScrollbarsController's), though a drag of one

@@ -95,6 +95,8 @@
 #include "port/embed/MlxMemory.h"
 #include "port/embed/MlxDownloads.h"
 #include "port/embed/MlxLayerTreeHost.h"
+#include "port/embed/MlxChromeClient.h"
+#include "port/platform/mlx/PlatformScreenMlx.h"
 #include <wtf/text/StringToIntegerConversion.h>
 #include "FileChooser.h"
 #include <wtf/FileSystem.h>
@@ -218,6 +220,15 @@ struct VoyagerEngine {
     // The tab the desktop's media controls asked to show (MPRIS Raise:
     // the one whose page plays), 0 for none.
     int (*raised)(Engine*);
+    // Where the pages are (FACTS, eight numbers in the window's pixels):
+    // the window's width and height, the page's left and top in it, the
+    // screen's width and height and the part of it the desktop leaves to
+    // windows (0 by 0 each: not known). Again when one of them changed.
+    void (*place)(Engine*, const int* facts);
+    // The window has its first size (resize, place): the page Voyager was
+    // started with is loaded now, not before (a page asks for the window's
+    // width in its first script).
+    void (*begin)(Engine*);
 };
 
 // The modifiers as voyager.mlx gives them.
@@ -235,12 +246,14 @@ struct Tab;
 Tab* openTab(Engine&, bool foreground, LocalFrame* opener = nullptr);
 void keepDark(Engine&, Tab&);
 
-// The chrome client of a tab: its layers are its compositor's (the tab's
+// The chrome client of a tab (the port's MlxChromeClient: the window, the
+// screen and the pointer as a desktop browser's, enginePlace): its layers
+// are its compositor's (the tab's
 // MlxLayerTreeHost: the layer factory, the root layer, the rendering
 // update on the frame clock, asynchronous scrolling); a new window
 // (window.open, a `target=_blank` link: MlxFrameLoaderClient's
 // dispatchCreatePage) is a new tab, shown.
-class VoyagerChromeClient final : public EmptyChromeClient {
+class VoyagerChromeClient final : public MlxChromeClient {
 public:
     VoyagerChromeClient(Engine& engine, Tab& tab, bool& dirty, RefPtr<Page>& page, std::unique_ptr<MlxLayerTreeHost>& host)
         : m_engine(engine)
@@ -288,7 +301,7 @@ private:
         if (m_host)
             MlxLayerTreeHost::ensureScrollbarsController(page, area);
         else
-            EmptyChromeClient::ensureScrollbarsController(page, area, update);
+            ChromeClient::ensureScrollbarsController(page, area, update);
     }
     RefPtr<ScrollingCoordinator> createScrollingCoordinator(Page& page) const final { return MlxLayerTreeHost::createScrollingCoordinator(page); }
 
@@ -475,6 +488,8 @@ struct Tab {
     RefPtr<Page> page;
     RefPtr<LocalFrame> frame;
     MlxFrameLoaderClient* client { nullptr };
+    // Its chrome client (the page's own; told the window's place).
+    MlxChromeClient* chrome { nullptr };
     // Its compositor (made after the page, let go after it).
     std::unique_ptr<MlxLayerTreeHost> host;
     bool dirty { true };
@@ -508,6 +523,13 @@ struct Engine {
     // The tabs the media controls asked to show, for the window.
     Vector<int> raised;
     IntSize size;
+    // The window and the page's part of it (enginePlace; empty before the
+    // window said them), and the page Voyager was started with, loaded
+    // when the window has its first size (engineBegin).
+    FloatRect window;
+    FloatRect pageInWindow;
+    String firstTarget;
+    int firstTab { 0 };
     bool dark { false };
     // Forced dark allowed: a page painted dark on a dark desktop, where
     // voyager.conf has its site so; how often its rules came.
@@ -616,7 +638,11 @@ Tab* makeTab(Engine& engine, LocalFrame* opener)
     Tab* tab = owned.get();
     tab->id = engine.nextId++;
     auto configuration = pageConfigurationWithEmptyClients(std::nullopt, PAL::SessionID::defaultSessionID());
-    configuration.chromeClient = makeUniqueRef<VoyagerChromeClient>(engine, *tab, tab->dirty, tab->page, tab->host);
+    auto chrome = makeUniqueRef<VoyagerChromeClient>(engine, *tab, tab->dirty, tab->page, tab->host);
+    // (The window's place from its first script on: outerWidth.)
+    chrome->setWindow(engine.window, engine.pageInWindow);
+    tab->chrome = chrome.ptr();
+    configuration.chromeClient = WTF::move(chrome);
     configuration.editorClient = makeUniqueRef<VoyagerEditorClient>();
     // The profile's: the cookie jar, web sockets, web storage, IndexedDB.
     MlxProfile::configure(configuration);
@@ -652,6 +678,7 @@ Tab* makeTab(Engine& engine, LocalFrame* opener)
         MlxLayerTreeHost::configure(settings);
     } else
         settings.setAcceleratedCompositingEnabled(false);
+    MlxChromeClient::configure(settings);
     settings.setLoadsImagesAutomatically(true);
     settings.setAllowFileAccessFromFileURLs(true);
     settings.setUsesBackForwardCache(false);
@@ -875,6 +902,47 @@ void engineResize(Engine* engine, int width, int height)
             tab->host->setSize(engine->size);
         tab->dirty = true;
     }
+}
+
+// The window's and the screen's sizes for the pages (VoyagerEngine's
+// place): each tab's chrome client has the window, the port's screen
+// (PlatformScreenMlx.h: screen.width, the device-width media queries) the
+// output. Of a screen the window system did not describe, the window is
+// what is known: the screen is then as large as the window (never the
+// page's part alone, which would make outerWidth larger than the screen).
+void enginePlace(Engine* engine, const int* facts)
+{
+    FloatRect window(0, 0, facts[0], facts[1]);
+    FloatRect page(facts[2], facts[3], engine->size.width(), engine->size.height());
+    if (window != engine->window || page != engine->pageInWindow) {
+        engine->window = window;
+        engine->pageInWindow = page;
+        for (auto& tab : engine->tabs.values())
+            tab->chrome->setWindow(window, page);
+    }
+    MlxScreen screen;
+    screen.rect = facts[4] > 0 && facts[5] > 0 ? FloatRect(0, 0, facts[4], facts[5]) : window;
+    screen.availableRect = facts[4] > 0 && facts[5] > 0 && facts[6] > 0 && facts[7] > 0 ? FloatRect(0, 0, facts[6], facts[7]) : screen.rect;
+    if (screen.rect == mlxScreen().rect && screen.availableRect == mlxScreen().availableRect)
+        return;
+    setMlxScreen(screen);
+    if (engine->trace)
+        fprintf(stderr, "voyager: screen %dx%d, free %dx%d%s\n", static_cast<int>(screen.rect.width()), static_cast<int>(screen.rect.height()), static_cast<int>(screen.availableRect.width()), static_cast<int>(screen.availableRect.height()), facts[4] > 0 && facts[5] > 0 ? "" : " (the window's: no output described)");
+    // (The device-width media queries of the pages there are.)
+    for (auto& tab : engine->tabs.values())
+        tab->page->screenPropertiesDidChange();
+}
+
+// The page Voyager was started with, once (VoyagerEngine's begin).
+void engineBegin(Engine* engine)
+{
+    String target = std::exchange(engine->firstTarget, String());
+    Tab* tab = tabOf(engine, std::exchange(engine->firstTab, 0));
+    if (!tab || target.isNull())
+        return;
+    if (engine->trace)
+        fprintf(stderr, "voyager: first load at %dx%d in a window of %dx%d\n", engine->size.width(), engine->size.height(), static_cast<int>(engine->window.width()), static_cast<int>(engine->window.height()));
+    loadInto(tab, target.utf8().data());
 }
 
 // One turn of WebCore's loop (timers, loads, tasks: every tab's); 1 when
@@ -1722,16 +1790,22 @@ int main(int argc, char** argv)
         else if (!download.received && download.path.isEmpty())
             fprintf(stderr, "voyager: download of %s as %s\n", download.url.utf8().data(), download.name.utf8().data());
     });
-    // The first tab, opened by the engine (the window shows it).
+    // (What was given is checked now, before a tab is made and a window
+    // opens.)
+    if (!urlOf(target).isValid()) {
+        fprintf(stderr, "voyager: %s is no URL\n", target);
+        return 2;
+    }
+    // The first tab, opened by the engine (the window shows it). Its page
+    // is loaded when the window has its first size (engineBegin: a page's
+    // first script asks how wide the window is).
     Tab* first = openTab(engine, true);
     if (!first) {
         fprintf(stderr, "voyager: the page has no main frame\n");
         return 1;
     }
-    if (!loadInto(first, target)) {
-        fprintf(stderr, "voyager: %s is no URL\n", target);
-        return 2;
-    }
+    engine.firstTarget = String::fromUTF8(target);
+    engine.firstTab = first->id;
 
     VoyagerEngine table {
         &engine, engineOpen, engineClose, engineSelect, engineOpened, engineLoad, engineResize, engineCycle, enginePaint,
@@ -1739,7 +1813,8 @@ int main(int argc, char** argv)
         engineReload, engineStop, engineLoading, engineSetDark, engineForcedDark,
         engineChooser, engineChoose, engineSetDownloads, engineDownloadCount, engineDownload,
         engineDownloadPath, engineDownloadType, engineDownloadAction,
-        engineDescriptor, engineWake, engineDamage, engineRaised
+        engineDescriptor, engineWake, engineDamage, engineRaised,
+        enginePlace, engineBegin
     };
     // main's arguments, then the environment with MLX_CANVAS=cpu (the
     // window drawn into wl_shm buffers on the CPU, which the engine
