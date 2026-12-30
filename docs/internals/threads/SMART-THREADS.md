@@ -7945,8 +7945,8 @@ where the code departs from RT 6.1 to 6.3 and why).
   system's thread list beside it, what is left at the end), 991 (readers
   of a busy program, some killed while they read: no copy said to be
   whole is a mixture; without the word's second look the test fails), 992
-  (killed at any moment, crashed in a task, forked, fuller than its
-  tables; mode 0400 and another user refused; its picture written over
+  (killed at any moment, crashed in a task, forked, become another program
+  by execve, fuller than its tables; mode 0400 and another user refused; its picture written over
   while it works), 993 (Safe Threads: more of them started and joined than
   the table has places, then three that stand still, each found by name),
   994 (a watched program leaves no more in its thread's arena than an
