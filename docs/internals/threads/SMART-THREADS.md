@@ -8030,7 +8030,8 @@ kernel's audit finds nothing.
   `tests/tone.html` to its end. Not run on brixOS with this tree.
 
 **Faults without the lock: the design** (2026-12-30; `FAULTS.md`, with
-its models in `probes/faults/`; no kernel code yet). "Faults do not
+its models in `probes/faults/`; written before any kernel code: what
+was built is the next paragraph's). "Faults do not
 grow" above is the kernel's one lock held for the whole of a fault.
 What the design found and proposes:
 
@@ -8091,6 +8092,35 @@ What the design found and proposes:
   with four the unmap's freeing moves into the reaping, under the lock
   too and counted elsewhere, so the aim has no margin); nothing on a
   real machine.
+
+**Faults without the lock: as built** (2026-12-30; `FAULTS.md`, section
+10, has the figures, the changes to the design and what is open). Steps
+F0 to F3 are in the kernel: a page is cleared by words, frames come
+from a stock for each processor, a hold that changes a space claims it,
+and a program's first touch of anonymous memory is made without the
+kernel's lock (`faults.mlx`), sixteen pages a fault. `system_info` has
+six words for it and `sysinfo` a line.
+
+- **Measured** (QEMU, four processors on a shared host of four; no real
+  machine): pages first touched a second, one thread 82,700 to 348,900,
+  four threads 65,500 to 471,200, four processes 41,400 to 557,700
+  (medians of six samples in turns with the trunk). Four threads make
+  more than one now, 1.35 times by the medians and 2 times at the
+  host's quietest; the aim was 2.5 and is not reached. A fault with one
+  processor is 3,503 instructions for 6,384.
+- **Whose gain**: one thread's is mostly the clearing by words and the
+  fault around, and the clearing's part is QEMU's. What is the
+  kernel's own: the lock is held for faults a quarter as long with four
+  threads and hardly at all with four processes (143 holds for 41,143),
+  and the waits for the kernel fall from 8.8 s to 3.9 s and from 36 s
+  to 0.15 s in a run.
+- **What still takes the lock**: 6 to 10 percent of a threaded
+  program's first touches, when another thread of it maps or unmaps at
+  that moment or an unmap waits for other processors. Copy-on-write
+  breaks were none of them, so step F5 is not built.
+- **What costs more**: a call that changes a space, 190 to 270
+  instructions (a tenth of a one-page map); a first write to a one-page
+  mapping, 420 against the kernel with the clearing alone.
 
 ### 4.5 Phases D and E (steps 30 to 34)
 
