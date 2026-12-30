@@ -214,6 +214,9 @@ followed by ENOSYS (`:386-389`).
 
 ### 1.4 What already runs threads (all on Linux, all sharing the main arena)
 
+(The decoders and the splash are on std.task's pool since step 26 of
+SMART-THREADS.md; what follows is how they were.)
+
 - `std/src/h264/decode.mlx:5065-5112` and `std/src/h265/decode.mlx:4241`:
   workers started with `@spawnThread`, Linux futexes, and
   rt_sigprocmask in the worker. The worker is an `export fn`, so in a

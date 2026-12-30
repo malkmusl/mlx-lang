@@ -184,7 +184,7 @@ section is gone; each item changed the design where it points.
 | Automatic `deinit` runs for locals and by-value parameters, never for fields, elements or payloads | `spec/00-language/ownership.xml:68-69`; IF 0 |
 | `std.turns` finds one arena and caches it for the process; library code calls `turns.turn` too | `std/src/turns.mlx:36-56`; `mlx-codemap callers std/src/turns.mlx:turn` |
 | mlxlibc on brixOS translates Linux numbers in-process; `clone(CLONE_THREAD)` ENOSYS, futex a no-op; `pthread_create` uses `@spawnThread` | `compiler/libc/sys_calls.brixos.mlx`; `pthread.mlx:256-301` |
-| Three hand-made worker crews on Linux (h264, h265, the splash); h264's falls back to serial when the spawn fails | `std/src/h264/decode.mlx:5080-5086`; `h265/decode.mlx:4241`; `projects/desktop/splash/bands.mlx:72-98` |
+| Three hand-made worker crews on Linux (h264, h265, the splash; until S3: they are on the task pool since); h264's falls back to serial when the spawn fails | `std/src/h264/decode.mlx:5080-5086`; `h265/decode.mlx:4241`; `projects/desktop/splash/bands.mlx:72-98` |
 | Nebula's tiles are shared copy-on-write; its tile pool holds 240 blocks of 16 MiB, one region each | `projects/nebula/core/device.mlx:270-290`; `core/tilepool.mlx:1-14` |
 | Observatory's live views are files under `$XDG_RUNTIME_DIR/mlx/<kind>/`, read by `tools/codemap/<kind>.mlx` | `tools/codemap/memory.mlx:262-281`; `projects/observatory/main.mlx:173-187` |
 
@@ -2155,7 +2155,7 @@ runs. The probe `rt/identity.mlx`
 |---|---|---|
 | two raw threads on one arena the caller gave (`Start.arenaBase`) | the same | they register one block: the stack check gives it to its owner, the other is foreign |
 | aarch64 before L11 | one global arena (a global, not a register) | no std threads (IF 9.4): only the main thread passes the stack check; raw threads are foreign |
-| raw `@spawnThread` children (h264, h265, the splash today) | the parent's arena | registry empty, main block, stack check fails: foreign |
+| raw `@spawnThread` children (h264, h265 and the splash until S3; mlxlibc's) | the parent's arena | registry empty, main block, stack check fails: foreign |
 | an export of a linked program entered on a std thread or a C thread (IF 9.5) | the main arena, reloaded (`labels.mlx:81-87`) | main block, stack check fails: foreign |
 | an export of a plugin (per-call arena, `labels.mlx:101-138`) | an arena of the call, unregistered | not in the registry: foreign |
 | an upcall handler on brixOS's upcall stack | the interrupted thread's | that block's stack check fails: foreign (it must not use the thread's state, which it interrupted) |

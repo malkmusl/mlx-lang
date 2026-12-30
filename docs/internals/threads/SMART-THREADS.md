@@ -2302,7 +2302,9 @@ needs only step 2, and can be built beside steps 4 and 5.
      allocator and `std/src`. The futex calls left, and why: the
      decoders' joins (`destroyPool`) wait on a thread's id word, which
      the kernel clears and wakes as a **shared** futex (a private wait
-     there never wakes); outside std, the boot splash's bands
+     there never wakes; since step 26 neither they nor the splash below
+     have a thread or a futex of their own); outside std, the boot
+     splash's bands
      (`projects/desktop/splash/bands.mlx`, a program's own pool, for
      `std.sync` in step 8), the PulseAudio and PipeWire shims for
      foreign programs (`compiler/libc/pulse/c.mlx`: Linux's
@@ -2323,7 +2325,8 @@ needs only step 2, and can be built beside steps 4 and 5.
      thread it starts (step 8) and a program that starts its own calls
      before (the fixtures and the two video decoders' pools do, the
      decoders since the review's second round; the splash's bands and
-     mlxlibc's `pthread_create` do not yet). Its first
+     mlxlibc's `pthread_create` do not yet; since step 26 the first two
+     start none, and the pool calls it for its workers). Its first
      call makes the keep's record (a page of the child, under the heap's
      lock, published with a release store); each call counts the thread
      there and in the tiny pages' header (word 8, so every image of the
