@@ -797,8 +797,8 @@ Epiphany, in turns, in seconds from the start of the navigation:
 | DOMContentLoaded | 1.8 to 1.9 | 1.0 to 1.5 |
 | load | 2.6 to 2.8 | 1.7 to 2.1 |
 
-What is left is for the most part work of the main thread (scripts, and a
-quarter of its time style and layout). What had made it 4.7 to 6.7 s
+What is left is for the most part work (mlx-profile: layout a quarter of
+the time, style a fifth, scripts a sixth). What had made it 4.7 to 6.7 s
 until load were waits: a second player of a file that never got its
 answer ("Network", a media file), the graphics driver opened to ask whose
 it is where the processor paints, and, the first time, the machine's
@@ -2030,7 +2030,7 @@ neither, PlatformMlx defines the platform half itself:
   the page's load event till it was found stalled, three seconds
   (tests/media.html in tools/check_voyager.sh's part 26; www.bild.de's
   consent script does it).
-- **Checked** by tools/check_webkit_mlx_network.sh (41 of 41):
+- **Checked** by tools/check_webkit_mlx_network.sh (45 of 45):
   tests/network/crowd.html loads three hundred scripts, then sixty short
   answers beside an endless one that it reads slowly and drops, from
   tools/http-test-server/crowd.mlx over both HTTPs, and writes down what
