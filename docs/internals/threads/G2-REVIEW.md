@@ -1302,13 +1302,13 @@ What is not this step's, and stands:
 The rule (SMART-THREADS.md 4.4 "28.", LANG's L12a): the capture table's
 second row takes a LOCAL value when it is a `const` borrow of an owner.
 Read as the plan writes it, "in the borrow walk's existing form", the rule
-had nine holes. Each question below was asked before the row was built,
-with a program for it in `tests/threads/view_probes.txt` (63 programs; the
+had ten holes. Each question below was asked before the row was built,
+with a program for it in `tests/threads/view_probes.txt` (67 programs; the
 suite `tests/run_borrows.sh` compiles and runs them at two levels), and the
 longer ones in `task_reads_list_runtime`, `view_captures_runtime`,
 `e6008_capture_view`, `e7006_capture_view` and `e7006_capture_given_view`.
 
-### What the table's sentence left open (H1 to H9)
+### What the table's sentence left open (H1 to H10)
 
 **H1. A binding may be a borrow and hold a plain slice as well.** `const v
 = if c { list.items() } else { plain }` is a borrow of `list` to the walk,
@@ -1380,6 +1380,15 @@ scope could take the outer one and spawn on it or cancel it, and the outer
 one's list of tasks is its own thread's (`std/src/task/pool.mlx`). `Scope`
 is `@local` now, as `Handle` and the guards are. Probe
 `scope_as_the_view`; `e7006_capture_view` `around()`.
+
+**H10. A view has a place of its own.** `const text = frozen.get()` leads
+into `frozen`, and what is made from `text` leads there too, so the walk
+puts the owner in its place. Not so `&text`: that is the address of the
+variable, and of one declared in the scope's body the slot is used again by
+the next turn of a loop and gone when the body ends. Half of 64 tasks read
+the next turn's text through it. A view whose own address is taken counts
+as a root beside the owner it leads to. Probes `root_is_the_view_itself`,
+`root_is_an_optional_view`, `root_is_a_view_outside`.
 
 ### The rest of the list
 
