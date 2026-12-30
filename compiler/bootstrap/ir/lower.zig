@@ -690,6 +690,40 @@ pub const LirBuilder = struct {
         }
     }
 
+    /// The cleanups of `return result` where the result is an error union:
+    /// its tag says when the program runs whether the errdefers run.
+    pub fn emitReturnedUnionCleanups(self: *LirBuilder, result: Inst.Index) !void {
+        var index = self.cleanup_stack.items.len;
+        while (index > 0) {
+            index -= 1;
+            switch (self.cleanup_stack.items[index]) {
+                .explicit => |entry| {
+                    if (!entry.error_only) {
+                        _ = try self.lowerNode(entry.node_index);
+                        continue;
+                    }
+                    const failed = try self.emitInst(.{
+                        .opcode = .error_test,
+                        .type_id = try self.sema.type_pool.internPrimitive(.bool_type),
+                        .data = .{ .error_test = result },
+                    });
+                    const run_block = try self.newBlock();
+                    const after_block = try self.newBlock();
+                    _ = try self.emitInst(.{
+                        .opcode = .condbr,
+                        .type_id = 0,
+                        .data = .{ .condbr = .{ .cond = failed, .true_dest = run_block, .false_dest = after_block } },
+                    });
+                    self.current_block = run_block;
+                    _ = try self.lowerNode(entry.node_index);
+                    _ = try self.emitInst(.{ .opcode = .br, .type_id = 0, .data = .{ .br = .{ .dest = after_block } } });
+                    self.current_block = after_block;
+                },
+                .auto_drop => |entry| try self.emitAutoDrop(entry.address, entry.initialized, entry.type_id),
+            }
+        }
+    }
+
     fn emitAutoDrop(self: *LirBuilder, address: Inst.Index, initialized: Inst.Index, type_id: Type.Id) !void {
         const method = self.sema.aggregateMethod(type_id, "deinit") orelse return;
         const bool_type = try self.sema.type_pool.internPrimitive(.bool_type);

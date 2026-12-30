@@ -6051,10 +6051,10 @@ steps find:
   names in a literal, its parameters with the types the call gives them;
   mlx-lsp and Observatory use its index; the editor's grammar has the
   block types and the parameters. No formatter of Mlx is in the tree.
-- **Not of this step, found on the way**: an `errdefer` never runs (it is
-  parsed, typed and walked, and not lowered). Step 21's bodies fail
-  through `try`, so what they would undo in one has to be undone by a
-  `defer` until it is.
+- An `errdefer` in a block or a task's body runs when the body fails
+  through `try` or `return` of an error, as in a function
+  (`tests/run_errdefer.sh`); in a scope's body it runs before the scope
+  waits for its tasks, as the body's `defer`s do.
 
 *Tests*: `tests/run_blocks.sh` (its header names every fixture),
 `tests/run_borrows.sh` (`e6008_block_same_call`,

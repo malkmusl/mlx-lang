@@ -415,6 +415,15 @@ tests/338_statement_failures.mlx:22:11: error: MLX-E4001: invalid local declarat
 tests/338_statement_failures.mlx:23:5: error: MLX-E4001: `break` and `continue` belong in a loop
 ```
 
+The body of a `defer` or an `errdefer` runs while the function is being
+left, so it cannot be left itself (`tests/support/deferred_invalid`,
+`tests/run_errdefer.sh`): a `return` or a `try` in it, and a `break` or
+`continue` to a loop around it, are refused.
+
+```text
+tests/support/deferred_invalid/try_in_errdefer.mlx:10:16: error: MLX-E4001: the body of a `defer` or `errdefer` cannot be left: it runs while the function is left already, so no `return` or `try` stands in it, and no `break` or `continue` out of it
+```
+
 ## `MLX-E6007` (`BorrowEscapes`) and `MLX-E6008` (`BorrowedOwnerChanged`): borrows
 
 An address into a value of a class-qualified type (an `std.owned.Box` or

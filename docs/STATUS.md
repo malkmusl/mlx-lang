@@ -1767,9 +1767,8 @@ introduction. 2026-12-29.
 - std: `owned.List.each` and `eachMut`; `Once.call`, `Lazy.get` and
   `Lazy.tryGet` take blocks.
 - mlx-codemap, mlx-lsp and the editor's colours read them.
-
-**What is not there.** An `errdefer` never runs, in a block as in a
-function.
+- An `errdefer` in a block or a task's body runs when the body fails, as
+  in a function (`tests/run_errdefer.sh`).
 
 ## Smart Threads, phase C: step 21, L6a (tasks and scopes)
 

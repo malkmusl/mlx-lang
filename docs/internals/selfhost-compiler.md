@@ -550,8 +550,8 @@ value; the compiler's own LIR shrank by 5 % and its run by 17 % with both
 substantial per-function lowering state, including a `Binding` record per
 local (source name, one-to-three backing addresses for multi-part values,
 its type, and a `dropFlagAddress` for conditional-drop tracking), a
-`Cleanup` stack distinguishing `explicit` (`defer`/`errdefer`) from
-`auto_drop` cleanups, and `LoopTarget` records that pair a loop's break/
+`Cleanup` stack distinguishing `explicit` (`defer`), `on_error`
+(`errdefer`) and `auto_drop` cleanups, and `LoopTarget` records that pair a loop's break/
 continue blocks with its optional label — this is the concrete lowering
 machinery behind the spec's "Defer/errdefer do not survive into final LIR;
 Sema/lowering expands cleanup control flow before backend lowering"
@@ -838,9 +838,6 @@ its own):
   Enum forbids duplicate values. A function's constant reaches such tags
   since the fix. Refusing them may refuse enums the tree has; it is a
   change of its own.
-- An `errdefer`'s body never runs when the function returns an error
-  (`return Failed.Bad` or `try`): spec `control-flow.xml` ErrDefer has it
-  run on error propagation. Both compilers.
 - `@bitCast` between types of different sizes (`@bitCast([4]u8, w)` of a
   u64) is accepted.
 - A generic type that instantiates itself with a growing argument
@@ -1107,6 +1104,20 @@ one word: with only the first kept, a `?u32` of 0 read as null, a slice had no
 length and the field of an optional struct was read wrong.
 `tests/run_loop_values.sh` runs both, and the programs of
 `tests/support/loop_value_invalid`, which are refused.
+
+**`defer` and `errdefer`.** Both are pushed on one `Cleanup` stack, with the
+automatic drops, and every way out of a block emits them from the top down to
+the depth it leaves (`emitDefersTo`), told how the function is left: through
+the end of a block, a `break`, a `continue` or a `return` of a result an
+`on_error` cleanup is passed over; through `try` and `return` of an error it is
+emitted as a `defer` is; through `return` of an error union, whose tag is known
+when the program runs, it is emitted behind a test of the tag, in its place
+among the others, so the order holds on both ways. While a body is emitted
+`runningCleanup` is its place on the stack, and a `return`, `try`, `break` or
+`continue` that would leave it is refused (`leavesDeferred`, MLX-E4001): the
+way out would emit the body again, without end. `tests/run_errdefer.sh` runs
+`tests/983_errdefer_runtime.mlx` and the refused programs of
+`tests/support/deferred_invalid`.
 
 **What `return` and `break` give, and the defers.** The value is the one the
 statement reaches; the cleanups run after it and change it no more. A struct,
@@ -1719,6 +1730,7 @@ convention the guide's `tests/` citations use):
 | `980_optional_struct_values_runtime.mlx` | an optional of a struct, a union or an array passed on by value from memory stays null where it is null: the address read there was taken for a payload that is there, so `has(holder.axis)` was true of a null; and a value becomes an optional inside a tuple, an error union and a branch |
 | `981_tuple_and_error_union_places_runtime.mlx` | a tuple and an error union in memory have one layout, the type store's (`elementOffset`, `errorPayloadOffset`): the size of a tuple of narrow elements was counted from their bits and its words were written eight bytes apart, over the field after it; an error union as a field had the size of a word. A place of such a type is written through `storeComponent` and read through `loadComponent`, each word at its `wordPlace` |
 | `982_assignment_keeps_the_place_runtime.mlx` | `v = other` of a local struct, array, union or optional whose storage may have been pointed into (`pointedInto`) copies into that storage: the local was given the new value's storage, and `const p = &v` before it went on seeing the old one. `undefined` handed on as an argument is a place, no address 0 |
+| `983_errdefer_runtime.mlx` | an `errdefer` runs when an error leaves its block for the caller, through `try`, `return` of an error and `return` of a union that holds one, in its turn among the `defer`s and automatic drops, in functions, block literals and tasks (it was parsed, checked and never lowered) |
 | `182_selfhost_atomic_encoder_runtime.mlx` | `backend/x86_64/encoder.mlx` atomic instruction encoding |
 | `194_selfhost_lir_copy_propagation_runtime.mlx` | `ir/optimize.mlx`'s copy-propagation pass specifically |
 | `195_selfhost_encoder_rax_cache_runtime.mlx` | the backend's `rax`-caching optimization (see `cachedRaxLoads` metric in `driver/pipeline.mlx`) |

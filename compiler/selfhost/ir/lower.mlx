@@ -168,7 +168,18 @@ const LoopBreak = struct {
 
 const CleanupKind = enum(u8) {
     explicit,
+    // An `errdefer`: runs only where the function is left with an error.
+    on_error,
     auto_drop
+}
+
+// How a function is left where its cleanups are emitted (emitDefersTo):
+// with a result, with an error, or with an error union whose tag says it
+// when the program runs (`return other()`).
+const Leaving = enum(u8) {
+    success,
+    failure,
+    either
 }
 
 const Cleanup = struct {
@@ -331,6 +342,9 @@ pub const Failure = enum(u8) {
     // THREAD_LOCAL_ALIGNMENT; one that takes the area past
     // THREAD_LOCAL_LIMIT.
     thread_local_local,
+    // A `return`, `try`, `break` or `continue` that would leave the body
+    // of a `defer` or `errdefer`.
+    leaves_deferred,
     thread_local_linkage,
     thread_local_alignment,
     thread_local_size,
@@ -395,6 +409,9 @@ pub const LirBuilder = struct {
     loopTargets: *vector.Vector
     loopBreaks: *vector.Vector
     deferredNodes: *vector.Vector
+    // The cleanup whose body is being lowered (its place in deferredNodes),
+    // NONE outside one (leavesDeferred).
+    runningCleanup: usize
     genericArguments: *vector.Vector
     genericInstances: *vector.Vector
     // The block literals met (blocks.Pending), how many of their functions
@@ -613,6 +630,7 @@ pub fn init(
             .loopTargets = loop_targets,
             .loopBreaks = loop_breaks,
             .deferredNodes = deferred_nodes,
+            .runningCleanup = lir.NONE,
             .genericArguments = generic_arguments,
             .genericInstances = generic_instances,
             .blockFunctions = block_functions,
@@ -3499,9 +3517,9 @@ fn findLoopTarget(builder: *LirBuilder, label_token: usize) -> *LoopTarget {
     unsafe { return @ptrFromInt(*LoopTarget, 0) }
 }
 
-fn appendDeferred(builder: *LirBuilder, node_index: usize) -> void {
+fn appendDeferred(builder: *LirBuilder, node_index: usize, kind: CleanupKind) -> void {
     var cleanup = Cleanup.{
-        .kind = CleanupKind.explicit,
+        .kind = kind,
         .nodeIndex = node_index,
         .address = lir.NONE,
         .initialized = lir.NONE,
@@ -3590,43 +3608,76 @@ fn setDropFlag(builder: *LirBuilder, binding: *Binding, value: usize) -> void {
     lir.addInst(builder.*.lir, store)
 }
 
+// Whether a `return` or a `try` (`depth` 0), a `break` or a `continue` (the
+// loop's depth) at `token` would leave the body of a `defer` or `errdefer`
+// that is being lowered: refused, as the function is being left already.
+fn leavesDeferred(builder: *LirBuilder, token: usize, depth: usize) -> bool {
+    if builder.*.runningCleanup == lir.NONE || depth > builder.*.runningCleanup { return false }
+    recordFailure(builder, token, Failure.leaves_deferred)
+    return true
+}
+
 // The cleanups from the innermost down to `depth`. A `defer`'s body is
 // lowered with the bindings that were in scope where it is written: a
 // local declared after it (`const N: usize = 1` hiding the module's N, an
 // inner block's `var x`) is not what its names are, whatever is in scope
 // at the exit that runs it.
-fn emitDefersTo(builder: *LirBuilder, depth: usize) -> void {
+fn emitDefersTo(builder: *LirBuilder, depth: usize, leaving: Leaving, result: usize) -> void {
     var index = builder.*.deferredNodes.*.length
+    var failed = lir.NONE
     while index > depth {
         index -= 1
         unsafe {
             const cleanup = @ptrCast(*Cleanup, vector.Vector.at(builder.*.deferredNodes.*, index))
             // (Read before the body is lowered: a `defer` in it appends to
             // deferredNodes, which may move.)
-            const explicit = cleanup.*.kind == CleanupKind.explicit
-            if explicit {
-                const node_index = cleanup.*.nodeIndex
-                const count = cleanup.*.bindingCount
-                if count < builder.*.bindings.*.length {
-                    var visible: vector.Vector = undefined
-                    vector.Vector.initAt(&visible, builder.*.allocator, @sizeOf(Binding), @alignOf(Binding), count + 8)
-                    var copied: usize = 0
-                    while copied < count {
-                        const appended = vector.Vector.appendAt(&visible, vector.Vector.at(builder.*.bindings.*, copied))
-                        copied += 1
-                    }
-                    const saved_bindings = builder.*.bindings
-                    builder.*.bindings = &visible
-                    lowerNode(builder, node_index)
-                    builder.*.bindings = saved_bindings
-                    vector.Vector.deinit(visible)
-                } else {
-                    lowerNode(builder, node_index)
+            const kind = cleanup.*.kind
+            const node_index = cleanup.*.nodeIndex
+            const count = cleanup.*.bindingCount
+            if kind == CleanupKind.auto_drop { emitAutoDrop(builder, cleanup) }
+            if kind == CleanupKind.explicit || (kind == CleanupKind.on_error && leaving == Leaving.failure) { emitDeferred(builder, index, node_index, count) }
+            if kind == CleanupKind.on_error && leaving == Leaving.either {
+                // (The tag is read once, before the first of them.)
+                if failed == lir.NONE {
+                    var tag = lir.initInst(lir.Opcode.error_test, lir.NONE)
+                    tag.arg0 = result
+                    failed = lir.addInst(builder.*.lir, tag)
                 }
+                const run_block = builder.*.blockCounter
+                const after_block = run_block + 1
+                builder.*.blockCounter += 2
+                lir.addInst(builder.*.lir, lir.condBranch(failed, run_block, after_block))
+                lir.addInst(builder.*.lir, lir.blockLabelInst(run_block))
+                emitDeferred(builder, index, node_index, count)
+                lir.addInst(builder.*.lir, lir.branch(after_block))
+                lir.addInst(builder.*.lir, lir.blockLabelInst(after_block))
             }
-            if !explicit && cleanup.*.kind == CleanupKind.auto_drop { emitAutoDrop(builder, cleanup) }
         }
     }
+}
+
+// The body `node_index` of the `defer` or `errdefer` that is cleanup
+// `index`: it names the first `count` bindings.
+fn emitDeferred(builder: *LirBuilder, index: usize, node_index: usize, count: usize) -> void {
+    const saved_running = builder.*.runningCleanup
+    builder.*.runningCleanup = index
+    if count < builder.*.bindings.*.length {
+        var visible: vector.Vector = undefined
+        vector.Vector.initAt(&visible, builder.*.allocator, @sizeOf(Binding), @alignOf(Binding), count + 8)
+        var copied: usize = 0
+        while copied < count {
+            unsafe { const appended = vector.Vector.appendAt(&visible, vector.Vector.at(builder.*.bindings.*, copied)) }
+            copied += 1
+        }
+        const saved_bindings = builder.*.bindings
+        builder.*.bindings = &visible
+        lowerNode(builder, node_index)
+        builder.*.bindings = saved_bindings
+        vector.Vector.deinit(visible)
+    } else {
+        lowerNode(builder, node_index)
+    }
+    builder.*.runningCleanup = saved_running
 }
 
 fn currentScope(builder: *LirBuilder) -> *scope_module.Scope {
@@ -4515,7 +4566,7 @@ fn beginFunction(builder: *LirBuilder, return_type: usize) -> FunctionState {
 }
 
 fn endFunction(builder: *LirBuilder, outer: FunctionState) -> void {
-    emitDefersTo(builder, outer.cleanups)
+    emitDefersTo(builder, outer.cleanups, Leaving.success, lir.NONE)
     builder.*.deferredNodes.*.length = outer.cleanups
     // A fallthrough return must not leak the value left in the platform return
     // register by the last call in the function. This is observable for void
@@ -5023,7 +5074,10 @@ fn lowerNodeHere(builder: *LirBuilder, node_index: usize) -> usize {
     if n.tag == ast.Tag.builtin_call {
         return lowerBuiltin(builder, node_index)
     }
-    if n.tag == ast.Tag.return_statement { return lowerReturn(builder, n.rhs) }
+    if n.tag == ast.Tag.return_statement {
+        if leavesDeferred(builder, n.mainToken, 0) { return lir.NONE }
+        return lowerReturn(builder, n.rhs)
+    }
     if n.tag == ast.Tag.block_literal { return lowerBlockLiteral(builder, node_index) }
     if n.tag == ast.Tag.block {
         return lowerBlock(builder, node_index)
@@ -5044,16 +5098,20 @@ fn lowerNodeHere(builder: *LirBuilder, node_index: usize) -> usize {
     if n.tag == ast.Tag.continue_statement {
         const target = findLoopTarget(builder, n.lhs)
         if @intFromPtr(target) != 0 {
-            emitDefersTo(builder, target.*.deferDepth)
+            if leavesDeferred(builder, n.mainToken, target.*.deferDepth) { return lir.NONE }
+            emitDefersTo(builder, target.*.deferDepth, Leaving.success, lir.NONE)
             return lir.addInst(builder.*.lir, lir.branch(target.*.continueBlock))
         }
         return lir.NONE
     }
     if n.tag == ast.Tag.defer_statement {
-        appendDeferred(builder, n.lhs)
+        appendDeferred(builder, n.lhs, CleanupKind.explicit)
         return lir.NONE
     }
-    if n.tag == ast.Tag.error_defer_statement { return lir.NONE }
+    if n.tag == ast.Tag.error_defer_statement {
+        appendDeferred(builder, n.lhs, CleanupKind.on_error)
+        return lir.NONE
+    }
     if n.tag == ast.Tag.constant_declaration || n.tag == ast.Tag.variable_declaration {
         if n.tag == ast.Tag.variable_declaration && n.extra & 32 != 0 {
             recordFailure(builder, n.mainToken, Failure.thread_local_local)
@@ -5092,19 +5150,24 @@ fn lowerReturn(builder: *LirBuilder, value_node: usize) -> usize {
     // `-> Failure!Point` gave the 50. It is copied first, and not into the
     // frame: the caller is given the copy's address.
     if val != lir.NONE && builder.*.deferredNodes.*.length > 0 { val = copiedBeforeCleanups(builder, val, returned_type, false) }
-    emitDefersTo(builder, 0)
+    // What of `E!T` is returned: an error, a union, or a T.
+    var given = types_store.Kind.void_type
+    if value_node != ast.NONE && isErrorUnionType(builder, builder.*.currentReturnType) {
+        const value_type_id = if isLoop(builder, value_node) { valueType(builder, val) } else { expressionType(builder, value_node) }
+        if value_type_id != 0 && value_type_id != lir.NONE { given = types_store.Store.get(builder.*.typeStore, value_type_id).*.kind }
+    }
+    const leaving = if given == types_store.Kind.error_set { Leaving.failure } else if given == types_store.Kind.error_union { Leaving.either } else { Leaving.success }
+    emitDefersTo(builder, 0, leaving, val)
     if builder.*.currentReturnType != lir.NONE {
         const return_type = types_store.Store.get(builder.*.typeStore, builder.*.currentReturnType)
         if return_type.*.kind == types_store.Kind.error_union && value_node != ast.NONE {
-            const value_type_id = if isLoop(builder, value_node) { valueType(builder, val) } else { expressionType(builder, value_node) }
-            if value_type_id != 0 && value_type_id != lir.NONE {
-                const value_type = types_store.Store.get(builder.*.typeStore, value_type_id)
-                if value_type.*.kind == types_store.Kind.error_set {
+            if given != types_store.Kind.void_type {
+                if given == types_store.Kind.error_set {
                     var error_return = lir.initInst(lir.Opcode.ret_error, builder.*.currentReturnType)
                     error_return.arg0 = val
                     return lir.addInst(builder.*.lir, error_return)
                 }
-                if value_type.*.kind == types_store.Kind.error_union {
+                if given == types_store.Kind.error_union {
                     var union_return = lir.initInst(lir.Opcode.ret_error_union, builder.*.currentReturnType)
                     union_return.arg0 = val
                     return lir.addInst(builder.*.lir, union_return)
@@ -11007,7 +11070,7 @@ fn lowerSlotReturn(builder: *LirBuilder, value_node: usize) -> usize {
     // (`return undefined` leaves the storage as the caller made it.)
     const undefined_value = isUndefined(builder, value_node)
     if value != lir.NONE && !forwarded && !undefined_value { aggregate_copy.emit(builder.*.lir, builder.*.typeStore, builder.*.returnSlot, value, builder.*.currentReturnType) }
-    emitDefersTo(builder, 0)
+    emitDefersTo(builder, 0, Leaving.success, lir.NONE)
     var result = lir.retInst(builder.*.currentReturnType, builder.*.returnSlot)
     result.flags = lir.FLAG_RETURN_SLOT
     return lir.addInst(builder.*.lir, result)
@@ -11272,7 +11335,7 @@ fn lowerBlock(builder: *LirBuilder, node_index: usize) -> usize {
         // there is refused, as sema refuses it in a plain function).
         if child != ast.NONE && cn.tag != ast.Tag.return_statement && cn.tag != ast.Tag.break_statement && cn.tag != ast.Tag.continue_statement && lastIsTerminator(builder) { break }
     }
-    emitDefersTo(builder, defer_depth)
+    emitDefersTo(builder, defer_depth, Leaving.success, lir.NONE)
     builder.*.deferredNodes.*.length = defer_depth
     builder.*.bindings.*.length = bindings_length
     builder.*.bindingComponents.*.length = components_length
@@ -11674,10 +11737,11 @@ fn lowerBreak(builder: *LirBuilder, node: ast.Node) -> usize {
     const found = findLoopTarget(builder, node.lhs)
     if @intFromPtr(found) == 0 { return lir.NONE }
     const target = found.*
+    if leavesDeferred(builder, node.mainToken, target.deferDepth) { return lir.NONE }
     if node.rhs == ast.NONE || !target.isValue {
         // (A `for` is no value: what its `break` gives is computed alone.)
         if node.rhs != ast.NONE { lowerNode(builder, node.rhs) }
-        emitDefersTo(builder, target.deferDepth)
+        emitDefersTo(builder, target.deferDepth, Leaving.success, lir.NONE)
         return lir.addInst(builder.*.lir, lir.branch(target.breakBlock))
     }
     var given = expressionType(builder, node.rhs)
@@ -11700,7 +11764,7 @@ fn lowerBreak(builder: *LirBuilder, node: ast.Node) -> usize {
         const known = if wanted != 0 || !mayBeUntyped(builder, node.rhs) { comptime_value.invalid() } else { lowerComptimeValue(builder, node.rhs) }
         noteBreak(builder, node.lhs, LoopBreak.{ .value = value, .node = node.rhs, .typeId = given, .known = known, .placed = wanted != 0, .block = end_block, .next = lir.NONE })
     }
-    emitDefersTo(builder, target.deferDepth)
+    emitDefersTo(builder, target.deferDepth, Leaving.success, lir.NONE)
     return lir.addInst(builder.*.lir, lir.branch(end_block))
 }
 
@@ -12496,6 +12560,7 @@ fn lowerOptionalUnwrap(builder: *LirBuilder, node_index: usize, operand: usize) 
 }
 
 fn lowerTry(builder: *LirBuilder, node_index: usize, operand: usize) -> usize {
+    if leavesDeferred(builder, ast_store.Store.get(getNodes(builder), node_index).mainToken, 0) { return lir.NONE }
     var error_test_inst = lir.initInst(lir.Opcode.error_test, lir.NONE)
     error_test_inst.arg0 = operand
     const error_value = lir.addInst(builder.*.lir, error_test_inst)
@@ -12505,7 +12570,7 @@ fn lowerTry(builder: *LirBuilder, node_index: usize, operand: usize) -> usize {
     builder.*.blockCounter += 1
     lir.addInst(builder.*.lir, lir.condBranch(error_value, error_block, success_block))
     lir.addInst(builder.*.lir, lir.blockLabelInst(error_block))
-    emitDefersTo(builder, 0)
+    emitDefersTo(builder, 0, Leaving.failure, lir.NONE)
     var error_return = lir.initInst(lir.Opcode.ret_error, builder.*.currentReturnType)
     error_return.arg0 = error_value
     lir.addInst(builder.*.lir, error_return)
