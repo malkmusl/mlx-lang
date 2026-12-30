@@ -1309,7 +1309,7 @@ joined before the next thing is drawn. The frame is made in the order it
 always was and every pixel by the same steps, so it is the same bytes:
 `tests/1020_compositor_frame_tasks_runtime.mlx` holds every frame of a
 desktop composed in tasks against the same desktop composed on one
-thread.
+thread, with plain windows and with a session's decorations.
 
 - A loop below its size (32768 pixels that are worked on, 262144 that are
   only copied) stays on the frame's thread, and a frame below the

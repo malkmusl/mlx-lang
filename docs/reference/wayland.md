@@ -618,7 +618,12 @@ frame on one thread, the other in the frame's parallel loops
 (`std.task`: background rows, a window's rows, the ring of a frame, the
 blur's tiles, the rows on their way to a framebuffer). Every frame of
 the two must be the same bytes, the loops must have run in tasks, and
-both must keep the same blurs.
+both must keep the same blurs. Two of its three desktops are decorated as
+a session's windows are (glass title bars over a blur, frames with
+rounded corners), whose loops a desktop of plain rectangles does not
+run; it also holds the choice between the two ways to the figures it is
+given (frames in tasks known as the slower ones: none in tasks but each
+sixteenth) and the tiles' work to going back when the loop ends.
 `tests/290_compositor_commit_damage_runtime.mlx` commits random frames
 with their damage: the part copied must leave the surface with the pixels
 and the opacity of a whole copy, and nothing from outside the damage.
