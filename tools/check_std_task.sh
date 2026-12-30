@@ -8,6 +8,8 @@
 #     back, no bad free;
 #   - the same under MLX_THREAD_CHECK=1: the debug runs find nothing in
 #     them;
+#   - the same under MLX_TASKS=1: the pool does the same work while its
+#     tasks are shown (the picture itself: 990 to 992);
 #   - threads/task_checks: the reports of a program that breaks in a task
 #     (that it was one and where it was spawned, both arenas' sizes, whose
 #     arena an address is in), of a forked child that joins a task of its
@@ -65,6 +67,7 @@ while [[ $run_index -lt $runs ]]; do
         for level in O0 O2; do run "$test.$level" 13 "$work/$test.$level"; done
         run "$test.one" 13 taskset -c "$one" "$work/$test.O2"
         run "$test.check" 13 MLX_THREAD_CHECK=1 "$work/$test.O2"
+        run "$test.shown" 13 MLX_TASKS=1 "$work/$test.O2"
     done
     run cache 13 "$work/959_shared_heap_cache.O2"
     run cache.O0 13 "$work/959_shared_heap_cache.O0"
