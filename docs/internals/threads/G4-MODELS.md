@@ -1736,7 +1736,7 @@ bucket's, H the heap's, Q the ready queue's, as above.
 | F2, WORD_FIRST | `scheduler.mlx:970` `handHeld`, `:1096` `wordHand`: the word, then `Threads.end` |
 | F3, END_BY_SET, BY_ON | `scheduler.mlx:604` `endOne` (by `on`), `:625` `left`, `:648` `leaveEnded`, `:677` `settle` (by the loaded set), `:710` `terminate` (`lingers` is written, a full fence, then `settle` reads the set); a leaver's side: `:2888` `loadSpace`, `:2904` `leaveSpace` (out of the set by a locked instruction, then `:699` `owesEnd` reads `lingers`), `:2911` `settleOwed` with G, called by `trap.mlx:246` `finishWord` and `scheduler.mlx:2932` `switchFrom`; `process.mlx:622` `awaitLeft` where a process goes on in another space |
 | F4, IDLE_FIRST, ATOMIC_HALT, LOCKED_SETS | `scheduler.mlx:2932` `switchFrom`, `:3064` `idles`, `idlers.mlx:39` to `:95`; the halt is `sti; hlt` (`cpu.mlx`, `Cpu.wait`) |
-| F5, PASS_ON | `scheduler.mlx:2405` `wakeFor` where a thread was taken without G, `:2381` `kickIdle` on the way out of G |
+| F5, PASS_ON | `scheduler.mlx:2405` `wakeFor` where a thread was taken without G, `:2381` `kickIdle` on the way out of G; `changeEnded` where a change is over that held a queued thread |
 | F6 | an answer drops what it was told of the space it has loaded and marks no other tag: `flushes.mlx:118` `forget` |
 | F7, R5 | `thread.mlx:1201` `sleep`, `:1095` `yields` (called by `scheduler.mlx:2818` `exchange`): `on` goes in the hold of Q, after the last write to the record |
 | F8 (a), LEAVE_LAST | `memory.mlx:902` `swap`, the one function that writes CR3 with another space: the caller is in the new set (`:828` `activate`, `:846` `load`), CR3 (908 or `loadTables`), then out of the old set (917) |
@@ -1831,6 +1831,17 @@ never freed.
   another processor could have it already
   (`tests/934_kernel_stop_and_create_runtime.mlx`). The first is older
   than step 27; the second did no harm while only G gave out threads.
+- **A thread held for a change, and nobody told when it is over** (the
+  review of the parts together). A branch's child is in the queue before
+  the processors that run the parent's other threads have answered; on the
+  way out of G it is passed over, so no idle processor is woken and the
+  slices' ends are told that nothing waits. The change is over without G,
+  and only the first processor's next tick found the child, up to 10 ms
+  later. The parent's processor, which waits for that change, says it now
+  (`Scheduler.changeEnded`; `tests/934_kernel_held_child_runtime.mlx`). A
+  thread whose processor gave up its wait after a slice (`trap.mlx`'s
+  `held`) is still found by the tick alone. It is older than step 27, but a
+  word call used to look at the queue with G on its way out.
 
 The third and the first half of the fourth were found by 932 with eight
 processors in the place of four, on a host of four: one is then stopped

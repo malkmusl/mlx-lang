@@ -438,6 +438,10 @@ kernel unpacks only the chunks that are read or run.
   waited for the kernel while its process was stopped. A thread it makes
   is stopped too, and where it ends the thread that took the stop, the one
   left goes on once.
+- `tests/934_kernel_held_child_runtime.mlx`: the child of a branch whose
+  parent has a thread on another processor, held until that one dropped its
+  translations. The moment it did, somebody is told of the child: an idle
+  processor, one of those the child may run on, or the slices' ends.
 
 A program's ELF headers are the file's word too.
 `tests/659_kernel_elf_segment_bounds_runtime.mlx` holds that a segment or
