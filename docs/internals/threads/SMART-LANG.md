@@ -1856,6 +1856,17 @@ report touches what it likes) nor into std.turns, which E7015 speaks of.
 A variable of std's modules is no warning of the program's:
 `mlx4 --report=threads` lists it.
 
+*As built in step 22, for thread entries:* E7008 and E7012 are errors,
+for std's variables and foreign calls as for the program's: a thread runs
+beside the rest from its first day, so there is no list of exceptions.
+The exemption for closure modules is asked at the place where the
+variable's address was made, so a `*T` made in `unsafe` may be used
+outside it. Two rules keep calls through a pointer from reaching what
+they cannot: a module of std that calls through hooks calls std's own
+functions (`thread_table.callsOwnHooks`), and the functions the system
+enters a program with are nobody's callees (`systemEnters`). A foreign
+function called through its address is E7012 as well.
+
 **Outside the closure modules `unsafe` exempts nothing here (C2.8).**
 Round 2 let any `unsafe` block lift R5, which handed the exemption to
 std's about 2,200 existing blocks, written for casts. Now a global that
@@ -2406,6 +2417,13 @@ scope joins it is V13.
   thread it would have to wait for.
 - There is no root scope and no `task.service`: a program's long-lived
   threads live in a scope its `main` opens, and `_start` is unchanged.
+- *As built (step 22):* the example is
+  `tests/threads/thread_two_ends_runtime.mlx`. A function may start a
+  thread and return its handle (`!Thread(T)`, `SpawnError!Thread(T)`):
+  the handle is a borrow of the `*const Scope` it was given. A `const` or
+  a parameter whose type copies is copied; a `var` whose type copies is
+  copied too and stays the body's; a view into memory of the spawning
+  thread is E7006, whether named or in a struct.
 - The raw layer (`std.thread.spawnRaw`, an `unsafe fn`, §6.1) is the
   only way to start a thread without these rules.
 

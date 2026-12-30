@@ -2097,9 +2097,10 @@ What std does for either:
   traps, as a `Handle`'s does (IF 7). A result or an error nobody joined:
   2.6.
 - **A Safe Thread that does not stop.** The scope's end waits
-  `Options.stopMs` (5,000 when 0) after the cancel; then std.crash writes
-  a report naming the thread and its spawn site and the process ends
-  (`process_exit`, status 70). Cleanup is guaranteed up to that: a thread
+  `Options.stopMs` (5,000 when 0) after the cancel, which all its threads
+  get at once; then std.crash writes a report naming the thread and its
+  spawn site and the process ends (`crash.failWith`, `process_exit`,
+  status 70). Cleanup is guaranteed up to that: a thread
   that never reaches a check point cannot be made to (8.3).
 - **aarch64**: IF 9.4: no std threads before L11.
 

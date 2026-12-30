@@ -862,7 +862,7 @@ Sizes: **small** (a few hundred lines, few files), **medium**, **large**
 | **C** | | **Structured concurrency** | | | |
 | 20 (built, 2026-12-29) | L5 | sequential blocks, the block syntax; errors returned and matched in `!T` | L4 | medium | yes, with K10 |
 | 21 (built, 2026-12-29; not yet run on brixOS) | L6a | task, each and scope blocks; the capture table; the regime gate; `std.task` serial | L5 | large | yes, after G2: with K1, K5, K11 and the two new primitives |
-| 22 | L6b + S2b | Safe Threads: the thread block kind, R5 as an error for their entries | L6a, S1b, S2 (K3) | large | after G2, with H4 |
+| 22 (built, 2026-12-30; not yet run on brixOS) | L6b + S2b | Safe Threads: the thread block kind, R5 as an error for their entries | L6a, S1b, S2 (K3) | large | after G2, with H4 |
 | 23 | L7 | R5 strict for tasks; `mlx-codemap threads` | L6b | medium + migration | yes |
 | 24 (built but for the task literal, 2026-12-29: the claim, the views, the loops with the bodies tasks will have) | N1 | Nebula's filters over tiles, on serial tasks | L7 | a migration of unknown size (step 14 counts it), then medium | when Nebula's closure counts no W6002 |
 | 25 | L8 | the deadlock rules | L6a, S2 | medium | yes, with K8 |
@@ -6179,8 +6179,8 @@ where they run, `task_captures_runtime`,
 and G5. `tools/ensure_compiler.sh` asks a compiler for tasks
 (`runs_tasks`).
 
-*Not there*: `Scope.thread` (step 22), `pipeline` (step 32) and
-`Channel`; a pool, so nothing of this step ran two bodies at once: what
+*Not there*: `Scope.thread` (it came with step 22), `pipeline` (step 32)
+and a pool, so nothing of this step ran two bodies at once: what
 the checks promise is proven by what they refuse, not by a race that did
 not happen. A struct, an array or a tuple of owners without a `deinit` of
 its own ends none of its fields' owners, in a task as elsewhere
@@ -6201,6 +6201,80 @@ same bytes. *Tests*: runs `thread_two_ends`, `thread_stop_deadline`
 `e7008_drop_entry` (K11), `e7008_thread_timeline` and
 `e7008_thread_upcall` (the 17 globals left to their thread); QEMU set.
 *Single-threaded*: (Ic), (Is) for the wrapping. Large.
+
+*As built*, where it differs or was left open:
+
+- **Where it is.** `std/src/task/threads.mlx` has the node and its whole
+  life; `Scope.thread` in std/src/task.mlx hands it the block's context,
+  and the handle `Thread(T)` in std/src/thread.mlx holds the node's
+  address. What a task's and a thread's end have in common (the states,
+  an error's number, taking a result) is `task/outcome.mlx`. On x86_64
+  std.task stands on the pool (`task/raw.mlx`), on aarch64 on the serial
+  `task/run.mlx`; there `Scope.thread` is refused when the program is
+  compiled (MLX-E5003), for std has no threads there before L11.
+- **The node** is a scope of its own, a child of the one the thread was
+  started on, and the thread is in it from its first step to its last. So
+  one mechanism serves a cancel, a deadline, a check point, a wait and
+  the scopes the thread opens, and there is no cancel word beside the
+  scope's.
+- **H4** came with the pool: a parked thread stands among its scope's
+  waiters. The scope's end uses the same list to wake a thread out of a
+  `sibling` wait, and `thread_alert` for a call under `task.raw.wait`.
+  A kernel call that std makes outside it is not ended: a thread in one
+  ends with the call, or with `stopMs`.
+- **`stopMs`** counts from the scope's end for all its threads at once,
+  not one after the other. The report is std.crash's: the thread's name,
+  its native id, where it was started, and the status 70
+  (`crash.failWith`). A thread that had not begun when its scope was
+  cancelled never begins, and its context is dropped.
+- **A scope's body that hands on a `Cancelled`** it was given gives way to
+  the error that caused the cancel, for tasks as for threads: the scope
+  answers with the cause.
+- **What a thread's code reaches** (`ir/thread_reach.mlx`) has two rules
+  beside the table of functions that end the program. The modules of std
+  that call through hooks (`thread_table.callsOwnHooks`: std.live,
+  shared/ends, the kernel seams) call std's own functions: taken for
+  calls of every `fn() -> void`, one allocation made each callback of a
+  program a thread's. And the system enters a program with an upcall's
+  and a new thread's first function (`systemEnters`), so nobody calls
+  them.
+- **`unsafe` answers where the address was made.** A use through a
+  pointer is trusted when the `&` that made it stood in `unsafe` (the
+  checker keeps both places, `Access.at` and `Access.base`: an inline
+  function's use of an address it was given stands elsewhere). Only
+  std's closure modules have that exemption; elsewhere a variable that
+  threads share is `@shared` or under a lock.
+- **The migration** wrapped the uses in 19 files of std. Beyond the plan's
+  17 variables there is one more kind of change: hooks that any thread may
+  be the first to set (shared/ends, `sync/park`, the pool's place in a
+  fork) are atomic words now, not `unsafe`: they were races. The bytes of
+  a program that has none of them are the same.
+  `mlx4 --report=threads` lists no place of std's for a thread that
+  allocates, and lists none for a task that does.
+- **Turns.** E7015 refused `std.thread.Turns` in a thread's own code, for
+  it is made of std.turns. std.thread is known now to hand std.turns the
+  arena of the thread that runs it (`thread_table.turnsOwnArena`).
+- **An error points into std** where the variable or the call stands there;
+  its words name the thread's line in the program and the way along
+  which it got there. The way depends on what was inlined, so a fixture
+  whose message has one marks its functions `noinline`.
+
+*Tests*: in `tests/run_tasks.sh`, under "Safe Threads". The plan's names,
+with `_runtime` where they run; beside them `thread_captures_runtime`,
+`thread_cancel_waits_runtime`, `thread_allocates_runtime`,
+`thread_guide_runtime`, `turn_beside_threads_runtime`,
+`thread_joined_twice_trap`, `e6001_thread_captures`,
+`e7006_thread_captures`, `e7006_thread_handle`, `e7006_thread_view`,
+`e7011_thread_handle` and `e7012_thread_foreign`.
+`tools/ensure_compiler.sh` asks a compiler for Safe Threads
+(`runs_safe_threads`).
+
+*Not there*: the QEMU set was not run. The programs are compiled for
+brixOS without a word, and what runs there is the kernel's part of steps
+8 to 13 under them. `Options` has `name`, `stackSize`, `arenaSize` and
+`stopMs`; priority, energy, domain and affinity come with step 31. The
+handlers of upcalls run on whatever thread the kernel took: what they
+touch is outside the check.
 
 **23. L7: R5 strict for tasks.** Write sets, never-written detection,
 E7008 and E7012 for task entries, `mlx-codemap threads PROGRAM` (the
