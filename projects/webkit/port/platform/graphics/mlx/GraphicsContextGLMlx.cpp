@@ -90,15 +90,28 @@ private:
 
     ~GraphicsContextGLMlx()
     {
-        if (m_compositorTexture && makeContextCurrent())
+        if (m_compositorTexture && makeContextCurrent()) {
             GL_DeleteTextures(1, &m_compositorTexture);
+            GL_DeleteTextures(1, &m_spareTexture);
+        }
     }
 
     void swapCompositorTexture();
+    void defineTexture();
 
     RefPtr<GraphicsLayerContentsDisplayDelegate> m_layerContentsDisplayDelegate;
-    // (The GPU compositor's: the texture it shows, in the shared group.)
+    // (The GPU compositor's, in the shared group: the texture last handed
+    // to it, and the one before, which it may still be painting its frame
+    // with while the page draws on: the page's next update is made
+    // meanwhile, MlxLayerTreeHost's chain. That one is drawn into again
+    // once the one after it was taken.)
     GCGLuint m_compositorTexture { 0 };
+    GCGLuint m_spareTexture { 0 };
+    // (Their sizes, and the drawing buffer's texture's: each is given its
+    // own when it is drawn into, not while it is shown.)
+    IntSize m_textureSize;
+    IntSize m_compositorTextureSize;
+    IntSize m_spareTextureSize;
     bool m_sharesWithCompositor { false };
 };
 
@@ -384,29 +397,36 @@ bool GraphicsContextGLMlx::platformInitialize()
     m_layerContentsDisplayDelegate = GraphicsLayerContentsDisplayDelegateCoordinated::create();
     if (m_sharesWithCompositor) {
         ScopedRestoreTextureBinding restoreBinding(TEXTURE_BINDING_2D, TEXTURE_2D);
-        GL_GenTextures(1, &m_compositorTexture);
-        GL_BindTexture(GL_TEXTURE_2D, m_compositorTexture);
-        GL_TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        GL_TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        GL_TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        GL_TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        for (auto* texture : { &m_compositorTexture, &m_spareTexture }) {
+            GL_GenTextures(1, texture);
+            GL_BindTexture(GL_TEXTURE_2D, *texture);
+            GL_TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            GL_TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            GL_TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            GL_TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        }
     }
     return true;
 }
 
 bool GraphicsContextGLMlx::reshapeDrawingBuffer()
 {
+    defineTexture();
+    return true;
+}
+
+// The drawing buffer's texture in the drawing buffer's size, cleared.
+void GraphicsContextGLMlx::defineTexture()
+{
     auto attributes = contextAttributes();
     auto size = getInternalFramebufferSize();
     GLenum format = attributes.alpha ? GL_RGBA : GL_RGB;
+    // (The page's unpack buffer, WebGL 2's, is not what it is filled from.)
+    ScopedBufferBinding noUnpackBuffer(GL_PIXEL_UNPACK_BUFFER, 0, m_isForWebGL2);
     ScopedRestoreTextureBinding restoreBinding(TEXTURE_BINDING_2D, TEXTURE_2D);
     GL_BindTexture(GL_TEXTURE_2D, m_texture);
     GL_TexImage2D(GL_TEXTURE_2D, 0, format, size.width(), size.height(), 0, format, GL_UNSIGNED_BYTE, nullptr);
-    if (m_compositorTexture) {
-        GL_BindTexture(GL_TEXTURE_2D, m_compositorTexture);
-        GL_TexImage2D(GL_TEXTURE_2D, 0, format, size.width(), size.height(), 0, format, GL_UNSIGNED_BYTE, nullptr);
-    }
-    return true;
+    m_textureSize = size;
 }
 
 // The fence after a frame WebGL presents, which the compositor waits for
@@ -453,10 +473,18 @@ private:
 
 // The drawing buffer's texture and the compositor's swapped (WPE's
 // GraphicsContextGLTextureMapperANGLE::swapCompositorTexture): the frame
-// presented goes to the compositor, WebGL draws into the other.
+// presented goes to the compositor, WebGL draws into the one the compositor
+// is done with. That is not the one handed over before (WPE's two): the
+// frame with that one may still be painted, and what a script draws after
+// the update, in a timer or a message, would be seen in it half done.
 void GraphicsContextGLMlx::swapCompositorTexture()
 {
     std::swap(m_texture, m_compositorTexture);
+    std::swap(m_textureSize, m_compositorTextureSize);
+    std::swap(m_texture, m_spareTexture);
+    std::swap(m_textureSize, m_spareTextureSize);
+    if (m_textureSize != getInternalFramebufferSize())
+        defineTexture();
     if (m_preserveDrawingBufferTexture) {
         GL_FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m_preserveDrawingBufferTexture, 0);
         GL_BindFramebuffer(GL_FRAMEBUFFER, m_preserveDrawingBufferFBO);

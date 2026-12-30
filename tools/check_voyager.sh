@@ -118,8 +118,9 @@
 #      title; on lavapipe and the CPU compositor about 38 of 60 frames a
 #      second, PORT.md "WebGL"), each frame composed; the screenshot has
 #      the canvas (its green, 300x300 where the page puts it) and the
-#      triangle's red in it. Skipped, said, on a machine without a Vulkan
-#      driver.
+#      triangle's red in it; what webgllate.html draws after its update
+#      is not seen before the next one. Skipped, said, on a machine
+#      without a Vulkan driver.
 #  25. on the GPU's compositor (the default; skipped with MLX_COMPOSITING=cpu),
 #      tabs of the animation page opened, then closed (the first of them
 #      too): the textures of the compositors' share group (the engine's
@@ -964,6 +965,24 @@ else
     read -r tx ty tw th <<< "$triangle"
     [[ -n "$triangle" ]] && (( tx > cx && ty > cy && tx + tw < cx + cw && ty + th < cy + ch )) || fail "the screenshot has no triangle in the WebGL canvas (its red: ${triangle:-none})"
     echo "ok   WebGL draws a frame each animation frame, $drawn a second, composed ($composed frames a second): the canvas at $cx,$cy, the triangle in it"
+    # 24b: what a page draws with WebGL after its update (webgllate.html:
+    # red, then green, over and over) is not seen in that update's frame,
+    # which the compositor may still be painting: forty pictures of the
+    # screen, none with red.
+    write_runner "$work/voyager-webgllate" webgllate.html
+    {
+        echo "wait 6000"
+        for shot in {01..40}; do printf 'shot %s\nwait 70\n' "$work/webgllate-$shot.ppm"; done
+        echo "close"
+    } > "$work/webgllate.script"
+    run_scenario webgllate "$work/webgllate.script" "$work/voyager-webgllate"
+    log=$work/voyager.log
+    late=0
+    for shot in "$work"/webgllate-??.ppm; do [[ -z "$(box_of "$shot" ff0000)" ]] || late=$(( late + 1 )); done
+    [[ -n "$(box_of "$work/webgllate-40.ppm" 00bf00)" ]] || { cat "$log" >&2; fail "the screenshot has no canvas of webgllate.html (its green)"; }
+    (( late == 0 )) || { cat "$log" >&2; fail "what WebGL drew after the page's update was seen before the next one ($late of 40 pictures)"; }
+    rm -f "$work"/webgllate-??.ppm
+    echo "ok   what WebGL draws after an update of the page is not seen before the next one (40 pictures of a canvas drawn all the time)"
     # 25: on the GPU's compositor, BitmapTexturePool's textures outlive no
     # page: three more tabs of the animation page opened, then the first
     # (whose compositor asked for textures first) and two others closed;

@@ -1212,7 +1212,18 @@ What WebKit has for compositing, and what the port takes:
   sits in that loop when a frame becomes ready. Resize, a hidden page, a
   compositor changed (CPU and card), forced dark mode, video, WebGL and
   canvas layers go through the same take as before: their state is
-  committed with the update's. `MLX_FRAME_CHAIN=serial` is the order
+  committed with the update's. Two things that were rare with one step
+  after the other are the chain's to keep apart. A frame for a video's
+  picture alone, between an update and its frame (its tiles still painted)
+  or in the middle of one, takes the layers' damage with it, and the
+  update's frame would show nothing of what changed: the damage is kept
+  and is the update's frame's again (`oweDamage`, `payDamageOwed`;
+  tests/beside.html). And a WebGL canvas on the GPU's compositor has three
+  textures: the one drawn into, the one handed over with the last update,
+  and the one before, which the compositor may still be painting its frame
+  with (`GraphicsContextGLMlx::swapCompositorTexture`; with two, what a
+  timer or a message drew after the update was seen in that frame, half
+  done; tests/webgllate.html). `MLX_FRAME_CHAIN=serial` is the order
   before (an update only after the frame of the one before; a late update
   at the next tick; a tick that finds the main thread busy dropped), to
   compare with. `MLX_TRACE_COMPOSITOR=2` writes the chain's time line, a
@@ -1595,7 +1606,8 @@ system's EGL:
   compositor composes on the GPU (the shared display exists), a context
   is made sharing the display's sharing context, and each frame WebGL
   presents swaps the drawing buffer's texture with the compositor's
-  (WPE's `swapCompositorTexture`), handed to the canvas' layer as
+  (WPE's `swapCompositorTexture`, with a third texture: "The frame
+  chain"), handed to the canvas' layer as
   `CoordinatedPlatformLayerBufferRGB` with an EGL fence sync of ANGLE's,
   which the compositor waits for on the GPU (made, it submits the
   context's open render pass, which `glFlush` leaves open; WebKit's
