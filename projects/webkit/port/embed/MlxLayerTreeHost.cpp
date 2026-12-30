@@ -2554,6 +2554,14 @@ void MlxLayerTreeHost::addDamageLocked(const Rects& rects)
     }
 }
 
+// The window has a frame to take. (Under the frame's lock, as its take is:
+// the time line has the two in the order they happened.)
+void MlxLayerTreeHost::sayNewFrameLocked()
+{
+    m_newFrame = true;
+    MLX_CHAIN("compositor", "frame: handed to the window");
+}
+
 // The frame painted made the last one by FINISH, under the lock, its
 // DAMAGE (none: all of it) added to what the embedder has not taken yet.
 // (Not to be taken when a whole one was wanted meanwhile: that one
@@ -2570,7 +2578,7 @@ Seconds MlxLayerTreeHost::handOver(const std::optional<Damage>& damage, NOESCAPE
         m_frameDamageFull = true;
     if (m_frameValid) {
         m_frameReadable = true;
-        m_newFrame = true;
+        sayNewFrameLocked();
     }
     m_hasFrame = true;
     return waited;
@@ -2710,7 +2718,7 @@ void MlxLayerTreeHost::renderFrame()
         else
             fprintf(stderr, "compositor frame (%s) flush %.1f wait %.1f paint %.1f ms, tiles %.1f ms, damage %dx%d\n", m_card && m_card->composed() ? "card" : "cpu", record.flush.milliseconds(), record.wait.milliseconds(), record.paint.milliseconds(), record.tiles.milliseconds(), record.damage.width(), record.damage.height());
     }
-    MLX_CHAIN("compositor", "frame ends: %s (flush %.1f, paint %.1f ms, damage %dx%d)", handedOver ? "handed to the window" : "nothing to hand over", record.flush.milliseconds(), record.paint.milliseconds(), record.damage.width(), record.damage.height());
+    MLX_CHAIN("compositor", "frame ends: %s (flush %.1f, paint %.1f ms, damage %dx%d)", !handedOver ? "nothing to hand over" : m_asynchronousReads ? "its pixels are read back" : "handed over", record.flush.milliseconds(), record.paint.milliseconds(), record.damage.width(), record.damage.height());
     countFrame(WTF::move(record));
     if (!m_onGPU)
         restLater();
@@ -2817,12 +2825,13 @@ void MlxLayerTreeHost::takeReads(bool wait)
         if (nothing)
             holds = m_gpu->holds();
         Locker locker { m_frameLock };
-        if (read.frameSize != m_frame.size)
-            return;
-        if (nothing) {
+        if (nothing || read.frameSize != m_frame.size) {
             // (No pixels came of it: the frame stays the last one, and
-            // the next is a whole one.)
-            m_frameValid = false;
+            // the next is a whole one. Or it is of a size the window had
+            // before: the next, of this size, follows.)
+            if (read.frameSize == m_frame.size)
+                m_frameValid = false;
+            MLX_CHAIN("compositor", "frame: read back for nothing");
             return;
         }
         if (pixels)
@@ -2832,6 +2841,7 @@ void MlxLayerTreeHost::takeReads(bool wait)
         else
             addDamageLocked(read.damage);
         m_frameReadable = true;
+        sayNewFrameLocked();
         m_hasFrame = true;
     };
     while (m_gpu->finishRead(std::exchange(wait, false), take)) {
@@ -2839,7 +2849,6 @@ void MlxLayerTreeHost::takeReads(bool wait)
             stopComposingOnGPU();
             return;
         }
-        m_newFrame = true;
         if (m_frameReady)
             m_frameReady();
     }
@@ -3084,12 +3093,12 @@ void MlxLayerTreeHost::setFrameReadyCallback(Function<void()>&& callback)
 
 bool MlxLayerTreeHost::takeFrame(uint32_t* pixels, int width, int height, int stride, Vector<IntRect>& damage, bool intact)
 {
-    MLX_CHAIN("window", "takes the frame%s", m_newFrame.load() ? "" : " (none new)");
     if (m_presentsDirectly)
         return presentFrame(pixels, width, height, stride, damage, intact);
     static bool trace = getenv("MLX_TRACE_COMPOSITOR");
     auto started = MonotonicTime::now();
     Locker locker { m_frameLock };
+    MLX_CHAIN("window", "takes the frame%s", m_newFrame.load() ? "" : " (none new)");
     m_newFrame = false;
     if (!m_frameReadable || m_frame.size.isEmpty())
         return false;
@@ -3180,6 +3189,7 @@ bool MlxLayerTreeHost::presentFrame(uint32_t* pixels, int width, int height, int
     double presentTime = 0;
     m_compositorQueue->dispatchSync([&] {
         Locker locker { m_frameLock };
+        MLX_CHAIN("window", "takes the frame%s", m_newFrame.load() ? "" : " (none new)");
         m_newFrame = false;
         if (!m_frameReadable || m_frame.size.isEmpty() || !m_gpu)
             return;

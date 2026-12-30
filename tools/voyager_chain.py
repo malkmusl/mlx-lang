@@ -56,7 +56,9 @@ def updates(events):
     waiting_tiles = None
     queued = []     # updates whose frame has not begun
     painting = None  # the update whose frame is being composed
+    reading = []    # frames whose pixels come back from the GPU (or None: no update's)
     handed = []     # updates whose frame waits for the window
+    early = False   # the frame being composed has been handed over before it ended
     due = None
     for at, who, what in events:
         if who == 'main' and what.startswith('update due'):
@@ -85,6 +87,7 @@ def updates(events):
             waiting_tiles = None
         elif who == 'compositor' and what.startswith('frame begins'):
             painting = None
+            early = False
             if "an update's" in what and queued:
                 painting = queued.pop(0)
                 # (An update made before this one was taken with it.)
@@ -96,10 +99,18 @@ def updates(events):
             painting['taken'] = at
         elif who == 'compositor' and what.startswith('frame ends'):
             if painting:
-                painting['composed'] = at
-                if 'handed to the window' in what:
-                    handed.append(painting)
-                painting = None
+                painting.setdefault('composed', at)
+            if 'read back' in what and not early:
+                reading.append(painting)
+            painting = None
+        elif who == 'compositor' and what.startswith(('frame: handed', 'frame: read back for nothing')):
+            # (Its own, or, pixels that come back from the GPU, the oldest
+            # one's, whether an update's or not.)
+            early = not reading
+            done = painting if early else reading.pop(0)
+            if done:
+                done['composed'] = at
+                handed += [done] if 'handed' in what else []
         elif who == 'window' and what.startswith('takes the frame'):
             for update in handed:
                 update['window'] = at

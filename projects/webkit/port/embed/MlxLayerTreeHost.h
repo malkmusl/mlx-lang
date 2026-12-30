@@ -499,6 +499,7 @@ private:
     bool paintTarget(const IntSize&, bool valid, std::optional<Damage>&, bool& running);
     void completeTarget(const SkRegion* painted);
     Seconds handOver(const std::optional<Damage>&, NOESCAPE const Function<void()>& finish);
+    void sayNewFrameLocked();
     template<typename Rects> void addDamageLocked(const Rects&) WTF_REQUIRES_LOCK(m_frameLock);
     Lock m_frameLock;
     // The last frame finished, and its damage since the embedder took one.
