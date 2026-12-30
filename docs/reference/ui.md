@@ -341,17 +341,21 @@ const work = @import("std.ui.work")
 
 work.attend(state.*.host, state.*.works.wake())   // once: EVENT_WORK from here on
 ...
-if kind == app.EVENT_WORK { /* take from each Work(T) while it has a value */ }
+if kind == app.EVENT_WORK { /* take from each Work(T) while it has a value, then its takeEnd() */ }
 if kind == app.EVENT_CLOSED { work.close(state.*.host, state.*.works.wake()) }
 ```
 
 `EVENT_WORK` (`std.ui.app`) comes when work posted something or ended;
 many posts before the loop wakes are one event. The loop sleeps as it
 did, on one handle more, and only in a program that attends: the hosts
-know nothing of tasks (`watchWork` takes a handle and a function), and
+know nothing of tasks (`watchWork` takes two functions and a token), and
 `std.ui.work` is the one module of std.ui that imports `std.task`. The
-state that holds the works stays where it is (on the heap, as the state
-of every std.ui program).
+loop asks before each wait what to wait on, so works that were closed by
+their own `close` and spawned on again are attended still, and works
+nothing was spawned on cost a call a turn and no descriptor. The state
+that holds the works stays where it is (on the heap, as the state of
+every std.ui program) until `work.close`, which a window that goes
+calls before its state does.
 
 On Android std has no threads: a body runs within the call that spawns
 it, and the host asks after each event it hands the app, so the same
@@ -362,8 +366,9 @@ Android's `redraw`, which hands it on to the system (`MLX-E6007`);
 
 `tools/check_ui_work.sh` runs `examples/work/main.mlx` in a window under
 the Wayland test host: some nine hundred names reach the loop in parts,
-clicks that ask again show the newest reading alone, and a window closed
-while its work waits in the kernel for a minute ends at once.
+works closed by their own `close` deliver the next reading too, clicks
+that ask again show the newest reading alone, and a window closed while
+its work waits in the kernel for a minute ends at once.
 
 ## Tests
 

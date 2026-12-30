@@ -2790,8 +2790,10 @@ takes what the work made on its own thread.
 | `spawn(&works) { return value }` | A task whose value is the one the loop takes. Spawning again cancels what the place ran. |
 | `spawnWith(&works) \|out\| { try out.post(value) }` | A task that posts values: parts, progress. |
 | `has()`, `take()` | A value waits; the oldest of them, the caller's from there. |
+| `takeEnd()` | True once, when the work has ended and its last value was taken: ask it after the values, not `state()`. |
 | `state()`, `failure()` | `WorkState` idle, running, done, failed; a failed body's error. |
-| `cancel()` | Ends the work; nothing of it is taken. |
+| `cancel()` | Ends the work; nothing of it is taken, and what was posted ends at once. |
+| `task.waited(token)`, `task.posted(token)` | For a loop of another module (`Works.wake().token()`): what to wait on now (negative: nothing), and whether something was posted. |
 
 The bodies are tasks: what they capture and reach is held to the rules
 above, and they capture no view, because the function that spawns them
