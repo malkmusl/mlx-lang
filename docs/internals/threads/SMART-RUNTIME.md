@@ -1212,13 +1212,20 @@ the code is right, for these reasons:
   passed; the grain is then 50 microseconds of such items, at most
   n / (8 x (workers + 1)). From then on every call for a grain is
   measured (`std.time`'s monotonic clock read once a call, some 50
-  microseconds apart), not one in 64: the grain doubles while a whole one
-  takes less than 12.5 microseconds, and goes to what 50 microseconds
-  hold when a call takes 200 or more. The first items alone decide
-  nothing: one of them that makes a value for the loop, or whose thread
-  loses its processor, left a grain of one, and a loop of ten million
-  cheap items made millions of jobs, each level of halves on the stack
-  under the ones before it (test 975). A grain the program gave stays.
+  microseconds apart), not one in 64: the grain rises, two or four times
+  at once, while a whole one takes less than 12.5 microseconds, and goes
+  to what 50 microseconds hold when a call takes 200 or more. The first
+  items alone decide nothing: one of them that makes a value for the
+  loop, or whose thread loses its processor, left a grain of one, and a
+  loop of ten million cheap items made millions of jobs, each level of
+  halves on the stack under the ones before it. **Each part of the range
+  has a grain of its own**, and a half begins with one item: with one
+  grain for all, threads that found the rest of a list cheap handed the
+  one at its slow beginning 3,000 of its items in one call, which nobody
+  can take a part of. What the parts share is how small a half is worth a
+  job (`Range.grain`, which rises with the greatest), and that only until
+  two calls of a part in a row took their time (test 975). A grain the
+  program gave stays.
 - **A canceller's second look** comes after a short spin and then after
   50 microseconds, twice as long each time, to 10 ms at most (2.6 had a
   flat 10 ms, which every lost signal cost in full).
