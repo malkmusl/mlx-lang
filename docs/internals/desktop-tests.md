@@ -161,6 +161,26 @@ Without a keymap, or after one that cannot be read, the keys mean what
 their names say. Asking must leave the keymap's state untouched, or the
 next key typed would come out wrong.
 
+## The lock's answer
+
+Umbra asks the login service one thing, and takes the answer when it is
+there (`projects/desktop/lock/login.mlx`: `begin` and `step`).
+`tests/1014_lock_answers_runtime.mlx` plays the bus itself, so that every
+message comes from whom the test says and in the order it says, and holds
+what opens the lock: a reply "true" to this attempt's Unlock from the
+connection the bus itself named as the service for this attempt, and
+nothing else. "True" with the serials the calls will have, sent before
+anything was asked, before the owner is named and after, by another
+connection or by the service to a serial of the attempt before (it
+answered twice, or after the lock had stopped waiting for it): passed
+over, and a wrong password after it is denied. An owner named by
+somebody who is not the bus, an error from the service or the bus, a name
+that is no connection's, the bus gone in the middle: no entry, and the
+next attempt begins anew. The password is in no buffer once the Unlock
+went, and a second one typed while the first is checked is wiped unsent.
+(The window's side of it, with the real bus and a forger on it, is
+`tools/check_lock.sh`.)
+
 ## Display settings
 
 On brixOS the display's mode can change while the desktop runs.
@@ -376,6 +396,14 @@ bar's seconds and ten of the page's ticks must take under 100 ms together
 (they took ten seconds each before, and take none now). The page's fifth
 of a second of sleep after a recording permission was switched is a due
 time its tick looks at.
+
+`tests/1015_sound_recheck_runtime.mlx` holds that due time: the server is
+told to ask the bus again when the fifth of a second is over and not
+before, however often the tick looks and wherever the window is by then
+(a page left at once keeps the window ticking until the word went, where
+it first went out at the moment the page was left, before the bus had
+read the file); a window that closes meanwhile waits the rest out and
+says it.
 
 ## Running them
 

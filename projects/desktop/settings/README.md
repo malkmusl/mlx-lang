@@ -44,8 +44,9 @@ On brixOS a mode is set at once, and kept only when you say so:
    (`std.ui.host.watch`), and the answer is taken when it is there
    (`display.mlx`: `begin` and `step`, on `std.ipc`'s `expect`, `take`
    and `overdue`). A compositor that stays silent is given 45 seconds,
-   by the clock of the page's tick; while a request waits another is not
-   made. Before, the window stood still for as long as the compositor
+   by the clock of the window's tick (the page's, or one the window
+   keeps for it on a page that has none); while a request waits another
+   is not made. Before, the window stood still for as long as the compositor
    took (1.50 s with one that takes 1.5 s, three runs; 32 µs since) and
    for the 45 seconds with one that did not answer.
    `tests/1011_display_ask_runtime.mlx` holds it.
