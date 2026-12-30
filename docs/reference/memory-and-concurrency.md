@@ -498,7 +498,11 @@ fn onEvent(context: *anyopaque, kind: u32, a: u32, b: i32) -> void {
             show(state, &part)
         }
     }
-    if kind == app.EVENT_CLOSED { work.close(state.*.host, state.*.works.wake()) }
+    if kind == app.EVENT_CLOSED {
+        work.close(state.*.host, state.*.works.wake())
+        state.*.listing.cancel()
+        state.*.picture.cancel()
+    }
 }
 ```
 
@@ -524,7 +528,11 @@ without a window.
   Error.Cancelled. `cancel` ends the work of a view that is gone;
   `Works.close` (the window closes) cancels every work and returns when
   each task has ended. A window's works are closed with
-  `std.ui.work.close`, which takes the wake out of the loop first.
+  `std.ui.work.close`, which takes the wake out of the loop first. A
+  place keeps what was posted to it until it is taken, also after the
+  close; a place that goes with its window is given up with `cancel`
+  (as a local its `deinit` does that; as a field of a state nothing
+  does, and 216 bytes stay).
 - **The wake.** The loop waits on one object more: an event counter on
   Linux, a stream of the kernel's on brixOS (`std/src/task/wake.mlx`,
   `wake.brixos.mlx`). The first post since the loop last looked raises
