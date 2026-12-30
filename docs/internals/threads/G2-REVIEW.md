@@ -7,7 +7,8 @@ and the owner's decisions 5.4 to 5.7 and 5.11." This is that review,
 prepared so that the build line does not wait for it. The preparation
 passed no gate and decided nothing. What was built of it since, the pass
 on the code and the decisions are in the next section; what steps 20 and
-21 built, and what the probes say of the compiler with tasks, in the last.
+21 built, and what the probes say of the compiler with tasks, in the last
+but one; and step 28's one rule, reviewed the same way, in the last.
 
 `sema/borrows.mlx` did not exist when this was prepared (it exists now as a head start without its walk, see the check below): step 17 builds it now (the
 worktree `threads-l4` has its fixtures, the spec text of "Borrows" in
@@ -1242,3 +1243,123 @@ is the borrow rules', and they follow it out of the scope.
 - what `join` gave counted as a borrow of the handle, so an `@immutable`
   address of a constant could not leave the scope
   (`task_plain_values_runtime`).
+
+## Step 28: a task reads its parent's owned data
+
+The rule (SMART-THREADS.md 4.4 "28.", LANG's L12a): the capture table's
+second row takes a LOCAL value when it is a `const` borrow of an owner.
+Read as the plan writes it, "in the borrow walk's existing form", the rule
+had nine holes. Each question below was asked before the row was built,
+with a program for it in `tests/threads/view_probes.txt` (63 programs; the
+suite `tests/run_borrows.sh` compiles and runs them at two levels), and the
+longer ones in `task_reads_list_runtime`, `view_captures_runtime`,
+`e6008_capture_view`, `e7006_capture_view` and `e7006_capture_given_view`.
+
+### What the table's sentence left open (H1 to H9)
+
+**H1. A binding may be a borrow and hold a plain slice as well.** `const v
+= if c { list.items() } else { plain }` is a borrow of `list` to the walk,
+which must be careful about the owner; for a capture it must be careful
+about the other arm, which no owner keeps still. Every value the walk
+follows now says besides whether it may lead anywhere that is no owner
+(`borrows.Value.strays`), and a join of values joins that. Constant data
+(a string) does not stray. Probes `view_or_plain`, `view_or_global`,
+`view_or_text`, `view_in_an_aggregate`, `view_beside_a_plain_slice`.
+
+**H2. A call's result is a borrow of its arguments because the compiler
+assumes it.** For the owner's sake that is the safe side; for a capture it
+is not: a function given a `*const List` may give back a slice of a
+module's variable, of its own frame or of what a second argument leads to.
+So each function whose result may hold a plain address says what it gives
+back (`sema/views.mlx`), a generic one for each instance, and the captures
+that came out of calls are judged when every body is read. A function whose
+body is not read (a value of a function type, an `extern`) gives nothing a
+task may have. Probes `view_from_a_global`, `view_from_a_frame`,
+`view_from_a_context`, `view_from_a_function_value`,
+`view_picked_by_a_call`, `view_through_calls`.
+
+**H3. The holder's number was used again.** The walk held a captured
+binding by its number until the scope's end; when the inner block it was
+declared in ended, its number went to the next binding, and the hold with
+it. A parent could so free a `Frozen` a task still read: a defect of step
+21 for its own rows, not of step 28 alone. A held binding now stays in the
+list when its block ends, without its name. Probe
+`owner_grown_name_reused`; `e6008_capture_view` `frozen()`.
+
+**H4. An address found in memory has no owner the walk knows.** `link.list`
+with a plain structure `link` is a `*const List` whose list anybody may
+change through another address, and two parameters `a: *Node` and `b:
+*Node` may be one node. A view is a view into an owner only when its root
+is a binding of the function or a parameter whose own type is the address
+of an owner: only there does the caller's borrow, frozen for the call,
+stand behind it. Probes `root_read_from_memory`,
+`root_behind_two_plain_addresses`.
+
+**H5. The root may end before the task does.** An owner or a guard declared
+in the scope's body, or in a block of it, is dropped before the scope waits
+for its tasks; a structure there is gone in the same way. The root must be
+declared outside the literal the scope belongs to; with a scope around a
+scope, outside the one that is spawned on. Probes
+`root_declared_in_the_scope`, `root_is_a_guard`, `root_is_a_copy`,
+`scope_around_the_owner`, `scope_around_the_change`.
+
+**H6. The function does not know how long a scope it was given lives.**
+A helper that takes `s: *const Scope` and an owner could spawn a reader
+that outlives the owner; it is refused, as is a scope under another name.
+Probes `scope_of_the_caller`, `scope_under_another_name`.
+
+**H7. The type of what is seen may hold LOCAL addresses.** Through `*const
+Grid` a task would reach `grid.name: []const u8`, which leads anywhere.
+The rule takes a view only when what it leads to holds no LOCAL address;
+an owner in it is no LOCAL address, and what the owner holds is read
+through its own `const` methods. Probes `root_in_an_owner`,
+`inside_handles`; `e7006_capture_view` `beside()` and `whole()`.
+
+**H8. A `var` view may be given another address behind the capture**, and
+a view of the block's own storage of a by-value parameter leads to what the
+caller may write. A `const` binding only; a copyable parameter by value is
+no owner. Probes `view_reassigned`, `root_is_a_parameter_by_value`.
+
+**H9. `Scope` was no LOCAL type.** SMART-INTERFACE 5.1 gave it the class
+shared, since its state is `@shared` places; nothing followed from it while
+a plain `*const Scope` could not cross. With this step a task of an inner
+scope could take the outer one and spawn on it or cancel it, and the outer
+one's list of tasks is its own thread's (`std/src/task/pool.mlx`). `Scope`
+is `@local` now, as `Handle` and the guards are. Probe
+`scope_as_the_view`; `e7006_capture_view` `around()`.
+
+### The rest of the list
+
+| Asked | Answer | Probes |
+|---|---|---|
+| the owner appended to, cleared, dropped, moved, written while a task reads, in the scope, behind the view's block, in the loop's next turn or its step, in a `defer` or `errdefer`, in a helper, in a sequential block, in an inner scope | E6008 (the walk's existing holds, with H3) | `owner_*` |
+| the owner changed when the scope has ended | right | `owner_grown_after_the_scope`, `owner_grown_after_an_inner_scope` |
+| changed after `join` of the only reader | E6008: the scope is the end the rule knows (conservative) | `owner_joined_and_grown` |
+| the view kept: as a task's result, in a variable, by a callee, in the items of a loop | E7006, E6007 | `kept_*` |
+| a view of a view, a view of an owner in an owner | right, and the outermost owner stands still | `view_through_calls`, `root_in_an_owner`, `root_in_an_owner_changed`, `root_in_a_box` |
+| `@shared` words and handles seen through the view | the words by atomics only (E7007 else); a handle is cloned, whose count is atomic, and not moved out (E6002) | `inside_*` |
+| the `parallel_*` bodies | the same row; the call is the scope. An owner whose items the loop hands out is not read beside it | `owner_items_written_by_the_loop`, `owner_field_written_by_the_loop` |
+| a cancel, an error that leaves the scope | the scope waits for its tasks before the parent's owners are dropped (`std.task`) | `scope_left_by_an_error`, `scope_cancelled` |
+| the arena's turn | a captured address counts as one that leads out: E7015 | `turn_in_the_scope` |
+| Safe Threads | take no LOCAL address at all: nobody holds the parent's data still for them. Only a task's and a `parallel_*` body's capture is asked about | (step 22's fixtures) |
+
+**What a `*const Self` method may write.** A task now calls an owner's
+`const` methods while another does. That is right only when none of them
+writes but by atomics or under a lock, and the compiler cannot see a write
+a method makes in `unsafe`. The 104 `*const Self` methods of std's sealed
+and non-copyable types were read for it: those that write are `Channel`
+(under its lock), `Lazy` (by the one thread that makes the value, before
+the word that says so), the atomics, the locks, the handles' counts, and
+`Scope` (H9). None of the others writes plainly. The spec now asks it of every owner that may cross
+(`spec/00-language/threads.xml`, TaskCaptures).
+
+**Of the 128 older probes** two change their verdict: `80` is E6008, and
+`117` compiles (it stops for want of a `main`): the view in it leads into
+an owner behind a parameter.
+
+**What the rule refuses and could allow**, each on purpose, since the copy
+or the handle is at hand: what a guard gives (`g.read()` of a guard outside
+the scope: a guard is `@local`, and so is what it gives); a view that a
+function with a second, plain argument gave back, although it came from the
+owner every time; an owner behind an address in a structure; a change after
+the last reader is joined.
