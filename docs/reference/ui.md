@@ -403,6 +403,24 @@ drop ("orbit: moved to the trash", "orbit: dropped into ...") are
 written when the request has ended. A panel attends works with
 `panel.watchWork`, as std.ui's host does for a window.
 
+Both make the pictures of files the same way
+(`projects/desktop/shared/thumbs.mlx`, the freedesktop thumbnail cache):
+a picture without a thumbnail is queued, and one pool task makes the
+queued ones as a batch, one after the other, posting each. The app gets
+EVENT_WORK, looks its pictures up again and draws; no tick asks for
+them (the file manager's tick stays at 250 ms, the dock's at a second).
+One picture is decoded at a time in the whole program, and a PNG whose
+header claims more than 40 megapixels is not decoded at all, so a folder
+of 12-megapixel pictures holds one of them in memory (48 MB of pixels),
+not as many as there are processors. When the folder shown changes, the
+batch ends after the picture it is at and the new folder's pictures are
+the next batch. The work was a child process before (fork, wait4 and a
+priority set by a Linux call number); it is a task now, on both
+systems. `tests/1003_thumbs_task_runtime.mlx` runs it without a window:
+made and read back from the cache, the marks of failure, the large
+picture not decoded, a batch ended by a changed folder, the works closed
+on a batch.
+
 ## Tests
 
 `tests/284_ui_widgets_runtime.mlx` drives the widgets on a CPU canvas as

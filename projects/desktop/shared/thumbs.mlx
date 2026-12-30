@@ -3,11 +3,28 @@
 // thumbnails): a PNG's picture is read from normal/MD5.png (128 pixels,
 // MD5 of its file:// URI) when that is at least as new as the file, as
 // Dolphin, Nautilus and the others leave them; else it is queued, and a
-// worker (a child process, so the app never waits on a big picture)
-// decodes the file, scales it down and writes the thumbnail (or a mark in
-// fail/mlx/ for a file it cannot read). The app looks again on its next
-// tick and the picture shows.
+// task beside the app's loop (std.task's Works and Work(T), so the app
+// never waits on a big picture) decodes the file, scales it down and
+// writes the thumbnail (or a mark in fail/mlx/ for a file it cannot
+// read). Each picture made is posted: the app gets EVENT_WORK, calls
+// `worked`, looks again, and the picture shows. No tick asks.
+//
+// One task makes the pictures of one batch, one after the other, so one
+// picture is decoded at a time in the whole program: a 12-megapixel
+// picture is 48 MB decoded, and a folder of them stays at that. A
+// picture of more than MAX_PIXELS is not decoded at all (it gets the
+// mark). When the folder shown changes (`clearQueue`) the batch ends
+// after the picture it is at, and the new folder's pictures are the next
+// batch: the newest folder first.
+//
+// A task of the pool and not a Safe Thread: decoding is work on the
+// processor, which is what the pool is for (a thread of its own is for
+// work that waits).
 const std = @import("std")
+const task = @import("std.task")
+const owned = @import("std.owned")
+const shared = @import("std.shared")
+const sync = @import("std.sync")
 const xdg = @import("std.xdg")
 const png = @import("std.png")
 const crc = @import("std.crc")
@@ -24,23 +41,34 @@ pub const NONE: u8 = 2
 
 // The thumbnails' size (freedesktop "normal"), and files not read at all.
 const NORMAL: usize = 128
-const MAX_BYTES: isize = 67108864
+const MAX_BYTES: usize = 67108864
+// The largest picture decoded: 40 megapixels are 160 MB of pixels (an 8K
+// screenshot has 33). A PNG of a few kilobytes can claim any size.
+pub const MAX_PIXELS: usize = 40000000
 pub const QUEUE: usize = 48
 
-const O_WRONLY_CREATE_TRUNCATE: usize = 577
+// The place of the task that makes pictures, the program's one (a
+// program shows one folder's pictures: the file manager's, the dock's
+// stack), and which batch is wanted: `clearQueue` counts it up, and the
+// task ends when it is no longer its own. Variables of the module: the
+// app's state, which holds `Thumbs`, holds no place of work (a struct
+// that does is held to the ownership rules in every function that
+// touches it).
+var making: task.Work(u32) = task.Work(u32).init()
+var wanted: sync.Atomic(u32) = sync.Atomic(u32).init(0)
 
 pub const Thumbs = struct {
     // The cache directory (…/thumbnails), when there is a home.
     cache: Path
     hasCache: bool
     allocator: Allocator
-    // Paths waiting for the worker, and those it is on (its process; 0:
-    // none).
+    // Paths waiting for the task, and those of the batch it is on
+    // (running: there is one).
     queue: [48]Path
     queued: usize
     working: [48]Path
     workingCount: usize
-    worker: isize
+    running: bool
 }
 
 fn queueAt(thumbs: *Thumbs, index: usize) -> *Path {
@@ -64,7 +92,7 @@ pub fn init(thumbs: *Thumbs, environment: [*][*]const u8, allocator: Allocator) 
     thumbs.*.allocator = allocator
     thumbs.*.queued = 0
     thumbs.*.workingCount = 0
-    thumbs.*.worker = 0
+    thumbs.*.running = false
     const cache = cacheOf(thumbs)
     const bytes: [*]u8 = &cache.*.bytes
     cache.*.length = xdg.path(environment, xdg.CACHE, "/thumbnails", bytes, 1023)
@@ -98,9 +126,11 @@ fn uriOf(path: []const u8, into: *Path) -> void {
 }
 
 // The cache file for URI `uri` in `directory` ("normal", "fail/mlx").
-fn cacheFile(thumbs: *Thumbs, uri: *Path, directory: []const u8, into: *Path) -> void {
+fn cacheFile(thumbs: *Thumbs, uri: *Path, directory: []const u8, into: *Path) -> void { cacheFileIn(textOf(cacheOf(thumbs)), uri, directory, into) }
+
+fn cacheFileIn(cache: []const u8, uri: *Path, directory: []const u8, into: *Path) -> void {
     apps_module.pathClear(into)
-    apps_module.pathAdd(into, textOf(cacheOf(thumbs)))
+    apps_module.pathAdd(into, cache)
     apps_module.pathAdd(into, "/")
     apps_module.pathAdd(into, directory)
     apps_module.pathAdd(into, "/")
@@ -119,7 +149,7 @@ fn freshFile(path: *Path, time: isize) -> bool {
     return status.modifiedSeconds >= time
 }
 
-// Whether the worker can make a picture of it (a PNG file).
+// Whether a picture can be made of it (a PNG file).
 fn canMake(path: []const u8) -> bool {
     if path.length < 4 { return false }
     const end = path.length
@@ -168,7 +198,7 @@ pub fn fitSquare(target: *png.Image, source: *const png.Image, size: usize, allo
 
 // The picture of the file at `path` (modified at `modified`) fitted into a
 // `size` square into `image`: READY (from the cache), COMING (queued for
-// the worker: look again on the next tick) or NONE.
+// the task: `pump` now, and look again when `worked` says so) or NONE.
 pub fn lookup(thumbs: *Thumbs, path: []const u8, modified: isize, size: usize, image: *png.Image) -> u8 {
     if !thumbs.*.hasCache { return NONE }
     var uri: Path = undefined
@@ -208,87 +238,175 @@ fn request(thumbs: *Thumbs, path: []const u8) -> void {
     thumbs.*.queued += 1
 }
 
-// Whether pictures are still being made (the app should look again soon).
-pub fn busy(thumbs: *const Thumbs) -> bool { return thumbs.*.worker != 0 || thumbs.*.queued > 0 }
+// Whether pictures are still being made.
+pub fn busy(thumbs: *const Thumbs) -> bool { return thumbs.*.running || thumbs.*.queued > 0 }
 
-// Forgets what is queued (the folder shown changed).
-pub fn clearQueue(thumbs: *Thumbs) -> void { thumbs.*.queued = 0 }
+// Forgets what is queued (the folder shown changed): the batch in work
+// ends after the picture it is at, and what is asked for from here on is
+// the next.
+pub fn clearQueue(thumbs: *Thumbs) -> void {
+    thumbs.*.queued = 0
+    if thumbs.*.running { wanted.store(wanted.load() + 1) }
+}
 
-// On the app's ticks: the worker done is reaped, and a new one takes what
-// is queued.
-pub fn pump(thumbs: *Thumbs) -> void {
-    if thumbs.*.worker != 0 {
-        var status: [4]u8 = [4]u8{ 0, 0, 0, 0 }
-        const done = unsafe { std.linux.syscall4(std.linux.SYS_wait4, @bitCast(usize, thumbs.*.worker), @intFromPtr(&status), std.linux.WNOHANG, 0) }
-        if done == 0 { return }
-        thumbs.*.worker = 0
-        thumbs.*.workingCount = 0
-    }
-    if thumbs.*.queued == 0 { return }
+// After a lookup said COMING, and after `worked`: when no batch is in
+// work, what is queued becomes one, as a task beside the loop of `works`.
+// (The first picture asked for is a batch of its own, so it shows first;
+// what is asked for while it is made is the next.)
+pub fn pump(thumbs: *Thumbs, works: *const task.Works) -> void {
+    if thumbs.*.running || thumbs.*.queued == 0 { return }
+    // What the task owns: which batch it is, the cache directory, and
+    // each path, with a NUL after each.
+    var record = owned.List(u8).init(shared.heap)
+    const batch = wanted.load()
+    var whole = add(&record, batchBytes(batch)[0..4]) && add(&record, textOf(cacheOf(thumbs))) && addByte(&record, 0)
     var index: usize = 0
     while index < thumbs.*.queued {
         const slot = workingAt(thumbs, index)
         apps_module.pathClear(slot)
         apps_module.pathAdd(slot, textOf(queueAt(thumbs, index)))
+        whole = whole && add(&record, textOf(slot)) && addByte(&record, 0)
         index += 1
+    }
+    // (Without memory nothing is made now; the app asks again when it
+    // draws.)
+    if !whole {
+        thumbs.*.queued = 0
+        return
     }
     thumbs.*.workingCount = thumbs.*.queued
     thumbs.*.queued = 0
-    const child = std.linux.process.fork()
-    if child == 0 {
-        work(thumbs)
-        std.linux.exitGroup(0)
+    thumbs.*.running = true
+    making.spawnWith(works) |out| { try work(&record, out) }
+}
+
+// In EVENT_WORK: whether a picture was made or the batch ended since the
+// last call: the app looks its pictures up again then (and calls `pump`
+// for what is queued).
+pub fn worked(thumbs: *Thumbs) -> bool {
+    var came = false
+    while making.has() {
+        _ = making.take()
+        came = true
     }
-    if child < 0 {
+    if making.takeEnd() {
+        thumbs.*.running = false
         thumbs.*.workingCount = 0
-        return
+        came = true
     }
-    thumbs.*.worker = child
+    return came
+}
+
+// The app goes (after its works were closed): the place is given up.
+pub fn close(thumbs: *Thumbs) -> void {
+    making.cancel()
+    thumbs.*.running = false
+    thumbs.*.queued = 0
+    thumbs.*.workingCount = 0
+}
+
+fn batchBytes(batch: u32) -> [4]u8 {
+    return [4]u8{ @intCast(u8, batch & 255), @intCast(u8, (batch >> 8) & 255), @intCast(u8, (batch >> 16) & 255), @intCast(u8, batch >> 24) }
+}
+
+fn addByte(record: *owned.List(u8), byte: u8) -> bool {
+    const appended: shared.AllocError!void = record.*.append(byte)
+    match appended {
+        shared.AllocError.OutOfMemory => { return false }
+        else => { return true }
+    }
+}
+
+fn add(record: *owned.List(u8), text: []const u8) -> bool {
+    for byte in text {
+        if !addByte(record, byte) { return false }
+    }
+    return true
 }
 
 // ---------------------------------------------------------------------------
-// The worker (a child process): decodes each file, writes its thumbnail
+// The task: decodes each file of its batch, writes its thumbnail
 
-fn work(thumbs: *Thumbs) -> void {
-    // Below the app it works for.
-    _ = unsafe { std.linux.syscall3(141, 0, 0, 10) }
-    makeDirectories(thumbs)
-    var index: usize = 0
-    while index < thumbs.*.workingCount {
-        makeOne(thumbs, workingAt(thumbs, index))
-        index += 1
+fn work(record: *const owned.List(u8), out: *const task.Port(u32)) -> !void {
+    const bytes = record.*.items()
+    const batch = @intCast(u32, bytes[0]) | (@intCast(u32, bytes[1]) << 8) | (@intCast(u32, bytes[2]) << 16) | (@intCast(u32, bytes[3]) << 24)
+    var at: usize = 4
+    var end = at
+    while bytes[end] != 0 { end += 1 }
+    const cache = bytes[at..end]
+    makeDirectories(cache)
+    at = end + 1
+    var path: Path = undefined
+    while at < bytes.length {
+        end = at
+        while bytes[end] != 0 { end += 1 }
+        // Not when another folder's pictures are wanted by now, or the
+        // app goes.
+        if wanted.load() != batch { return }
+        try task.checkpoint()
+        apps_module.pathClear(&path)
+        apps_module.pathAdd(&path, bytes[at..end])
+        makeOne(cache, &path)
+        try out.post(1)
+        at = end + 1
     }
 }
 
-fn makeDirectories(thumbs: *Thumbs) -> void {
+fn makeDirectories(cache: []const u8) -> void {
     var path: Path = undefined
     apps_module.pathClear(&path)
     // Every directory on the way (~/.cache may be missing too).
-    const cache = textOf(cacheOf(thumbs))
     var made = std.fs.makeDirectories(cache, 448)
     apps_module.pathAdd(&path, cache)
     apps_module.pathAdd(&path, "/normal")
     made = std.fs.makeDir(apps_module.pathEnd(&path), 448)
     apps_module.pathClear(&path)
-    apps_module.pathAdd(&path, textOf(cacheOf(thumbs)))
+    apps_module.pathAdd(&path, cache)
     apps_module.pathAdd(&path, "/fail")
     made = std.fs.makeDir(apps_module.pathEnd(&path), 448)
     apps_module.pathAdd(&path, "/mlx")
     made = std.fs.makeDir(apps_module.pathEnd(&path), 448)
 }
 
-fn makeOne(thumbs: *Thumbs, path: *Path) -> void {
+// How many pixels the PNG file at `path` says it has (its header's width
+// times height); 0 when it is no PNG that can be read.
+pub fn pixelsOf(path: [*]const u8) -> usize {
+    const file = std.fs.open(path, std.fs.READ_ONLY, 0)
+    if !std.fs.isValid(file) { return 0 }
+    var head: [24]u8 = undefined
+    const bytes: [*]u8 = &head
+    var got: usize = 0
+    while got < 24 {
+        const amount = std.fs.read(file, unsafe { @ptrFromInt([*]u8, @intFromPtr(bytes) + got) }, 24 - got)
+        if amount <= 0 { break }
+        got += @intCast(usize, amount)
+    }
+    _ = std.fs.close(file)
+    if got < 24 || head[0] != 137 || head[1] != 80 || head[2] != 78 || head[3] != 71 || head[12] != 73 || head[13] != 72 || head[14] != 68 || head[15] != 82 { return 0 }
+    const width = (@intCast(usize, head[16]) << 24) | (@intCast(usize, head[17]) << 16) | (@intCast(usize, head[18]) << 8) | @intCast(usize, head[19])
+    const height = (@intCast(usize, head[20]) << 24) | (@intCast(usize, head[21]) << 16) | (@intCast(usize, head[22]) << 8) | @intCast(usize, head[23])
+    return width * height
+}
+
+fn makeOne(cache: []const u8, path: *Path) -> void {
+    const allocator = std.heap.allocator()
     var uri: Path = undefined
     uriOf(textOf(path), &uri)
     var status: std.fs.Stat = undefined
     if std.fs.status(apps_module.pathEnd(path), &status) != 0 { return }
     var image: png.Image = undefined
     var loaded = false
-    if status.size <= MAX_BYTES { loaded = png.loadFile(&image, apps_module.pathEnd(path), thumbs.*.allocator) == png.Status.ok }
+    // A regular file of a size and of a picture that are read (a pipe or
+    // a device is not opened at all: loadFileLimited).
+    const regular = status.mode & 61440 == 32768
+    if regular {
+        const pixels = pixelsOf(apps_module.pathEnd(path))
+        if pixels > 0 && pixels <= MAX_PIXELS { loaded = png.loadFileLimited(&image, apps_module.pathEnd(path), MAX_BYTES, allocator) == png.Status.ok }
+    }
     var target: Path = undefined
     if !loaded {
-        cacheFile(thumbs, &uri, "fail/mlx", &target)
-        const file = std.fs.open(apps_module.pathEnd(&target), O_WRONLY_CREATE_TRUNCATE, 384)
+        cacheFileIn(cache, &uri, "fail/mlx", &target)
+        const file = std.fs.open(apps_module.pathEnd(&target), std.fs.WRITE_ONLY | std.fs.CREATE | std.fs.TRUNCATE, 384)
         if std.fs.isValid(file) { _ = std.fs.close(file) }
         return
     }
@@ -307,11 +425,11 @@ fn makeOne(thumbs: *Thumbs, path: *Path) -> void {
     if width == 0 { width = 1 }
     if height == 0 { height = 1 }
     var small: png.Image = undefined
-    const scaled = png.scale(&small, &image, width, height, thumbs.*.allocator)
+    const scaled = png.scale(&small, &image, width, height, allocator)
     png.deinit(&image)
     if scaled != png.Status.ok { return }
-    cacheFile(thumbs, &uri, "normal", &target)
-    writePng(thumbs, &target, &small, &uri, status.modifiedSeconds)
+    cacheFileIn(cache, &uri, "normal", &target)
+    writePng(allocator, &target, &small, &uri, status.modifiedSeconds)
     png.deinit(&small)
 }
 
@@ -375,13 +493,13 @@ fn decimal(value: isize, out: [*]u8) -> usize {
     return length
 }
 
-fn writePng(thumbs: *Thumbs, target: *Path, image: *const png.Image, uri: *Path, modified: isize) -> void {
+fn writePng(allocator: Allocator, target: *Path, image: *const png.Image, uri: *Path, modified: isize) -> void {
     const width = image.*.width
     const height = image.*.height
     const raw = (width * 4 + 1) * height
     const blocks = raw / 65535 + 1
     const capacity = raw + blocks * 5 + uri.*.length + 256
-    const memory = thumbs.*.allocator.alloc(capacity, 16)
+    const memory = allocator.alloc(capacity, 16)
     if memory == null { return }
     var writer = Writer.{ .bytes = memory.?, .length = 0, .capacity = capacity }
     var signature: [8]u8 = [8]u8{ 137, 80, 78, 71, 13, 10, 26, 10 }
@@ -482,7 +600,7 @@ fn writePng(thumbs: *Thumbs, target: *Path, image: *const png.Image, uri: *Path,
     apps_module.pathClear(&temporary)
     apps_module.pathAdd(&temporary, textOf(target))
     apps_module.pathAdd(&temporary, ".mlx.tmp")
-    const file = std.fs.open(apps_module.pathEnd(&temporary), O_WRONLY_CREATE_TRUNCATE, 384)
+    const file = std.fs.open(apps_module.pathEnd(&temporary), std.fs.WRITE_ONLY | std.fs.CREATE | std.fs.TRUNCATE, 384)
     if std.fs.isValid(file) {
         const written = std.fs.writeAllBytes(file, writer.bytes, writer.length)
         _ = std.fs.close(file)
@@ -490,5 +608,5 @@ fn writePng(thumbs: *Thumbs, target: *Path, image: *const png.Image, uri: *Path,
             _ = std.fs.rename(apps_module.pathEnd(&temporary), apps_module.pathEnd(target))
         }
     }
-    thumbs.*.allocator.free(memory.?, capacity, 16)
+    allocator.free(memory.?, capacity, 16)
 }

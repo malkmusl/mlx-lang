@@ -13,7 +13,10 @@
 #   - a folder cut and pasted into another folder is moved whole, and
 #     cancelled or not nothing of it is lost;
 #   - the window closed during a copy ends within a moment, and nothing
-#     half copied is left.
+#     half copied is left;
+#   - a folder of pictures gets its thumbnails made beside the window
+#     (projects/desktop/shared/thumbs.mlx), a file that is no picture its
+#     mark.
 # The program is built for brixOS too (not run here).
 #
 #   tools/check_files_work.sh [compiler]
@@ -160,5 +163,30 @@ took=$(( ($(date +%s%N) - start) / 1000000 ))
 # (Of these, 2,350 ms are the script before its close and the host's start.)
 [[ $took -le 4500 ]] || fail "the window closed during a copy took $took ms from its start to its end"
 echo "ok   the window closed during a copy: ended at once, nothing half copied left"
+
+# Pictures: a folder of six PNG files and one that is none, with an empty
+# thumbnail cache. The window's tick does not ask for them: each one made
+# reaches the loop as EVENT_WORK.
+mkdir -p "$work/pictures/Here"
+python3 - "$work/pictures/Here" <<'PY'
+import sys, zlib, struct
+def chunk(kind, data): return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data))
+for number in range(6):
+    width, height = 700 + number * 100, 600
+    row = b'\x00' + bytes((x * 255 // width, (x // 7) & 255, 90, 255)[c] for x in range(width) for c in range(4))
+    head = chunk(b'IHDR', struct.pack('>IIBBBBB', width, height, 8, 6, 0, 0, 0))
+    open('%s/p%d.png' % (sys.argv[1], number), 'wb').write(b'\x89PNG\r\n\x1a\n' + head + chunk(b'IDAT', zlib.compress(row * height, 1)) + chunk(b'IEND', b''))
+open(sys.argv[1] + '/words.png', 'w').write('no picture')
+PY
+window pictures <<SCRIPT
+wait 4000
+shot $work/pictures.ppm
+close
+SCRIPT
+made=$(find "$work/pictures/.cache/thumbnails/normal" -name '*.png' | wc -l)
+marked=$(find "$work/pictures/.cache/thumbnails/fail/mlx" -name '*.png' | wc -l)
+[[ $made -eq 6 && $marked -eq 1 ]] || fail "six pictures and a file that is none: $made thumbnails in the cache, $marked marked as failed"
+[[ -z "$(find "$work/pictures/.cache/thumbnails" -name '*.tmp')" ]] || fail "a half written thumbnail was left"
+echo "ok   a folder of six pictures: their thumbnails are made beside the window and are in the cache, the file that is none is marked"
 
 echo "PASS check_files_work"
