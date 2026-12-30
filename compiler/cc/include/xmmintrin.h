@@ -1,22 +1,20 @@
-/* <xmmintrin.h>: the SSE intrinsics (x86-64's baseline; mlx-cc does not
-   predefine __SSE__, having no GCC vector types: <mmintrin.h>), over an
-   __m128 that is a union of its lanes (no vector registers), each its
-   instruction (__builtin_mlxcc_asm, the macros below, which <emmintrin.h>
-   shares): comparisons as all-ones lanes, min and max giving the second
-   operand when one is NaN, the conversions rounding to nearest even and
-   giving the "integer indefinite" value when out of range. The MXCSR is
-   the processor's (stmxcsr, ldmxcsr). */
+/* <xmmintrin.h>: the SSE intrinsics (x86-64's baseline; __SSE__ is
+   predefined), over an __m128 that is GCC's vector of four floats (kept
+   in memory: no vector registers), each its instruction
+   (__builtin_mlxcc_asm, the macros below, which <emmintrin.h> shares):
+   comparisons as all-ones lanes, min and max giving the second operand
+   when one is NaN, the conversions rounding to nearest even and giving
+   the "integer indefinite" value when out of range. The MXCSR is the
+   processor's (stmxcsr, ldmxcsr). */
 #ifndef _MLXCC_XMMINTRIN_H
 #define _MLXCC_XMMINTRIN_H
 #include <mmintrin.h>
 #include <mm_malloc.h>
 
-typedef union __attribute__((__aligned__(16))) {
-    float __f[4];
-    int __i[4];
-    unsigned int __ui[4];
-    long long __q[2];
-} __m128;
+/* GCC's vector type, as code that tests __SSE__ expects (Skia writes
+   `a / b` and `a != b` on an __m128); `.__f`, `.__i`, `.__ui` and
+   `.__q` name its bytes as lanes of those types (mlx-cc: vector.mlx). */
+typedef float __m128 __attribute__((__vector_size__(16), __may_alias__));
 typedef __m128 __m128_u;
 
 #define _MM_SHUFFLE(z, y, x, w) (((z) << 6) | ((y) << 4) | ((x) << 2) | (w))

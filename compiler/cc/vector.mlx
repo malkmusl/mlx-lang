@@ -37,6 +37,7 @@
 // a type in a struct or a parameter).
 const base = @import("./base.mlx")
 const tokens = @import("./tokens.mlx")
+const standard = @import("./standard.mlx")
 const types = @import("./types.mlx")
 const ast = @import("./ast.mlx")
 const typing = @import("./typing.mlx")
@@ -392,9 +393,26 @@ pub fn binary(kind: u8, op: []const u8, lhs: usize, rhs: usize, token: usize) ->
     const outer = before
     before = 0
     const isShift = kind == ast.SHL || kind == ast.SHR
-    const ty = plain(ast.typeOf(if lv { lhs } else { rhs }))
+    var ty = plain(ast.typeOf(if lv { lhs } else { rhs }))
+    // (Signed against unsigned lanes of one size and number: GCC
+    // computes in the unsigned type; a shift in its left operand's.)
+    if lv && rv && !isShift && !types.isUnsigned(elementOf(ty)) {
+        const other = plain(ast.typeOf(rhs))
+        if other != ty && types.size(other) == types.size(ty) && laneCount(other) == laneCount(ty) && types.isUnsigned(elementOf(other)) { ty = other }
+    }
     const element = elementOf(ty)
     const floating = types.isFloat(element)
+    if (kind == ast.LOGAND || kind == ast.LOGOR) && standard.cpp {
+        // (G++: lane by lane, both sides evaluated.)
+        before = outer
+        const l = if lv { binary(ast.NE, "!=", lhs, ast.number(0, token), token) } else { lhs }
+        const r = if rv { binary(ast.NE, "!=", rhs, ast.number(0, token), token) } else { rhs }
+        const both = if kind == ast.LOGAND { ast.BITAND } else { ast.BITOR }
+        if lv && rv { return binary(both, op, l, r, token) }
+        // (A scalar side: all lanes or none.)
+        const scalar = ast.unary(ast.NEG, typing.cast(ast.binary(ast.NE, if lv { r } else { l }, ast.number(0, token), token), types.intOf()), token)
+        return binary(both, op, if lv { l } else { scalar }, if lv { scalar } else { r }, token)
+    }
     if kind == ast.LOGAND || kind == ast.LOGOR || (floating && (kind == ast.MOD || kind == ast.BITAND || kind == ast.BITOR || kind == ast.BITXOR || isShift)) || (isShift && !lv) {
         tokens.errorAt(token, base.join(base.join("no operator", op), " for these vector operands"))
     }
@@ -403,9 +421,7 @@ pub fn binary(kind: u8, op: []const u8, lhs: usize, rhs: usize, token: usize) ->
     // A shift by one count for every lane keeps the count a scalar.
     const byCount = isShift && !rv
     if lv && rv {
-        const other = plain(ast.typeOf(rhs))
-        // (Lanes of the same size and number: GCC takes the left
-        // operand's type for signed against unsigned lanes.)
+        const other = plain(ast.typeOf(if plain(ast.typeOf(rhs)) == ty { lhs } else { rhs }))
         if other != ty && (types.size(other) != types.size(ty) || laneCount(other) != laneCount(ty) || types.isFloat(elementOf(other)) != floating) {
             tokens.errorAt(token, base.join(base.join("operator", op), " on vectors of different types"))
         }
@@ -436,8 +452,10 @@ pub fn binary(kind: u8, op: []const u8, lhs: usize, rhs: usize, token: usize) ->
         steps = before
         var index: i64 = 0
         while index < laneCount(ty) {
-            const second = if byCount { variable(count, token) } else { lane(b, index, token) }
-            const value = ast.binary(kind, lane(a, index, token), second, token)
+            // (The right operand's lanes as the left's type: signed
+            // against unsigned lanes compute in the left's.)
+            const second = if byCount { variable(count, token) } else { typing.cast(lane(b, index, token), element) }
+            const value = ast.binary(kind, typing.cast(lane(a, index, token), element), second, token)
             steps = comma(steps, ast.binary(ast.ASSIGN, lane(result, index, token), asLane(value, isComparison(kind), elementOf(resultType), token), token), token)
             index += 1
         }
@@ -515,11 +533,119 @@ pub fn increment(n: usize, addend: i64, after: bool, token: usize) -> usize {
     return all
 }
 
-// A vector (typed here) where a scalar is asked for (`?:`'s condition,
-// which GCC selects lanes by in C++ only): an error.
+// A vector (typed here) where a scalar is asked for in C (`?:`'s
+// condition, which GCC selects lanes by in C++ only): an error.
 pub fn refuseCondition(n: usize, token: usize) -> void {
     typing.addType(n)
     if vectorNode(n) { tokens.errorAt(token, "a vector is used where a scalar is required (select lanes with & and |)") }
+}
+
+// Whether `n` (typed here) is a vector: C++'s `v ? a : b` selects lanes.
+pub fn selects(n: usize) -> bool {
+    typing.addType(n)
+    return vectorNode(n)
+}
+
+// G++'s `condition ? a : b` on a vector condition: of each lane a's
+// where the condition's lane is not 0, else b's (both evaluated); a
+// scalar side is spread. The result has the vector side's type.
+pub fn select(condition: usize, a: usize, b: usize, token: usize) -> usize {
+    typing.addType(a)
+    typing.addType(b)
+    const av = vectorNode(a)
+    const bv = vectorNode(b)
+    const mask = binary(ast.NE, "!=", condition, ast.number(0, token), token)
+    const maskType = plain(ast.typeOf(mask))
+    var ty = maskType
+    if av { ty = plain(ast.typeOf(a)) } else if bv { ty = plain(ast.typeOf(b)) }
+    if types.size(ty) != types.size(maskType) || laneCount(ty) != laneCount(maskType) { tokens.errorAt(token, "?: on a vector condition needs operands of its lanes' size and number") }
+    const outer = before
+    before = 0
+    const left = if av { a } else { spread(a, ty, token) }
+    const right = if bv { b } else { spread(b, ty, token) }
+    const m = typing.temporaryOf(maskType, token)
+    before = comma(before, ast.binary(ast.ASSIGN, variable(m, token), mask, token), token)
+    const steps = before
+    before = outer
+    const chosen = binary(ast.BITAND, "&", variable(m, token), cast(left, maskType, token), token)
+    const other = binary(ast.BITAND, "&", unary(ast.BITNOT, "~", variable(m, token), token), cast(right, maskType, token), token)
+    const n = comma(steps, cast(binary(ast.BITOR, "|", chosen, other, token), ty, token), token)
+    typing.addType(n)
+    return n
+}
+
+// `__builtin_convertvector(operand, ty)`: a vector of type `ty` whose
+// lanes are the operand's, each converted as a cast converts a scalar
+// (both of one number of lanes). Lane by lane.
+pub fn convert(operand: usize, ty: usize, token: usize) -> usize {
+    typing.addType(operand)
+    const from = ast.typeOf(operand)
+    if !isVector(ty) || !isVector(from) {
+        // (In a template's own text the types are not known yet.)
+        if types.kind(ty) == types.TPARAM || types.kind(from) == types.TPARAM || (!isVector(ty) && !isVector(from)) { return typing.cast(operand, ty) }
+        tokens.errorAt(token, "__builtin_convertvector needs a vector and a vector type")
+    }
+    const target = plain(ty)
+    if laneCount(target) != laneCount(plain(from)) { tokens.errorAt(token, "__builtin_convertvector needs vectors of one number of lanes") }
+    const outer = before
+    before = 0
+    const a = held(operand, token)
+    const result = typing.temporaryOf(target, token)
+    var steps = before
+    var index: i64 = 0
+    while index < laneCount(target) {
+        steps = comma(steps, ast.binary(ast.ASSIGN, lane(result, index, token), typing.cast(lane(a, index, token), elementOf(target)), token), token)
+        index += 1
+    }
+    before = outer
+    return finish(steps, result, token)
+}
+
+// A vector of type `ty` with every lane 0 (C++'s `V()`).
+pub fn zero(ty: usize, token: usize) -> usize {
+    const outer = before
+    before = 0
+    const value = spread(ast.number(0, token), plain(ty), token)
+    const n = comma(before, value, token)
+    before = outer
+    typing.addType(n)
+    return n
+}
+
+// `v.__f`, `v.__q`, ... of a vector `operand` (typed): its bytes as an
+// array of floats, long longs, ... (the names of the members that the
+// intrinsics headers' __m128, __m128i and __m128d had as unions, which
+// the headers' own functions and the port's code still read and write
+// lanes of another width by); 0 for another name.
+pub fn view(operand: usize, nameToken: usize) -> usize {
+    const name = tokens.name(nameToken)
+    var element: usize = 0
+    if name == base.find("__f") { element = types.floatOf() }
+    if name == base.find("__d") { element = types.doubleOf() }
+    if name == base.find("__q") { element = types.longLongOf() }
+    if name == base.find("__uq") { element = types.ulongLongOf() }
+    if name == base.find("__i") { element = types.intOf() }
+    if name == base.find("__ui") { element = types.uintOf() }
+    if name == base.find("__s") { element = types.shortOf() }
+    if name == base.find("__us") { element = types.ushortOf() }
+    if name == base.find("__b") { element = types.scharOf() }
+    if name == base.find("__ub") { element = types.ucharOf() }
+    if element == 0 { return 0 }
+    const ty = ast.typeOf(operand)
+    var place = operand
+    var first: usize = 0
+    if !typing.isLvalue(operand) {
+        const o = typing.temporaryOf(plain(ty), nameToken)
+        first = ast.binary(ast.ASSIGN, variable(o, nameToken), operand, nameToken)
+        place = variable(o, nameToken)
+    }
+    var array = types.arrayOf(element, types.size(ty) / types.size(element))
+    if types.isConst(ty) { array = types.constOf(array) }
+    if types.isVolatile(ty) { array = types.volatileOf(array) }
+    var n = ast.unary(ast.DEREF, typing.cast(ast.unary(ast.ADDR, place, nameToken), types.pointerTo(array)), nameToken)
+    if first != 0 { n = ast.binary(ast.COMMA, first, n, nameToken) }
+    typing.addType(n)
+    return n
 }
 
 // Whether a value of type `ty` is the same bytes as a vector's of its
