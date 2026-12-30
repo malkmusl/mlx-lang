@@ -1,0 +1,175 @@
+// std.task's park protocol from the outside
+// (docs/internals/threads/SMART-RUNTIME.md 2.3, 7.2: task_one_processor),
+// in a process held to one processor, in one held to none in particular,
+// with workers that retire after a millisecond, and with no worker at all:
+//   - the scope's body waits on the main thread in a channel's `receive`
+//     for what its tasks `trySend`, a hundred thousand rounds with pauses
+//     of every length around the workers' spin, so that a task is queued at
+//     each step of a worker's way to its park: every value comes;
+//   - every worker is sent into a wait in the kernel, then one more task is
+//     spawned, which the body waits for and which alone ends those waits:
+//     it runs, on another thread as long as the pool may have one more,
+//     whatever moment it comes at, and at its spawn when all it may have
+//     wait. (Queued before the last of those went into its wait it would
+//     be the program's own hang, SMART-RUNTIME.md 2.5, and so would the
+//     waits of a pool with no worker, where a task runs at its spawn: that
+//     one is given the task that ends the waits first.)
+// Each process has an alarm: a lost wake is a SIGALRM. Exits 13.
+const std = @import("std")
+const task = @import("std.task")
+const raw = @import("std.task.raw")
+const shared = @import("std.shared")
+const sync = @import("std.sync")
+const thread = @import("std.thread")
+const process = std.linux.process
+
+const Failure = error { Wrong }
+
+const SYS_alarm: usize = 37
+
+fn pause(turns: usize) -> void {
+    var turn: usize = 0
+    while turn < turns {
+        @pause()
+        turn += 1
+    }
+}
+
+fn filled(rounds: usize) -> !void {
+    const channel = try sync.Channel(usize).init(shared.heap, 8)
+    try task.scope(void) |s| {
+        var round: usize = 0
+        while round < rounds {
+            const count = 1 + round % 3
+            var each: usize = 0
+            while each < count {
+                _ = s.spawn(void) { if !channel.trySend(round * 4 + each) { return Failure.Wrong } }
+                each += 1
+            }
+            var seen: usize = 0
+            each = 0
+            while each < count {
+                const value = try channel.receive()
+                if value / 4 != round || value % 4 >= count || seen >> (value % 4) & 1 != 0 { return Failure.Wrong }
+                seen = seen | @intCast(usize, 1) << (value % 4)
+                each += 1
+            }
+            // (The spin is 1,024 turns.)
+            pause(round * 37 % 3000)
+            round += 1
+        }
+    }
+}
+
+const Pipe = struct {
+    from: isize
+    into: isize
+}
+
+fn letGo(pipe: *const Pipe) -> void { _ = std.fs.writeAll(std.fs.File.{ .descriptor = pipe.*.into }, "x") }
+
+fn waiting(count: usize) -> void {
+    var figures: raw.Figures = undefined
+    figures.blocked = 0
+    while figures.blocked < count {
+        raw.figures(&figures)
+        pause(100)
+    }
+}
+
+// `most`: the threads the pool may have.
+fn blocked(rounds: usize, most: usize) -> !void {
+    const channel = try sync.Channel(usize).init(shared.heap, 8)
+    var round: usize = 0
+    while round < rounds {
+        const made = std.fs.makePipe()
+        if made == null { return Failure.Wrong }
+        const pipe = Pipe.{ .from = made.?.readDescriptor, .into = made.?.writeDescriptor }
+        const everyOne = most == 0 || round % 2 == 0
+        const count = if everyOne { most } else { most - 1 }
+        try task.scope(void) |s| {
+            if most == 0 { letGo(&pipe) }
+            var each: usize = 0
+            while each < count || most == 0 && each < 6 {
+                _ = s.spawn(void) { if !try task.ready(pipe.from, false, -1) { return Failure.Wrong } }
+                each += 1
+            }
+            if everyOne { waiting(count) } else { pause(round * 91 % 9000) }
+            _ = s.spawn(void) {
+                letGo(&pipe)
+                if !channel.trySend(round) { return Failure.Wrong }
+            }
+            if try channel.receive() != round { return Failure.Wrong }
+        }
+        _ = std.fs.close(std.fs.File.{ .descriptor = pipe.from })
+        _ = std.fs.close(std.fs.File.{ .descriptor = pipe.into })
+        round += 1
+    }
+}
+
+fn all(rounds: usize, waits: usize, most: usize) -> !u8 {
+    try filled(rounds)
+    try blocked(waits, most)
+    return 13
+}
+
+fn code(outcome: !u8) -> u8 {
+    match outcome {
+        Failure.Wrong => { return 1 }
+        task.Error.Cancelled => { return 2 }
+        else => { }
+    }
+    return 0
+}
+
+const WAYS: usize = 5
+
+// 0: as the machine is; 1: one processor; 2: one processor, and workers
+// that retire at once; 3: the machine, and they retire; 4: no worker.
+fn run(way: usize) -> u8 {
+    _ = unsafe { std.linux.syscall1(SYS_alarm, 100) }
+    if way == 1 || way == 2 {
+        const before = thread.affinity()
+        var processor: usize = 0
+        while !before.has(processor) { processor += 1 }
+        if !thread.setAffinity(thread.CpuSet.only(processor)) { return 3 }
+    }
+    var config = task.Config.default()
+    if way == 2 || way == 3 { config.retireMs = 1 }
+    task.configure(config)
+    if way == 4 { raw.limit(0) }
+    const rounds: usize = if way == 1 { 100000 } else { 20000 }
+    // (Twice the processors: task.xml, Config.workers.)
+    const allowed = thread.affinity()
+    const most: usize = if way == 4 { 0 } else { 2 * allowed.count() }
+    const outcome = all(rounds, 400, most)
+    const wrong = code(outcome)
+    if wrong != 0 { return wrong }
+    @discardError(outcome)
+    if way == 4 {
+        var figures: raw.Figures = undefined
+        raw.figures(&figures)
+        if figures.starts != 0 { return 4 }
+    }
+    return 13
+}
+
+// The number of the first way that did not end as it is to, in tens, and
+// what it said (9: a signal, the alarm's among them).
+//
+//   964_task_one_processor_runtime [WAY]     (that one alone)
+pub fn main(arguments: [][*]const u8) -> u8 {
+    if arguments.length > 1 { return run(@intCast(usize, arguments[1][0]) - 48) }
+    var way: usize = 0
+    while way < WAYS {
+        const pid = process.fork()
+        if pid < 0 { return 1 }
+        if pid == 0 { std.linux.exitGroup(@intCast(usize, run(way))) }
+        var raw_: usize = 0
+        if process.waitProcess(pid, &raw_, 0) != pid { return 2 }
+        const said: usize = if raw_ & 127 != 0 { 9 } else { raw_ >> 8 & 7 }
+        if raw_ != 13 << 8 { return @intCast(u8, 20 + way * 10 + said) }
+        way += 1
+    }
+    return 13
+}
