@@ -41,7 +41,8 @@ alpha, so it does not show that.
   paint, group, fill, filter, clone, vector and file layers and masks;
   130 blend modes; the projection redrawn only where something changed;
   filters, the projection and transforms made as jobs of 256 x 256 pixels
-  that any thread can do (a claim of new tiles, `core/device.mlx`); a
+  (a claim of new tiles, `core/device.mlx`) on several processors at once
+  (`std.task`); a
   history of named steps; selections as masks (combine, grow, shrink,
   feather, border); transforms (free, perspective, warp, cage, liquify,
   mesh); flood and enclose fill; gradients; palettes; a rasterizer for
