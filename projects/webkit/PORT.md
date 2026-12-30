@@ -1059,7 +1059,26 @@ What WebKit has for compositing, and what the port takes:
   `MLX_PAINTING=cpu` the tiles are painted on the CPU as above and go to
   texmap's backing store, which uploads each into a texture
   (`BitmapTexture::updateContents`); an image a layer shows directly is
-  uploaded once (CoordinatedPlatformLayerBufferNativeImageMlx.cpp). What
+  uploaded once (CoordinatedPlatformLayerBufferNativeImageMlx.cpp). Ganesh
+  is made on a context of OpenGL ES 3 alone, which our own driver for the
+  RX 580 does not give (ES 2.0): there the tiles are the processor's.
+  `MLX_PAINTING=gpu`, asked by name, makes Ganesh on whatever context came
+  up: a trial for that driver, never the default before it was seen on the
+  real card. On the card's model seven of the paint pages are the
+  processor's pictures so (tools/check_voyager_driver.sh; gradient.html
+  but for 55 pixels by 1), and bild.de and YouTube's home page were
+  scrolled a minute each with nothing refused; scheme.html differs in 10
+  pixels by more than 16, which was not looked into. What it costs is
+  known on the model alone, where it is slower than the processor's tiles
+  (bild.de scrolled 18.8 and 16.6 frames a second against 24 to 32,
+  YouTube 14.9 and 14.3 against 15.4 to 19.5): Ganesh's flush for every
+  tile is a submit of its own, 9 to 42 a frame against 1 to 2, each one
+  the kernel's check of a stream, and 12 to 50 passes against 1 to 19.
+  What is missing before it can be weighed on the card: one flush a
+  frame's tiles instead of one a tile (SkiaPaintingEngineMlx.cpp's
+  replay), the text's glyph atlas and the images' uploads counted apart
+  (the copy packets stay at 1,000 to 3,000 a frame), and the test on the
+  card. What
   kept Ganesh off was mlx-cc's (epochs 27 to 31: SkSL's module loader
   reading freed elements, GrSkSLFP built at address 0, a processor's
   flags never cleared, skvx::Vec<4,float>'s halves at one offset, which

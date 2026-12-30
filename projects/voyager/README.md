@@ -305,6 +305,9 @@ driver; on the processor's path the frame is not "taken" by the card and
 that part is missing too. The page also shows `ANGLE_FEATURE_OVERRIDES_*`,
 `MLX_COMPOSITING` and `MLX_PAINTING` of the environment when they are set
 (ANGLE obeys the first two after everything the port asks of it).
+`MLX_PAINTING=gpu` is a trial: the tiles painted by the card too on our
+own driver, which is not the default there (projects/webkit/PORT.md); the
+line and the page then say "tiles painted by the graphics card".
 `VOYAGER_TRACE=1` says on standard error what Voyager does, among it
 each page's end: `voyager: tab N loaded: URL TITLE`, or `voyager: tab N
 failed: URL (DOMAIN CODE: WHY)`, why as the network layer says it

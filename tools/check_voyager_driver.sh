@@ -52,7 +52,9 @@
 #      pages.txt allows the page further apart than its tolerance (none by
 #      more than 2 for a page it does not name). A page of which our driver
 #      was given up is said with the reason and counts as failed, although
-#      the CPU painted it;
+#      the CPU painted it; and seven of them with their tiles painted by
+#      the card too (MLX_PAINTING=gpu, Ganesh on ES 2.0: a trial), against
+#      the picture of the processor's tiles;
 #   4. a page composed on the CPU because the card has no graphics ring:
 #      the reason in the log, the picture of MLX_COMPOSITING=cpu;
 #   5. the device lost at each of --lose's submits (over lavapipe, offered
@@ -292,6 +294,28 @@ for file in "${pages[@]}"; do
     fi
 done
 echo "     $composed of ${#pages[@]} pages composed by our driver on the host's card"
+
+# Tiles painted by the card too (MLX_PAINTING=gpu, a trial: Ganesh over
+# ANGLE's ES 2.0 on our driver; never the default, PORT.md): the picture is
+# the one of the tiles the processor painted, within the page's tolerance.
+for name in boxes borders composited filters gradient image overflow; do
+    file=$repo_root/projects/webkit/tests/paint/$name.html
+    [[ -f "$work/$name-ours.png" ]] || continue
+    status=0
+    page "$work/$name-painted" host "$file" MLX_PAINTING=gpu "${settings[@]}" || status=$?
+    read -r tolerance allow < <(awk -v page="$name.html" '$1 == page { print $2, $3; found = 1; exit } END { if (!found) print 2, 0 }' projects/webkit/tests/paint/pages.txt)
+    said=$(compare "$work/$name-painted.png" "$work/$name-ours.png" "$tolerance" "$allow")
+    same=$?
+    if [[ $status -ne 0 ]]; then
+        bad "$name, tiles painted by the card: exit $status: $(grep -av '^  ' "$work/$name-painted.log" | tail -n 1 | cut -c 1-200)"
+    elif ! grep -aq "compositor's tiles painted on the GPU" "$work/$name-painted.log"; then
+        bad "$name: MLX_PAINTING=gpu did not paint its tiles on the card"
+    elif [[ $same -ne 0 ]]; then
+        bad "$name, tiles painted by the card, against the processor's: $said"
+    else
+        good "$name: tiles painted by the card (MLX_PAINTING=gpu), against the processor's: $said"
+    fi
+done
 
 # The ways out.
 layers=$repo_root/projects/webkit/tests/paint/composited.html

@@ -595,9 +595,13 @@ another 15. A context of ES 3.0 that lacks the rest would be
 offered to pages' WebGL 2 as well, which the port keeps from this driver
 today as it keeps WebGL 1 (PORT.md, "What stands on our own driver").
 The shorter way to tiles painted on the card is not ES 3.0: Skia's GL
-backend also runs on ES 2.0 with the extensions ANGLE gives there, and
-whether the port's demand for ES 3 can be dropped for our driver was not
-tried.
+backend also runs on ES 2.0 with the extensions ANGLE gives there. With
+`MLX_PAINTING=gpu` the port makes Ganesh on that context: on the card's
+model nothing of it is refused by the driver, and seven paint pages are
+the pictures of the processor's tiles (tools/check_voyager_driver.sh).
+It is no default: a flush a tile makes 9 to 42 submits a frame of a real
+page against 1 to 2, and it was never run on the card
+(projects/webkit/PORT.md).
 
 ## The driver in the Vulkan library (library/)
 
