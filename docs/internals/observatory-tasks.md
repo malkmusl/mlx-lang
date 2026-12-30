@@ -96,3 +96,31 @@ before `index.build` added the ones that only an import reaches
 counted one more and read the code again. In 40 s on this repository,
 drawing on the CPU: 4 builds and 2 frames before, 1 build and 17 frames
 after.
+
+## What is still done on the window's thread
+
+Reading a code base (`navigation.buildIndex`) still runs on the thread
+of the window: the window answers nothing while it reads (this
+repository: several seconds). Handing the whole of it to a task is
+refused by the checker, rightly, in 74 places
+(`mlx4 --report=threads projects/observatory/main.mlx` with the call
+inside a task): the layout's working lists are module variables of
+`layout.mlx` (22 of them), `tools/codemap/cpp.mlx` keeps its shards and
+sort keys in five, `galaxy.mlx`, `galaxy_gpu.mlx` and `main.mlx` hold
+switches the window writes, and `cpp.load` starts `std.turns` (MLX-E7015).
+Those have to move into the records they belong to first. Beside that,
+everything the window shows (index, graph, analyses) lives in one
+`Codemap` record: showing the old map until the new one is ready needs a
+second set of them. The index of this repository alone is about 1.2 GB,
+so two at once are about 2.8 GB at the peak against 1.6 GB now; the
+smaller way is to keep the old graph and scene (some tens of MB) for
+showing and to build the new index into the same arena, with the
+editor's and the search's answers held back while it is read.
+
+The layout's rounds were tried in pieces (each point's push through the
+octree is a sum of its own; the result was the same bit for bit) and
+taken back: three rounds each way on this repository gave 2,102, 2,310
+and 2,490 ms on one thread against 2,243, 2,162 and 3,247 ms in pieces
+on the shared machine, no gain that could be shown. Watching the disk
+(a status call a file every two seconds) took 16 of 3,168 samples of a
+run on this repository on Linux and was left as it is.
