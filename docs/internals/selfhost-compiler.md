@@ -1323,7 +1323,9 @@ the lowering, before the inliner and `ir/escape.mlx` move anything, a walk
 follows each returned value back to the storage it leads to: a local's slot,
 a parameter's, or a frame region (a `const`'s copy, what a `for` gives). What
 the function gives back must not lie there; it is `MLX-E6011`, in every
-program (`tests/threads/e6011_frame_returned.mlx`). The walk reads the
+program (`tests/threads/e6011_frame_returned.mlx`). An address may lead to
+several places (a structure an `if` gives is one of two, by its address):
+what is read, copied or written there counts for each. The walk reads the
 results the lowering made by itself as well, so a copy it forgot to take out
 of the frame shows up as the same error instead of as a wrong value.
 

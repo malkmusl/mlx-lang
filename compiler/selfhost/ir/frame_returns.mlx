@@ -220,107 +220,121 @@ fn put(w: *Walk, at: usize, offset: usize, storage: usize, inside: usize) -> voi
 }
 
 // The storages a value may be an address into, and how far, as `collect`
-// finds them.
-const MAX_SOURCES: usize = 16
-var source_storage: [16]usize = undefined
-var source_inside: [16]usize = undefined
-var source_count: usize = 0
+// finds them: a list of them for each question that is open at once. What
+// a value is made of asks for the places its address leads to, in the list
+// behind its own, so of two lists the first is collected first.
+const MAX_SOURCES: usize = 32
+const MAX_LISTS: usize = 12
+// How far back a value is followed through what it is made of.
+const MAX_STEPS: usize = 8
+var source_storage: [384]usize = undefined
+var source_inside: [384]usize = undefined
+var source_count: [12]usize = undefined
 
-fn addSource(storage: usize, inside: usize) -> void {
+fn sourceStorage(list: usize, index: usize) -> usize { return source_storage[list * MAX_SOURCES + index] }
+fn sourceInside(list: usize, index: usize) -> usize { return source_inside[list * MAX_SOURCES + index] }
+
+fn addSource(list: usize, storage: usize, inside: usize) -> void {
+    const first = list * MAX_SOURCES
     var index: usize = 0
-    while index < source_count {
-        if source_storage[index] == storage {
-            if source_inside[index] != inside { source_inside[index] = ANYWHERE }
+    while index < source_count[list] {
+        if source_storage[first + index] == storage {
+            if source_inside[first + index] != inside { source_inside[first + index] = ANYWHERE }
             return
         }
         index += 1
     }
-    if storage == lir.NONE || source_count == MAX_SOURCES { return }
-    source_storage[source_count] = storage
-    source_inside[source_count] = inside
-    source_count += 1
+    if storage == lir.NONE || index == MAX_SOURCES { return }
+    source_storage[first + index] = storage
+    source_inside[first + index] = inside
+    source_count[list] += 1
 }
 
 // Every storage that what a callee hands back of its `argument` may lead
 // to (HandedBack.from).
-fn collectArgument(w: *Walk, argument: usize, from: usize) -> void {
-    source_count = 0
-    if from == DIRECT { collect(w, argument) } else { collectIn(w, argument, from) }
+fn collectArgument(w: *Walk, list: usize, argument: usize, from: usize) -> void {
+    if from == DIRECT {
+        collect(w, list, argument)
+    } else {
+        source_count[list] = 0
+        collectIn(w, list, argument, from, 0, MAX_STEPS)
+    }
 }
 
-// Every storage the value may lead to: a local that is given several, and a
-// call that hands back one of several arguments, lead to all of them. The
-// value's own (storage, inside) comes first.
-fn collect(w: *Walk, value: usize) -> void {
-    source_count = 0
+// Every storage the value may lead to: a local that is given several, the
+// value of an `if`, and a call that hands back one of several arguments,
+// lead to all of them. The value's own (storage, inside) comes first.
+fn collect(w: *Walk, list: usize, value: usize) -> void {
+    source_count[list] = 0
     if value >= w.*.count || w.*.storage[value] == lir.NONE { return }
-    addSource(w.*.storage[value], w.*.inside[value])
-    collectMore(w, value, 6)
+    addSource(list, w.*.storage[value], w.*.inside[value])
+    collectMore(w, list, value, 0, MAX_STEPS)
 }
 
-fn collectMore(w: *Walk, value: usize, depth: usize) -> void {
+// (`by`: how far beyond the value.)
+fn collectMore(w: *Walk, list: usize, value: usize, by: usize, depth: usize) -> void {
     if value >= w.*.count || w.*.storage[value] == lir.NONE { return }
     const inst = lir.instAt(w.*.ir, value)
     const op = inst.*.opcode
-    if depth != 0 && (op == lir.Opcode.copy || op == lir.Opcode.cast || op == lir.Opcode.bitcast) {
-        collectMore(w, inst.*.arg0, depth - 1)
+    if depth == 0 || op == lir.Opcode.alloca || op == lir.Opcode.param {
+        addSource(list, w.*.storage[value], moved(w.*.inside[value], by))
+    } else if op == lir.Opcode.copy || op == lir.Opcode.cast || op == lir.Opcode.bitcast || op == lir.Opcode.aggregate_copy || op == lir.Opcode.addr || op == lir.Opcode.error_payload || op == lir.Opcode.error_payload_part {
+        collectMore(w, list, inst.*.arg0, by, depth - 1)
+    } else if op == lir.Opcode.gep {
+        collectMore(w, list, inst.*.arg0, moved(by, distanceOf(w, inst)), depth - 1)
+    } else if op == lir.Opcode.tuple_element {
+        const word = elementOf(w, inst.*.arg0, inst.*.arg1)
+        if word != lir.NONE { collectMore(w, list, word, by, depth - 1) }
     } else if op == lir.Opcode.load {
-        const at = w.*.storage[inst.*.arg0]
-        if !isAlloca(w, at) { return }
-        const offset = w.*.inside[inst.*.arg0]
-        var cell = w.*.first[at]
-        while cell != lir.NONE {
-            const held = cellAt(w, cell)
-            cell = held.*.next
-            if held.*.offset == offset || held.*.offset == ANYWHERE || offset == ANYWHERE { addSource(held.*.storage, held.*.inside) }
-        }
-    } else if depth != 0 && op == lir.Opcode.direct_call {
+        collectIn(w, list, inst.*.arg0, 0, by, depth - 1)
+    } else if op == lir.Opcode.direct_call {
         const label = labelOf(w, inst)
         if label == lir.NONE { return }
         var at = w.*.first[label]
         while at != lir.NONE {
-            const entry = handedAt(w, at)
-            at = entry.*.next
-            if entry.*.offset != DIRECT || entry.*.parameter >= inst.*.arg2 { continue }
-            const argument = lir.getExtra(w.*.ir, inst.*.arg1 + entry.*.parameter)
-            if argument >= w.*.count || w.*.storage[argument] == lir.NONE { continue }
-            if entry.*.from != DIRECT {
-                collectIn(w, argument, entry.*.from)
-                continue
-            }
-            addSource(w.*.storage[argument], ANYWHERE)
-            collectMore(w, argument, depth - 1)
+            const entry = handedAt(w, at).*
+            at = entry.next
+            if entry.offset != DIRECT || entry.parameter >= inst.*.arg2 { continue }
+            const argument = lir.getExtra(w.*.ir, inst.*.arg1 + entry.parameter)
+            if entry.from != DIRECT { collectIn(w, list, argument, entry.from, by, depth - 1) } else { collectMore(w, list, argument, ANYWHERE, depth - 1) }
         }
-    } else if depth == 0 || op == lir.Opcode.alloca || op == lir.Opcode.param {
-        addSource(w.*.storage[value], w.*.inside[value])
     }
 }
 
-// What the address that lies `from` bytes into what `argument` leads to
-// leads to itself, beside the storages found already.
-fn collectIn(w: *Walk, argument: usize, from: usize) -> void {
-    const at = w.*.storage[argument]
-    const offset = moved(w.*.inside[argument], from)
-    if isParameterStorage(w, at) { addSource(behindOf(w, at, offset), 0) }
-    if !isAlloca(w, at) { return }
-    var cell = w.*.first[at]
-    while cell != lir.NONE {
-        const held = cellAt(w, cell)
-        cell = held.*.next
-        if held.*.offset == offset || held.*.offset == ANYWHERE || offset == ANYWHERE { addSource(held.*.storage, held.*.inside) }
+// Every storage that the address which lies `from` bytes into what
+// `argument` leads to (each of the places it may lead to) leads to itself,
+// beside the storages found already.
+fn collectIn(w: *Walk, list: usize, argument: usize, from: usize, by: usize, depth: usize) -> void {
+    if argument >= w.*.count || w.*.storage[argument] == lir.NONE { return }
+    const places = list + 1
+    if places == MAX_LISTS { return }
+    source_count[places] = 0
+    addSource(places, w.*.storage[argument], w.*.inside[argument])
+    collectMore(w, places, argument, 0, depth)
+    var place: usize = 0
+    while place < source_count[places] {
+        const at = sourceStorage(places, place)
+        const offset = moved(sourceInside(places, place), from)
+        place += 1
+        if isParameterStorage(w, at) { addSource(list, behindOf(w, at, offset), by) }
+        if !isAlloca(w, at) { continue }
+        var cell = w.*.first[at]
+        while cell != lir.NONE {
+            const held = cellAt(w, cell)
+            cell = held.*.next
+            if held.*.offset == offset || held.*.offset == ANYWHERE || offset == ANYWHERE { addSource(list, held.*.storage, moved(held.*.inside, by)) }
+        }
     }
 }
 
-// What is read `offset` bytes into the storage of the alloca `at`, or into
-// what the parameter `at` leads to.
-fn read(w: *Walk, index: usize, at: usize, offset: usize) -> void {
-    if isParameterStorage(w, at) { give(w, index, behindOf(w, at, offset), 0) }
-    if !isAlloca(w, at) { return }
-    var cell = w.*.first[at]
-    while cell != lir.NONE {
-        const held = cellAt(w, cell)
-        cell = held.*.next
-        if held.*.offset == offset || held.*.offset == ANYWHERE || offset == ANYWHERE { give(w, index, held.*.storage, held.*.inside) }
+// What is read through the address `address`.
+fn read(w: *Walk, index: usize, address: usize) -> void {
+    source_count[0] = 0
+    collectIn(w, 0, address, 0, 0, MAX_STEPS)
+    var source: usize = 0
+    while source < source_count[0] {
+        give(w, index, sourceStorage(0, source), sourceInside(0, source))
+        source += 1
     }
 }
 
@@ -356,29 +370,41 @@ fn leadsAt(w: *Walk, type_id: usize, offset: usize, depth: usize) -> bool {
     return false
 }
 
-// The `size` bytes at `from` are copied to `to`.
+// The `size` bytes at `from` are copied to `to`, from each place the one
+// may lead to into each of the other's.
 fn copy(w: *Walk, to: usize, from: usize, size: usize) -> void {
-    if to >= w.*.count || from >= w.*.count { return }
-    const target = w.*.storage[to]
-    const source = w.*.storage[from]
+    if to >= w.*.count || from >= w.*.count || w.*.storage[to] == lir.NONE || w.*.storage[from] == lir.NONE { return }
+    collect(w, 0, to)
+    collect(w, 1, from)
+    var target: usize = 0
+    while target < source_count[0] {
+        var source: usize = 0
+        while source < source_count[1] {
+            copyBetween(w, sourceStorage(0, target), sourceInside(0, target), sourceStorage(1, source), sourceInside(1, source), size)
+            source += 1
+        }
+        target += 1
+    }
+}
+
+fn copyBetween(w: *Walk, target: usize, into: usize, source: usize, base: usize, size: usize) -> void {
     if isAlloca(w, target) && isParameterStorage(w, source) {
         const whole_type = pointedAt(w, source)
         var at: usize = 0
-        while size != ANYWHERE && w.*.inside[from] != ANYWHERE && at < size && at < 512 {
-            if leadsAt(w, whole_type, w.*.inside[from] + at, 0) { put(w, target, moved(w.*.inside[to], at), behindOf(w, source, w.*.inside[from] + at), 0) }
+        while size != ANYWHERE && base != ANYWHERE && at < size && at < 512 {
+            if leadsAt(w, whole_type, base + at, 0) { put(w, target, moved(into, at), behindOf(w, source, base + at), 0) }
             at += 8
         }
         return
     }
     if target == lir.NONE || source == lir.NONE || target == source || !isAlloca(w, target) || !isAlloca(w, source) { return }
-    const base = w.*.inside[from]
     var cell = w.*.first[source]
     while cell != lir.NONE {
         const held = cellAt(w, cell).*
         cell = held.next
         const known = held.offset != ANYWHERE && base != ANYWHERE && size != ANYWHERE
         if known && (held.offset < base || held.offset - base >= size) { continue }
-        put(w, target, if known { moved(w.*.inside[to], held.offset - base) } else { ANYWHERE }, held.storage, held.inside)
+        put(w, target, if known { moved(into, held.offset - base) } else { ANYWHERE }, held.storage, held.inside)
     }
 }
 
@@ -392,27 +418,30 @@ fn firstWord(w: *Walk, value: usize) -> usize {
     return at
 }
 
-// The word `part` of the value `value` of several words.
-fn element(w: *Walk, index: usize, value: usize, part: usize) -> void {
+// The word `part` of the value `value` of several words (lir.NONE: none
+// that is an address).
+fn elementOf(w: *Walk, value: usize, part: usize) -> usize {
     var at = value
     var steps: usize = 0
     while at < w.*.count && steps < 16 {
         const inst = lir.instAt(w.*.ir, at)
-        if inst.*.opcode == lir.Opcode.tuple_literal {
-            if part < inst.*.arg1 { giveOf(w, index, firstWord(w, lir.getExtra(w.*.ir, inst.*.arg0 + part)), 0) }
-            return
-        }
+        if inst.*.opcode == lir.Opcode.tuple_literal { return if part < inst.*.arg1 { firstWord(w, lir.getExtra(w.*.ir, inst.*.arg0 + part)) } else { lir.NONE } }
         if inst.*.opcode != lir.Opcode.copy && inst.*.opcode != lir.Opcode.cast && inst.*.opcode != lir.Opcode.bitcast { break }
         at = inst.*.arg0
         steps += 1
     }
-    if at >= w.*.count { return }
+    if at >= w.*.count { return lir.NONE }
     // (A slice's length, an error union's number: numbers.)
-    const type_id = lir.instAt(w.*.ir, at).*.typeId
-    const kind = kindOf(w, type_id)
-    if kind == types_store.Kind.slice && part != 0 { return }
-    if kind == types_store.Kind.error_union && part != 1 { return }
-    giveOf(w, index, at, 0)
+    const kind = kindOf(w, lir.instAt(w.*.ir, at).*.typeId)
+    if (kind == types_store.Kind.slice && part != 0) || (kind == types_store.Kind.error_union && part != 1) { return lir.NONE }
+    return at
+}
+
+// How far beyond its base a `gep` leads.
+fn distanceOf(w: *Walk, inst: *lir.Inst) -> usize {
+    if inst.*.arg1 >= w.*.count { return ANYWHERE }
+    const by = lir.instAt(w.*.ir, inst.*.arg1)
+    return if by.*.opcode == lir.Opcode.const_i { by.*.arg0 *% inst.*.arg2 } else { ANYWHERE }
 }
 
 fn labelOf(w: *Walk, inst: *lir.Inst) -> usize {
@@ -435,20 +464,21 @@ fn call(w: *Walk, index: usize, inst: *lir.Inst) -> void {
         if entry.*.offset == DIRECT && entry.*.from == DIRECT {
             give(w, index, w.*.storage[argument], ANYWHERE)
         } else if entry.*.offset == DIRECT {
-            source_count = 0
-            collectIn(w, argument, entry.*.from)
+            source_count[0] = 0
+            collectIn(w, 0, argument, entry.*.from, 0, MAX_STEPS)
             var source: usize = 0
-            while source < source_count {
-                give(w, index, source_storage[source], source_inside[source])
+            while source < source_count[0] {
+                give(w, index, sourceStorage(0, source), sourceInside(0, source))
                 source += 1
             }
         } else if slot {
+            const offset = entry.*.offset
             const result = lir.getExtra(w.*.ir, inst.*.arg1)
             if result < w.*.count && w.*.storage[result] != lir.NONE {
-                collectArgument(w, argument, entry.*.from)
+                collectArgument(w, 0, argument, entry.*.from)
                 var source: usize = 0
-                while source < source_count {
-                    put(w, w.*.storage[result], moved(w.*.inside[result], entry.*.offset), source_storage[source], ANYWHERE)
+                while source < source_count[0] {
+                    put(w, w.*.storage[result], moved(w.*.inside[result], offset), sourceStorage(0, source), ANYWHERE)
                     source += 1
                 }
             }
@@ -475,8 +505,7 @@ fn step(w: *Walk, index: usize) -> void {
     } else if op == lir.Opcode.copy || op == lir.Opcode.cast || op == lir.Opcode.bitcast || op == lir.Opcode.aggregate_copy || op == lir.Opcode.addr {
         if mayBeAddress(w, inst.*.typeId) || op == lir.Opcode.cast { giveOf(w, index, inst.*.arg0, 0) }
     } else if op == lir.Opcode.gep {
-        const by = if inst.*.arg1 < w.*.count { lir.instAt(w.*.ir, inst.*.arg1) } else { inst }
-        giveOf(w, index, inst.*.arg0, if by.*.opcode == lir.Opcode.const_i { by.*.arg0 *% inst.*.arg2 } else { ANYWHERE })
+        giveOf(w, index, inst.*.arg0, distanceOf(w, inst))
     } else if op == lir.Opcode.add {
         // (An address by a distance; and the distance, `a - b`, is none.)
         giveOf(w, index, inst.*.arg0, ANYWHERE)
@@ -490,20 +519,27 @@ fn step(w: *Walk, index: usize) -> void {
             part += 1
         }
     } else if op == lir.Opcode.tuple_element {
-        if mayBeAddress(w, inst.*.typeId) { element(w, index, inst.*.arg0, inst.*.arg1) }
+        if mayBeAddress(w, inst.*.typeId) { giveOf(w, index, elementOf(w, inst.*.arg0, inst.*.arg1), 0) }
     } else if op == lir.Opcode.error_payload || op == lir.Opcode.error_payload_part {
         if mayBeAddress(w, inst.*.typeId) { giveOf(w, index, inst.*.arg0, 0) }
     } else if op == lir.Opcode.load {
         if inst.*.arg0 < w.*.count && w.*.storage[inst.*.arg0] != lir.NONE && inst.*.flags & lir.FLAG_NUMBER == 0 && mayBeAddress(w, inst.*.typeId) && (inst.*.arg1 == 0 || inst.*.arg1 >= 8) {
-            read(w, index, w.*.storage[inst.*.arg0], w.*.inside[inst.*.arg0])
+            read(w, index, inst.*.arg0)
         }
     } else if op == lir.Opcode.store {
-        if inst.*.arg0 < w.*.count && inst.*.arg1 < w.*.count && isAlloca(w, w.*.storage[inst.*.arg0]) {
-            collect(w, firstWord(w, inst.*.arg1))
-            var source: usize = 0
-            while source < source_count {
-                put(w, w.*.storage[inst.*.arg0], w.*.inside[inst.*.arg0], source_storage[source], source_inside[source])
-                source += 1
+        if inst.*.arg0 < w.*.count && inst.*.arg1 < w.*.count && w.*.storage[inst.*.arg0] != lir.NONE {
+            const value = firstWord(w, inst.*.arg1)
+            if w.*.storage[value] == lir.NONE { return }
+            collect(w, 0, inst.*.arg0)
+            collect(w, 1, value)
+            var target: usize = 0
+            while target < source_count[0] {
+                var source: usize = 0
+                while source < source_count[1] {
+                    put(w, sourceStorage(0, target), sourceInside(0, target), sourceStorage(1, source), sourceInside(1, source))
+                    source += 1
+                }
+                target += 1
             }
         }
     } else if op == lir.Opcode.mem_copy {
@@ -621,15 +657,39 @@ fn given(w: *Walk, label: usize, at: usize, value: usize, offset: usize, found: 
 
 // The same of what a callee hands back of the argument `value`.
 fn givenOf(w: *Walk, label: usize, at: usize, value: usize, from: usize, offset: usize, found: *vector.Vector) -> void {
-    collectArgument(w, value, from)
+    collectArgument(w, 1, value, from)
     var frame = lir.NONE
     var source: usize = 0
-    while source < source_count {
-        hand(w, label, source_storage[source], offset)
-        if frame == lir.NONE { frame = frameOf(w, source_storage[source], 4) }
+    while source < source_count[1] {
+        hand(w, label, sourceStorage(1, source), offset)
+        if frame == lir.NONE { frame = frameOf(w, sourceStorage(1, source), 4) }
         source += 1
     }
     note(w, found, at, frame)
+}
+
+// The `mem_copy` at `index` writes the caller's storage for the result,
+// from `base` bytes into `source`.
+fn resultCopied(w: *Walk, label: usize, index: usize, source: usize, base: usize, found: *vector.Vector) -> void {
+    const inst = lir.instAt(w.*.ir, index)
+    if isParameterStorage(w, source) && base != ANYWHERE && inst.*.arg2 != ANYWHERE {
+        const whole_type = pointedAt(w, source)
+        var word: usize = 0
+        while word < inst.*.arg2 && word < 512 {
+            if leadsAt(w, whole_type, base + word, 0) { hand(w, label, behindOf(w, source, base + word), moved(w.*.inside[inst.*.arg0], word)) }
+            word += 8
+        }
+    }
+    if source == lir.NONE || !isAlloca(w, source) { return }
+    var cell = w.*.first[source]
+    while cell != lir.NONE {
+        const held = cellAt(w, cell).*
+        cell = held.next
+        const known = held.offset != ANYWHERE && base != ANYWHERE
+        if known && (held.offset < base || held.offset - base >= inst.*.arg2) { continue }
+        hand(w, label, held.storage, if known { moved(w.*.inside[inst.*.arg0], held.offset - base) } else { ANYWHERE })
+        note(w, found, index, frameOf(w, held.storage, 4))
+    }
 }
 
 // What the instruction gives the caller: the operand of a return, and what
@@ -653,25 +713,11 @@ fn results(w: *Walk, label: usize, index: usize, found: *vector.Vector) -> void 
         if inst.*.arg0 < w.*.count && isResultSlot(w, w.*.storage[inst.*.arg0]) { given(w, label, index, firstWord(w, inst.*.arg1), w.*.inside[inst.*.arg0], found) }
     } else if op == lir.Opcode.mem_copy {
         if inst.*.arg0 >= w.*.count || inst.*.arg1 >= w.*.count || !isResultSlot(w, w.*.storage[inst.*.arg0]) { return }
-        const source = w.*.storage[inst.*.arg1]
-        const base = w.*.inside[inst.*.arg1]
-        if isParameterStorage(w, source) && base != ANYWHERE && inst.*.arg2 != ANYWHERE {
-            const whole_type = pointedAt(w, source)
-            var word: usize = 0
-            while word < inst.*.arg2 && word < 512 {
-                if leadsAt(w, whole_type, base + word, 0) { hand(w, label, behindOf(w, source, base + word), moved(w.*.inside[inst.*.arg0], word)) }
-                word += 8
-            }
-        }
-        if source == lir.NONE || !isAlloca(w, source) { return }
-        var cell = w.*.first[source]
-        while cell != lir.NONE {
-            const held = cellAt(w, cell).*
-            cell = held.next
-            const known = held.offset != ANYWHERE && base != ANYWHERE
-            if known && (held.offset < base || held.offset - base >= inst.*.arg2) { continue }
-            hand(w, label, held.storage, if known { moved(w.*.inside[inst.*.arg0], held.offset - base) } else { ANYWHERE })
-            note(w, found, index, frameOf(w, held.storage, 4))
+        collect(w, 0, inst.*.arg1)
+        var from: usize = 0
+        while from < source_count[0] {
+            resultCopied(w, label, index, sourceStorage(0, from), sourceInside(0, from), found)
+            from += 1
         }
     } else if op == lir.Opcode.direct_call && inst.*.flags & lir.FLAG_RETURN_SLOT != 0 {
         const target = labelOf(w, inst)
