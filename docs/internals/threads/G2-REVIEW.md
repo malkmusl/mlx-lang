@@ -1303,7 +1303,7 @@ The rule (SMART-THREADS.md 4.4 "28.", LANG's L12a): the capture table's
 second row takes a LOCAL value when it is a `const` borrow of an owner.
 Read as the plan writes it, "in the borrow walk's existing form", the rule
 had ten holes. Each question below was asked before the row was built,
-with a program for it in `tests/threads/view_probes.txt` (69 programs; the
+with a program for it in `tests/threads/view_probes.txt` (77 programs; the
 suite `tests/run_borrows.sh` compiles and runs them at two levels), and the
 longer ones in `task_reads_list_runtime`, `view_captures_runtime`,
 `e6008_capture_view`, `e7006_capture_view` and `e7006_capture_given_view`.
@@ -1386,9 +1386,18 @@ into `frozen`, and what is made from `text` leads there too, so the walk
 puts the owner in its place. Not so `&text`: that is the address of the
 variable, and of one declared in the scope's body the slot is used again by
 the next turn of a loop and gone when the body ends. Half of 64 tasks read
-the next turn's text through it. A view whose own address is taken counts
-as a root beside the owner it leads to. Probes `root_is_the_view_itself`,
-`root_is_an_optional_view`, `root_is_a_view_outside`.
+the next turn's text through it. The same holds for what is no plain view:
+a `@shared` word whose value is a view, and an owner that was made from one
+(`Meter.init(&total)`), whose methods show what lies in the owner itself.
+So a value says of each binding it was made from whether it may lead into
+that binding's own place (`borrows.Value.places`): `&text` and
+`meter.place()` do, `text[1..]` and `meter.total` do not. Where it may, the
+binding counts as a root beside the owner it leads to, for a task's
+capture, for a thread's, and for what is given along with a scope. Probes
+`root_is_the_view_itself`, `root_is_an_optional_view`,
+`root_is_a_view_outside`, `root_is_a_word_*`,
+`root_is_an_owner_that_holds_a_view`, `view_out_of_an_owner_that_holds_it`,
+`view_beside_its_address`.
 
 ### The rest of the list
 
