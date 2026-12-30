@@ -124,6 +124,17 @@ for source in "$tests"/diagnostics/*.c; do
 done
 echo "ok   ${#diagnosed[@]} programs refused with their messages: ${diagnosed[*]}"
 
+# GCC vector types (compiler/cc/vector.mlx): an operation SSE2 has is
+# its packed instruction (paddd, mulps, pcmpgtw xmm0 <- xmm1), and lane
+# by lane, with none of them, under MLX_CC_VECTOR_LANES=1.
+"$cc" -c -o "$work/vectorpacked.o" "$tests/vectorpacked.c" || fail "vectorpacked.c does not compile"
+MLX_CC_VECTOR_LANES=1 "$cc" -c -o "$work/vectorlanes.o" "$tests/vectorpacked.c" || fail "vectorpacked.c does not compile lane by lane"
+for bytes in '\x66\x0f\xfe\xc1' '\x0f\x59\xc1' '\x66\x0f\x65[\xc1\xc8]'; do
+    LC_ALL=C grep -qaP "$bytes" "$work/vectorpacked.o" || fail "vectorpacked: the packed instruction $bytes is not in the object"
+    ! LC_ALL=C grep -qaP "$bytes" "$work/vectorlanes.o" || fail "vectorpacked: MLX_CC_VECTOR_LANES=1 still packs ($bytes)"
+done
+echo "ok   vectorpacked: a vector's +, * and > are paddd, mulps and pcmpgtw; lane by lane with MLX_CC_VECTOR_LANES=1"
+
 # libpas's configuration: built on the stack at every call before
 # (12 µs an allocation in bmalloc), now folded into its fields' values.
 MLX_CC_LIR_TRACE=1 "$cc" -c -o "$work/pasconfig.o" "$tests/pasconfig.c" 2> "$work/pasconfig.trace" || fail "pasconfig.c does not compile with the LIR trace"

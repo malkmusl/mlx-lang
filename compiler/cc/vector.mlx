@@ -1,0 +1,563 @@
+// GCC's vector types (`T __attribute__((vector_size(N)))`): N bytes of
+// lanes of the integer or floating type T, with the operators applied
+// lane by lane (+ - * / % & | ^ << >>, the comparisons, which give a
+// vector of signed integers with -1 where they hold, unary - ~ !), a
+// scalar operand spread over the lanes, `v[i]` a lane, and a cast to a
+// vector or an integer of the same size the same bytes.
+//
+// A vector type is a struct of one member, the array of its lanes
+// (types.isVector marks it), so a vector is copied, passed, returned and
+// initialized as that struct is (`V v = {1, 2, 3, 4}`), lives in memory
+// like any aggregate, and a memcpy or a union sees its bytes. One type
+// is made for each element type and size (two typedefs of `float` by 16
+// bytes are the same type); in mangled names it is `Dv4_f`.
+//
+// An operator is read here, where the parser has its operands, into
+// what the rest of the compiler knows already: the operands by their
+// addresses (an rvalue in a temporary), and
+// - where SSE2 has the instruction: one ASM_FIXED node (builtins.mlx,
+//   what `__builtin_mlxcc_asm` makes: the intrinsics headers' own form),
+//   per 16 bytes the two operands loaded into xmm0 and xmm1, the packed
+//   instruction, the result stored. An operand is loaded as its two
+//   eightbytes (movq, movhps), not with one 16-byte load, for the
+//   reason <emmintrin.h> gives: a vector is copied as two words, and a
+//   16-byte load of two 8-byte stores still in flight is not forwarded;
+// - else (8-bit and 64-bit multiplications and shifts, integer
+//   divisions, 64-bit comparisons, shifts by a vector, vectors of 1 or 2
+//   bytes) the lanes one by one, as C computes `(T)(a[i] op b[i])`.
+// An ASM_FIXED node is an `external` instruction to the optimizer: a
+// barrier, and its operands' addresses are taken, so a vector's place is
+// never promoted to a register or split into its lanes.
+//
+// Not there: `c ? a : b` with a vector condition, ++ and --, implicit
+// conversions between vector types (GCC's -flax-vector-conversions),
+// __builtin_shuffle, __builtin_shufflevector and __builtin_convertvector.
+// A vector of more than 16 bytes is aligned to 16, not to its size as
+// GCC aligns it (no object file made here meets one of GCC's with such
+// a type in a struct or a parameter).
+const base = @import("./base.mlx")
+const tokens = @import("./tokens.mlx")
+const types = @import("./types.mlx")
+const ast = @import("./ast.mlx")
+const typing = @import("./typing.mlx")
+const expr = @import("./expr.mlx")
+const builtins = @import("./builtins.mlx")
+
+// MLX_CC_VECTOR_LANES (main.mlx): every operator lane by lane, no packed
+// instruction, to tell a wrong instruction from a wrong program.
+pub var lanesOnly: bool = false // (per run)
+
+// The vector types made: cells of (element type, bytes, type, next).
+var made: usize = 0
+var lanesName: u32 = 0
+
+pub fn isVector(ty: usize) -> bool { return ty != 0 && types.isVector(ty) }
+
+// The type of a vector's lanes, and how many it has.
+pub fn elementOf(ty: usize) -> usize { return types.baseOf(types.member(types.at(ty).*.members).*.ty) }
+pub fn laneCount(ty: usize) -> i64 { return types.at(types.member(types.at(ty).*.members).*.ty).*.arrayLength }
+
+fn plain(ty: usize) -> usize { return types.unqualified(types.referenced(ty)) }
+
+// Whether the expression `n` (typed) is a vector.
+fn vectorNode(n: usize) -> bool { return isVector(plain(ast.typeOf(n))) }
+
+// Whether `ty` can be a vector's element: an integer of 1, 2, 4 or 8
+// bytes (no bool, no enum, no _BitInt), a float or a double.
+fn elementType(ty: usize) -> bool {
+    const k = types.kind(ty)
+    if k == types.FLOAT || k == types.DOUBLE { return true }
+    if types.isBitPrecise(ty) || types.isMemberPointer(ty) { return false }
+    return k == types.CHAR || k == types.SHORT || k == types.INT || k == types.LONG
+}
+
+// `element __attribute__((vector_size(bytes)))`: the vector type (the
+// one made before for the same element and size), const or volatile as
+// the element is. A template's parameter stays what it is: the template
+// is read again with its argument.
+pub fn of(element: usize, bytes: i64, token: usize) -> usize {
+    if types.kind(element) == types.TPARAM { return element }
+    const e = types.unqualified(element)
+    if !elementType(e) { tokens.errorAt(token, "vector_size needs an integer or floating type of 1, 2, 4 or 8 bytes") }
+    const width = types.size(e)
+    if bytes < width || bytes > 4096 || bytes & (bytes - 1) != 0 { tokens.errorAt(token, "vector_size needs a power of two that holds whole elements") }
+    var ty: usize = 0
+    var cell = made
+    while cell != 0 {
+        if base.getWord(cell + 8) == @intCast(usize, bytes) && types.sameType(base.getWord(cell), e) { ty = base.getWord(cell + 16) }
+        cell = base.getWord(cell + 24)
+    }
+    if ty == 0 {
+        if lanesName == 0 { lanesName = base.intern("__mlxcc_lanes") }
+        ty = types.structType()
+        const m = types.newMember(types.arrayOf(e, bytes / width), lanesName, token)
+        types.at(ty).*.members = m
+        types.at(ty).*.size = bytes
+        types.at(ty).*.alignment = if bytes > 16 { 16 } else { bytes }
+        types.at(ty).*.incomplete = false
+        types.markVector(ty)
+        const mark = base.buildMark()
+        base.append("__vector_")
+        base.appendDecimal(@intCast(u64, bytes))
+        base.append("_")
+        base.append(if types.kind(e) == types.FLOAT { "f" } else if types.kind(e) == types.DOUBLE { "d" } else if types.isUnsigned(e) { "u" } else { "i" })
+        base.appendDecimal(@intCast(u64, width))
+        types.at(ty).*.name = base.internBuilt(mark)
+        const fresh = base.alloc(32)
+        base.putWord(fresh, e)
+        base.putWord(fresh + 8, @intCast(usize, bytes))
+        base.putWord(fresh + 16, ty)
+        base.putWord(fresh + 24, made)
+        made = fresh
+    }
+    if types.isVolatile(element) { ty = types.volatileOf(ty) }
+    if types.isConst(element) { ty = types.constOf(ty) }
+    return ty
+}
+
+// The signed integer type as wide as `element` (a comparison's lanes).
+fn maskElement(element: usize) -> usize {
+    const width = types.size(element)
+    if width == 1 { return types.scharOf() }
+    if width == 2 { return types.shortOf() }
+    if width == 4 { return types.intOf() }
+    return if types.at(element).*.longLong { types.longLongOf() } else { types.longOf() }
+}
+
+fn variable(o: usize, token: usize) -> usize {
+    const n = ast.variableNode(o, token)
+    typing.addType(n)
+    return n
+}
+
+fn comma(first: usize, second: usize, token: usize) -> usize {
+    if first == 0 { return second }
+    return ast.binary(ast.COMMA, first, second, token)
+}
+
+// The array of the lanes of the vector `n`.
+pub fn lanes(n: usize, token: usize) -> usize {
+    typing.addType(n)
+    const m = ast.unary(ast.MEMBER, n, token)
+    ast.node(m).*.member = types.at(plain(ast.typeOf(n))).*.members
+    return m
+}
+
+// Lane `index` of the vector object `o`.
+fn lane(o: usize, index: i64, token: usize) -> usize {
+    return ast.unary(ast.DEREF, expr.newAdd(lanes(variable(o, token), token), ast.number(index, token), token), token)
+}
+
+// Whether `n` names an object that can be read again as it is: a
+// variable, not volatile.
+fn plainVariable(n: usize) -> bool {
+    return ast.kindOf(n) == ast.VAR && !ast.obj(ast.node(n).*.variable).*.isFunction && !types.isVolatile(ast.typeOf(n)) && !types.isReference(ast.typeOf(n))
+}
+
+// The steps before an operator's own: assignments to temporaries, in
+// the order made.
+var before: usize = 0
+
+// The vector `n` in an object to read lanes of: the variable it names,
+// or a temporary it is copied to first.
+fn held(n: usize, token: usize) -> usize {
+    if plainVariable(n) { return ast.node(n).*.variable }
+    const o = typing.temporaryOf(plain(ast.typeOf(n)), token)
+    before = comma(before, ast.binary(ast.ASSIGN, variable(o, token), n, token), token)
+    return o
+}
+
+// The address of the vector `n`, an unsigned long: of the object it
+// names, or of a temporary it is copied to first.
+fn addressOf(n: usize, token: usize) -> usize {
+    var place = n
+    if !typing.isLvalue(n) || types.isVolatile(ast.typeOf(n)) { place = variable(held(n, token), token) }
+    return typing.cast(ast.unary(ast.ADDR, place, token), types.ulongOf())
+}
+
+// The scalar `n` spread over the lanes of a vector of type `ty`: by the
+// instructions that do it (a vector of 4 bytes or more), so that what
+// reads the vector next is not held up behind stores of single lanes;
+// else lane by lane.
+fn spread(n: usize, ty: usize, token: usize) -> usize {
+    const element = elementOf(ty)
+    const width = types.size(element)
+    const bytes = types.size(ty)
+    const value = typing.temporaryOf(element, token)
+    before = comma(before, ast.binary(ast.ASSIGN, variable(value, token), typing.cast(n, element), token), token)
+    const o = typing.temporaryOf(ty, token)
+    if lanesOnly || bytes < 4 || bytes > 256 {
+        var index: i64 = 0
+        while index < laneCount(ty) {
+            before = comma(before, ast.binary(ast.ASSIGN, lane(o, index, token), variable(value, token), token), token)
+            index += 1
+        }
+        return variable(o, token)
+    }
+    const mark = base.buildMark()
+    if width == 1 { base.append("movzbl (%rsi), %eax\nmovd %eax, %xmm0\npunpcklbw %xmm0, %xmm0\npunpcklwd %xmm0, %xmm0\npshufd $0, %xmm0, %xmm0\n") }
+    if width == 2 { base.append("movzwl (%rsi), %eax\nmovd %eax, %xmm0\npunpcklwd %xmm0, %xmm0\npshufd $0, %xmm0, %xmm0\n") }
+    if width == 4 { base.append("movd (%rsi), %xmm0\npshufd $0, %xmm0, %xmm0\n") }
+    if width == 8 { base.append("movq (%rsi), %xmm0\npunpcklqdq %xmm0, %xmm0\n") }
+    const chunk: i64 = if bytes >= 16 { 16 } else { bytes }
+    var offset: i64 = 0
+    while offset < bytes {
+        appendStore(chunk, offset)
+        offset += chunk
+    }
+    const address = typing.cast(ast.unary(ast.ADDR, variable(o, token), token), types.ulongOf())
+    const from = typing.cast(ast.unary(ast.ADDR, variable(value, token), token), types.ulongOf())
+    before = comma(before, builtins.fixedAsmNode(base.keepBuilt(mark), address, from, 0, token), token)
+    return variable(o, token)
+}
+
+// --- the packed instructions ---
+
+const BINARY: u8 = 0
+const SHIFT: u8 = 1
+const UNARY: u8 = 2
+
+fn suffix(width: i64) -> []const u8 {
+    if width == 1 { return "b" }
+    if width == 2 { return "w" }
+    if width == 4 { return "d" }
+    return "q"
+}
+
+// xmm0 inverted (xmm3 used).
+const INVERT: []const u8 = "pcmpeqd %xmm3, %xmm3\npxor %xmm3, %xmm0\n"
+
+// The sign bits of lanes `width` bytes wide in xmm2.
+fn signBits(width: i64) -> []const u8 {
+    if width == 1 { return "pcmpeqd %xmm2, %xmm2\npsllw $7, %xmm2\npacksswb %xmm2, %xmm2\n" }
+    if width == 2 { return "pcmpeqd %xmm2, %xmm2\npsllw $15, %xmm2\n" }
+    return "pcmpeqd %xmm2, %xmm2\npslld $31, %xmm2\n"
+}
+
+fn three(a: []const u8, b: []const u8, c: []const u8) -> []const u8 { return base.join(a, base.join(b, c)) }
+
+// The instructions of `kind` over lanes of type `element`: xmm0 op xmm1
+// into xmm0 (a shift's count is in xmm1's low quadword; a unary
+// operator has xmm0 alone); xmm2 and xmm3 are free. Empty when SSE2 has
+// none.
+fn instructions(kind: u8, form: u8, element: usize) -> []const u8 {
+    const width = types.size(element)
+    const k = types.kind(element)
+    const s = suffix(width)
+    if k == types.FLOAT || k == types.DOUBLE {
+        const p = if k == types.FLOAT { "ps" } else { "pd" }
+        if form == SHIFT { return "" }
+        if form == UNARY {
+            // (The sign bit turned: 0 - x would make +0 of +0.)
+            if kind == ast.NEG { return three("pcmpeqd %xmm1, %xmm1\n", if k == types.FLOAT { "pslld $31, %xmm1\nxor" } else { "psllq $63, %xmm1\nxor" }, base.join(p, " %xmm1, %xmm0\n")) }
+            if kind == ast.NOT { return three("xorps %xmm1, %xmm1\ncmpeq", p, " %xmm1, %xmm0\n") }
+            return ""
+        }
+        if kind == ast.ADD { return three("add", p, " %xmm1, %xmm0\n") }
+        if kind == ast.SUB { return three("sub", p, " %xmm1, %xmm0\n") }
+        if kind == ast.MUL { return three("mul", p, " %xmm1, %xmm0\n") }
+        if kind == ast.DIV { return three("div", p, " %xmm1, %xmm0\n") }
+        // (Ordered but for !=, as C's comparisons are: a NaN is equal to
+        // and less than nothing.)
+        if kind == ast.EQ { return three("cmpeq", p, " %xmm1, %xmm0\n") }
+        if kind == ast.NE { return three("cmpneq", p, " %xmm1, %xmm0\n") }
+        if kind == ast.LT { return three("cmplt", p, " %xmm1, %xmm0\n") }
+        if kind == ast.LE { return three("cmple", p, " %xmm1, %xmm0\n") }
+        return ""
+    }
+    const unsigned = types.isUnsigned(element)
+    if form == UNARY {
+        if kind == ast.NEG { return three("pxor %xmm1, %xmm1\npsub", s, " %xmm0, %xmm1\nmovdqa %xmm1, %xmm0\n") }
+        if kind == ast.BITNOT { return INVERT }
+        if kind == ast.NOT && width != 8 { return three("pxor %xmm1, %xmm1\npcmpeq", s, " %xmm1, %xmm0\n") }
+        return ""
+    }
+    if form == SHIFT {
+        if width == 1 { return "" }
+        if kind == ast.SHL { return three("psll", s, " %xmm1, %xmm0\n") }
+        if unsigned { return three("psrl", s, " %xmm1, %xmm0\n") }
+        if width == 8 { return "" }
+        return three("psra", s, " %xmm1, %xmm0\n")
+    }
+    if kind == ast.ADD { return three("padd", s, " %xmm1, %xmm0\n") }
+    if kind == ast.SUB { return three("psub", s, " %xmm1, %xmm0\n") }
+    if kind == ast.BITAND { return "pand %xmm1, %xmm0\n" }
+    if kind == ast.BITOR { return "por %xmm1, %xmm0\n" }
+    if kind == ast.BITXOR { return "pxor %xmm1, %xmm0\n" }
+    if kind == ast.MUL {
+        if width == 2 { return "pmullw %xmm1, %xmm0\n" }
+        // The low halves of the four products: lanes 0 and 2, then 1 and
+        // 3, by the 64-bit multiplication, and together again.
+        if width == 4 { return "movdqa %xmm0, %xmm2\npmuludq %xmm1, %xmm0\npsrlq $32, %xmm2\npsrlq $32, %xmm1\npmuludq %xmm1, %xmm2\npshufd $8, %xmm0, %xmm0\npshufd $8, %xmm2, %xmm2\npunpckldq %xmm2, %xmm0\n" }
+        return ""
+    }
+    if width == 8 { return "" }
+    if kind == ast.EQ { return three("pcmpeq", s, " %xmm1, %xmm0\n") }
+    if kind == ast.NE { return three(three("pcmpeq", s, " %xmm1, %xmm0\n"), INVERT, "") }
+    if kind == ast.LT || kind == ast.LE {
+        // (Unsigned lanes compared as signed ones with the sign bits
+        // turned.)
+        const turned = if unsigned { three(signBits(width), "pxor %xmm2, %xmm0\n", "pxor %xmm2, %xmm1\n") } else { "" }
+        // a < b is b > a; a <= b is not a > b.
+        if kind == ast.LT { return three(turned, three("pcmpgt", s, " %xmm0, %xmm1\n"), "movdqa %xmm1, %xmm0\n") }
+        return three(turned, three("pcmpgt", s, " %xmm1, %xmm0\n"), INVERT)
+    }
+    return ""
+}
+
+fn appendOffset(offset: i64) -> void {
+    if offset != 0 { base.appendDecimal(@intCast(u64, offset)) }
+}
+
+// `chunk` bytes at `offset` of what `pointer` points to, into `register`.
+fn appendLoad(chunk: i64, offset: i64, pointer: []const u8, register: []const u8) -> void {
+    base.append(if chunk == 4 { "movd " } else { "movq " })
+    appendOffset(offset)
+    base.append(pointer)
+    base.append(", ")
+    base.append(register)
+    base.append("\n")
+    if chunk == 16 {
+        base.append("movhps ")
+        base.appendDecimal(@intCast(u64, offset + 8))
+        base.append(pointer)
+        base.append(", ")
+        base.append(register)
+        base.append("\n")
+    }
+}
+
+// xmm0's first `chunk` bytes to `offset` of what rdi points to.
+fn appendStore(chunk: i64, offset: i64) -> void {
+    base.append(if chunk == 16 { "movups %xmm0, " } else if chunk == 8 { "movq %xmm0, " } else { "movd %xmm0, " })
+    appendOffset(offset)
+    base.append("(%rdi)\n")
+}
+
+// Whether a vector of `bytes` bytes of lanes of type `element` is
+// computed by the instructions `body` (packedNode).
+fn packable(body: []const u8, element: usize, bytes: i64) -> bool {
+    return body.length != 0 && !lanesOnly && bytes >= 4 && bytes <= 256 && types.size(element) <= bytes
+}
+
+// The ASM_FIXED node of `body` over a vector of `bytes` bytes of lanes
+// of type `element`: the result's address in rdi, the first operand's in
+// rsi, the second's (or a shift's count, a value) in rdx.
+fn packedNode(body: []const u8, form: u8, isDivision: bool, element: usize, bytes: i64, result: usize, a: usize, b: usize, token: usize) -> usize {
+    const chunk: i64 = if bytes >= 16 { 16 } else { bytes }
+    const mark = base.buildMark()
+    var offset: i64 = 0
+    while offset < bytes {
+        appendLoad(chunk, offset, "(%rsi)", "%xmm0")
+        if form == BINARY { appendLoad(chunk, offset, "(%rdx)", "%xmm1") }
+        if form == SHIFT { base.append("movd %edx, %xmm1\n") }
+        if isDivision && chunk < 16 {
+            // (The lanes beyond the vector divide what the first ones
+            // do: nothing of their own is raised in the MXCSR.)
+            base.append(if chunk == 8 { "movlhps %xmm0, %xmm0\nmovlhps %xmm1, %xmm1\n" } else { "shufps $0, %xmm0, %xmm0\nshufps $0, %xmm1, %xmm1\n" })
+        }
+        base.append(body)
+        appendStore(chunk, offset)
+        offset += chunk
+    }
+    return builtins.fixedAsmNode(base.keepBuilt(mark), result, a, b, token)
+}
+
+// --- the operators ---
+
+fn isComparison(kind: u8) -> bool { return kind == ast.EQ || kind == ast.NE || kind == ast.LT || kind == ast.LE }
+
+// `value` (a scalar expression of the lanes' computation) as a lane of
+// type `element`; a comparison's or a `!`'s 0 or 1 as 0 or -1.
+fn asLane(value: usize, truth: bool, element: usize, token: usize) -> usize {
+    if !truth { return typing.cast(value, element) }
+    return typing.cast(ast.unary(ast.NEG, typing.cast(value, types.intOf()), token), element)
+}
+
+fn finish(steps: usize, result: usize, token: usize) -> usize {
+    const n = comma(steps, variable(result, token), token)
+    typing.addType(n)
+    return n
+}
+
+// `lhs op rhs` when one of them is a vector (both typed): the result, a
+// temporary of the vector type (of signed integers for a comparison); 0
+// when neither is one.
+pub fn binary(kind: u8, op: []const u8, lhs: usize, rhs: usize, token: usize) -> usize {
+    typing.addType(lhs)
+    typing.addType(rhs)
+    const lv = vectorNode(lhs)
+    const rv = vectorNode(rhs)
+    if !lv && !rv { return 0 }
+    const outer = before
+    before = 0
+    const isShift = kind == ast.SHL || kind == ast.SHR
+    const ty = plain(ast.typeOf(if lv { lhs } else { rhs }))
+    const element = elementOf(ty)
+    const floating = types.isFloat(element)
+    if kind == ast.LOGAND || kind == ast.LOGOR || (floating && (kind == ast.MOD || kind == ast.BITAND || kind == ast.BITOR || kind == ast.BITXOR || isShift)) || (isShift && !lv) {
+        tokens.errorAt(token, base.join(base.join("no operator", op), " for these vector operands"))
+    }
+    var left = lhs
+    var right = rhs
+    // A shift by one count for every lane keeps the count a scalar.
+    const byCount = isShift && !rv
+    if lv && rv {
+        const other = plain(ast.typeOf(rhs))
+        // (Lanes of the same size and number: GCC takes the left
+        // operand's type for signed against unsigned lanes.)
+        if other != ty && (types.size(other) != types.size(ty) || laneCount(other) != laneCount(ty) || types.isFloat(elementOf(other)) != floating) {
+            tokens.errorAt(token, base.join(base.join("operator", op), " on vectors of different types"))
+        }
+    } else if !byCount {
+        const scalar = if lv { rhs } else { lhs }
+        if !types.isNumeric(plain(ast.typeOf(scalar))) { tokens.errorAt(token, base.join(base.join("no operator", op), " for a vector and this operand")) }
+        if lv { right = spread(rhs, ty, token) } else { left = spread(lhs, ty, token) }
+    }
+    const resultType = if isComparison(kind) { of(maskElement(element), types.size(ty), token) } else { ty }
+    const result = typing.temporaryOf(resultType, token)
+    const body = instructions(kind, if byCount { SHIFT } else { BINARY }, element)
+    var steps: usize = 0
+    if packable(body, element, types.size(ty)) && !(isShift && !byCount) {
+        const a = addressOf(left, token)
+        const b = if byCount { typing.cast(right, types.ulongOf()) } else { addressOf(right, token) }
+        const done = packedNode(body, if byCount { SHIFT } else { BINARY }, kind == ast.DIV, element, types.size(ty), typing.cast(ast.unary(ast.ADDR, variable(result, token), token), types.ulongOf()), a, b, token)
+        steps = comma(before, done, token)
+    } else {
+        const a = held(left, token)
+        var count: usize = 0
+        var b: usize = 0
+        if byCount {
+            count = typing.temporaryOf(types.intOf(), token)
+            before = comma(before, ast.binary(ast.ASSIGN, variable(count, token), typing.cast(right, types.intOf()), token), token)
+        } else {
+            b = held(right, token)
+        }
+        steps = before
+        var index: i64 = 0
+        while index < laneCount(ty) {
+            const second = if byCount { variable(count, token) } else { lane(b, index, token) }
+            const value = ast.binary(kind, lane(a, index, token), second, token)
+            steps = comma(steps, ast.binary(ast.ASSIGN, lane(result, index, token), asLane(value, isComparison(kind), elementOf(resultType), token), token), token)
+            index += 1
+        }
+    }
+    before = outer
+    return finish(steps, result, token)
+}
+
+// `op operand` (-, ~, !) when the operand (typed) is a vector; 0 when it
+// is none.
+pub fn unary(kind: u8, op: []const u8, operand: usize, token: usize) -> usize {
+    typing.addType(operand)
+    if !vectorNode(operand) { return 0 }
+    if kind != ast.NEG && kind != ast.BITNOT && kind != ast.NOT { return 0 }
+    const outer = before
+    before = 0
+    const ty = plain(ast.typeOf(operand))
+    const element = elementOf(ty)
+    if kind == ast.BITNOT && types.isFloat(element) { tokens.errorAt(token, base.join(base.join("no operator", op), " for this vector operand")) }
+    const resultType = if kind == ast.NOT { of(maskElement(element), types.size(ty), token) } else { ty }
+    const result = typing.temporaryOf(resultType, token)
+    const body = instructions(kind, UNARY, element)
+    var steps: usize = 0
+    if packable(body, element, types.size(ty)) {
+        const a = addressOf(operand, token)
+        const done = packedNode(body, UNARY, false, element, types.size(ty), typing.cast(ast.unary(ast.ADDR, variable(result, token), token), types.ulongOf()), a, 0, token)
+        steps = comma(before, done, token)
+    } else {
+        const a = held(operand, token)
+        steps = before
+        var index: i64 = 0
+        while index < laneCount(ty) {
+            const value = ast.unary(kind, lane(a, index, token), token)
+            steps = comma(steps, ast.binary(ast.ASSIGN, lane(result, index, token), asLane(value, kind == ast.NOT, elementOf(resultType), token), token), token)
+            index += 1
+        }
+    }
+    before = outer
+    return finish(steps, result, token)
+}
+
+// `lhs op= rhs` when lhs (typed) is a vector: `p = &lhs, *p = *p op rhs`;
+// 0 when it is none.
+pub fn compound(kind: u8, op: []const u8, lhs: usize, rhs: usize, token: usize) -> usize {
+    typing.addType(lhs)
+    if !vectorNode(lhs) { return 0 }
+    const ty = plain(ast.typeOf(lhs))
+    const p = typing.temporaryOf(types.pointerTo(ty), token)
+    const first = ast.binary(ast.ASSIGN, variable(p, token), ast.unary(ast.ADDR, lhs, token), token)
+    const value = binary(kind, op, ast.unary(ast.DEREF, variable(p, token), token), rhs, token)
+    if plain(ast.typeOf(value)) != ty { tokens.errorAt(token, base.join(base.join("operator", op), " gives another vector type than the one assigned")) }
+    const second = ast.binary(ast.ASSIGN, ast.unary(ast.DEREF, variable(p, token), token), value, token)
+    const n = ast.binary(ast.COMMA, first, second, token)
+    typing.addType(n)
+    return n
+}
+
+// `++A`, `--A` (the new value) and `A++`, `A--` (the old one) of a
+// vector (typed here): `addend` to every lane; 0 when `n` is not one.
+pub fn increment(n: usize, addend: i64, after: bool, token: usize) -> usize {
+    typing.addType(n)
+    if !vectorNode(n) { return 0 }
+    const ty = plain(ast.typeOf(n))
+    const kind: u8 = if addend < 0 { ast.SUB } else { ast.ADD }
+    const op = if addend < 0 { "-" } else { "+" }
+    if !after { return compound(kind, op, n, ast.number(1, token), token) }
+    const p = typing.temporaryOf(types.pointerTo(ty), token)
+    const old = typing.temporaryOf(ty, token)
+    const first = ast.binary(ast.ASSIGN, variable(p, token), ast.unary(ast.ADDR, n, token), token)
+    const second = ast.binary(ast.ASSIGN, variable(old, token), ast.unary(ast.DEREF, variable(p, token), token), token)
+    const value = binary(kind, op, variable(old, token), ast.number(1, token), token)
+    const third = ast.binary(ast.ASSIGN, ast.unary(ast.DEREF, variable(p, token), token), value, token)
+    const all = comma(comma(comma(first, second, token), third, token), variable(old, token), token)
+    typing.addType(all)
+    return all
+}
+
+// A vector (typed here) where a scalar is asked for (`?:`'s condition,
+// which GCC selects lanes by in C++ only): an error.
+pub fn refuseCondition(n: usize, token: usize) -> void {
+    typing.addType(n)
+    if vectorNode(n) { tokens.errorAt(token, "a vector is used where a scalar is required (select lanes with & and |)") }
+}
+
+// Whether a value of type `ty` is the same bytes as a vector's of its
+// size: another vector, or an integer.
+fn reinterpreted(ty: usize) -> bool {
+    return isVector(ty) || (types.isInteger(ty) && !types.isWide(ty) && types.kind(ty) != types.BOOL && types.kind(ty) != types.ENUM)
+}
+
+// `(ty)operand` when the operand (typed) or `ty` is a vector: the
+// operand's bytes as a `ty` of the same size; 0 when neither is one.
+pub fn cast(operand: usize, ty: usize, token: usize) -> usize {
+    typing.addType(operand)
+    const from = plain(ast.typeOf(operand))
+    const to = types.unqualified(ty)
+    if types.isReference(ty) || (!isVector(from) && !isVector(to)) { return 0 }
+    if from == to { return operand }
+    if types.kind(to) == types.VOID { return 0 }
+    if !reinterpreted(from) || !reinterpreted(to) || types.size(from) != types.size(to) { tokens.errorAt(token, "a vector is cast to a vector or an integer of its size only") }
+    var place = operand
+    var first: usize = 0
+    if !typing.isLvalue(operand) || types.isVolatile(ast.typeOf(operand)) {
+        const o = typing.temporaryOf(from, token)
+        first = ast.binary(ast.ASSIGN, variable(o, token), operand, token)
+        place = variable(o, token)
+    }
+    // (Into a temporary of its own: the result is a value, not the
+    // operand under another type.)
+    const result = typing.temporaryOf(to, token)
+    const read = ast.unary(ast.DEREF, typing.cast(ast.unary(ast.ADDR, place, token), types.pointerTo(to)), token)
+    const n = comma(comma(first, ast.binary(ast.ASSIGN, variable(result, token), read, token), token), variable(result, token), token)
+    typing.addType(n)
+    return n
+}
+
+// --- prefix snapshot state (tools/cc_snapshot_state.py writes this) ---
+pub fn keepState() -> void {
+    base.keepState(@intFromPtr(&made), @sizeOf(@typeOf(made)))
+    base.keepState(@intFromPtr(&lanesName), @sizeOf(@typeOf(lanesName)))
+    base.keepState(@intFromPtr(&before), @sizeOf(@typeOf(before)))
+}
+// --- end of prefix snapshot state ---
