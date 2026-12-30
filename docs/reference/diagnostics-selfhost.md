@@ -202,6 +202,17 @@ tests/support/constant_slices_invalid/parameter_to_callee.mlx:11:39: error: MLX-
 tests/support/constant_slices_invalid/parameter_to_callee.mlx:11:38: error: MLX-E4001: expression type could not be resolved
 ```
 
+What is no place at all has no address and is not assigned: a slice's
+`length` and `pointer`, an array's `length`, a field of a packed struct
+(its address; it is assigned through the struct), a computed value. The
+lowering says it where the address or the store would be made
+(`ir/lower.mlx`, `NO_PLACE`; `&part.length` was a register's leftover, the
+store of `part.length = 2` was dropped):
+
+```text
+tests/support/constant_slices_invalid/length_address.mlx:7:30: error: MLX-E4001: this is a value and no place: it has no address and nothing is stored there (a computed value; the `length` and the `pointer` of a slice, which are written with the whole slice; an array's `length`; a field of a packed struct, whose address is not one)
+```
+
 ## `MLX-E5001` (`ComptimeRuntimeDependency`): array lengths that are not known at compile time
 
 An array's length is an integer known at compile time
