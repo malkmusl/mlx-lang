@@ -776,6 +776,19 @@ events, Epiphany on a seat without a pointer the opposite.
 tools/check_voyager.sh's part 29 (projects/voyager/tests/features.html)
 holds what is switched on.
 
+What lazy loading costs here, not yet repaired: pictures now arrive
+while the page is scrolled, not before. An animated picture's frame that
+is not there when it is painted is decoded on the main thread
+(BitmapImageSource::nativeImageAtIndexForDrawing: an animation has no
+other way without a flicker), GIF by WebKit's own decoder, and once a
+GIF out of sight has lost its frames and its decoder to the memory
+cache, the frame it stopped at is decoded again from the first one; and
+the one observer of all waiting pictures (258 on bild.de) is asked at
+every rendering update. On bild.de's recording, 3620 by 1000, the
+card's path scrolled at 17 to 26 frames a second with it and 21 to 35
+without (a machine under load; the processor's path the same with and
+without), with single frames of 360 to 520 ms.
+
 WebKit's LazyLoadImageObserver.cpp is compiled as the port's
 port/html/LazyLoadImageObserverMlx.cpp, the same file with one statement
 written another way: mlx-cc does not evaluate the object of a static
