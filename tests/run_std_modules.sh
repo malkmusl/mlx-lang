@@ -631,6 +631,8 @@
 #                                       it was made of a local's address
 #   tests/986_returned_parts_of_locals_runtime.mlx  a pointed-at tuple or
 #                                       error union returned, and parts of it
+#   tests/987_error_unions_in_tuples_runtime.mlx  values and errors given
+#                                       for elements that are error unions
 #   tests/959_shared_heap_cache_runtime.mlx  std.shared.heap's cache of
 #                                       free blocks a thread
 #   tests/387_hash_map_runtime.mlx      std.HashMap, std.AutoHashMap,
@@ -1029,6 +1031,7 @@ run 982_assignment_keeps_the_place_runtime "an assignment to a local struct, arr
 run 983_errdefer_runtime "an errdefer runs when an error leaves its block for the caller, through try, a returned error and a returned union that holds one, in its turn among the defers and automatic drops, and on no other way; in functions, methods, block literals and the bodies of tasks (tests/run_errdefer.sh has what is refused)"
 run 985_returned_addresses_runtime "literals, slices of copies and handed-back addresses returned stay whole after the frame is gone; a struct a for gives comes back whole from the loop, alone, as an error union's payload and in a tuple (tests/run_ownership.sh has what is refused, MLX-E6011)"
 run 986_returned_parts_of_locals_runtime "a parameter, a var and a const tuple or error union that something points at come back whole, by element, through the pointer and as a slice of an array in them, after their frames are written over"
+run 987_error_unions_in_tuples_runtime "a value and an error given for an element of a tuple that is an error union have their tag there, in literals and in tuples made before, nested, as arguments, results, fields, variables of the module, payloads"
 run 990_task_watch_runtime "a program's tasks as another process sees them (MLX_TASKS=1, std.taskwatch): a known tree of scopes and tasks, who runs each and where it was spawned, by function; the join, the kernel wait, the lock with its holder and the channel that others wait for, since when; the system's own thread list agreeing; the end's counts, the longest time a lock was held, items lost with their channel; without the variable nothing"
 run 991_task_watch_readers_runtime "readers of a busy program's tasks: every copy of a record that is said to be whole fits together, readers killed while they read, the program's sums right"
 run 992_task_watch_ends_runtime "the picture of a program that is killed at any moment, that crashes in a task, that forks, that has more tasks and scopes than the tables hold; what it left taken away by the next; written over by a process that took the right while the program works on; its user reads it and may not write it, another user neither"
