@@ -104,7 +104,10 @@ modification time, symbolic links as links), `moveTree` (a rename on the
 same file system, else copied and then removed), `removeTree`, `exists`
 and `freeName` (a name nothing in a folder has: "photo 2.png"). Nothing is
 overwritten, and nothing is copied into itself
-(`tests/291_fs_tree_runtime.mlx`).
+(`tests/291_fs_tree_runtime.mlx`), whichever way the target is written:
+a target reached through a link into the source, or with `..` in its
+path, is asked for by what its folders are, upwards to the root, and
+refused (`tests/1000_fs_tree_steps_runtime.mlx`).
 
 The same three run in steps for a program that shows how far a copy is
 and lets it be stopped (a file manager, beside its window):
