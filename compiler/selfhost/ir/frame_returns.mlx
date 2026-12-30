@@ -39,6 +39,20 @@ const aggregate_copy = @import("./lowering/aggregate_copy.mlx")
 // Somewhere in a storage: how far is not known.
 const ANYWHERE: usize = 18446744073709551615
 
+// How far into a storage an address leads that takes an element of a table
+// by a number which is not known (`table[i].name`): every `step` bytes from
+// `begin` on and before `end`. Such an offset is SEVERAL and the number of
+// its Several, of which there is one for each three of these; an offset
+// that is known is below, and the distance back from an address above them.
+const Several = struct {
+    begin: usize
+    end: usize
+    step: usize
+    next: usize
+}
+const SEVERAL: usize = 4611686018427387904
+const NO_END: usize = 2305843009213693952
+
 // A returned value that leads into the frame.
 pub const Found = struct {
     // The instruction that gives it to the caller, and the alloca it leads
@@ -58,6 +72,9 @@ const Cell = struct {
     inside: usize
     next: usize
 }
+
+// No offset: outside of the bytes that were asked for.
+const OUTSIDE: usize = 18446744073709551613
 
 // The result of a function leads into its parameter: the result itself
 // (DIRECT), or what lies `offset` bytes into a struct it gives. Such a
@@ -95,7 +112,14 @@ const WORD_SPAN: usize = 4294967296
 
 // So many of a function's HandedBacks are told apart; one more hands back
 // what lies anywhere in the parameter.
-const MAX_HANDED: usize = 64
+const MAX_HANDED: usize = 512
+
+// So many addresses in one storage are told apart by where they lie, and
+// so many of what a parameter leads to when it is copied; one more lies
+// anywhere in it. (None is left out: a table of a thousand addresses is
+// one that a returned address may come from.)
+const MAX_CELLS: usize = 1024
+const MAX_COPIED: usize = 256
 
 const Walk = struct {
     ir: *lir.Lir
@@ -111,6 +135,7 @@ const Walk = struct {
     cells: vector.Vector
     behind: vector.Vector
     handed: vector.Vector
+    several: vector.Vector
     // By symbol: the label of its function.
     labels: [*]usize
     symbolCount: usize
@@ -122,9 +147,13 @@ const Walk = struct {
     // By instruction: the question (`asked`, the number of the last one)
     // that has met it, so that a value two arguments are made of is
     // followed once; and which words of a call's result it met (a bit each).
+    // Of a function's label: when it was found to hand back more, and when
+    // it was read last (`clock`, one more for each function that is read;
+    // 0: never).
     met: [*]usize
     metWords: [*]usize
     asked: usize
+    clock: usize
 }
 
 fn cellAt(w: *Walk, index: usize) -> *Cell { unsafe { return @ptrCast(*Cell, vector.Vector.at(w.*.cells, index)) } }
@@ -149,14 +178,18 @@ fn isKnown(w: *Walk, index: usize) -> bool { return isAlloca(w, index) || (index
 // Whether what lies at `offset` in the storage `at` is of the struct that
 // an address `inside` bytes into it leads into.
 fn isWithin(w: *Walk, at: usize, inside: usize, offset: usize) -> bool {
-    return isAlloca(w, at) || inside == ANYWHERE || offset == ANYWHERE || inside / WORD_SPAN == offset / WORD_SPAN
+    return isAlloca(w, at) || inside == ANYWHERE || offset == ANYWHERE || partOf(w, inside) == partOf(w, offset)
 }
+
+// Which word of a call's result the offset in the call's storage is of.
+fn partOf(w: *Walk, offset: usize) -> usize { return severalOf(w, offset).begin / WORD_SPAN }
 
 // Whether the storage is what a parameter of the function leads to.
 fn isParameterStorage(w: *Walk, storage: usize) -> bool { return storage < w.*.count && lir.instAt(w.*.ir, storage).*.opcode == lir.Opcode.param && !isResultSlot(w, storage) }
 
 // The storage of what lies `offset` bytes into what the parameter leads to.
-fn behindOf(w: *Walk, parameter: usize, offset: usize) -> usize {
+fn behindOf(w: *Walk, parameter: usize, far: usize) -> usize {
+    const offset = placed(w, parameter, far)
     var index: usize = 0
     while index < w.*.behind.length {
         const known = behindAt(w, w.*.count + index)
@@ -202,12 +235,135 @@ fn kindOf(w: *Walk, type_id: usize) -> types_store.Kind {
     return types_store.Store.get(w.*.types, type_id).*.kind
 }
 
-fn moved(offset: usize, by: usize) -> usize { return if offset == ANYWHERE || by == ANYWHERE { ANYWHERE } else { offset +% by } }
+fn isSeveral(offset: usize) -> bool { return offset >= SEVERAL && offset < SEVERAL * 2 }
+
+// What an offset stands for. (One that is known is the only one: no step.)
+fn severalOf(w: *Walk, offset: usize) -> Several {
+    if !isSeveral(offset) { return Several.{ .begin = offset, .end = offset +% 1, .step = 0, .next = lir.NONE } }
+    unsafe { return @ptrCast(*Several, vector.Vector.at(w.*.several, offset - SEVERAL)).* }
+}
+
+// By a number made of the three: the last Several that has it.
+var several_last: [256]usize = undefined
+
+// The offset that stands for every `step` bytes from `begin` on that lies
+// before `before`: `begin` itself when there is no other.
+fn everyStep(w: *Walk, begin: usize, before: usize, step: usize) -> usize {
+    if step == 0 || (before > begin && before - begin <= step) { return begin }
+    if begin >= NO_END { return ANYWHERE }
+    // (One place has one offset: it ends right behind the last begin.)
+    const end = if before == NO_END { NO_END } else { begin + (before - 1 - begin) / step * step + 1 }
+    const place = (begin +% end *% 31 +% step *% 17) % 256
+    var known = several_last[place]
+    while known != lir.NONE {
+        const one = severalOf(w, SEVERAL + known)
+        if one.begin == begin && one.end == end && one.step == step { return SEVERAL + known }
+        known = one.next
+    }
+    var made = Several.{ .begin = begin, .end = end, .step = step, .next = several_last[place] }
+    unsafe {
+        if !vector.Vector.appendAt(&w.*.several, @ptrCast([*]const u8, &made)) { return ANYWHERE }
+    }
+    several_last[place] = w.*.several.length - 1
+    return SEVERAL + several_last[place]
+}
+
+fn commonStep(first: usize, second: usize) -> usize {
+    var a = first
+    var b = second
+    while b != 0 {
+        const rest = a % b
+        a = b
+        b = rest
+    }
+    return a
+}
+
+// `by` bytes beyond `offset`.
+fn moved(w: *Walk, offset: usize, by: usize) -> usize {
+    if offset == ANYWHERE || by == ANYWHERE { return ANYWHERE }
+    if !isSeveral(offset) && !isSeveral(by) { return offset +% by }
+    const a = severalOf(w, offset)
+    const b = severalOf(w, by)
+    const end = if a.end == NO_END || b.end == NO_END { NO_END } else { a.end +% b.end -% 1 }
+    return everyStep(w, a.begin +% b.begin, end, commonStep(a.step, b.step))
+}
+
+// Whether the two may be the same place.
+fn meets(w: *Walk, first: usize, second: usize) -> bool {
+    if first == second || first == ANYWHERE || second == ANYWHERE { return true }
+    if !isSeveral(first) && !isSeveral(second) { return false }
+    const a = severalOf(w, first)
+    const b = severalOf(w, second)
+    if a.begin >= b.end || b.begin >= a.end { return false }
+    return (if a.begin > b.begin { a.begin - b.begin } else { b.begin - a.begin }) % commonStep(a.step, b.step) == 0
+}
+
+// How far into the `size` bytes from `base` on the place `offset` lies
+// (OUTSIDE: not in them).
+fn within(w: *Walk, offset: usize, base: usize, size: usize) -> usize {
+    if !isSeveral(offset) && !isSeveral(base) { return if offset < base || offset - base >= size { OUTSIDE } else { offset - base } }
+    const a = severalOf(w, offset)
+    const b = severalOf(w, base)
+    if b.step == 0 {
+        var begin = a.begin
+        if begin < b.begin { begin += (b.begin - begin + a.step - 1) / a.step * a.step }
+        const end = if a.end < b.begin + size { a.end } else { b.begin + size }
+        return if begin >= end { OUTSIDE } else { everyStep(w, begin - b.begin, end - b.begin, a.step) }
+    }
+    // (Beyond the last of the elements that `base` stands for, or before the
+    // first.)
+    if a.begin >= b.end - 1 + size || b.begin >= a.end { return OUTSIDE }
+    const step = commonStep(a.step, b.step)
+    const first = if a.begin >= b.begin { (a.begin - b.begin) % step } else { (step - (b.begin - a.begin) % step) % step }
+    return if first >= size { OUTSIDE } else { everyStep(w, first, size, step) }
+}
+
+// The offset within the storage: where the elements are of a table in it,
+// they end with the table. (Its elements have the step's size or are tables
+// of such themselves. What is read byte by byte is not told apart.)
+fn placed(w: *Walk, storage: usize, offset: usize) -> usize {
+    if !isSeveral(offset) || storage >= w.*.count { return offset }
+    const known = severalOf(w, offset)
+    if known.end != NO_END || known.step % 8 != 0 { return offset }
+    const type_id = if isAlloca(w, storage) { lir.instAt(w.*.ir, storage).*.typeId } else { pointedAt(w, storage) }
+    const end = tableEnd(w, type_id, known.begin, known.step, 0)
+    return if end <= known.begin { offset } else { everyStep(w, known.begin, end, known.step) }
+}
+
+// Where the table ends that `offset` bytes into a value of the type lie in
+// (NO_END: in none).
+fn tableEnd(w: *Walk, type_id: usize, offset: usize, step: usize, depth: usize) -> usize {
+    if type_id == 0 || type_id == lir.NONE || type_id >= w.*.typeCount || depth > types_store.MAX_VALUE_DEPTH { return NO_END }
+    const known = types_store.Store.get(w.*.types, type_id)
+    if known.*.kind == types_store.Kind.optional { return tableEnd(w, known.*.lhs, offset, step, depth + 1) }
+    if known.*.kind == types_store.Kind.array {
+        const element = known.*.lhs
+        const size = types_store.Store.sizeOf(w.*.types, element)
+        if size == 0 { return NO_END }
+        if size % step == 0 { return types_store.Store.sizeOf(w.*.types, type_id) }
+        const inner = tableEnd(w, element, offset % size, step, depth + 1)
+        return if inner == NO_END { NO_END } else { offset - offset % size + inner }
+    }
+    if known.*.kind != types_store.Kind.struct_type { return NO_END }
+    var index: usize = 0
+    while index < types_store.Store.get(w.*.types, type_id).*.extraLength {
+        const field = types_store.Store.fieldAt(w.*.types, types_store.Store.get(w.*.types, type_id).*.extraStart + index)
+        const field_type = field.*.typeId
+        const begin = field.*.offset
+        index += 1
+        if offset < begin || offset - begin >= types_store.Store.sizeOf(w.*.types, field_type) { continue }
+        const inner = tableEnd(w, field_type, offset - begin, step, depth + 1)
+        return if inner == NO_END { NO_END } else { begin + inner }
+    }
+    return NO_END
+}
 
 // The value of `index` is an address into `storage`. (Of two storages the
 // one of the frame stays, else the first.)
-fn give(w: *Walk, index: usize, storage: usize, inside: usize) -> void {
+fn give(w: *Walk, index: usize, storage: usize, far: usize) -> void {
     if storage == lir.NONE { return }
+    const inside = placed(w, storage, far)
     if w.*.storage[index] == lir.NONE || (w.*.storage[index] != storage && inFrame(w, storage) && !inFrame(w, w.*.storage[index])) {
         w.*.storage[index] = storage
         w.*.inside[index] = inside
@@ -219,13 +375,19 @@ fn give(w: *Walk, index: usize, storage: usize, inside: usize) -> void {
 }
 
 fn giveOf(w: *Walk, index: usize, from: usize, by: usize) -> void {
-    if from < w.*.count { give(w, index, w.*.storage[from], moved(w.*.inside[from], by)) }
+    if from < w.*.count { give(w, index, w.*.storage[from], moved(w, w.*.inside[from], by)) }
 }
 
 // `offset` bytes into the storage of the alloca `at` lies an address
 // `inside` bytes into `storage`.
 fn put(w: *Walk, at: usize, offset: usize, storage: usize, inside: usize) -> void {
-    if storage == lir.NONE || !isKnown(w, at) { return }
+    if storage == lir.NONE || !isKnown(w, at) || !putAt(w, at, offset, storage, inside) { return }
+    const anywhere = putAt(w, at, ANYWHERE, storage, inside)
+}
+
+// The same; true when the storage holds so many addresses that this one is
+// not told apart from them by its offset.
+fn putAt(w: *Walk, at: usize, offset: usize, storage: usize, inside: usize) -> bool {
     var cell = w.*.first[at]
     var length: usize = 0
     while cell != lir.NONE {
@@ -235,33 +397,34 @@ fn put(w: *Walk, at: usize, offset: usize, storage: usize, inside: usize) -> voi
                 held.*.inside = ANYWHERE
                 w.*.changed = true
             }
-            return
+            return false
         }
         length += 1
         cell = held.*.next
     }
-    // (A table of hundreds of addresses is not followed.)
-    if length >= 64 { return }
+    if length >= MAX_CELLS && offset != ANYWHERE { return true }
     var made = Cell.{ .offset = offset, .storage = storage, .inside = inside, .next = w.*.first[at] }
     unsafe {
-        if !vector.Vector.appendAt(&w.*.cells, @ptrCast([*]const u8, &made)) { return }
+        if !vector.Vector.appendAt(&w.*.cells, @ptrCast([*]const u8, &made)) { return false }
     }
     w.*.first[at] = w.*.cells.length - 1
     w.*.changed = true
+    return false
 }
 
 // The storages a value may be an address into, and how far, as `collect`
 // finds them: a list of them for each question that is open at once. What
 // a value is made of asks for the places its address leads to, in the list
-// behind its own, so of two lists the first is collected first.
-const MAX_SOURCES: usize = 32
+// behind its own, so of two lists the first is collected first. (Of more
+// than a list holds, one that lies in the frame takes the last place.)
+const MAX_SOURCES: usize = 1024
 const MAX_LISTS: usize = 12
 // How far back a value is followed through what it is made of. (Beyond it,
 // and in the last of the lists, the one storage a value is known by stands
 // for all.)
 const MAX_STEPS: usize = 256
-var source_storage: [384]usize = undefined
-var source_inside: [384]usize = undefined
+var source_storage: [12288]usize = undefined
+var source_inside: [12288]usize = undefined
 var source_count: [12]usize = undefined
 // The number of the question that is being collected into each.
 var source_question: [12]usize = undefined
@@ -275,7 +438,8 @@ fn open(w: *Walk, list: usize) -> void {
 fn sourceStorage(list: usize, index: usize) -> usize { return source_storage[list * MAX_SOURCES + index] }
 fn sourceInside(list: usize, index: usize) -> usize { return source_inside[list * MAX_SOURCES + index] }
 
-fn addSource(list: usize, storage: usize, inside: usize) -> void {
+fn addSource(w: *Walk, list: usize, storage: usize, far: usize) -> void {
+    const inside = placed(w, storage, far)
     const first = list * MAX_SOURCES
     var index: usize = 0
     while index < source_count[list] {
@@ -285,7 +449,12 @@ fn addSource(list: usize, storage: usize, inside: usize) -> void {
         }
         index += 1
     }
-    if storage == lir.NONE || index == MAX_SOURCES { return }
+    if storage == lir.NONE { return }
+    if index == MAX_SOURCES {
+        if !inFrame(w, storage) { return }
+        index -= 1
+        source_count[list] = index
+    }
     source_storage[first + index] = storage
     source_inside[first + index] = inside
     source_count[list] += 1
@@ -316,7 +485,7 @@ fn collect(w: *Walk, list: usize, value: usize) -> void {
 // result (ANYWHERE: any).
 fn gather(w: *Walk, list: usize, value: usize, part: usize, depth: usize) -> void {
     if value >= w.*.count || w.*.storage[value] == lir.NONE { return }
-    if part == ANYWHERE || !hasWords(w, value) { addSource(list, w.*.storage[value], w.*.inside[value]) }
+    if part == ANYWHERE || !hasWords(w, value) { addSource(w, list, w.*.storage[value], w.*.inside[value]) }
     collectMore(w, list, value, part, 0, depth)
 }
 
@@ -327,11 +496,11 @@ fn hasWords(w: *Walk, value: usize) -> bool {
     return inst.*.flags & lir.FLAG_RETURN_SLOT == 0 && labelOf(w, inst) != lir.NONE
 }
 
-// Whether the question that is collected into `list` has met the value
-// (of a call: this word of its result); from now on it has.
-fn isMet(w: *Walk, list: usize, value: usize, part: usize) -> bool {
-    if w.*.met[value] != source_question[list] {
-        w.*.met[value] = source_question[list]
+// Whether the question has met the value (of a call: this word of its
+// result); from now on it has.
+fn isMet(w: *Walk, question: usize, value: usize, part: usize) -> bool {
+    if w.*.met[value] != question {
+        w.*.met[value] = question
         w.*.metWords[value] = 0
     }
     var bit: usize = 1
@@ -344,15 +513,15 @@ fn isMet(w: *Walk, list: usize, value: usize, part: usize) -> bool {
 // (`by`: how far beyond the value. Two ways to one value part at a call,
 // which hands an argument back from anywhere: `by` is the same on both.)
 fn collectMore(w: *Walk, list: usize, value: usize, part: usize, by: usize, depth: usize) -> void {
-    if value >= w.*.count || w.*.storage[value] == lir.NONE || isMet(w, list, value, part) { return }
+    if value >= w.*.count || w.*.storage[value] == lir.NONE || isMet(w, source_question[list], value, part) { return }
     const inst = lir.instAt(w.*.ir, value)
     const op = inst.*.opcode
     if depth == 0 || list + 1 == MAX_LISTS || op == lir.Opcode.alloca || op == lir.Opcode.param {
-        addSource(list, w.*.storage[value], moved(w.*.inside[value], by))
+        addSource(w, list, w.*.storage[value], moved(w, w.*.inside[value], by))
     } else if op == lir.Opcode.copy || op == lir.Opcode.cast || op == lir.Opcode.bitcast || op == lir.Opcode.aggregate_copy || op == lir.Opcode.addr {
         collectMore(w, list, inst.*.arg0, ANYWHERE, by, depth - 1)
     } else if op == lir.Opcode.gep {
-        collectMore(w, list, inst.*.arg0, ANYWHERE, moved(by, distanceOf(w, inst)), depth - 1)
+        collectMore(w, list, inst.*.arg0, ANYWHERE, moved(w, by, distanceOf(w, inst)), depth - 1)
     } else if op == lir.Opcode.tuple_element || op == lir.Opcode.error_payload {
         const word = wordTaken(w, value)
         if word.0 != lir.NONE { collectMore(w, list, word.0, word.1, by, depth - 1) }
@@ -366,7 +535,7 @@ fn collectMore(w: *Walk, list: usize, value: usize, part: usize, by: usize, dept
             const here = at
             const entry = handedAt(w, at).*
             at = entry.next
-            if isInside(&entry) && (part == ANYWHERE || part == entry.part) { addSource(list, value, moved(entry.part * WORD_SPAN, by)) }
+            if isInside(&entry) && (part == ANYWHERE || part == entry.part) { addSource(w, list, value, moved(w, entry.part * WORD_SPAN, by)) }
             if !givesWord(&entry, part) || entry.parameter >= inst.*.arg2 { continue }
             const argument = elementOf(w, lir.getExtra(w.*.ir, inst.*.arg1 + entry.parameter), entry.word)
             if argument.0 == lir.NONE { continue }
@@ -436,15 +605,17 @@ fn collectBehind(w: *Walk, list: usize, from: usize, by: usize) -> void {
     var place: usize = 0
     while place < source_count[places] {
         const at = sourceStorage(places, place)
-        const offset = moved(sourceInside(places, place), from)
+        // (The elements of a slice, which the callee knows no end of, end
+        // with the table they are of.)
+        const offset = placed(w, at, moved(w, sourceInside(places, place), from))
         place += 1
-        if isParameterStorage(w, at) { addSource(list, behindOf(w, at, offset), by) }
+        if isParameterStorage(w, at) { addSource(w, list, behindOf(w, at, offset), by) }
         if !isKnown(w, at) { continue }
         var cell = w.*.first[at]
         while cell != lir.NONE {
             const held = cellAt(w, cell)
             cell = held.*.next
-            if held.*.offset == offset || held.*.offset == ANYWHERE || offset == ANYWHERE { addSource(list, held.*.storage, moved(held.*.inside, by)) }
+            if meets(w, held.*.offset, offset) { addSource(w, list, held.*.storage, moved(w, held.*.inside, by)) }
         }
     }
 }
@@ -467,36 +638,59 @@ fn giveFound(w: *Walk, index: usize) -> void {
 
 // The type of what the parameter leads to: itself, held by its address, or
 // what it points to (lir.NONE: a word after its first, of which none is
-// known).
+// known, and anything else).
 fn pointedAt(w: *Walk, parameter: usize) -> usize {
     const type_id = lir.instAt(w.*.ir, parameter).*.typeId
     if type_id == lir.NONE || type_id >= w.*.typeCount { return lir.NONE }
     const known = types_store.Store.get(w.*.types, type_id)
-    return if known.*.kind == types_store.Kind.pointer { known.*.lhs } else { type_id }
+    if known.*.kind == types_store.Kind.pointer { return known.*.lhs }
+    return if aggregate_copy.isMemoryType(w.*.types, type_id) { type_id } else { lir.NONE }
 }
 
-// Whether the word `offset` bytes into a value of the type may be an
-// address.
-fn leadsAt(w: *Walk, type_id: usize, offset: usize, depth: usize) -> bool {
-    if type_id == lir.NONE { return true }
-    if type_id == 0 || type_id >= w.*.typeCount || depth > 16 || !mayLead(w, type_id) { return false }
+// Where the first word that may be an address lies in what the parameter
+// leads to, from `offset` bytes into it on (lir.NONE: there is none).
+fn leadsFrom(w: *Walk, parameter: usize, offset: usize) -> usize {
+    const kind = kindOf(w, lir.instAt(w.*.ir, parameter).*.typeId)
+    if kind != types_store.Kind.slice && kind != types_store.Kind.many_pointer { return addressFrom(w, pointedAt(w, parameter), offset, 0) }
+    return elementFrom(w, types_store.Store.get(w.*.types, lir.instAt(w.*.ir, parameter).*.typeId).*.lhs, offset, 0)
+}
+
+// The same in a table of elements of the type.
+fn elementFrom(w: *Walk, element: usize, offset: usize, depth: usize) -> usize {
+    const size = types_store.Store.sizeOf(w.*.types, element)
+    if size == 0 { return lir.NONE }
+    const before = offset - offset % size
+    const here = addressFrom(w, element, offset % size, depth)
+    if here != lir.NONE && here < size { return before + here }
+    const next = addressFrom(w, element, 0, depth)
+    return if next == lir.NONE { lir.NONE } else { before + size + next }
+}
+
+// Where the first word that may be an address lies in a value of the type,
+// from `offset` bytes into it on (lir.NONE: there is none).
+fn addressFrom(w: *Walk, type_id: usize, offset: usize, depth: usize) -> usize {
+    if type_id == lir.NONE { return offset }
+    if type_id == 0 || type_id >= w.*.typeCount || depth > types_store.MAX_VALUE_DEPTH || !mayLead(w, type_id) { return lir.NONE }
     const known = types_store.Store.get(w.*.types, type_id)
     if known.*.kind == types_store.Kind.array {
-        const size = types_store.Store.sizeOf(w.*.types, known.*.lhs)
-        return size != 0 && leadsAt(w, known.*.lhs, offset % size, depth + 1)
+        return elementFrom(w, known.*.lhs, offset, depth + 1)
     }
-    if known.*.kind == types_store.Kind.optional { return leadsAt(w, known.*.lhs, offset, depth + 1) }
-    if known.*.kind == types_store.Kind.slice { return offset == 0 }
-    if known.*.kind != types_store.Kind.struct_type { return true }
+    if known.*.kind == types_store.Kind.optional { return addressFrom(w, known.*.lhs, offset, depth + 1) }
+    if known.*.kind == types_store.Kind.slice { return if offset == 0 { 0 } else { lir.NONE } }
+    if known.*.kind != types_store.Kind.struct_type { return offset }
+    var found = lir.NONE
     var index: usize = 0
     while index < types_store.Store.get(w.*.types, type_id).*.extraLength {
         const field = types_store.Store.fieldAt(w.*.types, types_store.Store.get(w.*.types, type_id).*.extraStart + index)
         const field_type = field.*.typeId
         const begin = field.*.offset
-        if offset >= begin && offset - begin < types_store.Store.sizeOf(w.*.types, field_type) { return leadsAt(w, field_type, offset - begin, depth + 1) }
+        const size = types_store.Store.sizeOf(w.*.types, field_type)
         index += 1
+        if offset >= begin + size { continue }
+        const inner = addressFrom(w, field_type, if offset > begin { offset - begin } else { 0 }, depth + 1)
+        if inner != lir.NONE && inner < size && (found == lir.NONE || begin + inner < found) { found = begin + inner }
     }
-    return false
+    return found
 }
 
 // The `size` bytes at `from` are copied to `to`, from each place the one
@@ -516,13 +710,36 @@ fn copy(w: *Walk, to: usize, from: usize, size: usize) -> void {
     }
 }
 
+// How far into the `size` bytes that are copied out of what the parameter
+// leads to, from `base` bytes into it, each address lies that they may
+// hold: the first so many of `copied_from`. (ANYWHERE: that some lie there
+// is all that is known, of more than MAX_COPIED.)
+var copied_from: [257]usize = undefined
+
+fn copiedOut(w: *Walk, parameter: usize, base: usize, size: usize) -> usize {
+    const known = base != ANYWHERE && size != ANYWHERE
+    var count: usize = 0
+    const begin = if known { severalOf(w, base).begin } else { 0 }
+    var at = leadsFrom(w, parameter, begin)
+    while at != lir.NONE && (!known || at - begin < size) {
+        if !known || count == MAX_COPIED {
+            copied_from[count] = ANYWHERE
+            return count + 1
+        }
+        copied_from[count] = at - begin
+        count += 1
+        at = leadsFrom(w, parameter, at + 8)
+    }
+    return count
+}
+
 fn copyBetween(w: *Walk, target: usize, into: usize, source: usize, base: usize, size: usize) -> void {
     if isAlloca(w, target) && isParameterStorage(w, source) {
-        const whole_type = pointedAt(w, source)
-        var at: usize = 0
-        while size != ANYWHERE && base != ANYWHERE && at < size && at < 512 {
-            if leadsAt(w, whole_type, base + at, 0) { put(w, target, moved(into, at), behindOf(w, source, base + at), 0) }
-            at += 8
+        const copied = copiedOut(w, source, base, size)
+        var index: usize = 0
+        while index < copied {
+            put(w, target, moved(w, into, copied_from[index]), behindOf(w, source, moved(w, base, copied_from[index])), 0)
+            index += 1
         }
         return
     }
@@ -531,9 +748,9 @@ fn copyBetween(w: *Walk, target: usize, into: usize, source: usize, base: usize,
     while cell != lir.NONE {
         const held = cellAt(w, cell).*
         cell = held.next
-        const known = held.offset != ANYWHERE && base != ANYWHERE && size != ANYWHERE
-        if (known && (held.offset < base || held.offset - base >= size)) || !isWithin(w, source, base, held.offset) { continue }
-        put(w, target, if known { moved(into, held.offset - base) } else { ANYWHERE }, held.storage, held.inside)
+        const offset = if held.offset == ANYWHERE || base == ANYWHERE || size == ANYWHERE { ANYWHERE } else { within(w, held.offset, base, size) }
+        if offset == OUTSIDE || !isWithin(w, source, base, held.offset) { continue }
+        put(w, target, moved(w, into, offset), held.storage, held.inside)
     }
 }
 
@@ -585,11 +802,22 @@ fn wordTaken(w: *Walk, index: usize) -> (usize, usize) {
     return elementOf(w, inst.*.arg0, inst.*.arg1)
 }
 
-// How far beyond its base a `gep` leads.
+// Whether the number may be negative: one with a sign, and what a pointer
+// is moved back by (lower.mlx, lowerPointerStep).
+fn leadsBack(w: *Walk, number: *lir.Inst) -> bool {
+    if number.*.typeId == lir.NONE || number.*.typeId >= w.*.typeCount { return number.*.opcode == lir.Opcode.sub }
+    const known = types_store.Store.get(w.*.types, number.*.typeId)
+    return known.*.kind != types_store.Kind.integer || known.*.flags & types_store.FLAG_SIGNED != 0
+}
+
+// How far beyond its base a `gep` leads (by a number that is not known: to
+// one of the elements from there on).
 fn distanceOf(w: *Walk, inst: *lir.Inst) -> usize {
     if inst.*.arg1 >= w.*.count { return ANYWHERE }
     const by = lir.instAt(w.*.ir, inst.*.arg1)
-    return if by.*.opcode == lir.Opcode.const_i { by.*.arg0 *% inst.*.arg2 } else { ANYWHERE }
+    if by.*.opcode == lir.Opcode.const_i { return by.*.arg0 *% inst.*.arg2 }
+    if inst.*.arg2 == 0 || inst.*.arg2 >= NO_END || leadsBack(w, by) { return ANYWHERE }
+    return everyStep(w, 0, NO_END, inst.*.arg2)
 }
 
 fn labelOf(w: *Walk, inst: *lir.Inst) -> usize {
@@ -617,7 +845,7 @@ fn call(w: *Walk, index: usize, inst: *lir.Inst) -> void {
                 source += 1
             }
         } else if isInside(entry) {
-            const offset = moved(entry.*.part * WORD_SPAN, entry.*.offset)
+            const offset = moved(w, entry.*.part * WORD_SPAN, entry.*.offset)
             give(w, index, index, entry.*.part * WORD_SPAN)
             collectArgument(w, 0, argument, entry.*.word, entry.*.from)
             var source: usize = 0
@@ -632,7 +860,7 @@ fn call(w: *Walk, index: usize, inst: *lir.Inst) -> void {
                 collectArgument(w, 0, argument, entry.*.word, entry.*.from)
                 var source: usize = 0
                 while source < source_count[0] {
-                    put(w, w.*.storage[result], moved(w.*.inside[result], offset), sourceStorage(0, source), ANYWHERE)
+                    put(w, w.*.storage[result], moved(w, w.*.inside[result], offset), sourceStorage(0, source), ANYWHERE)
                     source += 1
                 }
             }
@@ -712,16 +940,22 @@ fn step(w: *Walk, index: usize) -> void {
 
 // The alloca of the frame that an address `inside` bytes into `storage`
 // leads to: it, or what lies in it (lir.NONE: none).
-fn frameOf(w: *Walk, storage: usize, inside: usize, depth: usize) -> usize {
+fn frameOf(w: *Walk, storage: usize, inside: usize) -> usize {
+    w.*.asked += 1
+    return frameIn(w, storage, inside)
+}
+
+fn frameIn(w: *Walk, storage: usize, inside: usize) -> usize {
     if storage == lir.NONE || !isKnown(w, storage) { return lir.NONE }
     if inFrame(w, storage) { return storage }
-    if depth == 0 { return lir.NONE }
+    // (Each place once: values may lead to each other in a circle.)
+    if isMet(w, w.*.asked, storage, if inside == ANYWHERE { ANYWHERE } else { partOf(w, inside) }) { return lir.NONE }
     var cell = w.*.first[storage]
     while cell != lir.NONE {
         const held = cellAt(w, cell).*
         cell = held.next
-        if held.storage == storage || !isWithin(w, storage, inside, held.offset) { continue }
-        const found = frameOf(w, held.storage, held.inside, depth - 1)
+        if !isWithin(w, storage, inside, held.offset) { continue }
+        const found = frameIn(w, held.storage, held.inside)
         if found != lir.NONE { return found }
     }
     return lir.NONE
@@ -839,7 +1073,7 @@ fn givenOf(w: *Walk, label: usize, at: usize, value: usize, word: usize, from: u
         const inside = sourceInside(1, source)
         hand(w, label, storage, part, offset)
         if offset == DIRECT { handInside(w, label, storage, inside, part) }
-        if frame == lir.NONE { frame = frameOf(w, storage, inside, 4) }
+        if frame == lir.NONE { frame = frameOf(w, storage, inside) }
         source += 1
     }
     note(w, found, at, frame)
@@ -854,9 +1088,8 @@ fn handInside(w: *Walk, label: usize, storage: usize, inside: usize, part: usize
         const held = cellAt(w, cell).*
         cell = held.next
         if !isWithin(w, storage, inside, held.offset) { continue }
-        const known = held.offset != ANYWHERE && inside != ANYWHERE
-        if known && held.offset < inside { continue }
-        hand(w, label, held.storage, if part == ANYWHERE { 0 } else { part }, if known { held.offset - inside } else { ANYWHERE })
+        const offset = if held.offset == ANYWHERE || inside == ANYWHERE { ANYWHERE } else { within(w, held.offset, inside, WORD_SPAN) }
+        if offset != OUTSIDE { hand(w, label, held.storage, if part == ANYWHERE { 0 } else { part }, offset) }
     }
 }
 
@@ -890,12 +1123,12 @@ fn passedOn(w: *Walk, label: usize, index: usize, value: usize, found: *vector.V
 // from `base` bytes into `source`.
 fn resultCopied(w: *Walk, label: usize, index: usize, source: usize, base: usize, found: *vector.Vector) -> void {
     const inst = lir.instAt(w.*.ir, index)
-    if isParameterStorage(w, source) && base != ANYWHERE && inst.*.arg2 != ANYWHERE {
-        const whole_type = pointedAt(w, source)
-        var word: usize = 0
-        while word < inst.*.arg2 && word < 512 {
-            if leadsAt(w, whole_type, base + word, 0) { hand(w, label, behindOf(w, source, base + word), ANYWHERE, moved(w.*.inside[inst.*.arg0], word)) }
-            word += 8
+    if isParameterStorage(w, source) {
+        const copied = copiedOut(w, source, base, inst.*.arg2)
+        var entry: usize = 0
+        while entry < copied {
+            hand(w, label, behindOf(w, source, moved(w, base, copied_from[entry])), ANYWHERE, moved(w, w.*.inside[inst.*.arg0], copied_from[entry]))
+            entry += 1
         }
     }
     if source == lir.NONE || !isKnown(w, source) { return }
@@ -903,10 +1136,10 @@ fn resultCopied(w: *Walk, label: usize, index: usize, source: usize, base: usize
     while cell != lir.NONE {
         const held = cellAt(w, cell).*
         cell = held.next
-        const known = held.offset != ANYWHERE && base != ANYWHERE
-        if (known && (held.offset < base || held.offset - base >= inst.*.arg2)) || !isWithin(w, source, base, held.offset) { continue }
-        hand(w, label, held.storage, ANYWHERE, if known { moved(w.*.inside[inst.*.arg0], held.offset - base) } else { ANYWHERE })
-        note(w, found, index, frameOf(w, held.storage, held.inside, 4))
+        const offset = if held.offset == ANYWHERE || base == ANYWHERE || inst.*.arg2 == ANYWHERE { ANYWHERE } else { within(w, held.offset, base, inst.*.arg2) }
+        if offset == OUTSIDE || !isWithin(w, source, base, held.offset) { continue }
+        hand(w, label, held.storage, ANYWHERE, moved(w, w.*.inside[inst.*.arg0], offset))
+        note(w, found, index, frameOf(w, held.storage, held.inside))
     }
 }
 
@@ -963,13 +1196,16 @@ fn follow(w: *Walk, label: usize, end: usize, found: *vector.Vector) -> void {
     }
     w.*.cells.length = 0
     w.*.behind.length = 0
-    w.*.changed = true
+    // (Once from the front and once from the back: in a loop an address may
+    // go from each of the locals to the one before. It ends: a value and an
+    // address that lies in a storage change twice at most.)
     var turns: usize = 0
-    while w.*.changed && turns < 32 {
+    w.*.changed = true
+    while w.*.changed {
         w.*.changed = false
         index = label + 1
         while index < end {
-            step(w, index)
+            step(w, if turns % 2 == 0 { index } else { label + end - index })
             index += 1
         }
         turns += 1
@@ -1004,6 +1240,7 @@ pub fn find(ir: *lir.Lir, types: *types_store.Store, found: *vector.Vector) -> v
             .cells = vector.Vector.init(found.*.allocator, @sizeOf(Cell), @alignOf(Cell), 256),
             .behind = vector.Vector.init(found.*.allocator, @sizeOf(Behind), @alignOf(Behind), 64),
             .handed = vector.Vector.init(found.*.allocator, @sizeOf(HandedBack), @alignOf(HandedBack), 256),
+            .several = vector.Vector.init(found.*.allocator, @sizeOf(Several), @alignOf(Several), 64),
             .labels = @ptrFromInt([*]usize, @intFromPtr(storage) + count * 24),
             .symbolCount = symbols,
             .leads = @ptrFromInt([*]usize, @intFromPtr(storage) + (count * 3 + symbols) * 8),
@@ -1012,15 +1249,65 @@ pub fn find(ir: *lir.Lir, types: *types_store.Store, found: *vector.Vector) -> v
             .met = @ptrFromInt([*]usize, @intFromPtr(storage) + (count * 3 + symbols + type_count) * 8),
             .metWords = @ptrFromInt([*]usize, @intFromPtr(storage) + (count * 4 + symbols + type_count) * 8),
             .asked = 0,
+            .clock = 0,
         }
         whole(&walk, found)
     }
     pages.free(memory.?, words, 8)
 }
 
-// A chain of callers is read again for each of its calls when every callee
-// stands behind its caller.
-const MAX_TURNS: usize = 256
+// Whether the function at `label` is to be read (again): one that it calls,
+// itself too, was found to hand back more when it was read or later.
+fn isBehind(w: *Walk, label: usize, end: usize) -> bool {
+    if w.*.metWords[label] == 0 { return true }
+    var index = label + 1
+    while index < end {
+        const inst = lir.instAt(w.*.ir, index)
+        const callee = labelOf(w, inst)
+        if callee != lir.NONE && w.*.met[callee] >= w.*.metWords[label] { return true }
+        index += 1
+    }
+    return false
+}
+
+// Whether the function's result may lead anywhere. (A result without an
+// address in it is read when it holds a struct by its address. That copy
+// out of the frame is the lowering's, lower.mlx, returnedValue: where it is
+// missing the program is refused and not silently wrong.)
+fn isFollowed(w: *Walk, label: usize) -> bool {
+    const type_id = lir.instAt(w.*.ir, label).*.typeId
+    return type_id != 0 && type_id != lir.NONE && (mayLead(w, type_id) || holdsPlace(w, type_id, 0))
+}
+
+// The functions of the program are read, from the front or from the back:
+// all, or those that are behind. Says whether there was one.
+fn round(w: *Walk, all: bool, back: bool, found: *vector.Vector) -> bool {
+    var any = false
+    var at: usize = if back { w.*.count } else { 0 }
+    while (back && at != 0) || (!back && at < w.*.count) {
+        // (The function is `label` to `end`; behind the first label from
+        // the back lie the instructions met since.)
+        var label = at
+        var end = at
+        if back {
+            label -= 1
+            while label != 0 && !isLabel(lir.instAt(w.*.ir, label)) { label -= 1 }
+            at = label
+        } else {
+            end += 1
+            while end < w.*.count && !isLabel(lir.instAt(w.*.ir, end)) { end += 1 }
+            at = end
+        }
+        if !isLabel(lir.instAt(w.*.ir, label)) || !isFollowed(w, label) || (!all && !isBehind(w, label, end)) { continue }
+        any = true
+        const handed = w.*.handed.length
+        w.*.clock += 1
+        w.*.metWords[label] = w.*.clock
+        follow(w, label, end, found)
+        if w.*.handed.length != handed { w.*.met[label] = w.*.clock }
+    }
+    return any
+}
 
 fn whole(w: *Walk, found: *vector.Vector) -> void {
     var symbol: usize = 0
@@ -1034,37 +1321,24 @@ fn whole(w: *Walk, found: *vector.Vector) -> void {
         index += 1
     }
     index = 0
+    while index < 256 {
+        several_last[index] = lir.NONE
+        index += 1
+    }
+    index = 0
     while index < w.*.count {
         const inst = lir.instAt(w.*.ir, index)
         w.*.storage[index] = lir.NONE
         w.*.first[index] = lir.NONE
         w.*.met[index] = 0
+        w.*.metWords[index] = 0
         if isLabel(inst) && inst.*.arg0 < w.*.symbolCount && w.*.labels[inst.*.arg0] == lir.NONE { w.*.labels[inst.*.arg0] = index }
         index += 1
     }
-    // (A caller is read again when a callee behind it turned out to hand
-    // back more.)
-    var handed: usize = 0
-    var turns: usize = 0
-    while turns == 0 || (w.*.handed.length != handed && turns < MAX_TURNS) {
-        handed = w.*.handed.length
-        found.*.length = 0
-        index = 0
-        while index < w.*.count {
-            const inst = lir.instAt(w.*.ir, index)
-            if !isLabel(inst) {
-                index += 1
-                continue
-            }
-            var end = index + 1
-            while end < w.*.count && !isLabel(lir.instAt(w.*.ir, end)) { end += 1 }
-            // (A result without an address in it is read when it holds a
-            // struct by its address. That copy out of the frame is the
-            // lowering's, lower.mlx, returnedValue: where it is missing
-            // the program is refused and not silently wrong.)
-            if inst.*.typeId != 0 && inst.*.typeId != lir.NONE && (mayLead(w, inst.*.typeId) || holdsPlace(w, inst.*.typeId, 0)) { follow(w, index, end, found) }
-            index = end
-        }
-        turns += 1
-    }
+    // What each function hands back, until none hands back more (a callee
+    // may stand on either side of its caller), and then what they return.
+    var back = false
+    while round(w, false, back, found) { back = !back }
+    found.*.length = 0
+    const any = round(w, true, false, found)
 }

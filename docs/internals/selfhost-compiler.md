@@ -1328,7 +1328,10 @@ several places (a structure an `if` gives is one of two, by its address):
 what is read, copied or written there counts for each. A callee's summary
 names the words of a parameter and of a result one by one (a tuple, an
 optional, an error union), so an address beside a struct is not taken for the
-struct's. The walk reads the
+struct's. A function is read again when one it calls hands back more, until
+none does, however long the chain of calls is. An offset into a storage is a
+number, or, for an element whose number is not known, every so many bytes from
+one place to the end of the table that the storage's type has there. The walk reads the
 results the lowering made by itself as well, so a copy it forgot to take out
 of the frame shows up as the same error instead of as a wrong value.
 
@@ -1747,7 +1750,7 @@ convention the guide's `tests/` citations use):
 | `982_assignment_keeps_the_place_runtime.mlx` | `v = other` of a local struct, array, union or optional whose storage may have been pointed into (`pointedInto`) copies into that storage: the local was given the new value's storage, and `const p = &v` before it went on seeing the old one. `undefined` handed on as an argument is a place, no address 0 |
 | `983_errdefer_runtime.mlx` | an `errdefer` runs when an error leaves its block for the caller, through `try`, `return` of an error and `return` of a union that holds one, in its turn among the `defer`s and automatic drops, in functions, block literals and tasks (it was parsed, checked and never lowered) |
 | `985_returned_addresses_runtime.mlx` | a struct a `for` gives is a copy in the loop's frame region; a tuple or an error union that took it back from the function held the region's address, and the caller read a frame that was gone. The capture counts as frame storage now (`Binding.frameStorage`), as a `const`'s copy does, so `returnedValue` copies it out |
-| `986_returned_parts_of_locals_runtime.mlx` | a tuple or an error union whose address the module takes (`Binding.inMemory`) has its structs in its own block of the frame, a parameter's and a `var`'s too: it counts as frame storage, as does what an address of the function leads to while something points into the frame (`frameIsPointedInto`); a returned `pair.1[1..]` is rebased onto a copy of the array, where the tuple's words were copied as if they were it |
+| `986_returned_parts_of_locals_runtime.mlx` | a tuple or an error union whose address the module takes (`Binding.inMemory`) has its structs in its own block of the frame, a parameter's and a `var`'s too: it counts as frame storage, as does what an address of the function leads to while something points into the frame (`frameIsPointedInto`); a returned `pair.1[1..]` is rebased onto a copy of the array, where the tuple's words were copied as if they were it; an address of the caller's read out of a table by a number that is not known, in a structure that holds the frame's too (`tables`), was refused |
 | `987_error_unions_in_tuples_runtime.mlx` | a value or an error given for an element of a tuple that is an error union gets its tag there (`sameWords`, `asErrorUnion`): `f((5, 3))` for an `(E!u8, u8)` had two words for three, so the 5 was the error, the 3 the payload, and the second element whatever followed |
 | `988_loop_values_of_words_runtime.mlx` | a loop's value of three words or more: the words after the second lay in a place that the first `break` made, so another `break` stored them through an address nobody had worked out (`ResultPlace.apart`) |
 | `989_replaced_through_addresses_runtime.mlx` | what is read of a variable that was replaced as a whole while something points at it (`v = other`, `p.* = other`): forwarding took the `mem_copy` for the first write of its storage and gave a field the value it had before (`copiesIntoFreshStorage`) |

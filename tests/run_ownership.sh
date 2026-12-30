@@ -73,6 +73,10 @@
 #
 #   - tests/threads/e6011_frame_returned.mlx refused at each line that says
 #     so with its words, and nowhere else, at -O0 and -O2 alike;
+#   - an address that comes back through 300 functions, each before the one
+#     it calls, through 40 locals a loop shifts it along, and out of a table
+#     of 100 addresses, refused; the same with an address that was given
+#     accepted;
 #   - tests/985_returned_addresses_runtime.mlx, what may be returned though
 #     it is an address or was read through one, compiles without a word and
 #     exits 13 at -O0 and -O2.
@@ -493,6 +497,54 @@ for level in -O0 -O2; do
     else
         fail "e6011_frame_returned $level: exit $status, $said errors for $wanted places, not as written at lines:$missing"
     fi
+done
+# (The programs are made here: their length is what they are about.)
+long_returns() { # the address that is returned in the end
+    local index
+    echo "fn passed0(given: *const u64, n: u64) -> *const u64 { return passed1(given, n) }"
+    for ((index = 1; index < 300; index++)); do echo "fn passed$index(given: *const u64, n: u64) -> *const u64 { return passed$((index + 1))(given, n) }"; done
+    echo "fn passed300(given: *const u64, n: u64) -> *const u64 { return given }"
+    echo "fn passed(given: *const u64, n: u64) -> *const u64 {"
+    echo "    const x = n + 1"
+    echo "    return if x == 0 { given } else { passed0($1, x) }"
+    echo "}"
+    echo "fn shifted(given: *const u64, n: u64) -> *const u64 {"
+    echo "    const x = n + 1"
+    for ((index = 0; index < 40; index++)); do echo "    var v$index: *const u64 = given"; done
+    echo "    for i in 0..n {"
+    for ((index = 0; index < 39; index++)); do echo "        v$index = v$((index + 1))"; done
+    echo "        v39 = $1"
+    echo "    }"
+    echo "    return if x == 0 { given } else { v0 }"
+    echo "}"
+    echo "fn tabled(given: *const u64, n: u64) -> *const u64 {"
+    echo "    const x = n + 1"
+    echo "    var table: [100]*const u64 = undefined"
+    for ((index = 0; index < 99; index++)); do
+        echo "    var a$index: u64 = $index"
+        echo "    table[$index] = &a$index"
+    done
+    echo "    table[99] = $1"
+    echo "    return if x == 0 { given } else { table[99] }"
+    echo "}"
+    echo "pub fn main() -> u8 {"
+    echo "    const seven: u64 = 7"
+    echo "    const got = passed(&seven, 50).* + shifted(&seven, 50).* + tabled(&seven, 50).*"
+    echo "    return if got == 21 { 13 } else { 1 }"
+    echo "}"
+}
+long_returns "&x" > "$work/long_returns.mlx"
+long_returns "given" > "$work/long_returns_given.mlx"
+for level in -O0 -O2; do
+    status=0
+    output=$("$compiler" --quiet "$level" "$work/long_returns.mlx" -o "$work/frames" 2>&1) || status=$?
+    said=$(grep -c ': error: MLX-E6011: what is returned leads to `x`,' <<< "$output" || true)
+    if [[ $status -eq 10 && $said -eq 3 ]]; then
+        pass "long_returns $level: refused at its three places"
+    else
+        fail "long_returns $level: exit $status, $said errors for three places: $output"
+    fi
+    silent long_returns_given "$work/long_returns_given.mlx" 13 "$level"
 done
 silent 219_autodrop_reinitialize_runtime tests/219_autodrop_reinitialize_runtime.mlx 2
 silent 399_generic_noncopy_autodrop_runtime tests/399_generic_noncopy_autodrop_runtime.mlx 13
