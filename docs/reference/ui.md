@@ -431,7 +431,9 @@ parts. A folder being opened shows its first 256 entries at once and the
 rest as it comes, every 100 ms, each time in the order the folder is
 sorted by; a folder read again (it changed, F5, after a paste) keeps what
 it shows until the new reading is whole, then has its selection and its
-cursor back by name and is scrolled where it was. Asking again ends the
+cursor back by name and is scrolled where it was (the names are taken
+when the new list arrives, so what was clicked meanwhile is what stays
+selected). Asking again ends the
 reading before. What makes or renames an entry says which name to select
 when the reading brings it (`folder.selectWhenRead`). While something
 points at entries by their place (a press, the menu, renaming) the parts

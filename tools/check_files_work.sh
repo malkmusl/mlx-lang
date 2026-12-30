@@ -16,6 +16,7 @@
 #     half copied is left;
 #   - a folder that changed is read again beside the window with the
 #     selection kept by name, and a folder opened lists every entry;
+#   - what is clicked while a folder is read again stays selected;
 #   - a folder of pictures gets its thumbnails made beside the window
 #     (projects/desktop/shared/thumbs.mlx), a file that is no picture its
 #     mark.
@@ -237,5 +238,33 @@ cmp -s "$work/reading-1.ppm" "$work/reading-2.ppm" && fail "the file another pro
 [[ -e "$trash/b.txt" && -e "$work/reading/Here/0-first.txt" && -e "$work/reading/Here/c.txt" ]] || fail "the selection did not stay on b.txt when the folder was read again: $(ls "$trash" | head -3 | tr '\n' ' ')"
 [[ $(count "$trash") -eq 3001 && $(count "$work/reading/Here/Many") -eq 0 ]] || fail "not every entry of the folder of 3,000 was listed: $(count "$trash") in the trash, $(count "$work/reading/Here/Many") left"
 echo "ok   a folder read again keeps its selection by name; a folder of 3,000 opened lists every entry"
+
+# What is clicked while the folder is read again stays the selection.
+# a.txt is selected, F5 reads the folder (8,000 files) again, and b.txt is
+# clicked before the new list is there: Delete then takes b.txt. (The
+# selection is kept by name when the new list arrives, not when it was
+# asked for: else the click is undone and a.txt goes.)
+mkdir -p "$work/clicked/Here"
+(cd "$work/clicked/Here" && seq -f 'm%05g' 1 8000 | xargs touch && touch a.txt b.txt)
+window clicked <<SCRIPT
+wait 1500
+pointer 272 100
+press 272
+release 272
+wait 300
+down 63
+up 63
+pointer 390 100
+press 272
+release 272
+wait 1500
+down 111
+up 111
+wait 1500
+close
+SCRIPT
+trash="$work/clicked/.local/share/Trash/files"
+[[ -e "$trash/b.txt" && ! -e "$trash/a.txt" && -e "$work/clicked/Here/a.txt" ]] || fail "a click while the folder was read again did not stay the selection: in the trash: $(ls "$trash" 2> /dev/null | tr '\n' ' ')"
+echo "ok   what is clicked while the folder is read again is what Delete takes"
 
 echo "PASS check_files_work"
