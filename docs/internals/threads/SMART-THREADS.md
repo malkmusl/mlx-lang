@@ -6173,7 +6173,7 @@ are reported), `std/src/task.mlx` and `task/` (new). Large.
 - **The sugar** also holds for a scope whose body is one spawn: it gives
   nothing, where the expression rule of step 20 would give a handle.
 
-*Tests*: `tests/run_tasks.sh`, 60 fixtures and what its header says
+*Tests*: `tests/run_tasks.sh`, 61 fixtures and what its header says
 beside them, all in `tests/threads/`: the plan's names with `_runtime`
 where they run, `task_captures_runtime`,
 `task_plain_values_runtime`, `task_owns_moved_capture_runtime`,

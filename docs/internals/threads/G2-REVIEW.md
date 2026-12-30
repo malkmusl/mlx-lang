@@ -1249,7 +1249,7 @@ An attack on the claim as built (2026-12-30): in a program whose task code
 has no `unsafe`, no two tasks reach the same mutable memory, nothing
 captured outlives its frame, every owner is dropped once, and a program
 without tasks is what it was. All 128 probes again, each verdict above as
-it stands; 288 programs more, written against the capture table row by
+it stands; some 250 programs more, written against the capture table row by
 row, at `-O0`, `-O2` and `-O3`; and those programs changed at random, some
 thousands of times, looking for a compiler that ends or hangs and for a
 program without `unsafe` that ends in a fault.
@@ -1269,7 +1269,9 @@ parameter or a loop's item is a value of its own when tasks write the
 memory it came from (`capture_alias_values_runtime`); W7002 and the regime
 gate find a function however it is come by, through a binding, a
 constant's field, a captured struct, a call's result, `combine`, an
-export, an instance (`w7002_reached_ways`, `e6002_regime_ways`). A handle
+export, an instance (`w7002_reached_ways`, `e6002_regime_ways`); a task
+spawned while the body unwinds is waited for and dropped once
+(`task_spawn_in_defer_runtime`). A handle
 or a scope does not get out of its scope by assignment, an out-parameter,
 a block, a container or a result; a primitive's kind of block cannot be
 taken by a function of the program's own, so no other scope can be given

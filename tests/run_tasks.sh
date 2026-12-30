@@ -192,6 +192,7 @@ traps parallel_map_overlap_trap "std.task.parallel_map: the source and the targe
 runs task_captures_runtime
 runs param_alias_capture_runtime
 runs capture_alias_values_runtime
+runs task_spawn_in_defer_runtime
 runs capture_view_inner_block_runtime
 runs owner_array_moved_into_task_runtime
 runs task_owns_moved_capture_runtime
