@@ -877,6 +877,163 @@ void engineResize(Engine* engine, int width, int height)
     }
 }
 
+// ---------------------------------------------------------------------
+// The frames in figures, for the test on the real machine: with
+// VOYAGER_TRACE one line every three seconds in which frames were made
+// (sayGPUFigures), and the same numbers on voyager://gpu (addGPUFacts),
+// each over the time since it was last asked. Sums of the process's
+// compositors (MlxLayerTreeHost::gpuFigures) and of our Vulkan driver
+// (libmlxvulkan's mlxVulkanFigures), two readings subtracted.
+
+struct GPUReading {
+    MlxLayerTreeHost::GPUFigures figures;
+    MonotonicTime at;
+};
+
+struct GPUSpan {
+    double seconds { 0 };
+    uint64_t frames { 0 };
+    double fps { 0 };
+    // Milliseconds a frame (an update, a frame taken).
+    double update { 0 };
+    double tiles { 0 };
+    double flush { 0 };
+    double compose { 0 };
+    double wait { 0 };
+    uint64_t takes { 0 };
+    double take { 0 };
+    uint64_t presents { 0 };
+    double submit { 0 };
+    double copy { 0 };
+    double presentedMB { 0 };
+    // Our driver's, a frame; `driver` false with another driver or none.
+    bool driver { false };
+    double submits { 0 };
+    double words { 0 };
+    double draws { 0 };
+    double passes { 0 };
+    double copies { 0 };
+    double copiedMB { 0 };
+    double inSubmit { 0 };
+    double waits { 0 };
+    double waiting { 0 };
+    uint64_t noRoom { 0 };
+};
+
+static GPUSpan gpuSpan(const GPUReading& before, const GPUReading& after)
+{
+    GPUSpan span;
+    auto& a = before.figures;
+    auto& b = after.figures;
+    span.seconds = (after.at - before.at).seconds();
+    span.frames = b.frames - a.frames;
+    double frames = std::max<uint64_t>(span.frames, 1);
+    if (span.seconds > 0)
+        span.fps = span.frames / span.seconds;
+    span.update = (b.update - a.update).milliseconds() / std::max<uint64_t>(b.updates - a.updates, 1);
+    span.tiles = (b.tiles - a.tiles).milliseconds() / frames;
+    span.flush = (b.flush - a.flush).milliseconds() / frames;
+    span.compose = (b.compose - a.compose).milliseconds() / frames;
+    span.wait = (b.wait - a.wait).milliseconds() / frames;
+    span.takes = b.takes - a.takes;
+    span.take = (b.take - a.take).milliseconds() / std::max<uint64_t>(span.takes, 1);
+    span.presents = b.presents - a.presents;
+    double presents = std::max<uint64_t>(span.presents, 1);
+    span.submit = (b.submit - a.submit).milliseconds() / presents;
+    span.copy = (b.copy - a.copy).milliseconds() / presents;
+    span.presentedMB = (b.presentedBytes - a.presentedBytes) / 1048576.0 / presents;
+    span.driver = b.driverNumbers >= 10 && a.driverNumbers == b.driverNumbers;
+    if (span.driver) {
+        auto of = [&](unsigned k) { return static_cast<double>(b.driver[k] - a.driver[k]); };
+        span.submits = of(0) / frames;
+        span.words = of(1) / frames;
+        span.inSubmit = of(2) / 1e6 / frames;
+        span.waits = of(3) / frames;
+        span.waiting = of(4) / 1e6 / frames;
+        span.draws = of(5) / frames;
+        span.passes = of(6) / frames;
+        span.copies = of(7) / frames;
+        span.copiedMB = of(8) / 1048576.0 / frames;
+        span.noRoom = b.driver[9] - a.driver[9];
+    }
+    return span;
+}
+
+static GPUReading gpuReading()
+{
+    return { MlxLayerTreeHost::gpuFigures(), MonotonicTime::now() };
+}
+
+static void sayGPUFigures(Tab& shown, MonotonicTime now)
+{
+    static GPUReading last = gpuReading();
+    if (now - last.at < 3_s)
+        return;
+    auto reading = gpuReading();
+    auto span = gpuSpan(last, reading);
+    last = reading;
+    if (!span.frames)
+        return;
+    char card[200] = "";
+    if (span.driver)
+        snprintf(card, sizeof(card), "; our driver a frame: %.1f submits %.0f words %.0f draws %.1f passes %.0f copies %.2f MB, in the card's submit %.2f ms, %.1f waits %.2f ms, no room %llu times", span.submits, span.words, span.draws, span.passes, span.copies, span.copiedMB, span.inSubmit, span.waits, span.waiting, static_cast<unsigned long long>(span.noRoom));
+    char taken[160] = "";
+    if (span.presents)
+        snprintf(taken, sizeof(taken), ", of it work given to the card %.2f and the card's copy to the window %.2f ms (%.2f MB)", span.submit, span.copy, span.presentedMB);
+    fprintf(stderr, "voyager: gpu: composed %s, tiles painted %s; %.1f s: fps %.1f (%llu frames); a frame: update %.1f tiles %.1f flush %.1f compose %.1f wait %.1f ms; a frame taken: %.2f ms%s%s\n",
+        shown.host->wayInWords().utf8().data(), shown.host->tilesInWords().utf8().data(), span.seconds, span.fps, static_cast<unsigned long long>(span.frames),
+        span.update, span.tiles, span.flush, span.compose, span.wait, span.take, taken, card);
+}
+
+static CString gpuNumber(const char* format, double value)
+{
+    char text[64];
+    snprintf(text, sizeof(text), format, value);
+    return CString(text);
+}
+
+// voyager://gpu's rows, over the time since the page was last made (it
+// asks again every two seconds).
+static void addGPUFacts(Vector<std::pair<CString, CString>>& facts)
+{
+    static GPUReading last = gpuReading();
+    auto reading = gpuReading();
+    auto span = gpuSpan(last, reading);
+    last = reading;
+    auto add = [&](const char* label, CString&& value) { facts.append({ CString(label), WTF::move(value) }); };
+    add("Measured over", gpuNumber("%.1f s", span.seconds));
+    add("Frames a second", gpuNumber("%.1f", span.fps));
+    add("Update of the page, each", gpuNumber("%.1f ms", span.update));
+    add("Wait for tiles, a frame", gpuNumber("%.1f ms", span.tiles));
+    add("Layers taken and tiles uploaded (flush), a frame", gpuNumber("%.1f ms", span.flush));
+    add("Composing, a frame", gpuNumber("%.1f ms", span.compose));
+    add("Wait for the frame's pixels, a frame", gpuNumber("%.1f ms", span.wait));
+    add("Taking a frame holds the window's thread", gpuNumber("%.2f ms", span.take));
+    if (span.presents) {
+        add("Of it: work given to the card", gpuNumber("%.2f ms", span.submit));
+        add("Of it: the card's copy into the window", gpuNumber("%.2f ms", span.copy));
+        add("Copied into the window, a frame", gpuNumber("%.2f MB", span.presentedMB));
+    }
+    if (span.driver) {
+        add("Our driver: submits a frame", gpuNumber("%.1f", span.submits));
+        add("Our driver: words of commands a frame", gpuNumber("%.0f", span.words));
+        add("Our driver: draws a frame", gpuNumber("%.0f", span.draws));
+        add("Our driver: render passes a frame", gpuNumber("%.1f", span.passes));
+        add("Our driver: copies a frame", gpuNumber("%.0f", span.copies));
+        add("Our driver: copied by the card a frame (uploads and the window)", gpuNumber("%.2f MB", span.copiedMB));
+        add("Our driver: in the card's submit, a frame", gpuNumber("%.2f ms", span.inSubmit));
+        add("Our driver: waits for the card a frame", gpuNumber("%.1f", span.waits));
+        add("Our driver: waiting for the card, a frame", gpuNumber("%.2f ms", span.waiting));
+        add("Our driver: submits the card had no room for", gpuNumber("%.0f", static_cast<double>(span.noRoom)));
+    } else
+        add("Our driver", CString("not in use (another driver's counts are not known)"));
+    for (const char* variable : { "ANGLE_FEATURE_OVERRIDES_ENABLED", "ANGLE_FEATURE_OVERRIDES_DISABLED", "MLX_COMPOSITING", "MLX_PAINTING" }) {
+        if (const char* value = getenv(variable); value && *value)
+            add(variable, CString(value));
+    }
+}
+
+
 // One turn of WebCore's loop (timers, loads, tasks: every tab's); 1 when
 // the compositor of the tab shown has a frame to show. (Each page's
 // rendering update runs on the frame clock: its compositor's
@@ -918,6 +1075,8 @@ int engineCycle(Engine* engine)
         return 0;
     keepDark(*engine, *shown);
     auto now = MonotonicTime::now();
+    if (engine->trace)
+        sayGPUFigures(*shown, now);
     if (engine->trace && now - engine->lastTrace >= 500_ms) {
         unsigned paints = shown->host->paints();
         unsigned frames = shown->host->frames();
@@ -1581,7 +1740,13 @@ void answerInternal(const Engine& engine, MlxSchemeTask& task)
     }
     auto ownFacts = facts();
     addCompositingFacts(engine, ownFacts);
-    auto& shownFacts = downloadsPage ? downloadFacts : ownFacts;
+    Vector<std::pair<CString, CString>> gpuFacts;
+    bool gpuPage = equalLettersIgnoringASCIICase(url.host(), "gpu"_s);
+    if (gpuPage) {
+        addCompositingFacts(engine, gpuFacts);
+        addGPUFacts(gpuFacts);
+    }
+    auto& shownFacts = downloadsPage ? downloadFacts : gpuPage ? gpuFacts : ownFacts;
     Vector<const char*> pairs;
     for (auto& fact : shownFacts) {
         pairs.append(fact.first.data());

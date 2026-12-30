@@ -37,6 +37,10 @@ tools/check_mlx_vulkan.sh                # the headers in C and C++, a buffer fi
   not started, hung, without a graphics ring, switched off). The library
   for Linux carries none.
   `mlxVulkanOwnDriver()` says whether the driver in use is our own.
+  `mlxVulkanFigures(numbers, room)` gives what that driver counted since
+  the library was loaded (submits, words, time in the card's submit, waits
+  and their time, draws, passes, copies and their bytes, submits without
+  room): `library.carryFigures(read)` of the same root module.
 - **The dispatch**: objects are the driver's, unwrapped; the first word of
   each dispatchable one (left to the loader by the loader/driver
   interface) points to its instance's or its device's table (`dispatch.mlx`),

@@ -149,6 +149,10 @@ static void mlxSayANGLEFeatures(EGLDisplay display)
     for (auto* name : names)
         fprintf(stderr, " %s", name);
     fprintf(stderr, "\n");
+    for (const char* variable : { "ANGLE_FEATURE_OVERRIDES_ENABLED", "ANGLE_FEATURE_OVERRIDES_DISABLED" }) {
+        if (const char* asked = getenv(variable); asked && *asked)
+            fprintf(stderr, "ANGLE: the environment's %s=%s\n", variable, asked);
+    }
 }
 
 void* mlxANGLEDisplay()
@@ -169,24 +173,15 @@ void* mlxANGLEDisplay()
         // costs a compile of its shaders on the processor, and one the
         // driver refuses makes a program that does not link of a draw that
         // is missing.
-        // Nor ANGLE's "allocateNonZeroMemory", its test for programs that
-        // take new memory for zeroed: it was on in this build (which
-        // nothing in ANGLE's sources explains), and with it every new
-        // texture was cleared by a submit of its own that was waited for,
-        // every new buffer filled by the processor before it was written,
-        // a staging buffer of a tile's upload among them (a megabyte for a
-        // megabyte). MLX_TRACE_COMPOSITOR says which features are on.)
+        // ANGLE reads ANGLE_FEATURE_OVERRIDES_ENABLED and _DISABLED of
+        // the environment after this list, and they win: with
+        // "allocateNonZeroMemory" in the first, as in the container the
+        // port is measured in, every new texture is cleared by a submit of
+        // its own and every new buffer filled by the processor, a staging
+        // buffer of a tile's upload among them. MLX_TRACE_COMPOSITOR says
+        // which features are on and what the environment asked.)
         static const char* hostMemory[] = { "supportsExternalMemoryHost", nullptr };
-        static const char* without[] = { "asyncGarbageCleanup", "allocateNonZeroMemory", mlxGPUDriverIsOurs() ? "warmUpPipelineCacheAtLink" : nullptr, nullptr };
-        // (In this build the list alone leaves "allocateNonZeroMemory" and
-        // "disableDepthStencilResolveThroughAttachment" on, and they are
-        // off as soon as ANGLE_FEATURE_OVERRIDES_ENABLED is in the
-        // environment, empty or not: measured, not understood. ANGLE's
-        // source sets the first to false and reads the variable through
-        // getenv alone, so this looks like wrong code in ANGLE's reading
-        // of an unset variable. Until that is found the variable is set,
-        // empty, unless the user has set it.)
-        setenv("ANGLE_FEATURE_OVERRIDES_ENABLED", "", 0);
+        static const char* without[] = { "asyncGarbageCleanup", mlxGPUDriverIsOurs() ? "warmUpPipelineCacheAtLink" : nullptr, nullptr };
         for (bool withHostMemory : { true, false }) {
             Vector<EGLAttrib> attributes {
                 EGL_PLATFORM_ANGLE_TYPE_ANGLE, EGL_PLATFORM_ANGLE_TYPE_VULKAN_ANGLE,

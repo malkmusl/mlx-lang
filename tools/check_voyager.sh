@@ -56,7 +56,10 @@
 #      (which keeps Voyager/0.1, no build number) (with VOYAGER_TRACE
 #      the engine writes an internal page's text); about:about is
 #      voyager://about again, an unknown voyager://nothing a 404 page
-#      ("Not Found"), voyager:// the index ("Voyager Pages"); on a dark
+#      ("Not Found"), voyager:// the index ("Voyager Pages"),
+#      voyager://gpu "Voyager Graphics" with how pages are composed and a
+#      frame's figures, which VOYAGER_TRACE also says as a line every
+#      three seconds ("voyager: gpu: composed ..."); on a dark
 #      desktop voyager://about is in its own dark design (the theme's dark
 #      background), not forced dark; voyager://version shows the
 #      profile Voyager keeps its data in ($XDG_DATA_HOME/voyager, here
@@ -644,6 +647,7 @@ address_script() {
     address_script about:about
     address_script voyager://nothing
     address_script voyager://
+    address_script voyager://gpu
     printf 'close\n'
 } > "$work/internal.script"
 run_scenario internal "$work/internal.script" "$work/voyager-internal"
@@ -667,6 +671,9 @@ echo "ok   about:about is voyager://about"
 grep -q "^voyager: url voyager://nothing$" "$log" && grep -q "^voyager: title Not Found$" "$log" || { cat "$log" >&2; fail "an unknown voyager: page is no 404 page"; }
 grep -q "^voyager: title Voyager Pages$" "$log" || { cat "$log" >&2; fail "voyager:// is not the index of the pages"; }
 echo "ok   voyager://nothing is a 404 page, voyager:// the index"
+grep -q "^voyager: title Voyager Graphics$" "$log" && grep -q "^voyager: tab 1 text Pages composed	by the " "$log" && grep -q "^voyager: tab 1 text Frames a second	[0-9.]*$" "$log" && grep -q "^voyager: tab 1 text Composing, a frame	[0-9.]* ms$" "$log" || { cat "$log" >&2; fail "voyager://gpu does not show how pages are composed and a frame's figures"; }
+grep -q "^voyager: gpu: composed by the .*; a frame: update [0-9.]* tiles [0-9.]* flush [0-9.]* compose [0-9.]* wait [0-9.]* ms; a frame taken: " "$log" || { cat "$log" >&2; fail "VOYAGER_TRACE has no line of the frames' figures (voyager: gpu: ...)"; }
+echo "ok   voyager://gpu shows how pages are composed and a frame's figures; VOYAGER_TRACE says them as a line"
 write_runner "$work/voyager-internal-dark" voyager://about MLX_COLOR_SCHEME=dark
 printf 'wait 10000\nshot %s\nclose\n' "$work/about-dark.ppm" > "$work/internal-dark.script"
 run_scenario internal-dark "$work/internal-dark.script" "$work/voyager-internal-dark"

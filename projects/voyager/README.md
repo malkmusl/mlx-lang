@@ -226,6 +226,7 @@ starts with: its icon, version and engine, and how pages are composed.</td>
 | `voyager://about` | Voyager, its version and engine, and what composes pages and paints their tiles now: the graphics card or the processor, and why |
 | `voyager://version` | everything about this build, as `chrome://version` |
 | `voyager://downloads` | the downloads, with the popover's actions |
+| `voyager://gpu` | how pages are composed and what a frame costs, in figures of the last two seconds (below) |
 
 An unknown `voyager://` page is a 404 page. The pages are made by
 [`pages.mlx`](pages.mlx), in the theme's light and dark colours.
@@ -274,6 +275,36 @@ way the desktop's programs draw), else on the CPU; `--compositing` asks for
 one, and `VOYAGER_TRACE=1` says which it became and why
 ([`projects/webkit/PORT.md`](../webkit/PORT.md), "Compositing on the card
 without a graphics ring").
+What a frame costs, for a test on the real machine: with `VOYAGER_TRACE=1`
+one line every three seconds in which frames were made,
+
+    voyager: gpu: composed by the graphics card (..., our own driver), tiles
+    painted by the processor and uploaded; 3.0 s: fps 20.6 (62 frames); a
+    frame: update 19.7 tiles 5.2 flush 1.6 compose 7.7 wait 0.0 ms; a frame
+    taken: 2.96 ms, of it work given to the card 0.72 and the card's copy to
+    the window 0.22 ms (15.86 MB); our driver a frame: 1.8 submits 34930
+    words 862 draws 11.9 passes 2793 copies 16.87 MB, in the card's submit
+    0.65 ms, 1.7 waits 0.00 ms, no room 0 times
+
+and the same numbers as a table on `voyager://gpu`, over the time since the
+page was last made (it asks again every two seconds; the frames are every
+tab's, so scroll a page in another window beside it). In the line's order:
+which path composes and who paints the tiles; frames composed a second;
+the mean of a page's update on the main thread (style, layout, recording),
+of an update's wait for its tiles' painting, of the compositor taking the
+layers' changes and uploading tiles (flush), of composing, of the wait for
+the frame's pixels; how long taking a frame held the window's thread, and
+of that the time ANGLE's work was given to the card and the card's copy
+into the window's buffer with its wait; then what our Vulkan driver
+counted a frame (submits and their words, draws, render passes, copy
+packets and megabytes copied by the card, uploads and the window's frame
+together, the time in the card's submit, which is the kernel's check of
+the stream, the waits for the card and their time, and submits the card
+had no room for at first). The driver's part is missing with another
+driver; on the processor's path the frame is not "taken" by the card and
+that part is missing too. The page also shows `ANGLE_FEATURE_OVERRIDES_*`,
+`MLX_COMPOSITING` and `MLX_PAINTING` of the environment when they are set
+(ANGLE obeys the first two after everything the port asks of it).
 `VOYAGER_TRACE=1` says on standard error what Voyager does, among it
 each page's end: `voyager: tab N loaded: URL TITLE`, or `voyager: tab N
 failed: URL (DOMAIN CODE: WHY)`, why as the network layer says it

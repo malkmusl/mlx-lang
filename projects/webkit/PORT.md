@@ -1300,6 +1300,24 @@ other, each too small to be shared out before another processor wakes up.
 prints each frame's times (the flush, the wait for the frame's pixels,
 the paint, the wait for the update's tiles) and its damage's bounds,
 `MLX_TRACE_LAYER_PAINTS` each recording of a layer.
+The same times as sums of the process, for a reader that takes two
+readings and subtracts: `MlxLayerTreeHost::gpuFigures()` (frames with
+their flush, tiles' wait, wait and composing; the page's updates on the
+main thread; frames taken, with the time ANGLE's work was given to the
+card and the card's copy into the window; and what our Vulkan driver
+counted, `mlxVulkanFigures` of libmlxvulkan). Voyager says them as one
+line every three seconds and on `voyager://gpu`
+(projects/voyager/README.md). With `MLX_TRACE_COMPOSITOR` the port also
+says once which of ANGLE's features are on (`ANGLE: N of M features on:
+...`) and what the environment asked of them
+(`ANGLE_FEATURE_OVERRIDES_ENABLED`, `_DISABLED`, which ANGLE reads after
+the port's own list and which win): a container that sets
+`allocateNonZeroMemory` there, as the one this port is measured in does,
+makes ANGLE clear every new image by a submit of its own and fill every
+new buffer on the processor, the staging buffer of a tile's upload among
+them (measured on the model of the card while YouTube's results scroll:
+4 of 5.8 submits a frame in the mean, up to 56 in a frame, and 9 % of the
+compositor thread's samples); measurements of the card's path unset it.
 
 Voyager presents frames as they come: the compositor wakes the window's
 loop through a pipe (`RunLoop::setWakeUpCallback`, `ui.host.watchDescriptor`),

@@ -485,6 +485,10 @@ left out there.
   command buffers, viewports turned over or beginning outside the target,
   several vertex buffers, push constants, instances, `gl_FragCoord` and
   `gl_FrontFacing`, and submits larger than one of the kernel's.
+- `tests/886_vulkan_figures_runtime.mlx` holds what the driver counts of
+  its own work (`mlxVulkanFigures` of the library): a submit and its words
+  when the card takes them, draws, passes and copies as they are recorded,
+  a command buffer never given, a reading into less room.
 - `tests/939_vulkan_long_command_buffers_runtime.mlx` holds command buffers
   of any length: 9000 draws in one render pass, each with another pipeline,
   viewport and colour, in the primary and in a secondary, copies of 4096 rows

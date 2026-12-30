@@ -620,6 +620,17 @@ driver in it:
 - `library/borrowed.mlx`: in the test build, a system's driver offered as if
   it were ours, to lose its device at a submit of one's choice.
 
+The driver counts its own work (`figures.mlx`: submits the card took and
+their words, the time in the card's submit, waits for the card and their
+time, draws, render passes and copy packets as they are recorded, the
+bytes copied, submits the card had no room for at first), with an atomic
+add each and two readings of the clock around a submit and a wait, the
+same whatever a program does. Every root module carries the reader into
+the library (`library.carryFigures`), which gives it to programs as
+`mlxVulkanFigures`: Voyager's line of its frames and `voyager://gpu` are
+made of two readings. `tests/886_vulkan_figures_runtime.mlx` holds the
+counts.
+
 `tools/check_voyager_driver.sh` draws WebKit's pages through it, against
 lavapipe; how to run one page is at its top. A command ANGLE comes to need
 goes into `needs.mlx`.

@@ -71,6 +71,7 @@ WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_BEGIN
 #include <skia/utils/SkNWayCanvas.h>
 WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_END
 #include <stdlib.h>
+#include <wtf/Scope.h>
 #include <wtf/Condition.h>
 #include <wtf/HexNumber.h>
 #include <wtf/NeverDestroyed.h>
@@ -686,6 +687,12 @@ public:
             mlxGiveUpGPU("its device was lost, or did not end the copy of a frame");
         if (trace)
             fprintf(stderr, "compositor present: release %.1f copy %.1f acquire %.1f ms\n", (t1 - t0).milliseconds(), (t2 - t1).milliseconds(), (MonotonicTime::now() - t2).milliseconds());
+        if (copied > 0) {
+            uint64_t bytes = 0;
+            for (size_t k = 0; k + 3 < rectangles.size(); k += 4)
+                bytes += static_cast<uint64_t>(rectangles[k + 2]) * rectangles[k + 3] * 4;
+            MlxLayerTreeHost::notePresented(t1 - t0, t2 - t1, rectangles.isEmpty() ? static_cast<uint64_t>(width) * height * 4 : bytes);
+        }
         return copied > 0;
     }
 
@@ -1566,6 +1573,7 @@ void MlxLayerTreeHost::updateRendering()
     if (!page || m_invalidated || m_isUpdatingRendering)
         return;
     SetForScope updating(m_isUpdatingRendering, true);
+    auto updateFigure = makeScopeExit([began = MonotonicTime::now()] { noteUpdated(MonotonicTime::now() - began); });
     MlxPaintingTime time;
     if (m_paceTimer)
         m_paceTimer->stop();
@@ -2986,6 +2994,8 @@ bool MlxLayerTreeHost::presentFrame(uint32_t* pixels, int width, int height, int
     static bool trace = getenv("MLX_TRACE_COMPOSITOR");
     if (trace && taken)
         fprintf(stderr, "compositor take %.1f ms (presented %.1f)\n", (MonotonicTime::now() - asked).milliseconds(), presentTime);
+    if (taken)
+        noteTaken(MonotonicTime::now() - asked);
     return taken;
 }
 
@@ -3107,6 +3117,7 @@ void MlxLayerTreeHost::FrameRecord::painted(const IntSize& size, const std::opti
 void MlxLayerTreeHost::countFrame(FrameRecord&& record)
 {
     ++m_frames;
+    noteFrame(record);
     record.ended = MonotonicTime::now();
     Seconds ticks = 3_s / MlxDisplayLink::framesPerSecond();
     Locker locker { m_recordsLock };
@@ -3145,6 +3156,90 @@ MlxLayerTreeHost::LastSecond MlxLayerTreeHost::lastSecond() const
             last.rate = last.frames / span.seconds();
     }
     return last;
+}
+
+// ---------------------------------------------------------------------
+// The figures of the process's frames (GPUFigures): sums in nanoseconds,
+// added to by the compositor's thread and by the thread that takes
+// frames, read by any.
+
+// (libmlxvulkan.so.1's, compiler/libc/vulkan/vulkan.mlx.)
+extern "C" size_t mlxVulkanFigures(uint64_t* into, size_t room);
+
+namespace {
+struct FigureSums {
+    std::atomic<uint64_t> frames { 0 };
+    std::atomic<uint64_t> flush { 0 };
+    std::atomic<uint64_t> tiles { 0 };
+    std::atomic<uint64_t> wait { 0 };
+    std::atomic<uint64_t> compose { 0 };
+    std::atomic<uint64_t> takes { 0 };
+    std::atomic<uint64_t> take { 0 };
+    std::atomic<uint64_t> presents { 0 };
+    std::atomic<uint64_t> submit { 0 };
+    std::atomic<uint64_t> copy { 0 };
+    std::atomic<uint64_t> presentedBytes { 0 };
+    std::atomic<uint64_t> updates { 0 };
+    std::atomic<uint64_t> update { 0 };
+};
+FigureSums s_figures;
+
+uint64_t nanosecondsOf(Seconds time)
+{
+    return time > 0_s ? static_cast<uint64_t>(time.nanoseconds()) : 0;
+}
+}
+
+void MlxLayerTreeHost::noteFrame(const FrameRecord& record)
+{
+    ++s_figures.frames;
+    s_figures.flush += nanosecondsOf(record.flush);
+    s_figures.tiles += nanosecondsOf(record.tiles);
+    s_figures.wait += nanosecondsOf(record.wait);
+    s_figures.compose += nanosecondsOf(record.paint);
+}
+
+void MlxLayerTreeHost::notePresented(Seconds submit, Seconds copy, uint64_t bytes)
+{
+    ++s_figures.presents;
+    s_figures.submit += nanosecondsOf(submit);
+    s_figures.copy += nanosecondsOf(copy);
+    s_figures.presentedBytes += bytes;
+}
+
+void MlxLayerTreeHost::noteUpdated(Seconds time)
+{
+    ++s_figures.updates;
+    s_figures.update += nanosecondsOf(time);
+}
+
+void MlxLayerTreeHost::noteTaken(Seconds held)
+{
+    ++s_figures.takes;
+    s_figures.take += nanosecondsOf(held);
+}
+
+MlxLayerTreeHost::GPUFigures MlxLayerTreeHost::gpuFigures()
+{
+    GPUFigures figures;
+    figures.frames = s_figures.frames.load();
+    figures.flush = Seconds::fromNanoseconds(s_figures.flush.load());
+    figures.tiles = Seconds::fromNanoseconds(s_figures.tiles.load());
+    figures.wait = Seconds::fromNanoseconds(s_figures.wait.load());
+    figures.compose = Seconds::fromNanoseconds(s_figures.compose.load());
+    figures.takes = s_figures.takes.load();
+    figures.take = Seconds::fromNanoseconds(s_figures.take.load());
+    figures.presents = s_figures.presents.load();
+    figures.submit = Seconds::fromNanoseconds(s_figures.submit.load());
+    figures.copy = Seconds::fromNanoseconds(s_figures.copy.load());
+    figures.presentedBytes = s_figures.presentedBytes.load();
+    figures.updates = s_figures.updates.load();
+    figures.update = Seconds::fromNanoseconds(s_figures.update.load());
+    // (The library answers from its own counters, without opening a
+    // driver: nothing is asked of a card the processor's path never had.)
+    size_t numbers = mlxVulkanFigures(figures.driver.data(), figures.driver.size());
+    figures.driverNumbers = static_cast<unsigned>(std::min(numbers, figures.driver.size()));
+    return figures;
 }
 
 } // namespace WebCore

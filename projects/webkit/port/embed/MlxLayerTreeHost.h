@@ -54,6 +54,7 @@
 #include "IntSize.h"
 #include "PlatformWheelEvent.h"
 #include "port/embed/MlxCardCanvas.h"
+#include <array>
 #include <atomic>
 #include <memory>
 #include <optional>
@@ -215,6 +216,47 @@ public:
         uint64_t pixels { 0 };
     };
     LastSecond lastSecond() const;
+    // What every host of the process did since it began, as sums: for the
+    // one line a browser says of its frames every few seconds and its
+    // page of them (Voyager's VOYAGER_TRACE=gpu, voyager://gpu); a reader
+    // takes two and subtracts. Counting is a few atomic adds a frame.
+    struct GPUFigures {
+        // Frames composed, and in them: the layers' changes taken with
+        // the tiles' uploads (flush), the wait of updates for their
+        // tiles' painting (tiles), the wait for the frame's pixels
+        // (wait), the composing itself (compose).
+        uint64_t frames { 0 };
+        Seconds flush;
+        Seconds tiles;
+        Seconds wait;
+        Seconds compose;
+        // The page's updates on the main thread (style, layout, the
+        // layers' recording) and their time.
+        uint64_t updates { 0 };
+        Seconds update;
+        // Frames the embedder took, the time that held its thread, and of
+        // it, of frames presented by the card: giving ANGLE's work to the
+        // card (submit), the card's copy into the window's buffer with
+        // the wait for it (copy), and the bytes copied.
+        uint64_t takes { 0 };
+        Seconds take;
+        uint64_t presents { 0 };
+        Seconds submit;
+        Seconds copy;
+        uint64_t presentedBytes { 0 };
+        // Our own driver's counts (mlxVulkanFigures of libmlxvulkan, in
+        // the order of projects/brix/vulkan/figures.mlx): submits, words,
+        // nanoseconds in the card's submit, waits, nanoseconds in them,
+        // draws, passes, copy packets, bytes copied, submits without
+        // room. `driverNumbers` is 0 with another driver or none.
+        std::array<uint64_t, 10> driver { };
+        unsigned driverNumbers { 0 };
+    };
+    WEBCORE_EXPORT static GPUFigures gpuFigures();
+    // (Called where a frame is presented and taken.)
+    static void notePresented(Seconds submit, Seconds copy, uint64_t bytes);
+    static void noteTaken(Seconds held);
+    static void noteUpdated(Seconds);
     void didPaintLayer() { ++m_paints; }
     // Somebody waits for what a page shows next (the embedder's input, a
     // load it begins): for a moment all processors paint and no frame
@@ -329,6 +371,7 @@ private:
     void addReasonLocked(CompositionReason, MonotonicTime asked) WTF_REQUIRES_LOCK(m_stateLock);
     void waitForTilesLocked() WTF_REQUIRES_LOCK(m_stateLock);
     void countFrame(FrameRecord&&);
+    static void noteFrame(const FrameRecord&);
     RefPtr<ScrollingTree> mainThreadScrollingTree();
 
     WeakPtr<Page> m_page;
