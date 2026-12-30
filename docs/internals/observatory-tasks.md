@@ -58,6 +58,34 @@ by token, declaration by declaration and use by use; the numbers against
 a walk of the folders; a file of 2.6 MB whose tokens do not fit a part; a
 file known before the tree is read; a folder of five files.
 
+## The map drawn on the processor: bands of rows
+
+Without a GPU device (the usual case on brixOS today, and
+`MLX_CANVAS=cpu`) `scene.drawCpu` shades every pixel of the map from the
+tiles' lists, each pixel a function of the scene alone. It does so in
+bands of sixteen rows (a row of tiles; [`Band`](../../projects/observatory/scene.mlx)),
+several at a time with `task.parallel_for`; the scene is sorted and
+binned before, by the calling thread. A band writes its own rows and
+reads the scene; the background's tile numbers, three module variables
+of the map view, go into the bands as numbers. A view of fewer than
+65,536 pixels is drawn by the calling thread alone. The picture is the
+one a single thread draws, word for word
+(`tests/1031_observatory_scene_bands_runtime.mlx`, in
+`tests/run_std_modules.sh`: spheres, glows and lines at chance, drawn
+both ways and compared; a short last band, a view cut off by the
+picture's edge, a small and an empty one; nothing outside the view is
+written), so `tools/check_observatory.sh`'s comparison of the GPU's and
+the processor's pictures holds as before.
+
+The machine was never free while this was measured (a load of 8 to 11 on
+four processors, from other work), so the figures show less than four
+processors give:
+
+| | one thread | bands |
+|---|---|---|
+| a scene of 1,500 primitives at 1400 x 900, the least of six frames | 940 to 1,080 ms | 360 to 620 ms |
+| this repository in the window, the frame log's raster time, the middle frame (7 and 11 frames) | 722 ms | 445 ms |
+
 ## Observatory read this repository again for ever
 
 Not a matter of tasks, but found on the way and mended first: see

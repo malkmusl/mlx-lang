@@ -823,7 +823,8 @@ of popping up.
   Then it puts what the 2D canvas drew (panels, labels) over them. The panel
   (`std.ui.wayland.panel`) runs it through its `scene` hook, in the same
   frame after the canvas. Without Vulkan, `scene.drawCpu` draws the same
-  picture on the CPU.
+  picture on the CPU, in bands of rows on as many processors as there
+  are ([`docs/internals/observatory-tasks.md`](../../docs/internals/observatory-tasks.md)).
 
 The compiler puts struct literals and structs returned by value in an arena
 that is never freed. See
