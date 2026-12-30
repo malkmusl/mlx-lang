@@ -2402,6 +2402,10 @@ several at once on a `Pool` of threads (`submit`, `nextReady`).
   whose slices the CPU's decoder takes. Each picture is given out grey,
   decoded at once or on two threads, and the deblocking filter leaves it
   alone.
+- `tests/937_h264_samples_runtime.mlx`: `std.h264.samples`, the arithmetic
+  on samples, has each loop twice, in Mlx and with SSE2. Copies, prediction
+  at every fraction and width, weights, the 4x4 transform and deblocking are
+  run both ways on samples at random and must agree in every one.
 
 ### H.265 (`std.h265`, `std.h265.decode`)
 
@@ -2428,6 +2432,25 @@ picture sets and the pictures skipped after a random access.
   2^32 - 2, order counts that go on past 2^30; H.264 coefficient levels of
   2^28 and vector differences of 2^31 - 1. Each once ended the program and is
   refused; the largest values in range are still taken.
+
+### Several videos at once (`std.codec_share`)
+
+A program that plays one video gives it a pool of its own (`createPool`). A
+page of videos would then have as many threads and tables as videos, so its
+decoders are made with `createPoolAmong(allocator, budget)` instead: together
+they decode `budget` pictures at a time on `std.task`'s pool. The one that
+goes first (`setWeight` with `WEIGHT_FIRST`: the one that is heard, or that
+fills the window) has these seats, the others what it leaves; one without a
+seat decodes on its own thread. The memory a picture is decoded with is
+shared, and what waits decoded has one bound for all of them.
+
+`tests/937_video_shared_workers_runtime.mlx` decodes two H.264 videos and an
+H.265 one together (`tests/support/media/h265_main10_stream.mlx` holds that
+one's stream): each comes out bit for bit as its reference, also when two of
+them take the first place from each other between their pictures. None keeps
+more pictures waiting or more frames than playing needs, and nothing is kept
+when the last is gone. The same test holds `std.gpu.convert`, which turns
+decoded pictures into the window's pixels, to its loops in Mlx.
 
 ### VP9 (`std.vp9`)
 
