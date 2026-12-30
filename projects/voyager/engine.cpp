@@ -542,6 +542,9 @@ struct Engine {
     // (From then until the window was woken again: its tick does not turn
     // the loop either.)
     bool turnWaitsForFrame { false };
+    // (WebCore's loop has not turned since a frame went first: no other
+    // goes first before it has.)
+    bool turnIsOwed { false };
     // VOYAGER_TRACE: the shown tab's compositor's counts last written.
     unsigned tracedPaints { 0 };
     unsigned tracedFrames { 0 };
@@ -904,6 +907,7 @@ int engineCycle(Engine* engine)
 {
     if (engine->turnWaitsForFrame)
         return 1;
+    engine->turnIsOwed = false;
     if (mlxTracesChain())
         mlxSayOfChain("main", "loop turn begins");
     RunLoop::cycle();
@@ -967,17 +971,21 @@ int engineDescriptor(Engine* engine)
 // style, layout: tens of milliseconds on a large page) may be waiting:
 // 1 when the window is to draw first and be woken again for the rest.
 // Once for a frame: a window that cannot draw now (the desktop has not
-// asked for its next frame yet) does not hold up the page.
+// asked for its next frame yet) does not hold up the page. And once for a
+// turn: where drawing the window takes longer than the compositor's next
+// frame of a video or an animation (a large window, a slow machine), a new
+// one is ready each time, and WebCore's loop would never turn.
 static bool showFrameFirst(Engine& engine)
 {
     Tab* shown = engine.shown;
-    if (mlxChainIsSerial() || !engine.compositing || !shown || !shown->host || !shown->host->hasNewFrame())
+    if (mlxChainIsSerial() || !engine.compositing || engine.turnIsOwed || !shown || !shown->host || !shown->host->hasNewFrame())
         return false;
     if (std::exchange(engine.showsFrameFirst, true))
         return false;
     if (mlxTracesChain())
         mlxSayOfChain("main", "a frame is ready: the window draws first");
     engine.turnWaitsForFrame = true;
+    engine.turnIsOwed = true;
     signalWindow(engine);
     return true;
 }

@@ -1199,21 +1199,22 @@ What WebKit has for compositing, and what the port takes:
   before the tick or, as most pages do, at the end of a long callback, it
   runs once, however many ticks passed, as the main thread's next task: the
   window's turn is between the two, so input is heard and the frame just
-  made is shown), so
-  `requestAnimationFrame` keeps the display's rhythm: one callback a
+  made is shown), so `requestAnimationFrame` keeps the display's rhythm: one callback a
   refresh, no more than one a tick over time. The kept refresh is of a tick
   that the page's updates come with: on a display faster than 60 a second
   they come with every other tick or fewer (`relevantForUpdateFrequency`),
   and one of another tick would use the request up without an update, and
   the page stand still; for the same reason the clock goes on for as many
-  ticks after the last asked for as lie between two updates. Voyager shows a frame before it turns WebCore's loop again
-  (`showFrameFirst` in engine.cpp: the window's frame-ready event is
-  answered first, one turn at most held back), since the next update now
-  sits in that loop when a frame becomes ready. Resize, a hidden page, a
-  compositor changed (CPU and card), forced dark mode, video, WebGL and
-  canvas layers go through the same take as before: their state is
-  committed with the update's. Two things that were rare with one step
-  after the other are the chain's to keep apart. A frame for a video's
+  ticks after the last asked for as lie between two updates. Voyager
+  shows a frame before it turns WebCore's loop again (`showFrameFirst` in
+  engine.cpp: the window's frame-ready event is answered first; one turn
+  at most held back, then WebCore's loop turns before another frame goes
+  first, however fast they come), since the next update now sits in that
+  loop when a frame becomes ready. Resize, a hidden page, a compositor
+  changed (CPU and card), forced dark mode, video, WebGL and canvas layers
+  go through the same take as before: their state is committed with the
+  update's. Two things that were rare with one step after the other are
+  the chain's to keep apart. A frame for a video's
   picture alone, between an update and its frame (its tiles still painted)
   or in the middle of one, takes the layers' damage with it, and the
   update's frame would show nothing of what changed: the damage is kept
