@@ -1529,7 +1529,16 @@ Seen and left, because they cost speed and not safety:
   and whether the page is anonymous memory at all; one that is turned
   away has done that for nothing.
 
-RUNS
+The runs of the review (QEMU on a host of four processors with a load
+of 10 to 25, so nothing here is a time): `check_brix_threads.sh` with 4
+processors three times and with 16 twice. Four passed, with 14,798 to
+18,968 faults without the lock in `touch` and no line of the audit's
+in a serial log. The first run with 4 ended at the script's bound of
+900 s for `threadtest` with every case up to the last ones passed and
+none failed: the host, not the kernel. `check_brix_smp_many.sh` for 8
+and 16 failed in 5 of 8 starts at its first case, waits of 15 ms that
+must end within 20 ms, which has nothing of a fault in it and passes on
+a quieter host; it passed for 8 and for 16. 64 processors were not run.
 
 ## Checked for this document
 
