@@ -1701,6 +1701,44 @@ for pr_flags in '-3' '-2 -a' '-4 -t -a' '-m' '-3 -l 20' '-J -2' '-W 20' '-w 40 -
     done
 done
 
+# What they write is gathered (output.mlx): many lines are whole, cost a few
+# system calls (a line cost two, expand's one a character, each through
+# brixOS' kernel lock), and what cannot be written is a failure.
+seq 1 20000 > "$work_dir/lines"
+awk '{ print $1 " " $1 * 7 }' "$work_dir/lines" > "$work_dir/pairs"
+LC_ALL=C sort -k1,1 "$work_dir/pairs" > "$work_dir/ordered"
+while read -r line; do
+    LC_ALL=C eval "\"$bin_dir\"/$line" > "$work_dir/actual" || fail "$line fails"
+    LC_ALL=C eval "/usr/bin/$line" > "$work_dir/expected"
+    cmp "$work_dir/actual" "$work_dir/expected" || fail "$line differs"
+    if command -v strace > /dev/null; then
+        eval "strace -f -e trace=write -o \"$work_dir/calls\" \"$bin_dir\"/$line" > /dev/null
+        calls=$(grep -c 'write(' "$work_dir/calls")
+        [[ $calls -lt 40 ]] || fail "$line writes $calls times"
+    fi
+    status=0
+    eval "\"$bin_dir\"/$line" > /dev/full 2> /dev/null || status=$?
+    [[ $status -eq 1 ]] || fail "$line on a full disk ends with $status"
+done <<EOF
+seq 1 20000
+tac $work_dir/lines
+nl $work_dir/lines
+uniq -c $work_dir/lines
+cut -d' ' -f2 $work_dir/pairs
+fold -w 3 $work_dir/lines
+paste $work_dir/lines $work_dir/pairs
+comm $work_dir/ordered $work_dir/ordered
+join $work_dir/ordered $work_dir/ordered
+expand $work_dir/pairs
+unexpand -a $work_dir/pairs
+base64 $work_dir/lines
+base32 $work_dir/lines
+basenc --base16 $work_dir/lines
+ls -a /usr/bin
+EOF
+"$bin_dir/shuf" -o "$work_dir/mixed" "$work_dir/lines"
+sort -n "$work_dir/mixed" | cmp - "$work_dir/lines" || fail "shuf -o loses lines"
+
 # Every utility installs std.crash first thing in main: a crash says the
 # function, the line and the callers on stderr and is kept in crashes.log.
 for program in "$bin_dir"/*; do

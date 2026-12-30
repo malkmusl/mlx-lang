@@ -6,7 +6,8 @@ modules next to it: the CLI diagnostic helpers in `common.mlx`, the digest
 tools' shared program in `digest_cli.mlx` (md5sum, sha1sum, sha224sum,
 sha256sum, sha384sum, sha512sum and b2sum are each a call to it, and cksum
 takes its digests from it), and base2 and line wrapping for the base
-encodings in `codec.mlx`. Path manipulation and canonicalization,
+encodings in `codec.mlx`, and what a utility writes, gathered into a few
+system calls (`output.mlx`). Path manipulation and canonicalization,
 chmod-style mode parsing, sized-number/duration parsing, POSIX-ish word
 splitting, calendar/timestamp parsing, the digests (MD5, SHA-1, SHA-2,
 BLAKE2b) and RFC 4648's encodings were generalized out of these examples
