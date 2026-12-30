@@ -430,6 +430,11 @@ and refuses what would race:
 - What a body reaches through calls is looked at in the lowered program: a
   plain module variable that something writes is the warning `MLX-W7002`,
   the main thread's `std.turns` the error `MLX-E7015`.
+- A Safe Thread (`s.thread(T, options) { ... }`, `stdlib.md`, "Safe
+  Threads") has a thread of its own while the scope is open. It takes
+  copies and owners and nothing by reference, and what it reaches is
+  refused outright: a written plain variable, std's too, is `MLX-E7008`, a
+  foreign function outside `unsafe` `MLX-E7012`.
 - In a program that holds a task the ownership warnings `MLX-W6002` and
   `MLX-W7005` are errors in every function that is left in it, and reading
   a member of a tagged union that holds an address looks at the tag first

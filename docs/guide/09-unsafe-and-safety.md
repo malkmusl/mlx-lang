@@ -282,3 +282,55 @@ pointer. The compiler rejects orders that make no sense for the operation
 acquire, a compare-exchange whose failure order exceeds its success order).
 `docs/reference/memory-and-concurrency.md` has the rules and what each
 builtin becomes on x86_64 and aarch64.
+
+## Several threads
+
+A program seldom needs the builtins above to use more than one processor.
+`std.task` starts work beside the code that asks for it, inside a scope
+that ends only when that work has, and the compiler refuses what would
+race:
+
+```mlx
+const task = @import("std.task")
+const thread = @import("std.thread")
+const sync = @import("std.sync")
+const shared = @import("std.shared")
+
+const Lines = sync.Channel(u32)
+
+fn both() -> !u32 {
+    const lines = try sync.Shared(Lines).init(shared.heap, try Lines.init(shared.heap, 4))
+    const theirs = lines.clone()
+    return try task.scope(u32) |s| {
+        // A task: work that computes and ends.
+        const seven = s.spawn(u32) { return 3 + 4 }
+        // A Safe Thread: a thread of its own, for work that waits.
+        const reader = try s.thread(u32, thread.Options.named("reader")) {
+            return try theirs.get().receive() + try theirs.get().receive()
+        }
+        try lines.get().send(2)
+        try lines.get().send(4)
+        return try seven.join() + try reader.join()   // 13
+    }
+}
+```
+
+(`tests/threads/thread_guide_runtime.mlx`)
+
+- What a block uses of the function around it, it takes: a number or a
+  struct as a copy, an owner (`std.owned.Box`, a clone of a
+  `std.sync.Shared`) by move. An address of the frame around it, a slice or
+  a pointer, does not cross (`MLX-E7006`).
+- A thread's code reaches no plain `var` of a module that something writes
+  (`MLX-E7008`), through any number of calls: pass the value, or make the
+  variable `@shared`, `threadlocal` or a `std.sync.Mutex`. A task's gets the
+  warning `MLX-W7002`.
+- A foreign function is called in a thread inside `unsafe` alone
+  (`MLX-E7012`): you say that it may run beside the rest.
+- An error in one of them cancels the others and is the scope's. What is
+  left when the body ends is asked to stop and waited for; `s.cancel()`,
+  `reader.cancel()` or a deadline ask earlier. A wait ends then with
+  `Error.Cancelled`, a long computation asks with `try task.checkpoint()`.
+
+[`docs/reference/stdlib.md`](../reference/stdlib.md), "Tasks" and "Safe
+Threads", has the whole of it.

@@ -847,7 +847,7 @@ them.
 | `MLX-E7007` | a `@shared` place read, assigned or copied outside an atomic, also what a `@shared(*T)` points at; an atomic load, store or compare-exchange of an `@owned` word | `e7007_shared_direct.mlx`, `e7007_shared_copy.mlx`, `e7007_owned_atomic_load.mlx`, `e7007_shared_view.mlx` (an address in a place, read to reach what is behind it), `e7007_shared_generic.mlx` (in a generic function's body), `e7007_const_shared_local_read.mlx` (a local `const` of a `@shared` type) |
 | `MLX-E7009` | a write through an `@immutable` address; an `@owned` address (a field, a tuple's part, an element, what an address points at) read through a `const` path and then written | `e7009_write_immutable.mlx`, `e7009_owned_through_const.mlx`, `e7010_generic.mlx` |
 | `MLX-E7010` | a class conversion the table does not have; an `undefined` class-qualified address; an `undefined` pointer to a sealed or class-qualified type, or `undefined` for a value that holds one | `e7010_immutable_to_mut.mlx`, `e7010_local_to_immutable.mlx`, `e7010_constant_unknown.mlx` (a constant without static memory), `e7010_owned_undefined.mlx`, `e7010_undefined_pointer_to_sealed.mlx`, `e7010_undefined_holder.mlx` (at any depth, and beyond the depth the compiler looks through), `e7010_generic.mlx` (the conversions and the store through an `@immutable` address in a generic function's body) |
-| `MLX-E7011` | a LOCAL address behind a qualified one or in a `@shared` place; a `@shared` place in a module `const`; a module-level owner; a `@local` type as a field; a class-qualified union member, many-pointer or container element; a container element that holds a pointer to a class-qualified type | `e7011_shared_holds_local.mlx`, `e7011_shared_in_const.mlx`, `e7011_owned_pointee_local.mlx`, `e7011_global_owner.mlx`, `e7011_guard_in_field.mlx`, `e7011_union_member.mlx`, `e7011_owned_many_pointer.mlx`, `e7011_container_element.mlx`, `e7011_container_of_sealed_pointers.mlx`, `e7011_container_late.mlx` (a container only the lowering makes) |
+| `MLX-E7011` | a LOCAL address behind a qualified one or in a `@shared` place; a `@shared` place in a module `const`; a module-level owner; a `@local` type as a field (a function's result `!T` may hold one); a class-qualified union member, many-pointer or container element; a container element that holds a pointer to a class-qualified type | `e7011_shared_holds_local.mlx`, `e7011_shared_in_const.mlx`, `e7011_owned_pointee_local.mlx`, `e7011_global_owner.mlx`, `e7011_guard_in_field.mlx`, `e7011_union_member.mlx`, `e7011_owned_many_pointer.mlx`, `e7011_container_element.mlx`, `e7011_container_of_sealed_pointers.mlx`, `e7011_container_late.mlx` (a container only the lowering makes) |
 | `MLX-E7013` | a sealed type's literal, field, `undefined` value or non-`pub` method outside its home; an unchecked index into a `[*]T` of one, or of a T that holds a pointer to one | `e7013_sealed_literal.mlx`, `e7013_sealed_undefined.mlx`, `e7013_sealed_method.mlx`, `e7013_sealed_generic.mlx` (the same rules in a generic function's body, which the lowering holds with sema's checks), `e7013_many_pointer_index.mlx`, `e7013_many_pointer_of_sealed_pointers.mlx`, `e7013_shared_allocator_literal.mlx` (the home of the first four is `tests/threads/support/sealed/vault.mlx` with `vault/inner.mlx`) |
 | `MLX-W7005` | an atomic write through a `*const T` that is not shared (the rule `atomic` of `--report=ownership`, counted by `tools/check_copies.sh`) | `w7005_atomic_through_const.mlx` |
 
@@ -875,7 +875,7 @@ owners and `@shared` places of the function by reference where the scope
 ends before they do. `tests/run_tasks.sh` holds every place and message
 below.
 
-`MLX-E7006` (`NotSendable`): a value whose address belongs to one thread
+`MLX-E7006` (`LocalAddressCrossesThread`): a value whose address belongs to one thread
 would cross to another, as a capture, a result or an item:
 
 ```text
@@ -978,6 +978,62 @@ tests/threads/e6002_regime.mlx:21:39: error: MLX-E7007: this program runs tasks:
 
 The same places in a function nothing calls stay warnings
 (`tests/threads/w6002_regime_unreachable.mlx`).
+
+## Safe Threads: `MLX-E7008`, `MLX-E7012`
+
+A Safe Thread (`s.thread(T, options) { ... }`; `spec/00-language/
+threads.xml`, "Tasks", and `spec/04-stdlib/thread.xml`, "SafeThreads")
+has a thread of its own for as long as its scope is open. The rules for a
+task's body hold for its body, with two differences. It takes nothing by
+reference: what a task reads where it is, a thread copies or moves
+(`tests/threads/e6001_thread_captures.mlx`), and a view into an owner it
+does not take at all:
+
+```text
+tests/threads/e7006_thread_captures.mlx:31:60: error: MLX-E7006: `place` is a LOCAL `*u64` and cannot be captured by a thread
+tests/threads/e7006_thread_view.mlx:23:80: error: MLX-E7006: `view` is a view into `frozen` and cannot be captured by a thread, which takes what it owns or a copy
+tests/threads/e7006_thread_handle.mlx:10:78: error: MLX-E7006: `one` holds a LOCAL address, `Thread(u32)`, a `@local` type, and cannot be captured by a thread
+```
+
+A lock, a channel or a counter that several threads are to use goes behind
+an owner that each has a clone of: `std.sync.Shared(Mutex(...))`.
+
+And what its code reaches is refused, not warned of, in the program and in
+std:
+
+```text
+tests/threads/e7008_thread_global.mlx:35:19: error: MLX-E7008: thread `tests/threads/e7008_thread_global.mlx:34:thread` reaches global `total` (written at `tests/threads/e7008_thread_global.mlx:51`)
+tests/threads/e7008_drop_entry.mlx:13:46: error: MLX-E7008: thread `tests/threads/e7008_drop_entry.mlx:20:thread` reaches global `dropped` (written at `tests/threads/e7008_drop_entry.mlx:13`) along `deinit`
+std/src/diagnostics.mlx:1046:8: error: MLX-E7008: thread `tests/threads/e7008_thread_timeline.mlx:13:thread` reaches global `frameCount` (written at `std/src/diagnostics.mlx:1047`) along `frameBegin`
+tests/threads/e7012_thread_foreign.mlx:28:24: error: MLX-E7012: thread `tests/threads/e7012_thread_foreign.mlx:27:thread` reaches the extern `rand`; call it inside `unsafe`
+```
+
+`MLX-E7008` (`ThreadReachesUnsynchronizedGlobal`): a plain module variable
+that something writes, `MLX-W7002`'s rule. The thread runs beside
+whatever else the program does, so it is a race. Give the thread what it
+needs as a capture, declare the variable `@shared` or `threadlocal`, or
+put it in a `std.sync.Mutex`. An `unsafe` around the use does not help:
+it is the variable that says who may touch it. An error in a file of std
+(the third line above) means that the function of std named last in the
+way is the main thread's alone; the thread's line is in the message, and
+the call belongs on the main thread. Within std's own modules that the
+compiler is built with (`codemap.layers`), which cannot say `@shared`, an
+`unsafe { }` around the use is the word for it, with a comment that says
+what keeps the variable for one thread at a time.
+
+`MLX-E7012` (`ForeignCallInThread`): a foreign function called outside
+`unsafe`, over any number of functions. The compiler does not see what C
+keeps in its own variables; an `unsafe` around the call says that the
+function may run on any thread.
+
+`mlx4 --report=threads FILE` lists what threads reach beside what tasks
+do (`E7008 PATH:LINE:COLUMN thread ... reaches global ...`) and refuses
+nothing. The fixtures are in the last part of `tests/run_tasks.sh`.
+
+A thread that does not end once its scope has asked it to is no error of
+the compiler's: the program ends with status 70 and a report that names
+the thread and its line (`spec/04-stdlib/thread.xml`, "End";
+`tests/threads/thread_stop_deadline.mlx`).
 
 ## `MLX-E4001` (`TypeMismatch`): tuple return arity
 

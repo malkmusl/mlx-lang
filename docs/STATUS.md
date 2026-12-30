@@ -1796,10 +1796,41 @@ text, docs/reference/stdlib.md the introduction. 2026-12-29.
 - `tests/run_tasks.sh` holds the fixtures.
 
 **What is not there.** Several threads at once (step 26). `Scope.thread`
-(with the thread kind's own rules). std's own variables that tasks reach,
-about 170 places in a program whose tasks allocate, are listed and not
-warned of (steps 22 and 23). A handle that leaves its scope is refused at
+(step 22, below). std's own variables that tasks reach are listed and not
+warned of (step 23). A handle that leaves its scope is refused at
 the user's line, and once more in std's file.
+
+## Smart Threads, phase C: step 22, L6b with S2b (Safe Threads)
+
+docs/internals/threads/SMART-THREADS.md, step 22 ("As built");
+spec/04-stdlib/thread.xml, "SafeThreads", and spec/00-language/threads.xml,
+"Tasks", are the text, docs/guide/09-unsafe-and-safety.md, "Several
+threads", the introduction. 2026-12-30. **Run on the Linux host only**: it
+compiles for brixOS and has not run there.
+
+- `Scope.thread(T, options) { ... }` starts a thread that belongs to a
+  scope; `std.thread.Thread(T)` is its handle (`join`, `cancel`, `state`).
+  The scope's end asks what still runs to stop and joins it; a thread that
+  runs `Options.stopMs` longer ends the program with status 70 and a
+  report. A cancel ends its waits for other threads and those in the
+  kernel made through std.task's raw layer (`raw.wait`, `raw.onWord`).
+- The block takes copies and owners, nothing by reference. What it reaches
+  is refused where a task's is warned of: a written plain variable, std's
+  too, is MLX-E7008, a foreign function outside `unsafe` MLX-E7012.
+- std's allocation path, std.fs, std.io, std.leaks, std.live and the
+  crash report no longer hold a plain variable in a thread's reach without
+  a word: `unsafe` around each use, with what keeps it for one thread, in
+  the same bytes; the functions std keeps by their address are `@shared`
+  words. `mlx4 --report=threads` finds no place in a thread that
+  allocates.
+- A function gives back a `@local` handle it may have failed to get
+  (`!Thread(T)`); a scope whose body hands on a cancel answers with the
+  error that caused it.
+- `tests/run_tasks.sh` holds the fixtures, in its last part.
+
+**What is not there.** Threads on aarch64 (the call is refused at compile
+time). Waits in the kernel that std makes without the raw layer are not
+ended by a cancel, and run into `stopMs`.
 
 ## Smart Threads, phase C: step 26, S3, the pool itself (behind a raw interface)
 

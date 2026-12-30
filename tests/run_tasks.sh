@@ -370,11 +370,13 @@ threads scope_body_cancelled_in_receive_runtime
 threads thread_captures_runtime
 threads thread_cancel_waits_runtime
 threads thread_allocates_runtime
+threads thread_guide_runtime
 late thread_stop_deadline 'std.task: the thread "deaf" (' 'still runs 60 ms after it was asked to stop (Options.stopMs)' 'the thread that listens ended'
 traps thread_joined_twice_trap "std.thread: a thread was joined that had been joined already"
 refused e6001_thread_captures
 refused e7006_thread_captures
 refused e7006_thread_handle
+refused e7006_thread_view
 refused e7008_thread_global
 refused e7008_drop_entry
 refused e7011_thread_handle
