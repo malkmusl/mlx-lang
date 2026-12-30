@@ -17,6 +17,8 @@
 // Script lines (times in milliseconds, coordinates window-local):
 //
 //     wait MS            pause
+//     title TEXT         pause until the window's title has TEXT in it, a
+//                        minute at most: a page that says when it is ready
 //     pointer X Y        move the pointer (enters the window first)
 //     press BUTTON       button press (272 = left)
 //     release BUTTON     button release
@@ -61,6 +63,11 @@
 //                        when a display of HZ frames a second shows one, as
 //                        a desktop does it, not at once (`display 0`): what
 //                        the window has drawn meanwhile waits
+//     hold               from here on the window's buffer stays with the
+//                        host while it is shown and is released with the
+//                        commit of the next one, as a compositor that shows
+//                        buffers in place does (kepler on the graphics
+//                        card): the window draws into its buffers in turn
 //     error              a protocol error on the window (xdg_toplevel), as
 //                        a compositor ends a client that broke the protocol
 //     close              send xdg_toplevel.close and exit when the client leaves
@@ -131,11 +138,19 @@ const Host = struct {
     // is asked for its next frame at once), and when the next is, in ns.
     period: usize
     nextDisplay: usize
+    // Buffers are held while they are shown (`hold`), and the one that is.
+    holds: bool
+    heldBuffer: u32
     // Script state.
     script: [*]const u8
     scriptLength: usize
     scriptPosition: usize
     nextAction: usize
+    // The window's title (its first bytes), and until when one is waited
+    // for (0: none is).
+    title: [128]u8
+    titleLength: usize
+    titleUntil: usize
     closing: bool
     done: bool
     failed: bool
@@ -244,6 +259,15 @@ fn startTimes(host: *Host, path: []const u8) -> void {
     host.*.timing = std.fs.isValid(host.*.times)
 }
 
+// BUFFER is shown: given back at once, its pixels being copied; or, while
+// buffers are held, the one shown before it.
+fn releaseShown(host: *Host, client: wl.server.Client, buffer: u32) -> void {
+    const over = if host.*.holds { host.*.heldBuffer } else { buffer }
+    host.*.heldBuffer = if host.*.holds { buffer } else { 0 }
+    if over == 0 || (host.*.holds && over == buffer) { return }
+    wl.wl_buffer.Resource.fromObject(wl.server.Object.{ .client = client, .id = over }).sendRelease()
+}
+
 fn onSurface(context: *anyopaque, request: wl.server.Request) -> void {
     const host = hostOf(context)
     const decoded = wl.wl_surface.decodeRequest(request)
@@ -258,7 +282,7 @@ fn onSurface(context: *anyopaque, request: wl.server.Request) -> void {
     } else if request.opcode == wl.wl_surface.REQUEST_COMMIT {
         if is_main && host.*.pendingBuffer != 0 {
             if host.*.timing { timeFrame(host, host.*.pendingBuffer) } else { copyFrame(host, host.*.pendingBuffer) }
-            wl.wl_buffer.Resource.fromObject(wl.server.Object.{ .client = request.client, .id = host.*.pendingBuffer }).sendRelease()
+            releaseShown(host, request.client, host.*.pendingBuffer)
             host.*.pendingBuffer = 0
             if host.*.hasToplevel && !host.*.mapped {
                 host.*.mapped = true
@@ -302,12 +326,18 @@ fn onCompositor(context: *anyopaque, request: wl.server.Request) -> void {
     }
 }
 
+// A buffer that is gone is not given back (its id is another's next).
+fn onBuffer(context: *anyopaque, request: wl.server.Request) -> void {
+    const host = hostOf(context)
+    if request.opcode == wl.wl_buffer.REQUEST_DESTROY && request.object.id == host.*.heldBuffer { host.*.heldBuffer = 0 }
+}
+
 fn onPool(context: *anyopaque, request: wl.server.Request) -> void {
     const host = hostOf(context)
     if request.opcode != wl.wl_shm_pool.REQUEST_CREATE_BUFFER { return }
     const decoded = wl.wl_shm_pool.decodeRequest(request)
     const created = decoded.create_buffer
-    created.id.setHandler(ignoreRequest, context)
+    created.id.setHandler(onBuffer, context)
     var slot: usize = 0
     while slot < host.*.poolCount && host.*.poolIds[slot] != request.object.id { slot += 1 }
     if slot >= host.*.poolCount { return }
@@ -347,6 +377,12 @@ fn onToplevel(context: *anyopaque, request: wl.server.Request) -> void {
         say("host: title ")
         sayBytes(decoded.set_title.title.pointer, decoded.set_title.title.length)
         say("\n")
+        const host = hostOf(context)
+        host.*.titleLength = 0
+        while host.*.titleLength < decoded.set_title.title.length && host.*.titleLength < 128 {
+            host.*.title[host.*.titleLength] = decoded.set_title.title.pointer[host.*.titleLength]
+            host.*.titleLength += 1
+        }
     } else if request.opcode == wl.xdg_toplevel.REQUEST_SET_MIN_SIZE {
         // The least size the window asks to keep, each time it is set.
         const decoded = wl.xdg_toplevel.decodeRequest(request)
@@ -734,6 +770,17 @@ fn number(pointer: [*]const u8, length: usize, position: *usize) -> i32 {
     return if negative { 0 - value } else { value }
 }
 
+fn titleHas(host: *const Host, text: []const u8) -> bool {
+    var at: usize = 0
+    while at + text.length <= host.*.titleLength {
+        var k: usize = 0
+        while k < text.length && host.*.title[at + k] == text[k] { k += 1 }
+        if k == text.length { return true }
+        at += 1
+    }
+    return false
+}
+
 // Runs script lines until one asks to wait.
 fn step(host: *Host) -> void {
     while host.*.scriptPosition < host.*.scriptLength && !host.*.closing {
@@ -749,6 +796,16 @@ fn step(host: *Host) -> void {
         if startsWith(line, length, "wait") {
             host.*.nextAction = std.time.milliseconds() + @intCast(usize, number(line, length, &position))
             return
+        } else if startsWith(line, length, "title") && length > 6 {
+            const now = std.time.milliseconds()
+            if host.*.titleUntil == 0 { host.*.titleUntil = now + 60000 }
+            if !titleHas(host, line[6..length]) && now < host.*.titleUntil {
+                // (The same line again.)
+                host.*.scriptPosition = start
+                host.*.nextAction = now + 20
+                return
+            }
+            host.*.titleUntil = 0
         } else if startsWith(line, length, "pointer") {
             const x = number(line, length, &position)
             const y = number(line, length, &position)
@@ -816,6 +873,8 @@ fn step(host: *Host) -> void {
             host.*.nextDisplay = std.time.monotonicNanoseconds()
         } else if startsWith(line, length, "record") {
             startRecord(host, if length > 7 { line[7..length] } else { "" })
+        } else if startsWith(line, length, "hold") {
+            host.*.holds = true
         } else if startsWith(line, length, "error") {
             if host.*.hasToplevel { wl.xdg_toplevel.Resource.fromObject(host.*.toplevel).postError(0, "a protocol error from the test host") }
         } else if startsWith(line, length, "close") {
@@ -937,8 +996,12 @@ pub fn main(arguments: [][*]const u8) -> !void {
     host.lastBuffer = 0
     host.period = 0
     host.nextDisplay = 0
+    host.holds = false
+    host.heldBuffer = 0
     host.scriptPosition = 0
     host.nextAction = 0
+    host.titleLength = 0
+    host.titleUntil = 0
     host.closing = false
     host.done = false
     host.failed = false

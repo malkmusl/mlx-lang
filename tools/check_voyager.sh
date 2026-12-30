@@ -56,7 +56,11 @@
 #      (which keeps Voyager/0.1, no build number) (with VOYAGER_TRACE
 #      the engine writes an internal page's text); about:about is
 #      voyager://about again, an unknown voyager://nothing a 404 page
-#      ("Not Found"), voyager:// the index ("Voyager Pages"); on a dark
+#      ("Not Found"), voyager:// the index ("Voyager Pages"),
+#      voyager://gpu "Voyager Graphics" with how pages are composed and,
+#      once a page has moved, a frame's figures (looked at in 23b), which
+#      VOYAGER_TRACE also says as a line every three seconds ("voyager:
+#      gpu: composed ..."); on a dark
 #      desktop voyager://about is in its own dark design (the theme's dark
 #      background), not forced dark; voyager://version shows the
 #      profile Voyager keeps its data in ($XDG_DATA_HOME/voyager, here
@@ -114,6 +118,10 @@
 #      a desktop that asks for the window's frames 60 times a second
 #      WebCore's loop never turns over a frame that waits to be drawn, nor
 #      waits for the window more than twice;
+#      projects/voyager/tests/steps.html, whose frames change one square
+#      each, in a window whose shown buffer stays with the compositor (so
+#      that the frames go out in two buffers in turn): every square is
+#      seen, the frames copied by the processor and by the card;
 #  24. WebGL (M8): projects/voyager/tests/webgl.html's canvas, a triangle
 #      turning on green drawn from requestAnimationFrame (ANGLE on Vulkan,
 #      the drawing buffer read back into the canvas' layer each frame),
@@ -674,6 +682,7 @@ address_script() {
     address_script about:about
     address_script voyager://nothing
     address_script voyager://
+    address_script voyager://gpu
     printf 'close\n'
 } > "$work/internal.script"
 run_scenario internal "$work/internal.script" "$work/voyager-internal"
@@ -697,6 +706,9 @@ echo "ok   about:about is voyager://about"
 grep -q "^voyager: url voyager://nothing$" "$log" && grep -q "^voyager: title Not Found$" "$log" || { cat "$log" >&2; fail "an unknown voyager: page is no 404 page"; }
 grep -q "^voyager: title Voyager Pages$" "$log" || { cat "$log" >&2; fail "voyager:// is not the index of the pages"; }
 echo "ok   voyager://nothing is a 404 page, voyager:// the index"
+grep -q "^voyager: title Voyager Graphics$" "$log" && grep -q "^voyager: tab 1 text Pages composed	by the " "$log" && grep -q "^voyager: tab 1 text Figures	none yet" "$log" || { cat "$log" >&2; fail "voyager://gpu does not show how pages are composed, and that none has moved"; }
+grep -q "^voyager: gpu: composed by the .*; about, [0-9.]* s: fps [0-9.]* .*; a frame: update [0-9.]* tiles [0-9.]* flush [0-9.]* compose [0-9.]* wait [0-9.]* ms; a frame taken: " "$log" || { cat "$log" >&2; fail "VOYAGER_TRACE has no line of the frames' figures (voyager: gpu: ...)"; }
+echo "ok   voyager://gpu shows how pages are composed; VOYAGER_TRACE says a frame's figures as a line"
 write_runner "$work/voyager-internal-dark" voyager://about MLX_COLOR_SCHEME=dark
 printf 'wait 10000\nshot %s\nclose\n' "$work/about-dark.ppm" > "$work/internal-dark.script"
 run_scenario internal-dark "$work/internal-dark.script" "$work/voyager-internal-dark"
@@ -906,14 +918,18 @@ echo "ok   CSS animations of transform and opacity run on the compositor thread:
 # frame, a third of the rate, when the clock gave a tick only to those that
 # had asked before its sleep.)
 write_runner "$work/voyager-repaint" repaint.html
-printf 'wait 9000\nclose\n' > "$work/repaint.script"
+{ printf 'wait 9000\n'; ctrl 20; printf 'type voyager://gpu\nenter\nwait 4000\nshot %s\nclose\n' "$work/gpu.ppm"; } > "$work/repaint.script"
 run_scenario repaint "$work/repaint.script" "$work/voyager-repaint"
 log=$work/voyager.log
 raf=$(grep -o "^voyager: title raf:[0-9]*" "$log" | tail -3 | cut -d: -f3 | sort -n | tail -1)
 (( ${raf:-0} >= rate * 3 / 4 )) || { cat "$log" >&2; fail "a page repainting from script did not run near the display's rate (${raf:-no} frames a second, the display's $rate)"; }
-composed=$(grep "^voyager: compositor paints " "$log" | tail -3 | awk '{ print $NF }' | sort -n | tail -1)
+composed=$(sed '/^voyager: tab 2 opened/,$d' "$log" | grep "^voyager: compositor paints " | tail -3 | awk '{ print $NF }' | sort -n | tail -1)
 awk -v fps="$composed" -v rate="$rate" 'BEGIN { exit !(fps >= rate * 0.75) }' || { cat "$log" >&2; fail "the repainting page's frames were not composed near the display's rate ($composed frames a second, $raf animation frames)"; }
 echo "ok   a page repainting from script runs at the display's rate: $raf animation frames a second, $composed frames composed"
+# (Then voyager://gpu in a tab of its own: that page's frames, in full and
+# as rows of three seconds each, not voyager://gpu's own.)
+grep -q "^voyager: tab 2 text Page	file$" "$log" && grep -q "^voyager: tab 2 text Frames shown a second	[1-9][0-9.]*$" "$log" && grep -q "^voyager: tab 2 text Composing, a frame	[0-9.]* ms$" "$log" && grep -q "^voyager: tab 2 text When	Page	Shown a second	" "$log" && grep -q "^voyager: tab 2 text [0-9]* s ago	file	[1-9]" "$log" && ! grep -q "^voyager: tab 2 text [0-9]* s ago	gpu	" "$log" || { cat "$log" >&2; fail "voyager://gpu does not show the frames of the page that moved in the tab before"; }
+echo "ok   voyager://gpu, opened after it, shows what that page's frames cost, a row for every three seconds"
 # 23b2: a wheel over a page whose listener may prevent the scrolling. The
 # first step of the wheel's sequence is the page's to prevent; when the
 # page lets it pass, the steps that follow within a quarter of a second
@@ -984,6 +1000,41 @@ rested=$(awk '/^voyager: pointer press /{ exit } /^voyager: title raf:/{ split($
 woken=$(awk '/^voyager: pointer press /{ after = 1 } after && /^voyager: title raf:/{ split($0, part, ":"); if (part[3] + 0 > most) most = part[3] + 0 } END { print most + 0 }' "$log")
 (( woken > rested )) || { cat "$log" >&2; fail "the animation out of sight did not run faster after a click ($woken animation frames a second, $rested at rest)"; }
 echo "ok   an animation out of sight rests at $rested animation frames a second, and runs at $woken after a click"
+# 23d: a compositor that shows a window's buffers in place, as ours does on
+# the graphics card, keeps the shown one until the next frame (the test
+# host's `hold`): the window draws in two buffers in turn, and each has to
+# get what the frames in the other one changed. Forty squares become blue,
+# one a frame (steps.html), and all are seen: the frames copied into the
+# buffers by the processor, and with a Vulkan driver by the card.
+held_blue() { # NAME [ENV=VALUE]...: the pixels of the squares' blue in the last picture
+    local name=$1
+    shift
+    printf 'hold\ntitle steps done\nwait 2000\nshot %s\nclose\n' "$work/$name.ppm" > "$work/$name.script"
+    : > "$work/voyager.log"
+    write_runner "$work/voyager-$name" steps.html "$@"
+    "$work/test-host" "host-$name" "$work/us.xkb" "$work/$name.script" 1000x700 > "$work/$name-host.log" 2>&1 &
+    local host_pid=$!
+    for _ in $(seq 1 50); do [[ -S "$XDG_RUNTIME_DIR/host-$name" ]] && break; sleep 0.1; done
+    WAYLAND_DISPLAY="host-$name" timeout 60 "$work/voyager-$name" > /dev/null
+    wait "$host_pid" || { cat "$work/$name-host.log" >&2; fail "the test host failed ($name)"; }
+    grep -q "^voyager: title steps done$" "$work/voyager.log" || { cat "$work/voyager.log" >&2; fail "steps.html did not come to its end ($name)"; }
+    python3 -I -c 'import sys
+data = open(sys.argv[1], "rb").read()
+width, height = map(int, data.split(maxsplit=3)[1:3])
+pixels = data[-width * height * 3:]
+print(sum(pixels[k:k + 3] == b"\0\0\xff" for k in range(0, len(pixels), 3)))' "$work/$name.ppm"
+}
+squares=$(( 40 * 20 * 20 ))
+blue=$(held_blue steps MLX_COMPOSITING=cpu) || exit 1
+(( blue == squares )) || fail "a window of two buffers in turn does not show what every frame changed (blue $blue pixels, not $squares)"
+by="the processor"
+if [[ ${MLX_COMPOSITING:-} != cpu && ${MLX_COMPOSITING:-} != card && -n "$(ls /usr/share/vulkan/icd.d/*.json /etc/vulkan/icd.d/*.json 2> /dev/null)${VK_DRIVER_FILES:-}" ]]; then
+    blue=$(held_blue steps-card MLX_COMPOSITING=gpu MLX_COMPOSITOR_PRESENT=gpu MLX_TRACE_COMPOSITOR=1) || exit 1
+    grep -q "^presenter: import " "$work/voyager.log" || { cat "$work/voyager.log" >&2; fail "MLX_COMPOSITOR_PRESENT=gpu: no frame was copied into the window by the card"; }
+    (( blue == squares )) || fail "a window of two buffers in turn does not show what every frame changed, copied by the card (blue $blue pixels, not $squares)"
+    by="the processor and by the card"
+fi
+echo "ok   a window whose shown buffer is held shows what each of forty frames changed, copied by $by"
 # 24: WebGL on the frame clock (no Vulkan driver manifest: said, and skipped).
 if [[ -z "$(ls /usr/share/vulkan/icd.d/*.json /etc/vulkan/icd.d/*.json 2> /dev/null)" && -z "${VK_DRIVER_FILES:-}" ]]; then
     echo "skip WebGL: no Vulkan driver manifest (install mesa-vulkan-drivers for lavapipe)"

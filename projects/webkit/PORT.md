@@ -1177,7 +1177,26 @@ What WebKit has for compositing, and what the port takes:
   `MLX_PAINTING=cpu` the tiles are painted on the CPU as above and go to
   texmap's backing store, which uploads each into a texture
   (`BitmapTexture::updateContents`); an image a layer shows directly is
-  uploaded once (CoordinatedPlatformLayerBufferNativeImageMlx.cpp). What
+  uploaded once (CoordinatedPlatformLayerBufferNativeImageMlx.cpp). Ganesh
+  is made on a context of OpenGL ES 3 alone, which our own driver for the
+  RX 580 does not give (ES 2.0): there the tiles are the processor's.
+  `MLX_PAINTING=gpu`, asked by name, makes Ganesh on whatever context came
+  up: a trial for that driver, never the default before it was seen on the
+  real card. On the card's model seven of the paint pages are the
+  processor's pictures so (tools/check_voyager_driver.sh; gradient.html
+  but for 55 pixels by 1), and bild.de and YouTube's home page were
+  scrolled a minute each with nothing refused; scheme.html differs in 10
+  pixels by more than 16, which was not looked into. What it costs is
+  known on the model alone, where it is slower than the processor's tiles
+  (bild.de scrolled 18.8 and 16.6 frames a second against 24 to 32,
+  YouTube 14.9 and 14.3 against 15.4 to 19.5): Ganesh's flush for every
+  tile is a submit of its own, 9 to 42 a frame against 1 to 2, each one
+  the kernel's check of a stream, and 12 to 50 passes against 1 to 19.
+  What is missing before it can be weighed on the card: one flush a
+  frame's tiles instead of one a tile (SkiaPaintingEngineMlx.cpp's
+  replay), the text's glyph atlas and the images' uploads counted apart
+  (the copy packets stay at 1,000 to 3,000 a frame), and the test on the
+  card. What
   kept Ganesh off was mlx-cc's (epochs 27 to 31: SkSL's module loader
   reading freed elements, GrSkSLFP built at address 0, a processor's
   flags never cleared, skvx::Vec<4,float>'s halves at one offset, which
@@ -1246,7 +1265,27 @@ What WebKit has for compositing, and what the port takes:
   where the driver has no such extension), and a copy on ANGLE's queue
   (under eglLockVulkanQueueANGLE, between glReleaseTexturesANGLE and
   glAcquireTexturesANGLE) writes the frame into it: no read back, no swap
-  and no copy on the processor. On a CPU's device (lavapipe, llvmpipe,
+  and no copy on the processor. Of a frame whose damage is known only what
+  that buffer lacks is copied, each pixel once (`takenLacks`: a window
+  whose shown buffer the compositor keeps until the next frame draws in two
+  buffers in turn, and what went into the other one changed is missing in
+  this one too; tools/check_voyager.sh's steps.html), at most 32 pieces of
+  it, or their bounds where those are cheaper (`piecesToCopy`). Nobody waits
+  for the card meanwhile: Voyager's window asks for the frame it is about
+  to draw (`fetchFrame`; std.ui.host's `later` holds the window's draws and
+  its buffers), the compositor's thread submits the copy between two frames
+  (`startFetch`), a thread waits for its fence and wakes the window, whose
+  draw then finds the frame in its buffer (`takeFetched`). The page's next
+  update and the next frame go on beside it; the frame after that one waits
+  until the copy is there, so that no more than two are at the card. A
+  window that goes on shows the frame an update of the page's later, and
+  a busy page's fewer of them (a fifth fewer on a news page scrolled), so
+  where the card is quick (the last ones there within 8 ms, `quickCard`)
+  the window's draw does wait for it, and the compositor's thread alone
+  goes on. A frame of another size than the window's, the first in new
+  buffers and one that the card refuses are waited for as they are taken
+  (`presentFrame`), and with `MLX_COMPOSITOR_PRESENT=wait` all are.
+  On a CPU's device (lavapipe, llvmpipe,
   SwiftShader) frames are read back by default, since there the copy is
   the processor's too and the take waits for the frame's drawing, which
   the asynchronous read leaves to the device's threads (on lavapipe the
@@ -1524,6 +1563,25 @@ other, each too small to be shared out before another processor wakes up.
 prints each frame's times (the flush, the wait for the frame's pixels,
 the paint, the wait for the update's tiles) and its damage's bounds,
 `MLX_TRACE_LAYER_PAINTS` each recording of a layer.
+The same times as sums of the process, for a reader that takes two
+readings and subtracts: `MlxLayerTreeHost::gpuFigures()` (frames with
+their flush, tiles' wait, wait and composing; the page's updates on the
+main thread; frames taken, with the time from the window's asking until
+they were there, the time ANGLE's work was given to the card and the
+card's over the frame and its copy into the window; and what our Vulkan
+driver counted, `mlxVulkanFigures` of libmlxvulkan). Voyager keeps the last
+spans in which a page moved for `voyager://gpu` and says each as a line
+(projects/voyager/README.md). With `MLX_TRACE_COMPOSITOR` the port also
+says once which of ANGLE's features are on (`ANGLE: N of M features on:
+...`) and what the environment asked of them
+(`ANGLE_FEATURE_OVERRIDES_ENABLED`, `_DISABLED`, which ANGLE reads after
+the port's own list and which win): a container that sets
+`allocateNonZeroMemory` there, as the one this port is measured in does,
+makes ANGLE clear every new image by a submit of its own and fill every
+new buffer on the processor, the staging buffer of a tile's upload among
+them (measured on the model of the card while YouTube's results scroll:
+4 of 5.8 submits a frame in the mean, up to 56 in a frame, and 9 % of the
+compositor thread's samples); measurements of the card's path unset it.
 
 Voyager presents frames as they come: the compositor wakes the window's
 loop through a pipe (`RunLoop::setWakeUpCallback`, `ui.host.watchDescriptor`),
@@ -1717,6 +1775,15 @@ system's EGL:
   (LLVM, libstdc++) are glibc's, which mlxlibc's loader binds lazily
   (`RTLD_LAZY`, as the Khronos loader opens drivers) with the glibc names
   they call (compiler/libc/gnu.mlx).
+- **A pass's commands are ANGLE's own until it ends**
+  (`ANGLE_USE_CUSTOM_VULKAN_RENDER_PASS_CMD_BUFFERS` and
+  `…_OUTSIDE_RENDER_PASS_CMD_BUFFERS`, on by default in ANGLE's GN build,
+  which WebKit's CMake does not read): not a secondary command buffer
+  each. In those a pass that a clear under a scissor begins has no push
+  constants when it is not the submit's first, and its draws are lost on
+  our driver (a secondary begins with none, as Vulkan says; lavapipe
+  keeps the primary's): of two frames composed in one submit the second
+  one's change was missing.
 - **The context: GraphicsContextGLMlx.** WebKit's `GraphicsContextGLANGLE`
   (its drawing buffer a texture of a framebuffer object, multisampled or
   not, preserved or not) with the platform part GTK's and WPE's

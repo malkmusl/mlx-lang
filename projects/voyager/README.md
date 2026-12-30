@@ -255,6 +255,7 @@ starts with: its icon, version and engine, and how pages are composed.</td>
 | `voyager://about` | Voyager, its version and engine, and what composes pages and paints their tiles now: the graphics card or the processor, and why |
 | `voyager://version` | everything about this build, as `chrome://version` |
 | `voyager://downloads` | the downloads, with the popover's actions |
+| `voyager://gpu` | how pages are composed and what a frame cost the last times one moved (below) |
 
 An unknown `voyager://` page is a 404 page. The pages are made by
 [`pages.mlx`](pages.mlx), in the theme's light and dark colours.
@@ -303,6 +304,53 @@ way the desktop's programs draw), else on the CPU; `--compositing` asks for
 one, and `VOYAGER_TRACE=1` says which it became and why
 ([`projects/webkit/PORT.md`](../webkit/PORT.md), "Compositing on the card
 without a graphics ring").
+What a frame costs, for a test on the real machine: scroll a page, open
+`voyager://gpu` in another tab (Ctrl+T) and look at it, or take a photograph
+of it. A row there is three seconds in which a page moved, or the last one
+or two before another tab was shown (ten frames and more; the last twelve
+rows are kept, those of Voyager's own pages are left out), with the page's
+site; marked in it is what took longest over a frame: the page's update on
+the main thread, its tiles' painting, the compositor or the card. Below the
+rows is the newest one in full. With `VOYAGER_TRACE=1` each such span, and
+each with fewer frames, is a line on standard error too:
+
+    voyager: gpu: composed by the graphics card (..., our own driver), tiles
+    painted by the processor and uploaded; www.example.org, 3.0 s: fps 26.3
+    (79 frames), shown 13.0, at most 161 ms apart; a frame: update 20.1
+    tiles 4.2 flush 0.9 compose 2.7 wait 0.0 ms; a frame taken: 5.44 ms,
+    there 7.55 ms after it was asked for, given to the card in 1.14 and
+    drawn and copied by it 4.97 ms later (13.81 MB); our driver a frame: 1.0
+    submits 10905 words 237 draws 0.7 passes 977 copies 9.02 MB, in the
+    card's submit 0.31 ms, 1.5 waits 2.26 ms, no room 0 times
+
+(A news page scrolled by a script on the development machine, the card a
+model that takes 2.5 ms a submit: MLX_VULKAN_CARD=host.)
+
+In the line's order: which path composes and who paints the tiles; the site;
+frames composed a second, those the window showed, and the longest time
+between two of them (a second and more is a page at rest); the mean of a
+page's update on the main thread (style, layout, recording), of an update's
+wait for its tiles' painting, of the compositor taking the layers' changes
+and uploading tiles (flush), of composing, of the wait for the frame's
+pixels; how long taking a frame held the window's thread (where the card
+needs more than 8 ms it is not waited for), how long after the window's
+asking it was there, and of a frame on the card the time ANGLE's work was
+given to it and the time until the card had drawn the frame and copied it
+into the window's buffer; then what our Vulkan driver counted a frame
+(submits and their words, draws, render passes, copy packets and megabytes
+copied by the card, uploads and the window's frame together, the time in the
+card's submit, which is the kernel's check of the stream, the waits for the
+card and their time, and submits the card had no room for at first). The
+driver's part is missing with another driver; on the processor's path the
+card's part is missing too. The sums are the process's, so what a tab behind
+composes is in the shown one's row (a tab that is not shown composes
+nothing).
+The page also shows `ANGLE_FEATURE_OVERRIDES_*`,
+`MLX_COMPOSITING` and `MLX_PAINTING` of the environment when they are set
+(ANGLE obeys the first two after everything the port asks of it).
+`MLX_PAINTING=gpu` is a trial: the tiles painted by the card too on our
+own driver, which is not the default there (projects/webkit/PORT.md); the
+line and the page then say "tiles painted by the graphics card".
 `VOYAGER_TRACE=1` says on standard error what Voyager does, among it
 each page's end: `voyager: tab N loaded: URL TITLE`, or `voyager: tab N
 failed: URL (DOMAIN CODE: WHY)`, why as the network layer says it

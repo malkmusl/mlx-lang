@@ -73,6 +73,7 @@ WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_END
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wtf/Scope.h>
 #include <wtf/Condition.h>
 #include <wtf/HexNumber.h>
 #include <wtf/NeverDestroyed.h>
@@ -98,7 +99,8 @@ void* mlxVulkanPresenterCreate(void* physicalDevice, void* device, void* queue, 
 void mlxVulkanPresenterDestroy(void*);
 void mlxVulkanPresenterAbandon(void*);
 bool mlxVulkanPresenterMakeImage(void*, int width, int height, void** image, const void** info);
-int mlxVulkanPresenterCopy(void*, uint32_t glLayout, uint32_t* layoutAfter, uint32_t* pixels, int width, int height, int stride, const int* rectangles, int rectangleCount, void (*lock)(void*), void (*unlock)(void*), void*);
+int mlxVulkanPresenterCopy(void*, uint32_t glLayout, uint32_t* layoutAfter, uint32_t* pixels, int width, int height, int stride, const int* rectangles, int rectangleCount, bool wait, void (*lock)(void*), void (*unlock)(void*), void*);
+int mlxVulkanPresenterFinish(void*);
 }
 
 namespace WebCore {
@@ -614,6 +616,56 @@ static ASCIILiteral errorInWords(GLenum error)
     }
 }
 
+// A frame on its way into one of the window's buffers (fetchFrame). The state
+// leaves OnItsWay once, under the lock, so that whoever waits for that waits
+// for what is told of it too. The rest is the main thread's before and after,
+// the compositor thread's meanwhile.
+struct MlxLayerTreeHost::Fetch : ThreadSafeRefCounted<MlxLayerTreeHost::Fetch> {
+    enum class State : uint8_t { OnItsWay, There, Refused };
+    std::atomic<State> state { State::OnItsWay };
+    Lock lock;
+    Condition settled;
+    uint32_t* pixels { nullptr };
+    int stride { 0 };
+    IntSize size;
+    MonotonicTime asked;
+    // From the asking until it was there, and how much of that the main
+    // thread waited.
+    Seconds took;
+    Seconds held;
+    // What the frame changed since the one the window drew before.
+    Vector<IntRect> damage;
+
+    // There, or refused; TOLD is called before anybody who waits goes on.
+    void settle(State now, NOESCAPE const Function<void()>& told)
+    {
+        Locker locker { lock };
+        took = MonotonicTime::now() - asked;
+        state = now;
+        if (told)
+            told();
+        settled.notifyAll();
+    }
+
+    void wait()
+    {
+        Locker locker { lock };
+        while (state.load() == State::OnItsWay)
+            settled.wait(lock);
+    }
+
+    // Whether it is settled before UNTIL.
+    bool waitUntil(MonotonicTime until)
+    {
+        Locker locker { lock };
+        while (state.load() == State::OnItsWay) {
+            if (!settled.waitUntil(lock, until))
+                break;
+        }
+        return state.load() != State::OnItsWay;
+    }
+};
+
 // The compositor thread's GL context (ANGLE's, surfaceless, sharing its
 // textures with the display's sharing context as every compositor's
 // does: BitmapTexturePool's are the process's), WebKit's TextureMapper on
@@ -638,6 +690,10 @@ public:
     void* presenter { nullptr };
     EGLDisplay eglDisplay { EGL_NO_DISPLAY };
     EGLImageKHR presentImage { EGL_NO_IMAGE_KHR };
+    // The copy into the window's buffer that nobody waited for yet but the
+    // thread that says when it is there (startFetch): until then nothing is
+    // asked of the presenter, nor is what it copies from let go.
+    RefPtr<Fetch> fetch;
     // GL's error of the frame that is not to be shown (holds); none when
     // that is because the GPU is given up.
     GLenum error { GL_NO_ERROR };
@@ -678,7 +734,7 @@ public:
         // device's threads: on lavapipe a frame of the animation page took
         // 5.6 ms of the main thread presented, 2.4 ms read back.)
         const char* presentMode = getenv("MLX_COMPOSITOR_PRESENT");
-        bool presentWanted = presentMode ? !strcmp(presentMode, "gpu") : !mlxANGLEDeviceIsCPU();
+        bool presentWanted = presentMode && !presentWaits() ? !strcmp(presentMode, "gpu") : !mlxANGLEDeviceIsCPU();
         if (present && presentWanted)
             compositor->startPresenter(display.eglDisplay());
         else if (present && getenv("MLX_TRACE_COMPOSITOR"))
@@ -686,6 +742,14 @@ public:
         if (getenv("MLX_TRACE_COMPOSITOR"))
             fprintf(stderr, "compositor on the GPU: %s (%s, %s)\n", reinterpret_cast<const char*>(glGetString(GL_RENDERER)), version ? version : "", compositor->presenter ? "frames copied into the window's buffer on the GPU" : compositor->asynchronous ? "asynchronous reads" : "synchronous reads");
         return compositor;
+    }
+
+    // MLX_COMPOSITOR_PRESENT=wait: a frame presented is waited for by the
+    // window's draw (presentFrame), none fetched ahead of it (fetchFrame).
+    static bool presentWaits()
+    {
+        const char* mode = getenv("MLX_COMPOSITOR_PRESENT");
+        return mode && !strcmp(mode, "wait");
     }
 
     // The presenter on ANGLE's VkDevice (its handles from EGL's device),
@@ -755,11 +819,46 @@ public:
         return false;
     }
 
+    // REGION as the rectangles the card copies, no pixel in two of them (a
+    // scrolled page's frames each damage all of it: copied as it came, their
+    // damage was up to twice the window). The card copies a row at a time,
+    // so a row more costs a packet: the bounds are copied where that is
+    // less in all, a row counted as 2 KB (an estimate, not measured on the
+    // card), and where the pieces are more than a copy takes.
+    static Vector<IntRect> piecesToCopy(const SkRegion& region)
+    {
+        constexpr uint64_t rowBytes = 2048;
+        constexpr size_t mostPieces = 32;
+        Vector<IntRect> pieces;
+        uint64_t cost = 0;
+        for (SkRegion::Iterator piece(region); !piece.done(); piece.next()) {
+            const auto& rect = piece.rect();
+            pieces.append(IntRect(rect.x(), rect.y(), rect.width(), rect.height()));
+            cost += rect.height() * (rect.width() * 4ull + rowBytes);
+        }
+        auto bounds = region.getBounds();
+        if (pieces.size() > mostPieces || (pieces.size() > 1 && cost >= bounds.height() * (bounds.width() * 4ull + rowBytes)))
+            pieces = { IntRect(bounds.x(), bounds.y(), bounds.width(), bounds.height()) };
+        return pieces;
+    }
+
+    // Whether a frame is on its way into the window's buffer still.
+    bool fetches() const { return fetch && fetch->state.load() == Fetch::State::OnItsWay; }
+
+    // It is there from here on, or refused. (Not with a lock held that the
+    // thread waiting for it takes: m_stateLock.)
+    void landFetch()
+    {
+        if (auto one = std::exchange(fetch, nullptr))
+            one->wait();
+    }
+
     // The frame's WIDTH x HEIGHT top left into PIXELS (STRIDE words a row:
     // the window's buffer) by the GPU, of it only RECTS when there are any
-    // (PIXELS holds the rest); false when it cannot (the caller reads it
-    // instead, if the frame holds).
-    bool present(uint32_t* pixels, int width, int height, int stride, const Vector<IntRect>& rects)
+    // (within the frame; PIXELS holds the rest); false when it cannot (the
+    // caller reads it instead, if the frame holds). Without WAIT it is on its
+    // way when this returns (mlxVulkanPresenterFinish). No other is.
+    bool present(uint32_t* pixels, int width, int height, int stride, const Vector<IntRect>& rects, bool wait = true)
     {
         if (!presenter || presentImage == EGL_NO_IMAGE_KHR || !color)
             return false;
@@ -778,12 +877,9 @@ public:
         width = std::min(width, size.width());
         height = std::min(height, size.height());
         Vector<int, 128> rectangles;
-        for (auto rect : rects) {
-            rect.intersect(IntRect(0, 0, width, height));
-            if (!rect.isEmpty())
-                rectangles.appendList({ rect.x(), rect.y(), rect.width(), rect.height() });
-        }
-        int copied = mlxVulkanPresenterCopy(presenter, layout, &after, pixels, width, height, stride, rectangles.span().data(), static_cast<int>(rectangles.size() / 4), lock, unlock, eglDisplay);
+        for (auto& rect : rects)
+            rectangles.appendList({ rect.x(), rect.y(), rect.width(), rect.height() });
+        int copied = mlxVulkanPresenterCopy(presenter, layout, &after, pixels, width, height, stride, rectangles.span().data(), static_cast<int>(rectangles.size() / 4), wait, lock, unlock, eglDisplay);
         auto t2 = MonotonicTime::now();
         GLenum acquired = after;
         glAcquireTexturesANGLE(1, &color, &acquired);
@@ -793,12 +889,19 @@ public:
             mlxGiveUpGPU("its device was lost, or did not end the copy of a frame");
         if (trace)
             fprintf(stderr, "compositor present: release %.1f copy %.1f acquire %.1f ms\n", (t1 - t0).milliseconds(), (t2 - t1).milliseconds(), (MonotonicTime::now() - t2).milliseconds());
+        if (copied > 0) {
+            uint64_t bytes = 0;
+            for (size_t k = 0; k + 3 < rectangles.size(); k += 4)
+                bytes += static_cast<uint64_t>(rectangles[k + 2]) * rectangles[k + 3] * 4;
+            MlxLayerTreeHost::notePresented(t1 - t0, wait ? t2 - t1 : 0_s, rectangles.isEmpty() ? static_cast<uint64_t>(width) * height * 4 : bytes);
+        }
         return copied > 0;
     }
 
     ~GPUCompositor()
     {
         --s_count;
+        landFetch();
         // (A lost context lets go of nothing: its objects went with the
         // device.)
         if (!context->makeContextCurrent() || mlxTakeGLError() == GL_CONTEXT_LOST_KHR) {
@@ -819,6 +922,7 @@ public:
 
     void deleteTarget()
     {
+        landFetch();
         if (framebuffer)
             glDeleteFramebuffers(1, &framebuffer);
         if (color)
@@ -1144,6 +1248,7 @@ void MlxLayerTreeHost::startCompositor()
         });
         m_onGPU = !!m_gpu;
         m_presentsDirectly = m_onGPU && m_mode == Mode::Threaded && m_gpu->presenter;
+        m_fetches = m_presentsDirectly && !GPUCompositor::presentWaits();
         m_asynchronousReads = m_onGPU && m_mode == Mode::Threaded && m_gpu->asynchronous && !m_presentsDirectly;
         // (Given up, that is why; else this page alone has no room there.)
         if (!m_onGPU && gpuCompositingWanted(m_compositingReason)) {
@@ -1695,6 +1800,7 @@ void MlxLayerTreeHost::updateRendering()
     if (!page || m_invalidated || m_isUpdatingRendering)
         return;
     SetForScope updating(m_isUpdatingRendering, true);
+    auto updateFigure = makeScopeExit([began = MonotonicTime::now()] { noteUpdated(MonotonicTime::now() - began); });
     MlxPaintingTime time;
     if (m_paceTimer)
         m_paceTimer->stop();
@@ -2599,6 +2705,8 @@ void MlxLayerTreeHost::renderFrame()
         m_frameScheduled = false;
         if (!m_visible.load() || m_invalidated || m_compositorGone.load())
             return;
+        if (frameWaitsForCardLocked())
+            return;
         reasons = std::exchange(m_reasons, { });
         record.asked = m_asked;
         if (reasons.contains(CompositionReason::RenderingUpdate)) {
@@ -3015,6 +3123,8 @@ void MlxLayerTreeHost::leaveCompositor()
         m_compositorQueue->dispatchSync(WTF::move(leave));
     else
         leave();
+    // (What it copied into a window's buffer is not taken any more.)
+    m_fetch = nullptr;
     m_imageBackingStores.clear();
     if (!mlxGPUGivenUp())
         mlxFreeUnusedTextures();
@@ -3040,10 +3150,10 @@ void MlxLayerTreeHost::changeCompositor()
         // first, when it is here to be taken.)
         Locker locker { m_frameLock };
         m_frameDamageFull = true;
+        m_taken.clear();
         if (m_presentsDirectly)
             m_frameReadable = false;
     }
-    m_taken.clear();
     m_pendingResize = true;
     // (The update that waited for a frame of the last one's waits no longer.)
     {
@@ -3096,6 +3206,46 @@ void MlxLayerTreeHost::setFrameReadyCallback(Function<void()>&& callback)
     m_frameReady = WTF::move(callback);
 }
 
+// What PIXELS, one of the window's buffers (STRIDE words a row), lacks of
+// the last frame, of SIZE: what changed since the embedder took one, which
+// every buffer lacks, and what this one was behind by already: a window's
+// frames go out in its buffers in turn while the desktop's compositor keeps
+// the one it shows. The caller writes it there: from then on PIXELS lacks
+// nothing.
+SkRegion MlxLayerTreeHost::takenLacks(uint32_t* pixels, int stride, const IntSize& size)
+{
+    auto whole = SkIRect::MakeWH(size.width(), size.height());
+    SkRegion changed;
+    if (m_frameDamageFull)
+        changed.setRect(whole);
+    else {
+        for (const auto& rect : m_frameDamage)
+            changed.op(SkIRect::MakeXYWH(rect.x(), rect.y(), rect.width(), rect.height()), SkRegion::kUnion_Op);
+        changed.op(whole, SkRegion::kIntersect_Op);
+    }
+    for (auto& each : m_taken)
+        each.lacks.op(changed, SkRegion::kUnion_Op);
+    size_t index = m_taken.findIf([&](auto& each) { return each.pixels == pixels && each.stride == stride; });
+    SkRegion lacks(whole);
+    if (index != notFound) {
+        lacks = m_taken[index].lacks;
+        m_taken.removeAt(index);
+    }
+    m_taken.insert(0, Taken { pixels, stride, SkRegion() });
+    if (m_taken.size() > 3)
+        m_taken.shrink(3);
+    return lacks;
+}
+
+// Whether PIXELS, a buffer frames were taken into, holds the last frame.
+bool MlxLayerTreeHost::holdsLastFrame(const uint32_t* pixels, int stride) const
+{
+    if (m_newFrame.load() || m_frameDamageFull || !m_frameDamage.isEmpty())
+        return false;
+    size_t index = m_taken.findIf([&](auto& each) { return each.pixels == pixels && each.stride == stride; });
+    return index != notFound && m_taken[index].lacks.isEmpty();
+}
+
 bool MlxLayerTreeHost::takeFrame(uint32_t* pixels, int width, int height, int stride, Vector<IntRect>& damage, bool intact)
 {
     if (m_presentsDirectly)
@@ -3110,42 +3260,22 @@ bool MlxLayerTreeHost::takeFrame(uint32_t* pixels, int width, int height, int st
     if (!intact || m_frame.size != IntSize(width, height))
         m_taken.shrink(0);
     else {
-        // What changed since the last take, every buffer lacks.
-        auto whole = SkIRect::MakeWH(width, height);
-        SkRegion changed;
-        if (m_frameDamageFull)
-            changed.setRect(whole);
-        else {
-            for (const auto& rect : m_frameDamage)
-                changed.op(SkIRect::MakeXYWH(rect.x(), rect.y(), rect.width(), rect.height()), SkRegion::kUnion_Op);
-            changed.op(whole, SkRegion::kIntersect_Op);
-        }
-        for (auto& each : m_taken)
-            each.lacks.op(changed, SkRegion::kUnion_Op);
-        size_t index = m_taken.findIf([&](auto& each) { return each.pixels == pixels && each.stride == stride; });
-        Taken taken { pixels, stride, SkRegion(whole) };
-        if (index != notFound) {
-            taken = m_taken[index];
-            m_taken.removeAt(index);
-        }
-        // This one lacks them no longer.
+        auto lacks = takenLacks(pixels, stride, IntSize(width, height));
         size_t copied = 0;
-        for (SkRegion::Iterator each(taken.lacks); !each.done(); each.next()) {
+        for (SkRegion::Iterator each(lacks); !each.done(); each.next()) {
             const auto& rect = each.rect();
             for (int y = rect.fTop; y < rect.fBottom; ++y)
                 memcpy(pixels + static_cast<size_t>(y) * stride + rect.fLeft, m_frame.pixels.span().data() + static_cast<size_t>(y) * width + rect.fLeft, static_cast<size_t>(rect.width()) * 4);
             copied += static_cast<size_t>(rect.width()) * rect.height();
         }
-        taken.lacks.setEmpty();
-        m_taken.insert(0, WTF::move(taken));
-        if (m_taken.size() > 3)
-            m_taken.shrink(3);
         if (m_frameDamageFull)
             damage = { IntRect(0, 0, width, height) };
         else
             damage = WTF::move(m_frameDamage);
         m_frameDamage = { };
         m_frameDamageFull = false;
+        if (copied)
+            noteTaken(MonotonicTime::now() - started);
         if (trace) {
             IntRect bounds;
             for (auto& rect : damage)
@@ -3173,26 +3303,191 @@ bool MlxLayerTreeHost::takeFrame(uint32_t* pixels, int width, int height, int st
         damage = WTF::move(m_frameDamage);
     m_frameDamage = { };
     m_frameDamageFull = false;
+    noteTaken(MonotonicTime::now() - started);
     if (trace)
         fprintf(stderr, "compositor take %.1f ms (copied)\n", (MonotonicTime::now() - started).milliseconds());
     return true;
+}
+
+// ---------------------------------------------------------------------
+// A frame fetched: copied by the card into the window's buffer while
+// neither the main thread nor the compositor's waits for the card
+//
+// The window asks for the frame it is about to draw (fetchFrame, main
+// thread), the compositor's thread gives the card the copy between two
+// frames (startFetch), a thread of its own waits for the card and tells the
+// window, and the window's draw finds the frame where it is to be
+// (takeFetched). Until then the window leaves its buffers alone, the page's
+// next update runs, and one more frame may be composed behind the copy: the
+// one after that waits until the copy is there (frameWaitsForCardLocked), so
+// that no more than two are at the card.
+//
+// A window that turned its loop meanwhile would show the frame an update of
+// the page's later, and a busy page's fewer of them: where the card is quick,
+// as the last ones say, the window's thread waits for it (quickCard at
+// most).
+//
+// What cannot be fetched, a frame of another size than the window's, the
+// first in new buffers, one the card refuses, is presented as it was, waited
+// for (presentFrame).
+
+// The longest a window's draw waits for a frame that it fetches: half of the
+// time between two of the display's.
+static constexpr Seconds quickCard = 8_ms;
+
+bool MlxLayerTreeHost::fetching() const
+{
+    return m_fetch && m_fetch->state.load() == Fetch::State::OnItsWay;
+}
+
+bool MlxLayerTreeHost::fetchFrame(uint32_t* pixels, int width, int height, int stride)
+{
+    if (fetching())
+        return true;
+    // (There, or refused: the draw takes it, or presents it itself.)
+    if (m_fetch || !m_fetches || !m_presentsDirectly || m_compositorGone.load())
+        return false;
+    IntSize size(width, height);
+    {
+        Locker locker { m_frameLock };
+        if (!m_frameReadable || m_frame.size != size || holdsLastFrame(pixels, stride))
+            return false;
+    }
+    Ref fetch = adoptRef(*new Fetch);
+    fetch->pixels = pixels;
+    fetch->stride = stride;
+    fetch->size = size;
+    fetch->asked = MonotonicTime::now();
+    m_fetch = fetch.copyRef();
+    m_compositorQueue->dispatch([this, alive = m_alive, fetch = WTF::move(fetch)]() mutable {
+        if (alive->load())
+            startFetch(WTF::move(fetch));
+    });
+    if (m_fetchesTook > quickCard)
+        return true;
+    m_fetch->waitUntil(m_fetch->asked + quickCard);
+    m_fetch->held = MonotonicTime::now() - m_fetch->asked;
+    return fetching();
+}
+
+// (The compositor's thread.)
+void MlxLayerTreeHost::startFetch(Ref<Fetch>&& fetch)
+{
+    if (m_gpu)
+        m_gpu->landFetch();
+    enum class Way { Refused, Copied, Nothing } way = Way::Refused;
+    {
+        Locker locker { m_frameLock };
+        if (!m_compositorGone.load() && m_gpu && m_presentsDirectly && m_frameReadable && m_frame.size == fetch->size && m_gpu->context->makeContextCurrent()) {
+            auto lacks = takenLacks(fetch->pixels, fetch->stride, fetch->size);
+            if (lacks.isEmpty())
+                way = Way::Nothing;
+            else if (m_gpu->present(fetch->pixels, fetch->size.width(), fetch->size.height(), fetch->stride, GPUCompositor::piecesToCopy(lacks), false))
+                way = Way::Copied;
+            if (way != Way::Refused) {
+                MLX_CHAIN("window", "takes the frame%s (fetched: the card copies it)", m_newFrame.load() ? "" : " (none new)");
+                m_newFrame = false;
+                fetch->damage = m_frameDamageFull ? Vector<IntRect> { IntRect({ }, fetch->size) } : WTF::move(m_frameDamage);
+                m_frameDamage = { };
+                m_frameDamageFull = false;
+            }
+        }
+    }
+    if (way != Way::Copied) {
+        fetch->settle(way == Way::Nothing ? Fetch::State::There : Fetch::State::Refused, m_frameReady);
+        return;
+    }
+    m_gpu->fetch = fetch.copyRef();
+    // (One thread for every page's: a window fetches one frame at a time.)
+    static NeverDestroyed<Ref<WorkQueue>> queue(WorkQueue::create("MlxFetchedFrames"_s));
+    queue.get()->dispatch([this, fetch = WTF::move(fetch), presenter = m_gpu->presenter, given = MonotonicTime::now()] {
+        bool there = mlxVulkanPresenterFinish(presenter) > 0;
+        noteCopied(MonotonicTime::now() - given);
+        // (This page's compositor goes after the fetch it waits for, and the
+        // page after its compositor: both are here until it is settled.)
+        fetch->settle(there ? Fetch::State::There : Fetch::State::Refused, [this] {
+            if (m_frameReady)
+                m_frameReady();
+            Locker locker { m_stateLock };
+            if (std::exchange(m_frameHeld, false) && !m_reasons.isEmpty() && !m_frameScheduled && !m_frameInProgress) {
+                m_frameScheduled = true;
+                m_compositorQueue->dispatch([this] { renderFrame(); });
+            }
+        });
+    });
+}
+
+// Whether the frame that is due waits, a composed one waiting behind the one
+// that the card copies: begun again when that is there, by the end of the
+// fetch, or by the clock's next tick. (The compositor's thread.)
+bool MlxLayerTreeHost::frameWaitsForCardLocked()
+{
+    if (!m_gpu || !m_newFrame.load() || !m_gpu->fetches())
+        return false;
+    m_frameHeld = true;
+    return true;
+}
+
+// The frame that was fetched into PIXELS taken: nothing is left to be done;
+// false when there is none, or it is not to be used (the window draws
+// another buffer, or all of it): then what it changed is said with the next.
+bool MlxLayerTreeHost::takeFetched(uint32_t* pixels, const IntSize& size, int stride, Vector<IntRect>& damage, bool intact)
+{
+    if (!m_fetch || fetching())
+        return false;
+    RefPtr fetch = std::exchange(m_fetch, nullptr);
+    auto state = fetch->state.load();
+    if (state == Fetch::State::There && intact && fetch->pixels == pixels && fetch->stride == stride && fetch->size == size) {
+        damage = WTF::move(fetch->damage);
+        m_fetchesTook = (m_fetchesTook * 3 + fetch->took) / 4;
+        noteTaken(fetch->held);
+        noteFetched(fetch->took);
+        static bool trace = getenv("MLX_TRACE_COMPOSITOR");
+        if (trace)
+            fprintf(stderr, "compositor take %.1f ms (fetched in %.1f)\n", fetch->held.milliseconds(), fetch->took.milliseconds());
+        // (The one composed meanwhile: told of while this one was on its
+        // way, when the window could not draw it.)
+        if (m_newFrame.load() && m_frameReady)
+            m_frameReady();
+        return true;
+    }
+    Locker locker { m_frameLock };
+    if (state == Fetch::State::There)
+        addDamageLocked(fetch->damage);
+    else {
+        // (Refused, or lost on its way: no buffer is known to hold it.)
+        m_taken.clear();
+        m_frameDamageFull = true;
+    }
+    return false;
 }
 
 // The frame taken directly (m_presentsDirectly): on the compositor's
 // thread, between its frames, the last frame copied by the GPU into PIXELS
 // (the window's buffer, imported into ANGLE's device), what is past the
 // frame its ground; read back there if the copy fails. (INTACT, PIXELS holding
-// the frame taken before: only what changed since is copied. With that
+// a frame taken before: only what it lacks of this one is copied. With that
 // compositor gone the frame stays in the window until the next one's first.)
 bool MlxLayerTreeHost::presentFrame(uint32_t* pixels, int width, int height, int stride, Vector<IntRect>& damage, bool intact)
 {
+    if (takeFetched(pixels, IntSize(width, height), stride, damage, intact))
+        return true;
     if (m_compositorGone.load())
         return intact;
+    if (intact) {
+        // (Drawn for the window's own sake, its toolbar's: the page's part
+        // is there, and the compositor's thread is not asked.)
+        Locker locker { m_frameLock };
+        if (m_frameReadable && m_frame.size == IntSize(width, height) && holdsLastFrame(pixels, stride))
+            return true;
+    }
     bool taken = false;
     bool lost = false;
     auto asked = MonotonicTime::now();
     double presentTime = 0;
     m_compositorQueue->dispatchSync([&] {
+        if (m_gpu)
+            m_gpu->landFetch();
         Locker locker { m_frameLock };
         MLX_CHAIN("window", "takes the frame%s", m_newFrame.load() ? "" : " (none new)");
         m_newFrame = false;
@@ -3205,9 +3500,14 @@ bool MlxLayerTreeHost::presentFrame(uint32_t* pixels, int width, int height, int
         int copyWidth = std::min(width, m_frame.size.width());
         int copyHeight = std::min(height, m_frame.size.height());
         auto started = MonotonicTime::now();
-        bool part = intact && !m_frameDamageFull && m_frame.size == IntSize(width, height);
-        bool nothing = part && m_frameDamage.isEmpty();
-        if (!nothing && !m_gpu->present(pixels, copyWidth, copyHeight, stride, part ? m_frameDamage : Vector<IntRect> { })) {
+        SkRegion lacks;
+        bool part = intact && m_frame.size == IntSize(width, height);
+        if (part)
+            lacks = takenLacks(pixels, stride, m_frame.size);
+        else
+            m_taken.shrink(0);
+        bool nothing = part && lacks.isEmpty();
+        if (!nothing && !m_gpu->present(pixels, copyWidth, copyHeight, stride, GPUCompositor::piecesToCopy(lacks))) {
             if (mlxGPUGivenUp() || !m_gpu->holds() || !m_gpu->read(IntRect(0, 0, copyWidth, copyHeight), pixels, stride)) {
                 lost = true;
                 return;
@@ -3238,12 +3538,18 @@ bool MlxLayerTreeHost::presentFrame(uint32_t* pixels, int width, int height, int
         taken = true;
     });
     if (lost) {
+        {
+            Locker locker { m_frameLock };
+            m_taken.shrink(0);
+        }
         m_compositorQueue->dispatchSync([this] { stopComposingOnGPU(); });
         return intact;
     }
     static bool trace = getenv("MLX_TRACE_COMPOSITOR");
     if (trace && taken)
         fprintf(stderr, "compositor take %.1f ms (presented %.1f)\n", (MonotonicTime::now() - asked).milliseconds(), presentTime);
+    if (taken)
+        noteTaken(MonotonicTime::now() - asked);
     return taken;
 }
 
@@ -3414,6 +3720,7 @@ void MlxLayerTreeHost::FrameRecord::painted(const IntSize& size, const std::opti
 void MlxLayerTreeHost::countFrame(FrameRecord&& record)
 {
     ++m_frames;
+    noteFrame(record);
     record.ended = MonotonicTime::now();
     Seconds ticks = 3_s / MlxDisplayLink::framesPerSecond();
     Locker locker { m_recordsLock };
@@ -3452,6 +3759,108 @@ MlxLayerTreeHost::LastSecond MlxLayerTreeHost::lastSecond() const
             last.rate = last.frames / span.seconds();
     }
     return last;
+}
+
+// ---------------------------------------------------------------------
+// The figures of the process's frames (GPUFigures): sums in nanoseconds,
+// added to by the compositor's thread and by the thread that takes
+// frames, read by any.
+
+// (libmlxvulkan.so.1's, compiler/libc/vulkan/vulkan.mlx.)
+extern "C" size_t mlxVulkanFigures(uint64_t* into, size_t room);
+
+namespace {
+struct FigureSums {
+    std::atomic<uint64_t> frames { 0 };
+    std::atomic<uint64_t> flush { 0 };
+    std::atomic<uint64_t> tiles { 0 };
+    std::atomic<uint64_t> wait { 0 };
+    std::atomic<uint64_t> compose { 0 };
+    std::atomic<uint64_t> takes { 0 };
+    std::atomic<uint64_t> take { 0 };
+    std::atomic<uint64_t> fetches { 0 };
+    std::atomic<uint64_t> fetch { 0 };
+    std::atomic<uint64_t> presents { 0 };
+    std::atomic<uint64_t> submit { 0 };
+    std::atomic<uint64_t> copy { 0 };
+    std::atomic<uint64_t> presentedBytes { 0 };
+    std::atomic<uint64_t> updates { 0 };
+    std::atomic<uint64_t> update { 0 };
+};
+FigureSums s_figures;
+
+uint64_t nanosecondsOf(Seconds time)
+{
+    return time > 0_s ? static_cast<uint64_t>(time.nanoseconds()) : 0;
+}
+}
+
+void MlxLayerTreeHost::noteFrame(const FrameRecord& record)
+{
+    ++s_figures.frames;
+    s_figures.flush += nanosecondsOf(record.flush);
+    s_figures.tiles += nanosecondsOf(record.tiles);
+    s_figures.wait += nanosecondsOf(record.wait);
+    s_figures.compose += nanosecondsOf(record.paint);
+}
+
+void MlxLayerTreeHost::notePresented(Seconds submit, Seconds copy, uint64_t bytes)
+{
+    ++s_figures.presents;
+    s_figures.submit += nanosecondsOf(submit);
+    s_figures.copy += nanosecondsOf(copy);
+    s_figures.presentedBytes += bytes;
+}
+
+// The card's time over a copy nobody waited for, the drawing of its frame
+// with it (startFetch), and over a frame from the window's asking for it
+// until it could draw it (takeFetched).
+void MlxLayerTreeHost::noteCopied(Seconds copy)
+{
+    s_figures.copy += nanosecondsOf(copy);
+}
+
+void MlxLayerTreeHost::noteFetched(Seconds time)
+{
+    ++s_figures.fetches;
+    s_figures.fetch += nanosecondsOf(time);
+}
+
+void MlxLayerTreeHost::noteUpdated(Seconds time)
+{
+    ++s_figures.updates;
+    s_figures.update += nanosecondsOf(time);
+}
+
+void MlxLayerTreeHost::noteTaken(Seconds held)
+{
+    ++s_figures.takes;
+    s_figures.take += nanosecondsOf(held);
+}
+
+MlxLayerTreeHost::GPUFigures MlxLayerTreeHost::gpuFigures()
+{
+    GPUFigures figures;
+    figures.frames = s_figures.frames.load();
+    figures.flush = Seconds::fromNanoseconds(s_figures.flush.load());
+    figures.tiles = Seconds::fromNanoseconds(s_figures.tiles.load());
+    figures.wait = Seconds::fromNanoseconds(s_figures.wait.load());
+    figures.compose = Seconds::fromNanoseconds(s_figures.compose.load());
+    figures.takes = s_figures.takes.load();
+    figures.take = Seconds::fromNanoseconds(s_figures.take.load());
+    figures.fetches = s_figures.fetches.load();
+    figures.fetch = Seconds::fromNanoseconds(s_figures.fetch.load());
+    figures.presents = s_figures.presents.load();
+    figures.submit = Seconds::fromNanoseconds(s_figures.submit.load());
+    figures.copy = Seconds::fromNanoseconds(s_figures.copy.load());
+    figures.presentedBytes = s_figures.presentedBytes.load();
+    figures.updates = s_figures.updates.load();
+    figures.update = Seconds::fromNanoseconds(s_figures.update.load());
+    // (The library answers from its own counters, without opening a
+    // driver: nothing is asked of a card the processor's path never had.)
+    size_t numbers = mlxVulkanFigures(figures.driver.data(), figures.driver.size());
+    figures.driverNumbers = static_cast<unsigned>(std::min(numbers, figures.driver.size()));
+    return figures;
 }
 
 } // namespace WebCore

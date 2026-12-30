@@ -54,6 +54,7 @@
 #include "IntSize.h"
 #include "PlatformWheelEvent.h"
 #include "port/embed/MlxCardCanvas.h"
+#include <array>
 #include <atomic>
 #include <memory>
 #include <optional>
@@ -178,6 +179,14 @@ public:
     bool presentsDirectly() const { return m_presentsDirectly; }
     // Whether a frame was composed since the last take.
     bool hasNewFrame() const { return m_newFrame.load(); }
+    // The last frame wanted in PIXELS, one of the window's buffers, which
+    // holds a frame taken before (takeFrame's INTACT): true when the card
+    // copies it there now. Then nothing is drawn into the window's buffers,
+    // and none is let go, while it is on its way (fetching); the frame's
+    // callback is called when it is not any more, and takeFrame has it at
+    // once. False: takeFrame it now.
+    bool fetchFrame(uint32_t* pixels, int width, int height, int stride);
+    bool fetching() const;
 
     // Synchronous: the scene composed into CANVAS now (the tiles' painting
     // waited for); the damage of this frame in DAMAGE when given.
@@ -215,6 +224,53 @@ public:
         uint64_t pixels { 0 };
     };
     LastSecond lastSecond() const;
+    // What every host of the process did since it began, as sums: for the
+    // one line a browser says of its frames every few seconds and its
+    // page of them (Voyager's VOYAGER_TRACE=gpu, voyager://gpu); a reader
+    // takes two and subtracts. Counting is a few atomic adds a frame.
+    struct GPUFigures {
+        // Frames composed, and in them: the layers' changes taken with
+        // the tiles' uploads (flush), the wait of updates for their
+        // tiles' painting (tiles), the wait for the frame's pixels
+        // (wait), the composing itself (compose).
+        uint64_t frames { 0 };
+        Seconds flush;
+        Seconds tiles;
+        Seconds wait;
+        Seconds compose;
+        // The page's updates on the main thread (style, layout, the
+        // layers' recording) and their time.
+        uint64_t updates { 0 };
+        Seconds update;
+        // Frames the embedder took and the time that held its thread; of
+        // them those fetched (fetchFrame), and the time from its asking
+        // for one until it was drawn; of frames presented by the card, the
+        // giving of ANGLE's work to the card (submit), the time from there
+        // until the card had drawn the frame and copied it into the
+        // window's buffer (copy), and the bytes copied.
+        uint64_t takes { 0 };
+        Seconds take;
+        uint64_t fetches { 0 };
+        Seconds fetch;
+        uint64_t presents { 0 };
+        Seconds submit;
+        Seconds copy;
+        uint64_t presentedBytes { 0 };
+        // Our own driver's counts (mlxVulkanFigures of libmlxvulkan, in
+        // the order of projects/brix/vulkan/figures.mlx): submits, words,
+        // nanoseconds in the card's submit, waits, nanoseconds in them,
+        // draws, passes, copy packets, bytes copied, submits without
+        // room. `driverNumbers` is 0 with another driver or none.
+        std::array<uint64_t, 10> driver { };
+        unsigned driverNumbers { 0 };
+    };
+    WEBCORE_EXPORT static GPUFigures gpuFigures();
+    // (Called where a frame is presented and taken.)
+    static void notePresented(Seconds submit, Seconds copy, uint64_t bytes);
+    static void noteTaken(Seconds held);
+    static void noteCopied(Seconds);
+    static void noteFetched(Seconds);
+    static void noteUpdated(Seconds);
     void didPaintLayer() { ++m_paints; }
     // Somebody waits for what a page shows next (the embedder's input, a
     // load it begins): for a moment all processors paint and no frame
@@ -236,6 +292,10 @@ public:
 
 private:
     bool presentFrame(uint32_t* pixels, int width, int height, int stride, Vector<IntRect>& damage, bool intact);
+    struct Fetch;
+    void startFetch(Ref<Fetch>&&);
+    bool takeFetched(uint32_t* pixels, const IntSize&, int stride, Vector<IntRect>& damage, bool intact);
+    bool frameWaitsForCardLocked() WTF_REQUIRES_LOCK(m_stateLock);
 
     // GraphicsLayerFactory
     Ref<GraphicsLayer> createGraphicsLayer(GraphicsLayer::Type, GraphicsLayerClient&) final;
@@ -335,6 +395,7 @@ private:
     void addReasonLocked(CompositionReason, MonotonicTime asked) WTF_REQUIRES_LOCK(m_stateLock);
     void waitForTilesLocked() WTF_REQUIRES_LOCK(m_stateLock);
     void countFrame(FrameRecord&&);
+    static void noteFrame(const FrameRecord&);
     RefPtr<ScrollingTree> mainThreadScrollingTree();
 
     WeakPtr<Page> m_page;
@@ -441,6 +502,14 @@ private:
     // (On the GPU in the Threaded mode, the frame copied by the GPU into
     // the embedder's buffer when it is taken: presentFrame.)
     bool m_presentsDirectly { false };
+    // (Directly, unless MLX_COMPOSITOR_PRESENT=wait: fetched, fetchFrame.
+    // The one under way, or done and not taken yet, the main thread's;
+    // whether a frame waits to be composed until it is there.)
+    bool m_fetches { false };
+    RefPtr<Fetch> m_fetch;
+    // From the asking until it was there, the last ones' (quickCard).
+    Seconds m_fetchesTook;
+    bool m_frameHeld WTF_GUARDED_BY_LOCK(m_stateLock) { false };
     bool m_readPollScheduled { false };
     // (From the end of a compositor until there is the next.)
     std::atomic<bool> m_compositorGone { false };
@@ -470,7 +539,7 @@ private:
     //
     // Under m_frameLock, by either thread: m_size (written by the main
     // thread only, which reads it without), m_frameDamage,
-    // m_frameDamageFull, m_frameValid, m_frameReadable. m_frame is
+    // m_frameDamageFull, m_frameValid, m_frameReadable, m_taken. m_frame is
     // written by the compositor thread only, under the lock; so the
     // compositor thread reads it without, the main thread under it.
     // The compositor thread's own, with no lock: m_target, m_targetStale,
@@ -507,13 +576,15 @@ private:
     Vector<IntRect> m_frameDamage WTF_GUARDED_BY_LOCK(m_frameLock);
     bool m_frameDamageFull WTF_GUARDED_BY_LOCK(m_frameLock) { true };
     // The pixels frames were taken into, the last first, and where they are
-    // not the frame that was taken last. (The main thread's.)
+    // not the frame that was taken last.
     struct Taken {
         uint32_t* pixels;
         int stride;
         SkRegion lacks;
     };
-    Vector<Taken> m_taken;
+    Vector<Taken> m_taken WTF_GUARDED_BY_LOCK(m_frameLock);
+    bool holdsLastFrame(const uint32_t* pixels, int stride) const WTF_REQUIRES_LOCK(m_frameLock);
+    SkRegion takenLacks(uint32_t* pixels, int stride, const IntSize&) WTF_REQUIRES_LOCK(m_frameLock);
     // Whether the next frame may paint only what changed since the last.
     bool m_frameValid WTF_GUARDED_BY_LOCK(m_frameLock) { false };
     // Whether m_frame is to be taken.

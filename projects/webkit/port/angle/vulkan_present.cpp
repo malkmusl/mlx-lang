@@ -8,7 +8,8 @@
 // it): a copy on ANGLE's queue writes the frame into the buffer the
 // Wayland compositor reads. MlxLayerTreeHost.cpp does the GL and EGL side
 // (the image, glReleaseTexturesANGLE before the copy and
-// glAcquireTexturesANGLE after, the queue's lock); this file, compiled
+// glAcquireTexturesANGLE after, the queue's lock), and may have another
+// thread wait for the copy (mlxVulkanPresenterFinish); this file, compiled
 // with vulkan/vulkan.h (mlx-vulkan's) in libANGLE.a, the Vulkan side.
 #include <stdint.h>
 #include <stdio.h>
@@ -51,6 +52,12 @@ struct Presenter {
     // (The device lost, or a copy it never ended: nothing is asked of it
     // any more.)
     bool lost { false };
+    // The last copy submitted and not waited for yet
+    // (mlxVulkanPresenterFinish), and whether its import was new.
+    bool copying { false };
+    bool fresh { false };
+    struct timespec submitted { };
+    double submitMilliseconds { 0 };
 };
 
 // How long a copy is waited for: a card that hangs is given up by its
@@ -93,6 +100,33 @@ void destroyImage(Presenter& p)
         vkFreeMemory(p.device, p.imageMemory, nullptr);
     p.image = VK_NULL_HANDLE;
     p.imageMemory = VK_NULL_HANDLE;
+}
+
+// The copy submitted last, waited for: 1 when it is done, -1 when the device
+// is lost, or did not end it.
+int finishCopy(Presenter& p)
+{
+    p.copying = false;
+    VkResult result = vkWaitForFences(p.device, 1, &p.fence, VK_TRUE, copyWaitNanoseconds);
+    if (result != VK_TIMEOUT)
+        vkResetFences(p.device, 1, &p.fence);
+    static bool trace = getenv("MLX_TRACE_COMPOSITOR");
+    if (trace) {
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        double waited = (now.tv_sec - p.submitted.tv_sec) * 1000.0 + (now.tv_nsec - p.submitted.tv_nsec) / 1e6;
+        fprintf(stderr, "presenter: import %s, submit %.1f wait %.1f ms\n", p.fresh ? "new" : "kept", p.submitMilliseconds, waited);
+    }
+    if (result != VK_ERROR_DEVICE_LOST && result != VK_TIMEOUT)
+        return result == VK_SUCCESS ? 1 : 0;
+    // (Lost, the device has stopped, and the window's memory is free of
+    // it. Not ended, the copy may still write there: it keeps its hold.)
+    p.lost = true;
+    if (result == VK_ERROR_DEVICE_LOST) {
+        for (auto& import : p.imports)
+            freeImport(p, import);
+    }
+    return -1;
 }
 
 // The image layout GL_EXT_semaphore names (what glReleaseTexturesANGLE
@@ -240,12 +274,14 @@ extern "C" bool mlxVulkanPresenterMakeImage(void* presenter, int width, int heig
 // the copy); LOCK and UNLOCK around the queue's use (ANGLE's
 // eglLockVulkanQueueANGLE). Of it only the RECTANGLE_COUNT rectangles at
 // RECTANGLES (x, y, width and height each, within the frame): PIXELS holds
-// the rest; the whole when there are none, or too many. Waits for the copy:
-// 1 when it is done, 0 when the memory cannot be imported or the copy
-// cannot be made (the caller reads the frame instead), -1 when the device
-// is lost, or does not end the copy: the caller gives the GPU up; -2 when the
-// driver refused the copy as it was submitted.
-extern "C" int mlxVulkanPresenterCopy(void* presenter, uint32_t glLayout, uint32_t* layoutAfter, uint32_t* pixels, int width, int height, int stride, const int* rectangles, int rectangleCount, void (*lock)(void*), void (*unlock)(void*), void* lockContext)
+// the rest; the whole when there are none, or too many. WAIT: waits for the
+// copy: 1 when it is done. Without, 2: it is on its way, and nothing else is
+// asked of the presenter until mlxVulkanPresenterFinish answered. 0 when the
+// memory cannot be imported or the copy cannot be made (the caller reads the
+// frame instead), -1 when the device is lost, or does not end the copy: the
+// caller gives the GPU up; -2 when the driver refused the copy as it was
+// submitted.
+extern "C" int mlxVulkanPresenterCopy(void* presenter, uint32_t glLayout, uint32_t* layoutAfter, uint32_t* pixels, int width, int height, int stride, const int* rectangles, int rectangleCount, bool wait, void (*lock)(void*), void (*unlock)(void*), void* lockContext)
 {
     auto& p = *static_cast<Presenter*>(presenter);
     *layoutAfter = glLayout;
@@ -399,34 +435,34 @@ extern "C" int mlxVulkanPresenterCopy(void* presenter, uint32_t glLayout, uint32
             submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
             submit.commandBufferCount = 1;
             submit.pCommandBuffers = &p.commands;
-            static bool trace = getenv("MLX_TRACE_COMPOSITOR");
-            struct timespec t0, t1, t2;
+            struct timespec t0;
             clock_gettime(CLOCK_MONOTONIC, &t0);
             lock(lockContext);
             result = vkQueueSubmit(p.queue, 1, &submit, p.fence);
             unlock(lockContext);
-            refused = result != VK_SUCCESS;
-            clock_gettime(CLOCK_MONOTONIC, &t1);
+            clock_gettime(CLOCK_MONOTONIC, &p.submitted);
+            p.submitMilliseconds = (p.submitted.tv_sec - t0.tv_sec) * 1000.0 + (p.submitted.tv_nsec - t0.tv_nsec) / 1e6;
+            p.fresh = fresh;
             if (result == VK_SUCCESS) {
-                result = vkWaitForFences(p.device, 1, &p.fence, VK_TRUE, copyWaitNanoseconds);
-                if (result != VK_TIMEOUT)
-                    vkResetFences(p.device, 1, &p.fence);
+                p.copying = true;
+                return wait ? finishCopy(p) : 2;
             }
-            clock_gettime(CLOCK_MONOTONIC, &t2);
-            if (trace) {
-                auto ms = [](const timespec& a, const timespec& b) { return (b.tv_sec - a.tv_sec) * 1000.0 + (b.tv_nsec - a.tv_nsec) / 1e6; };
-                fprintf(stderr, "presenter: import %s, submit %.1f wait %.1f ms\n", fresh ? "new" : "kept", ms(t0, t1), ms(t1, t2));
-            }
+            refused = true;
         }
     }
-    if (result != VK_ERROR_DEVICE_LOST && result != VK_TIMEOUT)
-        return refused ? -2 : result == VK_SUCCESS;
-    // (Lost, the device has stopped, and the window's memory is free of
-    // it. Not ended, the copy may still write there: it keeps its hold.)
+    if (result != VK_ERROR_DEVICE_LOST)
+        return refused ? -2 : 0;
     p.lost = true;
-    if (result == VK_ERROR_DEVICE_LOST) {
-        for (auto& import : p.imports)
-            freeImport(p, import);
-    }
+    for (auto& import : p.imports)
+        freeImport(p, import);
     return -1;
+}
+
+// The copy that mlxVulkanPresenterCopy left on its way (2) waited for, by any
+// thread, while no other asks anything of the presenter: 1 when it is done,
+// -1 when the device is lost, or did not end it.
+extern "C" int mlxVulkanPresenterFinish(void* presenter)
+{
+    auto& p = *static_cast<Presenter*>(presenter);
+    return p.copying ? finishCopy(p) : 1;
 }
