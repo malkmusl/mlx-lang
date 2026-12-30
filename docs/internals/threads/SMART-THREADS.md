@@ -6244,8 +6244,12 @@ same bytes. *Tests*: runs `thread_two_ends`, `thread_stop_deadline`
   function's use of an address it was given stands elsewhere). Only
   std's closure modules have that exemption; elsewhere a variable that
   threads share is `@shared` or under a lock.
-- **The migration** wrapped the uses in 19 files of std. Beyond the plan's
-  17 variables there is one more kind of change: hooks that any thread may
+- **The migration** wrapped the uses in 20 files of std's closure, for
+  the allocation path and for what a thread waits with (poll and its
+  hooks, a fork, brixOS's descriptors), and declared `@shared` what a
+  connection's names and keys share (std.net.names' table, std.crypto's
+  curves and areas): `thread_std_reach` holds the list at zero, on both
+  systems. Beyond that there is one more kind of change: hooks that any thread may
   be the first to set (shared/ends, `sync/park`, the pool's place in a
   fork) are atomic words now, not `unsafe`: they were races. The bytes of
   a program that has none of them are the same.
@@ -6262,7 +6266,8 @@ same bytes. *Tests*: runs `thread_two_ends`, `thread_stop_deadline`
 *Tests*: in `tests/run_tasks.sh`, under "Safe Threads". The plan's names,
 with `_runtime` where they run; beside them `thread_captures_runtime`,
 `thread_cancel_waits_runtime`, `thread_allocates_runtime`,
-`thread_guide_runtime`, `turn_beside_threads_runtime`,
+`thread_guide_runtime`, `thread_std_waits_runtime`, `thread_std_reach`,
+`turn_beside_threads_runtime`,
 `thread_joined_twice_trap`, `e6001_thread_captures`,
 `e7006_thread_captures`, `e7006_thread_handle`, `e7006_thread_view`,
 `e7011_thread_handle` and `e7012_thread_foreign`.

@@ -32,6 +32,8 @@
 #     watched for blocks nobody gave back, with a pool of one worker and
 #     of seven and held to one processor, three times each; compiled for
 #     brixOS without a word;
+#   - thread_std_reach: compiled for both systems without a word, and
+#     `--report=threads` has no place of std's for it;
 #   - late: ended with status 70 and the report of a thread that would not
 #     stop;
 #   - in_std: refused for what a thread reaches in std: the errors stand
@@ -372,6 +374,15 @@ threads thread_cancel_waits_runtime
 threads thread_allocates_runtime
 threads thread_guide_runtime
 threads turn_beside_threads_runtime
+threads thread_std_waits_runtime
+for target in x86_64-linux x86_64-brixos; do
+    report=$("$compiler" --quiet --target=$target --report=threads $t/thread_std_reach.mlx 2>&1) || report="failed: $report"
+    if [[ "$report" == "tasks: 0 places reach a variable that is written" ]] && "$compiler" --quiet --target=$target $t/thread_std_reach.mlx -o "$work/reach" > "$work/said" 2>&1 && [[ ! -s "$work/said" ]]; then
+        pass "thread_std_reach for $target: a thread may use what it uses of std"
+    else
+        fail "thread_std_reach for $target: $(head -c 900 <<< "$report")"
+    fi
+done
 late thread_stop_deadline 'std.task: the thread "deaf" (' 'still runs 60 ms after it was asked to stop (Options.stopMs)' 'the thread that listens ended'
 traps thread_joined_twice_trap "std.thread: a thread was joined that had been joined already"
 refused e6001_thread_captures
