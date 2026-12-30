@@ -233,28 +233,25 @@ fn freeDevice(device: *Device) -> void {
     }
 }
 
-// Whether finishOpen stopped at the buffers (the device has no memory
-// for them: the system's share for the card is used up, or the
-// program's), not at the shader.
-var buffersLacked: bool = false // (per run)
+// How far finishOpen came: all of it, not past the shader, or not past the
+// buffers (the device has no memory for them: the system's share for the
+// card is used up, or the program's).
+const Finished = enum(u8) { opened, noShader, noBuffers }
 
 // The paint shader and the buffers on an open Vulkan device.
-fn finishOpen(device: *Device) -> bool {
+fn finishOpen(device: *Device) -> Finished {
     const allocator = device.*.allocator
     var code: [*]u32 = undefined
     const words = shaders.buildPaintWords(allocator, &code)
-    buffersLacked = false
-    if words == 0 || !gpu.createKernel(contextOf(device), kernelOf(device), code, words, 3, shaders.PAINT_WORDS) { return false }
+    if words == 0 || !gpu.createKernel(contextOf(device), kernelOf(device), code, words, 3, shaders.PAINT_WORDS) { return Finished.noShader }
     // (Each kept as soon as it is made: `close` gives back what is there.)
     var data: gpu.Buffer = undefined
     var heap: gpu.Buffer = undefined
-    buffersLacked = true
-    if !gpu.createUploadBuffer(contextOf(device), &data, DATA_WORDS * 4) { return false }
+    if !gpu.createUploadBuffer(contextOf(device), &data, DATA_WORDS * 4) { return Finished.noBuffers }
     device.*.data = data
-    if !gpu.createUploadBuffer(contextOf(device), &heap, HEAP_BYTES) { return false }
+    if !gpu.createUploadBuffer(contextOf(device), &heap, HEAP_BYTES) { return Finished.noBuffers }
     device.*.heap = heap
-    buffersLacked = false
-    return true
+    return Finished.opened
 }
 
 // The GPU canvas is for a program that asks for it: offer() (std.ui.host's
@@ -266,27 +263,29 @@ fn finishOpen(device: *Device) -> bool {
 const Opener = fn([][*]const u8, Allocator) -> ?*Device
 const Closer = fn(*Device) -> void
 
-var offered: usize = 0 // (open, once offered)
-var offeredClose: usize = 0 // (close, once offered)
+var offered: @shared(usize) = 0 // (open, once offered)
+var offeredClose: @shared(usize) = 0 // (close, once offered)
 
 pub fn offer() -> void {
-    offered = @intFromPtr(open)
-    offeredClose = @intFromPtr(close)
+    @atomicStore(usize, &offeredClose, @intFromPtr(close), release)
+    @atomicStore(usize, &offered, @intFromPtr(open), release)
 }
 
 // What open would give when the canvas was offered; null without Vulkan,
 // and at once when it was not offered.
 pub fn openOffered(arguments: [][*]const u8, allocator: Allocator) -> ?*Device {
-    if offered == 0 { return null }
-    var opener: Opener = unsafe { @ptrFromInt(Opener, offered) }
+    const given = @atomicLoad(usize, &offered, acquire)
+    if given == 0 { return null }
+    var opener: Opener = unsafe { @ptrFromInt(Opener, given) }
     return opener(arguments, allocator)
 }
 
 // Closes a device opened by openOffered without pulling std.vulkan.loader
 // (and its dynamic linker symbols) into programs that never call offer().
 pub fn closeOffered(device: *Device) -> void {
-    if offeredClose == 0 { return }
-    var closer: Closer = unsafe { @ptrFromInt(Closer, offeredClose) }
+    const given = @atomicLoad(usize, &offeredClose, acquire)
+    if given == 0 { return }
+    var closer: Closer = unsafe { @ptrFromInt(Closer, given) }
     closer(device)
 }
 
@@ -299,13 +298,15 @@ pub fn open(arguments: [][*]const u8, allocator: Allocator) -> ?*Device {
     var own = false
     if !openDevice(contextOf(device), arguments, allocator, &own) {
         freeDevice(device)
-        return failed(noDevice())
+        var words: [200]u8 = undefined
+        return failed(noDevice(&words))
     }
     device.*.own = own
-    if !finishOpen(device) {
+    const finished = finishOpen(device)
+    if finished != Finished.opened {
         // (The device goes again: what it holds of a card is others'.)
         close(device)
-        if buffersLacked { return failed("the device has no memory for the canvas's buffers (24 MiB)") }
+        if finished == Finished.noBuffers { return failed("the device has no memory for the canvas's buffers (24 MiB)") }
         return failed("the paint shader was not created")
     }
     // A program that brought its own driver says which device draws: the
@@ -326,18 +327,19 @@ pub fn open(arguments: [][*]const u8, allocator: Allocator) -> ?*Device {
 // `fn(bytes: [*]u8, capacity: usize) -> usize` by its address that writes
 // those words and returns how many (0: it has none, and the line says "no
 // Vulkan device" as ever).
-var explainer: usize = 0 // (per run)
-var explained: [200]u8 = undefined // (per run)
+var explainer: @shared(usize) = 0 // (per run)
 
 const Explain = fn([*]u8, usize) -> usize
 
-pub fn explainWith(function: usize) -> void { explainer = function }
+pub fn explainWith(function: usize) -> void { @atomicStore(usize, &explainer, function, release) }
 
-fn noDevice() -> []const u8 {
-    if explainer != 0 {
-        var explain: Explain = unsafe { @ptrFromInt(Explain, explainer) }
-        const length = explain(&explained, 200)
-        if length != 0 && length <= 200 { return explained[0..length] }
+fn noDevice(words: *[200]u8) -> []const u8 {
+    const given = @atomicLoad(usize, &explainer, acquire)
+    if given != 0 {
+        var explain: Explain = unsafe { @ptrFromInt(Explain, given) }
+        const bytes: [*]u8 = unsafe { @ptrCast([*]u8, words) }
+        const length = explain(bytes, 200)
+        if length != 0 && length <= 200 { return bytes[0..length] }
     }
     return "no Vulkan device"
 }
@@ -374,7 +376,7 @@ pub fn openAndroid(allocator: Allocator) -> ?*Device {
         freeDevice(device)
         return null
     }
-    if !finishOpen(device) {
+    if finishOpen(device) != Finished.opened {
         gpu.close(contextOf(device))
         loader.closeDriver(&driver)
         freeDevice(device)
