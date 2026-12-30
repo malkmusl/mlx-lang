@@ -570,9 +570,10 @@ What each side keeps to:
   it. Told are: std.net (`accept`, `connect`, `send`, `receive`,
   `readable`), std.net.poll's `Set.wait`, std.net.race, the queries of
   std.net.dns and the wait for another's answer in std.net.names;
-  `task.sleep` and `task.ready`; and `std.spawn.wait`, by `kernel.whole`:
-  another worker comes, but no cancel ends it, for its answer has no word
-  for a child that still runs. What a cancel ended answers
+  `task.sleep` and `task.ready`; and `std.spawn.wait` and the reads of
+  `std.spawn.capture`, by `kernel.whole`: another worker comes, but no
+  cancel ends them, for their answer has no word for a child that still
+  runs. What a cancel ended answers
   `kernel.CANCELLED`, -125, on both systems.
 - **Not told**: `std.time.sleepNanoseconds`, std.io and std.fs. They are
   modules of the compiler's import closure (IF 1), which mlx0 has to

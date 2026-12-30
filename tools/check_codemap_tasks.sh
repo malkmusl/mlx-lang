@@ -5,13 +5,21 @@
 #     locks is known: every thread and what it does, every task under its
 #     scope with the line it was spawned on, the locks with who holds them;
 #     after its end what it left, what it lost and how long it waited;
+#   - the hooks of a program that is not watched are no calls;
 #   - the same program without the variable: its threads, as the system
 #     has them;
 #   - a thread that waits for a task that waits for it: said to;
-#   - a program that was killed in the middle;
+#   - a crew's owner, which waits for a piece and not for the kernel;
+#   - Safe Threads that stand still (test 993's program): each under its
+#     scope with its name, how it goes and what it waits for, and what
+#     its block captures;
+#   - a program that was killed in the middle, and one whose number another
+#     process has;
+#   - its threads called what a terminal would obey;
 #   - its picture written over with numbers that name nothing and sums that
 #     no word holds: whatever is said of it, the tool ends well;
-#   - a program that does not run: its block literals, from its file.
+#   - a program that does not run: its block literals, from its file, a
+#     broken program beside it.
 #
 #   tools/check_codemap_tasks.sh [compiler]
 set -euo pipefail
@@ -36,6 +44,13 @@ fail() { echo "FAIL $1" >&2; [[ -f "${2:-}" ]] && cat "$2" >&2; exit 1; }
 "$compiler" --quiet tools/codemap/main.mlx -o "$work/codemap"
 "$compiler" --quiet tests/990_task_watch_runtime.mlx -o "$work/kitchen"
 "$compiler" --quiet tests/support/task_watch_ring.mlx -o "$work/ring"
+"$compiler" --quiet tests/support/task_watch_crew.mlx -o "$work/crew"
+"$compiler" --quiet tests/993_task_watch_threads_runtime.mlx -o "$work/safe"
+
+# Without MLX_TASKS a hook is a load and a branch where it stands, and no
+# call: the program has no function that is asked.
+if grep -a -q -E 'std/src/(task/watch|sync/watched)\.mlx:[0-9]+:(on|locks)' "$work/kitchen"; then fail "a lock or a task calls a function to ask whether it is watched"; fi
+echo "ok   an unwatched program asks at the place"
 
 mkdir -m 700 "$work/runtime"
 export XDG_RUNTIME_DIR="$work/runtime"
@@ -75,7 +90,7 @@ says() {
 }
 silent() { ! grep -q -E -- "$1" "$work/said.txt" || fail "said and should not be: $1" "$work/said.txt"; }
 # The line of the test `text` stands on.
-lineOf() { grep -n -m 1 -F -- "$1" tests/990_task_watch_runtime.mlx | cut -d: -f1; }
+lineOf() { grep -n -m 1 -F -- "$1" "${2:-tests/990_task_watch_runtime.mlx}" | cut -d: -f1; }
 
 look
 says 'no program is watched \(run one with MLX_TASKS=1\)'
@@ -128,6 +143,51 @@ silent '^scopes and tasks'
 goOn
 echo "ok   the threads of a program nobody watches"
 
+start 1 "$work/safe" program
+# (It says so before the last of its threads is in its wait.)
+for _ in $(seq 100); do
+  look safe
+  [[ $(grep -c 'waits .* for \(the end of thread host\|another thread (Channel.receive)\|task\)' "$work/said.txt") -lt 5 ]] || break
+  sleep 0.05
+done
+test993=tests/993_task_watch_threads_runtime.mlx
+line993() { lineOf "$1" "$test993"; }
+says '^  main: waits .* for the end of thread host; ' \
+  "^    at $test993:$(line993 'try host.join()'):scope \(Thread.join\)" \
+  "^  scope: 0 tasks, .*, opened by main  at $test993:[0-9]+:stands \(task.scope\)" \
+  "^    thread host: runs, .*, waits .* for task [0-9]+, which worker [0-9] runs  at $test993:$(line993 'named("host")'):scope$" \
+  "^      scope: 1 task, .*, opened by host  at $test993:[0-9]+:thread \(task.scope\)" \
+  "^        task [0-9]+: runs on worker [0-9], .* for the kernel \(task.sleep\)  at $test993:$(line993 'inner.spawn(void)'):scope" \
+  "^    thread waits: runs, .*, waits .* for another thread \(Channel.receive\)  at $test993:$(line993 'named("waits")'):scope$" \
+  "^    thread over: done, .*  at $test993:$(line993 'named("over")'):scope$" \
+  '^where the time of the tasks went' \
+  "^  $test993:$(line993 'named("one")'):scope: 1125 threads, .* in all, the longest .*, 1 failed$" \
+  '^    captures fails: bool by copy$'
+silent 'waiting for each other|half written|without a record'
+# (A thread may be called anything. The picture's copy takes its place.)
+sed -i 's/host/\x1b[2J/g' "$XDG_RUNTIME_DIR/mlx/tasks/"*"-$running.tasks"
+look "$running"
+says '^    thread \?\[2J: runs, '
+silent $'\x1b'
+kill -9 "$running"
+wait "$running" 2>/dev/null || true
+running=
+exec 6<&- 7<&-
+echo "ok   Safe Threads under their scopes, and none that was joined"
+
+start 1 "$work/crew"
+# (The owner goes to sleep after the piece has begun.)
+for _ in $(seq 100); do
+  look crew
+  ! grep -q '^  main: waits' "$work/said.txt" || break
+  sleep 0.05
+done
+says '^  main: waits .* for another thread \(crew.until\)' \
+  '^  worker 0 \(thread [0-9]+\): runs task 1, ' \
+  '^    task 1: runs on worker 0, .*  at tests/support/task_watch_crew.mlx:[0-9]+:draws$'
+goOn
+echo "ok   a crew's owner that waits for a piece"
+
 start 1 "$work/ring"
 # (It says so before it joins.)
 for _ in $(seq 100); do
@@ -149,9 +209,27 @@ look "$pid"
 says "^ring \(pid $pid, was ended after "
 echo "ok   a program that was killed"
 
-# (The header's page stays: a picture of another version is not read.)
+# (The system gives its number to another process: here the picture gets
+# the number of one that began after it.)
 picture=$(find "$XDG_RUNTIME_DIR/mlx/tasks" -name "ring-$pid.tasks")
 chmod 600 "$picture"
+sleep 300 &
+running=$!
+printf "$(printf '\\%03o\\%03o\\%03o\\%03o' $((running & 255)) $((running >> 8 & 255)) $((running >> 16 & 255)) $((running >> 24 & 255)))" |
+  dd of="$picture" bs=1 seek=16 conv=notrunc status=none
+mv "$picture" "${picture%/*}/ring-$running.tasks"
+picture=${picture%/*}/ring-$running.tasks
+pid=$running
+look ring
+says "^ring \(pid $pid, was ended after "
+look
+says "^ring \(pid $pid, was ended after "
+kill "$running"
+wait "$running" 2>/dev/null || true
+running=
+echo "ok   a program whose number another process has"
+
+# (The header's page stays: a picture of another version is not read.)
 size=$(($(stat -c %s "$picture") - 4096))
 for byte in 376 377 002 200 020; do
   head -c "$size" /dev/zero | tr '\0' "\\$byte" | dd of="$picture" bs=4096 seek=1 conv=notrunc status=none
@@ -166,4 +244,12 @@ says "^$work/sums does not run; its block literals: [0-9]+$" \
   '^  tests/threads/task_scope_sum_runtime.mlx:[0-9]+:[0-9]+  scope -> !u64, captures middle: u64 by reference \([0-9]+ B\), over when the call returns$' \
   '^  tests/threads/task_scope_sum_runtime.mlx:[0-9]+:[0-9]+  task -> !void, captures cells: Cells by reference, mine: usize by copy \([0-9]+ B\), over with the scope of line [0-9]+$'
 echo "ok   the block literals of a program that does not run"
+
+# (For a name codemap reads every program that lies beside it: one that is
+# still being written says any number. The offset of its sections:)
+cp "$work/sums" "$work/broken"
+head -c 7 /dev/zero | tr '\0' '\377' | dd of="$work/broken" bs=1 seek=41 conv=notrunc status=none
+look "$work/broken"
+look broken
+echo "ok   a broken program beside it"
 echo "check_codemap_tasks.sh: all checks passed"

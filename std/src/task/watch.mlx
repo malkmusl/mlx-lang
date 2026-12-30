@@ -51,7 +51,11 @@ fn shownOf(scope: usize) -> u32 { return unsafe { @ptrFromInt(ShownOf, @atomicLo
 // A thread that found no place in the table, in Local.shown.
 const NO_PLACE: u32 = 0xFFFFFFFF
 
-pub inline fn on() -> bool { return @atomicLoad(usize, &memory, monotonic) != 0 }
+// (The word by a constant: a function that takes an address is called,
+// inline or not.)
+const memoryAt: @shared(*usize) = &memory
+
+pub inline fn on() -> bool { return @atomicLoad(usize, memoryAt, monotonic) != 0 }
 
 inline fn header(base: usize) -> *layout.Header { unsafe { return @ptrFromInt(*layout.Header, base) } }
 
@@ -82,6 +86,19 @@ inline fn begin(word: *u32) -> void {
 inline fn finish(word: *u32) -> void { @atomicStore(u32, word, word.* +% 1, release) }
 
 inline fn tally(count: *u64, more: u64) -> void { _ = @atomicRmw(u64, count, add, more, monotonic) }
+
+// The time, and nothing left of reading it: the words the kernel writes it
+// into lie in the caller's arena, and a hook runs once per lock, task and
+// wait of a thread that may never leave the function it does them in.
+fn clock() -> u64 {
+    const address = locals.mine()
+    if address == 0 { return time.monotonicNanoseconds() }
+    const local = locals.at(address)
+    const before = locals.mark(local)
+    const now = time.monotonicNanoseconds()
+    locals.putBack(local, before)
+    return now
+}
 
 fn atMost(count: *u64, value: u64) -> void {
     var seen = @atomicLoad(u64, count, monotonic)
@@ -141,7 +158,7 @@ fn open(workers: usize, processors: usize, scopes: fn(scope: usize) -> u32) -> v
     head.*.user = @intCast(u32, host.userId())
     head.*.state = layout.RUNNING
     head.*.processors = @intCast(u32, processors)
-    head.*.started = time.monotonicNanoseconds()
+    head.*.started = clock()
     head.*.startedSeconds = @bitCast(u64, time.realtime().seconds)
     head.*.target = @intCast(u32, workers)
     head.*.nameLength = @intCast(u32, nameLength)
@@ -181,7 +198,7 @@ fn stateNow(state: u32) -> void {
     const base = @atomicLoad(usize, &memory, monotonic)
     if base == 0 { return }
     const head = header(base)
-    head.*.ended = time.monotonicNanoseconds()
+    head.*.ended = clock()
     @atomicStore(u32, &head.*.state, state, release)
     os.over()
 }
@@ -190,8 +207,10 @@ fn stateNow(state: u32) -> void {
 
 // The return addresses above the caller of the caller, along the frame
 // pointers; a chain that turns back or leaps ends there, and one of a
-// thread std started at its stack's end.
-noinline fn walk(into: *[8]u64) -> void {
+// thread std started at its stack's end. One that comes again ends it too:
+// that is a recursion of the program's, and each way down through it would
+// be a place of its own.
+noinline fn walk(into: *[16]u64) -> void {
     var high: usize = 18446744073709551615
     const block = blocks.current()
     if block != 0 { high = unsafe { @ptrFromInt(*const blocks.Block, block) }.*.stackHigh }
@@ -204,6 +223,7 @@ noinline fn walk(into: *[8]u64) -> void {
         if back < 4096 { break }
         // (The first is the way back into the function of this module.)
         if skipped {
+            if isAmong(back, into, count) { break }
             into.*[count] = back
             count += 1
         }
@@ -218,11 +238,35 @@ noinline fn walk(into: *[8]u64) -> void {
     }
 }
 
-// The site of `frames`, made when it is new: 0 when the table is full.
-fn siteOf(base: usize, kind: u32, frames: *const [8]u64) -> u32 {
+inline fn isAmong(address: usize, frames: *const [16]u64, count: usize) -> bool {
+    var at: usize = 0
+    while at < count && frames.*[at] != address { at += 1 }
+    return at != count
+}
+
+// The sites in use. From CROWDED on a new one of a lock is told by the
+// first NEAR frames alone, which are enough for it (a lock has two of
+// std's above it, a wait in the kernel a dozen): the calls that lead to a
+// lock may be without number, the lines that take one are not. From FULL
+// on there is no new one, so that a search always ends soon.
+var sites: @shared(u32) = 0
+const CROWDED: u32 = @intCast(u32, layout.SITES / 2)
+const FULL: u32 = @intCast(u32, layout.SITES / 8 * 7)
+const NEAR: usize = 4
+
+// The site of `frames`, made when it is new: 0 when there is no room.
+fn siteOf(base: usize, kind: u32, frames: *const [16]u64) -> u32 {
+    const crowded = kind == layout.AT_LOCK && @atomicLoad(u32, &sites, monotonic) >= CROWDED
+    const place = siteOfFirst(base, kind, frames, layout.FRAMES, !crowded)
+    return if place != 0 || !crowded { place } else { siteOfFirst(base, kind, frames, NEAR, true) }
+}
+
+// The same of the first `most` of them; 0 when there is none and `makes`
+// is false.
+fn siteOfFirst(base: usize, kind: u32, frames: *const [16]u64, most: usize, makes: bool) -> u32 {
     var key = @intCast(u64, kind) *% 0x9E3779B97F4A7C15 ^ 14695981039346656037
     var at: usize = 0
-    while at < layout.FRAMES {
+    while at < most {
         key = (key ^ frames.*[at]) *% 1099511628211
         key ^= key >> 29
         at += 1
@@ -236,10 +280,13 @@ fn siteOf(base: usize, kind: u32, frames: *const [8]u64) -> u32 {
         const seen = @atomicLoad(u64, &site.*.key, monotonic)
         if seen == key { return place }
         if seen == 0 {
+            if !makes { return 0 }
+            if @atomicLoad(u32, &sites, monotonic) >= FULL { break }
             if @cmpxchgStrong(u64, &site.*.key, 0, key, acq_rel, acquire).0 {
+                _ = @atomicRmw(u32, &sites, add, 1, monotonic)
                 site.*.kind = kind
                 at = 0
-                while at < layout.FRAMES {
+                while at < most {
                     site.*.frames[at] = frames.*[at]
                     at += 1
                 }
@@ -256,7 +303,7 @@ fn siteOf(base: usize, kind: u32, frames: *const [8]u64) -> u32 {
 }
 
 fn siteOfOne(base: usize, kind: u32, address: usize) -> u32 {
-    var frames: [8]u64 = [8]u64{ @intCast(u64, address), 0, 0, 0, 0, 0, 0, 0 }
+    var frames: [16]u64 = [16]u64{ @intCast(u64, address), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }
     return siteOf(base, kind, &frames)
 }
 
@@ -288,7 +335,7 @@ fn recordOf(base: usize, local: *Local) -> usize {
     clear(@intFromPtr(record) + 4, layout.THREAD - 4)
     record.*.kind = if local.*.worker != 0 { layout.WORKER } else { layout.OTHER }
     record.*.id = local.*.id
-    record.*.since = time.monotonicNanoseconds()
+    record.*.since = clock()
     const block = blocks.current()
     if block != 0 {
         var at: usize = 0
@@ -356,7 +403,7 @@ fn noteState(local: *Local, state: u32) -> void {
     if mine == 0 { return }
     const record = asThread(mine)
     begin(&record.*.word)
-    turn(record, state, time.monotonicNanoseconds())
+    turn(record, state, clock())
     finish(&record.*.word)
 }
 
@@ -411,7 +458,7 @@ pub fn spawned(local: usize, job: *Job, contextSize: usize, kind: u32) -> void {
         task.*.how = 0
         task.*.depth = 0
         task.*.kind = kind
-        task.*.spawned = time.monotonicNanoseconds()
+        task.*.spawned = clock()
         task.*.started = 0
         task.*.ended = 0
         task.*.arenaBytes = 0
@@ -444,7 +491,7 @@ fn bodyOf(context: usize, contextSize: usize) -> u64 {
 // The thread of `local` runs `job` from here, one task deeper than before.
 pub fn begins(local: *Local, job: *Job) -> void {
     const base = @atomicLoad(usize, &memory, monotonic)
-    const now = time.monotonicNanoseconds()
+    const now = clock()
     const mine = recordOf(base, local)
     if job.*.shown != 0 {
         const task = taskAt(base, job.*.shown)
@@ -474,7 +521,7 @@ pub fn begins(local: *Local, job: *Job) -> void {
 // be another's from then on. (`local` 0: a foreign thread's.)
 pub fn ended(local: usize, job: *Job, end: u32) -> void {
     const base = @atomicLoad(usize, &memory, monotonic)
-    const now = time.monotonicNanoseconds()
+    const now = clock()
     if job.*.shown != 0 {
         const task = taskAt(base, job.*.shown)
         const site = task.*.site
@@ -535,14 +582,14 @@ pub fn released(job: *Job) -> void {
 // the table, 0 for none.
 pub noinline fn opened(address: usize, local: usize, parent: u32, failFast: u32, deadline: usize) -> u32 {
     const before = if local == 0 { 0 } else { locals.mark(locals.at(local)) }
-    var frames: [8]u64 = undefined
+    var frames: [16]u64 = undefined
     walk(&frames)
     const place = open_scope(address, local, parent, failFast, deadline, &frames)
     if local != 0 { locals.putBack(locals.at(local), before) }
     return place
 }
 
-fn open_scope(address: usize, local: usize, parent: u32, failFast: u32, deadline: usize, frames: *const [8]u64) -> u32 {
+fn open_scope(address: usize, local: usize, parent: u32, failFast: u32, deadline: usize, frames: *const [16]u64) -> u32 {
     const base = @atomicLoad(usize, &memory, monotonic)
     const site = siteOf(base, layout.AT_SCOPE, frames)
     counted(base, site)
@@ -563,8 +610,9 @@ fn open_scope(address: usize, local: usize, parent: u32, failFast: u32, deadline
     scope.*.parent = parent
     scope.*.site = site
     scope.*.failFast = failFast
+    scope.*.state = 0
     scope.*.address = @intCast(u64, address)
-    scope.*.opened = time.monotonicNanoseconds()
+    scope.*.opened = clock()
     scope.*.deadline = @intCast(u64, deadline)
     scope.*.count = 0
     scope.*.grain = 0
@@ -598,11 +646,15 @@ pub fn loops(place: u32, count: usize, grain: usize) -> void {
 // `items` of the loop ran, on whichever thread.
 pub fn passed(place: u32, items: usize) -> void { if on() { tally(&scopeAt(@atomicLoad(usize, &memory, monotonic), place).*.done, @intCast(u64, items)) } }
 
+// The scope at `place` was cancelled, by its own code's word or from above;
+// told twice when that happened while it opened. (A thread's own is no
+// scope of the program's: every thread is asked to stop at its scope's end.)
 pub fn cancelled(place: u32) -> void {
     const base = @atomicLoad(usize, &memory, monotonic)
     if base == 0 { return }
-    @atomicStore(u64, &scopeAt(base, place).*.cancelled, time.monotonicNanoseconds(), monotonic)
-    tally(&header(base).*.cancels, 1)
+    const scope = scopeAt(base, place)
+    if !@cmpxchgStrong(u64, &scope.*.cancelled, 0, clock(), monotonic, monotonic).0 { return }
+    if scope.*.kind != layout.THREAD_OF_SCOPE { tally(&header(base).*.cancels, 1) }
 }
 
 // The scope at `place` is out of the tree; `outer` is the one its thread
@@ -611,7 +663,7 @@ pub fn closed(place: u32, local: usize, outer: usize) -> void {
     const base = @atomicLoad(usize, &memory, monotonic)
     if base == 0 { return }
     const scope = scopeAt(base, place)
-    took(base, scope.*.site, time.monotonicNanoseconds() -% scope.*.opened)
+    took(base, scope.*.site, clock() -% scope.*.opened)
     begin(&scope.*.word)
     scope.*.kind = 0
     finish(&scope.*.word)
@@ -625,6 +677,94 @@ pub fn closed(place: u32, local: usize, outer: usize) -> void {
     finish(&record.*.word)
 }
 
+// ----------------------------------------------------------- Safe Threads
+
+// (threads.mlx's: the scope a thread's function runs in stands in the
+// table of scopes from the thread's start until it is joined. Its record
+// is written by the thread that starts it, by the thread itself from
+// threadBegins to threadEnded, and by the one that joined it.)
+
+// A Safe Thread is about to start on the scope at `parent`: the place of
+// its own, at `address`, 0 for none. `site`: where in the program.
+pub fn threadStarts(address: usize, parent: u32, name: *const [16]u8, site: usize) -> u32 {
+    const base = @atomicLoad(usize, &memory, monotonic)
+    const started = siteOfOne(base, layout.AT_THREAD, site)
+    counted(base, started)
+    const place = take(unsafe { @intFromPtr(&scopeBits) }, layout.SCOPES / 64)
+    if place == 0 {
+        tally(&header(base).*.scopesUnseen, 1)
+        return 0
+    }
+    const scope = scopeAt(base, place)
+    begin(&scope.*.word)
+    clear(@intFromPtr(scope) + 4, layout.SCOPE - 4)
+    scope.*.kind = layout.THREAD_OF_SCOPE
+    scope.*.parent = parent
+    scope.*.site = started
+    scope.*.state = layout.RUNNING_TASK
+    scope.*.address = @intCast(u64, address)
+    scope.*.opened = clock()
+    scope.*.name = name.*
+    finish(&scope.*.word)
+    return place
+}
+
+// On the thread, of `local`: its function runs from here. (It has a record
+// from its first step, so that one that never waits is seen too.)
+pub fn threadBegins(local: *Local, place: u32) -> void {
+    const base = @atomicLoad(usize, &memory, monotonic)
+    const mine = recordOf(base, local)
+    if place != 0 {
+        const scope = scopeAt(base, place)
+        begin(&scope.*.word)
+        scope.*.thread = if mine != 0 { local.*.shown } else { 0 }
+        finish(&scope.*.word)
+    }
+    if mine == 0 { return }
+    const record = asThread(mine)
+    begin(&record.*.word)
+    record.*.scope = place
+    finish(&record.*.word)
+}
+
+// Its function has returned, with `end` (layout.DONE, FAILED or
+// CANCELLED).
+pub fn threadEnded(place: u32, end: u32) -> void {
+    const base = @atomicLoad(usize, &memory, monotonic)
+    if base == 0 { return }
+    const scope = scopeAt(base, place)
+    const now = clock()
+    took(base, scope.*.site, now -% scope.*.opened)
+    if scope.*.site != 0 {
+        if end == layout.FAILED { tally(&siteAt(base, scope.*.site).*.failed, 1) }
+        if end == layout.CANCELLED { tally(&siteAt(base, scope.*.site).*.cancelled, 1) }
+    }
+    begin(&scope.*.word)
+    scope.*.state = end
+    scope.*.ended = now
+    // (Its own record is another thread's in a moment.)
+    scope.*.thread = 0
+    finish(&scope.*.word)
+}
+
+// It was joined, or there was no thread to be had.
+pub fn threadReleased(place: u32) -> void {
+    const base = @atomicLoad(usize, &memory, monotonic)
+    if base == 0 { return }
+    const scope = scopeAt(base, place)
+    begin(&scope.*.word)
+    scope.*.kind = 0
+    finish(&scope.*.word)
+    give(unsafe { @intFromPtr(&scopeBits) }, place)
+}
+
+// What a thread that never ran was given, or a result nobody took, is
+// dropped (`kind`: layout.LOST_*).
+pub fn threadLost(kind: usize, site: usize) -> void {
+    const base = @atomicLoad(usize, &memory, monotonic)
+    loss(base, kind, siteOfOne(base, layout.AT_LOSS + @intCast(u32, kind), site), 1)
+}
+
 // ------------------------------------------------------------------ waits
 
 // The thread of `local` is about to wait in the kernel (layout.FOR_KERNEL)
@@ -636,20 +776,20 @@ pub fn waitsFor(local: *Local, job: *const Job) -> void { noteWaits(local, layou
 
 noinline fn noteWaits(local: *Local, kind: u32, object: usize, task: u32) -> void {
     const before = locals.mark(local)
-    var frames: [8]u64 = undefined
+    var frames: [16]u64 = undefined
     walk(&frames)
     waitBegins(local, kind, object, task, &frames)
     locals.putBack(local, before)
 }
 
-fn waitBegins(local: *Local, kind: u32, object: usize, task: u32, frames: *const [8]u64) -> void {
+fn waitBegins(local: *Local, kind: u32, object: usize, task: u32, frames: *const [16]u64) -> void {
     const base = @atomicLoad(usize, &memory, monotonic)
     const mine = recordOf(base, local)
     if mine == 0 { return }
     const site = siteOf(base, if kind == layout.FOR_LOCK || kind == layout.FOR_READERS || kind == layout.FOR_MAKER { layout.AT_LOCK } else { layout.AT_WAIT }, frames)
     const record = asThread(mine)
     begin(&record.*.word)
-    turn(record, layout.WAITS, time.monotonicNanoseconds())
+    turn(record, layout.WAITS, clock())
     record.*.waitKind = kind
     record.*.waitObject = @intCast(u64, object)
     record.*.waitSite = site
@@ -670,7 +810,7 @@ pub fn goesOn(local: *Local) -> void {
 
 // How long it was.
 fn waitEnds(local: *const Local, record: *layout.Thread) -> u64 {
-    const now = time.monotonicNanoseconds()
+    const now = clock()
     const passed = now -% record.*.since
     begin(&record.*.word)
     turn(record, plain(local), now)
@@ -693,7 +833,7 @@ noinline fn lock(word: @shared(*u32), level: u16) -> void {
     }
     const local = locals.at(address)
     const before = locals.mark(local)
-    var frames: [8]u64 = undefined
+    var frames: [16]u64 = undefined
     walk(&frames)
     if !words.tryLockWord(word) {
         waitBegins(local, layout.FOR_LOCK, name, 1, &frames)
@@ -705,7 +845,7 @@ noinline fn lock(word: @shared(*u32), level: u16) -> void {
 
 // The thread has the lock `object`: its wait for it is over, if it made
 // one.
-fn holds(local: *Local, object: usize, level: u32, frames: *const [8]u64) -> void {
+fn holds(local: *Local, object: usize, level: u32, frames: *const [16]u64) -> void {
     const base = @atomicLoad(usize, &memory, monotonic)
     const mine = recordOf(base, local)
     if mine == 0 { return }
@@ -720,7 +860,7 @@ fn holds(local: *Local, object: usize, level: u32, frames: *const [8]u64) -> voi
             if site != 0 { tally(&siteAt(base, site).*.contended, 1) }
         }
     }
-    const now = time.monotonicNanoseconds()
+    const now = clock()
     begin(&record.*.word)
     const count = @atomicLoad(u32, &record.*.heldCount, monotonic)
     if count < @intCast(u32, layout.HELD) { record.*.held[@intCast(usize, count)] = layout.Held.{ .object = @intCast(u64, object), .since = now, .site = site, .level = level } }
@@ -742,7 +882,7 @@ fn letsGo(local: *Local, object: usize) -> void {
     if at == 0 && count <= layout.HELD { return }
     if at != 0 {
         const site = record.*.held[at - 1].site
-        const passed = time.monotonicNanoseconds() -% record.*.held[at - 1].since
+        const passed = clock() -% record.*.held[at - 1].since
         if site != 0 {
             tally(&siteAt(base, site).*.held, passed)
             atMost(&siteAt(base, site).*.longestHeld, passed)
@@ -772,13 +912,13 @@ noinline fn told(what: u32, object: usize, more: usize) -> void {
         return
     }
     const before = locals.mark(local)
-    var frames: [8]u64 = undefined
+    var frames: [16]u64 = undefined
     walk(&frames)
     saw(local, what, object, more, &frames)
     locals.putBack(local, before)
 }
 
-fn saw(local: *Local, what: u32, object: usize, more: usize, frames: *const [8]u64) -> void {
+fn saw(local: *Local, what: u32, object: usize, more: usize, frames: *const [16]u64) -> void {
     const base = @atomicLoad(usize, &memory, monotonic)
     if what == watched.TAKEN { holds(local, object, @intCast(u32, more), frames) }
     if what == watched.WANTS { waitBegins(local, layout.FOR_LOCK, object, if @atomicLoad(u32, unsafe { @ptrFromInt(*const u32, object) }, monotonic) != 0 { 1 } else { 0 }, frames) }
@@ -792,7 +932,7 @@ fn saw(local: *Local, what: u32, object: usize, more: usize, frames: *const [8]u
     if what == watched.OVER { valueEnds(base, object) }
 }
 
-fn waitTurns(local: *Local, kind: u32, object: usize, frames: *const [8]u64) -> void {
+fn waitTurns(local: *Local, kind: u32, object: usize, frames: *const [16]u64) -> void {
     const mine = recordOf(@atomicLoad(usize, &memory, monotonic), local)
     if mine == 0 { return }
     const record = asThread(mine)
@@ -830,11 +970,14 @@ fn valueMade(base: usize, address: usize, more: usize, site: u32) -> void {
         const value = valueAt(base, index)
         const seen = @atomicLoad(u64, &value.*.address, monotonic)
         if seen < TAKING && @cmpxchgStrong(u64, &value.*.address, seen, TAKING, acquire, monotonic).0 {
+            @atomicStore(u16, &value.*.word, value.*.word +% 1, monotonic)
+            @fence(release)
             value.*.site = site
             value.*.kind = if more & watched.FROZEN != 0 { layout.FROZEN } else { layout.SHARED }
             value.*.bytes = @intCast(u64, more & ~watched.FROZEN)
-            value.*.since = time.monotonicNanoseconds()
-            @atomicStore(u64, &value.*.address, @intCast(u64, address), release)
+            value.*.since = clock()
+            @atomicStore(u64, &value.*.address, @intCast(u64, address), monotonic)
+            @atomicStore(u16, &value.*.word, value.*.word +% 1, release)
             return
         }
         index = (index + 1) & (layout.VALUES - 1)

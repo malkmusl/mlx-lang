@@ -1,0 +1,196 @@
+// The Safe Threads of a watched program (MLX_TASKS=1; std.taskwatch;
+// docs/internals/threads/SMART-RUNTIME.md 6). The test's program starts
+// and joins more threads than the table of scopes has places, one that
+// fails among them, and then stands still:
+//
+//     main: a scope with three Safe Threads, joining the first
+//       host     has opened a scope of its own, whose task sleeps
+//       waits    asks a channel for an item that never comes
+//       over     has returned, and nobody joined it yet
+//
+// The reader finds each under the scope it was started on, with its name,
+// its thread, what that waits for and where it was started, and main's
+// wait as one for the end of `host`. Of the threads that were joined
+// nothing is left but their place's numbers.
+//
+// Before that a scope is cancelled with another one open below it, and
+// scopes end with a thread in each that nobody joined: the first two are
+// cancelled, the others are not, though a scope asks its threads to stop.
+const watch = @import("std.taskwatch")
+const support = @import("./support/task_watch.mlx")
+const task = @import("std.task")
+const thread = @import("std.thread")
+const sync = @import("std.sync")
+const shared = @import("std.shared")
+const text = @import("../std/bootstrap/text.mlx")
+const time = @import("../std/bootstrap/time.mlx")
+
+const layout = watch.layout
+const MANY: usize = layout.SCOPES + 100
+const Letters = sync.Channel(u64)
+const Trouble = error { Refused }
+
+// ---------------------------------------------------- the watched program
+
+var hosted: @shared(u32) = 0
+
+fn refuses(yes: bool) -> Trouble!void { if yes { return Trouble.Refused } }
+
+fn one(fails: bool) -> !void {
+    try task.scope(void) |s| {
+        const started = try s.thread(void, thread.Options.named("one")) { try refuses(fails) }
+        try started.join()
+    }
+}
+
+fn leaves() -> !void { try task.scope(void) |s| { _ = try s.thread(void, thread.Options.named("left")) { } } }
+
+fn cancels() -> !void {
+    const inside: @shared(u32) = 0
+    try task.scope(void) |s| {
+        _ = s.spawn(void) {
+            try task.scope(void) |_| {
+                @atomicStore(u32, &inside, 1, release)
+                try task.sleep(3600000000000)
+            }
+        }
+        while @atomicLoad(u32, &inside, acquire) == 0 { sync.yield() }
+        s.cancel()
+    }
+}
+
+fn stands() -> !void {
+    const letters = try sync.Shared(Letters).init(shared.heap, try Letters.init(shared.heap, 1))
+    try task.scope(void) |s| {
+        const host = try s.thread(void, thread.Options.named("host")) {
+            try task.scope(void) |inner| {
+                const sleeps = inner.spawn(void) {
+                    @atomicStore(u32, &hosted, 1, release)
+                    try task.sleep(3600000000000)
+                }
+                // (Begun by a worker: the join has nothing to run.)
+                while @atomicLoad(u32, &hosted, acquire) == 0 { sync.yield() }
+                try sleeps.join()
+            }
+        }
+        const waits = try s.thread(void, thread.Options.named("waits")) { _ = try letters.get().receive() }
+        const over = try s.thread(void, thread.Options.named("over")) {
+            while @atomicLoad(u32, &hosted, acquire) == 0 { sync.yield() }
+            support.tell(support.SAYS)
+        }
+        try host.join()
+        try waits.join()
+        try over.join()
+    }
+}
+
+fn program() -> !void {
+    var at: usize = 0
+    while at < MANY {
+        try one(false)
+        at += 1
+    }
+    @discardError(one(true))
+    at = 0
+    while at < 3 {
+        try leaves()
+        at += 1
+    }
+    @discardError(cancels())
+    try stands()
+}
+
+// ------------------------------------------------------------- the reader
+
+var code: watch.Code = undefined
+
+// The place of the Safe Thread `name`'s scope, 0 for none.
+fn scopeOf(view: usize, name: []const u8, into: *watch.Scope) -> u32 {
+    var place: u32 = 1
+    while @intCast(usize, place) <= layout.SCOPES {
+        if watch.scopeAt(view, place, into) == watch.WHOLE && into.*.kind == layout.THREAD_OF_SCOPE && called(into.*.name[0..], name) { return place }
+        place += 1
+    }
+    return 0
+}
+
+fn called(bytes: []const u8, name: []const u8) -> bool { return text.same(bytes[0..name.length], name) && bytes[name.length] == 0 }
+
+fn picture(view: usize) -> usize {
+    watch.openCode(view, &code)
+    const head = watch.headerOf(view)
+    if head.*.scopesUnseen != 0 { return 20 }
+    // (The one whose thread failed is the third.)
+    if watch.count(&head.*.cancels) != 3 { return 32 }
+    var scopes: usize = 0
+    var outer: u32 = 0
+    var scope: watch.Scope = undefined
+    var place: u32 = 1
+    while @intCast(usize, place) <= layout.SCOPES {
+        if watch.scopeAt(view, place, &scope) != watch.FREE { scopes += 1 }
+        if scope.kind == layout.SCOPE_OF_TASKS && scope.parent == 0 { outer = place }
+        place += 1
+    }
+    if scopes != 5 || outer == 0 { return 21 }
+
+    var host: watch.Scope = undefined
+    const hosts = scopeOf(view, "host", &host)
+    var runs: watch.Thread = undefined
+    if hosts == 0 || host.parent != outer || host.state != layout.RUNNING_TASK || host.ended != 0 { return 22 }
+    if watch.threadAt(view, host.thread, &runs) != watch.WHOLE || runs.kind != layout.OTHER || !called(runs.name[0..], "host") || runs.state != layout.WAITS || runs.waitKind != layout.FOR_TASK { return 23 }
+    // (Its own scope hangs under it.)
+    if watch.scopeAt(view, runs.scope, &scope) != watch.WHOLE || scope.parent != hosts || scope.thread != host.thread || scope.tasks != 1 { return 24 }
+
+    var waits: watch.Scope = undefined
+    if scopeOf(view, "waits", &waits) == 0 || waits.parent != outer { return 25 }
+    if watch.threadAt(view, waits.thread, &runs) != watch.WHOLE || !called(runs.name[0..], "waits") || runs.waitKind != layout.FOR_THREAD || !support.stands(view, &code, runs.waitSite, "thread", "Channel.receive") { return 26 }
+
+    var over: watch.Scope = undefined
+    if scopeOf(view, "over", &over) == 0 || over.parent != outer || over.state != layout.DONE || over.thread != 0 || over.ended <= over.opened { return 27 }
+
+    // Main waits for the first one's end.
+    var main: watch.Thread = undefined
+    if watch.scopeAt(view, outer, &scope) != watch.WHOLE || watch.threadAt(view, scope.thread, &main) != watch.WHOLE { return 28 }
+    if main.state != layout.WAITS || main.waitKind != layout.FOR_THREAD || main.waitObject != host.address || !support.stands(view, &code, main.waitSite, "scope", "Thread.join") { return 29 }
+
+    // The places: each thread counted where it was started.
+    var site: watch.Site = undefined
+    if watch.siteAt(view, host.site, &site) != watch.WHOLE || site.kind != layout.AT_THREAD || site.count != 1 || !support.stands(view, &code, host.site, "scope", "") { return 30 }
+    var joined = false
+    place = 1
+    while @intCast(usize, place) <= layout.SITES {
+        if watch.siteAt(view, place, &site) == watch.WHOLE && site.kind == layout.AT_THREAD && site.count == @intCast(u64, MANY + 1) { joined = site.failed == 1 && site.cancelled == 0 && site.time != 0 }
+        place += 1
+    }
+    return if joined { 0 } else { 31 }
+}
+
+fn reader() -> usize {
+    var other: support.Other = undefined
+    if !support.start("program", true, &other) { return 1 }
+    if !support.hear(other.from) { return 2 }
+    const view = support.openWithin(other.pid)
+    if view == 0 { return 3 }
+    // (It says so before the last of its threads is in its wait.)
+    var answer: usize = 99
+    const until = time.monotonicNanoseconds() + 10000000000
+    while answer != 0 && time.monotonicNanoseconds() < until {
+        answer = picture(view)
+        if answer != 0 { _ = time.sleepNanoseconds(10000000) }
+    }
+    support.kill(&other)
+    const status = support.end(&other)
+    watch.close(view)
+    if answer != 0 { return answer }
+    return if status == 209 { 13 } else { 4 }
+}
+
+pub fn main(arguments: [][*]const u8) -> usize {
+    if arguments.length < 2 { return support.inDirectory("reader") }
+    support.fromEnvironment(arguments)
+    const role = text.cString(arguments[1])
+    if text.same(role, "reader") { return reader() }
+    if !text.same(role, "program") { return 255 }
+    @discardError(program())
+    return 92
+}

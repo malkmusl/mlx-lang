@@ -334,7 +334,7 @@ pub fn refresh(tasks: *Tasks) -> void {
             return
         }
     }
-    tasks.*.runs = watch.runs(@intCast(usize, tasks.*.pid))
+    tasks.*.runs = if tasks.*.view != 0 { watch.stillRuns(tasks.*.view) } else { watch.runs(@intCast(usize, tasks.*.pid)) }
     if tasks.*.runs {
         const count = watch.threads(@intCast(usize, tasks.*.pid), tasks.*.system[0..SYSTEM_THREADS])
         tasks.*.systemCount = if count < SYSTEM_THREADS { count } else { SYSTEM_THREADS }
@@ -696,7 +696,8 @@ fn findWaits(tasks: *Tasks) -> void {
 pub fn isForLock(thread: *const watch.Thread) -> bool { return thread.*.waitKind == layout.FOR_LOCK || thread.*.waitKind == layout.FOR_READERS }
 
 // Who the thread at `place` waits for: the one that has its lock (of
-// several one that waits itself, the first else), or that runs its task.
+// several one that waits itself, the first else), that runs its task, or
+// whose end it waits for.
 fn holderFor(tasks: *const Tasks, place: u32, count: *u32) -> u32 {
     const thread = &tasks.*.threads[@intCast(usize, place) - 1]
     count.* = 0
@@ -705,6 +706,13 @@ fn holderFor(tasks: *const Tasks, place: u32, count: *u32) -> u32 {
         if task == null || task.?.*.state != layout.RUNNING_TASK || threadOf(tasks, task.?.*.ranOn) == null { return 0 }
         count.* = 1
         return task.?.*.ranOn
+    }
+    const awaited = threadAwaited(tasks, thread)
+    if awaited != 0 {
+        const other = tasks.*.scopes[@intCast(usize, awaited) - 1].thread
+        if threadOf(tasks, other) == null { return 0 }
+        count.* = 1
+        return other
     }
     if !isForLock(thread) { return 0 }
     var first: u32 = 0
@@ -728,6 +736,19 @@ fn holderFor(tasks: *const Tasks, place: u32, count: *u32) -> u32 {
         }
     }
     return if waiting != 0 { waiting } else { first }
+}
+
+// The Safe Thread whose end a thread waits for (threads.mlx names it by its
+// scope): the scope's place, 0 when it waits for something else.
+fn threadAwaited(tasks: *const Tasks, thread: *const watch.Thread) -> u32 {
+    if thread.*.waitKind != layout.FOR_THREAD || thread.*.waitObject == 0 { return 0 }
+    var at: usize = 0
+    while at < layout.SCOPES {
+        const scope = &tasks.*.scopes[at]
+        at += 1
+        if scope.*.kind == layout.THREAD_OF_SCOPE && scope.*.address == thread.*.waitObject { return @intCast(u32, at) }
+    }
+    return 0
 }
 
 // Whether the thread at `place` waits for itself in the end. The records
@@ -784,7 +805,8 @@ fn gather(tasks: *Tasks) -> void {
     while at < layout.SCOPES {
         const scope = &tasks.*.scopes[at]
         at += 1
-        if scope.*.kind != 0 && siteOf(tasks, scope.*.site) != null { took(&tasks.*.sites[@intCast(usize, scope.*.site) - 1], since(tasks, scope.*.opened)) }
+        // (A Safe Thread that is over and not joined yet has said its time.)
+        if scope.*.kind != 0 && (scope.*.kind != layout.THREAD_OF_SCOPE || scope.*.state == layout.RUNNING_TASK) && siteOf(tasks, scope.*.site) != null { took(&tasks.*.sites[@intCast(usize, scope.*.site) - 1], since(tasks, scope.*.opened)) }
     }
     at = 0
     while at < layout.SITES {
@@ -924,9 +946,9 @@ pub fn declarationOf(tasks: *Tasks, index: *index_module.Index, site: u32) -> u3
 }
 
 // What the places of each declaration took, for a view of the code: of
-// `count` symbols the nanoseconds of the tasks spawned and the parallel
-// loops begun there, of the waits for typed locks and of the other waits,
-// and how many places it has. `outside`: places in code that is not read.
+// `count` symbols the nanoseconds of the tasks spawned, the parallel loops
+// begun and the Safe Threads started there, of the waits for typed locks
+// and of the other waits, and how many places it has. `outside`: places in code that is not read.
 pub const Times = struct {
     count: usize
     tasks: [*]u64
@@ -978,7 +1000,7 @@ pub fn measure(tasks: *Tasks, index: *index_module.Index, times: *Times) -> void
         }
         symbol = @intCast(usize, declaration)
         times.*.places[symbol] += 1
-        if site.*.kind == layout.AT_SPAWN || site.*.kind == layout.AT_LOOP {
+        if runsCode(site.*.kind) {
             times.*.tasks[symbol] = times.*.tasks[symbol] +% site.*.time
         } else if site.*.kind == layout.AT_LOCK {
             times.*.locks[symbol] = times.*.locks[symbol] +% site.*.time
@@ -992,8 +1014,14 @@ pub fn measure(tasks: *Tasks, index: *index_module.Index, times: *Times) -> void
 // in `literals`, or NONE.
 pub fn literalOfTask(tasks: *const Tasks, task: *const watch.Task) -> usize { return if task.*.body == 0 || tasks.*.literals.count == 0 { NONE } else { watch.literals.of(&tasks.*.literals, task.*.body) } }
 
+// Whether a place of this kind gives a body to others: a task, a loop, a
+// Safe Thread.
+pub fn runsCode(kind: u32) -> bool { return kind == layout.AT_SPAWN || kind == layout.AT_LOOP || kind == layout.AT_THREAD }
+
 pub fn literalOfSite(tasks: *const Tasks, site: u32) -> usize {
-    if tasks.*.literals.count == 0 { return NONE }
+    const known = siteOf(tasks, site)
+    if tasks.*.literals.count == 0 || known == null || !runsCode(known.?.*.kind) { return NONE }
+    const wanted = if known.?.*.kind == layout.AT_LOOP { watch.literals.EACH } else if known.?.*.kind == layout.AT_THREAD { watch.literals.THREAD } else { watch.literals.TASK }
     // A live task of the place says which it is; without one the literal
     // that begins on the place's line does.
     var at: usize = 0
@@ -1008,16 +1036,18 @@ pub fn literalOfSite(tasks: *const Tasks, site: u32) -> usize {
     var start = function - 1
     while start > 0 && place[start - 1] != 58 { start -= 1 }
     if start < 2 { return NONE }
+    // (The name is what the program's file says, which may be anything.)
     var line: usize = 0
     at = start
     while at < function - 1 {
+        if place[at] < 48 || place[at] > 57 || line > 99999999 { return NONE }
         line = line * 10 + @intCast(usize, place[at] - 48)
         at += 1
     }
     var which: usize = 0
     var literal: watch.literals.Literal = undefined
     while watch.literals.literalAt(&tasks.*.literals, which, &literal) {
-        if @intCast(usize, literal.line) == line && literal.kind != watch.literals.BLOCK && text.same(literal.path, place[0..start - 1]) { return which }
+        if @intCast(usize, literal.line) == line && literal.kind == wanted && text.same(literal.path, place[0..start - 1]) { return which }
         which += 1
     }
     return NONE
@@ -1034,7 +1064,16 @@ pub const Text = struct {
 
 pub fn line(room_: []u8) -> Text { return Text.{ .bytes = room_.pointer, .length = 0, .room = room_.length } }
 pub fn written(into: *const Text) -> []const u8 { return into.*.bytes[0..into.*.length] }
-pub fn put(into: *Text, value: []const u8) -> void { into.*.length = text.append(into.*.bytes, into.*.length, into.*.room, value) }
+// (A thread's name and what a program's file names are whatever they are:
+// what would move a terminal's cursor is a ? here.)
+pub fn put(into: *Text, value: []const u8) -> void {
+    var at = into.*.length
+    into.*.length = text.append(into.*.bytes, at, into.*.room, value)
+    while at < into.*.length {
+        if into.*.bytes[at] < 32 || into.*.bytes[at] == 127 { into.*.bytes[at] = 63 }
+        at += 1
+    }
+}
 pub fn putNumber(into: *Text, value: u64) -> void { into.*.length = text.appendUnsigned(into.*.bytes, into.*.length, into.*.room, @intCast(usize, value)) }
 
 pub fn say(tasks: *const Tasks, english: []const u8, german: []const u8) -> []const u8 { return if tasks.*.german { german } else { english } }
@@ -1137,6 +1176,18 @@ pub fn putThread(tasks: *const Tasks, into: *Text, place: u32) -> void {
         put(into, "thread ")
         putNumber(into, @intCast(u64, thread.?.*.id))
     }
+}
+
+// What the Safe Thread of a scope is called: its options' name, or the
+// number of its thread while it runs.
+fn putThreadName(tasks: *const Tasks, into: *Text, scope: *const watch.Scope) -> void {
+    const bytes: [*]const u8 = &scope.*.name
+    var length: usize = 0
+    while length < 16 && bytes[length] != 0 { length += 1 }
+    put(into, bytes[0..length])
+    const thread = threadOf(tasks, scope.*.thread)
+    if length == 0 && thread != null { putNumber(into, @intCast(u64, thread.?.*.id)) }
+    if length == 0 && thread == null { put(into, "?") }
 }
 
 pub fn putTask(tasks: *const Tasks, into: *Text, place: u32) -> void {
@@ -1243,6 +1294,8 @@ pub fn putDoing(tasks: *const Tasks, into: *Text, place: u32) -> void {
         const scope = scopeOf(tasks, thread.?.*.scope)
         if inLoop(tasks, thread.?) {
             put(into, say(tasks, "works on its parallel loop", "arbeitet an seiner parallelen Schleife"))
+        } else if scope != null && scope.?.*.kind == layout.THREAD_OF_SCOPE {
+            put(into, say(tasks, "runs its own code", "führt seinen eigenen Code aus"))
         } else if scope != null {
             put(into, say(tasks, "runs its scope's own code", "führt den eigenen Code seines Scopes aus"))
         } else {
@@ -1288,6 +1341,9 @@ pub fn putWait(tasks: *const Tasks, into: *Text, place: u32) -> void {
         }
     } else if kind == layout.FOR_MAKER {
         put(into, say(tasks, "a Lazy's value another thread makes", "den Wert eines Lazy, den ein anderer Thread erzeugt"))
+    } else if threadAwaited(tasks, thread.?) != 0 {
+        put(into, say(tasks, "the end of thread ", "das Ende von Thread "))
+        putThreadName(tasks, into, scopeOf(tasks, threadAwaited(tasks, thread.?)).?)
     } else if kind == layout.FOR_THREAD {
         put(into, say(tasks, "another thread", "einen anderen Thread"))
         const by = placeBy(tasks, thread.?.*.waitSite)
@@ -1358,6 +1414,35 @@ pub fn stateName(tasks: *const Tasks, state: u32) -> []const u8 {
     return say(tasks, "cancelled", "abgebrochen")
 }
 
+fn putCancelled(tasks: *const Tasks, into: *Text, scope: *const watch.Scope) -> void {
+    if scope.*.cancelled == 0 { return }
+    put(into, say(tasks, ", cancelled ", ", abgebrochen vor "))
+    putTime(tasks, into, since(tasks, scope.*.cancelled))
+    if !tasks.*.german { put(into, " ago") }
+}
+
+// Whether the Safe Thread of a scope waits.
+pub fn threadWaits(tasks: *const Tasks, scope: *const watch.Scope) -> bool {
+    const thread = threadOf(tasks, scope.*.thread)
+    return thread != null && thread.?.*.state == layout.WAITS
+}
+
+// A Safe Thread: its name, how it goes and for how long, and what it waits
+// for. (One that is over stands here until it is joined.)
+fn putThreadRow(tasks: *const Tasks, into: *Text, scope: *const watch.Scope) -> void {
+    put(into, say(tasks, "thread ", "Thread "))
+    putThreadName(tasks, into, scope)
+    put(into, ": ")
+    put(into, stateName(tasks, scope.*.state))
+    put(into, ", ")
+    putTime(tasks, into, if scope.*.ended > scope.*.opened { scope.*.ended - scope.*.opened } else { since(tasks, scope.*.opened) })
+    if threadWaits(tasks, scope) {
+        put(into, ", ")
+        putWait(tasks, into, scope.*.thread)
+    }
+    if scope.*.state == layout.RUNNING_TASK { putCancelled(tasks, into, scope) }
+}
+
 // A row of the tree without its place.
 pub fn putRow(tasks: *const Tasks, into: *Text, which: usize) -> void {
     const shown = tasks.*.rows[which]
@@ -1370,21 +1455,26 @@ pub fn putRow(tasks: *const Tasks, into: *Text, which: usize) -> void {
             put(into, say(tasks, " of ", " von "))
             putNumber(into, scope.?.*.count)
             put(into, say(tasks, " items, ", " Elementen, "))
-            putNumber(into, scope.?.*.grain)
-            put(into, say(tasks, " at a time", " auf einmal"))
+            // (Until the first ones have said what an item costs.)
+            if scope.?.*.grain == 0 { put(into, say(tasks, "measured first", "erst gemessen")) } else {
+                putNumber(into, scope.?.*.grain)
+                put(into, say(tasks, " at a time", " auf einmal"))
+            }
+        } else if scope.?.*.kind == layout.THREAD_OF_SCOPE {
+            putThreadRow(tasks, into, scope.?)
+            return
         } else {
             put(into, say(tasks, "scope: ", "Scope: "))
             putCount(into, scope.?.*.tasks, say(tasks, "task", "Task"), say(tasks, "tasks", "Tasks"))
         }
         put(into, ", ")
         putTime(tasks, into, since(tasks, scope.?.*.opened))
-        put(into, say(tasks, ", opened by ", ", geöffnet von "))
-        putThread(tasks, into, scope.?.*.thread)
-        if scope.?.*.cancelled != 0 {
-            put(into, say(tasks, ", cancelled ", ", abgebrochen vor "))
-            putTime(tasks, into, since(tasks, scope.?.*.cancelled))
-            if !tasks.*.german { put(into, " ago") }
+        // (A kept one is no thread's.)
+        if scope.?.*.thread != 0 {
+            put(into, say(tasks, ", opened by ", ", geöffnet von "))
+            putThread(tasks, into, scope.?.*.thread)
         }
+        putCancelled(tasks, into, scope.?)
         if scope.?.*.deadline != 0 {
             if scope.?.*.deadline > tasks.*.now {
                 put(into, say(tasks, ", time until ", ", Zeit noch "))
@@ -1463,7 +1553,7 @@ pub fn putLock(tasks: *const Tasks, into: *Text, which: usize) -> void {
 pub fn lossName(tasks: *const Tasks, loss: usize) -> []const u8 {
     if loss == layout.LOST_ITEM { return say(tasks, "left in a channel at its end", "beim Ende eines Kanals noch darin") }
     if loss == layout.LOST_SEND { return say(tasks, "sent to a channel that was closed or cancelled", "an einen geschlossenen oder abgebrochenen Kanal gesendet") }
-    if loss == layout.LOST_CONTEXT { return say(tasks, "what a task cancelled before it ran would have used", "was ein vor seinem Lauf abgebrochener Task benutzt hätte") }
+    if loss == layout.LOST_CONTEXT { return say(tasks, "what a task or a thread cancelled before it ran would have used", "was ein vor seinem Lauf abgebrochener Task oder Thread benutzt hätte") }
     return say(tasks, "results nobody took", "Ergebnisse, die niemand nahm")
 }
 
@@ -1473,8 +1563,8 @@ pub fn putSite(tasks: *const Tasks, into: *Text, place: u32) -> void {
     if known == null { return }
     const site = known.?
     const kind = site.*.kind
-    if kind == layout.AT_SPAWN {
-        putCount(into, site.*.count, say(tasks, "task", "Task"), say(tasks, "tasks", "Tasks"))
+    if kind == layout.AT_SPAWN || kind == layout.AT_THREAD {
+        if kind == layout.AT_SPAWN { putCount(into, site.*.count, say(tasks, "task", "Task"), say(tasks, "tasks", "Tasks")) } else { putCount(into, site.*.count, say(tasks, "thread", "Thread"), say(tasks, "threads", "Threads")) }
         put(into, ", ")
         putTime(tasks, into, site.*.time)
         put(into, say(tasks, " in all, the longest ", " insgesamt, der längste "))

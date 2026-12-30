@@ -2760,11 +2760,21 @@ Built exactly as the existing views are:
   (6.2's file once a second would be a second format, a thread and a
   second of delay for the same numbers). The lines of 6.2 are what
   `mlx-codemap tasks` prints, in words.
-- **The object** is 824 KiB: 640 threads, 4,096 live tasks, 1,024 open
+- **The object** is 896 KiB: 640 threads, 4,096 live tasks, 1,024 open
   scopes, 768 places, 1,024 shared values; what found no room is counted.
-  Places are one table for spawns, scopes, loops, locks, waits, values
-  and losses: a kind, eight return addresses, a count, times. Which of
-  the addresses is the program's own line their names say, in the reader.
+  Places are one table for spawns, scopes, loops, Safe Threads, locks,
+  waits, values and losses: a kind, sixteen return addresses, a count,
+  times. Which of the addresses is the program's own line their names say,
+  in the reader: the first that is not std's. (Of a wait in the kernel
+  under a scope eleven are.)
+  The chain ends where an address comes again, so a recursion is a few
+  places and not one for each way down. When half the table is used, a new
+  place of a lock is told by its first four addresses alone; an eighth of
+  it stays empty, which keeps a search short.
+- **A Safe Thread is a scope's record**: the one its function runs in,
+  with its name, under the scope it was started on, from its start until
+  it is joined. The thread's own record says what it does. A join names
+  the thread it waits for, so the reader finds it and a ring through it.
 - **Locks have no records of their own**: a thread's record names the
   first eight it holds and the one it waits for, and the reader puts
   holders and waiters together. So a lock nobody holds or wants costs
@@ -2779,7 +2789,7 @@ Built exactly as the existing views are:
   per lock site), "a told task that waits over 100 ms".
 - **The static side** beside a spawn's place is what `.mlx_tasks` has: what
   the block takes with it, how, and what it gives. The five lists of
-  `mlx-codemap threads` are step 23's and join when they exist.
+  `mlx-codemap threads` (step 23) do not stand beside it.
 - **On the map** a place's function is marked and coloured by its tasks'
   time or its locks' waits. No line runs from a spawn to a task's body: a
   block's body is no node of the code graph, it lies in the function that

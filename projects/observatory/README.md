@@ -435,10 +435,11 @@ each group are joined by magenta lines in space.
   workers, what was spawned, what runs and what waits for a worker); each
   thread with what it does now, for how long and where, and a bar of what
   it did since the program began (green in tasks, amber waiting); the
-  tree of its scopes and tasks, each with the line it was begun on; the
+  tree of its scopes, tasks and Safe Threads, each with the line it was
+  begun on; the
   locks that are held, who holds them and who waits for them; threads
-  that wait for each other in a ring, in red; what was lost (a panicked
-  task, a lock whose thread ended); and where the time of its tasks and
+  that wait for each other in a ring, in red; what was lost (an item
+  left in a closed channel, a result nobody took); and where the time of its tasks and
   its waits went, by place, with what a task's block took with it. A
   click on a place goes to its function. Below, those functions, the
   longest first. *Any process* lists every other process of the user: of

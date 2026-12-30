@@ -173,16 +173,18 @@ run_task() {
     [[ $status -eq 132 ]] || fail "crashy_task $1 exited $status, not 132" "$work/task.$1.out"
 }
 run_task typed
-grep -q '^  at tests/support/crash_report_task.mlx:17:task+0x[0-9a-f]* at tests/support/crash_report_task.mlx:18$' "$work/task.typed.out" || fail "a failed check in a task literal is not placed in path:line:task" "$work/task.typed.out"
+grep -q '^  at tests/support/crash_report_task.mlx:19:task+0x[0-9a-f]* at tests/support/crash_report_task.mlx:20$' "$work/task.typed.out" || fail "a failed check in a task literal is not placed in path:line:task" "$work/task.typed.out"
 run_task worker
 run_task worker
 grep -q '^  on thread [0-9]* "task [0-9]*"$' "$work/task.worker.out" || fail "the report does not name the worker's thread" "$work/task.worker.out"
 grep -q '^  in a task, on a worker of the pool$' "$work/task.worker.out" || fail "the report does not say that a worker ran the task" "$work/task.worker.out"
-grep -q '^  at tests/support/crash_report_task.mlx:24:reads+0x[0-9a-f]* at tests/support/crash_report_task.mlx:25$' "$work/task.worker.out" || fail "the task's failure is not placed in reads, line 25" "$work/task.worker.out"
-grep -q '^  spawned at tests/support/crash_report_task.mlx:36:worker+0x[0-9a-f]* at tests/support/crash_report_task.mlx:39$' "$work/task.worker.out" || fail "the report does not say where the task was spawned" "$work/task.worker.out"
+grep -q '^  at tests/support/crash_report_task.mlx:26:reads+0x[0-9a-f]* at tests/support/crash_report_task.mlx:27$' "$work/task.worker.out" || fail "the task's failure is not placed in reads, line 27" "$work/task.worker.out"
+grep -q '^  spawned at tests/support/crash_report_task.mlx:38:worker+0x[0-9a-f]* at tests/support/crash_report_task.mlx:41$' "$work/task.worker.out" || fail "the report does not say where the task was spawned" "$work/task.worker.out"
+run_task crew
+grep -q '^  spawned at tests/support/crash_report_task.mlx:46:piece+0x1 at tests/support/crash_report_task.mlx:46$' "$work/task.crew.out" || fail "the report does not name the crew's piece" "$work/task.crew.out"
 "$compiler" --quiet tools/codemap/main.mlx -o "$work/codemap" || fail "mlx-codemap does not build"
 XDG_STATE_HOME="$work/state_task" "$work/codemap" -C "$repo_root" crashes tests/support/crash_report_task.mlx > "$work/task.crashes" || fail "mlx-codemap crashes failed"
-grep -q '^task spawned at tests/support/crash_report_task.mlx:36:4: function worker .* (crashy_task crashed in it 2x)$' "$work/task.crashes" || fail "mlx-codemap crashes does not put the crashes of a task together" "$work/task.crashes"
+grep -q '^task spawned at tests/support/crash_report_task.mlx:38:4: function worker .* (crashy_task crashed in it 2x)$' "$work/task.crashes" || fail "mlx-codemap crashes does not put the crashes of a task together" "$work/task.crashes"
 echo "ok   a task's failure names path:line:task, the worker and where the task was spawned; mlx-codemap crashes counts them by task"
 
 log="$work/state/mlx/crashes.log"

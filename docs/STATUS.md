@@ -1865,7 +1865,8 @@ tests only here.
 
 docs/internals/threads/SMART-THREADS.md 4.3, step 27 ("As built: (3), and
 the one interrupt of (4)" and "As built, the parts together"). Branch
-wt-pc-kjoin, 2026-12-30. Host only: this kernel has not booted.
+wt-pc-kjoin, 2026-12-30. Run in QEMU with 1, 4 and 16 processors and as
+the lean desktop image, the tags off; not yet on a real machine.
 
 - A processor that is asked to forget translations drops the pages of the
   change one by one, up to 32, and everything of the space above that
@@ -1897,8 +1898,8 @@ wt-pc-kjoin, 2026-12-30. Host only: this kernel has not booted.
 
 **What is not there.**
 
-- **It has not booted.** tools/check_brix_threads.sh is the first run;
-  `BRIX_THREADS_TAGS=1` before it boots its image with the tags on. QEMU's
+- **The tags have not run.** `BRIX_THREADS_TAGS=1` before
+  tools/check_brix_threads.sh boots its image with them on. QEMU's
   own processor (TCG, 8.2.2) has no PCID, so that needs KVM
   (`BRIX_THREADS_ACCEL=kvm`) or a machine: the tags stay off until they
   ran on one.
@@ -2083,10 +2084,9 @@ with other work, 3.37 beside that work).
   fixtures on pools of every kind); `tests/threads/task_costs.mlx`
   measures.
 
-**What is not there.** Priorities and groups (step 32), the rules of
-step 25. std.io, std.fs and `std.time.sleepNanoseconds` in a
-task do not end with its scope. The frozen objects' read-only pages of the
-debug runs.
+**What is not there.** Priorities and groups (step 32). std.io, std.fs
+and `std.time.sleepNanoseconds` in a task do not end with its scope. The
+frozen objects' read-only pages of the debug runs.
 
 ## Smart Threads, phase C: step 29, O1 + L9, the Thread Inspector
 
@@ -2105,13 +2105,13 @@ run there.
   process. `mlx-codemap crashes` counts by the task.
 - mlx4 writes `.mlx_tasks`: a program's block literals with their
   captures (docs/reference/formats.md).
-- Tests 990 to 992, `tools/check_codemap_tasks.sh`,
+- Tests 990 to 994, `tools/check_codemap_tasks.sh`,
   `tools/check_crash_report.sh`, `tools/check_observatory.sh`.
 
 **What is not there.** Per-processor lanes (the kernel's trace of its
 switches, O2), priorities, energy, domains and why a task ran where it ran
-(steps 31 to 33), what `mlx-codemap threads` is to say of a task's body
-(step 23). `.mlx_tasks` in programs mlx-ld links and in those for aarch64.
+(steps 31 to 33), what `mlx-codemap threads` says of a task's body (step
+23) beside the place it is spawned at. `.mlx_tasks` in programs mlx-ld links and in those for aarch64.
 
 ## brixOS kernel: the graphics card's power (stage 8, RX 580)
 
