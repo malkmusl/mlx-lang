@@ -1,0 +1,1846 @@
+// Bytes in bulk, in the processor's own instructions: what memcpy,
+// memmove, memset, memcmp, memchr, strlen, strcmp and their like do
+// (string.mlx has the C functions, sys.mlx the library's own copies).
+//
+// Each works in vectors: of 16 bytes (SSE2) on every x86-64 processor, of
+// 32 (AVX2) where the processor has them and the system keeps them. The
+// processor is asked once, at the program's start (askMachine); before
+// that, and where there is no AVX2, the narrow texts run. Nothing here
+// makes a system call or knows a system: brixOS runs the same
+// instructions as Linux.
+//
+// The two widths are one text each: NARROW and WIDE are macros for the
+// same few steps (load, compare, gather) over W bytes, and the text that
+// uses them is written once.
+//
+// Nothing is read outside the memory a function is given, but for this:
+// where the end is not known (a string) or is not a whole vector, a
+// vector is read that has at least one byte that belongs to the caller
+// and does not cross into the next page. Such a read cannot fault: a page
+// is mapped or not as a whole. compiler/libc/tests/blocks.c holds every
+// function against bytes that end where an unmapped page begins, and
+// begin where one ends.
+
+// What the processor has (askMachine): 0 until it is asked.
+const HAS_AVX2: u32 = 1
+// `rep movsb` and `rep stosb` move whole lines (ERMS).
+const HAS_ERMS: u32 = 2
+var machine: u32 = 0
+
+const Answer = struct { eax: u32, ebx: u32, ecx: u32, edx: u32 }
+
+fn cpuid(leaf: u32) -> Answer {
+    return unsafe { @asm(Answer, "cpuid",
+        .eax = inout(rax, leaf),
+        .ebx = out(rbx),
+        .ecx = inout(rcx, @intCast(u32, 0)),
+        .edx = out(rdx)) }
+}
+
+// The register halves the system keeps for a thread (XCR0): bits 1 and 2
+// are xmm and the upper halves of ymm. Only where cpuid says OSXSAVE.
+fn keptState() -> u32 {
+    return unsafe { @asm(u32, "xgetbv", .low = out(rax), .index = in(rcx, @intCast(u32, 0)), features(xsave), clobber(rdx)) }
+}
+
+// At the program's start, before a second thread. AVX2 counts only where
+// the system saves it: a processor may have it under a kernel that does
+// not.
+pub fn askMachine() -> void {
+    if cpuid(0).eax < 7 { return }
+    var has: u32 = 0
+    const first = cpuid(1).ecx
+    const seventh = cpuid(7).ebx
+    if seventh & (1 << 9) != 0 { has = has | HAS_ERMS }
+    const wanted: u32 = (1 << 28) | (1 << 27)
+    if first & wanted == wanted && seventh & (1 << 5) != 0 && keptState() & 6 == 6 { has = has | HAS_AVX2 }
+    machine = has
+}
+
+// For tests: at most the features in `allowed` (0: the narrow texts run
+// alone).
+pub fn limitMachine(allowed: u32) -> void {
+    askMachine()
+    machine = machine & allowed
+}
+
+// Copies. Up to 128 bytes everything is loaded before anything is stored,
+// so the ranges may overlap either way; more goes forward, or backward
+// where the target begins inside the source.
+//
+// From REP_FROM bytes on `rep movsb` takes over, where it moves whole
+// lines and the ranges lie apart.
+const MOVE = "
+        cmp rdx, 16
+        jb below16
+        cmp rdx, 32
+        ja above32
+        movups xmm0, [rsi]
+        movups xmm1, [rsi + rdx - 16]
+        movups [rdi], xmm0
+        movups [rdi + rdx - 16], xmm1
+        jmp done
+    below16:
+        cmp edx, 8
+        jb below8
+        mov rcx, [rsi]
+        mov r8, [rsi + rdx - 8]
+        mov [rdi], rcx
+        mov [rdi + rdx - 8], r8
+        jmp done
+    below8:
+        cmp edx, 4
+        jb below4
+        mov ecx, [rsi]
+        mov r8d, [rsi + rdx - 4]
+        mov [rdi], ecx
+        mov [rdi + rdx - 4], r8d
+        jmp done
+    below4:
+        test edx, edx
+        jz done
+        movzx ecx, byte [rsi]
+        movzx r8d, byte [rsi + rdx - 1]
+        shr edx, 1
+        jz one
+        movzx r9d, byte [rsi + 1]
+        mov [rdi + 1], r9b
+        adc edx, edx
+        mov [rdi + rdx - 1], r8b
+    one:
+        mov [rdi], cl
+        jmp done
+    above32:
+        cmp rdx, 64
+        ja above64
+        movups xmm0, [rsi]
+        movups xmm1, [rsi + 16]
+        movups xmm2, [rsi + rdx - 32]
+        movups xmm3, [rsi + rdx - 16]
+        movups [rdi], xmm0
+        movups [rdi + 16], xmm1
+        movups [rdi + rdx - 32], xmm2
+        movups [rdi + rdx - 16], xmm3
+        jmp done
+    above64:
+        cmp rdx, 128
+        ja above128
+        movups xmm0, [rsi]
+        movups xmm1, [rsi + 16]
+        movups xmm2, [rsi + 32]
+        movups xmm3, [rsi + 48]
+        movups xmm4, [rsi + rdx - 64]
+        movups xmm5, [rsi + rdx - 48]
+        movups xmm6, [rsi + rdx - 32]
+        movups xmm7, [rsi + rdx - 16]
+        movups [rdi], xmm0
+        movups [rdi + 16], xmm1
+        movups [rdi + 32], xmm2
+        movups [rdi + 48], xmm3
+        movups [rdi + rdx - 64], xmm4
+        movups [rdi + rdx - 48], xmm5
+        movups [rdi + rdx - 32], xmm6
+        movups [rdi + rdx - 16], xmm7
+        jmp done
+    above128:
+        mov r8d, [{machine}]
+        // Where the target begins inside the source: from the end.
+        mov rcx, rdi
+        sub rcx, rsi
+        cmp rcx, rdx
+        jb backward
+        cmp rdx, {REP_FROM}
+        jae repeated
+    forward:
+        // The last vectors now (a target below the source may write over
+        // them), the first when the rest is done; between them by whole
+        // aligned vectors of the target.
+        lea r9, [rdi + rdx]
+        mov rcx, rdi
+        neg rcx
+        test r8d, {HAS_AVX2}
+        jz forward16
+        vmovdqu ymm0, [rsi]
+        vmovdqu ymm4, [rsi + rdx - 128]
+        vmovdqu ymm5, [rsi + rdx - 96]
+        vmovdqu ymm6, [rsi + rdx - 64]
+        vmovdqu ymm7, [rsi + rdx - 32]
+        mov r10, rdi
+        and ecx, 31
+        add rsi, rcx
+        add rcx, rdi
+        lea rdx, [r9 - 128]
+        cmp rcx, rdx
+        jae forward32end
+        .balign 32
+    forward32:
+        vmovdqu ymm1, [rsi]
+        vmovdqu ymm2, [rsi + 32]
+        vmovdqu ymm3, [rsi + 64]
+        vmovdqu ymm8, [rsi + 96]
+        add rsi, 128
+        vmovdqa [rcx], ymm1
+        vmovdqa [rcx + 32], ymm2
+        vmovdqa [rcx + 64], ymm3
+        vmovdqa [rcx + 96], ymm8
+        add rcx, 128
+        cmp rcx, rdx
+        jb forward32
+    forward32end:
+        vmovdqu [r9 - 128], ymm4
+        vmovdqu [r9 - 96], ymm5
+        vmovdqu [r9 - 64], ymm6
+        vmovdqu [r9 - 32], ymm7
+        vmovdqu [r10], ymm0
+        vzeroupper
+        jmp done
+    forward16:
+        movups xmm0, [rsi]
+        movups xmm4, [rsi + rdx - 64]
+        movups xmm5, [rsi + rdx - 48]
+        movups xmm6, [rsi + rdx - 32]
+        movups xmm7, [rsi + rdx - 16]
+        mov r10, rdi
+        and ecx, 15
+        add rsi, rcx
+        add rcx, rdi
+        lea rdx, [r9 - 64]
+        .balign 16
+    forward16next:
+        movups xmm1, [rsi]
+        movups xmm2, [rsi + 16]
+        movups xmm3, [rsi + 32]
+        movups xmm8, [rsi + 48]
+        add rsi, 64
+        movaps [rcx], xmm1
+        movaps [rcx + 16], xmm2
+        movaps [rcx + 32], xmm3
+        movaps [rcx + 48], xmm8
+        add rcx, 64
+        cmp rcx, rdx
+        jb forward16next
+        movups [r9 - 64], xmm4
+        movups [r9 - 48], xmm5
+        movups [r9 - 32], xmm6
+        movups [r9 - 16], xmm7
+        movups [r10], xmm0
+        jmp done
+    backward:
+        lea r9, [rdi + rdx]
+        lea rsi, [rsi + rdx]
+        lea rcx, [rdi + rdx]
+        test r8d, {HAS_AVX2}
+        jz backward16
+        sub rsi, rdx
+        vmovdqu ymm4, [rsi]
+        vmovdqu ymm5, [rsi + 32]
+        vmovdqu ymm6, [rsi + 64]
+        vmovdqu ymm7, [rsi + 96]
+        vmovdqu ymm0, [rsi + rdx - 32]
+        add rsi, rdx
+        and ecx, 31
+        sub rsi, rcx
+        neg rcx
+        add rcx, r9
+        lea rdx, [rdi + 128]
+        cmp rcx, rdx
+        jbe backward32end
+        .balign 32
+    backward32:
+        vmovdqu ymm1, [rsi - 32]
+        vmovdqu ymm2, [rsi - 64]
+        vmovdqu ymm3, [rsi - 96]
+        vmovdqu ymm8, [rsi - 128]
+        sub rsi, 128
+        vmovdqa [rcx - 32], ymm1
+        vmovdqa [rcx - 64], ymm2
+        vmovdqa [rcx - 96], ymm3
+        vmovdqa [rcx - 128], ymm8
+        sub rcx, 128
+        cmp rcx, rdx
+        ja backward32
+    backward32end:
+        vmovdqu [rdi], ymm4
+        vmovdqu [rdi + 32], ymm5
+        vmovdqu [rdi + 64], ymm6
+        vmovdqu [rdi + 96], ymm7
+        vmovdqu [r9 - 32], ymm0
+        vzeroupper
+        jmp done
+    backward16:
+        sub rsi, rdx
+        movups xmm4, [rsi]
+        movups xmm5, [rsi + 16]
+        movups xmm6, [rsi + 32]
+        movups xmm7, [rsi + 48]
+        movups xmm0, [rsi + rdx - 16]
+        add rsi, rdx
+        and ecx, 15
+        sub rsi, rcx
+        neg rcx
+        add rcx, r9
+        lea rdx, [rdi + 64]
+        .balign 16
+    backward16next:
+        movups xmm1, [rsi - 16]
+        movups xmm2, [rsi - 32]
+        movups xmm3, [rsi - 48]
+        movups xmm8, [rsi - 64]
+        sub rsi, 64
+        movaps [rcx - 16], xmm1
+        movaps [rcx - 32], xmm2
+        movaps [rcx - 48], xmm3
+        movaps [rcx - 64], xmm8
+        sub rcx, 64
+        cmp rcx, rdx
+        ja backward16next
+        movups [rdi], xmm4
+        movups [rdi + 16], xmm5
+        movups [rdi + 32], xmm6
+        movups [rdi + 48], xmm7
+        movups [r9 - 16], xmm0
+        jmp done
+    repeated:
+        test r8d, {HAS_ERMS}
+        jz forward
+        // (Ranges that overlap: the processor would go byte by byte.)
+        neg rcx
+        cmp rcx, rdx
+        jb forward
+        // The target from a line's start on, its first line last.
+        movups xmm0, [rsi]
+        movups xmm1, [rsi + 16]
+        movups xmm2, [rsi + 32]
+        movups xmm3, [rsi + 48]
+        mov r10, rdi
+        mov ecx, edi
+        neg ecx
+        and ecx, 63
+        add rdi, rcx
+        add rsi, rcx
+        sub rdx, rcx
+        mov rcx, rdx
+        rep movsb
+        movups [r10], xmm0
+        movups [r10 + 16], xmm1
+        movups [r10 + 32], xmm2
+        movups [r10 + 48], xmm3
+    done:
+        "
+
+// (compiler/libc/README.md has the measurement.)
+const REP_MOVE: usize = 4096
+
+pub inline fn moveHere(target: usize, source: usize, count: usize) -> usize {
+    return unsafe { @asm(usize, "        mov rax, rdi", MOVE,
+        .target = spent(rdi, target), .source = spent(rsi, source), .count = spent(rdx, count), .result = out(rax),
+        .machine = symbol(machine), .HAS_AVX2 = const(HAS_AVX2), .HAS_ERMS = const(HAS_ERMS), .REP_FROM = const(REP_MOVE),
+        features(avx2), clobber(rcx, r8, r9, r10, xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8)) }
+}
+
+pub noinline fn move(target: usize, source: usize, count: usize) -> void { _ = moveHere(target, source, count) }
+
+// One byte's value over a range.
+const FILL = "
+        movzx ecx, {value:8}
+        mov rax, rdi
+        cmp rdx, 16
+        jae wide
+        mov r8, 0x0101010101010101
+        imul rcx, r8
+        cmp edx, 8
+        jb below8
+        mov [rdi], rcx
+        mov [rdi + rdx - 8], rcx
+        jmp done
+    below8:
+        cmp edx, 4
+        jb below4
+        mov [rdi], ecx
+        mov [rdi + rdx - 4], ecx
+        jmp done
+    below4:
+        test edx, edx
+        jz done
+        mov [rdi], cl
+        mov [rdi + rdx - 1], cl
+        shr edx, 1
+        mov [rdi + rdx], cl
+        jmp done
+    wide:
+        movd xmm0, ecx
+        punpcklbw xmm0, xmm0
+        pshuflw xmm0, xmm0, 0
+        pshufd xmm0, xmm0, 0
+        cmp rdx, 64
+        ja above64
+        movups [rdi], xmm0
+        movups [rdi + rdx - 16], xmm0
+        cmp edx, 32
+        jbe done
+        movups [rdi + 16], xmm0
+        movups [rdi + rdx - 32], xmm0
+        jmp done
+    above64:
+        cmp rdx, 128
+        ja above128
+        movups [rdi], xmm0
+        movups [rdi + 16], xmm0
+        movups [rdi + 32], xmm0
+        movups [rdi + 48], xmm0
+        movups [rdi + rdx - 64], xmm0
+        movups [rdi + rdx - 48], xmm0
+        movups [rdi + rdx - 32], xmm0
+        movups [rdi + rdx - 16], xmm0
+        jmp done
+    above128:
+        mov r8d, [{machine}]
+        lea r9, [rdi + rdx]
+        cmp rdx, {REP_FROM}
+        jb loops
+        test r8d, {HAS_ERMS}
+        jz loops
+        mov r8, rdi
+        movups [rdi], xmm0
+        movups [rdi + 16], xmm0
+        movups [rdi + 32], xmm0
+        movups [rdi + 48], xmm0
+        mov eax, ecx
+        add rdi, 64
+        and rdi, -64
+        mov rcx, r9
+        sub rcx, rdi
+        rep stosb
+        mov rax, r8
+        jmp done
+    loops:
+        test r8d, {HAS_AVX2}
+        jz loop16
+        vpbroadcastb ymm0, xmm0
+        vmovdqu [rdi], ymm0
+        add rdi, 32
+        and rdi, -32
+        lea rdx, [r9 - 128]
+        cmp rdi, rdx
+        jae ending32
+        .balign 32
+    next32:
+        vmovdqa [rdi], ymm0
+        vmovdqa [rdi + 32], ymm0
+        vmovdqa [rdi + 64], ymm0
+        vmovdqa [rdi + 96], ymm0
+        add rdi, 128
+        cmp rdi, rdx
+        jb next32
+    ending32:
+        vmovdqu [r9 - 128], ymm0
+        vmovdqu [r9 - 96], ymm0
+        vmovdqu [r9 - 64], ymm0
+        vmovdqu [r9 - 32], ymm0
+        vzeroupper
+        jmp done
+    loop16:
+        movups [rdi], xmm0
+        add rdi, 16
+        and rdi, -16
+        lea rdx, [r9 - 64]
+        .balign 16
+    next16:
+        movaps [rdi], xmm0
+        movaps [rdi + 16], xmm0
+        movaps [rdi + 32], xmm0
+        movaps [rdi + 48], xmm0
+        add rdi, 64
+        cmp rdi, rdx
+        jb next16
+        movups [r9 - 64], xmm0
+        movups [r9 - 48], xmm0
+        movups [r9 - 32], xmm0
+        movups [r9 - 16], xmm0
+    done:
+        "
+
+const REP_FILL: usize = 4096
+
+// (`value`: its low byte counts.)
+pub inline fn fillHere(target: usize, value: u32, count: usize) -> usize {
+    return unsafe { @asm(usize, FILL,
+        .target = spent(rdi, target), .value = in(rsi, value), .result = out(rax), .count = spent(rdx, count),
+        .machine = symbol(machine), .HAS_AVX2 = const(HAS_AVX2), .HAS_ERMS = const(HAS_ERMS), .REP_FROM = const(REP_FILL),
+        features(avx2), clobber(rcx, r8, r9, xmm0)) }
+}
+
+pub noinline fn fill(target: usize, value: u8, count: usize) -> void { _ = fillHere(target, @intCast(u32, value), count) }
+
+// The steps the texts below are made of, over vectors of W bytes (32 or
+// 16: .set before the text's body). The numbers are registers' (xmm1 or
+// ymm1), an address stands in brackets.
+//
+//   spread N, R      vector N: the low byte (UNIT 1) or the low 32 bits
+//                    (UNIT 4) of R everywhere
+//   zero N           vector N: 0
+//   load N, A        vector N: what lies at A
+//   equal D, V, A    D: ones where the element at A is V's
+//                    (D is not V)
+//   against D, A     D: ones where D's byte is the one at A
+//   alike D, V       D: ones where D's byte is V's
+//   join D, V        D: D or V
+//   least D, V       D: the smaller of each byte, D's or V's
+//   differ D, V      D: D xor V
+//   copied D, V      D: V
+//   gather R, V      R: a bit for each byte of V
+//   finish           no upper half is left in use
+const STEPS = "
+        .macro spread n, r
+        .if W == 32
+            vmovd xmm{n}, {r}
+        .if {UNIT} == 1
+            vpbroadcastb ymm{n}, xmm{n}
+        .else
+            vpbroadcastd ymm{n}, xmm{n}
+        .endif
+        .else
+            movd xmm{n}, {r}
+        .if {UNIT} == 1
+            punpcklbw xmm{n}, xmm{n}
+            pshuflw xmm{n}, xmm{n}, 0
+        .endif
+            pshufd xmm{n}, xmm{n}, 0
+        .endif
+        .endm
+        .macro zero n
+        .if W == 32
+            vpxor xmm{n}, xmm{n}, xmm{n}
+        .else
+            pxor xmm{n}, xmm{n}
+        .endif
+        .endm
+        .macro load n, address
+        .if W == 32
+            vmovdqu ymm{n}, {address}
+        .else
+            movdqu xmm{n}, {address}
+        .endif
+        .endm
+        .macro equal d, v, address
+        .if W == 32
+        .if {UNIT} == 1
+            vpcmpeqb ymm{d}, ymm{v}, {address}
+        .else
+            vpcmpeqd ymm{d}, ymm{v}, {address}
+        .endif
+        .else
+            movdqu xmm{d}, {address}
+        .if {UNIT} == 1
+            pcmpeqb xmm{d}, xmm{v}
+        .else
+            pcmpeqd xmm{d}, xmm{v}
+        .endif
+        .endif
+        .endm
+        .macro against d, address
+        .if W == 32
+            vpcmpeqb ymm{d}, ymm{d}, {address}
+        .else
+            movdqu xmm15, {address}
+            pcmpeqb xmm{d}, xmm15
+        .endif
+        .endm
+        .macro alike d, v
+        .if W == 32
+            vpcmpeqb ymm{d}, ymm{d}, ymm{v}
+        .else
+            pcmpeqb xmm{d}, xmm{v}
+        .endif
+        .endm
+        .macro join d, v
+        .if W == 32
+            vpor ymm{d}, ymm{d}, ymm{v}
+        .else
+            por xmm{d}, xmm{v}
+        .endif
+        .endm
+        .macro least d, v
+        .if W == 32
+            vpminub ymm{d}, ymm{d}, ymm{v}
+        .else
+            pminub xmm{d}, xmm{v}
+        .endif
+        .endm
+        .macro differ d, v
+        .if W == 32
+            vpxor ymm{d}, ymm{d}, ymm{v}
+        .else
+            pxor xmm{d}, xmm{v}
+        .endif
+        .endm
+        .macro copied d, v
+        .if W == 32
+            vmovdqa ymm{d}, ymm{v}
+        .else
+            movdqa xmm{d}, xmm{v}
+        .endif
+        .endm
+        .macro gather r, v
+        .if W == 32
+            vpmovmskb {r}, ymm{v}
+        .else
+            pmovmskb {r}, xmm{v}
+        .endif
+        .endm
+        .macro finish
+        .if W == 32
+            vzeroupper
+        .endif
+        .endm
+        "
+
+// The text's body for the width the processor has. (Its labels are
+// numbers: it stands twice.)
+const EITHER = "
+        test byte [{machine}], {HAS_AVX2}
+        jz narrow
+        .set W, 32
+        body
+        jmp over
+    narrow:
+        .set W, 16
+        body
+    over:
+        "
+
+// The first element from `at` on that is `wanted`: its address, or with
+// BOUND 0 where there is none in the `end` bytes. With ENDS the first
+// that is `wanted` or 0 (ENDS 2: 0 when it is not `wanted`), with ZERO the
+// first that is 0. With LENGTH its distance from `at` instead, and where
+// there is none the bytes asked for.
+//
+// The first vector is read where the text begins if it stays in the page,
+// else from its aligned start with the bytes before the text shifted out.
+// From there on whole aligned vectors, one by one to a block of four,
+// then by blocks.
+const FIND = "
+        // vector D: ones at the elements looked for in the vector at A
+        .macro sought d, address
+        .if {ENDS}
+            load {d}, {address}
+            copied 6, {d}
+            differ 6, 0
+            least {d}, 6
+            alike {d}, 5
+        .else
+            equal {d}, 0, {address}
+        .endif
+        .endm
+        .macro body
+        .if {ZERO}
+            zero 0
+        .else
+            spread 0, {wanted}
+        .endif
+        .if {ENDS}
+            zero 5
+        .endif
+        .if {BOUND}
+            test r9, r9
+            jz 6f
+            add r9, rdi
+            jnc 1f
+            mov r9, -1
+        1:
+        .endif
+        .if {LENGTH}
+            mov r8, rdi
+        .endif
+            mov eax, edi
+            and eax, 4095
+            cmp eax, 4096 - W
+            ja 2f
+            sought 1, [rdi]
+            gather eax, 1
+            test eax, eax
+            jnz 5f
+        3:
+            and rdi, -W
+        .rept 4
+            add rdi, W
+        .if {BOUND}
+            cmp rdi, r9
+            jae 6f
+        .endif
+            sought 1, [rdi]
+            gather eax, 1
+            test eax, eax
+            jnz 5f
+        .endr
+            add rdi, W
+            and rdi, -(4 * W)
+            jmp 4f
+        2:
+        .if {BOUND} * {LENGTH}
+            mov r10, rdi
+            and r10, -W
+            sought 1, [r10]
+        .else
+            mov rdx, rdi
+            and rdx, -W
+            sought 1, [rdx]
+        .endif
+            gather eax, 1
+            mov ecx, edi
+            and ecx, W - 1
+            shr eax, cl
+            test eax, eax
+            jz 3b
+            jmp 5f
+            .balign 32
+        4:
+        .if {BOUND}
+            cmp rdi, r9
+            jae 6f
+        .endif
+            sought 1, [rdi]
+            sought 2, [rdi + W]
+            sought 3, [rdi + 2 * W]
+            sought 4, [rdi + 3 * W]
+            copied 7, 1
+            join 7, 2
+            join 3, 4
+            join 7, 3
+            gather eax, 7
+            add rdi, 4 * W
+            test eax, eax
+            jz 4b
+            // Which of the four (3 is 3 or 4 by now).
+            sub rdi, 4 * W
+            gather eax, 1
+            test eax, eax
+            jnz 5f
+            add rdi, W
+            gather eax, 2
+            test eax, eax
+            jnz 5f
+            add rdi, W
+            sought 1, [rdi]
+            gather eax, 1
+            test eax, eax
+            jnz 5f
+            add rdi, W
+            gather eax, 4
+        5:
+            bsf eax, eax
+            add rax, rdi
+        .if {BOUND}
+            cmp rax, r9
+            jb 7f
+        6:
+        .if {LENGTH}
+            mov rax, {limit}
+            jmp 8f
+        .else
+            xor eax, eax
+        .endif
+        7:
+        .endif
+        .if {LENGTH}
+            sub rax, r8
+        8:
+        .endif
+        .if {ENDS} == 2
+            xor ecx, ecx
+            cmp byte [rax], {wanted:8}
+            cmovne rax, rcx
+        .endif
+            finish
+        .endm
+        "
+
+// (One function each, its choices written out: an inline function with
+// comptime parameters is a call.)
+//
+// The address of the first byte `wanted` from `at` on (there is one).
+pub inline fn byteHere(at: usize, wanted: u32) -> usize {
+    return unsafe { @asm(usize, STEPS, FIND, EITHER, .at = spent(rdi, at), .wanted = in(rsi, wanted), .result = out(rax),
+        .UNIT = const(1), .ENDS = const(0), .ZERO = const(0), .LENGTH = const(0), .BOUND = const(0),
+        .machine = symbol(machine), .HAS_AVX2 = const(HAS_AVX2), features(avx2),
+        clobber(rcx, rdx, xmm0, xmm1, xmm2, xmm3, xmm4, xmm7)) }
+}
+
+// Of the first byte that is `wanted` or 0.
+pub inline fn byteOrEndHere(at: usize, wanted: u32) -> usize {
+    return unsafe { @asm(usize, STEPS, FIND, EITHER, .at = spent(rdi, at), .wanted = in(rsi, wanted), .result = out(rax),
+        .UNIT = const(1), .ENDS = const(1), .ZERO = const(0), .LENGTH = const(0), .BOUND = const(0),
+        .machine = symbol(machine), .HAS_AVX2 = const(HAS_AVX2), features(avx2),
+        clobber(rcx, rdx, xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7)) }
+}
+
+// Of the first byte `wanted` of a text, or 0.
+pub inline fn byteOfTextHere(at: usize, wanted: u32) -> usize {
+    return unsafe { @asm(usize, STEPS, FIND, EITHER, .at = spent(rdi, at), .wanted = in(rsi, wanted), .result = out(rax),
+        .UNIT = const(1), .ENDS = const(2), .ZERO = const(0), .LENGTH = const(0), .BOUND = const(0),
+        .machine = symbol(machine), .HAS_AVX2 = const(HAS_AVX2), features(avx2),
+        clobber(rcx, rdx, xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7)) }
+}
+
+// Of the first byte `wanted` of `count`, or 0.
+pub inline fn byteWithinHere(at: usize, wanted: u32, count: usize) -> usize {
+    return unsafe { @asm(usize, STEPS, FIND, EITHER, .at = spent(rdi, at), .wanted = in(rsi, wanted), .end = spent(r9, count), .result = out(rax),
+        .UNIT = const(1), .ENDS = const(0), .ZERO = const(0), .LENGTH = const(0), .BOUND = const(1),
+        .machine = symbol(machine), .HAS_AVX2 = const(HAS_AVX2), features(avx2),
+        clobber(rcx, rdx, xmm0, xmm1, xmm2, xmm3, xmm4, xmm7)) }
+}
+
+// Of the first element `wanted` of 32 bits in `count` bytes, or 0.
+pub inline fn codeWithinHere(at: usize, wanted: u32, count: usize) -> usize {
+    return unsafe { @asm(usize, STEPS, FIND, EITHER, .at = spent(rdi, at), .wanted = in(rsi, wanted), .end = spent(r9, count), .result = out(rax),
+        .UNIT = const(4), .ENDS = const(0), .ZERO = const(0), .LENGTH = const(0), .BOUND = const(1),
+        .machine = symbol(machine), .HAS_AVX2 = const(HAS_AVX2), features(avx2),
+        clobber(rcx, rdx, xmm0, xmm1, xmm2, xmm3, xmm4, xmm7)) }
+}
+
+// The bytes before a text's 0.
+pub inline fn lengthHere(at: usize) -> usize {
+    return unsafe { @asm(usize, STEPS, FIND, EITHER, .at = spent(rdi, at), .result = out(rax),
+        .UNIT = const(1), .ENDS = const(0), .ZERO = const(1), .LENGTH = const(1), .BOUND = const(0),
+        .machine = symbol(machine), .HAS_AVX2 = const(HAS_AVX2), features(avx2),
+        clobber(rcx, rdx, r8, xmm0, xmm1, xmm2, xmm3, xmm4, xmm7)) }
+}
+
+// The bytes before a text's 0, `count` when there is none in them.
+pub inline fn lengthWithinHere(at: usize, count: usize) -> usize {
+    return unsafe { @asm(usize, STEPS, FIND, EITHER, .at = spent(rdi, at), .end = spent(r9, count), .limit = in(rdx, count), .result = out(rax),
+        .UNIT = const(1), .ENDS = const(0), .ZERO = const(1), .LENGTH = const(1), .BOUND = const(1),
+        .machine = symbol(machine), .HAS_AVX2 = const(HAS_AVX2), features(avx2),
+        clobber(rcx, r10, r8, xmm0, xmm1, xmm2, xmm3, xmm4, xmm7)) }
+}
+
+// The bytes before the 0 of a text of 32-bit elements.
+pub inline fn codesLengthHere(at: usize) -> usize {
+    return unsafe { @asm(usize, STEPS, FIND, EITHER, .at = spent(rdi, at), .result = out(rax),
+        .UNIT = const(4), .ENDS = const(0), .ZERO = const(1), .LENGTH = const(1), .BOUND = const(0),
+        .machine = symbol(machine), .HAS_AVX2 = const(HAS_AVX2), features(avx2),
+        clobber(rcx, rdx, r8, xmm0, xmm1, xmm2, xmm3, xmm4, xmm7)) }
+}
+
+// The same, `count` bytes at most.
+pub inline fn codesLengthWithinHere(at: usize, count: usize) -> usize {
+    return unsafe { @asm(usize, STEPS, FIND, EITHER, .at = spent(rdi, at), .end = spent(r9, count), .limit = in(rdx, count), .result = out(rax),
+        .UNIT = const(4), .ENDS = const(0), .ZERO = const(1), .LENGTH = const(1), .BOUND = const(1),
+        .machine = symbol(machine), .HAS_AVX2 = const(HAS_AVX2), features(avx2),
+        clobber(rcx, r10, r8, xmm0, xmm1, xmm2, xmm3, xmm4, xmm7)) }
+}
+
+pub noinline fn length(text: usize) -> usize { return lengthHere(text) }
+
+// The last byte `wanted` of `count` from `at` on, or 0: aligned vectors
+// from the last byte down.
+const FIND_BACK = "
+        .macro body
+            test rdx, rdx
+            jz 6f
+            spread 0, {wanted}
+            lea r9, [rdi + rdx - 1]
+            mov ecx, r9d
+            and ecx, W - 1
+            and r9, -W
+            equal 1, 0, [r9]
+            gather eax, 1
+            // Without the bytes above the last.
+            mov edx, 2
+            shl rdx, cl
+            dec rdx
+            and eax, edx
+            jnz 5f
+        1:
+            cmp r9, rdi
+            jbe 6f
+            test r9d, 4 * W - 1
+            jz 2f
+            sub r9, W
+            equal 1, 0, [r9]
+            gather eax, 1
+            test eax, eax
+            jz 1b
+            jmp 5f
+            .balign 32
+        2:
+            sub r9, 4 * W
+            equal 1, 0, [r9]
+            equal 2, 0, [r9 + W]
+            equal 3, 0, [r9 + 2 * W]
+            equal 4, 0, [r9 + 3 * W]
+            join 1, 2
+            join 3, 4
+            join 1, 3
+            gather eax, 1
+            test eax, eax
+            jnz 3f
+            cmp r9, rdi
+            ja 2b
+            jmp 6f
+        3:
+            add r9, 4 * W
+        4:
+            sub r9, W
+            equal 1, 0, [r9]
+            gather eax, 1
+            test eax, eax
+            jz 4b
+        5:
+            bsr eax, eax
+            add rax, r9
+            cmp rax, rdi
+            jae 7f
+        6:
+            xor eax, eax
+        7:
+            finish
+        .endm
+        "
+
+pub inline fn byteBackHere(at: usize, wanted: u32, count: usize) -> usize {
+    return unsafe { @asm(usize, STEPS, FIND_BACK, EITHER,
+        .at = in(rdi, at), .wanted = in(rsi, wanted), .count = spent(rdx, count), .place = out(rax),
+        .UNIT = const(1), .machine = symbol(machine), .HAS_AVX2 = const(HAS_AVX2), features(avx2),
+        clobber(rcx, r9, xmm0, xmm1, xmm2, xmm3, xmm4)) }
+}
+
+// The last byte `wanted` of a text (its 0 counts as one), or 0: the last
+// place seen is kept while the end is looked for.
+const FIND_LAST = "
+        // eax: a bit for each `wanted` of the vector at rdx, r9d: each 0
+        .macro look
+            load 1, [rdx]
+            copied 2, 1
+            alike 1, 0
+            alike 2, 5
+            gather eax, 1
+            gather r9d, 2
+        .endm
+        // vector D: 0 where the vector at A has a `wanted` or a 0
+        .macro either_of d, address
+            load {d}, {address}
+            copied 6, {d}
+            differ 6, 0
+            least {d}, 6
+        .endm
+        .macro body
+            spread 0, {wanted}
+            zero 5
+            xor r8d, r8d
+            mov rdx, rdi
+            and rdx, -W
+            look
+            mov ecx, edi
+            and ecx, W - 1
+            shr eax, cl
+            shl eax, cl
+            shr r9d, cl
+            shl r9d, cl
+        1:
+            test r9d, r9d
+            jnz 5f
+            test eax, eax
+            jz 2f
+            bsr eax, eax
+            lea r8, [rdx + rax]
+        2:
+            add rdx, W
+            test edx, 4 * W - 1
+            jz 3f
+        4:
+            look
+            jmp 1b
+            .balign 32
+        3:
+            either_of 1, [rdx]
+            either_of 2, [rdx + W]
+            either_of 3, [rdx + 2 * W]
+            either_of 4, [rdx + 3 * W]
+            least 1, 2
+            least 3, 4
+            least 1, 3
+            alike 1, 5
+            gather eax, 1
+            test eax, eax
+            jnz 4b
+            add rdx, 4 * W
+            jmp 3b
+        5:
+            // The places up to the 0.
+            lea ecx, [r9 - 1]
+            xor ecx, r9d
+            and eax, ecx
+            jz 6f
+            bsr eax, eax
+            lea r8, [rdx + rax]
+        6:
+            mov rax, r8
+            finish
+        .endm
+        "
+
+pub inline fn lastHere(text: usize, wanted: u32) -> usize {
+    return unsafe { @asm(usize, STEPS, FIND_LAST, EITHER,
+        .text = in(rdi, text), .wanted = in(rsi, wanted), .place = out(rax),
+        .UNIT = const(1), .machine = symbol(machine), .HAS_AVX2 = const(HAS_AVX2), features(avx2),
+        clobber(rcx, rdx, r8, r9, xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6)) }
+}
+
+// Two ranges of `count` bytes: below 0, 0 or above it as the first byte
+// that differs says (of unsigned bytes).
+const COMPARE = "
+        // eax: 0 when the vectors at rcx are alike, else its lowest bit is
+        // the first byte that differs
+        .macro pair
+            load 1, [rdi + rcx]
+            against 1, [rsi + rcx]
+            gather eax, 1
+            sub eax, FULL
+        .endm
+        .macro body
+        .if W == 32
+            .set FULL, 0xffffffff - (1 << 32)
+        .else
+            .set FULL, 0xffff
+        .endif
+            cmp rdx, W
+            jb 7f
+            xor ecx, ecx
+            pair
+            jnz 5f
+            lea r8, [rdx - W]
+        .rept 3
+            add rcx, W
+            cmp rcx, r8
+            jae 3f
+            pair
+            jnz 5f
+        .endr
+            add rcx, W
+            lea r9, [rdx - 4 * W]
+            cmp rcx, r9
+            jae 2f
+            lea eax, [rdi + rcx]
+            and eax, W - 1
+            sub rcx, rax
+            .balign 32
+        1:
+            load 1, [rdi + rcx]
+            against 1, [rsi + rcx]
+            load 2, [rdi + rcx + W]
+            against 2, [rsi + rcx + W]
+            load 3, [rdi + rcx + 2 * W]
+            against 3, [rsi + rcx + 2 * W]
+            load 4, [rdi + rcx + 3 * W]
+            against 4, [rsi + rcx + 3 * W]
+            least 1, 2
+            least 3, 4
+            least 1, 3
+            gather eax, 1
+            sub eax, FULL
+            jnz 6f
+            add rcx, 4 * W
+            cmp rcx, r9
+            jb 1b
+        2:
+            cmp rcx, r8
+            jae 3f
+            pair
+            jnz 5f
+            add rcx, W
+            jmp 2b
+        3:
+            mov rcx, r8
+            pair
+            jz 9f
+            jmp 5f
+        6:
+            pair
+            jnz 5f
+            add rcx, W
+            jmp 6b
+        5:
+            bsf eax, eax
+            add rcx, rax
+            movzx eax, byte [rdi + rcx]
+            movzx ecx, byte [rsi + rcx]
+            sub eax, ecx
+            jmp 9f
+        7:
+            // Fewer bytes than a vector has: one is read all the same,
+            // where it stays in the page, and what lies behind them does
+            // not count.
+            test edx, edx
+            jz 0f
+            mov eax, edi
+            and eax, 4095
+            cmp eax, 4096 - W
+            ja 3f
+            mov eax, esi
+            and eax, 4095
+            cmp eax, 4096 - W
+            ja 3f
+            load 1, [rdi]
+            against 1, [rsi]
+            gather eax, 1
+            sub eax, FULL
+            jz 9f
+            bsf ecx, eax
+            cmp ecx, edx
+            jae 0f
+            movzx eax, byte [rdi + rcx]
+            movzx ecx, byte [rsi + rcx]
+            sub eax, ecx
+            jmp 9f
+        0:
+            xor eax, eax
+            jmp 9f
+        3:
+        .if W == 32
+            cmp edx, 16
+            jb 4f
+            xor ecx, ecx
+            movdqu xmm1, [rdi]
+            movdqu xmm2, [rsi]
+            pcmpeqb xmm1, xmm2
+            pmovmskb eax, xmm1
+            sub eax, 0xffff
+            jnz 5b
+            lea rcx, [rdx - 16]
+            movdqu xmm1, [rdi + rcx]
+            movdqu xmm2, [rsi + rcx]
+            pcmpeqb xmm1, xmm2
+            pmovmskb eax, xmm1
+            sub eax, 0xffff
+            jnz 5b
+            jmp 9f
+        4:
+        .endif
+            // Words, the first byte the highest.
+            cmp edx, 8
+            jb 1f
+            mov rax, [rdi]
+            mov rcx, [rsi]
+            cmp rax, rcx
+            jne 8f
+            mov rax, [rdi + rdx - 8]
+            mov rcx, [rsi + rdx - 8]
+            cmp rax, rcx
+            jne 8f
+            xor eax, eax
+            jmp 9f
+        1:
+            cmp edx, 4
+            jb 2f
+            mov eax, [rdi]
+            mov ecx, [rsi]
+            cmp eax, ecx
+            jne 8f
+            mov eax, [rdi + rdx - 4]
+            mov ecx, [rsi + rdx - 4]
+            cmp eax, ecx
+            jne 8f
+            xor eax, eax
+            jmp 9f
+        2:
+            movzx eax, byte [rdi]
+            movzx ecx, byte [rsi]
+            sub eax, ecx
+            jnz 9f
+            mov r8d, edx
+            shr r8d, 1
+            movzx eax, byte [rdi + r8]
+            movzx ecx, byte [rsi + r8]
+            sub eax, ecx
+            jnz 9f
+            movzx eax, byte [rdi + rdx - 1]
+            movzx ecx, byte [rsi + rdx - 1]
+            sub eax, ecx
+            jmp 9f
+        8:
+            bswap rax
+            bswap rcx
+            cmp rax, rcx
+            sbb eax, eax
+            or eax, 1
+        9:
+            finish
+        .endm
+        "
+
+pub inline fn compareHere(first: usize, second: usize, count: usize) -> i32 {
+    return unsafe { @asm(i32, STEPS, COMPARE, EITHER,
+        .first = in(rdi, first), .second = in(rsi, second), .count = in(rdx, count), .order = out(rax),
+        .UNIT = const(1), .machine = symbol(machine), .HAS_AVX2 = const(HAS_AVX2), features(avx2),
+        clobber(rcx, r8, r9, xmm1, xmm2, xmm3, xmm4, xmm15)) }
+}
+
+pub noinline fn compare(first: usize, second: usize, count: usize) -> i32 { return compareHere(first, second, count) }
+
+// What FOLD takes of a byte: A to Z come to lie at the bottom of the
+// signed bytes, below the second row, and get the third row's bit.
+const FOLDING = [96]u8{
+    63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63,
+    63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63,
+    154, 154, 154, 154, 154, 154, 154, 154, 154, 154, 154, 154, 154, 154, 154, 154,
+    154, 154, 154, 154, 154, 154, 154, 154, 154, 154, 154, 154, 154, 154, 154, 154,
+    32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32,
+    32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32 }
+
+// Two texts, with BOUND `count` bytes of them at most, with FOLD A to Z
+// taken for a to z: the difference of the first two bytes that differ.
+//
+// The first vectors where the texts begin, if both stay in their pages
+// (else byte by byte until they do); then the first text by whole
+// vectors, four at once while the second stays in its page. Where a
+// vector of the second would leave its page, first the bytes before the
+// page's end, by the vector that ends there: only a text that goes on is
+// read in the next page.
+const COMPARE_TEXTS = "
+        .macro fold n
+        .if {FOLD}
+        .if W == 32
+            vpaddb ymm6, ymm{n}, ymm8
+            vpcmpgtb ymm6, ymm9, ymm6
+            vpand ymm6, ymm6, ymm10
+            vpor ymm{n}, ymm{n}, ymm6
+        .else
+            movdqa xmm6, xmm{n}
+            paddb xmm6, xmm8
+            movdqa xmm7, xmm9
+            pcmpgtb xmm7, xmm6
+            pand xmm7, xmm10
+            por xmm{n}, xmm7
+        .endif
+        .endif
+        .endm
+        .macro fold_byte r
+        .if {FOLD}
+            lea r8d, [{r:64} - 65]
+            cmp r8d, 26
+            sbb r8d, r8d
+            and r8d, 32
+            or {r}, r8d
+        .endif
+        .endm
+        // vector D: 0 where the bytes at `offset` differ or the text ends
+        .macro step d, offset
+            load {d}, [rdi + {offset}]
+            fold {d}
+        .if {FOLD}
+            load 5, [rsi + {offset}]
+            fold 5
+            alike 5, {d}
+        .else
+            equal 5, {d}, [rsi + {offset}]
+        .endif
+            least {d}, 5
+        .endm
+        .macro bits
+            alike 1, 0
+            gather eax, 1
+        .endm
+        .macro body
+            zero 0
+        .if {FOLD}
+            load 8, [{FOLDING}]
+            load 9, [{FOLDING} + 32]
+            load 10, [{FOLDING} + 64]
+        .endif
+        .if {BOUND}
+            test rdx, rdx
+            jz 8f
+        .endif
+        1:
+            mov eax, edi
+            and eax, 4095
+            cmp eax, 4096 - W
+            ja 6f
+            mov eax, esi
+            and eax, 4095
+            cmp eax, 4096 - W
+            ja 6f
+            step 1, 0
+            bits
+            test eax, eax
+            jnz 5f
+            // Three more where they are, if both stay in their pages.
+            mov eax, edi
+            and eax, 4095
+            cmp eax, 4096 - 4 * W
+            ja 0f
+            mov eax, esi
+            and eax, 4095
+            cmp eax, 4096 - 4 * W
+            ja 0f
+        .rept 3
+        .if {BOUND}
+            sub rdx, W
+            jbe 8f
+        .endif
+            add rdi, W
+            add rsi, W
+            step 1, 0
+            bits
+            test eax, eax
+            jnz 5f
+        .endr
+        0:
+        .if {BOUND}
+            cmp rdx, W
+            jbe 8f
+        .endif
+            mov eax, edi
+            and eax, W - 1
+            sub rdi, rax
+            sub rsi, rax
+        .if {BOUND}
+            lea rdx, [rdx + rax - W]
+        .endif
+            add rdi, W
+            add rsi, W
+            .balign 32
+        2:
+            test edi, 4 * W - 1
+            jnz 3f
+            mov ecx, esi
+            and ecx, 4095
+            cmp ecx, 4096 - 4 * W
+            ja 3f
+            step 1, 0
+            step 2, W
+            step 3, (2 * W)
+            step 4, (3 * W)
+            least 1, 2
+            least 3, 4
+            least 1, 3
+            bits
+            test eax, eax
+            jnz 3f
+        .if {BOUND}
+            sub rdx, 4 * W
+            jbe 8f
+        .endif
+            add rdi, 4 * W
+            add rsi, 4 * W
+            jmp 2b
+        3:
+            mov ecx, esi
+            and ecx, 4095
+            cmp ecx, 4096 - W
+            ja 4f
+        7:
+            step 1, 0
+            bits
+            test eax, eax
+            jnz 5f
+        .if {BOUND}
+            sub rdx, W
+            jbe 8f
+        .endif
+            add rdi, W
+            add rsi, W
+            jmp 2b
+        4:
+            sub ecx, 4096 - W
+            neg rcx
+            step 1, rcx
+            neg rcx
+            bits
+            shr eax, cl
+            test eax, eax
+            jnz 5f
+        .if {BOUND}
+            mov r9d, W
+            sub r9, rcx
+            cmp rdx, r9
+            jbe 8f
+        .endif
+            jmp 7b
+        5:
+            bsf ecx, eax
+        .if {BOUND}
+            cmp rcx, rdx
+            jae 8f
+        .endif
+            movzx eax, byte [rdi + rcx]
+            movzx ecx, byte [rsi + rcx]
+            fold_byte eax
+            fold_byte ecx
+            sub eax, ecx
+            jmp 9f
+        6:
+            movzx eax, byte [rdi]
+            movzx ecx, byte [rsi]
+            fold_byte eax
+            fold_byte ecx
+            sub eax, ecx
+            jnz 9f
+            test ecx, ecx
+            jz 8f
+        .if {BOUND}
+            dec rdx
+            jz 8f
+        .endif
+            inc rdi
+            inc rsi
+            jmp 1b
+        8:
+            xor eax, eax
+        9:
+            finish
+        .endm
+        "
+
+pub inline fn compareTextsHere(first: usize, second: usize) -> i32 {
+    return unsafe { @asm(i32, STEPS, COMPARE_TEXTS, EITHER,
+        .first = spent(rdi, first), .second = spent(rsi, second), .order = out(rax),
+        .UNIT = const(1), .FOLD = const(0), .BOUND = const(0), .FOLDING = symbol(FOLDING),
+        .machine = symbol(machine), .HAS_AVX2 = const(HAS_AVX2), features(avx2),
+        clobber(rcx, xmm0, xmm1, xmm2, xmm3, xmm4, xmm5)) }
+}
+
+pub inline fn compareTextsWithinHere(first: usize, second: usize, count: usize) -> i32 {
+    return unsafe { @asm(i32, STEPS, COMPARE_TEXTS, EITHER,
+        .first = spent(rdi, first), .second = spent(rsi, second), .count = spent(rdx, count), .order = out(rax),
+        .UNIT = const(1), .FOLD = const(0), .BOUND = const(1), .FOLDING = symbol(FOLDING),
+        .machine = symbol(machine), .HAS_AVX2 = const(HAS_AVX2), features(avx2),
+        clobber(rcx, r9, xmm0, xmm1, xmm2, xmm3, xmm4, xmm5)) }
+}
+
+pub inline fn compareFoldedHere(first: usize, second: usize) -> i32 {
+    return unsafe { @asm(i32, STEPS, COMPARE_TEXTS, EITHER,
+        .first = spent(rdi, first), .second = spent(rsi, second), .order = out(rax),
+        .UNIT = const(1), .FOLD = const(1), .BOUND = const(0), .FOLDING = symbol(FOLDING),
+        .machine = symbol(machine), .HAS_AVX2 = const(HAS_AVX2), features(avx2),
+        clobber(rcx, r8, xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, xmm9, xmm10)) }
+}
+
+pub inline fn compareFoldedWithinHere(first: usize, second: usize, count: usize) -> i32 {
+    return unsafe { @asm(i32, STEPS, COMPARE_TEXTS, EITHER,
+        .first = spent(rdi, first), .second = spent(rsi, second), .count = spent(rdx, count), .order = out(rax),
+        .UNIT = const(1), .FOLD = const(1), .BOUND = const(1), .FOLDING = symbol(FOLDING),
+        .machine = symbol(machine), .HAS_AVX2 = const(HAS_AVX2), features(avx2),
+        clobber(rcx, r8, r9, xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, xmm9, xmm10)) }
+}
+
+// The first place p in `at` .. `limit` (without it) where p holds `first`
+// and p + `distance` holds `last`; 0 where there is none. (What a search
+// for a text looks at first: its first and its last byte.) The bytes up
+// to `limit` + `distance` are the caller's.
+const FIND_PAIR = "
+        // vector D: ones at the places at `offset` that hold both
+        .macro pairs d, offset
+            equal {d}, 0, [rdi + {offset}]
+            equal 6, 5, [rdi + r8 + {offset}]
+            both {d}, 6
+        .endm
+        .macro look
+            pairs 1, 0
+            gather eax, 1
+        .endm
+        .macro both d, v
+        .if W == 32
+            vpand ymm{d}, ymm{d}, ymm{v}
+        .else
+            pand xmm{d}, xmm{v}
+        .endif
+        .endm
+        .macro body
+            spread 0, {first}
+            spread 5, {last}
+            lea rcx, [rdi + W]
+            cmp rcx, r9
+            ja 3f
+            look
+            test eax, eax
+            jnz 5f
+            mov rdi, rcx
+            .balign 32
+        1:
+            lea rcx, [rdi + 4 * W]
+            cmp rcx, r9
+            ja 8f
+            pairs 1, 0
+            pairs 2, W
+            pairs 3, (2 * W)
+            pairs 4, (3 * W)
+            join 1, 2
+            join 3, 4
+            join 1, 3
+            gather eax, 1
+            test eax, eax
+            jnz 8f
+            mov rdi, rcx
+            jmp 1b
+        8:
+            lea rcx, [rdi + W]
+            cmp rcx, r9
+            ja 3f
+        2:
+            look
+            test eax, eax
+            jnz 5f
+            mov rdi, rcx
+            add rcx, W
+            cmp rcx, r9
+            jbe 2b
+        3:
+            // Fewer places than a vector has: read past them where that
+            // stays in the page.
+            cmp rdi, r9
+            jae 6f
+            mov eax, edi
+            and eax, 4095
+            cmp eax, 4096 - W
+            ja 4f
+            lea eax, [rdi + r8]
+            and eax, 4095
+            cmp eax, 4096 - W
+            ja 4f
+            look
+            test eax, eax
+            jz 6f
+        5:
+            bsf eax, eax
+            add rax, rdi
+            cmp rax, r9
+            jb 9f
+            jmp 6f
+        4:
+            movzx eax, byte [rdi]
+            cmp al, {first:8}
+            jne 7f
+            movzx eax, byte [rdi + r8]
+            cmp al, {last:8}
+            jne 7f
+            mov rax, rdi
+            jmp 9f
+        7:
+            inc rdi
+            cmp rdi, r9
+            jb 4b
+        6:
+            xor eax, eax
+        9:
+            finish
+        .endm
+        "
+
+pub noinline fn findPair(at: usize, limit: usize, first: u32, last: u32, distance: usize) -> usize {
+    return unsafe { @asm(usize, STEPS, FIND_PAIR, EITHER,
+        .at = spent(rdi, at), .limit = in(r9, limit), .first = in(rsi, first), .last = in(rdx, last), .distance = in(r8, distance),
+        .place = out(rax), .UNIT = const(1), .machine = symbol(machine), .HAS_AVX2 = const(HAS_AVX2), features(avx2),
+        clobber(rcx, xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6)) }
+}
+
+// A set of bytes, as two tables of sixteen: byte b is in it when
+// low[b & 15] has bit b >> 4 (b below 128), or high[b & 15] bit
+// (b >> 4) - 8.
+pub const Set = struct { low: [16]u8, high: [16]u8 }
+
+// The bit of a byte's upper half, and the masks that take the halves.
+const HALVES = [48]u8{
+    1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128,
+    15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15,
+    128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128 }
+
+// The bytes of the text before the first that is in the set (INSIDE 1),
+// or before the first that is not (INSIDE 0). A set of the first kind has
+// the 0 in it, one of the second has not: the text's end stops either.
+// Only with AVX2.
+const SPAN = "
+        // eax: a bit for each byte of the vector at A that stops
+        .macro stops address
+            vmovdqu ymm0, {address}
+            vpshufb ymm1, ymm3, ymm0
+            vpxor ymm2, ymm0, ymm7
+            vpshufb ymm2, ymm4, ymm2
+            vpor ymm1, ymm1, ymm2
+            vpsrlw ymm0, ymm0, 4
+            vpand ymm0, ymm0, ymm6
+            vpshufb ymm0, ymm5, ymm0
+            vpand ymm1, ymm1, ymm0
+            vpcmpeqb ymm1, ymm1, ymm0
+            vpmovmskb eax, ymm1
+        .if {INSIDE} == 0
+            not eax
+        .endif
+        .endm
+            vbroadcasti128 ymm3, [rsi]
+            vbroadcasti128 ymm4, [rsi + 16]
+            vbroadcasti128 ymm5, [{HALVES}]
+            vbroadcasti128 ymm6, [{HALVES} + 16]
+            vbroadcasti128 ymm7, [{HALVES} + 32]
+            mov rdx, rdi
+            mov eax, edi
+            and eax, 4095
+            cmp eax, 4096 - 32
+            ja crossing
+            stops [rdx]
+            test eax, eax
+            jnz found
+        whole:
+            and rdx, -32
+            .balign 32
+        next:
+            add rdx, 32
+            stops [rdx]
+            test eax, eax
+            jz next
+        found:
+            bsf eax, eax
+            add rax, rdx
+            sub rax, rdi
+            jmp done
+        crossing:
+            and rdx, -32
+            stops [rdx]
+            mov ecx, edi
+            and ecx, 31
+            shr eax, cl
+            test eax, eax
+            jz whole
+            bsf eax, eax
+        done:
+            vzeroupper
+        "
+
+pub inline fn hasSpans() -> bool { return machine & HAS_AVX2 != 0 }
+
+pub noinline fn spanUntil(text: usize, set: *const Set) -> usize {
+    return unsafe { @asm(usize, SPAN, .text = in(rdi, text), .set = in(rsi, set), .count = out(rax),
+        .INSIDE = const(1), .HALVES = symbol(HALVES), features(avx2),
+        clobber(rcx, rdx, xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7)) }
+}
+
+pub noinline fn spanWhile(text: usize, set: *const Set) -> usize {
+    return unsafe { @asm(usize, SPAN, .text = in(rdi, text), .set = in(rsi, set), .count = out(rax),
+        .INSIDE = const(0), .HALVES = symbol(HALVES), features(avx2),
+        clobber(rcx, rdx, xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7)) }
+}
+
+// The same for a set of 15 bytes at most, by the processor's own search
+// (SSE4.2's pcmpistri, there wherever AVX2 is): `few` is said whether it
+// was done, as it is not for a longer set and where the text's or the
+// set's first sixteen bytes leave their page.
+const SPAN_FEW = "
+            mov rax, -1
+            mov ecx, esi
+            and ecx, 4095
+            cmp ecx, 4096 - 16
+            ja done
+            mov ecx, edi
+            and ecx, 4095
+            cmp ecx, 4096 - 16
+            ja done
+            movdqu xmm1, [rsi]
+            pxor xmm0, xmm0
+            movdqa xmm2, xmm1
+            pcmpeqb xmm2, xmm0
+            pmovmskb ecx, xmm2
+            test ecx, ecx
+            jz done
+            mov rdx, rdi
+        .if {INSIDE}
+            pcmpistri xmm1, [rdx], 0
+            jbe found
+            and rdx, -16
+            .balign 16
+        next:
+            add rdx, 16
+            pcmpistri xmm1, [rdx], 0
+            ja next
+        found:
+            jc counted
+            // None of the set before the text's end.
+            movdqu xmm2, [rdx]
+            pcmpeqb xmm2, xmm0
+            pmovmskb ecx, xmm2
+            bsf ecx, ecx
+        counted:
+        .else
+            // (0x10: the first that is none of them.)
+            pcmpistri xmm1, [rdx], 0x10
+            jc found
+            and rdx, -16
+            .balign 16
+        next:
+            add rdx, 16
+            pcmpistri xmm1, [rdx], 0x10
+            jnc next
+        found:
+        .endif
+            lea rax, [rdx + rcx]
+            sub rax, rdi
+        done:
+        "
+
+pub const NOT_FEW: usize = 18446744073709551615
+
+pub inline fn spanUntilFewHere(text: usize, set: usize) -> usize {
+    return unsafe { @asm(usize, SPAN_FEW, .text = in(rdi, text), .set = in(rsi, set), .count = out(rax),
+        .INSIDE = const(1), features(sse4_2), clobber(rcx, rdx, xmm0, xmm1, xmm2)) }
+}
+
+pub inline fn spanWhileFewHere(text: usize, set: usize) -> usize {
+    return unsafe { @asm(usize, SPAN_FEW, .text = in(rdi, text), .set = in(rsi, set), .count = out(rax),
+        .INSIDE = const(0), features(sse4_2), clobber(rcx, rdx, xmm0, xmm1, xmm2)) }
+}
+
+// A text with its 0 to `target`, in one pass; the target, or with END the
+// address of the 0 there. The last vector is the one that ends with the
+// 0, over some bytes again.
+const COPY_TEXT = "
+        .macro store n, address
+        .if W == 32
+            vmovdqu {address}, ymm{n}
+        .else
+            movdqu {address}, xmm{n}
+        .endif
+        .endm
+        // ecx: a bit for each 0 in vector N
+        .macro ends n
+            copied 5, {n}
+            alike 5, 0
+            gather ecx, 5
+        .endm
+        .macro body
+            zero 0
+        .if {END} == 0
+            mov rax, rdi
+        .endif
+            mov ecx, esi
+            and ecx, 4095
+            cmp ecx, 4096 - W
+            ja 6f
+            load 1, [rsi]
+            ends 1
+            test ecx, ecx
+            jnz 5f
+        3:
+            store 1, [rdi]
+            // On to a whole vector of the source.
+            mov rdx, rsi
+            and rdx, W - 1
+            sub rdi, rdx
+            sub rsi, rdx
+            add rdi, W
+            add rsi, W
+        1:
+            test esi, 4 * W - 1
+            jz 2f
+        8:
+            load 1, [rsi]
+            ends 1
+            test ecx, ecx
+            jnz 4f
+            store 1, [rdi]
+            add rsi, W
+            add rdi, W
+            jmp 1b
+            .balign 32
+        2:
+            load 1, [rsi]
+            load 2, [rsi + W]
+            load 3, [rsi + 2 * W]
+            load 4, [rsi + 3 * W]
+            copied 5, 1
+            least 5, 2
+            least 5, 3
+            least 5, 4
+            alike 5, 0
+            gather ecx, 5
+            test ecx, ecx
+            jnz 8b
+            store 1, [rdi]
+            store 2, [rdi + W]
+            store 3, [rdi + 2 * W]
+            store 4, [rdi + 3 * W]
+            add rsi, 4 * W
+            add rdi, 4 * W
+            jmp 2b
+        4:
+            bsf ecx, ecx
+            load 1, [rsi + rcx + 1 - W]
+            store 1, [rdi + rcx + 1 - W]
+        .if {END}
+            lea rax, [rdi + rcx]
+        .endif
+            jmp 9f
+        6:
+            // Up to the page's end first; a text that goes on is read
+            // behind it.
+            mov rdx, rsi
+            and rdx, -W
+            load 1, [rdx]
+            ends 1
+            mov edx, ecx
+            mov ecx, esi
+            and ecx, W - 1
+            shr edx, cl
+            mov ecx, edx
+            test ecx, ecx
+            jnz 5f
+            load 1, [rsi]
+            ends 1
+            test ecx, ecx
+            jz 3b
+        5:
+            // The whole text: a 0 at ecx, below W.
+            bsf ecx, ecx
+        .if {END}
+            lea rax, [rdi + rcx]
+        .endif
+        .if W == 32
+            cmp ecx, 15
+            jbe 0f
+            // (By the wide vectors' instructions: the others wait for their
+            // upper halves, a hundred cycles and more.)
+            vmovdqu xmm1, [rsi]
+            vmovdqu xmm2, [rsi + rcx - 15]
+            vmovdqu [rdi], xmm1
+            vmovdqu [rdi + rcx - 15], xmm2
+            jmp 9f
+        0:
+        .endif
+            cmp ecx, 7
+            jb 0f
+            mov rdx, [rsi]
+            mov r8, [rsi + rcx - 7]
+            mov [rdi], rdx
+            mov [rdi + rcx - 7], r8
+            jmp 9f
+        0:
+            cmp ecx, 3
+            jb 0f
+            mov edx, [rsi]
+            mov r8d, [rsi + rcx - 3]
+            mov [rdi], edx
+            mov [rdi + rcx - 3], r8d
+            jmp 9f
+        0:
+            test ecx, ecx
+            jz 0f
+            movzx edx, word [rsi]
+            mov [rdi], dx
+        0:
+            mov byte [rdi + rcx], 0
+            jmp 9f
+        9:
+            finish
+        .endm
+        "
+
+pub inline fn copyTextHere(target: usize, source: usize) -> usize {
+    return unsafe { @asm(usize, STEPS, COPY_TEXT, EITHER, .target = spent(rdi, target), .source = spent(rsi, source), .result = out(rax),
+        .UNIT = const(1), .END = const(0), .machine = symbol(machine), .HAS_AVX2 = const(HAS_AVX2), features(avx2),
+        clobber(rcx, rdx, r8, xmm0, xmm1, xmm2, xmm3, xmm4, xmm5)) }
+}
+
+pub inline fn copyTextEndHere(target: usize, source: usize) -> usize {
+    return unsafe { @asm(usize, STEPS, COPY_TEXT, EITHER, .target = spent(rdi, target), .source = spent(rsi, source), .result = out(rax),
+        .UNIT = const(1), .END = const(1), .machine = symbol(machine), .HAS_AVX2 = const(HAS_AVX2), features(avx2),
+        clobber(rcx, rdx, r8, xmm0, xmm1, xmm2, xmm3, xmm4, xmm5)) }
+}

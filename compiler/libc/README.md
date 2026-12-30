@@ -87,10 +87,19 @@ and where it goes.
   with `mlx_memory_note(purpose, bytes, reserved, own)` and
   `mlx_memory_change`; `mlx_memory_watched`, `mlx_memory_mark` and
   `mlx_memory_snapshot` are the rest of it (tools/check_leaks_cpp.sh).
-- **`string.mlx`**, **`ctype.mlx`**: the `mem*`/`str*` set (`memcpy`,
-  `memmove` and `memset` of 64 bytes or more as `rep movsb`/`rep stosb`,
-  machine code `sys.installFastMemory` puts on a page at the start:
-  glibc's speed), `strerror` (glibc's texts), `strsignal`, the
+- **`blocks.mlx`**: moving, filling, comparing and searching bytes and
+  C strings, 16 or 32 at a time, in `@asm`. Every loop is written once and
+  assembled for both widths; which one runs is a word `askMachine` fills at
+  the start from `cpuid` and `xgetbv` (AVX2 only where the system saves its
+  registers), and `MLXLIBC_VECTORS=16` in the environment takes the narrow
+  ones. A code that never asks (a plugin built from these files alone) runs
+  the narrow ones. No byte is read past a page a text does not reach into.
+- **`search.mlx`**: a sequence in a longer one, for `memmem` and `strstr`:
+  places where its first and last byte stand are found by vectors and
+  compared; when the compares waste more than the way made, the two-way
+  search takes over, so no input takes quadratic time.
+- **`string.mlx`**, **`ctype.mlx`**: the `mem*`/`str*` set on those two,
+  `strerror` (glibc's texts), `strsignal`, the
   `__ctype_*_loc` tables.
 - **`stdlib.mlx`**, **`bignum.mlx`**: `strtol`/`strtod` (exact, through
   1536-bit integers), `qsort`, `bsearch`, `rand` (glibc's TYPE_3
@@ -262,6 +271,26 @@ program's `__thread` variables included; linked with libmlxc as its
 under the loader; and a C program crashing under it (a store through
 address 8, `abort()`) is reported with its functions and kept in
 `crashes.log`.
+
+## Speed
+
+`tests/bench.c` times the functions one by one, from 1 byte to 1 MiB;
+built once with `gcc -O2 -fno-builtin` it runs on glibc and, unchanged,
+under `libmlxc.so.1 ./bench`, and `tests/bench_table.py OURS GLIBC LIMIT`
+prints the rows of the two outputs that are more than LIMIT times slower.
+
+The sizes at which `memcpy` and `memset` go over to `rep movsb` and
+`rep stosb` are measured (Xeon with ERMS and FSRM, 2.1 GHz, nanoseconds,
+best of two runs; "loop" is 32-byte vectors):
+
+| bytes | move, loop | move, rep | fill, loop | fill, rep |
+|---|---|---|---|---|
+| 512 | 5.5 | 17.2 | 4.3 | 17.3 |
+| 1024 | 8.8 | 18.9 | 6.2 | 16.9 |
+| 2048 | 16.7 | 23.2 | 11.4 | 19.3 |
+| 4096 | 39.9 | 33.4 | 27.7 | 24.4 |
+| 8192 | 66.7 | 58.9 | 48.1 | 42.8 |
+| 1 MiB | 42008 | 37182 | 19680 | 19723 |
 
 ## What a program on mlxlibc gets, and does not yet
 

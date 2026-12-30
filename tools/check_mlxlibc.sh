@@ -7,6 +7,9 @@
 #   - tools/mlxlibc_check.py: the same calls through ctypes into both
 #     libraries answer the same (strings, ctype, malloc, stdlib, unistd,
 #     signals, printf, stdio, time, pthread);
+#   - compiler/libc/tests/blocks.c: memcpy, strlen, strcmp, strstr and
+#     their like at the ends of pages, at every alignment and overlapping,
+#     with the processor's vectors and with those of 16 bytes;
 #   - tools/libm_check.py: libm.so.6 (compiler/libc/libm.mlx, built next
 #     to it) answers as the system's libm does, bit for bit or within a
 #     few ulps;
@@ -119,6 +122,18 @@ chmod +x "$lib"
 timeout 60 env -i "$lib" "$work/mutexcalls" > "$work/mutexcalls_mlx.out" 2>&1 || fail "mutexes: $(tail -3 "$work/mutexcalls_mlx.out")"
 cmp -s "$work/mutexcalls_glibc.out" "$work/mutexcalls_mlx.out" || fail "mutexes: libmlxc prints otherwise (glibc < > mlx): $(diff "$work/mutexcalls_glibc.out" "$work/mutexcalls_mlx.out" | to_end head -8)"
 echo "ok   mutexes: free ones are taken and given back with no system call, by the thread's own id"
+
+# Bytes and texts at page ends, at every alignment, overlapping
+# (compiler/libc/tests/blocks.c): on glibc, and under the loader with the
+# vectors the processor has and with the narrow ones every processor has.
+gcc -O1 -fno-builtin -Wall -Wextra compiler/libc/tests/blocks.c -o "$work/blocks" 2> "$work/gcc.log" || fail "gcc: $(head -5 "$work/gcc.log")"
+[[ ! -s "$work/gcc.log" ]] || fail "gcc warnings: $(head -5 "$work/gcc.log")"
+blocks=$(timeout 60 "$work/blocks" 2>&1) || fail "bytes and texts on glibc: $(tail -3 <<< "$blocks")"
+for vectors in 32 16; do
+    chmod +x "$lib"
+    blocks=$(timeout 60 env -i MLXLIBC_VECTORS=$vectors "$lib" "$work/blocks" 2>&1) || fail "bytes and texts, vectors of $vectors: $(tail -5 <<< "$blocks")"
+done
+echo "ok   bytes and texts: $blocks at page ends, alignments and overlaps, with wide and with narrow vectors"
 
 # The library as the dynamic loader. Run alone it introduces itself.
 chmod +x "$lib"
