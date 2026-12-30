@@ -299,7 +299,10 @@ kernel unpacks only the chunks that are read or run.
   page before it, whose frame is free again once every processor dropped
   its translations; `exists` where it must not replace anything; no file
   over the break or that stack; and no break raised into a mapping or the
-  loader.
+  loader. And where the kernel places a mapping just where the program
+  unmapped one of its own, the change is over before the call returns:
+  every other processor dropped its translations, and the unmapped frames
+  went back.
 - `tests/931_kernel_memory_threads_runtime.mlx`: the memory calls and page
   faults from eight processors at once, through the kernel's trap path.
   Threads of the host stand for the processors, each with a cache of

@@ -924,7 +924,9 @@ call, and a call that has done part of its work cannot be made again. So:
 - Where `prepare` or that path would give the kernel a new or wider
   translation of a page with an incomplete item (it backs a held page; it
   writes a page whose break or narrowing is pending; its own break makes
-  an item), it **completes the item in place**: it spins, under the lock,
+  an item), and where it places a mapping above the last one just where the
+  program had put one of its own and dropped it (`Process.aboveLast`), it
+  **completes the item in place**: it spins, under the lock,
   until every processor in T has answered, then reaps and goes on. This is
   the one place a processor waits for others while it holds the lock. It
   ends: every processor in T is in user mode with interrupts on, or in
