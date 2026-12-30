@@ -55,6 +55,7 @@
 //     purpose <TAB> 0 | 1 its own pages <TAB> bytes <TAB> reserved <TAB> times noted <TAB> name <TAB> function
 //     name <TAB> address (hex) <TAB> function
 //     cut <TAB> what <TAB> count <TAB> bytes
+//     took <TAB> nanoseconds the snapshot before this one took
 //
 // A mapping is one a program asked the system for itself (the C library's
 // mmap tells noteMapped, with the functions that asked). A purpose is what
@@ -152,6 +153,12 @@ var describer: ?debug.Describe = null
 // (std.crash's describeForSnapshot reads the process's mappings once for
 // each namingSerial, not once an address); null: `describer`.
 var snapshotDescriber: ?debug.Describe = null
+// Called after a snapshot that named functions: what the naming keeps for
+// the next address (a program file mapped, its functions sorted) is given
+// back, so that the watch does not hold a large program's symbols in
+// memory between snapshots.
+pub const AfterNames = fn() -> void
+var afterNames: ?AfterNames = null
 var naming: usize = 0
 // The lock word of the mark and the snapshots (0 free, 1 held, 2 held and
 // waited for): a snapshot from afterNote or tick that finds it held is
@@ -168,8 +175,9 @@ pub fn describeWith(describe: debug.Describe) -> void {
     if watching == WATCHING { state.describe = describe }
 }
 
-pub fn describeSnapshotsWith(describe: debug.Describe) -> void {
+pub fn describeSnapshotsWith(describe: debug.Describe, after: AfterNames) -> void {
     snapshotDescriber = describe
+    afterNames = after
 }
 
 // Counts the snapshots and reports: what is named under one number may be
@@ -396,7 +404,13 @@ pub fn lookTick() -> void {
 fn onMainThread() -> bool {
     const frame = @frameAddress()
     const main = turns.mainFrame()
-    return main != 0 && frame + 67108864 >= main && frame <= main + 67108864
+    // (No arena, so no frame noted: the C library's copy in a C program.)
+    if main == 0 { return turns.isMainThread() }
+    if frame + 67108864 >= main && frame <= main + 67108864 { return true }
+    // (A frame was noted, and this one is far from it: the main thread on
+    // another stack than the one it located the arena from, as a C
+    // program's main is whose start ran on the loader's.)
+    return turns.isMainThread()
 }
 
 // The places of the blocks in the live segment: a stack's hash, the
@@ -538,7 +552,8 @@ const COUNTS_AT: usize = STACKS_AT + PLACES * DEPTH * 8
 const NAMES_AT: usize = TABLES_AT + COUNTS_AT + PLACES * 8 * 5
 const NAME_VALUES_AT: usize = NAMES_AT + NAME_SLOTS * 8
 const NAME_TEXT_AT: usize = NAME_VALUES_AT + NAME_SLOTS * 8
-const BUFFERS_SIZE: usize = NAME_TEXT_AT + NAME_TEXT
+const SORT_AT: usize = NAME_TEXT_AT + NAME_TEXT
+const BUFFERS_SIZE: usize = SORT_AT + (PLACES + MAPPINGS) * DEPTH * 8
 
 var buffers: usize = 0
 // The snapshot's file (and, past its end, PATH.part), and the process it
@@ -558,6 +573,7 @@ var namesLost: usize = 0
 // what the last one took, so that a program with a million blocks spends a
 // twentieth of its time on them at most.
 var snapshotGap: usize = 1000000000
+var lastTook: usize = 0
 // The GPU's allocations and frees at the last snapshot.
 var gpuChanges: usize = 0
 
@@ -681,6 +697,97 @@ fn nameOf(address: usize, start: *usize) -> usize {
     nameUsed += length
     nameCount += 1
     return length
+}
+
+fn isNamed(address: usize) -> bool {
+    const keys = words(buffers + NAMES_AT)
+    const mask = NAME_SLOTS - 1
+    var slot = (address >> 3) & mask
+    while keys[slot] != 0 {
+        if keys[slot] == address { return true }
+        slot = (slot + 1) & mask
+    }
+    return false
+}
+
+fn sift(list: [*]usize, start: usize, end: usize) -> void {
+    var root = start
+    while root * 2 + 1 < end {
+        var child = root * 2 + 1
+        if child + 1 < end && list[child] < list[child + 1] { child += 1 }
+        if list[root] >= list[child] { return }
+        const held = list[root]
+        list[root] = list[child]
+        list[child] = held
+        root = child
+    }
+}
+
+fn sortWords(list: [*]usize, count: usize) -> void {
+    if count < 2 { return }
+    var start = count / 2
+    while start > 0 {
+        start -= 1
+        sift(list, start, count)
+    }
+    var end = count - 1
+    while end > 0 {
+        const held = list[0]
+        list[0] = list[end]
+        list[end] = held
+        sift(list, 0, end)
+        end -= 1
+    }
+}
+
+// Names the functions of the places and the mappings that have no name
+// yet, in the order of their addresses. std.crash keeps one program
+// file's functions sorted at a time and a stack goes through several
+// files: named as the stacks come, a browser's first snapshot would sort
+// its four million symbols once a stack.
+fn nameAhead(stacks: [*]const usize, place_count: usize) -> void {
+    const list = words(buffers + SORT_AT)
+    var count: usize = 0
+    var place: usize = 0
+    while place < place_count {
+        var depth: usize = 0
+        while depth < DEPTH && stacks[place * DEPTH + depth] != 0 {
+            if !isNamed(stacks[place * DEPTH + depth]) {
+                list[count] = stacks[place * DEPTH + depth]
+                count += 1
+            }
+            depth += 1
+        }
+        place += 1
+    }
+    if mappings != 0 {
+        lockMappings()
+        var index: usize = 0
+        while index < mappingCount {
+            const frames = words(@intFromPtr(mappingAt(index)) + 32)
+            var depth: usize = 0
+            while depth < DEPTH && frames[depth] != 0 {
+                if !isNamed(frames[depth]) {
+                    list[count] = frames[depth]
+                    count += 1
+                }
+                depth += 1
+            }
+            index += 1
+        }
+        unlockMappings()
+    }
+    sortWords(list, count)
+    var at: usize = 0
+    var last: usize = 0
+    while at < count {
+        if list[at] != last {
+            var start: usize = 0
+            _ = nameOf(list[at], &start)
+            last = list[at]
+        }
+        at += 1
+    }
 }
 
 fn holds(text: []const u8, part: []const u8) -> bool {
@@ -867,6 +974,8 @@ fn snapshotHeld() -> void {
     }
     diagnostics.put(out, &length, "\n")
     // The places, their functions named.
+    const named_before = nameCount
+    nameAhead(stacks, place_count)
     const by_reference = place_count > INLINE_PLACES
     var place: usize = 0
     var unwritten: usize = 0
@@ -897,9 +1006,24 @@ fn snapshotHeld() -> void {
     putCut(out, &length, "names", namesLost, 0)
     putCut(out, &length, "mappings", mappingsLost, 0)
     if diagnostics.gpuNoted() && length + 65536 < OUT_SIZE { length = gpuLines(out, length, blocks_out, &blocks_length) }
+    // What the snapshot before this one took (its own time is not known
+    // until it is written).
+    if lastTook != 0 && length + 64 < OUT_SIZE {
+        diagnostics.put(out, &length, "took\t")
+        diagnostics.putNumber(out, &length, lastTook)
+        diagnostics.put(out, &length, "\n")
+    }
     writeSnapshot(out, length, blocks_out, blocks_length)
+    if afterNames != null && nameCount != named_before { afterNames.?() }
     const took = nowNs() - began
-    snapshotGap = if took * 20 > 1000000000 { took * 20 } else { 1000000000 }
+    lastTook = took
+    // The next one after five times as long, a second at least: a watch
+    // takes a sixth of the main thread at most. Fifteen seconds at most:
+    // the first snapshot of a large program names every function once and
+    // takes far longer than those after it.
+    snapshotGap = took * 5
+    if snapshotGap < 1000000000 { snapshotGap = 1000000000 }
+    if snapshotGap > 15000000000 { snapshotGap = 15000000000 }
 }
 
 // ---------------------------------------------------------------------------
