@@ -556,7 +556,8 @@ memory outlives the function. The last is `for item in items { ... return
 
 It is the same however the address goes back: through another local, in a
 struct's field, a tuple, an optional or an error union, or out of a call
-that hands back what it was given or what lies in a struct it was given. A local array written out as a literal,
+that hands back what it was given or what lies in a struct it was given
+(`return try Reader.init(&x)`). A local array written out as a literal,
 and every `var` of a struct or an array, are not in the frame, and views
 of them may be returned (`tests/985_returned_addresses_runtime.mlx`).
 
