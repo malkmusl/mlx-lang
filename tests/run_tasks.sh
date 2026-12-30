@@ -46,6 +46,9 @@
 #     brixOS without a word;
 #   - thread_forked: a forked child that waits for its parent's Safe Thread
 #     ends with a report;
+#   - work_forked: a forked child of a program with work beside its loop
+#     (std.task's Works) leaves or cancels it and goes on; one that closes
+#     the works ends with a report;
 #   - thread_std_reach, and task_std_libraries for what a task calls:
 #     compiled for both systems without a word, and `--report=threads` has
 #     no place of std's for them;
@@ -348,6 +351,7 @@ refused e7006_capture_given_view
 refused e7006_result_local
 refused e7006_map_nonplain
 refused e7006_borrow_inside_extent
+refused e7006_work_beside_captures
 refused e7006_view_with_scope
 refused e6008_view_with_scope
 # (A program's own module at a path that ends as std.task's does, with a
@@ -413,6 +417,7 @@ in_std() {
 }
 
 refused e7008_task_global
+refused e7008_work_beside_reach
 refused e7008_threadlocal_address
 refused e7008_hook_variable
 refused e7008_reduce_combine
@@ -595,6 +600,16 @@ for level in -O0 -O2 -O3; do
         pass "thread_forked $level: a child that joins one, and one that ends its scope, end with the report"
     else
         fail "thread_forked $level exited $status and said: $(head -c 900 "$work/said")"
+    fi
+done
+for level in -O0 -O2 -O3; do
+    if ! built work_forked "$level"; then continue; fi
+    status=0
+    timeout 60 "$work/work_forked$level" > "$work/said" 2>&1 || status=$?
+    if [[ $status -eq 13 && $(grep -c 'failed: std.task: a forked child waits for a task that ran on another thread of its parent' "$work/said") -eq 1 ]]; then
+        pass "work_forked $level: work beside a loop in a program that forks: a child that leaves it or cancels it goes on, one that closes the works ends with the report, the parent has its value"
+    else
+        fail "work_forked $level exited $status and said: $(head -c 900 "$work/said")"
     fi
 done
 traps thread_joined_twice_trap "std.thread: a thread was joined that had been joined already"

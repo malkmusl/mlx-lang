@@ -328,6 +328,48 @@ again, so the desktop does not hold the window above the room there is.
 check row, segments and a button, from one source on Android and on the
 desktop; control is one on Wayland.
 
+## Work beside the window
+
+What takes long (a directory read, a picture decoded, a search) runs in
+tasks beside the window's loop, and the loop takes what they made:
+`std.ui.work` and `std.task`'s `Works` and `Work(T)`
+([`memory-and-concurrency.md`](memory-and-concurrency.md), "Work beside a
+loop", has the example and the rules).
+
+```mlx
+const work = @import("std.ui.work")
+
+work.attend(state.*.host, state.*.works.wake())   // once: EVENT_WORK from here on
+...
+if kind == app.EVENT_WORK { /* take from each Work(T) while it has a value, then its takeEnd() */ }
+if kind == app.EVENT_CLOSED { work.close(state.*.host, state.*.works.wake()) }
+```
+
+`EVENT_WORK` (`std.ui.app`) comes when work posted something or ended;
+many posts before the loop wakes are one event. The loop sleeps as it
+did, on one handle more, and only in a program that attends: the hosts
+know nothing of tasks (`watchWork` takes two functions and a token), and
+`std.ui.work` is the one module of std.ui that imports `std.task`. The
+loop asks before each wait what to wait on, so works that were closed by
+their own `close` and spawned on again are attended still, and works
+nothing was spawned on cost a call a turn and no descriptor. The state
+that holds the works stays where it is (on the heap, as the state of
+every std.ui program) until `work.close`, which a window that goes
+calls before its state does.
+
+On Android std has no threads: a body runs within the call that spawns
+it, and the host asks after each event it hands the app, so the same
+program takes its values in the same handler. A state that holds owners
+(`task.Works`, an `std.owned.List`) cannot give `state.*.host` to
+Android's `redraw`, which hands it on to the system (`MLX-E6007`);
+`examples/work/main.mlx` is therefore the desktop's.
+
+`tools/check_ui_work.sh` runs `examples/work/main.mlx` in a window under
+the Wayland test host: some nine hundred names reach the loop in parts,
+works closed by their own `close` deliver the next reading too, clicks
+that ask again show the newest reading alone, and a window closed while
+its work waits in the kernel for a minute ends at once.
+
 ## Tests
 
 `tests/284_ui_widgets_runtime.mlx` drives the widgets on a CPU canvas as

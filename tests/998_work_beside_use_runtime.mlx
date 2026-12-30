@@ -1,0 +1,320 @@
+// Work beside a loop, as the programs with a window use it (std.task's
+// Works and Work(T); docs/reference/memory-and-concurrency.md, Work beside
+// a loop): the two pieces of slow work the files program has, in the two
+// shapes the interface could have had.
+//
+//   - a large directory is read by a task, in parts of sixty-four names,
+//     and the loop shows each part as it comes: every name once, in the
+//     directory's order, the path moved into the task as its owner;
+//   - the user goes on to another directory before the first is read:
+//     nothing of the first is shown after that;
+//   - a picture is decoded by a task and its pixels come back as an
+//     owner: they are the ones the decoder gives on the loop's thread;
+//   - a picture that is none is the work's failure, with its error;
+//   - the same reading with completion calls (a function and a context
+//     for each kind of result, called by the loop): the same names, with
+//     a place per work still, and an address turned back into the state
+//     where the compiler cannot follow it.
+// Exits 13.
+const std = @import("std")
+const task = @import("std.task")
+const owned = @import("std.owned")
+const shared = @import("std.shared")
+const png = @import("std.png")
+
+const Failure = error { NoDirectory, NoPicture }
+
+const PART: usize = 64
+
+// A part of a listing: names one after the other, each with a NUL.
+const Part = @noncopy(struct {
+    names: owned.List(u8)
+    count: usize
+
+    pub fn deinit(self: *Self) -> void { self.*.names.deinit() }
+})
+
+// The names of the directory at `path` (NUL-terminated), posted in parts.
+fn list(path: *const owned.List(u8), out: *const task.Port(Part)) -> !void {
+    const directory = std.fs.open(path.*.items().pointer, std.fs.READ_ONLY | std.fs.DIRECTORY, 0)
+    if directory.descriptor < 0 { return Failure.NoDirectory }
+    defer { _ = std.fs.close(directory) }
+    var buffer: [16384]u8 = undefined
+    var reader = std.fs.entries(directory, &buffer, 16384)
+    var entry: std.fs.Entry = undefined
+    var part = Part.{ .names = owned.List(u8).init(shared.heap), .count = 0 }
+    while std.fs.nextEntry(&reader, &entry) {
+        if std.fs.isDotName(entry.name) { continue }
+        var at: usize = 0
+        while at <= entry.name.length {
+            try part.names.append(if at < entry.name.length { entry.name.pointer[at] } else { 0 })
+            at += 1
+        }
+        part.count += 1
+        if part.count == PART {
+            // (Where the user went on meanwhile this is Error.Cancelled,
+            // and the directory is closed on the way out.)
+            try out.post(@move(part))
+            part = Part.{ .names = owned.List(u8).init(shared.heap), .count = 0 }
+        }
+    }
+    if part.count > 0 { try out.post(@move(part)) }
+}
+
+// The same on the loop's thread: what the listing has to be.
+fn listHere(path: []const u8, sum: *u64) -> usize {
+    const directory = std.fs.open(path.pointer, std.fs.READ_ONLY | std.fs.DIRECTORY, 0)
+    if directory.descriptor < 0 { return 0 }
+    var buffer: [16384]u8 = undefined
+    var reader = std.fs.entries(directory, &buffer, 16384)
+    var entry: std.fs.Entry = undefined
+    var count: usize = 0
+    while std.fs.nextEntry(&reader, &entry) {
+        if std.fs.isDotName(entry.name) { continue }
+        var at: usize = 0
+        while at < entry.name.length {
+            sum.* = sum.* *% 31 +% @intCast(u64, entry.name.pointer[at])
+            at += 1
+        }
+        count += 1
+    }
+    _ = std.fs.close(directory)
+    return count
+}
+
+fn pathOf(text: []const u8) -> !owned.List(u8) {
+    var path = owned.List(u8).init(shared.heap)
+    for byte in text { try path.append(byte) }
+    try path.append(0)
+    return @move(path)
+}
+
+// A decoded picture: premultiplied 0xAARRGGBB, `width` in a row.
+const Pixels = @noncopy(struct {
+    words: owned.List(u32)
+    width: usize
+    height: usize
+
+    pub fn deinit(self: *Self) -> void { self.*.words.deinit() }
+})
+
+fn decode(path: *const owned.List(u8)) -> !Pixels {
+    var image: png.Image = undefined
+    // (The decoder keeps what it is given in its image: a copy of the
+    // name, not a view of the owner.)
+    var name: [512]u8 = undefined
+    const text = path.*.items()
+    if text.length > 512 { return Failure.NoPicture }
+    var index: usize = 0
+    while index < text.length {
+        name[index] = text[index]
+        index += 1
+    }
+    if png.loadFile(&image, &name, std.heap.allocator()) != png.Status.ok { return Failure.NoPicture }
+    defer { png.deinit(&image) }
+    var pixels = Pixels.{ .words = owned.List(u32).init(shared.heap), .width = image.width, .height = image.height }
+    var at: usize = 0
+    while at < image.width * image.height {
+        try pixels.words.append(image.pixels[at])
+        // (A large picture: the user closed its view.)
+        if at % 65536 == 0 { try task.checkpoint() }
+        at += 1
+    }
+    return @move(pixels)
+}
+
+// ---------------------------------------------------------------------------
+// The first shape: the loop takes from places.
+
+// A window of the files program: what it shows and the work it has.
+const Window = struct {
+    works: task.Works
+    listing: task.Work(Part)
+    picture: task.Work(Pixels)
+    shown: usize                // names shown
+    sum: u64                    // of their bytes, in their order
+    parts: usize
+    width: usize                // of the picture shown
+    corner: u32
+}
+
+fn open(window: *Window, text: []const u8) -> !void {
+    const path = try pathOf(text)
+    window.*.shown = 0
+    window.*.sum = 0
+    window.*.parts = 0
+    window.*.listing.spawnWith(&window.*.works) |out| { try list(&path, out) }
+}
+
+fn view(window: *Window, text: []const u8) -> !void {
+    const path = try pathOf(text)
+    window.*.picture.spawn(&window.*.works) { return try decode(&path) }
+}
+
+fn show(window: *Window, part: *const Part) -> void {
+    const names = part.*.names.items()
+    for byte in names { if byte != 0 { window.*.sum = window.*.sum *% 31 +% @intCast(u64, byte) } }
+    window.*.shown += part.*.count
+    window.*.parts += 1
+}
+
+// What the window does for EVENT_WORK.
+fn worked(window: *Window) -> void {
+    while window.*.listing.has() {
+        var part = window.*.listing.take()
+        show(window, &part)
+    }
+    if window.*.picture.has() {
+        var pixels = window.*.picture.take()
+        window.*.width = pixels.width
+        window.*.corner = pixels.words.items()[0]
+    }
+}
+
+// The window's loop, until neither work runs (ten seconds at most).
+fn loop(window: *Window) -> bool {
+    const limit = std.time.monotonicNanoseconds() + 10000000000
+    while window.*.listing.state() == task.WorkState.running || window.*.picture.state() == task.WorkState.running {
+        if window.*.works.wait(1000) { worked(window) }
+        if std.time.monotonicNanoseconds() > limit { return false }
+    }
+    worked(window)
+    return true
+}
+
+fn places(window: *Window) -> !u8 {
+    var sum: u64 = 0
+    const tests = listHere("tests\0", &sum)
+    if tests < 500 { return 1 }
+    // The directory and a picture at once.
+    try open(window, "tests")
+    try view(window, "tests/support/png/rgba8.png")
+    if !loop(window) { return 2 }
+    if window.*.listing.state() != task.WorkState.done || window.*.picture.state() != task.WorkState.done { return 3 }
+    if window.*.shown != tests || window.*.sum != sum { return 4 }
+    if window.*.parts != (tests + PART - 1) / PART { return 5 }
+    // The picture is the decoder's.
+    var image: png.Image = undefined
+    if png.loadFile(&image, "tests/support/png/rgba8.png\0".pointer, std.heap.allocator()) != png.Status.ok { return 6 }
+    const same = window.*.width == image.width && window.*.corner == image.pixels[0]
+    png.deinit(&image)
+    if !same { return 7 }
+    // The user goes on before the first is read: the second alone.
+    var other: u64 = 0
+    const sources = listHere("std/src\0", &other)
+    if sources == 0 { return 8 }
+    var round: usize = 0
+    while round < 20 {
+        try open(window, "tests")
+        try open(window, "std/src")
+        if !loop(window) { return 9 }
+        if window.*.shown != sources || window.*.sum != other { return 10 }
+        round += 1
+    }
+    // What is none: the work's failure, by its name.
+    try view(window, "tests/support/png/make_pngs.py")
+    try open(window, "tests/no-such-directory")
+    if !loop(window) { return 11 }
+    if window.*.picture.state() != task.WorkState.failed || window.*.listing.state() != task.WorkState.failed { return 12 }
+    var named: u8 = 0
+    const picture: !void = window.*.picture.failure()
+    match picture {
+        Failure.NoPicture => { named += 1 }
+        else => {}
+    }
+    const listing: !void = window.*.listing.failure()
+    match listing {
+        Failure.NoDirectory => { named += 1 }
+        else => {}
+    }
+    if named != 2 || window.*.shown != 0 { return 13 }
+    // The window closes with a directory half read, and gives its
+    // places up.
+    try open(window, "tests")
+    window.*.works.close()
+    window.*.listing.cancel()
+    window.*.picture.cancel()
+    return 0
+}
+
+// ---------------------------------------------------------------------------
+// The second shape: completion calls. The loop calls a function for each
+// result; who gave the function gave a context with it, a number that the
+// function turns back into its state. (The part is the function's from
+// there: a view of it cannot be given to a function that is a value, the
+// compiler does not see what such a function keeps.)
+
+const Completion = fn(context: usize, part: Part) -> void
+
+const Calls = struct {
+    works: task.Works
+    // (A place for each work all the same: to cancel it, and for the
+    // newest to win.)
+    listing: task.Work(Part)
+    call: Completion
+    context: usize
+}
+
+fn callsOpen(calls: *Calls, text: []const u8, call: Completion, context: usize) -> !void {
+    const path = try pathOf(text)
+    calls.*.call = call
+    calls.*.context = context
+    calls.*.listing.spawnWith(&calls.*.works) |out| { try list(&path, out) }
+}
+
+// What the loop does for EVENT_WORK.
+fn callsWorked(calls: *Calls) -> void {
+    while calls.*.listing.has() {
+        var part = calls.*.listing.take()
+        calls.*.call(calls.*.context, @move(part))
+    }
+}
+
+const Shown = struct {
+    count: usize
+    sum: u64
+}
+
+fn showPart(context: usize, given: Part) -> void {
+    var part = @move(given)
+    // (Nothing says that `context` is a Shown, or that it is there still.)
+    const shown = unsafe { @ptrFromInt(*Shown, context) }
+    for byte in part.names.items() { if byte != 0 { shown.*.sum = shown.*.sum *% 31 +% @intCast(u64, byte) } }
+    shown.*.count += part.count
+}
+
+fn completions(calls: *Calls) -> !u8 {
+    var sum: u64 = 0
+    const tests = listHere("tests\0", &sum)
+    var shown = Shown.{ .count = 0, .sum = 0 }
+    try callsOpen(calls, "tests", showPart, @intFromPtr(&shown))
+    const limit = std.time.monotonicNanoseconds() + 10000000000
+    while calls.*.listing.state() == task.WorkState.running {
+        if calls.*.works.wait(1000) { callsWorked(calls) }
+        if std.time.monotonicNanoseconds() > limit { return 1 }
+    }
+    callsWorked(calls)
+    if shown.count != tests || shown.sum != sum { return 2 }
+    calls.*.works.close()
+    calls.*.listing.cancel()
+    return 0
+}
+
+fn first(window: *Window, status: *u8) -> !void { status.* = try places(window) }
+
+fn second(calls: *Calls, status: *u8) -> !void { status.* = try completions(calls) }
+
+fn nothing(context: usize, given: Part) -> void { var part = @move(given) }
+
+pub fn main() -> u8 {
+    var window = Window.{ .works = task.Works.init(), .listing = task.Work(Part).init(), .picture = task.Work(Pixels).init(), .shown = 0, .sum = 0, .parts = 0, .width = 0, .corner = 0 }
+    // (99: an error of the test's own, no memory or no path.)
+    var status: u8 = 99
+    @discardError(first(&window, &status))
+    if status != 0 { return 20 + status }
+    var calls = Calls.{ .works = task.Works.init(), .listing = task.Work(Part).init(), .call = nothing, .context = 0 }
+    status = 99
+    @discardError(second(&calls, &status))
+    if status != 0 { return 40 + status }
+    return 13
+}
