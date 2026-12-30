@@ -8099,7 +8099,7 @@ F0 to F3 are in the kernel: a page is cleared by words, frames come
 from a stock for each processor, a hold that changes a space claims it,
 and a program's first touch of anonymous memory is made without the
 kernel's lock (`faults.mlx`), sixteen pages a fault. `system_info` has
-six words for it and `sysinfo` a line.
+five words for it and `sysinfo` a line.
 
 - **Measured** (QEMU, four processors on a shared host of four; no real
   machine): pages first touched a second, one thread 82,700 to 348,900,
@@ -8118,9 +8118,10 @@ six words for it and `sysinfo` a line.
   program's first touches, when another thread of it maps or unmaps at
   that moment or an unmap waits for other processors. Copy-on-write
   breaks were none of them, so step F5 is not built.
-- **What costs more**: a call that changes a space, 190 to 270
-  instructions (a tenth of a one-page map); a first write to a one-page
-  mapping, 420 against the kernel with the clearing alone.
+- **What costs more**: a call that changes a space, 163 to 250
+  instructions (a tenth of a one-page map; 117 to 204 since the last
+  reading, below); a first write to a one-page mapping, 420 against
+  the kernel with the clearing alone.
 - **Read for races** (the same day; `FAULTS.md`, 10.6): no race found
   in the kernel. Test 931 failed by chance since these faults run
   beside its audit (5 of 14 runs on a loaded host; the audit's
@@ -8131,6 +8132,27 @@ six words for it and `sysinfo` a line.
   space, a claim that outlasts an entry inside its hold, the claims of
   `mmapAt` and `brk`); `tests/940_kernel_fault_schedules_runtime.mlx`
   notices each now.
+- **Read as a whole** (the same day; `FAULTS.md`, 10.7). A fault
+  without the lock no longer goes to the lock because some change of
+  the space waits for other processors: the entry says what the count
+  of changes said, and that look was nineteen in twenty of the faults
+  that still took the lock (2,947 to 3,158 a run of the bench before,
+  29 to 115 after, nearly all for a claim; the lock held for faults
+  2.5 to 3.0 x 10^9 cycles before, 0.09 to 0.52 after). The claim
+  reads the loaded set's four words written out: 46 instructions of
+  every call that changes a space back (a map of one page 2,255 for
+  the trunk's 2,106). Measured again on a host with a load of 9 to 17:
+  four threads make 0.90 of one thread's pages (0.67 as handed over,
+  0.44 for the trunk), four processes 1.1; **not the 1.35 written
+  above, and not more than one thread**. On that host four threads of
+  `wake`, which takes no lock at all, made 1.1 to 1.2 times one
+  thread's calls where they made 3.5 times on a quiet one, so the
+  host bounds these figures and the aim of 2.5 is neither reached nor
+  refuted. `wake`, `clock` and `pair` are the trunk's (22 to 25
+  samples each). Of the system's checks, costs, regions, session,
+  crash and libc pass; `check_brix.sh`, `check_brix_unpack.sh` and
+  `check_brix_handles.sh` stop where they stop with the trunk's
+  kernel.
 
 ### 4.5 Phases D and E (steps 30 to 34)
 

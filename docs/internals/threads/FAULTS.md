@@ -1193,7 +1193,10 @@ Built on 2026-12-30 in the order of section 7: F0 (`bytes.mlx`), F1
 `Process.claim`), F3 (`faults.mlx`, `Space.makeUnlocked`, `trap.mlx`,
 `counters.mlx`, `native/system.mlx`). F5 is not built: 10.3 says why.
 Sections 2 to 8 stand as the design; where the code differs, this
-section says how and why, and it is the code that holds.
+section says how and why, and it is the code that holds. 10.7 is the
+last reading before the trunk: what it measured, and the two things it
+changed (a change that waits no longer turns a fault away, 10.1's 7;
+the claim's look at the loaded set).
 
 ### 10.1 Where the design was changed
 
@@ -1232,10 +1235,13 @@ section says how and why, and it is the code that holds.
    12,000 to 15,000 and `touch` with four threads did not rise (two
    runs each, in turns); the fault waits for the same hold either way.
    Taken out again.
-7. **The reaper needs no claim, and `changeCount` is the second line**
-   as section 9, 3 has it; built so. Tables are never freed while a
-   space lives (`Space.destroy` alone), which is what lets a walk
-   without G follow them.
+7. **The reaper needs no claim**, as section 9, 3 has it; built so.
+   Tables are never freed while a space lives (`Space.destroy` alone),
+   which is what lets a walk without G follow them. **`changeCount` as
+   the second line was built and is taken out again** (10.7): a fault
+   without G no longer reads it. Section 2's second condition, 4.2's
+   first step under the mark and rule 8 are not in the code; rule 7 is
+   what holds, alone.
 8. **The claim is where a function writes, not only at the top of a
    call**: `Process.claim()` is the first statement of every function
    of `process.mlx` that writes a space (`releaseMemory`,
@@ -1254,21 +1260,21 @@ section says how and why, and it is the code that holds.
    `drop`, `dropRange`, `breakAt` and `clone` counts a writer that found
    no claim while another processor has the space loaded; 931 and 939
    run with it and fail when the count is not 0.
-10. **The counters are six words, not four**: those that made pages,
+10. **The counters are five words, not four**: those that made pages,
     those that found the page there, those that began so and went with
     the lock, the cycles of the first two, and of the third kind those
-    that met a claim and those that met a change that waits
-    (`system_info` words 318 to 323; the spec's call 52; `sysinfo`'s
-    line "page faults without the kernel's lock"). The last two were
-    added when the first bench asked what the faults with G were.
-    `pageFaults` (word 4) is every fault served, as designed.
+    that met a claim (`system_info` words 318 to 322; the spec's call
+    52; `sysinfo`'s line "page faults without the kernel's lock"). The
+    last was added when the first bench asked what the faults with G
+    were, with a sixth for those that met a change that waits; that one
+    went with the look it counted (10.7). `pageFaults` (word 4) is
+    every fault served, as designed.
 11. **The tests' cases** differ from the list of section 7 in three
     places. `touch-end` ends the process from one of its own threads
     (`process_exit`) while the others touch, not from outside.
     `touch-drop` is part of `touch-unmap`: the same threads touch while
     the caller drops runs of their pages in place, maps and unmaps
-    beside them, so that changes wait; the count of faults that went
-    with the lock for a change is `sysinfo`'s, not a line of the case.
+    beside them, so that changes wait.
     Memory that runs out is tested on the host (931, every third round;
     939's last part), not in `threadtest`: a program that takes all of a
     machine's memory in a check that runs beside others ends them.
@@ -1371,7 +1377,8 @@ until all have ended.)
   whose pages another processor had not let go yet); in two runs two
   thirds were claims, in the third nearly all were waiting changes.
   None was a copy-on-write break. With four processes 4 faults of
-  41,088 took the lock.
+  41,088 took the lock. (The waiting changes turn no fault away any
+  more: 10.7.)
 - `pair`, `wake` and `clock` do not touch a fault. `pair` with two
   threads: 19,284 against 19,368. `wake` and `clock` with one thread
   came out lower in these runs (179,246 against 228,092 and 179,483
@@ -1406,18 +1413,20 @@ words are there.
 
 ### 10.4 What is worse, measured
 
-- A call that changes a space costs 190 to 270 instructions more with
+- A call that changes a space costs 163 to 250 instructions more with
   one processor (map 2,106 to 2,297, unmap 3,056 to 3,219, a fixed map
   2,951 to 3,201): the claim, made at each function that writes. Every
   call costs 18 more (the claim's end at the unlock, the stock's
   owner). `tools/check_brix_costs.sh` holds, 18 instructions below its
   bound at the nearest of its 78 figures (a fixed map among 30,000
   regions); it failed there by 3 before the claim's look at the marks
-  was shortened.
+  was shortened. (10.7 takes 46 of them back: 117 to 204 more than the
+  trunk, and 64 below that bound.)
 - A first write to a mapping of one page costs 420 instructions more
   than without F3, for the hand.
-- A threaded program whose other threads map and unmap all the time has
-  up to a tenth of its first touches behind G still, as 10.3 says.
+- A threaded program whose other threads map and unmap all the time had
+  up to a tenth of its first touches behind G still, as 10.3 says; one
+  to three in a thousand since 10.7.
 - Up to 88 frames a processor rest in its stock; a hand holds up to 19
   for the length of a fault, and free memory as told is short by them.
 - `tools/check_brix_unpack.sh`: two branches of a program now end at
@@ -1438,9 +1447,11 @@ words are there.
   mapping) would take back the 420 instructions; the region is read
   under the mark and the hand is taken before it, so it needs the hand
   given back in part or the region's size guessed.
-- The claim once a call: the 190 to 270 instructions are mostly the
-  calls of `claim` in nested functions, a load and a compare each
-  behind a call the compiler does not fold.
+- The claim's cost: measured in 10.7. It was not the calls of `claim`
+  in nested functions, as this section said first, but the claim's
+  loop over the loaded set's four words (115 instructions); 69 are
+  left of it, 28 of the rest of `claim`, and some 34 of the checks at
+  the unlock and where a space is written.
 - `check_brix_passes.sh`'s figure for a fault, as above.
 
 ### 10.6 The review of the races
@@ -1490,7 +1501,7 @@ above):
 | the claim waits for a mark at all | 938; 940 (check 54) |
 | `mmapAt` claims | **none before**; 940 (check 101) |
 | `brk` claims | **none before**; 931 (check 82), 940 (check 101) |
-| a fault goes to the lock while `changeCount` is not zero | none, and none is owed: the reaper's own rule (it writes only held and present entries, 9.3) is enough, and this one is the second line |
+| a fault goes to the lock while `changeCount` is not zero | none, and none is owed: the reaper's own rule (it writes only held and present entries, 9.3) is enough, and this one is the second line. (Taken out of the kernel for good in 10.7.) |
 | `memory_unmap` claims | none, and none is owed: `removeRange`, which it calls, claims before anything is written |
 | a frame is held by nobody again when the compare-exchange lost | none, and none is owed: the frame stays in the hand, and whoever takes it next writes its count |
 
@@ -1539,6 +1550,170 @@ none failed: the host, not the kernel. `check_brix_smp_many.sh` for 8
 and 16 failed in 5 of 8 starts at its first case, waits of 15 ms that
 must end within 20 ms, which has nothing of a fault in it and passes on
 a quieter host; it passed for 8 and for 16. 64 processors were not run.
+
+### 10.7 The last reading before the trunk
+
+A third reader took the branch as a whole on 2026-12-30: measured again,
+ran the system's own checks, and read the code for what could be
+simpler. Two things changed in the kernel, one word left `system_info`.
+
+**A change that waits turns no fault away any more.** A fault without G
+read `changeCount` and went to the lock while it was not zero (rule 8,
+the second line behind rule 7). With four threads that map, touch and
+unmap, an unmap of one nearly always waits for the other processors, so
+that look sent the first touches of all of them to the lock: 2,864 of
+the 2,947 faults that took the lock in one run of the bench and 3,044
+of 3,158 in the next, of 40,000 to 50,000 faults (10.3 saw them as a
+third to nearly all). The look is gone. What it said, the entry says:
+an unmap in a space that other processors use holds every entry it
+drops until all of them answered, a held entry is not zero, and a fault
+without G writes an entry only by compare-exchange from all zero; who
+lets a complete change go writes held entries and ones that are there
+(rule 7; `reap.mlx` shows that this alone keeps the held frame). An
+entry that is zero has no translation left in any processor. The fault
+with G asks no more either: `Process.changeAt` looks at the entry (held:
+wait; there and not writable: a break or a narrowing), not at the
+change's range, and makes a page at a zero entry beside a waiting
+change as it always did. And no region or break covers a place whose
+change waits unless the pages were dropped in place: a map at a fixed
+place and the break raised wait for the change first, a place given
+back is passed by or its change completed (`mapFixed`, `brk`,
+`fromFreed`, `completeOver`). Tests: 939 has the held entry that is
+never written and the run that ends at one; 931 runs faults without G
+beside changes that wait (5,986 of them in one run, 9,969 faults
+without the lock) and audits every count and frame. The counter of
+faults that met a waiting change (word 323) went with the look: the
+counters are 50 words, `system_info`'s words end at 323, `sysinfo`'s
+line says the claims alone. `faults.on`, a switch nothing wrote, is
+gone too.
+
+**The claim reads the loaded set's words one by one.** 10.5 took the
+claim's cost for the calls of `claim` in nested functions. Measured (a
+copy of the kernel with the claim cut short at two places, under
+`-icount`): the loop over the set's four words, which finds that the
+process runs on this processor alone, was 115 of a map's 195
+instructions over the trunk; the rest of `claim` 28. The words are now
+read once, written out, this processor's bit taken out, and nothing
+left is the end; the walk over the marks, for a space other processors
+use, reads what was read. 69 instructions for the 115. 938 (check 41)
+and 940 (check 54) fail where the short way returns with another
+processor in the set.
+
+**Instructions, one processor** (`tools/check_brix_costs.sh`, the least
+of 64; it passes, no bound touched):
+
+| call | trunk | as handed over | now |
+|---|---|---|---|
+| first write to a fresh page (one-page map) | 6,384 | 3,503 | 3,488 |
+| first write to a fresh 16-page map | 76,747 | 13,383 | 13,368 |
+| copy-on-write break | 10,399 | 6,404 | 6,356 |
+| map of one page | 2,106 | 2,301 | 2,255 |
+| unmap | 3,056 | 3,219 | 3,173 |
+| fixed map among 150 regions | 2,951 | 3,201 | 3,155 |
+| fixed map among 30,000 (bound 3,485) | 3,217 | 3,467 | 3,421 |
+| umask (any call) | 2,052 | 2,070 | 2,070 |
+| spawn | 115,344 | 78,593 | 78,547 |
+| branch | 325,706 | 280,747 | 280,605 |
+
+(10.3's 2,297 for a map was before the review's check in `mmapAt`,
+which costs a load and a branch while it is off: 4.)
+
+**The bench again**, on a worse host than 10.3's: its load was 9 to 17
+on four processors for all of it, so every figure is a third to a half
+of 10.3's, and what the host gives four processors at once is itself
+the question. Runs in turns with the trunk's kernel (`k-now`); pages a
+second, medians with their ranges:
+
+| four processors | trunk | as handed over | now |
+|---|---|---|---|
+| `touch`, one thread | 26,171 (7,442 to 54,742; 14 samples) | 161,597 (100,755 to 220,537; 4) | 160,528 (103,286 to 257,004; 16) |
+| `touch`, four threads | 11,598 (5,898 to 18,209) | 108,266 (88,977 to 120,091) | 144,974 (71,034 to 225,933) |
+| four threads by one | 0.44 | 0.67 | 0.90 |
+| one process | 23,587 (12,931 to 53,806) | 134,035 (106,910 to 144,352) | 160,422 (102,400 to 249,186; 8) |
+| four processes | 11,285 (5,957 to 21,629) | 161,705 (150,311 to 173,835) | 182,724 (85,639 to 289,982) |
+| map+touch+unmap of 64 pages, one thread | 25,040 | 147,930 | 82,276 |
+| the same, four threads | 7,551 | 20,953 | 19,942 |
+| G held for faults, a run with threads | 3,469 to 12,637 holds, 11.3 to 13.8 x 10^9 cycles | 3,033 to 3,244 holds, 2.5 to 3.0 x 10^9 | 115 to 201 holds, 0.09 to 0.52 x 10^9 |
+| faults that went to the lock, of those begun without | | 2,947 to 3,158 of 40,000 to 50,000 | 29 to 115 of 30,000 to 68,000, all but 5 each for a claim |
+| waits for the kernel, a run with threads | 8,554 ms | 4,155 ms | 2,570 ms |
+| the same, four processes | 122,178 ms | 945 ms | 837 ms |
+
+With one processor (`-smp 1`) `touch` is 44,427 for the trunk (29,055
+to 86,254; 12 samples) and 184,950 now (71,862 to 270,700; 8).
+
+What this says, and what it does not:
+
+- **10.3's 1.35 times is not what this host shows.** Four threads made
+  0.67 of one thread's pages as handed over and make 0.90 now; four
+  processes 1.2 and 1.1 of one. Four threads make twelve times the
+  trunk's four, and still not more than one thread here.
+- **The host is most of that, and how much is not shown.** `wake`
+  takes no lock and shares nothing: on the quiet host of the baselines
+  four threads made 3.5 times one thread's calls (842,000 for 240,000).
+  In these runs they made 1.1 times with the trunk's kernel (111,654
+  for 102,341; 22 samples each) and 1.2 with this one (121,209 for
+  97,977; 25). So four processors got little more from this host than
+  one, whatever they did, and 0.90 is to be read against 1.1 to 1.2,
+  not against 4. A quiet host or a real machine is where the aim of 2.5
+  can be asked again; nothing here answers it.
+- **G is not what holds a first touch any more**: 157 holds for a
+  fault in a run with threads (median) against 8,302 for the trunk.
+  Some 70 of them are first touches that met a claim; the others are
+  faults that never were a first touch (91 in the run with one
+  processor).
+- **A fault takes two to three times the cycles when four processors
+  make them**: 147,000 a fault without the lock with one processor
+  (97,000 to 209,000), 307,000 with four threads (206,000 to 453,000),
+  429,000 with four processes (263,000 to 697,000). Four processes
+  share neither a space nor its counts, only the frames' list, so the
+  space's count line is not it; the list's lock or the host, and those
+  two are not separated.
+- **map+touch+unmap with four threads is a quarter of one thread's**,
+  as it was a third for the trunk: every unmap of a thread waits for
+  the other three processors' answers, and a processor of QEMU that
+  the host has taken away answers a time slice later. The faults are
+  not what is slow there.
+- **`pair`, `wake`, `clock` are the trunk's.** 10.3 had `wake` and
+  `clock` with one thread lower than the trunk's and took it for the
+  host's without showing it. With 22 and 25 samples (a bench of those
+  alone, in turns): `wake` with one thread 97,977 against the trunk's
+  102,341, `clock` 112,805 against 110,300, `pair` of two 9,031
+  against 7,219: no difference to be seen in ranges of one to four.
+
+**The system as a whole** (the final kernel; QEMU under the same load):
+
+- `check_brix_costs.sh`, `check_brix_regions.sh`, `check_brix_session.sh`
+  (the session's end, from the desktop down to the kernel),
+  `check_brix_crash.sh` (16 lines: a
+  program's mistake ends in the same report and event) and
+  `check_brix_libc.sh` (30 lines) pass. The last two need mlx-cc's
+  headers, which this worktree's `mlx-out` does not have; they ran
+  with the main checkout's `mlx-cc` (`MLX_CC`), the kernel and the
+  library built from this tree.
+- `check_brix.sh` stops at its eleventh step, as on the trunk: the
+  image has no `/system/programs/printf`. A scratch copy with that line
+  and the list of `/devices` (it has `sound` now) set right passes all
+  38 steps; the native tool's lines are the expected ones, with
+  "system info words, with the counters 323" and "memory, free and
+  processors make sense".
+- `check_brix_unpack.sh` stops at "brix-image, whose table of chunks
+  is none, was started", as with the trunk's kernel (10.4); every step
+  before it passes, memory out in the middle of a read among them.
+- `check_brix_handles.sh` fails two cases with one processor (the
+  process that uses memory up ends by a page fault on its stack, and
+  a replaced program's handles). **Both fail the same way with the
+  trunk's kernel** and the same tool (`k-now`, run for this), so they
+  are the trunk's, not this change's; they are not looked into here.
+- The code graph's part of `check_brix_passes.sh` (the passes' reads
+  of the briefs and the tables) passes; its timed part was not run
+  again.
+
+**Left as it is.** The hand of nineteen frames taken before the mark
+(420 instructions of a one-page first touch, and of a fault that is
+turned away): to size it the region must be read, and that is under
+the mark, where no lock may be taken. `Process.load` claiming a second
+space in the spawner's hold. The `claimsChecked` look in `mmapAt` and
+`brk` (four instructions a map).
 
 ## Checked for this document
 
