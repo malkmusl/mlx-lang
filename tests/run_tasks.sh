@@ -538,6 +538,7 @@ threads thread_cancel_waits_runtime
 threads thread_allocates_runtime
 threads thread_guide_runtime
 threads turn_beside_threads_runtime
+threads callbacks_beside_threads_runtime
 threads thread_std_waits_runtime
 for name in thread_std_reach task_std_libraries; do
     for target in x86_64-linux x86_64-brixos; do

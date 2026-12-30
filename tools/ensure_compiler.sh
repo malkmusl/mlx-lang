@@ -1577,7 +1577,7 @@ runs_tasks() {
 # every fixture.
 runs_safe_threads() {
     local probe fixture place output works=1
-    passes_tests "$1" threads/thread_captures_runtime threads/thread_allocates_runtime threads/turn_beside_threads_runtime || return 1
+    passes_tests "$1" threads/thread_captures_runtime threads/thread_allocates_runtime threads/turn_beside_threads_runtime threads/callbacks_beside_threads_runtime || return 1
     probe=$(mktemp -d mlx-out/probe.XXXXXX)
     for place in \
         "e7006_thread_handle.mlx:10:78: error: MLX-E7006: \`one\` holds a LOCAL address" \
