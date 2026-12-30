@@ -167,6 +167,7 @@ traps() {
 runs task_scope_sum_runtime
 runs task_sugar_runtime
 runs task_scope_helper_runtime
+runs task_view_with_scope_runtime
 runs task_result_owner_runtime
 runs task_plain_values_runtime
 runs task_error_cancels_runtime
@@ -212,6 +213,8 @@ refused e7006_capture_slice
 refused e7006_result_local
 refused e7006_map_nonplain
 refused e7006_borrow_inside_extent
+refused e7006_view_with_scope
+refused e6008_view_with_scope
 refused e7013_scope_literal
 
 # ---------------------------------------------------------------------------

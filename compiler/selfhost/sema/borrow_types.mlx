@@ -76,6 +76,14 @@ const WAY_NONE: u8 = 1
 const WAY_FOUND: u8 = 2
 const WAY_MET: u8 = 3
 var way: [*]u8 = undefined
+// What `leads` found out about a type, one byte a type (LED_*), and the
+// mark of a type it has met on its way.
+const LED_SCOPE_KNOWN: u8 = 1
+const LED_SCOPE: u8 = 2
+const LED_VIEW_KNOWN: u8 = 4
+const LED_VIEW: u8 = 8
+const LED_MET: u8 = 16
+var led: [*]u8 = undefined
 var met: [*]usize = undefined
 var met_count: usize = 0
 
@@ -316,23 +324,26 @@ fn room(types: *TypeStore) -> bool {
     if memo_capacity >= types_module.count(types) { return true }
     var capacity: usize = if memo_capacity == 0 { 1024 } else { memo_capacity }
     while capacity < types_module.count(types) { capacity *= 2 }
-    // (The answers, the types to look at, and a byte a type.)
-    const words = capacity * 2 + capacity / @sizeOf(usize)
+    // (The answers, the types to look at, and two bytes a type.)
+    const words = capacity * 2 + capacity / @sizeOf(usize) * 2
     const memory = types.*.allocator.alloc(words * @sizeOf(usize), @alignOf(usize))
     if memory == null { return false }
     unsafe {
         const grown = @ptrCast([*]usize, memory.?)
         const ways = @ptrCast([*]u8, @ptrCast(*u8, &grown[capacity * 2]))
+        const leads_to = @ptrCast([*]u8, @ptrCast(*u8, &ways[capacity]))
         var index: usize = 0
         while index < capacity {
             grown[index] = if index < memo_capacity { memo[index] } else { 0 }
             ways[index] = if index < memo_capacity { way[index] } else { 0 }
+            leads_to[index] = if index < memo_capacity { led[index] } else { 0 }
             index += 1
         }
-        if memo_capacity != 0 { types.*.allocator.free(@ptrCast([*]u8, memo), (memo_capacity * 2 + memo_capacity / @sizeOf(usize)) * @sizeOf(usize), @alignOf(usize)) }
+        if memo_capacity != 0 { types.*.allocator.free(@ptrCast([*]u8, memo), (memo_capacity * 2 + memo_capacity / @sizeOf(usize) * 2) * @sizeOf(usize), @alignOf(usize)) }
         memo = grown
         met = @ptrCast([*]usize, @ptrCast(*usize, &grown[capacity]))
         way = ways
+        led = leads_to
     }
     memo_capacity = capacity
     return true
@@ -355,6 +366,113 @@ pub fn has(types: *TypeStore, type_id: usize, answer: usize) -> bool { return of
 // Whether the type takes part in the rules at all: a body none of whose
 // types does is not walked.
 pub fn takesPart(types: *TypeStore, type_id: usize) -> bool { return of(types, type_id) & (QUALIFIED | TYPED | LOCAL) != 0 }
+
+// std.task's `Scope`, the one type of its home that is sealed, not copied
+// and not `@local` (0: the program has none so far), and how many of the
+// program's sealed types were asked.
+var scope_type: usize = 0
+var sealed_asked: usize = 0
+var scope_store: usize = 0
+
+fn scopeType(types: *TypeStore) -> usize {
+    if scope_store != @intFromPtr(types) {
+        scope_store = @intFromPtr(types)
+        scope_type = 0
+        sealed_asked = 0
+    }
+    while sealed_asked < types_module.sealedCount(types) && scope_type == 0 {
+        const id = types_module.sealedAt(types, sealed_asked)
+        const value = types_module.get(types, id)
+        if value.*.kind == Kind.struct_type && value.*.flags & types_module.FLAG_LOCAL == 0 && value.*.copyability != types_module.Copyability.copyable && thread_table.isTaskModule(types_module.homeOf(types, id)) { scope_type = id }
+        sealed_asked += 1
+    }
+    return scope_type
+}
+
+// Whether the type is the address of a scope.
+pub fn isScopeAddress(types: *TypeStore, type_id: usize) -> bool {
+    if type_id == 0 || scopeType(types) == 0 { return false }
+    const value = types_module.get(types, type_id)
+    return value.*.kind == Kind.pointer && value.*.lhs == scope_type
+}
+
+fn meetLed(type_id: usize) -> void {
+    if type_id == 0 || led[type_id] & LED_MET != 0 { return }
+    led[type_id] = led[type_id] | LED_MET
+    met[met_count] = type_id
+    met_count += 1
+}
+
+// Whether a value of the type leads to a scope (`scope`), or to an
+// `@immutable` or a `@shared` address: is one, holds one, points at one, or
+// is a function or a block that is given one or gives one.
+fn leads(types: *TypeStore, type_id: usize, scope: bool) -> bool {
+    if type_id == 0 { return false }
+    // (Without memory for the lists it is taken to.)
+    if !room(types) { return true }
+    const known = if scope { LED_SCOPE_KNOWN } else { LED_VIEW_KNOWN }
+    const answer = if scope { LED_SCOPE } else { LED_VIEW }
+    if led[type_id] & known != 0 { return led[type_id] & answer != 0 }
+    met_count = 0
+    var whole = true
+    var found = false
+    meetLed(type_id)
+    var at: usize = 0
+    while at < met_count && !found {
+        const id = met[at]
+        at += 1
+        const value = types_module.get(types, id)
+        const kind = value.*.kind
+        if kind == Kind.pointer || kind == Kind.many_pointer || kind == Kind.slice {
+            const class = types_module.addressClass(types, id)
+            if !scope && (class == types_module.FLAG_IMMUTABLE || class == types_module.FLAG_SHARED) { found = true }
+            meetLed(value.*.lhs)
+        } else if kind == Kind.array || kind == Kind.vector || kind == Kind.optional || kind == Kind.block {
+            meetLed(value.*.lhs)
+        } else if kind == Kind.error_union {
+            meetLed(value.*.rhs)
+        } else if kind == Kind.tuple || kind == Kind.function {
+            if kind == Kind.function { meetLed(value.*.lhs) }
+            var index: usize = 0
+            while index < value.*.extraLength {
+                meetLed(types_module.extraAt(types, value.*.extraStart + index))
+                index += 1
+            }
+        } else if kind == Kind.struct_type || kind == Kind.union_type {
+            if scope && id == scope_type { found = true }
+            if isSharedAllocator(types, id) { continue }
+            if value.*.flags & types_module.FLAG_LAYOUT_COMPLETE == 0 {
+                whole = false
+                continue
+            }
+            var index: usize = 0
+            while index < value.*.extraLength {
+                meetLed(types_module.fieldAt(types, value.*.extraStart + index).*.typeId)
+                index += 1
+            }
+        }
+    }
+    // (When none of them leads there, that is known of each.)
+    at = 0
+    while at < met_count {
+        led[met[at]] = led[met[at]] & ~LED_MET
+        if !found && whole { led[met[at]] = led[met[at]] | known }
+        at += 1
+    }
+    if found { led[type_id] = led[type_id] | known | answer }
+    return found
+}
+
+// Whether the program has a type a scope is of: without one no call is
+// given a scope.
+pub fn hasScopes(types: *TypeStore) -> bool { return scopeType(types) != 0 }
+
+// Whether a function that is given a value of the type may spawn a task on
+// a scope it was not itself given to end.
+pub fn leadsToScope(types: *TypeStore, type_id: usize) -> bool { return scopeType(types) != 0 && leads(types, type_id, true) }
+
+// Whether it may read an `@immutable` or a `@shared` address out of it.
+pub fn leadsToView(types: *TypeStore, type_id: usize) -> bool { return leads(types, type_id, false) }
 
 // Whether to give away a value of the type is a mutable use of what it was
 // made from (CHANGES; an `@owned` address that is not `const` is written
