@@ -763,6 +763,86 @@ in 6 s instead of 21 s, its render tree the same; bench.html in 1.2 s
 instead of 30 s. (`USE_SYSTEM_MALLOC` was on for a day as the way
 around it.)
 
+What a page takes, on a window of 3840x1040 by the processor's
+compositor, is mostly pixels: the frame that is shown and the one that is
+made (13.8 MB each, and as much again for the window's own buffer), the
+layers' tiles, the pictures decoded, what filters work on; JavaScript's
+heap comes after them. What is kept, and for how long, is decided where
+each is made ("Compositing" and "Images" below):
+
+- a tile of nothing has no pixels, and tiles of one colour share one's;
+- a picture's pixels go when nobody drew it for a minute, sooner while
+  there are more than 48 MB of them;
+- a page at rest for four seconds keeps its last frame and not the target
+  of the next; a tab behind the others for ten seconds keeps neither its
+  frame nor its tiles (they are painted before it is shown again);
+- Skia remembers what it filtered under the numbers of its sources, up to
+  128 MB; here a source comes once (`MlxFilterResults` knows them by their
+  pixels), so nothing was ever found and ten windows' pixels were kept. It
+  is told to forget after each filter (skia.mlx: 2 MB at most).
+
+`port/embed/MlxMemory.cpp` watches the whole. Every five seconds it asks
+for the pages' memory: the process's own (`mlxweb_memory_own`: what the
+kernel's record of the process says on brixOS, the anonymous and the
+shared pages of /proc/self/status on Linux), less what it had before the first page. From
+384 MB on (an eighth of a machine of less than 3 GB) what is not in use
+goes, as WebCore has it for a gentle warning; from 1 GB (a quarter) all
+that can be made again, compiled code and dark pictures too. The same
+release comes again only when the memory has grown by a quarter of the
+limit beyond what the last one left: a page that needs more is not made
+to build the same things over and over. When less than a tenth of the
+machine's memory is left (std.os.brix's `system_info`, or MemAvailable)
+it is given back as well, whoever took it. The process never ends itself
+for its size, as WebKit2's processes of one tab do above 3 GB: it is the
+whole browser.
+
+Where the memory is, by function: `MLX_LEAK_CHECK=1 voyager`, then
+`mlx-codemap memory voyager` (or Memory in MLX Observatory). libpas hands
+blocks out of pages it maps itself, which no watch sees into, so under
+the check `MlxMemory::watchBlocks` (first in the engine's main) sets
+bmalloc's own switch for the system's malloc before WebKit's heap is
+first asked; mlxlibc's malloc is then the watched heap, and every block
+is in the memory file with the functions that asked (eight to ten deep:
+past libpas, fastMalloc, a vector's growth and `new` to the WebCore or
+JavaScriptCore function). The mappings WebKit asks for itself (the JIT's region, the
+structure heap, thread stacks) are there by their callers with what of
+each is in memory, and every five seconds `noteParts` says what the
+parts hold as purposes: JavaScript's heap in use and reserved, machine
+code, the layers' tiles, the cache by kind, the pictures' pixels, Skia's
+caches. The reader adds it up against the resident size (the program's
+file, libraries and shared memory by the system's mappings) and says the
+rest as not explained. A page takes about four times as long to load
+that way, the memory is larger by the check's own tables (somewhat over a
+quarter kilobyte a block: 184 MB for a page of 660,000 blocks), a
+snapshot of such a page takes seconds, and a collection of JavaScript's
+heap is slower, so what a page leaves behind goes later than without the
+check; nothing changes without the variable.
+
+Giving back takes three heaps: libpas (its scavenger works by itself),
+std's and mlxlibc's, which keep their empty slabs until they are told
+(`std.heap.trim`, `malloc_trim`): after a release, when the pages' memory
+changed by 16 MB, and three seconds after a page went, when JavaScript's
+heap has been collected.
+
+A page that went (another committed in its frame, or its tab closed) is
+given back two seconds later, by `MlxMemory::pageGone`. Its document goes
+when nothing holds it, and four things did, github's whole page for as
+long as the program ran (5000 nodes, 20 MB of JavaScript's objects): a
+pattern with named groups, which remembers the form of its results in one
+page's world and outlives the page in the VM's caches (each is pointed at
+a page that is there); a function waiting in the compilers' list; dead
+objects not yet swept, since a collection beside the page does not come
+to its end while the page rests (so the heap is collected and swept there
+and then, 20 to 45 ms of the main thread for such a page); and the lists
+of elements the document remembers for its scripts' selectors, which
+WebKit forgets only when the tree changes or memory is short (the
+documents in no frame forget them). With `MLX_TRACE_MEMORY` each document
+is named with who holds it, so one that stays is seen.
+
+`MLX_TRACE_MEMORY=SECONDS` prints what the memory is made of that often,
+on standard error; `MLX_MEMORY_BRAKES=GENTLE,FIRM` sets the two limits in
+MB.
+
 **The main loop.** WebCore and the embedder run on the main thread's
 `RunLoop` (RunLoopGeneric: a condition variable, a tree of timers;
 port/wtf/RunLoopGenericMlx.cpp compiles WebKit's file with its tree's
@@ -899,7 +979,7 @@ What WebKit has for compositing, and what the port takes:
   context is the CPU: `SkSurfaces::RenderTarget` of it is a raster
   surface, `SkImages::MakeWithFilter` Skia's raster filters, its flushes
   nothing. A filter's result is kept (`MlxFilterResults`: 48 MiB and 64
-  results at most, let go when the page is hidden) and taken again while
+  results at most, let go when the page is hidden or at rest) and taken again while
   the filter with its scale, the sizes and every pixel of its source are
   the same, whatever else the frame's damage touches: a spinner in a
   dialog that blurs the whole page (1060x760) filters for 2 ms a frame
@@ -930,7 +1010,9 @@ What WebKit has for compositing, and what the port takes:
   side: a buffer that is a whole tile as it is, when its painting is
   complete, a smaller one's dirty rectangle copied into a raster
   `SkSurface` of the tile; and draws them (with the damage's culling) for
-  `SkiaCompositingLayer`. On the GPU's compositor
+  `SkiaCompositingLayer`. More than half of a page's tiles are of one
+  colour: those that are see-through all over are none, the others share
+  one image. On the GPU's compositor
   the recordings are played back by Ganesh over ANGLE's GLES instead:
   the host gives its painting engine the proxy of the main thread's Skia
   context, and each recording (forced dark applied when it was recorded,
@@ -1609,8 +1691,8 @@ thread.** What a page asks for while it loads, a picture's size, its
 orientation, whether it moves and whether anything in it is see-through,
 is in the first bytes of its file (std's `header` functions; for most
 files the first packet) and costs microseconds. Its pixels are made when
-something first draws it (`MlxPicture`), once, and kept as long as an
-image of it is. Who makes them:
+something first draws it (`MlxPicture`), and kept while it is drawn. Who
+makes them:
 
 - WebCore's decoding threads (`BitmapImageSource`'s queues) for a picture
   whose drawing it leaves for later: a large one (more than 500 KB of
@@ -1655,15 +1737,18 @@ picture is shown), nor are the files' colour profiles
 (std.colorprofile).
 
 How much is kept: WebCore's memory cache is as large as WebKit2 makes it
-for a browser (128 MB from 2 GB of memory; `MlxProfile`), files and
-decoded pictures together, and what is not on the screen goes first.
-When the process has grown past a third of what it may have, half the
-machine's memory but 3 GB where there is as much
-(`MemoryPressureHandler`, every 30 s), or less than a tenth of the
-machine's memory is left (std.os.brix's `system_info`, or MemAvailable;
-every 5 s), WebCore gives back what it can make again, decoded pictures
-first. The process never ends itself for its size, as WebKit2's processes
-of one tab do above 3 GB: it is the whole browser. An animation's canvas
+for a browser (128 MB from 2 GB of memory; `MlxMemory::watch`), files and
+decoded pictures together, and what is not on the screen goes first. The
+pixels themselves are drawn when a tile is painted, and the tiles hold what
+the page shows, so they are not needed between two paintings: `MlxPicture`
+gives back those nobody asked for in a minute, and in six seconds, the
+longest unused first, while there are more than 48 MB of them. Drawn again,
+the picture is decoded again, from its file, by the same threads. Skia
+hands out a picture's pixels without saying for how long
+(`SkImage::peekPixels`), so whoever wants them asks `MlxPicture::pixels`;
+those of a picture that Skia itself peeked into stay. A picture under 16 KB
+and an animation's frame stay as well. When the memory runs short ("Memory"
+above) all that lie unused go at once. An animation's canvas
 is at most 8K video's (2^25 pixels): some five of them are there while it
 plays, and a header may claim 2 GB for each.
 

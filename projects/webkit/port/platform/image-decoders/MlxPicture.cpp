@@ -3,6 +3,8 @@
 #include "MlxPicture.h"
 
 #include "port/MlxWebPort.h"
+#include "port/platform/graphics/mlx/MlxDarkImages.h"
+#include <algorithm>
 #include <wtf/Condition.h>
 #include <wtf/FastMalloc.h>
 #include <wtf/HashMap.h>
@@ -11,6 +13,7 @@
 #include <wtf/NumberOfCores.h>
 #include <wtf/StdLibExtras.h>
 #include <wtf/Vector.h>
+#include <wtf/WorkQueue.h>
 WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_BEGIN
 #include <skia/core/SkColorSpace.h>
 #include <skia/core/SkImageGenerator.h>
@@ -53,8 +56,6 @@ public:
         , m_partial(partial)
         , m_large(m_picture->canBeReduced())
     {
-        if (!m_partial && !m_large)
-            return;
         Locker locker { s_lock };
         images().add(uniqueID(), this);
         s_largeImages += m_large;
@@ -62,15 +63,13 @@ public:
 
     ~MlxPictureImage() final
     {
-        if (!m_partial && !m_large)
-            return;
         Locker locker { s_lock };
         images().remove(uniqueID());
         s_largeImages -= m_large;
     }
 
-    // IMAGE as one of these, if it is one that is partial or large (Skia
-    // does not say of an image who made it).
+    // IMAGE as one of these, if it is one (Skia does not say of an image
+    // who made it).
     static const MlxPictureImage* of(const SkImage& image)
     {
         if (!image.isLazyGenerated())
@@ -81,6 +80,7 @@ public:
 
     static bool someAreLarge() { return s_largeImages; }
     bool isPartial() const { return m_partial; }
+    MlxPicture& picture() const { return m_picture.get(); }
 
     sk_sp<SkImage> reduced(unsigned shift) const
     {
@@ -102,8 +102,10 @@ private:
         return bitmap->getPixels();
     }
 
+    // (The pixels stay where they are said to be.)
     bool onPeekPixels(SkPixmap* pixmap) const final
     {
+        m_picture->m_again = false;
         return m_picture->bitmap().peekPixels(pixmap);
     }
 
@@ -129,11 +131,115 @@ std::atomic<unsigned> MlxPictureImage::s_largeImages;
 // ---------------------------------------------------------------------------
 // MlxPicture
 
-MlxPicture::MlxPicture(const IntSize& size, bool opaque, bool partial)
+// (What is kept in all, as it is drawn again and again: some three times a
+// wide window's own pixels.)
+static constexpr size_t mostKept = 48 * MB;
+// (Less than an icon's is not worth a second decoding.)
+static constexpr size_t leastKept = 16 * KB;
+static constexpr Seconds lengthOfRound = 2_s;
+static constexpr unsigned roundsOverBound = 3;
+static constexpr unsigned roundsAtMost = 30;
+
+Lock MlxPicture::s_keptLock;
+size_t MlxPicture::s_keptBytes;
+std::atomic<unsigned> MlxPicture::s_round { 1 };
+bool MlxPicture::s_roundsRun;
+
+static Vector<MlxPicture*>& keptPictures()
+{
+    static NeverDestroyed<Vector<MlxPicture*>> pictures;
+    return pictures;
+}
+
+MlxPicture::MlxPicture(const IntSize& size, bool opaque, bool partial, bool again)
     : m_size(size)
     , m_info(SkImageInfo::Make(size.width(), size.height(), kBGRA_8888_SkColorType, opaque && !partial ? kOpaque_SkAlphaType : kPremul_SkAlphaType, SkColorSpace::MakeSRGB()))
     , m_partial(partial)
+    , m_again(again)
 {
+    // (A page painted dark asks for pictures' pixels by itself.)
+    static std::once_flag once;
+    std::call_once(once, [] {
+        mlxDarkSetPicturePixels(&MlxPicture::pixels);
+    });
+}
+
+MlxPicture::~MlxPicture()
+{
+    Locker locker { s_keptLock };
+    if (!m_isKept)
+        return;
+    keptPictures().removeFirst(this);
+    s_keptBytes -= m_info.computeMinByteSize();
+}
+
+SkBitmap MlxPicture::pixels(const SkImage& image)
+{
+    auto* made = MlxPictureImage::of(image);
+    return made ? made->picture().bitmap() : SkBitmap();
+}
+
+bool MlxPicture::isOne(const SkImage& image)
+{
+    return MlxPictureImage::of(image);
+}
+
+size_t MlxPicture::keptBytes()
+{
+    Locker locker { s_keptLock };
+    return s_keptBytes;
+}
+
+void MlxPicture::letGoUnused()
+{
+    giveBack(true);
+}
+
+// The rounds go on while there are pixels to give back, on a thread of
+// their own: a large picture's take a while to go.
+void MlxPicture::giveBackLater()
+{
+    if (std::exchange(s_roundsRun, true))
+        return;
+    static NeverDestroyed<Ref<WorkQueue>> queue(WorkQueue::create("MlxPictures"_s, WorkQueue::QOS::Utility));
+    static Function<void()>* round;
+    if (!round) {
+        round = new Function<void()>([] {
+            ++s_round;
+            giveBack(false);
+            Locker locker { s_keptLock };
+            s_roundsRun = false;
+            if (!keptPictures().isEmpty())
+                giveBackLater();
+        });
+    }
+    queue.get()->dispatchAfter(lengthOfRound, [] { (*round)(); });
+}
+
+void MlxPicture::giveBack(bool allUnused)
+{
+    Vector<SkBitmap> gone;
+    {
+        Locker locker { s_keptLock };
+        auto now = s_round.load();
+        auto& kept = keptPictures();
+        auto unused = [&](MlxPicture* picture) { return now - picture->m_used.load(std::memory_order_relaxed); };
+        // (The longest unused first.)
+        std::sort(kept.begin(), kept.end(), [&](auto* one, auto* other) { return unused(one) > unused(other); });
+        kept.removeAllMatching([&](MlxPicture* picture) {
+            auto rounds = unused(picture);
+            bool goes = rounds >= roundsAtMost || (rounds >= roundsOverBound && (allUnused || s_keptBytes > mostKept));
+            // (One that is asked for its pixels now is used.)
+            if (!goes || !picture->m_lock.tryLock())
+                return false;
+            Locker pictureLocker { AdoptLock, picture->m_lock };
+            s_keptBytes -= picture->m_info.computeMinByteSize();
+            picture->m_isKept = false;
+            if (picture->m_again.load())
+                gone.append(std::exchange(picture->m_bitmap, { }));
+            return true;
+        });
+    }
 }
 
 sk_sp<SkImage> MlxPicture::image()
@@ -181,6 +287,7 @@ unsigned MlxPicture::shiftForDrawing(const IntSize& size, const FloatSize& drawn
 SkBitmap MlxPicture::bitmap()
 {
     Locker locker { m_lock };
+    m_used.store(s_round.load(std::memory_order_relaxed), std::memory_order_relaxed);
     if (m_bitmap.getPixels())
         return m_bitmap;
     size_t stride = m_info.minRowBytes();
@@ -197,10 +304,19 @@ SkBitmap MlxPicture::bitmap()
         // is behind it.)
         memset(static_cast<uint8_t*>(pixels) + rows * stride, 0, (height - rows) * stride);
         m_info = m_info.makeAlphaType(kPremul_SkAlphaType);
-    } else if (!m_info.isOpaque() && mlxweb_image_is_opaque(pixels, stride, m_info.width(), height))
+    } else if (!m_known && !m_info.isOpaque() && mlxweb_image_is_opaque(pixels, stride, m_info.width(), height))
         m_info = m_info.makeAlphaType(kOpaque_SkAlphaType);
+    m_known = true;
     m_bitmap.installPixels(m_info, pixels, stride, [](void* pixels, void*) { fastFree(pixels); }, nullptr);
     m_bitmap.setImmutable();
+    if (m_again.load() && size >= leastKept) {
+        Locker keptLocker { s_keptLock };
+        if (!std::exchange(m_isKept, true)) {
+            keptPictures().append(this);
+            s_keptBytes += size;
+        }
+        giveBackLater();
+    }
     return m_bitmap;
 }
 
@@ -281,7 +397,7 @@ Ref<MlxFilePicture> MlxFilePicture::create(uint32_t format, Ref<const SharedBuff
 }
 
 MlxFilePicture::MlxFilePicture(uint32_t format, Ref<const SharedBuffer>&& data, const IntSize& size, unsigned shift, bool opaque, bool partial)
-    : MlxPicture(reducedSize(size, shift), opaque, partial)
+    : MlxPicture(reducedSize(size, shift), opaque, partial, true)
     , m_format(format)
     , m_data(WTF::move(data))
     , m_size(size)
@@ -355,7 +471,7 @@ bool MlxAnimation::frame(size_t index, void* pixels, size_t stride)
 }
 
 MlxFramePicture::MlxFramePicture(Ref<MlxAnimation>&& animation, size_t index)
-    : MlxPicture(animation->size(), false, false)
+    : MlxPicture(animation->size(), false, false, false)
     , m_animation(WTF::move(animation))
     , m_index(index)
 {

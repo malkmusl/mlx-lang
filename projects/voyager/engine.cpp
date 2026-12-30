@@ -92,6 +92,7 @@
 #include "port/embed/MlxPlatformStrategies.h"
 #include "port/embed/MlxSchemeHandler.h"
 #include "port/embed/MlxProfile.h"
+#include "port/embed/MlxMemory.h"
 #include "port/embed/MlxDownloads.h"
 #include "port/embed/MlxLayerTreeHost.h"
 #include <wtf/text/StringToIntegerConversion.h>
@@ -1587,6 +1588,8 @@ static int usage()
 
 int main(int argc, char** argv)
 {
+    // (Before the first block of WebKit's heap.)
+    MlxMemory::watchBlocks();
     IntSize size(800, 600);
     Vector<const char*> fonts;
     const char* target = nullptr;

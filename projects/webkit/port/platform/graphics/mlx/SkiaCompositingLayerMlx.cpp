@@ -36,6 +36,7 @@
 #include "SkiaCompositingLayerOverlapRegions.h"
 #include "SkiaDamageRegion.h"
 #include "SkiaUtilities.h"
+#include "src/core/SkImageFilterCache.h"
 #include "src/image/SkSurface_Raster.h"
 #include <wtf/FastMalloc.h>
 #include <wtf/Lock.h>
@@ -254,7 +255,7 @@ public:
         SkPixmap pixels;
         auto values = filter && source && source->peekPixels(&pixels) ? filter->serialize() : nullptr;
         if (!values)
-            return SkImages::MakeWithFilter(WTF::move(source), filter, subset, clipBounds, outSubset, offset);
+            return run(WTF::move(source), filter, subset, clipBounds, outSubset, offset);
 
         // Of the same filter and sizes with other pixels, one not used in
         // this frame yet is most likely this one's of the frame before,
@@ -282,7 +283,7 @@ public:
         if (replaced)
             remove(*replaced);
 
-        auto result = SkImages::MakeWithFilter(source, filter, subset, clipBounds, outSubset, offset);
+        auto result = run(source, filter, subset, clipBounds, outSubset, offset);
         if (!result)
             return nullptr;
         size_t bytes = source->imageInfo().computeMinByteSize() + result->imageInfo().computeMinByteSize();
@@ -306,6 +307,16 @@ public:
     }
 
 private:
+    // The filter run by Skia, which would remember the source and what came
+    // of it: under the number of a picture that comes this once.
+    static sk_sp<SkImage> run(sk_sp<SkImage> source, const SkImageFilter* filter, const SkIRect& subset, const SkIRect& clipBounds, SkIRect* outSubset, SkIPoint* offset)
+    {
+        auto result = SkImages::MakeWithFilter(WTF::move(source), filter, subset, clipBounds, outSubset, offset);
+        if (auto remembered = SkImageFilterCache::Get(SkImageFilterCache::CreateIfNecessary::kNo))
+            remembered->purge();
+        return result;
+    }
+
     // (Two backdrops of a 2560x1440 view's size do not fit; one does.)
     static constexpr size_t maximumBytes = 48 * MB;
     static constexpr size_t maximumCount = 64;

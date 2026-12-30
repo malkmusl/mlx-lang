@@ -266,6 +266,13 @@ private:
         void painted(const IntSize& size, const std::optional<Damage>&);
     };
 
+    // (How long a page is behind the others until its tiles go, and how
+    // long after its last frame it is at rest.)
+    static constexpr Seconds tilesHeldUnseen = 10_s;
+    static constexpr Seconds restBegins = 4_s;
+    void holdTiles(bool);
+    void forgetBetweenFrames();
+    void restLater();
     void updateRootChildren();
     bool flushScene();
     void flushPendingState();
@@ -318,6 +325,10 @@ private:
     const std::unique_ptr<MlxDarkPage> m_darkPage;
     std::atomic<uint32_t> m_ground { 0xFFFFFFFF };
     std::atomic<bool> m_visible { true };
+    // (The main thread's: whether the layers may have tiles, and how often
+    // the page went behind the others.)
+    bool m_holdsTiles { true };
+    unsigned m_timesHidden { 0 };
     bool m_invalidated { false };
     // (False once the host is gone: what was dispatched to the main
     // thread before then does nothing.)
@@ -465,6 +476,8 @@ private:
     // frame too, except in m_targetStale.
     Frame m_target;
     SkRegion m_targetStale;
+    // (The compositor thread's: restLater() looks again.)
+    bool m_restIsDue { false };
     std::atomic<bool> m_hasFrame { false };
 
     std::atomic<unsigned> m_paints { 0 };

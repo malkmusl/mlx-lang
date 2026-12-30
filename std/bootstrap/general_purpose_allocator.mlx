@@ -552,9 +552,172 @@ pub fn deinit(heap: *Heap) -> void {
     }
 }
 
+// A slab of the class being trimmed, and how many of its blocks are free
+// (GONE: all that were carved, so it goes back).
+const SlabRow = struct {
+    base: usize
+    free: usize
+}
+const GONE: usize = MOST
+
+// The last of `rows` (in the order of their addresses) that does not lie
+// after `block`, whose slab it is unless the block came from another heap.
+fn rowOf(rows: [*]SlabRow, count: usize, block: usize) -> *SlabRow {
+    var low: usize = 0
+    var high = count
+    while high - low > 1 {
+        const middle = low + (high - low) / 2
+        if rows[middle].base <= block { low = middle } else { high = middle }
+    }
+    return &rows[low]
+}
+
+fn holds(row: *SlabRow, block: usize) -> bool { return block >= row.*.base && block < row.*.base + SLAB }
+
+// (Shell's order: a heap of a GiB has 4,096 slabs, mostly in order
+// already, as the kernel hands mappings out.)
+fn sortRows(rows: [*]SlabRow, count: usize) -> void {
+    var gap = count / 2
+    while gap > 0 {
+        var index = gap
+        while index < count {
+            const row = rows[index]
+            var at = index
+            while at >= gap && rows[at - gap].base > row.base {
+                rows[at] = rows[at - gap]
+                at -= gap
+            }
+            rows[at] = row
+            index += 1
+        }
+        gap /= 2
+    }
+}
+
+// The slabs of `class` with no block out taken from the heap, a list of
+// them through their records' first words; and of the free blocks that
+// stay, those of whole pages, the pages after the first (which holds the
+// list's word) given back, zero when they are touched again. `rows` has
+// room for `count` slabs. Under the lock.
+fn emptySlabs(heap: *Heap, class: usize, rows: [*]SlabRow, count: usize) -> usize {
+    const size = classSize(class)
+    var found: usize = 0
+    var slab = heap.*.slabs
+    while slab != 0 && found < count {
+        if readWord(slab + SLAB - RECORD + 8) == class {
+            rows[found] = SlabRow.{ .base = slab, .free = 0 }
+            found += 1
+        }
+        slab = readWord(slab + SLAB - RECORD)
+    }
+    sortRows(rows, found)
+    var block = heap.*.freeLists[class]
+    while block != 0 {
+        const row = rowOf(rows, found, block)
+        if holds(row, block) { row.*.free += 1 }
+        block = readWord(block)
+    }
+    var gone: usize = 0
+    var index: usize = 0
+    while index < found {
+        const row = &rows[index]
+        const cursor = heap.*.cursor[class]
+        const current = cursor != 0 && holds(row, cursor)
+        const carved = if current { (cursor - row.*.base) / size } else { (SLAB - RECORD) / size }
+        if row.*.free == carved {
+            row.*.free = GONE
+            gone += 1
+            if current {
+                heap.*.cursor[class] = 0
+                heap.*.limit[class] = 0
+            }
+        }
+        index += 1
+    }
+    const paged = size >= 2 * PAGE && size % PAGE == 0
+    if gone == 0 && !paged { return 0 }
+    // The free list without the blocks of the slabs that go, in its order.
+    block = heap.*.freeLists[class]
+    heap.*.freeLists[class] = 0
+    var last: usize = 0
+    while block != 0 {
+        const next = readWord(block)
+        const row = rowOf(rows, found, block)
+        if !holds(row, block) || row.*.free != GONE {
+            if last == 0 { heap.*.freeLists[class] = block } else { writeWord(last, block) }
+            writeWord(block, 0)
+            last = block
+            if paged { unsafe { pages.release(block + PAGE, size - PAGE) } }
+        }
+        block = next
+    }
+    if gone == 0 { return 0 }
+    // The heap's slabs without them.
+    var going: usize = 0
+    var kept: usize = 0
+    slab = heap.*.slabs
+    heap.*.slabs = 0
+    while slab != 0 {
+        const next = readWord(slab + SLAB - RECORD)
+        const row = rowOf(rows, found, slab)
+        if row.*.base == slab && row.*.free == GONE {
+            writeWord(slab + SLAB - RECORD, going)
+            going = slab
+        } else {
+            if kept == 0 { heap.*.slabs = slab } else { writeWord(kept + SLAB - RECORD, slab) }
+            writeWord(slab + SLAB - RECORD, 0)
+            kept = slab
+        }
+        slab = next
+    }
+    heap.*.slabCount -= gone
+    return going
+}
+
+// Gives back what the heap holds and the program does not: the kept
+// mappings, the slabs with no block out, and the pages of free blocks of
+// 8 KiB and more. The bytes of the first two. A heap keeps its slabs
+// otherwise: a program that let go of much at once (a browser's page
+// closed) and will not soon take it again calls this. It walks every free
+// block, a class at a time under the lock (some 20 ns a block).
+pub fn trim(heap: *Heap) -> usize {
+    var given: usize = keptBytes(heap)
+    if heap.*.keep > NEVER { dropKept(heap, keepAt(heap.*.keep)) }
+    var class: usize = 0
+    while class < CLASS_COUNT {
+        // Room for a row for each slab there is, taken outside the lock
+        // (slabs made meanwhile have none, and are left as they are).
+        acquire(heap)
+        const slabs = if heap.*.freeLists[class] == 0 { 0 } else { heap.*.slabCount }
+        release(heap)
+        if slabs != 0 {
+            const room = pageRound(slabs * @sizeOf(SlabRow))
+            const memory = heap.*.child.alloc(room, PAGE)
+            if memory == null { return given }
+            var rows: [*]SlabRow = undefined
+            unsafe { rows = @ptrCast([*]SlabRow, memory.?) }
+            acquire(heap)
+            var slab = emptySlabs(heap, class, rows, slabs)
+            release(heap)
+            heap.*.child.free(memory.?, room, PAGE)
+            while slab != 0 {
+                const next = readWord(slab + SLAB - RECORD)
+                unsafe { heap.*.child.free(@ptrFromInt([*]u8, slab), SLAB, PAGE) }
+                given += SLAB
+                slab = next
+            }
+        }
+        class += 1
+    }
+    return given
+}
+
 // The bytes the program holds through this heap (as it asked for them):
 // its class blocks' and its large blocks'.
 pub fn liveBytes(heap: *Heap) -> usize { return heap.*.liveBytes + @atomicLoad(usize, &heap.*.largeBytes, monotonic) }
+
+// The large blocks' alone.
+pub fn largeBytes(heap: *Heap) -> usize { return @atomicLoad(usize, &heap.*.largeBytes, monotonic) }
 
 pub fn slabCount(heap: *Heap) -> usize { return heap.*.slabCount }
 

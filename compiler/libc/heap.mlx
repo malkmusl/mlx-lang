@@ -3,9 +3,18 @@
 // just before the address handed out: the allocation's whole length and
 // its base, so free and realloc need the pointer alone and an aligned
 // block (posix_memalign) can start anywhere inside the allocation.
+//
+// Under the leak check (MLX_LEAK_CHECK, std.leaks) the blocks come from the
+// process's heap instead (std.heap), which the check watches: every block
+// of malloc, and so of `new`, is then in the program's memory file with
+// the functions that asked for it. The check also hears of the mappings a
+// program asks for itself (unistd.mlx's mmap), and a program says what
+// memory is for that no allocator hands out (mlx_memory_note below).
 const bootstrap = @import("../../std/bootstrap/root.mlx")
 const sys = @import("./sys.mlx")
 const errno = @import("./errno.mlx")
+const leaks = @import("../../std/src/leaks.mlx")
+const process_heap = @import("../../std/src/heap.mlx")
 
 const gpa = bootstrap.general_purpose_allocator
 const Allocator = bootstrap.allocator.Allocator
@@ -13,20 +22,32 @@ const Allocator = bootstrap.allocator.Allocator
 const HEADER: usize = 16
 
 var heap: gpa.Heap = undefined
+// 0: not decided, 1: this heap, 2: the process's watched one.
 var ready: u32 = 0
 var readyLock: u32 = 0
+const OWN: u32 = 1
+const WATCHED: u32 = 2
 
 pub fn allocator() -> Allocator {
-    if @atomicLoad(u32, &ready, acquire) == 0 {
+    var which = @atomicLoad(u32, &ready, acquire)
+    if which == 0 {
         sys.lock(&readyLock)
         if ready == 0 {
-            // (quiet: a failed malloc returns NULL with ENOMEM and writes
-            // nothing to the program's stderr)
-            heap = gpa.init(bootstrap.page_allocator.quiet())
-            @atomicStore(u32, &ready, 1, release)
+            // (The first block may be asked for before the start has
+            // installed std.crash: the check reads the environment itself.)
+            if leaks.watch() {
+                @atomicStore(u32, &ready, WATCHED, release)
+            } else {
+                // (quiet: a failed malloc returns NULL with ENOMEM and
+                // writes nothing to the program's stderr)
+                heap = gpa.init(bootstrap.page_allocator.quiet())
+                @atomicStore(u32, &ready, OWN, release)
+            }
         }
+        which = ready
         sys.unlock(&readyLock)
     }
+    if which == WATCHED { return process_heap.allocator() }
     return gpa.interface(&heap)
 }
 
@@ -145,4 +166,80 @@ pub export fn malloc_usable_size(block: usize) -> usize { return usable(block) }
 // glibc's tuning knobs: nothing to tune.
 pub export fn mallopt(parameter: i32, value: i32) -> i32 { return 1 }
 
-pub export fn malloc_trim(pad: usize) -> i32 { return 0 }
+// Gives back what is free and need not stay (the heap's trim); 1 when that
+// was anything. (glibc's `pad`, what to leave at the end of its one block
+// of memory, has no meaning here.)
+pub export fn malloc_trim(pad: usize) -> i32 {
+    _ = allocator()
+    if ready == WATCHED { return if process_heap.trim() != 0 { 1 } else { 0 } }
+    return if gpa.trim(&heap) != 0 { 1 } else { 0 }
+}
+
+// The bytes the slabs take and what of them is out, and the large blocks'
+// (stdio.mlx's malloc_stats).
+pub fn slabBytes() -> usize {
+    _ = allocator()
+    if ready == WATCHED { return process_heap.slabCount() * gpa.SLAB }
+    return gpa.slabCount(&heap) * gpa.SLAB
+}
+
+pub fn slabBytesOut() -> usize {
+    _ = allocator()
+    if ready == WATCHED { return process_heap.liveBytes() - process_heap.largeBytes() }
+    return gpa.liveBytes(&heap) - gpa.largeBytes(&heap)
+}
+
+pub fn largeBytesOut() -> usize {
+    _ = allocator()
+    if ready == WATCHED { return process_heap.largeBytes() }
+    return gpa.largeBytes(&heap)
+}
+
+// --- what the leak check is told ---------------------------------------------
+//
+// For a program in C or C++ whose memory does not all come from malloc: a
+// collector's heap, pictures, tiles, memory on the card. Each is nothing
+// (one load and a branch) while the process is not watched.
+
+fn textOf(text: usize) -> []const u8 {
+    var bytes: [*]const u8 = undefined
+    unsafe { bytes = @ptrFromInt([*]const u8, text) }
+    var length: usize = 0
+    while bytes[length] != 0 { length += 1 }
+    return bytes[0..length]
+}
+
+// 1 while the process's memory is watched (MLX_LEAK_CHECK, or a watcher of
+// MLX Observatory): a program collects what it notes only then.
+pub export fn mlx_memory_watched() -> i32 { return if leaks.watched() { 1 } else { 0 } }
+
+// `bytes` in use of `reserved` taken for `purpose` (a NUL-ended name of at
+// most 79 bytes; noted again, the numbers are replaced). `own` not 0: pages
+// of its own, which no block of malloc and no mmap accounts for; 0: a
+// view of memory that is counted already (the live objects in a
+// collector's blocks).
+pub export fn mlx_memory_note(purpose: usize, bytes: usize, reserved: usize, own: i32) -> void {
+    if !leaks.watched() || purpose == 0 { return }
+    leaks.note(textOf(purpose), bytes, reserved, if own != 0 { leaks.OWN } else { leaks.INSIDE })
+}
+
+// The same counted as it goes: `more` bytes taken, `less` given back.
+pub export fn mlx_memory_change(purpose: usize, more: usize, less: usize, own: i32) -> void {
+    if !leaks.watched() || purpose == 0 { return }
+    leaks.noteChange(textOf(purpose), more, less, if own != 0 { leaks.OWN } else { leaks.INSIDE })
+}
+
+// From now on a block is `since the mark` in the memory file (a page about
+// to load: what is new afterwards is the page's).
+pub export fn mlx_memory_mark() -> void { leaks.mark() }
+
+// The memory file written now, and its path into `into` (`capacity`
+// bytes, NUL-ended): its length, 0 when the process is not watched or has
+// no file. A program that wants two moments compared copies the file
+// after each.
+pub export fn mlx_memory_snapshot(into: usize, capacity: usize) -> usize {
+    if !leaks.watched() { return 0 }
+    leaks.writeNow()
+    if into == 0 || capacity == 0 { return 0 }
+    unsafe { return leaks.snapshotFile(@ptrFromInt([*]u8, into), capacity) }
+}

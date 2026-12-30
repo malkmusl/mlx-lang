@@ -58,11 +58,22 @@ private:
 
 // --- Pixels --------------------------------------------------------------
 
-// The pixels of IMAGE, when they are in memory as 8-bit colours.
-static bool pixelsOf(const SkImage& image, MlxDarkPixels& result)
+static std::atomic<SkBitmap (*)(const SkImage&)> picturePixels;
+
+void mlxDarkSetPicturePixels(SkBitmap (*pixels)(const SkImage&)) { picturePixels.store(pixels); }
+
+// The pixels of IMAGE, when they are in memory as 8-bit colours, or can be
+// at once (a picture of a file's): they are there as long as KEPT and IMAGE
+// are.
+static bool pixelsOf(const SkImage& image, MlxDarkPixels& result, SkBitmap& kept)
 {
     SkPixmap map;
-    if (!image.peekPixels(&map) || map.width() < 1 || map.height() < 1 || map.rowBytes() % 4)
+    auto* ofPicture = image.isLazyGenerated() ? picturePixels.load() : nullptr;
+    if (ofPicture)
+        kept = ofPicture(image);
+    if (ofPicture ? !kept.peekPixels(&map) : !image.peekPixels(&map))
+        return false;
+    if (map.width() < 1 || map.height() < 1 || map.rowBytes() % 4)
         return false;
     if (map.colorType() != kBGRA_8888_SkColorType && map.colorType() != kRGBA_8888_SkColorType)
         return false;
@@ -100,7 +111,8 @@ public:
             return m_pixels;
         Timed timed(changes, changeNanoseconds);
         MlxDarkPixels source;
-        if (pixelsOf(*m_source, source) && m_pixels.tryAllocPixels(m_info)) {
+        SkBitmap kept;
+        if (pixelsOf(*m_source, source, kept) && m_pixels.tryAllocPixels(m_info)) {
             mlxCookDarkPixels(source, m_recipe, m_pixels.getAddr32(0, 0), static_cast<int>(m_pixels.rowBytes() / 4));
             m_pixels.setImmutable();
         }
@@ -498,7 +510,8 @@ MlxDarkImageVerdict mlxDarkImage(const SkImage& image, const SkRect& source, con
     if (!isTurned(place))
         return unchanged;
     MlxDarkPixels pixels;
-    if (!pixelsOf(image, pixels))
+    SkBitmap kept;
+    if (!pixelsOf(image, pixels, kept))
         return unchanged;
     if (watched) {
         bool isNew = !entry;
