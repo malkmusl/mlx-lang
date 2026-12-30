@@ -1417,7 +1417,7 @@ void MlxLayerTreeHost::holdTiles(bool holds)
     flushScene();
     m_compositionRequired = false;
     m_compositorQueue->dispatch([this, alive = m_alive] {
-        if (!alive->load() || m_visible.load() || m_gpuGone.load())
+        if (!alive->load() || m_visible.load() || m_compositorGone.load())
             return;
         flushCompositingState({ CompositionReason::RenderingUpdate });
         Locker locker { m_frameLock };
