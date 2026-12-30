@@ -1817,12 +1817,14 @@ compiles for brixOS and has not run there.
 - The block takes copies and owners, nothing by reference. What it reaches
   is refused where a task's is warned of: a written plain variable, std's
   too, is MLX-E7008, a foreign function outside `unsafe` MLX-E7012.
-- std's allocation path, std.fs, std.io, std.leaks, std.live and the
-  crash report no longer hold a plain variable in a thread's reach without
-  a word: `unsafe` around each use, with what keeps it for one thread, in
-  the same bytes; the functions std keeps by their address are `@shared`
-  words. `mlx4 --report=threads` finds no place in a thread that
-  allocates.
+- std's allocation path, std.fs, std.io, std.net and std.http with TLS,
+  std.spawn, std.leaks, std.live and the crash report no longer hold a
+  plain variable in a thread's reach without a word: `unsafe` around each
+  use, with what keeps it for one thread, or `@shared` outside the
+  closure, in the same code; the functions std keeps by their address are
+  `@shared` words. `mlx4 --report=threads` finds no place for a thread
+  that uses all of these (`tests/threads/thread_std_reach.mlx`), on Linux
+  and on brixOS.
 - A function gives back a `@local` handle it may have failed to get
   (`!Thread(T)`); a scope whose body hands on a cancel answers with the
   error that caused it.
