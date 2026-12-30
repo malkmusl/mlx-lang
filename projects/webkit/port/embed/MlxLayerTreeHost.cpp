@@ -312,13 +312,16 @@ private:
         : DisplayRefreshMonitor(displayID)
         , m_observer([this](MonotonicTime) { return tick(); })
     {
-        // As WebDisplayRefreshMonitor: one tick more after the last asked
-        // for. A client that wants fewer frames than the display has (30 a
-        // second) lets the tick between its own pass, and without another
-        // it would wait for ever, scheduled, for its next update.
+        // As WebDisplayRefreshMonitor, ticks more after the last asked for:
+        // a client that wants fewer frames than the display has (30 a
+        // second, the fewest WebCore asks for by ticks) lets those between
+        // its own pass, and without more it would wait for ever, scheduled,
+        // for its next update. One at 60 a second; at 240 seven (with one,
+        // a page's first update never came).
+        unsigned rate = MlxDisplayLink::framesPerSecond();
         {
             Locker locker { lock() };
-            setMaxUnscheduledFireCount(1);
+            setMaxUnscheduledFireCount(rate > 60 ? rate / 30 - 1 : 1);
         }
         MlxDisplayLink::singleton().add(m_observer);
     }
@@ -333,36 +336,60 @@ private:
     }
 
     // A tick that finds the main thread still in the refresh of the one
-    // before (an update that takes longer than a frame of the display's),
-    // with the next refresh already asked for, is not lost, as
-    // DisplayRefreshMonitor would have it: that refresh is late, and comes
-    // when the main thread is through with this one (refreshLate), not at
-    // the tick after. However many ticks passed, one refresh: never more
-    // refreshes than ticks, and one asked for in time waits for its tick.
+    // before (an update that takes longer than a frame of the display's) is
+    // not lost, as DisplayRefreshMonitor would have it: if the next refresh
+    // is asked for when that one ends, it is late, and comes then
+    // (refreshLate), not at the tick after. However many ticks passed, one
+    // refresh: never more refreshes than ticks. (Asked for before the tick
+    // or after: most pages call requestAnimationFrame at the end of a
+    // callback that takes its time.)
     void displayLinkFired(const DisplayUpdate& update) final
     {
         {
             Locker locker { lock() };
-            if (isScheduled() && !isPreviousFrameDone() && !mlxChainIsSerial()) {
-                m_tickMissed = true;
+            if (!isPreviousFrameDone() && !mlxChainIsSerial()) {
+                if (!m_ticksKept++)
+                    m_firstKept = update.updateIndex;
                 MLX_CHAIN("link", "tick: the main thread is in the refresh before, this one is kept");
-            } else
+            } else {
+                // (A tick kept until now is this one's past: its refresh
+                // would be a second one in the same frame.)
+                m_ticksKept = 0;
                 MLX_CHAIN("link", "tick%s", isScheduled() ? ": refresh sent to the main thread" : " (no refresh asked for)");
+            }
         }
         DisplayRefreshMonitor::displayLinkFired(update);
     }
 
-    void refreshLate(const DisplayUpdate& update)
+    // The refresh of a tick kept, once the main thread is through with the
+    // one before: of the first tick kept that a client wants (at 120 a
+    // second a page's updates come with every other tick; with one it does
+    // not want, the request would be used up, no update made of it, and
+    // the page stand still). None of them wanted: the request stands, and
+    // the next tick answers it. A task of its own for the main thread: the
+    // window's turn is between the two, with the frame of the update just
+    // made and the input that came during it.
+    void refreshLate()
     {
+        std::optional<DisplayUpdate> late;
         {
             Locker locker { lock() };
-            if (!std::exchange(m_tickMissed, false) || !isScheduled() || !isPreviousFrameDone())
+            unsigned kept = std::exchange(m_ticksKept, 0);
+            if (!kept || !isScheduled() || !isPreviousFrameDone())
+                return;
+            unsigned rate = MlxDisplayLink::framesPerSecond();
+            for (unsigned i = 0; i < std::min(kept, rate) && !late; ++i) {
+                DisplayUpdate update { (m_firstKept + i) % rate, rate };
+                if (update.relevantForUpdateFrequency(maxClientPreferredFramesPerSecond().value_or(rate)))
+                    late = update;
+            }
+            if (!late)
                 return;
             setIsScheduled(false);
             setIsPreviousFrameDone(false);
         }
-        MLX_CHAIN("main", "refresh of a tick that passed meanwhile: at once");
-        displayDidRefresh(update);
+        MLX_CHAIN("main", "refresh of a tick that passed meanwhile: next");
+        dispatchDisplayDidRefresh(*late);
     }
 
     bool startNotificationMechanism() final
@@ -381,15 +408,17 @@ private:
         RunLoop::mainSingleton().dispatch([protectedThis = Ref { *this }, update] {
             MLX_CHAIN("main", "refresh begins");
             protectedThis->displayDidRefresh(update);
-            protectedThis->refreshLate(update);
+            protectedThis->refreshLate();
         });
     }
 
     MlxDisplayLinkObserver m_observer;
     std::atomic<bool> m_running { false };
     unsigned m_updateIndex { 0 };
-    // (Under lock().)
-    bool m_tickMissed { false };
+    // The ticks kept for a late refresh, and the first one's index. (Under
+    // lock().)
+    unsigned m_ticksKept { 0 };
+    unsigned m_firstKept { 0 };
 };
 
 // ---------------------------------------------------------------------------

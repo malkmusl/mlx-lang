@@ -1195,10 +1195,18 @@ What WebKit has for compositing, and what the port takes:
   while the one before was not yet taken runs at once when it is, not at the
   next tick; a tick that finds the main thread busy with the last refresh
   is kept, not dropped (`MlxDisplayRefreshMonitor::displayLinkFired`,
-  `refreshLate`: the refresh runs as soon as the one before is done, once,
-  however many ticks passed), so `requestAnimationFrame` keeps the
-  display's rhythm: one callback a refresh, no more than one a tick over
-  time. Voyager shows a frame before it turns WebCore's loop again
+  `refreshLate`: if a refresh is asked for when the one before is done,
+  before the tick or, as most pages do, at the end of a long callback, it
+  runs once, however many ticks passed, as the main thread's next task: the
+  window's turn is between the two, so input is heard and the frame just
+  made is shown), so
+  `requestAnimationFrame` keeps the display's rhythm: one callback a
+  refresh, no more than one a tick over time. The kept refresh is of a tick
+  that the page's updates come with: on a display faster than 60 a second
+  they come with every other tick or fewer (`relevantForUpdateFrequency`),
+  and one of another tick would use the request up without an update, and
+  the page stand still; for the same reason the clock goes on for as many
+  ticks after the last asked for as lie between two updates. Voyager shows a frame before it turns WebCore's loop again
   (`showFrameFirst` in engine.cpp: the window's frame-ready event is
   answered first, one turn at most held back), since the next update now
   sits in that loop when a frame becomes ready. Resize, a hidden page, a
