@@ -6406,8 +6406,18 @@ it is given), `e7008_task_std_global`, `e7008_reduce_combine`,
 `e7008_drop_entry` and `e7008_shared_parts`.
 `tools/check_codemap_threads.sh` is the command's test.
 
+*Single-threaded*: what a loader maps of 57 programs stayed the same to
+the byte over the closure's wrapping (Is). The repairs of the libraries
+change the programs that use them. The compiler makes 318 programs of the
+identity list as the trunk's does (Ic: 308 the same files, 10 refused by
+both).
+
 *Not there*: nothing of it was run on brixOS; the programs compile for it
-without a word.
+without a word. `tools/raw_wrappers.baseline` (step 15) is about 680
+entries behind the tree, most of them of the picture codecs and std.task,
+and this step's own are not in it either (std.unicode's breaks and kept
+strings, std.build's builder): `tools/check_raw_wrappers.sh` fails until
+somebody goes through that list.
 
 **24. N1: Nebula, the first user** (RT 7.4, LANG L10). The filter loop
 (`filterBlocks` in `projects/nebula/ui/filterdialog.mlx`, today one
