@@ -416,10 +416,13 @@ not as many as there are processors. When the folder shown changes, the
 batch ends after the picture it is at and the new folder's pictures are
 the next batch. The work was a child process before (fork, wait4 and a
 priority set by a Linux call number); it is a task now, on both
-systems. `tests/1003_thumbs_task_runtime.mlx` runs it without a window:
-made and read back from the cache, the marks of failure, the large
-picture not decoded, a batch ended by a changed folder, the works closed
-on a batch.
+systems. A thumbnail and a mark of failure get the time of the file as
+the task found it, not the time they were written at, so a file that is
+replaced while the task reads it is newer than what was made of it and
+is asked for again. `tests/1003_thumbs_task_runtime.mlx` runs it without
+a window: made and read back from the cache, the marks of failure, the
+large picture not decoded, a batch ended by a changed folder, a picture
+replaced while it is read, the works closed on a batch.
 
 The file manager reads the folder it shows the same way
 (`projects/filemanager-shared/reading.mlx`): a pool task reads the
