@@ -37,6 +37,24 @@
 #     LIR of `allocate` after optimization there is no copy of it and no
 #     zeroing left (region_loads.mlx), and its frame holds no place
 #     (frame.mlx);
+#   - tests/compareloads.c: a load read only by the branch after it is
+#     compared in memory (cmp BYTE PTR [rdi+5], 0x21), one read of the
+#     load's width, where the constant is one its bytes can hold; not a
+#     value read twice, a float, a bit field or a register's
+#     (MLX_CC_COMPARE_LOADS=0 turns it off);
+#   - tests/coldlast.c: the block of a crash (a call of a function that
+#     does not return) goes behind its function's other code, so the code
+#     after the check follows its branch (block_order.mlx); not a block
+#     that returns, nor one that is the last already
+#     (MLX_CC_COLD_LAST=0 turns it off);
+#   - tests/savepoints.c: with MLX_CC_SAVE_POINTS=1 a function saves its
+#     callee-saved registers where its blocks first use them
+#     (save_points.mlx), so the short way
+#     out of `cached` neither saves nor restores, each register by
+#     itself (a parameter's on entry, the long way's where it starts); on
+#     entry when the long way joins the short one again (with
+#     MLX_CC_SAVE_POINTS=1; without, always on entry); no caller's
+#     register comes back changed;
 #   - separate compilation: every program again from objects (-c, one
 #     per .c file; the second file through an archive mlx-ar made, found
 #     by -L and -l) linked by mlx-cc, printing the same on mlxlibc (the
@@ -152,6 +170,70 @@ status=0
 echo "exit $status" >> "$work/splitplaces_off.out"
 cmp -s "$tests/splitplaces.expected" "$work/splitplaces_off.out" || fail "splitplaces prints otherwise with MLX_CC_SPLIT=0"
 echo "ok   splitplaces: points and rectangles are slots, a structure handed out and a volatile one stay in memory"
+
+# A load read only by the branch after it: compared in memory, where the
+# constant is one its bytes can hold; not a value read twice, a float, a
+# bit field, a register's, a constant out of the bytes' range.
+MLX_CC_LIR_TRACE=1 "$cc" -c -o "$work/compareloads.o" "$tests/compareloads.c" 2> "$work/compareloads.trace" || fail "compareloads.c does not compile with the LIR trace"
+compared() { sed -n "s/^lir: compares in memory \([0-9]*\) of $1\$/\1/p" "$work/compareloads.trace"; }
+for name in b_eq b_ne b_ge b_lt b_gt255 b_eq255 sb_lt sb_ge sb_eq sb_ne sb_gt h_eq h_lt h_ge sh_lt sh_gt sh_eq w_eq w_lt w_ge w_eqm1 sw_lt sw_ge sw_eq sw_le q_eq q_lt q_ge sq_lt sq_le p_eq q_ltr sq_ltr idx_b idx_w ptr_b ptr_nb ptr_sq; do
+    [[ $(compared $name) == 1 ]] || fail "compareloads: $name compares $(compared $name) loads in memory, not its one"
+done
+[[ $(compared twice) == 4 ]] || fail "compareloads: twice compares $(compared twice) loads in memory, not its four"
+for name in b_eq256 b_ltm1 sb_eq200 q_gt sq_gt both flt bitf reg; do
+    [[ $(compared $name) == 0 ]] || fail "compareloads: $name compares $(compared $name) loads in memory (a constant its bytes cannot hold, a value read twice, a float, a bit field or a register)"
+done
+MLX_CC_COMPARE_LOADS=0 MLX_CC_LIR_TRACE=1 "$cc" -c -o "$work/compareloads.o" "$tests/compareloads.c" 2> "$work/compareloads.trace" || fail "compareloads.c does not compile with MLX_CC_COMPARE_LOADS=0"
+[[ -z $(grep '^lir: compares in memory [1-9]' "$work/compareloads.trace") ]] || fail "compareloads: MLX_CC_COMPARE_LOADS=0 still compares in memory"
+echo "ok   compareloads: 39 loads read by a branch alone are compared in memory, 9 that may not be are not, none with MLX_CC_COMPARE_LOADS=0"
+
+# A crash's block behind its function's other code: the function's code
+# ends in the call and ud2, no jump over them on the way that goes on.
+MLX_CC_LIR_TRACE=1 "$cc" -c -o "$work/coldlast.o" "$tests/coldlast.c" 2> "$work/coldlast.trace" || fail "coldlast.c does not compile with the LIR trace"
+moved() { sed -n "s/^lir: cold blocks moved \([0-9]*\) of $1\$/\1/p" "$work/coldlast.trace"; }
+for name in one stores reads loop address floats puns; do
+    [[ $(moved $name) == 1 ]] || fail "coldlast: $name has $(moved $name) blocks moved behind its code, not its one"
+done
+[[ $(moved two) == 2 ]] || fail "coldlast: two has $(moved two) blocks moved behind its code, not its two"
+for name in die fill returns; do
+    [[ $(moved $name) == 0 ]] || fail "coldlast: $name has $(moved $name) blocks moved (it has no block that ends the run)"
+done
+# (`one`: the check, the load, the return, then the crash: nothing after ud2.)
+objdump -d --no-show-raw-insn "$work/coldlast.o" | awk '/^[0-9a-f]+ <one>:/ { on = 1; next } /^[0-9a-f]+ <.*>:/ { on = 0 } on && NF > 1 && $2 != "int3" { print $2 }' > "$work/coldlast.one"
+[[ $(grep -v '^nop' "$work/coldlast.one" | tail -1) == ud2 ]] || fail "coldlast: one does not end in its crash (ud2): $(tr '\n' ' ' < "$work/coldlast.one")"
+[[ $(grep -c '^jmp' "$work/coldlast.one") == 0 ]] || fail "coldlast: one jumps over its crash: $(tr '\n' ' ' < "$work/coldlast.one")"
+MLX_CC_COLD_LAST=0 MLX_CC_LIR_TRACE=1 "$cc" -c -o "$work/coldlast.o" "$tests/coldlast.c" 2> "$work/coldlast.trace" || fail "coldlast.c does not compile with MLX_CC_COLD_LAST=0"
+[[ -z $(grep '^lir: cold blocks moved [1-9]' "$work/coldlast.trace") ]] || fail "coldlast: MLX_CC_COLD_LAST=0 still moves blocks"
+"$cc" -o "$work/coldlast.on" "$tests/coldlast.c" 2> /dev/null && MLX_CC_COLD_LAST=0 "$cc" -o "$work/coldlast.off" "$tests/coldlast.c" 2> /dev/null || fail "coldlast.c does not build"
+[[ $("$work/coldlast.on") == $("$work/coldlast.off") && $("$work/coldlast.on") == $(head -1 "$tests/coldlast.expected") ]] || fail "coldlast: the program prints $("$work/coldlast.on") with the blocks moved, $("$work/coldlast.off") without, expected $(head -1 "$tests/coldlast.expected")"
+echo "ok   coldlast: 9 blocks that end in a crash are behind their functions' code, none in 3 functions without one, none with MLX_CC_COLD_LAST=0; the program prints the same"
+
+# The callee-saved registers saved where the blocks first use them: the
+# way out of `cached` before its first return holds no callee-saved
+# register, the way after it saves and restores them.
+MLX_CC_SAVE_POINTS=1 MLX_CC_LIR_TRACE=1 "$cc" -c -o "$work/savepoints.o" "$tests/savepoints.c" 2> "$work/savepoints.trace" || fail "savepoints.c does not compile with MLX_CC_SAVE_POINTS=1 and the LIR trace"
+saving() { sed -n "s/^lir: save points \([0-9]*\) of $1\$/\1/p" "$work/savepoints.trace"; }
+for name in cached param looped ends; do
+    [[ $(saving $name) == 1 ]] || fail "savepoints: $name saves at $(saving $name) labels, not at its one"
+done
+[[ $(saving two) == 2 ]] || fail "savepoints: two saves at $(saving two) labels, not at its two"
+for name in joins turns slow other; do
+    [[ $(saving $name) == 0 ]] || fail "savepoints: $name saves at $(saving $name) labels (a long way that joins the short one, a loop around both, no short way: on entry)"
+done
+# (`param` keeps its parameter in a callee-saved register: that one is
+# saved on entry, the long way's two where it starts.)
+objdump -d --no-show-raw-insn "$work/savepoints.o" | awk '/^[0-9a-f]+ <param>:/ { on = 1; next } /^[0-9a-f]+ <.*>:/ { on = 0 } on && NF > 1' > "$work/savepoints.param"
+[[ $(awk '{ print } $2 ~ /^ret/ { exit }' "$work/savepoints.param" | grep -cE '%(rbx|r1[2-5]),-?0x[0-9a-f]+\(%rbp\)') == 1 ]] || fail "savepoints: param does not save its one register on the short way: $(head -12 "$work/savepoints.param")"
+
+objdump -d --no-show-raw-insn "$work/savepoints.o" | awk '/^[0-9a-f]+ <cached>:/ { on = 1; next } /^[0-9a-f]+ <.*>:/ { on = 0 } on && NF > 1' > "$work/savepoints.cached"
+short=$(awk '{ print } $2 ~ /^ret/ { exit }' "$work/savepoints.cached")
+[[ -n "$short" && -z $(grep -E '%rbx|%r1[2-5]' <<< "$short") ]] || fail "savepoints: the short way out of cached touches a callee-saved register: $short"
+[[ $(grep -cE '%(rbx|r1[2-5]),-?0x[0-9a-f]+\(%rbp\)' "$work/savepoints.cached") -ge 1 ]] || fail "savepoints: cached saves no callee-saved register on its long way"
+MLX_CC_LIR_TRACE=1 "$cc" -c -o "$work/savepoints.o" "$tests/savepoints.c" 2> "$work/savepoints.trace" || fail "savepoints.c does not compile with the LIR trace"
+[[ -z $(grep '^lir: save points [1-9]' "$work/savepoints.trace") ]] || fail "savepoints: a label saves without MLX_CC_SAVE_POINTS=1"
+MLX_CC_SAVE_POINTS=1 "$cc" -o "$work/savepoints.on" "$tests/savepoints.c" 2> /dev/null && "$cc" -o "$work/savepoints.off" "$tests/savepoints.c" 2> /dev/null && MLX_CC_SAVE_POINTS=1 "$cc" -O2 -o "$work/savepoints.on2" "$tests/savepoints.c" 2> /dev/null || fail "savepoints.c does not build"
+[[ $("$work/savepoints.on") == $("$work/savepoints.off") && $("$work/savepoints.on2") == $("$work/savepoints.off") && $("$work/savepoints.on") == $(head -1 "$tests/savepoints.expected") ]] || fail "savepoints: the program prints $("$work/savepoints.on") with MLX_CC_SAVE_POINTS=1 ($("$work/savepoints.on2") at -O2), $("$work/savepoints.off") without, expected $(head -1 "$tests/savepoints.expected")"
+echo "ok   savepoints: 6 labels of 5 functions save callee-saved registers, 4 functions save on entry, cached's short way touches none and param's one, none without MLX_CC_SAVE_POINTS=1; no caller's register changes"
 
 # The variants: what each predefines, as gcc does.
 variants=0
@@ -311,7 +393,7 @@ for name in "${programs[@]}"; do
     one=$("$work/parts_check" "$work/sep/$name.o") || fail "$name.o: $one"
     [[ $one == "1 divided, 0 whole" ]] || whole+=("$name")
 done
-[[ "${whole[*]}" == "bootasm fileasm" ]] || fail "the objects not divided are those of ${whole[*]}, not bootasm's and fileasm's (their asm stands outside functions)"
+[[ "${whole[*]}" == "bootasm fileasm savepoints" ]] || fail "the objects not divided are those of ${whole[*]}, not bootasm's, fileasm's and savepoints' (their asm stands outside functions)"
 nm "$work/sep/objectparts.o" > "$work/objectparts.nm"
 for wanted in 't keptFunction' 'd keptVariable' 'r keptText' 'r texts' 'r handlers' 'R limits' 'W unreferenced'; do
     grep -q " $wanted\$" "$work/objectparts.nm" || fail "objectparts.o lacks '$wanted': $(cat "$work/objectparts.nm")"

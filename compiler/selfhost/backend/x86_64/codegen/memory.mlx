@@ -773,6 +773,7 @@ pub const Memory = struct {
     fn emitLoad(state: *state_module.State, index: usize, instruction: lir_module.Inst) -> void {
         if state.*.loadDone == index { return }
         Self.deferAddress(state, instruction.arg0)
+        if state.*.compareLoads && Self.deferCompare(state, index, instruction) { return }
         if instruction.arg0 == state.*.fusedGep && instruction.arg0 != lir_module.NONE {
             const width = if instruction.arg1 == lir_module.NONE { 8 } else { instruction.arg1 }
             if state.*.fusedScaled {
@@ -882,6 +883,155 @@ pub const Memory = struct {
             encoder.emitLoadPointer(state.*.enc, destination, pointer, width)
         }
         state_module.State.storeResult(state, index, destination)
+    }
+
+    // (State.compareLoads.) The constant a load of `width` bytes, sign-
+    // or zero-extended, is compared with, as the immediate of a cmp of
+    // that width: (false, 0) for one the bytes cannot equal (the
+    // comparison is left to the registers) or that no immediate holds.
+    fn compareImmediate(value: i64, width: usize, signed: bool) -> (bool, i32) {
+        if width == 8 {
+            if value < -2147483648 || value > 2147483647 { return -> (false, 0) }
+            return -> (true, @intCast(i32, value))
+        }
+        const half = @intCast(i64, 1) << @intCast(u6, width * 8 - 1)
+        if signed {
+            if value < 0 - half || value >= half { return -> (false, 0) }
+            return -> (true, @intCast(i32, value))
+        }
+        if value < 0 || value >= half * 2 { return -> (false, 0) }
+        if value >= half { return -> (true, @intCast(i32, value - half * 2)) }
+        return -> (true, @intCast(i32, value))
+    }
+
+    // (State.compareLoads.) A load of an integer read once, by the branch
+    // that is the next instruction making code: a condbr on it, or an
+    // icmp_br whose comparison has it on the left and on the right a
+    // constant its bytes can hold or, for a word, a value that is in a
+    // register now. Nothing is made here: the branch compares the bytes
+    // in memory (emitDeferredCompare), at the place the load would have
+    // been, one read of the same width (a volatile's too). What the
+    // address is made of lives on to the branch.
+    fn deferCompare(state: *state_module.State, index: usize, instruction: lir_module.Inst) -> bool {
+        if index >= state.*.slotCapacity || state.*.valueReads[index] != 1 || state_module.State.valueHome(state, index) != 0 { return false }
+        if state_module.State.isFloatValue(state, instruction) || state_module.State.typeWordCount(state, instruction.typeId) != 1 { return false }
+        const width = if instruction.arg1 == lir_module.NONE { 8 } else { instruction.arg1 }
+        if width != 1 && width != 2 && width != 4 && width != 8 { return false }
+        const count = lir_module.instCount(state.*.lir)
+        if instruction.arg0 == lir_module.NONE || instruction.arg0 >= count { return false }
+        const fused = instruction.arg0 == state.*.fusedGep
+        var gep = instruction
+        if fused {
+            gep = lir_module.getInst(state.*.lir, state.*.fusedGep)
+            if gep.opcode != lir_module.Opcode.gep || gep.arg0 == lir_module.NONE || gep.arg0 >= count { return false }
+            if state.*.fusedScaled && (gep.arg1 == lir_module.NONE || gep.arg1 >= count) { return false }
+        } else if state_module.State.slotFloatHome(state, instruction.arg0) != 0 || lir_module.registerHome(state.*.lir, instruction.arg0) != 0 {
+            return false
+        }
+        const next = state_module.State.nextMakingCode(state, index)
+        if next == lir_module.NONE || state.*.lastUse[index] != next { return false }
+        const branch = lir_module.getInst(state.*.lir, next)
+        if branch.arg1 == branch.arg2 { return false }
+        if branch.opcode == lir_module.Opcode.icmp_br {
+            if branch.arg0 == lir_module.NONE || branch.arg0 >= count { return false }
+            const comparison = lir_module.getInst(state.*.lir, branch.arg0)
+            if comparison.arg1 != index || comparison.arg2 == index || comparison.arg0 > 9 { return false }
+            if comparison.arg2 == lir_module.NONE || comparison.arg2 >= count { return false }
+            const right = lir_module.getInst(state.*.lir, comparison.arg2)
+            if right.opcode == lir_module.Opcode.const_i && !state_module.State.isFloatValue(state, right) {
+                if !Self.compareImmediate(@bitCast(i64, @intCast(u64, right.arg0)), width, instruction.arg2 == 1).0 { return false }
+            } else {
+                if width != 8 || comparison.arg2 >= index { return false }
+                const held = state_module.State.lazyRegister(state, comparison.arg2)
+                if !held.0 || held.1 == target.Register.rax || held.1 == target.Register.rcx || held.1 == target.Register.rdx { return false }
+            }
+        } else if branch.opcode != lir_module.Opcode.condbr || branch.arg0 != index {
+            return false
+        }
+        if fused {
+            Self.liveTo(state, gep.arg0, next)
+            if state.*.fusedScaled { Self.liveTo(state, gep.arg1, next) }
+        } else {
+            Self.liveTo(state, instruction.arg0, next)
+        }
+        state.*.deferredCompare = next
+        state.*.deferredCompareLoad = index
+        return true
+    }
+
+    fn liveTo(state: *state_module.State, value: usize, index: usize) -> void {
+        if value >= state.*.slotCapacity { return }
+        if state.*.lastUse[value] == lir_module.NONE || state.*.lastUse[value] < index { state.*.lastUse[value] = index }
+    }
+
+    // The compare of the load left to `branch` (deferCompare): its bytes
+    // in memory with the constant, with the right operand's register, or
+    // (a condbr) with 0. True when the bytes are fewer than a word and
+    // zero-extended: both sides are then below 2^63 as words, and a
+    // signed condition of the words is the unsigned one of the bytes.
+    pub fn emitDeferredCompare(state: *state_module.State, branch: lir_module.Inst) -> bool {
+        const load = lir_module.getInst(state.*.lir, state.*.deferredCompareLoad)
+        state.*.deferredCompare = lir_module.NONE
+        state.*.deferredCompareLoad = lir_module.NONE
+        state.*.compareLoadCount += 1
+        const width = if load.arg1 == lir_module.NONE { 8 } else { load.arg1 }
+        var immediate: i32 = 0
+        var by_register = false
+        var right = target.Register.rax
+        if branch.opcode == lir_module.Opcode.icmp_br {
+            const comparison = lir_module.getInst(state.*.lir, branch.arg0)
+            const constant = lir_module.getInst(state.*.lir, comparison.arg2)
+            if constant.opcode == lir_module.Opcode.const_i && !state_module.State.isFloatValue(state, constant) {
+                immediate = Self.compareImmediate(@bitCast(i64, @intCast(u64, constant.arg0)), width, load.arg2 == 1).1
+                // (Read here: a lazy one is used up, as where a register
+                // is compared with it.)
+                const taken = state_module.State.takeImmediate32(state, comparison.arg2)
+            } else {
+                by_register = true
+                right = state_module.State.lazyRegister(state, comparison.arg2).1
+            }
+        }
+        var base = target.Register.rbp
+        var scaled = target.Register.rax
+        var scale: usize = 0
+        var displacement: i32 = 0
+        if load.arg0 == state.*.fusedGep {
+            if state.*.fusedScaled {
+                const registers = Self.loadScaledRegisters(state)
+                base = registers.0
+                scaled = registers.1
+                scale = Self.fusedScale(state)
+            } else {
+                const place = Self.fusedFrameLocal(state)
+                if place.0 {
+                    displacement = place.1
+                } else {
+                    base = Self.fusedBase(state, target.Register.rax)
+                    displacement = state.*.fusedOffset
+                }
+            }
+            state.*.fusedGep = lir_module.NONE
+        } else {
+            const frame = state_module.State.frameAddress(state, load.arg0)
+            if frame.0 {
+                state_module.State.dropPending(state, load.arg0)
+                displacement = 0 - frame.1
+            } else {
+                const held = state_module.State.lazyRegister(state, load.arg0)
+                if held.0 {
+                    base = held.1
+                } else {
+                    state_module.State.loadOp(state, target.Register.rax, load.arg0)
+                    base = target.Register.rax
+                }
+            }
+        }
+        if by_register {
+            encoder.emitCmpAddressReg(state.*.enc, base, scaled, scale, displacement, right)
+        } else {
+            encoder.emitCmpAddressImm(state.*.enc, base, scaled, scale, displacement, immediate, width)
+        }
+        return width != 8 && load.arg2 != 1
     }
 
     // The atomics (lir.mlx; the codes are sema/builtins/atomics.mlx's). An
