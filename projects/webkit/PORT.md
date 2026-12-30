@@ -2240,11 +2240,13 @@ profile streams (8x8 transform, pyramid B, temporal direct, weighted
 P/B, slices) as ffmpeg does; tests/422_h264_cpu_decode_runtime.mlx
 checks test.mp4's output. A slice that cannot be decoded leaves its
 macroblocks concealed (the first reference's samples, or grey) and the
-picture's other slices decoded. The player decodes on a pool of threads
-(std.h264.decode's `Pool`, frame threading: one per processor but the
-caller's, at most 16, or `MLX_VIDEO_THREADS`): the caller's thread reads
-each picture's slice headers and builds its reference lists, a worker
-decodes it, its motion compensation waiting for the rows of a reference
+picture's other slices decoded. The player decodes several pictures at
+once on std.task's threads (std.h264.decode's `Pool`, frame threading:
+one for each processor but the caller's, at most 16, or
+`MLX_VIDEO_THREADS`; `MLX_TASK_WORKERS` is how many threads the pool
+has): the caller's thread reads each picture's slice headers and builds
+its reference lists, a worker decodes it (or the caller, while it waits
+and enough others are left for the workers), its motion compensation waiting for the rows of a reference
 still being decoded (each picture's rows are filtered and published as
 they are done) and its direct prediction for the colocated motion; a slot
 is written again only when the pictures reading it are done, and

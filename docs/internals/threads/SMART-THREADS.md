@@ -866,7 +866,7 @@ Sizes: **small** (a few hundred lines, few files), **medium**, **large**
 | 23 | L7 | R5 strict for tasks; `mlx-codemap threads` | L6b | medium + migration | yes |
 | 24 (built, 2026-12-29: the claim and the views; its five loops are `parallel_for` since 2026-12-30, with step 26) | N1 | Nebula's filters over tiles, on serial tasks | L7 | a migration of unknown size (step 14 counts it), then medium | when Nebula's closure counts no W6002 |
 | 25 | L8 | the deadlock rules | L6a, S2 | medium | yes, with K8 |
-| 26 (the pool built 2026-12-29, `std.task` and Nebula's loops on it 2026-12-30; not yet run on brixOS; open: the ports, the threshold; built ahead of steps 23 and 25, whose rules are not enforced yet) | S3 | the worker pool behind the same API; the speedup threshold | S2, L6b, L7, L8, K3 | large | G3's models stand (G3-MODELS.md) |
+| 26 (built: the pool 2026-12-29, `std.task`, Nebula's loops and the ports on it 2026-12-30, the threshold met; not yet run on brixOS; open: the lock's figures for G4; built ahead of steps 23 and 25, whose rules are not enforced yet) | S3 | the worker pool behind the same API; the speedup threshold | S2, L6b, L7, L8, K3 | large | G3's models stand (G3-MODELS.md) |
 | 27 | K5b | the kernel's waits off its one lock: wake lists on the objects; the word calls, a yield and the switch they make off the big lock; PCID and flushes of a range; one interrupt for a wide flush | K2c, K3; S3 measured | large | **blocked until G4**: models of the word path, of flushes with PCID and of the idle loop |
 | 28 | L12a | tasks read an owner's contents read-only (V12 lifted for owners) | L4, L6a; S3 measured | medium | after a review of its one rule |
 | 29 | O1 + L9 | the Thread Inspector's run-time part | S3 | medium | yes |
@@ -6449,9 +6449,10 @@ departs from the design and why.
   processor time of every run is within 2% of the serial loop's. A body that takes and
   frees 32 blocks, three workers: 7.4 us an item by std.heap's allocator,
   1.2 us by `std.shared.heap`; on one thread the cache costs 5 to 8%.
-- **Single-threaded**: (S)'s host half does not pass, on the trunk
-  either (d87a8ad85): it stops at `large-65536`, whose first passes pay
-  about 443,000 instructions once, so no pass count divides them. Its
+- **Single-threaded** (recorded again since, below): (S)'s host half did
+  not pass, on the trunk either (d87a8ad85): it stopped at
+  `large-65536`, whose first passes pay about 443,000 instructions once,
+  so no pass count divides them. Its
   operations were counted against that trunk one by one instead, the same
   passes on both: an allocation of the heap's classes 2 instructions
   fewer, a large block 3 fewer, `carve-32768` 4 fewer, all others but one
@@ -6460,9 +6461,10 @@ departs from the design and why.
   100 turns (std.turns itself is as it was). The recorded numbers
   (ba5ac68fe) are older than the trunk's own changes and want recording
   again. The brixOS half was not run.
-- **Not done here**: h264, h265 and the splash crews, Nebula's threshold
-  (decision 5.14), step 25's fixtures, the QEMU set and the lock's figures
-  for G4. The pool builds for brixOS and has not run there.
+- **Not done here**: h264, h265 and the splash crews and Nebula's
+  threshold (decision 5.14), which "the ports and the threshold" below
+  has; step 25's fixtures, the QEMU set and the lock's figures for G4.
+  The pool builds for brixOS and has not run there.
 
 *Step 26 as built, `std.task` on the pool* (2026-12-30; branch
 `wt-pc-join`). `std/src/task.mlx` stands on `std/src/task/raw.mlx` on
@@ -6550,6 +6552,135 @@ import, chosen when it is compiled.
   7 give no program (tests of a refusal, tests in need of the kernel's
   options), 53 differ: 50 reach std.net, std.spawn or std.task, 3 contain
   the compiler's changed module. The whole list was not run.
+
+*Step 26 as built, the ports and the threshold* (2026-12-30; branch
+`wt-pc-join`).
+
+- **Kept work.** A decoder's picture outlives the call that began it: it
+  is handed in by one call and waited for by a later one, and a picture
+  waits for rows of an earlier one. Both are against the rules of a task
+  scope (its tasks end with it, and none may wait for another), so the
+  decoders stand on the raw interface, not on task blocks (IF 5.1a, "Kept
+  work"): `raw.openKept`, `push`, `closeKept`, `sleepOn`. A kept scope
+  lies where its owner keeps it; its jobs are on a deque of their own
+  under the pool's lock, any thread hands them in, nobody joins them, and
+  a join that helps takes none of them.
+- **The crew** (`std/src/task/crew.mlx`) makes numbered pieces of that:
+  begun in the order of their numbers by a thread that runs them at once,
+  at most `seats` of them (16) beside the owner's own. That order is what
+  makes the wait for an earlier piece safe with any number of workers:
+  the earliest of those that run waits for nobody. A worker that sleeps
+  in a piece counts as blocked and another comes in its place.
+- **When the owner helps.** With one seat the old decoders kept one
+  processor busy and let the caller sleep. The owner decodes a picture
+  itself while it waits, but only when each seat has another to go on
+  with: it is the one that brings new pictures, and with no such bound a
+  player's single stream took 12 % longer with three threads (the owner
+  sat in a picture while the others had none). Of the rules measured
+  against the old program this one gains in every column below and loses
+  in none.
+- **h264 and h265**: no thread, stack or export of their own; what they
+  used of `std.thread`'s system half (`startExport`, `endExport`,
+  `leaveSignals`) is gone. A program that decodes is not in the
+  safe-thread regime by it, for it has no task block (IF 1 said it would
+  be). `threads` is the most pictures at once beside the caller's; the
+  threads are the pool's, so 16 on 4 processors no longer starts 16. The
+  same pictures (a checksum over every plane of a 1280 x 720 stream of 60
+  pictures, each decoder, with 0, 1, 3 and 16 threads; tests 418, 419,
+  422 to 424, 671 to 677, 934 and 936; through the WebKit plugin from two
+  C threads at once, 0 and 3 threads). Milliseconds, medians, the runs of
+  both programs in turn, the measured one in the real-time class, the
+  load about 12:
+
+  | | old, 3 threads | new, 3 | old, 1 | new, 1 | old, 0 | new, 0 |
+  |---|---|---|---|---|---|---|
+  | h264, 60 pictures | 1105 | 982 | 3305 | 1658 | 3069 | 3072 |
+  | h265, 60 pictures | 1850 | 1649 | 4489 | 2446 | 4609 | 4681 |
+  | the plugin, one stream | 1168 | 1101 | 3188 | 1876 | 3454 | 3502 |
+  | the plugin, two at once | 1760 | 1744 | 3216 | 1851 | 3463 | 3577 |
+
+  (3 threads: four runs each; 1 and 0: one run each. With 0 threads both
+  do the same work on the caller's thread: the difference is the
+  measure's.) At ordinary priority beside the others' work (load 10, four
+  runs each, 3 threads) one stream took 2939 ms and takes 2779, two at
+  once 5497 and 4052; single runs lie up to twice apart there.
+- **The splash** draws its bands in a `task.scope`: the caller and up to
+  seven tasks take the next band from one counter, the ones that take
+  longest first. A `parallel_range` over the bands was 14 to 29 % slower
+  than the old crew with four threads: a loop whose grain nobody gave runs its first item
+  alone to learn what one costs, here the longest band of the frame, and
+  its halves do not keep the order. So: **a loop of few long items wants
+  a grain of 1** (`Options.grain`) or its own counter. The tasks draw at
+  nice 10 as the old threads did; brixOS's splash draws alone. 235 frames
+  of a boot at 1280 x 720 with 1, 2, 3 and 8 threads and a still at
+  1920 x 1080 are the old program's to the byte. A frame, 4 threads: 2616
+  us at 3840 x 2160 (before: 2657), 1114 us at 1920 x 1080 (1134), the
+  medians of three runs of 60 frames. `tools/check_splash.sh` passes (two
+  of its parts are skipped on this machine: no /dev/dri, no second user).
+- **The threshold (decision 5.14) is met.** Nebula's 4096 x 4096 Gaussian
+  blur through `nebula --script`, wall time of the filter, median of 9 (3
+  runs of 3 blurs, the programs in turn in the same minutes); the
+  processor time is a run's, its start and its picture included:
+
+  | | median (best to worst), ms | against step 24 | processor time a run, s |
+  |---|---|---|---|
+  | step 24's serial program | 1160 (1129 to 1189) | | 7.84 |
+  | a pool of 4 workers | 291 (285 to 305) | **3.99 x** | 7.05 |
+  | 3 workers | 311 (299 to 330) | 3.74 x | 7.02 |
+  | 1 worker | 572 (555 to 613) | 2.03 x | 7.09 |
+  | step 24's, on one processor | 1136 (1103 to 1214) | | 7.68 |
+  | 1 worker, on one processor | 1038 (970 to 1069) | **9 % less** | 6.97 |
+
+  The machine was not quiet (load 17 to 19, other agents' builds): each
+  measured program ran in the first real-time class, so nothing of that
+  work ran in its place, though it shared caches and memory. Beside it,
+  at nice -20 in a scheduling group of its own and a load of 10 to 15,
+  the same three gave 1074, 584 (1 worker) and 318 ms (4 workers): 3.37
+  x. Two repairs came first, for the pool alone gave 331 ms where they
+  give 299 (the same hour): the tile pool gave its blocks to the system
+  and took new ones at every pass (it keeps one empty block for every
+  three in use now), and each part of a long filter was followed by a
+  whole frame of the window on one thread (a frame in which nothing but
+  the filter went on draws its bar alone). They help one thread too:
+  today's program built with the serial `std.task` takes 1042 ms (992 to
+  1098), and against that the pool gives **3.57 x** with 4 workers and
+  costs nothing on one processor.
+- **What a task costs** (`task_costs.mlx` again, the real-time class, best
+  of 5, eight runs in turn with the pool before this change; the load 18):
+  a spawn and join 0.155 us on one thread (before: 0.155; a call of the
+  function 6 ns), 0.30 to 0.40 us with a worker that takes some (0.29 to
+  0.41), a thousand spawned and then joined 0.40 to 0.46 us each with one
+  worker (0.35 to 0.43, in four later runs 0.37 to 0.47) and 0.39 to 0.49
+  with three (0.35 to 0.51). 4096 tiles: 169.2 ms in a plain loop and in
+  a parallel one with no thread, 84.7 with one worker (2.00 x), 42.5 with
+  three (3.98), 42.7 with four.
+- **(S) on the host** passes again. A turn and a large block are check
+  points of std.live, which looks every 100 ms and makes the program's
+  live segment, 443,000 instructions, when it is a second old; single
+  steps make it that old within a few passes. `live.holdLooks` keeps the
+  looks out of `single_speed`, and both lines count the same in every run
+  (887 a large block, 211 a turn). `tools/single_thread_speed.expected`
+  is recorded again at 79f32bd1b, and a check after it finds every line
+  the same. 33 of the 34 are lower than at ba5ac68fe. **`turn` is higher,
+  211 where it was 87**: a turn reads the clock since std.live's check
+  points (fcd2e1d6f), until the live segment is there; that is std.live's
+  price, not the pool's. The brixOS lines are of before std.live and want
+  recording; that takes QEMU, which was not run here.
+- **Tests**: 970 (the crew on pools of 1, 2, 7 workers and none), `crew`
+  in `task_checks.mlx` (a forked child that waits for its parent's
+  pieces), `piece` and `blocked` in `crash_silent_ways.mlx` (a worker's
+  stack that runs out in a piece), `decoder_pool_ends.mlx` (nothing of a
+  crew runs after its end). Taking out any of these makes 970 fail: a
+  join that takes no kept job, thieves that look at the kept deque, a
+  close that waits, a seat for one piece, a sleeper that counts as
+  blocked, the next piece offered by the one that ended, a foreign arena
+  told apart, the pieces done before other tasks while the owner sleeps.
+  One is not caught: the last look before a worker parks that forgets the
+  kept deque (a window of a few instructions).
+- **Not run**: anything on brixOS (it builds: the decoders, the plugin,
+  the splash). On aarch64, where std has no threads, a picture is decoded
+  when it is handed in, before that call returns; it compiles, and has
+  not run.
 
 **Gate G4** stands before step 27. It asks for host models, as G3 does,
 of what the split lock can race on: (1) a wait's outcome decided by one
@@ -7230,7 +7361,7 @@ and `64`. 5.10 and 5.13 block no step before phase D.
 | **The W6002, W7006 and raw-wrapper counts** are unknown until steps 14 and 15 deliver them | the size of two migrations, and of step 24 (everything Nebula reaches, `std.ui` included), is not known today; G1 exists for this |
 | **No number of (P) or (S) exists yet.** That user cycles under `-icount` are the same in every run is expected, not measured; the 1% and 0.2% bounds have never been run | step 1 finds out on HEAD, before anything changes; if the counts spread, the bounds widen to the spread and decision 5.1 is put again |
 | **The large workloads are not counted on a Linux host** here (no hardware counter) | a slowdown of a Linux-only path of std that `single_speed` does not exercise is seen on brixOS only if brixOS shares the path; a host with a counter closes it |
-| **Step 26's threshold** (3 x at 4 workers) is a proposal, on a build machine with 4 processors that other jobs share | a noisy or missed measurement holds the step; decision 5.14 lets the owner reset it |
+| **Step 26's threshold** (3 x at 4 workers) was measured on a build machine with 4 processors that other jobs share (3.99 x in the real-time class, 3.37 x beside the others' work: "the ports and the threshold", step 26) | the figure is this machine's; a quiet one, or one with more processors, has not been asked |
 | **How many threads the desktop and the WebKit port need** is not measured | decision 5.2's bounds may be small or generous; step 11's list shows it, and they are constants |
 | **The three designs still use the old names** (`std.mem.shared`, S1, L6, K4, K5, the old step order) | a reader of them must apply 3.6 #16 to #24 and #26 until they are revised (#25 is written into them) |
 

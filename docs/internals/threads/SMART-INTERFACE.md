@@ -66,8 +66,8 @@ convention.
   it. Everything the compiler adds for thread safety that could change
   code or cost compile time is gated on it (IF 9.9), so WebKit, the
   desktop and every other program with raw threads only compile as
-  today. (When S3 ports h264's worker crew to std.task, a program that
-  reaches the decoder uses tasks and is in the regime like any other.)
+  today. (Nor do the video decoders, though the pool runs their pictures:
+  they stand on the pool's raw interface, IF 5.1a, and have no block.)
 - **Primitive**: a std function listed in table T1 (IF 4). Only
   primitives take task-kind blocks.
 - **Extent**: the stretch of the program that ends only after every run
@@ -472,6 +472,11 @@ blocking(kernel) fn onWord(word: *u32, expected: u32) -> bool
 blocking(kernel) fn pause(until: usize) -> bool             // false: cancelled, and the code was told
 blocking(kernel) fn ready(descriptor: isize, writable: bool, until: usize) -> isize  // above 0: ready; 0: the time came first; -ECANCELED
 unsafe blocking(join) fn over(range: *Range) -> u32         // parallel_*
+unsafe fn openKept(kept: *Kept) -> void                     // kept work: see below
+noinline unsafe fn push(kept: *Kept, work: *const Work) -> void
+unsafe blocking(join) fn closeKept(kept: *Kept) -> void
+fn isHere(kept: *const Kept) -> bool
+blocking(join) fn sleepOn(word: *u32, expected: u32) -> void
 fn mark() -> usize    unsafe fn unwind(to: usize) -> void   // the arena's fill, and back to it
 fn configure(workers: usize, retire: usize) -> void         // 0, 0: MLX_TASK_WORKERS or the processors, a second
 fn limit(most: usize) -> void                               // the bound on workers; 0: none, every task inline
@@ -576,8 +581,29 @@ What each side keeps to:
   with it. Nor a call a program makes through std.os itself. A worker in
   such a wait counts as running: its scope's cancel waits for it, and
   queued work has one thread fewer until it returns.
-- **A foreign thread** (C's, one on another's arena) may do all of it:
-  its tasks run at their spawn and its scope is no child of anything.
+- **A foreign thread** (C's, one on another's arena, the main thread in
+  an export of a plugin, whose arena is there for the call alone) may do
+  all of it: its tasks run at their spawn and its scope is no child of
+  anything. Kept work it hands in goes to the workers like any other's.
+- **Kept work** is for what goes on after the call that began it
+  returned, which no task may: a `Kept` lies where its owner keeps it (a
+  decoder's record), from `openKept` until `closeKept` has returned. Any
+  thread hands work in by `push`, a piece of it too; nobody joins it, its
+  result has no place, no cancel reaches it, and `closeKept` returns when
+  all of it has ended. It is queued apart from the scopes' tasks, oldest
+  first: workers take it, joins that help do not (it may be long, and one
+  piece may wait for another). Where no worker is to be had `push` runs
+  it. A forked child has none of it (`isHere` says so; `closeKept` there
+  ends the program with a report, if some was left).
+- **`sleepOn`** is a wait of one piece for another's word: no cancel ends
+  it, and a worker in it counts as blocked. Whoever uses it must know
+  that what it waits for has a thread and waits for nothing it holds.
+  `std/src/task/crew.mlx` is what knows it: pieces with numbers, begun in
+  their order, which wait only for smaller ones. `crew.open(crew, seats,
+  piece, context)`, `give`, `until(crew, word, last)` (the owner's wait,
+  in which it does a piece itself when enough are left for the others),
+  `sleepOn` (a piece's), `close`. std.h264.decode and std.h265.decode use
+  it. Without a pool (aarch64, `limit(0)`) `give` runs the piece.
 
 **What a thread gives back**: `std/src/shared/ends.mlx` has the hooks
 that `std.thread` calls at a thread's end and before a turn (`giveBack`,

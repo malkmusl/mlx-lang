@@ -2475,9 +2475,8 @@ The raw boundary is `unsafe` (R8):
   (syscall 56, `codegen/memory.mlx:140-171`, with no target test), which
   goes through the compatibility layer. L1 makes it **W7004** on brixOS
   targets; once `std.thread.spawnRaw` runs on `thread_create` (step S1)
-  it becomes E7004 there. Its users: h264 and h265 move to `std.task`
-  (S3); the splash crew is off on brixOS
-  (`projects/desktop/splash/brixos.mlx:558-559`); mlxlibc takes
+  it becomes E7004 there. Its users: h264, h265 and the splash have left
+  it for the task pool (S3, built); mlxlibc takes
   `thread_create` on brixOS (X1); tests 298 and 315 stay Linux tests.
 - **Migration:** the six raw call sites wrap their spawn in `unsafe`:
   `std/src/h264/decode.mlx:5081`, `std/src/h265/decode.mlx:4241`,
@@ -2486,11 +2485,11 @@ The raw boundary is `unsafe` (R8):
   **a raw spawn does not put a program in the safe-thread regime** (IF
   1): the WebKit port (which reaches h264's spawn through
   `projects/webkit/port/mlx/media.mlx:17`) and the desktop get no
-  `thread_check`, no new diagnostic and no changed code (R1.10). Once
-  S3 ports h264's crew to std.task, a program that reaches the decoder
-  runs tasks and is in the regime like any other: it then pays
-  `thread_check`'s compile time (§11), and nothing at run time that std
-  does not ask for.
+  `thread_check`, no new diagnostic and no changed code (R1.10). That
+  holds since S3 too: the decoders' pictures run on the task pool, but by
+  its raw interface (IF 5.1a), for a picture outlives the call that
+  begins it and waits for an earlier one, which no task may. The splash
+  uses task blocks and is in the regime.
 
 **The raw layer of std** is `std.thread.spawnRaw(start: Start)` (IF
 5.2): natively `thread_create` (86) with a start record, on Linux
