@@ -133,6 +133,7 @@ static const unsigned char voyagerIcon[] = { 0 };
 #include <wtf/MainThread.h>
 #include <wtf/NeverDestroyed.h>
 #include <wtf/RunLoop.h>
+#include <wtf/Threading.h>
 #include <wtf/text/CString.h>
 
 using namespace WebCore;
@@ -798,6 +799,30 @@ int loadInto(Tab* tab, const char* target)
     tab->frame->loader().load(FrameLoadRequest(*tab->frame, ResourceRequest(URL { url })));
     tab->dirty = true;
     return 1;
+}
+
+// The connection the first page is asked for on, begun while the window
+// opens: the names looked up, TCP and TLS are done when the page's load
+// begins (engineBegin), which waits for the window's size.
+void connectAhead(const URL& url)
+{
+    if (!url.protocolIsInHTTPFamily())
+        return;
+    ResourceRequest request { URL { url } };
+    request.setFirstPartyForCookies(url);
+    MlxNetwork::preconnect(request);
+}
+
+// The list of the machine's fonts read on a thread of its own, while the
+// compositor and the window come up: the first page's style asks for a
+// font at once, and would read some sixty files for it on the main thread
+// (the first time; later the directories' cache).
+void readFontsAhead()
+{
+    mlxweb_fonts_environment();
+    Thread::create("Fonts"_s, [] {
+        mlxweb_fonts_load();
+    })->detach();
 }
 
 // A tab of its own (TARGET loaded in it, none when empty): its id, 0
@@ -1729,6 +1754,8 @@ int main(int argc, char** argv)
         }
     }
 
+    readFontsAhead();
+
     static Engine engine;
     engine.size = size;
     engine.trace = getenv("VOYAGER_TRACE");
@@ -1798,6 +1825,7 @@ int main(int argc, char** argv)
         fprintf(stderr, "voyager: %s is no URL\n", target);
         return 2;
     }
+    connectAhead(urlOf(target));
     // The first tab, opened by the engine (the window shows it). Its page
     // is loaded when the window has its first size (engineBegin: a page's
     // first script asks how wide the window is).

@@ -776,18 +776,33 @@ events, Epiphany on a seat without a pointer the opposite.
 tools/check_voyager.sh's part 29 (projects/voyager/tests/features.html)
 holds what is switched on.
 
-What lazy loading costs here, not yet repaired: pictures now arrive
-while the page is scrolled, not before. An animated picture's frame that
-is not there when it is painted is decoded on the main thread
-(BitmapImageSource::nativeImageAtIndexForDrawing: an animation has no
-other way without a flicker), GIF by WebKit's own decoder, and once a
-GIF out of sight has lost its frames and its decoder to the memory
-cache, the frame it stopped at is decoded again from the first one; and
-the one observer of all waiting pictures (258 on bild.de) is asked at
-every rendering update. On bild.de's recording, 3620 by 1000, the
-card's path scrolled at 17 to 26 frames a second with it and 21 to 35
-without (a machine under load; the processor's path the same with and
-without), with single frames of 360 to 520 ms.
+What lazy loading costs here: pictures arrive while the page is
+scrolled, not before, and the one observer of all waiting pictures (258
+on bild.de) is asked at every rendering update. On bild.de's recording,
+3620 by 1000, the first scroll down runs at 24 to 27 frames a second on
+the card's path (25 to 30 without lazy loading) and at 17 to 18 on the
+processor's (18 to 24), the way back up at 32 to 34 (24 to 27) and 27 to
+31 (21); two runs of each in turns, on a machine under load. Single
+frames of 340 to 600 ms half way down are the page's own, with lazy
+loading and without: a script for its advertisements asks for `offsetTop`
+in a loop while it changes the page.
+
+*The first load.* www.bild.de's recording (80 to 110 requests, 7.3 MB
+before the load event) in Voyager on the processor's path and in
+Epiphany, in turns, in seconds from the start of the navigation:
+
+| | Voyager | Epiphany |
+|---|---|---|
+| first picture | 0.6 | 0.5 to 0.7 |
+| DOMContentLoaded | 1.8 to 1.9 | 1.0 to 1.5 |
+| load | 2.6 to 2.8 | 1.7 to 2.1 |
+
+What is left is for the most part work of the main thread (scripts, and a
+quarter of its time style and layout). What had made it 4.7 to 6.7 s
+until load were waits: a second player of a file that never got its
+answer ("Network", a media file), the graphics driver opened to ask whose
+it is where the processor paints, and, the first time, the machine's
+fonts read when the first of them was asked for.
 
 WebKit's LazyLoadImageObserver.cpp is compiled as the port's
 port/html/LazyLoadImageObserverMlx.cpp, the same file with one statement
@@ -1926,7 +1941,10 @@ HarfBuzz; Skia's typefaces (`SkFontHost_FreeType`) call FreeType.
   `createFontPlatformData`, `lastResortFallbackFont`, the family
   lists), over std.fontconfig (Fontconfig 2.15's matching, in Mlx), and
   an `SkFontMgr` of the port's that opens the files std.fontconfig
-  names. `FontCache.h`'s Skia members stay as they are.
+  names. `FontCache.h`'s Skia members stay as they are. The embedder has
+  the machine's fonts listed on a thread of its own at its start
+  (`mlxweb_fonts_load`: a fifth of a second the first time, for sixty
+  files), as the first page's style asks for one at once.
 - **Glyphs** (outlines, metrics, hinting, rasterizing): Skia's FreeType
   typefaces on mlx-freetype at first (it is compiled that way already);
   then an `SkTypeface` and `SkScalerContext` of the port's over

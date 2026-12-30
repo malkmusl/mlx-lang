@@ -55,7 +55,8 @@ narrow to leave a page 1000 pixels beside the open sidebar, the sidebar
 starts folded.
 
 A page is told a desktop browser's window from its first script on: the
-first page is loaded when the compositor has given the window its size,
+first page is loaded when the compositor has given the window its size
+(its connection is made and the machine's fonts are listed meanwhile),
 `innerWidth` is the page's, `outerWidth` the window's, `screen.width`
 and `screen.availWidth` the output's and the part of it the desktop
 leaves to windows (std.ui.host's `screen`), a press's `screenX` its place
