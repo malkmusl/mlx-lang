@@ -17,12 +17,17 @@
 //     }
 //
 // Writing: 8-bit RGBA, or RGB laid over a matte colour, each row with the
-// filter that leaves the smallest differences, compressed by std.flate
-// as it goes (a zlib stream in IDAT chunks of at most 1 GiB), a pHYs
-// chunk for the resolution and one tEXt chunk when the options ask for
-// them. The rows come from a Source in bands of 64: from a buffer, a
-// Device (encodeDevice: a 100 megapixel layer is never copied whole) or
-// anything else the caller reads from (encodeFrom).
+// filter that leaves the smallest differences, compressed by
+// std.flate.blocks as it goes (a zlib stream in IDAT chunks of about 1
+// GiB at most), a pHYs chunk for the resolution and one tEXt chunk when
+// the options ask for them. The rows come from a Source in bands of 64:
+// from a buffer, a Device (encodeDevice: a 100 megapixel layer is never
+// copied whole) or anything else the caller reads from (encodeFrom).
+// Eight bands at a time are filtered by tasks, a band each, and their
+// bytes compressed by tasks in blocks of 128 KiB (std.flate.blocks: the
+// file's bytes do not depend on how many threads there are). A picture
+// whose rows are less than one such block is written in the calling
+// thread, by the bytes it always had.
 //
 // Reading: every PNG std.png.read reads (every colour type and depth,
 // palettes, tRNS, Adam7), as straight 0xAARRGGBB words in one heap block
@@ -32,6 +37,8 @@
 // too. Not read: gamma, colour profiles, text chunks.
 const std = @import("std")
 const flate = @import("std.flate")
+const blocks = @import("std.flate.blocks")
+const task = @import("std.task")
 const crc = @import("std.crc")
 const png = @import("std.png")
 const zs = @import("std.flate.stream")
@@ -133,9 +140,9 @@ pub fn addressable(area: Rect, x: i32, y: i32) -> bool {
 }
 
 const BAND: usize = 64
-// The room given to the compressor at a time, and the most an IDAT chunk
-// holds before the next begins.
-const PIECE: usize = 65536
+// The bands filtered at a time.
+const GROUP: usize = 8
+// The most an IDAT chunk holds before the next begins.
 const CHUNK_LIMIT: usize = 1073741824
 
 // The chunk types, as their four letters read big-endian.
@@ -169,10 +176,11 @@ const Buffer = struct {
     stride: usize
 }
 
-// What an encoding keeps on the heap (the compressor is large; the
-// records handed to the source would be values of the arena as locals).
+// What an encoding keeps on the heap (the compressor's writer is large;
+// the records handed to the source would be values of the arena as
+// locals).
 const Encoding = struct {
-    deflater: flate.Deflater
+    writer: blocks.Writer
     out: *std.ArrayList(u8)
     // Where the IDAT chunk being filled starts.
     chunk: usize
@@ -180,28 +188,28 @@ const Encoding = struct {
     band: Rect
     // The caller's pixels, when they come from a buffer (encodeWith).
     buffer: Buffer
+    jobs: [8]FilterJob
 }
 
-// `length` bytes at `input` through the compressor into the open IDAT
-// chunk (with Flush.finish: and the stream's end). False when memory ran
-// out or the compressor failed.
-fn pump(e: *Encoding, input: [*]const u8, length: usize, flush: flate.Flush) -> bool {
-    const out = e.*.out
-    var consumed: usize = 0
-    while true {
-        if !out.*.ensureUnusedCapacity(PIECE) { return false }
-        const at = out.*.count()
-        const room = out.*.capacity - at
-        var progress: flate.Progress = undefined
-        const status = flate.deflaterRun(&e.*.deflater, input + consumed, length - consumed, out.*.items().pointer + at, room, flush, &progress)
-        consumed += progress.consumed
-        _ = out.*.resize(at + progress.produced)
-        if status == flate.Status.done { return true }
-        if status != flate.Status.ok { return false }
-        // All taken and the room not filled: nothing more is waiting.
-        if flush == flate.Flush.none && consumed == length && progress.produced < room { return true }
-    }
-    return false
+// One band of a group, a task's own: its pixels (the row above them lies
+// before them), where its filtered rows go, and room for two rows and the
+// five candidates of one.
+const FilterJob = struct {
+    words: usize
+    width: usize
+    rows: usize
+    filtered: usize
+    room: usize
+    matte: u32
+    alpha: bool
+    // The picture's first band: nothing is above its first row.
+    top: bool
+}
+
+// The compressor's bytes into the open IDAT chunk.
+fn idatPut(context: usize, bytes: [*]const u8, length: usize) -> bool {
+    const e: *Encoding = unsafe { @ptrFromInt(*Encoding, context) }
+    return e.*.out.*.appendSlice(bytes[0..length]) && splitChunk(e)
 }
 
 // The IDAT chunk ends when it has grown to CHUNK_LIMIT, and another
@@ -315,8 +323,76 @@ fn filterRow(raw: [*]const u8, previous: [*]const u8, count: usize, step: usize,
     return sum
 }
 
-// What encodeFrom() does once its memory is there.
-fn encodeRows(e: *Encoding, source: Source, context: *anyopaque, area: Rect, settings: *const Options, band: [*]u32, raw: [*]u8, previous: [*]u8, candidates: [*]u8) -> bool {
+// A row of pixels as the file's bytes: RGBA, or RGB laid over `matte`.
+fn rowBytes(line: [*]const u32, width: usize, alpha: bool, matte: u32, raw: [*]u8) -> void {
+    const step: usize = if alpha { 4 } else { 3 }
+    var x: usize = 0
+    var at: usize = 0
+    while x < width {
+        var value = line[x]
+        if !alpha && value >> 24 != 255 { value = pixel.over(matte, value, 255) }
+        raw[at] = @intCast(u8, (value >> 16) & 255)
+        raw[at + 1] = @intCast(u8, (value >> 8) & 255)
+        raw[at + 2] = @intCast(u8, value & 255)
+        if step == 4 { raw[at + 3] = @intCast(u8, value >> 24) }
+        at += step
+        x += 1
+    }
+}
+
+// A band's rows filtered, each with the filter that leaves the least (the
+// first of equals): one that reaches the best so far is given up on. The
+// row above the band's first is made again from its pixels, so that a
+// band needs nothing of the band before it.
+fn filterBand(job: *FilterJob) -> void {
+    var words: [*]const u32 = undefined
+    var filtered: [*]u8 = undefined
+    var raw: [*]u8 = undefined
+    unsafe {
+        words = @ptrFromInt([*]const u32, job.*.words)
+        filtered = @ptrFromInt([*]u8, job.*.filtered)
+        raw = @ptrFromInt([*]u8, job.*.room)
+    }
+    const width = job.*.width
+    const step: usize = if job.*.alpha { 4 } else { 3 }
+    const row_bytes = width * step
+    var previous = raw + row_bytes
+    const candidates = raw + row_bytes * 2
+    if job.*.top {
+        zs.zero(@intFromPtr(previous), row_bytes)
+    } else {
+        var above: [*]const u32 = undefined
+        unsafe { above = @ptrFromInt([*]const u32, job.*.words - width * 4) }
+        rowBytes(above, width, job.*.alpha, job.*.matte, previous)
+    }
+    var row: usize = 0
+    while row < job.*.rows {
+        rowBytes(words + row * width, width, job.*.alpha, job.*.matte, raw)
+        var best: usize = 0
+        var best_sum: usize = 0
+        var filter: u32 = 0
+        while filter < 5 {
+            const limit = if filter == 0 { 0xFFFFFFFFFFFFFFFF } else { best_sum }
+            const sum = filterRow(raw, previous, row_bytes, step, filter, limit, candidates + @intCast(usize, filter) * (row_bytes + 1))
+            if filter == 0 || sum < best_sum {
+                best_sum = sum
+                best = @intCast(usize, filter)
+            }
+            filter += 1
+        }
+        zs.copy(@intFromPtr(filtered) + row * (row_bytes + 1), @intFromPtr(candidates) + best * (row_bytes + 1), row_bytes + 1)
+        // The row is the next one's row above.
+        const swap = previous
+        previous = raw
+        raw = swap
+        row += 1
+    }
+}
+
+// What encodeFrom() does once its memory is there: `words` holds a row
+// and GROUP bands, `filtered` the filtered rows of GROUP bands, `room`
+// what a band's filtering needs (FilterJob.room), GROUP times.
+fn encodeRows(e: *Encoding, source: Source, context: *anyopaque, area: Rect, settings: *const Options, words: [*]u32, filtered: [*]u8, room: [*]u8) -> bool {
     const out = e.*.out
     const width = @intCast(usize, area.width)
     const height = @intCast(usize, area.height)
@@ -344,49 +420,46 @@ fn encodeRows(e: *Encoding, source: Source, context: *anyopaque, area: Rect, set
     if !ok { return false }
     e.*.chunk = out.*.count()
     if !openChunk(out, IDAT) { return false }
-    zs.zero(@intFromPtr(previous), row_bytes)
-    const matte = settings.*.matte
+    // (A picture of less than a block starts no task.)
+    const tasks = height * (row_bytes + 1) > blocks.BLOCK
+    const room_each = row_bytes * 2 + (row_bytes + 1) * 5
+    // The first row of `words` is the row above the group's first.
+    const pixels = words + width
     var top: usize = 0
     while top < height {
-        const rows = if height - top < BAND { height - top } else { BAND }
-        e.*.band = geom.rect(area.x, area.y + @intCast(i32, top), area.width, @intCast(i32, rows))
-        source(context, &e.*.band, band, width)
-        var row: usize = 0
-        while row < rows {
-            const line = band + row * width
-            var x: usize = 0
-            var at: usize = 0
-            while x < width {
-                var value = line[x]
-                if !settings.*.alpha && value >> 24 != 255 { value = pixel.over(matte, value, 255) }
-                raw[at] = @intCast(u8, (value >> 16) & 255)
-                raw[at + 1] = @intCast(u8, (value >> 8) & 255)
-                raw[at + 2] = @intCast(u8, value & 255)
-                if step == 4 { raw[at + 3] = @intCast(u8, value >> 24) }
-                at += step
-                x += 1
-            }
-            // The filter that leaves the least (the first of equals): one
-            // that reaches the best so far is given up on.
-            var best: usize = 0
-            var best_sum: usize = 0
-            var filter: u32 = 0
-            while filter < 5 {
-                const limit = if filter == 0 { 0xFFFFFFFFFFFFFFFF } else { best_sum }
-                const sum = filterRow(raw, previous, row_bytes, step, filter, limit, candidates + @intCast(usize, filter) * (row_bytes + 1))
-                if filter == 0 || sum < best_sum {
-                    best_sum = sum
-                    best = @intCast(usize, filter)
-                }
-                filter += 1
-            }
-            if !pump(e, candidates + best * (row_bytes + 1), row_bytes + 1, flate.Flush.none) || !splitChunk(e) { return false }
-            zs.copy(@intFromPtr(previous), @intFromPtr(raw), row_bytes)
-            row += 1
+        var count: usize = 0
+        var taken: usize = 0
+        while count < GROUP && top + taken < height {
+            const rows = if height - top - taken < BAND { height - top - taken } else { BAND }
+            e.*.band = geom.rect(area.x, area.y + @intCast(i32, top + taken), area.width, @intCast(i32, rows))
+            source(context, &e.*.band, pixels + taken * width, width)
+            const job = &e.*.jobs[count]
+            job.*.words = @intFromPtr(pixels + taken * width)
+            job.*.width = width
+            job.*.rows = rows
+            job.*.filtered = @intFromPtr(filtered) + taken * (row_bytes + 1)
+            job.*.room = @intFromPtr(room) + count * room_each
+            job.*.matte = settings.*.matte
+            job.*.alpha = settings.*.alpha
+            job.*.top = top + taken == 0
+            taken += rows
+            count += 1
         }
-        top += rows
+        if tasks && count > 1 {
+            task.parallel_for(e.*.jobs[0..count]) |job| { filterBand(job) }
+        } else {
+            var index: usize = 0
+            while index < count {
+                filterBand(&e.*.jobs[index])
+                index += 1
+            }
+        }
+        if !blocks.write(&e.*.writer, filtered, taken * (row_bytes + 1)) { return false }
+        // The group's last row is above the next group's first.
+        zs.copy(@intFromPtr(words), @intFromPtr(pixels + (taken - 1) * width), width * 4)
+        top += taken
     }
-    if !pump(e, raw, 0, flate.Flush.finish) || !sealChunk(out, e.*.chunk) { return false }
+    if !blocks.finish(&e.*.writer) || !sealChunk(out, e.*.chunk) { return false }
     start = out.*.count()
     return openChunk(out, IEND) && sealChunk(out, start)
 }
@@ -415,21 +488,31 @@ fn encodeArea(source: Source, context: ?*anyopaque, pixels: ?[*]const u32, strid
         from = context.?
     }
     const begun = into.*.count()
-    var ok = flate.deflaterInit(&e.*.deflater, allocator, flate.options(settings.*.level, flate.Format.zlib)) == flate.Status.ok
+    // (A zlib stream of the rows, each with its filter's byte.)
+    const expected = @intCast(usize, area.height) * (@intCast(usize, area.width) * (if settings.*.alpha { 4 } else { 3 }) + 1)
+    var ok = blocks.openFor(&e.*.writer, allocator, settings.*.level, flate.Format.zlib, idatPut, @intFromPtr(e), expected)
     if ok {
         const width = @intCast(usize, area.width)
+        const height = @intCast(usize, area.height)
         const row_bytes = width * 4
-        const pool = scratch.common()
-        const mark = scratch.mark(pool)
-        const band = scratch.words(pool, width * BAND)
-        const rows = scratch.bytes(pool, row_bytes * 2 + (row_bytes + 1) * 5)
-        ok = band != null && rows != null
+        // (As many bands as the picture has, GROUP at most.)
+        var bands = (height + BAND - 1) / BAND
+        if bands > GROUP { bands = GROUP }
+        const rows = if height < bands * BAND { height } else { bands * BAND }
+        // One block of the heap for the pixels (a row and the bands), the
+        // filtered rows and the bands' room: an encoding may be a task's,
+        // and the window's pool (scratch.common()) is its thread's alone.
+        const words_bytes = (width * (rows + 1) * 4 + 15) & ~@intCast(usize, 15)
+        const filtered_bytes = (rows * (row_bytes + 1) + 15) & ~@intCast(usize, 15)
+        const total = words_bytes + filtered_bytes + bands * (row_bytes * 2 + (row_bytes + 1) * 5)
+        const block = allocator.alloc(total, 16)
+        ok = block != null
         if ok {
-            const raw = rows.?
-            ok = encodeRows(e, source, from, area, settings, band.?, raw, raw + row_bytes, raw + row_bytes * 2)
+            const words: [*]u32 = unsafe { @ptrCast([*]u32, block.?) }
+            ok = encodeRows(e, source, from, area, settings, words, block.? + words_bytes, block.? + (words_bytes + filtered_bytes))
+            allocator.free(block.?, total, 16)
         }
-        scratch.release(pool, mark)
-        flate.deflaterEnd(&e.*.deflater)
+        blocks.close(&e.*.writer)
     }
     allocator.free(memory.?, @sizeOf(Encoding), 16)
     if !ok { _ = into.*.resize(begun) }

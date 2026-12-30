@@ -4,6 +4,8 @@
 #   tests/347_base64_runtime.mlx        std.base64 (RFC 4648 section 10)
 #   tests/348_md5_blake2_runtime.mlx    std.md5 (RFC 1321 A.5) and
 #                                       std.blake2 (RFC 7693, the KAT)
+#   tests/1042_md5_blake2_paths_runtime.mlx  both in the processor's
+#                                       words and in Mlx, the same
 #   tests/349_sha2_runtime.mlx          std.sha2's SHA-224 and SHA-384
 #                                       (FIPS 180-4's examples)
 #   tests/350_math_helpers_runtime.mlx  std.math's min, max, clamp,
@@ -79,6 +81,8 @@
 #   tests/366_jpeg_decode_runtime.mlx   std.jpeg's decoder: sampling,
 #                                       progressive, grey, CMYK, restarts,
 #                                       EXIF orientation, damage
+#   tests/1043_jpeg_video_rows_runtime.mlx  std.jpeg's encodeFrame: the rows
+#                                       by tasks, the bytes of encode()
 #   tests/661_jpeg_saved_markers_runtime.mlx  std.jpeg: 100000 saved
 #                                       APP1 markers kept in order, quickly
 #   tests/416_mp4_demux_runtime.mlx     std.mp4: plain and fragmented MP4 files,
@@ -718,6 +722,10 @@
 #                                       variable replaced while pointed at
 #   tests/959_shared_heap_cache_runtime.mlx  std.shared.heap's cache of
 #                                       free blocks a thread
+#   tests/1040_flate_blocks_runtime.mlx  std.flate.blocks: deflate in
+#                                       independent blocks by tasks
+#   tests/1041_png_save_tasks_runtime.mlx  std.png.saveFile of a picture
+#                                       filtered and compressed by tasks
 #   tests/387_hash_map_runtime.mlx      std.HashMap, std.AutoHashMap,
 #   tests/388_array_list_runtime.mlx    std.StringHashMap, std.ArrayList and
 #   tests/389_hash_set_runtime.mlx      std.AutoHashSet under the leak check
@@ -805,6 +813,7 @@ run() {
 }
 run 347_base64_runtime "base64, base64url, base32, base32hex, base16 and hex"
 run 348_md5_blake2_runtime "MD5 and BLAKE2b, plain, keyed and in pieces"
+run 1042_md5_blake2_paths_runtime "MD5 and BLAKE2b in the processor's words and in Mlx: the same, whole and in pieces"
 run 349_sha2_runtime "SHA-224 and SHA-384 (and SHA-1, SHA-256, SHA-512)"
 run 350_math_helpers_runtime "min, max, clamp, absolute, sqrt and smoothstep"
 run 447_math_inverse_runtime "sign, lerp, fmod, hypot, atan, atan2, asin, acos, sinh, cosh, tanh and powr: signed zeros, infinities and NaN, values against the correctly rounded doubles, identities over sweeps, fmod against the integers' remainder"
@@ -837,6 +846,7 @@ run 691_png_icon_file_runtime "an icon read at a path another program names: onl
 run 662_png_text_inflate_limit_runtime "a zTXt text inflated only up to the chunk memory limit as libpng does: 7999000 bytes read quietly, 8001000 \"zTXt: truncated\""
 run 366_jpeg_decode_runtime "JPEG images (4:2:0, progressive 4:2:2, grey, CMYK, restarts) decoded as libjpeg decodes them; EXIF orientation; damage"
 run 841_image_words_runtime "PNG, JPEG and WebP: the size from a file's first bytes, premultiplied words whole and at 1/2, 1/4 and 1/8, a file cut short, an animation's frames one at a time"
+run 1043_jpeg_video_rows_runtime "JPEG video frames with their rows coded by tasks: the bytes of one thread, whole, a band, one row; no arena, no heap left"
 run 661_jpeg_saved_markers_runtime "100000 empty APP1 segments saved, all of them in order, in well under two seconds of processor time; the list afresh after a reset"
 run 367_webp_decode_runtime "WebP images (lossy, lossless, alpha, animated) decoded as libwebp decodes them; incremental rows; damage; encoding"
 run 930_webp_transform_ranges_runtime "VP8's inverse transforms against libwebp's plain ones on coefficients of every size a file can ask for"
@@ -891,6 +901,8 @@ run 942_http_parameters_of_any_length_runtime "parameters longer than the room f
 run 383_mime_xml_text_runtime "media types by a file's extension and first bytes as GIO guesses; XML text escaped four ways and names checked as Name, NCName, QName, Nmtoken"
 run 384_crypto_mpi_rsa_runtime "integers of any size: hex, signed division both ways, powm, gcd, inverses, primes; RSA private keys: PKCS #1 and PSS signatures, OAEP and PKCS #1 encryption against Python's values, a key generated"
 run 385_flate_gzip_runtime "gzip files written and read in pieces, two members as one, a plain file as it is, trailing data left, damaged and truncated members refused"
+run 1040_flate_blocks_runtime "deflate in independent blocks by tasks: every length around a block's and a round's edges in each format read back whole, the joined check values right, one block or less as std.flate.compress, a stream in odd pieces as the buffer, the same bytes with one worker and with all"
+run 1041_png_save_tasks_runtime "a picture of more than a block written as a PNG by tasks, RGBA and RGB with a stride of its own, read back as it was; the same file with one worker"
 run 931_inflate_copy_runtime "an inflater copied at every byte of its stream goes on as the stream itself does"
 run 932_deflate_tune_chain_runtime "deflate tuned to chains of 0 to 3 makes streams that inflate again; the bound of nearly 2^64 bytes goes round as zlib's"
 run 933_inflate_prime_runtime "bits given to an inflater before its input are not given back as the input's bytes"

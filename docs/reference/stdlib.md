@@ -663,7 +663,10 @@ server (`projects/desktop/capture`) and its libpipewire
 `std.jpeg` (`std/src/jpeg.mlx`) encodes premultiplied ARGB words as
 baseline JPEG (4:2:0, standard tables scaled by a quality of 1 to 100,
 each row of blocks a restart interval); `startVideo` and `encodeFrame`
-code again only the rows a frame changed. `std.matroska`
+code again only the rows a frame changed, by tasks when there are
+several (a row each, with its own output; the frame's bytes are those
+`encode` makes of the same pixels in one thread, which
+`tests/1043_jpeg_video_rows_runtime.mlx` holds it to). `std.matroska`
 (`std/src/matroska.mlx`) writes Matroska files: Motion JPEG and 16-bit
 PCM tracks, blocks with their own times, clusters, Cues and a SeekHead
 for seeking. mlx-capture's recordings use both
@@ -768,7 +771,17 @@ or RGB with `alpha` false, and returns whether it was written: each row
 with the filter that leaves the smallest differences, compressed by
 `std.flate` (zlib's level 6), the chunk CRCs by `std.crc`. `mlx-capture`
 saves captures with it. `tests/292_png_encode_runtime.mlx` writes an image
-both ways and reads it back with `loadFile`.
+both ways and reads it back with `loadFile`. A picture whose filtered
+rows are more than a block of `std.flate.blocks` (131072 bytes) is made
+ready, filtered (32 rows at a time) and compressed by tasks: a 1920 x
+1080 screen took 186 to 210 ms where it took 358 to 369 before, noise of
+that size 330 to 353 ms against 803 to 1083 (four processors, a load of
+2.6 from other work, three runs each); a smaller one is written in the
+calling thread, by the bytes it had before. A program that calls
+`saveFile` holds `std.task` (about 140 KiB of it where it held none).
+`tests/1041_png_save_tasks_runtime.mlx` writes 803 x 517 pixels with a
+stride of its own both ways, reads them back, and wants the same file
+from one worker.
 
 `std.flate` (`std/src/flate.mlx`, its parts in `std/src/flate/`) is the
 repository's one DEFLATE implementation: raw deflate data (RFC 1951), zlib
@@ -846,6 +859,66 @@ the member) writes one member; `readFile` and `writeFile` do a whole
 file at once. Each buffers 8 KiB in memory of the allocator.
 `tests/385_flate_gzip_runtime.mlx` writes and reads files in odd pieces,
 two members, a plain file, trailing data, damaged and truncated members.
+
+`std.flate.blocks` (`std/src/flate/blocks.mlx`) is deflate by several
+processors, for whoever writes gzip, zlib or PNG data of some size. The
+data is cut into blocks of 131072 bytes (`BLOCK`); tasks compress each as
+raw deflate data of its own, with the 32 KiB before it as its dictionary,
+ending on a byte with an empty stored block, and compute the block's own
+check value beside; the pieces in their order, a header before and the
+check value of the whole behind (put together with `std.crc`'s
+`crc32Join` and `adler32Join`), are one stream that any inflater reads
+as it reads another.
+
+```mlx
+const blocks = @import("std.flate.blocks")
+
+// A buffer, as std.flate.compress:
+const made = blocks.compress(data, length, output, blocks.compressBound(length, flate.Format.zlib), 6, flate.Format.zlib, allocator)
+
+// A stream in pieces, its bytes to a function of the caller's:
+var writer: blocks.Writer = undefined
+if blocks.open(&writer, allocator, 6, flate.Format.gzip, put, context) {
+    _ = blocks.write(&writer, bytes, count)
+    const whole = blocks.finish(&writer)        // the last blocks and the trailer
+    blocks.close(&writer)
+}
+```
+
+Where a block begins is decided by the data's length alone and each
+block is compressed alone, so the bytes are the same on one processor
+and on sixteen. Data of one block or less is compressed in the calling
+thread without a task, and is what `std.flate.compress` gives, byte for
+byte: a program that only ever compresses little keeps no pool. Nothing
+of it is a value of the thread's arena (the compressors and the records
+of a round are on the heap), so a program whose loop does not turn while
+it writes a file loses no memory to it; `openFor(..., expected)` opens a
+stream that is known to be short with room for that much input and no
+more (it grows if the stream is longer; the bytes are the same). Sixteen
+blocks (`ROUND`) are compressed at a time; a compressor for each (about
+270 KiB) and room for their output are taken from the allocator in the
+calling thread, and a stream holds a round of input besides (2 MiB and
+the 32 KiB before it); `compress` reads the buffer where it lies. What
+it costs in size: about 5 bytes a block and what the matcher loses at a
+block's start: 48 MB of a noisy ramp came to 26,415,759 bytes against
+26,402,469 in one piece (0.05 %); data that compresses very well grows
+by more of itself, though by few bytes (a 1920 x 1080 screen-like
+picture's PNG came to 25,778 bytes against 24,193, a chequered one of
+4000 x 3000 to 61,668 against 53,306). What it gains depends on the processors that are
+free: on four processors with a load of 4 to 5 from other work `tar
+-czf` of 131 MiB took 3.5 to 5.7 s where it took 5.5 to 7.6 s, using 6.6
+s of processor time against 5.5 s. Where every processor is taken by
+other work nothing is gained in time, and nothing lost: with a load of
+17 to 22 on four processors 48 MB took 11.9 to 14.1 s by blocks and 11.9
+to 13.0 s in one piece, the calling thread doing 1.0 s of the 4.2 s of
+work. `std.png`'s `saveFile`, `tar -z` and
+Nebula's writers use it. `tests/1040_flate_blocks_runtime.mlx` compresses
+every length around a block's and a round's edges in each format and
+reads it back with `std.flate`'s inflater (which checks the joined
+Adler-32 and CRC-32), compares the small ones with `std.flate.compress`,
+a stream given in odd pieces with the buffer's bytes, the output with
+one worker and with all against a CRC written in the test, and ends a
+stream whose sink refuses.
 
 `std.tar` (`std/src/tar.mlx`) is tar archives (POSIX ustar): `parseHeader`
 reads a 512-byte header block into a `Header` (kind, name with the prefix
@@ -1892,7 +1965,8 @@ pub fn main() -> u8 {
 
 **Implementation:** `std/src/md5.mlx`, `std/src/blake2.mlx`,
 `std/src/sha1.mlx`, `std/src/sha2.mlx`
-**Source tests:** `348_md5_blake2_runtime.mlx`, `349_sha2_runtime.mlx`
+**Source tests:** `348_md5_blake2_runtime.mlx`,
+`1042_md5_blake2_paths_runtime.mlx`, `349_sha2_runtime.mlx`
 (run by `tests/run_std_modules.sh`); `tools/check_wifi.sh` for SHA-1's
 HMAC and PBKDF2
 
@@ -1910,6 +1984,15 @@ Each digest has a state that takes the message in pieces (`…Init`,
   key)`, `blake2bUpdate`, `blake2bFinal(&state, out)`, `blake2b(bytes,
   *[64]u8)` (512 bits, unkeyed, what b2sum prints) and
   `blake2bWith(bytes, key, out, length)`.
+  On x86-64 both are compressed in the processor's own words
+  (`std/src/crypto/x86_64/md5.mlx` in the general registers,
+  `blake2.mlx` with SSSE3, two words to a register; the Mlx code beside
+  them is what any other processor runs, and
+  `1042_md5_blake2_paths_runtime.mlx` holds the two to the same
+  answers), and whole blocks are hashed where they lie (`md5Absorb`,
+  `blake2bAbsorb` take a pointer and a length): 64 MiB at about 360
+  MB/s each where it was 40, and `md5sum` and `b2sum` of 200 MB in 0.7 s
+  and 0.6 s where they took 4 to 7 s.
 - `std.sha1`: SHA-1, HMAC-SHA1 and PBKDF2-HMAC-SHA1 (what WPA2 needs).
 - `std.sha2`: SHA-256 and SHA-512 (`Sha256`, `Sha512`, `sha256Init`,
   `sha256Update`, `sha256Final`, `sha256`, and the same for 512), SHA-224

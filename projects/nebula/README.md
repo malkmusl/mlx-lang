@@ -64,8 +64,25 @@ alpha, so it does not show that.
 - **Tools** ([`tools/`](tools/)): brushes, shapes, selections, move,
   transform, crop, fills, gradient, colour sampler, smart patch, text,
   zoom, pan, measure, view rotation, assistants.
+  Mirroring and the quarter and half turns
+  ([`core/transform.mlx`](core/transform.mlx)) make a layer of many
+  tiles block by block by tasks, like the other transforms: a 4000 x
+  3000 layer in 37 to 89 ms where it took 91 to 251 (28 to 48 ms of
+  processor time over all threads where one thread took 54 to 125).
 - **Files** ([`io/`](io/)): PNG, JPEG, WebP, BMP, TGA, PNM, QOI read and
-  written; ORA, KRA, PSD, GIF and TIFF.
+  written; ORA, KRA, PSD, GIF and TIFF. PNG (and with it the layers of
+  ORA and KRA) and TIFF's Deflate strips are filtered and compressed by
+  tasks in blocks of 128 KiB (`std.flate.blocks`): of the processor time
+  of saving a 4000 x 3000 picture, a quarter to a third is left in the
+  window's thread (PNG 5.1 s to 1.5 s, ORA 9.1 s to 2.8 s, KRA 5.0 s to
+  1.9 s, TIFF 3.9 s to 1.2 s; the rest runs on the other processors).
+  The save itself still runs in the window's thread. An ORA or KRA file
+  holds the picture of the whole as a second PNG as large as the image
+  (`mergedimage.png`: OpenRaster asks for it, so a saved document keeps
+  it); the autosaved copies, which only Nebula reads, leave it out
+  (`SaveOptions.composite`): a copy of the same picture takes 0.8 s of
+  the window's thread and 2.4 s of all processors where it took 3.8 to
+  5.1 s, and is half as large.
 - **Animation** ([`core/animation.mlx`](core/animation.mlx)): keys on
   layers, holds, onion skin, PNG sequence export; KRA keeps the keys.
 

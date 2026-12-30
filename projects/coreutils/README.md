@@ -72,7 +72,7 @@ Initial utilities:
 - `paste`: serial and parallel line merging with delimiter lists and NUL records
 - `shuf`: Fisher-Yates permutations of lines, arguments, and ranges with head counts, repeats, and random sources
 - `date`: current, epoch, reference-file, and ISO/RFC-style dates with format specifiers and UTC
-- `sort`: byte-order sorting with keys, field separators, numeric/reverse/unique/stable modes, checks, and output files
+- `sort`: byte-order sorting with keys, field separators, numeric/reverse/unique/stable modes, checks, and output files; the lines go out 64 KiB at a time (600,000 lines: 242 writes where there were 1,200,000); fields, blanks (`b` at a key's start or end), `-n`'s signs and zeros, `-u` and the order of lines the options call equal are POSIX's, checked against the reference sort over random input (`-g` compares as `-n` does: no exponents, infinities or NaN)
 - `join`: relational joins on sorted files with unpaired lines, empty fills, field selection, headers, and case folding
 - `split`: line, byte, and line-byte splitting with suffix lengths, numeric/hex suffixes, and separators
 - `fmt`: paragraph reflow with width, uniform spacing, and split-only modes

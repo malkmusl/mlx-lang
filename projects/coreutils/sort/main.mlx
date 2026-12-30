@@ -15,6 +15,9 @@ const KeySpec = struct {
     reverse: bool
     foldCase: bool
     ignoreBlanks: bool
+    // Blanks skipped before the characters of the key's end are counted
+    // (a `b` after the comma).
+    endBlanks: bool
     hasOpts: bool
 }
 
@@ -39,12 +42,17 @@ const Options = struct {
     action: u8
     invalid: bool
     firstFile: usize
+    // Where the first key lies in each line (its start and its end, two
+    // words a line), found once before the lines are compared: a sort
+    // compares each line some twenty times, and nearly always the first
+    // key decides. Null: found at each comparison (no keys, no memory).
+    ranges: ?[*]usize
 }
 
 fn zeroKey() -> KeySpec {
     return KeySpec.{
         .startField = 1, .startChar = 0, .endField = 0, .hasEnd = false, .endChar = 0,
-        .numeric = false, .general = false, .reverse = false, .foldCase = false, .ignoreBlanks = false, .hasOpts = false,
+        .numeric = false, .general = false, .reverse = false, .foldCase = false, .ignoreBlanks = false, .endBlanks = false, .hasOpts = false,
     }
 }
 
@@ -81,7 +89,7 @@ fn parseFieldSpec(text: std.string.String, at: usize, field: *usize, hasChar: *b
     return i
 }
 
-fn applyOptLetter(byte: u8, key: *KeySpec) -> bool {
+fn applyOptLetter(byte: u8, key: *KeySpec, atEnd: bool) -> bool {
     if byte == 110 {
         key.*.numeric = true
         key.*.hasOpts = true
@@ -103,7 +111,7 @@ fn applyOptLetter(byte: u8, key: *KeySpec) -> bool {
         return true
     }
     if byte == 98 {
-        key.*.ignoreBlanks = true
+        if atEnd { key.*.endBlanks = true } else { key.*.ignoreBlanks = true }
         key.*.hasOpts = true
         return true
     }
@@ -125,7 +133,7 @@ fn parseKeyDef(text: std.string.String, options: *Options) -> bool {
     key.startField = startField
     key.startChar = if hasStartChar { startChar } else { 0 }
     while i < text.length && text.pointer[i] != 44 {
-        if !applyOptLetter(text.pointer[i], &key) { return false }
+        if !applyOptLetter(text.pointer[i], &key, false) { return false }
         i += 1
     }
     if i < text.length && text.pointer[i] == 44 {
@@ -139,7 +147,7 @@ fn parseKeyDef(text: std.string.String, options: *Options) -> bool {
         key.endField = endField
         key.endChar = if hasEndChar { endChar } else { 0 }
         while i < text.length {
-            if !applyOptLetter(text.pointer[i], &key) { return false }
+            if !applyOptLetter(text.pointer[i], &key, true) { return false }
             i += 1
         }
     }
@@ -156,7 +164,7 @@ fn parseOptions(arguments: [][*]const u8) -> Options {
         .merge = false, .stable = false, .zero = false,
         .hasSeparator = false, .separator = 0,
         .hasOutput = false, .outputPath = std.string.fromSlice(""),
-        .action = 0, .invalid = false, .firstFile = 1,
+        .action = 0, .invalid = false, .firstFile = 1, .ranges = null,
     }
     const count = std.process.count(arguments)
     var index: usize = 1
@@ -347,63 +355,59 @@ fn parseOptions(arguments: [][*]const u8) -> Options {
     return result
 }
 
-fn fieldRange(line: [*]const u8, length: usize, fieldNum: usize, hasSep: bool, sep: u8, start_out: *usize, end_out: *usize) -> void {
-    if !hasSep {
-        var pos: usize = 0
-        var field: usize = 1
-        while field < fieldNum && pos < length {
-            while pos < length && !std.ascii.isBlank(line[pos]) { pos += 1 }
-            while pos < length && std.ascii.isBlank(line[pos]) { pos += 1 }
-            field += 1
-        }
-        const start = pos
-        while pos < length && !std.ascii.isBlank(line[pos]) { pos += 1 }
-        start_out.* = start
-        end_out.* = pos
-        return
-    }
+// Past the line's first `count` fields. Between separators a field ends at
+// the next one; without a separator a field is its leading blanks and the
+// run of other bytes after them, so the blanks before a word belong to
+// that word's field (as POSIX has it: "-k2" compares from the blank
+// after the first word on).
+fn pastFields(line: [*]const u8, length: usize, count: usize, hasSep: bool, sep: u8, intoNext: bool) -> usize {
     var pos: usize = 0
-    var field: usize = 1
-    while field < fieldNum && pos < length {
-        while pos < length && line[pos] != sep { pos += 1 }
-        if pos < length { pos += 1 }
-        field += 1
+    var left = count
+    while pos < length && left > 0 {
+        left -= 1
+        if hasSep {
+            while pos < length && line[pos] != sep { pos += 1 }
+            // (Past the separator, but not past the one that ends the
+            // last field of a key's end.)
+            if pos < length && (left > 0 || intoNext) { pos += 1 }
+        } else {
+            while pos < length && std.ascii.isBlank(line[pos]) { pos += 1 }
+            while pos < length && !std.ascii.isBlank(line[pos]) { pos += 1 }
+        }
     }
-    if field < fieldNum {
-        start_out.* = length
-        end_out.* = length
-        return
-    }
-    const start = pos
-    while pos < length && line[pos] != sep { pos += 1 }
-    start_out.* = start
-    end_out.* = pos
+    return pos
 }
 
-fn keyRange(line: [*]const u8, length: usize, key: KeySpec, options: Options, start_out: *usize, end_out: *usize) -> void {
-    var fstart: usize = 0
-    var fend: usize = 0
-    fieldRange(line, length, key.startField, options.hasSeparator, options.separator, &fstart, &fend)
-    var start = fstart
-    if key.startChar > 0 {
-        start = fstart +| (key.startChar - 1)
+// Where the key lies in the line. Its start: past the fields before its
+// first, past blanks when the key (or, for a key without letters, the
+// options) says `b`, then the characters before its first. Its end: the
+// line's, or past the fields up to its last (all of that one when no
+// character is named), or so many characters into that one, after its
+// blanks when the end says `b`.
+fn keyRange(line: [*]const u8, length: usize, key: *const KeySpec, options: *const Options, start_out: *usize, end_out: *usize) -> void {
+    const hasSep = options.*.hasSeparator
+    const sep = options.*.separator
+    var start = pastFields(line, length, key.*.startField - 1, hasSep, sep, true)
+    const startBlanks = if key.*.hasOpts { key.*.ignoreBlanks } else { options.*.ignoreBlanks }
+    if startBlanks {
+        while start < length && std.ascii.isBlank(line[start]) { start += 1 }
+    }
+    if key.*.startChar > 0 {
+        start = start +| (key.*.startChar - 1)
         if start > length { start = length }
-    } else {
-        const ignoreBlanks = if key.hasOpts { key.ignoreBlanks } else { options.ignoreBlanks }
-        if ignoreBlanks {
-            while start < fend && std.ascii.isBlank(line[start]) { start += 1 }
-        }
     }
     var end = length
-    if key.hasEnd {
-        var gstart: usize = 0
-        var gend: usize = 0
-        fieldRange(line, length, key.endField, options.hasSeparator, options.separator, &gstart, &gend)
-        if key.endChar > 0 {
-            end = gstart +| key.endChar
-            if end > length { end = length }
+    if key.*.hasEnd {
+        if key.*.endChar == 0 {
+            end = pastFields(line, length, key.*.endField, hasSep, sep, false)
         } else {
-            end = gend
+            end = pastFields(line, length, key.*.endField - 1, hasSep, sep, true)
+            const endBlanks = if key.*.hasOpts { key.*.endBlanks } else { options.*.ignoreBlanks }
+            if endBlanks {
+                while end < length && std.ascii.isBlank(line[end]) { end += 1 }
+            }
+            end = end +| key.*.endChar
+            if end > length { end = length }
         }
     }
     if end < start { end = start }
@@ -443,9 +447,9 @@ fn skipBlanksIn(line: [*]const u8, start: usize, end: usize) -> usize {
 }
 
 fn stripLeadingZeros(line: [*]const u8, start: usize, end: usize) -> usize {
-    if start >= end { return start }
+    // (All of them: "0", "00" and no digits at all are the same number.)
     var i = start
-    while i + 1 < end && line[i] == 48 { i += 1 }
+    while i < end && line[i] == 48 { i += 1 }
     return i
 }
 
@@ -454,12 +458,13 @@ fn numericCompare(a: [*]const u8, as: usize, ae: usize, b: [*]const u8, bs: usiz
     var bi = skipBlanksIn(b, bs, be)
     var aneg = false
     var bneg = false
-    if ai < ae && (a[ai] == 45 || a[ai] == 43) {
-        aneg = a[ai] == 45
+    // (A minus sign only: "+5" is no number to -n, as POSIX has it.)
+    if ai < ae && a[ai] == 45 {
+        aneg = true
         ai += 1
     }
-    if bi < be && (b[bi] == 45 || b[bi] == 43) {
-        bneg = b[bi] == 45
+    if bi < be && b[bi] == 45 {
+        bneg = true
         bi += 1
     }
     const aIntStart = ai
@@ -506,9 +511,25 @@ fn numericCompare(a: [*]const u8, as: usize, ae: usize, b: [*]const u8, bs: usiz
             i += 1
         }
     }
+    // Zero has no sign ("-0" is "0"); any other number's sign goes
+    // before its size ("-5" and "5" are of one size).
+    if aneg != bneg {
+        var aZero = aIntLen == 0
+        var bZero = bIntLen == 0
+        var digit = aFracStart
+        while aZero && digit < aFracEnd {
+            if a[digit] != 48 { aZero = false }
+            digit += 1
+        }
+        digit = bFracStart
+        while bZero && digit < bFracEnd {
+            if b[digit] != 48 { bZero = false }
+            digit += 1
+        }
+        if aZero && bZero { return 0 }
+        return if aneg { -1 } else { 1 }
+    }
     if magCmp == 0 { return 0 }
-    if aneg && !bneg { return -1 }
-    if !aneg && bneg { return 1 }
     if aneg && bneg { return -magCmp }
     return magCmp
 }
@@ -524,48 +545,66 @@ fn compareKeyEffective(a: [*]const u8, as: usize, ae: usize, b: [*]const u8, bs:
     return compareBytes(a, astart, ae, b, bstart, be, foldCase)
 }
 
-fn compareLines(linePtr: [*][*]const u8, lineLen: [*]usize, ai: usize, bi: usize, options: Options, useFallback: bool) -> isize {
+// (The options by address: they hold 32 keys, more than a kilobyte, and
+// a sort compares some twenty times for each line.)
+fn compareLines(linePtr: [*][*]const u8, lineLen: [*]usize, ai: usize, bi: usize, options: *const Options, useFallback: bool) -> isize {
     const aPtr = linePtr[ai]
     const aLen = lineLen[ai]
     const bPtr = linePtr[bi]
     const bLen = lineLen[bi]
-    if options.keyCount == 0 {
-        var result = compareKeyEffective(aPtr, 0, aLen, bPtr, 0, bLen, options.numeric, options.general, options.foldCase, options.ignoreBlanks)
-        if options.reverse { result = -result }
+    if options.*.keyCount == 0 {
+        var result = compareKeyEffective(aPtr, 0, aLen, bPtr, 0, bLen, options.*.numeric, options.*.general, options.*.foldCase, options.*.ignoreBlanks)
+        // Lines the options call equal ("a" and "A" with -f, "1" and
+        // "1.0" with -n, words with -n) are put in the order of their
+        // bytes, as lines that keys call equal are.
+        if result == 0 && useFallback && (options.*.numeric || options.*.general || options.*.foldCase || options.*.ignoreBlanks) { result = compareBytes(aPtr, 0, aLen, bPtr, 0, bLen, false) }
+        if options.*.reverse { result = -result }
         return result
     }
     var result: isize = 0
     var i: usize = 0
-    while i < options.keyCount && result == 0 {
-        const key = options.keys[i]
+    while i < options.*.keyCount && result == 0 {
+        const key = &options.*.keys[i]
         var as: usize = 0
         var ae: usize = 0
         var bs: usize = 0
         var be: usize = 0
-        keyRange(aPtr, aLen, key, options, &as, &ae)
-        keyRange(bPtr, bLen, key, options, &bs, &be)
-        const numeric = if key.hasOpts { key.numeric } else { options.numeric }
-        const general = if key.hasOpts { key.general } else { options.general }
-        const foldCase = if key.hasOpts { key.foldCase } else { options.foldCase }
+        if i == 0 && options.*.ranges != null {
+            const ranges = options.*.ranges.?
+            as = ranges[ai * 2]
+            ae = ranges[ai * 2 + 1]
+            bs = ranges[bi * 2]
+            be = ranges[bi * 2 + 1]
+        } else {
+            keyRange(aPtr, aLen, key, options, &as, &ae)
+            keyRange(bPtr, bLen, key, options, &bs, &be)
+        }
+        const numeric = if key.*.hasOpts { key.*.numeric } else { options.*.numeric }
+        const general = if key.*.hasOpts { key.*.general } else { options.*.general }
+        const foldCase = if key.*.hasOpts { key.*.foldCase } else { options.*.foldCase }
         var cmp = compareKeyEffective(aPtr, as, ae, bPtr, bs, be, numeric, general, foldCase, false)
-        const keyReverse = if key.hasOpts { key.reverse } else { options.reverse }
+        const keyReverse = if key.*.hasOpts { key.*.reverse } else { options.*.reverse }
         if keyReverse { cmp = -cmp }
         result = cmp
         i += 1
     }
+    // The last resort is the lines' bytes as they are, whatever the
+    // options fold or skip.
     if result == 0 && useFallback {
-        result = compareKeyEffective(aPtr, 0, aLen, bPtr, 0, bLen, false, false, options.foldCase, options.ignoreBlanks)
-        if options.reverse { result = -result }
+        result = compareBytes(aPtr, 0, aLen, bPtr, 0, bLen, false)
+        if options.*.reverse { result = -result }
     }
     return result
 }
 
-fn merge(indices: [*]usize, temp: [*]usize, left: usize, mid: usize, right: usize, linePtr: [*][*]const u8, lineLen: [*]usize, options: Options) -> void {
+fn merge(indices: [*]usize, temp: [*]usize, left: usize, mid: usize, right: usize, linePtr: [*][*]const u8, lineLen: [*]usize, options: *const Options) -> void {
     var i = left
     var j = mid
     var k = left
     while i < mid && j < right {
-        const cmp = compareLines(linePtr, lineLen, indices[i], indices[j], options, !options.stable)
+        // (With -u the first of the lines that are equal is the one kept,
+        // so they stay in their order as with -s.)
+        const cmp = compareLines(linePtr, lineLen, indices[i], indices[j], options, !options.*.stable && !options.*.unique)
         if cmp <= 0 {
             temp[k] = indices[i]
             i += 1
@@ -592,7 +631,7 @@ fn merge(indices: [*]usize, temp: [*]usize, left: usize, mid: usize, right: usiz
     }
 }
 
-fn mergeSort(indices: [*]usize, n: usize, temp: [*]usize, linePtr: [*][*]const u8, lineLen: [*]usize, options: Options) -> void {
+fn mergeSort(indices: [*]usize, n: usize, temp: [*]usize, linePtr: [*][*]const u8, lineLen: [*]usize, options: *const Options) -> void {
     var width: usize = 1
     while width < n {
         var left: usize = 0
@@ -606,11 +645,41 @@ fn mergeSort(indices: [*]usize, n: usize, temp: [*]usize, linePtr: [*][*]const u
     }
 }
 
-fn writeLine(file: std.fs.File, ptr: [*]const u8, length: usize, zero: bool) -> bool {
-    if length > 0 {
-        unsafe { if !std.io.writeAllBytes(file, ptr, length) { return false } }
+// The lines on their way out: gathered and written 64 KiB at a time (a
+// write for each line and another for its end was most of the time of a
+// plain sort's output).
+const OUT = 65536
+
+const Out = struct {
+    file: std.fs.File
+    bytes: [*]u8
+    used: usize
+    ok: bool
+}
+
+fn flush(out: *Out) -> void {
+    if out.*.used > 0 && out.*.ok {
+        unsafe { out.*.ok = std.io.writeAllBytes(out.*.file, out.*.bytes, out.*.used) }
     }
-    return std.io.writeAll(file, if zero { "\0" } else { "\n" })
+    out.*.used = 0
+}
+
+fn writeLine(out: *Out, ptr: [*]const u8, length: usize, zero: bool) -> bool {
+    if length + 1 > OUT - out.*.used { flush(out) }
+    if length + 1 > OUT {
+        // A line longer than the room goes out by itself.
+        unsafe { if out.*.ok && !std.io.writeAllBytes(out.*.file, ptr, length) { out.*.ok = false } }
+    } else {
+        var index: usize = 0
+        while index < length {
+            out.*.bytes[out.*.used + index] = ptr[index]
+            index += 1
+        }
+        out.*.used += length
+    }
+    out.*.bytes[out.*.used] = if zero { 0 } else { 10 }
+    out.*.used += 1
+    return out.*.ok
 }
 
 fn printHelp() -> u8 {
@@ -619,7 +688,7 @@ fn printHelp() -> u8 {
 
 pub fn main(arguments: [][*]const u8) -> u8 {
     crash.install()
-    const options = parseOptions(arguments)
+    var options = parseOptions(arguments)
     if options.action == 1 { return printHelp() }
     if options.action == 2 { return if std.io.print("mlx sort 0.1.0\n") { 0 } else { 1 } }
     if options.invalid {
@@ -699,6 +768,23 @@ pub fn main(arguments: [][*]const u8) -> u8 {
             }
             i += 1
         }
+        if options.keyCount > 0 {
+            const rangeAlloc = allocator.alloc(totalLines * 16, 8)
+            if rangeAlloc != null {
+                var ranges: [*]usize = undefined
+                unsafe { ranges = @ptrCast([*]usize, rangeAlloc.?) }
+                var line: usize = 0
+                while line < totalLines {
+                    var start: usize = 0
+                    var end: usize = 0
+                    keyRange(linePtr[line], lineLen[line], &options.keys[0], &options, &start, &end)
+                    ranges[line * 2] = start
+                    ranges[line * 2 + 1] = end
+                    line += 1
+                }
+                options.ranges = ranges
+            }
+        }
     }
 
     if options.check {
@@ -707,7 +793,7 @@ pub fn main(arguments: [][*]const u8) -> u8 {
         var badLine: usize = 0
         var k: usize = 1
         while k < totalLines && ok {
-            const cmp = compareLines(linePtr, lineLen, k - 1, k, options, !options.stable)
+            const cmp = compareLines(linePtr, lineLen, k - 1, k, &options, !options.stable && !options.unique)
             if cmp > 0 || (options.unique && cmp == 0) {
                 ok = false
                 badLine = k
@@ -747,9 +833,15 @@ pub fn main(arguments: [][*]const u8) -> u8 {
             indices[idx] = idx
             idx += 1
         }
-        mergeSort(indices, totalLines, temp, linePtr, lineLen, options)
+        mergeSort(indices, totalLines, temp, linePtr, lineLen, &options)
 
         var ok = true
+        const room = allocator.alloc(OUT, 16)
+        if room == null {
+            common.writeMessage("sort", "out of memory")
+            return 2
+        }
+        var out = Out.{ .file = outputFile, .bytes = room.?, .used = 0, .ok = true }
         var prevValid = false
         var prevIdx: usize = 0
         idx = 0
@@ -757,15 +849,17 @@ pub fn main(arguments: [][*]const u8) -> u8 {
             const cur = indices[idx]
             var skip = false
             if options.unique && prevValid {
-                if compareLines(linePtr, lineLen, prevIdx, cur, options, false) == 0 { skip = true }
+                if compareLines(linePtr, lineLen, prevIdx, cur, &options, false) == 0 { skip = true }
             }
             if !skip {
-                if !writeLine(outputFile, linePtr[cur], lineLen[cur], options.zero) { ok = false }
+                if !writeLine(&out, linePtr[cur], lineLen[cur], options.zero) { ok = false }
                 prevIdx = cur
                 prevValid = true
             }
             idx += 1
         }
+        flush(&out)
+        if !out.ok { ok = false }
         if !ok { status = 1 }
     }
 
