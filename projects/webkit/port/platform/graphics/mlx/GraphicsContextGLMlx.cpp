@@ -128,6 +128,29 @@ static EGLDisplay s_angleDisplay WTF_GUARDED_BY_LOCK(s_angleLock) { EGL_NO_DISPL
 // the same attributes, terminated or not, and this is one of them.)
 static EGLAttrib s_angleKey WTF_GUARDED_BY_LOCK(s_angleLock) { 0 };
 
+// With MLX_TRACE_COMPOSITOR, one line of the features ANGLE's display has
+// on (EGL_ANGLE_feature_control): what it does for this driver, and what
+// is on that nobody asked for.
+static void mlxSayANGLEFeatures(EGLDisplay display)
+{
+    if (!getenv("MLX_TRACE_COMPOSITOR"))
+        return;
+    EGLAttrib count = 0;
+    if (!EGL_QueryDisplayAttribANGLE(display, EGL_FEATURE_COUNT_ANGLE, &count))
+        return;
+    Vector<const char*> names;
+    for (EGLAttrib index = 0; index < count; ++index) {
+        const char* status = EGL_QueryStringiANGLE(display, EGL_FEATURE_STATUS_ANGLE, static_cast<EGLint>(index));
+        const char* name = EGL_QueryStringiANGLE(display, EGL_FEATURE_NAME_ANGLE, static_cast<EGLint>(index));
+        if (status && name && !strcmp(status, "enabled"))
+            names.append(name);
+    }
+    fprintf(stderr, "ANGLE: %zu of %ld features on:", names.size(), static_cast<long>(count));
+    for (auto* name : names)
+        fprintf(stderr, " %s", name);
+    fprintf(stderr, "\n");
+}
+
 void* mlxANGLEDisplay()
 {
     Locker locker { s_angleLock };
@@ -145,9 +168,25 @@ void* mlxANGLEDisplay()
         // linked, before it draws, for states it may never draw in: each
         // costs a compile of its shaders on the processor, and one the
         // driver refuses makes a program that does not link of a draw that
-        // is missing.)
+        // is missing.
+        // Nor ANGLE's "allocateNonZeroMemory", its test for programs that
+        // take new memory for zeroed: it was on in this build (which
+        // nothing in ANGLE's sources explains), and with it every new
+        // texture was cleared by a submit of its own that was waited for,
+        // every new buffer filled by the processor before it was written,
+        // a staging buffer of a tile's upload among them (a megabyte for a
+        // megabyte). MLX_TRACE_COMPOSITOR says which features are on.)
         static const char* hostMemory[] = { "supportsExternalMemoryHost", nullptr };
-        static const char* without[] = { "asyncGarbageCleanup", mlxGPUDriverIsOurs() ? "warmUpPipelineCacheAtLink" : nullptr, nullptr };
+        static const char* without[] = { "asyncGarbageCleanup", "allocateNonZeroMemory", mlxGPUDriverIsOurs() ? "warmUpPipelineCacheAtLink" : nullptr, nullptr };
+        // (In this build the list alone leaves "allocateNonZeroMemory" and
+        // "disableDepthStencilResolveThroughAttachment" on, and they are
+        // off as soon as ANGLE_FEATURE_OVERRIDES_ENABLED is in the
+        // environment, empty or not: measured, not understood. ANGLE's
+        // source sets the first to false and reads the variable through
+        // getenv alone, so this looks like wrong code in ANGLE's reading
+        // of an unset variable. Until that is found the variable is set,
+        // empty, unless the user has set it.)
+        setenv("ANGLE_FEATURE_OVERRIDES_ENABLED", "", 0);
         for (bool withHostMemory : { true, false }) {
             Vector<EGLAttrib> attributes {
                 EGL_PLATFORM_ANGLE_TYPE_ANGLE, EGL_PLATFORM_ANGLE_TYPE_VULKAN_ANGLE,
@@ -163,8 +202,10 @@ void* mlxANGLEDisplay()
                 continue;
             EGLint major = 0;
             EGLint minor = 0;
-            if (EGL_Initialize(made, &major, &minor))
+            if (EGL_Initialize(made, &major, &minor)) {
+                mlxSayANGLEFeatures(made);
                 return made;
+            }
             if (!withHostMemory)
                 WTFLogAlways("ANGLE: no Vulkan device (EGL error 0x%x)", EGL_GetError());
         }
