@@ -896,9 +896,9 @@ echo "ok   a page repainting from script runs at the display's rate: $raf animat
 # every step first, and nothing scrolls. (The title: steps heard, those
 # that could be prevented, the position.)
 for prevent in 0 1; do
-    # (With the page's scrolling tree, which is not yet the default, and
-    # the compositor it works with: projects/webkit/PORT.md.)
-    write_runner "$work/voyager-wheel" "file://$repo_root/projects/voyager/tests/wheel.html?prevent=$prevent" MLX_SCROLLING=thread MLX_COMPOSITING=cpu
+    # (With the page's scrolling tree, which is not yet the default:
+    # projects/webkit/PORT.md.)
+    write_runner "$work/voyager-wheel" "file://$repo_root/projects/voyager/tests/wheel.html?prevent=$prevent" MLX_SCROLLING=thread
     {
         printf 'wait 3000\npointer %d %d\n' "$(( page_x0 + 300 ))" "$(( page_y0 + 300 ))"
         for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do printf 'scroll 2560\nwait 20\n'; done

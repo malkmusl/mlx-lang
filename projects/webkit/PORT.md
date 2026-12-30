@@ -1293,12 +1293,8 @@ What WebKit has for compositing, and what the port takes:
   sets it (`MlxLayerTreeHost::configure`): the wheel's events are then
   handled on the scrolling thread (300 of 300 on two large sites, the
   main thread's share of a processor 75 % to 51 % on one of them for the
-  same pictures shown), on the CPU's compositor. On the GPU's compositor
-  Voyager aborts with its first frame: the scrollbars' layers have raster
-  images for contents (ScrollerCoordinatedMlx.cpp), which TextureMapper
-  cannot paint (`CoordinatedPlatformLayerBufferSkiaImage::paintToTextureMapper`
-  is not to be reached). That is to be repaired before it is the
-  default. And what it does not reach either way: Voyager's window reads
+  same pictures shown). It is not the default, since it shows no more
+  pictures for now: Voyager's window reads
   its events and commits its frames on the thread that is WebCore's main
   thread, so while a script runs there no wheel event arrives and no
   frame is shown, whatever the scrolling thread and the compositor could
@@ -1325,7 +1321,8 @@ What WebKit has for compositing, and what the port takes:
   generic controller's `create` would be a second definition) and
   `ScrollerCoordinatedMlx.cpp` (WebKit's ScrollerCoordinated.cpp draws
   with GL textures; the port's draws the Adwaita overlay scrollbar into a
-  raster image, the layer's contents).
+  raster image, the layer's contents, which the GPU's compositor uploads
+  once: `CoordinatedPlatformLayerBufferNativeImage`).
 - **Damage**: each frame's damage (`SkiaCompositingLayer`'s, the layers'
   changed and moved rectangles) goes with the frame
   (`MlxLayerTreeHost::takeFrame`: up to 32 rectangles, else the whole

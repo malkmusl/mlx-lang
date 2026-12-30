@@ -6,15 +6,18 @@
 // compiled: lists/webcore-mlx-sources-apart.txt leaves it out) draws it
 // into a GL texture and gives up without a GL context; the port draws it
 // on the CPU into a raster image, the scrollbar layer's contents
-// (CoordinatedPlatformLayerBufferSkiaImage), which the compositor draws
-// as any image.
+// (CoordinatedPlatformLayerBufferNativeImage: the CPU's compositor draws
+// it as any image, the GPU's uploads it into a texture once; a
+// CoordinatedPlatformLayerBufferSkiaImage is not for the GPU's, which
+// gave up with its first frame).
 #include "config.h"
 #include "ScrollerCoordinated.h"
 
 #if USE(COORDINATED_GRAPHICS_ASYNC_SCROLLBAR)
 #include "CoordinatedPlatformLayer.h"
-#include "CoordinatedPlatformLayerBufferSkiaImage.h"
+#include "CoordinatedPlatformLayerBufferNativeImage.h"
 #include "GraphicsContextSkia.h"
+#include "NativeImage.h"
 #include "ScrollerImpAdwaita.h"
 #include "TextureMapperFlags.h"
 #include "port/embed/MlxLayerTreeHost.h"
@@ -149,7 +152,12 @@ void ScrollerCoordinated::updateValues()
         context.scale(contentsScale);
         scrollerImp->paint(context, state.frameRect, state);
     }
-    auto buffer = makeUnique<CoordinatedPlatformLayerBufferSkiaImage>(surface->makeImageSnapshot(), OptionSet<TextureMapperFlags> { TextureMapperFlags::ShouldBlend });
+    RefPtr image = NativeImage::create(surface->makeImageSnapshot());
+    if (!image)
+        return;
+    // (Its colours are the ones to show, dark ones too: not the buffer
+    // that follows a page's dark mode, which create() makes for an <img>.)
+    auto buffer = makeUnique<CoordinatedPlatformLayerBufferNativeImage>(image.releaseNonNull(), OptionSet<TextureMapperFlags> { TextureMapperFlags::ShouldBlend }, nullptr);
     Locker layerLocker { hostLayer->lock() };
     hostLayer->setContentsRect(state.frameRect);
     hostLayer->setContentsClippingRect(FloatRoundedRect(state.frameRect));
