@@ -157,6 +157,39 @@ pub var memoryUnsaid = false
 pub var memorySlow: usize = 0
 var memoryComing: usize = 0
 var memoryAsks: usize = 0
+// The memory arbiter's two sets of timings, as the real firmware goes
+// between them at each change of an engine or a memory level (its code at
+// 0x2804c, read in the file of the firmware): the set the SMC does not
+// count as the one in use is given the new pair's timings and burst out of
+// the table in its RAM (whose place is the header's word at 72: 12 bytes
+// for each of 4 memory levels of each engine level), asked for in
+// MC_ARB_CG's low byte (0x0A: the first set, 0x0B: the second) and named
+// in the second byte of SMC_SCRATCH9. It begins with the first, and does
+// not look which one a driver asked for in the meantime.
+// `arbiterWrong`: how often the set asked for held a word that belongs to
+// other clocks than those that run, looked at after each write to the
+// arbiter's registers and after each change of a level, once the test has
+// said with `arbiterFound` that the first set holds the firmware's words
+// for the boot clocks; `arbiterWrongAt`: the register of the first such.
+pub const SMC_SCRATCH9: usize = 0x80000424
+const ARB_TIMING: usize = 0x9DD
+const ARB_TIMING2: usize = 0x9DE
+const ARB_CG: usize = 0x9FA
+const ARB_TIMING_1: usize = 0x9FC
+const ARB_TIMING2_1: usize = 0x9FF
+const ARB_BURST: usize = 0xA02
+pub var arbiterWrong: usize = 0
+pub var arbiterWrongAt: usize = NEVER
+pub var arbiterChanges: usize = 0
+var arbiterWatched = false
+var arbiterSet: usize = 0x0A
+var arbiterFirmware: [3]usize = undefined
+var arbiterPair: [3]usize = undefined
+var engineLevel: usize = 0
+var memoryLevel: usize = 0
+var memoryComingLevel: usize = 0
+var engineWas: usize = 0
+var memoryWas: usize = 0
 // A message (and its parameter, NEVER: any) at which something happens to
 // the card, after the message was carried out; once.
 pub var atMessage: usize = NEVER
@@ -165,6 +198,10 @@ pub var happens: fn() -> void = nothing
 // Until which message `answerTo` and `silentTo` hold (as `answerFrom`, how
 // many were asked).
 pub var answerUntil: usize = NEVER
+// The message `silentTo` got no answer to last, and its parameter: the SMC
+// carries it out and answers it late, with `answersNow`.
+var lateNumber: usize = NEVER
+var lateParameter: usize = 0
 
 pub fn nothing() -> void {}
 // The working memory's and the list's addresses it was told.
@@ -385,7 +422,26 @@ fn messaged(number: usize) -> void {
         askedWith[askedCount] = parameter
     }
     askedCount += 1
-    if number == silentTo && askedCount > answerFrom && askedCount <= answerUntil { return }
+    if number == silentTo && askedCount > answerFrom && askedCount <= answerUntil {
+        lateNumber = number
+        lateParameter = parameter
+        return
+    }
+    carried(number, parameter)
+}
+
+// The message without an answer carried out and answered after all; the
+// ones after it are answered as ever.
+pub fn answersNow() -> void {
+    silentTo = NEVER
+    if lateNumber == NEVER { return }
+    const number = lateNumber
+    lateNumber = NEVER
+    carried(number, lateParameter)
+}
+
+// A message carried out, and its answer.
+fn carried(number: usize, parameter: usize) -> void {
     if number == loaded.PPSMC_MSG_Test && parameter == loaded.TEST_TRIGGER && smc == Smc.released {
         if !neverDone {
             const pass = if imageHolds() { loaded.SMU_STATUS__SMU_PASS } else { 0 }
@@ -409,6 +465,7 @@ fn messaged(number: usize) -> void {
             memoryAsks += 1
             if memoryAsks > memorySlow {
                 mclk = memoryComing
+                memoryLevel = memoryComingLevel
                 memoryComing = 0
             }
         }
@@ -416,6 +473,7 @@ fn messaged(number: usize) -> void {
     }
     powered(number, parameter)
     memoryPowered(number, parameter)
+    if dpm && (engineLevel != engineWas || memoryLevel != memoryWas) { arbiterChanged() }
     if number == atMessage && (atParameter == NEVER || parameter == atParameter) {
         atMessage = NEVER
         const then = happens
@@ -466,6 +524,9 @@ fn powered(number: usize, parameter: usize) -> void {
         enabledMask = @intCast(usize, 1) << @intCast(u6, boot & 7)
         bootMask = enabledMask
         if !clockStuck { sclk = levelClock(boot & 7) }
+        engineLevel = boot & 7
+        engineWas = engineLevel
+        memoryWas = memoryLevel
     }
     if number == POWER_DPM_OFF {
         if dpm && enabledMask > bootMask { offAbove += 1 }
@@ -485,9 +546,80 @@ fn powered(number: usize, parameter: usize) -> void {
             k += 1
         }
         if level == 8 { level = 0 }
-        if !clockStuck { sclk = if otherClock != 0 { otherClock } else { levelClock(level) } }
+        if !clockStuck {
+            sclk = if otherClock != 0 { otherClock } else { levelClock(level) }
+            engineLevel = level
+        }
     }
 }
+
+// A word of the arbiter's table for the running pair of levels.
+fn arbiterWord(offset: usize) -> usize {
+    const at = ramWord(loaded.SMU7_FIRMWARE_HEADER_LOCATION + 72) + (engineLevel * 4 + memoryLevel) * 12 + offset
+    return if inRam(at) { ramWord(at) } else { 0 }
+}
+
+// A level changed: the other set given the new pair's timings and asked
+// for.
+fn arbiterChanged() -> void {
+    engineWas = engineLevel
+    memoryWas = memoryLevel
+    arbiterChanges += 1
+    arbiterPair[0] = arbiterWord(0)
+    arbiterPair[1] = arbiterWord(4)
+    arbiterPair[2] = (arbiterWord(8) >> 24) & 0x1F
+    if arbiterSet == 0x0A {
+        card.registers[ARB_BURST] = (card.registers[ARB_BURST] & ~@intCast(usize, 0x3E0)) | (arbiterPair[2] << 5)
+        card.registers[ARB_TIMING_1] = arbiterPair[0]
+        card.registers[ARB_TIMING2_1] = arbiterPair[1]
+        arbiterSet = 0x0B
+    } else {
+        card.registers[ARB_BURST] = (card.registers[ARB_BURST] & ~@intCast(usize, 0x1F)) | arbiterPair[2]
+        card.registers[ARB_TIMING] = arbiterPair[0]
+        card.registers[ARB_TIMING2] = arbiterPair[1]
+        arbiterSet = 0x0A
+    }
+    card.registers[ARB_CG] = (card.registers[ARB_CG] & ~@intCast(usize, 0xFF)) | arbiterSet
+    card.smcSet(SMC_SCRATCH9, (card.smcGet(SMC_SCRATCH9) & ~@intCast(usize, 0xFF00)) | (arbiterSet << 8))
+    arbiterLooked(ARB_CG)
+}
+
+// The three words the set asked for holds: its two timings, its burst.
+fn arbiterHolds(which: usize) -> usize {
+    const second = card.registers[ARB_CG] & 0xFF == 0x0B
+    if which == 0 { return card.registers[if second { ARB_TIMING_1 } else { ARB_TIMING }] }
+    if which == 1 { return card.registers[if second { ARB_TIMING2_1 } else { ARB_TIMING2 }] }
+    return if second { (card.registers[ARB_BURST] >> 5) & 0x1F } else { card.registers[ARB_BURST] & 0x1F }
+}
+
+pub fn arbiterFound() -> void {
+    arbiterWatched = true
+    var k: usize = 0
+    while k < 3 {
+        arbiterFirmware[k] = arbiterHolds(k)
+        arbiterPair[k] = arbiterFirmware[k]
+        k += 1
+    }
+}
+
+// The set asked for held against the clocks that run: each of its words
+// the last pair's the SMC went to, or the firmware's at the boot clocks.
+fn arbiterLooked(number: usize) -> void {
+    if !arbiterWatched { return }
+    const boot = sclk == bootClock && mclk == 30000
+    var k: usize = 0
+    while k < 3 {
+        const holds = arbiterHolds(k)
+        if holds != arbiterPair[k] && !(boot && holds == arbiterFirmware[k]) {
+            if arbiterWrong == 0 { arbiterWrongAt = number }
+            arbiterWrong += 1
+            return
+        }
+        k += 1
+    }
+}
+
+fn isArbiter(number: usize) -> bool { return number == ARB_TIMING || number == ARB_TIMING2 || number == ARB_CG || number == ARB_TIMING_1 || number == ARB_TIMING2_1 || number == ARB_BURST }
 
 // The memory's levels in the table: how many it names, and the place of
 // one of them.
@@ -507,6 +639,7 @@ fn memoryGoes(level: usize) -> void {
     if memoryHolds && clock < mclk { return }
     if level == memoryNever { return }
     memoryAsks = 0
+    memoryComingLevel = level
     memoryComing = if memoryOther != 0 && @intCast(usize, 1) << @intCast(u6, level) > memoryBoot { memoryOther } else { clock }
 }
 
@@ -836,6 +969,7 @@ pub fn write(number: usize, value32: u32) -> void {
     card.write(number, value32)
     if card.gone { return }
     if number == loaded.SMC_MESSAGE_0 { messaged(value) }
+    if isArbiter(number) { arbiterLooked(number) }
     if number == loaded.SDMA0_GFX_RB_RPTR || number == loaded.SDMA0_GFX_RB_RPTR + loaded.SDMA1_REGISTER_OFFSET { readPointer[engineOf(number)] = value }
     if number == loaded.SDMA0_GFX_RB_WPTR || number == loaded.SDMA0_GFX_RB_WPTR + loaded.SDMA1_REGISTER_OFFSET {
         const engine = engineOf(number)
@@ -974,6 +1108,18 @@ pub fn reset() -> void {
     memorySlow = 0
     memoryComing = 0
     memoryAsks = 0
+    lateNumber = NEVER
+    lateParameter = 0
+    arbiterWrong = 0
+    arbiterWrongAt = NEVER
+    arbiterChanges = 0
+    arbiterWatched = false
+    arbiterSet = 0x0A
+    engineLevel = 0
+    memoryLevel = 0
+    memoryComingLevel = 0
+    engineWas = 0
+    memoryWas = 0
     atMessage = NEVER
     atParameter = NEVER
     happens = nothing

@@ -2540,16 +2540,16 @@ Info.STAGE):
   card's levels are within the bounds of `memory top`.
   `memory top` refuses, with nothing written, a level above the card's own
   hard limit, a voltage the rail's table does not have, a card at 71 C or
-  more, a memory module the ROM does not name, a display that is not
-  exactly one controller with a vertical blank of 450 microseconds or
-  more, and timings or levels in the SMC's memory that are not this
-  kernel's. Then it goes as Linux goes (the memory's own timings the card
-  does not hold yet, the display's gap and the frame's time told, the
-  display's marks at their safe value, the memory levels switched on, the
-  boot level alone), and enables each level above it alone in turn, with
-  the clock read back from the SMC and the frames, the underflow bit, the
-  sequencer and 64 KiB of the card's memory looked at after each. It is one line in
-  the log: "gpu: memory top: the memory clock is switched: 300.00 MHz
+  more, a memory module the ROM does not name, a memory microcode of a kind
+  no Linux switched the clock with, a display that is not exactly one
+  controller with a vertical blank of 450 microseconds or more, and
+  timings or levels in the SMC's memory that are not this kernel's. Then
+  it goes as Linux goes (the memory's own timings the card does not hold
+  yet, the display's gap and the frame's time told, the display's marks at
+  their safe values, the memory levels switched on, the boot level alone),
+  and enables each level above it alone in turn, with the clock read back
+  from the SMC and the frames, the underflow bit, the sequencer and 64 KiB
+  of the card's memory looked at after each. It is one line in the log: "gpu: memory top: the memory clock is switched: 300.00 MHz
   before, ... MHz now, as the SMC says it (level ... of the card's table,
   alone enabled, at VDDC ... mV, VDDCI ... mV, MVDD ... mV asked for); ...
   without 'gpuclock memory keep' in 30 seconds it is taken back". Whatever
@@ -2565,8 +2565,15 @@ Info.STAGE):
   the guard at its limit and the machine going down take the memory clock
   back first, and nothing raises it again by itself: ask again. Where it
   does not come down the log says "the clock did not come down" (or, from
-  the tick, "IT DID NOT COME DOWN"): what it runs by stays in place, the
-  engine clock alone goes to its boot level, and `memory boot` tries again.
+  the tick, "IT DID NOT COME DOWN"): what it runs by stays in place, a
+  change of the engine clock's mode leaves the mode and puts the engine
+  clock alone to its boot level, where it waits, and `memory boot` tries
+  again. An SMC that gave no answer in a second is sent nothing until it
+  has (`memory boot` answers that nothing was done); when its answer comes
+  the tick goes on with the way back by itself ("...: the SMC has answered
+  since its way back was given up: ..."). Where the display's memory
+  interface ran dry after a switch, `memory top` refuses until the machine
+  starts again.
   A boot does it by itself where the word is in a file (as root, on a
   system installed on a disk):
 

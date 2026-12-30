@@ -2113,7 +2113,11 @@ step a turn of the tick, the engine clock with the same reading after
 it). None of them raises it again. Where the clock does not come down, or
 the SMC stops answering with its memory levels on, nothing it runs by is
 taken from under it (the timings, the gap, the SMC's power management),
-the engine clock alone goes to its boot level, and the line says so.
+the engine clock alone goes to its boot level and waits there, and the line
+says so. An SMC that owes an answer is sent nothing; when the answer comes
+the tick goes on with the way back by itself. The memory arbiter's set in
+use is found by the arbiter's own word on every way down: the SMC changes
+it with every level.
 
 A boot switches the memory clock by itself only where
 /system/settings/gpu-memory-clock has the word `top` in it
@@ -2133,6 +2137,12 @@ What remains:
   firmware's; Linux loads its own before anything uses the memory, this
   kernel does not) and the SMC's firmware make the change in the display's
   blank. A hang there is not undone by any register: power off.
+- Whether the memory clock follows without the SMC's estimate of the
+  card's power (PPSMC_MSG_EnableCac, not sent here; its counters are
+  switched on). Nothing at hand says either way.
+- A card of the revision 0xC7 whose highest memory level names less than
+  1000 mV is refused: Linux raises that voltage on three boards of it
+  (smu7_patch_voltage_workaround), which this kernel does not tell apart.
 - The display's marks for the higher memory clock are the safe ones Linux
   writes before a change, not worked out for the clock that then runs;
   the memory clock does not go up and down with the card's work (the
