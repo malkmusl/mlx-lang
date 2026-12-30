@@ -88,11 +88,14 @@ mlx-cc compiles both as released now:
   vector types too (`vector_size`, compiler/cc/vector.mlx; `__m128`,
   `__m128d` and `__m128i` are such types, kept in memory) and predefines
   `__MMX__`, `__SSE__` and `__SSE2__` as GCC does on x86-64: WTF's
-  `CPU(X86_SSE2)` paths, fast_float's and Skia's SSE2 paths (SkVx on the
-  vector types, the blitters, SkSwizzler_opts.inc's `__m128` divided and
-  compared with the operators) are compiled as with any x86-64 compiler,
-  and `-DSKVX_DISABLE_SIMD` is gone from Skia's flags (skia.mlx, which
-  says what stays portable). With `__SSE2__` and GCC 12 SIMDe would take
+  `CPU(X86_SSE2)` paths, fast_float's and Skia's SSE2 paths (the
+  blitters, SkSwizzler_opts.inc's `__m128` divided and compared with the
+  operators) are compiled as with any x86-64 compiler. Skia's SkVx
+  compiles on the vector types too, but `-DSKVX_DISABLE_SIMD` stays in
+  Skia's flags: a vector is kept in memory, and SkVx's arrays, whose
+  lanes are slots in registers since split.mlx, are two to five times
+  faster in SkM44 and SkMatrix (skia.mlx has the figures and says what
+  else stays portable). With `__SSE2__` and GCC 12 SIMDe would take
   `_Float16` for its half floats, a type mlx-cc has not: the port keeps
   them portable with `-DSIMDE_FLOAT16_API=1` (SIMDe's own configuration
   macro, its `SIMDE_FLOAT16_API_PORTABLE`), which WebKit does not use.
