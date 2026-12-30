@@ -29,6 +29,7 @@
 #include "LocalFrameViewLayoutContext.h"
 #include "NativeImage.h"
 #include "Page.h"
+#include "ProgressTracker.h"
 #include "PlatformDisplay.h"
 #include "RenderLayer.h"
 #include "RenderLayerCompositor.h"
@@ -53,6 +54,7 @@
 #include "port/platform/graphics/mlx/MlxDarkImages.h"
 #include "port/platform/graphics/mlx/MlxDarkMode.h"
 #include "port/platform/graphics/mlx/MlxGPUTrial.h"
+#include "port/platform/graphics/mlx/MlxPaintWorkers.h"
 #include "port/platform/graphics/mlx/PlatformDisplayMlx.h"
 WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_BEGIN
 #include <EGL/egl.h>
@@ -170,25 +172,26 @@ private:
     friend class NeverDestroyed<MlxDisplayLink>;
     MlxDisplayLink() = default;
 
+    bool anyWantsTicks() WTF_REQUIRES_LOCK(m_lock)
+    {
+        for (auto& entry : m_observers) {
+            if (entry.value)
+                return true;
+        }
+        return false;
+    }
+
     void run()
     {
         Seconds interval = 1_s / framesPerSecond();
         MonotonicTime next = MonotonicTime::now();
         while (true) {
-            Vector<std::pair<MlxDisplayLinkObserver*, unsigned>> due;
             {
+                // (Idle until somebody wants ticks; the first one is then
+                // at once, when the last was a frame ago.)
                 Locker locker { m_lock };
-                while (true) {
-                    for (auto& entry : m_observers) {
-                        if (entry.value)
-                            due.append({ entry.key, entry.value });
-                    }
-                    if (!due.isEmpty())
-                        break;
+                while (!anyWantsTicks())
                     m_condition.wait(m_lock);
-                    // (Woken from idle: the next tick a frame from now.)
-                    next = MonotonicTime::now() + interval;
-                }
             }
             // The tick: at the display's cadence, again in step after a
             // tick missed by more than a frame.
@@ -200,6 +203,19 @@ private:
             next = next + interval;
             if (next < now)
                 next = now + interval;
+            // Whoever wants ticks by now has this one. (Taken before the
+            // sleep, one that asked during it waited for the tick after:
+            // a script's animation, whose update, frame and next update
+            // each ask when the one before is done, ran at a third of the
+            // display's rate.)
+            Vector<std::pair<MlxDisplayLinkObserver*, unsigned>> due;
+            {
+                Locker locker { m_lock };
+                for (auto& entry : m_observers) {
+                    if (entry.value)
+                        due.append({ entry.key, entry.value });
+                }
+            }
             Locker firing { m_firingLock };
             for (auto& [observer, generation] : due) {
                 {
@@ -936,6 +952,8 @@ MlxLayerTreeHost::MlxLayerTreeHost(Page& page, Mode mode)
         m_globalDamage = std::make_shared<Damage>(IntSize(1, 1));
         m_rootLayer->setDamageInGlobalCoordinateSpace(m_globalDamage);
     }
+    // (A page that is new is waited for.)
+    mlxPaintSoon(3_s);
     if (m_mode == Mode::Threaded) {
         m_displayLinkObserver = makeUnique<MlxDisplayLinkObserver>([this](MonotonicTime now) { return displayLinkFired(now); });
         MlxDisplayLink::singleton().add(*m_displayLinkObserver);
@@ -969,6 +987,7 @@ void MlxLayerTreeHost::invalidate()
         return;
     m_invalidated = true;
     *m_alive = false;
+    m_paceTimer = nullptr;
     if (m_displayLinkObserver)
         MlxDisplayLink::singleton().remove(*m_displayLinkObserver);
     {
@@ -1073,7 +1092,8 @@ void MlxLayerTreeHost::requestComposition(CompositionReason reason)
 {
     if (ScrollingThread::isCurrentThread()) {
         // (The scrolling thread moved layers: their positions handed over
-        // now, without the main thread.)
+        // now, without the main thread; and a scroll is waited for.)
+        mlxPaintSoon(500_ms);
         flushPendingState();
         if (!std::exchange(m_compositionRequiredInScrollingThread, false))
             return;
@@ -1111,6 +1131,13 @@ void MlxLayerTreeHost::didPaintTile()
     if (!std::exchange(m_waitingForTiles, false))
         return;
     m_waitedForTiles += MonotonicTime::now() - m_waitingForTilesSince;
+    // (The update's frame composed at once, as one that waits for no tile
+    // is: requestCompositionForRenderingUpdate. Not after the host is let
+    // go: its reasons are gone by then.)
+    if (m_mode == Mode::Threaded && m_alive->load() && !m_reasons.isEmpty() && m_visible.load() && !m_frameScheduled && !m_frameInProgress) {
+        m_frameScheduled = true;
+        m_compositorQueue->dispatch([this] { renderFrame(); });
+    }
     scheduleFrameLocked();
 }
 
@@ -1179,6 +1206,7 @@ void MlxLayerTreeHost::setSize(const IntSize& size)
         m_size = size;
     }
     m_pendingResize = true;
+    mlxPaintSoon(1_s);
     if (RefPtr page = m_page.get())
         page->scheduleRenderingUpdate({ });
 }
@@ -1200,7 +1228,8 @@ void MlxLayerTreeHost::setVisible(bool visible)
         }
         return;
     }
-    // (Shown again: the whole frame composed afresh.)
+    // (Shown again: the whole frame composed afresh, and waited for.)
+    mlxPaintSoon(1_s);
     wantWholeFrame();
     Locker locker { m_stateLock };
     addReasonLocked(CompositionReason::RenderingUpdate, MonotonicTime::now());
@@ -1252,7 +1281,60 @@ void MlxLayerTreeHost::triggerRenderingUpdate()
             m_updateWanted = MonotonicTime::now();
         return;
     }
+    if (updateWaitsForPace())
+        return;
     updateRendering();
+}
+
+void MlxLayerTreeHost::somebodyWaits()
+{
+    mlxPaintSoon(1_s);
+}
+
+// Whether the update that is due waits (MlxPace: frames nobody waits for
+// take no more than their share of the processors; and one of a page whose
+// updates have shown nothing for a while, an animation out of sight, comes
+// ten times a second). Then it is asked for again when the wait is over,
+// and runs before that once somebody waits for the page.
+bool MlxLayerTreeHost::updateWaitsForPace()
+{
+    if (m_mode != Mode::Threaded)
+        return false;
+    Seconds wait = MlxPace::wait();
+    if (m_updatesUnseen >= updatesUnseenBeforeRest && !mlxPaintsSoon())
+        wait = std::max(wait, m_lastUpdate + 100_ms - MonotonicTime::now());
+    // (Less than half a tick: the tick it has.)
+    if (wait < 500_ms / MlxDisplayLink::framesPerSecond()) {
+        if (m_paceTimer)
+            m_paceTimer->stop();
+        return false;
+    }
+    if (!m_paceTimer) {
+        m_paceTimer = makeUnique<RunLoop::Timer>(RunLoop::mainSingleton(), "MlxLayerTreeHost::PaceTimer"_s, [this] {
+            if (RefPtr page = m_page.get(); page && !m_invalidated)
+                page->scheduleRenderingUpdate({ });
+        });
+    }
+    if (!m_paceTimer->isActive()) {
+        static bool trace = getenv("MLX_TRACE_COMPOSITOR");
+        if (trace)
+            fprintf(stderr, "compositor: the update waits %.1f ms for its pace\n", wait.milliseconds());
+        m_paceTimer->startOneShot(wait);
+    }
+    return true;
+}
+
+// Whether the compositor's next frame waits, one that only an animation of
+// its own wants: for the pace, or because the animation's last frames
+// changed no pixel (out of the view, or covered): then it is looked at four
+// times a second.
+bool MlxLayerTreeHost::animationWaitsLocked(MonotonicTime now)
+{
+    if (!m_reasons.containsOnly({ CompositionReason::Animation }) || mlxPaintsSoon())
+        return false;
+    if (m_framesUnseen >= framesUnseenBeforeRest && now < m_lastFrameEnded + 250_ms)
+        return true;
+    return MlxPace::wait() >= 500_ms / MlxDisplayLink::framesPerSecond();
 }
 
 void MlxLayerTreeHost::updateRendering()
@@ -1261,8 +1343,15 @@ void MlxLayerTreeHost::updateRendering()
     if (!page || m_invalidated || m_isUpdatingRendering)
         return;
     SetForScope updating(m_isUpdatingRendering, true);
+    MlxPaintingTime time;
+    if (m_paceTimer)
+        m_paceTimer->stop();
+    m_lastUpdate = MonotonicTime::now();
     if (!m_updateWanted)
-        m_updateWanted = MonotonicTime::now();
+        m_updateWanted = m_lastUpdate;
+    // (A page that loads is waited for.)
+    if (page->progress().isMainLoadProgressing())
+        mlxPaintSoon(2_s);
     mainThreadScrollingTree();
     if (m_forcedDark.load())
         MlxDarkPage::dressScrollbars(*page, true);
@@ -1292,8 +1381,11 @@ void MlxLayerTreeHost::updateRendering()
         m_rootLayer->setSize(FloatSize(m_size));
     }
     bool changed = flushScene();
-    if (m_compositionRequired || m_pendingResize || changed)
+    if (m_compositionRequired || m_pendingResize || changed) {
+        m_updatesUnseen = 0;
         requestCompositionForRenderingUpdate();
+    } else if (m_updatesUnseen < updatesUnseenBeforeRest)
+        ++m_updatesUnseen;
     m_compositionRequired = false;
     m_pendingResize = false;
     m_updateWanted = { };
@@ -1375,7 +1467,7 @@ void MlxLayerTreeHost::scheduleFrameLocked()
         MlxDisplayLink::singleton().wake(*m_displayLinkObserver);
 }
 
-bool MlxLayerTreeHost::displayLinkFired(MonotonicTime)
+bool MlxLayerTreeHost::displayLinkFired(MonotonicTime now)
 {
     RefPtr<ScrollingTree> tree;
     bool wanted = false;
@@ -1383,7 +1475,7 @@ bool MlxLayerTreeHost::displayLinkFired(MonotonicTime)
         Locker locker { m_stateLock };
         tree = m_scrollingTree;
         bool onlyWaitingForTiles = m_waitingForTiles && m_reasons.containsOnly({ CompositionReason::RenderingUpdate });
-        if (!m_reasons.isEmpty() && m_visible.load() && !m_frameScheduled && !m_frameInProgress && !onlyWaitingForTiles) {
+        if (!m_reasons.isEmpty() && m_visible.load() && !m_frameScheduled && !m_frameInProgress && !onlyWaitingForTiles && !animationWaitsLocked(now)) {
             m_frameScheduled = true;
             m_compositorQueue->dispatch([this] { renderFrame(); });
         }
@@ -1940,6 +2032,7 @@ void MlxLayerTreeHost::renderFrame()
         }
         m_frameInProgress = true;
     }
+    MlxPaintingTime time;
     if (notify) {
         RunLoop::mainSingleton().dispatch([this, alive = m_alive] {
             if (!alive->load())
@@ -1958,6 +2051,8 @@ void MlxLayerTreeHost::renderFrame()
 
     bool running = false;
     bool handedOver = true;
+    // (Whether the frame changed a pixel, where that is known.)
+    bool seen = true;
     MonotonicTime locked;
     MonotonicTime composed;
     if (m_gpuGone.load()) {
@@ -1995,6 +2090,7 @@ void MlxLayerTreeHost::renderFrame()
             };
         } else {
             handedOver = paintTarget(size, valid, damage, running);
+            seen = handedOver;
             finish = [&] {
                 std::swap(m_frame, m_target);
             };
@@ -2038,8 +2134,13 @@ void MlxLayerTreeHost::renderFrame()
     {
         Locker locker { m_stateLock };
         m_frameInProgress = false;
+        m_lastFrameEnded = MonotonicTime::now();
+        if (seen || !reasons.containsOnly({ CompositionReason::Animation }))
+            m_framesUnseen = 0;
+        else if (m_framesUnseen < framesUnseenBeforeRest)
+            ++m_framesUnseen;
         if (running)
-            addReasonLocked(CompositionReason::Animation, MonotonicTime::now());
+            addReasonLocked(CompositionReason::Animation, m_lastFrameEnded);
         if (!m_reasons.isEmpty())
             scheduleFrameLocked();
     }
@@ -2489,6 +2590,7 @@ void MlxLayerTreeHost::composite(SkCanvas& canvas, Vector<IntRect>* damage)
 
 void MlxLayerTreeHost::handleWheelEvent(LocalFrame& frame, const PlatformWheelEvent& event)
 {
+    mlxPaintSoon(1_s);
     OptionSet<WheelEventProcessingSteps> mainThreadSteps { WheelEventProcessingSteps::SynchronousScrolling, WheelEventProcessingSteps::BlockingDOMEventDispatch };
     RefPtr tree = mainThreadScrollingTree();
     if (!tree || !is<ThreadedScrollingTree>(*tree) || m_mode == Mode::Synchronous) {

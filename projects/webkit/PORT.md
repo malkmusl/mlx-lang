@@ -915,10 +915,9 @@ What WebKit has for compositing, and what the port takes:
 - **The tiles' painting, the port's** (WebKit's files take GL for
   granted): `SkiaPaintingEngineMlx.cpp` records a layer's dirty region on
   the main thread (`GraphicsContextSkia` over an `SkPictureRecorder`) and
-  plays the recording back into each dirty tile's raster buffer on a
-  `WorkerPool` (the processors but two, the main thread's and the
-  compositor's, 1 to 8; `WEBKIT_SKIA_CPU_PAINTING_THREADS` as WebKit reads
-  it); `SkiaBackingStoreMlx.cpp` keeps the tiles on the compositor's
+  plays the recording back into each dirty tile's raster buffer on the
+  painting threads (below, "Painting's processors");
+  `SkiaBackingStoreMlx.cpp` keeps the tiles on the compositor's
   side: a buffer that is a whole tile as it is, when its painting is
   complete, a smaller one's dirty rectangle copied into a raster
   `SkSurface` of the tile; and draws them (with the damage's culling) for
@@ -1046,7 +1045,38 @@ What WebKit has for compositing, and what the port takes:
   scroll animates, and the port's `DisplayRefreshMonitor`
   (`MlxDisplayRefreshMonitor`), which dispatches `displayDidRefresh` to
   the main thread, so `requestAnimationFrame` and the rendering updates
-  follow the compositor's frames, not timers.
+  follow the compositor's frames, not timers. A tick is for whoever wants
+  one when it comes, and the first after a rest comes at once; an update's
+  frame is composed when its last tile is painted
+  (`MlxLayerTreeHost::didPaintTile`), not on the tick after: a page
+  repainting from script has the display's rate, 60 frames a second where
+  it had 20 (the update, its frame and the next update each waited a tick).
+- **Painting's processors** (`MlxPaintWorkers.h`): one set of threads
+  paints the layers' tiles and the parts of large areas (the pipeline's
+  rows, shared by whoever paints: the compositor's frame, a tile). A thread
+  that paints a tile or a part paints it alone, so the two never multiply.
+  As many as the machine has processors (1 to 16;
+  `WEBKIT_SKIA_CPU_PAINTING_THREADS` sets it) while somebody waits for the
+  page, half of them otherwise. Somebody waits (`mlxPaintSoon`) for a new
+  page's first three seconds, while its main resource loads and two
+  seconds after, for a second after a key, the pointer, a wheel event, a
+  load begun, a new size or the tab shown, and half a second after each
+  step of a scroll.
+- **The pace of frames nobody waits for** (`MlxPace`): the processor time
+  of the rendering updates (main thread), of the painting threads and of
+  the compositor's frames is taken from an account that fills by one and a
+  half processors' time (`MLX_PAINT_PROCESSORS` sets it; 0: no pace). While
+  it is overdrawn the next rendering update waits
+  (`MlxLayerTreeHost::updateWaitsForPace`: asked for again by a timer, a
+  quarter of a second at most) and so does a frame that only an animation
+  of the compositor's wants (`animationWaitsLocked`): an animation that
+  costs more than its share runs slower, not on more processors. Never
+  while somebody waits. An animation out of sight rests: after 30 frames
+  in a row that changed no pixel the compositor looks at it four times a
+  second, and after 90 rendering updates in a row that asked for no frame
+  the page's updates come ten times a second, both until a frame shows
+  something again or somebody waits. `MLX_TRACE_COMPOSITOR` says each
+  update's wait.
 - **Scrolling off the main thread**: `ThreadedScrollingCoordinator` with
   `ScrollingTreeCoordinated` (WebKit's, `ENABLE_ASYNC_SCROLLING`,
   `ENABLE_SCROLLING_THREAD`, `ENABLE_WHEEL_EVENT_REGIONS`,
@@ -1120,8 +1150,9 @@ Skia's. With AVX2 a gradient's pixel laid over another costs 2 ns, one of
 a scaled picture 2 to 2.5, of one moved by whole pixels 0.6, of a glyph 1,
 and a blur 9 to 15 for both ways. An area
 of more than 192 K pixels is painted in parts, rows together, by the
-thread whose it is and up to four others (SkiaPipelineWorkersMlx.cpp;
-`setMlxSkiaWorkSharer`): the pixels are the same, whoever paints them.
+thread whose it is and the painting threads that are free
+(MlxPaintWorkers.cpp; `setMlxSkiaWorkSharer`): the pixels are the same,
+whoever paints them.
 The compositor
 paints through `MlxCompositingCanvas`, which draws a damaged part of a
 tile at whole pixels as the whole tile under a clip (a sprite: rows

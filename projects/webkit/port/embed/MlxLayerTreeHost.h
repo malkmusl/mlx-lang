@@ -61,6 +61,7 @@
 #include <wtf/MonotonicTime.h>
 #include <wtf/OptionSet.h>
 #include <wtf/RefPtr.h>
+#include <wtf/RunLoop.h>
 #include <wtf/Seconds.h>
 #include <wtf/TZoneMallocInlines.h>
 #include <wtf/Vector.h>
@@ -206,6 +207,10 @@ public:
     };
     LastSecond lastSecond() const;
     void didPaintLayer() { ++m_paints; }
+    // Somebody waits for what a page shows next (the embedder's input, a
+    // load it begins): for a moment all processors paint and no frame
+    // waits for its pace (MlxPaintWorkers.h).
+    static void somebodyWaits();
     // On the GPU, with counting asked for (setCountsTextures): the GL
     // textures in the compositors' share group (BitmapTexturePool's,
     // WebGL's, the frames' targets), counted by the compositor thread
@@ -293,6 +298,8 @@ private:
     void stopComposingOnGPU();
     void goOnOnCPU();
     void didCompositeRenderingUpdate();
+    bool updateWaitsForPace();
+    bool animationWaitsLocked(MonotonicTime) WTF_REQUIRES_LOCK(m_stateLock);
     void addReasonLocked(CompositionReason, MonotonicTime asked) WTF_REQUIRES_LOCK(m_stateLock);
     void waitForTilesLocked() WTF_REQUIRES_LOCK(m_stateLock);
     void countFrame(FrameRecord&&);
@@ -344,6 +351,13 @@ private:
     // (When the update that runs was wanted: when it began, or when it was
     // due while the compositor still showed the one before.)
     MonotonicTime m_updateWanted;
+    // The updates' pace (updateWaitsForPace): the one that waits, when the
+    // last began, and how many in a row asked for no frame (a second and a
+    // half of them: the page rests).
+    static constexpr unsigned updatesUnseenBeforeRest = 90;
+    std::unique_ptr<RunLoop::Timer> m_paceTimer;
+    MonotonicTime m_lastUpdate;
+    unsigned m_updatesUnseen { 0 };
 
     // The compositor (ThreadedCompositor's state).
     RefPtr<WorkQueue> m_compositorQueue;
@@ -359,6 +373,11 @@ private:
     MonotonicTime m_waitingForTilesSince WTF_GUARDED_BY_LOCK(m_stateLock);
     Seconds m_waitedForTiles WTF_GUARDED_BY_LOCK(m_stateLock);
     bool m_notifyRenderingUpdate WTF_GUARDED_BY_LOCK(m_stateLock) { false };
+    // (The frames in a row that only an animation wanted and that changed
+    // no pixel, half a second of them: it rests. When the last frame ended.)
+    static constexpr unsigned framesUnseenBeforeRest = 30;
+    unsigned m_framesUnseen WTF_GUARDED_BY_LOCK(m_stateLock) { 0 };
+    MonotonicTime m_lastFrameEnded WTF_GUARDED_BY_LOCK(m_stateLock);
     RefPtr<ScrollingTree> m_scrollingTree WTF_GUARDED_BY_LOCK(m_stateLock);
     Function<void()> m_frameReady;
     std::atomic<bool> m_animationsRunning { false };
