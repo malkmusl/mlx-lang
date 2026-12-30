@@ -1,0 +1,70 @@
+# Observatory and mlx-codemap on tasks
+
+What of Observatory ([`projects/observatory`](../../projects/observatory/README.md))
+and of the code index behind `mlx-codemap` and `mlx-lsp`
+([`tools/codemap`](../../tools/codemap/index.mlx)) runs in tasks of
+`std.task` ([`../reference/memory-and-concurrency.md`](../reference/memory-and-concurrency.md),
+"Tasks"), what was measured before and after, and what was left as it
+was. The figures are of this repository (4,905 files, 686,022
+declarations, 3,908,116 uses) on a machine of four processors that other
+work shared at the time (a load of 2.5 to 4); they are wall times of three
+runs unless said otherwise.
+
+## Reading a tree: the files are parsed side by side
+
+`index.addTree` walks the folders first and only notes the paths. Then
+every file is read, lexed and parsed by `task.parallel_for`, one job a
+file ([`ParseJob`](../../tools/codemap/index.mlx)), and after the last job
+the files get their numbers, their places in the table of paths and their
+file symbols one after the other in the order the walk found them. A file
+that cannot be read, or that the index knows already, gets no number, as
+before. So every number of a file, a declaration or a use is what it was
+when each file was read where it was found, and every line `mlx-codemap`
+prints is the same: its commands were held against the program of before
+on this repository (57 command lines, every command and `json` among
+them, each output compared whole with its exit status; `history 5` once
+its counts were kept, which its first run writes), and `mlx-lsp`'s
+answers on it (`workspace/symbol`, `documentSymbol`, `references`,
+`definition`, `hover`).
+
+A job writes its own record and memory of its own, nothing else. The
+index keeps everything in one arena whose last block grows and shrinks in
+place; the token and node lists count on that (they are made with an
+estimate and give back what they did not use). So each thread has a part
+of the arena (`Piece`, 8 MiB at a time, a row for each thread by
+`task.workerIndex()`), inside which its blocks behave as the arena's do;
+a thread whose part is full takes the next one, or more room behind its
+own where nothing was taken after it, by compare and exchange on the
+arena's offset. `std.task` has the rows (`workerIndex`, `workerRows`) and
+no arena for them; this one is the index's own because it has to be the
+index's arena. Parts of 8 MiB keep the memory where it was: `mlx-codemap
+stats` peaks at 1,202 MiB against 1,190 MiB before (parts of 256 KiB:
+1,294 MiB).
+
+A tree of fewer than 32 files is read one after the other: a small
+project starts no thread. Files that an import brings in while the
+declarations are made (`index.build`) are read one at a time, as before.
+
+| | before | after |
+|---|---|---|
+| `mlx-codemap find buildIndex` | 3.30, 4.06, 4.62 s | 2.31, 2.31, 2.34 s |
+| `mlx-lsp`: `initialize` to the first answer | 4.65 s | 3.32 s (one run each) |
+| `mlx-codemap stats`, memory at most | 1,190 MiB | 1,202 MiB |
+
+The test is `tests/1030_codemap_parse_side_by_side_runtime.mlx` (in
+`tests/run_std_modules.sh`): a tree of 97 files indexed side by side
+against the same files added one at a time, compared file by file, token
+by token, declaration by declaration and use by use; the numbers against
+a walk of the folders; a file of 2.6 MB whose tokens do not fit a part; a
+file known before the tree is read; a folder of five files.
+
+## Observatory read this repository again for ever
+
+Not a matter of tasks, but found on the way and mended first: see
+[`projects/observatory/README.md`](../../projects/observatory/README.md),
+"Checks", step 7. `buildIndex` remembered how many files were on disk
+before `index.build` added the ones that only an import reaches
+(`mlx-out/version.mlx`); every look at the disk, two seconds apart, then
+counted one more and read the code again. In 40 s on this repository,
+drawing on the CPU: 4 builds and 2 frames before, 1 build and 17 frames
+after.

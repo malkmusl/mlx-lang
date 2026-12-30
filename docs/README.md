@@ -91,6 +91,9 @@ How the compiler itself works, normatively and concretely:
   the Galactic Architecture update of MLX Observatory: how the map is
   built, laid out and drawn today, its limits at full scale, the plan
   (G0 to G9), the test strategy and the baseline
+- [`internals/observatory-tasks.md`](internals/observatory-tasks.md) —
+  what of Observatory and of the code index behind `mlx-codemap` and
+  `mlx-lsp` runs in tasks, with the figures before and after
 - [`internals/brixos-tests.md`](internals/brixos-tests.md) — what the
   tests of brixOS's kernel, tools and init hold, and how the kernel's own
   modules run as programs of the host

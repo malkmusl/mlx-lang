@@ -784,8 +784,12 @@ of popping up.
 
 - [`tools/codemap/index.mlx`](../../tools/codemap/index.mlx) reads every
   `.mlx` file under the root with the compiler's own lexer and parser. It
-  resolves each name to what it declares. For the whole repository (700
-  files, 64,000 declarations, 340,000 uses) that takes about 1.5 seconds.
+  resolves each name to what it declares. The files of a tree are read
+  and parsed side by side, in tasks, and numbered in the order they were
+  found ([`docs/internals/observatory-tasks.md`](../../docs/internals/observatory-tasks.md));
+  resolving is one file after the other. For the whole repository (4,900
+  files, 686,000 declarations, 3,900,000 uses) that takes about 2.3
+  seconds on four processors.
 - [`graph.mlx`](graph.mlx) makes the tree of nodes (folders, files,
   declarations, members), works out a node's connections and ranks search
   matches. [`layout.mlx`](layout.mlx) lays the tree out:
