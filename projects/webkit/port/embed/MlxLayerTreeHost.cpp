@@ -68,6 +68,7 @@ WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_BEGIN
 WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_END
 #include <stdlib.h>
 #include <wtf/Condition.h>
+#include <wtf/HexNumber.h>
 #include <wtf/NeverDestroyed.h>
 #include <wtf/RunLoop.h>
 #include <wtf/SetForScope.h>
@@ -408,10 +409,11 @@ void MlxLayerTreeHost::setGPUCompositingAllowed(bool allowed)
 // Whether a host is to compose on the GPU, and why (compositingReason):
 // MLX_COMPOSITING=cpu, or the embedder's setGPUCompositingAllowed(false),
 // the CPU; MLX_COMPOSITING=card, the card's compute kernels (MlxCardCanvas.h,
-// which are tried wherever this says no but for the two before); a GPU given up before (its trial wrong, its device lost), the
-// CPU; without a Vulkan device (no ANGLE display), the CPU; otherwise
-// the GPU, on any Vulkan device, software ones (lavapipe, llvmpipe,
-// SwiftShader) included: the reason names the device and its type.
+// which are tried wherever this says no but for the two before); a GPU given
+// up (its trial wrong, its device lost), the CPU until it is back; without a
+// Vulkan device (no ANGLE display), the CPU; otherwise the GPU, on any Vulkan
+// device, software ones (lavapipe, llvmpipe, SwiftShader) included: the
+// reason names the device and its type.
 static bool gpuCompositingWanted(String& reason)
 {
     const char* mode = getenv("MLX_COMPOSITING");
@@ -428,7 +430,7 @@ static bool gpuCompositingWanted(String& reason)
         return false;
     }
     if (const char* givenUp = mlxGPUGivenUp()) {
-        reason = makeString("the GPU was given up: "_s, String::fromUTF8(givenUp));
+        reason = makeString("the GPU is given up: "_s, String::fromUTF8(givenUp));
         return false;
     }
     if (!mlxANGLEDisplay()) {
@@ -441,18 +443,19 @@ static bool gpuCompositingWanted(String& reason)
     return true;
 }
 
-// The device's trial (MlxGPUTrial.h), once for the process, in the current
+// The device's trial (MlxGPUTrial.h), once for each display, in the current
 // context: whether it draws the trial's picture. On every device but a
 // CPU's, whose drivers draw every page of the tests (MLX_COMPOSITOR_TRIAL=1:
 // there too, =0: nowhere). A context that came up with an error is refused
-// on any: nothing can be asked of it.
-static bool gpuPassesTrial(char* why, size_t size)
+// on any: nothing can be asked of it. (DREWWRONG: MlxGPUTrial::run's.)
+static bool gpuPassesTrial(char* why, size_t size, bool& drewWrong)
 {
     static Lock lock;
-    static bool passed WTF_GUARDED_BY_LOCK(lock) { false };
+    static void* passed WTF_GUARDED_BY_LOCK(lock) { nullptr };
     Locker locker { lock };
+    drewWrong = false;
     const char* mode = getenv("MLX_COMPOSITOR_TRIAL");
-    if (passed || (mode ? !strcmp(mode, "0") : mlxANGLEDeviceIsCPU())) {
+    if (passed == mlxANGLEDisplay() || (mode ? !strcmp(mode, "0") : mlxANGLEDeviceIsCPU())) {
         GLenum error = glGetError();
         if (error == GL_NO_ERROR)
             return true;
@@ -460,14 +463,30 @@ static bool gpuPassesTrial(char* why, size_t size)
         return false;
     }
     char found[96];
-    passed = MlxGPUTrial::run(found, sizeof(found));
-    if (!passed)
+    if (!MlxGPUTrial::run(found, sizeof(found), true, &drewWrong)) {
         snprintf(why, size, "its trial picture failed: %s", found);
-    else if (mlxGPUDriverIsOurs())
-        mlxSayOfGPU("compositor: the GPU's trial picture is right, pages are composed on the GPU by our own driver");
-    else if (getenv("MLX_TRACE_COMPOSITOR"))
+        return false;
+    }
+    passed = mlxANGLEDisplay();
+    if (getenv("MLX_TRACE_COMPOSITOR"))
         fprintf(stderr, "compositor: the GPU's trial picture is right\n");
-    return passed;
+    return true;
+}
+
+// A GL error in words for a person.
+static ASCIILiteral errorInWords(GLenum error)
+{
+    switch (error) {
+    case GL_OUT_OF_MEMORY:
+        return "out of memory"_s;
+    case GL_INVALID_ENUM:
+    case GL_INVALID_VALUE:
+    case GL_INVALID_OPERATION:
+    case GL_INVALID_FRAMEBUFFER_OPERATION:
+        return "a call the driver refused"_s;
+    default:
+        return "an error"_s;
+    }
 }
 
 // The compositor thread's GL context (ANGLE's, surfaceless, sharing its
@@ -494,18 +513,29 @@ public:
     void* presenter { nullptr };
     EGLDisplay eglDisplay { EGL_NO_DISPLAY };
     EGLImageKHR presentImage { EGL_NO_IMAGE_KHR };
+    // GL's error of the frame that is not to be shown (holds); none when
+    // that is because the GPU is given up.
+    GLenum error { GL_NO_ERROR };
+    // How many there are.
+    static inline std::atomic<unsigned> s_count { 0 };
+
+    GPUCompositor() { ++s_count; }
 
     static std::unique_ptr<GPUCompositor> create(bool present)
     {
         auto& display = PlatformDisplay::sharedDisplay();
         auto context = GLContext::create(display.glDisplay(), GLContext::Target::Surfaceless, display.sharingGLContext());
         if (!context || !context->makeContextCurrent()) {
-            mlxGiveUpGPU("no GL context on ANGLE's display");
+            // (While other pages are composed there, it is this one alone
+            // that has no room.)
+            if (!s_count.load())
+                mlxGiveUpGPU("no GL context on ANGLE's display");
             return nullptr;
         }
         char why[128];
-        if (!gpuPassesTrial(why, sizeof(why))) {
-            mlxGiveUpGPU(why);
+        bool drewWrong = false;
+        if (!gpuPassesTrial(why, sizeof(why), drewWrong)) {
+            mlxGiveUpGPU(why, drewWrong ? MlxGPUReturn::Never : MlxGPUReturn::Later);
             return nullptr;
         }
         auto compositor = makeUnique<GPUCompositor>();
@@ -583,22 +613,27 @@ public:
     // context is not lost, and on our own driver no call failed either. (A
     // command that driver refuses leaves something out of the picture, and
     // an error of GL's is all that says so; other drivers' errors stay
-    // what they were here, unseen.) If not, the GPU is given up.
+    // what they were here, unseen.) A lost context is the GPU given up; an
+    // error is this page's alone (ERROR; goOnAfterGPU), and what it left out
+    // stays out of every frame after it: from then on nothing holds.
     bool holds()
     {
-        GLenum error = mlxTakeGLError(false);
-        if (error == GL_NO_ERROR || (error != GL_CONTEXT_LOST_KHR && !mlxGPUDriverIsOurs()))
+        if (error != GL_NO_ERROR)
+            return false;
+        GLenum found = mlxTakeGLError(false);
+        if (found == GL_NO_ERROR || (found != GL_CONTEXT_LOST_KHR && !mlxGPUDriverIsOurs()))
             return true;
-        char why[96];
-        snprintf(why, sizeof(why), error == GL_CONTEXT_LOST_KHR ? "its device was lost" : "a frame was drawn with an error (GL error 0x%04x)", error);
-        mlxGiveUpGPU(why);
+        if (found == GL_CONTEXT_LOST_KHR)
+            mlxGiveUpGPU("its device was lost");
+        else
+            error = found;
         return false;
     }
 
     // The frame's WIDTH x HEIGHT top left into PIXELS (STRIDE words a row:
     // the window's buffer) by the GPU, of it only RECTS when there are any
     // (PIXELS holds the rest); false when it cannot (the caller reads it
-    // instead).
+    // instead, if the frame holds).
     bool present(uint32_t* pixels, int width, int height, int stride, const Vector<IntRect>& rects)
     {
         if (!presenter || presentImage == EGL_NO_IMAGE_KHR || !color)
@@ -607,7 +642,10 @@ public:
         auto t0 = MonotonicTime::now();
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         GLenum layout = GL_NONE;
+        // (The frame's last work is submitted here, and so is refused here.)
         glReleaseTexturesANGLE(1, &color, &layout);
+        if (!holds())
+            return false;
         auto t1 = MonotonicTime::now();
         uint32_t after = layout;
         auto lock = [](void* display) { eglLockVulkanQueueANGLE(static_cast<EGLDisplay>(display)); };
@@ -624,7 +662,9 @@ public:
         auto t2 = MonotonicTime::now();
         GLenum acquired = after;
         glAcquireTexturesANGLE(1, &color, &acquired);
-        if (copied < 0)
+        if (copied == -2 && mlxGPUDriverIsOurs())
+            error = GL_OUT_OF_MEMORY;
+        else if (copied == -1)
             mlxGiveUpGPU("its device was lost, or did not end the copy of a frame");
         if (trace)
             fprintf(stderr, "compositor present: release %.1f copy %.1f acquire %.1f ms\n", (t1 - t0).milliseconds(), (t2 - t1).milliseconds(), (MonotonicTime::now() - t2).milliseconds());
@@ -633,6 +673,7 @@ public:
 
     ~GPUCompositor()
     {
+        --s_count;
         // (A lost context lets go of nothing: its objects went with the
         // device.)
         if (!context->makeContextCurrent() || mlxTakeGLError() == GL_CONTEXT_LOST_KHR) {
@@ -710,6 +751,8 @@ public:
             return false;
         void* image = nullptr;
         const void* info = nullptr;
+        // (An error of before is not this image's.)
+        holds();
         if (mlxVulkanPresenterMakeImage(presenter, size.width(), size.height(), &image, &info)) {
             auto address = reinterpret_cast<uint64_t>(info);
             const EGLint attributes[] = {
@@ -888,54 +931,12 @@ MlxLayerTreeHost::MlxLayerTreeHost(Page& page, Mode mode)
     : m_page(page)
     , m_mode(mode)
     , m_rootLayer(makeRootLayer())
-    , m_paintingEngine(SkiaPaintingEngine::create(nullptr))
     , m_darkPage(std::make_unique<MlxDarkPage>())
     , m_alive(std::make_shared<std::atomic<bool>>(true))
 {
-    // On the GPU: the compositor's thread (in both modes) owns its GL
-    // context; without one, the CPU's compositor.
-    bool gpu = gpuCompositingWanted(m_compositingReason);
-    if (gpu && !mlxEnsureSharedDisplay()) {
-        gpu = false;
-        m_compositingReason = "no GL context on ANGLE's display"_s;
-    }
-    if (m_mode == Mode::Threaded || gpu)
-        m_compositorQueue = WorkQueue::create("MlxCompositor"_s);
-    if (gpu) {
-        m_compositorQueue->dispatchSync([this] {
-            m_gpu = GPUCompositor::create(m_mode == Mode::Threaded);
-        });
-        m_onGPU = !!m_gpu;
-        m_presentsDirectly = m_onGPU && m_mode == Mode::Threaded && m_gpu->presenter;
-        m_asynchronousReads = m_onGPU && m_mode == Mode::Threaded && m_gpu->asynchronous && !m_presentsDirectly;
-        if (!m_onGPU)
-            gpuCompositingWanted(m_compositingReason);
-        if (!m_onGPU && m_mode == Mode::Synchronous)
-            m_compositorQueue = nullptr;
-    }
-    // Else the card without its graphics, when there is one: the first
-    // frame opens it.
-    if (!m_onGPU && s_gpuCompositingAllowed.load()) {
-        m_card = MlxCardCompositor::create(m_mode == Mode::Threaded);
-        m_mayComposeOnCard = !!m_card;
-    }
-    // (On the GPU the tiles are painted there too, by Ganesh over ANGLE's
-    // GLES, unless MLX_PAINTING=cpu: the painting engine has the main
-    // thread's Skia context's proxy.)
-    if (m_onGPU) {
-        auto& display = PlatformDisplay::sharedDisplay();
-        bool onGPU = mlxGPUPaintingWanted() && display.skiaGLContext() && display.skiaGrContext();
-        if (onGPU)
-            m_paintingEngine = SkiaPaintingEngine::create(display.skiaGrContext()->threadSafeProxy());
-        if (getenv("MLX_TRACE_COMPOSITOR"))
-            fprintf(stderr, "compositor's tiles painted on the %s\n", onGPU ? "GPU" : "CPU");
-    }
-    if (getenv("MLX_TRACE_COMPOSITOR"))
-        fprintf(stderr, "compositor on the %s: %s\n", m_onGPU ? "GPU" : m_mayComposeOnCard ? "CPU, or the card without graphics if that opens" : "CPU", m_compositingReason.utf8().data());
-    if (m_onGPU) {
-        m_globalDamage = std::make_shared<Damage>(IntSize(1, 1));
-        m_rootLayer->setDamageInGlobalCoordinateSpace(m_globalDamage);
-    }
+    allHosts().add(this);
+    mlxWhenGPUReturns([] { forEachHost(&MlxLayerTreeHost::letGoOfGPU); }, [] { forEachHost(&MlxLayerTreeHost::comeBackToGPU); });
+    startCompositor();
     if (m_mode == Mode::Threaded) {
         m_displayLinkObserver = makeUnique<MlxDisplayLinkObserver>([this](MonotonicTime now) { return displayLinkFired(now); });
         MlxDisplayLink::singleton().add(*m_displayLinkObserver);
@@ -945,6 +946,132 @@ MlxLayerTreeHost::MlxLayerTreeHost(Page& page, Mode mode)
 MlxLayerTreeHost::~MlxLayerTreeHost()
 {
     invalidate();
+}
+
+// The process's hosts (main thread), and a call of each: one that goes away
+// meanwhile, its page closed by what another's did, is not called.
+HashSet<MlxLayerTreeHost*>& MlxLayerTreeHost::allHosts()
+{
+    static NeverDestroyed<HashSet<MlxLayerTreeHost*>> hosts;
+    return hosts;
+}
+
+void MlxLayerTreeHost::forEachHost(void (MlxLayerTreeHost::*function)())
+{
+    Vector<std::pair<MlxLayerTreeHost*, std::shared_ptr<std::atomic<bool>>>> hosts;
+    for (auto* host : allHosts())
+        hosts.append({ host, host->m_alive });
+    for (auto& [host, alive] : hosts) {
+        if (alive->load())
+            (host->*function)();
+    }
+}
+
+// The way pages are composed, said when it is another than the last one
+// said: in the system's log always (what is read of a machine that has no
+// terminal beside it), on standard error with our own driver or with
+// MLX_TRACE_COMPOSITOR. (While the GPU is given up, that was said with the
+// reason: mlxGiveUpGPU.)
+static void sayWay(const String& way)
+{
+    static NeverDestroyed<String> last;
+    if (mlxGPUGivenUp()) {
+        last.get() = String();
+        return;
+    }
+    if (last.get() == way)
+        return;
+    last.get() = way;
+    if (mlxGPUDriverIsOurs() || getenv("MLX_TRACE_COMPOSITOR"))
+        fprintf(stderr, "%s\n", way.utf8().data());
+    mlxNoteOfGPU(way.utf8().data());
+}
+
+// The compositor begun, on the GPU when it may be and comes up
+// (m_compositingReason: why there, or why not), and the painting of tiles
+// that goes with it. No frame is being made, and the main thread waits for
+// what the compositor's thread does here.
+void MlxLayerTreeHost::startCompositor()
+{
+    // On the GPU: the compositor's thread (in both modes) owns its GL
+    // context; without one, the CPU's compositor.
+    bool gpu = false;
+    if (MonotonicTime::now() < m_gpuAgainAt)
+        m_compositingReason = m_whyNotGPU;
+    else
+        gpu = gpuCompositingWanted(m_compositingReason);
+    if (gpu && !mlxEnsureSharedDisplay()) {
+        gpu = false;
+        m_compositingReason = "no GL context on ANGLE's display"_s;
+    }
+    if ((m_mode == Mode::Threaded || gpu) && !m_compositorQueue)
+        m_compositorQueue = WorkQueue::create("MlxCompositor"_s);
+    if (gpu) {
+        m_compositorQueue->dispatchSync([this] {
+            m_gpu = GPUCompositor::create(m_mode == Mode::Threaded);
+        });
+        m_onGPU = !!m_gpu;
+        m_presentsDirectly = m_onGPU && m_mode == Mode::Threaded && m_gpu->presenter;
+        m_asynchronousReads = m_onGPU && m_mode == Mode::Threaded && m_gpu->asynchronous && !m_presentsDirectly;
+        // (Given up, that is why; else this page alone has no room there.)
+        if (!m_onGPU && gpuCompositingWanted(m_compositingReason)) {
+            m_compositingReason = "no GL context for this page"_s;
+            m_errorsInARow = std::max(m_errorsInARow, 1u) + 1;
+            waitForGPU();
+        }
+    }
+    if (!m_onGPU && m_mode == Mode::Synchronous)
+        m_compositorQueue = nullptr;
+    // Else the card without its graphics, when there is one: the first
+    // frame opens it.
+    m_card = !m_onGPU && s_gpuCompositingAllowed.load() ? MlxCardCompositor::create(m_mode == Mode::Threaded) : nullptr;
+    m_mayComposeOnCard = !!m_card;
+    // (On the GPU the tiles are painted there too, by Ganesh over ANGLE's
+    // GLES, unless MLX_PAINTING=cpu: the painting engine has the main
+    // thread's Skia context's proxy.)
+    m_tilesOnGPU = false;
+    m_globalDamage = nullptr;
+    if (m_onGPU) {
+        auto& display = PlatformDisplay::sharedDisplay();
+        m_tilesOnGPU = mlxGPUPaintingWanted() && display.skiaGLContext() && display.skiaGrContext();
+        m_globalDamage = std::make_shared<Damage>(IntSize(1, 1));
+        m_rootLayer->setDamageInGlobalCoordinateSpace(m_globalDamage);
+        m_gpuSince = MonotonicTime::now();
+    }
+    m_paintingEngine = SkiaPaintingEngine::create(m_tilesOnGPU ? PlatformDisplay::sharedDisplay().skiaGrContext()->threadSafeProxy() : nullptr);
+    if (getenv("MLX_TRACE_COMPOSITOR"))
+        fprintf(stderr, "compositor on the %s: %s\ncompositor's tiles painted on the %s\n", m_onGPU ? "GPU" : m_mayComposeOnCard ? "CPU, or the card without graphics if that opens" : "CPU", m_compositingReason.utf8().data(), m_tilesOnGPU ? "GPU" : "CPU");
+    // (Where the card without its graphics is tried first, that says what
+    // came of it, MlxCardCanvas.cpp; and what is this page's alone was said
+    // with it, waitForGPU.)
+    if (m_mode == Mode::Threaded && !m_mayComposeOnCard && MonotonicTime::now() >= m_gpuAgainAt)
+        sayWay(makeString("compositor: pages are composed "_s, wayInWords(), "; their tiles are painted "_s, tilesInWords()));
+}
+
+String MlxLayerTreeHost::wayInWords() const
+{
+    if (m_onGPU)
+        return makeString("by the graphics card ("_s, m_compositingReason, mlxGPUDriverIsOurs() ? ", our own driver"_s : ""_s, ')');
+    if (m_cardComposed.load())
+        return makeString("by the graphics card's compute kernels ("_s, m_compositingReason, ')');
+    return makeString("by the processor ("_s, m_compositingReason, ')');
+}
+
+String MlxLayerTreeHost::tilesInWords() const
+{
+    return m_tilesOnGPU ? "by the graphics card"_s : m_onGPU ? "by the processor and uploaded"_s : "by the processor"_s;
+}
+
+std::optional<Seconds> MlxLayerTreeHost::gpuTriedAgainIn() const
+{
+    if (m_onGPU)
+        return std::nullopt;
+    if (auto again = mlxGPUTriedAgainIn())
+        return again;
+    auto now = MonotonicTime::now();
+    if (now < m_gpuAgainAt)
+        return m_gpuAgainAt - now;
+    return std::nullopt;
 }
 
 void MlxLayerTreeHost::configure(Settings& settings)
@@ -969,6 +1096,7 @@ void MlxLayerTreeHost::invalidate()
         return;
     m_invalidated = true;
     *m_alive = false;
+    allHosts().remove(this);
     if (m_displayLinkObserver)
         MlxDisplayLink::singleton().remove(*m_displayLinkObserver);
     {
@@ -978,8 +1106,16 @@ void MlxLayerTreeHost::invalidate()
     }
     auto letGo = [this] {
         // (A target's textures go with its GL context current.)
-        if (m_gpu)
-            m_gpu->context->makeContextCurrent();
+        if (m_gpu && m_gpu->context->makeContextCurrent()) {
+            // (What this context submitted has to be done before it goes,
+            // and ANGLE gives up waiting at the first submit that is
+            // refused: port/angle/lost_work.cpp.)
+            for (unsigned tries = 0; tries < 3; ++tries) {
+                glFinish();
+                if (glGetError() == GL_NO_ERROR)
+                    break;
+            }
+        }
         commitScene();
         m_rootLayer->invalidateTarget();
         for (auto& layer : std::exchange(m_committedLayers, { }))
@@ -1200,7 +1336,12 @@ void MlxLayerTreeHost::setVisible(bool visible)
         }
         return;
     }
-    // (Shown again: the whole frame composed afresh.)
+    // (Shown again: the whole frame composed afresh, by the compositor the
+    // page would have now if it lost its own while nobody looked.)
+    if (m_compositorGone.load() && !m_onGPU)
+        changeCompositor();
+    else if (std::exchange(m_comesBackWhenShown, false))
+        comeBackToGPU();
     wantWholeFrame();
     Locker locker { m_stateLock };
     addReasonLocked(CompositionReason::RenderingUpdate, MonotonicTime::now());
@@ -1923,7 +2064,7 @@ void MlxLayerTreeHost::renderFrame()
     {
         Locker locker { m_stateLock };
         m_frameScheduled = false;
-        if (!m_visible.load() || m_invalidated || m_gpuGone.load())
+        if (!m_visible.load() || m_invalidated || m_compositorGone.load())
             return;
         reasons = std::exchange(m_reasons, { });
         record.asked = m_asked;
@@ -1960,7 +2101,7 @@ void MlxLayerTreeHost::renderFrame()
     bool handedOver = true;
     MonotonicTime locked;
     MonotonicTime composed;
-    if (m_gpuGone.load()) {
+    if (m_compositorGone.load()) {
         handedOver = false;
         locked = flushed;
         composed = flushed;
@@ -2008,7 +2149,7 @@ void MlxLayerTreeHost::renderFrame()
     }
     auto painted = MonotonicTime::now();
     m_animationsRunning = running;
-    if (m_onGPU && !m_gpuGone.load() && m_countsTextures.load() && MonotonicTime::now() - m_texturesCounted >= 500_ms) {
+    if (m_onGPU && !m_compositorGone.load() && m_countsTextures.load() && MonotonicTime::now() - m_texturesCounted >= 500_ms) {
         // (Texture names are handed out lowest first and reused: the
         // count ends after a run of names that are none.)
         m_texturesCounted = MonotonicTime::now();
@@ -2022,6 +2163,8 @@ void MlxLayerTreeHost::renderFrame()
         }
         m_textures = count;
     }
+    if (!m_onGPU)
+        m_cardComposed = m_card && m_card->composed();
     static bool traceFrames = getenv("MLX_TRACE_COMPOSITOR");
     record.flush = flushed - started;
     record.paint = painted - locked - record.wait;
@@ -2060,7 +2203,7 @@ void MlxLayerTreeHost::renderFrame()
 void MlxLayerTreeHost::renderFrameOnGPU(bool& running, MonotonicTime& locked, MonotonicTime& composed, FrameRecord& record)
 {
     takeReads(false);
-    if (m_gpuGone.load()) {
+    if (m_compositorGone.load()) {
         locked = composed = MonotonicTime::now();
         return;
     }
@@ -2099,7 +2242,7 @@ void MlxLayerTreeHost::renderFrameOnGPU(bool& running, MonotonicTime& locked, Mo
     // (Every buffer busy: the oldest read waited for.)
     if (m_gpu->readCount == GPUCompositor::maximumReads)
         takeReads(true);
-    if (m_gpuGone.load())
+    if (m_compositorGone.load())
         return;
     if (!m_gpu->startRead(changed, size, full, WTF::move(rects))) {
         // (Not one of them done in all that time: what this frame changed
@@ -2111,7 +2254,7 @@ void MlxLayerTreeHost::renderFrameOnGPU(bool& running, MonotonicTime& locked, Mo
         return;
     }
     takeReads(false);
-    if (!m_gpuGone.load() && m_gpu->readsPending())
+    if (!m_compositorGone.load() && m_gpu->readsPending())
         scheduleReadPoll();
 }
 
@@ -2119,7 +2262,7 @@ void MlxLayerTreeHost::renderFrameOnGPU(bool& running, MonotonicTime& locked, Mo
 // waited for).
 void MlxLayerTreeHost::takeReads(bool wait)
 {
-    if (!m_gpu || m_gpuGone.load())
+    if (!m_gpu || m_compositorGone.load())
         return;
     bool holds = true;
     auto take = [&](const GPUCompositor::Read& read, const uint32_t* pixels) {
@@ -2163,77 +2306,184 @@ void MlxLayerTreeHost::scheduleReadPoll()
         if (!alive->load())
             return;
         m_readPollScheduled = false;
-        if (!m_gpu || m_gpuGone.load())
+        if (!m_gpu || m_compositorGone.load())
             return;
         if (!m_gpu->context->makeContextCurrent()) {
             stopComposingOnGPU();
             return;
         }
         takeReads(false);
-        if (!m_gpuGone.load() && m_gpu->readsPending())
+        if (!m_compositorGone.load() && m_gpu->readsPending())
             scheduleReadPoll();
     });
 }
 
 // On the compositor's thread: no frame of the GPU's is shown from here on.
-// The last one stays, read back, until the CPU's first (presented directly
-// it is the window's alone: presentFrame).
+// The last one stays, read back, until the next compositor's first
+// (presented directly it is the window's alone: presentFrame).
 void MlxLayerTreeHost::stopComposingOnGPU()
 {
-    if (m_gpuGone.exchange(true))
+    GLenum error = m_gpu ? m_gpu->error : GL_NO_ERROR;
+    if (m_compositorGone.exchange(true))
         return;
-    mlxGiveUpGPU("its context was lost");
+    if (error == GL_NO_ERROR)
+        mlxGiveUpGPU("its context was lost");
     {
         Locker locker { m_frameLock };
         m_frameValid = false;
         if (m_presentsDirectly)
             m_frameReadable = false;
     }
-    RunLoop::mainSingleton().dispatch([this, alive = m_alive] {
+    RunLoop::mainSingleton().dispatch([this, alive = m_alive, error] {
         if (alive->load())
-            goOnOnCPU();
+            goOnAfterGPU(error);
     });
 }
 
-// The page taken from the GPU's compositor, given up, to the CPU's: the
-// compositor's thread lets go of all that is the GPU's; the tiles are
-// painted on the CPU; and the page's layers are made anew, since a layer
-// hands what it holds (its tiles, its images, its size) to a compositor
-// once.
-void MlxLayerTreeHost::goOnOnCPU()
+// The page after a frame of the GPU's that is not shown. ERROR, GL's: the
+// driver refused something of this page's, or had no room for it, and the
+// card is there for the others and for its next frame. What the frame should
+// have left in the card's memory is not there, so the page's compositor and
+// its layers begin anew: on the GPU at once, and when it happens again within
+// a minute on the CPU, for half a minute and then twice as long each time.
+// None: the GPU is given up, and the page goes to the CPU until it is back.
+void MlxLayerTreeHost::goOnAfterGPU(unsigned error)
 {
-    RefPtr page = m_page.get();
-    if (!page || m_invalidated || !m_onGPU || !m_gpuGone.load())
+    if (!m_page || m_invalidated || !m_onGPU || !m_compositorGone.load())
         return;
-    m_compositorQueue->dispatchSync([this] {
-        m_gpu->context->makeContextCurrent();
+    if (error) {
+        if (MonotonicTime::now() - m_gpuSince > 1_min)
+            m_errorsInARow = 0;
+        auto why = makeString(errorInWords(error), " (GL error 0x"_s, hex(error, 4, Lowercase), ") in a frame of this page"_s);
+        if (!m_errorsInARow++)
+            sayOfPage(makeString("compositor: "_s, why, ": it is begun anew on the graphics card"_s));
+        else {
+            m_compositingReason = WTF::move(why);
+            waitForGPU();
+        }
+    }
+    changeCompositor();
+}
+
+// What happened to one page's compositor: on standard error always, in the
+// system's log the first few times (it takes a few lines of a process, and
+// what happens to the GPU as a whole is to be read there too).
+void MlxLayerTreeHost::sayOfPage(const String& line)
+{
+    static unsigned said = 0;
+    fprintf(stderr, "%s\n", line.utf8().data());
+    if (++said <= 3)
+        mlxNoteOfGPU(line.utf8().data());
+}
+
+// This page alone on the CPU, for m_compositingReason, and back after a
+// pause.
+void MlxLayerTreeHost::waitForGPU()
+{
+    unsigned times = std::min(m_errorsInARow > 1 ? m_errorsInARow - 2 : 0, 10u);
+    Seconds pause = std::min<Seconds>(10_min, 30_s * (1 << times));
+    m_whyNotGPU = m_compositingReason;
+    m_gpuAgainAt = MonotonicTime::now() + pause;
+    sayOfPage(makeString("compositor: "_s, m_whyNotGPU, ": it goes on on the processor, and is tried on the graphics card again in "_s, static_cast<int>(pause.seconds()), " s"_s));
+    // (A page that is composed when it is asked for, Synchronous, stays.)
+    if (m_mode == Mode::Threaded) {
+        RunLoop::mainSingleton().dispatchAfter(pause + 10_ms, [this, alive = m_alive] {
+            if (alive->load())
+                comeBackToGPU();
+        });
+    }
+}
+
+// The GPU is given up and its pause over: what this page still has of it
+// goes. One that is shown goes on on the CPU now (nothing in it changed since
+// the loss, or it would have); one that is not has no compositor until it is.
+void MlxLayerTreeHost::letGoOfGPU()
+{
+    if (!m_onGPU || m_invalidated)
+        return;
+    if (m_visible.load())
+        changeCompositor();
+    else
+        leaveCompositor();
+}
+
+// The GPU may compose this page again, as far as is known.
+void MlxLayerTreeHost::comeBackToGPU()
+{
+    String reason;
+    if (m_onGPU || m_invalidated || m_mode != Mode::Threaded || MonotonicTime::now() < m_gpuAgainAt || mlxGPUGivenUp() || !gpuCompositingWanted(reason))
+        return;
+    if (m_visible.load())
+        changeCompositor();
+    else
+        m_comesBackWhenShown = true;
+}
+
+// The compositor's thread lets go of all that is its compositor's, and
+// composes nothing until there is another.
+void MlxLayerTreeHost::leaveCompositor()
+{
+    m_compositorGone = true;
+    auto leave = [this] {
+        if (m_gpu && m_gpu->context->makeContextCurrent()) {
+            // (What this context submitted has to be done before it goes,
+            // and ANGLE gives up waiting at the first submit that is
+            // refused: port/angle/lost_work.cpp.)
+            for (unsigned tries = 0; tries < 3; ++tries) {
+                glFinish();
+                if (glGetError() == GL_NO_ERROR)
+                    break;
+            }
+        }
         commitScene();
         m_rootLayer->invalidateTarget();
         for (auto& layer : m_committedLayers)
             layer->invalidateTarget();
+        mlxForgetFilterResults();
+        m_target = { };
         m_gpu = nullptr;
+        m_card = nullptr;
         m_onGPU = false;
         m_presentsDirectly = false;
         m_asynchronousReads = false;
         m_animationsRunning = false;
-        // (The card's compute kernels, as at the start: they are tried
-        // before the first frame, and that one is held against the CPU's.)
-        if (s_gpuCompositingAllowed.load())
-            m_card = MlxCardCompositor::create(m_mode == Mode::Threaded);
-    });
-    m_mayComposeOnCard = !!m_card;
-    if (m_mode == Mode::Synchronous)
-        m_compositorQueue = nullptr;
-    gpuCompositingWanted(m_compositingReason);
-    m_paintingEngine = SkiaPaintingEngine::create(nullptr);
-    m_globalDamage = nullptr;
+        m_cardComposed = false;
+    };
+    if (m_compositorQueue)
+        m_compositorQueue->dispatchSync(WTF::move(leave));
+    else
+        leave();
+    m_imageBackingStores.clear();
+    if (!mlxGPUGivenUp())
+        mlxFreeUnusedTextures();
+}
+
+// The page taken from its compositor to the one it is to have now
+// (startCompositor), and its layers made anew, since a layer hands what it
+// holds (its tiles, its images, its size) to a compositor once.
+void MlxLayerTreeHost::changeCompositor()
+{
+    RefPtr page = m_page.get();
+    if (!page || m_invalidated)
+        return;
+    leaveCompositor();
     Ref rootLayer = makeRootLayer();
     {
         Locker scene { m_sceneStateLock };
         m_rootLayer = WTF::move(rootLayer);
     }
+    startCompositor();
+    {
+        // (The frame there is stays the last one until the next compositor's
+        // first, when it is here to be taken.)
+        Locker locker { m_frameLock };
+        m_frameDamageFull = true;
+        if (m_presentsDirectly)
+            m_frameReadable = false;
+    }
+    m_taken.clear();
     m_pendingResize = true;
-    // (The update that waited for a frame of the GPU's waits no longer.)
+    // (The update that waited for a frame of the last one's waits no longer.)
     {
         Locker locker { m_stateLock };
         m_reasons = { };
@@ -2242,7 +2492,7 @@ void MlxLayerTreeHost::goOnOnCPU()
     }
     m_isWaitingForRenderer = false;
     m_scheduledWhileWaitingForRenderer = false;
-    m_gpuGone = false;
+    m_compositorGone = false;
     wantWholeFrame();
     // (Those of the pages kept to go back to too: they are loaded again.)
     BackForwardCache::singleton().removeAllItemsForPage(*page);
@@ -2277,8 +2527,6 @@ void MlxLayerTreeHost::goOnOnCPU()
         view.compositor().updateCompositingLayers(CompositingUpdateType::AfterLayout);
     });
     updateRendering();
-    if (getenv("MLX_TRACE_COMPOSITOR"))
-        fprintf(stderr, "compositor on the %s from here on: %s\n", m_mayComposeOnCard ? "CPU, or the card without graphics if that opens," : "CPU", m_compositingReason.utf8().data());
 }
 
 void MlxLayerTreeHost::setFrameReadyCallback(Function<void()>&& callback)
@@ -2371,11 +2619,11 @@ bool MlxLayerTreeHost::takeFrame(uint32_t* pixels, int width, int height, int st
 // thread, between its frames, the last frame copied by the GPU into PIXELS
 // (the window's buffer, imported into ANGLE's device), what is past the
 // frame its ground; read back there if the copy fails. (INTACT, PIXELS holding
-// the frame taken before: only what changed since is copied. With the GPU
-// given up that frame stays in the window until the CPU's first.)
+// the frame taken before: only what changed since is copied. With that
+// compositor gone the frame stays in the window until the next one's first.)
 bool MlxLayerTreeHost::presentFrame(uint32_t* pixels, int width, int height, int stride, Vector<IntRect>& damage, bool intact)
 {
-    if (m_gpuGone.load())
+    if (m_compositorGone.load())
         return intact;
     bool taken = false;
     bool lost = false;
@@ -2396,7 +2644,7 @@ bool MlxLayerTreeHost::presentFrame(uint32_t* pixels, int width, int height, int
         bool part = intact && !m_frameDamageFull && m_frame.size == IntSize(width, height);
         bool nothing = part && m_frameDamage.isEmpty();
         if (!nothing && !m_gpu->present(pixels, copyWidth, copyHeight, stride, part ? m_frameDamage : Vector<IntRect> { })) {
-            if (mlxGPUGivenUp() || !m_gpu->read(IntRect(0, 0, copyWidth, copyHeight), pixels, stride)) {
+            if (mlxGPUGivenUp() || !m_gpu->holds() || !m_gpu->read(IntRect(0, 0, copyWidth, copyHeight), pixels, stride)) {
                 lost = true;
                 return;
             }
@@ -2445,7 +2693,7 @@ void MlxLayerTreeHost::composite(SkCanvas& canvas, Vector<IntRect>* damage)
     std::optional<Damage> frameDamage = Damage(size);
     FrameRecord record;
     record.asked = MonotonicTime::now();
-    if (m_onGPU) {
+    while (m_onGPU) {
         // (On the compositor's thread, where its context is: the whole
         // frame composed and read back into the canvas.)
         m_compositorQueue->dispatchSync([&] {
@@ -2462,9 +2710,10 @@ void MlxLayerTreeHost::composite(SkCanvas& canvas, Vector<IntRect>* damage)
             auto info = SkImageInfo::MakeN32Premul(size.width(), size.height());
             canvas.writePixels(info, pixels.span().data(), static_cast<size_t>(size.width()) * 4, 0, 0);
         });
-        // (Given up: the picture asked for is the CPU's.)
-        if (m_gpuGone.load())
-            goOnOnCPU();
+        if (!m_compositorGone.load())
+            break;
+        // (The picture asked for is the next one's that comes up.)
+        goOnAfterGPU(m_gpu ? m_gpu->error : GL_NO_ERROR);
     }
     if (!m_onGPU) {
         flushCompositingState({ CompositionReason::RenderingUpdate, CompositionReason::AsyncScrolling });
