@@ -24,7 +24,7 @@ def arr(name, typ, data, per=24):
     lines = []
     for i in range(0, len(data), per):
         lines.append('    ' + ', '.join(str(v) for v in data[i:i + per]) + ',')
-    return 'pub var %s = [%d]%s{\n%s\n}\n' % (name, len(data), typ, '\n'.join(lines))
+    return 'pub const %s = [%d]%s{\n%s\n}\n' % (name, len(data), typ, '\n'.join(lines))
 
 out = ['''// The Universal Shaping Engine's character categories (the data of
 // HarfBuzz 8.3's hb-ot-shaper-use-table.hh, from the Unicode character

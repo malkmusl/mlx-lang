@@ -56,7 +56,7 @@ out = '''// Vowel sequences that look like another vowel (the data of HarfBuzz
 // Engine's script development specification): per rule, the script tag,
 // the first and second characters and a third one (0: none). A dotted
 // circle is inserted before the last character of a matching sequence.
-pub var RULES = [%d]u32{
+pub const RULES = [%d]u32{
 %s
 }
 ''' % (len(vals), '\n'.join(lines))

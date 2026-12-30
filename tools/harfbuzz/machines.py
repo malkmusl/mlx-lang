@@ -141,7 +141,7 @@ def arr(name, data, per=24):
     lines = []
     for i in range(0, len(data), per):
         lines.append('    ' + ', '.join(str(v) for v in data[i:i + per]) + ',')
-    return 'pub var %s = [%d]u16{\n%s\n}\n' % (name, len(data), '\n'.join(lines))
+    return 'pub const %s = [%d]u16{\n%s\n}\n' % (name, len(data), '\n'.join(lines))
 
 out = ['''// The syllable machines of the Indic, Khmer, Myanmar and Universal shapers
 // (made of HarfBuzz 8.3's Ragel-generated hb-ot-shaper-*-machine.hh):
