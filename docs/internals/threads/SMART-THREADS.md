@@ -6963,14 +6963,26 @@ where the code departs from RT 6.1 to 6.3 and why).
 - **What a program without the variable pays**, counted in instructions
   (`mlx-profile --count`, the trunk of ca8c212fc beside it): a spawn and
   join on one thread 1,726, 1,675 there; a typed lock taken and given back
-  445, 432 there. That is a load and a branch at each place: one where a
-  task is spawned, one where it begins, one at its end, one where its
-  record goes back, and one each where a lock is taken and given. Once a
-  program, before its first scope, the environment is read a third time
-  (as `MLX_TASK_WORKERS` and `MLX_THREAD_CHECK` are): about 14
-  instructions for each byte of it. A program without tasks has none of
-  it, but for the load at its end if it is one that std.live follows.
-- **What one with it pays**: WATCHED
+  445, 432 there; a scope opened and closed 296, 275 there. That is a load
+  and a branch at each place: one where a task is spawned, one where it
+  begins, one at its end, one where its record goes back, and one each
+  where a lock is taken and given. Once a program, before its first scope,
+  the environment is read once more (as it is for `MLX_TASK_WORKERS` and
+  `MLX_THREAD_CHECK`): 10 to 14 instructions for each byte of it, 174,000
+  with one of 12 KiB. A program without tasks has none of it, but for the
+  load at its end if it is one that std.live follows.
+- **What one with it pays** (`tests/threads/task_costs.mlx`, the process's
+  processor time for each task, the best of nine rounds, the trunk and
+  this branch in turns on a machine loaded to 30 and more; the trunk,
+  without the variable, with it): a spawn and join on one thread 174, 178
+  and 916 ns; with one worker 343, 355 and 1,770; a thousand spawned and
+  joined by the scope, one worker, 211, 201 and 1,695; three workers 289,
+  197 and 1,454 (that without the variable is no faster than the trunk:
+  so far apart are two runs here). A watched task that does nothing costs
+  five to eight times as much. Tiles of 43 us in a parallel loop: 42 to 44
+  in all three, no difference to be seen. The wall times were too much the
+  machine's to say anything. The shared object is 824 KiB, whatever the
+  program does.
 - **Tests**: 990 (a known tree of tasks, waits and locks, read by another
   process while it stands: every record, its place, since when, the
   system's thread list beside it, what is left at the end), 991 (readers
