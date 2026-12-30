@@ -1717,6 +1717,19 @@ keeps_the_raw_boundary() {
     return $ok
 }
 
+# Whether $1 writes the table of a program's block literals (.mlx_tasks,
+# compiler/selfhost/object/task_table.mlx), and takes the calls std's
+# locks tell the Thread Inspector with as calls that keep no borrow
+# (sema/thread_table.mlx, handsBack: std/src/sync/watched.mlx); earlier
+# compilers refuse a program that locks a typed lock (MLX-E6007).
+tells_of_block_literals() {
+    local probe ok=1
+    probe=$(mktemp -d mlx-out/probe.XXXXXX)
+    if "$1" --quiet tests/threads/task_local_mutex_runtime.mlx -o "$probe/run" > /dev/null 2>&1 && grep -q MLXTASKS "$probe/run"; then ok=0; fi
+    rm -rf -- "$probe"
+    return $ok
+}
+
 # Whether $1 forwards a load to a load of its own register class only
 # (tests/559_loads_by_class_runtime.mlx exits 13); older compilers made
 # one value of a float and an integer read from the same bytes one after
@@ -1893,6 +1906,7 @@ probes=(
     "follows_borrows|the borrows: a view into a class-qualified value kept where it is declared (MLX-E6007), the value standing still while one is in use (MLX-E6008), under a \`for\` that goes over it, between the operands of one expression, through a plain value that holds its address, in generic instances too; containers of owners moved and not copied; and std.owned"
     "reads_blocks|blocks: \`@Block(fn(A...) -> R)\`, \`|x| { ... }\` as an argument and after a call, the type parameters a call leaves out (MLX-E4016, MLX-E6009), errors of any set in \`!T\`, and std.owned.List.each"
     "runs_tasks|tasks: the bodies of std.task's scopes, tasks and loops, their captures by copy, by move and by reference (MLX-E7006, MLX-E6009, MLX-E6008, MLX-E6007), what a task's code reaches (MLX-W7002, MLX-E7015), and the tag of a union looked at in a program with tasks"
+    "tells_of_block_literals|the table of a program's block literals (.mlx_tasks), and table T1's rows for what std's locks tell the Thread Inspector"
     "casts_bytes_to_words|@bitCast between bytes in memory and a float, a bool, an enum, an address, an optional or a wide integer (the value, not the bytes' address)"
     "lowers_enum_tags_at_their_type|@intFromEnum lowered as a number of the enum's tag type (an enum(i8)'s -2 below 0)"
     "types_loop_values|a loop used as a value typed where its breaks are (a local of its body, two words, a ?struct) and checked as a loop"
