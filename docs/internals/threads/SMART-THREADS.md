@@ -6201,14 +6201,13 @@ place), `run_threads`, `run_tasks` and the other runners named under
 *Run* below. `run_live`, whose clock is 100 times as fast, needs a machine
 that is not busy.
 
-*Not there*: `Scope.thread` (it came with step 22), `pipeline` (step 32)
-and a pool, so nothing of this step ran two bodies at once: what
-the checks promise is proven by what they refuse, not by a race that did
-not happen. A struct, an array or a tuple of owners without a `deinit` of
+*Not there*: `Scope.thread` (it came with step 22) and `pipeline` (step
+32). The pool came with step 26, and `tests/run_tasks.sh` runs this step's
+fixtures on it since, two bodies at once. A struct, an array or a tuple of owners without a `deinit` of
 its own ends none of its fields' owners, in a task as elsewhere
 (ownership.xml): a task that gives up such a value it captured leaks them
 as any function does.
-*Left to who puts the pool in*: `tools/check_raw_wrappers.sh` lists 15
+*Open*: `tools/check_raw_wrappers.sh` lists 15
 places of `task/run.mlx` and 3 of `task.mlx`, helpers that make an address
 of an integer and are no `unsafe fn` (`scopeAt`, `jobAt`, `heldAt`,
 `copy`, ...). LANG 4.7 wants std.task off that list, and the pool's files
@@ -6269,7 +6268,7 @@ same bytes. *Tests*: runs `thread_two_ends`, `thread_stop_deadline`
 - **What a thread's code reaches** (`ir/thread_reach.mlx`) has two rules
   beside the table of functions that end the program. The modules of std
   that call through hooks (`thread_table.callsOwnHooks`: std.live,
-  shared/ends, the kernel seams) call std's own functions: taken for
+  shared/ends, step 29's watch, the kernel seams) call std's own functions: taken for
   calls of every `fn() -> void`, one allocation made each callback of a
   program a thread's. And the system enters a program with an upcall's
   and a new thread's first function (`systemEnters`), so nobody calls
@@ -6460,8 +6459,8 @@ its first task. On serial tasks the results are bit-identical, so
 same shape for the projection (`core/render.mlx`) and transforms. A
 migration of unknown size, then medium.
 
-*Step 24 as built* (2026-12-29; everything but the literal, which waits
-for step 21; `projects/nebula/test.sh`, its 08_claim and 09_spread):
+*Step 24 as built* (2026-12-29, its loops task literals since step 26;
+`projects/nebula/test.sh`, its 08_claim and 09_spread):
 
 - **Five loops go over a claim**, written first as serial loops whose body
   is one call that takes the job and values, and `task.parallel_for`
@@ -6531,7 +6530,7 @@ for step 21; `projects/nebula/test.sh`, its 08_claim and 09_spread):
   all: at best 3.5 times as fast as one. That is processor time. By the
   clock, with the other builds on the same processors, those four threads
   took 438.4 ms at best and 483.1 in the median, 2.5 and 2.3 times as
-  fast: that step 26's 3 times are reached is not shown yet.
+  fast. (Step 26 measured it on the pool: "the ports and the threshold".)
 - **Two gaps of the compiler** came up here and are closed. (a) A struct
   of plain numbers read out of a job was taken for a view into it, and a
   `std.mem.copy` of 512 bytes and more for storing one (E6007): a copy
@@ -6541,8 +6540,6 @@ for step 21; `projects/nebula/test.sh`, its 08_claim and 09_spread):
   memory (a global, a field, a copy of either) and passed by value arrived
   as present when it was null (`tests/980_optional_struct_values_runtime.mlx`).
   The transforms' tables are optional addresses, which cost no copy.
-- **When step 20 is merged**, `Lazy.getFn(make)` is gone: the eight uses
-  become `get(|| { return make() })`.
 - **Left serial**: a filter about the whole rectangle (its pixels are one
   buffer in the calling thread's memory), `transform.reorient`, brush
   dabs, thumbnails and the histogram.
@@ -6737,7 +6734,7 @@ departs from the design and why.
   again. The brixOS half was not run.
 - **Not done here**: h264, h265 and the splash crews and Nebula's
   threshold (decision 5.14), which "the ports and the threshold" below
-  has; step 25's fixtures, the QEMU set and the lock's figures for G4.
+  has; the QEMU set and the lock's figures for G4.
   The pool builds for brixOS and has not run there.
 
 *Step 26 as built, `std.task` on the pool* (2026-12-30; branch
@@ -6755,8 +6752,8 @@ import, chosen when it is compiled.
 - **`Error.Cancelled` hides nothing.** With tasks at the same time a body
   that does `try left.join()` is told `Cancelled` because `right` has
   failed. `right`'s error is the scope's answer then (task.xml, Failure).
-- **Steps 23 and 25 were to come before** and did not; step 23 is built
-  since, and what follows is what it found done. A written global a
+- **Steps 23 and 25 were to come before** and did not; both are built
+  since, and what follows is what step 23 found done. A written global a
   task reached was the warning W7002 for a program's variables, and std's
   were in `--report=threads` alone. In Nebula those were 325 places, none in
   Nebula, std.ui or std's font and picture code: all lie below an
