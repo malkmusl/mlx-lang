@@ -1788,6 +1788,10 @@ text, docs/reference/stdlib.md the introduction. 2026-12-29.
   owner of the parent's (`list.items()`, `box.get()`) crosses as the view:
   many tasks read one `std.owned.List` where it lies. A task's captures and
   a result nobody took are dropped once.
+- What a function returns does not lead into its own frame, in any
+  program (`return &local`, a slice or a struct that leads there):
+  MLX-E6011. An address into the frame that is stored in a module's
+  variable is not seen.
 - What a task reaches through calls is read in the lowered program: a
   written plain variable is MLX-W7002, `std.turns` MLX-E7015. In a program
   with tasks MLX-W6002 and MLX-W7005 are errors in every function left,
