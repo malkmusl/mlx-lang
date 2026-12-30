@@ -6546,9 +6546,9 @@ import, chosen when it is compiled.
   after: 173 of the 982 programs of `check_threads_identity.sh` (those of
   the desktop, of brixOS and the Observatory, the tests that name one of
   these modules, every twelfth other test). 113 are the same to the byte,
-  7 do not compile outside a build, 53 differ: 50 reach std.net, std.spawn
-  or std.task, 3 contain the compiler's changed module. The whole list was
-  not run.
+  7 give no program (tests of a refusal, tests in need of the kernel's
+  options), 53 differ: 50 reach std.net, std.spawn or std.task, 3 contain
+  the compiler's changed module. The whole list was not run.
 
 **Gate G4** stands before step 27. It asks for host models, as G3 does,
 of what the split lock can race on: (1) a wait's outcome decided by one
