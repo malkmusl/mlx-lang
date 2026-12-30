@@ -1292,17 +1292,21 @@ void MlxLayerTreeHost::somebodyWaits()
 }
 
 // Whether the update that is due waits (MlxPace: frames nobody waits for
-// take no more than their share of the processors; and one of a page whose
-// updates have shown nothing for a while, an animation out of sight, comes
-// ten times a second). Then it is asked for again when the wait is over,
-// and runs before that once somebody waits for the page.
+// take no more than their share of the processors; and those of a page
+// whose frames have changed no pixel for a second and a half, an animation
+// out of sight, come ten times a second). Then it is asked for again when
+// the wait is over, and runs before that once somebody waits for the page.
 bool MlxLayerTreeHost::updateWaitsForPace()
 {
     if (m_mode != Mode::Threaded)
         return false;
     Seconds wait = MlxPace::wait();
-    if (m_updatesUnseen >= updatesUnseenBeforeRest && !mlxPaintsSoon())
-        wait = std::max(wait, m_lastUpdate + 100_ms - MonotonicTime::now());
+    if (!mlxPaintsSoon()) {
+        auto now = MonotonicTime::now();
+        Locker locker { m_stateLock };
+        if (now > m_lastFrameSeen + updatesRestAfter)
+            wait = std::max(wait, m_lastUpdate + 100_ms - now);
+    }
     // (Less than half a tick: the tick it has.)
     if (wait < 500_ms / MlxDisplayLink::framesPerSecond()) {
         if (m_paceTimer)
@@ -1381,11 +1385,8 @@ void MlxLayerTreeHost::updateRendering()
         m_rootLayer->setSize(FloatSize(m_size));
     }
     bool changed = flushScene();
-    if (m_compositionRequired || m_pendingResize || changed) {
-        m_updatesUnseen = 0;
+    if (m_compositionRequired || m_pendingResize || changed)
         requestCompositionForRenderingUpdate();
-    } else if (m_updatesUnseen < updatesUnseenBeforeRest)
-        ++m_updatesUnseen;
     m_compositionRequired = false;
     m_pendingResize = false;
     m_updateWanted = { };
@@ -2135,6 +2136,8 @@ void MlxLayerTreeHost::renderFrame()
         Locker locker { m_stateLock };
         m_frameInProgress = false;
         m_lastFrameEnded = MonotonicTime::now();
+        if (seen)
+            m_lastFrameSeen = m_lastFrameEnded;
         if (seen || !reasons.containsOnly({ CompositionReason::Animation }))
             m_framesUnseen = 0;
         else if (m_framesUnseen < framesUnseenBeforeRest)

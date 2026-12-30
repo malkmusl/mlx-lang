@@ -352,12 +352,11 @@ private:
     // due while the compositor still showed the one before.)
     MonotonicTime m_updateWanted;
     // The updates' pace (updateWaitsForPace): the one that waits, when the
-    // last began, and how many in a row asked for no frame (a second and a
-    // half of them: the page rests).
-    static constexpr unsigned updatesUnseenBeforeRest = 90;
+    // last began, and how long after the last frame that changed a pixel
+    // the page's updates rest.
+    static constexpr Seconds updatesRestAfter = 1500_ms;
     std::unique_ptr<RunLoop::Timer> m_paceTimer;
     MonotonicTime m_lastUpdate;
-    unsigned m_updatesUnseen { 0 };
 
     // The compositor (ThreadedCompositor's state).
     RefPtr<WorkQueue> m_compositorQueue;
@@ -378,6 +377,8 @@ private:
     static constexpr unsigned framesUnseenBeforeRest = 30;
     unsigned m_framesUnseen WTF_GUARDED_BY_LOCK(m_stateLock) { 0 };
     MonotonicTime m_lastFrameEnded WTF_GUARDED_BY_LOCK(m_stateLock);
+    // (When the last frame that changed a pixel ended.)
+    MonotonicTime m_lastFrameSeen WTF_GUARDED_BY_LOCK(m_stateLock);
     RefPtr<ScrollingTree> m_scrollingTree WTF_GUARDED_BY_LOCK(m_stateLock);
     Function<void()> m_frameReady;
     std::atomic<bool> m_animationsRunning { false };
