@@ -191,6 +191,7 @@ traps parallel_map_overlap_trap "std.task.parallel_map: the source and the targe
 # What a body captures, and how long it stands still.
 runs task_captures_runtime
 runs param_alias_capture_runtime
+runs capture_alias_values_runtime
 runs capture_view_inner_block_runtime
 runs owner_array_moved_into_task_runtime
 runs task_owns_moved_capture_runtime
@@ -222,9 +223,11 @@ refused e7013_scope_literal
 # ---------------------------------------------------------------------------
 # What a program that runs tasks is held to, in what it reaches.
 warned w7002_task_global
+warned w7002_reached_ways
 warned w7002_reduce_combine
 warned w6002_regime_unreachable
 refused e6002_regime
+refused e6002_regime_ways
 refused e7015_turns_in_task
 refused e7015_turn_in_scope
 runs tagged_union_check_runtime

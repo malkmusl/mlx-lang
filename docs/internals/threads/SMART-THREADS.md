@@ -6138,7 +6138,11 @@ are reported), `std/src/task.mlx` and `task/` (new). Large.
   of every kind but the sequential lie at 32-byte bounds.
 - **`__result_drop`** is made only where the result has a `deinit`; a
   scope, a loop and a wait keep nothing of what they are given (T1), so a
-  function that is given a `*const Scope` may spawn on it.
+  function that is given a `*const Scope` may spawn on it. What such a
+  function is given beside the scope it may hand to a task, so the call
+  counts as one that captures it: an `@shared` or `@immutable` address of
+  something in the scope's body is refused there (E7006), and what it
+  leads to stands still until the scope has ended (E6008).
 - **The tag check** is lowered in every program and taken out again,
   with its load and its compare, after the unreachable functions of a
   program without tasks: the bytes of such a program are the same
@@ -6169,7 +6173,7 @@ are reported), `std/src/task.mlx` and `task/` (new). Large.
 - **The sugar** also holds for a scope whose body is one spawn: it gives
   nothing, where the expression rule of step 20 would give a handle.
 
-*Tests*: `tests/run_tasks.sh`, 52 fixtures and what its header says
+*Tests*: `tests/run_tasks.sh`, 60 fixtures and what its header says
 beside them, all in `tests/threads/`: the plan's names with `_runtime`
 where they run, `task_captures_runtime`,
 `task_plain_values_runtime`, `task_owns_moved_capture_runtime`,
@@ -6177,6 +6181,9 @@ where they run, `task_captures_runtime`,
 `task_arena_runtime`, `task_sugar_runtime`, and those of F2, F5, F6, G3
 and G5. `tools/ensure_compiler.sh` asks a compiler for tasks
 (`runs_tasks`).
+
+*Reviewed* (2026-12-30): what an attack on this step and on step 20 broke
+and what held is in G2-REVIEW.md, "The review of steps 20 and 21".
 
 *Not there*: `Scope.thread` (step 22), `pipeline` (step 32) and
 `Channel`; a pool, so nothing of this step ran two bodies at once: what

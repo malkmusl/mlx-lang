@@ -1242,3 +1242,54 @@ is the borrow rules', and they follow it out of the scope.
 - what `join` gave counted as a borrow of the handle, so an `@immutable`
   address of a constant could not leave the scope
   (`task_plain_values_runtime`).
+
+## The review of steps 20 and 21
+
+An attack on the claim as built (2026-12-30): in a program whose task code
+has no `unsafe`, no two tasks reach the same mutable memory, nothing
+captured outlives its frame, every owner is dropped once, and a program
+without tasks is what it was. All 128 probes again, each verdict above as
+it stands; 288 programs more, written against the capture table row by
+row, at `-O0`, `-O2` and `-O3`; and those programs changed at random, some
+thousands of times, looking for a compiler that ends or hangs and for a
+program without `unsafe` that ends in a fault.
+
+What fell, and what holds it now:
+
+| What compiled, or did not | Now |
+|---|---|
+| A function given a `*const Scope` and, beside it, an `@shared` or `@immutable` address of something declared in the scope's body: it spawned a task on the one that kept the other, and the body ended first. The same through a block's parameter | E7006 and E6008 at the call: `e7006_view_with_scope`, `e6008_view_with_scope`; what is right still runs: `task_view_with_scope_runtime`. The rule is in threads.xml, Extents |
+| `task.scope` in a method of a generic type: a generic function's signature was looked up in the caller's instance, so `Scope` was not found there (E4001 inside std), and `Options` was the caller's where it has one | `task_generic_runtime` |
+| A handle joined already, after two million more tasks of its scope: the record's generations began again, and a second join gave the last task's result, of whatever type | the record stays aside until the scope ends: `task_joined_long_ago_trap` |
+| `()` where an expression stands: the compiler never came back (as old as the tuples, found by the random changes) | `tests/support/literal_values_invalid/empty_tuple.mlx` |
+
+What was attacked and held, with a fixture where none asked it before: a
+`const` made from a parameter, a field, a pointee, an `if`, a block's
+parameter or a loop's item is a value of its own when tasks write the
+memory it came from (`capture_alias_values_runtime`); W7002 and the regime
+gate find a function however it is come by, through a binding, a
+constant's field, a captured struct, a call's result, `combine`, an
+export, an instance (`w7002_reached_ways`, `e6002_regime_ways`). A handle
+or a scope does not get out of its scope by assignment, an out-parameter,
+a block, a container or a result; a primitive's kind of block cannot be
+taken by a function of the program's own, so no other scope can be given
+to a scope's literal; owners are dropped once on every path of a scope's
+body, early returns, errors, loops and owners taken by a task that never
+ran included.
+
+What is not this step's, and stands:
+
+- a tuple, an error union or an optional of a struct has a wrong place for
+  its parts in some shapes, with tasks and without (probe `102`; an error
+  union of a struct captured by a task or given back by one): the
+  lowering's memory layout, repaired on its own;
+- a struct that holds a `@Vector(8, T)` lies at 8 bytes, as a local as
+  well as in a task's context: nothing mlx4 makes needs more, an `@asm`
+  that asks for 32 would;
+- a module-level `const` whose initializer runs a function that cannot be
+  worked out at compile time ends in E3004, "unresolved backend symbol",
+  without a place;
+- hole (b) of SMART-THREADS.md 2.5 is as wide as it says: some 40 public
+  types of std keep an address in a `usize` (`displays.Screen`,
+  `pixels.Target`, `webp.Animation`, ...), are plain to the classes, and
+  two tasks may each have a copy.
