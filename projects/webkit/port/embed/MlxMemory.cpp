@@ -183,9 +183,7 @@ static void noteParts()
     mlx_memory_note("documents alive (a count, not bytes)", documents, documents, 0);
 }
 
-static constexpr Seconds lengthOfLook = 5_s;
-
-// Every five seconds: the machine's own shortage, whoever takes the memory
+// Every look (five seconds): the machine's own shortage, whoever takes the memory
 // (WebKit2's MemoryPressureMonitor: from 90 of 100 in use, from 95 all that
 // can go), and how large this process has grown.
 static void look()
@@ -233,6 +231,17 @@ static void look()
     }
 }
 
+static RunLoop::Timer& looks()
+{
+    static NeverDestroyed<RunLoop::Timer> timer(RunLoop::mainSingleton(), "MlxMemory::Look"_s, look);
+    return timer.get();
+}
+
+void setLengthOfLook(Seconds length)
+{
+    looks().startRepeating(length);
+}
+
 void watch()
 {
     static bool done;
@@ -269,8 +278,7 @@ void watch()
     });
     pressure.install();
 
-    static NeverDestroyed<RunLoop::Timer> looks(RunLoop::mainSingleton(), "MlxMemory::Look"_s, look);
-    looks->startRepeating(lengthOfLook);
+    setLengthOfLook(5_s);
 
     if (isTraced()) {
         static NeverDestroyed<RunLoop::Timer> trace(RunLoop::mainSingleton(), "MlxMemory::Trace"_s, [] {

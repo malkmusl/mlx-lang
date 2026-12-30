@@ -62,9 +62,9 @@
 // several files), as Voyager's chooser would; the page's scripts then do
 // what they do with the files (a form sent, FileReader, FormData).
 //
-// --memory-poll SECONDS looks that often, not every 30 seconds, how much
-// memory the process has taken (WTF's MemoryPressureHandler, which the
-// port's MlxProfile sets up).
+// --memory-poll SECONDS looks that often, not every 5 seconds, how much
+// memory the process has taken (the port's MlxMemory, whose watch
+// MlxProfile starts).
 //
 // --test runs the page as WebKitTestRunner runs a layout test of its own
 // (the testRunner object below: dumpAsText, waitUntilDone, notifyDone),
@@ -147,6 +147,7 @@
 #include "SocketProvider.h"
 #include "port/embed/MlxPlatformStrategies.h"
 #include "port/embed/MlxSchemeHandler.h"
+#include "port/embed/MlxMemory.h"
 #include "port/embed/MlxProfile.h"
 #include "port/embed/MlxLayerTreeHost.h"
 #include "Chrome.h"
@@ -169,7 +170,6 @@
 #include <unistd.h>
 #include <wtf/FileSystem.h>
 #include <wtf/MainThread.h>
-#include <wtf/MemoryPressureHandler.h>
 #include <wtf/RunLoop.h>
 #include <wtf/text/CString.h>
 #include <wtf/text/MakeString.h>
@@ -975,11 +975,8 @@ int main(int argc, char** argv)
         }
     }
     MlxProfile::open(profileDirectory, profileDirectory.isEmpty() ? String() : FileSystem::pathByAppendingComponent(profileDirectory, "cache"_s));
-    if (memoryPoll > 0) {
-        auto& pressure = MemoryPressureHandler::singleton();
-        pressure.setMemoryFootprintPollIntervalForTesting(Seconds(memoryPoll));
-        pressure.setShouldUsePeriodicMemoryMonitor(true);
-    }
+    if (memoryPoll > 0)
+        MlxMemory::setLengthOfLook(Seconds(memoryPoll));
 
     // --scheme: the test scheme, every URL asked of it noted.
     static Vector<String> schemeRequests;
