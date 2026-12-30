@@ -297,6 +297,24 @@ output byte for byte as before (its lowering makes none of them):
   `external` may read and write memory and is a barrier to the passes
   that keep values in or out of it; an `external_value` is an address
   computed, dropped when nothing reads it.
+- `fence` in `ORDER_COMPILER`: a barrier over all memory without an
+  instruction (an asm that says "memory", the signal fence). No load is
+  taken from before it, a store before it is made, and a place of the
+  frame whose address went out is memory too; the values in registers and
+  slots stay. An `atomic_load` that acquires is such a barrier beside the
+  load. `keep_alive` reads a value and does nothing: it is in a register
+  or a slot until there. `opaque_value` is its operand as a new value
+  nothing is known of. The passes: `operands.mlx` names the operands of
+  the two (what finds a value's last reader, `block_order.mlx`,
+  `split.mlx`, the registers), `escape.mlx` says that an `opaque_value`
+  may be its operand's address, `optimize.mlx` (`isBarrier`) and
+  `region_loads.mlx` forget what memory holds, a place used by either is
+  not promoted.
+- An operand an instruction computes with is never missing
+  (`operands.needs`, `lacks`): an expression without a value where one is
+  read (a call of a void function as a condition, a result type the front
+  end did not find) is an error at its place, here and in gen.mlx's code;
+  mlx4 checks its own LIR the same way (`pipeline.mlx`).
 - `FLAG_C_CALL` on a call or a return: the C ABI's conventions. A call
   sets al to the number of vector registers its arguments take (a
   variadic callee reads it), so a call through a pointer goes through
@@ -808,8 +826,8 @@ them relocated against the code: Lua's interpreter dispatches so,
 `__attribute__`, and with GCC's builtins: the bit builtins
 (`__builtin_clz`, `ctz`, `popcount`, `bswap`, `ffs`, `builtins.mlx`,
 as bsr, bsf, popcnt and bswap instructions, constant-folded in
-constexpr code), `asm` statements (`asm volatile("" ::: "memory")` as
-a compiler fence; any other text assembled by `asm.mlx`, below), and the
+constexpr code), `asm` statements (one without an instruction is what it
+says to the optimizer, below; any other text assembled by `asm.mlx`), and the
 builtins that are
 plain C as predefined macros (`__builtin_memcpy`, `__builtin_expect`,
 `__builtin_isnan`, `__builtin_inf`, `__builtin_constant_p` as 0, ...;
@@ -1236,16 +1254,28 @@ name (`int3` with the crash reason in `r11`); Valgrind's client request
 answer when not run under Valgrind); default arguments given by a
 declaration before the definition; `<linux/futex.h>`, and
 `<string.h>` bringing `<strings.h>` as glibc's does.
+An `asm` without an instruction makes no code and does what it says
+(`builtins.emptyAsm`, `tests/barriers.c`): `"memory"` (or a memory
+operand) is a barrier no load is taken over and no store is dropped at;
+every operand is evaluated once; an input is alive until there, in a
+register or the frame, where a collector that scans both finds it
+(WebKit's `ensureStillAliveHere`); what `"+r"(x)` and `"=r"(y) : "0"(x)`
+give back is a new value nothing is known of (`WTF::opaque`). The signal
+fences are the barrier alone.
 Inline assembly is assembled by mlx-cc itself (`asm.mlx`, an assembler
 of AT&T x86-64 text): the operands are given registers by their
 constraints (`a`, `b`, `c`, `d`, `S`, `D`, or any free one of rax to
-r10 for `r`, `q`, `g`, `rm`), memory operands (`m`) are addressed
+r10 for `r`, `q`, `g`, `rm`; rbx, the only one of them the function has
+to keep, last, so that text that reads the caller's rbx finds it:
+JavaScriptCore's copy of the callee-saved registers for its collector),
+only those an operand or a clobber names are touched, memory operands
+(`m`) are addressed
 through a register, constants (`i`, `n`) are put in as `$value`, and
 `%0`, `%[name]`, the size modifiers (`%q0`, `%k[x]`, `%w0`, `%b0`,
 `%h0`, `%c0`), `%%` and `%=` are replaced before the text is
 assembled; the inputs are loaded from memory before the instructions
-and the outputs stored after (the callee-saved registers the text
-clobbers kept around it). The assembler knows the integer, string, bit,
+and the outputs stored after, each operand evaluated once (the
+callee-saved registers the text clobbers kept around it). The assembler knows the integer, string, bit,
 SSE and fence instructions with every addressing form, local labels
 (`1:` with `1b` and `1f`, and named ones) for the jumps inside the
 text, a call (or jump) of a symbol out of the text, a relocation as

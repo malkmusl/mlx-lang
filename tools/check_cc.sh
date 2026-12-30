@@ -55,6 +55,13 @@
 #     entry when the long way joins the short one again (with
 #     MLX_CC_SAVE_POINTS=1; without, always on entry); no caller's
 #     register comes back changed;
+#   - tests/barriers.c: an asm without an instruction does what it says: a
+#     load is made again after `asm volatile("" ::: "memory")`, the signal
+#     fence and an acquiring load, in a loop too, and a store stays before
+#     it, without an instruction of their own, where the same function
+#     without them loads once; "+r" gives back what the optimizer does not
+#     know; a value given to it is kept until there; a function reads and
+#     saves the callee-saved registers its asm names;
 #   - separate compilation: every program again from objects (-c, one
 #     per .c file; the second file through an archive mlx-ar made, found
 #     by -L and -l) linked by mlx-cc, printing the same on mlxlibc (the
@@ -256,6 +263,46 @@ MLX_CC_SAVE_POINTS=1 "$cc" -o "$work/savepoints.on" "$tests/savepoints.c" 2> /de
 [[ $("$work/savepoints.on") == $("$work/savepoints.off") && $("$work/savepoints.on2") == $("$work/savepoints.off") && $("$work/savepoints.on") == $(head -1 "$tests/savepoints.expected") ]] || fail "savepoints: the program prints $("$work/savepoints.on") with MLX_CC_SAVE_POINTS=1 ($("$work/savepoints.on2") at -O2), $("$work/savepoints.off") without, expected $(head -1 "$tests/savepoints.expected")"
 echo "ok   savepoints: 6 labels of 5 functions save callee-saved registers, 4 functions save on entry, cached's short way touches none and param's one, none without MLX_CC_SAVE_POINTS=1; no caller's register changes"
 
+# asm statements without an instruction: a barrier, what it gives back,
+# what it keeps; beside each the neighbour the optimizer still works on.
+"$cc" -c -o "$work/barriers.o" "$tests/barriers.c" 2> "$work/barriers.cc" || fail "barriers.c does not compile: $(head -3 "$work/barriers.cc")"
+objdump -d --no-show-raw-insn "$work/barriers.o" > "$work/barriers.dump"
+body() { awk -v f="<$1>:" '/^[0-9a-f]+ </ { on = ($2 == f); next } on && NF > 1 && $2 != "int3"' "$work/barriers.dump"; }
+count() { body "$1" | awk -v wanted="$2" '$0 ~ wanted { n++ } END { print n + 0 }'; }
+# holds_count FUNCTION PATTERN NUMBER WHAT
+holds_count() { [[ $(count "$1" "$2") == "$3" ]] || fail "barriers: $1 has $(count "$1" "$2") $4, not $3: $(body "$1" | to_end head -20)"; }
+[[ -n $(body load_plain) ]] || fail "barriers: no code of load_plain found"
+value='movslq +[(]%r'
+for name in load_fenced load_basic load_signal load_acquire load_thread load_inlined; do
+    holds_count "$name" "$value..?[)],%r" "$([[ $name == load_acquire ]] && echo 3 || echo 2)" "loads"
+done
+for name in load_plain load_keeps; do holds_count "$name" "$value..?[)],%r" 1 "loads"; done
+for name in load_fenced load_basic load_signal load_inlined store_fenced; do holds_count "$name" 'fence|lock|xchg|call' 0 "instructions of a barrier (it is for the compiler)"; done
+holds_count load_thread mfence 1 "fences"
+holds_count load_after_store "$value..?[)],%r" 1 "loads"
+holds_count load_of_store "$value..?[)],%r" 0 "loads"
+holds_count load_arm "$value..?[)],%r" 2 "loads"
+holds_count load_plain_arm "$value..?[)],%r" 1 "loads"
+holds_count load_turns '[ ,]0x8[(]%r' 2 "loads of the member"
+holds_count load_once '[ ,]0x8[(]%r' 1 "loads of the member"
+# (The count before the values, and again behind them.)
+[[ $(body load_sequence | awk '/[(]%r/ && !/nop/ && !/lea/ { n = n (/[(]%r9[)]/ ? "c" : "v") } END { print n }') == cvvc ]] || fail "barriers: load_sequence does not read the count, the two values, the count: $(body load_sequence)"
+holds_count store_fenced 'movl +[$]0x[12],[(]%r' 2 "stores"
+[[ $(body store_order | awk '/movl +[$]/ { match($0, /[$]0x[0-9]/); n = n substr($0, RSTART + 3, 1) } END { print n }') == 123 ]] || fail "barriers: store_order does not store 1, 2, 3 in that order: $(body store_order)"
+holds_count local_escaped 'movslq +-0x[0-9a-f]+[(]%rbp[)]' 1 "loads of the local whose address is known elsewhere"
+for name in local_private struct_private; do holds_count "$name" '[(]%rbp' 0 "uses of a place in the frame"; done
+holds_count opaque_constant imul 1 "multiplications"
+holds_count plain_constant imul 0 "multiplications"
+holds_count opaque_tied 'cmp' 1 "compares"
+holds_count opaque_address "$value..?[)],%r" 2 "loads"
+holds_count memory_operand '[(]%rbp' 2 "uses of the operand's place (a store and a load)"
+# (`c` in a register over the call, beside the pointer into it.)
+holds_count alive_scope '%r15,-' 1 "registers for its cell"
+holds_count alive_dropped '%r15,-' 0 "registers for a cell nothing uses after the first line"
+holds_count see '(push|pop) +%r(bx|1)' 0 "registers saved around an asm that only reads one"
+holds_count writes 'push +%r(bx|1)' 3 "registers saved (the three its asm names)"
+echo "ok   barriers: asm statements without an instruction and signal fences stop 8 functions' loads and stores from being joined, their neighbours load once; what an asm gives back is unknown, what it is given is kept"
+
 # The variants: what each predefines, as gcc does.
 variants=0
 while read -r option expected; do
@@ -414,7 +461,7 @@ for name in "${programs[@]}"; do
     one=$("$work/parts_check" "$work/sep/$name.o") || fail "$name.o: $one"
     [[ $one == "1 divided, 0 whole" ]] || whole+=("$name")
 done
-[[ "${whole[*]}" == "bootasm fileasm savepoints" ]] || fail "the objects not divided are those of ${whole[*]}, not bootasm's, fileasm's and savepoints' (their asm stands outside functions)"
+[[ "${whole[*]}" == "barriers bootasm fileasm savepoints" ]] || fail "the objects not divided are those of ${whole[*]}, not barriers', bootasm's, fileasm's and savepoints' (their asm stands outside functions)"
 nm "$work/sep/objectparts.o" > "$work/objectparts.nm"
 for wanted in 't keptFunction' 'd keptVariable' 'r keptText' 'r texts' 'r handlers' 'R limits' 'W unreferenced'; do
     grep -q " $wanted\$" "$work/objectparts.nm" || fail "objectparts.o lacks '$wanted': $(cat "$work/objectparts.nm")"
