@@ -29,6 +29,7 @@ const run = if comptime builtin.arch == builtin.Arch.x86_64 { pooled } else { se
 const thread = @import("std.thread")
 const crash = @import("./crash.mlx")
 const sync = @import("./sync.mlx")
+const kernels = @import("./sync/kernel.mlx")
 const outcomes = @import("./task/outcome.mlx")
 const safe = @import("./task/threads.mlx")
 
@@ -71,14 +72,39 @@ pub const Config = struct {
 
 pub fn configure(config: Config) -> void { run.configure(config.workers, @intCast(usize, config.retireMs) * 1000000) }
 
-// Which of the threads that run tasks this is, from 0; the number of them
-// on a thread that is none.
+// Which of the threads that run tasks this is, from 0, for a table with a
+// row for each: below workerRows(). Every thread that is none of the
+// pool's has the last number, so a table is one scope's or one loop's,
+// whose tasks and items run on the pool's threads and on the one that
+// called. (A task that waits in a join may have others run on its thread
+// meanwhile: what it keeps in its row it does not keep over a join.)
 pub fn workerIndex() -> usize { return run.index() }
+
+// The rows of such a table. (configure may change it.)
+pub fn workerRows() -> usize { return run.rows() }
 
 // Error.Cancelled once the running task's scope, or a scope around it, is
 // cancelled: a long task asks now and then, and `try` ends it.
 pub fn checkpoint() -> Error!void {
     if run.checkpoint() { return Error.Cancelled }
+}
+
+// Nothing for `nanoseconds`. The cancel of the scope ends it, and its
+// deadline. (Not so std.time's sleep, which knows of no scope: a worker of
+// the pool that sleeps there is missed until it wakes.)
+pub blocking(kernel) fn sleep(nanoseconds: u64) -> Error!void {
+    if !run.pause(kernels.after(@intCast(usize, nanoseconds))) { return Error.Cancelled }
+}
+
+// Waits until `descriptor` (one of std.fs, std.io or std.net) has something
+// to read or is at its end, or takes what is written with `writable`: false
+// when `timeoutMs` passed first (negative: no limit) or it cannot be waited
+// for. Before a read or a write that knows of no scope, as std.io's and
+// std.fs's: a wait the scope's cancel can end stands here.
+pub blocking(kernel) fn ready(descriptor: isize, writable: bool, timeoutMs: isize) -> Error!bool {
+    const found = run.ready(descriptor, writable, kernels.moment(timeoutMs))
+    if found == kernels.CANCELLED { return Error.Cancelled }
+    return found > 0
 }
 
 // ----------------------------------------------------------------- scopes
@@ -90,7 +116,9 @@ const Held = struct {
 }
 
 // Where the tasks of a scope are spawned: the parameter of a scope's
-// block. It lies in the frame of the function that called the block.
+// block. It lies among the values of the thread that opened the scope, and
+// stays there after it (112 bytes of the turn's arena): what the block
+// made after it may be what the block gives back.
 pub const Scope = @sealed(@noncopy(struct {
     held: @shared(Held)
 
@@ -98,13 +126,13 @@ pub const Scope = @sealed(@noncopy(struct {
     // returns; it has ended when the scope has. (Never inlined: where it
     // returns to is the task's place in the program, for reports.)
     pub noinline fn spawn(self: *const Self, comptime T: type, body: @Task(fn() -> !T)) -> Handle(T) {
-        return begin(T, unsafe { @intFromPtr(&self.*.held) }, @move(body), unsafe { @ptrFromInt(*const usize, @frameAddress() + 8).* })
+        return begin(T, unsafe { @intFromPtr(&self.*.held) }, @move(body), callersPlace())
     }
 
     // The same with a priority, a kind of core, a memory domain and
     // processors of its own. (A deadline and a grain are the scope's.)
     pub noinline fn spawnWith(self: *const Self, options: Options, comptime T: type, body: @Task(fn() -> !T)) -> Handle(T) {
-        return begin(T, unsafe { @intFromPtr(&self.*.held) }, @move(body), unsafe { @ptrFromInt(*const usize, @frameAddress() + 8).* })
+        return begin(T, unsafe { @intFromPtr(&self.*.held) }, @move(body), callersPlace())
     }
 
     // Starts a thread of its own whose result is `body`'s, on a stack and
@@ -139,7 +167,7 @@ inline fn heldAt(address: usize) -> *Held { unsafe { return @ptrFromInt(*Held, a
 // Error.Cancelled when the scope around it was.
 pub blocking(join) fn scope(comptime T: type, body: @Scope(fn(*const Scope) -> !T)) -> !T {
     var room: Room(T) = undefined
-    try within(T, Options.default(), true, @move(body), unsafe { @intFromPtr(&room) })
+    try within(T, 0, 0, true, @move(body), unsafe { @intFromPtr(&room) })
     return taken(T, unsafe { @intFromPtr(&room) })
 }
 
@@ -147,14 +175,14 @@ pub blocking(join) fn scope(comptime T: type, body: @Scope(fn(*const Scope) -> !
 // and then the first error of one that nobody joined is the scope's.
 pub blocking(join) fn scopeAll(comptime T: type, body: @Scope(fn(*const Scope) -> !T)) -> !T {
     var room: Room(T) = undefined
-    try within(T, Options.default(), false, @move(body), unsafe { @intFromPtr(&room) })
+    try within(T, 0, 0, false, @move(body), unsafe { @intFromPtr(&room) })
     return taken(T, unsafe { @intFromPtr(&room) })
 }
 
 // `scope` with options, which hold for all it does.
 pub blocking(join) fn scopeWith(options: Options, comptime T: type, body: @Scope(fn(*const Scope) -> !T)) -> !T {
     var room: Room(T) = undefined
-    try within(T, options, true, @move(body), unsafe { @intFromPtr(&room) })
+    try within(T, options.deadline, options.grain, true, @move(body), unsafe { @intFromPtr(&room) })
     return taken(T, unsafe { @intFromPtr(&room) })
 }
 
@@ -169,7 +197,7 @@ fn attempt(comptime T: type, body: @Scope(fn(*const Scope) -> !T), place: usize,
     unsafe { @ptrFromInt(*T, into).* = try body(@ptrFromInt(*const Scope, place)) }
 }
 
-blocking(join) fn within(comptime T: type, options: Options, failFast: bool, body: @Scope(fn(*const Scope) -> !T), into: usize) -> !void {
+blocking(join) fn within(comptime T: type, deadline: u64, grain: usize, failFast: bool, body: @Scope(fn(*const Scope) -> !T), into: usize) -> !void {
     var made: Scope = undefined
     // (The scope is its tasks' as well, and those run on other threads: the
     // address goes on as a number, and close below is where that ends.)
@@ -177,18 +205,23 @@ blocking(join) fn within(comptime T: type, options: Options, failFast: bool, bod
     const held = heldAt(place)
     held.*.stopped = 0
     unsafe {
-        run.open(&held.*.scope, failFast, options.deadline)
-        run.setGrain(&held.*.scope, options.grain)
+        const before = run.mark()
+        run.open(&held.*.scope, failFast, deadline)
+        run.setGrain(&held.*.scope, grain)
+        run.unwind(before)
     }
     const outcome: !void = attempt(T, @move(body), place, into)
     const failed = numberAt(@intFromPtr(&outcome)) != 0
     if failed { unsafe { run.cancel(&held.*.scope) } }
-    const mistake = unsafe { run.close(&held.*.scope) }
+    const mistake = unsafe { run.end(&held.*.scope) }
     // (Cancelled by none of its own: by its deadline, or with the scope
     // around it.)
     const stopped = held.*.stopped == 0 && (!failFast || run.failures(&held.*.scope) == 0) && run.isCancelled(&held.*.scope)
     if !failed && mistake == 0 && !stopped { return }
     if comptime @hasDecl(T, "deinit") { if !failed { unsafe { @ptrFromInt(*T, into).*.deinit() } } }
+    // (With an error the code around the scope hears of a cancel that
+    // reached it.)
+    _ = run.checkpoint()
     // A body that hands "cancelled" on says no more than that a task's
     // error, or a cancel, reached it: the task's error is the answer.
     if failed && (mistake == 0 || !saysCancelled(outcome)) { try outcome }
@@ -249,50 +282,68 @@ inline fn stateOf(number: u32) -> State { return @enumFromInt(State, @intCast(u8
 
 // ----------------------------------------------------------------- loops
 
+// (What these functions and the pool make for themselves on the calling
+// thread, the loop's description among it, lies in its arena, as every
+// struct written down as a value does. Each puts the arena back before it
+// returns: a program may run millions of loops in one turn, or have no
+// turns at all.)
+
+// Where the function this is written in returns to: the place of a task
+// or a loop in the program, for the reports of std.crash. (So the
+// functions that ask are never inlined.)
+inline fn callersPlace() -> usize { unsafe { return @ptrFromInt(*const usize, @frameAddress() + 8).* } }
+
 // Runs `body` with the address of each item, in any order and several at a
 // time, and returns after the last. The arena is put back after each: what
 // a run makes, it makes for itself.
-pub blocking(join) fn parallel_for(comptime T: type, items: []T, body: @TaskEach(fn(*T) -> void)) -> void {
+pub noinline blocking(join) fn parallel_for(comptime T: type, items: []T, body: @TaskEach(fn(*T) -> void)) -> void {
     const Of = Each(T)
     const runs: run.Items = Of.items
     unsafe {
+        const before = run.mark()
         var loop = Loop.{ .words = @bitCast(Words, body), .items = @intFromPtr(items.pointer), .count = items.length, .size = 1, .source = 0, .sourceCount = 0 }
-        _ = around(runs, @intFromPtr(&loop), items.length)
+        _ = around(callersPlace(), runs, @intFromPtr(&loop), items.length, before)
     }
 }
 
 // The same with the item's index.
-pub blocking(join) fn parallel_for_at(comptime T: type, items: []T, body: @TaskEach(fn(usize, *T) -> void)) -> void {
+pub noinline blocking(join) fn parallel_for_at(comptime T: type, items: []T, body: @TaskEach(fn(usize, *T) -> void)) -> void {
     const Of = Each(T)
     const runs: run.Items = Of.itemsAt
     unsafe {
+        const before = run.mark()
         var loop = Loop.{ .words = @bitCast(Words, body), .items = @intFromPtr(items.pointer), .count = items.length, .size = 1, .source = 0, .sourceCount = 0 }
-        _ = around(runs, @intFromPtr(&loop), items.length)
+        _ = around(callersPlace(), runs, @intFromPtr(&loop), items.length, before)
     }
 }
 
 // The same with a body that may fail: the first error ends the loop (no
 // run begins after it) and is its answer; Error.Cancelled when the scope
 // around the call was cancelled.
-pub blocking(join) fn parallel_try(comptime T: type, items: []T, body: @TaskEach(fn(*T) -> !void)) -> !void {
+pub noinline blocking(join) fn parallel_try(comptime T: type, items: []T, body: @TaskEach(fn(*T) -> !void)) -> !void {
     const Of = Each(T)
     const runs: run.Items = Of.itemsTry
     var mistake: u32 = 0
     unsafe {
+        const before = run.mark()
         var loop = Loop.{ .words = @bitCast(Words, body), .items = @intFromPtr(items.pointer), .count = items.length, .size = 1, .source = 0, .sourceCount = 0 }
-        mistake = around(runs, @intFromPtr(&loop), items.length)
+        mistake = around(callersPlace(), runs, @intFromPtr(&loop), items.length, before)
     }
+    // (An item's error may be its answer to the cancel of the scope around
+    // the call: whoever gets it was told then.)
+    const stopped = run.checkpoint()
     if mistake != 0 { try raise(mistake) }
-    try checkpoint()
+    if stopped { return Error.Cancelled }
 }
 
 // Runs `body` with each number from `start` up to, not including, `end`.
-pub blocking(join) fn parallel_range(start: usize, end: usize, body: @TaskEach(fn(usize) -> void)) -> void {
+pub noinline blocking(join) fn parallel_range(start: usize, end: usize, body: @TaskEach(fn(usize) -> void)) -> void {
     if end <= start { return }
     const runs: run.Items = numbers
     unsafe {
+        const before = run.mark()
         var loop = Loop.{ .words = @bitCast(Words, body), .items = start, .count = end - start, .size = 1, .source = 0, .sourceCount = 0 }
-        _ = around(runs, @intFromPtr(&loop), end - start)
+        _ = around(callersPlace(), runs, @intFromPtr(&loop), end - start, before)
     }
 }
 
@@ -300,37 +351,41 @@ pub blocking(join) fn parallel_range(start: usize, end: usize, body: @TaskEach(f
 // `identity` as its neutral value: the result is then that of a loop over
 // the items in their order, however they were divided. `combine` may run
 // on any of the threads.
-pub blocking(join) fn parallel_reduce(comptime T: type, comptime A: type, items: []const T, identity: A, map: @TaskEach(fn(*const T) -> A), combine: fn(A, A) -> A) -> A {
+pub noinline blocking(join) fn parallel_reduce(comptime T: type, comptime A: type, items: []const T, identity: A, map: @TaskEach(fn(*const T) -> A), combine: fn(A, A) -> A) -> A {
     const Of = Fold(T, A)
     var total: A = identity
     unsafe {
+        // (`total` lies below this.)
+        const before = run.mark()
         var fold = Of.State.{ .words = @bitCast(Words, map), .items = @intFromPtr(items.pointer), .identity = identity, .combine = combine }
-        var range = rangeOf(Of.items, @intFromPtr(&fold), items.length)
+        var range = rangeOf(callersPlace(), Of.items, @intFromPtr(&fold), items.length)
         range.gathers = @sizeOf(A)
         range.begin = Of.begin
         range.merge = Of.merge
         range.into = @intFromPtr(&total)
         _ = run.over(&range)
+        run.unwind(before)
     }
     return total
 }
 
 // Runs `body` with each piece of `size` items of the slice, and the index
 // of the piece's first item; the last piece has what is left.
-pub blocking(join) fn parallel_chunks(comptime T: type, items: []T, size: usize, body: @TaskEach(fn(usize, []T) -> void)) -> void {
+pub noinline blocking(join) fn parallel_chunks(comptime T: type, items: []T, size: usize, body: @TaskEach(fn(usize, []T) -> void)) -> void {
     if size == 0 { crash.fail("std.task.parallel_chunks: the size of a piece is 0") }
     const Of = Pieces(T, T)
     const runs: run.Items = Of.chunks
     unsafe {
+        const before = run.mark()
         var loop = Loop.{ .words = @bitCast(Words, body), .items = @intFromPtr(items.pointer), .count = items.length, .size = size, .source = 0, .sourceCount = 0 }
-        _ = around(runs, @intFromPtr(&loop), piecesOf(items.length, size))
+        _ = around(callersPlace(), runs, @intFromPtr(&loop), piecesOf(items.length, size), before)
     }
 }
 
 // Runs `body` with each piece of `size` items of `target`, the whole of
 // `source` to read, and the index of the piece's first item. The two lie
 // apart: a body writes its piece while others read all of `source`.
-pub blocking(join) fn parallel_map(comptime S: type, comptime T: type, source: []const S, target: []T, size: usize, body: @TaskEach(fn(usize, []const S, []T) -> void)) -> void {
+pub noinline blocking(join) fn parallel_map(comptime S: type, comptime T: type, source: []const S, target: []T, size: usize, body: @TaskEach(fn(usize, []const S, []T) -> void)) -> void {
     if size == 0 { crash.fail("std.task.parallel_map: the size of a piece is 0") }
     const Of = Pieces(S, T)
     const runs: run.Items = Of.map
@@ -338,8 +393,9 @@ pub blocking(join) fn parallel_map(comptime S: type, comptime T: type, source: [
         const read = @intFromPtr(source.pointer)
         const written = @intFromPtr(target.pointer)
         if overlap(read, source.length * @sizeOf(S), written, target.length * @sizeOf(T)) { crash.fail("std.task.parallel_map: the source and the target overlap") }
+        const before = run.mark()
         var loop = Loop.{ .words = @bitCast(Words, body), .items = written, .count = target.length, .size = size, .source = read, .sourceCount = source.length }
-        _ = around(runs, @intFromPtr(&loop), piecesOf(target.length, size))
+        _ = around(callersPlace(), runs, @intFromPtr(&loop), piecesOf(target.length, size), before)
     }
 }
 
@@ -378,8 +434,13 @@ fn begin(comptime T: type, scope_: usize, body: @Task(fn() -> !T), site: usize) 
     unsafe {
         const words = @bitCast(Words, body)
         const header = @ptrFromInt(*const Header, words.context)
+        // (The task's description is the pool's from its spawn on, so the
+        // arena goes back; what stays of a spawn is the handle.)
+        const before = run.mark()
         var work = run.Work.{ .run = runs, .context = words.context, .contextSize = @intCast(usize, header.*.size), .result = 0, .resultSize = @sizeOf(T), .drop = header.*.drop, .dropResult = header.*.dropResult, .site = site, .reads = @intCast(usize, header.*.reads) }
-        return Handle(T).{ .scope = scope_, .task = run.spawn(@ptrFromInt(*run.Scope, scope_), &work) }
+        const task = run.spawn(@ptrFromInt(*run.Scope, scope_), &work).entry
+        run.unwind(before)
+        return Handle(T).{ .scope = scope_, .task = run.Task.{ .entry = task } }
     }
 }
 
@@ -454,14 +515,18 @@ const Loop = struct {
     sourceCount: usize
 }
 
-unsafe fn rangeOf(runs: run.Items, context: usize, count: usize) -> run.Range {
-    return run.Range.{ .items = runs, .context = context, .count = count, .grain = 0, .gathers = 0, .begin = null, .merge = null, .into = 0, .site = 0, .scope = 0, .mistake = 0, .reserved = 0 }
+unsafe fn rangeOf(site: usize, runs: run.Items, context: usize, count: usize) -> run.Range {
+    return run.Range.{ .items = runs, .context = context, .count = count, .grain = 0, .gathers = 0, .begin = null, .merge = null, .into = 0, .site = site, .scope = 0, .mistake = 0, .reserved = 0 }
 }
 
-unsafe blocking(join) fn around(runs: run.Items, context: usize, count: usize) -> u32 {
+// Runs a loop whose description was made after the mark `before`, to which
+// the arena goes back.
+unsafe blocking(join) fn around(site: usize, runs: run.Items, context: usize, count: usize, before: usize) -> u32 {
     unsafe {
-        var range = rangeOf(runs, context, count)
-        return run.over(&range)
+        var range = rangeOf(site, runs, context, count)
+        const mistake = run.over(&range)
+        run.unwind(before)
+        return mistake
     }
 }
 
@@ -596,14 +661,14 @@ fn Fold(comptime T: type, comptime A: type) -> type {
             return 0
         }
 
-        fn begin(context: usize, into: usize) -> void {
-            unsafe { @ptrFromInt(*A, into).* = @ptrFromInt(*const State, context).*.identity }
+        fn begin(context: run.Place, into: run.Place) -> void {
+            unsafe { @ptrFromInt(*A, @intFromEnum(into)).* = @ptrFromInt(*const State, @intFromEnum(context)).*.identity }
         }
 
-        fn merge(context: usize, into: usize, from: usize) -> void {
+        fn merge(context: run.Place, into: run.Place, from: run.Place) -> void {
             unsafe {
-                const total = @ptrFromInt(*A, into)
-                total.* = @ptrFromInt(*const State, context).*.combine(total.*, @ptrFromInt(*const A, from).*)
+                const total = @ptrFromInt(*A, @intFromEnum(into))
+                total.* = @ptrFromInt(*const State, @intFromEnum(context)).*.combine(total.*, @ptrFromInt(*const A, @intFromEnum(from)).*)
             }
         }
     }

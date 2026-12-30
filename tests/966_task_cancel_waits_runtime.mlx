@@ -1,0 +1,455 @@
+// Waits in the kernel in tasks of std.task, by std's own calls, that the
+// scope's cancel ends (docs/internals/threads/SMART-RUNTIME.md 2.6, 7.2:
+// task_cancel_nested and task_cancel_cleanup_io; spec/04-stdlib/task.xml,
+// Waiting):
+//   - a task that accepts, receives, waits for a socket or for a set of
+//     them, for a pipe, for a full pipe, sleeps, or asks a name server that
+//     does not answer, ends when its sibling fails, and the scope's answer
+//     is the sibling's error;
+//   - the same through a scope and a parallel loop in the task, and by the
+//     scope's deadline;
+//   - what the call itself says when it was ended: ECANCELED, false, no
+//     socket ready, Lookup.cancelled;
+//   - a task that was told writes what it still has to in its `defer`, and
+//     a loop in its cleanup is a whole one;
+//   - every worker in such a wait, and more: the task that all of them wait
+//     for runs, on the pool of one thread too;
+//   - without a cancel nothing is lost: a megabyte each way between tasks;
+//   - a child process waited for in a task: its end, though the scope was
+//     cancelled meanwhile.
+// Exits 13; a wait that nobody ends is killed by an alarm.
+const std = @import("std")
+const task = @import("std.task")
+const crash = @import("std.crash")
+const leaks = @import("std.leaks")
+const net = @import("std.net")
+const poll = @import("std.net.poll")
+const dns = @import("std.net.dns")
+const spawn = @import("std.spawn")
+
+const Failure = error { Broken, Wrong }
+
+const BOUND: usize = 3000000000
+
+fn clock() -> usize { return std.time.monotonicNanoseconds() }
+
+fn number(outcome: !u32) -> u32 {
+    match outcome {
+        Failure.Broken => { return 101 }
+        Failure.Wrong => { return 102 }
+        task.Error.Cancelled => { return 104 }
+        else => { return 100 }
+    }
+}
+
+// What the waits are for: none of these ever comes.
+const Ends = struct {
+    listener: isize
+    quiet: isize                // a connection nobody sends on
+    other: isize                // its other end
+    pipe: std.fs.Pipe           // empty
+    full: std.fs.Pipe           // full
+    mute: isize                 // a datagram socket's port that answers nobody
+    server: net.Address         // its address
+}
+
+const WAYS: usize = 8
+
+// One of them: what the call says once it is ended, 1 for as it is to.
+fn waits(way: usize, ends: *const Ends) -> !u32 {
+    var peer: net.Address = undefined
+    var bytes: [8]u8 = undefined
+    if way == 0 { return if net.accept(ends.*.listener, &peer) == net.ECANCELED { 1 } else { 2 } }
+    if way == 1 { return if net.receive(ends.*.quiet, &bytes, 8) == net.ECANCELED { 1 } else { 2 } }
+    if way == 2 { return if net.readable(ends.*.quiet, -1) { 2 } else { 1 } }
+    if way == 3 {
+        var set: poll.Set = undefined
+        if !poll.init(&set, std.heap.allocator()) { return 3 }
+        _ = set.add(ends.*.quiet, true, false)
+        _ = set.add(ends.*.listener, true, false)
+        const count = set.wait(-1)
+        poll.free(&set)
+        return if count == 0 { 1 } else { 2 }
+    }
+    if way == 4 {
+        _ = try task.ready(ends.*.pipe.readDescriptor, false, -1)
+        return 2
+    }
+    if way == 5 {
+        _ = try task.ready(ends.*.full.writeDescriptor, true, -1)
+        return 2
+    }
+    if way == 6 {
+        try task.sleep(100000000000)
+        return 2
+    }
+    var servers: [2]net.Address = [2]net.Address{ ends.*.server, ends.*.server }
+    var found: [2]net.Address = undefined
+    var why = net.Lookup.found
+    var canonical: dns.Canonical = undefined
+    var ttl: u32 = 0
+    if dns.askServers(&servers, 2, "nobody.test", 80, &found, 2, 60000, -1, &why, &canonical, &ttl) != 0 { return 2 }
+    return if why == net.Lookup.cancelled { 1 } else { 2 }
+}
+
+// The waiter's word: it ended for the cancel, by the call's answer or by
+// the error of a typed wait.
+fn told(way: usize, ends: *const Ends) -> !void {
+    if try waits(way, ends) != 1 { return Failure.Wrong }
+    try task.checkpoint()
+    return Failure.Wrong
+}
+
+fn sibling(way: usize, given: *const Ends, pause: u64) -> !u32 {
+    const ends = given.*
+    return try task.scope(u32) |s| {
+        const waiter = s.spawn(void) { return told(way, &ends) }
+        _ = s.spawn(void) {
+            try task.sleep(pause)
+            return Failure.Broken
+        }
+        try waiter.join()
+        return 1
+    }
+}
+
+// The loop's bodies wait, in a scope of a task of the scope whose other
+// task fails.
+fn nested(given: *const Ends) -> !u32 {
+    const ends = given.*
+    return try task.scope(u32) |s| {
+        _ = s.spawn(void) {
+            try task.scope(void) |inner| {
+                _ = inner.spawn(void) {
+                    task.parallel_range(0, 6) |way| { @discardError(waits(way, &ends)) }
+                    try task.checkpoint()
+                    return Failure.Wrong
+                }
+            }
+        }
+        _ = s.spawn(void) {
+            try task.sleep(2000000)
+            return Failure.Broken
+        }
+        return 1
+    }
+}
+
+fn deadline(way: usize, given: *const Ends) -> !u32 {
+    const ends = given.*
+    var options = task.Options.default()
+    options.deadline = @intCast(u64, clock()) + 3000000
+    return try task.scopeWith(options, u32) |s| {
+        const waiter = s.spawn(void) { return told(way, &ends) }
+        const plain = s.spawn(void) { task.parallel_range(0, 4) |each| { @discardError(waits((way + each) % WAYS, &ends)) } }
+        _ = plain.wait()
+        try waiter.join()
+        return 1
+    }
+}
+
+fn closeBoth(pipe: *const std.fs.Pipe) -> void {
+    _ = std.fs.close(std.fs.File.{ .descriptor = pipe.*.readDescriptor })
+    _ = std.fs.close(std.fs.File.{ .descriptor = pipe.*.writeDescriptor })
+}
+
+const Line = struct {
+    descriptor: isize
+}
+
+fn say(line: *const Line, text: []const u8) -> void { _ = std.fs.writeAll(std.fs.File.{ .descriptor = line.*.descriptor }, text) }
+
+fn add(left: usize, right: usize) -> usize { return left + right }
+
+// A loop in a deinit that runs because its task was cancelled.
+const Squares = @noncopy(struct {
+    line: Line
+
+    pub fn deinit(self: *Self) -> void {
+        var counted: [1000]usize = undefined
+        for *each, i in counted[0..] { each.* = i }
+        const sum = task.parallel_reduce(usize, usize, counted[0..], 0, |item| { return item.* }, add)
+        if sum == 499500 { say(&self.*.line, "sum ") }
+    }
+})
+
+fn writable(line: *const Line, answer: *bool) -> !void { answer.* = try task.ready(line.*.descriptor, true, 1000) }
+
+fn has(text: []const u8, part: []const u8) -> bool {
+    var at: usize = 0
+    while at + part.length <= text.length {
+        if std.text.same(text[at..at + part.length], part) { return true }
+        at += 1
+    }
+    return false
+}
+
+fn cleanup() -> !bool {
+    const made = std.fs.makePipe()
+    if made == null { return false }
+    const pipe = made.?
+    const line = Line.{ .descriptor = pipe.writeDescriptor }
+    const answered: @shared(u32) = 0
+    try task.scope(void) |s| {
+        const waiter = s.spawn(void) {
+            defer {
+                // (The first wait after the cancel has answered; this one is
+                // whole.)
+                var can = false
+                @discardError(writable(&line, &can))
+                if can { say(&line, "deferred ") }
+            }
+            var squares = Squares.{ .line = line }
+            say(&squares.line, "begun ")
+            try task.sleep(100000000000)
+            @atomicStore(u32, &answered, 1, release)
+        }
+        if !try task.ready(pipe.readDescriptor, false, 5000) { return Failure.Wrong }
+        s.cancel()
+        say(&line, "body ")
+        if waiter.wait() != task.State.cancelled { return Failure.Wrong }
+    }
+    var bytes: [64]u8 = undefined
+    const got = std.fs.read(std.fs.File.{ .descriptor = pipe.readDescriptor }, &bytes, 64)
+    closeBoth(&pipe)
+    if got != 24 || @atomicLoad(u32, &answered, acquire) != 0 { return false }
+    const text = bytes[0..24]
+    return has(text, "begun ") && has(text, "body ") && has(text, "sum ") && has(text, "deferred ")
+}
+
+// Every thread of the pool is sent into a wait for the last task.
+fn released() -> !bool {
+    var rows = task.workerRows()
+    if rows > 40 { rows = 40 }
+    const count = if rows > 3 { rows - 2 } else { 1 }
+    const made = std.fs.makePipe()
+    if made == null { return false }
+    const pipe = made.?
+    const line = Line.{ .descriptor = pipe.writeDescriptor }
+    const ended: @shared(u32) = 0
+    try task.scope(void) |s| {
+        var each: usize = 0
+        while each < count {
+            _ = s.spawn(void) {
+                // (The one byte stays: every wait sees it.)
+                if try task.ready(pipe.readDescriptor, false, -1) { _ = @atomicRmw(u32, &ended, add, 1, acq_rel) }
+            }
+            each += 1
+        }
+        try task.sleep(300000)
+        _ = s.spawn(void) { say(&line, "x") }
+    }
+    closeBoth(&pipe)
+    return @intCast(usize, @atomicLoad(u32, &ended, acquire)) == count
+}
+
+fn byteAt(at: usize) -> u8 { return @intCast(u8, (at * 7 + at / 251) & 255) }
+
+const WHOLE: usize = 1048576
+
+fn sends(fd: isize) -> bool {
+    var piece: [10000]u8 = undefined
+    var at: usize = 0
+    while at < WHOLE {
+        const count = if WHOLE - at < 10000 { WHOLE - at } else { 10000 }
+        for *byte, i in piece[0..count] { byte.* = byteAt(at + i) }
+        if !net.send(fd, piece[0..count]) { return false }
+        at += count
+    }
+    return true
+}
+
+fn receives(fd: isize) -> bool {
+    var piece: [7000]u8 = undefined
+    var at: usize = 0
+    while at < WHOLE {
+        const got = net.receive(fd, &piece, 7000)
+        if got <= 0 { return false }
+        for byte, i in piece[0..@bitCast(usize, got)] {
+            if byte != byteAt(at + i) { return false }
+        }
+        at += @bitCast(usize, got)
+    }
+    return at == WHOLE
+}
+
+const Pair = struct {
+    here: isize
+    there: isize
+}
+
+fn pair(listener: isize, into: *Pair) -> bool {
+    var address: net.Address = undefined
+    if !net.localAddress(listener, &address) { return false }
+    into.*.here = net.connect(&address, 5000)
+    var peer: net.Address = undefined
+    into.*.there = if into.*.here < 0 { -1 } else { net.accept(listener, &peer) }
+    return into.*.there >= 0
+}
+
+fn whole(listener: isize) -> !bool {
+    var ends: Pair = undefined
+    if !pair(listener, &ends) { return false }
+    const right = try task.scope(bool) |s| {
+        const a = s.spawn(bool) { return sends(ends.here) }
+        const b = s.spawn(bool) { return sends(ends.there) }
+        const c = s.spawn(bool) { return receives(ends.here) }
+        const d = s.spawn(bool) { return receives(ends.there) }
+        return try a.join() && try b.join() && try c.join() && try d.join()
+    }
+    net.close(ends.here)
+    net.close(ends.there)
+    return right
+}
+
+// Connections made and taken by tasks, each for the other.
+fn meets(listener: isize) -> !bool {
+    var address: net.Address = undefined
+    if !net.localAddress(listener, &address) { return false }
+    return try task.scope(bool) |s| {
+        const taken = s.spawn(isize) {
+            var peer: net.Address = undefined
+            return net.accept(listener, &peer)
+        }
+        const made = s.spawn(isize) { return net.connect(&address, 5000) }
+        const there = try taken.join()
+        const here = try made.join()
+        if here < 0 || there < 0 { return false }
+        const good = net.send(here, "ab") && net.readable(there, 5000)
+        net.close(here)
+        net.close(there)
+        return good
+    }
+}
+
+// This program again, which sleeps and says 7.
+fn child() -> !bool {
+    const path = "/proc/self/exe\0"
+    const word = "child\0"
+    var arguments: [3]?[*]const u8 = [3]?[*]const u8{ path.pointer, word.pointer, null }
+    var environment: [1]?[*]const u8 = [1]?[*]const u8{ null }
+    const options = unsafe { spawn.options(path.pointer, @ptrCast([*][*]const u8, &arguments), @ptrCast([*][*]const u8, &environment)) }
+    const status: @shared(usize) = 0
+    const made = std.fs.makePipe()
+    if made == null { return false }
+    const pipe = made.?
+    const line = Line.{ .descriptor = pipe.writeDescriptor }
+    try task.scope(void) |s| {
+        const started = spawn.start(&options)
+        if !started.started() { return Failure.Wrong }
+        const waiter = s.spawn(void) {
+            say(&line, "begun")
+            @atomicStore(usize, &status, spawn.wait(started).status(), release)
+        }
+        // (A task that has not begun is dropped by a cancel.)
+        if !try task.ready(pipe.readDescriptor, false, 5000) { return Failure.Wrong }
+        try task.sleep(1000000)
+        s.cancel()
+        _ = waiter.wait()
+    }
+    closeBoth(&pipe)
+    return @atomicLoad(usize, &status, acquire) == 7
+}
+
+const linux = std.linux
+const SYS_alarm: usize = 37
+const O_NONBLOCK: usize = 2048
+
+fn open(ends: *Ends) -> bool {
+    const loop = net.ipv4(127, 0, 0, 1, 0)
+    ends.*.listener = net.listen(&loop, 8)
+    var both: Pair = undefined
+    if ends.*.listener < 0 || !pair(ends.*.listener, &both) { return false }
+    ends.*.quiet = both.here
+    ends.*.other = both.there
+    const empty = std.fs.makePipe()
+    if empty == null { return false }
+    ends.*.pipe = empty.?
+    if !linux.pipe(&ends.*.full.readDescriptor, &ends.*.full.writeDescriptor, O_NONBLOCK) { return false }
+    var bytes: [4096]u8 = undefined
+    for *byte in bytes[0..] { byte.* = 0 }
+    while std.fs.write(std.fs.File.{ .descriptor = ends.*.full.writeDescriptor }, &bytes, 4096) > 0 { }
+    ends.*.mute = linux.socket.open(linux.socket.AF_INET, linux.socket.SOCK_DGRAM | linux.socket.SOCK_CLOEXEC, 0)
+    var raw: [28]u8 = undefined
+    const length = net.sockaddr(&loop, &raw)
+    if ends.*.mute < 0 || unsafe { linux.socket.bind(ends.*.mute, @intFromPtr(&raw), length) } < 0 { return false }
+    return net.localAddress(ends.*.mute, &ends.*.server)
+}
+
+fn closeAll(ends: *Ends) -> void {
+    net.close(ends.*.listener)
+    net.close(ends.*.quiet)
+    net.close(ends.*.other)
+    net.close(ends.*.mute)
+    closeBoth(&ends.*.pipe)
+    closeBoth(&ends.*.full)
+}
+
+// Whether what begun at `start` took no longer than a cancel may.
+fn soon(start: usize) -> bool { return clock() - start < BOUND }
+
+fn check(ends: *const Ends, code: *u8) -> !void {
+    var round: usize = 0
+    while round < 40 {
+        var way: usize = 0
+        while way < WAYS {
+            var start = clock()
+            // (At every moment of the way into the wait: at once too.)
+            if number(sibling(way, ends, @intCast(u64, round * round) * 500)) != 101 || !soon(start) {
+                code.* = @intCast(u8, 20 + way)
+                return
+            }
+            start = clock()
+            if round % 8 == 0 && (number(deadline(way, ends)) != 104 || !soon(start)) {
+                code.* = @intCast(u8, 30 + way)
+                return
+            }
+            way += 1
+        }
+        const start = clock()
+        if number(nested(ends)) != 101 || !soon(start) {
+            code.* = 40
+            return
+        }
+        if !try cleanup() {
+            code.* = 41
+            return
+        }
+        if !try released() {
+            code.* = 42
+            return
+        }
+        if !try meets(ends.*.listener) {
+            code.* = 43
+            return
+        }
+        if round % 10 == 0 && !try whole(ends.*.listener) {
+            code.* = 44
+            return
+        }
+        if round % 10 == 0 && !try child() {
+            code.* = 45
+            return
+        }
+        round += 1
+    }
+    code.* = 13
+}
+
+pub fn main(arguments: [][*]const u8) -> u8 {
+    if arguments.length > 1 {
+        _ = std.time.sleepNanoseconds(20000000)
+        return 7
+    }
+    _ = unsafe { linux.syscall1(SYS_alarm, 200) }
+    _ = crash.install()
+    leaks.mark()
+    var ends: Ends = undefined
+    if !open(&ends) { return 1 }
+    var code: u8 = 99
+    @discardError(check(&ends, &code))
+    closeAll(&ends)
+    // (Under MLX_LEAK_CHECK=1; 0 without.)
+    if leaks.report() != 0 || leaks.problemCount() != 0 { return 97 }
+    return code
+}

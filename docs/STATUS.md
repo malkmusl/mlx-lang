@@ -1780,9 +1780,9 @@ text, docs/reference/stdlib.md the introduction. 2026-12-29.
 - `std.task`: `scope`, `scopeAll`, `scopeWith`, `spawn`, `Handle`,
   `parallel_for`, `parallel_for_at`, `parallel_try`, `parallel_range`,
   `parallel_reduce`, `parallel_chunks`, `parallel_map`, `checkpoint`,
-  cancelling, deadlines, `configure`, `workerIndex`. Tasks run **one
-  after another** on the thread that spawns them
-  (`std/src/task/run.mlx`); the pool of step 26 takes that file's place.
+  cancelling, deadlines, `configure`, `workerIndex`. On x86_64 tasks run
+  **at the same time**, on the pool of step 26 (below); on aarch64 one
+  after another on the thread that spawns them (`std/src/task/run.mlx`).
 - The compiler holds a task's body to a table: what crosses by copy, by
   move, by reference (MLX-E7006, MLX-E6009, MLX-W7001), and what stands
   still while tasks read it (MLX-E6008, MLX-E6007). A task's captures and
@@ -1795,9 +1795,8 @@ text, docs/reference/stdlib.md the introduction. 2026-12-29.
 - `mlx4 --report=threads FILE` lists what tasks reach, std's too.
 - `tests/run_tasks.sh` holds the fixtures.
 
-**What is not there.** Several threads at once (step 26). `Scope.thread`
-(step 22, below). std's own variables that tasks reach are listed and not
-warned of (step 23). A handle that leaves its scope is refused at
+**What is not there.** std's own variables that tasks reach are listed
+and not warned of (step 23). A handle that leaves its scope is refused at
 the user's line, and once more in std's file.
 
 ## Smart Threads, phase C: step 22, L6b with S2b (Safe Threads)
@@ -1832,15 +1831,15 @@ compiles for brixOS and has not run there.
 
 **What is not there.** Threads on aarch64 (the call is refused at compile
 time). Waits in the kernel that std makes without the raw layer are not
-ended by a cancel, and run into `stopMs`.
+ended by a cancel, and run into `stopMs`; std.net's are ended.
 
-## Smart Threads, phase C: step 26, S3, the pool itself (behind a raw interface)
+## Smart Threads, phase C: step 26, S3, the pool and `std.task` on it
 
-docs/internals/threads/SMART-THREADS.md 4.4, step 26 ("Step 26 as built,
-the pool itself"), SMART-INTERFACE.md 5.1a (the interface), 2026-12-29.
+docs/internals/threads/SMART-THREADS.md 4.4, step 26 ("Step 26 as built"),
+SMART-INTERFACE.md 5.1 and 5.1a, 2026-12-29 and 2026-12-30.
 **Run on the Linux host only**: it builds for brixOS and has not run
-there. No program uses it yet: tasks in the language come with steps 20
-to 25, whose serial `std.task` is to call it.
+there. Nebula's filters, its projection and its transforms are the first
+that use it.
 
 - `std/src/task/`: workers started on demand and retired after a second
   parked, a deque of jobs each, the park protocol, joins that help,
@@ -1850,15 +1849,20 @@ to 25, whose serial `std.task` is to call it.
 - `MLX_THREAD_CHECK=1`: debug runs (spec/04-stdlib/thread.xml).
 - A program ends when `main` returns, whatever threads it has (mlx4's
   start code calls `exit_group`).
-- `tools/check_std_task.sh` (tests 955 to 963,
-  `tests/threads/task_checks.mlx`); `tests/threads/task_costs.mlx`
+- A scope's cancel and its deadline end std.net's waits, and
+  `task.sleep` and `task.ready`; another worker runs meanwhile
+  (`std/src/sync/kernel.mlx`; spec/04-stdlib/task.xml, Waiting).
+- `tools/check_std_task.sh` (tests 955 to 969,
+  `tests/threads/task_checks.mlx`), `tests/run_tasks.sh` (the language's
+  fixtures on pools of every kind); `tests/threads/task_costs.mlx`
   measures.
 
-**What is not there.** The typed API, the ports of the video decoders and
-the splash screen, the speedup threshold with Nebula's blur (decision
-5.14), priorities and groups (step 32). std's own calls that wait in the
-kernel do not tell the pool: a cancel does not end them and no other
-worker is brought for them. The frozen objects' read-only pages of the
+**What is not there.** The ports of the video decoders and the splash
+screen, the speedup threshold with Nebula's blur (decision 5.14),
+priorities and groups (step 32). The rules of steps 23 and 25: a written
+variable that tasks reach is a warning yet (MLX-W7002), and the program
+that has one races. std.io, std.fs and `std.time.sleepNanoseconds` in a
+task do not end with its scope. The frozen objects' read-only pages of the
 debug runs.
 
 ## brixOS kernel: the graphics card's power (stage 8, RX 580)

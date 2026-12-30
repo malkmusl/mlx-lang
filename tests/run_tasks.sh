@@ -16,10 +16,19 @@
 #     says the same at -O0 and at -O3;
 #   - warned: the program compiles with exactly the expected warnings, the
 #     same at every level, and exits 13;
-#   - runs, at -O0, -O2 and -O3: compiled without a word, exit 13;
+#   - runs, at -O0, -O2 and -O3: compiled without a word, exit 13, with
+#     the pool of threads std chooses; and the one of -O2 again with one
+#     worker, with seven, held to one processor, in a debug run
+#     (MLX_THREAD_CHECK=1) and watched for blocks nobody gave back
+#     (MLX_LEAK_CHECK=1), three times each: a race shows in some runs only.
+#     It compiles without a word for brixOS, and for aarch64, where the
+#     tasks run each at its spawn (std/src/task/run.mlx);
 #   - traps, at the same levels: compiled without a word, ended by its
 #     crash report with the reason given here, and not by a status of its
 #     own;
+#   - reports: what std.crash says of a program that breaks in a task or a
+#     loop (tests/threads/task_reports.mlx): the line of the program the
+#     task was spawned at or the loop begun, by whatever thread it ran;
 #   - `--report=threads` lists the variables a task reaches in std's modules
 #     too, which no warning names;
 #   - the tag of a union is looked at in a program that runs tasks and in
@@ -153,7 +162,8 @@ built() {
     fi
 }
 
-# runs NAME: tests/threads/NAME.mlx compiles without a word and exits 13.
+# runs NAME: tests/threads/NAME.mlx compiles without a word and exits 13,
+# whatever threads run its tasks.
 runs() {
     local name=$1 level status
     for level in -O0 -O2 -O3; do
@@ -162,6 +172,67 @@ runs() {
         "$work/$name$level" || status=$?
         if [[ $status -eq 13 ]]; then pass "$name $level"; else fail "$name $level exited $status"; fi
     done
+    if [[ -x "$work/$name-O2" ]]; then on_every_pool "$name" "$work/$name-O2"; fi
+    for level in x86_64-brixos aarch64-linux; do
+        status=0
+        "$compiler" --quiet --target="$level" "$t/$name.mlx" -o "$work/other" > "$work/said" 2>&1 || status=$?
+        if [[ $status -eq 0 && ! -s "$work/said" ]]; then pass "$name for $level"; else fail "$name for $level: the compiler exited $status and said: $(cat "$work/said")"; fi
+    done
+}
+
+# on_every_pool NAME PROGRAM: PROGRAM exits 13 on pools of every kind, and
+# gives back every block of the heap: for that its main is run by another,
+# which watches the heap and asks at the end. (A clean environment:
+# std.leaks reads the first 8 KiB of it.) Two hold owners in an array or in
+# a struct without a deinit, which gives up nothing, in a task or not
+# (ownership.xml, AutomaticDeinitialization): they leave exactly those.
+left_by() {
+    case $1 in
+        owner_array_moved_into_task_runtime) echo 2 ;;
+        task_owns_moved_capture_runtime) echo 1 ;;
+        *) echo 0 ;;
+    esac
+}
+one=$(taskset -pc $$ | sed 's/.*: //; s/[,-].*//')
+on_every_pool() {
+    local name=$1 program=$2 good=1 turn how status ran left
+    left=$(left_by "$name")
+    cat > "$work/watched.mlx" <<EOF
+const crash = @import("std.crash")
+const leaks = @import("std.leaks")
+const fixture = @import("$(realpath --relative-to="$work" "$t/$name.mlx")")
+pub fn main() -> u8 {
+    _ = crash.install()
+    leaks.mark()
+    const code = fixture.main()
+    if leaks.report() != $left || leaks.problemCount() != 0 { return 97 }
+    return code
+}
+EOF
+    if ! "$compiler" --quiet -O2 "$work/watched.mlx" -o "$work/watched" > "$work/pool.out" 2>&1; then
+        fail "$name with its heap watched does not compile: $(head -c 600 "$work/pool.out")"
+        return
+    fi
+    for turn in 1 2 3; do
+        for how in MLX_TASK_WORKERS=1 MLX_TASK_WORKERS=7 one MLX_THREAD_CHECK=1 MLX_LEAK_CHECK=1; do
+            status=0
+            ran=$program
+            if [[ $how == MLX_LEAK_CHECK=1 ]]; then ran=$work/watched; fi
+            if [[ $how == one ]]; then
+                timeout 120 taskset -c "$one" "$program" > "$work/pool.out" 2>&1 || status=$?
+            else
+                timeout 120 env -i PATH="$PATH" XDG_STATE_HOME="$work/state" XDG_RUNTIME_DIR="$work/runtime" "$how" "$ran" > "$work/pool.out" 2>&1 || status=$?
+            fi
+            if [[ $status -ne 13 ]]; then
+                echo "     $how: exited $status: $(head -c 600 "$work/pool.out")"
+                good=0
+            elif [[ $how == MLX_LEAK_CHECK=1 && $left -eq 0 ]] && ! grep -q ': no leaks; ' "$work/pool.out"; then
+                echo "     $how: $(head -c 600 "$work/pool.out")"
+                good=0
+            fi
+        done
+    done
+    if [[ $good -eq 1 ]]; then pass "$name on every pool"; else fail "$name on every pool"; fi
 }
 
 # traps NAME WORDS: tests/threads/NAME.mlx compiles without a word and ends
@@ -180,6 +251,31 @@ traps() {
     done
 }
 
+# reports CASE WORDS...: tests/threads/task_reports.mlx, told CASE, ends
+# with a crash report that has every WORDS (a pattern) in a line, on pools
+# of several sizes, and says that it was in a task or a loop and that this
+# was spawned or begun at the line marked `here: CASE`.
+reports() {
+    local case=$1 level how turn words line status good
+    shift
+    line=$(grep -n "here: $case\$" "$t/task_reports.mlx" | cut -d: -f1)
+    for level in -O0 -O2; do
+        good=1
+        for how in 0 1 6 1 6; do
+            status=0
+            timeout 60 env -i XDG_STATE_HOME="$work/state" XDG_RUNTIME_DIR="$work/runtime" MLX_TASK_WORKERS="$how" "$work/task_reports$level" "$case" > "$work/said" 2>&1 || status=$?
+            [[ $status -ge 128 && $status -lt 192 ]] || { echo "     with $how workers it exited $status"; good=0; }
+            for words in '^  in a \(task\|parallel loop\)' "^  \(spawned\|begun\) at $t/task_reports.mlx:.* at $t/task_reports.mlx:$line\$" "$@"; do
+                if ! grep -q -e "$words" "$work/said"; then
+                    echo "     with $how workers it does not say '$words': $(head -c 900 "$work/said")"
+                    good=0
+                fi
+            done
+        done
+        if [[ $good -eq 1 ]]; then pass "the report of a break in a task: $case $level"; else fail "the report of a break in a task: $case $level"; fi
+    done
+}
+
 # ---------------------------------------------------------------------------
 # Scopes and tasks: results, errors, cancelling, the arena, the sugar.
 runs task_scope_sum_runtime
@@ -191,7 +287,19 @@ runs task_error_cancels_runtime
 runs task_error_handled_runtime
 runs task_cancel_before_start_runtime
 runs task_arena_runtime
+runs task_allocates_runtime
 traps task_joined_twice_trap "std.task: a task was joined that had been joined already"
+
+# ---------------------------------------------------------------------------
+# A program that breaks in a task. (An arena of 64 KiB has room for some
+# bytes less than 64 KiB of values; a worker's for 1 GiB.)
+if built task_reports -O0 && built task_reports -O2; then
+    reports task ': crashed: arithmetic exception$'
+    reports loop ': crashed: arithmetic exception$'
+    reports reduce ': crashed: arithmetic exception$'
+    reports arena "the values' arena is full: 64 KiB of values.*; in a parallel loop, which runs on a worker (an arena of 1 GiB) or on the thread whose scope or loop it is (64 KiB))$"
+    reports deep 'the stack ran out, a recursion without end?' ' tasks deep on this stack$'
+fi
 
 # ---------------------------------------------------------------------------
 # The loops, against the same work done one after another.

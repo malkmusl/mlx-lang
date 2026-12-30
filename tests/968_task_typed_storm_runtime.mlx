@@ -1,0 +1,339 @@
+// std.task's typed interface under everything at once
+// (spec/04-stdlib/task.xml): four threads that open scopes, thousands
+// each, on a pool with more workers than processors, of which some retire
+// all the time. By chance each round is one of these:
+//   - owners that move into tasks and come back as their results, joined in
+//     any order, some let go, some never joined;
+//   - scopes in tasks with loops that gather in them, and loops in those;
+//   - one task of many that fails, somewhere in a tree of scopes: its error
+//     is the answer, whatever its siblings were in the middle of;
+//   - a cancel by the body, at any moment, and a deadline that passes at
+//     any moment: a value or Cancelled, and nothing in between;
+//   - parallel_try over scopes that fail, parallel_chunks and parallel_map
+//     whose pieces open scopes.
+// Every number is right, every owner is given up exactly once, and at the
+// end no record of a task is in use. Exits 13.
+//
+//   968_task_typed_storm_runtime [ROUNDS]     (a thread's; default 4000)
+const std = @import("std")
+const task = @import("std.task")
+const crash = @import("std.crash")
+const leaks = @import("std.leaks")
+const raw = @import("std.task.raw")
+const shared = @import("std.shared")
+const owned = @import("std.owned")
+const thread = @import("std.thread")
+
+const Failure = error { Broken, Wrong }
+
+var made: @shared(u64) = 0
+var gone: @shared(u64) = 0
+
+const Token = @noncopy(struct) {
+    worth: u64
+    box: owned.Box(u64)
+
+    fn init(worth: u64) -> !Self {
+        const box = try owned.Box(u64).init(shared.heap, worth * 3)
+        _ = @atomicRmw(u64, &made, add, 1, monotonic)
+        return Self.{ .worth = worth, .box = @move(box) }
+    }
+
+    fn deinit(self: *Self) -> void {
+        // (Twice given up, or written over meanwhile: the counts differ.)
+        if self.*.box.get().* == self.*.worth * 3 { _ = @atomicRmw(u64, &gone, add, 1, monotonic) }
+        self.*.worth = 0
+        self.*.box.deinit()
+    }
+}
+
+fn next(seed: *u64) -> u64 {
+    var x = seed.*
+    x ^= x << 13
+    x ^= x >> 7
+    x ^= x << 17
+    seed.* = x
+    return x >> 8
+}
+
+fn below(seed: *u64, count: u64) -> u64 { return next(seed) % count }
+
+fn work(turns: u64) -> void {
+    var turn: u64 = 0
+    while turn < turns {
+        @pause()
+        turn += 1
+    }
+}
+
+fn number(outcome: !u64) -> u64 {
+    match outcome {
+        Failure.Broken => { return 1000000001 }
+        Failure.Wrong => { return 1000000002 }
+        task.Error.Cancelled => { return 1000000003 }
+        else => { }
+    }
+    var value: u64 = 1000000004
+    @discardError(put(outcome, &value))
+    return value
+}
+
+fn put(outcome: !u64, into: *u64) -> !void { into.* = try outcome }
+
+// ------------------------------------------------------------------ rounds
+
+fn owners(seed: u64) -> !u64 {
+    var chance = seed
+    const base = below(&chance, 1000)
+    const order = below(&chance, 3)
+    const turns = below(&chance, 400)
+    const one = try Token.init(base + 1)
+    const two = try Token.init(base + 2)
+    const three = try Token.init(base + 3)
+    const four = try Token.init(base + 4)
+    return try task.scope(u64) |s| {
+        const a = s.spawn(Token) { return @move(one) }
+        const b = s.spawn(Token) {
+            work(turns)
+            return try Token.init(two.worth * 2)
+        }
+        const c = s.spawn(u64) { return three.box.get().* }
+        _ = s.spawn(Token) { return @move(four) }
+        if order == 0 {
+            const first = try a.join()
+            const second = try b.join()
+            return first.worth + second.box.get().* + try c.join()
+        }
+        if order == 1 {
+            const last = try c.join()
+            const second = try b.join()
+            const first = try a.join()
+            return first.worth + second.box.get().* + last
+        }
+        // (The results of `a` and `b` stay with the scope.)
+        _ = a.wait()
+        return base + 1 + (base + 2) * 6 + try c.join()
+    }
+}
+
+fn ownersRight(seed: u64) -> bool {
+    var chance = seed
+    const base = below(&chance, 1000)
+    return number(owners(seed)) == base + 1 + (base + 2) * 6 + (base + 3) * 3
+}
+
+fn plus(left: u64, right: u64) -> u64 { return left + right }
+
+fn table(count: usize) -> u64 {
+    var items: [600]u64 = undefined
+    task.parallel_for_at(items[0..count]) |at, item| { item.* = @intCast(u64, at) }
+    return task.parallel_reduce(u64, u64, items[0..count], 0, |item| {
+        if item.* % 97 != 0 { return item.* }
+        // (A loop in a loop's run.)
+        var few: [7]u64 = [7]u64{ 1, 2, 3, 4, 5, 6, 7 }
+        const extra = task.parallel_reduce(u64, u64, few[0..], 0, |each| { return each.* }, plus)
+        return item.* + extra - 28
+    }, plus)
+}
+
+fn trees(levels: usize, count: usize) -> !u64 {
+    if levels == 0 { return table(count) }
+    return try task.scope(u64) |s| {
+        const left = s.spawn(u64) { return trees(levels - 1, count) }
+        const right = s.spawn(u64) { return trees(levels - 1, count) }
+        return try left.join() + try right.join()
+    }
+}
+
+fn treesRight(seed: u64) -> bool {
+    var chance = seed
+    const levels = @intCast(usize, below(&chance, 4))
+    const count = @intCast(usize, below(&chance, 600))
+    const each = if count == 0 { 0 } else { count * (count - 1) / 2 }
+    return number(trees(levels, count)) == @intCast(u64, each << @intCast(u6, levels))
+}
+
+// The task `bad` of the tree's 3^levels fails, the others work until they
+// are done or cancelled.
+fn fails(levels: usize, low: u64, high: u64, bad: u64, turns: u64) -> !u64 {
+    if levels == 0 {
+        const token = try Token.init(low)
+        if low == bad { return Failure.Broken }
+        var turn: u64 = 0
+        while turn < 20 {
+            try task.checkpoint()
+            work(turns)
+            turn += 1
+        }
+        return token.worth
+    }
+    const third = (high - low) / 3
+    return try task.scope(u64) |s| {
+        const kept = try Token.init(low)
+        const a = s.spawn(u64) { return fails(levels - 1, low, low + third, bad, turns) }
+        const b = s.spawn(u64) { return fails(levels - 1, low + third, low + 2 * third, bad, turns) }
+        _ = s.spawn(u64) { return fails(levels - 1, low + 2 * third, high, bad, turns) }
+        return try b.join() + try a.join() + kept.worth
+    }
+}
+
+fn failsRight(seed: u64) -> bool {
+    var chance = seed
+    return number(fails(3, 0, 27, below(&chance, 27), below(&chance, 60))) == 1000000001
+}
+
+fn cancels(turns: u64) -> !u64 {
+    return try task.scope(u64) |s| {
+        var each: u64 = 0
+        while each < 6 {
+            const token = try Token.init(each + 1)
+            _ = s.spawn(Token) {
+                task.parallel_range(0, 40) |at| { work(5) }
+                try task.checkpoint()
+                return @move(token)
+            }
+            each += 1
+        }
+        work(turns)
+        s.cancel()
+        return 77
+    }
+}
+
+fn late(turns: u64) -> !u64 {
+    var options = task.Options.default()
+    options.deadline = @intCast(u64, std.time.monotonicNanoseconds()) + turns * 40
+    return try task.scopeWith(options, u64) |s| {
+        const token = try Token.init(5)
+        const a = s.spawn(u64) {
+            var ones: [200]u64 = undefined
+            for *one in ones[0..] { one.* = 1 }
+            const got = task.parallel_reduce(u64, u64, ones[0..], 0, |item| {
+                work(4)
+                return item.*
+            }, plus)
+            // (The loop cut short says so at the next check.)
+            try task.checkpoint()
+            return got
+        }
+        return try a.join() + token.worth
+    }
+}
+
+fn endings(seed: u64) -> bool {
+    var chance = seed
+    if number(cancels(below(&chance, 2000))) != 77 { return false }
+    const got = number(late(below(&chance, 1000)))
+    return got == 205 || got == 1000000003
+}
+
+fn tries(bad: u64) -> !u64 {
+    var items: [90]u64 = undefined
+    for *item, at in items[0..] { item.* = @intCast(u64, at) }
+    try task.parallel_try(items[0..]) |item| {
+        const worth = item.*
+        item.* = try task.scope(u64) |s| {
+            const half = s.spawn(u64) {
+                if worth == bad { return Failure.Broken }
+                return worth * 2
+            }
+            return try half.join() + 1
+        }
+    }
+    var sum: u64 = 0
+    for item in items[0..] { sum += item }
+    return sum
+}
+
+fn maps(count: usize, size: usize) -> bool {
+    var from: [500]u32 = undefined
+    var to: [500]u32 = undefined
+    task.parallel_chunks(from[0..count], size) |first, piece| { for *item, at in piece { item.* = @intCast(u32, first + at) } }
+    const right: @shared(u32) = 0
+    task.parallel_map(from[0..count], to[0..count], size) |first, all, piece| {
+        const last = @intCast(usize, first + piece.length)
+        const sum = task.parallel_reduce(u32, u64, all[first..last], 0, |item| { return @intCast(u64, item.*) }, plus)
+        if sum == @intCast(u64, (first + last - 1) * piece.length / 2) { _ = @atomicRmw(u32, &right, add, @intCast(u32, piece.length), monotonic) }
+        for *item, at in piece { item.* = all[count - 1 - first - at] }
+    }
+    if @atomicLoad(u32, &right, acquire) != @intCast(u32, count) { return false }
+    for item, at in to[0..count] { if item != @intCast(u32, count - 1 - at) { return false } }
+    return true
+}
+
+fn loopsRight(seed: u64) -> bool {
+    var chance = seed
+    const bad = below(&chance, 180)
+    // (The sum of 2 at + 1.)
+    if number(tries(bad)) != if bad < 90 { 1000000001 } else { 8100 } { return false }
+    const count = @intCast(usize, below(&chance, 499)) + 1
+    return maps(count, @intCast(usize, below(&chance, 60)) + 1)
+}
+
+// ------------------------------------------------------------------ threads
+
+var rounds: usize = 4000
+
+const Runner = struct {
+    seed: u64
+    wrong: @shared(u32)         // the kind of the first round that was not right, plus 1
+}
+
+fn runs(argument: usize) -> void {
+    const runner = unsafe { @ptrFromInt(*Runner, argument) }
+    var seed = runner.*.seed
+    var round: usize = 0
+    while round < rounds {
+        const kind = below(&seed, 5)
+        const own = next(&seed) | 1
+        var right = false
+        if kind == 0 { right = ownersRight(own) }
+        if kind == 1 { right = treesRight(own) }
+        if kind == 2 { right = failsRight(own) }
+        if kind == 3 { right = endings(own) }
+        if kind == 4 { right = loopsRight(own) }
+        if !right {
+            @atomicStore(u32, &runner.*.wrong, @intCast(u32, kind) + 1, release)
+            return
+        }
+        round += 1
+    }
+}
+
+pub fn main(arguments: [][*]const u8) -> u8 {
+    _ = unsafe { std.linux.syscall1(37, 280) }
+    if arguments.length > 1 {
+        const text = arguments[1]
+        rounds = 0
+        var at: usize = 0
+        while text[at] >= 48 && text[at] <= 57 {
+            rounds = rounds * 10 + @intCast(usize, text[at] - 48)
+            at += 1
+        }
+    }
+    _ = crash.install()
+    leaks.mark()
+    var config = task.Config.default()
+    config.workers = 7
+    config.retireMs = 1
+    task.configure(config)
+    var runners: [4]Runner = undefined
+    var threads: [3]thread.RawThread = undefined
+    for *runner, i in runners[0..] { runner.* = Runner.{ .seed = @intCast(u64, i + 1) * 0x9E3779B97F4A7C1, .wrong = 0 } }
+    for *each, i in threads[0..] {
+        if unsafe { thread.spawnRawInto(thread.Start.default(runs, @intFromPtr(&runners[i])), each) } != thread.Spawned.started { return 1 }
+    }
+    runs(unsafe { @intFromPtr(&runners[3]) })
+    for *each in threads[0..] { each.*.join() }
+    for *runner in runners[0..] {
+        const wrong = @atomicLoad(u32, &runner.*.wrong, acquire)
+        if wrong != 0 { return @intCast(u8, 20 + wrong) }
+    }
+    if @atomicLoad(u64, &made, acquire) != @atomicLoad(u64, &gone, acquire) { return 30 }
+    var figures: raw.Figures = undefined
+    raw.figures(&figures)
+    if figures.records != 0 { return 31 }
+    // (Under MLX_LEAK_CHECK=1; 0 without.)
+    if leaks.report() != 0 || leaks.problemCount() != 0 { return 97 }
+    return 13
+}
