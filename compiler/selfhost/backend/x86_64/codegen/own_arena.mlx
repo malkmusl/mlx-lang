@@ -1,0 +1,123 @@
+// Which exports of a plugin need an arena of their own
+// (docs/reference/formats.md, Shared objects). An export makes one on
+// entry and keeps the caller's r14 and r15, which are no arena's there:
+// two system calls, or with --stack-arena a dozen instructions and a
+// store 64 KiB below the stack, a line of memory (and of the first call
+// on a thread's stack a page) nothing else uses. For a C library's
+// strlen, floor or pthread_getspecific that is most of the call.
+//
+// An export needs none when nothing it runs reads r14 or r15 or may: its
+// body and the bodies of the functions it calls make no value in the
+// arena, call through no pointer (what is called so may be a function of
+// this program, which expects the arena) and hold no @asm that takes the
+// two registers or calls anything. A call of another export asks for
+// nothing: it makes its own. Then the export's entry and end are any
+// function's, and the caller's r14 and r15 are never touched.
+//
+// What is not known to be free of the arena needs it: an opcode this
+// file does not name, a function without a body here.
+const lir_module = @import("../../../ir/lir.mlx")
+const state_module = @import("./state.mlx")
+
+const State = state_module.State
+const Opcode = lir_module.Opcode
+
+const UNKNOWN: u8 = 0
+const FREE: u8 = 1
+const NEEDS: u8 = 2
+
+// r14 and r15 in a set of registers.
+const ARENA_REGISTERS: usize = 49152
+
+// The registers a call by the System V convention loses, rax rcx rdx rsi
+// rdi r8 to r11: an @asm that writes all of them may call something.
+const CALL_REGISTERS: usize = 4039
+
+// Before the first function.
+pub fn begin(state: *State) -> void {
+    // (An overflow report calls the program's reporter from anywhere.)
+    if !state.*.plugin || state.*.overflowReports { return }
+    const lir = state.*.lir
+    const count = lir_module.symbolCount(lir)
+    state.*.arenaNeeds = state.*.allocator.alloc(count + 1, 1).?
+    const needs = state.*.arenaNeeds
+    var index: usize = 0
+    while index < count {
+        needs[index] = UNKNOWN
+        index += 1
+    }
+    const total = lir_module.instCount(lir)
+    var function = lir_module.NONE
+    index = 0
+    while index < total {
+        const instruction = lir_module.getInst(lir, index)
+        if instruction.opcode == Opcode.label && instruction.arg0 != lir_module.NONE {
+            function = instruction.arg0
+            needs[function] = FREE
+        } else if function != lir_module.NONE && !isFree(state, instruction) {
+            needs[function] = NEEDS
+        }
+        index += 1
+    }
+    // What a function calls, until nothing changes.
+    var changed = true
+    while changed {
+        changed = false
+        function = lir_module.NONE
+        index = 0
+        while index < total {
+            const instruction = lir_module.getInst(lir, index)
+            if instruction.opcode == Opcode.label {
+                if instruction.arg0 != lir_module.NONE { function = instruction.arg0 }
+            } else if instruction.opcode == Opcode.direct_call && function != lir_module.NONE && needs[function] == FREE && !callsFree(state, instruction.arg0) {
+                needs[function] = NEEDS
+                changed = true
+            }
+            index += 1
+        }
+    }
+    state.*.arenaNeedsKnown = true
+}
+
+// Whether the export whose symbol is `symbol` makes an arena.
+pub fn needed(state: *State, symbol: usize) -> bool { return !state.*.arenaNeedsKnown || state.*.arenaNeeds[symbol] != FREE }
+
+// After the last function.
+pub fn finish(state: *State) -> void {
+    if !state.*.arenaNeedsKnown { return }
+    state.*.arenaNeedsKnown = false
+    state.*.allocator.free(state.*.arenaNeeds, lir_module.symbolCount(state.*.lir) + 1, 1)
+}
+
+fn callsFree(state: *State, symbol: usize) -> bool {
+    if state.*.arenaNeeds[symbol] == FREE { return true }
+    // (Another export makes its own arena; an import is not ours to know.)
+    const flags = lir_module.getSymbol(state.*.lir, symbol).flags
+    return state.*.arenaNeeds[symbol] == NEEDS && flags & lir_module.SYMBOL_EXPORT != 0
+}
+
+// Whether an instruction leaves r14 and r15 alone, and what it calls
+// apart (direct_call) needs nothing of them.
+fn isFree(state: *State, instruction: lir_module.Inst) -> bool {
+    const op = instruction.opcode
+    if op == Opcode.alloca {
+        // (A place in the frame; without arg1 it is the arena's.)
+        return instruction.arg0 == lir_module.NONE || instruction.arg1 == 1 || instruction.arg1 == 2
+    }
+    if op == Opcode.external {
+        if !lir_module.isAssembly(state.*.lir, instruction) { return false }
+        const writes = lir_module.assemblyAt(state.*.lir, instruction.arg0).*.writes
+        return writes & ARENA_REGISTERS == 0 && writes & CALL_REGISTERS != CALL_REGISTERS
+    }
+    if op == Opcode.const_i || op == Opcode.const_f || op == Opcode.copy || op == Opcode.cast || op == Opcode.bitcast || op == Opcode.aggregate_copy { return true }
+    if op == Opcode.add || op == Opcode.sub || op == Opcode.mul || op == Opcode.div || op == Opcode.rem || op == Opcode.udiv || op == Opcode.urem { return true }
+    if op == Opcode.bit_and || op == Opcode.bit_or || op == Opcode.bit_xor || op == Opcode.shl || op == Opcode.shr || op == Opcode.popcount { return true }
+    if op == Opcode.sqrt || op == Opcode.round_float || op == Opcode.byte_mask_64 || op == Opcode.icmp || op == Opcode.fcmp || op == Opcode.extend { return true }
+    if op == Opcode.load || op == Opcode.store || op == Opcode.addr || op == Opcode.gep || op == Opcode.mem_copy || op == Opcode.global_address || op == Opcode.string_literal { return true }
+    if op == Opcode.func_sym || op == Opcode.label || op == Opcode.br || op == Opcode.condbr || op == Opcode.icmp_br || op == Opcode.direct_call || op == Opcode.syscall { return true }
+    if op == Opcode.ret || op == Opcode.ret_slice || op == Opcode.ret_error || op == Opcode.ret_error_union || op == Opcode.unreachable_inst || op == Opcode.param { return true }
+    if op == Opcode.error_test || op == Opcode.error_payload || op == Opcode.error_payload_part || op == Opcode.tuple_literal || op == Opcode.tuple_element { return true }
+    if op == Opcode.atomic_load || op == Opcode.atomic_store || op == Opcode.atomic_rmw || op == Opcode.cmpxchg || op == Opcode.fence || op == Opcode.pause || op == Opcode.dead { return true }
+    if op == Opcode.thread_pointer || op == Opcode.frame_address || op == Opcode.cycles { return true }
+    return false
+}
