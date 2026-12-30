@@ -350,6 +350,38 @@ refused e7006_map_nonplain
 refused e7006_borrow_inside_extent
 refused e7006_view_with_scope
 refused e6008_view_with_scope
+# (A program's own module at a path that ends as std.task's does, with a
+# sealed type of its own that comes first, hides no scope.)
+mkdir -p "$work/second/std/src"
+cat > "$work/second/std/src/task.mlx" <<'EOF'
+pub const First = @sealed(@noncopy(struct) { n: u64
+    fn deinit(self: *Self) -> void { } })
+EOF
+cat > "$work/second/main.mlx" <<'EOF'
+const own = @import("./std/src/task.mlx")
+const First = own.First
+const task = @import("std.task")
+const sync = @import("std.sync")
+const shared = @import("std.shared")
+fn reads(s: *const task.Scope, p: @immutable(*const u64)) -> void { _ = s.spawn(u64) { return p.* } }
+fn run() -> !void {
+    try task.scope(void) |s| {
+        const frozen = try sync.freeze(u64, shared.heap, 5)
+        reads(s, frozen.get())
+    }
+}
+pub fn main() -> u8 {
+    @discardError(run())
+    return 0
+}
+EOF
+if "$compiler" --quiet "$work/second/main.mlx" -o "$work/refused" > "$work/said" 2>&1; then
+    fail "a second module std/src/task.mlx hides std.task's scope"
+elif grep -qF 'main.mlx:10:25: error: MLX-E7006: a view of `frozen` cannot be given to a function along with the scope' "$work/said"; then
+    pass "a second module std/src/task.mlx hides no scope"
+else
+    fail "a second module std/src/task.mlx: the compiler said: $(cat "$work/said")"
+fi
 refused e7013_scope_literal
 
 # ---------------------------------------------------------------------------

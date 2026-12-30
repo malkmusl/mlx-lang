@@ -359,11 +359,18 @@ pub const Failure = enum(u8) {
     // written when the program starts, it would be the main thread's
     // instance, for every thread.
     thread_local_global_address,
+    // `&x` or `x = value` where x has no storage of its own (NO_PLACE,
+    // MLX-E4001): the address was a register's leftover, the store was
+    // dropped.
+    no_place,
     // A rule of the memory classes broken in a body sema did not read (a
     // generic function's): sema/classes.mlx said it there, with its code.
     class_rule
     global_initializer
 }
+
+// What Failure.no_place says.
+pub const NO_PLACE: []const u8 = "this is a value and no place: it has no address and nothing is stored there (a computed value; the `length` and the `pointer` of a slice, which are written with the whole slice; an array's `length`; a field of a packed struct, whose address is not one)"
 
 // Binding.constantTag of a constant whose value is a fault (an overflow):
 // constantInteger holds its reason, constantTypeId its type.
@@ -3067,10 +3074,13 @@ fn pushBindingComponents(builder: *LirBuilder, name_ptr: [*]const u8, name_len: 
         .inMemory = in_memory,
         .directValue = false,
         .dropFlagAddress = lir.NONE,
-        .frameStorage = false,
+        // (The structs of a tuple or an error union that is a block in the
+        // frame lie in the block: a `return` copies them out.)
+        .frameStorage = in_memory && heldWords(builder, type_id) != 0,
         .highZero = false,
         .captureMode = 0,
     }
+    if binding.frameStorage { builder.*.frameStorageCount += 1 }
     unsafe { const appended = vector.Vector.appendAt(bindingsPointer(builder), @ptrCast([*]const u8, &binding)) }
 }
 
@@ -5495,6 +5505,15 @@ fn lowerAsErrorUnion(builder: *LirBuilder, node_index: usize, wanted: usize) -> 
     return errorUnionOf(builder, value, failed, wanted)
 }
 
+// `value` of the type `given`, an error union, an error or a payload, as
+// the error union `wanted`.
+fn asErrorUnion(builder: *LirBuilder, value: usize, given: usize, wanted: usize) -> usize {
+    if isErrorUnionType(builder, given) { return errorUnionAs(builder, value, given, wanted) }
+    if types_store.Store.get(builder.*.typeStore, given).*.kind == types_store.Kind.error_set { return errorUnionOf(builder, value, true, wanted) }
+    const payload_type = types_store.Store.get(builder.*.typeStore, wanted).*.rhs
+    return errorUnionOf(builder, widenToType(builder, narrowFloat(builder, value, payload_type), payload_type), false, wanted)
+}
+
 // `value`, an error union `given`, as the error union `wanted`: itself
 // when their words are the same (sameWords), else (an `E!u8` where an
 // `E!?u8` is taken) its error, or its payload as the wanted one.
@@ -5523,8 +5542,8 @@ fn errorUnionAs(builder: *LirBuilder, value: usize, given: usize, wanted: usize)
 
 // Whether the words of a `given` are those a `wanted` has: false where
 // `wanted`, or a part of it, has a tag or a word more (`?u8` for a u8,
-// `(?u8, u8)` for a `(u8, u8)`), true where only what a word means differs
-// (`?*const T` for a `?*T`), and where nothing is known.
+// `(?u8, u8)` or `(E!u8, u8)` for a `(u8, u8)`), true where only what a
+// word means differs (`?*const T` for a `?*T`), and where nothing is known.
 fn sameWords(builder: *LirBuilder, given: usize, wanted: usize) -> bool {
     if given == wanted || given == 0 || wanted == 0 || given >= builder.*.typeStore.*.types.*.length || wanted >= builder.*.typeStore.*.types.*.length { return true }
     if isTaggedOptional(builder, wanted) { return isTaggedOptional(builder, given) && sameWords(builder, optionalPayloadType(builder, given), optionalPayloadType(builder, wanted)) }
@@ -5532,7 +5551,7 @@ fn sameWords(builder: *LirBuilder, given: usize, wanted: usize) -> bool {
     if isOptionalSlice(builder, wanted) { return typeWordCount(builder, given) == 2 }
     const source = types_store.Store.get(builder.*.typeStore, given)
     const target = types_store.Store.get(builder.*.typeStore, wanted)
-    if target.*.kind == types_store.Kind.error_union { return source.*.kind != types_store.Kind.error_union || sameWords(builder, source.*.rhs, target.*.rhs) }
+    if target.*.kind == types_store.Kind.error_union { return source.*.kind == types_store.Kind.error_union && sameWords(builder, source.*.rhs, target.*.rhs) }
     if source.*.kind != types_store.Kind.tuple || target.*.kind != types_store.Kind.tuple || source.*.extraLength != target.*.extraLength { return true }
     var element: usize = 0
     while element < source.*.extraLength {
@@ -5750,7 +5769,8 @@ fn tupleAs(builder: *LirBuilder, value: usize, source_id: usize, type_id: usize)
     while element < count {
         const given = types_store.Store.extraAt(builder.*.typeStore, types_store.Store.get(builder.*.typeStore, source_id).*.extraStart + element)
         const wanted = types_store.Store.extraAt(builder.*.typeStore, types_store.Store.get(builder.*.typeStore, type_id).*.extraStart + element)
-        const placed = widenToType(builder, narrowFloat(builder, lowerFlatTupleField(builder, value, given, given_word), wanted), wanted)
+        const field = lowerFlatTupleField(builder, value, given, given_word)
+        const placed = if isErrorUnionType(builder, wanted) { asErrorUnion(builder, field, given, wanted) } else { widenToType(builder, narrowFloat(builder, field, wanted), wanted) }
         const element_words = typeWordCount(builder, wanted)
         var component: usize = 0
         while component < element_words {
@@ -10799,6 +10819,7 @@ fn lowerBinaryOp(builder: *LirBuilder, node_index: usize) -> usize {
             if isUncheckedBody(builder) && target_node.tag == ast.Tag.identifier && !nameDeclared(builder, target_node.mainToken) {
                 recordFailureDetail(builder, target_node.mainToken, Failure.name_unknown, target_node.mainToken, 0, 0)
             }
+            recordFailure(builder, target_node.mainToken, Failure.no_place)
             return lir.NONE
         }
         const target_type = expressionType(builder, n.lhs)
@@ -11823,11 +11844,16 @@ const ResultPlace = struct {
     second: usize
     others: usize
     words: usize
+    // Whether each word after the second has a slot of its own, `others`
+    // the third's and the rest behind it. The one place for all of them
+    // has an address that is worked out where it is made: a loop's breaks
+    // come from blocks none of which runs before all the others.
+    apart: bool
 }
 
 fn resultPlace(builder: *LirBuilder, type_id: usize) -> ResultPlace {
     const first = lir.addInst(builder.*.lir, lir.initInst(lir.Opcode.alloca, lir.NONE))
-    var place = ResultPlace.{ .first = first, .second = lir.NONE, .others = lir.NONE, .words = typeWordCount(builder, type_id) }
+    var place = ResultPlace.{ .first = first, .second = lir.NONE, .others = lir.NONE, .words = typeWordCount(builder, type_id), .apart = false }
     addResultSlots(builder, &place)
     return place
 }
@@ -11836,9 +11862,24 @@ fn resultPlace(builder: *LirBuilder, type_id: usize) -> ResultPlace {
 fn addResultSlots(builder: *LirBuilder, place: *ResultPlace) -> void {
     if place.*.words > 1 { place.*.second = lir.addInst(builder.*.lir, lir.initInst(lir.Opcode.alloca, lir.NONE)) }
     if place.*.words <= 2 { return }
+    if place.*.apart {
+        place.*.others = lir.addInst(builder.*.lir, lir.initInst(lir.Opcode.alloca, lir.NONE))
+        var word: usize = 3
+        while word < place.*.words {
+            lir.addInst(builder.*.lir, lir.initInst(lir.Opcode.alloca, lir.NONE))
+            word += 1
+        }
+        return
+    }
     var allocation = lir.initInst(lir.Opcode.alloca, lir.NONE)
     allocation.arg0 = (place.*.words - 2) * 8
     place.*.others = lir.addInst(builder.*.lir, allocation)
+}
+
+// The address of the word `word` (not the first).
+fn resultWord(builder: *LirBuilder, place: ResultPlace, word: usize) -> usize {
+    if word == 1 { return place.second }
+    return if place.apart { place.others + word - 2 } else { pieceAddress(builder, place.others, (word - 2) * 8) }
 }
 
 // Stores a branch's, an arm's or a break's value, whose first word is `width` bytes.
@@ -11855,7 +11896,7 @@ fn storeResult(builder: *LirBuilder, place: ResultPlace, value: usize, width: us
         extract.arg1 = word
         var word_store = lir.initInst(lir.Opcode.store, lir.NONE)
         word_store.arg1 = lir.addInst(builder.*.lir, extract)
-        word_store.arg0 = if word == 1 { place.second } else { pieceAddress(builder, place.others, (word - 2) * 8) }
+        word_store.arg0 = resultWord(builder, place, word)
         word_store.arg2 = 8
         lir.addInst(builder.*.lir, word_store)
         word += 1
@@ -11881,7 +11922,7 @@ fn loadResult(builder: *LirBuilder, place: ResultPlace, type_id: usize) -> usize
     word = 1
     while word < place.words {
         var word_load = lir.initInst(lir.Opcode.load, lir.NONE)
-        word_load.arg0 = if word == 1 { place.second } else { pieceAddress(builder, place.others, (word - 2) * 8) }
+        word_load.arg0 = resultWord(builder, place, word)
         word_load.arg1 = 8
         lir.setExtra(builder.*.lir, extra_start + word, lir.addInst(builder.*.lir, word_load))
         word += 1
@@ -11972,7 +12013,7 @@ fn loopValueType(builder: *LirBuilder, wanted: usize, first: usize) -> usize {
 // Each value a `break` gave, from `first` on, made a `type_id` in the
 // break's block and stored as the loop's.
 fn finishBreaks(builder: *LirBuilder, first: usize, result_address: usize, type_id: usize) -> ResultPlace {
-    var place = ResultPlace.{ .first = result_address, .second = lir.NONE, .others = lir.NONE, .words = typeWordCount(builder, type_id) }
+    var place = ResultPlace.{ .first = result_address, .second = lir.NONE, .others = lir.NONE, .words = typeWordCount(builder, type_id), .apart = true }
     var index = first
     while index != lir.NONE {
         const entry = loopBreakAt(builder, index).*
@@ -12412,18 +12453,33 @@ fn ownedAggregate(builder: *LirBuilder, value: usize, value_node: usize, type_id
     return copyAggregate(builder, value, type_id, false)
 }
 
-// Whether the value `node_index` produces may be, or point into, a `const`
+// Whether anything may hold an address into a local's frame storage: the
+// local's address is taken (`const p = &pair`).
+fn frameIsPointedInto(builder: *LirBuilder) -> bool {
+    var index = builder.*.bindingFloor
+    while index < builder.*.bindings.*.length {
+        var binding: Binding = undefined
+        unsafe { binding = @ptrCast(*Binding, vector.Vector.at(builder.*.bindings.*, index)).* }
+        if binding.frameStorage && (binding.inMemory || addressTakenInModule(builder, binding.namePointer, binding.nameLength)) { return true }
+        index += 1
+    }
+    return false
+}
+
+// Whether the value `node_index` produces may be, or point into, a
 // local's frame storage: the local itself; a field, element or slice of
-// it; what a call given one of those returns (a callee may return its
-// parameter's storage); or something not inspected here, such as an `if`
-// or `match` expression. Literals and calls without such arguments cannot.
+// it; what an address that may lead there leads to (`p.*`); what a call
+// given one of those returns (a callee may return its parameter's
+// storage); or something not inspected here, such as an `if` or `match`
+// expression. Literals and calls without such arguments cannot.
 fn mayReferenceFrameStorage(builder: *LirBuilder, node_index: usize) -> bool {
     if node_index == ast.NONE { return false }
     const nodes = getNodes(builder)
     const node = ast_store.Store.get(nodes, node_index)
     if node.tag == ast.Tag.identifier {
         const binding = findBindingRecord(builder, tokenPointer(builder, node.mainToken), tokenLength(builder, node.mainToken))
-        return @intFromPtr(binding) != 0 && binding.*.frameStorage
+        if @intFromPtr(binding) == 0 { return false }
+        return binding.*.frameStorage || (binding.*.typeId != 0 && binding.*.typeId != lir.NONE && borrow_types.holdsAddress(builder.*.typeStore, binding.*.typeId) && frameIsPointedInto(builder))
     }
     if node.tag == ast.Tag.field_expression || node.tag == ast.Tag.index_expression || node.tag == ast.Tag.slice_expression || node.tag == ast.Tag.unary_expression {
         return mayReferenceFrameStorage(builder, node.lhs)
@@ -12445,15 +12501,19 @@ fn mayReferenceFrameStorage(builder: *LirBuilder, node_index: usize) -> bool {
         node.tag != ast.Tag.byte_string_literal && node.tag != ast.Tag.character_literal && node.tag != ast.Tag.boolean_literal && node.tag != ast.Tag.null_literal
 }
 
-// The identifier a field, element or slice path starts from, when it names
-// a `const` local held in the frame; else ast.NONE.
+// The struct, union or array in the frame that a field, element or slice
+// path leads into: the local it starts from, or the element of a tuple that
+// lies in that local (`pair.1` of `pair.1[2..]`); ast.NONE when the path
+// starts from no local held in the frame.
 fn frameStorageRoot(builder: *LirBuilder, node_index: usize) -> usize {
     var current = node_index
+    var place = ast.NONE
     while current != ast.NONE {
         const node = ast_store.Store.get(getNodes(builder), current)
+        if aggregate_copy.isMemoryType(builder.*.typeStore, expressionType(builder, current)) { place = current }
         if node.tag == ast.Tag.identifier {
             const binding = findBindingRecord(builder, tokenPointer(builder, node.mainToken), tokenLength(builder, node.mainToken))
-            return if @intFromPtr(binding) != 0 && binding.*.frameStorage { current } else { ast.NONE }
+            return if @intFromPtr(binding) != 0 && binding.*.frameStorage { place } else { ast.NONE }
         }
         if node.tag != ast.Tag.field_expression && node.tag != ast.Tag.index_expression && node.tag != ast.Tag.slice_expression { return ast.NONE }
         current = node.lhs
@@ -12487,10 +12547,8 @@ fn returnedValue(builder: *LirBuilder, value_node: usize, value: usize, returned
     if base_type == 0 || types_store.Store.get(builder.*.typeStore, base_type).*.kind != types_store.Kind.array { return value }
     const root_node = frameStorageRoot(builder, value_node)
     if root_node == ast.NONE { return value }
-    const root = ast_store.Store.get(getNodes(builder), root_node)
-    const binding = findBindingRecord(builder, tokenPointer(builder, root.mainToken), tokenLength(builder, root.mainToken))
     const base = lowerNode(builder, root_node)
-    const copy = copyAggregate(builder, base, binding.*.typeId, false)
+    const copy = copyAggregate(builder, base, expressionType(builder, root_node), false)
     var pointer_extract = lir.initInst(lir.Opcode.tuple_element, lir.NONE)
     pointer_extract.arg0 = value
     pointer_extract.arg1 = 0
@@ -12845,7 +12903,11 @@ fn lowerUnary(builder: *LirBuilder, node_index: usize) -> usize {
     const kind = tokenKind(builder, n.mainToken)
     builder.*.operatorToken = n.mainToken
     if kind == lexer.Kind.ampersand && classes.isLifted(getNodes(builder), node_index) { return lowerStaticAddress(builder, node_index, n.lhs) }
-    if kind == lexer.Kind.ampersand { return lowerAddressOf(builder, n.lhs) }
+    if kind == lexer.Kind.ampersand {
+        const address = lowerAddressOf(builder, n.lhs)
+        if address == lir.NONE { recordFailure(builder, n.mainToken, Failure.no_place) }
+        return address
+    }
     const operand = lowerNode(builder, n.lhs)
     if kind == lexer.Kind.dot_question { return lowerOptionalUnwrap(builder, n.lhs, operand) }
     if kind == lexer.Kind.keyword_try { return lowerTry(builder, node_index, operand) }
