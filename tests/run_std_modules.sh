@@ -144,6 +144,9 @@
 #                                       alpha, animation (demuxer), rows
 #                                       done incrementally, damage; the
 #                                       encoder's round trip
+#   tests/368_gif_decode_runtime.mlx    std.gif: frames in every order,
+#                                       against a plain compositor; damage;
+#                                       files still coming
 #   tests/370_http_headers_runtime.mlx  std.http.headers (libsoup's header
 #                                       lists, q-values and parameters)
 #   tests/371_http_protocol_runtime.mlx
@@ -802,6 +805,7 @@ run 366_jpeg_decode_runtime "JPEG images (4:2:0, progressive 4:2:2, grey, CMYK, 
 run 841_image_words_runtime "PNG, JPEG and WebP: the size from a file's first bytes, premultiplied words whole and at 1/2, 1/4 and 1/8, a file cut short, an animation's frames one at a time"
 run 661_jpeg_saved_markers_runtime "100000 empty APP1 segments saved, all of them in order, in well under two seconds of processor time; the list afresh after a reset"
 run 367_webp_decode_runtime "WebP images (lossy, lossless, alpha, animated) decoded as libwebp decodes them; incremental rows; damage; encoding"
+run 368_gif_decode_runtime "GIF pictures and animations: every frame as a plain compositor makes it, in order, backwards and after a rest; files cut short and still coming; full tables, strings that hold themselves"
 run 930_webp_transform_ranges_runtime "VP8's inverse transforms against libwebp's plain ones on coefficients of every size a file can ask for"
 run 370_http_headers_runtime "HTTP header lists, q-values, parameters (RFC 5987) read and written as libsoup does"
 run 371_http_protocol_runtime "WebSocket keys, frames, masks and UTF-8; chunk sizes; public suffixes; MIME sniffing"
