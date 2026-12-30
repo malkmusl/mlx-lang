@@ -4,6 +4,8 @@
 #   - crashes kept by tests/support/crash_report.mlx (crashed three ways);
 #   - profiles of mlx-observatory itself (its command line) under mlx-profile;
 #   - built programs (mlx-observatory, mlx-lsp, polaris) for the machine code;
+#   - a program that runs with its tasks watched and stands still
+#     (tests/990_task_watch_runtime.mlx) for its threads;
 #   - the Git history (blame, and the workarounds of the last 20 commits).
 # The app plays a demo script (MLX_CODEMAP_DEMO, see runDemo in
 # projects/observatory/main.mlx) under tools/wayland-test-host, drawn on
@@ -38,6 +40,7 @@ say "building"
 "$compiler" --quiet tools/profile/main.mlx -o "$work/mlx-profile"
 "$compiler" --quiet tools/wayland-test-host/main.mlx -o "$work/test-host"
 "$compiler" --quiet tests/support/crash_report.mlx -o "$work/crashy"
+"$compiler" --quiet tests/990_task_watch_runtime.mlx -o "$work/kitchen"
 xkbcli compile-keymap --layout us > "$work/us.xkb"
 
 say "crashes, profiles, history"
@@ -294,6 +297,16 @@ shot map-after-editor
 quit
 DEMO
 
+cat > "$work/threads.demo" <<'DEMO'
+settle
+metric tasks
+finding threads
+wait 2500
+settle
+shot threads
+quit
+DEMO
+
 run_demo() {
     local name=$1
     local runtime
@@ -302,17 +315,32 @@ run_demo() {
     XDG_RUNTIME_DIR=$runtime "$work/test-host" host-shots "$work/us.xkb" "$work/hold.script" > "$work/host-$name.log" 2>&1 &
     local host=$!
     for _ in $(seq 1 50); do [[ -S "$runtime/host-shots" ]] && break; sleep 0.1; done
+    # The program whose threads are shown says on descriptor 41 when all of
+    # them stand, and goes on when it hears something on 40.
+    local kitchen=
+    if [[ "$name" == threads ]]; then
+        mkfifo "$work/go" "$work/said"
+        exec 6<> "$work/go" 7<> "$work/said"
+        XDG_RUNTIME_DIR=$runtime MLX_TASKS=1 "$work/kitchen" program 40<&6 41>&7 6<&- 7<&- > /dev/null &
+        kitchen=$!
+        read -r -N 1 -t 20 _ <&7
+    fi
     env -i PATH="$PATH" HOME="$home" XDG_RUNTIME_DIR="$runtime" WAYLAND_DISPLAY=host-shots \
         VK_DRIVER_FILES="${VK_DRIVER_FILES:-/usr/share/vulkan/icd.d/lvp_icd.json}" LANG=en_US.UTF-8 MLX_CODEMAP_TRACE=1 MLX_CODEMAP_BINARIES="$work/bin" \
         MLX_CODEMAP_DEMO="$work/$name.demo" MLX_CODEMAP_DEMO_OUT="$work/frames" \
         timeout 900 "$work/bin/mlx-observatory" "$repo_root" > "$work/app-$name.log" 2>&1 || { cat "$work/app-$name.log" >&2; exit 1; }
+    if [[ -n "$kitchen" ]]; then
+        printf A >&6
+        wait "$kitchen" || true
+        exec 6<&- 7<&-
+    fi
     kill "$host" 2> /dev/null || true
     wait "$host" 2> /dev/null || true
     rm -rf -- "$runtime"
 }
 
-# MLX_SHOTS_ONLY=editor (tour, features): only that part.
-for part in tour features editor; do
+# MLX_SHOTS_ONLY=editor (tour, features, threads): only that part.
+for part in tour features editor threads; do
     [[ -z "${MLX_SHOTS_ONLY:-}" || "$MLX_SHOTS_ONLY" == "$part" ]] || continue
     say "the $part"
     run_demo "$part"

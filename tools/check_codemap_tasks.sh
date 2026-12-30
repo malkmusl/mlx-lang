@@ -13,6 +13,10 @@
 #
 #   tools/check_codemap_tasks.sh [compiler]
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early, and after it the pipe
+# read to its end: the writer is not killed by SIGPIPE, which pipefail would
+# take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
@@ -62,7 +66,7 @@ look() { "$work/codemap" -C "$repo_root" tasks "$@" >"$work/said.txt" || fail "m
 says() {
   local at=0 found
   for pattern in "$@"; do
-    found=$(tail -n +$((at + 1)) "$work/said.txt" | grep -n -m 1 -E -- "$pattern" | cut -d: -f1) || true
+    found=$(tail -n +$((at + 1)) "$work/said.txt" | to_end grep -n -m 1 -E -- "$pattern" | cut -d: -f1) || true
     [[ -n "$found" ]] || fail "not said (in its place): $pattern" "$work/said.txt"
     at=$((at + found))
   done
