@@ -1,0 +1,317 @@
+// The blocks that end a function's run (they end in unreachable: a call
+// of a function that does not return, an assertion's crash) put behind
+// the function's other code (sinkCold).
+//
+// A check `if (index >= size) crash();` is lowered as the branch, the
+// block of the crash, then the code that goes on, which the branch jumps
+// to. The code that goes on is reached by one branch, but not from the
+// code right before it, so it starts a block of its own to everything
+// that works a block at a time: the backend's cache of registers gives
+// its values up there, and the register assignment takes every value
+// read beyond it for one that lives across blocks (registers.mlx,
+// markCrossBlockValues), which needs a register of its own or a slot of
+// the frame. With the crash's block behind the function's code, the
+// code that goes on follows its branch: the same block to both
+// (joinsPrevious), and the branch falls through where it jumped.
+//
+// The LIR names a value by its instruction's index, so moving a block
+// renumbers: every operand (operands.mlx's list of what an instruction
+// reads), the comparison of an icmp_br, and the instructions' sources go
+// along. A block is moved only when the move is sure to change nothing
+// else: it starts at a block label that the instruction before does not
+// fall into, holds no other label, ends in unreachable_inst, and no
+// instruction outside of it reads a value made in it (so every value is
+// still made before it is read). The blocks keep their order among
+// themselves. A function whose other code does not end in a branch, a
+// return or unreachable is left as it is (its end would fall into the
+// first block moved).
+const allocator_module = @import("../../../std/bootstrap/allocator.mlx")
+const lir = @import("./lir.mlx")
+const operands = @import("./operands.mlx")
+const control_flow_dce = @import("./control_flow_dce.mlx")
+
+// Per instruction, while the pass works.
+const HOT: usize = 0
+const COLD: usize = 1
+
+// How many blocks the last run moved (a client's trace).
+pub var lastMoved: usize = 0 // (per run)
+
+fn isFunctionLabel(inst: lir.Inst) -> bool {
+    return inst.opcode == lir.Opcode.label && inst.arg0 != lir.NONE
+}
+
+// The last instruction before `index` (down to `floor`) that is not
+// dead, NONE when there is none.
+fn before(ir: *lir.Lir, index: usize, floor: usize) -> usize {
+    var at = index
+    while at > floor {
+        at -= 1
+        if lir.getInst(ir, at).opcode != lir.Opcode.dead { return at }
+    }
+    return lir.NONE
+}
+
+// Marks the blocks of [start, end) that may move: marks[i] = COLD for
+// their instructions. Returns how many.
+fn markBlocks(ir: *lir.Lir, marks: [*]usize, start: usize, end: usize) -> usize {
+    var found: usize = 0
+    var index = start
+    while index < end {
+        const inst = lir.getInst(ir, index)
+        if inst.opcode != lir.Opcode.label || inst.arg0 != lir.NONE || inst.arg1 == lir.NONE {
+            index += 1
+            continue
+        }
+        // The block: to the next label or the function's end.
+        var stop = index + 1
+        while stop < end && lir.getInst(ir, stop).opcode != lir.Opcode.label { stop += 1 }
+        const last = before(ir, stop, index)
+        const previous = before(ir, index, start)
+        if last != lir.NONE && lir.getInst(ir, last).opcode == lir.Opcode.unreachable_inst && previous != lir.NONE && control_flow_dce.isTerminator(lir.getInst(ir, previous).opcode) {
+            var at = index
+            while at < stop {
+                marks[at] = COLD
+                at += 1
+            }
+            found += 1
+        }
+        index = stop
+    }
+    return found
+}
+
+// Takes the mark from the block around `index`.
+fn keepBlock(ir: *lir.Lir, marks: [*]usize, index: usize, start: usize, end: usize) -> void {
+    var first = index
+    while first > start && marks[first - 1] == COLD && lir.getInst(ir, first).opcode != lir.Opcode.label { first -= 1 }
+    var at = first
+    marks[at] = HOT
+    at += 1
+    while at < end && marks[at] == COLD && lir.getInst(ir, at).opcode != lir.Opcode.label {
+        marks[at] = HOT
+        at += 1
+    }
+}
+
+// The marked blocks a value of which an instruction outside reads are
+// kept where they are (readers: scratch, per instruction). Until none is
+// left: a block kept is outside to the others.
+fn keepRead(ir: *lir.Lir, marks: [*]usize, readers: [*]usize, start: usize, end: usize, count: usize) -> void {
+    var changed = true
+    while changed {
+        changed = false
+        var index = start
+        while index < end {
+            readers[index] = lir.NONE
+            index += 1
+        }
+        index = start
+        while index < end {
+            if marks[index] == HOT {
+                const inst = lir.getInst(ir, index)
+                operands.visit(ir, index, inst, readers, count, operands.LAST)
+                // (The comparison an icmp_br stands for.)
+                if inst.opcode == lir.Opcode.icmp_br && inst.arg0 < count { readers[inst.arg0] = index }
+            }
+            index += 1
+        }
+        index = start
+        while index < end {
+            if marks[index] == COLD && readers[index] != lir.NONE {
+                keepBlock(ir, marks, index, start, end)
+                changed = true
+            }
+            index += 1
+        }
+    }
+}
+
+// (A function reads its own values only: [start, end) is mapped.)
+var mapStart: usize = 0 // (per run)
+var mapEnd: usize = 0 // (per run)
+
+fn mapped(map: [*]usize, value: usize, count: usize) -> usize {
+    if value == lir.NONE || value >= count || value < mapStart || value >= mapEnd { return value }
+    return map[value]
+}
+
+// (Two instructions may read the same words of extraData: each word is
+// renumbered once, extraDone its mark, the function's number.)
+var extraDone: [*]usize = undefined // (per run)
+var extraStamp: usize = 0 // (per run)
+
+fn mapExtras(ir: *lir.Lir, map: [*]usize, first: usize, length: usize, count: usize) -> void {
+    var at: usize = 0
+    while at < length {
+        if extraDone[first + at] != extraStamp {
+            extraDone[first + at] = extraStamp
+            lir.setExtra(ir, first + at, mapped(map, lir.getExtra(ir, first + at), count))
+        }
+        at += 1
+    }
+}
+
+// The instruction with what it reads renumbered (operands.visit's list).
+fn renumbered(ir: *lir.Lir, given: lir.Inst, map: [*]usize, count: usize) -> lir.Inst {
+    var inst = given
+    const op = inst.opcode
+    if operands.isUnaryValue(op) {
+        inst.arg0 = mapped(map, inst.arg0, count)
+    } else if operands.isBinaryValue(op) {
+        inst.arg0 = mapped(map, inst.arg0, count)
+        inst.arg1 = mapped(map, inst.arg1, count)
+    } else if operands.isTernaryValue(op) {
+        inst.arg0 = mapped(map, inst.arg0, count)
+        inst.arg1 = mapped(map, inst.arg1, count)
+        inst.arg2 = mapped(map, inst.arg2, count)
+    } else if op == lir.Opcode.icmp || op == lir.Opcode.fcmp {
+        inst.arg1 = mapped(map, inst.arg1, count)
+        inst.arg2 = mapped(map, inst.arg2, count)
+    } else if op == lir.Opcode.condbr || op == lir.Opcode.ret || op == lir.Opcode.ret_error || op == lir.Opcode.ret_error_union || op == lir.Opcode.icmp_br {
+        inst.arg0 = mapped(map, inst.arg0, count)
+    } else if op == lir.Opcode.ret_slice {
+        inst.arg0 = mapped(map, inst.arg0, count)
+        inst.arg1 = mapped(map, inst.arg1, count)
+    } else if op == lir.Opcode.call || op == lir.Opcode.syscall {
+        inst.arg0 = mapped(map, inst.arg0, count)
+        mapExtras(ir, map, inst.arg1, inst.arg2, count)
+    } else if op == lir.Opcode.direct_call || op == lir.Opcode.external || op == lir.Opcode.external_value {
+        mapExtras(ir, map, inst.arg1, inst.arg2, count)
+    } else if op == lir.Opcode.tuple_literal || op == lir.Opcode.clone_thread {
+        mapExtras(ir, map, inst.arg0, inst.arg1, count)
+    }
+    return inst
+}
+
+// One function, [start, end): its marked blocks behind its other code.
+// `order` (scratch) takes each new place's old index, `map` each old
+// index's new place, `kept` the instructions and `sources` their sources
+// while they move. Returns the blocks moved.
+fn sinkFunction(ir: *lir.Lir, marks: [*]usize, order: [*]usize, map: [*]usize, kept: [*]lir.Inst, sources: [*]usize, start: usize, end: usize, count: usize) -> usize {
+    var index = start
+    while index < end {
+        marks[index] = HOT
+        index += 1
+    }
+    if markBlocks(ir, marks, start, end) == 0 { return 0 }
+    keepRead(ir, marks, map, start, end, count)
+    // The blocks already at the end stay there; what is left to move is
+    // counted, and the other code's last instruction looked at.
+    var tail = end
+    while tail > start && marks[tail - 1] == COLD { tail -= 1 }
+    index = tail
+    while index < end {
+        marks[index] = HOT
+        index += 1
+    }
+    var moving: usize = 0
+    index = start
+    while index < tail {
+        if marks[index] == COLD && lir.getInst(ir, index).opcode == lir.Opcode.label { moving += 1 }
+        index += 1
+    }
+    if moving == 0 { return 0 }
+    const closing = before(ir, tail, start)
+    if closing == lir.NONE || !control_flow_dce.isTerminator(lir.getInst(ir, closing).opcode) { return 0 }
+    // The new order: the other code up to `tail`, the blocks moved, then
+    // the blocks that were at the end already.
+    var place = start
+    index = start
+    while index < tail {
+        if marks[index] == HOT {
+            order[place] = index
+            place += 1
+        }
+        index += 1
+    }
+    index = start
+    while index < tail {
+        if marks[index] == COLD {
+            order[place] = index
+            place += 1
+        }
+        index += 1
+    }
+    index = tail
+    while index < end {
+        order[place] = index
+        place += 1
+        index += 1
+    }
+    index = start
+    while index < end {
+        map[order[index]] = index
+        index += 1
+    }
+    mapStart = start
+    mapEnd = end
+    extraStamp += 1
+    index = start
+    while index < end {
+        kept[index] = lir.getInst(ir, index)
+        sources[index] = lir.sourceOf(ir, index)
+        index += 1
+    }
+    index = start
+    while index < end {
+        lir.setInst(ir, index, renumbered(ir, kept[order[index]], map, count))
+        lir.setSourceOf(ir, index, sources[order[index]])
+        index += 1
+    }
+    return moving
+}
+
+// Every function's blocks that end in unreachable, behind its other
+// code. Returns how many blocks moved.
+pub fn sinkCold(ir: *lir.Lir, allocator: allocator_module.Allocator) -> usize {
+    const count = lir.instCount(ir)
+    lastMoved = 0
+    if count == 0 { return 0 }
+    // (Nothing to do without an unreachable.)
+    var any = false
+    var index: usize = 0
+    while index < count {
+        if lir.getInst(ir, index).opcode == lir.Opcode.unreachable_inst {
+            any = true
+            break
+        }
+        index += 1
+    }
+    if !any { return 0 }
+    const words = allocator.alloc(4 * count * @sizeOf(usize), @alignOf(usize)).?
+    const instructions = allocator.alloc(count * @sizeOf(lir.Inst), @alignOf(lir.Inst)).?
+    const extras = lir.extraDataCount(ir) + 1
+    const stamps = allocator.alloc(extras * @sizeOf(usize), @alignOf(usize)).?
+    var moved: usize = 0
+    unsafe {
+        const marks = @ptrCast([*]usize, words)
+        const order = marks + count
+        const map = order + count
+        const sources = map + count
+        const kept = @ptrCast([*]lir.Inst, instructions)
+        extraDone = @ptrCast([*]usize, stamps)
+        extraStamp = 0
+        index = 0
+        while index < extras {
+            extraDone[index] = 0
+            index += 1
+        }
+        var start: usize = 0
+        while start < count {
+            if !isFunctionLabel(lir.getInst(ir, start)) {
+                start += 1
+                continue
+            }
+            var end = start + 1
+            while end < count && !isFunctionLabel(lir.getInst(ir, end)) { end += 1 }
+            moved += sinkFunction(ir, marks, order, map, kept, sources, start, end, count)
+            start = end
+        }
+    }
+    allocator.free(words, 4 * count * @sizeOf(usize), @alignOf(usize))
+    allocator.free(instructions, count * @sizeOf(lir.Inst), @alignOf(lir.Inst))
+    allocator.free(stamps, extras * @sizeOf(usize), @alignOf(usize))
+    lastMoved = moved
+    return moved
+}

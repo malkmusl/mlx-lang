@@ -42,6 +42,11 @@
 #     load's width, where the constant is one its bytes can hold; not a
 #     value read twice, a float, a bit field or a register's
 #     (MLX_CC_COMPARE_LOADS=0 turns it off);
+#   - tests/coldlast.c: the block of a crash (a call of a function that
+#     does not return) goes behind its function's other code, so the code
+#     after the check follows its branch (block_order.mlx); not a block
+#     that returns, nor one that is the last already
+#     (MLX_CC_COLD_LAST=0 turns it off);
 #   - separate compilation: every program again from objects (-c, one
 #     per .c file; the second file through an archive mlx-ar made, found
 #     by -L and -l) linked by mlx-cc, printing the same on mlxlibc (the
@@ -153,6 +158,27 @@ done
 MLX_CC_COMPARE_LOADS=0 MLX_CC_LIR_TRACE=1 "$cc" -c -o "$work/compareloads.o" "$tests/compareloads.c" 2> "$work/compareloads.trace" || fail "compareloads.c does not compile with MLX_CC_COMPARE_LOADS=0"
 [[ -z $(grep '^lir: compares in memory [1-9]' "$work/compareloads.trace") ]] || fail "compareloads: MLX_CC_COMPARE_LOADS=0 still compares in memory"
 echo "ok   compareloads: 39 loads read by a branch alone are compared in memory, 9 that may not be are not, none with MLX_CC_COMPARE_LOADS=0"
+
+# A crash's block behind its function's other code: the function's code
+# ends in the call and ud2, no jump over them on the way that goes on.
+MLX_CC_LIR_TRACE=1 "$cc" -c -o "$work/coldlast.o" "$tests/coldlast.c" 2> "$work/coldlast.trace" || fail "coldlast.c does not compile with the LIR trace"
+moved() { sed -n "s/^lir: cold blocks moved \([0-9]*\) of $1\$/\1/p" "$work/coldlast.trace"; }
+for name in one stores reads loop address floats puns; do
+    [[ $(moved $name) == 1 ]] || fail "coldlast: $name has $(moved $name) blocks moved behind its code, not its one"
+done
+[[ $(moved two) == 2 ]] || fail "coldlast: two has $(moved two) blocks moved behind its code, not its two"
+for name in die fill returns; do
+    [[ $(moved $name) == 0 ]] || fail "coldlast: $name has $(moved $name) blocks moved (it has no block that ends the run)"
+done
+# (`one`: the check, the load, the return, then the crash: nothing after ud2.)
+objdump -d --no-show-raw-insn "$work/coldlast.o" | awk '/^[0-9a-f]+ <one>:/ { on = 1; next } /^[0-9a-f]+ <.*>:/ { on = 0 } on && NF > 1 && $2 != "int3" { print $2 }' > "$work/coldlast.one"
+[[ $(grep -v '^nop' "$work/coldlast.one" | tail -1) == ud2 ]] || fail "coldlast: one does not end in its crash (ud2): $(tr '\n' ' ' < "$work/coldlast.one")"
+[[ $(grep -c '^jmp' "$work/coldlast.one") == 0 ]] || fail "coldlast: one jumps over its crash: $(tr '\n' ' ' < "$work/coldlast.one")"
+MLX_CC_COLD_LAST=0 MLX_CC_LIR_TRACE=1 "$cc" -c -o "$work/coldlast.o" "$tests/coldlast.c" 2> "$work/coldlast.trace" || fail "coldlast.c does not compile with MLX_CC_COLD_LAST=0"
+[[ -z $(grep '^lir: cold blocks moved [1-9]' "$work/coldlast.trace") ]] || fail "coldlast: MLX_CC_COLD_LAST=0 still moves blocks"
+"$cc" -o "$work/coldlast.on" "$tests/coldlast.c" 2> /dev/null && MLX_CC_COLD_LAST=0 "$cc" -o "$work/coldlast.off" "$tests/coldlast.c" 2> /dev/null || fail "coldlast.c does not build"
+[[ $("$work/coldlast.on") == $("$work/coldlast.off") && $("$work/coldlast.on") == $(head -1 "$tests/coldlast.expected") ]] || fail "coldlast: the program prints $("$work/coldlast.on") with the blocks moved, $("$work/coldlast.off") without, expected $(head -1 "$tests/coldlast.expected")"
+echo "ok   coldlast: 9 blocks that end in a crash are behind their functions' code, none in 3 functions without one, none with MLX_CC_COLD_LAST=0; the program prints the same"
 
 # The variants: what each predefines, as gcc does.
 variants=0
