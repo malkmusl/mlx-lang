@@ -6251,8 +6251,11 @@ same bytes. *Tests*: runs `thread_two_ends`, `thread_stop_deadline`
   curves and areas): `thread_std_reach` holds the list at zero, on both
   systems. Beyond that there is one more kind of change: hooks that any thread may
   be the first to set (shared/ends, `sync/park`, the pool's place in a
-  fork) are atomic words now, not `unsafe`: they were races. The bytes of
-  a program that has none of them are the same.
+  fork) are atomic words now, not `unsafe`: they were races. (Is), then:
+  a program that has none of them keeps its bytes; one with std's heap
+  keeps its code, with its variables 16 bytes lower (a hook was an
+  optional function); one with std.crash's handler has 584 bytes more,
+  the report's words for a thread.
   `mlx4 --report=threads` lists no place of std's for a thread that
   allocates, and lists none for a task that does.
 - **Turns.** E7015 refused `std.thread.Turns` in a thread's own code, for
