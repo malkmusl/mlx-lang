@@ -962,8 +962,6 @@ int engineDescriptor(Engine* engine)
     return engine->wakeDescriptor;
 }
 
-// The window's descriptor was readable: what the main thread was handed
-// done; 1 when a frame is ready.
 // A frame the compositor has made is put into the window before the main
 // thread turns WebCore's loop, where the page's next update (script,
 // style, layout: tens of milliseconds on a large page) may be waiting:
@@ -984,6 +982,8 @@ static bool showFrameFirst(Engine& engine)
     return true;
 }
 
+// The window's descriptor was readable: what the main thread was handed
+// done; 1 when a frame is ready.
 int engineWake(Engine* engine)
 {
     char drained[256];
