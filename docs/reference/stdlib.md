@@ -2692,11 +2692,12 @@ task's body to: `spec/00-language/threads.xml`, "Tasks"
 
 `@import("std.task")` divides a program's work into tasks: blocks that may
 run on several threads. A task belongs to a scope and has ended when the
-scope has. Today they run one after another, on the thread that spawns
-them (`std/src/task/run.mlx`); a pool of threads takes that file's place
-with the same promises. What a task may capture is refused or allowed by
-the rules for threads from the first day, so a program that compiles needs
-no change then. Nothing is promised of the order of two tasks.
+scope has. On x86_64 tasks run at the same time, on a pool of threads that
+start when there is work and end when there is none; on aarch64 one after
+another, on the thread that spawns them. Nothing is promised of the order
+of two tasks. What a task may capture is refused or allowed by the
+compiler; a variable of the program that tasks reach and somebody writes
+is a warning (MLX-W7002) that names a race.
 
 A scope with one task beside a loop, in the short form:
 
@@ -2739,6 +2740,10 @@ fn total(numbers: []const u64) -> !u64 {
 - `s.cancel()`, or `Options.deadline`: tasks that have not begun do not
   begin, a running one ends where it asks, at `try task.checkpoint()`, at
   a join, at the end of a scope of its own (`Error.Cancelled`).
+- `sleep(nanoseconds)` and `ready(descriptor, writable, timeoutMs)` wait
+  until the scope is cancelled at the longest, and another thread runs
+  meanwhile; so do `std.net`'s calls. `std.io`'s, `std.fs`'s and
+  `std.time`'s know of no scope: `ready` before a read of a pipe.
 - `parallel_for(items) |*x| { ... }`, `parallel_for_at` (with the index),
   `parallel_try` (whose first error ends the loop), `parallel_range(start,
   end) |i| { ... }`.
@@ -3494,7 +3499,10 @@ names up (a server failure, the query refused) is passed over for the
 next. `lookup(name, port, found, max, timeoutMs, &why)` is `resolve`
 that also says what became of it (`Lookup`: `found`, `no_server`,
 `no_answer`, `no_name`, `unable`: the servers that answered cannot look
-names up, `bad_name`: the text is no name, and no server was asked).
+names up, `bad_name`: the text is no name, and no server was asked,
+`cancelled`: below). In a task of `std.task` the scope's cancel and its
+deadline end every one of these waits: `connect`, `accept` and `receive`
+answer `ECANCELED`, `send` and `readable` false, a lookup `cancelled`.
 `tests/381_net_runtime.mlx` checks the addresses, a connection on the
 loopback, the DNS messages and the lookups that need no server.
 
