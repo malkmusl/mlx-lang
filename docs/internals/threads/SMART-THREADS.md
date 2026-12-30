@@ -7916,10 +7916,10 @@ where the code departs from RT 6.1 to 6.3 and why).
 - **What a program without the variable pays**, counted in instructions
   (`mlx-profile --count`, the trunk of ca8c212fc beside it): a spawn and
   join on one thread 1,726, 1,675 there; a typed lock taken and given back
-  445, 432 there; a scope opened and closed 296, 275 there. That is a load
-  and a branch at each place: one where a task is spawned, one where it
-  begins, one at its end, one where its record goes back, and one each
-  where a lock is taken and given. Once a program, before its first scope,
+  457, 440 in the trunk of abc89a559; a scope opened and closed 296, 275
+  there. That is a load and a branch at each place, and no call: one where
+  a task is spawned, one where it begins, one at its end, one where its
+  record goes back, and one each where a lock is taken and given. Once a program, before its first scope,
   the environment is read once more (as it is for `MLX_TASK_WORKERS` and
   `MLX_THREAD_CHECK`): 10 to 14 instructions for each byte of it, 174,000
   with one of 12 KiB. A program without tasks has none of it, but for the

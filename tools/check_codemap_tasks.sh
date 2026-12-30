@@ -5,6 +5,7 @@
 #     locks is known: every thread and what it does, every task under its
 #     scope with the line it was spawned on, the locks with who holds them;
 #     after its end what it left, what it lost and how long it waited;
+#   - the hooks of a program that is not watched are no calls;
 #   - the same program without the variable: its threads, as the system
 #     has them;
 #   - a thread that waits for a task that waits for it: said to;
@@ -42,6 +43,11 @@ fail() { echo "FAIL $1" >&2; [[ -f "${2:-}" ]] && cat "$2" >&2; exit 1; }
 "$compiler" --quiet tests/990_task_watch_runtime.mlx -o "$work/kitchen"
 "$compiler" --quiet tests/support/task_watch_ring.mlx -o "$work/ring"
 "$compiler" --quiet tests/993_task_watch_threads_runtime.mlx -o "$work/safe"
+
+# Without MLX_TASKS a hook is a load and a branch where it stands, and no
+# call: the program has no function that is asked.
+if grep -a -q -E 'std/src/(task/watch|sync/watched)\.mlx:[0-9]+:(on|locks)' "$work/kitchen"; then fail "a lock or a task calls a function to ask whether it is watched"; fi
+echo "ok   an unwatched program asks at the place"
 
 mkdir -m 700 "$work/runtime"
 export XDG_RUNTIME_DIR="$work/runtime"
