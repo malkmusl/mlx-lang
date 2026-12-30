@@ -833,7 +833,7 @@ const made = blocks.compress(data, length, output, blocks.compressBound(length, 
 
 // A stream in pieces, its bytes to a function of the caller's:
 var writer: blocks.Writer = undefined
-if blocks.open(&writer, allocator, 6, flate.Format.gzip, blocks.Sink.{ .context = context, .put = put }) {
+if blocks.open(&writer, allocator, 6, flate.Format.gzip, put, context) {
     _ = blocks.write(&writer, bytes, count)
     const whole = blocks.finish(&writer)        // the last blocks and the trailer
     blocks.close(&writer)
@@ -844,7 +844,12 @@ Where a block begins is decided by the data's length alone and each
 block is compressed alone, so the bytes are the same on one processor
 and on sixteen. Data of one block or less is compressed in the calling
 thread without a task, and is what `std.flate.compress` gives, byte for
-byte: a program that only ever compresses little keeps no pool. Sixteen
+byte: a program that only ever compresses little keeps no pool. Nothing
+of it is a value of the thread's arena (the compressors and the records
+of a round are on the heap), so a program whose loop does not turn while
+it writes a file loses no memory to it; `openFor(..., expected)` opens a
+stream that is known to be short with room for that much input and no
+more (it grows if the stream is longer; the bytes are the same). Sixteen
 blocks (`ROUND`) are compressed at a time; a compressor for each (about
 270 KiB) and room for their output are taken from the allocator in the
 calling thread, and a stream holds a round of input besides (2 MiB and

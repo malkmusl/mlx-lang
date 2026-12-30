@@ -65,7 +65,13 @@ alpha, so it does not show that.
   transform, crop, fills, gradient, colour sampler, smart patch, text,
   zoom, pan, measure, view rotation, assistants.
 - **Files** ([`io/`](io/)): PNG, JPEG, WebP, BMP, TGA, PNM, QOI read and
-  written; ORA, KRA, PSD, GIF and TIFF.
+  written; ORA, KRA, PSD, GIF and TIFF. PNG (and with it the layers of
+  ORA and KRA) and TIFF's Deflate strips are filtered and compressed by
+  tasks in blocks of 128 KiB (`std.flate.blocks`): of the processor time
+  of saving a 4000 x 3000 picture, a quarter to a third is left in the
+  window's thread (PNG 5.1 s to 1.5 s, ORA 9.1 s to 2.8 s, KRA 5.0 s to
+  1.9 s, TIFF 3.9 s to 1.2 s; the rest runs on the other processors).
+  The save itself still runs in the window's thread.
 - **Animation** ([`core/animation.mlx`](core/animation.mlx)): keys on
   layers, holds, onion skin, PNG sequence export; KRA keeps the keys.
 

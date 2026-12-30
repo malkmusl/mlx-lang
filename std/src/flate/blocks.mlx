@@ -12,7 +12,8 @@
 //
 //     // A stream, in pieces:
 //     var writer: blocks.Writer = undefined
-//     if !blocks.open(&writer, allocator, 6, flate.Format.gzip, blocks.Sink.{ .context = c, .put = put }) { ... }
+//     if !blocks.open(&writer, allocator, 6, flate.Format.gzip, put, context) { ... }
+//     // (openFor(..., expected): a short stream holds no more than that.)
 //     _ = blocks.write(&writer, bytes, count)
 //     const whole = blocks.finish(&writer)          // the last block and the trailer
 //     blocks.close(&writer)
@@ -33,8 +34,10 @@
 // What it takes: a compressor for each block of a round (ROUND of them,
 // about 270 KiB each, made when a round first has that many blocks) and
 // room for a round's output. A stream also holds a round of input
-// (ROUND * BLOCK and the 32 KiB before it); a buffer is read where it
-// lies.
+// (ROUND * BLOCK and the 32 KiB before it), or as much as it was said to
+// be long (openFor); a buffer is read where it lies. Nothing of it is a
+// value of the thread's arena: a program whose loop does not turn while
+// it compresses loses no memory to it.
 const allocator_module = @import("../../bootstrap/allocator.mlx")
 const flate = @import("../flate.mlx")
 const crc = @import("../crc.mlx")
@@ -55,12 +58,10 @@ const HISTORY: usize = 32768
 // stored block that ends it.
 const ROOM: usize = BLOCK + (BLOCK >> 12) + (BLOCK >> 14) + 13 + 16
 
-// Where a stream's bytes go: `put` takes `length` bytes for `context`
-// (false: they could not be written, and the stream has failed).
-pub const Sink = struct {
-    context: usize
-    put: fn(usize, [*]const u8, usize) -> bool
-}
+// Where a stream's bytes go: a function that takes `length` bytes for the
+// context it was given with (false: they could not be written, and the
+// stream has failed).
+pub const Put = fn(usize, [*]const u8, usize) -> bool
 
 // One block of a round, a task's own.
 const Piece = struct {
@@ -73,8 +74,11 @@ const Piece = struct {
     made: usize
     check: u32
     format: Format
+    // The room at `output`.
+    room: usize
     last: bool
     whole: bool
+    progress: flate.Progress
 }
 
 // The compressors and the output of a round.
@@ -85,6 +89,7 @@ const Crew = struct {
     deflaters: [16]usize
     ready: usize
     output: usize
+    outputSize: usize
     pieces: [16]Piece
     // The check value and the length of what was compressed so far.
     check: u32
@@ -93,9 +98,14 @@ const Crew = struct {
 
 pub const Writer = struct {
     crew: Crew
-    sink: Sink
-    // HISTORY bytes and a round: the bytes waiting lie from HISTORY on.
+    put: Put
+    context: usize
+    // The header and the trailer, as they are made.
+    small: [16]u8
+    // HISTORY bytes and up to a round: the bytes waiting lie from HISTORY
+    // on, `capacity` of them at most.
     input: usize
+    capacity: usize
     filled: usize
     // How many of the HISTORY bytes before them are the stream's.
     seen: usize
@@ -112,6 +122,7 @@ fn crewInit(crew: *Crew, allocator: Allocator, level: i32, format: Format) -> vo
     crew.*.format = format
     crew.*.ready = 0
     crew.*.output = 0
+    crew.*.outputSize = 0
     crew.*.check = startOf(format)
     crew.*.total = 0
 }
@@ -125,17 +136,22 @@ fn crewEnd(crew: *Crew) -> void {
         index += 1
     }
     crew.*.ready = 0
-    if crew.*.output != 0 { crew.*.allocator.free(unsafe { @ptrFromInt([*]u8, crew.*.output) }, ROUND * ROOM, 16) }
+    if crew.*.output != 0 { crew.*.allocator.free(unsafe { @ptrFromInt([*]u8, crew.*.output) }, crew.*.outputSize, 16) }
     crew.*.output = 0
+    crew.*.outputSize = 0
 }
 
-// Compressors for `count` blocks, and the round's room. (In the calling
-// thread: a task takes nothing from the allocator.)
-fn crewReady(crew: *Crew, count: usize) -> bool {
-    if crew.*.output == 0 {
-        const memory = crew.*.allocator.alloc(ROUND * ROOM, 16)
+// Compressors for `count` blocks, and `room` bytes for their output. (In
+// the calling thread: a task takes nothing from the allocator.)
+fn crewReady(crew: *Crew, count: usize, room: usize) -> bool {
+    if crew.*.outputSize < room {
+        if crew.*.output != 0 { crew.*.allocator.free(unsafe { @ptrFromInt([*]u8, crew.*.output) }, crew.*.outputSize, 16) }
+        crew.*.output = 0
+        crew.*.outputSize = 0
+        const memory = crew.*.allocator.alloc(room, 16)
         if memory == null { return false }
         crew.*.output = @intFromPtr(memory.?)
+        crew.*.outputSize = room
     }
     while crew.*.ready < count {
         const memory = crew.*.allocator.alloc(@sizeOf(flate.Deflater), 16)
@@ -168,13 +184,15 @@ fn pack(piece: *Piece) -> void {
     }
     if flate.deflaterReset(deflater) != flate.Status.ok { return }
     if piece.*.seen != 0 && flate.deflaterSetDictionary(deflater, before, piece.*.seen) != flate.Status.ok { return }
-    var progress: flate.Progress = undefined
-    const status = flate.deflaterRun(deflater, data, piece.*.length, output, ROOM, if piece.*.last { flate.Flush.finish } else { flate.Flush.sync }, &progress)
+    // (What the call took and gave is noted in the piece: a record that is
+    // a local would be a value of the thread's arena at every block.)
+    const progress = &piece.*.progress
+    const status = flate.deflaterRun(deflater, data, piece.*.length, output, piece.*.room, if piece.*.last { flate.Flush.finish } else { flate.Flush.sync }, progress)
     // (The room holds the most a block can come to, so one call does it.)
-    if progress.consumed != piece.*.length || progress.produced == ROOM { return }
+    if progress.*.consumed != piece.*.length || progress.*.produced == piece.*.room { return }
     if piece.*.last && status != flate.Status.done { return }
     if !piece.*.last && status != flate.Status.ok { return }
-    piece.*.made = progress.produced
+    piece.*.made = progress.*.produced
     piece.*.check = if piece.*.format == Format.zlib { crc.adler32(1, data, piece.*.length) } else if piece.*.format == Format.gzip { crc.crc32(0, data, piece.*.length) } else { 0 }
     piece.*.whole = true
 }
@@ -185,13 +203,26 @@ fn pack(piece: *Piece) -> void {
 fn round(crew: *Crew, data: usize, length: usize, seen: usize, last: bool) -> usize {
     var count = (length + BLOCK - 1) / BLOCK
     if count == 0 { count = 1 }
-    if !crewReady(crew, count) { return 0 }
+    // (One short block needs less room than a whole one.)
+    const each = if count == 1 { length + (length >> 12) + (length >> 14) + 13 + 16 } else { ROOM }
+    if !crewReady(crew, count, count * each) { return 0 }
     var index: usize = 0
     while index < count {
         const at = index * BLOCK
         const size = if length - at < BLOCK { length - at } else { BLOCK }
         const before = seen + at
-        crew.*.pieces[index] = Piece.{ .deflater = crew.*.deflaters[index], .data = data + at, .length = size, .seen = if before < HISTORY { before } else { HISTORY }, .output = crew.*.output + index * ROOM, .made = 0, .check = 0, .format = crew.*.format, .last = last && index + 1 == count, .whole = false }
+        const piece = &crew.*.pieces[index]
+        piece.*.deflater = crew.*.deflaters[index]
+        piece.*.data = data + at
+        piece.*.length = size
+        piece.*.seen = if before < HISTORY { before } else { HISTORY }
+        piece.*.output = crew.*.output + index * each
+        piece.*.room = each
+        piece.*.made = 0
+        piece.*.check = 0
+        piece.*.format = crew.*.format
+        piece.*.last = last && index + 1 == count
+        piece.*.whole = false
         index += 1
     }
     if count == 1 {
@@ -279,21 +310,27 @@ pub fn compressBound(length: usize, format: Format) -> usize {
 // in the calling thread.
 pub fn compress(input: [*]const u8, length: usize, output: [*]u8, capacity: usize, level: i32, format: Format, allocator: Allocator) -> usize {
     if format == Format.detect { return 0 }
-    if length <= BLOCK { return flate.compress(input, length, output, capacity, level, format, allocator) }
-    var crew: Crew = undefined
-    crewInit(&crew, allocator, level, format)
     if capacity < 32 { return 0 }
-    var made = header(&crew, output)
+    // (On the heap: a record of this size as a local is a value of the
+    // thread's arena each time, which a program with a loop gets back
+    // only when its loop turns.)
+    const memory = allocator.alloc(@sizeOf(Crew), 16)
+    if memory == null { return 0 }
+    const crew: *Crew = unsafe { @ptrCast(*Crew, memory.?) }
+    crewInit(crew, allocator, level, format)
+    var made = header(crew, output)
     var done: usize = 0
     var whole = true
-    while whole && done < length {
+    // (Data of no bytes is one empty block.)
+    var more = true
+    while whole && more {
         const rest = length - done
         const size = if rest > ROUND * BLOCK { ROUND * BLOCK } else { rest }
-        const count = round(&crew, @intFromPtr(input) + done, size, done, done + size == length)
+        const count = round(crew, @intFromPtr(input) + done, size, done, done + size == length)
         if count == 0 { whole = false }
         var index: usize = 0
         while whole && index < count {
-            const piece = &crew.pieces[index]
+            const piece = &crew.*.pieces[index]
             if piece.*.made + 8 > capacity - made {
                 whole = false
             } else {
@@ -303,27 +340,40 @@ pub fn compress(input: [*]const u8, length: usize, output: [*]u8, capacity: usiz
             index += 1
         }
         done += size
+        more = done < length
     }
-    if whole { made += trailer(&crew, unsafe { @ptrFromInt([*]u8, @intFromPtr(output) + made) }) }
-    crewEnd(&crew)
+    if whole { made += trailer(crew, unsafe { @ptrFromInt([*]u8, @intFromPtr(output) + made) }) }
+    crewEnd(crew)
+    allocator.free(memory.?, @sizeOf(Crew), 16)
     return if whole { made } else { 0 }
 }
 
 // ---------------------------------------------------------------------------
 // A stream in pieces
 
-// Sets WRITER up for a stream of FORMAT at LEVEL whose bytes go to SINK.
-// False without memory (and nothing to close).
-pub fn open(writer: *Writer, allocator: Allocator, level: i32, format: Format, sink: Sink) -> bool {
+// Sets WRITER up for a stream of FORMAT at LEVEL whose bytes go to PUT,
+// called with CONTEXT. False without memory (and nothing to close).
+pub fn open(writer: *Writer, allocator: Allocator, level: i32, format: Format, put: Put, context: usize) -> bool {
+    return openFor(writer, allocator, level, format, put, context, ROUND * BLOCK)
+}
+
+// The same for a stream of about EXPECTED bytes: one of less than a round
+// holds no more input than that (a stream that turns out longer has its
+// room made larger; its bytes are the same whatever was expected).
+pub fn openFor(writer: *Writer, allocator: Allocator, level: i32, format: Format, put: Put, context: usize, expected: usize) -> bool {
     writer.*.input = 0
     writer.*.failed = true
     writer.*.finished = false
     if format == Format.detect { return false }
     crewInit(&writer.*.crew, allocator, level, format)
-    const memory = allocator.alloc(HISTORY + ROUND * BLOCK, 16)
+    var capacity = if expected > ROUND * BLOCK { ROUND * BLOCK } else { expected }
+    if capacity < 4096 { capacity = 4096 }
+    const memory = allocator.alloc(HISTORY + capacity, 16)
     if memory == null { return false }
     writer.*.input = @intFromPtr(memory.?)
-    writer.*.sink = sink
+    writer.*.capacity = capacity
+    writer.*.put = put
+    writer.*.context = context
     writer.*.filled = 0
     writer.*.seen = 0
     writer.*.began = false
@@ -331,20 +381,37 @@ pub fn open(writer: *Writer, allocator: Allocator, level: i32, format: Format, s
     return true
 }
 
+// Room for more waiting bytes, up to a round's. False without memory.
+fn grow(writer: *Writer) -> bool {
+    var larger = writer.*.capacity * 2
+    if larger > ROUND * BLOCK { larger = ROUND * BLOCK }
+    const allocator = writer.*.crew.allocator
+    const memory = allocator.alloc(HISTORY + larger, 16)
+    if memory == null {
+        writer.*.failed = true
+        return false
+    }
+    zs.copy(@intFromPtr(memory.?) + HISTORY, writer.*.input + HISTORY, writer.*.filled)
+    allocator.free(unsafe { @ptrFromInt([*]u8, writer.*.input) }, HISTORY + writer.*.capacity, 16)
+    writer.*.input = @intFromPtr(memory.?)
+    writer.*.capacity = larger
+    return true
+}
+
 fn give(writer: *Writer, bytes: [*]const u8, length: usize) -> bool {
     if length == 0 { return true }
-    const put = writer.*.sink.put
-    if !put(writer.*.sink.context, bytes, length) { writer.*.failed = true }
+    const put = writer.*.put
+    if !put(writer.*.context, bytes, length) { writer.*.failed = true }
     return !writer.*.failed
 }
 
 // The waiting bytes compressed and given to the sink.
 fn flush(writer: *Writer, last: bool) -> bool {
     if writer.*.failed { return false }
-    var small: [16]u8 = undefined
+    const small: [*]u8 = &writer.*.small
     if !writer.*.began {
         writer.*.began = true
-        if !give(writer, &small, header(&writer.*.crew, &small)) { return false }
+        if !give(writer, small, header(&writer.*.crew, small)) { return false }
     }
     const data = writer.*.input + HISTORY
     const count = round(&writer.*.crew, data, writer.*.filled, writer.*.seen, last)
@@ -365,7 +432,7 @@ fn flush(writer: *Writer, last: bool) -> bool {
         writer.*.seen = HISTORY
     }
     writer.*.filled = 0
-    if last { return give(writer, &small, trailer(&writer.*.crew, &small)) }
+    if last { return give(writer, small, trailer(&writer.*.crew, small)) }
     return true
 }
 
@@ -375,8 +442,15 @@ pub fn write(writer: *Writer, bytes: [*]const u8, length: usize) -> bool {
     if writer.*.failed || writer.*.finished { return false }
     var taken: usize = 0
     while taken < length {
-        if writer.*.filled == ROUND * BLOCK && !flush(writer, false) { return false }
-        const room = ROUND * BLOCK - writer.*.filled
+        if writer.*.filled == writer.*.capacity {
+            // (Only a whole round is compressed before the stream's end.)
+            if writer.*.capacity < ROUND * BLOCK {
+                if !grow(writer) { return false }
+            } else if !flush(writer, false) {
+                return false
+            }
+        }
+        const room = writer.*.capacity - writer.*.filled
         const size = if length - taken < room { length - taken } else { room }
         zs.copy(writer.*.input + HISTORY + writer.*.filled, @intFromPtr(bytes) + taken, size)
         writer.*.filled += size
@@ -400,7 +474,7 @@ pub fn total(writer: *const Writer) -> u64 { return writer.*.crew.total + @intCa
 pub fn close(writer: *Writer) -> void {
     if writer.*.input == 0 { return }
     crewEnd(&writer.*.crew)
-    writer.*.crew.allocator.free(unsafe { @ptrFromInt([*]u8, writer.*.input) }, HISTORY + ROUND * BLOCK, 16)
+    writer.*.crew.allocator.free(unsafe { @ptrFromInt([*]u8, writer.*.input) }, HISTORY + writer.*.capacity, 16)
     writer.*.input = 0
     writer.*.failed = true
 }
