@@ -1722,13 +1722,19 @@ private:
     {
         if (m_rest.isEmpty() || target.isClipEmpty())
             return;
-        auto mode = paint.asBlendMode();
-        bool sets = image.isOpaque() && image.peekPixels(nullptr) && SkRect::Make(image.bounds()).contains(source)
-            && paint.getAlphaf() == 1 && !paint.getColorFilter() && !paint.getImageFilter() && (mode == SkBlendMode::kSrcOver || mode == SkBlendMode::kSrc);
-        if (sets && target.isClipRect())
+        if (setsPixels(image, source, paint) && target.isClipRect())
             m_rest.op(target.getDeviceClipBounds(), SkRegion::kDifference_Op);
         else
             fillRest();
+    }
+
+    // Whether IMAGE's part SOURCE drawn with PAINT, a sprite, sets each
+    // pixel whatever was there.
+    static bool setsPixels(const SkImage& image, const SkRect& source, const SkPaint& paint)
+    {
+        auto mode = paint.asBlendMode();
+        return image.isOpaque() && image.peekPixels(nullptr) && SkRect::Make(image.bounds()).contains(source)
+            && paint.getAlphaf() == 1 && !paint.getColorFilter() && !paint.getImageFilter() && (mode == SkBlendMode::kSrcOver || mode == SkBlendMode::kSrc);
     }
 
     void onDrawPaint(const SkPaint& paint) override
@@ -1823,6 +1829,99 @@ private:
         drawPart(image, nullptr, source, destination, plain);
     }
 
+    // A set of images drawn by the painting's threads, an entry each, when
+    // that can be: a large layer that moves is a millisecond of drawing for
+    // each of its tiles, one after the other on the compositor's thread
+    // (one tile shared out is done sooner than another processor wakes up).
+    // It can be when the entries draw apart from each other, each its own
+    // pixels of the frame, so that their order does not show: they are
+    // moved and scaled only, under a clip of one rectangle, and the places
+    // their pixels go to (an entry without antialiasing fills the pixels
+    // whose centres it covers) do not meet. Each is drawn by a canvas of its
+    // own on the frame's pixels. False: nothing was done.
+    bool drawShared(const ImageSetEntry set[], int count, const SkMatrix preViewMatrices[], const SkSamplingOptions& sampling, const SkPaint* paint, SrcRectConstraint constraint)
+    {
+        // (So many pixels are about a millisecond's.)
+        static constexpr int mostEntries = 256;
+        static constexpr int64_t fewestPixels = 512 * 1024;
+        if (count < 2 || count > mostEntries || fList.size() != 1 || MlxPaintWorkers::singleton().forSharing() < 2)
+            return false;
+        SkCanvas& target = *fList[0];
+        if (!target.isClipRect())
+            return false;
+        const SkIRect clip = target.getDeviceClipBounds();
+        struct Entry {
+            SkIRect place;
+            bool sprite;
+        };
+        Vector<Entry, 64> entries;
+        int64_t pixels = 0;
+        for (int i = 0; i < count; ++i) {
+            const auto& entry = set[i];
+            SkMatrix matrix = getTotalMatrix();
+            if (entry.fMatrixIndex >= 0)
+                matrix.preConcat(preViewMatrices[entry.fMatrixIndex]);
+            if (!entry.fImage || !entry.fImage->peekPixels(nullptr) || !matrix.isScaleTranslate() || matrix.getScaleX() <= 0 || matrix.getScaleY() <= 0)
+                return false;
+            bool sprite = asSprite(matrix, entry.fSrcRect, entry.fDstRect);
+            SkRect drawn = matrix.mapRect(entry.fDstRect);
+            SkIRect place = sprite || entry.fAAFlags == kNone_QuadAAFlags ? drawn.round() : drawn.roundOut().makeOutset(1, 1);
+            if (!place.intersect(clip))
+                place.setEmpty();
+            for (const auto& other : entries) {
+                if (SkIRect::Intersects(place, other.place))
+                    return false;
+            }
+            pixels += static_cast<int64_t>(place.width()) * place.height();
+            entries.append({ place, sprite });
+        }
+        if (pixels < fewestPixels)
+            return false;
+        SkImageInfo info;
+        size_t rowBytes = 0;
+        SkIPoint origin { };
+        void* frame = target.accessTopLayerPixels(&info, &rowBytes, &origin);
+        if (!frame || origin.fX || origin.fY)
+            return false;
+
+        SkPaint plain = paint ? *paint : SkPaint();
+        plain.setAntiAlias(false);
+        // (The fill that waits: sprites that set their pixels leave less of
+        // it, anything else is drawn over it.)
+        for (int i = 0; i < count && !m_rest.isEmpty(); ++i) {
+            SkPaint entryPaint = plain;
+            entryPaint.setAlphaf(plain.getAlphaf() * set[i].fAlpha);
+            if (entries[i].sprite && setsPixels(*set[i].fImage, set[i].fSrcRect, entryPaint))
+                m_rest.op(entries[i].place, SkRegion::kDifference_Op);
+            else
+                fillRest();
+        }
+
+        const SkMatrix total = getTotalMatrix();
+        auto draw = [&](size_t i) {
+            const auto& entry = set[i];
+            if (entries[i].place.isEmpty())
+                return;
+            auto canvas = SkCanvas::MakeRasterDirect(info, frame, rowBytes);
+            if (!canvas)
+                return;
+            canvas->clipIRect(clip);
+            canvas->setMatrix(total);
+            if (!entries[i].sprite) {
+                canvas->experimental_DrawEdgeAAImageSet(&entry, 1, nullptr, preViewMatrices, sampling, paint, constraint);
+                return;
+            }
+            if (entry.fMatrixIndex >= 0)
+                canvas->concat(preViewMatrices[entry.fMatrixIndex]);
+            canvas->clipRect(entry.fDstRect);
+            SkPaint entryPaint = plain;
+            entryPaint.setAlphaf(plain.getAlphaf() * entry.fAlpha);
+            canvas->drawImage(entry.fImage.get(), entry.fDstRect.fLeft - entry.fSrcRect.fLeft, entry.fDstRect.fTop - entry.fSrcRect.fTop, SkSamplingOptions(), &entryPaint);
+        };
+        MlxPaintWorkers::singleton().share(count, draw);
+        return true;
+    }
+
     void onDrawEdgeAAImageSet2(const ImageSetEntry set[], int count, const SkPoint clips[], const SkMatrix preViewMatrices[], const SkSamplingOptions& sampling, const SkPaint* paint, SrcRectConstraint constraint) override
     {
         bool clipped = false;
@@ -1833,6 +1932,8 @@ private:
             SkNWayCanvas::onDrawEdgeAAImageSet2(set, count, clips, preViewMatrices, sampling, paint, constraint);
             return;
         }
+        if (drawShared(set, count, preViewMatrices, sampling, paint, constraint))
+            return;
         for (int i = 0; i < count; ++i) {
             const auto& entry = set[i];
             const SkMatrix* preView = entry.fMatrixIndex >= 0 ? &preViewMatrices[entry.fMatrixIndex] : nullptr;
@@ -2060,9 +2161,10 @@ void MlxLayerTreeHost::renderFrame()
         handedOver = false;
         locked = flushed;
         composed = flushed;
-    } else if (m_asynchronousReads)
+    } else if (m_asynchronousReads) {
         renderFrameOnGPU(running, locked, composed, record);
-    else {
+        seen = record.pixels;
+    } else {
         IntSize size;
         bool valid = beginFrame(size);
         locked = MonotonicTime::now();
@@ -2098,6 +2200,8 @@ void MlxLayerTreeHost::renderFrame()
         }
         if (!valid)
             damage = std::nullopt;
+        if (damage && damage->isEmpty())
+            seen = false;
         if (handedOver) {
             record.painted(size, damage);
             record.wait = handOver(damage, finish);

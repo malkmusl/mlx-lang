@@ -913,7 +913,7 @@ What WebKit has for compositing, and what the port takes:
   are 60 a second at 4 ms each.) Which of a layer's tiles a canvas shows is
   found by comparing rectangles in the layer's own coordinates
   (`MlxTilesInView` in `SkiaBackingStoreMlx.cpp`), the clip mapped there
-  once for a layer instead of every tile mapped to the device. The surfaces'' memory goes from one frame
+  once for a layer instead of every tile mapped to the device. The surfaces' memory goes from one frame
   to the next (`MlxSurfaceMemory`: 4 blocks and 24 MiB at most, what
   nobody took for two seconds back to the heap): fetched new and cleared
   twice for every frame, it was a quarter to two fifths of what composing
@@ -1084,8 +1084,11 @@ What WebKit has for compositing, and what the port takes:
   in a row that changed no pixel the compositor looks at it four times a
   second, and a second and a half after the last frame that changed one the
   page's rendering updates come ten times a second, both until a frame
-  shows something again or somebody waits. `MLX_TRACE_COMPOSITOR` says each
-  update's wait.
+  shows something again or somebody waits. (A frame changed a pixel when
+  its damage is not empty.) `MLX_TRACE_COMPOSITOR` says each update's
+  wait. check_voyager.sh's scenario 23 has both: repaint.html, a box moved
+  by script, at the display's rate, and unseen.html, whose box is moved far
+  below the view, at rest until a click.
 - **Scrolling off the main thread**: `ThreadedScrollingCoordinator` with
   `ScrollingTreeCoordinated` (WebKit's, `ENABLE_ASYNC_SCROLLING`,
   `ENABLE_SCROLLING_THREAD`, `ENABLE_WHEEL_EVENT_REGIONS`,
@@ -1168,6 +1171,12 @@ tile at whole pixels as the whole tile under a clip (a sprite: rows
 copied or blended) rather than as an image shader, and which leaves out
 of the frame's first fill, the page's white, what the opaque tiles that
 follow it cover: the rest is filled before anything else is drawn.
+A layer's tiles, a set of images, are drawn by the painting's threads
+that are free, a tile each on a canvas of its own over the frame's pixels,
+when no two of them touch the same pixel (moved and scaled only, under a
+clip of one rectangle, half a million pixels or more): a large layer that
+moves was all of it drawn on the compositor's thread, a tile after the
+other, each too small to be shared out before another processor wakes up.
 `MLX_TRACE_COMPOSITOR`
 prints each frame's times (the flush, the wait for the frame's pixels,
 the paint, the wait for the update's tiles) and its damage's bounds,
