@@ -267,7 +267,7 @@ for n in "${counts[@]}"; do
     ! grep -a '^FAIL ' "$work/serial.txt" > /dev/null || fail "-smp $n: threadtest says a case failed"
     (( $(grep -ac '^threadtest: 0 failures$' "$work/serial.txt") == 2 )) || fail "-smp $n: threadtest did not end with 0 failures, twice"
     # (`latency` runs by itself at up to 8 processors: four lines more.)
-    lines=$(( n <= 8 ? 116 : 112 ))
+    lines=$(( n <= 8 ? 118 : 114 ))
     (( $(grep -ac '^ok   ' "$work/serial.txt") == lines )) || fail "-smp $n: threadtest has $lines lines to say, and said $(grep -ac '^ok   ' "$work/serial.txt")"
     # (Step 18's three: a hand-over then an alert and an event before the
     # waiter runs, a hand-over with no waiter, an alert whose word moved

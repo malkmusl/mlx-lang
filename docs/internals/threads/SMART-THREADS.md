@@ -865,15 +865,15 @@ Sizes: **small** (a few hundred lines, few files), **medium**, **large**
 | 19 (built, 2026-12-22, not yet run on brixOS; the wrapping of its callers waits for G1) | S2 | typed `std.sync`, `Region`, the shared heap, `@shared` declarations | S1b, K3, L4 | large | yes (decision 5.12) |
 | **C** | | **Structured concurrency** | | | |
 | 20 (built, 2026-12-29) | L5 | sequential blocks, the block syntax; errors returned and matched in `!T` | L4 | medium | yes, with K10 |
-| 21 (built, 2026-12-29, on the pool since step 26; not yet run on brixOS) | L6a | task, each and scope blocks; the capture table; the regime gate; `std.task` serial | L5 | large | yes, after G2: with K1, K5, K11 and the two new primitives |
-| 22 (built, 2026-12-30; not yet run on brixOS) | L6b + S2b | Safe Threads: the thread block kind, R5 as an error for their entries | L6a, S1b, S2 (K3) | large | after G2, with H4 |
-| 23 (built, 2026-12-30; not yet run on brixOS) | L7 | R5 strict for tasks; `mlx-codemap threads` | L6b | medium + migration | yes |
+| 21 (built, 2026-12-29, on the pool since step 26; run on brixOS in QEMU with four processors, 2026-12-30) | L6a | task, each and scope blocks; the capture table; the regime gate; `std.task` serial | L5 | large | yes, after G2: with K1, K5, K11 and the two new primitives |
+| 22 (built, 2026-12-30; run on brixOS in QEMU with four processors, 2026-12-30) | L6b + S2b | Safe Threads: the thread block kind, R5 as an error for their entries | L6a, S1b, S2 (K3) | large | after G2, with H4 |
+| 23 (built, 2026-12-30; run on brixOS in QEMU with four processors, 2026-12-30) | L7 | R5 strict for tasks; `mlx-codemap threads` | L6b | medium + migration | yes |
 | 24 (built, 2026-12-29: the claim and the views; its five loops are `parallel_for` since 2026-12-30, with step 26) | N1 | Nebula's filters over tiles, on serial tasks | L7 | a migration of unknown size (step 14 counts it), then medium | when Nebula's closure counts no W6002 |
-| 25 (built, 2026-12-30; not yet run on brixOS) | L8 | the deadlock rules | L6a, S2 | medium | yes, with K8 |
-| 26 (built: the pool 2026-12-29, `std.task`, Nebula's loops and the ports on it 2026-12-30, the threshold met; not yet run on brixOS; open: the lock's figures for G4) | S3 | the worker pool behind the same API; the speedup threshold | S2, L6b, L7, L8, K3 | large | G3's models stand (G3-MODELS.md) |
+| 25 (built, 2026-12-30; run on brixOS in QEMU with four processors, 2026-12-30) | L8 | the deadlock rules | L6a, S2 | medium | yes, with K8 |
+| 26 (built: the pool 2026-12-29, `std.task`, Nebula's loops and the ports on it 2026-12-30, the threshold met; run on brixOS in QEMU with four processors, 2026-12-30; open: the lock's figures for G4) | S3 | the worker pool behind the same API; the speedup threshold | S2, L6b, L7, L8, K3 | large | G3's models stand (G3-MODELS.md) |
 | 27 (built, 2026-12-30: all four parts in one kernel, the tags off; run in QEMU with 1, 4 and 16 processors and as the lean desktop image, not yet on a real machine) | K5b | the kernel's waits off its one lock: wake lists on the objects; the word calls, a yield and the switch they make off the big lock; PCID and flushes of a range; one interrupt for a wide flush | K2c, K3; S3 measured | large | **blocked until G4**: models of the word path, of flushes with PCID and of the idle loop |
 | 28 (built, 2026-12-30) | L12a | tasks read an owner's contents read-only (V12 lifted for owners); beside it hole (e), what is returned into the frame (E6011) | L4, L6a; S3 measured | medium | after a review of its one rule: done (G2-REVIEW.md, "Step 28") |
-| 29 (built, 2026-12-30, not yet run on brixOS) | O1 + L9 | the Thread Inspector's run-time part | S3 | medium | yes |
+| 29 (built, 2026-12-30; run on brixOS in QEMU with four processors, 2026-12-30) | O1 + L9 | the Thread Inspector's run-time part | S3 | medium | yes |
 | **D** | | **Smart scheduler** | | | |
 | 30 | K2b | `clock_info`: a clock without a call | K1 | small | yes |
 | 31 | K4b | priority classes, placement by topology, the pools' budget (calls 96, 101) | K3, K4a, K2c, K5b | large | yes |
@@ -7960,8 +7960,8 @@ where the code departs from RT 6.1 to 6.3 and why).
   `tools/check_codemap_tasks.sh` (the text, a crew's owner, a ring of
   waits, `.mlx_tasks` of a program that does not run);
   `tools/check_observatory.sh`'s last part (the view, by clicks).
-- **Not shown to hold**: nothing of it has run on brixOS (it compiles:
-  std, 992, `mlx-codemap`, Observatory). On Linux "a reader cannot write
+- **Not shown to hold**: on brixOS a watched program and `mlx-codemap
+  tasks` have run (below), Observatory's view has not. On Linux "a reader cannot write
   into it" holds for what maps it as `std.taskwatch` does and for other
   users, not for a process of the same user that changes the file's mode:
   that one can spoil the picture (no number in it leads the program or a
@@ -7969,6 +7969,32 @@ where the code departs from RT 6.1 to 6.3 and why).
   short. A ring
   is looked for along the first holder that waits itself, so one through
   the second reader of a RwLock is not found.
+
+**Phase C on brixOS** (2026-12-30, the joined tree, QEMU with four
+processors; no real machine yet). An image with the tests of tasks,
+Safe Threads, borrows, blocks and typed `std.sync` (955 to 985 and
+`tests/threads/`, 125 programs) runs them all: 125 pass. Not in it are
+those whose means are Linux's: 960, 961, 969, 978, 990 to 994 (fork,
+ptrace, `/proc`), and 966 and `thread_std_waits` (sockets on the
+loopback address). 956, 968 and 970 pass under `MLX_TASKS=1` as well,
+and `mlx-codemap tasks` reads the picture of a program that runs. The
+lean image comes up to the desktop, Pulsar and Nebula with it, and the
+kernel's audit finds nothing.
+
+- **What the run showed: the clock.** Of the 30 million system calls of
+  that session 1.6 million were on words and took no lock; 28.4 million
+  took it, and nearly all of those were `clock_read` (the pool measures
+  its loops' grain, tests wait by the clock). It needs nothing the lock
+  guards: the clock's figures are written once at the start, and the last
+  moment told is one atomic word. It is made where the calls on words are
+  (`words.mlx`, `time`) and counted by processor (`Each.clocks`). With it
+  the same tests take the lock 0.48 million times for system calls, and
+  hold it for them an eighth as long (48 x 10^9 cycles for 379 x 10^9);
+  `threadtest`'s case `words` holds that 4,000 readings take the lock
+  fewer than 250 times and never go back.
+- **What stays under the lock**: page faults, files, a change of an
+  address space, processes and their ends, handles and channels, and the
+  idle loop whenever a wait is polled for.
 
 ### 4.5 Phases D and E (steps 30 to 34)
 
