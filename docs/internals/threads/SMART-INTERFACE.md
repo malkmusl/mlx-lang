@@ -224,7 +224,7 @@ like any function's.
 | `Scope.thread` | `body: @Thread(fn() -> !T)` | none | `self` | context copied |
 | `parallel_for`, `parallel_for_at`, `parallel_try` | `body: @TaskEach(...)` | the call | `items` | `T` sendable (E7006); context in place |
 | `parallel_range` | `body: @TaskEach(fn(usize) -> void)` | the call | — | context in place |
-| `parallel_reduce` | `map: @TaskEach(fn(*const T) -> A)` | the call | `items` | `T` sendable, `A` plain (E7006); `combine` is a thread entry (G2's F5; R5: W7002 from step 21, E7008 from step 23; E7012; D3), and std may call it on any worker, in the tree order of the splits |
+| `parallel_reduce` | `map: @TaskEach(fn(*const T) -> A)` | the call | `items` | `T` sendable, `A` plain (E7006); `combine` is a thread entry (G2's F5; R5: E7008; E7012; D3), and std may call it on any worker, in the tree order of the splits |
 | `parallel_chunks` (G2's F6; 3.6 #17 of SMART-THREADS) | `body: @TaskEach(fn(usize, []T) -> void)` | the call | `items` | `T` plain, MLX-E7006 checked per instance ("the items of `parallel_chunks` cross threads; field ... is LOCAL"); `size` 0 traps at entry; `items` is cut into the pieces `items[at .. at + min(size, items.len - at)]` for `at` = 0, `size`, 2·`size`, ... below `items.len`, computed without overflow (`at` advances while `items.len - at > size`; never `at + size` first); the last piece holds the rest; zero items give no run; each run gets its first index `at` and its own piece; context in place |
 | `parallel_map` (the same) | `body: @TaskEach(fn(usize, []const S, []T) -> void)` | the call | `source`, `target` | `S` and `T` plain, MLX-E7006 per instance; `size` 0 traps at entry; `target` is cut as `parallel_chunks` cuts `items`; every run gets the whole `source`, read-only, and its first index `at`; std traps at entry when the byte ranges `source.ptr .. source.ptr + source.len·@sizeOf(S)` and `target.ptr .. target.ptr + target.len·@sizeOf(T)` overlap (bytes, not indexes: `S` and `T` may differ in size; an empty range overlaps nothing; computed without overflow); context in place |
 | `pipeline` | `build: @Scope(fn(*const Pipeline(T)) -> !void)` | (the literal is the extent P) | — | `T` sendable; **called exactly once** (G2's G7; the row is step 32's to add to the table); joins every stage before returning (so row 3 of the capture table holds for `build`: it may move a captured owner once) |
@@ -771,7 +771,7 @@ not reused**. Messages name the bindings and give the path or chain.
 | `MLX-E9001` | (exists) | "threadlocal has no lowering in a plugin: its exports run on arenas of their own, with no thread-local area" (likewise in a shared object, a freestanding program, on aarch64 before L11, each with its reason; as built in L2, at the first threadlocal left once unreachable code is removed); "threadlocal declares a module-level variable: ...", "a threadlocal cannot be export or extern: ...", "the program's threadlocals take more than 65536 bytes, ..."; "@arenaSwitch has no lowering on aarch64: ..." | lowering | L2, C0 |
 | `MLX-W6002` | CopiedNonCopyable | the new texts of E6002 and E6001, as a warning, for types that exist today (`@noncopy` without a class qualifier: `std.ArrayList` is one), until the tree is clean. **An error in a program in the safe-thread regime** | sema | L0 |
 | `MLX-W7001` | LargeTaskCapture | "`table` (N bytes) is copied into the task's context" (over 4 KiB) | sema | L6 |
-| `MLX-W7002` | ThreadReachesGlobal | E7008's text, as a warning, for task and each entries from L6 until L7. For `@Thread` entries it is E7008 from L6 | check | L6 |
+| `MLX-W7002` | — | gone with L7: E7008 for every entry (from L6 until then its text as a warning, for task and each entries) | — | — |
 | `MLX-W7003` | — | retired (the report and `tools/check_raw_wrappers.sh` replace it) | — | — |
 | `MLX-W7004` | LinuxThreadOnBrix | "`@spawnThread` is Linux's clone; on brixOS use std.thread.spawnRaw" | sema | L1 |
 | `MLX-W7005` | AtomicWriteThroughConst | E7007's last text, as a warning, until `tools/check_copies.sh` counts none. **An error in a program in the safe-thread regime** | sema | L3 |
@@ -1073,7 +1073,8 @@ the `blocking` kinds.
 Names: IF 2.3. A section `.mlx_tasks` (per literal: place, kind,
 captures and their modes, result type, extent) written by the compiler
 (L9); the runtime's event object and `mlx-codemap tasks` (O1); the
-static `mlx-codemap threads PROGRAM` (L7): per thread entry, the globals
+static `mlx-codemap threads PROGRAM` (L7, built; its data is `mlx4
+--report=thread-reach`): per thread entry, the globals
 it reaches by class, the `unsafe` blocks it reaches, **the `extern`
 functions it reaches (inside `unsafe` or not)**, the unsealed std types
 it uses whose integer fields become addresses, and **the functions it

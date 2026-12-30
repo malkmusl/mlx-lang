@@ -1744,8 +1744,8 @@ tools/check_brix_waits.sh.)
 **What is not there.** The wrapping of the calls of `unsafe fn`s waits
 for gate G1. The two traps' compile-time forms are step 25's, blocks for
 `Once` and `Lazy` came with step 20, a wait's place in its scope is step
-24's. 25 of std's once flags and caches in 18 files stay plain: nothing
-synchronizes them, and step 23's strict R5 will refuse them to a task.
+24's. 25 of std's once flags and caches in 18 files stayed plain here;
+step 23 went through them.
 `Region.receiveFrom` and `PiMutex` are `unsafe fn`s.
 
 ## Smart Threads, phase C: step 20, L5 (blocks; errors in `!T`)
@@ -1832,6 +1832,35 @@ compiles for brixOS and has not run there.
 **What is not there.** Threads on aarch64 (the call is refused at compile
 time). Waits in the kernel that std makes without the raw layer are not
 ended by a cancel, and run into `stopMs`; std.net's are ended.
+
+## Smart Threads, phase C: step 23, L7 (R5 strict for tasks)
+
+docs/internals/threads/SMART-THREADS.md, step 23 ("As built", with the
+list of the defects); spec/00-language/threads.xml, "Globals", is the
+text. 2026-12-30. **Run on the Linux host only**: it compiles for brixOS
+and has not run there.
+
+- A written plain variable in a task's or a Safe Thread's reach is an
+  error (MLX-E7008), in the program and in std, and so is a foreign
+  function outside `unsafe` (MLX-E7012). MLX-W7002 is gone. An address is
+  followed through what holds it: another variable, a table, a struct, a
+  number, `@asm`.
+- What tasks may call of std is what is not refused: all of it but the
+  main thread's own (frames, the crash handler's installation, the end of
+  the heap and of the live view, std.events on brixOS) and std.android.
+  `tools/check_std_reach.sh` holds std to it, against
+  `tools/std_reach.baseline`; `tests/threads/task_std_libraries.mlx` calls
+  the libraries from tasks.
+- Two threads that used std.unicode, std.sql, std.fontconfig, std.shaping
+  or std.truetype at once could mix their results or read an unfinished
+  table; that is repaired, not wrapped (`std_libraries_runtime`).
+- `mlx-codemap threads PROGRAM [PATH | PATH:LINE] [--target=TARGET]`: what
+  each task and thread comes to, by file (projects/observatory/README.md);
+  `mlx4 --report=thread-reach` is its source.
+
+**What is not there.** An address that `unsafe` code makes from a number
+gets past the check: the command lists where. compiler/libc's C libraries
+(glib, libxml2, FreeType and others) are not held to the rule.
 
 ## Smart Threads, phase C: step 26, S3, the pool and `std.task` on it
 

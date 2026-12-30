@@ -347,7 +347,7 @@ code only inside `unsafe`.**
 var total: u64 = 0
 task.parallel_for(xs, |x| { total += x.* })
 // MLX-E7008: task `blur.mlx:12:each` reaches global `total` (written at blur.mlx:12) along ...
-// (for a Safe Thread's body from step 22; for tasks W7002 from step 21 and E7008 from step 23)
+// (for a task and a Safe Thread alike, in the program and in std)
 var total: @shared(u64) = 0
 task.parallel_for(xs, |x| { _ = @atomicRmw(u64, &total, add, x.*, monotonic) })   // allowed
 // a task that calls an `extern` function outside `unsafe`: MLX-E7012
@@ -863,10 +863,10 @@ Sizes: **small** (a few hundred lines, few files), **medium**, **large**
 | 20 (built, 2026-12-29) | L5 | sequential blocks, the block syntax; errors returned and matched in `!T` | L4 | medium | yes, with K10 |
 | 21 (built, 2026-12-29, on the pool since step 26; not yet run on brixOS) | L6a | task, each and scope blocks; the capture table; the regime gate; `std.task` serial | L5 | large | yes, after G2: with K1, K5, K11 and the two new primitives |
 | 22 (built, 2026-12-30; not yet run on brixOS) | L6b + S2b | Safe Threads: the thread block kind, R5 as an error for their entries | L6a, S1b, S2 (K3) | large | after G2, with H4 |
-| 23 | L7 | R5 strict for tasks; `mlx-codemap threads` | L6b | medium + migration | yes |
+| 23 (built, 2026-12-30; not yet run on brixOS) | L7 | R5 strict for tasks; `mlx-codemap threads` | L6b | medium + migration | yes |
 | 24 (built, 2026-12-29: the claim and the views; its five loops are `parallel_for` since 2026-12-30, with step 26) | N1 | Nebula's filters over tiles, on serial tasks | L7 | a migration of unknown size (step 14 counts it), then medium | when Nebula's closure counts no W6002 |
 | 25 | L8 | the deadlock rules | L6a, S2 | medium | yes, with K8 |
-| 26 (the pool built 2026-12-29, `std.task` and Nebula's loops on it 2026-12-30; not yet run on brixOS; open: the ports, the threshold; built ahead of steps 23 and 25, whose rules are not enforced yet) | S3 | the worker pool behind the same API; the speedup threshold | S2, L6b, L7, L8, K3 | large | G3's models stand (G3-MODELS.md) |
+| 26 (the pool built 2026-12-29, `std.task` and Nebula's loops on it 2026-12-30; not yet run on brixOS; open: the ports, the threshold; built ahead of steps 23 and 25) | S3 | the worker pool behind the same API; the speedup threshold | S2, L6b, L7, L8, K3 | large | G3's models stand (G3-MODELS.md) |
 | 27 | K5b | the kernel's waits off its one lock: wake lists on the objects; the word calls, a yield and the switch they make off the big lock; PCID and flushes of a range; one interrupt for a wide flush | K2c, K3; S3 measured | large | **blocked until G4**: models of the word path, of flushes with PCID and of the idle loop |
 | 28 | L12a | tasks read an owner's contents read-only (V12 lifted for owners) | L4, L6a; S3 measured | medium | after a review of its one rule |
 | 29 | O1 + L9 | the Thread Inspector's run-time part | S3 | medium | yes |
@@ -6146,7 +6146,7 @@ are reported), `std/src/task.mlx` and `task/` (new). Large.
   (`tagged_union_plain`, compared by `run_tasks.sh`), and a program with
   tasks has it in std's functions too. Its trap is `ud1` with the reason
   2, so that a crash report can say what it was, not the `ud2` of IF 7.
-- **W7002** takes a variable to be written when a function other than the
+- **W7002** (gone with step 23) takes a variable to be written when a function other than the
   one that sets the initial values stores to it, writes it atomically or
   takes its address, and to be free when it is constant data, `@shared`
   or an address that stands still. It is said for variables of the
@@ -6298,6 +6298,90 @@ all), and the globals thread entries reach (lazy tables to
 *Tests*: refused `e7008_*`, `e7012_foreign_call`; runs
 `task_allocates`, `shared_under_lock`. *Single-threaded*: (Is).
 Medium, plus the migration.
+
+*As built*, where it differs or was left open:
+
+- **One rule, in one place.** `ir/thread_reach.mlx` asks a task's entry
+  what it asks a Safe Thread's, of std's variables as of the program's:
+  W7002 is gone, and so is the exception for std. E7012 holds for both.
+- **Written means more than a store.** The first form of the check
+  followed an address as far as the function that took it. An address in
+  another variable, in a table's image, in a struct, made a number, as an
+  operand of `@asm` or as a clone's stack got past it. It is followed now
+  through the variables that hold one, and whoever reads the holder
+  reaches both (`e7008_address_ways`, `e7008_atomic_const_view`). What
+  still gets past is a number that `unsafe` code turned into an address:
+  hole (b) of LANG 2.6, which `mlx-codemap threads` is there for.
+- **`@shared` is judged member by member.** A struct with a Mutex beside
+  plain members was free of the rule as a whole. A variable that holds the
+  address of shared memory is itself plain: it could be given another
+  (`e7008_shared_parts`).
+- **Never written** counts the program's start: a `var` with an
+  initial value that nobody writes afterwards is free
+  (`globals_never_written_runtime`).
+- **The migration was not the plan's.** `std.sync.Lazy` runs its maker
+  under a LEAF lock, and a library's maker reads files and calls the
+  allocator it was given, so std's lazy tables became constant tables where the content is known, and
+  otherwise a block published by one compare-and-swap (`unicode/kept.mlx`,
+  the allocators' records). `std.sync.Lazy` stays what a program uses.
+- **The wrapping in the closure** is done for what a task has a use for:
+  the heap, std.leaks' and std.live's record of an allocation, a crash
+  report's words of context, forks and descriptors. **Not wrapped, by
+  decision**, is what belongs to the main thread or to one thread std
+  started itself, so that a task that comes to it is refused: the
+  recording of frames (`diagnostics.frameBegin`, `frameEnd`), `heap.deinit`,
+  `leaks.tick`, the live page's start, end and its own thread with the bus
+  behind it and its signal handlers, `crash.install` and the crash
+  handler's report, and brixOS's upcalls with std.events. An `unsafe`
+  there would have said that somebody had made them safe for two threads,
+  and nobody has.
+- **std is held to it** by `tools/check_std_reach.sh`: `mlx4
+  --report=threads-all` reads every function as a task's body, and what it
+  lists for all modules of std is `tools/std_reach.baseline`, which may
+  only shrink. What is left is the list above, std.android, whose
+  functions are its foreign API, and the loops of std.build, std.http's
+  server and std.ui's panel, which begin turns on a thread's own arena
+  (E7015). The libraries of `compiler/libc` that
+  C and C++ programs link (glib, libxml2, FreeType, soup) are not std:
+  their variables are as they were.
+
+*Defects found*, each a variable two threads could write without order;
+repaired, not wrapped:
+
+| Where | What two threads did to each other |
+|---|---|
+| std.unicode, breaks | the boundaries, statuses and line classes of the text being segmented were the module's: two texts at once gave mixed boundaries |
+| std.unicode, number skeletons | one scratch decimal for all parsers |
+| std.unicode, default locale and zone | setting one overwrote the text others were holding |
+| std.unicode, data and tables made at first use | plain "ready" flags: a second thread read an unfinished table (properties, currencies, converters, the data file's mapping) |
+| std.sql, error messages and numbers | one buffer for the parts of a message and one for a number's digits: two connections' texts mixed |
+| std.sql, depth of nested views | counted over all connections: a deep view in one failed another's |
+| std.sql, the value of a missing column | one Value, given to everybody and written by everybody |
+| std.sql, the list of open files | a file was unlinked, and a descriptor changed, outside the file's word |
+| std.fontconfig, the files read | the module's list: two configurations read at once left out each other's files |
+| std.shaping, std.sql, std.fontconfig, the allocator given | a record of four words copied in place: half of the old and half of the new |
+| std.truetype, names and arctangents; std.crypto.mpi, small primes; std.h265, scan orders | tables made at first use behind a plain flag, or at every decoder's start |
+| std.crypt | the loops gave back the arena with std.turns, the main thread's |
+| std.ui on brixOS, Wayland loops | two threads that made an event loop at once were given the same one |
+| std.ui.gpu_canvas, std.vulkan, std.live_watch | what opening a canvas found, the built-in drivers' offer, the last error: one variable for all |
+
+Beside them, and no matter of threads: every query with a `group_concat`,
+a `max` of a text or an application's aggregate lost its blocks
+(`std_libraries_runtime` found it under `MLX_LEAK_CHECK`).
+
+*Tests*: in `tests/run_tasks.sh`. The plan's names, but `address_taken`,
+`const_local_ptr` and `fnptr` are lines of `e7008_address_ways`,
+`unsafe_outside_closure` one of `e7008_task_global`, and `never_written_ok`
+is `globals_never_written_runtime`. Beside them
+`std_libraries_runtime` (64 pieces segment texts, convert numbers and hold
+a database each; with std as it was before, it crashed in every run),
+`task_std_libraries` (a call into every library of std that works on what
+it is given), `e7008_task_std_global`, `e7008_reduce_combine`,
+`e7008_drop_entry` and `e7008_shared_parts`.
+`tools/check_codemap_threads.sh` is the command's test.
+
+*Not there*: nothing of it was run on brixOS; the programs compile for it
+without a word.
 
 **24. N1: Nebula, the first user** (RT 7.4, LANG L10). The filter loop
 (`filterBlocks` in `projects/nebula/ui/filterdialog.mlx`, today one
@@ -6563,15 +6647,15 @@ import, chosen when it is compiled.
 - **`Error.Cancelled` hides nothing.** With tasks at the same time a body
   that does `try left.join()` is told `Cancelled` because `right` has
   failed. `right`'s error is the scope's answer then (task.xml, Failure).
-- **Steps 23 and 25 were to come before** and have not: a written global a
-  task reaches is the warning W7002 for a program's variables, and std's
-  are in `--report=threads` alone. In Nebula those are 325 places, none in
+- **Steps 23 and 25 were to come before** and did not; step 23 is built
+  since, and what follows is what it found done. A written global a
+  task reached was the warning W7002 for a program's variables, and std's
+  were in `--report=threads` alone. In Nebula those were 325 places, none in
   Nebula, std.ui or std's font and picture code: all lie below an
   allocation or a crash (std.live with its bus and profile, std.leaks,
   std.crash, std.diagnostics, the heap, the page allocators, the thread
-  block). They were not gone through one by one here; that is steps 22
-  and 23. A program that has a W7002 races now, where it did not on the
-  serial `std.task`.
+  block). Steps 22 and 23 went through them: Nebula has none now, on
+  Linux and on brixOS.
 - **A compiler change**: std.leaks' watch and std.live's sampler reach
   `std.turns` under every allocation, and so every task that allocates in
   a program that installs std.crash was refused with E7015. They ask for

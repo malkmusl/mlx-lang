@@ -940,7 +940,7 @@ its subject exists (IF 9.9):
 | Part | Runs when | Reports |
 |---|---|---|
 | borrow arguments | a call has an argument sema marked as a borrow | E6007 (§4.3 "Calls") |
-| reach from thread entries, with the write sets | the safe-thread regime | E7008 / W7002 (§4.8), E7012, E7015's thread-entry form; W6002 and W7005 as errors (§4.2) |
+| reach from thread entries, with the write sets | the safe-thread regime | E7008 (§4.8), E7012, E7015's thread-entry form; W6002 and W7005 as errors (§4.2) |
 | blocking kinds and lock levels | a guard binding exists, or the safe-thread regime | E7016, E7017, E7018 (§5.10) |
 
 `lir.setSource` (`lir.mlx:423`) gives every instruction its module and
@@ -960,7 +960,7 @@ read-only (a brixOS mapping has no protection of its own).
 ### 3.8 Diagnostics
 
 The codes, their texts and their owners are IF 7. New in this design:
-E4016, E6007-E6009, E7006-E7013, E7015-E7018, W6002, W7001, W7002,
+E4016, E6007-E6009, E7006-E7013, E7015-E7018, W6002, W7001,
 W7004, W7005; extended: E6001, E6002, E7004. E7014 and W7003 of round 1
 are retired. Round 3 adds no code: its refusals are new texts of E6001,
 E6002, E6007, E7004, E7009, E7011 and E7013.
@@ -1834,15 +1834,15 @@ K11, their `__drop` and `__result_drop`, and, since step 21 (G2's F5),
 what is given to a T1 primitive as a function: "A function value
 given to a parameter of function type of a T1 primitive (today
 `combine` of `parallel_reduce`) is a thread entry, as a literal body
-is: R5 (W7002 from step 21, E7008 from step 23), E7012 and D3 start
+is: R5 (E7008), E7012 and D3 start
 from it; when the argument is not a function's name, every
 address-taken function of its type is a thread entry (the type-based
 approximation R5's write sets use for indirect calls). std may call
 `combine` on any worker, in the tree order of the splits." *(The last
 clause but one is the check of the follow-up's: a `combine` chosen at
 run time, probe `126`, names no function to start from.)* (probes `38`,
-`126`; fixtures `w7002_reduce_combine`, which becomes an E7008 with step
-23, and `reduce_combine_pure_runtime`.)
+`126`; fixtures `e7008_reduce_combine` and
+`reduce_combine_pure_runtime`.)
 
 *As built in step 21* (`ir/thread_reach.mlx`, `driver/thread_report.mlx`):
 "written" is said by a store, an atomic write, or the address taken of
@@ -1867,14 +1867,20 @@ functions (`thread_table.callsOwnHooks`), and the functions the system
 enters a program with are nobody's callees (`systemEnters`). A foreign
 function called through its address is E7012 as well.
 
+*As built in step 23:* a task's entry is asked the same, and W7002 is
+gone. An address is followed through what holds it: another variable, a
+static table, a struct, a number, an operand of `@asm`; a use of the
+holder is a use of the variable. A struct is judged by its members, of
+which a `@shared` one is free and a plain one is not. (SMART-THREADS.md,
+step 23, has the migration and what it found.)
+
 **Outside the closure modules `unsafe` exempts nothing here (C2.8).**
 Round 2 let any `unsafe` block lift R5, which handed the exemption to
 std's about 2,200 existing blocks, written for casts. Now a global that
 trusted code synchronizes by itself (a table under a `Lock`) is
 **declared `@shared(T)`**, which satisfies R5 by its type, and is
 accessed directly inside `unsafe`, which is what lifts R7 (§3.4 (2)).
-The declaration is where the reviewer finds it; W7002's counts no
-longer under-report.
+The declaration is where the reviewer finds it.
 
 **Globals of LOCAL class.** A global whose type holds a LOCAL address
 (`const NAME: []const u8 = "..."`, a table of strings) is readable from
@@ -3001,7 +3007,7 @@ free of W6002 and W7005; in a program in the regime they are errors
   cancels and joins it. Every language fixture then passes alone; the
   runtime's S3 replaces the implementation behind the same API, and the
   same fixtures run concurrently.
-- **R5:** W7002 for task and each entries, which run serially until S3;
+- **R5:** W7002 for task and each entries, which run serially until S3 (L7 makes it E7008);
   **E7008 and E7012 for thread entries from this step** (the runtime
   critic's F9: a Safe Thread is concurrent from the day it exists, so
   it never runs under a rule that only warns). S3 needs L7 (IF 10).
@@ -3022,7 +3028,7 @@ free of W6002 and W7005; in a program in the regime they are errors
 | runs | `threads/turn_beside_threads.mlx`: a scope that starts a Safe Thread and runs a `std.turns` loop in its body, on the main thread | exits 13 |
 | runs | `threads/tagged_union_check_runtime.mlx` (C2.2: `critic2/p_uniontagged` in a program with a task literal): the active member's reads work; the inactive member's read traps | exits 13; a trap with a crash report |
 | identity | `threads/tagged_union_plain.mlx`: the same reads in a program with no task or thread literal | byte-identical to the build before L6 |
-| warns | `threads/w7002_task_global.mlx`, `threads/w7001_large_capture.mlx` | W7002, W7001 |
+| warns | `threads/w7001_large_capture.mlx` (and `w7002_task_global.mlx` until L7, which makes it `e7008_task_global.mlx`) | W7001 |
 
 **L7: R5 strict for tasks too (E7008), and the migration of
 thread-reachable globals.** The write sets (with mutable `&g` and atomic
