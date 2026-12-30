@@ -386,6 +386,7 @@ refused e7008_address_ways
 refused e7008_reached_ways
 refused e7008_atomic_const_view
 refused e7008_shared_parts
+refused e7008_extern_export
 refused e7012_foreign_call
 in_std e7008_task_std_global task x86_64-linux "std/src/diagnostics.mlx frameCount" "std/src/diagnostics.mlx frameStarted"
 in_std e7008_task_std_global task x86_64-brixos "std/src/diagnostics.mlx frameCount" "std/src/diagnostics.mlx frameStarted"
@@ -406,6 +407,7 @@ refused e7016_join_under_guard
 refused e7016_parallel_under_guard
 refused e7016_block_under_guard
 refused e7016_drop_under_guard
+refused e7016_extern_export
 refused e7017_relock
 refused e7017_order_through_call
 refused e7017_bounded_under_leaf

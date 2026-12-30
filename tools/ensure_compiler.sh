@@ -1593,8 +1593,9 @@ runs_safe_threads() {
 
 # Whether $1 refuses what may stop a program for good (Smart Threads step
 # L8; spec/00-language/threads.xml, Deadlocks): a wait under a guard, a
-# lock against the levels, a task's wait for another; and lets a guard
-# that ended be. tests/run_tasks.sh holds every fixture.
+# lock against the levels, a task's wait for another, through an `extern`
+# that the program exports itself as well; and lets a guard that ended be.
+# tests/run_tasks.sh holds every fixture.
 refuses_deadlocks() {
     local probe fixture place output works=1
     passes_tests "$1" threads/mutex_early_unlock_runtime || return 1
@@ -1602,7 +1603,8 @@ refuses_deadlocks() {
     for place in \
         "e7016_drop_under_guard.mlx:21:11: error: MLX-E7016: \`deinit\` of \`waits\` waits for another thread" \
         "e7017_bounded_under_leaf.mlx:18:30: error: MLX-E7017: locking level 9" \
-        "e7018_mark_hides_wait.mlx:14:10: error: MLX-E7018: \`bounded\` is declared"; do
+        "e7018_mark_hides_wait.mlx:14:10: error: MLX-E7018: \`bounded\` is declared" \
+        "e7016_extern_export.mlx:19:15: error: MLX-E7016: \`wait\` waits for another thread"; do
         fixture=${place%%:*}
         output=$("$1" --quiet "tests/threads/$fixture" -o "$probe/refused" 2>&1) && works=0
         [[ "$output" == *"tests/threads/$place"* ]] || works=0
