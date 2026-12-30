@@ -2714,8 +2714,11 @@ void MlxLayerTreeHost::composite(SkCanvas& canvas, Vector<IntRect>* damage)
         });
         if (!m_compositorGone.load())
             break;
-        // (The picture asked for is the next one's that comes up.)
+        // (The picture asked for is the next one's that comes up; a page
+        // that is going away gets no other, and no picture.)
         goOnAfterGPU(m_gpu ? m_gpu->error : GL_NO_ERROR);
+        if (m_compositorGone.load())
+            return;
     }
     if (!m_onGPU) {
         flushCompositingState({ CompositionReason::RenderingUpdate, CompositionReason::AsyncScrolling });
