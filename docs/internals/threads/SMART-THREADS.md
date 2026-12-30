@@ -8151,6 +8151,19 @@ repair is a look at the ready queue before a processor idles
   in 64), all in vain, 1.8 to 2.2 ms in all: 0.005 percent of one
   processor. So a desktop that idles halts as often as before and does
   not look; a processor's use at rest does not rise by more than that.
+- **(P) with the look** (`tools/check_brix_passes.sh`, five runs,
+  medians, instructions; in brackets the tree before the look, from
+  "Phase C on brixOS" above). One processor: a call 3,850 (3,850), a
+  fault 9,170 (9,170), an interrupt 13,726 (13,705), the idle loop
+  3,064 (3,062). Four: a call 5,016 (5,018), a fault 10,314 (10,326),
+  an interrupt 10,232 (10,358), the idle loop 2,601 (2,737). The 21
+  instructions an interrupt and the 2 an idle round cost more with one
+  processor are the look's bookkeeping on the way through the idle loop
+  (whether a way to the halt is being measured). The check fails at
+  four of the five bounds it failed at before (the call, the fault and
+  the interrupt with one processor, the fault with four); the fifth,
+  the ticks that take the lock with four, was 0 in the median this time
+  (0 to 2 by run, as before). Nothing was recorded.
 - **What is QEMU's, and what is not proven.** All of this is measured
   in QEMU's translated processors on a shared host. The size of the
   gain is QEMU's: there an interrupt to a halted processor and its way
