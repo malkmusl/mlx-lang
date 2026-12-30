@@ -1806,13 +1806,18 @@ the user's line, and once more in std's file.
 docs/internals/threads/SMART-THREADS.md 4.4, step 26 ("Step 26 as built"),
 SMART-INTERFACE.md 5.1 and 5.1a, 2026-12-29 and 2026-12-30.
 **Run on the Linux host only**: it builds for brixOS and has not run
-there. Nebula's filters, its projection and its transforms are the first
-that use it.
+there. Nebula's filters, its projection and its transforms, the H.264 and
+H.265 decoders and the splash screen use it. Nebula's 4096 x 4096 blur is
+3.99 times as fast with 4 workers as the serial program before it
+(decision 5.14 asks for 3; measured in the real-time class on a machine
+with other work, 3.37 beside that work).
 
 - `std/src/task/`: workers started on demand and retired after a second
   parked, a deque of jobs each, the park protocol, joins that help,
   scopes with cancellation, `parallel_*` cut while somebody looks for
   work. On aarch64 there is no pool.
+- `std/src/task/crew.mlx`: work that goes on after the call that began it,
+  in pieces that may wait for earlier ones (the decoders' pictures).
 - `std.shared.heap` keeps free blocks for each thread.
 - `MLX_THREAD_CHECK=1`: debug runs (spec/04-stdlib/thread.xml).
 - A program ends when `main` returns, whatever threads it has (mlx4's
@@ -1820,16 +1825,14 @@ that use it.
 - A scope's cancel and its deadline end std.net's waits, and
   `task.sleep` and `task.ready`; another worker runs meanwhile
   (`std/src/sync/kernel.mlx`; spec/04-stdlib/task.xml, Waiting).
-- `tools/check_std_task.sh` (tests 955 to 969,
+- `tools/check_std_task.sh` (tests 955 to 970,
   `tests/threads/task_checks.mlx`), `tests/run_tasks.sh` (the language's
   fixtures on pools of every kind); `tests/threads/task_costs.mlx`
   measures.
 
-**What is not there.** The ports of the video decoders and the splash
-screen, the speedup threshold with Nebula's blur (decision 5.14),
-priorities and groups (step 32). The rules of steps 23 and 25: a written
-variable that tasks reach is a warning yet (MLX-W7002), and the program
-that has one races. std.io, std.fs and `std.time.sleepNanoseconds` in a
+**What is not there.** Priorities and groups (step 32). The rules of
+steps 23 and 25: a written variable that tasks reach is a warning yet
+(MLX-W7002), and the program that has one races. std.io, std.fs and `std.time.sleepNanoseconds` in a
 task do not end with its scope. The frozen objects' read-only pages of the
 debug runs.
 
