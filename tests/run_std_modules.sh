@@ -81,6 +81,8 @@
 #   tests/366_jpeg_decode_runtime.mlx   std.jpeg's decoder: sampling,
 #                                       progressive, grey, CMYK, restarts,
 #                                       EXIF orientation, damage
+#   tests/1043_jpeg_video_rows_runtime.mlx  std.jpeg's encodeFrame: the rows
+#                                       by tasks, the bytes of encode()
 #   tests/661_jpeg_saved_markers_runtime.mlx  std.jpeg: 100000 saved
 #                                       APP1 markers kept in order, quickly
 #   tests/416_mp4_demux_runtime.mlx     std.mp4: plain and fragmented MP4 files,
@@ -787,6 +789,7 @@ run 691_png_icon_file_runtime "an icon read at a path another program names: onl
 run 662_png_text_inflate_limit_runtime "a zTXt text inflated only up to the chunk memory limit as libpng does: 7999000 bytes read quietly, 8001000 \"zTXt: truncated\""
 run 366_jpeg_decode_runtime "JPEG images (4:2:0, progressive 4:2:2, grey, CMYK, restarts) decoded as libjpeg decodes them; EXIF orientation; damage"
 run 841_image_words_runtime "PNG, JPEG and WebP: the size from a file's first bytes, premultiplied words whole and at 1/2, 1/4 and 1/8, a file cut short, an animation's frames one at a time"
+run 1043_jpeg_video_rows_runtime "JPEG video frames with their rows coded by tasks: the bytes of one thread, whole, a band, one row; no arena, no heap left"
 run 661_jpeg_saved_markers_runtime "100000 empty APP1 segments saved, all of them in order, in well under two seconds of processor time; the list afresh after a reset"
 run 367_webp_decode_runtime "WebP images (lossy, lossless, alpha, animated) decoded as libwebp decodes them; incremental rows; damage; encoding"
 run 930_webp_transform_ranges_runtime "VP8's inverse transforms against libwebp's plain ones on coefficients of every size a file can ask for"

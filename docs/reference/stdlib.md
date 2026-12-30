@@ -621,7 +621,10 @@ server (`projects/desktop/capture`) and its libpipewire
 `std.jpeg` (`std/src/jpeg.mlx`) encodes premultiplied ARGB words as
 baseline JPEG (4:2:0, standard tables scaled by a quality of 1 to 100,
 each row of blocks a restart interval); `startVideo` and `encodeFrame`
-code again only the rows a frame changed. `std.matroska`
+code again only the rows a frame changed, by tasks when there are
+several (a row each, with its own output; the frame's bytes are those
+`encode` makes of the same pixels in one thread, which
+`tests/1043_jpeg_video_rows_runtime.mlx` holds it to). `std.matroska`
 (`std/src/matroska.mlx`) writes Matroska files: Motion JPEG and 16-bit
 PCM tracks, blocks with their own times, clusters, Cues and a SeekHead
 for seeking. mlx-capture's recordings use both
