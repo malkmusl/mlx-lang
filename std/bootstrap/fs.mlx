@@ -105,6 +105,10 @@ pub const READ_ONLY: usize = 0
 pub const WRITE_ONLY: usize = 1
 pub const READ_WRITE: usize = 2
 pub const CREATE: usize = 64
+// With `open`: the descriptor is closed in a program this one starts. For
+// a file that stays open across other work (a directory read by a task
+// while the window starts an app).
+pub const CLOSE_ON_EXEC: usize = 524288
 pub const TRUNCATE: usize = 512
 pub const APPEND: usize = 1024
 pub const DIRECTORY: usize = 65536
@@ -684,7 +688,54 @@ pub fn copyTree(source: [*]const u8, target: [*]const u8) -> bool {
     if exists(target) { return false }
     // Not into itself.
     if from.length <= to.length && sameBytes(from.bytes[0..from.length], to.bytes[0..from.length]) && (to.length == from.length || to.bytes[from.length] == 47) { return false }
+    if treeHolds(&from, &to) { return false }
     return copyTreeAt(&from, &to)
+}
+
+fn sameNode(first: *const Stat, second: *const Stat) -> bool {
+    return first.*.inode != 0 && first.*.inode == second.*.inode && first.*.device == second.*.device && first.*.specialDevice == second.*.specialDevice
+}
+
+// Whether the folder at `from` is the folder `to` would be made in, or
+// one above it, by what the folders are and not by how their paths are
+// written: a target reached through a link into the source (or with ".."
+// in its path) lies in the source although its text does not begin with
+// the source's, and a copy to there would copy its own copy until the
+// paths are too long. Asked upwards from the target's folder to the root,
+// each folder held against the source. False when it cannot be asked (the
+// copy then fails or not on its own).
+fn treeHolds(from: *TreePath, to: *TreePath) -> bool {
+    var source: Stat = undefined
+    if statusAt(treeText(from), &source, true) != 0 || source.mode & MODE_KIND != MODE_DIRECTORY { return false }
+    var above: TreePath = undefined
+    var length = to.*.length
+    while length > 0 && to.*.bytes[length - 1] != 47 { length -= 1 }
+    if length == 0 {
+        above.bytes[0] = 46
+        treeCut(&above, 1)
+    } else {
+        var index: usize = 0
+        while index < length {
+            above.bytes[index] = to.*.bytes[index]
+            index += 1
+        }
+        // ("/name" is made in "/", "a/name" in "a/.".)
+        above.bytes[length] = 46
+        treeCut(&above, length + 1)
+    }
+    var before: Stat = undefined
+    var known = false
+    while true {
+        var status: Stat = undefined
+        if statusAt(treeText(&above), &status, false) != 0 { return false }
+        if sameNode(&source, &status) { return true }
+        // The root is its own "..".
+        if known && sameNode(&before, &status) { return false }
+        before = status
+        known = true
+        if !treePush(&above, "..") { return false }
+    }
+    return false
 }
 
 fn copyTreeAt(from: *TreePath, to: *TreePath) -> bool {
@@ -813,6 +864,443 @@ pub fn moveTree(source: [*]const u8, target: [*]const u8) -> bool {
     }
     if !copyTree(source, target) { return false }
     return removeTree(source)
+}
+
+// ---------------------------------------------------------------------------
+// The same three in steps, for a caller that shows how far it is and may
+// stop: a file manager's copy beside its window. A step does one entry (a
+// file with up to TREE_PIECE of its bytes, a link, a folder opened or
+// closed) and returns; between two steps the caller reads `files` and
+// `bytes`, and ends with treeEnd whenever it likes:
+//
+//     var walk: fs.TreeWalk = undefined
+//     if !fs.copyTreeBegin(&walk, source, target) { return false }
+//     while fs.treeStep(&walk) { if stopAsked() { break } }
+//     return fs.treeEnd(&walk)
+//
+// Ended before its last step, a copy removes what it made at the target
+// (nothing half stays), and a move leaves the source as it was: a move
+// removes at the source only after everything is whole at the target, and
+// one ended while it removes there leaves the rest in both places. Folders
+// nest up to TREE_DEPTH deep here (what lies deeper counts as failed).
+
+pub const TREE_PIECE: usize = 4194304
+pub const TREE_DEPTH: usize = 256
+
+const TREE_IDLE: u32 = 0
+const TREE_COPYING: u32 = 1
+const TREE_REMOVING: u32 = 2
+const TREE_DONE: u32 = 3
+const TREE_LEVEL_BYTES: usize = 4096
+const TREE_LEVEL_BUFFER: usize = 3072
+
+// An open folder of the walk (a page each).
+const TreeLevel = struct {
+    directory: File
+    reader: Entries
+    from_length: usize
+    to_length: usize
+    mode: u32
+    removed: bool               // removing: something went in this reading
+    whole: bool                 // removing: nothing stayed so far
+    begun: bool                 // removing: a reading has begun
+}
+
+pub const TreeWalk = struct {
+    files: usize                // entries done: files, links and folders
+    bytes: usize                // bytes of files written at the target
+    failed: usize               // entries that could not be copied or removed
+    state: u32
+    moving: bool
+    started: bool               // the first entry was looked at
+    made: bool                  // a copy made something at the target
+    depth: usize
+    levels: [256]usize
+    // The file in work.
+    copying: bool
+    ranged: u32                 // 0: not known yet, 1: copy_file_range, 2: read and write
+    input: File
+    output: File
+    status: Stat
+    buffer: usize               // for read and write, COPY_BUFFER_SIZE, when needed
+    from: TreePath
+    to: TreePath
+}
+
+fn treeLevel(walk: *TreeWalk, index: usize) -> *TreeLevel {
+    unsafe { return @ptrFromInt(*TreeLevel, walk.*.levels[index]) }
+}
+
+fn treeReset(walk: *TreeWalk, state: u32, moving: bool) -> void {
+    walk.*.files = 0
+    walk.*.bytes = 0
+    walk.*.failed = 0
+    walk.*.state = state
+    walk.*.moving = moving
+    walk.*.started = false
+    walk.*.made = false
+    walk.*.depth = 0
+    walk.*.copying = false
+    walk.*.ranged = 0
+    walk.*.buffer = 0
+    walk.*.from.length = 0
+    walk.*.to.length = 0
+}
+
+// Begins the copy of `source` to `target` as copyTree does it; false when
+// it cannot begin (the target is there, or lies in the source).
+pub fn copyTreeBegin(walk: *TreeWalk, source: [*]const u8, target: [*]const u8) -> bool {
+    treeReset(walk, TREE_IDLE, false)
+    if !treeLoad(&walk.*.from, source) || !treeLoad(&walk.*.to, target) { return false }
+    if exists(target) { return false }
+    const length = walk.*.from.length
+    if length <= walk.*.to.length && sameBytes(walk.*.from.bytes[0..length], walk.*.to.bytes[0..length]) && (walk.*.to.length == length || walk.*.to.bytes[length] == 47) { return false }
+    if treeHolds(&walk.*.from, &walk.*.to) { return false }
+    walk.*.state = TREE_COPYING
+    return true
+}
+
+// Begins the move of `source` to `target` as moveTree does it. On the same
+// file system it is done here (no step is left); else the steps copy and
+// then remove.
+pub fn moveTreeBegin(walk: *TreeWalk, source: [*]const u8, target: [*]const u8) -> bool {
+    treeReset(walk, TREE_IDLE, true)
+    var result: isize = 0
+    result = host.renameAt(host.AT_FDCWD, source, host.AT_FDCWD, target, RENAME_NO_REPLACE)
+    if result != 0 {
+        if result == EINVAL {
+            if exists(target) { return false }
+            if rename(source, target) { result = 0 }
+        } else if result != EXDEV {
+            return false
+        }
+    }
+    if result == 0 {
+        walk.*.files = 1
+        walk.*.state = TREE_DONE
+        return true
+    }
+    if !copyTreeBegin(walk, source, target) { return false }
+    walk.*.moving = true
+    return true
+}
+
+// Begins the removal of `path` as removeTree does it.
+pub fn removeTreeBegin(walk: *TreeWalk, path: [*]const u8) -> bool {
+    treeReset(walk, TREE_IDLE, false)
+    if !treeLoad(&walk.*.from, path) { return false }
+    walk.*.state = TREE_REMOVING
+    return true
+}
+
+// Whether the walk has done all its steps (treeEnd says how they went).
+pub fn treeFinished(walk: *const TreeWalk) -> bool { return walk.*.state == TREE_DONE }
+
+// Opens the folder at `from` as the next level; false when it cannot.
+fn treeEnter(walk: *TreeWalk, mode: u32) -> bool {
+    if walk.*.depth >= TREE_DEPTH { return false }
+    const directory = open(treeText(&walk.*.from), READ_ONLY | DIRECTORY, 0)
+    if !isValid(directory) { return false }
+    const allocator: page_allocator.Allocator = page_allocator.init()
+    const allocation = allocator.alloc(TREE_LEVEL_BYTES, 8)
+    if allocation == null {
+        const closed = close(directory)
+        return false
+    }
+    const memory = allocation.?
+    var address: usize = 0
+    unsafe { address = @intFromPtr(memory) }
+    walk.*.levels[walk.*.depth] = address
+    const level = treeLevel(walk, walk.*.depth)
+    var bytes: [*]u8 = undefined
+    unsafe { bytes = @ptrFromInt([*]u8, address + TREE_LEVEL_BYTES - TREE_LEVEL_BUFFER) }
+    level.*.directory = directory
+    level.*.reader = entries(directory, bytes, TREE_LEVEL_BUFFER)
+    level.*.from_length = walk.*.from.length
+    level.*.to_length = walk.*.to.length
+    level.*.mode = mode
+    level.*.removed = false
+    level.*.whole = true
+    level.*.begun = false
+    walk.*.depth += 1
+    return true
+}
+
+// Closes the deepest level and gives its page back; the paths are the
+// folder's again.
+fn treeLeave(walk: *TreeWalk) -> void {
+    walk.*.depth -= 1
+    const level = treeLevel(walk, walk.*.depth)
+    const closed = close(level.*.directory)
+    treeCut(&walk.*.from, level.*.from_length)
+    treeCut(&walk.*.to, level.*.to_length)
+    const allocator: page_allocator.Allocator = page_allocator.init()
+    unsafe { allocator.free(@ptrFromInt([*]u8, walk.*.levels[walk.*.depth]), TREE_LEVEL_BYTES, 8) }
+}
+
+// The file in work is closed; a failed one leaves nothing at the target.
+fn treeFileClose(walk: *TreeWalk, ok: bool) -> void {
+    const closed_input = close(walk.*.input)
+    const closed_output = close(walk.*.output)
+    walk.*.copying = false
+    if ok {
+        const timed = setTimes(treeText(&walk.*.to), walk.*.status.accessedSeconds, walk.*.status.accessedNanoseconds, walk.*.status.modifiedSeconds, walk.*.status.modifiedNanoseconds, true)
+        walk.*.files += 1
+    } else {
+        const removed = delete(treeText(&walk.*.to))
+        walk.*.failed += 1
+    }
+}
+
+// Up to TREE_PIECE more bytes of the file in work, inside the kernel while
+// it takes that (copyRange), else through a buffer.
+fn treeFilePiece(walk: *TreeWalk) -> void {
+    var done: usize = 0
+    while done < TREE_PIECE {
+        if walk.*.ranged != 2 {
+            const amount = copyRange(walk.*.input, walk.*.output, COPY_SPLICE_SIZE)
+            if amount > 0 {
+                walk.*.ranged = 1
+                done += @bitCast(usize, amount)
+                walk.*.bytes += @bitCast(usize, amount)
+                continue
+            }
+            if walk.*.ranged == 1 {
+                treeFileClose(walk, amount == 0)
+                return
+            }
+            walk.*.ranged = 2
+        }
+        if walk.*.buffer == 0 {
+            const allocator: page_allocator.Allocator = page_allocator.init()
+            const allocation = allocator.alloc(COPY_BUFFER_SIZE, 8)
+            if allocation == null {
+                treeFileClose(walk, false)
+                return
+            }
+            unsafe { walk.*.buffer = @intFromPtr(allocation.?) }
+        }
+        var buffer: [*]u8 = undefined
+        unsafe { buffer = @ptrFromInt([*]u8, walk.*.buffer) }
+        const got = read(walk.*.input, buffer, COPY_BUFFER_SIZE)
+        if got <= 0 {
+            treeFileClose(walk, got == 0)
+            return
+        }
+        if !writeAllBytes(walk.*.output, buffer, @bitCast(usize, got)) {
+            treeFileClose(walk, false)
+            return
+        }
+        done += @bitCast(usize, got)
+        walk.*.bytes += @bitCast(usize, got)
+    }
+}
+
+// What is at `from` goes to `to`: a link and an empty file at once, a
+// file's first piece, a folder made and opened.
+fn treeCopyEntry(walk: *TreeWalk) -> void {
+    var status: Stat = undefined
+    if statusAt(treeText(&walk.*.from), &status, true) != 0 {
+        walk.*.failed += 1
+        return
+    }
+    const kind = status.mode & MODE_KIND
+    if kind == MODE_LINK {
+        var link: [4096]u8 = undefined
+        var bytes: [*]u8 = undefined
+        unsafe { bytes = @ptrCast([*]u8, &link) }
+        const length = readLink(treeText(&walk.*.from), bytes, PATH_MAX - 1)
+        var linked = false
+        if length >= 0 {
+            bytes[@intCast(usize, length)] = 0
+            linked = symbolicLink(bytes, treeText(&walk.*.to))
+        }
+        if linked {
+            walk.*.files += 1
+            walk.*.made = true
+        } else {
+            walk.*.failed += 1
+        }
+        return
+    }
+    if kind == MODE_DIRECTORY {
+        // Writable for us while it fills, its own mode after.
+        if !makeDir(treeText(&walk.*.to), @intCast(usize, (status.mode & 4095) | 448)) {
+            walk.*.failed += 1
+            return
+        }
+        walk.*.made = true
+        if !treeEnter(walk, status.mode & 4095) {
+            const moded = chmod(treeText(&walk.*.to), @intCast(usize, status.mode & 4095))
+            walk.*.failed += 1
+        }
+        return
+    }
+    if kind != MODE_FILE {
+        walk.*.failed += 1
+        return
+    }
+    const input = open(treeText(&walk.*.from), READ_ONLY, 0)
+    if !isValid(input) {
+        walk.*.failed += 1
+        return
+    }
+    const output = open(treeText(&walk.*.to), WRITE_ONLY | CREATE | OPEN_EXCLUSIVE, @intCast(usize, status.mode & 4095))
+    if !isValid(output) {
+        const closed = close(input)
+        walk.*.failed += 1
+        return
+    }
+    walk.*.made = true
+    walk.*.input = input
+    walk.*.output = output
+    walk.*.status = status
+    walk.*.ranged = 0
+    walk.*.copying = true
+    treeFilePiece(walk)
+}
+
+// What is at `from` goes away: anything but a folder at once, a folder is
+// opened. True when it went or was opened.
+fn treeRemoveEntry(walk: *TreeWalk) -> bool {
+    var status: Stat = undefined
+    if statusAt(treeText(&walk.*.from), &status, true) != 0 {
+        walk.*.failed += 1
+        return false
+    }
+    if status.mode & MODE_KIND != MODE_DIRECTORY {
+        if delete(treeText(&walk.*.from)) {
+            walk.*.files += 1
+            return true
+        }
+        walk.*.failed += 1
+        return false
+    }
+    if !treeEnter(walk, 0) {
+        walk.*.failed += 1
+        return false
+    }
+    return true
+}
+
+// The walk's first entry is done and no folder is open: a copy that is a
+// move goes on to remove the source when all of it is at the target.
+fn treeTurn(walk: *TreeWalk) -> bool {
+    if walk.*.state == TREE_COPYING && walk.*.moving && walk.*.failed == 0 {
+        walk.*.state = TREE_REMOVING
+        walk.*.started = false
+        return true
+    }
+    walk.*.state = TREE_DONE
+    return false
+}
+
+// One step. False when nothing is left to do.
+pub fn treeStep(walk: *TreeWalk) -> bool {
+    if walk.*.state != TREE_COPYING && walk.*.state != TREE_REMOVING { return false }
+    if walk.*.copying {
+        treeFilePiece(walk)
+        return true
+    }
+    if walk.*.state == TREE_COPYING {
+        if !walk.*.started {
+            walk.*.started = true
+            treeCopyEntry(walk)
+            return true
+        }
+        if walk.*.depth == 0 { return treeTurn(walk) }
+        const level = treeLevel(walk, walk.*.depth - 1)
+        var entry: Entry = undefined
+        while nextEntry(&level.*.reader, &entry) {
+            if isDotName(entry.name) { continue }
+            const name = entry.name.pointer[0..entry.name.length]
+            treeCut(&walk.*.from, level.*.from_length)
+            treeCut(&walk.*.to, level.*.to_length)
+            if treePush(&walk.*.from, name) && treePush(&walk.*.to, name) {
+                treeCopyEntry(walk)
+            } else {
+                walk.*.failed += 1
+            }
+            return true
+        }
+        if level.*.reader.failed { walk.*.failed += 1 }
+        const mode = level.*.mode
+        treeLeave(walk)
+        const moded = chmod(treeText(&walk.*.to), @intCast(usize, mode))
+        walk.*.files += 1
+        return true
+    }
+    if !walk.*.started {
+        walk.*.started = true
+        const begun = treeRemoveEntry(walk)
+        return true
+    }
+    if walk.*.depth == 0 { return treeTurn(walk) }
+    const level = treeLevel(walk, walk.*.depth - 1)
+    // Read again from the start after each reading that removed
+    // something: removing while reading can skip entries on some file
+    // systems.
+    if !level.*.begun {
+        const rewound = seek(level.*.directory, 0, SEEK_START)
+        level.*.reader.filled = 0
+        level.*.reader.at = 0
+        level.*.removed = false
+        level.*.begun = true
+    }
+    var entry: Entry = undefined
+    while nextEntry(&level.*.reader, &entry) {
+        if isDotName(entry.name) { continue }
+        treeCut(&walk.*.from, level.*.from_length)
+        if treePush(&walk.*.from, entry.name.pointer[0..entry.name.length]) {
+            const depth = walk.*.depth
+            if treeRemoveEntry(walk) {
+                // (A folder opened is removed when its level closes.)
+                if walk.*.depth == depth { level.*.removed = true }
+            } else {
+                level.*.whole = false
+            }
+        } else {
+            walk.*.failed += 1
+            level.*.whole = false
+        }
+        return true
+    }
+    if level.*.removed && level.*.whole {
+        level.*.begun = false
+        return true
+    }
+    const whole = level.*.whole
+    treeLeave(walk)
+    var gone = false
+    if whole { gone = removeDir(treeText(&walk.*.from)) }
+    if gone { walk.*.files += 1 } else { walk.*.failed += 1 }
+    if walk.*.depth > 0 {
+        const above = treeLevel(walk, walk.*.depth - 1)
+        if gone { above.*.removed = true } else { above.*.whole = false }
+    }
+    return true
+}
+
+// Ends the walk: what is open is closed. True when every step was done and
+// nothing failed. Ended earlier, a copy (a move still copying too) removes
+// what it made at the target; a removal just stops.
+pub fn treeEnd(walk: *TreeWalk) -> bool {
+    const finished = walk.*.state == TREE_DONE
+    const copying = walk.*.state == TREE_COPYING
+    if walk.*.copying { treeFileClose(walk, false) }
+    // (Leaving a level makes the paths its folder's: the first entry's at
+    // the end.)
+    while walk.*.depth > 0 { treeLeave(walk) }
+    if walk.*.buffer != 0 {
+        const allocator: page_allocator.Allocator = page_allocator.init()
+        unsafe { allocator.free(@ptrFromInt([*]u8, walk.*.buffer), COPY_BUFFER_SIZE, 8) }
+        walk.*.buffer = 0
+    }
+    if copying && walk.*.made {
+        const removed = removeTree(treeText(&walk.*.to))
+    }
+    walk.*.state = TREE_IDLE
+    return finished && walk.*.failed == 0
 }
 
 // A name for `name` in `folder` that nothing has yet: name, "name 2",

@@ -642,6 +642,19 @@
 #                                       last value, cancel, attended
 #                                       across a close, never run by
 #                                       the loop
+#   tests/1000_fs_tree_steps_runtime.mlx  std.fs's trees in steps: a copy,
+#                                       a move and a removal counted and
+#                                       ended in the middle
+#   tests/1001_file_jobs_runtime.mlx    the desktop's file work beside a
+#                                       loop: requests in their order,
+#                                       stopped, closed on, the trash
+#   tests/1002_filemanager_visible_range_runtime.mlx  the file manager
+#                                       draws from the first visible item
+#   tests/1004_folder_reading_runtime.mlx  a folder read by a task, in
+#                                       parts or whole
+#   tests/1003_thumbs_task_runtime.mlx  the desktop's thumbnails made by
+#                                       a task: the cache, the marks,
+#                                       the bound, a changed folder
 #   tests/962_task_pool_storm_runtime.mlx  everything at once, and the
 #                                       process's end in it
 #   tests/963_task_deque_runtime.mlx    the pool's deque under thieves
@@ -1100,6 +1113,11 @@ run 996_work_beside_close_runtime "work beside a loop ended from outside: a slee
 run 997_work_beside_wake_runtime "the wake of work beside a loop: works that spawned nothing have no thread and no descriptor; forty thousand posts while the loop is busy are one wake, every value in order; few wakes beside the values when the loop takes meanwhile; nothing posted, not ready; two loops' works apart, one closed and the other's work as it is; the handle waited on beside a pipe"
 run 998_work_beside_use_runtime "what a window does with its slow work, in both shapes the interface could have had: a directory of some nine hundred names read by a task in parts of 64 and a picture decoded at once, taken by the loop from places; gone on to another directory twenty times before the first was read, the second alone shown; what is no picture and no directory as failures; closed half read; the same reading with completion calls"
 run 999_work_beside_edges_runtime "work beside a loop at its edges: the end of a work taken once and after its last value, two thousand times against the task; a cancelled place ends what it holds at once, a thousand works replaced while they post leave nothing; works closed by their own close attended still when spawned on again (waited, posted); work begun from another's delivery fifty deep; a failure after posts; with every thread of the pool asleep the next work is not run by the spawning call and is delivered when one comes back"
+run 1000_fs_tree_steps_runtime "std.fs's trees in steps: a tree with a file of 9 MiB, a link and folders in folders copied step by step is what copyTree makes, files and bytes counted, the large file in several steps; ended in the middle of a file or between two, nothing at the target and the source whole; a copy into its own source through a link or with .. in the path not begun; a move on one file system done at once, to another one copied and only then removed; a removal counted, ended early"
+run 1001_file_jobs_runtime "the desktop's file work beside a loop (projects/desktop/shared/transfers.mlx): a tree copied by a task with its progress, second names, two requests in their order, one stopped in its first path and one after it, works closed during a copy, a move, failures counted, the trash"
+run 1002_filemanager_visible_range_runtime "the file manager's visible range from the scroll position: the items a drawing begins and ends with are the ones a walk over all 16,384 finds, grid and list, at every scroll position near the top and the end"
+run 1003_thumbs_task_runtime "the desktop's thumbnails beside a loop (projects/desktop/shared/thumbs.mlx): a picture made by a task and read back from the cache, no picture and a 400-megapixel header marked and not decoded, a batch of twelve ended by a changed folder, a picture replaced while the task reads it and a file that became a picture after its mark asked for again, the works closed on a batch"
+run 1004_folder_reading_runtime "a folder read beside a loop (projects/filemanager-shared/reading.mlx): 3,000 files, a folder, a program and two links read whole in one part and as they come with the first 256 first, a path that is no folder said so, asked again only the newest reading taken, the works closed during a reading"
 run 910_resonance_system_runtime "what resonance asks of the system it runs on (projects/desktop/audio/system.mlx) through the loop it runs on (dbus.loop), built for the host: a period timer readable by its token and not before its period; however the reads fall, what it says it fired adds up to the periods that passed by the clock (none early, none lost, a pause of several periods caught up in one read); what fired before timerTaken dropped; two timers apart; closed, nothing wakes the loop; no period no timer, a period past the clock's end one that never comes; INT and TERM on the stop handle, each said once; who holds something the process that has it open, by its name from /proc, cut to the room given, nobody what nobody has; ALSA's cards and PulseAudio apps Linux's"
 run 786_compositor_lock_hotkey_runtime "the compositor's lock hotkey under keyboard-shortcuts-inhibit (windows.mlx, keyboardKey, built for the host): a window that took the hotkeys gets Super and the other hotkeys, the lock hotkey still runs the locker and does not reach the window, Super does not stay held; without an inhibitor as ever"
 run 890_card_canvas_kernels_runtime "Voyager's card canvas's kernels (projects/webkit/port/mlx/card), compiled by our Vulkan driver's shader compiler and run in the interpreter of the card's words, word for word the processor's reference: the sprite for every alpha, the quad through maps at chance with edges, masks and matrices, the blur against three boxes run"

@@ -1,0 +1,541 @@
+// File work beside a window (Polaris, the dock): copying, moving,
+// trashing and deleting whole trees, and emptying the trash, as tasks
+// beside the window's loop (std.task's Works and Work(T)), so that the
+// window draws and takes input while the disk works, shows how far the
+// work is, and can stop it.
+//
+// A program has one `Jobs` (plain bookkeeping: it may lie in the window's
+// state) and, beside its works, one place for the task, a
+// `task.Work(Progress)`. It gives the jobs requests: what to do, where
+// to, and the paths, all as bytes the task will own. One request runs at
+// a time; those handed in meanwhile wait in a queue and run in their
+// order (two copies at once would choose the same free name, and one
+// disk does not get faster by two readers). While one runs the task posts
+// how far it is, some ten times a second. What the program writes, with
+// its works and the place in a variable of its own:
+//
+//     var beside = Beside.{ .works = task.Works.init(), .copying = task.Work(transfers.Progress).init() }
+//
+//     fn runJobs(state: *State) -> void {         // after each submit and each end
+//         var record = owned.List(u8).init(shared.heap)
+//         if transfers.ready(&state.*.jobs, &record) { transfers.spawn(&beside.copying, &beside.works, @move(record)) }
+//     }
+//     // EVENT_WORK:
+//     while beside.copying.has() { transfers.heard(&state.*.jobs, beside.copying.take()) }
+//     if beside.copying.takeEnd() {
+//         var outcome: transfers.Outcome = undefined
+//         transfers.ended(&state.*.jobs, &outcome)   // say what failed, read the folder again
+//         runJobs(state)
+//     }
+//     // EVENT_CLOSED: std.ui.work's close, then beside.copying.cancel() and transfers.close(&state.*.jobs)
+//
+// (The works and the place are not in the window's state, and the jobs
+// hold neither: a struct with a place of work in it is held to the
+// ownership rules in every function that touches it, and a window's state
+// is touched by all of the program. A variable of a module, in turn,
+// holds no owner, so the jobs with their queue lie in the state.)
+//
+// Stopping (`stop`, the user's Cancel) and closing (std.ui.work's close)
+// both end the work at its next step, a file or 4 MiB of a large one
+// (std.fs's TreeWalk): the item in work is undone (a copy removes what it
+// made at the target; a move has removed nothing at the source before all
+// of it was at the target, so the source is whole), the items done before
+// stay done, the ones not begun are not begun.
+//
+// Why a task of the pool and not a Safe Thread: the work waits for the
+// disk nearly all the time, which is what a thread of its own is for, but
+// a thread is spawned on a scope, and a scope is the parameter of a block
+// that returns when its work has: a window's handler has none that
+// outlives it. The works of a loop are the piece of std that hands a
+// result back to the window's thread, and they run tasks of the pool. The
+// cost is one of the pool's threads (it has up to twice the processors)
+// held while a copy waits: one, because a window runs one request at a
+// time; the thumbnails and the folder's reading have the others.
+const std = @import("std")
+const task = @import("std.task")
+const owned = @import("std.owned")
+const shared = @import("std.shared")
+const sync = @import("std.sync")
+const places = @import("./places.mlx")
+const apps_module = @import("./apps.mlx")
+
+const Path = apps_module.Path
+
+// What a request does with its paths.
+pub const COPY: u8 = 1          // into the target folder, under a free name
+pub const MOVE: u8 = 2          // the same, moved
+pub const TRASH: u8 = 3         // into the trash whose files directory is the target
+pub const DELETE: u8 = 4        // removed for good
+pub const DELETE_TRASHED: u8 = 5    // removed from the trash, with the trash's note on each
+pub const EMPTY_TRASH: u8 = 6   // the path is the trash's directory: everything in it goes
+pub const TRASH_FILES: u8 = 7   // TRASH, but apps' desktop entries stay (a drop on the trash)
+pub const RESTORE: u8 = 8       // the paths come in pairs: from, to (not over anything there)
+
+// How far the running request is: a value the task posts.
+pub const Progress = struct {
+    item: usize                 // paths done (or failed) so far
+    items: usize                // paths of the request
+    files: usize                // files, links and folders done
+    bytes: usize                // bytes written
+    failed: usize               // paths that failed
+    stopped: bool               // ended by `stop`
+    ended: bool                 // the last value of the request
+}
+
+// How a request ended, for the window to say and to read its folder
+// again.
+pub const Outcome = struct {
+    kind: u8
+    tag: u8                     // what the window gave the request with
+    failed: usize               // paths that failed
+    done: usize                 // paths that are done
+    stopped: bool
+    files: usize                // files, links and folders done
+    bytes: usize                // bytes written
+    target: Path                // the request's target ("" where it has none)
+}
+
+// Set by `stop`, read by the task between its steps. The program's one:
+// a program has one `Jobs` (its window's), and one request runs at a
+// time. (A variable of the module: a value both threads hold a share of
+// would be an owner, and the jobs lie in a window's state, which holds
+// none.)
+var halt: sync.Atomic(u32) = sync.Atomic(u32).init(0)
+
+pub const Jobs = struct {
+    // The requests that wait: each four bytes of length and the record,
+    // in memory of the program's heap (made with the first request),
+    // read from `queueAt`.
+    queue: std.fs.ArrayList
+    queueMade: bool
+    queueAt: usize
+    waiting: usize
+    running: bool
+    kind: u8
+    tag: u8
+    target: Path
+    now: Progress
+}
+
+// A request being put together: the record the task will own. The first
+// byte is the kind, the second a tag of the window's (it comes back with
+// the outcome: which of its commands this was), then the target and each
+// path with a NUL after it. `submit` ends it; one that is not handed in
+// is ended with `drop`.
+pub const Request = struct {
+    bytes: std.fs.ArrayList
+    whole: bool
+}
+
+pub fn request(kind: u8, tag: u8, target: []const u8) -> Request {
+    var made: Request = undefined
+    std.fs.ArrayList.initAt(&made.bytes, std.heap.allocator(), 256)
+    made.whole = std.fs.ArrayList.appendAt(&made.bytes, kind) && std.fs.ArrayList.appendAt(&made.bytes, tag)
+    add(&made, target)
+    return made
+}
+
+pub fn add(into: *Request, path: []const u8) -> void {
+    for byte in path { into.*.whole = into.*.whole && std.fs.ArrayList.appendAt(&into.*.bytes, byte) }
+    into.*.whole = into.*.whole && std.fs.ArrayList.appendAt(&into.*.bytes, 0)
+}
+
+// Every file:// path of a text/uri-list.
+pub fn addList(into: *Request, list: []const u8) -> void {
+    var path: Path = undefined
+    var line: usize = 0
+    while places.uriPath(list, line, &path) {
+        add(into, path.bytes[0..path.length])
+        line += 1
+    }
+}
+
+// How many paths it has.
+pub fn count(of: *const Request) -> usize {
+    var zeros: usize = 0
+    var index: usize = 0
+    while index < of.*.bytes.length {
+        if of.*.bytes.items[index] == 0 { zeros += 1 }
+        index += 1
+    }
+    return if zeros > 0 { zeros - 1 } else { 0 }
+}
+
+pub fn drop(of: *Request) -> void { std.fs.ArrayList.deinit(of.*.bytes) }
+
+// Jobs with nothing to do yet.
+pub fn init(jobs: *Jobs) -> void {
+    jobs.*.queueMade = false
+    jobs.*.queueAt = 0
+    jobs.*.waiting = 0
+    jobs.*.running = false
+    jobs.*.kind = 0
+    jobs.*.tag = 0
+    jobs.*.target.length = 0
+    jobs.*.now = none()
+}
+
+fn none() -> Progress { return Progress.{ .item = 0, .items = 0, .files = 0, .bytes = 0, .failed = 0, .stopped = false, .ended = false } }
+
+// Whether a request runs or waits.
+pub fn busy(jobs: *const Jobs) -> bool { return jobs.*.running || jobs.*.waiting > 0 }
+
+// Hands a request in, and ends it: it waits its turn (see `ready`). False
+// when it could not be taken (no memory, or it names nothing): nothing of
+// it is done then.
+pub fn submit(jobs: *Jobs, handed: *Request) -> bool {
+    const taken = queued(jobs, handed)
+    drop(handed)
+    return taken
+}
+
+fn queued(jobs: *Jobs, handed: *const Request) -> bool {
+    if !handed.*.whole || count(handed) == 0 { return false }
+    if !jobs.*.queueMade {
+        std.fs.ArrayList.initAt(&jobs.*.queue, std.heap.allocator(), 4096)
+        jobs.*.queueMade = true
+    }
+    // (All of it or none: what did not fit is cut off again.)
+    const before = jobs.*.queue.length
+    const length = handed.*.bytes.length
+    var whole = true
+    var shift: usize = 0
+    while shift < 32 {
+        whole = whole && std.fs.ArrayList.appendAt(&jobs.*.queue, @intCast(u8, (length >> shift) & 255))
+        shift += 8
+    }
+    var index: usize = 0
+    while index < length {
+        whole = whole && std.fs.ArrayList.appendAt(&jobs.*.queue, handed.*.bytes.items[index])
+        index += 1
+    }
+    if !whole {
+        jobs.*.queue.length = before
+        return false
+    }
+    jobs.*.waiting += 1
+    return true
+}
+
+// The kind and the target of the record `bytes` into the jobs: what runs
+// now.
+fn describe(jobs: *Jobs, bytes: []const u8) -> void {
+    jobs.*.kind = bytes[0]
+    jobs.*.tag = bytes[1]
+    apps_module.pathClear(&jobs.*.target)
+    var at: usize = 2
+    while bytes[at] != 0 {
+        if jobs.*.target.length < 1020 {
+            jobs.*.target.bytes[jobs.*.target.length] = bytes[at]
+            jobs.*.target.length += 1
+        }
+        at += 1
+    }
+}
+
+// The record at `at` of the queue copied into `record`: where the next
+// one begins, 0 when there was no memory for it.
+fn unqueue(queue: []const u8, at: usize, record: *owned.List(u8)) -> usize {
+    var length: usize = 0
+    var shift: usize = 0
+    while shift < 32 {
+        length |= @intCast(usize, queue[at + shift / 8]) << shift
+        shift += 8
+    }
+    var index: usize = 0
+    while index < length {
+        const appended: shared.AllocError!void = record.*.append(queue[at + 4 + index])
+        match appended {
+            shared.AllocError.OutOfMemory => { return 0 }
+            else => {}
+        }
+        index += 1
+    }
+    return at + 4 + length
+}
+
+// When nothing runs and a request waits: its record into `record` (an
+// empty list), and true; the caller spawns it at once (`spawn`). Asked
+// after every `submit` and every `ended`. (Two calls: the works are not
+// given to a function along with anything it changes.)
+pub fn ready(jobs: *Jobs, record: *owned.List(u8)) -> bool {
+    if jobs.*.running || jobs.*.waiting == 0 { return false }
+    const after = unqueue(jobs.*.queue.items[0..jobs.*.queue.length], jobs.*.queueAt, record)
+    jobs.*.queueAt = after
+    jobs.*.waiting -= 1
+    // (Without memory for a record the queue is dropped.)
+    if jobs.*.waiting == 0 || after == 0 { forget(jobs) }
+    if after == 0 { return false }
+    describe(jobs, record.*.items())
+    jobs.*.now = none()
+    jobs.*.running = true
+    halt.store(0)
+    return true
+}
+
+// Starts the task of a record `ready` gave, beside the loop of `works`.
+pub fn spawn(work: *const task.Work(Progress), works: *const task.Works, record: owned.List(u8)) -> void {
+    work.*.spawnWith(works) |out| { try run(&record, out) }
+}
+
+// The queue is empty again.
+fn forget(jobs: *Jobs) -> void {
+    if jobs.*.queueMade { jobs.*.queue.length = 0 }
+    jobs.*.queueAt = 0
+    jobs.*.waiting = 0
+}
+
+// In EVENT_WORK, for each value the place has: how far the request is.
+pub fn heard(jobs: *Jobs, progress: Progress) -> void { jobs.*.now = progress }
+
+// In EVENT_WORK, when the place's `takeEnd` said so: the request ended,
+// how into `outcome`. The caller then starts the next that waits.
+pub fn ended(jobs: *Jobs, outcome: *Outcome) -> void {
+    outcome.*.kind = jobs.*.kind
+    outcome.*.tag = jobs.*.tag
+    // (A task that failed outright posted no last value: every path it
+    // did not get to counts.)
+    outcome.*.failed = jobs.*.now.failed
+    if !jobs.*.now.ended { outcome.*.failed = if jobs.*.now.items > jobs.*.now.item { jobs.*.now.items - jobs.*.now.item + jobs.*.now.failed } else { jobs.*.now.failed + 1 } }
+    outcome.*.done = if jobs.*.now.item > jobs.*.now.failed { jobs.*.now.item - jobs.*.now.failed } else { 0 }
+    outcome.*.stopped = jobs.*.now.stopped
+    outcome.*.files = jobs.*.now.files
+    outcome.*.bytes = jobs.*.now.bytes
+    outcome.*.target = jobs.*.target
+    jobs.*.running = false
+    jobs.*.now = none()
+}
+
+// The user's Cancel: the running request ends at its next step, undoing
+// the item it is at, and the ones that wait are dropped. Its end comes as
+// any other's.
+pub fn stop(jobs: *Jobs) -> void {
+    if jobs.*.running { halt.store(1) }
+    forget(jobs)
+}
+
+// The window goes (after std.ui.work's close, which cancelled and joined
+// the task, and the place's cancel): nothing waits any more, and the
+// queue's memory is given back.
+pub fn close(jobs: *Jobs) -> void {
+    forget(jobs)
+    if jobs.*.queueMade {
+        std.fs.ArrayList.deinit(jobs.*.queue)
+        jobs.*.queueMade = false
+    }
+    jobs.*.running = false
+}
+
+// ---------------------------------------------------------------------------
+// In the task.
+
+const RAN: u8 = 0
+const STOPPED: u8 = 1
+const CANCELLED: u8 = 2
+
+// Between two posts of the progress (nanoseconds).
+const POST_EVERY: u64 = 100000000
+const FEW: usize = 64
+
+fn cancelled() -> bool {
+    const check: task.Error!void = task.checkpoint()
+    match check {
+        task.Error.Cancelled => { return true }
+        else => { return false }
+    }
+}
+
+// What the request did so far, with the walk's own count on top.
+const Count = struct {
+    progress: Progress
+    posted: u64
+}
+
+fn post(count: *Count, walk: ?*const std.fs.TreeWalk, out: *const task.Port(Progress)) -> bool {
+    var progress = count.*.progress
+    if walk != null {
+        progress.files += walk.?.*.files
+        progress.bytes += walk.?.*.bytes
+    }
+    count.*.posted = std.time.monotonicNanoseconds()
+    const sent: task.Error!void = out.post(progress)
+    match sent {
+        task.Error.Cancelled => { return false }
+        else => { return true }
+    }
+}
+
+// The walk's steps, with a look between each two whether to go on.
+fn drive(walk: *std.fs.TreeWalk, count: *Count, out: *const task.Port(Progress)) -> u8 {
+    while std.fs.treeStep(walk) {
+        if halt.load() != 0 { return STOPPED }
+        if cancelled() { return CANCELLED }
+        if std.time.monotonicNanoseconds() - count.*.posted >= POST_EVERY {
+            if !post(count, walk, out) { return CANCELLED }
+        }
+    }
+    return RAN
+}
+
+fn counted(count: *Count, walk: *const std.fs.TreeWalk) -> void {
+    count.*.progress.files += walk.*.files
+    count.*.progress.bytes += walk.*.bytes
+}
+
+// The trash's note on the trashed file at `path` (Trash/files/NAME ->
+// Trash/info/NAME.trashinfo).
+fn notePath(path: []const u8, into: *Path) -> void {
+    apps_module.pathClear(into)
+    apps_module.pathAdd(into, places.parentPath(places.parentPath(path)))
+    apps_module.pathAdd(into, "/info/")
+    apps_module.pathAdd(into, places.baseName(path))
+    apps_module.pathAdd(into, ".trashinfo")
+}
+
+fn isAppEntry(path: []const u8) -> bool {
+    if path.length < 8 || !apps_module.sameText(path[path.length - 8..path.length], ".desktop") { return false }
+    return apps_module.containsText(path, "/applications/")
+}
+
+// One path of the request. How the walk ended (RAN also when there was
+// none), and into `ok` whether the path is done.
+fn one(kind: u8, path: []const u8, second: []const u8, target: []const u8, walk: *std.fs.TreeWalk, count: *Count, out: *const task.Port(Progress), ok: *bool) -> u8 {
+    ok.* = false
+    var from: Path = undefined
+    apps_module.pathClear(&from)
+    apps_module.pathAdd(&from, path)
+    if kind == COPY || kind == MOVE {
+        const begun = places.transferBegin(walk, path, target, kind == MOVE)
+        if begun != places.TRANSFER_BEGUN {
+            ok.* = begun == places.TRANSFER_DONE
+            return RAN
+        }
+        const how = drive(walk, count, out)
+        counted(count, walk)
+        ok.* = std.fs.treeEnd(walk)
+        return how
+    }
+    if kind == TRASH || kind == TRASH_FILES {
+        if kind == TRASH_FILES && isAppEntry(path) { return RAN }
+        var info: Path = undefined
+        if !places.trashBegin(walk, target, path, &info) { return RAN }
+        const how = drive(walk, count, out)
+        counted(count, walk)
+        ok.* = places.trashEnd(walk, &info)
+        return how
+    }
+    if kind == RESTORE {
+        var to: Path = undefined
+        apps_module.pathClear(&to)
+        apps_module.pathAdd(&to, second)
+        if second.length < 2 || second[0] != 47 || std.fs.exists(apps_module.pathEnd(&to)) { return RAN }
+        // (The folder it was in may be gone.)
+        _ = std.fs.makeDirectories(places.parentPath(second), 448)
+        if !std.fs.moveTreeBegin(walk, apps_module.pathEnd(&from), apps_module.pathEnd(&to)) { return RAN }
+        const how = drive(walk, count, out)
+        counted(count, walk)
+        ok.* = std.fs.treeEnd(walk)
+        if ok.* {
+            var info: Path = undefined
+            notePath(path, &info)
+            _ = std.fs.delete(apps_module.pathEnd(&info))
+        }
+        return how
+    }
+    if kind == EMPTY_TRASH {
+        // Its files and what it knows of them; its own directories stay.
+        var how = RAN
+        var part: usize = 0
+        while part < 2 && how == RAN {
+            var inner: Path = undefined
+            apps_module.pathClear(&inner)
+            apps_module.pathAdd(&inner, path)
+            apps_module.pathAdd(&inner, if part == 0 { "/files" } else { "/info" })
+            if std.fs.removeTreeBegin(walk, apps_module.pathEnd(&inner)) {
+                how = drive(walk, count, out)
+                counted(count, walk)
+                _ = std.fs.treeEnd(walk)
+            }
+            _ = std.fs.makeDirectories(inner.bytes[0..inner.length], 448)
+            part += 1
+        }
+        if how == RAN {
+            // (What stopped half way left the directories it was at:
+            // they are there again either way.)
+            ok.* = true
+        } else {
+            var inner: Path = undefined
+            apps_module.pathClear(&inner)
+            apps_module.pathAdd(&inner, path)
+            apps_module.pathAdd(&inner, "/info")
+            _ = std.fs.makeDirectories(inner.bytes[0..inner.length], 448)
+        }
+        return how
+    }
+    // DELETE, DELETE_TRASHED.
+    if !std.fs.removeTreeBegin(walk, apps_module.pathEnd(&from)) { return RAN }
+    const how = drive(walk, count, out)
+    counted(count, walk)
+    ok.* = std.fs.treeEnd(walk)
+    if ok.* && kind == DELETE_TRASHED {
+        var info: Path = undefined
+        notePath(path, &info)
+        _ = std.fs.delete(apps_module.pathEnd(&info))
+    }
+    return how
+}
+
+// The end of the text that begins at `at` (its NUL).
+fn textEnd(bytes: []const u8, at: usize) -> usize {
+    var end = at
+    while end < bytes.length && bytes[end] != 0 { end += 1 }
+    return end
+}
+
+// A whole request. It ends with a last value posted (how many paths
+// failed, whether it was stopped), or cancelled with none: the window is
+// gone then.
+fn run(record: *const owned.List(u8), out: *const task.Port(Progress)) -> !void {
+    const bytes = record.*.items()
+    const kind = bytes[0]
+    const target_end = textEnd(bytes, 2)
+    const target = bytes[2..target_end]
+    const pairs = kind == RESTORE
+    var count: Count = undefined
+    count.progress = none()
+    count.posted = 0
+    var at = target_end + 1
+    while at < bytes.length {
+        at = textEnd(bytes, at) + 1
+        count.progress.items += 1
+    }
+    if pairs { count.progress.items /= 2 }
+    var walk: std.fs.TreeWalk = undefined
+    at = target_end + 1
+    while at < bytes.length {
+        const end = textEnd(bytes, at)
+        var second_end = end
+        if pairs { second_end = textEnd(bytes, end + 1) }
+        const second = if pairs && end + 1 <= bytes.length { bytes[end + 1..second_end] } else { bytes[end..end] }
+        var ok = false
+        const how = one(kind, bytes[at..end], second, target, &walk, &count, out, &ok)
+        if how == CANCELLED { return task.Error.Cancelled }
+        if how == STOPPED {
+            count.progress.stopped = true
+            break
+        }
+        count.progress.item += 1
+        if !ok { count.progress.failed += 1 }
+        // (A request of a few paths says each one that is done; one of
+        // thousands only as time passes.)
+        if count.progress.items <= FEW && !post(&count, null, out) { return task.Error.Cancelled }
+        if halt.load() != 0 {
+            count.progress.stopped = true
+            break
+        }
+        try task.checkpoint()
+        at = second_end + 1
+    }
+    count.progress.ended = true
+    try out.post(count.progress)
+}

@@ -31,7 +31,10 @@
 #     into it);
 #   - drops a file on a pinned folder (it is copied in), opens its stack,
 #     drags an entry onto a folder in the stack (it moves in) and another
-#     out of the stack into the file manager (it is copied there);
+#     out of the stack into the file manager (it is copied there); drops
+#     a folder of 100,000 files on the pinned folder and cancels the copy
+#     from the folder's menu (a bar under the icon while it runs, nothing
+#     half left);
 #   - copies files in the file manager (Ctrl+A, Ctrl+C): wl-paste and an X
 #     program (tools/x11-clipboard-test on Xwayland) get them as GNOME's
 #     list and as URIs; files wl-copy put up are pasted (Ctrl+V); a text
@@ -558,6 +561,76 @@ SCRIPT
     echo "ok   an entry dragged onto a folder in the dock's stack moves into it"
     grep -q "^drag: dropped on Dst" "$work/stack-out.log" && [[ -e "$home/Dst/b.txt" && -e "$home/Downloads/b.txt" ]] || fail "stacks: an entry dragged out of the stack was not copied into the file manager's folder ($(ls "$home/Dst" | tr '\n' ' '))" "$work/stack-out.log"
     echo "ok   an entry dragged out of the dock's stack is copied where the file manager shows"
+    # A folder of 100,000 files dropped on the pinned folder is copied
+    # beside the dock's loop (projects/desktop/dock/jobs.mlx): the dock
+    # goes on answering. The folder's menu, opened while the copy runs, has
+    # Cancel Copying, and the folder carries a bar under its icon; Cancel
+    # ends the copy and nothing of the half copied folder is left. The
+    # menu opened again after it has no Cancel, and the bar is gone: the
+    # two shots differ below the menus only where the bar was.
+    local big="$work/stacks/big/Big" folder
+    mkdir -p "$big"
+    for folder in $(seq -w 1 100); do
+        mkdir "$big/d$folder"
+        (cd "$big/d$folder" && seq -f 'f%04g' 1 1000 | xargs touch)
+    done
+    cat > "$work/stack-cancel.script" <<SCRIPT
+wait 3000
+pointer 100 100
+wait 300
+press 272
+wait 100
+pointer 110 110
+wait 100
+pointer 300 400
+wait 100
+pointer 580 715
+wait 300
+pointer 585 728
+wait 800
+release 272
+wait 100
+press 273
+release 273
+wait 400
+shot $work/stack-cancel-during.ppm
+pointer 550 631
+wait 100
+press 272
+release 272
+wait 4000
+pointer 585 728
+wait 200
+press 273
+release 273
+wait 500
+shot $work/stack-cancel-after.ppm
+close
+SCRIPT
+    stack_run stack-cancel "$work/drag-source file://$big"
+    grep -q "^orbit: the files' work was stopped" "$work/stack-cancel.log" || fail "stacks: Cancel Copying in the folder's menu did not stop the copy" "$work/stack-cancel.log"
+    [[ ! -e "$home/Downloads/Big" && $(find "$big" -type f | wc -l) -eq 100000 ]] || fail "stacks: a cancelled copy left $(find "$home/Downloads/Big" -type f 2> /dev/null | wc -l) files of the half copied folder, or took from its source ($(find "$big" -type f | wc -l) of 100000)" "$work/stack-cancel.log"
+    python3 - "$work/stack-cancel-during.ppm" "$work/stack-cancel-after.ppm" <<'PY' || fail "stacks: the folder did not carry its bar while the copy ran, or its menu had no Cancel Copying" "$work/stack-cancel.log"
+import sys
+def load(path):
+    data = open(path, 'rb').read()
+    at, parts = 0, []
+    while len(parts) < 4:
+        end = data.index(b'\n', at)
+        line = data[at:end]
+        at = end + 1
+        if not line.startswith(b'#'): parts += line.split()
+    return int(parts[1]), int(parts[2]), data[at:]
+width, height, during = load(sys.argv[1])
+_, _, after = load(sys.argv[2])
+changed = [(x, y) for y in range(height) for x in range(width) if during[(y * width + x) * 3:(y * width + x) * 3 + 3] != after[(y * width + x) * 3:(y * width + x) * 3 + 3]]
+bar = [(x, y) for x, y in changed if y >= 696]
+menu = [(x, y) for x, y in changed if y < 696]
+# The bar: a few rows under the folder's icon, and nothing else of the dock.
+ok = len(bar) >= 60 and all(555 <= x <= 615 and 738 <= y <= 754 for x, y in bar) and len(menu) > 200
+sys.exit(0 if ok else 1)
+PY
+    echo "ok   a folder dropped on a pinned folder is copied beside the dock: a bar under the icon, Cancel Copying in its menu, nothing half left"
 }
 
 # The clipboard: the file manager's copies for Wayland and X programs,

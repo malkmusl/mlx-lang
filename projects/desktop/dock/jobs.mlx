@@ -1,0 +1,166 @@
+// The dock's work on files beside its loop: what is dropped on a pinned
+// folder, on the stack or on the trash, and emptying the trash, as
+// requests to ../shared/transfers.mlx. A drop returns at once; the folder
+// or the trash carries a mark while its request runs (drawMark), its menu
+// has "Cancel" then, and what the dock says of a drop it says when the
+// request has ended.
+const std = @import("std")
+const task = @import("std.task")
+const owned = @import("std.owned")
+const shared = @import("std.shared")
+const panel_module = @import("std.ui.wayland.panel")
+const canvas_module = @import("std.ui.canvas")
+const apps_module = @import("../shared/apps.mlx")
+const places = @import("../shared/places.mlx")
+const palette = @import("../shared/palette.mlx")
+const transfers = @import("../shared/transfers.mlx")
+const thumbs_module = @import("../shared/thumbs.mlx")
+const dock_module = @import("./main.mlx")
+const stack = @import("./stack.mlx")
+
+const Dock = dock_module.Dock
+
+// Which of the dock's commands a request was.
+const TAG_TRASH: u8 = 1         // a drop on the trash
+const TAG_FOLDER: u8 = 2        // a drop on a pinned folder
+const TAG_STACK: u8 = 3         // a drop on the open stack
+const TAG_EMPTY: u8 = 4         // Empty Trash
+
+// The loop's works and the place of the file work's task: a variable of
+// the program's, not a part of Dock (a struct that holds a place of work
+// is held to the ownership rules in every function that touches it).
+const Beside = struct {
+    works: task.Works
+    copying: task.Work(transfers.Progress)
+}
+
+var beside: Beside = Beside.{ .works = task.Works.init(), .copying = task.Work(transfers.Progress).init() }
+
+// Once, before the panel runs: EVENT_WORK from here on.
+pub fn attend(dock: *Dock) -> void {
+    transfers.init(&dock.*.jobs)
+    panel_module.watchWork(dock_module.panelOf(dock), task.waited, task.posted, beside.works.wake().token())
+}
+
+// The panel has stopped: the loop attends the works no more, and every
+// task is cancelled and has ended when this returns (a copy in work has
+// removed what it had made of its item).
+pub blocking(join) fn close(dock: *Dock) -> void {
+    panel_module.watchWork(dock_module.panelOf(dock), task.waited, task.posted, 0)
+    beside.works.wake().close()
+    beside.copying.cancel()
+    transfers.close(&dock.*.jobs)
+    thumbs_module.close(stack.picturesOf(dock))
+}
+
+// Pictures the stack asked for are made beside the loop
+// (shared/thumbs.mlx).
+pub fn pumpThumbs(dock: *Dock) -> void { thumbs_module.pump(stack.picturesOf(dock), &beside.works) }
+
+fn runJobs(dock: *Dock) -> void {
+    var record = owned.List(u8).init(shared.heap)
+    if transfers.ready(&dock.*.jobs, &record) { transfers.spawn(&beside.copying, &beside.works, @move(record)) }
+}
+
+fn hand(dock: *Dock, request: *transfers.Request) -> void {
+    if transfers.count(request) == 0 {
+        transfers.drop(request)
+        return
+    }
+    if !transfers.submit(&dock.*.jobs, request) { return }
+    runJobs(dock)
+    dock_module.panelOf(dock).*.dirty = true
+}
+
+// The files a text/uri-list names go into the trash (not apps' desktop
+// entries).
+pub fn toTrash(dock: *Dock, list: []const u8) -> void {
+    var trash: apps_module.Path = undefined
+    if !places.ensureTrash(dock.*.environment, &trash) { return }
+    var request = transfers.request(transfers.TRASH_FILES, TAG_TRASH, trash.bytes[0..trash.length])
+    transfers.addList(&request, list)
+    hand(dock, &request)
+}
+
+// They go into `folder`, copied or moved; `on_stack`: dropped on the
+// open stack and not on a pinned folder.
+pub fn intoFolder(dock: *Dock, list: []const u8, folder: []const u8, moving: bool, on_stack: bool) -> void {
+    var request = transfers.request(if moving { transfers.MOVE } else { transfers.COPY }, if on_stack { TAG_STACK } else { TAG_FOLDER }, folder)
+    transfers.addList(&request, list)
+    hand(dock, &request)
+}
+
+pub fn emptyTrash(dock: *Dock) -> void {
+    var trash: apps_module.Path = undefined
+    if !places.trashPath(dock.*.environment, &trash) { return }
+    var request = transfers.request(transfers.EMPTY_TRASH, TAG_EMPTY, "")
+    transfers.add(&request, trash.bytes[0..trash.length])
+    hand(dock, &request)
+}
+
+// EVENT_WORK: how far the running request is, and its end: the dock says
+// what it said of a drop when the drop did the work itself, the open
+// stack lists its folder again, and the next request starts.
+pub fn worked(dock: *Dock) -> void {
+    // The stack's pictures: one was made, or their batch ended.
+    if thumbs_module.worked(stack.picturesOf(dock)) {
+        stack.picturesCame(dock)
+        pumpThumbs(dock)
+    }
+    while beside.copying.has() { transfers.heard(&dock.*.jobs, beside.copying.take()) }
+    if beside.copying.takeEnd() {
+        var outcome: transfers.Outcome = undefined
+        transfers.ended(&dock.*.jobs, &outcome)
+        if outcome.tag == TAG_TRASH && outcome.done > 0 { dock_module.say("orbit: moved to the trash\n") }
+        if (outcome.tag == TAG_FOLDER || outcome.tag == TAG_STACK) && outcome.failed > 0 && !outcome.stopped { dock_module.say("orbit: some files could not be put into the folder\n") }
+        if outcome.tag == TAG_FOLDER && !outcome.stopped {
+            dock_module.say("orbit: dropped into ")
+            dock_module.say(outcome.target.bytes[0..outcome.target.length])
+            dock_module.say("\n")
+        }
+        if outcome.stopped { dock_module.say("orbit: the files' work was stopped\n") }
+        dock_module.filesWorkEnded(dock)
+        stack.relist(dock)
+        dock_module.trashChanged(dock)
+        runJobs(dock)
+    }
+    dock_module.panelOf(dock).*.dirty = true
+}
+
+// The menu's Cancel: the running request ends at its next step, what it
+// was at is undone, what waited is dropped.
+pub fn cancel(dock: *Dock) -> void {
+    transfers.stop(&dock.*.jobs)
+    dock_module.panelOf(dock).*.dirty = true
+}
+
+// Whether the running request works on the trash, or on the folder
+// `path` or one inside it.
+pub fn onTrash(dock: *const Dock) -> bool {
+    const kind = dock.*.jobs.kind
+    return dock.*.jobs.running && (kind == transfers.TRASH || kind == transfers.TRASH_FILES || kind == transfers.EMPTY_TRASH)
+}
+
+pub fn onFolder(dock: *const Dock, path: []const u8) -> bool {
+    const kind = dock.*.jobs.kind
+    if !dock.*.jobs.running || (kind != transfers.COPY && kind != transfers.MOVE) { return false }
+    const target = dock.*.jobs.target.bytes[0..dock.*.jobs.target.length]
+    if target.length < path.length || !apps_module.sameText(target[0..path.length], path) { return false }
+    return target.length == path.length || target[path.length] == '/'
+}
+
+// The mark on an item whose request runs: a bar under its icon, filled
+// as far as the request's paths are done (half of the one in work
+// counted, so that one path shows a bar too).
+pub fn drawMark(dock: *const Dock, canvas: *canvas_module.Canvas, x: i32, y: i32, size: i32) -> void {
+    const now = &dock.*.jobs.now
+    const width = size - 12
+    const top = y + size - 7
+    canvas_module.fillRoundedRect(canvas, x + 6, top, width, 5, 2, canvas_module.color(170, 20, 22, 28))
+    const items = if now.*.items > 0 { now.*.items } else { 1 }
+    const done = if now.*.item < items { now.*.item } else { items }
+    var filled = width * @intCast(i32, done * 2 + 1) / @intCast(i32, items * 2)
+    if filled > width { filled = width }
+    if filled < 5 { filled = 5 }
+    canvas_module.fillRoundedRect(canvas, x + 6, top, filled, 5, 2, palette.accentAt(255))
+}
