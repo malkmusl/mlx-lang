@@ -1325,7 +1325,10 @@ a parameter's, or a frame region (a `const`'s copy, what a `for` gives). What
 the function gives back must not lie there; it is `MLX-E6011`, in every
 program (`tests/threads/e6011_frame_returned.mlx`). An address may lead to
 several places (a structure an `if` gives is one of two, by its address):
-what is read, copied or written there counts for each. The walk reads the
+what is read, copied or written there counts for each. A callee's summary
+names the words of a parameter and of a result one by one (a tuple, an
+optional, an error union), so an address beside a struct is not taken for the
+struct's. The walk reads the
 results the lowering made by itself as well, so a copy it forgot to take out
 of the frame shows up as the same error instead of as a wrong value.
 
