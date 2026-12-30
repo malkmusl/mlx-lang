@@ -223,11 +223,21 @@ void MlxPicture::giveBack(bool allUnused)
         Locker locker { s_keptLock };
         auto now = s_round.load();
         auto& kept = keptPictures();
-        auto unused = [&](MlxPicture* picture) { return now - picture->m_used.load(std::memory_order_relaxed); };
+        // (Read once each: a picture is asked for its pixels meanwhile, in
+        // a round that began after NOW was taken too, and an order that
+        // changes under the sorting is none.)
+        Vector<std::pair<unsigned, MlxPicture*>> byRounds;
+        byRounds.reserveInitialCapacity(kept.size());
+        for (auto* picture : kept) {
+            auto used = picture->m_used.load(std::memory_order_relaxed);
+            byRounds.append({ now > used ? now - used : 0, picture });
+        }
         // (The longest unused first.)
-        std::sort(kept.begin(), kept.end(), [&](auto* one, auto* other) { return unused(one) > unused(other); });
+        std::sort(byRounds.begin(), byRounds.end(), [](auto& one, auto& other) { return one.first > other.first; });
+        unsigned next = 0;
+        kept = byRounds.map([](auto& each) { return each.second; });
         kept.removeAllMatching([&](MlxPicture* picture) {
-            auto rounds = unused(picture);
+            auto rounds = byRounds[next++].first;
             bool goes = rounds >= roundsAtMost || (rounds >= roundsOverBound && (allUnused || s_keptBytes > mostKept));
             // (One that is asked for its pixels now is used.)
             if (!goes || !picture->m_lock.tryLock())
