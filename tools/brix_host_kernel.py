@@ -142,6 +142,7 @@ pub fn simSet(id: usize, count: usize) -> void {
         s.put("const first = memory.allFrames().allocateContiguous((bytes + memory.Page.SIZE - 1) / memory.Page.SIZE)", """if bytes + 4096 > simRoom.length { return false }
         const first = (@intFromPtr(&simRoom) + 4095) & ~@intCast(usize, 4095)""")
         s.put("const base = layout.Memory.virtual(first)", "const base = first")
+        s.put("                self.terminalSignals()\n", "")
         s.put("            self.terminalSignals()\n", "")
         # (switchFrom's idle loop: the processor would halt here.)
         s.cut("            if !next.2 && !next.3 && id == 0 {", "var table: Scheduler = undefined", """            simIdle = true
