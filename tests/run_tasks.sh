@@ -168,6 +168,7 @@ runs task_scope_sum_runtime
 runs task_sugar_runtime
 runs task_scope_helper_runtime
 runs task_view_with_scope_runtime
+runs task_generic_runtime
 runs task_result_owner_runtime
 runs task_plain_values_runtime
 runs task_error_cancels_runtime
