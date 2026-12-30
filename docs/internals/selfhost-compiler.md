@@ -1318,6 +1318,15 @@ loop runs its 2,000,000 passes in about 10&nbsp;MB. What does leave the
 function, a value stored into a global or one an older pass's pointer still
 reads, keeps going to the arena.
 
+**Returned addresses into the frame** (`ir/frame_returns.mlx`). Right after
+the lowering, before the inliner and `ir/escape.mlx` move anything, a walk
+follows each returned value back to the storage it leads to: a local's slot,
+a parameter's, or a frame region (a `const`'s copy, what a `for` gives). What
+the function gives back must not lie there; it is `MLX-E6011`, in every
+program (`tests/threads/e6011_frame_returned.mlx`). The walk reads the
+results the lowering made by itself as well, so a copy it forgot to take out
+of the frame shows up as the same error instead of as a wrong value.
+
 **Locals in callee-saved registers** (`ir/registers.mlx`). A local's
 8-byte slot that is used only as the address of whole-word loads and
 stores (never handed on, stored, compared or offset) is a variable the
@@ -1731,6 +1740,7 @@ convention the guide's `tests/` citations use):
 | `981_tuple_and_error_union_places_runtime.mlx` | a tuple and an error union in memory have one layout, the type store's (`elementOffset`, `errorPayloadOffset`): the size of a tuple of narrow elements was counted from their bits and its words were written eight bytes apart, over the field after it; an error union as a field had the size of a word. A place of such a type is written through `storeComponent` and read through `loadComponent`, each word at its `wordPlace` |
 | `982_assignment_keeps_the_place_runtime.mlx` | `v = other` of a local struct, array, union or optional whose storage may have been pointed into (`pointedInto`) copies into that storage: the local was given the new value's storage, and `const p = &v` before it went on seeing the old one. `undefined` handed on as an argument is a place, no address 0 |
 | `983_errdefer_runtime.mlx` | an `errdefer` runs when an error leaves its block for the caller, through `try`, `return` of an error and `return` of a union that holds one, in its turn among the `defer`s and automatic drops, in functions, block literals and tasks (it was parsed, checked and never lowered) |
+| `985_returned_addresses_runtime.mlx` | a struct a `for` gives is a copy in the loop's frame region; a tuple or an error union that took it back from the function held the region's address, and the caller read a frame that was gone. The capture counts as frame storage now (`Binding.frameStorage`), as a `const`'s copy does, so `returnedValue` copies it out |
 | `182_selfhost_atomic_encoder_runtime.mlx` | `backend/x86_64/encoder.mlx` atomic instruction encoding |
 | `194_selfhost_lir_copy_propagation_runtime.mlx` | `ir/optimize.mlx`'s copy-propagation pass specifically |
 | `195_selfhost_encoder_rax_cache_runtime.mlx` | the backend's `rax`-caching optimization (see `cachedRaxLoads` metric in `driver/pipeline.mlx`) |
