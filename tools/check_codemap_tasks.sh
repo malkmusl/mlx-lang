@@ -9,6 +9,8 @@
 #     has them;
 #   - a thread that waits for a task that waits for it: said to;
 #   - a program that was killed in the middle;
+#   - its picture written over with numbers that name nothing and sums that
+#     no word holds: whatever is said of it, the tool ends well;
 #   - a program that does not run: its block literals, from its file.
 #
 #   tools/check_codemap_tasks.sh [compiler]
@@ -146,6 +148,17 @@ exec 6<&- 7<&-
 look "$pid"
 says "^ring \(pid $pid, was ended after "
 echo "ok   a program that was killed"
+
+# (The header's page stays: a picture of another version is not read.)
+picture=$(find "$XDG_RUNTIME_DIR/mlx/tasks" -name "ring-$pid.tasks")
+chmod 600 "$picture"
+size=$(($(stat -c %s "$picture") - 4096))
+for byte in 376 377 002 200 020; do
+  head -c "$size" /dev/zero | tr '\0' "\\$byte" | dd of="$picture" bs=4096 seek=1 conv=notrunc status=none
+  look "$pid"
+  says "^ring \(pid $pid, was ended after "
+done
+echo "ok   a picture written over"
 
 "$compiler" --quiet tests/threads/task_scope_sum_runtime.mlx -o "$work/sums"
 look "$work/sums"
