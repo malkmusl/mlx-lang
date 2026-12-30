@@ -180,8 +180,10 @@ screen), filters pastes (`filterPaste()`: no escape or other controls,
 line ends as CR; `pasteBegin()`/`pasteEnd()` for bracketed paste) and
 quotes dropped files' paths for a shell (`quotedPaths()`). A
 `std.ui.host` app watches a descriptor (the pty) with `watchDescriptor()`
-and gets `EVENT_WATCH`; `plainTyped()` is the key's text without Control
-and Alt. Without a compositor the same screen and drawing run on the
+and gets `EVENT_WATCH`, and up to six more with `watch(host, number,
+descriptor)`, each under the number the app chose (`EVENT_WATCH`'s `a`;
+on Linux and brixOS alike, where a descriptor stands for a native
+handle); `plainTyped()` is the key's text without Control and Alt. Without a compositor the same screen and drawing run on the
 Linux framebuffer (`projects/console`, mlx-console): `std.ui.text`'s
 `loadFontFile()` takes a font by path, and `std.ui.wayland.keyboard`
 reads keys from evdev with a keymap of the program's own through
@@ -464,6 +466,28 @@ imports no D-Bus and no std root so the runtime can write native messages;
 `std.ipc` re-exports it under the same names, and
 `tests/542_ipc_wire_bootstrap_runtime.mlx` frames and reads back messages
 through it alone.
+
+A window, a bar or a daemon does not wait for another program's answer:
+`waitReply` is for a program that has nothing else to do. It sends its
+`call`, remembers with `expect(calls, serial, purpose, asker, patience)`
+what the call was for, goes back to its loop with the connection's
+descriptor (`descriptorOfClient`) among what the loop waits on
+(`std.ui.host.watch`), and when that is readable calls `take(client,
+calls, message, call)` until it says `TAKEN_NOTHING`: `TAKEN_ANSWER` is
+the reply or error to one of its calls, with the purpose and asker it
+gave; `TAKEN_OTHER` a signal or a call made to it; a reply nobody waits
+for is passed over. `overdue(calls, call)` hands out the calls nobody
+answered within their patience (from the loop's tick, or after
+`patience(calls)` milliseconds at most), and an asker that goes (a page
+left, a popup closed) takes its calls with it (`pending.forget`). The
+table is `std.ipc.pending` (`std/src/ipc/pending.mlx`: sixteen calls, no
+wire and no clock of its own); `std.ipc` and `std.dbus` have the same
+`expect`, `take`, `overdue` and `patience` on it, and `std.audio`'s
+`askStatus`/`takeStatus` are the same shape for the sound server's
+state. `tests/1010_ipc_pending_runtime.mlx` holds the table alone and
+over a channel: answers in the service's order with each call's purpose,
+a signal between them, a reply to a serial never asked, an asker gone, a
+call never answered.
 `tests/343_ipc_wire_runtime.mlx` writes and reads every kind of value,
 frames, parses and refuses messages, carries a D-Bus body to the native
 format and back byte for byte, checks what the validators refuse, and
