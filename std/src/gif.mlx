@@ -1,0 +1,924 @@
+// std.gif: GIF pictures (GIF87a, GIF89a) as browsers show them: still or
+// animated, frames smaller than the picture, see-through, interlaced, with
+// each of the ways to go on to the next frame, and what is there of a file
+// that is damaged or still coming.
+//
+//     var picture: gif.Picture = undefined
+//     if gif.decodeRgba(&picture, file, length, allocator) == gif.Status.ok { ... }
+//     gif.deinitPicture(&picture)
+//
+// decodeRgba gives a file's first frame as 8-bit RGBA. For a browser
+// (std.pixels): header tells the size from a file's first bytes,
+// decodeWords decodes the first frame into the caller's memory, smaller if
+// asked, and an Animation gives the frames one at a time, each when it is
+// asked for:
+//
+//     var animation: gif.Animation = undefined
+//     if gif.beginAnimation(&animation, file, length, allocator) {
+//         const words = gif.frameWords(&animation, index)  // the whole picture
+//         gif.endAnimation(&animation)
+//     }
+//
+// How it is quick: the compressed strings of a frame are pieces of what was
+// decoded before, so a code is a place and a length in the frame's own
+// colour numbers, copied eight at a time, without a walk through a chain of
+// codes for each; and numbers become colours in a second pass, which steps
+// over what is see-through eight pixels at a time.
+const allocator_module = @import("../bootstrap/allocator.mlx")
+const memory = @import("../bootstrap/mem.mlx")
+const raster = @import("./pixels.mlx")
+
+pub const Allocator = allocator_module.Allocator
+
+pub const Status = enum(u8) {
+    ok,
+    notGif,
+    corrupt,
+    noMemory
+}
+
+pub fn statusMessage(status: Status) -> []const u8 {
+    if status == Status.ok { return "ok" }
+    if status == Status.notGif { return "not a GIF file" }
+    if status == Status.noMemory { return "out of memory" }
+    return "corrupt GIF data"
+}
+
+inline fn get8(address: usize) -> usize { unsafe { return @intCast(usize, @ptrFromInt(*const u8, address).*) } }
+inline fn get16(address: usize) -> usize { return get8(address) | (get8(address + 1) << 8) }
+inline fn get64(address: usize) -> u64 { unsafe { return @ptrFromInt(*u64, address).* } }
+inline fn put8(address: usize, value: usize) -> void { unsafe { @ptrFromInt(*u8, address).* = @intCast(u8, value & 0xff) } }
+inline fn put64(address: usize, value: u64) -> void { unsafe { @ptrFromInt(*u64, address).* = value } }
+
+inline fn copyBytes(target: usize, source: usize, count: usize) -> void { memory.copy(unsafe { @ptrFromInt([*]u8, target) }, unsafe { @ptrFromInt([*]const u8, source) }, count) }
+inline fn zeroBytes(target: usize, count: usize) -> void { memory.set(unsafe { @ptrFromInt([*]u8, target) }, 0, count) }
+
+fn take(allocator: Allocator, size: usize) -> usize {
+    const taken = allocator.alloc(size, 16)
+    return if taken == null { 0 } else { @intFromPtr(taken.?) }
+}
+
+fn giveBack(allocator: Allocator, address: usize, size: usize) -> void {
+    if address != 0 { allocator.free(unsafe { @ptrFromInt([*]u8, address) }, size, 16) }
+}
+
+// ---------------------------------------------------------------------------
+// The file's parts
+
+// What becomes of a frame when the next one comes.
+pub const Disposal = enum(u8) {
+    // The next one is drawn over it.
+    stays,
+    // Its place becomes see-through.
+    goes,
+    // What was there before it comes back.
+    undone
+}
+
+// A frame as its headers describe it.
+pub const Frame = struct {
+    // Where in the file its data begin (the byte with the least code size),
+    // and how many bytes its data blocks hold together.
+    at: usize
+    stored: usize
+    // Its place in the picture.
+    x: usize
+    y: usize
+    width: usize
+    height: usize
+    // Where in the file its colours are, and how many (0: none).
+    palette: usize
+    colours: usize
+    // The colour number that stands for nothing, or NONE.
+    clear: usize
+    // How long it stays, in milliseconds.
+    delay: usize
+    disposal: Disposal
+    interlaced: bool
+    // Its data are all there.
+    complete: bool
+    // It looks the same whatever was before it.
+    alone: bool
+}
+
+pub const NONE: usize = ~@intCast(usize, 0)
+
+const Step = enum(u8) {
+    // The next frame is there (perhaps not all of its data).
+    frame,
+    // The file does not go on, or not yet.
+    more,
+    // There are no more frames.
+    end,
+    // It is no GIF file.
+    refused
+}
+
+const Reader = struct {
+    data: usize
+    length: usize
+    at: usize
+    // The picture's size: what the file's header says, and once the first
+    // frame's is there, large enough for that one.
+    width: usize
+    height: usize
+    palette: usize
+    colours: usize
+    frames: usize
+    // How often it is to be repeated; NONE while the file has not said so.
+    repeats: usize
+    // The control extension's words about the next frame.
+    clear: usize
+    delay: usize
+    disposal: Disposal
+    old: bool
+}
+
+fn beginReader(r: *Reader, data: usize, length: usize) -> Step {
+    r.*.data = data
+    r.*.length = length
+    r.*.at = 13
+    r.*.width = 0
+    r.*.height = 0
+    r.*.palette = 0
+    r.*.colours = 0
+    r.*.frames = 0
+    r.*.repeats = NONE
+    resetControl(r)
+    const magic = "GIF8"
+    var i: usize = 0
+    while i < length && i < 6 {
+        const byte = get8(data + i)
+        if i < 4 && byte != @intCast(usize, magic[i]) { return Step.refused }
+        if i == 4 && byte != 55 && byte != 57 { return Step.refused }
+        if i == 5 && byte != 97 { return Step.refused }
+        i += 1
+    }
+    if length < 13 { return Step.more }
+    r.*.old = get8(data + 4) == 55
+    r.*.width = get16(data + 6)
+    r.*.height = get16(data + 8)
+    const flags = get8(data + 10)
+    if flags & 0x80 != 0 {
+        const colours = @intCast(usize, 2) << @intCast(u6, flags & 7)
+        if length < 13 + 3 * colours { return Step.more }
+        r.*.palette = 13
+        r.*.colours = colours
+        r.*.at = 13 + 3 * colours
+    }
+    return Step.frame
+}
+
+fn resetControl(r: *Reader) -> void {
+    r.*.clear = NONE
+    r.*.delay = 0
+    r.*.disposal = Disposal.stays
+}
+
+// The place behind the data blocks at AT and what follows them, their
+// length in COUNT; NONE when the file ends before they do.
+fn afterBlocks(r: *Reader, start: usize, count: *usize) -> usize {
+    const data = r.*.data
+    const length = r.*.length
+    var at = start
+    var sum: usize = 0
+    while at < length {
+        const size = get8(data + at)
+        at += 1
+        if size == 0 {
+            count.* = sum
+            return at
+        }
+        if at + size > length {
+            count.* = sum + (length - at)
+            return NONE
+        }
+        sum += size
+        at += size
+    }
+    count.* = sum
+    return NONE
+}
+
+// The extension at AT (its byte 0x21 there); false when the file ends
+// before it does.
+fn takeExtension(r: *Reader) -> bool {
+    const at = r.*.at
+    if at + 3 > r.*.length { return false }
+    const label = get8(r.*.data + at + 1)
+    var size = get8(r.*.data + at + 2)
+    if size == 0 {
+        r.*.at = at + 3
+        return true
+    }
+    const body = r.*.data + at + 3
+    if label == 0xf9 {
+        // (Shorter ones are read as if they were as long as they should be.)
+        if size < 4 { size = 4 }
+        if at + 3 + size > r.*.length { return false }
+        const flags = get8(body)
+        r.*.clear = if flags & 1 != 0 { get8(body + 3) } else { NONE }
+        r.*.delay = get16(body + 1) * 10
+        const disposal = (flags >> 2) & 7
+        if disposal < 2 { r.*.disposal = Disposal.stays }
+        if disposal == 2 { r.*.disposal = Disposal.goes }
+        // (Some programs write the third way's bit alone.)
+        if disposal == 3 || disposal == 4 { r.*.disposal = Disposal.undone }
+    }
+    if at + 3 + size > r.*.length { return false }
+    var next = at + 3 + size
+    if label == 0xff && size == 11 && (isName(body, "NETSCAPE2.0") || isName(body, "ANIMEXTS1.0")) && next + 4 <= r.*.length {
+        if get8(r.*.data + next) >= 3 && get8(r.*.data + next + 1) & 7 == 1 { r.*.repeats = get16(r.*.data + next + 2) }
+    }
+    var count: usize = 0
+    next = afterBlocks(r, next, &count)
+    if next == NONE { return false }
+    r.*.at = next
+    return true
+}
+
+fn isName(address: usize, name: []const u8) -> bool {
+    var i: usize = 0
+    while i < name.length {
+        const wanted = @intCast(usize, name[i])
+        if get8(address + i) != wanted { return false }
+        i += 1
+    }
+    return true
+}
+
+// The next frame, into OUT.
+fn nextFrame(r: *Reader, out: *Frame) -> Step {
+    while true {
+        if r.*.at >= r.*.length { return Step.more }
+        const kind = get8(r.*.data + r.*.at)
+        if kind == 0x21 {
+            if !takeExtension(r) { return Step.more }
+            continue
+        }
+        // (What is not a frame is the end, whether it says so or not.)
+        if kind != 0x2c { return Step.end }
+        break
+    }
+    if r.*.at + 10 > r.*.length { return Step.more }
+    const head = r.*.data + r.*.at + 1
+    out.*.x = get16(head)
+    out.*.y = get16(head + 2)
+    out.*.width = get16(head + 4)
+    out.*.height = get16(head + 6)
+    // A picture whose first frame does not fit the size it says it has is
+    // as large as that frame; so is every one of the old format, which knew
+    // no animations.
+    if r.*.frames == 0 && (r.*.old || r.*.width < out.*.width || r.*.height < out.*.height) {
+        r.*.width = out.*.width
+        r.*.height = out.*.height
+        out.*.x = 0
+        out.*.y = 0
+    }
+    if out.*.width == 0 || out.*.height == 0 {
+        out.*.width = r.*.width
+        out.*.height = r.*.height
+        if out.*.width == 0 || out.*.height == 0 { return Step.refused }
+    }
+    const flags = get8(head + 8)
+    out.*.interlaced = flags & 0x40 != 0
+    out.*.palette = r.*.palette
+    out.*.colours = r.*.colours
+    out.*.clear = r.*.clear
+    out.*.delay = r.*.delay
+    out.*.disposal = r.*.disposal
+    out.*.complete = false
+    out.*.alone = false
+    out.*.stored = 0
+    out.*.at = r.*.at + 10
+    if flags & 0x80 != 0 {
+        out.*.colours = @intCast(usize, 2) << @intCast(u6, flags & 7)
+        out.*.palette = out.*.at
+        out.*.at += 3 * out.*.colours
+    }
+    r.*.frames += 1
+    // (The frame's header is there, its data are not: nothing to draw yet.)
+    if out.*.at >= r.*.length {
+        r.*.at = r.*.length
+        out.*.at = r.*.length
+        out.*.colours = 0
+        return Step.frame
+    }
+    const after = afterBlocks(r, out.*.at + 1, &out.*.stored)
+    out.*.complete = after != NONE
+    r.*.at = if after == NONE { r.*.length } else { after }
+    resetControl(r)
+    return Step.frame
+}
+
+// ---------------------------------------------------------------------------
+// A frame's colour numbers
+
+const CODES: usize = 4096
+const TABLE_SIZE: usize = CODES * 16
+// (Eight bytes are read and written at a time, also at the end.)
+const SLACK: usize = 16
+
+// Memory to decode in, as large as the largest frame so far needed.
+const Scratch = struct {
+    address: usize
+    size: usize
+    allocator: Allocator
+}
+
+fn beginScratch(s: *Scratch, allocator: Allocator) -> void {
+    s.*.address = 0
+    s.*.size = 0
+    s.*.allocator = allocator
+}
+
+fn endScratch(s: *Scratch) -> void {
+    giveBack(s.*.allocator, s.*.address, s.*.size)
+    s.*.address = 0
+    s.*.size = 0
+}
+
+fn holds(s: *Scratch, size: usize) -> bool {
+    if s.*.size >= size { return true }
+    endScratch(s)
+    s.*.address = take(s.*.allocator, size)
+    if s.*.address == 0 { return false }
+    s.*.size = size
+    return true
+}
+
+// The numbers of FRAME, one byte each, row after row as they are stored,
+// into S; how many of WANTED are there, and where in NUMBERS.
+fn unpack(s: *Scratch, data: usize, length: usize, frame: *Frame, wanted: usize, numbers: *usize) -> usize {
+    if frame.*.colours == 0 || frame.*.at >= length { return 0 }
+    const least = get8(data + frame.*.at)
+    if least >= 12 { return 0 }
+    const place = (wanted + SLACK + 15) & ~@intCast(usize, 15)
+    if !holds(s, TABLE_SIZE + place + frame.*.stored + SLACK) { return 0 }
+    numbers.* = s.*.address + TABLE_SIZE
+    const stored = numbers.* + place
+    // The data blocks one behind the other.
+    var from = frame.*.at + 1
+    var to = stored
+    const end = stored + frame.*.stored
+    while to < end {
+        var size = get8(data + from)
+        if size > end - to { size = end - to }
+        copyBytes(to, data + from + 1, size)
+        from += 1 + size
+        to += size
+    }
+    put64(end, 0)
+    put64(end + 8, 0)
+    return unpackCodes(s.*.address, stored, frame.*.stored, least, numbers.*, wanted)
+}
+
+// GIF's LZW: the SIZE bytes of codes at STORED as at most WANTED numbers at
+// OUT; how many there are. TABLE has for each code the string it stands for:
+// its first eight numbers (0 above them), and its length with the place
+// above it (above 16 bits) where it was put out the first time. A string is
+// that of the code before and one more, the first number of the code after,
+// and just so they stand in OUT. (+% throughout: places are below WANTED +
+// 8, codes below CODES, a string is no longer than there are codes, and
+// no more is read than SIZE bytes.)
+fn unpackCodes(table: usize, stored: usize, size: usize, least: usize, out: usize, wanted: usize) -> usize {
+    const strings = unsafe { @ptrFromInt([*]u64, table) }
+    const clear = @intCast(usize, 1) << @intCast(u6, least)
+    var i: usize = 0
+    while i < clear {
+        strings[2 *% i] = @intCast(u64, i & 0xff)
+        strings[2 *% i +% 1] = 1
+        i +%= 1
+    }
+    var read: usize = 0
+    var hold: u64 = 0
+    var bits: usize = 0
+    var width = least +% 1
+    var next = clear +% 2
+    var place: usize = 0
+    // The string before: its first numbers, and what the table is to have
+    // for it and one number more (0: the strings begin here).
+    var numbers: u64 = 0
+    var longer: u64 = 0
+    while place < wanted {
+        if bits < width {
+            if read +% 8 <= size {
+                unsafe { hold |= @ptrFromInt(*u64, stored +% read).* << @intCast(u6, bits) }
+                read +%= (63 -% bits) >> 3
+                bits |= 56
+            } else {
+                while bits <= 56 && read < size {
+                    unsafe { hold |= @intCast(u64, @ptrFromInt(*u8, stored +% read).*) << @intCast(u6, bits) }
+                    read +%= 1
+                    bits +%= 8
+                }
+                if bits < width { break }
+            }
+        }
+        var code = @intCast(usize, hold & ((@intCast(u64, 1) << @intCast(u6, width)) -% 1))
+        hold = hold >> @intCast(u6, width)
+        bits -%= width
+        if code -% clear < 2 {
+            // The strings begin anew, or it is the end.
+            if code != clear { break }
+            width = least +% 1
+            next = clear +% 2
+            longer = 0
+            continue
+        }
+        if longer != 0 {
+            // (What is not there yet is the one being made just now: the
+            // one before, and its own first number again.)
+            var first = numbers
+            if code < next { first = strings[2 *% code] } else { code = next }
+            if next < CODES {
+                const length = longer & 0xffff
+                if length <= 8 { numbers |= (first & 0xff) << @intCast(u6, 8 *% length -% 8) }
+                strings[2 *% next] = numbers
+                strings[2 *% next +% 1] = longer
+                next +%= 1
+                if next >> @intCast(u6, width) != 0 && next < CODES { width +%= 1 }
+            }
+        } else if code > clear {
+            // (Nothing can stand for a string that was not there yet.)
+            break
+        }
+        numbers = strings[2 *% code]
+        const string = strings[2 *% code +% 1]
+        const length = @intCast(usize, string & 0xffff)
+        const to = out +% place
+        unsafe { @ptrFromInt(*u64, to).* = numbers }
+        longer = ((@intCast(u64, place) << 16) | @intCast(u64, length)) +% 1
+        if length > 8 { copyString(to, out +% @intCast(usize, string >> 16), if length > wanted -% place { wanted -% place } else { length }) }
+        place +%= length
+    }
+    return if place < wanted { place } else { wanted }
+}
+
+// The numbers from the ninth on of a string of LENGTH of them.
+fn copyString(to: usize, from: usize, length: usize) -> void {
+    var at: usize = 8
+    while at < length {
+        unsafe { @ptrFromInt(*u64, to +% at).* = @ptrFromInt(*u64, from +% at).* }
+        at +%= 8
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A frame's colours
+
+// The word of each colour number: 0 for the one that stands for nothing and
+// for those that have no colour.
+fn wordsOf(words: *[256]u32, data: usize, frame: *Frame) -> void {
+    const table = @intFromPtr(words)
+    zeroBytes(table, 1024)
+    raster.wordsOfRgb(data + frame.*.palette, table, frame.*.colours, true)
+    if frame.*.clear < 256 { words.*[frame.*.clear] = 0 }
+}
+
+// Whether each number a frame can have is a colour.
+fn hasOnlyColours(data: usize, frame: *Frame) -> bool {
+    if frame.*.colours == 0 { return false }
+    if frame.*.colours < 256 {
+        const least = get8(data + frame.*.at)
+        if least >= 8 || (@intCast(usize, 1) << @intCast(u6, least)) > frame.*.colours { return false }
+    }
+    return frame.*.clear == NONE || frame.*.clear >= frame.*.colours
+}
+
+// COUNT pixels over those at OUT. (+% *%: X is at most COUNT.)
+fn drawRow(numbers: usize, words: usize, out: usize, count: usize, clear: usize) -> void {
+    const table = unsafe { @ptrFromInt([*]const u32, words) }
+    const target = unsafe { @ptrFromInt([*]u32, out) }
+    const nothing: u64 = @intCast(u64, clear & 255) *% 0x0101010101010101
+    var x: usize = 0
+    while x +% 8 <= count {
+        if get64(numbers +% x) == nothing {
+            x +%= 8
+            continue
+        }
+        const until = x +% 8
+        while x < until {
+            const word = table[get8(numbers +% x)]
+            if word != 0 { target[x] = word }
+            x +%= 1
+        }
+    }
+    while x < count {
+        const word = table[get8(numbers +% x)]
+        if word != 0 { target[x] = word }
+        x +%= 1
+    }
+}
+
+// The rows of an interlaced frame come in four passes: which is the next
+// after Y, in PASS.
+fn nextRow(y: usize, pass: *usize, height: usize) -> usize {
+    var row = y
+    var p = pass.*
+    row += if p == 0 { 8 } else { @intCast(usize, 16) >> @intCast(u6, p) }
+    while row >= height && p < 3 {
+        p += 1
+        row = @intCast(usize, 8) >> @intCast(u6, p)
+    }
+    pass.* = p
+    return row
+}
+
+// Where frames are drawn: a picture of WIDTH x HEIGHT words, rows of STRIDE
+// bytes at PIXELS.
+const Canvas = struct {
+    pixels: usize
+    stride: usize
+    width: usize
+    height: usize
+}
+
+// Draws FRAME of the LENGTH bytes at DATA over what the canvas has; how
+// many of the frame's rows, from its top, are there. With SPREAD the rows
+// of an interlaced one that have not come look like the one above them.
+fn drawFrame(canvas: *Canvas, s: *Scratch, data: usize, length: usize, frame: *Frame, spread: bool) -> usize {
+    const width = frame.*.width
+    const height = frame.*.height
+    if frame.*.colours == 0 || frame.*.x >= canvas.*.width || frame.*.y >= canvas.*.height { return if frame.*.colours == 0 { 0 } else { height } }
+    var across = canvas.*.width - frame.*.x
+    if across > width { across = width }
+    var down = canvas.*.height - frame.*.y
+    if down > height { down = height }
+    // (Rows below the picture are not needed, where they come last.)
+    const wanted = width * (if frame.*.interlaced { height } else { down })
+    var numbers: usize = 0
+    const count = unpack(s, data, length, frame, wanted, &numbers)
+    var words: [256]u32 = undefined
+    wordsOf(&words, data, frame)
+    const opaque = hasOnlyColours(data, frame)
+    const table = @intFromPtr(&words)
+    const first = canvas.*.pixels + frame.*.y * canvas.*.stride + 4 * frame.*.x
+    var pass: usize = 0
+    var row: usize = 0
+    var y: usize = 0
+    const rows = (count + width - 1) / width
+    while row < rows && y < height {
+        // (The last row may not be whole.)
+        var here = across
+        if (row + 1) * width > count && count - row * width < here { here = count - row * width }
+        if y < down {
+            const from = numbers + row * width
+            const to = first + y * canvas.*.stride
+            if opaque { raster.byIndex(from, 8, table, to, here) } else { drawRow(from, table, to, here, if frame.*.clear < 256 { frame.*.clear } else { 255 }) }
+        }
+        row += 1
+        y = if frame.*.interlaced { nextRow(y, &pass, height) } else { row }
+    }
+    if !frame.*.interlaced { return if row >= down { height } else { row } }
+    if row >= height || row == 0 { return row }
+    if !spread { return row }
+    // Which rows came: all of the passes before this one's, and of this
+    // one's those above Y.
+    var last: usize = 0
+    var each: usize = 0
+    while each < down {
+        const own = if each & 7 == 0 { @intCast(usize, 0) } else if each & 3 == 0 { 1 } else if each & 1 == 0 { 2 } else { 3 }
+        if own < pass || (own == pass && each < y) {
+            last = each
+        } else {
+            copyBytes(first + each * canvas.*.stride, first + last * canvas.*.stride, 4 * across)
+        }
+        each += 1
+    }
+    return height
+}
+
+fn clearRows(canvas: *Canvas, x: usize, y: usize, width: usize, height: usize) -> void {
+    if x >= canvas.*.width { return }
+    var across = canvas.*.width - x
+    if across > width { across = width }
+    var row = y
+    while row < y + height && row < canvas.*.height {
+        zeroBytes(canvas.*.pixels + row * canvas.*.stride + 4 * x, 4 * across)
+        row += 1
+    }
+}
+
+fn copyRows(to: *Canvas, from: *Canvas, frame: *Frame) -> void {
+    if frame.*.x >= to.*.width { return }
+    var across = to.*.width - frame.*.x
+    if across > frame.*.width { across = frame.*.width }
+    var row = frame.*.y
+    while row < frame.*.y + frame.*.height && row < to.*.height {
+        copyBytes(to.*.pixels + row * to.*.stride + 4 * frame.*.x, from.*.pixels + row * from.*.stride + 4 * frame.*.x, 4 * across)
+        row += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The first frame
+
+// What the headers of the GIF file of which LENGTH bytes are at DATA say.
+// It is known once the first frame's header is there; until then OUT has
+// the size the file's says (0 without that), which is all there is to know
+// of a file that ends so. Whether there are more frames is known only at
+// the file's end (beginAnimation): it is always said to be animated.
+pub fn header(out: *raster.Header, data: [*]const u8, length: usize) -> raster.Look {
+    var reader: Reader = undefined
+    var frame: Frame = undefined
+    out.*.width = 0
+    out.*.height = 0
+    out.*.orientation = 1
+    out.*.animated = true
+    out.*.opaque = false
+    var step = beginReader(&reader, @intFromPtr(data), length)
+    if step == Step.frame { step = nextFrame(&reader, &frame) }
+    if step == Step.refused { return raster.Look.refused }
+    out.*.width = reader.width
+    out.*.height = reader.height
+    if step == Step.end { return if reader.width == 0 || reader.height == 0 { raster.Look.refused } else { raster.Look.known } }
+    if step == Step.more { return raster.Look.more }
+    return raster.Look.known
+}
+
+// Decodes the first frame of a GIF file held in memory into words at
+// TARGET, whose size is the header's. Of a file cut short the rows that are
+// there are decoded (TARGET's rows tells how many); of an interlaced one
+// each that is not looks like the one above it.
+pub fn decodeWords(target: *raster.Target, data: [*]const u8, length: usize, allocator: Allocator) -> Status {
+    target.*.rows = 0
+    var reader: Reader = undefined
+    var frame: Frame = undefined
+    const address = @intFromPtr(data)
+    var step = beginReader(&reader, address, length)
+    if step == Step.refused { return Status.notGif }
+    if step == Step.frame { step = nextFrame(&reader, &frame) }
+    if step != Step.frame || reader.width != target.*.width || reader.height != target.*.height { return Status.corrupt }
+    var canvas: Canvas = undefined
+    canvas.width = target.*.width
+    canvas.height = target.*.height
+    canvas.pixels = target.*.pixels
+    canvas.stride = target.*.stride
+    if target.*.shift != 0 {
+        canvas.stride = 4 * canvas.width
+        canvas.pixels = take(allocator, canvas.stride * canvas.height)
+        if canvas.pixels == 0 { return Status.noMemory }
+    }
+    // (A frame that is the whole picture and has nothing see-through leaves
+    // nothing of what was there.)
+    if frame.x != 0 || frame.y != 0 || frame.width < canvas.width || frame.height < canvas.height || !frame.complete || !hasOnlyColours(address, &frame) { clearRows(&canvas, 0, 0, canvas.width, canvas.height) }
+    var scratch: Scratch = undefined
+    beginScratch(&scratch, allocator)
+    const drawn = drawFrame(&canvas, &scratch, address, length, &frame, true)
+    endScratch(&scratch)
+    var rows = canvas.height
+    if drawn < frame.height && frame.y + drawn < rows { rows = frame.y + drawn }
+    if target.*.shift == 0 { target.*.rows = rows } else {
+        var sink: raster.Sink = undefined
+        const begun = raster.beginSink(&sink, target, allocator)
+        if begun {
+            var row: usize = 0
+            while row < rows {
+                raster.takeRow(&sink, canvas.pixels + row * canvas.stride)
+                row += 1
+            }
+            raster.endSink(&sink, target)
+        }
+        giveBack(allocator, canvas.pixels, canvas.stride * canvas.height)
+        if !begun { return Status.noMemory }
+    }
+    return if drawn == frame.height && frame.complete { Status.ok } else { Status.corrupt }
+}
+
+pub const Picture = struct {
+    width: usize
+    height: usize
+    // width * height * 4 bytes: R, G, B, A.
+    pixels: [*]u8
+    hasAlpha: bool
+    allocator: Allocator
+    size: usize
+}
+
+pub fn deinitPicture(picture: *Picture) -> void {
+    giveBack(picture.*.allocator, @intFromPtr(picture.*.pixels), picture.*.size)
+    picture.*.size = 0
+}
+
+// The first frame of a whole GIF file as 8-bit RGBA (0, 0, 0, 0 where it is
+// see-through).
+pub fn decodeRgba(picture: *Picture, data: [*]const u8, length: usize, allocator: Allocator) -> Status {
+    picture.*.allocator = allocator
+    picture.*.size = 0
+    var found: raster.Header = undefined
+    const look = header(&found, data, length)
+    if look == raster.Look.refused { return Status.notGif }
+    if look == raster.Look.more { return Status.corrupt }
+    var target: raster.Target = undefined
+    target.width = found.width
+    target.height = found.height
+    target.stride = 4 * found.width
+    target.shift = 0
+    target.partial = false
+    target.rows = 0
+    const size = target.stride * found.height
+    target.pixels = take(allocator, size)
+    if target.pixels == 0 { return Status.noMemory }
+    const status = decodeWords(&target, data, length, allocator)
+    if status != Status.ok {
+        giveBack(allocator, target.pixels, size)
+        return status
+    }
+    picture.*.width = found.width
+    picture.*.height = found.height
+    picture.*.pixels = unsafe { @ptrFromInt([*]u8, target.pixels) }
+    picture.*.size = size
+    const count = found.width * found.height
+    picture.*.hasAlpha = !raster.isOpaque(target.pixels, count)
+    raster.swapRedBlue(target.pixels, target.pixels, count)
+    return Status.ok
+}
+
+// ---------------------------------------------------------------------------
+// Animations
+
+// The frames of a file held in memory, which stays there as long. The
+// picture they are drawn on is there from the first one asked for until
+// restAnimation.
+pub const Animation = struct {
+    allocator: Allocator
+    data: usize
+    length: usize
+    width: usize
+    height: usize
+    frames: usize
+    // How often it plays; 0: for ever.
+    loops: usize
+    // Where the frames are described, and for how many there is room.
+    list: usize
+    room: usize
+    // The picture, with frame SHOWN on it (NONE: as it is before frame
+    // NEXT), and what was where that one is drawn (made when a frame asks
+    // for that).
+    canvas: usize
+    kept: usize
+    next: usize
+    shown: usize
+    scratch: Scratch
+}
+
+inline fn frameAt(animation: *Animation, index: usize) -> *Frame { return unsafe { @ptrFromInt(*Frame, animation.*.list + index * @sizeOf(Frame)) } }
+
+// Largest frame of an animation that is looked at: one of more numbers
+// than this shows nothing (a file of a few hundred bytes may claim four
+// thousand million).
+const MOST_NUMBERS: usize = 1 << 28
+
+pub fn beginAnimation(animation: *Animation, data: [*]const u8, length: usize, allocator: Allocator) -> bool {
+    const a = animation
+    a.*.allocator = allocator
+    a.*.data = @intFromPtr(data)
+    a.*.length = length
+    a.*.frames = 0
+    a.*.list = 0
+    a.*.room = 0
+    a.*.canvas = 0
+    a.*.kept = 0
+    a.*.next = 0
+    a.*.shown = NONE
+    beginScratch(&a.*.scratch, allocator)
+    var reader: Reader = undefined
+    if beginReader(&reader, a.*.data, length) != Step.frame { return false }
+    while true {
+        var frame: Frame = undefined
+        if nextFrame(&reader, &frame) != Step.frame { break }
+        if a.*.frames == a.*.room && !makeRoom(a) {
+            endAnimation(a)
+            return false
+        }
+        if frame.width * frame.height > MOST_NUMBERS { frame.colours = 0 }
+        const index = a.*.frames
+        a.*.frames = index + 1
+        frameAt(a, index).* = frame
+    }
+    a.*.width = reader.width
+    a.*.height = reader.height
+    a.*.loops = if reader.repeats == NONE { 1 } else if reader.repeats == 0 { 0 } else { reader.repeats + 1 }
+    if a.*.frames == 0 {
+        endAnimation(a)
+        return false
+    }
+    var i: usize = 0
+    while i < a.*.frames {
+        frameAt(a, i).*.alone = isAlone(a, i)
+        i += 1
+    }
+    return true
+}
+
+fn makeRoom(a: *Animation) -> bool {
+    const room = if a.*.room == 0 { 16 } else { 2 * a.*.room }
+    const list = take(a.*.allocator, room * @sizeOf(Frame))
+    if list == 0 { return false }
+    copyBytes(list, a.*.list, a.*.frames * @sizeOf(Frame))
+    giveBack(a.*.allocator, a.*.list, a.*.room * @sizeOf(Frame))
+    a.*.list = list
+    a.*.room = room
+    return true
+}
+
+fn isWhole(a: *Animation, frame: *Frame) -> bool {
+    return frame.*.x == 0 && frame.*.y == 0 && frame.*.width >= a.*.width && frame.*.height >= a.*.height
+}
+
+// Whether frame INDEX can be drawn on an empty picture: one that hides all
+// that is below it (and does not bring that back), and one before which all
+// was cleared.
+fn isAlone(a: *Animation, index: usize) -> bool {
+    if index == 0 { return true }
+    const before = frameAt(a, index - 1)
+    if before.*.disposal == Disposal.goes && isWhole(a, before) { return true }
+    const frame = frameAt(a, index)
+    return frame.*.disposal != Disposal.undone && isWhole(a, frame) && frame.*.complete && hasOnlyColours(a.*.data, frame)
+}
+
+// Gives back the picture and what decoding needs; the next frame asked for
+// makes them again.
+pub fn restAnimation(animation: *Animation) -> void {
+    const size = 4 * animation.*.width * animation.*.height
+    giveBack(animation.*.allocator, animation.*.canvas, size)
+    giveBack(animation.*.allocator, animation.*.kept, size)
+    animation.*.canvas = 0
+    animation.*.kept = 0
+    animation.*.next = 0
+    animation.*.shown = NONE
+    endScratch(&animation.*.scratch)
+}
+
+pub fn endAnimation(animation: *Animation) -> void {
+    restAnimation(animation)
+    giveBack(animation.*.allocator, animation.*.list, animation.*.room * @sizeOf(Frame))
+    animation.*.list = 0
+    animation.*.room = 0
+    animation.*.frames = 0
+}
+
+// How long frame INDEX (from 0) stays, in milliseconds.
+pub fn frameDuration(animation: *Animation, index: usize) -> usize {
+    return if index >= animation.*.frames { 0 } else { frameAt(animation, index).*.delay }
+}
+
+fn canvasOf(a: *Animation, pixels: usize) -> Canvas {
+    return Canvas.{ .pixels = pixels, .stride = 4 * a.*.width, .width = a.*.width, .height = a.*.height }
+}
+
+// Frame INDEX as the whole picture, words in rows of WIDTH * 4 bytes, there
+// until the next call; 0 without memory for it. Frames asked for one after
+// the other are decoded once each, and one asked for again not at all; for
+// one before the last those since the nearest that hides all below it are
+// decoded again.
+pub fn frameWords(animation: *Animation, index: usize) -> usize {
+    const a = animation
+    if index >= a.*.frames { return 0 }
+    const size = 4 * a.*.width * a.*.height
+    if a.*.canvas == 0 {
+        a.*.canvas = take(a.*.allocator, size)
+        if a.*.canvas == 0 { return 0 }
+        a.*.next = NONE
+    }
+    if a.*.shown == index { return a.*.canvas }
+    var canvas = canvasOf(a, a.*.canvas)
+    var start = index
+    while !frameAt(a, start).*.alone { start -= 1 }
+    if a.*.next > index || a.*.next < start {
+        zeroBytes(a.*.canvas, size)
+        a.*.next = start
+        a.*.shown = NONE
+    }
+    while a.*.next <= index {
+        const at = a.*.next
+        const frame = frameAt(a, at)
+        if a.*.shown != NONE {
+            const before = frameAt(a, a.*.shown)
+            if before.*.disposal == Disposal.goes { clearRows(&canvas, before.*.x, before.*.y, before.*.width, before.*.height) }
+            if before.*.disposal == Disposal.undone {
+                var kept = canvasOf(a, a.*.kept)
+                copyRows(&canvas, &kept, before)
+            }
+            a.*.shown = NONE
+        }
+        a.*.next = at + 1
+        if frame.*.disposal == Disposal.undone {
+            // (One that leaves nothing and is not wanted is not drawn.)
+            if at != index { continue }
+            if a.*.kept == 0 {
+                a.*.kept = take(a.*.allocator, size)
+                if a.*.kept == 0 {
+                    a.*.next = NONE
+                    return 0
+                }
+            }
+            var kept = canvasOf(a, a.*.kept)
+            copyRows(&kept, &canvas, frame)
+        }
+        _ = drawFrame(&canvas, &a.*.scratch, a.*.data, a.*.length, frame, false)
+        a.*.shown = at
+    }
+    return a.*.canvas
+}

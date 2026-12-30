@@ -1109,7 +1109,12 @@ static void sayWay(const String& way)
     if (last.get() == way)
         return;
     last.get() = way;
-    if (mlxGPUDriverIsOurs() || getenv("MLX_TRACE_COMPOSITOR"))
+    // (Whose driver it is, only one that is open can say: with
+    // MLX_COMPOSITING=cpu none is, and to open one takes a tenth of a second
+    // of the main thread's.)
+    const char* mode = getenv("MLX_COMPOSITING");
+    bool mayBeOurs = s_gpuCompositingAllowed.load() && !(mode && !strcmp(mode, "cpu"));
+    if (getenv("MLX_TRACE_COMPOSITOR") || (mayBeOurs && mlxGPUDriverIsOurs()))
         fprintf(stderr, "%s\n", way.utf8().data());
     mlxNoteOfGPU(way.utf8().data());
 }

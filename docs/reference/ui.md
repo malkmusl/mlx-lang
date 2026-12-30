@@ -263,7 +263,9 @@ itself asks with `panel.offerGpu()` before `connect`; on Android the
 activity always looks for Vulkan.
 The app asks the platform through the host: `redraw`, `setTick`,
 `width`/`height`, `insets` (the system bars' space), `scale` (pixels per
-logical pixel), `typed` and `modifiers` (the current key; `thirdLevel`:
+logical pixel), `screen` (a `std.ui.app.Screen`: the output's size and the
+part of it the desktop leaves to windows, in logical pixels; all 0 until
+the compositor has described an output, on Android the window's size), `typed` and `modifiers` (the current key; `thirdLevel`:
 the key types its third level, AltGr's, and the keyboard leaves Control
 and Alt out of `modifiers` for it), `modifiersOfKey` (the modifiers any
 key holds in the keymap's layout in use, Right Alt Alt on US and AltGr

@@ -29,20 +29,26 @@ void MlxImageDecoder::tryDecodeSize(bool allDataReceived)
     if (!m_data)
         return;
     auto bytes = m_data->span();
-    mlxweb_image_facts facts;
+    mlxweb_image_facts facts { };
     auto known = mlxweb_image_header(m_format, bytes.data(), bytes.size(), &facts);
     if (known == 1 && !allDataReceived)
         return;
+    // (All there is of a GIF file that ends before its first frame: pages
+    // use such files of a few bytes for nothing of one pixel.)
+    if (known == 1 && facts.width && facts.height)
+        known = 2;
     if (known != 2 || facts.width > static_cast<size_t>(std::numeric_limits<int>::max()) || facts.height > static_cast<size_t>(std::numeric_limits<int>::max())) {
         setFailed();
         return;
     }
-    if (facts.animated && static_cast<uint64_t>(facts.width) * facts.height > mostAnimatedPixels) {
+    bool isTooLarge = static_cast<uint64_t>(facts.width) * facts.height > mostAnimatedPixels;
+    if (facts.animated && isTooLarge && m_format != MLXWEB_IMAGE_GIF) {
         setFailed();
         return;
     }
     m_orientation = ImageOrientation(static_cast<int>(facts.orientation));
-    m_isAnimated = facts.animated;
+    // (A GIF file that large shows its first frame.)
+    m_isAnimated = facts.animated && !isTooLarge;
     setSize(IntSize(static_cast<int>(facts.width), static_cast<int>(facts.height)));
 }
 
@@ -55,10 +61,12 @@ void MlxImageDecoder::setData(const FragmentedSharedBuffer& data, bool allDataRe
     m_dataArrived.notifyAll();
     if (!m_isAnimated || !allDataReceived || m_animation || failed())
         return;
-    m_animation = MlxAnimation::open(Ref { *m_data }, size());
-    if (!m_animation || !m_animation->frameCount()) {
-        m_animation = nullptr;
-        setFailed();
+    m_animation = MlxAnimation::of(m_format, Ref { *m_data }, size());
+    if (!m_animation) {
+        // (Most GIF files are no animations, which shows only now.)
+        m_isAnimated = false;
+        if (m_format != MLXWEB_IMAGE_GIF)
+            setFailed();
         return;
     }
     // (Where frameDurationAtIndex looks.)
@@ -153,7 +161,7 @@ PlatformImagePtr MlxImageDecoder::createFrameImageAtIndex(size_t index, Subsampl
         if (failed() || !m_data || size().isEmpty() || index >= decodeIfNeededAndGetFrameCount())
             return nullptr;
         if (m_animation)
-            picture = MlxFramePicture::create(Ref { *m_animation }, index);
+            picture = MlxFramePicture::create(Ref { *m_animation }, index, options.isAsynchronous());
         else
             picture = filePicture(options);
     }

@@ -2,6 +2,7 @@
 // made of, and when some of it is given back.
 #pragma once
 
+#include <wtf/Seconds.h>
 #include <wtf/text/ASCIILiteral.h>
 
 namespace WebCore {
@@ -17,6 +18,10 @@ void watchBlocks();
 // Bounds the caches and starts the watch (once; on the main thread, before
 // the first page).
 void watch();
+
+// How often the watch looks, once it is started: every five seconds, for a
+// test more often.
+void setLengthOfLook(Seconds);
 
 // A page is gone: another is in its place, or its tab is closed. What it
 // leaves is given back when it had the time to go.

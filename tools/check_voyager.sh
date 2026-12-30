@@ -151,6 +151,21 @@
 #      own (synapse and resonance; its mix goes into a file and to no
 #      sound card) Voyager's stream is on MLX Audio, and the mix has 4 s
 #      of 440 Hz (tools/check_tone.py).
+#  28. what a page is told of its window (window.html): the first page is
+#      loaded when the window has its size, and from its first script on
+#      innerWidth, outerWidth, screen.width, availWidth, the width media
+#      queries and the pointer's are a desktop window's (1440 x 900 on
+#      the check's desktop of 1600 x 1000), the same for the page after
+#      and a new tab; on a desktop of 1024 x 768 the sidebar starts
+#      folded; the size the window is given is kept in voyager.conf and
+#      used the next time; what is no address is refused before a window
+#      opens.
+#  29. what a page is told of the browser (features.html): a desktop's
+#      platform, no touch, the interfaces WebKit's browsers have switched
+#      on (visualViewport, sendBeacon, userActivation, permissions,
+#      CompressionStream), H.264 through a media source, WebP; and
+#      pictures with loading=lazy are fetched when they come near the
+#      window, not with the page.
 #
 #   tools/check_voyager.sh [--no-build] [--voyager PROGRAM] [--keep DIR]
 #     (--keep: the screenshots, Voyager's log, and the sound server's log
@@ -254,13 +269,19 @@ EOF
 }
 write_runner "$work/voyager-run" start.html
 
+# The check's desktop: the nested compositor's output, on which Voyager's
+# window opens at its own first size, 1440 x 900 (the sidebar open, the
+# page 1220 x 860); part 28 has a smaller one as well.
+desktop=1600x1000
+page_w=1220
+page_h=860
 run_scenario() {
     local name=$1 script=$2 runner=${3:-$work/voyager-run}
     : > "$work/voyager.log"
     "$work/test-host" "host-$name" "$work/us.xkb" "$script" > "$work/$name-host.log" 2>&1 &
     local host_pid=$!
     for _ in $(seq 1 50); do [[ -S "$XDG_RUNTIME_DIR/host-$name" ]] && break; sleep 0.1; done
-    WAYLAND_DISPLAY="host-$name" timeout 180 "$work/kepler" --verbose --renderer cpu --socket "nested-$name" --run "$runner" > "$work/$name-compositor.log" 2>&1
+    WAYLAND_DISPLAY="host-$name" timeout 180 "$work/kepler" --verbose --renderer cpu --size "$desktop" --socket "nested-$name" --run "$runner" > "$work/$name-compositor.log" 2>&1
     wait "$host_pid" || { cat "$work/$name-host.log" >&2; fail "the test host failed ($name)"; }
 }
 
@@ -729,9 +750,9 @@ for _ in $(seq 1 50); do [[ -s "$work/server.port" ]] && break; sleep 0.1; done
 port=$(head -1 "$work/server.port")
 [[ -n "$port" ]] || fail "the test server did not start: $(cat "$work/server.log")"
 # The button at the toolbar's right end, the popover under it (the
-# window 960 wide: the page 740), its Clear.
-button_x=$(( x0 + 720 )); button_y=$(( y0 - 21 ))
-clear_x=$(( x0 + 697 )); clear_y=$(( y0 + 88 ))
+# window 1440 wide: the page 1220), its Clear.
+button_x=$(( x0 + page_w - 20 )); button_y=$(( y0 - 21 ))
+clear_x=$(( x0 + page_w - 43 )); clear_y=$(( y0 + 88 ))
 # 18: a slow download, the button's ring, the popover running then done.
 mkdir -p "$work/dl-home"
 dl_downloads=$work/dl-downloads
@@ -756,7 +777,7 @@ print(count)' "$work/downloads-ring.ppm" $(( button_x - 14 )) $(( button_y - 14 
 (( accent >= 8 )) || fail "no progress ring round the downloads button while it downloads ($accent pixels of the accent)"
 echo "ok   a download shows the toolbar's downloads button, a progress ring round it ($accent pixels), the download dropped into it"
 grep -q "^voyager: downloads popover open$" "$log" && grep -Eq "^voyager: download row slow.bin: [0-9.]+ [kM]?B of 2.0 MB — [0-9]+ (s|min) remaining$" "$log" && grep -qx "voyager: download row slow.bin: 2.0 MB — Done" "$log" || { cat "$log" >&2; fail "the popover does not list the download with its progress, then done"; }
-popover=$(pixel_of "$work/downloads-popover-done.ppm" $(( x0 + 400 )) $(( y0 + 20 )))
+popover=$(pixel_of "$work/downloads-popover-done.ppm" $(( x0 + page_w - 340 )) $(( y0 + 20 )))
 [[ $(lightness_of "$popover") == light ]] || fail "the popover is not shown under the button (found #$popover)"
 [[ $(stat -c %s "$dl_downloads/slow.bin") == 2097152 && ! -e "$dl_downloads/slow.bin.download" ]] || fail "the slow download is not whole in $dl_downloads"
 echo "ok   the popover lists the download with its progress, then 2.0 MB — Done; the file is whole"
@@ -775,7 +796,7 @@ write_runner "$work/voyager-dl-dark" download.html HOME="$work/dark-dl-home" XDG
 printf 'wait 7000\npointer %d %d\npress 272\nrelease 272\nwait 800\nshot %s\nclose\n' $button_x $button_y "$work/downloads-popover-dark.ppm" > "$work/dl-dark.script"
 run_scenario dl-dark "$work/dl-dark.script" "$work/voyager-dl-dark"
 grep -qx "voyager: download row voyager-note.txt: 44 B — Done" "$work/voyager.log" || { cat "$work/voyager.log" >&2; fail "the dark popover does not list the downloads done"; }
-popover=$(pixel_of "$work/downloads-popover-dark.ppm" $(( x0 + 400 )) $(( y0 + 20 )))
+popover=$(pixel_of "$work/downloads-popover-dark.ppm" $(( x0 + page_w - 340 )) $(( y0 + 20 )))
 [[ $(lightness_of "$popover") == dark ]] || fail "the popover is not dark on a dark desktop (found #$popover)"
 echo "ok   on a dark desktop the popover is dark (#$popover)"
 # 21: the chooser's places and path field.
@@ -786,7 +807,9 @@ echo "hello" > "$chooser_home/hello.txt"
 write_runner "$work/voyager-chooser" upload.html HOME="$chooser_home" XDG_STATE_HOME="$work/chooser-state"
 {
     printf 'wait 9000\npointer %d %d\npress 272\nrelease 272\nwait 2000\nshot %s\n' $(( x0 + 120 )) $(( y0 + 50 )) "$work/chooser-places.ppm"
-    printf 'pointer %d %d\npress 272\nrelease 272\nwait 800\n' $(( x0 + 76 )) $(( y0 + 201 ))
+    # (The chooser, 720 by 440, is in the page's middle; Downloads is its
+    # third place.)
+    printf 'pointer %d %d\npress 272\nrelease 272\nwait 800\n' $(( x0 + (page_w - 720) / 2 + 66 )) $(( y0 + (page_h - 440) / 2 + 121 ))
     printf 'type ~/Docu\nwait 300\ndown 15\nup 15\nwait 500\nshot %s\n' "$work/chooser-path.ppm"
     printf 'down 28\nup 28\nwait 800\ndown 108\nup 108\nwait 300\ndown 28\nup 28\nwait 3000\nclose\n'
 } > "$work/chooser.script"
@@ -813,7 +836,7 @@ field_of() { # LINE NAME: the number after NAME
 # 22: the wheel scrolls a long page on the scrolling thread: frames are
 # composed, nothing is painted again on the main thread, which hears of
 # the scroll (the title). Then a drag of the overlay scrollbar's thumb (at
-# the page's right edge, 740 pixels wide), Page Down twice and Down three
+# the page's right edge, 1220 pixels wide), Page Down twice and Down three
 # times: the page goes far down, and what is painted meanwhile
 # (MLX_TRACE_LAYER_PAINTS: each layer's recording and its rectangle) is
 # only what comes into view, below what had been painted, never again what
@@ -822,8 +845,8 @@ write_runner "$work/voyager-longpage" long.html MLX_TRACE_LAYER_PAINTS=1
 {
     printf 'wait 9000\npointer %d %d\n' $(( x0 + 400 )) $(( y0 + 300 ))
     for delta in 5120 5120 5120 5120 -5120 -5120; do printf 'scroll %d\nwait 300\n' $delta; done
-    printf 'wait 1500\npointer %d %d\nwait 300\npress 272\nwait 100\n' $(( x0 + 733 )) $(( y0 + 16 ))
-    for y in 56 96 136; do printf 'pointer %d %d\nwait 100\n' $(( x0 + 733 )) $(( y0 + y )); done
+    printf 'wait 1500\npointer %d %d\nwait 300\npress 272\nwait 100\n' $(( x0 + page_w - 7 )) $(( y0 + 16 ))
+    for y in 56 96 136; do printf 'pointer %d %d\nwait 100\n' $(( x0 + page_w - 7 )) $(( y0 + y )); done
     printf 'wait 200\nrelease 272\nwait 1000\n'
     printf 'down 109\nup 109\nwait 800\ndown 109\nup 109\nwait 2000\n'
     for _ in 1 2 3; do printf 'down 108\nup 108\nwait 500\n'; done
@@ -1070,6 +1093,7 @@ printf 'wait 5000\nshot %s\nwait 2000\nshot %s\nwait 2000\nshot %s\nwait 2000\ns
 run_scenario media "$work/media.script" "$work/voyager-media"
 log=$work/voyager.log
 grep -q "^voyager: title media:playing" "$log" || { cat "$log" >&2; fail "the video did not start playing (no media:playing title)"; }
+grep -q "^voyager: title media:again" "$log" || { cat "$log" >&2; fail "a second player of the same file did not get it (no media:again title)"; }
 ended=$(grep -o "^voyager: title media:ended:[0-9]*" "$log" | tail -1 | cut -d: -f4)
 [[ -n "$ended" ]] && (( ended >= 5 && ended <= 7 )) || { cat "$log" >&2; fail "the video did not end at its 6 s (${ended:-no end})"; }
 playing_shot media || fail "the page was not green while the video played"
@@ -1317,4 +1341,107 @@ grep -q "^voyager: title edit:top:a$" "$log" || { cat "$log" >&2; fail "Backspac
 grep -q "^voyager: title edit:bottom:cd$" "$log" || { cat "$log" >&2; fail "typing into the bottom (-webkit-body) text area did not reach it (no edit:bottom:cd title)"; }
 grep -q "^voyager: title edit:bottom:c$" "$log" || { cat "$log" >&2; fail "Backspace did not delete the bottom (-webkit-body) area's last character (no edit:bottom:c title)"; }
 echo "ok   typing into text areas of a generic family and of -webkit-body and a Backspace in each (the typing style's font-family)"
+# 28: what a page is told of its window and its screen (window.html says
+# it on the console at each moment of its load, and goes on to a second
+# page by itself). On the check's desktop the window opens 1440 x 900 with
+# the sidebar open: from the first script of the first page on (which is
+# loaded only when the window has its size) the page is 1220 x 860, the
+# window 1440 x 900 (outerWidth), the screen the output's and the part the
+# desktop leaves to windows (screen.width, availWidth), no narrow media
+# query holds, the pointer is a mouse; the second page and a new tab's
+# (Ctrl+T) are told the same, and none ever sees another size (no resize
+# event). On a desktop of 1024 x 768 the window is the size the desktop
+# leaves it and the sidebar starts folded (the page 972 wide, not 800). On
+# the test host alone (no output described: the screen is the window's
+# size) the window made 1300 x 800 is told to the page, kept in
+# voyager.conf, and the size Voyager starts with the next time (not the
+# size of a maximized window); a press is told its place in the window
+# (event.screenX), the sidebar open or folded. What is no address is refused before a window opens.
+facts_of() { grep -o "window-facts $2 $3 .*" "$1" | to_end head -1 | sed "s/^window-facts $2 $3 //"; }
+write_runner "$work/voyager-window" window.html
+{
+    echo "wait 9000"
+    ctrl 20
+    echo "type file://$repo_root/projects/voyager/tests/window.html?n=2"
+    echo "enter"; echo "wait 4000"
+    echo "close"
+} > "$work/window.script"
+run_scenario window "$work/window.script" "$work/voyager-window"
+log=$work/voyager.log
+grep -q "^voyager: first load at 1220x860 in a window of 1440x900$" "$log" || { cat "$log" >&2; fail "the first page was not loaded at the window's first size (1220x860 in 1440x900)"; }
+wanted="inner 1220x860 outer 1440x900 screen 1600x1000 free 1596x976 client 1220 narrow false device-narrow false hover true fine true touch 0"
+for moment in "0 head" "0 dom" "0 load" "0 later" "1 head" "1 load" "2 head" "2 later"; do
+    told=$(facts_of "$log" $moment)
+    [[ "$told" == "$wanted" ]] || { cat "$log" >&2; fail "the window's page ($moment) is told \"$told\", not \"$wanted\""; }
+done
+grep -q "window-facts [0-9] resize" "$log" && { cat "$log" >&2; fail "a page saw the window change its size while it opened"; }
+echo "ok   a page is told a desktop's window from its first script on: the page 1220x860, the window 1440x900, the screen 1600x1000 (1596x976 free), a mouse; the next page and a new tab the same"
+desktop=1024x768
+printf 'wait 5000\nclose\n' > "$work/window-small.script"
+run_scenario window-small "$work/window-small.script" "$work/voyager-window"
+desktop=1600x1000
+log=$work/voyager.log
+grep -q "^voyager: sidebar starts folded$" "$log" || { cat "$log" >&2; fail "on a desktop of 1024x768 the sidebar did not start folded"; }
+wanted="inner 972x704 outer 1020x744 screen 1024x768 free 1020x744 client 972 narrow false device-narrow false hover true fine true touch 0"
+for moment in "0 head" "0 later" "1 head"; do
+    told=$(facts_of "$log" $moment)
+    [[ "$told" == "$wanted" ]] || { cat "$log" >&2; fail "on a desktop of 1024x768 the page ($moment) is told \"$told\", not \"$wanted\""; }
+done
+echo "ok   on a desktop of 1024x768 the window is 1020x744 and the sidebar starts folded: the page 972 wide"
+# (On the host alone, with a configuration of its own: the kept size is
+# this part's.)
+mkdir -p "$work/window-config/mlx"
+echo "color-scheme = light" > "$work/window-config/mlx/appearance.conf"
+run_on_host() {
+    local name=$1 script=$2 runner=$3
+    : > "$work/voyager.log"
+    "$work/test-host" "host-$name" "$work/us.xkb" "$script" > "$work/$name-host.log" 2>&1 &
+    local host_pid=$!
+    for _ in $(seq 1 50); do [[ -S "$XDG_RUNTIME_DIR/host-$name" ]] && break; sleep 0.1; done
+    WAYLAND_DISPLAY="host-$name" XDG_CONFIG_HOME="$work/window-config" timeout 60 "$runner" > /dev/null 2>&1
+    wait "$host_pid" || { cat "$work/$name-host.log" >&2; fail "the test host failed ($name)"; }
+}
+printf 'wait 4000\nresize 1300 800\nwait 2000\nclose\n' > "$work/window-size.script"
+run_on_host window-size "$work/window-size.script" "$work/voyager-window"
+log=$work/voyager.log
+told=$(facts_of "$log" 0 head)
+[[ "$told" == "inner 1220x860 outer 1440x900 screen 1440x900 free 1440x900 "* ]] || { cat "$log" >&2; fail "on a host that describes no output the page is told \"$told\" (the screen is to be the window's size)"; }
+told=$(facts_of "$log" 1 resize)
+[[ "$told" == "inner 1080x760 outer 1300x800 screen 1300x800 free 1300x800 "* ]] || { cat "$log" >&2; fail "the window made 1300x800: the page is told \"$told\""; }
+grep -qx "window = 1300x800" "$work/window-config/mlx/voyager.conf" || fail "the window's size (1300x800) is not kept in voyager.conf"
+# A press is told where it is in the page and in the window, with the
+# sidebar open and once it is folded (Ctrl+Shift+B); and a window that is
+# maximized when it closes keeps the size it had before.
+printf 'wait 4000\npointer 400 300\npress 272\nrelease 272\nwait 500\ndown 29\ndown 42\ndown 48\nup 48\nup 42\nup 29\nwait 1500\npress 272\nrelease 272\nwait 500\nmaximize 1700 1000\nwait 1500\nclose\n' > "$work/window-press.script"
+run_on_host window-press "$work/window-press.script" "$work/voyager-window"
+log=$work/voyager.log
+for told in "at 180,260 on the screen 400,300" "at 352,260 on the screen 400,300"; do
+    grep -q "window-facts 1 press $told$" "$log" || { cat "$log" >&2; fail "a press is not told $told"; }
+done
+[[ $(facts_of "$log" 1 resize) != "" ]] && grep -q "window-facts 1 resize inner [0-9]*x960 outer 1700x1000 " "$log" || { cat "$log" >&2; fail "the maximized window (1700x1000) is not told to the page"; }
+grep -qx "window = 1300x800" "$work/window-config/mlx/voyager.conf" || fail "voyager.conf keeps the size of a maximized window: $(grep window "$work/window-config/mlx/voyager.conf")"
+echo "ok   a press is told its place in the window, the sidebar open or folded; a maximized window's size is not kept"
+printf 'wait 3000\nclose\n' > "$work/window-again.script"
+run_on_host window-again "$work/window-again.script" "$work/voyager-window"
+log=$work/voyager.log
+told=$(facts_of "$log" 0 head)
+[[ "$told" == "inner 1080x760 outer 1300x800 "* ]] || { cat "$log" >&2; fail "started again, the window is not the size it was last given: the page is told \"$told\""; }
+grep -q "window-facts [0-9] resize" "$log" && { cat "$log" >&2; fail "started again, the page saw the window change its size"; }
+echo "ok   the size the window was given (1300x800) is told to the page, kept in voyager.conf, and the window's the next time"
+refused=$("$voyager" "http://[" 2>&1)
+[[ $? -eq 2 && "$refused" == *"voyager: http://[ is no URL"* ]] || fail "what is no address was not refused before a window opened: $refused"
+echo "ok   what is no address is refused before a window opens"
+# 29: what a page is told of the browser (features.html says it on the
+# console once it is loaded): a desktop's answers, the interfaces WebKit's
+# own browsers switch on (MlxChromeClient::configure), and of two pictures
+# with loading=lazy the one in the window is there, the one twenty screens
+# below it not fetched.
+write_runner "$work/voyager-features" features.html
+printf 'wait 6000\nclose\n' > "$work/features.script"
+run_scenario features "$work/features.script" "$work/voyager-features"
+log=$work/voyager.log
+told=$(grep -o "browser-facts .*" "$log" | to_end head -1)
+wanted="browser-facts platform=Linux_x86_64 vendor=AppleComputerInc userAgentData=undefined touchPoints=0 touchEvents=false orientation=undefined language=true cookies=true visualViewport=true sendBeacon=function userActivation=false permissions=function compression=function indexedDB=object mediaSource=true h264=probably webp=1 lazy-near=1 lazy-far=waits"
+[[ "$told" == "$wanted" ]] || { cat "$log" >&2; fail "a page is told \"$told\", not \"$wanted\""; }
+echo "ok   a page is told a desktop browser: no touch, visualViewport, sendBeacon, permissions, H.264 through a media source, WebP; a picture with loading=lazy far below is not fetched"
 echo "check_voyager.sh: all checks passed"

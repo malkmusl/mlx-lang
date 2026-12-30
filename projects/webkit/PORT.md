@@ -40,7 +40,7 @@ Four ways to choose without patching, in this order of preference:
 1. **Configuration**: a `USE_*`/`ENABLE_*` off where WebKit supports it
    (video, WebRTC, XSLT), on where WebKit's generic code is enough.
 2. **Source selection**: compiling WebKit's generic files and the
-   platform files of another port that fit (Skia's graphics, the BMP, GIF
+   platform files of another port that fit (Skia's graphics, the BMP
    and ICO decoders, the Adwaita theme, the PlayStation port's
    accessibility stubs, `platform/unix`), and not compiling the ones that
    do not (the soup network code, `FontCacheSkia.cpp`).
@@ -699,6 +699,123 @@ embedder's part. tools/check_webkit_mlx_network.sh's
 user-agent page checks the header and navigator.userAgent;
 tools/check_voyager.sh Voyager's string.
 
+### What a page is told of its window
+
+Sites choose between their desktop and their telephone pages by what the
+first script finds: `innerWidth`, the width media queries, `outerWidth`,
+`screen.width`, whether the pointer is a mouse. Each has one source:
+
+- *The chrome client* is the port's own, whole:
+  `port/embed/MlxChromeClient` derives from `ChromeClient` itself and
+  answers every one of its pure functions (WebCore's `EmptyChromeClient`
+  declares its answers `final`, and a page with one is a "utility page":
+  `Page::isUtilityPage`, which leaves it out of the memory pressure
+  handler's count of pages and of the performance monitor). The embedder
+  says where its window and its page are with `setWindow(window, page)`,
+  both in the screen's coordinates as far as it knows them: `windowRect`
+  (`outerWidth`, `outerHeight`, `screenX`), `pageRect`, and the way from
+  the root view to the screen and back are answered of them. The pointer
+  is a mouse (`hoverSupportedByPrimaryPointingDevice`,
+  `pointerCharacteristicsOfPrimaryPointingDevice` fine, and of all
+  devices: the `hover` and `pointer` media queries), Tab goes to links.
+  What it does not show yet, it refuses plainly: `alert`, `confirm` and
+  `prompt` return at once (false, no text), there is no pop-up menu of
+  the platform's (the theme draws `<select>` itself), no colour or date
+  picker, no printing. Voyager's client derives from it and adds its
+  tabs, its file chooser, its compositor; webcore-dump's is still an
+  `EmptyChromeClient` whose `final` members it overrides, which mlx-cc
+  accepts and a conforming compiler would not.
+- *The screen* is `PlatformScreenMlx.cpp`'s: `setMlxScreen` (the screen
+  and the part of it windows may use, in CSS pixels) from the embedder,
+  `screen.width`, `height`, `availWidth`, `availHeight` and the
+  `device-width` media queries from it (`Page::screenPropertiesDidChange`
+  when it changes). Until it is set the view's own size is answered, as a
+  view has no other (webcore-dump).
+- *Voyager* gives both from its window (std.ui.host): the engine's table
+  has `place(window, page's corner, screen, free area)`, called at the
+  window's every size, and `begin()`, called once, at the first size the
+  compositor gave the window, which is when the first page's load starts
+  (the address on the command line is checked before the window opens:
+  what is no address ends Voyager with a message and status 2). A tab
+  made later has the page's size from its making. The screen is the
+  output's (`std.ui.host.screen`: wl_output's current mode by its scale,
+  and the part the desktop leaves to windows, xdg_toplevel's
+  configure_bounds); a compositor that describes no output leaves the
+  screen the window's own size, so that `outerWidth` is never more than
+  `screen.width`. The window opens 1440 by 900 (the size it was last
+  given, kept in voyager.conf, the next time), within the desktop's
+  bounds, and the sidebar starts folded where the open one would leave
+  the page less than 1000 pixels (projects/voyager/window.mlx).
+
+tools/check_voyager.sh's part 28 holds a page (projects/voyager/tests/
+window.html) to these from its first script on, on a desktop of 1600 by
+1000 and one of 1024 by 768.
+
+*What WebKit's browsers switch on.* WebCore's settings start as an
+embedder with no browser round it would want them; WebKit's own layer
+sets some two hundred preferences over them
+(UnifiedWebPreferences.yaml's `WebKit` defaults), and a page in an
+embedder that sets none finds a browser of some years ago.
+`MlxChromeClient::configure(settings)` sets those that need nothing of
+the embedder: `loading=lazy` for pictures and frames (a news site's two
+hundred pictures are fetched as they come within a window's height of
+the window, not all with the page), `window.visualViewport`,
+`navigator.sendBeacon`, `navigator.userActivation`,
+`navigator.permissions` (WebCore's own controller: everything is still
+to be asked for), `DataTransfer.items`, `CompressionStream`, WebKit's
+quirks for the sites it knows, resizable text areas, and for a page
+nobody sees timers once a second and CSS animations at rest. Compared
+with Epiphany (WebKitGTK 2.52) by a page that asks some 180 such
+questions, what still differs: no service workers, Cache API, shared
+workers, notifications, `navigator.clipboard`, geolocation, media
+devices, wake lock, `OffscreenCanvas`, WebCodecs, Web Audio, element
+fullscreen and PDF viewer (each needs a part of the embedder or of the
+port that is not there), and VP8, VP9, Opus, Vorbis, FLAC and MP3 do not
+play where H.264, H.265 and AAC do; Voyager answers a mouse and no touch
+events, Epiphany on a seat without a pointer the opposite.
+tools/check_voyager.sh's part 29 (projects/voyager/tests/features.html)
+holds what is switched on.
+
+What lazy loading costs here: pictures arrive while the page is
+scrolled, not before, and the one observer of all waiting pictures (258
+on bild.de) is asked at every rendering update. On bild.de's recording,
+3620 by 1000, the first scroll down runs at 24 to 27 frames a second on
+the card's path (25 to 30 without lazy loading) and at 17 to 18 on the
+processor's (18 to 24), the way back up at 32 to 34 (24 to 27) and 27 to
+31 (21); two runs of each in turns, on a machine under load. Single
+frames of 340 to 600 ms half way down are the page's own, with lazy
+loading and without: a script for its advertisements asks for `offsetTop`
+in a loop while it changes the page.
+
+*The first load.* www.bild.de's recording (80 to 110 requests, 7.3 MB
+before the load event) in Voyager on the processor's path and in
+Epiphany, in turns, in seconds from the start of the navigation:
+
+| | Voyager | Epiphany |
+|---|---|---|
+| first picture | 0.6 | 0.5 to 0.7 |
+| DOMContentLoaded | 1.8 to 1.9 | 1.0 to 1.5 |
+| load | 2.6 to 2.8 | 1.7 to 2.1 |
+
+What is left is for the most part work (mlx-profile: layout a quarter of
+the time, style a fifth, scripts a sixth). What had made it 4.7 to 6.7 s
+until load were waits: a second player of a file that never got its
+answer ("Network", a media file), the graphics driver opened to ask whose
+it is where the processor paints, and, the first time, the machine's
+fonts read when the first of them was asked for.
+
+WebKit's LazyLoadImageObserver.cpp is compiled as the port's
+port/html/LazyLoadImageObserverMlx.cpp, the same file with one statement
+written another way: mlx-cc does not evaluate the object of a static
+member function called through one (`a()->b().f(x)`, `f` static) and yet
+destroys that object's temporaries, here a `Ref<Document>` out of a
+register nothing was put into, which ended the program at the first
+lazy picture in view. lists/webcore-mlx-replaced.txt names such a file
+(`PATH OTHER REASON`): unified.mlx includes OTHER in PATH's place in its
+bundle, so that one bundle is compiled again and no other (a source in
+webcore-mlx-skipped.txt moves every later source of its directory into
+another bundle). The entry goes when mlx-cc is corrected.
+
 ## The shape of the port
 
 ### The base: JSCOnly, grown to WebCore
@@ -726,7 +843,7 @@ port in the tarball that builds WebCore without GLib).
 | Compositing | `USE_COORDINATED_GRAPHICS` and `USE_TEXTURE_MAPPER` on (since M8), layers composited on the GPU by TextureMapper over ANGLE's GLES (since M8's third part), on the CPU by `SkiaCompositingLayer` without a Vulkan device or on a CPU's (lavapipe), unless `MLX_COMPOSITING=gpu`; asynchronous scrolling on a scrolling thread | WPE's and GTK's layers, tiles, TextureMapper and scrolling tree as they are ("Compositing") |
 | WebGL | `ENABLE_WEBGL` and `USE_ANGLE` (since M8): `GraphicsContextGLANGLE` with the port's GraphicsContextGLMlx, ANGLE on Vulkan (libmlxvulkan.so) | ANGLE is WebKit's WebGL everywhere; Vulkan is what std.gpu speaks, and lavapipe runs it without a GPU ("WebGL") |
 | Network | neither `USE_SOUP` nor `USE_CURL` | A load is the embedder's (`LoaderStrategy`), over std.http and std.tls |
-| Images | WebCore's `ScalableImageDecoder`, with our PNG, JPEG and WebP decoders; WebKit's BMP, GIF, ICO as they are | WebCore's decoders call libpng, libjpeg, libwebp; ours call std.png, std.jpeg, std.webp, when the picture is painted ("Images") |
+| Images | WebCore's `ScalableImageDecoder`, with our PNG, JPEG, WebP and GIF decoders; WebKit's BMP and ICO as they are | WebCore's decoders call libpng, libjpeg, libwebp; ours call std.png, std.jpeg, std.webp, std.gif, when the picture is painted ("Images") |
 | Colour | `USE_LCMS` off, colour management in our decoders (std.colorprofile) | Little CMS is only the decoders' |
 | Fonts | Skia's typefaces and our font manager over std.fontconfig | below |
 | Text paths | `USE_FONT_VARIANT_VIA_FEATURES` off (GTK and WPE: on) | Kerned and shaped text goes to the complex (HarfBuzz) path through FontCascade::codePath, since GTK's and WPE's own branch for it is under `PLATFORM()`; GLib's layout tests expect it kerned |
@@ -772,7 +889,8 @@ each is made ("Compositing" and "Images" below):
 
 - a tile of nothing has no pixels, and tiles of one colour share one's;
 - a picture's pixels go when nobody drew it for a minute, sooner while
-  there are more than 48 MB of them;
+  there are more than 48 MB of them; what animations are played in likewise,
+  with 48 MB of its own;
 - a page at rest for four seconds keeps its last frame and not the target
   of the next; a tab behind the others for ten seconds keeps neither its
   frame nor its tiles (they are painted before it is shown again);
@@ -1822,12 +1940,14 @@ page, 5.6 s on the slowest.
 `ScalableImageDecoder::create`, which picks a decoder by the data's
 signature among `BMPImageDecoder`, `GIFImageDecoder`, `ICOImageDecoder`,
 `JPEGImageDecoder`, `PNGImageDecoder`, `WEBPImageDecoder`, including
-each by its name. BMP, GIF and ICO are WebKit's own C++ readers:
-compiled as they are. PNG, JPEG and WebP are the port's own classes of
-the same names (port/platform/image-decoders/PNGImageDecoder.h and the
-others), found first on the include path: `MlxImageDecoder`, a subclass
-of `ScalableImageDecoder` as WebKit's are, over std.png, std.jpeg and
-std.webp; WebKit's png/, jpeg/ and webp/ directories are not compiled.
+each by its name. BMP and ICO are WebKit's own C++ readers: compiled as
+they are. PNG, JPEG, WebP and GIF are the port's own classes of the same
+names (port/platform/image-decoders/PNGImageDecoder.h and the others):
+`MlxImageDecoder`, a subclass of `ScalableImageDecoder` as WebKit's are,
+over std.png, std.jpeg, std.webp and std.gif; WebKit's png/, jpeg/, webp/
+and gif/ are not compiled. The first three are found first on the include
+path; ScalableImageDecoderMlx.cpp, which is WebKit's ScalableImageDecoder.cpp
+with it, has the port's GIFImageDecoder seen instead of WebKit's.
 ImageBackingStoreSkia.cpp is compiled as it is.
 
 **Nothing is decoded before it is painted, and nothing of it on the main
@@ -1873,10 +1993,24 @@ A picture that is still coming is shown as far as it has come, a
 progressive JPEG as its scans refine it; a file that is cut off or
 damaged keeps the rows that are good.
 
-An animated WebP's frames are each made of those before, so the decoder
-keeps one canvas and goes on from frame to frame: the next one ahead of
-its time on the decoding thread (`ImageFrameAnimator` asks for it), never
-all of them. The frames of an animated PNG are not read yet (its first
+The frames of an animated WebP or GIF are each made of those before, so the
+decoder keeps one picture and goes on from frame to frame (`MlxAnimation`):
+the next one ahead of its time on the decoding thread
+(`ImageFrameAnimator` asks for it), never all of them. The frame that is
+shown is asked for by the painting while the next one is on its way: it is
+decoded before that one, and the last two frames are kept, so that neither
+way round the animation has to be played from its start. WebCore throws
+its decoder away with the pictures it decoded when its cache is full or a
+page is hidden, and makes another one for the same file later: that one
+goes on with the same `MlxAnimation`, found by the file. An animation out
+of sight is not played (WebKit's `ImageFrameAnimator` stops at the first
+frame nobody draws), and what it is played in, three of its pictures, is
+given back like other pixels, the one its frames are made in last
+("How much is kept"). Whether a GIF file is an animation is known when all
+of it is there; until then its first frame is shown as far as it has come.
+(With WebKit's own GIF decoder the frame shown was decoded on the main
+thread, in the middle of painting: 7 % of its time on a news site with
+fourteen of them.) The frames of an animated PNG are not read yet (its first
 picture is shown), nor are the files' colour profiles
 (std.colorprofile).
 
@@ -1891,10 +2025,15 @@ the picture is decoded again, from its file, by the same threads. Skia
 hands out a picture's pixels without saying for how long
 (`SkImage::peekPixels`), so whoever wants them asks `MlxPicture::pixels`;
 those of a picture that Skia itself peeked into stay. A picture under 16 KB
-and an animation's frame stay as well. When the memory runs short ("Memory"
-above) all that lie unused go at once. An animation's canvas
-is at most 8K video's (2^25 pixels): some five of them are there while it
-plays, and a header may claim 2 GB for each.
+stays as well. What animations are played in is counted apart: the last two
+frames go after a minute out of sight, sooner while all together is more than
+48 MB; the picture the frames are made in goes only where that is not enough,
+or after five minutes, as the next frame then takes all since the last one
+that hides those before it. When the memory runs short ("Memory" above) all
+that lie unused go at once. An animation's picture is at most 8K video's (2^25
+pixels; of a larger GIF file the first frame is shown, a larger WebP is no
+picture): some five of them are there while it plays, and a header may claim
+2 GB for each.
 
 ### Fonts and text
 
@@ -1909,7 +2048,10 @@ HarfBuzz; Skia's typefaces (`SkFontHost_FreeType`) call FreeType.
   `createFontPlatformData`, `lastResortFallbackFont`, the family
   lists), over std.fontconfig (Fontconfig 2.15's matching, in Mlx), and
   an `SkFontMgr` of the port's that opens the files std.fontconfig
-  names. `FontCache.h`'s Skia members stay as they are.
+  names. `FontCache.h`'s Skia members stay as they are. The embedder has
+  the machine's fonts listed on a thread of its own at its start
+  (`mlxweb_fonts_load`: a fifth of a second the first time, for sixty
+  files), as the first page's style asks for one at once.
 - **Glyphs** (outlines, metrics, hinting, rasterizing): Skia's FreeType
   typefaces on mlx-freetype at first (it is compiled that way already);
   then an `SkTypeface` and `SkScalerContext` of the port's over
@@ -1982,7 +2124,20 @@ neither, PlatformMlx defines the platform half itself:
   window.
 - **An end.** A load WebCore drops cancels its stream at once (HTTP/2), or
   closes its connection (HTTP/1.1).
-- **Checked** by tools/check_webkit_mlx_network.sh (41 of 41):
+- **Pings** (`navigator.sendBeacon`, `<a ping>`, reports of a violated
+  policy: the loader strategy's `startPingLoad`) have no loader and go by
+  `MlxNetwork::fetch`, so a page that goes away right after it sent one
+  does not take it back. JSON to another origin is asked for first (the
+  CORS preflight) and not sent on elsewhere by a redirect
+  (tests/network's beacon.html).
+- **A media file** (`<video src>` without a media source) is asked for
+  without WebCore keeping its bytes: the player has them, and the memory
+  cache would answer a second player of the URL while that one still
+  asks, before it listens. Such an element never got its file and held
+  the page's load event till it was found stalled, three seconds
+  (tests/media.html in tools/check_voyager.sh's part 26; www.bild.de's
+  consent script does it).
+- **Checked** by tools/check_webkit_mlx_network.sh (45 of 45):
   tests/network/crowd.html loads three hundred scripts, then sixty short
   answers beside an endless one that it reads slowly and drops, from
   tools/http-test-server/crowd.mlx over both HTTPs, and writes down what
@@ -2337,7 +2492,7 @@ the Mlx side's port/mlx/crypto.mlx (MlxWebPort.h's `mlxweb_crypto_*`):
 | What | PlatformMlx |
 |---|---|
 | MIME types | `MIMETypeRegistryMlx.cpp` (a table, std.xdg's shared-mime-info later), not xdgmime |
-| Screen, user agent | `PlatformScreenMlx.cpp`, `UserAgentMlx.cpp` (as PlayStation's PlatformScreenPlayStation.cpp, UserAgentPlayStation.cpp) |
+| Screen, user agent | `PlatformScreenMlx.cpp` (the embedder's screen: `setMlxScreen`, "What a page is told of its window"), `UserAgentMlx.cpp` (as PlayStation's PlatformScreenPlayStation.cpp, UserAgentPlayStation.cpp) |
 | Input events | `PlatformKeyboardEvent`, `PlatformMouseEvent`, `PlatformWheelEvent` made by the embedder from Wayland's events (std.xkb for key symbols); `PlatformKeyboardEventMlx.cpp` for the key names and codes |
 | Clipboard | `Pasteboard` through the embedder's `PasteboardStrategy` over the Wayland data device (M5); until then `PasteboardMlx.cpp`, a clipboard of the process's own (plain text, HTML, URLs, custom data); drag and drop off until then |
 | Cursors | WebCore's generic `Cursor` (no platform cursor) until the embedder sets the compositor's shapes (M5) |
@@ -3042,8 +3197,9 @@ What M2 found, and how the port meets it without a patch:
 - **What M6 leaves.** A `text/plain` document crashes in
   TextDocumentParser (its fake `<meta>`'s QualifiedName is null in its
   unified unit: mlx-cc's static initialization order, to be found); the
-  test server's echo answers in HTML meanwhile. Pings and beacons are
-  refused, a Blob is not sent over a WebSocket, DNS prefetch and the
+  test server's echo answers in HTML meanwhile. A Blob is not sent over
+  a WebSocket, a `fetch` with `keepalive` ends with its page, DNS
+  prefetch and the
   network state notifier are stubs (their `STUB` lines). mlx-cc gaps
   M6 met and went around: two `static` functions of one name in one
   unified unit are merged silently (MlxNetwork's `tracing` renamed), and
@@ -3085,12 +3241,13 @@ What M2 found, and how the port meets it without a patch:
     thread beside it, would end that.
   - The frame clock is 60 Hz (`MLX_REFRESH_RATE`), not the output's
     (wl_output's mode, wp_presentation's feedback).
-  - The chrome clients (Voyager's, webcore-dump's) derive from WebCore's
-    EmptyChromeClient and override members it declares `final`
+  - webcore-dump's chrome client derives from WebCore's
+    EmptyChromeClient and overrides members it declares `final`
     (`attachRootGraphicsLayer`, `triggerRenderingUpdate`,
-    `displayRefreshMonitorFactory` and others, as `createWindow` already
-    was): mlx-cc accepts it, a conforming compiler would not. A
-    ChromeClient of the port's own, whole, is the way out.
+    `displayRefreshMonitorFactory` and others): mlx-cc accepts it, a
+    conforming compiler would not. Voyager's is the port's own, whole
+    (`MlxChromeClient`, "What a page is told of its window"); the test
+    program's is to follow.
   - Overlay scrollbars are not shown (as before M8: no
     ScrollbarsControllerGeneric to fade them in, whose `create` is a
     second definition of ScrollbarsController's), though a drag of one
