@@ -6510,9 +6510,10 @@ import, chosen when it is compiled.
   and 63 allow its transforms and the times it shows next to nothing). What
   stays is a scope's record, 112 bytes: what its block gives back may lie
   after it.
-- **Nebula's five loops** are `parallel_for`. Every one of its 45 filters
-  (as a preview and applied, on two sizes of picture) and its transforms
-  gives the bytes the serial program gave: 220 pictures compared.
+- **Nebula's five loops** are `parallel_for`. `projects/nebula/test.sh`
+  passes, and every one of its 45 filters (as a preview and applied, on
+  two sizes of picture) and its transforms gives the bytes the serial
+  program gave: 220 pictures compared.
 - **A level of recursion through a scope costs 18 KiB of stack**, not the
   2.75 that RT 2.3 measured on a runner alone; RT 7.2 says why. 8 MiB hold
   some 450 levels.
