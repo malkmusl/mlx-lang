@@ -416,6 +416,16 @@ each group are joined by magenta lines in space.
   memory in sky blue: the device, its allocations against the limit,
   what was asked and what the device took, each heap as a bar (what the
   blocks take of it) and the size classes (what the device rounds up).
+  Under the totals, what all of it is made of against what the system
+  says is in memory: the program's file, other files, shared memory and
+  what is nobody's file; of that the blocks, the mappings the program
+  asked for itself and what it says it holds for a purpose
+  (`std.leaks.note`), the rest as not explained; the eight areas that
+  hold the most (JavaScript's heap, layout, layer tiles, pictures ...:
+  a place belongs to the area of the first function along its stack that
+  says what the memory is for, an allocator's and a container's frames
+  passed over; [`tools/codemap/memory_parts.mlx`](../../tools/codemap/memory_parts.mlx)),
+  the purposes, and what the snapshot left out for want of room.
   Below, the functions whose blocks hold the most, the GPU's memory
   counted in ("GPU 24 MiB"), with their blocks, those since
   `leaks.mark`, kept ones and how many more than when first looked at
@@ -423,7 +433,14 @@ each group are joined by magenta lines in space.
   It is read again each second while the panel is open
   ([`memory_view.mlx`](memory_view.mlx),
   [`tools/codemap/memory.mlx`](../../tools/codemap/memory.mlx));
-  `mlx-codemap memory [PROGRAM]` prints the same.
+  `mlx-codemap memory [PROGRAM]` prints the same, with the places'
+  functions (a C++ name as it is written) and their areas; PROGRAM may be
+  a `.memory` file, and after it `since FILE` says what grew since a copy
+  of the file kept earlier (by area and by place, and what went),
+  `area TEXT` one area's places, a number that many places. A C or C++
+  program on mlxlibc is watched like an Mlx one (Voyager with
+  `MLX_LEAK_CHECK=1`: WebKit's blocks are named by the WebCore and
+  JavaScriptCore functions that asked).
 - **Threads:** what the threads and tasks of a program do while it runs,
   blue. A program that runs with `MLX_TASKS=1` shares them (std.task
   writes them into memory of its own that only the same user may open, and
@@ -1009,6 +1026,13 @@ committed).
 `tools/check_codemap_tasks.sh` checks `mlx-codemap tasks` on programs that
 stand still while it looks: a known tree of tasks, waits and locks, a
 thread that waits for itself, one that was killed, one nobody watches.
+
+`tools/check_leaks_cpp.sh` checks the memory of a C++ program: leaks
+through malloc, new, an allocator of its own and mmap are named by the
+functions that asked, its purposes are in the file, what it freed is
+not, two moments compare, the file is written while it runs, and the
+reader takes a large program's lines (functions by reference, cuts,
+areas, a mapping's resident part).
 
 `tools/check_codemap_cpp.sh` checks the C and C++ part on a project of
 its own (tools/codemap/tests/cpp: classes, a template, overloads,

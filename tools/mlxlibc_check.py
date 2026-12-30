@@ -61,6 +61,20 @@ if wanted("string"):
                     elif res is ci:
                         r1, r2 = (r1 > 0) - (r1 < 0), (r2 > 0) - (r2 < 0)
                     check(name, r1, r2, f"{argset[1:] if len(argset) > 1 else ''} on {a!r},{b!r}")
+    # memcmp reads words: each length and start, the one byte that differs at
+    # each place, and none.
+    m, g = both("memcmp", ci, [cv, cv, cs])
+    text = bytes(range(200, 256)) + bytes(range(8))
+    one, other = ctypes.create_string_buffer(text, 80), ctypes.create_string_buffer(80)
+    for start in range(9):
+        for length in range(41):
+            for place in range(length + 1):
+                other[start:start + 64] = text
+                if place < length:
+                    other[start + place] = text[place] ^ 0x81
+                argset = (ctypes.addressof(one), ctypes.addressof(other) + start, length)
+                r1, r2 = m(*argset), g(*argset)
+                check("memcmp", (r1 > 0) - (r1 < 0), (r2 > 0) - (r2 < 0), f" of {length} from {start}, {place} differs")
     for name in ["strcpy", "strcat", "stpcpy"]:
         m, g = both(name, cv, [cv, cp])
         for a in WORDS:

@@ -64,6 +64,7 @@
 #include <wtf/MonotonicTime.h>
 #include <wtf/OptionSet.h>
 #include <wtf/RefPtr.h>
+#include <wtf/RunLoop.h>
 #include <wtf/Seconds.h>
 #include <wtf/TZoneMallocInlines.h>
 #include <wtf/Vector.h>
@@ -215,6 +216,10 @@ public:
     };
     LastSecond lastSecond() const;
     void didPaintLayer() { ++m_paints; }
+    // Somebody waits for what a page shows next (the embedder's input, a
+    // load it begins): for a moment all processors paint and no frame
+    // waits for its pace (MlxPaintWorkers.h).
+    static void somebodyWaits();
     // On the GPU, with counting asked for (setCountsTextures): the GL
     // textures in the compositors' share group (BitmapTexturePool's,
     // WebGL's, the frames' targets), counted by the compositor thread
@@ -270,6 +275,13 @@ private:
         void painted(const IntSize& size, const std::optional<Damage>&);
     };
 
+    // (How long a page is behind the others until its tiles go, and how
+    // long after its last frame it is at rest.)
+    static constexpr Seconds tilesHeldUnseen = 10_s;
+    static constexpr Seconds restBegins = 4_s;
+    void holdTiles(bool);
+    void forgetBetweenFrames();
+    void restLater();
     void updateRootChildren();
     bool flushScene();
     void flushPendingState();
@@ -312,6 +324,8 @@ private:
     static HashSet<MlxLayerTreeHost*>& allHosts();
     static void forEachHost(void (MlxLayerTreeHost::*)());
     void didCompositeRenderingUpdate();
+    bool updateWaitsForPace();
+    bool animationWaitsLocked(MonotonicTime) WTF_REQUIRES_LOCK(m_stateLock);
     void addReasonLocked(CompositionReason, MonotonicTime asked) WTF_REQUIRES_LOCK(m_stateLock);
     void waitForTilesLocked() WTF_REQUIRES_LOCK(m_stateLock);
     void countFrame(FrameRecord&&);
@@ -330,6 +344,10 @@ private:
     const std::unique_ptr<MlxDarkPage> m_darkPage;
     std::atomic<uint32_t> m_ground { 0xFFFFFFFF };
     std::atomic<bool> m_visible { true };
+    // (The main thread's: whether the layers may have tiles, and how often
+    // the page went behind the others.)
+    bool m_holdsTiles { true };
+    unsigned m_timesHidden { 0 };
     bool m_invalidated { false };
     // (False once the host is gone: what was dispatched to the main
     // thread before then does nothing.)
@@ -363,6 +381,12 @@ private:
     // (When the update that runs was wanted: when it began, or when it was
     // due while the compositor still showed the one before.)
     MonotonicTime m_updateWanted;
+    // The updates' pace (updateWaitsForPace): the one that waits, when the
+    // last began, and how long after the last frame that changed a pixel
+    // the page's updates rest.
+    static constexpr Seconds updatesRestAfter = 1500_ms;
+    std::unique_ptr<RunLoop::Timer> m_paceTimer;
+    MonotonicTime m_lastUpdate;
 
     // The compositor (ThreadedCompositor's state).
     RefPtr<WorkQueue> m_compositorQueue;
@@ -376,8 +400,18 @@ private:
     bool m_waitingForTiles WTF_GUARDED_BY_LOCK(m_stateLock) { false };
     // (Since when, and how long the update to be shown next waited.)
     MonotonicTime m_waitingForTilesSince WTF_GUARDED_BY_LOCK(m_stateLock);
+    // When the last two rendering updates asked for their frames.
+    MonotonicTime m_updateAsked WTF_GUARDED_BY_LOCK(m_stateLock);
+    MonotonicTime m_updateAskedBefore WTF_GUARDED_BY_LOCK(m_stateLock);
     Seconds m_waitedForTiles WTF_GUARDED_BY_LOCK(m_stateLock);
     bool m_notifyRenderingUpdate WTF_GUARDED_BY_LOCK(m_stateLock) { false };
+    // (The frames in a row that only an animation wanted and that changed
+    // no pixel, half a second of them: it rests. When the last frame ended.)
+    static constexpr unsigned framesUnseenBeforeRest = 30;
+    unsigned m_framesUnseen WTF_GUARDED_BY_LOCK(m_stateLock) { 0 };
+    MonotonicTime m_lastFrameEnded WTF_GUARDED_BY_LOCK(m_stateLock);
+    // (When the last frame that changed a pixel ended.)
+    MonotonicTime m_lastFrameSeen WTF_GUARDED_BY_LOCK(m_stateLock);
     RefPtr<ScrollingTree> m_scrollingTree WTF_GUARDED_BY_LOCK(m_stateLock);
     Function<void()> m_frameReady;
     std::atomic<bool> m_animationsRunning { false };
@@ -474,6 +508,8 @@ private:
     // frame too, except in m_targetStale.
     Frame m_target;
     SkRegion m_targetStale;
+    // (The compositor thread's: restLater() looks again.)
+    bool m_restIsDue { false };
     std::atomic<bool> m_hasFrame { false };
 
     std::atomic<unsigned> m_paints { 0 };

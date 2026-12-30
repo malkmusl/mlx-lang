@@ -57,7 +57,7 @@
 # mlxlibc's libm.so.6, mlx-cheaders (which makes their headers), and
 # the ones the WebKit port links (projects/webkit/build.mlx): mlx-unicode,
 # mlx-zlib, mlx-xml2, mlx-sqlite3, mlx-freetype, mlx-harfbuzz, mlx-vulkan,
-# mlx-glib and the port's own libmlxwebport.so (of
+# mlx-glib and the port's own libmlxwebport.so and libmlxpixels.so (of
 # projects/webkit/port/mlx, the one part of projects/webkit copied). And,
 # native first, what build.mlx builds of these for brixOS: mlx4,
 # libmlxc.so.1, the desktop with its display manager, splash and init,
@@ -224,6 +224,7 @@ libraries	host/libmlxharfbuzz.so.0	--plugin --stack-arena --soname=libmlxharfbuz
 libraries	host/libmlxvulkan.so.1	--plugin --stack-arena --soname=libmlxvulkan.so.1 compiler/libc/vulkan/vulkan.mlx
 libraries	host/libmlxglib.so.0	--plugin --stack-arena --soname=libmlxglib.so.0 compiler/libc/glib/glib.mlx
 libraries	host/libmlxwebport.so	--plugin --soname=libmlxwebport.so projects/webkit/port/mlx/webport.mlx
+libraries	host/libmlxpixels.so	--plugin --stack-arena --soname=libmlxpixels.so projects/webkit/port/mlx/pixels.mlx
 brix	brixos/kernel	--target=x86_64-freestanding projects/brix/kernel/main.mlx
 brix	host/brix-image	projects/brix/image/main.mlx
 brix	brixos/smp-spin	--target=x86_64-brixos tools/smp-spin/main.mlx

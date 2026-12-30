@@ -33,6 +33,7 @@
 #include "CoordinatedPlatformLayer.h"
 #include "CoordinatedTileBuffer.h"
 #include "GraphicsContextSkia.h"
+#include "MlxPaintWorkers.h"
 #include "MlxPictureCanvas.h"
 #include "GLContext.h"
 #include "GraphicsLayerCoordinated.h"
@@ -55,10 +56,10 @@ WTF_MAKE_TZONE_ALLOCATED_IMPL(SkiaPaintingEngine);
 SkiaPaintingEngine::SkiaPaintingEngine(sk_sp<GrContextThreadSafeProxy>&& threadSafeGrContext)
     : m_threadSafeGrContext(WTF::move(threadSafeGrContext))
 {
+    // (On the CPU the tiles are painted by the threads all painting shares:
+    // MlxPaintWorkers.h.)
     if (m_threadSafeGrContext)
         m_paintingWorkerPool = WorkerPool::create("MlxGPUPainting"_s, numberOfGPUPaintingThreads());
-    else
-        m_paintingWorkerPool = WorkerPool::create("MlxPaintingWorker"_s, numberOfCPUPaintingThreads());
 }
 
 SkiaPaintingEngine::~SkiaPaintingEngine() = default;
@@ -68,21 +69,10 @@ std::unique_ptr<SkiaPaintingEngine> SkiaPaintingEngine::create(sk_sp<GrContextTh
     return makeUnique<SkiaPaintingEngine>(WTF::move(threadSafeGrContext));
 }
 
-// The processors but two, the main thread's and the compositor's, 1 to 8
-// (WEBKIT_SKIA_CPU_PAINTING_THREADS, as WebKit's engine reads it, sets it):
-// a rendering update's frame waits for the last of its tiles.
+// (The threads that paint on the CPU: MlxPaintWorkers.h.)
 unsigned SkiaPaintingEngine::numberOfCPUPaintingThreads()
 {
-    static unsigned count = [] {
-        unsigned threads = std::max(1, std::min(8, WTF::numberOfProcessorCores() - 2));
-        if (const char* variable = getenv("WEBKIT_SKIA_CPU_PAINTING_THREADS")) {
-            auto value = parseInteger<unsigned>(StringView::fromLatin1(variable));
-            if (value && *value >= 1 && *value <= 8)
-                threads = *value;
-        }
-        return threads;
-    }();
-    return count;
+    return MlxPaintWorkers::singleton().all();
 }
 
 // Painting on the GPU: 2 threads with four cores or more, else 1, as
@@ -171,7 +161,7 @@ Ref<CoordinatedTileBuffer> SkiaPaintingEngine::replay(const GraphicsLayerCoordin
     // the tile at its place.)
     auto buffer = createBuffer(m_threadSafeGrContext ? RenderingMode::Accelerated : RenderingMode::Unaccelerated, dirtyRect.size(), recording->contentsOpaque());
     buffer->beginPainting();
-    m_paintingWorkerPool->postTask([platformLayer = WTF::move(platformLayer), buffer = Ref { buffer }, dirtyRect, recording = WTF::move(recording)]() mutable {
+    Function<void()> paint = [platformLayer = WTF::move(platformLayer), buffer = Ref { buffer }, dirtyRect, recording = WTF::move(recording)]() mutable {
         // (On the GPU: this thread's Skia GL context, made the first time.)
         if (buffer->isBackedByOpenGL() && !PlatformDisplay::sharedDisplay().skiaGLContext()) {
             buffer->completePainting();
@@ -193,7 +183,11 @@ Ref<CoordinatedTileBuffer> SkiaPaintingEngine::replay(const GraphicsLayerCoordin
         }
         buffer->completePainting();
         platformLayer->didPaintTile();
-    });
+    };
+    if (m_paintingWorkerPool)
+        m_paintingWorkerPool->postTask(WTF::move(paint));
+    else
+        MlxPaintWorkers::singleton().paint(WTF::move(paint));
     return buffer;
 }
 

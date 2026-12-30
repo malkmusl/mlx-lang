@@ -3,6 +3,7 @@
 // (projects/webkit/port/mlx/card, port/MlxWebCard.h).
 #include "config.h"
 #include "MlxCardCanvas.h"
+#include "MlxPicture.h"
 
 #if USE(COORDINATED_GRAPHICS) && USE(SKIA)
 #include "port/platform/graphics/mlx/PlatformDisplayMlx.h"
@@ -1105,7 +1106,8 @@ static bool putImage(size_t card, const SkImage& image)
         return true;
     SkPixmap pixels;
     Vector<uint32_t> converted;
-    if (!image.peekPixels(&pixels) || pixels.colorType() != kN32_SkColorType || pixels.alphaType() == kUnpremul_SkAlphaType || (pixels.colorSpace() && !pixels.colorSpace()->isSRGB())) {
+    auto kept = MlxPicture::pixels(image);
+    if (!(kept.isNull() ? image.peekPixels(&pixels) : kept.peekPixels(&pixels)) || pixels.colorType() != kN32_SkColorType || pixels.alphaType() == kUnpremul_SkAlphaType || (pixels.colorSpace() && !pixels.colorSpace()->isSRGB())) {
         converted.grow(static_cast<size_t>(width) * height);
         pixels.reset(SkImageInfo::MakeN32(width, height, image.isOpaque() ? kOpaque_SkAlphaType : kPremul_SkAlphaType, SkColorSpace::MakeSRGB()), converted.mutableSpan().data(), static_cast<size_t>(width) * 4);
         if (!image.readPixels(nullptr, pixels, 0, 0))

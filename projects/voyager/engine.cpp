@@ -92,6 +92,7 @@
 #include "port/embed/MlxPlatformStrategies.h"
 #include "port/embed/MlxSchemeHandler.h"
 #include "port/embed/MlxProfile.h"
+#include "port/embed/MlxMemory.h"
 #include "port/embed/MlxDownloads.h"
 #include "port/embed/MlxLayerTreeHost.h"
 #include <wtf/text/StringToIntegerConversion.h>
@@ -848,6 +849,7 @@ int engineOpened(Engine* engine, int* foreground)
 
 int engineLoad(Engine* engine, int id, const char* target)
 {
+    MlxLayerTreeHost::somebodyWaits();
     return loadInto(tabOf(engine, id), target);
 }
 
@@ -1095,6 +1097,7 @@ void enginePointer(Engine* engine, int kind, int x, int y, int button, unsigned 
     if (!tab)
         return;
     IntPoint position(x, y);
+    MlxLayerTreeHost::somebodyWaits();
     if (engine->trace && kind != pointerMotion)
         fprintf(stderr, "voyager: pointer %s %d at %d,%d\n", kind == pointerPress ? "press" : "release", button, x, y);
     auto& handler = tab->frame->eventHandler();
@@ -1173,6 +1176,7 @@ void engineKey(Engine* engine, int down, unsigned code, const char* text, unsign
     if (!tab)
         return;
     String typed = text ? String::fromUTF8(text) : String();
+    MlxLayerTreeHost::somebodyWaits();
     if (engine->trace)
         fprintf(stderr, "voyager: key %u %s \"%s\" modifiers %u\n", code, down ? "down" : "up", text ? text : "", modifiers);
     const EditingKey* editing = nullptr;
@@ -1226,6 +1230,7 @@ void engineInsertText(Engine* engine, const char* text)
     RefPtr focused = tab ? tab->page->focusController().focusedOrMainFrame() : nullptr;
     if (!focused || !text)
         return;
+    MlxLayerTreeHost::somebodyWaits();
     auto& editor = focused->editor();
     if (editor.canEdit())
         editor.insertText(String::fromUTF8(text), nullptr);
@@ -1254,6 +1259,7 @@ void engineRelease(char* string)
 void engineReload(Engine* engine, int id)
 {
     if (Tab* tab = tabOf(engine, id)) {
+        MlxLayerTreeHost::somebodyWaits();
         tab->frame->loader().reload();
         tab->dirty = true;
     }
@@ -1607,6 +1613,8 @@ static int usage()
 
 int main(int argc, char** argv)
 {
+    // (Before the first block of WebKit's heap.)
+    MlxMemory::watchBlocks();
     IntSize size(800, 600);
     Vector<const char*> fonts;
     const char* target = nullptr;

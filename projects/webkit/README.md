@@ -41,7 +41,7 @@ pictures.
     ./mlx build webkit-wpe-wtf-test   mlx-out/webkit/wpe/bin/wtf-test (tests/wtf-wpe.cpp)
     ./mlx build webkit-wpe-jsc-glib-test  mlx-out/webkit/wpe/bin/jsc-glib (tests/jsc-glib.c)
     ./mlx build webkit-wpe-webcore    WebCore for WPE (libWebCore.a); not all of it compiles yet, see WEBCORE.md
-    ./mlx build webkit-mlx-port       libmlxwebport.so, the Mlx side of the Mlx port (port/mlx)
+    ./mlx build webkit-mlx-port       libmlxwebport.so and libmlxpixels.so, the Mlx side of the Mlx port (port/mlx)
     ./mlx build webkit-mlx-pal        PAL for the Mlx port (mlx-out/webkit/mlx/lib/libPAL.a)
     ./mlx build webkit-mlx-webcore    WebCore for the Mlx port (libWebCore.a); see PORT.md for what compiles
     ./mlx build webkit-mlx-webcore-test  mlx-out/webkit/mlx/bin/webcore-test (tests/webcore-mlx.cpp): all of it linked

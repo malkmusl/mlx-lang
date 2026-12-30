@@ -104,6 +104,11 @@
 #      CSS animations of transform and opacity composed at the display's
 #      rate on the compositor thread (its frames a second, 90% of the rate
 #      at least) with no paint; requestAnimationFrame at the same rate;
+#      repaint.html, a box moved by script each animation frame, runs
+#      near the display's rate too (three quarters at least: the update,
+#      its tiles and its frame within one tick); unseen.html, whose
+#      animation frames change nothing in view, rests at a third of the
+#      rate at most, and runs faster again after a click;
 #  24. WebGL (M8): projects/voyager/tests/webgl.html's canvas, a triangle
 #      turning on green drawn from requestAnimationFrame (ANGLE on Vulkan,
 #      the drawing buffer read back into the canvas' layer each frame),
@@ -864,6 +869,31 @@ awk -v fps="$slowest" -v rate="$rate" 'BEGIN { exit !(fps >= rate * 0.9) }' || {
 raf=$(grep -o "^voyager: title raf:[0-9]*" "$log" | tail -1 | cut -d: -f3)
 (( ${raf:-0} >= rate * 9 / 10 )) || { cat "$log" >&2; fail "requestAnimationFrame did not run at the display's rate (${raf:-no} frames a second)"; }
 echo "ok   CSS animations of transform and opacity run on the compositor thread: $frames frames in the last counts, no paint, at least $slowest frames a second; requestAnimationFrame $raf a second"
+# 23b: a page that repaints from script each animation frame: the update,
+# its tiles and its frame within one tick of the clock. (Three ticks a
+# frame, a third of the rate, when the clock gave a tick only to those that
+# had asked before its sleep.)
+write_runner "$work/voyager-repaint" repaint.html
+printf 'wait 9000\nclose\n' > "$work/repaint.script"
+run_scenario repaint "$work/repaint.script" "$work/voyager-repaint"
+log=$work/voyager.log
+raf=$(grep -o "^voyager: title raf:[0-9]*" "$log" | tail -3 | cut -d: -f3 | sort -n | tail -1)
+(( ${raf:-0} >= rate * 3 / 4 )) || { cat "$log" >&2; fail "a page repainting from script did not run near the display's rate (${raf:-no} frames a second, the display's $rate)"; }
+composed=$(grep "^voyager: compositor paints " "$log" | tail -3 | awk '{ print $NF }' | sort -n | tail -1)
+awk -v fps="$composed" -v rate="$rate" 'BEGIN { exit !(fps >= rate * 0.75) }' || { cat "$log" >&2; fail "the repainting page's frames were not composed near the display's rate ($composed frames a second, $raf animation frames)"; }
+echo "ok   a page repainting from script runs at the display's rate: $raf animation frames a second, $composed frames composed"
+# 23c: an animation nobody can see rests (its frames change no pixel:
+# ten a second after a second and a half), and runs again while somebody
+# waits: a click.
+write_runner "$work/voyager-unseen" unseen.html
+printf 'wait 9000\npointer %d %d\npress 272\nrelease 272\nwait 2600\nclose\n' "$(( page_x0 + 300 ))" "$(( page_y0 + 300 ))" > "$work/unseen.script"
+run_scenario unseen "$work/unseen.script" "$work/voyager-unseen"
+log=$work/voyager.log
+rested=$(awk '/^voyager: pointer press /{ exit } /^voyager: title raf:/{ split($0, part, ":"); last = part[3] } END { print last }' "$log")
+(( ${rested:-999} <= rate / 3 && ${rested:-0} >= 3 )) || { cat "$log" >&2; fail "an animation out of sight did not rest (${rested:-no} animation frames a second, the display's $rate)"; }
+woken=$(awk '/^voyager: pointer press /{ after = 1 } after && /^voyager: title raf:/{ split($0, part, ":"); if (part[3] + 0 > most) most = part[3] + 0 } END { print most + 0 }' "$log")
+(( woken > rested )) || { cat "$log" >&2; fail "the animation out of sight did not run faster after a click ($woken animation frames a second, $rested at rest)"; }
+echo "ok   an animation out of sight rests at $rested animation frames a second, and runs at $woken after a click"
 # 24: WebGL on the frame clock (no Vulkan driver manifest: said, and skipped).
 if [[ -z "$(ls /usr/share/vulkan/icd.d/*.json /etc/vulkan/icd.d/*.json 2> /dev/null)" && -z "${VK_DRIVER_FILES:-}" ]]; then
     echo "skip WebGL: no Vulkan driver manifest (install mesa-vulkan-drivers for lavapipe)"

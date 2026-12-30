@@ -763,6 +763,86 @@ in 6 s instead of 21 s, its render tree the same; bench.html in 1.2 s
 instead of 30 s. (`USE_SYSTEM_MALLOC` was on for a day as the way
 around it.)
 
+What a page takes, on a window of 3840x1040 by the processor's
+compositor, is mostly pixels: the frame that is shown and the one that is
+made (13.8 MB each, and as much again for the window's own buffer), the
+layers' tiles, the pictures decoded, what filters work on; JavaScript's
+heap comes after them. What is kept, and for how long, is decided where
+each is made ("Compositing" and "Images" below):
+
+- a tile of nothing has no pixels, and tiles of one colour share one's;
+- a picture's pixels go when nobody drew it for a minute, sooner while
+  there are more than 48 MB of them;
+- a page at rest for four seconds keeps its last frame and not the target
+  of the next; a tab behind the others for ten seconds keeps neither its
+  frame nor its tiles (they are painted before it is shown again);
+- Skia remembers what it filtered under the numbers of its sources, up to
+  128 MB; here a source comes once (`MlxFilterResults` knows them by their
+  pixels), so nothing was ever found and ten windows' pixels were kept. It
+  is told to forget after each filter (skia.mlx: 2 MB at most).
+
+`port/embed/MlxMemory.cpp` watches the whole. Every five seconds it asks
+for the pages' memory: the process's own (`mlxweb_memory_own`: what the
+kernel's record of the process says on brixOS, the anonymous and the
+shared pages of /proc/self/status on Linux), less what it had before the first page. From
+384 MB on (an eighth of a machine of less than 3 GB) what is not in use
+goes, as WebCore has it for a gentle warning; from 1 GB (a quarter) all
+that can be made again, compiled code and dark pictures too. The same
+release comes again only when the memory has grown by a quarter of the
+limit beyond what the last one left: a page that needs more is not made
+to build the same things over and over. When less than a tenth of the
+machine's memory is left (std.os.brix's `system_info`, or MemAvailable)
+it is given back as well, whoever took it. The process never ends itself
+for its size, as WebKit2's processes of one tab do above 3 GB: it is the
+whole browser.
+
+Where the memory is, by function: `MLX_LEAK_CHECK=1 voyager`, then
+`mlx-codemap memory voyager` (or Memory in MLX Observatory). libpas hands
+blocks out of pages it maps itself, which no watch sees into, so under
+the check `MlxMemory::watchBlocks` (first in the engine's main) sets
+bmalloc's own switch for the system's malloc before WebKit's heap is
+first asked; mlxlibc's malloc is then the watched heap, and every block
+is in the memory file with the functions that asked (eight to ten deep:
+past libpas, fastMalloc, a vector's growth and `new` to the WebCore or
+JavaScriptCore function). The mappings WebKit asks for itself (the JIT's region, the
+structure heap, thread stacks) are there by their callers with what of
+each is in memory, and every five seconds `noteParts` says what the
+parts hold as purposes: JavaScript's heap in use and reserved, machine
+code, the layers' tiles, the cache by kind, the pictures' pixels, Skia's
+caches. The reader adds it up against the resident size (the program's
+file, libraries and shared memory by the system's mappings) and says the
+rest as not explained. A page takes about four times as long to load
+that way, the memory is larger by the check's own tables (somewhat over a
+quarter kilobyte a block: 184 MB for a page of 660,000 blocks), a
+snapshot of such a page takes seconds, and a collection of JavaScript's
+heap is slower, so what a page leaves behind goes later than without the
+check; nothing changes without the variable.
+
+Giving back takes three heaps: libpas (its scavenger works by itself),
+std's and mlxlibc's, which keep their empty slabs until they are told
+(`std.heap.trim`, `malloc_trim`): after a release, when the pages' memory
+changed by 16 MB, and three seconds after a page went, when JavaScript's
+heap has been collected.
+
+A page that went (another committed in its frame, or its tab closed) is
+given back two seconds later, by `MlxMemory::pageGone`. Its document goes
+when nothing holds it, and four things did, github's whole page for as
+long as the program ran (5000 nodes, 20 MB of JavaScript's objects): a
+pattern with named groups, which remembers the form of its results in one
+page's world and outlives the page in the VM's caches (each is pointed at
+a page that is there); a function waiting in the compilers' list; dead
+objects not yet swept, since a collection beside the page does not come
+to its end while the page rests (so the heap is collected and swept there
+and then, 20 to 45 ms of the main thread for such a page); and the lists
+of elements the document remembers for its scripts' selectors, which
+WebKit forgets only when the tree changes or memory is short (the
+documents in no frame forget them). With `MLX_TRACE_MEMORY` each document
+is named with who holds it, so one that stays is seen.
+
+`MLX_TRACE_MEMORY=SECONDS` prints what the memory is made of that often,
+on standard error; `MLX_MEMORY_BRAKES=GENTLE,FIRM` sets the two limits in
+MB.
+
 **The main loop.** WebCore and the embedder run on the main thread's
 `RunLoop` (RunLoopGeneric: a condition variable, a tree of timers;
 port/wtf/RunLoopGenericMlx.cpp compiles WebKit's file with its tree's
@@ -932,12 +1012,21 @@ What WebKit has for compositing, and what the port takes:
   context is the CPU: `SkSurfaces::RenderTarget` of it is a raster
   surface, `SkImages::MakeWithFilter` Skia's raster filters, its flushes
   nothing. A filter's result is kept (`MlxFilterResults`: 48 MiB and 64
-  results at most, let go when the page is hidden) and taken again while
+  results at most, let go when the page is hidden or at rest) and taken again while
   the filter with its scale, the sizes and every pixel of its source are
   the same, whatever else the frame's damage touches: a spinner in a
   dialog that blurs the whole page (1060x760) filters for 2 ms a frame
   instead of 280. What is under the backdrop is still painted, and the
-  result composited, each frame. The surfaces' memory goes from one frame
+  result composited, each frame the backdrop's area is damaged in: a
+  backdrop that the canvas shows nothing of (out of its clip, as every
+  other backdrop is while one backdrop's surface is painted, or out of the
+  frame's damage) gets no surface, and nothing is painted for it. (Before,
+  each backdrop on a page painted all those before it again, and those
+  theirs: 36 frosted boxes on a page were one frame in nine seconds, and
+  are 60 a second at 4 ms each.) Which of a layer's tiles a canvas shows is
+  found by comparing rectangles in the layer's own coordinates
+  (`MlxTilesInView` in `SkiaBackingStoreMlx.cpp`), the clip mapped there
+  once for a layer instead of every tile mapped to the device. The surfaces' memory goes from one frame
   to the next (`MlxSurfaceMemory`: 4 blocks and 24 MiB at most, what
   nobody took for two seconds back to the heap): fetched new and cleared
   twice for every frame, it was a quarter to two fifths of what composing
@@ -948,14 +1037,15 @@ What WebKit has for compositing, and what the port takes:
 - **The tiles' painting, the port's** (WebKit's files take GL for
   granted): `SkiaPaintingEngineMlx.cpp` records a layer's dirty region on
   the main thread (`GraphicsContextSkia` over an `SkPictureRecorder`) and
-  plays the recording back into each dirty tile's raster buffer on a
-  `WorkerPool` (the processors but two, the main thread's and the
-  compositor's, 1 to 8; `WEBKIT_SKIA_CPU_PAINTING_THREADS` as WebKit reads
-  it); `SkiaBackingStoreMlx.cpp` keeps the tiles on the compositor's
+  plays the recording back into each dirty tile's raster buffer on the
+  painting threads (below, "Painting's processors");
+  `SkiaBackingStoreMlx.cpp` keeps the tiles on the compositor's
   side: a buffer that is a whole tile as it is, when its painting is
   complete, a smaller one's dirty rectangle copied into a raster
   `SkSurface` of the tile; and draws them (with the damage's culling) for
-  `SkiaCompositingLayer`. On the GPU's compositor
+  `SkiaCompositingLayer`. More than half of a page's tiles are of one
+  colour: those that are see-through all over are none, the others share
+  one image. On the GPU's compositor
   the recordings are played back by Ganesh over ANGLE's GLES instead:
   the host gives its painting engine the proxy of the main thread's Skia
   context, and each recording (forced dark applied when it was recorded,
@@ -1079,7 +1169,45 @@ What WebKit has for compositing, and what the port takes:
   scroll animates, and the port's `DisplayRefreshMonitor`
   (`MlxDisplayRefreshMonitor`), which dispatches `displayDidRefresh` to
   the main thread, so `requestAnimationFrame` and the rendering updates
-  follow the compositor's frames, not timers.
+  follow the compositor's frames, not timers. A tick is for whoever wants
+  one when it comes, and the first after a rest comes at once; an update's
+  frame is composed when its last tile is painted
+  (`MlxLayerTreeHost::didPaintTile`), not on the tick after: a page
+  repainting from script has the display's rate, 60 frames a second where
+  it had 20 (the update, its frame and the next update each waited a tick).
+- **Painting's processors** (`MlxPaintWorkers.h`): one set of threads
+  paints the layers' tiles and the parts of large areas (the pipeline's
+  rows, shared by whoever paints: the compositor's frame, a tile). A thread
+  that paints a tile or a part paints it alone, so the two never multiply.
+  As many as the machine has processors (1 to 16;
+  `WEBKIT_SKIA_CPU_PAINTING_THREADS` sets it) while somebody waits for the
+  page, half of them otherwise. Somebody waits (`mlxPaintSoon`) for a new
+  page's first three seconds, while its main resource loads and two
+  seconds after, for a second after a key, the pointer, a wheel event, a
+  load begun, a new size or the tab shown, and half a second after each
+  step of a scroll.
+- **The pace of frames nobody waits for** (`MlxPace`): the processor time
+  of the rendering updates (main thread), of the painting threads and of
+  the compositor's frames is taken from an account that fills by one and a
+  half processors' time (`MLX_PAINT_PROCESSORS` sets it; 0: no pace). The
+  time is each thread's own as the system counts it, asked through the
+  port's Mlx side (`mlxweb_thread_time`, port/mlx/thread.mlx: on brixOS the
+  native `thread_get`; the C library's clock of a thread is answered there
+  with the time that passed, waits and all). While
+  it is overdrawn the next rendering update waits
+  (`MlxLayerTreeHost::updateWaitsForPace`: asked for again by a timer, a
+  quarter of a second at most) and so does a frame that only an animation
+  of the compositor's wants (`animationWaitsLocked`): an animation that
+  costs more than its share runs slower, not on more processors. Never
+  while somebody waits. An animation out of sight rests: after 30 frames
+  in a row that changed no pixel the compositor looks at it four times a
+  second, and a second and a half after the last frame that changed one the
+  page's rendering updates come ten times a second, both until a frame
+  shows something again or somebody waits. (A frame changed a pixel when
+  its damage is not empty.) `MLX_TRACE_COMPOSITOR` says each update's
+  wait. check_voyager.sh's scenario 23 has both: repaint.html, a box moved
+  by script, at the display's rate, and unseen.html, whose box is moved far
+  below the view, at rest until a click.
 - **Scrolling off the main thread**: `ThreadedScrollingCoordinator` with
   `ScrollingTreeCoordinated` (WebKit's, `ENABLE_ASYNC_SCROLLING`,
   `ENABLE_SCROLLING_THREAD`, `ENABLE_WHEEL_EVENT_REGIONS`,
@@ -1110,43 +1238,64 @@ What WebKit has for compositing, and what the port takes:
 
 Skia's portable paths (projects/webkit/skia.mlx) are slow under mlx-cc
 where they go a pixel at a time through SkVx's arrays or the raster
-pipeline: the port sets SkOpts's glyph masks, row blends and fills to
-plain integer versions (SkiaRoutinesMlx.cpp), and its image filters blur
-with the port's engine (SkiaBlurMlx.cpp: Skia's three boxes and small
-Gaussians, a line equal to the last one copied), both with the same
-results. The blur has no pointer to set: skia.mlx compiles
+pipeline. mlx-cc has no vector registers; Mlx has them in @asm. So the
+loops over pixels are the port's own in Mlx, a library beside
+libmlxwebport.so (`libmlxpixels.so`, port/mlx/pixels.mlx, its header
+`port/MlxWebPixels.h`): whole rows a call, each loop with AVX2 where the
+processor has it (asked once, as std.crypto asks), with SSE2, and in
+plain Mlx; all three give the same bits
+(tests/938_webport_pixels_runtime.mlx). On them stand SkOpts's glyph
+masks and row blends (SkiaRoutinesMlx.cpp, with fills of whole words),
+the blur of Skia's image filters (SkiaBlurMlx.cpp: its three boxes and
+small Gaussians, 16 columns at a time, a row or strip equal to the last
+one copied), both with Skia's results bit for bit, and the raster
+pipeline. The blur has no pointer to set: skia.mlx compiles
 Skia's SkBlurEngine.cpp with its engine under another name, and the port
 defines `SkBlurEngine::GetRasterBlurEngine()`. The raster pipeline runs in
-the port's integer stages (SkiaPipelineMlx.cpp, `SkOpts::ops_lowp`: up to
-64 pixels a stage) where each stage of a pipeline is one of the 36 the
-port has: those that github.com, Wikipedia and the saved pages ask for
-(pictures at whole pixels, moved, scaled or turned; gradients; tints;
-coverage, clips and masks; source over, multiply, screen and the
-destination's two). Any other stage (repeated pictures, colour matrices,
-the rarer blends, floats loaded or stored) leaves the whole pipeline to
+the port's stages (SkiaPipelineMlx.cpp, in both of `SkOpts`'s tables: up
+to 256 pixels a stage, colours of 16 bits a channel) where the port has
+each stage of a pipeline: pictures at whole pixels, moved, scaled or
+turned, clamped, repeated or mirrored; gradients along a line, around a
+middle and by the angle; tints; coverage, clips and masks; and the blends
+of Porter and Duff with multiply, screen, darken, lighten, difference,
+exclusion and plus. What a batch has as one colour, one factor or a
+straight line of coordinates stays that until a stage needs it for each
+pixel, and rows that a gradient makes alike are painted once and copied.
+Any other stage (cubic and mipmapped sampling, pictures transparent
+beside themselves, colour matrices, the blends that divide or need the
+hue, floats loaded or stored) leaves the whole pipeline to
 Skia's floats, whose least and greatest of two are the port's inline
 ones (MlxSkiaFloats.h, included first by skia.mlx); so do numbers the
-stages cannot hold, a gradient's colours out of 0 to 1, coordinates beyond
-the floats' range and sums of pixels that are not premultiplied. The
-colours one pipeline stores are the floats' or 1 of 255 beside, in 5 of
+stages cannot hold: a gradient's colours out of 0 to 1, coordinates beyond
+the floats' range, repeated pictures turned or at less than half their
+size, and sums of pixels that are not premultiplied. The
+colours one pipeline stores are the floats' or 1 of 255 beside, in 8 of
 1000 at most of the pixels the test compares (those a pipeline leaves
 alone among them). Several, for a layer or an image filter, add up, and a
 blend such as the hue shows more of a small difference (124 of 255 once in
 random drawings).
 tests/skia/check.sh compares all of them with Skia's (`--times`: their
-CPU time a pixel). A picture that is scaled upright (a video in the
-compositor, a large picture in a tile) has its two rows mixed column by
-column first, then the columns: 8 ns a pixel for an opaque one, 15 to 20
-for another, 2 where there is nothing in it, which is left out. An area
-of more than 64 K pixels is painted in parts, rows together, by the
-thread whose it is and up to four others (SkiaPipelineWorkersMlx.cpp;
-`setMlxSkiaWorkSharer`): the pixels are the same, whoever paints them.
+CPU time a pixel). `MLX_TRACE_PIPELINES=SECONDS` prints what a page's
+pipelines cost, by their stages, and how many of their pixels were
+Skia's. With AVX2 a gradient's pixel laid over another costs 2 ns, one of
+a scaled picture 2 to 2.5, of one moved by whole pixels 0.6, of a glyph 1,
+and a blur 9 to 15 for both ways. An area
+of more than 192 K pixels is painted in parts, rows together, by the
+thread whose it is and the painting threads that are free
+(MlxPaintWorkers.cpp; `setMlxSkiaWorkSharer`): the pixels are the same,
+whoever paints them.
 The compositor
 paints through `MlxCompositingCanvas`, which draws a damaged part of a
 tile at whole pixels as the whole tile under a clip (a sprite: rows
 copied or blended) rather than as an image shader, and which leaves out
 of the frame's first fill, the page's white, what the opaque tiles that
 follow it cover: the rest is filled before anything else is drawn.
+A layer's tiles, a set of images, are drawn by the painting's threads
+that are free, a tile each on a canvas of its own over the frame's pixels,
+when no two of them touch the same pixel (moved and scaled only, under a
+clip of one rectangle, half a million pixels or more): a large layer that
+moves was all of it drawn on the compositor's thread, a tile after the
+other, each too small to be shared out before another processor wakes up.
 `MLX_TRACE_COMPOSITOR`
 prints each frame's times (the flush, the wait for the frame's pixels,
 the paint, the wait for the update's tiles) and its damage's bounds,
@@ -1579,8 +1728,8 @@ thread.** What a page asks for while it loads, a picture's size, its
 orientation, whether it moves and whether anything in it is see-through,
 is in the first bytes of its file (std's `header` functions; for most
 files the first packet) and costs microseconds. Its pixels are made when
-something first draws it (`MlxPicture`), once, and kept as long as an
-image of it is. Who makes them:
+something first draws it (`MlxPicture`), and kept while it is drawn. Who
+makes them:
 
 - WebCore's decoding threads (`BitmapImageSource`'s queues) for a picture
   whose drawing it leaves for later: a large one (more than 500 KB of
@@ -1625,15 +1774,18 @@ picture is shown), nor are the files' colour profiles
 (std.colorprofile).
 
 How much is kept: WebCore's memory cache is as large as WebKit2 makes it
-for a browser (128 MB from 2 GB of memory; `MlxProfile`), files and
-decoded pictures together, and what is not on the screen goes first.
-When the process has grown past a third of what it may have, half the
-machine's memory but 3 GB where there is as much
-(`MemoryPressureHandler`, every 30 s), or less than a tenth of the
-machine's memory is left (std.os.brix's `system_info`, or MemAvailable;
-every 5 s), WebCore gives back what it can make again, decoded pictures
-first. The process never ends itself for its size, as WebKit2's processes
-of one tab do above 3 GB: it is the whole browser. An animation's canvas
+for a browser (128 MB from 2 GB of memory; `MlxMemory::watch`), files and
+decoded pictures together, and what is not on the screen goes first. The
+pixels themselves are drawn when a tile is painted, and the tiles hold what
+the page shows, so they are not needed between two paintings: `MlxPicture`
+gives back those nobody asked for in a minute, and in six seconds, the
+longest unused first, while there are more than 48 MB of them. Drawn again,
+the picture is decoded again, from its file, by the same threads. Skia
+hands out a picture's pixels without saying for how long
+(`SkImage::peekPixels`), so whoever wants them asks `MlxPicture::pixels`;
+those of a picture that Skia itself peeked into stay. A picture under 16 KB
+and an animation's frame stay as well. When the memory runs short ("Memory"
+above) all that lie unused go at once. An animation's canvas
 is at most 8K video's (2^25 pixels): some five of them are there while it
 plays, and a header may claim 2 GB for each.
 
@@ -2478,7 +2630,10 @@ function pointers with a context pointer, called on the main thread
 it is thread-safe. The plugin's exports have mapped arenas, not
 `--stack-arena`'s 64 KB of the caller's stack: the first font match reads
 std.fontconfig's fonts and cache in one call, with more aggregates than
-that holds. Its C header, `port/MlxWebPort.h`, is made by mlx-cheaders of
+that holds. (The loops over pixels are a library of
+their own for the same reason the other way round, `libmlxpixels.so`:
+called for a few hundred pixels, they would spend their time on mapping
+arenas.) Its C header, `port/MlxWebPort.h`, is made by mlx-cheaders of
 port/mlx/api/MlxWebPort.mlx into the port's generated directory
 (`webkit-mlx-port-headers`), as every C header of the repository is.
 
@@ -2491,7 +2646,7 @@ run on brixOS from the host's objects and archives, linked again
 wtf-runloop, jsc and Voyager name the image's loader
 (`/system/programs/libmlxc.so.1`) as their interpreter and the libraries
 in Mlx built for brixOS (`./mlx build brix-libraries`, mlx-out/lib/brix:
-libmlxwebport.so and libvoyager.so among them) by their sonames, found
+libmlxwebport.so, libmlxpixels.so and libvoyager.so among them) by their sonames, found
 through the run path `$ORIGIN/lib` or in the loader's own directory.
 They go to mlx-out/webkit/brix/bin without their symbol table (Voyager:
 690 MB instead of 1.6 GB), and the same links with it to
@@ -2835,13 +2990,9 @@ What M2 found, and how the port meets it without a patch:
     scrolls; their layers' contents are drawn on the CPU
     (ScrollerCoordinatedMlx.cpp) once they show.
   - Skia under mlx-cc takes its portable paths (no vector registers):
-    the port's row blends and fills (SkiaRoutinesMlx.cpp) and the
-    compositor's sprites (MlxCompositingCanvas) make translated layers
-    cheap (an animated layer of 200x200 in 3.5 ms a frame, was 90 ms),
-    its blur and its raster pipeline's integer stages (SkiaBlurMlx.cpp,
-    SkiaPipelineMlx.cpp) scaled and turned tiles, shadows and masks (30 ns
-    a pixel, was 270). Colour filters by a matrix, repeated background
-    pictures and the blends without a stage of the port's still go
+    the port's loops in @asm (libmlxpixels.so, above) take the common
+    cases. Colour filters by a matrix, cubic and mipmapped sampling and
+    the blends without a stage of the port's still go
     through its floats a pixel at a time.
   - 103 of the 374 tests of compositing/ that dump a layer tree pass
     (tests/layout/compositing.txt). The others: functions of

@@ -333,6 +333,7 @@ void MlxPlatformStrategies::initialize()
     // thread that paints one.)
     installMlxSkiaRoutines();
     startMlxSkiaPipelineWorkers();
+    traceMlxSkiaPipelines();
 #if ENABLE(VIDEO)
     // The media engine (MP4, AAC, H.264 over the Mlx side; PORT.md,
     // "Media"), registered before any player asks for one.

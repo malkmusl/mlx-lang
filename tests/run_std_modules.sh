@@ -172,6 +172,10 @@
 #   tests/842_webkit_port_requests_runtime.mlx
 #                                       the WebKit port's http.mlx, this
 #                                       program its C++ side
+#   tests/938_webport_pixels_runtime.mlx
+#                                       the WebKit port's loops over pixels
+#                                       (port/mlx/pixels.mlx): plain, with
+#                                       SSE2 and with AVX2 the same bits
 #   tests/843_http_http2_hostile_runtime.mlx  std.http.http2 under
 #                                       hundreds of connections of a
 #                                       server that means harm
@@ -843,6 +847,7 @@ run 831_tls_sessions_runtime "std.tls.sessions, the table of the sessions server
 run 832_tls_resumed_runtime "std.tls taking up sessions (setResumption) with std.tls.server on a thread and with answers made by hand: only for the same host, port, owner, partition and store; the clock, the certificate's end; forgotten, also while a connection is open; tickets broken, too old, with another secret, malformed, too many; a ServerHello that takes what was not offered; HelloRetryRequests that ask for nothing new"
 run 833_http_engine_resumed_runtime "std.http.engine's connections take up TLS sessions: six requests on six connections, resumed for the same partition, not for another, not after tls.forgetEverything"
 run 842_webkit_port_requests_runtime "the WebKit port's requests without WebKit: a thousand at once for one URL while the first answers go to the HTTP cache's files are all answered"
+run 938_webport_pixels_runtime "the WebKit port's loops over pixels in vector registers, each against the one in plain Mlx over random rows of 1 to 40 pixels from any place on: SSE2's and, where the processor has it, AVX2's give the same bits and touch no pixel beside the row's; the blur's strips, blurred in place too; every byte as a channel and back"
 run 843_http_http2_hostile_runtime "std.http.http2: 400 connections of frames right, wrong and turned, requests cancelled and memory running out meanwhile: no request gets another's bytes, none hears more after its end, nothing is read past its memory or left"
 run 940_net_numbers_of_any_length_runtime "numbers with more digits than a word holds are refused, not wrapped, and end no program: a host all digits as an address, in a certificate's check and a ClientHello, an IPv6 scope, a no_proxy port and range, max-age with a clock that failed, the files of cookies and of HSTS policies read again"
 run 942_http_parameters_of_any_length_runtime "parameters longer than the room for them, or cut off, are refused and end no program: a challenge's realm and nonce, coded values, a boundary, quoted numbers of HSTS and permessage-deflate, a line of the policies' file, and the client against a Basic realm of 300 bytes"
@@ -862,6 +867,7 @@ run 771_hash_map_capacity_runtime "std.HashMap and AutoHashSet: ensureTotalCapac
 run 777_zero_sized_elements_runtime "lists, sets and maps over a type of no size: counted, taken out and given back, no block asked for them; a map from it to values"
 run 779_array_list_owned_slice_runtime "a block taken out of a list is of the size of its slice: without memory to cut it null, the list as it was; every free with the length the block was given with"
 run 390_heap_runtime "the program's heap: one wherever it is asked for, in the shared region, blocks and their footprints, a GiB reserved, the debug allocator over it under the leak check, deinit"
+run 929_heap_trim_runtime "the program's heap trimmed: slabs with no block out, kept mappings and the pages of large free blocks go back, what is out stays as it is, threads allocate meanwhile"
 run 775_page_allocator_alignment_runtime "blocks at alignments of 8 KiB to 4 MiB: aligned, of their own pages and no more of the address space, given back whole, resized, watched; a reservation; lengths that would wrap refused"
 run 780_allocator_lengths_runtime "the heap, an arena and a fixed buffer at every alignment: lengths of 2^63 and more, whose rounding or place in the block would wrap, refused at once, new, resized and moved, the blocks given before theirs"
 run 788_float_literal_branch_runtime "a float literal in a branch of an if or an arm of a match whose other branch is an f32 is that f32, to the bit: in either branch, negated, in an else-if, worked out of literals, kept, given on, returned and worked with; a tuple's literals where f32s are wanted; integer literals beside integers of 8 to 128 bits; an if decided at compile time has the type of the branch it takes"
