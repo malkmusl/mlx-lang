@@ -2767,6 +2767,10 @@ Built exactly as the existing views are:
   times. Which of the addresses is the program's own line their names say,
   in the reader: the first that is not std's. (Of a wait in the kernel
   under a scope eleven are.)
+  The chain ends where an address comes again, so a recursion is a few
+  places and not one for each way down. When half the table is used, a new
+  place of a lock is told by its first four addresses alone; an eighth of
+  it stays empty, which keeps a search short.
 - **A Safe Thread is a scope's record**: the one its function runs in,
   with its name, under the scope it was started on, from its start until
   it is joined. The thread's own record says what it does. A join names

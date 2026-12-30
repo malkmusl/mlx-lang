@@ -7950,7 +7950,8 @@ where the code departs from RT 6.1 to 6.3 and why).
   while it works), 993 (Safe Threads: more of them started and joined than
   the table has places, then three that stand still, each found by name),
   994 (a watched program leaves no more in its thread's arena than an
-  unwatched one; the program's file, which a picture names, broken in every
+  unwatched one; a lock reached by more ways than the table has places is
+  counted whole; the program's file, which a picture names, broken in every
   number its reader uses);
   `tools/check_codemap_tasks.sh` (the text, a ring of waits, `.mlx_tasks`
   of a program that does not run); `tools/check_observatory.sh`'s last
