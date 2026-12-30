@@ -1,0 +1,406 @@
+// std.flate.blocks: deflate by several processors. The data is cut into
+// blocks of BLOCK bytes; tasks (std.task) compress each as raw deflate
+// data of its own, with the 32 KiB before it as its dictionary, ending on
+// a byte with an empty stored block; the pieces one after another, a
+// header before and the check value of the whole behind, are one valid
+// stream, which any inflater reads as it reads another:
+//
+//     const blocks = @import("std.flate.blocks")
+//
+//     // A buffer, as std.flate.compress:
+//     const made = blocks.compress(data, length, output, room, 6, flate.Format.zlib, allocator)
+//
+//     // A stream, in pieces:
+//     var writer: blocks.Writer = undefined
+//     if !blocks.open(&writer, allocator, 6, flate.Format.gzip, blocks.Sink.{ .context = c, .put = put }) { ... }
+//     _ = blocks.write(&writer, bytes, count)
+//     const whole = blocks.finish(&writer)          // the last block and the trailer
+//     blocks.close(&writer)
+//
+// The bytes do not depend on how many threads there are: where a block
+// begins is decided by the data's length alone, and each block is
+// compressed alone. Data of one block or less is compressed in the
+// calling thread without a task (a program that only ever does that keeps
+// no pool), and comes out as std.flate.compress gives it, byte for byte.
+// Larger data comes out a little larger than in one piece (about 5 bytes
+// a block, and what the matcher loses at a block's start: under one part
+// in a thousand in the tests).
+//
+// The check value of the whole is put together from the blocks' own
+// (std.crc's crc32Join and adler32Join), which the tasks compute beside
+// compressing.
+//
+// What it takes: a compressor for each block of a round (ROUND of them,
+// about 270 KiB each, made when a round first has that many blocks) and
+// room for a round's output. A stream also holds a round of input
+// (ROUND * BLOCK and the 32 KiB before it); a buffer is read where it
+// lies.
+const allocator_module = @import("../../bootstrap/allocator.mlx")
+const flate = @import("../flate.mlx")
+const crc = @import("../crc.mlx")
+const zs = @import("./stream.mlx")
+const task = @import("../task.mlx")
+
+pub const Allocator = allocator_module.Allocator
+pub const Format = flate.Format
+
+// The bytes of a block, and the blocks compressed at a time.
+pub const BLOCK: usize = 131072
+pub const ROUND: usize = 16
+
+// What a block sees of the data before it (deflate's window).
+const HISTORY: usize = 32768
+
+// Room for a block's output: the most it compresses to, and the empty
+// stored block that ends it.
+const ROOM: usize = BLOCK + (BLOCK >> 12) + (BLOCK >> 14) + 13 + 16
+
+// Where a stream's bytes go: `put` takes `length` bytes for `context`
+// (false: they could not be written, and the stream has failed).
+pub const Sink = struct {
+    context: usize
+    put: fn(usize, [*]const u8, usize) -> bool
+}
+
+// One block of a round, a task's own.
+const Piece = struct {
+    deflater: usize
+    data: usize
+    length: usize
+    // The bytes before `data`, HISTORY of them at most.
+    seen: usize
+    output: usize
+    made: usize
+    check: u32
+    format: Format
+    last: bool
+    whole: bool
+}
+
+// The compressors and the output of a round.
+const Crew = struct {
+    allocator: Allocator
+    level: i32
+    format: Format
+    deflaters: [16]usize
+    ready: usize
+    output: usize
+    pieces: [16]Piece
+    // The check value and the length of what was compressed so far.
+    check: u32
+    total: u64
+}
+
+pub const Writer = struct {
+    crew: Crew
+    sink: Sink
+    // HISTORY bytes and a round: the bytes waiting lie from HISTORY on.
+    input: usize
+    filled: usize
+    // How many of the HISTORY bytes before them are the stream's.
+    seen: usize
+    began: bool
+    failed: bool
+    finished: bool
+}
+
+fn startOf(format: Format) -> u32 { return if format == Format.zlib { 1 } else { 0 } }
+
+fn crewInit(crew: *Crew, allocator: Allocator, level: i32, format: Format) -> void {
+    crew.*.allocator = allocator
+    crew.*.level = if level < 0 || level > 9 { 6 } else { level }
+    crew.*.format = format
+    crew.*.ready = 0
+    crew.*.output = 0
+    crew.*.check = startOf(format)
+    crew.*.total = 0
+}
+
+fn crewEnd(crew: *Crew) -> void {
+    var index: usize = 0
+    while index < crew.*.ready {
+        const deflater: *flate.Deflater = unsafe { @ptrFromInt(*flate.Deflater, crew.*.deflaters[index]) }
+        flate.deflaterEnd(deflater)
+        crew.*.allocator.free(unsafe { @ptrFromInt([*]u8, crew.*.deflaters[index]) }, @sizeOf(flate.Deflater), 16)
+        index += 1
+    }
+    crew.*.ready = 0
+    if crew.*.output != 0 { crew.*.allocator.free(unsafe { @ptrFromInt([*]u8, crew.*.output) }, ROUND * ROOM, 16) }
+    crew.*.output = 0
+}
+
+// Compressors for `count` blocks, and the round's room. (In the calling
+// thread: a task takes nothing from the allocator.)
+fn crewReady(crew: *Crew, count: usize) -> bool {
+    if crew.*.output == 0 {
+        const memory = crew.*.allocator.alloc(ROUND * ROOM, 16)
+        if memory == null { return false }
+        crew.*.output = @intFromPtr(memory.?)
+    }
+    while crew.*.ready < count {
+        const memory = crew.*.allocator.alloc(@sizeOf(flate.Deflater), 16)
+        if memory == null { return false }
+        const deflater: *flate.Deflater = unsafe { @ptrCast(*flate.Deflater, memory.?) }
+        if flate.deflaterInit(deflater, crew.*.allocator, flate.options(crew.*.level, Format.raw)) != flate.Status.ok {
+            crew.*.allocator.free(memory.?, @sizeOf(flate.Deflater), 16)
+            return false
+        }
+        crew.*.deflaters[crew.*.ready] = @intFromPtr(memory.?)
+        crew.*.ready += 1
+    }
+    return true
+}
+
+// A block compressed, in a task: raw deflate data that ends on a byte (or
+// is the stream's last), and the block's own check value.
+fn pack(piece: *Piece) -> void {
+    piece.*.whole = false
+    piece.*.made = 0
+    var deflater: *flate.Deflater = undefined
+    var data: [*]const u8 = undefined
+    var output: [*]u8 = undefined
+    var before: [*]const u8 = undefined
+    unsafe {
+        deflater = @ptrFromInt(*flate.Deflater, piece.*.deflater)
+        data = @ptrFromInt([*]const u8, piece.*.data)
+        output = @ptrFromInt([*]u8, piece.*.output)
+        before = @ptrFromInt([*]const u8, piece.*.data - piece.*.seen)
+    }
+    if flate.deflaterReset(deflater) != flate.Status.ok { return }
+    if piece.*.seen != 0 && flate.deflaterSetDictionary(deflater, before, piece.*.seen) != flate.Status.ok { return }
+    var progress: flate.Progress = undefined
+    const status = flate.deflaterRun(deflater, data, piece.*.length, output, ROOM, if piece.*.last { flate.Flush.finish } else { flate.Flush.sync }, &progress)
+    // (The room holds the most a block can come to, so one call does it.)
+    if progress.consumed != piece.*.length || progress.produced == ROOM { return }
+    if piece.*.last && status != flate.Status.done { return }
+    if !piece.*.last && status != flate.Status.ok { return }
+    piece.*.made = progress.produced
+    piece.*.check = if piece.*.format == Format.zlib { crc.adler32(1, data, piece.*.length) } else if piece.*.format == Format.gzip { crc.crc32(0, data, piece.*.length) } else { 0 }
+    piece.*.whole = true
+}
+
+// The blocks of `length` bytes at `data` (with `seen` bytes of the stream
+// before them) compressed, ROUND at most; `last`: the stream ends with
+// them. Their output lies in the crew's room, piece after piece.
+fn round(crew: *Crew, data: usize, length: usize, seen: usize, last: bool) -> usize {
+    var count = (length + BLOCK - 1) / BLOCK
+    if count == 0 { count = 1 }
+    if !crewReady(crew, count) { return 0 }
+    var index: usize = 0
+    while index < count {
+        const at = index * BLOCK
+        const size = if length - at < BLOCK { length - at } else { BLOCK }
+        const before = seen + at
+        crew.*.pieces[index] = Piece.{ .deflater = crew.*.deflaters[index], .data = data + at, .length = size, .seen = if before < HISTORY { before } else { HISTORY }, .output = crew.*.output + index * ROOM, .made = 0, .check = 0, .format = crew.*.format, .last = last && index + 1 == count, .whole = false }
+        index += 1
+    }
+    if count == 1 {
+        pack(&crew.*.pieces[0])
+    } else {
+        task.parallel_for(crew.*.pieces[0..count]) |piece| { pack(piece) }
+    }
+    index = 0
+    while index < count {
+        const piece = &crew.*.pieces[index]
+        if !piece.*.whole { return 0 }
+        if crew.*.format == Format.zlib { crew.*.check = crc.adler32Join(crew.*.check, piece.*.check, @intCast(u64, piece.*.length)) }
+        if crew.*.format == Format.gzip { crew.*.check = crc.crc32Join(crew.*.check, piece.*.check, @intCast(u64, piece.*.length)) }
+        crew.*.total += @intCast(u64, piece.*.length)
+        index += 1
+    }
+    return count
+}
+
+// What stands before the blocks: nothing, zlib's two bytes or gzip's ten
+// (as std.flate's compressor writes them at this level).
+fn header(crew: *const Crew, into: [*]u8) -> usize {
+    const level = crew.*.level
+    if crew.*.format == Format.zlib {
+        const flags: usize = if level < 2 { 0 } else if level < 6 { 1 } else if level == 6 { 2 } else { 3 }
+        var word: usize = (8 + (7 << 4)) << 8
+        word |= flags << 6
+        word += 31 - (word % 31)
+        into[0] = @intCast(u8, word >> 8)
+        into[1] = @intCast(u8, word & 255)
+        return 2
+    }
+    if crew.*.format == Format.gzip {
+        into[0] = 31
+        into[1] = 139
+        into[2] = 8
+        var index: usize = 3
+        while index < 8 {
+            into[index] = 0
+            index += 1
+        }
+        into[8] = if level == 9 { 2 } else if level < 2 { 4 } else { 0 }
+        into[9] = @intCast(u8, zs.OS_CODE)
+        return 10
+    }
+    return 0
+}
+
+// What stands behind them: the check value of the whole (and, gzip, its
+// length).
+fn trailer(crew: *const Crew, into: [*]u8) -> usize {
+    const check = crew.*.check
+    if crew.*.format == Format.zlib {
+        into[0] = @intCast(u8, check >> 24)
+        into[1] = @intCast(u8, (check >> 16) & 255)
+        into[2] = @intCast(u8, (check >> 8) & 255)
+        into[3] = @intCast(u8, check & 255)
+        return 4
+    }
+    if crew.*.format == Format.gzip {
+        const size = @intCast(u32, crew.*.total & 0xffffffff)
+        into[0] = @intCast(u8, check & 255)
+        into[1] = @intCast(u8, (check >> 8) & 255)
+        into[2] = @intCast(u8, (check >> 16) & 255)
+        into[3] = @intCast(u8, check >> 24)
+        into[4] = @intCast(u8, size & 255)
+        into[5] = @intCast(u8, (size >> 8) & 255)
+        into[6] = @intCast(u8, (size >> 16) & 255)
+        into[7] = @intCast(u8, size >> 24)
+        return 8
+    }
+    return 0
+}
+
+// The most `length` bytes compress to here, in FORMAT.
+pub fn compressBound(length: usize, format: Format) -> usize {
+    const blocks = length / BLOCK + 1
+    return flate.compressBound(length, format) + blocks * 16
+}
+
+// std.flate.compress by tasks: LENGTH bytes at INPUT into OUTPUT (CAPACITY
+// bytes, at most compressBound's) at LEVEL, as one stream of FORMAT (raw,
+// zlib or gzip); the bytes written, 0 when they did not fit or memory
+// failed. The memory it works with is ALLOCATOR's, taken and given back
+// in the calling thread.
+pub fn compress(input: [*]const u8, length: usize, output: [*]u8, capacity: usize, level: i32, format: Format, allocator: Allocator) -> usize {
+    if format == Format.detect { return 0 }
+    if length <= BLOCK { return flate.compress(input, length, output, capacity, level, format, allocator) }
+    var crew: Crew = undefined
+    crewInit(&crew, allocator, level, format)
+    if capacity < 32 { return 0 }
+    var made = header(&crew, output)
+    var done: usize = 0
+    var whole = true
+    while whole && done < length {
+        const rest = length - done
+        const size = if rest > ROUND * BLOCK { ROUND * BLOCK } else { rest }
+        const count = round(&crew, @intFromPtr(input) + done, size, done, done + size == length)
+        if count == 0 { whole = false }
+        var index: usize = 0
+        while whole && index < count {
+            const piece = &crew.pieces[index]
+            if piece.*.made + 8 > capacity - made {
+                whole = false
+            } else {
+                zs.copy(@intFromPtr(output) + made, piece.*.output, piece.*.made)
+                made += piece.*.made
+            }
+            index += 1
+        }
+        done += size
+    }
+    if whole { made += trailer(&crew, unsafe { @ptrFromInt([*]u8, @intFromPtr(output) + made) }) }
+    crewEnd(&crew)
+    return if whole { made } else { 0 }
+}
+
+// ---------------------------------------------------------------------------
+// A stream in pieces
+
+// Sets WRITER up for a stream of FORMAT at LEVEL whose bytes go to SINK.
+// False without memory (and nothing to close).
+pub fn open(writer: *Writer, allocator: Allocator, level: i32, format: Format, sink: Sink) -> bool {
+    writer.*.input = 0
+    writer.*.failed = true
+    writer.*.finished = false
+    if format == Format.detect { return false }
+    crewInit(&writer.*.crew, allocator, level, format)
+    const memory = allocator.alloc(HISTORY + ROUND * BLOCK, 16)
+    if memory == null { return false }
+    writer.*.input = @intFromPtr(memory.?)
+    writer.*.sink = sink
+    writer.*.filled = 0
+    writer.*.seen = 0
+    writer.*.began = false
+    writer.*.failed = false
+    return true
+}
+
+fn give(writer: *Writer, bytes: [*]const u8, length: usize) -> bool {
+    if length == 0 { return true }
+    const put = writer.*.sink.put
+    if !put(writer.*.sink.context, bytes, length) { writer.*.failed = true }
+    return !writer.*.failed
+}
+
+// The waiting bytes compressed and given to the sink.
+fn flush(writer: *Writer, last: bool) -> bool {
+    if writer.*.failed { return false }
+    var small: [16]u8 = undefined
+    if !writer.*.began {
+        writer.*.began = true
+        if !give(writer, &small, header(&writer.*.crew, &small)) { return false }
+    }
+    const data = writer.*.input + HISTORY
+    const count = round(&writer.*.crew, data, writer.*.filled, writer.*.seen, last)
+    if count == 0 {
+        writer.*.failed = true
+        return false
+    }
+    var index: usize = 0
+    while index < count {
+        const piece = &writer.*.crew.pieces[index]
+        if !give(writer, unsafe { @ptrFromInt([*]const u8, piece.*.output) }, piece.*.made) { return false }
+        index += 1
+    }
+    // The last HISTORY bytes are what the next round's first block sees.
+    // (A round that is not the last is a full one.)
+    if !last {
+        zs.copy(writer.*.input, data + writer.*.filled - HISTORY, HISTORY)
+        writer.*.seen = HISTORY
+    }
+    writer.*.filled = 0
+    if last { return give(writer, &small, trailer(&writer.*.crew, &small)) }
+    return true
+}
+
+// LENGTH more bytes of the stream. False once the stream has failed
+// (memory, or the sink).
+pub fn write(writer: *Writer, bytes: [*]const u8, length: usize) -> bool {
+    if writer.*.failed || writer.*.finished { return false }
+    var taken: usize = 0
+    while taken < length {
+        if writer.*.filled == ROUND * BLOCK && !flush(writer, false) { return false }
+        const room = ROUND * BLOCK - writer.*.filled
+        const size = if length - taken < room { length - taken } else { room }
+        zs.copy(writer.*.input + HISTORY + writer.*.filled, @intFromPtr(bytes) + taken, size)
+        writer.*.filled += size
+        taken += size
+    }
+    return true
+}
+
+// The stream's end: what waits, compressed as its last blocks, and the
+// trailer. True when every byte of the stream went to the sink.
+pub fn finish(writer: *Writer) -> bool {
+    if writer.*.failed || writer.*.finished { return false }
+    writer.*.finished = true
+    return flush(writer, true)
+}
+
+// The bytes taken so far.
+pub fn total(writer: *const Writer) -> u64 { return writer.*.crew.total + @intCast(u64, writer.*.filled) }
+
+// Gives back the writer's memory (finished or not).
+pub fn close(writer: *Writer) -> void {
+    if writer.*.input == 0 { return }
+    crewEnd(&writer.*.crew)
+    writer.*.crew.allocator.free(unsafe { @ptrFromInt([*]u8, writer.*.input) }, HISTORY + ROUND * BLOCK, 16)
+    writer.*.input = 0
+    writer.*.failed = true
+}

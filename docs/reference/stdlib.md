@@ -726,7 +726,17 @@ or RGB with `alpha` false, and returns whether it was written: each row
 with the filter that leaves the smallest differences, compressed by
 `std.flate` (zlib's level 6), the chunk CRCs by `std.crc`. `mlx-capture`
 saves captures with it. `tests/292_png_encode_runtime.mlx` writes an image
-both ways and reads it back with `loadFile`.
+both ways and reads it back with `loadFile`. A picture whose filtered
+rows are more than a block of `std.flate.blocks` (131072 bytes) is made
+ready, filtered (32 rows at a time) and compressed by tasks: a 1920 x
+1080 screen took 186 to 210 ms where it took 358 to 369 before, noise of
+that size 330 to 353 ms against 803 to 1083 (four processors, a load of
+2.6 from other work, three runs each); a smaller one is written in the
+calling thread, by the bytes it had before. A program that calls
+`saveFile` holds `std.task` (about 140 KiB of it where it held none).
+`tests/1041_png_save_tasks_runtime.mlx` writes 803 x 517 pixels with a
+stride of its own both ways, reads them back, and wants the same file
+from one worker.
 
 `std.flate` (`std/src/flate.mlx`, its parts in `std/src/flate/`) is the
 repository's one DEFLATE implementation: raw deflate data (RFC 1951), zlib
@@ -804,6 +814,55 @@ the member) writes one member; `readFile` and `writeFile` do a whole
 file at once. Each buffers 8 KiB in memory of the allocator.
 `tests/385_flate_gzip_runtime.mlx` writes and reads files in odd pieces,
 two members, a plain file, trailing data, damaged and truncated members.
+
+`std.flate.blocks` (`std/src/flate/blocks.mlx`) is deflate by several
+processors, for whoever writes gzip, zlib or PNG data of some size. The
+data is cut into blocks of 131072 bytes (`BLOCK`); tasks compress each as
+raw deflate data of its own, with the 32 KiB before it as its dictionary,
+ending on a byte with an empty stored block, and compute the block's own
+check value beside; the pieces in their order, a header before and the
+check value of the whole behind (put together with `std.crc`'s
+`crc32Join` and `adler32Join`), are one stream that any inflater reads
+as it reads another.
+
+```mlx
+const blocks = @import("std.flate.blocks")
+
+// A buffer, as std.flate.compress:
+const made = blocks.compress(data, length, output, blocks.compressBound(length, flate.Format.zlib), 6, flate.Format.zlib, allocator)
+
+// A stream in pieces, its bytes to a function of the caller's:
+var writer: blocks.Writer = undefined
+if blocks.open(&writer, allocator, 6, flate.Format.gzip, blocks.Sink.{ .context = context, .put = put }) {
+    _ = blocks.write(&writer, bytes, count)
+    const whole = blocks.finish(&writer)        // the last blocks and the trailer
+    blocks.close(&writer)
+}
+```
+
+Where a block begins is decided by the data's length alone and each
+block is compressed alone, so the bytes are the same on one processor
+and on sixteen. Data of one block or less is compressed in the calling
+thread without a task, and is what `std.flate.compress` gives, byte for
+byte: a program that only ever compresses little keeps no pool. Sixteen
+blocks (`ROUND`) are compressed at a time; a compressor for each (about
+270 KiB) and room for their output are taken from the allocator in the
+calling thread, and a stream holds a round of input besides (2 MiB and
+the 32 KiB before it); `compress` reads the buffer where it lies. What
+it costs in size: about 5 bytes a block and what the matcher loses at a
+block's start: 48 MB of a noisy ramp came to 26,415,759 bytes against
+26,402,469 in one piece (0.05 %), a screen-like picture came out smaller
+than in one piece. What it gains depends on the processors that are
+free: on four processors with a load of 4 to 5 from other work `tar
+-czf` of 131 MiB took 3.5 to 5.7 s where it took 5.5 to 7.6 s, using 6.6
+s of processor time against 5.5 s. `std.png`'s `saveFile`, `tar -z` and
+Nebula's writers use it. `tests/1040_flate_blocks_runtime.mlx` compresses
+every length around a block's and a round's edges in each format and
+reads it back with `std.flate`'s inflater (which checks the joined
+Adler-32 and CRC-32), compares the small ones with `std.flate.compress`,
+a stream given in odd pieces with the buffer's bytes, the output with
+one worker and with all against a CRC written in the test, and ends a
+stream whose sink refuses.
 
 `std.tar` (`std/src/tar.mlx`) is tar archives (POSIX ustar): `parseHeader`
 reads a 512-byte header block into a `Header` (kind, name with the prefix

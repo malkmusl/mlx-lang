@@ -1,0 +1,185 @@
+// std.flate.blocks: deflate in independent blocks by tasks. Data of every
+// length around a block's and a round's edges, of each format (raw, zlib,
+// gzip) and of several levels, comes back whole from std.flate's
+// inflater, which checks the Adler-32 and the CRC-32 that were put
+// together from the blocks' own; data of one block or less is what
+// std.flate.compress gives, byte for byte; the bytes are the same with
+// one worker and with every worker there is, and are the ones written
+// down here (a CRC-32 of the output); a stream given in pieces of any
+// sizes is the buffer's bytes; a sink that fails ends the stream; too
+// little room is 0 and writes nothing past it. Exits 13.
+const std = @import("std")
+const flate = @import("std.flate")
+const blocks = @import("std.flate.blocks")
+const crc = @import("std.crc")
+const task = @import("std.task")
+const thread = @import("std.thread")
+
+// Bytes that compress to about half: a slow ramp with noise in its low
+// bits.
+fn fill(data: [*]u8, length: usize) -> void {
+    var state: u64 = 88172645463325252
+    var index: usize = 0
+    while index < length {
+        state = state *% 6364136223846793005 +% 1442695040888963407
+        data[index] = @intCast(u8, ((index / 4) % 251) ^ ((state >> 33) & 3))
+        index += 1
+    }
+}
+
+fn same(first: [*]const u8, second: [*]const u8, length: usize) -> bool {
+    var index: usize = 0
+    while index < length {
+        if first[index] != second[index] { return false }
+        index += 1
+    }
+    return true
+}
+
+const Taken = struct {
+    bytes: [*]u8
+    length: usize
+    room: usize
+    // The put after which the sink refuses (0: never).
+    refuseAt: usize
+    puts: usize
+}
+
+fn put(context: usize, bytes: [*]const u8, length: usize) -> bool {
+    const taken: *Taken = unsafe { @ptrFromInt(*Taken, context) }
+    taken.*.puts += 1
+    if taken.*.refuseAt != 0 && taken.*.puts >= taken.*.refuseAt { return false }
+    if taken.*.length + length > taken.*.room { return false }
+    var index: usize = 0
+    while index < length {
+        taken.*.bytes[taken.*.length + index] = bytes[index]
+        index += 1
+    }
+    taken.*.length += length
+    return true
+}
+
+pub fn main() -> u8 {
+    const allocator = std.page_allocator.init()
+    const most: usize = 2 * blocks.ROUND * blocks.BLOCK + 4096
+    const data = allocator.alloc(most, 16).?
+    fill(data, most)
+    const room = blocks.compressBound(most, flate.Format.gzip)
+    const packed_bytes = allocator.alloc(room + 16, 16).?
+    const other = allocator.alloc(room + 16, 16).?
+    const back = allocator.alloc(most, 16).?
+
+    if blocks.BLOCK != 131072 || blocks.ROUND != 16 { return 1 }
+
+    // Every length around the edges, every format.
+    const lengths = [12]usize{ 0, 1, 4095, blocks.BLOCK - 1, blocks.BLOCK, blocks.BLOCK + 1, 3 * blocks.BLOCK + 17, blocks.ROUND * blocks.BLOCK - 1, blocks.ROUND * blocks.BLOCK, blocks.ROUND * blocks.BLOCK + 1, blocks.ROUND * blocks.BLOCK + blocks.BLOCK, most }
+    const formats = [3]flate.Format{ flate.Format.raw, flate.Format.zlib, flate.Format.gzip }
+    var which: usize = 0
+    while which < 12 {
+        const length = lengths[which]
+        var kind: usize = 0
+        while kind < 3 {
+            // (The long ones at level 1: the test is about the joins.)
+            const level: i32 = if length > 4 * blocks.BLOCK { 1 } else { 6 }
+            const made = blocks.compress(data, length, packed_bytes, room, level, formats[kind], allocator)
+            if made == 0 { return 2 }
+            if made > blocks.compressBound(length, formats[kind]) { return 3 }
+            if length == 0 {
+                if flate.compress(data, 0, other, room, level, formats[kind], allocator) != made { return 4 }
+            } else {
+                if flate.decompress(packed_bytes, made, back, most, formats[kind]) != length { return 5 }
+                if !same(back, data, length) { return 6 }
+            }
+            if length <= blocks.BLOCK {
+                // The serial path: std.flate.compress's bytes.
+                const plain = flate.compress(data, length, other, room, level, formats[kind], allocator)
+                if plain != made || !same(other, packed_bytes, made) { return 7 }
+            }
+            kind += 1
+        }
+        which += 1
+    }
+
+    // A check value that is wrong is found: the joined Adler-32 and CRC-32
+    // are what the inflater compares with.
+    const length = 5 * blocks.BLOCK + 333
+    var made = blocks.compress(data, length, packed_bytes, room, 6, flate.Format.zlib, allocator)
+    if made == 0 { return 10 }
+    packed_bytes[made - 1] ^= 1
+    if flate.decompress(packed_bytes, made, back, most, flate.Format.zlib) != 0 { return 11 }
+    packed_bytes[made - 1] ^= 1
+    const adler = (@intCast(u32, packed_bytes[made - 4]) << 24) | (@intCast(u32, packed_bytes[made - 3]) << 16) | (@intCast(u32, packed_bytes[made - 2]) << 8) | @intCast(u32, packed_bytes[made - 1])
+    if adler != crc.adler32(1, data, length) { return 12 }
+    // These bytes, whoever makes them (the blocks are the data's, not the
+    // machine's): their CRC-32 and their count.
+    const known = crc.crc32(0, packed_bytes, made)
+    const knownLength = made
+    if knownLength != 362963 || known != 0x610f2963 { return 14 }
+    made = blocks.compress(data, length, packed_bytes, room, 6, flate.Format.gzip, allocator)
+    if made == 0 { return 15 }
+    const sum = @intCast(u32, packed_bytes[made - 8]) | (@intCast(u32, packed_bytes[made - 7]) << 8) | (@intCast(u32, packed_bytes[made - 6]) << 16) | (@intCast(u32, packed_bytes[made - 5]) << 24)
+    if sum != crc.crc32(0, data, length) { return 16 }
+    if flate.gzipSize(packed_bytes, made) != length { return 17 }
+    packed_bytes[made - 6] ^= 4
+    if flate.decompress(packed_bytes, made, back, most, flate.Format.gzip) != 0 { return 18 }
+
+    // Too little room: 0.
+    other[1000] = 77
+    if blocks.compress(data, length, other, 1000, 6, flate.Format.zlib, allocator) != 0 { return 20 }
+    if other[1000] != 77 { return 21 }
+    if blocks.compress(data, length, other, 8, 6, flate.Format.zlib, allocator) != 0 { return 22 }
+    if blocks.compress(data, length, other, room, 6, flate.Format.detect, allocator) != 0 { return 23 }
+
+    // A stream in pieces of many sizes: the buffer's bytes.
+    const whole = blocks.ROUND * blocks.BLOCK + 3 * blocks.BLOCK + 91
+    made = blocks.compress(data, whole, packed_bytes, room, 1, flate.Format.gzip, allocator)
+    if made == 0 { return 30 }
+    const sizes = [7]usize{ 1, 7, 4096, 65537, 3, 300000, 131072 }
+    var taken = Taken.{ .bytes = other, .length = 0, .room = room, .refuseAt = 0, .puts = 0 }
+    var writer: blocks.Writer = undefined
+    if !blocks.open(&writer, allocator, 1, flate.Format.gzip, blocks.Sink.{ .context = unsafe { @intFromPtr(&taken) }, .put = put }) { return 31 }
+    var at: usize = 0
+    var turn: usize = 0
+    while at < whole {
+        const size = if whole - at < sizes[turn % 7] { whole - at } else { sizes[turn % 7] }
+        if !blocks.write(&writer, data + at, size) { return 32 }
+        at += size
+        turn += 1
+        if blocks.total(&writer) != @intCast(u64, at) { return 33 }
+    }
+    if !blocks.finish(&writer) { return 34 }
+    if blocks.finish(&writer) || blocks.write(&writer, data, 1) { return 35 }
+    blocks.close(&writer)
+    blocks.close(&writer)
+    if taken.length != made || !same(other, packed_bytes, made) { return 36 }
+
+    // A stream of nothing, and one that ends on a round's edge.
+    taken = Taken.{ .bytes = other, .length = 0, .room = room, .refuseAt = 0, .puts = 0 }
+    if !blocks.open(&writer, allocator, 6, flate.Format.zlib, blocks.Sink.{ .context = unsafe { @intFromPtr(&taken) }, .put = put }) { return 40 }
+    if !blocks.finish(&writer) { return 41 }
+    blocks.close(&writer)
+    if flate.compress(data, 0, packed_bytes, room, 6, flate.Format.zlib, allocator) != taken.length || !same(other, packed_bytes, taken.length) { return 42 }
+    taken = Taken.{ .bytes = other, .length = 0, .room = room, .refuseAt = 0, .puts = 0 }
+    if !blocks.open(&writer, allocator, 1, flate.Format.zlib, blocks.Sink.{ .context = unsafe { @intFromPtr(&taken) }, .put = put }) { return 43 }
+    if !blocks.write(&writer, data, blocks.ROUND * blocks.BLOCK) { return 44 }
+    if !blocks.finish(&writer) { return 45 }
+    blocks.close(&writer)
+    made = blocks.compress(data, blocks.ROUND * blocks.BLOCK, packed_bytes, room, 1, flate.Format.zlib, allocator)
+    if made != taken.length || !same(other, packed_bytes, made) { return 46 }
+
+    // A sink that refuses: the stream has failed, and stays so.
+    taken = Taken.{ .bytes = other, .length = 0, .room = room, .refuseAt = 3, .puts = 0 }
+    if !blocks.open(&writer, allocator, 1, flate.Format.gzip, blocks.Sink.{ .context = unsafe { @intFromPtr(&taken) }, .put = put }) { return 50 }
+    if blocks.write(&writer, data, most) { return 51 }
+    if blocks.write(&writer, data, 1) || blocks.finish(&writer) { return 52 }
+    blocks.close(&writer)
+
+    // One worker beside the caller, and then all: the same bytes.
+    task.configure(task.Config.{ .workers = 1, .energy = thread.Energy.inherit, .retireMs = 0 })
+    made = blocks.compress(data, length, packed_bytes, room, 6, flate.Format.zlib, allocator)
+    if made != knownLength || crc.crc32(0, packed_bytes, made) != known { return 60 }
+    task.configure(task.Config.default())
+    made = blocks.compress(data, length, packed_bytes, room, 6, flate.Format.zlib, allocator)
+    if made != knownLength || crc.crc32(0, packed_bytes, made) != known { return 61 }
+    return 13
+}

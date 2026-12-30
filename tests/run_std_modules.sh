@@ -661,6 +661,10 @@
 #                                       variable replaced while pointed at
 #   tests/959_shared_heap_cache_runtime.mlx  std.shared.heap's cache of
 #                                       free blocks a thread
+#   tests/1040_flate_blocks_runtime.mlx  std.flate.blocks: deflate in
+#                                       independent blocks by tasks
+#   tests/1041_png_save_tasks_runtime.mlx  std.png.saveFile of a picture
+#                                       filtered and compressed by tasks
 #   tests/387_hash_map_runtime.mlx      std.HashMap, std.AutoHashMap,
 #   tests/388_array_list_runtime.mlx    std.StringHashMap, std.ArrayList and
 #   tests/389_hash_set_runtime.mlx      std.AutoHashSet under the leak check
@@ -831,6 +835,8 @@ run 942_http_parameters_of_any_length_runtime "parameters longer than the room f
 run 383_mime_xml_text_runtime "media types by a file's extension and first bytes as GIO guesses; XML text escaped four ways and names checked as Name, NCName, QName, Nmtoken"
 run 384_crypto_mpi_rsa_runtime "integers of any size: hex, signed division both ways, powm, gcd, inverses, primes; RSA private keys: PKCS #1 and PSS signatures, OAEP and PKCS #1 encryption against Python's values, a key generated"
 run 385_flate_gzip_runtime "gzip files written and read in pieces, two members as one, a plain file as it is, trailing data left, damaged and truncated members refused"
+run 1040_flate_blocks_runtime "deflate in independent blocks by tasks: every length around a block's and a round's edges in each format read back whole, the joined check values right, one block or less as std.flate.compress, a stream in odd pieces as the buffer, the same bytes with one worker and with all"
+run 1041_png_save_tasks_runtime "a picture of more than a block written as a PNG by tasks, RGBA and RGB with a stride of its own, read back as it was; the same file with one worker"
 run 931_inflate_copy_runtime "an inflater copied at every byte of its stream goes on as the stream itself does"
 run 932_deflate_tune_chain_runtime "deflate tuned to chains of 0 to 3 makes streams that inflate again; the bound of nearly 2^64 bytes goes round as zlib's"
 run 933_inflate_prime_runtime "bits given to an inflater before its input are not given back as the input's bytes"

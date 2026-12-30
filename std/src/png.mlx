@@ -23,6 +23,8 @@ const std = @import("std")
 const allocator_module = @import("../bootstrap/allocator.mlx")
 const fs = @import("../bootstrap/fs.mlx")
 const flate = @import("./flate.mlx")
+const blocks = @import("./flate/blocks.mlx")
+const task = @import("./task.mlx")
 const crc = @import("./crc.mlx")
 const zs = @import("./flate/stream.mlx")
 const raster = @import("./pixels.mlx")
@@ -621,7 +623,8 @@ pub fn scale(target: *Image, source: *const Image, width: usize, height: usize, 
 // ---------------------------------------------------------------------------
 // Encoding: saveFile writes premultiplied 0xAARRGGBB words as an 8-bit RGBA
 // (or, opaque, RGB) PNG: each row filtered with the filter that leaves the
-// smallest differences, compressed by std.flate (zlib's level 6).
+// smallest differences, compressed by std.flate (zlib's level 6), a large
+// picture by tasks (std.flate.blocks).
 
 // A chunk: its length, type, data (already at `at` + 8) and CRC; returns
 // where the next one starts.
@@ -660,37 +663,40 @@ fn filterRow(raw: [*]const u8, row: usize, row_bytes: usize, pixel_bytes: usize,
     return sum
 }
 
-// Writes `pixels` (premultiplied 0xAARRGGBB, rows `stride` words apart) as
-// a PNG at `path`: RGBA, or RGB when `alpha` is false. False when memory or
-// the file failed.
-pub fn saveFile(path: [*]const u8, pixels: [*]const u32, width: usize, height: usize, stride: usize, alpha: bool, allocator: Allocator) -> bool {
-    if width == 0 || height == 0 { return false }
+// The rows a task takes at a time, and one such piece of a picture being
+// written: where its pixels, its straight bytes and its filtered rows
+// lie, and a row of room of its own.
+const BAND_ROWS: usize = 32
+
+const Band = struct {
+    pixels: usize
+    raw: usize
+    filtered: usize
+    scratch: usize
+    first: usize
+    count: usize
+    width: usize
+    stride: usize
+    alpha: bool
+}
+
+// The band's rows as straight (not premultiplied) RGB(A) bytes.
+fn straighten(band: *Band) -> void {
+    var pixels: [*]const u32 = undefined
+    var raw: [*]u8 = undefined
+    unsafe {
+        pixels = @ptrFromInt([*]const u32, band.*.pixels)
+        raw = @ptrFromInt([*]u8, band.*.raw)
+    }
+    const alpha = band.*.alpha
+    const width = band.*.width
     const pixel_bytes: usize = if alpha { 4 } else { 3 }
     const row_bytes = width * pixel_bytes
-    const raw_length = height * row_bytes
-    const filtered_length = height * (row_bytes + 1)
-    const deflate_capacity = flate.compressBound(filtered_length, flate.Format.zlib)
-    const file_capacity = deflate_capacity + 128
-    const total = raw_length + filtered_length + file_capacity + row_bytes
-    const memory = allocator.alloc(total, 16)
-    if memory == null { return false }
-    const base = memory.?
-    var raw: [*]u8 = undefined
-    var filtered: [*]u8 = undefined
-    var file: [*]u8 = undefined
-    var scratch: [*]u8 = undefined
-    unsafe {
-        raw = base
-        filtered = base + raw_length
-        scratch = base + raw_length + filtered_length
-        file = base + raw_length + filtered_length + row_bytes
-    }
-    // Straight (not premultiplied) RGB(A) bytes.
-    var y: usize = 0
-    while y < height {
+    var y = band.*.first
+    while y < band.*.first + band.*.count {
         var x: usize = 0
         while x < width {
-            const pixel = pixels[y * stride + x]
+            const pixel = pixels[y * band.*.stride + x]
             const a = pixel >> 24
             var red = (pixel >> 16) & 255
             var green = (pixel >> 8) & 255
@@ -712,9 +718,24 @@ pub fn saveFile(path: [*]const u8, pixels: [*]const u32, width: usize, height: u
         }
         y += 1
     }
-    // Each row with the filter that leaves the least.
-    y = 0
-    while y < height {
+}
+
+// Each of the band's rows with the filter that leaves the least. (A row
+// is filtered against the one above it as it was, which may be another
+// band's: the straight bytes are all there before any is filtered.)
+fn filterBand(band: *Band) -> void {
+    var raw: [*]const u8 = undefined
+    var filtered: [*]u8 = undefined
+    var scratch: [*]u8 = undefined
+    unsafe {
+        raw = @ptrFromInt([*]const u8, band.*.raw)
+        filtered = @ptrFromInt([*]u8, band.*.filtered)
+        scratch = @ptrFromInt([*]u8, band.*.scratch)
+    }
+    const pixel_bytes: usize = if band.*.alpha { 4 } else { 3 }
+    const row_bytes = band.*.width * pixel_bytes
+    var y = band.*.first
+    while y < band.*.first + band.*.count {
         var best_filter: u32 = 0
         var best_sum: usize = 0
         var filter: u32 = 0
@@ -734,6 +755,61 @@ pub fn saveFile(path: [*]const u8, pixels: [*]const u32, width: usize, height: u
         _ = filterRow(raw, y, row_bytes, pixel_bytes, best_filter, target)
         y += 1
     }
+}
+
+// Writes `pixels` (premultiplied 0xAARRGGBB, rows `stride` words apart) as
+// a PNG at `path`: RGBA, or RGB when `alpha` is false. False when memory or
+// the file failed. A picture of more than a block of std.flate.blocks
+// (131072 bytes) is made ready, filtered and compressed by tasks, BAND_ROWS
+// rows and a block at a time; its bytes do not depend on how many threads
+// there are. A smaller one is written in the calling thread, as before.
+pub fn saveFile(path: [*]const u8, pixels: [*]const u32, width: usize, height: usize, stride: usize, alpha: bool, allocator: Allocator) -> bool {
+    if width == 0 || height == 0 { return false }
+    const pixel_bytes: usize = if alpha { 4 } else { 3 }
+    const row_bytes = width * pixel_bytes
+    const raw_length = height * row_bytes
+    const filtered_length = height * (row_bytes + 1)
+    const deflate_capacity = blocks.compressBound(filtered_length, flate.Format.zlib)
+    const file_capacity = deflate_capacity + 128
+    const count = (height + BAND_ROWS - 1) / BAND_ROWS
+    const bands_length = (count * @sizeOf(Band) + 15) & ~@intCast(usize, 15)
+    const total = bands_length + raw_length + filtered_length + file_capacity + count * row_bytes
+    const memory = allocator.alloc(total, 16)
+    if memory == null { return false }
+    const base = memory.?
+    var bands: [*]Band = undefined
+    var raw: [*]u8 = undefined
+    var filtered: [*]u8 = undefined
+    var file: [*]u8 = undefined
+    var scratch: [*]u8 = undefined
+    unsafe {
+        bands = @ptrCast([*]Band, base)
+        raw = base + bands_length
+        filtered = raw + raw_length
+        scratch = filtered + filtered_length
+        file = scratch + count * row_bytes
+    }
+    var index: usize = 0
+    while index < count {
+        const first = index * BAND_ROWS
+        bands[index] = Band.{ .pixels = @intFromPtr(pixels), .raw = @intFromPtr(raw), .filtered = @intFromPtr(filtered), .scratch = @intFromPtr(scratch) + index * row_bytes, .first = first, .count = if height - first < BAND_ROWS { height - first } else { BAND_ROWS }, .width = width, .stride = stride, .alpha = alpha }
+        index += 1
+    }
+    if filtered_length > blocks.BLOCK {
+        task.parallel_for(bands[0..count]) |band| { straighten(band) }
+        task.parallel_for(bands[0..count]) |band| { filterBand(band) }
+    } else {
+        index = 0
+        while index < count {
+            straighten(&bands[index])
+            index += 1
+        }
+        index = 0
+        while index < count {
+            filterBand(&bands[index])
+            index += 1
+        }
+    }
     // Signature, IHDR.
     const signature = [8]u8{ 137, 80, 78, 71, 13, 10, 26, 10 }
     var at: usize = 0
@@ -751,7 +827,7 @@ pub fn saveFile(path: [*]const u8, pixels: [*]const u32, width: usize, height: u
     at = sealChunk(file, 8, "IHDR", 13)
     // IDAT: a zlib stream.
     const data_start = at + 8
-    const data_length = flate.compress(filtered, filtered_length, file + data_start, deflate_capacity, 6, flate.Format.zlib, allocator)
+    const data_length = blocks.compress(filtered, filtered_length, file + data_start, deflate_capacity, 6, flate.Format.zlib, allocator)
     if data_length == 0 {
         allocator.free(base, total, 16)
         return false
