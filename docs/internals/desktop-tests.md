@@ -419,6 +419,57 @@ in which no step of the page (a question, a choice, a look) may take over
 100 ms, after whose first second the page says that there is no MLXIPC,
 and after which the list is there again.
 
+## Work beside the window
+
+Two places of the desktop's programs that stood their window still are
+done by tasks of `std.task` beside the loop, and each has a test that
+stands in for the loop (it waits on the works and takes what was posted,
+as a window does for `EVENT_WORK`).
+
+`tests/1050_nebula_jobs_runtime.mlx`: Nebula's files
+(`projects/nebula/app/jobs.mlx`). A save returns at once and writes a
+copy of the document as it was when it was asked for
+(`projects/nebula/core/snapshot.mlx`: the layers' maps of tiles, no
+pixels), also when the layer is painted over meanwhile; a place that
+cannot be written and a save that is cancelled leave the file that was
+there and no `NAME.new` beside it; the same file asked for twice before
+it began is written once, from the newer copy; an autosave gives way to
+a save; a file is read into an image of its own, a broken and a missing
+one say what reading them in place says; a reading given up tells its
+asker at once and the next file is read after it; the end of the program
+waits for the file being written, and no tile is left of the copies.
+
+`tests/1052_nebula_file_actions_beside_runtime.mlx`: the File menu over
+those tasks, played with scripts (`projects/nebula/actions/file.mlx`).
+Save returns before the file is there and the status line says so; the
+file gets the picture as it was when Save was asked, and a document
+painted on meanwhile still counts as changed. Close while the file is
+written closes nothing and says that the document closes once it is
+saved: it does when the file is there, the Save / Discard / Cancel
+question comes instead when it was painted on since, and a file that
+could not be written brings its dialog and keeps the document. Quit
+waits for the file the same way. Save twice in a row writes the newer
+picture; a cancelled save leaves the file as it was and says "Not
+saved". Open returns at once and the document comes when the file is
+read; a damaged file brings the dialog it always brought, a cancelled
+opening says "Not opened", the same file asked twice is opened once.
+
+`tests/1051_app_icons_beside_runtime.mlx`: the launcher's icons
+(`projects/desktop/shared/app_icons.mlx`), over a data directory the test
+makes under `/tmp`. Nothing is read in the call that asks for the icons;
+each comes as it is made, the very pixels `apps.loadIcon` gives in place;
+an entry whose icon is no picture, or names no file, keeps its letter and
+is not asked for again. Asked again after the list was read anew, every
+icon comes from the cache (`$XDG_CACHE_HOME/mlx/icons`) and none from its
+file; an icon file that changed is made anew while the others still come
+from the cache; cache files cut short are not believed; of two askings in
+a row the newer one's icons are the list's.
+
+All three are in `tests/run_std_modules.sh`. Nebula's own tests
+(`projects/nebula/test.sh`) run the File menu through the same tasks: a
+program without a window waits for each file, so a script goes on with
+the file written.
+
 ## Running them
 
 Three scripts compile and run most of this page's tests, named here by their

@@ -30,9 +30,16 @@
 // of the person's choice; its autosave goes when it is saved or closed),
 // Discard removes them, Later (and Escape) leaves them for the next start.
 //
-// Not done: an autosave written while the program is busy in another way
-// (it is written in the loop's turn, the window waits for it); keeping
-// several generations of one document.
+// An autosave is written beside the window (app/jobs.mlx): tick() has a
+// copy of the document taken (the layers' maps of tiles, no pixels) and
+// a task writes the copy, whole or not at all, while the person paints
+// on. It holds the document as it was when the copy was taken. A save or
+// an export asked for meanwhile stops it (it is due again at once and
+// written when they are done); an autosave is not begun while a file a
+// person asked for is written or waits.
+//
+// Not done: recovering reads the autosaves in the dialog's turn (the
+// window waits for each); keeping several generations of one document.
 const std = @import("std")
 const ui = @import("std.ui")
 const xdg = @import("std.xdg")
@@ -41,6 +48,7 @@ const api = @import("./api.mlx")
 const documents = @import("./documents.mlx")
 const settings = @import("./settings.mlx")
 const shell_module = @import("./shell.mlx")
+const jobs = @import("./jobs.mlx")
 const image_module = @import("../core/image.mlx")
 const history_module = @import("../core/history.mlx")
 const formats = @import("../io/formats.mlx")
@@ -111,6 +119,9 @@ const Store = struct {
     line: [512]u8
     // The note said when a flat picture was written (once a run).
     flatSaid: bool
+    // Whether the autosave whose task ended last was written (what
+    // write() says without a window).
+    wrote: bool
     labels: [3][]const u8
 }
 
@@ -273,8 +284,77 @@ fn writeName(app: *App, store: *Store, entry: *Entry, doc: *Document) -> bool {
     return std.fs.replaceFile(into, line, length, 384)
 }
 
-// Writes the document's autosave now. False when it could not be written
-// (the status bar says why).
+// What the task that wrote an autosave ended with (app/jobs.mlx), on the
+// window's thread: the entry holds it from here, or the status bar says
+// why it does not.
+fn written(app: *App, done: *const jobs.Done) -> void {
+    const store = storeOf(app)
+    if store == null { return }
+    const s = store.?
+    s.*.wrote = false
+    var entry: ?*Entry = null
+    var doc: ?*Document = null
+    var index: usize = 0
+    while index < app.*.count {
+        if app.*.documents[index] != null && @intFromPtr(app.*.documents[index].?) == done.*.doc {
+            doc = app.*.documents[index]
+            entry = entryOf(s, doc.?)
+        }
+        index += 1
+    }
+    // Stopped, for a file the person asked for (or the program ends):
+    // what waited still waits, tick() asks again.
+    if done.*.status == formats.Status.cancelled { return }
+    if done.*.status != formats.Status.ok {
+        // (Tried again an interval later, not every second.)
+        if entry != null { entry.?.*.since = if shell_module.now(app.*.shell) > 0 { shell_module.now(app.*.shell) } else { 1 } }
+        api.sayWith(app, state.tr(app, "Autosave failed: ", "Automatisch sichern misslungen: "), formats.message(done.*.status, app.*.german), true)
+        return
+    }
+    // The document was saved or closed while its autosave was written
+    // (forget() took its entry): the file just made goes after it.
+    if entry == null || doc == null || !std.text.same(idOf(entry.?), idIn(done.*.path)) {
+        const gone: [*]u8 = &s.*.other
+        const length = std.text.append(gone, 0, PATH - 1, done.*.path)
+        gone[length] = 0
+        _ = std.fs.delete(gone)
+        return
+    }
+    const format = done.*.format
+    // A file of the other kind from before goes.
+    if entry.?.*.written && entry.?.*.format != format {
+        const old: [*]u8 = &s.*.other
+        if fileOf(app, s, idOf(entry.?), extensionOf(entry.?.*.format), old) > 0 { _ = std.fs.delete(old) }
+    }
+    _ = writeName(app, s, entry.?, doc.?)
+    entry.?.*.written = true
+    entry.?.*.format = format
+    // What it holds is the document as it was when the copy was taken:
+    // what was painted since is the next autosave's.
+    entry.?.*.position = done.*.position
+    entry.?.*.since = 0
+    s.*.wrote = true
+    if format == formats.PNG && done.*.layered && !s.*.flatSaid {
+        s.*.flatSaid = true
+        api.sayWith(app, state.tr(app, "Autosaved as a flat picture (no layered format can be written yet): ", "Automatisch als flaches Bild gesichert (noch kann kein Format mit Ebenen geschrieben werden): "), documents.nameOf(doc.?), false)
+    }
+}
+
+// The id in an autosave's path (FOLDER/ID.EXTENSION).
+fn idIn(path: []const u8) -> []const u8 {
+    var start = path.length
+    while start > 0 && path[start - 1] != 47 { start -= 1 }
+    var end = path.length
+    while end > start && path[end - 1] != 46 { end -= 1 }
+    if end > start { end -= 1 } else { end = path.length }
+    return path[start..end]
+}
+
+// Has the document's autosave written, from a copy of the document as it
+// is now, by a task beside the window (app/jobs.mlx: the window goes on;
+// the end comes to written() above). False when it could not be asked
+// for (the status bar says why); without a window the file is written
+// when this returns, and false also says it could not be.
 pub fn write(app: *App, doc: *Document) -> bool {
     const store = storeOf(app)
     if store == null { return false }
@@ -290,30 +370,19 @@ pub fn write(app: *App, doc: *Document) -> bool {
     const into: [*]u8 = &s.*.path
     const length = fileOf(app, s, idOf(entry.?), extensionOf(format), into)
     if length == 0 { return false }
-    var options = formats.saveOptions()
-    options.level = 1
+    var request = jobs.writing(jobs.AUTOSAVE, doc, into[0..length], format)
+    request.options.level = 1
     // (A copy for this program to recover from: the picture of the whole,
     // a second PNG as large as the image, is not in it.)
-    options.composite = false
-    const status = formats.save(doc.*.image, into[0..length], format, &options)
-    if status != formats.Status.ok {
-        api.sayWith(app, state.tr(app, "Autosave failed: ", "Automatisch sichern misslungen: "), formats.message(status, app.*.german), true)
+    request.options.composite = false
+    request.then = written
+    s.*.wrote = false
+    if !jobs.write(app, &request) {
+        api.sayWith(app, state.tr(app, "Autosave failed: ", "Automatisch sichern misslungen: "), formats.message(formats.Status.noMemory, app.*.german), true)
         return false
     }
-    // A file of the other kind from before goes.
-    if entry.?.*.written && entry.?.*.format != format {
-        const old: [*]u8 = &s.*.other
-        if fileOf(app, s, idOf(entry.?), extensionOf(entry.?.*.format), old) > 0 { _ = std.fs.delete(old) }
-    }
-    _ = writeName(app, s, entry.?, doc)
-    entry.?.*.written = true
-    entry.?.*.format = format
-    entry.?.*.position = @intCast(u64, history_module.position(doc.*.image.*.history))
-    entry.?.*.since = 0
-    if format == formats.PNG && image_module.nodeCount(doc.*.image) > 1 && !s.*.flatSaid {
-        s.*.flatSaid = true
-        api.sayWith(app, state.tr(app, "Autosaved as a flat picture (no layered format can be written yet): ", "Automatisch als flaches Bild gesichert (noch kann kein Format mit Ebenen geschrieben werden): "), documents.nameOf(doc), false)
-    }
+    // (Without a window the task has ended and written() has run.)
+    if shell_module.isHeadless(app.*.shell) && !jobs.has(app, jobs.AUTOSAVE, @intFromPtr(doc)) { return s.*.wrote }
     return true
 }
 
@@ -386,8 +455,11 @@ pub fn tick(app: *App) -> void {
             entry.?.*.since = if now > 0 { now } else { 1 }
             continue
         }
-        // (Failed: tried again an interval later, not every second.)
-        if now >= entry.?.*.since && now - entry.?.*.since >= interval && !write(app, doc.?) { entry.?.*.since = if now > 0 { now } else { 1 } }
+        // Due: written by a task, from a copy taken now, once nothing a
+        // person asked to be written runs or waits (one file is written
+        // at a time, and theirs go first). (Not asked for: tried again
+        // an interval later, not every second.)
+        if now >= entry.?.*.since && now - entry.?.*.since >= interval && jobs.idle(app) && !write(app, doc.?) { entry.?.*.since = if now > 0 { now } else { 1 } }
     }
 }
 

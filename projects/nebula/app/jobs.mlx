@@ -1,0 +1,809 @@
+// nebula app: the work beside the window: a file is written, and a file
+// is read, by a task (std.task) while the window's loop goes on, so that
+// a person paints on while a large picture is saved.
+//
+//     var request = jobs.writing(jobs.SAVE, doc, path, format)   // then set what differs
+//     request.then = saved
+//     if !jobs.write(app, &request) { ... no memory, or too much waits ... }
+//     ...
+//     fn saved(app: *App, done: *const jobs.Done) -> void { ... done.*.status ... }
+//
+//     if !jobs.read(app, jobs.OPEN, 0, path, opened) { ... }
+//     fn opened(app: *App, done: *const jobs.Done) -> void { ... done.*.image ... }
+//
+// Writing. write() takes a copy of the document's image as it is at that
+// moment (core/snapshot.mlx: the layers' maps of tiles, no pixels; a tile
+// painted on afterwards is one tile more while the copy lives) and the
+// history's position with it: what is written is the document as it was
+// when the person asked, and `done.position` is what the document counts
+// as saved at afterwards, so that what was painted meanwhile is still a
+// change. The task writes the copy with io/formats.mlx's save(), which
+// writes "PATH.new" and puts it in the file's place: the file is whole,
+// the old one or the new one, also when the disk fills up, the task is
+// stopped or the program ends. One file is written at a time, in the
+// order asked. A save or an export asked for while an autosave is
+// written stops the autosave (it is written again when its time comes);
+// an autosave is not begun while anything waits. A save asked for again
+// before the first one of the same file began replaces it: the newer
+// copy holds all of the older.
+//
+// Reading. read() reads a file into an image of its own, which comes
+// back as `done.image`, the receiver's from there. One file is read at
+// a time.
+//
+// Results come back on the window's thread: the loop calls worked() for
+// std.ui's EVENT_WORK (attend() asked for it), which takes what the
+// tasks ended with, calls each request's `then`, and starts what waits.
+// Without a window (a script, a test) there is no loop to come back to:
+// write() and read() wait for the task there and `then` has run when
+// they return, so a script goes on with the file written, as before
+// (unless the program stands in for the loop itself: drive()).
+//
+// What a person sees (ui/statusbar.mlx asks note() and draws a Cancel
+// beside it): "Saving NAME… 40 %" while a file is written, "Opening
+// NAME…" while one is read. cancel() stops what the note names: a
+// writer between two bands of rows (io/progress.mlx), with nothing
+// written in the file's place; a reading is given up at once (its task
+// ends where it is, between reading the bytes and taking them apart, or
+// after: its image is dropped unseen). `then` hears Status.cancelled.
+//
+// At the end of the program finish() waits for the files still being
+// written or waiting to be: what a person asked to be saved is saved
+// before the program goes. An autosave and a reading are stopped.
+//
+// The tasks' places are variables of the program (it has one window),
+// not a part of the App: a struct that holds a place of work is held to
+// the ownership rules in every function that touches it.
+//
+// Not done: a reading is not stopped while a format takes the bytes
+// apart (the decoders ask nobody); two files written at once.
+const std = @import("std")
+const task = @import("std.task")
+const owned = @import("std.owned")
+const shared = @import("std.shared")
+const work = @import("std.ui.work")
+const state = @import("./state.mlx")
+const api = @import("./api.mlx")
+const shell_module = @import("./shell.mlx")
+const image_module = @import("../core/image.mlx")
+const history_module = @import("../core/history.mlx")
+const snapshot = @import("../core/snapshot.mlx")
+const scratch = @import("../core/scratch.mlx")
+const assistants = @import("../core/assistants.mlx")
+const formats = @import("../io/formats.mlx")
+const ora = @import("../io/ora.mlx")
+const progress = @import("../io/progress.mlx")
+const text_io = @import("../io/text.mlx")
+
+pub const App = state.App
+pub const Document = state.Document
+const Image = image_module.Image
+
+// What a job is.
+pub const SAVE: u8 = 1
+pub const EXPORT: u8 = 2
+pub const AUTOSAVE: u8 = 3
+pub const OPEN: u8 = 4
+pub const REVERT: u8 = 5
+
+// How a job ended, for the one who asked (`then`). `path` is good for
+// the call alone.
+pub const Done = struct {
+    kind: u8
+    // The document it was for (its address; it may be closed since) and
+    // the asker's own number.
+    doc: usize
+    tag: usize
+    path: []const u8
+    format: u16
+    status: formats.Status
+    // Writing: the format does not keep all of the image; the image had
+    // more than one layer when it was copied; where its history stood.
+    lossy: bool
+    layered: bool
+    position: u64
+    // Reading: not all of the file could be read; the image read (with
+    // Status.ok), the receiver's from here.
+    skipped: bool
+    image: ?*Image
+}
+
+pub const Then = fn(app: *App, done: *const Done) -> void
+
+// A file to write: what writing() fills in, changed by the asker where
+// it differs.
+pub const Write = struct {
+    kind: u8
+    doc: *Document
+    path: []const u8
+    format: u16
+    options: formats.SaveOptions
+    // The file that is there is kept as "PATH~" first.
+    backup: bool
+    // The painting assistants' text to write with the image ("": none).
+    assistants: []const u8
+    tag: usize
+    then: ?Then
+}
+
+pub fn writing(kind: u8, doc: *Document, path: []const u8, format: u16) -> Write {
+    return Write.{ .kind = kind, .doc = doc, .path = path, .format = format, .options = formats.saveOptions(), .backup = false, .assistants = "", .tag = 0, .then = null }
+}
+
+const SLOT: usize = state.SLOT_ACTIONS + 11
+const JOBS: usize = 8
+const NONE: usize = 18446744073709551615
+const PATH: usize = 4096
+
+const FREE: u8 = 0
+const WAITING: u8 = 1
+const RUNNING: u8 = 2
+// Running, and nobody wants its end any more.
+const DROPPED: u8 = 3
+
+// The cells of io/progress.mlx the two tasks count into.
+const CELL_WRITE: usize = 0
+const CELL_READ: usize = 1
+
+const Job = struct {
+    kind: u8
+    stage: u8
+    doc: usize
+    tag: usize
+    // The order asked in.
+    serial: u64
+    // Writing: the copy's image while the job waits (the task has it
+    // once it runs: 0), and what Done says of it.
+    image: usize
+    format: u16
+    options: formats.SaveOptions
+    backup: bool
+    layered: bool
+    position: u64
+    then: ?Then
+    path: [4096]u8
+    pathLength: usize
+}
+
+const Queue = struct {
+    jobs: [8]Job
+    serial: u64
+    // The jobs the two tasks run (NONE: the task's place is idle).
+    writes: usize
+    reads: usize
+    // The percent the note said last (what changed() compares).
+    said: u32
+    // finish() ran: nothing is begun any more.
+    over: bool
+    // Without a window: the asker looks after the tasks itself (drive()).
+    driven: bool
+    // What the running tasks posted and take() took, kept until their
+    // end is taken (a value comes before the end does, and may come in
+    // an earlier turn of the loop). The image read: its address, 0 none.
+    wrote: u32
+    wroteLossy: bool
+    readStatus: u32
+    readFormat: u16
+    readSkipped: bool
+    readImage: usize
+}
+
+// What a writing task ends with.
+const Written = struct {
+    status: u32
+    lossy: bool
+}
+
+// What a reading task ends with: the image in a Copy (none unless the
+// status is ok).
+const Read = @noncopy(struct {
+    status: u32
+    format: u16
+    skipped: bool
+    copy: snapshot.Copy
+    pub fn deinit(self: *Self) -> void {
+        self.*.copy.deinit()
+    }
+})
+
+const Beside = struct {
+    works: task.Works
+    writer: task.Work(Written)
+    reader: task.Work(Read)
+}
+
+var beside: Beside = Beside.{ .works = task.Works.init(), .writer = task.Work(Written).init(), .reader = task.Work(Read).init() }
+
+fn queueOf(app: *App) -> ?*Queue {
+    const fresh = !state.hasSlot(app, SLOT)
+    const memory = state.slot(app, SLOT, @sizeOf(Queue))
+    if memory == null { return null }
+    const queue: *Queue = unsafe { @ptrCast(*Queue, memory.?) }
+    if fresh {
+        queue.*.writes = NONE
+        queue.*.reads = NONE
+    }
+    return queue
+}
+
+fn pathOf(job: *const Job) -> []const u8 {
+    const bytes: [*]const u8 = &job.*.path
+    return bytes[0..job.*.pathLength]
+}
+
+fn isWrite(kind: u8) -> bool { return kind == SAVE || kind == EXPORT || kind == AUTOSAVE }
+
+// ---------------------------------------------------------------------------
+// The tasks
+
+fn addByte(bytes: *owned.List(u8), byte: u8) -> bool {
+    const appended: shared.AllocError!void = bytes.*.append(byte)
+    match appended {
+        shared.AllocError.OutOfMemory => { return false }
+        else => { return true }
+    }
+}
+
+// `text` as bytes a task may own. False without memory.
+fn ownedText(text: []const u8, into: *owned.List(u8)) -> bool {
+    for byte in text {
+        if !addByte(into, byte) { return false }
+    }
+    return true
+}
+
+// The file at `path` copied to "PATH~" (the setting keep_backup). False
+// when there was one and it could not be copied (then it is not
+// overwritten either).
+fn keepBackup(path: []const u8) -> bool {
+    const allocator = std.heap.allocator()
+    if !text_io.exists(allocator, path) { return true }
+    const name = allocator.alloc(path.length + 1, 1)
+    if name == null { return false }
+    var length = std.text.append(name.?, 0, path.length + 1, path)
+    length = std.text.appendByte(name.?, length, path.length + 1, 126)
+    var contents: text_io.Contents = undefined
+    var kept = false
+    if text_io.readFile(allocator, path, &contents) == text_io.FileStatus.ok {
+        kept = text_io.writeFile(allocator, name.?[0..length], contents.bytes[0..contents.length])
+        text_io.freeFile(&contents)
+    }
+    allocator.free(name.?, path.length + 1, 1)
+    return kept
+}
+
+// A task works with the bytes of its path in memory of its own (`length
+// + 1` bytes of the heap, filled byte by byte): the formats keep a path
+// while they work (io/text.mlx holds the open file's name in a record),
+// which a borrow of the list that was moved into the task may not be.
+fn fill(room: [*]u8, path: *const owned.List(u8)) -> void {
+    var index: usize = 0
+    for byte in path.*.items() {
+        room[index] = byte
+        index += 1
+    }
+    room[index] = 0
+}
+
+// In a task: the copy written as the file at `path`. The copy ends with
+// the task, on its thread.
+fn writeFile(copy: *snapshot.Copy, path: *const owned.List(u8), format: u16, options: formats.SaveOptions, backup: bool) -> !Written {
+    const image = snapshot.imageAt(copy.place())
+    const length = path.*.items().length
+    const room = std.heap.allocator().alloc(length + 1, 1)
+    if room == null { return Written.{ .status = @intCast(u32, @intFromEnum(formats.Status.noMemory)), .lossy = false } }
+    fill(room.?, path)
+    const written = writeAt(image, room.?[0..length], format, &options, backup)
+    std.heap.allocator().free(room.?, length + 1, 1)
+    return written
+}
+
+fn writeAt(image: *Image, where: []const u8, format: u16, options: *const formats.SaveOptions, backup: bool) -> Written {
+    if backup && !keepBackup(where) { return Written.{ .status = @intCast(u32, @intFromEnum(formats.Status.cannotWrite)), .lossy = false } }
+    // (The last report: what a layered format does not keep, io/ora.mlx.)
+    ora.forgetLast()
+    progress.begin(CELL_WRITE, formats.expectedRows(image, format, options))
+    const status = formats.save(image, where, format, options)
+    progress.end()
+    const lossy = ora.last().*.lossy
+    // (What this thread took to compose with goes back: the thread is
+    // the pool's, and may not write a picture again for long.)
+    scratch.trimCommon()
+    return Written.{ .status = @intCast(u32, @intFromEnum(status)), .lossy = lossy }
+}
+
+// In a task: the file at `path` read into an image of its own.
+fn readFile(path: *const owned.List(u8)) -> !Read {
+    var result: formats.LoadResult = undefined
+    const length = path.*.items().length
+    const room = std.heap.allocator().alloc(length + 1, 1)
+    if room == null { return Read.{ .status = @intCast(u32, @intFromEnum(formats.Status.noMemory)), .format = formats.NONE, .skipped = false, .copy = snapshot.none() } }
+    fill(room.?, path)
+    ora.forgetLast()
+    progress.begin(CELL_READ, 1)
+    const status = formats.load(std.heap.allocator(), room.?[0..length], &result)
+    progress.end()
+    std.heap.allocator().free(room.?, length + 1, 1)
+    const skipped = ora.last().*.skipped
+    scratch.trimCommon()
+    if status != formats.Status.ok || result.image == null { return Read.{ .status = @intCast(u32, @intFromEnum(status)), .format = formats.NONE, .skipped = skipped, .copy = snapshot.none() } }
+    return Read.{ .status = @intCast(u32, @intFromEnum(status)), .format = result.format, .skipped = skipped, .copy = snapshot.own(result.image.?) }
+}
+
+fn statusOf(number: u32) -> formats.Status {
+    return @enumFromInt(formats.Status, @intCast(u8, number))
+}
+
+// ---------------------------------------------------------------------------
+// The queue
+
+// The waiting job asked first, of those that write (or those that read);
+// NONE: none waits.
+fn nextOf(queue: *Queue, writes: bool) -> usize {
+    var found: usize = NONE
+    var index: usize = 0
+    while index < JOBS {
+        const job = &queue.*.jobs[index]
+        if job.*.stage == WAITING && isWrite(job.*.kind) == writes && (found == NONE || job.*.serial < queue.*.jobs[found].serial) { found = index }
+        index += 1
+    }
+    return found
+}
+
+fn freeJob(queue: *Queue) -> usize {
+    var index: usize = 0
+    while index < JOBS {
+        if queue.*.jobs[index].stage == FREE { return index }
+        index += 1
+    }
+    return NONE
+}
+
+// The copy a waiting job has goes (the job is given up).
+fn dropCopy(job: *Job) -> void {
+    if job.*.image == 0 { return }
+    var copy = snapshot.own(snapshot.imageAt(job.*.image))
+    job.*.image = 0
+    copy.deinit()
+}
+
+// Tells the asker how `job` ended and frees its place.
+fn tell(app: *App, queue: *Queue, index: usize, status: formats.Status, lossy: bool, skipped: bool, image: ?*Image) -> void {
+    const job = &queue.*.jobs[index]
+    // (A copy of the job: `then` may ask for the next one, which may
+    // take this place.)
+    const memory = app.*.allocator.alloc(@sizeOf(Job), 16)
+    job.*.stage = FREE
+    if memory == null {
+        if image != null {
+            assistants.dropText(image.?.*.number)
+            image_module.destroy(image.?)
+        }
+        return
+    }
+    const kept: *Job = unsafe { @ptrCast(*Job, memory.?) }
+    kept.* = job.*
+    const done = Done.{ .kind = kept.*.kind, .doc = kept.*.doc, .tag = kept.*.tag, .path = pathOf(kept), .format = kept.*.format, .status = status, .lossy = lossy, .layered = kept.*.layered, .position = kept.*.position, .skipped = skipped, .image = image }
+    if kept.*.then != null {
+        kept.*.then.?(app, &done)
+    } else if image != null {
+        assistants.dropText(image.?.*.number)
+        image_module.destroy(image.?)
+    }
+    app.*.allocator.free(memory.?, @sizeOf(Job), 16)
+}
+
+// Starts what waits where a task's place is idle.
+fn start(app: *App, queue: *Queue) -> void {
+    if queue.*.over { return }
+    while queue.*.writes == NONE {
+        const index = nextOf(queue, true)
+        if index == NONE { break }
+        const job = &queue.*.jobs[index]
+        var path = owned.List(u8).init(shared.heap)
+        if !ownedText(pathOf(job), &path) {
+            dropCopy(job)
+            tell(app, queue, index, formats.Status.noMemory, false, false, null)
+            continue
+        }
+        var copy = snapshot.own(snapshot.imageAt(job.*.image))
+        job.*.image = 0
+        job.*.stage = RUNNING
+        queue.*.writes = index
+        queue.*.said = 0
+        // (A task that fails ends with nothing: it was cancelled.)
+        queue.*.wrote = @intCast(u32, @intFromEnum(formats.Status.cancelled))
+        queue.*.wroteLossy = false
+        progress.clear(CELL_WRITE)
+        const format = job.*.format
+        const options = job.*.options
+        const backup = job.*.backup
+        beside.writer.spawn(&beside.works) { return try writeFile(&copy, &path, format, options, backup) }
+    }
+    while queue.*.reads == NONE {
+        const index = nextOf(queue, false)
+        if index == NONE { break }
+        const job = &queue.*.jobs[index]
+        var path = owned.List(u8).init(shared.heap)
+        if !ownedText(pathOf(job), &path) {
+            tell(app, queue, index, formats.Status.noMemory, false, false, null)
+            continue
+        }
+        job.*.stage = RUNNING
+        queue.*.reads = index
+        queue.*.readStatus = @intCast(u32, @intFromEnum(formats.Status.cancelled))
+        queue.*.readFormat = formats.NONE
+        queue.*.readSkipped = false
+        queue.*.readImage = 0
+        progress.clear(CELL_READ)
+        beside.reader.spawn(&beside.works) { return try readFile(&path) }
+    }
+}
+
+// What the tasks ended with since it was asked last: each asker is told,
+// and what waits is started. Whether anything ended.
+fn take(app: *App, queue: *Queue) -> bool {
+    var ended = false
+    while beside.writer.has() {
+        const written = beside.writer.take()
+        if queue.*.writes != NONE {
+            queue.*.wrote = written.status
+            queue.*.wroteLossy = written.lossy
+        }
+    }
+    if beside.writer.takeEnd() && queue.*.writes != NONE {
+        const index = queue.*.writes
+        queue.*.writes = NONE
+        ended = true
+        tell(app, queue, index, statusOf(queue.*.wrote), queue.*.wroteLossy, false, null)
+    }
+    while beside.reader.has() {
+        var read = beside.reader.take()
+        const image = read.copy.give()
+        if queue.*.reads == NONE {
+            if image != 0 { dropImage(image) }
+        } else {
+            if queue.*.readImage != 0 { dropImage(queue.*.readImage) }
+            queue.*.readStatus = read.status
+            queue.*.readFormat = read.format
+            queue.*.readSkipped = read.skipped
+            queue.*.readImage = image
+        }
+        read.deinit()
+    }
+    if beside.reader.takeEnd() && queue.*.reads != NONE {
+        const index = queue.*.reads
+        queue.*.reads = NONE
+        ended = true
+        const job = &queue.*.jobs[index]
+        const image = queue.*.readImage
+        queue.*.readImage = 0
+        if job.*.stage == DROPPED {
+            // (Given up: the asker heard so then.)
+            if image != 0 { dropImage(image) }
+            job.*.stage = FREE
+        } else {
+            job.*.format = queue.*.readFormat
+            var got: ?*Image = null
+            if image != 0 { got = snapshot.imageAt(image) }
+            tell(app, queue, index, statusOf(queue.*.readStatus), false, queue.*.readSkipped, got)
+        }
+    }
+    start(app, queue)
+    return ended
+}
+
+fn dropImage(address: usize) -> void {
+    var copy = snapshot.own(snapshot.imageAt(address))
+    copy.deinit()
+}
+
+fn running(queue: *Queue) -> bool {
+    return queue.*.writes != NONE || queue.*.reads != NONE
+}
+
+// Waits until nothing runs and nothing waits (each asker told).
+fn settle(app: *App, queue: *Queue) -> void {
+    start(app, queue)
+    while running(queue) {
+        _ = beside.works.wait(-1)
+        _ = take(app, queue)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Asking
+
+// Asks for the file of `request` to be written (see the header). False
+// when it cannot be asked for (no memory for the copy, the path too
+// long, too many files waiting): nothing is written and `then` is not
+// called.
+pub fn write(app: *App, request: *const Write) -> bool {
+    const queue = queueOf(app)
+    if queue == null || queue.?.*.over || request.*.path.length == 0 || request.*.path.length >= PATH { return false }
+    const q = queue.?
+    const doc = request.*.doc
+    const image = doc.*.image
+    var index: usize = NONE
+    // The same file asked for again before it was begun: the newer copy
+    // takes the older one's place (and its turn).
+    var at: usize = 0
+    while at < JOBS {
+        const job = &q.*.jobs[at]
+        if job.*.stage == WAITING && job.*.kind == request.*.kind && request.*.kind != EXPORT && job.*.doc == @intFromPtr(doc) && std.text.same(pathOf(job), request.*.path) { index = at }
+        at += 1
+    }
+    const replaces = index != NONE
+    if !replaces { index = freeJob(q) }
+    if index == NONE { return false }
+    const taken = snapshot.take(image)
+    if taken == null { return false }
+    // (The assistants' text is kept by an image's number: the copy's.)
+    if request.*.assistants.length > 0 { _ = assistants.holdText(app.*.allocator, taken.?.*.number, request.*.assistants) }
+    const job = &q.*.jobs[index]
+    if replaces {
+        dropCopy(job)
+        // (The older asker hears nothing more: the newer one's end is
+        // the end of both.)
+    } else {
+        q.*.serial += 1
+        job.*.serial = q.*.serial
+    }
+    job.*.kind = request.*.kind
+    job.*.stage = WAITING
+    job.*.doc = @intFromPtr(doc)
+    job.*.tag = request.*.tag
+    job.*.image = @intFromPtr(taken.?)
+    job.*.format = request.*.format
+    job.*.options = request.*.options
+    job.*.backup = request.*.backup
+    job.*.layered = image_module.nodeCount(image) > 1
+    job.*.position = @intCast(u64, history_module.position(image.*.history))
+    job.*.then = request.*.then
+    const bytes: [*]u8 = &job.*.path
+    job.*.pathLength = std.text.append(bytes, 0, PATH, request.*.path)
+    // An autosave being written gives way to what a person asked for.
+    if request.*.kind != AUTOSAVE && q.*.writes != NONE && q.*.jobs[q.*.writes].kind == AUTOSAVE { progress.stop(CELL_WRITE) }
+    begun(app, q)
+    return true
+}
+
+// Asks for the file at `path` to be read (see the header); `doc` is the
+// asker's (0: none). False when it cannot be asked for.
+pub fn read(app: *App, kind: u8, doc: usize, path: []const u8, then: Then) -> bool {
+    const queue = queueOf(app)
+    if queue == null || queue.?.*.over || path.length == 0 || path.length >= PATH { return false }
+    const q = queue.?
+    const index = freeJob(q)
+    if index == NONE { return false }
+    const job = &q.*.jobs[index]
+    q.*.serial += 1
+    job.*.serial = q.*.serial
+    job.*.kind = kind
+    job.*.stage = WAITING
+    job.*.doc = doc
+    job.*.tag = 0
+    job.*.image = 0
+    job.*.format = formats.NONE
+    job.*.layered = false
+    job.*.position = 0
+    job.*.then = then
+    const bytes: [*]u8 = &job.*.path
+    job.*.pathLength = std.text.append(bytes, 0, PATH, path)
+    begun(app, q)
+    return true
+}
+
+// A job was asked for: it is started when its task's place is idle;
+// without a window it is waited for.
+fn begun(app: *App, queue: *Queue) -> void {
+    if shell_module.isHeadless(app.*.shell) && !queue.*.driven {
+        settle(app, queue)
+        return
+    }
+    start(app, queue)
+    api.redraw(app)
+}
+
+// Without a window, for a program that stands in for the loop (a test of
+// what happens while a file is written): with `on`, write() and read()
+// return at once there too, and the program calls wait() and worked()
+// as a loop would.
+pub fn drive(app: *App, on: bool) -> void {
+    const queue = queueOf(app)
+    if queue != null { queue.?.*.driven = on }
+}
+
+// Waits until a task has something for worked(), `milliseconds` at most
+// (negative: for as long as it takes). Whether one has.
+pub fn wait(app: *App, milliseconds: isize) -> bool {
+    return beside.works.wait(milliseconds)
+}
+
+// Whether the file at `path` is being read or waits to be.
+pub fn reads(app: *App, path: []const u8) -> bool {
+    const queue = queueOf(app)
+    if queue == null { return false }
+    var index: usize = 0
+    while index < JOBS {
+        const job = &queue.?.*.jobs[index]
+        if (job.*.stage == WAITING || job.*.stage == RUNNING) && !isWrite(job.*.kind) && std.text.same(pathOf(job), path) { return true }
+        index += 1
+    }
+    return false
+}
+
+// Whether a job of `kind` for the document at `doc` runs or waits.
+pub fn has(app: *App, kind: u8, doc: usize) -> bool {
+    const queue = queueOf(app)
+    if queue == null { return false }
+    var index: usize = 0
+    while index < JOBS {
+        const job = &queue.?.*.jobs[index]
+        if (job.*.stage == WAITING || job.*.stage == RUNNING) && job.*.kind == kind && job.*.doc == doc { return true }
+        index += 1
+    }
+    return false
+}
+
+// Whether anything runs or waits.
+pub fn busy(app: *App) -> bool {
+    if !state.hasSlot(app, SLOT) { return false }
+    const queue = queueOf(app)
+    if queue == null { return false }
+    var index: usize = 0
+    while index < JOBS {
+        const stage = queue.?.*.jobs[index].stage
+        if stage == WAITING || stage == RUNNING { return true }
+        index += 1
+    }
+    return false
+}
+
+// Whether nothing a person asked to be written runs or waits: the time
+// for an autosave.
+pub fn idle(app: *App) -> bool {
+    if !state.hasSlot(app, SLOT) { return true }
+    const queue = queueOf(app)
+    if queue == null { return false }
+    var index: usize = 0
+    while index < JOBS {
+        const job = &queue.?.*.jobs[index]
+        if job.*.stage != FREE && isWrite(job.*.kind) { return false }
+        index += 1
+    }
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// The loop's side
+
+// Once, when the window is made: EVENT_WORK from here on.
+pub fn attend(app: *App) -> void {
+    const host = app.*.shell.*.host
+    if host != null { work.attend(host.?, beside.works.wake()) }
+}
+
+// EVENT_WORK: see the header.
+pub fn worked(app: *App) -> void {
+    const queue = queueOf(app)
+    if queue == null { return }
+    if take(app, queue.?) || busy(app) { api.redraw(app) }
+}
+
+// The job the note names: the file being written, else the one being
+// read; NONE: neither.
+fn shownJob(queue: *Queue) -> usize {
+    if queue.*.writes != NONE { return queue.*.writes }
+    if queue.*.reads != NONE && queue.*.jobs[queue.*.reads].stage == RUNNING { return queue.*.reads }
+    return NONE
+}
+
+fn percent(queue: *Queue) -> u32 {
+    return progress.shown(CELL_WRITE) / 10
+}
+
+// What the status bar says of the work beside the window, into `into`
+// (`capacity` bytes); its length (0: nothing runs).
+pub fn note(app: *App, into: [*]u8, capacity: usize) -> usize {
+    if !state.hasSlot(app, SLOT) { return 0 }
+    const queue = queueOf(app)
+    if queue == null { return 0 }
+    const index = shownJob(queue.?)
+    if index == NONE { return 0 }
+    const job = &queue.?.*.jobs[index]
+    var word = state.tr(app, "Saving ", "Speichere ")
+    if job.*.kind == EXPORT { word = state.tr(app, "Exporting ", "Exportiere ") }
+    if job.*.kind == AUTOSAVE { word = state.tr(app, "Autosaving", "Sichere automatisch") }
+    if job.*.kind == OPEN { word = state.tr(app, "Opening ", "Öffne ") }
+    if job.*.kind == REVERT { word = state.tr(app, "Reading ", "Lese ") }
+    var length = std.text.append(into, 0, capacity, word)
+    if job.*.kind != AUTOSAVE { length = std.text.append(into, length, capacity, text_io.baseName(pathOf(job))) }
+    length = std.text.append(into, length, capacity, "\xE2\x80\xA6")
+    if isWrite(job.*.kind) {
+        length = std.text.appendByte(into, length, capacity, 32)
+        length = std.text.appendUnsigned(into, length, capacity, @intCast(usize, percent(queue.?)))
+        length = std.text.append(into, length, capacity, " %")
+    }
+    return length
+}
+
+// Whether the note says something else than when this was asked last
+// (the loop's tick asks: a frame only when the percent moved).
+pub fn changed(app: *App) -> bool {
+    if !state.hasSlot(app, SLOT) { return false }
+    const queue = queueOf(app)
+    if queue == null || queue.?.*.writes == NONE { return false }
+    const now = percent(queue.?)
+    if now == queue.?.*.said { return false }
+    queue.?.*.said = now
+    return true
+}
+
+// Whether there is something to cancel (what the note names).
+pub fn cancellable(app: *App) -> bool {
+    if !state.hasSlot(app, SLOT) { return false }
+    const queue = queueOf(app)
+    return queue != null && shownJob(queue.?) != NONE
+}
+
+// Stops what the note names (see the header).
+pub fn cancel(app: *App) -> void {
+    const queue = queueOf(app)
+    if queue == null { return }
+    const q = queue.?
+    const index = shownJob(q)
+    if index == NONE { return }
+    if index == q.*.writes {
+        // (The task ends at its next step; its end comes back as any.)
+        progress.stop(CELL_WRITE)
+        return
+    }
+    // A reading: given up now, the asker told; the task's end is taken
+    // when it comes, and its place is free for the next file then.
+    progress.stop(CELL_READ)
+    const job = &q.*.jobs[index]
+    const memory = app.*.allocator.alloc(@sizeOf(Job), 16)
+    job.*.stage = DROPPED
+    if memory == null { return }
+    const kept: *Job = unsafe { @ptrCast(*Job, memory.?) }
+    kept.* = job.*
+    const done = Done.{ .kind = kept.*.kind, .doc = kept.*.doc, .tag = kept.*.tag, .path = pathOf(kept), .format = formats.NONE, .status = formats.Status.cancelled, .lossy = false, .layered = false, .position = 0, .skipped = false, .image = null }
+    if kept.*.then != null { kept.*.then.?(app, &done) }
+    app.*.allocator.free(memory.?, @sizeOf(Job), 16)
+    api.redraw(app)
+}
+
+// The program ends (see the header): waits for what is being written
+// for a person, stops the rest, and ends the tasks' places.
+pub fn finish(app: *App) -> void {
+    if !state.hasSlot(app, SLOT) {
+        beside.works.close()
+        return
+    }
+    const queue = queueOf(app)
+    if queue != null {
+        const q = queue.?
+        // What reads, and autosaves, are given up: nothing is asked of
+        // their askers any more.
+        var index: usize = 0
+        while index < JOBS {
+            const job = &q.*.jobs[index]
+            if job.*.stage == WAITING && (!isWrite(job.*.kind) || job.*.kind == AUTOSAVE) {
+                dropCopy(job)
+                job.*.stage = FREE
+            }
+            index += 1
+        }
+        if q.*.reads != NONE {
+            progress.stop(CELL_READ)
+            q.*.jobs[q.*.reads].stage = DROPPED
+        }
+        if q.*.writes != NONE && q.*.jobs[q.*.writes].kind == AUTOSAVE { progress.stop(CELL_WRITE) }
+        settle(app, q)
+        q.*.over = true
+    }
+    beside.writer.cancel()
+    beside.reader.cancel()
+    beside.works.close()
+}

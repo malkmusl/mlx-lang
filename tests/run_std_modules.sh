@@ -724,6 +724,12 @@
 #                                       free blocks a thread
 #   tests/1040_flate_blocks_runtime.mlx  std.flate.blocks: deflate in
 #                                       independent blocks by tasks
+#   tests/1050_nebula_jobs_runtime.mlx  Nebula's files written and read
+#     by tasks beside the window (projects/nebula/app/jobs.mlx)
+#   tests/1052_nebula_file_actions_beside_runtime.mlx  Nebula's File menu
+#     while a file is written or read (Close, Quit, Save again, Cancel)
+#   tests/1051_app_icons_beside_runtime.mlx  the launcher's icons made by
+#     a task, from the icon cache first (projects/desktop/shared/app_icons.mlx)
 #   tests/1041_png_save_tasks_runtime.mlx  std.png.saveFile of a picture
 #                                       filtered and compressed by tasks
 #   tests/387_hash_map_runtime.mlx      std.HashMap, std.AutoHashMap,
@@ -903,6 +909,9 @@ run 384_crypto_mpi_rsa_runtime "integers of any size: hex, signed division both 
 run 385_flate_gzip_runtime "gzip files written and read in pieces, two members as one, a plain file as it is, trailing data left, damaged and truncated members refused"
 run 1040_flate_blocks_runtime "deflate in independent blocks by tasks: every length around a block's and a round's edges in each format read back whole, the joined check values right, one block or less as std.flate.compress, a stream in odd pieces as the buffer, the same bytes with one worker and with all"
 run 1041_png_save_tasks_runtime "a picture of more than a block written as a PNG by tasks, RGBA and RGB with a stride of its own, read back as it was; the same file with one worker"
+run 1050_nebula_jobs_runtime "Nebula's files written and read beside the window: a save writes the document as it was when asked, painted on meanwhile; a place that cannot be written and a cancelled save leave the file that was there; one file at a time, the same one asked twice written once; an autosave gives way; a broken and a missing file say what they said; the end waits for the file; no tile left"
+run 1052_nebula_file_actions_beside_runtime "Nebula's File menu while a file is written or read: Save returns at once and writes the picture as it was, Close and Quit wait for the file and ask when it was painted on since, a file that cannot be written keeps its document, Save twice writes the newer, Cancel leaves the file; Open brings the document when it is read, a damaged file its dialog"
+run 1051_app_icons_beside_runtime "the launcher's icons made beside the loop: none read when asked for, the pixels loadIcon gives, a letter kept where there is no picture; from the cache the second time, a changed file made anew, cache files cut short not believed, the newer of two askings wins"
 run 931_inflate_copy_runtime "an inflater copied at every byte of its stream goes on as the stream itself does"
 run 932_deflate_tune_chain_runtime "deflate tuned to chains of 0 to 3 makes streams that inflate again; the bound of nearly 2^64 bytes goes round as zlib's"
 run 933_inflate_prime_runtime "bits given to an inflater before its input are not given back as the input's bytes"
