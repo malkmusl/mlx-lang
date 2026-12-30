@@ -31,7 +31,8 @@ before the last) adds five models to the same script: `f7_take`,
 passes; all eleven pass, about twelve seconds together. Run again on
 2026-12-30 beside the kernel with all of step 27's parts (their raw
 system calls stand in `unsafe` since, which the compiler asks for now):
-all eleven pass and print the same, line for line.
+all eleven pass and print the same, line for line. A twelfth,
+`part6_look`, came after the gate (the section before the last).
 
 **How they explore.** Not as `probes/rt2/epoch.mlx` and `probes/rt3/park.mlx`
 do, host threads run against each other for a while, which finds a window
@@ -1879,6 +1880,81 @@ table above. Beside the models:
 Seen to fail with the rule taken out of the kernel: SMART-THREADS.md, step
 27, "What 932 shows of it", with those that 932 does not see (the bar
 once every space has a tag, and MARK_THEN_SET: 935 sees both).
+
+## After the gate: the look before the halt
+
+Model: `probes/g4/part6_look.mlx` (the twelfth of `run.sh`; exit 13). It
+came with the repair of a single pair of threads (SMART-THREADS.md, "A
+pair of threads", 2026-12-30), which is no part of gate G4: a new rule
+about who is told of a thread made ready, held the way the gate's were.
+
+**What it has.**
+
+- *The processor that looks* (actor 0), interrupts off: its thread slept
+  on a word and it found no other. It says it is on its way (the woken
+  set, a locked instruction: `idlers.mlx`'s `come`), then looks at the
+  queue under the queue's lock, again and again, until it has a thread or
+  the clock (actor 4) says its time is up, at any moment. It says it comes
+  no more; without a thread it looks once more. With a thread it reads
+  the queue's count and, where that is above the processors on their way,
+  claims an idle one and sends its interrupt (`Scheduler.wakeFor`).
+  Without one it goes the idle round.
+- *An idle processor* (actor 1), as `scheduler.mlx`'s `idles` has the
+  round today: into the idle set, a look at the queue, `sti; hlt` as one
+  step; woken, out of both sets, the first thread taken under the queue's
+  lock; with one the count and the wake as above, without one round again.
+- *Two wakes without the kernel's lock* (actors 2 and 3): the thread
+  queued under the queue's lock, then the queue's count read, then the
+  woken set; where more are queued than processors come, an idle one is
+  claimed and sent its interrupt.
+
+**What must hold**, where nothing can move any more: no thread queued
+while a processor runs none.
+
+| Run | States | Found |
+|---|---|---|
+| every rule | 25,870 | nothing |
+| PASS_ON off (with a thread taken it tells nobody of what is queued) | 299 | a lost wake |
+| AFTER_LEAVE off (it reads the count, then says it comes no more) | 328 | a lost wake |
+| IDLE_LOOK off (after a look in vain: into the idle set and to the halt, no look) | 531 | a lost wake |
+| AFTER_QUEUE off (a wake reads the count and the set, then queues) | 50 | a lost wake |
+| COMES off (it looks without saying so) | 25,672 | nothing |
+| LAST_LOOK off (no look after it said it comes no more) | 23,281 | nothing |
+| COMES and LAST_LOOK off | 23,047 | nothing |
+
+**Findings.**
+
+- *The word that the processor comes is no rule of safety.* Without it
+  nothing is lost; every wake then sends the idle processor an interrupt
+  for a thread that the processor which looks takes. It is there for
+  that: a pair of threads that hands a word to and fro sends no interrupt
+  at all.
+- *What the word costs is two orders* (PASS_ON, AFTER_LEAVE). A wake that
+  saw the processor coming left its thread to it. If that processor took
+  another thread, the one left is told by it, and the count it goes by
+  is read after it said it comes no more: read before, a wake between
+  the count and the word sees it coming, sends nobody, and the thread
+  stays queued beside a halted processor. `looksFor` has this order
+  (`smp.rest(id, false)`, then the count); tests/937 fails when the word
+  is not said before the count is read, and when the count's wake is
+  left out.
+- *A look in vain needs no rule of its own*: the way to the halt that
+  follows is the idle round, whose look at the queue comes after the
+  processor is in the idle set (part (5)'s IDLE_FIRST; here IDLE_LOOK),
+  and that look finds what a wake left to the processor. So the last look
+  in `looksFor`, after the word, is not needed for safety (LAST_LOOK
+  off finds nothing). It is kept: in the kernel the idle round's look is
+  made with the kernel's lock (`switchFrom`'s scan), and a thread that
+  came in the look's last moment is taken without it.
+
+**Bounds, and what is not covered.** One processor that looks, one that
+idles, two threads, two wakes; the looks and the idle round repeat as
+often as the states allow. Not covered: two processors that look at once
+(each is one more that comes, and takes or leaves as a woken one does:
+932 runs eight), a thread held to some processors (`kickPinned` is asked
+by `wakeFor` as before), a polled wait and a deadline (part (5), and
+933; a look ends at the soonest deadline: 937), the flush answered at
+each look (part (3)).
 
 ## What the owner sees at G4
 
