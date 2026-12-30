@@ -1171,7 +1171,8 @@ std.live's it counts the samples named since the last, per function
 (path:line:function) in it and with what it called, from the run's
 start (at most 4096 functions; the ring's 10 s are not the limit), and
 rewrites the file each second of the live clock (written beside it,
-renamed into place). `live.onFlush(writer)` gives a writer of these files
+renamed into place). `live.onFlush(writer)` (in `unsafe`: no check follows the writer to
+the thread that is told) gives a writer of these files
 (the frames', the memory's, the profile's); `live.end()` (a panel's
 `framesFlush`, `leaks.finish()` at a service's or a loop's end, and,
 after `main` returns, `mlxProgramEnds`, which the program's start calls

@@ -1869,7 +1869,8 @@ The exemption for closure modules is asked at the place where the
 variable's address was made, so a `*T` made in `unsafe` may be used
 outside it. Two rules keep calls through a pointer from reaching what
 they cannot: a module of std that calls through hooks calls std's own
-functions (`thread_table.callsOwnHooks`), and the functions the system
+functions (`thread_table.callsOwnHooks`; the functions that set a hook are
+`unsafe fn`s, table T2 where the source cannot say so), and the functions the system
 enters a program with are nobody's callees (`systemEnters`). A foreign
 function called through its address is E7012 as well.
 

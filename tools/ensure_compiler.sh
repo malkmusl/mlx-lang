@@ -1850,10 +1850,11 @@ refuses_raw_places() {
 # parameters fits the type the call's instance gives it (an integer is no
 # `*u8`, an `unsafe fn` no `fn`): earlier compilers took it as it was. And
 # table T2 has std.os.brix's threadCreate, threadCreateOnArena and launch,
-# whose records hold addresses as integers, and mapNodeAt, which maps over
-# what is at an address. (A compiler without that last row also refuses a
-# right program that has just so many symbols: its store of them moved
-# when it grew, tests/150_selfhost_symbols_runtime.mlx.)
+# whose records hold addresses as integers, mapNodeAt, which maps over
+# what is at an address, and the functions that give the runtime a hook.
+# (A compiler without mapNodeAt's row also refuses a right program that
+# has just so many symbols: its store of them moved when it grew,
+# tests/150_selfhost_symbols_runtime.mlx.)
 fits_generic_arguments() {
     local probe output ok=0
     probe=$(mktemp -d mlx-out/probe.XXXXXX)
@@ -1867,6 +1868,8 @@ fits_generic_arguments() {
     output=$("$1" --quiet tests/threads/e7004_table_os.mlx -o "$probe/refused" 2>&1) && ok=1
     grep -q 'error: MLX-E7004: `std.os.brix.threadCreate` takes addresses as a record' <<< "$output" || ok=1
     grep -q 'error: MLX-E7004: `std.os.brix.mapNodeAt`' <<< "$output" || ok=1
+    output=$("$1" --quiet tests/threads/e7004_runtime_hooks.mlx -o "$probe/refused" 2>&1) && ok=1
+    grep -q 'error: MLX-E7004: `std.turns.keepWith` is given a function the runtime calls' <<< "$output" || ok=1
     rm -rf -- "$probe"
     return $ok
 }
@@ -2004,7 +2007,7 @@ probes=(
     "keeps_the_raw_boundary|the raw boundary: \`unsafe fn\` and its type, \`blocking(K) fn\`, tables T2 and T3, --report=raw-boundary and --report=raw-wrappers"
     "forwards_loads_by_class|a float and an integer read from the same bytes (an extern union's members) as two values, each in a register of its class"
     "refuses_raw_places|the raw boundary held in every compile: MLX-E7004 with what to write at each place outside unsafe, a call of an extern(\"syscall\") function among them; --raw-boundary=count for code written before; a generic body's other errors said as before"
-    "fits_generic_arguments|an argument checked against the type a generic call's instance gives its parameter (MLX-E4001, MLX-E7004 for an \`unsafe fn\` given as a \`fn\`); table T2's std.os.brix threadCreate, threadCreateOnArena, launch and mapNodeAt; a symbol store that does not move"
+    "fits_generic_arguments|an argument checked against the type a generic call's instance gives its parameter (MLX-E4001, MLX-E7004 for an \`unsafe fn\` given as a \`fn\`); table T2's std.os.brix threadCreate, threadCreateOnArena, launch and mapNodeAt, and the setters of the runtime's hooks; a symbol store that does not move"
     "assembles_texts|inline assembly: @asm (MLX-E8010 to MLX-E8013)"
     "ends_with_main|the program ending when main returns, whatever threads it still has (exit_group)"
 )

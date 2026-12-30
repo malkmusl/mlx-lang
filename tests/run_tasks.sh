@@ -564,6 +564,8 @@ traps thread_joined_twice_trap "std.thread: a thread was joined that had been jo
 refused e6001_thread_captures
 refused e7006_thread_captures
 refused e7006_thread_handle
+refused e7006_turns_of_another_thread
+refused e7013_turns_made_by_hand
 refused e7006_thread_view
 refused e7008_thread_global
 refused e7008_drop_entry
