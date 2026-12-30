@@ -1156,7 +1156,11 @@ What WebKit has for compositing, and what the port takes:
 - **The pace of frames nobody waits for** (`MlxPace`): the processor time
   of the rendering updates (main thread), of the painting threads and of
   the compositor's frames is taken from an account that fills by one and a
-  half processors' time (`MLX_PAINT_PROCESSORS` sets it; 0: no pace). While
+  half processors' time (`MLX_PAINT_PROCESSORS` sets it; 0: no pace). The
+  time is each thread's own as the system counts it, asked through the
+  port's Mlx side (`mlxweb_thread_time`, port/mlx/thread.mlx: on brixOS the
+  native `thread_get`; the C library's clock of a thread is answered there
+  with the time that passed, waits and all). While
   it is overdrawn the next rendering update waits
   (`MlxLayerTreeHost::updateWaitsForPace`: asked for again by a timer, a
   quarter of a second at most) and so does a frame that only an animation
