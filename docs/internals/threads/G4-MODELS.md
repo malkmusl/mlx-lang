@@ -1863,8 +1863,8 @@ table above. Beside the models:
   `switchesOf`) was even before and has not moved since.
 
 Seen to fail with the rule taken out of the kernel: SMART-THREADS.md, step
-27, "What 932 shows of it", with the two that 932 does not see (the bar
-once every space has a tag, and MARK_THEN_SET, which 935 sees).
+27, "What 932 shows of it", with those that 932 does not see (the bar
+once every space has a tag, and MARK_THEN_SET: 935 sees both).
 
 ## What the owner sees at G4
 

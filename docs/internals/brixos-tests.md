@@ -336,7 +336,8 @@ kernel unpacks only the chunks that are read or run.
   and the check that finds a mark that is missing; and one processor's
   load, change or end of a process stopped at each of the processor's
   operations it makes, with another processor's whole action put there
-  (230 cases). An order of two plain accesses of memory with none of
+  (243 cases; one is a processor that comes to a space it never had, with
+  the tags on, in the middle of its change). An order of two plain accesses of memory with none of
   those operations between them only the four threads can show, by
   chance.
 - `tests/936_kernel_flush_ranges_runtime.mlx`: what a change has other

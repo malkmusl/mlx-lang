@@ -1889,10 +1889,10 @@ wt-pc-kjoin, 2026-12-30. Host only: this kernel has not booted.
   forget by the kernel's own instructions alone, half of its rounds with
   tags; 931's memory threads run with tags too; 935 (tags) loads and
   leaves without the lock as well, with one step of a processor put into
-  every place of another's (230 cases); 936 (ranges, the one interrupt, the
+  every place of another's (243 cases); 936 (ranges, the one interrupt, the
   setting); 934 has a flush's interrupt meet the idle halt. Which rule
-  each was seen to fail without is in SMART-THREADS.md, with the two that
-  932 does not see.
+  each was seen to fail without is in SMART-THREADS.md, with those that
+  932 does not see and which test sees them.
 
 **What is not there.**
 

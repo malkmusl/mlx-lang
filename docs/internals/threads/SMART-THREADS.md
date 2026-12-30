@@ -7340,17 +7340,19 @@ access through a translation from before a change that was over, a table
 or a root that was freed, or a tag that has another space's lines, ends
 the test at once. Taken out of the kernel by hand, one at a time:
 
-| Rule | tags off, then on | tags on from the start |
+| Rule | 932: tags off, then on | 932: tags on from the start |
 |---|---|---|
 | END_BY_SET (`settle` does not look at the set) | caught | caught |
 | LEAVE_LAST (out of the old set before CR3) | caught | caught |
-| the bar (a load does not look at it) | caught | **not caught**: `kept` makes nearly every change wait for answers |
+| the bar (a load does not look at it) | caught | **not caught**: `kept` makes nearly every change wait for answers; 935 catches it (a processor that comes to a space it never had, stopped at each step of a change) |
 | nobody asked; one processor left out of the asked | caught | caught |
-| no mark | caught by the kernel's own check, and by a stale word with that check off | |
-| a new space's tag not dropped | caught | |
-| `reaches` without `kept` | | caught |
-| the set read before the marks | **not caught** here; 935 catches it | |
-| a wide flush sent to one processor alone | **not caught** here (it only delays: the others answer at their next entry); 936 catches it | |
+| no mark | caught by the kernel's own check, and by a stale word with that check off | caught by the kernel's own check |
+| a new space's tag not dropped | caught | caught |
+| `reaches` without `kept` | caught | caught |
+| a processor stays in the set it left, now and then | not run | caught by the kernel's audit |
+| the set read before the marks | **not caught** | **not caught**; 935 catches it |
+| a wide flush sent to one processor alone | **not caught** (it only delays: the others answer at their next entry) | **not caught**; 936 catches it |
+| a flush in the idle halt that takes the lock (`smp.stirs`) | not run; 934 catches it | not run |
 
 **28. L12a: a task reads its parent's owned data** (V12 lifted for
 what an owner holds; a plain LOCAL slice still does not cross; LANG
