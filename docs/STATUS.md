@@ -1814,7 +1814,7 @@ compiles for brixOS and has not run there.
   report. A cancel ends its waits for other threads and those in the
   kernel made through std.task's raw layer (`raw.wait`, `raw.onWord`).
 - The block takes copies and owners, nothing by reference. What it reaches
-  is refused where a task's is warned of: a written plain variable, std's
+  is refused as what a task reaches is: a written plain variable, std's
   too, is MLX-E7008, a foreign function outside `unsafe` MLX-E7012.
 - std's allocation path, std.fs, std.io, std.net and std.http with TLS,
   std.spawn, std.leaks, std.live and the crash report no longer hold a

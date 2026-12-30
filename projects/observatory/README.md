@@ -505,6 +505,8 @@ For the selection, the panel shows:
 The command line lists the same findings: `mlx-codemap copies [PATH]`,
 `mlx-codemap names [PATH]`, `mlx-codemap unused [PATH]`,
 `mlx-codemap workarounds [PATH]` and `mlx-codemap crashes [PATH]`.
+`mlx-codemap threads PROGRAM` has no view here: what each task and Safe
+Thread of a program comes to, as the compiler finds it.
 
 ## The editor
 

@@ -978,7 +978,10 @@ Within std's own modules that the compiler is built with
 use is the word for it, with a comment that says what keeps the variable
 for one thread at a time. `mlx4 --report=threads FILE` lists all of them,
 one line a place (`E7008 PATH:LINE:COLUMN task ... reaches global ...`),
-says how many there are and refuses nothing.
+says how many there are and refuses nothing. `mlx-codemap threads FILE`
+shows everything each task and thread comes to, by class and file: its
+variables, the foreign functions, the `unsafe` blocks, the types whose
+integers become addresses and the functions that index a `[*]T`.
 
 `MLX-E7012` (`ForeignCallInThread`): a foreign function called outside
 `unsafe`, over any number of functions. The compiler does not see what C
