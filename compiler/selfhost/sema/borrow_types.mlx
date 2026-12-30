@@ -58,6 +58,15 @@ pub const NONCOPY: usize = 4096
 // It is TYPED for what is reached from it alone: no address of it points
 // at a class-qualified type itself.
 pub const REACHES: usize = 8192
+// The type is, or holds by value, an address the rules do not follow
+// wherever it is: one of no memory class whose target is no owner
+// (`[]const u64`, `*Row`), or it is `@local`. (The address of an owner is a
+// borrow of it by its type, whoever gave it; what an address of a memory
+// class leads to is kept by its class.)
+pub const LOOSE: usize = 16384
+// The same, and what such an address leads to may hold a LOCAL address, or
+// is not known.
+pub const LOOSE_BEHIND: usize = 32768
 
 const MAX_SEEN: usize = 128
 
@@ -127,6 +136,46 @@ fn held(types: *TypeStore, type_id: usize, depth: usize) -> usize {
         }
     }
     return found
+}
+
+// LOOSE, LOOSE_BEHIND.
+fn loose(types: *TypeStore, type_id: usize, depth: usize) -> usize {
+    if type_id == 0 || depth > types_module.MAX_VALUE_DEPTH { return LOOSE | LOOSE_BEHIND }
+    const value = types_module.get(types, type_id)
+    const kind = value.*.kind
+    if value.*.flags & types_module.FLAG_LOCAL != 0 || kind == Kind.anytype_type || kind == Kind.block { return LOOSE | LOOSE_BEHIND }
+    if kind == Kind.pointer || kind == Kind.many_pointer || kind == Kind.slice {
+        if types_module.addressClass(types, type_id) != 0 || isOwner(types, value.*.lhs) { return 0 }
+        return if keepsBehind(types, value.*.lhs) { LOOSE } else { LOOSE | LOOSE_BEHIND }
+    }
+    if kind == Kind.array || kind == Kind.vector || kind == Kind.optional { return loose(types, value.*.lhs, depth + 1) }
+    if kind == Kind.error_union { return loose(types, value.*.rhs, depth + 1) }
+    var found: usize = 0
+    var index: usize = 0
+    if kind == Kind.tuple {
+        while index < types_module.get(types, type_id).*.extraLength {
+            found = found | loose(types, types_module.extraAt(types, types_module.get(types, type_id).*.extraStart + index), depth + 1)
+            index += 1
+        }
+    } else if kind == Kind.struct_type || kind == Kind.union_type {
+        if value.*.flags & types_module.FLAG_LAYOUT_COMPLETE == 0 {
+            unsettled = true
+            return LOOSE | LOOSE_BEHIND
+        }
+        if isSharedAllocator(types, type_id) { return 0 }
+        while index < types_module.get(types, type_id).*.extraLength {
+            found = found | loose(types, types_module.fieldAt(types, types_module.get(types, type_id).*.extraStart + index).*.typeId, depth + 1)
+            index += 1
+        }
+    }
+    return found
+}
+
+// OWNER.
+fn isOwner(types: *TypeStore, type_id: usize) -> bool {
+    if type_id == 0 || !types_module.isClassQualified(types, type_id) || held(types, type_id, 0) & NONCOPY == 0 { return false }
+    const class = types_module.classOf(types, type_id)
+    return class != types_module.CLASS_LOCAL && class != types_module.CLASS_PLAIN
 }
 
 // DEEP_*: through the pointees of qualified addresses. (A type names
@@ -289,7 +338,7 @@ fn reaches(types: *TypeStore, type_id: usize) -> bool {
 }
 
 fn workOut(types: *TypeStore, type_id: usize) -> usize {
-    var found = KNOWN | held(types, type_id, 0)
+    var found = KNOWN | held(types, type_id, 0) | loose(types, type_id, 0)
     seen_count = 0
     if changes(types, type_id) { found = found | CHANGES }
     // (Without memory for the lists it is taken to.)
@@ -407,6 +456,52 @@ fn addressInPart(types: *TypeStore, type_id: usize, start: usize, offset: usize,
     const from = if offset > start { offset } else { start }
     const to = if until < end { until } else { end }
     return addressAt(types, type_id, from - start, to - from, depth + 1)
+}
+
+// Whether the type is a view a task may read where it lies
+// (spec/00-language/threads.xml, TaskCaptures): a `const` address of one
+// value or a `const` slice, of no memory class, of values that hold no
+// LOCAL address themselves.
+pub fn isView(types: *TypeStore, type_id: usize) -> bool {
+    if type_id == 0 { return false }
+    const value = types_module.get(types, type_id)
+    if value.*.kind != Kind.pointer && value.*.kind != Kind.slice { return false }
+    if value.*.flags & types_module.FLAG_CONSTANT == 0 || types_module.addressClass(types, type_id) != 0 { return false }
+    return keepsBehind(types, value.*.lhs)
+}
+
+// Whether values of the type hold no LOCAL address, as far as is known of
+// it. (Of a function's address, of `anyopaque` and of a type that is not
+// laid out nothing is.)
+pub fn keepsBehind(types: *TypeStore, type_id: usize) -> bool {
+    if type_id == 0 { return false }
+    const value = types_module.get(types, type_id)
+    const kind = value.*.kind
+    if kind == Kind.function || kind == Kind.block || kind == Kind.anytype_type || kind == Kind.anyopaque_type { return false }
+    if (kind == Kind.struct_type || kind == Kind.union_type) && value.*.flags & types_module.FLAG_LAYOUT_COMPLETE == 0 { return false }
+    return types_module.classOf(types, type_id) != types_module.CLASS_LOCAL
+}
+
+// Whether the type is an address, or an optional of one: a value that is
+// where it leads and nothing beside.
+pub fn isAddressAlone(types: *TypeStore, type_id: usize) -> bool {
+    if type_id == 0 { return false }
+    const value = types_module.get(types, type_id)
+    if value.*.kind == Kind.optional { return isAddressAlone(types, value.*.lhs) }
+    return value.*.kind == Kind.pointer || value.*.kind == Kind.many_pointer || value.*.kind == Kind.slice
+}
+
+// Whether what is borrowed from a binding of the type that is a parameter
+// of the function (`parameter`) or its own lies in memory only borrows
+// lead to (borrows.mlx, vouch): an owner; an address of a memory class, or
+// the address of an owner; a local of a class-qualified type. (Of any
+// other parameter another address the function has may lead to the same
+// place, and one that is copyable stands for its caller's.)
+pub fn standsAlone(types: *TypeStore, type_id: usize, parameter: bool) -> bool {
+    const answers = of(types, type_id)
+    if answers & OWNER != 0 { return true }
+    if types_module.isAddress(types, type_id) { return types_module.addressClass(types, type_id) != 0 || has(types, types_module.get(types, type_id).*.lhs, OWNER) }
+    return answers & QUALIFIED != 0 && (!parameter || answers & NONCOPY != 0)
 }
 
 // Whether the type takes part in the rules at all: a body none of whose

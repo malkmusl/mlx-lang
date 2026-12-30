@@ -100,7 +100,9 @@
 #
 # And tests/threads/borrow_probes.txt: small programs that try to get past
 # the rules, one shape each, every one refused with the codes written for
-# it, or run with its owners' drops counted.
+# it, or run with its owners' drops counted. In the same form
+# tests/threads/view_probes.txt: what a task reads of its parent's owned
+# data (Smart Threads step 28).
 #
 # The call rule by itself, on a program made by hand, instruction by
 # instruction (tests/threads/borrow_arguments_lir.mlx, exits 13): what a
@@ -628,6 +630,8 @@ runs classes union_from_borrow_scoped_runtime
 runs classes move_container_of_owners_runtime
 runs classes borrow_plain_context_runtime
 probes classes,walk borrow_probes.txt
+# What a task reads of its parent's owned data.
+probes classes,walk view_probes.txt
 
 if [[ $failures -ne 0 ]]; then
     echo "run_borrows.sh: $failures failure(s), $waiting waiting for another step"
