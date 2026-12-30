@@ -1,0 +1,102 @@
+// Page faults without the kernel's one lock
+// (docs/internals/threads/FAULTS.md): a program's first touch of a page
+// of its anonymous memory (a mapping, the break, the stack) is made by
+// the processor that took the fault, beside every other processor's
+// calls and faults. trap.mlx asks here first (`fault`), before it takes
+// the lock, as it asks words.mlx for a call on a word.
+//
+// What is made here: the page, and the pages after it as a fault with
+// the lock makes them (Process.fault: FAULT_AROUND in all, up to the end
+// of what holds the address), but only up to the end of the page's table
+// of 2 MiB; the tables above them where they are not there. Every frame
+// is zeroed before it is in an entry, and counted for the space.
+//
+// What goes the old way (false: trap.mlx takes the kernel and
+// Process.fault decides as before): a fault on a page that is there (a
+// write to a page that is shared until written, an access that is not
+// allowed); an address of no anonymous memory (a file's or a packed
+// file's page, a memory object's, a reserved range, nothing at all: the
+// program's fault and its signal are the kernel's to make); a thread
+// that was told something; a space the kernel's holder claimed, or one
+// with a change that is not complete; an entry held for such a change;
+// fewer than four frames to be had (memory that runs out is said with
+// the lock, after a look at every stock: memory.mlx's Frames).
+//
+// How it is kept apart from a change of the space: the processor's mark
+// and the holder's claim (memory.mlx). Between the mark and its end this
+// processor reads the process's regions and bounds and the space's
+// tables, writes entries that are all zero by compare-exchange, waits
+// for nothing and takes no lock: the frames are in its hand before the
+// mark is set (Frames.handTake) and go back after it is gone.
+const layout = @import("../layout.mlx")
+const cpu = @import("./cpu.mlx")
+const memory = @import("./memory.mlx")
+const Space = memory.Space
+const process = @import("./process.mlx")
+const Process = process.Process
+const regions = @import("./regions.mlx")
+const RegionKind = regions.Kind
+const scheduler = @import("./scheduler.mlx")
+const counters = @import("./counters.mlx")
+const frame_module = @import("./frame.mlx")
+const Frame = frame_module.Frame
+const Exception = frame_module.Exception
+
+// The frames a fault takes into its hand: the pages of one run, and the
+// three tables a first touch of a new part of the addresses needs.
+pub const HAND: usize = Process.FAULT_AROUND + 3
+// With fewer than a page and its three tables the fault is the kernel's.
+const LEAST: usize = 4
+
+// Whether faults are made here at all (the tests of the path with the
+// lock turn it off; a kernel always has it on).
+pub var on: bool = true
+
+// The entry of processor `id` in `frame`, a page fault from user mode
+// that came in at the counter's reading `entered`: true when it is made
+// (the access is made again and finds the page), false when it is to be
+// made with the kernel's lock.
+pub fn fault(frame: *Frame, id: usize, entered: usize) -> bool {
+    // (A page that is there: not here.)
+    if frame.*.code & Exception.PRESENT != 0 || !on { return false }
+    const address = cpu.Cpu.faultAddress()
+    if address >= Process.USER_LIMIT { return false }
+    const table = scheduler.processes()
+    // (It was ended, or its process stops, or has an event to take: it
+    // gives way first, with the kernel.)
+    if @atomicLoad(u8, &table.threadAt(id).*.notice, monotonic) != 0 { return false }
+    const p = table.processAt(id)
+    const frames = memory.allFrames()
+    const own = counters.each(id)
+    var hand: [HAND]usize = undefined
+    var left = frames.handTake(id, &hand, HAND)
+    if left < LEAST || !memory.markFor(id, &p.*.loaded) {
+        frames.handGive(id, &hand, left)
+        own.*.faultsAway +%= 1
+        return false
+    }
+    // From here to unmark: no lock, no wait.
+    var made: usize = 0
+    const end = if p.*.changeCount != 0 { @intCast(usize, 0) } else { endOf(p, address) }
+    if end != 0 { made = p.*.space.makeUnlocked(address, end, Process.FAULT_AROUND, frame.*.code & Exception.WRITE != 0, &hand, &left) }
+    memory.unmark(id)
+    frames.handGive(id, &hand, left)
+    if made == 0 {
+        own.*.faultsAway +%= 1
+        return false
+    }
+    if made == Space.THERE { own.*.faultsThere +%= 1 } else { own.*.faults +%= 1 }
+    own.*.faultCycles +%= cpu.Cpu.timestamp() -% entered
+    return true
+}
+
+// The end of the anonymous memory that holds `address` (the break, the
+// stack the program started with, a mapping), 0 when none does: what
+// Process.fault looks at, in its order.
+fn endOf(p: *const Process, address: usize) -> usize {
+    if address >= p.*.breakStart && address < p.*.breakEnd { return p.*.breakEnd }
+    if address >= Process.STACK_TOP - Process.STACK_SIZE && address < Process.STACK_TOP { return Process.STACK_TOP }
+    const found = p.*.regions.find(address)
+    if found == null || found.?.*.kind != RegionKind.ANONYMOUS { return 0 }
+    return found.?.*.end
+}
