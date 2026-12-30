@@ -1,0 +1,1797 @@
+// The translations of an address space that processors keep, against
+// changes of the space (projects/brix/kernel/memory.mlx: Space.activate,
+// Space.mark and the tags; smp.mlx: noteFlush and the answers;
+// process.mlx: the changes): the kernel's own functions on four host
+// threads that stand for processors, over memory of the test's own
+// (tests/run_std_modules.sh's kernel_memory). What the processor does
+// itself is played here, as badly as a real one may: each has a cache of
+// translations with a tag to each, which loses nothing by itself, is
+// filled from the tables at any time (as a processor does that guesses
+// ahead), and forgets only what INVLPG, a CR3 write without bit 63 and a
+// CR3 write without tags are written to make it forget. Interrupts come
+// late, and only where the kernel has them on.
+//
+// - one step after the other: what a load of a space keeps and drops: a
+//   space left and loaded again keeps its translations, one that was
+//   changed meanwhile does not, one in the root frame of a space that is
+//   gone does not, the seventh space takes the first one's tag; a mark
+//   that is missing is found, said once and ends the tags; a processor
+//   without PCID never writes a tag;
+// - one in the middle of the other: what one processor does (it loads a
+//   space, leaves it, answers a change, changes the space) stopped at
+//   every one of its instructions the test plays, and there another does
+//   all of what it has to do (changes the space, puts the setting on or
+//   off, ends the process, loads, leaves, answers): each pair of them at
+//   each place once, with a processor that has read ahead all it can;
+// - all at once, thousands of rounds: processes of one thread and of
+//   four begin, branch and end, map, unmap, drop and break pages, have
+//   the kernel write to them, read memory objects whose pages come late,
+//   and go from processor to processor, their spaces loaded with the
+//   kernel and without it; with the tags never on, on from the start, and
+//   put on and off in the middle with a processor that has none. No
+//   access goes through a frame that is free or another's, none writes a
+//   frame that a branch shares, none reads what was there before a write
+//   that every processor had to see; no processor uses the tables of a
+//   space that is gone; no mark is missing; at the end every frame is
+//   back.
+// Exits 13.
+const std = @import("std")
+const threads = @import("std.thread")
+const crash = @import("std.crash")
+const layout = @import("../projects/brix/layout.mlx")
+const memory = @import("../projects/brix/kernel/memory.mlx")
+const process = @import("../projects/brix/kernel/process.mlx")
+const processors = @import("../projects/brix/kernel/processors.mlx")
+const scheduler = @import("../projects/brix/kernel/scheduler.mlx")
+const console = @import("../projects/brix/kernel/console.mlx")
+const cpu = @import("../projects/brix/kernel/cpu.mlx")
+const smp = @import("../projects/brix/kernel/smp.mlx")
+const vfs = @import("../projects/brix/kernel/vfs.mlx")
+const wait = @import("../projects/brix/kernel/wait.mlx")
+const objects = @import("../projects/brix/kernel/memoryobjects.mlx")
+const native_objects = @import("../projects/brix/kernel/native/objects.mlx")
+const Bytes = @import("../projects/brix/kernel/bytes.mlx").Bytes
+const Process = process.Process
+const Space = memory.Space
+const Page = memory.Page
+const linux = std.os.linux
+
+fn say(text: []const u8) -> void { _ = std.io.writeAll(std.io.stdout(), text) }
+
+fn number(value: usize) -> void {
+    var digits: [20]u8 = undefined
+    var at: usize = 20
+    var rest = value
+    while true {
+        at -= 1
+        digits[at] = @intCast(u8, 48 + rest % 10)
+        rest /= 10
+        if rest == 0 { break }
+    }
+    say(digits[at..20])
+}
+
+const VIEW: usize = 0x100000000000
+const END: usize = 160 * 1024 * 1024
+const CPUS: usize = 4
+const P: usize = Page.SIZE
+
+// ---- chance ----
+
+// Which processor the host's thread is, and its own numbers.
+threadlocal var mine: usize = 0
+threadlocal var seed: usize = 88172645463325252
+
+fn chance(below: usize) -> usize {
+    seed ^= seed << 13
+    seed ^= seed >> 7
+    seed ^= seed << 17
+    return (seed >> 11) % below
+}
+
+// The processor stands still for a while.
+fn stands(longest: usize) -> void {
+    var turns = chance(longest)
+    while turns > 0 {
+        _ = @atomicLoad(bool, &over, monotonic)
+        turns -= 1
+    }
+}
+
+// How often a processor loaded a space, and sent an interrupt.
+var spacesLoaded: usize = 0
+var commandsSent: usize = 0
+
+// The processor stands still until another one did that once more, for a
+// while at most: what the one is in the middle of and what the other did
+// then met.
+fn meets(what: *usize) -> void {
+    const had = @atomicLoad(usize, what, acquire)
+    var turns: usize = 3000
+    while turns > 0 && @atomicLoad(usize, what, acquire) == had { turns -= 1 }
+}
+
+// Now and then it does, or the host gives its thread's place to another.
+fn hesitate() -> void {
+    const what = chance(64)
+    if what == 0 {
+        _ = unsafe { linux.syscall0(24) }
+    } else if what < 24 {
+        stands(400)
+    }
+}
+
+// ---- what went wrong ----
+
+const Wrong = struct {
+    // An access through a frame that nobody holds, one with the mark of
+    // another page, a write to a frame a branch shares.
+    pub const FREE: usize = 1
+    pub const FOREIGN: usize = 2
+    pub const SHARED: usize = 4
+    // A read of a page as it was before a write (or of an object's page
+    // before it was made) that was over when the read began.
+    pub const OLD: usize = 8
+    pub const OLD_OBJECT: usize = 16
+    // Tables used after their space was gone.
+    pub const TABLES: usize = 32
+    // An instruction a processor faults at.
+    pub const FAULT: usize = 64
+    // The kernel's own write to a page it had prepared.
+    pub const PREPARED: usize = 128
+    // Someone in the loaded set of a space that is gone.
+    pub const SET: usize = 256
+    pub const ENDLESS: usize = 512
+}
+
+var wrong: usize = 0
+var over = false
+// The first: what, by which processor, and three figures of the place.
+var first: [5]usize = undefined
+
+fn bad(what: usize, a: usize, b: usize, c: usize) -> void {
+    if @atomicRmw(usize, &wrong, or, what, seq_cst) == 0 { first = [5]usize{ what, mine, a, b, c } }
+    @atomicStore(bool, &over, true, release)
+}
+
+fn saysWrong() -> void {
+    say("wrong: ")
+    number(wrong)
+    var k: usize = 0
+    while k < 5 {
+        say(if k == 0 { "; first " } else { ", " })
+        number(first[k])
+        k += 1
+    }
+    say("\n")
+}
+
+// ---- the processors ----
+
+const TAGS: usize = 8
+const LINES: usize = 128
+
+const Line = struct {
+    // The page (0: none) and the table's entry as it was read.
+    page: usize
+    entry: usize
+}
+
+const Machine = struct {
+    // Whether its CPUID says PCID, and whether CR4 has it on.
+    has: bool
+    on: bool
+    cr3: usize
+    // The serial number of the space whose tables CR3 names, as the load
+    // found it (0: the boot tables).
+    serial: usize
+    lines: [TAGS][LINES]Line
+    // What it did: CR3 writes that kept a tag's translations, pages
+    // forgotten one by one, everything forgotten.
+    keeps: usize
+    single: usize
+    whole: usize
+}
+
+var machines: [CPUS]Machine = undefined
+// What waits at each processor's local APIC.
+var pending: [CPUS]usize = undefined
+// The flush commands sent: to one processor, and to all the others.
+var sentOne: usize = 0
+var sentAll: usize = 0
+
+fn entries(table: usize) -> [*]usize { return unsafe { @ptrFromInt([*]usize, layout.Memory.virtual(table & Page.ADDRESS)) } }
+
+fn read(slot: *usize) -> usize { return @atomicLoad(usize, slot, acquire) }
+
+fn holders(frame: usize) -> usize { return @intCast(usize, @atomicLoad(u16, &memory.allFrames().*.holders[frame / P], monotonic)) }
+
+fn isBoot(root: usize) -> bool { return root == layout.Memory.BLOB + layout.Blob.PML4 }
+
+// The entry of the page at `address` in the tables CR3 names; 0 when
+// there is none.
+fn walk(m: *Machine, address: usize) -> usize {
+    const root = m.*.cr3 & Page.ADDRESS
+    if isBoot(root) { return 0 }
+    if holders(root) == 0 || (Space.{ .root = root }).serial() != m.*.serial {
+        bad(Wrong.TABLES, root, m.*.serial, holders(root))
+        return 0
+    }
+    const e3 = read(&entries(root)[(address >> 39) & 511])
+    if e3 & Page.PRESENT == 0 { return 0 }
+    const e2 = read(&entries(e3)[(address >> 30) & 511])
+    if e2 & Page.PRESENT == 0 { return 0 }
+    const e1 = read(&entries(e2)[(address >> 21) & 511])
+    if e1 & Page.PRESENT == 0 { return 0 }
+    const e = read(&entries(e1)[(address >> 12) & 511])
+    return if e & Page.PRESENT == 0 { 0 } else { e }
+}
+
+fn tagOf(m: *const Machine) -> usize { return if m.*.on { m.*.cr3 & 0xFFF } else { @intCast(usize, 0) } }
+
+fn line(m: *Machine, page: usize) -> *Line { return &m.*.lines[tagOf(m)][(page / P) % LINES] }
+
+// The translation of the page at `address`: the one the processor has,
+// else the tables' (kept from now on); 0: none.
+fn translation(m: *Machine, address: usize) -> usize {
+    const page = Page.down(address)
+    const l = line(m, page)
+    if l.*.page == page { return l.*.entry }
+    const e = walk(m, page)
+    if e != 0 {
+        l.*.page = page
+        l.*.entry = e
+    }
+    return e
+}
+
+// The processor reads ahead: translations of a few pages nobody asked for.
+fn guess(m: *Machine) -> void {
+    var turns = chance(6)
+    while turns > 0 {
+        const page = placeOf(chance(if narrow { NARROW } else { PAGES }))
+        if line(m, page).*.page != page { _ = translation(m, page) }
+        turns -= 1
+    }
+}
+
+// The setting goes off once a round, and another processor is to be in the
+// middle of one of the kernel's functions then: it stands there until the
+// setting is off and pages were changed after that.
+const Turning = struct {
+    pub const NO: usize = 0
+    pub const ABOUT: usize = 1
+    pub const MET: usize = 2
+}
+var turning: usize = Turning.NO
+
+fn forgetTag(m: *Machine, tag: usize) -> void {
+    var k: usize = 0
+    while k < LINES {
+        m.*.lines[tag][k].page = 0
+        k += 1
+    }
+}
+
+// What another processor does in the middle of what one is at (`stepped`):
+// all of it, where the one comes to the `when`-th of the places an
+// instruction of its own is at, before it and after it.
+var between: ?fn() -> void = null
+var when: usize = 0
+var stepping = false
+
+fn point() -> void {
+    if !stepping { return }
+    ahead(&machines[mine])
+    if between == null { return }
+    if when != 0 {
+        when -= 1
+        return
+    }
+    const act = between.?
+    const was = mine
+    const ran = runs
+    between = null
+    act()
+    mine = was
+    runs = ran
+    // (Where a process may have ended: its tables are looked through once
+    // more, as if none of its translations had been kept.)
+    if other == Other.ENDS {
+        forgetTag(&machines[was], tagOf(&machines[was]))
+        ahead(&machines[was])
+    }
+}
+
+// The processor has read ahead all it can. (`objectAt`: where the first
+// process has an object's page, 0 for none.)
+var objectAt: usize = 0
+
+fn ahead(m: *Machine) -> void {
+    if objectAt != 0 { _ = translation(m, objectAt) }
+    var k: usize = 0
+    while k <= NARROW {
+        _ = translation(m, placeOf(k))
+        k += 1
+    }
+}
+
+fn one(op: usize, a1: usize) -> isize {
+    const m = &machines[mine]
+    if op == layout.Op.CPU_ID || op == layout.Op.WRITE_CR3 || op == layout.Op.INVLPG { point() }
+    if op == layout.Op.CPU_ID {
+        // (Also between what a change reads and writes for its marks, and
+        // what a load does.)
+        if @atomicLoad(usize, &turning, acquire) == Turning.ABOUT && @cmpxchgStrong(usize, &turning, Turning.ABOUT, Turning.MET, seq_cst, monotonic).0 {
+            var turns: usize = 60000
+            while turns > 0 && @atomicLoad(usize, &turning, acquire) == Turning.MET { turns -= 1 }
+        }
+        const what = chance(256)
+        if what == 0 { stands(30000) } else if what < 8 { stands(2000) } else if what < 32 { meets(&spacesLoaded) }
+        return @intCast(isize, mine)
+    }
+    if op == layout.Op.READ_CR3 { return @bitCast(isize, m.*.cr3) }
+    if op == layout.Op.WRITE_CR3 {
+        hesitate()
+        guess(m)
+        const tag = a1 & 0xFFF
+        const keep = a1 >> 63 != 0
+        if (!m.*.on && (tag != 0 || keep)) || tag >= TAGS { bad(Wrong.FAULT, a1, 0, 0) }
+        if keep { m.*.keeps += 1 } else { forgetTag(m, tag % TAGS) }
+        m.*.cr3 = a1 & 0x7FFFFFFFFFFFFFFF
+        const root = a1 & Page.ADDRESS
+        m.*.serial = if isBoot(root) { 0 } else { (Space.{ .root = root }).serial() }
+        if !keep { m.*.whole += 1 }
+        _ = @atomicRmw(usize, &spacesLoaded, add, 1, release)
+        point()
+        guess(m)
+        hesitate()
+        return 0
+    }
+    if op == layout.Op.INVLPG {
+        // (Its entry was written before: until this instruction the
+        // processor may still have the old one, after it only the new.)
+        if chance(8) == 0 { meets(&commandsSent) } else { hesitate() }
+        const l = line(m, Page.down(a1))
+        if l.*.page == Page.down(a1) { l.*.page = 0 }
+        m.*.single += 1
+        point()
+        guess(m)
+        return 0
+    }
+    if op == layout.Op.TAGS {
+        if !m.*.has || m.*.cr3 & 0xFFF != 0 { bad(Wrong.FAULT, m.*.cr3, 1, 0) }
+        m.*.on = true
+        return 0
+    }
+    // (The local APIC's id, x2APIC's register 0x802.)
+    if op == layout.Op.RDMSR { return if a1 == 0x802 { @intCast(isize, mine) } else if a1 == cpu.Msr.GS_BASE { @bitCast(isize, @intFromPtr(&blocks[mine])) } else { 0 } }
+    if op == layout.Op.PAUSE {
+        // (Processor 2 waits with the kernel for processor 1, which is in
+        // the middle of nothing: it takes its interrupt.)
+        if stepping && mine == 2 {
+            const ran = runs
+            answers()
+            mine = 2
+            runs = ran
+            return 0
+        }
+        guess(m)
+        _ = unsafe { linux.syscall0(24) }
+        return 0
+    }
+    return if op == layout.Op.INB { 0xFF } else { 0 }
+}
+
+fn two(op: usize, a1: usize, a2: usize) -> isize {
+    if op == layout.Op.CPUID_AD { return if a1 == 0 { 1 } else { 0 } }
+    if op == layout.Op.CPUID { return if a1 == 1 && machines[mine].has { @intCast(isize, 1) << 49 } else { 0 } }
+    if op == layout.Op.WRMSR { point() }
+    // (An interrupt sent: x2APIC's command register, 0x830.)
+    if op == layout.Op.WRMSR && a1 == 0x830 && a2 & 0xFF == layout.Vector.FLUSH {
+        if (a2 >> 18) & 3 == 3 {
+            _ = @atomicRmw(usize, &sentAll, add, 1, monotonic)
+            var k: usize = 0
+            while k < CPUS {
+                if k != mine { @atomicStore(usize, &pending[k], 1, release) }
+                k += 1
+            }
+        } else if a2 >> 32 < CPUS {
+            _ = @atomicRmw(usize, &sentOne, add, 1, monotonic)
+            @atomicStore(usize, &pending[a2 >> 32], 1, release)
+        }
+        _ = @atomicRmw(usize, &commandsSent, add, 1, release)
+    }
+    return 0
+}
+
+var blocks: [CPUS][64]usize = undefined
+var arenas: [CPUS]usize = undefined
+
+// The interrupt that waits for this processor is taken, soon or late (it
+// takes its time from one processor to the other).
+threadlocal var late: usize = 0
+fn interrupts() -> void {
+    if @atomicLoad(usize, &pending[mine], acquire) == 0 { return }
+    if late > 0 {
+        late -= 1
+        return
+    }
+    if chance(4) == 0 {
+        late = chance(10)
+        return
+    }
+    @atomicStore(usize, &pending[mine], 0, seq_cst)
+    smp.flushHere(mine)
+}
+
+// ---- the processes ----
+
+const MOST: usize = 7
+// The pages the programs use: WINDOW of them at one place, the first
+// ones of the break after them.
+const WINDOW: usize = 48
+const BROKEN: usize = 16
+const PAGES: usize = WINDOW + BROKEN
+const AT: usize = Process.MMAP_BASE + 0x40000000
+const BREAK: usize = 0x10000000
+
+fn placeOf(k: usize) -> usize { return if k < WINDOW { AT + k * P } else { BREAK + (k - WINDOW) * P } }
+
+// What the test knows of a process. A page's writes are counted in the
+// page itself, by whoever writes it. `seen`: a count that every reader
+// must find or a higher one, below; above 32 bits how often the page was
+// given back so far. `open`: how many calls that give the page back are
+// not over.
+const Life = struct {
+    p: ?*Process
+    // The number its pages carry (a branch has its parent's: their pages
+    // are the same until one writes), and one of its own.
+    family: usize
+    name: usize
+    // How many processors may run it at once, and do.
+    threads: usize
+    running: usize
+    dying: bool
+    // Odd while a branch narrows its pages.
+    narrowing: usize
+    // Its mapping of an object: the address, below its twelve bits the
+    // object and how often that one was made again (0: none).
+    shared: usize
+    seen: [PAGES]usize
+    open: [PAGES]usize
+}
+
+var lives: [MOST]Life = undefined
+// A round of two processes with a thread for each processor that change
+// NARROW pages and little else: what one processor changes, the others
+// load at that moment.
+var narrow = false
+const NARROW: usize = 5
+var names: usize = 0
+
+const OBJECTS: usize = 3
+const OBJECT_PAGES: usize = 24
+var held: [OBJECTS]usize = undefined
+var madeAgain: [OBJECTS]usize = undefined
+// What the test last wrote into each page (0: not made).
+var written: [OBJECTS][OBJECT_PAGES]usize = undefined
+
+fn word(frame: usize, k: usize) -> *usize { return &entries(frame)[k] }
+
+// ---- a program's accesses ----
+
+var accesses: usize = 0
+
+// An access of a program's thread, or the kernel's own (`kernel`), to
+// its page `k` through what the processor has for it: whether the
+// translation allows it. What it finds is held against what must be
+// there.
+fn access(l: *Life, k: usize, write: bool) -> bool {
+    const m = &machines[mine]
+    const address = placeOf(k)
+    const narrowed = @atomicLoad(usize, &l.*.narrowing, acquire)
+    // (In this order: `mark` raises `open` first. The other way round a
+    // call that begins between the two would be taken for one that is
+    // over, with its own count.)
+    const before = @atomicLoad(usize, &l.*.seen[k], seq_cst)
+    const shut = @atomicLoad(usize, &l.*.open[k], seq_cst) == 0
+    const e = translation(m, address)
+    if e == 0 { return false }
+    if write && e & Page.WRITABLE == 0 {
+        // (The fault drops the translation it came from.)
+        line(m, address).*.page = 0
+        return false
+    }
+    const frame = e & Page.ADDRESS
+    const many = holders(frame)
+    if many == 0 {
+        bad(Wrong.FREE, k, e, l.*.name)
+        return true
+    }
+    const name = (l.*.family << 12) | (k + 1)
+    const has = read(word(frame, 1))
+    if has != 0 && has != name { bad(Wrong.FOREIGN, name, has, e) }
+    var count: usize = 0
+    if write {
+        if has == 0 {
+            const put = @cmpxchgStrong(usize, word(frame, 1), 0, name, seq_cst, acquire)
+            if !put.0 && put.1 != name { bad(Wrong.FOREIGN, name, put.1, e) }
+        }
+        if many > 1 && narrowed & 1 == 0 && @atomicLoad(usize, &l.*.narrowing, seq_cst) == narrowed { bad(Wrong.SHARED, k, e, l.*.name) }
+        hesitate()
+        count = @atomicRmw(usize, word(frame, 2), add, 1, seq_cst) + 1
+    } else {
+        count = read(word(frame, 2))
+    }
+    // (Nothing gave the page back meanwhile.)
+    if shut && @atomicLoad(usize, &l.*.seen[k], seq_cst) >> 32 == before >> 32 {
+        if count < before & 0xFFFFFFFF { bad(Wrong.OLD, k, count, before) }
+        var now = @atomicLoad(usize, &l.*.seen[k], acquire)
+        while write && now >> 32 == before >> 32 && now & 0xFFFFFFFF < count {
+            const put = @cmpxchgStrong(usize, &l.*.seen[k], now, (now & ~@intCast(usize, 0xFFFFFFFF)) | count, seq_cst, acquire)
+            if put.0 { break }
+            now = put.1
+        }
+    }
+    _ = @atomicRmw(usize, &accesses, add, 1, monotonic)
+    return true
+}
+
+// A read of the object a process has mapped: at least what was written
+// there before the read began.
+fn readObject(l: *Life, k: usize) -> bool {
+    const m = &machines[mine]
+    const what = @atomicLoad(usize, &l.*.shared, acquire)
+    if what == 0 { return true }
+    const which = what & 3
+    const again = (what >> 2) & 0x3FF
+    const address = Page.down(what) + k * P
+    const same = @atomicLoad(usize, &madeAgain[which], acquire) & 0x3FF == again
+    const before = @atomicLoad(usize, &written[which][k], acquire)
+    const e = translation(m, address)
+    if e == 0 { return false }
+    if holders(e & Page.ADDRESS) == 0 { bad(Wrong.FREE, k, e, what) }
+    const found = read(word(e & Page.ADDRESS, 2))
+    if same && @atomicLoad(usize, &l.*.shared, seq_cst) == what && @atomicLoad(usize, &madeAgain[which], seq_cst) & 0x3FF == again && found < before { bad(Wrong.OLD_OBJECT, k, found, before) }
+    return true
+}
+
+// ---- the kernel's part ----
+
+// What the processor is at: the process it runs, and the calls whose
+// change is not over (the caller went on: munmap).
+threadlocal var runs: usize = MOST
+const Later = struct {
+    life: usize
+    name: usize
+    from: usize
+    to: usize
+    number: usize
+    asked: processors.Mask
+}
+threadlocal var later: [8]Later = undefined
+threadlocal var lateCount: usize = 0
+
+// The kernel let go, and the thread waits for the change this entry told
+// it to wait for, as on its way out: whether there was one.
+fn comesOut(l: *Life) -> bool {
+    var asked: processors.Mask = undefined
+    var number_: usize = 0
+    if l.*.p != null && l.*.p.?.*.heldNumber != 0 {
+        number_ = l.*.p.?.*.heldNumber
+        asked = l.*.p.?.*.heldAsked
+        l.*.p.?.*.heldNumber = 0
+    }
+    smp.unlockToUser()
+    if number_ == 0 { return false }
+    while !smp.waitFlush(mine, number_, &asked, 1 << 40) {
+        // (Minutes: somebody never answers.)
+        if @atomicLoad(bool, &over, acquire) { return true }
+        bad(Wrong.ENDLESS, number_, l.*.name, 0)
+    }
+    return true
+}
+
+fn mark(l: *Life, from: usize, to: usize, opens: bool) -> void {
+    var k = from
+    while k < to {
+        if opens {
+            _ = @atomicRmw(usize, &l.*.open[k], add, 1, seq_cst)
+            @atomicStore(usize, &l.*.seen[k], ((l.*.seen[k] >> 32) + 1) << 32, seq_cst)
+        } else {
+            _ = @atomicRmw(usize, &l.*.open[k], sub, 1, seq_cst)
+        }
+        k += 1
+    }
+}
+
+// The calls whose changes are over by now (`all`: waited for), with the
+// kernel.
+fn settle(all: bool) -> void {
+    var k: usize = 0
+    while k < lateCount {
+        const c = &later[k]
+        const l = &lives[c.*.life]
+        if l.*.name == c.*.name && l.*.p != null {
+            if all { smp.completeFlush(c.*.number, &c.*.asked) }
+            if !smp.flushed(c.*.number, &c.*.asked) {
+                k += 1
+                continue
+            }
+            l.*.p.?.reap()
+            mark(l, c.*.from, c.*.to, false)
+        }
+        lateCount -= 1
+        later[k] = later[lateCount]
+    }
+}
+
+// A call of the process this processor runs that gives pages [from, to)
+// back; made again as long as it answers so.
+fn gives(what: usize, from: usize, to: usize) -> void {
+    const l = &lives[runs]
+    const p = l.*.p.?
+    smp.lock(mine)
+    if lateCount == later.length { settle(true) }
+    mark(l, from, to, true)
+    const start = placeOf(from)
+    const length = (to - from) * P
+    while true {
+        var answer: isize = 0
+        if what == 0 {
+            answer = p.munmap(start, length)
+        } else if what == 1 {
+            answer = p.mmapAt(start, length, true, false)
+        } else if what == 2 {
+            answer = p.dropPages(start, length)
+        } else if what == 3 {
+            p.unmapNow(start, length)
+        } else {
+            answer = @bitCast(isize, p.brk(start))
+        }
+        if answer != wait.AGAIN { break }
+        _ = comesOut(l)
+        smp.lock(mine)
+    }
+    // (The caller goes on, and the change is not over: it is looked at
+    // later. The pages are not used again before it is.)
+    var newest = process.Change.MOST
+    var k: usize = 0
+    while k < process.Change.MOST && p.*.heldNumber == 0 {
+        const c = &p.*.changes[k]
+        if c.*.kind == process.Change.HELD && c.*.from < placeOf(to - 1) + P && start < c.*.to && (newest == process.Change.MOST || c.*.number > p.*.changes[newest].number) { newest = k }
+        k += 1
+    }
+    if newest != process.Change.MOST {
+        const c = &p.*.changes[newest]
+        later[lateCount] = Later.{ .life = runs, .name = l.*.name, .from = from, .to = to, .number = c.*.number, .asked = c.*.asked }
+        lateCount += 1
+        smp.unlockToUser()
+        return
+    }
+    _ = comesOut(l)
+    mark(l, from, to, false)
+}
+
+// The fault of an access: whether it is to be made again.
+fn fault(address: usize, write: bool) -> bool {
+    const l = &lives[runs]
+    smp.lock(mine)
+    const again = l.*.p.?.fault(address, write, true)
+    _ = comesOut(l)
+    return again
+}
+
+fn uses(k: usize, write: bool) -> void {
+    // (It computed something first, and an interrupt may be on its way.)
+    if chance(8) == 0 { stands(4000) }
+    var turns: usize = 0
+    while !access(&lives[runs], k, write) && fault(placeOf(k) + chance(P), write) {
+        interrupts()
+        turns += 1
+        if turns == 1000000 {
+            bad(Wrong.ENDLESS, k, lives[runs].name, 1)
+            return
+        }
+    }
+}
+
+// The kernel writes to a page of the program that runs, for a call.
+fn kernelWrites(k: usize) -> void {
+    const l = &lives[runs]
+    smp.lock(mine)
+    if l.*.p.?.prepare(placeOf(k) + 8, 8, true) {
+        // (A translation from before may say it cannot: a fault inside
+        // the kernel, which finds the page as it has to be.)
+        if !access(l, k, true) && !access(l, k, true) { bad(Wrong.PREPARED, k, l.*.name, 0) }
+    }
+    _ = comesOut(l)
+}
+
+fn begin(k: usize, count: usize) -> bool {
+    const made = scheduler.processes().create(1)
+    if made == null { return false }
+    const p = made.?
+    p.*.space = Space.create()
+    p.*.breakStart = BREAK
+    p.*.breakEnd = BREAK
+    names += 1
+    lives[k] = Life.{ .p = p, .family = names, .name = names, .threads = count, .running = 0, .dying = false, .narrowing = 0, .shared = 0, .seen = undefined, .open = undefined }
+    var i: usize = 0
+    while i < PAGES {
+        lives[k].seen[i] = 0
+        lives[k].open[i] = 0
+        i += 1
+    }
+    p.*.threadCount = count
+    p.*.reuses = count > 1
+    return true
+}
+
+// The process this processor runs branches into `other`, which has one
+// thread. (With the kernel; the parent's thread waits as the call does.)
+fn branches(other: usize) -> void {
+    const l = &lives[runs]
+    const p = l.*.p.?
+    const made = scheduler.processes().create(p.*.pid)
+    if made == null { return }
+    const child = made.?
+    var seen: [PAGES]usize = undefined
+    var k: usize = 0
+    while k < PAGES {
+        seen[k] = if @atomicLoad(usize, &l.*.open[k], acquire) == 0 { l.*.seen[k] & 0xFFFFFFFF } else { 0 }
+        k += 1
+    }
+    @atomicStore(usize, &l.*.narrowing, l.*.narrowing + 1, seq_cst)
+    if !child.forkFrom(p) {
+        scheduler.processes().discard(child)
+        @atomicStore(usize, &l.*.narrowing, l.*.narrowing + 1, seq_cst)
+        return
+    }
+    names += 1
+    lives[other] = Life.{ .p = child, .family = l.*.family, .name = names, .threads = 1, .running = 0, .dying = false, .narrowing = 0, .shared = l.*.shared, .seen = seen, .open = undefined }
+    k = 0
+    while k < PAGES {
+        lives[other].open[k] = 0
+        k += 1
+    }
+    child.*.threadCount = 1
+    // (The child runs once the pages are narrowed everywhere.)
+    lives[other].threads = 0
+    const number_ = p.*.heldNumber
+    const asked = p.*.heldAsked
+    if number_ != 0 { smp.completeFlush(number_, &asked) }
+    p.*.heldNumber = 0
+    p.reap()
+    lives[other].threads = 1
+    @atomicStore(usize, &l.*.narrowing, l.*.narrowing + 1, seq_cst)
+}
+
+// The process's memory goes, with the kernel: no processor has its space
+// loaded but this one.
+fn ends(k: usize) -> void {
+    const p = lives[k].p.?
+    lives[k].p = null
+    p.releaseMemory()
+    if !p.*.loaded.isEmpty() { bad(Wrong.SET, p.*.loaded.words[0], 0, 0) }
+    p.*.threadCount = 1
+    p.*.heldNumber = 0
+    scheduler.processes().discard(p)
+}
+
+// This processor runs another process, or none: chosen with the kernel,
+// its space loaded with it or after it was let go.
+fn switches(idle: bool) -> void {
+    smp.lock(mine)
+    settle(false)
+    if runs != MOST {
+        lives[runs].running -= 1
+        // (The last of one that ends: its memory goes where nobody else
+        // has it loaded any more.)
+        if lives[runs].dying && lives[runs].running == 0 && !lives[runs].p.?.*.loaded.anyBut(mine) { ends(runs) }
+    }
+    runs = MOST
+    var tries: usize = if idle { 0 } else { 4 }
+    while tries > 0 {
+        const k = chance(if narrow { 2 } else { MOST })
+        if lives[k].p != null && !lives[k].dying && lives[k].running < lives[k].threads {
+            runs = k
+            lives[k].running += 1
+            break
+        }
+        tries -= 1
+    }
+    if chance(2) == 0 {
+        if runs == MOST { _ = Space.boot().activate(null) } else { _ = lives[runs].p.?.*.space.activate(&lives[runs].p.?.*.loaded) }
+        smp.unlockToUser()
+    } else {
+        smp.unlockToUser()
+        hesitate()
+        comesIn(runs)
+    }
+}
+
+// The space of the process in `k` (MOST: none) loaded by this processor,
+// which has not the kernel, as the scheduler does it (goesTo, leaveSpace):
+// where the kernel's holder changes the space it goes to the boot tables
+// and loads it with the kernel.
+fn comesIn(k: usize) -> void {
+    if k == MOST {
+        _ = Space.leave(mine)
+        return
+    }
+    const p = lives[k].p.?
+    // (Often as another one has the kernel: it may be in the middle of a
+    // change.)
+    var turns: usize = if chance(2) == 0 { 3000 } else { 0 }
+    while turns > 0 && smp.depth() == 0 { turns -= 1 }
+    if p.*.space.load(&p.*.loaded, mine) != Space.BARRED { return }
+    _ = Space.leave(mine)
+    hesitate()
+    _ = @atomicRmw(usize, &barred, add, 1, monotonic)
+    smp.lock(mine)
+    _ = p.*.space.activate(&p.*.loaded)
+    smp.unlockToUser()
+}
+
+// How often a space was changed as a processor came to it.
+var barred: usize = 0
+
+// Something that needs the kernel and no process of its own.
+fn tends() -> void {
+    smp.lock(mine)
+    settle(false)
+    const what = chance(12)
+    const k = chance(MOST)
+    if what < 4 {
+        if lives[k].p == null { _ = begin(k, if chance(2) == 0 { 1 } else { CPUS }) }
+    } else if what == 4 {
+        // (One that nobody runs ends here; else with the last of them.)
+        if lives[k].p != null {
+            lives[k].dying = true
+        }
+    } else if what == 5 {
+        if lives[k].p != null && lives[k].dying && lives[k].running == 0 && !lives[k].p.?.*.loaded.anyBut(mine) { ends(k) }
+    } else if what < 9 {
+        // A page of an object is written, made for it where it was not:
+        // who read the zero page there has to see it.
+        const which = chance(OBJECTS)
+        const page = chance(OBJECT_PAGES)
+        const frame = objects.table().at(held[which]).madeAt(page)
+        if frame != 0 {
+            const count = @atomicRmw(usize, word(frame, 2), add, 1, seq_cst) + 1
+            @atomicStore(usize, &written[which][page], count, release)
+        }
+    } else if what == 9 {
+        // Another object in the place of one: none of its pages made.
+        const which = chance(OBJECTS)
+        @atomicStore(usize, &madeAgain[which], madeAgain[which] + 1, seq_cst)
+        var page: usize = 0
+        while page < OBJECT_PAGES {
+            written[which][page] = 0
+            page += 1
+        }
+        objects.table().release(held[which])
+        held[which] = objects.table().create(OBJECT_PAGES)
+    } else if lives[k].p != null {
+        lives[k].p.?.reap()
+    }
+    smp.unlockToUser()
+}
+
+// The object mapped by the process this processor runs goes, and another
+// is mapped.
+fn mapsObject() -> void {
+    const l = &lives[runs]
+    const p = l.*.p.?
+    smp.lock(mine)
+    const what = l.*.shared
+    @atomicStore(usize, &l.*.shared, 0, seq_cst)
+    if what != 0 {
+        while p.munmap(Page.down(what), OBJECT_PAGES * P) == wait.AGAIN {
+            _ = comesOut(l)
+            smp.lock(mine)
+        }
+        _ = comesOut(l)
+        smp.lock(mine)
+        // (Its other threads may have mapped one meanwhile.)
+        if l.*.shared != 0 {
+            smp.unlockToUser()
+            return
+        }
+    }
+    const which = chance(OBJECTS)
+    const start = p.mapShared(objects.table().at(held[which]), 0, OBJECT_PAGES, false)
+    if start >= 0 { @atomicStore(usize, &l.*.shared, @bitCast(usize, start) | which | ((madeAgain[which] & 0x3FF) << 2), seq_cst) }
+    _ = comesOut(l)
+}
+
+var steps: usize = 0
+var most: usize = 0
+var middle: usize = 0
+
+// A program's thread and the kernel, turn by turn.
+fn run() -> void {
+    while !@atomicLoad(bool, &over, acquire) {
+        const step = @atomicRmw(usize, &steps, add, 1, monotonic)
+        if step >= most { break }
+        // (The settings' word, while the system runs.)
+        if middle != 0 && step == middle { memory.startTags() }
+        if middle != 0 && step == 2 * middle {
+            @atomicStore(usize, &turning, Turning.ABOUT, seq_cst)
+            var turns: usize = 60000
+            while turns > 0 && @atomicLoad(usize, &turning, acquire) == Turning.ABOUT { turns -= 1 }
+            memory.endTags()
+            var many: usize = if narrow && runs != MOST { 3 } else { 0 }
+            while many > 0 {
+                gives(1, 0, NARROW)
+                many -= 1
+            }
+            @atomicStore(usize, &turning, Turning.NO, seq_cst)
+        }
+        interrupts()
+        const what = chance(100)
+        if narrow && runs != MOST {
+            if what < 40 {
+                switches(false)
+            } else if what < 65 {
+                const from = chance(NARROW)
+                gives(1, from, from + 1 + chance(NARROW - from))
+            } else {
+                uses(chance(NARROW), chance(2) == 0)
+            }
+            continue
+        }
+        if what < 14 || (runs != MOST && @atomicLoad(bool, &lives[runs].dying, monotonic)) {
+            switches(false)
+        } else if what < 24 && !narrow {
+            tends()
+        } else if runs == MOST {
+            hesitate()
+        } else if what < 36 {
+            const from = chance(WINDOW)
+            const room = WINDOW - from
+            const many = 1 + chance(if chance(3) == 0 { room } else if room < 5 { room } else { 5 })
+            const call = chance(8)
+            gives(if call == 0 { 0 } else if call < 6 { 1 } else if call == 6 { 2 } else { 3 }, from, from + many)
+        } else if what < 40 {
+            moves()
+        } else if what < 44 {
+            kernelWrites(chance(PAGES))
+        } else if what < 46 {
+            smp.lock(mine)
+            const other = chance(MOST)
+            if lives[other].p == null { branches(other) }
+            _ = comesOut(&lives[runs])
+        } else if what < 48 {
+            mapsObject()
+        } else {
+            var turns = 1 + chance(12)
+            while turns > 0 {
+                if chance(5) == 0 {
+                    const page = chance(OBJECT_PAGES)
+                    const shared = @atomicLoad(usize, &lives[runs].shared, acquire)
+                    if !readObject(&lives[runs], page) && shared != 0 { _ = fault(Page.down(shared) + page * P, false) }
+                } else {
+                    uses(chance(PAGES), chance(2) == 0)
+                }
+                guess(&machines[mine])
+                interrupts()
+                turns -= 1
+            }
+        }
+    }
+    // Every processor leaves what it ran, and nothing is waited for.
+    switches(true)
+    const idle = Space.boot()
+    _ = idle.activate(null)
+    _ = @atomicRmw(usize, &left, add, 1, seq_cst)
+    while @atomicLoad(usize, &left, acquire) < CPUS {
+        smp.answer(mine)
+        _ = unsafe { linux.syscall0(24) }
+    }
+}
+
+var left: usize = 0
+
+// The break up or down: pages of it given back.
+fn moves() -> void {
+    const l = &lives[runs]
+    const p = l.*.p.?
+    const to = WINDOW + chance(BROKEN)
+    if placeOf(to) < @atomicLoad(usize, &p.*.breakEnd, monotonic) {
+        gives(4, to, PAGES)
+    } else {
+        smp.lock(mine)
+        // (Up only: another thread may have moved it.)
+        while placeOf(to) > p.*.breakEnd && @bitCast(isize, p.brk(placeOf(to))) == wait.AGAIN {
+            _ = comesOut(l)
+            smp.lock(mine)
+        }
+        _ = comesOut(l)
+    }
+}
+
+fn processor(id: usize) -> void {
+    mine = id
+    runs = MOST
+    lateCount = 0
+    seed = 88172645463325252 + id * 7919 + round * 104729
+    run()
+}
+
+// ---- the machine ----
+
+var round: usize = 0
+
+fn boot() -> void {
+    const info = Bytes.pointer(layout.Blob.virtual(layout.Blob.BOOT_INFO))
+    const none = Bytes.pointer(layout.Memory.virtual(layout.Memory.FREE))
+    const magic = "BRIXFS03"
+    var k: usize = 0
+    while k < 8 {
+        none[k] = magic[k]
+        k += 1
+    }
+    Bytes.write64(none, 8, 0)
+    Bytes.write64(info, layout.Info.ARCHIVE_PHYS, layout.Memory.FREE)
+    Bytes.write64(info, layout.Info.ARCHIVE_SIZE, P)
+    Bytes.write64(info, layout.Info.FREE_PHYS, layout.Memory.FREE + P)
+    Bytes.write64(info, layout.Info.MBI, 0)
+    memory.allFrames().init()
+    mine = 0
+    k = 0
+    while k < CPUS {
+        const m = &machines[k]
+        m.*.has = true
+        m.*.on = false
+        m.*.cr3 = layout.Memory.BLOB + layout.Blob.PML4
+        m.*.serial = 0
+        m.*.keeps = 0
+        m.*.single = 0
+        m.*.whole = 0
+        var tag: usize = 0
+        while tag < TAGS {
+            forgetTag(m, tag)
+            tag += 1
+        }
+        pending[k] = 0
+        k += 1
+    }
+    const found = smp.processors()
+    found.*.running = 1
+    found.*.usable = true
+    found.*.x2 = true
+    found.*.came = 0
+    found.*.listed.clear()
+    smp.armFlush()
+    k = 0
+    while k < CPUS {
+        mine = k
+        found.*.listed.add(k)
+        // (The first one is there; the others come in.)
+        if k != 0 { smp.joined(k) }
+        smp.arenas.at(k).* = @intFromPtr(&arenas[k])
+        k += 1
+    }
+    mine = 0
+    _ = console.logOnly(true)
+    vfs.fileSystem().init()
+    scheduler.processes().init()
+    objects.table().init()
+    objects.spreadMade = native_objects.spreadMade
+    k = 0
+    while k < MOST {
+        lives[k].p = null
+        k += 1
+    }
+}
+
+// ---- one step after the other ----
+
+// Whether the processor has a translation of `page` under any tag but
+// that of its tables in use.
+fn keeps(id: usize, page: usize) -> bool {
+    const m = &machines[id]
+    var tag: usize = 0
+    while tag < TAGS {
+        if tag != tagOf(m) && m.*.lines[tag][(page / P) % LINES].page == page { return true }
+        tag += 1
+    }
+    return false
+}
+
+fn has(id: usize, page: usize) -> bool { return line(&machines[id], page).*.page == page }
+
+fn loads(id: usize, k: usize) -> void {
+    mine = id
+    runs = k
+    if k == MOST { _ = Space.boot().activate(null) } else { _ = lives[k].p.?.*.space.activate(&lives[k].p.?.*.loaded) }
+}
+
+fn quiet(m: *Machine) -> void {
+    var tag: usize = 0
+    while tag < TAGS {
+        forgetTag(m, tag)
+        tag += 1
+    }
+}
+
+fn inOrder() -> u8 {
+    boot()
+    // (No guesses here would do as well, but they change nothing: what a
+    // test looks at is a page it touched itself.)
+    const A = placeOf(0)
+    var k: usize = 0
+    while k < MOST {
+        if !begin(k, 1) { return 20 }
+        k += 1
+    }
+    // Without tags every load drops what was there.
+    loads(1, 0)
+    gives(1, 0, WINDOW)
+    uses(0, true)
+    if !has(1, A) || machines[1].on { return 21 }
+    loads(1, 1)
+    loads(1, 0)
+    if machines[1].keeps != 0 || machines[1].whole < 3 || tagOf(&machines[1]) != 0 { return 22 }
+
+    // With them a space comes back with its translations.
+    memory.startTags()
+    loads(1, 1)
+    gives(1, 0, WINDOW)
+    loads(1, 0)
+    uses(0, true)
+    const whole = machines[1].whole
+    if !machines[1].on || tagOf(&machines[1]) == 0 { return 23 }
+    loads(1, 1)
+    if !keeps(1, A) || has(1, A) { return 24 }
+    loads(1, 0)
+    if !has(1, A) || machines[1].keeps != 2 || machines[1].whole != whole || memory.tagCounts().kept != 2 { return 25 }
+    // Changed by another processor meanwhile, it does not.
+    loads(1, 1)
+    loads(2, 0)
+    gives(1, 0, 1)
+    if !keeps(1, A) || memory.tagCounts().marks != 1 { return 26 }
+    loads(2, MOST)
+    const drops = memory.tagCounts().drops
+    loads(1, 0)
+    if memory.tagCounts().drops != drops + 1 || machines[1].whole != whole + 1 { return 27 }
+    uses(0, false)
+    // Changed by the processor that has it, nothing is dropped but the
+    // page, now or later.
+    uses(5, true)
+    gives(1, 0, 1)
+    if has(1, A) && translation(&machines[1], A) & Page.ADDRESS == 0 { return 28 }
+    loads(1, 1)
+    loads(1, 0)
+    if machines[1].whole != whole + 1 || !has(1, placeOf(5)) { return 29 }
+
+    // A space that is gone: the next one has its root frame, and none of
+    // its translations.
+    uses(5, true)
+    const root = lives[0].p.?.*.space.root
+    const serial = lives[0].p.?.*.space.serial()
+    loads(1, 1)
+    smp.lock(1)
+    ends(0)
+    if !begin(0, 1) { return 30 }
+    smp.unlockToUser()
+    if lives[0].p.?.*.space.root != root || lives[0].p.?.*.space.serial() == serial { return 31 }
+    const before = machines[1].whole
+    loads(1, 0)
+    if machines[1].whole != before + 1 { return 32 }
+    if access(&lives[0], 5, false) { return 33 }
+    gives(1, 0, WINDOW)
+    uses(0, true)
+
+    // Six spaces keep a tag each (once the one of the space that is gone
+    // came round); the seventh takes one of theirs.
+    k = 0
+    while k < 12 {
+        loads(1, k % 6)
+        k += 1
+    }
+    var kept = machines[1].keeps
+    k = 0
+    while k < 6 {
+        loads(1, k)
+        k += 1
+    }
+    if machines[1].keeps != kept + 6 { return 34 }
+    loads(1, 6)
+    kept = machines[1].keeps
+    var missing: usize = 0
+    k = 0
+    while k < 6 {
+        const was = machines[1].keeps
+        loads(1, k)
+        if machines[1].keeps == was { missing += 1 }
+        k += 1
+    }
+    if missing == 0 { return 35 }
+
+    // A device's window in the kernel's half, which is in every space's
+    // tables: put there, and asked for again as it is, it drops nothing;
+    // given another caching, what each processor keeps of any space may
+    // be the window as it was, and none of it is used again.
+    const WINDOW_AT: usize = 0xE0000000
+    loads(2, 0)
+    loads(1, 5)
+    loads(1, 0)
+    kept = machines[1].keeps
+    if memory.Device.map(WINDOW_AT, P, 0) != VIEW + WINDOW_AT || memory.Device.map(WINDOW_AT, P, 0) == 0 { return 43 }
+    loads(1, 5)
+    loads(1, 0)
+    if machines[1].keeps != kept + 2 { return 44 }
+    const single = machines[1].single
+    smp.lock(1)
+    if memory.Device.map(WINDOW_AT, P, memory.Device.UNCACHED) != VIEW + WINDOW_AT { return 45 }
+    smp.unlockToUser()
+    if machines[1].single != single + 1 { return 46 }
+    loads(1, 5)
+    loads(1, 0)
+    loads(2, 5)
+    const second = machines[2].keeps
+    loads(2, 0)
+    if machines[1].keeps != kept + 2 || machines[2].keeps != second || memory.missedMark() { return 47 }
+
+    // A processor without PCID beside them: every load drops, no tag.
+    machines[3].has = false
+    loads(3, 6)
+    loads(3, 5)
+    loads(3, 6)
+    if machines[3].on || machines[3].keeps != 0 || tagOf(&machines[3]) != 0 || memory.tagCounts().keep != 2 { return 36 }
+    if memory.missedMark() { return 37 }
+
+    // A mark that is missing: a count of a change (two steps of 2 in the
+    // root's word 266) that nobody marked for.
+    loads(1, 0)
+    uses(0, true)
+    loads(1, 1)
+    entries(root)[266] += 4
+    if !keeps(1, A) { return 38 }
+    loads(1, 0)
+    quiet(&machines[3])
+    if !memory.tagsOver() || !memory.missedMark() || memory.missedMark() { return 39 }
+    // (The tags are over: tag 0 at the next load, dropped each time.)
+    loads(1, 1)
+    loads(1, 0)
+    if tagOf(&machines[1]) != 0 { return 40 }
+    memory.startTags()
+    if memory.tagsOn() { return 41 }
+    k = 1
+    while k < CPUS {
+        loads(k, MOST)
+        k += 1
+    }
+    smp.lock(3)
+    k = 0
+    while k < MOST {
+        ends(k)
+        k += 1
+    }
+    smp.unlockToUser()
+    mine = 0
+    return if wrong == 0 { 0 } else { 42 }
+}
+
+// ---- one in the middle of the other ----
+
+// What is stopped: processor 1 loads the first process's space, leaves
+// it, or answers a change; or processor 2 changes the space, and
+// processor 1 does one of those in the middle of it. (Processor 2 has the
+// kernel for its change, so processor 1 comes and goes without it.)
+const Stopped = struct {
+    pub const COMES: usize = 0
+    pub const LEAVES: usize = 1
+    pub const ANSWERS: usize = 2
+    pub const CHANGES: usize = 3
+    pub const KINDS: usize = 6
+}
+// The tags: never on, on, put off or on in the middle, just before the
+// change.
+const Setting = struct {
+    pub const NEVER: usize = 0
+    pub const ON: usize = 1
+    pub const GOES_OFF: usize = 2
+    pub const GOES_ON: usize = 3
+    pub const KINDS: usize = 4
+}
+// What the other processor does in the middle: changes the space, or ends
+// the process where nobody else has its space loaded, and another begins
+// in its frames, or makes a page of an object that the process has mapped
+// and read as zeros, from another space (Process.spreadObjectPage: a
+// change by one that does not run the process, without a look at who
+// does before it).
+const Other = struct {
+    pub const CHANGES: usize = 0
+    pub const ENDS: usize = 1
+    pub const SPREADS: usize = 2
+    pub const KINDS: usize = 3
+}
+var setting: usize = 0
+var other: usize = 0
+
+// A change processor 2 made: its number, whom it waits for, and whether
+// it is over (its pages are used anew since).
+const Made = struct {
+    from: usize
+    to: usize
+    number: usize
+    asked: processors.Mask
+    begun: bool
+    done: bool
+}
+var made: [2]Made = undefined
+
+// Processor 2 gives pages back, as far as it comes without waiting.
+fn change(which: usize, from: usize, to: usize) -> void {
+    mine = 2
+    runs = 0
+    const p = lives[0].p.?
+    const c = &made[which]
+    c.*.from = from
+    c.*.to = to
+    c.*.begun = true
+    c.*.done = false
+    smp.lock(2)
+    mark(&lives[0], from, to, true)
+    if p.mmapAt(placeOf(from), (to - from) * P, true, false) < 0 { bad(Wrong.PREPARED, which, 0, 1) }
+    c.*.number = p.*.heldNumber
+    c.*.asked = p.*.heldAsked
+    p.*.heldNumber = 0
+    smp.unlockToUser()
+    _ = goesOn(which)
+}
+
+// Whether the change is over: then processor 2 writes to its pages, in
+// the frames there are.
+fn goesOn(which: usize) -> bool {
+    const c = &made[which]
+    if !c.*.begun || c.*.done { return true }
+    if c.*.number != 0 && !smp.flushed(c.*.number, &c.*.asked) { return false }
+    mine = 2
+    runs = 0
+    smp.lock(2)
+    lives[0].p.?.reap()
+    smp.unlockToUser()
+    mark(&lives[0], c.*.from, c.*.to, false)
+    c.*.done = true
+    var k = c.*.from
+    while k < c.*.to {
+        uses(k, true)
+        k += 1
+    }
+    return true
+}
+
+fn changesNow() -> void {
+    if setting == Setting.GOES_OFF { memory.endTags() }
+    if setting == Setting.GOES_ON { memory.startTags() }
+    if other == Other.ENDS { replaced() } else if other == Other.SPREADS { spreads() } else { change(0, 0, NARROW) }
+}
+
+// (The page of it: one whose line in the processors' caches none of the
+// other pages takes.)
+const OBJECT_PAGE: usize = 20
+
+// Processor 2, which runs the second process, writes the object's page:
+// it is made, and whoever read zeros there sees the write from now on.
+fn spreads() -> void {
+    mine = 2
+    runs = 1
+    smp.lock(2)
+    const frame = objects.table().at(held[0]).madeAt(OBJECT_PAGE)
+    if frame == 0 { bad(Wrong.PREPARED, 0, 0, 4) } else { @atomicStore(usize, word(frame, 2), 1, release) }
+    smp.unlockToUser()
+    @atomicStore(usize, &written[0][OBJECT_PAGE], 1, release)
+}
+
+// Processor 1 has read the object's page as zeros in the first process;
+// the page is made; and processor 1, which came to that process's space or
+// left it in the middle of that, reads what was written there, now and
+// when it left the space and came back.
+fn objectStepped(kind: usize, place: usize) -> u8 {
+    held[0] = objects.table().create(OBJECT_PAGES)
+    madeAgain[0] = 0
+    written[0][OBJECT_PAGE] = 0
+    mine = 1
+    runs = 0
+    smp.lock(1)
+    const start = lives[0].p.?.mapShared(objects.table().at(held[0]), 0, OBJECT_PAGES, false)
+    smp.unlockToUser()
+    if start < 0 { return 109 }
+    lives[0].shared = @bitCast(usize, start)
+    objectAt = @bitCast(usize, start) + OBJECT_PAGE * P
+    if !readsObject() || translation(&machines[1], objectAt) & Page.ADDRESS == 0 { return 110 }
+    loads(2, 1)
+    if kind == Stopped.COMES { loads(1, 1) }
+    when = place
+    between = if kind == Stopped.COMES { comes } else if kind == Stopped.LEAVES { leaves } else { answers }
+    changesNow()
+    const past = between != null
+    between = null
+    if written[0][OBJECT_PAGE] != 1 { return 111 }
+    var k: usize = 0
+    while k < 3 {
+        if k == 1 { answers() }
+        mine = 1
+        if runningOn(1) != 0 { loads(1, 0) }
+        if !readsObject() { return 112 }
+        if k == 1 { loads(1, 1) }
+        k += 1
+    }
+    if memory.missedMark() { return 113 }
+    if wrong != 0 {
+        saysWrong()
+        return 114
+    }
+    return if past { PAST } else { 0 }
+}
+
+// Processor 1 reads the object's page in the first process: whether it can.
+fn readsObject() -> bool {
+    mine = 1
+    runs = 0
+    var turns: usize = 0
+    while !readObject(&lives[0], OBJECT_PAGE) && turns < 8 {
+        _ = fault(objectAt, false)
+        turns += 1
+    }
+    return turns < 8
+}
+
+// The first process ends on processor 2 and another takes its place, if
+// nobody else has it loaded.
+fn replaced() -> void {
+    mine = 2
+    runs = 0
+    smp.lock(2)
+    if lives[0].p.?.*.loaded.anyBut(2) {
+        smp.unlockToUser()
+        return
+    }
+    ends(0)
+    if !begin(0, CPUS) { bad(Wrong.PREPARED, 0, 0, 2) }
+    smp.unlockToUser()
+    loads(2, 0)
+    change(0, 0, NARROW + 1)
+}
+
+// How many of the first process's pages processor 1 finds, when it has
+// its space.
+fn looks() -> usize {
+    mine = 1
+    if runningOn(1) != 0 { return 0 }
+    runs = 0
+    var k: usize = 0
+    var count: usize = 0
+    while k <= NARROW {
+        if access(&lives[0], k, false) { count += 1 }
+        k += 1
+    }
+    return count
+}
+
+fn runningOn(id: usize) -> usize {
+    var k: usize = 0
+    while k < 2 {
+        if memory.activeOf(id) == lives[k].p.?.*.space.serial() { return k }
+        k += 1
+    }
+    return MOST
+}
+
+// (Where the space is being changed it goes to the boot tables, and waits
+// for the kernel: `waits`.)
+var waits = false
+
+fn comes() -> void {
+    mine = 1
+    runs = 0
+    const p = lives[0].p.?
+    if p.*.space.load(&p.*.loaded, 1) != Space.BARRED { return }
+    _ = Space.leave(1)
+    waits = true
+}
+
+fn leaves() -> void {
+    mine = 1
+    runs = 1
+    const p = lives[1].p.?
+    if p.*.space.load(&p.*.loaded, 1) == Space.BARRED { bad(Wrong.PREPARED, 1, 0, 3) }
+}
+
+fn answers() -> void {
+    mine = 1
+    if pending[1] == 0 { return }
+    pending[1] = 0
+    smp.flushHere(1)
+}
+
+// One case: 0 when all was right, PAST when what was stopped has fewer
+// places than `place` + 1.
+const PAST: u8 = 100
+fn stepped(what: usize, place: usize) -> u8 {
+    boot()
+    narrow = true
+    smp.processors().*.running = CPUS
+    if setting == Setting.ON || setting == Setting.GOES_OFF { memory.startTags() }
+    if !begin(0, CPUS) || !begin(1, CPUS) { return 101 }
+    made[0].begun = false
+    made[1].begun = false
+    stepping = true
+    // Processor 1 used the first process's pages, and has them under a tag
+    // where it is in the other one now.
+    loads(2, 0)
+    change(0, 0, NARROW + 1)
+    loads(1, 1)
+    loads(1, 0)
+    if looks() != NARROW + 1 { return 106 }
+    const kind = what % Stopped.CHANGES
+    if other == Other.SPREADS { return objectStepped(kind, place) }
+    if kind == Stopped.COMES { loads(1, 1) }
+    // (The change that is answered: of one page beside the others.)
+    if kind == Stopped.ANSWERS { change(1, NARROW, NARROW + 1) }
+    when = place
+    if what < Stopped.CHANGES {
+        between = changesNow
+        if kind == Stopped.COMES { comes() } else if kind == Stopped.LEAVES { leaves() } else { answers() }
+    } else {
+        between = if kind == Stopped.COMES { comes } else if kind == Stopped.LEAVES { leaves } else { answers }
+        changesNow()
+    }
+    const past = between != null
+    between = null
+    if waits {
+        // (The kernel is let go.)
+        if smp.depth() != 0 || kind != Stopped.COMES || what < Stopped.CHANGES { return 108 }
+        waits = false
+        loads(1, 0)
+    }
+    var k: usize = 0
+    // (What the other one was told as it stood there is not yet done by
+    // it, and the change goes on if it is said to be over.)
+    var round_: usize = 0
+    while round_ < 2 {
+        k = 0
+        while k < 2 {
+            const over_ = goesOn(k)
+            if round_ == 1 && !over_ { return 102 }
+            k += 1
+        }
+        _ = looks()
+        answers()
+        round_ += 1
+    }
+    _ = looks()
+    // The space left and loaded again, changed meanwhile and not.
+    k = 0
+    while k < 3 {
+        loads(1, 1)
+        if k == 1 { change(0, 0, NARROW) }
+        loads(1, 0)
+        _ = looks()
+        answers()
+        if !goesOn(0) { return 103 }
+        if looks() != NARROW + 1 { return 107 }
+        k += 1
+    }
+    if memory.missedMark() { return 104 }
+    if wrong != 0 {
+        saysWrong()
+        return 105
+    }
+    return if past { PAST } else { 0 }
+}
+
+// A round of its own on a machine of its own (the kernel starts once):
+// its answer, below 0 when it did not end by itself.
+fn alone(round_: fn(a: usize, b: usize) -> u8, a: usize, b: usize) -> isize {
+    const child = unsafe { linux.syscall0(FORK) }
+    if child == 0 { linux.exitGroup(@intCast(usize, round_(a, b))) }
+    if child < 0 { return -1 }
+    var status: u32 = 0
+    if unsafe { linux.syscall4(WAIT4, @bitCast(usize, child), @intFromPtr(&status), 0, 0) } != child { return -2 }
+    if status & 0x7F != 0 { return -3 }
+    return @intCast(isize, status >> 8)
+}
+
+// Every case: whether all were right.
+fn everyStep() -> bool {
+    var cases: usize = 0
+    setting = 0
+    while setting < Setting.KINDS {
+        other = 0
+        while other < Other.KINDS {
+            var what: usize = 0
+            while what < Stopped.KINDS {
+                var place: usize = 0
+                // (A process ends where another processor leaves it. And
+                // who makes an object's page waits for the answers with
+                // the kernel, so it is the one that is stopped.)
+                while other == Other.CHANGES || (other == Other.ENDS && what == Stopped.LEAVES) || (other == Other.SPREADS && what >= Stopped.CHANGES) {
+                    const answer = alone(stepped, what, place)
+                    if answer == @intCast(isize, PAST) { break }
+                    cases += 1
+                    if answer != 0 {
+                        say("stepped: setting ")
+                        number(setting)
+                        say(", other ")
+                        number(other)
+                        say(", stopped ")
+                        number(what)
+                        say(", place ")
+                        number(place)
+                        say(if answer < 0 { ": ended by a signal\n" } else { ": failed with " })
+                        if answer > 0 { number(@bitCast(usize, answer)) }
+                        say("\n")
+                        return false
+                    }
+                    place += 1
+                }
+                what += 1
+            }
+            other += 1
+        }
+        setting += 1
+    }
+    say("     one in the middle of the other: ")
+    number(cases)
+    say(" cases\n")
+    return cases > 100
+}
+
+// ---- all at once ----
+
+fn free() -> usize { return memory.allFrames().freeBytes() / P }
+
+// (`which`: the round's number, no two the same.)
+fn together(which: usize, turns: usize, tags: usize, close: bool) -> u8 {
+    round = which
+    boot()
+    const start = free()
+    var k: usize = 0
+    while k < OBJECTS {
+        held[k] = objects.table().create(OBJECT_PAGES)
+        madeAgain[k] = 0
+        var page: usize = 0
+        while page < OBJECT_PAGES {
+            written[k][page] = 0
+            page += 1
+        }
+        k += 1
+    }
+    smp.processors().*.running = CPUS
+    narrow = close
+    if close && (!begin(0, CPUS) || !begin(1, CPUS)) { return 59 }
+    steps = 0
+    most = turns
+    middle = 0
+    left = 0
+    accesses = 0
+    sentOne = 0
+    sentAll = 0
+    if tags == 1 { memory.startTags() }
+    if tags == 2 {
+        middle = turns / 3
+        machines[3].has = close
+    }
+    var made: [CPUS]threads.RawThread = undefined
+    k = 1
+    while k < CPUS {
+        if unsafe { threads.spawnRawInto(threads.Start.default(processor, k), &made[k]) } != threads.Spawned.started { return 60 }
+        k += 1
+    }
+    processor(0)
+    k = 1
+    while k < CPUS {
+        made[k].join()
+        k += 1
+    }
+    if wrong != 0 {
+        saysWrong()
+        return 61
+    }
+    if memory.missedMark() { return 62 }
+    const counts = memory.tagCounts()
+    smp.lock(0)
+    k = 0
+    while k < MOST {
+        if lives[k].p != null { ends(k) }
+        k += 1
+    }
+    k = 0
+    while k < OBJECTS {
+        objects.table().release(held[k])
+        k += 1
+    }
+    smp.unlockToUser()
+    if wrong != 0 { return 63 }
+    if process.changesWaiting() != 0 { return 64 }
+    var kept: usize = 0
+    k = 0
+    while k < CPUS {
+        kept += machines[k].keeps
+        k += 1
+    }
+    // (A short round has too few of everything to be held against that.)
+    if close && tags == 2 { return if counts.kept != kept { 65 } else { 0 } }
+    say(if close && tags == 0 { "     two processes, five pages, without tags: " } else if close { "     two processes, five pages: " } else if tags == 0 { "     without tags: " } else if tags == 1 { "     with tags: " } else { "     tags on and off: " })
+    number(accesses)
+    say(" accesses, ")
+    number(smp.flushChangeCount())
+    say(" changes asked others (")
+    number(sentOne)
+    say(" interrupts to one, ")
+    number(sentAll)
+    say(" to all), ")
+    number(counts.marks)
+    say(" marks, ")
+    number(counts.drops)
+    say(" loads dropped a tag, ")
+    number(kept)
+    say(" kept it; ")
+    number(barred)
+    say(" loads met a change\n")
+    // (The kernel's own counts say the same, and nothing was kept without
+    // tags.)
+    if counts.kept != kept || (tags == 0) != (kept == 0) || (tags == 0) != (counts.marks == 0) { return 65 }
+    if tags == 1 && (counts.keep != CPUS || counts.drops == 0) { return 66 }
+    if sentOne == 0 || sentAll == 0 { return 67 }
+    if close && barred == 0 { return 69 }
+    // (What stays: the tables' own first frames, the zero page.)
+    if free() + 8 < start {
+        say("frames before and after: ")
+        number(start)
+        say(" ")
+        number(free())
+        say("\n")
+        return 68
+    }
+    return 0
+}
+
+fn first_(a: usize, b: usize) -> u8 { return inOrder() }
+
+// The rounds on four threads: with, without, with the setting changed,
+// all of them with many processes; two processes that change a few pages,
+// without and with; and that with the setting changed, many short ones.
+fn rounds(k: usize, unused: usize) -> u8 {
+    if k < 3 { return together(k, TURNS, (k + 1) % 3, false) }
+    if k < 5 { return together(k, TURNS, k - 3, true) }
+    return together(k, TURNS / SHORT, 2, true)
+}
+
+pub fn main() -> u8 {
+    if layout.Memory.KERNEL_VIRTUAL != VIEW {
+        say("tests/run_std_modules.sh builds this test, with the kernel's view of memory at 0x100000000000\n")
+        return 1
+    }
+    if unsafe { linux.mmap(VIEW, END, 3, 0x2 | 0x20 | 0x4000 | 0x100000, -1, 0) } != @bitCast(isize, VIEW) { return 2 }
+    _ = crash.install()
+    cpu.host1 = one
+    cpu.host2 = two
+    var result = alone(first_, 0, 0)
+    if result != 0 { return if result < 0 { 3 } else { @intCast(u8, result) } }
+    if !everyStep() { return 4 }
+    var k: usize = 0
+    while k < 5 + SHORT {
+        result = alone(rounds, k, 0)
+        if result != 0 { return if result < 0 { 5 } else { @intCast(u8, result) } }
+        k += 1
+    }
+    say("what a processor keeps of a space it left is dropped before it is used again wherever the space was changed\n")
+    return 13
+}
+
+const FORK: usize = 57
+const WAIT4: usize = 61
+// How many turns the processors take together in a round.
+const TURNS: usize = 200000
+// The rounds in which the setting is changed while two processes change
+// their few pages: each has one time that it goes on and one that it goes
+// off, so there are many, as short as the others together.
+const SHORT: usize = 50

@@ -72,6 +72,9 @@ const TIMER_CURRENT: usize = 0x390
 const TIMER_DIVIDE: usize = 0x3E0
 const VERSION: usize = 0x30
 const DELIVERY_PENDING: u32 = 0x1000
+// A command's destination: every local APIC but the sender's, whatever
+// the destination register says.
+const ALL_BUT_SELF: u32 = 0xC0000
 const TIMER_PERIODIC: u32 = 0x20000
 const TIMER_MASKED: u32 = 0x10000
 // A trap stack: 64 pages (as the first processor's), and the page above
@@ -125,6 +128,17 @@ pub const Processors = struct {
     looked: bool
     usable: bool
     x2: bool
+    // How many of the others came into the kernel (joined), and whether
+    // that is every processor of the machine that is on: each one the
+    // MADT lists to start, none left because of its id or the kernel's
+    // room, none that did not come up or was not started. Only then an
+    // interrupt may go to all the others at once: one that never came in
+    // is in the firmware's hands, or halted in the trampoline, or between
+    // the two, in a state nobody knows (what Linux asks for its
+    // broadcasts too). One that is stopped at the system's end has its
+    // interrupts off for good and takes none.
+    came: usize
+    all: bool
 }
 
 var found: Processors = undefined // (per run)
@@ -613,6 +627,82 @@ fn allowed() -> usize {
     return if value > MAX_CPUS { MAX_CPUS } else { value }
 }
 
+// Whether the processors keep tagged translations (memory.mlx's Tags):
+// /system/settings/translation-tags. Without the file, or with another
+// word in it, they do not, and every load of a space drops what the
+// processor had, as on one that has no tags. `on` has them do so from the
+// next program that is started on, until the machine starts again: a
+// start never follows it and empties the file (the disk with the system
+// on it is mounted by then), so that a machine that does not come through
+// it starts as before. `always` has them do so from the
+// start on, at every start. `off` ends it, for good until the next start.
+const TAGS_FILE = "/system/settings/translation-tags\x00"
+
+const TagWord = enum(u8) { none, on, off, always }
+
+fn tagWord(file: usize) -> TagWord {
+    // (A file's alone: a directory's bytes are its entries.)
+    const kind = vfs.fileSystem().node(file).*.kind
+    if kind != vfs.NodeKind.file && kind != vfs.NodeKind.archive { return TagWord.none }
+    var text: [8]u8 = undefined
+    const length = vfs.fileSystem().read(file, 0, &text, 8)
+    if length >= 6 && same(&text, "always") { return TagWord.always }
+    if length >= 3 && same(&text, "off") { return TagWord.off }
+    if length >= 2 && same(&text, "on") { return TagWord.on }
+    return TagWord.none
+}
+
+// (The word `on` was there at the start and could not be taken out: it is
+// not looked at any more.)
+var tagsLeft = false // (per run)
+
+fn keepTags() -> void {
+    if memory.tagsOn() || memory.tagsOver() { return }
+    if !cpu.Cpu.hasTags() {
+        // (Said once: from here on it is not looked at.)
+        tagsLeft = true
+        console.out.write("brixOS: translation-tags: this processor cannot keep tagged translations (CPUID says no PCID; AMD's have it from Zen 3 on): every load of a space drops what it had, as before\n")
+        return
+    }
+    memory.startTags()
+    console.out.write("brixOS: translation-tags: the processors keep the translations of the last spaces they ran from here on (/system/settings/translation-tags)\n")
+}
+
+// At the kernel's start.
+fn startTags() -> void {
+    tagsLeft = false
+    const file = vfs.fileSystem().resolve(vfs.Vfs.ROOT, TAGS_FILE.pointer)
+    if file < 0 { return }
+    const word = tagWord(@bitCast(usize, file))
+    if word == TagWord.always { keepTags() }
+    if word == TagWord.on {
+        tagsLeft = vfs.fileSystem().truncate(@bitCast(usize, file), 0) < 0
+        console.out.write("brixOS: translation-tags: the word on was for the run before (always is for every start); not on now\n")
+    }
+}
+
+// Before a program is started (Process.load): whether the word changed.
+pub fn lookAtTags() -> void {
+    if tagsLeft || memory.tagsOver() { return }
+    const file = vfs.fileSystem().resolve(vfs.Vfs.ROOT, TAGS_FILE.pointer)
+    if file < 0 { return }
+    const word = tagWord(@bitCast(usize, file))
+    if memory.tagsOn() {
+        if word != TagWord.off { return }
+        memory.endTags()
+        console.out.write("brixOS: translation-tags: off until the next start\n")
+        return
+    }
+    if word == TagWord.on || word == TagWord.always { keepTags() }
+}
+
+// A mark that was missed, said (the first processor's tick; the load that
+// found it holds nothing it may write to the console under).
+pub fn sayStaleTag() -> void {
+    if !memory.missedMark() { return }
+    console.out.write("brixOS: a stale tag: a processor was about to use translations of a space that was changed since, with no mark that said so (dropped; the processors keep no tagged translations from here on)\n")
+}
+
 fn reg(offset: usize) -> *u32 { return unsafe { @ptrFromInt(*u32, layout.Memory.virtual(LAPIC) + offset) } }
 
 // A register of this processor's local APIC read and written, by the way
@@ -693,10 +783,12 @@ fn wait(nanoseconds: usize) -> void {
 // An IPI to the processor whose local APIC's id is `apic`. In memory: the
 // id's eight bits, then the command, waited for until it is delivered; in
 // x2APIC mode one register takes both (all 32 bits of the id) and there
-// is nothing to wait for.
+// is nothing to wait for. In both, what this processor stored before is
+// seen by the one that takes the interrupt: a write to uncached memory
+// waits for the stores before it, x2APIC's register is made to (post).
 fn send(apic: usize, command: u32) -> void {
     if found.x2 {
-        cpu.Msr.write(X2_BASE + (ICR_LOW >> 4), (apic << 32) | @intCast(usize, command))
+        cpu.Msr.post(X2_BASE + (ICR_LOW >> 4), (apic << 32) | @intCast(usize, command))
         return
     }
     reg(ICR_HIGH).* = @intCast(u32, apic << 24)
@@ -1051,8 +1143,11 @@ pub fn start(tableEach: usize) -> void {
     found.count = 1
     found.started = 0
     found.running = 1
+    found.came = 0
+    found.all = false
     found.timerTicks = 0
     const out = console.out
+    startTags()
     // The local APIC's timer measured where there is one, also on a
     // machine where one processor runs: waits with a deadline are woken
     // by it (arm).
@@ -1330,6 +1425,9 @@ pub fn joined(id: usize) -> void {
     if id + 1 > found.running { found.running = id + 1 }
     adopt()
     apic.at(id).* = ownId()
+    found.came += 1
+    const first: usize = if found.listed.has(apic.at(0).*) { 1 } else { 0 }
+    found.all = found.came + first == found.listed.count && found.listed.beyond == 0 && found.listed.over == 0
 }
 
 // Processor `id` idles from now on (`resting`), or no more: one that was
@@ -1550,28 +1648,49 @@ pub fn holdHere() -> void {
 // or narrows mappings must reach every processor that may hold an old
 // translation before the frame, or the page, is used again.
 //
-// A change, made under the kernel's lock: the entries are written, then
-// the epoch is counted on (`noteFlush`: the change's number), then each
-// processor that has the space loaded, but the one that changes it, is
-// asked (its `wanted`) and sent Vector.FLUSH once the kernel is let go
-// (letGo). A processor answers (`answer`) by taking its `wanted`,
-// reading the epoch, writing CR3 with its own value and storing what it
+// A change, made under the kernel's lock, takes these steps in this order
+// (`noteFlush`), while any other processor may load the space or leave it
+// at any moment, without the lock (memory.mlx's Space.swap has the other
+// side's order):
+//
+// 1. the entries are written;
+// 2. a full fence;
+// 3. where processors keep tagged translations, the space's tag is marked
+//    stale on each that ever loaded it under one (memory.mlx's Space.mark);
+// 4. the loaded set is read. A processor found in it may have read the
+//    entries before 1, so it is asked. One that is not found there enters
+//    it after 4 (then its load reads the entries after 1, and takes the
+//    mark), or has left it: then its CR3 names another space already, and
+//    what it kept of this one is under a tag that 3 marked;
+// 5. each processor found, but the one that changes the space, is told
+//    what to drop (flushes.mlx's tell);
+// 6. the epoch is counted on: the change's number;
+// 7. each is asked (its `wanted`), and sent Vector.FLUSH once the kernel
+//    is let go (letGo).
+//
+// A processor answers (flushes.mlx's `answer`) by taking its `wanted`,
+// reading the epoch, dropping what it was told to and storing the epoch it
 // read in its `at`: on the interrupt (trap.mlx, before the lock is asked
-// for), in every turn of the wait for the kernel and once more right
-// after it has it (take), while it is held (holdHere) and while it waits
-// for a flush itself (waitFlush). The change is complete when every
-// processor asked has an `at` of its number or more: each took a
-// request set after the count, read the epoch after that, and dropped
-// its translations after the entries were written (the stores of one
-// processor reach memory in their order). Completeness is read without
-// the lock; nothing gives up.
+// for; also out of its halt), in every turn of the wait for the kernel and
+// once more right after it has it (take), in every turn of the wait for a
+// small lock (spin.mlx) and of the idle loop (Scheduler.idles), while it
+// is held (holdHere) and while it waits for a flush itself (waitFlush);
+// never while it loads a space. It answers also when it left the space
+// since: nobody takes it back out of the set of those asked. The change is
+// complete when every processor asked has an `at` of its number or more:
+// what a change of a number up to the epoch asked for was told before the
+// number was counted (5, 6), so the answer that read the epoch had it (the
+// stores of one processor reach memory in their order). Completeness is
+// read without the lock; nothing gives up.
 
 // What the hold of the kernel that is on noted to send when it ends:
 // whether anything, and to which processors. (The holder's alone.)
 var flushNoted = false
 var flushTo: Mask = undefined // (per run)
-// How many changes asked another processor (system_info).
+// How many changes asked another processor, and how many commands went to
+// all the others at once (system_info).
 var flushChanges: usize = 0
+var flushWide: usize = 0
 
 // Nothing asked, nothing answered (at the start, before another
 // processor runs).
@@ -1593,23 +1712,32 @@ pub fn flushHere(id: usize) -> void {
     endOfInterrupt()
 }
 
-// A space was changed (its entries are written) by the processor that
-// holds the kernel: the processors of `loaded` but this one are asked to
-// drop their translations, and noted for their interrupts when the
-// kernel is let go. The change's number, and in `asked` whom it waits
-// for; 0 when no other processor has the space loaded (nothing was
-// asked: the change is over).
-// (The entries are written before the set is read, a full fence between:
-// a processor that comes into the set after it, without the kernel, loads
-// the tables after the entries were written.)
-pub fn noteFlush(loaded: *const Mask, asked: *Mask) -> usize {
+// The entries of `space` for the pages of [from, to) (of the program's
+// half) were changed (they are written) by this processor, which holds
+// the kernel and has forgotten them itself where it has the space loaded:
+// the tags kept of the space are marked, the processors of `loaded`, the
+// space's loaded set, but this one are asked to drop their translations,
+// and noted for their interrupts when the kernel is let go. The change's
+// number, and in `asked` whom it waits for; 0 when no other processor has
+// the space loaded (nothing was asked: the change is over).
+pub fn noteFlush(space: memory.Space, loaded: *const Mask, from: usize, to: usize, asked: *Mask) -> usize {
+    // (Every other processor sees the entries before this one reads
+    // whether there are tags, and who has the space loaded. One that
+    // comes into the set after it was read, with or without the kernel,
+    // reads the tables, and takes the mark, after both were written.)
     @fence(seq_cst)
-    asked.* = loaded.*
-    asked.unset(current)
+    space.mark()
+    loaded.read(asked)
+    asked.unset(cpu.Cpu.id())
     if asked.isEmpty() { return 0 }
-    const number = @atomicLoad(usize, &flushes.epoch, monotonic) + 1
-    @atomicStore(usize, &flushes.epoch, number, release)
+    const name = space.serial()
     var id: usize = 0
+    while id < found.running {
+        if asked.has(id) { flushes.tell(id, name, memory.Page.down(from), memory.Page.up(to)) }
+        id += 1
+    }
+    const number = @atomicRmw(usize, &flushes.epoch, add, 1, acq_rel) + 1
+    id = 0
     while id < found.running {
         if asked.has(id) {
             if @atomicRmw(usize, &flushes.each[id].wanted, xchg, 1, release) == 0 { _ = @atomicRmw(usize, &flushes.asked, add, 1, release) }
@@ -1632,8 +1760,22 @@ pub fn flushed(number: usize, asked: *const Mask) -> bool {
     return true
 }
 
-// Vector.FLUSH to each processor of `to`.
-fn sendFlush(to: *const Mask) -> void { sendAll(to, layout.Vector.FLUSH) }
+// Vector.FLUSH to each processor of `to`: where they are more than half
+// of those running, by one command that names no processor (all but the
+// one that sends it), else a command each. One of whom nothing was asked
+// ends the interrupt and does nothing (answer); one that idles looks once
+// more what there is to run, which takes no lock, and halts again
+// (scheduler.mlx's idles). The one command reaches every local APIC of
+// the machine, so it is used only where each of them is known to be this
+// kernel's (`all`).
+fn sendFlush(to: *const Mask) -> void {
+    if found.usable && found.all && 2 * to.count() > found.running {
+        _ = @atomicRmw(usize, &flushWide, add, 1, monotonic)
+        send(0, ALL_BUT_SELF | 0x4000 | @intCast(u32, layout.Vector.FLUSH))
+        return
+    }
+    sendAll(to, layout.Vector.FLUSH)
+}
 
 fn sendAll(to: *const Mask, vector: usize) -> void {
     if !found.usable { return }
@@ -1694,3 +1836,5 @@ pub fn flushInterrupts() -> usize {
 }
 
 pub fn flushChangeCount() -> usize { return flushChanges }
+
+pub fn flushWideCount() -> usize { return @atomicLoad(usize, &flushWide, monotonic) }

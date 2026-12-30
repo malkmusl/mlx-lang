@@ -5,7 +5,9 @@
 // eight processors, each with a cache of translations that forgets only
 // what the kernel tells it to (its tables loaded again, a page
 // invalidated), as a processor's does, and that takes an interrupt when
-// it comes to it.
+// it comes to it. From round 8 on the processors keep the translations of
+// spaces they left, each space's under a tag (memory.mlx's Tags), and a
+// load of a space drops them only where it says so.
 //
 // Programs of up to four threads run on them and do, by chance: map
 // memory, files that are written, cut and grown meanwhile, packed files
@@ -79,6 +81,8 @@ const END: usize = 256 * 1024 * 1024
 const RECORD: usize = archive.Archive.NAME_CAPACITY + 24
 const CPUS: usize = 8
 const ROUNDS: usize = 24
+// The round from which on the processors keep tags.
+const TAGS_FROM: usize = 8
 const STEPS: usize = 12000
 const SECOND: usize = 1000000000
 
@@ -241,23 +245,30 @@ const FLUSH: usize = 1
 const WAKE: usize = 2
 var pending: [CPUS]usize = undefined
 var faults: [CPUS]usize = undefined
+// CR3: the tables, and the tag in the low twelve bits.
 var roots: [CPUS]usize = undefined
+// Whether CR4 has the tags on.
+var tagged: [CPUS]bool = undefined
 var block: [64]usize = undefined
 var arenas: [CPUS]usize = undefined
 var over = false
 
-// A processor's translations: what it read in the page tables, until it
-// is told to forget.
+// A processor's translations: what it read in the page tables, under the
+// tag that CR3 had then, until it is told to forget.
+const TAGS: usize = 8
 const TRANSLATIONS: usize = 256
 const Translation = struct {
     page: usize
     entry: usize
     epoch: usize
 }
-var caches: [CPUS * TRANSLATIONS]Translation = undefined
-var epochs: [CPUS]usize = undefined
+var caches: [CPUS * TAGS * TRANSLATIONS]Translation = undefined
+var epochs: [CPUS * TAGS]usize = undefined
 
-fn cached(id: usize, page: usize) -> *Translation { return &caches[id * TRANSLATIONS + page % TRANSLATIONS] }
+// Its place for the tag in use, in `epochs` and in `caches`.
+fn tagOf(id: usize) -> usize { return id * TAGS + (roots[id] & 0xFFF) }
+
+fn cached(id: usize, page: usize) -> *Translation { return &caches[tagOf(id) * TRANSLATIONS + page % TRANSLATIONS] }
 
 fn forget(id: usize, address: usize) -> void {
     const t = cached(id, address / P)
@@ -266,9 +277,12 @@ fn forget(id: usize, address: usize) -> void {
 
 fn table(entry: usize) -> [*]usize { return unsafe { @ptrFromInt([*]usize, layout.Memory.virtual(entry & Page.ADDRESS)) } }
 
-// The entry of `address` as the processor's own walk finds it.
-fn walked(root: usize, address: usize) -> usize {
-    if root == 0 { return 0 }
+// The entry of `address` as the processor's own walk finds it: in tables
+// that are somebody's.
+fn walked(cr3: usize, address: usize) -> usize {
+    const root = cr3 & Page.ADDRESS
+    if root == 0 || root == layout.Memory.BLOB + layout.Blob.PML4 { return 0 }
+    if memory.allFrames().holderCount(root) == 0 { fail(49, root, address / P) }
     const e3 = @atomicLoad(usize, &table(root)[(address >> 39) & 511], acquire)
     if e3 & Page.PRESENT == 0 { return 0 }
     const e2 = @atomicLoad(usize, &table(e3)[(address >> 30) & 511], acquire)
@@ -280,9 +294,9 @@ fn walked(root: usize, address: usize) -> usize {
 
 fn translated(id: usize, address: usize) -> usize {
     const t = cached(id, address / P)
-    if t.*.page == address / P && t.*.epoch == epochs[id] { return t.*.entry }
+    if t.*.page == address / P && t.*.epoch == epochs[tagOf(id)] { return t.*.entry }
     const entry = walked(roots[id], address)
-    if entry & Page.PRESENT != 0 { t.* = Translation.{ .page = address / P, .entry = entry, .epoch = epochs[id] } }
+    if entry & Page.PRESENT != 0 { t.* = Translation.{ .page = address / P, .entry = entry, .epoch = epochs[tagOf(id)] } }
     return entry
 }
 
@@ -291,9 +305,17 @@ fn one(op: usize, a1: usize) -> isize {
     if op == layout.Op.READ_CR2 { return @bitCast(isize, faults[me()]) }
     if op == layout.Op.READ_CR3 { return @bitCast(isize, roots[me()]) }
     if op == layout.Op.WRITE_CR3 {
+        // (Bit 63: what is under the tag stays.)
         const id = me()
-        roots[id] = a1
-        epochs[id] += 1
+        if (!tagged[id] && (a1 & 0xFFF != 0 || a1 >> 63 != 0)) || a1 & 0xFFF >= TAGS { fail(2, id, a1) }
+        @atomicStore(usize, &roots[id], a1 & 0x7FFFFFFFFFFFFFFF, release)
+        if a1 >> 63 == 0 { epochs[tagOf(id)] += 1 }
+        return 0
+    }
+    if op == layout.Op.TAGS {
+        const id = me()
+        if roots[id] & 0xFFF != 0 { fail(3, id, roots[id]) }
+        tagged[id] = true
         return 0
     }
     if op == layout.Op.INVLPG {
@@ -329,7 +351,13 @@ fn one(op: usize, a1: usize) -> isize {
 }
 
 fn two(op: usize, a1: usize, a2: usize) -> isize {
+    // (The highest leaf, and leaf 1's ECX bit 17: it has tags.)
+    if op == layout.Op.CPUID_AD { return if a1 == 0 { 1 } else { 0 } }
+    if op == layout.Op.CPUID { return if a1 == 1 { @intCast(isize, 1) << 49 } else { 0 } }
     if op == layout.Op.WRMSR && a1 == 0x830 {
+        // (Never the command to all the others: no table of the firmware's
+        // says that these eight are all there are.)
+        if (a2 >> 18) & 3 != 0 { fail(4, a2, 0) }
         const vector = a2 & 0xFF
         if a2 >> 32 < CPUS { _ = @atomicRmw(usize, &pending[a2 >> 32], or, if vector == layout.Vector.FLUSH { FLUSH } else { WAKE }, release) }
     }
@@ -907,14 +935,17 @@ fn guesses(id: usize, m: *Model) -> void {
     }
 }
 
-// Every translation the processor has in user mode, however old, names a
-// frame that is held: one given to somebody else before this processor
-// answered would be read and written through it.
+// Every translation the processor can use in user mode, however old, names
+// a frame that is held: one given to somebody else before this processor
+// answered would be read and written through it. (Those under another tag
+// than the one in use may be as old as they like: that they are not used
+// again is what the check at the next load of their space holds.)
 fn holdsAll(id: usize) -> void {
+    const tag = tagOf(id)
     var k: usize = 0
     while k < TRANSLATIONS {
-        const t = &caches[id * TRANSLATIONS + k]
-        if t.*.epoch == epochs[id] && memory.allFrames().holderCount(t.*.entry & Page.ADDRESS) == 0 { fail(48, t.*.page, t.*.entry) }
+        const t = &caches[tag * TRANSLATIONS + k]
+        if t.*.epoch == epochs[tag] && memory.allFrames().holderCount(t.*.entry & Page.ADDRESS) == 0 { fail(48, t.*.page, t.*.entry) }
         k += 1
     }
 }
@@ -1089,7 +1120,15 @@ fn audit() -> usize {
         }
         var id: usize = 0
         while id < CPUS {
-            if p.*.space.root != 0 && (roots[id] == p.*.space.root) != p.*.loaded.has(id) { fail(55, id, p.*.pid) }
+            // (One that comes to a space, or leaves it, without the kernel
+            // is in the set a few instructions before its CR3 says so, and
+            // after.)
+            var turns: usize = 0
+            while p.*.space.root != 0 && (@atomicLoad(usize, &roots[id], acquire) & Page.ADDRESS == p.*.space.root) != p.*.loaded.has(id) {
+                turns += 1
+                if turns == 100000 { fail(55, id, p.*.pid) }
+                _ = unsafe { linux.syscall0(24) }
+            }
             id += 1
         }
     }
@@ -1200,6 +1239,7 @@ fn spawns() -> bool {
 }
 
 fn begins() -> void {
+    if round == TAGS_FROM { memory.startTags() }
     tight = round % 3 == 2
     roundFile = round
     nextModel = CPUS
@@ -1356,12 +1396,17 @@ fn boot() -> u8 {
         smp.arenas.at(k).* = @intFromPtr(&arenas[k])
         pending[k] = 0
         roots[k] = 0
-        epochs[k] = 1
+        tagged[k] = false
         stacks[k] = 0
         k += 1
     }
     k = 0
-    while k < CPUS * TRANSLATIONS {
+    while k < CPUS * TAGS {
+        epochs[k] = 1
+        k += 1
+    }
+    k = 0
+    while k < CPUS * TAGS * TRANSLATIONS {
         caches[k].page = 0
         caches[k].epoch = 0
         k += 1
@@ -1455,7 +1500,15 @@ pub fn main() -> u8 {
     tells(SENDS, " ended or stopped by another, ")
     tells(AUDITS, " audits, ")
     number(smp.flushChangeCount())
-    say(" changes waited for processors\n")
+    say(" changes waited for processors\n     ")
+    const tags = memory.tagCounts()
+    number(tags.kept)
+    say(" loads kept what was under a tag, ")
+    number(tags.drops)
+    say(" dropped it for a change, ")
+    number(tags.marks)
+    say(" marks\n")
+    if tags.keep != CPUS || tags.kept == 0 || tags.drops == 0 || tags.marks == 0 || memory.missedMark() || memory.tagsOver() { fail(81, tags.keep, tags.kept) }
     k = 0
     while k < DID {
         if did[k] == 0 { fail(80, k, 0) }

@@ -4454,7 +4454,8 @@ no pool budget (those are step 31).
   the table's slots and threads, the three lines' and the heap's
   counts, the threads waiting on words, and `Threads.check`'s answer;
   std's `KernelCounters`, `sysinfo` (a line "thread table: ...") and
-  the spec's call 52 have the same 37. (6) The test is a `threadtest`
+  the spec's call 52 have the same 37 (42, and 315 words, since step
+  27's (3)). (6) The test is a `threadtest`
   case, `parked`, in `tools/check_brix_threads.sh`: it measures the
   passes' entries a kernel entry (2,000 rounds of a yield and a
   refused close, so switches are in it), then parks threads of its own
@@ -7050,15 +7051,18 @@ translations at that load. So a change either finds the processor in
 the set and waits for its answer, or the processor finds the mark. The
 processors a flush waits for stay those that have the space loaded (RT
 1.7). An answer drops its current space's pending pages, one INVLPG a
-page up to 32 pages and the tag's translations above that, and marks
-every other tag it holds stale. Without PCID a load writes CR3 as
-today, and an answer drops pages the same way. **The tags are switched
-on (a constant in `cpu.mlx`) only once this part's tests have passed on
+page up to 32 pages and the tag's translations above that. (It does not
+mark the other tags it holds: the change marked every holder itself, and
+marks at every answer would cost the translations the tags are for;
+G4-MODELS.md, F6.) Without PCID a load writes CR3 as
+today, and an answer drops pages the same way. **The tags stay off
+until this part's tests have passed on
 a processor that keeps tagged translations** (KVM or bare metal): QEMU's
 TCG empties its whole TLB at every CR3 write, whatever the tag, so in
 the QEMU set a missed mark never shows old bytes. Until then a load
-flushes where CPUID has PCID too, and the QEMU set runs a kernel built
-with the tags on for their bookkeeping.
+flushes where CPUID has PCID too. What switches them on is a setting,
+no constant, so that a machine can try them without another kernel:
+`/system/settings/translation-tags` ("As built", below).
 
 *(4) One interrupt for a wide flush.* A change whose processors are more
 than half of those running sends `Vector.FLUSH` in one write, the APIC's
@@ -7166,6 +7170,86 @@ instruction. (Is): of the list, only the kernel's bytes change.
 `pipe.mlx`, `channel.mlx`, `timer.mlx`, `net/sockets.mlx`,
 `native/objects.mlx`; `projects/brix/tools/threadtest/main.mlx`. No call
 changes. Large.
+
+*As built: (3), and the one interrupt of (4)* (the idle loop of (4) is
+not in it; nothing of it has run on a machine or under QEMU yet, only
+its functions on the host, below). What the text above leaves open, and
+where it was built another way:
+
+- **A space's own words** lie in its PML4, in entries of the kernel's
+  half that nothing is mapped through: the serial number, a count of its
+  changes, and its holders (a bit a processor, entered at the first load
+  under a tag and never left: a processor whose slot has another space
+  since is a holder without a slot, and nothing is marked for it). A
+  processor has 6 slots, tags 1 to 6, the oldest given away first. Tag 0
+  is the boot tables', and every space's where there are no tags; it is
+  always loaded with a flush.
+- **The count of changes moves twice a change**, before its marks are set
+  and after. A load reads the count, takes the mark, and keeps the
+  translations only where no change was in the middle of its marks and the
+  slot's count is the space's. Where the counts differ and no mark was
+  there, a mark was missed: the translations are dropped, the tags are
+  given up for good, and the first processor's next tick writes
+  "brixOS: a stale tag: ..." once.
+- **A change of a process with one thread** has to hold what it takes out
+  only where a tag may still have it (`Process.reaches`, `Space.kept`);
+  with the tags off it frees at once as before. A process with several
+  threads holds it whenever more than one processor runs, whoever has the
+  space loaded at that moment: which processors do is known only after
+  the entries are written.
+- **An entry of the kernel's half that becomes another** (a device's
+  window) is in every space's tables, so it marks every slot of every
+  processor (`memory.Device.enter`). The plan did not have this case.
+  What another processor has under the tables it runs with at that moment
+  is not asked for: such an entry changes only while the kernel starts,
+  before the others load a space, or after they have stopped.
+- **What an answer drops** is told to each processor by the change (up to
+  10 ranges between two answers; more are everything), named by the
+  space's serial number: a range of a space the processor has not loaded
+  any more is nothing to drop.
+- **The one interrupt** is used only where every local APIC of the
+  machine is known to be this kernel's: each processor the MADT lists
+  came in, none was left for its id or for want of room. Else, and where
+  half of the processors or fewer are asked, a command each. A processor
+  that was not asked ends the interrupt; one that is stopped has its
+  interrupts off. An idle one would go through the pass under the big
+  lock once, so a command each it is as long as a processor idles
+  (`smp.someIdle`); with (4)'s idle loop, which goes back to its halt
+  without the lock, that condition goes. In x2APIC mode every command is
+  written behind an MFENCE and an LFENCE (`cpu.Msr.post`): the register
+  does not wait for the stores before it, and an interrupt that came
+  before what it is about (a flush asked, a hold) would find nothing to
+  do.
+- **Global pages** play no part: no table of the kernel's sets the G bit,
+  so CR4.PGE, which the firmware may leave set, has nothing to keep, and
+  INVLPG and the CR3 writes reach every translation.
+- **The setting.** Without `/system/settings/translation-tags` nothing is
+  different and CR4 is not touched. `on` in it counts from the next
+  program that is started, until the machine starts again: a start never
+  follows it, and empties the file, so a machine that did not come
+  through a try starts as before. `always` counts at every start. `off`
+  ends the tags until the next start. On a processor without PCID (AMD's
+  before Zen 3) the log says that it has none and nothing changes. The
+  README has it for the user (projects/brix/README.md, "Translations
+  kept under tags").
+- **Counters**: `system_info` has five more (words 310 to 314): the
+  processors that keep tags, the marks set, the loads that dropped a tag,
+  the loads that kept one, and the interrupts sent to all at once;
+  `KernelCounters`, `sysinfo` and the spec's call 52 have them.
+- **Tests on the host**: `tests/935_kernel_tagged_translations_runtime`
+  and `tests/936_kernel_flush_ranges_runtime` (docs/internals/
+  brixos-tests.md) run the kernel's own functions, the first on four
+  threads against a model of a processor that keeps every translation it
+  is not made to drop, and with every step of one processor put into
+  every place of another's. Each order the part rests on was turned round
+  by hand once, and each time a test failed; for two of them (an answer
+  that reads the epoch only after it dropped its pages, a load that looks
+  whether there are tags before it enters the set) a stop was put into
+  the gap as well, which is a few instructions wide: without it only
+  chance would find them. What the tests cannot show: what
+  a real processor does beside what its manual says of INVLPG, CR3 and
+  the APIC. The tests above (`threadtest` part 4, the QEMU set) are not
+  written.
 
 **28. L12a: a task reads its parent's owned data** (V12 lifted for
 what an owner holds; a plain LOCAL slice still does not cross; LANG
@@ -7393,9 +7477,9 @@ and `64`. 5.10 and 5.13 block no step before phase D.
 | **A cancelled task's cleanup is unbounded** | a rollback over a dead socket keeps its scope for ever; reported under `MLX_TASK_CHECK` only |
 | **A pool at its bound whose workers all wait in the kernel** runs nothing new until one returns | queued tasks wait (they are not lost); a larger bound costs threads |
 | **Kernel waits on devices are polled** (the terminal and its session pair's control side, the keyboard, the mouse, `poll`, a framebuffer); waits on other objects, `child` waits included, are polled until step 27 (K5b's wake lists); from K2c only once a change | 200 Safe Threads in reads are 200 polls for each pipe write or key press until step 27, and for each key press after it |
-| **A flush is a whole TLB** on every processor that runs the process, and its IPIs are sent one by one, until step 27 (K5b: ranges, PCID, one interrupt for a wide flush) | a threaded C program pays it at every first write to a file-mapped page (shared objects after `dlopen`); from step 27 such a break drops one page on each processor that runs the process, still an interrupt and its round trip; a processor without PCID still loses its TLB at every switch of space, and so does every processor until the tags are on (below) |
+| **A processor loses its TLB at every switch of space** while the tags are off (a flush itself drops the pages of its range, up to 32, and a wide one is one interrupt: step 27's (3) and (4), built) | a threaded C program has a flush at every first write to a file-mapped page (shared objects after `dlopen`): such a break drops one page on each processor that runs the process, still an interrupt and its round trip; a processor without PCID still loses its TLB at every switch of space, and so does every processor until the tags are on (below) |
 | **One ready queue for all processors** under one spin lock, from step 27 until K5c, which has no date | at 64 processors every switch and every wake takes that lock; K4b splits it by class, not by processor |
-| **PCID's tags are not seen under QEMU's TCG**, which empties its whole TLB at every CR3 write | they stay off until step 27's tests have passed on a processor that keeps tagged translations (KVM or bare metal), which is not at hand; until then their correctness rests on G4's model (4) and the kernel's checks of their bookkeeping |
+| **PCID's tags are not seen under QEMU's TCG**, which empties its whole TLB at every CR3 write | they stay off, unless `/system/settings/translation-tags` says otherwise, until step 27's tests have passed on a processor that keeps tagged translations (KVM or bare metal), which is not at hand; until then their correctness rests on G4's model (4), on test 935 (the kernel's functions against a model of such a processor) and on the kernel's checks of their bookkeeping |
 | **One `wait` takes 64 items.** Thread handles share a process's 4,095 slots (K6, built: 4.1), but `wait.HandleWait.MAX` and the items' room in the thread record are what they were | programs that want more than 64 threads, or handles of any kind, among the items of one `wait` make several waits; std's threads take none. mlxlibc's poll and select of more than 64 wait on one lot of 64 at a time, 10 ms each, so a descriptor of another lot is seen up to 10 ms late and the program wakes a hundred times a second while it waits |
 | **The tables behind the handles** did not grow with K6: 32 streams, 32 channels and 32 timers in the whole system, 4,096 memory objects | one process could not hold 4,096 memory objects before K6 (63, then 254, a process); two can between them now, and `memory_object` answers `no_memory` to everyone until one lets go |
 | **aarch64** | std.task is correct and serial there until L11, which has no date (decision 5.13) |

@@ -850,7 +850,8 @@ It costs: every flush interrupt a processor takes drops the translations
 it keeps under its other tags at their next load, which is what the tags
 are for. Kept as written; whether to drop it is a choice for when the tags
 are switched on (it is safe either way within the model; the run is kept
-in part4_pcid.mlx since the check).
+in part4_pcid.mlx since the check). Built without it: an answer marks no
+other tag, and step 27 (3) says so.
 
 **F7 (open point, for parts (1) and (2)).** The fast path's switch saves
 the waiting thread's registers into its record after the thread is
@@ -885,7 +886,8 @@ store and its load; without it both can miss (a store held in the
 buffer), the slot is never freed, the process lingers for good and
 `process_replace`'s caller waits for good (part4_end, KILL_ORDER,
 SWITCH_ORDER, SAVE_FIRST). Fix, in RT's terms: as said; the plan's step
-27 (2) has both now.
+27 (2) has both now. ((a) is built: `processors.Mask.enter` before the
+CR3 write, `leave` after it; `Mask.move` is gone.)
 
 ## The check of parts (3) to (5)
 

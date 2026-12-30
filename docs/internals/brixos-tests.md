@@ -315,6 +315,42 @@ kernel unpacks only the chunks that are read or run.
   frame, change or claim is left. The kernel broken on purpose (a branch,
   a copy or an unmap that does not wait for the other processors, a file's
   hold or a count forgotten) fails it within a few rounds.
+- `tests/935_kernel_tagged_translations_runtime.mlx`: the translations
+  that processors keep under a tag of spaces they left, against changes
+  of those spaces. Four host threads run the kernel's own functions as
+  processors; what a processor's hardware does is a model that is as
+  unkind as a real one may be: it keeps every translation it is not made
+  to drop, reads ahead at any time, and acts on INVLPG and on a CR3 write
+  as the instructions are described. Processes of one and of four threads
+  begin, branch, end, map, unmap and break pages, and move from processor
+  to processor, 200,000 turns each: with the tags on, never on, switched
+  on and off in the middle beside a processor that has none, and with two
+  processes that do nothing but change five pages. No access goes through
+  a frame that was given back or is another process's, none finds what
+  was there before a change that was over, no processor uses the tables
+  of a space that is gone. Fifty short rounds more change the setting at
+  the moments when another processor stands in the middle of a load or a
+  change. Before all that, in order: what a load keeps, what it drops,
+  and the check that finds a mark that is missing; and one processor's
+  load, change or end of a process stopped at each of the processor's
+  operations it makes, with another processor's whole action put there
+  (194 cases). An order of two plain accesses of memory with none of
+  those operations between them only the four threads can show, by
+  chance.
+- `tests/936_kernel_flush_ranges_runtime.mlx`: what a change has other
+  processors drop, and how they are told. The pages one by one up to 32,
+  everything of the space above that or when more changes came than are
+  written down, nothing for a space the processor has not loaded; one
+  command to all the others where more than half are asked and every
+  processor of the machine is known to run this kernel, whether one idles
+  or not, else one to each, in both modes of the local APIC (x2APIC's command register behind the
+  two fences it needs); on four threads, a processor that another one has
+  stand still while a display's mode is set: it answers what was asked of
+  it, does nothing else, goes on when it is let go, and stops at the
+  system's end, whether it runs a program, waits for the kernel or waits
+  for a change of its own; and the setting
+  `/system/settings/translation-tags` over several starts: `on` left in
+  it is never followed by a start, which empties the file.
 - `tests/926_kernel_chunk_waits_runtime.mlx`: a fault on a chunk that
   another processor unpacks, through the kernel's own trap path and
   scheduler with the processor's operations played by the test. The

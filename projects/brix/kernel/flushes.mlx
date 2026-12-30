@@ -6,6 +6,7 @@
 // processors.
 const layout = @import("../layout.mlx")
 const cpu = @import("./cpu.mlx")
+const memory = @import("./memory.mlx")
 
 // The count of changes.
 pub var epoch: usize = 0
@@ -25,12 +26,43 @@ pub const Flush = struct {
 
 pub var each: [layout.Memory.MAX_CPUS]Flush = undefined // (per run)
 
+// What a processor is told to drop: the pages of [from, to) of `space`
+// (its serial number). The changes since its last answer write theirs
+// one after the other, and the answer takes them all: under a lock of
+// its own, held for these few words with the interrupts off, so that it
+// stays right when changes of two spaces are made at once. It is the last
+// of all locks: any may be held as it is taken, and while it is held
+// nothing is waited for and no other is taken (the answer itself comes
+// after it was given back). So who waits for it answers no flush: its
+// holder waits for none.
+const RANGES: usize = 10
+const Range = struct {
+    space: usize
+    from: usize
+    to: usize
+}
+const Asked = struct {
+    lock: usize
+    // How many of `ranges` there are; RANGES + 1: more than fit.
+    count: usize
+    ranges: [RANGES]Range
+}
+
+var askedOf: [layout.Memory.MAX_CPUS]Asked = undefined // (per run)
+
+// Pages an answer drops one by one; more are dropped with everything
+// else of the space (what they cost to walk for again is less than an
+// instruction each).
+const PAGES_ONE_BY_ONE: usize = 32
+
 // Nothing asked, nothing answered (at the start, before another
 // processor runs).
 pub fn arm() -> void {
     var k: usize = 0
     while k < layout.Memory.MAX_CPUS {
         each[k] = Flush.{ .wanted = 0, .at = 0, .taken = 0, .rest = [5]usize{ 0, 0, 0, 0, 0 } }
+        askedOf[k].lock = 0
+        askedOf[k].count = 0
         k += 1
     }
     asked = 0
@@ -54,6 +86,69 @@ fn answerNow(id: usize) -> void {
     const f = &each[id]
     if @atomicRmw(usize, &f.*.wanted, xchg, 0, acquire) != 0 { _ = @atomicRmw(usize, &asked, sub, 1, release) }
     const now = @atomicLoad(usize, &epoch, acquire)
-    unsafe { cpu.Cpu.usePageTables(cpu.Cpu.pageTables()) }
+    // (What a change of a number up to this one is about was told before
+    // the number was counted.)
+    forget(id)
     @atomicStore(usize, &f.*.at, now, release)
+}
+
+fn holdAsked(a: *Asked) -> void {
+    while @atomicRmw(usize, &a.*.lock, xchg, 1, acquire) != 0 { cpu.Cpu.relax() }
+}
+
+// Processor `id` told to drop [from, to) of `space` (whole pages), by the
+// one that changed it, before it counts the change and asks for the
+// answer.
+pub fn tell(id: usize, space: usize, from: usize, to: usize) -> void {
+    const a = &askedOf[id]
+    holdAsked(a)
+    if a.*.count < RANGES { a.*.ranges[a.*.count] = Range.{ .space = space, .from = from, .to = to } }
+    if a.*.count <= RANGES { a.*.count += 1 }
+    @atomicStore(usize, &a.*.lock, 0, release)
+}
+
+// What processor `id`, this one, was told to drop, dropped: the pages
+// told, one INVLPG each, up to PAGES_ONE_BY_ONE in one answer; above
+// that, everything of the space the processor has loaded. What was told
+// of another space than that is nothing: the processor has loaded another
+// since, which dropped its translations, or the change marked them stale
+// where it keeps them under a tag (memory.mlx's Space.mark, before the
+// processor was asked). This never runs inside a load of a space, so the
+// space loaded by its number is the one CR3 names.
+fn forget(id: usize) -> void {
+    const a = &askedOf[id]
+    var ranges: [RANGES]Range = undefined
+    holdAsked(a)
+    const count = a.*.count
+    var k: usize = 0
+    while k < count && k < RANGES {
+        ranges[k] = a.*.ranges[k]
+        k += 1
+    }
+    a.*.count = 0
+    @atomicStore(usize, &a.*.lock, 0, release)
+    const loaded = memory.activeOf(id)
+    var whole = count > RANGES
+    var pages: usize = 0
+    k = 0
+    while k < count && !whole {
+        if ranges[k].space == loaded { pages += (ranges[k].to - ranges[k].from) / memory.Page.SIZE }
+        whole = pages > PAGES_ONE_BY_ONE
+        k += 1
+    }
+    if whole {
+        cpu.Cpu.dropTranslations()
+        return
+    }
+    k = 0
+    while k < count {
+        if ranges[k].space == loaded {
+            var page = ranges[k].from
+            while page < ranges[k].to {
+                cpu.Cpu.invalidatePage(page)
+                page += memory.Page.SIZE
+            }
+        }
+        k += 1
+    }
 }

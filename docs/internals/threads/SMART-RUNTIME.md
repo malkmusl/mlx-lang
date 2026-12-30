@@ -111,8 +111,10 @@ section is gone; each item changed the design where it points.
 - **The one kernel lock** serializes every word wait and wake; leaving it
   is K5. Until then a kernel-mode write to a copy-on-write page of a
   threaded process waits for other processors under the lock (1.7).
-- **A flush is a whole TLB** on every processor that runs the process (no
-  PCID, no ranges), and its IPIs are sent one by one: stated in 8.2; K5.
+- **A flush was a whole TLB** on every processor that runs the process,
+  its IPIs sent one by one: K5's ranges and its one interrupt are built
+  (SMART-THREADS.md, step 27, "As built"); with PCID, off unless the
+  settings say so, a switch of space keeps translations too.
 - **Kernel waits on objects are polled** (a pipe, a socket, handles):
   K2c polls them only after something pollable changed; wake lists on
   the objects are K5's first part (1.6, 8.2).
@@ -154,7 +156,7 @@ section is gone; each item changed the design where it points.
 | **An event is only queued where it is sent**; a blocked process is made ready for it by `canGo`'s first line, and it is acted on (the upcall, or the default action: nothing, a stop, the end) on the way back to user mode | `scheduler.mlx:283-300` (`send`), `:385-386`; `trap.mlx:374-428` (`deliver`) |
 | **An exact-address `memory_map` over mapped pages** removes the range and adds the region in one call; the break is lowered and raised by `brk`, which maps nothing; mlxlibc's `mmap(MAP_FIXED)` and `madvise(MADV_DONTNEED)` and the kernel's Linux layer use the first, a foreign allocator the second | `process.mlx:554-575, 628-634`; `compiler/libc/sys_calls.brixos.mlx:313, 734-737`; `linux/system.mlx:257, 262` |
 | Idle processors go to the **boot page tables** and halt; woken by IPI `Vector.WAKE` (0xF1); `STOP` 0xF2, `HOLD` 0xF3 exist; `holdOthers` waits **200 ms at most** and then goes on | `scheduler.mlx:661-676`; `layout.mlx:297-318`; `smp.mlx:1147-1167` (`:1163`), `:1196` `holdHere` |
-| **No PCID**: a CR3 write drops every user translation; a processor reloads CR3 when it activates another space, or the same one after running elsewhere | `memory.mlx:366` `forgetActive`, `:391-396` `activate`; `scheduler.mlx:639-641` |
+| **No PCID** (since step 27: tags, off unless `/system/settings/translation-tags` says so): a CR3 write drops every user translation; a processor reloads CR3 when it activates another space, or the same one after running elsewhere | `memory.mlx:366` `forgetActive`, `:391-396` `activate`; `scheduler.mlx:639-641` |
 | Unmapped pages are freed at once and forgotten on this processor only; page-table pages are freed only with the space; a copy-on-write break lets the old frame go at once, and a frame with one holder becomes writable in place | `process.mlx:433-448`; `memory.mlx:500-513`, `:653-671`, `:674-713` |
 | **The kernel picks every mapping's address by a bump and never gives one twice; nothing bounds it** | `process.mlx:570-571` (`mmapAt`), `:579-585`, `:600-603`; `MMAP_BASE` `:71`, the start stack `:63-64` |
 | 256 memory regions inline in the process, **found by linear scans**; a region is `{start, end}`: no protection, no object; a split's second half is added unchecked | `process.mlx:29-34, 79, 153, 409, 422, 474, 508` |
@@ -782,11 +784,16 @@ to user mode is held; nothing gives up.
   processor is on the boot tables and in no
   process's set. With no PCID a CR3 write drops every
   user translation, so the bit means exactly "may hold translations of
-  this space".
+  this space". (Since step 27: a processor enters the new set, writes
+  CR3, and only then leaves the old one, each with a locked instruction;
+  and where processors keep tagged translations a set of the space's
+  *holders* says who may hold them, while `loaded` says who has to
+  answer. SMART-THREADS.md, step 27 (3).)
 - `flushEpoch` (a global count) and, per processor on a cache line of its
   own, `flushWanted` (a flag) and `flushedAt`.
 - **A processor answers** (`smp.answer`): if it takes its `flushWanted`
-  (an exchange), it reads the epoch, writes CR3 with its own value, and
+  (an exchange), it reads the epoch, writes CR3 with its own value (since
+  step 27: drops the pages it was told, one by one up to 32), and
   stores what it read into `flushedAt`. It does so in four places, none of
   which needs the lock: on **`Vector.FLUSH` (0xF4)**, handled in
   `brix_trap` before the lock is asked for, as HOLD is (`trap.mlx:81-84`);
@@ -839,7 +846,9 @@ to user mode is held; nothing gives up.
    "all but self" shorthand would also wake every idle processor out of
    its halt, and an idle processor takes the lock and makes a pass when
    it wakes (`scheduler.mlx:670-672`); the shorthand comes with an idle
-   loop that goes back to its halt without the lock, in K5.
+   loop that goes back to its halt without the lock, in K5. (Built in
+   step 27, ahead of that loop, for changes that more than half of the
+   running processors are asked for, while none of them idles.)
 
 The item is **complete** when `flushedAt >= N` for every processor in T:
 each took a request set after step 2, read the epoch after that, and
@@ -978,8 +987,9 @@ each processor that runs it, waited for by nobody; a drop in place (a
 discard, the break lowered), an object's
 unmap, a copy-on-write break or a branch costs the calling thread one
 round trip beside that, without the lock; a kernel write to a
-copy-on-write page costs the round trip under the lock. Every answer is a
-whole TLB lost on that processor (no PCID, no ranges: K5). std keeps all of
+copy-on-write page costs the round trip under the lock. An answer costs
+the processor the changed pages' translations, or the space's when there
+are more than 32 (before step 27 its whole TLB). std keeps all of
 these rare: a scope maps nothing (2.3), a thread's mappings are kept
 (3.1), emptied tiny pages are kept in a process with threads (3.4), a
 worker discards only after it stayed parked (2.5), and **the heap keeps
@@ -3289,8 +3299,10 @@ its own scope's tasks and never steals (2.3).
   also holds its caller for the round trip (without the lock); a kernel
   write
   to a copy-on-write page of a threaded process holds the lock for it.
-  **Every answer is that processor's whole TLB** (no PCID, no ranges).
-  The IPIs are written one a processor, after the lock is released: 255
+  **An answer drops the change's pages** up to 32, the space's
+  translations above that (before step 27 the whole TLB).
+  The IPIs are written after the lock is released, one for all where more
+  than half of the running processors are asked, else one a processor: 255
   writes at 256 processors, about 50 µs of the changing processor.
 - **A pool's memory.** A worker that exists costs a thread slot (2 KiB and
   a brief), two regions, the page tables of what it touched, and every
