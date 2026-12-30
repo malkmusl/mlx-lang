@@ -377,7 +377,7 @@ pub fn main() -> u8 {
 EOF
 if "$compiler" --quiet "$work/second/main.mlx" -o "$work/refused" > "$work/said" 2>&1; then
     fail "a second module std/src/task.mlx hides std.task's scope"
-elif grep -qF 'main.mlx:10:18: error: MLX-E7006: a view of `frozen` cannot be given to a function along with the scope' "$work/said"; then
+elif grep -qF 'main.mlx:10:25: error: MLX-E7006: a view of `frozen` cannot be given to a function along with the scope' "$work/said"; then
     pass "a second module std/src/task.mlx hides no scope"
 else
     fail "a second module std/src/task.mlx: the compiler said: $(cat "$work/said")"
