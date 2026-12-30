@@ -14,6 +14,9 @@
 # for the host (xkbcli's, or brix-keymap's from the host's XKB data);
 # without one that part is skipped, and said so.
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (head), and after it the
+# rest of the pipe: its writer writes all it has (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
@@ -139,7 +142,7 @@ grep -qx 'login tester 5 bytes: denied' "$work/login.log" || { echo "FAIL the wr
 grep -qx 'login tester 10 bytes: allowed' "$work/login.log" || { echo "FAIL the right password after a refusal was not the one sent:" >&2; cat "$work/login.log" >&2; exit 1; }
 grep -Eqx 'ipc: :1\.[0-9]+ is aurora \(mlx\)' "$work/ipc.log" || { echo "FAIL aurora did not speak the native wire to the bus" >&2; cat "$work/ipc.log" >&2; exit 1; }
 ! grep -Fq 'right-pass' "$work/login.log" "$work/compositor.log" "$work/ipc.log" || { echo "FAIL a password reached a log" >&2; exit 1; }
-away=$(sed -n 's/^loop: longest away from its events \([0-9]*\) us.*/\1/p' "$work/compositor.log" | head -1)
+away=$(sed -n 's/^loop: longest away from its events \([0-9]*\) us.*/\1/p' "$work/compositor.log" | to_end head -1)
 [[ -n "$away" ]] || { echo "FAIL aurora did not end by itself after the login (or did not say how long its loop was away)" >&2; cat "$work/compositor.log" >&2; exit 1; }
 (( away < 500000 )) || { echo "FAIL aurora's loop was away from its events for $away us while the login service answered" >&2; exit 1; }
 cmp -s "$work/checking.ppm" "$work/denied.ppm" && { echo "FAIL the card did not change between the checking and the refusal" >&2; exit 1; }

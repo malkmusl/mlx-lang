@@ -18,6 +18,9 @@
 # Needs an xkb keymap for the host: xkbcli's, or brix-keymap's from the
 # host's XKB data. Usage: tools/check_lock.sh [compiler]
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (head), and after it the
+# rest of the pipe: its writer writes all it has (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
@@ -125,7 +128,7 @@ for line in 'umbra: locked' 'umbra: authentication failed' 'umbra: unlocked' 'lo
     grep -qx "$line" "$work/compositor.log" || { echo "check_lock: missing $line" >&2; cat "$work/compositor.log" >&2; exit 1; }
 done
 # The window did not stand still while the answer was held back.
-away=$(sed -n 's/^loop: longest away from its events \([0-9]*\) us.*/\1/p' "$work/compositor.log" | head -1)
+away=$(sed -n 's/^loop: longest away from its events \([0-9]*\) us.*/\1/p' "$work/compositor.log" | to_end head -1)
 [[ -n "$away" ]] || { echo 'check_lock: umbra did not say how long its loop was away' >&2; cat "$work/compositor.log" >&2; exit 1; }
 (( away < 500000 )) || { echo "check_lock: umbra's loop was away from its events for $away us while the password was checked" >&2; exit 1; }
 # The locker and the memory-side client spoke the native wire to the bus,

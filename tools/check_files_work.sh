@@ -24,6 +24,9 @@
 #
 #   tools/check_files_work.sh [compiler]
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (head), and after it the
+# rest of the pipe: its writer writes all it has (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
@@ -257,7 +260,7 @@ SCRIPT
 wait
 trash="$work/reading/.local/share/Trash/files"
 cmp -s "$work/reading-1.ppm" "$work/reading-2.ppm" && fail "the file another program made did not show"
-[[ -e "$trash/b.txt" && -e "$work/reading/Here/0-first.txt" && -e "$work/reading/Here/c.txt" ]] || fail "the selection did not stay on b.txt when the folder was read again: $(ls "$trash" | head -3 | tr '\n' ' ')"
+[[ -e "$trash/b.txt" && -e "$work/reading/Here/0-first.txt" && -e "$work/reading/Here/c.txt" ]] || fail "the selection did not stay on b.txt when the folder was read again: $(ls "$trash" | to_end head -3 | tr '\n' ' ')"
 [[ $(count "$trash") -eq 3001 && $(count "$work/reading/Here/Many") -eq 0 ]] || fail "not every entry of the folder of 3,000 was listed: $(count "$trash") in the trash, $(count "$work/reading/Here/Many") left"
 echo "ok   a folder read again keeps its selection by name; a folder of 3,000 opened lists every entry"
 
