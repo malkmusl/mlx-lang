@@ -1219,7 +1219,9 @@ ended=$(grep -o "^voyager: title tone:ended:[0-9]*" "$log" | tail -1 | cut -d: -
 late=
 grep -q "^media: the sound server has not answered yet" "$log" && late=" (the video began before its stream was there: \"the sound server has not answered yet\" in Voyager's trace)"
 grep -q "^media: sound of 44100 Hz, 2 channels: a stream on MLX Audio$" "$log" || tone_failed "the video's sound is not a stream on MLX Audio (the trace's \"media: sound of\" line)$late"
-grep -q '^audio: .* plays "Voyager" to .* (44100 Hz, 2 channels)$' "$work/sound-bus.log" || tone_failed "the check's sound server did not get Voyager's stream"
+# (Not from the line's start: the bus and the sound server write one log, a
+# line of the one now and then in the middle of the other's.)
+grep -q ' plays "Voyager" to .* (44100 Hz, 2 channels)$' "$work/sound-bus.log" || tone_failed "the check's sound server did not get Voyager's stream"
 [[ -s "$work/voyager-mix.wav" ]] || tone_failed "the check's sound server wrote no mix"
 [[ -f tools/check_tone.py ]] || fail "tools/check_tone.py is missing: it measures the tone in the mix (tools/check_brix_audio.sh's helper)"
 heard=$(python3 -I tools/check_tone.py "$work/voyager-mix.wav" 440 4000 2>&1) || tone_failed "the mix does not have the video's tone, 440 Hz for 4 s$late: $heard"
