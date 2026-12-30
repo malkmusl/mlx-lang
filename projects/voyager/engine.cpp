@@ -535,6 +535,12 @@ struct Engine {
     int paintedTab { 0 };
     const MlxLayerTreeHost* paintedHost { nullptr };
     IntSize paintedSize;
+    // A frame of the shown tab's compositor waits to be put into the
+    // window before the main thread's other work (showFrameFirst).
+    bool showsFrameFirst { false };
+    // (From then until the window was woken again: its tick does not turn
+    // the loop either.)
+    bool turnWaitsForFrame { false };
     // VOYAGER_TRACE: the shown tab's compositor's counts last written.
     unsigned tracedPaints { 0 };
     unsigned tracedFrames { 0 };
@@ -891,7 +897,13 @@ void engineResize(Engine* engine, int width, int height)
 // line ends "idle between, in the last second N": the frames made).
 int engineCycle(Engine* engine)
 {
+    if (engine->turnWaitsForFrame)
+        return 1;
+    if (mlxTracesChain())
+        mlxSayOfChain("main", "loop turn begins");
     RunLoop::cycle();
+    if (mlxTracesChain())
+        mlxSayOfChain("main", "loop turn ends");
     if (!engine->compositing) {
         // Each page's rendering update (scroll and resize events,
         // animation frames, intersection observers), at most every 30 ms;
@@ -947,10 +959,33 @@ int engineDescriptor(Engine* engine)
 
 // The window's descriptor was readable: what the main thread was handed
 // done; 1 when a frame is ready.
+// A frame the compositor has made is put into the window before the main
+// thread turns WebCore's loop, where the page's next update (script,
+// style, layout: tens of milliseconds on a large page) may be waiting:
+// 1 when the window is to draw first and be woken again for the rest.
+// Once for a frame: a window that cannot draw now (the desktop has not
+// asked for its next frame yet) does not hold up the page.
+static bool showFrameFirst(Engine& engine)
+{
+    Tab* shown = engine.shown;
+    if (mlxChainIsSerial() || !engine.compositing || !shown || !shown->host || !shown->host->hasNewFrame())
+        return false;
+    if (std::exchange(engine.showsFrameFirst, true))
+        return false;
+    if (mlxTracesChain())
+        mlxSayOfChain("main", "a frame is ready: the window draws first");
+    engine.turnWaitsForFrame = true;
+    signalWindow(engine);
+    return true;
+}
+
 int engineWake(Engine* engine)
 {
     char drained[256];
     while (read(engine->wakeDescriptor, drained, sizeof(drained)) > 0) { }
+    if (showFrameFirst(*engine))
+        return 1;
+    engine->turnWaitsForFrame = false;
     return engineCycle(engine);
 }
 
@@ -1067,6 +1102,7 @@ void enginePaint(Engine* engine, uint32_t* pixels, int width, int height, int st
         engine->damage.append(IntRect(0, 0, width, height));
         return;
     }
+    engine->showsFrameFirst = false;
     if (tab->host->takeFrame(pixels, width, height, stride, engine->damage, intact)) {
         engine->paintedTab = tab->id;
         engine->paintedHost = tab->host.get();

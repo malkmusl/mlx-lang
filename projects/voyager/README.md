@@ -340,6 +340,18 @@ at twice the speed), made 800 pixels wide as they come; Pillow turns the
 frames into PNGs and the tour into a GIF with one palette for all its
 frames. It takes about four minutes.
 
+The frames a page shows, counted by what the window commits and not by
+`requestAnimationFrame`: the test host's script command `times FILE`
+writes a line `MS HASH` for every frame Voyager commits (the monotonic
+clock's milliseconds and a hash of every 16th pixel of every 16th row: a
+frame that shows nothing new has the hash of the one before), and
+`scroll N` plays real wheel events. With `MLX_TRACE_COMPOSITOR=2` Voyager
+writes the time line of its frame chain (tick, update, tiles, the
+compositor's frame, the window's take, wheel events), which
+`tools/voyager_chain.py LOG` turns into the table of who waited for whom
+(projects/webkit/PORT.md, "The frame chain"); `MLX_FRAME_CHAIN=serial` is
+the chain's order before, to compare with.
+
 `VOYAGER_SCREENSHOTS_WEB=1` adds the pictures of real sites
 (`wikipedia.png`, `hn-forced-dark.png`; Voyager's environment is the
 script's, so `MLXWEB_CA_FILE` reaches it). `VOYAGER_SHOTS_ONLY=tour`

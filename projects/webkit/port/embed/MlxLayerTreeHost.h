@@ -323,7 +323,9 @@ private:
     static void sayOfPage(const String&);
     static HashSet<MlxLayerTreeHost*>& allHosts();
     static void forEachHost(void (MlxLayerTreeHost::*)());
+    void didTakeRenderingUpdate();
     void didCompositeRenderingUpdate();
+    void beginNextUpdatesFrameLocked() WTF_REQUIRES_LOCK(m_stateLock);
     bool updateWaitsForPace();
     bool animationWaitsLocked(MonotonicTime) WTF_REQUIRES_LOCK(m_stateLock);
     void addReasonLocked(CompositionReason, MonotonicTime asked) WTF_REQUIRES_LOCK(m_stateLock);
@@ -521,6 +523,13 @@ private:
     mutable Lock m_recordsLock;
     Vector<FrameRecord> m_records WTF_GUARDED_BY_LOCK(m_recordsLock);
 };
+
+// The frame chain's time line (MLX_TRACE_COMPOSITOR=2): whether it is
+// written, and a line of it, WHO the thread.
+bool mlxTracesChain();
+void mlxSayOfChain(const char* who, const char* format, ...);
+// MLX_FRAME_CHAIN=serial: the chain one step after the other, as it was.
+bool mlxChainIsSerial();
 
 // The CPU's compositor's filter results, kept by the thread that composes
 // (SkiaCompositingLayerMlx.cpp): a frame begins; all let go.

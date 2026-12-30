@@ -1175,6 +1175,52 @@ What WebKit has for compositing, and what the port takes:
   (`MlxLayerTreeHost::didPaintTile`), not on the tick after: a page
   repainting from script has the display's rate, 60 frames a second where
   it had 20 (the update, its frame and the next update each waited a tick).
+- **The frame chain: one update ahead.** The page makes its next update
+  while the compositor still paints and shows the last one. The compositor
+  tells the main thread when it has *taken* an update (the layers' state
+  and tiles, `flushCompositingState`, the first step of its frame:
+  `MlxLayerTreeHost::didTakeRenderingUpdate`), not when the frame is
+  painted, and from then on the next update may run; where WebKitGTK's
+  `LayerTreeHost::didComposite` is told after the frame's painting and
+  before its swap, this is one step earlier, and safe for the same reason:
+  what the compositor paints from then on is its own (`CoordinatedSceneState`'s
+  committed layers, read by its thread alone; pending state is the main
+  thread's, under the layers' locks). One ahead at most: the update after
+  the next waits (`m_isWaitingForRenderer`) until the compositor has taken
+  the next, so no queue grows; an update that is ready while a frame paints
+  has its frame begun as that one ends (`beginNextUpdatesFrameLocked`), not
+  after a turn of the queue. `Page::didCompleteRenderingUpdateDisplay`
+  keeps its meaning: called when the update's frame is painted and handed
+  over (`didCompositeRenderingUpdate`). The clock: an update that became due
+  while the one before was not yet taken runs at once when it is, not at the
+  next tick; a tick that finds the main thread busy with the last refresh
+  is kept, not dropped (`MlxDisplayRefreshMonitor::displayLinkFired`,
+  `refreshLate`: the refresh runs as soon as the one before is done, once,
+  however many ticks passed), so `requestAnimationFrame` keeps the
+  display's rhythm: one callback a refresh, no more than one a tick over
+  time. Voyager shows a frame before it turns WebCore's loop again
+  (`showFrameFirst` in engine.cpp: the window's frame-ready event is
+  answered first, one turn at most held back), since the next update now
+  sits in that loop when a frame becomes ready. Resize, a hidden page, a
+  compositor changed (CPU and card), forced dark mode, video, WebGL and
+  canvas layers go through the same take as before: their state is
+  committed with the update's. `MLX_FRAME_CHAIN=serial` is the order
+  before (an update only after the frame of the one before; a late update
+  at the next tick; a tick that finds the main thread busy dropped), to
+  compare with. `MLX_TRACE_COMPOSITOR=2` writes the chain's time line, a
+  line `chain MS WHO WHAT` (the monotonic clock's milliseconds; link,
+  main, paint, compositor, window) for each step: tick, update due, begun,
+  scripts done, ended, tiles painted, frame begun, state taken, frame
+  handed over, the window's take, wheel events and the scrolling thread's
+  frames; `tools/voyager_chain.py LOG [--from MS] [--frames N] [--rows]`
+  makes the table of it (each update's wait, script, recording, tiles,
+  queue, take, paint and window times, its period, how long both threads
+  work, at once and neither, and what updates waited for). Measured on
+  recordings of two large sites scrolled by script (3620x1000, a shared
+  machine with 4 processors, serial and ahead in turns): updates a second
+  14 to 34 and 28 to 56 on the CPU's compositor, 26 to 38 and 45 to 50 on
+  the card's path; before, the main thread waited for the compositor 40 %
+  of the time and both never worked at once.
 - **Painting's processors** (`MlxPaintWorkers.h`): one set of threads
   paints the layers' tiles and the parts of large areas (the pipeline's
   rows, shared by whoever paints: the compositor's frame, a tile). A thread

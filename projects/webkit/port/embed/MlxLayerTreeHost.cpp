@@ -70,7 +70,9 @@ WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_BEGIN
 #include <skia/gpu/ganesh/GrDirectContext.h>
 #include <skia/utils/SkNWayCanvas.h>
 WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_END
+#include <stdarg.h>
 #include <stdlib.h>
+#include <string.h>
 #include <wtf/Condition.h>
 #include <wtf/HexNumber.h>
 #include <wtf/NeverDestroyed.h>
@@ -100,6 +102,49 @@ int mlxVulkanPresenterCopy(void*, uint32_t glLayout, uint32_t* layoutAfter, uint
 }
 
 namespace WebCore {
+
+// ---------------------------------------------------------------------------
+// The frame chain's time line
+
+// MLX_TRACE_COMPOSITOR=2 (or more): every step of the chain from the
+// display's tick to the frame handed to the window on standard error, a
+// line each, "chain MS WHO WHAT": the monotonic clock's milliseconds, the
+// thread (main, compositor, link: the frame clock's, scroll, paint: a
+// worker, window: the embedder's take), and what began or ended there
+// (projects/webkit/PORT.md, "The frame chain"). Who waits for whom is read
+// from it: tools/voyager_chain.py.
+bool mlxTracesChain()
+{
+    static bool traces = [] {
+        const char* variable = getenv("MLX_TRACE_COMPOSITOR");
+        return variable && atoi(variable) >= 2;
+    }();
+    return traces;
+}
+
+void mlxSayOfChain(const char* who, const char* format, ...)
+{
+    char text[200];
+    va_list arguments;
+    va_start(arguments, format);
+    vsnprintf(text, sizeof(text), format, arguments);
+    va_end(arguments);
+    fprintf(stderr, "chain %.3f %s %s\n", MonotonicTime::now().secondsSinceEpoch().milliseconds(), who, text);
+}
+
+#define MLX_CHAIN(who, ...) do { if (mlxTracesChain()) [[unlikely]] mlxSayOfChain(who, __VA_ARGS__); } while (0)
+
+// MLX_FRAME_CHAIN=serial: the chain as it was, one step after the other (an
+// update waits for the frame of the one before to be composed, then for
+// the next tick), to compare with.
+bool mlxChainIsSerial()
+{
+    static bool serial = [] {
+        const char* variable = getenv("MLX_FRAME_CHAIN");
+        return variable && !strcmp(variable, "serial");
+    }();
+    return serial;
+}
 
 // ---------------------------------------------------------------------------
 // The frame clock
@@ -287,6 +332,39 @@ private:
         return m_running.load();
     }
 
+    // A tick that finds the main thread still in the refresh of the one
+    // before (an update that takes longer than a frame of the display's),
+    // with the next refresh already asked for, is not lost, as
+    // DisplayRefreshMonitor would have it: that refresh is late, and comes
+    // when the main thread is through with this one (refreshLate), not at
+    // the tick after. However many ticks passed, one refresh: never more
+    // refreshes than ticks, and one asked for in time waits for its tick.
+    void displayLinkFired(const DisplayUpdate& update) final
+    {
+        {
+            Locker locker { lock() };
+            if (isScheduled() && !isPreviousFrameDone() && !mlxChainIsSerial()) {
+                m_tickMissed = true;
+                MLX_CHAIN("link", "tick: the main thread is in the refresh before, this one is kept");
+            } else
+                MLX_CHAIN("link", "tick%s", isScheduled() ? ": refresh sent to the main thread" : " (no refresh asked for)");
+        }
+        DisplayRefreshMonitor::displayLinkFired(update);
+    }
+
+    void refreshLate(const DisplayUpdate& update)
+    {
+        {
+            Locker locker { lock() };
+            if (!std::exchange(m_tickMissed, false) || !isScheduled() || !isPreviousFrameDone())
+                return;
+            setIsScheduled(false);
+            setIsPreviousFrameDone(false);
+        }
+        MLX_CHAIN("main", "refresh of a tick that passed meanwhile: at once");
+        displayDidRefresh(update);
+    }
+
     bool startNotificationMechanism() final
     {
         m_running = true;
@@ -301,13 +379,17 @@ private:
     void dispatchDisplayDidRefresh(const DisplayUpdate& update) final
     {
         RunLoop::mainSingleton().dispatch([protectedThis = Ref { *this }, update] {
+            MLX_CHAIN("main", "refresh begins");
             protectedThis->displayDidRefresh(update);
+            protectedThis->refreshLate(update);
         });
     }
 
     MlxDisplayLinkObserver m_observer;
     std::atomic<bool> m_running { false };
     unsigned m_updateIndex { 0 };
+    // (Under lock().)
+    bool m_tickMissed { false };
 };
 
 // ---------------------------------------------------------------------------
@@ -1235,6 +1317,7 @@ void MlxLayerTreeHost::requestComposition(CompositionReason reason)
         flushPendingState();
         if (!std::exchange(m_compositionRequiredInScrollingThread, false))
             return;
+        MLX_CHAIN("scroll", "layers moved: a frame asked for");
     }
     Locker locker { m_stateLock };
     addReasonLocked(reason, MonotonicTime::now());
@@ -1269,6 +1352,7 @@ void MlxLayerTreeHost::didPaintTile()
     if (!std::exchange(m_waitingForTiles, false))
         return;
     m_waitedForTiles += MonotonicTime::now() - m_waitingForTilesSince;
+    MLX_CHAIN("paint", "the update's tiles are painted (%.1f ms waited for)", m_waitedForTiles.milliseconds());
     // (The update's frame composed at once, as one that waits for no tile
     // is: requestCompositionForRenderingUpdate. Not after the host is let
     // go: its reasons are gone by then.)
@@ -1498,10 +1582,13 @@ void MlxLayerTreeHost::triggerRenderingUpdate()
     if (m_isWaitingForRenderer) {
         if (!std::exchange(m_scheduledWhileWaitingForRenderer, true))
             m_updateWanted = MonotonicTime::now();
+        MLX_CHAIN("main", "update due: waits for the compositor to take the one before");
         return;
     }
-    if (updateWaitsForPace())
+    if (updateWaitsForPace()) {
+        MLX_CHAIN("main", "update due: waits for its pace");
         return;
+    }
     updateRendering();
 }
 
@@ -1578,7 +1665,9 @@ void MlxLayerTreeHost::updateRendering()
     mainThreadScrollingTree();
     if (m_forcedDark.load())
         MlxDarkPage::dressScrollbars(*page, true);
+    MLX_CHAIN("main", "update begins (wanted %.1f ms ago)", (m_lastUpdate - m_updateWanted).milliseconds());
     page->updateRendering();
+    MLX_CHAIN("main", "update: scripts, style and layout done");
     if (m_overlayCompositingLayer) {
         FloatRect visible { { }, FloatSize(m_size) };
         m_overlayCompositingLayer->flushCompositingState(visible);
@@ -1604,7 +1693,9 @@ void MlxLayerTreeHost::updateRendering()
         m_rootLayer->setSize(FloatSize(m_size));
     }
     bool changed = flushScene();
-    if (m_compositionRequired || m_pendingResize || changed)
+    bool asks = m_compositionRequired || m_pendingResize || changed;
+    MLX_CHAIN("main", "update ends: layers recorded and flushed, %u tiles being painted, %s", m_pendingTiles.load(), asks ? "a frame asked for" : "no frame needed");
+    if (asks)
         requestCompositionForRenderingUpdate();
     m_compositionRequired = false;
     m_pendingResize = false;
@@ -1668,20 +1759,71 @@ void MlxLayerTreeHost::requestCompositionForRenderingUpdate()
     scheduleFrameLocked();
 }
 
-// The frame of a rendering update is shown: the next update may run.
-void MlxLayerTreeHost::didCompositeRenderingUpdate()
+// The compositor has taken a rendering update (its layers' state and its
+// tiles are the compositor's now, flushCompositingState) and begins to
+// paint its frame: the page may make its next update meanwhile, one ahead
+// of what is shown and no more, since that one is taken only when this
+// frame is done. What an update leaves for the compositor is whole at
+// every moment: the layers' pending state is handed over in one piece
+// (flushPendingState, m_sceneStateLock) and its tiles are waited for
+// (m_waitingForTiles) before the frame that shows it begins; so the frame
+// being painted is the update before, all of it, and the next frame the
+// next update, all of it.
+// An update that became due while this one waited (a tick that came) runs
+// now, not at the next tick: it is late already. (WebKit2's LayerTreeHost
+// lets the next update run when the frame is composed, at the next turn of
+// the main loop.)
+void MlxLayerTreeHost::didTakeRenderingUpdate()
 {
     RefPtr page = m_page.get();
     if (!page || m_invalidated)
         return;
     m_isWaitingForRenderer = false;
+    if (!std::exchange(m_scheduledWhileWaitingForRenderer, false))
+        return;
+    MLX_CHAIN("main", "the compositor took the update: the one that waited runs");
+    // (As the frame clock's refresh has it done: the page's client, which
+    // leaves out a page nobody sees.)
+    page->chrome().client().triggerRenderingUpdate();
+}
+
+// The frame of a rendering update is composed and handed to the window:
+// what waits for an update to be displayed is told (the scrolling
+// coordinator's and the inspector's didComposite; scripts do not see it).
+// MLX_FRAME_CHAIN=serial: only now may the next update run, at the tick
+// after.
+void MlxLayerTreeHost::didCompositeRenderingUpdate()
+{
+    RefPtr page = m_page.get();
+    if (!page || m_invalidated)
+        return;
+    MLX_CHAIN("main", "told of the update's frame");
     page->didCompleteRenderingUpdateDisplay();
+    if (!mlxChainIsSerial())
+        return;
+    m_isWaitingForRenderer = false;
     if (std::exchange(m_scheduledWhileWaitingForRenderer, false))
         page->scheduleRenderingUpdate({ });
 }
 
 // ---------------------------------------------------------------------------
 // The compositor
+
+// A frame has ended and the next update was made meanwhile (it is one
+// ahead: didTakeRenderingUpdate): its frame begins now when its tiles are
+// painted, as an update's frame does when nothing is being composed
+// (requestCompositionForRenderingUpdate), not at the next tick. (Tiles
+// still being painted: when the last is, didPaintTile.)
+void MlxLayerTreeHost::beginNextUpdatesFrameLocked()
+{
+    if (mlxChainIsSerial() || m_mode != Mode::Threaded || !m_reasons.contains(CompositionReason::RenderingUpdate))
+        return;
+    if (m_waitingForTiles || m_pendingTiles.load() || !m_visible.load() || !m_alive->load() || m_frameScheduled || m_frameInProgress)
+        return;
+    m_frameScheduled = true;
+    MLX_CHAIN("compositor", "the next update is made already: its frame at once");
+    m_compositorQueue->dispatch([this] { renderFrame(); });
+}
 
 void MlxLayerTreeHost::scheduleFrameLocked()
 {
@@ -1712,6 +1854,7 @@ bool MlxLayerTreeHost::displayLinkFired(MonotonicTime now)
         bool updateComesSoon = m_reasons.containsOnly({ CompositionReason::Animation }) && now < m_updateAsked + tick * 1.5 && m_updateAsked < m_updateAskedBefore + tick * 1.5;
         if (!m_reasons.isEmpty() && m_visible.load() && !m_frameScheduled && !m_frameInProgress && !onlyWaitingForTiles && !tilesComeSoon && !updateComesSoon && !animationWaitsLocked(now)) {
             m_frameScheduled = true;
+            MLX_CHAIN("link", "tick: a frame begun for what waited (reasons %x)", static_cast<unsigned>(m_reasons.toRaw()));
             m_compositorQueue->dispatch([this] { renderFrame(); });
         }
         wanted = !m_reasons.isEmpty() || m_frameScheduled || m_frameInProgress;
@@ -2372,6 +2515,7 @@ void MlxLayerTreeHost::renderFrame()
         m_frameInProgress = true;
     }
     MlxPaintingTime time;
+    MLX_CHAIN("compositor", "frame begins (reasons %x%s, asked %.1f ms ago)", static_cast<unsigned>(reasons.toRaw()), notify ? ", an update's" : "", (MonotonicTime::now() - record.asked).milliseconds());
     if (notify) {
         RunLoop::mainSingleton().dispatch([this, alive = m_alive] {
             if (!alive->load())
@@ -2387,6 +2531,13 @@ void MlxLayerTreeHost::renderFrame()
     else
         flushCompositingState(reasons);
     auto flushed = MonotonicTime::now();
+    MLX_CHAIN("compositor", "frame: the layers' state and tiles taken");
+    if (notify && !mlxChainIsSerial()) {
+        RunLoop::mainSingleton().dispatch([this, alive = m_alive] {
+            if (alive->load())
+                didTakeRenderingUpdate();
+        });
+    }
 
     bool running = false;
     bool handedOver = true;
@@ -2472,6 +2623,7 @@ void MlxLayerTreeHost::renderFrame()
         else
             fprintf(stderr, "compositor frame (%s) flush %.1f wait %.1f paint %.1f ms, tiles %.1f ms, damage %dx%d\n", m_card && m_card->composed() ? "card" : "cpu", record.flush.milliseconds(), record.wait.milliseconds(), record.paint.milliseconds(), record.tiles.milliseconds(), record.damage.width(), record.damage.height());
     }
+    MLX_CHAIN("compositor", "frame ends: %s (flush %.1f, paint %.1f ms, damage %dx%d)", handedOver ? "handed to the window" : "nothing to hand over", record.flush.milliseconds(), record.paint.milliseconds(), record.damage.width(), record.damage.height());
     countFrame(WTF::move(record));
     if (!m_onGPU)
         restLater();
@@ -2489,8 +2641,10 @@ void MlxLayerTreeHost::renderFrame()
             ++m_framesUnseen;
         if (running)
             addReasonLocked(CompositionReason::Animation, m_lastFrameEnded);
-        if (!m_reasons.isEmpty())
+        if (!m_reasons.isEmpty()) {
+            beginNextUpdatesFrameLocked();
             scheduleFrameLocked();
+        }
     }
     if (notify) {
         RunLoop::mainSingleton().dispatch([this, alive = m_alive] {
@@ -2842,6 +2996,7 @@ void MlxLayerTreeHost::setFrameReadyCallback(Function<void()>&& callback)
 
 bool MlxLayerTreeHost::takeFrame(uint32_t* pixels, int width, int height, int stride, Vector<IntRect>& damage, bool intact)
 {
+    MLX_CHAIN("window", "takes the frame%s", m_newFrame.load() ? "" : " (none new)");
     if (m_presentsDirectly)
         return presentFrame(pixels, width, height, stride, damage, intact);
     static bool trace = getenv("MLX_TRACE_COMPOSITOR");
@@ -3048,6 +3203,7 @@ void MlxLayerTreeHost::composite(SkCanvas& canvas, Vector<IntRect>* damage)
 void MlxLayerTreeHost::handleWheelEvent(LocalFrame& frame, const PlatformWheelEvent& event)
 {
     mlxPaintSoon(1_s);
+    MLX_CHAIN("main", "wheel %d,%d", static_cast<int>(event.deltaX()), static_cast<int>(event.deltaY()));
     OptionSet<WheelEventProcessingSteps> mainThreadSteps { WheelEventProcessingSteps::SynchronousScrolling, WheelEventProcessingSteps::BlockingDOMEventDispatch };
     RefPtr tree = mainThreadScrollingTree();
     if (!tree || !is<ThreadedScrollingTree>(*tree) || m_mode == Mode::Synchronous) {
@@ -3079,6 +3235,7 @@ void MlxLayerTreeHost::handleWheelEvent(LocalFrame& frame, const PlatformWheelEv
             return;
         }
         auto result = threadedTree->handleWheelEvent(event, steps);
+        MLX_CHAIN("scroll", "wheel handled%s", result.needsMainThreadProcessing() ? ", the main thread's part sent there" : "");
         if (result.needsMainThreadProcessing())
             toMainThread(result.steps);
     });
