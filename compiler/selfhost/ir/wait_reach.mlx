@@ -59,6 +59,9 @@ pub const Node = struct {
     declared: usize
     ways: u8
     level: usize
+    // The two as its own declaration has them.
+    ownWays: u8
+    ownLevel: usize
     // The edges it has each by; NONE where it is its own.
     joins: usize
     waits: usize
@@ -81,6 +84,8 @@ pub const Edge = struct {
     // Whether it stands in `unsafe` in a function that declares a kind: its
     // author answers for how it waits.
     vouched: bool
+    // A drop that is made on no way.
+    unmade: bool
 }
 
 pub const Graph = struct {
@@ -145,7 +150,7 @@ fn letsGo(loader: *loader_module.Loader, name: usize) -> bool {
 }
 
 fn emptyNode() -> Node {
-    return Node.{ .symbol = NONE, .name = NONE, .counts = false, .literal = NOT_LITERAL, .around = NONE, .declared = ast.BLOCKING_NONE, .ways = 0, .level = wait_notes.NO_LEVEL, .joins = NONE, .waits = NONE, .locks = NONE, .calls = NONE }
+    return Node.{ .symbol = NONE, .name = NONE, .counts = false, .literal = NOT_LITERAL, .around = NONE, .declared = ast.BLOCKING_NONE, .ways = 0, .level = wait_notes.NO_LEVEL, .ownWays = 0, .ownLevel = wait_notes.NO_LEVEL, .joins = NONE, .waits = NONE, .locks = NONE, .calls = NONE }
 }
 
 fn addNode(graph: *Graph, node: Node) -> void {
@@ -208,7 +213,7 @@ fn readNodes(graph: *Graph) -> void {
 }
 
 fn addEdge(graph: *Graph, from: usize, to: usize, at: usize, literal: bool, passed: usize) -> void {
-    const edge = Edge.{ .from = from, .to = to, .at = at, .passed = passed, .literal = literal, .vouched = false }
+    const edge = Edge.{ .from = from, .to = to, .at = at, .passed = passed, .literal = literal, .vouched = false, .unmade = false }
     unsafe { const added = vector.Vector.appendAt(&graph.*.edges, @ptrCast([*]const u8, &edge)) }
 }
 
@@ -369,7 +374,7 @@ fn readEdges(graph: *Graph) -> void {
 fn follow(graph: *Graph, number: usize) -> bool {
     const edge = edgeAt(graph, number)
     const from = nodeAt(graph, edge.*.from)
-    if !from.*.counts { return false }
+    if !from.*.counts || edge.*.unmade { return false }
     var changed = false
     if (edge.*.to == NONE || edge.*.passed != NONE) && from.*.ways & CALLS_BLOCK == 0 {
         from.*.ways = from.*.ways | CALLS_BLOCK
@@ -445,24 +450,139 @@ pub fn read(program: *thread_reach.Program, allocator: allocator_module.Allocato
         }
         readNodes(&graph)
         readEdges(&graph)
-        var changed = true
-        while changed {
-            changed = false
-            var edge: usize = 0
-            while edge < graph.edges.length {
-                if follow(&graph, edge) { changed = true }
-                edge += 1
-            }
+        var node: usize = 0
+        while node < graph.nodes.length {
+            const value = nodeAt(&graph, node)
+            value.*.ownWays = value.*.ways
+            value.*.ownLevel = value.*.level
+            node += 1
         }
+        settle(&graph)
+        if leaveUnmadeDrops(&graph) { settle(&graph) }
         return graph
     }
 }
 
-// The place of the call an edge is (module << 32 | byte offset); NONE for
-// one the compiler made.
+// What each node may come to, from the declared ones up.
+fn settle(graph: *Graph) -> void {
+    var node: usize = 0
+    while node < graph.*.nodes.length {
+        const value = nodeAt(graph, node)
+        value.*.ways = value.*.ownWays
+        value.*.level = value.*.ownLevel
+        value.*.joins = NONE
+        value.*.waits = NONE
+        value.*.locks = NONE
+        value.*.calls = NONE
+        node += 1
+    }
+    var changed = true
+    while changed {
+        changed = false
+        var edge: usize = 0
+        while edge < graph.*.edges.length {
+            if follow(graph, edge) { changed = true }
+            edge += 1
+        }
+    }
+}
+
+// Takes out the drops that matter and are made on no way: the lowering
+// has one at the end of a scope for each owner in it, one that was moved
+// out or ended before too. Whether there was any.
+fn leaveUnmadeDrops(graph: *Graph) -> bool {
+    var any = false
+    var number: usize = 0
+    while number < graph.*.notes.*.dropped.length {
+        const dropped = wait_notes.droppedAt(graph.*.notes, number)
+        const edge = firstEdgeAt(graph, dropped.*.call)
+        number += 1
+        if edge >= graph.*.ordered || edgeAt(graph, edge).*.at != dropped.*.call || edgeAt(graph, edge).*.to == NONE { continue }
+        const called = nodeAt(graph, edgeAt(graph, edge).*.to)
+        if !called.*.counts || (called.*.ways == 0 && called.*.level == wait_notes.NO_LEVEL) || isMade(graph, dropped, graph.*.notes.*.guards.length + number) { continue }
+        edgeAt(graph, edge).*.unmade = true
+        any = true
+    }
+    return any
+}
+
+// Whether the drop's flag may be set where the drop is. `mark`: a number of
+// this walk's own.
+fn isMade(graph: *Graph, dropped: *const wait_notes.Dropped, mark: usize) -> bool {
+    const ir = graph.*.ir
+    var index = dropped.*.flag + 1
+    while index < lir.instCount(ir) {
+        const inst = lir.getInst(ir, index)
+        if inst.opcode == lir.Opcode.label && inst.arg0 != NONE { return false }
+        if setsFlag(ir, inst, dropped.*.flag) == 1 {
+            var at = index + 1
+            while true {
+                if comesTo(graph, dropped, at, mark) {
+                    graph.*.pending.length = 0
+                    return true
+                }
+                if graph.*.pending.length == 0 { break }
+                graph.*.pending.length -= 1
+                unsafe { at = @ptrCast(*usize, vector.Vector.at(graph.*.pending, graph.*.pending.length)).* }
+            }
+        }
+        index += 1
+    }
+    return false
+}
+
+// What the instruction stores into the drop flag `flag`; NONE when it
+// stores nothing there.
+fn setsFlag(ir: *lir.Lir, inst: lir.Inst, flag: usize) -> usize {
+    if inst.opcode != lir.Opcode.store || inst.arg0 != flag { return NONE }
+    const value = lir.getInst(ir, inst.arg1)
+    return if value.opcode == lir.Opcode.const_i && value.arg0 == 0 { 0 } else { 1 }
+}
+
+// Whether the instructions from `start` on come to the drop before its
+// flag is cleared or a branch goes on (to blocks that go to `pending`).
+fn comesTo(graph: *Graph, dropped: *const wait_notes.Dropped, start: usize, mark: usize) -> bool {
+    const ir = graph.*.ir
+    var index = start
+    while index < lir.instCount(ir) {
+        if index == dropped.*.call { return true }
+        const inst = lir.getInst(ir, index)
+        if inst.opcode == lir.Opcode.label && index != start {
+            if inst.arg0 != NONE || inst.arg1 >= graph.*.labelCount { return false }
+            unsafe {
+                if graph.*.walked[inst.arg1] == mark { return false }
+                graph.*.walked[inst.arg1] = mark
+            }
+        }
+        if setsFlag(ir, inst, dropped.*.flag) == 0 { return false }
+        if branches(graph, inst, mark) { return false }
+        index += 1
+    }
+    return false
+}
+
+// Whether the block ends with the instruction; the blocks that follow it
+// are entered.
+fn branches(graph: *Graph, inst: lir.Inst, number: usize) -> bool {
+    if inst.opcode == lir.Opcode.br {
+        enter(graph, inst.arg0, number)
+        return true
+    }
+    if inst.opcode == lir.Opcode.condbr || inst.opcode == lir.Opcode.icmp_br {
+        enter(graph, inst.arg1, number)
+        enter(graph, inst.arg2, number)
+        return true
+    }
+    return inst.opcode == lir.Opcode.ret || inst.opcode == lir.Opcode.ret_slice || inst.opcode == lir.Opcode.ret_error || inst.opcode == lir.Opcode.ret_error_union || inst.opcode == lir.Opcode.unreachable_inst
+}
+
+// The place of the call an edge is (module << 32 | byte offset): of a
+// drop, the binding's. NONE for another the compiler made.
 pub fn placeOf(graph: *Graph, edge: *const Edge) -> usize {
     if edge.*.to != NONE && edge.*.to >= graph.*.firstExpansion && edge.*.to < graph.*.firstType { return expansionAt(graph.*.ir, edge.*.to - graph.*.firstExpansion).*.source }
     if edge.*.at == NONE { return NONE }
+    const dropped = wait_notes.dropOf(graph.*.notes, edge.*.at)
+    if dropped != NONE { return wait_notes.droppedAt(graph.*.notes, dropped).*.source }
     return lir.sourceOf(graph.*.ir, edge.*.at)
 }
 
@@ -584,19 +704,10 @@ fn walkBlock(graph: *Graph, guard: *const wait_notes.Guard, number: usize, node:
         if !held { return }
         while edge < graph.*.ordered && edgeAt(graph, edge).*.at <= index {
             const value = edgeAt(graph, edge)
-            if value.*.at == index && value.*.from == node && !givenUp(graph, guard, value) && breaks(graph, guard.*.level, value) != BREAKS_NOTHING { unsafe { const added = vector.Vector.appendAt(found, @ptrCast([*]const u8, &edge)) } }
+            if value.*.at == index && value.*.from == node && !value.*.unmade && !givenUp(graph, guard, value) && breaks(graph, guard.*.level, value) != BREAKS_NOTHING { unsafe { const added = vector.Vector.appendAt(found, @ptrCast([*]const u8, &edge)) } }
             edge += 1
         }
-        if inst.opcode == lir.Opcode.br {
-            enter(graph, inst.arg0, number)
-            return
-        }
-        if inst.opcode == lir.Opcode.condbr || inst.opcode == lir.Opcode.icmp_br {
-            enter(graph, inst.arg1, number)
-            enter(graph, inst.arg2, number)
-            return
-        }
-        if inst.opcode == lir.Opcode.ret || inst.opcode == lir.Opcode.ret_slice || inst.opcode == lir.Opcode.ret_error || inst.opcode == lir.Opcode.ret_error_union || inst.opcode == lir.Opcode.unreachable_inst { return }
+        if branches(graph, inst, number) { return }
         index += 1
     }
 }
@@ -627,7 +738,7 @@ pub const HIDES_SIBLING: usize = 3
 // `raw` says nothing of who ends it. `bounded` and `kernel` are allowed in
 // the same places, and the level of a lock is seen through either.)
 pub fn hides(graph: *Graph, edge: *const Edge) -> (usize, usize) {
-    if edge.*.to == NONE || !nodeAt(graph, edge.*.from).*.counts || !nodeAt(graph, edge.*.to).*.counts { return -> (HIDES_NOTHING, NONE) }
+    if edge.*.to == NONE || edge.*.unmade || !nodeAt(graph, edge.*.from).*.counts || !nodeAt(graph, edge.*.to).*.counts { return -> (HIDES_NOTHING, NONE) }
     const ways = nodeAt(graph, edge.*.to).*.ways
     if ways & (JOIN | SIBLING | RAW) == 0 { return -> (HIDES_NOTHING, NONE) }
     if ways & RAW != 0 {
