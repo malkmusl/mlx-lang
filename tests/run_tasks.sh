@@ -163,23 +163,52 @@ runs() {
 }
 
 # on_every_pool NAME PROGRAM: PROGRAM exits 13 on pools of every kind, and
-# gives back every block of the heap. (A clean environment: std.leaks
-# reads the first 8 KiB of it.)
+# gives back every block of the heap: for that its main is run by another,
+# which watches the heap and asks at the end. (A clean environment:
+# std.leaks reads the first 8 KiB of it.) Two hold owners in an array or in
+# a struct without a deinit, which gives up nothing, in a task or not
+# (ownership.xml, AutomaticDeinitialization): they leave exactly those.
+left_by() {
+    case $1 in
+        owner_array_moved_into_task_runtime) echo 2 ;;
+        task_owns_moved_capture_runtime) echo 1 ;;
+        *) echo 0 ;;
+    esac
+}
 one=$(taskset -pc $$ | sed 's/.*: //; s/[,-].*//')
 on_every_pool() {
-    local name=$1 program=$2 good=1 turn how status
+    local name=$1 program=$2 good=1 turn how status ran left
+    left=$(left_by "$name")
+    cat > "$work/watched.mlx" <<EOF
+const crash = @import("std.crash")
+const leaks = @import("std.leaks")
+const fixture = @import("$(realpath --relative-to="$work" "$t/$name.mlx")")
+pub fn main() -> u8 {
+    _ = crash.install()
+    leaks.mark()
+    const code = fixture.main()
+    if leaks.report() != $left || leaks.problemCount() != 0 { return 97 }
+    return code
+}
+EOF
+    if ! "$compiler" --quiet -O2 "$work/watched.mlx" -o "$work/watched" > "$work/pool.out" 2>&1; then
+        fail "$name with its heap watched does not compile: $(head -c 600 "$work/pool.out")"
+        return
+    fi
     for turn in 1 2 3; do
         for how in MLX_TASK_WORKERS=1 MLX_TASK_WORKERS=7 one MLX_THREAD_CHECK=1 MLX_LEAK_CHECK=1; do
             status=0
+            ran=$program
+            if [[ $how == MLX_LEAK_CHECK=1 ]]; then ran=$work/watched; fi
             if [[ $how == one ]]; then
                 timeout 120 taskset -c "$one" "$program" > "$work/pool.out" 2>&1 || status=$?
             else
-                timeout 120 env -i PATH="$PATH" XDG_STATE_HOME="$work/state" XDG_RUNTIME_DIR="$work/runtime" "$how" "$program" > "$work/pool.out" 2>&1 || status=$?
+                timeout 120 env -i PATH="$PATH" XDG_STATE_HOME="$work/state" XDG_RUNTIME_DIR="$work/runtime" "$how" "$ran" > "$work/pool.out" 2>&1 || status=$?
             fi
             if [[ $status -ne 13 ]]; then
                 echo "     $how: exited $status: $(head -c 600 "$work/pool.out")"
                 good=0
-            elif [[ $how == MLX_LEAK_CHECK=1 && -s "$work/pool.out" ]] && ! grep -q ': no leaks; ' "$work/pool.out"; then
+            elif [[ $how == MLX_LEAK_CHECK=1 && $left -eq 0 ]] && ! grep -q ': no leaks; ' "$work/pool.out"; then
                 echo "     $how: $(head -c 600 "$work/pool.out")"
                 good=0
             fi
