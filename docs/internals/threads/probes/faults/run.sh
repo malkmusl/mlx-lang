@@ -1,6 +1,6 @@
 #!/bin/bash
 # usage: run.sh [MODEL...]: builds each model of the faults' design
-# (docs/internals/threads/FAULTS.md; default: all four) with this
+# (docs/internals/threads/FAULTS.md; default: all five) with this
 # worktree's compiler, runs it at nice 15 for five minutes at most, one at
 # a time, keeps what it printed in MODEL.txt beside it and removes the
 # binary. Each model runs its rules as proposed and with each rule taken
@@ -9,7 +9,7 @@
 here="$(cd "$(dirname "$0")" && pwd)"
 cd "$here"
 models="$*"
-[ -z "$models" ] && models="mark table stock holders"
+[ -z "$models" ] && models="mark table stock holders reap"
 status=0
 for m in $models; do
     if ! ./build.sh "$m.mlx" > /dev/null; then
