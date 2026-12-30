@@ -859,11 +859,17 @@ calling thread, and a stream holds a round of input besides (2 MiB and
 the 32 KiB before it); `compress` reads the buffer where it lies. What
 it costs in size: about 5 bytes a block and what the matcher loses at a
 block's start: 48 MB of a noisy ramp came to 26,415,759 bytes against
-26,402,469 in one piece (0.05 %), a screen-like picture came out smaller
-than in one piece. What it gains depends on the processors that are
+26,402,469 in one piece (0.05 %); data that compresses very well grows
+by more of itself, though by few bytes (a 1920 x 1080 screen-like
+picture's PNG came to 25,778 bytes against 24,193, a chequered one of
+4000 x 3000 to 61,668 against 53,306). What it gains depends on the processors that are
 free: on four processors with a load of 4 to 5 from other work `tar
 -czf` of 131 MiB took 3.5 to 5.7 s where it took 5.5 to 7.6 s, using 6.6
-s of processor time against 5.5 s. `std.png`'s `saveFile`, `tar -z` and
+s of processor time against 5.5 s. Where every processor is taken by
+other work nothing is gained in time, and nothing lost: with a load of
+17 to 22 on four processors 48 MB took 11.9 to 14.1 s by blocks and 11.9
+to 13.0 s in one piece, the calling thread doing 1.0 s of the 4.2 s of
+work. `std.png`'s `saveFile`, `tar -z` and
 Nebula's writers use it. `tests/1040_flate_blocks_runtime.mlx` compresses
 every length around a block's and a round's edges in each format and
 reads it back with `std.flate`'s inflater (which checks the joined

@@ -29,8 +29,8 @@ message, as a safety against an archive from elsewhere.
 gzip member, which gzip, GNU tar and this tar read as any other. The
 bytes are the same on every machine, whatever its processors; they are
 not the bytes of a compressor that works in one piece (the archive of
-this repository's std and compiler, 131 MiB, came to 44,772,028 bytes
-against 44,790,966). An archive of 128 KiB or less is compressed in one
+this repository's std and compiler, 131 MiB, came to 44,790,966 bytes
+against 44,772,028 in one piece). An archive of 128 KiB or less is compressed in one
 piece without a task.
 
 `std.tar` (`std/src/tar.mlx`) is the format: `parseHeader` and
