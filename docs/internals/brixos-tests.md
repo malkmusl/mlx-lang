@@ -302,7 +302,7 @@ kernel unpacks only the chunks that are read or run.
   processor hears interrupts alone; and a processor that unpacks answers
   the flushes asked of it again and again within the chunk.
 - `tests/support/kernel_machine.mlx` is a whole machine for such tests:
-  four processors that are threads of the host's, each with a trap frame
+  eight processors that are threads of the host's, each with a trap frame
   and a local APIC's pending interrupts, and programs whose threads make
   real system calls through `brix_trap`, block, are woken, take events
   and end. In turns, one processor acts at a time and chance (from a
@@ -346,6 +346,20 @@ kernel unpacks only the chunks that are read or run.
   while the first processor is between that wait's begin and its last
   step. The idle processor has to be told of the later deadline all the
   same.
+- `tests/934_kernel_crash_without_lock_runtime.mlx`: a fault of the
+  kernel's own on a processor that has not the kernel's lock, while others
+  run programs, wait for the lock, have it or fault too. One report is
+  written, and every other processor stops.
+- `tests/934_kernel_idle_interrupt_runtime.mlx`: an interrupt taken in the
+  idle halt at the moment a thread is made ready for that processor. What
+  the interrupt changed is looked at before the thread goes on.
+- `tests/934_kernel_deadline_next_wait_runtime.mlx`: the thread table
+  alone, by two host threads, until the deadline pass and a wake have met
+  at one wait 200,000 times: the pass never ends the wait after it.
+- `tests/934_kernel_stop_and_create_runtime.mlx`: a thread's call that
+  waited for the kernel while its process was stopped. A thread it makes
+  is stopped too, and where it ends the thread that took the stop, the one
+  left goes on once.
 
 A program's ELF headers are the file's word too.
 `tests/659_kernel_elf_segment_bounds_runtime.mlx` holds that a segment or

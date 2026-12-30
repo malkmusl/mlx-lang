@@ -6624,7 +6624,7 @@ named here:
     slept (`smp.sooner`, `smp.cover`). Found by reading, with a test in a
     fixed order (933).
   - *The tests.* `tests/932_kernel_word_calls_runtime.mlx` runs the
-    kernel's own code, from `brix_trap` on, on four host threads that
+    kernel's own code, from `brix_trap` on, on eight host threads that
     stand for processors, for a minute and about a million entries (its
     head says what the programs do and what is held against the kernel).
     A processor is stopped for up to 5 ms now and then where the kernel
@@ -6663,6 +6663,12 @@ named here:
     wider either); a space that is being changed is barred (it takes page
     tables and translations). These four stand by the models and by
     reading.
+    Four tests with 934 in a fixed order, or of one step many thousand
+    times, are of the review of this part (G4-MODELS.md, "The rules in the
+    code": every rule with its place, and what was found): a fault of the
+    kernel's own without the lock, an interrupt in the idle halt, the
+    deadline pass against a thread's next wait, and a stop beside a call
+    that waits for the kernel.
     `threadtest`'s case `words` has the plan's cases for the machine and
     has not run.
   - *Older than this step and found by its test*: a signal's handler of

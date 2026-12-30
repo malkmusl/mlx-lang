@@ -1772,7 +1772,7 @@ part (1)" says what differs from the plan). Branch wt-pc-kernel,
   its other threads could have its memory freed while another processor
   still ran in it, when an event came first (`Process.checkLoaded`,
   which part (2) took out).
-- Tests on the host, the kernel's own modules on a machine of one to four
+- Tests on the host, the kernel's own modules on a machine of one to eight
   processors (tests/support/kernel_machine.mlx):
   930_kernel_wait_list_cases_runtime.mlx,
   930_kernel_wait_lists_runtime.mlx,
@@ -1837,7 +1837,16 @@ only: there was no QEMU, and nothing of it has booted.
   into -12 on a thread that waited in no call, and its first sleep was
   over at once when the call it interrupted had run out of time
   (`deliverLinux`).
-- Tests on the host: 932_kernel_word_calls_runtime.mlx (new: four host
+- The review of both parts (G4-MODELS.md, "The rules in the code": every
+  rule of the models with its place in the code, the locks taken together,
+  what can come while one is held) found five faults, each fixed with a
+  test (934_kernel_*.mlx, four files): a fault of the kernel's own on a
+  processor without its lock had no report; what an interrupt in the idle
+  halt changed waited when a thread came at the same moment; the deadline
+  pass could end a thread's next wait, timed out early; a thread made
+  while its process was being stopped ran on; and a process whose stopped
+  thread was ended by a process_replace went on twice.
+- Tests on the host: 932_kernel_word_calls_runtime.mlx (new: eight host
   threads as processors, the kernel's own code from its trap path on,
   about a million entries in its minute; which rules it fails without is
   in SMART-THREADS.md), 933_kernel_late_deadline_runtime.mlx (new: a
