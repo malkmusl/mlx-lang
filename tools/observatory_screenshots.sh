@@ -43,13 +43,17 @@ say "building"
 "$compiler" --quiet tests/990_task_watch_runtime.mlx -o "$work/kitchen"
 xkbcli compile-keymap --layout us > "$work/us.xkb"
 
-say "crashes, profiles, history"
-for how in index null deep; do XDG_STATE_HOME="$state" "$work/crashy" "$how" > /dev/null 2>&1 || true; done
-for command in json copies workarounds; do
-    XDG_STATE_HOME="$state" "$work/mlx-profile" "$work/bin/mlx-observatory" -C "$repo_root" "$command" > /dev/null 2>&1 || true
-done
-HOME="$home" "$work/bin/mlx-observatory" -C "$repo_root" churn > /dev/null
-HOME="$home" "$work/bin/mlx-observatory" -C "$repo_root" history 20 > /dev/null 2>&1
+# (The threads are those of a running program: their picture needs nothing
+# kept, and the history of the whole repository takes long.)
+if [[ "${MLX_SHOTS_ONLY:-}" != threads ]]; then
+    say "crashes, profiles, history"
+    for how in index null deep; do XDG_STATE_HOME="$state" "$work/crashy" "$how" > /dev/null 2>&1 || true; done
+    for command in json copies workarounds; do
+        XDG_STATE_HOME="$state" "$work/mlx-profile" "$work/bin/mlx-observatory" -C "$repo_root" "$command" > /dev/null 2>&1 || true
+    done
+    HOME="$home" "$work/bin/mlx-observatory" -C "$repo_root" churn > /dev/null
+    HOME="$home" "$work/bin/mlx-observatory" -C "$repo_root" history 20 > /dev/null 2>&1
+fi
 
 # The editor on the hottest function of the profiles (scanFile): the
 # heat, the code lens, a hover; then a name nobody declared, saved, and the
@@ -58,7 +62,10 @@ HOME="$home" "$work/bin/mlx-observatory" -C "$repo_root" history 20 > /dev/null 
 scan_file=tools/codemap/workarounds.mlx
 git diff --quiet -- "$scan_file" || { echo "observatory_screenshots.sh: $scan_file has changes (the editor pictures edit it)" >&2; exit 2; }
 # It was clean: whatever happens, it is again at the end.
-trap '[[ -n "${KEEP_WORK:-}" ]] || rm -rf -- "$work"; git checkout -q -- "$scan_file"' EXIT
+# And nothing that was started here goes on.
+host=
+kitchen=
+trap 'kill $host $kitchen 2> /dev/null || true; [[ -n "${KEEP_WORK:-}" ]] || rm -rf -- "$work"; git checkout -q -- "$scan_file"' EXIT
 scan_line=$(grep -n "^fn scanFile(" "$scan_file" | cut -d: -f1)
 use_line=$((scan_line + 2))
 use_text=$(sed -n "${use_line}p" "$scan_file")
@@ -83,7 +90,7 @@ struct_column=$((${#prefix} + 3))
 after_line=$((use_line + 1))
 after_text=$(sed -n "${after_line}p" "$scan_file")
 after_end=$((${#after_text} + 1))
-dropped_file=std/src/xml.mlx
+dropped_file=std/src/xml/sax.mlx
 dropped_line=$(grep -n "const ignored = " "$dropped_file" | to_end head -1 | cut -d: -f1)
 
 # The tour (a GIF), then a picture per feature. Each is its own run (they
@@ -297,12 +304,12 @@ shot map-after-editor
 quit
 DEMO
 
+# (Not "settle", which waits for the whole history: nothing here needs it.)
 cat > "$work/threads.demo" <<'DEMO'
-settle
+wait 3000
 metric tasks
 finding threads
-wait 2500
-settle
+wait 5000
 shot threads
 quit
 DEMO
@@ -313,12 +320,15 @@ run_demo() {
     runtime=$(mktemp -d)
     printf 'wait 900000\nclose\n' > "$work/hold.script"
     XDG_RUNTIME_DIR=$runtime "$work/test-host" host-shots "$work/us.xkb" "$work/hold.script" > "$work/host-$name.log" 2>&1 &
-    local host=$!
+    host=$!
     for _ in $(seq 1 50); do [[ -S "$runtime/host-shots" ]] && break; sleep 0.1; done
     # The program whose threads are shown says on descriptor 41 when all of
     # them stand, and goes on when it hears something on 40.
-    local kitchen=
+    # (The map is at rest from the start: what counts is the panel, and
+    # the watched program waits.)
+    local still=()
     if [[ "$name" == threads ]]; then
+        still=(MLX_CODEMAP_STILL=1)
         mkfifo "$work/go" "$work/said"
         exec 6<> "$work/go" 7<> "$work/said"
         XDG_RUNTIME_DIR=$runtime MLX_TASKS=1 "$work/kitchen" program 40<&6 41>&7 6<&- 7<&- > /dev/null &
@@ -326,16 +336,18 @@ run_demo() {
         read -r -N 1 -t 20 _ <&7
     fi
     env -i PATH="$PATH" HOME="$home" XDG_RUNTIME_DIR="$runtime" WAYLAND_DISPLAY=host-shots \
-        VK_DRIVER_FILES="${VK_DRIVER_FILES:-/usr/share/vulkan/icd.d/lvp_icd.json}" LANG=en_US.UTF-8 MLX_CODEMAP_TRACE=1 MLX_CODEMAP_BINARIES="$work/bin" \
+        VK_DRIVER_FILES="${VK_DRIVER_FILES:-/usr/share/vulkan/icd.d/lvp_icd.json}" LANG=en_US.UTF-8 MLX_CODEMAP_TRACE=1 MLX_CODEMAP_BINARIES="$work/bin" "${still[@]}" \
         MLX_CODEMAP_DEMO="$work/$name.demo" MLX_CODEMAP_DEMO_OUT="$work/frames" \
         timeout 900 "$work/bin/mlx-observatory" "$repo_root" > "$work/app-$name.log" 2>&1 || { cat "$work/app-$name.log" >&2; exit 1; }
     if [[ -n "$kitchen" ]]; then
         printf A >&6
         wait "$kitchen" || true
+        kitchen=
         exec 6<&- 7<&-
     fi
     kill "$host" 2> /dev/null || true
     wait "$host" 2> /dev/null || true
+    host=
     rm -rf -- "$runtime"
 }
 

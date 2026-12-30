@@ -426,8 +426,8 @@ each group are joined by magenta lines in space.
   `mlx-codemap memory [PROGRAM]` prints the same.
 - **Threads:** what the threads and tasks of a program do while it runs,
   blue. A program that runs with `MLX_TASKS=1` shares them (std.task
-  writes them into memory of its own that only the same user may open and
-  nobody but the program can write; see
+  writes them into memory of its own that only the same user may open, and
+  that Observatory maps without the right to write; see
   [the standard library](../../docs/reference/stdlib.md)); looking neither
   stops nor slows it. The panel lists the watched programs, running first
   (a click shows one), and with a built program chosen under Programs,
