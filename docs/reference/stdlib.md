@@ -2836,7 +2836,9 @@ tables. `tests/990_task_watch_runtime.mlx` reads a known tree
 of tasks, waits and locks from another process, `991_task_watch_readers`
 holds readers that come, go and are killed to whole records of a busy
 program, `992_task_watch_ends` kills, crashes and forks the program and writes over
-its picture, `993_task_watch_threads` reads its Safe Threads;
+its picture, `993_task_watch_threads` reads its Safe Threads,
+`994_task_watch_lasts` holds what the watch leaves in a thread's arena to
+nothing and its reader to broken program files;
 `tools/check_codemap_tasks.sh` holds the printed text to the same.
 
 ## URIs (`std.uri`)

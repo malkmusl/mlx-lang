@@ -2105,7 +2105,7 @@ run there.
   process. `mlx-codemap crashes` counts by the task.
 - mlx4 writes `.mlx_tasks`: a program's block literals with their
   captures (docs/reference/formats.md).
-- Tests 990 to 993, `tools/check_codemap_tasks.sh`,
+- Tests 990 to 994, `tools/check_codemap_tasks.sh`,
   `tools/check_crash_report.sh`, `tools/check_observatory.sh`.
 
 **What is not there.** Per-processor lanes (the kernel's trace of its

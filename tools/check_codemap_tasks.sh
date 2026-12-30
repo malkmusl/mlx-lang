@@ -14,7 +14,8 @@
 #   - a program that was killed in the middle;
 #   - its picture written over with numbers that name nothing and sums that
 #     no word holds: whatever is said of it, the tool ends well;
-#   - a program that does not run: its block literals, from its file.
+#   - a program that does not run: its block literals, from its file, a
+#     broken program beside it.
 #
 #   tools/check_codemap_tasks.sh [compiler]
 set -euo pipefail
@@ -197,4 +198,12 @@ says "^$work/sums does not run; its block literals: [0-9]+$" \
   '^  tests/threads/task_scope_sum_runtime.mlx:[0-9]+:[0-9]+  scope -> !u64, captures middle: u64 by reference \([0-9]+ B\), over when the call returns$' \
   '^  tests/threads/task_scope_sum_runtime.mlx:[0-9]+:[0-9]+  task -> !void, captures cells: Cells by reference, mine: usize by copy \([0-9]+ B\), over with the scope of line [0-9]+$'
 echo "ok   the block literals of a program that does not run"
+
+# (For a name codemap reads every program that lies beside it: one that is
+# still being written says any number. The offset of its sections:)
+cp "$work/sums" "$work/broken"
+head -c 7 /dev/zero | tr '\0' '\377' | dd of="$work/broken" bs=1 seek=41 conv=notrunc status=none
+look "$work/broken"
+look broken
+echo "ok   a broken program beside it"
 echo "check_codemap_tasks.sh: all checks passed"
