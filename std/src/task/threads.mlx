@@ -1,0 +1,385 @@
+// Safe Threads: a scope's threads (docs/internals/threads/SMART-RUNTIME.md
+// 2.6 and 3.1). std.task's Scope.thread starts one, std.thread's Thread is
+// its handle; both hold a node by its address, and everything here stands
+// on the raw threads (../thread.mlx) and the scope tree (tree.mlx).
+//
+// A node is a record of the shared heap: the thread's own scope, a child
+// of the one it was started on, and behind it the block's context and the
+// place of the result. The thread is in that scope from its first step to
+// its last, so what reaches a scope reaches it: a cancel, a deadline, a
+// check point, a wait another thread or the kernel ends, and the scopes
+// it opens hang below.
+//
+// The record is the starting scope's until the thread was joined, by the
+// handle or by the scope's end, and joined means: its exit word is 0, the
+// kernel is done with its stack. So the thread may touch its node, and
+// the scope above, down to its last instruction, and no cancel can reach
+// a later thread on the same mappings: a thread that ended is out of its
+// scope's list, under that scope's word, and stands in no list of
+// waiters.
+//
+// The scope's end asks each thread to stop and gives it stopMs
+// milliseconds for it. One that runs on is named in std.crash's report
+// and ends the process with status 70: its scope's frame cannot go while
+// the thread may read what lies in it.
+const tree = @import("./tree.mlx")
+const locals = @import("./local.mlx")
+const pool = @import("./pool.mlx")
+const system = @import("./system.mlx")
+const checks = @import("./checks.mlx")
+const outcome = @import("./outcome.mlx")
+const parking = @import("../sync/park.mlx")
+const holding = @import("../sync/held.mlx")
+const shared = @import("../shared.mlx")
+const threads = @import("../thread.mlx")
+const text = @import("../../bootstrap/text.mlx")
+const time = @import("../../bootstrap/time.mlx")
+
+// A thread's function: `context` is the address of the block's context in
+// the record, `result` where the result goes. 0: it ended with a result;
+// else its error's number.
+pub const Run = fn(context: usize, result: usize) -> u32
+
+// An address, for Drop: the compiler takes a call through a function's
+// address for a call of every function of its type, and `fn(usize) ->
+// void` is any callback's.
+pub const Place = enum(usize, nonexhaustive) { none = 0 }
+
+// Called with the address of a context that never ran, or of a result
+// nobody took.
+pub const Drop = fn(place: Place) -> void
+
+// What a thread is made of.
+pub const Work = struct {
+    run: Run
+    context: usize              // where the context is now
+    contextSize: usize          // copied into the record
+    resultSize: usize
+    drop: usize                 // a Drop's address, for a context that never ran (0: nothing to do)
+    dropResult: usize           // the same for a result nobody took
+    site: usize                 // where it was started, for the reports
+}
+
+// A thread's states, outcome.mlx's.
+const RUNNING: u32 = 1
+pub const DONE: u32 = 2
+pub const FAILED: u32 = 3
+pub const CANCELLED: u32 = 4
+
+// Who was first: the scope's end that asks the thread to stop, or the
+// thread's function that returned.
+const ASKED: u32 = 1
+const RETURNED: u32 = 2
+
+const Node = struct {
+    scope: tree.Scope           // the thread's own (first: siteOf)
+    next: usize                 // the starting scope's other threads (Nodes)
+    previous: usize
+    length: usize               // the record's
+    raw: threads.RawThread
+    run: Run
+    context: usize
+    result: usize
+    drop: usize
+    dropResult: usize
+    site: usize
+    waiters: parking.WaitList   // who joins it
+    state: u32                  // written under the list's lock
+    mistake: u32                // the number of the error it returned (0: none)
+    failure: u32                // its place among the scope's failures (0: none of them)
+    first: u32                  // ASKED, RETURNED (0: neither yet)
+    started: u32                // 0: its scope was cancelled before, there is no thread
+    taken: u32                  // 1: the result was moved out
+    starter: u32                // the native id of the thread that started it
+    stopMs: u32
+    name: [16]u8
+}
+
+inline fn at(address: usize) -> *Node { unsafe { return @ptrFromInt(*Node, address) } }
+
+const ALIGNMENT: usize = 64
+
+inline fn aligned(size: usize) -> usize { return (size + ALIGNMENT - 1) & ~(ALIGNMENT - 1) }
+
+pub const STOP_MILLISECONDS: u32 = 5000
+
+// Starts a thread on `scope`, by the scope's own thread: its node in
+// `into`, or why there is none (the context is dropped then). On a
+// cancelled scope nothing starts: the node says CANCELLED.
+pub unsafe fn start(scope: *tree.Scope, options: *const threads.Options, work: *const Work, into: *usize) -> threads.Spawned {
+    const contextAt = aligned(@sizeOf(Node))
+    const resultAt = contextAt + aligned(work.*.contextSize)
+    const length = resultAt + work.*.resultSize
+    const memory = shared.heap.alloc(length, ALIGNMENT)
+    if memory == null {
+        dropAt(work.*.drop, work.*.context)
+        return threads.Spawned.outOfMemory
+    }
+    const address = @intFromPtr(memory.?)
+    const node = at(address)
+    tree.open(&node.*.scope, 0, false, 0)
+    node.*.scope.ofThread = 1
+    node.*.scope.grain = scope.*.grain
+    node.*.length = length
+    node.*.run = work.*.run
+    node.*.context = address + contextAt
+    node.*.result = address + resultAt
+    node.*.drop = work.*.drop
+    node.*.dropResult = work.*.dropResult
+    node.*.site = work.*.site
+    node.*.waiters = parking.WaitList.init()
+    node.*.state = RUNNING
+    node.*.mistake = 0
+    node.*.failure = 0
+    node.*.first = 0
+    node.*.started = 1
+    node.*.taken = 0
+    node.*.starter = threads.id()
+    node.*.stopMs = if options.*.stopMs == 0 { STOP_MILLISECONDS } else { options.*.stopMs }
+    node.*.name = options.*.name
+    copy(node.*.context, work.*.context, work.*.contextSize)
+    const hook: pool.EndThreads = end
+    @atomicStore(usize, &pool.endThreads, unsafe { @intFromPtr(hook) }, release)
+    tree.linkUnder(&node.*.scope, scope)
+    into.* = address
+    if tree.isCancelled(&node.*.scope) {
+        node.*.started = 0
+        node.*.state = CANCELLED
+        tree.unlink(&node.*.scope)
+        keep(scope, node)
+        dropAt(node.*.drop, node.*.context)
+        return threads.Spawned.started
+    }
+    var how = threads.Start.default(main, address)
+    how.options = options.*
+    const spawned = unsafe { threads.spawnRawInto(how, &node.*.raw) }
+    if spawned != threads.Spawned.started {
+        tree.unlink(&node.*.scope)
+        dropAt(node.*.drop, node.*.context)
+        give(node)
+        return spawned
+    }
+    keep(scope, node)
+    return threads.Spawned.started
+}
+
+fn copy(to: usize, from: usize, length: usize) -> void {
+    var done: usize = 0
+    while done + 8 <= length {
+        unsafe { @ptrFromInt(*usize, to + done).* = @ptrFromInt(*const usize, from + done).* }
+        done += 8
+    }
+    while done < length {
+        unsafe { @ptrFromInt(*u8, to + done).* = @ptrFromInt(*const u8, from + done).* }
+        done += 1
+    }
+}
+
+fn dropAt(function: usize, address: usize) -> void {
+    if function == 0 { return }
+    unsafe { @ptrFromInt(Drop, function)(@enumFromInt(Place, address)) }
+}
+
+// The scope's list of its threads: the opening thread's alone.
+fn keep(scope: *tree.Scope, node: *Node) -> void {
+    const next = scope.*.threads
+    node.*.previous = 0
+    node.*.next = next
+    if next != 0 { at(next).*.previous = @intFromPtr(node) }
+    scope.*.threads = @intFromPtr(node)
+}
+
+fn give(node: *Node) -> void { unsafe { shared.heap.free(@ptrCast([*]u8, node), node.*.length, ALIGNMENT) } }
+
+// -------------------------------------------------------------- the thread
+
+// The thread's entry.
+fn main(address: usize) -> void {
+    system.threadsSignals()
+    const node = at(address)
+    const own = locals.mine()
+    const local = locals.at(own)
+    node.*.scope.local = own
+    local.*.scope = @intFromPtr(&node.*.scope)
+    var mistake: u32 = 0
+    var ran = false
+    if tree.isCancelled(&node.*.scope) {
+        dropAt(node.*.drop, node.*.context)
+    } else {
+        mistake = node.*.run(node.*.context, node.*.result)
+        ran = true
+    }
+    const told = local.*.told != 0
+    local.*.scope = 0
+    local.*.told = 0
+    finish(node, ran, mistake, told)
+}
+
+// The thread's end. An error it returned before its scope's end asked it
+// to stop is one of the scope's (which it cancels when it fails fast);
+// one that answers a cancel it was told of, or that request, is not.
+//
+// Its joiner is granted first and the scope cancelled then: the one that
+// waits for this thread gets this thread's error.
+fn finish(node: *Node, ran: bool, mistake: u32, told: bool) -> void {
+    const above = tree.at(node.*.scope.parent)
+    const asked = !@cmpxchgStrong(u32, &node.*.first, 0, RETURNED, acq_rel, monotonic).0
+    var state = if ran { DONE } else { CANCELLED }
+    var cancels = false
+    if mistake != 0 {
+        node.*.mistake = mistake
+        if asked || told && tree.isCancelled(&node.*.scope) {
+            state = CANCELLED
+        } else {
+            state = FAILED
+            node.*.failure = @atomicRmw(u32, &above.*.failures, add, 1, acq_rel) + 1
+            cancels = above.*.failFast != 0
+        }
+    }
+    tree.unlink(&node.*.scope)
+    node.*.waiters.lock()
+    @atomicStore(u32, &node.*.state, state, release)
+    const waiter = unsafe { node.*.waiters.grantFirst() }
+    node.*.waiters.unlock()
+    unsafe { parking.unpark(waiter) }
+    if cancels { _ = tree.cancel(above) }
+}
+
+// For std.crash's report: where the thread whose own scope is at `scope`
+// was started.
+pub unsafe fn siteOf(scope: usize) -> usize { return at(scope).*.site }
+
+// -------------------------------------------------------------- its holder
+
+// (Each is an `unsafe fn`: that the address is a node's, not yet released,
+// is the handle's to know, which nothing outside std.thread can make.)
+pub unsafe fn state(address: usize) -> u32 { return @atomicLoad(u32, &at(address).*.state, acquire) }
+
+// The error of a thread that ended FAILED or CANCELLED (0: a CANCELLED
+// one that returned none).
+pub unsafe fn mistake(address: usize) -> u32 { return at(address).*.mistake }
+
+// Where the result of one that ended DONE lies, until release; took: it
+// was moved out.
+pub unsafe fn result(address: usize) -> usize { return at(address).*.result }
+
+pub unsafe fn took(address: usize) -> void { at(address).*.taken = 1 }
+
+// Asks the thread to stop: its scope is cancelled, and what is below it.
+pub unsafe fn cancel(address: usize) -> void { _ = tree.cancel(&at(address).*.scope) }
+
+// Until the thread has ended: its state; 0 when the caller's own scope was
+// cancelled first (the thread is still to be joined). The scope's cancel
+// ends this wait as every one for another thread: the thread is waited for
+// in the parking lot until its function has returned, and then, a moment,
+// for its exit word.
+pub unsafe blocking(sibling) fn join(address: usize) -> u32 {
+    const node = at(address)
+    holding.free()
+    startedHere(node)
+    const own = locals.mine()
+    if own != 0 && locals.at(own).*.told != 0 && tree.isCancelled(&node.*.scope) {
+        // (No cancel ends a wait of code that was told of it, and this
+        // thread was asked to stop with it: it has as long for that as at
+        // the scope's end.)
+        finished(node, time.monotonicNanoseconds())
+        return node.*.state
+    }
+    while true {
+        var local = parking.Parked.init()
+        const record = parking.own(&local)
+        node.*.waiters.lock()
+        if @atomicLoad(u32, &node.*.state, acquire) != RUNNING {
+            node.*.waiters.unlock()
+            break
+        }
+        unsafe { node.*.waiters.link(record, address) }
+        node.*.waiters.unlock()
+        if unsafe { parking.park(&node.*.waiters, record) } == parking.CANCELLED { return 0 }
+    }
+    if node.*.started != 0 { node.*.raw.join() }
+    return node.*.state
+}
+
+// The record of a thread that was joined goes back: a result nobody took
+// is dropped.
+pub unsafe fn release(address: usize) -> void {
+    const node = at(address)
+    const next = node.*.next
+    const previous = node.*.previous
+    if next != 0 { at(next).*.previous = previous }
+    if previous != 0 { at(previous).*.next = next } else { tree.at(node.*.scope.parent).*.threads = next }
+    if node.*.state == DONE && node.*.taken == 0 { dropAt(node.*.dropResult, node.*.result) }
+    give(node)
+}
+
+// ---------------------------------------------------------- the scope's end
+
+// Every thread of the scope is asked to stop, and joined: pool.mlx's
+// endThreads.
+fn end(scope: *tree.Scope, first: u32, known: u32) -> u32 {
+    var one = scope.*.threads
+    while one != 0 {
+        const node = at(one)
+        _ = @cmpxchgStrong(u32, &node.*.first, 0, ASKED, acq_rel, monotonic)
+        _ = tree.cancel(&node.*.scope)
+        one = node.*.next
+    }
+    const from = time.monotonicNanoseconds()
+    var least = first
+    var worst = known
+    while scope.*.threads != 0 {
+        const address = scope.*.threads
+        const node = at(address)
+        finished(node, from)
+        if node.*.failure != 0 && (least == 0 || node.*.failure < least) {
+            least = node.*.failure
+            worst = node.*.mistake
+        }
+        unsafe { release(address) }
+    }
+    return worst
+}
+
+// Only the thread that started one waits for it, so any other is that
+// thread in a forked child, which would wait for ever.
+fn startedHere(node: *Node) -> void {
+    if node.*.started != 0 && node.*.starter != threads.id() { holding.fail("std.task: a forked child waits for a Safe Thread of its parent: it has no such thread (a child ends, or runs a program, before the scope of its parent's threads ends)") }
+}
+
+// Until the thread has ended, for its stopMs from `from` on: then the
+// program ends.
+fn finished(node: *Node, from: usize) -> void {
+    if node.*.started == 0 { return }
+    startedHere(node)
+    const own = locals.mine()
+    if own != 0 { pool.beginBlock(locals.at(own)) }
+    const ended = node.*.raw.joinUntil(@intCast(u64, from + @intCast(usize, node.*.stopMs) * 1000000))
+    if own != 0 { pool.endBlock(locals.at(own)) }
+    if !ended { overdue(node) }
+}
+
+const EX_SOFTWARE: usize = 70
+
+fn overdue(node: *Node) -> void {
+    var line: [224]u8 = undefined
+    var length = text.append(&line, 0, 224, "std.task: the thread ")
+    if node.*.name[0] != 0 {
+        length = text.append(&line, length, 224, "\"")
+        var index: usize = 0
+        while index < 16 && node.*.name[index] != 0 {
+            length = text.appendByte(&line, length, 224, node.*.name[index])
+            index += 1
+        }
+        length = text.append(&line, length, 224, "\" (")
+        length = text.appendUnsigned(&line, length, 224, @intCast(usize, node.*.raw.id()))
+        length = text.append(&line, length, 224, ")")
+    } else {
+        length = text.appendUnsigned(&line, length, 224, @intCast(usize, node.*.raw.id()))
+    }
+    length = text.append(&line, length, 224, " still runs ")
+    length = text.appendUnsigned(&line, length, 224, @intCast(usize, node.*.stopMs))
+    length = text.append(&line, length, 224, " ms after it was asked to stop (Options.stopMs): the scope it was started on cannot end")
+    checks.noteOverdue(node.*.site)
+    holding.failWith(line[0..length], EX_SOFTWARE)
+}

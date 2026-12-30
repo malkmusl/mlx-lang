@@ -6,7 +6,7 @@
 # A fixture says itself what it expects, as those of tests/run_blocks.sh
 # do: a line of tests/threads/NAME.mlx that ends in
 #
-#     // expect MLX-E7006: words      or      // expect MLX-W7002: words
+#     // expect MLX-E7006: words      or      // expect MLX-W7001: words
 #
 # must be reported at that line, as an error or as a warning, with that
 # code and those words in its message.
@@ -16,14 +16,41 @@
 #     says the same at -O0 and at -O3;
 #   - warned: the program compiles with exactly the expected warnings, the
 #     same at every level, and exits 13;
-#   - runs, at -O0, -O2 and -O3: compiled without a word, exit 13;
+#   - runs, at -O0, -O2 and -O3: compiled without a word, exit 13, with
+#     the pool of threads std chooses; and the one of -O2 again with one
+#     worker, with seven, held to one processor, in a debug run
+#     (MLX_THREAD_CHECK=1) and watched for blocks nobody gave back
+#     (MLX_LEAK_CHECK=1), three times each: a race shows in some runs only.
+#     It compiles without a word for brixOS, and for aarch64, where the
+#     tasks run each at its spawn (std/src/task/run.mlx);
 #   - traps, at the same levels: compiled without a word, ended by its
 #     crash report with the reason given here, and not by a status of its
 #     own;
-#   - `--report=threads` lists the variables a task reaches in std's modules
-#     too, which no warning names;
+#   - reports: what std.crash says of a program that breaks in a task or a
+#     loop (tests/threads/task_reports.mlx): the line of the program the
+#     task was spawned at or the loop begun, by whatever thread it ran;
+#   - in_std: refused for what a task or a Safe Thread reaches in std: the
+#     errors stand at std's places, name the entry at the fixture's line
+#     marked `// here: refused` and no other, and there is one for each
+#     place that is given here; `--report=threads` lists the same places and
+#     refuses nothing;
 #   - the tag of a union is looked at in a program that runs tasks and in
 #     no other (the trap is `ud1` with the reason 2: 0f b9 c2).
+#
+# Safe Threads (step 22; Scope.thread, std.thread.Thread) are the last part,
+# with their own words for what is asked of them:
+#
+#   - threads: as runs, and the program of -O2 again in a debug run, in one
+#     watched for blocks nobody gave back, with a pool of one worker and
+#     of seven and held to one processor, three times each; compiled for
+#     brixOS without a word;
+#   - thread_forked: a forked child that waits for its parent's Safe Thread
+#     ends with a report;
+#   - thread_std_reach, and task_std_libraries for what a task calls:
+#     compiled for both systems without a word, and `--report=threads` has
+#     no place of std's for them;
+#   - late: ended with status 70 and the report of a thread that would not
+#     stop.
 #
 #   tests/run_tasks.sh [compiler]
 set -euo pipefail
@@ -135,7 +162,8 @@ built() {
     fi
 }
 
-# runs NAME: tests/threads/NAME.mlx compiles without a word and exits 13.
+# runs NAME: tests/threads/NAME.mlx compiles without a word and exits 13,
+# whatever threads run its tasks.
 runs() {
     local name=$1 level status
     for level in -O0 -O2 -O3; do
@@ -144,6 +172,67 @@ runs() {
         "$work/$name$level" || status=$?
         if [[ $status -eq 13 ]]; then pass "$name $level"; else fail "$name $level exited $status"; fi
     done
+    if [[ -x "$work/$name-O2" ]]; then on_every_pool "$name" "$work/$name-O2"; fi
+    for level in x86_64-brixos aarch64-linux; do
+        status=0
+        "$compiler" --quiet --target="$level" "$t/$name.mlx" -o "$work/other" > "$work/said" 2>&1 || status=$?
+        if [[ $status -eq 0 && ! -s "$work/said" ]]; then pass "$name for $level"; else fail "$name for $level: the compiler exited $status and said: $(cat "$work/said")"; fi
+    done
+}
+
+# on_every_pool NAME PROGRAM: PROGRAM exits 13 on pools of every kind, and
+# gives back every block of the heap: for that its main is run by another,
+# which watches the heap and asks at the end. (A clean environment:
+# std.leaks reads the first 8 KiB of it.) Two hold owners in an array or in
+# a struct without a deinit, which gives up nothing, in a task or not
+# (ownership.xml, AutomaticDeinitialization): they leave exactly those.
+left_by() {
+    case $1 in
+        owner_array_moved_into_task_runtime) echo 2 ;;
+        task_owns_moved_capture_runtime) echo 1 ;;
+        *) echo 0 ;;
+    esac
+}
+one=$(taskset -pc $$ | sed 's/.*: //; s/[,-].*//')
+on_every_pool() {
+    local name=$1 program=$2 good=1 turn how status ran left
+    left=$(left_by "$name")
+    cat > "$work/watched.mlx" <<EOF
+const crash = @import("std.crash")
+const leaks = @import("std.leaks")
+const fixture = @import("$(realpath --relative-to="$work" "$t/$name.mlx")")
+pub fn main() -> u8 {
+    _ = crash.install()
+    leaks.mark()
+    const code = fixture.main()
+    if leaks.report() != $left || leaks.problemCount() != 0 { return 97 }
+    return code
+}
+EOF
+    if ! "$compiler" --quiet -O2 "$work/watched.mlx" -o "$work/watched" > "$work/pool.out" 2>&1; then
+        fail "$name with its heap watched does not compile: $(head -c 600 "$work/pool.out")"
+        return
+    fi
+    for turn in 1 2 3; do
+        for how in MLX_TASK_WORKERS=1 MLX_TASK_WORKERS=7 one MLX_THREAD_CHECK=1 MLX_LEAK_CHECK=1; do
+            status=0
+            ran=$program
+            if [[ $how == MLX_LEAK_CHECK=1 ]]; then ran=$work/watched; fi
+            if [[ $how == one ]]; then
+                timeout 120 taskset -c "$one" "$program" > "$work/pool.out" 2>&1 || status=$?
+            else
+                timeout 120 env -i PATH="$PATH" XDG_STATE_HOME="$work/state" XDG_RUNTIME_DIR="$work/runtime" "$how" "$ran" > "$work/pool.out" 2>&1 || status=$?
+            fi
+            if [[ $status -ne 13 ]]; then
+                echo "     $how: exited $status: $(head -c 600 "$work/pool.out")"
+                good=0
+            elif [[ $how == MLX_LEAK_CHECK=1 && $left -eq 0 ]] && ! grep -q ': no leaks; ' "$work/pool.out"; then
+                echo "     $how: $(head -c 600 "$work/pool.out")"
+                good=0
+            fi
+        done
+    done
+    if [[ $good -eq 1 ]]; then pass "$name on every pool"; else fail "$name on every pool"; fi
 }
 
 # traps NAME WORDS: tests/threads/NAME.mlx compiles without a word and ends
@@ -162,6 +251,31 @@ traps() {
     done
 }
 
+# reports CASE WORDS...: tests/threads/task_reports.mlx, told CASE, ends
+# with a crash report that has every WORDS (a pattern) in a line, on pools
+# of several sizes, and says that it was in a task or a loop and that this
+# was spawned or begun at the line marked `here: CASE`.
+reports() {
+    local case=$1 level how turn words line status good
+    shift
+    line=$(grep -n "here: $case\$" "$t/task_reports.mlx" | cut -d: -f1)
+    for level in -O0 -O2; do
+        good=1
+        for how in 0 1 6 1 6; do
+            status=0
+            timeout 60 env -i XDG_STATE_HOME="$work/state" XDG_RUNTIME_DIR="$work/runtime" MLX_TASK_WORKERS="$how" "$work/task_reports$level" "$case" > "$work/said" 2>&1 || status=$?
+            [[ $status -ge 128 && $status -lt 192 ]] || { echo "     with $how workers it exited $status"; good=0; }
+            for words in '^  in a \(task\|parallel loop\)' "^  \(spawned\|begun\) at $t/task_reports.mlx:.* at $t/task_reports.mlx:$line\$" "$@"; do
+                if ! grep -q -e "$words" "$work/said"; then
+                    echo "     with $how workers it does not say '$words': $(head -c 900 "$work/said")"
+                    good=0
+                fi
+            done
+        done
+        if [[ $good -eq 1 ]]; then pass "the report of a break in a task: $case $level"; else fail "the report of a break in a task: $case $level"; fi
+    done
+}
+
 # ---------------------------------------------------------------------------
 # Scopes and tasks: results, errors, cancelling, the arena, the sugar.
 runs task_scope_sum_runtime
@@ -175,8 +289,20 @@ runs task_error_cancels_runtime
 runs task_error_handled_runtime
 runs task_cancel_before_start_runtime
 runs task_arena_runtime
+runs task_allocates_runtime
 traps task_joined_twice_trap "std.task: a task was joined that had been joined already"
 traps task_joined_long_ago_trap "std.task: a task was joined that had been joined already"
+
+# ---------------------------------------------------------------------------
+# A program that breaks in a task. (An arena of 64 KiB has room for some
+# bytes less than 64 KiB of values; a worker's for 1 GiB.)
+if built task_reports -O0 && built task_reports -O2; then
+    reports task ': crashed: arithmetic exception$'
+    reports loop ': crashed: arithmetic exception$'
+    reports reduce ': crashed: arithmetic exception$'
+    reports arena "the values' arena is full: 64 KiB of values.*; in a parallel loop, which runs on a worker (an arena of 1 GiB) or on the thread whose scope or loop it is (64 KiB))$"
+    reports deep 'the stack ran out, a recursion without end?' ' tasks deep on this stack$'
+fi
 
 # ---------------------------------------------------------------------------
 # The loops, against the same work done one after another.
@@ -223,9 +349,44 @@ refused e7013_scope_literal
 
 # ---------------------------------------------------------------------------
 # What a program that runs tasks is held to, in what it reaches.
-warned w7002_task_global
-warned w7002_reached_ways
-warned w7002_reduce_combine
+# in_std NAME KIND TARGET PLACES...: tests/threads/NAME.mlx is refused for
+# TARGET, by errors MLX-E7008 at std's places alone, of the entry of its
+# marked line (KIND: task, thread) alone, among them each of PLACES ("PATH
+# VARIABLE").
+in_std() {
+    local name=$1 kind=$2 target=$3 place good=1 line others
+    shift 3
+    line=$(grep -n '// here: refused' "$t/$name.mlx" | cut -d: -f1)
+    if "$compiler" --quiet --target="$target" "$t/$name.mlx" -o "$work/refused" > "$work/said" 2>&1; then
+        fail "$name compiled; it is to be refused"
+        return
+    fi
+    for place in "$@"; do
+        if ! grep "^${place% *}:" "$work/said" | grep -F ': error: MLX-E7008: ' | to_end grep -qF -- " reaches global \`${place#* }\` "; then
+            echo "     no error at ${place% *} for \`${place#* }\`"
+            good=0
+        fi
+    done
+    others=$(grep -F ': error: ' "$work/said" | grep -vF ": error: MLX-E7008: $kind \`$t/$name.mlx:$line:$kind\` reaches global " || true)
+    if [[ -n "$others" ]]; then
+        echo "     not expected: $others"
+        good=0
+    fi
+    if [[ $good -eq 1 ]]; then pass "$name: refused at $(grep -cF ': error: ' "$work/said") place(s) of std"; else fail "$name"; fi
+}
+
+refused e7008_task_global
+refused e7008_reduce_combine
+refused e7008_address_ways
+refused e7008_reached_ways
+refused e7008_atomic_const_view
+refused e7008_shared_parts
+refused e7012_foreign_call
+in_std e7008_task_std_global task x86_64-linux "std/src/diagnostics.mlx frameCount" "std/src/diagnostics.mlx frameStarted"
+in_std e7008_task_std_global task x86_64-brixos "std/src/diagnostics.mlx frameCount" "std/src/diagnostics.mlx frameStarted"
+runs globals_never_written_runtime
+runs shared_under_lock_runtime
+runs std_libraries_runtime
 warned w6002_regime_unreachable
 refused e6002_regime
 refused e6002_regime_ways
@@ -253,19 +414,134 @@ for level in -O0 -O2 -O3; do
     fi
 done
 
-# What std's own code of a task touches is no warning of the program's, and
-# is in the list for who works on std, beside what the program's own does.
-report=$("$compiler" --quiet --report=threads $t/task_scope_sum_runtime.mlx 2> "$work/said") || report="failed: $report"
-if [[ "$report" == *"W7002 std/src/heap.mlx:"*" reaches global \`heap\` (written at \`std/src/heap.mlx:"*" places reach a variable that is written" && ! -s "$work/said" ]]; then
-    pass "--report=threads lists what std's code of a task touches"
+# What is refused is listed for who looks for all of it, and nothing is
+# refused then.
+for name in e7008_task_std_global e7008_task_global; do
+    path=$t/$name.mlx
+    variable=total
+    if [[ $name == e7008_task_std_global ]]; then path=std/src/diagnostics.mlx variable=frameCount; fi
+    report=$("$compiler" --quiet --report=threads $t/$name.mlx 2> "$work/said") || report="failed: $report"
+    if [[ "$report" == *"E7008 $path:"*" reaches global \`$variable\` (written at \`$path:"*" places reach a variable that is written" && ! -s "$work/said" ]]; then
+        pass "--report=threads lists what $name is refused for"
+    else
+        fail "--report=threads says of $name: $(head -3 "$work/said") $(head -c 600 <<< "$report")"
+    fi
+done
+
+# ---------------------------------------------------------------------------
+# Safe Threads.
+
+# threads NAME: tests/threads/NAME.mlx compiles without a word, for brixOS
+# too, and exits 13 whatever processors, workers and checks there are. (A
+# clean environment where std.leaks is asked: it reads the first 8 KiB.)
+threads() {
+    local name=$1 level how turn status good=1 processor
+    for level in -O0 -O2 -O3; do
+        if ! built "$name" "$level"; then continue; fi
+        status=0
+        timeout 120 "$work/$name$level" || status=$?
+        if [[ $status -eq 13 ]]; then pass "$name $level"; else fail "$name $level exited $status"; fi
+    done
+    [[ -x "$work/$name-O2" ]] || return 0
+    processor=$(taskset -pc $$ | sed 's/.*: //; s/[,-].*//')
+    for turn in 1 2 3; do
+        for how in MLX_THREAD_CHECK=1 MLX_LEAK_CHECK=1 MLX_TASK_WORKERS=1 MLX_TASK_WORKERS=7 one; do
+            status=0
+            if [[ $how == one ]]; then
+                timeout 120 taskset -c "$processor" "$work/$name-O2" > "$work/how.out" 2>&1 || status=$?
+            else
+                timeout 120 env -i PATH="$PATH" XDG_STATE_HOME="$work/state" XDG_RUNTIME_DIR="$work/runtime" "$how" "$work/$name-O2" > "$work/how.out" 2>&1 || status=$?
+            fi
+            if [[ $status -ne 13 ]]; then
+                echo "     $how: exited $status: $(head -c 600 "$work/how.out")"
+                good=0
+            elif [[ $how == MLX_LEAK_CHECK=1 && -s "$work/how.out" ]] && ! grep -q ': no leaks; ' "$work/how.out"; then
+                echo "     $how: $(head -c 600 "$work/how.out")"
+                good=0
+            fi
+        done
+    done
+    if [[ $good -eq 1 ]]; then pass "$name: debug run, no leaks, one worker, seven, one processor"; else fail "$name in another surrounding"; fi
+    status=0
+    "$compiler" --quiet --target=x86_64-brixos "$t/$name.mlx" -o "$work/other" > "$work/said" 2>&1 || status=$?
+    if [[ $status -eq 0 && ! -s "$work/said" ]]; then pass "$name for brixOS"; else fail "$name for brixOS: the compiler exited $status and said: $(cat "$work/said")"; fi
+}
+
+# late NAME WORDS...: tests/threads/NAME.mlx ends with status 70 and a
+# report that has every WORDS, and names the line marked `// here: deaf`
+# as the one the thread was started at.
+late() {
+    local name=$1 level status good words line
+    shift
+    line=$(grep -n '// here: deaf' "$t/$name.mlx" | cut -d: -f1)
+    for level in -O0 -O2 -O3; do
+        if ! built "$name" "$level"; then continue; fi
+        status=0
+        good=1
+        timeout 60 "$work/$name$level" > "$work/said" 2>&1 || status=$?
+        for words in "$@"; do
+            if ! grep -qF -- "$words" "$work/said"; then
+                echo "     it does not say '$words'"
+                good=0
+            fi
+        done
+        if ! grep -q "^  the thread was started at $t/$name.mlx:.* at $t/$name.mlx:$line\$" "$work/said"; then
+            echo "     it does not say that the thread was started at line $line"
+            good=0
+        fi
+        if [[ $status -eq 70 && $good -eq 1 ]]; then pass "$name $level: status 70 and the report"; else fail "$name $level exited $status and said: $(head -c 900 "$work/said")"; fi
+    done
+}
+
+threads thread_two_ends_runtime
+threads thread_error_unjoined_runtime
+threads scope_body_cancelled_in_receive_runtime
+threads thread_captures_runtime
+threads thread_cancel_waits_runtime
+threads thread_allocates_runtime
+threads thread_guide_runtime
+threads turn_beside_threads_runtime
+threads thread_std_waits_runtime
+for name in thread_std_reach task_std_libraries; do
+    for target in x86_64-linux x86_64-brixos; do
+        report=$("$compiler" --quiet --target=$target --report=threads $t/$name.mlx 2>&1) || report="failed: $report"
+        if [[ "$report" == "tasks: 0 places reach a variable that is written" ]] && "$compiler" --quiet --target=$target $t/$name.mlx -o "$work/reach" > "$work/said" 2>&1 && [[ ! -s "$work/said" ]]; then
+            pass "$name for $target: it may use what it uses of std"
+        else
+            fail "$name for $target: $(head -c 900 <<< "$report")"
+        fi
+    done
+done
+late thread_stop_deadline 'std.task: the thread "deaf" (' 'still runs 60 ms after it was asked to stop (Options.stopMs)' 'the thread that listens ended'
+for level in -O0 -O2 -O3; do
+    if ! built thread_forked "$level"; then continue; fi
+    status=0
+    timeout 60 "$work/thread_forked$level" > "$work/said" 2>&1 || status=$?
+    if [[ $status -eq 13 && $(grep -c 'failed: std.task: a forked child waits for a Safe Thread of its parent' "$work/said") -eq 2 ]]; then
+        pass "thread_forked $level: a child that joins one, and one that ends its scope, end with the report"
+    else
+        fail "thread_forked $level exited $status and said: $(head -c 900 "$work/said")"
+    fi
+done
+traps thread_joined_twice_trap "std.thread: a thread was joined that had been joined already"
+refused e6001_thread_captures
+refused e7006_thread_captures
+refused e7006_thread_handle
+refused e7006_thread_view
+refused e7008_thread_global
+refused e7008_drop_entry
+refused e7011_thread_handle
+refused e7012_thread_foreign
+in_std e7008_thread_timeline thread x86_64-linux "std/src/diagnostics.mlx frameCount" "std/src/diagnostics.mlx frameStarted" "std/src/diagnostics.mlx framesWritten"
+in_std e7008_thread_upcall thread x86_64-brixos "std/bootstrap/os/upcalls.mlx handlers" "std/bootstrap/os/upcalls.mlx handled" "std/bootstrap/os/upcalls.mlx entries" "std/bootstrap/os/upcalls.mlx owner"
+
+# Where std has no threads a program that starts one is refused in words.
+if "$compiler" --quiet --target=aarch64-linux $t/thread_two_ends_runtime.mlx -o "$work/other" > "$work/said" 2>&1; then
+    fail "Scope.thread compiled for aarch64"
+elif grep -qF 'MLX-E5003: Scope.thread: std has no threads on this architecture' "$work/said"; then
+    pass "Scope.thread for aarch64: refused, std has no threads there"
 else
-    fail "--report=threads says: $(head -3 "$work/said") $(head -c 600 <<< "$report")"
-fi
-report=$("$compiler" --quiet --report=threads $t/w7002_task_global.mlx 2>&1) || report="failed: $report"
-if [[ "$report" == *"W7002 $t/w7002_task_global.mlx:"*" reaches global \`total\`"* && "$report" != *"warning"* ]]; then
-    pass "--report=threads lists what the program's own code of a task touches"
-else
-    fail "--report=threads says: $(head -c 600 <<< "$report")"
+    fail "Scope.thread for aarch64: $(head -c 600 "$work/said")"
 fi
 
 if [[ $failures -ne 0 ]]; then

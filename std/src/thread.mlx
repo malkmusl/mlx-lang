@@ -35,6 +35,9 @@ const blocks = @import("../bootstrap/thread_block.mlx")
 const ends = @import("./shared/ends.mlx")
 const heap = @import("./heap.mlx")
 const host = @import("../bootstrap/os/host.mlx")
+const safe = @import("./task/threads.mlx")
+const outcome = @import("./task/outcome.mlx")
+const holding = @import("./sync/held.mlx")
 
 pub const SpawnError = error { OutOfMemory, TooManyThreads, TooManyRegions }
 
@@ -49,7 +52,7 @@ pub const Turns = struct {
     }
 
     pub fn turn(self: *Turns) -> void {
-        if ends.beforeTurn != null { ends.beforeTurn.?(self.*.state.mark) }
+        ends.turn(self.*.state.mark)
         turns_module.turnThread(&self.*.state)
     }
 
@@ -116,6 +119,7 @@ pub const Options = struct {
     name: [16]u8
     stackSize: usize            // 0: 1 MiB
     arenaSize: usize            // r15 - r14 the least 2^k + 8 at least this; 0: 1 GiB + 8
+    stopMs: u32                 // how long a Safe Thread may take to end once its scope asks it to, in milliseconds; 0: 5,000
 
     pub fn default() -> Options {
         var options: Options = undefined
@@ -126,6 +130,18 @@ pub const Options = struct {
         }
         options.stackSize = 0
         options.arenaSize = 0
+        options.stopMs = 0
+        return options
+    }
+
+    // The defaults with a name: its first 15 bytes.
+    pub fn named(text: []const u8) -> Options {
+        var options = default()
+        var at: usize = 0
+        while at < 15 && at < text.length && text[at] != 0 {
+            options.name[at] = text[at]
+            at += 1
+        }
         return options
     }
 }
@@ -141,6 +157,65 @@ pub const Start = struct {
         return Start.{ .entry = entry, .argument = argument, .arenaBase = 0, .arenaEnd = 0, .options = Options.default() }
     }
 }
+
+// A Safe Thread of a scope (std.task's Scope.thread, which makes it), to
+// wait for, to stop and to take its result from. It is a thread of its
+// own, on a stack and an arena of its own, and ends before its scope does:
+// one whose handle is let go is asked to stop at the scope's end and
+// joined there, its result dropped.
+//
+// `word` is the thread's node (task/threads.mlx) until it was joined, then
+// the state it ended in.
+pub fn Thread(comptime T: type) -> type {
+    return @local(@sealed(@noncopy(struct {
+        word: @shared(usize)
+
+        pub unsafe fn adopt(node: usize) -> Self { return Self.{ .word = node } }
+
+        // The thread's result once its function has returned, or its error,
+        // or Error.Cancelled when it was cancelled. Once: the result is the
+        // caller's from here. Error.Cancelled too when the caller's own
+        // scope is cancelled while it waits; then the thread is the scope's
+        // to join.
+        pub blocking(sibling) fn join(self: *const Self) -> !T {
+            const node = @atomicLoad(usize, &self.*.word, monotonic)
+            if node <= ENDED { holding.fail("std.thread: a thread was joined that had been joined already") }
+            const end = unsafe { safe.join(node) }
+            if end == 0 { return outcome.Error.Cancelled }
+            @atomicStore(usize, &self.*.word, @intCast(usize, end), monotonic)
+            if end != safe.DONE {
+                const mistake = unsafe { safe.mistake(node) }
+                unsafe { safe.release(node) }
+                if mistake != 0 { try outcome.raise(mistake) }
+                return outcome.Error.Cancelled
+            }
+            const value = outcome.taken(T, unsafe { safe.result(node) })
+            unsafe {
+                safe.took(node)
+                safe.release(node)
+            }
+            return @move(value)
+        }
+
+        // Asks the thread to stop: it sees that at its check points
+        // (std.task.checkpoint), its waits for other threads and those std
+        // makes in the kernel under a scope end, and so do the scopes it
+        // opened.
+        pub fn cancel(self: *const Self) -> void {
+            const node = @atomicLoad(usize, &self.*.word, monotonic)
+            if node > ENDED { unsafe { safe.cancel(node) } }
+        }
+
+        // `running` until its function has returned.
+        pub fn state(self: *const Self) -> outcome.State {
+            const node = @atomicLoad(usize, &self.*.word, monotonic)
+            return @enumFromInt(outcome.State, @intCast(u8, if node > ENDED { @intCast(usize, unsafe { safe.state(node) }) } else { node }))
+        }
+    })))
+}
+
+// No node lies here: the numbers of the states a thread ends in.
+const ENDED: usize = 4
 
 // std's per-thread state, at r14 + 64 (std/bootstrap/thread_block.mlx).
 pub const Block = blocks.Block
@@ -292,9 +367,9 @@ pub const FORK_BEFORE: u32 = 0
 pub const FORK_PARENT: u32 = 1
 pub const FORK_CHILD: u32 = 2
 
-// What std.task's pool does at them (null in a program without one).
-pub var poolsFork: ?fn(moment: u32) -> void = null
-var held: ?fn(moment: u32) -> void = null
+// What std.task's pool does at them (ends.atForks), from a fork's first
+// moment to its last (0: the program has no pool).
+var held: @shared(usize) = 0
 
 // A fork's child has one thread, a copy of the caller. What another one
 // was in the middle of stays so in the child for good, so std's own words
@@ -304,21 +379,21 @@ var held: ?fn(moment: u32) -> void = null
 // may lie in their arenas.
 fn aroundFork(moment: u32) -> void {
     if moment == FORK_BEFORE {
-        const pool = poolsFork
-        if pool != null { pool.?(moment) }
+        const pool = ends.forkHook()
+        ends.fork(pool, moment)
         sync.lockWord(&registry)
-        held = pool
+        @atomicStore(usize, &held, pool, monotonic)
         heap.holdForFork()
         return
     }
     heap.letGoAfterFork()
-    const pool = held
+    const pool = @atomicLoad(usize, &held, monotonic)
     if moment == FORK_CHILD {
         const block = current()
         if block != null { block.?.*.id = os.selfId() }
     }
     sync.unlockWord(&registry)
-    if pool != null { pool.?(moment) }
+    ends.fork(pool, moment)
 }
 
 // Starts a thread: Spawned.started and the thread in `into`, or why not
@@ -342,10 +417,13 @@ pub unsafe fn spawnRawInto(start: Start, into: *RawThread) -> Spawned {
     if key == MOST_THREADS { return failed }
     const pair = unsafe { @ptrCast(*Pair, &pairs[key]) }
     // From the first spawn the closure reaches a std thread's block.
-    if blocks.threadBlock == null {
-        blocks.holder = holder
-        blocks.threadBlock = blockAddress
-        host.aroundFork(aroundFork)
+    // (Threads that start their first ones at once store the same.)
+    unsafe {
+        if blocks.threadBlock == null {
+            blocks.holder = holder
+            blocks.threadBlock = blockAddress
+            host.aroundFork(aroundFork)
+        }
     }
     if span == 0 {
         pair.*.arena = start.arenaBase
@@ -427,8 +505,8 @@ fn run(key: usize) -> usize {
     // (On its own arena alone: a thread on another's has no block, and so
     // nothing kept for it.)
     if pair.*.span != 0 {
-        if ends.atEnd != null { ends.atEnd.?() }
-        if ends.giveBack != null { ends.giveBack.?() }
+        ends.end()
+        ends.giveBack()
     }
     return 0
 }
@@ -537,6 +615,20 @@ fn holder(address: usize) -> usize {
         const pair = unsafe { @ptrCast(*const Pair, &pairs[key]) }
         const arena = pair.*.arena
         if pair.*.span != 0 && address >= arena && address < arena + pair.*.span { return arena + BLOCK_AT }
+        key += 1
+    }
+    return 0
+}
+
+// The block of the thread whose stack `address` lies in, or in the hole
+// below it (a stack that ran out: std.task's word to std.crash); 0: none.
+pub fn ofStack(address: usize) -> usize {
+    const count = @atomicLoad(usize, &pairCount, acquire)
+    var key: usize = 0
+    while key < count {
+        const pair = unsafe { @ptrCast(*const Pair, &pairs[key]) }
+        const low = pair.*.stack
+        if pair.*.span != 0 && address >= low && address < low + HOLE + pair.*.stackSize { return pair.*.arena + BLOCK_AT }
         key += 1
     }
     return 0

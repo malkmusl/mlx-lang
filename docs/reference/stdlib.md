@@ -2692,11 +2692,12 @@ task's body to: `spec/00-language/threads.xml`, "Tasks"
 
 `@import("std.task")` divides a program's work into tasks: blocks that may
 run on several threads. A task belongs to a scope and has ended when the
-scope has. Today they run one after another, on the thread that spawns
-them (`std/src/task/run.mlx`); a pool of threads takes that file's place
-with the same promises. What a task may capture is refused or allowed by
-the rules for threads from the first day, so a program that compiles needs
-no change then. Nothing is promised of the order of two tasks.
+scope has. On x86_64 they run on the threads of a pool and on the thread
+that waits for them (`std/src/task/pool.mlx`); on aarch64, where std has
+no threads, one after another on the thread that spawns them
+(`std/src/task/run.mlx`), with the same promises. Nothing is promised of
+the order of two tasks. What a task may capture is refused or allowed by
+the compiler.
 
 A scope with one task beside a loop, in the short form:
 
@@ -2739,6 +2740,10 @@ fn total(numbers: []const u64) -> !u64 {
 - `s.cancel()`, or `Options.deadline`: tasks that have not begun do not
   begin, a running one ends where it asks, at `try task.checkpoint()`, at
   a join, at the end of a scope of its own (`Error.Cancelled`).
+- `sleep(nanoseconds)` and `ready(descriptor, writable, timeoutMs)` wait
+  until the scope is cancelled at the longest, and another thread runs
+  meanwhile; so do `std.net`'s calls. `std.io`'s, `std.fs`'s and
+  `std.time`'s know of no scope: `ready` before a read of a pipe.
 - `parallel_for(items) |*x| { ... }`, `parallel_for_at` (with the index),
   `parallel_try` (whose first error ends the loop), `parallel_range(start,
   end) |i| { ... }`.
@@ -2768,6 +2773,41 @@ result, into its item, or to `std.shared.heap`. The type parameters are
 left out where the arguments and the bodies say them. What is refused, and
 what to write instead: [`diagnostics-selfhost.md`](diagnostics-selfhost.md),
 "Tasks".
+
+### Safe Threads (`Scope.thread`, `std.thread.Thread`)
+
+**Normative source:** `spec/04-stdlib/thread.xml`, "SafeThreads"
+
+A task computes and ends. Work that waits, for a channel, a socket or a
+device, gets a thread of its own, which still belongs to a scope:
+
+```mlx
+const total = try task.scope(u64) |s| {
+    const writer = try s.thread(u64, thread.Options.named("writer")) { return try drain(&lines) }
+    try read(&lines)
+    return try writer.join()
+}
+```
+
+(the whole program: `tests/threads/thread_two_ends_runtime.mlx`)
+
+- `s.thread(T, options) { ... } -> SpawnError!Thread(T)`: `Options` has a
+  name, the sizes of the stack (1 MiB) and of the value arena (1 GiB, of
+  which only what is used is memory), and `stopMs`.
+- `Thread(T)`: `join() -> !T` waits and takes the result, once; `cancel()`
+  asks this thread alone to stop; `state()`. A handle let go is joined by
+  the scope.
+- The block takes copies and owners. What several threads use goes behind
+  a `std.sync.Shared(...)`, a clone for each.
+- When the scope's body and its tasks are done, what still runs is asked
+  to stop: its waits for other threads end with `Error.Cancelled`, and so
+  do those in the kernel that std makes for the code of a scope,
+  `task.checkpoint()` says it, the scopes it opened are cancelled. A thread that has not ended `stopMs` milliseconds
+  later (5,000 when none are given) ends the program: status 70 and a
+  report with its name and the line it was started at.
+- What it may not reach (`MLX-E7008`, `MLX-E7012`):
+  [`diagnostics-selfhost.md`](diagnostics-selfhost.md), "Safe Threads".
+- On x86_64, Linux and brixOS; elsewhere the call does not compile.
 
 ## URIs (`std.uri`)
 
@@ -3494,7 +3534,10 @@ names up (a server failure, the query refused) is passed over for the
 next. `lookup(name, port, found, max, timeoutMs, &why)` is `resolve`
 that also says what became of it (`Lookup`: `found`, `no_server`,
 `no_answer`, `no_name`, `unable`: the servers that answered cannot look
-names up, `bad_name`: the text is no name, and no server was asked).
+names up, `bad_name`: the text is no name, and no server was asked,
+`cancelled`: below). In a task of `std.task` the scope's cancel and its
+deadline end every one of these waits: `connect`, `accept` and `receive`
+answer `ECANCELED`, `send` and `readable` false, a lookup `cancelled`.
 `tests/381_net_runtime.mlx` checks the addresses, a connection on the
 loopback, the DNS messages and the lookups that need no server.
 

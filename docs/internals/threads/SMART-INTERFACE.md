@@ -224,7 +224,7 @@ like any function's.
 | `Scope.thread` | `body: @Thread(fn() -> !T)` | none | `self` | context copied |
 | `parallel_for`, `parallel_for_at`, `parallel_try` | `body: @TaskEach(...)` | the call | `items` | `T` sendable (E7006); context in place |
 | `parallel_range` | `body: @TaskEach(fn(usize) -> void)` | the call | — | context in place |
-| `parallel_reduce` | `map: @TaskEach(fn(*const T) -> A)` | the call | `items` | `T` sendable, `A` plain (E7006); `combine` is a thread entry (G2's F5; R5: W7002 from step 21, E7008 from step 23; E7012; D3), and std may call it on any worker, in the tree order of the splits |
+| `parallel_reduce` | `map: @TaskEach(fn(*const T) -> A)` | the call | `items` | `T` sendable, `A` plain (E7006); `combine` is a thread entry (G2's F5; R5: E7008; E7012; D3), and std may call it on any worker, in the tree order of the splits |
 | `parallel_chunks` (G2's F6; 3.6 #17 of SMART-THREADS) | `body: @TaskEach(fn(usize, []T) -> void)` | the call | `items` | `T` plain, MLX-E7006 checked per instance ("the items of `parallel_chunks` cross threads; field ... is LOCAL"); `size` 0 traps at entry; `items` is cut into the pieces `items[at .. at + min(size, items.len - at)]` for `at` = 0, `size`, 2·`size`, ... below `items.len`, computed without overflow (`at` advances while `items.len - at > size`; never `at + size` first); the last piece holds the rest; zero items give no run; each run gets its first index `at` and its own piece; context in place |
 | `parallel_map` (the same) | `body: @TaskEach(fn(usize, []const S, []T) -> void)` | the call | `source`, `target` | `S` and `T` plain, MLX-E7006 per instance; `size` 0 traps at entry; `target` is cut as `parallel_chunks` cuts `items`; every run gets the whole `source`, read-only, and its first index `at`; std traps at entry when the byte ranges `source.ptr .. source.ptr + source.len·@sizeOf(S)` and `target.ptr .. target.ptr + target.len·@sizeOf(T)` overlap (bytes, not indexes: `S` and `T` may differ in size; an empty range overlaps nothing; computed without overflow); context in place |
 | `pipeline` | `build: @Scope(fn(*const Pipeline(T)) -> !void)` | (the literal is the extent P) | — | `T` sendable; **called exactly once** (G2's G7; the row is step 32's to add to the table); joins every stage before returning (so row 3 of the capture table holds for `build`: it may move a captured owner once) |
@@ -291,8 +291,9 @@ method that takes `self: Self` consumes its receiver and is called as
 
 ### 5.1 `std.task` (`std/src/task.mlx`, `std/src/task/*.mlx`; step L6 with a serial implementation, S3 the pool, S4 the smart parts)
 
-**Built in step 21**, with a serial implementation, but for
-`Scope.thread` (step 22), `Channel` and `pipeline`. The types a call can
+**Built in step 21**, on the pool since step 26 (x86_64; serial on
+aarch64), but for `Channel` (std.sync has it) and `pipeline`; `Scope.thread`
+in step 22, on the pool. The types a call can
 tell need not be written (SMART-LANG 5): `s.spawn { ... }`,
 `task.parallel_for(xs) |*x| { ... }`. `spawnWith` takes a task's
 priority, kind, domain and affinity from its options; a deadline and a
@@ -327,8 +328,11 @@ pub blocking(join) fn scope(comptime T: type, body: @Scope(fn(*const Scope) -> !
 pub blocking(join) fn scopeAll(comptime T: type, body: @Scope(fn(*const Scope) -> !T)) -> !T
 pub blocking(join) fn scopeWith(options: Options, comptime T: type, body: @Scope(fn(*const Scope) -> !T)) -> !T
 pub fn checkpoint() -> Error!void       // Error.Cancelled once the running task's scope, or a scope around it, is cancelled
-pub fn workerIndex() -> usize           // 0 .. workers-1; the calling thread's slot outside the pool
+pub fn workerIndex() -> usize           // a worker's place; workerRows() - 1 on every thread outside the pool
+pub fn workerRows() -> usize            // the rows of a table with one for each thread that may run a scope's tasks
 pub fn configure(config: Config) -> void    // workers, energy mode: SMART-RUNTIME 2.3, 2.5
+pub blocking(kernel) fn sleep(nanoseconds: u64) -> Error!void       // the scope's cancel and its deadline end it
+pub blocking(kernel) fn ready(descriptor: isize, writable: bool, timeoutMs: isize) -> Error!bool    // before a read or a write that knows of no scope
 
 pub blocking(join) fn parallel_for(comptime T: type, items: []T, body: @TaskEach(fn(*T) -> void)) -> void
 pub blocking(join) fn parallel_for_at(comptime T: type, items: []T, body: @TaskEach(fn(usize, *T) -> void)) -> void
@@ -347,7 +351,7 @@ pub blocking(join) fn parallel_map(comptime S: type, comptime T: type, source: [
 |---|---|---|---|---|
 | `Scope` | `@sealed(@noncopy(struct))` | shared (its state is `@shared` places) | `spawn(self: *const Scope, comptime T: type, body: @Task(fn() -> !T)) -> Handle(T)`; `spawnWith(self: *const Scope, options: Options, comptime T: type, body: @Task(fn() -> !T)) -> Handle(T)`; `blocking(sibling) thread(self: *const Scope, comptime T: type, options: std.thread.Options, body: @Thread(fn() -> !T)) -> std.thread.SpawnError!Thread(T)`; `cancel(self: *const Scope) -> void`; `failed(self: *const Scope) -> usize` | made only in `scope*`'s own frame; handed out only as `*const Scope`, a borrow. There is **no free `task.spawn`** and no root scope |
 | `Handle(T)` | `@local(@sealed(@noncopy(struct)))`, no `deinit` | local | `blocking(join) join(self: *const Self) -> !T` (the result, the task's error, or `Error.Cancelled`; a second call traps); `blocking(join) wait(self: *const Self) -> State`; `state(self: *const Self) -> State` | a borrow of its scope; an unjoined task is joined by the scope, its result dropped by `__result_drop` |
-| `Thread(T)` (declared in `std/src/thread.mlx`) | `@local(@sealed(@noncopy(struct)))`, no `deinit` | local | `blocking(sibling) join(self: *const Self) -> !T`; `cancel(self: *const Self) -> void`; `state(self: *const Self) -> State` | a **Safe Thread**: a thread of its own on an arena of its own. A borrow of its scope: the scope's end cancels it, then joins it with the deadline `Options.stopMs` (SMART-RUNTIME 2.6) |
+| `Thread(T)` (declared in `std/src/thread.mlx`) | `@local(@sealed(@noncopy(struct)))`, no `deinit` | local | `blocking(sibling) join(self: *const Self) -> !T`; `cancel(self: *const Self) -> void`; `state(self: *const Self) -> State` | a **Safe Thread**: a thread of its own on an arena of its own. A borrow of its scope: the scope's end cancels it, then joins it with the deadline `Options.stopMs` (SMART-RUNTIME 2.6). x86_64 only: elsewhere `Scope.thread` is refused when the program is compiled |
 | `Pipeline(T)` (S4) | `@local(@sealed(@noncopy(struct)))` | local | `stage(self: *const Self, mode: StageMode, body: @TaskEach(fn(*T) -> void)) -> void`; `blocking(join) run(self: *const Self, source: @Block(fn() -> ?T)) -> !void` | stages run per item as tasks and never wait on each other; `run` calls `source` on the calling thread until it returns null |
 | `Channel(T)` | `@sealed(@noncopy(struct))`, `deinit` drops what is left | shared | `init(allocator: std.mem.SharedAllocator, capacity: usize) -> std.mem.AllocError!Self`; `blocking(sibling) send(self: *const Self, item: T) -> ChannelError!void` (on an error the item is dropped); `blocking(sibling) receive(self: *const Self) -> ChannelError!T` (`Closed` once closed and drained); `close(self: *const Self) -> void`; and, **only when `@isCopyable(T)`**: `blocking(sibling) next(self: *const Self) -> ChannelError!?T` (null once closed and drained, so a loop can end without an error), `trySend(self: *const Self, item: T) -> bool`, `tryReceive(self: *const Self) -> ?T` | `T` sendable (E7006). Until payloads can be moved out (SMART-LANG V5) the non-blocking forms exist for copyable items only, so in task code (where `sibling` waits are refused) channels carry copyable items; owners travel by capture and by result |
 
@@ -356,7 +360,12 @@ Semantics both sides rely on:
 - `scope`: on return of the body it joins every task and thread of the
   scope. The result is the body's value; or the body's error (the scope
   is cancelled first); or, fail fast, the first error of a task nobody
-  joined (the siblings are cancelled); or `Error.Cancelled`. `scopeAll`
+  joined (the siblings are cancelled); or `Error.Cancelled`. A body's
+  `Error.Cancelled` gives way to such a task's error: with tasks at the
+  same time `try left.join()` answers `Cancelled` because `right` failed,
+  and the scope's answer is `right`'s error. (std.task tells it by a
+  `match`, so in a program with std.task no two errors have the same
+  number.) `scopeAll`
   does not cancel on a task's error and returns the first one after all
   ended; `Scope.failed()` counts them.
 - `spawn` never fails. **A task that cannot be queued runs inline, at
@@ -372,7 +381,12 @@ Semantics both sides rely on:
   the scope's first error (fail fast cancels the scope), or is counted by
   `scopeAll`. What a thread returns after the scope's end cancelled it
   (usually `Cancelled`) is dropped: stopping its long-lived threads does
-  not turn a scope's value into an error.
+  not turn a scope's value into an error. A thread not begun when its
+  scope is cancelled never runs; its state is `cancelled`.
+- **The scope's body that returns a `Cancelled`** (`task.Error`'s,
+  `sync.ChannelError`'s or `sync.WaitError`'s) after a task or a thread
+  failed only hands on what that failure did to it: the scope's answer is
+  the failure.
 - **`parallel_chunks` and `parallel_map`** (G2's F6): `size` 0 traps at entry; `items` (`target`) is cut into
   the pieces `items[at .. at + min(size, items.len - at)]` for `at` = 0,
   `size`, 2·`size`, ... below `items.len`, computed without overflow; the
@@ -403,8 +417,9 @@ Semantics both sides rely on:
   descendants (the runtime critic's C6).
 - Check points: `checkpoint()`; between `parallel_*` chunks; before a
   queued task starts (`__drop` runs instead); a `kernel` wait of a task
-  (std's wrapper returns `Error.Cancelled`). **A `bounded` wait is not a
-  check point.**
+  that std makes through the pool: `task.sleep` and `task.ready`
+  (`Error.Cancelled`) and std.net's (their own failure,
+  `net.ECANCELED`; 5.1a). **A `bounded` wait is not a check point.**
 - **A cancel is delivered to a task once.** Where std hands `Cancelled`
   to code under a cancelled scope (a check point, a `kernel` wait, a
   thread's `sibling` wait, a `join`, `parallel_try`, a nested scope's
@@ -427,8 +442,9 @@ it (`@import("std.task.raw")`); a program takes 5.1. It has x86_64 now,
 on Linux and brixOS; elsewhere the serial implementation stays.
 
 ```
+pub const Place = enum(usize, nonexhaustive) { none = 0 }   // an address: a type of its own, see below
 pub const Run = fn(context: usize, result: usize) -> u32    // 0: ended with a result; else its error's number
-pub const Drop = fn(address: usize) -> void
+pub const Drop = fn(place: Place) -> void
 pub const Work = struct {
     run: Run
     context: usize          // where the context is now
@@ -451,23 +467,36 @@ fn result(task: Task) -> usize                              // of a DONE one, un
 unsafe fn took(task: Task) -> void                          // moved out: release does not drop it
 unsafe fn release(scope: *Scope, task: Task) -> void        // an ended one's record goes back
 unsafe blocking(join) fn close(scope: *Scope) -> u32        // joins the rest; the first failed one's error
+unsafe blocking(join) fn end(scope: *Scope) -> u32          // the same; the caller itself says when it hands Cancelled on
+unsafe fn setGrain(scope: *Scope, items: usize) -> void     // of loops that name none, in it and below it
 unsafe fn cancel(scope: *Scope) -> void
 fn isCancelled(scope: *Scope) -> bool
 fn failures(scope: *Scope) -> u32
 fn checkpoint() -> bool                                     // true: cancelled, and the code was told
 unsafe blocking(kernel) fn wait(call: fn(argument: usize, deadline: usize) -> isize, argument: usize, answer: *isize) -> bool
 blocking(kernel) fn onWord(word: *u32, expected: u32) -> bool
+blocking(kernel) fn pause(until: usize) -> bool             // false: cancelled, and the code was told
+blocking(kernel) fn ready(descriptor: isize, writable: bool, until: usize) -> isize  // above 0: ready; 0: the time came first; -ECANCELED
 unsafe blocking(join) fn over(range: *Range) -> u32         // parallel_*
 fn mark() -> usize    unsafe fn unwind(to: usize) -> void   // the arena's fill, and back to it
 fn configure(workers: usize, retire: usize) -> void         // 0, 0: MLX_TASK_WORKERS or the processors, a second
 fn limit(most: usize) -> void                               // the bound on workers; 0: none, every task inline
-fn workers() -> usize    fn index() -> usize    fn figures(into: *Figures) -> void
+fn workers() -> usize    fn index() -> usize    fn rows() -> usize    fn figures(into: *Figures) -> void
 fn holdThieves(hook: ?fn(entry: u64) -> void) -> void       // a test's: called between a steal and its claim
 ```
 
 What each side keeps to:
 
-- **The scope** is 96 bytes in the caller's frame that nobody moves
+- **The two implementations**: `std/src/task/raw.mlx`, the pool, on
+  x86_64, and `std/src/task/run.mlx`, each task at its spawn, where std
+  has no threads (aarch64). `std/src/task.mlx` takes one of them when it
+  is compiled. What both speak of, `Work`, `Range` and the types of the
+  functions, is `std/src/task/work.mlx`. A `Drop`, `Begin` or `Merge`
+  takes its addresses as `Place`: the task check follows a call through a
+  function's address to every function of its type whose address the
+  program takes (SMART-LANG 5.10), and `fn(usize) -> void` is the type of
+  half the callbacks there are.
+- **The scope** is 104 bytes in the caller's frame that nobody moves
   between `open` and `close`. `open` makes it the calling thread's scope
   and a child of the one the thread was in; `close` puts that one back.
   They nest like frames. `spawn`, `join`, `release` and `close` are the
@@ -528,13 +557,39 @@ What each side keeps to:
   `over` sets `std.sync`'s hook (`park.underScope`), and from then on a
   parked thread stands among its scope's waiters. In a task such a wait
   ends the program with a report (E7018's second line).
+- **std's own `kernel` waits** come by the same hook
+  (`std/src/sync/kernel.mlx`): the caller asks `kernel.scoped()`, one
+  load and one branch, and in a program that has opened a scope it gives
+  its call to `kernel.call`, which makes it by `wait` above. So a program
+  without tasks makes the calls it made before, and has no std.task in
+  it. Told are: std.net (`accept`, `connect`, `send`, `receive`,
+  `readable`), std.net.poll's `Set.wait`, std.net.race, the queries of
+  std.net.dns and the wait for another's answer in std.net.names;
+  `task.sleep` and `task.ready`; and `std.spawn.wait`, by `kernel.whole`:
+  another worker comes, but no cancel ends it, for its answer has no word
+  for a child that still runs. What a cancel ended answers
+  `kernel.CANCELLED`, -125, on both systems.
+- **Not told**: `std.time.sleepNanoseconds`, std.io and std.fs. They are
+  modules of the compiler's import closure (IF 1), which mlx0 has to
+  read: no block, no `blocking`, no `unsafe fn` there, and a branch
+  in every write of every program. A disk's file ends its wait by itself;
+  before a pipe or a terminal a task asks `task.ready`. Nor the waits of
+  std.terminal.pty, std.netlink, std.audio, std.displays,
+  std.displaymodes, std.gpucard, std.wayland's transport, std.ui,
+  std.build's jobs and a Region's channel (`sync/region_os`): each is a
+  service's or a UI loop's own wait, with a deadline or on a thread of
+  its own; the first task that needs one of them brings its `kernel.call`
+  with it. Nor a call a program makes through std.os itself. A worker in
+  such a wait counts as running: its scope's cancel waits for it, and
+  queued work has one thread fewer until it returns.
 - **A foreign thread** (C's, one on another's arena) may do all of it:
   its tasks run at their spawn and its scope is no child of anything.
 
 **What a thread gives back**: `std/src/shared/ends.mlx` has the hooks
 that `std.thread` calls at a thread's end and before a turn (`giveBack`,
-`atEnd`, `beforeTurn`); std/bootstrap/thread_block.mlx has the two that
-std.crash asks (`doing`, `holder`).
+`atEnd`, `beforeTurn`), words that any thread may be the first to set;
+std/bootstrap/thread_block.mlx has the ones that std.crash asks
+(`doing`, `holder`, and where a Safe Thread was started).
 
 ### 5.2 `std.thread` (`std/src/thread.mlx`; raw layer and `Turns` S1, `Thread(T)` S3)
 
@@ -582,7 +637,11 @@ pub fn times(into: []CpuTime) -> usize          // call 95
 |---|---|---|---|
 | `RawThread` | `@sealed(@noncopy(struct))` (a plain struct until L3) | transferable | `blocking(sibling) join(self: *Self) -> void`; `blocking(sibling) joinUntil(self: *Self, deadline: u64) -> bool`; `detach(self: *Self) -> void` |
 | `Turns` | `@local(@sealed(@noncopy(struct)))` | local | `begin(poison: bool) -> Turns` (on `@arena()`); `turn(self: *Self) -> void` (T4); `used(self: *const Self) -> usize` |
-| `Thread(T)` | IF 5.1 | | made by `Scope.thread` only |
+| `Thread(T)` | IF 5.1 | | made by `Scope.thread` only (`pub unsafe fn adopt(node: usize) -> Self` is std.task's way to it) |
+
+As built, `Options` has `name`, `stackSize`, `arenaSize` and `stopMs`,
+`SpawnError` has the three names above, and the fields for the priority,
+the energy, the domain and the affinity come with K4b (step 31).
 
 A thread's end is its **exit word**: the kernel writes 0 into it and
 wakes it. `RawThread.join` and the join of a `Thread(T)` wait on that
@@ -662,7 +721,7 @@ shared type.
 |---|---|---|---|
 | `join` | `scope`, `scopeAll`, `scopeWith`, `Handle.join`, `Handle.wait`, `parallel_*`, `pipeline`, `Pipeline.run` | allowed: the waiter helps | **refused** (E7016) |
 | `bounded` | `Mutex.lock`, `RwLock.read`, `RwLock.write`, `Once.call`, `Lazy.get`, `Lock.lock` | allowed: a holder never waits for the program, so the wait ends | only a lock whose level is **above** every live guard's (E7017); `Once`, `Lazy` and `Mutex(T, LEAF)` are leaves: allowed under a non-leaf guard, nothing bounded under them |
-| `kernel` | std's wrappers of calls that wait in the kernel (file and socket I/O, `sleep`, `wait` on handles) | allowed: the worker counts as blocked and a spare runs (SMART-RUNTIME 2.5); a check point until the task was told of its cancel (IF 5.1) | allowed; reported at run time over 10 ms. **Not covered by the deadlock rules** when the other end is this program (O4) |
+| `kernel` | std's wrappers of calls that wait in the kernel (sockets, `sleep`, `wait` on handles; std.io and std.fs are the closure's and declare no kind) | allowed: where the wrapper tells the pool (5.1a lists which do) the worker counts as blocked and a spare runs (SMART-RUNTIME 2.5), and it is a check point until the task was told of its cancel (IF 5.1) | allowed; reported at run time over 10 ms. **Not covered by the deadlock rules** when the other end is this program (O4) |
 | `sibling` | `Channel.send`, `Channel.receive`, `Channel.next`, `Condition.wait`, `Latch.wait`, `Event.wait`, `Semaphore.acquire`, `Thread.join`, `RawThread.join`, `RawThread.joinUntil`, `Scope.thread` | **refused** (E7018) | **refused** (E7016), except that the guard given to `Condition.wait` does not count for that call |
 | `raw` | `std.sync.wait`, `std.sync.move` (the word layer) | callable only inside `unsafe` (they are `unsafe fn`), and only from a function that declares a kind (E7018) | — |
 
@@ -698,11 +757,11 @@ not reused**. Messages name the bindings and give the path or chain.
 | `MLX-E7004` | UnsafeRequired (exists) | "`@ptrFromInt` requires unsafe" · new: "`@spawnThread` / `@arenaSwitch` / `@alignCast` requires unsafe" · "`@bitCast` to `*u64` makes an address: it requires unsafe" · "`@bitCast` / `@alignCast` to (from) `@immutable(*const u64)`, a class-qualified type, requires unsafe: only its type's own functions make such a value (it takes the value apart)" (step 16, in every program) · "a member of union `U`, which holds an address, is read / stored / addressed only inside unsafe" · "assign the whole union: a store into a member of a tagged union does not set its tag" · "`f` is an `unsafe fn`" · "`std.turns.fillWord` makes an address from an integer (table T2)" · "a literal of / a store into `turns.Turns` requires unsafe (table T3)" · "an `unsafe fn` is not a `fn`" · "use std.thread.spawnRaw on brixOS" | sema (token scan; `unsafe_boundary.insideUnsafe`) | L1, L3 |
 | `MLX-E7006` | LocalAddressCrossesThread | "`view` is a LOCAL `[]u8` and cannot be captured by a task" · "the items of `parallel_for` cross threads; field `out: *u64` of `Job` is LOCAL" · "a task's result / a channel's item / a thread's capture must be sendable" | sema | L6 |
 | `MLX-E7007` | UnsynchronizedSharedAccess | "`stats.hits` is a `@shared` place: read it with an atomic or through a guard" · "copying `stats` copies `stats.hits`, a `@shared` place" · "an atomic load would copy an owner; use `xchg`" · "an atomic write needs `*T` or `@shared(*T)`, this is `*const T`" | sema | L3 |
-| `MLX-E7008` | ThreadReachesUnsynchronizedGlobal | "task `path:line:task` reaches global `g` (written at `path:line`) along `a -> b -> c`" · "`g` is read inside `unsafe`, which exempts only the closure modules: declare it `@shared`" · "`p` holds the address of `counter`, a written global" | check | L7 (thread entries: L6) |
+| `MLX-E7008` | ThreadReachesUnsynchronizedGlobal | "task `path:line:task` reaches global `g` (written at `path:line`) along `a -> b -> c`" · "`g` is read inside `unsafe`, which exempts only the closure modules: declare it `@shared`" · "`p` holds the address of `counter`, a written global". Built for thread entries: "thread `path:line:thread` reaches global `g` ..." | check | L7 (thread entries: L6, built) |
 | `MLX-E7009` | WriteThroughImmutable | "a write through an `@immutable` address" · "`self.p` is `@owned`, read through `*const Self`: it is `const` here" | sema | L3 |
 | `MLX-E7010` | InvalidClassConversion | "a LOCAL address does not become `@immutable` / `@owned` / `@shared` here; use `std.sync.freeze` / `Box.init` / ..." · "an `@owned` address has no `undefined` value outside `unsafe`" | sema | L3 |
 | `MLX-E7011` | SharedPlacement | "`@shared` / an owner / an `@immutable` pointee holds a LOCAL address: field `items: []u8` of `List`" · "a module `const` holds a `@shared` place" · "a module-level `owned.List` (put it in a `Mutex`, or keep it in a frame)" · "a `Guard` cannot be a field, an element or a payload" · "`Box(T)` (class-qualified / sealed / non-copyable) cannot be a union member" · "an `@owned([*]T)` is a field of a sealed type only" | sema | L3 |
-| `MLX-E7012` | ForeignCallInThread | "task `path:line:task` reaches the extern `name` along ...; call it inside `unsafe`" | check | L7 |
+| `MLX-E7012` | ForeignCallInThread | "task `path:line:task` reaches the extern `name` along ...; call it inside `unsafe`" | check | L7 (thread entries: L6, built) |
 | `MLX-E7013` | SealedType | "`Scope` is sealed: only its home (`std/src/task.mlx`, `std/src/task/`) writes its literals and fields" · "a sealed type has no `undefined` value outside its home" · "`Mutex.unlockRaw` is not `pub`: a sealed type's own methods are called only in its home" (T3 types are E7004, IF 4) | sema | L3 |
 | `MLX-E7014` | — | retired | — | — |
 | `MLX-E7015` | ArenaReleasedUnderTasks | "`turns.turn` releases this thread's arena while tasks of this scope read `table` by reference" · "task `path:line:task` reaches `std.turns.begin`, which works on the main thread's arena; use std.thread.Turns" | check (both forms, as built: what a scope's body reaches is known only there) | L6 |
@@ -712,7 +771,7 @@ not reused**. Messages name the bindings and give the path or chain.
 | `MLX-E9001` | (exists) | "threadlocal has no lowering in a plugin: its exports run on arenas of their own, with no thread-local area" (likewise in a shared object, a freestanding program, on aarch64 before L11, each with its reason; as built in L2, at the first threadlocal left once unreachable code is removed); "threadlocal declares a module-level variable: ...", "a threadlocal cannot be export or extern: ...", "the program's threadlocals take more than 65536 bytes, ..."; "@arenaSwitch has no lowering on aarch64: ..." | lowering | L2, C0 |
 | `MLX-W6002` | CopiedNonCopyable | the new texts of E6002 and E6001, as a warning, for types that exist today (`@noncopy` without a class qualifier: `std.ArrayList` is one), until the tree is clean. **An error in a program in the safe-thread regime** | sema | L0 |
 | `MLX-W7001` | LargeTaskCapture | "`table` (N bytes) is copied into the task's context" (over 4 KiB) | sema | L6 |
-| `MLX-W7002` | ThreadReachesGlobal | E7008's text, as a warning, for task and each entries from L6 until L7. For `@Thread` entries it is E7008 from L6 | check | L6 |
+| `MLX-W7002` | — | gone with L7: E7008 for every entry (from L6 until then its text as a warning, for task and each entries) | — | — |
 | `MLX-W7003` | — | retired (the report and `tools/check_raw_wrappers.sh` replace it) | — | — |
 | `MLX-W7004` | LinuxThreadOnBrix | "`@spawnThread` is Linux's clone; on brixOS use std.thread.spawnRaw" | sema | L1 |
 | `MLX-W7005` | AtomicWriteThroughConst | E7007's last text, as a warning, until `tools/check_copies.sh` counts none. **An error in a program in the safe-thread regime** | sema | L3 |
@@ -1014,7 +1073,8 @@ the `blocking` kinds.
 Names: IF 2.3. A section `.mlx_tasks` (per literal: place, kind,
 captures and their modes, result type, extent) written by the compiler
 (L9); the runtime's event object and `mlx-codemap tasks` (O1); the
-static `mlx-codemap threads PROGRAM` (L7): per thread entry, the globals
+static `mlx-codemap threads PROGRAM` (L7, built; its data is `mlx4
+--report=thread-reach`): per thread entry, the globals
 it reaches by class, the `unsafe` blocks it reaches, **the `extern`
 functions it reaches (inside `unsafe` or not)**, the unsealed std types
 it uses whose integer fields become addresses, and **the functions it

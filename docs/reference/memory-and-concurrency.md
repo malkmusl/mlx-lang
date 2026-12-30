@@ -428,8 +428,13 @@ and refuses what would race:
 - What tasks read by reference is neither moved nor dropped before the
   scope has ended (`MLX-E6008`).
 - What a body reaches through calls is looked at in the lowered program: a
-  plain module variable that something writes is the warning `MLX-W7002`,
-  the main thread's `std.turns` the error `MLX-E7015`.
+  plain module variable that something writes, std's too, is `MLX-E7008`, a
+  foreign function outside `unsafe` `MLX-E7012`, the main thread's
+  `std.turns` `MLX-E7015`.
+- A Safe Thread (`s.thread(T, options) { ... }`, `stdlib.md`, "Safe
+  Threads") has a thread of its own while the scope is open. It takes
+  copies and owners and nothing by reference, and what it reaches is held
+  to the same rules as a task's.
 - In a program that holds a task the ownership warnings `MLX-W6002` and
   `MLX-W7005` are errors in every function that is left in it, and reading
   a member of a tagged union that holds an address looks at the tag first
@@ -474,7 +479,7 @@ checks one encoder primitive (`lock xadd`) at the byte level.
 | `threadlocal`, `@tlsImage` | Specified (`<TLS>`: the area at the arena's end, the layout, the image) and implemented on x86_64 (`tests/186_threadlocal_runtime.mlx`, `tests/threads/threadlocal_main_runtime.mlx`); refused with `MLX-E9001` in plugins, shared objects, freestanding programs and on aarch64 |
 | `@atomicLoad`/`@atomicStore`/`@atomicRmw`/`@cmpxchgWeak`/`@cmpxchgStrong`/`@fence`, the six memory orders | Specified (names, call shapes, result types, operations, order rules) and implemented on x86_64 and aarch64 (`tests/295_atomics_runtime.mlx`); Stage 0 (mlx0) still rejects them |
 | Data race definition | Specified (non-atomic concurrent conflicting access with a write is UB); the atomics are the way to share mutable state across threads |
-| `std.task`: scopes, tasks and parallel loops | Specified (`spec/04-stdlib/task.xml`; the rules for a task's body in `spec/00-language/threads.xml`) and implemented, one task after another on the thread that spawns it (`tests/run_tasks.sh`) |
+| `std.task`: scopes, tasks and parallel loops | Specified (`spec/04-stdlib/task.xml`; the rules for a task's body in `spec/00-language/threads.xml`) and implemented, on a pool of threads on x86_64 and one task after another on aarch64 (`tests/run_tasks.sh`, `tools/check_std_task.sh`) |
 | `@threadPointer`, `@spawnThread`, `@frameAddress` | Specified (call shapes, the thread pointer's place, the clone semantics, the frame's layout) and implemented on x86_64 and aarch64 (`tests/298_spawn_thread_runtime.mlx`, `tests/300_signed_pointer_loads_runtime.mlx`) |
 | `@arena`, `@pause`, `@cycles` | Specified (`<Arenas>`) and implemented on x86_64 and aarch64 (`tests/threads/arena_switch_runtime.mlx`, `cycles_pause_runtime.mlx`, `builtins_aarch64_runtime.mlx` in `tools/aarch64_linux_emulator.py`) |
 | `@arenaSwitch`, the frame probe, `--report=frames` | Specified and implemented on x86_64 (`tests/threads/arena_switch_runtime.mlx`, `stack_hole_runtime.mlx`); on aarch64 `@arenaSwitch` is refused with `MLX-E9001` (`arena_switch_aarch64.mlx`) |

@@ -26,7 +26,7 @@ def arr(name, typ, data, per=20):
     lines = []
     for i in range(0, len(data), per):
         lines.append('    ' + ', '.join(str(v) for v in data[i:i + per]) + ',')
-    return 'pub var %s = [%d]%s{\n%s\n}\n' % (name, len(data), typ, '\n'.join(lines))
+    return 'pub const %s = [%d]%s{\n%s\n}\n' % (name, len(data), typ, '\n'.join(lines))
 
 out = ['''// The private-use code points of Arabic characters in the simplified
 // (OS/2 font page 0xB300) and traditional (0xB400) Arabic symbol fonts

@@ -24,6 +24,7 @@ const brix = std.os.brix
 const socket = std.linux.socket
 const event = std.linux.event
 const net = @import("../net.mlx")
+const kernel = @import("../sync/kernel.mlx")
 const random = @import("../random.mlx")
 const platform = @import("std.platform")
 const netlink = @import("std.netlink")
@@ -521,8 +522,10 @@ blocking(kernel) fn sendQuery(fd: isize, server: *const Address, query: [*]const
 }
 
 // Waits `timeoutMs` at most (negative: without end) for an answer: above
-// 0 when one is there, 0 when the time ran out, below 0 on a failure.
+// 0 when one is there, 0 when the time ran out, below 0 on a failure
+// (net.ECANCELED: the task that asks was cancelled).
 blocking(kernel) fn waitAnswer(fd: isize, timeoutMs: isize) -> isize {
+    if kernel.scoped() { return kernel.ready(fd, false, kernel.moment(timeoutMs)) }
     if comptime builtin.os == builtin.Os.brixos {
         // (A time too long for the clock's word is no deadline, not
         // what its product wraps to.)
@@ -597,7 +600,11 @@ fn sendQuestion(fd: isize, server: *const Address, q: *const Question) -> bool {
     var pause: usize = 10
     var waited: usize = 0
     while (sent == net.EAGAIN || (sent == net.ENETUNREACH && laterOnBrix())) && waited < 1000 {
-        _ = std.time.sleepNanoseconds(pause * 1000000)
+        if kernel.scoped() {
+            if !kernel.pause(kernel.moment(@intCast(isize, pause))) { return false }
+        } else {
+            _ = std.time.sleepNanoseconds(pause * 1000000)
+        }
         waited += pause
         if pause < 250 { pause *= 2 }
         sent = sendQuery(fd, server, bytes, q.*.length)
@@ -609,7 +616,8 @@ fn sendQuestion(fd: isize, server: *const Address, q: *const Question) -> bool {
 // both at once; the addresses added to `found`. When one of the two is
 // answered the other is waited for `patienceMs` longer at most (below 0:
 // as long as the timeout lasts), which is RFC 8305 3's resolution delay.
-fn ask(server: *const Address, name: []const u8, six: bool, port: u16, found: [*]Address, count: *usize, max: usize, timeoutMs: isize, patienceMs: isize, said: *Said, canonical: *Canonical) -> void {
+// False when the task that asks was cancelled meanwhile.
+fn ask(server: *const Address, name: []const u8, six: bool, port: u16, found: [*]Address, count: *usize, max: usize, timeoutMs: isize, patienceMs: isize, said: *Said, canonical: *Canonical) -> bool {
     said.* = Said.{ .any = false, .knows = false, .ttl = 0xffffffff }
     var questions: [2]Question = undefined
     var idBytes: [4]u8 = undefined
@@ -624,11 +632,12 @@ fn ask(server: *const Address, name: []const u8, six: bool, port: u16, found: [*
         q.*.id = (@intCast(u16, idBytes[i * 2]) << 8) | @intCast(u16, idBytes[i * 2 + 1])
         q.*.length = writeQuery(name, q.*.kind, q.*.id, &q.*.query)
         q.*.open = i == 0 || six
-        if q.*.length == 0 { return }
+        if q.*.length == 0 { return true }
         i += 1
     }
     const fd = openQuery(server)
-    if fd < 0 { return }
+    if fd < 0 { return true }
+    var goesOn = true
     var going = sendQuestion(fd, server, &questions[0])
     if going && six { _ = sendQuestion(fd, server, &questions[1]) }
     var answer: [ANSWER_ROOM]u8 = undefined
@@ -666,6 +675,7 @@ fn ask(server: *const Address, name: []const u8, six: bool, port: u16, found: [*
         }
         if giveUpAt != 0 && (left < 0 || @bitCast(usize, left) > giveUpAt - passed) { left = @intCast(isize, giveUpAt - passed) }
         const ready = waitAnswer(fd, left)
+        if ready == net.ECANCELED { goesOn = false }
         if ready < 0 { break }
         // (Time up: once more, or the end, above.)
         if ready == 0 { continue }
@@ -693,6 +703,7 @@ fn ask(server: *const Address, name: []const u8, six: bool, port: u16, found: [*
         if patienceMs >= 0 && (rcode != 0 || count.* > 0) { giveUpAt = std.time.elapsedNanoseconds(started, std.time.monotonicNanoseconds()) / 1000000 + @bitCast(usize, patienceMs) + 1 }
     }
     closeQuery(fd)
+    return goesOn
 }
 
 // Whether a query that could not leave the machine is worth another try
@@ -914,7 +925,10 @@ pub fn askServers(servers: [*]const Address, serverCount: usize, name: []const u
     var s: usize = 0
     while s < serverCount && !answered {
         var said: Said = undefined
-        ask(&servers[s], name, six, port, found, &count, max, timeoutMs, patienceMs, &said, canonical)
+        if !ask(&servers[s], name, six, port, found, &count, max, timeoutMs, patienceMs, &said, canonical) {
+            why.* = net.Lookup.cancelled
+            return 0
+        }
         // (One that cannot look names up: the next server is asked.)
         if said.knows {
             answered = true

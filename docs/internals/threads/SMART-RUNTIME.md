@@ -1854,9 +1854,11 @@ grain, and work under about N x 10 µs does not get N workers.
     point; `MLX_TASK_CHECK` reports a cancelled task in a wait over 100
     ms); `Options.stopMs` for a Safe Thread.
   - **A `kernel` wait under a scope** (a task's, a scope body's, a Safe
-    Thread's), while the task has not been told. std's wrapper (the seam
-    `std/bootstrap/os/brix.mlx` and its Linux twin, through a hook the
-    pool sets, null in programs without std.task): (1) reads the cancel
+    Thread's), while the task has not been told. std's wrapper
+    (`std/src/task/waits.mlx`; std.net and the others come to it by
+    std.sync's hook `park.underScope`, which the first scope sets and
+    which is null in programs without std.task; IF 5.1a says which calls
+    come): (1) reads the cancel
     word; (2) stores a fresh **ticket** (the next value of a process-wide
     count, never 0: one atomic add, so that no two waits that are open at
     once share one, on whatever thread's block they stand) into the
@@ -2122,9 +2124,10 @@ What std does for either:
   traps, as a `Handle`'s does (IF 7). A result or an error nobody joined:
   2.6.
 - **A Safe Thread that does not stop.** The scope's end waits
-  `Options.stopMs` (5,000 when 0) after the cancel; then std.crash writes
-  a report naming the thread and its spawn site and the process ends
-  (`process_exit`, status 70). Cleanup is guaranteed up to that: a thread
+  `Options.stopMs` (5,000 when 0) after the cancel, which all its threads
+  get at once; then std.crash writes a report naming the thread and its
+  spawn site and the process ends (`crash.failWith`, `process_exit`,
+  status 70). Cleanup is guaranteed up to that: a thread
   that never reaches a check point cannot be made to (8.3).
 - **aarch64**: IF 9.4: no std threads before L11.
 
@@ -2827,7 +2830,16 @@ Host (Linux) and brixOS (`x86_64-brixos` builds in QEMU):
   main thread alone and no more regions than its cached pairs);
 - `task_join_recursion`: `down(200)` and `down(2000)` (the C3 program) on
   one and on two processors: both end; `down` deep enough to leave the
-  stack ends in a crash report that names the task;
+  stack ends in a crash report that names the task. (As built, tests/967:
+  `down(200)`, and the report in `tests/threads/task_reports.mlx`,
+  `deep`. `down(2000)` does not end within 8 MiB: a level of scope, spawn
+  and join takes some 18 KiB of stack by the typed interface, so that is
+  some 450 levels. mlx4 gives every binding of a function a slot of its
+  own, also those of branches that exclude each other, and `execute`,
+  `within` and the blocks' functions are compiled into large ones. The
+  2.75 KiB of `rt2/frames.mlx` were a runner of its own with nothing
+  around it. Slots shared between branches would be the compiler's
+  change.);
 - `task_cancel_nested`: the C6 program (an inner `parallel_for` whose
   bodies wait in the kernel, a sibling that fails): the outer scope
   returns the error within the test's bound; the same with a deadline;

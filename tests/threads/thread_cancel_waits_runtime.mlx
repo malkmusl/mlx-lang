@@ -1,0 +1,147 @@
+// A cancel ends what a Safe Thread waits for (docs/internals/threads/
+// SMART-RUNTIME.md 2.6): a wait for another thread, a call in the kernel
+// made through the scope (std's raw.wait: thread_alert on brixOS, a signal
+// on Linux), a scope the thread opened, by Thread.cancel for that thread
+// alone, by the scope's end, and by the scope's deadline. A cancel that
+// comes as the thread ends reaches no later thread on the same stack and
+// arena. Exits 13.
+const task = @import("std.task")
+const thread = @import("std.thread")
+const sync = @import("std.sync")
+const shared = @import("std.shared")
+const raw = @import("../../std/src/task/raw.mlx")
+const time = @import("../../std/bootstrap/time.mlx")
+
+const Numbers = sync.Channel(u32)
+const Failure = error { Ended, Stray }
+
+var begun: @shared(u32) = 0
+var told: @shared(u32) = 0
+var stray: @shared(u32) = 0
+
+fn read(place: @shared(*u32)) -> u32 { return @atomicLoad(u32, place, acquire) }
+fn count(place: @shared(*u32), more: u32) -> void { _ = @atomicRmw(u32, place, add, more, acq_rel) }
+
+fn until(place: @shared(*u32), wanted: u32) -> void {
+    while read(place) != wanted { sync.yield() }
+}
+
+// Sleeps in the kernel on a word nobody wakes.
+fn sleeps() -> !void {
+    var word: u32 = 0
+    count(&begun, 1)
+    while raw.onWord(&word, 0) { }
+    count(&told, 1)
+}
+
+fn receives(numbers: *const sync.Shared(Numbers)) -> !void {
+    count(&begun, 1)
+    const got: sync.ChannelError!u32 = numbers.*.get().receive()
+    match got {
+        sync.ChannelError.Cancelled => { count(&told, 10) }
+        else => { return Failure.Ended }
+    }
+}
+
+// One of three is cancelled and joined, the others go on until the
+// scope's end.
+fn alone() -> !u8 {
+    const numbers = try sync.Shared(Numbers).init(shared.heap, try Numbers.init(shared.heap, 1))
+    const others = numbers.clone()
+    return try task.scope(u8) |s| {
+        const first = try s.thread(void, thread.Options.named("sleeps")) { try sleeps() }
+        const second = try s.thread(void, thread.Options.named("receives")) { try receives(&numbers) }
+        const third = try s.thread(void, thread.Options.named("below")) {
+            try task.scope(void) |inner| { try receives(&others) }
+        }
+        until(&begun, 3)
+        first.cancel()
+        try first.join()
+        if read(&told) != 1 || first.state() != task.State.done || second.state() != task.State.running || third.state() != task.State.running { return 1 }
+        third.cancel()
+        match third.join() {
+            task.Error.Cancelled => { }
+            else => { return 2 }
+        }
+        if read(&told) != 11 || third.state() != task.State.cancelled || second.state() != task.State.running { return 3 }
+        return 4
+    }
+}
+
+fn deadline() -> !void {
+    var options = task.Options.default()
+    options.deadline = time.monotonicNanoseconds() + 20000000
+    try task.scopeWith(options, void) |s| {
+        const first = try s.thread(void, thread.Options.default()) { try sleeps() }
+        const never = try s.thread(void, thread.Options.default()) {
+            while true {
+                try task.checkpoint()
+                sync.yield()
+            }
+        }
+        try never.join()
+    }
+}
+
+// Threads that end at once, each cancelled about then, and after each one
+// on the same stack that must see nothing of that.
+fn late(round: usize) -> !void {
+    try task.scope(void) |s| {
+        const ends = try s.thread(void, thread.Options.default()) { count(&begun, 1) }
+        var turns: usize = 0
+        while turns < round % 50 * 20 {
+            @pause()
+            turns += 1
+        }
+        ends.cancel()
+        match ends.join() {
+            task.Error.Cancelled => { }
+            else => { }
+        }
+        const next = try s.thread(void, thread.Options.default()) {
+            var looks: usize = 0
+            while looks < 50 {
+                match task.checkpoint() {
+                    task.Error.Cancelled => { count(&stray, 1) }
+                    else => { }
+                }
+                @pause()
+                looks += 1
+            }
+        }
+        try next.join()
+    }
+}
+
+fn all(code: *u8) -> !void {
+    code.* = 1
+    if try alone() != 4 { return }
+    code.* = 2
+    if read(&told) != 21 { return }
+    // (A thread that had not begun by the deadline never does: again, until
+    // one has.)
+    while read(&begun) == 3 {
+        code.* = 3
+        match deadline() {
+            task.Error.Cancelled => { }
+            else => { return }
+        }
+        code.* = 4
+        if read(&told) - 21 != read(&begun) - 3 { return }
+    }
+    var round: usize = 0
+    while round < 2000 {
+        code.* = 5
+        try late(round)
+        code.* = 6
+        if read(&stray) != 0 { return }
+        round += 1
+    }
+    code.* = 13
+}
+
+pub fn main() -> u8 {
+    var code: u8 = 0
+    @discardError(all(&code))
+    return code
+}

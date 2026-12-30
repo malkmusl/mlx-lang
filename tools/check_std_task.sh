@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# std.task's pool, its raw interface and what it adds to std
-# (docs/internals/threads/SMART-THREADS.md step 26; SMART-INTERFACE.md
-# 5.1a), on Linux, each several times (a race shows in some runs only):
-#   - 955 to 958 and 960 to 963 as they are, at -O0 and -O2, and held to one
+# std.task's pool, its raw interface, what it adds to std, and std.task on
+# it (docs/internals/threads/SMART-THREADS.md step 26; SMART-INTERFACE.md
+# 5.1 and 5.1a), on Linux, each several times (a race shows in some runs
+# only):
+#   - 955 to 958 and 960 to 969 as they are, at -O0 and -O2, and held to one
 #     processor;
-#   - 955, 956, 958 and 959 under MLX_LEAK_CHECK=1: every block given
-#     back, no bad free;
+#   - 955, 956, 958, 959, 965, 966 and 968 under MLX_LEAK_CHECK=1: every
+#     block given back, no bad free;
 #   - the same under MLX_THREAD_CHECK=1: the debug runs find nothing in
 #     them;
 #   - threads/task_checks: the reports of a program that breaks in a task
@@ -16,6 +17,8 @@
 #     under a task that reads its values, a task on another thread's
 #     scope. Each of those but the first ends quietly without the
 #     variable; the first reads whatever stands there by then.
+# The fixtures of the language's rules for tasks, on pools of every size,
+# are tests/run_tasks.sh's.
 #
 #   tools/check_std_task.sh [--runs N] [compiler]
 set -euo pipefail
@@ -36,7 +39,7 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 fail() { echo "FAIL $1" >&2; [[ -f "${2:-}" ]] && cat "$2" >&2; exit 1; }
 
-pool="955_task_pool_jobs 956_task_scopes_cancel 957_task_pool_workers 958_task_ranges 960_task_pool_process 961_task_pool_straits 962_task_pool_storm 963_task_deque"
+pool="955_task_pool_jobs 956_task_scopes_cancel 957_task_pool_workers 958_task_ranges 960_task_pool_process 961_task_pool_straits 962_task_pool_storm 963_task_deque 964_task_one_processor 965_task_outcomes 966_task_cancel_waits 967_task_join_recursion 968_task_typed_storm 969_task_arena_retires"
 for test in $pool 959_shared_heap_cache; do
     for level in O0 O2; do
         "$compiler" --quiet "-$level" "tests/${test}_runtime.mlx" -o "$work/$test.$level" > "$work/$test.build" 2>&1 || fail "$test does not build at -$level" "$work/$test.build"
@@ -69,7 +72,7 @@ while [[ $run_index -lt $runs ]]; do
     done
     run cache 13 "$work/959_shared_heap_cache.O2"
     run cache.O0 13 "$work/959_shared_heap_cache.O0"
-    for test in 955_task_pool_jobs 956_task_scopes_cancel 958_task_ranges 959_shared_heap_cache; do
+    for test in 955_task_pool_jobs 956_task_scopes_cancel 958_task_ranges 959_shared_heap_cache 965_task_outcomes 966_task_cancel_waits 968_task_typed_storm; do
         run "$test.leaks" 13 MLX_LEAK_CHECK=1 "$work/$test.O2"
         says "$test.leaks" ': no leaks; '
     done
@@ -109,4 +112,4 @@ while [[ $run_index -lt $runs ]]; do
     run scope 1 MLX_THREAD_CHECK=1 "$work/task_checks" scope
     says scope ': failed: std.task: a task is spawned on a scope of another thread'
 done
-echo "std.task: the pool, its cancellation, loops and debug runs hold ($runs runs)"
+echo "std.task: the pool, the typed interface on it, cancellation, loops and debug runs hold ($runs runs)"

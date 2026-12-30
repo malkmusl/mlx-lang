@@ -33,7 +33,7 @@ def arr(name, typ, data, per=16):
     lines = []
     for i in range(0, len(data), per):
         lines.append('    ' + ', '.join(str(v) for v in data[i:i + per]) + ',')
-    return 'pub var %s = [%d]%s{\n%s\n}\n' % (name, len(data), typ, '\n'.join(lines))
+    return 'pub const %s = [%d]%s{\n%s\n}\n' % (name, len(data), typ, '\n'.join(lines))
 
 out = ['''// The Indic, Khmer and Myanmar shapers' character categories (low byte)
 // and positions (high byte), of HarfBuzz 8.3's hb-ot-shaper-indic-table.cc.

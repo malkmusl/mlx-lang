@@ -10,6 +10,7 @@ const locals = @import("./local.mlx")
 const pool = @import("./pool.mlx")
 const system = @import("./system.mlx")
 const tree = @import("./tree.mlx")
+const kernels = @import("../sync/kernel.mlx")
 const parking = @import("../sync/park.mlx")
 const words = @import("../sync/word.mlx")
 const crash = @import("../crash.mlx")
@@ -100,25 +101,26 @@ fn plain(call: fn(argument: usize, deadline: usize) -> isize, argument: usize, a
     while answer.* == system.INTERRUPTED { answer.* = call(argument, 0) }
 }
 
+// A call that std makes in the kernel for code that may be a task's
+// (std.sync's kernel.mlx): ended by the scope's cancel, or, one that has
+// no way to say that it was (a wait for a child process, which would stay
+// behind unseen), only counted as a wait.
+fn inKernel(how: u32, what: *kernels.Call) -> bool {
+    if how == parking.CALL { return kernel(what.*.make, what.*.argument, &what.*.answer) }
+    const address = locals.mine()
+    if address != 0 { pool.beginBlock(locals.at(address)) }
+    plain(what.*.make, what.*.argument, &what.*.answer)
+    if address != 0 { pool.endBlock(locals.at(address)) }
+    return true
+}
+
 // A wait on a word under a scope, while `word` holds `expected`: false
 // when the scope is cancelled (its deadline too), true after a wake, or
 // for no reason.
-const WordWait = struct {
-    word: usize
-    expected: u32
-}
-
-fn waitOnWord(argument: usize, deadline: usize) -> isize {
-    unsafe {
-        const what = @ptrFromInt(*const WordWait, argument)
-        return system.waitAlertable(@ptrFromInt(*u32, what.*.word), what.*.expected, deadline)
-    }
-}
-
 pub blocking(kernel) fn onWord(word: *u32, expected: u32) -> bool {
-    var what = WordWait.{ .word = @intFromPtr(word), .expected = expected }
+    var what = kernels.WordWait.{ .word = @intFromPtr(word), .expected = expected }
     var answer: isize = 0
-    return kernel(waitOnWord, @intFromPtr(&what), &answer)
+    return kernel(kernels.wordOnce, @intFromPtr(&what), &answer)
 }
 
 // std.sync's hook (park.mlx's underScope): the wait of a thread for
@@ -127,6 +129,13 @@ pub blocking(kernel) fn onWord(word: *u32, expected: u32) -> bool {
 // true when the record is granted or cancelled. False: no such scope, the
 // caller waits.
 fn underScope(record: *parking.Parked) -> bool {
+    const asked = @atomicLoad(u32, &record.*.state, monotonic)
+    if asked == parking.PUT_BACK {
+        const own = locals.mine()
+        if own != 0 { locals.putBack(locals.at(own), record.*.object) }
+        return true
+    }
+    if asked == parking.CALL || asked == parking.WHOLE_CALL { return inKernel(asked, unsafe { @ptrFromInt(*kernels.Call, record.*.object) }) }
     const address = locals.mine()
     if address == 0 { return false }
     const local = locals.at(address)
@@ -134,6 +143,7 @@ fn underScope(record: *parking.Parked) -> bool {
     // stack, or have no thread at all. The compiler's MLX-E7018 behind it.)
     if local.*.depth != 0 { crash.fail("std.task: a task waits for another thread (a channel, a condition, a join of a thread): only a scope's body and a thread may") }
     if local.*.scope == 0 || local.*.told != 0 { return false }
+    const before = locals.mark(local)
     const scope = tree.at(local.*.scope)
     var deadline = scope.*.deadline
     local.*.waitRecord = @intFromPtr(record)
@@ -149,10 +159,9 @@ fn underScope(record: *parking.Parked) -> bool {
     tree.leaveWait(local)
     local.*.waitRecord = 0
     if @atomicLoad(u32, &record.*.state, acquire) == parking.CANCELLED && tree.isCancelled(scope) { local.*.told = 1 }
+    locals.putBack(local, before)
     return true
 }
 
 // From the first scope on, std.sync's waits ask here.
-pub fn attend() -> void {
-    if parking.underScope == null { parking.underScope = underScope }
-}
+pub fn attend() -> void { parking.waitUnderScopes(underScope) }
