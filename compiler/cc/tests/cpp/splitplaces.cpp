@@ -71,7 +71,7 @@ struct Narrow { signed char a; unsigned char b; short c; unsigned short d; bool 
 NOINLINE Narrow widen(Narrow n) { Narrow m = n; m.a = (signed char)(m.a - 100); m.c = (short)(m.c * 3); m.d = (unsigned short)(m.d + m.b); return m; }
 NOINLINE long narrow_members(int x) { Narrow n = { (signed char)x, (unsigned char)(x * 3), (short)(x * 1000), (unsigned short)(x * 7919), (x & 1) != 0 }; Narrow m = widen(n); return (long)m.a * 1000000 + m.b * 10000 + m.c + m.d + m.e; }
 
-// --- padding carried by a copy arrives as it was.
+// --- members beside padding arrive through copies from and to memory (what the padding holds after a copy is not the language's to say, and not printed).
 struct Padded { char c; int i; short s; };
 NOINLINE void padding(unsigned char* out, const unsigned char* in) { Padded a; memcpy(&a, in, sizeof a); Padded b = a; b.i += 1; Padded c = b; memcpy(out, &c, sizeof c); }
 
@@ -108,6 +108,22 @@ NOINLINE long call_variadic(int x) { Pair p = { x * 100L, x }; Open o = { x, x +
 struct Big { long w[8]; }; struct Bigger { long w[9]; };
 NOINLINE long big(long x) { Big a; for (int i = 0; i < 8; ++i) a.w[i] = 0; a.w[0] = x; a.w[7] = x * 2; a.w[3] = 5; Big b = a; Bigger c; for (int i = 0; i < 9; ++i) c.w[i] = x + i; Bigger d = c; return b.w[0] + b.w[7] + b.w[3] + d.w[8] + d.w[0]; }
 
+// --- references to members bound in inlined bodies: a slot that only ever holds one member's address is that member.
+struct Quad { V<2, float> lo, hi; };
+static inline float first(const V<2, float>& v) { return v.lo.val; } static inline float second(const V<2, float>& v) { return v.hi.val; }
+static inline void scale(V<2, float>& v, float by) { v.lo.val *= by; v.hi.val *= by; }
+NOINLINE float member_references(float x) { Quad q = { { { x }, { x + 1 } }, { { x + 2 }, { x + 3 } } }; scale(q.hi, 2); scale(q.lo, 0.5f); const V<2, float>& low = q.lo; return first(low) + second(low) * 10 + first(q.hi) * 100 + second(q.hi) * 1000; }
+
+// --- must NOT forward: a pointer that holds one member or another, and one that moves.
+NOINLINE int either_member(int x) { Open o = { 10, 20 }; int* p = x & 1 ? &o.a : &o.b; *p += x; int* q = &o.a; if (x & 2) q = &o.b; *q += 100; return o.a * 1000 + o.b; }
+NOINLINE int moving_pointer(int x) { IRect r = { 1, 2, 3, 4 }; int* p = &r.l; int sum = 0; for (int i = 0; i < 4; ++i) { *p += x; sum = sum * 10 + *p; ++p; } return sum + r.l + r.b; }
+
+// --- memcpy of a constant size from and to a place: the bits of a float, a vector loaded unaligned, a struct written to a buffer; a size that is no constant stays a call.
+static inline uint32_t bits_of(float f) { uint32_t u; memcpy(&u, &f, 4); return u; } static inline float float_of(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
+NOINLINE uint32_t float_bits(float f) { return bits_of(float_of(bits_of(f) ^ 0x80000000u) * 2) + bits_of(-0.0f); }
+NOINLINE float unaligned(const unsigned char* bytes) { auto v = load<4, float>(bytes + 1); auto w = v * 2.0f + v; unsigned char out[17]; memcpy(out + 1, &w, 16); float back[4]; memcpy(back, out + 1, 16); return back[0] + back[1] * 2 + back[2] * 4 + back[3] * 8; }
+NOINLINE unsigned sized_copy(unsigned n) { IRect a = { 1, 2, 3, 4 }, b = { 0, 0, 0, 0 }; memcpy(&b, &a, n); IRect c; memcpy(&c, &b, sizeof c); memcpy(&c.t, &c.l, 4); return c.l + c.t * 10 + c.r * 100 + c.b * 1000; }
+
 int main() {
     static IRect rects[32]; for (int i = 0; i < 32; ++i) rects[i] = { i * 3 - 20, i * 2 - 10, i * 5 + 4, i * 4 + 6 };
     dirty(0xa5); printf("rects %lld\n", k_rects(rects, 32, IRect { 0, 0, 60, 50 }));
@@ -123,7 +139,7 @@ int main() {
     printf("puns %016llx %016llx\n", (unsigned long long)puns(12345), (unsigned long long)puns(0xfffffffffff1ull));
     printf("bits %u %u\n", bit_fields(5), bit_fields(0xabcdef12u));
     printf("narrow %ld %ld\n", narrow_members(3), narrow_members(-77));
-    unsigned char in[12], out[12]; for (int i = 0; i < 12; ++i) in[i] = (unsigned char)(0x90 + i); padding(out, in); printf("padding"); for (int i = 0; i < 12; ++i) printf(" %02x", out[i]); printf("\n");
+    unsigned char in[12], out[12]; for (int i = 0; i < 12; ++i) in[i] = (unsigned char)(0x90 + i); padding(out, in); printf("padded members %02x %02x%02x%02x%02x %02x%02x\n", out[0], out[4], out[5], out[6], out[7], out[8], out[9]);
     printf("swaps %ld\n", swaps(11));
     printf("address %d\n", address_taken(4));
     printf("volatile %d\n", volatile_member(20));
@@ -132,5 +148,11 @@ int main() {
     printf("indexed %d %d\n", indexed(1), indexed(6));
     printf("variadic %ld\n", call_variadic(9));
     printf("big %ld\n", big(1000));
+    printf("references %.2f\n", (double)member_references(3));
+    printf("either %d %d %d %d\n", either_member(0), either_member(1), either_member(2), either_member(3));
+    printf("moving %d\n", moving_pointer(5));
+    printf("floatbits %08x %08x\n", float_bits(1.5f), float_bits(-0.0f));
+    unsigned char raw[20]; for (int i = 0; i < 20; ++i) raw[i] = 0; float four[4] = { 1.5f, -2, 0.25f, 8 }; memcpy(raw + 1, four, 16); printf("unaligned %.2f\n", (double)unaligned(raw));
+    printf("sized %u %u\n", sized_copy(16), sized_copy(8));
     return 0;
 }

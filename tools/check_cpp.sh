@@ -70,6 +70,21 @@ for name in _Z13address_takeni _Z15volatile_memberi _Z13atomic_memberi _Z15assem
     left=$(places_of "$name")
     [[ $left != 0 ]] || fail "splitplaces: $name keeps no frame place (its struct is to stay in memory)"
 done
+# k_concat's vectors are loaded by memcpy and passed by reference through
+# inlined operators: no call, no copy, and only the result's array (stored
+# by a variable index) is left in the frame.
+left=$(awk '/^lir optimized k_concat:/ {on = 1; next} on && /^lir/ {exit} on && ($2 == "direct_call" || $2 == "call" || $2 == "mem_copy") {n++} END {print n + 0}' "$work/splitplaces.trace")
+[[ $left == 0 ]] || fail "splitplaces: k_concat keeps $left calls or copies"
+left=$(awk '/^lir optimized k_concat:/ {on = 1; next} on && /^lir/ {exit} on && $2 == "frame_local" {print $3}' "$work/splitplaces.trace" | sort -u | wc -l)
+[[ $left -le 1 ]] || fail "splitplaces: k_concat keeps $left places in its frame (the result's array alone is to stay)"
+for name in _Z13either_memberi _Z14moving_pointeri _Z10sized_copyj; do
+    left=$(places_of "$name")
+    [[ $left != 0 ]] || fail "splitplaces: $name keeps no frame place (its struct is to stay in memory)"
+done
+for name in _Z17member_referencesf _Z10float_bitsf; do
+    left=$(places_of "$name")
+    [[ $left == 0 ]] || fail "splitplaces: $name keeps $left addresses of frame places"
+done
 grep -q "^lir:   split: the place at [0-9]* of 16 bytes: 0:i4 4:i4 8:i4 12:i4$" "$work/splitplaces.trace" || fail "splitplaces: no rectangle split into its four members"
 MLX_CC_SPLIT=0 "$cc" -std=c++20 -o "$work/splitplaces_off" "$tests/splitplaces.cpp" 2> "$work/splitplaces_off.cc" || fail "splitplaces does not compile with MLX_CC_SPLIT=0"
 run splitplaces_off "$work/splitplaces_off" "$work/splitplaces_off.out"

@@ -360,7 +360,15 @@ are other instructions than load and store); an access that reaches
 outside it; a place nothing stores to; one over 64 bytes; another split
 place whose accessed bytes overlap it; the values of the packed-vector
 lowering. A function that calls setjmp is the stack machine's and has no
-LIR. mlx-cc has no exceptions, so no landing pad reads a place. The trace
+LIR. mlx-cc has no exceptions, so no landing pad reads a place. A slot that
+only ever holds one address into one place (a reference to a member
+bound in an inlined body, `const V& a = v.lo`) is that address: its
+loads are the member, and its stores go when the place is split; a slot
+that holds one member or another, or a pointer that moves, is none. A
+memcpy of a constant 1 to 64 bytes from or to a frame place whose result
+nothing reads (a float's bits, a vector loaded unaligned) is made the
+loads and stores of a struct copy before, so that its place may be
+split. The trace
 (`MLX_CC_LIR_TRACE=1`) names each place split with its atoms, and each
 that stays with the reason; `MLX_CC_STATS=1` counts them. To bisect:
 `MLX_CC_SPLIT=0` (off), `MLX_CC_SPLIT_FUNCTION=TEXT` (only functions

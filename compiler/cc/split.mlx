@@ -66,6 +66,8 @@ pub var placesSplit: u64 = 0 // (per run)
 pub var atomsMade: u64 = 0 // (per run)
 // The functions left as they were because the rewriting met something
 // it did not expect (MLX_CC_STATS shows it: it should stay 0).
+// The functions whose memcpys of places were made loads and stores.
+pub var copiesExpanded: u64 = 0 // (per run)
 pub var gaveUp: u64 = 0 // (per run)
 
 // The largest place split.
@@ -147,6 +149,11 @@ var pieceCapacity: usize = 0 // (per run)
 var extraDone: usize = 0 // (per run)
 var operandBuffer: usize = 0 // (per run)
 var operandCapacity: usize = 0 // (per run)
+// Per slot (an alloca): the place whose address is all it ever holds
+// (its number + 1; 0: none stored yet; BAD_SLOT: not such a slot), and
+// the offset in it.
+var slotPlace: usize = 0 // (per run)
+var slotOffset: usize = 0 // (per run)
 var failed = false // (per run)
 
 fn word(table: usize, index: usize) -> usize { return base.getWord(table + index * 8) }
@@ -231,6 +238,123 @@ fn collectOperands(inst: lir.Inst) -> usize {
     }
 }
 
+// A constant gep from an address of a place is an address of it.
+// (Else the gep is a use of the address like any other: the place
+// stays, checkUses.)
+fn addressOfGep(i: usize, inst: lir.Inst) -> void {
+    const p = word(placeOf, inst.arg0) - 1
+    var offset = @bitCast(i64, word(offsetOf, inst.arg0))
+    var known = inst.flags == 0
+    if inst.arg2 != 0 {
+        if inst.arg2 > 2147483647 || inst.arg1 >= i || oldInst(inst.arg1).opcode != lir.Opcode.const_i {
+            known = false
+        } else {
+            const index = @bitCast(i64, oldInst(inst.arg1).arg0)
+            if index < -2147483648 || index > 2147483647 { known = false } else { offset += index * @intCast(i64, inst.arg2) }
+        }
+    }
+    if known && offset >= 0 && offset <= @intCast(i64, MAX_BYTES) {
+        setWord(placeOf, i, p + 1)
+        setWord(offsetOf, i, @bitCast(usize, offset))
+    }
+}
+
+const BAD_SLOT: usize = 1 << 62
+
+fn isSlot(value: usize) -> bool { return value < count && oldInst(value).opcode == lir.Opcode.alloca }
+
+fn spoil(value: usize) -> void {
+    if isSlot(value) { setWord(slotPlace, value, BAD_SLOT) }
+}
+
+// Whether the store keeps an address of a place in a slot that holds
+// nothing else (addressSlots).
+fn isAddressStore(inst: lir.Inst) -> bool {
+    return inst.opcode == lir.Opcode.store && isSlot(inst.arg0) && word(slotPlace, inst.arg0) != 0 && word(slotPlace, inst.arg0) != BAD_SLOT
+}
+
+// Whether the instruction loads such a slot: an address of the place.
+fn isAddressLoad(index: usize) -> bool {
+    if index >= count { return false }
+    const inst = oldInst(index)
+    return inst.opcode == lir.Opcode.load && isSlot(inst.arg0) && word(slotPlace, inst.arg0) != 0 && word(slotPlace, inst.arg0) != BAD_SLOT
+}
+
+// Slots that only ever hold one address into one place (a reference to
+// a member bound in an inlined body, `const V& a = v.lo`: a word stored
+// once or on every path alike, and loaded): each load of such a slot is
+// that address. A slot is one when it is only stored whole and loaded
+// whole, and every store stores an address of the same byte of the same
+// place; a load that no store reaches reads nothing defined. Found in
+// rounds: such a slot's load may itself be what another slot holds, and
+// a gep from it is an address again. (ir.forwardSlotAddresses does this
+// for whole places in the lowered function; here the place may be a
+// member, and the slot's stores and loads go only if the place is
+// split.)
+fn addressSlots() -> void {
+    var rounds: usize = 0
+    var changed = true
+    while changed && rounds < 6 {
+        changed = false
+        rounds += 1
+        var i: usize = 0
+        while i < count {
+            if oldInst(i).opcode == lir.Opcode.alloca { setWord(slotPlace, i, 0) }
+            i += 1
+        }
+        i = 0
+        while i < count {
+            const inst = oldInst(i)
+            if inst.opcode == lir.Opcode.load && isSlot(inst.arg0) {
+                if inst.arg1 != lir.NONE || inst.flags != 0 || inst.arg0 >= i { spoil(inst.arg0) }
+            } else if inst.opcode == lir.Opcode.store && isSlot(inst.arg0) {
+                const slot = inst.arg0
+                spoil(inst.arg1)
+                if inst.arg2 != lir.NONE || inst.flags != 0 || inst.arg1 >= i || word(placeOf, inst.arg1) == 0 {
+                    spoil(slot)
+                } else if word(slotPlace, slot) == 0 {
+                    setWord(slotPlace, slot, word(placeOf, inst.arg1))
+                    setWord(slotOffset, slot, word(offsetOf, inst.arg1))
+                } else if word(slotPlace, slot) != word(placeOf, inst.arg1) || word(slotOffset, slot) != word(offsetOf, inst.arg1) {
+                    spoil(slot)
+                }
+            } else if inst.opcode != lir.Opcode.alloca {
+                const n = collectOperands(inst)
+                var k: usize = 0
+                while k < n {
+                    spoil(word(operandBuffer, k))
+                    k += 1
+                }
+            }
+            i += 1
+        }
+        i = 0
+        while i < count {
+            const inst = oldInst(i)
+            if word(placeOf, i) == 0 {
+                if isAddressLoad(i) {
+                    setWord(placeOf, i, word(slotPlace, inst.arg0))
+                    setWord(offsetOf, i, word(slotOffset, inst.arg0))
+                    changed = true
+                } else if inst.opcode == lir.Opcode.gep && inst.arg0 < i && word(placeOf, inst.arg0) != 0 {
+                    addressOfGep(i, inst)
+                    if word(placeOf, i) != 0 { changed = true }
+                }
+            }
+            i += 1
+        }
+    }
+    // (Rounds left over: what the last one found is not yet checked
+    // against every store. No slot is one then.)
+    if changed {
+        var i: usize = 0
+        while i < count {
+            if word(placeOf, i) != 0 && isAddressLoad(i) { failed = true }
+            i += 1
+        }
+    }
+}
+
 // The places, their sizes and the addresses into them.
 fn findPlaces() -> void {
     var total: usize = 0
@@ -276,23 +400,7 @@ fn findPlaces() -> void {
             setWord(placeOf, i, p + 1)
             setWord(offsetOf, i, 0)
         } else if inst.opcode == lir.Opcode.gep && inst.arg0 < i && word(placeOf, inst.arg0) != 0 {
-            const p = word(placeOf, inst.arg0) - 1
-            var offset = @bitCast(i64, word(offsetOf, inst.arg0))
-            var known = inst.flags == 0
-            if inst.arg2 != 0 {
-                if inst.arg2 > 2147483647 || inst.arg1 >= i || oldInst(inst.arg1).opcode != lir.Opcode.const_i {
-                    known = false
-                } else {
-                    const index = @bitCast(i64, oldInst(inst.arg1).arg0)
-                    if index < -2147483648 || index > 2147483647 { known = false } else { offset += index * @intCast(i64, inst.arg2) }
-                }
-            }
-            if known && offset >= 0 && offset <= @intCast(i64, MAX_BYTES) {
-                setWord(placeOf, i, p + 1)
-                setWord(offsetOf, i, @bitCast(usize, offset))
-            }
-            // (Else the gep is a use of the address like any other: the
-            // place stays, checkUses.)
+            addressOfGep(i, inst)
         }
         i += 1
     }
@@ -372,7 +480,7 @@ fn checkUses() -> void {
                 if !plainStore(inst) || !inPlace(inst.arg0, inst.arg2) { refuse(word(placeOf, inst.arg0) - 1, WHY_ACCESS) } else { setPlaceWord(word(placeOf, inst.arg0) - 1, P_STORES, placeWord(word(placeOf, inst.arg0) - 1, P_STORES) + 1) }
             }
             // (A place's address stored is an address taken.)
-            if inst.arg1 < count && word(placeOf, inst.arg1) != 0 { refuse(word(placeOf, inst.arg1) - 1, WHY_STORED) }
+            if inst.arg1 < count && word(placeOf, inst.arg1) != 0 && !isAddressStore(inst) { refuse(word(placeOf, inst.arg1) - 1, WHY_STORED) }
         } else if inst.opcode == lir.Opcode.gep && word(placeOf, i) != 0 {
             // (A constant gep from the place: an address of it. Its
             // index is a constant, no address.)
@@ -435,7 +543,10 @@ fn divide() -> void {
     var i: usize = 0
     while i < count {
         const inst = oldInst(i)
-        if (inst.opcode == lir.Opcode.frame_local || inst.opcode == lir.Opcode.gep) && splitPlace(i) != 0 {
+        if (inst.opcode == lir.Opcode.frame_local || inst.opcode == lir.Opcode.gep || isAddressLoad(i)) && splitPlace(i) != 0 {
+            setWord(kinds, i, K_ADDRESS)
+        } else if isAddressStore(inst) && splitPlace(inst.arg1) != 0 {
+            // (The address a slot keeps of a split place: nothing reads it.)
             setWord(kinds, i, K_ADDRESS)
         } else if inst.opcode == lir.Opcode.load && splitPlace(inst.arg0) != 0 {
             const p = splitPlace(inst.arg0) - 1
@@ -1102,22 +1213,10 @@ fn sayPlace(p: usize) -> void {
 // slots' allocas go before the instruction `entry` (in the function's
 // first block, after ir.mlx's placeholders, which keep their numbers).
 // How many places were split.
-pub fn run(lirProgram: *lir.Lir, entry: usize) -> usize {
-    if !splitting || placesSplit >= @intCast(u64, limit) { return 0 }
-    program = lirProgram
-    count = lir.instCount(program)
-    if count == 0 || entry >= count { return 0 }
-    var any = false
+// The tables of a run over the function as it is now.
+fn prepare() -> void {
     var i: usize = 0
-    while i < count {
-        if lir.getInst(program, i).opcode == lir.Opcode.frame_local {
-            any = true
-            break
-        }
-        i += 1
-    }
-    if !any { return 0 }
-    const mark = base.scratchMark()
+    count = lir.instCount(program)
     failed = false
     old = base.scratch(count * @sizeOf(lir.Inst))
     unsafe { base.copy(old, @intFromPtr(lir.instAt(program, 0)), count * @sizeOf(lir.Inst)) }
@@ -1148,8 +1247,135 @@ pub fn run(lirProgram: *lir.Lir, entry: usize) -> usize {
             i += 1
         }
     }
+    slotPlace = base.scratch(count * 8)
+    slotOffset = base.scratch(count * 8)
+}
+
+fn isMemcpy(inst: lir.Inst) -> bool {
+    if inst.opcode != lir.Opcode.direct_call || (inst.flags & lir.FLAG_C_CALL) == 0 || inst.arg2 != 3 || inst.arg0 >= lir.symbolCount(program) { return false }
+    const name = lir.getSymbol(program, inst.arg0)
+    return name.length == 6 && name.pointer[0] == 'm' && name.pointer[1] == 'e' && name.pointer[2] == 'm' && name.pointer[3] == 'c' && name.pointer[4] == 'p' && name.pointer[5] == 'y'
+}
+
+// Whether the value is a frame place's address or a constant gep from
+// one.
+fn isFrameAddress(value: usize) -> bool {
+    if value >= count { return false }
+    const inst = oldInst(value)
+    if inst.opcode == lir.Opcode.frame_local { return true }
+    return inst.opcode == lir.Opcode.gep && inst.arg0 < count && oldInst(inst.arg0).opcode == lir.Opcode.frame_local && (inst.arg2 == 0 || inst.arg1 < count && oldInst(inst.arg1).opcode == lir.Opcode.const_i)
+}
+
+// Whether the instruction is a memcpy of a constant 1 to 64 bytes from or
+// to a frame place whose result nothing reads (how a vector or a float's
+// bits are loaded and stored: sk_unaligned_load, bitwise_cast).
+fn isPlaceCopy(index: usize, inst: lir.Inst) -> bool {
+    if !isMemcpy(inst) || word(uses, index) != 0 { return false }
+    const size = lir.getExtra(program, inst.arg1 + 2)
+    if size >= index || oldInst(size).opcode != lir.Opcode.const_i || oldInst(size).arg0 == 0 || oldInst(size).arg0 > MAX_BYTES { return false }
+    const to = lir.getExtra(program, inst.arg1)
+    const from = lir.getExtra(program, inst.arg1 + 1)
+    if to >= index || from >= index { return false }
+    return isFrameAddress(to) || isFrameAddress(from)
+}
+
+// Such memcpys made the loads and stores of a struct copy (ir.copyBytes'
+// form: the arguments do not overlap, memcpy's own rule), so that the
+// place they read or write is one the pass may split. (The shared
+// optimizer makes the others mem_copy later.) Whether the function was
+// built anew; the tables are then stale.
+fn expandCopies() -> bool {
+    var any = false
+    var i: usize = 0
+    while i < count {
+        if oldInst(i).opcode == lir.Opcode.direct_call && isPlaceCopy(i, oldInst(i)) {
+            any = true
+            break
+        }
+        i += 1
+    }
+    if !any { return false }
+    const extras = lir.extraDataCount(program)
+    extraDone = base.scratch(extras + 8)
+    const oldExtras = base.scratch(extras * 8 + 8)
+    i = 0
+    while i < extras {
+        setWord(oldExtras, i, lir.getExtra(program, i))
+        i += 1
+    }
+    program.*.instructions.*.length = 0
+    program.*.sources.*.length = 0
+    program.*.codeOffsets.*.length = 0
+    i = 0
+    while i < count && !failed {
+        const inst = oldInst(i)
+        setWord(map, i, lir.NONE)
+        if inst.opcode == lir.Opcode.direct_call && isPlaceCopy(i, inst) {
+            const to = mapped(word(oldExtras, inst.arg1))
+            const from = mapped(word(oldExtras, inst.arg1 + 1))
+            const size = oldInst(word(oldExtras, inst.arg1 + 2)).arg0
+            var at: usize = 0
+            while at < size && !failed {
+                var width: usize = 8
+                while width > size - at { width /= 2 }
+                const value = add(lir.Opcode.load, ir.tU64, addressAt(from, at), width, 0)
+                const stored = add(lir.Opcode.store, lir.NONE, addressAt(to, at), value, width)
+                at += width
+            }
+        } else {
+            copyInst(i, inst)
+        }
+        i += 1
+    }
+    if failed {
+        program.*.instructions.*.length = 0
+        program.*.sources.*.length = 0
+        program.*.codeOffsets.*.length = 0
+        i = 0
+        while i < count {
+            const back = lir.addInst(program, oldInst(i))
+            i += 1
+        }
+        i = 0
+        while i < extras {
+            lir.setExtra(program, i, word(oldExtras, i))
+            i += 1
+        }
+        gaveUp += 1
+        return false
+    }
+    copiesExpanded += 1
+    return true
+}
+
+pub fn run(lirProgram: *lir.Lir, entry: usize) -> usize {
+    if !splitting || placesSplit >= @intCast(u64, limit) { return 0 }
+    program = lirProgram
+    count = lir.instCount(program)
+    if count == 0 || entry >= count { return 0 }
+    var any = false
+    var i: usize = 0
+    while i < count {
+        if lir.getInst(program, i).opcode == lir.Opcode.frame_local {
+            any = true
+            break
+        }
+        i += 1
+    }
+    if !any { return 0 }
+    var mark = base.scratchMark()
+    prepare()
+    if expandCopies() {
+        base.releaseScratch(mark)
+        mark = base.scratchMark()
+        prepare()
+    } else if failed {
+        base.releaseScratch(mark)
+        return 0
+    }
     findPlaces()
     if placeCount != 0 {
+        addressSlots()
         checkUses()
         checkOverlaps()
     }
