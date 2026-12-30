@@ -317,13 +317,30 @@ served by a forked process over a socket pair with `std.crash` installed.
 The test plays the client and afterwards asks how the server ended, so a
 crash of the compositor's code is told from a request it refused.
 
+## Sound
+
+`tests/910_resonance_system_runtime.mlx` holds what `resonance`, the sound
+server, asks of the system it runs on (`projects/desktop/audio/system.mlx`,
+on brixOS `system.brixos.mlx`). Its timers run against the clock: none is
+readable before its period, and a pause of several periods is caught up in
+one read, so that no time is lost. Then what the two systems answer
+differently: Linux has ALSA's cards, answers PulseAudio apps and says which
+process holds a device; brixOS has none of these, and the terminate event
+ends the process.
+
+`tests/support/sound_chooser.mlx` picks the output in the two places where a
+person does, the top bar's popup and the settings' Sound page, without a
+window. `tools/check_audio.sh` runs it against `resonance` on the session's
+bus; after the click, the server's state must name that output and the place
+must show it as the one played to.
+
 ## Running them
 
 Three scripts compile and run most of this page's tests, named here by their
 numbers, with the self-hosted compiler: `tests/run_wayland.sh` (446, 690,
 703 and 784), `tests/run_desktop_apps.sh` (454, with the directories it
 needs) and `tests/run_std_modules.sh` (491, 492, 535, 536, 537, 539, 541,
-559, 691, 785, 786 and 944). No script names 421, 540, 557 and 787; they are
+559, 691, 785, 786, 910 and 944). No script names 421, 540, 557 and 787; they are
 compiled and run by hand, 540 from the repository's root, where it finds the
 card's firmware files. As in the scripts, a program that leaves with the
 status 13 has passed; any other number means that a check failed:

@@ -271,6 +271,10 @@ the program with a report. `MLX_TASK_WORKERS=N` sets the pool's workers
 shows what the tasks do while the program runs ([Tasks](#tasks-stdtask)).
 `tools/check_std_task.sh` holds the pool's tests to all of it, and
 `tests/threads/task_costs.mlx` measures what a task costs.
+`tests/support/crash_report_task.mlx` fails in a task's block, in a task that
+a worker took and in a piece of a crew, and `tools/check_crash_report.sh`
+reads what the report says of each: the block's frame is named after its
+place (`path:line:task`), a piece's after its function.
 
 A mutex of mlxlibc nobody waits for asks the kernel nothing, neither when it
 is taken nor when it is given back: a normal one is its word alone, and a
@@ -2834,13 +2838,106 @@ too, as every file). A handle on brixOS has no right to write; on Linux
 the same user could change the file's mode and write into it, which spoils
 the picture, and no number in it leads the program or a reader out of its
 tables. `tests/990_task_watch_runtime.mlx` reads a known tree
-of tasks, waits and locks from another process, `991_task_watch_readers`
-holds readers that come, go and are killed to whole records of a busy
-program, `992_task_watch_ends` kills, crashes and forks the program and writes over
-its picture, `993_task_watch_threads` reads its Safe Threads,
-`994_task_watch_lasts` holds what the watch leaves in a thread's arena to
-nothing and its reader to broken program files;
-`tools/check_codemap_tasks.sh` holds the printed text to the same.
+of tasks, waits and locks from another process,
+`tests/991_task_watch_readers_runtime.mlx` holds readers that come, go and
+are killed to whole records of a busy program,
+`tests/992_task_watch_ends_runtime.mlx` kills, crashes and forks the
+program and writes over its picture,
+`tests/993_task_watch_threads_runtime.mlx` reads its Safe Threads, and
+`tests/994_task_watch_lasts_runtime.mlx` holds what the watch leaves in a
+thread's arena to nothing and its reader to broken program files. What
+they share, the test started again as a watched process and a word to it
+and back, is `tests/support/task_watch.mlx`.
+
+`tools/check_codemap_tasks.sh` holds the printed text to the same, on two
+programs that stand still: `tests/support/task_watch_crew.mlx`, whose owner
+sleeps until its crew's one piece is done, and
+`tests/support/task_watch_ring.mlx`, whose main thread has a lock and joins
+the task that wants it. The compiler refuses the second (`MLX-E7016`) and
+std.sync ends a program that does it, so it goes past both in `unsafe`.
+
+### What the pool's tests hold
+
+`tests/run_std_modules.sh` runs each of them once. `tools/check_std_task.sh`
+runs all but 971 and 972 several times, since a race shows in some runs
+only: at `-O0` and `-O2`, held to one processor, and part of them under
+`MLX_LEAK_CHECK=1`, `MLX_THREAD_CHECK=1` and `MLX_TASKS=1`.
+
+The pool by its raw interface (`std/src/task/raw.mlx`; most of these tests
+start their jobs with `tests/support/task_raw.mlx`):
+
+- `tests/955_task_pool_jobs_runtime.mlx`: a million jobs, joined in the
+  order of their spawns, the other way round and by the scope's end, and
+  jobs in jobs 24 deep. Every result is exact, and at the end no record is
+  in use.
+- `tests/956_task_scopes_cancel_runtime.mlx`: scopes in scopes and their
+  cancel. A job that never began is dropped once, one that was told of its
+  cancel can still clean up, the scope's error is that of the job that
+  failed first, and a wait in the kernel ends at the cancel whenever it
+  comes.
+- `tests/957_task_pool_workers_runtime.mlx`: workers retire when nothing is
+  queued and come back when something is; those that wait in the kernel or
+  in a join are replaced; a pool that may have no thread runs every job in
+  the thread that spawned it.
+- `tests/958_task_ranges_runtime.mlx`: the ranges behind the loops. Every
+  item runs once, and what the parts gather is merged in the order of the
+  items.
+- `tests/959_shared_heap_cache_runtime.mlx`: `std.shared.heap`'s cache a
+  thread. No two blocks that are out overlap, the count of live bytes is
+  exact, and hundreds of threads one after another take no new slab.
+- `tests/960_task_pool_process_runtime.mlx`: a worker takes none of the
+  process's signals, and the child of a fork has a pool and scopes of its
+  own, whatever the other threads were in the middle of.
+- `tests/961_task_pool_straits_runtime.mlx`: a thief that stops in the
+  middle of a steal, a joiner too deep in its stack to help, no memory for
+  a thread or for a record: no job runs twice and none is lost.
+- `tests/962_task_pool_storm_runtime.mlx`: all of it at once, from seven
+  threads, and then the process ends in the middle of it.
+- `tests/963_task_deque_runtime.mlx`: the deque alone, its owner against
+  three thieves over two or three entries, and its buffer replaced under
+  them.
+- `tests/970_task_crew_runtime.mlx` and
+  `tests/977_task_crew_in_tasks_runtime.mlx`: crews. The pieces begin in
+  order, no more at once than there are seats and one for the owner, and
+  each is done when `until` or `close` returns, also for crews that tasks
+  open where no other worker is there to help.
+- `tests/971_task_record_generations_runtime.mlx`: a record that has had
+  all 2^32 generations is not used again, so an old entry never names a
+  new job.
+
+`std.task` as a program uses it:
+
+- `tests/964_task_one_processor_runtime.mlx`: a task queued at any step of
+  a worker's way to its sleep is run, on one processor, with workers that
+  retire after a millisecond and with none.
+- `tests/965_task_outcomes_runtime.mlx`: what a scope and a loop answer
+  when several tasks fail, are cancelled or run past a deadline at the same
+  time.
+- `tests/966_task_cancel_waits_runtime.mlx`: the waits in the kernel that
+  std makes (accept, receive, a pipe, a sleep, a name server that does not
+  answer) end at the scope's cancel, and without one nothing is lost.
+- `tests/967_task_join_recursion_runtime.mlx`: a scope in each level of a
+  recursion, 200 levels straight down and 2^14 tasks at the bottom of a
+  tree.
+- `tests/968_task_typed_storm_runtime.mlx`: owners moved into tasks and
+  back, failing siblings and cancels at any moment. Every owner is given up
+  exactly once.
+- `tests/969_task_arena_retires_runtime.mlx`: ten million runs of a loop
+  that each make a value of 1 KiB hold no more than one run's for each
+  thread, and after a burst of work the workers have ended within two
+  seconds.
+- `tests/972_scope_inside_turns_runtime.mlx`: a loop of turns begun before
+  a scope turns in its body. What the arena held when the scope was opened
+  stays, what the body made since is given back.
+- `tests/975_task_grain_measured_runtime.mlx`: a loop without a grain
+  measures it while it runs. One slow item at the start does not leave it
+  with a grain of one, and slow items at the end are not held back by one
+  thread.
+- `tests/978_task_fork_at_first_scope_runtime.mlx`: a fork while another
+  thread opens the program's first scope. The child opens scopes, loops and
+  crews of its own.
+- `tests/979_task_short_waits_runtime.mlx`: a sleep of 100 microseconds is
+  over before a millisecond is, and none is over too soon.
 
 ## URIs (`std.uri`)
 

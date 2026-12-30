@@ -492,6 +492,20 @@ the first process starts again: every process goes but one with a thread
 still on another processor, even if it was stopped or replaced in the
 meantime. That processor has its page tables loaded until it leaves.
 
+`tests/934_kernel_processor_time_runtime.mlx` holds what a processor counts
+of the time it ran programs, which `sysinfo`'s processor times and Pulsar's
+load are made of. The turn of a thread whose process ends in it counts as
+every other, also where the process is nobody's child any more and its
+records are given back before the processor leaves the thread.
+
+Two programs of `tests/support` ask a running brixOS about its processes.
+`tests/support/brix_processes.mlx` prints each one with its parent, its user
+and its name; `tools/check_brix_session.sh` puts it into its image, since
+brixOS has no `ps`, and reads who runs as whom and whose child it is.
+`tests/support/uncollected.mlx` prints those that ended and whose end their
+parent has not taken; `tools/check_brix_ipc.sh` holds with it that `synapse`
+takes the end of every service it started.
+
 ## Devices
 
 The two drivers of storage and USB run against the controllers above, for
@@ -519,6 +533,14 @@ late reaches no page that has become somebody else's.
   one stream. A key held on two of them goes down once and up at the last
   release, one keyboard's prefix does not change another's code, and a
   keyboard that is unplugged lets go of what it alone held.
+- `tests/907_kernel_hda_radeon_runtime.mlx`: what the HD Audio driver does
+  for a Radeon's codec and controller, held against Linux 6.6 on the
+  controller of `tests/support/hda_card.mlx`: the verbs of a start and an
+  end on a digital pin in Linux's order, before the codec's revision 3 and
+  from it on; no output, said once, when a verb gets no answer; and per
+  controller id whether it snoops, how far it reaches in memory and how
+  many streams it has. It was written from Linux's files. That a real card
+  does the same, and that a flush reaches memory, it cannot show.
 
 ## The network
 

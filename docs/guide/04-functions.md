@@ -10,6 +10,7 @@
 `188_inline_function_runtime.mlx`, `189_optimization_level_inline_runtime.mlx`,
 `190_recursive_inline_guard_runtime.mlx`, `191_inline_multi_return_runtime.mlx`,
 `192_inline_argument_once_runtime.mlx`, `193_inline_unsafe_accessor_runtime.mlx`,
+`inline_in_generic_method_runtime.mlx` (with `support/inline_calls.mlx`),
 `225_runtime_bounds_safety.mlx`
 
 ## Declaration syntax
