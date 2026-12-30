@@ -819,7 +819,8 @@ ends, also when it is told to (the terminate event, which sentinel sends
 the greeter's before the session starts and the init a service it
 stops); one that is killed or crashes leaves none, and the next starts
 without a fade.
-Every pixel there is made on the CPU, on one processor, so the frame's
+Every pixel there is made on the CPU (a large part of a frame on all the
+processors, see [The frame's loops](#the-frames-loops)), so the frame's
 way to the screen ([`framebuffer.mlx`](framebuffer.mlx)) is kept short:
 the changed rows are copied whole (`state.copyPixels`; red and blue
 swapped two pixels to a 64-bit word for a red-first framebuffer), and
@@ -1276,6 +1277,51 @@ and 64-bit words (`state.copyPixels`, `fillPixels`), copies opaque
 windows' rows outright and blends the three channels of a translucent
 pixel at once; a full 1920x1080 frame with an opaque window takes about 6
 ms on the CPU where it took 88.
+
+### The frame's loops
+
+The processor's renderer makes a frame out of loops over rows and tiles:
+the background's rows, a surface's rows, the ring of a window's frame,
+the copy under a blurred title bar, a blur's tiles (512 by 128 pixels
+each) and, on brixOS, the rows on their way into the framebuffer. Where a
+frame has enough to do these run as parallel loops of `std.task`
+([`scene.mlx`](scene.mlx), "The frame's loops"): bands of 16 rows or
+single tiles, the frame's own thread working in every loop, each loop
+joined before the next thing is drawn. The frame is made in the order it
+always was and every pixel by the same steps, so it is the same bytes:
+`tests/1020_compositor_frame_tasks_runtime.mlx` holds every frame of a
+desktop composed in tasks against the same desktop composed on one
+thread.
+
+- A loop below its size (32768 pixels that are worked on, 262144 that are
+  only copied) stays on the frame's thread, and a frame below the
+  smaller has no loop in tasks at all: a terminal's cell and the pointer
+  cost what they did.
+- The pool carries the frame's loops and nothing else, and its threads
+  stay parked between frames (`task.configure`'s `retireMs`): a frame
+  after a rest wakes them rather than starting them, and a desktop at
+  rest, which composes nothing, pays nothing for them (the `perf:` line's
+  `processor` over a minute of rest was 22 ms before and 24 ms with the
+  parked threads, in sessions that showed 17 and 10 small frames).
+- Whether tasks are the faster way is measured while it runs. A thread
+  the system takes off its processor in the middle of a band holds the
+  frame until it runs again, which on a machine whose processors are all
+  busy with other programs makes a frame in tasks the slower one. So
+  each frame that could use tasks is timed by its way, the faster way is
+  the next frame's, and every sixteenth such frame goes the other way to
+  keep both figures true.
+- With the card's renderer, and with a render module loaded (which has
+  its own copy of the pool), every frame stays on one thread.
+
+On four processors that ten other programs kept busy (load 5.4), a
+benchmark of the scene of a session (two translucent terminals with
+blurred title bars, the bar and the dock, 1920 by 1080; three rounds,
+the least of 30 frames each) composed a whole frame with one terminal
+maximized in 25.1 to 25.9 ms before and in 16.9 to 25.6 ms in tasks, and
+the frame of two windows in 9.6 to 10.4 ms before and 7.9 to 10.3 ms in
+tasks; on one thread the new code took what the old did. The gain is
+what the other programs left of the processors; on an idle machine it
+has yet to be measured.
 
 ## Title bars
 

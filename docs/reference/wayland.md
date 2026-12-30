@@ -610,6 +610,15 @@ with a blurred bar and dock over it) against the compositor's damage
 tracking: frames composed only in what each output buffer lacks must
 equal frames composed from scratch, with no blur kept from an earlier
 frame; the blur itself is held against the plain box passes.
+`tests/1020_compositor_frame_tasks_runtime.mlx` plays the same random
+changes to two desktops made from one seed (a wallpaper, windows with
+title bars over a blur, a translucent window over its own blur, a popup,
+subsurfaces, a blurred bar and dock, the pointer): one composes every
+frame on one thread, the other in the frame's parallel loops
+(`std.task`: background rows, a window's rows, the ring of a frame, the
+blur's tiles, the rows on their way to a framebuffer). Every frame of
+the two must be the same bytes, the loops must have run in tasks, and
+both must keep the same blurs.
 `tests/290_compositor_commit_damage_runtime.mlx` commits random frames
 with their damage: the part copied must leave the surface with the pixels
 and the opacity of a whole copy, and nothing from outside the damage.

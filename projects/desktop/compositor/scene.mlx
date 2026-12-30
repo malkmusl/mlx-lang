@@ -23,6 +23,7 @@ const ui = @import("std.ui")
 const ui_scheme = @import("std.ui.scheme")
 const background = @import("./background.mlx")
 const loop_count = @import("./loop_count.mlx")
+const task = @import("std.task")
 
 const Compositor = state.Compositor
 const Surface = state.Surface
@@ -1567,8 +1568,6 @@ fn blurFresh(compositor: *Compositor, surface: *Surface) -> void {
     fresh.*.belowSize = 0
     fresh.*.blurred = 0
     fresh.*.blurredSize = 0
-    fresh.*.work = 0
-    fresh.*.workSize = 0
     fresh.*.valid = false
     fresh.*.drawn = false
     fresh.*.tiles = 0
@@ -1991,23 +1990,17 @@ fn blurRoom(compositor: *Compositor, blur: *state.KeptBlur, bounds: ui.Rect, are
     blur.*.high = fewer(@intCast(usize, area.height), BLUR_TILE_HEIGHT) + around
     blurMemory(compositor, &blur.*.below, &blur.*.belowSize, @intCast(usize, reach.width) * @intCast(usize, reach.height) * 4)
     blurMemory(compositor, &blur.*.blurred, &blur.*.blurredSize, @intCast(usize, area.width) * @intCast(usize, area.height) * 4)
-    // The plane, the ring's rows, the sums and a row to read (with a
-    // window's values more: those beside it, and one read past them).
-    blurMemory(compositor, &blur.*.work, &blur.*.workSize, (blur.*.wide * (blur.*.high + BLUR_RING + 2) + @intCast(usize, BLUR_RADIUS * 2 + 1)) * 8)
 }
 
 fn blurRelease(compositor: *Compositor, blur: *state.KeptBlur) -> void {
     unsafe {
         if blur.*.belowSize > 0 { state.release(compositor, @ptrFromInt([*]u8, blur.*.below), blur.*.belowSize) }
         if blur.*.blurredSize > 0 { state.release(compositor, @ptrFromInt([*]u8, blur.*.blurred), blur.*.blurredSize) }
-        if blur.*.workSize > 0 { state.release(compositor, @ptrFromInt([*]u8, blur.*.work), blur.*.workSize) }
     }
     blur.*.below = 0
     blur.*.belowSize = 0
     blur.*.blurred = 0
     blur.*.blurredSize = 0
-    blur.*.work = 0
-    blur.*.workSize = 0
     blur.*.valid = false
 }
 
@@ -2147,7 +2140,7 @@ fn blurAcross(line: [*]const u64, into: [*]u64, count: usize) -> void {
 // the output's edges the edge is repeated. (Passes over all a blur reads
 // repeat the ends of that as well, where they are not the output's: no
 // pixel of the area depends on anything that far away.)
-fn blurTile(blur: *const state.KeptBlur, left: usize, top: usize, right: usize, bottom: usize, width: usize, height: usize) -> void {
+fn blurTile(blur: *const state.KeptBlur, work: usize, left: usize, top: usize, right: usize, bottom: usize, width: usize, height: usize) -> void {
     const radius = @intCast(usize, BLUR_RADIUS)
     const passes = @intCast(usize, BLUR_PASSES)
     const wide = blur.*.wide
@@ -2157,17 +2150,18 @@ fn blurTile(blur: *const state.KeptBlur, left: usize, top: usize, right: usize, 
     const area_x = @intCast(usize, blur.*.area.x)
     const area_y = @intCast(usize, blur.*.area.y)
     const area_width = @intCast(usize, blur.*.area.width)
-    // The work: a plane of what a pass made (four channels to a u64, as
-    // blurAcross has them), the ring, the sums, a row to read.
+    // The work (at `work`, the running thread's: blurScratch): a plane of
+    // what a pass made (four channels to a u64, as blurAcross has them),
+    // the ring, the sums, a row to read.
     var plane: [*]u64 = undefined
     var ring: [*]u64 = undefined
     var sums: [*]u64 = undefined
     var line: [*]u64 = undefined
     unsafe {
-        plane = @ptrFromInt([*]u64, blur.*.work)
-        ring = @ptrFromInt([*]u64, blur.*.work + wide * blur.*.high * 8)
-        sums = @ptrFromInt([*]u64, blur.*.work + wide * (blur.*.high + BLUR_RING) * 8)
-        line = @ptrFromInt([*]u64, blur.*.work + wide * (blur.*.high + BLUR_RING + 1) * 8)
+        plane = @ptrFromInt([*]u64, work)
+        ring = @ptrFromInt([*]u64, work + wide * blur.*.high * 8)
+        sums = @ptrFromInt([*]u64, work + wide * (blur.*.high + BLUR_RING) * 8)
+        line = @ptrFromInt([*]u64, work + wide * (blur.*.high + BLUR_RING + 1) * 8)
     }
     // The plane's first column and row on the output: the first pass's.
     const plane_x = lessBy(left, radius * (passes - 1))
@@ -2281,22 +2275,58 @@ fn blurTile(blur: *const state.KeptBlur, left: usize, top: usize, right: usize, 
     }
 }
 
-// Blurs `part` of the blur's area again, tile by tile.
-fn blurAgain(compositor: *const Compositor, blur: *state.KeptBlur, part: ui.Rect) -> void {
+// Memory for the work of a tile of `blur` for each thread that may run
+// one (`rows` of them): the address of the first thread's, each
+// compositor.blurScratchSize bytes. It is the compositor's and kept: a
+// tile's work is at most a tile's size, and a blur that is not kept (a
+// title bar's, each frame) does not take and give it each time.
+fn blurScratch(compositor: *Compositor, blur: *const state.KeptBlur, rows: usize) -> usize {
+    // The plane, the ring's rows, the sums and a row to read (with a
+    // window's values more: those beside it, and one read past them).
+    const size = ((blur.*.wide * (blur.*.high + BLUR_RING + 2) + @intCast(usize, BLUR_RADIUS * 2 + 1)) * 8 + 63) & ~@intCast(usize, 63)
+    if compositor.*.blurScratchSize >= size && compositor.*.blurScratchRows >= rows { return compositor.*.blurScratch }
+    const size_now = if size > compositor.*.blurScratchSize { size } else { compositor.*.blurScratchSize }
+    const rows_now = if rows > compositor.*.blurScratchRows { rows } else { compositor.*.blurScratchRows }
+    if compositor.*.blurScratch != 0 { unsafe { state.release(compositor, @ptrFromInt([*]u8, compositor.*.blurScratch), compositor.*.blurScratchSize * compositor.*.blurScratchRows) } }
+    compositor.*.blurScratch = @intFromPtr(state.allocate(compositor, size_now * rows_now))
+    compositor.*.blurScratchSize = size_now
+    compositor.*.blurScratchRows = rows_now
+    return compositor.*.blurScratch
+}
+
+// Blurs `part` of the blur's area again, tile by tile. Each tile reads
+// the kept picture below, which nobody writes meanwhile, and writes its
+// own pixels of the kept blur: the tiles are tasks where there are
+// several, each thread with work of its own.
+fn blurAgain(compositor: *Compositor, blur: *state.KeptBlur, part: ui.Rect) -> void {
     if ui.isEmpty(part) { return }
+    const left = @intCast(usize, part.x)
+    const top = @intCast(usize, part.y)
     const right = @intCast(usize, ui.right(part))
     const bottom = @intCast(usize, ui.bottom(part))
-    var top = @intCast(usize, part.y)
-    while top < bottom {
-        const under = fewer(top + BLUR_TILE_HEIGHT, bottom)
-        var left = @intCast(usize, part.x)
-        while left < right {
-            const beside = fewer(left + BLUR_TILE_WIDTH, right)
-            blurTile(blur, left, top, beside, under, compositor.*.width, compositor.*.height)
-            blur.*.tiles += 1
-            left = beside
+    const across = (right - left + BLUR_TILE_WIDTH - 1) / BLUR_TILE_WIDTH
+    const down = (bottom - top + BLUR_TILE_HEIGHT - 1) / BLUR_TILE_HEIGHT
+    const width = compositor.*.width
+    const height = compositor.*.height
+    blur.*.tiles += across * down
+    if across * down > 1 && inTasks(compositor, areaOf(part), FRAME_WORKED) {
+        const work = blurScratch(compositor, blur, task.workerRows())
+        const each = compositor.*.blurScratchSize
+        const of = blur.*
+        task.parallel_range(0, across * down) |tile| {
+            const x = left + tile % across * BLUR_TILE_WIDTH
+            const y = top + tile / across * BLUR_TILE_HEIGHT
+            blurTile(&of, work + task.workerIndex() * each, x, y, fewer(x + BLUR_TILE_WIDTH, right), fewer(y + BLUR_TILE_HEIGHT, bottom), width, height)
         }
-        top = under
+        return
+    }
+    const work = blurScratch(compositor, blur, 1)
+    var tile: usize = 0
+    while tile < across * down {
+        const x = left + tile % across * BLUR_TILE_WIDTH
+        const y = top + tile / across * BLUR_TILE_HEIGHT
+        blurTile(blur, work, x, y, fewer(x + BLUR_TILE_WIDTH, right), fewer(y + BLUR_TILE_HEIGHT, bottom), width, height)
+        tile += 1
     }
 }
 
@@ -2304,10 +2334,25 @@ fn blurAgain(compositor: *const Compositor, blur: *state.KeptBlur, part: ui.Rect
 // is the picture below, all of its area is blurred.
 fn blurWhole(compositor: *Compositor, pixels: [*]u8, blur: *state.KeptBlur) -> void {
     const width = @intCast(usize, blur.*.reach.width)
-    var row: usize = 0
-    while row < @intCast(usize, blur.*.reach.height) {
-        state.copyPixels(blur.*.below + row * width * 4, @intFromPtr(pixels) + ((@intCast(usize, blur.*.reach.y) + row) * compositor.*.width + @intCast(usize, blur.*.reach.x)) * 4, width)
-        row += 1
+    const rows = @intCast(usize, blur.*.reach.height)
+    const below = blur.*.below
+    const from = @intFromPtr(pixels) + (@intCast(usize, blur.*.reach.y) * compositor.*.width + @intCast(usize, blur.*.reach.x)) * 4
+    const stride = compositor.*.width
+    if inTasks(compositor, rows * width, FRAME_COPIED) {
+        task.parallel_range(0, bandsOf(rows)) |band| {
+            var row = band * FRAME_BAND
+            const end = fewer(row + FRAME_BAND, rows)
+            while row < end {
+                state.copyPixels(below + row * width * 4, from + row * stride * 4, width)
+                row += 1
+            }
+        }
+    } else {
+        var row: usize = 0
+        while row < rows {
+            state.copyPixels(below + row * width * 4, from + row * stride * 4, width)
+            row += 1
+        }
     }
     blurAgain(compositor, blur, blur.*.area)
     blur.*.valid = true
@@ -2385,8 +2430,6 @@ fn blurBehind(compositor: *Compositor, pixels: [*]u8, clip: ui.Rect, surface: *S
     once.belowSize = 0
     once.blurred = 0
     once.blurredSize = 0
-    once.work = 0
-    once.workSize = 0
     once.tiles = 0
     blurRoom(compositor, &once, bounds, area)
     blurWhole(compositor, pixels, &once)
@@ -2407,29 +2450,54 @@ fn blurTitle(compositor: *Compositor, pixels: [*]u8, clip: ui.Rect, surface: *co
     once.belowSize = 0
     once.blurred = 0
     once.blurredSize = 0
-    once.work = 0
-    once.workSize = 0
     once.tiles = 0
     blurRoom(compositor, &once, bounds, area)
     blurWhole(compositor, pixels, &once)
-    const view: [*]const state.RegionOp = &ops
     const left = titleX(surface)
     const top = titleY(surface)
-    const output: [*]u32 = unsafe { @ptrCast([*]u32, pixels) }
-    const blurred: [*]const u32 = unsafe { @ptrFromInt([*]const u32, once.blurred) }
-    const kept_stride = @intCast(usize, area.width)
-    var y = area.y
-    while y < ui.bottom(area) {
-        var x = area.x
-        while x < ui.right(area) {
-            if state.regionContains(view, count, x - left, y - top) {
-                output[@intCast(usize, y) * compositor.*.width + @intCast(usize, x)] = blurred[@intCast(usize, y - area.y) * kept_stride + @intCast(usize, x - area.x)]
+    const into = @intFromPtr(pixels)
+    const from = once.blurred
+    const stride = compositor.*.width
+    if inTasks(compositor, areaOf(area), FRAME_WORKED) {
+        const first = @intCast(usize, area.y)
+        const rows = @intCast(usize, area.height)
+        task.parallel_range(0, bandsOf(rows)) |band| {
+            var row = first + band * FRAME_BAND
+            const end = fewer(row + FRAME_BAND, first + rows)
+            while row < end {
+                regionRow(into, stride, from, area, @intCast(i32, row), &ops, count, left, top)
+                row += 1
             }
-            x += 1
         }
-        y += 1
+    } else {
+        var y = area.y
+        while y < ui.bottom(area) {
+            regionRow(into, stride, from, area, y, &ops, count, left, top)
+            y += 1
+        }
     }
     blurRelease(compositor, &once)
+}
+
+// Row `y` of a blurred picture of `area` (pixels at `from`) into the frame
+// at `into`, where the region of `count` rectangles, placed at (left,
+// top), has the pixel.
+fn regionRow(into: usize, stride: usize, from: usize, area: ui.Rect, y: i32, ops: *const [32]state.RegionOp, count: usize, left: i32, top: i32) -> void {
+    const view: [*]const state.RegionOp = ops
+    var output: [*]u32 = undefined
+    var blurred: [*]const u32 = undefined
+    unsafe {
+        output = @ptrFromInt([*]u32, into)
+        blurred = @ptrFromInt([*]const u32, from)
+    }
+    const kept_stride = @intCast(usize, area.width)
+    var x = area.x
+    while x < ui.right(area) {
+        if state.regionContains(view, count, x - left, y - top) {
+            output[@intCast(usize, y) * stride + @intCast(usize, x)] = blurred[@intCast(usize, y - area.y) * kept_stride + @intCast(usize, x - area.x)]
+        }
+        x += 1
+    }
 }
 
 // Nothing kept of any blur is valid any more: another renderer composes
@@ -2718,6 +2786,110 @@ pub fn takeDamage(compositor: *Compositor, slot: usize, changed: *ui.Rect) -> ui
 }
 
 // ---------------------------------------------------------------------------
+// The frame's loops
+//
+// A frame of the processor's is made of loops over rows and tiles: the
+// background's rows, a surface's rows, a frame's and a title bar's rows, a
+// blur's tiles. Where a frame is large enough they run as tasks
+// (std.task's parallel_range): the frame's own thread takes part in each,
+// the pool's threads take what it has not come to, and the loop has ended
+// before the next thing is drawn, for that reads what this one wrote. So
+// a frame is made in the order it always was, and each of its pixels by
+// the same steps: only who runs a band of rows differs.
+//
+// An item is a band of FRAME_BAND rows, or a tile of a blur, and the grain
+// is one item (composeWith's scope): no item runs first to measure the
+// loop, and a thread without work takes half of what is left at once. A
+// loop below its size stays on the frame's thread, whose time for it is
+// less than a thread's wake: a cell of a terminal, the pointer.
+//
+// The pool is the frame's alone (nothing else in the compositor spawns a
+// task), so no loop waits behind other work, and its threads stay parked
+// between frames (poolReady): a frame after a rest wakes them, it does
+// not start them. A desktop at rest composes nothing and they cost
+// nothing. With the card's renderer the frames are the card's and none
+// of this runs.
+//
+// Whether tasks are the faster way is measured, not assumed: a thread
+// of the pool that the system takes off its processor in the middle of a
+// band holds the frame until it runs again, and on a machine whose
+// processors are all busy with other programs that happens in most
+// frames. So the time of every frame that could use tasks is kept by its
+// way (per pixel, the last frames weighing most), the way that was
+// faster is taken, and every FRAME_COMPARED-th such frame takes the
+// other so that both figures stay true.
+
+// The rows of a band.
+const FRAME_BAND: usize = 16
+// A loop that copies rows runs in tasks from this many pixels on, one
+// that works on each pixel from this many, and a frame below the smaller
+// has no loop that would.
+const FRAME_COPIED: usize = 262144
+const FRAME_WORKED: usize = 32768
+
+// Every this many frames that could use tasks, one goes the way that was
+// slower.
+const FRAME_COMPARED: u32 = 16
+
+inline fn bandsOf(rows: usize) -> usize { return (rows + FRAME_BAND - 1) / FRAME_BAND }
+
+// Whether a loop over `pixels` pixels of the frame being composed runs in
+// tasks, where `least` is what makes it worth a thread.
+fn inTasks(compositor: *Compositor, pixels: usize, least: usize) -> bool {
+    if !compositor.*.frameTasks { return false }
+    if compositor.*.frameLoops != state.FRAME_LOOPS_ALWAYS && pixels < least { return false }
+    compositor.*.taskLoops += 1
+    return true
+}
+
+fn areaOf(rect: ui.Rect) -> usize { return @intCast(usize, rect.width) * @intCast(usize, rect.height) }
+
+// The pool's threads stay once they are there: a thread that ended in a
+// second without frames would be started again by the next one.
+fn poolReady(compositor: *Compositor) -> void {
+    if compositor.*.poolSet { return }
+    compositor.*.poolSet = true
+    var config = task.Config.default()
+    config.retireMs = 4294967295
+    task.configure(config)
+}
+
+// Whether the copy of a frame to the screen may run in tasks
+// (framebuffer.mlx's rows, the backend's): where the frame's loops may.
+pub fn screenInTasks(compositor: *Compositor) -> bool {
+    if compositor.*.renderer != 0 || compositor.*.frameLoops == state.FRAME_LOOPS_SERIAL { return false }
+    if compositor.*.frameLoops == state.FRAME_LOOPS_CHOSEN && !tasksFaster(compositor) { return false }
+    poolReady(compositor)
+    return true
+}
+
+// Whether the frames in tasks were the faster ones (and until both ways
+// have been measured).
+fn tasksFaster(compositor: *const Compositor) -> bool {
+    return compositor.*.costAlone == 0 || compositor.*.costTasks == 0 || compositor.*.costTasks <= compositor.*.costAlone
+}
+
+// The way of the next frame that could use tasks: the faster one, and
+// every FRAME_COMPARED-th the other.
+fn frameWay(compositor: *Compositor) -> bool {
+    compositor.*.frameTurn +%= 1
+    const faster = tasksFaster(compositor)
+    return if compositor.*.frameTurn % FRAME_COMPARED == 0 { !faster } else { faster }
+}
+
+// A frame of `pixels` pixels took `micros` on its way: into that way's
+// figure (microseconds a million pixels, three parts the old figure and
+// one the new).
+fn frameTook(compositor: *Compositor, tasks: bool, pixels: usize, micros: u64) -> void {
+    const cost = @intCast(usize, micros) * 1000000 / pixels + 1
+    if tasks {
+        compositor.*.costTasks = if compositor.*.costTasks == 0 { cost } else { (compositor.*.costTasks * 3 + cost) / 4 }
+    } else {
+        compositor.*.costAlone = if compositor.*.costAlone == 0 { cost } else { (compositor.*.costAlone * 3 + cost) / 4 }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Drawing
 
 // Fills the part of the rectangle inside `clip`.
@@ -2782,61 +2954,90 @@ fn blit(compositor: *Compositor, pixels: [*]u8, clip: ui.Rect, surface: *const S
     if ui.isEmpty(area) { return }
     const count = @intCast(usize, area.width)
     const left = @intCast(usize, area.x - x)
-    var target: [*]u32 = undefined
-    var source: [*]const u32 = undefined
-    unsafe {
-        target = @ptrCast([*]u32, pixels)
-        source = @ptrCast([*]const u32, surface.*.pixels)
+    const first = @intCast(usize, area.y)
+    const rows = @intCast(usize, area.height)
+    const into = @intFromPtr(pixels)
+    const from = @intFromPtr(surface.*.pixels)
+    const stride = compositor.*.width
+    const source_stride = surface.*.pixelWidth
+    const above = y
+    const column = area.x
+    const opaque = surface.*.opaque
+    if inTasks(compositor, rows * count, if opaque && !clipped { FRAME_COPIED } else { FRAME_WORKED }) {
+        const inner = shape.*
+        const around = outer.*
+        task.parallel_range(0, bandsOf(rows)) |band| {
+            var row = first + band * FRAME_BAND
+            const end = fewer(row + FRAME_BAND, first + rows)
+            while row < end {
+                blitRow(into, from, stride, source_stride, @intCast(i32, row), above, column, left, count, &inner, &around, clipped, opaque)
+                row += 1
+            }
+        }
+        return
     }
     var row = area.y
     while row < ui.bottom(area) {
-        if clipped && (row < outer.*.y || row >= outer.*.y + outer.*.height) {
-            row += 1
-            continue
-        }
-        const from = @intCast(usize, row - y) * surface.*.pixelWidth + left
-        const to = @intCast(usize, row) * compositor.*.width + @intCast(usize, area.x)
-        // Rows through the rounded corners, pixel by pixel.
-        const cornered = clipped && (
-            area.x < outer.*.x || ui.right(area) > outer.*.x + outer.*.width ||
-            (row >= shape.*.y && row < shape.*.y + shape.*.top) ||
-            (row >= shape.*.y + shape.*.height - shape.*.bottom && row < shape.*.y + shape.*.height) ||
-            (row >= outer.*.y && row < outer.*.y + outer.*.top) ||
-            (row >= outer.*.y + outer.*.height - outer.*.bottom && row < outer.*.y + outer.*.height)
-        )
-        if cornered {
-            var column: usize = 0
-            while column < count {
-                const coverage = clipCoverage(shape, outer, area.x + @intCast(i32, column), row)
-                const pixel = source[from + column]
-                const alpha = pixel >> 24
-                if coverage == 255 {
-                    if alpha == 255 {
-                        target[to + column] = pixel
-                    } else if alpha != 0 {
-                        target[to + column] = blendPixel(target[to + column], pixel, alpha)
-                    }
-                } else if coverage != 0 {
-                    target[to + column] = coverPixel(target[to + column], pixel, alpha, coverage)
-                }
-                column += 1
-            }
-        } else if surface.*.opaque {
-            state.copyPixels(@intFromPtr(pixels) + to * 4, @intFromPtr(surface.*.pixels) + from * 4, count)
-        } else {
-            var column: usize = 0
-            while column < count {
-                const pixel = source[from + column]
-                const alpha = pixel >> 24
-                if alpha == 255 {
-                    target[to + column] = pixel
-                } else if alpha != 0 {
-                    target[to + column] = blendPixel(target[to + column], pixel, alpha)
-                }
-                column += 1
-            }
-        }
+        blitRow(into, from, stride, source_stride, row, above, column, left, count, shape, outer, clipped, opaque)
         row += 1
+    }
+}
+
+// One row of a blit: `count` pixels of the surface's row at the output's
+// row `row` (the surface's top is at `above`), from the surface's column
+// `left` on, to the output's column `column`. `into` and `from` are the
+// addresses of the frame and of the surface's pixels, their rows `stride`
+// and `source_stride` pixels apart. (Numbers and no pointers: a band of
+// rows may be a task's.)
+fn blitRow(into: usize, from_pixels: usize, stride: usize, source_stride: usize, row: i32, above: i32, column: i32, left: usize, count: usize, shape: *const Shape, outer: *const Shape, clipped: bool, opaque: bool) -> void {
+    if clipped && (row < outer.*.y || row >= outer.*.y + outer.*.height) { return }
+    var target: [*]u32 = undefined
+    var source: [*]const u32 = undefined
+    unsafe {
+        target = @ptrFromInt([*]u32, into)
+        source = @ptrFromInt([*]const u32, from_pixels)
+    }
+    const from = @intCast(usize, row - above) * source_stride + left
+    const to = @intCast(usize, row) * stride + @intCast(usize, column)
+    // Rows through the rounded corners, pixel by pixel.
+    const cornered = clipped && (
+        column < outer.*.x || column + @intCast(i32, count) > outer.*.x + outer.*.width ||
+        (row >= shape.*.y && row < shape.*.y + shape.*.top) ||
+        (row >= shape.*.y + shape.*.height - shape.*.bottom && row < shape.*.y + shape.*.height) ||
+        (row >= outer.*.y && row < outer.*.y + outer.*.top) ||
+        (row >= outer.*.y + outer.*.height - outer.*.bottom && row < outer.*.y + outer.*.height)
+    )
+    if cornered {
+        var index: usize = 0
+        while index < count {
+            const coverage = clipCoverage(shape, outer, column + @intCast(i32, index), row)
+            const pixel = source[from + index]
+            const alpha = pixel >> 24
+            if coverage == 255 {
+                if alpha == 255 {
+                    target[to + index] = pixel
+                } else if alpha != 0 {
+                    target[to + index] = blendPixel(target[to + index], pixel, alpha)
+                }
+            } else if coverage != 0 {
+                target[to + index] = coverPixel(target[to + index], pixel, alpha, coverage)
+            }
+            index += 1
+        }
+    } else if opaque {
+        state.copyPixels(into + to * 4, from_pixels + from * 4, count)
+    } else {
+        var index: usize = 0
+        while index < count {
+            const pixel = source[from + index]
+            const alpha = pixel >> 24
+            if alpha == 255 {
+                target[to + index] = pixel
+            } else if alpha != 0 {
+                target[to + index] = blendPixel(target[to + index], pixel, alpha)
+            }
+            index += 1
+        }
     }
 }
 
@@ -2906,22 +3107,29 @@ fn drawDecoration(compositor: *Compositor, pixels: [*]u8, clip: ui.Rect, surface
     const inner = contentShape(surface)
     var pieces: [4]ui.Rect = undefined
     ringPieces(&outer, &inner, &pieces)
-    const target: [*]u32 = unsafe { @ptrCast([*]u32, pixels) }
+    const into = @intFromPtr(pixels)
+    const stride = compositor.*.width
     var index: usize = 0
     while index < 4 {
         const area = ui.intersect(pieces[index], clip)
         if !ui.isEmpty(area) {
-            var row = area.y
-            while row < ui.bottom(area) {
-                const line = @intCast(usize, row) * compositor.*.width
-                var column = area.x
-                while column < ui.right(area) {
-                    const coverage = ringCoverage(&outer, &inner, column, row)
-                    const at = line + @intCast(usize, column)
-                    if coverage != 0 { target[at] = coverPixel(target[at], color, alpha, coverage) }
-                    column += 1
+            if inTasks(compositor, areaOf(area), FRAME_WORKED) {
+                const first = @intCast(usize, area.y)
+                const rows = @intCast(usize, area.height)
+                task.parallel_range(0, bandsOf(rows)) |band| {
+                    var row = first + band * FRAME_BAND
+                    const end = fewer(row + FRAME_BAND, first + rows)
+                    while row < end {
+                        ringRow(into, stride, @intCast(i32, row), area.x, ui.right(area), &outer, &inner, color, alpha)
+                        row += 1
+                    }
                 }
-                row += 1
+            } else {
+                var row = area.y
+                while row < ui.bottom(area) {
+                    ringRow(into, stride, row, area.x, ui.right(area), &outer, &inner, color, alpha)
+                    row += 1
+                }
             }
         }
         index += 1
@@ -2935,6 +3143,20 @@ fn drawDecoration(compositor: *Compositor, pixels: [*]u8, clip: ui.Rect, surface
     const inside = ui.intersect(clip, pieces[0])
     drawTitleButtons(compositor, pixels, inside, surface, focused)
     drawTitle(compositor, pixels, inside, surface, focused)
+}
+
+// A row of a window's frame between two columns, into the frame at
+// `into` (an address; its rows `stride` pixels apart).
+fn ringRow(into: usize, stride: usize, row: i32, from: i32, until: i32, outer: *const Shape, inner: *const Shape, color: u32, alpha: u32) -> void {
+    const target: [*]u32 = unsafe { @ptrFromInt([*]u32, into) }
+    const line = @intCast(usize, row) * stride
+    var column = from
+    while column < until {
+        const coverage = ringCoverage(outer, inner, column, row)
+        const at = line + @intCast(usize, column)
+        if coverage != 0 { target[at] = coverPixel(target[at], color, alpha, coverage) }
+        column += 1
+    }
 }
 
 // The focused window's prism line: the desktop's gradient along the top
@@ -3022,6 +3244,34 @@ pub fn cursorKind(compositor: *const Compositor) -> u32 {
     return if edges != 0 { cursorForEdges(edges) } else { compositor.*.cursorShape }
 }
 
+// The background's rows inside `clip` into the frame.
+fn backgroundRows(compositor: *Compositor, pixels: [*]u8, clip: ui.Rect) -> void {
+    const width = compositor.*.width
+    const first = @intCast(usize, clip.y)
+    const rows = @intCast(usize, clip.height)
+    const column = @intCast(usize, clip.x)
+    const count = @intCast(usize, clip.width)
+    const into = @intFromPtr(pixels)
+    if inTasks(compositor, rows * count, FRAME_COPIED) {
+        const from = compositor.*.background
+        const across = compositor.*.backgroundWidth
+        task.parallel_range(0, bandsOf(rows)) |band| {
+            var row = first + band * FRAME_BAND
+            const end = fewer(row + FRAME_BAND, first + rows)
+            while row < end {
+                state.copyPixels(into + (row * width + column) * 4, from + (row * across + column) * 4, count)
+                row += 1
+            }
+        }
+        return
+    }
+    var row = first
+    while row < first + rows {
+        background.copyRow(compositor, into + (row * width + column) * 4, column, row, count)
+        row += 1
+    }
+}
+
 // The desktop background's pixel at (x, y) (background.mlx: the
 // wallpaper, or one made of the desktop's colours).
 pub fn backgroundPixel(compositor: *const Compositor, x: usize, y: usize) -> u32 { return background.pixel(compositor, x, y) }
@@ -3086,14 +3336,43 @@ pub fn composeAnew(compositor: *Compositor, pixels: [*]u8, area: ui.Rect) -> voi
 fn composeWith(compositor: *Compositor, pixels: [*]u8, area: ui.Rect, keep: bool) -> void {
     const clip = ui.intersect(area, outputRect(compositor))
     if ui.isEmpty(clip) { return }
-    if keep { blursBegin(compositor) }
-    const width = compositor.*.width
-    if background.ensure(compositor) { damageAll(compositor) }
-    var row = clip.y
-    while row < ui.bottom(clip) {
-        background.copyRow(compositor, @intFromPtr(pixels) + (@intCast(usize, row) * width + @intCast(usize, clip.x)) * 4, @intCast(usize, clip.x), @intCast(usize, row), @intCast(usize, clip.width))
-        row += 1
+    // The frame's loops in tasks ("The frame's loops"): the processor's
+    // own frames, of a size that has a loop worth a thread.
+    const loops = compositor.*.frameLoops
+    const could = compositor.*.renderer == 0 && loops != state.FRAME_LOOPS_SERIAL && (loops == state.FRAME_LOOPS_ALWAYS || areaOf(clip) >= FRAME_WORKED)
+    if !could {
+        composeIn(compositor, pixels, clip, keep)
+        return
     }
+    // (A test's frames, all in tasks, are not timed.)
+    const measured = loops == state.FRAME_LOOPS_CHOSEN
+    const tasks = !measured || frameWay(compositor)
+    const start = if measured { state.microseconds() } else { 0 }
+    if !tasks {
+        composeIn(compositor, pixels, clip, keep)
+        frameTook(compositor, false, areaOf(clip), state.microseconds() - start)
+        return
+    }
+    poolReady(compositor)
+    compositor.*.frameTasks = true
+    var options = task.Options.default()
+    options.grain = 1
+    // (Nothing in the scope fails or is cancelled: its loops have no
+    // error, and it has no deadline.)
+    const outcome: !void = composeScoped(compositor, pixels, clip, keep, options)
+    match outcome { else => {} }
+    compositor.*.frameTasks = false
+    if measured { frameTook(compositor, true, areaOf(clip), state.microseconds() - start) }
+}
+
+fn composeScoped(compositor: *Compositor, pixels: [*]u8, clip: ui.Rect, keep: bool, options: task.Options) -> !void {
+    try task.scopeWith(options, void) |s| { composeIn(compositor, pixels, clip, keep) }
+}
+
+fn composeIn(compositor: *Compositor, pixels: [*]u8, clip: ui.Rect, keep: bool) -> void {
+    if keep { blursBegin(compositor) }
+    if background.ensure(compositor) { damageAll(compositor) }
+    backgroundRows(compositor, pixels, clip)
     // Windows sliding (animation.mlx) are drawn where the slide has them.
     shiftWindows(compositor, 1)
     var index: usize = 0
