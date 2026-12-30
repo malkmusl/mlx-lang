@@ -954,6 +954,26 @@ optimization-level distinction in this compiler lives in the inliner
 the README's note that "the current bootstrap distinction is intentionally
 narrow."
 
+Three steps are a client's choice and off for mlx4, whose output they do
+not change; mlx-cc turns the first two on (`compiler/cc/irgen.mlx`,
+`compiler/cc/README.md` has their switches and tests):
+
+- `optimize.coldLast`: `block_order.sinkCold` runs right after
+  `mergeFallthroughBlocks` and moves each block that ends in `unreachable`
+  (a crash, a call of a function that does not return) behind the
+  function's other blocks. It renumbers the function's instructions,
+  operands, extra words and source places (`block_order.renumbered`
+  mirrors `operands.visit`: a new opcode that reads values belongs in
+  both).
+- `State.compareLoads` (the x86-64 emitter): a load whose only reader is
+  the conditional branch right after it is not loaded but compared in
+  memory at its width (`memory.deferCompare`, `encoder.emitCmpAddressImm`
+  and `emitCmpAddressReg`).
+- `save_points.mark` with `State.saveMarks`: callee-saved registers are
+  saved at the labels where the blocks first use them instead of on
+  entry, and restored only at the returns behind those (off in mlx-cc too by
+  default).
+
 `tests/179_selfhost_lir_optimizer_runtime.mlx` demonstrates the whole
 canonicalization pipeline on a hand-built six-instruction LIR sequence: an
 `or` of two constants folds to a single `const_i 255`, a condition-true

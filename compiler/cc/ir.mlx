@@ -27,6 +27,7 @@ const genstmt = @import("./genstmt.mlx")
 const builtins = @import("./builtins.mlx")
 const atomics = @import("./atomics.mlx")
 const irgen = @import("./irgen.mlx")
+const split = @import("./split.mlx")
 const standard = @import("./standard.mlx")
 const lir = @import("../../compiler/selfhost/ir/lir.mlx")
 const operands = @import("../../compiler/selfhost/ir/operands.mlx")
@@ -162,7 +163,17 @@ pub fn showStats() -> void {
     base.sayNumber(inlinedNodes)
     base.say(" nodes); ")
     base.sayNumber(promotedPlaces)
-    base.say(" places promoted to slots\n")
+    base.say(" places promoted to slots; ")
+    base.sayNumber(split.placesSplit)
+    base.say(" places split into ")
+    base.sayNumber(split.atomsMade)
+    base.say(" slots")
+    if split.gaveUp != 0 {
+        base.say(" (")
+        base.sayNumber(split.gaveUp)
+        base.say(" functions given up)")
+    }
+    base.say("\n")
     var i: usize = 0
     while i < REASON_COUNT {
         if reasonsReady && reasonCounts[i] != 0 {
@@ -2146,7 +2157,41 @@ fn keptArgument(argument: usize, before: bool) -> usize {
     const bottom = framePlace(size, types.alignOf(ty))
     const at = frameLocal(0 - bottom, @intCast(usize, size), types.alignOf(ty))
     copyBytes(at, value, @intCast(usize, size))
+    const cell = base.scratch(24)
+    base.putWord(cell, @intCast(usize, bottom))
+    base.putWord(cell + 8, ty)
+    base.putWord(cell + 16, keptArguments)
+    keptArguments = cell
     return at
+}
+
+var keptArguments: usize = 0 // (per run) cells (how far below the frame's base, type, next) of the function's
+
+// The objects in the function's frame, for split.mlx: where each is and
+// its type.
+pub fn placeTypes() -> void {
+    var local = ast.obj(fnObj).*.locals
+    while local != 0 {
+        if ast.obj(local).*.isLocal && ast.obj(local).*.storedAt == 0 && ast.obj(local).*.offset < 0 { split.noteObject(@intCast(usize, 0 - ast.obj(local).*.offset), ast.obj(local).*.ty) }
+        local = ast.obj(local).*.next
+    }
+    var cell = ast.obj(fnObj).*.params
+    while cell != 0 {
+        const p = base.getWord(cell)
+        if ast.obj(p).*.offset < 0 { split.noteObject(@intCast(usize, 0 - ast.obj(p).*.offset), ast.obj(p).*.ty) }
+        cell = base.getWord(cell + 8)
+    }
+    cell = inlinedLocals
+    while cell != 0 {
+        const o = base.getWord(cell)
+        if hasLocalInfo(o) && localFlag(o) & INLINED_PLACE != 0 { split.noteObject(@intCast(usize, 0 - @bitCast(i64, @intCast(u64, localValue(o)))), ast.obj(o).*.ty) }
+        cell = base.getWord(cell + 8)
+    }
+    cell = keptArguments
+    while cell != 0 {
+        split.noteObject(base.getWord(cell), base.getWord(cell + 8))
+        cell = base.getWord(cell + 16)
+    }
 }
 
 fn call(n: usize) -> usize {
@@ -2452,6 +2497,11 @@ fn inlineCost(n: usize, limit: usize) -> usize {
     // load or two: `return !!(flags & f)` of OptionSet is 54 nodes, 15
     // of them operations.)
     var total: usize = if inlineFree(k) { 0 } else { 1 }
+    // (`*&x`, how the C++ front end writes a reference bound to an
+    // object, a member through `this` of a local, a struct's member
+    // moved: the object itself, no load. skvx::join, two member moves,
+    // is 88 nodes, 43 of them such.)
+    if k == ast.DEREF && node.*.lhs != 0 && ast.node(node.*.lhs).*.kind == ast.ADDR { total = 0 }
     if k == ast.BLOCK || k == ast.STMT_EXPR {
         var item = node.*.body
         while item != 0 && total <= limit {
@@ -2487,6 +2537,37 @@ fn inlineCost(n: usize, limit: usize) -> usize {
     return total
 }
 
+// The nodes of a leaf inlined (inlineLeaf): twice a body's with calls. A
+// member moved is an assignment per scalar and a dereference or two
+// each (skvx::join of two 8-byte halves is 60 nodes; a call of it costs
+// more instructions than its body does once its places are slots).
+const INLINE_LEAF_COST: usize = 96
+// Marks a cached cost (Obj.inlineCost) as a leaf's.
+const INLINE_LEAF: usize = 1 << 20
+
+// Whether the body `n` is a leaf: no call, no loop, no switch, no jump to
+// a label (member moves, arithmetic, a condition: skvx::join, a vector's
+// lanes added, an accessor). A leaf within INLINE_LEAF_COST is inlined down to
+// INLINE_TINY_DEPTH as a tiny body is: nothing of it is inlined further,
+// so the depth it stands at costs the caller its nodes once (the budget
+// counts them), and Skia's operators, which reach their leaves seven and
+// more calls deep, were left with a call per lane pair.
+fn inlineLeaf(n: usize) -> bool {
+    if n == 0 { return true }
+    const node = ast.node(n)
+    const k = node.*.kind
+    if k == ast.FUNCALL || k == ast.FOR || k == ast.DO || k == ast.SWITCH || k == ast.GOTO || k == ast.LABEL || k == ast.ASM || k == ast.ATOMIC { return false }
+    if k == ast.BLOCK || k == ast.STMT_EXPR {
+        var item = node.*.body
+        while item != 0 {
+            if !inlineLeaf(item) { return false }
+            item = ast.node(item).*.next
+        }
+        return true
+    }
+    return inlineLeaf(node.*.lhs) && inlineLeaf(node.*.rhs) && inlineLeaf(node.*.cond) && inlineLeaf(node.*.then) && inlineLeaf(node.*.els) && inlineLeaf(node.*.init) && inlineLeaf(node.*.inc)
+}
+
 fn inlineFree(k: u8) -> bool {
     return k == ast.VAR || k == ast.NUM || k == ast.CAST || k == ast.ADDR || k == ast.MEMBER || k == ast.COMMA || k == ast.EXPR_STMT
 }
@@ -2515,18 +2596,22 @@ fn inlineCandidate(n: usize) -> usize {
     if !f.*.isDefinition || f.*.body == 0 || !f.*.isFunction || f.*.beingInlined || f.*.isNoinline { return 0 }
     if f.*.vaArea != 0 || f.*.entryOf != 0 || f.*.name == names.D_MAIN { return 0 }
     const saying = trace && f.*.isAlwaysInline
-    const limit = if f.*.isAlwaysInline { INLINE_ALWAYS_COST } else { INLINE_COST }
+    var limit = if f.*.isAlwaysInline { INLINE_ALWAYS_COST } else { INLINE_COST }
     var cost: usize = 0
+    var leaf = false
     if f.*.inlineCost != 0 {
-        cost = @intCast(usize, f.*.inlineCost) - 1
+        cost = (@intCast(usize, f.*.inlineCost) & (INLINE_LEAF - 1)) - 1
+        leaf = @intCast(usize, f.*.inlineCost) & INLINE_LEAF != 0
     } else {
         cost = inlineCost(f.*.body, INLINE_ALWAYS_COST)
         if cost > INLINE_ALWAYS_COST { cost = INLINE_ALWAYS_COST + 1 }
-        f.*.inlineCost = @intCast(u32, cost + 1)
+        leaf = cost <= INLINE_LEAF_COST && inlineLeaf(f.*.body)
+        f.*.inlineCost = @intCast(u32, (cost + 1) | (if leaf { INLINE_LEAF } else { 0 }))
     }
-    if inlineDepth >= INLINE_DEPTH && cost > INLINE_TINY_COST { return 0 }
+    if leaf && limit < INLINE_LEAF_COST { limit = INLINE_LEAF_COST }
+    if inlineDepth >= INLINE_DEPTH && cost > INLINE_TINY_COST && !leaf { return 0 }
     if cost > limit || inlineBudget + cost > INLINE_BUDGET {
-        if trace && f.*.isAlwaysInline { traceRefusal(f, if cost > limit { "too big" } else { "the caller's budget" }) }
+        if trace && f.*.isAlwaysInline { traceRefusal(f, base.join(if cost > limit { "too big: " } else { "the caller's budget: " }, base.decimal(@intCast(u64, cost)))) }
         return 0
     }
     // The result: a scalar of the call's type, or a struct in registers
@@ -2661,6 +2746,17 @@ fn canonicalConstant(bits: usize, width: usize, typeId: usize) -> usize {
     const shift = @intCast(u6, 64 - width * 8)
     if isSignedTypeId(typeId) { return @bitCast(u64, @bitCast(i64, bits << shift) >> shift) }
     return (bits << shift) >> shift
+}
+
+// Whether `text` holds `part`.
+fn holds(text: []const u8, part: []const u8) -> bool {
+    if part.length > text.length { return false }
+    var at: usize = 0
+    while at + part.length <= text.length {
+        if base.same(text[at..at + part.length], part) { return true }
+        at += 1
+    }
+    return false
 }
 
 fn promotePlaces() -> void {
@@ -4155,6 +4251,7 @@ pub fn genFunction(fn_obj: usize) -> bool {
     inlineResultUnused = false
     discardedCall = 0
     inlinedLocals = 0
+    keptArguments = 0
     canonTable = 0
     canonCapacity = 0
     current = lir.init(heap.allocator())
@@ -4189,9 +4286,19 @@ pub fn genFunction(fn_obj: usize) -> bool {
             local = ast.obj(local).*.next
         }
     }
+    // (split.mlx: a small aggregate nothing takes the address of becomes
+    // one slot per member; promotePlaces takes what that leaves.)
+    const splitHere = split.onlyFunctionLength == 0 || holds(base.nameOf(ast.obj(fn_obj).*.symbol), base.bytes(split.onlyFunctionPointer, split.onlyFunctionLength))
+    const entry = placeholderStart + PLACEHOLDERS
+    var split_more = if splitHere { split.run(ir(), entry) } else { 0 }
     promotePlaces()
+    // (Again while either finds something: a place split may leave slots
+    // that hold addresses, a closure's references to the caller's locals,
+    // and those locals are split once the slots are seen to hold nothing
+    // else.)
     var again: usize = 0
-    while again < 4 && forwardSlotAddresses() {
+    while again < 4 && (forwardSlotAddresses() || split_more != 0) {
+        split_more = if splitHere { split.run(ir(), entry) } else { 0 }
         promotePlaces()
         again += 1
     }
@@ -4207,6 +4314,7 @@ pub fn genFunction(fn_obj: usize) -> bool {
         cell = base.getWord(cell + 8)
     }
     inlinedLocals = 0
+    keptArguments = 0
     base.releaseScratch(scratchMark)
     return true
 }
@@ -4223,5 +4331,6 @@ pub fn keepState() -> void {
     base.keepState(@intFromPtr(&inlinedLocals), @sizeOf(@typeOf(inlinedLocals)))
     base.keepState(@intFromPtr(&setLeaves), @sizeOf(@typeOf(setLeaves)))
     base.keepState(@intFromPtr(&setCount), @sizeOf(@typeOf(setCount)))
+    base.keepState(@intFromPtr(&keptArguments), @sizeOf(@typeOf(keptArguments)))
 }
 // --- end of prefix snapshot state ---
