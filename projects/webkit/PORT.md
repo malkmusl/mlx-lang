@@ -1128,7 +1128,12 @@ What WebKit has for compositing, and what the port takes:
   where the driver has no such extension), and a copy on ANGLE's queue
   (under eglLockVulkanQueueANGLE, between glReleaseTexturesANGLE and
   glAcquireTexturesANGLE) writes the frame into it: no read back, no swap
-  and no copy on the processor. On a CPU's device (lavapipe, llvmpipe,
+  and no copy on the processor. Of a frame whose damage is known only the
+  damage is copied, each pixel once (`presentedOnce`: the damage of the
+  frames since the last one taken is a region, more than eight pieces of
+  it their bounds; given as it came, two frames' overlapping damage made
+  our driver copy 22 to 28 MB for a frame of a news page that scrolls in a
+  window of 13.8 MB, and 13.8 since). On a CPU's device (lavapipe, llvmpipe,
   SwiftShader) frames are read back by default, since there the copy is
   the processor's too and the take waits for the frame's drawing, which
   the asynchronous read leaves to the device's threads (on lavapipe the

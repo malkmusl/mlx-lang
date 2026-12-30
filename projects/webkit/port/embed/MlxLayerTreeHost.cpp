@@ -653,6 +653,32 @@ public:
     // the window's buffer) by the GPU, of it only RECTS when there are any
     // (PIXELS holds the rest); false when it cannot (the caller reads it
     // instead, if the frame holds).
+    // The damage of the frames since the last one taken, each pixel once:
+    // two frames' damage overlaps (a page that scrolls: all of the page's
+    // part in each), and the card copied every rectangle given, a row at
+    // a time, up to 1.7 times the window's bytes for a frame of bild.de
+    // while it scrolls. More than eight pieces are their bounds: a piece
+    // more is a packet more for each of its rows.
+    static Vector<IntRect> presentedOnce(const Vector<IntRect>& rects, int width, int height)
+    {
+        SkRegion region;
+        for (auto rect : rects) {
+            rect.intersect(IntRect(0, 0, width, height));
+            if (!rect.isEmpty())
+                region.op(SkIRect::MakeXYWH(rect.x(), rect.y(), rect.width(), rect.height()), SkRegion::kUnion_Op);
+        }
+        Vector<IntRect> once;
+        if (region.isEmpty())
+            return once;
+        for (SkRegion::Iterator piece(region); !piece.done(); piece.next())
+            once.append(IntRect(piece.rect().x(), piece.rect().y(), piece.rect().width(), piece.rect().height()));
+        if (once.size() > 8) {
+            auto bounds = region.getBounds();
+            once = { IntRect(bounds.x(), bounds.y(), bounds.width(), bounds.height()) };
+        }
+        return once;
+    }
+
     bool present(uint32_t* pixels, int width, int height, int stride, const Vector<IntRect>& rects)
     {
         if (!presenter || presentImage == EGL_NO_IMAGE_KHR || !color)
@@ -672,11 +698,8 @@ public:
         width = std::min(width, size.width());
         height = std::min(height, size.height());
         Vector<int, 128> rectangles;
-        for (auto rect : rects) {
-            rect.intersect(IntRect(0, 0, width, height));
-            if (!rect.isEmpty())
-                rectangles.appendList({ rect.x(), rect.y(), rect.width(), rect.height() });
-        }
+        for (auto& rect : presentedOnce(rects, width, height))
+            rectangles.appendList({ rect.x(), rect.y(), rect.width(), rect.height() });
         int copied = mlxVulkanPresenterCopy(presenter, layout, &after, pixels, width, height, stride, rectangles.span().data(), static_cast<int>(rectangles.size() / 4), lock, unlock, eglDisplay);
         auto t2 = MonotonicTime::now();
         GLenum acquired = after;
