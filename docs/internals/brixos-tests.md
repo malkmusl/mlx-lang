@@ -320,7 +320,8 @@ kernel unpacks only the chunks that are read or run.
   child's end, a signal, an alert, a resume, a continue, a change of a
   child's group and of how a program takes its events make ready, that it
   is that one alone, and that the scheduler's passes visit nobody
-  who waits.
+  who waits; and that a signal's handler leaves the registers of a
+  thread that is in no call as they were, and has its own sleeps.
 - `tests/932_kernel_word_calls_runtime.mlx` brings programs of its own to
   that machine, whose threads use words of memory as the C library and
   std do: two locks, one lock that is handed over, words that count up,
