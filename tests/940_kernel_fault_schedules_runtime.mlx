@@ -1,0 +1,428 @@
+// A page fault made without the kernel's one lock against the kernel's
+// holder, schedule by schedule (docs/internals/threads/FAULTS.md, rules
+// 3 and 6, and section 11): each in the one order that goes wrong where
+// its rule is taken out, which the tests with threads as processors
+// (931, 939) meet only by chance. Built for the host
+// (tests/run_std_modules.sh's kernel_memory).
+//
+// Two processors and one thread of the host: processor 1 begins a fault
+// in a process's memory (its hand taken, its mark set, the end of what
+// holds the address read) and stands there. Processor 0 takes the kernel
+// and makes a call on the same memory. The call's claim waits for the
+// mark, and in that wait (the processor's pause, which the host is asked
+// for) processor 1 goes on: it makes its pages, takes its mark away, is
+// back in the program and writes a byte to each page it made. Then the
+// call goes on. Where a call does not wait, processor 1 ends its fault
+// after the call instead, and the checks are the same: they ask what the
+// memory is in the end, not who waited.
+//
+// - a page the kernel makes for a call (Process.prepare for a write and
+//   for a read, prepareRead) and a fault made with the lock
+//   (Process.fault) beside a first touch of the same page: the page is
+//   one, it says what its thread wrote, and the space counts what a walk
+//   over its tables finds (a call that looked at the entry before its
+//   claim and mapped a page after it would put a second page over the
+//   first: the thread's byte gone, a frame in no table);
+// - memory_unmap beside a first touch in the mapping: no page under a
+//   mapping that is gone, every frame back;
+// - the break lowered beside a first touch above its new end: no page
+//   past the break;
+// - a branch beside a first touch in the parent: what the parent writes
+//   after the branch the child never reads, in a page that was there
+//   before the branch and in the one made beside it; the child's page
+//   says what was written before the branch or is not there;
+// - a third space claimed in one hold (the word says every space by
+//   then) waits for that space's marks as the first did;
+// - every call above waited for the mark; no writer forgot its claim;
+//   after all of it every frame is free again.
+// Exits 13.
+const std = @import("std")
+const crash = @import("std.crash")
+const layout = @import("../projects/brix/layout.mlx")
+const memory = @import("../projects/brix/kernel/memory.mlx")
+const process = @import("../projects/brix/kernel/process.mlx")
+const scheduler = @import("../projects/brix/kernel/scheduler.mlx")
+const console = @import("../projects/brix/kernel/console.mlx")
+const cpu = @import("../projects/brix/kernel/cpu.mlx")
+const smp = @import("../projects/brix/kernel/smp.mlx")
+const vfs = @import("../projects/brix/kernel/vfs.mlx")
+const objects = @import("../projects/brix/kernel/memoryobjects.mlx")
+const Bytes = @import("../projects/brix/kernel/bytes.mlx").Bytes
+const Process = process.Process
+const Space = memory.Space
+const Page = memory.Page
+const linux = std.os.linux
+
+const VIEW: usize = 0x100000000000
+const END: usize = 160 * 1024 * 1024
+const APIC: usize = VIEW + 0xFEE00000
+const P: usize = Page.SIZE
+const CPUS: usize = 2
+const HAND: usize = 19
+// A mapping of 64 pages at a place of the test's own, and the break.
+const AT: usize = Process.MMAP_BASE + 64 * 1024 * 1024
+const PAGES: usize = 64
+const BREAK: usize = 0x10000000
+// What the thread writes to a page it touched first, what it writes
+// after a branch, and what a page that was there before says.
+const FIRST: u8 = 0xAB
+const LATER: u8 = 0xCD
+const OLD: u8 = 0x11
+
+fn say(text: []const u8) -> void { _ = std.io.writeAll(std.io.stdout(), text) }
+
+var mine: usize = 0
+var cr3: [CPUS]usize = undefined
+
+// The fault processor 1 is in: where, the end of what holds the address
+// as it read it, its hand, and whether it still stands there.
+var at: usize = 0
+var end: usize = 0
+var hand: [HAND]usize = undefined
+var left: usize = 0
+var standing: bool = false
+var space: Space = undefined
+// How many calls waited for the mark.
+var waited: usize = 0
+
+fn one(op: usize, a1: usize) -> isize {
+    if op == layout.Op.CPU_ID { return @intCast(isize, mine) }
+    if op == layout.Op.READ_CR3 { return @bitCast(isize, cr3[mine]) }
+    if op == layout.Op.WRITE_CR3 {
+        cr3[mine] = a1 & 0x7FFFFFFFFFFFFFFF
+    } else if op == layout.Op.INB {
+        return 0xFF
+    } else if op == layout.Op.PAUSE {
+        // (A wait of processor 0: processor 1 goes on meanwhile.)
+        if standing && mine == 0 {
+            waited += 1
+            goesOn()
+        }
+    }
+    return 0
+}
+
+fn two(op: usize, a1: usize, a2: usize) -> isize { return 0 }
+
+fn frames() -> *memory.Frames { return memory.allFrames() }
+
+fn byteOf(frame: usize) -> *u8 { return unsafe { @ptrFromInt(*u8, layout.Memory.virtual(frame)) } }
+
+// Processor 1 begins a fault at `address` of `p`, whose memory there
+// ends at `to`: faults.mlx's steps up to the mark.
+fn begins(p: *Process, address: usize, to: usize) -> bool {
+    mine = 1
+    left = frames().handTake(1, &hand, HAND)
+    const marked = left == HAND && memory.markFor(1, &p.*.loaded)
+    mine = 0
+    at = address
+    end = to
+    space = p.*.space
+    standing = marked
+    return marked
+}
+
+// ... and goes on: its pages made, its mark taken away, its hand given
+// back; and the thread, back in its program, writes each page it made.
+fn goesOn() -> void {
+    const was = mine
+    mine = 1
+    const count = space.makeUnlocked(at, end, Process.FAULT_AROUND, true, &hand, &left)
+    memory.unmark(1)
+    frames().handGive(1, &hand, left)
+    if count == Space.THERE {
+        // (Another made the page: the thread writes it all the same.)
+        byteOf(space.pageEntry(at) & Page.ADDRESS).* = FIRST
+    } else if count != 0 {
+        var k: usize = 0
+        while k < count {
+            byteOf(space.pageEntry(Page.down(at) + k * P) & Page.ADDRESS).* = FIRST
+            k += 1
+        }
+    }
+    standing = false
+    mine = was
+}
+
+// How many pages of [from, to) of `s` are there.
+fn there(s: Space, from: usize, to: usize) -> usize {
+    var count: usize = 0
+    var page = from
+    while page < to {
+        if s.pageEntry(page) & Page.PRESENT != 0 { count += 1 }
+        page += P
+    }
+    return count
+}
+
+// A process with a space both processors have loaded.
+fn begin() -> ?*Process {
+    const made = scheduler.processes().create(1)
+    if made == null { return null }
+    const p = made.?
+    p.*.space = Space.create()
+    if !p.*.space.isValid() { return null }
+    p.*.breakStart = BREAK
+    p.*.breakEnd = BREAK
+    mine = 1
+    _ = p.*.space.activate(&p.*.loaded)
+    mine = 0
+    _ = p.*.space.activate(&p.*.loaded)
+    return p
+}
+
+fn ends(p: *Process) -> void {
+    mine = 1
+    _ = Space.leave(1)
+    mine = 0
+    _ = Space.leave(0)
+    smp.lock(0)
+    p.releaseMemory()
+    scheduler.processes().discard(p)
+    smp.unlockToUser()
+}
+
+fn maps(p: *Process) -> bool {
+    smp.lock(0)
+    const start = p.mmapAt(AT, PAGES * P, true, false)
+    smp.unlockToUser()
+    return start == @bitCast(isize, AT)
+}
+
+fn unmaps(p: *Process) -> bool {
+    smp.lock(0)
+    const result = p.munmap(AT, PAGES * P)
+    smp.unlockToUser()
+    return result == 0
+}
+
+// The kernel makes a page (`how`: prepare for a write, prepareRead, a
+// fault with the lock, prepare for a read) that processor 1 touches
+// first.
+fn made(p: *Process, how: usize, base: usize) -> u8 {
+    if !maps(p) { return 1 }
+    const page = AT + 5 * P
+    if !begins(p, page + 7, AT + PAGES * P) { return 2 }
+    smp.lock(0)
+    var ok = false
+    if how == 0 {
+        ok = p.prepare(page + 3, 1, true)
+    } else if how == 1 {
+        ok = p.prepareRead(page + 3, 8, 8)
+    } else if how == 2 {
+        ok = p.fault(page + 3, true, true)
+    } else {
+        ok = p.prepare(page + 3, 1, false)
+    }
+    smp.unlockToUser()
+    if standing { goesOn() }
+    if !ok { return 3 }
+    // The page is one, and says what its thread wrote.
+    const e = p.*.space.pageEntry(page)
+    if e & Page.PRESENT == 0 || byteOf(e & Page.ADDRESS).* != FIRST { return 4 }
+    // The space counts what a walk finds, and each of those frames once.
+    const count = there(p.*.space, AT, AT + PAGES * P)
+    if p.*.space.holds().own != count * P { return 5 }
+    if frames().holderCount(e & Page.ADDRESS) != 1 { return 6 }
+    if !unmaps(p) || p.*.space.holds().own != 0 { return 7 }
+    // (A page put over another leaves the first one's frame in no table.)
+    if frames().freeBytes() != base { return 8 }
+    return 0
+}
+
+// memory_unmap beside a first touch in the mapping.
+fn unmapped(p: *Process, base: usize) -> u8 {
+    if !maps(p) { return 1 }
+    if !begins(p, AT + 9 * P, AT + PAGES * P) { return 2 }
+    if !unmaps(p) { return 3 }
+    if standing { goesOn() }
+    if there(p.*.space, AT, AT + PAGES * P) != 0 { return 4 }
+    if p.*.space.holds().own != 0 { return 5 }
+    if frames().freeBytes() != base { return 6 }
+    return 0
+}
+
+// The break lowered beside a first touch above its new end.
+fn lowered(p: *Process, base: usize) -> u8 {
+    smp.lock(0)
+    const high = p.brk(BREAK + 32 * P)
+    smp.unlockToUser()
+    if high != BREAK + 32 * P { return 1 }
+    if !begins(p, BREAK + 8 * P, p.*.breakEnd) { return 2 }
+    smp.lock(0)
+    const low = p.brk(BREAK + 4 * P)
+    smp.unlockToUser()
+    if standing { goesOn() }
+    if low != BREAK + 4 * P { return 3 }
+    if there(p.*.space, BREAK + 4 * P, BREAK + 32 * P) != 0 { return 4 }
+    if p.*.space.holds().own != there(p.*.space, BREAK, BREAK + 4 * P) * P { return 5 }
+    smp.lock(0)
+    _ = p.brk(BREAK)
+    smp.unlockToUser()
+    if p.*.space.holds().own != 0 || frames().freeBytes() != base { return 6 }
+    return 0
+}
+
+// The thread of `p` writes `value` to the page at `address` (a fault
+// with the lock where the page may not be written as it is).
+fn writes(p: *Process, address: usize, value: u8) -> bool {
+    var e = p.*.space.pageEntry(address)
+    if e & Page.PRESENT == 0 || e & Page.WRITABLE == 0 {
+        smp.lock(0)
+        const ok = p.fault(address, true, true)
+        smp.unlockToUser()
+        if !ok { return false }
+        e = p.*.space.pageEntry(address)
+    }
+    if e & Page.PRESENT == 0 || e & Page.WRITABLE == 0 { return false }
+    byteOf(e & Page.ADDRESS).* = value
+    return true
+}
+
+// A branch beside a first touch in the parent.
+fn branched(p: *Process, base: usize) -> u8 {
+    if !maps(p) { return 1 }
+    const old = AT + 40 * P
+    const fresh = AT + 5 * P
+    if !writes(p, old, OLD) { return 2 }
+    if !begins(p, fresh, AT + 16 * P) { return 3 }
+    const child = scheduler.processes().create(p.*.pid)
+    if child == null { return 4 }
+    const c = child.?
+    smp.lock(0)
+    const ok = c.forkFrom(p)
+    smp.unlockToUser()
+    if standing { goesOn() }
+    if !ok { return 5 }
+    // The parent writes both pages after the branch.
+    if !writes(p, old, LATER) || !writes(p, fresh, LATER) { return 6 }
+    // The child: the old page as it was; the fresh one as it was before
+    // the branch (the thread's first byte) or not there.
+    const was = c.*.space.pageEntry(old)
+    if was & Page.PRESENT == 0 || byteOf(was & Page.ADDRESS).* != OLD { return 7 }
+    const beside = c.*.space.pageEntry(fresh)
+    if beside & Page.PRESENT != 0 && byteOf(beside & Page.ADDRESS).* != FIRST { return 8 }
+    if beside & Page.PRESENT != 0 && beside & Page.ADDRESS == p.*.space.pageEntry(fresh) & Page.ADDRESS { return 9 }
+    // And the parent reads its own.
+    if byteOf(p.*.space.pageEntry(old) & Page.ADDRESS).* != LATER || byteOf(p.*.space.pageEntry(fresh) & Page.ADDRESS).* != LATER { return 10 }
+    smp.lock(0)
+    c.releaseMemory()
+    scheduler.processes().discard(c)
+    smp.unlockToUser()
+    if !unmaps(p) || p.*.space.holds().own != 0 { return 11 }
+    if frames().freeBytes() != base { return 12 }
+    return 0
+}
+
+// A third space claimed in one hold.
+fn third(p: *Process, q: *Process, r: *Process, base: usize) -> u8 {
+    if !maps(p) { return 1 }
+    if !begins(p, AT + 9 * P, AT + PAGES * P) { return 2 }
+    smp.lock(0)
+    q.claim()
+    r.claim()
+    // (The word says every space now. The call on `p` comes third.)
+    const result = p.munmap(AT, PAGES * P)
+    smp.unlockToUser()
+    if standing { goesOn() }
+    if result != 0 { return 3 }
+    if there(p.*.space, AT, AT + PAGES * P) != 0 || p.*.space.holds().own != 0 { return 4 }
+    if frames().freeBytes() != base { return 5 }
+    return 0
+}
+
+pub fn main() -> u8 {
+    const result = checks()
+    _ = unsafe { linux.syscall1(231, @intCast(usize, result)) }
+    return result
+}
+
+fn checks() -> u8 {
+    if layout.Memory.KERNEL_VIRTUAL != VIEW {
+        say("tests/run_std_modules.sh builds this test, with the kernel's view of memory at 0x100000000000\n")
+        return 1
+    }
+    if unsafe { linux.mmap(VIEW, END, 3, 0x2 | 0x20 | 0x4000 | 0x100000, -1, 0) } != @bitCast(isize, VIEW) { return 2 }
+    if unsafe { linux.mmap(APIC, P, 3, 0x2 | 0x20 | 0x100000, -1, 0) } != @bitCast(isize, APIC) { return 3 }
+    _ = crash.install()
+    cpu.host1 = one
+    cpu.host2 = two
+    const info = Bytes.pointer(layout.Blob.virtual(layout.Blob.BOOT_INFO))
+    const none = Bytes.pointer(layout.Memory.virtual(layout.Memory.FREE))
+    const magic = "BRIXFS03"
+    var k: usize = 0
+    while k < 8 {
+        none[k] = magic[k]
+        k += 1
+    }
+    Bytes.write64(none, 8, 0)
+    Bytes.write64(info, layout.Info.ARCHIVE_PHYS, layout.Memory.FREE)
+    Bytes.write64(info, layout.Info.ARCHIVE_SIZE, P)
+    Bytes.write64(info, layout.Info.FREE_PHYS, layout.Memory.FREE + P)
+    Bytes.write64(info, layout.Info.MBI, 0)
+    memory.allFrames().init()
+    k = 0
+    while k < CPUS {
+        cr3[k] = layout.Memory.BLOB + layout.Blob.PML4
+        k += 1
+    }
+    _ = console.logOnly(true)
+    vfs.fileSystem().init()
+    smp.processors().*.running = CPUS
+    smp.processors().*.usable = false
+    smp.armFlush()
+    scheduler.processes().init()
+    objects.table().init()
+    mine = 0
+    memory.withKernel = 0
+    const before = frames().freeBytes()
+    const first = begin()
+    const second = begin()
+    const last = begin()
+    if first == null || second == null || last == null { return 4 }
+    const p = first.?
+    // (Both processors are in the first one's memory; nobody is in the
+    // other two's.)
+    mine = 1
+    _ = p.*.space.activate(&p.*.loaded)
+    mine = 0
+    _ = p.*.space.activate(&p.*.loaded)
+    memory.claimsChecked = true
+    // (The tables of the mapping's place and of the break are made
+    // once, and stay the space's: what is free is counted from here.)
+    if !maps(p) || !writes(p, AT, OLD) || !unmaps(p) { return 5 }
+    smp.lock(0)
+    const up = p.brk(BREAK + P)
+    smp.unlockToUser()
+    if up != BREAK + P || !writes(p, BREAK, OLD) { return 6 }
+    smp.lock(0)
+    _ = p.brk(BREAK)
+    smp.unlockToUser()
+    const base = frames().freeBytes()
+    var how: usize = 0
+    while how < 4 {
+        const r = made(p, how, base)
+        if r != 0 { return @intCast(u8, 10 + 10 * how) + r }
+        how += 1
+    }
+    var result = unmapped(p, base)
+    if result != 0 { return 50 + result }
+    result = lowered(p, base)
+    if result != 0 { return 60 + result }
+    result = branched(p, base)
+    if result != 0 { return 70 + result }
+    result = third(p, second.?, last.?, base)
+    if result != 0 { return 90 + result }
+    // Every call waited for the mark (four pages made, an unmap, the
+    // break, a branch, the third space).
+    if waited != 8 { return 100 }
+    if memory.forgottenClaims() != 0 { return 101 }
+    if memory.markWrong(0) || memory.markWrong(1) || !memory.stocksGood() { return 102 }
+    memory.claimsChecked = false
+    ends(p)
+    ends(second.?)
+    ends(last.?)
+    if frames().freeBytes() != before { return 103 }
+    say("a call's page, an unmap, the break and a branch beside a first touch: one page, its thread's bytes, nothing under a mapping that is gone, nothing of the parent's later writes in the child; every call waited for the mark\n")
+    return 13
+}
