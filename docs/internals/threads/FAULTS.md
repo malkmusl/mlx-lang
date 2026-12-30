@@ -1,0 +1,750 @@
+# Page faults without the kernel's one lock
+
+A design, with its measurements and its models; no kernel code is
+changed by it. It answers the second of the two weak places found on
+2026-12-30 (SMART-THREADS.md, "Phase C on brixOS": "faults do not grow"):
+a page fault is still made under the kernel's one lock (G, `smp.mlx`), so
+four threads that touch new pages manage fewer pages a second than one.
+The first weak place (one pair of threads on one word) is not this
+document's.
+
+What is wanted: (a) a program's fault on its own anonymous memory that is
+not there yet is made without G, in one process with several threads and
+in several processes at once; (b) the same for copy-on-write breaks and
+for pages of files that are in memory already, where that comes out
+simply and rightly; (c) frames are taken and given back without G, and a
+page is cleared under no lock. Everything rare goes the old way, with G,
+as `words.mlx`'s `Way.OLD` does.
+
+The aim, in the bench of 2026-12-30 (`touch`: threads that map 32 MiB
+each, write every page once and unmap): four threads at least 2.5 times
+the pages a second of one, the same for four processes, one thread not
+more than 3 percent slower than now, and a fault with one processor not
+above 9,170 instructions.
+
+Where this text says "measured", section 1 says how. Where it says
+"expected", nothing was built and nothing proves it.
+
+## 1. Where a fault's time goes today
+
+Measured on 2026-12-30 with the trunk's kernel (8684a62d7) and copies of
+it that read the time-stamp counter at eleven places of a fault and print
+the sums when `system_info` is asked (thrown away; the probes cost about
+fifteen instructions each where they stand). Two clocks:
+
+- **Instructions**: `tools/check_brix_passes.sh --runs 1`, whose QEMU
+  runs single-threaded under `-icount shift=0`, so the counter counts the
+  guest's instructions; its workload (every coreutils program, the native
+  calls' tests, two computations) at one processor, phase 0. The same run
+  every time, whatever the host does.
+- **QEMU's time**: the bench (`bench.py`, four processors on four of the
+  host's, MTTCG), the host's counter at 2.1 GHz. The host was shared with
+  other work (load 1 to 2.5, at times 10: those runs are not used).
+
+### 1.1 Instructions
+
+A fault of the workload, from user mode, 15,438 of them between two
+readings (the probes' kernel; the check says 9,579 for it, the trunk has
+9,170):
+
+| part | instructions |
+|---|---|
+| the entry up to G taken | 476 |
+| up to the fault's handling | 103 |
+| the handling (`Process.fault`) | 8,606 |
+| the way out up to the unlock | 522 |
+| the unlock | 168 |
+
+By kind: 2,252 of them (15 %) are first touches of anonymous memory and
+take 39,837 instructions each in `Process.fault`; the other 13,186 (a
+page of a packed file, a copy-on-write break, a page another thread made
+meanwhile) take 3,272 each. So the first touches are two thirds of all
+the instructions faults cost.
+
+A first touch's 39,837 instructions are: 193 to find what holds the
+address, 6,947 for the faulting page, 32,697 for the pages after it (up
+to `FAULT_AROUND`, 16, in all). A page made in a fault, over all 21,867
+of them: 4,423 to take a frame and clear it, 719 to map it (its tables'
+clearing included); by that a first touch makes seven or eight pages.
+**Of the 4,423, 4,201 are the clearing**: `Bytes.fill` copies a page of
+zeros with `rep movsb`, and under `-icount` that is one instruction a
+byte. So about four fifths of a first touch's instructions clear its
+pages, more with its tables.
+
+That is QEMU's way of counting, and of running: a real processor moves
+4 KiB in one fast string operation. But it is what the bound of 9,170 is
+made of. With the clearing as `rep stosq` (512 steps a page; one line of
+`bytes.mlx`, tried and thrown away) the same check says, one run each:
+
+| | trunk | `rep stosq` |
+|---|---|---|
+| a fault, one processor | 9,170 | 4,283 |
+| a fault, four processors | 10,326 | 5,412 |
+| a call, one processor | 3,850 | 3,786 |
+
+### 1.2 QEMU's time
+
+`touch` with one thread, the trunk with probes (85,700 and 86,600 pages a
+second; 89,300 without them): 5,460 faults a second of 16 pages each. A
+fault, in the host's cycles:
+
+| part | trunk | with `rep stosq` |
+|---|---|---|
+| the entry up to G taken | 2,600 to 7,000 | 1,860 |
+| up to the handling | 510 | 500 |
+| the handling | 339,600 | 84,100 |
+| of it: finding what holds the address | 1,000 | 850 |
+| of it: clearing, 16 pages | 302,600 | 45,700 |
+| of it: taking 16 frames off the list | 17,200 | 20,800 |
+| of it: mapping 16 pages | 11,200 | 9,700 |
+| the way out up to the unlock | 11,400 | 8,000 |
+| the unlock | 920 | 650 |
+| all of it, with G held | 359,000 | 95,200 |
+
+One `memory_unmap` of the 32 MiB holds G for 5.7 to 6.1 million cycles
+(13 a second on the trunk, 36 with `rep stosq`).
+
+So with one thread the kernel holds G for 93 % of the second on the
+trunk, and for 79 % (and the unmaps for 10 % more) with `rep stosq`. That
+is why four threads are no faster than one: with four, each fault waits
+496,000 cycles for G (measured, `rep stosq`). And 89 % of a fault's time
+under QEMU is the clearing byte by byte.
+
+The bench without probes, medians of three runs taken in turns (six
+figures for `touch`), pages a second:
+
+| | trunk | `rep stosq` |
+|---|---|---|
+| `touch`, 1 thread | 89,300 | 298,900 |
+| `touch`, 4 threads | 74,800 | 245,300 |
+| map, touch 64 pages, unmap; 1 thread | 84,700 | 251,500 |
+| the same, 4 threads | 60,600 | 173,900 |
+
+### 1.3 What follows
+
+1. **The clearing is the cost under QEMU and under `-icount`, and it is
+   QEMU's own.** `rep stosq` makes one thread 3.3 times as fast in the
+   bench and halves the fault's instructions; on a real processor a page
+   is cleared in a tenth of a microsecond either way, and which of the
+   two forms is faster there is not known (the owner's EPYC may prefer
+   words: before Zen 3 the byte form is not the fast one). It is step F0,
+   alone, and its gain is to be called QEMU's.
+2. **Nothing but leaving G makes four threads faster than one.** After F0
+   four threads are still at 0.82 of one.
+3. **The clearing has to be outside G and outside whatever a change of
+   the space waits for**: it is half of what is left.
+4. **Taking a frame costs as much as mapping it** (1,300 cycles each under
+   QEMU): the free list is threaded through the frames, so a frame is
+   read to take it and written to give it back. A list that does not
+   touch the frames it holds is worth its own step (4.5).
+5. **The way out** (8,000 cycles, 522 instructions: the passes over the
+   threads that end every entry with G) goes with G.
+6. What stays under G in the bench is `memory_map` and `memory_unmap`: a
+   tenth of one thread's second after F0, which bounds four threads at
+   about three times one (expected, by that share alone).
+
+## 2. Which faults leave the lock
+
+A fault is made without G when all of this holds, and goes the old way
+otherwise, before it has changed anything:
+
+- it comes from user mode, at an address of the program's half, and its
+  thread was told nothing (`Thread.notice` is 0);
+- the process has no change of its space that waits (`changeCount` is 0);
+- the page's entry is empty, and what holds the address is the break, the
+  stack or an anonymous region: a first touch, read or write; or the
+  entry is there and allows the access (another thread made the page
+  between the fault and now): nothing to do;
+- the space is not barred (4.1), and the processor has a cleared frame
+  for the page and for each table it might need.
+
+The old way, with G, as today: an address nothing holds, a write where
+writing is not allowed (the program's mistake: its report and its event
+are made where they are made now, 4.7); a page of a memory object, of a
+packed file, of a file; a held entry; a process with a change that waits;
+memory that is nearly out; and, until step F5, every copy-on-write break.
+
+## 3. Three shapes, and the one chosen
+
+What has to be guarded is the same in each: while a fault reads what
+holds an address and writes an entry, `memory_map`, `memory_unmap`, a
+protect, a branch, `process_replace`, the end of the process or a remap
+must not change the regions or the entries under it.
+
+**A lock for each space** (a small lock, `spin.mlx`'s, taken by a fault
+and by every change). Right by construction, and the fault's writes can
+stay plain stores. Against it: every fault of a process writes the one
+word, so its threads pass a cache line around twice a fault and wait for
+each other; a change that holds it long (a branch walks the whole space)
+has the faulting processors spin with their interrupts off; and a change
+has to give it back at each of its ends, where the bar that exists
+(`memory.bar`) ends by itself with the hold of G.
+
+**A sequence count, entries by compare-exchange.** A change counts before
+and after; a fault reads the count, reads the regions, writes its entry
+and reads the count again. Readers never wait and never write a shared
+word. Against it: a count alone cannot undo an entry. When the second
+read differs, the change may already have passed the page, the fault's
+entry is live, and another thread of the process may have a translation
+of it: taking it back is a change of its own, with a flush and a wait.
+And the regions are read while they are being written (a leaf frame may
+have been freed and handed out). It is the fastest for a change and the
+hardest to hold right. Not chosen: rightness first.
+
+**A lock for each page table.** It serialises faults on one table only,
+but it guards entries and not the regions, so one of the other two is
+needed besides; and an entry here changes in one word, which a
+compare-exchange does as well as a lock. Not chosen: it adds a lock and
+removes none.
+
+**Chosen: the first shape with its reading side split by processor.**
+Each processor has a *mark*: the space it is making a fault in, without
+G. A change *claims* the space: it sets the bar that is there already,
+then waits until no other processor's mark names the space. A fault sets
+its mark, then looks at the bar. Faults do not keep each other out (each
+writes its own mark, on its own cache line); what two of them could both
+write is one entry, and that is a compare-exchange from empty. It is
+what `memory.bar` already is for a processor that comes into a space
+without the kernel, used once more for one that is in it; a claim ends
+with the hold of G, as the bar does, with no second place to forget it;
+and nothing a fault did has ever to be undone.
+
+## 4. The design
+
+### 4.1 The mark and the claim
+
+`marks[id]`, one word a processor on a line of its own: 0, or the address
+of the loaded set (`Process.loaded`) of the space the processor is making
+a fault in without G. The same name `barred` uses.
+
+**A fault without G** (processor `id`, interrupts off as in every entry):
+
+1. `marks[id]` is set to the space's set by a locked exchange;
+2. `barred` is read (after the exchange: one of the two sees the other).
+   When it names the set, or every space: the mark is cleared and the
+   fault goes the old way;
+3. from here to step 5 the regions, the break's bounds, `changeCount` and
+   every entry of the space are changed by nobody but faults like this
+   one. The fault reads and writes what section 4.2 says, waits for
+   nothing and takes no lock;
+4. its last write to the space is made;
+5. `marks[id]` is cleared.
+
+**A claim** (`Process.claim`, by G's holder, before its first write to a
+space in this hold; `memory.bar` and then the wait):
+
+1. `barred` is set (a locked exchange; it is the set already, or every
+   space, when this hold claimed before);
+2. for every processor of the loaded set but this one: while its mark
+   names the set, the flushes asked of this processor are answered
+   (`flushes.attend`) and it looks again.
+
+The bar is taken away where it is today: when G is let go (`letGo`). A
+hold that lets G go in its middle (a chunk unpacked on the way out)
+claims again afterwards.
+
+Who has to claim: G's holder before it writes a region, the break's
+bounds, an entry or a count of a space that a processor other than its
+own may be in. That is the old way of a fault, the kernel's own faults
+for a call (`prepare`, `prepareRead`, `prepareString`: where they make a
+page or make one the process's own), `memory_map`, `memory_unmap`, the
+fixed and the file mappings, reserve and unreserve, `brk`, a drop of
+pages, a branch (the parent's space), `spreadObjectPage` (another
+process's space), a card's mappings (`Process.mapPage`). The calls that
+begin a change today (`beginChange`, `narrowed`, `breakForThread`:
+`reaches`) already set the bar for a process with several threads; the
+claim is that, for every process, and the wait. A space that no thread
+runs in yet (a branch's child, a new program's space before it is the
+process's) is its builder's alone and needs none.
+
+After its claim the old way reads the entry again: a fault may have made
+the page between the walk and the claim.
+
+`changeCount` is the one thing a fault reads that is written without a
+claim (the changes' reaping, also from the first processor's tick). It
+is enough that it becomes 0 only after the change's last write to the
+space, which is how `Process.finish` is written; a fault that reads it
+as not 0 goes the old way.
+
+What a claim costs: two atomic writes of one word a hold that claims,
+and the loaded set read. A process with one thread has nobody else in
+its set: no mark is looked at.
+
+**Model**: `probes/faults/mark.mlx` (section 6).
+
+### 4.2 The fault, step by step, and what another thread may see
+
+Before the mark (no lock of the space, nothing of it read):
+
+- **The hand.** The processor takes up to 19 cleared frames out of its
+  stock into an array of its own (16 pages and a table of each of the
+  three levels), clearing first what the stock has not cleared (4.5).
+  With fewer than four the fault goes the old way. Other processors see
+  nothing: the frames are in no table.
+
+Under the mark:
+
+- `changeCount` not 0: unmark, the old way.
+- The entry is read (the walk `Space.slotOf` makes). There and allowing
+  the access: unmark, done. There and not allowing it, or held: unmark,
+  the old way.
+- What holds the address is found (the break, the stack, `regions.find`).
+  Nothing, or not anonymous memory: unmark, the old way.
+- **Tables.** For each level that is not there: a frame of the hand, and
+  the entry above written by compare-exchange from empty. Lost: the frame
+  stays in the hand (it is still clear) and the winner's table is used.
+  What another processor's walk sees: no entry, or an entry to a table
+  that is all zero.
+- **Pages.** The faulting page, then the pages after it while they are in
+  what holds the address, in the same page table, empty, fewer than
+  `FAULT_AROUND` and the hand has a frame: each entry written by
+  compare-exchange from empty to the frame, present, writable, the
+  program's. The faulting page lost: another thread made it, done (if
+  what is there does not allow the access, the access faults again and
+  that fault finds it). A later page lost: the run ends there. What a
+  thread in user mode sees: no page, or a page of zeros; never a frame as
+  its last holder left it, because every frame in the hand was cleared
+  before the mark. No processor holds a translation for an entry that was
+  empty (a processor keeps none for an entry that is not present), so
+  nothing is flushed, with tags or without.
+- **The count.** The space's count of its own pages gets what was made,
+  in one atomic add (4.6).
+- Unmark.
+
+After the mark: what is left of the hand goes back to the stock, as
+cleared frames; the fault is counted for its processor; back to user
+mode (`smp.backToUser`), without the way out's passes.
+
+The run ends with the page table (today it goes on into the next one):
+so a fault needs three tables at most, and a mapping gets one fault more
+for every 2 MiB.
+
+### 4.3 Two faults at once
+
+On one page: both find the entry empty, both compare-exchange; one
+wins, the other keeps its frame, which nobody saw. Both threads go on
+with the same page.
+
+On pages of one table that is not there: both make a table; one's entry
+above wins, the other keeps its frame and writes its page into the
+winner's table. Without the compare-exchange the second table would
+replace the first, and with it the first thread's page, after that
+thread may have written to it.
+
+A fault with G (the old way) against a fault without: the first claims,
+so it either waits for the second's mark or the second sees the bar.
+
+**Model**: `probes/faults/table.mlx`.
+
+### 4.4 A table freed while somebody walks it
+
+Does not happen, by a rule that is there: page tables are freed in one
+place, `Space.destroy`, and that runs when the loaded set has no
+processor but the caller (`Scheduler.settle`, `Process.awaitLeft`). A
+processor that makes a fault has the space loaded, so it is in the set
+from before the fault to after it. `awaitLeft` is called only when no
+thread of the process is on another processor; a fault is always a
+running thread's, so no processor is waited for that is itself waiting.
+
+### 4.5 Frames
+
+Today: one list threaded through the frames, the never-used rest of the
+spans, a `u16` of holders a frame, all under G.
+
+**Stocks.** Each processor has a stock: a small lock (S), up to 64 frames
+as they came (`dirty`), up to 24 cleared (`clean`). A cleared frame is all
+zero and has been in no table and under no pointer of the kernel since.
+Taking and giving go to the processor's own stock, under its S, with or
+without G.
+
+**The list.** One lock (L) for the frames in no stock: batches of up to
+32, and the spans' rest. A batch's first frame holds the addresses of the
+others and the next batch; the others are not touched. A stock that is
+empty takes one batch (or the next 32 frames of the spans); a stock that
+is full gives one. So a frame is not read to be taken nor written to be
+given back, and L is held for one batch's link, not for 32 frames.
+
+**Clearing** is made by the processor that will use the frame, on frames
+that are in its hand, under no lock, before the mark.
+
+**Bounds.** 88 frames (352 KiB) a processor in its stock, 19 in its hand
+for the length of a fault.
+
+**Memory out.** Who finds its stock and the list empty takes from the
+other processors' stocks, each under its S (it holds none of its own
+meanwhile), and looks again when a batch moved since it began (a count
+of moves, under L). It says "out" only after a look at all of them in
+which nothing moved. What it cannot reach are the frames in other
+processors' hands: up to 19 each, for some microseconds. So an
+allocation can fail while a few frames are on their way into pages or
+back; the fault then goes the old way and gets the answer every caller
+gets today when memory is out. Said plainly: the kernel has no more to
+give then than now, and a little less for a moment.
+
+**The counts of holders** become atomic: one more by a compare-exchange
+that refuses at the most, one less by an atomic subtraction whose result
+says whether the frame is free. A frame's holders change from two sides
+as soon as two spaces that share it are changed on two processors, only
+one of which can have G.
+
+**Free memory** (`system_info`, Pulsar, a volume's trim): the spans' rest,
+the list's frames and every stock's, read under L. A batch moves between
+a stock and the list under both locks, S first, so it is never in
+neither. Frames in a hand count as taken. With nothing running the
+figure is exact, as the tests that compare it before and after need.
+
+**Unchanged for their callers**: `allocate` (a cleared frame: one of the
+stock's, else one cleared now), `allocateUnzeroed`, `allocateContiguous`
+(from the spans, under L), `reclaim` (a page of the boot archive joins
+the caller's stock), `share`, `free`, `holderCount`.
+
+**Model**: `probes/faults/stock.mlx`, `probes/faults/holders.mlx`.
+
+### 4.6 Accounting
+
+- **A space's counts** (the words in its PML4, `Space.COUNTS`): a fault
+  without G adds once, atomically, under its mark; everybody else writes
+  them under a claim, as plain as now; they are read as single words.
+- **A process's limit**: there is none today. When there is one, it is a
+  compare-exchange on the same word before the entries are written, with
+  what was not used given back.
+- **The kernel's counters**: faults without G are counted by processor
+  (`counters.Each`, as the calls on words are): how many, how many found
+  their page there, how many a bar sent the old way, and their cycles
+  from the entry to the return. `counters.all().pageFaults` becomes the
+  sum. `system_info` gets the words, `sysinfo` a line, and the spec's
+  call 52 its text, in step F3.
+- **(P)**: "a fault's cost" in `tools/check_brix_passes.sh` is the cycles
+  G was held for faults by the number of such holds. After F3 the holds
+  are the rare faults alone, which cost more than the average did. The
+  figure to hold is all faults' cycles by all faults; the script and its
+  record are the owner's, and F3 says what to change.
+
+### 4.7 A fault that is the program's mistake
+
+It goes the old way before anything was written: the address nothing
+holds and the write that is not allowed are both found before the first
+compare-exchange. The fault's address (CR2) is as it was: the path takes
+no fault of its own (it reaches memory through the kernel's view only;
+one would stop the kernel as any fault without G does). So the crash
+report, the event and the signal are made by the code that makes them
+now, from the same frame.
+
+### 4.8 What is not touched
+
+Chunks of packed files (claimed, unpacked on the way out, slept for), the
+archive's reclaim, memory objects, files' pages, held entries and the
+changes, tagged translations: all on the old way. The thread table is not
+read or written by a fault without G (its thread stays the running one of
+its processor), so its audit and that audit's cost are what they are.
+
+### 4.9 The order of the locks
+
+G, B (a word's bucket), H (the deadline heap), Q (the ready queue), **S
+(a stock: never two at once), L (the frames' list)**, a processor's
+ranges to flush last. S and L are held for a few words and wait for
+nothing but, under S, for L.
+
+The mark is no lock: nobody but G's holder waits for it, and a marked
+processor waits for nothing.
+
+### 4.10 Can it stand still
+
+- **The claim's wait.** It waits for marks; a marked processor runs
+  straight to its unmark: no lock, no wait, interrupts off, and a fault
+  of its own would stop the kernel. So the wait ends, after at most one
+  marked stretch of each other processor.
+- **Flushes.** Who waits for a flush's answers (`smp.completeFlush`, with
+  G; `trap.mlx`'s `held`, without) waits for processors that answer in
+  every wait of theirs. The claim's wait answers; a fault without G waits
+  only for S and L, which answer (`spin.mlx`), and its marked stretch is
+  bounded. A fault holds nothing that an answer invalidates: it uses no
+  translation, and the tables and regions it has pointers into are kept
+  by the loaded set and by its mark, not by the flush.
+- **The bar.** A processor that comes into the space without the kernel
+  sees the bar and stays out, as today. More holds set the bar than
+  before (every claim, not only a threaded process's change).
+- **`awaitLeft`.** 4.4.
+- **The kernel's own fault inside G.** It is G's holder: it claims, its
+  own mark is never set (a fault without G clears its mark before it
+  asks for G).
+- **An interrupt in a fault.** There is none: interrupts are off from the
+  entry to the return; a non-maskable one is only noted.
+
+### 4.11 Interrupts off, for how long
+
+A fault without G: the clearing of as many frames as the fault before
+used (16 pages and at most 3 tables), the marked stretch (a region
+found, at most 3 and 16 compare-exchanges), and two or three short holds
+of S and L. That is what a fault does today with the interrupts off, less
+the wait for G and the way out's passes. A claim adds to its hold at most
+one marked stretch, without any clearing, of each other processor in the
+space.
+
+### 4.12 The audit
+
+Two cheap looks join the audit that `system_info` makes at most every
+`AUDIT_EVERY`: a processor whose mark names a set it is not in (the mark
+read, the set read, the mark read again: the same both times), and a
+stock above its bounds. The kernel says once "brixOS: the audit of the
+threads found" as for the others. And the functions that write a space
+(`Space.map`, `drop`, `dropRange`, ...) check, in the tests' kernel, that
+the caller holds G and that the space is barred or has no processor but
+the caller in its set: a writer that forgot its claim is a failed test,
+not a rare crash.
+
+### 4.13 Copy on write, and pages of files (b)
+
+**A copy-on-write break of a process alone in its space** (one thread,
+none still leaving, no tag kept elsewhere: what `Process.reaches` asks)
+comes out simply once frames are free of G: under the mark, the count of
+holders is read; at 1 the entry gets its write bit in place; else a
+frame of the hand is filled with the page's bytes, the entry is
+compare-exchanged to it, and the hold of the frame before is let go.
+Nobody else has a translation to drop. It is step F5. The count read as
+1 cannot grow: only a holder adds a hold, and the one holder is this
+entry, which is written under the mark (`holders.mlx`).
+
+**It stays under G for a process with several threads**: there the frame
+before must be kept until every other processor dropped its translation,
+which is a change with a slot, a number, interrupts and a wait
+(`Change.BREAK`), and all of that is G's.
+
+**Pages of packed files and of files stay under G**, also when they are
+in memory already. Not because of the entry: because finding the frame
+reads the archive's store or the file tree's tables, which G guards and
+which change under it (a chunk published, a file cut or written), and
+either can end in a sleep or an unpacking. They are most faults by count
+(13,186 of 15,438 in the workload of 1.1) but a third of the
+instructions, and nothing was measured that says they hold G long with
+several processors. They are named as a later step, not designed here.
+
+## 5. The rules, and where each is held
+
+1. **Mark, then bar.** A fault without G sets its mark by a locked
+   instruction and reads `barred` after it. (The new `faults.mlx`.)
+2. **Bar, then marks.** A claim sets `barred` by a locked instruction and
+   reads the marks after it. (`Process.claim`, `memory.bar`.)
+3. **A claim waits** until no other processor's mark names the space.
+4. **The mark is cleared last**: after the fault's last write to the
+   space; and before a fault asks for G.
+5. **Under G a space is written only after a claim** (or by its builder,
+   before any thread runs in it), and the old way reads the entry again
+   after its claim.
+6. **Without G an entry is written only by compare-exchange from empty**,
+   and only under the processor's mark.
+7. **`changeCount` becomes 0 after the change's last write**
+   (`Process.finish`), and a fault that reads it not 0 goes the old way.
+8. **Cleared before linked**: a table before the entry above names it, a
+   page's frame before its entry is written; both before the mark.
+9. **The loser keeps its frame** and gives it back.
+10. **Tables are freed with the space, and the space when its loaded set
+    is empty** (`Space.destroy`: as it is).
+11. **A fault that cannot be made goes the old way before it wrote
+    anything**; whatever it wrote is right for the space.
+12. **Holders change atomically**, and the last one's subtraction frees.
+13. **A batch moves under S and L**, S first; free memory is counted
+    under L.
+14. **"Out" only after a look at the list and every stock in which no
+    batch moved.**
+15. **Order**: G, B, H, Q, S, L, ranges; a marked processor takes no lock.
+16. **A claim ends with the hold of G** and is made again after G was
+    let go.
+
+## 6. The models
+
+`probes/faults/`, built and run by `probes/faults/run.sh` as
+`probes/g4/run.sh` runs gate G4's: each is a small machine of processors
+whose every interleaving is explored (the explorer is G4's, word for
+word), with the rules as proposed and with each rule taken away. A model
+passes, and exits 13, when the first shows nothing and every other is
+caught. Run on 2026-12-30: all four pass, in under a second together.
+The memory model is sequential consistency; an order that a store buffer
+could break is the variant with the two steps the other way round.
+
+**`mark.mlx`**: a change (an unmap, then a map at the same place) against
+two faults of one page.
+
+```
+every rule: states 799, depth 31, found nothing
+    (a claim waited for a mark in 216 steps tried)
+MARK_THEN_BAR off, one fault:  a page made under a mapping that is gone
+MARK_THEN_BAR off, two faults: an entry written over
+BAR_THEN_MARKS off:            a page made under a mapping that is gone
+WAIT_MARKS off:                a page made under a mapping that is gone
+UNMARK_LAST off, one fault:    a page made under a mapping that is gone
+UNMARK_LAST off, two faults:   an entry written over
+ENTRY_BY_CAS off:              an entry written over
+OLD_WAY_CLAIMS off:            an entry written over
+DIVERT_UNMARKS off:            a deadlock
+```
+
+"A page made under a mapping that is gone" is the page that would
+otherwise show its old bytes in the next mapping of the address.
+
+**`table.mlx`**: two faults on pages of one table that is not there, and
+a thread in user mode that reads both pages.
+
+```
+every rule: states 1539, depth 22, found nothing
+    (a fault found the other's table there in 171 steps tried)
+TABLE_BY_CAS off:        a thread's page is not where it touched it
+TABLE_CLEARED_FIRST off: a table read that was not cleared
+PAGE_CLEARED_FIRST off:  a page read that was not cleared
+LOSER_GIVES_BACK off:    a frame nobody has
+```
+
+**`stock.mlx`**: a processor gives a batch back, another wants a frame
+and has none, a third counts the free memory.
+
+```
+every rule: states 183, depth 18, found nothing
+    (B looked again in 10 steps tried)
+TAKES_ELSEWHERE off:                  memory said to be out with a frame free
+LOOKS_AGAIN off:                      memory said to be out with a frame free
+MOVE_UNDER_BOTH off, a frame wanted:  memory said to be out with a frame free
+MOVE_UNDER_BOTH off, the count:       free memory counted wrong
+COUNT_UNDER_LIST off:                 free memory counted wrong
+```
+
+**`holders.mlx`**: a copy-on-write break in one space against a branch
+and two ends in the other that shares the frame.
+
+```
+every rule: states 27, depth 6, found nothing
+    (P found the frame its own in place in 2 steps tried)
+DROP_ATOMIC off:  a frame freed that an entry names
+SHARE_ATOMIC off: a frame nobody names and nobody freed
+```
+
+The whole outputs, with the steps that lead to each fault, are the
+`.txt` files beside the models.
+
+**What the models do not cover**: more than two faults and one change at
+a time; the levels above the page table (the same step once more); a
+second space barred in the same hold; the clearing's bytes themselves;
+the frames in a hand when memory is out; anything of the old way but its
+claim and its one write. They are models of the rules, not of the code:
+the code is held to them by the tests of section 7.
+
+## 7. The steps
+
+Each is one commit that can be tested alone; none needs the next.
+
+**F0. A page is cleared by words.** `Bytes.fill`: zeros of 512 bytes and
+more by `rep stosq`. One function. Tests: the kernel's host tests (722,
+723, 925, 926, 930 to 936), `tools/check_brix.sh`, the bench. Its gain
+(1.1, 1.2) is QEMU's and `-icount`'s; on the owner's machine the two
+forms are to be timed once (a loop in a test program is enough), and the
+faster one kept. A page's copy (`copyWords`, `rep movsb` too: a
+copy-on-write break) is the same question and was not measured.
+
+**F1. Frames without G.** (a) The holders' counts atomic, and the list
+under L: no caller changes. (b) The stocks, the batches, the cleared
+part, taking elsewhere, free memory under L. Tests: a new host test of
+the frames alone (every frame handed out once; a stock's bounds; a batch
+out and in; taken elsewhere when the list is empty; "out" when all are
+gone and not before; free memory the same before and after any sequence;
+a cleared frame is zero); 722 (reclaim), 925, 930, 931 (the holders'
+audit), 904 and 907 (free memory compared at many places). The bench:
+`memory_unmap` no longer writes every frame; nothing else should move.
+
+**F2. The mark and the claim, with no fault that sets a mark.**
+`marks`, `Process.claim` at every writer of 4.1 (found with `mlx-codemap
+callers` of `Space.map`, `back`, `drop`, `dropRange`, `reapRange`,
+`breakAt`, `finishBreak`, `changed`, `allowWrite`, `write`, `zero`, of
+`Regions.insert`, `removeAt`, `moveStart`, `release`, and the writes of
+the break's bounds), the check of 4.12 in the tests' kernel, the audit's
+two looks. Behaviour is what it was: no mark is ever set. Tests: 930 to
+936, `tools/check_brix_waits.sh`, `check_brix_smp.sh`,
+`check_brix_threads.sh 4`; a planted writer without its claim fails the
+check; (P)'s call cost (two atomic writes more for a call that changes a
+space: to be said, not hidden).
+
+**F3. First touches of anonymous memory without G.** `faults.mlx` (the
+path of 4.2), asked by `trap.mlx` before it takes G, as `words.call` is;
+`Space`'s compare-exchange mapping; the counters, `sysinfo`'s line, the
+spec's call 52; what `check_brix_passes.sh` should count (4.6). Tests,
+as cases of `threadtest` run by `tools/check_brix_threads.sh` at 1, 2
+and 4 processors:
+
+- `touch`: N threads map and write their own pages; every page reads
+  zero before its first write; the process's count and the free memory
+  are what they were after the unmap;
+- `touch-one`: N threads touch the same pages at once; what one wrote
+  every other reads (one page, not two);
+- `touch-unmap`: threads touch pages while another maps, unmaps and maps
+  again beside them and over them, each page filled before it is given
+  back: a new mapping never shows what was written before;
+- `touch-branch`: faults while another thread branches; the child's copy
+  is whole;
+- `touch-end`: a process ended from outside while its threads fault; its
+  memory comes back;
+- four processes at once, each as `touch`.
+
+A host test of the path's steps: a mark set makes a claim wait; a bar
+sends the fault the old way with nothing written; the loser of each
+compare-exchange keeps its frame. And the lines that must never appear
+in a serial log, with the two of 4.12.
+
+The aim is tested here: `touch` with four threads against one, medians
+of several runs taken in turns with the trunk.
+
+**F5. A copy-on-write break of a process alone in its space** (4.13).
+Tests: a parent and a child that both write every shared page, four such
+pairs at once; 931's audit of the holders; free memory. To be built when
+F3's figures are in, and only if faults with G still show in them.
+
+Not a step of this plan: pages of packed files and files that are in
+memory (4.13).
+
+## 8. What is expected, what is not shown, what gets worse
+
+**Expected, not shown.** After F0 and F3 one thread's `touch` is faster
+than the trunk's (F0 alone: 3.3 times, QEMU's own; F3 takes off the lock,
+the way out's passes and the list's reads). Four threads: what stays
+under G in the bench is `memory_map` and `memory_unmap`, a tenth of one
+thread's second after F0 and less after F1 (no write a frame), which
+bounds four threads at about three times one. That is an estimate from
+shares measured on the trunk, under QEMU, on a shared host. Four
+processes: the same, without the claim's meeting (each process is alone
+in its space). A fault with one processor: 4,283 instructions after F0
+against the 9,170 to hold; F3 should lower it further (no lock, no way
+out), but the figure changes its meaning (4.6).
+
+**Not shown at all.** Anything on a real machine. Which form of clearing
+is faster there. Whether the stocks' and the list's sizes are right.
+Whether the space's counts, which lie in the PML4 beside the entry of
+the kernel's half, make a line that the faulting processors of one
+process pass around to a cost that shows (if so: the counts move to a
+line of their own).
+
+**What gets worse, or may.**
+
+- Every hold that changes a space sets and clears the bar, also for a
+  process with one thread: two atomic writes of a word all processors
+  read.
+- While a hold of G has a space claimed, the faults of its other threads
+  go the old way and wait for G. A threaded program that maps and unmaps
+  all the time, or that takes many faults of the old kind, has its first
+  touches behind G for those moments, as today always.
+- Up to 88 frames a processor rest in its stock, and are found only by
+  who takes elsewhere.
+- "Out of memory" can be said while up to 19 frames a processor are in
+  hands; free memory is short by them for those moments.
+- A mapping gets one fault more for every 2 MiB (the run ends with the
+  table).
+- The fault's figure of (P) has to be counted anew.
+
+## Checked for this document
+
+Read: `memory.mlx`, `process.mlx` (the changes, `fault`, `prepare`,
+`prepareRead`, `makePage`, `imagePage`, `filePage`, `sharedPage`,
+`spreadObjectPage`, `load`), `trap.mlx` (`brix_trap`, `handle`,
+`wayOut`), `words.mlx`'s head and `reach`, `spin.mlx`, `flushes.mlx`,
+`regions.mlx`'s head, `scheduler.mlx` (`terminate`, `settle`,
+`leaveEnded`, the audit), `smp.mlx` (`take`, `letGo`, `noteFlush`,
+`completeFlush`), `bytes.mlx`, `counters.mlx`. Measured: section 1, by
+the probes and the two checks named there; the bench in turns. Run: the
+four models. Not run: any of the kernel's tests (no kernel code is
+changed).

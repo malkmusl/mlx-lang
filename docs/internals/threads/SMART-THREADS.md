@@ -8029,6 +8029,51 @@ kernel's audit finds nothing.
   GitHub, comes to rest at 0 % of a processor and plays the page of
   `tests/tone.html` to its end. Not run on brixOS with this tree.
 
+**Faults without the lock: the design** (2026-12-30; `FAULTS.md`, with
+its models in `probes/faults/`; no kernel code yet). "Faults do not
+grow" above is the kernel's one lock held for the whole of a fault.
+What the design found and proposes:
+
+- **Where the time goes** (probes in a copy of the kernel, thrown away).
+  Under QEMU a first touch holds the lock for 359,000 of the host's
+  cycles, 302,600 of them clearing its 16 pages: `rep movsb`, which QEMU
+  runs, and `-icount` counts, byte by byte. With one thread the lock is
+  held for 93 percent of the second, so a second thread has nothing to
+  gain. In the workload of `tools/check_brix_passes.sh` first touches of
+  anonymous memory are 15 percent of the faults and two thirds of their
+  instructions.
+- **The clearing by words** (`rep stosq`; tried, not committed): a fault
+  9,170 to 4,283 instructions with one processor, 10,326 to 5,412 with
+  four; pages first touched a second 89,300 to 298,900 with one thread
+  and 74,800 to 245,300 with four (medians of three runs in turns, a
+  shared host). That gain is QEMU's and the counter's: a real processor
+  clears a page in one fast operation either way. Four threads stay
+  slower than one.
+- **The shape chosen**, over a lock for each space, a sequence count
+  with compare-exchange, and a lock for each table: each processor marks
+  the space it makes a fault in without the lock; who changes a space
+  under the lock sets the bar that `memory.bar` already is and waits for
+  the marks; entries and tables are written by compare-exchange from
+  empty, cleared before they are linked; frames come from a stock for
+  each processor, refilled in batches from one list with its own lock,
+  and are cleared under no lock. Everything else (a page of a file or of
+  a packed file, a copy-on-write break of a threaded process, a
+  program's mistake, a space with a change that waits) takes the lock
+  as now.
+- **Models** (`probes/faults/run.sh`: `mark`, `table`, `stock`,
+  `holders`): every interleaving of each, with the rules and with each
+  rule taken away; all four find nothing with them and the fault
+  without.
+- **Steps**: F0 the clearing, F1 frames without the lock, F2 the mark
+  and the claim with no fault that uses them, F3 first touches, F5
+  copy-on-write breaks of a process alone in its space; each with its
+  tests, in `FAULTS.md`, section 7.
+- **Not shown**: any figure of the kernel with F1 to F3 (nothing is
+  built); the aim of four threads at 2.5 times one is an estimate from
+  what stays under the lock in the bench (`memory_map` and
+  `memory_unmap`, a tenth of a second's work); nothing on a real
+  machine.
+
 ### 4.5 Phases D and E (steps 30 to 34)
 
 **30. K2b: `clock_info`** (`clock.mlx`, `native/system.mlx`): call 100
