@@ -52,6 +52,32 @@ for source in "$tests"/*.cpp; do
 done
 echo "ok   ${#programs[@]} C++ programs compile and run as g++'s builds do: ${programs[*]}"
 
+# Small aggregates out of the frame (compiler/cc/split.mlx): the kernels'
+# rectangles and boxes live in slots, what must stay in memory (an address
+# handed out, volatile and atomic members, inline assembly, an index that
+# is no constant) keeps its place, and the program prints the same with
+# the pass off.
+MLX_CC_LIR_TRACE=1 "$cc" -std=c++20 -c -o "$work/splitplaces.o" "$tests/splitplaces.cpp" 2> "$work/splitplaces.trace" || fail "splitplaces.cpp does not compile with the LIR trace"
+places_of() {
+    awk -v f="lir optimized $1:" '$0 == f {on = 1; next} on && /^lir/ {exit} on && $2 == "frame_local" {n++} END {print n + 0}' "$work/splitplaces.trace"
+}
+grep -q "^lir optimized k_rects:" "$work/splitplaces.trace" || fail "splitplaces: the trace does not show k_rects"
+for name in k_rects k_inline; do
+    left=$(places_of "$name")
+    [[ $left == 0 ]] || fail "splitplaces: $name keeps $left addresses of frame places (its structs are to be slots)"
+done
+for name in _Z13address_takeni _Z15volatile_memberi _Z13atomic_memberi _Z15assembly_memberi _Z7indexedj; do
+    left=$(places_of "$name")
+    [[ $left != 0 ]] || fail "splitplaces: $name keeps no frame place (its struct is to stay in memory)"
+done
+grep -q "^lir:   split: the place at [0-9]* of 16 bytes: 0:i4 4:i4 8:i4 12:i4$" "$work/splitplaces.trace" || fail "splitplaces: no rectangle split into its four members"
+MLX_CC_SPLIT=0 "$cc" -std=c++20 -o "$work/splitplaces_off" "$tests/splitplaces.cpp" 2> "$work/splitplaces_off.cc" || fail "splitplaces does not compile with MLX_CC_SPLIT=0"
+run splitplaces_off "$work/splitplaces_off" "$work/splitplaces_off.out"
+cmp -s "$tests/splitplaces.expected" "$work/splitplaces_off.out" || fail "splitplaces prints otherwise with MLX_CC_SPLIT=0"
+MLX_CC_SPLIT_FUNCTION=k_rects MLX_CC_SPLIT_LIMIT=2 MLX_CC_STATS=1 "$cc" -std=c++20 -c -o "$work/splitplaces_some.o" "$tests/splitplaces.cpp" 2> "$work/splitplaces_some.err" || fail "splitplaces does not compile with the bisection switches"
+grep -q "; 2 places split into " "$work/splitplaces_some.err" || fail "splitplaces: MLX_CC_SPLIT_FUNCTION=k_rects MLX_CC_SPLIT_LIMIT=2 does not split 2 places: $(grep -a 'places split' "$work/splitplaces_some.err" | head -2)"
+echo "ok   splitplaces: rectangles and boxes are slots, escaped, volatile, atomic and assembly members stay in memory, and the switches hold"
+
 # Separate compilation: the mangled names link across objects, and the
 # library's members come in as needed (-x c++, or -lmlxcpp, says the
 # objects are C++).

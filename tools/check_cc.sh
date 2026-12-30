@@ -133,6 +133,26 @@ frame=$(sed -n 's/^lir: frame of allocate: [0-9]* bytes compacted to \([0-9]*\),
 [[ $frame == 0 ]] || fail "pasconfig: allocate's frame keeps ${frame:-all its} bytes of places"
 echo "ok   pasconfig: allocate copies and zeroes no configuration, and its frame holds no place"
 
+# Small structures out of the frame (compiler/cc/split.mlx): points and
+# rectangles through inlined calls are slots; a structure whose address a
+# call gets and a volatile one keep their places.
+MLX_CC_LIR_TRACE=1 "$cc" -c -o "$work/splitplaces.o" "$tests/splitplaces.c" 2> "$work/splitplaces.trace" || fail "splitplaces.c does not compile with the LIR trace"
+for name in k_points zeroed; do
+    grep -q "^lir optimized $name:" "$work/splitplaces.trace" || fail "splitplaces: the trace does not show $name"
+    left=$(awk -v f="lir optimized $name:" '$0 == f {on = 1; next} on && /^lir/ {exit} on && $2 == "frame_local" {n++} END {print n + 0}' "$work/splitplaces.trace")
+    [[ $left == 0 ]] || fail "splitplaces: $name keeps $left addresses of frame places (its structures are to be slots)"
+done
+for name in handed_out volatile_object; do
+    left=$(awk -v f="lir optimized $name:" '$0 == f {on = 1; next} on && /^lir/ {exit} on && $2 == "frame_local" {n++} END {print n + 0}' "$work/splitplaces.trace")
+    [[ $left != 0 ]] || fail "splitplaces: $name keeps no frame place (its structure is to stay in memory)"
+done
+MLX_CC_SPLIT=0 "$cc" -o "$work/splitplaces_off" "$tests/splitplaces.c" 2> "$work/splitplaces_off.cc" || fail "splitplaces does not compile with MLX_CC_SPLIT=0"
+status=0
+(cd "$work/run" && timeout 20 "$work/splitplaces_off" arg > "$work/splitplaces_off.out" 2>&1) || status=$?
+echo "exit $status" >> "$work/splitplaces_off.out"
+cmp -s "$tests/splitplaces.expected" "$work/splitplaces_off.out" || fail "splitplaces prints otherwise with MLX_CC_SPLIT=0"
+echo "ok   splitplaces: points and rectangles are slots, a structure handed out and a volatile one stay in memory"
+
 # The variants: what each predefines, as gcc does.
 variants=0
 while read -r option expected; do

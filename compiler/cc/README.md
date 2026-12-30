@@ -342,7 +342,31 @@ place of the frame that is only loaded and stored whole, one width
 or temporary of such a type, a struct copied through) becomes an 8-byte
 slot like a scalar local's, which the optimizer forwards loads of and
 the register pass may keep in a register (`MLX_CC_PROMOTE=0`: not;
-ir.promotePlaces). A place that is copied, passed on by value and read
+ir.promotePlaces). Before that a place of at most 64 bytes whose address
+only plain loads, plain stores and zeroings of constant offsets use (a
+rectangle, a layout unit beside its flag, a box of floats, a struct
+passed or returned in registers, the pieces of a copy) is divided into
+*atoms* at the boundaries of its accesses, and each atom becomes such a
+slot (`compiler/cc/split.mlx`): a member's load is its slot's value, a
+copy between two such places is one slot store per atom, a copy from or
+to memory is one load or store of each atom's width, and a load wider
+than an atom (the struct returned in rax) is composed of the atoms with
+shifts, each cut to its width, so what one atom never held (an optional's
+value beside its flag) cannot reach its neighbour. Floats move as bits
+(no conversion; a NaN's payload and a zero's sign pass). What keeps a
+place in memory: its address stored, passed to a call, compared, given to
+inline assembly or a variable index; a volatile or atomic access (those
+are other instructions than load and store); an access that reaches
+outside it; a place nothing stores to; one over 64 bytes; another split
+place whose accessed bytes overlap it; the values of the packed-vector
+lowering. A function that calls setjmp is the stack machine's and has no
+LIR. mlx-cc has no exceptions, so no landing pad reads a place. The trace
+(`MLX_CC_LIR_TRACE=1`) names each place split with its atoms, and each
+that stays with the reason; `MLX_CC_STATS=1` counts them. To bisect:
+`MLX_CC_SPLIT=0` (off), `MLX_CC_SPLIT_FUNCTION=TEXT` (only functions
+whose symbol contains TEXT), `MLX_CC_SPLIT_LIMIT=N` (only the first N
+places of the run). `tools/cc_split_fuzz.py` compares random programs of
+such structs with clang's builds and with the pass off. A place that is copied, passed on by value and read
 in parts, but whose address nothing else takes (a struct passed by
 value through inlined calls: libpas's heap configuration, a 1 KiB
 compound literal handed down ten `always_inline` levels), has its
