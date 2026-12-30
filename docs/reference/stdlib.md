@@ -2776,6 +2776,29 @@ left out where the arguments and the bodies say them. What is refused, and
 what to write instead: [`diagnostics-selfhost.md`](diagnostics-selfhost.md),
 "Tasks".
 
+### Work beside a loop (`Works`, `Work(T)`, `Port(T)`)
+
+For a loop that takes events (a window's): it starts work, goes on, and
+takes what the work made on its own thread.
+
+| | |
+|-|-|
+| `Works.init()`, `close()` | The works of one loop. `close` cancels every work and joins it. |
+| `Works.handle()`, `look()`, `wait(timeoutMs)` | What the loop waits on, whether something was posted since it last looked, and both for a loop that waits for nothing else. |
+| `Works.wake()` | The works as another module's loop keeps them (`std.ui.work.attend`). |
+| `Work(T).init()` | A place for work with values of type T. |
+| `spawn(&works) { return value }` | A task whose value is the one the loop takes. Spawning again cancels what the place ran. |
+| `spawnWith(&works) \|out\| { try out.post(value) }` | A task that posts values: parts, progress. |
+| `has()`, `take()` | A value waits; the oldest of them, the caller's from there. |
+| `state()`, `failure()` | `WorkState` idle, running, done, failed; a failed body's error. |
+| `cancel()` | Ends the work; nothing of it is taken. |
+
+The bodies are tasks: what they capture and reach is held to the rules
+above, and they capture no view, because the function that spawns them
+returns first. The example, the wake's cost and the limits:
+[`memory-and-concurrency.md`](memory-and-concurrency.md), "Work beside a
+loop"; in a window: [`ui.md`](ui.md), "Work beside the window".
+
 ### Safe Threads (`Scope.thread`, `std.thread.Thread`)
 
 **Normative source:** `spec/04-stdlib/thread.xml`, "SafeThreads"
