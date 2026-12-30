@@ -848,6 +848,14 @@ compilers do not exchange vectors by value), and C++ mangles it
 `c ? a : b` on a vector condition, which selects lanes (C refuses
 it). Signed against unsigned lanes compute in the unsigned type.
 `__builtin_convertvector(v, V)` converts each lane (lane by lane).
+A vector an instruction works on stays a place of the frame (the
+instruction takes its address, which keeps `split.mlx` off it), so each
+packed operation loads and stores its 16 bytes; a struct of lanes of
+the same code is slots in registers. Measured after both were there,
+Skia's SkVx is faster on its arrays than on the vector types
+(`SkM44::setConcat` 49 ms against 128), which is why the WebKit port
+keeps `-DSKVX_DISABLE_SIMD` (projects/webkit/skia.mlx) while the
+intrinsics' paths are taken.
 Not there: `__builtin_shuffle`, `__builtin_shufflevector`, an
 alignment above 16; a vector as the condition of `if` or a loop is not
 refused (nor is a struct).
