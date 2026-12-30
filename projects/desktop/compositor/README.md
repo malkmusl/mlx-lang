@@ -51,7 +51,7 @@ goes from the splash to the desktop with no text console in between.
   have, stretched when the output's size changed; a change that follows
   before it came gives the unfinished one up. It is a task of std.task
   whose picture owns its pixels (`shared/picture.mlx`, which the locker
-  and the greeter can use for their backdrop), and the loop waits on its
+  and the greeter use for their backdrop), and the loop waits on its
   wake beside its clients (`background` in the loop's counts).
   `tests/1021_compositor_background_beside_runtime.mlx` holds it. With
   the card's renderer backgrounds are made in place, as before.

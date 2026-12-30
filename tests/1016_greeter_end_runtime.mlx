@@ -1,0 +1,248 @@
+// The greeter's Restart and Shut Down (projects/desktop/greeter/login.mlx:
+// beginEnd and step) against a bus the test plays itself: the call goes
+// out and the answer is taken when it is there, not waited for (the login
+// service asks the bus about the caller before it answers; the greeter's
+// window stood still for that, up to ten seconds with no answer). Held
+// here:
+//
+// - beginEnd returns at once with the call sent: Restart for
+//   system_end.RESTART and PowerOff for SHUT_DOWN, to org.mlx.Login at its
+//   path, with no body; until an answer came `step` takes nothing and the
+//   service counts as waiting (the loop watches and ticks);
+// - the answers as projects/desktop/shared/system_end.mlx reads them
+//   (answerOf): true is ACCEPTED, false is REFUSED, the error
+//   AccessDenied is REFUSED, any other error and a reply that is no
+//   boolean are UNAVAILABLE; each is given once;
+// - beside a login that is being checked: each answer is taken as what
+//   it answers, in whichever order they come, and the accounts' too;
+// - no answer in system_end's PATIENCE: UNAVAILABLE by the clock, and the
+//   answer that comes after it is nobody's;
+// - the bus gone: UNAVAILABLE at once.
+//
+// Exits 13.
+const std = @import("std")
+const ipc = @import("std.ipc")
+const login_module = @import("../projects/desktop/greeter/login.mlx")
+const system_end = @import("../projects/desktop/shared/system_end.mlx")
+
+const Service = login_module.Service
+const Users = login_module.Users
+
+const OWNER: []const u8 = ":1.7"
+const DENIED: []const u8 = "org.freedesktop.DBus.Error.AccessDenied"
+const FAILED: []const u8 = "org.freedesktop.DBus.Error.Failed"
+
+const Rig = struct {
+    service: *Service
+    users: *Users
+    // The bus's end: read through a client of its own, written as bytes.
+    bus: *ipc.Client
+    busDescriptor: isize
+    frame: [1024]u8
+}
+
+fn environment() -> [*][*]const u8 {
+    unsafe { return @ptrFromInt([*][*]const u8, @intFromPtr(&noEnvironment)) }
+}
+var noEnvironment: [1]usize = [1]usize{ 0 }
+
+fn clientAt(allocator: std.allocator.Allocator) -> ?*ipc.Client {
+    const memory = allocator.alloc(@sizeOf(ipc.Client), 16)
+    if memory == null { return null }
+    unsafe { return @ptrCast(*ipc.Client, memory.?) }
+}
+
+fn greeterClient(rig: *Rig) -> *ipc.Client {
+    unsafe { return @ptrCast(*ipc.Client, &rig.*.service.*.client) }
+}
+
+// A greeter's service whose connection is one end of a pair, the test the
+// other.
+fn open(rig: *Rig) -> bool {
+    const allocator = std.heap.allocator()
+    var ends: [2]i32 = [2]i32{ -1, -1 }
+    if std.linux.socket.socketPair(1, 1, 0, &ends) != 0 { return false }
+    login_module.init(rig.*.service, environment())
+    if !ipc.attach(greeterClient(rig), allocator, @intCast(isize, ends[0])) { return false }
+    rig.*.service.*.connected = true
+    const bus = clientAt(allocator)
+    if bus == null || !ipc.attach(bus.?, allocator, @intCast(isize, ends[1])) { return false }
+    rig.*.bus = bus.?
+    rig.*.busDescriptor = @intCast(isize, ends[1])
+    return true
+}
+
+fn shut(rig: *Rig) -> void {
+    login_module.close(rig.*.service)
+    ipc.disconnect(rig.*.bus, std.heap.allocator())
+}
+
+// A message to the greeter: a reply to `serial` with one boolean or one
+// string, or (kind ERROR) the error `failure` with a text.
+fn send(rig: *Rig, kind: u8, serial: u32, signature: []const u8, flag: bool, failure: []const u8) -> bool {
+    var body: [128]u8 = undefined
+    const bytes: [*]u8 = &body
+    var writing: ipc.Writer = undefined
+    ipc.begin(&writing, bytes, 128)
+    if std.text.same(signature, "b") { ipc.putBool(&writing, flag) } else { ipc.putString(&writing, "no") }
+    var message = ipc.newMessage(kind, 900 + serial)
+    message.replySerial = serial
+    message.signature = signature
+    if kind == ipc.ERROR { message.errorName = failure }
+    const frame: [*]u8 = &rig.*.frame
+    var framing: ipc.Writer = undefined
+    ipc.begin(&framing, frame, 1024)
+    ipc.write(&framing, &message, OWNER, bytes, writing.length)
+    if framing.failed { return false }
+    return std.io.writeAllBytes(std.io.File.{ .descriptor = rig.*.busDescriptor }, frame, framing.length)
+}
+
+fn answerBool(rig: *Rig, serial: u32, value: bool) -> bool { return send(rig, ipc.REPLY, serial, "b", value, "") }
+fn answerText(rig: *Rig, serial: u32) -> bool { return send(rig, ipc.REPLY, serial, "s", false, "") }
+fn answerError(rig: *Rig, serial: u32, failure: []const u8) -> bool { return send(rig, ipc.ERROR, serial, "s", false, failure) }
+
+// The greeter's next call as the bus sees it: its serial (0: none came,
+// or not `member` of the login service at its path).
+fn called(rig: *Rig, member: []const u8, signature: []const u8) -> u32 {
+    var message: ipc.Message = undefined
+    if !ipc.next(rig.*.bus, &message, 1000) { return 0 }
+    if message.kind != ipc.CALL || !std.text.same(message.member, member) { return 0 }
+    if !std.text.same(message.destination, "org.mlx.Login") || !std.text.same(message.path, "/org/mlx/Login") { return 0 }
+    if !std.text.same(message.interface, "org.mlx.Login") || !std.text.same(message.signature, signature) { return 0 }
+    return message.serial
+}
+
+// What the greeter makes of what has arrived (the messages are in its
+// socket when the write returned: a pair of one machine).
+fn step(rig: *Rig, result: *u8) -> u8 {
+    _ = ipc.waitReady(login_module.descriptor(rig.*.service), false, 200)
+    return login_module.step(rig.*.service, rig.*.users, result)
+}
+
+// One request and its answer: what `step` then says is `wanted`, once.
+fn asked(rig: *Rig, kind: u8, member: []const u8) -> u32 {
+    if !login_module.beginEnd(rig.*.service, kind) { return 0 }
+    return called(rig, member, "")
+}
+
+fn took(rig: *Rig, wanted: u8) -> bool {
+    var result: u8 = 99
+    if step(rig, &result) != login_module.TOOK_END || result != wanted { return false }
+    // Given once.
+    result = 99
+    return login_module.step(rig.*.service, rig.*.users, &result) == login_module.TOOK_NOTHING && !login_module.waiting(rig.*.service)
+}
+
+// The call as it goes out, not waited for, and every answer.
+fn answers(rig: *Rig) -> u8 {
+    if !open(rig) { return 20 }
+    var result: u8 = 99
+    if login_module.waiting(rig.*.service) { return 21 }
+    const started = std.time.monotonicNanoseconds()
+    if !login_module.beginEnd(rig.*.service, system_end.RESTART) { return 22 }
+    // (Back at once: nobody has answered, and nobody was waited for.)
+    if std.time.monotonicNanoseconds() - started > 500000000 { return 23 }
+    if !login_module.waiting(rig.*.service) { return 24 }
+    if login_module.step(rig.*.service, rig.*.users, &result) != login_module.TOOK_NOTHING { return 25 }
+    var serial = called(rig, "Restart", "")
+    if serial == 0 { return 26 }
+    if login_module.step(rig.*.service, rig.*.users, &result) != login_module.TOOK_NOTHING { return 27 }
+    if !answerBool(rig, serial, true) || !took(rig, system_end.ACCEPTED) { return 28 }
+
+    serial = asked(rig, system_end.SHUT_DOWN, "PowerOff")
+    if serial == 0 { return 29 }
+    if !answerBool(rig, serial, false) || !took(rig, system_end.REFUSED) { return 30 }
+
+    serial = asked(rig, system_end.RESTART, "Restart")
+    if serial == 0 || !answerError(rig, serial, DENIED) || !took(rig, system_end.REFUSED) { return 31 }
+    serial = asked(rig, system_end.SHUT_DOWN, "PowerOff")
+    if serial == 0 || !answerError(rig, serial, FAILED) || !took(rig, system_end.UNAVAILABLE) { return 32 }
+    serial = asked(rig, system_end.RESTART, "Restart")
+    if serial == 0 || !answerText(rig, serial) || !took(rig, system_end.UNAVAILABLE) { return 33 }
+    shut(rig)
+    return 0
+}
+
+// Beside the accounts and a login: each answer is what it answers.
+fn beside(rig: *Rig) -> u8 {
+    if !open(rig) { return 40 }
+    var result: u8 = 99
+    if !login_module.askUsers(rig.*.service) { return 41 }
+    const users = called(rig, "ListUsers", "")
+    if users == 0 { return 42 }
+    if login_module.beginLogin(rig.*.service, "tester", "wrong", "/bin/session") != login_module.LOGIN_PENDING { return 43 }
+    const login = called(rig, "Login", "sss")
+    if login == 0 { return 44 }
+    const end = asked(rig, system_end.RESTART, "Restart")
+    if end == 0 || end == login || end == users { return 45 }
+    // The end's answer first, then the login's, the accounts' last (an
+    // error: none could be had).
+    if !answerBool(rig, end, false) { return 46 }
+    if step(rig, &result) != login_module.TOOK_END || result != system_end.REFUSED { return 47 }
+    if !login_module.waiting(rig.*.service) { return 48 }
+    if !answerBool(rig, login, false) { return 49 }
+    if step(rig, &result) != login_module.TOOK_LOGIN || result != login_module.LOGIN_DENIED { return 50 }
+    if !answerError(rig, users, FAILED) { return 51 }
+    if step(rig, &result) != login_module.TOOK_NO_USERS { return 52 }
+    if login_module.waiting(rig.*.service) { return 53 }
+    // The other way round: a login's "yes" is not the end's.
+    if login_module.beginLogin(rig.*.service, "tester", "right", "/bin/session") != login_module.LOGIN_PENDING { return 54 }
+    const second = called(rig, "Login", "sss")
+    const again = asked(rig, system_end.SHUT_DOWN, "PowerOff")
+    if second == 0 || again == 0 { return 55 }
+    if !answerBool(rig, second, true) || !answerBool(rig, again, false) { return 56 }
+    if step(rig, &result) != login_module.TOOK_LOGIN || result != login_module.LOGIN_STARTED { return 57 }
+    if login_module.step(rig.*.service, rig.*.users, &result) != login_module.TOOK_END || result != system_end.REFUSED { return 58 }
+    shut(rig)
+    return 0
+}
+
+// The bus gone, and no answer in its time.
+fn silence(rig: *Rig) -> u8 {
+    if !open(rig) { return 60 }
+    var result: u8 = 99
+    if asked(rig, system_end.RESTART, "Restart") == 0 { return 61 }
+    ipc.disconnect(rig.*.bus, std.heap.allocator())
+    if step(rig, &result) != login_module.TOOK_END || result != system_end.UNAVAILABLE { return 62 }
+    if login_module.waiting(rig.*.service) { return 63 }
+    login_module.close(rig.*.service)
+
+    if !open(rig) { return 64 }
+    const serial = asked(rig, system_end.SHUT_DOWN, "PowerOff")
+    if serial == 0 { return 65 }
+    // system_end's PATIENCE and no answer: the steps of a loop that ticks.
+    var waited: isize = 0
+    var took_now = login_module.TOOK_NOTHING
+    while waited < system_end.PATIENCE + 3000 && took_now == login_module.TOOK_NOTHING {
+        _ = std.time.sleepNanoseconds(100000000)
+        took_now = login_module.step(rig.*.service, rig.*.users, &result)
+        waited += 100
+    }
+    if took_now != login_module.TOOK_END || result != system_end.UNAVAILABLE || waited < system_end.PATIENCE - 1000 { return 66 }
+    if login_module.waiting(rig.*.service) { return 67 }
+    // Its "yes" now is nobody's: the next request has its own answer.
+    if !answerBool(rig, serial, true) { return 68 }
+    const next = asked(rig, system_end.SHUT_DOWN, "PowerOff")
+    if next == 0 || next == serial { return 69 }
+    if !answerBool(rig, next, false) || !took(rig, system_end.REFUSED) { return 70 }
+    shut(rig)
+    return 0
+}
+
+pub fn main() -> u8 {
+    const allocator = std.heap.allocator()
+    const memory = allocator.alloc(@sizeOf(Rig), 16)
+    const serviceMemory = allocator.alloc(@sizeOf(Service), 16)
+    const usersMemory = allocator.alloc(@sizeOf(Users), 16)
+    if memory == null || serviceMemory == null || usersMemory == null { return 2 }
+    const rig: *Rig = unsafe { @ptrCast(*Rig, memory.?) }
+    rig.*.service = unsafe { @ptrCast(*Service, serviceMemory.?) }
+    rig.*.users = unsafe { @ptrCast(*Users, usersMemory.?) }
+    var failed = answers(rig)
+    if failed != 0 { return failed }
+    failed = beside(rig)
+    if failed != 0 { return failed }
+    failed = silence(rig)
+    if failed != 0 { return failed }
+    return 13
+}

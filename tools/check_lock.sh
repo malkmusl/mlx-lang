@@ -162,6 +162,11 @@ def pixel(image, x, y):
 # The appearance watcher repaints the full-screen lock, the rejected
 # attempt leaves it in place, and success reveals the compositor again.
 assert pixel(dark, 8, 8) != pixel(light, 8, 8), (pixel(dark, 8, 8), pixel(light, 8, 8))
+# The backdrop is made beside the loop and is under the card by now: the
+# screen is no longer all the plain colour of the first frame.
+plain = bytes((19, 22, 31))
+places = [(x, y) for x in (8, w // 4, w // 2, 3 * w // 4, w - 9) for y in (8, h - 9)]
+assert any(pixel(dark, x, y) != plain for (x, y) in places), [pixel(dark, x, y) for (x, y) in places]
 assert pixel(light, 8, 8) == pixel(denied, 8, 8)
 # While the answer is held back the card says so, where the refusal
 # stands afterwards: the two pictures differ, and only on the card.

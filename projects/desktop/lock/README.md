@@ -51,6 +51,18 @@ the whole wait (2.01 s in three runs with a refusal held back two
 seconds, measured with `MLX_LOOP_SAY=1` as the longest time the loop did
 not look at its events; 17 to 21 ms since).
 
+The lock surface is opaque from its first frame: a plain colour with the
+card. The blurred backdrop under the card (the user's wallpaper, else the
+desktop's colours) is made beside the loop (`shared/picture.mlx`:
+`Behind`, a task of `std.task`) and drawn from the frame after it came.
+Made in the first drawing, as before, the screen stayed uncovered for as
+long as reading, scaling and blurring the wallpaper took. (That is short
+for the quarter-size picture: with a PNG of 568 KB the loop's longest time
+away from its events was 77 to 105 ms before and 86 to 133 ms since,
+three runs each on a loaded machine, no difference that shows.
+`tools/check_lock.sh` holds that the picture is there after the plain
+first frame.) The picture has no part in the unlocking.
+
 The mutable password field, the outgoing message body and the pages the
 message was built in and queued on are overwritten before the client
 waits for the login service's reply. The

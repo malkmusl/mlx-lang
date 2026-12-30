@@ -179,7 +179,19 @@ that is no connection's, the bus gone in the middle: no entry, and the
 next attempt begins anew. The password is in no buffer once the Unlock
 went, and a second one typed while the first is checked is wiped unsent.
 (The window's side of it, with the real bus and a forger on it, is
-`tools/check_lock.sh`.)
+`tools/check_lock.sh`, which also holds that the blurred backdrop, made
+beside the window's loop, is under the card a moment after the plain
+first frame.)
+
+The greeter's Restart and Shut Down go the same way
+(`projects/desktop/greeter/login.mlx`: `beginEnd` and `step`).
+`tests/1016_greeter_end_runtime.mlx` plays the bus and holds that the
+call is out at once and nothing is waited for, what each answer means
+(`true` accepted, `false` and the error AccessDenied refused, any other
+error and a reply that is no boolean no answer), that beside a login and
+the question for the accounts each answer is taken as what it answers,
+that a request without an answer ends by the clock after ten seconds and
+its late "yes" is nobody's, and that a bus that went ends it at once.
 
 ## Display settings
 
