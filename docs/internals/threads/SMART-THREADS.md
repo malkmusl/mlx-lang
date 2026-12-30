@@ -8059,8 +8059,8 @@ What the design found and proposes:
   each processor, refilled in batches from one list with its own lock,
   and are cleared under no lock. Everything else (a page of a file or of
   a packed file, a copy-on-write break of a threaded process, a
-  program's mistake, a space with a change that waits) takes the lock
-  as now.
+  program's mistake, a page that a change which waits still holds)
+  takes the lock as now.
 - **Models** (`probes/faults/run.sh`: `mark`, `table`, `stock`,
   `holders`, `reap`): every interleaving of each, with the rules and
   with each rule taken away; all five find nothing with them and the
