@@ -23,6 +23,9 @@
 #     after every pass, print what they should; at least nine functions
 #     in ten are taken; with MLX_FX=0 and without it the objects are the
 #     same bytes;
+#   - a fence of the compiler's order, a keep_alive and an opaque_value
+#     of the LIR are imported, kept by every pass and exported
+#     (compiler/cc/tests/barriers.c);
 #   - with --cpp the C++ test programs too (five minutes).
 #
 #   tools/check_fx.sh [--cpp]
@@ -158,6 +161,20 @@ for name in arith atomics bigswitch; do
     grep -q '^fx: functions seen' "$work/on.err" || fail "the fast back end does not run with MLX_FX=1"
 done
 echo "ok   without MLX_FX and with MLX_FX=0 the fast back end does not run and the objects are the same bytes"
+
+# The fences and keep-alives of the LIR pass through: barriers.c's
+# functions are taken, and after all passes each still has its own.
+MLX_FX=1 MLX_FX_DUMP=all:end "$cc" -O2 -c -o "$work/barriers.o" compiler/cc/tests/barriers.c > "$work/barriers.fx" 2>&1 || fail "barriers.c does not compile with MLX_FX_DUMP"
+in_func() { awk -v f="func @$1 " 'index($0, f) == 1 { on = 1 } on { print } on && /^}/ { exit }' "$work/barriers.fx"; }
+for name in load_fenced load_inlined load_after_store load_loop; do
+    [[ $(in_func "$name" | grep -c 'fence 7') -ge 1 ]] || fail "barriers: $name has lost its fence: $(in_func "$name" | head -20)"
+    [[ $(in_func "$name" | grep -c '= load') -ge 2 || $name == load_after_store || $name == load_loop ]] || fail "barriers: $name loads once over its fence"
+done
+[[ $(in_func load_keeps | grep -c ' keepalive ') == 1 ]] || fail "barriers: load_keeps has no keepalive: $(in_func load_keeps | head -20)"
+for name in opaque_constant opaque_same opaque_address opaque_double; do
+    [[ $(in_func "$name" | grep -c '= opaque ') == 1 ]] || fail "barriers: $name has no opaque value: $(in_func "$name" | head -20)"
+done
+echo "ok   the LIR's fence of the compiler's order, keep_alive and opaque_value come in and go out: 9 functions of barriers.c keep theirs through the passes"
 
 if [[ ${1:-} == --cpp ]]; then run_programs compiler/cc/tests/cpp cpp; fi
 echo "check_fx: all passed"
