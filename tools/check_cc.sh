@@ -156,8 +156,10 @@ echo "ok   ${#diagnosed[@]} programs refused with their messages: ${diagnosed[*]
 # GCC vector types (compiler/cc/vector.mlx): an operation SSE2 has is
 # its packed instruction (paddd, mulps, pcmpgtw xmm0 <- xmm1), and lane
 # by lane, with none of them, under MLX_CC_VECTOR_LANES=1.
-"$cc" -c -o "$work/vectorpacked.o" "$tests/vectorpacked.c" || fail "vectorpacked.c does not compile"
-MLX_CC_VECTOR_LANES=1 "$cc" -c -o "$work/vectorlanes.o" "$tests/vectorpacked.c" || fail "vectorpacked.c does not compile lane by lane"
+# (The packing of the front end, as the old code generator emits it; the
+# fast one packs by itself, check_fx_vector.sh.)
+MLX_FX=0 "$cc" -c -o "$work/vectorpacked.o" "$tests/vectorpacked.c" || fail "vectorpacked.c does not compile"
+MLX_FX=0 MLX_CC_VECTOR_LANES=1 "$cc" -c -o "$work/vectorlanes.o" "$tests/vectorpacked.c" || fail "vectorpacked.c does not compile lane by lane"
 for bytes in '\x66\x0f\xfe\xc1' '\x0f\x59\xc1' '\x66\x0f\x65[\xc1\xc8]'; do
     LC_ALL=C grep -qaP "$bytes" "$work/vectorpacked.o" || fail "vectorpacked: the packed instruction $bytes is not in the object"
     ! LC_ALL=C grep -qaP "$bytes" "$work/vectorlanes.o" || fail "vectorpacked: MLX_CC_VECTOR_LANES=1 still packs ($bytes)"
@@ -269,52 +271,65 @@ echo "ok   savepoints: 6 labels of 5 functions save callee-saved registers, 4 fu
 
 # asm statements without an instruction: a barrier, what it gives back,
 # what it keeps; beside each the neighbour the optimizer still works on.
-"$cc" -c -o "$work/barriers.o" "$tests/barriers.c" 2> "$work/barriers.cc" || fail "barriers.c does not compile: $(head -3 "$work/barriers.cc")"
-objdump -d --no-show-raw-insn "$work/barriers.o" > "$work/barriers.dump"
-dumped=barriers
 body() { awk -v f="<$1>:" '/^[0-9a-f]+ </ { on = ($2 == f); next } on && NF > 1 && $2 != "int3"' "$work/$dumped.dump"; }
 count() { body "$1" | awk -v wanted="$2" '$0 ~ wanted { n++ } END { print n + 0 }'; }
 # holds_count FUNCTION PATTERN NUMBER WHAT
 holds_count() { [[ $(count "$1" "$2") == "$3" ]] || fail "$dumped: $1 has $(count "$1" "$2") $4, not $3: $(body "$1" | to_end head -20)"; }
+# With both code generators: the same loads and stores in the same order,
+# each with its own instructions.
+for level in 0 2; do
+MLX_FX=$level "$cc" -c -o "$work/barriers.o" "$tests/barriers.c" 2> "$work/barriers.cc" || fail "barriers.c does not compile with MLX_FX=$level: $(head -3 "$work/barriers.cc")"
+objdump -d --no-show-raw-insn "$work/barriers.o" > "$work/barriers.dump"
+dumped=barriers
+if [[ $level == 0 ]]; then
+    loads='movslq +[(]%r..?[)],%r'
+    counted='[(]%r9[)]'
+else
+    loads='(mov|movslq|add) +[(]%r..?[)],%[er]'
+    counted='[(]%rdi[)]'
+fi
 [[ -n $(body load_plain) ]] || fail "barriers: no code of load_plain found"
-value='movslq +[(]%r'
 for name in load_fenced load_basic load_signal load_acquire load_thread load_inlined; do
-    holds_count "$name" "$value..?[)],%r" "$([[ $name == load_acquire ]] && echo 3 || echo 2)" "loads"
+    holds_count "$name" "$loads" "$([[ $name == load_acquire ]] && echo 3 || echo 2)" "loads"
 done
-for name in load_plain load_keeps; do holds_count "$name" "$value..?[)],%r" 1 "loads"; done
+for name in load_plain load_keeps; do holds_count "$name" "$loads" 1 "loads"; done
 for name in load_fenced load_basic load_signal load_inlined store_fenced; do holds_count "$name" 'fence|lock|xchg|call' 0 "instructions of a barrier (it is for the compiler)"; done
 holds_count load_thread mfence 1 "fences"
-holds_count load_after_store "$value..?[)],%r" 1 "loads"
-holds_count load_of_store "$value..?[)],%r" 0 "loads"
-holds_count load_arm "$value..?[)],%r" 2 "loads"
-holds_count load_plain_arm "$value..?[)],%r" 1 "loads"
+holds_count load_after_store "$loads" 1 "loads"
+holds_count load_of_store "$loads" 0 "loads"
+holds_count load_arm "$loads" 2 "loads"
+holds_count load_plain_arm "$loads" 1 "loads"
 holds_count load_turns '[ ,]0x8[(]%r' 2 "loads of the member"
 holds_count load_once '[ ,]0x8[(]%r' 1 "loads of the member"
 # (The count before the values, and again behind them.)
-[[ $(body load_sequence | awk '/[(]%r/ && !/nop/ && !/lea/ { n = n (/[(]%r9[)]/ ? "c" : "v") } END { print n }') == cvvc ]] || fail "barriers: load_sequence does not read the count, the two values, the count: $(body load_sequence)"
+[[ $(body load_sequence | awk -v counted="$counted" '/[(]%r/ && !/nop/ && !/lea/ { n = n ($0 ~ counted ? "c" : "v") } END { print n }') == cvvc ]] || fail "barriers: load_sequence does not read the count, the two values, the count: $(body load_sequence)"
 holds_count store_fenced 'movl +[$]0x[12],[(]%r' 2 "stores"
 [[ $(body store_order | awk '/movl +[$]/ { match($0, /[$]0x[0-9]/); n = n substr($0, RSTART + 3, 1) } END { print n }') == 123 ]] || fail "barriers: store_order does not store 1, 2, 3 in that order: $(body store_order)"
-holds_count local_escaped 'movslq +-0x[0-9a-f]+[(]%rbp[)]' 1 "loads of the local whose address is known elsewhere"
+holds_count local_escaped 'mov(slq)? +-0x[0-9a-f]+[(]%rbp[)],' 1 "loads of the local whose address is known elsewhere"
 for name in local_private struct_private; do holds_count "$name" '[(]%rbp' 0 "uses of a place in the frame"; done
 holds_count opaque_constant imul 1 "multiplications"
 holds_count plain_constant imul 0 "multiplications"
 holds_count opaque_tied 'cmp' 1 "compares"
-holds_count opaque_address "$value..?[)],%r" 2 "loads"
-holds_count memory_operand '[(]%rbp' 2 "uses of the operand's place (a store and a load)"
-# (`c` in a register over the call, beside the pointer into it.)
-holds_count alive_scope '%r15,-' 1 "registers for its cell"
-holds_count alive_dropped '%r15,-' 0 "registers for a cell nothing uses after the first line"
+holds_count opaque_address "$loads" 2 "loads"
+holds_count memory_operand 'mov.*[(]%rbp' 2 "uses of the operand's place (a store and a load)"
+# (`c` in a register over the call, beside the pointer into it; the fast
+# generator's own keep_alive is check_fx.sh's.)
+if [[ $level == 0 ]]; then
+    holds_count alive_scope '%r15,-' 1 "registers for its cell"
+    holds_count alive_dropped '%r15,-' 0 "registers for a cell nothing uses after the first line"
+fi
 holds_count see '(push|pop) +%r(bx|1)' 0 "registers saved around an asm that only reads one"
 holds_count writes 'push +%r(bx|1)' 3 "registers saved (the three its asm names)"
-echo "ok   barriers: asm statements without an instruction and signal fences stop 8 functions' loads and stores from being joined, their neighbours load once; what an asm gives back is unknown, what it is given is kept"
+done
+echo "ok   barriers, with both code generators: asm statements without an instruction and signal fences stop 8 functions' loads and stores from being joined, their neighbours load once; what an asm gives back is unknown, what it is given is kept"
 
 # The floating builtins without a branch, a constant's folded.
 "$cc" -c -o "$work/floatbuiltins.o" "$tests/floatbuiltins.c" 2> "$work/floatbuiltins.cc" || fail "floatbuiltins.c does not compile: $(head -3 "$work/floatbuiltins.cc")"
 objdump -d --no-show-raw-insn "$work/floatbuiltins.o" > "$work/floatbuiltins.dump"
 dumped=floatbuiltins
 for name in magnitude_of is_infinite magnitude_known; do holds_count "$name" '[ \t]j[a-z]+ |mulsd|divsd|call' 0 "branches, multiplications, divisions and calls"; done
-holds_count magnitude_of 'and +%r' 1 "masks"
-holds_count magnitude_known 'and +%r' 0 "masks"
+holds_count magnitude_of 'and(p[sd])? +' 1 "masks"
+holds_count magnitude_known 'and(p[sd])? +' 0 "masks"
 echo "ok   floatbuiltins: a magnitude and a test for infinity are a mask, without a branch; of a constant, folded"
 
 # What the source says and mlx-cc passes over is said under
