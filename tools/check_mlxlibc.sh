@@ -12,6 +12,9 @@
 #     with the processor's vectors and with those of 16 bytes;
 #   - compiler/libc/tests/heap.c: malloc and its family, from one thread
 #     and from several, across fork, and under the leak check;
+#   - compiler/libc/tests/locks.c: mutexes, condition variables and
+#     read-write locks between threads and between processes, keys, the
+#     environment, the clocks;
 #   - tools/libm_check.py: libm.so.6 (compiler/libc/libm.mlx, built next
 #     to it) answers as the system's libm does, bit for bit or within a
 #     few ulps;
@@ -147,6 +150,13 @@ for threads in 1 4 8; do
     heap=$(timeout 120 env -i "$lib" "$work/heap" $threads 2>&1) || fail "malloc, $threads threads: $(tail -5 <<< "$heap")"
 done
 heap=$(XDG_STATE_HOME="$work/watched" MLX_LEAK_CHECK=1 timeout 240 "$lib" "$work/heap" 2 2>&1) || fail "malloc, watched: $(tail -5 <<< "$heap")"
+gcc -O1 -fno-builtin -Wall -Wextra compiler/libc/tests/locks.c -o "$work/locks" -lpthread 2> "$work/gcc.log" || fail "gcc: $(head -5 "$work/gcc.log")"
+[[ ! -s "$work/gcc.log" ]] || fail "gcc warnings: $(head -5 "$work/gcc.log")"
+locks=$(timeout 120 "$work/locks" 2>&1) || fail "locks on glibc: $(tail -3 <<< "$locks")"
+for _ in 1 2 3; do
+    locks=$(timeout 120 env -i "$lib" "$work/locks" 2>&1) || fail "locks: $(tail -3 <<< "$locks")"
+done
+echo "ok   $locks"
 echo "ok   malloc: blocks of every size and alignment keep their bytes, with 1, 4 and 8 threads, across fork, and watched"
 
 

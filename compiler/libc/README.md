@@ -202,6 +202,10 @@ and where it goes.
   error-checking), condition variables, rwlocks, spin locks, barriers,
   semaphores, keys with destructors, `pthread_once`, names, and C11's
   `threads.h` (`call_once`, `mtx_*`, `cnd_*`, `thrd_*`, `tss_*`) on them;
+  a lock waits on a private futex unless its attribute says that other
+  processes use it, one nobody waits for is given back with no system
+  call, and the stacks of up to five joined threads are kept for the next
+  (`compiler/libc/tests/locks.c`);
   `pthread_getattr_np` of the main thread describes the kernel's stack
   as glibc does (the mapping holding the first stack pointer in
   `/proc/self/maps`, as deep as `RLIMIT_STACK` allows), since

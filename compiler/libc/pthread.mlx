@@ -17,6 +17,7 @@ const loader = @import("./loader.mlx")
 const stdlib = @import("./stdlib.mlx")
 const builtin = @import("builtin")
 const brix = @import("../../std/bootstrap/os/brix.mlx")
+const pages = @import("../../std/bootstrap/os/pages.mlx")
 
 const DEFAULT_STACK: usize = 8388608
 const GUARD: usize = 4096
@@ -295,6 +296,33 @@ fn finishThread(block: usize, result: usize) -> void {
     }
 }
 
+// The stack of a thread that is over (its id word is 0): kept for the next
+// one, up to KEPT of them, as glibc keeps some, or given back. A new
+// mapping costs three calls and a fault for every page the thread touches.
+// Of a kept one the deeper part goes back to the system.
+const KEPT: usize = 5
+const KEPT_WARM: usize = 65536
+
+fn keepStack(block: usize) -> void {
+    const base = sys.getPointer(block + tcb.STACK)
+    const length = sys.getPointer(block + tcb.STACK_SIZE)
+    const deep = base + SIGNAL_STACK + GUARD
+    const warm = (block - KEPT_WARM) & ~(sys.PAGE - 1)
+    var kept = false
+    if freeStackCount < KEPT && warm > deep {
+        unsafe { pages.release(deep, warm - deep) }
+        sys.lock(&threadsLock)
+        if freeStackCount < KEPT {
+            freeStacks[freeStackCount] = base
+            freeStackSizes[freeStackCount] = length
+            freeStackCount += 1
+            kept = true
+        }
+        sys.unlock(&threadsLock)
+    }
+    if !kept { _ = sys.munmap(base, length) }
+}
+
 fn takeFreeStack(size: usize) -> usize {
     sys.lock(&threadsLock)
     var link: usize = @intFromPtr(&retiredBlocks)
@@ -423,7 +451,7 @@ pub export fn pthread_join(thread: usize, result: usize) -> i32 {
     waitForExit(block)
     if result != 0 { sys.putPointer(result, sys.getPointer(block + tcb.RESULT)) }
     forget(block)
-    _ = sys.munmap(sys.getPointer(block + tcb.STACK), sys.getPointer(block + tcb.STACK_SIZE))
+    keepStack(block)
     return 0
 }
 
@@ -460,7 +488,7 @@ pub export fn pthread_detach(thread: usize) -> i32 {
         // once the kernel has let go of the id word.
         waitForExit(block)
         forget(block)
-        _ = sys.munmap(sys.getPointer(block + tcb.STACK), sys.getPointer(block + tcb.STACK_SIZE))
+        keepStack(block)
     }
     return 0
 }
@@ -699,7 +727,30 @@ pub export fn pthread_key_delete(key: u32) -> i32 {
     return 0
 }
 
+// (On a thread with a block of its own, which its thread pointer leads to:
+// the value, or nothing when its generation is not the key's.)
+inline fn ownValue(key: u32) -> usize {
+    return unsafe { @asm(usize, "
+        xor eax, eax
+        mov rcx, {MAGIC}
+        cmp [{thread} + {MAGIC_AT}], rcx
+        jne done
+        mov ecx, edi
+        cmp ecx, {COUNT}
+        jae done
+        lea rdx, [{generations}]
+        mov rdx, [rdx + rcx * 8]
+        cmp rdx, [{thread} + rcx * 8 + {GENERATIONS}]
+        cmove rax, [{thread} + rcx * 8 + {VALUES}]
+    done:
+        ", .key = in(rdi, key), .thread = in(reg, @threadPointer()), .value = out(rax), .generations = symbol(keyGenerations),
+        .MAGIC = const(tcb.MAGIC0), .MAGIC_AT = const(tcb.MAGIC_LOW), .COUNT = const(tcb.KEY_COUNT),
+        .GENERATIONS = const(tcb.KEY_GENERATIONS), .VALUES = const(tcb.KEYS), clobber(rcx, rdx)) }
+}
+
 pub export fn pthread_getspecific(key: u32) -> usize {
+    const value = ownValue(key)
+    if value != 0 { return value }
     if @intCast(usize, key) >= tcb.KEY_COUNT { return 0 }
     const block = tcb.current()
     if block == 0 { return 0 }
@@ -708,7 +759,33 @@ pub export fn pthread_getspecific(key: u32) -> usize {
     return sys.getPointer(block + tcb.KEYS + index * 8)
 }
 
+// Whether it was set.
+inline fn setOwnValue(key: u32, value: usize) -> bool {
+    return unsafe { @asm(u32, "
+        xor eax, eax
+        mov rcx, {MAGIC}
+        cmp [{thread} + {MAGIC_AT}], rcx
+        jne done
+        mov ecx, edi
+        cmp ecx, {COUNT}
+        jae done
+        lea rdx, [{used}]
+        cmp byte [rdx + rcx], 0
+        je done
+        lea rdx, [{generations}]
+        mov rdx, [rdx + rcx * 8]
+        mov [{thread} + rcx * 8 + {VALUES}], {value}
+        mov [{thread} + rcx * 8 + {GENERATIONS}], rdx
+        mov eax, 1
+    done:
+        ", .key = in(rdi, key), .value = in(rsi, value), .thread = in(reg, @threadPointer()), .set = out(rax),
+        .generations = symbol(keyGenerations), .used = symbol(keyUsed),
+        .MAGIC = const(tcb.MAGIC0), .MAGIC_AT = const(tcb.MAGIC_LOW), .COUNT = const(tcb.KEY_COUNT),
+        .GENERATIONS = const(tcb.KEY_GENERATIONS), .VALUES = const(tcb.KEYS), clobber(rcx, rdx)) } != 0
+}
+
 pub export fn pthread_setspecific(key: u32, value: usize) -> i32 {
+    if setOwnValue(key, value) { return 0 }
     if @intCast(usize, key) >= tcb.KEY_COUNT || keyUsed[@intCast(usize, key)] == 0 { return sys.EINVAL }
     const block = tcb.current()
     if block == 0 { return sys.ENOMEM }
@@ -766,10 +843,18 @@ const KIND_NORMAL: i32 = 0
 const KIND_RECURSIVE: i32 = 1
 const KIND_ERRORCHECK: i32 = 2
 const KIND_INHERIT: i32 = 32
+// A mutex other processes use too (pthread_mutexattr_setpshared; glibc's
+// bit): its futex is looked up by the page behind the address. Of the
+// others the kernel needs the address alone, which costs less.
+const KIND_SHARED: i32 = 128
+// The attribute's bit for it.
+const ATTRIBUTE_SHARED: i32 = 1073741824
 // A mutex attribute's protocol, above its kind (glibc's place for it).
 const PROTOCOL_SHIFT: u5 = 28
 
 fn mutexKind(mutex: usize) -> i32 { return sys.getI32(mutex + 16) & 3 }
+
+fn isPrivate(mutex: usize) -> bool { return sys.getI32(mutex + 16) & KIND_SHARED == 0 }
 
 fn inherits(mutex: usize) -> bool {
     if comptime builtin.os == builtin.Os.brixos { return sys.getI32(mutex + 16) & KIND_INHERIT != 0 }
@@ -800,7 +885,7 @@ fn relativeTimeout(deadline: usize, clock: i32, relative: *[2]i64) -> i32 {
     return 0
 }
 
-fn lockWord(word: *u32, deadline: usize, clock: i32) -> i32 {
+fn lockWord(word: *u32, deadline: usize, clock: i32, private: bool) -> i32 {
     const first = @cmpxchgStrong(u32, word, 0, 1, acquire, monotonic)
     if first.0 { return 0 }
     var seen = first.1
@@ -815,10 +900,10 @@ fn lockWord(word: *u32, deadline: usize, clock: i32) -> i32 {
                 var relative: [2]i64 = [2]i64{ 0, 0 }
                 const left = relativeTimeout(deadline, clock, &relative)
             if left != 0 { return left }
-                const waited = sys.futexWait(@intFromPtr(word), 2, @intFromPtr(&relative), false)
+                const waited = sys.futexWait(@intFromPtr(word), 2, @intFromPtr(&relative), private)
                 if waited == -110 { return sys.ETIMEDOUT }
             } else {
-                _ = sys.futexWait(@intFromPtr(word), 2, 0, false)
+                _ = sys.futexWait(@intFromPtr(word), 2, 0, private)
             }
         }
         const again = @cmpxchgStrong(u32, word, 0, 2, acquire, monotonic)
@@ -828,9 +913,10 @@ fn lockWord(word: *u32, deadline: usize, clock: i32) -> i32 {
     return 0
 }
 
-fn unlockWord(word: *u32) -> void {
+// (`private` was read before: once the word is 0 the mutex may be gone.)
+fn unlockWord(word: *u32, private: bool) -> void {
     const previous = @atomicRmw(u32, word, xchg, 0, release)
-    if previous == 2 { _ = sys.futexWake(@intFromPtr(word), 1, false) }
+    if previous == 2 { _ = sys.futexWake(@intFromPtr(word), 1, private) }
 }
 
 // The monotonic deadline `relative` (seconds, nanoseconds: what
@@ -921,14 +1007,14 @@ fn inheritUnlock(mutex: usize) -> i32 {
 fn mutexLock(mutex: usize, deadline: usize, clock: i32) -> i32 {
     if inherits(mutex) { return inheritLock(mutex, deadline, clock, false) }
     const kind = mutexKind(mutex)
-    if kind == KIND_NORMAL { return lockWord(sys.word(mutex), deadline, clock) }
+    if kind == KIND_NORMAL { return lockWord(sys.word(mutex), deadline, clock, isPrivate(mutex)) }
     const me = tcb.ownId()
     if @atomicLoad(u32, sys.word(mutex), acquire) != 0 && sys.get32(mutex + 8) == me {
         if kind == KIND_ERRORCHECK { return sys.EDEADLK }
         sys.put32(mutex + 4, sys.get32(mutex + 4) + 1)
         return 0
     }
-    const status = lockWord(sys.word(mutex), deadline, clock)
+    const status = lockWord(sys.word(mutex), deadline, clock, isPrivate(mutex))
     if status != 0 { return status }
     sys.put32(mutex + 8, me)
     sys.put32(mutex + 4, 1)
@@ -939,12 +1025,15 @@ pub export fn pthread_mutex_init(mutex: usize, attributes: usize) -> i32 {
     sys.fill(mutex, 0, 40)
     if attributes != 0 {
         const asked = sys.getI32(attributes)
-        sys.putI32(mutex + 16, (asked & 3) | (if (asked >> PROTOCOL_SHIFT) & 3 == 1 { KIND_INHERIT } else { 0 }))
+        sys.putI32(mutex + 16, (asked & 3) | (if (asked >> PROTOCOL_SHIFT) & 3 == 1 { KIND_INHERIT } else { 0 }) | (if asked & ATTRIBUTE_SHARED != 0 { KIND_SHARED } else { 0 }))
     }
     return 0
 }
 pub export fn pthread_mutex_destroy(mutex: usize) -> i32 { return 0 }
-pub export fn pthread_mutex_lock(mutex: usize) -> i32 { return mutexLock(mutex, 0, 0) }
+pub export fn pthread_mutex_lock(mutex: usize) -> i32 {
+    if sys.getI32(mutex + 16) & (3 | KIND_INHERIT) == 0 && @cmpxchgStrong(u32, sys.word(mutex), 0, 1, acquire, monotonic).0 { return 0 }
+    return mutexLock(mutex, 0, 0)
+}
 pub export fn pthread_mutex_timedlock(mutex: usize, deadline: usize) -> i32 { return mutexLock(mutex, deadline, 0) }
 pub export fn pthread_mutex_clocklock(mutex: usize, clock: i32, deadline: usize) -> i32 { return mutexLock(mutex, deadline, clock) }
 
@@ -965,6 +1054,10 @@ pub export fn pthread_mutex_trylock(mutex: usize) -> i32 {
 }
 
 pub export fn pthread_mutex_unlock(mutex: usize) -> i32 {
+    if sys.getI32(mutex + 16) & (3 | KIND_INHERIT) == 0 {
+        unlockWord(sys.word(mutex), isPrivate(mutex))
+        return 0
+    }
     if inherits(mutex) { return inheritUnlock(mutex) }
     if mutexKind(mutex) != KIND_NORMAL {
         if @atomicLoad(u32, sys.word(mutex), acquire) == 0 || sys.get32(mutex + 8) != tcb.ownId() { return sys.EPERM }
@@ -976,7 +1069,7 @@ pub export fn pthread_mutex_unlock(mutex: usize) -> i32 {
         sys.put32(mutex + 8, 0)
         sys.put32(mutex + 4, 0)
     }
-    unlockWord(sys.word(mutex))
+    unlockWord(sys.word(mutex), isPrivate(mutex))
     return 0
 }
 
@@ -995,9 +1088,13 @@ pub export fn pthread_mutexattr_gettype(attributes: usize, kind: usize) -> i32 {
     sys.putI32(kind, sys.getI32(attributes) & 3)
     return 0
 }
-pub export fn pthread_mutexattr_setpshared(attributes: usize, shared: i32) -> i32 { return 0 }
+pub export fn pthread_mutexattr_setpshared(attributes: usize, shared: i32) -> i32 {
+    if shared != 0 && shared != 1 { return sys.EINVAL }
+    sys.putI32(attributes, (sys.getI32(attributes) & ~ATTRIBUTE_SHARED) | (if shared != 0 { ATTRIBUTE_SHARED } else { 0 }))
+    return 0
+}
 pub export fn pthread_mutexattr_getpshared(attributes: usize, shared: usize) -> i32 {
-    sys.putI32(shared, 0)
+    sys.putI32(shared, if sys.getI32(attributes) & ATTRIBUTE_SHARED != 0 { 1 } else { 0 })
     return 0
 }
 // PTHREAD_PRIO_NONE (0) and PTHREAD_PRIO_INHERIT (1); a priority ceiling
@@ -1016,11 +1113,15 @@ pub export fn pthread_mutexattr_setrobust(attributes: usize, robust: i32) -> i32
 
 // --- condition variables --------------------------------------------------------------
 // Word 0 a sequence number the signals advance, word 1 the count of
-// waiters, word 2 the clock (pthread_condattr_setclock), all zero at rest.
+// waiters, word 2 the clock (pthread_condattr_setclock), word 3 whether
+// other processes use it (pthread_condattr_setpshared), all zero at rest.
 
 pub export fn pthread_cond_init(cond: usize, attributes: usize) -> i32 {
     sys.fill(cond, 0, 48)
-    if attributes != 0 { sys.putI32(cond + 8, sys.getI32(attributes) >> 1) }
+    if attributes != 0 {
+        sys.putI32(cond + 8, sys.getI32(attributes) >> 1)
+        sys.putI32(cond + 12, sys.getI32(attributes) & 1)
+    }
     return 0
 }
 pub export fn pthread_cond_destroy(cond: usize) -> i32 { return 0 }
@@ -1037,11 +1138,11 @@ fn condWait(cond: usize, mutex: usize, deadline: usize, clock_override: i32) -> 
         if left != 0 {
             status = left
         } else {
-            const waited = sys.futexWait(cond, sequence, @intFromPtr(&relative), false)
+            const waited = sys.futexWait(cond, sequence, @intFromPtr(&relative), sys.get32(cond + 12) == 0)
             if waited == -110 { status = sys.ETIMEDOUT }
         }
     } else {
-        _ = sys.futexWait(cond, sequence, 0, false)
+        _ = sys.futexWait(cond, sequence, 0, sys.get32(cond + 12) == 0)
     }
     _ = @atomicRmw(u32, sys.word(cond + 4), sub, 1, acq_rel)
     _ = pthread_mutex_lock(mutex)
@@ -1052,15 +1153,22 @@ pub export fn pthread_cond_wait(cond: usize, mutex: usize) -> i32 { return condW
 pub export fn pthread_cond_timedwait(cond: usize, mutex: usize, deadline: usize) -> i32 { return condWait(cond, mutex, deadline, -1) }
 pub export fn pthread_cond_clockwait(cond: usize, mutex: usize, clock: i32, deadline: usize) -> i32 { return condWait(cond, mutex, deadline, clock) }
 
+// A thread that waits read the sequence and was counted before it gave the
+// mutex back. So who changed something under the mutex since sees it
+// counted, and when nobody is, nobody waits for this signal.
 pub export fn pthread_cond_signal(cond: usize) -> i32 {
+    if @atomicLoad(u32, sys.word(cond + 4), acquire) == 0 { return 0 }
+    const private = sys.get32(cond + 12) == 0
     _ = @atomicRmw(u32, sys.word(cond), add, 1, acq_rel)
-    if @atomicLoad(u32, sys.word(cond + 4), acquire) != 0 { _ = sys.futexWake(cond, 1, false) }
+    _ = sys.futexWake(cond, 1, private)
     return 0
 }
 
 pub export fn pthread_cond_broadcast(cond: usize) -> i32 {
+    if @atomicLoad(u32, sys.word(cond + 4), acquire) == 0 { return 0 }
+    const private = sys.get32(cond + 12) == 0
     _ = @atomicRmw(u32, sys.word(cond), add, 1, acq_rel)
-    if @atomicLoad(u32, sys.word(cond + 4), acquire) != 0 { _ = sys.futexWake(cond, 2147483647, false) }
+    _ = sys.futexWake(cond, 2147483647, private)
     return 0
 }
 
@@ -1078,16 +1186,27 @@ pub export fn pthread_condattr_getclock(attributes: usize, clock: usize) -> i32 
     sys.putI32(clock, sys.getI32(attributes) >> 1)
     return 0
 }
-pub export fn pthread_condattr_setpshared(attributes: usize, shared: i32) -> i32 { return 0 }
+pub export fn pthread_condattr_setpshared(attributes: usize, shared: i32) -> i32 {
+    if shared != 0 && shared != 1 { return sys.EINVAL }
+    sys.putI32(attributes, (sys.getI32(attributes) & ~@intCast(i32, 1)) | shared)
+    return 0
+}
+pub export fn pthread_condattr_getpshared(attributes: usize, shared: usize) -> i32 {
+    sys.putI32(shared, sys.getI32(attributes) & 1)
+    return 0
+}
 
 // --- read-write locks -----------------------------------------------------------------
 // Word 0: the readers, or 0x80000000 for a writer; word 1 a futex the
-// waiters sleep on (its value changes with every release).
+// waiters sleep on (its value changes with every release somebody waits
+// for); word 2 how many threads wait; word 3 whether other processes use
+// the lock (pthread_rwlockattr_setpshared).
 
 const WRITER: u32 = 2147483648
 
 pub export fn pthread_rwlock_init(lock: usize, attributes: usize) -> i32 {
     sys.fill(lock, 0, 56)
+    if attributes != 0 { sys.put32(lock + 12, sys.get32(attributes + 4)) }
     return 0
 }
 pub export fn pthread_rwlock_destroy(lock: usize) -> i32 { return 0 }
@@ -1099,7 +1218,7 @@ pub export fn pthread_rwlock_destroy(lock: usize) -> i32 { return 0 }
 // tv_nsec outside [0, 1e9), ETIMEDOUT once it has passed, 0 otherwise.
 fn rwWait(lock: usize, generation: u32, deadline: usize) -> i32 {
     if deadline == 0 {
-        _ = sys.futexWait(lock + 4, generation, 0, false)
+        _ = sys.futexWait(lock + 4, generation, 0, sys.get32(lock + 12) == 0)
         return 0
     }
     const nanoseconds = @bitCast(i64, sys.get64(deadline + 8))
@@ -1107,32 +1226,45 @@ fn rwWait(lock: usize, generation: u32, deadline: usize) -> i32 {
     var relative: [2]i64 = [2]i64{ 0, 0 }
     const left = relativeTimeout(deadline, 0, &relative)
         if left != 0 { return left }
-    const waited = sys.futexWait(lock + 4, generation, @intFromPtr(&relative), false)
+    const waited = sys.futexWait(lock + 4, generation, @intFromPtr(&relative), sys.get32(lock + 12) == 0)
     if waited == -110 { return sys.ETIMEDOUT }
     return 0
 }
 
+// The lock was given back by an atomic exchange of word 0 before this. A
+// thread that waits was counted by one before it looked at word 0 a last
+// time: it saw the lock free, or is seen here.
 fn rwRelease(lock: usize) -> void {
+    if @atomicLoad(u32, sys.word(lock + 8), seq_cst) == 0 { return }
     _ = @atomicRmw(u32, sys.word(lock + 4), add, 1, acq_rel)
-    _ = sys.futexWake(lock + 4, 2147483647, false)
+    _ = sys.futexWake(lock + 4, 2147483647, sys.get32(lock + 12) == 0)
 }
 
 fn rwRead(lock: usize, deadline: usize) -> i32 {
-    while true {
+    var counted = false
+    var status: i32 = 0
+    while status == 0 {
         const generation = @atomicLoad(u32, sys.word(lock + 4), acquire)
-        const state = @atomicLoad(u32, sys.word(lock), acquire)
+        const state = @atomicLoad(u32, sys.word(lock), seq_cst)
         if state & WRITER == 0 {
             const taken = @cmpxchgWeak(u32, sys.word(lock), state, state + 1, acq_rel, acquire)
-            if taken.0 { return 0 }
-            continue
+            if taken.0 { break }
+        } else if !counted {
+            _ = @atomicRmw(u32, sys.word(lock + 8), add, 1, seq_cst)
+            counted = true
+        } else {
+            status = rwWait(lock, generation, deadline)
         }
-        const status = rwWait(lock, generation, deadline)
-        if status != 0 { return status }
     }
-    return 0
+    if counted { _ = @atomicRmw(u32, sys.word(lock + 8), sub, 1, acq_rel) }
+    return status
 }
 
-pub export fn pthread_rwlock_rdlock(lock: usize) -> i32 { return rwRead(lock, 0) }
+pub export fn pthread_rwlock_rdlock(lock: usize) -> i32 {
+    const state = @atomicLoad(u32, sys.word(lock), acquire)
+    if state & WRITER == 0 && @cmpxchgWeak(u32, sys.word(lock), state, state + 1, acq_rel, acquire).0 { return 0 }
+    return rwRead(lock, 0)
+}
 
 pub export fn pthread_rwlock_tryrdlock(lock: usize) -> i32 {
     while true {
@@ -1145,17 +1277,27 @@ pub export fn pthread_rwlock_tryrdlock(lock: usize) -> i32 {
 }
 
 fn rwWrite(lock: usize, deadline: usize) -> i32 {
-    while true {
+    var counted = false
+    var status: i32 = 0
+    while status == 0 {
         const generation = @atomicLoad(u32, sys.word(lock + 4), acquire)
-        const taken = @cmpxchgStrong(u32, sys.word(lock), 0, WRITER, acq_rel, acquire)
-        if taken.0 { return 0 }
-        const status = rwWait(lock, generation, deadline)
-        if status != 0 { return status }
+        const taken = @cmpxchgStrong(u32, sys.word(lock), 0, WRITER, seq_cst, seq_cst)
+        if taken.0 { break }
+        if !counted {
+            _ = @atomicRmw(u32, sys.word(lock + 8), add, 1, seq_cst)
+            counted = true
+        } else {
+            status = rwWait(lock, generation, deadline)
+        }
     }
-    return 0
+    if counted { _ = @atomicRmw(u32, sys.word(lock + 8), sub, 1, acq_rel) }
+    return status
 }
 
-pub export fn pthread_rwlock_wrlock(lock: usize) -> i32 { return rwWrite(lock, 0) }
+pub export fn pthread_rwlock_wrlock(lock: usize) -> i32 {
+    if @cmpxchgStrong(u32, sys.word(lock), 0, WRITER, acq_rel, acquire).0 { return 0 }
+    return rwWrite(lock, 0)
+}
 
 pub export fn pthread_rwlock_trywrlock(lock: usize) -> i32 {
     const taken = @cmpxchgStrong(u32, sys.word(lock), 0, WRITER, acq_rel, acquire)
@@ -1165,9 +1307,9 @@ pub export fn pthread_rwlock_trywrlock(lock: usize) -> i32 {
 pub export fn pthread_rwlock_unlock(lock: usize) -> i32 {
     const state = @atomicLoad(u32, sys.word(lock), acquire)
     if state & WRITER != 0 {
-        @atomicStore(u32, sys.word(lock), 0, release)
+        _ = @atomicRmw(u32, sys.word(lock), xchg, 0, seq_cst)
     } else if state > 0 {
-        const left = @atomicRmw(u32, sys.word(lock), sub, 1, acq_rel)
+        const left = @atomicRmw(u32, sys.word(lock), sub, 1, seq_cst)
         if left != 1 { return 0 }
     } else {
         return sys.EPERM
@@ -1184,7 +1326,16 @@ pub export fn pthread_rwlockattr_init(attributes: usize) -> i32 {
 }
 pub export fn pthread_rwlockattr_destroy(attributes: usize) -> i32 { return 0 }
 pub export fn pthread_rwlockattr_setkind_np(attributes: usize, kind: i32) -> i32 { return 0 }
-pub export fn pthread_rwlockattr_setpshared(attributes: usize, shared: i32) -> i32 { return 0 }
+// (The attribute: word 0 the kind, word 1 whether processes share it.)
+pub export fn pthread_rwlockattr_setpshared(attributes: usize, shared: i32) -> i32 {
+    if shared != 0 && shared != 1 { return sys.EINVAL }
+    sys.putI32(attributes + 4, shared)
+    return 0
+}
+pub export fn pthread_rwlockattr_getpshared(attributes: usize, shared: usize) -> i32 {
+    sys.putI32(shared, sys.getI32(attributes + 4))
+    return 0
+}
 
 // --- spin locks and barriers --------------------------------------------------------------
 
