@@ -15,6 +15,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -161,6 +162,17 @@ static void mistake(int which, size_t size) {
     if (!WIFSIGNALED(status) || WTERMSIG(status) != SIGABRT) bad("a mistake with a block that nobody says", which * 1000000 + size, status);
 }
 
+// A signal's handler may make a child (_Fork), wherever in malloc the
+// thread was.
+static volatile int handled;
+static void branch(int signal) {
+    (void)signal;
+    int status = 0; pid_t child = _Fork();
+    if (child == 0) _exit(3);
+    if (child < 0 || waitpid(child, &status, 0) != child || WEXITSTATUS(status) != 3) _exit(8);
+    handled++;
+}
+
 int main(int count, char **arguments) {
     int threads = count > 1 ? atoi(arguments[1]) : 4;
     // Every size at every alignment of its own: no two blocks share a byte.
@@ -253,6 +265,21 @@ int main(int count, char **arguments) {
       }
       int status = 0; waitpid(child, &status, 0);
       if (status) bad("calloc in locked memory", status, 0); }
+    { pid_t child = fork();
+      if (child == 0) {
+          signal(SIGALRM, branch);
+          struct itimerval often = { { 0, 300 }, { 0, 300 } }; setitimer(ITIMER_REAL, &often, 0);
+          while (handled < 1500) {
+              enum { BLOCKS = 200 }; char *p[BLOCKS];
+              for (int i = 0; i < BLOCKS; i++) { p[i] = p_malloc(20000); if (!p[i]) _exit(9); p[i][0] = 1; }
+              for (int i = 0; i < BLOCKS; i++) free(p[i]);
+          }
+          _exit(0);
+      }
+      // (Not by its own alarm: that is what it counts.)
+      int status = 0, waited = 0;
+      while (waitpid(child, &status, WNOHANG) == 0) { if (++waited == 30000) { kill(child, SIGKILL); bad("a child made in a handler: the heap stands still", 0, 0); } usleep(1000); }
+      if (status) bad("a child made in a handler", status, 0); }
     // Threads, two rounds: the second finds what ended threads gave back.
     for (int round = 0; round < 2; round++) {
         pthread_t t[64];

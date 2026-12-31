@@ -215,11 +215,20 @@ and where it goes.
   a lock waits on a private futex unless its attribute says that other
   processes use it, one nobody waits for is given back with no system
   call, and the stacks of up to five joined threads are kept for the next
-  (`compiler/libc/tests/locks.c`);
+  (`compiler/libc/tests/locks.c`). What a program may destroy the moment
+  its use is over is not touched after it: a read-write lock and a
+  semaphore are given back by one exchange, which says too whether somebody
+  waits, and `pthread_cond_destroy` and `pthread_barrier_destroy` wait for
+  the threads that are still on their way out;
   `pthread_getattr_np` of the main thread describes the kernel's stack
   as glibc does (the mapping holding the first stack pointer in
   `/proc/self/maps`, as deep as `RLIMIT_STACK` allows), since
   JavaScriptCore's stack limits are taken from it.
+- **`fork.mlx`**: `fork`, `vfork` (the same), `_Fork`, and `syscall`, which
+  can be one. `fork` holds the open streams' list and the heap meanwhile,
+  and in the child the words another thread may have held (streams, threads,
+  keys, an unfinished `pthread_once`) begin anew. `_Fork` holds nothing and
+  may be called in a signal's handler.
 - **`loader.mlx`**: the dynamic loader: the list of loaded objects (the
   first five words of a record are glibc's `struct link_map`, and
   `_r_debug` through the program's `DT_DEBUG`, so gdb lists the libraries),
