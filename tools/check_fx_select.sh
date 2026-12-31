@@ -5,8 +5,9 @@
 # memory, a compare with memory and a way without a frame where they must
 # be, and none where a store, a call, a second reader or `volatile` is in
 # the way; and on those of machineatomics.c: an atomic change without the
-# old value where nobody wants it; and on those of fxbits.c: one bit
-# asked by a count. (check_fx.sh runs the programs.) What is
+# old value where nobody wants it; on those of fxbits.c: one bit asked by
+# a count; and on those of fxcoldcalls.c: no register saved for a call
+# seldom made. (check_fx.sh runs the programs.) What is
 # looked at is the compiler's own text of the finished code
 # (MLX_FX_DUMP=NAME:code).
 #
@@ -20,9 +21,9 @@ cc=${1:-mlx-out/bin/mlx-cc}
 fail() { echo "FAIL $1" >&2; exit 1; }
 
 export MLX_FX=2 MLX_FX_BACKEND=x86 MLX_FX_CHECK=1
-for name in machineforms machineatomics fxbits; do
+for name in machineforms machineatomics fxbits fxcoldcalls; do
     source=compiler/cc/tests/$name.c
-    MLX_FX_DUMP=$([[ $name == fxbits ]] && echo b_ || echo m_):code MLX_FX_STATS=1 "$cc" -O2 -c -o "$work/$name.o" "$source" > "$work/$name.code" 2>&1 || fail "$source does not compile: $(head -3 "$work/$name.code")"
+    MLX_FX_DUMP=$(case $name in fxbits) echo b_;; fxcoldcalls) echo c_;; *) echo m_;; esac):code MLX_FX_STATS=1 "$cc" -O2 -c -o "$work/$name.o" "$source" > "$work/$name.code" 2>&1 || fail "$source does not compile: $(head -3 "$work/$name.code")"
     ! grep "not selected" "$work/$name.code" || fail "$source: selection left a function to the old back end"
     grep -v '^fx: ' "$work/$name.code" >> "$work/forms.code"
 done
@@ -133,7 +134,8 @@ for name in m_early_out m_early_load; do
     code "$name" | grep -q '^ret.8/1' || fail "$name: no way returns without the frame"
     code "$name" | grep -q '^ret.8 ' || fail "$name: no way returns with it"
 done
-[[ $(code m_early_load | grep -n -E '\*[1248][+-]' | head -1 | cut -d: -f1) -le 2 ]] || fail "m_early_load: its first load is not at its entry"
+# (A parameter may be moved out of a call's way first.)
+[[ $(code m_early_load | grep -n -E '\*[1248][+-]' | head -1 | cut -d: -f1) -le 3 ]] || fail "m_early_load: its first load is not at its entry"
 echo "ok   the way that calls nobody has no frame, the other one has"
 has m_local_address '^lea\.8 .*:d@rdi, o'
 hasnot m_local_address '^mov\.8 .*:d@rdi'
@@ -203,4 +205,9 @@ for name in b_word b_word_down b_word_signed b_byte b_signed_byte; do
 done
 for name in b_mixed b_low_half b_kept b_two_bits b_two_down; do hasnot "$name" '^bt'; done
 echo "ok   one bit is asked by bt where the register has every bit the count can name, and by a shift where it has not or the mask is wanted elsewhere"
+# Values over calls seldom made, and over one every round makes.
+# (One that is not named before the calls costs the same either way.)
+for name in c_two_cold c_loop_cold c_one_way c_result; do hasnot "$name" '@(r12|r13|r14|r15)'; done
+for register in rbx r12 r13; do has c_loop_usual "@$register"; done
+echo "ok   values over a call on a way seldom taken are stored round the call, not kept in registers the function saves"
 echo "check_fx_select: all passed"

@@ -180,7 +180,8 @@ Built:
 - `passes/tails.mlx`: equal ends of blocks that go on in one block, or
   end in the same trap, are one end.
 - `passes/stores.mlx`: two stores of constants, or of two loads side by
-  side, into neighbouring places are one store.
+  side, into neighbouring places are one store. (The loads must be as
+  wide as the stores: of a wider one only a part is stored.)
 - `passes/dse.mlx`: a store written again later in its block with no
   reader between, a store of the value just loaded from the same
   place, the stores into a local object nothing reads.
@@ -391,7 +392,7 @@ All are environment variables of mlx-cc; mlx4 reads `MLX_FX`,
 | `MLX_FX_BACKEND=x86` | the machine IR, its register allocation and its emitter instead of the way back to LIR |
 | `MLX_FX_RA=simple` | the simple allocator instead of the linear scan |
 | `MLX_FX_CHECK=1` | the checker of the register allocation after each function |
-| `MLX_FX_PLAIN=N` | steps of the machine code left out, the sum of: 1 loads read in place, 2 registers joined, 4 peepholes, 8 the order of the blocks, 16 save points, 32 functions without a frame, 64 the order in which the allocator sees the blocks, 128 a callee-saved register taken from a value that loses less, 256 values that come back where the ways are seldom taken, 512 what is guessed of a branch's ways |
+| `MLX_FX_PLAIN=N` | steps of the machine code left out, the sum of: 1 loads read in place, 2 registers joined, 4 peepholes, 8 the order of the blocks, 16 save points, 32 functions without a frame, 64 the order in which the allocator sees the blocks, 128 a callee-saved register taken from a value that loses less, 256 values that come back where the ways are seldom taken, 512 what is guessed of a branch's ways, 1024 values stored round calls on ways seldom taken instead of a callee-saved register more |
 | `MLX_FX_INLINE_LIMIT=N` | at most N calls inlined (to find the one that breaks a program) |
 | `MLX_FX_INLINE_BASE`, `_HOT`, `_DECLARED` | the inliner's sizes for a callee: on a cold way, on any other, declared inline |
 | `MLX_FX_INLINE_LOOP`, `_RARE`, `_AGAIN`, `_GROWTH` | in percent: how much of the limit a site has in a loop, one seldom come to, one whose callee is in the function already; how much a function may grow by |
@@ -487,6 +488,11 @@ proves the result. The parts, in the order they run:
   before the call. When no such register is free, the value takes it from
   one that loses less by going: what each would pay for all its uses
   behind calls is added up (`loss`).
+- A callee-saved register nobody has yet costs a push and a pop on every
+  way through the frame (`savedFor`: how often). A value that lives over
+  calls only where the function seldom comes is stored and loaded round
+  them when that is less (`spares`): it stays in a register the calls
+  destroy on the usual way.
 - A value in its slot comes back at its next use, or at the start of a
   block before it, where the ways out of the blocks it waits in are taken
   less often (`comeBack`: the sum over these ways, and over the ways in
