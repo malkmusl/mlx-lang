@@ -363,9 +363,35 @@ static void *changes(void *given) {
     }
     return given;
 }
+// The same by hand: the pointers as they are between two stores.
+static void each_half(void) {
+    for (int way = 0; way < 6; way++) {
+        FILE *f = tmpfile(); int status = 0; if (!f) bad("tmpfile", errno, 0);
+        int reads = way == 3 || way == 4;
+        if (reads) ungetc('y', f); else putc('x', f);
+        if (way == 5) __fpurge(f);
+        FILE whole = *f;
+        if (way == 0) f->_IO_write_ptr = f->_IO_write_end = 0;    // turning to writing
+        if (way == 1) f->_IO_write_base = 0;                      // giving it up
+        if (way == 2) f->_IO_write_base = f->_IO_write_ptr = 0;
+        if (way == 3) f->_IO_read_ptr = f->_IO_read_end = 0;      // turning to reading
+        if (way == 4) f->_IO_read_base = f->_IO_read_ptr = 0;
+        if (way == 5) f->_IO_buf_end = 0;                         // getting a buffer
+        pid_t child = fork();
+        if (child == 0) {
+            alarm(20);
+            if ((reads ? getc(f) != EOF : putc('x', f) != 'x') || fflush(f) || fclose(f)) _exit(13);
+            exit(0);
+        }
+        *f = whole;
+        if (waitpid(child, &status, 0) != child || status) bad("a child's stream between two stores", way, status);
+        fclose(f);
+    }
+}
 static void half_changed(void) {
     pthread_t t; forking = 1; torn = fopen("/dev/null", "r+"); if (!torn) bad("/dev/null", errno, 0);
     pthread_create(&t, 0, changes, 0);
+    each_half();
     for (int i = 0; i < 1000; i++) {
         int status = 0; pid_t child = fork();
         if (child == 0) {
