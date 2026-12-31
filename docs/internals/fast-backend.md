@@ -242,7 +242,8 @@ value, bit-fields, floats, 128 bits, narrow types, volatile, atomics,
 of which one half went each way, and from `g++ -O0` where one is
 installed; `random_arith.py` (values at their edges) and
 `random_memory.py` (accesses that meet) make as many C programs of small
-functions. A test program that a fault of fx
+functions, `random_vectors.py` as many C++ ones over values of 128 bits.
+A test program that a fault of fx
 came down to is `compiler/cc/tests/fx*.c`.
 
 ## The register allocation
@@ -333,10 +334,10 @@ runs on a function with an irreducible loop.
 - unroll: an innermost loop whose one latch is its only way out and
   whose header phis, run from their constants, leave after at most 8
   turns (turns x nodes at most 64) is laid out turn after turn. A loop
-  over lanes (one block that stores and calls nothing) may have 16 turns
-  and 96 nodes where the client takes vectors; there the counters and
-  the arithmetic on them alone do not count, for they are constants in
-  every copy.
+  over lanes (one block that calls nothing) may have 16 turns and 96
+  nodes, 48 when it stores nothing, where the client takes vectors;
+  there the counters and the arithmetic on them alone do not count, for
+  they are constants in every copy.
 - switches: a tree of `brif (icmp x, constant)` over one value is asked
   what it does by walking it for every constant it compares with, the
   neighbours of each and the ends of the number line. Dense (5 runs of

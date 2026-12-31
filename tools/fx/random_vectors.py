@@ -1,0 +1,150 @@
+# random_vectors.py SEED: a random C++ program over values of 128 bits:
+# SSE2's intrinsics, GCC's vector types with their operators, lanes read
+# and written one by one, in loops and in branches, structs of four
+# floats, values taken apart into words and put together again, over
+# calls. Every function gets a few operations and habits of its own; it
+# prints a sum of all bytes it leaves. (tools/check_fx_random.sh)
+import random, sys
+R = random.Random(int(sys.argv[1]))
+print('''#include <emmintrin.h>
+#include <stdio.h>
+#include <string.h>
+typedef int I4 __attribute__((vector_size(16)));
+typedef unsigned U4 __attribute__((vector_size(16)));
+typedef short S8 __attribute__((vector_size(16)));
+typedef unsigned short W8 __attribute__((vector_size(16)));
+typedef unsigned char B16 __attribute__((vector_size(16)));
+typedef long long L2 __attribute__((vector_size(16)));
+typedef float F4 __attribute__((vector_size(16)));
+struct Four { float x, y, z, w; };
+#define NOINLINE __attribute__((noinline))
+static unsigned char in[512], out[512];
+static unsigned long long sum;
+static void add(const void *at, int bytes) { const unsigned char *p = (const unsigned char *)at; for (int i = 0; i < bytes; i++) sum = (sum ^ p[i]) * 1099511628211ull + 7; }
+NOINLINE __m128i pass(__m128i a, __m128i b, int k) { return k & 1 ? _mm_xor_si128(a, b) : _mm_add_epi32(a, b); }
+NOINLINE Four mix(Four a, float k) { Four r = {a.y + k, a.x * k, a.w - k, a.z}; return r; }
+static inline __m128i apart(__m128i a) { unsigned long long w[2]; memcpy(w, &a, 16); __m128i r; memcpy(&r, w, 16); return r; }''')
+TWO = ['_mm_%s_epi%d' % (o, w) for o in ('add', 'sub', 'cmpeq', 'cmpgt', 'unpacklo', 'unpackhi') for w in (8, 16, 32)]
+TWO += '_mm_adds_epu8 _mm_subs_epi16 _mm_avg_epu8 _mm_max_epi16 _mm_min_epu8 _mm_mulhi_epu16 _mm_mullo_epi16 _mm_mul_epu32 _mm_madd_epi16 _mm_sad_epu8 _mm_packs_epi32 _mm_packus_epi16 _mm_and_si128 _mm_or_si128 _mm_xor_si128 _mm_andnot_si128 _mm_add_epi64 _mm_unpacklo_epi64 _mm_unpackhi_epi64'.split()
+TWO += ['_mm_and_si128', '_mm_or_si128', '_mm_xor_si128'] * 3
+SHIFT = [('_mm_%s_epi%d' % (o, w), w) for o in ('slli', 'srli') for w in (16, 32, 64)] + [('_mm_srai_epi16', 16), ('_mm_srai_epi32', 32)] + [('_mm_slli_si128', 16), ('_mm_srli_si128', 16)] * 4
+VECTOR = [('U4', o) for o in ('+', '-', '*', '&', '|', '^', '<', '<=', '>', '==', '!=')] + [('I4', o) for o in ('<', '>=')] + [('S8', o) for o in ('*', '<', '-')] + [('W8', o) for o in ('<', '>=', '+')] + [('B16', o) for o in ('+', '<', '>', '&')] + [('L2', '+'), ('L2', '^')]
+LANES = [('U4', 4, 'unsigned'), ('U4', 4, 'unsigned'), ('W8', 8, 'unsigned short'), ('L2', 2, 'long long'), ('B16', 16, 'unsigned char')]
+class Habits:
+    def __init__(h):
+        h.two = R.sample(TWO, R.choice([2, 3, 6]))
+        h.shift = R.sample(SHIFT, R.choice([1, 2]))
+        h.vector = R.sample(VECTOR, R.choice([1, 2, 4]))
+        h.lanes = R.sample(LANES, R.choice([1, 2]))
+        h.kinds = R.sample(['two', 'two', 'shift', 'shuffle', 'vector', 'vector', 'not', 'splat', 'const', 'call', 'apart', 'load', 'float', 'words'], R.choice([2, 3, 5])) + ['lanes'] * R.choice([0, 1, 2])
+class F:
+    def __init__(f, name):
+        f.name, f.h, f.n, f.depth, f.lines = name, Habits(), 0, 1, []
+        f.v = ['a', 'b']
+        f.k = ['i', 'k', 'm']
+    def e(f, text): f.lines.append('    ' * f.depth + text)
+    def pick(f): return R.choice(f.v[-5:])
+    def new(f, text): r = 'v%d' % f.n; f.n += 1; f.e('__m128i %s = %s;' % (r, text)); f.v.append(r); return r
+    def word(f): return R.choice(f.k + ['%d' % R.choice([0, 1, 255, -1, 65535, 77])])
+def step(f):
+    h = f.h
+    kind = R.choice(h.kinds)
+    a, b = f.pick(), f.pick()
+    if kind == 'two': f.new('%s(%s, %s)' % (R.choice(h.two), a, b))
+    elif kind == 'shift':
+        name, top = R.choice(h.shift)
+        f.new('%s(%s, %d)' % (name, a, R.randrange(top)))
+    elif kind == 'shuffle': f.new(R.choice(['_mm_shuffle_epi32(%s, %d)', '_mm_shufflelo_epi16(%s, %d)', '_mm_shufflehi_epi16(%s, %d)', '_mm_shuffle_epi32(%s, %d)']) % (a, R.randrange(256)) if R.random() < 0.7 else '_mm_castps_si128(_mm_shuffle_ps(_mm_castsi128_ps(%s), _mm_castsi128_ps(%s), %d))' % (a, b, R.randrange(256)))
+    elif kind == 'vector':
+        ty, op = R.choice(h.vector)
+        f.new('(__m128i)((%s)%s %s (%s)%s)' % (ty, a, op, ty, b))
+    elif kind == 'not': f.new(R.choice(['(__m128i)~(U4)%s' % a, '(__m128i)(((U4)%s & (U4)%s) | (~(U4)%s & (U4)%s))' % (a, b, a, f.pick())]))
+    elif kind == 'splat': f.new('_mm_set1_epi%d(%s)' % (R.choice([8, 16, 32]), f.word()))
+    elif kind == 'const': f.new('_mm_set_epi32(%s)' % ', '.join(str(R.choice([0, 0, -1, 1, 255, 0x3f800000, 65537, R.randrange(-2**31 + 1, 2**31)])) for i in range(4)))
+    elif kind == 'call': f.new('pass(%s, %s, %s)' % (a, b, f.word()))
+    elif kind == 'apart': f.new('apart(%s)' % a)
+    elif kind == 'load':
+        at = R.randrange(0, 200)
+        f.new(R.choice(['_mm_loadu_si128((const __m128i *)(p + %d))', '_mm_loadl_epi64((const __m128i *)(p + %d))', '_mm_cvtsi32_si128(*(const int *)(p + %d))']) % (at & ~3))
+    elif kind == 'float':
+        # Small whole numbers, so that nothing depends on the order of
+        # two NaNs.
+        x = '_mm_cvtepi32_ps(_mm_srai_epi32(%s, 16))'
+        what = R.choice(['_mm_add_ps', '_mm_sub_ps', '_mm_mul_ps', '_mm_min_ps', '_mm_max_ps', '_mm_cmplt_ps', '_mm_cmple_ps'])
+        t = '%s(%s, %s)' % (what, x % a, x % b)
+        if R.random() < 0.4 and 'cmp' not in what: t = '_mm_xor_ps(%s, _mm_set1_ps(-0.0f))' % t
+        f.new(R.choice(['_mm_cvttps_epi32(%s)', '_mm_castps_si128(%s)']) % t if 'cmp' not in what else '_mm_castps_si128(%s)' % t)
+    elif kind == 'words':
+        r = 'w%d' % f.n
+        f.n += 1
+        f.e('int %s = %s;' % (r, R.choice(['_mm_cvtsi128_si32(%s)' % a, '_mm_movemask_epi8(%s)' % a, '_mm_extract_epi16(%s, %d)' % (a, R.randrange(8)), '((I4)%s)[%d]' % (a, R.randrange(4))])))
+        f.k = f.k + [r]
+    else:
+        # Lanes one by one: all or some, from words, from another value,
+        # by a loop.
+        ty, n, el = R.choice(h.lanes)
+        r = 'l%d' % f.n
+        f.n += 1
+        how = R.random()
+        f.e('%s %s = (%s)%s;' % (ty, r, ty, a) if R.random() < 0.6 else '%s %s = {0};' % (ty, r))
+        if how < 0.35:
+            f.e('for (int j = 0; j < %d; j++) %s[j] = (%s)(((%s)%s)[%s] %s %s);' % (R.choice([n, n, n, n // 2]), r, el, ty, b, R.choice(['j', 'j', '%d - j' % (n - 1), '0']), R.choice(['+', '^', '&', '>>']), R.choice(['3', '1', '5'])))
+        else:
+            for j in range(n):
+                if R.random() < (0.9 if how < 0.7 else 0.4): f.e('%s[%d] = (%s)%s;' % (r, j, el, '((%s)%s)[%d]' % (ty, b, j if R.random() < 0.8 else R.randrange(n)) if how < 0.85 else f.word()))
+        f.new('(__m128i)%s' % r)
+def body(f, count):
+    for s in range(count):
+        c = R.random()
+        if c < 0.1 and f.depth < 4:
+            # A choice in a branch.
+            target = f.new(f.pick())
+            f.e('if (%s & %d) {' % (f.word(), R.choice([1, 2, 4])))
+            keep, words = list(f.v), list(f.k)
+            f.depth += 1
+            body(f, R.randint(1, 3))
+            f.e('%s = %s;' % (target, f.pick()))
+            f.depth -= 1
+            f.v, f.k = keep, words
+            f.e('}')
+        elif c < 0.2 and f.depth < 3:
+            # A value carried around a loop.
+            carried = f.new(f.pick())
+            t = 't%d' % f.n
+            f.n += 1
+            f.e('for (int %s = 0; %s < %s; %s++) {' % (t, t, R.choice(['3', '4', '(k & 7)']), t))
+            keep, words = list(f.v), list(f.k)
+            f.k = f.k + [t]
+            f.depth += 1
+            body(f, R.randint(1, 4))
+            f.e('%s = %s;' % (carried, f.pick()))
+            f.depth -= 1
+            f.v, f.k = keep, words
+            f.e('}')
+        else: step(f)
+functions = 24
+for index in range(functions):
+    f = F('f%d' % index)
+    body(f, R.randint(3, 9))
+    print('%s void %s(const unsigned char *p, unsigned char *q, int i, int k) {' % (R.choice(['NOINLINE', 'static inline']), f.name))
+    print('    int m = i * 3 + k;')
+    print('    __m128i a = _mm_loadu_si128((const __m128i *)(p + i)), b = _mm_loadu_si128((const __m128i *)(p + k * 4));')
+    for line in f.lines: print(line)
+    for o in range(R.randint(1, 3)):
+        x = f.pick()
+        way = R.random()
+        if way < 0.4: print('    _mm_storeu_si128((__m128i *)(q + %d), %s);' % (o * 16, x))
+        elif way < 0.55: print('    _mm_storel_epi64((__m128i *)(q + %d), %s);' % (o * 16, x))
+        elif way < 0.7: print('    { Four s; memcpy(&s, &%s, 16); if (!(s.x == s.x && s.y == s.y && s.z == s.z && s.w == s.w) || s.x > 1e6f || s.y > 1e6f || s.z > 1e6f || s.w > 1e6f || s.x < -1e6f || s.y < -1e6f || s.z < -1e6f || s.w < -1e6f) s = Four{1, 2, 3, 4}; s = mix(s, 2.0f); memcpy(q + %d, &s, 16); }' % (x, o * 16))
+        else:
+            ty, n, el = R.choice(LANES)
+            w = 16 // n
+            for j in range(n): print('    { %s e = ((%s)%s)[%d]; memcpy(q + %d, &e, %d); }' % (el, ty, x, j, o * 16 + j * w, w))
+    print('}')
+print('int main(void) {')
+print('    unsigned s = %d;' % R.randrange(1, 10**6))
+print('    for (int i = 0; i < 512; i++) { s = s * 1103515245u + 12345u; in[i] = i % 7 < 2 ? 0 : i % 11 == 0 ? 255 : s >> 16; }')
+for index in range(functions):
+    print('    for (int i = 0; i < 6; i++) { memset(out, 0, 64); f%d(in + i * 48, out, i * 3, i + 1); add(out, 64); }' % index)
+    print('    printf("f%d %%016llx\\n", sum);' % index)
+print('    return 0;\n}')
