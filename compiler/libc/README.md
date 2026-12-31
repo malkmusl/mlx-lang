@@ -75,18 +75,36 @@ and where it goes.
   a shadow block per foreign thread (glibc's, found by its thread pointer),
   and `__errno_location` on it.
 - **`heap.mlx`**: `malloc`, `free`, `calloc`, `realloc`, `posix_memalign`,
-  `aligned_alloc`, `malloc_usable_size` on `std.general_purpose_allocator`
-  with a 16-byte header per block. `malloc_trim` gives back the slabs with
-  no block out and the freed large blocks it keeps; `malloc_stats` (in
-  `stdio.mlx`) prints what the heap has and what of it is out. With
+  `aligned_alloc`, `malloc_usable_size`, `malloc_trim`, on the next two.
+  The usual way of `malloc` and `free` is a few instructions on the calling
+  thread's own store; what that does not do goes on in an export of its own
+  (`__mlxlibc_malloc` ..), so that the usual way sets up nothing for it. A
+  pointer that is no block's ends the program with a message. `malloc_stats`
+  (in `stdio.mlx`) prints what the heap has and what of it is out. With
   `MLX_LEAK_CHECK` set (or watched by MLX Observatory) the blocks come
-  from std's heap instead, which std.leaks watches: each is named by the
-  functions that asked, in the program's memory file (`mlx-codemap
-  memory`). `mmap`, `munmap` and `mremap` (`unistd.mlx`) note anonymous
-  mappings there by their caller, and a program says what else it holds
-  with `mlx_memory_note(purpose, bytes, reserved, own)` and
-  `mlx_memory_change`; `mlx_memory_watched`, `mlx_memory_mark` and
-  `mlx_memory_snapshot` are the rest of it (tools/check_leaks_cpp.sh).
+  from std's heap instead, with a 16-byte header each, which std.leaks
+  watches: each is named by the functions that asked, in the program's
+  memory file (`mlx-codemap memory`). `mmap`, `munmap` and `mremap`
+  (`unistd.mlx`) note anonymous mappings there by their caller, and a
+  program says what else it holds with `mlx_memory_note(purpose, bytes,
+  reserved, own)` and `mlx_memory_change`; `mlx_memory_watched`,
+  `mlx_memory_mark` and `mlx_memory_snapshot` are the rest of it
+  (tools/check_leaks_cpp.sh).
+- **`classes.mlx`**: blocks up to 32 KiB, in 40 sizes (every 16 bytes to
+  128, then four per doubling), without a header. A run of 64 KiB units
+  holds blocks of one size; each size has a list of its runs with free
+  blocks, under a lock of its own. A thread keeps chains of free blocks in
+  its thread block (`tcb.mlx`) and fetches or gives back many at once; it
+  gives them all back when it ends. `fork` holds every lock of the heap, so
+  the child's is whole.
+- **`chunks.mlx`**: the memory under them: chunks of 4 MiB at multiples of
+  4 MiB, cut into units of 64 KiB, with a record in the first page that says
+  what each unit is. A block's address alone leads to its size. Runs of
+  units up to 63 for blocks to 4 MiB; larger blocks have mappings of their
+  own, and one that `realloc` lets grow gets double the room, which costs
+  addresses, not memory. Freed units stay for the next, up to 64 MiB or half
+  of what is out; beyond that a quarter goes back to the system. The memory
+  comes from `std.bootstrap.os.pages`: natively on brixOS.
 - **`blocks.mlx`**: moving, filling, comparing and searching bytes and
   C strings, 16 or 32 at a time, in `@asm`. Every loop is written once and
   assembled for both widths; which one runs is a word `askMachine` fills at
@@ -291,6 +309,20 @@ best of two runs; "loop" is 32-byte vectors):
 | 4096 | 39.9 | 33.4 | 27.7 | 24.4 |
 | 8192 | 66.7 | 58.9 | 48.1 | 42.8 |
 | 1 MiB | 42008 | 37182 | 19680 | 19723 |
+
+malloc against glibc 2.39's on the same machine (tests/bench.c, nanoseconds
+a row; "before" is the heap up to a1e925b0b, one lock and a 16-byte header
+a block):
+
+| | before | now | glibc |
+|---|---|---|---|
+| malloc + free, 16 bytes | 73.0 | 6.5 | 7.6 |
+| malloc + free, 1 KiB | 168 | 5.7 | 7.9 |
+| malloc + free, 100000 bytes | 3223 | 32.3 | 19.7 |
+| calloc + free, 1 KiB | 191 | 10.5 | 20.0 |
+| random sizes to 1 KiB, many live | 115 | 4.8 | 13.6 |
+| the same on 4 threads | 469 | 10.5 | 13.1 |
+| realloc in steps | 3243 | 461 | 261 |
 
 ## What a program on mlxlibc gets, and does not yet
 

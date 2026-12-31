@@ -1,0 +1,401 @@
+// The memory malloc cuts up: chunks of 4 MiB at multiples of 4 MiB, each of
+// 64 units of 64 KiB. The first unit's first page is the chunk's record, so
+// from any address of a block the record is found by its address alone, and
+// in it what the unit belongs to: blocks need no header of their own.
+//
+// A run of units is a size class's (classes.mlx) or one block; a block of
+// more than LONGEST units is a mapping of its own with a record of the same
+// form before it. A run given back keeps its pages for the next one, up to
+// MOST_KEPT units (or half of what is out, when that is more): past that
+// a quarter of them goes back to the system. `clean` runs, which hold only
+// zeros, are told apart for calloc.
+const sys = @import("./sys.mlx")
+const pages = @import("../../std/bootstrap/os/pages.mlx")
+
+pub const UNIT: usize = 65536
+pub const CHUNK: usize = 4194304
+pub const UNITS: usize = 64
+// The most units a run in a chunk has; a longer block is a mapping's.
+pub const LONGEST: usize = 63
+
+// The record. KIND: a byte a unit, whose it is: a size class, or one of
+// these (65 of them: a mapping's block may begin a chunk after its record).
+pub const KIND: usize = 0
+pub const SEVERAL: u8 = 253   // the first unit of a block of units
+pub const MAPPED: u8 = 254    // a mapping's block
+pub const NOBODY: u8 = 255
+const FREE: usize = 72        // u64: a bit for each unit nobody has
+const DIRTY: usize = 80       // u64: of those, the units that may hold more than zeros
+const NEXT: usize = 88        // the list of chunks with a free unit
+const PREVIOUS: usize = 96
+const BASE: usize = 104       // the mapping, as it is unmapped
+const LENGTH: usize = 112
+const ROOM: usize = 120       // a mapping's block: the bytes it may have
+// A record of 56 bytes a unit (classes.mlx has the fields of a class's
+// run), and a byte: the first unit of the run it is in.
+const RUNS: usize = 128
+const RUN_SIZE: usize = 56
+const FIRST: usize = 3712
+// In the run's record, for a block of units: how many.
+const COUNT: usize = 32
+
+const ALL_FREE: u64 = 18446744073709551614
+const MOST_KEPT: usize = 1024
+
+var unitLock: u32 = 0
+var chunks: usize = 0          // those with a free unit
+var kept: usize = 0            // units free and dirty
+var out: usize = 0             // units taken
+var largeUnits: usize = 0      // of those, the ones of blocks of units
+// Freed mappings for the next block of about their size, and their units.
+var mappings: [8]usize = undefined
+var mappingCount: usize = 0
+var mappingUnits: usize = 0
+const MOST_MAPPED: usize = 256
+// The bytes of the mappings whose blocks are out.
+var mappedOut: usize = 0
+
+pub inline fn chunkOf(block: usize) -> usize { return (block - 1) & ~(CHUNK - 1) }
+pub inline fn unitOf(chunk: usize, block: usize) -> usize { return (block - chunk) / UNIT }
+pub inline fn kindOf(chunk: usize, unit: usize) -> u8 { return sys.get8(chunk + KIND + unit) }
+pub inline fn runAt(chunk: usize, unit: usize) -> usize { return chunk + RUNS + unit * RUN_SIZE }
+pub inline fn runOf(chunk: usize, unit: usize) -> usize { return runAt(chunk, @intCast(usize, sys.get8(chunk + FIRST + unit))) }
+// The memory of a run by its record.
+pub fn memoryOf(run: usize) -> usize {
+    const chunk = run & ~(CHUNK - 1)
+    return chunk + (run - chunk - RUNS) / RUN_SIZE * UNIT
+}
+
+fn lowest(bits: u64) -> usize { return unsafe { @asm(usize, "bsf {at}, {bits}", .at = out(reg), .bits = in(reg, bits)) } }
+
+fn bitsOf(count: usize) -> u64 { return if count >= 64 { 18446744073709551615 } else { (@intCast(u64, 1) << @intCast(u6, count)) - 1 } }
+
+// A mapping of `length` bytes from a multiple of `alignment` on (chunks,
+// and blocks more aligned than that): one mapping, longer than asked where
+// the system's place is not such a multiple. The first address; `base` and
+// `whole` what is to be unmapped.
+fn mapAt(length: usize, alignment: usize, base: *usize, whole: *usize) -> usize {
+    const first = pages.map(length, true)
+    if first == 0 { return 0 }
+    base.* = first
+    whole.* = length
+    if first & (alignment - 1) == 0 { return first }
+    unsafe { pages.unmap(first, length) }
+    whole.* = length + alignment - sys.PAGE
+    base.* = pages.map(whole.*, true)
+    if base.* == 0 { return 0 }
+    return (base.* + alignment - 1) & ~(alignment - 1)
+}
+
+fn link(chunk: usize) -> void {
+    sys.putPointer(chunk + PREVIOUS, 0)
+    sys.putPointer(chunk + NEXT, chunks)
+    if chunks != 0 { sys.putPointer(chunks + PREVIOUS, chunk) }
+    chunks = chunk
+}
+
+fn unlink(chunk: usize) -> void {
+    const next = sys.getPointer(chunk + NEXT)
+    const previous = sys.getPointer(chunk + PREVIOUS)
+    if previous != 0 { sys.putPointer(previous + NEXT, next) } else { chunks = next }
+    if next != 0 { sys.putPointer(next + PREVIOUS, previous) }
+}
+
+fn newChunk() -> usize {
+    var base: usize = 0
+    var whole: usize = 0
+    const chunk = mapAt(CHUNK, CHUNK, &base, &whole)
+    if chunk == 0 { return 0 }
+    sys.fill(chunk + KIND, 255, UNITS + 1)
+    sys.put64(chunk + FREE, ALL_FREE)
+    sys.putPointer(chunk + BASE, base)
+    sys.putPointer(chunk + LENGTH, whole)
+    link(chunk)
+    return chunk
+}
+
+// The first of `count` free units in a row at a multiple of `alignment`
+// units, 64 when there are none.
+fn runIn(free: u64, count: usize, alignment: usize) -> usize {
+    var starts = free
+    var known: usize = 1
+    while known < count {
+        const more = if known < count - known { known } else { count - known }
+        starts = starts & (starts >> @intCast(u6, more))
+        known += more
+    }
+    if alignment > 1 {
+        var allowed: u64 = 0
+        var at: usize = 0
+        while at < UNITS {
+            allowed = allowed | (@intCast(u64, 1) << @intCast(u6, at))
+            at += alignment
+        }
+        starts = starts & allowed
+    }
+    return if starts == 0 { 64 } else { lowest(starts) }
+}
+
+// `count` units (1 to LONGEST) in a row as `kind`, the first at a multiple of
+// `alignment` units: their record, 0 when there is no memory. `clean`: they
+// hold only zeros.
+pub fn take(count: usize, alignment: usize, kind: u8, clean: *bool) -> usize {
+    sys.lock(&unitLock)
+    var chunk = chunks
+    var at: usize = 64
+    while chunk != 0 {
+        at = runIn(sys.get64(chunk + FREE), count, alignment)
+        if at < 64 { break }
+        chunk = sys.getPointer(chunk + NEXT)
+    }
+    if chunk == 0 {
+        chunk = newChunk()
+        if chunk == 0 {
+            sys.unlock(&unitLock)
+            return 0
+        }
+        at = runIn(ALL_FREE, count, alignment)
+    }
+    claim(chunk, at, count, clean)
+    // (The byte each unit has: whose, and where its run begins.)
+    sys.fill(chunk + KIND + at, kind, count)
+    sys.fill(chunk + FIRST + at, @intCast(u8, at), count)
+    const run = runAt(chunk, at)
+    if kind == SEVERAL {
+        sys.put32(run + COUNT, @intCast(u32, count))
+        largeUnits += count
+    }
+    sys.unlock(&unitLock)
+    return run
+}
+
+fn claim(chunk: usize, at: usize, count: usize, clean: *bool) -> void {
+    const mine = bitsOf(count) << @intCast(u6, at)
+    const free = sys.get64(chunk + FREE) & ~mine
+    const dirty = sys.get64(chunk + DIRTY)
+    sys.put64(chunk + FREE, free)
+    sys.put64(chunk + DIRTY, dirty & ~mine)
+    clean.* = dirty & mine == 0
+    kept -= @intCast(usize, @popCount(dirty & mine))
+    out += count
+    if free == 0 { unlink(chunk) }
+}
+
+// Units `at` .. `at + count` of a chunk back, under the lock.
+fn giveUnits(chunk: usize, at: usize, count: usize) -> void {
+    const mine = bitsOf(count) << @intCast(u6, at)
+    const free = sys.get64(chunk + FREE)
+    sys.fill(chunk + KIND + at, NOBODY, count)
+    sys.put64(chunk + FREE, free | mine)
+    sys.put64(chunk + DIRTY, sys.get64(chunk + DIRTY) | mine)
+    kept += count
+    out -= count
+    if free == 0 { link(chunk) }
+    const most = if out / 2 > MOST_KEPT { out / 2 } else { MOST_KEPT }
+    if kept > most { _ = shed(most / 4 * 3) }
+}
+
+// The run of a class back.
+pub fn give(run: usize, count: usize) -> void {
+    const chunk = run & ~(CHUNK - 1)
+    sys.lock(&unitLock)
+    giveUnits(chunk, (run - chunk - RUNS) / RUN_SIZE, count)
+    sys.unlock(&unitLock)
+}
+
+// Free units' pages back to the system until no more than `most` units are
+// kept, and every chunk nobody has a unit of. The bytes. Under the lock.
+fn shed(most: usize) -> usize {
+    var given: usize = 0
+    var chunk = chunks
+    while chunk != 0 && (kept > most || most == 0) {
+        const next = sys.getPointer(chunk + NEXT)
+        const dirty = sys.get64(chunk + DIRTY)
+        const count = @intCast(usize, @popCount(dirty))
+        if sys.get64(chunk + FREE) == ALL_FREE {
+            unlink(chunk)
+            kept -= count
+            given += CHUNK
+            unsafe { pages.unmap(sys.getPointer(chunk + BASE), sys.getPointer(chunk + LENGTH)) }
+        } else if count != 0 {
+            var rest = dirty
+            while rest != 0 {
+                const at = lowest(rest)
+                var length: usize = 1
+                while at + length < UNITS && rest >> @intCast(u6, at + length) & 1 != 0 { length += 1 }
+                unsafe { pages.release(chunk + at * UNIT, length * UNIT) }
+                rest = rest & ~(bitsOf(length) << @intCast(u6, at))
+            }
+            sys.put64(chunk + DIRTY, 0)
+            kept -= count
+            given += count * UNIT
+        }
+        chunk = next
+    }
+    return given
+}
+
+// --- blocks of units and of a mapping ------------------------------------------
+
+// A block of `size` bytes, more than the largest class has or more aligned:
+// 0 when there is no memory. `spare`: it is to grow (realloc), so a mapping
+// has room for twice its size, of which only what is touched takes memory.
+pub fn takeLarge(size: usize, alignment: usize, spare: bool, clean: *bool) -> usize {
+    const count = (size + UNIT - 1) / UNIT
+    if count <= LONGEST && alignment <= CHUNK / 2 {
+        const run = take(count, if alignment <= UNIT { 1 } else { alignment / UNIT }, SEVERAL, clean)
+        return if run == 0 { 0 } else { memoryOf(run) }
+    }
+    return takeMapping(size, alignment, spare, clean)
+}
+
+fn takeMapping(size: usize, alignment: usize, spare: bool, clean: *bool) -> usize {
+    var length = (size + 2 * sys.PAGE - 1) & ~(sys.PAGE - 1)
+    if spare && size < 1099511627776 { length += size & ~(sys.PAGE - 1) }
+    clean.* = false
+    if alignment <= sys.PAGE {
+        const again = keptMapping(length)
+        if again != 0 { return again }
+    }
+    // The block a page after the record, or at the first multiple of its
+    // alignment behind it.
+    const before = if alignment <= sys.PAGE { sys.PAGE } else { alignment }
+    const boundary = if alignment < CHUNK { CHUNK } else { alignment }
+    var base: usize = 0
+    var whole: usize = 0
+    var start = mapAt(length + before, boundary, &base, &whole)
+    if start == 0 && spare { return takeMapping(size, alignment, false, clean) }
+    if start == 0 { return 0 }
+    const block = start + before
+    const chunk = chunkOf(block)
+    sys.put8(chunk + KIND + unitOf(chunk, block), MAPPED)
+    sys.putPointer(chunk + BASE, base)
+    sys.putPointer(chunk + LENGTH, whole)
+    sys.putPointer(chunk + ROOM, base + whole - block)
+    clean.* = true
+    note(chunk, true)
+    return block
+}
+
+fn note(chunk: usize, taken: bool) -> void {
+    const length = sys.getPointer(chunk + LENGTH)
+    if taken { _ = @atomicRmw(usize, &mappedOut, add, length, monotonic) } else { _ = @atomicRmw(usize, &mappedOut, sub, length, monotonic) }
+}
+
+// A freed mapping whose block has room for `length` bytes, and not more
+// than half as much again.
+fn keptMapping(length: usize) -> usize {
+    if @atomicLoad(usize, &mappingCount, monotonic) == 0 { return 0 }
+    sys.lock(&unitLock)
+    var index: usize = 0
+    var block: usize = 0
+    while index < mappingCount {
+        const room = sys.getPointer(chunkOf(mappings[index]) + ROOM)
+        if room >= length && room <= length + length / 2 {
+            block = mappings[index]
+            mappingUnits -= sys.getPointer(chunkOf(block) + LENGTH) / UNIT
+            mappingCount -= 1
+            mappings[index] = mappings[mappingCount]
+            break
+        }
+        index += 1
+    }
+    sys.unlock(&unitLock)
+    if block != 0 { note(chunkOf(block), true) }
+    return block
+}
+
+// A block of takeLarge back; `kind` its unit's.
+pub fn giveLarge(block: usize, kind: u8) -> void {
+    const chunk = chunkOf(block)
+    if kind == MAPPED {
+        note(chunk, false)
+        const length = sys.getPointer(chunk + LENGTH)
+        // (One that begins a page after its record serves another.)
+        if block == chunk + sys.PAGE && length / UNIT <= MOST_MAPPED / 2 {
+            sys.lock(&unitLock)
+            if mappingCount < 8 && mappingUnits + length / UNIT <= MOST_MAPPED {
+                mappings[mappingCount] = block
+                mappingCount += 1
+                mappingUnits += length / UNIT
+                sys.unlock(&unitLock)
+                return
+            }
+            sys.unlock(&unitLock)
+        }
+        unsafe { pages.unmap(sys.getPointer(chunk + BASE), length) }
+        return
+    }
+    const at = unitOf(chunk, block)
+    sys.lock(&unitLock)
+    const count = @intCast(usize, sys.get32(runAt(chunk, at) + COUNT))
+    largeUnits -= count
+    giveUnits(chunk, at, count)
+    sys.unlock(&unitLock)
+}
+
+// The bytes at `block`, one of takeLarge's.
+pub fn roomOf(block: usize, kind: u8) -> usize {
+    const chunk = chunkOf(block)
+    if kind == MAPPED { return sys.getPointer(chunk + ROOM) }
+    return @intCast(usize, sys.get32(runAt(chunk, unitOf(chunk, block)) + COUNT)) * UNIT
+}
+
+// A block of units given `size` bytes where it is: the units behind it
+// taken, or its last ones given back. False when that is not possible.
+pub fn resize(block: usize, size: usize) -> bool {
+    const chunk = chunkOf(block)
+    const at = unitOf(chunk, block)
+    const run = runAt(chunk, at)
+    const wanted = (size + UNIT - 1) / UNIT
+    if wanted == 0 || wanted > LONGEST { return false }
+    var done = true
+    sys.lock(&unitLock)
+    const count = @intCast(usize, sys.get32(run + COUNT))
+    if wanted > count {
+        const more = wanted - count
+        if at + wanted > UNITS || (sys.get64(chunk + FREE) >> @intCast(u6, at + count)) & bitsOf(more) != bitsOf(more) {
+            done = false
+        } else {
+            var clean = false
+            claim(chunk, at + count, more, &clean)
+            sys.fill(chunk + KIND + at + count, SEVERAL, more)
+            sys.fill(chunk + FIRST + at + count, @intCast(u8, at), more)
+            largeUnits += more
+        }
+    } else if wanted < count {
+        largeUnits -= count - wanted
+        giveUnits(chunk, at + wanted, count - wanted)
+    }
+    if done { sys.put32(run + COUNT, @intCast(u32, wanted)) }
+    sys.unlock(&unitLock)
+    return done
+}
+
+// --- the whole -----------------------------------------------------------------
+
+// What is kept back to the system: the bytes.
+pub fn trim() -> usize {
+    var given: usize = 0
+    sys.lock(&unitLock)
+    while mappingCount != 0 {
+        mappingCount -= 1
+        const chunk = chunkOf(mappings[mappingCount])
+        const length = sys.getPointer(chunk + LENGTH)
+        given += length
+        unsafe { pages.unmap(sys.getPointer(chunk + BASE), length) }
+    }
+    mappingUnits = 0
+    given += shed(0)
+    sys.unlock(&unitLock)
+    return given
+}
+
+// The bytes of the classes' runs, and those of the larger blocks.
+pub fn runBytes() -> usize { return (out - largeUnits) * UNIT }
+
+pub fn largeBytes() -> usize { return largeUnits * UNIT + @atomicLoad(usize, &mappedOut, monotonic) }
+
+// Held while the process forks.
+pub fn hold() -> void { sys.lock(&unitLock) }
+pub fn letGo() -> void { sys.unlock(&unitLock) }

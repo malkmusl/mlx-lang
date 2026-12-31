@@ -1,0 +1,512 @@
+// malloc's blocks up to 32 KiB: 40 sizes (multiples of 16 to 128, then four
+// to each doubling), each cut from runs of units of its own (chunks.mlx),
+// and in front of them each thread's own free blocks.
+//
+// A thread's are in its control block (tcb.mlx): of each size a chain
+// through the blocks' first words and how many more it takes. malloc and
+// free are a few instructions there, no lock and no atomic one. An empty
+// chain takes some from the size's runs, under that size's lock: one the
+// first time, twice as many each time up to half of what a chain may hold;
+// a full one gives its older half back. A run all of whose blocks are back
+// goes to the chunks again, for any size, unless it is the last its size
+// has blocks in.
+//
+// A block may be freed on any thread. A thread this library did not start
+// has no such chains (its control block is another library's): it takes and
+// gives one block at a time.
+const sys = @import("./sys.mlx")
+const tcb = @import("./tcb.mlx")
+const chunks = @import("./chunks.mlx")
+const pages = @import("../../std/bootstrap/os/pages.mlx")
+
+pub const CLASSES: usize = 40
+pub const LARGEST: usize = 32768
+
+const SIZES: [40]u32 = [40]u32{
+    16, 32, 48, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512,
+    640, 768, 896, 1024, 1280, 1536, 1792, 2048, 2560, 3072, 3584, 4096, 5120, 6144, 7168, 8192,
+    10240, 12288, 14336, 16384, 20480, 24576, 28672, 32768,
+}
+
+// The class of a size up to 1024 by its sixteens, rounded up, and of a
+// larger one by its 128s.
+const NEAR: [65]u8 = [65]u8{
+    0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 12, 12, 13, 13, 13, 13, 14, 14, 14, 14, 15, 15, 15, 15,
+    16, 16, 16, 16, 16, 16, 16, 16, 17, 17, 17, 17, 17, 17, 17, 17, 18, 18, 18, 18, 18, 18, 18, 18, 19, 19, 19, 19, 19, 19, 19, 19,
+}
+const FAR: [257]u8 = [257]u8{
+    0, 7, 11, 13, 15, 16, 17, 18, 19, 20, 20, 21, 21, 22, 22, 23, 23, 24, 24, 24, 24, 25, 25, 25, 25, 26, 26, 26, 26, 27, 27, 27,
+    27, 28, 28, 28, 28, 28, 28, 28, 28, 29, 29, 29, 29, 29, 29, 29, 29, 30, 30, 30, 30, 30, 30, 30, 30, 31, 31, 31, 31, 31, 31, 31,
+    31, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33, 33,
+    33, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 34, 35, 35, 35, 35, 35, 35, 35, 35, 35, 35, 35, 35, 35, 35, 35,
+    35, 36, 36, 36, 36, 36, 36, 36, 36, 36, 36, 36, 36, 36, 36, 36, 36, 36, 36, 36, 36, 36, 36, 36, 36, 36, 36, 36, 36, 36, 36, 36,
+    36, 37, 37, 37, 37, 37, 37, 37, 37, 37, 37, 37, 37, 37, 37, 37, 37, 37, 37, 37, 37, 37, 37, 37, 37, 37, 37, 37, 37, 37, 37, 37,
+    37, 38, 38, 38, 38, 38, 38, 38, 38, 38, 38, 38, 38, 38, 38, 38, 38, 38, 38, 38, 38, 38, 38, 38, 38, 38, 38, 38, 38, 38, 38, 38,
+    38, 39, 39, 39, 39, 39, 39, 39, 39, 39, 39, 39, 39, 39, 39, 39, 39, 39, 39, 39, 39, 39, 39, 39, 39, 39, 39, 39, 39, 39, 39, 39,
+    39,
+}
+
+pub fn sizeOf(class: usize) -> usize { return @intCast(usize, SIZES[class]) }
+
+pub fn classOf(size: usize) -> usize {
+    if size <= 1024 { return @intCast(usize, NEAR[(size + 15) / 16]) }
+    return @intCast(usize, FAR[(size + 127) / 128])
+}
+
+// The class for `size` bytes at a multiple of `alignment` (a power of two up
+// to LARGEST): a run starts at a multiple of 64 KiB and its blocks lie one
+// after the other, so a size that is a multiple will do.
+pub fn classAligned(size: usize, alignment: usize) -> usize {
+    var class = classOf(if size > alignment { size } else { alignment })
+    while class < CLASSES && sizeOf(class) & (alignment - 1) != 0 { class += 1 }
+    return class
+}
+
+// (Eight blocks at least: a run of 64 KiB up to blocks of 8 KiB, four times
+// that for larger ones.)
+fn unitsOf(class: usize) -> usize { return if class <= 31 { 1 } else { 4 } }
+
+// How many free blocks a thread keeps: 64 KiB of them, 4 to 128.
+fn mostOf(class: usize) -> u32 {
+    const fit = 65536 / SIZES[class]
+    return if fit > 128 { 128 } else if fit < 4 { 4 } else { fit }
+}
+
+// --- a size's runs --------------------------------------------------------------
+
+// The record of a run (chunks.runAt), under its size's lock.
+const LIST: usize = 0       // its free blocks
+const NEXT: usize = 8       // the size's runs that have a free block
+const PREVIOUS: usize = 16
+const TAKEN: usize = 24     // u32: blocks not in the run (a thread's chain has them, or the program)
+const CUT: usize = 28       // u32: blocks cut so far, from the first on
+const CAPACITY: usize = 32  // u32: blocks it has room for
+
+// A size's: the lock, and its first run with a free block, a cache line
+// each.
+const Center = struct {
+    lock: u32
+    runs: usize
+    taken: usize            // blocks not in its runs
+    room: [5]usize
+}
+var centers: [40]Center = undefined
+
+fn link(center: *Center, run: usize) -> void {
+    sys.putPointer(run + PREVIOUS, 0)
+    sys.putPointer(run + NEXT, center.*.runs)
+    if center.*.runs != 0 { sys.putPointer(center.*.runs + PREVIOUS, run) }
+    center.*.runs = run
+}
+
+fn unlink(center: *Center, run: usize) -> void {
+    const next = sys.getPointer(run + NEXT)
+    const previous = sys.getPointer(run + PREVIOUS)
+    if previous != 0 { sys.putPointer(previous + NEXT, next) } else { center.*.runs = next }
+    if next != 0 { sys.putPointer(next + PREVIOUS, previous) }
+}
+
+// Up to `most` blocks of `class` as a chain: the first, `count` how many
+// (0: no memory).
+fn takeBlocks(class: usize, most: u32, count: *u32) -> usize {
+    const center = &centers[class]
+    const size = sizeOf(class)
+    var first: usize = 0
+    var last: usize = 0
+    var got: u32 = 0
+    sys.lock(&center.*.lock)
+    while got < most {
+        var run = center.*.runs
+        if run == 0 {
+            var clean = false
+            run = chunks.take(unitsOf(class), 1, @intCast(u8, class), &clean)
+            if run == 0 { break }
+            sys.putPointer(run + LIST, 0)
+            sys.put32(run + TAKEN, 0)
+            sys.put32(run + CUT, 0)
+            sys.put32(run + CAPACITY, @intCast(u32, unitsOf(class) * chunks.UNIT / size))
+            link(center, run)
+        }
+        const capacity = sys.get32(run + CAPACITY)
+        var taken = sys.get32(run + TAKEN)
+        var block = sys.getPointer(run + LIST)
+        if block != 0 {
+            if last == 0 { first = block } else { sys.putPointer(last, block) }
+            var rest = most - got
+            while block != 0 && rest != 0 {
+                last = block
+                block = sys.getPointer(last)
+                rest -= 1
+            }
+            sys.putPointer(run + LIST, block)
+            taken += most - got - rest
+            got = most - rest
+        }
+        var cut = sys.get32(run + CUT)
+        if cut < capacity && got < most {
+            block = chunks.memoryOf(run) + @intCast(usize, cut) * size
+            while cut < capacity && got < most {
+                if last == 0 { first = block } else { sys.putPointer(last, block) }
+                last = block
+                block += size
+                cut += 1
+                got += 1
+                taken += 1
+            }
+            sys.put32(run + CUT, cut)
+        }
+        sys.put32(run + TAKEN, taken)
+        if taken == capacity { unlink(center, run) }
+    }
+    center.*.taken += @intCast(usize, got)
+    sys.unlock(&center.*.lock)
+    if last != 0 { sys.putPointer(last, 0) }
+    count.* = got
+    return first
+}
+
+// The chain from `first` on back to the runs its blocks are of.
+fn giveBlocks(class: usize, chain: usize) -> void {
+    const center = &centers[class]
+    var first = chain
+    var empty: usize = 0
+    var total: usize = 0
+    sys.lock(&center.*.lock)
+    while first != 0 {
+        // (Blocks freed one after the other are often neighbours: those of
+        // one unit go to their run in one piece.)
+        const unit = first / chunks.UNIT
+        var last = first
+        var next = sys.getPointer(last)
+        var count: u32 = 1
+        while next / chunks.UNIT == unit {
+            last = next
+            next = sys.getPointer(last)
+            count += 1
+        }
+        const chunk = chunks.chunkOf(first)
+        const run = chunks.runOf(chunk, chunks.unitOf(chunk, first))
+        const before = sys.get32(run + TAKEN)
+        const taken = before - count
+        sys.putPointer(last, sys.getPointer(run + LIST))
+        sys.putPointer(run + LIST, first)
+        sys.put32(run + TAKEN, taken)
+        if before == sys.get32(run + CAPACITY) { link(center, run) }
+        if taken == 0 && (center.*.runs != run || sys.getPointer(run + NEXT) != 0) {
+            unlink(center, run)
+            sys.putPointer(run + NEXT, empty)
+            empty = run
+        }
+        total += @intCast(usize, count)
+        first = next
+    }
+    center.*.taken -= total
+    sys.unlock(&center.*.lock)
+    giveRuns(class, empty)
+}
+
+fn giveRuns(class: usize, first: usize) -> void {
+    var run = first
+    while run != 0 {
+        const next = sys.getPointer(run + NEXT)
+        chunks.give(run, unitsOf(class))
+        run = next
+    }
+}
+
+// --- a thread's chains ------------------------------------------------------------
+
+// tcb.CHAINS: a word a class, the first free block. tcb.ROOMS: a u32 a
+// class, how many more blocks the chain takes; tcb.WANTS: a byte a class,
+// how many to take next time. A thread begins with none of either, so its
+// first call of a size comes here. tcb.HEAP: 1 from then on, 2 once the
+// thread has given back what it had.
+
+// The block of the calling thread when it has chains, 0 else.
+fn mine() -> usize {
+    const block = @threadPointer()
+    if !tcb.isOurs(block) || sys.get32(block + tcb.HEAP) == 2 { return 0 }
+    return block
+}
+
+// A block of `class` where the thread's chain has none.
+pub noinline fn refill(class: usize) -> usize {
+    const thread = mine()
+    var count: u32 = 0
+    if thread == 0 { return takeBlocks(class, 1, &count) }
+    const most = mostOf(class)
+    var want = @intCast(u32, sys.get8(thread + tcb.WANTS + class))
+    if want == 0 {
+        want = 1
+        sys.put32(thread + tcb.HEAP, 1)
+    }
+    // (A block in reserve, which only a free put there, is there before.)
+    const kept = sys.getPointer(thread + tcb.CHAINS + class * 8)
+    if kept != 0 {
+        sys.putPointer(thread + tcb.CHAINS + class * 8, sys.getPointer(kept))
+        sys.put32(thread + tcb.ROOMS + class * 4, sys.get32(thread + tcb.ROOMS + class * 4) + 1)
+        return kept
+    }
+    const block = takeBlocks(class, want, &count)
+    if block == 0 { return 0 }
+    sys.putPointer(thread + tcb.CHAINS + class * 8, sys.getPointer(block))
+    sys.put32(thread + tcb.ROOMS + class * 4, most - (count - 1))
+    sys.put8(thread + tcb.WANTS + class, @intCast(u8, if want * 2 > most / 2 { most / 2 } else { want * 2 }))
+    return block
+}
+
+// A block of `class` freed where the thread's chain takes no more.
+pub noinline fn spill(class: usize, block: usize) -> void {
+    const thread = mine()
+    if thread == 0 {
+        sys.putPointer(block, 0)
+        giveBlocks(class, block)
+        return
+    }
+    const chain = thread + tcb.CHAINS + class * 8
+    const rooms = thread + tcb.ROOMS + class * 4
+    const most = mostOf(class)
+    var room = sys.get32(rooms)
+    var older: usize = 0
+    if room == 0 && sys.get8(thread + tcb.WANTS + class) == 0 {
+        // (The first of its size here.)
+        sys.put8(thread + tcb.WANTS + class, 1)
+        sys.put32(thread + tcb.HEAP, 1)
+        room = most
+    } else if room == 0 {
+        // The newer half stays.
+        var last = sys.getPointer(chain)
+        var one: u32 = 1
+        while one < most / 2 {
+            last = sys.getPointer(last)
+            one += 1
+        }
+        older = sys.getPointer(last)
+        sys.putPointer(last, 0)
+        room = most - most / 2
+    }
+    sys.putPointer(block, sys.getPointer(chain))
+    sys.putPointer(chain, block)
+    sys.put32(rooms, room - 1)
+    if older != 0 { giveBlocks(class, older) }
+}
+
+// A freed block of units stays with its thread for the next one as large:
+// one of each length up to 16 units (tcb.LARGE), 32 units in all. (Both
+// are only asked where the blocks are these: a thread's words are 0 else.)
+const MOST_UNITS: u32 = 32
+
+pub fn takeKept(size: usize) -> usize {
+    const count = (size + chunks.UNIT - 1) / chunks.UNIT
+    if count > 16 || !tcb.isOurs(@threadPointer()) { return 0 }
+    const place = @threadPointer() + tcb.LARGE + (count - 1) * 8
+    const block = sys.getPointer(place)
+    if block == 0 { return 0 }
+    sys.putPointer(place, 0)
+    const units = @threadPointer() + tcb.LARGE_UNITS
+    sys.put32(units, sys.get32(units) - @intCast(u32, count))
+    return block
+}
+
+pub fn keepLarge(block: usize) -> bool {
+    const thread = mine()
+    const count = chunks.roomOf(block, chunks.SEVERAL) / chunks.UNIT
+    if thread == 0 || count > 16 { return false }
+    const place = thread + tcb.LARGE + (count - 1) * 8
+    const units = sys.get32(thread + tcb.LARGE_UNITS) + @intCast(u32, count)
+    if sys.getPointer(place) != 0 || units > MOST_UNITS { return false }
+    sys.putPointer(place, block)
+    sys.put32(thread + tcb.LARGE_UNITS, units)
+    sys.put32(thread + tcb.HEAP, 1)
+    return true
+}
+
+// Every block of the calling thread's chains back.
+pub fn giveBack() -> void {
+    const thread = mine()
+    if thread == 0 { return }
+    var place = thread + tcb.LARGE
+    while place < thread + tcb.LARGE_UNITS {
+        const block = sys.getPointer(place)
+        if block != 0 {
+            sys.putPointer(place, 0)
+            chunks.giveLarge(block, chunks.SEVERAL)
+        }
+        place += 8
+    }
+    sys.put32(thread + tcb.LARGE_UNITS, 0)
+    var class: usize = 0
+    while class < CLASSES {
+        const first = sys.getPointer(thread + tcb.CHAINS + class * 8)
+        if first != 0 {
+            sys.putPointer(thread + tcb.CHAINS + class * 8, 0)
+            sys.put32(thread + tcb.ROOMS + class * 4, mostOf(class))
+            giveBlocks(class, first)
+        }
+        class += 1
+    }
+}
+
+// The same for good: the thread ends.
+pub fn leave() -> void {
+    giveBack()
+    const thread = mine()
+    if thread == 0 { return }
+    sys.put32(thread + tcb.HEAP, 2)
+    sys.fill(thread + tcb.ROOMS, 0, CLASSES * 4)
+}
+
+// --- the whole ----------------------------------------------------------------------
+
+// The runs with no block out back to the chunks, and the pages inside the
+// free blocks of the others.
+pub fn trim() -> void {
+    giveBack()
+    var class: usize = 0
+    while class < CLASSES {
+        const center = &centers[class]
+        const size = sizeOf(class)
+        var empty: usize = 0
+        sys.lock(&center.*.lock)
+        var run = center.*.runs
+        while run != 0 {
+            const next = sys.getPointer(run + NEXT)
+            if sys.get32(run + TAKEN) == 0 {
+                unlink(center, run)
+                sys.putPointer(run + NEXT, empty)
+                empty = run
+            } else if size > 2 * sys.PAGE {
+                // (All but what the chain's word is in.)
+                var block = sys.getPointer(run + LIST)
+                while block != 0 {
+                    const from = (block + 8 + sys.PAGE - 1) & ~(sys.PAGE - 1)
+                    const to = (block + size) & ~(sys.PAGE - 1)
+                    if to > from { unsafe { pages.release(from, to - from) } }
+                    block = sys.getPointer(block)
+                }
+            }
+            run = next
+        }
+        sys.unlock(&center.*.lock)
+        giveRuns(class, empty)
+        class += 1
+    }
+}
+
+// The bytes the program has in blocks of the classes: what is not in the
+// runs, less what the calling thread keeps (the other threads' counts as
+// out).
+pub fn bytesOut() -> usize {
+    var sum: usize = 0
+    var class: usize = 0
+    const thread = mine()
+    while class < CLASSES {
+        var count = @atomicLoad(usize, &centers[class].taken, monotonic)
+        if thread != 0 {
+            var block = sys.getPointer(thread + tcb.CHAINS + class * 8)
+            while block != 0 {
+                count -= 1
+                block = sys.getPointer(block)
+            }
+        }
+        sum += count * sizeOf(class)
+        class += 1
+    }
+    return sum
+}
+
+// Every lock held while the process forks: the child's one thread finds
+// the heap whole.
+pub fn hold() -> void {
+    var class: usize = 0
+    while class < CLASSES {
+        sys.lock(&centers[class].lock)
+        class += 1
+    }
+    chunks.hold()
+}
+
+pub fn letGo() -> void {
+    chunks.letGo()
+    var class: usize = 0
+    while class < CLASSES {
+        sys.unlock(&centers[class].lock)
+        class += 1
+    }
+}
+
+// --- malloc and free, their usual way ---------------------------------------------------
+
+// 1 while the blocks are these (heap.mlx decides it once).
+pub var usable: u32 = 0
+
+// A block off the thread's chain; 0: another way (the chain is empty, or
+// the size is not a class's).
+pub inline fn quick(size: usize) -> usize {
+    return unsafe { @asm(usize, "
+        xor eax, eax
+        cmp rdi, 1024
+        ja longer
+        lea edx, [rdi + 15]
+        shr edx, 4
+        lea rcx, [{near}]
+        movzx edx, byte [rcx + rdx]
+    known:
+        mov rcx, {MAGIC}
+        cmp [{thread} + {MAGIC_AT}], rcx
+        jne done
+        mov rcx, [{thread} + rdx * 8 + {CHAINS}]
+        test rcx, rcx
+        jz done
+        mov rax, [rcx]
+        mov [{thread} + rdx * 8 + {CHAINS}], rax
+        add dword [{thread} + rdx * 4 + {ROOMS}], 1
+        mov rax, rcx
+        jmp done
+    longer:
+        cmp rdi, {LARGEST}
+        ja done
+        lea edx, [rdi + 127]
+        shr edx, 7
+        lea rcx, [{far}]
+        movzx edx, byte [rcx + rdx]
+        jmp known
+    done:
+        ", .size = in(rdi, size), .thread = in(reg, @threadPointer()), .block = out(rax), .near = symbol(NEAR), .far = symbol(FAR), .LARGEST = const(LARGEST),
+        .MAGIC = const(tcb.MAGIC0), .MAGIC_AT = const(tcb.MAGIC_LOW), .CHAINS = const(tcb.CHAINS), .ROOMS = const(tcb.ROOMS),
+        clobber(rcx, rdx)) }
+}
+
+// A block of a class back on the thread's chain; false: another way.
+pub inline fn quickFree(block: usize) -> bool {
+    return unsafe { @asm(u32, "
+        xor eax, eax
+        cmp dword [{usable}], 1
+        jne done
+        mov rcx, rdi
+        sub rcx, 1
+        jc nothing
+        and rcx, -{CHUNK}
+        mov rdx, rdi
+        sub rdx, rcx
+        shr rdx, 16
+        movzx edx, byte [rcx + rdx]
+        cmp edx, {CLASSES}
+        jae done
+        mov rcx, {MAGIC}
+        cmp [{thread} + {MAGIC_AT}], rcx
+        jne done
+        mov ecx, [{thread} + rdx * 4 + {ROOMS}]
+        sub ecx, 1
+        jb done
+        mov [{thread} + rdx * 4 + {ROOMS}], ecx
+        mov rcx, [{thread} + rdx * 8 + {CHAINS}]
+        mov [rdi], rcx
+        mov [{thread} + rdx * 8 + {CHAINS}], rdi
+    nothing:
+        mov eax, 1
+    done:
+        ", .block = in(rdi, block), .thread = in(reg, @threadPointer()), .done = out(rax), .usable = symbol(usable),
+        .CHUNK = const(chunks.CHUNK), .CLASSES = const(CLASSES), .MAGIC = const(tcb.MAGIC0), .MAGIC_AT = const(tcb.MAGIC_LOW),
+        .CHAINS = const(tcb.CHAINS), .ROOMS = const(tcb.ROOMS), clobber(rcx, rdx)) } != 0
+}

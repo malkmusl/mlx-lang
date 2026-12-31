@@ -10,6 +10,8 @@
 #   - compiler/libc/tests/blocks.c: memcpy, strlen, strcmp, strstr and
 #     their like at the ends of pages, at every alignment and overlapping,
 #     with the processor's vectors and with those of 16 bytes;
+#   - compiler/libc/tests/heap.c: malloc and its family, from one thread
+#     and from several, across fork, and under the leak check;
 #   - tools/libm_check.py: libm.so.6 (compiler/libc/libm.mlx, built next
 #     to it) answers as the system's libm does, bit for bit or within a
 #     few ulps;
@@ -134,6 +136,19 @@ for vectors in 32 16; do
     blocks=$(timeout 60 env -i MLXLIBC_VECTORS=$vectors "$lib" "$work/blocks" 2>&1) || fail "bytes and texts, vectors of $vectors: $(tail -5 <<< "$blocks")"
 done
 echo "ok   bytes and texts: $blocks at page ends, alignments and overlaps, with wide and with narrow vectors"
+
+# malloc: what is written in a block stays while others come and go, on
+# several threads, across fork, and the memory goes back
+# (compiler/libc/tests/heap.c); the same with the heap watched.
+gcc -O1 -fno-builtin -Wall -Wextra compiler/libc/tests/heap.c -o "$work/heap" -lpthread 2> "$work/gcc.log" || fail "gcc: $(head -5 "$work/gcc.log")"
+[[ ! -s "$work/gcc.log" ]] || fail "gcc warnings: $(head -5 "$work/gcc.log")"
+heap=$(timeout 120 "$work/heap" 2>&1) || fail "malloc on glibc: $(tail -3 <<< "$heap")"
+for threads in 1 4 8; do
+    heap=$(timeout 120 env -i "$lib" "$work/heap" $threads 2>&1) || fail "malloc, $threads threads: $(tail -5 <<< "$heap")"
+done
+heap=$(XDG_STATE_HOME="$work/watched" MLX_LEAK_CHECK=1 timeout 240 "$lib" "$work/heap" 2 2>&1) || fail "malloc, watched: $(tail -5 <<< "$heap")"
+echo "ok   malloc: blocks of every size and alignment keep their bytes, with 1, 4 and 8 threads, across fork, and watched"
+
 
 # The library as the dynamic loader. Run alone it introduces itself.
 chmod +x "$lib"
