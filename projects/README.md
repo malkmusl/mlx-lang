@@ -4,6 +4,8 @@ Programs written in Mlx that are used as programs, not as examples.
 Each builds with the Mlx compiler alone (`mlx-out/bin/compiler/mlx4
 projects/.../main.mlx -o ...`) and is checked by a script under `tools/`.
 
+[`docs/PICTURES.md`](../docs/PICTURES.md) shows them in pictures.
+
 - [`desktop/`](desktop/): the Mlx desktop, a Wayland session.
   - [`compositor/`](desktop/compositor/README.md): the Wayland compositor
     (nested or on DRM/KMS, CPU or Vulkan composition, hot-reloadable

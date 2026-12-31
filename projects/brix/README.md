@@ -4512,10 +4512,11 @@ tools/check_brix_init.sh boots it all: the oneshots, the splash on the
 screen, the message, the console's prompt after it (pixel for pixel),
 the control, the shutdown screen, the poweroff.
 
-![The boot: the splash, then the console](screenshots/boot.gif)
+![The boot of brixos.iso: the splash, the login, the desktop](screenshots/boot.gif)
 
-(screenshots/boot.mp4 is the same at 1024x768, recorded through QEMU's
-monitor; `uname -o` typed on the PS/2 keyboard at the end.)
+(screenshots/boot.mp4 is the same at 1280x800, recorded through QEMU's
+monitor from the splash's first frame on; the password typed on the
+keyboard.)
 
 ## The virtual console
 
@@ -4604,7 +4605,11 @@ by Super or the dock's apps button; it offers the desktop entries of
 /system/share/applications, XDG_DATA_DIRS in desktop.service: the
 terminal's, projects/desktop/terminal/vector.desktop).
 
-![The desktop: the top bar, the terminal, the launcher over the dock](screenshots/desktop.png)
+![The launcher over the desktop, with the top bar and the dock](screenshots/launcher.png)
+
+![Two windows side by side (tiling): the terminal and the text editor](screenshots/windows.png)
+
+(docs/PICTURES.md has a picture of every app of the image.)
 
 `impulsectl start console` runs mlx-console beside it (console.service
 is disabled by default: one program draws the screen; disable the

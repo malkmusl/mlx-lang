@@ -4,6 +4,8 @@
 `ext-session-lock-v1`, so the compositor hides every other surface and
 routes input only to the locker until authentication succeeds.
 
+![The locked screen on brixOS](../../brix/screenshots/lock.png)
+
 ```sh
 mlx4 projects/desktop/lock/main.mlx -o umbra
 umbra

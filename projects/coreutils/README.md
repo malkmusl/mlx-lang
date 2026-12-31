@@ -15,6 +15,8 @@ into `std.path`, `std.mode`, `std.parse`, `std.shell`, `std.calendar`,
 `std.md5`, `std.sha1`, `std.sha2`, `std.blake2` and `std.base64`
 respectively, so other MLX programs can reuse them too.
 
+![A few of them in pipes, in the terminal of brixOS](../brix/screenshots/tools.png)
+
 Every utility calls `std.crash.install()` first thing in `main`, as the
 desktop programs do: a crash (a failed runtime check, a bad pointer, a stack
 overflow) says the signal, the function with its line and the callers on

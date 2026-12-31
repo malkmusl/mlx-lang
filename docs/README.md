@@ -25,6 +25,9 @@ implementation to: describe only what a spec file, test fixture, or source
 file actually establishes, and call out gaps explicitly rather than
 inventing behavior (see [`SPEC_READY.md`](../SPEC_READY.md)).
 
+[`PICTURES.md`](PICTURES.md) shows the programs and tools of this
+repository, brixOS and its apps among them, in pictures.
+
 ## Reference
 
 Grounded in `spec/` plus the concrete implementation and runtime tests that

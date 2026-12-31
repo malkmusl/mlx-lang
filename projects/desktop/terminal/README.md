@@ -7,6 +7,8 @@ Mono, through `std.truetype`, any size), taking its keys from the
 compositor's keymap (`std.xkb` through the host, so any layout types what
 its keys say) and encoding them as xterm does.
 
+![vector on brixOS, with flux in it](../../brix/screenshots/vector.png)
+
 ```sh
 mlx-out/bin/compiler/mlx4 projects/desktop/terminal/main.mlx -o vector
 ./vector                       # $SHELL, else flux beside it or installed, else /bin/sh

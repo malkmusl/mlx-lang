@@ -8,6 +8,8 @@ changes, it changes while the desktop runs: the compositor reads
 its own file within a second, the apps follow `appearance.conf`
 ([`main.mlx`](main.mlx) says each page in its head).
 
+![The General page on brixOS](../../brix/screenshots/control.png)
+
     control [general|network|display|sound|apps|windows|topbar|appearance|language]
 
 opens on that page (the top bar's buttons use it).

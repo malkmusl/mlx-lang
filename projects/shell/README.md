@@ -7,6 +7,8 @@ with a line editor for the terminal. It is what `vector` and
 -c` lines with once installed as `/bin/sh`, and what a script's
 `#!/bin/sh` reaches.
 
+![flux in the terminal of brixOS](../brix/screenshots/vector.png)
+
 ```sh
 mlx-out/bin/compiler/mlx4 projects/shell/main.mlx -o flux
 ./flux                             # interactive on a terminal

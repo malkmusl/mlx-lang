@@ -2,6 +2,11 @@
 
 Mlx is a minimalist manual-memory systems programming language with a self-hosting toolchain target. The bootstrap compiler (`mlx0`) is written in Zig; the canonical compiler is written in Mlx and must compile itself. Mlx emits native machine code directly and does not require LLVM, GCC, a C compiler, libc, an external assembler, or an external linker for its reference path.
 
+![brixOS with the text editor over the terminal](projects/brix/screenshots/windows.png)
+
+[`docs/PICTURES.md`](docs/PICTURES.md) shows every program and tool of the
+repository as it looks when it runs.
+
 ## Repository purpose
 
 This repository is the normative Mlx 1.0 specification suite and implementation workspace. An implementation agent implements the specification; it does not invent language semantics.

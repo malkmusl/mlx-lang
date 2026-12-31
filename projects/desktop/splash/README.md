@@ -14,7 +14,7 @@ thick violet arcs sits behind the letters, and dust drifts out. Under the
 letters, what is starting stands in corner brackets over a cyan progress
 bar.
 
-![The boot splash at 1280x720](screenshots/boot.png)
+![The boot splash of brixOS at 1280x800](screenshots/boot.png)
 
 It speaks Plymouth's protocol, so systemd tells it what starts as it
 would tell plymouthd, and `ignitionctl` (or the `plymouth` tool) talks

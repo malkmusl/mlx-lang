@@ -315,7 +315,7 @@ starts a new greeter after a user session ends.
 
 ## Dock and launcher
 
-![The launcher over two terminals, the dock below](screenshots/dock-and-launcher.png)
+![The launcher over the desktop, the dock below](screenshots/dock-and-launcher.png)
 
 Both are ordinary Wayland clients in [`projects/desktop/dock`](../dock/main.mlx)
 and [`projects/desktop/launcher`](../launcher/main.mlx) (like

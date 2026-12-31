@@ -5,6 +5,8 @@ It is a normal `std.ui.host` Wayland client and follows the desktop's
 light/dark appearance. The greeter itself is unprivileged: it reads no
 account database and owns no device.
 
+![The login on brixOS](../../brix/screenshots/greeter.png)
+
 Accounts come from `org.mlx.Login.ListUsers` on the MLXIPC system bus at
 `/run/mlx/bus`. `std.dbus` is used only as MLXIPC's in-tree wire codec;
 there is no external D-Bus daemon or library. Sessions come from the freedesktop

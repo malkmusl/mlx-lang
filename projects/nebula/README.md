@@ -25,10 +25,10 @@ setting); here the elliptic selection with its marching ants.</td>
 </table>
 
 ![Nebula on brixOS under QEMU: started from the launcher, its window
-fitted to the 1024 x 768 screen, a stroke painted with the mouse; the top
+fitted to the 1280 x 800 screen, four strokes painted with the mouse; the top
 bar and the dock show it with its icon](screenshots/brixos.png)
 
-The picture above is brixOS's desktop in QEMU (1024 x 768). The others
+The picture above is brixOS's desktop in QEMU (1280 x 800). The others
 are frames of `nebula --script` (no window; see
 [Scripts](#scripts)). In a window on the desktop the bars and dockers are
 the desktop's glass, as its other apps are; a script's picture has no
