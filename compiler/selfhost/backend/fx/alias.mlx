@@ -1,22 +1,456 @@
-// What two memory accesses have to do with each other (design 3.4): the
-// alias class of an access, whether a node may write a class, whether
-// two accesses are surely apart.
+// What two memory accesses have to do with each other (design 3.4 and
+// its repairs C4, C5, C13, G6, G14).
 //
-// The foundation's form says the safe thing: every access is of the
-// world's class, every writer may write every class, no two accesses
-// are apart. The passes that ask are correct with it, only weaker.
-// Lane 1 makes it exact (objects whose address does not escape, the
-// constant data, the contract's rules for distinct objects).
+// The place of an access (`placeOf`): what its address is computed
+// from (a frame object, a global, or a value nothing is known of), the
+// constant offset from there, the bytes, and the one varying addend if
+// there is one. Nothing but the address's own arithmetic is read: an
+// `oaddr` or `gaddr`, constants added and subtracted, the left operand
+// of an add or sub with a varying right one, the access's displacement
+// and index.
+//
+// The class of an access (`classOf`):
+//   - ir.CLS_OBJECT + o: an object whose address does not escape. Only
+//     the loads, stores, copies and clears whose address is computed
+//     from its `oaddr` touch it, and objlive/objdead of it. No call, no
+//     opaque instruction, no fence, no atomic and no access of another
+//     class reads or writes it.
+//   - ir.CLS_CONST: constant data of the unit (the client says so).
+//     Never written.
+//   - ir.CLS_WORLD: everything else, escaped objects among it.
+//
+// An object does not escape only if every use of every value computed
+// from its address is one of: the base of a load, store, memcpy or
+// memzero; an add or sub with the address on the left and something
+// that is no address on the right; a compare with the constant 0;
+// objlive/objdead. Anything else is an escape: the address stored,
+// passed, returned, merged in a phi or select (an address with two
+// possible roots makes both escape), used as an index, kept alive,
+// given to an atomic. Parameters passed in memory and pinned objects
+// always escape. `refresh` finds this (one walk, O(nodes)) and writes
+// it into Object.flags (O_ESCAPES), Object.cls and every Mem.cls; the
+// other functions read the flag. A pass that asks calls `refresh` at
+// its start (it costs one walk): a pass before it may have removed the
+// last escaping use, and an object a pass made (ir.newObject) escapes
+// until a refresh shows otherwise. No pass may give an address of an
+// object that does not escape a new kind of use and go on trusting the
+// flag; rewriting keeps the uses' kinds, so the flag only ever errs to
+// the safe side between two refreshes.
+//
+// `mayWrite(writer, cls)` and `mayRead(reader, cls)`: per node and
+// class. A store, copy or clear writes its destination's class and no
+// other; objlive/objdead write their object's class; calls, opaque
+// instructions that are not pure, fences, barriers and the writing
+// atomics write the world and nothing else. Loads read their class, a
+// copy its source's; calls, opaques, fences, barriers, atomics and
+// `ret` read the world (what the function leaves in the world is read
+// after it; what it leaves in an object that does not escape is not).
+// An atomic load of an order above relaxed counts as a writer of the
+// world (C13): nothing of the world is carried over it.
+//
+// `apart(a, b)`: the two nodes surely do not depend on each other
+// through memory: neither can change what the other reads or writes.
+// True when their classes differ; in one class when both addresses
+// come from the same root with the same varying part (or none) and
+// their constant byte ranges are disjoint; for two different frame
+// objects when both accesses lie inside their objects; and, with
+// Config.distinctObjectsApart, for any two different objects or
+// globals (C says an address computed from one object never reaches
+// another). A node that is no single access (a call, a fence) is apart
+// from an access exactly when it cannot touch the access's class. A
+// copy is apart from b when both its sides are.
 const ir = @import("./ir.mlx")
 const ops = @import("./ops.mlx")
 
-// The class of the memory node reads or writes (ir.CLS_*).
-pub fn classOf(f: *ir.Func, node: u32) -> u32 { return ir.CLS_WORLD }
+const NONE32: u32 = 0xFFFFFFFF
+
+// Place.kind.
+pub const K_VALUE: u8 = 0
+pub const K_OBJECT: u8 = 1
+pub const K_GLOBAL: u8 = 2
+
+// Place.index: more than one varying addend.
+pub const MANY: u32 = 0xFFFFFFFE
+
+pub const Place = struct {
+    kind: u8
+    // log2 of the scale of `index` when it is the access's own index.
+    scale: u8
+    // The object, the symbol, or the value the address starts from.
+    root: u32
+    // The constant part of the address beyond the root.
+    offset: i64
+    // The bytes touched (0: not known).
+    bytes: u64
+    // The varying part: NONE32 none, MANY several, else the one value
+    // added (the access's index, or the right operand of an add).
+    index: u32
+}
+
+// Whether the place's offset is known whole (no varying part).
+pub inline fn exact(p: *const Place) -> bool { return p.*.index == NONE32 }
+
+// The place the address `value` points at (bytes 0).
+pub fn rootOf(f: *ir.Func, value: u32, out: *Place) -> void {
+    var at = ir.resolve(f, value)
+    var offset: i64 = 0
+    var index: u32 = NONE32
+    var steps: u32 = 0
+    out.*.scale = 0
+    out.*.bytes = 0
+    while true {
+        const n = &f.*.nodes[at]
+        if n.*.op == ops.OADDR {
+            out.*.kind = K_OBJECT
+            out.*.root = n.*.a
+            offset = offset +% @intCast(i64, @bitCast(i32, n.*.b))
+            break
+        }
+        if n.*.op == ops.GADDR {
+            out.*.kind = K_GLOBAL
+            out.*.root = n.*.a
+            offset = offset +% @intCast(i64, @bitCast(i32, n.*.b))
+            break
+        }
+        if (n.*.op == ops.ADD || n.*.op == ops.SUB) && steps < 4096 {
+            const right = ir.resolve(f, n.*.b)
+            if f.*.nodes[right].op == ops.CONST && f.*.nodes[right].ty == ops.T_I64 {
+                const c = @bitCast(i64, ir.constBits(f, right))
+                if n.*.op == ops.ADD { offset = offset +% c } else { offset = offset -% c }
+            } else if index == NONE32 && n.*.op == ops.ADD {
+                index = right
+            } else {
+                index = MANY
+            }
+            at = ir.resolve(f, n.*.a)
+            steps += 1
+            continue
+        }
+        out.*.kind = K_VALUE
+        out.*.root = at
+        break
+    }
+    out.*.offset = offset
+    out.*.index = index
+}
+
+// Whether the node is one access (or a copy: two) with a place.
+pub fn isAccess(op: u16) -> bool {
+    return op == ops.LOAD || op == ops.STORE || op == ops.MEMCPY || op == ops.MEMZERO || op == ops.ALOAD || op == ops.ASTORE || op == ops.ARMW || op == ops.ACMPXCHG
+}
+
+// The place the node reads or writes; for a memcpy `source` chooses
+// its second side. False when the node is no access.
+pub fn placeOf(f: *ir.Func, node: u32, source: bool, out: *Place) -> bool {
+    const n = &f.*.nodes[node]
+    const op = n.*.op
+    if !isAccess(op) { return false }
+    if op == ops.MEMCPY || op == ops.MEMZERO {
+        rootOf(f, if source && op == ops.MEMCPY { n.*.b } else { n.*.a }, out)
+        out.*.bytes = @intCast(u64, n.*.c)
+        return true
+    }
+    rootOf(f, n.*.a, out)
+    const m = &f.*.mems[n.*.aux]
+    out.*.offset = out.*.offset +% @intCast(i64, m.*.disp)
+    out.*.bytes = @intCast(u64, m.*.bytes)
+    if (op == ops.LOAD || op == ops.STORE) && n.*.b != NONE32 {
+        if out.*.index == NONE32 {
+            out.*.index = ir.resolve(f, n.*.b)
+            out.*.scale = m.*.scale
+        } else {
+            out.*.index = MANY
+        }
+    }
+    return true
+}
+
+fn classOfPlace(f: *ir.Func, p: *const Place) -> u32 {
+    if p.*.kind == K_OBJECT {
+        if f.*.objects[p.*.root].flags & (ir.O_ESCAPES | ir.O_INCOMING | ir.O_PINNED) == 0 { return ir.CLS_OBJECT + p.*.root }
+        return ir.CLS_WORLD
+    }
+    if p.*.kind == K_GLOBAL {
+        const sym = &f.*.syms[p.*.root]
+        if sym.*.client != 0 && sym.*.kind == ir.SYM_EXTERNAL {
+            var byte: [8]u8 = undefined
+            var view: [*]u8 = undefined
+            unsafe { view = @ptrCast([*]u8, &byte) }
+            const c = &f.*.session.*.client
+            if c.*.constantBytes(c.*.context, sym.*.client, 0, 1, view) { return ir.CLS_CONST }
+        }
+    }
+    return ir.CLS_WORLD
+}
+
+// The class of an object's own bytes.
+pub fn objectClass(f: *ir.Func, object: u32) -> u32 {
+    if f.*.objects[object].flags & (ir.O_ESCAPES | ir.O_INCOMING | ir.O_PINNED) == 0 { return ir.CLS_OBJECT + object }
+    return ir.CLS_WORLD
+}
+
+// The class of the memory the node reads or writes (a memcpy: writes);
+// objlive/objdead: their object's. Any other node: the world's.
+pub fn classOf(f: *ir.Func, node: u32) -> u32 {
+    const op = f.*.nodes[node].op
+    if op == ops.OBJLIVE || op == ops.OBJDEAD { return objectClass(f, f.*.nodes[node].a) }
+    var p: Place = undefined
+    if !placeOf(f, node, false, &p) { return ir.CLS_WORLD }
+    return classOfPlace(f, &p)
+}
+
+// The class a memcpy reads (any other node: classOf).
+pub fn sourceClassOf(f: *ir.Func, node: u32) -> u32 {
+    var p: Place = undefined
+    if f.*.nodes[node].op != ops.MEMCPY { return classOf(f, node) }
+    _ = placeOf(f, node, true, &p)
+    return classOfPlace(f, &p)
+}
+
+// Whether a node that is no access reads or writes the world.
+fn worldEffects(f: *ir.Func, node: u32) -> bool {
+    const n = &f.*.nodes[node]
+    const op = n.*.op
+    if op == ops.CALL { return f.*.calls[n.*.aux].effects & (ops.E_READ | ops.E_WRITE) != 0 }
+    if op == ops.OPAQUE { return n.*.flags & ops.OPQ_PURE == 0 }
+    if op == ops.RET { return true }
+    return ops.effects(ir.infoOf(f, node)) & (ops.E_READ | ops.E_WRITE) != 0
+}
 
 // Whether the node `writer` may change memory of class cls.
 pub fn mayWrite(f: *ir.Func, writer: u32, cls: u32) -> bool {
+    const n = &f.*.nodes[writer]
+    const op = n.*.op
+    if op == ops.STORE || op == ops.MEMCPY || op == ops.MEMZERO || op == ops.OBJLIVE || op == ops.OBJDEAD { return classOf(f, writer) == cls }
+    if cls != ir.CLS_WORLD { return false }
+    if op == ops.CALL { return f.*.calls[n.*.aux].effects & ops.E_WRITE != 0 }
+    if op == ops.OPAQUE { return n.*.flags & ops.OPQ_PURE == 0 }
+    // (C13: an acquire load is a point nothing of the world is carried over.)
+    if op == ops.ALOAD { return (f.*.mems[n.*.aux].flags >> ir.M_ORDER_SHIFT) > 1 }
     return ops.effects(ir.infoOf(f, writer)) & ops.E_WRITE != 0
 }
 
-// Whether the memory nodes a and b surely touch no common byte.
-pub fn apart(f: *ir.Func, a: u32, b: u32) -> bool { return false }
+// Whether the node `reader` may read memory of class cls.
+pub fn mayRead(f: *ir.Func, reader: u32, cls: u32) -> bool {
+    const n = &f.*.nodes[reader]
+    const op = n.*.op
+    if op == ops.LOAD { return classOf(f, reader) == cls }
+    if op == ops.MEMCPY { return sourceClassOf(f, reader) == cls }
+    if op == ops.STORE || op == ops.MEMZERO || op == ops.OBJLIVE || op == ops.OBJDEAD || op == ops.KEEPALIVE { return false }
+    if cls >= ir.CLS_OBJECT { return false }
+    if op == ops.CALL { return f.*.calls[n.*.aux].effects & ops.E_READ != 0 }
+    if op == ops.OPAQUE { return n.*.flags & ops.OPQ_PURE == 0 }
+    if op == ops.RET || op == ops.BARRIER || op == ops.FENCE { return true }
+    return ops.effects(ir.infoOf(f, reader)) & ops.E_READ != 0
+}
+
+inline fn disjoint(p: *const Place, q: *const Place) -> bool {
+    if p.*.bytes == 0 || q.*.bytes == 0 { return false }
+    return p.*.offset +% @bitCast(i64, p.*.bytes) <= q.*.offset || q.*.offset +% @bitCast(i64, q.*.bytes) <= p.*.offset
+}
+
+// The access surely stays inside its frame object.
+fn inside(f: *ir.Func, p: *const Place) -> bool {
+    if p.*.kind != K_OBJECT || p.*.index != NONE32 || p.*.bytes == 0 { return false }
+    const o = &f.*.objects[p.*.root]
+    if o.*.flags & ir.O_INCOMING != 0 { return false }
+    return p.*.offset >= 0 && p.*.offset +% @bitCast(i64, p.*.bytes) <= @intCast(i64, o.*.bytes)
+}
+
+fn placesApart(f: *ir.Func, p: *const Place, q: *const Place) -> bool {
+    if classOfPlace(f, p) != classOfPlace(f, q) { return true }
+    if p.*.kind == q.*.kind && p.*.root == q.*.root {
+        // One root: the same varying part (or none), disjoint constants.
+        if p.*.index == MANY || p.*.index != q.*.index { return false }
+        if p.*.index != NONE32 && p.*.scale != q.*.scale { return false }
+        return disjoint(p, q)
+    }
+    if p.*.kind == K_VALUE || q.*.kind == K_VALUE { return false }
+    // Two different objects, two different globals, one of each.
+    if p.*.kind == K_OBJECT && q.*.kind == K_OBJECT {
+        const pin = f.*.objects[p.*.root].flags & ir.O_INCOMING != 0
+        const qin = f.*.objects[q.*.root].flags & ir.O_INCOMING != 0
+        // (The caller's argument area is one region.)
+        if pin && qin { return false }
+        if (pin || inside(f, p)) && (qin || inside(f, q)) { return true }
+    } else if p.*.kind == K_OBJECT {
+        if inside(f, p) { return true }
+    } else if q.*.kind == K_OBJECT {
+        if inside(f, q) { return true }
+    }
+    return f.*.session.*.config.distinctObjectsApart
+}
+
+// objlive/objdead as a place: the whole object, wherever.
+fn lifePlace(f: *ir.Func, node: u32, out: *Place) -> void {
+    out.*.kind = K_OBJECT
+    out.*.scale = 0
+    out.*.root = f.*.nodes[node].a
+    out.*.offset = 0
+    out.*.bytes = 0
+    out.*.index = MANY
+}
+
+// Whether the nodes a and b surely do not depend on each other through
+// memory.
+pub fn apart(f: *ir.Func, a: u32, b: u32) -> bool {
+    var pa: [2]Place = undefined
+    var pb: [2]Place = undefined
+    var ca: u32 = 0
+    var cb: u32 = 0
+    const oa = f.*.nodes[a].op
+    const ob = f.*.nodes[b].op
+    if placeOf(f, a, false, &pa[0]) {
+        ca = 1
+        if oa == ops.MEMCPY {
+            _ = placeOf(f, a, true, &pa[1])
+            ca = 2
+        }
+    } else if oa == ops.OBJLIVE || oa == ops.OBJDEAD {
+        lifePlace(f, a, &pa[0])
+        ca = 1
+    }
+    if placeOf(f, b, false, &pb[0]) {
+        cb = 1
+        if ob == ops.MEMCPY {
+            _ = placeOf(f, b, true, &pb[1])
+            cb = 2
+        }
+    } else if ob == ops.OBJLIVE || ob == ops.OBJDEAD {
+        lifePlace(f, b, &pb[0])
+        cb = 1
+    }
+    if ca == 0 || cb == 0 {
+        // A node without a place touches the world's class or nothing.
+        if ca == 0 && !worldEffects(f, a) { return true }
+        if cb == 0 && !worldEffects(f, b) { return true }
+        if ca == 0 && cb == 0 { return false }
+        var k: u32 = 0
+        while k < ca {
+            if classOfPlace(f, &pa[k]) == ir.CLS_WORLD { return false }
+            k += 1
+        }
+        k = 0
+        while k < cb {
+            if classOfPlace(f, &pb[k]) == ir.CLS_WORLD { return false }
+            k += 1
+        }
+        return true
+    }
+    var i: u32 = 0
+    while i < ca {
+        var j: u32 = 0
+        while j < cb {
+            if !placesApart(f, &pa[i], &pb[j]) { return false }
+            j += 1
+        }
+        i += 1
+    }
+    return true
+}
+
+// --- which objects escape ---
+
+const NOT_YET: u32 = 0
+const NO_OBJECT: u32 = 1
+
+// The object the value is an address of (by its own arithmetic: the
+// left operands of adds and subs down to an oaddr), kept per node in
+// `roots` as object + 2 (1: none).
+fn objectOf(f: *ir.Func, roots: [*]u32, value: u32) -> u32 {
+    var at = value
+    while roots[at] == NOT_YET {
+        const n = &f.*.nodes[at]
+        if n.*.op == ops.OADDR {
+            roots[at] = n.*.a + 2
+            break
+        }
+        if n.*.op != ops.ADD && n.*.op != ops.SUB {
+            roots[at] = NO_OBJECT
+            break
+        }
+        at = ir.resolve(f, n.*.a)
+    }
+    const found = roots[at]
+    at = value
+    while roots[at] == NOT_YET {
+        roots[at] = found
+        at = ir.resolve(f, f.*.nodes[at].a)
+    }
+    return found
+}
+
+// Which objects' addresses escape (O_ESCAPES), and from that the class
+// of every object (Object.cls) and of every access (Mem.cls).
+pub fn refresh(f: *ir.Func) -> void {
+    const s = f.*.session
+    const m = ir.mark(s)
+    var roots: [*]u32 = undefined
+    var escaped: [*]u8 = undefined
+    unsafe {
+        roots = @ptrCast([*]u32, ir.alloc(s, (@intCast(usize, f.*.nodeCount) + 1) * 4, 4))
+        escaped = ir.alloc(s, @intCast(usize, f.*.objectCount) + 1, 1)
+    }
+    var b: u32 = 0
+    while b < f.*.blockCount {
+        if f.*.blocks[b].flags & ir.B_DEAD == 0 {
+            var at = f.*.blocks[b].first
+            while at != NONE32 {
+                const n = &f.*.nodes[at]
+                const op = n.*.op
+                const count = ir.valueCount(f, at)
+                var k: u32 = 0
+                while k < count {
+                    const operand = ir.value(f, at, k)
+                    if operand != NONE32 {
+                        const root = objectOf(f, roots, ir.resolve(f, operand))
+                        if root != NO_OBJECT {
+                            const object = root - 2
+                            var plain = false
+                            if op == ops.LOAD || op == ops.STORE || op == ops.MEMZERO {
+                                // (The base is the first value operand.)
+                                plain = k == 0
+                            } else if op == ops.MEMCPY {
+                                plain = true
+                            } else if op == ops.ADD || op == ops.SUB {
+                                plain = k == 0 && objectOf(f, roots, ir.resolve(f, n.*.b)) == NO_OBJECT
+                            } else if op == ops.ICMP {
+                                const other = ir.resolve(f, if k == 0 { n.*.b } else { n.*.a })
+                                plain = f.*.nodes[other].op == ops.CONST && ir.constBits(f, other) == 0
+                            }
+                            if !plain { escaped[object] = 1 }
+                        }
+                    }
+                    k += 1
+                }
+                at = n.*.next
+            }
+        }
+        b += 1
+    }
+    var o: u32 = 0
+    while o < f.*.objectCount {
+        const object = &f.*.objects[o]
+        if escaped[o] != 0 || object.*.flags & (ir.O_INCOMING | ir.O_PINNED) != 0 {
+            object.*.flags |= ir.O_ESCAPES
+            object.*.cls = ir.CLS_WORLD
+        } else {
+            object.*.flags &= ~ir.O_ESCAPES
+            object.*.cls = ir.CLS_OBJECT + o
+        }
+        o += 1
+    }
+    b = 0
+    while b < f.*.blockCount {
+        if f.*.blocks[b].flags & ir.B_DEAD == 0 {
+            var at = f.*.blocks[b].first
+            while at != NONE32 {
+                const n = &f.*.nodes[at]
+                if ops.auxKind(ir.infoOf(f, at)) == ops.AUX_MEM && n.*.aux != NONE32 { f.*.mems[n.*.aux].cls = classOf(f, at) }
+                at = n.*.next
+            }
+        }
+        b += 1
+    }
+    ir.release(s, m)
+}
