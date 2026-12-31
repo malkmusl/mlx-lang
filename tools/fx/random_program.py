@@ -209,7 +209,10 @@ class Gen:
                 # The function's own places (register pressure), not the globals.
                 own = [p for p in near if p[0].lstrip('(*')[0] != 'g']
                 if own: near = own
-            if near: return self.pick(near)[0]
+            if near:
+                # (A bit-field is promoted to int: its own type says how far a shift may go.)
+                place = self.pick(near)[0]
+                return f'({t}){place}' if self.is_bitfield(place) else place
         if t not in ('i128', 'u128') and self.chance(0.5):
             other = self.places(FLOATS if t in FLOATS else INTS + ['bool'])
             if other:
@@ -354,7 +357,7 @@ class Gen:
         elif x < 0.85:
             if t in FLOATS: self.emit(f'{p} {self.pick(["+=", "-=", "*="])} {self.expr(t, 2)};')
             else: self.emit(f'{p} {self.pick(["+=", "-=", "*=", "^=", "|=", "&="])} {self.expr(t, 2)};')
-        elif t in INTS: self.emit(f'{p}{self.pick(["++", "--"])};' if self.chance(0.7) else f'{p} {self.pick(["<<=", ">>="])} {self.r.randrange(BITS[t])};')
+        elif t in INTS: self.emit(f'{p}{self.pick(["++", "--"])};' if self.chance(0.7) else f'{p} {self.pick(["<<=", ">>="])} {self.r.randrange(min(BITS[t], 31) if self.is_bitfield(p) else BITS[t])};')
         else: self.emit(f'{p} = {self.expr(t, 2)};')
 
     def struct_assign(self):
