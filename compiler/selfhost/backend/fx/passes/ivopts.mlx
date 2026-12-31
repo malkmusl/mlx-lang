@@ -1,7 +1,436 @@
-// ivopts: induction variables, strength reduction (design 4.11).
+// ivopts: induction variables (design 4.11 with repair C20).
 //
-// The foundation's form: the interface every caller compiles against,
-// doing nothing (the simplest thing that is correct). Lane 3 builds it.
+// A counter is a phi of a loop's header that the loop's one latch
+// brings back as itself plus a step made outside the loop. The pass
+// does three things with counters:
+//
+// 1. A 32-bit counter loses its extension. C's `int i` comes as
+//    phi [start] [sext32 (add phi, 1)]. The extension is the add's own
+//    value when the add cannot leave 32 bits, and that is shown by the
+//    loop itself and by nothing else (C20): the counter starts from a
+//    constant with room for one step, steps by 1 (or -1), and the only
+//    way round the loop is the latch's test `next < n` (`next > n`
+//    downward) against an n that is itself a 32-bit number. So every
+//    value the phi takes is the constant or one that passed the test,
+//    and the next step stays in range. The same for zext32 with an
+//    unsigned test.
+//
+// 2. A multiplication of a counter by a value of outside the loop
+//    becomes a counter of its own (strength reduction): mul phi, c is
+//    a new phi [start * c] [itself + step * c], exact in 64 bits
+//    whatever the numbers are. At most three per loop.
+//
+// 3. Where the original counter of 1. is then read by nothing but its
+//    own step and the latch's test, and the multiplier is a positive
+//    constant below 2^31, the test is put on the new counter against
+//    n * c, made in front of the loop (both products fit 64 bits, so
+//    the order of the two sides is kept). The old counter then has no
+//    reader left and dce takes it.
+//
+// No pointer is made that was not there: a scaled counter is an
+// integer offset beside its base, which stays where the collector sees
+// it (the addressing mode adds the two). Pointer counters and end
+// pointers are not built.
 const ir = @import("../ir.mlx")
+const ops = @import("../ops.mlx")
+const cfg = @import("../cfg.mlx")
+const uses = @import("../uses.mlx")
+const loops = @import("./loops.mlx")
 
-pub fn run(f: *ir.Func) -> u32 { return 0 }
+const NONE32: u32 = 0xFFFFFFFF
+const DERIVED: u32 = 3
+const ROUNDS: u32 = 3
+const I32_MIN: i64 = -2147483648
+const I32_MAX: i64 = 2147483647
+const U32_MAX: i64 = 4294967295
+
+// A loop with one way in and one latch.
+const Shape = struct {
+    header: u32
+    // The header's edges from outside and from the latch.
+    entry: u32
+    back: u32
+    latch: u32
+}
+
+fn shapeOf(f: *ir.Func, forest: *cfg.Loops, l: u32, out: *Shape) -> bool {
+    const header = forest.*.header[l]
+    out.*.header = header
+    out.*.entry = NONE32
+    out.*.back = NONE32
+    var k: u32 = 0
+    while k < f.*.blocks[header].predCount {
+        if loops.inLoop(f, forest, ir.predBlock(f, header, k), l) {
+            if out.*.back != NONE32 { return false }
+            out.*.back = k
+        } else {
+            if out.*.entry != NONE32 { return false }
+            out.*.entry = k
+        }
+        k += 1
+    }
+    if out.*.entry == NONE32 || out.*.back == NONE32 { return false }
+    out.*.latch = ir.predBlock(f, header, out.*.back)
+    return true
+}
+
+fn isConst(f: *ir.Func, value: u32) -> bool {
+    return f.*.nodes[value].op == ops.CONST && f.*.nodes[value].ty == ops.T_I64
+}
+
+fn signedConst(f: *ir.Func, value: u32) -> i64 { return @bitCast(i64, ir.constBits(f, value)) }
+
+// Whether the value is made outside loop l (a constant counts wherever
+// it stands: it is made anew where it is needed).
+fn outside(f: *ir.Func, forest: *cfg.Loops, l: u32, value: u32) -> bool {
+    if isConst(f, value) { return true }
+    const b = f.*.nodes[value].block
+    return b != NONE32 && !loops.inLoop(f, forest, b, l)
+}
+
+// Whether the value is a number of 32 signed bits by what makes it.
+fn signed32(f: *ir.Func, value: u32) -> bool {
+    const n = &f.*.nodes[value]
+    if n.*.op == ops.CONST { return n.*.ty == ops.T_I64 && signedConst(f, value) >= I32_MIN && signedConst(f, value) <= I32_MAX }
+    if n.*.op == ops.SEXT32 || n.*.op == ops.SEXT16 || n.*.op == ops.SEXT8 || n.*.op == ops.ZEXT16 || n.*.op == ops.ZEXT8 { return true }
+    if n.*.op == ops.LOAD && n.*.ty == ops.T_I64 {
+        const m = &f.*.mems[n.*.aux]
+        return m.*.bytes < 4 || (m.*.bytes == 4 && m.*.flags & ir.M_SIGNED != 0)
+    }
+    return false
+}
+
+// ... of 32 unsigned bits.
+fn unsigned32(f: *ir.Func, value: u32) -> bool {
+    const n = &f.*.nodes[value]
+    if n.*.op == ops.CONST { return n.*.ty == ops.T_I64 && signedConst(f, value) >= 0 && signedConst(f, value) <= U32_MAX }
+    if n.*.op == ops.ZEXT32 || n.*.op == ops.ZEXT16 || n.*.op == ops.ZEXT8 { return true }
+    if n.*.op == ops.LOAD && n.*.ty == ops.T_I64 {
+        const m = &f.*.mems[n.*.aux]
+        return m.*.bytes < 4 || (m.*.bytes == 4 && m.*.flags & ir.M_SIGNED == 0)
+    }
+    return false
+}
+
+// The latch's test as "the loop goes round while `left` PRED `right`":
+// the predicate (0xFF: the latch does not end in such a test).
+fn goesRoundWhile(f: *ir.Func, shape: *Shape, left: *u32, right: *u32) -> u8 {
+    const t = f.*.blocks[shape.*.latch].last
+    if f.*.nodes[t].op != ops.BRIF { return 0xFF }
+    const c = ir.resolve(f, f.*.nodes[t].a)
+    if f.*.nodes[c].op != ops.ICMP { return 0xFF }
+    left.* = ir.resolve(f, f.*.nodes[c].a)
+    right.* = ir.resolve(f, f.*.nodes[c].b)
+    var predicate = f.*.nodes[c].flags
+    // (The arm that goes back: the false one turns the predicate round.)
+    if ir.predIndex(f, shape.*.header, shape.*.back) == 1 {
+        if predicate == ops.P_EQ { predicate = ops.P_NE } else if predicate == ops.P_NE { predicate = ops.P_EQ } else if predicate == ops.P_LT { predicate = ops.P_GE } else if predicate == ops.P_LE { predicate = ops.P_GT } else if predicate == ops.P_GT { predicate = ops.P_LE } else if predicate == ops.P_GE { predicate = ops.P_LT } else if predicate == ops.P_ULT { predicate = ops.P_UGE } else if predicate == ops.P_ULE { predicate = ops.P_UGT } else if predicate == ops.P_UGT { predicate = ops.P_ULE } else { predicate = ops.P_ULT }
+    }
+    return predicate
+}
+
+// The same with `value` on the left (the sides exchanged where it
+// stands right); 0xFF: the test is not on it.
+fn testOn(f: *ir.Func, shape: *Shape, value: u32, other: *u32) -> u8 {
+    var left: u32 = NONE32
+    var right: u32 = NONE32
+    var predicate = goesRoundWhile(f, shape, &left, &right)
+    if predicate == 0xFF { return 0xFF }
+    if left == value {
+        other.* = right
+        return predicate
+    }
+    if right != value { return 0xFF }
+    other.* = left
+    if predicate == ops.P_LT { return ops.P_GT }
+    if predicate == ops.P_LE { return ops.P_GE }
+    if predicate == ops.P_GT { return ops.P_LT }
+    if predicate == ops.P_GE { return ops.P_LE }
+    if predicate == ops.P_ULT { return ops.P_UGT }
+    if predicate == ops.P_ULE { return ops.P_UGE }
+    if predicate == ops.P_UGT { return ops.P_ULT }
+    if predicate == ops.P_UGE { return ops.P_ULE }
+    return predicate
+}
+
+// Step 1 for one phi: its latch operand `ext (add phi, +-1)` is the
+// add's value where the loop shows that the add stays in 32 bits.
+// 1: the extension went.
+fn dropExtension(f: *ir.Func, forest: *cfg.Loops, l: u32, shape: *Shape, phi: u32, proven: [*]u8) -> u32 {
+    const next = ir.resolve(f, ir.phiArg(f, phi, shape.*.back))
+    const op = f.*.nodes[next].op
+    if op != ops.SEXT32 && op != ops.ZEXT32 { return 0 }
+    if f.*.nodes[next].block == NONE32 || !loops.inLoop(f, forest, f.*.nodes[next].block, l) { return 0 }
+    const sum = ir.resolve(f, f.*.nodes[next].a)
+    if f.*.nodes[sum].op != ops.ADD || f.*.nodes[sum].ty != ops.T_I64 { return 0 }
+    var stepNode = ir.resolve(f, f.*.nodes[sum].b)
+    if ir.resolve(f, f.*.nodes[sum].a) != phi {
+        if stepNode != phi { return 0 }
+        stepNode = ir.resolve(f, f.*.nodes[sum].a)
+    }
+    if !isConst(f, stepNode) { return 0 }
+    const step = signedConst(f, stepNode)
+    if step != 1 && step != -1 { return 0 }
+    const start = ir.resolve(f, ir.phiArg(f, phi, shape.*.entry))
+    if !isConst(f, start) { return 0 }
+    const first = signedConst(f, start)
+    var bound: u32 = NONE32
+    const predicate = testOn(f, shape, next, &bound)
+    if predicate == 0xFF { return 0 }
+    var ok = false
+    if op == ops.SEXT32 {
+        if step == 1 {
+            // Round while next < n <= INT32_MAX: the phi is below
+            // INT32_MAX in every turn.
+            if first >= I32_MIN && first < I32_MAX {
+                if predicate == ops.P_LT && signed32(f, bound) { ok = true }
+                if predicate == ops.P_LE && isConst(f, bound) && signedConst(f, bound) >= I32_MIN && signedConst(f, bound) < I32_MAX { ok = true }
+            }
+        } else if first > I32_MIN && first <= I32_MAX {
+            if predicate == ops.P_GT && signed32(f, bound) { ok = true }
+            if predicate == ops.P_GE && isConst(f, bound) && signedConst(f, bound) > I32_MIN && signedConst(f, bound) <= I32_MAX { ok = true }
+        }
+    } else if step == 1 {
+        // (Unsigned and upward only: values 0 .. 2^32 - 1 compare alike
+        // signed and unsigned as 64-bit numbers.)
+        if first >= 0 && first < U32_MAX {
+            if (predicate == ops.P_ULT || predicate == ops.P_LT) && unsigned32(f, bound) { ok = true }
+        }
+    }
+    if !ok { return 0 }
+    if !loops.spend(f.*.session) { return 0 }
+    ir.forward(f, next, sum)
+    if op == ops.SEXT32 && phi < f.*.nodeCount { proven[phi] = 1 }
+    return 1
+}
+
+// The counter's step: its latch operand is add phi, s (or add s, phi)
+// with s from outside the loop. NONE32: the phi is no counter. `next`
+// gets the add.
+fn stepOf(f: *ir.Func, forest: *cfg.Loops, l: u32, shape: *Shape, phi: u32, next: *u32) -> u32 {
+    const sum = ir.resolve(f, ir.phiArg(f, phi, shape.*.back))
+    if f.*.nodes[sum].op != ops.ADD || f.*.nodes[sum].ty != ops.T_I64 { return NONE32 }
+    if f.*.nodes[sum].block == NONE32 || !loops.inLoop(f, forest, f.*.nodes[sum].block, l) { return NONE32 }
+    var step = ir.resolve(f, f.*.nodes[sum].b)
+    if ir.resolve(f, f.*.nodes[sum].a) != phi {
+        if step != phi { return NONE32 }
+        step = ir.resolve(f, f.*.nodes[sum].a)
+    }
+    if step == phi || !outside(f, forest, l, step) { return NONE32 }
+    next.* = sum
+    return step
+}
+
+// The multiplication's other operand when `user` is mul phi, c with c
+// from outside the loop; NONE32 otherwise.
+fn multiplier(f: *ir.Func, forest: *cfg.Loops, l: u32, user: u32, phi: u32) -> u32 {
+    const n = &f.*.nodes[user]
+    if n.*.op != ops.MUL || n.*.ty != ops.T_I64 || n.*.block == NONE32 { return NONE32 }
+    if !loops.inLoop(f, forest, n.*.block, l) { return NONE32 }
+    const a = ir.resolve(f, n.*.a)
+    const b = ir.resolve(f, n.*.b)
+    var c = b
+    if a != phi {
+        if b != phi { return NONE32 }
+        c = a
+    }
+    if c == phi || !outside(f, forest, l, c) { return NONE32 }
+    return c
+}
+
+// a * b at the end of block `front`: a constant where both are.
+fn product(f: *ir.Func, front: u32, a: u32, b: u32) -> u32 {
+    const before = f.*.blocks[front].last
+    if isConst(f, a) && isConst(f, b) { return ir.constant(f, front, before, ops.T_I64, ir.constBits(f, a) *% ir.constBits(f, b)) }
+    var x = a
+    var y = b
+    // (A constant of the loop is made anew in front of it.)
+    if isConst(f, x) { x = ir.constant(f, front, before, ops.T_I64, ir.constBits(f, x)) }
+    if isConst(f, y) { y = ir.constant(f, front, before, ops.T_I64, ir.constBits(f, y)) }
+    return ir.add(f, front, before, ops.MUL, ops.T_I64, x, y, NONE32)
+}
+
+// Whether loop l has a multiplication of a counter to reduce.
+fn wants(f: *ir.Func, forest: *cfg.Loops, u: *uses.Uses, l: u32, shape: *Shape) -> bool {
+    var phi = f.*.blocks[shape.*.header].first
+    while phi != NONE32 && f.*.nodes[phi].op == ops.PHI {
+        var next: u32 = NONE32
+        if phi < u.*.nodeCount && f.*.nodes[phi].ty == ops.T_I64 && stepOf(f, forest, l, shape, phi, &next) != NONE32 {
+            var k: u32 = 0
+            while k < uses.count(u, phi) {
+                if multiplier(f, forest, l, uses.at(u, phi, k), phi) != NONE32 { return true }
+                k += 1
+            }
+        }
+        phi = f.*.nodes[phi].next
+    }
+    return false
+}
+
+// Steps 2 and 3 for loop l, whose block in front is `front`.
+fn reduce(f: *ir.Func, forest: *cfg.Loops, u: *uses.Uses, l: u32, shape: *Shape, front: u32, proven: [*]u8, provenCount: u32) -> u32 {
+    var changes: u32 = 0
+    var made: u32 = 0
+    // (The phis that were there: new ones go in front of them.)
+    var phis: u32 = 0
+    var phi = f.*.blocks[shape.*.header].first
+    while phi != NONE32 && f.*.nodes[phi].op == ops.PHI {
+        phis += 1
+        phi = f.*.nodes[phi].next
+    }
+    const list = loops.words(f, phis)
+    phis = 0
+    phi = f.*.blocks[shape.*.header].first
+    while phi != NONE32 && f.*.nodes[phi].op == ops.PHI {
+        list[phis] = phi
+        phis += 1
+        phi = f.*.nodes[phi].next
+    }
+    var p: u32 = 0
+    while p < phis && made < DERIVED {
+        phi = list[p]
+        p += 1
+        var next: u32 = NONE32
+        if phi >= u.*.nodeCount || f.*.nodes[phi].ty != ops.T_I64 { continue }
+        const step = stepOf(f, forest, l, shape, phi, &next)
+        if step == NONE32 { continue }
+        const start = ir.resolve(f, ir.phiArg(f, phi, shape.*.entry))
+        // What else reads the counter and its step (for step 3).
+        var others: u32 = 0
+        var k: u32 = 0
+        while k < uses.count(u, phi) {
+            const user = uses.at(u, phi, k)
+            if user != next && multiplier(f, forest, l, user, phi) == NONE32 { others += 1 }
+            k += 1
+        }
+        var firstC: u32 = NONE32
+        var firstNext: u32 = NONE32
+        var kinds: u32 = 0
+        k = 0
+        while k < uses.count(u, phi) && made < DERIVED {
+            const user = uses.at(u, phi, k)
+            k += 1
+            // (A multiplication reduced before, by another reader's
+            // turn, is forwarded by now.)
+            if f.*.nodes[user].op != ops.MUL { continue }
+            const c = multiplier(f, forest, l, user, phi)
+            if c == NONE32 { continue }
+            if !loops.spend(f.*.session) { return changes }
+            const init = product(f, front, start, c)
+            var increment = c
+            if isConst(f, c) { increment = ir.constant(f, front, f.*.blocks[front].last, ops.T_I64, ir.constBits(f, c)) }
+            if !(isConst(f, step) && signedConst(f, step) == 1) { increment = product(f, front, step, c) }
+            const scaled = ir.addPhi(f, shape.*.header, ops.T_I64)
+            const after = f.*.nodes[next].next
+            const stepped = ir.add(f, f.*.nodes[next].block, after, ops.ADD, ops.T_I64, scaled, increment, NONE32)
+            f.*.sources[stepped] = f.*.sources[user]
+            ir.setPhiArg(f, scaled, shape.*.entry, init)
+            ir.setPhiArg(f, scaled, shape.*.back, stepped)
+            ir.forward(f, user, scaled)
+            made += 1
+            changes += 1
+            kinds += 1
+            if firstC == NONE32 {
+                firstC = c
+                firstNext = stepped
+            }
+        }
+        // Step 3: the test on the scaled counter.
+        if kinds == 1 && others == 0 && phi < provenCount && proven[phi] != 0 && isConst(f, firstC) && isConst(f, step) && signedConst(f, step) == 1 {
+            const c = signedConst(f, firstC)
+            // The step's readers: the phi and the test alone.
+            var plain = next < u.*.nodeCount
+            var compares: u32 = 0
+            const t = f.*.blocks[shape.*.latch].last
+            const condition = ir.resolve(f, f.*.nodes[t].a)
+            if plain {
+                k = 0
+                while k < uses.count(u, next) {
+                    const user = uses.at(u, next, k)
+                    if user == condition { compares += 1 } else if user != phi { plain = false }
+                    k += 1
+                }
+            }
+            var bound: u32 = NONE32
+            const predicate = testOn(f, shape, next, &bound)
+            if plain && compares == 1 && c > 0 && c <= I32_MAX && (predicate == ops.P_LT || predicate == ops.P_LE) && bound != NONE32 && signed32(f, bound) && outside(f, forest, l, bound) && condition < u.*.nodeCount && uses.count(u, condition) == 1 && f.*.nodes[condition].block != NONE32 && loops.inLoop(f, forest, f.*.nodes[condition].block, l) {
+                if loops.spend(f.*.session) {
+                    const limit = product(f, front, bound, firstC)
+                    // (The same sides and predicate, both scaled.)
+                    if ir.resolve(f, f.*.nodes[condition].a) == next {
+                        f.*.nodes[condition].a = firstNext
+                        f.*.nodes[condition].b = limit
+                    } else {
+                        f.*.nodes[condition].a = limit
+                        f.*.nodes[condition].b = firstNext
+                    }
+                    // (The test reads the new step: it stands behind it.)
+                    if f.*.nodes[condition].block == f.*.nodes[firstNext].block {
+                        ir.unlink(f, condition)
+                        ir.insert(f, f.*.nodes[firstNext].block, f.*.nodes[firstNext].next, condition)
+                    }
+                    changes += 1
+                }
+            }
+        }
+    }
+    return changes
+}
+
+pub fn run(f: *ir.Func) -> u32 {
+    if f.*.blockCount < 2 { return 0 }
+    var forest = loops.forestOf(f)
+    if forest.*.count == 0 || f.*.flags & ir.F_IRREDUCIBLE != 0 { return 0 }
+    var changes: u32 = 0
+    var shape: Shape = undefined
+    // Step 1.
+    const provenCount = f.*.nodeCount
+    const proven = loops.marks(f, provenCount)
+    var l: u32 = 0
+    while l < forest.*.count {
+        if shapeOf(f, forest, l, &shape) {
+            var phi = f.*.blocks[shape.header].first
+            while phi != NONE32 && f.*.nodes[phi].op == ops.PHI {
+                if f.*.nodes[phi].ty == ops.T_I64 { changes += dropExtension(f, forest, l, &shape, phi, proven) }
+                phi = f.*.nodes[phi].next
+            }
+        }
+        l += 1
+    }
+    if changes != 0 { ir.sweep(f) }
+    // Steps 2 and 3: first a block in front of every loop that has a
+    // multiplication to reduce, then the reductions.
+    var round: u32 = 0
+    while round < ROUNDS {
+        var u = uses.build(f)
+        const blocks = f.*.blockCount
+        l = 0
+        while l < forest.*.count {
+            if shapeOf(f, forest, l, &shape) && loops.dedicated(f, forest, l) == NONE32 && wants(f, forest, u, l, &shape) {
+                const front = loops.preheader(f, forest, l)
+                changes += 1
+            }
+            l += 1
+        }
+        if f.*.blockCount != blocks {
+            forest = loops.forestOf(f)
+            if f.*.flags & ir.F_IRREDUCIBLE != 0 { break }
+            u = uses.build(f)
+        }
+        var reduced: u32 = 0
+        l = 0
+        while l < forest.*.count {
+            if shapeOf(f, forest, l, &shape) {
+                const front = loops.dedicated(f, forest, l)
+                if front != NONE32 && wants(f, forest, u, l, &shape) { reduced += reduce(f, forest, u, l, &shape, front, proven, provenCount) }
+            }
+            l += 1
+        }
+        if reduced == 0 { break }
+        changes += reduced
+        ir.sweep(f)
+        round += 1
+    }
+    if changes != 0 { f.*.valid &= ~ir.A_USES }
+    return changes
+}
