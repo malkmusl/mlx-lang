@@ -6,7 +6,8 @@
 //     locales, every attribute, texts that differ in a letter, a mark, a
 //     contraction's second letter, the length; numbers in the digits of
 //     five scripts, against their values too; collators of random rules
-//     (contractions, prefixes, expansions of any letter);
+//     (contractions, prefixes, expansions of any letter), and four
+//     threads that need one's table at the same moment;
 //   - unorm2_getDecomposition against the quick check, every code point;
 //   - unorm2_normalize, isNormalized and quickCheck (piece by piece)
 //     against unorm2_normalizeSecondAndAppend to nothing (the whole at
@@ -22,6 +23,7 @@
 // them is a crash.
 //
 // Prints how many comparisons agreed; exits 1 at the first that does not.
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -247,7 +249,7 @@ static UCollator *ruled(const UChar *rules, int n, int strength, int shifted) {
 
 static int plain(UChar *s, const char *text) {
     int n = 0;
-    for (; *text; text++) s[n++] = *text == '~' ? 0x301 : (UChar)*text;
+    for (; *text; text++) s[n++] = *text == '~' ? 0x301 : *text == '%' ? 0xE9 : (UChar)*text;
     return n;
 }
 
@@ -269,8 +271,16 @@ static void tailored(void) {
         { "&~'-'=zy", UCOL_TERTIARY, 1, "a-zy", "a-", 0 },
         { "&~'-'=zy", UCOL_TERTIARY, 1, "a-zyb", "a-b", 0 },
         { "&~'-'=zy", UCOL_TERTIARY, 0, "a-zy", "a-", 1 },
+        // A prefix of the mark a letter is taken apart into.
+        { "&x=ae|~", UCOL_TERTIARY, 0, "a%", "aex", 0 },
+        { "&x=ae|~", UCOL_TERTIARY, 0, "ba%", "ba%c", -1 },
+        { "&x=ae|~", UCOL_TERTIARY, 0, "b%", "bex", -1 },
+        // More elements than a letter's word can count.
+        { "&abcdefghijklmnopqrst=z", UCOL_TERTIARY, 0, "z", "abcdefghijklmnopqrst", 0 },
+        { "&abcdefghijklmnopqrst=z", UCOL_TERTIARY, 0, "zb", "abcdefghijklmnopqrsta", 1 },
     };
-    static UChar rules[400], a[64], b[64];
+    static UChar rules[1000], a[64], b[64];
+    UErrorCode none = U_ZERO_ERROR;
     for (unsigned i = 0; i < sizeof cases / sizeof *cases; i++) {
         UCollator *c = ruled(rules, plain(rules, cases[i].rules), cases[i].strength, cases[i].shifted);
         int na = plain(a, cases[i].a), nb = plain(b, cases[i].b);
@@ -278,6 +288,19 @@ static void tailored(void) {
         compare(c, cases[i].rules, 0, a, na, b, nb);
         ucol_close(c);
     }
+    // More elements, of all letters together, than the table has room for.
+    int all = plain(rules, "&abcdefghijkl");
+    for (UChar c = 0x180; c < 0x250; c++) rules[all++] = '=', rules[all++] = c;
+    for (UChar c = 0xC0; c < 0x180; c++) if (unorm2_quickCheck(unorm2_getNFDInstance(&none), &c, 1, &none) == UNORM_YES) rules[all++] = '=', rules[all++] = c;
+    UCollator *many = ruled(rules, all, UCOL_TERTIARY, 0);
+    int whole = plain(b, "abcdefghijkl");
+    for (UChar c = 0xC0; c < 0x250; c++) {
+        if (many == NULL || (c < 0x180 && unorm2_quickCheck(unorm2_getNFDInstance(&none), &c, 1, &none) != UNORM_YES)) continue;
+        a[0] = c;
+        if (ucol_strcoll(many, a, 1, b, whole) != 0) fail("a letter of twelve elements", a, 1, b, whole);
+        agreed++;
+    }
+    ucol_close(many);
     int made = 0;
     while (made < 400) {
         // Ten letters, rules of them, texts of them.
@@ -310,6 +333,47 @@ static void tailored(void) {
         }
         ucol_close(c);
     }
+}
+
+// A collator's table is made at its first comparison: four threads that
+// come to it at the same moment, and all of them take the one that stays;
+// a collator each has of its own takes none of its memory.
+static pthread_barrier_t gate;
+static UCollator *common;
+static int wrong;
+
+static void *first(void *unused) {
+    (void)unused;
+    UChar a[8], b[8], rules[16];
+    int n = plain(rules, "&d=c");
+    int na = plain(a, "yabcz"), nb = plain(b, "yabdz");
+    for (int round = 0; round < 500; round++) {
+        pthread_barrier_wait(&gate);
+        int bad = ucol_strcoll(common, a, na, b, nb) != 1;
+        UCollator *own = ruled(rules, n, UCOL_TERTIARY, 0);
+        for (int i = 0; i < 10; i++) bad += (ucol_strcoll(own, a, na, b, nb) != 0) + (ucol_strcoll(common, a, na, b, nb) != 1);
+        ucol_close(own);
+        if (bad) __atomic_add_fetch(&wrong, bad, __ATOMIC_RELAXED);
+        pthread_barrier_wait(&gate);
+    }
+    return NULL;
+}
+
+static void together(void) {
+    UChar rules[16];
+    int n = plain(rules, "&x=ab|c");
+    pthread_t threads[4];
+    pthread_barrier_init(&gate, NULL, 5);
+    for (int i = 0; i < 4; i++) if (pthread_create(&threads[i], NULL, first, NULL) != 0) { printf("FAIL no thread\n"); exit(1); }
+    for (int round = 0; round < 500; round++) {
+        common = ruled(rules, n, UCOL_TERTIARY, 0);
+        pthread_barrier_wait(&gate);
+        pthread_barrier_wait(&gate);
+        ucol_close(common);
+    }
+    for (int i = 0; i < 4; i++) pthread_join(threads[i], NULL);
+    if (wrong != 0) { printf("FAIL %d comparisons of four threads\n", wrong); exit(1); }
+    agreed += 500;
 }
 
 // A code point has a decomposition where the quick check says that it does
@@ -400,6 +464,7 @@ static void search(void) {
         { "en", UCOL_TERTIARY, { 0xE9 }, { 'e', 'x', 'e', 0x301 }, 2 },
         { "en", UCOL_PRIMARY, { 'e' }, { 'x', 0xE9, 'e' }, 1 },
         { "en", UCOL_TERTIARY, { 0xE9 }, { 'e', 'x', 'e' }, -1 },
+        { "und-u-co-ducet", UCOL_TERTIARY, { 0x4E00 }, { 'a', 0x4E01, 0x4E00 }, 2 },
         { "ko", UCOL_TERTIARY, { 0xD55C }, { 0xAC00, 0xD558, 0x1112, 0x1161, 0x11AB }, 2 },
     };
     for (unsigned i = 0; i < sizeof joined / sizeof *joined; i++) {
@@ -458,6 +523,7 @@ int main(void) {
     printf("numbers in the digits of five scripts: %ld\n", agreed);
     agreed = 0;
     tailored();
+    together();
     printf("tailorings of random rules: %ld\n", agreed);
     agreed = 0;
     UErrorCode status = U_ZERO_ERROR;
