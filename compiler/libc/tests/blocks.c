@@ -317,6 +317,23 @@ static void searches(void) {
         if (p_memmem(h, n, x, m) || p_strstr((char *)h, (char *)x)) bad("strstr: long, not there", n, m, 0);
         checks += 4;
     }
+    // Many places that are none first, so that the search is changed for the
+    // one that goes over the text once; then the needle at the very end, or
+    // short of its last byte. Needle and text end where the area ends.
+    for (int round = 0; round < 6000; round++) {
+        int m = 3 + rnd() % (round % 3 ? 20 : 200), n = m + 300 + rnd() % 900, stretch = 1 + rnd() % m;
+        u8 *h = left + ROOM - n, *x = right + ROOM - m;
+        for (int i = 0; i < m; i++) x[i] = i < stretch ? 'a' + (rnd() % 5 == 0) : x[i - stretch];
+        x[0] = x[m - 1] = 'a'; if (round & 1) x[m / 2] = 'b';
+        memset(h, 'a', n);
+        if (round % 5 == 4) for (int i = 0; i < n; i++) h[i] = x[i % m];
+        // (The needle's period going on, with a wrong letter here and there.)
+        if (round % 5 > 1) for (int i = 260; i < n; i++) h[i] = x[i % stretch] ^ (rnd() % (m * 2) == 0);
+        if (round % 5 != 3) memcpy(h + n - m, x, m);
+        if (p_memmem(h, n, x, m) != plain_memmem(h, n, x, m)) bad("memmem: at the end", n, m, round);
+        if (p_memmem(h, n - 1, x, m) != plain_memmem(h, n - 1, x, m)) bad("memmem: short of the end", n, m, round);
+        checks += 2;
+    }
     // Made to be slow: a^k b a^k in a^n. Going over it once is under a
     // millisecond, one compare a place is thirty; the best of six.
     int n = 60000, m = 30001; u8 *h = left, *x = right;
