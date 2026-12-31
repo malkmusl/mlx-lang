@@ -130,8 +130,27 @@ rows = b''.join(b'\x00' + bytes((24, 26, 32)) * 16 for _ in range(16))
 open(sys.argv[1], 'wb').write(b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', 16, 16, 8, 2, 0, 0, 0)) + chunk(b'IDAT', zlib.compress(rows)) + chunk(b'IEND', b''))
 PY
 classic_look="border-color = #5aa0ff\ninactive-border-color = #505060\ntitle-opacity = 100\nwallpaper = $work/flat.png\naccent-color = #5aa0ff\n"
+# The programs NAME... of this run ("$work/NAME"; none: every one) that
+# still run, ended. By their file, not by their name alone (another run's
+# are not ours) nor by their parent (the bus's services have none once the
+# bus is gone): a resonance left behind writes its mix.wav, deleted long
+# ago, until the disk is full.
+end_programs() {
+    local link file name
+    for link in /proc/[0-9]*/exe; do
+        file=$(readlink "$link" 2> /dev/null) || continue
+        file=${file% (deleted)}
+        [[ $file == "$work"/* ]] || continue
+        if [[ $# -gt 0 ]]; then
+            for name in "$@"; do [[ $file == "$work/$name" ]] && break; done
+            [[ $file == "$work/$name" ]] || continue
+        fi
+        link=${link#/proc/}
+        kill "${link%/exe}" 2> /dev/null || true
+    done
+}
 # GTK's document portal may have mounted itself under the runtime directory.
-trap 'fusermount -u "$XDG_RUNTIME_DIR/doc" 2> /dev/null || true; rm -rf -- "$work"' EXIT
+trap 'end_programs; fusermount -u "$XDG_RUNTIME_DIR/doc" 2> /dev/null || true; rm -rf -- "$work"' EXIT
 
 "$compiler" --quiet projects/desktop/compositor/main.mlx -o "$work/kepler"
 "$compiler" --quiet projects/desktop/terminal/main.mlx -o "$work/vector"
@@ -1339,7 +1358,7 @@ chmod +x "$work/pages-watch.sh"
 run_scenario pages "$work/pages.script" --no-fps --run "$work/control" --run "$work/pages-watch.sh"
 "$work/mlx-audio" status > "$work/pages-audio.txt" 2>&1 || true
 kill "$ipc_pid" 2> /dev/null || true
-pkill -x resonance 2> /dev/null || true
+end_programs resonance
 unset DBUS_SESSION_BUS_ADDRESS
 grep -qx "output = null" "$work/pages-audio.txt" || { echo "control did not switch MLX Audio's output off" >&2; cat "$work/pages-audio.txt" "$work/pages-compositor.log" >&2; exit 1; }
 volume=$(sed -n 's/^volume = //p' "$work/pages-audio.txt")
@@ -1488,7 +1507,7 @@ close
 SCRIPT
     run_scenario apps "$work/apps.script" --no-fps --run "$work/control"
     kill "$ipc_pid" 2> /dev/null || true
-    pkill -x -P "$ipc_pid" resonance 2> /dev/null || true
+    end_programs resonance scope
     unset DBUS_SESSION_BUS_ADDRESS
     sleep 0.3
     grep -qx "deny org.example.Recorder use audio.record" "$XDG_CONFIG_HOME/mlx/ipc.conf" && [[ $(wc -l < "$XDG_CONFIG_HOME/mlx/ipc.conf") -eq 1 ]] || { echo "the Apps page did not deny the microphone: $(cat "$XDG_CONFIG_HOME/mlx/ipc.conf")" >&2; cat "$work/permission-ipc.log" >&2; exit 1; }
