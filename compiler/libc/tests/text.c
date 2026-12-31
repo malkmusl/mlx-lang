@@ -13,6 +13,7 @@
 //     %g of doubles and long doubles of any size, of short decimals, of
 //     whole numbers and of the middles where rounding turns;
 //   - vsnprintf with any patterns at all, %n and texts without an end too;
+//   - sscanf with any patterns on texts of numbers and half numbers;
 //   - gmtime_r: a time of each day of 4000 years, any time, the first and
 //     the last there are;
 //   - streams: any calls that write (and read between), every buffering.
@@ -241,6 +242,22 @@ static void patterns(long count) {
         if (n1 != n2 || memcmp(x, y, size ? strnlen(x, size) + 1 : 1) || memcmp(first, stored, sizeof first) || a.whole != b.whole || a.real != b.real || a.stack != b.stack) { y[400] = x[400] = 0; bad("vsnprintf", t, y, x); }
     }
 }
+// scanf's: texts of numbers and half numbers read with any patterns, by the
+// names C99's and C23's headers give the function.
+static int (*scan[2])(const char *, const char *, ...), (*o_scan[2])(const char *, const char *, ...);
+static void scans(long count) {
+    static const char *parts[] = { "12", "-7", "+0x1f", "0x", "0b11", "077", "3.5", "-2.5e3", "1e", "1e+", "inf", "nan", "infinit", ".5", ".", "abc", "a b", " ", "\t", "\n", "%", "99999999999999999999", "-99999999999999999999", "0x1.8p3", "1.5.5", "--3", "08", "]", "x", "1,2", ",", "NAN(1)", "infinity", "-", "0x.8", "2147483648" };
+    static const char *kinds[] = { "d", "i", "u", "x", "o", "hd", "hhd", "ld", "lld", "zu", "jd", "li", "hx", "p", "f", "lf", "g", "le", "a", "Lf", "s", "s", "c", "c", "[0-9a-f]", "[^,]", "[]x]", "n", "d", "i" };
+    static char x[4][300], y[4][300];
+    for (long i = 0; i < count; i++) {
+        char t[200] = "", p[200], *q = p; int which = below(2);
+        for (int k = 1 + below(6); k; k--) strcat(t, parts[below(36)]);
+        for (int k = 1 + below(4); k; k--) { if (below(3) == 0) *q++ = " ,x1"[below(4)]; *q++ = '%'; if (below(8) == 0) *q++ = '*'; if (below(3) == 0) q += sprintf(q, "%d", (int)below(8) + 1); q += sprintf(q, "%s", kinds[below(30)]); }
+        memset(x, 51, sizeof x); memset(y, 51, sizeof y); checks++;
+        int n1 = scan[which](t, p, x[0], x[1], x[2], x[3]), n2 = o_scan[which](t, p, y[0], y[1], y[2], y[3]);
+        if (n1 != n2 || memcmp(x, y, sizeof x)) { char u[500], o[20], g[20]; snprintf(u, 500, "%s\", \"%s", t, p); snprintf(o, 20, "%d", n2); snprintf(g, 20, "%d", n1); bad("sscanf", u, o, g); }
+    }
+}
 static void when(long at) {
     struct tm a, b; memset(&a, 0, sizeof a); memset(&b, 0, sizeof b);
     struct tm *x = gmtime_r(&at, &a), *y = o_gmtime_r(&at, &b); checks++;
@@ -311,10 +328,12 @@ int main(int n, char **v) {
     if (n < 2) return 2;
     void *l = dlopen(v[1], RTLD_NOW | RTLD_LOCAL);
     if (!l) { printf("%s\n", dlerror()); return 2; }
-    o_strtod = dlsym(l, "strtod"); o_strtof = dlsym(l, "strtof"); o_strtol = dlsym(l, "strtol"); o_strtoul = dlsym(l, "strtoul"); o_atoi = dlsym(l, "atoi"); o_snprintf = dlsym(l, "snprintf"); o_errno = dlsym(l, "__errno_location"); o_vsnprintf = dlsym(l, "vsnprintf"); o_sscanf = dlsym(l, "sscanf"); o_gmtime_r = dlsym(l, "gmtime_r");
+    o_strtod = dlsym(l, "strtod"); o_strtof = dlsym(l, "strtof"); o_strtol = dlsym(l, "strtol"); o_strtoul = dlsym(l, "strtoul"); o_atoi = dlsym(l, "atoi"); o_snprintf = dlsym(l, "snprintf"); o_errno = dlsym(l, "__errno_location");
+    for (int i = 0; i < 2; i++) { const char *name = i ? "__isoc23_sscanf" : "__isoc99_sscanf"; o_scan[i] = dlsym(l, name); scan[i] = dlsym(RTLD_DEFAULT, name); if (!scan[i]) scan[i] = scan[0]; }
+    o_vsnprintf = dlsym(l, "vsnprintf"); o_sscanf = dlsym(l, "sscanf"); o_gmtime_r = dlsym(l, "gmtime_r");
     long count = n > 2 ? atol(v[2]) : 100000;
     if (n > 3) state ^= strtoull(v[3], 0, 0) * 0x9E3779B97F4A7C15ull;
-    numbers(count); wholes(count); printed(count); patterns(count); times(count); streams(l, count / 40);
+    numbers(count); wholes(count); printed(count); patterns(count); scans(count); times(count); streams(l, count / 40);
     if (wrong) { printf("FAIL numbers and text: %lu of %lu checks\n", wrong, checks); return 1; }
     printf("ok   numbers and text: %lu checks as glibc's\n", checks);
     return 0;

@@ -351,8 +351,9 @@ glibc's bits; NaNs come out quiet with what they carry; whole results
 
 `tests/text.c` holds them to glibc's, which are exact: `strtod` and
 `strtof` (every bit, where the number ended, `errno`), `strtol` and
-`strtoul`, `snprintf` with every flag, width and precision, `gmtime_r`,
-and calls on streams of every buffering; the arguments are random, the
+`strtoul`, `snprintf` with every flag, width and precision and with any
+patterns at all, `sscanf` the same, `gmtime_r`, and calls on streams of
+every buffering; the arguments are random, the
 middles between two doubles written out in full, texts around the ends of
 the range, whole numbers and short decimals (hexadecimal texts are held to
 the processor's rounding: glibc's `strtod` loses a bit of some below the
@@ -379,7 +380,8 @@ table holds):
 | `gmtime_r` | 72 | 17 | 25 |
 
 (`fputc` and `fwrite` take the stream's lock; glibc leaves it out while a
-process has one thread. The `_unlocked` calls take none here either.)
+process has one thread, which this library cannot know: `std.thread` starts
+threads without it. The `_unlocked` calls take none here either.)
 
 ## Speed
 
