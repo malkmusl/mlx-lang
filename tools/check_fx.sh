@@ -249,6 +249,11 @@ done
 for name in opaque_constant opaque_same opaque_address opaque_double; do
     [[ $(in_func "$name" | grep -c '= opaque ') == 1 ]] || fail "barriers: $name has no opaque value: $(in_func "$name" | head -20)"
 done
+# Places of the frame that only overlap by the eight bytes the front end
+# says for each are no longer pinned to memory (smallplaces.c).
+MLX_FX=2 MLX_FX_BACKEND=x86 MLX_FX_RA=scan MLX_FX_DUMP=unpack:import "$cc" -O2 -c -o "$work/places.o" compiler/cc/tests/smallplaces.c > "$work/places.fx" 2>&1 || fail "smallplaces.c does not compile with MLX_FX_DUMP"
+grep -q '^func @unpack ' "$work/places.fx" || fail "smallplaces: unpack is not dumped"
+! grep -q ' pinned' "$work/places.fx" || fail "smallplaces: a place of unpack is pinned: $(grep ' pinned' "$work/places.fx" | head -3)"
 echo "ok   the LIR's fence of the compiler's order, keep_alive and opaque_value come in and go out: 9 functions of barriers.c keep theirs through the passes"
 
 if [[ ${1:-} == --cpp ]]; then
