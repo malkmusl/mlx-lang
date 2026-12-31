@@ -47,6 +47,7 @@ const ir = @import("./ir.mlx")
 const ops = @import("./ops.mlx")
 const uses = @import("./uses.mlx")
 const alias = @import("./alias.mlx")
+const client = @import("./client.mlx")
 
 const NONE32: u32 = 0xFFFFFFFF
 
@@ -456,14 +457,16 @@ fn isCopyLoad(sp: *Split, node: u32) -> bool {
 }
 
 // A load or store of a 64-bit integer that is no copy: its eight bytes
-// are one value (a pointer, a long, a double's bits).
+// are one value (a pointer, a long, a double's bits). A constant stored
+// is no such value: `float x = 0, y = 0` side by side, or a null pointer
+// (whoever stores or reads a pointer there says so by that access).
 fn wholeWord(sp: *Split, node: u32) -> bool {
     const f = sp.*.f
     const n = &f.*.nodes[node]
     if f.*.mems[n.*.aux].bytes != 8 { return false }
     if n.*.op == ops.LOAD { return n.*.ty == ops.T_I64 && !isCopyLoad(sp, node) }
     const value = ir.resolve(f, n.*.c)
-    return f.*.nodes[value].ty == ops.T_I64 && !isCopyLoad(sp, value)
+    return f.*.nodes[value].ty == ops.T_I64 && f.*.nodes[value].op != ops.CONST && !isCopyLoad(sp, value)
 }
 
 // The access's bytes into its object's marks; an access the division
@@ -625,6 +628,8 @@ fn vote(sp: *Split, node: u32, p: *const alias.Place) -> void {
     // (A copy moves bytes: it says nothing of what they are.)
     if n.*.op == ops.LOAD && sp.*.copy[node] != 0 { return }
     if n.*.op == ops.STORE && sp.*.copy[ir.resolve(f, n.*.c)] != 0 { return }
+    // (Nor does a constant's store: its bits are known in either class.)
+    if n.*.op == ops.STORE && ty == ops.T_I64 && f.*.nodes[ir.resolve(f, n.*.c)].op == ops.CONST { return }
     if one != NONE32 && ops.isFloat(ty) && ((ty == ops.T_F32 && bytes == 4) || (ty == ops.T_F64 && bytes == 8)) {
         if sp.*.atomType[one] == 0 { sp.*.atomType[one] = ty } else if sp.*.atomType[one] != ty { sp.*.atomType[one] = ops.T_I64 }
         return
@@ -698,7 +703,14 @@ fn atomStore(sp: *Split, before: u32, atom: u32, value: u32) -> void {
     const f = sp.*.f
     const ty = sp.*.atomType[atom]
     var stored = value
-    if ty != ops.T_I64 { stored = emit(f, before, ops.BITCAST, ty, value, NONE32) }
+    if ty != ops.T_I64 {
+        const known = ir.resolve(f, value)
+        if f.*.nodes[known].op == ops.CONST && f.*.nodes[known].ty == ops.T_I64 {
+            stored = ir.constant(f, f.*.nodes[before].block, before, ty, ir.constBits(f, known) & maskOf(@intCast(u32, sp.*.atomBytes[atom])))
+        } else {
+            stored = emit(f, before, ops.BITCAST, ty, value, NONE32)
+        }
+    }
     const write = ir.add(f, f.*.nodes[before].block, before, ops.STORE, ops.T_NONE, sp.*.atomAddr[atom], NONE32, stored)
     f.*.nodes[write].aux = ir.addMem(f, 0, 0, sp.*.atomBytes[atom], 0, ir.CLS_WORLD)
 }
@@ -744,7 +756,11 @@ fn storeRange(sp: *Split, before: u32, o: u32, lo: u32, bytes: u32, value: u32) 
         const atom_end = atom_lo + @intCast(u32, sp.*.atomBytes[atom])
         const end = if lo + bytes < atom_end { lo + bytes } else { atom_end }
         var piece = value
-        if at > lo { piece = emit(f, before, ops.SHR, ops.T_I64, value, konst(f, before, @intCast(u64, (at - lo) * 8))) }
+        if at > lo {
+            const shift = (at - lo) * 8
+            const known = ir.resolve(f, value)
+            piece = if f.*.nodes[known].op == ops.CONST { konst(f, before, ir.constBits(f, known) >> @intCast(u6, shift)) } else { emit(f, before, ops.SHR, ops.T_I64, value, konst(f, before, @intCast(u64, shift))) }
+        }
         if at == atom_lo && end == atom_end {
             atomStore(sp, before, atom, piece)
         } else {
@@ -976,13 +992,183 @@ fn rewriteCopy(sp: *Split, node: u32, to: *const alias.Place, from: *const alias
     ir.unlink(f, node)
 }
 
+// Whether the front end says that nobody writes the global's bytes, and
+// that they lie as an object of `alignment` does.
+fn neverWritten(f: *ir.Func, sym: u32, alignment: usize) -> bool {
+    const c = &f.*.session.*.client
+    if f.*.syms[sym].client == 0 || f.*.syms[sym].kind != ir.SYM_EXTERNAL { return false }
+    var ref: client.GlobalRef = undefined
+    ref.kind = client.G_ASKED
+    ref.constant = false
+    ref.alignment = 1
+    c.*.resolve(c.*.context, f.*.syms[sym].client, &ref)
+    return ref.kind == client.G_DATA && ref.constant && ref.alignment >= alignment
+}
+
+// 3. An object whose address does not escape and that only one copy
+//    writes, the whole of it, from a global nobody writes (a constexpr
+//    local's value; a small one word by word), is that global: what reads the object, at any
+//    index, reads the global, and the copy goes. (The classes of the
+//    accesses are the caller's to find again: 0 when there was none.)
+fn constants(f: *ir.Func) -> u32 {
+    const s = f.*.session
+    const m = ir.mark(s)
+    var copies: [*]u32 = undefined
+    var covered: [*]u64 = undefined
+    unsafe {
+        copies = @ptrCast([*]u32, ir.alloc(s, @intCast(usize, f.*.objectCount) * 4, 4))
+        covered = @ptrCast([*]u64, ir.alloc(s, @intCast(usize, f.*.objectCount) * 8, 8))
+    }
+    var o: u32 = 0
+    while o < f.*.objectCount {
+        copies[o] = NONE32
+        covered[o] = 0
+        o += 1
+    }
+    var found = false
+    var b: u32 = 0
+    while b < f.*.blockCount {
+        var at = if f.*.blocks[b].flags & ir.B_DEAD == 0 { f.*.blocks[b].first } else { NONE32 }
+        while at != NONE32 {
+            const op = f.*.nodes[at].op
+            if op == ops.STORE || op == ops.MEMZERO || op == ops.MEMCPY {
+                var to: alias.Place = undefined
+                _ = alias.placeOf(f, at, false, &to)
+                if to.kind == alias.K_OBJECT {
+                    var from: alias.Place = undefined
+                    const global = copiedFrom(f, at, &from)
+                    const object = &f.*.objects[to.root]
+                    const good = global && object.*.flags & (ir.O_ESCAPES | ir.O_PINNED | ir.O_INCOMING) == 0 && alias.exact(&to) && to.offset >= 0 && to.offset < 0x10000000 && from.offset >= to.offset && from.offset < 0x10000000 && @intCast(usize, from.offset - to.offset) & (@intCast(usize, object.*.alignment) - 1) == 0
+                    if !good {
+                        copies[to.root] = WRITTEN
+                    } else if copies[to.root] == NONE32 {
+                        copies[to.root] = if neverWritten(f, from.root, @intCast(usize, object.*.alignment)) { at } else { WRITTEN }
+                    } else if copies[to.root] != WRITTEN {
+                        // (Another word of the same copy.)
+                        var first: alias.Place = undefined
+                        var firstTo: alias.Place = undefined
+                        _ = copiedFrom(f, copies[to.root], &first)
+                        _ = alias.placeOf(f, copies[to.root], false, &firstTo)
+                        if op == ops.MEMCPY || f.*.nodes[copies[to.root]].op == ops.MEMCPY || first.root != from.root || first.offset - firstTo.offset != from.offset - to.offset { copies[to.root] = WRITTEN }
+                    }
+                    if copies[to.root] != WRITTEN {
+                        found = true
+                        if op == ops.MEMCPY {
+                            if to.offset != 0 || to.bytes < @intCast(u64, object.*.bytes) { copies[to.root] = WRITTEN }
+                        } else if to.offset + @intCast(i64, to.bytes) <= 64 {
+                            covered[to.root] |= maskOf64(@intCast(u32, to.bytes)) << @intCast(u6, to.offset)
+                        }
+                    }
+                }
+            }
+            at = f.*.nodes[at].next
+        }
+        b += 1
+    }
+    var made: u32 = 0
+    if found {
+        o = 0
+        while o < f.*.objectCount {
+            const bytes = f.*.objects[o].bytes
+            if copies[o] != WRITTEN && copies[o] != NONE32 && f.*.nodes[copies[o]].op == ops.STORE && (bytes > 64 || covered[o] != maskOf64(bytes)) { copies[o] = WRITTEN }
+            if copies[o] == WRITTEN || copies[o] == NONE32 || !spend(s) {
+                copies[o] = NONE32
+            } else {
+                made += 1
+            }
+            o += 1
+        }
+    }
+    if made == 0 {
+        ir.release(s, m)
+        return 0
+    }
+    // (The places first: the copies' own addresses are among those that
+    // change.)
+    var places: [*]alias.Place = undefined
+    unsafe { places = @ptrCast([*]alias.Place, ir.alloc(s, @intCast(usize, f.*.objectCount) * @sizeOf(alias.Place), 8)) }
+    o = 0
+    while o < f.*.objectCount {
+        if copies[o] != NONE32 {
+            var to: alias.Place = undefined
+            _ = alias.placeOf(f, copies[o], false, &to)
+            _ = copiedFrom(f, copies[o], &places[o])
+            places[o].offset -= to.offset
+        }
+        o += 1
+    }
+    b = 0
+    while b < f.*.blockCount {
+        var at = if f.*.blocks[b].flags & ir.B_DEAD == 0 { f.*.blocks[b].first } else { NONE32 }
+        while at != NONE32 {
+            const next = f.*.nodes[at].next
+            const op = f.*.nodes[at].op
+            if op == ops.STORE || op == ops.MEMCPY {
+                var to: alias.Place = undefined
+                _ = alias.placeOf(f, at, false, &to)
+                if to.kind == alias.K_OBJECT && copies[to.root] != NONE32 { ir.unlink(f, at) }
+            }
+            at = next
+        }
+        b += 1
+    }
+    b = 0
+    while b < f.*.blockCount {
+        var at = if f.*.blocks[b].flags & ir.B_DEAD == 0 { f.*.blocks[b].first } else { NONE32 }
+        while at != NONE32 {
+            const next = f.*.nodes[at].next
+            const n = &f.*.nodes[at]
+            if (n.*.op == ops.OBJLIVE || n.*.op == ops.OBJDEAD) && copies[n.*.a] != NONE32 { ir.unlink(f, at) }
+            if n.*.op == ops.OADDR && copies[n.*.a] != NONE32 {
+                const from = &places[n.*.a]
+                n.*.op = ops.GADDR
+                n.*.a = from.*.root
+                n.*.b = @bitCast(u32, @intCast(i32, from.*.offset) +% @bitCast(i32, n.*.b))
+            }
+            at = next
+        }
+        b += 1
+    }
+    ir.release(s, m)
+    f.*.valid &= ~ir.A_USES
+    return made
+}
+
+// Whether the node brings bytes of a global as they are: a copy of it, or
+// the store of a word loaded from it (a small copy is made of these).
+fn copiedFrom(f: *ir.Func, node: u32, from: *alias.Place) -> bool {
+    const n = &f.*.nodes[node]
+    if n.*.op == ops.MEMCPY {
+        _ = alias.placeOf(f, node, true, from)
+    } else {
+        if n.*.op != ops.STORE { return false }
+        const value = ir.resolve(f, n.*.c)
+        if f.*.nodes[value].op != ops.LOAD || f.*.mems[f.*.nodes[value].aux].bytes != f.*.mems[n.*.aux].bytes { return false }
+        _ = alias.placeOf(f, value, false, from)
+    }
+    return from.*.kind == alias.K_GLOBAL && alias.exact(from)
+}
+
+// A bit per byte of `bytes`, 64 at most.
+fn maskOf64(bytes: u32) -> u64 {
+    if bytes >= 64 { return 0xFFFFFFFFFFFFFFFF }
+    return (@intCast(u64, 1) << @intCast(u6, bytes)) - 1
+}
+
+const WRITTEN: u32 = 0xFFFFFFFE
+
 // Objects split into their atoms. The number of rewrites: loads spread
-// over merged addresses and objects split.
+// over merged addresses, objects that are a global, and objects split.
 pub fn split(f: *ir.Func) -> u32 {
     const s = f.*.session
     if f.*.objectCount == 0 { return 0 }
-    const spreads = spread(f)
+    var spreads = spread(f)
     alias.refresh(f)
+    const known = constants(f)
+    if known != 0 {
+        spreads += known
+        alias.refresh(f)
+    }
     const m = ir.mark(s)
     var state: Split = undefined
     const sp = &state

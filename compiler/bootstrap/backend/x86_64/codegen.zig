@@ -440,6 +440,11 @@ pub const X86Gen = struct {
     pub fn generateBinary(self: *X86Gen, enc: *Encoder) !void {
         if (self.verbose) std.debug.print("[X86Gen] Starting binary code generation\n", .{});
 
+        // The block labels of the phase before (`enc.symbols` keeps names, so
+        // this one's stay until the next one, whose symbols are empty, or
+        // deinit: main asks `enc.symbols` for the functions' places).
+        _ = self.label_arena.reset(.free_all);
+
         try self.layoutGlobals();
 
         // Pass 0: collect all string literals into rodata before emitting any code.
@@ -505,7 +510,6 @@ pub const X86Gen = struct {
 
         if (self.verbose) std.debug.print("[X86Gen] Binary code generation complete — applying fixups\n", .{});
         try enc.applyFixups();
-        _ = self.label_arena.reset(.free_all);
     }
 
     fn emitInstBinary(self: *X86Gen, enc: *Encoder, inst_idx: lir.Inst.Index) !void {

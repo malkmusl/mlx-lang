@@ -214,3 +214,38 @@ b0: ; entry
   v3: i64 = load.8 v2 + 4 !w
   ret v3
 }
+func @constants sysv (int, int) -> (int) {
+  obj o0 16 align 8 words 0
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = oaddr o0 + 0
+  v3: i64 = const 4575657222473777152
+  store.8 v2 + 0, v3 !w
+  v4: i64 = const 0
+  store.8 v2 + 8, v4 !w
+  v5: f32 = load.4 v0 + 0 !w
+  v6: f32 = load.4 v2 + 0 !w
+  v7: f32 = load.4 v2 + 4 !w
+  v8: f32 = load.4 v2 + 12 !w
+  v9: f32 = fadd v5, v6
+  v10: f32 = fadd v9, v7
+  v11: f32 = fmul v10, v8
+  store.4 v2 + 8, v11 !w
+  v12: f32 = load.4 v2 + 8 !w
+  v13: i64 = bitcast v12
+  ret v13
+}
+func @value sysv (int, int) -> (int) {
+  obj o0 8 align 8 words 0
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = oaddr o0 + 0
+  store.8 v2 + 0, v1 !w
+  v3: f32 = load.4 v2 + 0 !w
+  v4: f32 = load.4 v2 + 4 !w
+  v5: f32 = fadd v3, v4
+  v6: i64 = bitcast v5
+  ret v6
+}

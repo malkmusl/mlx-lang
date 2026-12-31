@@ -9,6 +9,7 @@
 // clears it.
 const ir = @import("./ir.mlx")
 const ops = @import("./ops.mlx")
+const chances = @import("./chances.mlx")
 
 const NONE32: u32 = 0xFFFFFFFF
 
@@ -284,74 +285,115 @@ pub fn loops(f: *ir.Func) -> *Loops {
     return result
 }
 
-// Whether the block ends without returning to the function's work: a
-// trap, or a call that does not return or is cold as its last effect.
-fn endsCold(f: *ir.Func, b: u32) -> bool {
-    const t = ir.terminator(f, b)
-    if t == NONE32 { return false }
-    if f.*.nodes[t].op == ops.TRAP { return true }
-    return false
+// Per block: whether every way on from it ends in a trap (a call that
+// does not return has one behind it), not in the function's work.
+fn coldBlocks(f: *ir.Func) -> [*]u8 {
+    var cold: [*]u8 = undefined
+    unsafe { cold = ir.alloc(f.*.session, @intCast(usize, f.*.blockCount) + 1, 1) }
+    var k = f.*.rpoCount
+    while k > 0 {
+        k -= 1
+        const b = f.*.rpoOrder[k]
+        const t = ir.terminator(f, b)
+        cold[b] = if t != NONE32 && f.*.nodes[t].op == ops.TRAP { 1 } else { 0 }
+        const count = ir.succCount(f, b)
+        if count == 0 { continue }
+        cold[b] = 1
+        var index: u32 = 0
+        while index < count {
+            // (An edge back is work that goes on.)
+            const to = ir.succ(f, b, index)
+            if f.*.blocks[to].rpo <= k || cold[to] == 0 { cold[b] = 0 }
+            index += 1
+        }
+    }
+    return cold
 }
 
-// Block.freq: the entry 1024; a hinted branch 15/16 to 1/16; an edge to
-// a block that traps 0; otherwise the edges share alike; a loop's body
-// 8 times its entry's per depth (at most 8^4). Integers only. A block
-// of frequency 0 is B_COLD.
+// Whether every edge into b from before it (b is the k-th block in
+// reverse postorder) is an unlikely one or comes from a rare block.
+fn rare(f: *ir.Func, b: u32, k: u32) -> bool {
+    if b == f.*.entry { return false }
+    var index: u32 = 0
+    while index < f.*.blocks[b].predCount {
+        const from = ir.predBlock(f, b, index)
+        const which = ir.predIndex(f, b, index)
+        index += 1
+        if f.*.blocks[from].rpo >= k || f.*.blocks[from].flags & ir.B_RARE != 0 { continue }
+        const t = &f.*.nodes[f.*.blocks[from].last]
+        if t.*.op == ops.BRIF && t.*.flags & (if which == 0 { ops.H_UNLIKELY } else { ops.H_LIKELY }) != 0 { continue }
+        return false
+    }
+    return true
+}
+
+// The most a block's weight becomes (2^28 times the entry's point): while
+// the loops' shares are still being found, and where many loops follow
+// each other that hardly end by the guesses, the products would leave 64
+// bits.
+const MOST: u64 = 0x1000000000000
+fn capped(weight: u64) -> u64 { return if weight > MOST { MOST } else { weight } }
+
+// The way from `from` to `to`, where it leaves loops: each loop's ways out
+// together take away what came in (`scale`, in 65536ths, by loop);
+// `leaves` counts what they would take otherwise.
+fn leaving(f: *ir.Func, forest: *Loops, from: u32, to: u32, weight: u64, scale: [*]const u64, leaves: [*]u64) -> u64 {
+    var left = weight
+    var l = f.*.blocks[from].loop
+    while l != NONE32 {
+        // (Up to the loop both are in.)
+        var around = f.*.blocks[to].loop
+        while around != NONE32 && around != l { around = forest.*.parent[around] }
+        if around == l { break }
+        left = capped(left)
+        leaves[l] = capped(leaves[l] + left)
+        left = (left >> 8) * scale[l] >> 8
+        l = forest.*.parent[l]
+    }
+    return if left == 0 && weight != 0 { 1 } else { left }
+}
+
+// Block.freq: the entry 1024; a branch's ways by chances.mlx (a hinted
+// one 15/16 to 1/16), a switch's alike, an edge to a block that traps 0;
+// a loop's body 8 times its entry's per depth (at most 8^4), and what
+// follows the loop as often as its entry. Integers only. A block of
+// frequency 0 is B_COLD.
 pub fn frequencies(f: *ir.Func) -> void {
     const forest = loops(f)
     const m = ir.mark(f.*.session)
     var weight: [*]u64 = undefined
-    unsafe { weight = @ptrCast([*]u64, ir.alloc(f.*.session, (@intCast(usize, f.*.blockCount) + 1) * 8, 8)) }
-    var k: u32 = 0
-    while k < f.*.rpoCount {
-        weight[f.*.rpoOrder[k]] = 0
-        k += 1
+    var enters: [*]u64 = undefined
+    var leaves: [*]u64 = undefined
+    var scale: [*]u64 = undefined
+    unsafe {
+        weight = @ptrCast([*]u64, ir.alloc(f.*.session, (@intCast(usize, f.*.blockCount) + 1) * 8, 8))
+        enters = @ptrCast([*]u64, ir.alloc(f.*.session, (@intCast(usize, forest.*.count) + 1) * 8, 8))
+        leaves = @ptrCast([*]u64, ir.alloc(f.*.session, (@intCast(usize, forest.*.count) + 1) * 8, 8))
+        scale = @ptrCast([*]u64, ir.alloc(f.*.session, (@intCast(usize, forest.*.count) + 1) * 8, 8))
     }
-    // (20 bits behind the point.)
-    weight[f.*.entry] = 1024 << 20
-    k = 0
-    while k < f.*.rpoCount {
-        const b = f.*.rpoOrder[k]
-        var mine = weight[b]
-        if f.*.blocks[b].flags & ir.B_LOOP_HEAD != 0 && f.*.blocks[b].depth <= 4 { mine *= 8 }
-        if endsCold(f, b) { mine = 0 }
-        weight[b] = mine
-        const count = ir.succCount(f, b)
-        if count > 0 {
-            const t = f.*.blocks[b].last
-            var index: u32 = 0
-            // The edges that count: forward ones to blocks that go on.
-            var live: u32 = 0
-            while index < count {
-                const to = ir.succ(f, b, index)
-                if f.*.blocks[to].rpo > k && !endsCold(f, to) { live += 1 }
-                index += 1
+    // (What a loop's ways out take is known when its blocks and the loops
+    // in it are: a round for each depth, and one with the result.)
+    var rounds: u32 = 1
+    var l: u32 = 0
+    while l < forest.*.count {
+        scale[l] = if forest.*.depth[l] <= 4 { 8192 } else { 65536 }
+        const depth = @intCast(u32, forest.*.depth[l])
+        if depth >= rounds { rounds = if depth < 4 { depth + 1 } else { 4 } }
+        l += 1
+    }
+    while rounds > 0 {
+        spreadOver(f, forest, weight, enters, leaves, scale)
+        l = 0
+        while l < forest.*.count {
+            if leaves[l] >> 8 != 0 {
+                const share = (enters[l] >> 8) * 65536 / (leaves[l] >> 8)
+                scale[l] = if share > 1048576 { 1048576 } else if share == 0 { 1 } else { share }
             }
-            index = 0
-            while index < count {
-                const to = ir.succ(f, b, index)
-                if f.*.blocks[to].rpo > k && !endsCold(f, to) {
-                    var share = mine / @intCast(u64, live)
-                    if f.*.nodes[t].op == ops.BRIF && live == 2 && f.*.nodes[t].flags & (ops.H_LIKELY | ops.H_UNLIKELY) != 0 {
-                        const likely = (f.*.nodes[t].flags & ops.H_LIKELY != 0) == (index == 0)
-                        share = if likely { mine / 16 * 15 } else { mine / 16 }
-                    }
-                    // (A loop's exit leaves with the entry's weight.)
-                    if f.*.blocks[to].depth < f.*.blocks[b].depth {
-                        var out = f.*.blocks[b].depth - f.*.blocks[to].depth
-                        while out > 0 {
-                            share /= 8
-                            out -= 1
-                        }
-                    }
-                    weight[to] += share
-                }
-                index += 1
-            }
+            l += 1
         }
-        k += 1
+        rounds -= 1
     }
-    k = 0
+    var k: u32 = 0
     while k < f.*.rpoCount {
         const b = f.*.rpoOrder[k]
         const w = weight[b]
@@ -366,6 +408,63 @@ pub fn frequencies(f: *ir.Func) -> void {
     f.*.valid |= ir.A_FREQ
     // (The forest stays in the bump region for the caller's mark.)
     const unused = forest
+}
+
+// One round of `frequencies`: the entry's weight over the blocks (20 bits
+// behind the point).
+fn spreadOver(f: *ir.Func, forest: *Loops, weight: [*]u64, enters: [*]u64, leaves: [*]u64, scale: [*]const u64) -> void {
+    const cold = coldBlocks(f)
+    var k: u32 = 0
+    while k < f.*.rpoCount {
+        weight[f.*.rpoOrder[k]] = 0
+        k += 1
+    }
+    k = 0
+    while k < forest.*.count {
+        enters[k] = 0
+        leaves[k] = 0
+        k += 1
+    }
+    weight[f.*.entry] = 1024 << 20
+    k = 0
+    while k < f.*.rpoCount {
+        const b = f.*.rpoOrder[k]
+        const head = f.*.blocks[b].flags & ir.B_LOOP_HEAD != 0
+        var mine = capped(weight[b])
+        if head && f.*.blocks[b].loop != NONE32 { enters[f.*.blocks[b].loop] = mine }
+        if head && f.*.blocks[b].depth <= 4 { mine *= 8 }
+        if cold[b] != 0 { mine = 0 }
+        weight[b] = mine
+        if rare(f, b, k) { f.*.blocks[b].flags |= ir.B_RARE } else { f.*.blocks[b].flags &= ~ir.B_RARE }
+        const count = ir.succCount(f, b)
+        if count > 0 {
+            const t = f.*.blocks[b].last
+            var index: u32 = 0
+            // The edges that count: forward ones to blocks that go on.
+            var live: u32 = 0
+            while index < count {
+                const to = ir.succ(f, b, index)
+                if f.*.blocks[to].rpo > k && cold[to] == 0 { live += 1 }
+                index += 1
+            }
+            index = 0
+            while index < count {
+                const to = ir.succ(f, b, index)
+                if f.*.blocks[to].rpo > k && cold[to] == 0 {
+                    var share = mine / @intCast(u64, live)
+                    if f.*.nodes[t].op == ops.BRIF && live == 2 {
+                        const first = chances.chance(f, b)
+                        share = (mine >> 8) * @intCast(u64, if index == 0 { first } else { 256 - first })
+                        if share == 0 && mine != 0 { share = 1 }
+                    }
+                    if f.*.blocks[to].loop != f.*.blocks[b].loop { share = leaving(f, forest, b, to, share, scale, leaves) }
+                    weight[to] = capped(weight[to] + share)
+                }
+                index += 1
+            }
+        }
+        k += 1
+    }
 }
 
 // A new block on the edge (from, index): it holds one `br` to the old

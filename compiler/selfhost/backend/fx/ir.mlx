@@ -35,6 +35,9 @@ pub const B_COLD: u8 = 1
 pub const B_ENTRY: u8 = 2
 pub const B_LOOP_HEAD: u8 = 4
 pub const B_DEAD: u8 = 8
+// Every way to it is one the program says is not likely (or is behind
+// such a one): it may run, but is to be small before it is fast.
+pub const B_RARE: u8 = 16
 pub const Block = struct {
     first: u32
     last: u32
@@ -78,6 +81,10 @@ pub const C_RETURN_SLOT: u8 = 4
 pub const C_COLD: u8 = 8
 pub const C_NOINLINE: u8 = 16
 pub const C_NEW: u8 = 32
+// Called through its address until the inliner knew it (inline.direct).
+pub const C_TURNED: u8 = 64
+// The inliner has judged it: what it left stays a call.
+pub const C_SEEN: u8 = 128
 pub const Call = struct {
     // Func.syms index; NONE32: through Node.a.
     sym: u32
@@ -140,16 +147,22 @@ pub const Sym = struct {
     typeId: usize
 }
 
-pub const F_VARIADIC_CALLER: u8 = 1
-pub const F_HAS_OPAQUE: u8 = 2
-pub const F_IRREDUCIBLE: u8 = 4
-pub const F_NOINLINE: u8 = 8
-pub const F_ALWAYS: u8 = 16
-pub const F_COLD: u8 = 32
-pub const F_RETURN_SLOT: u8 = 64
-// The front end declared it inline (a template's instance, a member
-// defined in its class): the inliner's limit for it is the larger one.
-pub const F_INLINE_DECLARED: u8 = 128
+pub const F_VARIADIC_CALLER: u16 = 1
+pub const F_HAS_OPAQUE: u16 = 2
+pub const F_IRREDUCIBLE: u16 = 4
+pub const F_NOINLINE: u16 = 8
+pub const F_ALWAYS: u16 = 16
+pub const F_COLD: u16 = 32
+pub const F_RETURN_SLOT: u16 = 64
+// The text declares it inline (or defines it in its class): the
+// inliner's limit for it is the larger one.
+pub const F_INLINE_DECLARED: u16 = 128
+// Named once in all of the unit, and by no other: the caller that puts
+// the body in makes the function itself needless.
+pub const F_ONCE: u16 = 256
+// The inliner has been here: what it left a call stays one, but for the
+// calls that became direct since.
+pub const F_VISITED: u16 = 512
 
 pub const A_RPO: u32 = 1
 pub const A_DOM: u32 = 2
@@ -195,10 +208,13 @@ pub const Func = struct {
     paramCount: u32
     name: u32
     abi: u8
-    flags: u8
+    flags: u16
     // The class of each result word (0 none, 1 integer, 2 float).
     ret0: u8
     ret1: u8
+    // A narrow result of a C function: its bits, and what stands above
+    // is nobody's (every caller extends it). 0: all 64 are the result.
+    retBits: u8
     valid: u32
     // The reverse postorder (cfg.rpo): rpoCount block ids.
     rpoOrder: [*]u32
@@ -541,6 +557,7 @@ pub fn newFunc(s: *Session, node_capacity: u32, block_capacity: u32) -> *Func {
     f.*.params = 0
     f.*.name = NONE32
     f.*.abi = s.*.config.abi
+    f.*.retBits = 0
     f.*.currentSource = NONE32
     f.*.rpoOrder = words(s, 1)
     return f
@@ -554,7 +571,7 @@ pub inline fn opInfo(f: *Func, op: u16) -> u32 { return f.*.session.*.info[op] }
 pub fn newBlock(f: *Func) -> u32 {
     const s = f.*.session
     if f.*.blockCount == f.*.blockCap {
-        const capacity = f.*.blockCap * 2
+        const capacity = doubled(f.*.blockCap)
         unsafe { f.*.blocks = @ptrCast([*]Block, grow(s, @ptrCast([*]u8, f.*.blocks), @intCast(usize, f.*.blockCap) * @sizeOf(Block), @intCast(usize, capacity) * @sizeOf(Block), 4)) }
         f.*.blockCap = capacity
     }
@@ -577,11 +594,15 @@ pub fn newBlock(f: *Func) -> u32 {
     return id
 }
 
+// (A body kept for its callers has room for what it holds and no more,
+// which may be nothing.)
+fn doubled(capacity: u32) -> u32 { return if capacity < 4 { 8 } else { capacity * 2 } }
+
 // A node outside every block.
 pub fn make(f: *Func, op: u16, ty: u8, a: u32, b: u32, c: u32) -> u32 {
     const s = f.*.session
     if f.*.nodeCount == f.*.nodeCap {
-        const capacity = f.*.nodeCap * 2
+        const capacity = doubled(f.*.nodeCap)
         unsafe {
             f.*.nodes = @ptrCast([*]Node, grow(s, @ptrCast([*]u8, f.*.nodes), @intCast(usize, f.*.nodeCap) * @sizeOf(Node), @intCast(usize, capacity) * @sizeOf(Node), 4))
             f.*.sources = @ptrCast([*]u32, grow(s, @ptrCast([*]u8, f.*.sources), @intCast(usize, f.*.nodeCap) * 4, @intCast(usize, capacity) * 4, 4))
@@ -692,7 +713,7 @@ pub fn resolve(f: *Func, value: u32) -> u32 {
 pub fn list(f: *Func, count: u32) -> u32 {
     const s = f.*.session
     if f.*.listCount + count > f.*.listCap {
-        var capacity = f.*.listCap * 2
+        var capacity = doubled(f.*.listCap)
         while capacity < f.*.listCount + count { capacity *= 2 }
         unsafe { f.*.lists = @ptrCast([*]u32, grow(s, @ptrCast([*]u8, f.*.lists), @intCast(usize, f.*.listCap) * 4, @intCast(usize, capacity) * 4, 4)) }
         f.*.listCap = capacity
@@ -710,7 +731,7 @@ pub fn list(f: *Func, count: u32) -> u32 {
 pub fn addMem(f: *Func, disp: i32, scale: u8, bytes: u8, flags: u8, cls: u32) -> u32 {
     const s = f.*.session
     if f.*.memCount == f.*.memCap {
-        const capacity = f.*.memCap * 2
+        const capacity = doubled(f.*.memCap)
         unsafe { f.*.mems = @ptrCast([*]Mem, grow(s, @ptrCast([*]u8, f.*.mems), @intCast(usize, f.*.memCap) * @sizeOf(Mem), @intCast(usize, capacity) * @sizeOf(Mem), 4)) }
         f.*.memCap = capacity
     }
@@ -730,7 +751,7 @@ pub fn addMem(f: *Func, disp: i32, scale: u8, bytes: u8, flags: u8, cls: u32) ->
 pub fn addCall(f: *Func, sym: u32, arg_count: u32) -> u32 {
     const s = f.*.session
     if f.*.callCount == f.*.callCap {
-        const capacity = f.*.callCap * 2
+        const capacity = doubled(f.*.callCap)
         unsafe { f.*.calls = @ptrCast([*]Call, grow(s, @ptrCast([*]u8, f.*.calls), @intCast(usize, f.*.callCap) * @sizeOf(Call), @intCast(usize, capacity) * @sizeOf(Call), 8)) }
         f.*.callCap = capacity
     }
@@ -758,7 +779,7 @@ pub fn addCall(f: *Func, sym: u32, arg_count: u32) -> u32 {
 pub fn newObject(f: *Func, bytes: u32, alignment: u16) -> u32 {
     const s = f.*.session
     if f.*.objectCount == f.*.objectCap {
-        const capacity = f.*.objectCap * 2
+        const capacity = doubled(f.*.objectCap)
         unsafe { f.*.objects = @ptrCast([*]Object, grow(s, @ptrCast([*]u8, f.*.objects), @intCast(usize, f.*.objectCap) * @sizeOf(Object), @intCast(usize, capacity) * @sizeOf(Object), 8)) }
         f.*.objectCap = capacity
     }
@@ -780,7 +801,7 @@ pub fn newObject(f: *Func, bytes: u32, alignment: u16) -> u32 {
 pub fn addSym(f: *Func, name: [*]const u8, length: u32, kind: u8) -> u32 {
     const s = f.*.session
     if f.*.symCount == f.*.symCap {
-        const capacity = f.*.symCap * 2
+        const capacity = doubled(f.*.symCap)
         unsafe { f.*.syms = @ptrCast([*]Sym, grow(s, @ptrCast([*]u8, f.*.syms), @intCast(usize, f.*.symCap) * @sizeOf(Sym), @intCast(usize, capacity) * @sizeOf(Sym), 8)) }
         f.*.symCap = capacity
     }
@@ -796,6 +817,21 @@ pub fn addSym(f: *Func, name: [*]const u8, length: u32, kind: u8) -> u32 {
     sym.*.client = 0
     sym.*.typeId = 0xFFFFFFFFFFFFFFFF
     return id
+}
+
+// The function symbol of this name (its bytes' address, one per name)
+// and client: the one there is, else a new one without a number in the
+// LIR.
+pub fn funcSym(f: *Func, name: [*]const u8, length: u32, client_word: usize) -> u32 {
+    var at: u32 = 0
+    while at < f.*.symCount && at < 256 {
+        const have = &f.*.syms[at]
+        if have.*.kind == SYM_FUNC && have.*.length == length && @intFromPtr(have.*.name) == @intFromPtr(name) && have.*.client == client_word { return at }
+        at += 1
+    }
+    const made = addSym(f, name, length, SYM_FUNC)
+    f.*.syms[made].client = client_word
+    return made
 }
 
 // A constant of type `ty` with the bits `bits`.
@@ -817,7 +853,7 @@ fn reserveEdges(f: *Func, into: u32, count: u32) -> void {
     while capacity < count { capacity *= 2 }
     const s = f.*.session
     if f.*.edgeCount + capacity * 2 > f.*.edgeCap {
-        var total = f.*.edgeCap * 2
+        var total = doubled(f.*.edgeCap)
         while total < f.*.edgeCount + capacity * 2 { total *= 2 }
         unsafe { f.*.edges = @ptrCast([*]u32, grow(s, @ptrCast([*]u8, f.*.edges), @intCast(usize, f.*.edgeCap) * 4, @intCast(usize, total) * 4, 4)) }
         f.*.edgeCap = total

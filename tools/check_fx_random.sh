@@ -14,13 +14,16 @@
 # comparisons compared, divisions by constants, small loops) and as many
 # of small functions on memory (tools/fx/random_memory.py: pointers that
 # meet at any offset, accesses over each other, copies, whole structs,
-# locals whose address leaves in one branch). Where a g++ is installed its
-# -O0 is the reference too; it only compares, nothing is built with it.
+# locals whose address leaves in one branch) and on values and addresses
+# with several readers of different widths (tools/fx/random_forms.py: for
+# the selection of instructions). Where a g++ is installed its -O0 is the
+# reference too; it only compares, nothing is built with it.
 #
 #   tools/check_fx_random.sh [COUNT] [FIRST_SEED] [SIZE]    (40, 1, 1.0)
 #
 # A program that differs is named by its seed: tools/fx/random_program.py
-# SEED SIZE (random_arith.py SEED, random_memory.py SEED) writes it again.
+# SEED SIZE (random_arith.py SEED, random_memory.py SEED,
+# random_forms.py SEED) writes it again.
 set -euo pipefail
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
@@ -97,7 +100,7 @@ done
 echo "ok   $done_count random programs from seed $first, size $size: the same from ${gxx:+g++ -O0, }MLX_FX=0, 1, 2 and from halves of both ($left left out)"
 
 source=p.c
-for kind in random_arith.py random_memory.py; do
+for kind in random_arith.py random_memory.py random_forms.py; do
     for ((seed = first; seed < first + count; seed++)); do
         python3 "tools/fx/$kind" "$seed" > "$work/p.c"
         reference=old

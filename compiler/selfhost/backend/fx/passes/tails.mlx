@@ -1,0 +1,572 @@
+// tails: equal ends of blocks that go on in one block are one.
+//
+//     b1: store.8 p + 8, x             b1: br b9
+//         call @done (p, 1)            b2: br b9
+//         br b3                        b9: v = phi [b1: x] [b2: y]
+//     b2: store.8 p + 8, y       =>        store.8 p + 8, v
+//         call @done (p, 1)                call @done (p, 1)
+//         br b3                            br b3
+//
+// Two blocks that jump to the same block (or both end in the same trap)
+// are gone up side by side from their ends. What is left to do there in
+// order (loads, stores, calls, divisions, the marks of lives) must be
+// the same on both sides, one step after the other: the same operation
+// with the same constants of its own. The operands may differ: an
+// operand made in the two blocks by the same pure operation, and read
+// by nothing else than what is merged, is merged too, down to values
+// that are the same or stay two; those need a phi. A value of the
+// blocks that something not merged reads is not merged (after them only
+// phis of the block they go to can read it: they do not dominate it).
+//
+// What is merged goes into a new block between the two and their
+// successor, in the order it had. It is worth it when the operations
+// saved are at least GAIN more than the phis made (a move on one side
+// or both), LOOP_GAIN in a loop, where the one side now jumps twice.
+//
+// Not merged: where the two read or write different frame objects (the
+// address of one that is chosen keeps both from coming apart), phis and
+// parameters, assembly text, the parts of a result of two words; blocks
+// of different loops (that would be a second way into one) and a cold
+// one with one that is not.
+const ir = @import("../ir.mlx")
+const ops = @import("../ops.mlx")
+const cfg = @import("../cfg.mlx")
+const loops = @import("./loops.mlx")
+
+const NONE32: u32 = 0xFFFFFFFF
+// Nodes looked at from a block's end, pairs of operands that stay two,
+// later blocks each one is held against.
+const WINDOW: u32 = 48
+const PAIRS: u32 = 48
+const NEIGHBOURS: u32 = 12
+const GAIN: i32 = 2
+const LOOP_GAIN: i32 = 5
+// Blocks of one trap looked through.
+const TRAPS: u32 = 512
+// New nodes per function.
+const ROOM: u32 = 8192
+
+const Tails = struct {
+    f: *ir.Func
+    // The nodes of the two ends, the last first.
+    window: [2 * WINDOW]u32
+    count: [2]u32
+    // Per node: the round it was last put into a window, on which side,
+    // its readers there and in the successor's phis, those of them that
+    // are merged, and the node of the other side it is merged with.
+    limit: u32
+    round: u32
+    rounds: [*]u32
+    sides: [*]u8
+    readers: [*]u32
+    merged: [*]u32
+    mate: [*]u32
+    // Operands that differ: merged themselves (`settled`), or a phi, one
+    // the successor has already or a new one.
+    lefts: [PAIRS]u32
+    rights: [PAIRS]u32
+    settled: [PAIRS]u8
+    theirs: [PAIRS]u8
+    phis: [PAIRS]u32
+    pairCount: u32
+    // The merge cannot go on: an operand no phi may hold.
+    bad: bool
+    weight: i32
+    changes: u32
+}
+
+fn isLeaf(op: u16) -> bool { return op == ops.CONST || op == ops.GADDR || op == ops.OADDR }
+
+// The same operation with the same constants, sign, width, place beside
+// its operands, callee: everything but the values it reads.
+fn sameShape(f: *ir.Func, x: u32, y: u32) -> bool {
+    const n = &f.*.nodes[x]
+    const m = &f.*.nodes[y]
+    if n.*.op != m.*.op || n.*.ty != m.*.ty || n.*.flags != m.*.flags { return false }
+    const info = ir.opInfo(f, n.*.op)
+    const ka = ops.kindA(info)
+    const kb = ops.kindB(info)
+    const kc = ops.kindC(info)
+    if ka == ops.K_VALUE || ka == ops.K_VALUE_OPT { if (n.*.a == NONE32) != (m.*.a == NONE32) { return false } } else if n.*.a != m.*.a { return false }
+    if kb == ops.K_VALUE || kb == ops.K_VALUE_OPT { if (n.*.b == NONE32) != (m.*.b == NONE32) { return false } } else if n.*.b != m.*.b { return false }
+    if kc == ops.K_VALUE || kc == ops.K_VALUE_OPT { if (n.*.c == NONE32) != (m.*.c == NONE32) { return false } } else if n.*.c != m.*.c { return false }
+    const aux = ops.auxKind(info)
+    if aux == ops.AUX_NONE { return true }
+    if aux == ops.AUX_MEM {
+        const p = &f.*.mems[n.*.aux]
+        const q = &f.*.mems[m.*.aux]
+        return p.*.disp == q.*.disp && p.*.scale == q.*.scale && p.*.bytes == q.*.bytes && p.*.flags == q.*.flags && p.*.cls == q.*.cls
+    }
+    if aux != ops.AUX_CALL { return false }
+    const c = &f.*.calls[n.*.aux]
+    const d = &f.*.calls[m.*.aux]
+    if c.*.sym != d.*.sym || c.*.argCount != d.*.argCount || c.*.abi != d.*.abi || c.*.flags != d.*.flags { return false }
+    if c.*.ret0 != d.*.ret0 || c.*.ret1 != d.*.ret1 || c.*.retBits != d.*.retBits || c.*.retSigned != d.*.retSigned { return false }
+    return c.*.lirFlags == d.*.lirFlags && c.*.effects == d.*.effects && c.*.typeId == d.*.typeId
+}
+
+fn effectsOf(f: *ir.Func, id: u32) -> u32 { return ops.effects(ir.infoOf(f, id)) }
+
+inline fn inWindow(t: *Tails, id: u32, side: u8) -> bool {
+    return id < t.*.limit && t.*.rounds[id] == t.*.round && t.*.sides[id] == side
+}
+
+// The end of block b, without its terminator, as side `side`.
+fn open(t: *Tails, b: u32, side: u8) -> void {
+    const f = t.*.f
+    var at = f.*.nodes[f.*.blocks[b].last].prev
+    var count: u32 = 0
+    const base = @intCast(u32, side) * WINDOW
+    while at != NONE32 && count < WINDOW && at < t.*.limit && f.*.nodes[at].op != ops.PHI && f.*.nodes[at].op != ops.PARAM {
+        t.*.window[base + count] = at
+        t.*.rounds[at] = t.*.round
+        t.*.sides[at] = side
+        t.*.readers[at] = 0
+        t.*.merged[at] = 0
+        t.*.mate[at] = NONE32
+        count += 1
+        at = f.*.nodes[at].prev
+    }
+    t.*.count[side] = count
+    var k: u32 = 0
+    while k < count {
+        const id = t.*.window[base + k]
+        const operands = ir.valueCount(f, id)
+        var i: u32 = 0
+        while i < operands {
+            const v = ir.value(f, id, i)
+            if v != NONE32 {
+                const r = ir.resolve(f, v)
+                if inWindow(t, r, side) { t.*.readers[r] += 1 }
+            }
+            i += 1
+        }
+        k += 1
+    }
+}
+
+inline fn mated(t: *Tails, id: u32) -> u32 { return if id < t.*.limit && t.*.rounds[id] == t.*.round { t.*.mate[id] } else { NONE32 } }
+
+// Operands x and y of two nodes that are merged (`their`: of a phi of
+// the successor, which is there already).
+fn pair(t: *Tails, was_x: u32, was_y: u32, their: bool) -> void {
+    const f = t.*.f
+    if was_x == NONE32 && was_y == NONE32 { return }
+    if was_x == NONE32 || was_y == NONE32 {
+        t.*.bad = true
+        return
+    }
+    const x = ir.resolve(f, was_x)
+    const y = ir.resolve(f, was_y)
+    if inWindow(t, x, 0) { t.*.merged[x] += 1 }
+    if inWindow(t, y, 1) { t.*.merged[y] += 1 }
+    if x == y { return }
+    if mated(t, x) == y { return }
+    const n = &f.*.nodes[x]
+    const m = &f.*.nodes[y]
+    if isLeaf(n.*.op) && sameShape(f, x, y) { return }
+    // (One of the two is merged with a third: it is not there any more
+    // for a phi to choose it.)
+    if mated(t, x) != NONE32 || mated(t, y) != NONE32 {
+        t.*.bad = true
+        return
+    }
+    if n.*.ty != m.*.ty || n.*.ty == ops.T_TUPLE || n.*.ty == ops.T_NONE || ((n.*.op == ops.OADDR || m.*.op == ops.OADDR) && !their) {
+        t.*.bad = true
+        return
+    }
+    var k: u32 = 0
+    while k < t.*.pairCount {
+        if t.*.lefts[k] == x && t.*.rights[k] == y { return }
+        k += 1
+    }
+    if k == PAIRS {
+        t.*.bad = true
+        return
+    }
+    t.*.lefts[k] = x
+    t.*.rights[k] = y
+    t.*.settled[k] = 0
+    t.*.theirs[k] = if their { 1 } else { 0 }
+    t.*.phis[k] = NONE32
+    t.*.pairCount = k + 1
+}
+
+// About how many instructions a node is: a call takes its operands to
+// their registers.
+fn worth(f: *ir.Func, id: u32) -> i32 {
+    const op = f.*.nodes[id].op
+    if op == ops.OBJLIVE || op == ops.OBJDEAD || op == ops.KEEPALIVE || op == ops.BARRIER { return 0 }
+    return if op == ops.CALL { @intCast(i32, f.*.calls[f.*.nodes[id].aux].argCount) + 1 } else { 1 }
+}
+
+fn mergeTwo(t: *Tails, x: u32, y: u32) -> void {
+    const f = t.*.f
+    t.*.mate[x] = y
+    t.*.mate[y] = x
+    t.*.weight += worth(f, x)
+    var i: u32 = 0
+    while i < t.*.pairCount {
+        if t.*.lefts[i] == x || t.*.rights[i] == y {
+            if t.*.lefts[i] != x || t.*.rights[i] != y { t.*.bad = true }
+            t.*.settled[i] = 1
+        }
+        i += 1
+    }
+    const operands = ir.valueCount(f, x)
+    i = 0
+    while i < operands {
+        pair(t, ir.value(f, x, i), ir.value(f, y, i), false)
+        i += 1
+    }
+}
+
+// Whether all that reads x and y is merged.
+fn free(t: *Tails, x: u32, y: u32) -> bool {
+    if !inWindow(t, x, 0) || !inWindow(t, y, 1) || t.*.mate[x] != NONE32 || t.*.mate[y] != NONE32 { return false }
+    return t.*.merged[x] == t.*.readers[x] && t.*.merged[y] == t.*.readers[y]
+}
+
+// Whether x stands beside y in every pair.
+fn alone(t: *Tails, x: u32, y: u32) -> bool {
+    var k: u32 = 0
+    while k < t.*.pairCount {
+        if (t.*.lefts[k] == x) != (t.*.rights[k] == y) { return false }
+        k += 1
+    }
+    return true
+}
+
+// The operands made alike by pure operations are merged, as far as
+// their readers are.
+fn settle(t: *Tails) -> void {
+    const f = t.*.f
+    var again = true
+    while again && !t.*.bad {
+        again = false
+        var k: u32 = 0
+        while k < t.*.pairCount && !t.*.bad {
+            const x = t.*.lefts[k]
+            const y = t.*.rights[k]
+            if t.*.settled[k] == 0 && free(t, x, y) && alone(t, x, y) && !isLeaf(f.*.nodes[x].op) && f.*.nodes[x].op != ops.PROJ && effectsOf(f, x) == 0 && sameShape(f, x, y) {
+                mergeTwo(t, x, y)
+                again = true
+            }
+            k += 1
+        }
+    }
+}
+
+// What would be saved: the merged nodes less the new phis; a block that
+// is merged whole is not entered any more.
+fn gain(t: *Tails) -> i32 {
+    var sum = t.*.weight
+    var k: u32 = 0
+    while k < t.*.pairCount {
+        if t.*.settled[k] == 0 && t.*.theirs[k] == 0 { sum -= 1 }
+        k += 1
+    }
+    var side: u32 = 0
+    while side < 2 {
+        const count = t.*.count[side]
+        var whole = count < WINDOW
+        k = 0
+        while k < count && whole {
+            const id = t.*.window[side * WINDOW + k]
+            if t.*.mate[id] == NONE32 && !isLeaf(t.*.f.*.nodes[id].op) { whole = false }
+            k += 1
+        }
+        if whole { sum += 1 }
+        side += 1
+    }
+    return sum
+}
+
+// The next node from place `at` up that must keep its order; the count
+// of the window: none.
+fn ordered(t: *Tails, side: u32, at: u32) -> u32 {
+    var k = at
+    while k < t.*.count[side] && effectsOf(t.*.f, t.*.window[side * WINDOW + k]) == 0 { k += 1 }
+    return k
+}
+
+// Blocks p and q, which go on in b by edges kp and kq (b NONE32: both
+// end in a trap), side by side for at most `steps` ordered nodes. The
+// best gain, and the steps to it in `best`.
+fn compare(t: *Tails, p: u32, q: u32, b: u32, kp: u32, kq: u32, steps: u32, best: *u32) -> i32 {
+    const f = t.*.f
+    t.*.round += 1
+    t.*.pairCount = 0
+    t.*.bad = false
+    t.*.weight = 0
+    open(t, p, 0)
+    open(t, q, 1)
+    if b != NONE32 {
+        var phi = f.*.blocks[b].first
+        while phi != NONE32 && f.*.nodes[phi].op == ops.PHI && !t.*.bad {
+            const x = ir.resolve(f, ir.phiArg(f, phi, kp))
+            const y = ir.resolve(f, ir.phiArg(f, phi, kq))
+            if inWindow(t, x, 0) { t.*.readers[x] += 1 }
+            if inWindow(t, y, 1) { t.*.readers[y] += 1 }
+            pair(t, x, y, true)
+            phi = f.*.nodes[phi].next
+        }
+    }
+    settle(t)
+    best.* = 0
+    if t.*.bad { return -1 }
+    var most = gain(t)
+    var step: u32 = 0
+    var at: u32 = 0
+    var over: u32 = 0
+    while step < steps {
+        at = ordered(t, 0, at)
+        over = ordered(t, 1, over)
+        if at >= t.*.count[0] || over >= t.*.count[1] { break }
+        const x = t.*.window[at]
+        const y = t.*.window[WINDOW + over]
+        if !free(t, x, y) || !sameShape(f, x, y) { break }
+        mergeTwo(t, x, y)
+        settle(t)
+        if t.*.bad { break }
+        step += 1
+        at += 1
+        over += 1
+        const now = gain(t)
+        if now > most {
+            most = now
+            best.* = step
+        }
+    }
+    return most
+}
+
+// The value of operands x and y in the new block.
+fn operandIn(t: *Tails, into: u32, was_x: u32, was_y: u32, before: u32) -> u32 {
+    const f = t.*.f
+    if was_x == NONE32 { return NONE32 }
+    const x = ir.resolve(f, was_x)
+    const y = ir.resolve(f, was_y)
+    if x == y { return x }
+    if inWindow(t, x, 0) && t.*.mate[x] == y { return x }
+    const n = f.*.nodes[x]
+    if isLeaf(n.op) && sameShape(f, x, y) { return ir.add(f, into, before, n.op, n.ty, n.a, n.b, NONE32) }
+    var k: u32 = 0
+    while t.*.lefts[k] != x || t.*.rights[k] != y { k += 1 }
+    if t.*.phis[k] == NONE32 {
+        const phi = ir.addPhi(f, into, n.ty)
+        ir.setPhiArg(f, phi, 0, x)
+        ir.setPhiArg(f, phi, 1, y)
+        t.*.phis[k] = phi
+    }
+    return t.*.phis[k]
+}
+
+// What the last comparison merged, into a block of its own; its id.
+fn build(t: *Tails, p: u32, q: u32, b: u32) -> u32 {
+    const f = t.*.f
+    const saved = f.*.currentSource
+    // (The operands of b's phis from p and q, before the edges go.)
+    var phis: u32 = 0
+    var at: u32 = NONE32
+    if b != NONE32 {
+        at = f.*.blocks[b].first
+        while at != NONE32 && f.*.nodes[at].op == ops.PHI {
+            phis += 1
+            at = f.*.nodes[at].next
+        }
+    }
+    const from_p = loops.words(f, phis)
+    const from_q = loops.words(f, phis)
+    const into = ir.newBlock(f)
+    f.*.blocks[into].flags |= f.*.blocks[p].flags & ir.B_COLD
+    f.*.blocks[into].depth = f.*.blocks[p].depth
+    f.*.blocks[into].loop = f.*.blocks[p].loop
+    f.*.blocks[into].freq = f.*.blocks[p].freq
+    var k: u32 = 0
+    if b != NONE32 {
+        const kp = ir.findPred(f, b, p, 0)
+        const kq = ir.findPred(f, b, q, 0)
+        at = f.*.blocks[b].first
+        while k < phis {
+            from_p[k] = ir.resolve(f, ir.phiArg(f, at, kp))
+            from_q[k] = ir.resolve(f, ir.phiArg(f, at, kq))
+            at = f.*.nodes[at].next
+            k += 1
+        }
+        _ = cfg.redirect(f, p, 0, into)
+        _ = cfg.redirect(f, q, 0, into)
+        f.*.currentSource = f.*.sources[f.*.blocks[p].last]
+        const jump = ir.add(f, into, NONE32, ops.BR, ops.T_NONE, b, NONE32, NONE32)
+    } else {
+        const trap = f.*.blocks[p].last
+        ir.unlink(f, trap)
+        ir.unlink(f, f.*.blocks[q].last)
+        ir.insert(f, into, NONE32, trap)
+        f.*.currentSource = f.*.sources[trap]
+        const one = ir.add(f, p, NONE32, ops.BR, ops.T_NONE, into, NONE32, NONE32)
+        const other = ir.add(f, q, NONE32, ops.BR, ops.T_NONE, into, NONE32, NONE32)
+        _ = ir.addPred(f, into, p, 0)
+        _ = ir.addPred(f, into, q, 0)
+    }
+    const end = f.*.blocks[into].last
+    // p's nodes, the first first; their mates' readers read them.
+    k = t.*.count[0]
+    while k > 0 {
+        k -= 1
+        const id = t.*.window[k]
+        if t.*.mate[id] == NONE32 { continue }
+        ir.unlink(f, id)
+        f.*.currentSource = f.*.sources[id]
+        ir.insert(f, into, end, id)
+        const operands = ir.valueCount(f, id)
+        var i: u32 = 0
+        while i < operands {
+            const v = operandIn(t, into, ir.value(f, id, i), ir.value(f, t.*.mate[id], i), id)
+            ir.setValue(f, id, i, v)
+            i += 1
+        }
+    }
+    if b != NONE32 {
+        const edge = ir.addPred(f, b, into, 0)
+        at = f.*.blocks[b].first
+        k = 0
+        while k < phis {
+            f.*.currentSource = f.*.sources[at]
+            const v = operandIn(t, into, from_p[k], from_q[k], end)
+            ir.setPhiArg(f, at, edge, v)
+            at = f.*.nodes[at].next
+            k += 1
+        }
+    }
+    k = 0
+    while k < t.*.count[1] {
+        const id = t.*.window[WINDOW + k]
+        if t.*.mate[id] != NONE32 {
+            if f.*.nodes[id].ty == ops.T_NONE { ir.unlink(f, id) } else { ir.forward(f, id, t.*.mate[id]) }
+        }
+        k += 1
+    }
+    f.*.currentSource = saved
+    f.*.valid = 0
+    return into
+}
+
+fn wanted(t: *Tails, p: u32) -> i32 {
+    const blk = &t.*.f.*.blocks[p]
+    return if blk.*.depth > 0 && blk.*.flags & ir.B_COLD == 0 { LOOP_GAIN } else { GAIN }
+}
+
+fn together(f: *ir.Func, p: u32, q: u32) -> bool {
+    const x = &f.*.blocks[p]
+    const y = &f.*.blocks[q]
+    return p != q && x.*.loop == y.*.loop && x.*.depth == y.*.depth && (x.*.flags ^ y.*.flags) & ir.B_COLD == 0
+}
+
+// The blocks `list` of `count`, which go on in b (NONE32: in a trap):
+// each with the later one it has most in common with, as long as there
+// is one worth it.
+fn reduce(t: *Tails, b: u32, list: [*]u32, was: u32) -> void {
+    const f = t.*.f
+    var count = was
+    var i: u32 = 0
+    while i + 1 < count {
+        const p = list[i]
+        var top: i32 = 0
+        var with: u32 = NONE32
+        var steps: u32 = 0
+        var j = i + 1
+        while j < count && j <= i + NEIGHBOURS {
+            const q = list[j]
+            if together(f, p, q) {
+                var best: u32 = 0
+                const kp = if b == NONE32 { 0 } else { ir.findPred(f, b, p, 0) }
+                const kq = if b == NONE32 { 0 } else { ir.findPred(f, b, q, 0) }
+                const got = compare(t, p, q, b, kp, kq, WINDOW, &best)
+                if got > top {
+                    top = got
+                    with = j
+                    steps = best
+                }
+            }
+            j += 1
+        }
+        if with == NONE32 || top < wanted(t, p) || f.*.nodeCount + 2 * PAIRS + 2 * WINDOW > t.*.limit || !loops.spend(f.*.session) {
+            i += 1
+            continue
+        }
+        const q = list[with]
+        var best: u32 = 0
+        const kp = if b == NONE32 { 0 } else { ir.findPred(f, b, p, 0) }
+        const kq = if b == NONE32 { 0 } else { ir.findPred(f, b, q, 0) }
+        _ = compare(t, p, q, b, kp, kq, steps, &best)
+        list[i] = build(t, p, q, b)
+        t.*.changes += 1
+        count -= 1
+        list[with] = list[count]
+    }
+}
+
+pub fn run(f: *ir.Func) -> u32 {
+    f.*.valid = 0
+    const forest = cfg.loops(f)
+    // (A loop with two ways in: which block dominates which is not to
+    // be told from the loops.)
+    if f.*.flags & ir.F_IRREDUCIBLE != 0 { return 0 }
+    var state: Tails = undefined
+    const t = &state
+    t.*.f = f
+    t.*.round = 0
+    t.*.changes = 0
+    t.*.limit = f.*.nodeCount + ROOM
+    t.*.rounds = loops.words(f, t.*.limit)
+    t.*.sides = loops.marks(f, t.*.limit)
+    t.*.readers = loops.words(f, t.*.limit)
+    t.*.merged = loops.words(f, t.*.limit)
+    t.*.mate = loops.words(f, t.*.limit)
+    const blocks = f.*.blockCount
+    var widest: u32 = TRAPS
+    var b: u32 = 0
+    while b < blocks {
+        if f.*.blocks[b].predCount > widest { widest = f.*.blocks[b].predCount }
+        b += 1
+    }
+    const list = loops.words(f, widest)
+    b = 0
+    while b < blocks && f.*.session.*.fuel != 0 {
+        const count = f.*.blocks[b].predCount
+        if f.*.blocks[b].flags & ir.B_DEAD == 0 && count > 1 {
+            var ways: u32 = 0
+            var k: u32 = 0
+            while k < count {
+                const p = ir.predBlock(f, b, k)
+                if p != b && f.*.nodes[f.*.blocks[p].last].op == ops.BR && f.*.blocks[p].flags & ir.B_DEAD == 0 && f.*.blocks[p].rpo != NONE32 {
+                    list[ways] = p
+                    ways += 1
+                }
+                k += 1
+            }
+            if ways > 1 { reduce(t, b, list, ways) }
+        }
+        b += 1
+    }
+    // The ends in a trap.
+    var ways: u32 = 0
+    var trap: u32 = NONE32
+    b = 0
+    while b < blocks && ways < TRAPS {
+        const last = f.*.blocks[b].last
+        if f.*.blocks[b].flags & ir.B_DEAD == 0 && f.*.blocks[b].rpo != NONE32 && last != NONE32 && f.*.nodes[last].op == ops.TRAP {
+            if trap == NONE32 { trap = f.*.nodes[last].a }
+            if f.*.nodes[last].a == trap {
+                list[ways] = b
+                ways += 1
+            }
+        }
+        b += 1
+    }
+    if ways > 1 { reduce(t, NONE32, list, ways) }
+    if t.*.changes != 0 { ir.sweep(f) }
+    f.*.valid = 0
+    return t.*.changes
+}

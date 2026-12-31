@@ -1,0 +1,390 @@
+// loads: a load whose bytes are known on every way to it is the values
+// of those ways (gvn knows only what dominates the load).
+//
+//     p->now = 0;                      b0: store.1 p + 60, 0
+//     if (++p->at < p->end)            b1: store.1 p + 60, c
+//         p->now = *p->at;             b2: load.1 p + 60
+//     if (p->now == 47) ...            b2: phi [b0: 0] [b1: c]
+//
+// From the load the ways are gone back, block by block, over whatever
+// surely leaves its bytes alone (a store elsewhere, a call that writes
+// nothing), to an access that says what they are: a store of the same
+// place and width, or a load of it that reads as this one does. A way
+// that comes to anything else that may write them, to the definition of
+// the address, to the entry or to a limit is a *bad* one (`explore`).
+//
+//   - No bad way: the load is the value that reaches it, with phis where
+//     the ways meet (loops.Repair). A loop that leaves the bytes alone
+//     is walked round like any other way.
+//   - One bad way into the load's block, the others good, and nothing
+//     between the block's start and the load that could end the run
+//     there or write the bytes: the load is made at the end of the bad
+//     way instead, and the others are rid of it. No way runs more loads
+//     than before. Only where the block before goes nowhere else, and
+//     not on a loop's way round (there it would only move).
+//
+// A load in a cold block stays: its value would have to live through
+// the blocks that are not.
+const ir = @import("../ir.mlx")
+const ops = @import("../ops.mlx")
+const cfg = @import("../cfg.mlx")
+const alias = @import("../alias.mlx")
+const loops = @import("./loops.mlx")
+const gvn = @import("./gvn.mlx")
+
+const NONE32: u32 = 0xFFFFFFFF
+// Per load: blocks and accesses looked at.
+const BLOCKS: u32 = 48
+const LOOKS: u32 = 192
+// Loads, stores and what else touches memory, per function.
+const ACCESSES: u32 = 60000
+
+const Load: u8 = 1
+const Store: u8 = 2
+const Other: u8 = 3
+
+const Access = struct {
+    node: u32
+    block: u32
+    kind: u8
+    ty: u8
+    bytes: u8
+    scale: u8
+    signed: bool
+    // The address: base + (index << scale) + disp, a chain of constant
+    // additions below the base taken in.
+    base: u32
+    index: u32
+    disp: i64
+    cls: u32
+}
+
+// What a block does to the bytes the load reads, seen from its end.
+const Through: u8 = 0
+const Known: u8 = 1
+const Bad: u8 = 2
+
+const Loads = struct {
+    f: *ir.Func
+    // Block b's accesses: from[b] .. from[b + 1], in their order.
+    list: [*]Access
+    from: [*]u32
+    // The region of the load in hand: its blocks, and per block the
+    // stamp that says it is one, what it does and the access that knows.
+    region: [*]u32
+    count: u32
+    stamp: u32
+    stamps: [*]u32
+    state: [*]u8
+    known: [*]u32
+    looks: u32
+}
+
+// Whether the value is the same wherever it is computed.
+inline fn fixed(op: u16) -> bool { return op == ops.GADDR || op == ops.OADDR }
+
+// (An address described before a load in it was replaced is that load's
+// value since.)
+fn sameValue(f: *ir.Func, was_x: u32, was_y: u32) -> bool {
+    if was_x == was_y { return true }
+    if was_x == NONE32 || was_y == NONE32 { return false }
+    const x = ir.resolve(f, was_x)
+    const y = ir.resolve(f, was_y)
+    if x == y { return true }
+    const nx = &f.*.nodes[x]
+    const ny = &f.*.nodes[y]
+    return nx.*.op == ny.*.op && fixed(nx.*.op) && nx.*.a == ny.*.a && nx.*.b == ny.*.b
+}
+
+fn describe(f: *ir.Func, id: u32, a: *Access) -> void {
+    const n = &f.*.nodes[id]
+    a.*.node = id
+    a.*.block = n.*.block
+    a.*.kind = Other
+    a.*.cls = ir.CLS_WORLD
+    if n.*.op != ops.LOAD && n.*.op != ops.STORE { return }
+    const m = &f.*.mems[n.*.aux]
+    a.*.kind = if n.*.op == ops.LOAD { Load } else { Store }
+    a.*.ty = if n.*.op == ops.LOAD { n.*.ty } else { f.*.nodes[ir.resolve(f, n.*.c)].ty }
+    a.*.bytes = m.*.bytes
+    a.*.scale = m.*.scale
+    a.*.signed = m.*.flags & ir.M_SIGNED != 0
+    a.*.index = if n.*.b == NONE32 { NONE32 } else { ir.resolve(f, n.*.b) }
+    a.*.disp = @intCast(i64, m.*.disp)
+    a.*.cls = alias.classOf(f, id)
+    var base = ir.resolve(f, n.*.a)
+    var steps: u32 = 0
+    while f.*.nodes[base].op == ops.ADD && steps < 16 {
+        const right = ir.resolve(f, f.*.nodes[base].b)
+        if f.*.nodes[right].op != ops.CONST || f.*.nodes[right].ty != ops.T_I64 { break }
+        a.*.disp = a.*.disp +% @bitCast(i64, ir.constBits(f, right))
+        base = ir.resolve(f, f.*.nodes[base].a)
+        steps += 1
+    }
+    a.*.base = base
+}
+
+// What the access says of the bytes the load `l` reads.
+fn relate(f: *ir.Func, l: *const Access, a: *const Access) -> u8 {
+    if a.*.kind == Other {
+        if !alias.mayWrite(f, a.*.node, l.*.cls) { return Through }
+        return if alias.apart(f, l.*.node, a.*.node) { Through } else { Bad }
+    }
+    const near = sameValue(f, a.*.base, l.*.base) && sameValue(f, a.*.index, l.*.index) && (l.*.index == NONE32 || a.*.scale == l.*.scale)
+    const same = near && a.*.disp == l.*.disp && a.*.bytes == l.*.bytes
+    if a.*.kind == Load { return if same && a.*.ty == l.*.ty && (a.*.signed == l.*.signed || l.*.ty == ops.T_I64) { Known } else { Through } }
+    if near {
+        if same && a.*.ty == l.*.ty && (l.*.ty == ops.T_I64 || (l.*.ty == ops.T_F64 && l.*.bytes == 8) || (l.*.ty == ops.T_F32 && l.*.bytes == 4)) { return Known }
+        const apart = l.*.disp +% @intCast(i64, l.*.bytes) <= a.*.disp || a.*.disp +% @intCast(i64, a.*.bytes) <= l.*.disp
+        return if apart { Through } else { Bad }
+    }
+    if a.*.cls != l.*.cls { return Through }
+    // (The load itself may be gone; its place is as it was described.)
+    return if f.*.nodes[l.*.node].op == ops.LOAD && f.*.nodes[a.*.node].op == ops.STORE && alias.apart(f, l.*.node, a.*.node) { Through } else { Bad }
+}
+
+// Whether what is before the first of block b's accesses is out of the
+// load's sight: its address is made in b, or b is the entry.
+fn endsAt(f: *ir.Func, l: *const Access, b: u32) -> bool {
+    if b == f.*.entry || f.*.blocks[b].predCount == 0 { return true }
+    const base = &f.*.nodes[ir.resolve(f, l.*.base)]
+    if base.*.block == b && !fixed(base.*.op) { return true }
+    return l.*.index != NONE32 && f.*.nodes[ir.resolve(f, l.*.index)].block == b
+}
+
+fn enter(g: *Loads, b: u32) -> bool {
+    if g.*.stamps[b] == g.*.stamp { return true }
+    if g.*.count == BLOCKS { return false }
+    g.*.stamps[b] = g.*.stamp
+    g.*.region[g.*.count] = b
+    g.*.count += 1
+    return true
+}
+
+// Block b from its access `last` (not itself) back to its start.
+fn look(g: *Loads, l: *const Access, b: u32, last: u32, where: *u32) -> u8 {
+    var k = last
+    while k > g.*.from[b] {
+        k -= 1
+        if g.*.looks == LOOKS { return Bad }
+        g.*.looks += 1
+        const r = relate(g.*.f, l, &g.*.list[k])
+        if r != Through {
+            where.* = k
+            return r
+        }
+    }
+    return Through
+}
+
+// The blocks between the load's block b and what is known of its bytes:
+// all of them in g.region, `state` Through (all its ways are good),
+// Known or Bad.
+fn explore(g: *Loads, l: *const Access, b: u32) -> void {
+    const f = g.*.f
+    g.*.stamp += 1
+    g.*.count = 0
+    var k: u32 = 0
+    while k < f.*.blocks[b].predCount {
+        _ = enter(g, ir.predBlock(f, b, k))
+        k += 1
+    }
+    var at: u32 = 0
+    while at < g.*.count {
+        const here = g.*.region[at]
+        at += 1
+        var state = look(g, l, here, g.*.from[here + 1], &g.*.known[here])
+        if state == Through {
+            if endsAt(f, l, here) { state = Bad }
+            k = 0
+            while state == Through && k < f.*.blocks[here].predCount {
+                if !enter(g, ir.predBlock(f, here, k)) { state = Bad }
+                k += 1
+            }
+        }
+        g.*.state[here] = state
+    }
+    // A way through a block with a bad way is a bad one.
+    var again = true
+    while again {
+        again = false
+        at = g.*.count
+        while at > 0 {
+            at -= 1
+            const here = g.*.region[at]
+            if g.*.state[here] != Through { continue }
+            k = 0
+            while k < f.*.blocks[here].predCount {
+                const p = ir.predBlock(f, here, k)
+                if g.*.stamps[p] != g.*.stamp || g.*.state[p] == Bad { g.*.state[here] = Bad }
+                k += 1
+            }
+            if g.*.state[here] == Bad { again = true }
+        }
+    }
+}
+
+// The value the access leaves in the bytes, as the load reads them.
+fn valueOf(f: *ir.Func, l: *const Access, a: *const Access) -> u32 {
+    const value = ir.resolve(f, if a.*.kind == Load { a.*.node } else { f.*.nodes[a.*.node].c })
+    if l.*.ty != ops.T_I64 || l.*.bytes == 8 || (a.*.kind == Load && a.*.signed == l.*.signed) { return value }
+    // (A load that is gone is a value of this block or one above it: the
+    // block's end is behind it.)
+    const b = a.*.block
+    const after = if f.*.nodes[a.*.node].block == b { f.*.nodes[a.*.node].next } else { f.*.blocks[b].last }
+    f.*.currentSource = f.*.sources[a.*.node]
+    if f.*.nodes[value].op == ops.CONST {
+        const shift = @intCast(u6, 64 - @intCast(u32, l.*.bytes) * 8)
+        const up = ir.constBits(f, value) << shift
+        return ir.constant(f, b, after, ops.T_I64, if l.*.signed { @bitCast(u64, @bitCast(i64, up) >> shift) } else { up >> shift })
+    }
+    return ir.add(f, b, after, gvn.extension(l.*.bytes, l.*.signed), ops.T_I64, value, NONE32, NONE32)
+}
+
+// Whether the load, the access `at` of block b, may be made at the end
+// of b's predecessor `from` instead.
+fn movable(g: *Loads, l: *const Access, b: u32, at: u32, from: u32) -> bool {
+    const f = g.*.f
+    if f.*.nodes[f.*.blocks[from].last].op != ops.BR || f.*.blocks[from].rpo >= f.*.blocks[b].rpo { return false }
+    if l.*.disp > 0x7FFFFFFF || l.*.disp < -0x80000000 { return false }
+    const base = &f.*.nodes[ir.resolve(f, l.*.base)]
+    if !fixed(base.*.op) && !cfg.dominates(f, base.*.block, from) { return false }
+    if l.*.index != NONE32 && !cfg.dominates(f, f.*.nodes[ir.resolve(f, l.*.index)].block, from) { return false }
+    // (`look` found the ways into b good up to the load: only what may
+    // not come back is left to ask for.)
+    var k = g.*.from[b]
+    while k < at {
+        if g.*.list[k].kind == Other { return false }
+        k += 1
+    }
+    return true
+}
+
+fn visit(g: *Loads, r: *loops.Repair, b: u32, at: u32) -> bool {
+    const f = g.*.f
+    const l = &g.*.list[at]
+    const load = l.*.node
+    if f.*.nodes[load].op != ops.LOAD { return false }
+    g.*.looks = 0
+    // (What the block itself says is gvn's.)
+    var where: u32 = 0
+    if look(g, l, b, at, &where) != Through || endsAt(f, l, b) { return false }
+    explore(g, l, b)
+    const ways = f.*.blocks[b].predCount
+    var bad: u32 = NONE32
+    var k: u32 = 0
+    while k < ways {
+        const p = ir.predBlock(f, b, k)
+        if g.*.stamps[p] != g.*.stamp || g.*.state[p] == Bad {
+            if bad != NONE32 { return false }
+            bad = p
+        }
+        k += 1
+    }
+    if bad != NONE32 && (ways < 2 || f.*.blocks[b].depth == 0 || !movable(g, l, b, at, bad)) { return false }
+    // (Something must say what the bytes are: not only the load itself,
+    // round a loop nobody enters.)
+    var some = false
+    k = 0
+    while k < g.*.count {
+        const here = g.*.region[k]
+        if g.*.state[here] == Known && g.*.list[g.*.known[here]].node != load { some = true }
+        k += 1
+    }
+    if !some || !loops.spend(f.*.session) { return false }
+    const first = r.*.madeCount
+    loops.repairBegin(r, l.*.ty, load)
+    k = 0
+    while k < g.*.count {
+        const here = g.*.region[k]
+        if g.*.state[here] == Known {
+            loops.repairKnow(r, here, valueOf(f, l, &g.*.list[g.*.known[here]]))
+        }
+        k += 1
+    }
+    if bad != NONE32 {
+        const last = f.*.blocks[bad].last
+        f.*.currentSource = f.*.sources[load]
+        var base = ir.resolve(f, l.*.base)
+        if fixed(f.*.nodes[base].op) { base = ir.add(f, bad, last, f.*.nodes[base].op, ops.T_I64, f.*.nodes[base].a, f.*.nodes[base].b, NONE32) }
+        const old = f.*.mems[f.*.nodes[load].aux]
+        const made = ir.add(f, bad, last, ops.LOAD, l.*.ty, base, if l.*.index == NONE32 { NONE32 } else { ir.resolve(f, l.*.index) }, NONE32)
+        f.*.nodes[made].aux = ir.addMem(f, @intCast(i32, l.*.disp), old.scale, old.bytes, old.flags, old.cls)
+        loops.repairKnow(r, bad, made)
+    }
+    const value = loops.reachStart(r, b)
+    ir.forward(f, load, value)
+    loops.repairSettle(r, first)
+    return true
+}
+
+pub fn run(f: *ir.Func) -> u32 {
+    f.*.valid = 0
+    const forest = cfg.loops(f)
+    cfg.dominators(f)
+    alias.refresh(f)
+    const saved = f.*.currentSource
+    var state: Loads = undefined
+    const g = &state
+    g.*.f = f
+    // Every access, block by block.
+    var total: u32 = 0
+    var k: u32 = 0
+    var loads: u32 = 0
+    while k < f.*.rpoCount {
+        var at = f.*.blocks[f.*.rpoOrder[k]].first
+        while at != NONE32 {
+            const op = f.*.nodes[at].op
+            if ops.effects(ir.infoOf(f, at)) & ~ops.E_TERM != 0 { total += 1 }
+            if op == ops.LOAD { loads += 1 }
+            at = f.*.nodes[at].next
+        }
+        k += 1
+    }
+    if loads == 0 || total > ACCESSES || f.*.rpoCount < 2 { return 0 }
+    const blocks = f.*.blockCount
+    unsafe { g.*.list = @ptrCast([*]Access, ir.alloc(f.*.session, (@intCast(usize, total) + 1) * @sizeOf(Access), 8)) }
+    g.*.from = loops.words(f, blocks + 1)
+    g.*.region = loops.words(f, BLOCKS)
+    g.*.stamps = loops.words(f, blocks)
+    g.*.known = loops.words(f, blocks)
+    g.*.state = loops.marks(f, blocks)
+    g.*.stamp = 0
+    total = 0
+    var b: u32 = 0
+    while b < blocks {
+        g.*.from[b] = total
+        if f.*.blocks[b].flags & ir.B_DEAD == 0 && f.*.blocks[b].rpo != NONE32 {
+            var at = f.*.blocks[b].first
+            while at != NONE32 {
+                if ops.effects(ir.infoOf(f, at)) & ~ops.E_TERM != 0 {
+                    describe(f, at, &g.*.list[total])
+                    total += 1
+                }
+                at = f.*.nodes[at].next
+            }
+        }
+        b += 1
+    }
+    g.*.from[blocks] = total
+    var repair: loops.Repair = undefined
+    loops.repairInit(f, &repair, blocks)
+    var changes: u32 = 0
+    k = 1
+    while k < f.*.rpoCount && f.*.session.*.fuel != 0 {
+        b = f.*.rpoOrder[k]
+        k += 1
+        if f.*.blocks[b].flags & ir.B_COLD != 0 { continue }
+        var at = g.*.from[b]
+        while at < g.*.from[b + 1] {
+            if g.*.list[at].kind == Load && visit(g, &repair, b, at) { changes += 1 }
+            at += 1
+        }
+    }
+    f.*.currentSource = saved
+    if changes != 0 {
+        ir.sweep(f)
+        f.*.valid = 0
+    }
+    return changes
+}

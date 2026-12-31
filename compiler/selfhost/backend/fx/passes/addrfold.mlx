@@ -19,11 +19,18 @@
 // in the access's own block: one that was moved in front of a loop
 // stays one value there, not two round the loop.
 //
+// An access through a loop's variable reads the variable's next value
+// where that is there already: of i' = i + 1 and x + i'*4 the folds above
+// make x + i*4 + 4, and of `*p++` the front end makes p' = p + 1 and a
+// load of p; then i and i' (p and p') are both alive, two registers and a
+// copy each time round. x + i'*4 and p' - 1 leave one of each.
+//
 // The access gets a memory record of its own (records are not shared
 // after this pass, whatever made them).
 const ir = @import("../ir.mlx")
 const ops = @import("../ops.mlx")
 const importer = @import("../import_lir.mlx")
+const cfg = @import("../cfg.mlx")
 
 const NONE32: u32 = 0xFFFFFFFF
 
@@ -185,20 +192,119 @@ fn fold(f: *ir.Func, id: u32) -> u32 {
     return folds
 }
 
+// The next value z = value + step of the loop variable `value`, where the
+// access `id` has it already (NONE32: not such a one). `seen`: by node, 1
+// for those of the access's block that are before it.
+fn next(f: *ir.Func, value: u32, id: u32, seen: [*]const u8, step: *i64) -> u32 {
+    const n = &f.*.nodes[value]
+    if n.*.op != ops.PHI || n.*.ty != ops.T_I64 { return NONE32 }
+    const count = f.*.blocks[n.*.block].predCount
+    var k: u32 = 0
+    while k < count {
+        const z = ir.resolve(f, ir.phiArg(f, value, k))
+        const add = &f.*.nodes[z]
+        if add.*.op == ops.ADD && add.*.ty == ops.T_I64 && add.*.block != NONE32 && ir.resolve(f, add.*.a) == value {
+            var ok = false
+            step.* = constantOf(f, ir.resolve(f, add.*.b), &ok)
+            const there = if add.*.block == f.*.nodes[id].block { seen[z] != 0 } else { cfg.dominates(f, add.*.block, f.*.nodes[id].block) }
+            if ok && fits(step.*) && there { return z }
+        }
+        k += 1
+    }
+    return NONE32
+}
+
+// Whether the store writes what a load of the same address gave, changed
+// by one operation: selection makes one instruction of the three then.
+fn inPlace(f: *ir.Func, id: u32) -> bool {
+    const n = &f.*.nodes[id]
+    if n.*.op != ops.STORE { return false }
+    const value = &f.*.nodes[ir.resolve(f, n.*.c)]
+    if value.*.a == NONE32 || value.*.op == ops.PHI || value.*.op == ops.CONST || value.*.op == ops.PARAM { return false }
+    var side: u32 = 0
+    while side < 2 {
+        const from = if side == 0 { value.*.a } else { value.*.b }
+        if from != NONE32 && from < f.*.nodeCount {
+            const load = &f.*.nodes[ir.resolve(f, from)]
+            if load.*.op == ops.LOAD && load.*.block == n.*.block && ir.resolve(f, load.*.a) == ir.resolve(f, n.*.a) && ir.resolve(f, load.*.b) == ir.resolve(f, n.*.b) && f.*.mems[load.*.aux].disp == f.*.mems[n.*.aux].disp && f.*.mems[load.*.aux].scale == f.*.mems[n.*.aux].scale { return true }
+        }
+        side += 1
+    }
+    return false
+}
+
+// One access: its base and its index as the next values of their loops.
+fn follow(f: *ir.Func, id: u32, seen: [*]const u8) -> u32 {
+    const op = f.*.nodes[id].op
+    const indexed = op == ops.LOAD || op == ops.STORE
+    if inPlace(f, id) { return 0 }
+    var made: u32 = 0
+    var side: u32 = 0
+    while side < (if indexed { 2 } else { 1 }) {
+        const from = if side == 0 { f.*.nodes[id].a } else { f.*.nodes[id].b }
+        if from != NONE32 {
+            var step: i64 = 0
+            const z = next(f, ir.resolve(f, from), id, seen, &step)
+            if z != NONE32 {
+                const record = f.*.mems[f.*.nodes[id].aux]
+                const disp = @intCast(i64, record.disp) - scaled(step, if side == 0 { 0 } else { @intCast(u32, record.scale) })
+                if fits(disp) && spend(f.*.session) {
+                    f.*.nodes[id].aux = ir.addMem(f, @intCast(i32, disp), record.scale, record.bytes, record.flags, record.cls)
+                    if side == 0 { f.*.nodes[id].a = z } else { f.*.nodes[id].b = z }
+                    made += 1
+                }
+            }
+        }
+        side += 1
+    }
+    return made
+}
+
+fn isAccess(op: u16) -> bool { return op == ops.LOAD || op == ops.STORE || op == ops.ALOAD || op == ops.ASTORE || op == ops.ARMW }
+
 pub fn run(f: *ir.Func) -> u32 {
-    var changes: u32 = 0
+    var count: u32 = 0
+    var accesses: u32 = 0
     var b: u32 = 0
     while b < f.*.blockCount {
         if f.*.blocks[b].flags & ir.B_DEAD == 0 {
             var at = f.*.blocks[b].first
             while at != NONE32 {
-                const op = f.*.nodes[at].op
-                if op == ops.LOAD || op == ops.STORE || op == ops.ALOAD || op == ops.ASTORE || op == ops.ARMW { changes += fold(f, at) }
+                if isAccess(f.*.nodes[at].op) {
+                    count += fold(f, at)
+                    accesses += 1
+                }
                 at = f.*.nodes[at].next
             }
         }
         b += 1
     }
-    if changes != 0 { f.*.valid &= ~ir.A_USES }
-    return changes
+    if accesses != 0 {
+        cfg.dominators(f)
+        // (Not given back before the function is done: the memory records
+        // may move behind it.)
+        var seen: [*]u8 = undefined
+        unsafe { seen = ir.alloc(f.*.session, @intCast(usize, f.*.nodeCount) + 1, 1) }
+        var k: u32 = 0
+        while k < f.*.nodeCount {
+            seen[k] = 0
+            k += 1
+        }
+        b = 0
+        while b < f.*.blockCount {
+            // (A block that no way from the entry reaches has no
+            // dominators.)
+            if f.*.blocks[b].flags & ir.B_DEAD == 0 && f.*.blocks[b].rpo != NONE32 {
+                var at = f.*.blocks[b].first
+                while at != NONE32 {
+                    if isAccess(f.*.nodes[at].op) { count += follow(f, at, seen) }
+                    seen[at] = 1
+                    at = f.*.nodes[at].next
+                }
+            }
+            b += 1
+        }
+    }
+    if count != 0 { f.*.valid &= ~ir.A_USES }
+    return count
 }

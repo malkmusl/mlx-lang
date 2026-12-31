@@ -12,6 +12,12 @@
 // all go one way (the default), and that span is short enough, the
 // tree is walked for every value of the span and becomes
 //
+//   - values, when all values treated apart (and the default as well,
+//     where it stands among them) go to one block and only bring its
+//     phis other constants: (x - lowest) <u span, then per phi a line
+//     (a * (x - lowest) + b), a load from a constant table
+//     (Client.table), or, without tables, a shift of the constant they
+//     fit in together;
 //   - one `switch` on x - lowest, when at least 5 runs of values go
 //     their own ways and the span is at most 8 times that and at most
 //     256 (a jump table; only where the back end makes tables, as the
@@ -24,18 +30,26 @@
 //
 // A sparse set stays a tree. Blocks that only jump on are looked
 // through, so two ways to the default that differ in such a block are
-// one. The tree's inner blocks are left without a way in and go.
+// one. The tree's inner blocks are left without a way in and go. A way
+// out of a jump table that brings a phi something has a block of its own
+// to bring it in, one for all values that go that way.
 const ir = @import("../ir.mlx")
 const ops = @import("../ops.mlx")
 const cfg = @import("../cfg.mlx")
 const uses = @import("../uses.mlx")
 const client = @import("../client.mlx")
+const alias = @import("../alias.mlx")
+const simplify = @import("./simplify.mlx")
 const clean = @import("./clean.mlx")
 
 const NONE32: u32 = 0xFFFFFFFF
 const TREE: u32 = 512
 const CLASSES: u32 = 300
 const SPAN: u64 = 256
+// Runs of values from which on the phis' values are looked up, and the
+// phis at most that then differ.
+const LOOK_UP: u32 = 4
+const VARYING: u32 = 4
 const I64_MIN: u64 = 0x8000000000000000
 const I64_MAX: u64 = 0x7FFFFFFFFFFFFFFF
 
@@ -110,12 +124,18 @@ fn compare(predicate: u8, a: u64, b: u64) -> bool {
 
 // The block's branch as a compare of a value with a constant: the
 // value (NONE32: the block does not end so), the predicate with the
-// value on the left, the constant.
+// value on the left, the constant. (A branch on the value itself asks
+// whether it is not 0.)
 fn branchOn(f: *ir.Func, b: u32, predicate: *u8, constant: *u64) -> u32 {
     const t = f.*.blocks[b].last
     if t == NONE32 || f.*.nodes[t].op != ops.BRIF { return NONE32 }
     const c = ir.resolve(f, f.*.nodes[t].a)
-    if f.*.nodes[c].op != ops.ICMP { return NONE32 }
+    if f.*.nodes[c].op != ops.ICMP {
+        if f.*.nodes[c].op == ops.CONST || f.*.nodes[c].op == ops.FCMP || f.*.nodes[c].ty != ops.T_I64 { return NONE32 }
+        predicate.* = ops.P_NE
+        constant.* = 0
+        return c
+    }
     const left = ir.resolve(f, f.*.nodes[c].a)
     const right = ir.resolve(f, f.*.nodes[c].b)
     if f.*.nodes[right].op == ops.CONST && f.*.nodes[right].ty == ops.T_I64 && f.*.nodes[left].op != ops.CONST {
@@ -132,8 +152,9 @@ fn branchOn(f: *ir.Func, b: u32, predicate: *u8, constant: *u64) -> u32 {
 }
 
 // Whether block b may be an inner block of the tree on x: one way in,
-// only constants and compares that nothing outside it reads, and the
-// branch on a compare of x.
+// only constants and compares that nothing outside it reads (a constant
+// may be read outside: `convert` keeps it), and the branch on a compare
+// of x.
 fn inner(t: *Tree, b: u32) -> bool {
     const f = t.*.f
     if f.*.blocks[b].predCount != 1 || b == f.*.entry { return false }
@@ -146,7 +167,7 @@ fn inner(t: *Tree, b: u32) -> bool {
         if op != ops.CONST && op != ops.ICMP { return false }
         if at >= t.*.u.*.nodeCount { return false }
         var k: u32 = 0
-        while k < uses.count(t.*.u, at) {
+        while op != ops.CONST && k < uses.count(t.*.u, at) {
             if f.*.nodes[uses.at(t.*.u, at, k)].block != b { return false }
             k += 1
         }
@@ -257,6 +278,185 @@ fn enter(t: *Tree, from: u32, index: u32, class: u32, arguments: [*]u32, pool: [
     }
 }
 
+// A block that only brings way `class`'s values to its place.
+fn wayBlock(t: *Tree, class: u32, arguments: [*]u32, pool: [*]u32) -> u32 {
+    const f = t.*.f
+    const b = ir.newBlock(f)
+    const jump = ir.add(f, b, NONE32, ops.BR, ops.T_NONE, t.*.classTo[class], NONE32, NONE32)
+    enter(t, b, 0, class, arguments, pool)
+    return b
+}
+
+// The values of one phi over the span, and how they are made.
+const Line: u8 = 1
+const Look: u8 = 2
+const Shift: u8 = 3
+const Lookup = struct {
+    form: u8
+    ty: u8
+    // Look, Shift: the bytes (bits) of one value, and whether its sign
+    // is extended.
+    width: u32
+    signed: bool
+    values: [*]u64
+}
+
+// How the span's values can be made, or false.
+fn made(f: *ir.Func, l: *Lookup, span: u32) -> bool {
+    const v = l.*.values
+    const step = v[1] -% v[0]
+    var k: u32 = 1
+    var line = l.*.ty == ops.T_I64
+    var low: i64 = 0
+    var high: i64 = 0
+    while k <= span {
+        const x = @bitCast(i64, v[k - 1])
+        if k < span && v[k] -% v[k - 1] != step { line = false }
+        if x < low { low = x }
+        if x > high { high = x }
+        k += 1
+    }
+    if line && (step == 0 || step == 1 || simplify.isPowerOfTwo(step)) {
+        l.*.form = Line
+        return true
+    }
+    l.*.signed = low < 0
+    var bytes: u32 = 8
+    if l.*.ty == ops.T_F32 {
+        bytes = 4
+        l.*.signed = false
+    } else if l.*.ty == ops.T_I64 {
+        bytes = 1
+        while bytes < 8 {
+            const bits = @intCast(u6, bytes * 8)
+            if low < 0 {
+                const limit = @intCast(i64, 1) << @intCast(u6, bytes * 8 - 1)
+                if low >= -limit && high < limit { break }
+            } else if high >> bits == 0 {
+                break
+            }
+            bytes *= 2
+        }
+    } else {
+        l.*.signed = false
+    }
+    if bytes == 8 { l.*.signed = false }
+    l.*.width = bytes
+    if f.*.session.*.config.makesTables {
+        l.*.form = Look
+        return true
+    }
+    if l.*.ty != ops.T_I64 || bytes == 8 { return false }
+    var bits = bytes * 8
+    if low >= 0 && high < 16 { bits = if high < 2 { 1 } else if high < 4 { 2 } else { 4 } }
+    if bits * span > 64 { return false }
+    l.*.width = bits
+    l.*.form = Shift
+    return true
+}
+
+// The value for `offset` made in front of block b's end.
+fn lookUp(f: *ir.Func, b: u32, offset: u32, l: *const Lookup, span: u32) -> u32 {
+    const v = l.*.values
+    if l.*.form == Line {
+        const step = v[1] -% v[0]
+        var result = offset
+        if step != 1 {
+            const by = ir.constant(f, b, NONE32, ops.T_I64, @intCast(u64, simplify.trailingZeros(step)))
+            result = ir.add(f, b, NONE32, ops.SHL, ops.T_I64, offset, by, NONE32)
+        }
+        if v[0] == 0 { return result }
+        const first = ir.constant(f, b, NONE32, ops.T_I64, v[0])
+        return ir.add(f, b, NONE32, ops.ADD, ops.T_I64, result, first, NONE32)
+    }
+    var k: u32 = 0
+    if l.*.form == Shift {
+        const mask = simplify.lowMask(l.*.width)
+        var all: u64 = 0
+        while k < span {
+            all |= (v[k] & mask) << @intCast(u6, k * l.*.width)
+            k += 1
+        }
+        const whole = ir.constant(f, b, NONE32, ops.T_I64, all)
+        const by = ir.constant(f, b, NONE32, ops.T_I64, @intCast(u64, simplify.trailingZeros(@intCast(u64, l.*.width))))
+        const far = if l.*.width == 1 { offset } else { ir.add(f, b, NONE32, ops.SHL, ops.T_I64, offset, by, NONE32) }
+        const shifted = ir.add(f, b, NONE32, ops.SHR, ops.T_I64, whole, far, NONE32)
+        if l.*.signed {
+            const op = if l.*.width == 8 { ops.SEXT8 } else if l.*.width == 16 { ops.SEXT16 } else { ops.SEXT32 }
+            return ir.add(f, b, NONE32, op, ops.T_I64, shifted, NONE32, NONE32)
+        }
+        const kept = ir.constant(f, b, NONE32, ops.T_I64, mask)
+        return ir.add(f, b, NONE32, ops.AND, ops.T_I64, shifted, kept, NONE32)
+    }
+    const s = f.*.session
+    const width = @intCast(usize, l.*.width)
+    const bytes = ir.alloc(s, @intCast(usize, span) * width, 8)
+    while k < span {
+        var part: usize = 0
+        while part < width {
+            bytes[@intCast(usize, k) * width + part] = @intCast(u8, (v[k] >> @intCast(u6, part * 8)) & 255)
+            part += 1
+        }
+        k += 1
+    }
+    const word = s.*.client.table(s.*.client.context, bytes, @intCast(usize, span), width)
+    // (Without a name: no byte of it is read.)
+    const sym = ir.addSym(f, bytes, 0, ir.SYM_EXTERNAL)
+    f.*.syms[sym].client = word
+    f.*.syms[sym].typeId = s.*.client.typeOf(s.*.client.context, ops.T_I64)
+    const base = ir.add(f, b, NONE32, ops.GADDR, ops.T_I64, sym, 0, NONE32)
+    const load = ir.add(f, b, NONE32, ops.LOAD, l.*.ty, base, offset, NONE32)
+    f.*.nodes[load].aux = ir.addMem(f, 0, @intCast(u8, simplify.trailingZeros(@intCast(u64, width))), @intCast(u8, width), if l.*.signed { ir.M_SIGNED } else { 0 }, ir.CLS_WORLD)
+    f.*.mems[f.*.nodes[load].aux].cls = alias.classOf(f, load)
+    return load
+}
+
+// Whether the span's values only say what the phis of one block are
+// (`looks`, per phi that differs, the phi's place among them in
+// `which`). Their number, or NONE32.
+fn valuesOnly(t: *Tree, table: [*]u32, span: u32, looks: [*]Lookup, which: [*]u32) -> u32 {
+    const f = t.*.f
+    const to = t.*.classTo[table[0]]
+    var k: u32 = 0
+    while k < span {
+        if t.*.classTo[table[k]] != to { return NONE32 }
+        k += 1
+    }
+    var count: u32 = 0
+    var place: u32 = 0
+    var at = f.*.blocks[to].first
+    while at != NONE32 && f.*.nodes[at].op == ops.PHI {
+        const first = ir.resolve(f, ir.phiArg(f, at, ir.findPred(f, to, t.*.classFrom[table[0]], t.*.classIndex[table[0]])))
+        var differs = false
+        var constant = true
+        k = 0
+        while k < span {
+            const v = ir.resolve(f, ir.phiArg(f, at, ir.findPred(f, to, t.*.classFrom[table[k]], t.*.classIndex[table[k]])))
+            if v != first { differs = true }
+            if f.*.nodes[v].op != ops.CONST { constant = false }
+            k += 1
+        }
+        if differs {
+            const ty = f.*.nodes[at].ty
+            if !constant || count == VARYING || (ty != ops.T_I64 && !ops.isFloat(ty)) { return NONE32 }
+            const l = &looks[count]
+            l.*.ty = ty
+            l.*.values = longs(f, span)
+            k = 0
+            while k < span {
+                l.*.values[k] = ir.constBits(f, ir.resolve(f, ir.phiArg(f, at, ir.findPred(f, to, t.*.classFrom[table[k]], t.*.classIndex[table[k]]))))
+                k += 1
+            }
+            if !made(f, l, span) { return NONE32 }
+            which[count] = place
+            count += 1
+        }
+        place += 1
+        at = f.*.nodes[at].next
+    }
+    return count
+}
+
 // The tree at `root`, made a switch, a bit test or a range test where
 // it is one. 1: done.
 fn convert(t: *Tree, root: u32, tables: bool) -> u32 {
@@ -341,9 +541,16 @@ fn convert(t: *Tree, root: u32, tables: bool) -> u32 {
     const SWITCH: u32 = 1
     const BITS: u32 = 2
     const RANGE: u32 = 3
+    const VALUES: u32 = 4
     var form: u32 = 0
+    var looks: [4]Lookup = undefined
+    var which: [4]u32 = undefined
+    var varying: u32 = 0
     if single {
         if t.*.count >= 2 { form = RANGE }
+    } else if places == 2 && runs >= LOOK_UP && span <= @intCast(u64, runs) * 8 && valuesOnly(t, table, @intCast(u32, span), &looks, &which) != NONE32 {
+        form = VALUES
+        varying = valuesOnly(t, table, @intCast(u32, span), &looks, &which)
     } else if tables && runs >= 5 && span <= @intCast(u64, runs) * 8 {
         form = SWITCH
     } else if places == 1 && span <= 64 && t.*.count >= 3 {
@@ -380,8 +587,22 @@ fn convert(t: *Tree, root: u32, tables: bool) -> u32 {
         }
         k += 1
     }
-    // The root's branch goes; x - lowest takes its place.
+    // The root's branch goes; x - lowest takes its place. (The inner
+    // blocks' constants stay, in the root: phis read them.)
     const old = f.*.blocks[root].last
+    k = 1
+    while k < t.*.count {
+        var at = f.*.blocks[t.*.blocks[k]].first
+        while at != NONE32 {
+            const next = f.*.nodes[at].next
+            if f.*.nodes[at].op == ops.CONST {
+                ir.unlink(f, at)
+                ir.insert(f, root, old, at)
+            }
+            at = next
+        }
+        k += 1
+    }
     const source = f.*.sources[old]
     cfg.removeEdge(f, root, 0)
     cfg.removeEdge(f, root, 1)
@@ -395,27 +616,50 @@ fn convert(t: *Tree, root: u32, tables: bool) -> u32 {
     }
     if form == SWITCH {
         const entries = @intCast(u32, span)
+        // (Each way out with values to bring has its block.)
+        const way = words(f, t.*.classCount)
+        k = 0
+        while k < t.*.classCount {
+            const to = t.*.classTo[k]
+            way[k] = if f.*.nodes[f.*.blocks[to].first].op == ops.PHI { wayBlock(t, k, arguments, pool) } else { NONE32 }
+            k += 1
+        }
         const start = ir.list(f, entries + 2)
         f.*.lists[start] = entries
-        f.*.lists[start + 1] = t.*.classTo[rest]
+        f.*.lists[start + 1] = if way[rest] != NONE32 { way[rest] } else { t.*.classTo[rest] }
         k = 0
         while k < entries {
-            f.*.lists[start + 2 + k] = t.*.classTo[table[k]]
+            f.*.lists[start + 2 + k] = if way[table[k]] != NONE32 { way[table[k]] } else { t.*.classTo[table[k]] }
             k += 1
         }
         const node = ir.add(f, root, NONE32, ops.SWITCH, ops.T_NONE, offset, NONE32, NONE32)
         f.*.nodes[node].aux = start
-        enter(t, root, 0, rest, arguments, pool)
         k = 0
-        while k < entries {
-            enter(t, root, k + 1, table[k], arguments, pool)
+        while k <= entries {
+            const class = if k == 0 { rest } else { table[k - 1] }
+            if way[class] == NONE32 { enter(t, root, k, class, arguments, pool) } else { const edge = ir.addPred(f, way[class], root, k) }
             k += 1
         }
     } else {
         const bound = ir.constant(f, root, NONE32, ops.T_I64, span)
         const inside = ir.add(f, root, NONE32, ops.ICMP, ops.T_I64, offset, bound, NONE32)
         f.*.nodes[inside].flags = ops.P_ULT
-        if form == RANGE {
+        if form == VALUES {
+            const bring = ir.newBlock(f)
+            const to = t.*.classTo[table[0]]
+            const branch = ir.add(f, root, NONE32, ops.BRIF, ops.T_NONE, inside, bring, t.*.classTo[rest])
+            const toBring = ir.addPred(f, bring, root, 0)
+            enter(t, root, 1, rest, arguments, pool)
+            // (What the first value brings, but for the phis that differ.)
+            k = 0
+            while k < varying {
+                const looked = lookUp(f, bring, offset, &looks[k], @intCast(u32, span))
+                pool[arguments[table[0]] + which[k]] = looked
+                k += 1
+            }
+            const jump = ir.add(f, bring, NONE32, ops.BR, ops.T_NONE, to, NONE32, NONE32)
+            enter(t, bring, 0, table[0], arguments, pool)
+        } else if form == RANGE {
             const branch = ir.add(f, root, NONE32, ops.BRIF, ops.T_NONE, inside, t.*.classTo[only], t.*.classTo[rest])
             enter(t, root, 0, only, arguments, pool)
             enter(t, root, 1, rest, arguments, pool)
@@ -462,7 +706,8 @@ pub fn run(f: *ir.Func) -> u32 {
     t.*.classTo = words(f, CLASSES)
     // (A bit test adds a block: they are never members.)
     const blocks = f.*.blockCount
-    t.*.member = words(f, blocks * 2)
+    var room = blocks * 2
+    t.*.member = words(f, room)
     const order = words(f, f.*.rpoCount)
     const count = f.*.rpoCount
     var k: u32 = 0
@@ -481,6 +726,17 @@ pub fn run(f: *ir.Func) -> u32 {
             const x = branchOn(f, b, &predicate, &constant)
             if x != NONE32 {
                 t.*.x = x
+                if f.*.blockCount > room {
+                    // (A jump table's ways made many blocks.)
+                    const wider = words(f, f.*.blockCount * 2)
+                    var m: u32 = 0
+                    while m < room {
+                        wider[m] = t.*.member[m]
+                        m += 1
+                    }
+                    t.*.member = wider
+                    room = f.*.blockCount * 2
+                }
                 changes += convert(t, b, tables)
             }
         }
