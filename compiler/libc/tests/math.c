@@ -240,7 +240,7 @@ static void values(void) {
         { "sin", 0x1p1000, -0x1.460b8ae1c886ep-3 }, { "sin", 1e22, -0x1.b453ab76bf397p-1 }, { "cos", 1e22, 0x1.0be2cef01c8f4p-1 }, { "tan", 1e22, -0x1.a0f79c1b6b257p+0 },
         { "cos", 0x1.6ac5b262ca1ffp+849, -0x1.14ae72e6ba22fp-61 }, { "sin", 0x1.6ac5b262ca1ffp+849, 1 },
         { "sin", 0x1.921fb54442d18p+1, 0x1.1a62633145c07p-53 }, { "cos", 0x1.921fb54442d18p+0, 0x1.1a62633145c07p-54 }, { "tan", 0x1.921fb54442d18p+0, 0x1.d02967c31cdb5p+53 }, { "cos", 0x1p-26, 0x1.fffffffffffffp-1 },
-        { "tgamma", 171, 0x1.4ab7864418639p+1019 }, { "tgamma", 0x1.573fae561f647p+7, 0x1.ffffffffffe51p+1023 }, { "tgamma", -170.5, -0x1.7d2374dfcda7ap-1022 }, { "tgamma", -180.5, -0.0 }, { "tgamma", 5, 24 }, { "tgamma", 0x1p-1074, INFINITY }, { "tgamma", 0.5, 0x1.c5bf891b4ef6bp+0 },
+        { "tgamma", 171, 0x1.4ab7864418639p+1019 }, { "tgamma", 0x1.573fae561f647p+7, 0x1.ffffffffffe51p+1023 }, { "tgamma", -170.5, -0x1.7d2374dfcda7ap-1022 }, { "tgamma", -180.5, -0.0 }, { "tgamma", -0x1.6dfffffffffffp+7, -0x0.0000000000006p-1022 }, { "tgamma", 5, 24 }, { "tgamma", 0x1p-1074, INFINITY }, { "tgamma", 0.5, 0x1.c5bf891b4ef6bp+0 },
         { "lgamma", 2, 0 }, { "lgamma", 1, 0 }, { "lgamma", 0x1p-1074, 0x1.74385446d71c3p+9 }, { "lgamma", -0.5, 0x1.43f89a3f0edd6p+0 }, { "lgamma", 100.5, 0x1.696f7f9481308p+8 }, { "lgamma", 0x1.754d9278b51a7p+1014, 0x1.fffffffffffffp+1023 }, { "lgamma", 0x1.754d9278b51a8p+1014, INFINITY }, { "lgamma", -INFINITY, INFINITY },
         { "tanh", 1e-300, 1e-300 }, { "asinh", -0.0, -0.0 }, { "sinh", -INFINITY, -INFINITY }, { "sinh", 710.4758600739439, 0x1.ffffffffffd3bp+1023 }, { "acosh", 1, 0 }, { "acosh", 1e308, 0x1.62f1d6695e8ecp+9 }, { "atanh", -1, -INFINITY },
     };
