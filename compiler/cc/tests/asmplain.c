@@ -12,7 +12,7 @@ static jmp_buf out;
 static void onTrap(int number, siginfo_t *info, void *context) {
     caught++;
     if (steps) ((ucontext_t *)context)->uc_mcontext.gregs[REG_RIP] += 2;
-    else siglongjmp(out, 1);
+    else longjmp(out, 1);
 }
 N int at(const int *p, unsigned n, unsigned i) {
     if (i >= n) __builtin_trap();
@@ -59,9 +59,9 @@ int main(void) {
     int p[4] = { 5, 6, 7, 8 }, flag = 0;
     float f[3] = { 1, 2, 3.5f };
     printf("%d %d %d\n", at(p, 4, 3), sum(p, 4, 4), never(9));
-    if (!sigsetjmp(out, 1)) printf("%d\n", at(p, 4, 4)); else puts("trapped");
-    if (!sigsetjmp(out, 1)) printf("%d\n", sum(p, 3, 4)); else puts("trapped");
-    if (!sigsetjmp(out, 1)) printf("%d\n", never(-1)); else puts("trapped");
+    if (!setjmp(out)) printf("%d\n", at(p, 4, 4)); else puts("trapped");
+    if (!setjmp(out)) printf("%d\n", sum(p, 3, 4)); else puts("trapped");
+    if (!setjmp(out)) printf("%d\n", never(-1)); else puts("trapped");
     steps = 1;
     printf("%d %d\n", over(4), caught);
     printf("%d %d %g\n", spins(&flag, 7), flag, halves(f, 3));
