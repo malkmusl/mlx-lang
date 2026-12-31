@@ -222,4 +222,22 @@ echo "ok   one bit is asked by bt where the register has every bit the count can
 for name in c_two_cold c_loop_cold c_one_way c_result; do hasnot "$name" '@(r12|r13|r14|r15)'; done
 for register in rbx r12 r13; do has c_loop_usual "@$register"; done
 echo "ok   values over a call on a way seldom taken are stored round the call, not kept in registers the function saves"
+# What the front end wrote, no pass over it: a value that is zero above
+# bit 31 asks its operand for the lower half alone, so an operation that
+# changes nothing (| 0) is not the operand's eight bytes in memory.
+cat > "$work/halves.c" << 'EOF'
+int printf(const char *, ...);
+__attribute__((noinline)) unsigned long word(unsigned long s, unsigned long b) { return s + ((unsigned long)(unsigned)b | 0ul); }
+__attribute__((noinline)) unsigned long place(unsigned long s, unsigned long *b) { return s * 3 + ((unsigned long)(unsigned)*b ^ 0ul); }
+__attribute__((noinline)) int less(unsigned long s, unsigned long *b) { return s < ((unsigned long)(unsigned)*b + 0ul); }
+int main(void) {
+    unsigned long b = 0xABCDEF0180000003ul;
+    printf("%lx %lx %d\n", word(1, b), place(2, &b), less(0x80000003ul, &b));
+    return 0;
+}
+EOF
+MLX_FX=2 MLX_FX_BACKEND=x86 MLX_FX_PASSES=none "$cc" -O2 -o "$work/halves" "$work/halves.c" || fail "halves.c does not compile without passes"
+"$work/halves" > "$work/halves.out"
+[[ $(cat "$work/halves.out") == "80000004 80000009 0" ]] || fail "a word's upper half comes back behind | 0: $(cat "$work/halves.out")"
+echo "ok   without passes: what is zero above bit 31 is not read whole from memory behind an operation that changes nothing"
 echo "check_fx_select: all passed"
