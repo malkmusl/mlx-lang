@@ -625,6 +625,79 @@ class Gen:
             self.emit(f'asm volatile("" : "+r"({v.name}));')
         else: self.emit('touch();')
 
+    def weave(self):
+        """Few variables handed round through loops in loops: the phis of
+        one header read what comes out of another."""
+        if self.weight > 60: return self.assign()
+        r = self.r
+        self.cost += self.weight * 200
+        types = [self.pick(['i64', 'u64', 'i32', 'i32', 'u32', 'i16', 'u8'])] * 5 if self.chance(0.6) else [self.pick(INTS) for _ in range(5)]
+        types = [t if t in BITS and BITS[t] <= 64 else 'i64' for t in types]
+        ws = [self.name('w') for _ in types]
+        of = dict(zip(ws, types))
+        out = self.name('L'); fuel = self.name('fuel')
+        tables = [v for v in self.vars() if v.kind == 'array' and v.type in INTS and not v.volatile and v.length & (v.length - 1) == 0]
+        writable = [v for v in tables if not v.const and (not self.nowrite or v in self.globals)]
+        called = self.chance(0.4)
+        # (Declared apart: a goto may not pass an initialization.)
+        self.emit(f'{{ i32 {fuel} = {r.randint(5, 150)}; ' + ' '.join(f'{t} {w} = {self.leaf(t)};' for w, t in of.items()))
+        if called: self.emit(f'turns = {r.randint(5, 150)};')
+        burn = f'if (burn()) goto {out};' if called else f'if (--{fuel} < 0) goto {out};'
+        def cond():
+            a, b = r.choice(ws), r.choice(ws)
+            k = r.randrange(6)
+            if k == 0: return a
+            if k == 1: return f'!{a}'
+            if k == 2: return f'({a} & {r.choice([1, 2, 3, 4, 8, 16])})'
+            if k == 3: return f'{a} {r.choice(["<", ">", "==", "!=", "<=", ">="])} {r.choice([0, 1, 2, 3, 7, 10, 100])}'
+            return f'({of[a]}){a} {r.choice(["<", ">", "==", "!=", "<=", ">="])} ({of[a]}){b}'
+        def step():
+            a, b, c = r.choice(ws), r.choice(ws), r.choice(ws)
+            k = r.randrange(14)
+            t = of[a]
+            if k < 3: return f'{a} = {b};'
+            if k == 3: return f'{a}--;'
+            if k == 4: return f'{a}++;'
+            if k == 5: return f'{a} = {b} {r.choice(["+", "-"])} {r.choice([1, 1, 2, 3, 8])};'
+            if k == 6: return f'{a} = {b} {r.choice(["+", "-", "^", "&", "|", "*"])} {c};'
+            if k == 7: return f'{a} = {b} >> {r.randint(1, 7)};'
+            if k == 8: return f'{a} = {cond()} ? {b} : {c};'
+            if k == 9: return f'{a} = {b} / {r.choice([2, 3, 5, 16])};'
+            if k == 10: return f'{{ {t} x = {a}; {a} = {b}; {b} = x; }}'
+            if k == 11: return f'{a} = {b} & {r.choice([1, 3, 7, 15, 31])};'
+            if k == 12 and tables:
+                v = r.choice(tables); return f'{a} = {v.name}[{b} & {v.length - 1}];'
+            if k == 13 and writable:
+                v = r.choice(writable); return f'{v.name}[{b} & {v.length - 1}] = {c};'
+            return f'{a} += {b};'
+        def body(depth, loop):
+            for _ in range(r.randint(1, 4)):
+                k = r.random()
+                if k < 0.55 or depth > 4: self.emit(step())
+                elif k < 0.70:
+                    self.emit(f'if ({cond()}) {{'); self.indent += 1; body(depth + 1, loop); self.indent -= 1
+                    if r.random() < 0.4: self.emit('} else {'); self.indent += 1; body(depth + 1, loop); self.indent -= 1
+                    self.emit('}')
+                elif k < 0.80 and loop: self.emit(f'if ({cond()}) {r.choice(["break", "break", "continue"])};')
+                else:
+                    shape = r.randrange(5)
+                    self.emit(f'while ({cond()}) {{' if shape < 2 else 'for (;;) {' if shape == 2 else 'do {' if shape == 3 else f'while ({cond()} && {cond()}) {{')
+                    self.indent += 1
+                    self.emit(burn)
+                    if shape == 2 and r.random() < 0.8: self.emit(step()); self.emit(f'if ({cond()}) break;')
+                    body(depth + 1, True)
+                    self.indent -= 1
+                    self.emit(f'}} while ({cond()});' if shape == 3 else '}')
+        self.indent += 1
+        body(0, False); body(0, False)
+        self.indent -= 1
+        self.emit(f'{out}:;')
+        g = [(p, t) for p, t in self.places(INTS, write=True)]
+        if g:
+            p, t = self.pick(g)
+            self.emit(f'{p} = ({t})({" ^ ".join(f"(u64){w} * {2 * i + 3}" for i, w in enumerate(ws))});')
+        self.emit('}')
+
     def setjmp(self):
         if self.nowrite or self.weight > 100: return self.assign()
         self.uses_setjmp = True
@@ -660,7 +733,8 @@ class Gen:
             if self.chance(0.5): self.emit('} else {'); self.block(self.r.randint(1, 3))
             self.emit('}')
         elif x < 0.74: self.loop()
-        elif x < 0.77: self.sweep()
+        elif x < 0.76: self.sweep()
+        elif x < 0.775: self.weave()
         elif x < 0.785: self.bytes()
         elif x < 0.80: self.chain()
         elif x < 0.84: self.switch()
@@ -751,11 +825,11 @@ class Gen:
             self.out.append(f'extern {t} {n}{dims};')
         self.out.append('#if PART != 2')
         for t, n, dims, init in gs: self.out.append(f'{t} {n}{dims}' + (f' = {init}' if init else '') + ';')
-        self.out.append('int touched;')
+        self.out.append('int touched; i32 turns;')
         self.out.append('#endif')
-        self.out.append('extern int touched; void touch(); void jump(jmp_buf* where, int value);')
+        self.out.append('extern int touched; extern i32 turns; bool burn(); void touch(); void jump(jmp_buf* where, int value);')
         for t in INTS: self.out.append(f'void poke_{t}({t}* p, {t} v);')
-        self.out.append('#if PART != 1\nNOINLINE void touch() { touched++; }\nNOINLINE void jump(jmp_buf* where, int value) { touched += value; longjmp(*where, value); }')
+        self.out.append('#if PART != 1\nNOINLINE void touch() { touched++; }\nNOINLINE bool burn() { return --turns < 0; }\nNOINLINE void jump(jmp_buf* where, int value) { touched += value; longjmp(*where, value); }')
         for t in INTS: self.out.append(f'NOINLINE void poke_{t}({t}* p, {t} v) {{ *p = ({t})(*p + v); }}')
         self.out.append('#endif')
         self.variadic()
