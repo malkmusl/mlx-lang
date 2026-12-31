@@ -315,9 +315,9 @@ block behind the thread pointer, not glibc's, so Python never runs in them:
 their bodies are the library's own exports, while Python's threads (glibc
 threads, foreign to mlxlibc) take its mutexes and condition variables.
 `tools/mlxlibc_check.c` is the C side: linked against libmlxc and against
-glibc, the two programs print the same 153 lines; the glibc-linked one run
+glibc, the two programs print the same 159 lines; the glibc-linked one run
 under `libmlxc.so.1` as loader (no glibc in the process) prints the same
-162 lines as under glibc, the dlfcn section on an Mlx plugin and the
+168 lines as under glibc, the dlfcn section on an Mlx plugin and the
 program's `__thread` variables included; linked with libmlxc as its
 `PT_INTERP` it runs on its own; the system's echo, env, cat and sh run
 under the loader; and a C program crashing under it (a store through
