@@ -12,6 +12,7 @@
 //   - snprintf: %d to %x with flags, widths and precisions, %s and %c, %e %f
 //     %g of doubles and long doubles of any size, of short decimals, of
 //     whole numbers and of the middles where rounding turns;
+//   - vsnprintf with any patterns at all, %n and texts without an end too;
 //   - gmtime_r: a time of each day of 4000 years, any time, the first and
 //     the last there are;
 //   - streams: any calls that write (and read between), every buffering.
@@ -20,6 +21,7 @@
 //
 // Prints one line and exits 0; else says the first differences and exits 1.
 #define _GNU_SOURCE
+#undef _FORTIFY_SOURCE // (glibc would refuse a %n)
 #include <dlfcn.h>
 #include <errno.h>
 #include <fenv.h>
@@ -31,6 +33,8 @@
 #include <time.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <stdarg.h>
+#include <sys/mman.h>
 
 typedef uint64_t u64;
 static u64 state = 88172645463325252ull;
@@ -47,6 +51,7 @@ static unsigned long (*o_strtoul)(const char *, char **, int);
 static int (*o_atoi)(const char *);
 static int (*o_snprintf)(char *, size_t, const char *, ...);
 static int *(*o_errno)(void);
+static int (*o_vsnprintf)(char *, size_t, const char *, va_list);
 static int (*o_sscanf)(const char *, const char *, ...);
 static struct tm *(*o_gmtime_r)(const time_t *, struct tm *);
 static unsigned long checks, wrong;
@@ -112,7 +117,7 @@ static void numbers(long count) {
         // long doubles, by way of scanf
         if (i % 32 == 0) {
             at = 1; t[0] = '1' + below(9); t[at++] = '.'; for (int k = below(30); k >= 0; k--) t[at++] = '0' + below(10);
-            sprintf(t + at, "e%d", below(4) ? (int)below(120) - (below(2) ? 4990 : 60) : (int)below(9900) - 4950);
+            sprintf(t + at, "e%d", below(4) ? below(2) ? (int)below(24) - 4954 : (int)below(120) - 60 : (int)below(9900) - 4950);
             long double l1 = 0, l2 = 0; char p[80], q[80]; sscanf(t, "%Lf", &l1); o_sscanf(t, "%Lf", &l2); checks++;
             if (memcmp(&l1, &l2, 10)) { snprintf(p, 80, "%La", l2); snprintf(q, 80, "%La", l1); bad("sscanf %Lf", t, p, q); }
         }
@@ -194,6 +199,48 @@ static void printed(long count) {
     for (int e = -1074; e < 1024; e++) for (int p = 0; p < 20; p += 1 + (p > 3) * 4) { snprintf(f, sizeof f, "%%.%de", p); SAME(f, ldexp(1, e)); SAME(f, nextafter(ldexp(1, e), 0)); snprintf(f, sizeof f, "%%.%dg", p); SAME(f, ldexp(1, e)); }
     for (int e = -323; e < 309; e++) for (int p = 0; p < 20; p++) { char t[20]; sprintf(t, "1e%d", e); double d = strtod(t, 0); snprintf(f, sizeof f, "%%.%dg", p); SAME(f, d); SAME(f, nextafter(d, 0)); SAME(f, nextafter(d, INFINITY)); snprintf(f, sizeof f, "%%.%de", p); SAME(f, d * 9.5); }
 }
+// Any pattern: conversions with any flags, widths, precisions and sizes and
+// text between them, the arguments in a va_list written by hand (in the
+// registers' areas, on the stack, long doubles aligned), texts without an
+// end where a precision bounds them, right before a page nobody may read.
+struct list { unsigned whole, real; void *stack, *area; };
+static unsigned long area[22], stack[64]; static int inWhole, inReal, onStack; static char *border;
+static void pass(unsigned long w) { if (inWhole < 6) area[inWhole++] = w; else stack[onStack++] = w; }
+static void passReal(double d) { unsigned long w; memcpy(&w, &d, 8); if (inReal < 8) area[6 + 2 * inReal++] = w; else stack[onStack++] = w; }
+static void passLong(long double d) { onStack += onStack & 1; memset(stack + onStack, 0, 16); memcpy(stack + onStack, &d, 10); onStack += 2; }
+static unsigned long whole64(void) { int k = below(64); switch (below(5)) { case 0: return below(100); case 1: return -(long)below(100); case 2: return rnd() >> k; case 3: return 1ul << k; default: return (1ul << k) - 1; } }
+static double real64(void) { switch (below(6)) { case 0: return below(1000) / 8.0; case 1: { unsigned long w = rnd(); double d; memcpy(&d, &w, 8); return d; } case 2: return 0.0; case 3: return -(double)below(100000) / 1000; case 4: return below(3) ? INFINITY : -0.0; default: return (double)rnd(); } }
+static void patterns(long count) {
+    static const char *sizes[] = { "hh", "h", "", "l", "ll", "z", "j", "t", "q" }, *texts[] = { "", "x", "some text", "a longer text that has more than thirty two bytes in it", 0 };
+    static char x[8000], y[8000]; static long stored[8]; long first[8];
+    border = mmap(0, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); munmap(border + 4096, 4096); memset(border, 'q', 4096); border += 4096;
+    for (long i = 0; i < count; i++) {
+        char t[400], *p = t; int stores = 0, conversions = 1 + below(5);
+        inWhole = below(2) ? below(6) : 0; inReal = below(3) ? 0 : below(9); onStack = 0;
+        struct list a = { inWhole * 8, 48 + inReal * 16, stack, area }, b = a;
+        while (conversions--) {
+            for (int k = below(4); k; k--) *p++ = below(9) ? 'a' + below(26) : 128 + below(100);
+            *p++ = '%'; if (below(12) == 0) { *p++ = '%'; continue; }
+            if (below(20) == 0 && stores < 8) { p += sprintf(p, "%sn", sizes[below(6)]); pass((unsigned long)&stored[stores++]); continue; }
+            for (int k = below(4); k; k--) *p++ = "-+ #0"[below(5)];
+            int precision = -1; unsigned long high = rnd() << 32; // (an int's upper half is anything)
+            if (below(3) == 0) { if (below(4) == 0) { *p++ = '*'; pass((unsigned)((int)below(60) - 30) | high); } else p += sprintf(p, "%d", (int)below(40) + 1); }
+            if (below(3) == 0) { *p++ = '.'; int how = below(24); precision = how < 6 ? (int)below(40) - 8 : how < 9 ? 0 : (int)below(40); if (how < 6) { *p++ = '*'; pass((unsigned)precision | high); } else if (how >= 9) p += sprintf(p, "%d", precision); }
+            switch (below(9)) {
+            case 0: case 1: case 2: p += sprintf(p, "%s%c", sizes[below(9)], "diuxXo"[below(6)]); pass(whole64()); break;
+            case 3: *p++ = 'c'; pass(whole64()); break;
+            case 4: case 5: *p++ = 's'; pass((unsigned long)(precision >= 0 && below(2) ? border - precision : texts[below(5)])); break;
+            case 6: *p++ = 'p'; pass(below(5) ? whole64() : 0); break;
+            case 7: *p++ = "fFeEgGaA"[below(8)]; passReal(real64()); break;
+            case 8: *p++ = 'L'; *p++ = "fFeEgG"[below(6)]; passLong(below(2) ? real64() : (long double)rnd() / 3); break;
+            }
+        }
+        *p = 0; size_t size = below(4) ? sizeof x : below(60); memset(x, '?', 100); memset(y, '?', 100);
+        memset(stored, 85, sizeof stored); int n1 = vsnprintf(x, size, t, *(va_list *)&a); memcpy(first, stored, sizeof first);
+        memset(stored, 85, sizeof stored); int n2 = o_vsnprintf(y, size, t, *(va_list *)&b); checks++;
+        if (n1 != n2 || memcmp(x, y, size ? strnlen(x, size) + 1 : 1) || memcmp(first, stored, sizeof first) || a.whole != b.whole || a.real != b.real || a.stack != b.stack) { y[400] = x[400] = 0; bad("vsnprintf", t, y, x); }
+    }
+}
 static void when(long at) {
     struct tm a, b; memset(&a, 0, sizeof a); memset(&b, 0, sizeof b);
     struct tm *x = gmtime_r(&at, &a), *y = o_gmtime_r(&at, &b); checks++;
@@ -264,10 +311,10 @@ int main(int n, char **v) {
     if (n < 2) return 2;
     void *l = dlopen(v[1], RTLD_NOW | RTLD_LOCAL);
     if (!l) { printf("%s\n", dlerror()); return 2; }
-    o_strtod = dlsym(l, "strtod"); o_strtof = dlsym(l, "strtof"); o_strtol = dlsym(l, "strtol"); o_strtoul = dlsym(l, "strtoul"); o_atoi = dlsym(l, "atoi"); o_snprintf = dlsym(l, "snprintf"); o_errno = dlsym(l, "__errno_location"); o_sscanf = dlsym(l, "sscanf"); o_gmtime_r = dlsym(l, "gmtime_r");
+    o_strtod = dlsym(l, "strtod"); o_strtof = dlsym(l, "strtof"); o_strtol = dlsym(l, "strtol"); o_strtoul = dlsym(l, "strtoul"); o_atoi = dlsym(l, "atoi"); o_snprintf = dlsym(l, "snprintf"); o_errno = dlsym(l, "__errno_location"); o_vsnprintf = dlsym(l, "vsnprintf"); o_sscanf = dlsym(l, "sscanf"); o_gmtime_r = dlsym(l, "gmtime_r");
     long count = n > 2 ? atol(v[2]) : 100000;
     if (n > 3) state ^= strtoull(v[3], 0, 0) * 0x9E3779B97F4A7C15ull;
-    numbers(count); wholes(count); printed(count); times(count); streams(l, count / 40);
+    numbers(count); wholes(count); printed(count); patterns(count); times(count); streams(l, count / 40);
     if (wrong) { printf("FAIL numbers and text: %lu of %lu checks\n", wrong, checks); return 1; }
     printf("ok   numbers and text: %lu checks as glibc's\n", checks);
     return 0;
