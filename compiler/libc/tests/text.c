@@ -47,6 +47,7 @@ static unsigned long (*o_strtoul)(const char *, char **, int);
 static int (*o_atoi)(const char *);
 static int (*o_snprintf)(char *, size_t, const char *, ...);
 static int *(*o_errno)(void);
+static int (*o_sscanf)(const char *, const char *, ...);
 static struct tm *(*o_gmtime_r)(const time_t *, struct tm *);
 static unsigned long checks, wrong;
 
@@ -108,10 +109,19 @@ static void numbers(long count) {
         // hexadecimal: any bits, or ones with a few others at a rounding place, from the ends of both ranges
         unsigned long bits = below(3) ? rnd() >> below(64) : (~0ul << below(64)) ^ (1ul << below(64)), tail = below(2) ? 0 : rnd() >> below(64); static const int ends[] = { -1074, -149, 1024, 127 };
         hexadecimal(t, bits ? bits : 1, below(20), tail, below(2) ? ends[below(4)] - (int)below(90) + 10 : (int)below(2400) - 1300);
+        // long doubles, by way of scanf
+        if (i % 32 == 0) {
+            at = 1; t[0] = '1' + below(9); t[at++] = '.'; for (int k = below(30); k >= 0; k--) t[at++] = '0' + below(10);
+            sprintf(t + at, "e%d", below(4) ? (int)below(120) - (below(2) ? 4990 : 60) : (int)below(9900) - 4950);
+            long double l1 = 0, l2 = 0; char p[80], q[80]; sscanf(t, "%Lf", &l1); o_sscanf(t, "%Lf", &l2); checks++;
+            if (memcmp(&l1, &l2, 10)) { snprintf(p, 80, "%La", l2); snprintf(q, 80, "%La", l1); bad("sscanf %Lf", t, p, q); }
+        }
         // the middle between two doubles (floats), in full and moved a little
-        double low = i & 1 ? fabs(d) : (double)fabsf((float)d); if (!(low > 0 && low < 1e300)) continue;
+        double low = i & 1 ? fabs(d) : (double)fabsf((float)d);
+        if (i % 32 == 1) { unsigned long few = rnd() >> (9 + below(4)); memcpy(&low, &few, 8); } // (the most digits: near and below the least normal double)
+        if (!(low > 0 && low < 1e300)) continue;
         double high = i & 1 ? nextafter(low, INFINITY) : (double)nextafterf((float)low, INFINITY);
-        if (i % 16 == 0 || (low > 1e-20 && low < 1e40)) {
+        if (i % 16 < 2 || (low > 1e-20 && low < 1e40)) {
             // the number itself in full: exact, no ERANGE below the normal numbers either
             snprintf(t, sizeof t, "%.*e", 1100, low); number(t);
             long double middle = ((long double)low + high) / 2;
@@ -254,7 +264,7 @@ int main(int n, char **v) {
     if (n < 2) return 2;
     void *l = dlopen(v[1], RTLD_NOW | RTLD_LOCAL);
     if (!l) { printf("%s\n", dlerror()); return 2; }
-    o_strtod = dlsym(l, "strtod"); o_strtof = dlsym(l, "strtof"); o_strtol = dlsym(l, "strtol"); o_strtoul = dlsym(l, "strtoul"); o_atoi = dlsym(l, "atoi"); o_snprintf = dlsym(l, "snprintf"); o_errno = dlsym(l, "__errno_location"); o_gmtime_r = dlsym(l, "gmtime_r");
+    o_strtod = dlsym(l, "strtod"); o_strtof = dlsym(l, "strtof"); o_strtol = dlsym(l, "strtol"); o_strtoul = dlsym(l, "strtoul"); o_atoi = dlsym(l, "atoi"); o_snprintf = dlsym(l, "snprintf"); o_errno = dlsym(l, "__errno_location"); o_sscanf = dlsym(l, "sscanf"); o_gmtime_r = dlsym(l, "gmtime_r");
     long count = n > 2 ? atol(v[2]) : 100000;
     if (n > 3) state ^= strtoull(v[3], 0, 0) * 0x9E3779B97F4A7C15ull;
     numbers(count); wholes(count); printed(count); times(count); streams(l, count / 40);
