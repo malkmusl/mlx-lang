@@ -228,7 +228,7 @@
 # step that records again lowers a bound but never raises it (a step's
 # records had raised the -smp 1 call's from step 1's 4,130 to 4,186). A
 # raise is the plan's decision, written into the file by hand with it.
-# (Three times so far. With step 12: the -smp 1 interrupt's bound, 10,522 to
+# (Four times so far. With step 12: the -smp 1 interrupt's bound, 10,522 to
 # 11,400, the recorded median and 1%; a tick's switch keeps the ready
 # queue and the lines of the waits, which a round over the table did
 # not have to (SMART-THREADS.md's "K2c as built" says what was
@@ -239,8 +239,10 @@
 # the record after phase C, 31 December 2026: the calls' at both
 # processor counts and the -smp 1 interrupt's and the -smp 4
 # quiet_entries'; the coreutils gather their output since 07297c20f, so
-# the workload makes one call for 45 before, the dear ones. The file's
-# last line says what was measured.)
+# the workload makes one call for 45 before, the dear ones. And with the
+# record under the fast code generator, the same day: the -smp 4
+# quiet_entries' once more, the programs taking half the page faults. The
+# file's last lines say what was measured.)
 # --runs N runs the phases 0 to N - 1 (5; a run takes about 22 s at -smp 1
 # and 35 s at -smp 4).
 #
