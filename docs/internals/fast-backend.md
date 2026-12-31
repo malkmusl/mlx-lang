@@ -438,6 +438,13 @@ operand when the second is a NaN). Everything is plain x86-64.
   the others are not cleared there, as an operation on packed floats does
   not care what the unread lanes hold (it may set the exception flags for
   them, as clang's and g++'s code does).
+- **Rows over a join.** Four stores whose values are phis of the stores'
+  own block (a struct filled in one of two arms), read by nobody else,
+  become one phi of 128 bits (`joined`): each of up to four arms makes
+  its row at its end, by the same rules or from its scalars side by
+  side, when that costs no more than the stores and moves that go. An
+  arm that may go elsewhere too, and a phi that is its own operand, keep
+  the scalars.
 - **The bytes somebody reads.** Before its other rules `vector` asks
   which bytes of every value of 128 bits have a reader (`unread`: from
   the readers back to the values, over phis, until nothing changes). An
@@ -467,7 +474,8 @@ stay as they are written, `pairs.c` the one for structs of two and four
 fields and merged stores, `vectorlanes.c` for vectors read and written
 lane by lane, `flippedfloats.c` for signs.
 
-Not built: reductions (a row added up), rows over more than one block, anything beyond SSE2.
+Not built: reductions (a row added up), four scalars carried around a
+loop as one row, anything beyond SSE2.
 
 ## Not built yet
 

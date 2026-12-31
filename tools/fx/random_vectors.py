@@ -122,6 +122,42 @@ def body(f, count):
             f.v, f.k = keep, words
             f.e('}')
         else: step(f)
+def arms(f, at):
+    # Four fields filled in one of two or three arms, or turn by turn in
+    # a loop, then written side by side.
+    ty = R.choice(['float', 'float', 'int'])
+    names = ['g%d_%d' % (at, j) for j in range(4)]
+    seen = ['(%s)%s' % (ty, w) for w in ('i', 'k', 'm', '(m - k)')]
+    print('    { const %s *s = (const %s *)(q + %d); %s %s;' % (ty, ty, 256 if ty == 'float' else 320, ty, ', '.join('%s = %s' % (n, R.choice(seen)) for n in names)))
+    def fill(own):
+        how = R.random()
+        first = R.randrange(5)
+        a, b = R.choice(seen), R.choice(seen)
+        for j, n in enumerate(names):
+            if R.random() < 0.08: continue
+            o = R.choice(['+', '-', '*'])
+            if how < 0.3: t = 's[%d]' % (first + j if R.random() < 0.95 else R.randrange(8))
+            elif how < 0.6: t = 's[%d] %s %s' % (first + j, '+*-'[first % 3], a)
+            elif how < 0.7: t = R.choice(['0', '1', '-3'])
+            elif how < 0.85 and own: t = '%s %s %s' % (n, '+-'[first % 2], R.choice([a, 's[%d]' % (first + j)]))
+            else: t = '%s %s %s' % (R.choice(seen), o, R.choice([b, 's[%d]' % R.randrange(8)]))
+            print('        %s = %s;' % (n, t))
+    if R.random() < 0.25:
+        print('      for (int t = 0; t < (k & 3) + 1; t++) {')
+        fill(True)
+        print('      }')
+    else:
+        print('      if (%s & 1) {' % R.choice(f.k))
+        fill(False)
+        if R.random() < 0.3:
+            print('      } else if (%s & 2) {' % R.choice(f.k))
+            fill(False)
+        if R.random() < 0.8:
+            print('      } else {')
+            fill(False)
+        print('      }')
+    if R.random() < 0.15: print('      if (%s & 4) %s = %s;' % (R.choice(f.k), names[0], names[3]))
+    print('      %s *d = (%s *)(q + %d); %s }' % (ty, ty, at * 16, ' '.join('d[%d] = %s;' % (j, n) for j, n in enumerate(names))))
 functions = 24
 for index in range(functions):
     f = F('f%d' % index)
@@ -140,11 +176,12 @@ for index in range(functions):
             ty, n, el = R.choice(LANES)
             w = 16 // n
             for j in range(n): print('    { %s e = ((%s)%s)[%d]; memcpy(q + %d, &e, %d); }' % (el, ty, x, j, o * 16 + j * w, w))
+    if R.random() < 0.5: arms(f, 3)
     print('}')
 print('int main(void) {')
 print('    unsigned s = %d;' % R.randrange(1, 10**6))
 print('    for (int i = 0; i < 512; i++) { s = s * 1103515245u + 12345u; in[i] = i % 7 < 2 ? 0 : i % 11 == 0 ? 255 : s >> 16; }')
 for index in range(functions):
-    print('    for (int i = 0; i < 6; i++) { memset(out, 0, 64); f%d(in + i * 48, out, i * 3, i + 1); add(out, 64); }' % index)
+    print('    for (int i = 0; i < 6; i++) { memset(out, 0, 64); for (int j = 0; j < 8; j++) { int v = (i * j + s + j) & 255; float w = (float)v; memcpy(out + 256 + j * 4, &w, 4); memcpy(out + 320 + j * 4, &v, 4); } f%d(in + i * 48, out, i * 3, i + 1); add(out, 64); }' % index)
     print('    printf("f%d %%016llx\\n", sum);' % index)
 print('    return 0;\n}')
