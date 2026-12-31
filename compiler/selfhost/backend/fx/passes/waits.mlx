@@ -1,0 +1,206 @@
+// waits: the loads a loop of an Mlx function waits on.
+//
+// Mlx has no word for "another writes here" on a plain load, and the old
+// back end never kept a loaded value over a loop's turn, so programs
+// wait on memory by reading it in a loop: a ring another process fills,
+// a word a device writes. A load moved in front of such a loop, or
+// numbered as one before it, would never see the change.
+//
+// A loop can only be such a wait when nothing in it could already have
+// changed memory for the passes (a call, a fence, the spin-wait hint, an
+// atomic that writes: those end every load's life anyway), and what it
+// waits on decides a branch by itself: a comparison no part of which
+// comes from a loop's own counting. `while i < list.*.length` counts:
+// its load may go before the loop. `while word.* == 0` and the first
+// half of `while word.* == 0 && tries < 100` do not: their loads become
+// relaxed atomic loads, which every pass leaves where and as often as
+// they stand.
+//
+// Runs once, before anything numbers, moves or forwards a load; an
+// object of the frame whose address is nowhere else is not another's to
+// write, its loads stay as they are.
+const ir = @import("../ir.mlx")
+const ops = @import("../ops.mlx")
+const cfg = @import("../cfg.mlx")
+const alias = @import("../alias.mlx")
+const client = @import("../client.mlx")
+const loops = @import("./loops.mlx")
+
+const NONE32: u32 = 0xFFFFFFFF
+// The loads of one comparison, and how deep it is looked through.
+const LOADS: u32 = 16
+const DEPTH: u32 = 48
+
+const Waits = struct {
+    f: *ir.Func
+    forest: *cfg.Loops
+    loop: u32
+    // Per node: the walk that saw it last.
+    seen: [*]u32
+    walk: u32
+    nodes: u32
+    loads: [*]u32
+    loadCount: u32
+    all: *loops.Bodies
+    changes: u32
+}
+
+fn ordered(f: *ir.Func, id: u32) -> bool {
+    const n = &f.*.nodes[id]
+    if n.*.op == ops.OBJLIVE || n.*.op == ops.OBJDEAD { return false }
+    if n.*.op == ops.OPAQUE && n.*.flags & ops.OPQ_PURE != 0 { return false }
+    const effects = ops.effects(ir.opInfo(f, n.*.op))
+    return effects & ops.E_ORDERED != 0 && effects & ops.E_WRITE != 0
+}
+
+// Whether the loop's nodes write class cls.
+fn written(w: *Waits, cls: u32) -> bool {
+    const f = w.*.f
+    var k: u32 = 0
+    while k < w.*.all.*.count[w.*.loop] {
+        var at = f.*.blocks[w.*.all.*.blocks[w.*.all.*.first[w.*.loop] + k]].first
+        while at != NONE32 {
+            if ops.effects(ir.opInfo(f, f.*.nodes[at].op)) & ops.E_WRITE != 0 && alias.mayWrite(f, at, cls) { return true }
+            at = f.*.nodes[at].next
+        }
+        k += 1
+    }
+    return false
+}
+
+// Whether `value` comes from the loop's own counting; its loads go into
+// the list.
+fn counts(w: *Waits, value: u32, depth: u32) -> bool {
+    const f = w.*.f
+    if value == NONE32 { return false }
+    const v = ir.resolve(f, value)
+    if v >= w.*.nodes || w.*.seen[v] == w.*.walk || depth > DEPTH { return false }
+    w.*.seen[v] = w.*.walk
+    const n = &f.*.nodes[v]
+    if n.*.block == NONE32 || !loops.inLoop(f, w.*.forest, n.*.block, w.*.loop) { return false }
+    if n.*.op == ops.PHI {
+        const own = f.*.blocks[n.*.block].loop
+        if own != NONE32 && w.*.forest.*.header[own] == n.*.block { return true }
+    }
+    if n.*.op == ops.MREAD { return true }
+    if n.*.op == ops.LOAD {
+        const cls = alias.classOf(f, v)
+        if cls == ir.CLS_WORLD {
+            if w.*.loadCount < LOADS {
+                w.*.loads[w.*.loadCount] = v
+                w.*.loadCount += 1
+            }
+        } else if cls != ir.CLS_CONST && written(w, cls) {
+            return true
+        }
+    }
+    const operands = ir.valueCount(f, v)
+    var result = false
+    var k: u32 = 0
+    while k < operands {
+        if counts(w, ir.value(f, v, k), depth + 1) { result = true }
+        k += 1
+    }
+    return result
+}
+
+// The load as a relaxed atomic one.
+fn keep(w: *Waits, id: u32) -> void {
+    const f = w.*.f
+    const n = &f.*.nodes[id]
+    if n.*.op != ops.LOAD || n.*.b != NONE32 || f.*.mems[n.*.aux].bytes > 8 { return }
+    if !loops.spend(f.*.session) { return }
+    w.*.changes += 1
+    if !ops.isFloat(n.*.ty) {
+        n.*.op = ops.ALOAD
+        return
+    }
+    const bits = ir.add(f, n.*.block, id, ops.ALOAD, ops.T_I64, n.*.a, NONE32, NONE32)
+    f.*.nodes[bits].aux = f.*.nodes[id].aux
+    f.*.nodes[id].op = ops.BITCAST
+    f.*.nodes[id].a = bits
+    f.*.nodes[id].aux = NONE32
+}
+
+// Each comparison of a condition by itself.
+fn condition(w: *Waits, value: u32, depth: u32) -> void {
+    const f = w.*.f
+    if value == NONE32 { return }
+    const v = ir.resolve(f, value)
+    const n = &f.*.nodes[v]
+    if n.*.block == NONE32 || !loops.inLoop(f, w.*.forest, n.*.block, w.*.loop) { return }
+    if depth < DEPTH {
+        var apart = n.*.op == ops.AND || n.*.op == ops.OR || n.*.op == ops.XOR || n.*.op == ops.SELECT
+        if n.*.op == ops.PHI {
+            const own = f.*.blocks[n.*.block].loop
+            apart = own == NONE32 || w.*.forest.*.header[own] != n.*.block
+        }
+        if n.*.op == ops.ICMP {
+            const left = f.*.nodes[ir.resolve(f, n.*.a)].op
+            apart = left == ops.ICMP || left == ops.FCMP || left == ops.AND || left == ops.OR || left == ops.XOR || left == ops.PHI || left == ops.SELECT
+        }
+        if apart {
+            const operands = ir.valueCount(f, v)
+            var k: u32 = 0
+            while k < operands {
+                condition(w, ir.value(f, v, k), depth * 2 + 6)
+                k += 1
+            }
+        }
+    }
+    w.*.walk += 1
+    w.*.loadCount = 0
+    if counts(w, v, 0) { return }
+    var k: u32 = 0
+    while k < w.*.loadCount {
+        keep(w, w.*.loads[k])
+        k += 1
+    }
+}
+
+pub fn run(f: *ir.Func) -> u32 {
+    if f.*.abi != client.ABI_MLX || f.*.blockCount < 2 { return 0 }
+    const forest = loops.forestOf(f)
+    if forest.*.count == 0 { return 0 }
+    alias.refresh(f)
+    var waits: Waits = undefined
+    const w = &waits
+    w.*.f = f
+    w.*.forest = forest
+    w.*.all = loops.bodies(f, forest)
+    w.*.nodes = f.*.nodeCount
+    w.*.walk = 0
+    w.*.changes = 0
+    unsafe {
+        w.*.seen = @ptrCast([*]u32, ir.alloc(f.*.session, (@intCast(usize, f.*.nodeCount) + 1) * 4, 4))
+        w.*.loads = @ptrCast([*]u32, ir.alloc(f.*.session, @intCast(usize, LOADS) * 4, 4))
+    }
+    var k: u32 = 0
+    while k < f.*.nodeCount {
+        w.*.seen[k] = 0
+        k += 1
+    }
+    const known = f.*.nodeCount
+    var l: u32 = 0
+    while l < forest.*.count {
+        w.*.loop = l
+        var changes = false
+        k = 0
+        while k < w.*.all.*.count[l] && !changes {
+            var at = f.*.blocks[w.*.all.*.blocks[w.*.all.*.first[l] + k]].first
+            while at != NONE32 {
+                if ordered(f, at) { changes = true }
+                at = f.*.nodes[at].next
+            }
+            k += 1
+        }
+        k = 0
+        while k < w.*.all.*.count[l] && !changes {
+            const last = f.*.blocks[w.*.all.*.blocks[w.*.all.*.first[l] + k]].last
+            if last < known && (f.*.nodes[last].op == ops.BRIF || f.*.nodes[last].op == ops.SWITCH) { condition(w, f.*.nodes[last].a, 0) }
+            k += 1
+        }
+        l += 1
+    }
+    return w.*.changes
+}

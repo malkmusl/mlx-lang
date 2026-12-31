@@ -55,8 +55,7 @@ pub const R_UNSOUND: u8 = 13
 pub const R_IMPORT: u8 = 14
 // mlx4's: a checked operation of a program that reports its overflows
 // instead of trapping.
-pub const R_REPORT: u8 = 15
-pub const REASONS: u8 = 16
+pub const REASONS: u8 = 15
 
 pub fn reasonName(reason: u8) -> []const u8 {
     if reason == OK { return "taken" }
@@ -74,7 +73,6 @@ pub fn reasonName(reason: u8) -> []const u8 {
     if reason == R_LABEL { return "labels out of order" }
     if reason == R_UNSOUND { return "definition does not reach its use" }
     if reason == R_IMPORT { return "a function of another object" }
-    if reason == R_REPORT { return "checked arithmetic that reports" }
     return "?"
 }
 
@@ -175,6 +173,9 @@ fn val(p: *Imp, value: usize, opcode: lir.Opcode) -> u32 {
     }
     const node = p.*.map[value - p.*.first]
     if node == NONE32 {
+        // (The void value of an atomic store that ends a block or is kept
+        // in a field: nothing reads its bits.)
+        if p.*.mlx && p.*.fail == OK && p.*.cur != NONE32 && value < @intCast(usize, p.*.f.*.currentSource) && lir.getInst(p.*.l, value).opcode == lir.Opcode.atomic_store { return constant(p, 0) }
         refuse(p, if p.*.tupleA[value - p.*.first] != NONE32 { R_TUPLE } else { R_OPERAND }, opcode)
         return NONE32
     }
@@ -402,6 +403,11 @@ fn load(p: *Imp, index: usize, inst: lir.Inst, t: *const client.TypeInfo) -> u32
         // A float of its own width, or an f32 out of a word (its low
         // bytes: the same four).
         if width == own || (width == 8 && own == 4) {
+            if strict(p, address) {
+                const kept = emit(p, ops.ALOAD, ops.T_I64, address, NONE32, NONE32)
+                p.*.f.*.nodes[kept].aux = memory(p, own, false, inst.opcode)
+                return emit(p, ops.BITCAST, floatTy(t.*.bits), kept, NONE32, NONE32)
+            }
             const node = emit(p, ops.LOAD, floatTy(t.*.bits), address, NONE32, NONE32)
             p.*.f.*.nodes[node].aux = memory(p, own, false, inst.opcode)
             return node
@@ -417,7 +423,17 @@ fn load(p: *Imp, index: usize, inst: lir.Inst, t: *const client.TypeInfo) -> u32
     }
     const node = emit(p, ops.LOAD, ops.T_I64, address, NONE32, NONE32)
     p.*.f.*.nodes[node].aux = memory(p, width, inst.arg2 == 1, inst.opcode)
+    if strict(p, address) { p.*.f.*.nodes[node].op = ops.ALOAD }
     return node
+}
+
+// Whether an access at `address` stays as it is written: with
+// Config.strictMemory every one that is not to an object of the frame.
+fn strict(p: *Imp, address: u32) -> bool {
+    if !p.*.s.*.config.strictMemory { return false }
+    var at = address
+    while p.*.f.*.nodes[at].op == ops.ADD || p.*.f.*.nodes[at].op == ops.SUB { at = p.*.f.*.nodes[at].a }
+    return p.*.f.*.nodes[at].op != ops.OADDR
 }
 
 fn store(p: *Imp, inst: lir.Inst) -> void {
@@ -436,7 +452,9 @@ fn store(p: *Imp, inst: lir.Inst) -> void {
         value = asInt(p, value, inst.opcode)
     }
     if p.*.fail != OK { return }
-    const node = emit(p, ops.STORE, ops.T_NONE, address, NONE32, value)
+    const kept = strict(p, address)
+    if kept { value = asInt(p, value, inst.opcode) }
+    const node = emit(p, if kept { ops.ASTORE } else { ops.STORE }, ops.T_NONE, address, NONE32, value)
     p.*.f.*.nodes[node].aux = memory(p, width, false, inst.opcode)
 }
 
@@ -921,6 +939,14 @@ fn wordOf(p: *Imp, value: usize, k: u32, opcode: lir.Opcode) -> u32 {
 
 fn intWord(p: *Imp, value: usize, k: u32, opcode: lir.Opcode) -> u32 { return asInt(p, wordOf(p, value, k, opcode), opcode) }
 
+// The address of a new place of the frame, in the entry block: an alloca
+// is mlx4's word for the place, not for a moment, and may stand where it
+// does not reach every use.
+fn framePlace(p: *Imp, bytes: u32) -> u32 {
+    const o = ir.newObject(p.*.f, bytes, 8)
+    return ir.add(p.*.f, p.*.entry, if p.*.cur == p.*.entry { NONE32 } else { ir.terminator(p.*.f, p.*.entry) }, ops.OADDR, ops.T_I64, o, 0, NONE32)
+}
+
 // The words of the tuple node `from` (a call, a compare-exchange).
 fn spread(p: *Imp, index: usize, from: u32, count: u32, second: u8) -> u32 {
     const head = emit(p, ops.PROJ, ops.T_I64, from, 0, NONE32)
@@ -1052,10 +1078,6 @@ fn mlxInstruction(p: *Imp, index: usize, inst: lir.Inst, out: *u32) -> bool {
     out.* = NONE32
     if op == lir.Opcode.add || op == lir.Opcode.sub || op == lir.Opcode.mul {
         if !lir.isChecked(inst) { return false }
-        if p.*.input.*.flags & client.IN_REPORTS != 0 {
-            refuse(p, R_REPORT, op)
-            return true
-        }
         const iop = if op == lir.Opcode.add { ops.ADDT } else if op == lir.Opcode.sub { ops.SUBT } else { ops.MULT }
         const left = intVal(p, inst.arg0, op)
         out.* = emit(p, iop, ops.T_I64, left, intVal(p, inst.arg1, op), NONE32)
@@ -1068,8 +1090,7 @@ fn mlxInstruction(p: *Imp, index: usize, inst: lir.Inst, out: *u32) -> bool {
     }
     if op == lir.Opcode.alloca {
         if inst.arg0 == lir.NONE {
-            const slot = ir.newObject(f, 8, 8)
-            out.* = emit(p, ops.OADDR, ops.T_I64, slot, 0, NONE32)
+            out.* = framePlace(p, 8)
             return true
         }
         const bytes = (inst.arg0 + 7) & ~@intCast(usize, 7)
@@ -1081,8 +1102,7 @@ fn mlxInstruction(p: *Imp, index: usize, inst: lir.Inst, out: *u32) -> bool {
             out.* = emit(p, ops.AALLOC, ops.T_I64, @intCast(u32, bytes), NONE32, NONE32)
             return true
         }
-        const o = ir.newObject(f, @intCast(u32, bytes), 8)
-        out.* = emit(p, ops.OADDR, ops.T_I64, o, 0, NONE32)
+        out.* = framePlace(p, @intCast(u32, bytes))
         if inst.arg1 == 2 && bytes != 0 {
             const zero = emit(p, ops.MEMZERO, ops.T_NONE, out.*, NONE32, @intCast(u32, bytes))
             f.*.nodes[zero].aux = ir.addMem(f, 0, 0, 1, 0, ir.CLS_WORLD)
@@ -1467,6 +1487,9 @@ pub fn run(s: *ir.Session, input: *const client.FunctionInput, out: **ir.Func) -
     f.*.name = symbolOf(p, head.arg0)
     f.*.abi = if p.*.mlx { client.ABI_MLX } else { client.ABI_SYSV }
     f.*.lirLabelFlags = head.flags
+    f.*.enters = 0
+    if input.*.flags & client.IN_EXPORT != 0 { f.*.enters |= ir.ENTERS_EXPORT }
+    if input.*.flags & client.IN_ARENA != 0 { f.*.enters |= ir.ENTERS_ARENA }
     f.*.retType = head.typeId
     if input.*.flags & client.IN_NOINLINE != 0 { f.*.flags |= ir.F_NOINLINE }
     if input.*.flags & client.IN_ALWAYS != 0 { f.*.flags |= ir.F_ALWAYS }
@@ -1504,7 +1527,13 @@ pub fn run(s: *ir.Session, input: *const client.FunctionInput, out: **ir.Func) -
             // (Read at the label, wherever it stands.)
             p.*.map[i - p.*.first] = if p.*.mlx { mlxParam(p, inst) } else { param(p, inst) }
         } else if p.*.cur == NONE32 {
-            // Behind a terminator, before the next label: never run.
+            // Behind a terminator, before the next label: never run. (A
+            // place in mlx4's frame is one wherever its alloca stands.)
+            if p.*.mlx && inst.opcode == lir.Opcode.alloca && (inst.arg0 == lir.NONE || inst.arg1 == 1) {
+                var place: u32 = NONE32
+                const known = mlxInstruction(p, i, inst, &place)
+                p.*.map[i - p.*.first] = place
+            }
         } else if inst.opcode == lir.Opcode.br {
             const jump = emit(p, ops.BR, ops.T_NONE, blockFor(p, inst.arg0, inst.opcode), NONE32, NONE32)
             p.*.cur = NONE32
