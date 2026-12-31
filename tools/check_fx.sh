@@ -21,6 +21,10 @@
 #     of its own; one given away, merged, stored or used as an index is
 #     the world's) and says which pairs of nodes are apart
 #     (tests/fx/alias.expected);
+#   - the inliner puts a callee's body in place of its call and what
+#     comes of it does what the same function written out by hand does
+#     (tests/fx/inline.fx, inline.flat, inline.expected), and leaves the
+#     calls that must stay;
 #   - the parallel copy resolver orders 300 random sets of moves so that
 #     doing them one after another gives what doing them at once gives;
 #   - the register allocation takes random machine functions, its
@@ -58,7 +62,7 @@ fx=mlx-out/bin/mlx-fx
 cc=mlx-out/bin/mlx-cc
 tests=tests/fx
 
-for file in "$tests"/*.fx; do
+for file in "$tests"/*.fx "$tests"/*.flat; do
     "$fx" dump "$file" > "$work/dump.fx" || fail "$file is not read"
     cmp -s "$file" "$work/dump.fx" || fail "$file is not its own round trip: $(diff "$file" "$work/dump.fx" | head -6)"
     "$fx" verify "$file" > "$work/verify.out" || fail "$file: $(grep -v '^ok ' "$work/verify.out" | head -3)"
@@ -123,6 +127,13 @@ echo "ok   forward: a load reads what a store, a memzero or a memcpy (also throu
 cmp -s "$tests/alias.expected" "$work/alias.out" || fail "the alias classes are others: $(diff "$tests/alias.expected" "$work/alias.out" | head -8)"
 if grep -q 'one way' "$work/alias.out"; then fail "apart(a, b) is not apart(b, a)"; fi
 echo "ok   alias classes: $(grep -c '^func' "$tests/alias.fx") functions, $(grep -c '^m[0-9]' "$tests/alias.expected") memory nodes, each with what it writes, reads and is apart from"
+
+"$fx" pass inline,clean,dce "$tests/inline.fx" > "$work/inline.out" || fail "inline: $(tail -1 "$work/inline.out")"
+cmp -s "$tests/inline.expected" "$work/inline.out" || fail "inline makes otherwise: $(diff "$tests/inline.expected" "$work/inline.out" | head -8)"
+"$fx" compare "$work/inline.out" "$tests/inline.flat" > "$work/inline.cmp" || fail "an inlined body does something else than the function written out by hand: $(grep different "$work/inline.cmp")"
+[[ $(grep -c '^same ' "$work/inline.cmp") == 25 ]] || fail "inline: not every function is decided the same: $(grep -v '^same ' "$work/inline.cmp" | head -3)"
+[[ $(grep -c 'call @' "$work/inline.out") == 11 ]] || fail "inline: $(grep -c 'call @' "$work/inline.out") calls are left, not the 11 that must stay"
+echo "ok   inline: 13 callers take their callees' bodies (two returns, a loop, a local, two result words, a float, a body that never returns, a body with its own calls inlined), and leave the calls that must stay (recursion, noinline, too large, a cold site, other arguments)"
 
 python3 - "$fx" <<'PY' || fail "the parallel copy resolver"
 import random, subprocess, sys

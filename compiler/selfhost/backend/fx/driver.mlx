@@ -38,6 +38,7 @@ const ivopts = @import("./passes/ivopts.mlx")
 const addrfold = @import("./passes/addrfold.mlx")
 const switches = @import("./passes/switches.mlx")
 const inliner = @import("./passes/inline.mlx")
+const summary = @import("./summary.mlx")
 
 const NONE32: u32 = 0xFFFFFFFF
 
@@ -136,13 +137,19 @@ pub const ST_EXPORT_OP: usize = 160
 // emitted, those the emitter had no encoding for, the machine
 // instructions and the code's bytes, the functions the simple allocation
 // took, + selection's reason (select.REFUSED_*).
-pub const ST_EMITTED: usize = 300
-pub const ST_EMIT_REFUSED: usize = 301
-pub const ST_MACHINE_INSTS: usize = 302
-pub const ST_CODE_BYTES: usize = 303
-pub const ST_SIMPLE: usize = 304
-pub const ST_SELECT_REASON: usize = 308
-pub const ST_COUNT: usize = 320
+pub const ST_EMITTED: usize = 250
+pub const ST_EMIT_REFUSED: usize = 251
+pub const ST_MACHINE_INSTS: usize = 252
+pub const ST_CODE_BYTES: usize = 253
+pub const ST_SIMPLE: usize = 254
+pub const ST_SELECT_REASON: usize = 256
+// Bodies asked for the inliner, kept, and not kept (too large, a
+// parameter in memory, refused by the importer).
+pub const ST_SUMMARY_ASKED: usize = 296
+pub const ST_SUMMARY_KEPT: usize = 297
+// + the inliner's own (inline.ST_*).
+pub const ST_INLINE: usize = inliner.ST_BASE
+pub const ST_COUNT: usize = inliner.ST_BASE + inliner.STATS
 
 // Whether one more rewrite may be made (MLX_FX_PASS_LIMIT): a pass asks
 // before each rewrite and stops rewriting on false. A pass that does not
@@ -293,7 +300,10 @@ pub fn runPass(f: *ir.Func, id: u32) -> bool {
             return false
         }
     }
-    if c.*.selfcheck > 0 && rewrites > 0 {
+    // (A body in place of its call is not what the interpreter can
+    // compare: to it a call is what it does not know. The inliner's
+    // tests compare with functions written out by hand.)
+    if c.*.selfcheck > 0 && rewrites > 0 && id != PASS_INLINE {
         var round: u32 = 0
         while round < c.*.selfcheck {
             var args: [16]u64 = undefined
@@ -325,6 +335,12 @@ pub fn runPass(f: *ir.Func, id: u32) -> bool {
 // The passes in their order (design 4.0). Level 1: without the inliner
 // and the loop passes.
 pub fn optimize(f: *ir.Func) -> bool {
+    if !early(f) { return false }
+    return late(f)
+}
+
+// P1 and P2: the function as a caller takes it for its summary.
+pub fn early(f: *ir.Func) -> bool {
     const level = f.*.session.*.config.level
     // P1 early.
     if !runPass(f, PASS_CLEAN) { return false }
@@ -352,6 +368,14 @@ pub fn optimize(f: *ir.Func) -> bool {
             if !runPass(f, PASS_DCE) { return false }
             if !runPass(f, PASS_CLEAN) { return false }
         }
+    }
+    return true
+}
+
+// P4 and P5: loops, then the late passes.
+pub fn late(f: *ir.Func) -> bool {
+    const level = f.*.session.*.config.level
+    if level >= 2 {
         // P4 loops. First the inliner's second visit (a call the passes
         // made direct), and what that opens.
         const again = f.*.session.*.stats[ST_PASS + @intCast(usize, PASS_INLINE)]
@@ -522,6 +546,39 @@ fn machineCode(f: *ir.Func, s: *ir.Session) -> u8 {
     return EMITTED
 }
 
+// One function of a front end as a summary for the inliner: imported,
+// its early passes run (with its own inlining), kept (summary.mlx) and
+// described in `out`. TAKEN: out holds it. REFUSED: no body is kept
+// (the importer's refusal, too large, a parameter in memory). FATAL as
+// compile's. input.lir is never changed.
+pub fn summarize(s: *ir.Session, input: *const client.FunctionInput, out: *client.Summary) -> u8 {
+    const st = s.*.stats
+    out.*.body = 0
+    if s.*.config.level < 2 { return SKIPPED }
+    st[ST_SUMMARY_ASKED] += 1
+    const m = ir.mark(s)
+    var f: *ir.Func = undefined
+    const reason = importer.run(s, input, &f)
+    if reason != importer.OK {
+        ir.release(s, m)
+        return REFUSED
+    }
+    if !early(f) {
+        ir.release(s, m)
+        return FATAL
+    }
+    const body = summary.keepSummary(s, f)
+    if body == 0 {
+        ir.release(s, m)
+        return REFUSED
+    }
+    summary.describe(f, out)
+    out.*.body = body
+    st[ST_SUMMARY_KEPT] += 1
+    ir.release(s, m)
+    return TAKEN
+}
+
 fn line(s: *ir.Session, t: *ir.Text, name: []const u8, value: u64) -> void {
     ir.put(s, t, "fx: ")
     ir.put(s, t, name)
@@ -610,6 +667,26 @@ pub fn report(s: *ir.Session) -> void {
             ir.put(s, t, "\n")
         }
         k += 1
+    }
+    if st[ST_SUMMARY_ASKED] != 0 {
+        line(s, t, "bodies asked for the inliner", st[ST_SUMMARY_ASKED])
+        line(s, t, "bodies kept for the inliner", st[ST_SUMMARY_KEPT])
+        line(s, t, "bytes of the bodies kept", @intCast(u64, s.*.keepTop))
+    }
+    if st[ST_INLINE + inliner.ST_SITES] != 0 {
+        line(s, t, "direct calls the inliner saw", st[ST_INLINE + inliner.ST_SITES])
+        line(s, t, "calls inlined", st[ST_INLINE + inliner.ST_INLINED])
+        k = 0
+        while k < inliner.REASONS {
+            if st[ST_INLINE + inliner.ST_REASON + k] != 0 {
+                ir.put(s, t, "fx: not inlined: ")
+                ir.put(s, t, inliner.reasonName(k))
+                ir.put(s, t, " ")
+                ir.putNumber(s, t, st[ST_INLINE + inliner.ST_REASON + k])
+                ir.put(s, t, "\n")
+            }
+            k += 1
+        }
     }
     if st[ST_SELFCHECK_RUNS] != 0 {
         line(s, t, "selfcheck runs", st[ST_SELFCHECK_RUNS])
