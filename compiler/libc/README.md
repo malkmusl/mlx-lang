@@ -318,14 +318,14 @@ FMA, taken where the processor and the system have it (asked once;
 | function | how | largest error found, ulp | glibc 2.39's |
 |---|---|---|---|
 | `exp`, `exp2`, `expm1` | 2^(k/128) from a table, a polynomial | 0.51, 0.51, 0.62 | 0.51, 0.51, 0.79 |
-| `log`, `log2`, `log1p` | 1/c and ln c for 128 intervals, r exact | 0.51 | 0.52, 0.54, 0.79 |
+| `log`, `log2`, `log1p` | 1/c and ln c for 128 intervals, r exact | 0.51 (`log2` without FMA 0.52) | 0.52, 0.54, 0.79 |
 | `log10` | fdlibm's formula on `log` | 1.6 | 1.6 |
 | `pow` | ln x in two doubles, then e^ | 0.51 | 0.51 |
 | `sin`, `cos`, `tan` | 128 steps a turn, the rest in two doubles; from 2^20 on and beside multiples of a step with 190 bits of 2/pi | 0.59, 0.59, 0.61 | 0.52, 0.56, 0.55 |
 | `atan`, `atan2` | atan(k/64) for each quadrant, one division | 0.52, 0.54 | 0.52, 0.52 |
 | `asin`, `acos` | a polynomial, a root above 1/2 | 0.68 | 0.51, 0.52 |
-| `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh` | fdlibm's formulas on the functions above | 1.9, 1.9, 2.4, 1.8, 2.0, 1.7 | 1.9, 1.9, 2.1, 1.7, 2.0, 1.6 |
-| `cbrt`, `hypot` | a correction step | 0.67, 0.75 (subnormals; else 0.51) | 3.1, 0.5 |
+| `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh` | fdlibm's formulas on the functions above | 1.9, 1.9, 2.4, 1.8, 2.1, 1.7 | 1.9, 1.9, 2.1, 1.7, 2.0, 1.6 |
+| `cbrt`, `hypot` | a correction step | 0.67, 0.78 (subnormals; else 0.51) | 3.1, 0.5 |
 | `erf`, `erfc` | polynomials around k/16; e^(-x^2) times one in 2/(2 + x) | 0.84, 2.8 | 1.1, 3.5 |
 | `tgamma`, `lgamma` | sixteen polynomials and a rising product in two doubles; (x - 1) (x - 2) times one, 64 more, Stirling's series; the reflection | 0.74, 4.5 | 5.0, 4.5 |
 | the `f` variants | in doubles, short series, rounded once | 0.501 (`sinf`, `cosf`, `tanf` 0.54, `powf` 0.52) | 0.5 to 7 |
