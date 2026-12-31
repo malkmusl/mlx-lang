@@ -62,13 +62,8 @@ driver for linking C++ objects. The headers are the compiler's, under
   move would), `std::shared_ptr` (counted owners), `make_unique` and
   `make_shared` for up to two constructor arguments. `std::move` (in
   `<utility>`) is the identity: mlx-cc does not tell `&&` from `&`.
-- `<map>` and `<set>`: `std::map<K, V>` and `std::set<K>` as sorted
-  vectors (binary search, insertion in place: an insertion or erasure
-  moves what follows, so iterators do not survive them) with `[]`, `at`,
-  `find`, `count`, `insert` (a pair of iterator and bool), `erase`,
-  `lower_bound`, `upper_bound`, `begin`, `end`, `size`, `empty`,
-  `clear`, `swap`; iterators are pointers to the pairs or keys, and the
-  keys compare with `<` (no comparator parameter).
+- `<map>` and `<set>` (with their multi forms): a red-black tree
+  (`<__rb_tree>`), iterators valid until their own node is erased.
 - `<utility>`: `std::pair`, `make_pair`, the comparisons, `std::swap`.
 - `<algorithm>`: `min`, `max`, `fill`, `count`, `find`, `reverse`,
   `copy`, `equal`, `sort` (with or without a comparison), `unique`,
@@ -82,17 +77,42 @@ driver for linking C++ objects. The headers are the compiler's, under
 
 ## Not there
 
-`<list>`, `<deque>`, `<functional>`, file streams, iterators that are
-not pointers, a map or set as a tree (large ones insert slowly);
-exceptions (`std::string::at` out of range aborts); formatting
-flags beyond the precision (`setw`, `hex`, `fixed`); file and string
-streams; wide strings; `std::abs(long long)` and the other `long long`
-overloads (`long long` is `long` to mlx-cc).
+A short string held in the object itself (every `std::string` has a
+block of the heap: 15 ns against 2 of libstdc++'s); the library's own exceptions (`std::string::at` out of
+range aborts), and what the standard promises when one of a program's
+own (`-fexceptions`) comes from an element: a vector that grows moves its
+elements and does not take them back when a copy or a move throws (a
+sort that is thrown out of leaves its elements usable and nothing behind:
+`compiler/cc/tests/cpp/sortsthatthrow.cpp`); a vector's elements at more
+than 16 bytes' alignment on another C library (`--host-libc`; mlxlibc's
+malloc aligns them); strings of wide characters (`std::wstring`,
+`std::u16string`; the views of them are there); node handles
+(`extract`); `std::stoll`; `partial_sort_copy`.
+
+## Speed
+
+Arrays of trivially copyable elements are copied, moved and compared as
+blocks of bytes (`<__blocks>`: `copy`, `copy_n`, `move`, `copy_backward`,
+`move_backward`, `equal`, `fill` of bytes, and everything `std::vector`
+does with several elements), except in constant expressions, for volatile
+elements and for a single one. `partial_sort` keeps a heap of the
+smallest, `nth_element` partitions only the part that holds the place,
+`stable_sort` merges with room for half of the elements (in place when
+there is none, and in constant expressions), a tree's search goes down
+without a branch, `std::hash` of a string takes eight bytes at a time, and
+integers become text two digits at a time.
+
+Seventy-one operations, mlx-cc with this library against g++ -O2 with
+libstdc++: 1.26 times its time in the geometric mean (2.68 before these).
+What is left above 1.3 is the compiler's code, `std::string`'s heap block,
+and the owners' counts and the mutex, which libstdc++ and glibc change
+without a lock while a process has one thread.
 
 ## Check
 
 `tools/check_cpp.sh` builds the library and runs `compiler/cc/tests/cpp`
-(`stdlib.cpp` uses it, reading `stdlib.stdin`; `containers.cpp` and
+(`blocksandorders.cpp`: what is under Speed; `stdlib.cpp` uses it,
+reading `stdlib.stdin`; `containers.cpp` and
 `maps.cpp` its templates; `misc.cpp` the streams into strings and the
 smart pointers; `interp.cpp` all of it together) against the
 output of g++'s builds, on glibc and on mlxlibc.

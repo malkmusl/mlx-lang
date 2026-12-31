@@ -216,7 +216,20 @@ back, so a call costs no system call (what a C library's `strlen` or
 `malloc` written in Mlx needs). The host's threads must have that much
 stack to spare below the export's frame (the usual 8 MiB thread stacks
 have); an export whose aggregates outgrow the reservation traps, as any
-exhausted arena does. `--no-libc` leaves `libc.so.6` out of `DT_NEEDED`,
+exhausted arena does.
+
+With and without `--stack-arena`, an export that needs no arena makes none
+and leaves `r14` and `r15` alone: one that neither itself nor in the
+functions it calls builds a value in the arena, calls through a pointer or
+holds an `@asm` that takes the two registers, may call something (it
+writes every register a call loses) or does not come back. Another export
+it calls makes its own. `strlen`, `floor` or `pthread_getspecific` are then their own
+instructions and a frame. `compiler/selfhost/backend/x86_64/codegen/own_arena.mlx`
+decides it, and what it does not know takes an arena; `tests/run_foreign.sh`
+holds it to `tests/support/plugin_own_arena.mlx` (what `--report=frames`
+names, and the values under a C host on four threads).
+
+`--no-libc` leaves `libc.so.6` out of `DT_NEEDED`,
 which then names only the `--library` libraries (none, for an image that
 imports nothing; imports, if there are any, bind against whatever the
 loading process has). `tests/support/plugin_freestanding.mlx`, built with

@@ -44,19 +44,45 @@ const S_COUNT: i32 = 11172
 // (0: none).
 fn decompositionOf(c: i32, compat: bool) -> usize {
     if c < 0 || c > 1114111 { return 0 }
-    const code = @intCast(u32, c)
+    const place = placeOf(@intCast(u32, c))
+    if place == 0 || (!compat && (tables.DECOMPOSITION_INFO[place - 1] & 2147483648) != 0) { return 0 }
+    return place
+}
+
+// Where `code` is among DECOMPOSITION_CODES, + 1 (0: not there): looked up
+// below DIRECT (Latin, Greek, Cyrillic: most of what is decomposed at all),
+// looked for from there on.
+const DIRECT: u32 = 8192
+var direct: @shared(usize) = 0
+
+fn placeOf(code: u32) -> usize {
+    if code < DIRECT {
+        const table = directPlaces()
+        if table != 0 { return @intCast(usize, m.get16(table + @intCast(usize, code) * 2)) }
+    }
     var low: usize = 0
     var high: usize = tables.DECOMPOSITION_CODES.length
     while low < high {
         const middle = (low + high) / 2
         const found = tables.DECOMPOSITION_CODES[middle]
-        if found == code {
-            if !compat && (tables.DECOMPOSITION_INFO[middle] & 2147483648) != 0 { return 0 }
-            return middle + 1
-        }
+        if found == code { return middle + 1 }
         if found < code { low = middle + 1 } else { high = middle }
     }
     return 0
+}
+
+// The places below DIRECT, 16 bits each, made when first asked for.
+fn directPlaces() -> usize {
+    const there = @atomicLoad(usize, &direct, acquire)
+    if there != 0 { return there }
+    const made = m.alloc(@intCast(usize, DIRECT) * 2)
+    if made == 0 { return 0 }
+    var index: usize = 0
+    while index < tables.DECOMPOSITION_CODES.length && tables.DECOMPOSITION_CODES[index] < DIRECT {
+        m.put16(made + @intCast(usize, tables.DECOMPOSITION_CODES[index]) * 2, @intCast(u16, index + 1))
+        index += 1
+    }
+    return m.publish(&direct, made)
 }
 
 // Appends the full decomposition of `c`.
@@ -68,7 +94,9 @@ pub fn decompose(out: *m.Buffer, c: i32, compat: bool) -> void {
         if s % T_COUNT != 0 { m.push(out, @intCast(u32, T_BASE + s % T_COUNT)) }
         return
     }
-    const found = decompositionOf(c, compat)
+    // (What decomposes says so among its properties: the table is looked
+    // through only for those.)
+    const found = if (if compat { p.nfkdQuickCheck(c) } else { p.nfdQuickCheck(c) }) == 0 { 0 } else { decompositionOf(c, compat) }
     if found == 0 {
         m.push(out, @intCast(u32, c))
         return
@@ -136,7 +164,8 @@ fn compose(text: *m.Buffer) -> void {
         const c = @intCast(i32, m.at(text, index))
         const ccc = p.combiningClass(c)
         var combined = false
-        if haveStarter && (lastClass < ccc || (lastClass == 0 && written == starter + 1)) {
+        // (Only what the quick check says maybe of is the second of a pair.)
+        if haveStarter && (lastClass < ccc || (lastClass == 0 && written == starter + 1)) && p.nfcQuickCheck(c) != 0 {
             const composite = composePair(@intCast(i32, m.at(text, starter)), c)
             if composite >= 0 {
                 m.setAt(text, starter, @intCast(u32, composite))
@@ -159,36 +188,125 @@ fn compose(text: *m.Buffer) -> void {
     text.*.length = written
 }
 
-// The normalization of the code points of `source` into `out`.
+// The normalization of the code points of `source` into `out`. (Neither
+// buffer is copied: a copy would be in the call's arena, and normalizing
+// goes on piece by piece.)
 pub fn normalizeCodes(out: *m.Buffer, source: *m.Buffer, form: u32) -> void {
-    var input = source.*
-    var folded = m.buffer()
     if form == NFKC_CASEFOLD {
         // NFKC_Casefold: NFKC of the case folding of NFKD, without the
         // default ignorables.
+        var folded = m.buffer()
         var first = m.buffer()
+        decomposeAll(&first, source, true)
         var index: usize = 0
-        while index < source.*.length {
-            decompose(&first, @intCast(i32, m.at(source, index)), true)
-            index += 1
-        }
-        index = 0
         while index < first.length {
             const c = @intCast(i32, m.at(&first, index))
             if !p.binary(c, 5) { casing.foldAt(&folded, c, 0) }
             index += 1
         }
         m.dispose(&first)
-        input = folded
-    }
-    var index: usize = 0
-    while index < input.length {
-        decompose(out, @intCast(i32, m.at(&input, index)), compatible(form))
-        index += 1
+        decomposeAll(out, &folded, true)
+        m.dispose(&folded)
+    } else {
+        decomposeAll(out, source, compatible(form))
     }
     reorder(out)
     if composed(form) { compose(out) }
-    m.dispose(&folded)
+}
+
+fn decomposeAll(out: *m.Buffer, source: *m.Buffer, compat: bool) -> void {
+    var index: usize = 0
+    while index < source.*.length {
+        decompose(out, @intCast(i32, m.at(source, index)), compat)
+        index += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Text of UTF-16 by pieces: most of a text is in its form already, and
+// what is not concerns the code points next to it only.
+
+// The first unit from which a code point may be anything but itself in
+// `form`, and joined to nothing before it.
+fn plainBelow(form: u32) -> u32 { return if form == NFC { 768 } else if form == NFD { 192 } else { 160 } }
+
+// The quick check's value of `c` for `form` (not NFKC_CASEFOLD): 0 yes,
+// 1 no, 2 maybe.
+fn quickCheck(form: u32, c: i32) -> u32 {
+    if form == NFC { return p.nfcQuickCheck(c) }
+    if form == NFD { return p.nfdQuickCheck(c) }
+    if form == NFKC { return p.nfkcQuickCheck(c) }
+    return p.nfkdQuickCheck(c)
+}
+
+// The code point at unit `index` of the `count` at `s`.
+unsafe fn codeAt(s: usize, count: usize, index: usize) -> i32 {
+    const unit = @intCast(i32, m.get16(s + index * 2))
+    if unit < 55296 || unit > 56319 || index + 1 >= count { return unit }
+    const trail = @intCast(i32, m.get16(s + index * 2 + 2))
+    return if trail >= 56320 && trail <= 57343 { (unit << 10) + trail - 56613888 } else { unit }
+}
+
+inline fn unitsOf(c: i32) -> usize { return if c >= 65536 { 2 } else { 1 } }
+
+// Units [start, stop) of a text: those before `start` are in the form and
+// stay as they are; the piece itself has to be normalized (start == stop:
+// nothing is left). A piece begins at a code point nothing before it is
+// joined to (class 0, the quick check's yes) and ends before the next one.
+const Piece = struct {
+    start: usize
+    stop: usize
+    // The quick check's no was in it.
+    wrong: bool
+}
+
+unsafe fn nextPiece(form: u32, s: usize, count: usize, from: usize, piece: *Piece) -> void {
+    const plain = plainBelow(form)
+    // The bits no unit of four plain ones has set (Latin-1's, or ASCII's).
+    const four: u64 = if form == NFC { 18374966859414961920 } else { 18410996206198128512 }
+    var index = from
+    // The last place a piece may begin.
+    var start = from
+    var lastClass: u32 = 0
+    var wrong = false
+    var found = false
+    while index < count {
+        const unit = @intCast(u32, m.get16(s + index * 2))
+        if unit < plain {
+            if found { break }
+            // (Four at a time while all of them are as plain.)
+            while index + 5 <= count && (m.get64(s + index * 2 + 2) & four) == 0 { index += 4 }
+            start = index
+            lastClass = 0
+            index += 1
+            continue
+        }
+        // (Han and Yi, as plain as Latin in every form.)
+        if unit >= 19968 && unit < 42125 {
+            if found { break }
+            start = index
+            lastClass = 0
+            index += 1
+            continue
+        }
+        const c = unsafe { codeAt(s, count, index) }
+        const class = p.combiningClass(c)
+        const check = quickCheck(form, c)
+        if class == 0 && check == 0 {
+            if found { break }
+            start = index
+        } else if check != 0 || (class != 0 && class < lastClass) {
+            found = true
+            // (A no, and marks out of order: not normalized, whatever
+            // composing the piece gives.)
+            if check != 2 { wrong = true }
+        }
+        lastClass = class
+        index += unitsOf(c)
+    }
+    piece.*.start = if found { start } else { count }
+    piece.*.stop = index
+    piece.*.wrong = wrong
 }
 
 // ---------------------------------------------------------------------------
@@ -219,10 +337,32 @@ pub fn unorm2_close(norm: usize) -> void {}
 
 fn normalizeInto(form: u32, src: usize, count: usize, dest: usize, capacity: i32, status: usize) -> i32 {
     var source = m.buffer()
-    m.decode16(&source, src, count)
     var out = m.buffer()
-    normalizeCodes(&out, &source, form)
-    const written = m.encode16(&out, dest, @intCast(usize, capacity))
+    const room = @intCast(usize, capacity)
+    var written: usize = 0
+    // (A result that overlaps the source: the source read to its end first.)
+    if form == NFKC_CASEFOLD || m.overlap(dest, room, src, count) {
+        m.decode16(&source, src, count)
+        normalizeCodes(&out, &source, form)
+        written = m.encode16(&out, dest, room)
+    } else {
+        var piece = Piece.{ .start = 0, .stop = 0, .wrong = false }
+        while piece.stop < count {
+            const from = piece.stop
+            unsafe { nextPiece(form, src, count, from, &piece) }
+            // What is in its form.
+            const same = piece.start - from
+            if written < room { m.copy(dest + written * 2, src + from * 2, (if same < room - written { same } else { room - written }) * 2) }
+            written += same
+            if piece.start < piece.stop {
+                source.length = 0
+                out.length = 0
+                m.decode16(&source, src + piece.start * 2, piece.stop - piece.start)
+                normalizeCodes(&out, &source, form)
+                written += m.encode16(&out, dest + written * 2, if written < room { room - written } else { 0 })
+            }
+        }
+    }
     m.dispose(&source)
     m.dispose(&out)
     return m.terminate(dest, written, capacity, status)
@@ -280,32 +420,32 @@ pub fn unorm2_append(norm: usize, first: usize, firstLength: i32, capacity: i32,
 
 // Whether `count` units at `s` are already in the form.
 fn normalized(form: u32, s: usize, count: usize) -> bool {
+    var same = true
     var source = m.buffer()
-    m.decode16(&source, s, count)
-    // (A string of code points that are inert and not Hangul jamo or
-    // syllables in a composing form is normalized as it stands.)
-    var quick = true
-    var index: usize = 0
-    while index < source.length {
-        const c = @intCast(i32, m.at(&source, index))
-        const inert = if form == NFD { 37 } else if form == NFKD { 38 } else if form == NFC { 39 } else { 40 }
-        if c >= 128 && !p.binary(c, inert) {
-            quick = false
+    var out = m.buffer()
+    var piece = Piece.{ .start = 0, .stop = 0, .wrong = false }
+    while same && piece.stop < count {
+        if form == NFKC_CASEFOLD {
+            piece.start = 0
+            piece.stop = count
+        } else {
+            unsafe { nextPiece(form, s, count, piece.stop, &piece) }
+            if piece.start == piece.stop { break }
+        }
+        if piece.wrong {
+            same = false
             break
         }
-        index += 1
-    }
-    if quick && form != NFKC_CASEFOLD {
-        m.dispose(&source)
-        return true
-    }
-    var out = m.buffer()
-    normalizeCodes(&out, &source, form)
-    var same = out.length == source.length
-    index = 0
-    while same && index < out.length {
-        if m.at(&out, index) != m.at(&source, index) { same = false }
-        index += 1
+        source.length = 0
+        out.length = 0
+        m.decode16(&source, s + piece.start * 2, piece.stop - piece.start)
+        normalizeCodes(&out, &source, form)
+        same = out.length == source.length
+        var index: usize = 0
+        while same && index < out.length {
+            if m.at(&out, index) != m.at(&source, index) { same = false }
+            index += 1
+        }
     }
     m.dispose(&source)
     m.dispose(&out)

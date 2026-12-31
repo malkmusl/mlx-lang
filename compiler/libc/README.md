@@ -19,7 +19,7 @@ mlx-out/bin/mlx-cc program.c       # mlx-cc's programs start on it by default
 | Library | What it is | Built from |
 | --- | --- | --- |
 | `libmlxc.so.1` (`libmlxc.so`) | 848 exported C names: memory, strings, ctype, stdlib, errno, environment, process, time, the system call wrappers, signals, stdio (glibc's FILE layout, `popen`/`pclose`), the printf and scanf families (`open_memstream`), pthread with thread-local storage and C11's `threads.h` on it, `tsearch`, getopt, dirent, err/warn/error, syslog, locale stubs, gettext, iconv, POSIX regular expressions, dlfcn, `inet_pton`, `inet_ntop`, `getaddrinfo` and `getnameinfo` (`netdb.mlx`: names looked up by std.net.dns, the resolver of our own programs: the hosts file, then resolv.conf's servers; services by the services file; glibc's flags, AI_ADDRCONFIG by the machine's addresses, AI_V4MAPPED, AI_ALL and AI_CANONNAME included; no reverse lookups, a link-local scope by its interface's name; `compiler/cc/tests/netdb.c` holds them to glibc's); and the dynamic loader behind `__mlx_start` | `libc.mlx` |
-| `libm.so.6` (`libm.so`) | the math functions of `<math.h>`: `std.math`'s sine, cosine (huge arguments reduced with the bits of 2/pi), e^x, logarithms and cube root, with the arc tangent, the inverse and hyperbolic functions, powers (whole exponents to an ulp in double-double arithmetic), `fmod` and `remainder` exact, the rounding functions, `frexp`/`ldexp`, `hypot`, `nextafter`, `erf`/`erfc` (a series in double-double, a continued fraction), `tgamma`/`lgamma` (Lanczos and a rising product), the classification, and the `f` variants; `tools/libm_check.py` compares it with glibc's libm call by call; the 41 `l` (long double) variants (`sinl` to `lgammal`) are x87 code of their own, `tools/libc/x87_long.s`, generated into `x87_long.mlx` by `tools/libc/gen_x87.py` and bound by the loader from a page of its own. Not yet: the Bessel functions, errno | `libm.mlx`, `x87_long.mlx` |
+| `libm.so.6` (`libm.so`) | the math functions of `<math.h>`: exponentials, logarithms, powers, sines (huge arguments reduced with the bits of 2/pi), the arc functions and the cube root by tables and short polynomials, within 0.7 ulp (see Math functions below), the hyperbolic functions, `fmod`, `remainder` and `remquo` exact, `fma` rounded once, the rounding functions, `frexp`/`ldexp`, `hypot`, `nextafter`, `erf`/`erfc`, `tgamma`/`lgamma`, `sincos` and `exp10`, the classification, and the `f` variants; `tools/libm_check.py` compares it with glibc's libm call by call; the 41 `l` (long double) variants (`sinl` to `lgammal`) are x87 code of their own, `tools/libc/x87_long.s`, generated into `x87_long.mlx` by `tools/libc/gen_x87.py` and bound by the loader from a page of its own. Not yet: the Bessel functions, errno | `libm.mlx`, `elementary.mlx`, `hyperbolic.mlx`, `gamma.mlx`, `libm_tables.mlx`, `x87_long.mlx` |
 
 It is a `--plugin` shared object on a stack arena with no C library under
 it, with an entry point and an initializer (`mlx4 --plugin --stack-arena
@@ -75,32 +75,76 @@ and where it goes.
   a shadow block per foreign thread (glibc's, found by its thread pointer),
   and `__errno_location` on it.
 - **`heap.mlx`**: `malloc`, `free`, `calloc`, `realloc`, `posix_memalign`,
-  `aligned_alloc`, `malloc_usable_size` on `std.general_purpose_allocator`
-  with a 16-byte header per block. `malloc_trim` gives back the slabs with
-  no block out and the freed large blocks it keeps; `malloc_stats` (in
-  `stdio.mlx`) prints what the heap has and what of it is out. With
+  `aligned_alloc`, `malloc_usable_size`, `malloc_trim`, on the next two.
+  The usual way of `malloc` and `free` is a few instructions on the calling
+  thread's own store; what that does not do goes on in an export of its own
+  (`__mlxlibc_malloc` ..), so that the usual way sets up nothing for it. A
+  pointer that is no block's, one inside a block and one freed already end
+  the program with a message (classes.mlx says how each is seen, and what
+  is not). `malloc_stats`
+  (in `stdio.mlx`) prints what the heap has and what of it is out. With
   `MLX_LEAK_CHECK` set (or watched by MLX Observatory) the blocks come
-  from std's heap instead, which std.leaks watches: each is named by the
-  functions that asked, in the program's memory file (`mlx-codemap
-  memory`). `mmap`, `munmap` and `mremap` (`unistd.mlx`) note anonymous
-  mappings there by their caller, and a program says what else it holds
-  with `mlx_memory_note(purpose, bytes, reserved, own)` and
-  `mlx_memory_change`; `mlx_memory_watched`, `mlx_memory_mark` and
-  `mlx_memory_snapshot` are the rest of it (tools/check_leaks_cpp.sh).
-- **`string.mlx`**, **`ctype.mlx`**: the `mem*`/`str*` set (`memcpy`,
-  `memmove` and `memset` of 64 bytes or more as `rep movsb`/`rep stosb`,
-  machine code `sys.installFastMemory` puts on a page at the start:
-  glibc's speed), `strerror` (glibc's texts), `strsignal`, the
+  from std's heap instead, with a 16-byte header each, which std.leaks
+  watches: each is named by the functions that asked, in the program's
+  memory file (`mlx-codemap memory`). `mmap`, `munmap` and `mremap`
+  (`unistd.mlx`) note anonymous mappings there by their caller, and a
+  program says what else it holds with `mlx_memory_note(purpose, bytes,
+  reserved, own)` and `mlx_memory_change`; `mlx_memory_watched`,
+  `mlx_memory_mark` and `mlx_memory_snapshot` are the rest of it
+  (tools/check_leaks_cpp.sh).
+- **`classes.mlx`**: blocks up to 32 KiB, in 40 sizes (every 16 bytes to
+  128, then four per doubling), without a header. A run of 64 KiB units
+  holds blocks of one size; each size has a list of its runs with free
+  blocks, under a lock of its own. A thread keeps chains of free blocks in
+  its thread block (`tcb.mlx`) and fetches or gives back many at once; it
+  gives them all back when it ends. The second word of a free block says
+  that it is free, and its first, the next one's address, is mixed with its
+  own: a block freed twice or written to after its free ends the program
+  before two parts of it share one. `fork` holds every lock of the heap
+  where there are other threads, so the child's is whole.
+- **`chunks.mlx`**: the memory under them: chunks of 4 MiB at multiples of
+  4 MiB, cut into units of 64 KiB, with a record in the first page that says
+  what each unit is. A block's address alone leads to its size. Runs of
+  units up to 63 for blocks to 4 MiB; larger blocks have mappings of their
+  own, and one that `realloc` lets grow gets double the room, which costs
+  addresses, not memory. Freed units stay for the next, up to 64 MiB or half
+  of what is out; beyond that a quarter goes back to the system. What the
+  system does not take back (the program locked it in memory) is not
+  counted as empty for `calloc`. The memory
+  comes from `std.bootstrap.os.pages`: natively on brixOS.
+- **`blocks.mlx`**: moving, filling, comparing and searching bytes and
+  C strings, 16 or 32 at a time, in `@asm`. Every loop is written once and
+  assembled for both widths; which one runs is a word `askMachine` fills at
+  the start from `cpuid` and `xgetbv` (AVX2 only where the system saves its
+  registers), and `MLXLIBC_VECTORS=16` in the environment takes the narrow
+  ones. A code that never asks (a plugin built from these files alone) runs
+  the narrow ones. No byte is read past a page a text does not reach into.
+- **`search.mlx`**: a sequence in a longer one, for `memmem` and `strstr`:
+  places where its first and last byte stand are found by vectors and
+  compared; when the compares waste more than the way made, the two-way
+  search takes over, so no input takes quadratic time.
+- **`string.mlx`**, **`ctype.mlx`**: the `mem*`/`str*` set on those two,
+  `strerror` (glibc's texts), `strsignal`, the
   `__ctype_*_loc` tables.
-- **`stdlib.mlx`**, **`bignum.mlx`**: `strtol`/`strtod` (exact, through
-  1536-bit integers), `qsort`, `bsearch`, `rand` (glibc's TYPE_3
+- **`stdlib.mlx`**: `strtol`/`strtod`, `rand` (glibc's TYPE_3
   sequence), `getenv`/`setenv`, `exit` and `atexit`, `system`.
+- **`decimal.mlx`**, **`decimal_tables.mlx`** (written by
+  `tools/decimal_tables.py`): numbers between decimal text and doubles by
+  one multiplication with 128 bits of a power of ten, which says itself
+  whether its result is certain. What is not (the middles between two
+  doubles, more than 19 digits next to one) is decided in whole numbers of
+  4096 bits (**`bignum.mlx`**): `strtod` and `%g` are exact always.
+- **`sort.mlx`**: `qsort` and `qsort_r`, a merge sort (elements that
+  compare equal keep their order, as on glibc; a sorted array costs one
+  comparison an element), in place when there is no memory; `bsearch`.
 - **`format.mlx`**: the printf engine: integers, strings, `%p`, `%n`,
-  `%m`, and doubles formatted exactly (`%f`, `%e`, `%g`, `%a`) digit by
-  digit, rounded as glibc rounds; a sink into a buffer or a stream; a
-  `va_list` source. A variadic export builds its `va_list` from the
-  registers of its call and `@frameAddress()` (`callSource`), so any number
-  of arguments reaches it.
+  `%m`, and doubles formatted exactly (`%f`, `%e`, `%g`, `%a`), rounded as
+  glibc rounds; a sink into a buffer or a stream; a `va_list` source.
+  `formatCall` does the usual conversions, each in a few steps, and gives
+  the pattern to `formatEnd` at the first other one, which knows them all.
+  A variadic export builds its `va_list` from the registers of its call
+  and `@frameAddress()` in the call's one block (`Call`, `begin`), so any
+  number of arguments reaches it.
 - **`stdio.mlx`**: `FILE` records on descriptors in glibc's `struct
   _IO_FILE` layout (216 bytes: `_flags`, the read and write pointers and
   `_fileno` where glibc's headers inline `getc_unlocked`, `putc_unlocked`,
@@ -112,8 +156,8 @@ and where it goes.
   `fseek`/`ftell`, `ungetc` into the buffer, the printf and scanf families
   with their `__isoc99_`, `__isoc23_` and `_chk` names, `perror`,
   `tmpfile`, `popen`/`pclose` (`/bin/sh -c`, the child waited for by its
-  stream), `%Lf` (a long double printed exactly within double's exponent
-  range, as the nearest double beyond), glibc's `stdio_ext.h`
+  stream), `%Lf` (a long double printed exactly, to its last digit; beyond
+  double's range with a block of the heap), glibc's `stdio_ext.h`
   (`__fpending`, `__freading`, ...).
 - **`unistd.mlx`**, **`misc.mlx`**: the system call wrappers (`open`,
   `read`, `write`, `stat`, `mmap`, `ioctl`, `poll`, `epoll`, sockets,
@@ -175,10 +219,27 @@ and where it goes.
   error-checking), condition variables, rwlocks, spin locks, barriers,
   semaphores, keys with destructors, `pthread_once`, names, and C11's
   `threads.h` (`call_once`, `mtx_*`, `cnd_*`, `thrd_*`, `tss_*`) on them;
+  a lock waits on a private futex unless its attribute says that other
+  processes use it, one nobody waits for is given back with no system
+  call, and the stacks of up to five joined threads are kept for the next
+  (`compiler/libc/tests/locks.c`). What a program may destroy the moment
+  its use is over is not touched after it: a read-write lock and a
+  semaphore are given back by one exchange, which says too whether somebody
+  waits, and `pthread_cond_destroy` and `pthread_barrier_destroy` wait for
+  the threads that are still on their way out;
   `pthread_getattr_np` of the main thread describes the kernel's stack
   as glibc does (the mapping holding the first stack pointer in
   `/proc/self/maps`, as deep as `RLIMIT_STACK` allows), since
   JavaScriptCore's stack limits are taken from it.
+- **`fork.mlx`**: `fork`, `vfork` (the same), `_Fork`, and `syscall`, which
+  can be one. Beside other threads `fork` holds the open streams' list, the
+  time zone, the text domains, the environment, `exit`'s handlers and the
+  heaps meanwhile (`malloc`'s, and std's, where the libraries in Mlx have
+  theirs), and in the child the words another thread may have held besides
+  (streams, threads, keys, the loader's, an unfinished `pthread_once`)
+  begin anew. The only thread of a process holds nothing, so that it may
+  fork in a signal's handler whatever that interrupted, as with glibc;
+  `_Fork` never does.
 - **`loader.mlx`**: the dynamic loader: the list of loaded objects (the
   first five words of a record are glibc's `struct link_map`, and
   `_r_debug` through the program's `DT_DEBUG`, so gdb lists the libraries),
@@ -194,8 +255,8 @@ and where it goes.
   gets the new module's image on first use), RELRO, constructors and
   destructors, `setjmp`/`longjmp` and `strtold` (which returns on the x87
   stack the 64-bit significand `stdlib.mlx` reads with `extended.mlx`,
-  decimal and hexadecimal, rounded as glibc rounds) as machine code in a
-  page of their own, the long double functions of libm in another,
+  decimal and hexadecimal, rounded once, `ERANGE` as glibc's) as machine
+  code in a page of their own, the long double functions of libm in another,
   and the names glibc gives twice (`__environ`, `__progname`, `error`,
   `__timezone`, `__tzname`, a large-file `foo64` as `foo`). A `dlopen`
   without `RTLD_NOW` binds a function nobody defines to a stub that says
@@ -247,21 +308,141 @@ glibc's (the test names them).
 
 
 `tools/mlxlibc_check.py` calls the same functions through ctypes in
-libmlxc and in glibc and compares the answers (15 800 comparisons: strings,
+libmlxc and in glibc and compares the answers (23 600 comparisons: strings,
 ctype, malloc, stdlib, unistd, signals, printf with every conversion and
 flag, stdio on files, time, pthread). Threads mlxlibc starts have mlxlibc's
 block behind the thread pointer, not glibc's, so Python never runs in them:
 their bodies are the library's own exports, while Python's threads (glibc
 threads, foreign to mlxlibc) take its mutexes and condition variables.
 `tools/mlxlibc_check.c` is the C side: linked against libmlxc and against
-glibc, the two programs print the same 121 lines; the glibc-linked one run
+glibc, the two programs print the same 159 lines; the glibc-linked one run
 under `libmlxc.so.1` as loader (no glibc in the process) prints the same
-130 lines as under glibc, the dlfcn section on an Mlx plugin and the
+168 lines as under glibc, the dlfcn section on an Mlx plugin and the
 program's `__thread` variables included; linked with libmlxc as its
 `PT_INTERP` it runs on its own; the system's echo, env, cat and sh run
 under the loader; and a C program crashing under it (a store through
 address 8, `abort()`) is reported with its functions and kept in
 `crashes.log`.
+
+## Math functions
+
+`elementary.mlx` has the functions programs call in inner loops, their
+usual paths as `@asm` with no call and no branch but the one that sends
+odd arguments elsewhere; `tools/libm_tables.py` writes their tables and
+polynomials (`libm_tables.mlx`) with 80 digits. Everything is SSE2 (and
+SSE4.1's rounding, as mlx4 takes for `@floor`), and the logarithms, `pow`,
+the sines, the arc tangents, `hypot` and `fma` have a second text with
+FMA, taken where the processor and the system have it (asked once;
+`__mlxlibm_fuse(0)` turns it off for a test).
+
+| function | how | largest error found, ulp | glibc 2.39's |
+|---|---|---|---|
+| `exp`, `exp2`, `expm1` | 2^(k/128) from a table, a polynomial | 0.51, 0.51, 0.62 | 0.51, 0.51, 0.79 |
+| `log`, `log2`, `log1p` | 1/c and ln c for 128 intervals, r exact | 0.51 (`log2` without FMA 0.52) | 0.52, 0.54, 0.79 |
+| `log10` | fdlibm's formula on `log` | 1.6 | 1.6 |
+| `pow` | ln x in two doubles, then e^ | 0.51 | 0.51 |
+| `sin`, `cos`, `tan` | 128 steps a turn, the rest in two doubles; from 2^20 on and beside multiples of a step with 190 bits of 2/pi | 0.59, 0.59, 0.61 | 0.52, 0.56, 0.55 |
+| `atan`, `atan2` | atan(k/64) for each quadrant, one division | 0.52, 0.54 | 0.52, 0.52 |
+| `asin`, `acos` | a polynomial, a root above 1/2 | 0.68 | 0.51, 0.52 |
+| `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh` | fdlibm's formulas on the functions above | 1.9, 1.9, 2.4, 1.8, 2.1, 1.7 | 1.9, 1.9, 2.1, 1.7, 2.0, 1.6 |
+| `cbrt`, `hypot` | a correction step | 0.67, 0.78 (subnormals; else 0.51) | 3.1, 0.5 |
+| `erf`, `erfc` | polynomials around k/16; e^(-x^2) times one in 2/(2 + x) | 0.84, 2.8 | 1.1, 3.5 |
+| `tgamma`, `lgamma` | sixteen polynomials and a rising product in two doubles; (x - 1) (x - 2) times one, 64 more, Stirling's series; the reflection | 0.74, 4.5 | 5.0, 4.5 |
+| the `f` variants | in doubles, short series, rounded once | 0.501 (`sinf`, `cosf`, `tanf` 0.54, `powf` 0.52) | 0.5 to 7 |
+
+The hyperbolic functions and `log10` take the steps of Sun's fdlibm, as
+glibc does and the browsers do, though tables of their own would come
+within 0.75 ulp: those would give JavaScript another last digit than
+WebKitGTK's in one result of twelve, these in one of fifty. Beside the
+zeros of `lgamma` below -2 its error counts from the point (some 1e-17),
+not in units of the result. With the processor set to round down, up or
+toward zero the errors are 1 to 2 ulp (`expm1` and what is built on it 6);
+`fma` by hand still rounds to the nearest then. The functions set no
+`errno`, and what flags the processor's own steps leave.
+
+`tests/math.c` measures the errors against 80-bit functions (random
+arguments, near 1, near multiples of pi/2, all bit patterns, special values
+alone and in pairs) and fails above a limit for each; `fmod`, `remainder`,
+`remquo`, `fma`, `fmaf`, `ldexp` and the rounding functions must have
+glibc's bits; NaNs come out quiet with what they carry; whole results
+(10^n, 2^n, cubes, small powers) are exact.
+
+## Numbers and text
+
+`tests/text.c` holds them to glibc's, which are exact: `strtod` and
+`strtof` (every bit, where the number ended, `errno`), `strtol` and
+`strtoul`, `snprintf` with every flag, width and precision and with any
+patterns at all, `sscanf` the same, `gmtime_r`, and calls on streams of
+every buffering; the arguments are random, the
+middles between two doubles written out in full, texts around the ends of
+the range, whole numbers and short decimals (hexadecimal texts are held to
+the processor's rounding: glibc's `strtod` loses a bit of some below the
+normal numbers). `check_mlxlibc.sh` runs a few
+million of them, `text LIBMLXC COUNT SEED` as many as one likes. Long
+doubles are read by way of `sscanf` there; `tests/longs.c` calls `strtold`
+itself, which only a program under the loader can. (A long double is
+right also for the middle between two written out in full, to 800 digits
+and from 10^-1200 to 10^400; beyond that a text of more than 57 digits
+nearer to a middle than those tell may be rounded to its other side.)
+
+Nanoseconds a call (`tests/bench.c`, and texts like those a page or a
+table holds):
+
+| | before | now | glibc |
+|---|---|---|---|
+| `strtod` of 17 digits | 1927 | 27 | 78 |
+| `strtod` of 40 digits | 4421 | 38 | 132 |
+| `strtod` of a subnormal number | 103289 | 38 | 123 |
+| `strtold` of 15 digits, of `1e4000` | 5485, 564701 | 281, 9664 | 79, 5509 |
+| `snprintf` `%Lg` of `1e4000`, of `1e-4000` | wrong | 173700, 1813000 | 9790, 6510 |
+| `strtol`, `atoi` | 32, 23 | 12, 12 | 13, 14 |
+| `snprintf` `%d` | 157 | 32 | 30 |
+| `snprintf` `%g` | 1292 | 70 | 142 |
+| `snprintf` `%.17g` | 1609 | 89 | 253 |
+| `snprintf` `%.2f` | 670 | 68 | 151 |
+| `snprintf` `%x`, `%08x` | 170 | 40, 59 | 29, 37 |
+| `snprintf` `%.40f` | 2000 | 1340 | 648 |
+| `fprintf` `%d %s\n` | 258 | 94 | 54 |
+| `fputc`, `fwrite` of 10 bytes | 41, 42 | 25, 28 | 3, 9 |
+| `gmtime_r` | 72 | 17 | 25 |
+
+(`fputc` and `fwrite` take the stream's lock; glibc leaves it out while a
+process has one thread, which this library cannot know: `std.thread` starts
+threads without it. The `_unlocked` calls take none here either.)
+
+## Speed
+
+`tests/bench.c` times the functions one by one, from 1 byte to 1 MiB;
+built once with `gcc -O2 -fno-builtin` it runs on glibc and, unchanged,
+under `libmlxc.so.1 ./bench`, and `tests/bench_table.py OURS GLIBC LIMIT`
+prints the rows of the two outputs that are more than LIMIT times slower.
+
+The sizes at which `memcpy` and `memset` go over to `rep movsb` and
+`rep stosb` are measured (Xeon with ERMS and FSRM, 2.1 GHz, nanoseconds,
+best of two runs; "loop" is 32-byte vectors):
+
+| bytes | move, loop | move, rep | fill, loop | fill, rep |
+|---|---|---|---|---|
+| 512 | 5.5 | 17.2 | 4.3 | 17.3 |
+| 1024 | 8.8 | 18.9 | 6.2 | 16.9 |
+| 2048 | 16.7 | 23.2 | 11.4 | 19.3 |
+| 4096 | 39.9 | 33.4 | 27.7 | 24.4 |
+| 8192 | 66.7 | 58.9 | 48.1 | 42.8 |
+| 1 MiB | 42008 | 37182 | 19680 | 19723 |
+
+malloc against glibc 2.39's on the same machine (tests/bench.c, nanoseconds
+a row; "before" is the heap up to a1e925b0b, one lock and a 16-byte header
+a block):
+
+| | before | now | glibc |
+|---|---|---|---|
+| malloc + free, 16 bytes | 73.0 | 6.5 | 7.6 |
+| malloc + free, 1 KiB | 168 | 5.7 | 7.9 |
+| malloc + free, 100000 bytes | 3223 | 32.3 | 19.7 |
+| calloc + free, 1 KiB | 191 | 10.5 | 20.0 |
+| random sizes to 1 KiB, many live | 115 | 4.8 | 13.6 |
+| the same on 4 threads | 469 | 10.5 | 13.1 |
+| realloc in steps | 3243 | 461 | 261 |
 
 ## What a program on mlxlibc gets, and does not yet
 

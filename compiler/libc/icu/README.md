@@ -25,6 +25,24 @@ hand.
     ./mlx build unicode        the generators, the tables, cldr.dat, the library, the headers
     tools/check_unicode.sh     builds it and runs the conformance tests and std.unicode's own
 
+## Speed
+
+Against ICU 74 (its C API, both through a function pointer), nanoseconds a
+UTF-16 unit of texts of 1000, but for a comparison of two texts of 12
+that part at the last:
+
+| | here | ICU 74 |
+|---|---|---|
+| `ucol_strcoll`, 12 letters / 12 Han | 80 / 129 (a call) | 24 / 52 |
+| `ucol_strcoll`, 1000 letters that part at the end | 0.5 | 0.6 |
+| `u_strToLower`, ASCII / Latin with accents / Han | 3.5 / 4.6 / 2.5 | 3.5 / 3.0 / 1.0 |
+| NFC, ASCII / Latin with accents / letters with marks | 0.5 / 0.5 / 36 | 0.35 / 0.35 / 11 |
+| NFD, ASCII / Latin with accents / letters with marks | 0.5 / 20 / 4 | 0.9 / 2.9 / 3.3 |
+| grapheme / word / line breaks, ASCII | 11 / 5 / 2.7 | 14 / 6 / 4.6 |
+| `usearch` without a match | 83 | 22 |
+| `ucol_getSortKey`, letters | 234 | 12 |
+| `ubidi_setPara`, letters | 106 | 4 |
+
 ## Parts
 
 | File | What |
@@ -87,6 +105,18 @@ from C programs compiled by mlx-cc:
   of them, with combining marks) as ICU does, all characters of the
   Chinese pinyin, stroke and zhuyin collations and Japanese's and Korean's
   too, and 20000 Han characters in the root's order
+- the short ways against the long ones: tests/shortways.c compares
+  547,488 random and constructed pairs of texts in 22 collations and 15
+  settings of the attributes by `ucol_strcoll`, which leaves out the
+  beginning they share and walks letters without buffers, and by their
+  sort keys, made of the whole texts; numbers in the digits of five
+  scripts against their values; 80,000 pairs in 400 tailorings of random
+  rules (contractions, prefixes, expansions), and four threads that make
+  one's table at the same moment; every code point's
+  decomposition against the quick check; normalizing by pieces against the
+  whole text at once; case mapping as it is read, every code point, against
+  the way with a language's rules, and into the text itself; a search
+  through 100,000 characters
 - the time zones (std.timezone.database): every zone's offsets from 1850
   to 2100, on both sides of every transition, against the files zic made
   of the same database (where the system has them;

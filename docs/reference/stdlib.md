@@ -1854,12 +1854,13 @@ can use it too.
   3t² − 2t³ between. The splash, MLX Observatory, `std.ui.vector`, the
   compositor and the Android runtime use these instead of copies of
   their own.
-- `sin(x)`, `cos(x)`: argument reduction by pi/2 in three parts, then
-  fdlibm's minimax kernels; within an ulp of the exact value for |x| up to
-  about 2^20 pi, 0 past 2^52 (NaN for the infinities and NaN).
+- `sin(x)`, `cos(x)`: argument reduction by pi/2 in three parts, from
+  about 2^20 on with the bits of 2/pi, then fdlibm's minimax kernels;
+  within 1.5 ulps of the exact value up to the largest double (NaN for the
+  infinities and NaN).
 - `exp(x)`, `ln(x)`, `log2(x)`, `log10(x)`: fdlibm's reductions and
-  polynomials, within an ulp; `log2` and `log10` take the exponent exactly,
-  so whole powers of two and of ten come out exact. `ln` of 0 is minus
+  polynomials, the first two within an ulp, the others within 2; `log2`
+  and `log10` take the exponent exactly, so whole powers of two and of ten come out exact. `ln` of 0 is minus
   infinity, of a negative number NaN; `exp` overflows to infinity past
   709.78 and underflows to 0 below -745.13.
 - `pow(x, y)` for `x > 0` (`exp(y ln x)`: a few ulps for results up to
@@ -1894,19 +1895,21 @@ can use it too.
   1e200 does not overflow and 1e-200 is not lost; within 2 ulps;
   infinite when either side is.
 - `atan(x)`, `atan2(y, x)`, `asin(x)`, `acos(x)`: the arc tangent from a
-  table of atan(k/8) in two parts and a short series, within 2 ulps;
+  table of atan(k/8) in two parts and a short series, within 2 ulps
+  (`atan2` 2.5);
   `atan2` is the angle of the point (x, y) in -pi..pi with C's cases for
   the axes, the two zeros (`atan2(0.0, -1.0)` is pi, `atan2(-0.0, -1.0)`
   is -pi) and the infinities; `asin` and `acos` are `atan2` of the
   triangle's sides, within 3 ulps, NaN outside -1..1.
-- `sinh(x)`, `cosh(x)`, `tanh(x)` on e^x: `cosh` within 2 ulps, `sinh`
-  within 3, `tanh` within 4; `sinh` and `cosh` reach infinity past
+- `sinh(x)`, `cosh(x)`, `tanh(x)` on e^x: `cosh` within 2.2 ulps, `sinh`
+  within 3.5, `tanh` within 5.5; `sinh` and `cosh` reach infinity past
   710.47, `tanh` is ±1 from 22 on; `sinh` and `tanh` return a zero or a
   tiny `x` as it came.
 
-The functions from `fmod` on are those of the repository's C library
-(`compiler/libc/libm.mlx`: the same reductions, constants and bits), in
-std for the programs that have no C library under them. None of them
+The functions from `fmod` on are in std for the programs that have no C
+library under them, in plain Mlx for every processor; the repository's C
+library has faster ones of its own (`compiler/libc/elementary.mlx`), and
+the two may differ in a last bit. None of them
 takes from the value arena: they can be called for every pixel.
 
 ```mlx
