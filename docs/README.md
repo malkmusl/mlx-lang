@@ -78,6 +78,9 @@ How the compiler itself works, normatively and concretely:
   written entirely in Mlx (lexer → parser → sema → comptime → LIR →
   x86_64 backend → ELF64), including where its current implementation is
   narrower than the normative spec
+- [`internals/fast-backend.md`](internals/fast-backend.md) — the fast back
+  end (`compiler/selfhost/backend/fx`): its IR, verifier, interpreter,
+  the passes built so far, the switches (`MLX_FX`) and `mlx-fx`.
 - [`internals/compiler-spec-mismatches.md`](internals/compiler-spec-mismatches.md)
   — where `mlx4` and `spec/00-language` disagree, one section a
   finding: the rule, a program that shows it, what the compiler does,
