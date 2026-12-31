@@ -11,7 +11,8 @@
 //   - strtol, strtoul and theirs: every base, the limits, signs, spaces;
 //   - snprintf: %d to %x with flags, widths and precisions, %s and %c, %e %f
 //     %g of doubles and long doubles of any size, of short decimals, of
-//     whole numbers and of the middles where rounding turns;
+//     whole numbers and of the middles where rounding turns, and of long
+//     doubles beyond double's range to their last digit;
 //   - vsnprintf with any patterns at all, %n and texts without an end too;
 //   - sscanf with any patterns on texts of numbers and half numbers;
 //   - gmtime_r: a time of each day of 4000 years, any time, the first and
@@ -219,6 +220,27 @@ static void printed(long count) {
     for (int e = -1074; e < 1024; e++) for (int p = 0; p < 20; p += 1 + (p > 3) * 4) { snprintf(f, sizeof f, "%%.%de", p); SAME(f, ldexp(1, e)); SAME(f, nextafter(ldexp(1, e), 0)); snprintf(f, sizeof f, "%%.%dg", p); SAME(f, ldexp(1, e)); }
     for (int e = -323; e < 309; e++) for (int p = 0; p < 20; p++) { char t[20]; sprintf(t, "1e%d", e); double d = strtod(t, 0); snprintf(f, sizeof f, "%%.%dg", p); SAME(f, d); SAME(f, nextafter(d, 0)); SAME(f, nextafter(d, INFINITY)); snprintf(f, sizeof f, "%%.%de", p); SAME(f, d * 9.5); }
 }
+// Long doubles beyond double's range, to their last digit (below 1 always a 5,
+// so one place before it is a middle), beside powers of ten, and where the
+// precision ends at the first digit.
+static void vast(long count) {
+    static char x[24000], y[24000]; char f[30], t[40];
+    for (long i = 0; i < count; i++) {
+        long double d = ldexpl(rnd() | 1ul << 63, below(2) ? (int)below(15300) + 961 : -(int)below(15370) - 1138);
+        if (below(3) == 0) { sprintf(t, "%s1e%d", below(2) ? "0." : "", below(2) ? (int)below(4600) + 320 : -(int)below(4600) - 330); d = strtold(t, 0); if (below(3)) d = nextafterl(d, below(2) ? 0 : INFINITY); }
+        int n = snprintf(x, sizeof x, "%.11700Le", d), place = atoi(strchr(x, 'e') + 1), digits = strchr(x, 'e') - x - 1; (void)n;
+        while (x[digits] == '0') digits--;
+        for (int k = 0; k < 6; k++) {
+            int c = below(3), precision = below(5) ? digits - 4 + (int)below(6) : (int)below(40); if (precision < 0) precision = 0;
+            if (c == 1) precision = below(3) ? precision : -place - 3 + (int)below(6) + (below(2) ? digits : 0); // (%f: the places behind the point)
+            if (precision < 0) precision = below(9);
+            if (precision > 20000) precision = 20000;
+            sprintf(f, "<%%%s%s.*L%c>", (const char *[]){ "", "#", "-", "0", "+" }[below(5)], below(4) ? "" : "7000", "efgEFG"[c + (below(2) ? 3 : 0)]);
+            size_t room = below(8) ? sizeof x : below(5000); x[0] = y[0] = 0; int m = snprintf(x, room, f, precision, d), o = o_snprintf(y, room, f, precision, d); checks++;
+            if (m != o || (room && strcmp(x, y))) { int at = 0; while (x[at] && x[at] == y[at]) at++; at = at > 30 ? at - 30 : 0; snprintf(t, 40, "%La, %d", d, precision); x[at + 80] = y[at + 80] = 0; bad(f, t, y + at, x + at); }
+        }
+    }
+}
 // Any pattern: conversions with any flags, widths, precisions and sizes and
 // text between them, the arguments in a va_list written by hand (in the
 // registers' areas, on the stack, long doubles aligned), texts without an
@@ -252,7 +274,7 @@ static void patterns(long count) {
             case 4: case 5: *p++ = 's'; pass((unsigned long)(precision >= 0 && below(2) ? border - precision : texts[below(5)])); break;
             case 6: *p++ = 'p'; pass(below(5) ? whole64() : 0); break;
             case 7: *p++ = "fFeEgGaA"[below(8)]; passReal(real64()); break;
-            case 8: *p++ = 'L'; if (below(4)) { *p++ = "fFeEgG"[below(6)]; passLong(below(2) ? real64() : (long double)rnd() / 3); } else { *p++ = "aA"[below(2)]; passLong(ldexpl(rnd(), (int)below(32900) - 16500)); } break;
+            case 8: *p++ = 'L'; if (below(4)) { *p++ = "fFeEgG"[below(6)]; passLong(below(3) ? real64() : below(2) ? (long double)rnd() / 3 : ldexpl(rnd(), (int)below(32900) - 16500)); } else { *p++ = "aA"[below(2)]; passLong(ldexpl(rnd(), (int)below(32900) - 16500)); } break;
             }
         }
         *p = 0; size_t size = below(4) ? sizeof x : below(60); memset(x, '?', 100); memset(y, '?', 100);
@@ -384,7 +406,7 @@ int main(int n, char **v) {
     o_vsnprintf = dlsym(l, "vsnprintf"); o_sscanf = dlsym(l, "sscanf"); o_gmtime_r = dlsym(l, "gmtime_r");
     long count = n > 2 ? atol(v[2]) : 100000;
     if (n > 3) state ^= strtoull(v[3], 0, 0) * 0x9E3779B97F4A7C15ull;
-    numbers(count); wholes(count); printed(count); patterns(count); scans(count); times(count); streams(l, count / 40); memories(l, count / 40);
+    numbers(count); wholes(count); printed(count); vast(count / 200); patterns(count); scans(count); times(count); streams(l, count / 40); memories(l, count / 40);
     if (wrong) { printf("FAIL numbers and text: %lu of %lu checks\n", wrong, checks); return 1; }
     printf("ok   numbers and text: %lu checks as glibc's\n", checks);
     return 0;

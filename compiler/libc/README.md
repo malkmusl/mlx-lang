@@ -149,9 +149,8 @@ and where it goes.
   `fseek`/`ftell`, `ungetc` into the buffer, the printf and scanf families
   with their `__isoc99_`, `__isoc23_` and `_chk` names, `perror`,
   `tmpfile`, `popen`/`pclose` (`/bin/sh -c`, the child waited for by its
-  stream), `%Lf` (a long double printed exactly within double's exponent
-  range, as the nearest double beyond; `%La` its own 16 digits anywhere),
-  glibc's `stdio_ext.h`
+  stream), `%Lf` (a long double printed exactly, to its last digit; beyond
+  double's range with a block of the heap), glibc's `stdio_ext.h`
   (`__fpending`, `__freading`, ...).
 - **`unistd.mlx`**, **`misc.mlx`**: the system call wrappers (`open`,
   `read`, `write`, `stat`, `mmap`, `ioctl`, `poll`, `epoll`, sockets,
@@ -375,6 +374,7 @@ table holds):
 | `strtod` of 40 digits | 4421 | 38 | 132 |
 | `strtod` of a subnormal number | 103289 | 38 | 123 |
 | `strtold` of 15 digits, of `1e4000` | 5485, 564701 | 281, 9664 | 79, 5509 |
+| `snprintf` `%Lg` of `1e4000`, of `1e-4000` | wrong | 173700, 1813000 | 9790, 6510 |
 | `strtol`, `atoi` | 32, 23 | 12, 12 | 13, 14 |
 | `snprintf` `%d` | 157 | 32 | 30 |
 | `snprintf` `%g` | 1292 | 70 | 142 |
