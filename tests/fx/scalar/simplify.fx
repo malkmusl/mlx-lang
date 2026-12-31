@@ -279,8 +279,30 @@ b0: ; entry
   store.8 v0 + 24, v14 !w
   ret v15
 }
-; Not: two symbols, two objects, the order of sums that may wrap.
-func @places_unknown sysv (int) -> (int) {
+; An object of the frame is no other one, no global and nothing that came
+; in with the parameters.
+func @strange_places sysv (int, int) -> (int) {
+  obj o0 32 align 8 words 0
+  obj o1 32 align 8 words 0
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = oaddr o0 + 0
+  v3: i64 = oaddr o1 + 24
+  v4: i64 = const 40
+  v5: i64 = add v0, v4
+  v6: i64 = gaddr $1000 + 0
+  v7: i64 = icmp.eq v2, v3
+  v8: i64 = icmp.ne v5, v3
+  v9: i64 = icmp.eq v6, v2
+  store.8 v0 + 0, v7 !w
+  store.8 v0 + 8, v8 !w
+  store.8 v0 + 16, v9 !w
+  ret v1
+}
+; Not: two symbols, an object's end, what a pointer in memory says, a sum
+; with an index, the order of sums that may wrap.
+func @places_unknown sysv (int, int) -> (int) {
   obj o0 32 align 8 words 0
   obj o1 32 align 8 words 0
 b0: ; entry
@@ -291,10 +313,17 @@ b0: ; entry
   v4: i64 = gaddr $1000 + 0
   v5: i64 = gaddr $1002 + 0
   v6: i64 = icmp.eq v4, v5
-  v7: i64 = oaddr o0 + 0
+  v7: i64 = oaddr o0 + 32
   v8: i64 = oaddr o1 + 0
   v9: i64 = icmp.eq v7, v8
+  v10: i64 = load.8 v0 + 0 !w
+  v11: i64 = icmp.eq v10, v8
+  v12: i64 = param int 1
+  v13: i64 = add v0, v12
+  v14: i64 = icmp.eq v13, v8
   store.8 v0 + 0, v3 !w
   store.8 v0 + 8, v6 !w
+  store.8 v0 + 16, v11 !w
+  store.8 v0 + 24, v14 !w
   ret v9
 }
