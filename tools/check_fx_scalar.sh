@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The scalar passes of the fast back end (compiler/selfhost/backend/fx/passes:
-# simplify, gvn, sccp, dse, ifconv, narrow, divide, thread, libcalls), each on its own functions
+# clean, simplify, gvn, sccp, dse, ifconv, narrow, divide, thread, libcalls), each on its own functions
 # of tests/fx/scalar: NAME.fx holds, for every rule of the pass, a
 # function where the rule acts and one where it must not; NAME.expected
 # is what the pass (then dce and clean) makes of them. The verifier and
@@ -23,7 +23,7 @@ if [[ -z "$fx" ]]; then
 fi
 tests=tests/fx/scalar
 total=0
-for name in simplify gvn sccp dse ifconv narrow divide thread libcalls; do
+for name in clean simplify gvn sccp dse ifconv narrow divide thread libcalls; do
     [[ -f "$tests/$name.fx" ]] || continue
     "$fx" verify "$tests/$name.fx" > /dev/null || fail "$name.fx is not taken by the verifier"
     "$fx" pass "$name,dce,clean" "$tests/$name.fx" > "$work/$name.out" || fail "$name: $(tail -1 "$work/$name.out")"
