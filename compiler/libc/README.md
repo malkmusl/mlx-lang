@@ -120,8 +120,11 @@ and where it goes.
   `strerror` (glibc's texts), `strsignal`, the
   `__ctype_*_loc` tables.
 - **`stdlib.mlx`**, **`bignum.mlx`**: `strtol`/`strtod` (exact, through
-  1536-bit integers), `qsort`, `bsearch`, `rand` (glibc's TYPE_3
+  1536-bit integers), `rand` (glibc's TYPE_3
   sequence), `getenv`/`setenv`, `exit` and `atexit`, `system`.
+- **`sort.mlx`**: `qsort` and `qsort_r`, a merge sort (elements that
+  compare equal keep their order, as on glibc; a sorted array costs one
+  comparison an element), in place when there is no memory; `bsearch`.
 - **`format.mlx`**: the printf engine: integers, strings, `%p`, `%n`,
   `%m`, and doubles formatted exactly (`%f`, `%e`, `%g`, `%a`) digit by
   digit, rounded as glibc rounds; a sink into a buffer or a stream; a

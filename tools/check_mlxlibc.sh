@@ -12,6 +12,8 @@
 #     with the processor's vectors and with those of 16 bytes;
 #   - compiler/libc/tests/heap.c: malloc and its family, from one thread
 #     and from several, across fork, and under the leak check;
+#   - compiler/libc/tests/sort.c: qsort, qsort_r and bsearch, every size of
+#     element, whatever the comparison answers, and without memory;
 #   - compiler/libc/tests/locks.c: mutexes, condition variables and
 #     read-write locks between threads and between processes, keys, the
 #     environment, the clocks;
@@ -156,6 +158,11 @@ for threads in 1 4 8; do
     heap=$(timeout 120 env -i "$lib" "$work/heap" $threads 2>&1) || fail "malloc, $threads threads: $(tail -5 <<< "$heap")"
 done
 heap=$(XDG_STATE_HOME="$work/watched" MLX_LEAK_CHECK=1 timeout 240 "$lib" "$work/heap" 2 2>&1) || fail "malloc, watched: $(tail -5 <<< "$heap")"
+gcc -O1 -fno-builtin -Wall -Wextra compiler/libc/tests/sort.c -o "$work/sort" 2> "$work/gcc.log" || fail "gcc: $(head -5 "$work/gcc.log")"
+[[ ! -s "$work/gcc.log" ]] || fail "gcc warnings: $(head -5 "$work/gcc.log")"
+sort=$(timeout 120 "$work/sort" 2>&1) || fail "qsort on glibc: $(tail -3 <<< "$sort")"
+sort=$(timeout 120 env -i "$lib" "$work/sort" 2>&1) || fail "qsort: $(tail -5 <<< "$sort")"
+echo "$sort"
 gcc -O1 -fno-builtin -Wall -Wextra compiler/libc/tests/locks.c -o "$work/locks" -lpthread 2> "$work/gcc.log" || fail "gcc: $(head -5 "$work/gcc.log")"
 [[ ! -s "$work/gcc.log" ]] || fail "gcc warnings: $(head -5 "$work/gcc.log")"
 locks=$(timeout 120 "$work/locks" 2>&1) || fail "locks on glibc: $(tail -3 <<< "$locks")"
