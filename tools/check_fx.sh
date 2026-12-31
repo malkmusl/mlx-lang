@@ -88,6 +88,7 @@ cmp -s "$tests/mem2reg.expected" "$work/mem2reg.out" || fail "mem2reg makes othe
 "$fx" pass all "$tests/ops.fx" > "$work/all.fx" || fail "the passes on ops.fx: $(tail -1 "$work/all.fx")"
 "$fx" compare "$tests/ops.fx" "$work/all.fx" > "$work/all.cmp" || fail "the passes change what a function does: $(grep different "$work/all.cmp")"
 echo "ok   mem2reg promotes four functions' slots and leaves two (an address given away, a narrower read); the passes keep what every test function does"
+tools/check_fx_scalar.sh "$fx" || fail "the scalar passes (tools/check_fx_scalar.sh)"
 
 "$fx" pass sroa,mem2reg,dce,clean "$tests/sroa.fx" > "$work/sroa.out" || fail "sroa: $(tail -1 "$work/sroa.out")"
 cmp -s "$tests/sroa.expected" "$work/sroa.out" || fail "sroa makes otherwise: $(diff "$tests/sroa.expected" "$work/sroa.out" | head -8)"
