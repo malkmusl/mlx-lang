@@ -46,6 +46,9 @@ pub const Stats = struct {
 }
 
 const Scan = struct {
+    // tryFree: the interval was begun before a loop and no register is
+    // free up to its use.
+    unhoist: bool
     a: *iv.Alloc
     // The intervals not yet taken: a heap of (start << 32 | interval).
     heap: [*]u64
@@ -173,9 +176,34 @@ fn splitTail(sc: *Scan, id: u32, place: u32) -> void {
     push(sc, tail)
 }
 
+// Where a value that waits in its slot from `from` comes back into a
+// register for its use at `use`: at the use, or, when the use is in a
+// loop the wait began outside of, at the start of the block that follows
+// the last block of the least depth between them, so that the load is
+// not repeated in the loop.
+fn outOfLoops(a: *iv.Alloc, from: u32, use: u32) -> u32 {
+    const l = &a.*.live
+    const first = l.*.thingBlock[from / 2]
+    const last = l.*.thingBlock[use / 2]
+    var place = use
+    if last <= first { return place }
+    var least = l.*.depth[last]
+    if least == 0 { return place }
+    var b = last
+    while b > first {
+        b -= 1
+        if l.*.depth[b] < least {
+            least = l.*.depth[b]
+            place = l.*.blockFrom[b + 1]
+            if least == 0 { break }
+        }
+    }
+    return place
+}
+
 // The interval goes to its slot from its start; what follows the next
 // use that needs a register comes back into the scan.
-fn toSlot(sc: *Scan, id: u32) -> bool {
+fn toSlot(sc: *Scan, id: u32, hoist: bool) -> bool {
     const a = sc.*.a
     const it = &a.*.intervals[id]
     const first = iv.firstUse(a, id, it.*.from, iv.U_MUST)
@@ -188,7 +216,10 @@ fn toSlot(sc: *Scan, id: u32) -> bool {
     a.*.spills += 1
     if a.*.remat[it.*.vreg] == 0 { a.*.needsSlot[it.*.vreg] = 1 }
     if first != NONE32 {
-        const child = iv.split(a, id, first)
+        var place = first
+        if hoist { place = outOfLoops(a, it.*.from, first) }
+        const child = iv.split(a, id, place)
+        if a.*.intervals[child].from < first { a.*.intervals[child].flags |= iv.I_HOIST }
         push(sc, child)
     }
     return true
@@ -235,6 +266,20 @@ fn tryFree(sc: *Scan, id: u32) -> bool {
             if p != NONE32 && p < free[r] { free[r] = p }
         }
         r += 1
+    }
+    if it.*.flags & iv.I_HOIST != 0 {
+        it.*.flags &= ~iv.I_HOIST
+        const need = iv.firstUse(a, id, pos, iv.U_MUST)
+        var held = false
+        r = 0
+        while r < 16 {
+            if need != NONE32 && free[r] > need { held = true }
+            r += 1
+        }
+        if !held {
+            sc.*.unhoist = true
+            return false
+        }
     }
     var wish = it.*.hintReg
     if wish == NONE32 && it.*.hintVreg != NONE32 {
@@ -355,7 +400,7 @@ fn allocateBlocked(sc: *Scan, id: u32) -> bool {
     if first_must == NONE32 || best == NONE32 || farthest < first_any || farthest <= pos {
         // Every register is needed sooner than this interval: it is
         // the one that waits in its slot.
-        return toSlot(sc, id)
+        return toSlot(sc, id, true)
     }
     // The register is taken from who has it.
     var limit = a.*.intervals[id].to
@@ -379,7 +424,7 @@ fn allocateBlocked(sc: *Scan, id: u32) -> bool {
             var rest = other_id
             if a.*.intervals[other_id].from < pos { rest = iv.split(a, other_id, pos) }
             a.*.intervals[rest].reg = iv.NOREG
-            if !toSlot(sc, rest) { return false }
+            if !toSlot(sc, rest, true) { return false }
         } else {
             k += 1
         }
@@ -411,6 +456,7 @@ fn scan(a: *iv.Alloc) -> bool {
     const s = a.*.s
     var sc: Scan = undefined
     sc.a = a
+    sc.unhoist = false
     sc.heapCap = @intCast(usize, a.*.intervalCount) + 64
     sc.heap = live.u64s(s, sc.heapCap)
     sc.heapCount = 0
@@ -473,10 +519,17 @@ fn scan(a: *iv.Alloc) -> bool {
             return false
         }
         if a.*.intervals[id].flags & iv.I_FORCE != 0 {
-            if !toSlot(&sc, id) { return false }
+            if !toSlot(&sc, id, true) { return false }
             continue
         }
         if !tryFree(&sc, id) {
+            if sc.unhoist {
+                // No register is free up to the use in the loop: the
+                // value waits in its slot up to the use after all.
+                sc.unhoist = false
+                if !toSlot(&sc, id, false) { return false }
+                continue
+            }
             if !allocateBlocked(&sc, id) {
                 if a.*.failure == iv.FAIL_NONE {
                     a.*.failure = iv.FAIL_REGISTERS
