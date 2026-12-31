@@ -249,3 +249,53 @@ b0: ; entry
   v6: i64 = bitcast v5
   ret v6
 }
+func @blank sysv (int, int) -> (int) {
+  obj o0 16 align 16 words 0
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = oaddr o0 + 0
+  v3: v128 = vconst 0x700000003 0x9
+  store.16 v2 + 0, v3 !w
+  v4: i64 = const 0
+  br b1
+b1:
+  v5: i64 = phi [b0: v4] [b1: v11]
+  v6: i64 = load.4 v2 + 4 !w
+  v7: i64 = add v6, v0
+  store.4 v2 + 4, v7 !w
+  v8: i64 = load.4 v2 + 8 !w
+  v9: i64 = add v8, v7
+  store.4 v2 + 8, v9 !w
+  v10: i64 = const 1
+  v11: i64 = add v5, v10
+  v12: i64 = const 5
+  v13: i64 = icmp.ult v11, v12
+  brif v13, b1, b2
+b2:
+  v14: i64 = load.4 v2 + 0 !w
+  v15: i64 = load.4 v2 + 8 !w
+  v16: i64 = load.4 v2 + 12 !w
+  v17: i64 = add v14, v15
+  v18: i64 = add v17, v16
+  ret v18
+}
+func @filled sysv (int, int) -> (int) {
+  obj o0 16 align 16 words 0
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = oaddr o0 + 0
+  v3: v128 = vconst 0x700000003 0x9
+  store.16 v2 + 0, v3 !w
+  brif v1, b1, b2
+b1:
+  v4: v128 = load.16 v0 + 0 !w
+  store.16 v2 + 0, v4 !w
+  br b2
+b2:
+  v5: v128 = load.16 v2 + 0 !w
+  store.16 v0 + 16, v5 !w
+  v6: i64 = load.4 v2 + 4 !w
+  ret v6
+}

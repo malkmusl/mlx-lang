@@ -169,7 +169,8 @@ Built:
   of a known size or of a literal in place of their call; calls that only
   read keep what is known of the memory; what follows a call that does
   not return is cut off. The client names the functions (`Client.callee`,
-  asked with `Config.knowsCallees`).
+  asked with `Config.knowsCallees`: on at level 2, never for Mlx, whose
+  programs may name a function `memcpy` and mean their own).
 - `passes/loads.mlx`: a load whose bytes are known on every way to it is
   the choice of them, also round a loop; with one way where they are not,
   the load moves to the end of that way.
@@ -188,7 +189,6 @@ Built:
   no division, not a branch with a cold way; a float phi only where
   `Config.floatChoice` says the back end has minss and maxss and the
   choice is one).
-  no division, no float phi, not a branch with a cold way).
 - `passes/copies.mlx`: a call of `memcpy` with a known size up to 64
   bytes, or of `memset` with zeros, becomes the operation, which the
   passes over objects take apart.
@@ -201,7 +201,9 @@ Built:
   take none.
 
 - `passes/halves.mlx`: a word that is two halves put together (a small
-  structure passed or returned by value) and only taken apart again:
+  structure passed or returned by value) and only taken apart again
+  (loads first, then stores, then phis, the readers counted anew between
+  them):
   a load of eight bytes read by halves is two loads of four, a store of
   two halves is two stores, a phi of such words is two phis (of floats
   where both ends are floats). A word something reads whole stays.
@@ -213,9 +215,11 @@ Built:
   never one of two addresses of the function's own objects (they would
   escape). In a loop the gain has to be larger, a loop's edge back stays.
   A block that goes along as a whole and brings no value of its own (a
-  check's lone call and trap) is worth its bytes alone. Last of the late
-  passes. Of checks whose reports became one, a crash report names the
-  line of one of them.
+  check's lone call and trap) is worth its bytes alone. It runs behind
+  `tails`, which only takes ends that are the same to the last operand
+  but knows more of them. Of checks whose reports became one, a crash
+  report of a C++ program names the line of one of them; in Mlx's
+  functions both passes join only what traps on one line of the source.
 - `sroa.mlx`: a local object used by its parts only comes apart into
   them. Before that `constants`: an object that is made once, as a whole
   copy of constant data (in one piece or word by word), and only read
@@ -349,16 +353,14 @@ a function are *the same* on an input when they return the same value,
 make the same calls in the same order with the same arguments and
 reachable memory, and leave the same memory behind. Which objects a
 callee can reach is found while running, from the values. A run that
-meets what the interpreter does not model (32-bit value types, vectors,
-conversions between integers and floats, square root, rounding, checked
-arithmetic, count of leading zeros, byte swap) or reaches its step
-limit gives no verdict; that is counted, never taken for "the same".
-A load from constant data whose bytes the client cannot say (a
-relocation) gives one fixed number per place.
 meets what the interpreter does not model (32-bit value types, the
 packed conversions, square roots and reciprocals, square root, rounding,
-checked arithmetic, count of leading zeros, byte swap) or reaches its
-step limit gives no verdict; that is counted, never taken for "the same".
+conversions with unsigned integers, count of leading zeros, byte swap)
+or reaches its step limit gives no verdict; that is counted, never taken for "the same".
+A load from constant data whose bytes the client cannot say (a
+relocation) gives one fixed number per place. Checked arithmetic traps
+as the machine does, and a call of the C library's functions of memory
+is run where the client names it.
 
 ## Switches
 
@@ -375,7 +377,7 @@ All are environment variables of mlx-cc; mlx4 reads `MLX_FX`,
 | `MLX_FX_PASSES=-gvn,+licm,none,all` | passes off and on by name |
 | `MLX_FX_FUNCTION=TEXT` | only functions whose name holds TEXT |
 | `MLX_FX_LIMIT=N` | only the first N functions |
-| `MLX_FX_PASS_LIMIT=N` | at most N rewrites over all functions; a pass that does not count its rewrites one by one (the three built ones) counts as one (to bisect) |
+| `MLX_FX_PASS_LIMIT=N` | at most N rewrites over all functions; a pass that does not count its rewrites one by one counts as one (to bisect) |
 | `MLX_FX_MAX_NODES=N` | larger functions stay with the old way (default 400000) |
 | `MLX_FX_DUMP=TEXT[:PASS]` | the text form of the functions whose name holds TEXT (`all`), after PASS (`import`, a pass name, `end`, `all`) |
 | `MLX_FX_STATS=1` | on stderr: functions and instructions seen, taken, refused by reason, rewrites per pass |
@@ -414,14 +416,18 @@ function of `tests/fx/verify` with the message beside it, runs the
 interpreter against `tests/fx/ops.expected`, mem2reg against
 `tests/fx/mem2reg.expected`, the parallel copies on 302 sets of moves,
 the register allocation on 600 random machine functions (each
-allocated, checked and simulated, 3600 wrong allocations for the
-checker),
-the scalar passes against `tests/fx/scalar` and on 2000 random
+allocated, checked and simulated, some 3500 wrong allocations for the
+checker) and on 8000 small ones, sroa, forward, alias, the inliner,
+halves, ends and borrow against their `.expected` files, the scalar
+passes against `tests/fx/scalar` and on 2000 random
 functions (`tools/check_fx_scalar.sh`), the vector passes against
 `tests/fx/vector` and on 1000 random ones (`tools/check_fx_vector.sh`),
 and builds and runs the C test programs of `compiler/cc/tests` (with
-`--cpp` the C++ ones too) with `MLX_FX=1`, the verifier and the
-comparison after every pass.
+`--cpp` the C++ ones too) four times, the verifier and the comparison
+after every pass: with `MLX_FX=1`; with `MLX_FX=2` beside mlx-cc's own
+inliner and without it; and with the fast back end's own machine code.
+Then it reads what must be so in the finished code of a few programs:
+the inliner's decisions, constant data, shared ends, lent objects.
 
 `tools/check_fx_random.sh [COUNT] [FIRST_SEED] [SIZE]` makes random C++
 programs (`tools/fx/random_program.py SEED [SIZE]`: small structs by
@@ -433,12 +439,8 @@ installed; `random_arith.py` (values at their edges), `random_memory.py`
 (accesses that meet), `random_forms.py` (values and addresses with
 several readers of different widths) and `random_lent.py` (objects lent
 to calls that give them back or keep them) make as many C programs of small
-functions. A test program that a fault of fx
-installed; `random_arith.py` (values at their edges) and
-`random_memory.py` (accesses that meet) make as many C programs of small
 functions, `random_vectors.py` as many C++ ones over values of 128 bits.
-A test program that a fault of fx
-came down to is `compiler/cc/tests/fx*.c`.
+A test program that a fault of fx came down to is `compiler/cc/tests/fx*.c`.
 
 ## The register allocation
 
@@ -550,8 +552,7 @@ chose between what came in and itself is what came in.
   A loop without effects whose values all come from constants and
   constant data (the length of a literal counted by a loop, a hash of a
   name) is run by the compiler, up to 1024 turns: its last turn stays,
-  entered with the values it has then, and folds away.
-  turns (turns x nodes at most 64) is laid out turn after turn. A loop
+  entered with the values it has then, and folds away. A loop
   over lanes (one block that calls nothing) may have 16 turns and 96
   nodes, 48 when it stores nothing, where the client takes vectors;
   there the counters and the arithmetic on them alone do not count, for
@@ -730,6 +731,8 @@ same (the arguments in the C convention's registers, the callee keeps
 rbx, rbp, r12 and r13). What Mlx's code has that C's has not:
 
 - **Checked arithmetic**: `addt`, `subt`, `mult` give a value or trap.
+  They are 64-bit operations whatever bits their readers look at: the
+  overflow asked about is that of 64 bits.
   They are numbered like pure nodes, but they stay where they are, and
   stay when nobody reads them. `sccp` makes a plain operation of one
   whose operands' ranges, or a branch above it (`i + 1` below `i < n`),
@@ -789,7 +792,7 @@ function whose code it is in.
 fields. A piece of a copy the program never reads need not be loaded
 (`M_PIECE`), while a load the program wrote stays.
 
-`sink` (`passes/sink.mlx`) runs last: a compare with a constant that
+`sink` (`passes/sink.mlx`) runs last, for Mlx's functions only: a compare with a constant that
 several branches ask is made again in front of each, and a value read
 only on ways that run less often is made there.
 
