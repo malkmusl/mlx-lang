@@ -27,7 +27,12 @@
 //     those ways, the block's few nodes (COPY at most) once more. Not a
 //     loop's header (that would peel it, or make a second way into the
 //     loop) and no copy that jumps back to one (a second way round); not
-//     in an irreducible function (C26).
+//     in an irreducible function (C26);
+//   - else, where the block is phis and a branch on one of them, a way
+//     that brings a compare made in the block it comes from, for this
+//     branch alone, gets a copy that ends in the branch itself: the
+//     compare is asked there and never becomes a number (`asks`;
+//     `if (a ? x < y : z == w)`). The same limits.
 //
 // A value of the copied block has two definitions then; its readers
 // elsewhere read the one that reaches them, or a phi of both
@@ -47,6 +52,8 @@ const COPY: u32 = 4
 const PHIS: u32 = 24
 const ROUNDS: u32 = 6
 const BLOCKS: u32 = 8192
+// passBy's `way` for a copy that keeps the branch.
+const ASKED: u32 = 3
 // Branches asked per edge.
 const CLIMB: u32 = 24
 
@@ -314,8 +321,18 @@ fn pin(t: *Thread, value: u32) -> void {
     if b != NONE32 && b < t.*.blocks { t.*.pinned[b] = 1 }
 }
 
+// Whether the way in by edge k brings a compare of the block it comes
+// from that only `phi`, the condition of b's branch, reads.
+fn asks(f: *ir.Func, u: *uses.Uses, b: u32, k: u32, phi: u32) -> bool {
+    const from = ir.predBlock(f, b, k)
+    if f.*.blocks[from].flags & ir.B_DEAD != 0 || f.*.nodes[f.*.blocks[from].last].op != ops.BR { return false }
+    const value = ir.resolve(f, ir.phiArg(f, phi, k))
+    const op = f.*.nodes[value].op
+    return (op == ops.ICMP || op == ops.FCMP) && f.*.nodes[value].block == from && value < u.*.nodeCount && uses.count(u, value) == 1
+}
+
 // Block b's edges whose answer is `way` into a copy of it that jumps to
-// the answer's target.
+// the answer's target (way ASKED: that branches as b does).
 fn passBy(t: *Thread, u: *uses.Uses, b: u32, way: u32, ways: [*]u8, olds: [*]u32, news: [*]u32, count: u32, r: *loops.Repair) -> void {
     const f = t.*.f
     const copy = ir.newBlock(f)
@@ -368,17 +385,32 @@ fn passBy(t: *Thread, u: *uses.Uses, b: u32, way: u32, ways: [*]u8, olds: [*]u32
         k += 1
     }
     const last = f.*.blocks[b].last
-    const target = ir.succ(f, b, way)
-    const jump = ir.add(f, copy, NONE32, ops.BR, ops.T_NONE, target, NONE32, NONE32)
-    f.*.sources[jump] = f.*.sources[last]
-    const from_b = ir.findPred(f, target, b, way)
-    const from_copy = ir.addPred(f, target, copy, 0)
-    var at = f.*.blocks[target].first
-    while at != NONE32 && f.*.nodes[at].op == ops.PHI {
-        const v = loops.mapped(f, olds, news, count, ir.phiArg(f, at, from_b))
-        ir.setPhiArg(f, at, from_copy, v)
-        pin(t, v)
-        at = f.*.nodes[at].next
+    var side = way
+    var sides_left: u32 = 1
+    if way == ASKED {
+        const cond = loops.mapped(f, olds, news, count, f.*.nodes[last].a)
+        const branch = ir.add(f, copy, NONE32, ops.BRIF, ops.T_NONE, cond, ir.succ(f, b, 0), ir.succ(f, b, 1))
+        f.*.nodes[branch].flags = f.*.nodes[last].flags
+        f.*.sources[branch] = f.*.sources[last]
+        side = 0
+        sides_left = 2
+    } else {
+        const jump = ir.add(f, copy, NONE32, ops.BR, ops.T_NONE, ir.succ(f, b, way), NONE32, NONE32)
+        f.*.sources[jump] = f.*.sources[last]
+    }
+    while sides_left > 0 {
+        const target = ir.succ(f, b, side)
+        const from_b = ir.findPred(f, target, b, side)
+        const from_copy = ir.addPred(f, target, copy, if way == ASKED { side } else { 0 })
+        var at = f.*.blocks[target].first
+        while at != NONE32 && f.*.nodes[at].op == ops.PHI {
+            const v = loops.mapped(f, olds, news, count, ir.phiArg(f, at, from_b))
+            ir.setPhiArg(f, at, from_copy, v)
+            pin(t, v)
+            at = f.*.nodes[at].next
+        }
+        side += 1
+        sides_left -= 1
     }
     // The block's values as others read them.
     k = 0
@@ -430,7 +462,8 @@ fn visit(t: *Thread, u: *uses.Uses, b: u32, olds: [*]u32, news: [*]u32, r: *loop
         known[@intCast(usize, way)] += 1
         k += 1
     }
-    if known[2] == edges { return 0 }
+    const phi = ir.resolve(f, f.*.nodes[last].a)
+    if known[2] == edges && !(f.*.nodes[phi].op == ops.PHI && f.*.nodes[phi].block == b && edges > 1 && uses.count(u, phi) == 1) { return 0 }
     if known[0] == edges || known[1] == edges {
         if !loops.spend(f.*.session) { return 0 }
         cfg.foldBranch(f, b, if known[0] == edges { 0 } else { 1 })
@@ -453,13 +486,46 @@ fn visit(t: *Thread, u: *uses.Uses, b: u32, olds: [*]u32, news: [*]u32, r: *loop
         }
         way += 1
     }
-    if known[0] == 0 && known[1] == 0 { return 0 }
+    var asked: u32 = 0
+    if known[0] == 0 && known[1] == 0 {
+        // The ways that bring their own question (the last of the ways
+        // has the block for itself then).
+        if f.*.nodes[phi].op != ops.PHI || f.*.nodes[phi].block != b || uses.count(u, phi) != 1 { return 0 }
+        way = 0
+        while way < 2 {
+            const target = ir.succ(f, b, way)
+            if f.*.blocks[target].flags & ir.B_LOOP_HEAD != 0 && f.*.blocks[target].rpo <= f.*.blocks[b].rpo { return 0 }
+            way += 1
+        }
+        k = 0
+        while k < edges {
+            if asks(f, u, b, k, phi) { asked += 1 }
+            k += 1
+        }
+        if asked == 0 { return 0 }
+    }
     const count = survey(t, u, b, olds)
     if count == NONE32 || b == f.*.entry { return 0 }
+    if asked != 0 && (count == 0 || f.*.nodes[olds[count - 1]].op != ops.PHI) { return 0 }
     lift(f, b)
     var made: u32 = 0
     t.*.pinned[b] = 1
     const first = r.*.madeCount
+    while asked > 0 && f.*.blocks[b].predCount > 1 {
+        // (One edge at a time: each has its own copy.)
+        k = 0
+        var found = false
+        while k < f.*.blocks[b].predCount {
+            const mine = !found && asks(f, u, b, k, phi)
+            ways[k] = if mine { @intCast(u8, ASKED) } else { 2 }
+            if mine { found = true }
+            k += 1
+        }
+        if !found || !loops.spend(f.*.session) { break }
+        passBy(t, u, b, ASKED, ways, olds, news, count, r)
+        made += 1
+        asked -= 1
+    }
     // (With every way known the block itself is the copy for one.)
     way = 0
     while way < 2 {
