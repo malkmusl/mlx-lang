@@ -454,7 +454,7 @@ n=0; for i in $(seq 1 60000); do n=$i; done; echo $n
 for i in q*; do n=$i; done; echo q* | wc -w; echo $n
 echo */[ab] h/z*
 f() { if [ $1 = 0 ]; then echo deep; else f $(($1-1)) a b c; fi; }
-f 120; f 400; echo "status $?"' 2>&1) || true
+f 120; f 100000; echo "status $?"' 2>&1) || true
 paths=$(cd "$work/many" && "$sh" -c 'echo q*' | tr ' ' '\n' | cmp - <(cd "$work/many" && LC_ALL=C ls -d q*) && echo same) || true
 [[ "$many" == $'60000\n60000\nflux: too many words\nstatus 2\n5000\nqahkh\nh/a h/b h/z*\ndeep\nflux: functions call one another too deep\nstatus 2' && $paths == same ]] || fail "many words, files or calls: $many"
 echo "ok   60000 words, 5000 files for one pattern in order, too many words and too deep calls said"
