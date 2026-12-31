@@ -5,6 +5,7 @@
 // more constants in a loop than there are registers.
 #include <stdio.h>
 #include <string.h>
+#include <emmintrin.h>
 typedef float F __attribute__((vector_size(16)));
 typedef int I __attribute__((vector_size(16)));
 typedef unsigned U __attribute__((vector_size(16)));
@@ -86,6 +87,15 @@ __attribute__((noinline)) F polynomial(const F *from, int n) {
     }
     return sum;
 }
+// A shuffled value moved by five bytes: its halves lie over the edges
+// of the words that were shuffled.
+__attribute__((noinline)) void slide(unsigned char *out, int m, B v) {
+    __m128i all = _mm_set1_epi32(m), turned = _mm_shuffle_epi32((__m128i)v, 0x39);
+    H a = (H)_mm_slli_si128(all, 5), b = (H)_mm_srli_si128(turned, 3);
+    for (int i = 0; i < 8; i++) { unsigned short e = a[i]; memcpy(out + i * 2, &e, 2); }
+    for (int i = 0; i < 8; i++) { unsigned short e = b[i]; memcpy(out + 16 + i * 2, &e, 2); }
+}
+
 int main(void) {
     unsigned from[32];
     for (int i = 0; i < 32; i++) from[i] = next();
@@ -114,5 +124,8 @@ int main(void) {
     for (int i = 0; i < 3; i++) showF("places", many[i]);
     F points[4] = {{0.5f, 0.25f, -0.5f, 1}, {0, 0.125f, -1, 0.75f}, {1, -0.25f, 0.5f, 0.5f}, {-1, 0, 0.5f, 0.25f}};
     showF("polynomial", polynomial(points, 4));
+    unsigned char slid[32];
+    slide(slid, 0x04030201, (B)words);
+    for (int i = 0; i < 32; i++) printf("%02x%s", slid[i], i % 16 == 15 ? "\n" : "");
     return 0;
 }
