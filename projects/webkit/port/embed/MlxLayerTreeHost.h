@@ -463,6 +463,7 @@ private:
     static HashSet<MlxLayerTreeHost*>& allHosts();
     static void forEachHost(void (MlxLayerTreeHost::*)());
     void didTakeRenderingUpdate();
+    void wheelOnThread(Ref<ThreadedScrollingTree>&&, const PlatformWheelEvent&, MonotonicTime);
     void wheelToMainThread(const PlatformWheelEvent&, OptionSet<WheelEventProcessingSteps>);
     void wheelToMainThreadLocked(const PlatformWheelEvent&, OptionSet<WheelEventProcessingSteps>) WTF_REQUIRES_LOCK(m_stateLock);
     void wheelAskedOfPage(uint64_t question, const PlatformWheelEvent&, OptionSet<WheelEventProcessingSteps>);

@@ -1006,6 +1006,17 @@ run_scenario threadscroll-smooth "$work/threadscroll.script" "$work/voyager-thre
 places=$(sed -nE 's/^voyager: title ts:0:0:4000:0:([0-9]+)$/\1/p' "$work/voyager.log" | tail -1)
 (( ${places:-0} >= 4 )) || { cat "$work/voyager.log" >&2; fail "a script's smooth scroll to 4000 was not animated (${places:-no} positions on the way)"; }
 echo "ok   a script's smooth scroll is animated ($places positions on the way)"
+# The wheel over a page that is left for the next one and that one for the
+# next: each brings the tree another root, put in by the main thread while
+# the wheel asks it what is under the pointer (Voyager crashed in four runs of
+# six, reading a root that had no layer yet).
+write_runner "$work/voyager-threadscroll" "file://$repo_root/projects/voyager/tests/threadscroll.html?listen=1&again=400" MLX_COMPOSITING=cpu MLX_TEST_WHEEL=1500,9000,1,3,400,300
+printf 'wait 12000\nclose\n' > "$work/threadscroll.script"
+run_scenario threadscroll-again "$work/threadscroll.script" "$work/voyager-threadscroll"
+pages=$(grep -c "^voyager: tab 1 loaded: .*threadscroll.html" "$work/voyager.log" || true)
+line=$(grep "^test wheel: 9000 steps" "$work/voyager.log" || true)
+[[ -n "$line" ]] && (( pages >= 20 )) || { cat "$work/voyager.log" >&2; fail "the wheel over a page that goes to the next again and again: $pages pages ($line)"; }
+echo "ok   the wheel turns while the page goes to the next again and again ($pages pages, 9000 steps)"
 # 23: CSS animations of transform and opacity run on the compositor's
 # clock: frames at the display's rate, no paint; requestAnimationFrame on
 # the same clock (the page's title: animation frames a second).

@@ -3796,10 +3796,11 @@ void MlxLayerTreeHost::composite(SkCanvas& canvas, Vector<IntRect>* damage)
 // what a listener says too late is not heard for that sequence. After a
 // pause the next sequence asks again.
 //
-// All of it from any thread (wheelFromAnyThread): the sequence's state is
-// under m_stateLock, the tree is the one the main thread made
-// (mainThreadScrollingTree; never made here), and nothing waits for the main
-// thread. m_stateLock is held while a step is handed to the scrolling
+// The steps come from any thread (wheelFromAnyThread) and are decided on the
+// scrolling thread (wheelOnThread): the sequence's state is under
+// m_stateLock, the tree is the one the main thread made
+// (mainThreadScrollingTree; never made here), and who brings a step waits
+// for no one. m_stateLock is held while a step is handed to the scrolling
 // thread or the main thread, so that the steps arrive there in their
 // order; never while the tree is called (the tree calls requestComposition
 // with its own lock held).
@@ -3943,8 +3944,13 @@ bool MlxLayerTreeHost::scrollsWithoutPage(const PlatformWheelEvent& event)
     }
     if (!tree || !is<ThreadedScrollingTree>(*tree) || m_mode == Mode::Synchronous)
         return false;
-    if (!tree->determineWheelEventProcessing(event).contains(WheelEventProcessingSteps::SynchronousScrolling))
-        return true;
+    {
+        // (With the tree's lock held: wheelOnThread. Who asks may wait for
+        // it, but is no window's thread.)
+        Locker locker { downcast<ThreadedScrollingTree>(*tree).treeLock() };
+        if (!tree->determineWheelEventProcessing(event).contains(WheelEventProcessingSteps::SynchronousScrolling))
+            return true;
+    }
     Locker locker { m_stateLock };
     return m_wheelSequence == WheelSequence::LetPass && MonotonicTime::now() - m_wheelBefore < 250_ms;
 }
@@ -3981,17 +3987,37 @@ void MlxLayerTreeHost::wheelFromAnyThread(const PlatformWheelEvent& event)
         });
         return;
     }
-    auto steps = tree->determineWheelEventProcessing(event);
-    bool useMainThread = steps.contains(WheelEventProcessingSteps::SynchronousScrolling);
-    // (A gesture's later events go to the scrolling thread to its end.)
-    if ((event.phase() == PlatformWheelEventPhase::Changed || event.phase() == PlatformWheelEventPhase::Ended) && tree->isUserScrollInProgressAtEventLocation(event))
-        useMainThread = false;
-    bool mayPrevent = useMainThread && steps.contains(WheelEventProcessingSteps::BlockingDOMEventDispatch) && !mlxChainIsSerial();
     tree->willProcessWheelEvent();
-    Ref threadedTree = downcast<ThreadedScrollingTree>(tree.releaseNonNull());
+    ScrollingThread::dispatch([this, alive = m_alive, threadedTree = Ref { downcast<ThreadedScrollingTree>(*tree) }, event, now = MonotonicTime::now()]() mutable {
+        if (alive->load())
+            wheelOnThread(WTF::move(threadedTree), event, now);
+    });
+}
+
+// A step that came at NOW: whose it is. (The scrolling thread. Which of the
+// page's listeners and layers are under the pointer is asked with the tree's
+// lock held: a new page's tree is the old one with another root, which the
+// main thread puts in under that lock and only then fills. WebKit2 asks from
+// its event dispatcher's thread without, and so did the port: a wheel over a
+// page that was just left found a root without a layer and read through
+// null, or one that was gone. And here, not where the event comes from: the
+// main thread holds that lock also while it takes over what was scrolled,
+// which a window's thread is not to wait for.)
+void MlxLayerTreeHost::wheelOnThread(Ref<ThreadedScrollingTree>&& threadedTree, const PlatformWheelEvent& event, MonotonicTime now)
+{
+    OptionSet<WheelEventProcessingSteps> steps;
+    bool useMainThread;
+    {
+        Locker locker { threadedTree->treeLock() };
+        steps = threadedTree->determineWheelEventProcessing(event);
+        useMainThread = steps.contains(WheelEventProcessingSteps::SynchronousScrolling);
+        // (A gesture's later events go to the scrolling thread to its end.)
+        if ((event.phase() == PlatformWheelEventPhase::Changed || event.phase() == PlatformWheelEventPhase::Ended) && threadedTree->isUserScrollInProgressAtEventLocation(event))
+            useMainThread = false;
+    }
+    bool mayPrevent = useMainThread && steps.contains(WheelEventProcessingSteps::BlockingDOMEventDispatch) && !mlxChainIsSerial();
 
     Locker locker { m_stateLock };
-    auto now = MonotonicTime::now();
     if (now - std::exchange(m_wheelBefore, now) >= 250_ms && !m_wheelQuestion)
         m_wheelSequence = WheelSequence::Asked;
     if (mayPrevent) {
@@ -4017,11 +4043,9 @@ void MlxLayerTreeHost::wheelFromAnyThread(const PlatformWheelEvent& event)
             m_wheelForPage = nullptr;
             ++m_wheelsAsked;
             MLX_CHAIN("scroll", "wheel: the page is asked first (steps %u, question %llu)", static_cast<unsigned>(steps.toRaw()), static_cast<unsigned long long>(m_wheelQuestion));
-            ScrollingThread::dispatch([this, alive = m_alive, question = m_wheelQuestion, due = m_wheelsUnheard ? wheelAnswerDueOfSilent : wheelAnswerDue] {
-                RunLoop::currentSingleton().dispatchAfter(due, [this, alive, question] {
-                    if (alive->load())
-                        wheelDeadline(question);
-                });
+            RunLoop::currentSingleton().dispatchAfter(m_wheelsUnheard ? wheelAnswerDueOfSilent : wheelAnswerDue, [this, alive = m_alive, question = m_wheelQuestion] {
+                if (alive->load())
+                    wheelDeadline(question);
             });
             RunLoop::mainSingleton().dispatch([this, alive = m_alive, question = m_wheelQuestion, event, steps] {
                 if (alive->load())
@@ -4030,6 +4054,8 @@ void MlxLayerTreeHost::wheelFromAnyThread(const PlatformWheelEvent& event)
             return;
         }
     }
+    // (Not at once: after steps that waited for an answer that has just come,
+    // which wheelAskedOfPage sent here before.)
     ScrollingThread::dispatch([this, alive = m_alive, threadedTree = WTF::move(threadedTree), event, steps, useMainThread] {
         if (!alive->load())
             return;
@@ -4230,6 +4256,8 @@ auto MlxLayerTreeHost::scrolledFromAnyThread() -> Vector<ScrolledTo>
     }
     if (!tree || !is<ThreadedScrollingTree>(*tree))
         return places;
+    // (A step is decided there first and scrolled in a second task: twice.)
+    waitForScrollingThread();
     waitForScrollingThread();
     tree->traverseScrollingTree([&](ScrollingNodeID node, ScrollingNodeType, std::optional<FloatPoint> position, std::optional<FloatPoint> viewport, bool) {
         if (position)

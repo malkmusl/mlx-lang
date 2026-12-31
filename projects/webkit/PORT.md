@@ -923,7 +923,9 @@ its right, or none:
   `m_stateLock`, then the clock's `m_lock` (who wants ticks). The tree asks
   for a composition with its lock held: so nobody calls the tree with
   `m_stateLock` held; the tree is fetched under that lock and called after
-  it. A change of the compositor takes the scene's under `m_takeLock`;
+  it. The input thread takes the tree's alone, to ask whether a step behind
+  a press waits for the page; the window's thread takes none of all these.
+  A change of the compositor takes the scene's under `m_takeLock`;
   nothing takes that one under the scene's.
 
 The waits, each with an end, none with a lock held: the scrolling thread
@@ -1585,7 +1587,12 @@ What WebKit has for compositing, and what the port takes:
     thread (a window on a thread of its own calls it; `handleWheelEvent`,
     the main thread's, makes the tree and calls it). It never waits for the
     main thread and never makes the tree; a page without one (the old way,
-    or not yet attached) gets the step on its main thread.
+    or not yet attached) gets the step on its main thread. Whose the step
+    is, a listener's or the scrolling thread's, that thread asks the tree
+    (`wheelOnThread`), with the tree's lock held: a new page's tree is the
+    old one with another root, put in first and filled afterwards. (WebKit2
+    asks without the lock on its event dispatcher's thread; a wheel over a
+    page that was just left crashed there.)
   - The scrolling thread moves the layers at once
     (`didScrollOnThread`: `ThreadedScrollingTree::applyLayerPositions`, and
     a frame of the compositor begun at once, at most one in three quarters
