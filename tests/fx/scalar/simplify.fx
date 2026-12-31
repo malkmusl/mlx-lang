@@ -253,3 +253,48 @@ b0: ; entry
   v7: i64 = add v6, v5
   ret v7
 }
+; Two places a constant apart: how far, and whether they are one.
+func @places_apart sysv (int) -> (int) {
+  obj o0 32 align 8 words 0
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = const 24
+  v2: i64 = const -8
+  v3: i64 = add v0, v1
+  v4: i64 = add v0, v2
+  v5: i64 = sub v3, v4
+  v6: i64 = gaddr $1000 + 9
+  v7: i64 = gaddr $1000 + 2
+  v8: i64 = add v6, v1
+  v9: i64 = sub v7, v8
+  v10: i64 = icmp.eq v3, v4
+  v11: i64 = oaddr o0 + 24
+  v12: i64 = oaddr o0 + 0
+  v13: i64 = add v12, v1
+  v14: i64 = icmp.ne v13, v11
+  v15: i64 = icmp.eq v0, v3
+  store.8 v0 + 0, v5 !w
+  store.8 v0 + 8, v9 !w
+  store.8 v0 + 16, v10 !w
+  store.8 v0 + 24, v14 !w
+  ret v15
+}
+; Not: two symbols, two objects, the order of sums that may wrap.
+func @places_unknown sysv (int) -> (int) {
+  obj o0 32 align 8 words 0
+  obj o1 32 align 8 words 0
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = const 24
+  v2: i64 = add v0, v1
+  v3: i64 = icmp.ult v0, v2
+  v4: i64 = gaddr $1000 + 0
+  v5: i64 = gaddr $1002 + 0
+  v6: i64 = icmp.eq v4, v5
+  v7: i64 = oaddr o0 + 0
+  v8: i64 = oaddr o1 + 0
+  v9: i64 = icmp.eq v7, v8
+  store.8 v0 + 0, v3 !w
+  store.8 v0 + 8, v6 !w
+  ret v9
+}
