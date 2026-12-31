@@ -1477,8 +1477,8 @@ What WebKit has for compositing, and what the port takes:
   182 and 217; 175 and 185, now 294 and 313); from 21 and 19 to 36 and 37,
   and from 36 and 38 to 52 and 46 on the card's path (a model of it: not
   the card). Before, the main thread waited for the compositor 40 % of the
-  time and both never worked at once. A wheel's scroll is as fast as it
-  was: its steps still take the main thread's turn (below).
+  time and both never worked at once. A wheel's steps no longer take the
+  main thread's turn ("Scrolling without the page", below).
 - **Painting's processors** (`MlxPaintWorkers.h`): one set of threads
   paints the layers' tiles and the parts of large areas (the pipeline's
   rows, shared by whoever paints: the compositor's frame, a tile). A thread
@@ -1516,42 +1516,105 @@ What WebKit has for compositing, and what the port takes:
   `ScrollingTreeCoordinated` (WebKit's, `ENABLE_ASYNC_SCROLLING`,
   `ENABLE_SCROLLING_THREAD`, `ENABLE_WHEEL_EVENT_REGIONS`,
   `ENABLE_KINETIC_SCROLLING`): the frame and `overflow: scroll` boxes are
-  scrolling nodes; `MlxLayerTreeHost::handleWheelEvent` does what
+  scrolling nodes; `MlxLayerTreeHost::wheelFromAnyThread` does what
   WebKit2's `EventDispatcher` does (the scrolling tree asked on the
   scrolling thread whether it takes the event, the main thread's
   handlers only when a wheel event region or a non-fast-scrollable area
   needs them), and the scrolling tree moves the layers'
   positions in the compositor's scene, with fixed and sticky nodes kept
   in place, without a rendering update: no tile is painted for a scroll
-  unless new tiles come into view. NOT IN EFFECT YET in Voyager: the page
-  has its scrolling coordinator only with
-  `Settings::scrollingCoordinatorEnabled` (WebKit2's WebPage sets it),
-  which the port did not set, as the frame chain's measurement showed: a
-  page has no scrolling tree, and every step of a wheel is a scroll, its
-  events and a rendering update on the main thread. `MLX_SCROLLING=thread`
-  sets it (`MlxLayerTreeHost::configure`): the wheel's events are then
-  handled on the scrolling thread (300 of 300 on two large sites, the
-  main thread's share of a processor 75 % to 51 % on one of them for the
-  same pictures shown). It is not the default, since it shows no more
-  pictures for now: Voyager's window reads
-  its events and commits its frames on the thread that is WebCore's main
-  thread, so while a script runs there no wheel event arrives and no
-  frame is shown, whatever the scrolling thread and the compositor could
-  do (measured: a page whose script blocks 300 ms at a time shows 3 to 5
-  pictures a second under the wheel, with either way of scrolling). That
-  needs the window on a
-  thread of its own. A wheel over a page whose listener
-  may prevent the scrolling (not passive: the scrolling tree answers
-  "synchronous") sends its first step to the page, as WebKit does; the
-  steps that follow within a quarter of a second are one sequence with
-  it: if the page let the first pass they move the layers on the
-  scrolling thread at once and reach the listeners afterwards, no longer
-  to be prevented (`MlxLayerTreeHost::wheelFollowsOneLetPass`: what
-  WebKit's `WheelScrollGestureState` does for a touchpad's gesture, and
-  Chromium for a wheel's sequence; before, every step of a wheel over
-  such a page, a large video site's whole list, was a script and a
-  rendering update on the main thread before anything moved). A page
-  that prevented the first step hears every step first. Keys and a scrollbar's drag go
+  unless new tiles come into view. The page has its scrolling coordinator
+  only with `Settings::scrollingCoordinatorEnabled` (WebKit2's WebPage sets
+  it; `MlxLayerTreeHost::configure` does, `MLX_SCROLLING=main` leaves it
+  off: no scrolling tree, every step of a wheel a scroll, its events and a
+  rendering update on the main thread, as it was before, to compare with).
+  **Scrolling without the page.** What a wheel moves is shown without the
+  main thread, on both compositors:
+  - `MlxLayerTreeHost::wheelFromAnyThread` takes a wheel's step on any
+    thread (a window on a thread of its own calls it; `handleWheelEvent`,
+    the main thread's, makes the tree and calls it). It never waits for the
+    main thread and never makes the tree; a page without one (the old way,
+    or not yet attached) gets the step on its main thread.
+  - The scrolling thread moves the layers at once
+    (`didScrollOnThread`: `ThreadedScrollingTree::applyLayerPositions`, and
+    a frame of the compositor begun at once, at most one in three quarters
+    of a tick, unless a rendering update began in the last 8 ms, whose
+    frame has the scroll in it). WebKit's tree would wait for its display
+    link and for the main thread's rendering update; the port's link ticks
+    the tree with the tree's own display number (with another the tree
+    drops the tick: so it was before, and a page whose main thread did not
+    answer moved its layers and showed nothing), says
+    `didScheduleRenderingUpdate` after a scroll (without it the tree
+    never leaves its wait for the main thread) and runs while the tree
+    moved.
+  - A wheel over a page whose listener may prevent the scrolling (not
+    passive: the scrolling tree answers "synchronous") asks the page with
+    its first step, as WebKit does; the steps that follow within a quarter
+    of a second are one sequence with it. The page has 50 ms to answer
+    (`wheelAnswerDue`; `wheelAskedOfPage`, `wheelDeadline`): steps that
+    come meanwhile wait in order; if it let the step pass, or did not
+    answer in time, they move the layers on the scrolling thread and reach
+    the listeners afterwards, no longer to be prevented (an answer that
+    comes late is not heard: Chromium's rule for a wheel's sequence;
+    WebKit's own wait has no end, and a page whose script hangs would
+    never scroll). A page that prevented the first step in time hears
+    every step first. One question is open at a time. The tree's
+    "synchronous" is also its answer for what only the main thread can
+    scroll (a list box: `ENABLE_WHEEL_EVENT_REGIONS` is on, the
+    non-fast-scrollable region comes first): when the main thread answers
+    it looks what is under the wheel (`onlyMainThreadScrollsAt`), and such
+    a sequence stays the main thread's. (A page that does not answer is
+    not asked that either: the wheel scrolls the page around the list.)
+  - A page with content that only the main thread scrolls right (a fixed
+    background: `ThreadedScrollingTree::canUpdateLayersOnScrollingThread`
+    is false) moves its layers with the main thread's updates, as in
+    WebKit. If the main thread is silent (asked with the first such step,
+    no answer a tenth of a second later: `mainIsSilent`), the layers move
+    without it: the fixed part moves with the page until the main thread
+    paints again. With `MLX_TRACE_COMPOSITOR` the compositor says once
+    that the page is such a one.
+  - Frames are taken from any thread: `takeFrameFromAnyThread` (it starts
+    and waits for the read from the card itself, up to a second, where
+    the compositor presents directly), `hasNewFrame`,
+    `setFrameReadyCallback` (changed under a lock: after it returns the
+    callback before is not running and never called again). `takeFrame`,
+    `fetchFrame`, `fetching` and `takeFrameFromAnyThread` exclude each
+    other and a change of the compositor (`m_takeLock`, before
+    `m_stateLock` and `m_frameLock`; the compositor's thread never takes
+    it). Where no tile is painted yet the frame has the ground
+    (`setGround`): tiles are not painted ahead of a scroll by anyone but
+    the main thread, so a long scroll over a silent page runs into the
+    ground (measured below).
+  - The main thread hears of it afterwards: the tree's own
+    `scrollingTreeNodeDidScroll` (scroll events, `scrollY`), the wheel
+    events not to be prevented; `takeOverScrolls` (main thread) fetches
+    the tree's positions at once, for a caller that needs them before
+    WebCore's next update.
+  `MLX_TEST_WHEEL=AFTER,STEPS,EVERY,DELTA[,X,Y[,TAKE[,BARE]]]` is a
+  stand-in for a window on its own thread: a thread of the port that turns
+  the wheel through `wheelFromAnyThread` and, with TAKE 1, takes every
+  frame through `takeFrameFromAnyThread`, counting how much of each is
+  bare (the ground's colour or BARE's); it writes "test wheel: ..." with
+  the counts (`wheelCounts`). check_voyager.sh's part 22b plays it over
+  tests/threadscroll.html. Measured there (1220x860, 200 steps of 30
+  pixels every 16 ms, a shared machine, the CPU's compositor; in
+  brackets the card's path over the host's model of the card, whose
+  pictures are not drawn): a page whose script never returns, before: no
+  frame; now 200 frames composed and 199 taken in 3.3 s, 60 a second (200
+  and 199), no update of the main thread, a take 0.42 ms (1.14 ms); a page
+  whose scripts take 300 of every 350 ms, before about 10 a second: 217
+  composed, 208 taken, 63 a second (217, 205), nothing bare; the silent
+  page's frames were bare by 65 % on average, all of the last one (6000
+  pixels scrolled over tiles painted for the first screens). From a step
+  handled to its frame handed over: 1.4 ms (the silent page) and 2.5 ms
+  (the busy one) at the median, 3.9 and 17.6 ms at most; to its take 1.6
+  and 3.6 ms (the chain's time line; a window's commit is not in it).
+  A fixed background on a silent page: no frame before, 113 of 120 now.
+  Voyager's
+  window itself still reads its events and commits its frames on WebCore's
+  main thread: until it has a thread of its own a real wheel reaches none
+  of this while a script runs.
+  Keys and a scrollbar's drag go
   through the main thread (EventHandler, the scroll animators), which
   hands the new position to the scrolling tree: the layers move, and
   only what comes into view is painted.

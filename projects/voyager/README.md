@@ -489,9 +489,15 @@ writes the time line of its frame chain (tick, update, tiles, the
 compositor's frame, the window's take, wheel events), which
 `tools/voyager_chain.py LOG` turns into the table of who waited for whom
 (projects/webkit/PORT.md, "The frame chain"); `MLX_FRAME_CHAIN=serial` is
-the chain's order before, to compare with, and `MLX_SCROLLING=thread`
-gives a page its scrolling tree (the wheel's steps on the scrolling
-thread; not the default, see PORT.md).
+the chain's order before, to compare with, and `MLX_SCROLLING=main`
+takes a page's scrolling tree away (every step of a wheel on the main
+thread, as it was; with the tree, the default, the scrolling thread moves
+the layers and their frame is composed without the page: PORT.md,
+"Scrolling without the page"). `MLX_TEST_WHEEL=AFTER,STEPS,EVERY,DELTA[,X,Y[,TAKE[,BARE]]]`
+turns a wheel over the first page and takes its frames from a thread of
+the engine's own, as a window on its own thread would, and says what came
+of it ("test wheel: ..."): [`tests/threadscroll.html`](tests/threadscroll.html),
+a page scrolled while its script runs, is checked with it.
 `tools/check_voyager.sh` plays a wheel over
 [`tests/wheel.html`](tests/wheel.html), whose listener may prevent the
 scrolling: the first step of a wheel's sequence is the page's, the rest

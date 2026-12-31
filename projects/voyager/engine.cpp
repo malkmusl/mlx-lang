@@ -283,12 +283,14 @@ struct VoyagerInput {
 // libvoyager.so's (library.mlx), each for the thread named: the
 // compositors' (a frame is ready), any (the main thread's loop has work),
 // frames (the next frame wanted, 0: none any more; it is there), input
-// (the next step, 0: none any more), main (the two channels closed).
+// (the next step, 0: none any more), any (how many of them the window has
+// sent), main (the two channels closed).
 extern "C" void voyager_frame_ready(uintptr_t link);
 extern "C" void voyager_wake_engine(uintptr_t link);
 extern "C" uint32_t voyager_frame_next(uintptr_t link, VoyagerWant*);
 extern "C" void voyager_frame_done(uintptr_t link, const VoyagerLanded*);
 extern "C" uint32_t voyager_input_next(uintptr_t link, VoyagerInput*);
+extern "C" uint64_t voyager_inputs_sent(uintptr_t link);
 extern "C" void voyager_link_close(uintptr_t link);
 
 // The ids of the tabs the window opens begin here (voyager.mlx's
@@ -550,8 +552,8 @@ private:
 // they go in while it is there and say when they have left; the main
 // thread shuts it before it lets the compositor go, and waits until nobody
 // is inside. Nobody inside waits for the main thread (MlxLayerTreeHost's
-// takeFrame and fetchFrame do not), and the main thread holds no lock of
-// the compositor's while it shuts.
+// takeFrameFromAnyThread and wheelFromAnyThread do not), and the main
+// thread holds no lock of the compositor's while it shuts.
 class Door : public ThreadSafeRefCounted<Door> {
 public:
     static Ref<Door> create(MlxLayerTreeHost* host) { return adoptRef(*new Door(host)); }
@@ -672,16 +674,15 @@ struct Engine {
     // The tabs' doors, for those threads.
     Lock doorsLock;
     HashMap<int, RefPtr<Door>> doors WTF_GUARDED_BY_LOCK(doorsLock);
-    // The window's wheel steps for the main thread, in their order (the
-    // input thread puts them here; takeWheels).
+    // The window's wheel steps that only the main thread can take (a tab
+    // without a compositor, or one it has not made yet), in their order: the
+    // input thread puts them here, takeWheels takes them. inputsTaken: what
+    // the input thread is done with, of all that the window sent it (a press
+    // of the pointer waits for the steps before it: settleWheels).
     Lock wheelsLock;
+    Condition wheelsSettled;
     Vector<VoyagerInput> wheels WTF_GUARDED_BY_LOCK(wheelsLock);
-    // A frame the card copies has settled (the frames thread waits for it,
-    // and sees by the count that one did since it last looked). Nothing of
-    // a compositor's is called with this lock held: its callback takes it.
-    Lock settleLock;
-    Condition settled;
-    uint64_t settles WTF_GUARDED_BY_LOCK(settleLock) { 0 };
+    uint64_t inputsTaken WTF_GUARDED_BY_LOCK(wheelsLock) { 0 };
     // VOYAGER_TRACE: the shown tab's compositor's counts last written.
     unsigned tracedPaints { 0 };
     unsigned tracedFrames { 0 };
@@ -806,14 +807,7 @@ Tab* makeTab(Engine& engine, LocalFrame* opener, int id = 0)
             fprintf(stderr, "voyager: compositing on the %s (%s)\n", tab->host->composesOnGPU() ? "GPU" : tab->host->mayComposeOnCard() ? "card without graphics, if it opens, else the CPU" : "CPU", tab->host->compositingReason().utf8().data());
         }
         tab->host->setSize(size);
-        tab->host->setFrameReadyCallback([&engine] {
-            {
-                Locker locker { engine.settleLock };
-                ++engine.settles;
-                engine.settled.notifyAll();
-            }
-            signalWindow(engine);
-        });
+        tab->host->setFrameReadyCallback([&engine] { signalWindow(engine); });
         MlxLayerTreeHost::configure(settings);
     } else
         settings.setAcceleratedCompositingEnabled(false);
@@ -1554,26 +1548,6 @@ static uint32_t groundFor(bool dark)
     return dark ? mlxForcedDarkColor(SkColors::kWhite).toSkColor() : 0xFFFFFFFF;
 }
 
-// Until the card's copy that HOST gives it is there, a second at most. The
-// compositor is asked without settleLock: it may take a lock of its own for
-// the answer, which a thread that is about to say "settled" can hold.
-static void waitForFetched(Engine& engine, MlxLayerTreeHost& host)
-{
-    auto deadline = MonotonicTime::now() + 1_s;
-    while (true) {
-        uint64_t seen;
-        {
-            Locker locker { engine.settleLock };
-            seen = engine.settles;
-        }
-        if (!host.fetching() || MonotonicTime::now() >= deadline)
-            return;
-        Locker locker { engine.settleLock };
-        if (engine.settles == seen)
-            engine.settled.waitFor(engine.settleLock, 2_ms);
-    }
-}
-
 // ---------------------------------------------------------------------
 // The frames thread: the window's thread asks for the newest frame of a
 // tab in one of its buffers (link.mlx's Want) and waits for the answer;
@@ -1605,15 +1579,17 @@ static void serveFrames(Engine& engine, uintptr_t link)
         IntSize size(width, height);
         Vector<IntRect> damage;
         bool taken = false;
+        bool late = false;
         RefPtr<Door> door = doorOf(engine, want.tab);
         if (auto* host = door ? door->enter() : nullptr) {
             bool intact = want.intact && paintedDoor == door && paintedSize == size;
-            // (The card copies it there: waited for here, where nobody's
-            // loop stands still for it, and then taken, which is no second
-            // presenting of the same frame.)
-            if (intact && host->presentsDirectly() && host->fetchFrame(pixels, width, height, stride))
-                waitForFetched(engine, *host);
-            taken = host->takeFrame(pixels, width, height, stride, damage, intact);
+            // (Where the card copies it there, the copy is waited for in
+            // this call, where nobody's loop stands still for it.)
+            taken = host->takeFrameFromAnyThread(pixels, width, height, stride, damage, intact);
+            // (A card that has not finished the copy in a second: the
+            // pixels keep the frame before, and the compositor's callback
+            // has the window ask again when the copy is there.)
+            late = !taken && intact && host->fetching();
             door->leave();
             if (taken) {
                 paintedDoor = door;
@@ -1633,7 +1609,7 @@ static void serveFrames(Engine& engine, uintptr_t link)
             paintedDoor = nullptr;
             damage = { IntRect(0, 0, width, height) };
         }
-        if (!taken) {
+        if (!taken && !late) {
             paintedDoor = nullptr;
             uint32_t ground = groundFor(want.dark);
             for (int y = 0; y < height; ++y) {
@@ -1642,7 +1618,7 @@ static void serveFrames(Engine& engine, uintptr_t link)
             }
             damage = { IntRect(0, 0, width, height) };
         }
-        landed.state = taken ? 1 : 0;
+        landed.state = taken || late ? 1 : 0;
         if (damage.size() > mostRects) {
             // (Their bounds: one rectangle the window can name.)
             IntRect bounds;
@@ -1673,6 +1649,25 @@ MouseButton buttonOf(int button)
     }
 }
 
+// What the user presses is pressed on what was seen under the wheel: the
+// steps the window sent before it have come to the page's compositor (the
+// input thread is behind by a moment at most), those of the main thread's
+// are taken, and what the scrolling thread has scrolled is the page's
+// position now, not at its next update. (Waited for a tenth of a second at
+// most, all in all: neither thread waits for this one for longer.)
+static void settleWheels(Engine* engine, Tab& tab)
+{
+    if (uintptr_t link = engine->link.load()) {
+        uint64_t sent = voyager_inputs_sent(link);
+        auto deadline = MonotonicTime::now() + 50_ms;
+        Locker locker { engine->wheelsLock };
+        while (engine->inputsTaken < sent && engine->wheelsSettled.waitUntil(engine->wheelsLock, deadline)) { }
+    }
+    takeWheels(engine);
+    if (tab.host)
+        tab.host->takeOverScrolls();
+}
+
 void enginePointer(Engine* engine, int kind, int x, int y, int button, unsigned modifiers)
 {
     Tab* tab = engine->shown;
@@ -1682,14 +1677,8 @@ void enginePointer(Engine* engine, int kind, int x, int y, int button, unsigned 
     // (event.screenX: the page's place in the window added.)
     IntPoint onScreen = tab->chrome->rootViewToScreen(position);
     MlxLayerTreeHost::somebodyWaits();
-    if (kind != pointerMotion) {
-        // A press hits what the user sees: the wheel steps before it are
-        // taken, and what the scrolling thread has scrolled since the last
-        // update is the page's position now, not at the next update.
-        takeWheels(engine);
-        if (RefPtr coordinator = tab->page->scrollingCoordinator(); coordinator && is<AsyncScrollingCoordinator>(*coordinator))
-            downcast<AsyncScrollingCoordinator>(*coordinator).applyPendingScrollUpdates();
-    }
+    if (kind != pointerMotion)
+        settleWheels(engine, *tab);
     if (engine->trace && kind != pointerMotion)
         fprintf(stderr, "voyager: pointer %s %d at %d,%d\n", kind == pointerPress ? "press" : "release", button, x, y);
     auto& handler = tab->frame->eventHandler();
@@ -1739,10 +1728,24 @@ void enginePointer(Engine* engine, int kind, int x, int y, int button, unsigned 
     tab->dirty = true;
 }
 
-// A wheel step of the window's, on the main thread (serveInput's stand-in
-// until the port's scrolling thread takes the steps itself): the tab is
-// the one the window had under the pointer, which the engine may not show
-// yet, or not any more.
+// The wheel step of a message, built from its numbers alone (the page's
+// place on the screen came with it): any thread's.
+static PlatformWheelEvent wheelOf(const VoyagerInput& input)
+{
+    // (WebCore's wheel deltas point the other way: positive scrolls up.)
+    return PlatformWheelEvent(IntPoint(input.x, input.y), IntPoint(input.screenX, input.screenY), -input.dx, -input.dy, -input.dx / 40.0f, -input.dy / 40.0f, PlatformWheelEventGranularity::ScrollByPixelWheelEvent, false, false, false, false);
+}
+
+static void traceWheel(const VoyagerInput& input)
+{
+    fprintf(stderr, "voyager: wheel %d,%d at %d,%d\n", input.dx, input.dy, input.x, input.y);
+}
+
+// A wheel step of the window's on the main thread (takeWheels): of a tab
+// without a compositor (--no-compositing), or of one the window had opened
+// and this thread had not made when the step came. The tab is the one the
+// window had under the pointer, which the engine may not show yet, or not
+// any more.
 static void wheelOnMain(Engine* engine, const VoyagerInput& input)
 {
     Tab* tab = tabOf(engine, input.tab);
@@ -1752,22 +1755,16 @@ static void wheelOnMain(Engine* engine, const VoyagerInput& input)
         return;
     }
     if (engine->trace)
-        fprintf(stderr, "voyager: wheel %d,%d at %d,%d\n", input.dx, input.dy, input.x, input.y);
-    IntPoint position(input.x, input.y);
-    // (WebCore's wheel deltas point the other way: positive scrolls up.)
-    PlatformWheelEvent event(position, IntPoint(input.screenX, input.screenY), -input.dx, -input.dy, -input.dx / 40.0f, -input.dy / 40.0f, PlatformWheelEventGranularity::ScrollByPixelWheelEvent, false, false, false, false);
-    // (To the scrolling thread first: it scrolls the layers, the main
-    // thread does not paint.)
+        traceWheel(input);
     if (tab->host)
-        tab->host->handleWheelEvent(*tab->frame, event);
+        tab->host->handleWheelEvent(*tab->frame, wheelOf(input));
     else
-        tab->frame->eventHandler().handleWheelEvent(event, { WheelEventProcessingSteps::SynchronousScrolling, WheelEventProcessingSteps::BlockingDOMEventDispatch });
+        tab->frame->eventHandler().handleWheelEvent(wheelOf(input), { WheelEventProcessingSteps::SynchronousScrolling, WheelEventProcessingSteps::BlockingDOMEventDispatch });
     tab->dirty = true;
 }
 
-// The wheel steps that came since, before whatever the main thread does
-// next: a turn of the loop, or a press of the pointer, which is to hit
-// what the user saw under it after the wheel.
+// Those steps, before whatever the main thread does next: a turn of the
+// loop, or a press of the pointer.
 static void takeWheels(Engine* engine)
 {
     Vector<VoyagerInput> wheels;
@@ -1781,23 +1778,26 @@ static void takeWheels(Engine* engine)
 
 // ---------------------------------------------------------------------
 // The input thread: what of the window's input must not wait behind a
-// page's script (link.mlx's Input). A wheel step is built from the
-// message's numbers alone (the page's place on the screen came with it)
-// and, for now, handed to the main thread (takeWheels), where the port's
-// handleWheelEvent takes it: the entry of the scrolling thread that needs
-// no main thread is the scrolling lane's, and goes in here, behind the
-// tab's door. "End the script" is asked of JavaScriptCore at once, from
-// here: the window was closed and the page does not answer.
+// page's script (link.mlx's Input). A wheel step goes through the tab's
+// door to its compositor (MlxLayerTreeHost::wheelFromAnyThread), whose
+// scrolling thread moves the layers and has their frame composed; the main
+// thread is told afterwards, and asked first, for a moment, where a
+// listener of the page's may prevent it. "End the script" is asked of
+// JavaScriptCore at once, from here: the window was closed and the page
+// does not answer.
 static void serveInput(Engine& engine, uintptr_t link)
 {
     for (VoyagerInput input; voyager_input_next(link, &input);) {
+        bool forMain = false;
         if (input.kind == InputWheel) {
-            {
-                Locker locker { engine.wheelsLock };
-                engine.wheels.append(input);
-            }
-            if (!engine.wakeAsked.exchange(true))
-                voyager_wake_engine(link);
+            RefPtr<Door> door = doorOf(engine, input.tab);
+            if (auto* host = door ? door->enter() : nullptr) {
+                if (engine.trace)
+                    traceWheel(input);
+                host->wheelFromAnyThread(wheelOf(input));
+                door->leave();
+            } else
+                forMain = true;
         } else if (input.kind == InputEndScript) {
             // (No other script of the pages' runs after it either: an
             // unload handler, the next timer, would hold the end again.)
@@ -1811,6 +1811,15 @@ static void serveInput(Engine& engine, uintptr_t link)
             fprintf(stderr, "voyager: the page did not end; Voyager leaves it\n");
             _exit(70);
         }
+        {
+            Locker locker { engine.wheelsLock };
+            if (forMain)
+                engine.wheels.append(input);
+            ++engine.inputsTaken;
+            engine.wheelsSettled.notifyAll();
+        }
+        if (forMain && !engine.wakeAsked.exchange(true))
+            voyager_wake_engine(link);
     }
 }
 
@@ -1859,6 +1868,9 @@ void engineKey(Engine* engine, int down, unsigned code, const char* text, unsign
         return;
     String typed = text ? String::fromUTF8(text) : String();
     MlxLayerTreeHost::somebodyWaits();
+    // (Page Down goes on from where the wheel left the page.)
+    if (down)
+        settleWheels(engine, *tab);
     if (engine->trace)
         fprintf(stderr, "voyager: key %u %s \"%s\" modifiers %u\n", code, down ? "down" : "up", text ? text : "", modifiers);
     const EditingKey* editing = nullptr;
