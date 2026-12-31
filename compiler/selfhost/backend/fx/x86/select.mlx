@@ -43,6 +43,7 @@ const uses = @import("../uses.mlx")
 const mir = @import("../mir.mlx")
 const insts = @import("./insts.mlx")
 const regs = @import("./regs.mlx")
+const client = @import("../client.mlx")
 
 const NONE32: u32 = 0xFFFFFFFF
 
@@ -64,6 +65,7 @@ pub fn refusalName(code: u32) -> []const u8 {
 }
 
 // The condition codes of jcc, setcc and cmovcc.
+pub const CC_O: u8 = 0
 pub const CC_B: u8 = 2
 pub const CC_AE: u8 = 3
 pub const CC_E: u8 = 4
@@ -94,6 +96,8 @@ const Sel = struct {
     // Per node: its virtual register (a tuple's second word in second).
     vreg: [*]u32
     second: [*]u32
+    // Per node: which words of a tuple are asked for (a bit each).
+    asked: [*]u16
     // Per node made anew per block: the machine block (+ 1) it was last
     // made in, and its register there.
     lazyAt: [*]u32
@@ -221,7 +225,17 @@ fn vregFor(x: *Sel, id: u32) -> u32 {
         other = if record.*.ret1 == 2 { XMM } else { GP }
     }
     x.*.vreg[id] = mir.newVReg(x.*.m, first)
-    if n.*.ty == ops.T_TUPLE { x.*.second[id] = mir.newVReg(x.*.m, other) }
+    if n.*.ty == ops.T_TUPLE {
+        x.*.second[id] = mir.newVReg(x.*.m, other)
+        // (mlx4's third word and those after it: the numbers that follow.)
+        if n.*.op == ops.CALL {
+            var more: u32 = 2
+            while more < @intCast(u32, x.*.f.*.calls[n.*.aux].words) {
+                const word = mir.newVReg(x.*.m, GP)
+                more += 1
+            }
+        }
+    }
     return x.*.vreg[id]
 }
 
@@ -257,7 +271,7 @@ fn materialize(x: *Sel, id: u32) -> u32 {
     }
     // GADDR: a function's by an lea; a client's global by the client's
     // code, which leaves it in rax.
-    if f.*.syms[n.*.a].kind == ir.SYM_FUNC {
+    if f.*.syms[n.*.a].kind != ir.SYM_EXTERNAL {
         ins(x, insts.GLOBAL, 8, 0)
         def(x, v)
         put(x, mir.operand(mir.K_SYM, 0, 0, 0, 0, n.*.a))
@@ -285,9 +299,11 @@ fn reg(x: *Sel, value: u32) -> u32 {
         const tuple = ir.resolve(f, n.*.a)
         if x.*.counting {
             x.*.demand[tuple] += 1
+            x.*.asked[tuple] |= @intCast(u16, 1) << @intCast(u4, n.*.b & 15)
             return 0
         }
         const first = vregFor(x, tuple)
+        if n.*.b > 1 { return first + n.*.b }
         return if n.*.b == 0 { first } else { x.*.second[tuple] }
     }
     if isLazy(n.*.op) {
@@ -777,10 +793,123 @@ fn compareExchange(x: *Sel, id: u32) -> void {
     extend(x, x.*.second[id], seen, record.*.bytes, record.*.flags & ir.M_SIGNED != 0)
 }
 
+// A system call: its number and arguments in their registers, the result
+// in rax.
+fn systemCall(x: *Sel, id: u32) -> void {
+    const f = x.*.f
+    const n = &f.*.nodes[id]
+    const record = &f.*.calls[n.*.aux]
+    var held: [8]u32 = undefined
+    var k: u32 = 0
+    while k < record.*.argCount && k < 7 {
+        held[k] = copyOf(x, f.*.lists[record.*.args + k])
+        k += 1
+    }
+    const result = newV(x, GP)
+    ins(x, insts.SYSCALL, 8, 0)
+    k = 0
+    while k < record.*.argCount && k < 7 {
+        useFixed(x, held[k], regs.systemArgument(k))
+        k += 1
+    }
+    defFixed(x, result, regs.RAX)
+    if x.*.counting || x.*.demand[id] == 0 { return }
+    move(x, vregFor(x, id), result)
+}
+
+// The words of a call's result by mlx4's convention: those asked for.
+fn callWords(x: *Sel, id: u32, results: [*]u32) -> void {
+    const record = &x.*.f.*.calls[x.*.f.*.nodes[id].aux]
+    const words: u32 = if record.*.words != 0 { @intCast(u32, record.*.words) } else { 2 }
+    const first = vregFor(x, id)
+    var k: u32 = 0
+    while k < words {
+        const wanted_word = x.*.asked[id] & (@intCast(u16, 1) << @intCast(u4, k)) != 0
+        if results[k] != NONE32 && wanted_word { move(x, first + k, results[k]) }
+        k += 1
+    }
+}
+
+// A checked sum or product: the operation, then the jump on its flag.
+fn checked(x: *Sel, id: u32) -> void {
+    const n = &x.*.f.*.nodes[id]
+    const signed = n.*.flags & ops.OVF_SIGNED != 0
+    const condition_code: u8 = if signed { CC_O } else { CC_B }
+    if n.*.op == ops.ADDT {
+        binary(x, id, insts.ADD, true)
+    } else if n.*.op == ops.SUBT {
+        binary(x, id, insts.SUB, false)
+    } else if signed {
+        var value: u32 = 0
+        var left = n.*.a
+        var right = n.*.b
+        if !immediate(x, right, &value) && immediate(x, left, &value) {
+            left = n.*.b
+            right = n.*.a
+        }
+        const v = if x.*.counting { 0 } else { vregFor(x, id) }
+        const from = reg(x, left)
+        if immediate(x, right, &value) {
+            ins(x, insts.IMUL_IMM, 8, 0)
+            def(x, v)
+            useAny(x, from)
+            imm(x, value)
+        } else {
+            const other = reg(x, right)
+            move(x, v, from)
+            ins(x, insts.IMUL, 8, 0)
+            useDef(x, v)
+            useAny(x, other)
+        }
+    } else {
+        // mul: the carry says that the high word is not zero.
+        const other = reg(x, n.*.b)
+        const factor = copyOf(x, n.*.a)
+        const low = newV(x, GP)
+        const high = newV(x, GP)
+        ins(x, insts.MUL, 8, 0)
+        use(x, other)
+        useFixed(x, factor, regs.RAX)
+        defFixed(x, low, regs.RAX)
+        defFixed(x, high, regs.RDX)
+        ins(x, insts.TRAP_IF, 8, CC_B)
+        imm(x, 1)
+        if !x.*.counting && x.*.demand[id] != 0 { move(x, vregFor(x, id), low) }
+        return
+    }
+    ins(x, insts.TRAP_IF, 8, condition_code)
+    imm(x, 1)
+}
+
+// Bytes of the arena: taken with one xadd, a trap when they end behind it.
+fn arenaTake(x: *Sel, id: u32) -> void {
+    const n = &x.*.f.*.nodes[id]
+    const v = if x.*.counting { 0 } else { vregFor(x, id) }
+    constant64(x, v, @intCast(u64, n.*.a))
+    ins(x, insts.ARENA_TAKE, 8, 0)
+    useDef(x, v)
+    const end = newV(x, GP)
+    ins(x, insts.LEA, 8, 0)
+    def(x, end)
+    if !x.*.counting {
+        use(x, v)
+        put(x, mir.K_NONE)
+        put(x, mir.memdesc(0, @bitCast(i32, n.*.a)))
+    }
+    ins(x, insts.ARENA_CHECK, 8, 0)
+    use(x, end)
+    ins(x, insts.TRAP_IF, 8, CC_A)
+    imm(x, 0)
+}
+
 fn call(x: *Sel, id: u32) -> void {
     const f = x.*.f
     const s = x.*.s
     const n = &f.*.nodes[id]
+    if f.*.calls[n.*.aux].abi == client.ABI_SYSCALL {
+        systemCall(x, id)
+        return
+    }
     const record = &f.*.calls[n.*.aux]
     // (Nothing of the bump region is given back while the machine IR
     // grows in it.)
@@ -843,7 +972,17 @@ fn call(x: *Sel, id: u32) -> void {
     }
     if class0 == 2 { register0 = regs.XMM0 }
     if class1 == 2 { register1 = if class0 == 2 { regs.XMM0 + 1 } else { regs.XMM0 } } else if class0 == 2 { register1 = regs.RAX }
-    if wanted && n.*.ty != ops.T_NONE {
+    // (mlx4's: a word nobody reads is no result of the instruction.)
+    const spread = record.*.abi == client.ABI_MLX && n.*.ty == ops.T_TUPLE
+    var results: [16]u32 = undefined
+    const words: u32 = if record.*.words != 0 { @intCast(u32, record.*.words) } else { 2 }
+    if wanted && spread {
+        k = 0
+        while k < words {
+            results[k] = if x.*.asked[id] & (@intCast(u16, 1) << @intCast(u4, k)) == 0 { NONE32 } else { newV(x, if k == 1 && class1 == 2 { XMM } else { GP }) }
+            k += 1
+        }
+    } else if wanted && n.*.ty != ops.T_NONE {
         result0 = newV(x, if class0 == 2 { XMM } else { GP })
         if class1 != 0 { result1 = newV(x, if class1 == 2 { XMM } else { GP }) }
     }
@@ -860,7 +999,14 @@ fn call(x: *Sel, id: u32) -> void {
         k += 1
     }
     if record.*.flags & ir.C_VARIADIC_AL != 0 { useFixed(x, vectors, regs.RAX) }
-    if wanted && n.*.ty != ops.T_NONE {
+    if wanted && spread {
+        k = 0
+        while k < words {
+            if results[k] != NONE32 { defFixed(x, results[k], if k == 1 && class1 == 2 { regs.XMM0 } else { regs.mlxResult(k) }) }
+            k += 1
+        }
+        callWords(x, id, &results)
+    } else if wanted && n.*.ty != ops.T_NONE {
         defFixed(x, result0, register0)
         if class1 != 0 { defFixed(x, result1, register1) }
         const first = vregFor(x, id)
@@ -1138,8 +1284,26 @@ fn sel(x: *Sel, id: u32) -> void {
         call(x, id)
     } else if op == ops.OPAQUE {
         opaque(x, id)
+    } else if ops.isCheckedOp(op) {
+        checked(x, id)
+    } else if op == ops.AALLOC {
+        arenaTake(x, id)
+    } else if op == ops.MREAD {
+        if n.*.a == ops.MR_CYCLES {
+            const counter = newV(x, GP)
+            ins(x, insts.CYCLES, 8, 0)
+            defFixed(x, counter, regs.RAX)
+            if !x.*.counting && x.*.demand[id] != 0 { move(x, vregFor(x, id), counter) }
+        } else if x.*.counting || x.*.demand[id] != 0 {
+            ins(x, insts.STATE, 8, 0)
+            def(x, if x.*.counting { 0 } else { vregFor(x, id) })
+            imm(x, n.*.a)
+            imm(x, n.*.b)
+        }
+    } else if op == ops.PAUSE {
+        ins(x, insts.PAUSE, 8, 0)
     }
-    // (barrier, objlive, objdead: no instruction.)
+    // (barrier, objlive, objdead: no instruction; a retword is the ret's.)
 }
 
 // Whether the node is selected where it stands: it has an effect, or
@@ -1282,6 +1446,7 @@ fn terminator(x: *Sel, b: u32) -> void {
             two = true
             if x.*.counting {
                 x.*.demand[tuple] += 1
+                x.*.asked[tuple] |= 3
             } else {
                 const from = vregFor(x, tuple)
                 first = newV(x, if f.*.ret0 == 2 { XMM } else { GP })
@@ -1293,7 +1458,22 @@ fn terminator(x: *Sel, b: u32) -> void {
             if n.*.a != NONE32 { first = copyOf(x, n.*.a) }
             if n.*.b != NONE32 { other = copyOf(x, n.*.b) }
         }
+        // mlx4's further words, each a node of its own before the ret.
+        var word: [16]u32 = undefined
+        var place: [16]u8 = undefined
+        var more: u32 = 0
+        var before = n.*.prev
+        while before != NONE32 && f.*.nodes[before].op == ops.RETWORD && more < 16 {
+            word[more] = copyOf(x, f.*.nodes[before].a)
+            place[more] = regs.mlxResult(f.*.nodes[before].b)
+            more += 1
+            before = f.*.nodes[before].prev
+        }
         ins(x, insts.RET, 8, 0)
+        while more > 0 {
+            more -= 1
+            useFixed(x, word[more], place[more])
+        }
         if n.*.a != NONE32 { useFixed(x, first, register0) }
         if two { useFixed(x, other, register1) }
     } else {
@@ -1478,6 +1658,7 @@ pub fn select(f: *ir.Func, s: *ir.Session) -> *mir.MFunc {
         x.*.demand = @ptrCast([*]u32, ir.alloc(s, nodes * 4, 4))
         x.*.vreg = @ptrCast([*]u32, ir.alloc(s, nodes * 4, 4))
         x.*.second = @ptrCast([*]u32, ir.alloc(s, nodes * 4, 4))
+        x.*.asked = @ptrCast([*]u16, ir.alloc(s, nodes * 2, 2))
         x.*.lazyAt = @ptrCast([*]u32, ir.alloc(s, nodes * 4, 4))
         x.*.lazyReg = @ptrCast([*]u32, ir.alloc(s, nodes * 4, 4))
         x.*.held = @ptrCast([*]u32, ir.alloc(s, nodes * 4, 4))

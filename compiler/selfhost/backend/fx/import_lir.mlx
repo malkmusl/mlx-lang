@@ -51,7 +51,12 @@ pub const R_LABEL: u8 = 12
 // What was made does not hold the IR's rules (a value read where its
 // definition does not reach): Session.message says which.
 pub const R_UNSOUND: u8 = 13
-pub const REASONS: u8 = 14
+// mlx4's: a call of a function of another object or library.
+pub const R_IMPORT: u8 = 14
+// mlx4's: a checked operation of a program that reports its overflows
+// instead of trapping.
+pub const R_REPORT: u8 = 15
+pub const REASONS: u8 = 16
 
 pub fn reasonName(reason: u8) -> []const u8 {
     if reason == OK { return "taken" }
@@ -68,6 +73,8 @@ pub fn reasonName(reason: u8) -> []const u8 {
     if reason == R_OPERAND { return "value without a definition" }
     if reason == R_LABEL { return "labels out of order" }
     if reason == R_UNSOUND { return "definition does not reach its use" }
+    if reason == R_IMPORT { return "a function of another object" }
+    if reason == R_REPORT { return "checked arithmetic that reports" }
     return "?"
 }
 
@@ -89,9 +96,19 @@ const Imp = struct {
     tupleB: [*]u32
     // Per LIR value: how many instructions read it.
     reads: [*]usize
-    // Per LIR block id: its block (NONE32: not seen yet).
+    // Per LIR block id from blockBase on: its block (NONE32: not seen yet).
     blockOf: [*]u32
+    blockBase: usize
     blockIds: usize
+    // The LIR is mlx4's (Config.abi): a value may be several words, the
+    // conventions are mlx4's (the part "mlx4's own" below).
+    mlx: bool
+    // mlx4's, per instruction: how many words its value has, and where in
+    // Func.lists the nodes of the second and the later ones are.
+    counts: [*]u32
+    more: [*]u32
+    stackParams: u32
+    returnWords: u32
     cur: u32
     entry: u32
     fail: u8
@@ -126,6 +143,16 @@ fn info(p: *Imp, type_id: usize, out: *client.TypeInfo) -> void {
     out.*.bits1 = 0
     if type_id == lir.NONE { return }
     p.*.s.*.client.typeInfo(p.*.s.*.client.context, type_id, out)
+}
+
+// (mlx4's cast and load give a value of several words its first one.)
+fn wordInfo(p: *Imp, type_id: usize, out: *client.TypeInfo) -> void {
+    info(p, type_id, out)
+    if p.*.mlx && out.*.class == client.CLASS_TUPLE {
+        out.*.class = client.CLASS_INT
+        out.*.bits = 64
+        out.*.signed = false
+    }
 }
 
 fn floatTy(bits: u8) -> u8 { return if bits == 32 { ops.T_F32 } else { ops.T_F64 } }
@@ -193,12 +220,13 @@ fn extended(p: *Imp, node: u32, bits: usize, signed: bool) -> u32 {
 }
 
 fn blockFor(p: *Imp, id: usize, opcode: lir.Opcode) -> u32 {
-    if id >= p.*.blockIds {
+    if id < p.*.blockBase || id - p.*.blockBase >= p.*.blockIds {
         refuse(p, R_LABEL, opcode)
         return p.*.entry
     }
-    if p.*.blockOf[id] == NONE32 { p.*.blockOf[id] = ir.newBlock(p.*.f) }
-    return p.*.blockOf[id]
+    const at = id - p.*.blockBase
+    if p.*.blockOf[at] == NONE32 { p.*.blockOf[at] = ir.newBlock(p.*.f) }
+    return p.*.blockOf[at]
 }
 
 fn symbolOf(p: *Imp, index: usize) -> u32 {
@@ -584,7 +612,7 @@ fn instruction(p: *Imp, index: usize, inst: lir.Inst) -> u32 {
     const f = p.*.f
     const op = inst.opcode
     var t: client.TypeInfo = undefined
-    info(p, inst.typeId, &t)
+    wordInfo(p, inst.typeId, &t)
     const is_float = t.class == client.CLASS_FLOAT
     const fty = floatTy(t.bits)
     if op == lir.Opcode.const_i {
@@ -860,6 +888,459 @@ fn instruction(p: *Imp, index: usize, inst: lir.Inst) -> u32 {
     return NONE32
 }
 
+// --- mlx4's own ---
+//
+// A value of mlx4's LIR is up to nine words (a slice, an optional with
+// its tag, an error union, a tuple); a word is an i64 node, or a float
+// where the value is one float. What an instruction gives of a value of
+// several words is what the old back end gives (backend/x86_64/codegen):
+// a copy, a cast and a load make the first word only.
+
+// Room for the second and the later words of instruction `index`, whose
+// value has `count`; the index in Func.lists.
+fn setWords(p: *Imp, index: usize, count: u32) -> u32 {
+    const at = index - p.*.first
+    p.*.counts[at] = count
+    p.*.more[at] = if count > 1 { ir.list(p.*.f, count - 1) } else { NONE32 }
+    return p.*.more[at]
+}
+
+fn wordCount(p: *Imp, value: usize) -> u32 {
+    if value == lir.NONE || value < p.*.first || value >= p.*.end { return 1 }
+    return p.*.counts[value - p.*.first]
+}
+
+// Word k of a value as an i64 or the float it is; 0 for one it has not
+// (what the old back end reads there).
+fn wordOf(p: *Imp, value: usize, k: u32, opcode: lir.Opcode) -> u32 {
+    const head = val(p, value, opcode)
+    if k == 0 || head == NONE32 { return head }
+    if k >= wordCount(p, value) { return constant(p, 0) }
+    return p.*.f.*.lists[p.*.more[value - p.*.first] + k - 1]
+}
+
+fn intWord(p: *Imp, value: usize, k: u32, opcode: lir.Opcode) -> u32 { return asInt(p, wordOf(p, value, k, opcode), opcode) }
+
+// The words of the tuple node `from` (a call, a compare-exchange).
+fn spread(p: *Imp, index: usize, from: u32, count: u32, second: u8) -> u32 {
+    const head = emit(p, ops.PROJ, ops.T_I64, from, 0, NONE32)
+    const at = setWords(p, index, count)
+    var k: u32 = 1
+    while k < count {
+        p.*.f.*.lists[at + k - 1] = emit(p, ops.PROJ, if k == 1 { second } else { ops.T_I64 }, from, k, NONE32)
+        k += 1
+    }
+    return head
+}
+
+// A call: each argument's words one after the other, a value that is one
+// float a float argument (select.mlx has the registers).
+fn mlxCall(p: *Imp, index: usize, inst: lir.Inst) -> u32 {
+    const f = p.*.f
+    const system = inst.opcode == lir.Opcode.syscall
+    var t: client.TypeInfo = undefined
+    info(p, inst.typeId, &t)
+    if inst.flags & lir.FLAG_C_CALL != 0 || inst.arg2 > 4096 || (system && inst.arg2 > 6) {
+        refuse(p, R_CALL, inst.opcode)
+        return NONE32
+    }
+    var callee: u32 = NONE32
+    var sym: u32 = NONE32
+    if inst.opcode == lir.Opcode.call {
+        callee = intVal(p, inst.arg0, inst.opcode)
+    } else if system {
+        sym = systemSym(p)
+    } else {
+        if lir.getSymbol(p.*.l, inst.arg0).flags & lir.SYMBOL_IMPORT != 0 {
+            refuse(p, R_IMPORT, inst.opcode)
+            return NONE32
+        }
+        sym = symbolOf(p, inst.arg0)
+    }
+    var total: u32 = if system { 1 } else { 0 }
+    var k: usize = 0
+    while k < inst.arg2 {
+        total += if system { 1 } else { wordCount(p, lir.getExtra(p.*.l, inst.arg1 + k)) }
+        k += 1
+    }
+    const id = ir.addCall(f, sym, total)
+    const args = f.*.calls[id].args
+    var at: u32 = 0
+    if system {
+        f.*.lists[args] = intVal(p, inst.arg0, inst.opcode)
+        at = 1
+    }
+    k = 0
+    while k < inst.arg2 && p.*.fail == OK {
+        const value = lir.getExtra(p.*.l, inst.arg1 + k)
+        const count = wordCount(p, value)
+        if system {
+            f.*.lists[args + at] = intVal(p, value, inst.opcode)
+            at += 1
+        } else if count == 1 {
+            f.*.lists[args + at] = val(p, value, inst.opcode)
+            at += 1
+        } else {
+            var word: u32 = 0
+            while word < count && p.*.fail == OK {
+                f.*.lists[args + at] = intWord(p, value, word, inst.opcode)
+                at += 1
+                word += 1
+            }
+        }
+        k += 1
+    }
+    if p.*.fail != OK { return NONE32 }
+    const record = &f.*.calls[id]
+    record.*.abi = if system { client.ABI_SYSCALL } else { client.ABI_MLX }
+    record.*.lirFlags = inst.flags
+    record.*.typeId = inst.typeId
+    record.*.ret0 = 1
+    if !system && t.class == client.CLASS_FLOAT {
+        record.*.ret0 = 2
+        const value = emit(p, ops.CALL, floatTy(t.bits), callee, NONE32, NONE32)
+        f.*.nodes[value].aux = id
+        return value
+    }
+    const words = if system || t.words == 0 { 1 } else { @intCast(u32, t.words) }
+    if words == 1 {
+        const value = emit(p, ops.CALL, ops.T_I64, callee, NONE32, NONE32)
+        f.*.nodes[value].aux = id
+        // (A function reached through a pointer may be C's: it leaves the
+        // upper bits of a narrow result as they are.)
+        if inst.opcode == lir.Opcode.call && t.class == client.CLASS_INT && t.bits < 64 { return extended(p, value, @intCast(usize, t.bits), t.signed) }
+        return value
+    }
+    record.*.ret1 = if t.class1 == client.CLASS_FLOAT { 2 } else { 1 }
+    record.*.words = if words > 2 { @intCast(u8, words) } else { 0 }
+    const node = emit(p, ops.CALL, ops.T_TUPLE, callee, NONE32, NONE32)
+    f.*.nodes[node].aux = id
+    return spread(p, index, node, words, if t.class1 == client.CLASS_FLOAT { floatTy(t.bits1) } else { ops.T_I64 })
+}
+
+fn systemSym(p: *Imp) -> u32 {
+    const f = p.*.f
+    var at: u32 = 0
+    while at < f.*.symCount && at < 256 {
+        if f.*.syms[at].kind == ir.SYM_SYSTEM { return at }
+        at += 1
+    }
+    var name: [*]const u8 = undefined
+    unsafe { name = @ptrCast([*]const u8, "syscall") }
+    return ir.addSym(f, name, 7, ir.SYM_SYSTEM)
+}
+
+// The address of what has a label in the code (a string literal, a
+// read-only global) or a place in the data area (`kind`, `number`).
+fn labelSym(p: *Imp, name: [*]const u8, length: usize, kind: u8, number: usize) -> u32 {
+    const f = p.*.f
+    var at: u32 = 0
+    while at < f.*.symCount && at < 256 {
+        if f.*.syms[at].kind == kind && f.*.syms[at].client == number + 1 && @intFromPtr(f.*.syms[at].name) == @intFromPtr(name) { return at }
+        at += 1
+    }
+    const made = ir.addSym(f, name, @intCast(u32, length), kind)
+    f.*.syms[made].client = number + 1
+    return made
+}
+
+// What only mlx4 makes, and what means something else in its LIR; false:
+// nothing of the kind (the rest is `instruction`'s).
+fn mlxInstruction(p: *Imp, index: usize, inst: lir.Inst, out: *u32) -> bool {
+    const f = p.*.f
+    const op = inst.opcode
+    out.* = NONE32
+    if op == lir.Opcode.add || op == lir.Opcode.sub || op == lir.Opcode.mul {
+        if !lir.isChecked(inst) { return false }
+        if p.*.input.*.flags & client.IN_REPORTS != 0 {
+            refuse(p, R_REPORT, op)
+            return true
+        }
+        const iop = if op == lir.Opcode.add { ops.ADDT } else if op == lir.Opcode.sub { ops.SUBT } else { ops.MULT }
+        const left = intVal(p, inst.arg0, op)
+        out.* = emit(p, iop, ops.T_I64, left, intVal(p, inst.arg1, op), NONE32)
+        if inst.flags & lir.FLAG_CHECKED_SIGNED != 0 { f.*.nodes[out.*].flags = ops.OVF_SIGNED }
+        return true
+    }
+    if op == lir.Opcode.call || op == lir.Opcode.direct_call || op == lir.Opcode.syscall {
+        out.* = mlxCall(p, index, inst)
+        return true
+    }
+    if op == lir.Opcode.alloca {
+        if inst.arg0 == lir.NONE {
+            const slot = ir.newObject(f, 8, 8)
+            out.* = emit(p, ops.OADDR, ops.T_I64, slot, 0, NONE32)
+            return true
+        }
+        const bytes = (inst.arg0 + 7) & ~@intCast(usize, 7)
+        if bytes > 0x7FFFFFFF || bytes < inst.arg0 {
+            refuse(p, R_ALLOCA, op)
+            return true
+        }
+        if inst.arg1 != 1 && inst.arg1 != 2 {
+            out.* = emit(p, ops.AALLOC, ops.T_I64, @intCast(u32, bytes), NONE32, NONE32)
+            return true
+        }
+        const o = ir.newObject(f, @intCast(u32, bytes), 8)
+        out.* = emit(p, ops.OADDR, ops.T_I64, o, 0, NONE32)
+        if inst.arg1 == 2 && bytes != 0 {
+            const zero = emit(p, ops.MEMZERO, ops.T_NONE, out.*, NONE32, @intCast(u32, bytes))
+            f.*.nodes[zero].aux = ir.addMem(f, 0, 0, 1, 0, ir.CLS_WORLD)
+        }
+        return true
+    }
+    if op == lir.Opcode.error_test || op == lir.Opcode.error_payload_part {
+        out.* = intVal(p, inst.arg0, op)
+        return true
+    }
+    if op == lir.Opcode.error_payload {
+        var t: client.TypeInfo = undefined
+        info(p, inst.typeId, &t)
+        const words = if t.words == 0 { 1 } else { @intCast(u32, t.words) }
+        out.* = wordOf(p, inst.arg0, 1, op)
+        if p.*.fail != OK { return true }
+        if t.class == client.CLASS_FLOAT {
+            out.* = asFloat(p, out.*, floatTy(t.bits), op)
+            return true
+        }
+        out.* = asInt(p, out.*, op)
+        const at = setWords(p, index, words)
+        var k: u32 = 1
+        while k < words {
+            f.*.lists[at + k - 1] = intWord(p, inst.arg0, k + 1, op)
+            k += 1
+        }
+        return true
+    }
+    if op == lir.Opcode.tuple_literal {
+        if inst.arg1 > 4096 {
+            refuse(p, R_TUPLE, op)
+            return true
+        }
+        const words = if inst.arg1 == 0 { 1 } else { @intCast(u32, inst.arg1) }
+        out.* = if inst.arg1 == 0 { constant(p, 0) } else { intVal(p, lir.getExtra(p.*.l, inst.arg0), op) }
+        const at = setWords(p, index, words)
+        var k: u32 = 1
+        while k < words && p.*.fail == OK {
+            f.*.lists[at + k - 1] = intVal(p, lir.getExtra(p.*.l, inst.arg0 + @intCast(usize, k)), op)
+            k += 1
+        }
+        return true
+    }
+    if op == lir.Opcode.tuple_element {
+        var t: client.TypeInfo = undefined
+        info(p, inst.typeId, &t)
+        const word = wordOf(p, inst.arg0, if inst.arg1 > 4096 { 4096 } else { @intCast(u32, inst.arg1) }, op)
+        out.* = if t.class == client.CLASS_FLOAT { asFloat(p, word, floatTy(t.bits), op) } else { asInt(p, word, op) }
+        return true
+    }
+    if op == lir.Opcode.string_literal {
+        const literal = lir.getStringLiteral(p.*.l, inst.arg0)
+        out.* = emit(p, ops.GADDR, ops.T_I64, labelSym(p, literal.namePointer, literal.nameLength, ir.SYM_LABEL, 0), 0, NONE32)
+        const at = setWords(p, index, 2)
+        f.*.lists[at] = constant(p, @intCast(u64, literal.length))
+        return true
+    }
+    if op == lir.Opcode.global_address {
+        const global = lir.getGlobal(p.*.l, inst.arg0)
+        out.* = emit(p, ops.GADDR, ops.T_I64, labelSym(p, global.pointer, global.length, if global.readOnly { ir.SYM_LABEL } else { ir.SYM_DATA }, inst.arg0), 0, NONE32)
+        return true
+    }
+    if op == lir.Opcode.func_sym && lir.getSymbol(p.*.l, inst.arg0).flags & lir.SYMBOL_IMPORT != 0 {
+        refuse(p, R_IMPORT, op)
+        return true
+    }
+    if op == lir.Opcode.cmpxchg {
+        const node = instruction(p, index, inst)
+        if p.*.fail == OK { out.* = spread(p, index, node, 2, ops.T_I64) }
+        return true
+    }
+    if op == lir.Opcode.arena_read {
+        out.* = emit(p, ops.MREAD, ops.T_I64, ops.MR_ARENA_BASE, 0, NONE32)
+        const at = setWords(p, index, 2)
+        f.*.lists[at] = emit(p, ops.MREAD, ops.T_I64, ops.MR_ARENA_END, 0, NONE32)
+        return true
+    }
+    var state = NONE32
+    if op == lir.Opcode.cycles { state = ops.MR_CYCLES }
+    if op == lir.Opcode.thread_pointer { state = ops.MR_THREAD }
+    if op == lir.Opcode.frame_address { state = ops.MR_FRAME }
+    if op == lir.Opcode.tls_address && inst.arg0 < 0x7FFFFFFF { state = ops.MR_TLS }
+    if state != NONE32 {
+        out.* = emit(p, ops.MREAD, ops.T_I64, state, if state == ops.MR_TLS { @intCast(u32, inst.arg0) } else { 0 }, NONE32)
+        return true
+    }
+    if op == lir.Opcode.pause {
+        const hint = emit(p, ops.PAUSE, ops.T_NONE, NONE32, NONE32, NONE32)
+        return true
+    }
+    return false
+}
+
+// A return: the first two words are the ret's, the others stand before it.
+fn mlxRet(p: *Imp, inst: lir.Inst) -> void {
+    const f = p.*.f
+    var words: [16]u32 = undefined
+    var count: u32 = 0
+    if inst.opcode == lir.Opcode.ret_slice {
+        words[0] = intVal(p, inst.arg0, inst.opcode)
+        words[1] = intVal(p, inst.arg1, inst.opcode)
+        count = 2
+    } else if inst.opcode == lir.Opcode.ret_error {
+        words[0] = intVal(p, inst.arg0, inst.opcode)
+        count = 1
+    } else if inst.opcode == lir.Opcode.ret_error_union {
+        count = p.*.returnWords
+    } else if inst.arg0 != lir.NONE {
+        count = if f.*.ret0 == 2 { 1 } else { wordCount(p, inst.arg0) }
+        if count > p.*.returnWords { count = p.*.returnWords }
+    }
+    if inst.opcode == lir.Opcode.ret || inst.opcode == lir.Opcode.ret_error_union {
+        var k: u32 = 0
+        while k < count && p.*.fail == OK {
+            words[k] = wordOf(p, inst.arg0, k, inst.opcode)
+            k += 1
+        }
+    }
+    if p.*.fail != OK { return }
+    var a: u32 = NONE32
+    var b: u32 = NONE32
+    if f.*.ret0 != 0 {
+        a = if count > 0 { words[0] } else { constant(p, 0) }
+        a = if f.*.ret0 == 2 { asFloat(p, a, floatTy(p.*.retInfo.bits0), inst.opcode) } else { asInt(p, a, inst.opcode) }
+    }
+    if f.*.ret1 != 0 {
+        b = if count > 1 { words[1] } else { constant(p, 0) }
+        b = if f.*.ret1 == 2 { asFloat(p, b, floatTy(p.*.retInfo.bits1), inst.opcode) } else { asInt(p, b, inst.opcode) }
+    }
+    var k: u32 = 2
+    while k < count {
+        words[k] = asInt(p, words[k], inst.opcode)
+        k += 1
+    }
+    k = 2
+    while k < count && p.*.fail == OK {
+        const word = emit(p, ops.RETWORD, ops.T_NONE, words[k], k, NONE32)
+        k += 1
+    }
+    if p.*.fail != OK { return }
+    const node = emit(p, ops.RET, ops.T_NONE, a, b, NONE32)
+    p.*.cur = NONE32
+}
+
+// What the function returns, from all its returns (the LIR's type of a
+// return is the function's): Func.ret0 and ret1, Imp.returnWords.
+fn mlxReturns(p: *Imp) -> void {
+    const f = p.*.f
+    var i = p.*.first
+    var words: u32 = 0
+    var t: client.TypeInfo = undefined
+    f.*.ret0 = 0
+    f.*.ret1 = 0
+    while i < p.*.end {
+        const inst = lir.getInst(p.*.l, i)
+        i += 1
+        var here: u32 = 0
+        if inst.opcode == lir.Opcode.ret {
+            if inst.arg0 == lir.NONE { continue }
+        } else if inst.opcode == lir.Opcode.ret_slice || inst.opcode == lir.Opcode.ret_error || inst.opcode == lir.Opcode.ret_error_union {
+            here = 2
+        } else {
+            continue
+        }
+        info(p, inst.typeId, &t)
+        if @intCast(u32, t.words) > here { here = @intCast(u32, t.words) }
+        if here == 0 { here = 1 }
+        if here > words { words = here }
+        if t.class == client.CLASS_FLOAT && inst.opcode == lir.Opcode.ret {
+            f.*.ret0 = 2
+            p.*.retInfo.bits0 = t.bits
+        } else if f.*.ret0 == 0 { f.*.ret0 = 1 }
+        if t.class1 == client.CLASS_FLOAT {
+            f.*.ret1 = 2
+            p.*.retInfo.bits1 = t.bits1
+        } else if here > 1 && f.*.ret1 == 0 { f.*.ret1 = 1 }
+    }
+    if f.*.ret0 == 2 { words = 1 }
+    p.*.returnWords = words
+    if f.*.ret0 == 2 && f.*.ret1 != 0 { refuse(p, R_TUPLE, lir.Opcode.ret) }
+}
+
+// A parameter: one word, or one float. Those beyond the registers are the
+// caller's words from rbp + 16 on, in the order of both kinds.
+fn mlxParam(p: *Imp, inst: lir.Inst) -> u32 {
+    const f = p.*.f
+    var t: client.TypeInfo = undefined
+    info(p, inst.typeId, &t)
+    const is_float = t.class == client.CLASS_FLOAT
+    const ty = if is_float { floatTy(t.bits) } else { ops.T_I64 }
+    const number = if is_float { p.*.floatParams } else { p.*.intParams }
+    const before = f.*.blocks[p.*.entry].last
+    const at = p.*.cur
+    var node: u32 = NONE32
+    if number < (if is_float { 8 } else { 6 }) {
+        if is_float { p.*.floatParams += 1 } else { p.*.intParams += 1 }
+        node = ir.add(f, p.*.entry, before, ops.PARAM, ty, number, p.*.paramCount, NONE32)
+        f.*.nodes[node].flags = if is_float { 2 } else { 1 }
+        p.*.paramIds[p.*.paramCount] = node
+        p.*.paramCount += 1
+    } else {
+        const o = ir.newObject(f, 8, 8)
+        f.*.objects[o].flags = ir.O_FRAME | ir.O_INCOMING | ir.O_PINNED | ir.O_ESCAPES
+        f.*.objects[o].fixed = 0 - @intCast(i64, 16 + p.*.stackParams * 8)
+        p.*.stackParams += 1
+        const address = ir.add(f, p.*.entry, before, ops.OADDR, ops.T_I64, o, 0, NONE32)
+        node = ir.add(f, p.*.entry, before, ops.LOAD, ty, address, NONE32, NONE32)
+        f.*.nodes[node].aux = ir.addMem(f, 0, 0, if ty == ops.T_F32 { 4 } else { 8 }, 0, ir.CLS_WORLD)
+    }
+    // (The callee makes a narrow argument canonical.)
+    if !is_float && t.class == client.CLASS_INT && t.bits < 64 {
+        const bits = @intCast(usize, t.bits)
+        if bits == 8 || bits == 16 || bits == 32 {
+            var ext_op: u16 = 0
+            if bits == 8 { ext_op = if t.signed { ops.SEXT8 } else { ops.ZEXT8 } }
+            if bits == 16 { ext_op = if t.signed { ops.SEXT16 } else { ops.ZEXT16 } }
+            if bits == 32 { ext_op = if t.signed { ops.SEXT32 } else { ops.ZEXT32 } }
+            return ir.add(f, p.*.entry, before, ext_op, ops.T_I64, node, NONE32, NONE32)
+        }
+        const shift = ir.constant(f, p.*.entry, before, ops.T_I64, @intCast(u64, 64 - bits))
+        const up = ir.add(f, p.*.entry, before, ops.SHL, ops.T_I64, node, shift, NONE32)
+        return ir.add(f, p.*.entry, before, if t.signed { ops.SAR } else { ops.SHR }, ops.T_I64, up, shift, NONE32)
+    }
+    return node
+}
+
+// icmp_br: a comparison that is no instruction of its own any more
+// (`dead`, its operands still there), of floats when its left operand is
+// one, and the jump on it.
+fn compareAndBranch(p: *Imp, inst: lir.Inst) -> void {
+    const f = p.*.f
+    if inst.arg1 == inst.arg2 {
+        const jump = emit(p, ops.BR, ops.T_NONE, blockFor(p, inst.arg1, inst.opcode), NONE32, NONE32)
+        p.*.cur = NONE32
+        return
+    }
+    if inst.arg0 < p.*.first || inst.arg0 >= p.*.end {
+        refuse(p, R_OPERAND, inst.opcode)
+        return
+    }
+    const comparison = lir.getInst(p.*.l, inst.arg0)
+    const left = val(p, comparison.arg1, inst.opcode)
+    if comparison.arg0 > 9 { refuse(p, R_SHAPE, inst.opcode) }
+    if p.*.fail != OK { return }
+    const ty = f.*.nodes[left].ty
+    var condition: u32 = NONE32
+    if ops.isFloat(ty) {
+        condition = emit(p, ops.FCMP, ops.T_I64, left, floatVal(p, comparison.arg2, ty, inst.opcode), NONE32)
+    } else {
+        condition = emit(p, ops.ICMP, ops.T_I64, left, intVal(p, comparison.arg2, inst.opcode), NONE32)
+    }
+    f.*.nodes[condition].flags = @intCast(u8, comparison.arg0)
+    const yes = blockFor(p, inst.arg1, inst.opcode)
+    const jump = emit(p, ops.BRIF, ops.T_NONE, condition, yes, blockFor(p, inst.arg2, inst.opcode))
+    p.*.cur = NONE32
+}
+
 fn param(p: *Imp, inst: lir.Inst) -> u32 {
     const f = p.*.f
     var t: client.TypeInfo = undefined
@@ -919,6 +1400,9 @@ pub fn run(s: *ir.Session, input: *const client.FunctionInput, out: **ir.Func) -
     p.*.first = input.*.first
     p.*.end = input.*.end
     p.*.fail = OK
+    p.*.mlx = s.*.config.abi == client.ABI_MLX
+    p.*.stackParams = 0
+    p.*.returnWords = 0
     p.*.intParams = 0
     p.*.floatParams = 0
     p.*.paramCount = 0
@@ -930,6 +1414,7 @@ pub fn run(s: *ir.Session, input: *const client.FunctionInput, out: **ir.Func) -
     if head.opcode != lir.Opcode.label || head.arg0 == lir.NONE { return R_LABEL }
     // The labels' numbers, the parameters, the result's type.
     var max_block: usize = 0
+    var min_block = lir.NONE
     var params: usize = 0
     var i = input.*.first + 1
     while i < input.*.end {
@@ -937,6 +1422,7 @@ pub fn run(s: *ir.Session, input: *const client.FunctionInput, out: **ir.Func) -
         if inst.opcode == lir.Opcode.label {
             if inst.arg0 != lir.NONE || inst.arg1 == lir.NONE || inst.arg1 > 0x3FFFFFFF { return R_LABEL }
             if inst.arg1 > max_block { max_block = inst.arg1 }
+            if inst.arg1 < min_block { min_block = inst.arg1 }
         } else if inst.opcode == lir.Opcode.param {
             params += 1
         } else if inst.opcode == lir.Opcode.ret && inst.arg0 != lir.NONE && p.*.retType == lir.NONE {
@@ -945,6 +1431,9 @@ pub fn run(s: *ir.Session, input: *const client.FunctionInput, out: **ir.Func) -
         }
         i += 1
     }
+    // (mlx4's numbers go through the whole program.)
+    p.*.blockBase = if p.*.mlx && min_block != lir.NONE { min_block } else { 0 }
+    max_block -= p.*.blockBase
     const f = ir.newFunc(s, @intCast(u32, count + count / 4 + 16), @intCast(u32, max_block + 3))
     p.*.f = f
     p.*.blockIds = max_block + 1
@@ -954,12 +1443,15 @@ pub fn run(s: *ir.Session, input: *const client.FunctionInput, out: **ir.Func) -
         p.*.tupleB = @ptrCast([*]u32, ir.alloc(s, count * 4, 4))
         p.*.blockOf = @ptrCast([*]u32, ir.alloc(s, (max_block + 1) * 4, 4))
         p.*.paramIds = @ptrCast([*]u32, ir.alloc(s, (params + 1) * 4, 4))
-        p.*.reads = @ptrCast([*]usize, ir.alloc(s, (input.*.end + 1) * 8, 8))
+        p.*.reads = @ptrCast([*]usize, ir.alloc(s, if p.*.mlx { 8 } else { (input.*.end + 1) * 8 }, 8))
+        p.*.counts = @ptrCast([*]u32, ir.alloc(s, if p.*.mlx { count * 4 } else { 4 }, 4))
+        p.*.more = @ptrCast([*]u32, ir.alloc(s, if p.*.mlx { count * 4 } else { 4 }, 4))
     }
     i = 0
     while i < count {
         p.*.map[i] = NONE32
         p.*.tupleA[i] = NONE32
+        if p.*.mlx { p.*.counts[i] = 1 }
         i += 1
     }
     i = 0
@@ -968,12 +1460,12 @@ pub fn run(s: *ir.Session, input: *const client.FunctionInput, out: **ir.Func) -
         i += 1
     }
     i = input.*.first
-    while i < input.*.end {
+    while !p.*.mlx && i < input.*.end {
         operands.visit(l, i, lir.getInst(l, i), p.*.reads, input.*.end, operands.COUNT)
         i += 1
     }
     f.*.name = symbolOf(p, head.arg0)
-    f.*.abi = client.ABI_SYSV
+    f.*.abi = if p.*.mlx { client.ABI_MLX } else { client.ABI_SYSV }
     f.*.lirLabelFlags = head.flags
     f.*.retType = head.typeId
     if input.*.flags & client.IN_NOINLINE != 0 { f.*.flags |= ir.F_NOINLINE }
@@ -983,7 +1475,9 @@ pub fn run(s: *ir.Session, input: *const client.FunctionInput, out: **ir.Func) -
     f.*.frame = @intCast(u64, input.*.frame)
     f.*.client = input.*.client
     info(p, p.*.retType, &p.*.retInfo)
-    if p.*.retInfo.class == client.CLASS_TUPLE {
+    if p.*.mlx {
+        mlxReturns(p)
+    } else if p.*.retInfo.class == client.CLASS_TUPLE {
         f.*.ret0 = p.*.retInfo.class0
         f.*.ret1 = p.*.retInfo.class1
     } else if p.*.retInfo.class == client.CLASS_FLOAT {
@@ -1008,7 +1502,7 @@ pub fn run(s: *ir.Session, input: *const client.FunctionInput, out: **ir.Func) -
             p.*.cur = to
         } else if inst.opcode == lir.Opcode.param {
             // (Read at the label, wherever it stands.)
-            p.*.map[i - p.*.first] = param(p, inst)
+            p.*.map[i - p.*.first] = if p.*.mlx { mlxParam(p, inst) } else { param(p, inst) }
         } else if p.*.cur == NONE32 {
             // Behind a terminator, before the next label: never run.
         } else if inst.opcode == lir.Opcode.br {
@@ -1025,13 +1519,19 @@ pub fn run(s: *ir.Session, input: *const client.FunctionInput, out: **ir.Func) -
                 if p.*.fail == OK && inst.flags & lir.FLAG_LIKELY != 0 { f.*.nodes[jump].flags = ops.H_LIKELY } else if p.*.fail == OK && inst.flags & lir.FLAG_UNLIKELY != 0 { f.*.nodes[jump].flags = ops.H_UNLIKELY }
             }
             p.*.cur = NONE32
+        } else if p.*.mlx && (inst.opcode == lir.Opcode.ret || inst.opcode == lir.Opcode.ret_slice || inst.opcode == lir.Opcode.ret_error || inst.opcode == lir.Opcode.ret_error_union) {
+            mlxRet(p, inst)
+        } else if p.*.mlx && inst.opcode == lir.Opcode.icmp_br {
+            compareAndBranch(p, inst)
         } else if inst.opcode == lir.Opcode.ret {
             ret(p, inst)
         } else if inst.opcode == lir.Opcode.unreachable_inst {
             const trap = emit(p, ops.TRAP, ops.T_NONE, if inst.arg0 == lir.NONE { 0 } else { @intCast(u32, inst.arg0 & 0xFFFF) }, NONE32, NONE32)
             p.*.cur = NONE32
         } else {
-            p.*.map[i - p.*.first] = instruction(p, i, inst)
+            var made: u32 = NONE32
+            if !p.*.mlx || !mlxInstruction(p, i, inst, &made) { made = instruction(p, i, inst) }
+            p.*.map[i - p.*.first] = made
         }
         if f.*.nodeCount > s.*.config.maxNodes { refuse(p, R_SIZE, inst.opcode) }
         i += 1

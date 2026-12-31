@@ -1,0 +1,226 @@
+// mlx4's seam to the fast back end (mlx-cc's is compiler/cc/fx.mlx).
+//
+// With MLX_FX=1 or 2 the code generator (backend/x86_64/codegen/
+// emitter.mlx) offers every function of the optimized program here,
+// where its label stands: `take` imports it, runs the passes, selects,
+// allocates and writes its code into the program's encoder, or it says
+// that it did not, and the old back end makes the function whole, as it
+// makes every one the importer refuses (counted by reason) and those the
+// emitter does not offer (exports, functions that may be a signal's
+// handler). A function of either kind calls one of the other: the
+// conventions are the same.
+//
+// The switches are mlx-cc's (docs/internals/fast-backend.md); the
+// allocation and the passes' checks are what they are there.
+const allocator_module = @import("../../../../std/bootstrap/allocator.mlx")
+const lir = @import("../../ir/lir.mlx")
+const type_store = @import("../../sema/types/store.mlx")
+const encoder = @import("../x86_64/encoder.mlx")
+const client = @import("./client.mlx")
+const ir = @import("./ir.mlx")
+const driver = @import("./driver.mlx")
+const fxtypes = @import("./types.mlx")
+
+// What the environment said (driver/options.mlx): texts as pointer and
+// length, 0 bytes for one that is not set.
+pub const Options = struct {
+    level: u8
+    stats: bool
+    // MLX_FX_VERIFY, 0 to 2; MLX_FX_SELFCHECK: the interpreter's runs.
+    verify: u8
+    selfcheck: u32
+    check: bool
+    // MLX_FX_RA=simple.
+    simple: bool
+    limit: u64
+    fuel: u64
+    only: []const u8
+    passes: []const u8
+    dump: []const u8
+}
+
+pub fn defaults() -> Options {
+    return Options.{
+        .level = 0,
+        .stats = false,
+        .verify = 1,
+        .selfcheck = 0,
+        .check = false,
+        .simple = false,
+        .limit = 0xFFFFFFFFFFFFFFFF,
+        .fuel = 0xFFFFFFFFFFFFFFFF,
+        .only = "",
+        .passes = "",
+        .dump = "",
+    }
+}
+
+pub const Seam = struct {
+    session: ir.Session
+    program: *lir.Lir
+    store: *type_store.Store
+    // A pass left a wrong function: Session.message, the compile fails.
+    failed: bool
+    // Functions the emitter did not offer.
+    kept: usize
+    flags: u8
+    // What `take` compiles now: its instructions, and where it begins.
+    first: usize
+    end: usize
+    start: usize
+}
+
+fn seamOf(context: *anyopaque) -> *Seam { unsafe { return @ptrCast(*Seam, context) } }
+
+fn typeInfo(context: *anyopaque, type_id: usize, out: *client.TypeInfo) -> void { fxtypes.mlxInfo(seamOf(context).*.store, type_id, out) }
+
+// (Nothing is written back as LIR: no type is asked for.)
+fn typeOf(context: *anyopaque, kind: u8) -> usize { return 0 }
+
+// An `external` of mlx4's LIR is an @asm: it reads registers and the
+// frame by its own text, the function stays with the old back end.
+fn external(context: *anyopaque, word: usize, operands: usize, out: *client.ExternalInfo) -> void {
+    out.*.kind = client.X_OPAQUE
+    out.*.payload = word
+    out.*.refused = true
+}
+
+fn summary(context: *anyopaque, sym_client: usize, out: *client.Summary) -> u8 { return client.SUMMARY_NONE }
+fn resolve(context: *anyopaque, sym_client: usize, out: *client.GlobalRef) -> void {}
+fn constantBytes(context: *anyopaque, sym_client: usize, offset: usize, bytes: usize, out: [*]u8) -> bool { return false }
+fn emitOpaque(context: *anyopaque, word: usize) -> void {}
+fn opaqueBound(context: *anyopaque, word: usize) -> usize { return 0 }
+fn inlined(context: *anyopaque, sym_client: usize) -> void {}
+fn memzeroWord(context: *anyopaque, bytes: usize) -> usize { return 0 }
+fn called(context: *anyopaque, name: [*]const u8, length: usize) -> void {}
+
+// Where the function's places of the source begin: the line table
+// (object/symbol_table.mlx) has every instruction of the function at its
+// begin, and what follows as marks between the functions' own.
+fn lineMarks(context: *anyopaque, marks: [*]const client.LineMark, count: usize) -> void {
+    const seam = seamOf(context)
+    var before = lir.sourceOf(seam.*.program, seam.*.first)
+    if before != lir.NONE { lir.addColdMark(seam.*.program, seam.*.start, before) }
+    var at: usize = 0
+    while at < count {
+        const source = lir.sourceOf(seam.*.program, @intCast(usize, marks[at].source))
+        if source != lir.NONE && source != before {
+            lir.addColdMark(seam.*.program, @intCast(usize, marks[at].offset), source)
+            before = source
+        }
+        at += 1
+    }
+}
+
+// False: MLX_FX_PASSES names a pass there is not.
+pub fn begin(seam: *Seam, program: *lir.Lir, store: *type_store.Store, allocator: allocator_module.Allocator, options: *const Options) -> bool {
+    var config = client.defaults()
+    config.abi = client.ABI_MLX
+    // The arena's base and end.
+    config.reservedRegisters = 0xC000
+    config.dropUnreadLoads = false
+    config.tlsAcrossCalls = false
+    config.backend = client.BACKEND_X86
+    config.level = options.*.level
+    config.stats = options.*.stats
+    config.verify = options.*.verify
+    config.selfcheck = options.*.selfcheck
+    config.check = options.*.check
+    config.allocator = if options.*.simple { 1 } else { 0 }
+    config.limit = options.*.limit
+    config.fuel = options.*.fuel
+    config.only = options.*.only.pointer
+    config.onlyLength = options.*.only.length
+    // MLX_FX_DUMP=TEXT[:PASS]
+    var split = options.*.dump.length
+    var at: usize = 0
+    while at < options.*.dump.length {
+        if options.*.dump[at] == 58 { split = at }
+        at += 1
+    }
+    config.dump = options.*.dump.pointer
+    config.dumpLength = split
+    if split < options.*.dump.length {
+        unsafe { config.dumpPass = @ptrFromInt([*]const u8, @intFromPtr(options.*.dump.pointer) + split + 1) }
+        config.dumpPassLength = options.*.dump.length - split - 1
+    } else {
+        config.dumpPass = options.*.dump.pointer
+    }
+    if options.*.passes.length != 0 && !driver.parsePasses(options.*.passes.pointer, options.*.passes.length, &config.passMask) { return false }
+    if program.*.switchesArenas { config.frameLimit = @intCast(u32, lir.FRAME_PROBE_LIMIT) }
+    var c: client.Client = undefined
+    unsafe { c.context = @ptrCast(*anyopaque, seam) }
+    c.typeInfo = typeInfo
+    c.typeOf = typeOf
+    c.external = external
+    c.summary = summary
+    c.resolve = resolve
+    c.constantBytes = constantBytes
+    c.emitOpaque = emitOpaque
+    c.opaqueBound = opaqueBound
+    c.lineMarks = lineMarks
+    c.inlined = inlined
+    c.called = called
+    c.memzeroWord = memzeroWord
+    seam.*.program = program
+    seam.*.store = store
+    seam.*.failed = false
+    seam.*.kept = 0
+    seam.*.flags = 0
+    ir.initSession(&seam.*.session, allocator, config, c, driver.ST_COUNT)
+    return true
+}
+
+// The function whose label is at `first`, its code into `into`. The
+// index of the next function's label (or the program's end), or `first`:
+// nothing was written.
+pub fn take(seam: *Seam, into: *encoder.Encoder, first: usize) -> usize {
+    if seam.*.failed { return first }
+    const program = seam.*.program
+    const count = lir.instCount(program)
+    var end = first + 1
+    while end < count {
+        const inst = lir.getInst(program, end)
+        if inst.opcode == lir.Opcode.label && inst.arg0 != lir.NONE { break }
+        end += 1
+    }
+    var input: client.FunctionInput = undefined
+    input.lir = program
+    input.first = first
+    input.end = end
+    input.symClientCount = 0
+    input.hintCount = 0
+    input.client = 0
+    input.flags = seam.*.flags
+    input.frame = 0
+    unsafe {
+        input.symClients = @ptrFromInt([*]const usize, @intFromPtr(&first))
+        input.hints = @ptrFromInt([*]const client.FrameHint, @intFromPtr(&first))
+    }
+    seam.*.first = first
+    seam.*.end = end
+    // (The emitter begins at the next multiple of 16.)
+    seam.*.start = (encoder.pos(into) + 15) & ~@intCast(usize, 15)
+    seam.*.session.config.encoder = @intFromPtr(into)
+    var blocks: usize = 0
+    const status = driver.compile(&seam.*.session, &input, &blocks, true)
+    ir.trim(&seam.*.session)
+    if status == driver.FATAL { seam.*.failed = true }
+    if status != driver.EMITTED { return first }
+    var at = first
+    while at < end {
+        lir.setCodeOffset(program, at, seam.*.start)
+        at += 1
+    }
+    return end
+}
+
+pub fn statistic(seam: *Seam, index: usize) -> usize { return @intCast(usize, seam.*.session.stats[index]) }
+
+// The dumps and, asked for, the statistics as text.
+pub fn log(seam: *Seam) -> []const u8 {
+    if seam.*.session.config.stats { driver.report(&seam.*.session) }
+    return seam.*.session.log[0..seam.*.session.logLength]
+}
+
+pub fn message(seam: *Seam) -> []const u8 { return seam.*.session.message.bytes[0..seam.*.session.message.length] }
