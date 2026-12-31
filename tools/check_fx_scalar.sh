@@ -36,7 +36,7 @@ done
 # Random functions: an acyclic graph of blocks, in one case of three
 # with a counted loop; integer operations (divisions and shifts by
 # anything among them), compares, selects, extensions, loads and stores
-# of a local object. Every pass runs under the verifier and the
+# of two local objects. Every pass runs under the verifier and the
 # interpreter's comparison, in four orders.
 cat > "$work/functions.py" <<'PY'
 # gen.py SEED COUNT: COUNT random functions in the fx text form: an
@@ -105,8 +105,11 @@ def function(index):
     p0, p1 = new(), new()
     lines[0].append("  %s: i64 = param int 0" % p0)
     lines[0].append("  %s: i64 = param int 1" % p1)
-    base = new()
-    lines[0].append("  %s: i64 = oaddr o0 + 0" % base)
+    base0 = new()
+    lines[0].append("  %s: i64 = oaddr o0 + 0" % base0)
+    base1 = new()
+    lines[0].append("  %s: i64 = oaddr o1 + 0" % base1)
+    bases = [base0, base0, base1]
     defs[0] += [p0, p1]
     pending = []
     counter = None
@@ -136,10 +139,10 @@ def function(index):
                 lines[b].append("  %s: i64 = select %s, %s, %s" % (v, R.choice(a), R.choice(a), R.choice(a)))
             elif kind < 0.92:
                 w = R.choice([1, 2, 4, 8])
-                lines[b].append("  %s: i64 = load.%d%s %s + %d !w" % (v, w, R.choice(["", "s"]) if w < 8 else "", base, R.choice([0, 4, 8, 16])))
+                lines[b].append("  %s: i64 = load.%d%s %s + %d !w" % (v, w, R.choice(["", "s"]) if w < 8 else "", R.choice(bases), R.choice([0, 4, 8, 16])))
             else:
                 w = R.choice([1, 2, 4, 8])
-                lines[b].append("  store.%d %s + %d, %s !w" % (w, base, R.choice([0, 4, 8, 16]), R.choice(a)))
+                lines[b].append("  store.%d %s + %d, %s !w" % (w, R.choice(bases), R.choice([0, 4, 8, 16]), R.choice(a)))
                 nid[0] -= 1
                 continue
             defs[b].append(v)
@@ -172,13 +175,14 @@ def function(index):
         phis[b].append("  %s: i64 = phi %s" % (v, " ".join(args)))
     if loop:
         three = new()
-        lines[0].insert(3, "  %s: i64 = const 3" % three)
+        lines[0].insert(4, "  %s: i64 = const 3" % three)
         args = []
         for p, k in preds[head]:
             args.append("[%s: %s]" % (edge(p, k), step if p == latch else three))
         phis[head].append("  %s: i64 = phi %s" % (counter, " ".join(args)))
     out.append("func @f%d sysv (int, int) -> (int) {" % index)
     out.append("  obj o0 24 align 8 words 0")
+    out.append("  obj o1 24 align 8 words 0")
     for b in range(blocks):
         out.append("b%d:%s" % (b, " ; entry" if b == 0 else ""))
         out += phis[b]
