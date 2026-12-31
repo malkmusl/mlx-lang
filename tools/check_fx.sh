@@ -25,6 +25,10 @@
 #     comes of it does what the same function written out by hand does
 #     (tests/fx/inline.fx, inline.flat, inline.expected), and leaves the
 #     calls that must stay;
+#   - 128-bit values: the vector passes make rows of lanes of scalars and
+#     leave what is no row (tools/check_fx_vector.sh, random rows too);
+#     the verifier refuses a lane that is not there and a width no wide
+#     access has (tests/fx/verify/vector*.fx);
 #   - the parallel copy resolver orders 300 random sets of moves so that
 #     doing them one after another gives what doing them at once gives;
 #   - the register allocation takes random machine functions, its
@@ -94,6 +98,7 @@ cmp -s "$tests/mem2reg.expected" "$work/mem2reg.out" || fail "mem2reg makes othe
 "$fx" compare "$tests/ops.fx" "$work/all.fx" > "$work/all.cmp" || fail "the passes change what a function does: $(grep different "$work/all.cmp")"
 echo "ok   mem2reg promotes four functions' slots and leaves two (an address given away, a narrower read); the passes keep what every test function does"
 tools/check_fx_scalar.sh "$fx" || fail "the scalar passes (tools/check_fx_scalar.sh)"
+tools/check_fx_vector.sh "$fx" || fail "the vector passes (tools/check_fx_vector.sh)"
 
 "$fx" pass sroa,mem2reg,dce,clean "$tests/sroa.fx" > "$work/sroa.out" || fail "sroa: $(tail -1 "$work/sroa.out")"
 cmp -s "$tests/sroa.expected" "$work/sroa.out" || fail "sroa makes otherwise: $(diff "$tests/sroa.expected" "$work/sroa.out" | head -8)"

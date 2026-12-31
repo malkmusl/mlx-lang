@@ -1,0 +1,342 @@
+// Assembled bytes into the IR (docs/internals/fast-backend.md): what a
+// front end's intrinsic stands for as machine code over memory (mlx-cc's
+// xmmintrin.h and its likes: the operands' addresses in rdi, rsi and rdx,
+// the result stored or in rax) becomes loads, `vop` nodes and stores the
+// passes see through, so that a 128-bit value stays in its register.
+//
+// The text is read twice over a symbolic machine: every register holds
+// a node of the function, or nothing. The first reading makes nothing
+// and says whether every instruction is known and reads only what was
+// written before; only then the second makes the nodes. A text it does
+// not know stays an opaque instruction, whole.
+//
+// `movq (p), x; movhps 8(p), x`, the headers' unaligned load, is one
+// load of 16 bytes.
+const ir = @import("./ir.mlx")
+const ops = @import("./ops.mlx")
+const vops = @import("./vops.mlx")
+
+const NONE32: u32 = 0xFFFFFFFF
+// (While nothing is made: some value.)
+const SOME: u32 = 0xFFFFFFFE
+
+const RAX: u32 = 0
+const RDX: u32 = 2
+const RSI: u32 = 6
+const RDI: u32 = 7
+
+const Machine = struct {
+    f: *ir.Func
+    into: u32
+    dry: bool
+    bytes: [*]const u8
+    length: usize
+    at: usize
+    bad: bool
+    gp: [16]u32
+    xmm: [16]u32
+    // The low eight bytes at halfBase + halfDisp are the register's low
+    // half, zero above, not loaded yet (halfBase NONE32: no such).
+    halfBase: [16]u32
+    halfDisp: [16]i32
+    // The instruction being read.
+    prefix: u32
+    rexW: bool
+    reg: u32
+    // rm: a register, or memory at the value `base` + disp.
+    memory: bool
+    rm: u32
+    base: u32
+    disp: i32
+}
+
+fn next(m: *Machine) -> u32 {
+    if m.*.at >= m.*.length {
+        m.*.bad = true
+        return 0
+    }
+    const byte = @intCast(u32, m.*.bytes[m.*.at])
+    m.*.at += 1
+    return byte
+}
+
+fn make(m: *Machine, op: u16, ty: u8, a: u32, b: u32, c: u32) -> u32 {
+    if m.*.dry { return SOME }
+    return ir.add(m.*.f, m.*.into, NONE32, op, ty, a, b, c)
+}
+
+fn constant(m: *Machine) -> u32 {
+    if m.*.dry { return SOME }
+    return ir.constant(m.*.f, m.*.into, NONE32, ops.T_V128, 0)
+}
+
+fn load(m: *Machine, base: u32, disp: i32, bytes: u8, ty: u8) -> u32 {
+    const id = make(m, ops.LOAD, ty, base, NONE32, NONE32)
+    if !m.*.dry { m.*.f.*.nodes[id].aux = ir.addMem(m.*.f, disp, 0, bytes, 0, ir.CLS_WORLD) }
+    return id
+}
+
+fn store(m: *Machine, bytes: u8, value: u32) -> void {
+    settleAll(m)
+    const id = make(m, ops.STORE, ops.T_NONE, m.*.base, NONE32, value)
+    if !m.*.dry { m.*.f.*.nodes[id].aux = ir.addMem(m.*.f, m.*.disp, 0, bytes, 0, ir.CLS_WORLD) }
+}
+
+// A register half loaded gets its value.
+fn settle(m: *Machine, x: u32) -> void {
+    if m.*.halfBase[x] == NONE32 { return }
+    const low = load(m, m.*.halfBase[x], m.*.halfDisp[x], 8, ops.T_I64)
+    m.*.xmm[x] = make(m, ops.VINSERT, ops.T_V128, constant(m), low, 8 << 8)
+    m.*.halfBase[x] = NONE32
+}
+
+fn settleAll(m: *Machine) -> void {
+    var x: u32 = 0
+    while x < 16 {
+        settle(m, x)
+        x += 1
+    }
+}
+
+fn getXmm(m: *Machine, x: u32) -> u32 {
+    settle(m, x)
+    if m.*.xmm[x] == NONE32 { m.*.bad = true }
+    return m.*.xmm[x]
+}
+
+fn setXmm(m: *Machine, x: u32, value: u32) -> void {
+    m.*.halfBase[x] = NONE32
+    m.*.xmm[x] = value
+}
+
+fn getGp(m: *Machine, r: u32) -> u32 {
+    if m.*.gp[r] == NONE32 { m.*.bad = true }
+    return m.*.gp[r]
+}
+
+// ModRM: Machine.reg, and rm as a register or a base and a displacement.
+fn modrm(m: *Machine, rex: u32) -> void {
+    const byte = next(m)
+    const mod = byte >> 6
+    m.*.reg = ((byte >> 3) & 7) | ((rex & 4) << 1)
+    m.*.rm = (byte & 7) | ((rex & 1) << 3)
+    m.*.memory = mod != 3
+    if !m.*.memory { return }
+    if byte & 7 == 4 || (byte & 7 == 5 && mod == 0) {
+        m.*.bad = true
+        return
+    }
+    var disp: u32 = 0
+    if mod == 1 {
+        disp = next(m)
+        if disp >= 128 { disp |= 0xFFFFFF00 }
+    } else if mod == 2 {
+        disp = next(m)
+        disp |= next(m) << 8
+        disp |= next(m) << 16
+        disp |= next(m) << 24
+    }
+    m.*.disp = @bitCast(i32, disp)
+    m.*.base = getGp(m, m.*.rm)
+}
+
+fn intLane(m: *Machine, value: u32, at: u32, bytes: u32) -> u32 { return make(m, ops.VEXTRACT, ops.T_I64, value, at, bytes) }
+
+// One instruction.
+fn step(m: *Machine) -> void {
+    var prefix: u32 = 0
+    var byte = next(m)
+    while byte == 0x66 || byte == 0xF3 || byte == 0xF2 {
+        if prefix != 0 { m.*.bad = true }
+        prefix = if byte == 0x66 { 1 } else if byte == 0xF3 { 2 } else { 3 }
+        byte = next(m)
+    }
+    var rex: u32 = 0
+    if byte >= 0x40 && byte < 0x50 {
+        rex = byte
+        byte = next(m)
+    }
+    const w = rex & 8 != 0
+    if byte != 0x0F {
+        // mov between registers of 32 or 64 bits, or from and to memory.
+        if prefix != 0 || (byte != 0x89 && byte != 0x8B) {
+            m.*.bad = true
+            return
+        }
+        modrm(m, rex)
+        if m.*.bad { return }
+        const width: u8 = if w { 8 } else { 4 }
+        if m.*.memory && byte == 0x8B {
+            m.*.gp[m.*.reg] = load(m, m.*.base, m.*.disp, width, ops.T_I64)
+        } else if m.*.memory {
+            store(m, width, getGp(m, m.*.reg))
+        } else {
+            const from = getGp(m, if byte == 0x89 { m.*.reg } else { m.*.rm })
+            m.*.gp[if byte == 0x89 { m.*.rm } else { m.*.reg }] = if w { from } else { make(m, ops.ZEXT32, ops.T_I64, from, NONE32, NONE32) }
+        }
+        return
+    }
+    var code = next(m)
+    var map: u32 = 0
+    if code == 0x38 || code == 0x3A {
+        map = if code == 0x38 { 1 } else { 2 }
+        code = next(m)
+    }
+    modrm(m, rex)
+    if m.*.bad { return }
+    const reg = m.*.reg
+    if map == 0 {
+        if prefix == 0 && (code == 0xB6 || code == 0xB7) {
+            const width: u8 = if code == 0xB6 { 1 } else { 2 }
+            if m.*.memory {
+                m.*.gp[reg] = load(m, m.*.base, m.*.disp, width, ops.T_I64)
+            } else {
+                // (ah, ch, dh and bh have the numbers 4 to 7 without a REX.)
+                if width == 1 && m.*.rm >= 4 && m.*.rm < 8 && rex == 0 { m.*.bad = true }
+                m.*.gp[reg] = make(m, if width == 1 { ops.ZEXT8 } else { ops.ZEXT16 }, ops.T_I64, getGp(m, m.*.rm), NONE32, NONE32)
+            }
+            return
+        }
+        // The moves of 16 bytes.
+        const whole_load = (prefix < 2 && (code == 0x10 || code == 0x28)) || ((prefix == 1 || prefix == 2) && code == 0x6F)
+        const whole_store = (prefix < 2 && (code == 0x11 || code == 0x29 || code == 0x2B)) || ((prefix == 1 || prefix == 2) && code == 0x7F) || (prefix == 1 && code == 0xE7)
+        if whole_load {
+            setXmm(m, reg, if m.*.memory { load(m, m.*.base, m.*.disp, 16, ops.T_V128) } else { getXmm(m, m.*.rm) })
+            return
+        }
+        if whole_store {
+            const value = getXmm(m, reg)
+            if m.*.memory { store(m, 16, value) } else { setXmm(m, m.*.rm, value) }
+            return
+        }
+        if m.*.memory {
+            // movq x, m; movsd x, m
+            if (prefix == 2 && code == 0x7E) || (prefix == 3 && code == 0x10) || (prefix == 1 && w && code == 0x6E) {
+                m.*.halfBase[reg] = m.*.base
+                m.*.halfDisp[reg] = m.*.disp
+                m.*.xmm[reg] = NONE32
+                return
+            }
+            // movd x, m; movss x, m
+            if (prefix == 1 && code == 0x6E) || (prefix == 2 && code == 0x10) {
+                const low = load(m, m.*.base, m.*.disp, 4, ops.T_I64)
+                setXmm(m, reg, make(m, ops.VINSERT, ops.T_V128, constant(m), low, 4 << 8))
+                return
+            }
+            // movhps, movhpd x, m; movlps, movlpd x, m
+            if prefix < 2 && (code == 0x16 || code == 0x12) {
+                if code == 0x16 && m.*.halfBase[reg] == m.*.base && m.*.halfDisp[reg] < 2147483640 && m.*.halfDisp[reg] + 8 == m.*.disp {
+                    const base = m.*.base
+                    setXmm(m, reg, load(m, base, m.*.halfDisp[reg], 16, ops.T_V128))
+                    return
+                }
+                const old = getXmm(m, reg)
+                const half = load(m, m.*.base, m.*.disp, 8, ops.T_I64)
+                setXmm(m, reg, make(m, ops.VINSERT, ops.T_V128, old, half, (if code == 0x16 { 1 } else { 0 }) | (8 << 8)))
+                return
+            }
+            // The stores of a part.
+            var bytes: u8 = 0
+            var at: u32 = 0
+            if (prefix == 1 && code == 0xD6) || (prefix == 3 && code == 0x11) || (prefix == 1 && code == 0x7E && w) || (prefix < 2 && code == 0x13) { bytes = 8 }
+            if (prefix == 1 && code == 0x7E && !w) || (prefix == 2 && code == 0x11) { bytes = 4 }
+            if prefix < 2 && code == 0x17 {
+                bytes = 8
+                at = 1
+            }
+            if bytes != 0 {
+                const value = intLane(m, getXmm(m, reg), at, @intCast(u32, bytes))
+                store(m, bytes, value)
+                return
+            }
+        }
+        // movss x, x and movsd x, x written as stores.
+        if !m.*.memory && prefix >= 2 && code == 0x11 {
+            const value = getXmm(m, reg)
+            setXmm(m, m.*.rm, make(m, ops.VOP, ops.T_V128, getXmm(m, m.*.rm), value, if prefix == 2 { vops.MOVSS } else { vops.MOVSD }))
+            return
+        }
+        if prefix == 1 && !m.*.memory && (code == 0x6E || code == 0x7E) {
+            const bytes: u32 = if w { 8 } else { 4 }
+            if code == 0x6E {
+                setXmm(m, reg, make(m, ops.VINSERT, ops.T_V128, constant(m), getGp(m, m.*.rm), bytes << 8))
+            } else {
+                m.*.gp[m.*.rm] = intLane(m, getXmm(m, reg), 0, bytes)
+            }
+            return
+        }
+    }
+    var kind = code | (prefix << 8) | (map << 10)
+    if map == 0 && code >= 0x71 && code <= 0x73 { kind |= (reg & 7) << 12 }
+    const form = vops.form(kind)
+    if w && (form == vops.F_TO_INT || form == vops.F_WITH_INT) && (code == 0x2A || code == 0x2C || code == 0x2D) { kind |= 0x8000 }
+    if !vops.known(kind) {
+        m.*.bad = true
+        return
+    }
+    if form == vops.F_WITH_INT {
+        const old = getXmm(m, reg)
+        const given = if m.*.memory { load(m, m.*.base, m.*.disp, if code == 0xC4 { 2 } else if w { 8 } else { 4 }, ops.T_I64) } else { getGp(m, m.*.rm) }
+        const imm = if vops.hasImm(kind) { next(m) } else { 0 }
+        setXmm(m, reg, make(m, ops.VOP, ops.T_V128, old, given, vops.make(kind, imm)))
+        return
+    }
+    // (Scalar forms read less than 16 bytes of memory, and pmovzx its
+    // part: not written so by the headers.)
+    if m.*.memory && (prefix >= 2 || map != 0 || code == 0x5A || code == 0xE6) { m.*.bad = true }
+    const source = if m.*.memory { load(m, m.*.base, m.*.disp, 16, ops.T_V128) } else { getXmm(m, m.*.rm) }
+    const imm = if vops.hasImm(kind) { next(m) } else { 0 }
+    if m.*.bad { return }
+    if form == vops.F_SHIFT {
+        setXmm(m, m.*.rm, make(m, ops.VOP, ops.T_V128, source, NONE32, vops.make(kind, imm)))
+    } else if form == vops.F_TO_INT {
+        m.*.gp[reg] = make(m, ops.VOP, ops.T_I64, source, NONE32, vops.make(kind, imm))
+    } else if form == vops.F_UNARY {
+        setXmm(m, reg, make(m, ops.VOP, ops.T_V128, source, NONE32, vops.make(kind, imm)))
+    } else {
+        // (x with itself gives zeros or ones whatever x holds.)
+        if !m.*.memory && m.*.rm == reg && (kind == vops.PXOR || kind == vops.XORPS || kind == vops.XORPD || kind == vops.PCMPEQD) && m.*.xmm[reg] == NONE32 && m.*.halfBase[reg] == NONE32 { m.*.bad = true }
+        const old = getXmm(m, reg)
+        setXmm(m, reg, make(m, ops.VOP, ops.T_V128, old, source, vops.make(kind, imm)))
+    }
+}
+
+fn run(m: *Machine, operands: [*]const u32, count: u32, dry: bool) -> void {
+    m.*.dry = dry
+    m.*.at = 0
+    m.*.bad = false
+    var k: u32 = 0
+    while k < 16 {
+        m.*.gp[k] = NONE32
+        m.*.xmm[k] = NONE32
+        m.*.halfBase[k] = NONE32
+        m.*.halfDisp[k] = 0
+        k += 1
+    }
+    if count > 0 { m.*.gp[RDI] = operands[0] }
+    if count > 1 { m.*.gp[RSI] = operands[1] }
+    if count > 2 { m.*.gp[RDX] = operands[2] }
+    while m.*.at < m.*.length && !m.*.bad { step(m) }
+}
+
+// The text's nodes at the end of the block `into`; `result` what it
+// leaves in rax (NONE32: nothing). false: the text is not known, or
+// `wants` a result it does not give; nothing was made then.
+pub fn translate(f: *ir.Func, into: u32, bytes: [*]const u8, length: usize, operands: [*]const u32, count: u32, wants: bool, result: *u32) -> bool {
+    var machine: Machine = undefined
+    const m = &machine
+    m.*.f = f
+    m.*.into = into
+    m.*.bytes = bytes
+    m.*.length = length
+    m.*.prefix = 0
+    m.*.rexW = false
+    m.*.base = NONE32
+    m.*.disp = 0
+    result.* = NONE32
+    run(m, operands, count, true)
+    if m.*.bad || (wants && m.*.gp[RAX] == NONE32) { return false }
+    run(m, operands, count, false)
+    result.* = m.*.gp[RAX]
+    return true
+}

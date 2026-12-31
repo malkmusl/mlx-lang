@@ -43,6 +43,7 @@ const uses = @import("../uses.mlx")
 const mir = @import("../mir.mlx")
 const insts = @import("./insts.mlx")
 const regs = @import("./regs.mlx")
+const vops = @import("../vops.mlx")
 
 const NONE32: u32 = 0xFFFFFFFF
 
@@ -55,7 +56,7 @@ pub const REFUSED_CLIENT: u32 = 5
 pub const REFUSALS: u32 = 6
 
 pub fn refusalName(code: u32) -> []const u8 {
-    if code == REFUSED_TYPE { return "a value of 32 bits or a vector" }
+    if code == REFUSED_TYPE { return "a value of 32 bits or of 256" }
     if code == REFUSED_OPAQUE { return "an opaque the client has no code for" }
     if code == REFUSED_OP { return "an operation without a pattern" }
     if code == REFUSED_FLOAT_SELECT { return "a select of floats" }
@@ -176,12 +177,18 @@ fn memStack(x: *Sel, disp: u32) -> void {
     put(x, mir.memdesc(0, @bitCast(i32, disp)))
 }
 
-fn classOfTy(ty: u8) -> u8 { return if ops.isFloat(ty) { XMM } else { GP } }
+fn classOfTy(ty: u8) -> u8 { return if ops.isFloat(ty) || ty == ops.T_V128 { XMM } else { GP } }
+
+// A fresh register for a value of the type.
+fn newOf(x: *Sel, ty: u8) -> u32 {
+    if x.*.counting { return 0 }
+    return if ty == ops.T_V128 { mir.newWide(x.*.m) } else { mir.newVReg(x.*.m, classOfTy(ty)) }
+}
 
 // mov dst, src between two registers of one class.
 fn move(x: *Sel, dst: u32, src: u32) -> void {
     if x.*.counting { return }
-    ins(x, if x.*.m.*.vregs[dst].class == XMM { insts.MOVS } else { insts.MOV }, 8, 0)
+    ins(x, if x.*.m.*.vregs[dst].class == XMM { insts.MOVS } else { insts.MOV }, if mir.isWide(x.*.m, dst) && mir.isWide(x.*.m, src) { 16 } else { 8 }, 0)
     def(x, dst)
     useAny(x, src)
 }
@@ -220,7 +227,7 @@ fn vregFor(x: *Sel, id: u32) -> u32 {
         first = if record.*.ret0 == 2 { XMM } else { GP }
         other = if record.*.ret1 == 2 { XMM } else { GP }
     }
-    x.*.vreg[id] = mir.newVReg(x.*.m, first)
+    x.*.vreg[id] = if n.*.ty == ops.T_V128 { mir.newWide(x.*.m) } else { mir.newVReg(x.*.m, first) }
     if n.*.ty == ops.T_TUPLE { x.*.second[id] = mir.newVReg(x.*.m, other) }
     return x.*.vreg[id]
 }
@@ -318,7 +325,7 @@ fn copyOf(x: *Sel, value: u32) -> u32 {
         return t
     }
     const from = reg(x, value)
-    const t = newV(x, classOfTy(n.*.ty))
+    const t = newOf(x, n.*.ty)
     move(x, t, from)
     return t
 }
@@ -593,6 +600,9 @@ fn load(x: *Sel, id: u32) -> void {
     const v = if x.*.counting { 0 } else { vregFor(x, id) }
     if ops.isFloat(n.*.ty) {
         ins(x, insts.MOVS, if n.*.ty == ops.T_F32 { 4 } else { 8 }, 0)
+    } else if n.*.ty == ops.T_V128 {
+        // (4 and 8 bytes: movss and movsd clear the rest.)
+        ins(x, insts.MOVS, record.*.bytes, 0)
     } else if record.*.bytes == 8 {
         ins(x, insts.MOV, 8, 0)
     } else {
@@ -609,9 +619,9 @@ fn store(x: *Sel, id: u32) -> void {
     const value = node(x, n.*.c)
     var a: Addr = undefined
     address(x, id, &a)
-    if ops.isFloat(value.*.ty) {
+    if ops.isFloat(value.*.ty) || value.*.ty == ops.T_V128 {
         const from = reg(x, n.*.c)
-        ins(x, insts.MOVS, if value.*.ty == ops.T_F32 { 4 } else { 8 }, 0)
+        ins(x, insts.MOVS, if value.*.ty == ops.T_F32 { 4 } else if value.*.ty == ops.T_F64 { 8 } else { record.*.bytes }, 0)
         mem(x, &a)
         use(x, from)
         return
@@ -630,6 +640,316 @@ fn store(x: *Sel, id: u32) -> void {
     ins(x, insts.MOV, record.*.bytes, 0)
     mem(x, &a)
     use(x, from)
+}
+
+// --- vectors ---
+
+// `op` of the row PACKED: dst read and written with src.
+fn packedOp(x: *Sel, dst: u32, src: u32, c: u32) -> void {
+    ins(x, insts.PACKED, 16, 0)
+    useDef(x, dst)
+    use(x, src)
+    imm(x, c)
+}
+
+fn packedTo(x: *Sel, dst: u32, src: u32, c: u32) -> void {
+    ins(x, insts.PACKED_TO, 16, 0)
+    def(x, dst)
+    use(x, src)
+    imm(x, c)
+}
+
+fn packedShift(x: *Sel, dst: u32, c: u32) -> void {
+    ins(x, insts.PACKED_SHIFT, 16, 0)
+    useDef(x, dst)
+    imm(x, c)
+}
+
+fn packedFill(x: *Sel, dst: u32, ones: u32) -> void {
+    ins(x, insts.PACKED_FILL, 16, 0)
+    def(x, dst)
+    imm(x, ones)
+}
+
+// The bits below (or, `high`, from) a place, in lanes of `bits`: how
+// many are one (0: the lane is no such mask).
+fn maskBits(lane: u64, bits: u32, high: bool) -> u32 {
+    var k: u32 = 1
+    while k < bits {
+        const low = (@intCast(u64, 1) << @intCast(u6, k)) - 1
+        const all = if bits == 64 { 0xFFFFFFFFFFFFFFFF } else { (@intCast(u64, 1) << @intCast(u6, bits)) - 1 }
+        if !high && lane == low { return k }
+        if high && lane == all & ~((@intCast(u64, 1) << @intCast(u6, bits - k)) - 1) { return k }
+        k += 1
+    }
+    return 0
+}
+
+// The 128 bits into dst: zeros and ones by one instruction, a mask by
+// ones shifted, a splat of 32 bits by a shuffle, else both halves.
+fn vectorConstant(x: *Sel, dst: u32, low: u64, high: u64) -> void {
+    if (low == 0 && high == 0) || (low == 0xFFFFFFFFFFFFFFFF && high == low) {
+        packedFill(x, dst, if low == 0 { 0 } else { 1 })
+        return
+    }
+    if low == high {
+        const word = low & 0xFFFFFFFF
+        const splat32 = low >> 32 == word
+        const splat16 = splat32 && word >> 16 == word & 0xFFFF
+        const lane: u64 = if splat16 { word & 0xFFFF } else if splat32 { word } else { low }
+        const bits: u32 = if splat16 { 16 } else if splat32 { 32 } else { 64 }
+        const ones = maskBits(lane, bits, false)
+        const upper = maskBits(lane, bits, true)
+        if ones != 0 || upper != 0 {
+            const right = if bits == 16 { vops.PSRLWI } else if bits == 32 { vops.PSRLDI } else { vops.PSRLQI }
+            const left = if bits == 16 { vops.PSLLWI } else if bits == 32 { vops.PSLLDI } else { vops.PSLLQI }
+            packedFill(x, dst, 1)
+            packedShift(x, dst, vops.make(if ones != 0 { right } else { left }, bits - (if ones != 0 { ones } else { upper })))
+            return
+        }
+        const t = newV(x, GP)
+        constant64(x, t, if splat32 { word } else { low })
+        packedTo(x, dst, t, if splat32 { vops.MOVDX } else { vops.MOVQX })
+        if splat32 { packedTo(x, dst, dst, vops.make(vops.PSHUFD, 0)) } else { packedOp(x, dst, dst, vops.PUNPCKLQDQ) }
+        return
+    }
+    const t = newV(x, GP)
+    if low == 0 {
+        packedFill(x, dst, 0)
+    } else {
+        constant64(x, t, low)
+        packedTo(x, dst, t, vops.MOVQX)
+    }
+    if high == 0 { return }
+    const u = newV(x, GP)
+    const v = newOf(x, ops.T_V128)
+    constant64(x, u, high)
+    packedTo(x, v, u, vops.MOVQX)
+    packedOp(x, dst, v, vops.PUNPCKLQDQ)
+}
+
+// The scalar `value` as the low lane of a fresh v128, the lanes above it
+// zero for an integer and anything for a float.
+fn lowLane(x: *Sel, value: u32, bytes: u32) -> u32 {
+    const ty = node(x, value).*.ty
+    const from = reg(x, value)
+    if ops.isFloat(ty) { return from }
+    const v = newOf(x, ops.T_V128)
+    packedTo(x, v, from, if bytes == 8 { vops.MOVQX } else { vops.MOVDX })
+    return v
+}
+
+fn vsplat(x: *Sel, id: u32) -> void {
+    const n = &x.*.f.*.nodes[id]
+    const v = if x.*.counting { 0 } else { vregFor(x, id) }
+    const from = lowLane(x, n.*.a, n.*.b)
+    if n.*.b == 1 {
+        // (The other bytes of the register are not the value's.)
+        move(x, v, from)
+        packedOp(x, v, v, vops.PUNPCKLBW)
+        packedTo(x, v, v, vops.make(vops.PSHUFLW, 0))
+        packedTo(x, v, v, vops.make(vops.PSHUFD, 0))
+    } else if n.*.b == 2 {
+        packedTo(x, v, from, vops.make(vops.PSHUFLW, 0))
+        packedTo(x, v, v, vops.make(vops.PSHUFD, 0))
+    } else {
+        packedTo(x, v, from, vops.make(vops.PSHUFD, if n.*.b == 4 { 0 } else { 0x44 }))
+    }
+}
+
+fn vextract(x: *Sel, id: u32) -> void {
+    const n = &x.*.f.*.nodes[id]
+    const v = if x.*.counting { 0 } else { vregFor(x, id) }
+    const from = reg(x, n.*.a)
+    const lane = n.*.b
+    const bytes = n.*.c
+    if ops.isFloat(n.*.ty) {
+        if lane == 0 { move(x, v, from) } else { packedTo(x, v, from, vops.make(vops.PSHUFD, if bytes == 8 { 0xEE } else { lane })) }
+        return
+    }
+    if bytes >= 4 {
+        var at = from
+        if lane != 0 {
+            at = newOf(x, ops.T_V128)
+            packedTo(x, at, from, vops.make(vops.PSHUFD, if bytes == 8 { 0xEE } else { lane }))
+        }
+        packedTo(x, v, at, if bytes == 8 { vops.MOVQR } else { vops.MOVDR })
+        return
+    }
+    if bytes == 2 {
+        packedTo(x, v, from, vops.make(vops.PEXTRW, lane))
+        return
+    }
+    const word = newV(x, GP)
+    packedTo(x, word, from, vops.make(vops.PEXTRW, lane / 2))
+    if lane & 1 != 0 {
+        move(x, v, word)
+        ins(x, insts.SHR, 8, 0)
+        useDef(x, v)
+        imm(x, 8)
+    } else {
+        extend(x, v, word, 1, false)
+    }
+}
+
+// The 16-bit lane `lane` of v from the general register `from`.
+fn insertWord(x: *Sel, v: u32, from: u32, lane: u32) -> void { packedOp(x, v, from, vops.make(vops.PINSRW, lane)) }
+
+// A chain of VINSERTs that fills the vector with lanes of 4 or 8 bytes
+// (or its low half, zeros above): the lanes interleaved, not put in one
+// after the other. False: no such chain.
+fn gathered(x: *Sel, id: u32) -> bool {
+    const f = x.*.f
+    const bytes = f.*.nodes[id].c >> 8
+    if bytes < 4 { return false }
+    var lanes: [4]u32 = undefined
+    const count = 16 / bytes
+    var k: u32 = 0
+    while k < 4 {
+        lanes[k] = NONE32
+        k += 1
+    }
+    var at = id
+    while f.*.nodes[at].op == ops.VINSERT && f.*.nodes[at].c >> 8 == bytes {
+        const lane = f.*.nodes[at].c & 255
+        if lanes[lane] == NONE32 { lanes[lane] = f.*.nodes[at].b }
+        at = ir.resolve(f, f.*.nodes[at].a)
+    }
+    var filled: u32 = 0
+    while filled < count && lanes[filled] != NONE32 { filled += 1 }
+    k = filled
+    while k < count {
+        if lanes[k] != NONE32 { return false }
+        k += 1
+    }
+    const ty = node(x, lanes[0]).*.ty
+    const floats = ops.isFloat(ty)
+    k = 1
+    while k < filled {
+        if ops.isFloat(node(x, lanes[k]).*.ty) != floats { return false }
+        k += 1
+    }
+    if filled != count {
+        // (The upper half stays zero with integers.)
+        if filled != 2 || floats || f.*.nodes[at].op != ops.VCONST || ir.constLow(f, at) != 0 || ir.constHigh(f, at) != 0 { return false }
+    }
+    const v = if x.*.counting { 0 } else { vregFor(x, id) }
+    var half: u32 = 0
+    while half * 2 < filled {
+        const to = if half == 0 { v } else { newOf(x, ops.T_V128) }
+        const one = lowLane(x, lanes[half * 2], bytes)
+        const two = lowLane(x, lanes[half * 2 + 1], bytes)
+        move(x, to, one)
+        packedOp(x, to, two, if bytes == 8 { if floats { vops.MOVLHPS } else { vops.PUNPCKLQDQ } } else if floats { vops.UNPCKLPS } else { vops.PUNPCKLDQ })
+        if half == 1 { packedOp(x, v, to, if floats { vops.MOVLHPS } else { vops.PUNPCKLQDQ }) }
+        half += 1
+    }
+    return true
+}
+
+fn vinsert(x: *Sel, id: u32) -> void {
+    if gathered(x, id) { return }
+    const f = x.*.f
+    const n = &f.*.nodes[id]
+    const lane = n.*.c & 255
+    const bytes = n.*.c >> 8
+    const old = node(x, n.*.a)
+    const is_float = ops.isFloat(node(x, n.*.b).*.ty)
+    const v = if x.*.counting { 0 } else { vregFor(x, id) }
+    const blank = old.*.op == ops.VCONST && ir.constLow(f, ir.resolve(f, n.*.a)) == 0 && ir.constHigh(f, ir.resolve(f, n.*.a)) == 0
+    if blank && lane == 0 && bytes >= 4 {
+        const from = reg(x, n.*.b)
+        if !is_float {
+            packedTo(x, v, from, if bytes == 8 { vops.MOVQX } else { vops.MOVDX })
+        } else if bytes == 8 {
+            packedTo(x, v, from, vops.MOVQQ)
+        } else {
+            const t = newOf(x, ops.T_V128)
+            packedFill(x, t, 0)
+            packedOp(x, t, from, vops.MOVSS)
+            move(x, v, t)
+        }
+        return
+    }
+    const base = reg(x, n.*.a)
+    if bytes == 8 {
+        const part = lowLane(x, n.*.b, 8)
+        move(x, v, base)
+        packedOp(x, v, part, if lane == 1 { vops.PUNPCKLQDQ } else { vops.MOVSD })
+        return
+    }
+    if bytes == 4 && lane == 0 {
+        const part = lowLane(x, n.*.b, 4)
+        move(x, v, base)
+        packedOp(x, v, part, vops.MOVSS)
+        return
+    }
+    var from = reg(x, n.*.b)
+    if is_float {
+        const t = newV(x, GP)
+        packedTo(x, t, from, vops.MOVDR)
+        from = t
+    }
+    if bytes == 4 {
+        const upper = newV(x, GP)
+        move(x, upper, from)
+        ins(x, insts.SHR, 8, 0)
+        useDef(x, upper)
+        imm(x, 16)
+        move(x, v, base)
+        insertWord(x, v, from, lane * 2)
+        insertWord(x, v, upper, lane * 2 + 1)
+        return
+    }
+    if bytes == 2 {
+        move(x, v, base)
+        insertWord(x, v, from, lane)
+        return
+    }
+    // A byte: its 16-bit lane with the other byte kept.
+    const word = newV(x, GP)
+    const other = newV(x, GP)
+    packedTo(x, word, base, vops.make(vops.PEXTRW, lane / 2))
+    extend(x, other, from, 1, false)
+    if lane & 1 != 0 {
+        const kept = newV(x, GP)
+        extend(x, kept, word, 1, false)
+        ins(x, insts.SHL, 8, 0)
+        useDef(x, other)
+        imm(x, 8)
+        ins(x, insts.OR, 8, 0)
+        useDef(x, other)
+        use(x, kept)
+    } else {
+        ins(x, insts.AND, 8, 0)
+        useDef(x, word)
+        imm(x, 0xFFFFFF00)
+        ins(x, insts.OR, 8, 0)
+        useDef(x, other)
+        use(x, word)
+    }
+    move(x, v, base)
+    insertWord(x, v, other, lane / 2)
+}
+
+fn vop(x: *Sel, id: u32) -> void {
+    const n = &x.*.f.*.nodes[id]
+    const kind = vops.kindOf(n.*.c)
+    const form = vops.form(kind)
+    const v = if x.*.counting { 0 } else { vregFor(x, id) }
+    const from = reg(x, n.*.a)
+    if form == vops.F_UNARY || form == vops.F_TO_INT {
+        packedTo(x, v, from, n.*.c)
+        return
+    }
+    if form == vops.F_SHIFT {
+        move(x, v, from)
+        packedShift(x, v, n.*.c)
+        return
+    }
+    const other = reg(x, n.*.b)
+    move(x, v, from)
+    packedOp(x, v, other, n.*.c)
 }
 
 // The moves of a copy or a zeroing word by word, the widest first.
@@ -664,6 +984,18 @@ fn memcpy(x: *Sel, id: u32) -> void {
     to.baseReg = reg(x, n.*.a)
     from.baseReg = reg(x, n.*.b)
     var at: u32 = 0
+    while x.*.s.*.config.vectors && bytes - at >= 16 {
+        const t = newOf(x, ops.T_V128)
+        from.disp = @bitCast(i32, at)
+        to.disp = @bitCast(i32, at)
+        ins(x, insts.MOVS, 16, 0)
+        def(x, t)
+        mem(x, &from)
+        ins(x, insts.MOVS, 16, 0)
+        mem(x, &to)
+        use(x, t)
+        at += 16
+    }
     while at < bytes {
         const width = widthAt(bytes - at)
         const t = newV(x, GP)
@@ -701,6 +1033,17 @@ fn memzero(x: *Sel, id: u32) -> void {
     to.scale = 0
     to.baseReg = reg(x, n.*.a)
     var at: u32 = 0
+    if x.*.s.*.config.vectors && bytes >= 16 {
+        const zero = newOf(x, ops.T_V128)
+        packedFill(x, zero, 0)
+        while bytes - at >= 16 {
+            to.disp = @bitCast(i32, at)
+            ins(x, insts.MOVS, 16, 0)
+            mem(x, &to)
+            use(x, zero)
+            at += 16
+        }
+    }
     while at < bytes {
         const width = widthAt(bytes - at)
         to.disp = @bitCast(i32, at)
@@ -1054,6 +1397,10 @@ fn sel(x: *Sel, id: u32) -> void {
         floatBinary(x, id, insts.MULS)
     } else if op == ops.FDIV {
         floatBinary(x, id, insts.DIVS)
+    } else if op == ops.FMIN {
+        floatBinary(x, id, insts.MINS)
+    } else if op == ops.FMAX {
+        floatBinary(x, id, insts.MAXS)
     } else if op == ops.FSQRT || op == ops.FROUND || op == ops.FEXT || op == ops.FTRUNC {
         const from = reg(x, n.*.a)
         const width: u8 = if n.*.ty == ops.T_F32 { 4 } else { 8 }
@@ -1138,6 +1485,16 @@ fn sel(x: *Sel, id: u32) -> void {
         call(x, id)
     } else if op == ops.OPAQUE {
         opaque(x, id)
+    } else if op == ops.VOP {
+        vop(x, id)
+    } else if op == ops.VCONST {
+        vectorConstant(x, if x.*.counting { 0 } else { vregFor(x, id) }, ir.constLow(f, id), ir.constHigh(f, id))
+    } else if op == ops.VSPLAT {
+        vsplat(x, id)
+    } else if op == ops.VEXTRACT {
+        vextract(x, id)
+    } else if op == ops.VINSERT {
+        vinsert(x, id)
     }
     // (barrier, objlive, objdead: no instruction.)
 }
@@ -1374,9 +1731,9 @@ fn unsupported(x: *Sel) -> u32 {
         while at != NONE32 {
             const n = &f.*.nodes[at]
             const op = n.*.op
-            if n.*.ty == ops.T_I32 || n.*.ty == ops.T_V128 || n.*.ty == ops.T_V256 { return REFUSED_TYPE }
-            if op == ops.CLZ || op == ops.CTZ || op == ops.BSWAP || op == ops.ADDO || op == ops.SUBO || op == ops.MULO || op == ops.TRUNC || op == ops.ZEXT || op == ops.SEXT || op >= ops.VOP { return REFUSED_OP }
-            if op == ops.SELECT && ops.isFloat(n.*.ty) { return REFUSED_FLOAT_SELECT }
+            if n.*.ty == ops.T_I32 || n.*.ty == ops.T_V256 { return REFUSED_TYPE }
+            if op == ops.CLZ || op == ops.CTZ || op == ops.BSWAP || op == ops.ADDO || op == ops.SUBO || op == ops.MULO || op == ops.TRUNC || op == ops.ZEXT || op == ops.SEXT || op == ops.VSHUFFLE { return REFUSED_OP }
+            if op == ops.SELECT && (ops.isFloat(n.*.ty) || n.*.ty == ops.T_V128) { return REFUSED_FLOAT_SELECT }
             if op == ops.TRAP && n.*.flags != 0 { return REFUSED_OP }
             if op == ops.ARMW && n.*.flags > 6 { return REFUSED_OP }
             if op == ops.OPAQUE {

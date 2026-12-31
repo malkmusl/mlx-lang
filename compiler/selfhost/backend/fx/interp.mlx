@@ -24,6 +24,7 @@
 // what mlx0 compiles.
 const ir = @import("./ir.mlx")
 const ops = @import("./ops.mlx")
+const vops = @import("./vops.mlx")
 
 const NONE32: u32 = 0xFFFFFFFF
 
@@ -249,6 +250,10 @@ fn floatOf(m: *Machine, id: u32) -> f64 {
 
 fn floatBinary(m: *Machine, n: *ir.Node) -> u64 {
     const op = n.*.op
+    if op == ops.FMIN || op == ops.FMAX {
+        const less = compareFloat(if op == ops.FMIN { ops.P_LT } else { ops.P_GT }, floatOf(m, n.*.a), floatOf(m, n.*.b))
+        return val(m, if less != 0 { n.*.a } else { n.*.b })
+    }
     if n.*.ty == ops.T_F32 {
         const a = f32of(val(m, n.*.a))
         const b = f32of(val(m, n.*.b))
@@ -292,6 +297,43 @@ fn nameHash(f: *ir.Func, sym: u32) -> u64 {
     return h
 }
 
+fn copyBytes(m: *Machine, to: u64, from: u64, count: u64) -> void {
+    var k: u64 = 0
+    while k < count && m.*.status == DONE {
+        write(m, to +% k, 1, read(m, from +% k, 1))
+        k += 1
+    }
+}
+
+fn fillBytes(m: *Machine, to: u64, byte: u64, count: u64) -> void {
+    var k: u64 = 0
+    while k < count && m.*.status == DONE {
+        write(m, to +% k, 1, byte & 255)
+        k += 1
+    }
+}
+
+// A call of memcpy or memset of a small size: done as it is, so a pass
+// may put the copy itself in its place (copies).
+fn libraryCopy(m: *Machine, id: u32) -> bool {
+    const f = m.*.f
+    const record = &f.*.calls[f.*.nodes[id].aux]
+    if record.*.sym == NONE32 || record.*.argCount != 3 { return false }
+    const count = val(m, f.*.lists[record.*.args + 2])
+    if count > 256 { return false }
+    const to = val(m, f.*.lists[record.*.args])
+    const with = val(m, f.*.lists[record.*.args + 1])
+    if ir.isNamed(f, record.*.sym, "memcpy") {
+        copyBytes(m, to, with, count)
+        return true
+    }
+    if ir.isNamed(f, record.*.sym, "memset") {
+        fillBytes(m, to, with, count)
+        return true
+    }
+    return false
+}
+
 // A call the model cannot run: the trace takes what the callee sees,
 // memory it could write is unknown afterwards.
 fn unknownCall(m: *Machine, identity: u64) -> void {
@@ -319,13 +361,58 @@ fn rmw(op: u8, old: u64, operand: u64) -> u64 {
     return old ^ operand
 }
 
+// A node of 128 bits, or of a lane: its low word (or its scalar), the
+// high one in `seconds`.
+fn packedOp(m: *Machine, id: u32) -> u64 {
+    const f = m.*.f
+    const n = &f.*.nodes[id]
+    const op = n.*.op
+    if op == ops.VCONST {
+        m.*.seconds[id] = ir.constHigh(f, id)
+        return ir.constLow(f, id)
+    }
+    const a = ir.resolve(f, n.*.a)
+    var x: vops.Pair = undefined
+    var y: vops.Pair = undefined
+    var out: vops.Pair = undefined
+    x.lo = m.*.values[a]
+    x.hi = m.*.seconds[a]
+    y.lo = 0
+    y.hi = 0
+    if op == ops.VSPLAT {
+        out.lo = 0
+        out.hi = 0
+        var k: u32 = 0
+        while k * n.*.b < 16 {
+            vops.put(&out, n.*.b, k, x.lo)
+            k += 1
+        }
+    } else if op == ops.VEXTRACT {
+        return vops.lane(&x, n.*.c, n.*.b)
+    } else if op == ops.VINSERT {
+        out = x
+        vops.put(&out, n.*.c >> 8, n.*.c & 255, val(m, n.*.b))
+    } else {
+        if n.*.b != NONE32 {
+            y.lo = val(m, n.*.b)
+            y.hi = m.*.seconds[ir.resolve(f, n.*.b)]
+        }
+        if !vops.eval(vops.kindOf(n.*.c), vops.immOf(n.*.c), &x, &y, &out) {
+            m.*.status = UNSUPPORTED
+            return 0
+        }
+    }
+    m.*.seconds[id] = out.hi
+    return out.lo
+}
+
 // One node that is no terminator and no phi.
 fn step(m: *Machine, id: u32) -> void {
     const f = m.*.f
     const n = &f.*.nodes[id]
     const op = n.*.op
     var r: u64 = 0
-    if n.*.ty == ops.T_I32 || n.*.ty == ops.T_V128 || n.*.ty == ops.T_V256 {
+    if n.*.ty == ops.T_I32 || n.*.ty == ops.T_V256 {
         m.*.status = UNSUPPORTED
         return
     }
@@ -399,7 +486,7 @@ fn step(m: *Machine, id: u32) -> void {
         r = compare(n.*.flags, val(m, n.*.a), val(m, n.*.b))
     } else if op == ops.FCMP {
         r = compareFloat(n.*.flags, floatOf(m, n.*.a), floatOf(m, n.*.b))
-    } else if op == ops.FADD || op == ops.FSUB || op == ops.FMUL || op == ops.FDIV {
+    } else if op == ops.FADD || op == ops.FSUB || op == ops.FMUL || op == ops.FDIV || op == ops.FMIN || op == ops.FMAX {
         r = floatBinary(m, n)
     } else if op == ops.FEXT {
         r = bits64(@floatCast(f64, f32of(val(m, n.*.a))))
@@ -408,6 +495,17 @@ fn step(m: *Machine, id: u32) -> void {
     } else if op == ops.BITCAST {
         r = val(m, n.*.a)
         if n.*.ty == ops.T_F32 { r = r & 0xFFFFFFFF }
+    } else if op == ops.VCONST || op == ops.VOP || op == ops.VSPLAT || op == ops.VEXTRACT || op == ops.VINSERT {
+        r = packedOp(m, id)
+    } else if n.*.ty == ops.T_V128 && op == ops.LOAD {
+        const at = address(m, id)
+        const bytes = f.*.mems[n.*.aux].bytes
+        r = read(m, at, if bytes == 4 { 4 } else { 8 })
+        m.*.seconds[id] = if m.*.status == DONE && bytes == 16 { read(m, at +% 8, 8) } else { 0 }
+    } else if op == ops.STORE && f.*.mems[n.*.aux].bytes == 16 {
+        const at = address(m, id)
+        write(m, at, 8, val(m, n.*.c))
+        if m.*.status == DONE { write(m, at +% 8, 8, m.*.seconds[ir.resolve(f, n.*.c)]) }
     } else if op == ops.LOAD || op == ops.ALOAD {
         const mem = &f.*.mems[n.*.aux]
         r = read(m, address(m, id), mem.*.bytes)
@@ -415,20 +513,11 @@ fn step(m: *Machine, id: u32) -> void {
     } else if op == ops.STORE || op == ops.ASTORE {
         write(m, address(m, id), f.*.mems[n.*.aux].bytes, val(m, n.*.c))
     } else if op == ops.MEMCPY {
-        const to = val(m, n.*.a)
-        const from = val(m, n.*.b)
-        var k: u64 = 0
-        while k < @intCast(u64, n.*.c) && m.*.status == DONE {
-            write(m, to +% k, 1, read(m, from +% k, 1))
-            k += 1
-        }
+        copyBytes(m, val(m, n.*.a), val(m, n.*.b), @intCast(u64, n.*.c))
     } else if op == ops.MEMZERO {
-        const to = val(m, n.*.a)
-        var k: u64 = 0
-        while k < @intCast(u64, n.*.c) && m.*.status == DONE {
-            write(m, to +% k, 1, 0)
-            k += 1
-        }
+        fillBytes(m, val(m, n.*.a), 0, @intCast(u64, n.*.c))
+    } else if op == ops.CALL && libraryCopy(m, id) {
+        r = val(m, f.*.lists[f.*.calls[n.*.aux].args])
     } else if op == ops.ARMW {
         const mem = &f.*.mems[n.*.aux]
         const at = address(m, id)

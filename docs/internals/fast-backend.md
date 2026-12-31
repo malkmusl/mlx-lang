@@ -46,8 +46,8 @@ the C convention, or more nodes than `MLX_FX_MAX_NODES`.
 uses of a value.
 
 - A `Func` is blocks of nodes. A node is an operation with up to three
-  operands, a type (`i64`, `f32`, `f64`, or a two-word tuple for a
-  struct returned in registers) and a side record for memory accesses,
+  operands, a type (`i64`, `f32`, `f64`, `v128`, or a two-word tuple for
+  a struct returned in registers) and a side record for memory accesses,
   calls, switches and opaque instructions.
 - An edge is a block and the number of one of its successors, so two
   edges between the same two blocks stay two. A `brif` has successor 0
@@ -147,6 +147,9 @@ Built:
 - `passes/ifconv.mlx`: a diamond or triangle whose arms hold at most
   four cheap integer nodes that cannot trap becomes selects (no load,
   no division, no float phi, not a branch with a cold way).
+- `passes/copies.mlx`: a call of `memcpy` with a known size up to 64
+  bytes, or of `memset` with zeros, becomes the operation, which the
+  passes over objects take apart.
 - `passes/narrow.mlx`: extensions and masks that change only bits no
   reader can tell (known bits first, then the mask of read bits of
   every value). No 32-bit forms yet: the interpreter and the exporter
@@ -165,8 +168,9 @@ a function are *the same* on an input when they return the same value,
 make the same calls in the same order with the same arguments and
 reachable memory, and leave the same memory behind. Which objects a
 callee can reach is found while running, from the values. A run that
-meets what the interpreter does not model (32-bit value types, vectors,
-conversions between integers and floats, square root, rounding, checked
+meets what the interpreter does not model (32-bit value types, the
+packed conversions, square roots and reciprocals, conversions between
+integers and floats, square root, rounding, checked
 arithmetic, count of leading zeros, byte swap) or reaches its step
 limit gives no verdict; that is counted, never taken for "the same".
 
@@ -220,7 +224,8 @@ the register allocation on 600 random machine functions (each
 allocated, checked and simulated, 3600 wrong allocations for the
 checker),
 the scalar passes against `tests/fx/scalar` and on 2000 random
-functions (`tools/check_fx_scalar.sh`),
+functions (`tools/check_fx_scalar.sh`), the vector passes against
+`tests/fx/vector` and on 1000 random ones (`tools/check_fx_vector.sh`),
 and builds and runs the C test programs of `compiler/cc/tests` (with
 `--cpp` the C++ ones too) with `MLX_FX=1`, the verifier and the
 comparison after every pass.
@@ -323,7 +328,9 @@ runs on a function with an irreducible loop.
   effects.
 - unroll: an innermost loop whose one latch is its only way out and
   whose header phis, run from their constants, leave after at most 8
-  turns (turns x nodes at most 64) is laid out turn after turn.
+  turns (turns x nodes at most 64) is laid out turn after turn. A loop
+  over lanes (one block that stores and calls nothing) may have 16 turns
+  and 96 nodes where the client takes vectors.
 - switches: a tree of `brif (icmp x, constant)` over one value is asked
   what it does by walking it for every constant it compares with, the
   neighbours of each and the ends of the number line. Dense (5 runs of
@@ -351,6 +358,53 @@ passes its first line names and compares with `NAME.expected`; each file
 has functions where the pass must act and ones where it must not. With
 `--programs` the C tests are built with `MLX_FX=2`, the verifier and the
 comparison after every pass. `mlx-fx` acts as the table-making back end.
+
+## 128-bit values
+
+A `v128` lives in an xmm register from its load to its store, over
+calls in a 16-byte slot. `vops.mlx` is the table of the operations: a
+`vop`'s number is the encoding of its SSE or SSE2 instruction with its
+immediate, so the selection writes it as it is and the interpreter's
+meaning of it stands beside the name. `vsplat`, `vextract`, `vinsert`
+and `vconst` move lanes; a `v128` load may read 4 or 8 bytes (zeros
+above them), a store writes all sixteen. `fmin` and `fmax` are `a < b ? a
+: b` and `a > b ? a : b`, the second operand for a NaN and for two
+zeros, as minss and maxss have it. Everything is plain x86-64.
+
+- **The client's vectors.** mlx-cc writes its vector types and the SSE
+  intrinsics as fixed instruction bytes over addresses. `vasm.mlx` reads
+  those bytes back into `vop`s over loads and stores (`Client.external`
+  answers `X_CODE`); a sequence it does not know stays opaque.
+- `passes/floats.mlx`: a choice between two floats by their own compare
+  (a phi, a select of the bits, `(a & m) | (b & ~m)`, a load through the
+  address `std::min` chose) becomes `fmin` or `fmax`. `<=` and `>=` stay
+  a branch: they choose the other zero. A float that went through
+  integer registers only to come back is itself.
+- `passes/vector.mlx` holds three passes. `vector` puts a row of
+  sixteen bytes that was taken apart lane by lane together again and
+  drops moves of lanes that change nothing; it runs in the summaries too,
+  so that an inlined body brings its rows whole. `slp` takes stores that
+  fill sixteen neighbouring bytes of one block, asks of each lane where
+  its bits come from (through shifts, masks, extensions, interleavings),
+  and builds the row from the leaves up: a load of 16, 8 or 4 bytes, a
+  splat, a constant, one operation on two rows, a widening or narrowing
+  of bytes, a shuffle. `pack` is `slp` in a body callers may take
+  (`early`): it only makes rows that are whole operations, since a caller
+  may yet see through the scalars.
+- A row is made when what it costs is less than the scalars that die
+  with it; a scalar somebody else still reads is not counted as saved. The
+  seeds may move together only when nothing between them may read or
+  write their bytes (`alias.mlx`). A wide load is not made over bytes that
+  narrower stores in reach wrote just before: the processor would wait
+  for them.
+
+`tools/check_fx_vector.sh` runs `tests/fx/vector` and random rows of
+lanes through the passes; `compiler/cc/tests/vectorrows.c` is the C
+program for wide values over calls, in loops, beyond sixteen at a time,
+and for the rows that must stay as they are written.
+
+Not built: rows of eight bytes (two floats stored), reductions
+(a row added up), rows over more than one block, anything beyond SSE2.
 
 ## Not built yet
 
