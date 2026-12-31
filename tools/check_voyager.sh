@@ -308,8 +308,10 @@ while len(fields) < 4:
         at = data.index(b"\n", at)
         continue
     end = at
-    while not data[end:end + 1].isspace():
+    while data[end:end + 1].strip():
         end += 1
+    if end == at:
+        sys.exit(path + ": no picture (" + str(len(data)) + " bytes; a full disk?)")
     fields.append(data[at:end])
     at = end
 width, height = int(fields[1]), int(fields[2])
