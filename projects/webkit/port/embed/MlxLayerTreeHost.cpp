@@ -1589,7 +1589,10 @@ void MlxLayerTreeHost::requestComposition(CompositionReason reason)
         if (atOnce) {
             m_scrollFrameBegan = now;
             m_frameScheduled = true;
-            m_compositorQueue->dispatch([this] { renderFrame(); });
+            m_compositorQueue->dispatch([this, alive = m_alive] {
+                if (alive->load())
+                    renderFrame();
+            });
         }
         scheduleFrameLocked();
         return;
@@ -1633,7 +1636,10 @@ void MlxLayerTreeHost::didPaintTile()
     // go: its reasons are gone by then.)
     if (m_mode == Mode::Threaded && m_alive->load() && !m_reasons.isEmpty() && m_visible.load() && !m_frameScheduled && !m_frameInProgress) {
         m_frameScheduled = true;
-        m_compositorQueue->dispatch([this] { renderFrame(); });
+        m_compositorQueue->dispatch([this, alive = m_alive] {
+            if (alive->load())
+                renderFrame();
+        });
     }
     scheduleFrameLocked();
 }
@@ -2045,7 +2051,10 @@ void MlxLayerTreeHost::requestCompositionForRenderingUpdate()
     // a quarter of the display's rate.)
     if (!m_waitingForTiles && m_visible.load() && !m_frameScheduled && !m_frameInProgress) {
         m_frameScheduled = true;
-        m_compositorQueue->dispatch([this] { renderFrame(); });
+        m_compositorQueue->dispatch([this, alive = m_alive] {
+            if (alive->load())
+                renderFrame();
+        });
     }
     scheduleFrameLocked();
 }
@@ -2113,7 +2122,10 @@ void MlxLayerTreeHost::beginNextUpdatesFrameLocked()
         return;
     m_frameScheduled = true;
     MLX_CHAIN("compositor", "the next update is made already: its frame at once");
-    m_compositorQueue->dispatch([this] { renderFrame(); });
+    m_compositorQueue->dispatch([this, alive = m_alive] {
+        if (alive->load())
+            renderFrame();
+    });
 }
 
 void MlxLayerTreeHost::scheduleFrameLocked()
@@ -2147,7 +2159,10 @@ bool MlxLayerTreeHost::displayLinkFired(MonotonicTime now)
         if (!m_reasons.isEmpty() && m_visible.load() && !m_frameScheduled && !m_frameInProgress && !onlyWaitingForTiles && !tilesComeSoon && !updateComesSoon && !animationWaitsLocked(now)) {
             m_frameScheduled = true;
             MLX_CHAIN("link", "tick: a frame begun for what waited (reasons %x)", static_cast<unsigned>(m_reasons.toRaw()));
-            m_compositorQueue->dispatch([this] { renderFrame(); });
+            m_compositorQueue->dispatch([this, alive = m_alive] {
+                if (alive->load())
+                    renderFrame();
+            });
         }
         wanted = !m_reasons.isEmpty() || m_frameScheduled || m_frameInProgress;
         moved = std::exchange(m_treeMoved, false);
@@ -2848,6 +2863,9 @@ Seconds MlxLayerTreeHost::handOver(const std::optional<Damage>& damage, NOESCAPE
     return waited;
 }
 
+// (Queued only with a look at m_alive, on the compositor's queue: a scroll or
+// a fetch that ends while the page goes may still ask for a frame, behind the
+// job that lets the compositor go, and the host is deleted after that one.)
 void MlxLayerTreeHost::renderFrame()
 {
     OptionSet<CompositionReason> reasons;
@@ -3671,7 +3689,10 @@ void MlxLayerTreeHost::startFetch(Ref<Fetch>&& fetch)
             Locker locker { m_stateLock };
             if (std::exchange(m_frameHeld, false) && !m_reasons.isEmpty() && !m_frameScheduled && !m_frameInProgress) {
                 m_frameScheduled = true;
-                m_compositorQueue->dispatch([this] { renderFrame(); });
+                m_compositorQueue->dispatch([this, alive = m_alive] {
+                    if (alive->load())
+                        renderFrame();
+                });
             }
         });
     });
