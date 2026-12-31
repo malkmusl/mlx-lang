@@ -86,3 +86,40 @@ b3:
   v10: i64 = add v9, v3
   ret v10
 }
+func @ordered sysv (int, int) -> (int) {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = load.8 v0 + 0 !w
+  fence 0
+  v3: i64 = load.8 v0 + 0 !w
+  barrier
+  v4: i64 = load.8 v0 + 0 !w
+  v5: i64 = aload.8.5 v1 + 0 !w
+  v6: i64 = load.8 v0 + 0 !w
+  v7: i64 = aload.8.5 v1 + 0 !w
+  v8: i64 = aload.8.1 v1 + 8 !w
+  v9: i64 = load.8 v0 + 0 !w
+  keepalive v0
+  keepalive v0
+  v10: i64 = add v2, v3
+  v11: i64 = add v10, v4
+  v12: i64 = add v11, v5
+  v13: i64 = add v12, v6
+  v14: i64 = add v13, v7
+  v15: i64 = add v14, v8
+  v16: i64 = add v15, v9
+  ret v16
+}
+func @kept_alive sysv (int, int) -> (int) {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = load.8 v0 + 0 !w
+  keepalive v0
+  v3: i64 = aload.8.1 v1 + 8 !w
+  v4: i64 = load.8 v0 + 0 !w
+  v5: i64 = add v2, v3
+  v6: i64 = add v5, v4
+  ret v6
+}
