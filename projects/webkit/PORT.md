@@ -970,6 +970,13 @@ its own where the tree's nodes go (`invalidate`, and `changeCompositor`
 before it takes `m_takeLock`), with no lock held: that step's own waits all
 have one.
 
+Open: a page that computes in every animation frame while the wheel turns
+stands one step (30 to 60 pixels) further up for a single picture now and
+then, where its update hands over positions older than the scrolling
+thread's (that is the likely way, not traced). `tools/check_voyager.sh`'s
+part 22b looks for it ("never jumps back") and fails by it: in 2 of 10 runs
+at a load of 5, in 4 of 10 at 8.
+
 ## The shape of the port
 
 ### The base: JSCOnly, grown to WebCore

@@ -386,7 +386,7 @@ for steps in 16 40; do
     run cut "file://$repo_root/projects/voyager/tests/ruler.html?high=5000&fixed&cut=800,3000,400"
     ends_well "a page cut short under $steps steps of the wheel: the last title was \"$(grep "^voyager: title" "$log" | tail -1)\""
     grep -q "^voyager: title ruler y:1140 " "$log" || fail "a page cut short under $steps steps of the wheel is not brought to its new end, 1140: $(grep "^voyager: title" "$log" | tail -3)"
-    grep "^voyager: title" "$log" | tail -1 | grep -q "ruler y:1050 " || fail "a page cut short under $steps steps of the wheel is not scrolled back from its end: $(grep "^voyager: title" "$log" | tail -3)"
+    grep -q "ruler y:1050 " <<< "$(grep "^voyager: title" "$log" | tail -1)" || fail "a page cut short under $steps steps of the wheel is not scrolled back from its end: $(grep "^voyager: title" "$log" | tail -3)"
 done
 echo "ok   a page that becomes shorter while the wheel turns on over its long update stands at its new end, and is scrolled back from there"
 
