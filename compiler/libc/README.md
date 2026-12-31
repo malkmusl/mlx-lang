@@ -79,7 +79,9 @@ and where it goes.
   The usual way of `malloc` and `free` is a few instructions on the calling
   thread's own store; what that does not do goes on in an export of its own
   (`__mlxlibc_malloc` ..), so that the usual way sets up nothing for it. A
-  pointer that is no block's ends the program with a message. `malloc_stats`
+  pointer that is no block's, one inside a block and one freed already end
+  the program with a message (classes.mlx says how each is seen, and what
+  is not). `malloc_stats`
   (in `stdio.mlx`) prints what the heap has and what of it is out. With
   `MLX_LEAK_CHECK` set (or watched by MLX Observatory) the blocks come
   from std's heap instead, with a 16-byte header each, which std.leaks
@@ -95,7 +97,10 @@ and where it goes.
   holds blocks of one size; each size has a list of its runs with free
   blocks, under a lock of its own. A thread keeps chains of free blocks in
   its thread block (`tcb.mlx`) and fetches or gives back many at once; it
-  gives them all back when it ends. `fork` holds every lock of the heap, so
+  gives them all back when it ends. The second word of a free block says
+  that it is free, and its first, the next one's address, is mixed with its
+  own: a block freed twice or written to after its free ends the program
+  before two parts of it share one. `fork` holds every lock of the heap, so
   the child's is whole.
 - **`chunks.mlx`**: the memory under them: chunks of 4 MiB at multiples of
   4 MiB, cut into units of 64 KiB, with a record in the first page that says
@@ -103,7 +108,9 @@ and where it goes.
   units up to 63 for blocks to 4 MiB; larger blocks have mappings of their
   own, and one that `realloc` lets grow gets double the room, which costs
   addresses, not memory. Freed units stay for the next, up to 64 MiB or half
-  of what is out; beyond that a quarter goes back to the system. The memory
+  of what is out; beyond that a quarter goes back to the system. What the
+  system does not take back (the program locked it in memory) is not
+  counted as empty for `calloc`. The memory
   comes from `std.bootstrap.os.pages`: natively on brixOS.
 - **`blocks.mlx`**: moving, filling, comparing and searching bytes and
   C strings, 16 or 32 at a time, in `@asm`. Every loop is written once and

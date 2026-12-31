@@ -14,9 +14,22 @@
 // A block may be freed on any thread. A thread this library did not start
 // has no such chains (its control block is another library's): it takes and
 // gives one block at a time.
+//
+// Three mistakes of a program end it here with a word, as with glibc,
+// instead of two parts of it sharing a block from then on:
+//   - a block freed twice. A free block's second word is FREED, which malloc
+//     clears; a block given back with it there is looked for in the thread's
+//     chain and in its run. (Not found: another thread keeps it, or the
+//     program wrote the word itself. It is left as it is, no one's again.)
+//   - an address inside a block. The place in the run is a multiple of the
+//     size, or it is no block of it;
+//   - a freed block written to. The first word of a free block, the next
+//     one's address, is mixed with its own: what a program writes there
+//     leads, but for one time in sixteen, to no multiple of 16.
 const sys = @import("./sys.mlx")
 const tcb = @import("./tcb.mlx")
 const chunks = @import("./chunks.mlx")
+const stdlib = @import("./stdlib.mlx")
 const pages = @import("../../std/bootstrap/os/pages.mlx")
 
 pub const CLASSES: usize = 40
@@ -70,6 +83,61 @@ fn unitsOf(class: usize) -> usize { return if class <= 31 { 1 } else { 4 } }
 fn mostOf(class: usize) -> u32 {
     const fit = 65536 / SIZES[class]
     return if fit > 128 { 128 } else if fit < 4 { 4 } else { fit }
+}
+
+// For each class M = 4294967296 / size, rounded up: a multiple of the size
+// (below 65536) times M is, in 32 bits, less than M, and nothing else is. A
+// run of four units has no such number for its place in a unit: there it is
+// that of 2048, which all its sizes are multiples of.
+const STEPS: [40]u32 = [40]u32{
+    268435456, 134217728, 89478486, 67108864, 53687092, 44739243, 38347923, 33554432, 26843546, 22369622, 19173962, 16777216, 13421773, 11184811, 9586981, 8388608,
+    6710887, 5592406, 4793491, 4194304, 3355444, 2796203, 2396746, 2097152, 1677722, 1398102, 1198373, 1048576, 838861, 699051, 599187, 524288,
+    2097152, 2097152, 2097152, 2097152, 2097152, 2097152, 2097152, 2097152,
+}
+
+// --- free blocks ------------------------------------------------------------------
+
+// The second word of a free block. (No text: no byte of it is ASCII, nor
+// is it UTF-8.)
+const FREED: u64 = ~tcb.MAGIC0
+
+pub fn mistake(text: []const u8) -> void {
+    pages.say(text)
+    stdlib.abort()
+}
+
+// The block behind a free one in its chain, 0 at the end.
+fn after(block: usize) -> usize {
+    const next = sys.getPointer(block) ^ (block >> 12)
+    if next & 15 != 0 { mistake("malloc: a block was written to after its free\n") }
+    return next
+}
+
+inline fn lead(block: usize, next: usize) -> void { sys.putPointer(block, next ^ (block >> 12)) }
+
+// A free block on its way to the program.
+fn handOut(block: usize) -> usize {
+    sys.putPointer(block + 8, 0)
+    return block
+}
+
+// Whether `block`, whose second word says so, lies free where this thread
+// can see it.
+fn liesFree(class: usize, thread: usize, block: usize) -> bool {
+    if thread != 0 {
+        var kept = sys.getPointer(thread + tcb.CHAINS + class * 8)
+        while kept != 0 {
+            if kept == block { return true }
+            kept = after(kept)
+        }
+    }
+    const chunk = chunks.chunkOf(block)
+    const center = &centers[class]
+    sys.lock(&center.*.lock)
+    var free = sys.getPointer(chunks.runOf(chunk, chunks.unitOf(chunk, block)) + LIST)
+    while free != 0 && free != block { free = after(free) }
+    sys.unlock(&center.*.lock)
+    return free != 0
 }
 
 // --- a size's runs --------------------------------------------------------------
@@ -131,11 +199,11 @@ fn takeBlocks(class: usize, most: u32, count: *u32) -> usize {
         var taken = sys.get32(run + TAKEN)
         var block = sys.getPointer(run + LIST)
         if block != 0 {
-            if last == 0 { first = block } else { sys.putPointer(last, block) }
+            if last == 0 { first = block } else { lead(last, block) }
             var rest = most - got
             while block != 0 && rest != 0 {
                 last = block
-                block = sys.getPointer(last)
+                block = after(last)
                 rest -= 1
             }
             sys.putPointer(run + LIST, block)
@@ -146,7 +214,7 @@ fn takeBlocks(class: usize, most: u32, count: *u32) -> usize {
         if cut < capacity && got < most {
             block = chunks.memoryOf(run) + @intCast(usize, cut) * size
             while cut < capacity && got < most {
-                if last == 0 { first = block } else { sys.putPointer(last, block) }
+                if last == 0 { first = block } else { lead(last, block) }
                 last = block
                 block += size
                 cut += 1
@@ -160,7 +228,7 @@ fn takeBlocks(class: usize, most: u32, count: *u32) -> usize {
     }
     center.*.taken += @intCast(usize, got)
     sys.unlock(&center.*.lock)
-    if last != 0 { sys.putPointer(last, 0) }
+    if last != 0 { lead(last, 0) }
     count.* = got
     return first
 }
@@ -177,18 +245,18 @@ fn giveBlocks(class: usize, chain: usize) -> void {
         // one unit go to their run in one piece.)
         const unit = first / chunks.UNIT
         var last = first
-        var next = sys.getPointer(last)
+        var next = after(last)
         var count: u32 = 1
         while next / chunks.UNIT == unit {
             last = next
-            next = sys.getPointer(last)
+            next = after(last)
             count += 1
         }
         const chunk = chunks.chunkOf(first)
         const run = chunks.runOf(chunk, chunks.unitOf(chunk, first))
         const before = sys.get32(run + TAKEN)
         const taken = before - count
-        sys.putPointer(last, sys.getPointer(run + LIST))
+        lead(last, sys.getPointer(run + LIST))
         sys.putPointer(run + LIST, first)
         sys.put32(run + TAKEN, taken)
         if before == sys.get32(run + CAPACITY) { link(center, run) }
@@ -233,7 +301,10 @@ fn mine() -> usize {
 pub noinline fn refill(class: usize) -> usize {
     const thread = mine()
     var count: u32 = 0
-    if thread == 0 { return takeBlocks(class, 1, &count) }
+    if thread == 0 {
+        const one = takeBlocks(class, 1, &count)
+        return if one == 0 { 0 } else { handOut(one) }
+    }
     const most = mostOf(class)
     var want = @intCast(u32, sys.get8(thread + tcb.WANTS + class))
     if want == 0 {
@@ -243,23 +314,31 @@ pub noinline fn refill(class: usize) -> usize {
     // (A block in reserve, which only a free put there, is there before.)
     const kept = sys.getPointer(thread + tcb.CHAINS + class * 8)
     if kept != 0 {
-        sys.putPointer(thread + tcb.CHAINS + class * 8, sys.getPointer(kept))
+        sys.putPointer(thread + tcb.CHAINS + class * 8, after(kept))
         sys.put32(thread + tcb.ROOMS + class * 4, sys.get32(thread + tcb.ROOMS + class * 4) + 1)
-        return kept
+        return handOut(kept)
     }
     const block = takeBlocks(class, want, &count)
     if block == 0 { return 0 }
-    sys.putPointer(thread + tcb.CHAINS + class * 8, sys.getPointer(block))
+    sys.putPointer(thread + tcb.CHAINS + class * 8, after(block))
     sys.put32(thread + tcb.ROOMS + class * 4, most - (count - 1))
     sys.put8(thread + tcb.WANTS + class, @intCast(u8, if want * 2 > most / 2 { most / 2 } else { want * 2 }))
-    return block
+    return handOut(block)
 }
 
-// A block of `class` freed where the thread's chain takes no more.
+// A block of `class` freed where the thread's chain takes no more, or
+// where something about it is not as it should be.
 pub noinline fn spill(class: usize, block: usize) -> void {
     const thread = mine()
+    const chunk = chunks.chunkOf(block)
+    if (block - chunks.memoryOf(chunks.runOf(chunk, chunks.unitOf(chunk, block)))) % sizeOf(class) != 0 { mistake("free of an address inside a block of malloc's\n") }
+    if sys.get64(block + 8) == FREED {
+        if liesFree(class, thread, block) { mistake("free of a block of malloc's that is free already\n") }
+        return
+    }
+    sys.put64(block + 8, FREED)
     if thread == 0 {
-        sys.putPointer(block, 0)
+        lead(block, 0)
         giveBlocks(class, block)
         return
     }
@@ -278,14 +357,14 @@ pub noinline fn spill(class: usize, block: usize) -> void {
         var last = sys.getPointer(chain)
         var one: u32 = 1
         while one < most / 2 {
-            last = sys.getPointer(last)
+            last = after(last)
             one += 1
         }
-        older = sys.getPointer(last)
-        sys.putPointer(last, 0)
+        older = after(last)
+        lead(last, 0)
         room = most - most / 2
     }
-    sys.putPointer(block, sys.getPointer(chain))
+    lead(block, sys.getPointer(chain))
     sys.putPointer(chain, block)
     sys.put32(rooms, room - 1)
     if older != 0 { giveBlocks(class, older) }
@@ -303,6 +382,7 @@ pub fn takeKept(size: usize) -> usize {
     const block = sys.getPointer(place)
     if block == 0 { return 0 }
     sys.putPointer(place, 0)
+    chunks.keep(block, 0)
     const units = @threadPointer() + tcb.LARGE_UNITS
     sys.put32(units, sys.get32(units) - @intCast(u32, count))
     return block
@@ -316,6 +396,7 @@ pub fn keepLarge(block: usize) -> bool {
     const units = sys.get32(thread + tcb.LARGE_UNITS) + @intCast(u32, count)
     if sys.getPointer(place) != 0 || units > MOST_UNITS { return false }
     sys.putPointer(place, block)
+    chunks.keep(block, 1)
     sys.put32(thread + tcb.LARGE_UNITS, units)
     sys.put32(thread + tcb.HEAP, 1)
     return true
@@ -376,13 +457,13 @@ pub fn trim() -> void {
                 sys.putPointer(run + NEXT, empty)
                 empty = run
             } else if size > 2 * sys.PAGE {
-                // (All but what the chain's word is in.)
+                // (All but the page its first two words are in.)
                 var block = sys.getPointer(run + LIST)
                 while block != 0 {
                     const from = (block + 8 + sys.PAGE - 1) & ~(sys.PAGE - 1)
                     const to = (block + size) & ~(sys.PAGE - 1)
                     if to > from { unsafe { pages.release(from, to - from) } }
-                    block = sys.getPointer(block)
+                    block = after(block)
                 }
             }
             run = next
@@ -406,7 +487,7 @@ pub fn bytesOut() -> usize {
             var block = sys.getPointer(thread + tcb.CHAINS + class * 8)
             while block != 0 {
                 count -= 1
-                block = sys.getPointer(block)
+                block = after(block)
             }
         }
         sum += count * sizeOf(class)
@@ -441,7 +522,7 @@ pub fn letGo() -> void {
 pub var usable: u32 = 0
 
 // A block off the thread's chain; 0: another way (the chain is empty, or
-// the size is not a class's).
+// broken, or the size is not a class's).
 pub inline fn quick(size: usize) -> usize {
     return unsafe { @asm(usize, "
         xor eax, eax
@@ -458,10 +539,18 @@ pub inline fn quick(size: usize) -> usize {
         mov rcx, [{thread} + rdx * 8 + {CHAINS}]
         test rcx, rcx
         jz done
-        mov rax, [rcx]
+        mov rax, rcx
+        shr rax, 12
+        xor rax, [rcx]
+        test al, 15
+        jnz broken
         mov [{thread} + rdx * 8 + {CHAINS}], rax
         add dword [{thread} + rdx * 4 + {ROOMS}], 1
+        mov qword [rcx + 8], 0
         mov rax, rcx
+        jmp done
+    broken:
+        xor eax, eax
         jmp done
     longer:
         cmp rdi, {LARGEST}
@@ -493,20 +582,32 @@ pub inline fn quickFree(block: usize) -> bool {
         movzx edx, byte [rcx + rdx]
         cmp edx, {CLASSES}
         jae done
+        lea rcx, [{steps}]
+        mov esi, [rcx + rdx * 4]
+        movzx ecx, di
+        imul ecx, esi
+        cmp ecx, esi
+        jae done
         mov rcx, {MAGIC}
         cmp [{thread} + {MAGIC_AT}], rcx
         jne done
-        mov ecx, [{thread} + rdx * 4 + {ROOMS}]
-        sub ecx, 1
+        not rcx
+        cmp [rdi + 8], rcx
+        je done
+        mov esi, [{thread} + rdx * 4 + {ROOMS}]
+        sub esi, 1
         jb done
-        mov [{thread} + rdx * 4 + {ROOMS}], ecx
-        mov rcx, [{thread} + rdx * 8 + {CHAINS}]
+        mov [{thread} + rdx * 4 + {ROOMS}], esi
+        mov [rdi + 8], rcx
+        mov rcx, rdi
+        shr rcx, 12
+        xor rcx, [{thread} + rdx * 8 + {CHAINS}]
         mov [rdi], rcx
         mov [{thread} + rdx * 8 + {CHAINS}], rdi
     nothing:
         mov eax, 1
     done:
-        ", .block = in(rdi, block), .thread = in(reg, @threadPointer()), .done = out(rax), .usable = symbol(usable),
+        ", .block = in(rdi, block), .thread = in(reg, @threadPointer()), .done = out(rax), .usable = symbol(usable), .steps = symbol(STEPS),
         .CHUNK = const(chunks.CHUNK), .CLASSES = const(CLASSES), .MAGIC = const(tcb.MAGIC0), .MAGIC_AT = const(tcb.MAGIC_LOW),
-        .CHAINS = const(tcb.CHAINS), .ROOMS = const(tcb.ROOMS), clobber(rcx, rdx)) } != 0
+        .CHAINS = const(tcb.CHAINS), .ROOMS = const(tcb.ROOMS), clobber(rcx, rdx, rsi)) } != 0
 }
