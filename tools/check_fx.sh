@@ -25,6 +25,9 @@
 #     comes of it does what the same function written out by hand does
 #     (tests/fx/inline.fx, inline.flat, inline.expected), and leaves the
 #     calls that must stay;
+#   - a word that is two halves put together only to be taken apart
+#     again comes apart, one read whole does not (tests/fx/halves.fx,
+#     halves.expected);
 #   - the parallel copy resolver orders 300 random sets of moves so that
 #     doing them one after another gives what doing them at once gives;
 #   - the register allocation takes random machine functions, its
@@ -33,7 +36,8 @@
 #     MLX_FX=1 and with the verifier and the interpreter's comparison
 #     after every pass, print what they should; at least nine functions
 #     in ten are taken; the same with MLX_FX=2 (the inliner beside
-#     mlx-cc's own, and alone with MLX_CC_INLINE=0); with MLX_FX=0 and
+#     mlx-cc's own, alone with MLX_CC_INLINE=0, and with our own machine
+#     code, where a function is lowered once); with MLX_FX=0 and
 #     without it the objects are the same bytes;
 #   - a fence of the compiler's order, a keep_alive and an opaque_value
 #     of the LIR are imported, kept by every pass and exported
@@ -132,9 +136,24 @@ echo "ok   alias classes: $(grep -c '^func' "$tests/alias.fx") functions, $(grep
 "$fx" pass inline,clean,dce "$tests/inline.fx" > "$work/inline.out" || fail "inline: $(tail -1 "$work/inline.out")"
 cmp -s "$tests/inline.expected" "$work/inline.out" || fail "inline makes otherwise: $(diff "$tests/inline.expected" "$work/inline.out" | head -8)"
 "$fx" compare "$work/inline.out" "$tests/inline.flat" > "$work/inline.cmp" || fail "an inlined body does something else than the function written out by hand: $(grep different "$work/inline.cmp")"
-[[ $(grep -c '^same ' "$work/inline.cmp") == 25 ]] || fail "inline: not every function is decided the same: $(grep -v '^same ' "$work/inline.cmp" | head -3)"
-[[ $(grep -c 'call @' "$work/inline.out") == 11 ]] || fail "inline: $(grep -c 'call @' "$work/inline.out") calls are left, not the 11 that must stay"
-echo "ok   inline: 13 callers take their callees' bodies (two returns, a loop, a local, two result words, a float, a body that never returns, a body with its own calls inlined), and leave the calls that must stay (recursion, noinline, too large, a cold site, other arguments)"
+[[ $(grep -c '^same ' "$work/inline.cmp") == 33 ]] || fail "inline: not every function is decided the same: $(grep -v '^same ' "$work/inline.cmp" | head -3)"
+[[ $(grep -c 'call @' "$work/inline.out") == 13 ]] || fail "inline: $(grep -c 'call @' "$work/inline.out") calls are left, not the 13 that must stay"
+echo "ok   inline: 17 callers take their callees' bodies (two returns, a loop, a local, two result words, a float, a body that never returns, a body with its own calls inlined, parameters in memory, a float of the other width, results nothing reads and one the body does not give, a large body named once), and leave the calls that must stay (recursion, noinline, too large, a cold site, one before a trap, other arguments)"
+
+"$fx" pass narrow,halves,simplify,dce,narrow,dce,clean "$tests/halves.fx" > "$work/halves.out" || fail "halves: $(tail -1 "$work/halves.out")"
+cmp -s "$tests/halves.expected" "$work/halves.out" || fail "halves makes otherwise: $(diff "$tests/halves.expected" "$work/halves.out" | head -8)"
+"$fx" compare "$tests/halves.fx" "$work/halves.out" > "$work/halves.cmp" || fail "halves changes what a function does: $(grep different "$work/halves.cmp")"
+"$fx" pass all "$tests/halves.fx" > "$work/halves.all" || fail "the passes on halves.fx: $(tail -1 "$work/halves.all")"
+"$fx" compare "$tests/halves.fx" "$work/halves.all" > "$work/halves.cmp" || fail "the passes change what a function of halves.fx does: $(grep different "$work/halves.cmp")"
+body() { awk -v f="func @$1 " 'index($0, f) == 1 {on = 1; next} /^func / {on = 0} on' "$work/halves.out"; }
+for name in h_unpack h_pack h_through h_web h_float; do
+    ! body $name | grep -qE '= (shl|or) |(load|store)\.8' || fail "halves: @$name still puts a word together: $(body $name | grep -E '= (shl|or) |\.8' | head -3)"
+done
+body h_float | grep -q 'f32 = phi' && body h_slot | grep -q 'f32 = phi' && body h_double | grep -q 'f64 = phi' || fail "halves: a phi of a float is an integer"
+body h_both | grep -q 'i64 = phi' || fail "halves: @h_both's word, also read as an integer, became a float"
+for name in h_whole h_class; do body $name | grep -q 'load\.8' || fail "halves: @$name lost a load of a word it reads whole"; done
+[[ $(body h_webwhole | grep -c 'phi') == 1 ]] || fail "halves: @h_webwhole's word, read whole, came apart"
+echo "ok   halves: words of two floats or two integers come apart where they are only put together and taken apart (through memory, through the other register class, over a join), and stay where they are read whole; a phi between floats is a float"
 
 python3 - "$fx" <<'PY' || fail "the parallel copy resolver"
 import random, subprocess, sys
@@ -220,6 +239,17 @@ run_programs compiler/cc/tests c 1
 # vector intrinsics, instructions the client keeps, are functions then.)
 least_inlined=10 run_programs compiler/cc/tests c 2
 least_taken=85 least_inlined=400 run_programs compiler/cc/tests c 2 MLX_CC_INLINE=0
+# (Our own machine code: every function is lowered once with its calls
+# as calls, and its body is its own code's source and its callers'.)
+least_taken=85 least_inlined=400 run_programs compiler/cc/tests c 2 MLX_FX_BACKEND=x86 MLX_FX_RA=scan
+
+# always_inline and noinline, wherever the declaration stands.
+MLX_FX=2 MLX_FX_BACKEND=x86 MLX_FX_RA=scan MLX_FX_DUMP=main:sites "$cc" -O2 -c -o "$work/asks.o" compiler/cc/tests/cpp/fxinlineasks.cpp > "$work/asks.sites" 2>&1 || fail "fxinlineasks.cpp does not compile: $(head -3 "$work/asks.sites")"
+for name in 7largeOfIjEj 7largeOfImEm 5largeEj 5laterEj PlainC1Ej; do
+    grep -q "^main: call of _Z.*$name .*: inlined" "$work/asks.sites" || fail "inline: always_inline is not heard at $name: $(grep "$name " "$work/asks.sites" | head -1)"
+done
+if grep '^main: call of .*small\|^main: call of .*laterCalled' "$work/asks.sites" | grep -q ': inlined'; then fail "inline: a noinline function is taken: $(grep 'small.*: inlined' "$work/asks.sites" | head -1)"; fi
+echo "ok   inline: always_inline and noinline are heard on functions, members, constructors, members defined outside the class and templates"
 
 for name in arith atomics bigswitch; do
     "$cc" -O2 -c -o "$work/plain.o" "compiler/cc/tests/$name.c" 2> /dev/null || fail "$name.c does not compile"
@@ -250,5 +280,6 @@ if [[ ${1:-} == --cpp ]]; then
     run_programs compiler/cc/tests/cpp cpp 1
     least_inlined=100 run_programs compiler/cc/tests/cpp cpp 2
     least_inlined=1000 run_programs compiler/cc/tests/cpp cpp 2 MLX_CC_INLINE=0
+    least_inlined=1000 run_programs compiler/cc/tests/cpp cpp 2 MLX_FX_BACKEND=x86 MLX_FX_RA=scan
 fi
 echo "check_fx: all passed"

@@ -168,6 +168,8 @@ pub fn knownZero(f: *ir.Func, value: u32, depth: u32) -> u64 {
     if op == ops.CONST { return ~ir.constBits(f, id) }
     if op == ops.ICMP || op == ops.FCMP { return ~@intCast(u64, 1) }
     if op == ops.POPCNT { return ~@intCast(u64, 127) }
+    // (An f32's bits are the low four bytes of the word.)
+    if op == ops.BITCAST { return if f.*.nodes[ir.resolve(f, n.*.a)].ty == ops.T_F32 { 0xFFFFFFFF00000000 } else { 0 } }
     if op == ops.LOAD || op == ops.ALOAD || op == ops.ARMW {
         const m = &f.*.mems[n.*.aux]
         if m.*.bytes >= 8 || m.*.flags & ir.M_SIGNED != 0 { return 0 }
@@ -226,6 +228,56 @@ pub fn knownZero(f: *ir.Func, value: u32, depth: u32) -> u64 {
         return result
     }
     return 0
+}
+
+// A value whose bits under `mask` (its lowest ones, without a gap) are
+// those of `value`, with what only makes the bits above them left out:
+// the halves of a word put together (or, xor, add of a part that is
+// zero below), an extension, a mask.
+pub fn lowPart(f: *ir.Func, value: u32, mask: u64) -> u32 {
+    var v = ir.resolve(f, value)
+    var steps: u32 = 0
+    while steps < 8 {
+        const n = &f.*.nodes[v]
+        if n.*.ty != ops.T_I64 { return v }
+        const op = n.*.op
+        if op == ops.OR || op == ops.XOR || op == ops.ADD {
+            const a = ir.resolve(f, n.*.a)
+            const b = ir.resolve(f, n.*.b)
+            if knownZero(f, b, DEPTH) & mask == mask { v = a } else if knownZero(f, a, DEPTH) & mask == mask { v = b } else { return v }
+        } else if op == ops.AND {
+            const kept = ir.resolve(f, n.*.b)
+            if !isConst(f, kept) || cst(f, kept) & mask != mask { return v }
+            v = ir.resolve(f, n.*.a)
+        } else {
+            const bits = extensionBits(op)
+            if bits == 0 || lowMask(bits) & mask != mask { return v }
+            v = ir.resolve(f, n.*.a)
+        }
+        steps += 1
+    }
+    return v
+}
+
+// What a store of `bytes` bytes of the value may store as well: the
+// value before what does not reach memory, and in the register class it
+// comes in.
+pub fn stored(f: *ir.Func, value: u32, bytes: u32) -> u32 {
+    var v = if bytes < 8 { lowPart(f, value, lowMask(bytes * 8)) } else { ir.resolve(f, value) }
+    if f.*.nodes[v].op != ops.BITCAST { return v }
+    const from = ir.resolve(f, f.*.nodes[v].a)
+    const ty = f.*.nodes[from].ty
+    if ty == ops.T_I64 && ((f.*.nodes[v].ty == ops.T_F64 && bytes == 8) || (f.*.nodes[v].ty == ops.T_F32 && bytes == 4)) { return from }
+    if f.*.nodes[v].ty == ops.T_I64 && ((ty == ops.T_F64 && bytes == 8) || (ty == ops.T_F32 && bytes == 4)) { return from }
+    return v
+}
+
+// One rewrite of a pass beside this one (MLX_FX_PASS_LIMIT).
+pub fn spendOne(f: *ir.Func) -> bool {
+    const s = f.*.session
+    if s.*.fuel == 0 { return false }
+    s.*.fuel -= 1
+    return true
 }
 
 // How many of the value's highest bits are surely copies of its sign
@@ -519,6 +571,28 @@ fn shiftRules(c: *Ctx, id: u32, op: u16, a: u32, b: u32) -> void {
         return
     }
     const na = &f.*.nodes[a]
+    if op == ops.SHR && (na.*.op == ops.OR || na.*.op == ops.XOR) && na.*.ty == ops.T_I64 {
+        // The upper half of two put together: the lower one is gone.
+        const under = ir.resolve(f, na.*.a)
+        const over = ir.resolve(f, na.*.b)
+        const gone = ALL << @intCast(u6, count)
+        if knownZero(f, under, DEPTH) & gone == gone {
+            remake(c, id, op, over, b)
+        } else if knownZero(f, over, DEPTH) & gone == gone {
+            remake(c, id, op, under, b)
+        }
+        return
+    }
+    if op == ops.SHL {
+        // (The bits shifted out: nobody's.)
+        const kept = lowPart(f, a, ALL >> @intCast(u6, count))
+        if kept != a {
+            pay(c)
+            f.*.nodes[id].a = kept
+            f.*.valid &= ~ir.A_USES
+            return
+        }
+    }
     const inner_count = if na.*.ty == ops.T_I64 && (na.*.op == ops.SHL || na.*.op == ops.SHR || na.*.op == ops.SAR) { ir.resolve(f, na.*.b) } else { NONE32 }
     if inner_count == NONE32 || !isConst(f, inner_count) || cst(f, inner_count) > 63 { return }
     const first = cst(f, inner_count)
@@ -660,20 +734,36 @@ fn extensionRules(c: *Ctx, id: u32, op: u16, a: u32) -> void {
         becomes(c, id, a)
         return
     }
-    // An extension of a wider or equal extension, or of a mask that
-    // keeps the low bits whole: the inner one adds nothing below.
-    const na = &f.*.nodes[a]
-    const inner = extensionBits(na.*.op)
-    if inner >= bits && inner != 0 {
+    // An extension of a wider or equal extension, of a mask that keeps
+    // the low bits whole, of a word put together above them: what is
+    // inside adds nothing below.
+    const kept = lowPart(f, a, mask)
+    if kept != a {
         pay(c)
-        f.*.nodes[id].a = ir.resolve(f, na.*.a)
-        return
+        f.*.nodes[id].a = kept
+        f.*.valid &= ~ir.A_USES
     }
-    if na.*.op == ops.AND && na.*.ty == ops.T_I64 {
-        const m = ir.resolve(f, na.*.b)
-        if isConst(f, m) && cst(f, m) & mask == mask {
+}
+
+// The same bits in the other register class, and back.
+fn castRules(c: *Ctx, id: u32, a: u32) -> void {
+    const f = c.*.f
+    const ty = f.*.nodes[id].ty
+    const na = &f.*.nodes[a]
+    if na.*.op == ops.BITCAST {
+        const from = ir.resolve(f, na.*.a)
+        if f.*.nodes[from].ty == ty {
+            // (An i64 through an f32 keeps its low half.)
+            if ty == ops.T_I64 && na.*.ty == ops.T_F32 { remake(c, id, ops.ZEXT32, from, NONE32) } else { becomes(c, id, from) }
+            return
+        }
+    }
+    if ty == ops.T_F32 && na.*.ty == ops.T_I64 {
+        const kept = lowPart(f, a, 0xFFFFFFFF)
+        if kept != a {
             pay(c)
-            f.*.nodes[id].a = ir.resolve(f, na.*.a)
+            f.*.nodes[id].a = kept
+            f.*.valid &= ~ir.A_USES
         }
     }
 }
@@ -843,7 +933,19 @@ fn visit(c: *Ctx, id: u32) -> void {
         return
     }
     if op == ops.LOAD || op == ops.STORE {
+        if op == ops.STORE {
+            const value = stored(f, n.*.c, @intCast(u32, f.*.mems[n.*.aux].bytes))
+            if value != n.*.c {
+                pay(c)
+                n.*.c = value
+                f.*.valid &= ~ir.A_USES
+            }
+        }
         addressRules(c, id)
+        return
+    }
+    if op == ops.BITCAST {
+        castRules(c, id, a)
         return
     }
     if op == ops.SELECT {

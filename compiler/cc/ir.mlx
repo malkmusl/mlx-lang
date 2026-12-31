@@ -354,6 +354,10 @@ var scratchMark: usize = 0 // (per run)
 // Inlining (MLX_CC_INLINE=0, -fno-inline: off): a call of a small function
 // of the unit lowered as its body in place, see inlineCall.
 pub var inlining = true // (per run)
+// This lowering is for the fast back end, whose inliner takes the calls
+// (genWhole, summarizeFunction): only the always_inline bodies it
+// refused are put in here.
+var inlineRefused = false // (per run)
 const INLINE_COST: usize = 48
 const INLINE_ALWAYS_COST: usize = 600
 const INLINE_DEPTH: usize = 6
@@ -740,10 +744,11 @@ fn setLocalFlag(o: usize, flag: usize) -> void {
 // The place of the frame (the back end's rbp offset) at the frame
 // offset `offset` (genstmt.assignOffsets: negative below rbp), `size`
 // bytes long at `alignment` (frame.compact packs the places left after
-// optimization by them; NONE when the size is unknown, and for the
+// optimization by them; NONE when the size is unknown, and, but for the
+// fast back end, whose inliner asks it (inlineRefused), for the
 // caller's area above rbp).
 fn frameLocal(offset: i64, size: usize, alignment: i64) -> usize {
-    return emit(lir.Opcode.frame_local, tU64, @intCast(usize, @bitCast(u64, 0 - offset)), if offset > 0 { lir.NONE } else { size }, if alignment > 8 && size < 16 { @intCast(usize, alignment) } else { lir.NONE })
+    return emit(lir.Opcode.frame_local, tU64, @intCast(usize, @bitCast(u64, 0 - offset)), if offset > 0 && !inlineRefused { lir.NONE } else { size }, if alignment > 8 && size < 16 { @intCast(usize, alignment) } else { lir.NONE })
 }
 
 // The bytes a local's place in the frame takes (genstmt.assignOffsets,
@@ -2643,6 +2648,9 @@ fn inlineCandidate(n: usize) -> usize {
     if d == 0 || d == fnObj { return 0 }
     const f = ast.obj(d)
     if !f.*.isDefinition || f.*.body == 0 || !f.*.isFunction || f.*.beingInlined || f.*.isNoinline { return 0 }
+    // (The fast back end puts the bodies in itself, but for those it
+    // does not take and that must not be calls.)
+    if inlineRefused && !(f.*.isAlwaysInline && fx.stateOf(d) == fx.REFUSED) { return 0 }
     if f.*.vaArea != 0 || f.*.entryOf != 0 || f.*.name == names.D_MAIN { return 0 }
     const saying = trace && f.*.isAlwaysInline
     var limit = if f.*.isAlwaysInline { INLINE_ALWAYS_COST } else { INLINE_COST }
@@ -4299,19 +4307,60 @@ fn prepare(fn_obj: usize) -> bool {
 pub fn genFunction(fn_obj: usize) -> bool {
     if backend != BACKEND_LIR { return false }
     if loweredCount >= @intCast(u64, limit) { return false }
+    if fx.whole() && genWhole(fn_obj) { return true }
     if !lower(fn_obj, false) { return false }
     // (The fast back end, MLX_FX: the passes on the function, written
     // back as LIR; a function it does not take is as it was. The frame
     // grows by the places of the bodies its inliner put in.)
     var blocks = blockCount
     var frame = @intCast(usize, ast.obj(fn_obj).*.stackSize)
-    if fx.level != 0 && fx.compile(ir(), &blocks, fn_obj, &frame) {
+    if fx.level != 0 && !fx.whole() && fx.compile(ir(), &blocks, fn_obj, &frame) {
         if trace { dump(fn_obj, ir(), "fx") }
     }
     if fx.level >= 2 && !fx.emitted { noteCalls() }
     if !fx.emitted { irgen.emitFunction(fn_obj, ir(), blocks, frame) }
     discard(fn_obj)
     return true
+}
+
+// The fast back end with its own machine code and its own inliner
+// (fx.whole): a function's body is lowered once, its calls as calls, and
+// what the early passes make of it is kept, for its callers and for its
+// own code. False: nothing was emitted, the old way makes the function
+// whole, lowered anew with the front end's inliner.
+fn genWhole(fn_obj: usize) -> bool {
+    const state = fx.stateOf(fn_obj)
+    fx.emitted = false
+    if state == FX_BODY {
+        if !fx.compileKept(fn_obj) { return false }
+        loweredCount += 1
+        return true
+    }
+    if state == fx.REFUSED { return false }
+    const f = ast.obj(fn_obj)
+    const size = f.*.stackSize
+    const mark = base.scratchMark()
+    const saved = savedPlaces(fn_obj)
+    inlineRefused = true
+    const lowered = lower(fn_obj, true)
+    inlineRefused = false
+    var made = false
+    if lowered {
+        // (A body worth a caller's while, as summarizeFunction has it.)
+        const keep = state == FX_NONE && takesBody(fn_obj) && inlineCost(f.*.body, SUMMARY_COST) <= SUMMARY_COST
+        made = fx.compileOnce(ir(), fn_obj, @intCast(usize, f.*.stackSize), keep)
+        if made {
+            loweredCount += 1
+            loweredInstructions += @intCast(u64, lir.instCount(ir()))
+        }
+        discard(fn_obj)
+    }
+    if !made {
+        restorePlaces(fn_obj, saved)
+        f.*.stackSize = size
+    }
+    base.releaseScratch(mark)
+    return made
 }
 
 // MLX_FX=2: the functions the function's direct calls call are reached
@@ -4447,6 +4496,7 @@ fn discard(fn_obj: usize) -> void {
 // The nodes of a body beyond which it is not prepared (the back end
 // measures what it keeps itself, by its own size).
 const SUMMARY_COST: usize = 400
+const SUMMARY_ONCE_COST: usize = 1500
 const SUMMARY_DEPTH: usize = 40
 
 // The definition whose body the direct call `n` may get (0: none).
@@ -4456,16 +4506,21 @@ fn summaryTarget(n: usize) -> usize {
     const o = ast.functionTarget(ast.node(callee).*.variable)
     const d = ast.obj(o).*.definition
     if d == 0 { return 0 }
+    return if takesBody(d) { d } else { 0 }
+}
+
+// Whether the function's body may stand in a caller.
+fn takesBody(d: usize) -> bool {
     const f = ast.obj(d)
-    if !f.*.isDefinition || f.*.body == 0 || !f.*.isFunction || f.*.isNoinline { return 0 }
-    if f.*.vaArea != 0 || f.*.entryOf != 0 || f.*.name == names.D_MAIN { return 0 }
-    return d
+    if !f.*.isDefinition || f.*.body == 0 || !f.*.isFunction || fx.staysCall(d) { return false }
+    return f.*.vaArea == 0 && f.*.entryOf == 0 && f.*.name != names.D_MAIN
 }
 
 fn summarizeFunction(d: usize, depth: usize) -> void {
     fx.setState(d, FX_BUSY)
     const f = ast.obj(d)
-    const bound = if f.*.isAlwaysInline { INLINE_ALWAYS_COST } else { SUMMARY_COST }
+    // (The one name of a function: its caller takes nearly any size.)
+    const bound = if fx.whole() && fx.namedOnce(d) { SUMMARY_ONCE_COST } else if f.*.asks & ast.ASKS_INLINE != 0 { INLINE_ALWAYS_COST } else { SUMMARY_COST }
     if depth >= SUMMARY_DEPTH || inlineCost(f.*.body, bound) > bound {
         fx.setState(d, FX_OPAQUE)
         return
@@ -4483,7 +4538,10 @@ fn summarizeFunction(d: usize, depth: usize) -> void {
         saved = savedPlaces(d)
         const named = genstmt.assignOffsets(d)
     }
-    if lower(d, true) {
+    inlineRefused = fx.whole()
+    const lowered = lower(d, true)
+    inlineRefused = false
+    if lowered {
         fx.summarize(ir(), d, @intCast(usize, ast.obj(d).*.stackSize))
         discard(d)
     } else {
@@ -4548,6 +4606,7 @@ fn restorePlaces(d: usize, saved: usize) -> void {
 const FX_NONE: u8 = 0
 const FX_BUSY: u8 = 1
 const FX_OPAQUE: u8 = 2
+const FX_BODY: u8 = 3
 
 fn summarizeCallees(n: usize, depth: usize) -> void {
     if n == 0 { return }
@@ -4589,10 +4648,13 @@ fn summarizeCallees(n: usize, depth: usize) -> void {
 pub fn prepareCallees(fn_obj: usize) -> void {
     if fx.level < 2 || backend != BACKEND_LIR { return }
     const state = fx.stateOf(fn_obj)
+    // (Prepared with its callees already, or the old way's.)
+    if fx.whole() && (state == FX_BODY || state == fx.REFUSED) { return }
     // (Its own calls of itself are no sites.)
     if state == FX_NONE { fx.setState(fn_obj, FX_BUSY) }
     summarizeCallees(ast.obj(fn_obj).*.body, 0)
-    if state == FX_NONE { fx.setState(fn_obj, FX_OPAQUE) }
+    // (With `whole` the function's own body is kept by genWhole.)
+    if state == FX_NONE { fx.setState(fn_obj, if fx.whole() { FX_NONE } else { FX_OPAQUE }) }
 }
 
 // --- prefix snapshot state (tools/cc_snapshot_state.py writes this) ---

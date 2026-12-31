@@ -28,6 +28,10 @@ tested on whole programs from the first day.
   `compiler/cc/ir.mlx`, after the places are promoted and before
   `irgen.emitFunction`): a function the fast back end takes is replaced
   by its exported form; a function it refuses stays as it was.
+  With `MLX_FX=2 MLX_FX_BACKEND=x86` (`fx.whole`) mlx-cc's own inliner
+  stands aside and every function is lowered once, its calls as calls
+  (see "The inliner"); only a function the importer refuses is lowered
+  again, with the old inliner, for the old back end.
 - **mlx4** (`compiler/selfhost/backend/fx/count.mlx`, called from
   `compiler/selfhost/driver/pipeline.mlx` before `optimize.run`): every
   function goes through the importer and the passes and is counted;
@@ -152,9 +156,52 @@ Built:
   every value). No 32-bit forms yet: the interpreter and the exporter
   take none.
 
+- `passes/halves.mlx`: a word that is two halves put together (a small
+  structure passed or returned by value) and only taken apart again:
+  a load of eight bytes read by halves is two loads of four, a store of
+  two halves is two stores, a phi of such words is two phis (of floats
+  where both ends are floats). A word something reads whole stays.
+- `passes/inline.mlx`: see "The inliner".
+
 `pcopy.mlx` orders a set of moves that happen at once (phis at an edge,
 arguments of a call) into moves one after another, with a scratch place
 or by exchanges.
+
+## The inliner
+
+`MLX_FX=2`. A callee is prepared when the first caller that names it is
+made: lowered, taken through the early passes (its own calls inlined
+first, so bodies come bottom up), and kept as one compact piece
+(`summary.mlx`; dead objects and the blocks' order are left out) with a
+description: its size, whether it is a leaf, how it uses each
+parameter. A syntax tree beyond a bound of nodes is not prepared at
+all. With `fx.whole` the kept body is also what the function's own code
+is made from (`driver.compileKept`), so no function is lowered or taken
+through the early passes twice; a body no caller can take any more is
+given back.
+
+`passes/inline.mlx` visits the calls by blocks, hot ones first, and
+puts the body in place of the call when its size (operations by
+weight; a call counts two and its arguments) is within the site's limit:
+
+- a site on a way that ends in a trap or behind an unlikely branch is
+  cold: only a body no larger than the call itself is taken;
+- an `always_inline` function (also when only the member's or the
+  template's declaration says so) is taken up to a very large size;
+- a function the unit names once, a static one, a member of an unnamed
+  namespace or a lambda's body, is taken nearly always: the call is all
+  there is of it;
+- otherwise a base, more for a function declared inline and for a site
+  in a loop, and on top a bonus for each argument that is a constant or
+  the address of a local the body branches on or reads through, for the
+  words passed on the stack, and for a leaf.
+
+The caller grows to a bound, whatever its sites say. Arguments and
+results of any class are matched: narrow integers get the extension the
+callee expects, structs in registers their words, structs in memory an
+object of the caller, a result nothing reads is dropped.
+`MLX_FX_DUMP=TEXT:sites` lists every site with the callee, its size, the
+limit and what was decided.
 
 ## The interpreter
 

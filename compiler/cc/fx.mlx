@@ -150,7 +150,7 @@ pub fn setState(o: usize, state: u8) -> void {
 fn summary(context: *anyopaque, sym_client: usize, out: *client.Summary) -> u8 {
     const state = stateOf(sym_client)
     if state == client.SUMMARY_BODY { out.* = sumAt(bodySums, bodySlot(bodyObjects, bodyCapacity, sym_client)).* }
-    return state
+    return if state == REFUSED { client.SUMMARY_OPAQUE } else { state }
 }
 
 // The function objects of the LIR symbols of the function being
@@ -372,6 +372,26 @@ fn flush() -> void {
     }
 }
 
+// Whether no call of the function takes its body (noinline, a weak
+// symbol another file's may stand for).
+pub fn staysCall(o: usize) -> bool { return ast.obj(o).*.isNoinline || ast.obj(o).*.asks & ast.ASKS_CALL != 0 }
+
+// Whether one expression of the unit names the function and nothing else
+// can: a static function, a member of an unnamed namespace, a lambda's
+// body (their names are the unit's own).
+pub fn namedOnce(o: usize) -> bool {
+    const f = ast.obj(o)
+    if f.*.namedTimes != 1 || f.*.isKept || f.*.isUsed || f.*.isVirtual || f.*.isConstructor || f.*.isDestructor { return false }
+    if f.*.isStatic { return true }
+    const text = base.nameOf(f.*.name)
+    var at: usize = 0
+    while at + 8 < text.length {
+        if text[at] == 95 && text[at + 1] == 95 && (base.same(text[at..at + 8], "__lambda") || (at >= 7 && base.same(text[at - 7..at + 3], "_GLOBAL__N"))) { return true }
+        at += 1
+    }
+    return false
+}
+
 fn fill(input: *client.FunctionInput, program: *lir.Lir, fn_obj: usize, frame: usize) -> void {
     input.*.lir = program
     input.*.first = 0
@@ -382,9 +402,9 @@ fn fill(input: *client.FunctionInput, program: *lir.Lir, fn_obj: usize, frame: u
     input.*.flags = 0
     input.*.frame = frame
     const f = ast.obj(fn_obj)
-    if f.*.isNoinline { input.*.flags |= client.IN_NOINLINE }
-    if f.*.isAlwaysInline { input.*.flags |= client.IN_ALWAYS }
+    if staysCall(fn_obj) { input.*.flags |= client.IN_NOINLINE } else if f.*.asks & ast.ASKS_INLINE != 0 { input.*.flags |= client.IN_ALWAYS }
     if f.*.isInline { input.*.flags |= client.IN_INLINE_DECLARED }
+    if namedOnce(fn_obj) { input.*.flags |= client.IN_ONCE }
     unsafe {
         input.*.symClients = @ptrFromInt([*]const usize, if symCount != 0 { symObjects } else { @intFromPtr(&ready) })
         input.*.hints = @ptrFromInt([*]const client.FrameHint, @intFromPtr(&ready))
@@ -421,6 +441,66 @@ pub fn compile(program: *lir.Lir, block_count: *usize, fn_obj: usize, frame: *us
     return !emitted
 }
 
+// Whether the fast back end makes the functions' code by itself with its
+// own inliner: then the front end's inliner (ir.mlx's inlineCall) stands
+// aside, but for the bodies the fast back end does not take.
+pub fn whole() -> bool { return level >= 2 && !backendLir }
+
+// A state of ours beside client.SUMMARY_*: the fast back end does not
+// take the function (an asm block, a type it does not have): the old
+// way, with the front end's own inliner. The back end hears "none".
+pub const REFUSED: u8 = 4
+
+// The function `fn_obj` whose LIR is `program`, once (driver.compileOnce,
+// `whole` only): its body kept for its callers with `keep`, and its
+// code. False: nothing was emitted, the old way makes it.
+pub fn compileOnce(program: *lir.Lir, fn_obj: usize, frame: usize, keep: bool) -> bool {
+    emitted = false
+    if !ready { begin() }
+    session.config.encoder = @intFromPtr(x86.enc())
+    var input: client.FunctionInput = undefined
+    fill(&input, program, fn_obj, frame)
+    var sum: client.Summary = undefined
+    const status = driver.compileOnce(&session, &input, keep, &sum)
+    flush()
+    if status == driver.FATAL { failed() }
+    fir.trim(&session)
+    if sum.body != 0 {
+        keepSum(fn_obj, &sum)
+    } else if stateOf(fn_obj) == client.SUMMARY_NONE {
+        setState(fn_obj, if status == driver.REFUSED { REFUSED } else { client.SUMMARY_OPAQUE })
+    }
+    emitted = status == driver.EMITTED
+    return emitted
+}
+
+// The code of the function `fn_obj` from its kept body (stateOf says
+// SUMMARY_BODY). False: as compileOnce.
+pub fn compileKept(fn_obj: usize) -> bool {
+    session.config.encoder = @intFromPtr(x86.enc())
+    const sum = sumAt(bodySums, bodySlot(bodyObjects, bodyCapacity, fn_obj))
+    const status = driver.compileKept(&session, sum.*.body)
+    flush()
+    if status == driver.FATAL { failed() }
+    fir.trim(&session)
+    // (Too large for any caller: the code was all it was kept for.)
+    if sum.*.size > KEEP_FOR_CALLERS && sum.*.flags & client.S_ALWAYS == 0 {
+        driver.forget(&session, sum.*.body)
+        setState(fn_obj, client.SUMMARY_OPAQUE)
+    }
+    emitted = status == driver.EMITTED
+    return emitted
+}
+
+// The largest body the inliner takes of a function not always_inline
+// (passes/inline.mlx's LIMIT_CAP and its bonuses are below it).
+const KEEP_FOR_CALLERS: u32 = 200
+
+fn keepSum(fn_obj: usize, sum: *const client.Summary) -> void {
+    setState(fn_obj, client.SUMMARY_BODY)
+    sumAt(bodySums, bodySlot(bodyObjects, bodyCapacity, fn_obj)).* = sum.*
+}
+
 // The function `fn_obj`, lowered to `program` only for this, as a body
 // for the inliner: kept, or none to be had (stateOf says which).
 pub fn summarize(program: *lir.Lir, fn_obj: usize, frame: usize) -> void {
@@ -433,11 +513,10 @@ pub fn summarize(program: *lir.Lir, fn_obj: usize, frame: usize) -> void {
     if status == driver.FATAL { failed() }
     fir.trim(&session)
     if status != driver.TAKEN {
-        setState(fn_obj, client.SUMMARY_OPAQUE)
+        setState(fn_obj, if status == driver.REFUSED { REFUSED } else { client.SUMMARY_OPAQUE })
         return
     }
-    setState(fn_obj, client.SUMMARY_BODY)
-    sumAt(bodySums, bodySlot(bodyObjects, bodyCapacity, fn_obj)).* = sum
+    keepSum(fn_obj, &sum)
 }
 
 // MLX_FX_STATS / MLX_CC_STATS: what was taken and what was refused.
