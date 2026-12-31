@@ -12,16 +12,16 @@ This page says what is built.
 ## The way through
 
 ```
-front end -> LIR -> import_lir -> Func -> passes (driver) -> export_lir -> LIR -> old back end
-                                                          \-> x86/select -> ra -> x86/emit -> object code
+front end -> LIR -> import_lir -> Func -> passes (driver) -> x86/select -> ra -> x86/emit
+                                                          \-> export_lir -> LIR -> old back end
 ```
 
-The second line is what `MLX_FX=2` with `MLX_FX_BACKEND=x86` does: the
-machine code is the fast back end's own ("The machine code" below). On
-the first line a function is imported, the passes run, and what they made
-is written back as LIR, which the old optimizer and code generator take
-as before. That is slower code; it is there so that a pass can be tested
-on whole programs without the steps behind it.
+The first line is what `MLX_FX=2` with `MLX_FX_BACKEND=x86` does: the
+machine code is the fast back end's own ("The machine code" below). The
+second line (`MLX_FX_BACKEND=lir`, mlx-cc only) is there so that a pass
+can be tested on whole C programs apart from the code generation: what
+the passes made is written back as LIR, which the old optimizer and code
+generator take as before.
 
 - **mlx-cc** (`compiler/cc/fx.mlx`, called from `genFunction` in
   `compiler/cc/ir.mlx`, after the places are promoted and before
@@ -31,18 +31,19 @@ on whole programs without the steps behind it.
   stands aside and every function is lowered once, its calls as calls
   (see "The inliner"); only a function the importer refuses is lowered
   again, with the old inliner, for the old back end.
-- **mlx4** (`compiler/selfhost/backend/fx/count.mlx`, called from
-  `compiler/selfhost/driver/pipeline.mlx` before `optimize.run`): every
-  function goes through the importer and the passes and is counted;
-  nothing is written back. The compiler's own code is the old back end's.
+- **mlx4** (`compiler/selfhost/backend/fx/seam.mlx`, called from the code
+  generator, `backend/x86_64/codegen/emitter.mlx`): every function of the
+  optimized program is offered where its label stands; `take` writes its
+  code into the program's encoder, or the old back end makes the
+  function whole. See "Mlx's functions" below.
 
 A function is refused, and counted by reason, when it holds what the
 importer does not model: an asm block (but one instruction without
 operands, `int3`, `pause`, a fence, is an opaque text, and
-`__builtin_trap()` a trap), an instruction only mlx4 makes,
-checked arithmetic, an allocation of an arena or region, a tuple that is
-no struct result, parameters beyond the registers, a call that is not of
-the C convention, or more nodes than `MLX_FX_MAX_NODES`.
+`__builtin_trap()` a trap), an allocation of an arena or region
+(mlx-cc), a tuple that is no struct result, parameters beyond the
+registers, a call that is not of the C convention (mlx-cc), or more
+nodes than `MLX_FX_MAX_NODES`.
 
 ## The IR
 
@@ -361,8 +362,10 @@ step limit gives no verdict; that is counted, never taken for "the same".
 
 ## Switches
 
-All are environment variables of mlx-cc; mlx4 reads `MLX_FX` and
-`MLX_FX_STATS` only.
+All are environment variables of mlx-cc; mlx4 reads `MLX_FX`,
+`MLX_FX_VERIFY`, `MLX_FX_SELFCHECK`, `MLX_FX_PASSES`, `MLX_FX_FUNCTION`,
+`MLX_FX_LIMIT`, `MLX_FX_PASS_LIMIT`, `MLX_FX_DUMP`, `MLX_FX_STATS`,
+`MLX_FX_RA` and `MLX_FX_CHECK`.
 
 | Variable | Meaning |
 |---|---|
@@ -593,7 +596,6 @@ has functions where the pass must act and ones where it must not. With
 `--programs` the C tests are built with `MLX_FX=2`, the verifier and the
 comparison after every pass. `mlx-fx` acts as the table-making back end.
 
-## The machine code
 ## 128-bit values
 
 A `v128` lives in an xmm register from its load to its store, over
@@ -719,7 +721,90 @@ places of the frame that lie side by side.
 Not built: reductions (a row added up), four scalars carried around a
 loop as one row, anything beyond SSE2.
 
-## Not built yet
+## Mlx's functions
+
+With `MLX_FX=1` or `2` mlx4 makes the x86-64 code of a program with the
+fast back end, function by function; aarch64 stays with the old one. A
+function of either kind calls one of the other: the convention is the
+same (the arguments in the C convention's registers, the callee keeps
+rbx, rbp, r12 and r13). What Mlx's code has that C's has not:
+
+- **Checked arithmetic**: `addt`, `subt`, `mult` give a value or trap.
+  They are numbered like pure nodes, but they stay where they are, and
+  stay when nobody reads them. `sccp` makes a plain operation of one
+  whose operands' ranges, or a branch above it (`i + 1` below `i < n`),
+  keep it from overflowing; that one may move. The trap is the old way's
+  (`ud2`, or with `--wide-overflow=report` the report's call), at the
+  function's end, and the line table names the operation's line.
+- **Results of more than one register**: `retword K` is register K of
+  what the call before it returned (the length of a slice, an error
+  union's tag, a word of a struct).
+- **The value arena**: r14 and r15 are its cursor and its end in every
+  function; the allocator gives them to nobody. `aalloc`, the mark and
+  the release write memory for the passes, so no load of what is
+  allocated goes over them.
+- **A kernel** (`Config.strictMemory`): every load and store of the
+  world stays where and as often as it is written (they are imported as
+  relaxed atomic accesses). There is no red zone, and vector registers
+  are used only where the old back end uses them.
+- **Not offered**: the entry points of a plugin or a program with its own
+  arena table (they set r14 and r15 up), exports that may be a signal's
+  handler, functions with `@asm`, the routines the back end writes itself.
+- **Refused**: a function that names an `export var` of a shared object
+  (the dynamic linker says where it is; the old way reads its GOT slot).
+
+`waits` (`passes/waits.mlx`) runs first. A plain load in a loop that
+decides whether the loop goes on, and that no part of the loop's own
+counting goes into, reads what another thread or a device writes; it
+becomes an acquiring load, which every pass leaves. `while i <
+list.length` counts: its bound is read once. A look at the processor's
+counter (`mread`) is a point no value of memory is carried over.
+
+**The inliner's bodies.** The program's functions are prepared callees
+first (`seam.prepare`): imported, the early passes, a summary
+(`summary.mlx`) with the body, what it reads and writes and whether its
+result is a value it was given. A function whose every call was copied and
+whose address nobody asks for is put off and gets no code. A function
+marked `noinline` or `blocking(K)` stays a call. `S_READS`: the function only
+reads, so a load over its call stays known; the call itself is never
+moved, joined or dropped, since it may trap and may not end.
+
+With `--wide-overflow=report` (`Config.reports`) an overflow is said and
+the program goes on with the wrapped number: no range comes from a check
+then, and each place keeps its own. An address is said once, so a check
+that was copied (a loop's condition, a function copied into another) is
+said once for each copy.
+
+**Whose code it is.** A node says which instruction of the front end's it
+comes from; one that was copied says also for which call, and that call
+may be in a copy itself (`ir.placed`, `Session.places`). The line table
+gets it (`lir.Copies`, "MLXCOPYS" in `docs/reference/formats.md`), and
+std.crash names an address by all the functions it is in: a crash report,
+the leak check's places and std.taskwatch's say with fx what they say
+without. A trap is shared by the checks of one place, so a place in two
+copies has two. Profiles (`mlx-profile`, std.live) charge a copy to the
+function whose code it is in.
+
+**Structs by value.** `sroa.mlx` takes a copied struct apart into its
+fields. A piece of a copy the program never reads need not be loaded
+(`M_PIECE`), while a load the program wrote stays.
+
+`sink` (`passes/sink.mlx`) runs last: a compare with a constant that
+several branches ask is made again in front of each, and a value read
+only on ways that run less often is made there.
+
+`tools/check_fx_mlx.sh [--all] [COMPILER]` holds this: the same bytes
+without fx, `tests/fx/mlx` (what must be copied and what must not, waits,
+fields, 24 traps), four random programs, the compiler built with fx
+compiles itself to the same bytes, and 20 tests of the suite, or with
+`--all` every one, end and print the same both ways.
+`tools/fx/random_mlx.py --run COMPILER [COUNT] [FIRST_SEED]` makes more
+random programs, of what only Mlx has: checked, wrapping and saturating
+arithmetic of every width, bounds, optionals, error unions. Every call
+gives the same number, or ends in the same trap at the same line, in all
+three overflow modes.
+
+## The machine code
 
 What `x86/select.mlx` and the steps behind it make of the finished SSA
 form. `MLX_FX_DUMP=NAME:mir`, `:ra` and `:code` show a function's

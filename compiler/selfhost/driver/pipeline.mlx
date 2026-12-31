@@ -32,7 +32,8 @@ const thread_report = @import("./thread_report.mlx")
 const thread_listing = @import("./thread_listing.mlx")
 const wait_report = @import("./wait_report.mlx")
 const region_loads = @import("../ir/region_loads.mlx")
-const fx_count = @import("../backend/fx/count.mlx")
+const fx_driver = @import("../backend/fx/driver.mlx")
+const fx_seam = @import("../backend/fx/seam.mlx")
 const encoder_module = @import("../backend/x86_64/encoder.mlx")
 const codegen_module = @import("../backend/x86_64/codegen.mlx")
 const elf64 = @import("../object/elf64.mlx")
@@ -759,22 +760,6 @@ pub const Pipeline = struct {
             lir.deinit(&ir)
             return 0
         }
-        // MLX_FX: the fast back end's importer and passes on every function
-        // as lowered, counted only (backend/fx/count.mlx); the code below
-        // is made as without it.
-        if options.fastBackend != 0 {
-            var counts: fx_count.Counts = undefined
-            fx_count.run(&ir, type_store, allocator, options.fastBackend, options.fastBackendStats, &counts)
-            reporter_module.Reporter.metric(reporter, "fx: functions seen", counts.functions)
-            reporter_module.Reporter.metric(reporter, "fx: functions the importer takes", counts.taken)
-            reporter_module.Reporter.metric(reporter, "fx: instructions seen", counts.instructions)
-            reporter_module.Reporter.metric(reporter, "fx: instructions of the functions taken", counts.instructionsTaken)
-            if counts.logLength != 0 {
-                var log: []const u8 = undefined
-                unsafe { log = counts.log[0..counts.logLength] }
-                io.writeAll(io.stderr(), log)
-            }
-        }
         reporter_module.Reporter.progress(reporter, 6, "optimize LIR")
         region_loads.typeStoreAddress = @intFromPtr(type_store)
         escape.readTypes(type_store)
@@ -909,6 +894,17 @@ pub const Pipeline = struct {
             }
             codegen_module.Codegen.reportOverflows(&codegen)
         }
+        // MLX_FX: the functions the fast back end takes are made by it.
+        var fast: fx_seam.Seam = undefined
+        const fast_runs = options.fast.level != 0
+        if fast_runs {
+            if !fx_seam.begin(&fast, &ir, type_store, allocator, &options.fast, fx_seam.Program.{ .strict = options.target == options_module.Target.x86_64_freestanding, .reports = options.wideOverflow == 2, .shared = options.shared || options.plugin }) {
+                reporter_module.Reporter.failure(diagnostic.Code.unsupported_instruction_lowering, diagnostic.Phase.codegen, "MLX_FX_PASSES names a pass the fast back end does not have")
+                Self.deinitBackend(&codegen, &encoder, &builder, &ir)
+                return 2
+            }
+            codegen_module.Codegen.useFast(&codegen, @intFromPtr(&fast))
+        }
         if options.target == options_module.Target.x86_64_freestanding {
             codegen_module.Codegen.generateFreestanding(&codegen)
         } else if options.target == options_module.Target.x86_64_brixos && !options.plugin && !options.shared {
@@ -919,6 +915,10 @@ pub const Pipeline = struct {
             codegen_module.Codegen.generateShared(&codegen)
         } else {
             codegen_module.Codegen.generateBinary(&codegen)
+        }
+        if fast_runs && !Self.fastEnds(&fast, reporter) {
+            Self.deinitBackend(&codegen, &encoder, &builder, &ir)
+            return 10
         }
         if codegen_module.Codegen.unhandled(&codegen) != lir.NONE {
             Self.internalFailure(&ir, loader, codegen_module.Codegen.unhandled(&codegen), "internal: an instruction the x86_64 back end has no code for")
@@ -1014,7 +1014,10 @@ pub const Pipeline = struct {
         }
         if wrote {
             const tasks = task_table.build(allocator, loader, &builder, &ir, &encoder)
-            wrote = tasks.0 && symbol_table.addToFile(allocator, options.outputPointer, loader, &ir, &encoder, tasks.1[0..tasks.2])
+            var copies: lir.Copies = undefined
+            copies.runCount = 0
+            if fast_runs { copies = fx_seam.copies(&fast) }
+            wrote = tasks.0 && symbol_table.addToFile(allocator, options.outputPointer, loader, &ir, &encoder, tasks.1[0..tasks.2], &copies)
         }
         Self.deinitBackend(&codegen, &encoder, &builder, &ir)
         if !wrote {
@@ -1666,6 +1669,24 @@ pub const Pipeline = struct {
 
     fn reportUnresolved(reporter: *reporter_module.Reporter, encoder: *encoder_module.Encoder) -> void {
         reporter_module.Reporter.unresolvedSymbol(reporter, encoder_module.unresolvedFixupPointer(encoder), encoder_module.unresolvedFixupLength(encoder))
+    }
+
+    // What the fast back end made and refused, and its dumps. False: one
+    // of its checks failed, the program is not written.
+    fn fastEnds(fast: *fx_seam.Seam, reporter: *reporter_module.Reporter) -> bool {
+        reporter_module.Reporter.metric(reporter, "fx: functions seen", fx_seam.statistic(fast, fx_driver.ST_SEEN))
+        reporter_module.Reporter.metric(reporter, "fx: functions taken", fx_seam.statistic(fast, fx_driver.ST_TAKEN))
+        reporter_module.Reporter.metric(reporter, "fx: functions not offered", fast.*.kept)
+        reporter_module.Reporter.metric(reporter, "fx: instructions seen", fx_seam.statistic(fast, fx_driver.ST_LIR_SEEN))
+        reporter_module.Reporter.metric(reporter, "fx: instructions of the functions taken", fx_seam.statistic(fast, fx_driver.ST_LIR_TAKEN))
+        const log = fx_seam.log(fast)
+        if log.length != 0 { io.writeAll(io.stderr(), log) }
+        if !fast.*.failed { return true }
+        io.writeAll(io.stderr(), fx_seam.message(fast))
+        io.writeAll(io.stderr(), "\n")
+        reporter_module.Reporter.failure(diagnostic.Code.unsupported_instruction_lowering, diagnostic.Phase.codegen, "internal: the fast back end made a wrong function (MLX_FX=0 compiles without it)")
+        reporter_module.Reporter.failActiveStep(reporter, 1)
+        return false
     }
 
     fn deinitBackend(codegen: *codegen_module.Codegen, encoder: *encoder_module.Encoder, builder: *lower.LirBuilder, ir: *lir.Lir) -> void {

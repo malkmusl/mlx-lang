@@ -6,6 +6,7 @@
 // A pass is a row here: its number (PASS_*), its name (MLX_FX_PASSES,
 // MLX_FX_DUMP, the statistics) and its call in `call`. A lane adds its
 // pass by filling the module the row already calls.
+const lir = @import("../../ir/lir.mlx")
 const ir = @import("./ir.mlx")
 const ops = @import("./ops.mlx")
 const cfg = @import("./cfg.mlx")
@@ -52,6 +53,8 @@ const borrow = @import("./passes/borrow.mlx")
 const vector = @import("./passes/vector.mlx")
 const floats = @import("./passes/floats.mlx")
 const copies = @import("./passes/copies.mlx")
+const waits = @import("./passes/waits.mlx")
+const sink = @import("./passes/sink.mlx")
 const switches = @import("./passes/switches.mlx")
 const ends = @import("./passes/ends.mlx")
 const inliner = @import("./passes/inline.mlx")
@@ -92,7 +95,9 @@ pub const PASS_SLP: u32 = 29
 pub const PASS_PACK: u32 = 30
 pub const PASS_FLOATS: u32 = 31
 pub const PASS_COPIES: u32 = 32
-pub const PASSES: u32 = 33
+pub const PASS_WAITS: u32 = 33
+pub const PASS_SINK: u32 = 34
+pub const PASSES: u32 = 35
 
 pub fn passName(id: u32) -> []const u8 {
     if id == PASS_CLEAN { return "clean" }
@@ -128,6 +133,8 @@ pub fn passName(id: u32) -> []const u8 {
     if id == PASS_PACK { return "pack" }
     if id == PASS_FLOATS { return "floats" }
     if id == PASS_COPIES { return "copies" }
+    if id == PASS_WAITS { return "waits" }
+    if id == PASS_SINK { return "sink" }
     return "?"
 }
 
@@ -165,6 +172,8 @@ fn call(f: *ir.Func, id: u32) -> u32 {
     if id == PASS_PACK { return vector.runEarly(f) }
     if id == PASS_FLOATS { return floats.run(f) }
     if id == PASS_COPIES { return copies.run(f) }
+    if id == PASS_WAITS { return waits.run(f) }
+    if id == PASS_SINK { return sink.run(f) }
     return 0
 }
 
@@ -189,8 +198,6 @@ pub const ST_FATAL: usize = 14
 pub const ST_LIR_IMPORTED: usize = 15
 // + importer reason.
 pub const ST_REASON: usize = 16
-// + pass: its rewrites.
-pub const ST_PASS: usize = 48
 // + LIR opcode an import stopped at.
 pub const ST_OPCODE: usize = 80
 // The fast back end's own machine code (BACKEND_X86): functions
@@ -202,6 +209,7 @@ pub const ST_EMIT_REFUSED: usize = 251
 pub const ST_MACHINE_INSTS: usize = 252
 pub const ST_CODE_BYTES: usize = 253
 pub const ST_SIMPLE: usize = 254
+pub const ST_FRAME_REFUSED: usize = 255
 pub const ST_SELECT_REASON: usize = 256
 // The register allocation by the scan: functions, intervals, splits,
 // pieces in slots, rematerializations, moves put in, slots, + why the
@@ -226,7 +234,9 @@ pub const ST_FROM_BODY: usize = 298
 pub const ST_INLINE: usize = inliner.ST_BASE
 // + fx op an export stopped at (the last: ops.OP_COUNT of them).
 pub const ST_EXPORT_OP: usize = inliner.ST_BASE + inliner.STATS
-pub const ST_COUNT: usize = ST_EXPORT_OP + @intCast(usize, ops.OP_COUNT)
+// + pass: its rewrites.
+pub const ST_PASS: usize = ST_EXPORT_OP + @intCast(usize, ops.OP_COUNT)
+pub const ST_COUNT: usize = ST_PASS + @intCast(usize, PASSES)
 
 // Whether one more rewrite may be made (MLX_FX_PASS_LIMIT): a pass asks
 // before each rewrite and stops rewriting on false. A pass that does not
@@ -527,6 +537,7 @@ pub fn early(f: *ir.Func) -> bool {
     if !runPass(f, PASS_CLEAN) { return false }
     if !runPass(f, PASS_MEM2REG) { return false }
     if !runPass(f, PASS_LIBCALLS) { return false }
+    if f.*.abi == client.ABI_MLX && !runPass(f, PASS_WAITS) { return false }
     if !runPass(f, PASS_SROA) { return false }
     if !runPass(f, PASS_FORWARD) { return false }
     if !runPass(f, PASS_MEM2REG) { return false }
@@ -550,6 +561,8 @@ pub fn early(f: *ir.Func) -> bool {
             const inlined = f.*.session.*.stats[ST_PASS + @intCast(usize, PASS_INLINE)]
             if !runPass(f, PASS_INLINE) { return false }
             if f.*.session.*.stats[ST_PASS + @intCast(usize, PASS_INLINE)] == inlined { break }
+            // (A loop that waited by calling a function reads in it now.)
+            if f.*.abi == client.ABI_MLX && !runPass(f, PASS_WAITS) { return false }
             if !runPass(f, PASS_SROA) { return false }
             if !runPass(f, PASS_FORWARD) { return false }
             if !runPass(f, PASS_MEM2REG) { return false }
@@ -680,6 +693,7 @@ pub fn late(f: *ir.Func) -> bool {
     }
     if !runPass(f, PASS_RETURNS) { return false }
     clean.returnsApart(f)
+    if level >= 2 && f.*.abi == client.ABI_MLX && !runPass(f, PASS_SINK) { return false }
     return true
 }
 
@@ -732,6 +746,7 @@ pub fn compile(s: *ir.Session, input: *const client.FunctionInput, block_count: 
         st[ST_IMPORT_REFUSED] += 1
         st[ST_REASON + @intCast(usize, reason)] += 1
         if (reason == importer.R_OPCODE || reason == importer.R_CHECKED) && s.*.refusedOpcode < 80 { st[ST_OPCODE + @intCast(usize, s.*.refusedOpcode)] += 1 }
+        sayRefused(s, input, reason)
         ir.release(s, m)
         return REFUSED
     }
@@ -773,6 +788,21 @@ pub fn compile(s: *ir.Session, input: *const client.FunctionInput, block_count: 
     }
     ir.release(s, m)
     return result
+}
+
+// MLX_FX_DUMP=all:refused: the functions the importer refuses, by name.
+fn sayRefused(s: *ir.Session, input: *const client.FunctionInput, reason: u8) -> void {
+    const c = &s.*.config
+    if c.*.dumpLength == 0 || !sameText(c.*.dumpPass, c.*.dumpPassLength, "refused") { return }
+    const label = lir.getInst(input.*.lir, input.*.first)
+    if label.opcode != lir.Opcode.label || label.arg0 == lir.NONE { return }
+    const symbol = lir.getSymbol(input.*.lir, label.arg0)
+    if !sameText(c.*.dump, c.*.dumpLength, "all") && !holds(symbol.pointer, symbol.length, c.*.dump, c.*.dumpLength) { return }
+    ir.logPut(s, symbol.pointer, symbol.length)
+    ir.logPut(s, ": ".pointer, 2)
+    const why = importer.reasonName(reason)
+    ir.logPut(s, why.pointer, why.length)
+    ir.logPut(s, "\n".pointer, 1)
 }
 
 // The machine function's text into the session's log, when MLX_FX_DUMP
@@ -854,6 +884,11 @@ fn machineCode(f: *ir.Func, s: *ir.Session) -> u8 {
     if plain & client.PLAIN_LAYOUT == 0 { layout.layOut(machine, &allocation) }
     dumpMachine(f, machine, &allocation, "code")
     frame.frame(machine, &allocation)
+    s.*.machineFrame = frame.savedBytes(machine) + frame.clientBytes(f) + allocation.slotBytes + machine.*.outgoingBytes
+    if s.*.config.frameLimit != 0 && s.*.machineFrame > s.*.config.frameLimit {
+        st[ST_FRAME_REFUSED] += 1
+        return REFUSED
+    }
     const before = emit.position(s.*.config.encoder)
     const emitted = emit.emit(machine, &allocation, s.*.config.encoder, &s.*.client)
     if emitted == emit.REFUSED {
@@ -881,7 +916,7 @@ fn noteCalled(f: *ir.Func) -> void {
             while at != NONE32 {
                 if f.*.nodes[at].op == ops.CALL && f.*.calls[f.*.nodes[at].aux].sym != NONE32 {
                     const sym = &f.*.syms[f.*.calls[f.*.nodes[at].aux].sym]
-                    s.*.client.called(s.*.client.context, sym.*.name, @intCast(usize, sym.*.length))
+                    s.*.client.called(s.*.client.context, sym.*.name, @intCast(usize, sym.*.length), sym.*.client)
                 }
                 at = f.*.nodes[at].next
             }
@@ -1023,6 +1058,7 @@ pub fn report(s: *ir.Session) -> void {
     if s.*.config.backend == client.BACKEND_X86 {
         line(s, t, "functions emitted as machine code", st[ST_EMITTED])
         line(s, t, "functions the emitter refused", st[ST_EMIT_REFUSED])
+        if st[ST_FRAME_REFUSED] != 0 { line(s, t, "functions refused for their frame", st[ST_FRAME_REFUSED]) }
         line(s, t, "functions with the simple allocation", st[ST_SIMPLE])
         line(s, t, "functions the scan allocated", st[ST_SCAN])
         line(s, t, "scan: intervals", st[ST_SCAN_INTERVALS])

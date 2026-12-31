@@ -274,3 +274,24 @@ b3:
   v11: i64 = add v10, v7
   ret v11
 }
+func @h_order sysv (int, int, int, int) -> (int) {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = param int 2
+  v3: i64 = param int 3
+  br b2
+b1:
+  v4: i64 = const 32
+  v5: i64 = shl v2, v4
+  v6: i64 = or v5, v8
+  store.8 v0 + 0, v6 !w
+  ret v3
+b2:
+  v7: i64 = load.8 v1 + 0 !w
+  v8: i64 = zext32 v7
+  v9: i64 = zext32 v2
+  brif v3, b1, b3
+b3:
+  ret v9
+}

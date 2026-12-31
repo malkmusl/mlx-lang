@@ -431,3 +431,29 @@ b0: ; entry
   v15: i64 = add v14, v7
   ret v15
 }
+func @checked_twice mlx (int, int) -> (int) {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = addt v0, v1
+  v3: i64 = addt v1, v0
+  v4: i64 = add v0, v1
+  v5: i64 = xor v2, v3
+  v6: i64 = add v4, v5
+  ret v6
+}
+func @checked_twice_not mlx (int, int) -> (int) {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = add v0, v1
+  v3: i64 = addt v0, v1
+  v4: i64 = addt.4 v0, v1
+  v5: i64 = subt v0, v1
+  v6: i64 = subt v1, v0
+  v7: i64 = xor v2, v3
+  v8: i64 = xor v4, v5
+  v9: i64 = xor v6, v7
+  v10: i64 = add v8, v9
+  ret v10
+}
