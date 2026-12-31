@@ -137,6 +137,8 @@ int main() {
         for (size_t i = 1; i < sorted.size(); i++) for (size_t k = i; k > 0 && sorted[k] < sorted[k - 1]; k--) std::swap(sorted[k], sorted[k - 1]);
         std::sort(s.begin(), s.end()); CHECK(s == sorted);
         s = v; std::stable_sort(s.begin(), s.end()); CHECK(s == sorted);
+        s = v; std::sort(s.rbegin(), s.rend()); std::reverse(s.begin(), s.end()); CHECK(s == sorted);
+        s = v; std::stable_sort(s.rbegin(), s.rend()); std::reverse(s.begin(), s.end()); CHECK(s == sorted);
         for (int m = 0; m <= n; m += 1 + n / 7) {
             s = v; std::partial_sort(s.begin(), s.begin() + m, s.end()); CHECK(std::equal(s.begin(), s.begin() + m, sorted.begin())); std::sort(s.begin(), s.end()); CHECK(s == sorted);
             s = v; std::nth_element(s.begin(), s.begin() + m, s.end());

@@ -78,10 +78,15 @@ driver for linking C++ objects. The headers are the compiler's, under
 ## Not there
 
 A short string held in the object itself (every `std::string` has a
-block of the heap: 15 ns against 2 of libstdc++'s); exceptions (`std::string::at` out of range aborts); formatting
-flags beyond the precision (`setw`, `hex`, `fixed`); file and string
-streams; wide strings; `std::abs(long long)` and the other `long long`
-overloads (`long long` is `long` to mlx-cc).
+block of the heap: 15 ns against 2 of libstdc++'s); the library's own exceptions (`std::string::at` out of
+range aborts), and what the standard promises when one of a program's
+own (`-fexceptions`) comes from an element: a vector that grows moves its
+elements and does not take them back when a copy or a move throws (a
+sort that is thrown out of leaves its elements usable and nothing behind:
+`compiler/cc/tests/cpp/sortsthatthrow.cpp`); a vector's elements at more
+than 16 bytes' alignment on another C library (`--host-libc`; mlxlibc's
+malloc aligns them); node handles (`extract`); `std::stoll`;
+`partial_sort_copy`.
 
 ## Speed
 
