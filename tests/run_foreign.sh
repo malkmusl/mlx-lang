@@ -157,8 +157,8 @@ if ! command -v python3 > /dev/null; then
     echo "skip plugin_own_arena (no python3)"
 elif output=$("$compiler" --quiet --plugin --stack-arena --report=frames tests/support/plugin_own_arena.mlx -o "$work/libownarena.so" 2>&1); then
     made=$(grep -o 'plugin_own_arena.mlx:[0-9]*:[a-z_]*' <<< "$output" | sed 's/.*://' | sort | tr '\n' ' ')
-    if [[ "$made" == "needs_deep needs_pointer needs_recursion needs_register needs_value " ]] && python3 - "$work/libownarena.so" > "$work/output" 2>&1 <<'PY'
-import ctypes, sys, threading
+    if [[ "$made" == "needs_deep needs_end needs_pointer needs_recursion needs_register needs_value " ]] && python3 - "$work/libownarena.so" > "$work/output" 2>&1 <<'PY'
+import ctypes, os, sys, threading
 library = ctypes.CDLL(sys.argv[1])
 def function(name, *arguments):
     made = getattr(library, name)
@@ -195,6 +195,11 @@ threads = [threading.Thread(target=work) for _ in range(4)]
 for thread in threads: thread.start()
 for thread in threads: thread.join()
 assert not failures, failures[:3]
+child = os.fork()
+if child == 0:
+    function('needs_end')(5)
+    os._exit(1)
+assert os.waitpid(child, 0)[1] == 20 << 8, 'needs_end'
 PY
     then
         echo "ok   --plugin: an export makes an arena when it needs one, and only then"
