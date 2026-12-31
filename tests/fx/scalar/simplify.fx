@@ -187,3 +187,34 @@ b0: ; entry
   v12: i64 = add v11, v8
   ret v12
 }
+func @low_of_word sysv (int, int, int, int) -> (int) {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = param int 2
+  v3: i64 = param int 3
+  v4: i64 = const 32
+  v5: i64 = zext32 v0
+  v6: i64 = shl v1, v4
+  v7: i64 = or v5, v6
+  v8: i64 = zext32 v2
+  v9: i64 = shl v3, v4
+  v10: i64 = or v9, v8
+  v11: i64 = sub v7, v10
+  v12: i64 = sext32 v11
+  ret v12
+}
+func @low_of_other sysv (int, int, int, int) -> (int) {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = param int 2
+  v3: i64 = param int 3
+  v4: i64 = const 31
+  v5: i64 = zext32 v0
+  v6: i64 = shl v1, v4
+  v7: i64 = or v5, v6
+  v8: i64 = sub v7, v2
+  v9: i64 = sext32 v8
+  ret v9
+}

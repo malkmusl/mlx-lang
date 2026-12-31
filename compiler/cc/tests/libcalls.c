@@ -42,8 +42,9 @@ __attribute__((noinline)) static int kept(char *s) { char c = s[0]; size_t n = s
 __attribute__((noinline)) static int tables(int i) { return table[5] * 100 + table[i] + words[1][2]; }
 __attribute__((noinline)) static void ends(int *p) { if (!p) { printf("no place\n"); exit(7); } printf("%d\n", *p); }
 
-int main(int argc, char **argv) {
-    int seed = argc * 40;
+int main(void) {
+    volatile int forty = 40;
+    int seed = forty;
     COPIES(1); COPIES(2); COPIES(3); COPIES(4); COPIES(5); COPIES(6); COPIES(7); COPIES(8); COPIES(9);
     COPIES(12); COPIES(15); COPIES(16); COPIES(17); COPIES(23); COPIES(24); COPIES(31); COPIES(32); COPIES(33); COPIES(40);
     memcpy(place, place + 1, 0); memmove(place, place + 1, 0); memset(place, 1, 0); printf("%d\n", memcmp(place, place + 1, 0));

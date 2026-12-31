@@ -9,7 +9,9 @@
 // known on an edge:
 //
 //   - a phi of the block is its operand for the edge, and a compare or
-//     an extension of constants folds;
+//     an extension of constants folds; of an operand that is no constant
+//     the bits that are known may be enough (`bitsAt`: a flag beside a
+//     number in one word, as a small struct is returned);
 //   - the branches on the way to the edge: up the dominators, from
 //     every block with one way in, what the branch it hangs on said
 //     (the same condition; x p y about the same two values; x p k about
@@ -56,6 +58,8 @@ const BLOCKS: u32 = 8192
 const ASKED: u32 = 3
 // Branches asked per edge.
 const CLIMB: u32 = 24
+// How deep bitsAt looks into a value.
+const BITS_DEPTH: u32 = 5
 
 const Thread = struct {
     f: *ir.Func
@@ -233,6 +237,64 @@ fn onEdge(f: *ir.Func, b: u32, k: u32, value: u32, bits: *u64, out: *u32, depth:
     return false
 }
 
+// The bits of `value` that are 0 whenever block b is entered by its edge
+// k, and in `ones` those that are 1. (b NONE32: whenever the value is
+// there; an operand of a phi of b is a value of before.)
+fn bitsAt(f: *ir.Func, b: u32, k: u32, value: u32, depth: u32, ones: *u64) -> u64 {
+    const v = ir.resolve(f, value)
+    const n = &f.*.nodes[v]
+    ones.* = 0
+    if n.*.ty != ops.T_I64 { return 0 }
+    if n.*.op == ops.CONST {
+        ones.* = ir.constBits(f, v)
+        return ~ones.*
+    }
+    if n.*.op == ops.PHI && n.*.block == b { return bitsAt(f, NONE32, 0, ir.phiArg(f, v, k), depth, ones) }
+    if depth == 0 { return 0 }
+    const op = n.*.op
+    var left: u64 = 0
+    var right: u64 = 0
+    const wide = simplify.extensionBits(op)
+    if wide != 0 {
+        const zeros = bitsAt(f, b, k, n.*.a, depth - 1, &left)
+        const mask = simplify.lowMask(wide)
+        if simplify.isSignExtension(op) {
+            const sign = @intCast(u64, 1) << @intCast(u6, wide - 1)
+            ones.* = (left & mask) | (if left & sign != 0 { ~mask } else { 0 })
+            return (zeros & mask) | (if zeros & sign != 0 { ~mask } else { 0 })
+        }
+        ones.* = left & mask
+        return zeros | ~mask
+    }
+    if op == ops.AND || op == ops.OR || op == ops.XOR {
+        const x = bitsAt(f, b, k, n.*.a, depth - 1, &left)
+        const y = bitsAt(f, b, k, n.*.b, depth - 1, &right)
+        if op == ops.AND {
+            ones.* = left & right
+            return x | y
+        }
+        if op == ops.OR {
+            ones.* = left | right
+            return x & y
+        }
+        ones.* = (left & y) | (x & right)
+        return (x & y) | (left & right)
+    }
+    if op == ops.SHL || op == ops.SHR {
+        const by = ir.resolve(f, n.*.b)
+        if !simplify.isConst(f, by) || ir.constBits(f, by) > 63 { return 0 }
+        const count = @intCast(u6, ir.constBits(f, by))
+        const zeros = bitsAt(f, b, k, n.*.a, depth - 1, &left)
+        if op == ops.SHL {
+            ones.* = left << count
+            return ~(~zeros << count)
+        }
+        ones.* = left >> count
+        return ~(~zeros >> count)
+    }
+    return simplify.knownZero(f, v, depth)
+}
+
 // The way block b's branch takes when it is entered by its edge k: 0 the
 // true one, 1 the false one, 2 not known.
 fn wayOf(t: *Thread, b: u32, k: u32) -> u32 {
@@ -241,6 +303,19 @@ fn wayOf(t: *Thread, b: u32, k: u32) -> u32 {
     var bits: u64 = 0
     var v: u32 = NONE32
     if onEdge(f, b, k, cond, &bits, &v, 3) { return if bits != 0 { 0 } else { 1 } }
+    if f.*.nodes[cond].block == b && f.*.nodes[cond].ty == ops.T_I64 {
+        const zeros = bitsAt(f, b, k, cond, BITS_DEPTH, &bits)
+        if bits != 0 { return 0 }
+        if zeros == 0xFFFFFFFFFFFFFFFF { return 1 }
+        const n = &f.*.nodes[cond]
+        if n.*.op == ops.ICMP && (n.*.flags == ops.P_EQ || n.*.flags == ops.P_NE) {
+            // (A bit that is 1 on one side and 0 on the other.)
+            var other: u64 = 0
+            const x = bitsAt(f, b, k, n.*.a, BITS_DEPTH, &bits)
+            const y = bitsAt(f, b, k, n.*.b, BITS_DEPTH, &other)
+            if (bits & y) | (x & other) != 0 { return if n.*.flags == ops.P_NE { 0 } else { 1 } }
+        }
+    }
     const from = ir.predBlock(f, b, k)
     if from >= t.*.blocks && f.*.blocks[from].predCount != 1 { return 2 }
     var q: Relation = undefined

@@ -350,3 +350,117 @@ b4:
 b5:
   ret v6
 }
+func @flag_beside sysv (int, int) -> (int) {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = const 0
+  brif v0, b1, b2
+b1:
+  v3: i64 = load.4 v1 + 0 !w
+  v4: i64 = const 4294967296
+  v5: i64 = or v3, v4
+  br b2
+b2:
+  v6: i64 = phi [b0.1: v2] [b1: v5]
+  v7: i64 = zext32 v6
+  v8: i64 = const 32
+  v9: i64 = shr v6, v8
+  brif v9, b3, b4
+b3:
+  v10: i64 = add v7, v1
+  ret v10
+b4:
+  ret v1
+}
+func @flag_unknown sysv (int, int) -> (int) {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = const 3
+  brif v0, b1, b2
+b1:
+  v3: i64 = load.8 v1 + 0 !w
+  v4: i64 = const 1
+  v5: i64 = or v3, v4
+  br b2
+b2:
+  v6: i64 = phi [b0.1: v2] [b1: v5]
+  v7: i64 = zext32 v6
+  v8: i64 = const 32
+  v9: i64 = shr v6, v8
+  brif v9, b3, b4
+b3:
+  v10: i64 = add v7, v1
+  ret v10
+b4:
+  ret v1
+}
+func @flag_compared sysv (int, int) -> (int) {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = const 8
+  brif v0, b1, b2
+b1:
+  v3: i64 = load.4 v1 + 0 !w
+  v4: i64 = const 6
+  v5: i64 = or v3, v4
+  br b2
+b2:
+  v6: i64 = phi [b0.1: v2] [b1: v5]
+  v7: i64 = const 7
+  v8: i64 = and v6, v7
+  v9: i64 = const 5
+  v10: i64 = icmp.eq v8, v9
+  brif v10, b3, b4
+b3:
+  v11: i64 = add v6, v1
+  ret v11
+b4:
+  ret v6
+}
+func @flag_signed sysv (int, int) -> (int) {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = const 1
+  brif v0, b1, b2
+b1:
+  v3: i64 = load.4 v1 + 0 !w
+  v4: i64 = const 2147483648
+  v5: i64 = or v3, v4
+  br b2
+b2:
+  v6: i64 = phi [b0.1: v2] [b1: v5]
+  v7: i64 = sext32 v6
+  v8: i64 = const 40
+  v9: i64 = shr v7, v8
+  brif v9, b3, b4
+b3:
+  v11: i64 = add v6, v1
+  ret v11
+b4:
+  ret v6
+}
+func @flag_round sysv (int, int) -> (int) {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = const 0
+  v3: i64 = const 1
+  br b1
+b1:
+  v4: i64 = phi [b0: v2] [b2: v9]
+  v5: i64 = phi [b0: v0] [b2: v6]
+  v6: i64 = shr v5, v3
+  v7: i64 = or v4, v3
+  v8: i64 = and v4, v3
+  brif v8, b3, b2
+b2:
+  v9: i64 = add v7, v5
+  v10: i64 = icmp.ult v9, v1
+  brif v10, b1, b3
+b3:
+  ret v5
+}
