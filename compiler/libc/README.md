@@ -150,7 +150,8 @@ and where it goes.
   with their `__isoc99_`, `__isoc23_` and `_chk` names, `perror`,
   `tmpfile`, `popen`/`pclose` (`/bin/sh -c`, the child waited for by its
   stream), `%Lf` (a long double printed exactly within double's exponent
-  range, as the nearest double beyond), glibc's `stdio_ext.h`
+  range, as the nearest double beyond; `%La` its own 16 digits anywhere),
+  glibc's `stdio_ext.h`
   (`__fpending`, `__freading`, ...).
 - **`unistd.mlx`**, **`misc.mlx`**: the system call wrappers (`open`,
   `read`, `write`, `stat`, `mmap`, `ioctl`, `poll`, `epoll`, sockets,
@@ -235,8 +236,8 @@ and where it goes.
   gets the new module's image on first use), RELRO, constructors and
   destructors, `setjmp`/`longjmp` and `strtold` (which returns on the x87
   stack the 64-bit significand `stdlib.mlx` reads with `extended.mlx`,
-  decimal and hexadecimal, rounded as glibc rounds) as machine code in a
-  page of their own, the long double functions of libm in another,
+  decimal and hexadecimal, rounded once, `ERANGE` as glibc's) as machine
+  code in a page of their own, the long double functions of libm in another,
   and the names glibc gives twice (`__environ`, `__progname`, `error`,
   `__timezone`, `__tzname`, a large-file `foo64` as `foo`). A `dlopen`
   without `RTLD_NOW` binds a function nobody defines to a stub that says
@@ -288,16 +289,16 @@ glibc's (the test names them).
 
 
 `tools/mlxlibc_check.py` calls the same functions through ctypes in
-libmlxc and in glibc and compares the answers (15 800 comparisons: strings,
+libmlxc and in glibc and compares the answers (23 600 comparisons: strings,
 ctype, malloc, stdlib, unistd, signals, printf with every conversion and
 flag, stdio on files, time, pthread). Threads mlxlibc starts have mlxlibc's
 block behind the thread pointer, not glibc's, so Python never runs in them:
 their bodies are the library's own exports, while Python's threads (glibc
 threads, foreign to mlxlibc) take its mutexes and condition variables.
 `tools/mlxlibc_check.c` is the C side: linked against libmlxc and against
-glibc, the two programs print the same 121 lines; the glibc-linked one run
+glibc, the two programs print the same 153 lines; the glibc-linked one run
 under `libmlxc.so.1` as loader (no glibc in the process) prints the same
-130 lines as under glibc, the dlfcn section on an Mlx plugin and the
+162 lines as under glibc, the dlfcn section on an Mlx plugin and the
 program's `__thread` variables included; linked with libmlxc as its
 `PT_INTERP` it runs on its own; the system's echo, env, cat and sh run
 under the loader; and a C program crashing under it (a store through
@@ -358,7 +359,12 @@ middles between two doubles written out in full, texts around the ends of
 the range, whole numbers and short decimals (hexadecimal texts are held to
 the processor's rounding: glibc's `strtod` loses a bit of some below the
 normal numbers). `check_mlxlibc.sh` runs a few
-million of them, `text LIBMLXC COUNT SEED` as many as one likes.
+million of them, `text LIBMLXC COUNT SEED` as many as one likes. Long
+doubles are read by way of `sscanf` there; `tests/longs.c` calls `strtold`
+itself, which only a program under the loader can. (A long double is
+right also for the middle between two written out in full, to 800 digits
+and from 10^-1200 to 10^400; beyond that a text of more than 57 digits
+nearer to a middle than those tell may be rounded to its other side.)
 
 Nanoseconds a call (`tests/bench.c`, and texts like those a page or a
 table holds):
@@ -368,6 +374,7 @@ table holds):
 | `strtod` of 17 digits | 1927 | 27 | 78 |
 | `strtod` of 40 digits | 4421 | 38 | 132 |
 | `strtod` of a subnormal number | 103289 | 38 | 123 |
+| `strtold` of 15 digits, of `1e4000` | 5485, 564701 | 281, 9664 | 79, 5509 |
 | `strtol`, `atoi` | 32, 23 | 12, 12 | 13, 14 |
 | `snprintf` `%d` | 157 | 32 | 30 |
 | `snprintf` `%g` | 1292 | 70 | 142 |

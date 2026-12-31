@@ -102,6 +102,20 @@ static void hexadecimal(char *t, unsigned long bits, int zeros, unsigned long ta
     *o_errno() = 0; float g = o_strtof(t, &e1); n2 = *o_errno(); checks++;
     if (f != g || n1 != n2 || *e1) { snprintf(a, 80, "%a to %d errno %d", g, (int)(e1 - t), n2); snprintf(b, 80, "%a errno %d", f, n1); bad("strtof", t, a, b); }
 }
+// A long double by way of scanf.
+static void longNumber(const char *t) {
+    long double l1 = 0, l2 = 0; char p[80], q[80]; errno = 0; int m = sscanf(t, "%Lf", &l1), n1 = errno; *o_errno() = 0; int n = o_sscanf(t, "%Lf", &l2), n2 = *o_errno(); checks++;
+    if (m != n || n1 != n2 || memcmp(&l1, &l2, 10)) { snprintf(p, 80, "%La errno %d", l2, n2); snprintf(q, 80, "%La errno %d", l1, n1); bad("sscanf %Lf", t, p, q); }
+}
+// (m + 1/2) 2^e written out, as digits with a point or with an exponent.
+static void middle(char *t, u64 m, int e, int plain) {
+    static unsigned part[200]; int parts = 0, down = 1 - e; unsigned __int128 w = (unsigned __int128)m * 2 + 1;
+    for (; w; w /= 1000000000) part[parts++] = w % 1000000000;
+    for (int k = down < 0 ? -down : down; k; k--) { u64 carry = 0; for (int i = 0; i < parts; i++) { carry += part[i] * (down < 0 ? 2ull : 5ull); part[i] = carry % 1000000000; carry /= 1000000000; } if (carry) part[parts++] = carry; }
+    int n = sprintf(t, "%u", part[parts - 1]); for (int i = parts - 2; i >= 0; i--) n += sprintf(t + n, "%09u", part[i]);
+    if (down < 0) return;
+    if (plain && n > down) { memmove(t + n - down + 1, t + n - down, down + 1); t[n - down] = '.'; } else { memmove(t + 2, t + 1, n); t[1] = '.'; char u[1300]; strcpy(u, t); sprintf(t, "%se%d", u, n - 1 - down); }
+}
 static void numbers(long count) {
     static char t[2000], u[4000];
     for (long i = 0; i < count; i++) {
@@ -121,8 +135,11 @@ static void numbers(long count) {
         if (i % 32 == 0) {
             at = 1; t[0] = '1' + below(9); t[at++] = '.'; for (int k = below(30); k >= 0; k--) t[at++] = '0' + below(10);
             sprintf(t + at, "e%d", below(4) ? below(2) ? (int)below(24) - 4954 : (int)below(120) - 60 : (int)below(9900) - 4950);
-            long double l1 = 0, l2 = 0; char p[80], q[80]; sscanf(t, "%Lf", &l1); o_sscanf(t, "%Lf", &l2); checks++;
-            if (memcmp(&l1, &l2, 10)) { snprintf(p, 80, "%La", l2); snprintf(q, 80, "%La", l1); bad("sscanf %Lf", t, p, q); }
+            longNumber(t);
+            middle(t, rnd() | 1ul << 63, (int)below(1080) - 1040, i & 32); longNumber(t); // (the middle between two, in full)
+            t[at = strlen(t)] = '0' + below(10); t[at + 1] = '0' + below(10); t[at + 2] = 0; longNumber(t);
+            t[at - 1] ^= 1; longNumber(t);
+            at = sprintf(t, "0x%lx", rnd() >> below(64)); if (below(2)) t[at++] = '.'; sprintf(t + at, "%0*lxp%d", (int)below(70), below(2) ? rnd() : 0, (int)below(1 << (4 + below(11))) - 100); longNumber(t);
         }
         // the middle between two doubles (floats), in full and moved a little
         double low = i & 1 ? fabs(d) : (double)fabsf((float)d);
@@ -235,7 +252,7 @@ static void patterns(long count) {
             case 4: case 5: *p++ = 's'; pass((unsigned long)(precision >= 0 && below(2) ? border - precision : texts[below(5)])); break;
             case 6: *p++ = 'p'; pass(below(5) ? whole64() : 0); break;
             case 7: *p++ = "fFeEgGaA"[below(8)]; passReal(real64()); break;
-            case 8: *p++ = 'L'; *p++ = "fFeEgG"[below(6)]; passLong(below(2) ? real64() : (long double)rnd() / 3); break;
+            case 8: *p++ = 'L'; if (below(4)) { *p++ = "fFeEgG"[below(6)]; passLong(below(2) ? real64() : (long double)rnd() / 3); } else { *p++ = "aA"[below(2)]; passLong(ldexpl(rnd(), (int)below(32900) - 16500)); } break;
             }
         }
         *p = 0; size_t size = below(4) ? sizeof x : below(60); memset(x, '?', 100); memset(y, '?', 100);
