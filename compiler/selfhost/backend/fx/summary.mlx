@@ -1,30 +1,588 @@
-// A function's body kept for the inliner, compact, in the session's keep
-// region (design 5.2).
+// A function's body kept for the inliner (design 5.2), and the copy of
+// one function's body into another, which the inliner and the keeping
+// share.
 //
-// The foundation's form: nothing is kept (keepSummary says 0, the word
-// that is no summary), so nothing is inlined. Lane 4 builds it.
+// A summary is the function after its early passes and its own
+// inlining, compact (the linked nodes of the live blocks only, numbered
+// anew, nothing forwarded), with its blocks' frequencies and loop depths
+// computed, in one piece of the session's allocator: a Func whose arrays
+// lie behind it. It lives as long as the unit (Session.keepTop counts
+// the bytes, Session.keepLimit bounds them: beyond it nothing more is
+// kept). `view` reads one where it lies; `fromSummary` makes a Func of
+// the bump region that passes may change.
 const ir = @import("./ir.mlx")
+const ops = @import("./ops.mlx")
+const cfg = @import("./cfg.mlx")
+const uses = @import("./uses.mlx")
 const client = @import("./client.mlx")
+const mem = @import("../../../../std/bootstrap/mem.mlx")
 
-// f's body as a summary in the keep region: its address, 0 for none.
-pub fn keepSummary(s: *ir.Session, f: *ir.Func) -> usize { return 0 }
+const NONE32: u32 = 0xFFFFFFFF
+
+// The largest body kept, in weighted nodes; one the front end marked
+// always_inline may be this large.
+pub const KEEP_SIZE: u32 = 400
+pub const KEEP_ALWAYS_SIZE: u32 = 4000
+const KEEP_BYTES: usize = 48 * 1024 * 1024
+
+// A call's place in the bodies inlined around it (Call.site): NONE32
+// for a call of the function's own text, else a record of two words in
+// Func.lists, (the record of the site this body was inlined at, the
+// symbol of the callee the body is of).
+pub const SITE_WORDS: u32 = 2
+
+// The maps of one copy (copyBody): per node, block and symbol of the
+// source its copy (NONE32: none), the number the source's object 0 got,
+// and what every copied call's place continues (`site`).
+pub const Copy = struct {
+    nodes: [*]u32
+    blocks: [*]u32
+    syms: [*]u32
+    objectBase: u32
+    site: u32
+    // Added to the place of every O_FRAME object.
+    frameShift: i64
+    // The source of every copied node (NONE32: none).
+    source: u32
+    // A node read that was not copied (the source was not swept): the
+    // copy is not to be used.
+    bad: bool
+}
+
+fn sameName(a: *const ir.Sym, b: *const ir.Sym) -> bool {
+    if a.*.length != b.*.length { return false }
+    if @intFromPtr(a.*.name) == @intFromPtr(b.*.name) { return true }
+    var k: u32 = 0
+    while k < a.*.length {
+        if a.*.name[k] != b.*.name[k] { return false }
+        k += 1
+    }
+    return true
+}
+
+// The symbol of dst that is src's symbol `id` (made when dst has none).
+pub fn symbolFor(dst: *ir.Func, src: *ir.Func, c: *Copy, id: u32) -> u32 {
+    if id == NONE32 { return NONE32 }
+    if c.*.syms[id] != NONE32 { return c.*.syms[id] }
+    const from = src.*.syms[id]
+    var at: u32 = 0
+    while at < dst.*.symCount {
+        const have = &dst.*.syms[at]
+        if have.*.kind == from.kind && have.*.client == from.client && sameName(have, &from) && (from.kind == ir.SYM_FUNC || (have.*.typeId == from.typeId && have.*.lirFlags == from.lirFlags)) {
+            c.*.syms[id] = at
+            return at
+        }
+        at += 1
+    }
+    const made = ir.addSym(dst, from.name, from.length, from.kind)
+    dst.*.syms[made].lirFlags = from.lirFlags
+    // (A function's number among the symbols of its own LIR means
+    // nothing in another's: the way back finds it by name.)
+    dst.*.syms[made].lir = NONE32
+    dst.*.syms[made].client = from.client
+    dst.*.syms[made].typeId = from.typeId
+    c.*.syms[id] = made
+    return made
+}
+
+// src's site record `site` in dst, continuing c.site.
+fn siteFor(dst: *ir.Func, src: *ir.Func, c: *Copy, site: u32) -> u32 {
+    if site == NONE32 { return c.*.site }
+    const parent = siteFor(dst, src, c, src.*.lists[site])
+    const sym = symbolFor(dst, src, c, src.*.lists[site + 1])
+    const record = ir.list(dst, SITE_WORDS)
+    dst.*.lists[record] = parent
+    dst.*.lists[record + 1] = sym
+    return record
+}
+
+fn mapped(src: *ir.Func, c: *Copy, value: u32) -> u32 {
+    if value == NONE32 { return NONE32 }
+    const to = c.*.nodes[ir.resolve(src, value)]
+    if to == NONE32 { c.*.bad = true }
+    return to
+}
+
+// Whether src's body can be copied: every edge into a live block comes
+// from a live block.
+pub fn copyable(src: *ir.Func) -> bool {
+    if src.*.entry == NONE32 { return false }
+    var b: u32 = 0
+    while b < src.*.blockCount {
+        if src.*.blocks[b].flags & ir.B_DEAD == 0 {
+            var k: u32 = 0
+            while k < src.*.blocks[b].predCount {
+                if src.*.blocks[ir.predBlock(src, b, k)].flags & ir.B_DEAD != 0 { return false }
+                k += 1
+            }
+            if ir.terminator(src, b) == NONE32 { return false }
+        }
+        b += 1
+    }
+    return true
+}
+
+// The live blocks of src with their linked nodes, its objects, and what
+// those name (memory records, calls, lists, symbols) added to dst: new
+// blocks, joined among themselves as in src and to nothing of dst. The
+// copies of `param` and `ret` nodes are what they were; the caller makes
+// of them what it needs. c's maps are filled (room is taken here).
+pub fn copyBody(dst: *ir.Func, src: *ir.Func, c: *Copy) -> void {
+    const s = dst.*.session
+    unsafe {
+        c.*.nodes = @ptrCast([*]u32, ir.alloc(s, (@intCast(usize, src.*.nodeCount) + 1) * 4, 4))
+        c.*.blocks = @ptrCast([*]u32, ir.alloc(s, (@intCast(usize, src.*.blockCount) + 1) * 4, 4))
+        c.*.syms = @ptrCast([*]u32, ir.alloc(s, (@intCast(usize, src.*.symCount) + 1) * 4, 4))
+    }
+    c.*.bad = false
+    var k: u32 = 0
+    while k < src.*.nodeCount {
+        c.*.nodes[k] = NONE32
+        k += 1
+    }
+    k = 0
+    while k < src.*.symCount {
+        c.*.syms[k] = NONE32
+        k += 1
+    }
+    // The objects.
+    c.*.objectBase = dst.*.objectCount
+    var o: u32 = 0
+    while o < src.*.objectCount {
+        const from = src.*.objects[o]
+        const made = ir.newObject(dst, from.bytes, from.alignment)
+        const object = &dst.*.objects[made]
+        object.*.flags = from.flags
+        object.*.fixed = if from.flags & ir.O_FRAME != 0 { from.fixed + c.*.frameShift } else { from.fixed }
+        object.*.cls = if from.cls >= ir.CLS_OBJECT { from.cls + c.*.objectBase } else { from.cls }
+        object.*.lirAlign = from.lirAlign
+        object.*.lirBytes = from.lirBytes
+        object.*.words = from.words
+        o += 1
+    }
+    // The blocks, then their nodes as they are (operands still src's).
+    const saved_source = dst.*.currentSource
+    dst.*.currentSource = c.*.source
+    var b: u32 = 0
+    while b < src.*.blockCount {
+        c.*.blocks[b] = NONE32
+        if src.*.blocks[b].flags & ir.B_DEAD == 0 {
+            const made = ir.newBlock(dst)
+            c.*.blocks[b] = made
+            dst.*.blocks[made].freq = src.*.blocks[b].freq
+            dst.*.blocks[made].depth = src.*.blocks[b].depth
+            dst.*.blocks[made].flags = src.*.blocks[b].flags & ir.B_COLD
+        }
+        b += 1
+    }
+    b = 0
+    while b < src.*.blockCount {
+        if c.*.blocks[b] != NONE32 {
+            var at = src.*.blocks[b].first
+            while at != NONE32 {
+                const from = src.*.nodes[at]
+                const id = ir.make(dst, from.op, from.ty, from.a, from.b, from.c)
+                dst.*.nodes[id].flags = from.flags
+                dst.*.nodes[id].aux = from.aux
+                dst.*.origins[id] = src.*.origins[at]
+                if from.op == ops.PHI {
+                    const count = src.*.blocks[b].predCount
+                    const capacity = if count < 2 { 2 } else { count }
+                    const start = ir.list(dst, capacity)
+                    dst.*.nodes[id].aux = start
+                    dst.*.nodes[id].b = capacity
+                }
+                ir.insert(dst, c.*.blocks[b], NONE32, id)
+                c.*.nodes[at] = id
+                at = from.next
+            }
+        }
+        b += 1
+    }
+    dst.*.currentSource = saved_source
+    // The edges, in src's order (a phi's operands follow it).
+    b = 0
+    while b < src.*.blockCount {
+        if c.*.blocks[b] != NONE32 {
+            k = 0
+            while k < src.*.blocks[b].predCount {
+                const edge = ir.addPred(dst, c.*.blocks[b], c.*.blocks[ir.predBlock(src, b, k)], ir.predIndex(src, b, k))
+                k += 1
+            }
+        }
+        b += 1
+    }
+    // The operands and what `aux` names.
+    b = 0
+    while b < src.*.blockCount {
+        if c.*.blocks[b] != NONE32 {
+            var at = src.*.blocks[b].first
+            while at != NONE32 {
+                const from = src.*.nodes[at]
+                const id = c.*.nodes[at]
+                const info = s.*.info[from.op]
+                const ka = ops.kindA(info)
+                const kb = ops.kindB(info)
+                const kc = ops.kindC(info)
+                var a = from.a
+                var bb = from.b
+                var cc = from.c
+                if ka == ops.K_VALUE || ka == ops.K_VALUE_OPT { a = mapped(src, c, a) } else if ka == ops.K_BLOCK { a = c.*.blocks[a] } else if ka == ops.K_OBJECT { a = a + c.*.objectBase } else if ka == ops.K_SYM { a = symbolFor(dst, src, c, a) }
+                if kb == ops.K_VALUE || kb == ops.K_VALUE_OPT { bb = mapped(src, c, bb) } else if kb == ops.K_BLOCK { bb = c.*.blocks[bb] } else if kb == ops.K_OBJECT { bb = bb + c.*.objectBase } else if kb == ops.K_SYM { bb = symbolFor(dst, src, c, bb) }
+                if kc == ops.K_VALUE || kc == ops.K_VALUE_OPT { cc = mapped(src, c, cc) } else if kc == ops.K_BLOCK { cc = c.*.blocks[cc] } else if kc == ops.K_OBJECT { cc = cc + c.*.objectBase } else if kc == ops.K_SYM { cc = symbolFor(dst, src, c, cc) }
+                const aux = ops.auxKind(info)
+                var new_aux = from.aux
+                if aux == ops.AUX_MEM {
+                    const m = src.*.mems[from.aux]
+                    new_aux = ir.addMem(dst, m.disp, m.scale, m.bytes, m.flags, if m.cls >= ir.CLS_OBJECT { m.cls + c.*.objectBase } else { m.cls })
+                } else if aux == ops.AUX_CALL {
+                    const record = src.*.calls[from.aux]
+                    new_aux = ir.addCall(dst, symbolFor(dst, src, c, record.sym), record.argCount)
+                    const site = siteFor(dst, src, c, record.site)
+                    const made = &dst.*.calls[new_aux]
+                    made.*.abi = record.abi
+                    made.*.flags = record.flags
+                    made.*.ret0 = record.ret0
+                    made.*.ret1 = record.ret1
+                    made.*.retBits = record.retBits
+                    made.*.retSigned = record.retSigned
+                    made.*.lirFlags = record.lirFlags
+                    made.*.site = site
+                    made.*.effects = record.effects
+                    made.*.typeId = record.typeId
+                    const to = made.*.args
+                    k = 0
+                    while k < record.argCount {
+                        dst.*.lists[to + k] = mapped(src, c, src.*.lists[record.args + k])
+                        k += 1
+                    }
+                } else if aux == ops.AUX_PHI {
+                    new_aux = dst.*.nodes[id].aux
+                    bb = dst.*.nodes[id].b
+                    k = 0
+                    while k < src.*.blocks[b].predCount {
+                        dst.*.lists[new_aux + k] = mapped(src, c, src.*.lists[from.aux + k])
+                        k += 1
+                    }
+                } else if aux == ops.AUX_OPAQUE {
+                    const count = src.*.lists[from.aux]
+                    new_aux = ir.list(dst, ir.OPAQUE_HEAD + count)
+                    k = 0
+                    while k < ir.OPAQUE_HEAD {
+                        dst.*.lists[new_aux + k] = src.*.lists[from.aux + k]
+                        k += 1
+                    }
+                    k = 0
+                    while k < count {
+                        dst.*.lists[new_aux + ir.OPAQUE_HEAD + k] = mapped(src, c, src.*.lists[from.aux + ir.OPAQUE_HEAD + k])
+                        k += 1
+                    }
+                } else if aux == ops.AUX_SWITCH {
+                    const count = src.*.lists[from.aux]
+                    new_aux = ir.list(dst, count + 2)
+                    dst.*.lists[new_aux] = count
+                    k = 0
+                    while k <= count {
+                        dst.*.lists[new_aux + 1 + k] = c.*.blocks[src.*.lists[from.aux + 1 + k]]
+                        k += 1
+                    }
+                }
+                const n = &dst.*.nodes[id]
+                n.*.a = a
+                n.*.b = bb
+                n.*.c = cc
+                n.*.aux = new_aux
+                at = from.next
+            }
+        }
+        b += 1
+    }
+    dst.*.valid = 0
+}
+
+// A node's weight in a body's size (design 5.2).
+pub fn weight(op: u16) -> u32 {
+    if op == ops.CONST || op == ops.PHI || op == ops.PARAM || op == ops.GADDR || op == ops.OADDR || op == ops.PROJ || op == ops.KEEPALIVE || op == ops.OBJLIVE || op == ops.OBJDEAD || op == ops.BARRIER || op == ops.FWD { return 0 }
+    // (A jump is laid out away; an extension is part of its operand's
+    // instruction more often than not.)
+    if op == ops.BR { return 0 }
+    if op == ops.CALL { return 3 }
+    if op == ops.MEMCPY || op == ops.MEMZERO || op == ops.SWITCH { return 4 }
+    return 1
+}
+
+// The weighted size of f's linked nodes.
+pub fn size(f: *ir.Func) -> u32 {
+    var total: u32 = 0
+    var b: u32 = 0
+    while b < f.*.blockCount {
+        if f.*.blocks[b].flags & ir.B_DEAD == 0 {
+            var at = f.*.blocks[b].first
+            while at != NONE32 {
+                total += weight(f.*.nodes[at].op)
+                at = f.*.nodes[at].next
+            }
+        }
+        b += 1
+    }
+    return total
+}
+
+// The function a summary is, where it lies: to be read only.
+pub fn view(body: usize) -> *ir.Func {
+    var f: *ir.Func = undefined
+    unsafe { f = @ptrFromInt(*ir.Func, body) }
+    return f
+}
+
+fn align8(value: usize) -> usize { return (value + 7) & ~@intCast(usize, 7) }
+
+// f's body as a summary: its address, 0 for none (a body that cannot
+// stand in another function, or too large, or the room is used up).
+pub fn keepSummary(s: *ir.Session, f: *ir.Func) -> usize {
+    if !copyable(f) { return 0 }
+    var o: u32 = 0
+    while o < f.*.objectCount {
+        // (A parameter passed in memory lies in the caller's frame.)
+        if f.*.objects[o].flags & ir.O_INCOMING != 0 && f.*.objects[o].flags & ir.O_DEAD == 0 { return 0 }
+        o += 1
+    }
+    const limit = if f.*.flags & ir.F_ALWAYS != 0 { KEEP_ALWAYS_SIZE } else { KEEP_SIZE }
+    if size(f) > limit { return 0 }
+    const cap = if s.*.keepLimit == 0 { KEEP_BYTES } else { s.*.keepLimit }
+    const m = ir.mark(s)
+    // The compact copy, in the bump region first.
+    const g = ir.newFunc(s, ir.liveNodes(f) + 16, f.*.blockCount + 2)
+    var c: Copy = undefined
+    c.site = NONE32
+    c.frameShift = 0
+    c.source = NONE32
+    copyBody(g, f, &c)
+    if c.bad {
+        ir.release(s, m)
+        return 0
+    }
+    g.*.entry = c.blocks[f.*.entry]
+    g.*.blocks[g.*.entry].flags |= ir.B_ENTRY
+    g.*.abi = f.*.abi
+    g.*.flags = f.*.flags
+    g.*.ret0 = f.*.ret0
+    g.*.ret1 = f.*.ret1
+    g.*.client = f.*.client
+    g.*.retType = f.*.retType
+    g.*.lirLabelFlags = f.*.lirLabelFlags
+    g.*.lirRetFlags = f.*.lirRetFlags
+    g.*.frame = frameOf(f)
+    g.*.name = symbolFor(g, f, &c, f.*.name)
+    g.*.params = ir.list(g, f.*.paramCount + 1)
+    g.*.paramCount = f.*.paramCount
+    var k: u32 = 0
+    while k < f.*.paramCount {
+        const p = c.nodes[ir.resolve(f, f.*.lists[f.*.params + k])]
+        if p == NONE32 || g.*.nodes[p].op != ops.PARAM {
+            ir.release(s, m)
+            return 0
+        }
+        g.*.lists[g.*.params + k] = p
+        k += 1
+    }
+    cfg.frequencies(g)
+    // One piece: the Func, then its arrays.
+    const node_bytes = @intCast(usize, g.*.nodeCount) * @sizeOf(ir.Node)
+    const word_bytes = @intCast(usize, g.*.nodeCount) * 4
+    const block_bytes = @intCast(usize, g.*.blockCount) * @sizeOf(ir.Block)
+    const edge_bytes = @intCast(usize, g.*.edgeCount) * 4
+    const list_bytes = @intCast(usize, g.*.listCount) * 4
+    const mem_bytes = @intCast(usize, g.*.memCount) * @sizeOf(ir.Mem)
+    const call_bytes = @intCast(usize, g.*.callCount) * @sizeOf(ir.Call)
+    const object_bytes = @intCast(usize, g.*.objectCount) * @sizeOf(ir.Object)
+    const sym_bytes = @intCast(usize, g.*.symCount) * @sizeOf(ir.Sym)
+    const total = align8(@sizeOf(ir.Func)) + align8(node_bytes) + align8(word_bytes) * 2 + align8(block_bytes) + align8(edge_bytes) + align8(list_bytes) + align8(mem_bytes) + align8(call_bytes) + align8(object_bytes) + align8(sym_bytes) + 16
+    if s.*.keepTop + total > cap {
+        ir.release(s, m)
+        return 0
+    }
+    const got = s.*.allocator.alloc(total, 16)
+    if got == null {
+        ir.release(s, m)
+        return 0
+    }
+    const piece = got.?
+    s.*.keepTop += total
+    var at: usize = @intFromPtr(piece)
+    var kept: *ir.Func = undefined
+    unsafe {
+        kept = @ptrFromInt(*ir.Func, at)
+        mem.copy(@ptrFromInt([*]u8, at), @ptrCast([*]const u8, g), @sizeOf(ir.Func))
+        at += align8(@sizeOf(ir.Func))
+        kept.*.nodes = @ptrFromInt([*]ir.Node, at)
+        if node_bytes > 0 { mem.copy(@ptrFromInt([*]u8, at), @ptrCast([*]const u8, g.*.nodes), node_bytes) }
+        at += align8(node_bytes)
+        kept.*.sources = @ptrFromInt([*]u32, at)
+        if word_bytes > 0 { mem.copy(@ptrFromInt([*]u8, at), @ptrCast([*]const u8, g.*.sources), word_bytes) }
+        at += align8(word_bytes)
+        kept.*.origins = @ptrFromInt([*]u32, at)
+        if word_bytes > 0 { mem.copy(@ptrFromInt([*]u8, at), @ptrCast([*]const u8, g.*.origins), word_bytes) }
+        at += align8(word_bytes)
+        kept.*.blocks = @ptrFromInt([*]ir.Block, at)
+        if block_bytes > 0 { mem.copy(@ptrFromInt([*]u8, at), @ptrCast([*]const u8, g.*.blocks), block_bytes) }
+        at += align8(block_bytes)
+        kept.*.edges = @ptrFromInt([*]u32, at)
+        if edge_bytes > 0 { mem.copy(@ptrFromInt([*]u8, at), @ptrCast([*]const u8, g.*.edges), edge_bytes) }
+        at += align8(edge_bytes)
+        kept.*.lists = @ptrFromInt([*]u32, at)
+        if list_bytes > 0 { mem.copy(@ptrFromInt([*]u8, at), @ptrCast([*]const u8, g.*.lists), list_bytes) }
+        at += align8(list_bytes)
+        kept.*.mems = @ptrFromInt([*]ir.Mem, at)
+        if mem_bytes > 0 { mem.copy(@ptrFromInt([*]u8, at), @ptrCast([*]const u8, g.*.mems), mem_bytes) }
+        at += align8(mem_bytes)
+        kept.*.calls = @ptrFromInt([*]ir.Call, at)
+        if call_bytes > 0 { mem.copy(@ptrFromInt([*]u8, at), @ptrCast([*]const u8, g.*.calls), call_bytes) }
+        at += align8(call_bytes)
+        kept.*.objects = @ptrFromInt([*]ir.Object, at)
+        if object_bytes > 0 { mem.copy(@ptrFromInt([*]u8, at), @ptrCast([*]const u8, g.*.objects), object_bytes) }
+        at += align8(object_bytes)
+        kept.*.syms = @ptrFromInt([*]ir.Sym, at)
+        if sym_bytes > 0 { mem.copy(@ptrFromInt([*]u8, at), @ptrCast([*]const u8, g.*.syms), sym_bytes) }
+        at += align8(sym_bytes)
+        kept.*.rpoOrder = @ptrFromInt([*]u32, at)
+    }
+    kept.*.nodeCap = g.*.nodeCount
+    kept.*.blockCap = g.*.blockCount
+    kept.*.edgeCap = g.*.edgeCount
+    kept.*.listCap = g.*.listCount
+    kept.*.memCap = g.*.memCount
+    kept.*.callCap = g.*.callCount
+    kept.*.objectCap = g.*.objectCount
+    kept.*.symCap = g.*.symCount
+    kept.*.rpoCount = 0
+    // (What the analyses left in the blocks stays: frequencies, depths.
+    // The reverse postorder itself is not kept.)
+    kept.*.valid = 0
+    ir.release(s, m)
+    return @intFromPtr(piece)
+}
 
 // A Func made of a summary again (in the bump region). Only for a word
 // keepSummary gave that is not 0.
 pub fn fromSummary(s: *ir.Session, body: usize) -> *ir.Func {
-    return ir.newFunc(s, 16, 4)
+    const kept = view(body)
+    const f = ir.clone(kept)
+    f.*.session = s
+    return f
+}
+
+// How far below rbp f's frame reaches: what the front end said, at
+// least the lowest place an object of it has.
+pub fn frameOf(f: *ir.Func) -> u64 {
+    var reach = f.*.frame
+    var o: u32 = 0
+    while o < f.*.objectCount {
+        const object = &f.*.objects[o]
+        if object.*.flags & ir.O_FRAME != 0 && object.*.fixed > 0 && @bitCast(u64, object.*.fixed) > reach { reach = @bitCast(u64, object.*.fixed) }
+        o += 1
+    }
+    return reach
+}
+
+// Whether the value `v` (a parameter, or its extension) only decides
+// branches, is called, or is only the address loads and stores go
+// through; `bits` gathers P_*; false: it has another use.
+fn paramUse(f: *ir.Func, u: *uses.Uses, v: u32, depth: u32, bits: *u8) -> bool {
+    var plain = true
+    var k: u32 = 0
+    const count = uses.count(u, v)
+    while k < count {
+        const user = uses.at(u, v, k)
+        const n = &f.*.nodes[user]
+        const op = n.*.op
+        if op == ops.BRIF || op == ops.SWITCH {
+            bits.* |= client.P_BRANCH
+        } else if op == ops.CALL && n.*.a == v && f.*.calls[n.*.aux].sym == NONE32 {
+            bits.* |= client.P_CALLEE
+            // (Also an argument of the same call?)
+            const record = &f.*.calls[n.*.aux]
+            var arg: u32 = 0
+            while arg < record.*.argCount {
+                if f.*.lists[record.*.args + arg] == v { plain = false }
+                arg += 1
+            }
+        } else if (op == ops.LOAD || op == ops.STORE) && n.*.a == v && n.*.b != v && (op == ops.LOAD || n.*.c != v) {
+            bits.* |= client.P_ADDRESS
+        } else if depth < 3 && (op == ops.ICMP || op == ops.SEXT8 || op == ops.SEXT16 || op == ops.SEXT32 || op == ops.ZEXT8 || op == ops.ZEXT16 || op == ops.ZEXT32 || op == ops.AND) {
+            // (A compare, a mask, an extension of it: what reads those.)
+            var inner: u8 = 0
+            const through = paramUse(f, u, user, depth + 1, &inner)
+            if inner & client.P_BRANCH != 0 { bits.* |= client.P_BRANCH }
+            if !through || inner & ~client.P_BRANCH != 0 || op == ops.AND { plain = false }
+        } else {
+            plain = false
+        }
+        k += 1
+    }
+    return plain
 }
 
 // What a caller's cost model asks of f: its size, flags, effects and
-// how it uses each of its first eight parameters.
+// how it uses each of its first eight parameters. (out.body is not
+// touched.)
 pub fn describe(f: *ir.Func, out: *client.Summary) -> void {
-    out.*.body = 0
-    out.*.size = ir.liveNodes(f)
-    out.*.flags = 0
-    out.*.effects = 0xFFFFFFFF
+    const s = f.*.session
+    out.*.size = size(f)
+    var flags: u32 = client.S_LEAF | client.S_LOOP_FREE
+    var effects: u32 = 0
+    const m = ir.mark(s)
+    f.*.valid = 0
+    cfg.rpo(f)
+    var b: u32 = 0
+    while b < f.*.blockCount {
+        if f.*.blocks[b].flags & ir.B_DEAD == 0 {
+            var at = f.*.blocks[b].first
+            while at != NONE32 {
+                const n = &f.*.nodes[at]
+                effects |= ops.effects(s.*.info[n.*.op])
+                if n.*.op == ops.CALL {
+                    flags &= ~client.S_LEAF
+                    effects |= f.*.calls[n.*.aux].effects
+                }
+                at = n.*.next
+            }
+            // (An edge back: a loop.)
+            const count = ir.succCount(f, b)
+            var index: u32 = 0
+            while index < count {
+                const to = ir.succ(f, b, index)
+                if f.*.blocks[b].rpo != NONE32 && f.*.blocks[to].rpo != NONE32 && f.*.blocks[to].rpo <= f.*.blocks[b].rpo { flags &= ~client.S_LOOP_FREE }
+                index += 1
+            }
+        }
+        b += 1
+    }
+    var o: u32 = 0
+    while o < f.*.objectCount {
+        if f.*.objects[o].flags & ir.O_INCOMING != 0 && f.*.objects[o].flags & ir.O_DEAD == 0 { flags |= client.S_INCOMING | client.S_NOINLINE }
+        o += 1
+    }
+    if f.*.flags & ir.F_NOINLINE != 0 { flags |= client.S_NOINLINE }
+    if f.*.flags & ir.F_ALWAYS != 0 { flags |= client.S_ALWAYS }
+    if f.*.flags & ir.F_COLD != 0 { flags |= client.S_COLD }
+    if f.*.flags & ir.F_INLINE_DECLARED != 0 { flags |= client.S_DECLARED_INLINE }
+    out.*.flags = flags
+    out.*.effects = effects
+    const u = uses.build(f)
     var k: usize = 0
     while k < 8 {
-        out.*.paramUses[k] = client.P_ADDRESS | client.P_CALLEE | client.P_BRANCH
+        out.*.paramUses[k] = client.P_UNUSED
+        if k < @intCast(usize, f.*.paramCount) {
+            var bits: u8 = 0
+            const plain = paramUse(f, u, ir.resolve(f, f.*.lists[f.*.params + @intCast(u32, k)]), 0, &bits)
+            // (Another use besides: the address is not only an address.)
+            if !plain { bits &= ~client.P_ADDRESS }
+            out.*.paramUses[k] = bits
+        }
         k += 1
     }
+    ir.release(s, m)
+    // (The order and the readers lay in the room given back.)
+    f.*.valid = 0
 }
