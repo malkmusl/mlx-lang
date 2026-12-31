@@ -448,9 +448,13 @@ value, bit-fields, floats, 128 bits, narrow types, volatile, atomics,
 of which one half went each way, and from `g++ -O0` where one is
 installed; `random_arith.py` (values at their edges), `random_memory.py`
 (accesses that meet), `random_forms.py` (values and addresses with
-several readers of different widths) and `random_lent.py` (objects lent
-to calls that give them back or keep them) make as many C programs of small
-functions, `random_vectors.py` as many C++ ones over values of 128 bits.
+several readers of different widths), `random_widths.py` (places read and
+changed where they lie, as wider, narrower and otherwise signed than they
+are) and `random_lent.py` (objects lent to calls that give them back or
+keep them) make as many C programs of small functions, `random_vectors.py`
+as many C++ ones over values of 128 bits. Each is also built without any
+pass (`MLX_FX_PASSES=none`): what the selection does to the front end's own
+forms is otherwise hidden by what the passes make of them.
 A test program that a fault of fx came down to is `compiler/cc/tests/fx*.c`.
 
 ## The register allocation
@@ -814,14 +818,17 @@ only on ways that run less often is made there.
 
 `tools/check_fx_mlx.sh [--all] [COMPILER]` holds this: the same bytes
 without fx, `tests/fx/mlx` (what must be copied and what must not, waits,
-fields, 24 traps), four random programs, the compiler built with fx
-compiles itself to the same bytes, and 20 tests of the suite, or with
+fields, 24 traps), four random programs of numbers and four of owners, the
+compiler built with fx compiles itself to the same bytes, and 20 tests of the suite, or with
 `--all` every one, end and print the same both ways.
 `tools/fx/random_mlx.py --run COMPILER [COUNT] [FIRST_SEED]` makes more
 random programs, of what only Mlx has: checked, wrapping and saturating
 arithmetic of every width, bounds, optionals, error unions. Every call
 gives the same number, or ends in the same trap at the same line, in all
-three overflow modes.
+three overflow modes. `tools/fx/random_owners.py`, called the same way,
+makes programs of owners (moved on one path only, made again, left by
+`break`, `return` and `try`, among `defer` and `errdefer`), whose ledger
+says when one is dropped twice, never, or in another order.
 
 ## The machine code
 

@@ -30,6 +30,10 @@
 #     unions, loops) give the same numbers and end in the same traps at
 #     the same lines, also where an overflow wraps or is only reported;
 #     more of them: tools/fx/random_mlx.py --run COMPILER COUNT SEED.
+#   - Four random programs of owners (tools/fx/random_owners.py: moved on
+#     one path only, made again, left by break, return and `try`, among
+#     `defer` and `errdefer`) drop each owner once and in the same order,
+#     without any pass and with the simple allocator too.
 #   - The compiler itself, built with MLX_FX=2, compiles itself to the
 #     same bytes as the compiler built without.
 #   - Runtime tests of the repository's own suite (tests/*.mlx; the ones
@@ -180,6 +184,8 @@ done
 echo "ok   a frame above 32 KiB in a program that switches arenas is probed as it is entered"
 
 random=$(python3 tools/fx/random_mlx.py --run "$compiler" 4 1 2>&1) || fail "random programs: $random"
+echo "ok   $random"
+random=$(python3 tools/fx/random_owners.py --run "$compiler" 4 1 2>&1) || fail "random programs of owners: $random"
 echo "ok   $random"
 
 MLX_FX=2 "$compiler" --quiet compiler/selfhost/main.mlx -o "$work/mlx4" > "$work/log" 2>&1 || fail "mlx4 does not compile with MLX_FX=2: $(tail -2 "$work/log")"
