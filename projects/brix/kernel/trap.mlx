@@ -34,6 +34,9 @@ const scheduler = @import("./scheduler.mlx")
 const system = @import("./linux/system.mlx")
 const native = @import("./native/calls.mlx")
 const call = @import("./call.mlx")
+const words = @import("./words.mlx")
+const faults = @import("./faults.mlx")
+const Way = words.Way
 const status_module = @import("./status.mlx")
 const shell = @import("./shell.mlx")
 const wait = @import("./wait.mlx")
@@ -54,6 +57,8 @@ const keyboard = @import("./keyboard.mlx")
 const virtio = @import("./virtio.mlx")
 const netdev = @import("./netdev.mlx")
 const usb = @import("./usb.mlx")
+const sound_null = @import("./sound_null.mlx")
+const hda = @import("./hda.mlx")
 const gpu = @import("./gpu.mlx")
 const modes = @import("./modes.mlx")
 const stack = @import("./net/stack.mlx")
@@ -64,26 +69,44 @@ const Signal = signals.Signal
 const Signals = signals.Signals
 
 // The kernel stopped by a fault of its own: said once, on the serial line
-// and on the screen, then this processor stays here with interrupts off
-// (the others wait for the kernel, which it keeps). Nothing returns from
-// here, so the processor's arena is emptied first: a full arena is one of
-// the faults (a failed runtime check), and the report must not fail the
-// same way. A second fault while the report is being made only stops.
-var stopped = false // (per run)
+// and on the screen, then this processor stays here with interrupts off.
+//
+// The other processors are stopped first (smp.stopAllBut). The fault may
+// have met this one without the kernel's lock (a call on a word of memory,
+// words.mlx; the idle loop's way to a thread, Scheduler.idles), and
+// nothing else would keep the others from the console and the screen while
+// the report is made, nor from waiting for this one's answers afterwards.
+// Nothing here waits for a lock: the kernel's may be another's, and a
+// small one (spin.mlx) this processor's own, for good.
+//
+// Nothing returns from here, so the processor's arena is emptied first: a
+// full arena is one of the faults (a failed runtime check), and the report
+// must not fail the same way. Another processor's fault meanwhile only
+// stops that one. A second fault of this processor before the report has
+// the first one reported all the same; one in the report ends it.
+var crashed: usize = 0 // (per run)
+var crashedAt: usize = 0 // (per run)
+var reporting = false // (per run)
 
 fn stop(frame: *const Frame) -> void {
-    if stopped {
-        while true {}
+    const id = cpu.Cpu.id()
+    const first = @cmpxchgStrong(usize, &crashed, 0, id + 1, seq_cst, monotonic)
+    if first.0 {
+        crashedAt = @intFromPtr(frame)
+        smp.resetArena(id)
+        _ = smp.stopAllBut(id)
+    } else if first.1 != id + 1 || reporting {
+        smp.stopHere()
     }
-    stopped = true
-    smp.resetArena(cpu.Cpu.id())
+    reporting = true
     console.showOnScreen()
-    frame.report()
+    Frame.at(crashedAt).report()
     console.out.write("brixOS: the kernel stopped (a fault of its own)\n")
+    cpu.Cpu.stop()
     while true {}
 }
 
-export fn brix_trap(address: usize) -> void {
+pub export fn brix_trap(address: usize) -> void {
     // The counter as the entry comes in, before anything else of the
     // kernel runs (what runs before the read counts as the user's time):
     // from user mode, the end of the process's time there (its
@@ -121,15 +144,18 @@ export fn brix_trap(address: usize) -> void {
         }
         if frame.*.vector == layout.Vector.FLUSH {
             smp.flushHere(id)
-            if user { smp.backToUser(id) }
+            if user { smp.backToUser(id) } else { smp.metByFlush(id) }
             return
         }
     }
-    // The kernel's own fault that is no page fault (those may be a
+    // The kernel's own fault that is no interrupt: nothing of the kernel
+    // is to be trusted, not even its lock. (A page fault may be about a
     // process's page, written by the kernel for a system call: handle
-    // looks) and no interrupt: nothing of the kernel is to be trusted,
-    // not even its lock.
-    if !user && frame.*.vector < Exception.COUNT && frame.*.vector != Exception.PAGE_FAULT && frame.*.vector != Exception.NMI { stop(frame) }
+    // looks. But only the kernel's holder touches a process's memory at
+    // the process's address: one without the lock is a fault like the
+    // others, and to ask for the lock with it could be to wait for good,
+    // as a lock of the ready queue's or a word's may be this processor's.)
+    if !user && frame.*.vector < Exception.COUNT && frame.*.vector != Exception.NMI && (frame.*.vector != Exception.PAGE_FAULT || !smp.holds(id)) { stop(frame) }
     // From user mode: nothing of the kernel was under way on this
     // processor, so what its earlier entries made in its arena (a bump
     // that is never freed: the buffers and records of the calls it
@@ -162,6 +188,31 @@ export fn brix_trap(address: usize) -> void {
         nmiMet = true
         return
     }
+    // An idle processor brought out of its halt for a thread or a
+    // deadline: there is nothing to do here, and its idle loop takes a
+    // thread that is ready without the kernel's lock (Scheduler.idles).
+    if !user && (frame.*.vector == layout.Vector.WAKE || frame.*.vector == layout.Vector.LAPIC_TIMER) && smp.inHalt(id) {
+        smp.brought(id, frame.*.vector == layout.Vector.LAPIC_TIMER)
+        return
+    }
+    // A program's first touch of a page of its anonymous memory is made
+    // without the kernel's lock (faults.mlx).
+    if user && frame.*.vector == Exception.PAGE_FAULT && faults.fault(frame, id, entered) {
+        smp.backToUser(id)
+        return
+    }
+    // A call on a word of memory (a wait, a wake, a requeue, a yield: a
+    // lock's and a park's way into the kernel) is made without the
+    // kernel's lock, the switch to the next thread too (words.mlx).
+    const way = if call { words.call(frame, id) } else { Way.OTHER }
+    if way == Way.DONE {
+        smp.backToUser(id)
+        return
+    }
+    if way > Way.OLD {
+        finishWord(frame, id, way)
+        return
+    }
     if ownTick {
         if !smp.lockForTick(id, entered) {
             smp.tickAlone(id)
@@ -176,16 +227,52 @@ export fn brix_trap(address: usize) -> void {
     // is the call's, an interrupt in a driver's wait the call's or the
     // idle loop's that waits): a system call, a program's fault, or an
     // interrupt (a device's, a tick, an IPI, a non-maskable one).
-    smp.holdFor(if call { Hold.CALL } else if frame.*.vector < Exception.COUNT && frame.*.vector != Exception.NMI { Hold.FAULT } else { Hold.INTERRUPT })
+    // (A call on a word that needs the kernel is counted apart.)
+    smp.holdFor(if way == Way.OLD { Hold.WORD } else if call { Hold.CALL } else if frame.*.vector < Exception.COUNT && frame.*.vector != Exception.NMI { Hold.FAULT } else { Hold.INTERRUPT })
     // (Whether this entry ends a time slice: what can run is looked at
     // again on the way out; any other may have made a process ready.)
     const sliceEnd = user && (frame.*.vector == layout.Vector.LAPIC_TIMER || Irq.of(frame.*.vector) == Irq.TIMER)
     var notice = handle(frame)
     // A chunk of a packed file of the boot archive that the call or the
     // fault needs and claimed for this processor (archive.mlx's Store)
-    // is unpacked now, the kernel let go: nothing here on any other
-    // entry.
-    if user && archive.files().*.claims != 0 && archive.files().begin(id) { notice |= unpackClaimed(id) }
+    // is unpacked now, the kernel let go; one that another processor
+    // unpacks (or no job free for it) is waited for asleep: nothing here
+    // on any other entry.
+    if user && archive.files().*.claims != 0 {
+        if archive.files().begin(id) { notice |= unpackClaimed(id) } else if archive.files().*.busy != 0 { sleepForChunk(frame) }
+    }
+    wayOut(frame, id, user, notice, sliceEnd)
+}
+
+// A call on a word that was made without the kernel's lock (words.call,
+// which answered `way`), and what waits for the kernel after it: the
+// caller's thread sleeps and there was none to take, so that this
+// processor looks for one as an idle one does (its wait for the lock is
+// an idle processor's too); or the thread it goes on with has to take an
+// event, was ended, or has a space that was being changed.
+fn finishWord(frame: *Frame, id: usize, way: usize) -> void {
+    const table = scheduler.processes()
+    const idle = way == Way.IDLE
+    if idle { smp.halts(id, true) }
+    smp.lockAt(id, cpu.Cpu.timestamp())
+    if idle { smp.halts(id, false) }
+    smp.holdFor(if idle { Hold.IDLE } else { Hold.CALL })
+    smp.at(if idle { smp.Waits.IDLE } else { (table.processAt(id).*.pid << 32) | smp.Waits.SYSTEM_CALL | (native.NATIVE_BASE + native.Call.MEMORY_WAIT) })
+    table.settleOwed(id)
+    if idle {
+        next(frame, table.switchTo(frame))
+    } else if way == Way.BARRED {
+        table.enterSpace(id)
+    }
+    wayOut(frame, id, true, if idle { 0 } else { @intCast(usize, table.threadAt(id).*.notice) }, false)
+}
+
+// The way out of every entry that has the kernel, after what it is for:
+// back to where `frame` says, `user` mode or the kernel's idle halt or a
+// driver's wait, on processor `id`. `notice`: what the running thread's
+// record said as the entry came, and whether it waits for a change of its
+// space now; `sliceEnd`: the entry ends a time slice.
+fn wayOut(frame: *Frame, id: usize, user: bool, notice: usize, sliceEnd: bool) -> void {
     // The thread this processor ran was ended meanwhile (its process
     // ended on another processor, which sent the interrupt that brought
     // this one here), or its process was stopped: it gives way. (Its
@@ -203,7 +290,16 @@ export fn brix_trap(address: usize) -> void {
     // from an interrupt this processor took in its own idle halt: it
     // looks for the process itself next, and when it takes it, the entry
     // it idles in comes by here for a second one.)
-    if !smp.halting() { scheduler.processes().kickIdle() }
+    // (The threads whose wait this entry ended are ready before the
+    // kernel is let go, there as here: kickIdle begins with that.)
+    // (It may have changed what a polled wait is for: that loop looks with
+    // the kernel then.)
+    if smp.halting() {
+        scheduler.processes().wakeNoted()
+        smp.stirs(id)
+    } else {
+        scheduler.processes().kickIdle()
+    }
     // What waits to run, for the processors whose slices end meanwhile
     // (smp.quietTick): worked out again where a slice ended, and where it
     // said nothing waits (a call or an interrupt may have made a process
@@ -224,27 +320,43 @@ export fn brix_trap(address: usize) -> void {
 
 // Processor `id` unpacks the chunk it claimed in this entry (a read of a
 // packed file's bytes, a fault on a page of a program that runs from
-// one): with the kernel let go, as if the thread were in user mode
-// already (its interrupts stay off for the chunk: a few milliseconds),
-// so that no other processor waits for the kernel behind it; then it
-// takes the kernel again and the chunk's pages are there (publishFor).
+// one): with the kernel let go (its interrupts stay off for the chunk: a
+// millisecond, in which it answers the flushes asked of it), so that no
+// other processor waits for the kernel behind it; then it takes the
+// kernel again and the chunk's pages are there (publishFor), and who
+// slept for them, or for a job, goes on (the store's `sleepers`, and the
+// way out's kickIdle). The time is the kernel's work for the thread, none of its
+// own.
 // The call was set to be made again, the faulting access is made again
 // anyway. What the thread's record says by then (it was ended from
 // another processor meanwhile, or its process stopped) is the answer:
 // brix_trap has it give way as for an entry that found it so.
 fn unpackClaimed(id: usize) -> usize {
     const store = archive.files()
-    smp.unlockToUser()
-    store.unpackFor(id)
-    const entered = cpu.Cpu.timestamp()
-    smp.leaveUser(id, entered)
-    smp.lockAt(id, entered)
+    scheduler.processes().wakeNoted()
+    smp.unlock()
+    store.unpackFor(id, smp.attend)
+    smp.lockAt(id, cpu.Cpu.timestamp())
     smp.holdFor(Hold.FAULT)
     store.publishFor(id)
+    wait.changed()
     vfs.archiveSaid()
     const now = scheduler.processes().runningPair()
     const t: *Thread = now.1
     return @intCast(usize, t.*.notice)
+}
+
+// The entry needs a chunk of a packed file that another processor
+// unpacks, or that has to wait for a job: its thread sleeps until that is
+// over and then makes the access again, or the call (which was set to be
+// made again and did nothing). Made again at once, they would come back
+// here round and round, through the kernel's lock each time, for as long
+// as the chunk takes.
+fn sleepForChunk(frame: *Frame) -> void {
+    const store = archive.files()
+    const word = store.*.busy - 1
+    store.*.busy = 0
+    next(frame, scheduler.processes().rest(frame, wait.Wait.on(wait.WaitKind.chunk, @bitCast(isize, word), 0)))
 }
 
 // The thread this processor ran, whose record had something to say when
@@ -263,10 +375,12 @@ fn gaveWay(frame: *Frame) -> void {
 // Processor `id`, on its way back to user mode in `frame` with the
 // kernel let go, waits until the change its thread waits for is
 // complete: it answers what is asked of itself meanwhile (smp.waitFlush),
-// and no other processor waits for it. After a time slice without an
-// end it takes the kernel again and gives the processor to another
-// thread; its own stays held (its brief), and the scheduler passes it
-// over until the change is complete.
+// and no other processor waits for it. Then a thread in the ready queue
+// that was held for the same change can run too, which it says
+// (Scheduler.changeEnded). After a time slice without an end it takes the
+// kernel again and gives the processor to another thread; its own stays
+// held (its brief), and the scheduler passes it over until the change is
+// complete.
 fn held(frame: *Frame, id: usize) -> void {
     const table = scheduler.processes()
     while true {
@@ -274,6 +388,7 @@ fn held(frame: *Frame, id: usize) -> void {
         if t.*.flush == 0 { return }
         if smp.waitFlush(id, t.*.flush, &t.*.flushAsked, clock.system().rate() / 100) {
             t.*.flush = 0
+            table.changeEnded(id)
             return
         }
         const entered = cpu.Cpu.timestamp()
@@ -446,6 +561,14 @@ fn handle(frame: *Frame) -> usize {
         smp.endOfInterrupt()
         return notice
     }
+    // An HD Audio controller's (a period played, a verb answered).
+    if frame.*.vector == layout.Vector.HDA {
+        counters.all().*.deviceInterrupts += 1
+        wait.changed()
+        hda.interrupted()
+        smp.endOfInterrupt()
+        return notice
+    }
     if frame.*.vector >= Exception.COUNT { return notice }
     // A non-maskable interrupt (a board's watchdog or its management
     // controller): no fault of the code it interrupted. Said once.
@@ -495,6 +618,8 @@ fn handle(frame: *Frame) -> usize {
                 }
                 p.*.events.faultAddress = address
                 p.*.events.add(events.Record.{ .kind = Event.FAULT, .detail = @intCast(u32, frame.*.vector), .sender = 0, .reserved = @intCast(u32, address & 0xFFFFFFFF) })
+                // (Whoever waits for the process's events by its handle.)
+                p.*.watchers.changed()
                 return notice
             }
             frame.report()
@@ -624,7 +749,7 @@ fn endCall(frame: *Frame, t: *Thread) -> usize {
     frame.*.rax = @bitCast(usize, if result == 0 { 0 } else { -status_module.Status.code(result) })
     frame.*.rip += 2
     t.*.inCall = false
-    t.*.outcome = thread.Outcome.NONE
+    t.*.outcome = thread.Outcome.IDLE
     t.*.timedOut = false
     return number
 }
@@ -712,16 +837,22 @@ fn deliverLinux(frame: *Frame, p: *Process, t: *Thread) -> bool {
         // that, never restarted; one decided interrupted ends as any
         // call a handler interrupts (made anew when the handler restarts
         // calls: its outcome is none again).
-        if t.*.inCall && t.*.outcome != thread.Outcome.NONE && t.*.outcome != thread.Outcome.INTERRUPTED {
+        if t.*.inCall && t.*.outcome != thread.Outcome.IDLE && t.*.outcome != thread.Outcome.INTERRUPTED {
             const result = t.callResult()
             frame.*.rax = @bitCast(usize, if result == 0 { 0 } else { -status_module.Status.code(result) })
             frame.*.rip += 2
             t.*.inCall = false
         }
-        t.*.outcome = thread.Outcome.NONE
+        // (That its time came is said of that call alone: the handler's
+        // own waits are new ones.)
+        t.*.outcome = thread.Outcome.IDLE
+        t.*.timedOut = false
+        const waited = t.*.inCall
         p.*.signals.endCall(frame, number, system.Number.neverRestarted(call), &t.*.inCall)
-        // A native call says so in its own status.
-        if native.isNative(call) && frame.*.rax == @bitCast(usize, @intCast(isize, -4)) { frame.*.rax = @bitCast(usize, -status_module.Status.code(status_module.Status.interrupted)) }
+        // A native call says so in its own status. (Only one the handler
+        // ended here: on a thread that waits in none, rax is whatever the
+        // program has there, and stays that.)
+        if waited && native.isNative(call) && frame.*.rax == @bitCast(usize, @intCast(isize, -4)) { frame.*.rax = @bitCast(usize, -status_module.Status.code(status_module.Status.interrupted)) }
         const base = p.*.signals.place(view, frame, number)
         if base != 0 && p.prepare(base, Signals.extent(base), true) {
             p.*.signals.enter(view, frame, number, base)
@@ -768,6 +899,12 @@ fn interrupt(frame: *Frame, irq: usize) -> void {
         // to recover) are counted here.
         netdev.receive()
         usb.poll()
+        // The HD Audio controllers' steps, and a period that was played
+        // without an interrupt to say so.
+        hda.tick()
+        // (The output that plays to nobody takes its periods: on a
+        // machine of the checks only, sound_null.mlx.)
+        sound_null.tick()
         // The GPU's connectors: a look ten times a second, and a piece
         // of an EDID's reading when one is under way (nothing without a
         // card whose connectors are known).
@@ -775,6 +912,7 @@ fn interrupt(frame: *Frame, irq: usize) -> void {
         // (The changes of spaces that every processor answered: their
         // held frames go, whatever their processes do meanwhile.)
         if process.changesWaiting() != 0 { table.reapChanges() }
+        smp.sayStaleTag()
         if frame.fromUser() { next(frame, table.preempt(frame)) }
         return
     }

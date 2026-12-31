@@ -205,7 +205,7 @@ echo "ok   files and directories in the tmpfs: write, append, move, copy, link, 
 
 # One place in the file for a program and what it starts, and for both
 # descriptors of 2>&1.
-type_line '{ /system/programs/printf "hello\n"; echo X; /system/programs/printf "Y\n"; } > log; cat log | tr "\n" .; echo; { ls /none; echo Z; } > log 2>&1; wc -l < log; rm log'
+type_line '{ /system/programs/echo hello; echo X; /system/programs/echo Y; } > log; cat log | tr "\n" .; echo; { ls /none; echo Z; } > log 2>&1; wc -l < log; rm log'
 wait_for '^hello.X.Y.$'
 wait_for '^2$'
 echo "ok   one log written by the shell and the programs it starts, in order"
@@ -219,7 +219,7 @@ echo "ok   the umask, /devices/null, /devices/zero"
 type_line 'echo linux > /temporary/l; linux-cat /tmp/l; linux-cat /dev/null; linux-cat /etc/passwd; linux-ls /dev'
 wait_for '^linux$'
 wait_for '^root:x:0:0:root:/users/root:/system/programs/flux$'
-wait_for '^console  disk0[[:space:]]*framebuffer  keyboard  klog  mouse  null  tty  zero$'
+wait_for '^console  disk0[[:space:]]*framebuffer  keyboard  klog  mouse  null  sound  tty  zero$'
 echo "ok   Linux programs' /tmp, /dev and /etc/passwd"
 
 type_line 'cat /system/programs/flux > big; before=$(stat -f -c %f .); cp big copy; after=$(stat -f -c %f .); echo shared $(( before - after < 64 )) $(wc -c < copy)'
@@ -328,7 +328,7 @@ echo "ok   a static Linux program's signal frames hold YMM0 to YMM15 in XSAVE's 
 # and streaming reads and writes, the clock, process_exit. (system_info
 # has 17 words and a time for each processor: 18 on this one, also for a
 # buffer that ends at the room for the most processors' times, 273; one
-# beyond it reaches the kernel's counters, and its words end at 310.)
+# beyond it reaches the kernel's counters, and its words end at 323.)
 type_line 'echo @@ native; native; echo @@ end $?'
 wait_for '^@@ end 7$'
 cat > "$work/native.expected" <<'END'
@@ -338,7 +338,7 @@ output writable
 pipe kind (stream) 4
 system info words 18
 system info words, room for the processors' times 18
-system info words, with the counters 310
+system info words, with the counters 323
 memory, free and processors make sense
 wait now (timed out) 5
 wait 50 ms (timed out) 5
@@ -525,6 +525,9 @@ first page (the file, after a write to the view)
 First page (the view)
 ELF (a program of the archive, mapped)
 a directory mapped (wrong kind) 2
+mapped over memory that is to stay (exists) 7
+mapped over it 1
+ELFB (the program, and the memory after it)
 END
 output | sed -n '/^@@ kinds$/,/^@@ kinds end 0$/p' | sed '1d;$d' | grep -v '^$' > "$work/kinds.brix"
 diff "$work/kinds.expected" "$work/kinds.brix" > "$work/kinds.diff" || fail "the other objects behave otherwise (< expected, > brixOS): $(cat "$work/kinds.diff")"

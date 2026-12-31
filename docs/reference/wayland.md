@@ -343,6 +343,11 @@ resource afterwards (sending `delete_id`). Unknown objects, unknown opcodes,
 malformed arguments, requests newer than the resource version and invalid
 new ids are answered with `wl_display.error` using libwayland's codes, and
 the client is then disconnected (`tests/245_wayland_server_errors_runtime.mlx`).
+A client that closed its connection is served to its end: a write to it
+fails, the events for it are dropped, and what it had asked before it left
+is read and handled before it is let go (`FAIL_HANGUP`), so a program may
+ask for something and end at once
+(`tests/1054_wayland_last_requests_runtime.mlx`).
 
 The Linux transport (`std/src/wayland/transport/backend.mlx`; brixOS has `backend.brixos.mlx`, the compiler picks it for that target) implements the
 five `transport.xml` rules with direct syscalls. Unix stream sockets carry
@@ -610,6 +615,29 @@ with a blurred bar and dock over it) against the compositor's damage
 tracking: frames composed only in what each output buffer lacks must
 equal frames composed from scratch, with no blur kept from an earlier
 frame; the blur itself is held against the plain box passes.
+`tests/1020_compositor_frame_tasks_runtime.mlx` plays the same random
+changes to two desktops made from one seed (a wallpaper, windows with
+title bars over a blur, a translucent window over its own blur, a popup,
+subsurfaces, a blurred bar and dock, the pointer): one composes every
+frame on one thread, the other in the frame's parallel loops
+(`std.task`: background rows, a window's rows, the ring of a frame, the
+blur's tiles, the rows on their way to a framebuffer). Every frame of
+the two must be the same bytes, the loops must have run in tasks, and
+both must keep the same blurs. Two of its three desktops are decorated as
+a session's windows are (glass title bars over a blur, frames with
+rounded corners), whose loops a desktop of plain rectangles does not
+run; it also holds the choice between the two ways to the figures it is
+given (frames in tasks known as the slower ones: none in tasks but each
+sixteenth) and the tiles' work to going back when the loop ends.
+`tests/1021_compositor_background_beside_runtime.mlx` holds the
+background that is made beside the loop (another wallpaper, colour or
+size of the output; `background.mlx`, `shared/picture.mlx`): the frames
+keep the picture they have until the new one has come, which is byte for
+byte the one made in place, with its scheme; a file that is no picture
+or is gone, twenty changes a turn apart, the output resized meanwhile,
+the loop ending with one under way, the card's renderer (nothing beside
+the loop), and the blurred backdrop the locker and the greeter can ask
+for.
 `tests/290_compositor_commit_damage_runtime.mlx` commits random frames
 with their damage: the part copied must leave the surface with the pixels
 and the opacity of a whole copy, and nothing from outside the damage.

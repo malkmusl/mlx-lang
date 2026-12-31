@@ -31,6 +31,7 @@
 #include "UserAgent.h"
 #include "UserAgentMlx.h"
 #include "port/embed/MlxDownloads.h"
+#include "port/embed/MlxMemory.h"
 #include <wtf/NeverDestroyed.h>
 #include "Widget.h"
 #include <stdio.h>
@@ -49,7 +50,7 @@ static bool tracing()
 }
 
 // MLX_WEBCORE_TRACE: what the client is told, on standard error.
-#define MLX_TRACE(...) do { if (tracing()) { fprintf(stderr, "frame loader client: " __VA_ARGS__); fputc('\n', stderr); } } while (0)
+#define MLX_TRACE(FORMAT, ...) do { if (tracing()) fprintf(stderr, "frame loader client: " FORMAT "\n" __VA_OPT__(,) __VA_ARGS__); } while (0)
 
 
 // The frame's networking context: the frame, and no storage session of
@@ -137,6 +138,8 @@ void MlxFrameLoaderClient::dispatchDidReceiveTitle(const StringWithDirection&) {
 void MlxFrameLoaderClient::dispatchDidCommitLoad(std::optional<HasInsecureContent>, std::optional<UsedLegacyTLS>, std::optional<WasPrivateRelayed>)
 {
     MLX_TRACE("committed %s", m_loader->frame().document() ? m_loader->frame().document()->url().string().utf8().data() : "(no document)");
+    if (m_loader->frame().isMainFrame())
+        MlxMemory::pageGone();
 }
 
 void MlxFrameLoaderClient::dispatchDidFailProvisionalLoad(const ResourceError& error, WillContinueLoading willContinueLoading, WillInternallyHandleFailure)

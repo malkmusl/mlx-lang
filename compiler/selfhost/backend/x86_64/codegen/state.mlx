@@ -161,6 +161,27 @@ pub const State = struct {
     deferredAtomicValue: i32
     deferredAtomicWidth: usize
     deferredAtomicPointer: usize
+    // (compareLoads, a client's.) A load read only by the branch right
+    // after it (a condbr on it; an icmp_br comparing it with a constant
+    // or, a word, with a value in a register), left to that branch at
+    // deferredCompare: a cmp of the bytes in memory, not a load and a
+    // compare of its register (Memory.deferCompare,
+    // Memory.emitDeferredCompare). deferredCompareLoad is the load.
+    compareLoads: bool
+    deferredCompare: usize
+    deferredCompareLoad: usize
+    // (How many were, for a client's trace.)
+    compareLoadCount: usize
+    // A client's (ir/save_points.mlx): the address of its marks, one per
+    // instruction, of where the function saves its callee-saved registers
+    // (a label's: bit h - 1 when the code from it on has the register of
+    // home h saved, bit 8 + h - 1 when it is saved at the label), 0 for a
+    // function that saves all on entry; the registers saved where the
+    // code being made is (its returns restore those: homeBit's bits);
+    // how many saves labels made.
+    saveMarks: usize
+    registersSaved: usize
+    savePointCount: usize
     // A load made in the home register of the add, sub, and, or or xor
     // right after it that reads it (on the left, last): there until then
     // (nextOperationHome).
@@ -234,6 +255,12 @@ pub const State = struct {
     // exported.
     linked: bool
     currentExport: bool
+    // Whether the current function keeps the caller's r14 and r15 and, in a
+    // plugin, has made an arena: an export, unless it is a plugin's that
+    // needs none (codegen/own_arena.mlx: per symbol what is known of it).
+    currentArena: bool
+    arenaNeeds: [*]u8
+    arenaNeedsKnown: bool
     // A shared object (--shared): no _start, and exported functions keep
     // the caller's aggregate arena (r14, r15) instead of reloading one.
     shared: bool
@@ -259,6 +286,9 @@ pub const State = struct {
     arenaHandlers: [*]u8
     arenaSignalReturn: bool
     rodataOffset: usize
+    // The fast back end (fx/seam.mlx's Seam) as a word; 0: every function
+    // is made here.
+    fast: usize
     // A client lowering one function at a time into LIRs of its own
     // (mlx-cc) gives each function's block labels other names: block N is
     // named .block_<N + blockLabelBase>. It may know that a value takes
@@ -353,6 +383,13 @@ pub const State = struct {
             state.*.deferredAtomicValue = 0
             state.*.deferredAtomicWidth = 0
             state.*.deferredAtomicPointer = lir_module.NONE
+            state.*.compareLoads = false
+            state.*.deferredCompare = lir_module.NONE
+            state.*.deferredCompareLoad = lir_module.NONE
+            state.*.saveMarks = 0
+            state.*.registersSaved = 0
+            state.*.savePointCount = 0
+            state.*.compareLoadCount = 0
             state.*.nextHomeValue = lir_module.NONE
             state.*.nextHomeRegister = target.Register.rax
             state.*.inPlaceCount = 0
@@ -387,6 +424,8 @@ pub const State = struct {
             state.*.currentReturnType = lir_module.NONE
             state.*.linked = Self.hasImports(lir)
             state.*.currentExport = false
+            state.*.currentArena = false
+            state.*.arenaNeedsKnown = false
             state.*.shared = false
             state.*.plugin = false
             state.*.stackArena = 0
@@ -395,6 +434,7 @@ pub const State = struct {
             state.*.arenaTable = false
             state.*.arenaSignalReturn = false
             state.*.rodataOffset = 0
+            state.*.fast = 0
             state.*.blockLabelBase = 0
             state.*.slotBudget = 24
             state.*.slotBase = 0
@@ -587,6 +627,14 @@ pub const State = struct {
         return state.*.blockEnds[index] == index
     }
 
+    // (Not in a client's code, whose objects stay as its epoch says they
+    // are, compiler/cc/epoch.mlx.)
+    fn beginsFunction(state: *Self, index: usize) -> bool {
+        if state.*.preciseSlots { return false }
+        const instruction = lir_module.getInst(state.*.lir, index)
+        return instruction.opcode == lir_module.Opcode.label && instruction.arg0 != lir_module.NONE
+    }
+
     fn isBlockEnd(opcode: lir_module.Opcode) -> bool {
         return opcode == lir_module.Opcode.label || opcode == lir_module.Opcode.br || opcode == lir_module.Opcode.condbr || opcode == lir_module.Opcode.icmp_br ||
             opcode == lir_module.Opcode.ret || opcode == lir_module.Opcode.ret_slice || opcode == lir_module.Opcode.ret_error || opcode == lir_module.Opcode.ret_error_union ||
@@ -670,7 +718,7 @@ pub const State = struct {
     }
 
     fn isUnaryValue(opcode: lir_module.Opcode) -> bool {
-        return opcode == lir_module.Opcode.copy || opcode == lir_module.Opcode.cast || opcode == lir_module.Opcode.bitcast || opcode == lir_module.Opcode.aggregate_copy || opcode == lir_module.Opcode.load || opcode == lir_module.Opcode.popcount || opcode == lir_module.Opcode.error_test || opcode == lir_module.Opcode.error_payload || opcode == lir_module.Opcode.error_payload_part || opcode == lir_module.Opcode.tuple_element || opcode == lir_module.Opcode.extend
+        return opcode == lir_module.Opcode.copy || opcode == lir_module.Opcode.cast || opcode == lir_module.Opcode.bitcast || opcode == lir_module.Opcode.aggregate_copy || opcode == lir_module.Opcode.load || opcode == lir_module.Opcode.popcount || opcode == lir_module.Opcode.error_test || opcode == lir_module.Opcode.error_payload || opcode == lir_module.Opcode.error_payload_part || opcode == lir_module.Opcode.tuple_element || opcode == lir_module.Opcode.extend || opcode == lir_module.Opcode.opaque_value
     }
 
     fn isBinaryValue(opcode: lir_module.Opcode) -> bool {
@@ -1034,10 +1082,11 @@ pub const State = struct {
         const clobber = state.*.nextClobber[index + 1]
         if clobber > last { return true }
         // (A call reads its arguments from the registers before it writes
-        // them.)
+        // them, and so does an @asm the values it is given.)
         if clobber != last { return false }
-        const reader = lir_module.getInst(state.*.lir, last).opcode
-        return reader == lir_module.Opcode.call || reader == lir_module.Opcode.direct_call
+        const reader = lir_module.getInst(state.*.lir, last)
+        if reader.opcode == lir_module.Opcode.external { return lir_module.isAssembly(state.*.lir, reader) }
+        return reader.opcode == lir_module.Opcode.call || reader.opcode == lir_module.Opcode.direct_call
     }
 
     // For a value read last as an integer argument of a call, the cache's
@@ -1687,7 +1736,9 @@ pub const State = struct {
             if Self.endsBlock(state, index) { Self.spillCache(state, index, false, true) }
             return
         }
-        if index > 0 && Self.endsBlock(state, index - 1) { Self.spillCache(state, index, false, true) }
+        // (After a function's own label the cache holds the parameters it
+        // just took, cacheParameter: they stay.)
+        if index > 0 && Self.endsBlock(state, index - 1) && !Self.beginsFunction(state, index - 1) { Self.spillCache(state, index, false, true) }
         if Self.isBlockEnd(opcode) {
             // (A branch the cache goes on past: what it holds is read
             // before the block it continues in ends, never on the other
@@ -1697,6 +1748,10 @@ pub const State = struct {
             // The arguments are read from their registers (Calls.loadRegisterArguments,
             // a parallel move); the cache is dropped once the call is made
             // (Calls.finishCall).
+            Self.spillCache(state, index, false, false)
+        } else if opcode == lir_module.Opcode.external && lir_module.isAssembly(state.*.lir, instruction) {
+            // (The values given likewise: assembly.mlx's loadValues reads
+            // them, and drops the cache after the text.)
             Self.spillCache(state, index, false, false)
         } else if Self.clobbers(instruction) {
             Self.spillCache(state, index, true, true)
@@ -1737,11 +1792,20 @@ pub const State = struct {
         const home = Self.lazyHome(state, vreg)
         if home == 0 || !Self.cacheable(state, vreg) || Self.isCached(state, vreg) || state.*.slotEpochs[vreg] == state.*.slotEpoch { return false }
         const at = Self.freeCacheRegister(state, index)
-        if at == CACHE_COUNT { return false }
+        if at == CACHE_COUNT || Self.addressReads(state, state.*.cacheOwners[at]) { return false }
         encoder.emitMovRegReg(state.*.enc, cacheRegister(at), Self.homeRegister(home))
         Self.ownCacheRegister(state, vreg, at)
         state.*.lazyEpochs[vreg] = lir_module.NONE
         return true
+    }
+
+    // Whether `value` is the base or the index of the gep left to the load
+    // being made (fusedGep): the load reads its register although the gep,
+    // an instruction before, was its last reader.
+    fn addressReads(state: *Self, value: usize) -> bool {
+        if value == lir_module.NONE || state.*.fusedGep == lir_module.NONE { return false }
+        const gep = lir_module.getInst(state.*.lir, state.*.fusedGep)
+        return gep.arg0 == value || (gep.opcode == lir_module.Opcode.gep && gep.arg1 == value)
     }
 
     pub fn pendingRaxIs(state: *Self, vreg: usize) -> bool {
@@ -2149,7 +2213,7 @@ pub const State = struct {
     fn wordsOf(types: *type_store.Store, type_id: usize) -> usize {
         if type_id == lir_module.NONE || type_id >= type_store.Store.count(types) { return 1 }
         const value = type_store.Store.get(types, type_id)
-        if value.*.kind == type_store.Kind.slice { return 2 }
+        if value.*.kind == type_store.Kind.slice || value.*.kind == type_store.Kind.block { return 2 }
         // An integer wider than a word: its words (ir/lowering/wide.mlx).
         if value.*.kind == type_store.Kind.integer && value.*.bits > 64 { return (value.*.bits + 63) / 64 }
         // An error union is its tag and then the payload's words.
@@ -2280,6 +2344,8 @@ pub const State = struct {
         state.*.fusedGep = lir_module.NONE
         state.*.deferredTest = lir_module.NONE
         state.*.deferredAtomic = lir_module.NONE
+        state.*.deferredCompare = lir_module.NONE
+        state.*.deferredCompareLoad = lir_module.NONE
         state.*.nextHomeValue = lir_module.NONE
         state.*.nextStackSlot = @intCast(i32, state.*.slotBase) + 8
         state.*.freeSlotCount = 0
@@ -2479,7 +2545,7 @@ pub const State = struct {
         if opcode == lir_module.Opcode.label || opcode == lir_module.Opcode.br || opcode == lir_module.Opcode.condbr || opcode == lir_module.Opcode.icmp_br ||
             opcode == lir_module.Opcode.ret || opcode == lir_module.Opcode.ret_slice || opcode == lir_module.Opcode.ret_error || opcode == lir_module.Opcode.ret_error_union ||
             opcode == lir_module.Opcode.unreachable_inst || opcode == lir_module.Opcode.store || opcode == lir_module.Opcode.mem_copy || opcode == lir_module.Opcode.atomic_store ||
-            opcode == lir_module.Opcode.fence || opcode == lir_module.Opcode.arena_switch || opcode == lir_module.Opcode.pause {
+            opcode == lir_module.Opcode.fence || opcode == lir_module.Opcode.arena_switch || opcode == lir_module.Opcode.pause || opcode == lir_module.Opcode.keep_alive {
             return false
         }
         return true

@@ -1,0 +1,293 @@
+// nebula's projection and transforms done by four threads at once: the
+// blocks of an image with every kind of layer (a fill, a group, its
+// masks, a clone, a filter layer, an overlay, a layer that keeps to what
+// is below it) and of an area under moves, scalings, a turn and a
+// perspective with every filter are, pixel for pixel, what one thread
+// makes, and what render.update() and transform.resample() give. Exits
+// 13.
+const std = @import("std")
+const thread = @import("std.thread")
+const device = @import("../core/device.mlx")
+const geom = @import("../core/geom.mlx")
+const scratch = @import("../core/scratch.mlx")
+const tilepool = @import("../core/tilepool.mlx")
+const mask = @import("../core/mask.mlx")
+const node = @import("../core/node.mlx")
+const image_module = @import("../core/image.mlx")
+const ops = @import("../core/ops.mlx")
+const render = @import("../core/render.mlx")
+const blend = @import("../core/blend.mlx")
+const transform = @import("../core/transform.mlx")
+const filters = @import("../filters/registry.mlx")
+const generators = @import("../generators/registry.mlx")
+
+const Device = device.Device
+const Image = image_module.Image
+const Node = node.Node
+const Matrix = transform.Matrix
+
+const WIDTH: i32 = 900
+const HEIGHT: i32 = 700
+
+// Pixels by place: noise, flat squares and holes.
+fn drawn(x: i32, y: i32, picture: u32) -> u32 {
+    const column = @bitCast(u32, x)
+    const row = @bitCast(u32, y)
+    if ((column >> 5) +% (row >> 6) +% picture) & 3 == 0 { return 0 }
+    if ((column >> 6) +% picture) & 3 == 1 { return 0xC0204060 +% picture *% 0x00251307 }
+    const mixed = (column *% 2654435761) ^ (row *% 2246822519) ^ (picture *% 3266489917)
+    return (mixed ^ (mixed >> 15)) | 0x03000000
+}
+
+fn paint(target: *Device, area: geom.Rect, picture: u32, line: [*]u32) -> void {
+    var row: i32 = 0
+    while row < area.height {
+        var column: i32 = 0
+        while column < area.width {
+            line[@intCast(usize, column)] = drawn(area.x + column, area.y + row, picture)
+            column += 1
+        }
+        _ = device.writeRect(target, geom.rect(area.x, area.y + row, area.width, 1), line, @intCast(usize, area.width))
+        row += 1
+    }
+}
+
+fn layer(image: *Image, kind: u8) -> *Node { return ops.newLayer(image, kind, "Layer", "New layer").? }
+
+// An image with a layer of every kind, its masks, an overlay in work and
+// every way of laying one on another.
+fn picture(line: [*]u32) -> *Image {
+    const image = image_module.create(std.heap.allocator(), WIDTH, HEIGHT, 72.0).?
+    const ground = layer(image, node.PAINT)
+    paint(ground.*.device.?, geom.rect(-30, -40, 980, 800), 1, line)
+    const cloud = layer(image, node.FILL)
+    generators.defaults(generators.at(generators.count() - 1).?.*.id, &cloud.*.params)
+    cloud.*.opacity = 90
+    cloud.*.blend = blend.SOFT_LIGHT_SVG
+    const group = layer(image, node.GROUP)
+    group.*.opacity = 200
+    const inside = layer(image, node.PAINT)
+    device.moveTo(inside.*.device.?, 21, 13)
+    paint(inside.*.device.?, geom.rect(100, 50, 600, 500), 2, line)
+    inside.*.blend = blend.MULTIPLY
+    const clipped = layer(image, node.PAINT)
+    paint(clipped.*.device.?, geom.rect(0, 0, 500, 700), 3, line)
+    clipped.*.inheritAlpha = true
+    clipped.*.blend = blend.DODGE
+    image.*.active = group
+    const hole = ops.newMask(image, group, node.TRANSPARENCY_MASK, "Mask", "New mask").?
+    _ = device.fill(hole.*.device.?, geom.rect(300, 200, 150, 333), 0x40404040)
+    const soft = ops.newMask(image, inside, node.FILTER_MASK, "Mask", "New mask").?
+    filters.defaults(filters.byKey("gaussian blur").?.*.id, &soft.*.params)
+    _ = device.fill(soft.*.device.?, geom.rect(0, 0, 400, 900), 0x80808080)
+    image.*.active = group
+    group.*.collapsed = true
+    const clone = layer(image, node.CLONE)
+    clone.*.cloneOf = group.*.id
+    if clone.*.device != null { device.moveTo(clone.*.device.?, 130, -90) }
+    clone.*.opacity = 128
+    const sharp = layer(image, node.FILTER)
+    filters.defaults(filters.byKey("unsharp").?.*.id, &sharp.*.params)
+    _ = device.fill(sharp.*.device.?, geom.rect(0, 0, 900, 200), mask.NOTHING)
+    const top = layer(image, node.PAINT)
+    paint(top.*.device.?, geom.rect(500, 300, 300, 300), 4, line)
+    top.*.overlay = device.create(std.heap.allocator(), 0)
+    paint(top.*.overlay.?, geom.rect(450, 350, 300, 300), 5, line)
+    top.*.overlayOpacity = 170
+    top.*.overlayMasked = true
+    image.*.selected = true
+    _ = device.fill(image.*.selection, geom.rect(500, 380, 180, 200), mask.ALL)
+    image_module.damageAll(image)
+    return image
+}
+
+fn matrixOf(which: usize) -> Matrix {
+    if which == 0 { return transform.translation(3.0, -5.0) }
+    if which == 1 { return transform.scaling(1.5, 0.75, 7.0, -3.0) }
+    if which == 2 { return transform.rotation(0.3, 20.0, 10.0) }
+    if which == 3 { return Matrix.{ .a = 1.1, .b = 0.2, .c = 3.0, .d = -0.1, .e = 0.9, .f = 5.0, .g = 0.0015, .h = -0.001, .i = 1.0 } }
+    if which == 4 { return transform.scaling(-0.07, 0.31, 100.0, 0.0) }
+    const spin = transform.rotation(0.3, 20.0, 10.0)
+    const small = transform.scaling(0.2, 0.25, 0.0, 0.0)
+    return transform.multiply(&spin, &small)
+}
+const MATRICES: usize = 6
+
+// ---------------------------------------------------------------------------
+// The threads
+
+const WORKERS: usize = 4
+const View = device.View
+
+// What they do: the jobs of a claim, each taken once.
+const Round = struct {
+    jobs: usize
+    count: usize
+    // The projection's steps (0: a transform).
+    steps: usize
+    reach: i32
+    // A transform's source and how it goes.
+    source: usize
+    plan: transform.Plan
+    left: i32
+    top: i32
+}
+
+var now: Round = undefined
+// (With its tables if it has.)
+var across: ?@immutable(*const transform.Axis) = null
+var down: ?@immutable(*const transform.Axis) = null
+var next: usize = 0
+
+fn doJobs(argument: usize) -> void {
+    while true {
+        const index = @atomicRmw(usize, &next, add, 1, acq_rel)
+        if index >= now.count { return }
+        unsafe {
+            const job = @ptrFromInt([*]device.TileJob, now.jobs) + index
+            if now.steps != 0 {
+                render.drawBlock(job, @ptrFromInt(@immutable(*const render.Step), now.steps), now.reach)
+            } else {
+                transform.drawBlock(job, @ptrFromInt(@immutable(*const View), now.source), now.plan, across, down, now.left, now.top)
+            }
+        }
+    }
+}
+
+fn doAll(into: *Device, area: geom.Rect, workers: usize) -> bool {
+    var blocks = device.blocksOf(into, area)
+    while !device.finished(&blocks) {
+        var claim = device.claimTiles(into, &blocks, 0)
+        {
+            const jobs = claim.jobs()
+            now.jobs = @intFromPtr(jobs.pointer)
+            now.count = jobs.length
+            @atomicStore(usize, &next, 0, release)
+            if workers == 1 {
+                doJobs(0)
+            } else {
+                var threads: [4]thread.RawThread = undefined
+                var worker: usize = 0
+                while worker < workers {
+                    if unsafe { thread.spawnRawInto(thread.Start.default(doJobs, worker), &threads[worker]) } != thread.Spawned.started { return false }
+                    worker += 1
+                }
+                worker = 0
+                while worker < workers {
+                    threads[worker].join()
+                    worker += 1
+                }
+            }
+        }
+        if !claim.settle() { return false }
+    }
+    return true
+}
+
+fn same(a: *Device, b: *Device, area: geom.Rect, one: [*]u32, other: [*]u32) -> bool {
+    const width = @intCast(usize, area.width)
+    device.readRect(a, area, one, width)
+    device.readRect(b, area, other, width)
+    return !device.differs(one, width, other, width, width, @intCast(usize, area.height))
+}
+
+fn projection(one: [*]u32, other: [*]u32) -> u8 {
+    const image = picture(one)
+    const all = image_module.bounds(image)
+    const pool = scratch.common()
+    const reach = render.margin(image.*.root)
+    if reach < 4 { return 20 }
+    var round: usize = 0
+    while round < 6 {
+        const mark = scratch.mark(pool)
+        const spread = device.create(std.heap.allocator(), 0).?
+        const steps = render.stepsOf(image, geom.grown(all, reach), pool)
+        if steps == null { return 21 }
+        now.steps = @intFromPtr(steps.?)
+        now.reach = reach
+        const done = doAll(spread, all, WORKERS)
+        render.drop(steps)
+        scratch.release(pool, mark)
+        if !done { return 22 }
+        image_module.damageAll(image)
+        _ = render.update(image)
+        if !same(spread, image.*.projection, geom.grown(all, 20), one, other) { return 23 }
+        if device.pixel(spread, 640, 450) >> 24 == 0 { return 24 }
+        device.destroy(spread)
+        // Another picture: a layer less, from the topmost down.
+        const top = node.childCount(image.*.root)
+        if top > 1 { node.childAt(image.*.root, top - 1).*.visible = false }
+        if top > 1 && round > 0 { node.childAt(image.*.root, top - 2).*.visible = round & 1 == 0 }
+        round += 1
+    }
+    // (An overlay is its tool's: here ours.)
+    for child in image.*.root.*.children.items() {
+        if child.*.overlay != null { device.destroy(child.*.overlay.?) }
+        child.*.overlay = null
+    }
+    image_module.destroy(image)
+    now.steps = 0
+    return 0
+}
+
+fn transforms(one: [*]u32, other: [*]u32) -> u8 {
+    const allocator = std.heap.allocator()
+    const source = device.create(allocator, 0).?
+    device.moveTo(source, 13, -77)
+    paint(source, geom.rect(-80, -60, 500, 430), 7, one)
+    const area = geom.rect(-300, -270, 1100, 930)
+    const pool = scratch.common()
+    var which: usize = 0
+    while which < MATRICES {
+        const m = matrixOf(which)
+        var filter: u8 = 0
+        while filter < 5 {
+            const spread = device.create(allocator, 0).?
+            device.moveTo(spread, -5, 31)
+            const alone = device.create(allocator, 0).?
+            device.moveTo(alone, -5, 31)
+            const mark = scratch.mark(pool)
+            if !transform.planOf(source, &m, filter, &now.plan) { return 30 }
+            const seen = device.view(source, now.plan.extent).?
+            now.source = @intFromPtr(seen)
+            across = null
+            down = null
+            now.left = area.x
+            now.top = area.y
+            if transform.scales(&now.plan, area) {
+                const plan = &now.plan
+                across = transform.buildAxis(pool, area.x, @intCast(usize, area.width), plan.*.inverse.a, plan.*.inverse.c, plan.*.filter, false, 0, 0)
+                down = transform.buildAxis(pool, area.y, @intCast(usize, area.height), plan.*.inverse.e, plan.*.inverse.f, plan.*.filter, false, 0, 0)
+                if across == null || down == null { return 31 }
+            } else if which == 1 && filter != transform.NEAREST {
+                return 32
+            }
+            const done = doAll(spread, area, WORKERS)
+            device.dropView(seen)
+            scratch.release(pool, mark)
+            if !done { return 33 }
+            if !transform.resample(source, alone, &m, filter, area) { return 34 }
+            // (A move by whole pixels goes another way there, and copies.)
+            if !same(spread, alone, geom.rect(-310, -280, 1120, 950), one, other) { return 35 }
+            if device.isBlank(spread) || device.tileCount(spread) != device.tileCount(alone) { return 36 }
+            device.destroy(alone)
+            device.destroy(spread)
+            filter += 1
+        }
+        which += 1
+    }
+    device.destroy(source)
+    return 0
+}
+
+pub fn main() -> u8 {
+    const memory = std.heap.allocator().alloc(1200 * 1200 * 8, 16)
+    if memory == null { return 1 }
+    const one: [*]u32 = unsafe { @ptrCast([*]u32, memory.?) }
+    const other = one + 1200 * 1200
+    var code = projection(one, other)
+    if code == 0 { code = transforms(one, other) }
+    if code != 0 { return code }
+    if tilepool.liveTiles() != 0 { return 14 }
+    return 13
+}

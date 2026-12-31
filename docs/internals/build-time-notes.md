@@ -1008,9 +1008,13 @@ memory: the reader adds the four section symbols, puts the locals
 before the globals and gives every object all of its sections, and the
 linker lays out what it is given in that order, so `mlx-cc -o p x.c`
 and `mlx-cc -c x.c && mlx-cc -o p x.o` already made different programs
-(24 bytes more data in `arith`, for one). mlx-cc writes the object as it
+(24 bytes more data in `arith`, for one). mlx-cc wrote the object as it
 is in memory instead (`compiler/selfhost/object/unit.mlx`: the
-sections, symbols and relocations in order, a dozen lines of format)
+sections, symbols and relocations in order, a dozen lines of format).
+Since every function and variable is a part of its own that the linker
+places by itself (compiler/cc/README.md, "Objects in parts"), the order
+is the linker's, and mlx-cc writes the object file's
+own bytes (`relocatable.image`)
 into a memfd and `execve`s mlx-ld on `/proc/self/fd/N`, the objects and
 archives of the command line in order, `-l:SONAME` for each library and
 `--dynamic-linker`/`-s`/`-Map`; no temporary file, the compiler's arena

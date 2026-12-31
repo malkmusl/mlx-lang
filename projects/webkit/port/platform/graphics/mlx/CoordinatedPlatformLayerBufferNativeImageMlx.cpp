@@ -17,6 +17,7 @@
 #include "CoordinatedPlatformLayerBufferRGB.h"
 #include "GLFence.h"
 #include "MlxDarkImages.h"
+#include "MlxPicture.h"
 #include "NativeImage.h"
 #include "TextureMapperFlags.h"
 #include <skia/core/SkPixmap.h>
@@ -100,8 +101,11 @@ bool CoordinatedPlatformLayerBufferNativeImage::tryEnsureBuffer(UseSkiaForCompos
     if (m_buffer)
         return true;
     const auto& image = m_image->platformImage();
+    if (!image)
+        return false;
     SkPixmap pixmap;
-    if (!image || !image->peekPixels(&pixmap))
+    auto kept = MlxPicture::pixels(*image);
+    if (!(kept.isNull() ? image->peekPixels(&pixmap) : kept.peekPixels(&pixmap)))
         return false;
     OptionSet<BitmapTexture::Flags> textureFlags;
     if (m_image->hasAlpha())

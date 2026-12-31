@@ -1,7 +1,7 @@
 // The Mlx port's WEBPImageDecoder (PORT.md, "Images"): the class
 // ScalableImageDecoder::create names, found before WebKit's
 // (platform/image-decoders/webp, libwebp's, is not compiled); its WebP
-// images decoded by std.webp (an animation's first frame for now).
+// images and animations decoded by std.webp.
 #pragma once
 
 #include "MlxImageDecoder.h"

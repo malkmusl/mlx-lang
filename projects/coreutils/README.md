@@ -6,13 +6,16 @@ modules next to it: the CLI diagnostic helpers in `common.mlx`, the digest
 tools' shared program in `digest_cli.mlx` (md5sum, sha1sum, sha224sum,
 sha256sum, sha384sum, sha512sum and b2sum are each a call to it, and cksum
 takes its digests from it), and base2 and line wrapping for the base
-encodings in `codec.mlx`. Path manipulation and canonicalization,
+encodings in `codec.mlx`, and what a utility writes, gathered into a few
+system calls (`output.mlx`). Path manipulation and canonicalization,
 chmod-style mode parsing, sized-number/duration parsing, POSIX-ish word
 splitting, calendar/timestamp parsing, the digests (MD5, SHA-1, SHA-2,
 BLAKE2b) and RFC 4648's encodings were generalized out of these examples
 into `std.path`, `std.mode`, `std.parse`, `std.shell`, `std.calendar`,
 `std.md5`, `std.sha1`, `std.sha2`, `std.blake2` and `std.base64`
 respectively, so other MLX programs can reuse them too.
+
+![A few of them in pipes, in the terminal of brixOS](../brix/screenshots/tools.png)
 
 Every utility calls `std.crash.install()` first thing in `main`, as the
 desktop programs do: a crash (a failed runtime check, a bad pointer, a stack
@@ -72,7 +75,7 @@ Initial utilities:
 - `paste`: serial and parallel line merging with delimiter lists and NUL records
 - `shuf`: Fisher-Yates permutations of lines, arguments, and ranges with head counts, repeats, and random sources
 - `date`: current, epoch, reference-file, and ISO/RFC-style dates with format specifiers and UTC
-- `sort`: byte-order sorting with keys, field separators, numeric/reverse/unique/stable modes, checks, and output files
+- `sort`: byte-order sorting with keys, field separators, numeric/reverse/unique/stable modes, checks, and output files; the lines go out 64 KiB at a time (600,000 lines: 242 writes where there were 1,200,000); fields, blanks (`b` at a key's start or end), `-n`'s signs and zeros, `-u` and the order of lines the options call equal are POSIX's, checked against the reference sort over random input (`-g` compares as `-n` does: no exponents, infinities or NaN)
 - `join`: relational joins on sorted files with unpaired lines, empty fills, field selection, headers, and case folding
 - `split`: line, byte, and line-byte splitting with suffix lengths, numeric/hex suffixes, and separators
 - `fmt`: paragraph reflow with width, uniform spacing, and split-only modes

@@ -348,8 +348,11 @@ stop
 echo "ok   who may ask beside root: a program of user 7 that draws on the display (has mapped it) once the display's node is user 7's; not while the node is root's, not without drawing on it, and not user 8's program"
 
 # ---- 10. a display no driver of ours sets ----
+# (A file with the firmware's code and its variables in one, which -bios
+# takes, before the ones that may hold the code alone, which it does not:
+# Arch has the first under edk2/x64.)
 firmware=""
-for candidate in /usr/share/ovmf/OVMF.fd /usr/share/qemu/OVMF.fd /usr/share/OVMF/OVMF.fd /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_CODE.fd /usr/share/edk2/ovmf/OVMF_CODE.fd /usr/share/edk2/x64/OVMF_CODE.4m.fd; do
+for candidate in /usr/share/edk2/x64/OVMF.4m.fd /usr/share/ovmf/OVMF.fd /usr/share/qemu/OVMF.fd /usr/share/OVMF/OVMF.fd /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_CODE.fd /usr/share/edk2/ovmf/OVMF_CODE.fd /usr/share/edk2/x64/OVMF_CODE.4m.fd; do
     [[ -f $candidate ]] && firmware=$candidate && break
 done
 if [[ -z $firmware ]] || ! qemu-system-x86_64 -device help 2> /dev/null | to_end grep -q 'name "cirrus-vga"'; then

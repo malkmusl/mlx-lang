@@ -8,6 +8,10 @@
 // SkiaPaintingEngine on its worker threads) when that is the whole tile,
 // else of a raster surface the buffers of its parts are copied into on the
 // compositor thread. The header's texture member stays empty.
+//
+// More than half of a page's tiles are of one colour, most of them nothing
+// at all (a layer larger than what is on it) or the page's ground: a tile
+// of nothing holds no pixels, and those of one colour share one's.
 #include "config.h"
 #include "SkiaBackingStore.h"
 
@@ -21,8 +25,13 @@ WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_BEGIN
 #include <skia/core/SkImage.h>
 #include <skia/core/SkPixmap.h>
 WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_END
+#include <optional>
+#include <string.h>
 #include <wtf/HashMap.h>
+#include <wtf/Lock.h>
+#include <wtf/NeverDestroyed.h>
 #include <wtf/TZoneMallocInlines.h>
+#include <wtf/Vector.h>
 
 namespace WebCore {
 
@@ -91,6 +100,72 @@ static bool cutToClip(const SkRect& clip, SkRect& tile, SkRect& source)
     return true;
 }
 
+// Which of a layer's tiles a canvas can show at all: those that touch its
+// clip, taken once in the layer's own coordinates, and the frame's damage.
+// Plain comparisons of rectangles: asked of the canvas tile by tile
+// (quickReject), each was mapped through the matrix, and the tree behind
+// every backdrop filter is walked once more, all its tiles asked again. For
+// a layer that is moved and scaled only, the clip in its coordinates is
+// plain arithmetic too; else the canvas is asked, with the layer's matrix
+// set in it. (The clip's bounds are a little wide, and of a turned layer
+// wider: more tiles than needed are drawn then, under the clip, never
+// fewer.)
+class MlxTilesInView {
+public:
+    // CANVAS draws the layer through its own matrix, or through MATRIX
+    // after that: the one the damage is seen through.
+    MlxTilesInView(SkCanvas& canvas, const SkMatrix* matrix, const SkiaDamageRegion* damage)
+        : m_matrix(matrix ? *matrix : canvas.getLocalToDeviceAs3x3())
+        , m_damage(damage)
+        , m_plain(isPlain(m_matrix))
+    {
+        SkMatrix whole = matrix ? SkMatrix::Concat(canvas.getLocalToDeviceAs3x3(), *matrix) : m_matrix;
+        if (isPlain(whole)) {
+            auto device = canvas.getDeviceClipBounds();
+            if (!device.isEmpty()) {
+                device.outset(1, 1);
+                m_clip = SkRect::MakeLTRB((device.fLeft - whole.getTranslateX()) / whole.getScaleX(), (device.fTop - whole.getTranslateY()) / whole.getScaleY(),
+                    (device.fRight - whole.getTranslateX()) / whole.getScaleX(), (device.fBottom - whole.getTranslateY()) / whole.getScaleY());
+            }
+        } else if (matrix) {
+            SkAutoCanvasRestore restore(&canvas, true);
+            canvas.concat(*matrix);
+            m_clip = canvas.getLocalClipBounds();
+        } else
+            m_clip = canvas.getLocalClipBounds();
+    }
+
+    bool none() const { return m_clip.isEmpty(); }
+    const SkRect& clip() const { return m_clip; }
+
+    // TILE's rectangle on the device.
+    SkRect onDevice(const SkRect& tile) const
+    {
+        if (!m_plain)
+            return m_matrix.mapRect(tile);
+        float scaleX = m_matrix.getScaleX();
+        float scaleY = m_matrix.getScaleY();
+        float moveX = m_matrix.getTranslateX();
+        float moveY = m_matrix.getTranslateY();
+        return SkRect::MakeLTRB(tile.fLeft * scaleX + moveX, tile.fTop * scaleY + moveY, tile.fRight * scaleX + moveX, tile.fBottom * scaleY + moveY);
+    }
+
+    bool shows(const SkRect& tile) const
+    {
+        if (tile.fLeft >= m_clip.fRight || tile.fRight <= m_clip.fLeft || tile.fTop >= m_clip.fBottom || tile.fBottom <= m_clip.fTop)
+            return false;
+        return !m_damage || m_damage->intersects(onDevice(tile));
+    }
+
+private:
+    static bool isPlain(const SkMatrix& matrix) { return matrix.isScaleTranslate() && matrix.getScaleX() > 0 && matrix.getScaleY() > 0; }
+
+    const SkMatrix m_matrix;
+    const SkiaDamageRegion* const m_damage;
+    const bool m_plain;
+    SkRect m_clip { SkRect::MakeEmpty() };
+};
+
 void SkiaBackingStore::paintToCanvas(SkCanvas& canvas, const SkPaint& paint, const SkiaDamageRegion* damageRegion)
 {
     if (m_tiles.isEmpty())
@@ -99,14 +174,15 @@ void SkiaBackingStore::paintToCanvas(SkCanvas& canvas, const SkPaint& paint, con
     auto matrix = canvas.getLocalToDeviceAs3x3();
     auto sampling = samplingOptionsForMatrix(matrix);
     auto constraint = requiresStrictSourceConstraint(sampling) ? SkCanvas::kStrict_SrcRectConstraint : SkCanvas::kFast_SrcRectConstraint;
-    auto clip = canvas.getLocalClipBounds();
+    // (The damage, not only the clip's bounds: two damaged rectangles far
+    // apart make a clip as large as the frame.)
+    MlxTilesInView view(canvas, nullptr, damageRegion);
+    if (view.none())
+        return;
+    const auto& clip = view.clip();
     SkPaint tilePaint = paint;
     for (auto& tile : m_tiles.values()) {
-        if (canvas.quickReject(tile.rect()))
-            continue;
-        // (The damage, not only the clip's bounds: two damaged rectangles
-        // far apart make a clip as large as the frame.)
-        if (damageRegion && !damageRegion->intersects(matrix.mapRect(tile.rect())))
+        if (!view.shows(tile.rect()))
             continue;
         auto image = tile.image();
         if (!image)
@@ -128,11 +204,12 @@ void SkiaBackingStore::appendImageSetEntries(SkCanvas& canvas, const SkMatrix& c
     if (damageRegion && !ctm.invert(&inverse))
         return;
     FloatRect layer { { }, m_size };
-    SkAutoCanvasRestore restore(&canvas, true);
-    canvas.concat(ctm);
-    auto clip = canvas.getLocalClipBounds();
+    MlxTilesInView view(canvas, &ctm, damageRegion);
+    if (view.none())
+        return;
+    const auto& clip = view.clip();
     for (auto& tile : m_tiles.values()) {
-        if (canvas.quickReject(tile.rect()))
+        if (!view.shows(tile.rect()))
             continue;
         auto image = tile.image();
         if (!image)
@@ -146,7 +223,7 @@ void SkiaBackingStore::appendImageSetEntries(SkCanvas& canvas, const SkMatrix& c
             images.append(SkCanvas::ImageSetEntry(image, source, destination, matrixIndex, opacity, edges, false));
             continue;
         }
-        auto device = ctm.mapRect(destination);
+        auto device = view.onDevice(destination);
         if (!damageRegion->intersects(device))
             continue;
         damageRegion->forEachDamagedSubRect(device, destination, source, inverse, [&](const SkRect& subSource, const SkRect& subDestination) {
@@ -233,6 +310,51 @@ static sk_sp<SkImage> imageOf(const SkPixmap& pixels, CoordinatedTileBuffer& buf
     return image;
 }
 
+// The one word that all of PIXELS are.
+static std::optional<uint32_t> onlyWordOf(const SkPixmap& pixels)
+{
+    size_t size = pixels.computeByteSize();
+    if (pixels.rowBytes() != pixels.info().minRowBytes() || size < sizeof(uint32_t))
+        return std::nullopt;
+    auto* words = static_cast<const uint32_t*>(pixels.addr());
+    size_t count = size / sizeof(uint32_t);
+    // (Two at a time: a tile has 65536, and is looked at when it is painted.)
+    uint64_t two = words[0] | static_cast<uint64_t>(words[0]) << 32;
+    size_t i = 0;
+    for (; i + 1 < count; i += 2) {
+        uint64_t next;
+        memcpy(&next, words + i, sizeof(next));
+        if (next != two)
+            return std::nullopt;
+    }
+    if (i < count && words[i] != words[0])
+        return std::nullopt;
+    return words[0];
+}
+
+// The image of a tile that is WORD all over: one that another tile has, or
+// BUFFER's (its PIXELS) for others to share from now on.
+static sk_sp<SkImage> imageOfOneWord(uint32_t word, const SkPixmap& pixels, CoordinatedTileBuffer& buffer)
+{
+    struct Shared {
+        uint32_t word;
+        sk_sp<SkImage> image;
+    };
+    static Lock lock;
+    static NeverDestroyed<Vector<Shared>> images;
+    Locker locker { lock };
+    // (Those that no tile has any more go.)
+    images->removeAllMatching([](auto& shared) { return shared.image->unique(); });
+    for (auto& shared : images.get()) {
+        if (shared.word == word && shared.image->imageInfo() == pixels.info())
+            return shared.image;
+    }
+    auto image = imageOf(pixels, buffer);
+    if (image)
+        images->append({ word, image });
+    return image;
+}
+
 // A painted buffer (the tile's DIRTYRECT, from the tile's origin; the tile
 // at TILERECT of the layer, in device pixels) made the tile when it is all
 // of it, else copied into it.
@@ -253,7 +375,13 @@ void SkiaBackingStore::Tile::update(const IntRect& dirtyRect, const IntRect& til
     auto info = SkImageInfo::Make(size.width(), size.height(), kBGRA_8888_SkColorType, buffer.supportsAlpha() ? kPremul_SkAlphaType : kOpaque_SkAlphaType, SkColorSpace::MakeSRGB());
     SkPixmap pixels(info, painted.data(), painted.stride());
     if (size == tileRect.size() && dirtyRect == IntRect({ }, size)) {
-        if (auto image = imageOf(pixels, buffer)) {
+        auto word = onlyWordOf(pixels);
+        if (word && !*word && buffer.supportsAlpha()) {
+            m_surface = nullptr;
+            m_cachedImage = nullptr;
+            return;
+        }
+        if (auto image = word ? imageOfOneWord(*word, pixels, buffer) : imageOf(pixels, buffer)) {
             m_surface = nullptr;
             m_cachedImage = WTF::move(image);
             return;

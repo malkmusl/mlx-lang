@@ -43,7 +43,8 @@ software that needs it and for comparing with it, as the checks do.
            [-MD|-MMD] [-MF DEP] [-MT TARGET]
            [-s] [-Wl,-Map=FILE] [-Wl,-rpath,DIR] FILE.c... [FILE.o...] [LIB.a...]
     mlx-ar rcs LIB.a FILE.o...  |  mlx-ar t LIB.a  |  mlx-ar x LIB.a
-    mlx-ld [-o OUT] [--dynamic-linker PATH] [-rpath DIR] [-s] [-Map FILE] [-L DIR]
+    mlx-ld [-o OUT] [--dynamic-linker PATH] [-rpath DIR] [-s] [-Map FILE]
+           [--no-gc-sections] [--print-gc-sections] [--why-live=NAME] [-L DIR]
            [-lNAME] [-l:FILE] FILE.o... LIB.a... LIB.so...
 
 The `.c` files given together are compiled as one, each a translation
@@ -64,13 +65,13 @@ glibc's) and
 The link is mlx-ld's: mlx-cc compiles the `.c` files into the one
 object, resolves `-L`/`-l` (and adds mlxlibcpp for C++), and then
 runs `mlx-ld` in its own place (execve: the compiler's memory is gone
-before the link starts), handing it the object as it is in memory
-(`compiler/selfhost/object/unit.mlx`, in a memfd: the linker sees the
-same sections, symbols and relocations in the same order, so the
-program is byte for byte what the linker inside mlx-cc made) followed
+before the link starts), handing it the bytes `-c` would have written to
+a file, in a memfd, followed
 by the `.o` and `.a` files in order, `-l:SONAME` for each library the
 program needs, `--dynamic-linker`, `-s`, `-Map` and the `-Wl,-rpath`
-options as they were given. `-rpath DIR` (`-Wl,-rpath,DIR` to mlx-cc;
+options as they were given (so are `-Wl,--no-gc-sections`,
+`-Wl,--print-gc-sections` and `-Wl,--why-live=NAME`: what of the objects
+the program goes without). `-rpath DIR` (`-Wl,-rpath,DIR` to mlx-cc;
 `-rpath=DIR`, `--rpath`) writes DT_RUNPATH, where the dynamic linker
 looks for the program's libraries first: the directories of each
 `-rpath` after those before, `$ORIGIN` the program's own directory
@@ -296,6 +297,24 @@ output byte for byte as before (its lowering makes none of them):
   `external` may read and write memory and is a barrier to the passes
   that keep values in or out of it; an `external_value` is an address
   computed, dropped when nothing reads it.
+- `fence` in `ORDER_COMPILER`: a barrier over all memory without an
+  instruction (an asm that says "memory", the signal fence). No load is
+  taken from before it, a store before it is made, and a place of the
+  frame whose address went out is memory too; the values in registers and
+  slots stay. An `atomic_load` that acquires is such a barrier beside the
+  load. `keep_alive` reads a value and does nothing: it is in a register
+  or a slot until there. `opaque_value` is its operand as a new value
+  nothing is known of. The passes: `operands.mlx` names the operands of
+  the two (what finds a value's last reader, `block_order.mlx`,
+  `split.mlx`, the registers), `escape.mlx` says that an `opaque_value`
+  may be its operand's address, `optimize.mlx` (`isBarrier`) and
+  `region_loads.mlx` forget what memory holds, a place used by either is
+  not promoted.
+- An operand an instruction computes with is never missing
+  (`operands.needs`, `lacks`): an expression without a value where one is
+  read (a call of a void function as a condition, a result type the front
+  end did not find) is an error at its place, here and in gen.mlx's code;
+  mlx4 checks its own LIR the same way (`pipeline.mlx`).
 - `FLAG_C_CALL` on a call or a return: the C ABI's conventions. A call
   sets al to the number of vector registers its arguments take (a
   variadic callee reads it), so a call through a pointer goes through
@@ -323,7 +342,13 @@ syntax tree; 600 for one declared `always_inline`; never one declared
 `noinline`, variadic, or recursive into itself) is lowered as the body
 in place of the call, to a depth of 4 and 20000 nodes a caller
 (libpas's always_inline chains, which pass their configurations as
-structs by value, fit). The arguments are stored into the parameters,
+structs by value, fit). A *leaf* (a body with no call, no loop, no
+switch and no jump to a label: member moves and arithmetic, skvx::join,
+a lane's sum) of up to 96 nodes is inlined at any depth down to 24, as
+the tiny bodies are: nothing of it is inlined further, and Skia's
+operators reach their leaves seven and more calls down. `*&x`, how the
+front end writes a reference bound to an object, counts for nothing.
+The arguments are stored into the parameters,
 which are locals of the caller from then on (slots, or places of its
 frame below its own locals; a struct's bytes copied into its place), a
 `return` stores the result into a slot (a struct is made into the
@@ -341,7 +366,50 @@ place of the frame that is only loaded and stored whole, one width
 or temporary of such a type, a struct copied through) becomes an 8-byte
 slot like a scalar local's, which the optimizer forwards loads of and
 the register pass may keep in a register (`MLX_CC_PROMOTE=0`: not;
-ir.promotePlaces). A place that is copied, passed on by value and read
+ir.promotePlaces). Before that a place of at most 64 bytes whose address
+only plain loads, plain stores and zeroings of constant offsets use (a
+rectangle, a layout unit beside its flag, a box of floats, a struct
+passed or returned in registers, the pieces of a copy) is divided into
+*atoms* at the boundaries of its accesses, and each atom becomes such a
+slot (`compiler/cc/split.mlx`): a member's load is its slot's value, a
+copy between two such places is one slot store per atom, a copy from or
+to memory is one load or store of each atom's width, and a load wider
+than an atom (the struct returned in rax) is composed of the atoms with
+shifts, each cut to its width, so what one atom never held (an optional's
+value beside its flag) cannot reach its neighbour. Floats move as bits
+(no conversion; a NaN's payload and a zero's sign pass). What keeps a
+place in memory: its address stored, passed to a call, compared, given to
+inline assembly or a variable index; a volatile or atomic access (those
+are other instructions than load and store); an access that reaches
+outside it; a place nothing stores to; one over 64 bytes; another split
+place whose accessed bytes overlap it; the values of the packed-vector
+lowering. A word of the object that holds a pointer or a 64-bit integer
+by its C type (or that an 8-byte access takes whole, in a char array
+something is constructed in) is one atom, whatever else reaches into it:
+the byte an empty optional stores beside the pointer it later holds is
+masked into the word, a union's narrow member shifted out of it, and a
+copy keeps the word whole on both its sides. JavaScriptCore's collector
+scans registers and stack for pointers, and its other threads read
+JSValues while they are copied: a pointer cut at that byte would be
+found nowhere and freed (tests/cpp/pointerwords.cpp scans its own stack).
+A place with an access from such a word into the next (a packed member)
+stays in memory. A function that calls setjmp is the stack machine's and
+has no LIR. A try (-fexceptions) is such a function, a throw a longjmp to it: there
+are no landing pads, and none reads a place. A slot that
+only ever holds one address into one place (a reference to a member
+bound in an inlined body, `const V& a = v.lo`) is that address: its
+loads are the member, and its stores go when the place is split; a slot
+that holds one member or another, or a pointer that moves, is none. A
+memcpy of a constant 1 to 64 bytes from or to a frame place whose result
+nothing reads (a float's bits, a vector loaded unaligned) is made the
+loads and stores of a struct copy before, so that its place may be
+split. The trace
+(`MLX_CC_LIR_TRACE=1`) names each place split with its atoms, and each
+that stays with the reason; `MLX_CC_STATS=1` counts them. To bisect:
+`MLX_CC_SPLIT=0` (off), `MLX_CC_SPLIT_FUNCTION=TEXT` (only functions
+whose symbol contains TEXT), `MLX_CC_SPLIT_LIMIT=N` (only the first N
+places of the run). `tools/cc_split_fuzz.py` compares random programs of
+such structs with clang's builds and with the pass off. A place that is copied, passed on by value and read
 in parts, but whose address nothing else takes (a struct passed by
 value through inlined calls: libpas's heap configuration, a 1 KiB
 compound literal handed down ten `always_inline` levels), has its
@@ -366,7 +434,21 @@ and places dropped, why the others were not folded), each fold (the
 load, the write followed, the value) and the frame before and after
 packing. `tests/pasconfig.c` is libpas's shape; tools/check_cc.sh checks
 that its `allocate` keeps no copy, no zeroing and no place of the
-configuration. An inline function of a header (a weak
+configuration. A load read by nothing but the branch after it is
+compared in memory (`cmp BYTE PTR [rdi+5], 0x21`: the back end's
+`State.compareLoads`, `MLX_CC_COMPARE_LOADS=0`: not;
+`tests/compareloads.c`; `tests/compareloadslive.c` is the case of a value
+whose last reader is the comparison), and a block that ends in a call of a function
+that does not return (an assertion's crash) goes behind its function's
+other code, so the code after the check follows its branch
+(`compiler/selfhost/ir/block_order.mlx`, `MLX_CC_COLD_LAST=0`: not;
+`tests/coldlast.c`). A function saves the callee-saved registers it
+keeps values in where its blocks first use them, and restores them only
+at the returns behind that, so a short way out (a cache's hit) pays for
+neither, with `MLX_CC_SAVE_POINTS=1` (`compiler/selfhost/ir/save_points.mlx`,
+`tests/savepoints.c`; not by default: JavaScriptCore's hot functions
+gain 0.07 % by it, they lack registers, not ways out). The LIR trace counts all three per
+function. An inline function of a header (a weak
 symbol) is still made in a unit that inlines every call of it, as a
 call would have it: another unit may call it with only its declaration
 in sight (WebCore's `*Inlines.h`). `MLX_CC_STATS` counts the calls
@@ -410,9 +492,10 @@ in `/usr/local/lib/mlx-cc/include`.
 | Types and syntax tree | `types.mlx`, `ast.mlx` |
 | Parser | `cursor.mlx`, `state.mlx`, `scope.mlx`, `decl.mlx`, `initializer.mlx`, `expr.mlx`, `stmt.mlx`, `typing.mlx`, `eval.mlx` |
 | Code | `ir.mlx`, `irgen.mlx` (function bodies through mlx4's LIR and back end, below), `x86.mlx` (instructions), `gen.mlx` (expressions, calls), `genstmt.mlx` (statements, functions: the stack machine) |
-| Object and program | `program.mlx` (linking by name, data area, the relocatable object; the program through mlx-ld), `compiler/ld/main.mlx` (mlx-ld: `compiler/selfhost/object/link.mlx` as a program, the link map), `ar.mlx` (mlx-ar) |
+| Object and program | `parts.mlx` (the functions, variables and literals an object is made of, "Objects in parts", below), `program.mlx` (linking by name, the relocatable object; the program through mlx-ld), `compiler/ld/main.mlx` (mlx-ld: `compiler/selfhost/object/link.mlx` as a program, the link map), `ar.mlx` (mlx-ar) |
 | The C variant | `standard.mlx` (`-std=`: the macros, the keywords) |
 | Prefix snapshots | `snapshot.mlx` (below) |
+| What the source says without effect | `passedover.mlx` ("Passed over", below) |
 | Driver | `main.mlx` |
 
 Function bodies go through mlx4's LIR ("The LIR back end", below); what
@@ -426,7 +509,9 @@ less from that area, each eightbyte from the general registers' part or
 the SSE registers' by its class, when all of them still fit the
 registers, and from the stack otherwise, as it takes larger ones
 (`tests/varargstructs.c`, `tests/cpp/varargclasses.cpp`; with objects
-g++ made, `tests/cpp/arglink`). Globals live in the object's `.data`;
+g++ made, `tests/cpp/arglink`). Globals live in the object's `.data`,
+those of zeros in `.bss`, what the program only reads in `.rodata`
+("Objects in parts", below);
 a name of another object is a relocation of the standard kinds
 (`R_X86_64_PLT32` for a call, `PC32` for an address, `64` for one held
 by data), and a unit's long double and wide integer initializers that
@@ -446,8 +531,9 @@ made first (`tests/cpp/threadobjects.cpp`, `tests/cpp/threadunits`). The linker 
 the references between the objects, makes a stub and a GOT slot for
 every name no object defines (the libraries' functions and variables
 such as `stdout` alike), and makes `_start` and `__mlxcc_init`, which
-writes the addresses held by data and runs the init functions before
-`main(argc, argv, envp)`. Static functions nothing refers to are left
+writes the addresses of the libraries' functions and variables that data
+holds (the program's own are in its file) and runs the init functions
+before `main(argc, argv, envp)`. Static functions nothing refers to are left
 out.
 
 A program carries its symbol table (`.symtab`, `.strtab`): every
@@ -464,6 +550,43 @@ each frame's function. (A line table of every statement's line is not
 written yet; the marks are where it would come from.) `-s` (or
 `--strip-all`, `-Wl,-s`) leaves the tables out. `-Wl,-Map=FILE` writes
 the functions by their offsets in the code.
+
+### Objects in parts
+
+Every function, variable, table (a virtual one, a `switch`'s, a floating
+constant) and literal of an object is a part of its own (`parts.mlx`): a
+symbol with its size and alignment, nameless for what has no name, and a
+reference from one to another is a relocation by that symbol, with the
+distance from its start (one past an array's end names the array, a
+label's address its function). So the linker can leave out what the
+program does not reach, take one of several weak definitions with all
+that only it needs, and place equal literals once
+(`compiler/selfhost/object/relocatable.mlx` says the form;
+`parts_check.mlx` beside it holds an object to it, and
+`tests/928_object_parts_runtime.mlx` that program to objects with one
+mistake each). An object with file-level asm is not divided: that text
+may count on what lies beside it.
+
+What an object holds of all that a file names:
+
+- functions and variables with external linkage; those with
+  `__attribute__((used))` (or `retain`), `static` ones too, which the
+  linker keeps as well; what an explicit instantiation names;
+- anything else when something made refers to it: a static function or
+  variable, an inline one, a literal, a vtable. An inline function whose
+  every call was made in place is not made, and no `__func__` is text in
+  the object unless the function reads it;
+- but an inline function or variable whose declaration and body stand in
+  two files is made wherever the body is seen, called or not: another
+  file may have only the declaration and still use it
+  (`tests/cpp/apartunits`). C++ calls that program wrong
+  ([dcl.inline]), other compilers forgive it as long as one object holds
+  the function, and WebKit's `FooInlines.h` lean on it.
+
+`.rodata` holds literals, tables and the objects declared `const` whose
+bytes are their value: no `mutable` or `volatile` member, no constructor
+or initializer that runs (`tests/cpp/constantparts.cpp`). A const hidden
+in a C typedef is not seen: such an object is in `.data`.
 
 ### Prefix snapshots
 
@@ -704,16 +827,48 @@ them relocated against the code: Lua's interpreter dispatches so,
 `__attribute__`, and with GCC's builtins: the bit builtins
 (`__builtin_clz`, `ctz`, `popcount`, `bswap`, `ffs`, `builtins.mlx`,
 as bsr, bsf, popcnt and bswap instructions, constant-folded in
-constexpr code), `asm` statements (`asm volatile("" ::: "memory")` as
-a compiler fence; any other text assembled by `asm.mlx`, below), and the
+constexpr code), `asm` statements (one without an instruction is what it
+says to the optimizer, below; any other text assembled by `asm.mlx`), and the
 builtins that are
 plain C as predefined macros (`__builtin_memcpy`, `__builtin_expect`,
-`__builtin_isnan`, `__builtin_inf`, `__builtin_constant_p` as 0, ...;
-`tests/builtins.c` against gcc; `__builtin_frame_address(n)` and
+`__builtin_inf`, `__builtin_constant_p` as 0, ...;
+`tests/builtins.c` against gcc; `__builtin_fabs`, `isnan`, `isinf`,
+`isfinite` and `isinf_sign` name their operand more than once and are
+made in `builtins.mlx` instead, which evaluates it once, a float's or a
+double's by a mask: `tests/floatbuiltins.c`; `__builtin_frame_address(n)` and
 `__builtin_return_address(n)` walk the rbp chain every function keeps).
+A function declared `__attribute__((constructor(P)))` runs from the
+unit's initializer before its C++ objects are made, by priority, those
+without one last; one declared `destructor(P)` is registered there with
+`__cxa_atexit`, so it runs after what is registered later, the lowest
+priority last (the order holds within a unit; between units it is the
+link's). `int f(void) asm("g");` names the symbol `g` for that and every
+later declaration of `f`; a local `register long n asm("r10")` is in
+r10 where it is an operand of an asm statement (rax, rbx, rcx, rdx, rsi,
+rdi, r8 to r10; another register is an error there). `#pragma
+push_macro("N")` and `pop_macro("N")` put a macro aside and back
+(`tests/declared.c`, as gcc runs it).
+
+**Passed over.** What a file says and mlx-cc does not do is counted
+(`passedover.mlx`): with `MLX_CC_STATS=1` a unit's end has a line
+`ignored: N attribute section, first at FILE:LINE` for every attribute
+that is no mere hint (the list `HINTS` says which are), every pragma but
+`once`, `pack`, `push_macro`, `pop_macro`, `GCC` and `clang`, and every
+asm statement of another machine's instructions, which is a trap. Known
+to have no effect: `section`, `alias`, `ifunc`, `naked`, `target`,
+`optnone`, `mode`, `init_priority`, `tls_model`, `no_sanitize`
+(there is no sanitizer), `[[no_unique_address]]`, `[[gnu::constructor]]`,
+`#pragma weak`; an undefined `weak` symbol has to be defined when the
+program starts; `__builtin_unreachable()` says nothing to the optimizer
+and traps, `__builtin_assume(x)` neither evaluates nor assumes.
+
 `<mmintrin.h>`, `<xmmintrin.h>` and `<emmintrin.h>` give all of
-x86-64's baseline intrinsics, MMX's, SSE's and SSE2's, over unions of
-lanes (`__m64`, `__m128`, `__m128d`, `__m128i`, 16-byte aligned); each
+x86-64's baseline intrinsics, MMX's, SSE's and SSE2's, over an `__m64`
+that is a union of lanes and `__m128`, `__m128d` and `__m128i` that are
+GCC's vector types (of four floats, two doubles, two long longs; see
+below; `.__f`, `.__q`, `.__i`, `.__b`, ... name such a vector's bytes
+as lanes of another type); `__MMX__`, `__SSE__`, `__SSE2__`,
+`__SSE_MATH__` and `__SSE2_MATH__` are predefined, as GCC's are; each
 SSE one is its instruction: `__builtin_mlxcc_asm(text, a, b, c)` runs
 the assembled text with a, b and c in rdi, rsi and rdx and rax its
 result, so `_mm_add_epi8` is two `movdqu`, a `paddb` and a `movdqu`
@@ -728,9 +883,51 @@ conversions, the roundings, `pcmpgtq`; the horizontal sums and dot
 products lane by lane). `tests/ssebaseline.c` and `tests/sse4.c` print
 what gcc's build does, `tests/fixedasm.c` the builtin alone,
 `tests/cpp/ssebaseline.cpp` in C++. SIMDe's native x86 path compiles
-on them (`SIMDE_X86_SSE2_NATIVE`, which WebKit's port defines). `__SSE__` and `__SSE2__` are not
-predefined, there being no GCC vector types, which code testing them
-takes to come with the intrinsics. C++20's three-way comparison `<=>`
+on them (`SIMDE_X86_SSE2_NATIVE`, which WebKit's port defines). GCC's vector
+types (`__attribute__((vector_size(N)))`, `vector.mlx`) are there: a
+vector of integer or floating lanes is a value of N bytes (aligned to
+N, 16 at most), with `+ - * / %`, `& | ^ ~`, `<< >>` (by a scalar or
+a vector), unary `-` and (C++) `!`, the six comparisons (a vector of
+0 and -1 lanes of the signed integer of the lanes' size), `++`/`--`,
+the compound assignments, a scalar operand spread over the lanes,
+`v[i]`, and casts between vectors and integers of one size. Where SSE2
+has the instruction the operation is that instruction on 16 (8, 4)
+bytes at a time (`paddd`, `mulps`, `pcmpgtw`, a shift by a count,
+`cmpltps`; an unsigned comparison by turning the sign bits; a multiply
+of 32-bit lanes by two `pmuludq`), else lane by lane (a divide or a
+multiply of 8- and 64-bit integers, a shift by a vector, a compare of
+64-bit lanes); `MLX_CC_VECTOR_LANES=1` does all lane by lane, to tell
+a fault of the packed forms. A vector is a record to the rest of the
+compiler: a volatile one is read and written whole, a union or
+`memcpy` sees its bytes, it is passed as a struct of its lanes is
+(two registers, where gcc passes one xmm register: objects of the two
+compilers do not exchange vectors by value), and C++ mangles it
+`Dv<lanes>_<element>`. In C++, as G++ has them: `V{a, b}`, `V()`,
+`V(x)`, `a && b` and `a || b` lane by lane (both sides evaluated) and
+`c ? a : b` on a vector condition, which selects lanes (C refuses
+it). Signed against unsigned lanes compute in the unsigned type. What
+an operator makes is a value, not an object (`decltype(a + b)` is the
+vector type, `a += b` is `a`), and an object of a class becomes a vector
+through its conversion function only. `vector_size` is read after a type,
+a variable's, a member's or a parameter's name and an alias's; elsewhere,
+and as `[[gnu::vector_size(N)]]`, it is an error, never passed over.
+`__builtin_convertvector(v, V)` converts each lane (lane by lane).
+A vector an instruction works on stays a place of the frame (the
+instruction takes its address, which keeps `split.mlx` off it), so each
+packed operation loads and stores its 16 bytes; a struct of lanes of
+the same code is slots in registers. Measured after both were there,
+Skia's SkVx is faster on its arrays than on the vector types
+(`SkM44::setConcat` 49 ms against 128), which is why the WebKit port
+keeps `-DSKVX_DISABLE_SIMD` (projects/webkit/skia.mlx) while the
+intrinsics' paths are taken.
+Not there: `__builtin_shuffle`, `__builtin_shufflevector`, an
+alignment above 16; a vector as the condition of `if` or a loop is not
+refused (nor is a struct).
+`tests/vectors.c`, `tests/vectoredges.c` (NaN, signed zero, volatile,
+puns, setjmp, every lane width), `tests/vectorsteps.c`,
+`tests/vectorpacked.c` (the instructions, in the object) and
+`tests/cpp/vectors.cpp` (Skia's SkVx pattern) print what gcc's build
+does. C++20's three-way comparison `<=>`
 (`tests/cpp/compare.cpp`) gives a class's operator function or, between
 numbers and pointers, a `std::strong_ordering` (`partial_ordering` for
 floating point) from `<compare>`; `a < b` of a class with only
@@ -873,7 +1070,7 @@ overloaded rather than redeclared. `__attribute__((weak))` and C++17
 without effect, as an unknown `#pragma` is; `__builtin_sqrt`,
 `__builtin_roundevenf` and the other math builtins call libm (roundeven
 as rint); GCC's `__ATOMIC_*` orders are predefined; `vector_size`
-(GCC's vector types) is refused rather than ignored. A braced list is
+(GCC's vector types) makes a vector type (see above). A braced list is
 an argument too (`f({a, b})`: overloads take it as a conversion to a
 class, or to a scalar when it has one element at most; a template
 deduces nothing from it; the parameter's type is made from it once the
@@ -908,7 +1105,13 @@ variable templates), `typename U::rep` with `U` not a class, `sizeof` of
 an incomplete type, a call of an object that is not callable;
 `is_invocable` and `invoke_result` are SFINAE-friendly, and a braced
 element that narrows (`{double}` for `int`, a pointer for `bool`) does
-not convert. A lambda without captures is constexpr; a member
+not convert. An object converts by a conversion function of its class
+only where what that gives converts on: `operator const char *()` is no
+`Exception *` and no `char *`, a scoped enum no `int`
+(`tests/cpp/pointerconversion.cpp`). The first return, `return;` too,
+says an `auto` function's result for the rest of its body, where a
+lambda given to itself may call itself (`tests/cpp/firstreturn.cpp`);
+before it that is an error. A lambda without captures is constexpr; a member
 template's partial specialization, an alias with a pack of its class, a
 member template declared in its class and defined outside with an
 `auto` parameter, and an explicit specialization `template <> R
@@ -1086,16 +1289,34 @@ name (`int3` with the crash reason in `r11`); Valgrind's client request
 answer when not run under Valgrind); default arguments given by a
 declaration before the definition; `<linux/futex.h>`, and
 `<string.h>` bringing `<strings.h>` as glibc's does.
+An `asm` without an instruction makes no code and does what it says
+(`builtins.emptyAsm`, `tests/barriers.c`): `"memory"` (or a memory
+operand) is a barrier no load is taken over and no store is dropped at;
+every operand is evaluated once; an input is alive until there, in a
+register or the frame, where a collector that scans both finds it
+(WebKit's `ensureStillAliveHere`); what `"+r"(x)` and `"=r"(y) : "0"(x)`
+give back is a new value nothing is known of (`WTF::opaque`). The signal
+fences are the barrier alone. The forms an operand can have are
+`tests/cpp/asmoperands.cpp`. A function with an instruction in an `asm`
+keeps nothing in a callee-saved register (`irgen.hasAssembledText`):
+those hold its caller's values where the text reads them, and none of
+them is saved below the function's locals, where a collector that scans
+from one of these up would miss it (JavaScriptCore's
+`callWithCurrentThreadState`; `current_state` in `tests/barriers.c`).
 Inline assembly is assembled by mlx-cc itself (`asm.mlx`, an assembler
 of AT&T x86-64 text): the operands are given registers by their
 constraints (`a`, `b`, `c`, `d`, `S`, `D`, or any free one of rax to
-r10 for `r`, `q`, `g`, `rm`), memory operands (`m`) are addressed
+r10 for `r`, `q`, `g`, `rm`; rbx, the only one of them the function has
+to keep, last, so that text that reads the caller's rbx finds it:
+JavaScriptCore's copy of the callee-saved registers for its collector),
+only those an operand or a clobber names are touched, memory operands
+(`m`) are addressed
 through a register, constants (`i`, `n`) are put in as `$value`, and
 `%0`, `%[name]`, the size modifiers (`%q0`, `%k[x]`, `%w0`, `%b0`,
 `%h0`, `%c0`), `%%` and `%=` are replaced before the text is
 assembled; the inputs are loaded from memory before the instructions
-and the outputs stored after (the callee-saved registers the text
-clobbers kept around it). The assembler knows the integer, string, bit,
+and the outputs stored after, each operand evaluated once (the
+callee-saved registers the text clobbers kept around it). The assembler knows the integer, string, bit,
 SSE and fence instructions with every addressing form, local labels
 (`1:` with `1b` and `1f`, and named ones) for the jumps inside the
 text, a call (or jump) of a symbol out of the text, a relocation as
@@ -1211,16 +1432,16 @@ into every C++ program by itself as `libmlxcpp.a` from `$MLX_CC_LIB`,
   family is x87 code of mlxlibc's own (`tests/ldouble_math.c` compares
   both C libraries with gcc's output).
 - No variable-length arrays, `_Atomic` qualifier (the `__atomic_*` and
-  `__sync_*` builtins are there), `_Complex`, GCC vector types. A
+  `__sync_*` builtins are there), `_Complex`. A
   thread-local variable is the program's own (local exec): one in a
   shared library is not supported. Inline
   `asm` has no floating-point register operands (`x`, `t`; the
   intrinsics headers get by with `__builtin_mlxcc_asm`), no `asm goto`,
   no data naming a symbol and no other sections; the x87 instructions,
   and of AVX only the VEX.128 ones the WebAssembly interpreter uses,
-  are assembled. No `_Float16`; and with no GCC vector
-  types `__SSE__` and `__SSE2__` are not predefined, though the
-  intrinsics are there.
+  are assembled. No `_Float16`. A vector type's value lives in
+  memory (its operations load and store it), not in an xmm register
+  across operations.
 - Three kinds of arguments are not passed as the System V ABI passes
   them, though our caller and our callee agree (`va_arg` too): the
   second half of an `__int128` or of a `_BitInt` of 65 to 128 bits goes
@@ -1260,7 +1481,9 @@ each predefines; `tests/netdb.c` holds mlxlibc's `inet_ntop`,
 `getaddrinfo` and `getnameinfo` to glibc's on addresses (names depend on
 the machine), and `tests/libc.c` its `strtod` of long hexadecimal
 fractions and subnormals. Each program of `tests/diagnostics` is refused
-with the message in its `NAME.error`.
+with the message in its `NAME.error`. The programs' objects are held to
+the form of an object in parts, and `objectparts.o`'s symbols to what an
+object holds.
 
 `tools/check_cc_projects.sh` builds real projects with it: zlib 1.3.1
 (its `test/example.c` passes, on mlxlibc and, with `--host-libc`, on

@@ -8,6 +8,9 @@
 #     function they happened in and the functions that called it;
 #   - what the program said it was doing (crash.context, contextAt) is
 #     said after the reason, and left out when its memory is gone;
+#   - a trap in a task names the literal, `path:line:task`, the worker of
+#     the pool that ran it and where it was spawned, and `mlx-codemap
+#     crashes` counts such crashes by the task;
 #   - each crash is kept as a line in $XDG_STATE_HOME/mlx/crashes.log,
 #     the context with the reason;
 #   - a report whose handler fails (made to, at each place: naming a
@@ -134,6 +137,13 @@ status=$?
 set -e
 [[ $status -eq 139 ]] || fail "crashy starved exited $status, not 139" "$work/starved.out"
 grep -q '^crashy: crashed: signal 11 touching 0x8 at 0x[0-9a-f]* (no memory to say more)$' "$work/starved.out" || fail "a crash without memory for its report does not say the signal, the address and the place" "$work/starved.out"
+# A failure then: its reason, which it brought along.
+set +e
+(ulimit -v 4194304 && XDG_STATE_HOME="$work/state_fault" exec "$work/crashy" memory) > "$work/memory.out" 2>&1
+status=$?
+set -e
+[[ $status -eq 1 ]] || fail "crashy memory exited $status, not 1" "$work/memory.out"
+grep -q '^crashy: failed: no memory for a drawer (no memory to say more)$' "$work/memory.out" || fail "a failure without memory for its report does not say its reason" "$work/memory.out"
 echo "ok   a report that fails part-way, before its reason, after it is out, twice or for want of memory still says the signal, the address and the frames it has"
 
 run values 132
@@ -157,6 +167,32 @@ grep -q '^crashy: crashed: segmentation fault touching 0x10$' "$work/where.out" 
 grep -q '^  while ' "$work/where.out" && fail "a context in unmapped memory was read" "$work/where.out"
 grep -q '^  at tests/support/crash_report.mlx:21:store+0x' "$work/where.out" || fail "the crash with a gone context does not name store" "$work/where.out"
 echo "ok   a context whose memory is gone is left out of the report"
+
+# A task that fails: the literal's function is named after its place, and
+# of one a worker of the pool ran the worker and the place it came from are
+# said; `mlx-codemap crashes` puts the crashes of one task together.
+"$compiler" --quiet tests/support/crash_report_task.mlx -o "$work/crashy_task" || fail "the task probe does not build"
+run_task() {
+    set +e
+    XDG_STATE_HOME="$work/state_task" timeout 60 "$work/crashy_task" "$1" > "$work/task.$1.out" 2>&1
+    status=$?
+    set -e
+    [[ $status -eq 132 ]] || fail "crashy_task $1 exited $status, not 132" "$work/task.$1.out"
+}
+run_task typed
+grep -q '^  at tests/support/crash_report_task.mlx:19:task+0x[0-9a-f]* at tests/support/crash_report_task.mlx:20$' "$work/task.typed.out" || fail "a failed check in a task literal is not placed in path:line:task" "$work/task.typed.out"
+run_task worker
+run_task worker
+grep -q '^  on thread [0-9]* "task [0-9]*"$' "$work/task.worker.out" || fail "the report does not name the worker's thread" "$work/task.worker.out"
+grep -q '^  in a task, on a worker of the pool$' "$work/task.worker.out" || fail "the report does not say that a worker ran the task" "$work/task.worker.out"
+grep -q '^  at tests/support/crash_report_task.mlx:26:reads+0x[0-9a-f]* at tests/support/crash_report_task.mlx:27$' "$work/task.worker.out" || fail "the task's failure is not placed in reads, line 27" "$work/task.worker.out"
+grep -q '^  spawned at tests/support/crash_report_task.mlx:38:worker+0x[0-9a-f]* at tests/support/crash_report_task.mlx:41$' "$work/task.worker.out" || fail "the report does not say where the task was spawned" "$work/task.worker.out"
+run_task crew
+grep -q '^  spawned at tests/support/crash_report_task.mlx:46:piece+0x1 at tests/support/crash_report_task.mlx:46$' "$work/task.crew.out" || fail "the report does not name the crew's piece" "$work/task.crew.out"
+"$compiler" --quiet tools/codemap/main.mlx -o "$work/codemap" || fail "mlx-codemap does not build"
+XDG_STATE_HOME="$work/state_task" "$work/codemap" -C "$repo_root" crashes tests/support/crash_report_task.mlx > "$work/task.crashes" || fail "mlx-codemap crashes failed"
+grep -q '^task spawned at tests/support/crash_report_task.mlx:38:13: function worker .* (crashy_task crashed in it 2x)$' "$work/task.crashes" || fail "mlx-codemap crashes does not put the crashes of a task together" "$work/task.crashes"
+echo "ok   a task's failure names path:line:task, the worker and where the task was spawned; mlx-codemap crashes counts them by task"
 
 log="$work/state/mlx/crashes.log"
 [[ -f "$log" ]] || fail "no crashes.log"
@@ -368,15 +404,16 @@ grep -q '^  from middle+0x[0-9a-f]* defined at tests/support/crash_report_cc.c:1
 cmp -s "$work/middle.out" "$work/middle.named" || fail "mlx-name-frames changed a report whose frames are all named" "$work/middle.named"
 echo "ok   every report of a program with a build id says it, also one that failed naming its frames, which mlx-name-frames names as the whole one"
 
-# An inline function's copy in an object whose definition another
-# object's replaced is still called by its own object, and still named
-# (a local of the same name).
+# An inline function two objects define: the program has one definition of
+# it, the first object's, and a call from the other object that crashes in
+# it is named as that one, with its file.
 "$work/cc/mlx-cc" -fno-inline -c tests/support/crash_report_inline_a.cpp -o "$work/cc/inline_a.o" 2> "$work/inline.err" || fail "the inline probe does not compile" "$work/inline.err"
 "$work/cc/mlx-cc" -fno-inline -c tests/support/crash_report_inline_b.cpp -o "$work/cc/inline_b.o" 2>> "$work/inline.err" || fail "the inline probe does not compile" "$work/inline.err"
 "$work/cc/mlx-cc" "$work/cc/inline_a.o" "$work/cc/inline_b.o" -o "$work/cc/crash_inline" --dynamic-linker="$loader" 2>> "$work/inline.err" || fail "the inline probe does not link" "$work/inline.err"
 run_cc crash_inline
-grep -q '^  at _Z5twicePi+0x[0-9a-f]* (twice(int\*)) defined at tests/support/crash_report_inline_b.cpp:5$' "$work/crash_inline.out" || fail "the crash in an object's own copy of an inline function is not named" "$work/crash_inline.out"
-echo "ok   an object's own copy of an inline function, replaced as the program's, is named"
+grep -q '^  at _Z5twicePi+0x[0-9a-f]* (twice(int\*)) defined at tests/support/crash_report_inline_a.cpp:4$' "$work/crash_inline.out" || fail "the crash in the program's definition of an inline function, called from another object, is not named" "$work/crash_inline.out"
+grep -q '^  from _Z5fromBPi+0x[0-9a-f]* (fromB(int\*)) defined at tests/support/crash_report_inline_b.cpp:7$' "$work/crash_inline.out" || fail "the caller in the other object is not named" "$work/crash_inline.out"
+echo "ok   the program's one definition of an inline function two objects have is named, called from either"
 
 # At scale: a C++ program of a million and more functions (a generated
 # object of 1,000,000 beside tests/support/crash_report_scale.cpp) that
@@ -384,12 +421,13 @@ echo "ok   an object's own copy of an inline function, replaced as the program's
 # webcore-dump did. mlxlibc's handler has the 64 KiB value arena of a
 # --stack-arena export for its whole run: naming every frame (C++ names
 # demangled) must not run it out, and the handler died of exactly that
-# before (a failed check in nameInImage).
+# before (a failed check in nameInImage). Nothing calls the million: the
+# linker is told to keep what nobody refers to.
 awk -v n=1000000 'BEGIN { for (i = 0; i < n; i++) printf "int many_%d(int x) { return x + %d; }\n", i, i; printf "int many_functions(int x) { return many_%d(x) - %d; }\n", n - 1, n - 1 }' > "$work/many.c"
 "$work/cc/mlx-cc" -c "$work/many.c" -o "$work/many.o" 2> "$work/many.err" || fail "the million functions do not compile" "$work/many.err"
 rm -f "$work/many.c"
 "$work/cc/mlx-cc" -fno-inline -c tests/support/crash_report_scale.cpp -o "$work/cc/scale.o" 2> "$work/scale.err" || fail "the scale probe does not compile" "$work/scale.err"
-"$work/cc/mlx-cc" "$work/cc/scale.o" "$work/many.o" -o "$work/cc/crash_scale" --dynamic-linker="$loader" 2>> "$work/scale.err" || fail "the scale probe does not link" "$work/scale.err"
+"$work/cc/mlx-cc" -Wl,--no-gc-sections "$work/cc/scale.o" "$work/many.o" -o "$work/cc/crash_scale" --dynamic-linker="$loader" 2>> "$work/scale.err" || fail "the scale probe does not link" "$work/scale.err"
 rm -f "$work/many.o"
 if command -v readelf > /dev/null; then
     symbols=$(readelf -SW "$work/cc/crash_scale" | awk '$2 == ".symtab" { print $6 }')
@@ -406,7 +444,7 @@ echo "ok   a crash among a million functions, 21 frames of long C++ names deep, 
 # the kept crashes on the functions of this tree.
 "$compiler" --quiet tools/codemap/main.mlx -o "$work/codemap" || fail "codemap does not build"
 XDG_STATE_HOME="$work/state" "$work/codemap" -C "$repo_root" crashes > "$work/crashes.txt" 2>&1 || fail "codemap crashes failed" "$work/crashes.txt"
-grep -q '^tests/support/crash_report.mlx:16:4: function middle (crashed here 2x)$' "$work/crashes.txt" || fail "codemap crashes does not list middle with its two crashes" "$work/crashes.txt"
+grep -q '^tests/support/crash_report.mlx:16:13: function middle (crashed here 2x)$' "$work/crashes.txt" || fail "codemap crashes does not list middle with its two crashes" "$work/crashes.txt"
 grep -q '^== crashy: illegal instruction ([^)]*), while compiling src/widget.c:12$' "$work/crashes.txt" || fail "codemap crashes does not show the context with the reason" "$work/crashes.txt"
 if [[ $cc_crashed -eq 1 ]]; then
     grep -q '^compiler/cc/[a-z0-9_]*\.mlx:[0-9]*:[0-9]*: function [A-Za-z0-9_]* (crashed here 1x)$' "$work/crashes.txt" || fail "codemap crashes does not list the function mlx-cc crashed in" "$work/crashes.txt"

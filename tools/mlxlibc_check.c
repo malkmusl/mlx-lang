@@ -263,6 +263,41 @@ static void check_stdio(const char *work) {
     perror("perror");
 }
 
+// popen: what the shell says, what it is told, how it ended; and with
+// descriptor 0 or 1 closed, when the pipe's own end is the one the shell is
+// to have (a dup2 to itself keeps a descriptor closed at exec).
+static void check_popen(const char *work) {
+    section("popen");
+    char path[512], command[600], line[64] = "";
+    FILE *p = popen("echo said; exit 3", "r");
+    if (!fgets(line, sizeof line, p)) line[0] = 0;
+    int status = pclose(p);
+    printf("%d %s", WEXITSTATUS(status), line);
+    snprintf(path, sizeof path, "%s/told", work);
+    snprintf(command, sizeof command, "cat > %s", path);
+    for (int closed = -1; closed < 2; closed++) {
+        fflush(stdout);
+        int kept = -1;
+        if (closed >= 0) { kept = dup(closed); close(closed); }
+        p = popen(command, "w");
+        fputs("told\n", p);
+        status = pclose(p);
+        if (closed >= 0) { dup2(kept, closed); close(kept); }
+        snprintf(line, sizeof line, "nothing\n");
+        FILE *f = fopen(path, "r");
+        if (f) { if (!fgets(line, sizeof line, f)) line[0] = 0; fclose(f); remove(path); }
+        printf("%d %d %s", closed, status, line);
+    }
+    fflush(stdout);
+    int kept[2] = { dup(0), dup(1) };
+    close(0); close(1);
+    line[0] = 0;
+    p = popen("echo heard", "r");
+    if (p) { if (!fgets(line, sizeof line, p)) line[0] = 0; status = pclose(p); }
+    dup2(kept[0], 0); dup2(kept[1], 1); close(kept[0]); close(kept[1]);
+    printf("%d %s", status, line);
+}
+
 static void check_time(void) {
     section("time");
     time_t stamps[] = {0, 1, 86399, 951782400, 1234567890, 1700000000, 2147483647, 4102444800, -1, 253402300799};
@@ -623,6 +658,7 @@ int main(int argc, char **argv) {
     check_stdlib();
     check_malloc();
     check_stdio(argv[1]);
+    check_popen(argv[1]);
     check_time();
     check_pthread();
     check_c11_and_search();

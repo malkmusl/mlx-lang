@@ -23,6 +23,9 @@ The desktop session (`mlx-session`, installed by
 so everything started in it gets `DBUS_SESSION_BUS_ADDRESS`
 (`MLX_SESSION_IPC=no` turns that off).
 
+With `--run` the bus ends when that program does, with its exit code, and
+with 127 when the program cannot be started.
+
 ## Compatible with D-Bus
 
 The wire protocol, authentication (EXTERNAL, Unix descriptor passing),

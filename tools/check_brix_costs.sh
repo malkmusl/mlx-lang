@@ -93,7 +93,7 @@ kill "$qemu_pid" 2> /dev/null || true
 wait "$qemu_pid" 2> /dev/null || true
 qemu_pid=
 tr -d '\r' < "$work/serial.txt" | sed 's/\x1b\[K//g' > "$work/serial.text"
-found=$(grep -a -m 1 'brixOS: page fault\|crashed\|brixOS: the loaded set\|^cost .* failed\|^cost no room' "$work/serial.text" || true)
+found=$(grep -a -m 1 'brixOS: page fault\|crashed\|brixOS: the audit of the threads found\|^cost .* failed\|^cost no room' "$work/serial.text" || true)
 [[ -z $found ]] || fail "the cost tool did not run through: $found"
 grep -aq '^cost done$' "$work/serial.text" || fail "the cost tool did not end"
 # "NAME REGIONS LEAST MEDIAN" for each figure.

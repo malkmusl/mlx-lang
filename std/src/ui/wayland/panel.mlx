@@ -27,6 +27,7 @@ const gpu = @import("std.gpu")
 const vk = @import("std.vulkan")
 const keyboard_module = @import("./keyboard.mlx")
 const turns_module = @import("std.turns")
+const thread_module = @import("std.thread")
 const leaks = @import("std.leaks")
 const diagnostics = @import("std.diagnostics")
 const crash = @import("std.crash")
@@ -59,9 +60,13 @@ pub const EVENT_CLOSED: u32 = ui_app.EVENT_CLOSED
 // `watch` (a descriptor of the client's) can be read: `a` is 0 for it,
 // 1 + i for watches[i].
 pub const EVENT_WATCH: u32 = 8
-pub const MAX_WATCHES: usize = 3
+pub const MAX_WATCHES: usize = 6
 // The colour scheme's descriptor among run's handles.
 const APPEARANCE: u32 = 100
+// Work beside the loop posted something (watchWork): the client takes it.
+pub const EVENT_WORK: u32 = ui_app.EVENT_WORK
+// Its wake among run's handles.
+const WORK: u32 = 101
 // Every `tickInterval` milliseconds (when it is not 0).
 pub const EVENT_TICK: u32 = ui_app.EVENT_TICK
 // The open menu (openMenu): the pointer on it (a = x, b = y, menu pixels),
@@ -165,11 +170,19 @@ pub const Panel = struct {
     hasLockManager: bool
     output: wl.wl_output.Proxy
     hasOutput: bool
+    // What the first output said of itself (wl_output's current mode and,
+    // from version 2, its scale; 0: not said yet): screenOf.
+    outputWidth: i32
+    outputHeight: i32
+    outputScale: i32
     sessionLock: wl.ext_session_lock_v1.Proxy
     lockSurface: wl.ext_session_lock_surface_v1.Proxy
     locked: bool
     xdgSurface: wl.xdg_surface.Proxy
     toplevel: wl.xdg_toplevel.Proxy
+    // Whether the compositor made the window fill the screen (maximized,
+    // or fullscreen), as its last configure said: fills.
+    filled: bool
     wantedWidth: i32
     wantedHeight: i32
     // The most the window is to take (xdg_toplevel.configure_bounds: the
@@ -250,6 +263,9 @@ pub const Panel = struct {
     configured: bool
     dirty: bool
     framePending: bool
+    // A draw said that what it draws is not there yet (later): no frame is
+    // drawn, and no buffer let go, until the client says that it is.
+    later: bool
     // What the frame being drawn changed (damage, from the draw: x, y,
     // width, height each); none given, or more than fit: all of it.
     damageRects: [64]i32
@@ -291,6 +307,14 @@ pub const Panel = struct {
     // MLX_FRAMES_SAY: each frame is said in a line on the errors, under
     // this name (the layer's namespace, the window's app id).
     saysFrames: bool
+    // MLX_LOOP_SAY: when run ends, the longest time it was away from its
+    // events is said in a line on the errors (what a window that stands
+    // still is measured by).
+    saysLoop: bool
+    loopBackAt: usize
+    loopLongest: usize
+    loopTotal: usize
+    loopTurns: usize
     frameName: [48]u8
     frameNameLength: usize
     running: bool
@@ -303,7 +327,12 @@ pub const Panel = struct {
     // Another descriptor run waits on (EVENT_WATCH), or -1; and more of
     // them (-1 where unused).
     watch: isize
-    watches: [3]isize
+    watches: [MAX_WATCHES]isize
+    // Work beside the loop (watchWork; token 0: none): who says what to
+    // wait on for it, and whether something was posted.
+    workWaited: ui_app.Waited
+    workPosted: ui_app.Posted
+    workToken: usize
     // EVENT_TICK every so many milliseconds (0: none), and when the next is.
     tickInterval: usize
     nextTick: usize
@@ -548,13 +577,50 @@ fn onRegistry(context: *anyopaque, event: wl.client.Event) -> void {
         panel.*.lockManager = wl.ext_session_lock_manager_v1.Proxy.fromObject(registry.bind(global.name, wl.Interface.ext_session_lock_manager_v1, 1))
         panel.*.hasLockManager = true
     } else if isNamed(global.interface, "wl_output") && !panel.*.hasOutput {
-        panel.*.output = wl.wl_output.Proxy.fromObject(registry.bind(global.name, wl.Interface.wl_output, 1))
+        panel.*.output = wl.wl_output.Proxy.fromObject(registry.bind(global.name, wl.Interface.wl_output, smaller(global.version, 2)))
+        panel.*.output.setHandler(onOutput, context)
         panel.*.hasOutput = true
     } else if isNamed(global.interface, "zwp_keyboard_shortcuts_inhibit_manager_v1") {
         panel.*.inhibitManager = wl.zwp_keyboard_shortcuts_inhibit_manager_v1.Proxy.fromObject(registry.bind(global.name, wl.Interface.zwp_keyboard_shortcuts_inhibit_manager_v1, 1))
         panel.*.hasInhibitManager = true
     }
 }
+
+// The first output's current mode and scale, as they come (and again when
+// the desktop changes them).
+fn onOutput(context: *anyopaque, event: wl.client.Event) -> void {
+    const panel = panelOf(context)
+    const decoded = wl.wl_output.decodeEvent(event)
+    if event.opcode == wl.wl_output.EVENT_MODE {
+        if wl.flags.has(decoded.mode.flags, @intFromEnum(wl.wl_output.Mode.current)) && decoded.mode.width > 0 && decoded.mode.height > 0 {
+            panel.*.outputWidth = decoded.mode.width
+            panel.*.outputHeight = decoded.mode.height
+        }
+    } else if event.opcode == wl.wl_output.EVENT_SCALE {
+        if decoded.scale.factor > 0 { panel.*.outputScale = decoded.scale.factor }
+    }
+}
+
+// The screen the window is on (std.ui.app.Screen): the first output's
+// size in the window's pixels (its mode by its scale), and of it what the
+// desktop leaves to windows (xdg_toplevel.configure_bounds; the whole
+// screen when the compositor gives no bounds, or gives more than the
+// screen: bounds over several outputs). 0 by 0 while no output has said
+// its mode (a compositor without wl_output never does).
+pub fn screenOf(panel: *const Panel) -> ui_app.Screen {
+    var screen = ui_app.Screen.{ .width = 0, .height = 0, .freeWidth = 0, .freeHeight = 0 }
+    if panel.*.outputWidth <= 0 || panel.*.outputHeight <= 0 { return screen }
+    const factor = if panel.*.outputScale > 0 { panel.*.outputScale } else { 1 }
+    screen.width = panel.*.outputWidth / factor
+    screen.height = panel.*.outputHeight / factor
+    screen.freeWidth = if panel.*.boundsWidth > 0 && panel.*.boundsWidth < screen.width { panel.*.boundsWidth } else { screen.width }
+    screen.freeHeight = if panel.*.boundsHeight > 0 && panel.*.boundsHeight < screen.height { panel.*.boundsHeight } else { screen.height }
+    return screen
+}
+
+// Whether the window fills the screen by the compositor's doing (maximized
+// or fullscreen): its size is then not one the user gave it.
+pub fn fills(panel: *const Panel) -> bool { return panel.*.filled }
 
 fn onInhibitor(context: *anyopaque, event: wl.client.Event) -> void {
     const panel = panelOf(context)
@@ -664,6 +730,15 @@ fn onToplevel(context: *anyopaque, event: wl.client.Event) -> void {
     const panel = panelOf(context)
     const decoded = wl.xdg_toplevel.decodeEvent(event)
     if event.opcode == wl.xdg_toplevel.EVENT_CONFIGURE {
+        // (maximized is 1, fullscreen 2. Not the tiled states: a
+        // compositor that draws the title bars says those of every window.)
+        const states = decoded.configure.states
+        panel.*.filled = false
+        var index: usize = 0
+        while index + 4 <= states.length {
+            if (states.pointer[index] == 1 || states.pointer[index] == 2) && states.pointer[index + 1] == 0 && states.pointer[index + 2] == 0 && states.pointer[index + 3] == 0 { panel.*.filled = true }
+            index += 4
+        }
         panel.*.wantedWidth = decoded.configure.width
         panel.*.wantedHeight = decoded.configure.height
     } else if event.opcode == wl.xdg_toplevel.EVENT_CONFIGURE_BOUNDS {
@@ -685,7 +760,23 @@ fn onFrame(context: *anyopaque, event: wl.client.Event) -> void {
     panelOf(context).*.framePending = false
 }
 
-const Failure = error { NoCompositor, NoLayerShell, NoWindows, NoLock, NoMemory }
+const Failure = error { NoCompositor, NoLayerShell, NoWindows, NoLock, NoMemory, DrawnByCard }
+
+// The most bytes of a title the compositor is told (a request of the
+// protocol has room for 4096 with its head, and one that is larger ends
+// the connection).
+const TITLE_BYTES: usize = 1024
+
+// The window's title: TITLE's first TITLE_BYTES, cut between two
+// characters (a web page's title is as long as its author likes).
+pub fn setTitle(panel: *Panel, title: []const u8) -> void {
+    var length = title.length
+    if length > TITLE_BYTES {
+        length = TITLE_BYTES
+        while length > 0 && title[length] & 0xC0 == 0x80 { length -= 1 }
+    }
+    panel.*.toplevel.setTitle(title[0..length])
+}
 
 fn noCompositor() -> Failure!void { return Failure.NoCompositor }
 fn noLayerShell() -> Failure!void { return Failure.NoLayerShell }
@@ -789,7 +880,7 @@ fn openToplevel(panel: *Panel, allocator: Allocator, arguments: [][*]const u8, t
     panel.*.xdgSurface.setHandler(onXdgSurface, contextOf(panel))
     panel.*.toplevel = panel.*.xdgSurface.getToplevel()
     panel.*.toplevel.setHandler(onToplevel, contextOf(panel))
-    panel.*.toplevel.setTitle(title)
+    setTitle(panel, title)
     panel.*.toplevel.setAppId(app_id)
     panel.*.minWidth = if min_width > 0 { min_width } else { 0 }
     panel.*.minHeight = if min_height > 0 { min_height } else { 0 }
@@ -891,6 +982,7 @@ pub fn connect(panel: *Panel, allocator: Allocator, arguments: [][*]const u8, wi
     panel.*.keepAlive = false
     panel.*.hideRequested = false
     panel.*.watch = -1
+    panel.*.workToken = 0
     var watch: usize = 0
     while watch < MAX_WATCHES {
         panel.*.watches[watch] = -1
@@ -911,6 +1003,8 @@ pub fn connect(panel: *Panel, allocator: Allocator, arguments: [][*]const u8, wi
     panel.*.second = false
     const says = std.process.environmentFrom(std.process.environmentEntries(arguments), "MLX_FRAMES_SAY")
     panel.*.saysFrames = says != null && says.?.length > 0 && says.?.pointer[0] != 48
+    const says_loop = std.process.environmentFrom(std.process.environmentEntries(arguments), "MLX_LOOP_SAY")
+    panel.*.saysLoop = says_loop != null && says_loop.?.length > 0 && says_loop.?.pointer[0] != 48
     panel.*.frameNameLength = 0
     appearance_module.init(appearanceOf(panel), std.process.environmentEntries(arguments))
     panel.*.hasWmBase = false
@@ -918,7 +1012,11 @@ pub fn connect(panel: *Panel, allocator: Allocator, arguments: [][*]const u8, wi
     panel.*.isLock = false
     panel.*.hasLockManager = false
     panel.*.hasOutput = false
+    panel.*.outputWidth = 0
+    panel.*.outputHeight = 0
+    panel.*.outputScale = 1
     panel.*.locked = false
+    panel.*.filled = false
     panel.*.wantedWidth = 0
     panel.*.wantedHeight = 0
     panel.*.boundsWidth = 0
@@ -987,6 +1085,7 @@ pub fn connect(panel: *Panel, allocator: Allocator, arguments: [][*]const u8, wi
     panel.*.configured = false
     panel.*.dirty = true
     panel.*.framePending = false
+    panel.*.later = false
     panel.*.running = true
     panel.*.closed = false
     panel.*.wheelPixels = 0
@@ -1296,15 +1395,20 @@ fn fitBuffers(panel: *Panel) -> bool {
 // frame callback would.
 const REST_MILLISECONDS: usize = 16
 
-fn redraw(panel: *Panel) -> void {
-    if !panel.*.hasSurface || !panel.*.configured || panel.*.framePending || !panel.*.dirty || panel.*.width == 0 || panel.*.height == 0 { return }
+fn redraw(panel: *Panel, comptime first: bool) -> void {
+    if !panel.*.hasSurface || !panel.*.configured || panel.*.framePending || panel.*.later || !panel.*.dirty || panel.*.width == 0 || panel.*.height == 0 { return }
     if panel.*.restUntil != 0 {
         if milliseconds() < panel.*.restUntil { return }
         panel.*.restUntil = 0
     }
     // A panel that left its device over a frame tries it again when the
     // wait is over (this frame is the device's then, in new buffers).
-    if panel.*.frames == FRAMES_CPU { panel_frames_module.tryGpuAgain(panel) }
+    if comptime first {
+        if panel.*.frames == FRAMES_CPU { panel_frames_module.tryGpuAgain(panel) }
+    } else if panel.*.frames != FRAMES_CPU {
+        // (runBeside: the CPU's frames only, as it says.)
+        return
+    }
     if !fitBuffers(panel) { return }
     // The slot to draw into (none while the compositor holds both).
     const picked = panel_damage_module.pickSlot(panel)
@@ -1320,8 +1424,9 @@ fn redraw(panel: *Panel) -> void {
     panel.*.damageNone = false
     // MLX_FRAMES: the frame's time on the processor (and std.gpu's on the
     // GPU) for the frame timeline.
-    _ = diagnostics.frameBegin()
-    defer diagnostics.frameEnd()
+    // (Not beside: the timeline is the first thread's.)
+    if comptime first { _ = diagnostics.frameBegin() }
+    defer { if comptime first { diagnostics.frameEnd() } }
     const begun = if panel.*.saysFrames { std.time.monotonicNanoseconds() } else { 0 }
     // What a frame the GPU draws changed (all of it until found).
     var drawn = gpu_canvas_change.whole()
@@ -1333,7 +1438,12 @@ fn redraw(panel: *Panel) -> void {
         var canvas = Canvas.{ .pixels = pixels, .width = width, .height = height, .stride = width, .swapRedBlue = false, .device = 0, .opacity = 255 }
         panel.*.draw(panel.*.context, &canvas)
         panel.*.kept = false
-    } else {
+        if panel.*.later {
+            // (Drawn once it is there: later.)
+            panel.*.dirty = true
+            return
+        }
+    } else if comptime first {
         // Recorded, then drawn by the GPU into the slot's buffer.
         const device = panel_frames_module.deviceOf(panel)
         gpu_canvas.begin(device, @intCast(u32, width), @intCast(u32, height))
@@ -1464,6 +1574,14 @@ pub fn keepFrames(panel: *Panel, on: bool) -> void { panel.*.keepsFrames = on }
 // the frame before.
 pub fn keepsPart(panel: *Panel, x: i32, y: i32, width: i32, height: i32) -> void { panel.*.ownPart = [4]i32{ x, y, width, height } }
 
+// Said from a draw (`on`), by a client that draws into its canvas's pixels:
+// something else is writing into them for it (the graphics card a browser's
+// page), and it has drawn nothing yet. The frame is given to nobody, and
+// from here on the panel leaves its buffers as they are: it draws no frame,
+// whatever asks for one, and lets none of them go for another size, until
+// the client says that they are written (off). Then it draws that frame.
+pub fn later(panel: *Panel, on: bool) -> void { panel.*.later = on }
+
 // The frame being drawn changed nothing (said by a client that keeps its
 // frames, from its draw): nothing is given to the compositor.
 pub fn unchanged(panel: *Panel) -> void { panel.*.damageNone = true }
@@ -1506,29 +1624,83 @@ fn followAppearance(panel: *Panel, readable: bool) -> void {
     }
 }
 
+// run() also waits for work that goes on beside it (std.task's Works;
+// token 0: none again): before each wait it asks `waited(token)` what to
+// wait on, and when that is readable and `posted(token)` says that
+// something was posted, the client gets EVENT_WORK. (Asked each turn, not
+// kept: works that were closed have no wake, and have another when they
+// are spawned on again.) A panel that watches none waits as it did.
+pub fn watchWork(panel: *Panel, waited: ui_app.Waited, posted: ui_app.Posted, token: usize) -> void {
+    panel.*.workWaited = waited
+    panel.*.workPosted = posted
+    panel.*.workToken = token
+}
+
+// EVENT_TICK every `interval` milliseconds from here on (0: none). A
+// shorter interval than before counts from the last tick: the next one is
+// not still awaited as long as the longer said.
+pub fn setTick(panel: *Panel, interval: usize) -> void {
+    const before = panel.*.tickInterval
+    if interval > 0 && interval < before && panel.*.nextTick >= before { panel.*.nextTick -= before - interval }
+    panel.*.tickInterval = interval
+}
+
 // Runs until the client stops the panel (running = false) or the
 // compositor closes it or goes away.
-pub fn run(panel: *Panel) -> !void {
+pub fn run(panel: *Panel) -> !void { return loop(panel, true) }
+
+// The same loop on a Safe Thread (Scope.thread), for a program whose first
+// thread does other work (a browser's engine): the thread that opened the
+// panel runs it, and nothing in it reaches what belongs to the program's
+// first thread. So: the turns are the thread's own arena's
+// (std.thread.Turns); the frames are drawn on the CPU (a panel whose
+// frames are the GPU's is not run: say so before, no offerGpu); the
+// frame timeline (MLX_FRAMES) and the loop's leak marks (MLX_LEAK_CHECK)
+// are left out, which are the first thread's.
+pub fn runBeside(panel: *Panel) -> !void {
+    if panel.*.frames != FRAMES_CPU {
+        _ = std.io.eprintln("std.ui: a window whose frames the GPU draws is not run beside the first thread (no offerGpu before runBeside)")
+        return Failure.DrawnByCard
+    }
+    return loop(panel, false)
+}
+
+fn loop(panel: *Panel, comptime first: bool) -> !void {
     const display = panel.*.display
-    var handles: [6]wl.Handle = undefined
+    var handles: [10]wl.Handle = undefined
     handles[0] = wl.Handle.fromDescriptor(display.descriptor())
-    var ready: [6]bool = [6]bool{ false, false, false, false, false, false }
+    var ready: [10]bool = [10]bool{ false, false, false, false, false, false, false, false, false, false }
     // Which watch each handle past the first is (0: watch, 1 + i:
-    // watches[i], APPEARANCE: the colour scheme's).
-    var which: [6]u32 = [6]u32{ 0, 0, 0, 0, 0, 0 }
+    // watches[i], APPEARANCE: the colour scheme's, WORK: the wake of work
+    // beside the loop).
+    var which: [10]u32 = [10]u32{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }
     var turns: turns_module.Turns = undefined
-    turns_module.begin(&turns, true, false)
-    // MLX_LEAK_CHECK: what the loop takes and keeps is said when it ends.
-    _ = leaks.watch()
-    leaks.mark()
-    defer leaks.finish()
+    var besideTurns = thread_module.Turns.begin(false)
+    if comptime first {
+        turns_module.begin(&turns, true, false)
+        // MLX_LEAK_CHECK: what the loop takes and keeps is said when it ends.
+        _ = leaks.watch()
+        leaks.mark()
+    }
+    defer { if comptime first { leaks.finish() } }
     // MLX_FRAMES: the last frames written too when the loop ends.
-    defer diagnostics.framesFlush()
+    defer { if comptime first { diagnostics.framesFlush() } }
+    // MLX_LOOP_SAY: how long the loop was away from its wait, at most and
+    // in all (the handlers and the draws between two waits).
+    panel.*.loopBackAt = 0
+    panel.*.loopLongest = 0
+    panel.*.loopTotal = 0
+    panel.*.loopTurns = 0
+    defer sayLoop(panel)
     while panel.*.running && display.running() {
-        turns_module.turn(&turns)
-        leaks.tick()
+        if comptime first {
+            turns_module.turn(&turns)
+            leaks.tick()
+        } else {
+            besideTurns.turn()
+        }
         if panel.*.hideRequested { hideNow(panel) }
-        redraw(panel)
+        redraw(panel, first)
         panel_menu_module.redrawMenu(panel)
         try display.flush()
         var timeout: isize = -1
@@ -1571,19 +1743,31 @@ pub fn run(panel: *Panel) -> !void {
             which[watched] = APPEARANCE
             watched += 1
         }
+        if panel.*.workToken != 0 {
+            const wake = panel.*.workWaited(panel.*.workToken)
+            if wake >= 0 {
+                handles[watched] = wl.Handle.fromDescriptor(wake)
+                which[watched] = WORK
+                watched += 1
+            }
+        }
         var clear: usize = 0
-        while clear < 6 {
+        while clear < 10 {
             ready[clear] = false
             clear += 1
         }
         var count: isize = 0
+        if panel.*.saysLoop { loopAway(panel) }
         count = wl.transport.waitAny(&handles, watched, &ready, timeout)
+        if panel.*.saysLoop { panel.*.loopBackAt = std.time.monotonicNanoseconds() }
         if ready[0] { try display.dispatch() }
         var handle: usize = 1
         var scheme = false
         while handle < watched {
             if ready[handle] && which[handle] == APPEARANCE {
                 scheme = true
+            } else if ready[handle] && which[handle] == WORK {
+                if panel.*.workToken != 0 && panel.*.workPosted(panel.*.workToken) { panel.*.event(panel.*.context, EVENT_WORK, 0, 0) }
             } else if ready[handle] {
                 panel.*.event(panel.*.context, EVENT_WATCH, which[handle], 0)
             }
@@ -1599,6 +1783,35 @@ pub fn run(panel: *Panel) -> !void {
             panel.*.repeatAt = milliseconds() + 1000 / @intCast(usize, if panel.*.repeatRate > 0 { panel.*.repeatRate } else { 25 })
         }
     }
+}
+
+// MLX_LOOP_SAY: the stretch since the loop came back from its wait is
+// over (it waits again, or ends).
+fn loopAway(panel: *Panel) -> void {
+    if panel.*.loopBackAt == 0 { return }
+    const away = std.time.monotonicNanoseconds() - panel.*.loopBackAt
+    if away > panel.*.loopLongest { panel.*.loopLongest = away }
+    panel.*.loopTotal += away
+    panel.*.loopTurns += 1
+    panel.*.loopBackAt = 0
+}
+
+// MLX_LOOP_SAY: the loop's line when it ends (the last stretch, which
+// ended the loop, counts).
+fn sayLoop(panel: *Panel) -> void {
+    if !panel.*.saysLoop { return }
+    loopAway(panel)
+    var line: [160]u8 = undefined
+    const bytes: [*]u8 = &line
+    var length: usize = 0
+    diagnostics.put(bytes, &length, "loop: longest away from its events ")
+    diagnostics.putNumber(bytes, &length, panel.*.loopLongest / 1000)
+    diagnostics.put(bytes, &length, " us, in all ")
+    diagnostics.putNumber(bytes, &length, panel.*.loopTotal / 1000)
+    diagnostics.put(bytes, &length, " us in ")
+    diagnostics.putNumber(bytes, &length, panel.*.loopTurns)
+    diagnostics.put(bytes, &length, " turns\n")
+    _ = std.io.writeAll(std.io.stderr(), bytes[0..length])
 }
 
 // Takes the surface down and disconnects.

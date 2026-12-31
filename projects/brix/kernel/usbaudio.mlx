@@ -1,0 +1,501 @@
+// A USB sound card's configuration read, and its packets sized: the part
+// of the USB Audio driver that needs no controller. usb.mlx fetches the
+// configuration descriptor and plays through what `describe` chose.
+//
+// A sound card of USB Audio 1.0 says in its configuration descriptor what
+// it is: a control interface (class 1, subclass 1) with the units the
+// sound passes through, each naming where it gets it from (the terminal
+// that is the USB stream, feature units with mute and volume, mixers and
+// selectors, the terminal that is the speaker), and a streaming interface
+// (class 1, subclass 2) for each direction. A streaming interface has
+// setting 0 without an endpoint, to be silent in, and one setting for
+// each format it offers: a general descriptor (which terminal the stream
+// is, how the samples are coded), a format descriptor (channels, bytes
+// and bits a sample, the rates as a list or as a lowest and a highest),
+// the isochronous endpoint, and the endpoint's audio part (whether it
+// takes a sampling frequency). `describe` walks the descriptors and
+// weighs each setting that has an isochronous endpoint out and plain
+// samples (PCM, format type I) of one or two channels, 16 or 24 bits, in
+// as many bytes as the bits fill (16 in two, 24 in three: what the sound
+// layer's frames are; 24 bits in four bytes are not taken), and whose
+// endpoint takes one packet in a microframe (a high-speed endpoint that
+// asks for a second or third one is passed over: `maxPacket` is one
+// packet's size):
+//
+//   first    16 bits, two channels, 48000 Hz
+//   then     16 bits, two channels, the highest rate up to 48000 Hz
+//   then     the first such setting, at 48000 Hz where it has that, else
+//            at its highest rate below, else at its lowest above
+//
+// and a setting whose endpoint is asynchronous (it would say through a
+// second endpoint how fast it wants the samples; that is not done here)
+// only when no other can be played. `found` is false for that one (what
+// was read of it is still said, `sync` 1), for a device that only
+// records, for a configuration the caller has not all of (`length` below
+// what the configuration says its length is), and for one with an
+// interface or endpoint descriptor shorter than it is: nothing of those is
+// said. A descriptor of fewer than two bytes, or one that runs past the
+// end, ends the reading as it ends Linux's ("invalid descriptor of length
+// %d, skipping remainder of the config", drivers/usb/core/config.c:659-665):
+// what was whole before it counts, so a stream whose descriptors lie
+// before it is found and one whose endpoint lies behind it is not. No
+// byte behind `length` is read.
+//
+// The feature unit is the first one on the way from the stream's terminal
+// on, through the units that each get their sound from the one before,
+// in the control interface whose header names the streaming interface (a
+// card with a microphone has a feature unit for that too); `feature` 0
+// when there is none.
+//
+// `packetFrames` says how many frames go into each packet so that a
+// second carries the rate's frames: 48 in every millisecond at 48000 Hz;
+// 44 and, every tenth packet, 45 at 44100 Hz. `rateBytes` is a rate as
+// the endpoint's sampling frequency control takes it.
+//
+// The numbers are Linux 6.6's (mlx-out/linux-6.6/): `ch9.h` is
+// include/uapi/linux/usb/ch9.h, `audio.h` include/uapi/linux/usb/audio.h,
+// with the line behind each.
+//
+// No hardware here: a test built for the host drives it
+// (tests/902_kernel_usb_audio_runtime.mlx).
+const sound = @import("./sound.mlx")
+const Bytes = @import("./bytes.mlx").Bytes
+
+// Descriptors by their second byte, and the least each has (ch9.h).
+const CONFIGURATION: usize = 0x02 // USB_DT_CONFIG, :238
+const INTERFACE: usize = 0x04 // USB_DT_INTERFACE, :240
+const ENDPOINT: usize = 0x05 // USB_DT_ENDPOINT, :241
+const CLASS_INTERFACE: usize = 0x24 // USB_DT_CS_INTERFACE, :273 (USB_TYPE_CLASS, :55, with :240)
+const CLASS_ENDPOINT: usize = 0x25 // USB_DT_CS_ENDPOINT, :274
+const CONFIGURATION_SIZE: usize = 9 // USB_DT_CONFIG_SIZE, :358
+const INTERFACE_SIZE: usize = 9 // USB_DT_INTERFACE_SIZE, :402
+const ENDPOINT_SIZE: usize = 7 // USB_DT_ENDPOINT_SIZE, :422
+
+// An interface descriptor's class, subclass and protocol (bytes 5 to 7,
+// ch9.h:389-400): audio, its control and its streaming interfaces, the
+// class's version 1.0.
+const AUDIO: usize = 1 // USB_CLASS_AUDIO, ch9.h:313
+const CONTROL: usize = 0x01 // USB_SUBCLASS_AUDIOCONTROL, audio.h:33
+const STREAMING: usize = 0x02 // USB_SUBCLASS_AUDIOSTREAMING, audio.h:34
+const VERSION_1: usize = 0x00 // UAC_VERSION_1, audio.h:28
+
+// An endpoint descriptor (ch9.h:407-420): its address (byte 2), its
+// attributes (byte 3), its packet's bytes (bytes 4 and 5), its interval
+// (byte 6).
+const IN: usize = 0x80 // USB_ENDPOINT_DIR_MASK, :430
+const TRANSFER: usize = 0x03 // USB_ENDPOINT_XFERTYPE_MASK, :432
+const ISOCHRONOUS: usize = 1 // USB_ENDPOINT_XFER_ISOC, :434
+const PACKET: usize = 0x07FF // USB_ENDPOINT_MAXP_MASK, :439
+// The same word's bits 11 and 12: how many more packets a high-speed
+// endpoint takes in a microframe.
+const FURTHER_PACKETS: usize = 0x1800 // USB_EP_MAXP_MULT_MASK, 3 << USB_EP_MAXP_MULT_SHIFT (11), :440-441
+// How it keeps time: attributes bits 2 and 3 (USB_ENDPOINT_SYNCTYPE 0x0c,
+// :450), as `Stream.sync` has them. USB_ENDPOINT_SYNC_ASYNC is 1 << 2 (:452).
+const ASYNCHRONOUS: usize = 1
+
+// The class's descriptors in a control interface, by their third byte
+// (audio.h), and the least each has.
+const HEADER: usize = 0x01 // UAC_HEADER, :38
+const MIXER_UNIT: usize = 0x04 // UAC_MIXER_UNIT, :41
+const SELECTOR_UNIT: usize = 0x05 // UAC_SELECTOR_UNIT, :42
+const FEATURE_UNIT: usize = 0x06 // UAC_FEATURE_UNIT, :43
+const HEADER_SIZE: usize = 8 // UAC_DT_AC_HEADER_SIZE(0), :166
+const FEATURE_UNIT_SIZE: usize = 7 // UAC_DT_FEATURE_UNIT_SIZE's 7, :242: the bytes around the controls
+const UNIT_SIZE: usize = 5 // a mixer's and a selector's bytes before their sources, :258-264, :321-327
+
+// In a streaming interface (audio.h).
+const GENERAL: usize = 0x01 // UAC_AS_GENERAL, :48
+const FORMAT_TYPE: usize = 0x02 // UAC_FORMAT_TYPE, :49
+const GENERAL_SIZE: usize = 7 // UAC_DT_AS_HEADER_SIZE, :500
+const FORMAT_SIZE: usize = 8 // UAC_FORMAT_TYPE_I_DISCRETE_DESC_SIZE(0), :550: the bytes before the rates
+const FORMAT_TYPE_I: usize = 0x1 // UAC_FORMAT_TYPE_I, :601
+const PCM: usize = 0x1 // UAC_FORMAT_TYPE_I_PCM, :504
+
+// An endpoint's audio part (audio.h:608-616).
+const ENDPOINT_GENERAL: usize = 0x01 // UAC_EP_GENERAL, :62
+const ENDPOINT_GENERAL_SIZE: usize = 7 // UAC_ISO_ENDPOINT_DESC_SIZE, :616
+const SETS_RATE: usize = 0x01 // UAC_EP_CS_ATTR_SAMPLE_RATE, :618
+
+// The rate asked of a device that has it (the sound layer's own).
+const PREFERRED_RATE: usize = 48000
+// What a setting that can be played weighs above every one that cannot
+// (more than any rate up to the preferred one).
+const PLAYABLE: usize = 0x100000
+// The units followed from the stream's terminal before the search gives
+// up (a unit's number is a byte: no way is longer; units that name each
+// other end here).
+const MOST_UNITS: usize = 255
+
+// A second's microframes (125 microseconds each): what a packet's time is
+// counted in.
+const MICROFRAMES: u64 = 8000
+
+pub const Stream = struct {
+    found: bool
+    // The streaming interface and the setting chosen.
+    interface: u8
+    alternate: u8
+    // Its endpoint's address (out: the endpoint's number).
+    endpoint: u8
+    // 1 asynchronous, 2 adaptive, 3 synchronous (0: the endpoint says none).
+    sync: u8
+    // The most bytes of a packet (one in a microframe), and the interval
+    // as the descriptor has it.
+    maxPacket: u16
+    interval: u8
+    // What was chosen.
+    format: sound.Format
+    // The control interface and the feature unit on the way; feature 0: none.
+    control: u8
+    feature: u8
+    // The channels the unit has controls for, beside those for all of them.
+    featureChannels: u8
+    // The endpoint has the sampling frequency control.
+    setsRate: bool
+}
+
+fn none() -> Stream {
+    return Stream.{
+        .found = false,
+        .interface = 0,
+        .alternate = 0,
+        .endpoint = 0,
+        .sync = 0,
+        .maxPacket = 0,
+        .interval = 0,
+        .format = sound.Format.{ .rate = 0, .channels = 0, .bits = 0 },
+        .control = 0,
+        .feature = 0,
+        .featureChannels = 0,
+        .setsRate = false,
+    }
+}
+
+// One setting of an interface as the walk collects it: where its
+// descriptors begin (0: it has none such; the configuration's own is
+// there).
+const Setting = struct {
+    // An audio streaming interface of the class's version 1.0.
+    streams: bool
+    interface: usize
+    general: usize
+    format: usize
+    endpoint: usize
+    controls: usize
+}
+
+// The best setting so far, its weight (0: none yet) and the terminal its
+// stream is.
+const Choice = struct {
+    stream: Stream
+    weight: usize
+    terminal: usize
+}
+
+// A feature unit and how many channels it has controls for.
+const Unit = struct {
+    number: usize
+    channels: usize
+}
+
+fn byte(config: [*]const u8, at: usize) -> usize { return @intCast(usize, config[at]) }
+
+// The length of the descriptor at `at`, a place below `total`, the
+// configuration's bytes; 0 when it is none: a length under two (its
+// length and its kind are a descriptor's first two bytes), or one that
+// runs past the end.
+fn sizeAt(config: [*]const u8, at: usize, total: usize) -> usize {
+    const size = byte(config, at)
+    if size < 2 || at + size > total { return 0 }
+    return size
+}
+
+// A sampling frequency: three bytes, the low one first (Linux's
+// combine_triple, sound/usb/usbaudio.h:123).
+fn rateAt(config: [*]const u8, at: usize) -> usize {
+    return byte(config, at) | (byte(config, at + 1) << 8) | (byte(config, at + 2) << 16)
+}
+
+// Whether the descriptor of `size` bytes at `at` is a format type I one
+// with all its rates in it (audio.h:510-550: the type byte 3, how many
+// rates byte 7, three bytes each from byte 8; none listed: a lowest and a
+// highest. Linux's check: sound/usb/format.c:203-210).
+fn wholeFormat(config: [*]const u8, at: usize, size: usize) -> bool {
+    if size < FORMAT_SIZE || byte(config, at + 3) != FORMAT_TYPE_I { return false }
+    const listed = byte(config, at + 7)
+    const rates = if listed == 0 { 2 } else { listed }
+    return size >= FORMAT_SIZE + 3 * rates
+}
+
+// Whether `rate` is nearer to what is wanted than `than` (0: none yet):
+// up to the preferred rate the higher one, above it the lower one, and
+// one up to it before one above.
+fn nearer(rate: usize, than: usize) -> bool {
+    if than == 0 { return true }
+    if rate <= PREFERRED_RATE { return than > PREFERRED_RATE || rate > than }
+    return than > PREFERRED_RATE && rate < than
+}
+
+// The rate to ask of a setting with the (whole) format descriptor at
+// `format`; 0 when it has none. A rate of 0 in a list is none (as Linux
+// passes it over, sound/usb/format.c:226).
+fn rateOf(config: [*]const u8, format: usize) -> usize {
+    const listed = byte(config, format + 7)
+    if listed == 0 {
+        const lowest = rateAt(config, format + 8)
+        const highest = rateAt(config, format + 11)
+        if highest == 0 || lowest > highest { return 0 }
+        if highest < PREFERRED_RATE { return highest }
+        if lowest > PREFERRED_RATE { return lowest }
+        return PREFERRED_RATE
+    }
+    var best: usize = 0
+    var index: usize = 0
+    while index < listed {
+        const rate = rateAt(config, format + 8 + 3 * index)
+        if rate != 0 && nearer(rate, best) { best = rate }
+        index += 1
+    }
+    return best
+}
+
+// What a setting offers: `found` when sound can be sent through it as its
+// descriptors say (through an asynchronous endpoint too: `describe`
+// decides on that), with everything but the units filled in.
+fn offered(config: [*]const u8, setting: Setting) -> Stream {
+    var offer = none()
+    if !setting.streams || setting.general == 0 || setting.format == 0 || setting.endpoint == 0 { return offer }
+    // (The general descriptor, audio.h:491-498: the terminal byte 3, the
+    // samples' coding bytes 5 and 6.)
+    if Bytes.read16(config, setting.general + 5) != PCM { return offer }
+    const address = byte(config, setting.endpoint + 2)
+    const attributes = byte(config, setting.endpoint + 3)
+    const word = Bytes.read16(config, setting.endpoint + 4)
+    const packet = word & PACKET
+    if address & IN != 0 || attributes & TRANSFER != ISOCHRONOUS || packet == 0 { return offer }
+    if word & FURTHER_PACKETS != 0 { return offer }
+    // (The format descriptor, audio.h:510-518: the channels byte 4, a
+    // sample's bytes byte 5, its bits byte 6.)
+    const channels = byte(config, setting.format + 4)
+    const bits = byte(config, setting.format + 6)
+    if channels != 1 && channels != 2 { return offer }
+    if bits != 16 && bits != 24 { return offer }
+    if byte(config, setting.format + 5) * 8 != bits { return offer }
+    const rate = rateOf(config, setting.format)
+    if rate == 0 { return offer }
+    offer.found = true
+    offer.interface = config[setting.interface + 2]
+    offer.alternate = config[setting.interface + 3]
+    offer.endpoint = config[setting.endpoint + 2]
+    offer.sync = @intCast(u8, (attributes >> 2) & 3)
+    offer.maxPacket = @intCast(u16, packet)
+    offer.interval = config[setting.endpoint + 6]
+    offer.format = sound.Format.{ .rate = @intCast(u32, rate), .channels = @intCast(u32, channels), .bits = @intCast(u32, bits) }
+    // (The endpoint's audio part, audio.h:608-614: its attributes byte 3.
+    // Without one the endpoint has no control, as for Linux,
+    // sound/usb/stream.c:627-631.)
+    offer.setsRate = setting.controls != 0 && byte(config, setting.controls + 3) & SETS_RATE != 0
+    return offer
+}
+
+// How much an offer is wanted (0: not at all); the order in the file's
+// head.
+fn weight(offer: Stream) -> usize {
+    if !offer.found { return 0 }
+    var value: usize = 1
+    const rate = @intCast(usize, offer.format.rate)
+    if offer.format.channels == 2 && offer.format.bits == 16 && rate <= PREFERRED_RATE { value = 1 + rate }
+    if @intCast(usize, offer.sync) != ASYNCHRONOUS { value += PLAYABLE }
+    return value
+}
+
+// The choice with a setting that ended taken into account: the earlier
+// one stays where the later is no better.
+fn weighed(config: [*]const u8, setting: Setting, choice: Choice) -> Choice {
+    const offer = offered(config, setting)
+    const value = weight(offer)
+    if value <= choice.weight { return choice }
+    return Choice.{ .stream = offer, .weight = value, .terminal = byte(config, setting.general + 3) }
+}
+
+// Whether the control interface whose descriptors lie from `from` to `to`
+// names streaming interface `stream` in its header (audio.h:156-164: how
+// many byte 7, their numbers from byte 8).
+fn names(config: [*]const u8, from: usize, to: usize, stream: usize) -> bool {
+    var at = from
+    while at < to {
+        const size = sizeAt(config, at, to)
+        if size == 0 { return false }
+        if byte(config, at + 1) == CLASS_INTERFACE && size >= HEADER_SIZE && byte(config, at + 2) == HEADER {
+            const count = byte(config, at + 7)
+            var index: usize = 0
+            while index < count && HEADER_SIZE + index < size {
+                if byte(config, at + HEADER_SIZE + index) == stream { return true }
+                index += 1
+            }
+        }
+        at += size
+    }
+    return false
+}
+
+// The first unit from `from` to `to` that gets its sound from `source`; 0
+// when none does. A feature unit names its source in byte 4
+// (audio.h:337-344), a mixer and a selector say how many they have in
+// byte 4 and name them from byte 5 (audio.h:258-264, :321-327).
+fn fedBy(config: [*]const u8, from: usize, to: usize, source: usize) -> usize {
+    var at = from
+    while at < to {
+        const size = sizeAt(config, at, to)
+        if size == 0 { return 0 }
+        if byte(config, at + 1) == CLASS_INTERFACE && size >= 3 {
+            const kind = byte(config, at + 2)
+            if kind == FEATURE_UNIT && size >= FEATURE_UNIT_SIZE && byte(config, at + 4) == source { return at }
+            if (kind == MIXER_UNIT || kind == SELECTOR_UNIT) && size >= UNIT_SIZE {
+                const pins = byte(config, at + 4)
+                var pin: usize = 0
+                while pin < pins && UNIT_SIZE + pin < size {
+                    if byte(config, at + UNIT_SIZE + pin) == source { return at }
+                    pin += 1
+                }
+            }
+        }
+        at += size
+    }
+    return 0
+}
+
+// The first feature unit with controls on the way from terminal
+// `terminal` on, through the units that each get their sound from the one
+// before, up to where no unit takes it further (an output terminal is
+// next, or nothing); number 0: none. A feature unit's number is
+// byte 3 and a control's size byte 5; its controls are one for all
+// channels and one for each, and a byte behind them (audio.h:337-344; the
+// channels as Linux counts them, sound/usb/mixer.c:2001-2002).
+fn featureFrom(config: [*]const u8, from: usize, to: usize, terminal: usize) -> Unit {
+    var source = terminal
+    var steps: usize = 0
+    while steps < MOST_UNITS {
+        const at = fedBy(config, from, to, source)
+        if at == 0 { break }
+        if byte(config, at + 2) == FEATURE_UNIT {
+            const each = byte(config, at + 5)
+            const controls = if each == 0 { 0 } else { (byte(config, at) - FEATURE_UNIT_SIZE) / each }
+            if controls > 0 { return Unit.{ .number = byte(config, at + 3), .channels = controls - 1 } }
+        }
+        source = byte(config, at + 3)
+        steps += 1
+    }
+    return Unit.{ .number = 0, .channels = 0 }
+}
+
+// The chosen stream with its control interface and feature unit filled
+// in: the control interface (class 1, subclass 1) whose header names the
+// stream's interface. `total`: how far the configuration's bytes were
+// walked before; every descriptor in them is whole.
+fn withUnit(config: [*]const u8, total: usize, choice: Choice) -> Stream {
+    var stream = choice.stream
+    const wanted = @intCast(usize, stream.interface)
+    // Where the control interface under the walk has its descriptors (0:
+    // the walk is in none), and its number.
+    var from: usize = 0
+    var number: usize = 0
+    var at = byte(config, 0)
+    while at <= total {
+        const ended = at == total
+        if ended || byte(config, at + 1) == INTERFACE {
+            if from != 0 && names(config, from, at, wanted) {
+                const unit = featureFrom(config, from, at, choice.terminal)
+                stream.control = @intCast(u8, number & 0xFF)
+                stream.feature = @intCast(u8, unit.number & 0xFF)
+                stream.featureChannels = @intCast(u8, unit.channels & 0xFF)
+                return stream
+            }
+            from = 0
+        }
+        if ended { break }
+        const size = byte(config, at)
+        if byte(config, at + 1) == INTERFACE && byte(config, at + 5) == AUDIO && byte(config, at + 6) == CONTROL && byte(config, at + 7) == VERSION_1 {
+            from = at + size
+            number = byte(config, at + 2)
+        }
+        at += size
+    }
+    return stream
+}
+
+// A configuration descriptor (`length` bytes at `config`, as the device
+// gave it: its own length in bytes 2 and 3, ch9.h:346-356) read: the
+// stream to play through, as the file's head says.
+pub fn describe(config: [*]const u8, length: usize) -> Stream {
+    if length < CONFIGURATION_SIZE { return none() }
+    const total = Bytes.read16(config, 2)
+    if byte(config, 0) < CONFIGURATION_SIZE || byte(config, 1) != CONFIGURATION || total > length { return none() }
+    var choice = Choice.{ .stream = none(), .weight = 0, .terminal = 0 }
+    var now = Setting.{ .streams = false, .interface = 0, .general = 0, .format = 0, .endpoint = 0, .controls = 0 }
+    var at = byte(config, 0)
+    while at < total {
+        const size = sizeAt(config, at, total)
+        // (No descriptor: the reading ends here, see the file's head.)
+        if size == 0 { break }
+        const kind = byte(config, at + 1)
+        if kind == INTERFACE {
+            if size < INTERFACE_SIZE { return none() }
+            choice = weighed(config, now, choice)
+            const streams = byte(config, at + 5) == AUDIO && byte(config, at + 6) == STREAMING && byte(config, at + 7) == VERSION_1
+            now = Setting.{ .streams = streams, .interface = at, .general = 0, .format = 0, .endpoint = 0, .controls = 0 }
+        } else if kind == ENDPOINT {
+            if size < ENDPOINT_SIZE { return none() }
+            // (The first endpoint of a setting is the samples', as for
+            // Linux, sound/usb/stream.c:1123-1131.)
+            if now.endpoint == 0 { now.endpoint = at }
+        } else if kind == CLASS_INTERFACE && size >= 3 {
+            const subtype = byte(config, at + 2)
+            if subtype == GENERAL && size >= GENERAL_SIZE && now.general == 0 { now.general = at }
+            if subtype == FORMAT_TYPE && now.format == 0 && wholeFormat(config, at, size) { now.format = at }
+        } else if kind == CLASS_ENDPOINT && size >= ENDPOINT_GENERAL_SIZE {
+            if byte(config, at + 2) == ENDPOINT_GENERAL && now.controls == 0 { now.controls = at }
+        }
+        at += size
+    }
+    choice = weighed(config, now, choice)
+    if choice.weight == 0 { return none() }
+    var stream = withUnit(config, at, choice)
+    stream.found = @intCast(usize, stream.sync) != ASYNCHRONOUS
+    return stream
+}
+
+// The frames in packet number `index` (counted from the stream's start)
+// of an endpoint that is served every `microframesPerPacket` microframes
+// (8 for a full-speed endpoint's millisecond): what `rate` frames a
+// second have come to by the packet's end less what they had come to by
+// its beginning, so that no frame is left over however long it plays. For
+// a millisecond that is floor((index+1)*rate/1000) - floor(index*rate/1000),
+// the sizes Linux sends too (sound/usb/endpoint.c:189-210). The sequence
+// comes round every 8000 packets, which keeps the numbers small.
+pub fn packetFrames(rate: u32, microframesPerPacket: u32, index: u64) -> u32 {
+    const each = @intCast(u64, rate) * @intCast(u64, microframesPerPacket)
+    const whole = each / MICROFRAMES
+    const rest = each % MICROFRAMES
+    const turn = index % MICROFRAMES
+    const frames = whole + (turn + 1) * rest / MICROFRAMES - turn * rest / MICROFRAMES
+    if frames > 0xFFFFFFFF { return 0xFFFFFFFF }
+    return @intCast(u32, frames)
+}
+
+// The most frames a packet has by `packetFrames`, whatever its number:
+// what a second's frames come to in a packet's time, rounded up. A stream
+// plays through an endpoint only when that many frames fit its packet.
+pub fn packetFramesMost(rate: u32, microframesPerPacket: u32) -> u32 {
+    const each = @intCast(u64, rate) * @intCast(u64, microframesPerPacket)
+    const frames = each / MICROFRAMES + (if each % MICROFRAMES != 0 { @intCast(u64, 1) } else { @intCast(u64, 0) })
+    if frames > 0xFFFFFFFF { return 0xFFFFFFFF }
+    return @intCast(u32, frames)
+}
+
+// A rate as the sampling frequency control takes it: three bytes, the low
+// one first (Linux sends them so, sound/usb/clock.c:411-417).
+pub fn rateBytes(rate: u32) -> [3]u8 {
+    const value = @intCast(usize, rate)
+    return [3]u8{ @intCast(u8, value & 0xFF), @intCast(u8, (value >> 8) & 0xFF), @intCast(u8, (value >> 16) & 0xFF) }
+}

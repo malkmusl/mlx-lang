@@ -4,6 +4,8 @@ Programs written in Mlx that are used as programs, not as examples.
 Each builds with the Mlx compiler alone (`mlx-out/bin/compiler/mlx4
 projects/.../main.mlx -o ...`) and is checked by a script under `tools/`.
 
+[`docs/PICTURES.md`](../docs/PICTURES.md) shows them in pictures.
+
 - [`desktop/`](desktop/): the Mlx desktop, a Wayland session.
   - [`compositor/`](desktop/compositor/README.md): the Wayland compositor
     (nested or on DRM/KMS, CPU or Vulkan composition, hot-reloadable
@@ -13,7 +15,8 @@ projects/.../main.mlx -o ...`) and is checked by a script under `tools/`.
     `tools/check_wayland_protocols.sh`.
   - `dock/`, `launcher/`, `topbar/`, `settings/`, `files/`: the desktop's
     clients (the dock, the application launcher, the top bar, the
-    settings and the file manager); `tools/check_desktop_clients.sh`.
+    settings and the file manager); `tools/check_desktop_clients.sh`,
+    `tools/check_apps_page.sh` (Control's Apps page against a slow bus).
     The compositor's README describes them.
   - [`terminal/`](desktop/terminal/README.md): the terminal emulator, a
     window around `std.terminal` and `std.ui.terminal`;

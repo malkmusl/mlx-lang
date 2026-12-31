@@ -52,10 +52,13 @@ public:
     // (words for a line of the log) into WHY (SIZE bytes, terminated). The
     // context's state is a new one's again. (STENCIL false, the test's: the
     // picture without depth, stencil and the clip, for a driver that has
-    // none of them yet.)
-    static bool run(char* why, size_t size, bool stencil = true)
+    // none of them yet. DREWWRONG, when given: whether it was drawn without
+    // an error and is another picture, which it would be again.)
+    static bool run(char* why, size_t size, bool stencil = true, bool* drewWrong = nullptr)
     {
         MlxGPUTrial trial(why, size, stencil);
+        if (drewWrong)
+            *drewWrong = false;
         // (A context whose making failed inside ANGLE, on a Vulkan command
         // the driver refused, is current all the same, holds an error and
         // has no vertex array: the next call that needs one crashes. So
@@ -66,6 +69,8 @@ public:
         }
         bool right = trial.draw() && trial.compare();
         trial.letGo();
+        if (drewWrong)
+            *drewWrong = trial.m_wrong;
         return right;
     }
 
@@ -76,6 +81,7 @@ private:
     char* m_why;
     size_t m_whySize;
     bool m_stencil;
+    bool m_wrong { false };
     GLuint m_color { 0 };
     GLuint m_depthStencil { 0 };
     GLuint m_framebuffer { 0 };
@@ -376,6 +382,7 @@ private:
         }
         if (!wrong)
             return true;
+        m_wrong = true;
         int rgba[4];
         wanted(firstX, firstY, rgba);
         const uint8_t* got = m_pixels + (firstY * extent + firstX) * 4;

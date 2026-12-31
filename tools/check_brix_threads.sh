@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# brixOS's threads (docs/internals/threads/SMART-THREADS.md, steps 7, 11
-# and 18): the kernel runs several threads of one process on several
+# brixOS's threads (docs/internals/threads/SMART-THREADS.md, steps 7, 11,
+# 18 and 27): the kernel runs several threads of one process on several
 # processors, with waits on words of memory (calls 88 to 95), flushes of
 # a space that is changed while other processors have it loaded, a
 # thread's control (calls 96, 97 and 99) and the rest of the word calls
@@ -33,7 +33,17 @@
 # thread), thread_alert (one whose word moved on does nothing; it ends a
 # wait that takes alerts and no other; a thread in no such wait keeps
 # it), a waiter moved to another word in the order of its wait's
-# beginning, and a word of 64 bits. And
+# beginning, and a word of 64 bits; then step 27's part (1): crowds of
+# threads that each read a stream or a datagram socket of their own, wait
+# on a channel or wait for a child (what ends one wait readies that
+# thread and no other, and the scheduler's passes visit no more entries
+# for them), one thread that waits for 64 things, and an event, an alert,
+# a suspension, a stop and a close that meet a thread in its read; and
+# its part (2): the calls on a word of memory without the kernel's one
+# lock (64 threads at 16 locks with exact counts, a hand-over, a deadline
+# and an alert that meet one wait, kills, stops and a suspension among
+# waits and wakes, a word on a page the kernel may not write as it is,
+# and the kernel's count of the calls that take its lock). And
 # "sysinfo threads [PID]" says the program's three named threads, and
 # std.thread's setAffinity, setName and times do the same through std
 # (tests/threads/thread_control.mlx). The vector registers
@@ -54,7 +64,7 @@
 # threads a process may have (the kernel's table for that many
 # processors), every line of the tool, and at the end the kernel's own
 # figures: no change of a space left waiting, no line of the kernel
-# about a fault of its own or a loaded set gone wrong; with one
+# about a fault of its own or of its audit of the threads; with one
 # processor no flush interrupt at all (a program without threads on
 # other processors asks nobody).
 #
@@ -64,12 +74,20 @@
 # without XSAVE follows them).
 # BRIX_THREADS_SCALE is the share of threadtest's long loops that runs,
 # in percent (100 without it: 100,000 rounds of a page dropped in place,
-# 1,000 threads made and joined; all four counts take under two minutes
-# on a host with two processors).
+# 1,000 threads made and joined, 64 threads that each take a lock
+# 1,000,000 times; without those locks, which were not timed, all four
+# counts take under two minutes on a host with two processors).
 # BRIX_THREADS_LOG is a directory (made when it is not there) in which
 # each count's serial log is kept as threads-smpN.log (the boot without
 # XSAVE's as threads-smpfxsave.log), the line editor's redraws taken out; a count that fails leaves its log there as far as
 # it got. Without it no log is kept.
+# BRIX_THREADS_TAGS=1 boots with translations kept under tags (the word
+# `always` in the image's settings/translation-tags; projects/brix/
+# README.md): the kernel says so, sysinfo names every processor, and no
+# load finds a change that had not marked its tag. QEMU's own processor
+# (TCG) has no PCID as of 8.2.2: there the check stops at the first boot
+# and says that nothing can run with tags. BRIX_THREADS_ACCEL=kvm takes
+# the host's processor instead (tcg,thread=multi without it).
 # Beside its verdict each count's line says what threadtest measured,
 # for a log to hold (figures, not bounds: nothing here fails by them):
 # the entries the scheduler's passes visit a kernel entry, in
@@ -160,7 +178,12 @@ figures() { grep -a -- "^$1" "$work/serial.txt" | sed 's/^.*: //' | paste -sd ' 
 # program's signal frames (the boot without XSAVE).
 "$compiler" --quiet --target=x86_64-brixos tests/threads/vector_state_brixos.mlx -o "$work/vectorstate"
 "$compiler" --quiet projects/brix/tools/vectors/main.mlx -o "$work/linux-vectors"
-"$work/brix-image" "$work/kernel" "$work/brix.img" "flux=$work/flux" "threadtest=$work/threadtest" "sysinfo=$work/sysinfo" "spawnraw=$work/spawnraw" "synclock=$work/synclock" "crashfull=$work/crashfull" "threadturns=$work/threadturns" "syncpark=$work/syncpark" "identity=$work/identity" "filesthreads=$work/filesthreads" "threadchurn=$work/threadchurn" "threadcontrol=$work/threadcontrol" "crashtwo=$work/crashtwo" "crashthread=$work/crashthread" "heaplarge=$work/heaplarge" "tinypage=$work/tinypage" "diagthreads=$work/diagthreads" "tlthreads=$work/tlthreads" "tlmain=$work/tlmain" "stackhole=$work/stackhole" "vectorstate=$work/vectorstate" "linux-vectors=$work/linux-vectors"
+settings=()
+if [[ -n "${BRIX_THREADS_TAGS:-}" ]]; then
+    echo always > "$work/translation-tags"
+    settings=("settings/translation-tags=$work/translation-tags")
+fi
+"$work/brix-image" "$work/kernel" "$work/brix.img" ${settings[@]+"${settings[@]}"} "flux=$work/flux" "threadtest=$work/threadtest" "sysinfo=$work/sysinfo" "spawnraw=$work/spawnraw" "synclock=$work/synclock" "crashfull=$work/crashfull" "threadturns=$work/threadturns" "syncpark=$work/syncpark" "identity=$work/identity" "filesthreads=$work/filesthreads" "threadchurn=$work/threadchurn" "threadcontrol=$work/threadcontrol" "crashtwo=$work/crashtwo" "crashthread=$work/crashthread" "heaplarge=$work/heaplarge" "tinypage=$work/tinypage" "diagthreads=$work/diagthreads" "tlthreads=$work/tlthreads" "tlmain=$work/tlmain" "stackhole=$work/stackhole" "vectorstate=$work/vectorstate" "linux-vectors=$work/linux-vectors"
 echo "ok   the kernel, threadtest, std's thread tests and the image build"
 
 # Waits (up to $3 s, 120 by default) until the output has $2 lines
@@ -194,11 +217,15 @@ for n in "${counts[@]}"; do
     current=$n
     mkfifo "$work/input"
     : > "$work/serial.txt"
-    qemu-system-x86_64 -m $(( n > 16 ? 1024 : 512 ))M -smp "$n" -cpu max -accel tcg,thread=multi -display none -monitor none -no-reboot -serial stdio \
+    qemu-system-x86_64 -m $(( n > 16 ? 1024 : 512 ))M -smp "$n" -cpu max -accel "${BRIX_THREADS_ACCEL:-tcg,thread=multi}" -display none -monitor none -no-reboot -serial stdio \
         -kernel "$work/brix.img" < "$work/input" > "$work/serial.txt" 2>&1 &
     qemu_pid=$!
     exec 3> "$work/input"
     wait_for '^root@brix:[^#]*# $' 1 600
+    if [[ -n "${BRIX_THREADS_TAGS:-}" ]]; then
+        ! grep -aq '^brixOS: translation-tags: this processor cannot' "$work/serial.txt" || fail "-smp $n: this QEMU's -cpu max has no PCID: nothing can run with tags (BRIX_THREADS_ACCEL=kvm where the host has it)"
+        grep -aq '^brixOS: translation-tags: the processors keep the translations ' "$work/serial.txt" || fail "-smp $n: the kernel did not turn the tags on"
+    fi
     printf 'threadtest %s\r' "$scale" >&3
     wait_for '^threadtest: [0-9]* failures$' 1 "$limit"
     wait_for '^root@brix:[^#]*# $' 2 120
@@ -240,7 +267,7 @@ for n in "${counts[@]}"; do
     ! grep -a '^FAIL ' "$work/serial.txt" > /dev/null || fail "-smp $n: threadtest says a case failed"
     (( $(grep -ac '^threadtest: 0 failures$' "$work/serial.txt") == 2 )) || fail "-smp $n: threadtest did not end with 0 failures, twice"
     # (`latency` runs by itself at up to 8 processors: four lines more.)
-    lines=$(( n <= 8 ? 85 : 81 ))
+    lines=$(( n <= 8 ? 128 : 124 ))
     (( $(grep -ac '^ok   ' "$work/serial.txt") == lines )) || fail "-smp $n: threadtest has $lines lines to say, and said $(grep -ac '^ok   ' "$work/serial.txt")"
     # (Step 18's three: a hand-over then an alert and an event before the
     # waiter runs, a hand-over with no waiter, an alert whose word moved
@@ -248,6 +275,18 @@ for n in "${counts[@]}"; do
     grep -aq '^ok   handover: handed the word, then sent an alert and an event before it runs, the waiter.s wait answers 0 and it holds the word; the event.s upcall runs and the alert ends its next wait$' "$work/serial.txt" || fail "-smp $n: threadtest did not say that a waiter handed its word holds it whatever comes before it runs"
     grep -aq '^ok   handover: with no waiter the word is left 0$' "$work/serial.txt" || fail "-smp $n: threadtest did not say that a hand-over with no waiter leaves 0"
     grep -aq '^ok   alert: one whose word moved on does nothing$' "$work/serial.txt" || fail "-smp $n: threadtest did not say that an alert whose word moved on does nothing"
+    # (Step 27's part (2): the calls on a word go without the kernel's
+    # lock, a wait has one outcome, nobody runs that is stopped.)
+    grep -aq '^ok   words: 64 threads lock and unlock 16 locks, and no count under one is lost$' "$work/serial.txt" || fail "-smp $n: threadtest did not say that no count under a lock is lost"
+    grep -aq '^ok   words: a hand-over, a deadline and an alert that meet one wait give one outcome, and the word names the waiter exactly then$' "$work/serial.txt" || fail "-smp $n: threadtest did not say that a wait on a word has one outcome"
+    grep -aq "^ok   words: a plain wait, a wake and a move take the kernel's one lock no more\$" "$work/serial.txt" || fail "-smp $n: threadtest did not say that a plain wait goes without the kernel's lock"
+    # (docs/internals/threads/FAULTS.md: the first touch of a page of
+    # anonymous memory is made without the kernel's one lock, zeroed,
+    # beside every change of the space.)
+    grep -aq "^ok   touch: threads touch pages of their own between each other's, each zero before it is written\$" "$work/serial.txt" || fail "-smp $n: threadtest did not say that every page is zero before it is written"
+    grep -aq '^ok   touch: free memory after the rounds is what it was after the first$' "$work/serial.txt" || fail "-smp $n: threadtest did not say that the rounds gave back what they took"
+    grep -aq "^ok   touch-unmap: pages touched while another thread maps, unmaps and drops pages beside them are zero or their writer's\$" "$work/serial.txt" || fail "-smp $n: threadtest did not say what pages touched beside a change read"
+    grep -aq "^ok   touch: first touches are made without the kernel's one lock\$" "$work/serial.txt" || fail "-smp $n: threadtest did not say that first touches go without the kernel's lock"
     # (Step 12: with every thread slot parked on a word, the scheduler's
     # passes visit no more entries a kernel entry than with none, and
     # the kernel's audit of its thread table finds nothing.)
@@ -256,6 +295,17 @@ for n in "${counts[@]}"; do
     parked_none=$(figures 'entries of the passes a kernel entry, in thousandths, with none parked: ')
     parked_all=$(figures 'the same with every slot parked: ')
     [[ "$parked_none" =~ ^[0-9]+$ && "$parked_all" =~ ^[0-9]+$ ]] || fail "-smp $n: threadtest did not say its two figures of the passes' entries, once each ($parked_none; $parked_all)"
+    # (Step 27, part (1): as many readers of streams, datagram sockets
+    # and channels as the process may have, and threads in wait4: none
+    # is on a line the passes walk, and what ends one wait readies that
+    # thread alone.)
+    for what in streams sockets channels children; do
+        grep -aq "^ok   waits: $what: the passes visit no more entries a kernel entry than with none\$" "$work/serial.txt" || fail "-smp $n: threadtest did not say what the passes visit with a crowd waiting ($what)"
+    done
+    for what in streams sockets channels; do
+        grep -aq "^ok   waits: $what: each write readied the thread that waits for it and no other\$" "$work/serial.txt" || fail "-smp $n: threadtest did not say that a write readies its own waiter alone ($what)"
+    done
+    grep -aq '^ok   waits: an alert sent while its target enters a read ends that read$' "$work/serial.txt" || fail "-smp $n: threadtest did not say that an alert sent while its target enters a read ends it"
     latency="not measured (more than 8 processors)"
     queued=$latency
     if (( n <= 8 )); then
@@ -290,7 +340,7 @@ for n in "${counts[@]}"; do
     grep -aq '^threads: 3$' "$work/serial.txt" || fail "-smp $n: sysinfo threads PID does not count the program's three threads"
     grep -aqE '^process [0-9]+ thread [0-9]+ \(no name\): running on processor [0-9]+, ' "$work/serial.txt" || fail "-smp $n: sysinfo threads does not say its own thread running"
     grep -aq "^threads made until too_many: $(bound "$n")\$" "$work/serial.txt" || fail "-smp $n: a process's bound of threads is not $(bound "$n")"
-    ! grep -aE 'the kernel stopped|the loaded set of process|every process waits for another|the first process ended' "$work/serial.txt" > /dev/null || fail "-smp $n: the kernel said something went wrong"
+    ! grep -aE 'the kernel stopped|the audit of the threads found|every process waits for another|the first process ended|a wait was over and nobody said so' "$work/serial.txt" > /dev/null || fail "-smp $n: the kernel said something went wrong"
     grep -aq '^spawnraw 13$' "$work/serial.txt" || fail "-smp $n: std.thread's spawnRaw test did not exit 13"
     grep -aq '^synclock 13$' "$work/serial.txt" || fail "-smp $n: std.sync's lock test did not exit 13"
     grep -aq "^crashfull: crashed: illegal instruction (the values' arena is full: 64 MiB of values" "$work/serial.txt" || fail "-smp $n: std.crash did not report the thread arena's size"
@@ -322,6 +372,12 @@ for n in "${counts[@]}"; do
     grep -aq '^tlthreads 13$' "$work/serial.txt" || fail "-smp $n: two spawnRaw threads did not count in threadlocals of their own"
     grep -aq '^tlmain 13$' "$work/serial.txt" || fail "-smp $n: the main thread's threadlocals were not as the image, or not one per arena"
     grep -aq '^stackhole 13$' "$work/serial.txt" || fail "-smp $n: a thread's stack ran past its hole, or its fault was not the hole's"
+    if [[ -n "${BRIX_THREADS_TAGS:-}" ]]; then
+        tags=$(output | grep -a "^translations kept of spaces left: on $n processors; " | tail -1) || fail "-smp $n: sysinfo does not say that $n processors keep tags"
+        [[ "$tags" =~ \;\ [1-9][0-9]*\ loads\ kept\ them, ]] || fail "-smp $n: no load of a space kept what was under its tag ($tags)"
+        ! grep -aq 'a stale tag' "$work/serial.txt" || fail "-smp $n: a load found a change that had not marked its tag"
+        echo "     -smp $n: $tags"
+    fi
     grep -aqE '^brixOS: x87, SSE and AVX state by XSAVE, [0-9]+ bytes a thread, XCR0 0x[0-9a-f]+ ' "$work/serial.txt" || fail "-smp $n: the kernel did not keep the vector state by XSAVE on -cpu max"
     grep -aq '^vectorstate 13$' "$work/serial.txt" || fail "-smp $n: the threads' YMM registers or their upcalls' context records were not as they set them"
     vectors=$(grep -a '^vector_state: ' "$work/serial.txt" | paste -sd '|' -)

@@ -1,8 +1,8 @@
 // A frame drawn in bands by several threads: what the scene recorded is
 // sorted by the rows it reaches into bands of BAND_ROWS rows, and each
 // band is drawn on its own, clipped to its rows, by whichever thread takes
-// it next: the caller and the crew, up to seven more (a 4K frame on four
-// cores in about a third of the time). Light adds up the same in any
+// it: the caller or up to seven more (crew.mlx; a 4K frame on four cores
+// in about a third of the time). Light adds up the same in any
 // order, and what is laid over (the letters, text) keeps its place in a
 // band's list, so a band looks as if drawn whole.
 //
@@ -15,20 +15,13 @@ const state = @import("./state.mlx")
 const logo_module = @import("./logo.mlx")
 const status_module = @import("./status.mlx")
 const captions = @import("./captions.mlx")
-const crew_thread = @import("./crew.mlx")
+const crew = @import("./crew.mlx")
 
-const linux = std.linux
-const thread = std.linux.thread
-const Allocator = std.allocator.Allocator
 const Scene = state.Scene
-const Crew = state.Crew
 const Surface = paint.Surface
 
 const BAND_ROWS = state.BAND_ROWS
-// A crew thread's stack (only touched as far as it is used).
-const STACK_SIZE: usize = 1048576
-const MAX_THREADS: usize = 7
-const LOW_HALF: u64 = 4294967295
+const MAX_THREADS: usize = 8
 // Commands a band's list has room for at first (it grows).
 const FIRST_ROOM: usize = 2048
 
@@ -66,106 +59,34 @@ pub fn prepare(scene: *Scene) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// The crew
-
-// Starts `threads` threads (as many as there is memory and leave for);
-// they wait until a frame is drawn.
-pub fn start(crew: *Crew, threads: usize, allocator: Allocator) -> void {
-    crew.*.threads = 0
-    crew.*.generation = 0
-    crew.*.next = 0
-    crew.*.remaining = 0
-    crew.*.bands = 0
-    crew.*.scene = 0
-    const wanted = if threads > MAX_THREADS { MAX_THREADS } else { threads }
-    while crew.*.threads < wanted {
-        const stack = allocator.alloc(STACK_SIZE, 4096)
-        if stack == null { return }
-        const top = @intFromPtr(stack.?) + STACK_SIZE
-        const started = unsafe { crew_thread.startThread(top, worker, @intFromPtr(crew)) }
-        if started <= 0 {
-            allocator.free(stack.?, STACK_SIZE, 4096)
-            return
-        }
-        crew.*.threads += 1
-    }
-}
-
-// The threads to start when not told: one for each processor besides the
-// caller's.
-pub fn defaultThreads() -> usize {
-    const processors = linux.system.availableProcessorCount()
-    return if processors > 1 { processors - 1 } else { 0 }
-}
-
-fn worker(argument: usize) -> usize {
-    var crew: *Crew = unsafe { @ptrFromInt(*Crew, argument) }
-    // Signals are the caller's to take (the daemon reads them from a
-    // signalfd): one delivered here would end the program untidily.
-    var all: u64 = 18446744073709551615
-    _ = unsafe { linux.syscall4(linux.SYS_rt_sigprocmask, 0, @intFromPtr(&all), 0, 8) }
-    // The boot's own work comes first (nice 10, this thread alone): a band
-    // a busy machine does not get to, the caller draws.
-    _ = unsafe { linux.syscall3(141, 0, 0, 10) }
-    var seen: u32 = 0
-    while true {
-        var generation = @atomicLoad(u32, &crew.*.generation, acquire)
-        while generation == seen {
-            _ = unsafe { thread.futexWait(&crew.*.generation, seen, 0, true) }
-            generation = @atomicLoad(u32, &crew.*.generation, acquire)
-        }
-        seen = generation
-        work(crew, generation)
-    }
-    return 0
-}
-
-// Takes the frame's bands one at a time until none is left. A thread that
-// woke late for a frame already done finds the next one's generation in
-// `next` and takes nothing.
-fn work(crew: *Crew, generation: u32) -> void {
-    while true {
-        const taken = @atomicLoad(u64, &crew.*.next, acquire)
-        if (taken >> 32) != @intCast(u64, generation) || (taken & LOW_HALF) >= @intCast(u64, crew.*.bands) { return }
-        const swapped = @cmpxchgWeak(u64, &crew.*.next, taken, taken + 1, acq_rel, acquire)
-        if swapped.0 {
-            const scene: *Scene = unsafe { @ptrFromInt(*Scene, crew.*.scene) }
-            drawBand(scene, @intCast(usize, scene.*.bandOrder[(taken & LOW_HALF)]))
-            const left = @atomicRmw(u32, &crew.*.remaining, sub, 1, acq_rel)
-            if left == 1 { _ = thread.futexWake(&crew.*.remaining, 1, true) }
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
 // A frame
 
+// `threads` threads draw the frames from now on, the one that draws a
+// frame among them (0: one for each processor, eight at most).
+pub fn share(scene: *Scene, threads: usize) -> void {
+    const wanted = if threads == 0 { std.linux.system.availableProcessorCount() } else { threads }
+    scene.*.threads = if wanted > MAX_THREADS { MAX_THREADS } else if wanted == 0 { 1 } else { wanted }
+    if scene.*.threads > 1 { crew.size(scene.*.threads - 1) }
+}
+
 // Draws what the scene recorded (scene.drawWhole and drawBrightness say
-// how) into its frame, in bands, with the crew.
+// how) into its frame, in bands.
 pub fn draw(scene: *Scene) -> void {
     sort(scene)
-    const crew = scene.*.crew
-    if crew.*.threads == 0 {
-        var band: usize = 0
-        while band < scene.*.bandCount {
-            drawBand(scene, band)
-            band += 1
-        }
+    if scene.*.threads > 1 {
+        crew.each(@intFromPtr(scene), scene.*.bandCount, scene.*.threads, drawPlace)
         return
     }
-    crew.*.scene = @intFromPtr(scene)
-    crew.*.bands = @intCast(u32, scene.*.bandCount)
-    const generation = crew.*.generation + 1
-    @atomicStore(u32, &crew.*.remaining, @intCast(u32, scene.*.bandCount), release)
-    @atomicStore(u64, &crew.*.next, @intCast(u64, generation) << 32, release)
-    @atomicStore(u32, &crew.*.generation, generation, release)
-    _ = thread.futexWake(&crew.*.generation, 2147483647, true)
-    work(crew, generation)
-    while true {
-        const left = @atomicLoad(u32, &crew.*.remaining, acquire)
-        if left == 0 { break }
-        _ = unsafe { thread.futexWait(&crew.*.remaining, left, 0, true) }
+    var place: usize = 0
+    while place < scene.*.bandCount {
+        drawPlace(@intFromPtr(scene), place)
+        place += 1
     }
+}
+
+fn drawPlace(address: usize, place: usize) -> void {
+    const scene = unsafe { @ptrFromInt(*Scene, address) }
+    drawBand(scene, @intCast(usize, scene.*.bandOrder[place]))
 }
 
 // The bands a command's rows fall in.

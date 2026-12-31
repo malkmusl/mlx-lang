@@ -25,6 +25,9 @@ implementation to: describe only what a spec file, test fixture, or source
 file actually establishes, and call out gaps explicitly rather than
 inventing behavior (see [`SPEC_READY.md`](../SPEC_READY.md)).
 
+[`PICTURES.md`](PICTURES.md) shows the programs and tools of this
+repository, brixOS and its apps among them, in pictures.
+
 ## Reference
 
 Grounded in `spec/` plus the concrete implementation and runtime tests that
@@ -78,6 +81,9 @@ How the compiler itself works, normatively and concretely:
   written entirely in Mlx (lexer → parser → sema → comptime → LIR →
   x86_64 backend → ELF64), including where its current implementation is
   narrower than the normative spec
+- [`internals/fast-backend.md`](internals/fast-backend.md) — the fast back
+  end (`compiler/selfhost/backend/fx`): its IR, verifier, interpreter,
+  the passes built so far, the switches (`MLX_FX`) and `mlx-fx`.
 - [`internals/compiler-spec-mismatches.md`](internals/compiler-spec-mismatches.md)
   — where `mlx4` and `spec/00-language` disagree, one section a
   finding: the rule, a program that shows it, what the compiler does,
@@ -91,6 +97,18 @@ How the compiler itself works, normatively and concretely:
   the Galactic Architecture update of MLX Observatory: how the map is
   built, laid out and drawn today, its limits at full scale, the plan
   (G0 to G9), the test strategy and the baseline
+- [`internals/observatory-tasks.md`](internals/observatory-tasks.md) —
+  what of Observatory and of the code index behind `mlx-codemap` and
+  `mlx-lsp` runs in tasks, with the figures before and after
+- [`internals/brixos-tests.md`](internals/brixos-tests.md) — what the
+  tests of brixOS's kernel, tools and init hold, and how the kernel's own
+  modules run as programs of the host
+- [`internals/gpu-driver-tests.md`](internals/gpu-driver-tests.md) — what
+  the tests of brixOS's driver for the RX 580 hold, and the models of the
+  card they run on
+- [`internals/desktop-tests.md`](internals/desktop-tests.md) — what the
+  desktop's host tests hold: drawing, the compositor, the keyboard,
+  display settings, the panels and the rights of programs
 
 ## Architecture notes
 

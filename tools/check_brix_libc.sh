@@ -78,6 +78,10 @@
 #     the image has beside libmlxc.so.1, the loader's own directory),
 #     gives a text back through compress2 and uncompress and prints
 #     zlib's crc32 and libm's sin and cos as on the host;
+#   - a C program that needs thirty libraries starts: the loader opens
+#     each within the value arena of 64 KiB it has for all it does (a
+#     path's buffer of 4 KiB an open filled it, and Voyager's twelve
+#     libraries ended it in its first microseconds, ud2 in openPath);
 #   - libmlxsqlite3.so.0 for brixOS (tests/brix_libraries/
 #     sqlite_threads.c, -l:libmlxsqlite3.so.0): one connection shared
 #     by four pthreads, whose recursive mutexes in a plugin ask
@@ -229,6 +233,21 @@ sed 's|/tmp/mlxcc-libc-test.txt|/temporary/mlxcc-libc-test.txt|' compiler/cc/tes
 "$cc" -I"$work/include" --dynamic-linker=/system/programs/libmlxc.so.1 -o "$work/cpthreadcheck" "$work/pthread-check.c" 2> "$work/cc.err" || fail "mlx-cc pthread comparison: $(head -3 "$work/cc.err")" "$work/cc.err"
 "$cc" -I"$work/zlib" --dynamic-linker=/system/programs/libmlxc.so.1 -o "$work/czlibmath" tests/brix_libraries/zlib_math.c -L"$work/lib" -l:libmlxz.so.1 -lm 2> "$work/cc.err" || fail "mlx-cc zlib and libm test: $(head -3 "$work/cc.err")" "$work/cc.err"
 "$cc" -I"$work/sqlite3" --dynamic-linker=/system/programs/libmlxc.so.1 -o "$work/csqlite" tests/brix_libraries/sqlite_threads.c -L"$work/lib" -l:libmlxsqlite3.so.0 2> "$work/cc.err" || fail "mlx-cc sqlite3 test: $(head -3 "$work/cc.err")" "$work/cc.err"
+# Thirty libraries of one function each, and a program that adds them up.
+mkdir -p "$work/many"
+many_images=()
+{
+    for k in $(seq 30); do printf 'int many%d(void);\n' "$k"; done
+    printf '#include <stdio.h>\nint main(void) { int sum = 0;\n'
+    for k in $(seq 30); do printf 'sum += many%d();\n' "$k"; done
+    printf 'printf("thirty libraries add up to %%d\\n", sum); return 0; }\n'
+} > "$work/many/main.c"
+for k in $(seq 30); do
+    printf 'pub export fn many%d() -> i32 { return %d }\n' "$k" "$k" > "$work/many/many$k.mlx"
+    "$compiler" --quiet $brix --plugin --stack-arena --soname=libmany$k.so "$work/many/many$k.mlx" -o "$work/many/libmany$k.so"
+    many_images+=("libmany$k.so=$work/many/libmany$k.so")
+done
+"$cc" --dynamic-linker=/system/programs/libmlxc.so.1 -o "$work/cmany" "$work/many/main.c" "$work"/many/libmany*.so 2> "$work/cc.err" || fail "mlx-cc thirty libraries: $(head -3 "$work/cc.err")" "$work/cc.err"
 "$cc" -fexceptions --dynamic-linker=/system/programs/libmlxc.so.1 -o "$work/cppruntime" tests/brix_libraries/cpp_runtime.cpp -lmlxcpp 2> "$work/cc.err" || fail "mlx-cc C++ runtime test: $(head -3 "$work/cc.err")" "$work/cc.err"
 readelf -dW "$work/czlibmath" > "$work/czlibmath.dynamic"
 needed=$(sed -n 's/.*(NEEDED) *Shared library: \[\(.*\)\]$/\1/p' "$work/czlibmath.dynamic" | tr '\n' ' ')
@@ -239,7 +258,7 @@ for library in libmlxz.so.1 libm.so.6 libmlxsqlite3.so.0; do
 done
 "$work/brix-image" "$work/kernel" "$work/brix.img" "flux=$work/flux" "cat=$work/cat" "libmlxc.so.1=$work/libmlxc.so.1" "ctest=$work/ctest" "libcfutex=$work/libcfutex" "cpthread=$work/cpthread" "cguard=$work/cguard" "cguardreuse=$work/cguardreuse" "cpthreadcheck=$work/cpthreadcheck" "cppthread=$work/cppthread" "cthreadctl=$work/cthreadctl" "threadtest=$work/threadtest" "sysinfo=$work/sysinfo" \
     "libmlxz.so.1=$work/lib/libmlxz.so.1" "libm.so.6=$work/lib/libm.so.6" "czlibmath=$work/czlibmath" "cppruntime=$work/cppruntime" \
-    "libmlxsqlite3.so.0=$work/lib/libmlxsqlite3.so.0" "csqlite=$work/csqlite" \
+    "libmlxsqlite3.so.0=$work/lib/libmlxsqlite3.so.0" "csqlite=$work/csqlite" "cmany=$work/cmany" "${many_images[@]}" \
     "cupcall=$work/cupcall" "libupcallplugin.so=$work/libupcallplugin.so" "libupcalldl.so=$work/libupcalldl.so" "csignals=$work/csignals" "csigcalls=$work/csigcalls" "cnonblock=$work/cnonblock" "cdescriptors=$work/cdescriptors" "cprotect=$work/cprotect" "cvector=$work/cvector" "cclocks=$work/cclocks" \
     "carena=$work/carena" "libarenaplugin.so=$work/libarenaplugin.so" "libswitchplugin.so=$work/libswitchplugin.so"
 echo "ok   the kernel, flux, mlxlibc for brixOS, a C program mlx-cc built on it, and a boot image build"
@@ -393,6 +412,11 @@ run zlibmath "czlibmath"
 printf 'zlib round trip: 2486 bytes, packed smaller: 1\ncrc32 7abd6fff\nsin(0.5) 0.479425538604 cos(0.5) 0.877582561890\nsin(2) 0.909297426826 cos(2) -0.416146836547\nsin^2 + cos^2 = 1.000000000000\nzlib and libm ok\nexit 0\n' > "$work/zlibmath.expected"
 diff "$work/zlibmath.expected" "$work/zlibmath.out" > "$work/zlibmath.diff" || fail "a C program on libmlxz.so.1 and libm.so.6 for brixOS (< expected, > brixOS): $(cat "$work/zlibmath.diff")" "$work/zlibmath.out"
 echo "ok   a C program linked by soname with libmlxz.so.1 and libm.so.6 for brixOS: zlib's round trip and crc32, libm's sin and cos as on the host"
+
+run many "cmany"
+printf 'thirty libraries add up to 465\nexit 0\n' > "$work/many.expected"
+diff "$work/many.expected" "$work/many.out" > "$work/many.diff" || fail "a C program that needs thirty libraries (< expected, > brixOS): $(cat "$work/many.diff")" "$work/many.out"
+echo "ok   a C program that needs thirty libraries starts: the loader opens them within its value arena"
 
 run sqlite "csqlite"
 printf 'shared connection failures 0\n0|50|1225\n1|50|1225\n2|50|1225\n3|50|1225\nok\nsqlite3 ok\nexit 0\n' > "$work/sqlite.expected"

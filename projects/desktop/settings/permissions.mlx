@@ -7,6 +7,13 @@
 // recording whose permission went ends). The page asks the bus again
 // every second while it is shown, so an answer given in the permission
 // dialog (scope) shows up. It talks to the bus over std.dbus.
+//
+// The page does not wait for the bus: `ask` sends the question for the
+// list and `change` a choice, the window's loop watches the connection
+// (`descriptor`), and `look` takes what came (std.dbus's expect, take and
+// overdue). A bus that is busy, or stopped, costs the window nothing; it
+// used to hold it a second in every second the page was shown, and two
+// at a click.
 const std = @import("std")
 const dbus = @import("std.dbus")
 const ui = @import("std.ui")
@@ -59,6 +66,11 @@ pub const Permissions = struct {
     client: usize
     // The bus answered ListPermissions (it is MLXIPC).
     known: bool
+    // The questions that have no answer yet, and whether the list has
+    // been asked for and no answer of any kind has come since the page
+    // was opened (nothing is said about the bus before that).
+    calls: dbus.Calls
+    opening: bool
     entries: [64]Entry
     entryCount: usize
     // What the bus said when a change failed (empty: nothing).
@@ -113,11 +125,19 @@ pub fn init(permissions: *Permissions, environment: [*][*]const u8) -> void {
     permissions.*.environment = environment
     permissions.*.client = 0
     permissions.*.known = false
+    permissions.*.opening = false
+    dbus.pending.init(&permissions.*.calls)
     permissions.*.entryCount = 0
     permissions.*.problemLength = 0
     permissions.*.appsRead = false
     permissions.*.apps.count = 0
 }
+
+// What a waiting call was for, and how long each may wait (milliseconds).
+const ASKED_LIST: u32 = 1
+const ASKED_CHANGE: u32 = 2
+const LIST_PATIENCE: usize = 1000
+const CHANGE_PATIENCE: usize = 2000
 
 fn disconnect(permissions: *Permissions, allocator: std.allocator.Allocator) -> void {
     if permissions.*.client == 0 { return }
@@ -125,6 +145,8 @@ fn disconnect(permissions: *Permissions, allocator: std.allocator.Allocator) -> 
     const memory: [*]u8 = unsafe { @ptrFromInt([*]u8, permissions.*.client) }
     allocator.free(memory, @sizeOf(dbus.Client), 16)
     permissions.*.client = 0
+    // (What that connection was asked is nobody's any more.)
+    dbus.pending.init(&permissions.*.calls)
 }
 
 fn connect(permissions: *Permissions, allocator: std.allocator.Allocator) -> bool {
@@ -141,8 +163,10 @@ fn connect(permissions: *Permissions, allocator: std.allocator.Allocator) -> boo
     return true
 }
 
-// Asks the bus for the list again; false when there is no MLXIPC to ask.
-pub fn refresh(permissions: *Permissions, allocator: std.allocator.Allocator) -> bool {
+// Asks the bus for the list, without waiting for it: false when there is
+// no bus to ask (the page says so). The answer comes to `look`. Not asked
+// again while an answer is still waited for.
+pub fn ask(permissions: *Permissions, allocator: std.allocator.Allocator) -> bool {
     if !permissions.*.appsRead {
         permissions.*.appsRead = true
         if apps_module.init(appsOf(permissions), permissions.*.environment, allocator) {
@@ -153,17 +177,39 @@ pub fn refresh(permissions: *Permissions, allocator: std.allocator.Allocator) ->
     }
     if !connect(permissions, allocator) {
         permissions.*.known = false
+        permissions.*.opening = false
         return false
     }
-    const client = clientOf(permissions)
-    var reply: dbus.Header = undefined
-    const serial = dbus.call(client, BUS, IPC_PATH, IPC, "ListPermissions", "", noBody(), 0)
-    if serial == 0 || !dbus.waitReply(client, serial, &reply, 1000) || reply.kind == dbus.ERROR {
+    if dbus.pending.asked(&permissions.*.calls, ASKED_LIST, 0) { return true }
+    const serial = dbus.call(clientOf(permissions), BUS, IPC_PATH, IPC, "ListPermissions", "", noBody(), 0)
+    if !dbus.expect(&permissions.*.calls, serial, ASKED_LIST, 0, LIST_PATIENCE) {
         permissions.*.known = false
+        permissions.*.opening = false
         return false
     }
+    return true
+}
+
+// The page is shown anew: nothing is said about the bus until it has
+// answered or its time is over.
+pub fn open(permissions: *Permissions, allocator: std.allocator.Allocator) -> void {
+    permissions.*.opening = ask(permissions, allocator)
+}
+
+// What the window watches for the answers (-1: nothing).
+pub fn descriptor(permissions: *Permissions) -> isize {
+    return if permissions.*.client != 0 { dbus.descriptorOfClient(clientOf(permissions)) } else { -1 }
+}
+
+// Whether an answer is still waited for (the window ticks while one is,
+// for the time after which it counts as not given).
+pub fn waiting(permissions: *const Permissions) -> bool { return dbus.pending.waiting(&permissions.*.calls) > 0 }
+
+// The list as the bus gave it.
+fn listed(permissions: *Permissions, reply: *const dbus.Header) -> void {
+    const client = clientOf(permissions)
     permissions.*.known = true
-    var reading = dbus.reader(dbus.bodyOf(client, &reply), reply.bodyLength, reply.big)
+    var reading = dbus.reader(dbus.bodyOf(client, reply), reply.*.bodyLength, reply.*.big)
     const length = @intCast(usize, dbus.readU32(&reading))
     dbus.alignTo(&reading, 8)
     const end = reading.position + length
@@ -186,11 +232,75 @@ pub fn refresh(permissions: *Permissions, allocator: std.allocator.Allocator) ->
         count += 1
     }
     permissions.*.entryCount = count
-    return true
 }
 
-// SetPermission(app, permission, decision), then the list again.
-fn change(permissions: *Permissions, entry: *Entry, decision: []const u8, allocator: std.allocator.Allocator) -> void {
+// Takes what came, without waiting: true when the page shows something
+// else now. `keep` false (a row is pressed): a list that came is taken
+// and dropped, so that the rows do not move under the pointer. Called
+// when the connection is readable and on the page's ticks (an answer that
+// did not come in its time counts as none: the list as "no MLXIPC", a
+// change as made or not, which the list asked for after it tells).
+pub fn look(permissions: *Permissions, allocator: std.allocator.Allocator, keep: bool) -> bool {
+    if permissions.*.client == 0 { return false }
+    const client = clientOf(permissions)
+    var changed = false
+    var again = false
+    var reply: dbus.Header = undefined
+    var call: dbus.Asked = undefined
+    var taken = dbus.take(client, &permissions.*.calls, &reply, &call)
+    while taken != dbus.TAKEN_NOTHING {
+        if taken == dbus.TAKEN_OTHER {
+            // A signal: not the page's business; what it carried is closed.
+            dbus.closeDescriptors(client, 1 << 30)
+        } else if call.purpose == ASKED_LIST {
+            permissions.*.opening = false
+            if reply.kind == dbus.ERROR {
+                permissions.*.known = false
+                changed = true
+            } else if keep {
+                listed(permissions, &reply)
+                changed = true
+            }
+        } else {
+            // A change's answer: why it was not made, if it was not;
+            // then the list again.
+            if reply.kind == dbus.ERROR {
+                const problem: [*]u8 = &permissions.*.problem
+                if reply.signature.length > 0 && reply.signature[0] == 115 {
+                    var reading = dbus.reader(dbus.bodyOf(client, &reply), reply.bodyLength, reply.big)
+                    permissions.*.problemLength = std.text.append(problem, 0, 128, dbus.readString(&reading))
+                } else {
+                    permissions.*.problemLength = std.text.append(problem, 0, 128, reply.errorName)
+                }
+                changed = true
+            }
+            again = true
+        }
+        taken = dbus.take(client, &permissions.*.calls, &reply, &call)
+    }
+    if client.*.closed {
+        // The bus went: opened anew at the next question.
+        disconnect(permissions, allocator)
+        permissions.*.known = false
+        permissions.*.opening = false
+        return true
+    }
+    while dbus.overdue(&permissions.*.calls, &call) {
+        if call.purpose == ASKED_LIST {
+            permissions.*.known = false
+            permissions.*.opening = false
+            changed = true
+        } else {
+            again = true
+        }
+    }
+    if again { _ = ask(permissions, allocator) }
+    return changed
+}
+
+// SetPermission(app, permission, decision): sent, not waited for. `look`
+// takes its answer and asks for the list again.
+pub fn change(permissions: *Permissions, entry: *Entry, decision: []const u8, allocator: std.allocator.Allocator) -> void {
     permissions.*.problemLength = 0
     if !connect(permissions, allocator) { return }
     const client = clientOf(permissions)
@@ -201,19 +311,18 @@ fn change(permissions: *Permissions, entry: *Entry, decision: []const u8, alloca
     dbus.putString(&writing, appOf(entry))
     dbus.putString(&writing, permissionOf(entry))
     dbus.putString(&writing, decision)
-    var reply: dbus.Header = undefined
     const serial = dbus.call(client, BUS, IPC_PATH, IPC, "SetPermission", "sss", bytes, writing.length)
-    if serial != 0 && dbus.waitReply(client, serial, &reply, 2000) && reply.kind == dbus.ERROR {
-        const problem: [*]u8 = &permissions.*.problem
-        if reply.signature.length > 0 && reply.signature[0] == 115 {
-            var reading = dbus.reader(dbus.bodyOf(client, &reply), reply.bodyLength, reply.big)
-            permissions.*.problemLength = std.text.append(problem, 0, 128, dbus.readString(&reading))
-        } else {
-            permissions.*.problemLength = std.text.append(problem, 0, 128, reply.errorName)
-        }
-    }
-    _ = refresh(permissions, allocator)
+    // (Not sent, or too many wait: the list says what holds.)
+    if !dbus.expect(&permissions.*.calls, serial, ASKED_CHANGE, 0, CHANGE_PATIENCE) { _ = ask(permissions, allocator) }
 }
+
+// The entry at `index` (for a program that drives the page without a
+// window: tests/support/permissions_page.mlx).
+pub fn entryOf(permissions: *Permissions, index: usize) -> *Entry { return entryAt(permissions, index) }
+pub fn appText(entry: *Entry) -> []const u8 { return appOf(entry) }
+pub fn permissionText(entry: *Entry) -> []const u8 { return permissionOf(entry) }
+pub fn decisionText(entry: *Entry) -> []const u8 { return decisionOf(entry) }
+pub fn problemText(permissions: *Permissions) -> []const u8 { return problemOf(permissions) }
 
 // The app's name from its desktop entry, else its id.
 fn nameOf(permissions: *Permissions, app: []const u8) -> []const u8 {
@@ -318,6 +427,8 @@ pub fn draw(permissions: *Permissions, page: *const Page, top: i32, allocator: s
     const line = page_module.px(page, 18)
     const lines = popup.wrapped(page.*.ui, page.*.small, intro, page.*.left, y, page.*.width, line, 4, theme.*.dim)
     y += @intCast(i32, lines) * line + page_module.px(page, 4)
+    // (Asked and not answered yet: nothing is said about the bus.)
+    if permissions.*.opening { return y }
     if !permissions.*.known {
         return page_module.note(page, y, page_module.say(page, "The session bus is not MLXIPC: there are no permissions to show.", "Der Sitzungsbus ist nicht MLXIPC: keine Berechtigungen anzuzeigen."))
     }

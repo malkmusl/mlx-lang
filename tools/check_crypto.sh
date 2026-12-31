@@ -71,14 +71,15 @@ else
 fi
 
 # What memcheck has to say of a part of crypto_secrets: the functions whose
-# branches or addresses depend on a secret, with how many of each.
+# branches or addresses depend on a secret, with how many of each. (affine
+# is copied into toAffine, its caller here, whose name stands there then.)
 depends() {
     local log=$work/memcheck.log
     if ! valgrind --error-limit=no --log-file="$log" "$work/crypto_secrets" "$@"; then
         echo "did not run"
         return
     fi
-    { grep -A1 -E "Conditional jump|uninitialised" "$log" || true; } | sed -n 's/^.* at 0x[0-9A-F]*: [^ ]*:\([A-Za-z0-9_]*\) (.*$/\1/p' \
+    { grep -A1 -E "Conditional jump|uninitialised" "$log" || true; } | sed -n 's/^.* at 0x[0-9A-F]*: [^ ]*:\([A-Za-z0-9_]*\) (.*$/\1/p' | sed 's/^toAffine$/affine/' \
         | sort | uniq -c | awk '{ printf "%s%s %s", (NR > 1 ? ", " : ""), $2, $1 }'
 }
 
@@ -91,7 +92,7 @@ if command -v valgrind > /dev/null && [[ $(uname -m) == x86_64 ]]; then
     for way in "" portable; do
         for part in control p256 p384 p521 curve25519 power ciphers; do
             case $part in
-                control) expected="control 3" ;;
+                control) expected="control 2" ;; # the branch and the index
                 p*[0-9]) expected=$refusals ;;
                 *) expected="" ;;
             esac

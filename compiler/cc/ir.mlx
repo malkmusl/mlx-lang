@@ -16,6 +16,8 @@
 // local is at the place genstmt.assignOffsets gave it, reached by
 // `frame_local`. Calls follow the System V classification of gen.mlx.
 const base = @import("./base.mlx")
+const fx = @import("./fx.mlx")
+const passedOver = @import("./passedover.mlx")
 const names = @import("./names.mlx")
 const types = @import("./types.mlx")
 const ast = @import("./ast.mlx")
@@ -27,6 +29,7 @@ const genstmt = @import("./genstmt.mlx")
 const builtins = @import("./builtins.mlx")
 const atomics = @import("./atomics.mlx")
 const irgen = @import("./irgen.mlx")
+const split = @import("./split.mlx")
 const standard = @import("./standard.mlx")
 const lir = @import("../../compiler/selfhost/ir/lir.mlx")
 const operands = @import("../../compiler/selfhost/ir/operands.mlx")
@@ -87,6 +90,11 @@ pub fn init() -> void {
     tupleIF = tupleOf(tI64, tF64)
     tupleFI = tupleOf(tF64, tI64)
     tupleFF = tupleOf(tF64, tF64)
+    var code: u8 = 0
+    while code <= @intFromEnum(lir.Opcode.opaque_value) {
+        needed[code] = operands.needs(@enumFromInt(lir.Opcode, code))
+        code += 1
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -162,7 +170,17 @@ pub fn showStats() -> void {
     base.sayNumber(inlinedNodes)
     base.say(" nodes); ")
     base.sayNumber(promotedPlaces)
-    base.say(" places promoted to slots\n")
+    base.say(" places promoted to slots; ")
+    base.sayNumber(split.placesSplit)
+    base.say(" places split into ")
+    base.sayNumber(split.atomsMade)
+    base.say(" slots")
+    if split.gaveUp != 0 {
+        base.say(" (")
+        base.sayNumber(split.gaveUp)
+        base.say(" functions given up)")
+    }
+    base.say("\n")
     var i: usize = 0
     while i < REASON_COUNT {
         if reasonsReady && reasonCounts[i] != 0 {
@@ -174,6 +192,7 @@ pub fn showStats() -> void {
         }
         i += 1
     }
+    passedOver.show()
 }
 
 // ---------------------------------------------------------------------------
@@ -232,6 +251,8 @@ pub fn opcodeName(opcode: lir.Opcode) -> []const u8 {
     if opcode == lir.Opcode.external { return "external" }
     if opcode == lir.Opcode.external_value { return "external_value" }
     if opcode == lir.Opcode.unreachable_inst { return "unreachable" }
+    if opcode == lir.Opcode.keep_alive { return "keep_alive" }
+    if opcode == lir.Opcode.opaque_value { return "opaque_value" }
     return base.join("op", base.decimal(@intCast(u64, code)))
 }
 
@@ -333,6 +354,10 @@ var scratchMark: usize = 0 // (per run)
 // Inlining (MLX_CC_INLINE=0, -fno-inline: off): a call of a small function
 // of the unit lowered as its body in place, see inlineCall.
 pub var inlining = true // (per run)
+// This lowering is for the fast back end, whose inliner takes the calls
+// (genWhole, summarizeFunction): only the always_inline bodies it
+// refused are put in here.
+var inlineRefused = false // (per run)
 const INLINE_COST: usize = 48
 const INLINE_ALWAYS_COST: usize = 600
 const INLINE_DEPTH: usize = 6
@@ -374,8 +399,26 @@ var mainFunction = false // (per run)
 
 fn ir() -> *lir.Lir { return &current }
 
+// The token of the expression being lowered (the place missingOperand
+// names), and operands.needs per opcode.
+var placeToken: usize = 0 // (per run)
+var needed: [256]u8 = undefined // (per run)
+
+// An instruction one of whose operands has no value (an expression the
+// front end gave no type, or a type of none, where its value is read):
+// said here, at the place in the source. No back end could make right
+// code of it, and none is to make wrong code of it.
+fn missingOperand(opcode: lir.Opcode) -> void {
+    const name = if fnObj != 0 { base.nameOf(ast.obj(fnObj).*.symbol) } else { "" }
+    tokens.errorAt(placeToken, base.join(ast.NO_VALUE, base.join(" (", base.join(opcodeName(opcode), base.join(" in ", base.join(name, ")"))))))
+}
+
 fn emit(opcode: lir.Opcode, typeId: usize, a0: usize, a1: usize, a2: usize) -> usize {
     if !blockOpen { openBlock(newBlock()) }
+    const wanted = needed[@intFromEnum(opcode)]
+    if wanted != 0 {
+        if (wanted & 1 != 0 && a0 == lir.NONE) || (wanted & 4 != 0 && a2 == lir.NONE) || (wanted & 2 != 0 && a1 == lir.NONE && !(opcode == lir.Opcode.gep && a2 == 0)) { missingOperand(opcode) }
+    }
     var inst = lir.initInst(opcode, typeId)
     inst.arg0 = a0
     inst.arg1 = a1
@@ -390,6 +433,8 @@ fn emitFlagged(opcode: lir.Opcode, typeId: usize, flags: u8, a0: usize, a1: usiz
     inst.arg0 = a0
     inst.arg1 = a1
     inst.arg2 = a2
+    // (Calls with their arguments, a compare-exchange.)
+    if operands.lacks(ir(), inst) { missingOperand(opcode) }
     return lir.addInst(ir(), inst)
 }
 
@@ -414,7 +459,16 @@ fn terminate(inst: lir.Inst) -> void {
 
 fn branchTo(block: usize) -> void { terminate(lir.branch(block)) }
 
-fn condBranch(cond: usize, yes: usize, no: usize) -> void { terminate(lir.condBranch(cond, yes, no)) }
+// A branch on `cond`; `expected`: what the program says of it
+// (ast.LIKELY, ast.UNLIKELY). Only a function lowered for the fast back
+// end alone carries that (inlineRefused): no other reads the flags.
+fn condBranch(cond: usize, yes: usize, no: usize) -> void { expectedBranch(cond, yes, no, 0) }
+fn expectedBranch(cond: usize, yes: usize, no: usize, expected: u8) -> void {
+    if cond == lir.NONE { missingOperand(lir.Opcode.condbr) }
+    var inst = lir.condBranch(cond, yes, no)
+    if inlineRefused && expected != 0 { inst.flags |= if expected == ast.LIKELY { lir.FLAG_LIKELY } else { lir.FLAG_UNLIKELY } }
+    terminate(inst)
+}
 
 // The block of C label `label`, made when first asked for.
 fn blockOf(label: u32) -> usize {
@@ -622,6 +676,15 @@ fn copyBytes(destination: usize, source: usize, size: usize) -> void {
         return
     }
     var at: usize = 0
+    // (The fast back end reads sixteen bytes before it writes them: the
+    // two are one object or apart, which only the assignment knows.)
+    while fx.level != 0 && size - at >= 16 {
+        const low = loadWidth(offsetBy(source, @intCast(i64, at)), tU64, 8, false)
+        const high = loadWidth(offsetBy(source, @intCast(i64, at + 8)), tU64, 8, false)
+        storeWidth(offsetBy(destination, @intCast(i64, at)), low, 8)
+        storeWidth(offsetBy(destination, @intCast(i64, at + 8)), high, 8)
+        at += 16
+    }
     while at < size {
         var width: usize = 8
         while width > size - at { width /= 2 }
@@ -667,6 +730,55 @@ fn storeWord(address: usize, offset: i64, word: usize, bytes: usize) -> void {
     }
 }
 
+// The bytes of `ty` (at `offset` of the 16 a value in registers takes)
+// that hold something, a bit each: a class's padding is left out.
+fn heldBytes(ty: usize, offset: i64) -> u64 {
+    const k = types.kind(ty)
+    var held: u64 = 0
+    if k == types.STRUCT || k == types.UNION {
+        var m = types.at(ty).*.members
+        while m != 0 {
+            held |= heldBytes(types.member(m).*.ty, offset + types.member(m).*.offset)
+            m = types.member(m).*.next
+        }
+        return held
+    }
+    var at = offset
+    while at < offset + types.size(ty) && at < 16 {
+        held |= @intCast(u64, 1) << @intCast(u64, at)
+        at += 1
+    }
+    return held
+}
+
+// The eightbyte `word` of a value of the class `ty` that came in
+// registers, stored at `address` + `offset`. Where the fast back end
+// lowers every function once, without the class's padding, whose bits
+// say nothing: a small class it takes apart is then its members alone
+// ({ int, bool } an i32 and a byte, not those and the three bytes behind).
+fn storeEightbyte(address: usize, offset: i64, word: usize, bytes: usize, ty: usize) -> void {
+    const all = (@intCast(u64, 1) << @intCast(u64, bytes)) - 1
+    const held = if inlineRefused { heldBytes(ty, 0) >> @intCast(u64, offset) & all } else { all }
+    if held == all || held == 0 {
+        storeWord(address, offset, word, bytes)
+        return
+    }
+    var at: usize = 0
+    while at < bytes {
+        if held >> @intCast(u64, at) & 1 == 0 {
+            at += 1
+            continue
+        }
+        var run: usize = 1
+        while at + run < bytes && held >> @intCast(u64, at + run) & 1 != 0 { run += 1 }
+        var width: usize = 4
+        while width > run { width /= 2 }
+        const part = if at > 0 { emit(lir.Opcode.shr, tU64, word, constant(tI64, @intCast(i64, at * 8)), lir.NONE) } else { word }
+        storeWidth(offsetBy(address, offset + @intCast(i64, at)), part, width)
+        at += width
+    }
+}
+
 // A float eightbyte of a struct (`bytes` 4 or 8 at `offset`) as an f64
 // value: the bits in xmm's low half.
 fn loadFloatWord(address: usize, offset: i64, bytes: usize) -> usize {
@@ -696,16 +808,20 @@ fn setLocalFlag(o: usize, flag: usize) -> void {
 // The place of the frame (the back end's rbp offset) at the frame
 // offset `offset` (genstmt.assignOffsets: negative below rbp), `size`
 // bytes long at `alignment` (frame.compact packs the places left after
-// optimization by them; NONE when the size is unknown, and for the
+// optimization by them; NONE when the size is unknown, and, but for the
+// fast back end, whose inliner asks it (inlineRefused), for the
 // caller's area above rbp).
 fn frameLocal(offset: i64, size: usize, alignment: i64) -> usize {
-    return emit(lir.Opcode.frame_local, tU64, @intCast(usize, @bitCast(u64, 0 - offset)), if offset > 0 { lir.NONE } else { size }, if alignment > 8 && size < 16 { @intCast(usize, alignment) } else { lir.NONE })
+    return emit(lir.Opcode.frame_local, tU64, @intCast(usize, @bitCast(u64, 0 - offset)), if offset > 0 && !inlineRefused { lir.NONE } else { size }, if alignment > 8 && size < 16 { @intCast(usize, alignment) } else { lir.NONE })
 }
 
 // The bytes a local's place in the frame takes (genstmt.assignOffsets,
-// inlinedPlace: at least a word).
+// inlinedPlace: at least a word). Where the fast back end lowers every
+// function once (fx.whole), the local's own bytes: small locals lie
+// side by side, and two places that seem to overlap stay memory.
 fn placeSize(o: usize) -> usize {
     var size = types.size(ast.obj(o).*.ty)
+    if inlineRefused && (!hasLocalInfo(o) || localFlag(o) & INLINED_PLACE == 0) { return if size < 1 { 1 } else { @intCast(usize, size) } }
     if size < 8 { size = 8 }
     return @intCast(usize, size)
 }
@@ -1212,7 +1328,7 @@ fn check(n: usize) -> bool {
         return check(node.*.lhs) && check(node.*.rhs) && check(node.*.cond)
     }
     if k == ast.ASM {
-        if node.*.value == builtins.ASM_CODE { return check(node.*.lhs) }
+        if node.*.value == builtins.ASM_CODE || node.*.value == builtins.ASM_KEEP || node.*.value == builtins.ASM_OPAQUE { return check(node.*.lhs) }
         if node.*.value == builtins.ASM_FIXED { return check(node.*.lhs) && check(node.*.rhs) && check(node.*.cond) }
         if node.*.value >= builtins.ASM_CPUID { return refuse(R_SPECIAL_ASM) }
         return true
@@ -1504,34 +1620,45 @@ fn truth(n: usize) -> usize {
 // A branch on condition `n`: to `yes` when it holds, else to `no`. A
 // `&&`, `||` or `!` branches on its operands as they decide (no 0 or 1
 // made of them first), a conversion to bool on what it converts.
-fn branchOn(n: usize, yes: usize, no: usize) -> void {
+fn branchOn(n: usize, yes: usize, no: usize) -> void { branchExpected(n, yes, no, 0) }
+
+// branchOn with what the program expects of the condition (ast.LIKELY,
+// ast.UNLIKELY, 0: it does not say).
+fn branchExpected(n: usize, yes: usize, no: usize, said: u8) -> void {
     const node = ast.node(n)
+    if node.*.token != 0 { placeToken = node.*.token }
     const k = node.*.kind
+    const own = ast.expectation(n)
+    const expected = if own != 0 { own } else { said }
     if k == ast.LOGAND || k == ast.LOGOR {
         const set = equalitySet(n, false)
         if set != lir.NONE {
             // (`x != a && x != b`: the set's test holds when x is in it.)
-            if k == ast.LOGOR { condBranch(set, yes, no) } else { condBranch(set, no, yes) }
+            if k == ast.LOGOR { expectedBranch(set, yes, no, expected) } else { expectedBranch(set, no, yes, ast.contrary(expected)) }
             return
         }
         const second = newBlock()
-        if k == ast.LOGAND { branchOn(node.*.lhs, second, no) } else { branchOn(node.*.lhs, yes, second) }
+        // (That both hold, or that neither does, says it of each; that
+        // one of them fails or holds, only of the last one asked.)
+        const both = if k == ast.LOGAND { ast.LIKELY } else { ast.UNLIKELY }
+        const first = if expected == both { expected } else { @intCast(u8, 0) }
+        if k == ast.LOGAND { branchExpected(node.*.lhs, second, no, first) } else { branchExpected(node.*.lhs, yes, second, first) }
         openBlock(second)
-        branchOn(node.*.rhs, yes, no)
+        branchExpected(node.*.rhs, yes, no, expected)
         return
     }
     if k == ast.NOT {
-        branchOn(node.*.lhs, no, yes)
+        branchExpected(node.*.lhs, no, yes, ast.contrary(expected))
         return
     }
     if k == ast.CAST && types.kind(node.*.ty) == types.BOOL {
         const from = ast.typeOf(node.*.lhs)
         if types.isScalar(from) && types.size(from) <= 8 {
-            branchOn(node.*.lhs, yes, no)
+            branchExpected(node.*.lhs, yes, no, expected)
             return
         }
     }
-    condBranch(truth(n), yes, no)
+    expectedBranch(truth(n), yes, no, expected)
 }
 
 fn cast(value: usize, from: usize, to: usize) -> usize {
@@ -2014,10 +2141,17 @@ fn bitop(n: usize) -> usize {
     return emit(lir.Opcode.external, tU64, word, start, 1)
 }
 
-fn asmInstruction(instruction: i64) -> void {
-    if instruction == builtins.ASM_NOTHING { return }
+// (An empty asm is a barrier over all memory to the passes and the back
+// end's caches, without an instruction; `__builtin_unreachable()`, `high`
+// 1, is not.)
+fn asmInstruction(instruction: i64, high: i64) -> void {
+    if instruction == builtins.ASM_NOTHING {
+        if high != 1 { const barrier = emit(lir.Opcode.fence, lir.NONE, lir.ORDER_COMPILER, lir.NONE, lir.NONE) }
+        return
+    }
     const start = lir.extraDataCount(ir())
-    const done = emit(lir.Opcode.external, tU64, irgen.EXT_ASM | (@intCast(usize, instruction) << 8), start, 0)
+    const last = instruction == builtins.ASM_UD2 && high == 1
+    const done = emit(lir.Opcode.external, tU64, irgen.EXT_ASM | (@intCast(usize, instruction) << 8) | (if last { irgen.ASM_LAST } else { 0 }), start, 0)
 }
 
 // The atomics (atomics.mlx's nodes) as the LIR's: the codes are
@@ -2122,7 +2256,10 @@ fn calleeNoreturn(callee: usize) -> bool {
     const o = ast.functionTarget(ast.node(callee).*.variable)
     if ast.obj(o).*.isNoreturn { return true }
     const d = ast.obj(o).*.definition
-    return d != 0 && ast.obj(d).*.isNoreturn
+    if d != 0 && ast.obj(d).*.isNoreturn { return true }
+    // (Said of a member in its class, by `[[noreturn]]` or after the
+    // declarator: WTF's CrashOnOverflow::overflowed.)
+    return fx.whole() && (ast.obj(o).*.asks | (if d != 0 { ast.obj(d).*.asks } else { 0 })) & ast.ASKS_STAYS != 0
 }
 
 // A callee whose prototype takes a fixed list of arguments (not `...`,
@@ -2146,7 +2283,41 @@ fn keptArgument(argument: usize, before: bool) -> usize {
     const bottom = framePlace(size, types.alignOf(ty))
     const at = frameLocal(0 - bottom, @intCast(usize, size), types.alignOf(ty))
     copyBytes(at, value, @intCast(usize, size))
+    const cell = base.scratch(24)
+    base.putWord(cell, @intCast(usize, bottom))
+    base.putWord(cell + 8, ty)
+    base.putWord(cell + 16, keptArguments)
+    keptArguments = cell
     return at
+}
+
+var keptArguments: usize = 0 // (per run) cells (how far below the frame's base, type, next) of the function's
+
+// The objects in the function's frame, for split.mlx: where each is and
+// its type.
+pub fn placeTypes() -> void {
+    var local = ast.obj(fnObj).*.locals
+    while local != 0 {
+        if ast.obj(local).*.isLocal && ast.obj(local).*.storedAt == 0 && ast.obj(local).*.offset < 0 { split.noteObject(@intCast(usize, 0 - ast.obj(local).*.offset), ast.obj(local).*.ty) }
+        local = ast.obj(local).*.next
+    }
+    var cell = ast.obj(fnObj).*.params
+    while cell != 0 {
+        const p = base.getWord(cell)
+        if ast.obj(p).*.offset < 0 { split.noteObject(@intCast(usize, 0 - ast.obj(p).*.offset), ast.obj(p).*.ty) }
+        cell = base.getWord(cell + 8)
+    }
+    cell = inlinedLocals
+    while cell != 0 {
+        const o = base.getWord(cell)
+        if hasLocalInfo(o) && localFlag(o) & INLINED_PLACE != 0 { split.noteObject(@intCast(usize, 0 - @bitCast(i64, @intCast(u64, localValue(o)))), ast.obj(o).*.ty) }
+        cell = base.getWord(cell + 8)
+    }
+    cell = keptArguments
+    while cell != 0 {
+        split.noteObject(base.getWord(cell), base.getWord(cell + 8))
+        cell = base.getWord(cell + 16)
+    }
 }
 
 fn call(n: usize) -> usize {
@@ -2317,9 +2488,12 @@ fn call(n: usize) -> usize {
         // linker to another object's or a library's).
         const o = ast.functionTarget(ast.node(callee).*.variable)
         const d = ast.obj(o).*.definition
-        gen.noteFunctionUsed(o)
         const name = if d != 0 && ast.obj(d).*.isDefinition { ast.obj(d).*.symbol } else { gen.linkNameOf(o) }
         symbol = symbolOf(name)
+        // (With the fast back end's inliner the function is reached by
+        // the calls that are left after it, noteCalls; the inliner asks
+        // the body by the definition.)
+        if fx.level >= 2 { fx.noteCall(symbol, base.nameAddress(name), o, if d != 0 && ast.obj(d).*.isDefinition { d } else { 0 }) } else { gen.noteFunctionUsed(o) }
     } else if order & ast.ORDER_CALLEE == 0 {
         function = expression(callee)
     }
@@ -2406,12 +2580,12 @@ fn call(n: usize) -> usize {
         const size = types.size(rt)
         const first = if size < 8 { size } else { 8 }
         if eightbytes == 1 {
-            if firstFloat { storeWidth(buffer, result, @intCast(usize, first)) } else { storeWord(buffer, 0, result, @intCast(usize, first)) }
+            if firstFloat { storeWidth(buffer, result, @intCast(usize, first)) } else { storeEightbyte(buffer, 0, result, @intCast(usize, first), rt) }
         } else {
             const a = emit(lir.Opcode.tuple_element, if firstFloat { tF64 } else { tI64 }, result, 0, lir.NONE)
             const b = emit(lir.Opcode.tuple_element, if secondFloat { tF64 } else { tI64 }, result, 1, lir.NONE)
-            if firstFloat { storeWidth(buffer, a, 8) } else { storeWord(buffer, 0, a, 8) }
-            if secondFloat { storeWidth(offsetBy(buffer, 8), b, @intCast(usize, size - 8)) } else { storeWord(buffer, 8, b, @intCast(usize, size - 8)) }
+            if firstFloat { storeWidth(buffer, a, 8) } else { storeEightbyte(buffer, 0, a, 8, rt) }
+            if secondFloat { storeWidth(offsetBy(buffer, 8), b, @intCast(usize, size - 8)) } else { storeEightbyte(buffer, 8, b, @intCast(usize, size - 8), rt) }
         }
         return buffer
     }
@@ -2442,7 +2616,7 @@ fn inlineCost(n: usize, limit: usize) -> usize {
     // (A plain asm statement, a compiler fence mostly, and
     // __builtin_mlxcc_asm are lowered where they stand; the forms the
     // compiler knows by name are not.)
-    if k == ast.ASM && node.*.value >= builtins.ASM_CPUID && node.*.value != builtins.ASM_FIXED { return limit + 1 }
+    if k == ast.ASM && node.*.value >= builtins.ASM_CPUID && node.*.value != builtins.ASM_FIXED && !withoutInstruction(node) { return limit + 1 }
     if k == ast.BITOP && node.*.value == builtins.ALLOCA { return limit + 1 }
     if k == ast.FUNCALL && isSetjmpCall(n) { return limit + 1 }
     if k == ast.GOTO && node.*.lhs != 0 { return limit + 1 }
@@ -2451,7 +2625,12 @@ fn inlineCost(n: usize, limit: usize) -> usize {
     // expressions. (C++'s small accessors are mostly such nodes around a
     // load or two: `return !!(flags & f)` of OptionSet is 54 nodes, 15
     // of them operations.)
-    var total: usize = if inlineFree(k) { 0 } else { 1 }
+    var total: usize = if inlineFree(k) || withoutInstruction(node) { 0 } else { 1 }
+    // (`*&x`, how the C++ front end writes a reference bound to an
+    // object, a member through `this` of a local, a struct's member
+    // moved: the object itself, no load. skvx::join, two member moves,
+    // is 88 nodes, 43 of them such.)
+    if k == ast.DEREF && node.*.lhs != 0 && ast.node(node.*.lhs).*.kind == ast.ADDR { total = 0 }
     if k == ast.BLOCK || k == ast.STMT_EXPR {
         var item = node.*.body
         while item != 0 && total <= limit {
@@ -2487,6 +2666,43 @@ fn inlineCost(n: usize, limit: usize) -> usize {
     return total
 }
 
+// The nodes of a leaf inlined (inlineLeaf): twice a body's with calls. A
+// member moved is an assignment per scalar and a dereference or two
+// each (skvx::join of two 8-byte halves is 60 nodes; a call of it costs
+// more instructions than its body does once its places are slots).
+const INLINE_LEAF_COST: usize = 96
+// Marks a cached cost (Obj.inlineCost) as a leaf's.
+const INLINE_LEAF: usize = 1 << 20
+
+// Whether the body `n` is a leaf: no call, no loop, no switch, no jump to
+// a label (member moves, arithmetic, a condition: skvx::join, a vector's
+// lanes added, an accessor). A leaf within INLINE_LEAF_COST is inlined down to
+// INLINE_TINY_DEPTH as a tiny body is: nothing of it is inlined further,
+// so the depth it stands at costs the caller its nodes once (the budget
+// counts them), and Skia's operators, which reach their leaves seven and
+// more calls deep, were left with a call per lane pair.
+fn inlineLeaf(n: usize) -> bool {
+    if n == 0 { return true }
+    const node = ast.node(n)
+    const k = node.*.kind
+    if k == ast.FUNCALL || k == ast.FOR || k == ast.DO || k == ast.SWITCH || k == ast.GOTO || k == ast.LABEL || k == ast.ATOMIC || (k == ast.ASM && !withoutInstruction(node)) { return false }
+    if k == ast.BLOCK || k == ast.STMT_EXPR {
+        var item = node.*.body
+        while item != 0 {
+            if !inlineLeaf(item) { return false }
+            item = ast.node(item).*.next
+        }
+        return true
+    }
+    return inlineLeaf(node.*.lhs) && inlineLeaf(node.*.rhs) && inlineLeaf(node.*.cond) && inlineLeaf(node.*.then) && inlineLeaf(node.*.els) && inlineLeaf(node.*.init) && inlineLeaf(node.*.inc)
+}
+
+// Whether the node is an asm without an instruction: a compiler fence, a
+// value kept alive or made opaque (builtins.emptyAsm).
+fn withoutInstruction(node: *ast.Node) -> bool {
+    return node.*.kind == ast.ASM && (node.*.value == builtins.ASM_NOTHING || node.*.value == builtins.ASM_KEEP || node.*.value == builtins.ASM_OPAQUE)
+}
+
 fn inlineFree(k: u8) -> bool {
     return k == ast.VAR || k == ast.NUM || k == ast.CAST || k == ast.ADDR || k == ast.MEMBER || k == ast.COMMA || k == ast.EXPR_STMT
 }
@@ -2513,20 +2729,27 @@ fn inlineCandidate(n: usize) -> usize {
     if d == 0 || d == fnObj { return 0 }
     const f = ast.obj(d)
     if !f.*.isDefinition || f.*.body == 0 || !f.*.isFunction || f.*.beingInlined || f.*.isNoinline { return 0 }
+    // (The fast back end puts the bodies in itself, but for those it
+    // does not take and that must not be calls.)
+    if inlineRefused && !(f.*.isAlwaysInline && fx.stateOf(d) == fx.REFUSED) { return 0 }
     if f.*.vaArea != 0 || f.*.entryOf != 0 || f.*.name == names.D_MAIN { return 0 }
     const saying = trace && f.*.isAlwaysInline
-    const limit = if f.*.isAlwaysInline { INLINE_ALWAYS_COST } else { INLINE_COST }
+    var limit = if f.*.isAlwaysInline { INLINE_ALWAYS_COST } else { INLINE_COST }
     var cost: usize = 0
+    var leaf = false
     if f.*.inlineCost != 0 {
-        cost = @intCast(usize, f.*.inlineCost) - 1
+        cost = (@intCast(usize, f.*.inlineCost) & (INLINE_LEAF - 1)) - 1
+        leaf = @intCast(usize, f.*.inlineCost) & INLINE_LEAF != 0
     } else {
         cost = inlineCost(f.*.body, INLINE_ALWAYS_COST)
         if cost > INLINE_ALWAYS_COST { cost = INLINE_ALWAYS_COST + 1 }
-        f.*.inlineCost = @intCast(u32, cost + 1)
+        leaf = cost <= INLINE_LEAF_COST && inlineLeaf(f.*.body)
+        f.*.inlineCost = @intCast(u32, (cost + 1) | (if leaf { INLINE_LEAF } else { 0 }))
     }
-    if inlineDepth >= INLINE_DEPTH && cost > INLINE_TINY_COST { return 0 }
+    if leaf && limit < INLINE_LEAF_COST { limit = INLINE_LEAF_COST }
+    if inlineDepth >= INLINE_DEPTH && cost > INLINE_TINY_COST && !leaf { return 0 }
     if cost > limit || inlineBudget + cost > INLINE_BUDGET {
-        if trace && f.*.isAlwaysInline { traceRefusal(f, if cost > limit { "too big" } else { "the caller's budget" }) }
+        if trace && f.*.isAlwaysInline { traceRefusal(f, base.join(if cost > limit { "too big: " } else { "the caller's budget: " }, base.decimal(@intCast(u64, cost)))) }
         return 0
     }
     // The result: a scalar of the call's type, or a struct in registers
@@ -2661,6 +2884,17 @@ fn canonicalConstant(bits: usize, width: usize, typeId: usize) -> usize {
     const shift = @intCast(u6, 64 - width * 8)
     if isSignedTypeId(typeId) { return @bitCast(u64, @bitCast(i64, bits << shift) >> shift) }
     return (bits << shift) >> shift
+}
+
+// Whether `text` holds `part`.
+fn holds(text: []const u8, part: []const u8) -> bool {
+    if part.length > text.length { return false }
+    var at: usize = 0
+    while at + part.length <= text.length {
+        if base.same(text[at..at + part.length], part) { return true }
+        at += 1
+    }
+    return false
 }
 
 fn promotePlaces() -> void {
@@ -3436,11 +3670,12 @@ fn inlineCall(n: usize) -> (bool, usize) {
         base.say(base.join("lir: inline ", base.join(base.decimal(inlinedCount), base.join(" ", base.join(base.nameOf(f.*.symbol), "\n")))))
     }
     f.*.beingInlined = true
-    // An inline function of a header (weak) is made in this unit as a
-    // call would have it: another unit may call it with only its
-    // declaration in sight (WebCore's *Inlines.h), and the linker needs
-    // one definition somewhere.
-    if f.*.isWeak { gen.noteFunctionUsed(d) }
+    // An inline function of a header (weak) every call of which is made
+    // in place here has no code of its own: another unit that calls it
+    // makes its own. Not so one declared apart from its body: that unit
+    // may have only the declaration in sight (WebCore's *Inlines.h), and
+    // the linker needs one definition somewhere.
+    if f.*.isWeak && f.*.isApart { gen.noteFunctionUsed(d) }
     if trace { base.say(base.join("lir: inlined ", base.join(base.nameOf(if f.*.linkName != 0 { f.*.linkName } else { f.*.name }), base.join(" into ", base.join(base.nameOf(if ast.obj(fnObj).*.linkName != 0 { ast.obj(fnObj).*.linkName } else { ast.obj(fnObj).*.name }), "\n"))))) }
     statement(f.*.body)
     if blockOpen { branchTo(inlineJoin) }
@@ -3553,6 +3788,16 @@ fn symbolOf(id: u32) -> usize {
 }
 
 pub fn expression(n: usize) -> usize {
+    // (The place stays this expression's while its own instructions are
+    // made, whatever an operand's or an inlined body's were.)
+    const before = placeToken
+    if ast.node(n).*.token != 0 { placeToken = ast.node(n).*.token }
+    const value = lowered(n)
+    placeToken = before
+    return value
+}
+
+fn lowered(n: usize) -> usize {
     const node = ast.node(n)
     const k = node.*.kind
     if k == ast.NULL_EXPR { return lir.NONE }
@@ -3678,7 +3923,19 @@ pub fn expression(n: usize) -> usize {
             const done = emit(lir.Opcode.external, tU64, irgen.EXT_ASM_CODE | (n << 8), start, operands)
             return lir.NONE
         }
-        asmInstruction(node.*.value)
+        if node.*.value == builtins.ASM_KEEP {
+            const value = expression(node.*.lhs)
+            const kept = emit(lir.Opcode.keep_alive, lir.NONE, value, lir.NONE, lir.NONE)
+            return lir.NONE
+        }
+        if node.*.value == builtins.ASM_OPAQUE {
+            // (A copy: the bits stay canonical for the type.)
+            const value = canonical(expression(node.*.lhs), node.*.ty)
+            const opaque = emit(lir.Opcode.opaque_value, tyOf(node.*.ty), value, lir.NONE, lir.NONE)
+            noteCanonicalFor(opaque, node.*.ty)
+            return opaque
+        }
+        asmInstruction(node.*.value, node.*.high)
         return lir.NONE
     }
     if k == ast.BITOP { return bitop(n) }
@@ -3925,7 +4182,7 @@ pub fn statement(n: usize) -> void {
         const otherwise = newBlock()
         const done = newBlock()
         const then = newBlock()
-        branchOn(node.*.cond, then, otherwise)
+        branchExpected(node.*.cond, then, otherwise, node.*.order)
         openBlock(then)
         statement(node.*.then)
         branchTo(done)
@@ -3942,18 +4199,18 @@ pub fn statement(n: usize) -> void {
             // Tested before the first run and again at the end of each
             // (the condition made twice): one branch a turn, back to the
             // body, not a jump to the test and the test's branch.
-            branchOn(node.*.cond, body, blockOf(node.*.breakLabel))
+            branchExpected(node.*.cond, body, blockOf(node.*.breakLabel), node.*.order)
             openBlock(body)
             statement(node.*.then)
             openBlock(blockOf(node.*.continueLabel))
             if node.*.inc != 0 { const stepped = expression(node.*.inc) }
-            branchOn(node.*.cond, body, blockOf(node.*.breakLabel))
+            branchExpected(node.*.cond, body, blockOf(node.*.breakLabel), node.*.order)
             openBlock(blockOf(node.*.breakLabel))
             return
         }
         openBlock(begin)
         if node.*.cond != 0 {
-            branchOn(node.*.cond, body, blockOf(node.*.breakLabel))
+            branchExpected(node.*.cond, body, blockOf(node.*.breakLabel), node.*.order)
         }
         openBlock(body)
         statement(node.*.then)
@@ -4023,12 +4280,12 @@ pub fn statement(n: usize) -> void {
         const wrapped = inner
         if ast.kindOf(inner) == ast.DEREF { inner = ast.node(inner).*.lhs }
         if ast.kindOf(inner) == ast.FUNCALL {
-            discardedCall = inner
             // (The parser's dereference of a reference result: its load
-            // would be dead.)
-            if inner != wrapped && types.kind(ast.typeOf(ast.node(inner).*.lhs)) == types.FUNC && types.isReference(types.baseOf(ast.typeOf(ast.node(inner).*.lhs))) {
-                if comma == 0 { dropped_expression = inner } else { ast.node(comma).*.rhs = inner }
-            }
+            // would be dead. Any other `*call()` reads through what the
+            // call gives back: a volatile one is an access.)
+            const reference = inner != wrapped && types.kind(ast.typeOf(ast.node(inner).*.lhs)) == types.FUNC && types.isReference(types.baseOf(ast.typeOf(ast.node(inner).*.lhs)))
+            if reference { if comma == 0 { dropped_expression = inner } else { ast.node(comma).*.rhs = inner } }
+            if reference || inner == wrapped { discardedCall = inner }
         }
         const dropped = expression(dropped_expression)
         discardedCall = 0
@@ -4061,7 +4318,7 @@ fn parameters(fn_obj: usize) -> void {
                     storeWidth(place, value, @intCast(usize, first))
                 } else {
                     const value = emit(lir.Opcode.param, tI64, lir.NONE, lir.NONE, lir.NONE)
-                    storeWord(place, 0, value, @intCast(usize, first))
+                    storeEightbyte(place, 0, value, @intCast(usize, first), ty)
                 }
                 if size > 8 {
                     if gen.hasFloat(ty, 8, 16, 0) {
@@ -4069,7 +4326,7 @@ fn parameters(fn_obj: usize) -> void {
                         storeWidth(offsetBy(place, 8), value, @intCast(usize, size - 8))
                     } else {
                         const value = emit(lir.Opcode.param, tI64, lir.NONE, lir.NONE, lir.NONE)
-                        storeWord(place, 8, value, @intCast(usize, size - 8))
+                        storeEightbyte(place, 8, value, @intCast(usize, size - 8), ty)
                     }
                 }
             } else {
@@ -4131,6 +4388,82 @@ fn prepare(fn_obj: usize) -> bool {
 pub fn genFunction(fn_obj: usize) -> bool {
     if backend != BACKEND_LIR { return false }
     if loweredCount >= @intCast(u64, limit) { return false }
+    if fx.whole() && genWhole(fn_obj) { return true }
+    if !lower(fn_obj, false) { return false }
+    // (The fast back end, MLX_FX: the passes on the function, written
+    // back as LIR; a function it does not take is as it was. The frame
+    // grows by the places of the bodies its inliner put in.)
+    var blocks = blockCount
+    var frame = @intCast(usize, ast.obj(fn_obj).*.stackSize)
+    if fx.level != 0 && !fx.whole() && fx.compile(ir(), &blocks, fn_obj, &frame) {
+        if trace { dump(fn_obj, ir(), "fx") }
+    }
+    if fx.level >= 2 && !fx.emitted { noteCalls() }
+    if !fx.emitted { irgen.emitFunction(fn_obj, ir(), blocks, frame) }
+    discard(fn_obj)
+    return true
+}
+
+// The fast back end with its own machine code and its own inliner
+// (fx.whole): a function's body is lowered once, its calls as calls, and
+// what the early passes make of it is kept, for its callers and for its
+// own code. False: nothing was emitted, the old way makes the function
+// whole, lowered anew with the front end's inliner.
+fn genWhole(fn_obj: usize) -> bool {
+    const state = fx.stateOf(fn_obj)
+    fx.emitted = false
+    if state == FX_BODY {
+        if !fx.compileKept(fn_obj) { return false }
+        loweredCount += 1
+        return true
+    }
+    if state == fx.REFUSED { return false }
+    const f = ast.obj(fn_obj)
+    const size = f.*.stackSize
+    const mark = base.scratchMark()
+    const saved = savedPlaces(fn_obj)
+    inlineRefused = true
+    const lowered = lower(fn_obj, true)
+    inlineRefused = false
+    var made = false
+    if lowered {
+        // (A body worth a caller's while, as summarizeFunction has it.)
+        const keep = state == FX_NONE && takesBody(fn_obj) && inlineCost(f.*.body, SUMMARY_COST) <= SUMMARY_COST
+        made = fx.compileOnce(ir(), fn_obj, @intCast(usize, f.*.stackSize), keep)
+        if made {
+            loweredCount += 1
+            loweredInstructions += @intCast(u64, lir.instCount(ir()))
+        }
+        discard(fn_obj)
+    }
+    if !made {
+        restorePlaces(fn_obj, saved)
+        f.*.stackSize = size
+    }
+    base.releaseScratch(mark)
+    return made
+}
+
+// MLX_FX=2: the functions the function's direct calls call are reached
+// (gen.noteFunctionUsed), as the calls stand after the fast back end's
+// inliner: its own, and those that came with a body.
+fn noteCalls() -> void {
+    const count = lir.instCount(ir())
+    var index: usize = 0
+    while index < count {
+        const inst = lir.getInst(ir(), index)
+        if inst.opcode == lir.Opcode.direct_call {
+            const o = fx.calledObject(@intFromPtr(lir.getSymbol(ir(), inst.arg0).pointer))
+            if o != 0 { gen.noteFunctionUsed(o) }
+        }
+        index += 1
+    }
+}
+
+// The function's LIR in `current` (false: the stack machine has to make
+// it, nothing is left). `summary`: only for the fast back end's inliner
+// to read, nothing is counted or said.
+fn lower(fn_obj: usize, summary: bool) -> bool {
     init()
     scratchMark = base.scratchMark()
     labelTable = 0
@@ -4140,6 +4473,7 @@ pub fn genFunction(fn_obj: usize) -> bool {
     if !prepare(fn_obj) {
         forgetLocals(fn_obj)
         base.releaseScratch(scratchMark)
+        if summary { return false }
         countFallback(unsupportedReason)
         if interp.trace { tokens.warnAt(ast.obj(fn_obj).*.token, base.join(base.join("lir: ", base.nameOf(if ast.obj(fn_obj).*.linkName != 0 { ast.obj(fn_obj).*.linkName } else { ast.obj(fn_obj).*.name })), base.join(" by the stack machine: ", reasonName(unsupportedReason)))) }
         return false
@@ -4154,9 +4488,11 @@ pub fn genFunction(fn_obj: usize) -> bool {
     inlineResultUnused = false
     discardedCall = 0
     inlinedLocals = 0
+    keptArguments = 0
     canonTable = 0
     canonCapacity = 0
     current = lir.init(heap.allocator())
+    fx.beginSymbols()
     blockCount = 0
     blockOpen = false
     const symbol = ast.obj(fn_obj).*.symbol
@@ -4176,8 +4512,10 @@ pub fn genFunction(fn_obj: usize) -> bool {
         // main returns 0 when it ends without a return (C11 5.1.2.2.3).
         if mainFunction { terminate(flaggedRet(tI32, constant(tI32, 0))) } else { terminate(flaggedRet(lir.NONE, lir.NONE)) }
     }
-    loweredCount += 1
-    loweredInstructions += @intCast(u64, lir.instCount(ir()))
+    if !summary {
+        loweredCount += 1
+        loweredInstructions += @intCast(u64, lir.instCount(ir()))
+    }
     if trace {
         dump(fn_obj, ir(), "lowered")
         var local = ast.obj(fn_obj).*.locals
@@ -4188,16 +4526,31 @@ pub fn genFunction(fn_obj: usize) -> bool {
             local = ast.obj(local).*.next
         }
     }
+    // (split.mlx: a small aggregate nothing takes the address of becomes
+    // one slot per member; promotePlaces takes what that leaves.)
+    const splitHere = split.onlyFunctionLength == 0 || holds(base.nameOf(ast.obj(fn_obj).*.symbol), base.bytes(split.onlyFunctionPointer, split.onlyFunctionLength))
+    const entry = placeholderStart + PLACEHOLDERS
+    var split_more = if splitHere { split.run(ir(), entry) } else { 0 }
     promotePlaces()
+    // (Again while either finds something: a place split may leave slots
+    // that hold addresses, a closure's references to the caller's locals,
+    // and those locals are split once the slots are seen to hold nothing
+    // else.)
     var again: usize = 0
-    while again < 4 && forwardSlotAddresses() {
+    while again < 4 && (forwardSlotAddresses() || split_more != 0) {
+        split_more = if splitHere { split.run(ir(), entry) } else { 0 }
         promotePlaces()
         again += 1
     }
     if trace { dump(fn_obj, ir(), "places promoted") }
     // (The inlined bodies' places below the function's own locals.)
     ast.obj(fn_obj).*.stackSize = types.alignTo(ast.obj(fn_obj).*.stackSize, 16)
-    irgen.emitFunction(fn_obj, ir(), blockCount, @intCast(usize, ast.obj(fn_obj).*.stackSize))
+    return true
+}
+
+// The lowered function given up: its LIR and what the lowering kept of
+// its locals.
+fn discard(fn_obj: usize) -> void {
     lir.deinit(ir())
     forgetLocals(fn_obj)
     var cell = inlinedLocals
@@ -4206,8 +4559,204 @@ pub fn genFunction(fn_obj: usize) -> bool {
         cell = base.getWord(cell + 8)
     }
     inlinedLocals = 0
+    keptArguments = 0
     base.releaseScratch(scratchMark)
-    return true
+}
+
+// ---------------------------------------------------------------------------
+// The fast back end's inliner (MLX_FX=2) reads a callee's body as the
+// back end keeps it after the callee's own early passes (fx.summarize).
+// Before a function is lowered, the functions its body calls directly
+// are lowered for that, each after its own callees (bottom up, on
+// demand): only to be read, no code is made of it; a function's own
+// code is made when genFunctions comes to it, as ever. A body is asked
+// once (fx.stateOf); what is too large to be worth it, a function being
+// prepared further up (recursion) or one the lowering or the back end
+// does not take has none.
+
+// The nodes of a body beyond which it is not prepared (the back end
+// measures what it keeps itself, by its own size).
+const SUMMARY_COST: usize = 400
+const SUMMARY_ONCE_COST: usize = 1500
+const SUMMARY_DEPTH: usize = 40
+
+// A function whose address a body takes is prepared too when it is this
+// small: a pointer to it in a constant structure ends as a direct call.
+const SUMMARY_POINTED: usize = 40
+
+// The definition whose body the direct call `n` may get (0: none).
+fn summaryTarget(n: usize) -> usize { return bodyOf(ast.node(n).*.lhs) }
+
+// The definition of the function the expression `callee` names. (A name
+// no expression reads has no type: a member pointer's operand.)
+fn bodyOf(callee: usize) -> usize {
+    if callee == 0 || ast.kindOf(callee) != ast.VAR || ast.typeOf(callee) == 0 || types.kind(ast.typeOf(callee)) != types.FUNC { return 0 }
+    const o = ast.functionTarget(ast.node(callee).*.variable)
+    const d = ast.obj(o).*.definition
+    if d == 0 { return 0 }
+    return if takesBody(d) { d } else { 0 }
+}
+
+// Whether the function's body may stand in a caller, or at least says
+// what a call of it does.
+fn takesBody(d: usize) -> bool {
+    const f = ast.obj(d)
+    if !f.*.isDefinition || f.*.body == 0 || !f.*.isFunction || !fx.knownBody(d) { return false }
+    return f.*.vaArea == 0 && f.*.entryOf == 0 && f.*.name != names.D_MAIN
+}
+
+fn summarizeFunction(d: usize, depth: usize) -> void {
+    fx.setState(d, FX_BUSY)
+    const f = ast.obj(d)
+    // (The one name of a function: its caller takes nearly any size.)
+    const bound = if fx.whole() && fx.namedOnce(d) { SUMMARY_ONCE_COST } else if f.*.asks & ast.ASKS_INLINE != 0 { INLINE_ALWAYS_COST } else { SUMMARY_COST }
+    if depth >= SUMMARY_DEPTH || inlineCost(f.*.body, bound) > bound {
+        fx.setState(d, FX_OPAQUE)
+        return
+    }
+    summarizeCallees(f.*.body, depth + 1)
+    // Its locals get their places for this lowering only: when its own
+    // code is made, genstmt.assignOffsets places them as if nothing had
+    // been (it leaves a local that has a place where it is). A function
+    // whose code is made already keeps the places it has.
+    const placed = f.*.generated
+    const mark = base.scratchMark()
+    const size = f.*.stackSize
+    var saved: usize = 0
+    if !placed {
+        saved = savedPlaces(d)
+        const named = genstmt.assignOffsets(d)
+    }
+    inlineRefused = fx.whole()
+    const lowered = lower(d, true)
+    inlineRefused = false
+    if lowered {
+        fx.summarize(ir(), d, @intCast(usize, ast.obj(d).*.stackSize))
+        discard(d)
+    } else {
+        fx.setState(d, FX_OPAQUE)
+    }
+    if !placed { restorePlaces(d, saved) }
+    ast.obj(d).*.stackSize = size
+    base.releaseScratch(mark)
+}
+
+// The places (offset, storedAt) of the function's locals and
+// parameters, in scratch memory.
+fn savedPlaces(d: usize) -> usize {
+    var count: usize = 0
+    var local = ast.obj(d).*.locals
+    while local != 0 {
+        count += 1
+        local = ast.obj(local).*.next
+    }
+    var cell = ast.obj(d).*.params
+    while cell != 0 {
+        count += 1
+        cell = base.getWord(cell + 8)
+    }
+    const saved = base.scratch((count + 1) * 16)
+    var at = saved
+    local = ast.obj(d).*.locals
+    while local != 0 {
+        base.putWord(at, @bitCast(usize, ast.obj(local).*.offset))
+        base.putWord(at + 8, ast.obj(local).*.storedAt)
+        at += 16
+        local = ast.obj(local).*.next
+    }
+    cell = ast.obj(d).*.params
+    while cell != 0 {
+        base.putWord(at, @bitCast(usize, ast.obj(base.getWord(cell)).*.offset))
+        base.putWord(at + 8, ast.obj(base.getWord(cell)).*.storedAt)
+        at += 16
+        cell = base.getWord(cell + 8)
+    }
+    return saved
+}
+
+fn restorePlaces(d: usize, saved: usize) -> void {
+    var at = saved
+    var local = ast.obj(d).*.locals
+    while local != 0 {
+        ast.obj(local).*.offset = @bitCast(i64, base.getWord(at))
+        ast.obj(local).*.storedAt = base.getWord(at + 8)
+        at += 16
+        local = ast.obj(local).*.next
+    }
+    var cell = ast.obj(d).*.params
+    while cell != 0 {
+        ast.obj(base.getWord(cell)).*.offset = @bitCast(i64, base.getWord(at))
+        ast.obj(base.getWord(cell)).*.storedAt = base.getWord(at + 8)
+        at += 16
+        cell = base.getWord(cell + 8)
+    }
+}
+
+const FX_NONE: u8 = 0
+const FX_BUSY: u8 = 1
+const FX_OPAQUE: u8 = 2
+const FX_BODY: u8 = 3
+
+fn summarizeCallees(n: usize, depth: usize) -> void {
+    if n == 0 { return }
+    const node = ast.node(n)
+    const k = node.*.kind
+    if k == ast.BLOCK || k == ast.STMT_EXPR {
+        var item = node.*.body
+        while item != 0 {
+            summarizeCallees(item, depth)
+            item = ast.node(item).*.next
+        }
+        return
+    }
+    if k == ast.VAR {
+        const d = bodyOf(n)
+        if d != 0 && fx.stateOf(d) == FX_NONE && inlineCost(ast.obj(d).*.body, SUMMARY_POINTED) <= SUMMARY_POINTED { summarizeFunction(d, depth) }
+        return
+    }
+    if k == ast.FUNCALL {
+        // (Once: a member call's object is under its callee and its first
+        // argument, one tree, and a chain of eighty calls 2^80 walks.)
+        if node.*.summarized { return }
+        node.*.summarized = true
+        const d = summaryTarget(n)
+        if d != 0 && fx.stateOf(d) == FX_NONE { summarizeFunction(d, depth) }
+        var argument = node.*.args
+        while argument != 0 {
+            summarizeCallees(argument, depth)
+            argument = ast.node(argument).*.next
+        }
+    }
+    if k == ast.VAR && node.*.ty != 0 && types.kind(node.*.ty) == types.FUNC && fx.whole() {
+        // (Its address: often called through where it is handed to. A
+        // name no expression reads, a member pointer's, has no type.)
+        const o = ast.functionTarget(node.*.variable)
+        const d = ast.obj(o).*.definition
+        if d != 0 && takesBody(d) && fx.stateOf(d) == FX_NONE { summarizeFunction(d, depth) }
+        return
+    }
+    summarizeCallees(node.*.lhs, depth)
+    summarizeCallees(node.*.rhs, depth)
+    summarizeCallees(node.*.cond, depth)
+    summarizeCallees(node.*.then, depth)
+    summarizeCallees(node.*.els, depth)
+    summarizeCallees(node.*.init, depth)
+    summarizeCallees(node.*.inc, depth)
+}
+
+// The bodies the function `fn_obj` may take in place of its calls,
+// prepared (genstmt.genFunction, before the function's own locals are
+// placed: a body lowered in between places its own).
+pub fn prepareCallees(fn_obj: usize) -> void {
+    if fx.level < 2 || backend != BACKEND_LIR { return }
+    const state = fx.stateOf(fn_obj)
+    // (Prepared with its callees already, or the old way's.)
+    if fx.whole() && (state == FX_BODY || state == fx.REFUSED) { return }
+    // (Its own calls of itself are no sites.)
+    if state == FX_NONE { fx.setState(fn_obj, FX_BUSY) }
+    summarizeCallees(ast.obj(fn_obj).*.body, 0)
+    // (With `whole` the function's own body is kept by genWhole.)
+    if state == FX_NONE { fx.setState(fn_obj, if fx.whole() { FX_NONE } else { FX_OPAQUE }) }
 }
 
 // --- prefix snapshot state (tools/cc_snapshot_state.py writes this) ---
@@ -4222,5 +4771,6 @@ pub fn keepState() -> void {
     base.keepState(@intFromPtr(&inlinedLocals), @sizeOf(@typeOf(inlinedLocals)))
     base.keepState(@intFromPtr(&setLeaves), @sizeOf(@typeOf(setLeaves)))
     base.keepState(@intFromPtr(&setCount), @sizeOf(@typeOf(setCount)))
+    base.keepState(@intFromPtr(&keptArguments), @sizeOf(@typeOf(keptArguments)))
 }
 // --- end of prefix snapshot state ---

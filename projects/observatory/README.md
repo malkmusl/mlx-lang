@@ -29,6 +29,12 @@ groups in a translucent sidebar, the name, Build, the history (*Since
 HEAD*, with Commit) and a search field in the toolbar, and where you are
 in the status bar. There is nothing to read again by hand: files changed
 on disk (by Git, another editor or a save) are read again by themselves.
+(Every two seconds the app looks at the times of the files it has read
+and of their folders, and compares them with what it saw when it had read
+the code: all the files, those that only an import reaches too. The look
+is a task beside the window, [`disk.mlx`](disk.mlx): some 5,400 status
+calls for this repository that the window's thread does not make; it
+asks only for the files of the open tabs.)
 
 At the top of the sidebar, *Programs* is the explorer, as an IDE has
 one: the program shown (a click lists them all to choose from) and under
@@ -214,6 +220,10 @@ below, the commits Changed can compare with.</td>
 <td><img src="screenshots/map-after-editor.png" alt="Back in the map"><br>
 <b>Back to the map.</b> The map has read the saved files again and stands
 on the declaration the cursor was on.</td>
+<td><img src="screenshots/threads.png" alt="The threads of a running program"><br>
+<b>Threads.</b> A program that runs with <code>MLX_TASKS=1</code>: what
+each thread does, the tree of its tasks, who waits for which lock and who
+has it; colored by the time of the tasks a function begins.</td>
 </tr>
 </table>
 
@@ -412,6 +422,16 @@ each group are joined by magenta lines in space.
   memory in sky blue: the device, its allocations against the limit,
   what was asked and what the device took, each heap as a bar (what the
   blocks take of it) and the size classes (what the device rounds up).
+  Under the totals, what all of it is made of against what the system
+  says is in memory: the program's file, other files, shared memory and
+  what is nobody's file; of that the blocks, the mappings the program
+  asked for itself and what it says it holds for a purpose
+  (`std.leaks.note`), the rest as not explained; the eight areas that
+  hold the most (JavaScript's heap, layout, layer tiles, pictures ...:
+  a place belongs to the area of the first function along its stack that
+  says what the memory is for, an allocator's and a container's frames
+  passed over; [`tools/codemap/memory_parts.mlx`](../../tools/codemap/memory_parts.mlx)),
+  the purposes, and what the snapshot left out for want of room.
   Below, the functions whose blocks hold the most, the GPU's memory
   counted in ("GPU 24 MiB"), with their blocks, those since
   `leaks.mark`, kept ones and how many more than when first looked at
@@ -419,7 +439,38 @@ each group are joined by magenta lines in space.
   It is read again each second while the panel is open
   ([`memory_view.mlx`](memory_view.mlx),
   [`tools/codemap/memory.mlx`](../../tools/codemap/memory.mlx));
-  `mlx-codemap memory [PROGRAM]` prints the same.
+  `mlx-codemap memory [PROGRAM]` prints the same, with the places'
+  functions (a C++ name as it is written) and their areas; PROGRAM may be
+  a `.memory` file, and after it `since FILE` says what grew since a copy
+  of the file kept earlier (by area and by place, and what went),
+  `area TEXT` one area's places, a number that many places. A C or C++
+  program on mlxlibc is watched like an Mlx one (Voyager with
+  `MLX_LEAK_CHECK=1`: WebKit's blocks are named by the WebCore and
+  JavaScriptCore functions that asked).
+- **Threads:** what the threads and tasks of a program do while it runs,
+  blue. A program that runs with `MLX_TASKS=1` shares them (std.task
+  writes them into memory of its own that only the same user may open, and
+  that Observatory maps without the right to write; see
+  [the standard library](../../docs/reference/stdlib.md)); looking neither
+  stops nor slows it. The panel lists the watched programs, running first
+  (a click shows one), and with a built program chosen under Programs,
+  *Watch threads* runs it watched. Of the one shown: the pool (how many
+  workers, what was spawned, what runs and what waits for a worker); each
+  thread with what it does now, for how long and where, and a bar of what
+  it did since the program began (green in tasks, amber waiting); the
+  tree of its scopes, tasks and Safe Threads, each with the line it was
+  begun on; the
+  locks that are held, who holds them and who waits for them; threads
+  that wait for each other in a ring, in red; what was lost (an item
+  left in a closed channel, a result nobody took); and where the time of its tasks and
+  its waits went, by place, with what a task's block took with it. A
+  click on a place goes to its function. Below, those functions, the
+  longest first. *Any process* lists every other process of the user: of
+  one that nobody watches, also a C program, its threads as the system
+  has them, with their state, processor and time. It is read twice a
+  second while the panel is open ([`threads_view.mlx`](threads_view.mlx),
+  [`tools/codemap/tasks.mlx`](../../tools/codemap/tasks.mlx));
+  `mlx-codemap tasks [PROGRAM|PID]` prints the same.
 - **Changed:** declarations added and changed since a commit, mint
   green. The base is chosen in the toolbar (*Since HEAD*: what is not
   committed yet, or one of the last commits) or with `--diff REV`. The
@@ -465,6 +516,9 @@ orange, yellow) of one measure; a group is as hot as its members together:
   file by file in the background and kept in `~/.cache/mlx/codemap`, so it
   is quick the next time.
 - **Complexity**, **risk** and **run time** (the profiles).
+- **Task time** and **lock waits:** of the program Threads shows: how
+  long the tasks begun in a function ran, and how long was waited for
+  the locks it takes.
 
 The panel says of a declaration which programs reach it, whether a check
 does, and its machine code, commits, complexity, time and risk.
@@ -505,6 +559,8 @@ For the selection, the panel shows:
 The command line lists the same findings: `mlx-codemap copies [PATH]`,
 `mlx-codemap names [PATH]`, `mlx-codemap unused [PATH]`,
 `mlx-codemap workarounds [PATH]` and `mlx-codemap crashes [PATH]`.
+`mlx-codemap threads PROGRAM` has no view here: what each task and Safe
+Thread of a program comes to, as the compiler finds it.
 
 ## The editor
 
@@ -748,8 +804,12 @@ of popping up.
 
 - [`tools/codemap/index.mlx`](../../tools/codemap/index.mlx) reads every
   `.mlx` file under the root with the compiler's own lexer and parser. It
-  resolves each name to what it declares. For the whole repository (700
-  files, 64,000 declarations, 340,000 uses) that takes about 1.5 seconds.
+  resolves each name to what it declares. The files of a tree are read
+  and parsed side by side, in tasks, and numbered in the order they were
+  found ([`docs/internals/observatory-tasks.md`](../../docs/internals/observatory-tasks.md));
+  resolving is one file after the other. For the whole repository (4,900
+  files, 686,000 declarations, 3,900,000 uses) that takes about 2.3
+  seconds on four processors.
 - [`graph.mlx`](graph.mlx) makes the tree of nodes (folders, files,
   declarations, members), works out a node's connections and ranks search
   matches. [`layout.mlx`](layout.mlx) lays the tree out:
@@ -766,7 +826,8 @@ of popping up.
   std.math's sines, roots and clamping), makes the frame's primitives and places labels
   so none covers another; [`navigation.mlx`](navigation.mlx) (reading,
   selecting, searching), [`input.mlx`](input.mlx), [`drawing.mlx`](drawing.mlx)
-  and [`detail.mlx`](detail.mlx) (the panels), [`tabs.mlx`](tabs.mlx),
+  and [`detail.mlx`](detail.mlx) (the panels), [`tabs.mlx`](tabs.mlx)
+  with [`disk.mlx`](disk.mlx) (the look at the files' times, a task),
   [`editor_view.mlx`](editor_view.mlx) and [`assist.mlx`](assist.mlx) (the
   editor), [`lists.mlx`](lists.mlx), [`filters.mlx`](filters.mlx),
   [`project.mlx`](project.mlx) and [`actions.mlx`](actions.mlx) (the
@@ -783,7 +844,8 @@ of popping up.
   Then it puts what the 2D canvas drew (panels, labels) over them. The panel
   (`std.ui.wayland.panel`) runs it through its `scene` hook, in the same
   frame after the canvas. Without Vulkan, `scene.drawCpu` draws the same
-  picture on the CPU.
+  picture on the CPU, in bands of rows on as many processors as there
+  are ([`docs/internals/observatory-tasks.md`](../../docs/internals/observatory-tasks.md)).
 
 The compiler puts struct literals and structs returned by value in an arena
 that is never freed. See
@@ -845,7 +907,7 @@ mlx-codemap [-C ROOT] stats | files [TEXT] | outline FILE | find TEXT |
     layers | churn [PATH] | risky [PATH] | hot [PATH] | crashes [PATH] |
     rewrite PATTERN [PATH] [--apply] | history [N] | workarounds-count |
     query WORDS | query @VIEW | views | diff [BASE] [OTHER] |
-    unresolved [FILE] | json
+    unresolved [FILE] | tasks [PROGRAM|PID] | json
 ```
 
 SYMBOL is `name`, `Container.name`, `path:name` or `FILE:LINE:COL`; for
@@ -928,7 +990,7 @@ needs, makes the data (crashes, profiles, built programs, the history of
 the last 20 commits), plays a tour and a script with a picture per
 feature on lavapipe, and writes the PNGs and the GIF (with Python and
 Pillow) into `screenshots/`. It takes about a quarter of an hour;
-`MLX_SHOTS_ONLY=tour|features|editor` plays one part. The editor's part
+`MLX_SHOTS_ONLY=tour|features|editor|threads` plays one part. The editor's part
 edits `tools/codemap/workarounds.mlx` and puts it back (it has to be
 committed).
 
@@ -967,6 +1029,26 @@ committed).
    the saved files again; completion after `std.fs.` offers the public
    functions of a std of the tree's own; a local typed and not saved is
    in the hover, with its type, a moment after.
+
+6. Runs a program of two tasks that want one lock from Threads (a click
+   on *Watch threads*), and looks for the two in the panel; shows the
+   threads of the same program started without `MLX_TASKS`, and what is
+   left of one that was ended.
+7. Runs the app on a tree with a file that only an import reaches, in a
+   folder the walk of the tree leaves out (as `mlx-out/version.mlx` in
+   this repository): the code is read once and not again while nothing
+   changes on disk, and once more after a file is written.
+
+`tools/check_codemap_tasks.sh` checks `mlx-codemap tasks` on programs that
+stand still while it looks: a known tree of tasks, waits and locks, a
+thread that waits for itself, one that was killed, one nobody watches.
+
+`tools/check_leaks_cpp.sh` checks the memory of a C++ program: leaks
+through malloc, new, an allocator of its own and mmap are named by the
+functions that asked, its purposes are in the file, what it freed is
+not, two moments compare, the file is written while it runs, and the
+reader takes a large program's lines (functions by reference, cuts,
+areas, a mapping's resident part).
 
 `tools/check_codemap_cpp.sh` checks the C and C++ part on a project of
 its own (tools/codemap/tests/cpp: classes, a template, overloads,

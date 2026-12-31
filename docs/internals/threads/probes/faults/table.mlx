@@ -1,0 +1,409 @@
+// Faults without the kernel's one lock, part (2): two faults on pages of
+// one page table that is not there yet, and a third processor in user
+// mode of the same space meanwhile (docs/internals/threads/FAULTS.md,
+// "Two faults at once").
+//
+// One space; the table that would map pages 1 and 2 is not there. Three
+// processors, all in the space, none holds the lock G:
+//
+//   actors 0 and 1, the faults (of page 1 and of page 2): each takes a
+//     frame for the table from its own stock and clears it, writes the
+//     entry above by a compare-exchange from empty, and when another's
+//     table is there by then gives its own frame back to its stock; then
+//     it takes a frame for the page, clears it, and writes the page's
+//     entry in the table that is there, by a compare-exchange from empty.
+//   actor 2, a thread in user mode that reads both pages, twice: what its
+//     processor's walk of the tables finds. (A page that is not there yet
+//     faults, and that fault is another run of actors 0 and 1.)
+//
+// A frame out of a stock holds the bytes of whoever had it last: another
+// process's, for all the kernel knows.
+//
+// What must hold: no walk reads a table that was not cleared (WILD: its
+// bytes are another process's and are taken for entries); no thread reads
+// a page that was not cleared (DIRTY); when all is done each fault's page
+// is where its thread touched it (GONE otherwise: the thread wrote to a
+// page that is the space's no more); every frame is in a stock or in the
+// tables, once (LEAK). The rules, each taken away by a variant the model
+// must then fail:
+//   TABLE_BY_CAS         the entry above is written by compare-exchange
+//                        from empty (variant: a plain store)
+//   TABLE_CLEARED_FIRST  a table is cleared before the entry above names
+//                        it (variant: after)
+//   PAGE_CLEARED_FIRST   a page's frame is cleared before its entry is
+//                        written (variant: after)
+//   LOSER_GIVES_BACK     who finds a table there gives its own frame back
+//                        (variant: it is dropped)
+// Bound: two faults, one reader that looks twice, every interleaving;
+// sequentially consistent. Not covered: the levels above (the same step,
+// once more each), a change of the space meanwhile (mark.mlx: both faults
+// are under their marks here, so none is under way), tables freed (they
+// are freed with the space alone, when no processor has it loaded).
+//
+// Exits 13 when every run found what it must, 2 otherwise.
+const bootstrap = @import("../../../../../std/bootstrap/root.mlx")
+const linux = bootstrap.linux
+
+const W: usize = 24
+const ACTORS: usize = 3
+
+const UP: usize = 0        // the entry above: 0, or the table (1, 2)
+const TCLEAN: usize = 0    // TCLEAN + t: table t (1, 2) was cleared
+const LEAF: usize = 1      // LEAF + 2 * t + p: page p's entry in table t (the frame, 1 or 2)
+const FCLEAN: usize = 7    // FCLEAN + f: the page frame f was cleared
+const TSTOCK: usize = 9    // TSTOCK + i: its table frame is in its stock
+const FSTOCK: usize = 11   // FSTOCK + i
+const PC: usize = 14       // PC + actor
+const SEES: usize = 17     // SEES + actor: the table it read above
+const WON: usize = 19      // WON + i: its table is the one above
+const ROUND: usize = 22
+
+const WILD: usize = 2
+const DIRTY: usize = 3
+const GONE: usize = 4
+const LEAK: usize = 6
+
+var tableByCas = true
+var tableClearedFirst = true
+var pageClearedFirst = true
+var loserGivesBack = true
+// How often a fault found the other's table there (a good run's window).
+var met: usize = 0
+
+fn verdict(code: usize) -> []const u8 {
+    if code == 0 { return "nothing" }
+    if code == WILD { return "a table read that was not cleared" }
+    if code == DIRTY { return "a page read that was not cleared" }
+    if code == GONE { return "a thread's page is not where it touched it" }
+    if code == LEAK { return "a frame nobody has" }
+    if code == 5 { return "a deadlock" }
+    return "the table full"
+}
+
+fn start(s: *[W]usize) -> void {
+    var k: usize = 0
+    while k < W {
+        s.*[k] = 0
+        k += 1
+    }
+    s.*[TSTOCK + 1] = 1
+    s.*[TSTOCK + 2] = 1
+    s.*[FSTOCK + 1] = 1
+    s.*[FSTOCK + 2] = 1
+}
+
+// Fault i (1, 2) of page i, with the frames i of its stock.
+fn fault(s: *[W]usize, i: usize, alt: usize) -> usize {
+    if alt != 0 { return STAY }
+    const at = PC + i - 1
+    const pc = s.*[at]
+    if pc == 0 {
+        s.*[SEES + i] = s.*[UP]
+        s.*[at] = if s.*[UP] != 0 { @intCast(usize, 4) } else { @intCast(usize, 1) }
+    } else if pc == 1 {
+        if tableClearedFirst { s.*[TCLEAN + i] = 1 }
+        s.*[at] = 2
+    } else if pc == 2 {
+        if s.*[UP] == 0 || !tableByCas {
+            s.*[UP] = i
+            s.*[TSTOCK + i] = 0
+            s.*[WON + i] = 1
+        } else {
+            met += 1
+            if !loserGivesBack { s.*[TSTOCK + i] = 0 }
+        }
+        s.*[at] = 3
+    } else if pc == 3 {
+        // (The variant clears its table only now, with what is in it.)
+        if !tableClearedFirst && s.*[WON + i] != 0 {
+            s.*[TCLEAN + i] = 1
+            s.*[LEAF + 2 * i + 1] = 0
+            s.*[LEAF + 2 * i + 2] = 0
+        }
+        s.*[at] = 4
+    } else if pc == 4 {
+        s.*[SEES + i] = s.*[UP]
+        s.*[at] = 5
+    } else if pc == 5 {
+        if pageClearedFirst { s.*[FCLEAN + i] = 1 }
+        s.*[at] = 6
+    } else if pc == 6 {
+        const t = s.*[SEES + i]
+        if s.*[TCLEAN + t] == 0 { return WILD }
+        if s.*[LEAF + 2 * t + i] == 0 {
+            s.*[LEAF + 2 * t + i] = i
+            s.*[FSTOCK + i] = 0
+        }
+        s.*[at] = 7
+    } else if pc == 7 {
+        if !pageClearedFirst { s.*[FCLEAN + i] = 1 }
+        s.*[at] = 8
+    } else {
+        return STAY
+    }
+    return MOVED
+}
+
+// The thread in user mode: the entry above, then page 1's, then page 2's.
+fn reader(s: *[W]usize, alt: usize) -> usize {
+    if alt != 0 { return STAY }
+    const at = PC + 2
+    const pc = s.*[at]
+    if pc == 0 {
+        if s.*[ROUND] >= 2 { return STAY }
+        s.*[SEES] = s.*[UP]
+        if s.*[UP] == 0 {
+            s.*[ROUND] += 1
+        } else {
+            s.*[at] = 1
+        }
+    } else {
+        const t = s.*[SEES]
+        if s.*[TCLEAN + t] == 0 { return WILD }
+        const f = s.*[LEAF + 2 * t + pc]
+        if f != 0 && s.*[FCLEAN + f] == 0 { return DIRTY }
+        if pc == 2 { s.*[ROUND] += 1 }
+        s.*[at] = if pc == 1 { @intCast(usize, 2) } else { @intCast(usize, 0) }
+    }
+    return MOVED
+}
+
+fn step(s: *[W]usize, actor: usize, alt: usize) -> usize {
+    if actor == 2 { return reader(s, alt) }
+    return fault(s, actor + 1, alt)
+}
+
+fn ended(s: *[W]usize) -> usize {
+    if s.*[PC] != 8 || s.*[PC + 1] != 8 || s.*[ROUND] < 2 { return 5 }
+    const t = s.*[UP]
+    var i: usize = 1
+    while i <= 2 {
+        if t == 0 || s.*[LEAF + 2 * t + i] != i { return GONE }
+        if s.*[TSTOCK + i] + (if t == i { @intCast(usize, 1) } else { @intCast(usize, 0) }) != 1 { return LEAK }
+        i += 1
+    }
+    return 0
+}
+
+fn configure() -> void {
+    tableByCas = true
+    tableClearedFirst = true
+    pageClearedFirst = true
+    loserGivesBack = true
+}
+
+pub fn main() -> u8 {
+    var good = true
+    configure()
+    met = 0
+    if !run("every rule", 0) { good = false }
+    say("    (a fault found the other's table there in ")
+    sayNumber(met)
+    say(" steps tried)\n")
+    if met == 0 { good = false }
+    configure()
+    tableByCas = false
+    if !run("TABLE_BY_CAS off", GONE) { good = false }
+    configure()
+    tableClearedFirst = false
+    if !run("TABLE_CLEARED_FIRST off", WILD) { good = false }
+    configure()
+    pageClearedFirst = false
+    if !run("PAGE_CLEARED_FIRST off", DIRTY) { good = false }
+    configure()
+    loserGivesBack = false
+    if !run("LOSER_GIVES_BACK off", LEAK) { good = false }
+    if good {
+        say("faults, two at once: every run as expected\n")
+        _ = unsafe { linux.syscall1(231, 13) }
+        return 13
+    }
+    say("faults, two at once: a run NOT as expected\n")
+    _ = unsafe { linux.syscall1(231, 2) }
+    return 2
+}
+
+// ---- The explorer (the same in each model of this directory) ----------
+//
+// Every state the model can reach from its start is visited once, depth
+// first: at each state every actor's next step is tried, its main step
+// (alt 0) and its other one (alt 1: an interrupt taken, or a flush asked
+// of it answered in a loop that answers). A step answers STAY (it cannot
+// be made now: a lock taken, an answer not come), MOVED, or a violation's
+// code. A state where no step can be made is an end: `ended` says whether
+// it is a good one (every actor done, nothing left behind) or a deadlock,
+// a lost wake. States are told apart by a 64-bit fingerprint of their
+// words (hash compaction: two states with one fingerprint would count as
+// one; at the sizes below the chance is below 10^-6, and it can only hide
+// a state, never invent a violation). On a violation the steps that led
+// to it are printed, actor.alt each.
+
+const STAY: usize = 0
+const MOVED: usize = 1
+const DEPTH: usize = 400
+const TABLE: usize = 4194304
+
+var stack: [DEPTH][W]usize = undefined
+var tried: [DEPTH]usize = undefined
+var seen: [TABLE]usize = undefined
+var states: usize = 0
+var deepest: usize = 0
+var cut: usize = 0
+var probe: [W]usize = undefined
+
+fn fingerprint(s: *[W]usize) -> usize {
+    var h: usize = 14695981039346656037
+    var k: usize = 0
+    while k < W {
+        h = (h ^ s.*[k]) *% 1099511628211
+        h = h ^ (h >> 29)
+        k += 1
+    }
+    if h == 0 { h = 1 }
+    return h
+}
+
+fn remember(s: *[W]usize) -> bool {
+    const h = fingerprint(s)
+    var at = h & (TABLE - 1)
+    while seen[at] != 0 {
+        if seen[at] == h { return false }
+        at = (at + 1) & (TABLE - 1)
+    }
+    seen[at] = h
+    states += 1
+    return true
+}
+
+// 0 when the state is good; else a violation's code.
+fn examine(d: usize) -> usize {
+    var c: usize = 0
+    while c < ACTORS * 2 {
+        probe = stack[d]
+        const r = step(&probe, c / 2, c % 2)
+        if r != STAY { return 0 }
+        c += 1
+    }
+    return ended(&stack[d])
+}
+
+fn trail(depth: usize, last: usize) -> void {
+    say("\n    steps (actor.alt):")
+    var k: usize = 0
+    while k < depth {
+        sayStep(tried[k] - 1)
+        k += 1
+    }
+    sayStep(last)
+    say("\n")
+}
+
+fn sayStep(c: usize) -> void {
+    var text: [5]u8 = undefined
+    text[0] = 32
+    text[1] = @intCast(u8, 48 + c / 2)
+    text[2] = 46
+    text[3] = @intCast(u8, 48 + c % 2)
+    _ = unsafe { linux.syscall3(1, 1, @intFromPtr(&text), 4) }
+}
+
+// Every state from the start: 0, or the first violation's code.
+fn explore() -> usize {
+    var k: usize = 0
+    while k < TABLE {
+        seen[k] = 0
+        k += 1
+    }
+    states = 0
+    deepest = 0
+    cut = 0
+    start(&stack[0])
+    _ = remember(&stack[0])
+    var r = examine(0)
+    if r != 0 {
+        trail(0, 0)
+        return r
+    }
+    var depth: usize = 0
+    tried[0] = 0
+    while true {
+        if tried[depth] >= ACTORS * 2 {
+            if depth == 0 { break }
+            depth -= 1
+            continue
+        }
+        const c = tried[depth]
+        tried[depth] += 1
+        stack[depth + 1] = stack[depth]
+        r = step(&stack[depth + 1], c / 2, c % 2)
+        if r == STAY { continue }
+        if r != MOVED {
+            trail(depth, c)
+            return r
+        }
+        if !remember(&stack[depth + 1]) { continue }
+        if states > TABLE / 4 * 3 {
+            say("    the table is full\n")
+            return 99
+        }
+        if depth + 2 >= DEPTH {
+            cut += 1
+            continue
+        }
+        depth += 1
+        if depth > deepest { deepest = depth }
+        tried[depth] = 0
+        r = examine(depth)
+        if r != 0 {
+            trail(depth - 1, tried[depth - 1] - 1)
+            return r
+        }
+    }
+    return 0
+}
+
+fn digits(value: usize, into: *[24]u8) -> usize {
+    var n = value
+    var k: usize = 24
+    while true {
+        k -= 1
+        into.*[k] = @intCast(u8, 48 + n % 10)
+        n /= 10
+        if n == 0 { break }
+    }
+    return k
+}
+
+fn say(text: []const u8) -> void { _ = unsafe { linux.syscall3(1, 1, @intFromPtr(text.pointer), text.length) } }
+
+fn sayNumber(value: usize) -> void {
+    var text: [24]u8 = undefined
+    const from = digits(value, &text)
+    _ = unsafe { linux.syscall3(1, 1, @intFromPtr(&text) + from, 24 - from) }
+}
+
+// One run of the model as configured: its name, what it must find (0 for
+// nothing), what it found. Whether the two agree.
+fn run(name: []const u8, expected: usize) -> bool {
+    say(name)
+    say(": ")
+    const found = explore()
+    say("states ")
+    sayNumber(states)
+    say(", depth ")
+    sayNumber(deepest)
+    if cut != 0 {
+        say(", cut at the depth bound ")
+        sayNumber(cut)
+    }
+    say(", found ")
+    say(verdict(found))
+    say(", expected ")
+    say(verdict(expected))
+    if found == expected {
+        say(": as expected\n")
+        return true
+    }
+    say(": NOT AS EXPECTED\n")
+    return false
+}

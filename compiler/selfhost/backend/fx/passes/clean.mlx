@@ -1,0 +1,536 @@
+// clean: the control flow graph tidied. Blocks the entry does not reach
+// go, a branch on a constant becomes a jump, a block whose only way in
+// is its predecessor's only way out joins it. No value changes.
+//
+// A block that does nothing (phis, constants, a jump) is passed by: its
+// ways in lead where it led, and the phis there take its phis' operands
+// (`passEmpty`). What stays: a loop's header and the ways into one (the
+// place before a loop, the one way round), a block marked cold (it says
+// what the branch before it is expected to do), a way from a block that
+// already leads there and brings other values, a block whose phis are
+// read elsewhere, and one whose phis would only be made anew on every
+// way in (COPIES).
+//
+// All returns are one block (`oneReturn`), so that `if (a) return b;
+// return c;` and a switch of returns are phis like any others;
+// `returnsApart` gives the jumps to it their own returns again when the
+// passes are done.
+const ir = @import("../ir.mlx")
+const ops = @import("../ops.mlx")
+const cfg = @import("../cfg.mlx")
+
+const NONE32: u32 = 0xFFFFFFFF
+// Phis at the target of an empty block, and what several ways into it
+// may bring once each that it brought once.
+const TARGET_PHIS: u32 = 32
+const COPIES: u32 = 1
+const APART_BLOCKS: u32 = 64
+
+// The blocks the entry does not reach, out of the function: their edges
+// leave the phis of the blocks that stay. How many went.
+pub fn unreachable(f: *ir.Func) -> u32 {
+    f.*.valid &= ~ir.A_RPO
+    cfg.rpo(f)
+    var gone: u32 = 0
+    var b: u32 = 0
+    while b < f.*.blockCount {
+        const blk = &f.*.blocks[b]
+        if blk.*.flags & ir.B_DEAD == 0 && blk.*.rpo == NONE32 {
+            const count = ir.succCount(f, b)
+            var index: u32 = 0
+            while index < count {
+                const to = ir.succ(f, b, index)
+                if f.*.blocks[to].rpo != NONE32 { cfg.removeEdge(f, b, index) }
+                index += 1
+            }
+            gone += 1
+        }
+        b += 1
+    }
+    if gone == 0 { return 0 }
+    b = 0
+    while b < f.*.blockCount {
+        const blk = &f.*.blocks[b]
+        if blk.*.flags & ir.B_DEAD == 0 && blk.*.rpo == NONE32 {
+            var at = blk.*.first
+            while at != NONE32 {
+                const next = f.*.nodes[at].next
+                f.*.nodes[at].block = NONE32
+                f.*.nodes[at].prev = NONE32
+                f.*.nodes[at].next = NONE32
+                at = next
+            }
+            blk.*.first = NONE32
+            blk.*.last = NONE32
+            blk.*.predCount = 0
+            blk.*.flags |= ir.B_DEAD
+        }
+        b += 1
+    }
+    f.*.valid = 0
+    return gone
+}
+
+// Block b into its only predecessor a (which ends in a jump to it).
+fn join(f: *ir.Func, a: u32, b: u32) -> void {
+    // A phi of one edge is its operand.
+    var at = f.*.blocks[b].first
+    while at != NONE32 && f.*.nodes[at].op == ops.PHI {
+        const next = f.*.nodes[at].next
+        const value = ir.phiArg(f, at, 0)
+        ir.unlink(f, at)
+        ir.forward(f, at, value)
+        at = next
+    }
+    ir.unlink(f, f.*.blocks[a].last)
+    // The successors' edges are now a's.
+    const count = ir.succCount(f, b)
+    var index: u32 = 0
+    while index < count {
+        const to = ir.succ(f, b, index)
+        const k = ir.findPred(f, to, b, index)
+        f.*.edges[f.*.blocks[to].preds + k * 2] = a
+        index += 1
+    }
+    at = f.*.blocks[b].first
+    while at != NONE32 {
+        const next = f.*.nodes[at].next
+        f.*.nodes[at].block = a
+        at = next
+    }
+    const head = f.*.blocks[b].first
+    if head != NONE32 {
+        const tail = f.*.blocks[a].last
+        if tail == NONE32 { f.*.blocks[a].first = head } else { f.*.nodes[tail].next = head }
+        f.*.nodes[head].prev = tail
+        f.*.blocks[a].last = f.*.blocks[b].last
+    }
+    f.*.blocks[b].first = NONE32
+    f.*.blocks[b].last = NONE32
+    f.*.blocks[b].predCount = 0
+    f.*.blocks[b].flags |= ir.B_DEAD
+}
+
+// Whether every phi of block b has the same operand for its edges j and
+// k.
+fn agree(f: *ir.Func, b: u32, j: u32, k: u32) -> bool {
+    if j == NONE32 || k == NONE32 { return false }
+    var at = f.*.blocks[b].first
+    while at != NONE32 && f.*.nodes[at].op == ops.PHI {
+        if ir.resolve(f, ir.phiArg(f, at, j)) != ir.resolve(f, ir.phiArg(f, at, k)) { return false }
+        at = f.*.nodes[at].next
+    }
+    return true
+}
+
+const Empty = struct {
+    f: *ir.Func
+    // How many operands name each node; none counted yet while `known`
+    // is false.
+    readers: [*]u32
+    known: bool
+    values: [*]u32
+}
+
+fn countReaders(e: *Empty) -> void {
+    const f = e.*.f
+    unsafe { e.*.readers = @ptrCast([*]u32, ir.alloc(f.*.session, @intCast(usize, f.*.nodeCount) * 4, 4)) }
+    var id: u32 = 0
+    while id < f.*.nodeCount {
+        e.*.readers[id] = 0
+        id += 1
+    }
+    var b: u32 = 0
+    while b < f.*.blockCount {
+        var at = if f.*.blocks[b].flags & ir.B_DEAD != 0 { NONE32 } else { f.*.blocks[b].first }
+        while at != NONE32 {
+            const count = ir.valueCount(f, at)
+            var k: u32 = 0
+            while k < count {
+                const v = ir.value(f, at, k)
+                if v != NONE32 { e.*.readers[ir.resolve(f, v)] += 1 }
+                k += 1
+            }
+            at = f.*.nodes[at].next
+        }
+        b += 1
+    }
+    e.*.known = true
+}
+
+// Whether a way into the block comes from behind it (a loop's header).
+fn isHeader(f: *ir.Func, b: u32) -> bool {
+    var k: u32 = 0
+    while k < f.*.blocks[b].predCount {
+        const p = ir.predBlock(f, b, k)
+        if f.*.blocks[p].rpo != NONE32 && f.*.blocks[p].rpo >= f.*.blocks[b].rpo { return true }
+        k += 1
+    }
+    return false
+}
+
+// Block b, when it does nothing, passed by. The number of ways that now
+// lead past it.
+fn passOne(e: *Empty, b: u32) -> u32 {
+    const f = e.*.f
+    const blk = &f.*.blocks[b]
+    if b == f.*.entry || blk.*.flags & (ir.B_DEAD | ir.B_COLD) != 0 || blk.*.predCount == 0 || f.*.nodes[blk.*.last].op != ops.BR { return 0 }
+    var phis: u32 = 0
+    var at = blk.*.first
+    while at != blk.*.last {
+        const op = f.*.nodes[at].op
+        if op == ops.PHI { phis += 1 } else if op != ops.CONST { return 0 }
+        at = f.*.nodes[at].next
+    }
+    const to = f.*.nodes[blk.*.last].a
+    if to == b || to == f.*.entry || f.*.blocks[to].predCount < 2 || isHeader(f, b) || isHeader(f, to) { return 0 }
+    // What the target's phis have from here: this block's phis, or what
+    // was there before.
+    const mine = ir.findPred(f, to, b, 0)
+    if mine == NONE32 { return 0 }
+    var count: u32 = 0
+    var fixed: u32 = 0
+    at = f.*.blocks[to].first
+    while at != NONE32 && f.*.nodes[at].op == ops.PHI {
+        if count == TARGET_PHIS { return 0 }
+        const v = ir.resolve(f, ir.phiArg(f, at, mine))
+        if f.*.nodes[v].op != ops.PHI || f.*.nodes[v].block != b { fixed += 1 }
+        count += 1
+        at = f.*.nodes[at].next
+    }
+    if (blk.*.predCount - 1) * fixed > COPIES { return 0 }
+    if phis != 0 {
+        if !e.*.known { countReaders(e) }
+        var phi = blk.*.first
+        while phi != blk.*.last {
+            if f.*.nodes[phi].op == ops.PHI {
+                var named: u32 = 0
+                at = f.*.blocks[to].first
+                while at != NONE32 && f.*.nodes[at].op == ops.PHI {
+                    if ir.resolve(f, ir.phiArg(f, at, mine)) == phi { named += 1 }
+                    at = f.*.nodes[at].next
+                }
+                if named != e.*.readers[phi] { return 0 }
+            }
+            phi = f.*.nodes[phi].next
+        }
+    }
+    // (Constants serve every way: to the end of the entry.)
+    const before = f.*.blocks[f.*.entry].last
+    at = blk.*.first
+    while at != blk.*.last {
+        const next = f.*.nodes[at].next
+        if f.*.nodes[at].op == ops.CONST {
+            ir.unlink(f, at)
+            ir.insert(f, f.*.entry, before, at)
+        }
+        at = next
+    }
+    var passed: u32 = 0
+    var k: u32 = 0
+    while k < blk.*.predCount {
+        const from = ir.predBlock(f, b, k)
+        const index = ir.predIndex(f, b, k)
+        // The values this way brings.
+        var j: u32 = 0
+        at = f.*.blocks[to].first
+        while j < count {
+            const v = ir.resolve(f, ir.phiArg(f, at, mine))
+            e.*.values[j] = if f.*.nodes[v].op == ops.PHI && f.*.nodes[v].block == b { ir.resolve(f, ir.phiArg(f, v, k)) } else { v }
+            j += 1
+            at = f.*.nodes[at].next
+        }
+        // A way the block before already has to the target.
+        var differs = false
+        var other: u32 = NONE32
+        const ways = f.*.blocks[to].predCount
+        var w: u32 = 0
+        // (A jump table's way that brings something keeps its block.)
+        if count != 0 && f.*.nodes[f.*.blocks[from].last].op == ops.SWITCH { differs = true }
+        while w < ways && !differs {
+            if ir.predBlock(f, to, w) == from {
+                other = ir.predIndex(f, to, w)
+                j = 0
+                at = f.*.blocks[to].first
+                while j < count {
+                    if ir.resolve(f, ir.phiArg(f, at, w)) != e.*.values[j] { differs = true }
+                    j += 1
+                    at = f.*.nodes[at].next
+                }
+            }
+            w += 1
+        }
+        if differs {
+            k += 1
+            continue
+        }
+        if e.*.known {
+            // (The phis' operands of this way leave with it.)
+            at = blk.*.first
+            while at != blk.*.last {
+                e.*.readers[ir.resolve(f, ir.phiArg(f, at, k))] -= 1
+                at = f.*.nodes[at].next
+            }
+        }
+        if other != NONE32 && f.*.nodes[f.*.blocks[from].last].op == ops.BRIF {
+            if e.*.known { e.*.readers[ir.resolve(f, f.*.nodes[f.*.blocks[from].last].a)] -= 1 }
+            cfg.foldBranch(f, from, other)
+        } else {
+            const added = cfg.redirect(f, from, index, to)
+            j = 0
+            at = f.*.blocks[to].first
+            while j < count {
+                ir.setPhiArg(f, at, added, e.*.values[j])
+                if e.*.known { e.*.readers[e.*.values[j]] += 1 }
+                j += 1
+                at = f.*.nodes[at].next
+            }
+        }
+        passed += 1
+    }
+    if passed != 0 && blk.*.predCount == 0 {
+        if e.*.known {
+            at = f.*.blocks[to].first
+            while at != NONE32 && f.*.nodes[at].op == ops.PHI {
+                e.*.readers[ir.resolve(f, ir.phiArg(f, at, mine))] -= 1
+                at = f.*.nodes[at].next
+            }
+        }
+        cfg.removeEdge(f, b, 0)
+    }
+    return passed
+}
+
+// (Not one that returns more words than two: they stand before it.)
+fn endsInReturn(f: *ir.Func, b: u32) -> bool {
+    return f.*.blocks[b].flags & ir.B_DEAD == 0 && f.*.blocks[b].rpo != NONE32 && f.*.nodes[f.*.blocks[b].last].op == ops.RET && !ir.returnsWords(f, b)
+}
+
+// Whether block b is phis and the return of them alone.
+fn isReturn(f: *ir.Func, b: u32) -> bool {
+    var at = f.*.blocks[b].first
+    var phis: u32 = 0
+    while at != f.*.blocks[b].last {
+        if f.*.nodes[at].op != ops.PHI { return false }
+        phis += 1
+        at = f.*.nodes[at].next
+    }
+    const n = &f.*.nodes[at]
+    var values: u32 = 0
+    if n.*.a != NONE32 { values += 1 }
+    if n.*.b != NONE32 { values += 1 }
+    return phis == values && (n.*.a == NONE32 || (f.*.nodes[ir.resolve(f, n.*.a)].op == ops.PHI && f.*.nodes[ir.resolve(f, n.*.a)].block == b)) && (n.*.b == NONE32 || (f.*.nodes[ir.resolve(f, n.*.b)].op == ops.PHI && f.*.nodes[ir.resolve(f, n.*.b)].block == b && ir.resolve(f, n.*.b) != ir.resolve(f, n.*.a)))
+}
+
+// The function's returns made one. (Func.rpo is there.)
+fn oneReturn(f: *ir.Func) -> u32 {
+    var count: u32 = 0
+    var into: u32 = NONE32
+    var first: u32 = NONE32
+    var k: u32 = 0
+    while k < f.*.rpoCount {
+        const b = f.*.rpoOrder[k]
+        k += 1
+        if !endsInReturn(f, b) { continue }
+        const n = &f.*.nodes[f.*.blocks[b].last]
+        if first == NONE32 {
+            first = b
+        } else {
+            // (All return the same kinds of values.)
+            const m = &f.*.nodes[f.*.blocks[first].last]
+            if (n.*.a == NONE32) != (m.*.a == NONE32) || (n.*.b == NONE32) != (m.*.b == NONE32) { return 0 }
+            if n.*.a != NONE32 && f.*.nodes[ir.resolve(f, n.*.a)].ty != f.*.nodes[ir.resolve(f, m.*.a)].ty { return 0 }
+            if n.*.b != NONE32 && f.*.nodes[ir.resolve(f, n.*.b)].ty != f.*.nodes[ir.resolve(f, m.*.b)].ty { return 0 }
+        }
+        if into == NONE32 && b != f.*.entry && isReturn(f, b) { into = b }
+        count += 1
+    }
+    if count < 2 { return 0 }
+    const order = f.*.rpoOrder
+    const total = f.*.rpoCount
+    var phi_a: u32 = NONE32
+    var phi_b: u32 = NONE32
+    if into == NONE32 {
+        const m = &f.*.nodes[f.*.blocks[first].last]
+        const ty_a = if m.*.a == NONE32 { ops.T_NONE } else { f.*.nodes[ir.resolve(f, m.*.a)].ty }
+        const ty_b = if m.*.b == NONE32 { ops.T_NONE } else { f.*.nodes[ir.resolve(f, m.*.b)].ty }
+        const source = f.*.sources[f.*.blocks[first].last]
+        into = ir.newBlock(f)
+        if ty_b != ops.T_NONE { phi_b = ir.addPhi(f, into, ty_b) }
+        if ty_a != ops.T_NONE { phi_a = ir.addPhi(f, into, ty_a) }
+        const end = ir.add(f, into, NONE32, ops.RET, ops.T_NONE, phi_a, phi_b, NONE32)
+        f.*.sources[end] = source
+    } else {
+        const n = &f.*.nodes[f.*.blocks[into].last]
+        if n.*.a != NONE32 { phi_a = ir.resolve(f, n.*.a) }
+        if n.*.b != NONE32 { phi_b = ir.resolve(f, n.*.b) }
+    }
+    k = 0
+    while k < total {
+        const b = order[k]
+        k += 1
+        if b == into || !endsInReturn(f, b) { continue }
+        const last = f.*.blocks[b].last
+        const a = f.*.nodes[last].a
+        const second = f.*.nodes[last].b
+        f.*.nodes[last].op = ops.BR
+        f.*.nodes[last].a = into
+        f.*.nodes[last].b = NONE32
+        const edge = ir.addPred(f, into, b, 0)
+        var at = f.*.blocks[into].first
+        while at != NONE32 && f.*.nodes[at].op == ops.PHI {
+            ir.setPhiArg(f, at, edge, if at == phi_b { ir.resolve(f, second) } else { ir.resolve(f, a) })
+            at = f.*.nodes[at].next
+        }
+    }
+    f.*.valid = 0
+    return count
+}
+
+// The jumps to the one return become returns of what they bring: a jump
+// costs what a return does. Not in a function that calls, where a return
+// is the registers taken back as well.
+pub fn returnsApart(f: *ir.Func) -> void {
+    if f.*.blockCount > APART_BLOCKS { return }
+    var id: u32 = 0
+    while id < f.*.nodeCount {
+        if f.*.nodes[id].op == ops.CALL && f.*.nodes[id].block != NONE32 { return }
+        id += 1
+    }
+    f.*.valid = 0
+    cfg.rpo(f)
+    var b: u32 = NONE32
+    var k: u32 = 0
+    while k < f.*.rpoCount {
+        if endsInReturn(f, f.*.rpoOrder[k]) { b = f.*.rpoOrder[k] }
+        k += 1
+    }
+    if b == NONE32 || b == f.*.entry || !isReturn(f, b) { return }
+    k = 0
+    while k < f.*.blocks[b].predCount && f.*.blocks[b].predCount > 1 {
+        const from = ir.predBlock(f, b, k)
+        const jump = f.*.blocks[from].last
+        if f.*.nodes[jump].op != ops.BR || from == b {
+            k += 1
+            continue
+        }
+        const end = &f.*.nodes[f.*.blocks[b].last]
+        const a = if end.*.a == NONE32 { NONE32 } else { ir.resolve(f, ir.phiArg(f, ir.resolve(f, end.*.a), k)) }
+        const second = if end.*.b == NONE32 { NONE32 } else { ir.resolve(f, ir.phiArg(f, ir.resolve(f, end.*.b), k)) }
+        ir.removePred(f, b, k)
+        f.*.nodes[jump].op = ops.RET
+        f.*.nodes[jump].a = a
+        f.*.nodes[jump].b = second
+    }
+    f.*.valid = 0
+}
+
+// The blocks that do nothing, from the last to the first (a chain of
+// them goes at once).
+fn passEmpty(f: *ir.Func) -> u32 {
+    f.*.valid = 0
+    cfg.rpo(f)
+    var passed = oneReturn(f)
+    if passed != 0 { cfg.rpo(f) }
+    var state: Empty = undefined
+    const e = &state
+    e.*.f = f
+    e.*.known = false
+    unsafe { e.*.values = @ptrCast([*]u32, ir.alloc(f.*.session, @intCast(usize, TARGET_PHIS) * 4, 4)) }
+    const order = f.*.rpoOrder
+    var k = f.*.rpoCount
+    while k > 0 {
+        k -= 1
+        passed += passOne(e, order[k])
+    }
+    return passed
+}
+
+// Where block x, one way of the branch at the end of block b, leads
+// when it does nothing and only b goes there; else NONE32.
+fn emptyWay(f: *ir.Func, b: u32, x: u32) -> u32 {
+    const blk = &f.*.blocks[x]
+    if blk.*.predCount != 1 || ir.predBlock(f, x, 0) != b || blk.*.first != blk.*.last || f.*.nodes[blk.*.last].op != ops.BR { return NONE32 }
+    return f.*.nodes[blk.*.last].a
+}
+
+// Whether both ways of the branch at the end of block b do nothing and
+// meet where no phi tells them apart: nothing asks what it decides.
+fn undecided(f: *ir.Func, b: u32) -> bool {
+    const n = &f.*.nodes[f.*.blocks[b].last]
+    const yes = emptyWay(f, b, n.*.b)
+    const no = emptyWay(f, b, n.*.c)
+    if yes == NONE32 && no == NONE32 { return false }
+    const meet = if yes != NONE32 { yes } else { no }
+    if (yes != NONE32 && no != NONE32 && yes != no) || (yes == NONE32 && n.*.b != meet) || (no == NONE32 && n.*.c != meet) || meet == b { return false }
+    const from_yes = if yes != NONE32 { ir.findPred(f, meet, n.*.b, 0) } else { ir.findPred(f, meet, b, 0) }
+    const from_no = if no != NONE32 { ir.findPred(f, meet, n.*.c, 0) } else { ir.findPred(f, meet, b, 1) }
+    if from_yes == NONE32 || from_no == NONE32 { return false }
+    var at = f.*.blocks[meet].first
+    while at != NONE32 && f.*.nodes[at].op == ops.PHI {
+        if ir.resolve(f, ir.phiArg(f, at, from_yes)) != ir.resolve(f, ir.phiArg(f, at, from_no)) { return false }
+        at = f.*.nodes[at].next
+    }
+    return true
+}
+
+pub fn run(f: *ir.Func) -> u32 {
+    var changes: u32 = unreachable(f)
+    var forwarded = false
+    var again = true
+    while again {
+        again = false
+        var b: u32 = 0
+        while b < f.*.blockCount {
+            if f.*.blocks[b].flags & ir.B_DEAD == 0 {
+                const t = f.*.blocks[b].last
+                const n = &f.*.nodes[t]
+                if n.*.op == ops.BRIF {
+                    const condition = ir.resolve(f, n.*.a)
+                    if n.*.b == n.*.c {
+                        // Both arms at one block: which is taken says
+                        // nothing where no phi tells them apart.
+                        if agree(f, n.*.b, ir.findPred(f, n.*.b, b, 0), ir.findPred(f, n.*.b, b, 1)) {
+                            cfg.foldBranch(f, b, 0)
+                            changes += 1
+                            again = true
+                        }
+                    } else if f.*.nodes[condition].op == ops.CONST {
+                        cfg.foldBranch(f, b, if ir.constBits(f, condition) != 0 { 0 } else { 1 })
+                        changes += 1
+                        again = true
+                    } else if undecided(f, b) {
+                        cfg.foldBranch(f, b, if emptyWay(f, b, n.*.b) == NONE32 { 1 } else { 0 })
+                        changes += 1
+                        again = true
+                    }
+                }
+                if f.*.nodes[f.*.blocks[b].last].op == ops.BR {
+                    const to = f.*.nodes[f.*.blocks[b].last].a
+                    if to != b && to != f.*.entry && f.*.blocks[to].predCount == 1 {
+                        join(f, b, to)
+                        forwarded = true
+                        changes += 1
+                        again = true
+                        // (The same block again: it may now end in the
+                        // next jump.)
+                        continue
+                    }
+                }
+            }
+            b += 1
+        }
+        if again { changes += unreachable(f) }
+        if !again {
+            if forwarded { ir.sweep(f) }
+            forwarded = false
+            const passed = passEmpty(f)
+            if passed != 0 {
+                changes += passed + unreachable(f)
+                again = true
+            }
+        }
+    }
+    if changes != 0 { f.*.valid = 0 }
+    return changes
+}

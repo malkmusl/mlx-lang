@@ -19,7 +19,7 @@ pub fn lower(builder: anytype, node_idx: Node.Index) std.mem.Allocator.Error!?In
     if (expression != null and !is_error_value and !is_error_union and isMemoryAggregate(builder, return_type) and hasCleanups(builder)) {
         expression = try builder.emitInst(.{ .opcode = .aggregate_copy, .type_id = return_type, .data = .{ .aggregate_copy = expression.? } });
     }
-    try builder.emitCleanups(0, is_error_value);
+    if (is_error_union) try builder.emitReturnedUnionCleanups(expression.?) else try builder.emitCleanups(0, is_error_value);
     if (is_error_value) {
         _ = try builder.emitInst(.{ .opcode = .ret_error, .type_id = return_type, .data = .{ .ret_error = expression.? } });
     } else if (is_error_union and isSliceErrorUnion(builder, return_type)) {

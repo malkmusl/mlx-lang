@@ -20,8 +20,8 @@
 # them (a reply nobody asked for needs only its rules). umbra takes the
 # answer of the connection that owns org.mlx.Login alone: still locked.
 #
-# A locker that dies: a stand-in (tools/session-lock-test --die) locks
-# and ends without unlocking. The session stays locked, no key opens it,
+# A locker that dies: umbra, holding the session, is killed by the root
+# shell. The session stays locked, no key opens it (nor the password),
 # and the lock hotkey, the one that still works then, starts umbra again
 # (there is no other terminal to start one from); the right password
 # brings the desktop back.
@@ -104,7 +104,6 @@ mkdir -p "$work/bin" "$work/services" "$work/caller"
 # Another user's program that answers "true" in the login service's place,
 # and a locker that dies without unlocking.
 "$compiler" --quiet $brix tools/lock-login-test/forger.mlx -o "$work/forger"
-"$compiler" --quiet $brix tools/session-lock-test/main.mlx -o "$work/lock-test"
 keymap=()
 if [[ -f /usr/share/X11/xkb/rules/evdev ]]; then
     "$compiler" --quiet projects/brix/tools/keymap/main.mlx -o "$work/brix-keymap"
@@ -135,7 +134,7 @@ for service in "$work"/services/*.service; do entries+=("settings/init/services/
     "flux=$work/flux" "impulse=$work/impulse" "impulsectl=$work/impulsectl" "ignition=$work/ignition" \
     "kepler=$work/kepler" "vector=$work/vector" "launch=$work/launch" "orbit=$work/orbit" "horizon=$work/horizon" \
     "synapse=$work/synapse" "sentinel=$work/sentinel" "aurora=$work/aurora" "umbra=$work/umbra" \
-    "check/umbra=$work/caller/umbra" "check/forger=$work/forger" "check/lock-test=$work/lock-test" \
+    "check/umbra=$work/caller/umbra" "check/forger=$work/forger" \
     "settings/users=projects/brix/settings/users" "settings/groups=projects/brix/settings/groups" "settings/shadow=$work/shadow" \
     "share/wayland-sessions/brix.desktop=projects/brix/settings/share/wayland-sessions/brix.desktop" \
     "share/apps/Vector.app/app.ini=projects/desktop/apps/Vector.app/app.ini" \
@@ -313,6 +312,24 @@ echo "ok   Super+L starts umbra (process_spawn); it locks the session: the compo
 screen_until "$work/locked.ppm" '(( flat > 990 && accent > 9000 && red == 0 ))' || fail "the lock card is not on the display ($flat per mille of the screen around it flat, $accent accent pixels in its button, $red red)"
 echo "ok   the lock card is on the display: the desktop is hidden behind its blurred backdrop ($flat per mille smooth), the Unlock button is there ($accent accent pixels)"
 
+# umbra dies while it holds the session (killed; only the system's own
+# umbra may lock, so no stand-in can: the compositor's log names its
+# process). The session stays locked and no key opens it; the lock hotkey
+# starts umbra again, and all that follows is with that one.
+locker=$(sed -n 's/^rights: umbra (process \([0-9]*\)) has lock$/\1/p' "$work/session.log" | to_end head -n 1)
+[[ -n "$locker" ]] || fail "the session compositor's log does not name umbra's process"
+printf 'kill -KILL %s\r' "$locker" >&3
+wait_log 'lock: the locker went without unlocking; the session stays locked'
+type_line "$right"
+sleep 1
+session_log
+(( $(logged 'lock: unlocked') == 0 && $(logged 'launch: umbra') == 1 )) || fail "with its locker gone the session did not stay locked, or a key that is not the lock hotkey started something"
+monitor "sendkey meta_l-l"
+wait_log 'launch: umbra' 2
+wait_log 'umbra: locked' 2
+screen_until "$work/relocked.ppm" '(( flat > 990 && accent > 9000 && red == 0 ))' || fail "the lock card is not back after the lock hotkey ($flat per mille of the screen around it flat, $accent accent pixels in its button, $red red)"
+echo "ok   a locker that dies without unlocking leaves the session locked, no key opens it, and the lock hotkey starts umbra again"
+
 # A wrong password, while another user's program on the bus answers
 # "true" in the login service's place (it waits for umbra's connection,
 # which comes with the first password, and ends once it has answered it;
@@ -355,32 +372,6 @@ printf '/system/check/umbra 1000 brix\r' >&3
 wait_for 'caller 1000: allowed$'
 wait_for 'login: unlock allowed$' 2
 echo "ok   sentinel unlocks only for the person who holds the seat: the right password from another user (the kernel's word, through the bus) is refused, from brix allowed"
-
-# A locker that dies while it holds the session: a stand-in that locks
-# and ends two seconds later without unlocking, started by the root shell
-# on the session's display (the session's log names it). The session
-# stays locked and no key opens it; the lock hotkey starts umbra again,
-# and the right password brings the desktop back.
-display=$(sed -n 's/^listening on \(.*\)$/\1/p' "$work/session.log" | to_end head -n 1)
-runtime=$(sed -n "s|^display: told in \(.*\)/$display\.display\$|\1|p" "$work/session.log" | to_end head -n 1)
-[[ -n "$display" && -n "$runtime" ]] || fail "the session compositor's log does not name its display"
-printf 'XDG_RUNTIME_DIR=%s WAYLAND_DISPLAY=%s /system/check/lock-test --die\r' "$runtime" "$display" >&3
-wait_for 'lock-test: locked$'
-wait_log 'lock: locked' 2
-wait_log 'lock: the locker went without unlocking; the session stays locked'
-type_line "$right"
-sleep 1
-session_log
-(( $(logged 'lock: unlocked') == 1 && $(logged 'launch: umbra') == 1 )) || fail "with its locker gone the session did not stay locked, or a key that is not the lock hotkey started something"
-monitor "sendkey meta_l-l"
-wait_log 'launch: umbra' 2
-wait_log 'umbra: locked' 2
-screen_until "$work/relocked.ppm" '(( flat > 990 && accent > 9000 ))' || fail "the lock card is not back after the lock hotkey ($flat per mille of the screen around it flat, $accent accent pixels in its button)"
-type_line "$right"
-wait_for 'login: unlock allowed$' 3
-wait_log 'lock: unlocked' 2
-screen_until "$work/again.ppm" '(( bar > 40 && same > 950 ))' "$work/desktop.ppm" || fail "the desktop is not back after the second lock ($same per mille of the screen as before the lock)"
-echo "ok   a locker that dies without unlocking leaves the session locked; the lock hotkey starts umbra again and the right password brings the desktop back ($same per mille)"
 
 # Neither password reached the serial line: not the kernel's, the bus's
 # or sentinel's log, nor the session compositor's (kepler and umbra),

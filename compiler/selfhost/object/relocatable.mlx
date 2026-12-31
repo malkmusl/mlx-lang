@@ -14,11 +14,34 @@
 // data), R_X86_64_PC32 and R_X86_64_PLT32 (a rip-relative reference, a
 // call), R_X86_64_GOTPCREL and its relaxable forms (the address of a
 // symbol read from a GOT slot).
+//
+// An object may be divided: every function, variable, table and literal
+// in it is a part of its own, which the linker places alone, shares or
+// leaves out (link_parts.mlx). Then
+//
+//   - a part is a defined FUNC or OBJECT symbol with its size: no two of
+//     them overlap, but several may have the same place and size (names
+//     of one part). What is in no part is padding. A symbol of size 0
+//     inside a part is a label of it;
+//   - st_other of a part's symbol holds, above the visibility, LITERAL
+//     (its address is nobody's to compare: equal ones may be one) and
+//     from ALIGNMENT_SHIFT on the logarithm of the part's alignment;
+//   - what refers to another part is a relocation by a symbol of that
+//     part, never by a section's (thread-local data's excepted), its
+//     addend counted from the symbol;
+//   - the section `.mlx_parts`, not loaded, says all this: the version
+//     (PARTS_VERSION), then the numbers (in the symbol table) of the
+//     symbols whose parts stay whoever refers to them, a u32 each.
+//
+// (divide, addPart and keep make one; write() puts a divided
+// object's relocations in the order of their places, which the linker
+// wants.)
 const allocator_module = @import("../../../std/bootstrap/allocator.mlx")
 const mem = @import("../../../std/bootstrap/mem.mlx")
 const vector = @import("../../../std/bootstrap/vector.mlx")
 const elf = @import("../../../std/bootstrap/elf.mlx")
 const link_output = @import("./link_output.mlx")
+const record_sort = @import("./record_sort.mlx")
 
 pub const Allocator = allocator_module.Allocator
 
@@ -39,6 +62,9 @@ pub const TDATA: u8 = 5
 // (.preinit_array): read from other compilers' objects, never written.
 pub const FINI: u8 = 6
 pub const PREINIT: u8 = 7
+// Data nobody writes (.rodata): literals, vtables, tables and constants
+// with a constant value. The linker puts them where a write is a crash.
+pub const CONSTANT: u8 = 8
 // The priority of an INIT, FINI or PREINIT section without one
 // (.init_array.NNNNN has NNNNN): after all those with one.
 pub const NO_PRIORITY: usize = 65535
@@ -54,6 +80,11 @@ pub const OBJECT: u8 = 1
 pub const FUNC: u8 = 2
 pub const SECTION: u8 = 3
 pub const TLS: u8 = 6
+
+// In a divided object's st_other (above).
+pub const LITERAL: u8 = 4
+pub const ALIGNMENT_SHIFT: u8 = 3
+pub const PARTS_VERSION: usize = 1
 
 // Relocation kinds (R_X86_64_*).
 pub const R_64: u8 = 1
@@ -98,6 +129,8 @@ pub const Symbol = struct {
     // zero-data section is its own, and the linker merges it with the
     // name's other definitions.
     common: bool
+    // st_other: the visibility, and what a divided object says of a part.
+    other: u8
 }
 
 pub const Relocation = struct {
@@ -115,6 +148,10 @@ pub const Object = struct {
     sections: *vector.Vector
     symbols: *vector.Vector
     relocations: *vector.Vector
+    // Whether it is divided into parts, and the symbols (their indexes, a
+    // word each) whose parts stay whoever refers to them.
+    divided: bool
+    kept: *vector.Vector
 }
 
 pub fn hashName(pointer: [*]const u8, length: usize) -> usize {
@@ -143,6 +180,8 @@ pub fn initAt(object: *Object, allocator: Allocator, path: [*]const u8, path_len
     object.*.sections = newVector(allocator, @sizeOf(Section), @alignOf(Section), 8)
     object.*.symbols = newVector(allocator, @sizeOf(Symbol), @alignOf(Symbol), 64)
     object.*.relocations = newVector(allocator, @sizeOf(Relocation), @alignOf(Relocation), 64)
+    object.*.divided = false
+    object.*.kept = newVector(allocator, 8, 8, 4)
 }
 
 pub fn sectionCount(object: *Object) -> usize { return object.*.sections.*.length }
@@ -170,9 +209,36 @@ pub fn addSection(object: *Object, kind: u8, bytes: [*]const u8, length: usize, 
 
 // Adds a symbol; its index.
 pub fn addSymbol(object: *Object, name: [*]const u8, name_length: usize, binding: u8, kind: u8, section: usize, value: usize, size: usize) -> usize {
-    const symbol = Symbol.{ .namePointer = name, .nameLength = name_length, .nameHash = hashName(name, name_length), .binding = binding, .kind = kind, .section = section, .value = value, .size = size, .common = false }
+    const symbol = Symbol.{ .namePointer = name, .nameLength = name_length, .nameHash = hashName(name, name_length), .binding = binding, .kind = kind, .section = section, .value = value, .size = size, .common = false, .other = 0 }
     unsafe { const appended = vector.Vector.appendAt(object.*.symbols, @ptrCast([*]const u8, &symbol)) }
     return object.*.symbols.*.length - 1
+}
+
+// Says that the object is divided into parts: every function and variable
+// of it is added with addPart.
+pub fn divide(object: *Object) -> void { object.*.divided = true }
+
+// Adds a part of a divided object, `size` bytes (not 0) from `value` on
+// of `section`, whose symbol it is; its index. `alignment` is the part's
+// own (a power of two), `literal` whether an equal one may take its place.
+// (Another name of the same part: the same again.)
+pub fn addPart(object: *Object, name: [*]const u8, name_length: usize, binding: u8, kind: u8, section: usize, value: usize, size: usize, alignment: usize, literal: bool) -> usize {
+    const index = addSymbol(object, name, name_length, binding, kind, section, value, size)
+    var bits: u8 = 0
+    while bits < 30 && alignment >> @intCast(u6, bits) > 1 { bits += 1 }
+    symbolAt(object, index).*.other = (bits << ALIGNMENT_SHIFT) | (if literal { LITERAL } else { 0 })
+    return index
+}
+
+// The part of the symbol `symbol` stays, whoever refers to it.
+pub fn keep(object: *Object, symbol: usize) -> void {
+    unsafe { const appended = vector.Vector.appendAt(object.*.kept, @ptrCast([*]const u8, &symbol)) }
+}
+
+pub fn keptCount(object: *Object) -> usize { return object.*.kept.*.length }
+
+pub fn keptAt(object: *Object, index: usize) -> usize {
+    unsafe { return @ptrCast(*usize, vector.Vector.at(object.*.kept.*, index)).* }
 }
 
 pub fn addRelocation(object: *Object, section: usize, offset: usize, kind: u8, symbol: usize, addend: i64) -> void {
@@ -222,6 +288,10 @@ const RELA_SIZE: usize = 24
 // (.tdata after them, when there is thread-local data)
 const SHSTRTAB: []const u8 = "|.text|.rela.text|.data|.rela.data|.bss|.init_array|.rela.init_array|.symtab|.strtab|.shstrtab|"
 const TDATA_NAME: []const u8 = ".tdata|"
+// (After it, when there are any.)
+const CONSTANT_NAMES: []const u8 = ".rodata|.rela.rodata|"
+const CONSTANT_NAME_LENGTH: usize = 8
+const PARTS_NAME: []const u8 = ".mlx_parts|"
 const NAME_TEXT: u32 = 1
 const NAME_RELA_TEXT: u32 = 7
 const NAME_DATA: u32 = 18
@@ -245,7 +315,6 @@ const SH_SYMTAB: usize = 8
 const SH_STRTAB: usize = 9
 const SH_SHSTRTAB: usize = 10
 const SECTION_HEADERS: usize = 11
-const SH_TDATA: usize = 11
 
 const SHT_PROGBITS: usize = 1
 const SHT_SYMTAB: usize = 2
@@ -270,19 +339,89 @@ const SHN_LORESERVE: usize = 65280
 const SHN_XINDEX: usize = 65535
 const SHT_SYMTAB_SHNDX: usize = 18
 
+// The file's sections that are only there when the object has something
+// for them, after the others (0: not there): their headers' indexes, the
+// section symbols of the first two, their names' places.
+const Extra = struct {
+    count: usize
+    tdata: usize
+    constant: usize
+    parts: usize
+    tdataSymbol: usize
+    constantSymbol: usize
+    tdataName: usize
+    constantName: usize
+    partsName: usize
+    // The names' bytes, SHSTRTAB's with them.
+    names: usize
+}
+
+fn extraOf(tdata: bool, constant: bool, divided: bool) -> Extra {
+    var extra = Extra.{ .count = 0, .tdata = 0, .constant = 0, .parts = 0, .tdataSymbol = 0, .constantSymbol = 0, .tdataName = 0, .constantName = 0, .partsName = 0, .names = SHSTRTAB.length }
+    var symbols: usize = 4
+    if tdata {
+        extra.tdata = SECTION_HEADERS
+        extra.count = 1
+        symbols += 1
+        extra.tdataSymbol = symbols
+        extra.tdataName = extra.names
+        extra.names += TDATA_NAME.length
+    }
+    if constant {
+        extra.constant = SECTION_HEADERS + extra.count
+        extra.count += 2
+        symbols += 1
+        extra.constantSymbol = symbols
+        extra.constantName = extra.names
+        extra.names += CONSTANT_NAMES.length
+    }
+    if divided {
+        extra.parts = SECTION_HEADERS + extra.count
+        extra.count += 1
+        extra.partsName = extra.names
+        extra.names += PARTS_NAME.length
+    }
+    return extra
+}
+
 // The file section a section kind goes to.
-fn headerOfKind(kind: u8) -> usize {
+fn headerOfKind(kind: u8, extra: *const Extra) -> usize {
     if kind == TEXT { return SH_TEXT }
     if kind == DATA { return SH_DATA }
     if kind == BSS { return SH_BSS }
-    if kind == TDATA { return SH_TDATA }
+    if kind == TDATA { return extra.*.tdata }
+    if kind == CONSTANT { return extra.*.constant }
     return SH_INIT
 }
 
-fn relaOfKind(kind: u8) -> usize {
-    if kind == TEXT { return SH_RELA_TEXT }
-    if kind == DATA { return SH_RELA_DATA }
-    return SH_RELA_INIT
+// `text` at `at`, a NUL for every "|"; where it ends.
+fn putNames(buffer: [*]u8, at: usize, text: []const u8) -> usize {
+    var index: usize = 0
+    while index < text.length {
+        buffer[at + index] = if text[index] == 124 { 0 } else { text[index] }
+        index += 1
+    }
+    return at + text.length
+}
+
+// The relocations written so far of one of the file's sections.
+const Records = struct {
+    offset: usize
+    count: usize
+    written: usize
+}
+
+fn recordsOf(kind: u8, text: *Records, data: *Records, init: *Records, constant: *Records) -> ?*Records {
+    if kind == TEXT { return text }
+    if kind == DATA { return data }
+    if kind == INIT { return init }
+    if kind == CONSTANT { return constant }
+    return null
+}
+
+fn placeRecords(records: *Records, at: usize) -> usize {
+    records.*.offset = alignUp(at, 8)
+    return records.*.offset + records.*.count * RELA_SIZE
 }
 
 fn sectionHeader(buffer: [*]u8, index: usize, headers_at: usize, name: u32, kind: usize, flags: usize, offset: usize, size: usize, link: u32, info: u32, alignment: u64, entry_size: u64) -> void {
@@ -299,35 +438,48 @@ fn sectionHeader(buffer: [*]u8, index: usize, headers_at: usize, name: u32, kind
     elf.writeU64(buffer, at + 56, entry_size)
 }
 
-fn writeSymbol(buffer: [*]u8, at: usize, name: u32, binding: u8, kind: u8, section: u16, value: u64, size: u64) -> void {
+fn writeSymbol(buffer: [*]u8, at: usize, name: u32, binding: u8, kind: u8, other: u8, section: u16, value: u64, size: u64) -> void {
     elf.writeU32(buffer, at, name)
     buffer[at + 4] = (binding << 4) | kind
-    buffer[at + 5] = 0
+    buffer[at + 5] = other
     elf.writeU16(buffer, at + 6, section)
     elf.writeU64(buffer, at + 8, value)
     elf.writeU64(buffer, at + 16, size)
 }
 
-// Writes the object to `path`: one file section per kind (the first
-// section of a kind in the object; mlx-cc makes one of each), the symbol
-// table with the locals first (the four section symbols, then the
-// object's local ones), the relocations by section.
+// Writes the object to `path`.
 pub fn write(object: *Object, path: [*]const u8) -> bool {
+    const made = image(object)
+    if made.0 == null { return false }
+    const wrote = writeFile(path, made.0.?, made.1)
+    object.*.allocator.free(made.0.?, made.1, 8)
+    return wrote
+}
+
+// The object's file and its length (null: no memory; else the caller's to
+// free): one file section per kind (the first section of a kind in the
+// object; mlx-cc makes one of each), the symbol table with the locals
+// first (the section symbols, then the object's local ones), the
+// relocations by section, a divided object's in the order of their
+// places.
+pub fn image(object: *Object) -> (?[*]u8, usize) {
     const allocator = object.*.allocator
     const text = sectionOfKind(object, TEXT)
     const data = sectionOfKind(object, DATA)
     const bss = sectionOfKind(object, BSS)
     const init = sectionOfKind(object, INIT)
     const tdata = sectionOfKind(object, TDATA)
-    // (The .tdata section and its section symbol only with thread-local
-    // data: an object without stays as it was.)
-    const sections = if tdata == NONE { SECTION_HEADERS } else { SECTION_HEADERS + 1 }
-    const section_symbols: usize = if tdata == NONE { 4 } else { 5 }
-    // The symbols' order in the table: the section symbols (1 to 4), the
+    const constant = sectionOfKind(object, CONSTANT)
+    // (The sections an object seldom has, and their section symbols, only
+    // when it has them: one without stays as it was.)
+    const extra = extraOf(tdata != NONE, constant != NONE, object.*.divided)
+    const sections = SECTION_HEADERS + extra.count
+    const section_symbols = 4 + (if tdata != NONE { 1 } else { 0 }) + (if constant != NONE { 1 } else { 0 })
+    // The symbols' order in the table: the section symbols (from 1), the
     // locals, then the globals; `table_index` maps the object's symbols.
     const count = object.*.symbols.*.length
     const table_memory = allocator.alloc((count + 1) * 8, 8)
-    if table_memory == null { return false }
+    if table_memory == null { return -> (null, 0) }
     var table_index: [*]usize = undefined
     unsafe { table_index = @ptrCast([*]usize, table_memory.?) }
     var next: usize = section_symbols + 1
@@ -355,28 +507,24 @@ pub fn write(object: *Object, path: [*]const u8) -> bool {
     }
     const symbol_entries = next
     // The relocations of each section.
-    var rela_text: usize = 0
-    var rela_data: usize = 0
-    var rela_init: usize = 0
+    var rela_text = Records.{ .offset = 0, .count = 0, .written = 0 }
+    var rela_data = rela_text
+    var rela_init = rela_text
+    var rela_constant = rela_text
     index = 0
     while index < object.*.relocations.*.length {
-        const relocation = relocationAt(object, index)
-        const kind = sectionAt(object, relocation.*.section).*.kind
-        if kind == TEXT { rela_text += 1 } else if kind == DATA { rela_data += 1 } else if kind == INIT { rela_init += 1 }
+        const records = recordsOf(sectionAt(object, relocationAt(object, index).*.section).*.kind, &rela_text, &rela_data, &rela_init, &rela_constant)
+        if records != null { records.?.*.count += 1 }
         index += 1
     }
     // The layout: the header, the sections' contents, the headers last.
     var at: usize = elf.ELF_HEADER_SIZE
     const text_offset = alignUp(at, 16)
     const text_length = if text == NONE { 0 } else { sectionAt(object, text).*.length }
-    at = text_offset + text_length
-    const rela_text_offset = alignUp(at, 8)
-    at = rela_text_offset + rela_text * RELA_SIZE
+    at = placeRecords(&rela_text, text_offset + text_length)
     const data_offset = alignUp(at, 16)
     const data_length = if data == NONE { 0 } else { sectionAt(object, data).*.length }
-    at = data_offset + data_length
-    const rela_data_offset = alignUp(at, 8)
-    at = rela_data_offset + rela_data * RELA_SIZE
+    at = placeRecords(&rela_data, data_offset + data_length)
     const bss_length = if bss == NONE { 0 } else { sectionAt(object, bss).*.length }
     const init_offset = alignUp(at, 8)
     const init_length = if init == NONE { 0 } else { sectionAt(object, init).*.length }
@@ -384,20 +532,23 @@ pub fn write(object: *Object, path: [*]const u8) -> bool {
     const tdata_align: usize = if tdata == NONE { 1 } else { sectionAt(object, tdata).*.alignment }
     const tdata_offset = alignUp(at, if tdata_align > 8 { tdata_align } else { 8 })
     const tdata_length = if tdata == NONE { 0 } else { sectionAt(object, tdata).*.length }
-    at = tdata_offset + tdata_length
-    const rela_init_offset = alignUp(at, 8)
-    at = rela_init_offset + rela_init * RELA_SIZE
+    at = placeRecords(&rela_init, tdata_offset + tdata_length)
+    const constant_offset = if constant == NONE { at } else { alignUp(at, 16) }
+    const constant_length = if constant == NONE { 0 } else { sectionAt(object, constant).*.length }
+    if constant != NONE { at = placeRecords(&rela_constant, constant_offset + constant_length) }
     const symtab_offset = alignUp(at, 8)
     at = symtab_offset + symbol_entries * SYMBOL_SIZE
+    const parts_offset = at
+    const parts_length = if object.*.divided { 4 + keptCount(object) * 4 } else { 0 }
+    at += parts_length
     const strtab_offset = at
     at = strtab_offset + strtab_size
     const shstrtab_offset = at
-    const shstrtab_length = SHSTRTAB.length + (if tdata == NONE { 0 } else { TDATA_NAME.length })
-    at = shstrtab_offset + shstrtab_length
+    at = shstrtab_offset + extra.names
     const headers_offset = alignUp(at, 8)
     const total = headers_offset + sections * SECTION_HEADER_SIZE
     const memory = allocator.alloc(total, 8)
-    if memory == null { return false }
+    if memory == null { return -> (null, 0) }
     const buffer = memory.?
     mem.zero(buffer, total)
     // The ELF header.
@@ -421,23 +572,16 @@ pub fn write(object: *Object, path: [*]const u8) -> bool {
     if data_length > 0 { mem.copy(pointerAt(buffer, data_offset), sectionAt(object, data).*.bytes, data_length) }
     if init_length > 0 { mem.copy(pointerAt(buffer, init_offset), sectionAt(object, init).*.bytes, init_length) }
     if tdata_length > 0 && @intFromPtr(sectionAt(object, tdata).*.bytes) != 0 { mem.copy(pointerAt(buffer, tdata_offset), sectionAt(object, tdata).*.bytes, tdata_length) }
-    var name_index: usize = 0
-    while name_index < SHSTRTAB.length {
-        buffer[shstrtab_offset + name_index] = if SHSTRTAB[name_index] == 124 { 0 } else { SHSTRTAB[name_index] }
-        name_index += 1
-    }
-    if tdata != NONE {
-        var tdata_index: usize = 0
-        while tdata_index < TDATA_NAME.length {
-            buffer[shstrtab_offset + name_index + tdata_index] = if TDATA_NAME[tdata_index] == 124 { 0 } else { TDATA_NAME[tdata_index] }
-            tdata_index += 1
-        }
-    }
+    if constant_length > 0 { mem.copy(pointerAt(buffer, constant_offset), sectionAt(object, constant).*.bytes, constant_length) }
+    var name_at = putNames(buffer, shstrtab_offset, SHSTRTAB)
+    if tdata != NONE { name_at = putNames(buffer, name_at, TDATA_NAME) }
+    if constant != NONE { name_at = putNames(buffer, name_at, CONSTANT_NAMES) }
+    if object.*.divided { name_at = putNames(buffer, name_at, PARTS_NAME) }
     // The symbols: the section symbols first.
     var section_index: usize = 1
     while section_index <= section_symbols {
-        const file_section: u16 = if section_index == 1 { @intCast(u16, SH_TEXT) } else if section_index == 2 { @intCast(u16, SH_DATA) } else if section_index == 3 { @intCast(u16, SH_BSS) } else if section_index == 4 { @intCast(u16, SH_INIT) } else { @intCast(u16, SH_TDATA) }
-        writeSymbol(buffer, symtab_offset + section_index * SYMBOL_SIZE, 0, LOCAL, SECTION, file_section, 0, 0)
+        const file_section = if section_index == 1 { SH_TEXT } else if section_index == 2 { SH_DATA } else if section_index == 3 { SH_BSS } else if section_index == 4 { SH_INIT } else if section_index == extra.tdataSymbol { extra.tdata } else { extra.constant }
+        writeSymbol(buffer, symtab_offset + section_index * SYMBOL_SIZE, 0, LOCAL, SECTION, 0, @intCast(u16, file_section), 0, 0)
         section_index += 1
     }
     var string_at: usize = 1
@@ -449,67 +593,76 @@ pub fn write(object: *Object, path: [*]const u8) -> bool {
         if symbol.*.section == ABSOLUTE {
             file_section = @intCast(u16, SHN_ABS)
         } else if symbol.*.section != NONE {
-            file_section = @intCast(u16, headerOfKind(sectionAt(object, symbol.*.section).*.kind))
+            file_section = @intCast(u16, headerOfKind(sectionAt(object, symbol.*.section).*.kind, &extra))
         }
-        writeSymbol(buffer, entry, @intCast(u32, string_at), symbol.*.binding, symbol.*.kind, file_section, @intCast(u64, symbol.*.value), @intCast(u64, symbol.*.size))
+        writeSymbol(buffer, entry, @intCast(u32, string_at), symbol.*.binding, symbol.*.kind, symbol.*.other, file_section, @intCast(u64, symbol.*.value), @intCast(u64, symbol.*.size))
         mem.copy(pointerAt(buffer, strtab_offset + string_at), symbol.*.namePointer, symbol.*.nameLength)
         string_at += symbol.*.nameLength + 1
         index += 1
     }
+    // What a divided object says of itself.
+    if object.*.divided {
+        elf.writeU32(buffer, parts_offset, @intCast(u32, PARTS_VERSION))
+        index = 0
+        while index < keptCount(object) {
+            elf.writeU32(buffer, parts_offset + 4 + index * 4, @intCast(u32, table_index[keptAt(object, index)]))
+            index += 1
+        }
+    }
     // The relocations.
-    var text_at: usize = rela_text_offset
-    var data_at: usize = rela_data_offset
-    var init_at: usize = rela_init_offset
     index = 0
     while index < object.*.relocations.*.length {
         const relocation = relocationAt(object, index)
-        const kind = sectionAt(object, relocation.*.section).*.kind
-        var entry: usize = 0
-        if kind == TEXT {
-            entry = text_at
-            text_at += RELA_SIZE
-        } else if kind == DATA {
-            entry = data_at
-            data_at += RELA_SIZE
-        } else if kind == INIT {
-            entry = init_at
-            init_at += RELA_SIZE
-        } else {
-            index += 1
-            continue
-        }
+        index += 1
+        const found = recordsOf(sectionAt(object, relocation.*.section).*.kind, &rela_text, &rela_data, &rela_init, &rela_constant)
+        if found == null { continue }
+        const records = found.?
+        const entry = records.*.offset + records.*.written * RELA_SIZE
+        records.*.written += 1
         // A relocation against a section symbol names the file's section
-        // symbol (1 to 4).
+        // symbol.
         var symbol_entry = table_index[relocation.*.symbol]
         const target = symbolAt(object, relocation.*.symbol)
         if target.*.kind == SECTION && target.*.section != NONE {
             const target_kind = sectionAt(object, target.*.section).*.kind
-            symbol_entry = if target_kind == TEXT { 1 } else if target_kind == DATA { 2 } else if target_kind == BSS { 3 } else if target_kind == TDATA { 5 } else { 4 }
+            symbol_entry = if target_kind == TEXT { 1 } else if target_kind == DATA { 2 } else if target_kind == BSS { 3 } else if target_kind == TDATA { extra.tdataSymbol } else if target_kind == CONSTANT { extra.constantSymbol } else { 4 }
         }
         elf.writeU64(buffer, entry, @intCast(u64, relocation.*.offset))
         elf.writeU64(buffer, entry + 8, (@intCast(u64, symbol_entry) << 32) | @intCast(u64, relocation.*.kind))
         elf.writeU64(buffer, entry + 16, @bitCast(u64, relocation.*.addend))
-        index += 1
     }
+    if object.*.divided && !(sortRecords(allocator, buffer, &rela_text) && sortRecords(allocator, buffer, &rela_data) && sortRecords(allocator, buffer, &rela_constant)) { return -> (null, 0) }
     // The section headers.
     const text_align: u64 = if text == NONE { 16 } else { @intCast(u64, sectionAt(object, text).*.alignment) }
     const data_align: u64 = if data == NONE { 8 } else { @intCast(u64, sectionAt(object, data).*.alignment) }
     const bss_align: u64 = if bss == NONE { 8 } else { @intCast(u64, sectionAt(object, bss).*.alignment) }
     sectionHeader(buffer, SH_TEXT, headers_offset, NAME_TEXT, SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, text_offset, text_length, 0, 0, text_align, 0)
-    sectionHeader(buffer, SH_RELA_TEXT, headers_offset, NAME_RELA_TEXT, SHT_RELA, SHF_INFO_LINK, rela_text_offset, rela_text * RELA_SIZE, @intCast(u32, SH_SYMTAB), @intCast(u32, SH_TEXT), 8, RELA_SIZE)
+    relaHeader(buffer, SH_RELA_TEXT, headers_offset, NAME_RELA_TEXT, &rela_text, SH_TEXT)
     sectionHeader(buffer, SH_DATA, headers_offset, NAME_DATA, SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, data_offset, data_length, 0, 0, data_align, 0)
-    sectionHeader(buffer, SH_RELA_DATA, headers_offset, NAME_RELA_DATA, SHT_RELA, SHF_INFO_LINK, rela_data_offset, rela_data * RELA_SIZE, @intCast(u32, SH_SYMTAB), @intCast(u32, SH_DATA), 8, RELA_SIZE)
+    relaHeader(buffer, SH_RELA_DATA, headers_offset, NAME_RELA_DATA, &rela_data, SH_DATA)
     sectionHeader(buffer, SH_BSS, headers_offset, NAME_BSS, SHT_NOBITS, SHF_ALLOC | SHF_WRITE, data_offset + data_length, bss_length, 0, 0, bss_align, 0)
     sectionHeader(buffer, SH_INIT, headers_offset, NAME_INIT, SHT_INIT_ARRAY, SHF_ALLOC | SHF_WRITE, init_offset, init_length, 0, 0, 8, 8)
-    sectionHeader(buffer, SH_RELA_INIT, headers_offset, NAME_RELA_INIT, SHT_RELA, SHF_INFO_LINK, rela_init_offset, rela_init * RELA_SIZE, @intCast(u32, SH_SYMTAB), @intCast(u32, SH_INIT), 8, RELA_SIZE)
+    relaHeader(buffer, SH_RELA_INIT, headers_offset, NAME_RELA_INIT, &rela_init, SH_INIT)
     sectionHeader(buffer, SH_SYMTAB, headers_offset, NAME_SYMTAB, SHT_SYMTAB, 0, symtab_offset, symbol_entries * SYMBOL_SIZE, @intCast(u32, SH_STRTAB), @intCast(u32, first_global), 8, SYMBOL_SIZE)
     sectionHeader(buffer, SH_STRTAB, headers_offset, NAME_STRTAB, SHT_STRTAB, 0, strtab_offset, strtab_size, 0, 0, 1, 0)
-    sectionHeader(buffer, SH_SHSTRTAB, headers_offset, NAME_SHSTRTAB, SHT_STRTAB, 0, shstrtab_offset, shstrtab_length, 0, 0, 1, 0)
-    if tdata != NONE { sectionHeader(buffer, SH_TDATA, headers_offset, NAME_TDATA, SHT_PROGBITS, SHF_ALLOC | SHF_WRITE | SHF_TLS, tdata_offset, tdata_length, 0, 0, @intCast(u64, tdata_align), 0) }
-    const wrote = writeFile(path, buffer, total)
-    allocator.free(buffer, total, 8)
+    sectionHeader(buffer, SH_SHSTRTAB, headers_offset, NAME_SHSTRTAB, SHT_STRTAB, 0, shstrtab_offset, extra.names, 0, 0, 1, 0)
+    if tdata != NONE { sectionHeader(buffer, extra.tdata, headers_offset, @intCast(u32, extra.tdataName), SHT_PROGBITS, SHF_ALLOC | SHF_WRITE | SHF_TLS, tdata_offset, tdata_length, 0, 0, @intCast(u64, tdata_align), 0) }
+    if constant != NONE {
+        sectionHeader(buffer, extra.constant, headers_offset, @intCast(u32, extra.constantName), SHT_PROGBITS, SHF_ALLOC, constant_offset, constant_length, 0, 0, @intCast(u64, sectionAt(object, constant).*.alignment), 0)
+        relaHeader(buffer, extra.constant + 1, headers_offset, @intCast(u32, extra.constantName + CONSTANT_NAME_LENGTH), &rela_constant, extra.constant)
+    }
+    if object.*.divided { sectionHeader(buffer, extra.parts, headers_offset, @intCast(u32, extra.partsName), SHT_PROGBITS, 0, parts_offset, parts_length, 0, 0, 4, 0) }
     allocator.free(table_memory.?, (count + 1) * 8, 8)
-    return wrote
+    return -> (memory, total)
+}
+
+fn relaHeader(buffer: [*]u8, index: usize, headers_at: usize, name: u32, records: *const Records, section: usize) -> void {
+    sectionHeader(buffer, index, headers_at, name, SHT_RELA, SHF_INFO_LINK, records.*.offset, records.*.count * RELA_SIZE, @intCast(u32, SH_SYMTAB), @intCast(u32, section), 8, RELA_SIZE)
+}
+
+// The records in the order of their places.
+fn sortRecords(allocator: Allocator, buffer: [*]u8, records: *const Records) -> bool {
+    unsafe { return record_sort.inPlace(allocator, @ptrFromInt([*]usize, @intFromPtr(buffer) + records.*.offset), records.*.count, RELA_SIZE / 8) }
 }
 
 // Writes the file at `path`: one that is there is replaced once the new one
@@ -596,8 +749,8 @@ pub fn isObject(bytes: [*]const u8, length: usize) -> bool {
 
 // Reads the object in `bytes` (kept: the sections' contents point into
 // it) into `result`, an empty object (initAt). The sections loaded into
-// a program are kept by kind: code, data (read-only data too), zero
-// data, the init functions; .eh_frame and the notes are dropped. A
+// a program are kept by kind: code, data, constants (read-only data),
+// zero data, the init functions; .eh_frame and the notes are dropped. A
 // common symbol gets a zero-data section of its own. False when the
 // bytes are not such an object.
 pub fn read(result: *Object, bytes: [*]const u8, length: usize) -> bool {
@@ -636,6 +789,17 @@ pub fn read(result: *Object, bytes: [*]const u8, length: usize) -> bool {
         const size = u64At(bytes, at + 32)
         const alignment = u64At(bytes, at + 48)
         const name_at = names_offset + name
+        if kind == SHT_PROGBITS && flags & SHF_ALLOC == 0 && nameIs(bytes, name_at, names_offset + names_size, ".mlx_parts") {
+            if !within(offset, size, length) || size < 4 || u32At(bytes, offset) != PARTS_VERSION { return false }
+            divide(result)
+            var entry: usize = 1
+            while (entry + 1) * 4 <= size {
+                // (Its number in the table, the null symbol's 0; checked
+                // below, once the symbols are read.)
+                keep(result, u32At(bytes, offset + entry * 4))
+                entry += 1
+            }
+        }
         const dropped = nameStartsWith(bytes, name_at, names_offset + names_size, ".eh_frame") || nameStartsWith(bytes, name_at, names_offset + names_size, ".note")
         if flags & SHF_ALLOC != 0 && !dropped {
             var section_kind: u8 = 0
@@ -652,7 +816,7 @@ pub fn read(result: *Object, bytes: [*]const u8, length: usize) -> bool {
             } else if kind == SHT_PROGBITS && flags & SHF_EXECINSTR != 0 {
                 section_kind = TEXT
             } else if kind == SHT_PROGBITS {
-                section_kind = DATA
+                section_kind = if flags & SHF_WRITE == 0 { CONSTANT } else { DATA }
             }
             if section_kind != 0 {
                 const nobits = kind == SHT_NOBITS
@@ -742,9 +906,18 @@ pub fn read(result: *Object, bytes: [*]const u8, length: usize) -> bool {
             if section != NONE && section != ABSOLUTE && symbol_value > MOST_SIZE { return false }
             const binding = if info >> 4 == STB_GNU_UNIQUE { WEAK } else { info >> 4 }
             unsafe { const added = addSymbol(result, @ptrFromInt([*]const u8, @intFromPtr(bytes) + strings_offset + name), name_length, binding, info & 15, section, symbol_value, symbol_size) }
-            if shndx == SHN_COMMON { symbolAt(result, result.*.symbols.*.length - 1).*.common = true }
+            const last = symbolAt(result, result.*.symbols.*.length - 1)
+            last.*.common = shndx == SHN_COMMON
+            last.*.other = bytes[symbol_at + 5]
             entry += 1
         }
+    }
+    index = 0
+    while index < keptCount(result) {
+        const number = keptAt(result, index)
+        if number == 0 || number > result.*.symbols.*.length - symbol_base { return false }
+        unsafe { @ptrCast(*usize, vector.Vector.at(result.*.kept.*, index)).* = symbol_base + number - 1 }
+        index += 1
     }
     // The relocations of the sections kept.
     index = 0

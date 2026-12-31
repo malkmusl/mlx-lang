@@ -1,0 +1,550 @@
+// The control flow graph of a function of the fast back end: edges
+// built from the terminators, reverse postorder, dominators (Cooper,
+// Harvey and Kennedy's iteration), the loop forest, block frequencies,
+// and the edits of edges. An edge is named by the block it leaves and
+// which of that block's successors it is, never by its two ends: a
+// branch may have both arms at one block, a switch several entries.
+//
+// What is computed is said in Func.valid; any edit of blocks or edges
+// clears it.
+const ir = @import("./ir.mlx")
+const ops = @import("./ops.mlx")
+const chances = @import("./chances.mlx")
+
+const NONE32: u32 = 0xFFFFFFFF
+
+// The loops of a function (cfg.loops): loop k has the header block
+// header[k], lies in loop parent[k] (NONE32: in none) at depth
+// depth[k] (1: outermost). Block.loop is a block's innermost loop,
+// Block.depth its depth (0: in no loop). Loops are numbered by their
+// headers' reverse postorder, so a parent comes before its children.
+pub const Loops = struct {
+    count: u32
+    header: [*]u32
+    parent: [*]u32
+    depth: [*]u8
+}
+
+fn words(f: *ir.Func, count: u32) -> [*]u32 {
+    var result: [*]u32 = undefined
+    unsafe { result = @ptrCast([*]u32, ir.alloc(f.*.session, (@intCast(usize, count) + 1) * 4, 4)) }
+    return result
+}
+
+// Every block's predecessors from the terminators. Only while no phi
+// exists (the importer, the parser): a phi's operands follow the order
+// of the edges, which this makes anew.
+pub fn buildEdges(f: *ir.Func) -> void {
+    var b: u32 = 0
+    while b < f.*.blockCount {
+        f.*.blocks[b].predCount = 0
+        b += 1
+    }
+    b = 0
+    while b < f.*.blockCount {
+        if f.*.blocks[b].flags & ir.B_DEAD == 0 {
+            const count = ir.succCount(f, b)
+            var index: u32 = 0
+            while index < count {
+                const k = ir.addPred(f, ir.succ(f, b, index), b, index)
+                index += 1
+            }
+        }
+        b += 1
+    }
+    f.*.valid = 0
+}
+
+// Reverse postorder of the blocks the entry reaches: Func.rpoOrder,
+// Block.rpo (NONE32: not reached).
+pub fn rpo(f: *ir.Func) -> void {
+    if f.*.valid & ir.A_RPO != 0 { return }
+    const count = f.*.blockCount
+    f.*.rpoOrder = words(f, count)
+    const m = ir.mark(f.*.session)
+    const stack = words(f, count)
+    const next = words(f, count)
+    const post = words(f, count)
+    var b: u32 = 0
+    while b < count {
+        f.*.blocks[b].rpo = NONE32
+        next[b] = 0
+        b += 1
+    }
+    var depth: u32 = 0
+    var done: u32 = 0
+    stack[0] = f.*.entry
+    depth = 1
+    // (rpo 0 marks "seen" until the numbers are given.)
+    f.*.blocks[f.*.entry].rpo = 0
+    while depth > 0 {
+        const at = stack[depth - 1]
+        const successors = ir.succCount(f, at)
+        if next[at] < successors {
+            // (The last successor first: the first one then comes first
+            // in the order, a branch's true arm before its false one.)
+            const to = ir.succ(f, at, successors - 1 - next[at])
+            next[at] += 1
+            if f.*.blocks[to].rpo == NONE32 {
+                f.*.blocks[to].rpo = 0
+                stack[depth] = to
+                depth += 1
+            }
+        } else {
+            post[done] = at
+            done += 1
+            depth -= 1
+        }
+    }
+    var k: u32 = 0
+    while k < done {
+        const id = post[done - 1 - k]
+        f.*.rpoOrder[k] = id
+        f.*.blocks[id].rpo = k
+        k += 1
+    }
+    f.*.rpoCount = done
+    ir.release(f.*.session, m)
+    f.*.valid |= ir.A_RPO
+}
+
+fn intersect(f: *ir.Func, left: u32, right: u32) -> u32 {
+    var a = left
+    var b = right
+    while a != b {
+        while f.*.blocks[a].rpo > f.*.blocks[b].rpo { a = f.*.blocks[a].idom }
+        while f.*.blocks[b].rpo > f.*.blocks[a].rpo { b = f.*.blocks[b].idom }
+    }
+    return a
+}
+
+// Block.idom of every reached block (the entry's: itself).
+pub fn dominators(f: *ir.Func) -> void {
+    if f.*.valid & ir.A_DOM != 0 { return }
+    rpo(f)
+    var k: u32 = 0
+    while k < f.*.rpoCount {
+        f.*.blocks[f.*.rpoOrder[k]].idom = NONE32
+        k += 1
+    }
+    f.*.blocks[f.*.entry].idom = f.*.entry
+    var changed = true
+    while changed {
+        changed = false
+        k = 1
+        while k < f.*.rpoCount {
+            const b = f.*.rpoOrder[k]
+            var best: u32 = NONE32
+            var p: u32 = 0
+            while p < f.*.blocks[b].predCount {
+                const from = ir.predBlock(f, b, p)
+                if f.*.blocks[from].rpo != NONE32 && f.*.blocks[from].idom != NONE32 {
+                    best = if best == NONE32 { from } else { intersect(f, from, best) }
+                }
+                p += 1
+            }
+            if best != f.*.blocks[b].idom {
+                f.*.blocks[b].idom = best
+                changed = true
+            }
+            k += 1
+        }
+    }
+    f.*.valid |= ir.A_DOM
+}
+
+// Whether every path from the entry to block b passes through block a
+// (a block dominates itself). cfg.dominators first.
+pub fn dominates(f: *ir.Func, a: u32, b: u32) -> bool {
+    var at = b
+    const limit = f.*.blocks[a].rpo
+    while f.*.blocks[at].rpo > limit { at = f.*.blocks[at].idom }
+    return at == a
+}
+
+// Whether the value `def` is there for a reader at node `use` (in the
+// use's block before it, or in a block that dominates it).
+pub fn defDominates(f: *ir.Func, def: u32, use: u32) -> bool {
+    const db = f.*.nodes[def].block
+    const ub = f.*.nodes[use].block
+    if db == NONE32 || ub == NONE32 { return false }
+    if db != ub { return dominates(f, db, ub) }
+    var at = f.*.nodes[use].prev
+    while at != NONE32 {
+        if at == def { return true }
+        at = f.*.nodes[at].prev
+    }
+    return false
+}
+
+// The loop forest. A retreating edge whose target does not dominate its
+// source sets F_IRREDUCIBLE: the passes that lean on loops then leave
+// the function alone.
+pub fn loops(f: *ir.Func) -> *Loops {
+    dominators(f)
+    const s = f.*.session
+    var result: *Loops = undefined
+    unsafe { result = @ptrCast(*Loops, ir.alloc(s, @sizeOf(Loops), 8)) }
+    f.*.flags &= ~ir.F_IRREDUCIBLE
+    // Headers, in reverse postorder.
+    var count: u32 = 0
+    var k: u32 = 0
+    while k < f.*.rpoCount {
+        const b = f.*.rpoOrder[k]
+        f.*.blocks[b].flags &= ~ir.B_LOOP_HEAD
+        f.*.blocks[b].loop = NONE32
+        f.*.blocks[b].depth = 0
+        var p: u32 = 0
+        while p < f.*.blocks[b].predCount {
+            const from = ir.predBlock(f, b, p)
+            if f.*.blocks[from].rpo != NONE32 && f.*.blocks[from].rpo >= k {
+                if dominates(f, b, from) { f.*.blocks[b].flags |= ir.B_LOOP_HEAD } else { f.*.flags |= ir.F_IRREDUCIBLE }
+            }
+            p += 1
+        }
+        if f.*.blocks[b].flags & ir.B_LOOP_HEAD != 0 { count += 1 }
+        k += 1
+    }
+    result.*.count = count
+    result.*.header = words(f, count)
+    result.*.parent = words(f, count)
+    unsafe { result.*.depth = ir.alloc(s, @intCast(usize, count) + 1, 1) }
+    const loopOf = words(f, f.*.blockCount)
+    var at: u32 = 0
+    k = 0
+    while k < f.*.rpoCount {
+        const b = f.*.rpoOrder[k]
+        if f.*.blocks[b].flags & ir.B_LOOP_HEAD != 0 {
+            result.*.header[at] = b
+            result.*.parent[at] = NONE32
+            loopOf[b] = at
+            at += 1
+        }
+        k += 1
+    }
+    // Bodies, innermost loops first (the last headers): from each latch
+    // backward to the header; a block of an inner loop stands for that
+    // loop, which gets this one as its parent.
+    const stack = words(f, f.*.blockCount)
+    var l = count
+    while l > 0 {
+        l -= 1
+        const header = result.*.header[l]
+        var depth: u32 = 0
+        var p: u32 = 0
+        while p < f.*.blocks[header].predCount {
+            const from = ir.predBlock(f, header, p)
+            if f.*.blocks[from].rpo != NONE32 && f.*.blocks[from].rpo >= f.*.blocks[header].rpo && dominates(f, header, from) {
+                stack[depth] = from
+                depth += 1
+            }
+            p += 1
+        }
+        f.*.blocks[header].loop = l
+        while depth > 0 {
+            depth -= 1
+            var b = stack[depth]
+            // (Up to the outermost loop already known for it.)
+            var inner = f.*.blocks[b].loop
+            if inner == l { continue }
+            if inner != NONE32 {
+                while result.*.parent[inner] != NONE32 && result.*.parent[inner] != l { inner = result.*.parent[inner] }
+                if result.*.parent[inner] == l { continue }
+                result.*.parent[inner] = l
+                b = result.*.header[inner]
+            } else {
+                f.*.blocks[b].loop = l
+            }
+            p = 0
+            while p < f.*.blocks[b].predCount {
+                const from = ir.predBlock(f, b, p)
+                // (Only blocks the header dominates: an irreducible
+                // region's other entries are not of this loop.)
+                if f.*.blocks[from].rpo != NONE32 && from != header && dominates(f, header, from) {
+                    stack[depth] = from
+                    depth += 1
+                }
+                p += 1
+            }
+        }
+    }
+    l = 0
+    while l < count {
+        const parent = result.*.parent[l]
+        result.*.depth[l] = if parent == NONE32 { 1 } else { result.*.depth[parent] + 1 }
+        l += 1
+    }
+    k = 0
+    while k < f.*.rpoCount {
+        const b = f.*.rpoOrder[k]
+        const of = f.*.blocks[b].loop
+        f.*.blocks[b].depth = if of == NONE32 { 0 } else { result.*.depth[of] }
+        k += 1
+    }
+    f.*.valid |= ir.A_LOOPS
+    return result
+}
+
+// Per block: whether every way on from it ends in a trap (a call that
+// does not return has one behind it), not in the function's work.
+fn coldBlocks(f: *ir.Func) -> [*]u8 {
+    var cold: [*]u8 = undefined
+    unsafe { cold = ir.alloc(f.*.session, @intCast(usize, f.*.blockCount) + 1, 1) }
+    var k = f.*.rpoCount
+    while k > 0 {
+        k -= 1
+        const b = f.*.rpoOrder[k]
+        const t = ir.terminator(f, b)
+        cold[b] = if t != NONE32 && f.*.nodes[t].op == ops.TRAP { 1 } else { 0 }
+        const count = ir.succCount(f, b)
+        if count == 0 { continue }
+        cold[b] = 1
+        var index: u32 = 0
+        while index < count {
+            // (An edge back is work that goes on.)
+            const to = ir.succ(f, b, index)
+            if f.*.blocks[to].rpo <= k || cold[to] == 0 { cold[b] = 0 }
+            index += 1
+        }
+    }
+    return cold
+}
+
+// Whether every edge into b from before it (b is the k-th block in
+// reverse postorder) is an unlikely one or comes from a rare block.
+fn rare(f: *ir.Func, b: u32, k: u32) -> bool {
+    if b == f.*.entry { return false }
+    var index: u32 = 0
+    while index < f.*.blocks[b].predCount {
+        const from = ir.predBlock(f, b, index)
+        const which = ir.predIndex(f, b, index)
+        index += 1
+        if f.*.blocks[from].rpo >= k || f.*.blocks[from].flags & ir.B_RARE != 0 { continue }
+        const t = &f.*.nodes[f.*.blocks[from].last]
+        if t.*.op == ops.BRIF && t.*.flags & (if which == 0 { ops.H_UNLIKELY } else { ops.H_LIKELY }) != 0 { continue }
+        return false
+    }
+    return true
+}
+
+// The most a block's weight becomes (2^28 times the entry's point): while
+// the loops' shares are still being found, and where many loops follow
+// each other that hardly end by the guesses, the products would leave 64
+// bits.
+const MOST: u64 = 0x1000000000000
+fn capped(weight: u64) -> u64 { return if weight > MOST { MOST } else { weight } }
+
+// The way from `from` to `to`, where it leaves loops: each loop's ways out
+// together take away what came in (`scale`, in 65536ths, by loop);
+// `leaves` counts what they would take otherwise.
+fn leaving(f: *ir.Func, forest: *Loops, from: u32, to: u32, weight: u64, scale: [*]const u64, leaves: [*]u64) -> u64 {
+    var left = weight
+    var l = f.*.blocks[from].loop
+    while l != NONE32 {
+        // (Up to the loop both are in.)
+        var around = f.*.blocks[to].loop
+        while around != NONE32 && around != l { around = forest.*.parent[around] }
+        if around == l { break }
+        left = capped(left)
+        leaves[l] = capped(leaves[l] + left)
+        left = (left >> 8) * scale[l] >> 8
+        l = forest.*.parent[l]
+    }
+    return if left == 0 && weight != 0 { 1 } else { left }
+}
+
+// Block.freq: the entry 1024; a branch's ways by chances.mlx (a hinted
+// one 15/16 to 1/16), a switch's alike, an edge to a block that traps 0;
+// a loop's body 8 times its entry's per depth (at most 8^4), and what
+// follows the loop as often as its entry. Integers only. A block of
+// frequency 0 is B_COLD.
+pub fn frequencies(f: *ir.Func) -> void {
+    const forest = loops(f)
+    const m = ir.mark(f.*.session)
+    var weight: [*]u64 = undefined
+    var enters: [*]u64 = undefined
+    var leaves: [*]u64 = undefined
+    var scale: [*]u64 = undefined
+    unsafe {
+        weight = @ptrCast([*]u64, ir.alloc(f.*.session, (@intCast(usize, f.*.blockCount) + 1) * 8, 8))
+        enters = @ptrCast([*]u64, ir.alloc(f.*.session, (@intCast(usize, forest.*.count) + 1) * 8, 8))
+        leaves = @ptrCast([*]u64, ir.alloc(f.*.session, (@intCast(usize, forest.*.count) + 1) * 8, 8))
+        scale = @ptrCast([*]u64, ir.alloc(f.*.session, (@intCast(usize, forest.*.count) + 1) * 8, 8))
+    }
+    // (What a loop's ways out take is known when its blocks and the loops
+    // in it are: a round for each depth, and one with the result.)
+    var rounds: u32 = 1
+    var l: u32 = 0
+    while l < forest.*.count {
+        scale[l] = if forest.*.depth[l] <= 4 { 8192 } else { 65536 }
+        const depth = @intCast(u32, forest.*.depth[l])
+        if depth >= rounds { rounds = if depth < 4 { depth + 1 } else { 4 } }
+        l += 1
+    }
+    while rounds > 0 {
+        spreadOver(f, forest, weight, enters, leaves, scale)
+        l = 0
+        while l < forest.*.count {
+            if leaves[l] >> 8 != 0 {
+                const share = (enters[l] >> 8) * 65536 / (leaves[l] >> 8)
+                scale[l] = if share > 1048576 { 1048576 } else if share == 0 { 1 } else { share }
+            }
+            l += 1
+        }
+        rounds -= 1
+    }
+    var k: u32 = 0
+    while k < f.*.rpoCount {
+        const b = f.*.rpoOrder[k]
+        const w = weight[b]
+        var freq: u64 = w >> 20
+        if freq == 0 && w != 0 { freq = 1 }
+        if freq > 0xFFFFFFF { freq = 0xFFFFFFF }
+        f.*.blocks[b].freq = @intCast(u32, freq)
+        if freq == 0 { f.*.blocks[b].flags |= ir.B_COLD } else { f.*.blocks[b].flags &= ~ir.B_COLD }
+        k += 1
+    }
+    ir.release(f.*.session, m)
+    f.*.valid |= ir.A_FREQ
+    // (The forest stays in the bump region for the caller's mark.)
+    const unused = forest
+}
+
+// One round of `frequencies`: the entry's weight over the blocks (20 bits
+// behind the point).
+fn spreadOver(f: *ir.Func, forest: *Loops, weight: [*]u64, enters: [*]u64, leaves: [*]u64, scale: [*]const u64) -> void {
+    const cold = coldBlocks(f)
+    var k: u32 = 0
+    while k < f.*.rpoCount {
+        weight[f.*.rpoOrder[k]] = 0
+        k += 1
+    }
+    k = 0
+    while k < forest.*.count {
+        enters[k] = 0
+        leaves[k] = 0
+        k += 1
+    }
+    weight[f.*.entry] = 1024 << 20
+    k = 0
+    while k < f.*.rpoCount {
+        const b = f.*.rpoOrder[k]
+        const head = f.*.blocks[b].flags & ir.B_LOOP_HEAD != 0
+        var mine = capped(weight[b])
+        if head && f.*.blocks[b].loop != NONE32 { enters[f.*.blocks[b].loop] = mine }
+        if head && f.*.blocks[b].depth <= 4 { mine *= 8 }
+        if cold[b] != 0 { mine = 0 }
+        weight[b] = mine
+        if rare(f, b, k) { f.*.blocks[b].flags |= ir.B_RARE } else { f.*.blocks[b].flags &= ~ir.B_RARE }
+        const count = ir.succCount(f, b)
+        if count > 0 {
+            const t = f.*.blocks[b].last
+            var index: u32 = 0
+            // The edges that count: forward ones to blocks that go on.
+            var live: u32 = 0
+            while index < count {
+                const to = ir.succ(f, b, index)
+                if f.*.blocks[to].rpo > k && cold[to] == 0 { live += 1 }
+                index += 1
+            }
+            index = 0
+            while index < count {
+                const to = ir.succ(f, b, index)
+                if f.*.blocks[to].rpo > k && cold[to] == 0 {
+                    var share = mine / @intCast(u64, live)
+                    if f.*.nodes[t].op == ops.BRIF && live == 2 {
+                        const first = chances.chance(f, b)
+                        share = (mine >> 8) * @intCast(u64, if index == 0 { first } else { 256 - first })
+                        if share == 0 && mine != 0 { share = 1 }
+                    }
+                    if f.*.blocks[to].loop != f.*.blocks[b].loop { share = leaving(f, forest, b, to, share, scale, leaves) }
+                    weight[to] = capped(weight[to] + share)
+                }
+                index += 1
+            }
+        }
+        k += 1
+    }
+}
+
+// A new block on the edge (from, index): it holds one `br` to the old
+// target, whose phis keep their operands for the edge. The new block.
+pub fn splitEdge(f: *ir.Func, from: u32, index: u32) -> u32 {
+    const to = ir.succ(f, from, index)
+    const k = ir.findPred(f, to, from, index)
+    const middle = ir.newBlock(f)
+    f.*.blocks[middle].freq = f.*.blocks[to].freq
+    f.*.blocks[middle].flags = f.*.blocks[to].flags & ir.B_COLD
+    const jump = ir.add(f, middle, NONE32, ops.BR, ops.T_NONE, to, NONE32, NONE32)
+    ir.setSucc(f, from, index, middle)
+    f.*.edges[f.*.blocks[to].preds + k * 2] = middle
+    f.*.edges[f.*.blocks[to].preds + k * 2 + 1] = 0
+    const added = ir.addPred(f, middle, from, index)
+    f.*.valid = 0
+    return middle
+}
+
+// Whether the edge (from, index) is critical: its source has several
+// successors and its target several predecessors.
+pub fn isCritical(f: *ir.Func, from: u32, index: u32) -> bool {
+    return ir.succCount(f, from) > 1 && f.*.blocks[ir.succ(f, from, index)].predCount > 1
+}
+
+// Every critical edge split (selection asks for it in every tier). The
+// number split.
+pub fn splitCriticalEdges(f: *ir.Func) -> u32 {
+    var split: u32 = 0
+    const count = f.*.blockCount
+    var b: u32 = 0
+    while b < count {
+        if f.*.blocks[b].flags & ir.B_DEAD == 0 {
+            const successors = ir.succCount(f, b)
+            if successors > 1 {
+                var index: u32 = 0
+                while index < successors {
+                    if f.*.blocks[ir.succ(f, b, index)].predCount > 1 {
+                        const middle = splitEdge(f, b, index)
+                        split += 1
+                    }
+                    index += 1
+                }
+            }
+        }
+        b += 1
+    }
+    return split
+}
+
+// The edge (from, index) taken out of its target's predecessors (with
+// the phis' operands). The terminator is the caller's to change.
+pub fn removeEdge(f: *ir.Func, from: u32, index: u32) -> void {
+    const to = ir.succ(f, from, index)
+    const k = ir.findPred(f, to, from, index)
+    if k != NONE32 { ir.removePred(f, to, k) }
+}
+
+// The edge (from, index) now goes to `to`: out of the old target's
+// predecessors, last among the new one's, whose phis have an unset
+// operand for it (ir.setPhiArg). Its number among `to`'s edges.
+pub fn redirect(f: *ir.Func, from: u32, index: u32, to: u32) -> u32 {
+    removeEdge(f, from, index)
+    ir.setSucc(f, from, index, to)
+    return ir.addPred(f, to, from, index)
+}
+
+// A brif becomes a `br` along its edge `keep` (0 the true one, 1 the
+// false one); the other edge goes.
+pub fn foldBranch(f: *ir.Func, b: u32, keep: u32) -> void {
+    const t = f.*.blocks[b].last
+    const n = &f.*.nodes[t]
+    const kept = if keep == 0 { n.*.b } else { n.*.c }
+    removeEdge(f, b, 1 - keep)
+    const k = ir.findPred(f, kept, b, keep)
+    f.*.edges[f.*.blocks[kept].preds + k * 2 + 1] = 0
+    n.*.op = ops.BR
+    n.*.a = kept
+    n.*.b = NONE32
+    n.*.c = NONE32
+    n.*.flags = 0
+    f.*.valid = 0
+}

@@ -26,6 +26,7 @@ const mangle = @import("./mangle.mlx")
 const codeIndex = @import("./index.mlx")
 const paths = @import("./paths.mlx")
 const exceptions = @import("./exceptions.mlx")
+const vector = @import("./vector.mlx")
 
 // C++: in a template argument list a `>` (and `>>`) ends the argument
 // rather than comparing (template.mlx sets it; parentheses lift it).
@@ -202,8 +203,10 @@ pub fn conversionRank(from: usize, to: usize) -> i64 {
         return 1
     }
     if (fk == types.PTR || fk == types.ARRAY) && tk == types.PTR {
-        if types.isConst(types.baseOf(from)) && !types.isConst(types.baseOf(target)) && types.kind(types.baseOf(target)) != types.VOID { return 0 }
-        if types.kind(types.baseOf(target)) == types.VOID || types.kind(types.baseOf(from)) == types.VOID { return 2 }
+        // (C++: a const object's pointer is no `void *`, and a `void *`
+        // converts to no other pointer.)
+        if types.isConst(types.baseOf(from)) && !types.isConst(types.baseOf(target)) && (standard.cpp || types.kind(types.baseOf(target)) != types.VOID) { return 0 }
+        if types.kind(types.baseOf(target)) == types.VOID || (types.kind(types.baseOf(from)) == types.VOID && !standard.cpp) { return 2 }
         if types.compatible(types.baseOf(from), types.baseOf(target)) {
             // An array to a pointer to its elements (one gaining const
             // ranks under one keeping it: `f(char *)` for a char[]).
@@ -903,6 +906,9 @@ fn temporary(ty: usize, token: usize) -> usize {
 // `lhs op rhs`: in C++ the operator function of a class operand, if
 // there is one.
 pub fn binaryNode(kind: u8, op: []const u8, lhs: usize, rhs: usize, token: usize) -> usize {
+    // (A GCC vector operand: lane by lane, vector.mlx.)
+    const lanewise = vector.binary(kind, op, lhs, rhs, token)
+    if lanewise != 0 { return lanewise }
     if standard.cpp {
         const call = cpp.binaryOperator(op, lhs, rhs, token)
         if call != 0 { return call }
@@ -1008,6 +1014,8 @@ fn builtinOnConversions(kind: u8, op: []const u8, lhs: usize, rhs: usize, swap: 
 
 // `op operand` (or `operand op` when postfix) on a class operand.
 fn unaryNode(kind: u8, op: []const u8, operand: usize, token: usize) -> usize {
+    const lanewise = vector.unary(kind, op, operand, token)
+    if lanewise != 0 { return lanewise }
     if standard.cpp {
         const call = cpp.unaryOperator(op, operand, false, token)
         if call != 0 { return call }
@@ -1079,6 +1087,8 @@ fn steppedPlace(n: usize, tmp: usize, token: usize) -> usize {
 // object's address, as in toAssign).
 fn incrementAfter(n: usize, addend: i64, token: usize) -> usize {
     typing.addType(n)
+    const lanes = vector.increment(n, addend, true, token)
+    if lanes != 0 { return lanes }
     const ty = ast.typeOf(n)
     const member = ast.kindOf(n) == ast.MEMBER
     if types.isFloat(ty) || types.kind(ty) == types.BOOL || (member && types.member(ast.node(n).*.member).*.bitWidth > 0) {
@@ -1116,6 +1126,8 @@ fn commaRest(first: usize) -> usize {
 fn compound(kind: u8, op: []const u8, lhs: usize, token: usize) -> usize {
     // (`p += {dx, dy}`: the braces an argument of the class's operator.)
     var rhs = if standard.cpp && cursor.is(names.P_LBRACE) { cpp.bracedArgument(cursor.peek()) } else { assign() }
+    const lanewise = vector.compound(kind, op, lhs, rhs, token)
+    if lanewise != 0 { return lanewise }
     if standard.cpp {
         const call = cpp.compoundAssign(op, lhs, rhs, token)
         if call != 0 { return call }
@@ -1323,10 +1335,35 @@ pub fn assign() -> usize {
     return n
 }
 
+// `n`, a throw, then a value (a class's: an object) of the type `other`
+// never reached; `n` when `other` is void too.
+fn neverValue(n: usize, other: usize, token: usize) -> usize {
+    var ty = types.unqualified(types.referenced(other))
+    var never: usize = 0
+    if types.kind(ty) == types.ARRAY { ty = types.pointerTo(types.baseOf(ty)) }
+    if types.isScalar(ty) {
+        never = typing.cast(ast.number(0, token), ty)
+    } else if types.kind(ty) == types.STRUCT || types.kind(ty) == types.UNION {
+        never = ast.variableNode(temporary(ty, token), token)
+    } else {
+        return n
+    }
+    const value = ast.binary(ast.COMMA, n, never, token)
+    typing.addType(value)
+    return value
+}
+
 pub fn conditional() -> usize {
     const condition = logicalOr()
     const token = cursor.peek()
     if !cursor.consume(names.P_QUESTION) { return condition }
+    if standard.cpp && vector.selects(condition) {
+        const chosen = expression()
+        cursor.expect(names.P_COLON)
+        const other = conditional()
+        return vector.select(condition, chosen, other, token)
+    }
+    vector.refuseCondition(condition, token)
     if cursor.consume(names.P_COLON) {
         // GNU `a ?: b`: `(tmp = a) ? tmp : b`.
         typing.addType(condition)
@@ -1355,6 +1392,12 @@ pub fn conditional() -> usize {
     var elsTemporaries: usize = 0
     typing.addType(thenValue)
     typing.addType(elsValue)
+    // (`c ? throw 1 : 2.5`: of the other side's type, [expr.cond]/2.1.)
+    if types.kind(ast.typeOf(thenValue)) == types.VOID {
+        thenValue = neverValue(thenValue, ast.typeOf(elsValue), token)
+    } else if types.kind(ast.typeOf(elsValue)) == types.VOID {
+        elsValue = neverValue(elsValue, ast.typeOf(thenValue), token)
+    }
     const tt = types.unqualified(types.referenced(ast.typeOf(thenValue)))
     const et = types.unqualified(types.referenced(ast.typeOf(elsValue)))
     const thenClass = cpp.isClassType(tt)
@@ -1753,6 +1796,8 @@ fn rewrittenRelational(op: []const u8, lhs: usize, rhs: usize, token: usize) -> 
 
 // `lhs > rhs` as `rhs < lhs` (an operator function keeps its order).
 fn swapped(kind: u8, op: []const u8, lhs: usize, rhs: usize, token: usize) -> usize {
+    const lanewise = vector.binary(kind, op, rhs, lhs, token)
+    if lanewise != 0 { return lanewise }
     if standard.cpp {
         const call = cpp.binaryOperator(op, lhs, rhs, token)
         if call != 0 { return call }
@@ -1836,6 +1881,8 @@ fn classOperand(value: usize) -> usize {
 }
 
 fn added(isAdd: bool, lhs: usize, rhs: usize, token: usize) -> usize {
+    const lanewise = vector.binary(if isAdd { ast.ADD } else { ast.SUB }, if isAdd { "+" } else { "-" }, lhs, rhs, token)
+    if lanewise != 0 { return lanewise }
     if standard.cpp {
         const call = cpp.binaryOperator(if isAdd { "+" } else { "-" }, lhs, rhs, token)
         if call != 0 { return call }
@@ -1895,6 +1942,8 @@ fn functionalCastInParentheses() -> bool {
     if !tokens.is(open, names.P_LPAREN) { return false }
     var first = tokens.next(open)
     if tokens.is(first, names.P_RPAREN) { return false }
+    // `T([&] () {...})`: a lambda (`[[` opens a parameter's attributes).
+    if tokens.is(first, names.P_LBRACKET) { return !tokens.is(tokens.next(first), names.P_LBRACKET) }
     if tokens.is(first, names.P_LPAREN) {
         // (`T((x))`, `T((*p))`: a name or a number in there is no part of a
         // type.)
@@ -1963,6 +2012,9 @@ pub fn castExpression() -> usize {
 fn castTo(operand: usize, ty: usize) -> usize { return castWith(operand, ty, false) }
 
 fn castWith(operand: usize, ty: usize, reinterpret: bool) -> usize {
+    // (To or from a GCC vector: the same bytes, vector.mlx.)
+    const bytes = vector.cast(operand, ty, ast.tokenOf(operand))
+    if bytes != 0 { return bytes }
     if standard.cpp && types.isReference(ty) {
         // An object of another (not a class) type as one of the type
         // referred to, the same bytes ([expr.reinterpret.cast]): what
@@ -2075,6 +2127,7 @@ fn positive(operand: usize) -> usize {
     typing.addType(operand)
     const ty = ast.typeOf(operand)
     if types.kind(ty) == types.ARRAY { return newAdd(operand, ast.number(0, ast.tokenOf(operand)), ast.tokenOf(operand)) }
+    if vector.selects(operand) { return vector.asValue(operand, ast.tokenOf(operand)) }
     if !types.isNumeric(ty) || (types.kind(ty) == types.ENUM && types.at(ty).*.scopedEnum) { return operand }
     const promoted = typing.promotedType(operand)
     return if ast.kindOf(operand) == ast.NUM && ty == promoted { operand } else { typing.cast(operand, types.unqualified(promoted)) }
@@ -2190,6 +2243,10 @@ fn unary() -> usize {
         if standard.cpp {
             const call = cpp.unaryOperator("++", operand, false, token)
             if call != 0 { return call }
+        }
+        const lanesUp = vector.increment(operand, 1, false, token)
+        if lanesUp != 0 { return lanesUp }
+        if standard.cpp {
             operand = incrementedObject(operand)
             const stepped = steppedIterator(operand, true, token)
             if stepped != 0 { return stepped }
@@ -2201,6 +2258,10 @@ fn unary() -> usize {
         if standard.cpp {
             const call = cpp.unaryOperator("--", operand, false, token)
             if call != 0 { return call }
+        }
+        const lanesDown = vector.increment(operand, -1, false, token)
+        if lanesDown != 0 { return lanesDown }
+        if standard.cpp {
             operand = incrementedObject(operand)
             const stepped = steppedIterator(operand, false, token)
             if stepped != 0 { return stepped }
@@ -2361,6 +2422,10 @@ pub fn structReference(operand: usize, nameToken: usize) -> usize {
         if decl.sfinae { return softFailure(nameToken) }
         tokens.errorAt(nameToken, "incomplete struct or union")
     }
+    if vector.isVector(ty) {
+        const lanes = vector.view(operand, nameToken)
+        if lanes != 0 { return lanes }
+    }
     var n = operand
     while true {
         var m = findMember(ty, tokens.name(nameToken))
@@ -2415,6 +2480,8 @@ fn compoundLiteral(ty: usize, token: usize) -> usize {
         return ast.variableNode(o, token)
     }
     const local = decl.newLocal(0, ty, token)
+    // (C++: a vector's is a value, as T{...} of a class is.)
+    if standard.cpp && vector.isVector(types.unqualified(ty)) { ast.obj(local).*.isMadeTemporary = true }
     const init = initializer.localInitializer(local)
     return ast.binary(ast.COMMA, init, ast.variableNode(local, token), token)
 }
@@ -2452,6 +2519,9 @@ fn postfix() -> usize {
             const index = if standard.cpp && cursor.is(names.P_LBRACE) { cpp.bracedArgument(cursor.peek()) } else { expression() }
             cursor.expect(names.P_RBRACKET)
             var call: usize = 0
+            // (`v[i]` of a GCC vector: a lane.)
+            typing.addType(n)
+            if vector.isVector(types.unqualified(types.referenced(ast.typeOf(n)))) { n = vector.lanes(n, token) }
             if standard.cpp { call = cpp.indexOperator(n, index, token) }
             if call != 0 {
                 n = call
@@ -3410,7 +3480,7 @@ pub fn operatorCall(notation: u8, callee: usize, args: usize, count: usize, toke
 
 // Whether evaluating `n` changes nothing another expression reads (the
 // temporaries it makes are its own).
-fn withoutEffect(n: usize) -> bool {
+pub fn withoutEffect(n: usize) -> bool {
     if n == 0 { return true }
     const node = ast.node(n)
     const k = node.*.kind
@@ -3629,6 +3699,9 @@ pub fn buildCall(callee: usize, givenArgs: usize, givenCount: usize, token: usiz
         // be deduced from it.
         if unevaluated == 0 || types.hasAutoResult(types.baseOf(ast.obj(chosen).*.ty)) { template.ensureDefined(chosen) }
         fnType = ast.obj(chosen).*.ty
+        // (`auto f(int n) { return n ? f(n - 1) : 0; }`: no result type yet,
+        // so no value either.)
+        if unevaluated == 0 && types.isAutoResult(types.baseOf(fnType)) && !decl.sfinae { tokens.errorAt(token, base.join(base.join("the result type of '", base.nameOf(ast.obj(chosen).*.name)), "' is used before its body says it")) }
         ast.node(callee).*.ty = fnType
         // (Not when no class can override it: a `final` function, or
         // one of a `final` class called on that class's object. g++ calls
@@ -3672,6 +3745,7 @@ pub fn buildCall(callee: usize, givenArgs: usize, givenCount: usize, token: usiz
                 argument = variableValue(chosen, ast.tokenOf(argument))
             }
         }
+        if p != 0 { argument = vector.converted(argument, types.param(p).*.ty) }
         const at = ast.typeOf(argument)
         if p != 0 {
             const pt = types.param(p).*.ty
@@ -3685,6 +3759,7 @@ pub fn buildCall(callee: usize, givenArgs: usize, givenCount: usize, token: usiz
             }
             // (C: what the parameter would take by assignment, 6.5.2.2;
             // C++ weighs the conversions above.)
+            if standard.cpp && typing.vectorRefused(pt, at) { tokens.errorAt(ast.tokenOf(argument), incompatibleArgument(index, callee, pt, at)) }
             if !standard.cpp && typing.refusedAsAssigned(pt, at) && !typing.transparentUnionTakes(pt, at) { tokens.errorAt(ast.tokenOf(argument), incompatibleArgument(index, callee, pt, at)) }
             if types.kind(pt) != types.STRUCT && types.kind(pt) != types.UNION { argument = typing.cast(argument, pt) }
             p = types.param(p).*.next
@@ -4037,8 +4112,9 @@ fn locationBuiltin(token: usize) -> usize {
     // The function's name is its __func__ (bound in every function's
     // body: the caller's, for a default argument), "" outside functions.
     if base.same(text, "__builtin_FUNCTION") {
-        const binding = scope.find(base.intern("__func__"))
-        if binding != 0 && scope.at(binding).*.kind == scope.VARIABLE { return ast.variableNode(scope.at(binding).*.obj, token) }
+        const name = base.intern("__func__")
+        const binding = scope.find(name)
+        if binding != 0 && scope.at(binding).*.kind == scope.VARIABLE { return ast.variableNode(decl.boundVariable(binding, name), token) }
     }
     const value = if base.same(text, "__builtin_FILE") { base.nameOf(base.fileName(@intCast(u32, tokens.at(site).*.file))) } else { "" }
     const literal = decl.newAnonymousGlobal(types.arrayOf(types.charOf(), @intCast(i64, value.length) + 1), token)
@@ -4207,6 +4283,16 @@ fn primary() -> usize {
             // `T{a, {b}}`: as `T x{a, {b}}` makes it (nested braces,
             // initializer lists, aggregates).
             if cursor.is(names.P_LBRACE) && cpp.isClassType(ty) { return cpp.bracedTemporary(ty, token) }
+            // A GCC vector: `V{a, b}` its lanes (the rest 0, as an
+            // aggregate's), `V()` all 0, `V(x)` the cast.
+            if vector.isVector(ty) && cursor.is(names.P_LBRACE) { return compoundLiteral(ty, token) }
+            if vector.isVector(ty) && cursor.is(names.P_LPAREN) {
+                cursor.advance()
+                if cursor.consume(names.P_RPAREN) { return vector.zero(ty, token) }
+                const value = assign()
+                cursor.expect(names.P_RPAREN)
+                return castWith(value, ty, false)
+            }
             if cursor.is(names.P_LPAREN) || (cursor.is(names.P_LBRACE) && (cpp.isClassType(ty) || types.isScalar(ty) || types.hasAutoResult(ty))) {
                 const closer: u32 = if cursor.is(names.P_LPAREN) { names.P_RPAREN } else { names.P_RBRACE }
                 cursor.advance()
@@ -4280,6 +4366,9 @@ fn primary() -> usize {
     if kind == tokens.IDENT && cursor.isToken(cursor.peekNext(), names.P_LPAREN) && builtins.isBitBuiltin(tokens.name(token)) && scope.find(tokens.name(token)) == 0 {
         return builtins.bitBuiltin(token)
     }
+    if kind == tokens.IDENT && cursor.isToken(cursor.peekNext(), names.P_LPAREN) && builtins.isFloatBuiltin(tokens.name(token)) && scope.find(tokens.name(token)) == 0 {
+        return builtins.floatBuiltin(token)
+    }
     if kind == tokens.IDENT && cursor.isToken(cursor.peekNext(), names.P_LPAREN) && builtins.isFixedAsmBuiltin(tokens.name(token)) && scope.find(tokens.name(token)) == 0 {
         return builtins.fixedAsmBuiltin(token)
     }
@@ -4299,6 +4388,31 @@ fn primary() -> usize {
     }
     if kind == tokens.IDENT && cursor.isToken(cursor.peekNext(), names.P_LPAREN) && isLocationBuiltin(tokens.text(token)) && scope.find(tokens.name(token)) == 0 {
         return locationBuiltin(token)
+    }
+    if kind == tokens.IDENT && cursor.isToken(cursor.peekNext(), names.P_LPAREN) && base.same(tokens.text(token), "__builtin_convertvector") {
+        // `__builtin_convertvector(v, V)`: every lane of v converted to
+        // V's lane type (vector.mlx).
+        cursor.advance()
+        cursor.advance()
+        const value = assign()
+        cursor.expect(names.P_COMMA)
+        const ty = decl.typeName()
+        cursor.expect(names.P_RPAREN)
+        return vector.convert(value, ty, token)
+    }
+    if kind == tokens.IDENT && cursor.isToken(cursor.peekNext(), names.P_LPAREN) && base.same(tokens.text(token), "__mlxcc_expect") {
+        // `__builtin_expect(x, y)` for the fast back end (main.mlx): x,
+        // and what y says of it as a condition.
+        cursor.advance()
+        cursor.advance()
+        const value = assign()
+        cursor.expect(names.P_COMMA)
+        const wanted = assign()
+        cursor.expect(names.P_RPAREN)
+        if ast.kindOf(value) != ast.FUNCALL && ast.kindOf(value) != ast.ASSIGN && eval.isConstant(wanted) {
+            ast.node(value).*.order = if eval.truth(wanted) { ast.LIKELY } else { ast.UNLIKELY }
+        }
+        return value
     }
     if kind == tokens.IDENT && cursor.isToken(cursor.peekNext(), names.P_LPAREN) && base.same(tokens.text(token), "__builtin_addressof") {
         // The object's own address, whatever operator& its class has
@@ -4515,7 +4629,8 @@ fn primary() -> usize {
         if binding != 0 {
             const b = scope.at(binding)
             if b.*.kind == scope.VARIABLE {
-                ast.obj(b.*.obj).*.isReferenced = true
+                const named = decl.boundVariable(binding, tokens.name(nameToken))
+                ast.obj(named).*.isReferenced = true
                 // (`C::f(...)` with a member template f beside a
                 // non-static f: the template's too.)
                 if standard.cpp && ast.obj(b.*.obj).*.isFunction && (nameToken == token || ast.obj(b.*.obj).*.classType == 0 || ast.obj(b.*.obj).*.isStaticMember || cpp.hasTemplateOfName(binding)) {

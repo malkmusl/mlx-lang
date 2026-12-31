@@ -1,0 +1,436 @@
+// Command buffers of any length on our Vulkan driver (projects/brix/vulkan/
+// commands.mlx, queue.mlx), over the host card, which takes no more words
+// in a submit than the kernel does (kernel/gpu_work.mlx's COPY_BYTES) and
+// lets each submit begin from a clean state, as the kernel does. A page
+// with many filters makes such command buffers: 267,168 words were seen
+// for one frame, refused by the kernel, and the browser gave the card up.
+//
+// - 10: a render pass of 9000 draws on a colour and a depth target, each
+//   draw with another pipeline, viewport, scissor and colour than the one
+//   before: more words than the kernel takes at once. It runs, in several
+//   submits none of which has more than a quarter of the kernel's room, and
+//   every pixel is what the draws one after the other make it, the depth
+//   the first of them left tested by the last;
+// - 20: the same draws in one secondary command buffer, and the primary's
+//   own draw behind it;
+// - 30: 16 copies of 4096 rows with gaps between them, nothing else: every
+//   byte there, those of the gaps left alone;
+// - 40: sets bound 40000 times with other offsets, more than two megabytes
+//   of tables beside the stream, the last of them drawn with;
+// - 50: what costs no words: a pipeline, a viewport and constants bound
+//   again as they were. A draw after that is its own packet, three words,
+//   and three more when it begins at another vertex;
+// - 60: a card too busy for the first of a submit's parts at first: asked
+//   again, the picture whole; and one with room for two submits at once:
+//   the other parts are given when the ones before them end, the driver
+//   asleep on their fences and never on the clock alone.
+//
+// The same calls run on lavapipe with VK_DRIVER_FILES (tests/support/
+// vulkan_scene.mlx), the numbers of words unasked. Exits 13.
+const std = @import("std")
+const vk = @import("std.vulkan")
+const scene = @import("./support/vulkan_scene.mlx")
+const shaders = @import("./support/spirv/scene_shaders.mlx")
+const host = @import("../projects/brix/vulkan/card_host.mlx")
+const commands = @import("../projects/brix/vulkan/commands.mlx")
+const queue = @import("../projects/brix/vulkan/queue.mlx")
+const work = @import("../projects/brix/kernel/gpu_work.mlx")
+
+const check = scene.check
+const SIDE: usize = 64
+const W: u32 = 64
+const DRAWS: usize = 9000
+const BOTH: u32 = vk.SHADER_STAGE_VERTEX_BIT | vk.SHADER_STAGE_FRAGMENT_BIT
+const BLACK = scene.Clear.{ .colour = [4]f32{ 0.0, 0.0, 0.0, 1.0 }, .depth = 1.0, .stencil = 0 }
+
+var colour: scene.Image = undefined
+var depth: scene.Image = undefined
+var back: scene.Buffer = undefined
+var pass: vk.RenderPass = 0
+var frame: vk.Framebuffer = 0
+// Tested and written depth, and neither; blending with an alpha of 1.
+var tested: vk.Pipeline = 0
+var over: vk.Pipeline = 0
+var near: u32 = 0
+var far: u32 = 0
+var middle: u32 = 0
+// The depth of each pixel in eighths, as the draws leave it.
+var eighths: [4096]u8 = undefined
+
+fn sayWords(what: []const u8, value: usize) -> void {
+    if !scene.show { return }
+    scene.say("  ")
+    scene.say(what)
+    scene.say(": ")
+    scene.sayNumber(@intCast(u64, value))
+    scene.say("\n")
+}
+
+fn wordsOf(handle: vk.CommandBuffer) -> usize {
+    const cb = commands.bufferOf(handle)
+    var words: usize = 0
+    var k: usize = 0
+    while k < commands.streamCount(cb) {
+        words += cb.*.lengths[k]
+        k += 1
+    }
+    return words
+}
+
+fn channel(value: usize) -> f32 { return @floatFromInt(f32, @intCast(i32, value)) / 255.0 }
+
+// Draw `k`: a square of 5 pixels at a place of its own, in a colour of its
+// own, by one of the two pipelines, near or far.
+fn drawOne(to: vk.CommandBuffer, k: usize) -> void {
+    const x = (7 * k) % (SIDE - 5)
+    const y = (13 * k + k / 61) % (SIDE - 5)
+    vk.cmdBindPipeline(&scene.dc, to, vk.PipelineBindPoint.graphics, if k % 2 == 0 { tested } else { over })
+    scene.window(to, @floatFromInt(f32, @intCast(i32, x)), @floatFromInt(f32, @intCast(i32, y)), 5.0, 5.0)
+    scene.scissor(to, @intCast(i32, x), @intCast(i32, y), 5, 5)
+    const constants = [8]f32{ 0.0, 0.0, 0.0, 0.0, channel(k % 256), channel((k / 256) % 256), channel((3 * k) % 256), 1.0 }
+    vk.cmdPushConstants(&scene.dc, to, scene.plain, BOTH, 0, 32, unsafe { @ptrCast(*const anyopaque, &constants) })
+    scene.draw(to, if k % 3 == 0 { far } else { near }, 6)
+}
+
+// The same in the answer.
+fn answerOne(k: usize) -> void {
+    const x = (7 * k) % (SIDE - 5)
+    const y = (13 * k + k / 61) % (SIDE - 5)
+    const its: u8 = if k % 3 == 0 { 6 } else { 2 }
+    var j = y
+    while j < y + 5 {
+        var i = x
+        while i < x + 5 {
+            const at = j * SIDE + i
+            if k % 2 != 0 || its <= eighths[at] {
+                scene.put(i, j, @intCast(u8, k % 256), @intCast(u8, (k / 256) % 256), @intCast(u8, (3 * k) % 256), 255)
+                if k % 2 == 0 { eighths[at] = its }
+            }
+            i += 1
+        }
+        j += 1
+    }
+}
+
+fn setUp() -> bool {
+    colour = scene.image(vk.Format.r8g8b8a8Unorm, W, W, vk.IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vk.IMAGE_USAGE_TRANSFER_SRC_BIT)
+    depth = scene.image(vk.Format.d32Sfloat, W, W, vk.IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)
+    back = scene.buffer(4 * 64 * 64, vk.BUFFER_USAGE_TRANSFER_DST_BIT)
+    pass = scene.pass(scene.clearing(vk.Format.r8g8b8a8Unorm, vk.Format.d32Sfloat))
+    frame = scene.framebuffer(pass, &colour, &depth)
+    if !scene.makeVertices(64) { return false }
+    var p = scene.pipe(pass)
+    p.fragment = shaders.Kind.pushed
+    p.depthTest = true
+    p.depthWrite = true
+    p.depthCompare = vk.CompareOp.lessOrEqual
+    tested = scene.pipeline(&p)
+    p.depthTest = false
+    p.depthWrite = false
+    p.over = true
+    over = scene.pipeline(&p)
+    near = scene.rectangle(0.0, 0.0, 64.0, 64.0, 0.25, 0.0, 0.0, 0.0, 1.0, false)
+    far = scene.rectangle(0.0, 0.0, 64.0, 64.0, 0.75, 0.0, 0.0, 0.0, 1.0, false)
+    middle = scene.rectangle(0.0, 0.0, 32.0, 64.0, 0.5, 0.0, 0.0, 0.0, 1.0, false)
+    return pass != 0 && frame != 0 && tested != 0 && over != 0 && back.bytes != 0
+}
+
+// The first draw: the left half white, at the middle depth.
+fn first(to: vk.CommandBuffer) -> void {
+    scene.use(to, tested, W, W)
+    const white = [8]f32{ 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0 }
+    vk.cmdPushConstants(&scene.dc, to, scene.plain, BOTH, 0, 32, unsafe { @ptrCast(*const anyopaque, &white) })
+    scene.draw(to, middle, 6)
+}
+
+// The last: what lies behind the middle depth, in blue.
+fn last(to: vk.CommandBuffer) -> void {
+    scene.use(to, tested, W, W)
+    const blue = [8]f32{ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0 }
+    vk.cmdPushConstants(&scene.dc, to, scene.plain, BOTH, 0, 32, unsafe { @ptrCast(*const anyopaque, &blue) })
+    scene.draw(to, far, 6)
+}
+
+fn answer(draws: usize) -> void {
+    scene.expect(SIDE, 0, 0, 0, 255)
+    scene.paint(0, 0, 32, SIDE, 255, 255, 255, 255)
+    var k: usize = 0
+    while k < SIDE * SIDE {
+        eighths[k] = if k % SIDE < 32 { 4 } else { 8 }
+        k += 1
+    }
+    k = 0
+    while k < draws {
+        answerOne(k)
+        k += 1
+    }
+    k = 0
+    while k < SIDE * SIDE {
+        if eighths[k] >= 6 { scene.put(k % SIDE, k / SIDE, 0, 0, 255, 255) }
+        k += 1
+    }
+}
+
+fn manyDraws() -> void {
+    scene.begin()
+    scene.beginPass(scene.cb, pass, frame, W, W, BLACK, vk.SubpassContents.inline_)
+    first(scene.cb)
+    var k: usize = 0
+    while k < DRAWS {
+        drawOne(scene.cb, k)
+        k += 1
+    }
+    last(scene.cb)
+    scene.endPass()
+    scene.readBack(&colour, &back, false)
+    const before = host.submits()
+    host.longest = 0
+    check(10, scene.submit() == vk.Result.success)
+    answer(DRAWS)
+    check(11, scene.matches(&colour, &back, 0))
+    if !scene.ours { return }
+    const words = wordsOf(scene.cb)
+    sayWords("9000 draws' words", words)
+    sayWords("in submits", host.submits() - before)
+    check(12, words > work.COPY_BYTES / 4 && host.submits() - before >= words / queue.PART_WORDS && host.longest <= work.COPY_BYTES / 16 + 256)
+}
+
+fn inherit(to: vk.CommandBuffer) -> void {
+    var inheritance = vk.CommandBufferInheritanceInfo.init()
+    inheritance.renderPass = pass
+    var info = vk.CommandBufferBeginInfo.init()
+    info.flags = vk.COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT
+    info.pInheritanceInfo = &inheritance
+    _ = vk.beginCommandBuffer(&scene.dc, to, &info)
+}
+
+fn manyInSecondary() -> void {
+    const second = scene.commandBuffer(vk.CommandBufferLevel.secondary)
+    const third = scene.commandBuffer(vk.CommandBufferLevel.secondary)
+    inherit(second)
+    first(second)
+    var k: usize = 0
+    while k < DRAWS {
+        drawOne(second, k)
+        k += 1
+    }
+    check(20, vk.endCommandBuffer(&scene.dc, second) == vk.Result.success)
+    inherit(third)
+    last(third)
+    check(21, vk.endCommandBuffer(&scene.dc, third) == vk.Result.success)
+    scene.begin()
+    scene.beginPass(scene.cb, pass, frame, W, W, BLACK, vk.SubpassContents.secondaryCommandBuffers)
+    const both = [2]vk.CommandBuffer{ second, third }
+    vk.cmdExecuteCommands(&scene.dc, scene.cb, 2, &both)
+    scene.endPass()
+    scene.readBack(&colour, &back, false)
+    check(22, scene.submit() == vk.Result.success)
+    answer(DRAWS)
+    check(23, scene.matches(&colour, &back, 0))
+    const freed = [2]vk.CommandBuffer{ second, third }
+    vk.freeCommandBuffers(&scene.dc, scene.device, scene.pool, 2, &freed)
+}
+
+fn manyRows() -> void {
+    const TALL: u32 = 4096
+    const every = vk.IMAGE_USAGE_TRANSFER_SRC_BIT | vk.IMAGE_USAGE_TRANSFER_DST_BIT
+    const tall = scene.image(vk.Format.r8g8b8a8Unorm, 33, TALL, every)
+    const from = scene.buffer(4 * 40 * 4096, vk.BUFFER_USAGE_TRANSFER_SRC_BIT)
+    const into = scene.buffer(4 * 40 * 4096, vk.BUFFER_USAGE_TRANSFER_DST_BIT)
+    check(30, tall.handle != 0 && from.bytes != 0 && into.bytes != 0)
+    const source = scene.wordsOf(&from)
+    const target = scene.wordsOf(&into)
+    var k: usize = 0
+    while k < 40 * 4096 {
+        source[k] = @intCast(u32, k) *% 2654435761
+        target[k] = 0xABABABAB
+        k += 1
+    }
+    var whole = scene.region(0, 0, 33, TALL)
+    whole.bufferRowLength = 40
+    const one: [*]const vk.BufferImageCopy = unsafe { @ptrCast([*]const vk.BufferImageCopy, &whole) }
+    scene.begin()
+    scene.toFill(&tall)
+    k = 0
+    while k < 8 {
+        vk.cmdCopyBufferToImage(&scene.dc, scene.cb, from.handle, tall.handle, vk.ImageLayout.transferDstOptimal, 1, one)
+        k += 1
+    }
+    scene.move(&tall, vk.ImageLayout.transferDstOptimal, vk.ImageLayout.transferSrcOptimal, vk.PIPELINE_STAGE_TRANSFER_BIT, vk.PIPELINE_STAGE_TRANSFER_BIT, vk.ACCESS_TRANSFER_WRITE_BIT, vk.ACCESS_TRANSFER_READ_BIT)
+    k = 0
+    while k < 8 {
+        vk.cmdCopyImageToBuffer(&scene.dc, scene.cb, tall.handle, vk.ImageLayout.transferSrcOptimal, into.handle, 1, one)
+        k += 1
+    }
+    check(31, scene.submit() == vk.Result.success)
+    var right = true
+    k = 0
+    while k < 40 * 4096 {
+        // (the last row's gap is not the copy's, nor is any other)
+        if target[k] != (if k % 40 < 33 { source[k] } else { 0xABABABAB }) { right = false }
+        k += 1
+    }
+    check(32, right)
+    scene.dropImage(&tall)
+    scene.dropBuffer(&from)
+    scene.dropBuffer(&into)
+}
+
+fn manySets() -> void {
+    const UNIFORM = vk.DescriptorType.uniformBufferDynamic
+    const values = scene.buffer(4096, vk.BUFFER_USAGE_UNIFORM_BUFFER_BIT)
+    check(40, values.bytes != 0)
+    const f = scene.floatsOf(&values)
+    var k: usize = 0
+    while k < 16 {
+        // (block k: the green of k sixteenths)
+        f[64 * k] = 0.0
+        f[64 * k + 1] = @floatFromInt(f32, @intCast(i32, 17 * k)) / 255.0
+        f[64 * k + 2] = 0.0
+        f[64 * k + 3] = 0.0
+        k += 1
+    }
+    var binding = vk.DescriptorSetLayoutBinding.init()
+    binding.binding = 0
+    binding.descriptorType = UNIFORM
+    binding.descriptorCount = 1
+    binding.stageFlags = BOTH
+    var layoutInfo = vk.DescriptorSetLayoutCreateInfo.init()
+    layoutInfo.bindingCount = 1
+    layoutInfo.pBindings = unsafe { @ptrCast([*]const vk.DescriptorSetLayoutBinding, &binding) }
+    var setLayout: vk.DescriptorSetLayout = 0
+    _ = vk.createDescriptorSetLayout(&scene.dc, scene.device, &layoutInfo, null, &setLayout)
+    var size = vk.DescriptorPoolSize.init()
+    size.type_ = UNIFORM
+    size.descriptorCount = 1
+    var poolInfo = vk.DescriptorPoolCreateInfo.init()
+    poolInfo.maxSets = 1
+    poolInfo.poolSizeCount = 1
+    poolInfo.pPoolSizes = unsafe { @ptrCast([*]const vk.DescriptorPoolSize, &size) }
+    var pool: vk.DescriptorPool = 0
+    _ = vk.createDescriptorPool(&scene.dc, scene.device, &poolInfo, null, &pool)
+    var setInfo = vk.DescriptorSetAllocateInfo.init()
+    setInfo.descriptorPool = pool
+    setInfo.descriptorSetCount = 1
+    setInfo.pSetLayouts = unsafe { @ptrCast([*]const vk.DescriptorSetLayout, &setLayout) }
+    var set: vk.DescriptorSet = 0
+    _ = vk.allocateDescriptorSets(&scene.dc, scene.device, &setInfo, unsafe { @ptrCast([*]vk.DescriptorSet, &set) })
+    var place = vk.DescriptorBufferInfo.init()
+    place.buffer = values.handle
+    place.range = 16
+    var write = vk.WriteDescriptorSet.init()
+    write.dstSet = set
+    write.dstBinding = 0
+    write.descriptorCount = 1
+    write.descriptorType = UNIFORM
+    write.pBufferInfo = unsafe { @ptrCast([*]const vk.DescriptorBufferInfo, &place) }
+    vk.updateDescriptorSets(&scene.dc, scene.device, 1, unsafe { @ptrCast([*]const vk.WriteDescriptorSet, &write) }, 0, null)
+    const layout = scene.layoutOf(unsafe { @ptrCast([*]const vk.DescriptorSetLayout, &setLayout) }, 1)
+    var p = scene.pipe(pass)
+    p.layout = layout
+    p.fragment = shaders.Kind.sums
+    shaders.place(&p.places, 0, 0)
+    const sums = scene.pipeline(&p)
+    check(41, setLayout != 0 && set != 0 && layout != 0 && sums != 0)
+    scene.begin()
+    scene.beginPass(scene.cb, pass, frame, W, W, BLACK, vk.SubpassContents.inline_)
+    scene.use(scene.cb, sums, W, W)
+    k = 0
+    while k < 40000 {
+        const offset = @intCast(u32, 256 * (k % 16))
+        vk.cmdBindDescriptorSets(&scene.dc, scene.cb, vk.PipelineBindPoint.graphics, layout, 0, 1, unsafe { @ptrCast([*]const vk.DescriptorSet, &set) }, 1, unsafe { @ptrCast([*]const u32, &offset) })
+        if k >= 39990 {
+            scene.scissor(scene.cb, 0, @intCast(i32, 4 * (k - 39990)), W, 4)
+            scene.draw(scene.cb, near, 6)
+        }
+        k += 1
+    }
+    scene.endPass()
+    scene.readBack(&colour, &back, false)
+    check(42, scene.submit() == vk.Result.success)
+    scene.expect(SIDE, 0, 0, 0, 255)
+    k = 0
+    while k < 10 {
+        scene.paint(0, 4 * k, SIDE, 4 * k + 4, 0, @intCast(u8, 17 * ((39990 + k) % 16)), 0, 255)
+        k += 1
+    }
+    check(43, scene.matches(&colour, &back, 0))
+    scene.dropPipeline(sums)
+    vk.destroyPipelineLayout(&scene.dc, scene.device, layout, null)
+    vk.destroyDescriptorPool(&scene.dc, scene.device, pool, null)
+    vk.destroyDescriptorSetLayout(&scene.dc, scene.device, setLayout, null)
+    scene.dropBuffer(&values)
+}
+
+fn nothingAgain() -> void {
+    scene.begin()
+    scene.beginPass(scene.cb, pass, frame, W, W, BLACK, vk.SubpassContents.inline_)
+    scene.use(scene.cb, over, W, W)
+    drawOne(scene.cb, 1)
+    const at = commands.bufferOf(scene.cb)
+    const after = at.*.at
+    drawOne(scene.cb, 1)
+    const same = at.*.at - after
+    vk.cmdBindPipeline(&scene.dc, scene.cb, vk.PipelineBindPoint.graphics, tested)
+    vk.cmdBindPipeline(&scene.dc, scene.cb, vk.PipelineBindPoint.graphics, over)
+    scene.draw(scene.cb, far, 6)
+    const moved = at.*.at - after - same
+    scene.endPass()
+    scene.readBack(&colour, &back, false)
+    sayWords("the same draw again", same)
+    sayWords("one from another vertex", moved)
+    check(50, same == 3 && moved == 6)
+    check(51, scene.submit() == vk.Result.success)
+    scene.expect(SIDE, 0, 0, 0, 255)
+    answerOne(1)
+    check(52, scene.matches(&colour, &back, 0))
+}
+
+fn busyAtFirst() -> void {
+    scene.begin()
+    scene.beginPass(scene.cb, pass, frame, W, W, BLACK, vk.SubpassContents.inline_)
+    first(scene.cb)
+    var k: usize = 0
+    while k < DRAWS {
+        drawOne(scene.cb, k)
+        k += 1
+    }
+    last(scene.cb)
+    scene.endPass()
+    scene.readBack(&colour, &back, false)
+    const before = host.busyAnswers()
+    host.setBusy(3)
+    check(60, scene.submit() == vk.Result.success && host.busyAnswers() == before + 3)
+    answer(DRAWS)
+    check(61, scene.matches(&colour, &back, 0))
+    vk.destroyFence(&scene.dc, scene.device, scene.fence, null)
+    var fenceInfo = vk.FenceCreateInfo.init()
+    _ = vk.createFence(&scene.dc, scene.device, &fenceInfo, null, &scene.fence)
+    host.setRoom(2)
+    const submits = host.submits()
+    const busy = host.busyAnswers()
+    var info = vk.SubmitInfo.init()
+    info.commandBufferCount = 1
+    info.pCommandBuffers = unsafe { @ptrCast([*]const vk.CommandBuffer, &scene.cb) }
+    check(62, vk.queueSubmit(&scene.dc, scene.queue, 1, unsafe { @ptrCast([*]const vk.SubmitInfo, &info) }, scene.fence) == vk.Result.success)
+    const parts = host.submits() - submits
+    check(63, parts > 3 && host.busyAnswers() - busy >= parts - 2 && host.naps() == 0)
+    check(64, vk.getFenceStatus(&scene.dc, scene.device, scene.fence) == vk.Result.notReady && vk.queueWaitIdle(&scene.dc, scene.queue) == vk.Result.success && vk.getFenceStatus(&scene.dc, scene.device, scene.fence) == vk.Result.success)
+    check(65, scene.matches(&colour, &back, 0))
+    host.setRoom(0)
+}
+
+pub fn main(arguments: [][*]const u8) -> u8 {
+    scene.across = 64.0
+    scene.down = 64.0
+    if !scene.open(arguments) || !setUp() { return 1 }
+    manyDraws()
+    manyInSecondary()
+    manyRows()
+    manySets()
+    if scene.ours {
+        nothingAgain()
+        busyAtFirst()
+    }
+    return scene.verdict()
+}

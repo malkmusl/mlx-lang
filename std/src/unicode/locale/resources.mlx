@@ -22,39 +22,44 @@ const environment_module = @import("std.unicode.environment")
 
 pub const NONE: u32 = 4294967295
 
-// The mapped file (0 when it is not), and whether it was looked for.
-var base: usize = 0
-var tried: bool = false
-var localeCount: u32 = 0
-var keyCount: u32 = 0
-var localeTable: usize = 0
-var keyTable: usize = 0
-var entryTable: usize = 0
-var stringOffsets: usize = 0
-var stringBytes: usize = 0
+// The mapped file's address: 0 before it was looked for, NOT_THERE when
+// there is none.
+const NOT_THERE: usize = 1
+var mapped: @shared(usize) = 0
 
-fn mapFile(path: [*]const u8) -> bool {
+// The file's first bytes say how many locales and keys there are, and
+// where its tables lie.
+const LOCALE_COUNT: usize = 12
+const KEY_COUNT: usize = 16
+const LOCALE_TABLE: usize = 28
+const KEY_TABLE: usize = 32
+const ENTRY_TABLE: usize = 36
+const STRING_OFFSETS: usize = 40
+const STRING_BYTES: usize = 44
+
+// (Asked for once there is data: ready.)
+fn header(at: usize) -> u32 { return m.get32(@atomicLoad(usize, &mapped, acquire) + at) }
+
+fn table(at: usize) -> usize {
+    const base = @atomicLoad(usize, &mapped, acquire)
+    return base + @intCast(usize, m.get32(base + at))
+}
+
+// The file at `path`, mapped; 0 when it is not the data.
+fn mapFile(path: [*]const u8) -> usize {
     const file = std.fs.open(path, std.fs.READ_ONLY, 0)
-    if !std.fs.isValid(file) { return false }
+    if !std.fs.isValid(file) { return 0 }
     var status: std.fs.Stat = undefined
     if std.fs.fileStatus(file, &status) != 0 || status.size < 64 {
         _ = std.fs.close(file)
-        return false
+        return 0
     }
     // Read only, private.
     const address = std.fs.mapFile(file, @intCast(usize, status.size))
     _ = std.fs.close(file)
-    if address == 0 { return false }
-    if !m.same(m.bytes(address, 8), "MLXCLDR\x00") || m.get32(address + 8) != 1 { return false }
-    localeCount = m.get32(address + 12)
-    keyCount = m.get32(address + 16)
-    localeTable = address + @intCast(usize, m.get32(address + 28))
-    keyTable = address + @intCast(usize, m.get32(address + 32))
-    entryTable = address + @intCast(usize, m.get32(address + 36))
-    stringOffsets = address + @intCast(usize, m.get32(address + 40))
-    stringBytes = address + @intCast(usize, m.get32(address + 44))
-    base = address
-    return true
+    if address == 0 { return 0 }
+    if !m.same(m.bytes(address, 8), "MLXCLDR\x00") || m.get32(address + 8) != 1 { return 0 }
+    return address
 }
 
 // The directory of the library, from /proc/self/maps: where the file
@@ -108,57 +113,62 @@ fn libraryDirectory(into: [*]u8, capacity: usize) -> usize {
 // module stays pure std without declaring dladdr. On brixOS (no /proc)
 // this finds ../share/mlx-unicode/cldr.dat beside lib/. Relative paths
 // left by a chdir fall through to /proc/self/maps (libraryDirectory).
-var loadedDir: [4000]u8 = undefined
-var loadedDirLength: usize = 0
+//
+// (Written once, before anything here is asked for: the directory's
+// length, stored last, says that it is there.)
+var loadedDir: @shared([4000]u8) = undefined
+var loadedDirLength: @shared(usize) = 0
 
 pub fn setLoadedPath(c_path: usize) -> void {
     if c_path == 0 { return }
     const path = m.cSlice(c_path)
     var slash = path.length
     while slash > 0 && path[slash - 1] != 47 { slash -= 1 }
-    if slash < 2 || slash - 1 >= 4000 { return }
+    if slash < 2 || slash - 1 >= 4000 || @atomicLoad(usize, &loadedDirLength, monotonic) != 0 { return }
     var index: usize = 0
     while index < slash - 1 {
-        loadedDir[index] = path[index]
+        unsafe { loadedDir[index] = path[index] }
         index += 1
     }
-    loadedDirLength = slash - 1
+    @atomicStore(usize, &loadedDirLength, slash - 1, release)
 }
 
 fn copyLoadedDir(into: [*]u8, capacity: usize) -> usize {
-    if loadedDirLength == 0 || loadedDirLength >= capacity { return 0 }
+    const length = @atomicLoad(usize, &loadedDirLength, acquire)
+    if length >= capacity { return 0 }
     var index: usize = 0
-    while index < loadedDirLength {
-        into[index] = loadedDir[index]
+    while index < length {
+        unsafe { into[index] = loadedDir[index] }
         index += 1
     }
-    return loadedDirLength
+    return length
 }
 
-// Whether the file is mapped (looked for once; threads that look at the
-// same time may each map it, which costs only the mapping).
+// Whether there is data. (Threads that look for the file at the same time
+// may each map it; one mapping is used from then on, and stays.)
 fn ready() -> bool {
-    if base != 0 { return true }
-    if tried { return false }
-    const mapped = search()
-    tried = true
-    return mapped
+    const there = @atomicLoad(usize, &mapped, acquire)
+    if there != 0 { return there != NOT_THERE }
+    const found = lookForFile()
+    const mine = if found == 0 { NOT_THERE } else { found }
+    const placed = @cmpxchgStrong(usize, &mapped, 0, mine, acq_rel, acquire)
+    return (if placed.0 { mine } else { placed.1 }) != NOT_THERE
 }
 
-fn search() -> bool {
+fn lookForFile() -> usize {
     var path: [4096]u8 = undefined
     const bytes: [*]u8 = unsafe { @ptrCast([*]u8, &path) }
     if environment_module.value("MLX_UNICODE_DATA", bytes, 4096) > 0 { return mapFile(bytes) }
-    if besideDirectory(bytes, copyLoadedDir(bytes, 4000)) { return true }
-    if besideDirectory(bytes, libraryDirectory(bytes, 4000)) { return true }
-    if besideDirectory(bytes, programDirectory(bytes, 4000)) { return true }
-    return mapFile("/usr/share/mlx-unicode/cldr.dat".pointer)
+    var address = besideDirectory(bytes, copyLoadedDir(bytes, 4000))
+    if address == 0 { address = besideDirectory(bytes, libraryDirectory(bytes, 4000)) }
+    if address == 0 { address = besideDirectory(bytes, programDirectory(bytes, 4000)) }
+    return if address != 0 { address } else { mapFile("/usr/share/mlx-unicode/cldr.dat".pointer) }
 }
 
 // Maps ../share/mlx-unicode/cldr.dat beside the directory whose path
 // the first `directory` bytes of `bytes` are (none when 0).
-fn besideDirectory(bytes: [*]u8, directory: usize) -> bool {
-    if directory == 0 { return false }
+fn besideDirectory(bytes: [*]u8, directory: usize) -> usize {
+    if directory == 0 { return 0 }
     const rest = "/../share/mlx-unicode/cldr.dat\x00"
     var index: usize = 0
     while index < rest.length {
@@ -181,13 +191,13 @@ pub fn available() -> bool { return ready() }
 
 // String ID of the file.
 pub fn string(id: u32) -> []const u8 {
-    const start = m.get32(stringOffsets + @intCast(usize, id) * 4)
-    const end = m.get32(stringOffsets + @intCast(usize, id) * 4 + 4)
-    return m.bytes(stringBytes + @intCast(usize, start), @intCast(usize, end - start - 1))
+    const start = m.get32(table(STRING_OFFSETS) + @intCast(usize, id) * 4)
+    const end = m.get32(table(STRING_OFFSETS) + @intCast(usize, id) * 4 + 4)
+    return m.bytes(table(STRING_BYTES) + @intCast(usize, start), @intCast(usize, end - start - 1))
 }
 
 // The address of string ID (it ends in NUL), for C.
-pub fn stringAddress(id: u32) -> usize { return stringBytes + @intCast(usize, m.get32(stringOffsets + @intCast(usize, id) * 4)) }
+pub fn stringAddress(id: u32) -> usize { return table(STRING_BYTES) + @intCast(usize, m.get32(table(STRING_OFFSETS) + @intCast(usize, id) * 4)) }
 
 // The address (C string) of the data's string TEXT is when TEXT is one of
 // its key's names: TEXT itself when it is in the data, which key parts
@@ -211,15 +221,15 @@ fn order(a: []const u8, b: []const u8) -> i32 {
 // ---------------------------------------------------------------------------
 // Locales.
 
-pub fn localeName(index: u32) -> []const u8 { return string(m.get32(localeTable + @intCast(usize, index) * 16)) }
-pub fn parent(index: u32) -> u32 { return m.get32(localeTable + @intCast(usize, index) * 16 + 4) }
-pub fn count() -> u32 { return if ready() { localeCount } else { 0 } }
+pub fn localeName(index: u32) -> []const u8 { return string(m.get32(table(LOCALE_TABLE) + @intCast(usize, index) * 16)) }
+pub fn parent(index: u32) -> u32 { return m.get32(table(LOCALE_TABLE) + @intCast(usize, index) * 16 + 4) }
+pub fn count() -> u32 { return if ready() { header(LOCALE_COUNT) } else { 0 } }
 
 // The locale named NAME exactly (CLDR's form: "de-AT"), or NONE.
 pub fn exact(name: []const u8) -> u32 {
     if !ready() { return NONE }
     var low: u32 = 0
-    var high = localeCount
+    var high = header(LOCALE_COUNT)
     while low < high {
         const middle = low + (high - low) / 2
         const c = order(localeName(middle), name)
@@ -331,21 +341,21 @@ fn shortened(name: []const u8, keep: usize) -> u32 {
 // ---------------------------------------------------------------------------
 // Keys and values.
 
-pub fn keyName(index: u32) -> []const u8 { return string(m.get32(keyTable + @intCast(usize, index) * 4)) }
-pub fn keys() -> u32 { return if ready() { keyCount } else { 0 } }
+pub fn keyName(index: u32) -> []const u8 { return string(m.get32(table(KEY_TABLE) + @intCast(usize, index) * 4)) }
+pub fn keys() -> u32 { return if ready() { header(KEY_COUNT) } else { 0 } }
 
 // The index of key PATH, or NONE.
 pub fn key(path: []const u8) -> u32 {
     if !ready() { return NONE }
     const at = lowerBound(path)
-    if at < keyCount && m.same(keyName(at), path) { return at }
+    if at < header(KEY_COUNT) && m.same(keyName(at), path) { return at }
     return NONE
 }
 
 // The first key not before TEXT.
 pub fn lowerBound(text: []const u8) -> u32 {
     var low: u32 = 0
-    var high = keyCount
+    var high = header(KEY_COUNT)
     while low < high {
         const middle = low + (high - low) / 2
         if order(keyName(middle), text) < 0 { low = middle + 1 } else { high = middle }
@@ -355,13 +365,13 @@ pub fn lowerBound(text: []const u8) -> u32 {
 
 // The value of key KEY in LOCALE alone (no parents): its string, or NONE.
 pub fn own(locale: u32, keyIndex: u32) -> u32 {
-    const row = localeTable + @intCast(usize, locale) * 16
+    const row = table(LOCALE_TABLE) + @intCast(usize, locale) * 16
     var low = m.get32(row + 8)
     var high = low + m.get32(row + 12)
     while low < high {
         const middle = low + (high - low) / 2
-        const k = m.get32(entryTable + @intCast(usize, middle) * 8)
-        if k == keyIndex { return m.get32(entryTable + @intCast(usize, middle) * 8 + 4) }
+        const k = m.get32(table(ENTRY_TABLE) + @intCast(usize, middle) * 8)
+        if k == keyIndex { return m.get32(table(ENTRY_TABLE) + @intCast(usize, middle) * 8 + 4) }
         if k < keyIndex { low = middle + 1 } else { high = middle }
     }
     return NONE

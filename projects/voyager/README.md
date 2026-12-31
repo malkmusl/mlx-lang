@@ -45,10 +45,121 @@ A tab a page opens (`window.open`, a `target=_blank` link) is shown at
 once; a link opened with the middle button or Ctrl+click stays behind.
 Closing the last tab closes the window.
 
+## The window
+
+The window opens 1440 by 900, smaller where the desktop leaves it less,
+and the next time at the size it was last given (maximized, the size it
+had before): `window = 1680x1000` in `~/.config/mlx/voyager.conf`
+(`--size WIDTHxHEIGHT` asks for one size this once). Where it is too
+narrow to leave a page 1000 pixels beside the open sidebar, the sidebar
+starts folded.
+
+A page is told a desktop browser's window from its first script on: the
+first page is loaded when the compositor has given the window its size
+(its connection is made and the machine's fonts are listed meanwhile),
+`innerWidth` is the page's, `outerWidth` the window's, `screen.width`
+and `screen.availWidth` the output's and the part of it the desktop
+leaves to windows (std.ui.host's `screen`), a press's `screenX` its place
+in the window (no program is told where on the screen its window is), and
+the pointer is a mouse (`hover`, `pointer: fine`). Sites that send what is narrow or touched to
+their pages for telephones so send Voyager their desktop's
+([`projects/webkit/PORT.md`](../webkit/PORT.md), "What a page is told of
+its window"; `tools/check_voyager.sh`, part 28). The pictures on this
+page are of a window of 960 by 640 (`tools/voyager_screenshots.sh`).
+
+What WebKit's own browsers switch on for their pages is on in Voyager
+as far as the port has it: pictures with `loading=lazy` are fetched as
+they come near the window, `visualViewport`, `navigator.sendBeacon`,
+`navigator.permissions`, `CompressionStream`, WebKit's site quirks
+(PORT.md lists what is still missing beside Epiphany: service workers,
+notifications, Web Audio, element fullscreen, VP9 among them).
+
 Scrolling and CSS animations of `transform` and `opacity` run on the
 compositor thread (PORT.md, M8): the wheel moves the page's layers without
 painting it again on the main thread, and the animation above turns at
 the display's rate (the tour shows both).
+
+## Threads
+
+The window has a thread of its own. What a page does (a script that
+computes, a long layout, a picture decoded) is done on the process's
+first thread, where WebCore has always run; the window, with everything
+of Voyager's the user sees but the pages, runs on a second one and
+waits for the first for nothing. While a page is busy the toolbar, the
+sidebar, the tabs, the address field, the downloads' popover and the
+window's size and close button answer as ever, a new tab is there at
+once (empty until the engine has heard of it), the wheel scrolls the
+page and the boxes in it, and the frames the compositor's thread makes
+without the main one (that scrolling, CSS animations of `transform` and
+`opacity`, a video's pictures) are shown. What the user asks of the page
+meanwhile (a click, a key, an address) waits in its order and happens
+when the page is back; of a run of pointer motions or window sizes that
+waited, the last counts. A click hits what was under the pointer when it
+was made, whatever has scrolled since.
+
+- `pilot.mlx`: the first thread. It starts the window on a Safe Thread
+  (std.thread, in a scope: the compiler refuses a variable the two would
+  both reach, MLX-E7008), takes the window's commands, calls the engine
+  for each, turns WebCore's loop and says what changed of the tabs.
+- `voyager.mlx`: the window's thread (std.ui.host's `runBeside`). It
+  calls nothing of the engine's. It sleeps until the display server or
+  its wake has something; by itself it looks every 15 ms after an input
+  and while something is owed (commands that wait, a tab that loads, the
+  caret in the address field), and ten times a second at rest.
+- `link.mlx`: what passes between them, all of it std.sync: commands
+  and news (channels of plain messages, their texts as frozen bytes in
+  channels beside them), the frame the window wants and what it got,
+  the wheel, a few atomic words, and a wake for each side
+  (std.task.wake: an event counter on Linux, a native stream on brixOS).
+- `engine.cpp` has two threads of WebKit's own beside the first: one
+  copies the shown tab's newest composited frame into the window's
+  buffer whenever the window draws, one gives the wheel's steps to the
+  page's scrolling thread. Neither asks the first for anything.
+  ([`projects/webkit/PORT.md`](../webkit/PORT.md), "Voyager's threads".)
+
+A page that does not take the window's commands for a second is said
+not to answer: the window's title gets "(does not answer)" until it
+does. Closing the window always ends Voyager: what the user had still
+asked for is done, a script that has not come back after a second is
+ended, with no other of the pages' run after it, and after four seconds
+(a page held by something else than a script) the process ends without
+the page.
+
+What the window does wait for is the picture: a draw needs the page's
+frame, a copy of a few milliseconds. When it has not come after a
+second (a graphics card that hangs), the window goes on without:
+it can be closed, its toolbar is drawn again when the frame is there.
+
+Ctrl+C asks the page for its selection and does not wait for it: a
+Ctrl+V right after it, in the page or in the address field, pastes what
+that copy took, whenever the page says it (in the address field the
+keys typed after it wait behind it).
+
+What the wheel still asks the page for: a page with a wheel listener that
+may prevent the scrolling has 0.4 s to say so for the first step of a
+turn of the wheel (as in Firefox), and is scrolled if it does not; a list
+box, a page's zoom with Ctrl held and a page before its first picture are
+the first thread's to scroll. What scrolls into view while the page
+computes is painted when it is back: a wheel turned far shows the page's
+ground until then.
+
+Not yet: a page
+that asks with `confirm`, `prompt` or before it is left still asks on
+the main thread; with `--no-compositing` (no compositor thread) the
+window waits for the page as before. A tab the window opens has an id
+of the window's own in the trace (1048576 and up).
+
+`tools/check_voyager_threads.sh` (the compiler's thread report: nothing
+shared, Linux and brixOS; a copy with a shared word is refused) and
+`tools/check_voyager.sh`, part 30 (hang.html: a script of six seconds,
+and one that never ends under a window that is closed);
+`tools/check_voyager_window.sh` (the same played hard, with the thread
+runtime's checks on: folds, keys and clicks over a page that computes,
+a storm of tabs and sizes, the window closed at any moment, a click right
+before and right after the wheel, a real wheel turned over such a page
+and how many pictures a second were seen of it, keys in a page, a box and
+an iframe: [`tests/ruler.html`](tests/ruler.html), whose every pixel says
+which part of which scroller it is).
 
 ## The address field
 
@@ -216,16 +327,17 @@ repository's), the toolchain, the commit, the user agent and where the
 profile and the cache are.</td>
 <td width="50%"><img src="screenshots/about-light.png" alt="voyager://about"><br>
 <b>voyager://about</b> (or <code>about:about</code>), the page Voyager
-starts with: its icon, version and engine.</td>
+starts with: its icon, version and engine, and how pages are composed.</td>
 </tr>
 </table>
 
 | Page | What it shows |
 | --- | --- |
 | `voyager://` | the index of Voyager's pages |
-| `voyager://about` | Voyager, its version and engine |
+| `voyager://about` | Voyager, its version and engine, and what composes pages and paints their tiles now: the graphics card or the processor, and why |
 | `voyager://version` | everything about this build, as `chrome://version` |
 | `voyager://downloads` | the downloads, with the popover's actions |
+| `voyager://gpu` | how pages are composed and what a frame cost the last times one moved (below) |
 
 An unknown `voyager://` page is a 404 page. The pages are made by
 [`pages.mlx`](pages.mlx), in the theme's light and dark colours.
@@ -256,6 +368,7 @@ naming the engine and the window system (PORT.md, "The user agent").
 | Alt+Left, Alt+Right | back, forward |
 | Ctrl+C, Ctrl+V | copy, paste (the compositor's clipboard; Ctrl+X too in the address field) |
 | Middle click, Ctrl+click on a link | open it in a tab behind |
+| Page Up, Page Down, Space, arrows, Home, End | the page's, or the box's or the frame's that was clicked: a page, a line, the beginning, the end |
 | Escape (popover open) | close the downloads popover |
 
 ## Building and running
@@ -274,6 +387,53 @@ way the desktop's programs draw), else on the CPU; `--compositing` asks for
 one, and `VOYAGER_TRACE=1` says which it became and why
 ([`projects/webkit/PORT.md`](../webkit/PORT.md), "Compositing on the card
 without a graphics ring").
+What a frame costs, for a test on the real machine: scroll a page, open
+`voyager://gpu` in another tab (Ctrl+T) and look at it, or take a photograph
+of it. A row there is three seconds in which a page moved, or the last one
+or two before another tab was shown (ten frames and more; the last twelve
+rows are kept, those of Voyager's own pages are left out), with the page's
+site; marked in it is what took longest over a frame: the page's update on
+the main thread, its tiles' painting, the compositor or the card. Below the
+rows is the newest one in full. With `VOYAGER_TRACE=1` each such span, and
+each with fewer frames, is a line on standard error too:
+
+    voyager: gpu: composed by the graphics card (..., our own driver), tiles
+    painted by the processor and uploaded; www.example.org, 3.0 s: fps 26.3
+    (79 frames), shown 13.0, at most 161 ms apart; a frame: update 20.1
+    tiles 4.2 flush 0.9 compose 2.7 wait 0.0 ms; a frame taken: 5.44 ms,
+    there 7.55 ms after it was asked for, given to the card in 1.14 and
+    drawn and copied by it 4.97 ms later (13.81 MB); our driver a frame: 1.0
+    submits 10905 words 237 draws 0.7 passes 977 copies 9.02 MB, in the
+    card's submit 0.31 ms, 1.5 waits 2.26 ms, no room 0 times
+
+(A news page scrolled by a script on the development machine, the card a
+model that takes 2.5 ms a submit: MLX_VULKAN_CARD=host.)
+
+In the line's order: which path composes and who paints the tiles; the site;
+frames composed a second, those the window showed, and the longest time
+between two of them (a second and more is a page at rest); the mean of a
+page's update on the main thread (style, layout, recording), of an update's
+wait for its tiles' painting, of the compositor taking the layers' changes
+and uploading tiles (flush), of composing, of the wait for the frame's
+pixels; how long taking a frame held the window's thread (where the card
+needs more than 8 ms it is not waited for), how long after the window's
+asking it was there, and of a frame on the card the time ANGLE's work was
+given to it and the time until the card had drawn the frame and copied it
+into the window's buffer; then what our Vulkan driver counted a frame
+(submits and their words, draws, render passes, copy packets and megabytes
+copied by the card, uploads and the window's frame together, the time in the
+card's submit, which is the kernel's check of the stream, the waits for the
+card and their time, and submits the card had no room for at first). The
+driver's part is missing with another driver; on the processor's path the
+card's part is missing too. The sums are the process's, so what a tab behind
+composes is in the shown one's row (a tab that is not shown composes
+nothing).
+The page also shows `ANGLE_FEATURE_OVERRIDES_*`,
+`MLX_COMPOSITING` and `MLX_PAINTING` of the environment when they are set
+(ANGLE obeys the first two after everything the port asks of it).
+`MLX_PAINTING=gpu` is a trial: the tiles painted by the card too on our
+own driver, which is not the default there (projects/webkit/PORT.md); the
+line and the page then say "tiles painted by the graphics card".
 `VOYAGER_TRACE=1` says on standard error what Voyager does, among it
 each page's end: `voyager: tab N loaded: URL TITLE`, or `voyager: tab N
 failed: URL (DOMAIN CODE: WHY)`, why as the network layer says it
@@ -339,6 +499,46 @@ tour is a `shot` every 100 ms (250 ms while the download comes in, shown
 at twice the speed), made 800 pixels wide as they come; Pillow turns the
 frames into PNGs and the tour into a GIF with one palette for all its
 frames. It takes about four minutes.
+
+The frames a page shows, counted by what the window commits and not by
+`requestAnimationFrame`: the test host's script command `times FILE`
+writes a line `MS HASH` for every frame Voyager commits (the monotonic
+clock's milliseconds and a hash of every 16th pixel of every 16th row: a
+frame that shows nothing new has the hash of the one before), and
+`scroll N` plays real wheel events. With `MLX_TRACE_COMPOSITOR=2` Voyager
+writes the time line of its frame chain (tick, update, tiles, the
+compositor's frame, the window's take, wheel events), which
+`tools/voyager_chain.py LOG` turns into the table of who waited for whom
+(projects/webkit/PORT.md, "The frame chain"). How a page scrolls as it is
+seen: the test host's `roll VALUE COUNT EVERY` turns a real wheel by the
+clock, `times FILE` and `rows FILE` keep every picture's time and rows,
+and `tools/scroll_seen.py TIMES ROWS` reads from them the scrolled
+pictures a second, the gaps between them and the time from a step to its
+picture (`--chain LOG` from the time line, where a picture says nothing); `MLX_FRAME_CHAIN=serial` is
+the chain's order before, to compare with, and `MLX_SCROLLING=main`
+takes a page's scrolling tree away (every step of a wheel on the main
+thread, as it was; with the tree, the default, the scrolling thread moves
+the layers and their frame is composed without the page: PORT.md,
+"Scrolling without the page"). `MLX_TEST_WHEEL=AFTER,STEPS,EVERY,DELTA[,X,Y[,TAKE[,BARE]]]`
+turns a wheel over the first page and takes its frames from a thread of
+the engine's own, as a window on its own thread would, and says what came
+of it ("test wheel: ..."): [`tests/threadscroll.html`](tests/threadscroll.html),
+a page scrolled while its script runs, is checked with it (what the page
+does is in its address: `?spin`, `?hang`, `?frame`, `?listen`, `?smooth`,
+`?again`; its first lines say what each is). `tools/check_voyager_driver.sh`
+turns that wheel while the graphics card is lost.
+`tools/check_voyager.sh` plays a wheel over
+[`tests/wheel.html`](tests/wheel.html), whose listener may prevent the
+scrolling: the first step of a wheel's sequence is the page's, the rest
+scroll at once. Three more scenarios hold what a page making its next
+update while the last is painted could break:
+[`tests/busy.html`](tests/busy.html) on displays of 120 and 240 frames a
+second (a page with a busy main thread never stands still, and no update
+of it runs over a frame that the window could still draw),
+[`tests/beside.html`](tests/beside.html) (a page beside a video that
+plays: no old pixels stay) and
+[`tests/webgllate.html`](tests/webgllate.html) (a canvas drawn by WebGL
+outside of the page's updates: no half drawn state is seen).
 
 `VOYAGER_SCREENSHOTS_WEB=1` adds the pictures of real sites
 (`wikipedia.png`, `hn-forced-dark.png`; Voyager's environment is the

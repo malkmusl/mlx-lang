@@ -5,6 +5,8 @@ written in Mlx on `std.ui` (no GTK, Qt or libc) in the same glass sidebar,
 translucent card and wallpaper-prism design language as `control`, `pulsar`
 and `comet`.
 
+![Lander on a machine without a disk](../../brix/screenshots/lander.png)
+
 It supports both platforms in a single program:
 
 - **MLX Linux** (default on Linux): locates the repository checkout

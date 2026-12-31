@@ -1,0 +1,279 @@
+// std.shared.heap's cache a thread (std/src/shared/cache.mlx;
+// docs/internals/threads/SMART-RUNTIME.md 3.5):
+//   - blocks come zeroed, of the size and alignment asked for, and no two
+//     that are out at once overlap, in one thread and between six that
+//     hand their blocks to one another;
+//   - the heap's live bytes are exact once the threads have ended, and
+//     what a thread's cache held is there for the next one: hundreds of
+//     threads one after the other take no new slab;
+//   - blocks grow in place in their class, move between classes and to
+//     mappings of their own and back, and keep their bytes;
+//   - a block of std.heap's plain allocator is freed through it, and the
+//     other way round;
+//   - after std.heap.deinit() no block of before is handed out.
+// Under MLX_LEAK_CHECK=1 the same, every block seen by the debug
+// allocator (tools/check_std_task.sh).
+const std = @import("std")
+const crash = @import("std.crash")
+const leaks = @import("std.leaks")
+const heap = @import("std.heap")
+const shared = @import("std.shared")
+const thread = @import("std.thread")
+
+const Block = struct {
+    address: usize
+    length: usize
+    seed: usize
+}
+
+fn byteAt(address: usize) -> *u8 { unsafe { return @ptrFromInt(*u8, address) } }
+
+fn zeroed(address: usize, length: usize) -> bool {
+    var at: usize = 0
+    while at < length {
+        if byteAt(address + at).* != 0 { return false }
+        at += 1
+    }
+    return true
+}
+
+fn paint(block: *const Block, upTo: usize) -> void {
+    var at: usize = 0
+    while at < upTo {
+        byteAt(block.*.address + at).* = @intCast(u8, (block.*.seed + at * 3) % 251)
+        at += 1
+    }
+}
+
+fn painted(block: *const Block, upTo: usize) -> bool {
+    var at: usize = 0
+    while at < upTo {
+        if byteAt(block.*.address + at).* != @intCast(u8, (block.*.seed + at * 3) % 251) { return false }
+        at += 1
+    }
+    return true
+}
+
+fn next(seed: *usize) -> usize {
+    var value = seed.*
+    value ^= value << 13
+    value ^= value >> 7
+    value ^= value << 17
+    seed.* = value
+    return value
+}
+
+fn take(seed: *usize, into: *Block) -> bool {
+    const random = next(seed)
+    into.*.length = 1 + (random >> 8) % (if random % 16 == 0 { 40000 } else { 300 })
+    const alignment = @intCast(usize, 1) << @intCast(u6, (random >> 40) % 8)
+    const memory = shared.heap.alloc(into.*.length, alignment)
+    if memory == null { return false }
+    into.*.address = @intFromPtr(memory.?)
+    into.*.seed = random % 65536
+    // (The alignment comes back from the length and the seed's place.)
+    into.*.seed = into.*.seed * 256 + alignment
+    if into.*.address % alignment != 0 || !zeroed(into.*.address, into.*.length) { return false }
+    paint(into, into.*.length)
+    return true
+}
+
+fn give(block: *Block) -> bool {
+    const right = painted(block, block.*.length)
+    unsafe { shared.heap.free(@ptrFromInt([*]u8, block.*.address), block.*.length, block.*.seed % 256) }
+    block.*.address = 0
+    return right
+}
+
+// ------------------------------------------------------------- one thread
+
+fn alone() -> usize {
+    const before = heap.liveBytes()
+    var blocks: [400]Block = undefined
+    var seed: usize = 88172645463325252
+    var at: usize = 0
+    while at < 400 {
+        blocks[at].address = 0
+        at += 1
+    }
+    var round: usize = 0
+    while round < 30000 {
+        const which = next(&seed) % 400
+        if blocks[which].address == 0 {
+            if !take(&seed, &blocks[which]) { return 1 }
+        } else {
+            if !give(&blocks[which]) { return 2 }
+        }
+        round += 1
+    }
+    var live: usize = 0
+    at = 0
+    while at < 400 {
+        if blocks[at].address != 0 { live += blocks[at].length }
+        at += 1
+    }
+    if heap.liveBytes() != before + live { return 3 }
+    at = 0
+    while at < 400 {
+        if blocks[at].address != 0 && !give(&blocks[at]) { return 4 }
+        at += 1
+    }
+    return if heap.liveBytes() == before { 0 } else { 5 }
+}
+
+// ------------------------------------------------- from thread to thread
+
+// A table of places: a thread takes what lies there and leaves another.
+var table: @shared([256]usize) = undefined
+var wrong: @shared(u32) = 0
+
+fn trades(argument: usize) -> void {
+    var seed = argument * 7919 + 1234567
+    var round: usize = 0
+    while round < 12000 {
+        const memory = shared.heap.alloc(@sizeOf(Block), 8)
+        if memory == null {
+            @atomicStore(u32, &wrong, 1, release)
+            return
+        }
+        const block = unsafe { @ptrCast(*Block, memory.?) }
+        if !take(&seed, block) { @atomicStore(u32, &wrong, 2, release) }
+        const old = @atomicRmw(usize, &table[next(&seed) % 256], xchg, @intFromPtr(block), acq_rel)
+        if old != 0 { drop(old) }
+        round += 1
+    }
+}
+
+fn drop(address: usize) -> void {
+    unsafe {
+        const block = @ptrFromInt(*Block, address)
+        if !give(block) { @atomicStore(u32, &wrong, 3, release) }
+        shared.heap.free(@ptrFromInt([*]u8, address), @sizeOf(Block), 8)
+    }
+}
+
+fn between() -> usize {
+    const before = heap.liveBytes()
+    var held: [6]thread.RawThread = undefined
+    var one: usize = 0
+    while one < 6 {
+        if unsafe { thread.spawnRawInto(thread.Start.default(trades, one), &held[one]) } != thread.Spawned.started { return 10 }
+        one += 1
+    }
+    one = 0
+    while one < 6 {
+        held[one].join()
+        one += 1
+    }
+    one = 0
+    while one < 256 {
+        const left = @atomicRmw(usize, &table[one], xchg, 0, acq_rel)
+        if left != 0 { drop(left) }
+        one += 1
+    }
+    if @atomicLoad(u32, &wrong, acquire) != 0 { return 10 + @intCast(usize, @atomicLoad(u32, &wrong, acquire)) }
+    return if heap.liveBytes() == before { 0 } else { 14 }
+}
+
+// ----------------------------------------------------- one after the other
+
+fn fills(argument: usize) -> void {
+    var blocks: [600]usize = undefined
+    var at: usize = 0
+    while at < 600 {
+        blocks[at] = @intFromPtr(shared.heap.alloc(500, 8).?)
+        at += 1
+    }
+    at = 0
+    while at < 600 {
+        unsafe { shared.heap.free(@ptrFromInt([*]u8, blocks[at]), 500, 8) }
+        at += 1
+    }
+}
+
+fn inTurn() -> usize {
+    var slabs: usize = 0
+    var round: usize = 0
+    while round < 150 {
+        var one: thread.RawThread = undefined
+        if unsafe { thread.spawnRawInto(thread.Start.default(fills, round), &one) } != thread.Spawned.started { return 20 }
+        one.join()
+        if round == 0 { slabs = heap.slabCount() }
+        round += 1
+    }
+    return if heap.slabCount() == slabs { 0 } else { 21 }
+}
+
+// ----------------------------------------------------------- other lengths
+
+fn grows() -> usize {
+    const before = heap.liveBytes()
+    const lengths = [8]usize{ 10, 16, 30, 700, 33000, 50000, 200, 5 }
+    var block = Block.{ .address = @intFromPtr(shared.heap.alloc(1, 8).?), .length = 1, .seed = 9 }
+    paint(&block, 1)
+    var at: usize = 0
+    while at < 8 {
+        const length = lengths[at]
+        const kept = if length < block.length { length } else { block.length }
+        const memory = unsafe { shared.heap.resize(@ptrFromInt([*]u8, block.address), block.length, length, 8) }
+        if memory == null { return 30 }
+        block.address = @intFromPtr(memory.?)
+        if !painted(&block, kept) || !zeroed(block.address + kept, length - kept) { return 31 }
+        block.length = length
+        paint(&block, length)
+        if heap.liveBytes() != before + length { return 32 }
+        at += 1
+    }
+    unsafe { shared.heap.free(@ptrFromInt([*]u8, block.address), block.length, 8) }
+    return if heap.liveBytes() == before { 0 } else { 33 }
+}
+
+fn either() -> usize {
+    const before = heap.liveBytes()
+    const plain = heap.allocator()
+    var round: usize = 0
+    while round < 1000 {
+        const one = shared.heap.alloc(96, 8)
+        const two = plain.rawAlloc(96, 8)
+        plain.rawFree(one.?, 96, 8)
+        shared.heap.free(two.?, 96, 8)
+        round += 1
+    }
+    return if heap.liveBytes() == before { 0 } else { 40 }
+}
+
+fn emptied() -> usize {
+    // (Free blocks in the cache, then the heap emptied under it.)
+    fills(0)
+    heap.deinit()
+    if heap.slabCount() != 0 { return 50 }
+    fills(0)
+    var blocks: [100]usize = undefined
+    var at: usize = 0
+    while at < 100 {
+        blocks[at] = @intFromPtr(shared.heap.alloc(500, 8).?)
+        if !heap.owns(blocks[at]) { return 51 }
+        at += 1
+    }
+    at = 0
+    while at < 100 {
+        unsafe { shared.heap.free(@ptrFromInt([*]u8, blocks[at]), 500, 8) }
+        at += 1
+    }
+    return 0
+}
+
+pub fn main() -> u8 {
+    _ = crash.install()
+    leaks.mark()
+    var part = alone()
+    if part == 0 { part = between() }
+    if part == 0 { part = inTurn() }
+    if part == 0 { part = grows() }
+    if part == 0 { part = either() }
+    if part == 0 { part = emptied() }
+    if part != 0 { return @intCast(u8, 140 + part) }
+    // (Under MLX_LEAK_CHECK=1; 0 without.)
+    if leaks.report() != 0 || leaks.problemCount() != 0 { return 97 }
+    return 13
+}

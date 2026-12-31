@@ -34,8 +34,13 @@ mkdir -p "$out"
 
 # A plugin on a stack arena with no C library under it: each export takes
 # its aggregates from its own stack and the image names no DT_NEEDED.
-"$compiler" --quiet --plugin --stack-arena --no-libc --soname=libmlxc.so.1 --entry=__mlx_start --init=__mlx_init compiler/libc/libc.mlx -o "$out/libmlxc.so.1"
+# (Each is made beside the old one and takes its name: a program that runs on
+# the old file keeps it. Written over, its data pages would turn into the
+# new file's under it.)
+"$compiler" --quiet --plugin --stack-arena --no-libc --soname=libmlxc.so.1 --entry=__mlx_start --init=__mlx_init compiler/libc/libc.mlx -o "$out/libmlxc.so.1.new"
+mv -f "$out/libmlxc.so.1.new" "$out/libmlxc.so.1"
 ln -sfn libmlxc.so.1 "$out/libmlxc.so"
-"$compiler" --quiet --plugin --stack-arena --no-libc --soname=libm.so.6 compiler/libc/libm.mlx -o "$out/libm.so.6"
+"$compiler" --quiet --plugin --stack-arena --no-libc --soname=libm.so.6 compiler/libc/libm.mlx -o "$out/libm.so.6.new"
+mv -f "$out/libm.so.6.new" "$out/libm.so.6"
 ln -sfn libm.so.6 "$out/libm.so"
 echo "built $out/libmlxc.so.1 and $out/libm.so.6"

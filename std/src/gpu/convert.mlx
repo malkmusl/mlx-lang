@@ -1,0 +1,466 @@
+// std.gpu.convert: a decoded picture (planar 4:2:0, as std.h264.decode and
+// std.h265.decode keep theirs) into BGRA on the CPU, as large as it is or
+// divided by a whole number each way, and nothing in between: a video that
+// is shown at a third of its size needs a ninth of the pixels, each the
+// mean of the nine samples it covers, and a picture of the full size, to
+// be made smaller again by whoever draws it, is nine times the memory and
+// skips most of what it holds. What is left between the divided size and
+// the shown one (less than twice each way) is the drawing's.
+//
+// The formula and the coefficients are std.gpu.video's (Conversion); what
+// comes out is the same to the bit whether the processor's SSE2
+// instructions do it (every x86-64 has them) or the loops in Mlx beside
+// them, which the last pixels of a row and other processors take
+// (tests/937_video_shared_workers_runtime.mlx runs both).
+const builtin = @import("builtin")
+const gvideo = @import("./video.mlx")
+
+pub const Conversion = gvideo.Conversion
+
+// The most a picture is divided by.
+pub const MOST: usize = 8
+
+// The planes of a picture: the address of its first sample each (inside
+// the cropping), rows `stride` samples apart, `width` x `height` of them
+// (the chroma planes half, rounded up). `wide`: samples of 16 bits,
+// `depth` of them used.
+pub const Picture = struct {
+    y: usize
+    cb: usize
+    cr: usize
+    lumaStride: usize
+    chromaStride: usize
+    width: usize
+    height: usize
+    wide: bool
+    depth: u32
+}
+
+// For tests: the loops in Mlx alone.
+pub var plain: bool = false
+
+// The coefficients as the SSE2 text takes them, in rows of eight words:
+// the luma's bias; 128; the coefficients less their whole parts, in 1/65536,
+// in pairs, (y, Cb of blue), (y, Cb of green), (y, Cr of red), (Cr of
+// green, 0); the half that rounds, in four; the whole parts, Cb of blue,
+// Cr of green, Cr of red. (Luma's whole part is 1, Cb of green's 0.)
+const TABLE_BYTES: usize = 160
+
+// The bytes of working memory convert() takes for pictures of `width`
+// samples a row.
+pub fn scratchSize(width: usize) -> usize { return TABLE_BYTES + (width + 32) * 8 }
+
+// How much a picture of `size` samples (one way) is divided by when it is
+// shown on `shown` pixels: the largest whole number that leaves at least
+// one sample a pixel (1: not at all; also when nothing says how large it
+// is shown).
+pub fn divisor(width: usize, height: usize, shownWidth: usize, shownHeight: usize) -> usize {
+    if shownWidth == 0 || shownHeight == 0 { return 1 }
+    const across = width / shownWidth
+    const down = height / shownHeight
+    var by = if across < down { across } else { down }
+    if by > MOST { by = MOST }
+    return if by == 0 { 1 } else { by }
+}
+
+pub fn divided(size: usize, by: usize) -> usize { return (size + by - 1) / by }
+
+fn wordsAt(address: usize) -> [*]i16 { return unsafe { @ptrFromInt([*]i16, address) } }
+
+fn bytesAt(address: usize) -> [*]u8 { return unsafe { @ptrFromInt([*]u8, address) } }
+
+fn makeTable(conversion: *const Conversion, table: [*]i16) -> void {
+    const coefficients = [5]i32{ conversion.*.yScale - 65536, conversion.*.bCbCoefficient, conversion.*.gCbCoefficient, conversion.*.gCrCoefficient, conversion.*.rCrCoefficient }
+    var low: [5]i16 = undefined
+    var whole: [5]i16 = undefined
+    var k: usize = 0
+    while k < 5 {
+        const below = ((coefficients[k] + 32768) & 65535) - 32768
+        low[k] = @intCast(i16, below)
+        whole[k] = @intCast(i16, (coefficients[k] - below) >> 16)
+        k += 1
+    }
+    k = 0
+    while k < 8 {
+        const second = k & 1 == 1
+        table[k] = @intCast(i16, conversion.*.yBias)
+        table[8 + k] = 128
+        table[16 + k] = if second { low[1] } else { low[0] }
+        table[24 + k] = if second { low[2] } else { low[0] }
+        table[32 + k] = if second { low[4] } else { low[0] }
+        table[40 + k] = if second { 0 } else { low[3] }
+        // (32768 as two words of a double word.)
+        table[48 + k] = if second { 0 } else { -32768 }
+        table[56 + k] = whole[1]
+        table[64 + k] = whole[3]
+        table[72 + k] = whole[4]
+        k += 1
+    }
+}
+
+const PIXELS = "
+        // {hi} and {lo} of the pairs {a}, {b} with {pair}, rounded, as words in {lo}.
+        .macro product lo, hi, a, b, pair
+        movdqa  {lo}, {a}
+        movdqa  {hi}, {a}
+        punpcklwd {lo}, {b}
+        punpckhwd {hi}, {b}
+        pmaddwd {lo}, {pair}
+        pmaddwd {hi}, {pair}
+        .endm
+
+        .macro pixels
+        // y in xmm0, Cb in xmm1, Cr in xmm2.
+        psubw   xmm0, xmm9
+        psubw   xmm1, xmm10
+        psubw   xmm2, xmm10
+        // Blue.
+        product xmm3, xmm6, xmm0, xmm1, xmm12
+        paddd   xmm3, xmm11
+        paddd   xmm6, xmm11
+        psrad   xmm3, 16
+        psrad   xmm6, 16
+        packssdw xmm3, xmm6
+        movdqu  xmm6, [r9 + 112]
+        pmullw  xmm6, xmm1
+        paddw   xmm3, xmm0
+        paddw   xmm3, xmm6
+        // Green.
+        product xmm4, xmm6, xmm0, xmm1, xmm13
+        product xmm5, xmm7, xmm2, xmm8, xmm15
+        paddd   xmm4, xmm5
+        paddd   xmm6, xmm7
+        paddd   xmm4, xmm11
+        paddd   xmm6, xmm11
+        psrad   xmm4, 16
+        psrad   xmm6, 16
+        packssdw xmm4, xmm6
+        movdqu  xmm6, [r9 + 128]
+        pmullw  xmm6, xmm2
+        paddw   xmm4, xmm0
+        paddw   xmm4, xmm6
+        // Red.
+        product xmm5, xmm6, xmm0, xmm2, xmm14
+        paddd   xmm5, xmm11
+        paddd   xmm6, xmm11
+        psrad   xmm5, 16
+        psrad   xmm6, 16
+        packssdw xmm5, xmm6
+        movdqu  xmm6, [r9 + 144]
+        pmullw  xmm6, xmm2
+        paddw   xmm5, xmm0
+        paddw   xmm5, xmm6
+        // To bytes, and one after the other.
+        packuswb xmm3, xmm3
+        packuswb xmm4, xmm4
+        packuswb xmm5, xmm5
+        pcmpeqd xmm6, xmm6
+        punpcklbw xmm3, xmm4
+        punpcklbw xmm5, xmm6
+        movdqa  xmm4, xmm3
+        punpcklwd xmm3, xmm5
+        punpckhwd xmm4, xmm5
+        movdqu  [rdi], xmm3
+        movdqu  [rdi + 16], xmm4
+        add     rdi, 32
+        .endm
+
+        .macro constants
+        pxor    xmm8, xmm8
+        movdqu  xmm9, [r9]
+        movdqu  xmm10, [r9 + 16]
+        movdqu  xmm12, [r9 + 32]
+        movdqu  xmm13, [r9 + 48]
+        movdqu  xmm14, [r9 + 64]
+        movdqu  xmm15, [r9 + 80]
+        movdqu  xmm11, [r9 + 96]
+        .endm
+    "
+
+// `eights` times eight pixels; a chroma sample for two of them.
+noinline fn pairsNative(out: [*]u8, y: [*]const u8, cb: [*]const u8, cr: [*]const u8, eights: usize, table: [*]const i16) -> void {
+    unsafe { @asm(void, PIXELS, "
+            constants
+            .balign 16
+        next:
+            movq    xmm0, qword [rsi]
+            movd    xmm1, dword [rdx]
+            movd    xmm2, dword [rcx]
+            punpcklbw xmm0, xmm8
+            punpcklbw xmm1, xmm1
+            punpcklbw xmm2, xmm2
+            punpcklbw xmm1, xmm8
+            punpcklbw xmm2, xmm8
+            pixels
+            add     rsi, 8
+            add     rdx, 4
+            add     rcx, 4
+            dec     r8
+            jnz     next
+        ",
+        .out = spent(rdi, out), .y = spent(rsi, y), .cb = spent(rdx, cb), .cr = spent(rcx, cr), .eights = spent(r8, eights), .table = in(r9, table),
+        clobber(xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, xmm9, xmm10, xmm11, xmm12, xmm13, xmm14, xmm15)) }
+}
+
+// The same with a chroma sample for each.
+noinline fn singlesNative(out: [*]u8, y: [*]const u8, cb: [*]const u8, cr: [*]const u8, eights: usize, table: [*]const i16) -> void {
+    unsafe { @asm(void, PIXELS, "
+            constants
+            .balign 16
+        next:
+            movq    xmm0, qword [rsi]
+            movq    xmm1, qword [rdx]
+            movq    xmm2, qword [rcx]
+            punpcklbw xmm0, xmm8
+            punpcklbw xmm1, xmm8
+            punpcklbw xmm2, xmm8
+            pixels
+            add     rsi, 8
+            add     rdx, 8
+            add     rcx, 8
+            dec     r8
+            jnz     next
+        ",
+        .out = spent(rdi, out), .y = spent(rsi, y), .cb = spent(rdx, cb), .cr = spent(rcx, cr), .eights = spent(r8, eights), .table = in(r9, table),
+        clobber(xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, xmm9, xmm10, xmm11, xmm12, xmm13, xmm14, xmm15)) }
+}
+
+// The means of 2x2 samples of rows a and b, eight (of sixteen) a turn.
+noinline fn halvesNative(out: [*]u8, a: [*]const u8, b: [*]const u8, eights: usize) -> void {
+    unsafe { @asm(void, "
+            pcmpeqd xmm4, xmm4
+            pxor    xmm5, xmm5
+            // 0x00ff and 2 in every word.
+            psrlw   xmm4, 8
+            movdqa  xmm5, xmm4
+            psrlw   xmm5, 7
+            paddw   xmm5, xmm5
+            .balign 16
+        next:
+            movdqu  xmm0, [rsi]
+            movdqu  xmm1, [rdx]
+            movdqa  xmm2, xmm0
+            movdqa  xmm3, xmm1
+            pand    xmm0, xmm4
+            pand    xmm1, xmm4
+            psrlw   xmm2, 8
+            psrlw   xmm3, 8
+            paddw   xmm0, xmm1
+            paddw   xmm2, xmm3
+            paddw   xmm0, xmm2
+            paddw   xmm0, xmm5
+            psrlw   xmm0, 2
+            packuswb xmm0, xmm0
+            movq    qword [rdi], xmm0
+            add     rsi, 16
+            add     rdx, 16
+            add     rdi, 8
+            dec     rcx
+            jnz     next
+        ",
+        .out = spent(rdi, out), .a = spent(rsi, a), .b = spent(rdx, b), .eights = spent(rcx, eights), clobber(xmm0, xmm1, xmm2, xmm3, xmm4, xmm5)) }
+}
+
+// `sixteens` times sixteen samples added to the sums.
+noinline fn sumNative(sums: [*]u16, row: [*]const u8, sixteens: usize) -> void {
+    unsafe { @asm(void, "
+            pxor    xmm3, xmm3
+            .balign 16
+        next:
+            movdqu  xmm0, [rsi]
+            movdqa  xmm1, xmm0
+            punpcklbw xmm0, xmm3
+            punpckhbw xmm1, xmm3
+            movdqu  xmm2, [rdi]
+            paddw   xmm0, xmm2
+            movdqu  xmm2, [rdi + 16]
+            paddw   xmm1, xmm2
+            movdqu  [rdi], xmm0
+            movdqu  [rdi + 16], xmm1
+            add     rsi, 16
+            add     rdi, 32
+            dec     rdx
+            jnz     next
+        ",
+        .sums = spent(rdi, sums), .row = spent(rsi, row), .sixteens = spent(rdx, sixteens), clobber(xmm0, xmm1, xmm2, xmm3)) }
+}
+
+// Samples of 16 bits, none above 255, to bytes.
+noinline fn narrowNative(out: [*]u8, row: [*]const u16, sixteens: usize) -> void {
+    unsafe { @asm(void, "
+            .balign 16
+        next:
+            movdqu  xmm0, [rsi]
+            movdqu  xmm1, [rsi + 16]
+            packuswb xmm0, xmm1
+            movdqu  [rdi], xmm0
+            add     rsi, 32
+            add     rdi, 16
+            dec     rdx
+            jnz     next
+        ",
+        .out = spent(rdi, out), .row = spent(rsi, row), .sixteens = spent(rdx, sixteens), clobber(xmm0, xmm1)) }
+}
+
+fn clamped(value: i32) -> u8 {
+    if value < 0 { return 0 }
+    if value > 255 { return 255 }
+    return @intCast(u8, value)
+}
+
+// A row of BGRA, a chroma sample for `pair` pixels (2 or 1).
+fn pixels(conversion: *const Conversion, table: [*]const i16, y: [*]const u8, cb: [*]const u8, cr: [*]const u8, pair: usize, count: usize, out: [*]u8) -> void {
+    var x: usize = 0
+    if comptime builtin.arch == builtin.Arch.x86_64 {
+        if !plain && count >= 8 {
+            if pair == 2 { pairsNative(out, y, cb, cr, count / 8, table) } else { singlesNative(out, y, cb, cr, count / 8, table) }
+            x = count & ~@intCast(usize, 7)
+        }
+    }
+    while x < count {
+        const u = @intCast(usize, cb[x / pair])
+        const v = @intCast(usize, cr[x / pair])
+        const luma = conversion.*.y[@intCast(usize, y[x])]
+        out[x * 4] = clamped((luma + conversion.*.bCb[u]) >> 16)
+        out[x * 4 + 1] = clamped((luma + conversion.*.gCb[u] + conversion.*.gCr[v]) >> 16)
+        out[x * 4 + 2] = clamped((luma + conversion.*.rCr[v]) >> 16)
+        out[x * 4 + 3] = 255
+        x += 1
+    }
+}
+
+// Row `row` of a plane (`address` its first sample) as bytes: where it
+// lies, or narrowed into `line`.
+fn rowOf(picture: *const Picture, address: usize, stride: usize, row: usize, width: usize, line: [*]u8) -> [*]const u8 {
+    if !picture.*.wide { return bytesAt(address + row * stride) }
+    const source = unsafe { @ptrFromInt([*]const u16, address + row * stride * 2) }
+    var x: usize = 0
+    if picture.*.depth <= 8 {
+        if comptime builtin.arch == builtin.Arch.x86_64 {
+            if !plain && width >= 16 {
+                narrowNative(line, source, width / 16)
+                x = width & ~@intCast(usize, 15)
+            }
+        }
+        while x < width {
+            line[x] = @intCast(u8, source[x] & 255)
+            x += 1
+        }
+        return line
+    }
+    const shift = @intCast(u5, picture.*.depth - 8)
+    const half = (@intCast(u32, 1) << shift) >> 1
+    while x < width {
+        const value = (@intCast(u32, source[x]) + half) >> shift
+        line[x] = if value > 255 { 255 } else { @intCast(u8, value) }
+        x += 1
+    }
+    return line
+}
+
+// The means of the boxes of samples [x * by / part, ((x + 1) * by + part - 1) / part)
+// across and the rows [first, end) down, `count` of them into `out`
+// (`part` 1 for luma, 2 for chroma, whose samples are two pixels wide).
+fn means(picture: *const Picture, address: usize, stride: usize, first: usize, end: usize, width: usize, by: usize, part: usize, count: usize, out: [*]u8, line: [*]u8, sums: [*]u16) -> void {
+    var x: usize = 0
+    while x < width {
+        sums[x] = 0
+        x += 1
+    }
+    var row = first
+    while row < end {
+        const source = rowOf(picture, address, stride, row, width, line)
+        x = 0
+        if comptime builtin.arch == builtin.Arch.x86_64 {
+            if !plain && width >= 16 {
+                sumNative(sums, source, width / 16)
+                x = width & ~@intCast(usize, 15)
+            }
+        }
+        while x < width {
+            sums[x] += @intCast(u16, source[x])
+            x += 1
+        }
+        row += 1
+    }
+    const rows = @intCast(u32, end - first)
+    x = 0
+    while x < count {
+        var at = x * by / part
+        var stop = ((x + 1) * by + part - 1) / part
+        if stop > width { stop = width }
+        if at >= stop { at = stop - 1 }
+        const samples = @intCast(u32, stop - at) * rows
+        var sum: u32 = samples / 2
+        while at < stop {
+            sum += @intCast(u32, sums[at])
+            at += 1
+        }
+        out[x] = @intCast(u8, sum / samples)
+        x += 1
+    }
+}
+
+// The picture as BGRA into `out`, rows `stride` bytes apart, divided by
+// `by` (1 to MOST) each way: divided(width, by) x divided(height, by)
+// pixels. `scratch` is scratchSize(width) bytes, at a multiple of 16.
+pub fn convert(conversion: *const Conversion, picture: *const Picture, by: usize, out: [*]u8, stride: usize, scratch: [*]u8) -> void {
+    const width = picture.*.width
+    const height = picture.*.height
+    if width == 0 || height == 0 || by == 0 || by > MOST { return }
+    const room = (width + 32) & ~@intCast(usize, 15)
+    const table = wordsAt(@intFromPtr(scratch))
+    makeTable(conversion, table)
+    const y: [*]u8 = &scratch[TABLE_BYTES]
+    const cb: [*]u8 = &scratch[TABLE_BYTES + room]
+    const cr: [*]u8 = &scratch[TABLE_BYTES + room * 2]
+    const line: [*]u8 = &scratch[TABLE_BYTES + room * 3]
+    const other: [*]u8 = &scratch[TABLE_BYTES + room * 4]
+    const sums = unsafe { @ptrCast([*]u16, &scratch[TABLE_BYTES + room * 5]) }
+    const chromaWidth = (width + 1) / 2
+    const chromaHeight = (height + 1) / 2
+    const columns = divided(width, by)
+    const rows = divided(height, by)
+    var row: usize = 0
+    while row < rows {
+        const target: [*]u8 = &out[row * stride]
+        if by == 1 {
+            const luma = rowOf(picture, picture.*.y, picture.*.lumaStride, row, width, y)
+            const blue = rowOf(picture, picture.*.cb, picture.*.chromaStride, row / 2, chromaWidth, cb)
+            const red = rowOf(picture, picture.*.cr, picture.*.chromaStride, row / 2, chromaWidth, cr)
+            pixels(conversion, table, luma, blue, red, 2, width, target)
+            row += 1
+            continue
+        }
+        if by == 2 {
+            // A chroma sample is a pixel then, and four of luma.
+            const a = rowOf(picture, picture.*.y, picture.*.lumaStride, row * 2, width, line)
+            const b = if row * 2 + 1 < height { rowOf(picture, picture.*.y, picture.*.lumaStride, row * 2 + 1, width, other) } else { a }
+            var x: usize = 0
+            if comptime builtin.arch == builtin.Arch.x86_64 {
+                if !plain && width >= 16 {
+                    halvesNative(y, a, b, width / 16)
+                    x = width / 16 * 8
+                }
+            }
+            while x < columns {
+                const next = if x * 2 + 1 < width { x * 2 + 1 } else { x * 2 }
+                y[x] = @intCast(u8, (@intCast(u32, a[x * 2]) + @intCast(u32, a[next]) + @intCast(u32, b[x * 2]) + @intCast(u32, b[next]) + 2) >> 2)
+                x += 1
+            }
+            const blue = rowOf(picture, picture.*.cb, picture.*.chromaStride, row, chromaWidth, cb)
+            const red = rowOf(picture, picture.*.cr, picture.*.chromaStride, row, chromaWidth, cr)
+            pixels(conversion, table, y, blue, red, 1, columns, target)
+            row += 1
+            continue
+        }
+        const first = row * by
+        const end = if first + by < height { first + by } else { height }
+        means(picture, picture.*.y, picture.*.lumaStride, first, end, width, by, 1, columns, y, line, sums)
+        const chromaEnd = if (end + 1) / 2 < chromaHeight { (end + 1) / 2 } else { chromaHeight }
+        means(picture, picture.*.cb, picture.*.chromaStride, first / 2, chromaEnd, chromaWidth, by, 2, columns, cb, line, sums)
+        means(picture, picture.*.cr, picture.*.chromaStride, first / 2, chromaEnd, chromaWidth, by, 2, columns, cr, line, sums)
+        pixels(conversion, table, y, cb, cr, 1, columns, target)
+        row += 1
+    }
+}

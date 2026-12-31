@@ -195,6 +195,7 @@ int main(int count, char** arguments)
     auto* fillRectangle16 = SkOpts::rect_memset16;
     auto* fillRectangle32 = SkOpts::rect_memset32;
     auto* fillRectangle64 = SkOpts::rect_memset64;
+    watchFloats();
     WebCore::installMlxSkiaRoutines();
     if (count > 1 && !strcmp(arguments[1], "--times")) {
         timeMasks();

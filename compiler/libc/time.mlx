@@ -12,7 +12,13 @@ const loader = @import("./loader.mlx")
 
 fn u(value: i32) -> usize { return sys.int(value) }
 
-pub export fn clock_gettime(clock: i32, spec: usize) -> i32 { return errno.checkStatus(readClock(u(clock), spec)) }
+pub export fn clock_gettime(clock: i32, spec: usize) -> i32 {
+    if vdsoClock > 1 {
+        const target: VdsoClock = unsafe { @ptrFromInt(VdsoClock, vdsoClock) }
+        if target(u(clock), spec) == 0 { return 0 }
+    }
+    return errno.checkStatus(readClock(u(clock), spec))
+}
 pub export fn clock_getres(clock: i32, spec: usize) -> i32 { return errno.checkStatus(sys.syscall2(sys.SYS_clock_getres, u(clock), spec)) }
 pub export fn clock_settime(clock: i32, spec: usize) -> i32 { return errno.checkStatus(sys.syscall2(sys.SYS_clock_settime, u(clock), spec)) }
 pub export fn clock_nanosleep(clock: i32, flags: i32, request: usize, remaining: usize) -> i32 { return errno.code(sys.syscall4(sys.SYS_clock_nanosleep, u(clock), u(flags), request, remaining)) }
@@ -23,6 +29,7 @@ pub export fn nanosleep(request: usize, remaining: usize) -> i32 { return errno.
 // with the process, a system call only for clocks it cannot); else, as on
 // brixOS (no vDSO: its clock_read), the call.
 const AT_SYSINFO_EHDR: usize = 33
+const REALTIME_COARSE: usize = 5
 const VdsoClock = fn(usize, usize) -> isize
 var vdsoClock: usize = 0 // (0: not looked for yet; 1: none)
 
@@ -124,10 +131,12 @@ pub export fn settimeofday(value: usize, zone: usize) -> i32 {
     return clock_settime(0, @intFromPtr(&spec))
 }
 
+// The second of the last tick, as Linux's time call and glibc's answer.
 pub export fn time(target: usize) -> i64 {
-    const now = realtimeNow()
-    if target != 0 { sys.put64(target, @bitCast(u64, now.0)) }
-    return now.0
+    var spec: [2]i64 = [2]i64{ 0, 0 }
+    if readClock(REALTIME_COARSE, @intFromPtr(&spec)) != 0 { _ = readClock(0, @intFromPtr(&spec)) }
+    if target != 0 { sys.put64(target, @bitCast(u64, spec[0])) }
+    return spec[0]
 }
 
 pub export fn timespec_get(spec: usize, base: i32) -> i32 {
@@ -172,10 +181,6 @@ const TM_ZONE: usize = 48
 
 fn isLeap(year: i64) -> bool { return (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 }
 
-fn yearDay(year: i64, month: i64, day: i64) -> i64 {
-    return tz.daysFromCivil(year, month, day) - tz.daysFromCivil(year, 1, 1)
-}
-
 // The seconds whose year a struct tm's int holds: the first of the year
 // INT_MIN + 1900 to the last of the year INT_MAX + 1900 (glibc's range
 // too). A time_t outside has no broken-down time: EOVERFLOW.
@@ -183,6 +188,9 @@ const TM_LEAST: i64 = -67768040609740800
 const TM_MOST: i64 = 67768036191676799
 
 fn hasFields(seconds: i64) -> bool { return seconds >= TM_LEAST && seconds <= TM_MOST }
+
+// The high word of a times b.
+inline fn highWord(a: u64, b: u64) -> u64 { return unsafe { @asm(u64, "mul {b}", .a = spent(rax, a), .high = out(rdx), .b = in(reg, b)) } }
 
 // Fills `tm` for `seconds` in a zone `offset` east of UTC; false, with
 // errno EOVERFLOW and `tm` as it was, when the time has no fields. (A
@@ -193,15 +201,36 @@ fn fillTm(seconds: i64, offset: i64, dst: bool, zone_name: usize, tm: usize) -> 
         errno.set(sys.EOVERFLOW)
         return false
     }
-    const civil = tz.civil(seconds + offset)
-    sys.putI32(tm + TM_SEC, @intCast(i32, civil.second))
-    sys.putI32(tm + TM_MIN, @intCast(i32, civil.minute))
-    sys.putI32(tm + TM_HOUR, @intCast(i32, civil.hour))
-    sys.putI32(tm + TM_MDAY, @intCast(i32, civil.day))
-    sys.putI32(tm + TM_MON, @intCast(i32, civil.month - 1))
-    sys.putI32(tm + TM_YEAR, @intCast(i32, civil.year - 1900))
-    sys.putI32(tm + TM_WDAY, @intCast(i32, civil.weekday))
-    sys.putI32(tm + TM_YDAY, @intCast(i32, yearDay(civil.year, civil.month, civil.day)))
+    // Counted from a first of March, 400 years times 5,400,000 before the
+    // year 0: no number is negative. Every division is by a known number and
+    // done as a product (exact for the numbers that can come here); the year,
+    // the month and the day from the days are Neri and Schneider's way.
+    const now = @bitCast(u64, seconds + offset + 68163078482035200)
+    const days = highWord(now, 218628077910631723) >> 10
+    const second = now -% days *% 86400
+    const hour = highWord(second, 5124095576030432)
+    const inHour = second -% hour *% 3600
+    const minute = highWord(inHour, 307445734561825861)
+    sys.put32(tm + TM_SEC, @intCast(u32, inHour -% minute *% 60))
+    sys.put32(tm + TM_MIN, @intCast(u32, minute))
+    sys.put32(tm + TM_HOUR, @intCast(u32, hour))
+    // The day of the week: 400 years are whole weeks.
+    const shifted = days +% 3
+    sys.put32(tm + TM_WDAY, @intCast(u32, shifted -% highWord(shifted, 2635249153387078803) *% 7))
+    const quarter = 4 *% days +% 3
+    const century = highWord(quarter, 126263674638833)
+    const inCentury = 2939745 *% (((quarter -% century *% 146097) | 3))
+    const yearOfCentury = inCentury >> 32
+    const dayOfYear = highWord(inCentury & 4294967295, 6274947001768) >> 2
+    const monthAndDay = 2141 *% dayOfYear +% 197913
+    const month = monthAndDay >> 16
+    sys.put32(tm + TM_MDAY, @intCast(u32, (((monthAndDay & 65535) *% 31345) >> 26) + 1))
+    // From March on: January and February belong to the next year.
+    const next: u64 = if dayOfYear >= 306 { 1 } else { 0 }
+    sys.put32(tm + TM_MON, @intCast(u32, month -% 1 -% next *% 12))
+    const leap: u64 = if (if yearOfCentury != 0 { yearOfCentury } else { century }) & 3 == 0 { 1 } else { 0 }
+    sys.put32(tm + TM_YDAY, @intCast(u32, if next != 0 { dayOfYear -% 306 } else { dayOfYear +% 59 +% leap }))
+    sys.putI32(tm + TM_YEAR, @intCast(i32, @bitCast(i64, century *% 100 +% yearOfCentury +% next) - 2160001900))
     sys.putI32(tm + TM_ISDST, if dst { 1 } else { 0 })
     sys.put64(tm + TM_GMTOFF, @bitCast(u64, offset))
     sys.putPointer(tm + TM_ZONE, zone_name)
@@ -236,6 +265,10 @@ var zoneSettingLength: usize = 0
 var zoneSettingPresent: bool = false
 // tzname's strings.
 var tznameText: [2][16]u8 = undefined
+
+// The zone held while the process forks (fork.mlx).
+pub fn holdForFork() -> void { sys.lock(&zoneLock) }
+pub fn letGoAfterFork() -> void { sys.unlock(&zoneLock) }
 
 fn currentZone() -> *const tz.Zone { return unsafe { @ptrFromInt(*const tz.Zone, @atomicLoad(usize, &zoneAddress, acquire)) } }
 

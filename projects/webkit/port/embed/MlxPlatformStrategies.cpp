@@ -6,6 +6,8 @@
 #include "BlobRegistryImpl.h"
 #include "BlobResourceHandle.h"
 #include "CachedResource.h"
+#include "CrossOriginAccessControl.h"
+#include "FormData.h"
 #include "FrameLoader.h"
 #include "LoaderStrategy.h"
 #include "LocalFrame.h"
@@ -28,6 +30,7 @@
 #include "OriginAccessPatterns.h"
 #include "ProcessCapabilities.h"
 #include "ProcessWarming.h"
+#include "Quirks.h"
 #include "SecurityOrigin.h"
 #include "port/MlxWebPort.h"
 #include "port/platform/graphics/mlx/MlxSkiaPipeline.h"
@@ -136,6 +139,98 @@ static void loadBlob(ResourceLoader& loader)
     });
 }
 
+// What a ping is answered with, of which nothing is wanted but its status.
+class NoBody final : public MlxNetwork::BodyReceiver {
+public:
+    static Ref<NoBody> create() { return adoptRef(*new NoBody); }
+    bool receive(std::span<const uint8_t>) final { return false; }
+    void finished(const ResourceError&, bool) final { }
+};
+
+// A ping: navigator.sendBeacon's, an <a ping>'s, a report of a violated
+// policy. It has no loader, so a page that goes away right after it (what
+// they are made for) does not take it back. One that no form could send (a
+// beacon of JSON) is allowed first by the other origin (a CORS preflight,
+// as WebKit2's network process asks), and is then sent to that origin
+// alone.
+class Ping final : public RefCounted<Ping> {
+public:
+    static void start(LocalFrame& frame, const ResourceRequest& request, const HTTPHeaderMap& originalHeaders, const FetchOptions& options, LoaderStrategy::PingLoadCompletionHandler&& completionHandler)
+    {
+        RefPtr document = frame.document();
+        if (!document) {
+            completionHandler(errorFor(request.url(), cancelledCode, "The page is gone"_s, ResourceError::Type::Cancellation), { });
+            return;
+        }
+        Ref ping = adoptRef(*new Ping(request, options, WTF::move(completionHandler)));
+        Ref origin = document->securityOrigin();
+        ping->m_staysInOrigin = options.mode == FetchOptions::Mode::Cors && !isSimpleCrossOriginAccessRequest(request.httpMethod(), originalHeaders);
+        if (ping->m_staysInOrigin && !origin->canRequest(request.url(), OriginAccessPatternsForWebProcess::singleton()))
+            ping->ask(originalHeaders, document->topOrigin(), origin, !document->quirks().shouldDisableFetchMetadata());
+        else
+            ping->send();
+    }
+
+private:
+    Ping(const ResourceRequest& request, const FetchOptions& options, LoaderStrategy::PingLoadCompletionHandler&& completionHandler)
+        : m_request(request)
+        , m_redirect(options.redirect)
+        , m_completionHandler(WTF::move(completionHandler))
+    {
+        // (A blob's bytes now, while the page that made it is there.)
+        if (RefPtr body = m_request.httpBody())
+            m_request.setHTTPBody(body->resolveBlobReferences(blobRegistry()->blobRegistryImpl()));
+    }
+
+    // Whether the other origin takes it from ORIGIN, then it.
+    void ask(const HTTPHeaderMap& originalHeaders, Ref<SecurityOrigin>&& topOrigin, Ref<SecurityOrigin>&& origin, bool includeFetchMetadata)
+    {
+        // (The headers a script set are the ones to be allowed.)
+        ResourceRequest original = m_request;
+        original.setHTTPHeaderFields(HTTPHeaderMap { originalHeaders });
+        auto preflight = createAccessControlPreflightRequest(original, origin, m_request.httpReferrer(), includeFetchMetadata);
+        MlxNetwork::fetch(preflight, [ping = Ref { *this }, original, topOrigin = WTF::move(topOrigin), origin = WTF::move(origin)](const ResourceError& error, const ResourceResponse& response) {
+            if (!error.isNull()) {
+                ping->m_completionHandler(error, { });
+                return false;
+            }
+            auto credentials = original.allowCookies() ? StoredCredentialsPolicy::Use : StoredCredentialsPolicy::DoNotUse;
+            auto allowed = validatePreflightResponse(PAL::SessionID::defaultSessionID(), original, response, credentials, topOrigin, origin, nullptr);
+            if (allowed)
+                ping->send();
+            else
+                ping->m_completionHandler(ResourceError(errorDomainWebKitInternal, 0, original.url(), allowed.error(), ResourceError::Type::AccessControl), { });
+            return false;
+        }, NoBody::create(), [](const ResourceRequest&) {
+            return false;
+        });
+    }
+
+    void send()
+    {
+        MlxNetwork::fetch(m_request, [ping = Ref { *this }](const ResourceError& error, const ResourceResponse& response) {
+            ping->m_completionHandler(error, response);
+            return false;
+        }, NoBody::create(), [ping = Ref { *this }](const ResourceRequest& next) {
+            return ping->mayGoTo(next.url());
+        });
+    }
+
+    bool mayGoTo(const URL& next) const
+    {
+        if (m_redirect != FetchOptions::Redirect::Follow || !MlxNetwork::handles(next))
+            return false;
+        if (m_staysInOrigin)
+            return protocolHostAndPortAreEqual(m_request.url(), next);
+        return next.protocolIs("https"_s) || !m_request.url().protocolIs("https"_s);
+    }
+
+    ResourceRequest m_request;
+    const FetchOptions::Redirect m_redirect;
+    bool m_staysInOrigin { false };
+    LoaderStrategy::PingLoadCompletionHandler m_completionHandler;
+};
+
 // Each load a SubresourceLoader (the main resource's too), run as WebKit2's
 // WebLoaderStrategy runs them, from the main loop: data: URLs by WebCore
 // itself (ResourceLoader::start, DataURLDecoder), file: URLs by the port
@@ -230,12 +325,16 @@ public:
     void suspendPendingRequests() override { }
     void resumePendingRequests() override { }
 
-    // STUB (later: pings, beacons and hyperlink auditing, sent through
-    // MlxNetwork without waiting for the answer): a ping is refused.
-    void startPingLoad(LocalFrame&, ResourceRequest& request, const HTTPHeaderMap&, const FetchOptions&, ContentSecurityPolicyImposition, PingLoadCompletionHandler&& completionHandler) override
+    // (WebCore looked at the page's content security policy already.)
+    void startPingLoad(LocalFrame& frame, ResourceRequest& request, const HTTPHeaderMap& originalHeaders, const FetchOptions& options, ContentSecurityPolicyImposition, PingLoadCompletionHandler&& completionHandler) override
     {
-        if (completionHandler)
-            completionHandler(errorFor(request.url(), cannotShowURLCode, "Ping loads are not supported yet"_s), { });
+        if (!completionHandler)
+            completionHandler = [](const ResourceError&, const ResourceResponse&) { };
+        if (!MlxNetwork::handles(request.url())) {
+            completionHandler(errorFor(request.url(), cannotShowURLCode, "Only http: and https: URLs are pinged"_s), { });
+            return;
+        }
+        Ping::start(frame, request, originalHeaders, options, WTF::move(completionHandler));
     }
 
     // (The network does not tell what became of the connection, so the page
@@ -333,6 +432,7 @@ void MlxPlatformStrategies::initialize()
     // thread that paints one.)
     installMlxSkiaRoutines();
     startMlxSkiaPipelineWorkers();
+    traceMlxSkiaPipelines();
 #if ENABLE(VIDEO)
     // The media engine (MP4, AAC, H.264 over the Mlx side; PORT.md,
     // "Media"), registered before any player asks for one.

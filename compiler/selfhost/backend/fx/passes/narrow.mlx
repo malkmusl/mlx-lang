@@ -1,0 +1,326 @@
+// narrow: the bits nobody reads (design 4.10).
+//
+// Two steps, in this order (C24: known bits first, then the demanded
+// masks computed on the graph as it then is):
+//
+// 1. An extension of a value whose upper bits already are what the
+//    extension would make them (known zero bits for zext, copies of the
+//    sign for sext) is the value.
+//
+// 2. For every integer value the mask of the bits some reader can
+//    tell: a store of w bytes reads the low w bytes of its value, an
+//    extension the low part of its operand, a shift by a constant the
+//    shifted mask, add, sub, mul and neg the bits up to the highest one
+//    read of them, and with a constant the bits the constant lets
+//    through; everything else (compares, divisions, calls, returns,
+//    addresses, branches, the count of a shift up to its low six bits)
+//    reads all, but a float made of a word's low half and a lane put
+//    into a wide value, which read those bits. The masks only grow from nothing, over a work list,
+//    until nothing changes. Then a node that changes only bits nobody
+//    reads is its operand: zext and sext whose upper part is not read,
+//    `and x, k` where every read bit is set in k, `or x, k` and
+//    `xor x, k` where no read bit is set in k, `or x, y` where y is
+//    known to be zero in every bit that is read.
+//
+// Replacing a value by one that agrees with it in every bit that is
+// read keeps every value that is read whole: each rule above says
+// which operand bits the read bits of a result depend on, and no more.
+//
+// The 32-bit forms of the design (i32 operations on truncated
+// operands) are not made here: the foundation's interpreter and
+// exporter take no i32 value (C12), so everything stays i64 and the
+// gain is the extensions and masks that go.
+const ir = @import("../ir.mlx")
+const ops = @import("../ops.mlx")
+const simplify = @import("./simplify.mlx")
+
+const NONE32: u32 = 0xFFFFFFFF
+const ALL: u64 = 0xFFFFFFFFFFFFFFFF
+
+const Narrow = struct {
+    f: *ir.Func
+    demand: [*]u64
+    stack: [*]u32
+    queued: [*]u8
+    depth: u32
+    limit: u32
+    changes: u32
+}
+
+fn pay(w: *Narrow) -> bool {
+    const s = w.*.f.*.session
+    if s.*.fuel == 0 { return false }
+    s.*.fuel -= 1
+    w.*.changes += 1
+    return true
+}
+
+// Step 1.
+fn byKnownBits(w: *Narrow) -> void {
+    const f = w.*.f
+    var b: u32 = 0
+    while b < f.*.blockCount {
+        if f.*.blocks[b].flags & ir.B_DEAD == 0 {
+            var at = f.*.blocks[b].first
+            while at != NONE32 {
+                const next = f.*.nodes[at].next
+                const op = f.*.nodes[at].op
+                const bits = simplify.extensionBits(op)
+                if bits != 0 && bits < 64 {
+                    const x = ir.resolve(f, f.*.nodes[at].a)
+                    if f.*.nodes[x].ty == ops.T_I64 {
+                        var same = false
+                        if simplify.isSignExtension(op) {
+                            same = simplify.signBits(f, x, 4) >= 65 - bits
+                        } else {
+                            same = simplify.knownZero(f, x, 4) | simplify.lowMask(bits) == ALL
+                        }
+                        if same && pay(w) { ir.forward(f, at, x) }
+                    }
+                }
+                at = next
+            }
+        }
+        b += 1
+    }
+}
+
+// The reader's mask reaches the value: its own mask grows.
+fn want(w: *Narrow, value: u32, mask: u64) -> void {
+    if value == NONE32 || mask == 0 { return }
+    const v = ir.resolve(w.*.f, value)
+    if v >= w.*.limit { return }
+    const old = w.*.demand[v]
+    if old | mask == old { return }
+    w.*.demand[v] = old | mask
+    if w.*.queued[v] == 0 {
+        w.*.queued[v] = 1
+        w.*.stack[w.*.depth] = v
+        w.*.depth += 1
+    }
+}
+
+// Every bit up to the highest one of the mask.
+fn upTo(mask: u64) -> u64 {
+    if mask == 0 { return 0 }
+    return simplify.lowMask(64 - simplify.leadingZeros(mask))
+}
+
+fn everything(w: *Narrow, id: u32) -> void {
+    const f = w.*.f
+    const count = ir.valueCount(f, id)
+    var k: u32 = 0
+    while k < count {
+        want(w, ir.value(f, id, k), ALL)
+        k += 1
+    }
+}
+
+// What node id, read in the bits d, reads of its operands.
+fn spread(w: *Narrow, id: u32, d: u64) -> void {
+    const f = w.*.f
+    const n = &f.*.nodes[id]
+    const op = n.*.op
+    if n.*.ty != ops.T_I64 || op == ops.FWD {
+        if op == ops.STORE {
+            const m = &f.*.mems[n.*.aux]
+            want(w, n.*.a, ALL)
+            want(w, n.*.b, ALL)
+            const value = ir.resolve(f, n.*.c)
+            want(w, value, if f.*.nodes[value].ty == ops.T_I64 { simplify.lowMask(@intCast(u32, m.*.bytes) * 8) } else { ALL })
+            return
+        }
+        // (A float's bits, a lane of a wide value: that many low ones.)
+        if op == ops.BITCAST && n.*.ty == ops.T_F32 {
+            want(w, n.*.a, simplify.lowMask(32))
+            return
+        }
+        if op == ops.VSPLAT {
+            want(w, n.*.a, simplify.lowMask(n.*.b * 8))
+            return
+        }
+        if op == ops.VINSERT {
+            want(w, n.*.b, simplify.lowMask((n.*.c >> 8) * 8))
+            return
+        }
+        everything(w, id)
+        return
+    }
+    if op == ops.PHI {
+        const count = ir.valueCount(f, id)
+        var k: u32 = 0
+        while k < count {
+            want(w, ir.value(f, id, k), d)
+            k += 1
+        }
+        return
+    }
+    if op == ops.ADD || op == ops.SUB || op == ops.MUL {
+        want(w, n.*.a, upTo(d))
+        want(w, n.*.b, upTo(d))
+        return
+    }
+    if op == ops.NEG {
+        want(w, n.*.a, upTo(d))
+        return
+    }
+    if op == ops.NOT {
+        want(w, n.*.a, d)
+        return
+    }
+    if op == ops.AND || op == ops.OR || op == ops.XOR {
+        const a = ir.resolve(f, n.*.a)
+        const b = ir.resolve(f, n.*.b)
+        var da = d
+        var db = d
+        if op != ops.XOR {
+            // Where a constant decides the bit, the other side is not read.
+            if simplify.isConst(f, b) { da = if op == ops.AND { d & ir.constBits(f, b) } else { d & ~ir.constBits(f, b) } }
+            if simplify.isConst(f, a) { db = if op == ops.AND { d & ir.constBits(f, a) } else { d & ~ir.constBits(f, a) } }
+        }
+        want(w, a, da)
+        want(w, b, db)
+        return
+    }
+    if op == ops.SHL || op == ops.SHR || op == ops.SAR {
+        const count = ir.resolve(f, n.*.b)
+        want(w, count, 63)
+        if !simplify.isConst(f, count) || ir.constBits(f, count) > 63 {
+            want(w, n.*.a, ALL)
+            return
+        }
+        const k = @intCast(u6, ir.constBits(f, count))
+        if op == ops.SHL {
+            want(w, n.*.a, d >> k)
+        } else if op == ops.SHR {
+            want(w, n.*.a, d << k)
+        } else {
+            var mask = d << k
+            // (The bits that came in from above are the sign.)
+            if k != 0 && d >> @intCast(u6, 64 - @intCast(u32, k)) != 0 { mask |= 0x8000000000000000 }
+            want(w, n.*.a, mask)
+        }
+        return
+    }
+    const bits = simplify.extensionBits(op)
+    if bits != 0 && bits < 64 {
+        const low = simplify.lowMask(bits)
+        var mask = d & low
+        if simplify.isSignExtension(op) && d & ~simplify.lowMask(bits - 1) != 0 { mask |= @intCast(u64, 1) << @intCast(u6, bits - 1) }
+        want(w, n.*.a, mask)
+        return
+    }
+    if op == ops.SELECT {
+        want(w, n.*.a, ALL)
+        want(w, n.*.b, d)
+        want(w, n.*.c, d)
+        return
+    }
+    everything(w, id)
+}
+
+// Whether the node is read whatever reads its value: it does something,
+// or it is no integer that this pass follows.
+fn root(f: *ir.Func, id: u32) -> bool {
+    const n = &f.*.nodes[id]
+    if n.*.ty != ops.T_I64 { return true }
+    if n.*.op == ops.PARAM { return true }
+    return ops.effects(ir.opInfo(f, n.*.op)) != 0
+}
+
+// Step 2.
+fn byDemand(w: *Narrow) -> void {
+    const f = w.*.f
+    const count = @intCast(usize, f.*.nodeCount)
+    w.*.limit = f.*.nodeCount
+    unsafe {
+        w.*.demand = @ptrCast([*]u64, ir.alloc(f.*.session, (count + 1) * 8, 8))
+        w.*.stack = @ptrCast([*]u32, ir.alloc(f.*.session, (count + 1) * 4, 4))
+        w.*.queued = ir.alloc(f.*.session, count + 1, 1)
+    }
+    var id: u32 = 0
+    while id < f.*.nodeCount {
+        w.*.demand[id] = 0
+        w.*.queued[id] = 0
+        id += 1
+    }
+    w.*.depth = 0
+    var b: u32 = 0
+    while b < f.*.blockCount {
+        if f.*.blocks[b].flags & ir.B_DEAD == 0 {
+            var at = f.*.blocks[b].first
+            while at != NONE32 {
+                if root(f, at) {
+                    w.*.demand[at] = ALL
+                    w.*.queued[at] = 1
+                    w.*.stack[w.*.depth] = at
+                    w.*.depth += 1
+                }
+                at = f.*.nodes[at].next
+            }
+        }
+        b += 1
+    }
+    while w.*.depth > 0 {
+        w.*.depth -= 1
+        const at = w.*.stack[w.*.depth]
+        w.*.queued[at] = 0
+        spread(w, at, w.*.demand[at])
+    }
+    // The masks are whole now. What changes only bits outside its mask goes.
+    b = 0
+    while b < f.*.blockCount {
+        if f.*.blocks[b].flags & ir.B_DEAD == 0 {
+            var at = f.*.blocks[b].first
+            while at != NONE32 {
+                const next = f.*.nodes[at].next
+                const n = &f.*.nodes[at]
+                const op = n.*.op
+                const d = w.*.demand[at]
+                if n.*.ty == ops.T_I64 && d != 0 && at < w.*.limit {
+                    const bits = simplify.extensionBits(op)
+                    var into: u32 = NONE32
+                    if bits != 0 && bits < 64 {
+                        if d & ~simplify.lowMask(bits) == 0 { into = ir.resolve(f, n.*.a) }
+                    } else if op == ops.AND || op == ops.OR || op == ops.XOR {
+                        const a = ir.resolve(f, n.*.a)
+                        const c = ir.resolve(f, n.*.b)
+                        if simplify.isConst(f, c) && !simplify.isConst(f, a) {
+                            const k = ir.constBits(f, c)
+                            if op == ops.AND {
+                                if d & ~k == 0 { into = a }
+                            } else if d & k == 0 {
+                                into = a
+                            }
+                        } else if op != ops.AND {
+                            // (Two halves put together, one of them read.)
+                            if d & ~simplify.knownZero(f, c, 4) == 0 {
+                                into = a
+                            } else if d & ~simplify.knownZero(f, a, 4) == 0 {
+                                into = c
+                            }
+                        }
+                    }
+                    if into != NONE32 && f.*.nodes[into].ty == ops.T_I64 && pay(w) { ir.forward(f, at, into) }
+                }
+                at = next
+            }
+        }
+        b += 1
+    }
+}
+
+pub fn run(f: *ir.Func) -> u32 {
+    var state: Narrow = undefined
+    const w = &state
+    w.*.f = f
+    w.*.changes = 0
+    w.*.depth = 0
+    w.*.limit = 0
+    byKnownBits(w)
+    if w.*.changes != 0 { ir.sweep(f) }
+    const before = w.*.changes
+    byDemand(w)
+    if w.*.changes != before { ir.sweep(f) }
+    return w.*.changes
+}

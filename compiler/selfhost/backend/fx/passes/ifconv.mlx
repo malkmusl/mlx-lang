@@ -1,0 +1,198 @@
+// ifconv: a small diamond or triangle becomes selects (design 4.8).
+//
+//     A: ...; brif c, T, E          A: ...; (T's and E's nodes);
+//     T: (few nodes); br J    =>       s = select c, t, e; br T
+//     E: (few nodes); br J          T: br J
+//     J: p = phi [T: t] [E: e]      J: p = phi [T: s]
+//
+// (a triangle has J itself in the place of T or of E). The arms may
+// hold only pure nodes that cannot trap and cost one instruction each
+// (integer add, sub, and, or, xor, shifts, neg, not, compares,
+// extensions, selects, constants): at most four in both arms together,
+// constants not counted; no load (a load is moved only where it is
+// proven not to fault, C22: this form moves none), no division, no
+// multiplication, nothing with a float. Every phi of J that the two
+// ways give different values must be an integer (or, where
+// Config.floatChoice allows it, the smaller or the greater of the two
+// sides of the float compare c), and at most two selects are made. A block marked cold on either way means the branch
+// is hinted: it stays. A loop's exit test is never such a shape (both
+// ways of the branch reach J, so A and J are in the same loops).
+//
+// Only what is computed moves, never where the function goes for a
+// reason other than c; a float compare is not negated or turned (C30:
+// the select reads c as it stands).
+const ir = @import("../ir.mlx")
+const ops = @import("../ops.mlx")
+const cfg = @import("../cfg.mlx")
+const clean = @import("./clean.mlx")
+const gvn = @import("./gvn.mlx")
+
+const NONE32: u32 = 0xFFFFFFFF
+const ARM_NODES: u32 = 4
+const SELECTS: u32 = 2
+
+fn cheap(op: u16) -> bool {
+    return op == ops.ADD || op == ops.SUB || op == ops.AND || op == ops.OR || op == ops.XOR || op == ops.SHL || op == ops.SHR || op == ops.SAR || op == ops.NEG || op == ops.NOT || op == ops.ICMP || op == ops.SELECT || op == ops.SEXT8 || op == ops.SEXT16 || op == ops.SEXT32 || op == ops.ZEXT8 || op == ops.ZEXT16 || op == ops.ZEXT32
+}
+
+// Whether block b is an arm from A to somewhere: one way in, from A,
+// nothing but cheap integer nodes, a `br` at its end. The number of
+// nodes that cost something is added to count.
+fn isArm(f: *ir.Func, a: u32, b: u32, count: *u32) -> bool {
+    const blk = &f.*.blocks[b]
+    if blk.*.predCount != 1 || ir.predBlock(f, b, 0) != a || blk.*.flags & (ir.B_COLD | ir.B_DEAD | ir.B_LOOP_HEAD) != 0 { return false }
+    if blk.*.last == NONE32 || f.*.nodes[blk.*.last].op != ops.BR { return false }
+    var at = blk.*.first
+    while at != blk.*.last {
+        const n = &f.*.nodes[at]
+        if n.*.ty != ops.T_I64 { return false }
+        if n.*.op != ops.CONST {
+            if !cheap(n.*.op) { return false }
+            // (An integer compare only: its operands are integers. A
+            // select or an extension of a float does not exist.)
+            if f.*.nodes[ir.resolve(f, n.*.a)].ty != ops.T_I64 { return false }
+            count.* += 1
+        }
+        at = n.*.next
+    }
+    return true
+}
+
+fn moveUp(f: *ir.Func, from: u32, into: u32) -> void {
+    const stop = f.*.blocks[from].last
+    const before = f.*.blocks[into].last
+    var at = f.*.blocks[from].first
+    while at != stop {
+        const next = f.*.nodes[at].next
+        ir.unlink(f, at)
+        ir.insert(f, into, before, at)
+        at = next
+    }
+}
+
+// The branch at the end of block a, if it is such a shape. True: done.
+fn convert(f: *ir.Func, a: u32) -> bool {
+    const t = f.*.blocks[a].last
+    if t == NONE32 || f.*.nodes[t].op != ops.BRIF { return false }
+    const yes = f.*.nodes[t].b
+    const no = f.*.nodes[t].c
+    if yes == no || yes == a || no == a { return false }
+    const cond = ir.resolve(f, f.*.nodes[t].a)
+    if f.*.nodes[cond].ty != ops.T_I64 { return false }
+    var count: u32 = 0
+    // The shapes: both arms and a join, or one arm and the join.
+    var join: u32 = NONE32
+    var arm_yes = false
+    var arm_no = false
+    var counted: u32 = 0
+    if isArm(f, a, yes, &counted) && f.*.nodes[f.*.blocks[yes].last].a == no {
+        // (The true way has an arm that ends at the false way's block.)
+        arm_yes = true
+        join = no
+        count = counted
+    } else {
+        counted = 0
+        if isArm(f, a, no, &counted) && f.*.nodes[f.*.blocks[no].last].a == yes {
+            arm_no = true
+            join = yes
+            count = counted
+        } else {
+            count = 0
+            if !isArm(f, a, yes, &count) || !isArm(f, a, no, &count) { return false }
+            join = f.*.nodes[f.*.blocks[yes].last].a
+            if f.*.nodes[f.*.blocks[no].last].a != join { return false }
+            arm_yes = true
+            arm_no = true
+        }
+    }
+    if count > ARM_NODES || join == a || (join == yes && arm_yes) || (join == no && arm_no) { return false }
+    if f.*.blocks[join].flags & (ir.B_COLD | ir.B_DEAD) != 0 { return false }
+    // The join's edges of the two ways.
+    const from_yes = if arm_yes { ir.findPred(f, join, yes, 0) } else { ir.findPred(f, join, a, 0) }
+    const from_no = if arm_no { ir.findPred(f, join, no, 0) } else { ir.findPred(f, join, a, 1) }
+    if from_yes == NONE32 || from_no == NONE32 || from_yes == from_no { return false }
+    // What the phis need.
+    var selects: u32 = 0
+    var at = f.*.blocks[join].first
+    while at != NONE32 && f.*.nodes[at].op == ops.PHI {
+        if ir.resolve(f, ir.phiArg(f, at, from_yes)) != ir.resolve(f, ir.phiArg(f, at, from_no)) {
+            if f.*.nodes[at].ty != ops.T_I64 {
+                if !f.*.session.*.config.floatChoice || !ops.isFloat(f.*.nodes[at].ty) || !gvn.choosesSide(f, cond, ir.resolve(f, ir.phiArg(f, at, from_yes)), ir.resolve(f, ir.phiArg(f, at, from_no))) { return false }
+            }
+            selects += 1
+        }
+        at = f.*.nodes[at].next
+    }
+    if selects > SELECTS { return false }
+    // (An arm with nothing to compute and no phi that differs is left
+    // to clean.)
+    if selects == 0 && count == 0 { return false }
+    const session = f.*.session
+    if session.*.fuel == 0 { return false }
+    session.*.fuel -= 1
+    if arm_yes { moveUp(f, yes, a) }
+    if arm_no { moveUp(f, no, a) }
+    // The way that stays: an arm (so the join keeps one edge for both).
+    const keep: u32 = if arm_yes { 0 } else { 1 }
+    const kept_edge = if arm_yes { from_yes } else { from_no }
+    const saved_source = f.*.currentSource
+    f.*.currentSource = f.*.sources[t]
+    at = f.*.blocks[join].first
+    while at != NONE32 && f.*.nodes[at].op == ops.PHI {
+        const tv = ir.resolve(f, ir.phiArg(f, at, from_yes))
+        const ev = ir.resolve(f, ir.phiArg(f, at, from_no))
+        if tv != ev {
+            const made = ir.add(f, a, f.*.blocks[a].last, ops.SELECT, f.*.nodes[at].ty, cond, tv, ev)
+            ir.setPhiArg(f, at, kept_edge, made)
+        }
+        at = f.*.nodes[at].next
+    }
+    f.*.currentSource = saved_source
+    // (The other way's edge goes: from A itself, or A's edge to the arm
+    // that nothing reaches any more; clean.unreachable takes that
+    // arm's edge to the join.)
+    cfg.foldBranch(f, a, keep)
+    return true
+}
+
+fn once(f: *ir.Func) -> u32 {
+    var changes: u32 = 0
+    f.*.valid = 0
+    cfg.rpo(f)
+    const count = f.*.blockCount
+    var reached: [*]u8 = undefined
+    unsafe { reached = ir.alloc(f.*.session, @intCast(usize, count) + 1, 1) }
+    var k: u32 = 0
+    while k < f.*.rpoCount {
+        reached[f.*.rpoOrder[k]] = 1
+        k += 1
+    }
+    var b: u32 = 0
+    while b < count {
+        if reached[b] != 0 && f.*.blocks[b].flags & ir.B_DEAD == 0 && convert(f, b) { changes += 1 }
+        b += 1
+    }
+    if changes != 0 {
+        f.*.valid = 0
+        const gone = clean.unreachable(f)
+        f.*.valid = 0
+    }
+    return changes
+}
+
+// (An arm that held such a shape itself is one block of selects now,
+// once clean has joined its pieces: a clamp from both sides, a chain of
+// ifs that sets one value.)
+pub fn run(f: *ir.Func) -> u32 {
+    var changes: u32 = 0
+    var round: u32 = 0
+    while round < 4 {
+        const made = once(f)
+        if made == 0 { break }
+        changes += made
+        const joined = clean.run(f)
+        f.*.valid = 0
+        round += 1
+    }
+    return changes
+}

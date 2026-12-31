@@ -82,6 +82,11 @@ pub const ClientState = struct {
     freeServerIds: Vector
     callbacks: Vector
     dead: bool
+    // A write to it failed for its end of the connection is closed. What it
+    // sent before that is still to be read (serveLeft): the last requests
+    // of a program that asked for something and ended. Events for it are
+    // dropped from here on.
+    left: bool
     // Storage the client's messages are built in and its requests are
     // handled from. A local aggregate lives until the program ends (the
     // aggregate arena is never released), so a per-send or per-request
@@ -698,10 +703,17 @@ pub fn endEvent(object: Object, message: *wire.Writer, destructor: bool) -> void
         closeWriterHandles(message)
         return
     }
-    if transport.queue(client.*.connection, message) != 0 {
-        // The client stopped reading and its buffer is full.
+    if client.*.left {
         closeWriterHandles(message)
-        fail(client, FAIL_OUTPUT_FULL)
+        if destructor { destroyObject(object) }
+        return
+    }
+    const queued = transport.queue(client.*.connection, message)
+    if queued != 0 {
+        closeWriterHandles(message)
+        // (A full buffer is flushed first: the write can find the client
+        // gone.) Else it stopped reading and its buffer is full.
+        if closedByPeer(queued) { client.*.left = true } else { fail(client, FAIL_OUTPUT_FULL) }
         return
     }
     if destructor { destroyObject(object) }
@@ -739,6 +751,7 @@ fn createClient(state: *State, descriptor: isize) -> ?*ClientState {
     }
     client.*.display = state
     client.*.dead = false
+    client.*.left = false
     client.*.dispatchDepth = 0
     client.*.requestObject = 0
     client.*.requestOpcode = 0
@@ -833,11 +846,19 @@ fn flushAll(state: *State) -> void {
     var index: usize = 0
     while index < state.*.clients.length {
         const client = clientAt(state, index)
-        const flushed = transport.flush(client.*.connection)
-        if flushed < 0 && flushed != transport.EAGAIN { fail(client, FAIL_HANGUP) }
+        if !client.*.left {
+            const flushed = transport.flush(client.*.connection)
+            // (Not failed yet: its last requests are read first. Its
+            // connection has hung up, so an outer loop on `descriptor`
+            // comes to the dispatch that does it.)
+            if closedByPeer(flushed) { client.*.left = true } else if flushed < 0 && flushed != transport.EAGAIN { fail(client, FAIL_HANGUP) }
+        }
         index += 1
     }
 }
+
+// Whether a write failed because the other end is closed.
+fn closedByPeer(result: isize) -> bool { return result == transport.EPIPE || result == transport.ECONNRESET }
 
 // ---------------------------------------------------------------------------
 // Globals and registries
@@ -1189,6 +1210,24 @@ fn serviceClient(state: *State, client: *ClientState) -> void {
     }
 }
 
+// Serves what the clients that left had sent, and lets them go. Whether
+// there were any.
+fn serveLeft(state: *State) -> bool {
+    var any = false
+    var index: usize = 0
+    while index < state.*.clients.length {
+        const client = clientAt(state, index)
+        if client.*.left && !client.*.dead {
+            any = true
+            serviceClient(state, client)
+            // (Nothing more there, though only its reading end is closed.)
+            fail(client, FAIL_HANGUP)
+        }
+        index += 1
+    }
+    return any
+}
+
 fn acceptClients(state: *State, listener: *Listener) -> void {
     while true {
         const descriptor = transport.accept(listener.*.descriptor)
@@ -1200,8 +1239,15 @@ fn acceptClients(state: *State, listener: *Listener) -> void {
 
 fn dispatchDisplay(state: *State, timeout_milliseconds: isize) -> Error!void {
     flushAll(state)
+    var timeout = timeout_milliseconds
+    while serveLeft(state) {
+        // What their last requests said to others goes out, and the caller
+        // has something to see to: no waiting.
+        flushAll(state)
+        timeout = 0
+    }
     reapClients(state)
-    const count = transport.waitEvents(state.*.eventLoop, state.*.events, timeout_milliseconds)
+    const count = transport.waitEvents(state.*.eventLoop, state.*.events, timeout)
     if count < 0 { return Error.EventLoopFailed }
     var index: usize = 0
     while index < state.*.events.*.count {

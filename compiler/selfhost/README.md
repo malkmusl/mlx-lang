@@ -65,7 +65,10 @@ runtime foundation remain independent of libc and Zig dependencies:
   machine code starts, and the table lists where each line's code begins
   ("MLXLINES", entries of code offset, file and line, then the files'
   paths). The crash handler names the exact line with it.
-  `tools/check_crash_report.sh` checks both.
+  `tools/check_crash_report.sh` checks both. A program with block literals
+  gets `.mlx_tasks` too (`object/task_table.mlx`): where each literal
+  stands, what it captures and how, what it gives and what ends it, for
+  `mlx-codemap tasks` and Observatory (docs/reference/formats.md).
 - `backend/aarch64/` is the AArch64 backend with the same module split, plus
   `codegen/runtime.mlx` (arena, byte mask and the x86_64-to-aarch64 syscall
   translator). `--target=aarch64-linux` writes an executable through

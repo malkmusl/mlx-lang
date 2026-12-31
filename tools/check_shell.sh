@@ -259,6 +259,18 @@ set -e
 cmp -s "$work/dash.out" "$work/mlx.out" || { diff "$work/dash.out" "$work/mlx.out" > "$work/diff.txt" || true; fail "the script's output differs from dash" "$work/diff.txt"; }
 echo "ok   a script by path: as dash (exit 3)"
 
+# What cannot be read whole is no script, not an empty one that ends well
+# (a folder here; a damaged program in brixOS: check_brix_unpack.sh).
+set +e
+timeout 10 "$sh" "$work" > "$work/mlx.out" 2>&1
+folder_status=$?
+timeout 10 "$sh" "$work/none.sh" > "$work/none.out" 2>&1
+none_status=$?
+set -e
+[[ $folder_status -eq 126 && $none_status -eq 127 ]] || fail "a folder as a script ends with $folder_status, a missing one with $none_status" "$work/mlx.out"
+grep -q 'cannot read' "$work/mlx.out" || fail "a folder as a script is not said to be unreadable" "$work/mlx.out"
+echo "ok   a script that cannot be read is said to be so (126), a missing one too (127)"
+
 sed -i "1s|.*|#!$sh|" "$work/script.sh"
 chmod +x "$work/script.sh"
 set +e
@@ -428,5 +440,23 @@ small=$(resident 200)
 large=$(resident 20000)
 [[ -n "$small" && -n "$large" && $large -lt $((small + 4096)) ]] || fail "a loop of 20000 turns grew the shell from $small KiB to $large KiB"
 echo "ok   a loop of 20000 turns: $large KiB resident (200 turns: $small KiB)"
+
+# --- Many words, many files, long output and a function without an end:
+# a command has up to 65535 words, a pattern as many paths as there are
+# files (4096 were taken and the rest left out without a word), echo's
+# output is whole, and what does not fit is said.
+mkdir -p "$work/many/h"
+(cd "$work/many" && seq 1 5000 | split -l 1 -a 4 - q && touch h/b h/a h/c)
+many=$(cd "$work/many" && "$sh" -c '
+echo $(seq 1 60000) | wc -w
+n=0; for i in $(seq 1 60000); do n=$i; done; echo $n
+(echo $(seq 1 70000)); echo "status $?"
+for i in q*; do n=$i; done; echo q* | wc -w; echo $n
+echo */[ab] h/z*
+f() { if [ $1 = 0 ]; then echo deep; else f $(($1-1)) a b c; fi; }
+f 120; f 100000; echo "status $?"' 2>&1) || true
+paths=$(cd "$work/many" && "$sh" -c 'echo q*' | tr ' ' '\n' | cmp - <(cd "$work/many" && LC_ALL=C ls -d q*) && echo same) || true
+[[ "$many" == $'60000\n60000\nflux: too many words\nstatus 2\n5000\nqahkh\nh/a h/b h/z*\ndeep\nflux: functions call one another too deep\nstatus 2' && $paths == same ]] || fail "many words, files or calls: $many"
+echo "ok   60000 words, 5000 files for one pattern in order, too many words and too deep calls said"
 
 echo PASS

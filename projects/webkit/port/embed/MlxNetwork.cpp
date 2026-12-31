@@ -600,7 +600,7 @@ private:
 class Transfer final : public ThreadSafeRefCounted<Transfer, WTF::DestructionThread::Main> {
 public:
     static void start(Ref<ResourceLoader>&&, const ResourceRequest&, unsigned redirects);
-    static void start(MlxNetwork::ResponseHandler&&, Ref<MlxNetwork::BodyReceiver>&&, const ResourceRequest&, unsigned redirects);
+    static void start(MlxNetwork::ResponseHandler&&, Ref<MlxNetwork::BodyReceiver>&&, MlxNetwork::RedirectHandler&&, const ResourceRequest&, unsigned redirects);
 
     ~Transfer()
     {
@@ -989,7 +989,11 @@ private:
             return;
         }
         if (m_handler) {
-            start(std::exchange(m_handler, nullptr), m_handlerReceiver.releaseNonNull(), next, m_redirects + 1);
+            if (m_redirectHandler && !m_redirectHandler(next)) {
+                fail(ResourceError(String(errorDomain), 6, m_request.url(), "The redirect may not be followed"_s));
+                return;
+            }
+            start(std::exchange(m_handler, nullptr), m_handlerReceiver.releaseNonNull(), std::exchange(m_redirectHandler, nullptr), next, m_redirects + 1);
             return;
         }
         Ref loader = *m_loader;
@@ -1119,6 +1123,7 @@ private:
     RefPtr<ResourceLoader> m_loader;
     // (Of a fetch, till its response is there.)
     MlxNetwork::ResponseHandler m_handler;
+    MlxNetwork::RedirectHandler m_redirectHandler;
     RefPtr<MlxNetwork::BodyReceiver> m_handlerReceiver;
     ResourceResponse m_response;
     MonotonicTime m_started;
@@ -1233,10 +1238,11 @@ void Transfer::start(Ref<ResourceLoader>&& loader, const ResourceRequest& reques
     transfer->begin();
 }
 
-void Transfer::start(MlxNetwork::ResponseHandler&& handler, Ref<MlxNetwork::BodyReceiver>&& receiver, const ResourceRequest& request, unsigned redirects)
+void Transfer::start(MlxNetwork::ResponseHandler&& handler, Ref<MlxNetwork::BodyReceiver>&& receiver, MlxNetwork::RedirectHandler&& redirectHandler, const ResourceRequest& request, unsigned redirects)
 {
     Ref transfer = adoptRef(*new Transfer(request, redirects, Gathering::None));
     transfer->m_handler = WTF::move(handler);
+    transfer->m_redirectHandler = WTF::move(redirectHandler);
     transfer->m_handlerReceiver = WTF::move(receiver);
     transfer->begin();
 }
@@ -1272,9 +1278,9 @@ void MlxNetwork::preconnect(const ResourceRequest& request)
     mlxweb_http_preconnect(request.url().string().utf8().data(), RegistrableDomain { request.firstPartyForCookies() }.string().utf8().data());
 }
 
-void MlxNetwork::fetch(const ResourceRequest& request, ResponseHandler&& handler, Ref<BodyReceiver>&& receiver)
+void MlxNetwork::fetch(const ResourceRequest& request, ResponseHandler&& handler, Ref<BodyReceiver>&& receiver, RedirectHandler&& redirectHandler)
 {
-    Transfer::start(WTF::move(handler), WTF::move(receiver), request, 0);
+    Transfer::start(WTF::move(handler), WTF::move(receiver), WTF::move(redirectHandler), request, 0);
 }
 
 namespace {

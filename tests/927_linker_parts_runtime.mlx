@@ -1,0 +1,563 @@
+// mlx-ld and objects divided into parts (compiler/selfhost/object/
+// relocatable.mlx, link_parts.mlx): two such objects, made here with a few
+// hand-written x86 functions, are linked and the program is run.
+//
+// The program has what main, the init functions and what an object keeps
+// refer to, and nothing else: not a function nobody calls and what only it
+// calls (an import no library has, which would stop the program from
+// starting), not the second of two weak definitions and what only that one
+// refers to. Equal literals are at one place, one aligned more strictly at
+// its own. The addresses data holds are in the program's file, those of a
+// table nobody writes in a segment that is only read; an import's address
+// in such a table is written at start, in the data. The symbol table and
+// the line table (.mlx_lines) have the functions that are there, at their
+// places. The same objects with --no-gc-sections, as a compiler's unit in
+// memory, with their relocations in any order; the reports of what was left
+// out and why a part stays; and divided objects that are not, refused.
+//
+// Exits 13 when every check holds, else the number of the first that
+// failed.
+const std = @import("std")
+const spawn = @import("std.spawn")
+const heap = @import("std.heap")
+const crc = @import("std.crc")
+const fs = @import("../std/bootstrap/fs.mlx")
+const mem = @import("../std/bootstrap/mem.mlx")
+const relocatable = @import("../compiler/selfhost/object/relocatable.mlx")
+const unit = @import("../compiler/selfhost/object/unit.mlx")
+const link = @import("../compiler/selfhost/object/link.mlx")
+const encoder = @import("../compiler/selfhost/backend/x86_64/encoder.mlx")
+
+const LOCAL: u8 = relocatable.LOCAL
+const GLOBAL: u8 = relocatable.GLOBAL
+const WEAK: u8 = relocatable.WEAK
+const FUNC: u8 = relocatable.FUNC
+const OBJECT: u8 = relocatable.OBJECT
+const NONE: usize = relocatable.NONE
+
+fn text(s: []const u8) -> [*]const u8 {
+    unsafe { return @ptrCast([*]const u8, s) }
+}
+
+// ---------------------------------------------------------------------------
+// Making an object
+
+// The contents of the sections, by kind.
+const Contents = struct {
+    bytes: [4096]u8
+    length: usize
+}
+
+var object: relocatable.Object = undefined
+var code: Contents = undefined
+var data: Contents = undefined
+var constants: Contents = undefined
+var zeroLength: usize = 0
+// Their sections' numbers.
+const CODE: usize = 0
+const DATA: usize = 1
+const CONSTANTS: usize = 2
+const ZERO: usize = 3
+
+fn begin(path: []const u8) -> void {
+    relocatable.initAt(&object, heap.allocator(), path.pointer, path.length)
+    relocatable.divide(&object)
+    code.length = 0
+    data.length = 0
+    constants.length = 0
+    zeroLength = 0
+    unsafe {
+        _ = relocatable.addSection(&object, relocatable.TEXT, @ptrCast([*]const u8, &code.bytes), 0, 16)
+        _ = relocatable.addSection(&object, relocatable.DATA, @ptrCast([*]const u8, &data.bytes), 0, 16)
+        _ = relocatable.addSection(&object, relocatable.CONSTANT, @ptrCast([*]const u8, &constants.bytes), 0, 64)
+        _ = relocatable.addSection(&object, relocatable.BSS, text(""), 0, 16)
+    }
+}
+
+fn finish() -> void {
+    relocatable.sectionAt(&object, CODE).*.length = code.length
+    relocatable.sectionAt(&object, DATA).*.length = data.length
+    relocatable.sectionAt(&object, CONSTANTS).*.length = constants.length
+    relocatable.sectionAt(&object, ZERO).*.length = zeroLength
+}
+
+fn alignTo(contents: *Contents, alignment: usize) -> void {
+    while contents.*.length % alignment != 0 {
+        contents.*.bytes[contents.*.length] = 0xCC
+        contents.*.length += 1
+    }
+}
+
+fn append(contents: *Contents, bytes: []const u8) -> void {
+    for byte in bytes {
+        contents.*.bytes[contents.*.length] = byte
+        contents.*.length += 1
+    }
+}
+
+// A symbol of a part that comes later (its place and size then).
+fn name(symbol: []const u8, binding: u8, kind: u8, section: usize, alignment: usize, literal: bool) -> usize {
+    return relocatable.addPart(&object, symbol.pointer, symbol.length, binding, kind, section, 0, 1, alignment, literal)
+}
+
+fn undefinedName(symbol: []const u8) -> usize { return relocatable.addSymbol(&object, symbol.pointer, symbol.length, GLOBAL, relocatable.NOTYPE, NONE, 0, 0) }
+
+fn startFunction(symbol: usize, mark: []const u8) -> void {
+    alignTo(&code, 16)
+    relocatable.symbolAt(&object, symbol).*.value = code.length
+    _ = relocatable.addSymbol(&object, mark.pointer, mark.length, LOCAL, relocatable.NOTYPE, CODE, code.length, 0)
+}
+
+fn endFunction(symbol: usize) -> void {
+    const part = relocatable.symbolAt(&object, symbol)
+    part.*.size = code.length - part.*.value
+}
+
+// The four bytes of a distance to `symbol`; `addend` counts from them.
+fn distance(kind: u8, symbol: usize, addend: i64) -> void {
+    relocatable.addRelocation(&object, CODE, code.length, kind, symbol, addend)
+    append(&code, "\0\0\0\0")
+}
+
+fn call(symbol: usize) -> void {
+    append(&code, "\xE8")
+    distance(relocatable.R_PLT32, symbol, -4)
+}
+
+// mov rax, [rip + symbol + offset]
+fn load(symbol: usize, offset: i64) -> void {
+    append(&code, "\x48\x8B\x05")
+    distance(relocatable.R_PC32, symbol, offset - 4)
+}
+
+// The comparison `bytes`; when it does not find equal main returns `number`:
+// je +7; mov eax, number; pop rcx; ret
+fn check(bytes: []const u8, number: u8) -> void {
+    append(&code, bytes)
+    append(&code, "\x74\x07\xB8")
+    code.bytes[code.length] = number
+    code.length += 1
+    append(&code, "\0\0\0\x59\xC3")
+}
+
+// `bytes` as the part `symbol` of `contents`.
+fn variable(contents: *Contents, symbol: usize, alignment: usize, bytes: []const u8) -> void {
+    alignTo(contents, alignment)
+    const part = relocatable.symbolAt(&object, symbol)
+    part.*.value = contents.*.length
+    part.*.size = bytes.length
+    append(contents, bytes)
+}
+
+fn address(section: usize, holder: usize, offset: usize, symbol: usize) -> void { relocatable.addRelocation(&object, section, relocatable.symbolAt(&object, holder).*.value + offset, relocatable.R_64, symbol, 0) }
+
+const CMP_VALUE: []const u8 = "\x83\x38\x28" // cmp dword [rax], 40
+
+fn makeFirst(path: []const u8) -> void {
+    begin(path)
+    // (What is only labels and names undefined, the unordered way of a
+    // compiler: the references come before the parts they are in.)
+    const main = name("main", GLOBAL, FUNC, CODE, 16, false)
+    const shared = name("shared", WEAK, FUNC, CODE, 16, false)
+    const ten = name("ten", LOCAL, FUNC, CODE, 16, false)
+    const starts = name("starts", LOCAL, FUNC, CODE, 16, false)
+    const unused = name("unused", LOCAL, FUNC, CODE, 16, false)
+    const for_kept = name("forKept", LOCAL, FUNC, CODE, 16, false)
+    const value = name("value", LOCAL, OBJECT, DATA, 4, false)
+    const counter = name("counter", GLOBAL, OBJECT, DATA, 4, false)
+    const pointer = name("pointer", LOCAL, OBJECT, DATA, 8, false)
+    const unused_data = name("unusedData", LOCAL, OBJECT, DATA, 1, false)
+    const kept = name("kept", LOCAL, OBJECT, DATA, 8, false)
+    const table = name("table", LOCAL, OBJECT, CONSTANTS, 8, false)
+    const imports = name("imports", LOCAL, OBJECT, CONSTANTS, 8, false)
+    const literal = name("", LOCAL, OBJECT, CONSTANTS, 1, true)
+    const nothing = name("nothing", LOCAL, OBJECT, ZERO, 16, false)
+    const again = name("tenAgain", GLOBAL, FUNC, CODE, 16, false)
+    const literal_of_second = undefinedName("literalOfSecond")
+    const wide_of_second = undefinedName("wideOfSecond")
+    const nowhere = undefinedName("a_function_no_library_has")
+    const getpid = undefinedName("getpid")
+    relocatable.keep(&object, kept)
+    startFunction(main, "@at /src/first.c:10")
+    append(&code, "\x51") // push rcx
+    call(shared)
+    check("\x83\xF8\x01", 1) // cmp eax, 1: this object's
+    load(table, 0)
+    check(CMP_VALUE, 2)
+    load(table, 8)
+    append(&code, "\xFF\xD0") // call rax
+    check("\x83\xF8\x0A", 3) // cmp eax, 10
+    call(literal_of_second)
+    append(&code, "\x48\x8D\x0D") // lea rcx, [rip + literal]
+    distance(relocatable.R_PC32, literal, -4)
+    check("\x48\x39\xC8", 4) // cmp rax, rcx
+    append(&code, "\x48\x8B\x05") // mov rax, [rip + counter@GOTPCREL]
+    distance(relocatable.R_REX_GOTPCRELX, counter, -4)
+    check("\x83\x38\x07", 5) // cmp dword [rax], 7: starts has run
+    load(pointer, 0)
+    check(CMP_VALUE, 6)
+    load(imports, 0)
+    append(&code, "\xFF\xD0\x85\xC0\x0F\x9E\xC0") // call rax; test eax, eax; setle al
+    check("\x84\xC0", 7) // test al, al: a pid is over 0
+    call(wide_of_second)
+    check("\xA8\x3F", 8) // test al, 63: aligned to 64
+    load(nothing, 0)
+    check("\x48\x85\xC0", 9) // test rax, rax
+    append(&code, "\xB8\x0D\0\0\0\x59\xC3") // mov eax, 13; pop rcx; ret
+    endFunction(main)
+    startFunction(shared, "@at /src/both.h:3")
+    append(&code, "\xB8\x01\0\0\0\xC3") // mov eax, 1; ret
+    endFunction(shared)
+    startFunction(ten, "@at /src/first.c:20")
+    append(&code, "\xB8\x0A\0\0\0\xC3")
+    endFunction(ten)
+    // (Another name of the same function.)
+    relocatable.symbolAt(&object, again).* = relocatable.symbolAt(&object, ten).*
+    relocatable.symbolAt(&object, again).*.binding = GLOBAL
+    relocatable.symbolAt(&object, again).*.namePointer = text("tenAgain")
+    relocatable.symbolAt(&object, again).*.nameLength = 8
+    startFunction(starts, "@at /src/first.c:30")
+    append(&code, "\x83\x05") // add dword [rip + counter], 1
+    distance(relocatable.R_PC32, counter, -5)
+    append(&code, "\x01\xC3")
+    endFunction(starts)
+    startFunction(unused, "@at /src/first.c:40")
+    call(nowhere)
+    append(&code, "\xC3")
+    endFunction(unused)
+    startFunction(for_kept, "@at /src/first.c:50")
+    append(&code, "\xC3")
+    endFunction(for_kept)
+    variable(&data, unused_data, 1, "a table nobody reads")
+    variable(&data, value, 4, "\x28\0\0\0")
+    variable(&data, counter, 4, "\x06\0\0\0")
+    variable(&data, pointer, 8, "\0\0\0\0\0\0\0\0")
+    variable(&data, kept, 8, "\0\0\0\0\0\0\0\0")
+    address(DATA, kept, 0, for_kept)
+    address(DATA, pointer, 0, value)
+    variable(&constants, table, 8, "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0")
+    address(CONSTANTS, table, 8, again)
+    address(CONSTANTS, table, 0, value)
+    variable(&constants, imports, 8, "\0\0\0\0\0\0\0\0")
+    address(CONSTANTS, imports, 0, getpid)
+    variable(&constants, literal, 1, "the same words in both\0")
+    relocatable.symbolAt(&object, nothing).*.size = 64
+    zeroLength = 64
+    finish()
+    const init = relocatable.addSection(&object, relocatable.INIT, text("\0\0\0\0\0\0\0\0"), 8, 8)
+    relocatable.addRelocation(&object, init, 0, relocatable.R_64, starts, 0)
+}
+
+fn makeSecond(path: []const u8) -> void {
+    begin(path)
+    const shared = name("shared", WEAK, FUNC, CODE, 16, false)
+    const only = name("onlyOfShared", LOCAL, FUNC, CODE, 16, false)
+    const of_literal = name("literalOfSecond", GLOBAL, FUNC, CODE, 16, false)
+    const of_wide = name("wideOfSecond", GLOBAL, FUNC, CODE, 16, false)
+    const literal = name("", LOCAL, OBJECT, CONSTANTS, 1, true)
+    const wide = name("", LOCAL, OBJECT, CONSTANTS, 64, true)
+    const only_literal = name("", LOCAL, OBJECT, CONSTANTS, 1, true)
+    startFunction(shared, "@at /src/both.h:3")
+    call(only)
+    append(&code, "\xB8\x02\0\0\0\xC3")
+    endFunction(shared)
+    startFunction(only, "@at /src/second.c:5")
+    append(&code, "\x48\x8D\x05")
+    distance(relocatable.R_PC32, only_literal, -4)
+    append(&code, "\xC3")
+    endFunction(only)
+    startFunction(of_literal, "@at /src/second.c:7")
+    append(&code, "\x48\x8D\x05")
+    distance(relocatable.R_PC32, literal, -4)
+    append(&code, "\xC3")
+    endFunction(of_literal)
+    startFunction(of_wide, "@at /src/second.c:9")
+    append(&code, "\x48\x8D\x05")
+    distance(relocatable.R_PC32, wide, -4)
+    append(&code, "\xC3")
+    endFunction(of_wide)
+    variable(&constants, only_literal, 1, "words only the copy says\0")
+    variable(&constants, literal, 1, "the same words in both\0")
+    variable(&constants, wide, 64, "the same words in both\0")
+    finish()
+}
+
+// ---------------------------------------------------------------------------
+// The files
+
+var pathRoom: [512]u8 = undefined
+var pathsUsed: usize = 0
+
+// The path of a file of this run's.
+fn pathOf(file: []const u8) -> []const u8 {
+    const start = pathsUsed
+    for byte in "/tmp/mlx-ld-parts." { putPath(byte) }
+    var digits = @bitCast(usize, std.linux.getpid())
+    while digits > 0 {
+        putPath(48 + @intCast(u8, digits % 10))
+        digits = digits / 10
+    }
+    putPath(46)
+    for byte in file { putPath(byte) }
+    putPath(0)
+    unsafe { return @ptrCast([*]const u8, &pathRoom)[start..pathsUsed - 1] }
+}
+
+fn putPath(byte: u8) -> void {
+    pathRoom[pathsUsed] = byte
+    pathsUsed += 1
+}
+
+// The linker of the last link, and what it said.
+var linker: link.Linker = undefined
+var enc: encoder.Encoder = undefined
+
+const PLAIN: usize = 0
+const KEEP_ALL: usize = 1
+const TRACED: usize = 2
+
+fn linkInto(output: []const u8, first: []const u8, second: []const u8, how: usize) -> bool {
+    enc = encoder.init(heap.allocator())
+    link.initAt(&linker, heap.allocator(), &enc)
+    if how == KEEP_ALL { link.keepAll(&linker) }
+    if how == TRACED { link.trace(&linker) }
+    if !link.addFile(&linker, first.pointer, first.length) { return false }
+    if second.length > 0 && !link.addFile(&linker, second.pointer, second.length) { return false }
+    var needed: [1][*]const u8 = undefined
+    needed[0] = text("libc.so.6")
+    unsafe { return link.writeProgram(&linker, @ptrCast([*]const [*]const u8, &needed), 1, text(""), 0, output.pointer) }
+}
+
+fn run(path: []const u8, environment: [*][*]const u8) -> usize {
+    var arguments: [2][*]const u8 = undefined
+    arguments[0] = path.pointer
+    unsafe {
+        arguments[1] = @ptrFromInt([*]const u8, 0)
+        var options = spawn.options(path.pointer, @ptrCast([*][*]const u8, &arguments), environment)
+        return spawn.wait(spawn.start(&options)).status()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reading the program
+
+var file: [262144]u8 = undefined
+var fileLength: usize = 0
+
+fn readProgram(path: []const u8) -> bool {
+    unsafe { fileLength = fs.readFile(path.pointer, @ptrCast([*]u8, &file), 262144) }
+    return fileLength > 64
+}
+
+fn word(at: usize, bytes: usize) -> usize {
+    var value: usize = 0
+    var index = bytes
+    while index > 0 {
+        index -= 1
+        value = (value << 8) | @intCast(usize, file[at + index])
+    }
+    return value
+}
+
+fn isText(at: usize, expected: []const u8) -> bool {
+    var index: usize = 0
+    while index < expected.length {
+        if file[at + index] != expected[index] { return false }
+        index += 1
+    }
+    return file[at + index] == 0
+}
+
+// Of all that comes before the symbol table (whose names are in the order
+// the object has them).
+fn checksum() -> u32 {
+    unsafe { return crc.crc32(0, @ptrCast([*]const u8, &file), word(section(".symtab") + 24, 8)) }
+}
+
+// The header of the section named so (0: none).
+fn section(wanted: []const u8) -> usize {
+    const headers = word(40, 8)
+    const names = word(headers + word(62, 2) * 64 + 24, 8)
+    var index: usize = 1
+    while index < word(60, 2) {
+        if isText(names + word(headers + index * 64, 4), wanted) { return headers + index * 64 }
+        index += 1
+    }
+    return 0
+}
+
+const Found = struct {
+    count: usize
+    value: usize
+    size: usize
+}
+
+// What the symbol table says of the symbols named so.
+fn symbol(wanted: []const u8) -> Found {
+    const table = section(".symtab")
+    const names = word(section(".strtab") + 24, 8)
+    var found = Found.{ .count = 0, .value = 0, .size = 0 }
+    var at = word(table + 24, 8)
+    const end = at + word(table + 32, 8)
+    while at < end {
+        if isText(names + word(at, 4), wanted) { found = Found.{ .count = found.count + 1, .value = word(at + 8, 8), .size = word(at + 16, 8) } }
+        at += 24
+    }
+    return found
+}
+
+// Where the file has the byte of `address`, and what may be done to it
+// there (p_flags: 4 read, 2 write); 0 for none.
+fn place(address: usize, flags: *usize) -> usize {
+    var index: usize = 0
+    while index < word(56, 2) {
+        const header = 64 + index * 56
+        const start = word(header + 16, 8)
+        if word(header, 4) == 1 && address >= start && address < start + word(header + 32, 8) {
+            flags.* = word(header + 4, 4)
+            return word(header + 8, 8) + (address - start)
+        }
+        index += 1
+    }
+    flags.* = 0
+    return 0
+}
+
+// Whether .mlx_lines has an entry of `line` at the function named so.
+fn hasLine(function: []const u8, line: usize) -> bool {
+    const table = word(section(".mlx_lines") + 24, 8)
+    const offset = symbol(function).value - word(section(".text") + 16, 8)
+    var index: usize = 0
+    while index < word(table + 8, 4) {
+        const entry = table + 16 + index * 12
+        if word(entry, 4) == offset && word(entry + 8, 4) == line { return true }
+        index += 1
+    }
+    return false
+}
+
+fn lineCount() -> usize { return word(word(section(".mlx_lines") + 24, 8) + 8, 4) }
+
+// The program of both objects; the number of the first check that fails.
+fn checkProgram() -> u8 {
+    var flags: usize = 0
+    for wanted in [6][]const u8{ "main", "shared", "ten", "tenAgain", "forKept", "kept" } {
+        if symbol(wanted).count != 1 { return 30 }
+    }
+    for dropped in [4][]const u8{ "unused", "unusedData", "onlyOfShared", "a_function_no_library_has" } {
+        if symbol(dropped).count != 0 { return 31 }
+    }
+    if symbol("shared").size != 6 || symbol("tenAgain").value != symbol("ten").value { return 32 }
+    // The lines: of the seven functions the program has.
+    if lineCount() != 7 || !hasLine("main", 10) || !hasLine("ten", 20) || !hasLine("starts", 30) || !hasLine("forKept", 50) || !hasLine("wideOfSecond", 9) || !hasLine("shared", 3) { return 33 }
+    // The addresses: in the file, a table's where nobody may write.
+    const table = place(symbol("table").value, &flags)
+    if flags != 4 || word(table, 8) != symbol("value").value || word(table + 8, 8) != symbol("ten").value { return 34 }
+    if word(place(symbol("pointer").value, &flags), 8) != symbol("value").value || flags != 6 { return 35 }
+    if word(place(symbol("kept").value, &flags), 8) != symbol("forKept").value { return 36 }
+    if place(symbol("imports").value, &flags) == 0 || flags != 6 { return 37 }
+    if place(symbol("nothing").value, &flags) != 0 { return 38 }
+    return 0
+}
+
+// Whether the file at `path` has `expected` in it.
+fn says(path: []const u8, expected: []const u8) -> bool {
+    var room: [8192]u8 = undefined
+    var bytes: [*]u8 = undefined
+    unsafe { bytes = @ptrCast([*]u8, &room) }
+    const length = fs.readFile(path.pointer, bytes, 8192)
+    var at: usize = 0
+    while at + expected.length <= length {
+        if mem.eql(bytes + at, expected.pointer, expected.length) { return true }
+        at += 1
+    }
+    return false
+}
+
+// Writes why the program has `wanted`, or what it goes without (""), to
+// the file at `path`, after a line that is there.
+fn reports(path: []const u8, wanted: []const u8) -> bool {
+    const output = fs.open(path.pointer, fs.WRITE_ONLY | fs.CREATE | fs.TRUNCATE, 420)
+    if !fs.isValid(output) || !fs.writeAllBytes(output, text("the report:\n"), 12) { return false }
+    const wrote = if wanted.length == 0 { link.writeDropped(&linker, output.descriptor) } else { link.writeWhy(&linker, output.descriptor, wanted.pointer, wanted.length) }
+    return fs.close(output) && wrote
+}
+
+// An object like the first one, one thing in it wrong.
+fn refuses(path: []const u8, output: []const u8, wrong: usize, message: []const u8) -> bool {
+    makeFirst(path)
+    if wrong == 0 { relocatable.symbolAt(&object, 0).*.size += 32 }
+    if wrong == 1 {
+        const start = relocatable.addSymbol(&object, text(""), 0, LOCAL, relocatable.SECTION, DATA, 0, 0)
+        relocatable.addRelocation(&object, DATA, relocatable.symbolAt(&object, 8).*.value, relocatable.R_64, start, 0)
+    }
+    // (The table's last word, half of it past its end.)
+    if wrong == 2 { address(CONSTANTS, 11, 12, 6) }
+    if wrong == 3 { relocatable.symbolAt(&object, 13).*.size = 4000 }
+    if !relocatable.write(&object, path.pointer) || linkInto(output, path, "", PLAIN) { return false }
+    const said = link.errorMessage(&linker)
+    return said.length >= message.length && mem.eql(said.pointer, message.pointer, message.length)
+}
+
+// Whether the object read from its file says of its parts what was written.
+fn readsBack(path: []const u8) -> bool {
+    unsafe { fileLength = fs.readFile(path.pointer, @ptrCast([*]u8, &file), 262144) }
+    var back: relocatable.Object = undefined
+    relocatable.initAt(&back, heap.allocator(), path.pointer, path.length)
+    unsafe { if !relocatable.read(&back, @ptrCast([*]const u8, &file), fileLength) { return false } }
+    if !back.divided || relocatable.keptCount(&back) != 1 { return false }
+    const kept = relocatable.symbolAt(&back, relocatable.keptAt(&back, 0))
+    if kept.*.nameLength != 4 || !mem.eql(kept.*.namePointer, text("kept"), 4) || kept.*.other != 3 << 3 { return false }
+    var literals: usize = 0
+    var index: usize = 0
+    while index < relocatable.symbolCount(&back) {
+        const found = relocatable.symbolAt(&back, index)
+        if found.*.other & relocatable.LITERAL != 0 && found.*.size == 23 && relocatable.sectionAt(&back, found.*.section).*.kind == relocatable.CONSTANT { literals += 1 }
+        index += 1
+    }
+    return literals == 1
+}
+
+fn checks(environment: [*][*]const u8, first: []const u8, second: []const u8, program: []const u8, report: []const u8) -> u8 {
+    makeSecond(second)
+    if !relocatable.write(&object, second.pointer) { return 20 }
+    makeFirst(first)
+    if !relocatable.write(&object, first.pointer) { return 21 }
+    if !readsBack(first) { return 23 }
+    if !linkInto(program, first, second, TRACED) || !readProgram(program) { return 22 }
+    const failed = checkProgram()
+    if failed != 0 { return failed }
+    const code_size = word(section(".text") + 32, 8)
+    const hash = checksum()
+    const status = run(program, environment)
+    if status != 13 { return 100 + @intCast(u8, status % 100) }
+    // Why a function stays, and what was left out.
+    if !reports(report, "ten") || !says(report, "ten (") || !says(report, "  from table (") || !says(report, "  from main (") || !says(report, "  which stays by itself\n") { return 40 }
+    if !reports(report, "unused") || !says(report, "unused: not in the program") { return 41 }
+    if !reports(report, "") || !says(report, "the report:\n        1          11 bytes: functions another object's definition stands for\n") { return 42 }
+    if !says(report, "        2 ") || !says(report, "        1          23 bytes: literals an equal one stands for\n") || !says(report, " unusedData (") { return 43 }
+    // As a unit in memory: the same program.
+    const in_memory = unit.bytes(&object, heap.allocator())
+    if in_memory.0 == null || !fs.writeFile(first.pointer, in_memory.0.?, in_memory.1, 420) { return 44 }
+    if !linkInto(program, first, second, PLAIN) || !readProgram(program) || checksum() != hash { return 45 }
+    // All of it: both definitions, what nobody refers to, each literal.
+    if !linkInto(program, first, second, KEEP_ALL) || !readProgram(program) { return 46 }
+    if symbol("shared").count != 2 || symbol("unused").count != 1 || symbol("onlyOfShared").count != 1 || symbol("unusedData").count != 1 || lineCount() != 10 { return 47 }
+    if word(section(".text") + 32, 8) <= code_size { return 48 }
+    // Divided objects that are not.
+    if !refuses(first, program, 0, "parts of a divided object that overlap") { return 50 }
+    if !refuses(first, program, 1, "a reference to a place in no part") { return 51 }
+    if !refuses(first, program, 2, "a relocation outside the parts") { return 52 }
+    if !refuses(first, program, 3, "a part of a divided object that goes past its section") { return 53 }
+    return 13
+}
+
+pub fn main(arguments: [][*]const u8) -> u8 {
+    const first = pathOf("first.o")
+    const second = pathOf("second.o")
+    const program = pathOf("program")
+    const report = pathOf("report")
+    const result = checks(std.process.environmentEntries(arguments), first, second, program, report)
+    for path in [4][]const u8{ first, second, program, report } { _ = fs.delete(path.pointer) }
+    return result
+}

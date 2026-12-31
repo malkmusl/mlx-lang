@@ -1,0 +1,8 @@
+func @vectorword sysv (int, int) -> (int) {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = load.16 v1 + 0 !w
+  store.8 v0 + 0, v2 !w
+  ret v0
+}

@@ -159,13 +159,26 @@ only what changed and names it with `host.damage`, or says
 and then (Nebula while a stroke is painted) says before each frame which
 it will be: off again, the frame is drawn whole into the other buffer and
 compared as before, where a whole frame drawn into the kept one would be
-all damage. `std.ui.terminal.update` is such a draw: it keeps
+all damage. An app whose pixels something else writes (the graphics card
+a browser's page) says `host.later(host, true)` from its draw, before it
+has drawn: the frame waits, and no buffer changes, until the app says
+`false`, which draws it. `std.ui.terminal.update` is a draw of parts: it keeps
 what each cell shows, draws the cells that changed, moves rows of
 pixels for text that scrolled, and returns the rectangle
-(`tests/471_terminal_cells_runtime.mlx`). With `MLX_FRAMES_SAY=1` in the
+(`tests/471_terminal_cells_runtime.mlx`). The screen under it,
+`std.terminal`, moves its cells by blocks when lines scroll or
+characters are put in and taken out (a scrolled line: about 2 µs on 80 x
+24 cells); `tests/1012_terminal_moves_runtime.mlx` holds every such move
+against a screen the test keeps a cell at a time, and the history the
+lines leave into. With `MLX_FRAMES_SAY=1` in the
 environment every frame is said in a line on the program's errors
 (`frame: org.mlx.terminal 652x396 drawn in 153 us, changed 16x16 at
-110,22`), and kepler says what it composed for it.
+110,22`), and kepler says what it composed for it. With
+`MLX_LOOP_SAY=1` a window says one line when its loop ends: the longest
+time the loop was away from its wait (its handlers and draws between
+two looks at the events), the sum and the number of turns (`loop:
+longest away from its events 41466 us, in all 7910649 us in 336 turns`).
+That longest time is what a window that stands still is measured by.
 `std.ui.glyphs` has the small marks widgets use (check mark, arrows,
 chevron, cross, dot, magnifier, plus). `std.ui.vector` draws shapes
 smooth (anti-aliased) into an image: paths of lines and quadratic and
@@ -263,7 +276,9 @@ itself asks with `panel.offerGpu()` before `connect`; on Android the
 activity always looks for Vulkan.
 The app asks the platform through the host: `redraw`, `setTick`,
 `width`/`height`, `insets` (the system bars' space), `scale` (pixels per
-logical pixel), `typed` and `modifiers` (the current key; `thirdLevel`:
+logical pixel), `screen` (a `std.ui.app.Screen`: the output's size and the
+part of it the desktop leaves to windows, in logical pixels; all 0 until
+the compositor has described an output, on Android the window's size), `typed` and `modifiers` (the current key; `thirdLevel`:
 the key types its third level, AltGr's, and the keyboard leaves Control
 and Alt out of `modifiers` for it), `modifiersOfKey` (the modifiers any
 key holds in the keymap's layout in use, Right Alt Alt on US and AltGr
@@ -328,6 +343,161 @@ again, so the desktop does not hold the window above the room there is.
 check row, segments and a button, from one source on Android and on the
 desktop; control is one on Wayland.
 
+## Work beside the window
+
+What takes long (a directory read, a picture decoded, a search) runs in
+tasks beside the window's loop, and the loop takes what they made:
+`std.ui.work` and `std.task`'s `Works` and `Work(T)`
+([`memory-and-concurrency.md`](memory-and-concurrency.md), "Work beside a
+loop", has the example and the rules).
+
+```mlx
+const work = @import("std.ui.work")
+
+work.attend(state.*.host, state.*.works.wake())   // once: EVENT_WORK from here on
+...
+if kind == app.EVENT_WORK { /* take from each Work(T) while it has a value, then its takeEnd() */ }
+if kind == app.EVENT_CLOSED { work.close(state.*.host, state.*.works.wake()) }
+```
+
+`EVENT_WORK` (`std.ui.app`) comes when work posted something or ended;
+many posts before the loop wakes are one event. The loop sleeps as it
+did, on one handle more, and only in a program that attends: the hosts
+know nothing of tasks (`watchWork` takes two functions and a token), and
+`std.ui.work` is the one module of std.ui that imports `std.task`. The
+loop asks before each wait what to wait on, so works that were closed by
+their own `close` and spawned on again are attended still, and works
+nothing was spawned on cost a call a turn and no descriptor. The state
+that holds the works stays where it is (on the heap, as the state of
+every std.ui program) until `work.close`, which a window that goes
+calls before its state does.
+
+On Android std has no threads: a body runs within the call that spawns
+it, and the host asks after each event it hands the app, so the same
+program takes its values in the same handler. A state that holds owners
+(`task.Works`, an `std.owned.List`) cannot give `state.*.host` to
+Android's `redraw`, which hands it on to the system (`MLX-E6007`);
+`examples/work/main.mlx` is therefore the desktop's.
+
+`tools/check_ui_work.sh` runs `examples/work/main.mlx` in a window under
+the Wayland test host: some nine hundred names reach the loop in parts,
+works closed by their own `close` deliver the next reading too, clicks
+that ask again show the newest reading alone, and a window closed while
+its work waits in the kernel for a minute ends at once.
+
+The file manager (`projects/desktop/files`) works on files this way.
+Copying, moving, trashing, deleting, putting back and emptying the trash
+are requests to `projects/desktop/shared/transfers.mlx`: one runs at a
+time as a pool task over std.fs's trees in steps, those handed in
+meanwhile wait in their order, and the status bar says how far the
+running one is ("Copying 3 of 12, 2400 files, 1.2 GB") beside a Cancel
+button. A copy is a pool task and not a Safe Thread: `task.Works` runs
+pool tasks, a thread needs a `Scope` that a handler cannot hold open,
+and one request at a time holds one of the pool's threads while it
+waits for the disk. Cancel and a closing window end the request at its
+next step (a file, or 4 MiB of a large one): the item it was at is
+removed at the target, the items done stay, and a move has removed
+nothing at the source that is not whole at the target. What failed is
+said in the same words as before, when the request has ended; the folder
+is read again then. The window's state holds the jobs (plain
+bookkeeping); the works and the task's place are a variable of
+`changes.mlx`, because a struct that holds a place of work is held to
+the ownership rules in every function that touches it.
+`tests/1001_file_jobs_runtime.mlx` runs the requests without a window
+(order, second names, stopping, closing, moves, failures, the trash);
+`tools/check_files_work.sh` runs the file manager in a window on a
+folder of 40,000 files: pasted twice at once, cancelled, cut and pasted,
+and closed during the copy.
+
+The dock (`projects/desktop/dock/jobs.mlx`) hands what is dropped on a
+pinned folder, on its stack or on the trash, and Empty Trash, to the same
+requests: a drop returns at once, the folder or the trash carries a bar
+under its icon while its request runs (filled as far as the dropped
+paths are done), its menu has Cancel then, and the dock's lines about a
+drop ("orbit: moved to the trash", "orbit: dropped into ...") are
+written when the request has ended. A panel attends works with
+`panel.watchWork`, as std.ui's host does for a window.
+
+Both make the pictures of files the same way
+(`projects/desktop/shared/thumbs.mlx`, the freedesktop thumbnail cache):
+a picture without a thumbnail is queued, and one pool task makes the
+queued ones as a batch, one after the other, posting each. The app gets
+EVENT_WORK, looks its pictures up again and draws; no tick asks for
+them (the file manager's tick stays at 250 ms, the dock's at a second).
+One picture is decoded at a time in the whole program, and a PNG whose
+header claims more than 40 megapixels is not decoded at all, so a folder
+of 12-megapixel pictures holds one of them in memory (48 MB of pixels),
+not as many as there are processors. When the folder shown changes, the
+batch ends after the picture it is at and the new folder's pictures are
+the next batch. The work was a child process before (fork, wait4 and a
+priority set by a Linux call number); it is a task now, on both
+systems. A thumbnail and a mark of failure get the time of the file as
+the task found it, not the time they were written at, so a file that is
+replaced while the task reads it is newer than what was made of it and
+is asked for again. `tests/1003_thumbs_task_runtime.mlx` runs it without
+a window: made and read back from the cache, the marks of failure, the
+large picture not decoded, a batch ended by a changed folder, a picture
+replaced while it is read, the works closed on a batch.
+
+The file manager reads the folder it shows the same way
+(`projects/filemanager-shared/reading.mlx`): a pool task reads the
+directory and asks every entry what it is, and posts the records in
+parts. A folder being opened shows its first 256 entries at once and the
+rest as it comes, every 100 ms, each time in the order the folder is
+sorted by; a folder read again (it changed, F5, after a paste) keeps what
+it shows until the new reading is whole, then has its selection and its
+cursor back by name and is scrolled where it was (the names are taken
+when the new list arrives, so what was clicked meanwhile is what stays
+selected). Asking again ends the
+reading before. What makes or renames an entry says which name to select
+when the reading brings it (`folder.selectWhenRead`). While something
+points at entries by their place (a press, the menu, renaming) the parts
+wait. `tests/1004_folder_reading_runtime.mlx` runs the reading without a
+window: whole and in parts, what each entry is, a path that is no
+folder, asked again during a reading, the works closed during one.
+
+## A window on a thread of its own
+
+`host.run` is the loop of a program's first thread. A program whose
+first thread belongs to something else that must not wait for a window
+(Voyager's: WebCore runs there, and a page's script can compute for
+seconds) runs the window's loop on a Safe Thread of `std.thread` with
+`host.runBeside`:
+
+```mlx
+const result = try task.scope(u32) |s| {
+    const shown = try s.thread(u32, thread.Options.named("window")) {
+        // create, open, then:
+        try host.runBeside(state.host)
+        return 0
+    }
+    // ... the first thread's own work ...
+    return try shown.join()
+}
+```
+
+The host is created, opened, run and closed on that one thread; nothing
+of it is touched from another. `runBeside` is the same loop as `run`
+(events, the tick, `watchDescriptor`, `later`, the kept frame and its
+damage) without what belongs to the process's first thread: the turns'
+bookkeeping of `std.turns` and the leak watch stay with the first
+thread's loop, the thread's own turns are counted by `std.thread`. It
+draws on the CPU into the compositor's shared buffers: the graphics
+card's path keeps its state for one thread, so a window that was offered
+the card (`offerGpu`) is refused with a line on standard error, and
+`runBeside` returns an error. What the two threads say to each other goes through
+`std.sync` (channels, `Shared`, atomic words) and a wake the loop watches
+(`std.task.wake`'s `make`, `raise`, `clear`, and `waits` for
+`watchDescriptor`); the compiler refuses a variable both would reach
+(`MLX-E7008`). Android has no threads in std; `runBeside` does nothing
+there.
+
+`examples/beside/main.mlx` is the smallest such program, and
+`tools/check_ui_beside.sh` runs it under the Wayland test host: the
+window answers the pointer and a new size while the first thread
+computes for two seconds, with `MLX_THREAD_CHECK=1`, and the thread
+report names nothing shared, for Linux and for brixOS.
+
 ## Tests
 
 `tests/284_ui_widgets_runtime.mlx` drives the widgets on a CPU canvas as
@@ -359,6 +529,9 @@ blending and clipping. The Files app's parts have their own:
 for Wayland and Android to its breakpoints (a sidebar or rail on wide
 screens, a drawer on compact ones, Search and the sidebar toggle always
 reachable, density scaling sizes but not the breakpoint);
+`tests/1002_filemanager_visible_range_runtime.mlx` holds the range of
+items a drawing visits (`firstVisible`, from the scroll position, to the
+first item below the content) to what a walk over every item finds;
 `tests/289_canvas_mobile_buffer_runtime.mlx` draws into a padded
 RGBA_8888 buffer at its row stride, swapping red and blue only there and
 never writing the padding; `tests/285_filemanager_trash_runtime.mlx`

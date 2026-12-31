@@ -111,8 +111,10 @@ section is gone; each item changed the design where it points.
 - **The one kernel lock** serializes every word wait and wake; leaving it
   is K5. Until then a kernel-mode write to a copy-on-write page of a
   threaded process waits for other processors under the lock (1.7).
-- **A flush is a whole TLB** on every processor that runs the process (no
-  PCID, no ranges), and its IPIs are sent one by one: stated in 8.2; K5.
+- **A flush was a whole TLB** on every processor that runs the process,
+  its IPIs sent one by one: K5's ranges and its one interrupt are built
+  (SMART-THREADS.md, step 27, "As built"); with PCID, off unless the
+  settings say so, a switch of space keeps translations too.
 - **Kernel waits on objects are polled** (a pipe, a socket, handles):
   K2c polls them only after something pollable changed; wake lists on
   the objects are K5's first part (1.6, 8.2).
@@ -147,14 +149,14 @@ section is gone; each item changed the design where it points.
 | **No kernel stack per process**: a call that must wait leaves the process at its SYSCALL and makes it again when it runs | `wait.mlx:1-4`; `Scheduler.suspend` `scheduler.mlx:418-432` (`rip -= 2`, `inCall = true`) |
 | The scheduler scans the **whole process table** round robin, polling every blocked one's `canGo`; so do `runnableBeyond`, `nearestDeadline`, `anyToTell` and `noteQuiet`, which runs after every kernel entry while nothing waits | `scheduler.mlx:385` `canGo`, `:461` `scan`, `:490`, `:507`, `:554` `noteQuiet`, `:580`; `trap.mlx:152` |
 | The process table has 16 slots and 2 more a further processor, made once in contiguous frames (memory is fresh then) | `scheduler.mlx:40-41, 63-92` |
-| One kernel lock, a test-and-set word with no queue; **every entry takes it** but a time slice's end on another processor than the first while nothing waits | `smp.mlx:292-353` (`take`: a free lock is taken without a turn of the loop, `:318-320`); `trap.mlx:108-112, 122-129` |
+| One kernel lock, a test-and-set word with no queue; **every entry takes it** (until step 27's part (2): the word calls) but a time slice's end on another processor than the first while nothing waits | `smp.mlx:292-353` (`take`: a free lock is taken without a turn of the loop, `:318-320`); `trap.mlx:108-112, 122-129` |
 | **SYSCALL and the trap path run with interrupts off**; CR0.WP is on, so the kernel's own writes to a read-only page fault | `image/blob.mlx:137-138` (FMASK), `:144`; `trap.mlx:225-227` |
 | **The kernel reads and writes a program's memory through the program's own addresses**, after `prepare` made the pages present (no write flag; it backs any absent page of a region) | `process.mlx:523-534`; `native/calls.mlx:346`; `native/nodes.mlx:298`, `native/processes.mlx:127, 347` (inside loops) |
 | **It reads some arguments twice, in place**: a spawn checks each handle of its list and reads the list again to adopt them (the second reading is unwrapped with `.?`); `Process.strings` checks argv and envp, and `buildStack` measures and then copies them again from the program's memory; the Linux layer reads a path in place after `prepareString`. The native `open` copies its path first | `native/processes.mlx:171, 200-201`; `process.mlx:678-707, 738-750`; `linux/filecalls.mlx:294-310`; `native/nodes.mlx:88` |
 | **An event is only queued where it is sent**; a blocked process is made ready for it by `canGo`'s first line, and it is acted on (the upcall, or the default action: nothing, a stop, the end) on the way back to user mode | `scheduler.mlx:283-300` (`send`), `:385-386`; `trap.mlx:374-428` (`deliver`) |
 | **An exact-address `memory_map` over mapped pages** removes the range and adds the region in one call; the break is lowered and raised by `brk`, which maps nothing; mlxlibc's `mmap(MAP_FIXED)` and `madvise(MADV_DONTNEED)` and the kernel's Linux layer use the first, a foreign allocator the second | `process.mlx:554-575, 628-634`; `compiler/libc/sys_calls.brixos.mlx:313, 734-737`; `linux/system.mlx:257, 262` |
 | Idle processors go to the **boot page tables** and halt; woken by IPI `Vector.WAKE` (0xF1); `STOP` 0xF2, `HOLD` 0xF3 exist; `holdOthers` waits **200 ms at most** and then goes on | `scheduler.mlx:661-676`; `layout.mlx:297-318`; `smp.mlx:1147-1167` (`:1163`), `:1196` `holdHere` |
-| **No PCID**: a CR3 write drops every user translation; a processor reloads CR3 when it activates another space, or the same one after running elsewhere | `memory.mlx:366` `forgetActive`, `:391-396` `activate`; `scheduler.mlx:639-641` |
+| **No PCID** (since step 27: tags, off unless `/system/settings/translation-tags` says so): a CR3 write drops every user translation; a processor reloads CR3 when it activates another space, or the same one after running elsewhere | `memory.mlx:366` `forgetActive`, `:391-396` `activate`; `scheduler.mlx:639-641` |
 | Unmapped pages are freed at once and forgotten on this processor only; page-table pages are freed only with the space; a copy-on-write break lets the old frame go at once, and a frame with one holder becomes writable in place | `process.mlx:433-448`; `memory.mlx:500-513`, `:653-671`, `:674-713` |
 | **The kernel picks every mapping's address by a bump and never gives one twice; nothing bounds it** | `process.mlx:570-571` (`mmapAt`), `:579-585`, `:600-603`; `MMAP_BASE` `:71`, the start stack `:63-64` |
 | 256 memory regions inline in the process, **found by linear scans**; a region is `{start, end}`: no protection, no object; a split's second half is added unchecked | `process.mlx:29-34, 79, 153, 409, 422, 474, 508` |
@@ -184,7 +186,7 @@ section is gone; each item changed the design where it points.
 | Automatic `deinit` runs for locals and by-value parameters, never for fields, elements or payloads | `spec/00-language/ownership.xml:68-69`; IF 0 |
 | `std.turns` finds one arena and caches it for the process; library code calls `turns.turn` too | `std/src/turns.mlx:36-56`; `mlx-codemap callers std/src/turns.mlx:turn` |
 | mlxlibc on brixOS translates Linux numbers in-process; `clone(CLONE_THREAD)` ENOSYS, futex a no-op; `pthread_create` uses `@spawnThread` | `compiler/libc/sys_calls.brixos.mlx`; `pthread.mlx:256-301` |
-| Three hand-made worker crews on Linux (h264, h265, the splash); h264's falls back to serial when the spawn fails | `std/src/h264/decode.mlx:5080-5086`; `h265/decode.mlx:4241`; `projects/desktop/splash/bands.mlx:72-98` |
+| Three hand-made worker crews on Linux (h264, h265, the splash; until S3: they are on the task pool since); h264's falls back to serial when the spawn fails | `std/src/h264/decode.mlx:5080-5086`; `h265/decode.mlx:4241`; `projects/desktop/splash/bands.mlx:72-98` |
 | Nebula's tiles are shared copy-on-write; its tile pool holds 240 blocks of 16 MiB, one region each | `projects/nebula/core/device.mlx:270-290`; `core/tilepool.mlx:1-14` |
 | Observatory's live views are files under `$XDG_RUNTIME_DIR/mlx/<kind>/`, read by `tools/codemap/<kind>.mlx` | `tools/codemap/memory.mlx:262-281`; `projects/observatory/main.mlx:173-187` |
 
@@ -496,7 +498,8 @@ own, not a futex copy:
 | interruption | signals, EINTR; a woken waiter can still get EINTR | an event the process can take, brought to its event thread; an alert only for a wait that asked for it (flag `alertable`); **a decided wait stays decided** |
 | requeue/op variants | REQUEUE, CMP_REQUEUE, WAKE_OP, ... | `memory_move` with an optional check |
 
-Kernel structures (in `thread.mlx`, all under the kernel lock at first):
+Kernel structures (in `thread.mlx`, all under the kernel lock at first;
+since step 27's part (2) under locks of their own, its head says which):
 
 - `MemoryWait` in the thread: key, address, expected, flags, bucket links.
 - `buckets: [256]Bucket` hashed by key; each a list ordered by priority,
@@ -659,7 +662,11 @@ Every `suspend` starts a wait clock; the readying adds it to
 ### 1.6 How it meets the scheduler and the one kernel lock
 
 **The lock stays.** Every thread, word and queue change happens under it,
-as process changes do now. User space keeps the kernel off the fast paths:
+as process changes do now (until step 27 of SMART-THREADS.md, whose part
+(2) is built: `memory_wait`, `memory_wake`, `memory_requeue`,
+`thread_yield`, the switch they make and an idle processor's next thread
+go without it, under locks of a word's bucket, the deadline heap and the
+ready queue). User space keeps the kernel off the fast paths:
 an uncontended lock is a compare-exchange in user memory; tasks move
 between workers through user-space deques; the kernel sees only parking,
 unparking and real waits. Exactly one path makes a processor wait for
@@ -717,9 +724,16 @@ lock's cost is measured per thread (`kernelWait`), per holder
    the objects** (a pipe, a socket, a channel, a timer, a handle's
    states): a thread that waits for one is linked into its list and made
    ready where the object changes, as a word wait is, and the polled list
-   is left with the devices. Then: word buckets and run queues with spin
-   locks of their own so that `memory_wait`, `memory_wake`, `thread_yield`
-   and `thread_exit` leave the big lock; per-processor queues with
+   is left with the devices. (Built, 2026-12-29, SMART-THREADS.md step
+   27, part (1): `kernel/waiters.mlx`. A change notes the list, and the
+   noted lists are gone through before a pass and before the kernel is
+   let go; a timer is a key of the deadline heap and has no list; the
+   polled list of point 2 has the terminal, its control side, the
+   keyboard, the mouse, `poll` and a `wait` that names a node or a
+   group.) Then: word buckets and run queues with spin
+   locks of their own so that `memory_wait`, `memory_wake` and
+   `thread_yield` leave the big lock (built, 2026-12-30, part (2) there:
+   `kernel/words.mlx`, one run queue; `thread_exit` stays under it); per-processor queues with
    kernel-side stealing; **frames by domain** (first touch from the
    faulting processor's domain in `Process.fault`); PCID and flushes of a
    range; one IPI for a flush that goes to most processors (below).
@@ -770,11 +784,16 @@ to user mode is held; nothing gives up.
   processor is on the boot tables and in no
   process's set. With no PCID a CR3 write drops every
   user translation, so the bit means exactly "may hold translations of
-  this space".
+  this space". (Since step 27: a processor enters the new set, writes
+  CR3, and only then leaves the old one, each with a locked instruction;
+  and where processors keep tagged translations a set of the space's
+  *holders* says who may hold them, while `loaded` says who has to
+  answer. SMART-THREADS.md, step 27 (3).)
 - `flushEpoch` (a global count) and, per processor on a cache line of its
   own, `flushWanted` (a flag) and `flushedAt`.
 - **A processor answers** (`smp.answer`): if it takes its `flushWanted`
-  (an exchange), it reads the epoch, writes CR3 with its own value, and
+  (an exchange), it reads the epoch, writes CR3 with its own value (since
+  step 27: drops the pages it was told, one by one up to 32), and
   stores what it read into `flushedAt`. It does so in four places, none of
   which needs the lock: on **`Vector.FLUSH` (0xF4)**, handled in
   `brix_trap` before the lock is asked for, as HOLD is (`trap.mlx:81-84`);
@@ -827,7 +846,10 @@ to user mode is held; nothing gives up.
    "all but self" shorthand would also wake every idle processor out of
    its halt, and an idle processor takes the lock and makes a pass when
    it wakes (`scheduler.mlx:670-672`); the shorthand comes with an idle
-   loop that goes back to its halt without the lock, in K5.
+   loop that goes back to its halt without the lock, in K5. (Both are
+   built, step 27: one write where more than half of the running
+   processors are asked, and an idle one it wakes answers and halts again
+   without the lock.)
 
 The item is **complete** when `flushedAt >= N` for every processor in T:
 each took a request set after step 2, read the epoch after that, and
@@ -902,7 +924,9 @@ call, and a call that has done part of its work cannot be made again. So:
 - Where `prepare` or that path would give the kernel a new or wider
   translation of a page with an incomplete item (it backs a held page; it
   writes a page whose break or narrowing is pending; its own break makes
-  an item), it **completes the item in place**: it spins, under the lock,
+  an item), and where it places a mapping above the last one just where the
+  program had put one of its own and dropped it (`Process.aboveLast`), it
+  **completes the item in place**: it spins, under the lock,
   until every processor in T has answered, then reaps and goes on. This is
   the one place a processor waits for others while it holds the lock. It
   ends: every processor in T is in user mode with interrupts on, or in
@@ -966,8 +990,9 @@ each processor that runs it, waited for by nobody; a drop in place (a
 discard, the break lowered), an object's
 unmap, a copy-on-write break or a branch costs the calling thread one
 round trip beside that, without the lock; a kernel write to a
-copy-on-write page costs the round trip under the lock. Every answer is a
-whole TLB lost on that processor (no PCID, no ranges: K5). std keeps all of
+copy-on-write page costs the round trip under the lock. An answer costs
+the processor the changed pages' translations, or the space's when there
+are more than 32 (before step 27 its whole TLB). std keeps all of
 these rare: a scope maps nothing (2.3), a thread's mappings are kept
 (3.1), emptied tiny pages are kept in a process with threads (3.4), a
 worker discards only after it stayed parked (2.5), and **the heap keeps
@@ -979,8 +1004,9 @@ processor that runs it, and round 2's "rare" was not true of them.
 
 - **Regions** leave the process record (`[256]Region` inline,
   `process.mlx:153`) for a table that needs no frames one after the other:
-  `allocateContiguous` serves only memory never handed out
-  (`memory.mlx:229-247`), so a table "grown by doubling" stops growing on
+  `allocateContiguous` served only memory never handed out
+  (`memory.mlx:229-247`; what came back too since 2026-12-30, by a walk
+  over all of it), so a table "grown by doubling" stops growing on
   a machine whose memory was full once. A **leaf frame** holds 128 records
   of 32 bytes, sorted by start: start, end, the backing object's serial
   number (0: anonymous), the mapping's first page in it. One **directory
@@ -1142,6 +1168,104 @@ function's calls inside `unsafe` are its author's word: that is where
 
 ### 2.3 Inside the runtime
 
+**As built (step 26, 2026-12-29).** The modules are `std/src/task/`:
+`raw.mlx` (the interface, IF 5.1a), `pool.mlx` (workers, the park
+protocol, spawn, join, help), `deque.mlx`, `job.mlx` (records, slabs),
+`tree.mlx` (scopes, cancellation), `range.mlx` (`parallel_*`),
+`waits.mlx`, `local.mlx` (what the pool keeps of a thread, in its
+block), `checks.mlx` (the debug runs), `system.mlx` and
+`system.brixos.mlx`. Where this section, 2.4 to 2.7 and the code differ,
+the code is right, for these reasons:
+
+- **One deque a worker**, not one a priority: priorities are S4's.
+- **A free list belongs to one thread and has no compare-exchange.** A
+  record is taken by the thread whose scope the job is of and given back
+  by the same one (`release`, a scope's end, a split range's own frame);
+  a thief ends a job and never frees it. A context the record has no
+  room for goes back with the record, not from whoever ran the job.
+- **The outside slot goes with the thread's outermost open scope**, not
+  with the scope that took it: a job of an outer scope can lie in the
+  deque below one of an inner one.
+- **A push wakes or starts a worker only while fewer than the target
+  run** (one that waits in the kernel or in a join does not count as
+  running). When the target runs, nobody is brought: each of those looks
+  when its job ends. The spawner runs the job itself only when no worker
+  is to be had **and** none runs; a first version ran it whenever nobody
+  came and lost the parallel case where the target was reached between
+  the two looks (test 957, `blocks`).
+- **A failed start holds nobody up**: a start is made under the parked
+  stack's word, so two pushes start one worker and none counts on a
+  start that may fail. After a refusal (no memory, the system's limit)
+  the next is tried a millisecond later: a program at its limit paid a
+  failed mapping and clone at every spawn.
+- **No memory for a record ends the program, with a report, at a
+  spawn** ("std.task: no memory for a task"): the caller holds the
+  record as its `Task`, and the result is in it. A loop needs none: when
+  a half's record cannot be had, that part goes on whole.
+- **Chunks of records never go back** (H3): they stay their size's for
+  the life of the process, wherever the text below has a chunk cache
+  that serves other things too.
+- **The main thread's stack** (step 3's quarter) is as long as
+  RLIMIT_STACK says where its first scope opens, at most 64 MiB, from
+  the end of its mapping: not 8 MiB from that scope's frame.
+- **The grain is measured from the start** (2.7): the first items run on
+  the caller, one, two, four and so on, until 10 microseconds have
+  passed; the grain is then 50 microseconds of such items, at most
+  n / (8 x (workers + 1)). From then on every call for a grain is
+  measured (`std.time`'s monotonic clock read once a call, some 50
+  microseconds apart), not one in 64: the grain rises, two or four times
+  at once, while a whole one takes less than 12.5 microseconds, and goes
+  to what 50 microseconds hold when a call takes 200 or more. The first
+  items alone decide nothing: one of them that makes a value for the
+  loop, or whose thread loses its processor, left a grain of one, and a
+  loop of ten million cheap items made millions of jobs, each level of
+  halves on the stack under the ones before it. **Each part of the range
+  has a grain of its own**, and a half begins with one item: with one
+  grain for all, threads that found the rest of a list cheap handed the
+  one at its slow beginning 3,000 of its items in one call, which nobody
+  can take a part of. What the parts share is how small a half is worth a
+  job (`Range.grain`, which rises with the greatest), and that only until
+  two calls of a part in a row took their time (test 975). A grain the
+  program gave stays.
+- **A canceller's second look** comes after a short spin and then after
+  50 microseconds, twice as long each time, to 10 ms at most (2.6 had a
+  flat 10 ms, which every lost signal cost in full).
+- **Linux's alert is signal 38**, and the pool takes it only when the
+  program has no handler of its own for it. With one, a cancel does not
+  end a kernel wait that is under way, and the wait ends by itself.
+- **A worker takes no signal of the process** on Linux: it is started
+  with every signal blocked and then takes only a fault's own (SIGILL,
+  SIGTRAP, SIGABRT, SIGBUS, SIGFPE, SIGSEGV), a write's (SIGPIPE,
+  SIGXFSZ, unless the program blocks them) and the alert. A program that
+  blocks a signal in its own threads to read it from a descriptor does
+  not know of the pool's: on a worker the signal's default action would
+  end it. And a worker started by a thread that blocks everything still
+  hears a cancel (test 960).
+- **A fork** takes std's own words first (`std.thread`'s `aroundFork`,
+  from the program's first thread on): the pool's, the registry's, the
+  heap's. The pool makes itself known to it with the registry's word
+  held, before it takes a word of its own for the first time, so that a
+  fork while another thread opens the program's first scope finds a pool
+  whose words it can take, or none until it is over (test 978). The child has one thread and a pool without workers. The
+  deques and records of the parent's other threads are dropped, unread;
+  its own thread's queued jobs stay. What other threads held or left in
+  the scopes the child's thread is in is taken out of them (`tree.alone`).
+  A job that ran on another thread is noted (`jobs.noteStrays`, before
+  the child's first worker or its first park) and its join ends the
+  child with a report. The one gap: a scope of a worker's that lies
+  under a job it stole while it joined, and is no ancestor of that job's
+  scope, may keep its word held when that job forks and the child goes
+  on past it.
+- **A program ends when `main` returns**, whatever threads it has: the
+  start code calls `exit_group` (231; 94 on aarch64), not `exit`.
+  Without it a pool's parked workers kept every program alive for a
+  second.
+- **Not built, S4's or later**: priorities, groups and affinity (so G3.8,
+  G3.9 and G3.13 have nothing to hold), energy modes, domains in the
+  order of theft (a victim is taken in the table's order from a random
+  start), the kernel's `pool_watch`, `pipeline`, job times.
+
+
 Module layout: `std/src/task.mlx` (the API of IF 5.1) and `std/src/task/`:
 `pool.mlx`, `deque.mlx` (Chase-Lev), `job.mlx`, `slab.mlx`, `scope.mlx`,
 `parallel.mlx`, `pipeline.mlx`, `channel.mlx`, `cancel.mlx`, `policy.mlx`
@@ -1223,20 +1347,14 @@ const Job = struct {
 spawning thread's slabs: 64 KiB chunks in three size classes (256 B, 1
 KiB, 4 KiB of context and result). **A job's record is always in a
 slab**: a context above 4 KiB (W7001 warns) takes a block of the heap for
-the context alone, named by `large` and freed by whoever ran or dropped
-the job. A deque can hold an entry of a job its joiner claimed long ago
+the context alone, named by `large` and given back with the record. A deque can hold an entry of a job its joiner claimed long ago
 (below); whoever pops it reads the record's state word, and a slab is
 memory that stays, while a heap block may be another's or unmapped by
-then. A record that cannot be had makes the task
-run inline at its spawn, so `spawn` has no error (IF 5.1). Chunks come
-from the pool's chunk cache, which takes them from the page allocator and
-keeps them: no `memory_map`, no region, no unmap, no flush per scope. A
-chunk goes back only when its owner's deque is empty (a retiring worker;
-an outside slot given back, whose owner pops what is left of its deque
-first).
-A thief or a joiner frees a record into its owner's free list (an
-intrusive stack whose head holds a record index and a tag, so one 8-byte
-compare-exchange is ABA-safe).
+then. `spawn` has no error (IF 5.1): a record that cannot be had ends
+the program (as built, above). Chunks are mappings of 64 KiB and stay their
+size's (G3.6, H3): no unmap, no flush per scope.
+A record goes back to the free list of the thread that took it, by that
+thread (as built, above).
 
 **A take is a claim first** (gate G3; probe `g3/steal.mlx`). Whoever
 takes an entry from a deque (a pop, a steal, a range job's split)
@@ -1752,9 +1870,11 @@ grain, and work under about N x 10 µs does not get N workers.
     point; `MLX_TASK_CHECK` reports a cancelled task in a wait over 100
     ms); `Options.stopMs` for a Safe Thread.
   - **A `kernel` wait under a scope** (a task's, a scope body's, a Safe
-    Thread's), while the task has not been told. std's wrapper (the seam
-    `std/bootstrap/os/brix.mlx` and its Linux twin, through a hook the
-    pool sets, null in programs without std.task): (1) reads the cancel
+    Thread's), while the task has not been told. std's wrapper
+    (`std/src/task/waits.mlx`; std.net and the others come to it by
+    std.sync's hook `park.underScope`, which the first scope sets and
+    which is null in programs without std.task; IF 5.1a says which calls
+    come): (1) reads the cancel
     word; (2) stores a fresh **ticket** (the next value of a process-wide
     count, never 0: one atomic add, so that no two waits that are open at
     once share one, on whatever thread's block they stand) into the
@@ -1801,7 +1921,7 @@ grain, and work under about N x 10 µs does not get N workers.
     `SA_RESTART`); EINTR goes through the same wrapper. A signal that
     lands between (3) and (4) is lost. **The canceller confirms**: after
     it sent, it looks at the waiters it copied again, first after a short
-    spin and then every 10 ms, and sends again to each that is still
+    spin and then after 50 us, doubling to 10 ms, and sends again to each that is still
     linked with the same ticket; it goes on with its own work when none
     is. It is the thread that set the cancel word, whichever that is (a
     worker whose task failed, the body in `Scope.cancel`, a task that
@@ -2020,9 +2140,10 @@ What std does for either:
   traps, as a `Handle`'s does (IF 7). A result or an error nobody joined:
   2.6.
 - **A Safe Thread that does not stop.** The scope's end waits
-  `Options.stopMs` (5,000 when 0) after the cancel; then std.crash writes
-  a report naming the thread and its spawn site and the process ends
-  (`process_exit`, status 70). Cleanup is guaranteed up to that: a thread
+  `Options.stopMs` (5,000 when 0) after the cancel, which all its threads
+  get at once; then std.crash writes a report naming the thread and its
+  spawn site and the process ends (`crash.failWith`, `process_exit`,
+  status 70). Cleanup is guaranteed up to that: a thread
   that never reaches a check point cannot be made to (8.3).
 - **aarch64**: IF 9.4: no std threads before L11.
 
@@ -2076,7 +2197,7 @@ runs. The probe `rt/identity.mlx`
 |---|---|---|
 | two raw threads on one arena the caller gave (`Start.arenaBase`) | the same | they register one block: the stack check gives it to its owner, the other is foreign |
 | aarch64 before L11 | one global arena (a global, not a register) | no std threads (IF 9.4): only the main thread passes the stack check; raw threads are foreign |
-| raw `@spawnThread` children (h264, h265, the splash today) | the parent's arena | registry empty, main block, stack check fails: foreign |
+| raw `@spawnThread` children (h264, h265 and the splash until S3; mlxlibc's) | the parent's arena | registry empty, main block, stack check fails: foreign |
 | an export of a linked program entered on a std thread or a C thread (IF 9.5) | the main arena, reloaded (`labels.mlx:81-87`) | main block, stack check fails: foreign |
 | an export of a plugin (per-call arena, `labels.mlx:101-138`) | an arena of the call, unregistered | not in the registry: foreign |
 | an upcall handler on brixOS's upcall stack | the interrupted thread's | that block's stack check fails: foreign (it must not use the thread's state, which it interrupted) |
@@ -2643,6 +2764,57 @@ Built exactly as the existing views are:
   crashes' are); selecting one draws lines to the task bodies it spawned
   and colours them by the time they took; contended locks glow.
 
+### 6.4 O1 as built (step 29, 2026-12-30)
+
+6.1 to 6.3 are the design. The code differs from them so:
+
+- **No reporter thread on Linux, and none that reports on brixOS.** Each
+  thread writes its own record where the thing happens, so the picture is
+  never older than the last event and nobody has to be woken for it. On
+  brixOS one thread answers the node and sleeps otherwise.
+- **No text snapshot.** The tools map the memory on Linux as on brixOS
+  (6.2's file once a second would be a second format, a thread and a
+  second of delay for the same numbers). The lines of 6.2 are what
+  `mlx-codemap tasks` prints, in words.
+- **The object** is 896 KiB: 640 threads, 4,096 live tasks, 1,024 open
+  scopes, 768 places, 1,024 shared values; what found no room is counted.
+  Places are one table for spawns, scopes, loops, Safe Threads, locks,
+  waits, values and losses: a kind, sixteen return addresses, a count,
+  times. Which of the addresses is the program's own line their names say,
+  in the reader: the first that is not std's. (Of a wait in the kernel
+  under a scope eleven are.)
+  The chain ends where an address comes again, so a recursion is a few
+  places and not one for each way down. When half the table is used, a new
+  place of a lock is told by its first four addresses alone; an eighth of
+  it stays empty, which keeps a search short.
+- **A Safe Thread is a scope's record**: the one its function runs in,
+  with its name, under the scope it was started on, from its start until
+  it is joined. The thread's own record says what it does. A join names
+  the thread it waits for, so the reader finds it and a ring through it.
+- **Locks have no records of their own**: a thread's record names the
+  first eight it holds and the one it waits for, and the reader puts
+  holders and waiters together. So a lock nobody holds or wants costs
+  nothing and is not listed; its place is.
+- **Waits show without `MLX_TASK_CHECK=1`**: the edges are in the threads'
+  records, and the reader looks for the ring. A program that deadlocks is
+  seen to, not ended.
+- **Not there, for want of its data**: per-processor lanes and why a task
+  ran on a processor (O2, step 32), energy, domains, priorities and steals
+  by distance (steps 31 to 33), queued time apart from the time since the
+  spawn (both times are in the record), heap counters (std.heap has none
+  per lock site), "a told task that waits over 100 ms".
+- **The static side** beside a spawn's place is what `.mlx_tasks` has: what
+  the block takes with it, how, and what it gives. The five lists of
+  `mlx-codemap threads` (step 23) do not stand beside it.
+- **On the map** a place's function is marked and coloured by its tasks'
+  time or its locks' waits. No line runs from a spawn to a task's body: a
+  block's body is no node of the code graph, it lies in the function that
+  spawns it.
+- **Linux**: without `XDG_RUNTIME_DIR` the file lies below the state
+  directory. A program linked by mlx-ld and one for aarch64 have no
+  `.mlx_tasks` (there is no pool on aarch64); a position-independent one
+  has no names for its places.
+
 ---
 
 ## 7. Plan, tests, risks, Nebula
@@ -2725,7 +2897,16 @@ Host (Linux) and brixOS (`x86_64-brixos` builds in QEMU):
   main thread alone and no more regions than its cached pairs);
 - `task_join_recursion`: `down(200)` and `down(2000)` (the C3 program) on
   one and on two processors: both end; `down` deep enough to leave the
-  stack ends in a crash report that names the task;
+  stack ends in a crash report that names the task. (As built, tests/967:
+  `down(200)`, and the report in `tests/threads/task_reports.mlx`,
+  `deep`. `down(2000)` does not end within 8 MiB: a level of scope, spawn
+  and join takes some 18 KiB of stack by the typed interface, so that is
+  some 450 levels. mlx4 gives every binding of a function a slot of its
+  own, also those of branches that exclude each other, and `execute`,
+  `within` and the blocks' functions are compiled into large ones. The
+  2.75 KiB of `rt2/frames.mlx` were a runner of its own with nothing
+  around it. Slots shared between branches would be the compiler's
+  change.);
 - `task_cancel_nested`: the C6 program (an inner `parallel_for` whose
   bodies wait in the kernel, a sibling that fails): the outer scope
   returns the error within the test's bound; the same with a deadline;
@@ -3063,6 +3244,31 @@ the copy-on-write breaks the serial code already makes. The other honest
 option, a deep copy of the source area (16 KiB a tile: 64 MiB for a 4096 x
 4096 layer on every filter run and every preview frame), is not taken.
 
+**As built** (SMART-THREADS step 24, which has the reasons):
+
+```mlx
+const before = beforeOf(source, mask, area, margin)      // views of the layer and the selection: @immutable, a reference a tile
+var blocks = device_module.blocksOf(target, area)        // the walk over the area, 256 x 256 pixels a block
+while written && !device_module.finished(&blocks) {
+    var claim = device_module.claimTiles(target, &blocks, budget)   // new tiles for at most 256 blocks
+    task.parallel_for(claim.jobs(), |job| { filterBlock(job, before.?, numbers, margin, locked) })
+    written = claim.settle()                             // the tiles that changed go into the target; false: no memory
+}
+```
+
+- 1 above is not done: nothing of the target is made its own before the
+  jobs run. A job's tiles are new ones, taken from the pool on the
+  calling thread, and `settle` puts those that hold something else than
+  before into the device (a memento noted for each, as one write). The
+  old tiles stay as they are until then: the views read them, and the
+  filter needs no copy of the layer.
+- 2: a `TileJob` is sealed and holds numbers only; what it writes goes
+  through its functions, the unsafe part in one file.
+- The first need's words about the scratch pool hold (`scratch.local()`,
+  a loan for one job), the third's too (`view`, a flat table).
+- Counts of references change on the calling thread alone, when a view is
+  made and dropped and when a claim settles.
+
 Expected effect: the filters, the projection and transforms are per pixel
 (or per block with a margin) and independent across blocks, so they scale
 with the cores until memory bandwidth limits them; the per-block results
@@ -3175,8 +3381,10 @@ its own scope's tasks and never steals (2.3).
   also holds its caller for the round trip (without the lock); a kernel
   write
   to a copy-on-write page of a threaded process holds the lock for it.
-  **Every answer is that processor's whole TLB** (no PCID, no ranges).
-  The IPIs are written one a processor, after the lock is released: 255
+  **An answer drops the change's pages** up to 32, the space's
+  translations above that (before step 27 the whole TLB).
+  The IPIs are written after the lock is released, one for all where more
+  than half of the running processors are asked, else one a processor: 255
   writes at 256 processors, about 50 µs of the changing processor.
 - **A pool's memory.** A worker that exists costs a thread slot (2 KiB and
   a brief), two regions, the page tables of what it touched, and every

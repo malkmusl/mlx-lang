@@ -1,22 +1,20 @@
-/* <xmmintrin.h>: the SSE intrinsics (x86-64's baseline; mlx-cc does not
-   predefine __SSE__, having no GCC vector types: <mmintrin.h>), over an
-   __m128 that is a union of its lanes (no vector registers), each its
-   instruction (__builtin_mlxcc_asm, the macros below, which <emmintrin.h>
-   shares): comparisons as all-ones lanes, min and max giving the second
-   operand when one is NaN, the conversions rounding to nearest even and
-   giving the "integer indefinite" value when out of range. The MXCSR is
-   the processor's (stmxcsr, ldmxcsr). */
+/* <xmmintrin.h>: the SSE intrinsics (x86-64's baseline; __SSE__ is
+   predefined), over an __m128 that is GCC's vector of four floats (kept
+   in memory: no vector registers), each its instruction
+   (__builtin_mlxcc_asm, the macros below, which <emmintrin.h> shares):
+   comparisons as all-ones lanes, min and max giving the second operand
+   when one is NaN, the conversions rounding to nearest even and giving
+   the "integer indefinite" value when out of range. The MXCSR is the
+   processor's (stmxcsr, ldmxcsr). */
 #ifndef _MLXCC_XMMINTRIN_H
 #define _MLXCC_XMMINTRIN_H
 #include <mmintrin.h>
 #include <mm_malloc.h>
 
-typedef union __attribute__((__aligned__(16))) {
-    float __f[4];
-    int __i[4];
-    unsigned int __ui[4];
-    long long __q[2];
-} __m128;
+/* GCC's vector type, as code that tests __SSE__ expects (Skia writes
+   `a / b` and `a != b` on an __m128); `.__f`, `.__i`, `.__ui` and
+   `.__q` name its bytes as lanes of those types (mlx-cc: vector.mlx). */
+typedef float __m128 __attribute__((__vector_size__(16), __may_alias__));
 typedef __m128 __m128_u;
 
 #define _MM_SHUFFLE(z, y, x, w) (((z) << 6) | ((y) << 4) | ((x) << 2) | (w))
@@ -210,15 +208,17 @@ static inline __m128 _mm_cvtpu16_ps(__m64 a) { return _mm_set_ps(a.__us[3], a.__
 static inline __m128 _mm_cvtpi8_ps(__m64 a) { return _mm_set_ps(a.__b[3], a.__b[2], a.__b[1], a.__b[0]); }
 static inline __m128 _mm_cvtpu8_ps(__m64 a) { return _mm_set_ps(a.__ub[3], a.__ub[2], a.__ub[1], a.__ub[0]); }
 static inline __m128 _mm_cvtpi32x2_ps(__m64 a, __m64 b) { return _mm_set_ps((float)b.__i[1], (float)b.__i[0], (float)a.__i[1], (float)a.__i[0]); }
+/* (cvtps2pi, then packssdw and packsswb: what no int holds, 0x80000000, is
+   the least number, also when it is large.) */
 static inline __m64 _mm_cvtps_pi16(__m128 a) {
     __m64 r; int i;
-    for (i = 0; i < 4; i++) { double d = __mlxcc_rint(a.__f[i]); r.__s[i] = d >= 32767.0 ? 32767 : d <= -32768.0 ? -32768 : d == d ? (short)d : -32768; }
+    for (i = 0; i < 4; i++) { int v = __mlxcc_cvt32(__mlxcc_rint(a.__f[i])); r.__s[i] = v > 32767 ? 32767 : v < -32768 ? -32768 : v; }
     return r;
 }
 static inline __m64 _mm_cvtps_pi8(__m128 a) {
     __m64 r; int i;
     r.__q = 0;
-    for (i = 0; i < 4; i++) { double d = __mlxcc_rint(a.__f[i]); r.__b[i] = d >= 127.0 ? 127 : d <= -128.0 ? -128 : d == d ? (signed char)d : -128; }
+    for (i = 0; i < 4; i++) { int v = __mlxcc_cvt32(__mlxcc_rint(a.__f[i])); r.__b[i] = v > 127 ? 127 : v < -128 ? -128 : v; }
     return r;
 }
 

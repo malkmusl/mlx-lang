@@ -9,7 +9,9 @@
 # table's slices read its image), and the programs in
 # tests/support/constant_slices_invalid are rejected, each with the message
 # that names its mistake: a write through such a slice or capture, or the
-# slice given where a `[]u8` is taken.
+# slice given where a `[]u8` is taken. The same for what is no place at all
+# (spec operators.xml, Places): a slice's length, a field of a packed
+# struct, a computed value.
 #
 #   tests/run_constant_slices.sh [compiler]
 set -euo pipefail
@@ -86,6 +88,12 @@ expect const_pointer_target "$constant"
 expect const_self_field "$constant"
 expect optional_payload "$constant"
 expect call_result "$constant"
+no_place='MLX-E4001: this is a value and no place'
+expect length_written "length_written.mlx:6:10: error: $no_place"
+expect length_written_generic "length_written_generic.mlx:4:10: error: $no_place"
+expect length_address "length_address.mlx:7:30: error: $no_place"
+expect packed_address "packed_address.mlx:6:18: error: $no_place"
+expect computed_address "computed_address.mlx:4:18: error: $no_place"
 
 if [[ $failures -ne 0 ]]; then
     echo "$failures constant slice checks failed"

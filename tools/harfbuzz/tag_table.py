@@ -74,7 +74,7 @@ def arr(name, pairs):
     lines = []
     for i in range(0, len(vals), 8):
         lines.append('    ' + ', '.join(vals[i:i + 8]) + ',')
-    return 'pub var %s = [%d]u32{\n%s\n}\n' % (name, len(vals), '\n'.join(lines))
+    return 'pub const %s = [%d]u32{\n%s\n}\n' % (name, len(vals), '\n'.join(lines))
 
 out = []
 out.append('''// The OpenType language system tags of BCP 47 languages (the data of

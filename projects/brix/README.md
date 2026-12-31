@@ -415,8 +415,10 @@ once, by a wake, its deadline or an event the process can take). The
 threads of a process run on several processors at once, so a change
 that drops or narrows pages of its space reaches every processor that
 has the space loaded before the frame, or the page, is used again
-(smp.mlx: Vector.FLUSH and an epoch each processor answers; memory.mlx:
-held entries; process.mlx: `Change`, eight a process): an unmap keeps
+(smp.mlx: Vector.FLUSH and an epoch each processor answers, by dropping
+the change's pages one by one up to 32, everything of the space above
+that; one interrupt to all processors where more than half of them are
+asked; memory.mlx: held entries; process.mlx: `Change`, eight a process): an unmap keeps
 its frames until every one answered; a page dropped in place, a
 copy-on-write break and a branch hold the calling thread on its way out
 of the kernel, the kernel let go; a write of the kernel's own completes
@@ -505,6 +507,13 @@ first thread from another. `sysinfo threads [PID]` prints the list:
     process 221 thread 12290 "raw-main": blocked on handles (the first: 519), last on processor 0, 0.037 s, 12105712 cycles in user mode, first thread, takes the events
     process 221 thread 26419203 "raw-worker-0": blocked on a word at 0x410990, last on processor 0, 0.000 s, 219142 cycles in user mode
     process 221 thread 978948 "raw-worker-1": blocked on a word at 0x410990, last on processor 0, 0.000 s, 12304 cycles in user mode, held to processor 3, suspended
+
+`sysinfo processes` looks at the processes twice, a second apart, and
+says of each what Pulsar shows: the memory of its own, what it maps of
+files, shares and maps of devices, its threads, and where its processor
+time goes now.
+
+    process 35 voyager: 412.7 MiB its own, 96.2 MiB of files, 32.0 MiB shared; 45 threads; 142.3 % now: 118.0 % its own work, 21.4 % kernel, 2.9 % waiting for it; 73.112 s in all
 
 `system_info` (spec call 52, std.os.brix.systemInfo) says what the
 machine has and what the kernel did: the memory and what is free of it,
@@ -640,6 +649,40 @@ lines (the words for a buffer of the record, of the record and the
 processors' room, and of the counters too); tools/check_brix_build.sh builds the brix group in brixOS on 2 GiB
 with two jobs.
 
+### Translations kept under tags (off)
+
+A processor that goes from one program to another drops every translation
+of addresses it had, and reads the page tables again when it comes back.
+Processors with PCID (Intel's for long, AMD's from Zen 3 on) can keep
+them under a tag. The kernel has that (memory.mlx's `Tags`: the last six
+spaces a processor ran), and it is off: it has run in tests on a host
+against models of such processors (tests/935, 932, 931), not on a processor that
+keeps tagged translations yet. A fault in it would be a program that
+reads or writes memory which is no longer its own, so a first try is
+made on a system whose disk may be lost. As root (`priv` for a shell of
+root's):
+
+    echo on > /system/settings/translation-tags
+
+counts from the next program that is started, until the machine starts
+again. The log says "brixOS: translation-tags: the processors keep the
+translations of the last spaces they ran from here on ...", or that the
+processor has no PCID (AMD's before Zen 3), which changes nothing;
+`sysinfo` has a line "translations kept of spaces left" with how many
+processors keep them, how many loads of a space kept what was there and
+how many dropped it. A start never follows `on`, and empties the file: a
+machine that did not come through the try starts as before it. `off` in
+the file ends a try at the next program that is started, `always` has
+every start keep tags (in an image: a FILE with that word, given to
+brix-image as `settings/translation-tags=FILE`; `BRIX_THREADS_TAGS=1`
+before tools/check_brix_threads.sh does so). Without the file, the kernel does not touch the
+processors' setting (CR4) at all.
+
+"brixOS: a stale tag: ..." in the log is a mistake of the kernel's: a
+processor was about to use translations of a space that was changed. It
+dropped them, and no processor keeps any from there on, until the next
+start.
+
 ## Copy on write
 
 A physical page counts who holds it (`Frames.share`, `Frames.free`):
@@ -662,6 +705,16 @@ A physical page counts who holds it (`Frames.share`, `Frames.free`):
 - The archive's programs are pages of the boot image until written; a
   packed file's pages are its unpacked chunks' (archive.mlx `Store`),
   shared the same way by every program that runs, maps or copies it.
+- A mapping of a file (node_map, node_map_at; `Process.mapFile`) makes a
+  region and no page: each page is the file's as it is when it is first
+  touched, copy-on-write, and with it the others of its run of 64 that
+  the file has (`Process.filePage`; `imagePage` for a packed one). The
+  region (kind `FILE`) holds the file's node, so a file that is removed
+  lives as long as a part of a mapping does; a page the file has none
+  for, past its end or cut off since, is a zeroed one of the process's
+  own. mlxlibc's mmap of a file is one of the two, at a fixed address
+  too: a shared object's segments cost what the program touches of them,
+  their text once for all programs.
 
 ## Packed files
 
@@ -678,12 +731,14 @@ about half a percent of size against one stream (64 MiB of mixed data:
 The kernel (archive.mlx `Store`) keeps, per packed file, the pages of
 the chunks that were needed so far, under a directory frame of leaf
 frames of frame numbers. A chunk is unpacked where it is first read
-(`Vfs.read`), mapped (node_map), copied (`Vfs.copyRange`) or run (a
-page fault in a program's image), by the thread that needs it:
+(`Vfs.read`), copied (`Vfs.copyRange`) or touched (a page fault in a
+program's image or in a mapping of the file), by the thread that needs
+it:
 
 - **Without the kernel.** The call or fault that finds a chunk missing
-  (`Vfs.wants`, asked by `Descriptors.read`, node_map and the copies;
-  `Process.imagePage`) claims it (`Store.claim`: its pages and one of
+  (`Vfs.wants`, asked by `Descriptors.read` and the copies;
+  `Process.unpacksFirst`, by a write or a send of what lies in such a
+  mapping; `Process.imagePage`) claims it (`Store.claim`: its pages and one of
   four unpacking buffers) and ends as a call to make again
   (`wait.AGAIN`), or as a fault whose access is made again. On the way
   out to the program (trap.mlx `unpackClaimed`) the processor lets the
@@ -692,8 +747,11 @@ page fault in a program's image), by the thread that needs it:
   the kernel meanwhile; the processor that unpacks is away, its
   interrupts off, for one chunk (about 11 ms under QEMU's TCG, where
   the whole of a 400 MiB file took 17 to 20 s), then its timer shares
-  it as before. A second thread that needs the same chunk finds it
-  claimed and comes again; whoever publishes first is kept. A claim
+  it as before; what another processor's change of a space asks of it
+  (a TLB flush) it answers every 16 KiB meanwhile. A second thread that
+  needs the same chunk, or that finds the four buffers taken, sleeps
+  until the chunk is published, damaged or not, or a buffer is free
+  (`sleepForChunk`), and then comes again. A claim
   whose processor found nothing to run on its way out (the thread
   that asked ended) and halts is taken back by the next processor
   that claims: no chunk waits for a processor that sleeps. A call that
@@ -716,8 +774,8 @@ page fault in a program's image), by the thread that needs it:
   those files stay the archive's: somebody else reads them.)
 - **A program** started from a packed file costs what it touches: its
   whole pages are regions of kind `IMAGE` (regions.mlx; the file and
-  the page in the region's word), filled from the store at the first
-  touch, the text shared read-only with the store's frames, a writable
+  the page in the region's word), as a mapping of the file is, filled
+  from the store at the first touch, the text shared read-only with the store's frames, a writable
   segment's pages copy-on-write; only a segment's partial first and
   last pages and its bss are made at the start. fork shares them like
   any page, and a second start of the program finds its chunks there.
@@ -731,9 +789,10 @@ page fault in a program's image), by the thread that needs it:
   its checksum) is marked and said once in the log (`archive: NAME:
   chunk K is damaged (its packed bytes do not unpack): a read of it
   fails`): a read gives the bytes before it and then `io_error` (EIO),
-  a mapping of the file fails, a copy that begins at it, a clone and a
-  write are the same error (a file cut before the chunk is whole
-  again), a program that touches it ends by the fault (SIGSEGV), and
+  a mapping of the file fails from then on, a copy that begins at it, a
+  clone and a write are the same error (a file cut before the chunk is
+  whole again), a program that touches it, in its own image or in a
+  mapping made before, ends by the fault (SIGSEGV), and
   everything else goes on. No memory for a chunk is the same error for
   a read, `no_space` for a write, and tried again by the next.
 - A packed file that is written to becomes a file of its own that
@@ -1337,10 +1396,11 @@ says the output may send more, and no more than the monitor's EDID names
 as its highest clock; DVI signalling to 165 MHz); when not, another of
 the EDID's timings of the same size that it does carry (the lowest rate
 of 50 Hz or more, else the highest), and the log says which and why.
-The signalling: DVI for a clock a DVI link carries when the firmware's
-picture is sent that way (the monitor has shown it takes that), HDMI
-above it when the monitor's EDID has the HDMI block (as Linux chooses);
-RGB at eight bits, no pixel sent twice.
+The signalling: HDMI when the monitor's EDID has the HDMI block and the
+card's straps allow it, at any clock and whatever the firmware sent (as
+Linux chooses), DVI otherwise; a DisplayPort connector's adapter that was
+not asked keeps the firmware's signalling for a clock up to 165 MHz. RGB
+at eight bits, no pixel sent twice.
 The HDMI block is in an extension block of the EDID, and a firmware may
 give the loader the first block alone (the user's machine does: "gpu:
 whether the monitor is an HDMI one was not read: its EDID has 1
@@ -1573,7 +1633,7 @@ log with the plan's lines is what to send then too.
 Not done yet for a TMDS output: a clock of 340 MHz and more (HDMI
 scrambles there and the monitor has to be told over its DDC lines; there
 is no I2C here), two DVI links, more than eight bits a colour and YCbCr,
-audio, a monitor plugged in later or another one (the plan is for the
+a monitor plugged in later or another one (the plan is for the
 monitor the firmware showed its picture on), and a way to take the new
 mode back within the same boot when the monitor shows nothing though
 every register is right (someone would have to confirm the picture, and
@@ -2363,12 +2423,23 @@ Info.STAGE):
   are the card's own: "gpu: step P1" reads the PowerPlay table from the
   card's ROM, has the ROM's own tables work out the voltages the table
   leaves to the chip, the dividers of every level and the memory
-  arbiter's timings, and changes nothing of the card's. "gpu: step P2"
+  arbiter's timings, and changes nothing of the card's. A table without
+  a record of hard limits, without levels for the link or without pins is
+  taken as Linux takes it (the RX 580 here has no hard limits): the
+  link's levels are then Linux's own six, the memory's clock is held
+  against its highest level, and every voltage against 1300 mV. A refusal
+  is followed by a line with the places of the PowerPlay table's tables
+  and the levels and voltages read so far ("gpu: step P1: the PowerPlay
+  table as read: ..."). "gpu: step P2"
   writes the SMC its table and the arbiter's timings, each read back,
   and switches the SMC's power management on with engine levels and
   voltage control alone, the boot level alone enabled; the memory clock
-  is not set (the arbiter's table is the one part of the memory side the
-  SMC cannot do without). "gpu: step P3" enables the highest level alone
+  is not set by the stage (the arbiter's table is the one part of the
+  memory side the SMC cannot do without). A
+  message for something the stage does without that the SMC's firmware
+  does not know (its answer 0xfe) is no failure, as under Linux, and the
+  line names it: 0x317, the EDC controller switched off, is known to none
+  of the four SMC firmwares for this card. "gpu: step P3" enables the highest level alone
   and reads the clock back from the SMC ("the engine clock raised: ...
   MHz before, ... MHz now (level ... of the card's table, alone enabled,
   at ... mV set by the SMC)"). Every message's answer is checked. On a
@@ -2445,33 +2516,78 @@ Info.STAGE):
   again. Nobody has run this on the card yet: ask for it with the log
   open, and watch the duty in `gpuclock show`.
   The memory clock stays where the firmware left it (300 MHz on the
-  RX 580 here): the switch itself is not built. What is built is reached
-  by request alone, never at a boot (kernel/gpu_power_memory.mlx and the
-  end of kernel/gpu_power.mlx; system_graphics' what 8 to 10).
-  `gpuclock memory show` changes nothing and writes into the kernel's log
-  ("gpu: memory show: ...") the memory levels of the card's own
-  PowerPlay table, what the SMC's table holds for them, the memory
-  arbiter's timings and the memory's own timings for each level as the
-  ROM's DynamicMemorySettings gives them, and the display's vertical
-  blank as the SMC would be told of it. The ROM's table is run for that
-  with hands that record its register writes and make none; the lines
-  name every register the run for the memory's own timings would write
-  and the word it would leave there, which nobody has seen on the card
-  yet and which the switch needs. `gpuclock memory top` puts the SMC's
-  side of a switch in place (the memory levels as Linux fills them where
-  they are switched, the display's gap, the frame's time and the display
-  told to the SMC; each word read back, each message held against the
-  SMC's yes) and refuses, with nothing written, a level above the card's
-  own hard limit, a voltage the rail's table does not have, a display
-  that is not exactly one controller with a vertical blank of 450
-  microseconds or more, and arbiter timings that are not the ones in the
-  SMC's memory; `gpuclock memory boot` takes it back, and so do a mode's
-  change, the guard's lowering and the machine going down. Still to
-  build for the switch: the memory's own timings written for real
-  (Linux's atomctrl_set_ac_timing_ai), the memory levels switched on
-  (smu7_enable_sclk_mclk_dpm), the highest level alone enabled with the
-  clock read back, and the memory's part of the guard's lowering and of
-  the way down. Ask for `memory show` first, with the log open.
+  RX 580 here) until it is asked for (kernel/gpu_power_memory.mlx, the end
+  of kernel/gpu_power.mlx, whose head says what is done and why;
+  system_graphics' what 8 to 10 and 13). Nobody has run the switch on a
+  card yet: read `gpuclock memory show`'s lines first, save your work, and
+  know that a memory controller that hangs in the switch takes the picture
+  with it and may only come back when the machine's power is off.
+
+      gpuclock memory show     what a switch would go by, into the log
+      gpuclock memory top      the switch
+      gpuclock memory keep     it stays: within 30 seconds
+      gpuclock memory boot     back to the clock the firmware left
+
+  `memory show` changes nothing and writes into the kernel's log ("gpu:
+  memory show: ...") the memory levels of the card's own PowerPlay table,
+  what the SMC's table holds for them, the memory arbiter's timings and
+  the memory's own timings for each level as the ROM's
+  DynamicMemorySettings gives them (run with hands that record its writes
+  and make none), whether the card holds the own timings already, the
+  memory module, the sequencer and the version of its microcode, the
+  display's marks for a memory clock's change, and the display's vertical
+  blank as the SMC would be told of it; the last line says whether the
+  card's levels are within the bounds of `memory top`.
+  `memory top` refuses, with nothing written, a level above the card's own
+  hard limit, a voltage the rail's table does not have, a card at 71 C or
+  more, a memory module the ROM does not name, a memory microcode of a kind
+  no Linux switched the clock with, a display that is not exactly one
+  controller with a vertical blank of 450 microseconds or more, and
+  timings or levels in the SMC's memory that are not this kernel's. Then
+  it goes as Linux goes (the memory's own timings the card does not hold
+  yet, the display's gap and the frame's time told, the display's marks at
+  their safe values, the memory levels switched on, the boot level alone),
+  and enables each level above it alone in turn, with the clock read back
+  from the SMC and the frames, the underflow bit, the sequencer and 64 KiB
+  of the card's memory looked at after each. It is one line in the log: "gpu: memory top: the memory clock is switched: 300.00 MHz
+  before, ... MHz now, as the SMC says it (level ... of the card's table,
+  alone enabled, at VDDC ... mV, VDDCI ... mV, MVDD ... mV asked for); ...
+  without 'gpuclock memory keep' in 30 seconds it is taken back". Whatever
+  does not go as it is to takes everything back at once ("gpu: memory top:
+  failed at: ...; the way back: the boot level alone asked for, its clock
+  read back, ..., its levels switched off, ... words written for it ... as
+  they were"). For the 30 seconds the timer's tick looks at the frames and
+  the underflow bit; without `memory keep` it takes the clock back at
+  their end ("gpu: the memory clock taken back by the kernel's tick:
+  ..."). `gpuclock show` has the memory clock as it was read back and the
+  seconds left, and Pulsar's GPU page the memory clock.
+  A change of the engine clock's mode, a display's mode about to be set,
+  the guard at its limit and the machine going down take the memory clock
+  back first, and nothing raises it again by itself: ask again. Where it
+  does not come down the log says "the clock did not come down" (or, from
+  the tick, "IT DID NOT COME DOWN"): what it runs by stays in place, a
+  change of the engine clock's mode leaves the mode and puts the engine
+  clock alone to its boot level, where it waits, and `memory boot` tries
+  again. An SMC that gave no answer in a second is sent nothing until it
+  has (`memory boot` answers that nothing was done); when its answer comes
+  the tick goes on with the way back by itself ("...: the SMC has answered
+  since its way back was given up: ..."). Where the display's memory
+  interface ran dry after a switch, `memory top` refuses until the machine
+  starts again.
+  A boot does it by itself where the word is in a file (as root, on a
+  system installed on a disk):
+
+      echo top > /system/settings/gpu-memory-clock
+
+  ("gpu: the memory clock at this boot: /system/settings/gpu-memory-clock
+  says top; ..."; no `memory keep` is waited for, the picture is watched
+  all the same). `rm` of that file ends it from the next boot on. So that
+  a machine that hangs in the switch does not hang at every start, the
+  boot writes /system/settings/gpu-memory-clock-began to the disk first
+  and takes it away when the switch came to a good end; a boot that finds
+  it does not try, and says so. `rm` it to have the next boot try again.
+  A reset within the first half minute leaves it too. With 7 held at the
+  start stage 8 is left out, and this with it.
 Once stage 7's V1 passed (in the system's request at a boot without a
 digit, or while the kernel started with 7 held), the kernel serves
 programs the native calls 80 to 85 on the card (kernel/gpu_work.mlx;
@@ -3123,6 +3239,138 @@ table runs as a boot's mode set for that timing, the picture's two
 places in turn, a failure at every table); tools/check_brix_modes.sh the
 whole of it on QEMU's adapter, with the screen dumped after each step.
 
+## Sound
+
+A sound output is a node, `/devices/sound/N` (spec/04-stdlib/os/brix.xml,
+Sound):
+
+- read, it is a record of 128 bytes: what it is (USB, HDMI, DisplayPort,
+  analog, none), its name, rate, channels and bits, what was played and
+  how often it ran dry;
+- opened to write, it is held: one writer at a time, the next is told
+  `busy`; frames go in, a period (480) at a time, and the handle waits
+  as every other does until there is room for the next;
+- the device gone (the card pulled out, the monitor away), the node is
+  gone too, and who holds it hears `peer_gone`;
+- it is the logged-in person's alone, as the keyboard and the mouse are.
+
+What feeds the nodes (kernel/sound.mlx holds the ring between the writer
+and the driver):
+
+| Driver | Plays through |
+| --- | --- |
+| `usb.mlx`, `usbaudio.mlx` | a USB sound card (USB Audio 1.0), also one plugged in later |
+| `hda.mlx`, `hdacodec.mlx` | an HD Audio controller: a board's line out; and the sound function of a graphics card, for the next |
+| `gpu_sound.mlx`, `gpu_audio.mlx` | a monitor on the Radeon's HDMI or DisplayPort, from the mode set on |
+| `sound_null.mlx` | nobody: the output `none`, only where QEMU has its `edu` device (the checks') |
+
+Programs do not open the nodes themselves: MLX Audio does
+(projects/desktop/audio, `resonance`), which the bus of a person's
+session starts with the session. It takes the monitor's output, else the
+first there is, and mixes what the programs play. In a terminal of the
+desktop:
+
+    mlx-audio status             which outputs there are ("device = p",
+                                 the output, its name), which is chosen
+                                 ("output"), which plays ("playing",
+                                 also when auto chose it), underruns
+    mlx-audio tone 440 2         two seconds of a tone, no file needed
+    mlx-audio play FILE.wav
+    mlx-audio output brix:1      that output from now on; auto: by itself
+
+When an output goes (the monitor off, the card pulled out) and comes
+back:
+
+- by itself (`auto`), the sound goes on on the next output there is, and
+  returns to the monitor within about two seconds of its coming back.
+  The same for the output that was chosen last time and was not there
+  when the session started. One that is there but held by another program
+  is left alone: what plays goes on until it is free.
+- chosen by hand, the output is waited for: the programs play on, to
+  nobody (`output-problem = missing` in the status), until it is there
+  again, under whatever number. No other output is taken for it; choosing
+  another, or `auto`, ends the waiting.
+
+The top bar and Settings name the output that plays beside "Automatic".
+
+`sound-tone N HZ MS` plays a tone into /devices/sound/N without any of
+that, while nobody holds the output (a session's resonance does).
+
+Not there: recording (no microphone, no line in), PulseAudio's socket for
+foreign programs, USB Audio 2.0 cards, more than two channels, and
+compressed sound over HDMI or DisplayPort.
+
+While the kernel writes much to a serial port (`cat /devices/klog` on a
+serial console) it does nothing else, and sound that plays then may
+crackle: the kernel's log says "not served for N ms". That is the serial
+port's doing and not the sound driver's.
+
+tools/check_brix_audio.sh plays through every driver QEMU has a device
+for and through resonance in a session, and reads back what QEMU's sound
+card wrote down. The Radeon's sound has no device in QEMU:
+tests/905 to 907 hold it against tables of its registers, and it has not
+been heard on a machine yet. So:
+
+### To be tried on the machine (H11, Radeon)
+
+1. The monitor on HDMI, the machine started without a key held. Log in,
+   open a terminal (Alt+Enter). `cat /devices/klog` (or `logserve`, page
+   /klog; or boot.log) has these lines, with this machine's numbers:
+
+       hda: controller 21:00.1 (6 output streams, interrupts by MSI), 1 codec
+       gpu: sound on connector 2 (HDMI): /devices/sound/0, DELL U2720Q
+       sound: /devices/sound/0 (HDMI: DELL U2720Q), 48000 Hz, 2 channels, 16 bits
+
+2. `mlx-audio status` has a line `device = p`, `brix:0`,
+   `HDMI: <monitor>`, and `output-problem = ` with nothing after it.
+3. `mlx-audio tone 440 2` is heard: two seconds, one tone, no crackle.
+   `mlx-audio play FILE.wav` with a WAVE file of your own from a disk.
+   `mlx-audio status` afterwards says `underruns = 0`. (The monitor's own
+   volume and mute first: a monitor without speakers plays through its
+   headphone jack.)
+4. The same with the monitor on DisplayPort, started anew: the lines say
+   `(DisplayPort)`, the output is `DisplayPort: <monitor>`.
+5. Another mode in Settings, Display, kept; then the tone again. The log
+   has a second `gpu: sound on` line, and the output may have another
+   number.
+6. A video with sound in Voyager.
+
+When nothing is heard, this is what to send: every line of the log that
+begins with `hda:`, `gpu: sound` or `gpu: no sound`, and what
+`mlx-audio status` says. What the log says by itself:
+
+- `gpu: no sound on connector 2: its mode is not one this driver set`:
+  there is no sound over HDMI or DisplayPort on a mode the firmware set,
+  because the audio clock is worked out from the pixel clock and that is
+  known only for a mode the kernel set. Another line of the log says how
+  it came to that:
+  - `gpu: plan: nothing to set (the controller shows the monitor's own
+    mode as it is)`: the firmware had the monitor's own mode already, so
+    the kernel set none. Or `gpu: plan (a): the controller runs this
+    timing already; ...`: it had the monitor's timing and stretched a
+    smaller picture, and the kernel only switched the scaler off. In both
+    cases choose a mode of another size in Settings, Display, and then
+    the first one again: the kernel sets both, and each has sound. N at
+    the start changes nothing here, and neither does choosing the mode
+    that runs: there is nothing to set then either.
+  - `gpu: this boot: the firmware's picture is kept`: F was held at the
+    start, now or at an earlier one (it is remembered). N held at the
+    next start forgets it, and the monitor's own mode is set, unless the
+    firmware has it already (above).
+- `... the monitor takes no sound`: its EDID names no sound format. A
+  monitor that only has the bit for basic audio, and names none, gets
+  none either, as on Linux.
+- `... no HD Audio function`: the card's sound function (21:00.1) was not
+  found; `... the output sends a DVI signal`: DVI carries no sound.
+- `hda: /devices/sound/0: not served for 93 ms, its buffer was played
+  out`: the machine was held up for longer than the buffer lasts; a gap
+  is heard.
+
+Two monitors plugged in at the same moment, one of them in the place of
+another of the same size but with another timing, should give one
+`gpu: sound on` line for the first output, once its picture was judged
+(four seconds at most): two such lines, or none, are worth sending too.
+
 ## The network
 
 A virtio network device (QEMU's `-netdev user,id=n0 -device
@@ -3201,9 +3449,9 @@ The kernel's stack (kernel/net) runs on it:
   listened and ended can listen there again at once.
 - rings.mlx: the rings' memory (16 KiB in frames one after the other),
   kept for the next socket when a socket goes: frames in a run come
-  only from memory never used before, so a ring freed frame by frame
-  was lost for every later ring (after 32 connections for each free
-  MiB no socket could be opened).
+  from memory never used before, and when that has no piece so long the
+  kernel walks all that came back to find one
+  (memory.mlx's allocateContiguous).
 - linux/socketcalls.mlx: Linux's socket calls (socket, connect
   (EINPROGRESS and SO_ERROR for a non-blocking one, as std.net makes
   them), bind, listen, accept, sendto, recvfrom, shutdown, the names and
@@ -4264,10 +4512,11 @@ tools/check_brix_init.sh boots it all: the oneshots, the splash on the
 screen, the message, the console's prompt after it (pixel for pixel),
 the control, the shutdown screen, the poweroff.
 
-![The boot: the splash, then the console](screenshots/boot.gif)
+![The boot of brixos.iso: the splash, the login, the desktop](screenshots/boot.gif)
 
-(screenshots/boot.mp4 is the same at 1024x768, recorded through QEMU's
-monitor; `uname -o` typed on the PS/2 keyboard at the end.)
+(screenshots/boot.mp4 is the same at 1280x800, recorded through QEMU's
+monitor from the splash's first frame on; the password typed on the
+keyboard.)
 
 ## The virtual console
 
@@ -4356,7 +4605,11 @@ by Super or the dock's apps button; it offers the desktop entries of
 /system/share/applications, XDG_DATA_DIRS in desktop.service: the
 terminal's, projects/desktop/terminal/vector.desktop).
 
-![The desktop: the top bar, the terminal, the launcher over the dock](screenshots/desktop.png)
+![The launcher over the desktop, with the top bar and the dock](screenshots/launcher.png)
+
+![Two windows side by side (tiling): the terminal and the text editor](screenshots/windows.png)
+
+(docs/PICTURES.md has a picture of every app of the image.)
 
 `impulsectl start console` runs mlx-console beside it (console.service
 is disabled by default: one program draws the screen; disable the
@@ -4428,7 +4681,12 @@ the task manager, with two tabs chosen at the right of its header or with
 Ctrl+Tab and Ctrl+Shift+Tab. Processes: four cards on the window's glass
 (the processors' load and its last minute as a curve, the memory, the
 processes, the time since the start) above a table of the processes,
-sorted by any column, each with its load as a bar of the prism; End
+sorted by any column, each with its load as a bar of the prism (what the
+kernel took of it pale, and a column of its own where the window is wide
+enough) and the memory of its own, which is what its end gives back; the
+process chosen is told in the footer: what it maps of files, shares and
+maps of devices, its threads, and of its load its own work, the kernel's
+for it and the wait for the kernel while another processor had it. End
 process sends TERMINATE, Force quit KILL. GPU: the graphics card as
 /devices/gpu0 says it (std.gpucard.look, once a second with the
 processes' sample, the figures the differences of two looks): its name
@@ -4468,13 +4726,15 @@ no system: main.mlx gives it the host's events and a source of figures
 made-up machine whose card's record the kernel's own encoder writes, and
 reads the figures' words, the curve's columns and the bars' widths off
 the canvas. The processes' figures are the kernel's own, natively:
-process_list (call 57: a 64-byte record a process, its pid, parent, user,
-state, processor time and resident memory, its program's name) and
+process_list (call 57: a record a process, its pid, parent, user, state,
+its program's name, its own memory apart from files', shared and a
+device's, its processor time apart in user mode, in the kernel and
+waiting for it, its threads) and
 process_open (call 58: a handle to a process of the caller's user, or any
 for user 0), to which event_send ends it. The scheduler counts each
 process's processor time (its thread's) as it switches
-(Scheduler.charge); the memory is its space's present pages that are not
-a device's. On Linux the same app reads /proc (processes.mlx;
+(Scheduler.charge); the memory is counted where the space's entries are
+written (Space.holds). On Linux the same app reads /proc (processes.mlx;
 processes.brixos.mlx is the native path), and for the GPU tab amdgpu's
 files under /sys/class/drm into the same model (gpu.mlx beside the native
 gpu.brixos.mlx: the load from gpu_busy_percent, both memories, hwmon's

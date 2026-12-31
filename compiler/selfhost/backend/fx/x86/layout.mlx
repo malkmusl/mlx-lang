@@ -1,0 +1,567 @@
+// The final order of the machine blocks (design 8.3).
+//
+// A block that does nothing but go on is taken out: what branches to it
+// branches to where it goes. Of blocks that do the same few moves and go on
+// to the same place, or return, one is kept (`return 0;` written five
+// times). Then the blocks are put in chains: from the
+// entry on, each time the way that is taken more often comes next, so it
+// is fallen into (of two taken alike the one that is only reached from
+// here: `if (p) p->n++;` stands where it is written, and so it does as
+// long as it is run at least every fourth time: elsewhere it would have
+// a jump there and one back); where a chain ends,
+// the most frequent block left begins the next one. What never runs unless the program fails (MB_COLD,
+// Block.freq 0) comes last. A block whose two ways are both elsewhere
+// has its conditional branch go the more frequent one (a loop's head):
+// the emitter then writes the other as the jump that is hardly reached.
+// A loop that ends with a jump up to its head while it is left further up
+// is turned: what is behind the leaving block comes first, and falls into
+// the head.
+//
+// The emitter leaves out the jump to the block that comes next and turns
+// `jcc B; jmp C` before B into `jncc C`.
+const ir = @import("../ir.mlx")
+const mir = @import("../mir.mlx")
+const insts = @import("./insts.mlx")
+
+const NONE32: u32 = 0xFFFFFFFF
+// How many instructions a block that is shared has at most, and how often
+// (of the entry's 1024) one runs that is not given up for a jump.
+const SHORT: u32 = 12
+const OFTEN: u32 = 512
+// How many blocks a loop that is turned has at most.
+const LONGEST: u32 = 64
+
+// The block's `skip`th instruction from its end that is code.
+fn liveFromEnd(m: *mir.MFunc, b: u32, skip: u32) -> u32 {
+    const mb = &m.*.blocks[b]
+    var k = mb.*.count
+    var left = skip
+    while k > 0 {
+        k -= 1
+        const inst = &m.*.insts[mb.*.first + k]
+        if inst.*.flags & mir.MI_DEAD == 0 && inst.*.op != insts.NONE {
+            if left == 0 { return mb.*.first + k }
+            left -= 1
+        }
+    }
+    return NONE32
+}
+
+fn targetOf(m: *mir.MFunc, inst: u32) -> u32 { return mir.payloadOf(m.*.operands[m.*.insts[inst].first]) }
+fn setTarget(m: *mir.MFunc, inst: u32, to: u32) -> void { m.*.operands[m.*.insts[inst].first] = mir.operand(mir.K_BLOCK, 0, 0, 0, 0, to) }
+
+// Where a block that holds a jump alone goes; NONE32: it does more.
+fn passes(m: *mir.MFunc, b: u32) -> u32 {
+    // (Nor does one the frame is made in.)
+    var k: u32 = 0
+    while k < m.*.placeCount {
+        if m.*.places[k] == b { return NONE32 }
+        k += 1
+    }
+    const last = liveFromEnd(m, b, 0)
+    if last == NONE32 || m.*.insts[last].op != insts.JMP || liveFromEnd(m, b, 1) != NONE32 { return NONE32 }
+    return targetOf(m, last)
+}
+
+// The block a branch to `b` ends in.
+fn through(m: *mir.MFunc, b: u32) -> u32 {
+    var at = b
+    var steps: u32 = 0
+    while steps < 32 {
+        const to = passes(m, at)
+        if to == NONE32 || to == at { return at }
+        at = to
+        steps += 1
+    }
+    return at
+}
+
+// The block's ways out as its code has them (NONE32: none).
+fn ways(m: *mir.MFunc, b: u32, one: *u32, two: *u32) -> void {
+    one.* = NONE32
+    two.* = NONE32
+    const last = liveFromEnd(m, b, 0)
+    if last == NONE32 || m.*.insts[last].op != insts.JMP { return }
+    one.* = targetOf(m, last)
+    const before = liveFromEnd(m, b, 1)
+    if before != NONE32 && m.*.insts[before].op == insts.JCC { two.* = targetOf(m, before) }
+}
+
+// How often the way from `b` to `to` is taken, the other one going to
+// `other` (NONE32: there is none).
+fn taken(m: *mir.MFunc, preds: [*]const u32, b: u32, to: u32, other: u32) -> u32 {
+    const mine = m.*.blocks[b].freq
+    var often = if m.*.blocks[to].freq < mine { m.*.blocks[to].freq } else { mine }
+    if preds[to] != 1 && other != NONE32 && preds[other] == 1 {
+        const theirs = m.*.blocks[other].freq
+        const rest = if theirs < mine { mine - theirs } else { 0 }
+        if rest < often { often = rest }
+    }
+    return often
+}
+
+// Whether the block, which only one way leads to, goes on to `to` alone:
+// the body of an `if` without an `else`.
+fn detour(m: *mir.MFunc, preds: [*]const u32, b: u32, to: u32) -> bool {
+    if preds[b] != 1 { return false }
+    var one: u32 = NONE32
+    var two: u32 = NONE32
+    ways(m, b, &one, &two)
+    return one == to && two == NONE32
+}
+
+fn cold(m: *mir.MFunc, b: u32) -> bool { return m.*.blocks[b].freq == 0 || m.*.blocks[b].flags & mir.MB_COLD != 0 }
+
+// Whether an instruction of the block reads memory, writes it or divides.
+fn mayFault(m: *mir.MFunc, b: u32) -> bool {
+    var k: u32 = 0
+    while k < m.*.blocks[b].count {
+        const inst = &m.*.insts[m.*.blocks[b].first + k]
+        k += 1
+        if inst.*.flags & mir.MI_DEAD != 0 { continue }
+        if inst.*.op == insts.SDIVREM || inst.*.op == insts.UDIVREM || inst.*.op == insts.REP_MOVS || inst.*.op == insts.REP_STOS || inst.*.op == insts.ARMW_LOOP { return true }
+        var o: u32 = 0
+        while o < @intCast(u32, inst.*.count) {
+            if inst.*.op != insts.LEA && mir.kindOf(m.*.operands[inst.*.first + o]) == mir.K_MEMDESC { return true }
+            o += 1
+        }
+    }
+    return false
+}
+
+// What may fault without a frame stands before the first prologue: there
+// std.crash knows the word at rsp for the return address. The blocks
+// without a frame come first then, both parts in the order they have.
+fn outsideFirst(m: *mir.MFunc) -> void {
+    var framed = false
+    var wrong = false
+    var b: u32 = 0
+    while b < m.*.blockCount {
+        const at = m.*.order[b]
+        if m.*.outside[at] == 0 { framed = true } else if framed && mayFault(m, at) { wrong = true }
+        b += 1
+    }
+    if !wrong { return }
+    const mark = ir.mark(m.*.session)
+    var order: [*]u32 = undefined
+    unsafe { order = @ptrCast([*]u32, ir.alloc(m.*.session, (@intCast(usize, m.*.blockCount) + 1) * 4, 4)) }
+    var count: u32 = 0
+    var pass: u32 = 0
+    while pass < 2 {
+        b = 0
+        while b < m.*.blockCount {
+            if (m.*.outside[m.*.order[b]] != 0) == (pass == 0) {
+                order[count] = m.*.order[b]
+                count += 1
+            }
+            b += 1
+        }
+        pass += 1
+    }
+    b = 0
+    while b < m.*.blockCount {
+        m.*.order[b] = order[b]
+        b += 1
+    }
+    ir.release(m.*.session, mark)
+}
+
+// Loops whose last block does nothing but jump up to their first, while
+// another of their blocks leaves them, are turned:
+//
+//     H: ..; jcc out; L: ..; jmp H    ->    L: ..; H: ..; jncc L; (out)
+//
+// Every time round saves a jump; the way in may need one, and the way out
+// where `out` does not come next.
+fn turnLoops(m: *mir.MFunc, preds: [*]const u32) -> void {
+    const s = m.*.session
+    const count = m.*.blockCount
+    const mark = ir.mark(s)
+    var where: [*]u32 = undefined
+    var moved: [*]u32 = undefined
+    unsafe {
+        where = @ptrCast([*]u32, ir.alloc(s, (@intCast(usize, count) + 1) * 4, 4))
+        moved = @ptrCast([*]u32, ir.alloc(s, (@intCast(usize, count) + 1) * 4, 4))
+    }
+    var p: u32 = 0
+    while p < count {
+        where[m.*.order[p]] = p
+        p += 1
+    }
+    p = 0
+    while p < count {
+        const last = m.*.order[p]
+        var one: u32 = NONE32
+        var two: u32 = NONE32
+        ways(m, last, &one, &two)
+        const turns = m.*.blocks[last].freq
+        p += 1
+        if one == NONE32 || two != NONE32 || turns == 0 || cold(m, last) { continue }
+        const head = one
+        const from = where[head]
+        const to = p - 1
+        if from == 0 || from >= to || to - from > LONGEST { continue }
+        // What fell into the head jumps there now.
+        const above = m.*.order[from - 1]
+        ways(m, above, &one, &two)
+        const falls = one == head || two == head
+        var cost: u32 = 0
+        if falls { cost = if m.*.blocks[above].freq < m.*.blocks[head].freq { m.*.blocks[above].freq } else { m.*.blocks[head].freq } }
+        const next: u32 = if p < count { m.*.order[p] } else { NONE32 }
+        // The block that leaves: best to what comes next, else the last.
+        var leaving: u32 = NONE32
+        var far = true
+        var e = to
+        while e > from && far {
+            e -= 1
+            const block = m.*.order[e]
+            if m.*.blocks[block].freq > m.*.blocks[head].freq { continue }
+            ways(m, block, &one, &two)
+            if one == NONE32 || two == NONE32 { continue }
+            const on = m.*.order[e + 1]
+            const out = if one == on { two } else if two == on { one } else { NONE32 }
+            if out == NONE32 || (where[out] >= from && where[out] <= to) { continue }
+            if out == next {
+                leaving = e
+                far = false
+            } else if leaving == NONE32 {
+                leaving = e
+            }
+        }
+        if leaving == NONE32 { continue }
+        if far {
+            const block = m.*.order[leaving]
+            ways(m, block, &one, &two)
+            const on = m.*.order[leaving + 1]
+            cost += taken(m, preds, block, if one == on { two } else { one }, on)
+        }
+        // (One jump more is written when it is needed on both ways.)
+        if turns <= cost || (far && falls && turns / 4 < cost) { continue }
+        var k: u32 = 0
+        var at = leaving + 1
+        while at <= to {
+            moved[k] = m.*.order[at]
+            k += 1
+            at += 1
+        }
+        at = from
+        while at <= leaving {
+            moved[k] = m.*.order[at]
+            k += 1
+            at += 1
+        }
+        k = 0
+        while from + k <= to {
+            m.*.order[from + k] = moved[k]
+            where[moved[k]] = from + k
+            k += 1
+        }
+    }
+    ir.release(s, mark)
+}
+
+// What two operands have to have in common to be the same: the place, for a
+// register, else the word.
+fn sameness(m: *mir.MFunc, a: *const mir.Result, at: u32) -> u64 {
+    const word = m.*.operands[at]
+    return if mir.kindOf(word) == mir.K_REG { (@intCast(u64, a.*.locations[at]) << 32) | mir.K_REG } else { word }
+}
+
+// A number for what the block does, when it is one that may be shared: it
+// moves and extends registers, slots, constants and addresses, and goes on
+// or returns. 0: it may not. (No access to memory and no call: a crash
+// report names the line of those.)
+fn contents(m: *mir.MFunc, a: *const mir.Result, b: u32) -> u64 {
+    const mb = &m.*.blocks[b]
+    var place: u32 = 0
+    while place < m.*.placeCount {
+        if m.*.places[place] == b { return 0 }
+        place += 1
+    }
+    var hash: u64 = 1469598103934665603
+    var live: u32 = 0
+    var ended = false
+    var k: u32 = 0
+    while k < mb.*.count {
+        const inst = &m.*.insts[mb.*.first + k]
+        k += 1
+        if inst.*.flags & mir.MI_DEAD != 0 || inst.*.op == insts.NONE { continue }
+        const op = inst.*.op
+        live += 1
+        if ended || live > SHORT { return 0 }
+        if op == insts.JMP || op == insts.RET {
+            ended = true
+        } else if op != insts.MOV && op != insts.MOV_IMM64 && op != insts.LEA && op != insts.XOR && op != insts.MOVS && op != insts.ZEROS && op != insts.MOVZX && op != insts.MOVSX {
+            return 0
+        }
+        hash = (hash ^ (@intCast(u64, op) | (@intCast(u64, inst.*.width) << 16) | (@intCast(u64, inst.*.cc) << 24) | (@intCast(u64, inst.*.count) << 32))) *% 1099511628211
+        var o: u32 = 0
+        while o < @intCast(u32, inst.*.count) {
+            if op != insts.LEA && mir.kindOf(m.*.operands[inst.*.first + o]) == mir.K_MEMDESC { return 0 }
+            hash = (hash ^ sameness(m, a, inst.*.first + o)) *% 1099511628211
+            hash = hash ^ (hash >> 29)
+            o += 1
+        }
+    }
+    return if ended { hash | 1 } else { 0 }
+}
+
+// Whether two blocks with one number are the same, instruction by
+// instruction.
+fn alike(m: *mir.MFunc, a: *const mir.Result, one: u32, two: u32) -> bool {
+    if m.*.placeCount != 0 && m.*.outside[one] != m.*.outside[two] { return false }
+    var skip: u32 = 0
+    while true {
+        const left = liveFromEnd(m, one, skip)
+        const right = liveFromEnd(m, two, skip)
+        if left == NONE32 || right == NONE32 { return left == right }
+        const l = &m.*.insts[left]
+        const r = &m.*.insts[right]
+        if l.*.op != r.*.op || l.*.width != r.*.width || l.*.cc != r.*.cc || l.*.count != r.*.count { return false }
+        var o: u32 = 0
+        while o < @intCast(u32, l.*.count) {
+            if sameness(m, a, l.*.first + o) != sameness(m, a, r.*.first + o) { return false }
+            o += 1
+        }
+        skip += 1
+    }
+    return false
+}
+
+// Of blocks that are the same one stays, and what branches to the others
+// branches to it. One that is run often and is what its block falls into
+// stays too: it would become a jump.
+fn shareEnds(m: *mir.MFunc, a: *const mir.Result, entry: u32) -> void {
+    const s = m.*.session
+    const count = m.*.blockCount
+    const mark = ir.mark(s)
+    var number: [*]u64 = undefined
+    var kept: [*]u32 = undefined
+    var from: [*]u32 = undefined
+    // Block + 1 by its number, the next free place behind.
+    var table: [*]u32 = undefined
+    var size: u32 = 16
+    while size < count * 2 { size *= 2 }
+    unsafe {
+        table = @ptrCast([*]u32, ir.alloc(s, @intCast(usize, size) * 4, 4))
+        number = @ptrCast([*]u64, ir.alloc(s, (@intCast(usize, count) + 1) * 8, 8))
+        kept = @ptrCast([*]u32, ir.alloc(s, (@intCast(usize, count) + 1) * 4, 4))
+        from = @ptrCast([*]u32, ir.alloc(s, (@intCast(usize, count) + 1) * 4, 4))
+    }
+    var round: u32 = 0
+    while round < 3 {
+        // The block that goes there with a branch, the other way being the
+        // rarer one (+ 1).
+        var b: u32 = 0
+        while b < count {
+            kept[b] = b
+            from[b] = 0
+            b += 1
+        }
+        b = 0
+        while b < count {
+            var one: u32 = NONE32
+            var two: u32 = NONE32
+            ways(m, b, &one, &two)
+            if one != NONE32 && (two == NONE32 || m.*.blocks[one].freq > m.*.blocks[two].freq) { from[one] = b + 1 }
+            if two != NONE32 && m.*.blocks[two].freq >= m.*.blocks[one].freq { from[two] = b + 1 }
+            b += 1
+        }
+        b = 0
+        while b < size {
+            table[b] = 0
+            b += 1
+        }
+        var some = false
+        b = 0
+        while b < count {
+            const block = b
+            const mine = if b == entry { 0 } else { contents(m, a, b) }
+            number[b] = mine
+            b += 1
+            if mine == 0 { continue }
+            const stuck = from[block] != 0 && m.*.blocks[block].freq >= OFTEN
+            var h = @intCast(u32, (mine >> 7) & @intCast(u64, size - 1))
+            while table[h] != 0 {
+                const other = table[h] - 1
+                if number[other] == mine && !(stuck && from[other] != 0 && m.*.blocks[other].freq >= OFTEN) && alike(m, a, other, block) {
+                    const gone = if stuck { other } else { block }
+                    const stays = if stuck { block } else { other }
+                    kept[gone] = stays
+                    table[h] = stays + 1
+                    const both = @intCast(u64, m.*.blocks[gone].freq) + @intCast(u64, m.*.blocks[stays].freq)
+                    m.*.blocks[stays].freq = if both > 0xFFFFFFF { 0xFFFFFFF } else { @intCast(u32, both) }
+                    if m.*.blocks[gone].flags & mir.MB_COLD == 0 { m.*.blocks[stays].flags &= ~mir.MB_COLD }
+                    some = true
+                    break
+                }
+                h = (h + 1) & (size - 1)
+            }
+            if table[h] == 0 { table[h] = block + 1 }
+        }
+        if !some { break }
+        b = 0
+        while b < count {
+            const last = liveFromEnd(m, b, 0)
+            if last != NONE32 && m.*.insts[last].op == insts.JMP {
+                var to = targetOf(m, last)
+                while kept[to] != to { to = kept[to] }
+                setTarget(m, last, to)
+                const before = liveFromEnd(m, b, 1)
+                if before != NONE32 && m.*.insts[before].op == insts.JCC {
+                    var other = targetOf(m, before)
+                    while kept[other] != other { other = kept[other] }
+                    setTarget(m, before, other)
+                    if other == to { m.*.insts[before].flags |= mir.MI_DEAD }
+                }
+            }
+            b += 1
+        }
+        round += 1
+    }
+    ir.release(s, mark)
+}
+
+pub fn layOut(m: *mir.MFunc, a: *const mir.Result) -> void {
+    const s = m.*.session
+    const count = m.*.blockCount
+    if count == 0 { return }
+    const mark = ir.mark(s)
+    // By block: 1 reached, 2 placed.
+    const state = ir.alloc(s, @intCast(usize, count) + 1, 1)
+    var stack: [*]u32 = undefined
+    var order: [*]u32 = undefined
+    unsafe {
+        stack = @ptrCast([*]u32, ir.alloc(s, (@intCast(usize, count) * 2 + 2) * 4, 4))
+        order = @ptrCast([*]u32, ir.alloc(s, (@intCast(usize, count) + 1) * 4, 4))
+    }
+    const entry = m.*.order[0]
+    var b: u32 = 0
+    while b < count {
+        const last = liveFromEnd(m, b, 0)
+        if last != NONE32 && m.*.insts[last].op == insts.JMP {
+            const to = through(m, targetOf(m, last))
+            setTarget(m, last, to)
+            const before = liveFromEnd(m, b, 1)
+            if before != NONE32 && m.*.insts[before].op == insts.JCC {
+                const other = through(m, targetOf(m, before))
+                setTarget(m, before, other)
+                if other == to { m.*.insts[before].flags |= mir.MI_DEAD }
+            }
+        }
+        b += 1
+    }
+    shareEnds(m, a, entry)
+    // What is still reached, and from how many places.
+    var preds: [*]u32 = undefined
+    unsafe { preds = @ptrCast([*]u32, ir.alloc(s, (@intCast(usize, count) + 1) * 4, 4)) }
+    var depth: u32 = 1
+    stack[0] = entry
+    state[entry] = 1
+    while depth > 0 {
+        depth -= 1
+        const at = stack[depth]
+        var one: u32 = NONE32
+        var two: u32 = NONE32
+        ways(m, at, &one, &two)
+        if one != NONE32 { preds[one] += 1 }
+        if two != NONE32 { preds[two] += 1 }
+        if one != NONE32 && state[one] == 0 {
+            state[one] = 1
+            stack[depth] = one
+            depth += 1
+        }
+        if two != NONE32 && state[two] == 0 {
+            state[two] = 1
+            stack[depth] = two
+            depth += 1
+        }
+    }
+    var placed: u32 = 0
+    var at = entry
+    while at != NONE32 {
+        state[at] = 2
+        order[placed] = at
+        placed += 1
+        var one: u32 = NONE32
+        var two: u32 = NONE32
+        ways(m, at, &one, &two)
+        var often_one = if one != NONE32 { taken(m, preds, at, one, two) } else { 0 }
+        var often_two = if two != NONE32 { taken(m, preds, at, two, one) } else { 0 }
+        if one != NONE32 && two != NONE32 {
+            const some = m.*.blocks[at].freq / 4
+            if often_one >= some && often_one != 0 && detour(m, preds, one, two) { often_two = 0 }
+            if often_two >= some && often_two != 0 && detour(m, preds, two, one) { often_one = 0 }
+        }
+        // (A cold block goes on to cold ones only while others are left.)
+        if one != NONE32 && (state[one] == 2 || cold(m, one)) { one = NONE32 }
+        if two != NONE32 && (state[two] == 2 || cold(m, two)) { two = NONE32 }
+        var next = one
+        if two != NONE32 && (one == NONE32 || often_two > often_one || (often_two == often_one && preds[two] == 1 && preds[one] != 1)) { next = two }
+        if next == NONE32 {
+            // The most frequent one left, the first of its kind.
+            var best: u32 = 0
+            b = 0
+            while b < count {
+                const candidate = m.*.order[b]
+                if state[candidate] == 1 && !cold(m, candidate) && m.*.blocks[candidate].freq > best {
+                    best = m.*.blocks[candidate].freq
+                    next = candidate
+                }
+                b += 1
+            }
+        }
+        at = next
+    }
+    b = 0
+    while b < count {
+        const left = m.*.order[b]
+        if state[left] == 1 {
+            order[placed] = left
+            placed += 1
+            state[left] = 2
+        }
+        b += 1
+    }
+    // What nobody reaches any more has no code.
+    b = 0
+    while b < count {
+        const gone = m.*.order[b]
+        if state[gone] == 0 {
+            order[placed] = gone
+            placed += 1
+            var k: u32 = 0
+            while k < m.*.blocks[gone].count {
+                m.*.insts[m.*.blocks[gone].first + k].flags |= mir.MI_DEAD
+                k += 1
+            }
+        }
+        b += 1
+    }
+    b = 0
+    while b < count {
+        m.*.order[b] = order[b]
+        b += 1
+    }
+    turnLoops(m, preds)
+    if m.*.placeCount != 0 { outsideFirst(m) }
+    // Neither way comes next: the branch is the more frequent one's.
+    b = 0
+    while b < count {
+        const here = m.*.order[b]
+        const next: u32 = if b + 1 < count { m.*.order[b + 1] } else { NONE32 }
+        const last = liveFromEnd(m, here, 0)
+        const before = liveFromEnd(m, here, 1)
+        if last != NONE32 && before != NONE32 && m.*.insts[last].op == insts.JMP && m.*.insts[before].op == insts.JCC {
+            const one = targetOf(m, last)
+            const two = targetOf(m, before)
+            if one != next && two != next && m.*.blocks[one].freq > m.*.blocks[two].freq {
+                setTarget(m, last, two)
+                setTarget(m, before, one)
+                m.*.insts[before].cc = m.*.insts[before].cc ^ 1
+            }
+        }
+        b += 1
+    }
+    ir.release(s, mark)
+}

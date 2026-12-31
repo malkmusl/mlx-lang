@@ -1,0 +1,316 @@
+// The desktop's file work beside a window's loop
+// (projects/desktop/shared/transfers.mlx, over std.fs's trees in steps and
+// std.task's Works), without a window, in a folder of the test's own under
+// /tmp: a request that copies a tree with a file of 9 MiB, a file and a
+// folder of two hundred files runs as a task while the loop waits, says
+// how far it is and ends with every path at the target; the same again
+// gives them second names ("a 2"); two requests handed in at once run one
+// after the other, in their order; a request stopped while its first path
+// is copied leaves nothing of it at the target and the source whole, and
+// one stopped after its first path keeps that path and undoes the one in
+// work; works closed with a copy under way leave no half tree; a move
+// leaves nothing at the source; what cannot be copied (nothing there, a
+// folder into itself) is counted as failed and the rest is done; the
+// trash: a file trashed has its note, restored it is back and the note
+// gone, deleted from the trash both are gone, and emptying keeps the
+// trash's two directories; a restore makes the folder it was in when that is
+// gone. Exits 13 when every check holds, else the
+// number of the first check that failed.
+const std = @import("std")
+const task = @import("std.task")
+const owned = @import("std.owned")
+const shared = @import("std.shared")
+const transfers = @import("../projects/desktop/shared/transfers.mlx")
+
+const fs = std.fs
+
+const BIG: usize = 9437184
+
+// A window's state, and its work beside its loop where a program has it:
+// the works and the place in a variable of its own.
+const Window = struct {
+    jobs: transfers.Jobs
+    outcome: transfers.Outcome
+    seen: usize                 // the most paths a progress said were done
+}
+
+const Beside = struct {
+    works: task.Works
+    copying: task.Work(transfers.Progress)
+}
+
+var beside: Beside = Beside.{ .works = task.Works.init(), .copying = task.Work(transfers.Progress).init() }
+var state: Window = undefined
+
+var rootLength: usize = 0
+var root: [256]u8 = undefined
+var texts: [4][256]u8 = undefined
+var turn: usize = 0
+
+// root + `name`, NUL-terminated (four of them at a time).
+fn at(name: []const u8) -> [*]const u8 {
+    const from: [*]const u8 = &root
+    turn = (turn + 1) % 4
+    const bytes: [*]u8 = &texts[turn]
+    var length = std.text.append(bytes, 0, 255, from[0..rootLength])
+    length = std.text.append(bytes, length, 255, name)
+    bytes[length] = 0
+    return bytes
+}
+
+fn text(name: []const u8) -> []const u8 {
+    const bytes = at(name)
+    return bytes[0..rootLength + name.length]
+}
+
+fn write(name: []const u8, words: []const u8) -> bool {
+    return fs.writeFile(at(name), words.pointer, words.length, 420)
+}
+
+fn holds(name: []const u8, words: []const u8) -> bool {
+    var buffer: [64]u8 = undefined
+    const bytes: [*]u8 = &buffer
+    const length = fs.readFileResult(at(name), bytes, 64)
+    return length >= 0 && std.text.same(bytes[0..@bitCast(usize, length)], words)
+}
+
+fn size(name: []const u8) -> isize {
+    var status: fs.Stat = undefined
+    if fs.statusAt(at(name), &status, true) != 0 { return -1 }
+    return status.size
+}
+
+fn makeSource() -> bool {
+    if !fs.makeDir(at("/src"), 493) || !fs.makeDir(at("/src/a"), 493) || !fs.makeDir(at("/src/c"), 493) { return false }
+    if !write("/src/b.txt", "beta") || !write("/src/a/small", "alpha") { return false }
+    const file = fs.open(at("/src/a/big"), fs.WRITE_ONLY | fs.CREATE | fs.TRUNCATE, 420)
+    if !fs.isValid(file) { return false }
+    var block: [65536]u8 = undefined
+    const bytes: [*]u8 = &block
+    var index: usize = 0
+    while index < 65536 {
+        block[index] = @intCast(u8, (index * 13) & 255)
+        index += 1
+    }
+    var written: usize = 0
+    var ok = true
+    while written < BIG && ok {
+        ok = fs.writeAllBytes(file, bytes, 65536)
+        written += 65536
+    }
+    if !fs.close(file) || !ok { return false }
+    var number: usize = 0
+    while number < 200 {
+        var name: [32]u8 = undefined
+        const pointer: [*]u8 = &name
+        var length = std.text.append(pointer, 0, 32, "/src/c/f")
+        length = std.text.appendUnsigned(pointer, length, 32, number)
+        if !write(pointer[0..length], "x") { return false }
+        number += 1
+    }
+    return true
+}
+
+// Whether the tree "a" is whole under `name`.
+fn wholeA(name: []const u8) -> bool {
+    var path: [64]u8 = undefined
+    const bytes: [*]u8 = &path
+    const length = std.text.append(bytes, 0, 64, name)
+    if size(bytes[0..std.text.append(bytes, length, 64, "/big")]) != @bitCast(isize, BIG) { return false }
+    return holds(bytes[0..std.text.append(bytes, length, 64, "/small")], "alpha")
+}
+
+fn wholeC(name: []const u8) -> bool {
+    var path: [64]u8 = undefined
+    const bytes: [*]u8 = &path
+    const length = std.text.append(bytes, 0, 64, name)
+    return holds(bytes[0..std.text.append(bytes, length, 64, "/f0")], "x") && holds(bytes[0..std.text.append(bytes, length, 64, "/f199")], "x")
+}
+
+// Starts the request that waits, when nothing runs: what a window does
+// after each submit and each end.
+fn pump(window: *Window) -> void {
+    var record = owned.List(u8).init(shared.heap)
+    if transfers.ready(&window.*.jobs, &record) { transfers.spawn(&beside.copying, &beside.works, @move(record)) }
+}
+
+// The loop until a request ended (ten seconds at most), stopping the
+// work once `stopAt` paths are said to be done (NEVER: not at all).
+const NEVER: usize = 1000000
+
+fn loop(window: *Window, stopAt: usize) -> bool {
+    const limit = std.time.monotonicNanoseconds() + 10000000000
+    window.*.seen = 0
+    while std.time.monotonicNanoseconds() < limit {
+        if !beside.works.wait(1000) { continue }
+        while beside.copying.has() {
+            transfers.heard(&window.*.jobs, beside.copying.take())
+            if window.*.jobs.now.item > window.*.seen { window.*.seen = window.*.jobs.now.item }
+        }
+        if window.*.seen >= stopAt { transfers.stop(&window.*.jobs) }
+        if beside.copying.takeEnd() {
+            transfers.ended(&window.*.jobs, &window.*.outcome)
+            pump(window)
+            return true
+        }
+    }
+    return false
+}
+
+fn copyAll(window: *Window, target: []const u8) -> bool {
+    var request = transfers.request(transfers.COPY, 7, text(target))
+    transfers.add(&request, text("/src/a"))
+    transfers.add(&request, text("/src/b.txt"))
+    transfers.add(&request, text("/src/c"))
+    if !transfers.submit(&window.*.jobs, &request) { return false }
+    pump(window)
+    return true
+}
+
+fn go(window: *Window) -> u8 {
+    if !makeSource() { return 1 }
+    if !fs.makeDir(at("/dst"), 493) { return 2 }
+
+    // Three paths copied beside the loop.
+    if !copyAll(window, "/dst") || !transfers.busy(&window.*.jobs) { return 3 }
+    if !loop(window, NEVER) { return 4 }
+    if window.*.outcome.kind != transfers.COPY || window.*.outcome.tag != 7 || window.*.outcome.failed != 0 || window.*.outcome.done != 3 || window.*.outcome.stopped { return 5 }
+    if window.*.outcome.bytes != BIG + 5 + 4 + 200 || window.*.outcome.files != 3 + 1 + 201 { return 6 }
+    if !std.text.same(window.*.outcome.target.bytes[0..window.*.outcome.target.length], text("/dst")) { return 7 }
+    if !wholeA("/dst/a") || !holds("/dst/b.txt", "beta") || !wholeC("/dst/c") { return 8 }
+    if transfers.busy(&window.*.jobs) { return 9 }
+
+    // Again: second names, nothing written over.
+    if !copyAll(window, "/dst") || !loop(window, NEVER) || window.*.outcome.failed != 0 { return 10 }
+    if !wholeA("/dst/a 2") || !holds("/dst/b 2.txt", "beta") || !wholeC("/dst/c 2") || !wholeA("/dst/a") { return 11 }
+
+    // Two requests at once: one after the other, in their order.
+    if !fs.makeDir(at("/two"), 493) { return 12 }
+    var first = transfers.request(transfers.COPY, 7, text("/two"))
+    transfers.add(&first, text("/src/b.txt"))
+    var second = transfers.request(transfers.MOVE, 7, text("/two"))
+    transfers.add(&second, text("/dst/b.txt"))
+    transfers.add(&second, text("/dst/c 2"))
+    if !transfers.submit(&window.*.jobs, &first) { return 14 }
+    pump(window)
+    if !transfers.submit(&window.*.jobs, &second) { return 15 }
+    pump(window)
+    if !loop(window, NEVER) || window.*.outcome.kind != transfers.COPY || window.*.outcome.failed != 0 { return 16 }
+    if !transfers.busy(&window.*.jobs) { return 17 }
+    if !loop(window, NEVER) || window.*.outcome.kind != transfers.MOVE || window.*.outcome.failed != 0 { return 18 }
+    if !holds("/two/b.txt", "beta") || !holds("/two/b 2.txt", "beta") || !wholeC("/two/c 2") { return 19 }
+    if fs.exists(at("/dst/b.txt")) || fs.exists(at("/dst/c 2")) || transfers.busy(&window.*.jobs) { return 20 }
+
+    // Stopped while its first path is copied: nothing of it at the
+    // target, the source whole, the paths after it not begun.
+    if !fs.makeDir(at("/half"), 493) { return 21 }
+    if !copyAll(window, "/half") { return 22 }
+    transfers.stop(&window.*.jobs)
+    if !loop(window, NEVER) || !window.*.outcome.stopped { return 23 }
+    // (On a machine that kept this loop waiting the task was through
+    // some paths before the stop was said: those are whole, the one in
+    // work and the ones after it are not there.)
+    const through = window.*.outcome.done
+    if through > 2 { return 24 }
+    if through == 0 && fs.exists(at("/half/a")) { return 24 }
+    if through >= 1 && !wholeA("/half/a") { return 24 }
+    if fs.exists(at("/half/b.txt")) != (through == 2) || fs.exists(at("/half/c")) { return 24 }
+    if !wholeA("/src/a") || !wholeC("/src/c") { return 25 }
+    if through != 0 && (!fs.removeTree(at("/half")) || !fs.makeDir(at("/half"), 493)) { return 25 }
+
+    // Stopped once the first path is done: that one stays, the one in
+    // work is undone. (Where the task was through all three before the
+    // loop heard of the first, all three are there.)
+    var request = transfers.request(transfers.COPY, 7, text("/half"))
+    transfers.add(&request, text("/src/b.txt"))
+    transfers.add(&request, text("/src/a"))
+    transfers.add(&request, text("/src/c"))
+    if !transfers.submit(&window.*.jobs, &request) { return 26 }
+    pump(window)
+    if !loop(window, 1) || !holds("/half/b.txt", "beta") { return 27 }
+    if window.*.outcome.stopped {
+        if fs.exists(at("/half/c")) { return 28 }
+        if fs.exists(at("/half/a")) && !wholeA("/half/a") { return 29 }
+    } else if !wholeA("/half/a") || !wholeC("/half/c") {
+        return 30
+    }
+
+    // A move: nothing left at the source. What cannot be done is counted
+    // and the rest is done.
+    var moving = transfers.request(transfers.MOVE, 7, text("/two"))
+    transfers.add(&moving, text("/dst/a 2"))
+    transfers.add(&moving, text("/dst/nothing"))
+    transfers.add(&moving, text("/two"))
+    transfers.add(&moving, text("/dst/b 2.txt"))
+    if !transfers.submit(&window.*.jobs, &moving) { return 31 }
+    pump(window)
+    if !loop(window, NEVER) || window.*.outcome.failed != 2 || window.*.outcome.stopped { return 32 }
+    if !wholeA("/two/a 2") || fs.exists(at("/dst/a 2")) || !holds("/two/b 2 2.txt", "beta") || fs.exists(at("/dst/b 2.txt")) { return 33 }
+    // A request without a path is not taken.
+    var empty = transfers.request(transfers.COPY, 7, text("/two"))
+    if transfers.submit(&window.*.jobs, &empty) { return 34 }
+
+    // The trash: in with a note, back out, in again, deleted, emptied.
+    if !fs.makeDirectories(text("/Trash/files"), 448) || !fs.makeDirectories(text("/Trash/info"), 448) { return 35 }
+    var trashing = transfers.request(transfers.TRASH, 7, text("/Trash/files"))
+    transfers.add(&trashing, text("/two/b.txt"))
+    transfers.add(&trashing, text("/two/c 2"))
+    if !transfers.submit(&window.*.jobs, &trashing) { return 36 }
+    pump(window)
+    if !loop(window, NEVER) || window.*.outcome.failed != 0 { return 37 }
+    if !holds("/Trash/files/b.txt", "beta") || !wholeC("/Trash/files/c 2") || fs.exists(at("/two/b.txt")) || fs.exists(at("/two/c 2")) { return 38 }
+    if size("/Trash/info/b.txt.trashinfo") <= 0 || size("/Trash/info/c 2.trashinfo") <= 0 { return 39 }
+    var restoring = transfers.request(transfers.RESTORE, 7, "")
+    transfers.add(&restoring, text("/Trash/files/b.txt"))
+    transfers.add(&restoring, text("/gone/away/back.txt"))
+    transfers.add(&restoring, text("/Trash/files/c 2"))
+    transfers.add(&restoring, text("/two/a 2"))
+    if !transfers.submit(&window.*.jobs, &restoring) { return 40 }
+    pump(window)
+    // (The second would go over what is there: it stays in the trash.)
+    if !loop(window, NEVER) || window.*.outcome.failed != 1 { return 41 }
+    if !holds("/gone/away/back.txt", "beta") || fs.exists(at("/Trash/files/b.txt")) || fs.exists(at("/Trash/info/b.txt.trashinfo")) { return 42 }
+    if !wholeC("/Trash/files/c 2") || size("/Trash/info/c 2.trashinfo") <= 0 || !wholeA("/two/a 2") { return 43 }
+    var deleting = transfers.request(transfers.DELETE_TRASHED, 7, "")
+    transfers.add(&deleting, text("/Trash/files/c 2"))
+    if !transfers.submit(&window.*.jobs, &deleting) { return 44 }
+    pump(window)
+    if !loop(window, NEVER) || window.*.outcome.failed != 0 || window.*.outcome.files != 201 { return 45 }
+    if fs.exists(at("/Trash/files/c 2")) || fs.exists(at("/Trash/info/c 2.trashinfo")) { return 46 }
+    var again = transfers.request(transfers.TRASH, 7, text("/Trash/files"))
+    transfers.add(&again, text("/two/a 2"))
+    transfers.add(&again, text("/gone/away/back.txt"))
+    if !transfers.submit(&window.*.jobs, &again) { return 47 }
+    pump(window)
+    if !loop(window, NEVER) || window.*.outcome.failed != 0 || !wholeA("/Trash/files/a 2") { return 48 }
+    var emptying = transfers.request(transfers.EMPTY_TRASH, 7, "")
+    transfers.add(&emptying, text("/Trash"))
+    if !transfers.submit(&window.*.jobs, &emptying) { return 49 }
+    pump(window)
+    if !loop(window, NEVER) || window.*.outcome.failed != 0 { return 50 }
+    if fs.exists(at("/Trash/files/a 2")) || fs.exists(at("/Trash/info/a 2.trashinfo")) || fs.exists(at("/Trash/files/back.txt")) { return 51 }
+    if !fs.isDirectory(at("/Trash/files")) || !fs.isDirectory(at("/Trash/info")) { return 52 }
+
+    // The window closes with a copy under way: no half tree stays.
+    if !fs.makeDir(at("/closed"), 493) || !copyAll(window, "/closed") { return 53 }
+    beside.works.close()
+    beside.copying.cancel()
+    transfers.close(&window.*.jobs)
+    if fs.exists(at("/closed/a")) && !wholeA("/closed/a") { return 54 }
+    if fs.exists(at("/closed/c")) && !wholeC("/closed/c") { return 55 }
+    if transfers.busy(&window.*.jobs) || !wholeA("/src/a") { return 56 }
+    return 13
+}
+
+pub fn main() -> u8 {
+    const bytes: [*]u8 = &root
+    rootLength = std.text.append(bytes, 0, 200, "/tmp/mlx-test-1001-")
+    rootLength = std.text.appendUnsigned(bytes, rootLength, 200, std.process.id())
+    if fs.exists(at("")) { _ = fs.removeTree(at("")) }
+    if !fs.makeDir(at(""), 448) { return 60 }
+    const window = &state
+    transfers.init(&window.*.jobs)
+    const result = go(window)
+    if !fs.removeTree(at("")) { return 63 }
+    return result
+}

@@ -10,6 +10,7 @@
 // permission went ends). Controlling the server takes audio.control,
 // which unsandboxed apps have.
 const std = @import("std")
+const builtin = @import("builtin")
 const audio = @import("std.audio")
 const apps_module = @import("../shared/apps.mlx")
 const page_module = @import("./page.mlx")
@@ -24,7 +25,9 @@ pub const MAX_SINKS: usize = 8
 pub const STATE_SIZE: usize = 32768
 
 // The widgets' items (page_module.idOf): above everything main.mlx uses.
-const ITEM_OUTPUT: usize = 1000
+// An output's row is ITEM_OUTPUT (automatic) or, for device i of the
+// list, ITEM_OUTPUT + 1 + i (tests/support/sound_chooser.mlx clicks it).
+pub const ITEM_OUTPUT: usize = 1000
 const ITEM_INPUT: usize = 1100
 const ITEM_VOLUME: usize = 1200
 const ITEM_MUTE: usize = 1201
@@ -89,6 +92,9 @@ pub const Asked = struct {
 
 pub const Sound = struct {
     environment: [*][*]const u8
+    // When the server is to ask the bus about the permissions again (ms;
+    // 0: nothing is due).
+    recheckAt: usize
     // The std.audio connection (0: none yet), and what connect said.
     connection: usize
     connected: bool
@@ -99,6 +105,10 @@ pub const Sound = struct {
     outputLength: usize
     input: [96]u8
     inputLength: usize
+    // The device that plays, as a spec (which auto took; empty: none, or a
+    // server that does not say).
+    playing: [96]u8
+    playingLength: usize
     outputProblem: [16]u8
     outputProblemLength: usize
     inputProblem: [16]u8
@@ -171,13 +181,19 @@ fn noTerminal() -> [*]const u8 {
 }
 
 // `config_directory`: where compositor.conf is (~/.config/mlx).
+// How long the bus is given to read ipc.conf again before the server
+// asks it.
+const RECHECK_AFTER: usize = 200
+
 pub fn init(sound: *Sound, environment: [*][*]const u8, config_directory: []const u8) -> void {
     sound.*.environment = environment
     sound.*.connection = 0
+    sound.*.recheckAt = 0
     sound.*.connected = false
     sound.*.status = audio.NO_SERVER
     sound.*.control = false
     sound.*.outputLength = 0
+    sound.*.playingLength = 0
     sound.*.inputLength = 0
     sound.*.deviceCount = 0
     sound.*.streamCount = 0
@@ -219,6 +235,47 @@ pub fn refresh(sound: *Sound, allocator: std.allocator.Allocator) -> bool {
     return true
 }
 
+// The state while the page is shown, without waiting for the server:
+// `ask` sends the request (not a second one while an answer is waited
+// for; one that does not come in two seconds is given up), the window
+// watches `descriptor`, and `look` takes the state when something came.
+// (`refresh` waits up to a second, and did so twice a second from the
+// window's tick: a server that was busy or stopped held the window.)
+pub fn ask(sound: *Sound) -> void {
+    if !sound.*.connected { return }
+    const connection = connectionOf(sound)
+    if audio.statusPending(connection) && !audio.statusOverdue(connection, 2000) { return }
+    if !audio.askStatus(connection) && !connection.*.connected {
+        sound.*.connected = false
+        sound.*.status = audio.NO_SERVER
+    }
+}
+
+// What the window watches for the answer (-1: nothing).
+pub fn descriptor(sound: *Sound) -> isize {
+    return if sound.*.connected { audio.descriptor(connectionOf(sound)) } else { -1 }
+}
+
+// Takes what came. True when the page shows another state now. `keep`
+// false (a slider is dragged): the state is taken and dropped, so that
+// the slider does not move under the pointer.
+pub fn look(sound: *Sound, keep: bool) -> bool {
+    if !sound.*.connected { return false }
+    const connection = connectionOf(sound)
+    const length = audio.takeStatus(connection, sound.*.state, STATE_SIZE)
+    if length == 0 {
+        if !connection.*.connected {
+            sound.*.connected = false
+            sound.*.status = audio.NO_SERVER
+            return true
+        }
+        return false
+    }
+    if !keep { return false }
+    parse(sound, sound.*.state[0..length])
+    return true
+}
+
 // The tab-separated part `index` of `text`.
 fn part(text: []const u8, index: usize) -> []const u8 {
     var at: usize = 0
@@ -242,6 +299,7 @@ fn parse(sound: *Sound, text: []const u8) -> void {
     sound.*.appCount = 0
     sound.*.sinkCount = 0
     sound.*.control = false
+    sound.*.playingLength = 0
     var bytes: [*]u8 = undefined
     var at: usize = 0
     while at < text.length {
@@ -257,6 +315,10 @@ fn parse(sound: *Sound, text: []const u8) -> void {
             if std.text.same(key, "output") {
                 bytes = &sound.*.output
                 sound.*.outputLength = std.text.append(bytes, 0, 96, value)
+            }
+            if std.text.same(key, "playing") {
+                bytes = &sound.*.playing
+                sound.*.playingLength = std.text.append(bytes, 0, 96, value)
             }
             if std.text.same(key, "input") {
                 bytes = &sound.*.input
@@ -355,12 +417,36 @@ fn set(sound: *Sound, what: u32, value: u32, target: u32, text: []const u8) -> v
     if !audio.set(connectionOf(sound), what, value, target, text) { sound.*.connected = false }
 }
 
-// "alsa:" and a device's name.
-fn deviceSpec(device: *Device, out: [*]u8) -> []const u8 {
-    var length = std.text.append(out, 0, 5, "alsa:")
-    const name: [*]const u8 = &device.*.name
-    length += std.text.append(after(out, length), 0, 32, name[0..device.*.nameLength])
-    return out[0..length]
+// Whether the page's words for a playing (or recording) device are the
+// sound output's: brixOS plays to sound outputs, Linux to sound cards.
+fn isSoundOutput(capture: bool) -> bool {
+    if comptime builtin.os == builtin.Os.brixos { return !capture }
+    return false
+}
+
+// The words of the first choice: "Automatic", and what that is: for the
+// output, while it is chosen, the device it plays to; else the rule it goes
+// by. In `into`.
+pub fn automaticWords(sound: *Sound, page: *const Page, capture: bool, into: [*]u8, capacity: usize) -> []const u8 {
+    if !capture && std.text.same(outputOf(sound), "auto") {
+        const playing: [*]const u8 = &sound.*.playing
+        var spec: [48]u8 = undefined
+        const spec_bytes: [*]u8 = &spec
+        var index: usize = 0
+        while index < sound.*.deviceCount {
+            const device = deviceAt(sound, index)
+            const name: [*]const u8 = &device.*.name
+            if !device.*.capture && std.text.same(playing[0..sound.*.playingLength], audio.deviceSpec(name[0..device.*.nameLength], spec_bytes, 48)) {
+                const label: [*]const u8 = &device.*.label
+                var length = std.text.append(into, 0, capacity, page_module.say(page, "Automatic (", "Automatisch ("))
+                length = std.text.append(into, length, capacity, label[0..device.*.labelLength])
+                return into[0..std.text.append(into, length, capacity, ")")]
+            }
+            index += 1
+        }
+    }
+    const rule = if isSoundOutput(capture) { page_module.say(page, "Automatic (a monitor's output, else the first)", "Automatisch (die Ausgabe eines Monitors, sonst die erste)") } else { page_module.say(page, "Automatic (the first sound card)", "Automatisch (die erste Soundkarte)") }
+    return into[0..std.text.append(into, 0, capacity, rule)]
 }
 
 // The choices of an output or input: automatic, each card's device, none.
@@ -368,8 +454,10 @@ fn devices(sound: *Sound, page: *const Page, y: i32, capture: bool) -> i32 {
     const base = if capture { ITEM_INPUT } else { ITEM_OUTPUT }
     const current = if capture { inputOf(sound) } else { outputOf(sound) }
     const none = if capture { "none" } else { "null" }
+    const native = isSoundOutput(capture)
     var at = y
-    if page_module.choiceRow(page, at, base, page_module.say(page, "Automatic (the first sound card)", "Automatisch (die erste Soundkarte)"), std.text.same(current, "auto")) { choose(sound, capture, "auto") }
+    var words: [200]u8 = undefined
+    if page_module.choiceRow(page, at, base, automaticWords(sound, page, capture, &words, 200), std.text.same(current, "auto")) { choose(sound, capture, "auto") }
     at += page_module.px(page, page_module.CHOICE_ROW)
     var spec: [48]u8 = undefined
     const spec_bytes: [*]u8 = &spec
@@ -377,7 +465,8 @@ fn devices(sound: *Sound, page: *const Page, y: i32, capture: bool) -> i32 {
     while index < sound.*.deviceCount {
         const device = deviceAt(sound, index)
         if device.*.capture == capture {
-            const wanted = deviceSpec(device, spec_bytes)
+            const name: [*]const u8 = &device.*.name
+            const wanted = audio.deviceSpec(name[0..device.*.nameLength], spec_bytes, 48)
             const label: [*]const u8 = &device.*.label
             if page_module.choiceRow(page, at, base + 1 + index, label[0..device.*.labelLength], std.text.same(current, wanted)) { choose(sound, capture, wanted) }
             at += page_module.px(page, page_module.CHOICE_ROW)
@@ -391,7 +480,7 @@ fn devices(sound: *Sound, page: *const Page, y: i32, capture: bool) -> i32 {
         const holder: [*]const u8 = &sound.*.holder
         var text: [200]u8 = undefined
         const text_bytes: [*]u8 = &text
-        var length = std.text.append(text_bytes, 0, 120, page_module.say(page, "The sound card is busy", "Die Soundkarte ist belegt"))
+        var length = std.text.append(text_bytes, 0, 120, if native { page_module.say(page, "The sound output is busy", "Die Tonausgabe ist belegt") } else { page_module.say(page, "The sound card is busy", "Die Soundkarte ist belegt") })
         if sound.*.holderLength > 0 {
             length += std.text.append(after(text_bytes, length), 0, 4, " (")
             length += std.text.append(after(text_bytes, length), 0, 40, holder[0..sound.*.holderLength])
@@ -400,7 +489,7 @@ fn devices(sound: *Sound, page: *const Page, y: i32, capture: bool) -> i32 {
         length += std.text.append(after(text_bytes, length), 0, 70, page_module.say(page, "; MLX Audio takes it once free.", "; MLX Audio übernimmt sie, sobald sie frei ist."))
         at = page_module.note(page, at, text_bytes[0..length])
     } else if std.text.same(problem, "missing") {
-        at = page_module.note(page, at, page_module.say(page, "No sound card found; MLX Audio waits for one.", "Keine Soundkarte gefunden; MLX Audio wartet auf eine."))
+        at = page_module.note(page, at, if native { page_module.say(page, "No sound output found; MLX Audio waits for one.", "Keine Tonausgabe gefunden; MLX Audio wartet auf eine.") } else { page_module.say(page, "No sound card found; MLX Audio waits for one.", "Keine Soundkarte gefunden; MLX Audio wartet auf eine.") })
     }
     return at
 }
@@ -414,6 +503,8 @@ fn choose(sound: *Sound, capture: bool, spec: []const u8) -> void {
     } else {
         bytes = &sound.*.output
         sound.*.outputLength = std.text.append(bytes, 0, 96, spec)
+        // (Which one plays then, the next state says.)
+        sound.*.playingLength = 0
     }
 }
 
@@ -462,10 +553,37 @@ fn allowMicrophone(sound: *Sound, app: []const u8, allowed: bool, allocator: std
     _ = std.fs.replaceFile(path, new.?, written, 420)
     allocator.free(old.?, capacity, 16)
     allocator.free(new.?, capacity + 512, 16)
-    // The bus reads the file again (inotify); the server asks it again.
-    var pause: [2]usize = [2]usize{ 0, 200000000 }
-    _ = unsafe { std.linux.syscall2(std.linux.SYS_nanosleep, @intFromPtr(&pause), 0) }
+    // The bus reads the file again (it watches it); the server is told
+    // to ask the bus again once the bus has had the time for it: at a due
+    // time the window's tick looks at (`tend`), not after a sleep here,
+    // which held the window for a fifth of a second at every click.
+    sound.*.recheckAt = std.time.milliseconds() + RECHECK_AFTER
+    if sound.*.recheckAt == 0 { sound.*.recheckAt = 1 }
+}
+
+// Whether the server is still to be told (the window keeps a tick for
+// it when the page was left meanwhile).
+pub fn owes(sound: *const Sound) -> bool { return sound.*.recheckAt != 0 }
+
+// What is due: the server told to ask the bus about the permissions
+// again, once its time has come and not before, wherever the window is
+// by then. (Told at once when the page was left, the server asked a bus
+// that had not read the file yet and kept the old answer: the switch had
+// been thrown and nothing came of it.)
+pub fn tend(sound: *Sound) -> void {
+    if sound.*.recheckAt == 0 || std.time.milliseconds() < sound.*.recheckAt { return }
+    sound.*.recheckAt = 0
     set(sound, audio.SET_RECHECK, 0, 0, "")
+}
+
+// The window goes with the word still owed: the rest of its time is
+// waited out (a fifth of a second at most, and no window stands still
+// for it any more), then it is said.
+pub fn settle(sound: *Sound) -> void {
+    if sound.*.recheckAt == 0 { return }
+    const now = std.time.milliseconds()
+    if now < sound.*.recheckAt { _ = std.time.sleepNanoseconds((sound.*.recheckAt - now) * 1000000) }
+    tend(sound)
 }
 
 // Whether one of `app`'s streams records now.

@@ -1,14 +1,15 @@
 // The Mlx port's image decoders' common part (PORT.md, "Images"): a
-// ScalableImageDecoder whose pictures std.png, std.jpeg and std.webp
-// decode through the port's Mlx side (MlxWebPort.h). PNGImageDecoder,
-// JPEGImageDecoder and WEBPImageDecoder, the classes
-// ScalableImageDecoder::create names, are this with their format.
+// ScalableImageDecoder whose pictures std.png, std.jpeg, std.webp and
+// std.gif decode through the port's Mlx side (MlxWebPort.h).
+// PNGImageDecoder, JPEGImageDecoder, WEBPImageDecoder and GIFImageDecoder,
+// the classes ScalableImageDecoder::create names, are this with their
+// format.
 //
 // The size is known from the file's first bytes; the pixels are made when
 // they are needed (MlxPicture.h), of the part of the file that has come if
 // they are needed before all of it, and smaller than the picture when
-// WebCore says that it is drawn so. An animated WebP's frames are made one
-// at a time.
+// WebCore says that it is drawn so. The frames of an animated WebP or GIF
+// are made one at a time.
 //
 // Not yet: the frames of APNG and the files' colour profiles
 // (std.colorprofile).
@@ -53,6 +54,7 @@ private:
 
     const uint32_t m_format;
     const ASCIILiteral m_extension;
+    // (Of a GIF file it may be one, until all of it is there.)
     bool m_isAnimated { false };
     RefPtr<MlxAnimation> m_animation;
     // The picture last asked for (dropped when WebCore drops its decoded

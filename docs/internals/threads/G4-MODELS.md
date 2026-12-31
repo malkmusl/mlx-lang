@@ -28,7 +28,11 @@ under eight seconds together (builds included), and print what they
 printed before the join, line for line. The follow-up (the section
 before the last) adds five models to the same script: `f7_take`,
 `r5_on`, `r1_event`, `l1_relend`, `open_cases`, each exiting 13 when it
-passes; all eleven pass, about twelve seconds together.
+passes; all eleven pass, about twelve seconds together. Run again on
+2026-12-30 beside the kernel with all of step 27's parts (their raw
+system calls stand in `unsafe` since, which the compiler asks for now):
+all eleven pass and print the same, line for line. A twelfth,
+`part6_look`, came after the gate (the section before the last).
 
 **How they explore.** Not as `probes/rt2/epoch.mlx` and `probes/rt3/park.mlx`
 do, host threads run against each other for a while, which finds a window
@@ -587,10 +591,10 @@ The rules:
   the entry, and the change clears it and frees the frame under it.
 - **LEAVE_LAST** (added by the check): the switch writes CR3 and only
   then leaves the old space's set. Out of the set first, as
-  `Space.activate` does today (`processors.Mask.move` takes the processor
+  `Space.activate` did before step 27 (2) (`processors.Mask.move` takes the processor
   out of the old set, then CR3 is written, `memory.mlx:512-523`): A's set
   is empty, A ends by END_BY_SET's rule, and processor 1 is still on its
-  root until its CR3 write. A finding (F8).
+  root until its CR3 write. A finding (F8; built so: `Space.swap`).
 
 Speculative fills (added by the check; a third step of each loader,
 `.2` in a trail): at any moment a processor has a space loaded with its
@@ -850,7 +854,8 @@ It costs: every flush interrupt a processor takes drops the translations
 it keeps under its other tags at their next load, which is what the tags
 are for. Kept as written; whether to drop it is a choice for when the tags
 are switched on (it is safe either way within the model; the run is kept
-in part4_pcid.mlx since the check).
+in part4_pcid.mlx since the check). Built without it: an answer marks no
+other tag, and step 27 (3) says so.
 
 **F7 (open point, for parts (1) and (2)).** The fast path's switch saves
 the waiting thread's registers into its record after the thread is
@@ -885,7 +890,8 @@ store and its load; without it both can miss (a store held in the
 buffer), the slot is never freed, the process lingers for good and
 `process_replace`'s caller waits for good (part4_end, KILL_ORDER,
 SWITCH_ORDER, SAVE_FIRST). Fix, in RT's terms: as said; the plan's step
-27 (2) has both now.
+27 (2) has both now. ((a) is built: `processors.Mask.enter` before the
+CR3 write, `leave` after it; `Mask.move` is gone.)
 
 ## The check of parts (3) to (5)
 
@@ -1037,7 +1043,7 @@ holds it too.
 | the polled lines (`POLLED`, `RESTLESS`), a brief's `GONE`, `REMOTE`, `FIRST`, `top`, `used`, `others`, the processes | G | `block`, `release`, `take`, `endThreads`, `left` |
 | `worded`, step 18's `waits` | none of these: see L3 | `enqueue`, `dequeue`; step 18's `enqueue` |
 | a processor's `current` entry (`on`, `thread`), `startedAt`, `userMark` | its own processor; read by others | `switchFrom`, `charge`, `leaveEnded` |
-| a space's loaded set | locked instructions (step 27 (2)); part (4) | `Space.activate`, `processors.Mask.move` |
+| a space's loaded set | locked instructions (step 27 (2)); part (4) | `Space.activate`, `Space.load` (`processors.Mask.enter`, `quit`) |
 | `smp`'s idle and woken sets, `waking` | locked instructions; part (5) | `smp.rest`, `smp.wake` |
 
 ### Every path that holds two
@@ -1690,6 +1696,265 @@ all eleven, and changed:
   orders the text names are argued, not modelled); one wait, one wake,
   one kill or suspend each; F7 was modelled beside part (1), not inside
   it.
+
+## What the build of part (2) found beside the models
+
+Step 27's part (2) and the idle loop of part (4) are built (2026-12-30,
+SMART-THREADS.md, the two "As built" there; `tests/932_kernel_word_calls_runtime.mlx`
+runs the kernel's own code on eight host threads). Four things the models
+and the review do not have:
+
+- **A move's in-between.** The models move a thread from one bucket to
+  the other in one step, and a winner without the bucket's lock reads the
+  bucket from the record. The code wrote the record in two: in no bucket,
+  then in the second. A winner that read in between took the thread for
+  out of every bucket, made it ready and left it linked. The record's key
+  now says "none" only where a wait has left its bucket for good
+  (`thread.mlx`, `unhook`).
+- **A change that asks nobody.** The models of part (4) have a flush that
+  reads the loaded set after its marks. Without tags a change reads the
+  set *before* it clears an entry, to learn whether it may free at once,
+  and a switch without the lock can come into the set in between. Such a
+  space is barred to switches until the lock is let go (`memory.bar`; the
+  bar and the set are a store and a load on each side with a locked
+  instruction between).
+- **A thread before it is made.** A slot given out was in the ready queue
+  at once, its registers written after; only the big lock kept it from
+  being run. It joins the queue at the end of the entry that made it
+  (`Threads.admit`).
+- **A deadline at an idle processor.** Part (5)'s loop takes a thread and
+  goes. The processor whose timer was set for the soonest deadline may be
+  the one that is woken for a thread: it has to see to a deadline that
+  has come first, or nobody does before a slice ends
+  (`Scheduler.deadlineCame`).
+
+## The rules in the code
+
+Every finding above against the kernel as built (`projects/brix/kernel`;
+the lines are those of 2026-12-30, all of step 27's parts together). G is the kernel's one lock, B a
+bucket's, H the heap's, Q the ready queue's, as above.
+
+| Rule | Where it holds |
+|---|---|
+| F1, BY_FRAME, NO_WINDOW | `words.mlx:127` `reach`: the word is read and written through the frame the walk found, which `waitWord` (137), `wakeWord` (209) and `requeueWord` (233) use after they have the bucket's lock; no lock is asked for between the walk and the last access. The way with G prepares the page first, and a page table goes only with its space (`memory.mlx:1573` `destroy`) |
+| F2, WORD_FIRST | `scheduler.mlx:970` `handHeld`, `:1096` `wordHand`: the word, then `Threads.end` |
+| F3, END_BY_SET, BY_ON | `scheduler.mlx:604` `endOne` (by `on`), `:625` `left`, `:648` `leaveEnded`, `:677` `settle` (by the loaded set), `:710` `terminate` (`lingers` is written, a full fence, then `settle` reads the set); a leaver's side: `:2888` `loadSpace`, `:2904` `leaveSpace` (out of the set by a locked instruction, then `:699` `owesEnd` reads `lingers`), `:2911` `settleOwed` with G, called by `trap.mlx:246` `finishWord` and `scheduler.mlx:2932` `switchFrom`; `process.mlx:622` `awaitLeft` where a process goes on in another space |
+| F4, IDLE_FIRST, ATOMIC_HALT, LOCKED_SETS | `scheduler.mlx:2932` `switchFrom`, `:3064` `idles`, `idlers.mlx:39` to `:95`; the halt is `sti; hlt` (`cpu.mlx`, `Cpu.wait`) |
+| F5, PASS_ON | `scheduler.mlx:2405` `wakeFor` where a thread was taken without G, `:2381` `kickIdle` on the way out of G; `changeEnded` where a change is over that held a queued thread |
+| F6 | an answer drops what it was told of the space it has loaded and marks no other tag: `flushes.mlx:118` `forget` |
+| F7, R5 | `thread.mlx:1201` `sleep`, `:1095` `yields` (called by `scheduler.mlx:2818` `exchange`): `on` goes in the hold of Q, after the last write to the record |
+| F8 (a), LEAVE_LAST | `memory.mlx:902` `swap`, the one function that writes CR3 with another space: the caller is in the new set (`:828` `activate`, `:846` `load`), CR3 (908 or `loadTables`), then out of the old set (917) |
+| ENTRY_FIRST | `smp.mlx:1723` `noteFlush` is called with the entries written (`process.mlx:714` `note`, from `endChange`, `narrowed` and the breaks), and begins with a full fence (1728) |
+| MARK_HOLDERS | `memory.mlx:997` `mark` goes through the holders (`HOLDERS`), whom `loadTables` enters (940) and nobody leaves |
+| MARK_THEN_SET | `smp.mlx:1729` marks, `:1730` reads the set; `mark`'s last step is a locked instruction (`memory.mlx:1025`) |
+| MARK_EVERY | `process.mlx:616` `reaches`: a change is noted, and so marked, wherever a tag may hold the space (`memory.mlx:976` `kept`), with an empty set too |
+| SET_THEN_MARK | `memory.mlx:836` and `:851` enter the set, `:953` takes the mark, both by locked instructions |
+| NO_ANSWER_IN_LOAD | `memory.mlx:902` `swap`, `:930` `loadTables` call nothing that waits or answers, with the interrupts off; the answer goes by `active` (`flushes.mlx:118`), written after CR3 (912) |
+| SERIAL_KEYS | `memory.mlx:795` `create` gives the number (799), never one twice; a slot (`:942`) and `active` name a space by it alone |
+| WAIT | `process.mlx:631` `reap` and `:657` `complete` let a frame go only where `smp.mlx:1754` `flushed` says that every processor asked has answered |
+| SPIN_ANSWERS | `spin.mlx:29` `wait`; `smp.mlx:463` `take` (493 in the loop, 525 once it has G), `:1629` `holdHere`, `:1816` `waitFlush`; `process.mlx:622` `awaitLeft`; `scheduler.mlx:3064` `idles` (3071) |
+| NO_WINDOW_ANSWER, BY_FRAME | `words.mlx:127` `reach` comes after the bucket's lock and before the last access; what is between asks for no lock |
+| OLD_WAY_LETS_GO | `words.mlx`: every way to `Way.OLD` leaves the bucket first |
+| F8 (b), KILL_ORDER, SWITCH_ORDER | `thread.mlx:1113` `finish` marks and reads `on` in one hold of Q; `scheduler.mlx:699` `owesEnd` is read after the switch's own hold of it |
+| L1 | `thread.mlx:1583` `dequeue` unlinks alone; `:1688` `relend`, `:1717` `serve`, `:1750` `inherit` place a holder anew with no bucket held; `scheduler.mlx:1052` `wakeOwned`, `:1069` `firstOut`, `:1086` `outEnds` |
+| L2 | `thread.mlx:1482` `due` lets H go before anything else is taken; `scheduler.mlx` `poll` reads the count and readies with no lock but G |
+| L3 | `thread.mlx`: `waits` and `worded` are locked adds |
+| L4 | `scheduler.mlx:945` `wakeHeld`, `:970` `handHeld`, `:1019` `requeueHeld` run under their caller's bucket |
+| R1 | `thread.mlx:1173` `arm` writes the key, then `ARMED`; `:1195` `win` is the only test; `scheduler.mlx:1213` `sendThread` and `:1242` `tell` ask it before the brief |
+| R2 | `thread.mlx:1482` `due`: the compare-exchange, then the place in the heap (it was the other way round: below); `scheduler.mlx` `canGo` is asked for no wait on a word |
+| R3 | `thread.mlx:1335` `mark`, `:1343` `unmark`, `:1350` `note`, `:1942` `confine`: under Q |
+| R4 | `thread.mlx:1972` `check` takes every B by index, then H, then Q |
+| R6 | `scheduler.mlx:2287` `scan`, `:2331` `runnableBeyond`, `:2461` `noteQuiet`, `:2110` `kickPinned`: their walk is one hold of Q, which goes before one of them readies |
+| R7 | `thread.mlx:1469` `soonest` under H |
+| R8 | `counters.mlx` `Each`: a word a processor |
+
+**The locks taken together**, on every path of the code: G then B, G then
+H, G then Q; B then B by index (`takeBoth`); B then H (`timeWord`, and
+`untime` in `wakeHeld` and `handHeld`); B then Q (`awaken`, `end`); H then
+Q (`clear`, `check`); and with any of them held, or none, the lock of what
+one processor is told to drop (`flushes.mlx:95` `holdAsked`), the last of
+all: it is taken by the one that changes a space (`tell`, with G) and by an
+answer, which is given in the waits for B, H and Q too. Under it a few
+words are copied and nothing is waited for; two of them are never held at
+once. Never G with a small lock held, and none twice.
+Interrupts are off at each of them: the kernel runs with them off but in
+`Cpu.wait`, which stands where no lock but G is held (`scheduler.mlx`'s
+`idles`, `trap.mlx`, `shell.mlx`, `power.mlx`, `virtio.mlx`), and an
+interrupt taken there (a tick, a wake, a flush, the drivers' of USB,
+network, sound, disk and the card) finds none held by its own processor.
+What can come while one is held is an NMI, which is noted without a lock, and a
+fault of the kernel's own, which ends the system.
+
+**All others still.** `holdOthers` is called with G and waits for the
+others, each of which finishes its call on a word first; none waits with
+a small lock for the one that calls. `stopAllBut` waits for no lock and
+no longer than a fifth of a second: one that spins for a small lock of
+the processor that stopped stands there with its interrupts off, and is
+counted as not stopped. The report of a crash takes no lock. The power
+goes off, and the machine starts again, by `stopOthers`, with G; the
+system has no sleep.
+
+**One processor.** The locks are always free as they are asked for, the
+idle set has one member, and nobody sends an interrupt: `kickIdle` and
+`wakeFor` find no other, the deadline's timer is this processor's own. No
+flush is asked: a change finds no other processor in a set, and only the
+marks remain, for the spaces the processor has left itself.
+
+**What is freed with a list** (part (1)): a pipe (`pipe.mlx:192`), a
+channel's two ends (`channel.mlx:251`), a socket (`net/sockets.mlx:178`),
+a process (`scheduler.mlx:429`) and a thread (`thread.mlx:1934`) end their
+list where the place becomes free (`ended`: whoever is in it goes and
+makes the call again). A sound output and the boot archive's store are
+never freed.
+
+### Faults the review found, and their tests
+
+- **A fault without the kernel's lock had no report.** The report asked
+  for the lock's holder to let go, and a page fault in a call on a word or
+  in the idle halt was taken for a program's. Every fault of the kernel's
+  own ends in `trap.mlx`'s `stop` now, with or without G; the first
+  processor reports, another's fault only stops it
+  (`tests/934_kernel_crash_without_lock_runtime.mlx`).
+- **An interrupt in the idle halt and a thread at the same moment.** The
+  processor took the thread and went, and what the interrupt had changed
+  (a key that means a signal, a polled wait) waited for the next slice's
+  end (`tests/934_kernel_idle_interrupt_runtime.mlx`).
+- **The deadline pass against the next wait** (R2, part (1)'s finding 3).
+  The pass took a thread's place out of the heap and then decided its
+  wait. A waker that had decided it first asks whether the thread is in
+  the heap with a look that takes no lock: it saw none, readied the
+  thread, and the thread's next wait was the one the pass ended, timed
+  out long before its time. It decides first now
+  (`tests/934_kernel_deadline_next_wait_runtime.mlx`: the real table by
+  two host threads). The models take the look and the step after it for
+  one.
+- **A stop beside a call that waits for the kernel.** A thread made by
+  such a call ran on in the stopped process; and where the call was a
+  `process_replace`, which ends the thread that took the stop, the one
+  left was made ready twice as the process went on, the second time when
+  another processor could have it already
+  (`tests/934_kernel_stop_and_create_runtime.mlx`). The first is older
+  than step 27; the second did no harm while only G gave out threads.
+- **A thread held for a change, and nobody told when it is over** (the
+  review of the parts together). A branch's child is in the queue before
+  the processors that run the parent's other threads have answered; on the
+  way out of G it is passed over, so no idle processor is woken and the
+  slices' ends are told that nothing waits. The change is over without G,
+  and only the first processor's next tick found the child, up to 10 ms
+  later. The parent's processor, which waits for that change, says it now
+  (`Scheduler.changeEnded`; `tests/934_kernel_held_child_runtime.mlx`). A
+  thread whose processor gave up its wait after a slice (`trap.mlx`'s
+  `held`) is still found by the tick alone. It is older than step 27, but a
+  word call used to look at the queue with G on its way out.
+
+The third and the first half of the fourth were found by 932 with eight
+processors in the place of four, on a host of four: one is then stopped
+anywhere, inside a few instructions too.
+
+### The parts together: loads and leaves beside a change
+
+Part (3) was built with every load and leave of a space under G; part (2)
+makes them without it. What the models have and what holds it is in the
+table above. Beside the models:
+
+- **The bar and the marks** (`memory.mlx:557` `bar`, `:853` the look at it,
+  `:564` `unbar`). Without tags a change may free at once after a look at
+  the set, which the models do not have; the bar closes the window between
+  that look and the writes. With tags `kept` is asked after the bar and the
+  set (`process.mlx:616`). A processor enters the holders before it leaves
+  the set (`memory.mlx:940`, `:917`), so none is missed between the two
+  looks.
+- **The paging-structure caches**, which the models leave out ("the last
+  level only"): tables are freed only with their space, at a moment when
+  no processor has it loaded, and what is left under a tag is used under
+  no other serial number (`memory.mlx:1573` `destroy`'s comment). 932 and
+  935 have processors that remember last-level tables.
+- **The slots' change counts**, which the models leave out too, are the
+  kernel's check of itself: `CHANGES` is counted before the marks and
+  after (`memory.mlx:1002`, `:1025`), so a load never takes a change that
+  is setting its marks for a missed one.
+- **The audit** of the loaded sets (`scheduler.mlx:2596` `loadedSets`)
+  judges a processor only where its count of switches (`memory.mlx:572`
+  `switchesOf`) was even before and has not moved since.
+
+Seen to fail with the rule taken out of the kernel: SMART-THREADS.md, step
+27, "What 932 shows of it", with those that 932 does not see (the bar
+once every space has a tag, and MARK_THEN_SET: 935 sees both).
+
+## After the gate: the look before the halt
+
+Model: `probes/g4/part6_look.mlx` (the twelfth of `run.sh`; exit 13). It
+came with the repair of a single pair of threads (SMART-THREADS.md, "A
+pair of threads", 2026-12-30), which is no part of gate G4: a new rule
+about who is told of a thread made ready, held the way the gate's were.
+
+**What it has.**
+
+- *The processor that looks* (actor 0), interrupts off: its thread slept
+  on a word and it found no other. It says it is on its way (the woken
+  set, a locked instruction: `idlers.mlx`'s `come`), then looks at the
+  queue under the queue's lock, again and again, until it has a thread or
+  the clock (actor 4) says its time is up, at any moment. It says it comes
+  no more; without a thread it looks once more. With a thread it reads
+  the queue's count and, where that is above the processors on their way,
+  claims an idle one and sends its interrupt (`Scheduler.wakeFor`).
+  Without one it goes the idle round.
+- *An idle processor* (actor 1), as `scheduler.mlx`'s `idles` has the
+  round today: into the idle set, a look at the queue, `sti; hlt` as one
+  step; woken, out of both sets, the first thread taken under the queue's
+  lock; with one the count and the wake as above, without one round again.
+- *Two wakes without the kernel's lock* (actors 2 and 3): the thread
+  queued under the queue's lock, then the queue's count read, then the
+  woken set; where more are queued than processors come, an idle one is
+  claimed and sent its interrupt.
+
+**What must hold**, where nothing can move any more: no thread queued
+while a processor runs none.
+
+| Run | States | Found |
+|---|---|---|
+| every rule | 25,870 | nothing |
+| PASS_ON off (with a thread taken it tells nobody of what is queued) | 299 | a lost wake |
+| AFTER_LEAVE off (it reads the count, then says it comes no more) | 328 | a lost wake |
+| IDLE_LOOK off (after a look in vain: into the idle set and to the halt, no look) | 531 | a lost wake |
+| AFTER_QUEUE off (a wake reads the count and the set, then queues) | 50 | a lost wake |
+| COMES off (it looks without saying so) | 25,672 | nothing |
+| LAST_LOOK off (no look after it said it comes no more) | 23,281 | nothing |
+| COMES and LAST_LOOK off | 23,047 | nothing |
+
+**Findings.**
+
+- *The word that the processor comes is no rule of safety.* Without it
+  nothing is lost; every wake then sends the idle processor an interrupt
+  for a thread that the processor which looks takes. It is there for
+  that: a pair of threads that hands a word to and fro sends no interrupt
+  at all.
+- *What the word costs is two orders* (PASS_ON, AFTER_LEAVE). A wake that
+  saw the processor coming left its thread to it. If that processor took
+  another thread, the one left is told by it, and the count it goes by
+  is read after it said it comes no more: read before, a wake between
+  the count and the word sees it coming, sends nobody, and the thread
+  stays queued beside a halted processor. `looksFor` has this order
+  (`smp.rest(id, false)`, then the count); tests/937 fails when the word
+  is not said before the count is read, and when the count's wake is
+  left out.
+- *A look in vain needs no rule of its own*: the way to the halt that
+  follows is the idle round, whose look at the queue comes after the
+  processor is in the idle set (part (5)'s IDLE_FIRST; here IDLE_LOOK),
+  and that look finds what a wake left to the processor. So the last look
+  in `looksFor`, after the word, is not needed for safety (LAST_LOOK
+  off finds nothing). It is kept: in the kernel the idle round's look is
+  made with the kernel's lock (`switchFrom`'s scan), and a thread that
+  came in the look's last moment is taken without it.
+
+**Bounds, and what is not covered.** One processor that looks, one that
+idles, two threads, two wakes; the looks and the idle round repeat as
+often as the states allow. Not covered: two processors that look at once
+(each is one more that comes, and takes or leaves as a woken one does:
+932 runs eight), a thread held to some processors (`kickPinned` is asked
+by `wakeFor` as before), a polled wait and a deadline (part (5), and
+933; a look ends at the soonest deadline: 937), the flush answered at
+each look (part (3)).
 
 ## What the owner sees at G4
 

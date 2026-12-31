@@ -1,0 +1,361 @@
+// divide: a division or a remainder by a constant becomes a
+// multiplication (design 4.2). `div` takes 14 to 40 cycles, the
+// multiplication and its shift 4.
+//
+// With x below 2^n and 2^sh = m * d - e, x * m >> sh is x / d for every
+// such x when e <= 2^(sh - n) (x * e / (d * 2^sh) stays below 1 / d, the
+// smallest step the quotient's fraction leaves). `magic` finds the
+// least such sh.
+//
+//   - x known below 2^n, n <= 32: one 64-bit multiplication, as long as
+//     m has at most 64 - n bits; the few divisors whose m has 33 add the
+//     high half to x and halve the sum, or, for an even divisor, begin
+//     with the shift that halves both;
+//   - x signed and within n + 1 bits, n <= 31: the same on the magnitude
+//     (the arithmetic shift rounds toward minus infinity: one is added
+//     for a negative x, which is x >> 63 subtracted);
+//   - any other x: the high half of the 128-bit product (mulhu, mulhs),
+//     only for the back end that selects them;
+//   - a remainder is x - q * d; one that is only compared with 0, of an
+//     odd d and an x below 2^32, is a multiplication by the inverse of d
+//     modulo 2^32: the multiples of d, and only they, land at or below
+//     (2^32 - 1) / d.
+//
+// Powers of two, 0, 1 and -1 are simplify's. A division whose divisor
+// is no constant stays. The pass runs late: before it, the ranges and
+// the equalities of a division are plain to see.
+const ir = @import("../ir.mlx")
+const ops = @import("../ops.mlx")
+const client = @import("../client.mlx")
+const simplify = @import("./simplify.mlx")
+
+const NONE32: u32 = 0xFFFFFFFF
+const ALL: u64 = 0xFFFFFFFFFFFFFFFF
+const MIN64: u64 = 0x8000000000000000
+const DEPTH: u32 = 6
+
+const Divide = struct {
+    f: *ir.Func
+    // The node the new ones go in front of, its block.
+    before: u32
+    block: u32
+}
+
+fn konst(d: *Divide, value: u64) -> u32 { return ir.constant(d.*.f, d.*.block, d.*.before, ops.T_I64, value) }
+
+fn make(d: *Divide, op: u16, a: u32, b: u32) -> u32 { return ir.add(d.*.f, d.*.block, d.*.before, op, ops.T_I64, a, b, NONE32) }
+
+fn shifted(d: *Divide, op: u16, a: u32, count: u32) -> u32 {
+    if count == 0 { return a }
+    return make(d, op, a, konst(d, @intCast(u64, count)))
+}
+
+// The bits a value below 2^64 takes.
+fn width(value: u64) -> u32 { return 64 - simplify.leadingZeros(value) }
+
+fn trailingZeros(value: u64) -> u32 { return width(value & (0 -% value)) - 1 }
+
+// The least sh (from n on) and its m = floor(2^sh / divisor) + 1 with
+// m * divisor - 2^sh <= 2^(sh - n); divisor is no power of two and has
+// at most n bits. n <= 32: sh ends at most at n + the divisor's bits.
+fn magic(divisor: u64, n: u32, m: *u64) -> u32 {
+    var sh = n
+    while sh < 63 {
+        const power = @intCast(u64, 1) << @intCast(u6, sh)
+        const q = power / divisor + 1
+        if q * divisor - power <= @intCast(u64, 1) << @intCast(u6, sh - n) {
+            m.* = q
+            return sh
+        }
+        sh += 1
+    }
+    const power = @intCast(u64, 1) << 63
+    m.* = power / divisor + 1
+    return 63
+}
+
+// x / divisor of an x below 2^n (n <= 32).
+fn small(d: *Divide, x: u32, divisor: u64, n: u32) -> u32 {
+    const most = simplify.lowMask(n)
+    if divisor > most { return konst(d, 0) }
+    // (At most once in it.)
+    if divisor > most / 2 {
+        const once = ir.add(d.*.f, d.*.block, d.*.before, ops.ICMP, ops.T_I64, x, konst(d, divisor), NONE32)
+        d.*.f.*.nodes[once].flags = ops.P_UGE
+        return once
+    }
+    var m: u64 = 0
+    const sh = magic(divisor, n, &m)
+    if width(m) + n <= 64 { return shifted(d, ops.SHR, make(d, ops.MUL, x, konst(d, m)), sh) }
+    const twos = trailingZeros(divisor)
+    if twos != 0 { return small(d, shifted(d, ops.SHR, x, twos), divisor >> @intCast(u6, twos), n - twos) }
+    // (n is 32 and m has 33 bits: x * m = x * 2^32 + x * low.)
+    const high = shifted(d, ops.SHR, make(d, ops.MUL, x, konst(d, m & 0xFFFFFFFF)), 32)
+    const half = shifted(d, ops.SHR, make(d, ops.SUB, x, high), 1)
+    return shifted(d, ops.SHR, make(d, ops.ADD, half, high), sh - 33)
+}
+
+// x / divisor of a signed x of at most n magnitude bits (n <= 31).
+fn smallSigned(d: *Divide, x: u32, divisor: u64, n: u32) -> u32 {
+    if divisor > @intCast(u64, 1) << @intCast(u6, n) { return konst(d, 0) }
+    var m: u64 = 0
+    const sh = magic(divisor, n, &m)
+    const product = make(d, ops.MUL, x, konst(d, m))
+    return make(d, ops.SUB, shifted(d, ops.SAR, product, sh), shifted(d, ops.SAR, x, 63))
+}
+
+// An unsigned x below 2^n, n > 32 (Hacker's Delight, 10-9: the 128-bit
+// quotients kept by doubling; `nc` is the greatest dividend that leaves
+// divisor - 1).
+fn wide(d: *Divide, x: u32, divisor: u64, n: u32) -> u32 {
+    const most = simplify.lowMask(n)
+    if divisor > most { return konst(d, 0) }
+    if divisor > MIN64 {
+        const once = ir.add(d.*.f, d.*.block, d.*.before, ops.ICMP, ops.T_I64, x, konst(d, divisor), NONE32)
+        d.*.f.*.nodes[once].flags = ops.P_UGE
+        return once
+    }
+    const nc = most - (most % divisor + 1) % divisor
+    var add = false
+    var p: u32 = 63
+    var q1 = MIN64 / nc
+    var r1 = MIN64 - q1 * nc
+    var q2 = (MIN64 - 1) / divisor
+    var r2 = (MIN64 - 1) - q2 * divisor
+    while true {
+        p += 1
+        if r1 >= nc - r1 {
+            q1 = q1 *% 2 +% 1
+            r1 = r1 *% 2 -% nc
+        } else {
+            q1 = q1 *% 2
+            r1 = r1 * 2
+        }
+        if r2 + 1 >= divisor - r2 {
+            if q2 >= MIN64 - 1 { add = true }
+            q2 = q2 *% 2 +% 1
+            r2 = r2 *% 2 +% 1 -% divisor
+        } else {
+            if q2 >= MIN64 { add = true }
+            q2 = q2 *% 2
+            r2 = r2 * 2 + 1
+        }
+        const delta = divisor - 1 - r2
+        if p >= 128 || q1 > delta || (q1 == delta && r1 != 0) { break }
+    }
+    const twos = trailingZeros(divisor)
+    if add && twos != 0 { return wide(d, shifted(d, ops.SHR, x, twos), divisor >> @intCast(u6, twos), n - twos) }
+    const high = make(d, ops.MULHU, x, konst(d, q2 +% 1))
+    if !add { return shifted(d, ops.SHR, high, p - 64) }
+    const half = shifted(d, ops.SHR, make(d, ops.SUB, x, high), 1)
+    return shifted(d, ops.SHR, make(d, ops.ADD, half, high), p - 65)
+}
+
+// Any signed x (Hacker's Delight, 10-1), a divisor from 3 to 2^63 - 1.
+fn wideSigned(d: *Divide, x: u32, divisor: u64) -> u32 {
+    const anc = MIN64 - 1 - MIN64 % divisor
+    var p: u32 = 63
+    var q1 = MIN64 / anc
+    var r1 = MIN64 - q1 * anc
+    var q2 = MIN64 / divisor
+    var r2 = MIN64 - q2 * divisor
+    while true {
+        p += 1
+        q1 = q1 *% 2
+        r1 = r1 * 2
+        if r1 >= anc {
+            q1 += 1
+            r1 -= anc
+        }
+        q2 = q2 *% 2
+        r2 = r2 * 2
+        if r2 >= divisor {
+            q2 += 1
+            r2 -= divisor
+        }
+        const delta = divisor - r2
+        if q1 > delta || (q1 == delta && r1 != 0) { break }
+    }
+    const m = q2 + 1
+    var high = make(d, ops.MULHS, x, konst(d, m))
+    if m >= MIN64 { high = make(d, ops.ADD, high, x) }
+    return make(d, ops.SUB, shifted(d, ops.SAR, high, p - 64), shifted(d, ops.SAR, x, 63))
+}
+
+// The bits an unsigned reading of x takes at most.
+fn unsignedWidth(f: *ir.Func, x: u32) -> u32 { return width(~simplify.knownZero(f, x, DEPTH)) }
+
+// The quotient, or NONE32 (nothing made).
+fn quotient(d: *Divide, x: u32, divisor: u64, signed: bool) -> u32 {
+    const f = d.*.f
+    const n = unsignedWidth(f, x)
+    const wide_product = f.*.session.*.config.backend == client.BACKEND_X86
+    if signed && n == 64 {
+        const magnitude = if divisor >= MIN64 { 0 -% divisor } else { divisor }
+        const bits = 64 - simplify.signBits(f, x, DEPTH)
+        if bits > 31 && !wide_product { return NONE32 }
+        const q = if bits <= 31 { smallSigned(d, x, magnitude, bits) } else { wideSigned(d, x, magnitude) }
+        if divisor >= MIN64 { return ir.add(f, d.*.block, d.*.before, ops.NEG, ops.T_I64, q, NONE32, NONE32) }
+        return q
+    }
+    if signed && divisor >= MIN64 {
+        const q = quotient(d, x, 0 -% divisor, false)
+        return if q == NONE32 { q } else { ir.add(f, d.*.block, d.*.before, ops.NEG, ops.T_I64, q, NONE32, NONE32) }
+    }
+    if n <= 32 { return small(d, x, divisor, n) }
+    return if wide_product { wide(d, x, divisor, n) } else { NONE32 }
+}
+
+fn divisorOf(f: *ir.Func, id: u32) -> u64 {
+    const b = ir.resolve(f, f.*.nodes[id].b)
+    if !simplify.isConst(f, b) { return 0 }
+    const divisor = ir.constBits(f, b)
+    const op = f.*.nodes[id].op
+    const magnitude = if (op == ops.SDIV || op == ops.SREM) && divisor >= MIN64 { 0 -% divisor } else { divisor }
+    return if magnitude < 3 || simplify.isPowerOfTwo(magnitude) { 0 } else { divisor }
+}
+
+// `r` is x % d, and what is asked is whether it is 0: a compare that
+// holds when it is (zero) or is not. NONE32: not of this form.
+fn isMultiple(d: *Divide, r: u32, zero: bool) -> u32 {
+    const f = d.*.f
+    const n = &f.*.nodes[r]
+    if n.*.op != ops.UREM && n.*.op != ops.SREM { return NONE32 }
+    const divisor = divisorOf(f, r)
+    const x = ir.resolve(f, n.*.a)
+    if divisor & 1 == 0 || divisor > 0xFFFFFFFF || unsignedWidth(f, x) > 32 { return NONE32 }
+    // (Newton: each step doubles the bits that are right, from 3.)
+    var inverse = divisor
+    var step: u32 = 0
+    while step < 4 {
+        inverse = inverse *% (2 -% divisor *% inverse)
+        step += 1
+    }
+    const product = make(d, ops.MUL, x, konst(d, inverse & 0xFFFFFFFF))
+    const low = ir.add(f, d.*.block, d.*.before, ops.ZEXT32, ops.T_I64, product, NONE32, NONE32)
+    const answer = ir.add(f, d.*.block, d.*.before, ops.ICMP, ops.T_I64, low, konst(d, 0xFFFFFFFF / divisor), NONE32)
+    f.*.nodes[answer].flags = if zero { ops.P_ULE } else { ops.P_UGT }
+    return answer
+}
+
+fn spend(f: *ir.Func, changes: *u32) -> void {
+    changes.* += 1
+    f.*.session.*.fuel -= 1
+    f.*.valid &= ~ir.A_USES
+}
+
+fn visit(d: *Divide, id: u32, readers: [*]u32, count: u32, changes: *u32) -> void {
+    const f = d.*.f
+    const op = f.*.nodes[id].op
+    d.*.before = id
+    d.*.block = f.*.nodes[id].block
+    f.*.currentSource = f.*.sources[id]
+    if op == ops.BRIF || op == ops.SELECT {
+        const r = ir.resolve(f, f.*.nodes[id].a)
+        if r >= count || readers[r] != 1 || f.*.nodes[r].ty != ops.T_I64 { return }
+        const answer = isMultiple(d, r, false)
+        if answer != NONE32 {
+            spend(f, changes)
+            f.*.nodes[id].a = answer
+        }
+        return
+    }
+    if op == ops.ICMP && (f.*.nodes[id].flags == ops.P_EQ || f.*.nodes[id].flags == ops.P_NE) {
+        const r = ir.resolve(f, f.*.nodes[id].a)
+        const other = ir.resolve(f, f.*.nodes[id].b)
+        if r >= count || readers[r] != 1 || !simplify.isConst(f, other) || ir.constBits(f, other) != 0 || f.*.nodes[r].ty != ops.T_I64 { return }
+        const answer = isMultiple(d, r, f.*.nodes[id].flags == ops.P_EQ)
+        if answer != NONE32 {
+            spend(f, changes)
+            ir.forward(f, id, answer)
+        }
+        return
+    }
+    if op != ops.SDIV && op != ops.SREM && op != ops.UDIV && op != ops.UREM { return }
+    if f.*.nodes[id].ty != ops.T_I64 || (id < count && readers[id] == 0) { return }
+    const divisor = divisorOf(f, id)
+    if divisor == 0 { return }
+    const x = ir.resolve(f, f.*.nodes[id].a)
+    const remainder = op == ops.SREM || op == ops.UREM
+    // (The remainder has the dividend's sign, whatever the divisor's.)
+    const by = if op == ops.SREM && divisor >= MIN64 { 0 -% divisor } else { divisor }
+    const q = quotient(d, x, by, op == ops.SDIV || op == ops.SREM)
+    if q == NONE32 { return }
+    spend(f, changes)
+    if remainder {
+        const whole = make(d, ops.MUL, q, konst(d, by))
+        ir.forward(f, id, make(d, ops.SUB, x, whole))
+    } else {
+        ir.forward(f, id, q)
+    }
+}
+
+// The number of rewrites.
+pub fn run(f: *ir.Func) -> u32 {
+    const s = f.*.session
+    var changes: u32 = 0
+    var any = false
+    const count = f.*.nodeCount
+    var readers: [*]u32 = undefined
+    unsafe { readers = @ptrCast([*]u32, ir.alloc(s, (@intCast(usize, count) + 1) * 4, 4)) }
+    var id: u32 = 0
+    while id < count {
+        readers[id] = 0
+        id += 1
+    }
+    var b: u32 = 0
+    while b < f.*.blockCount {
+        if f.*.blocks[b].flags & ir.B_DEAD == 0 {
+            var at = f.*.blocks[b].first
+            while at != NONE32 {
+                const op = f.*.nodes[at].op
+                if op == ops.SDIV || op == ops.SREM || op == ops.UDIV || op == ops.UREM { any = true }
+                const operands = ir.valueCount(f, at)
+                var k: u32 = 0
+                while k < operands {
+                    const v = ir.value(f, at, k)
+                    if v != NONE32 { readers[ir.resolve(f, v)] += 1 }
+                    k += 1
+                }
+                at = f.*.nodes[at].next
+            }
+        }
+        b += 1
+    }
+    if !any { return 0 }
+    const saved_source = f.*.currentSource
+    var divide: Divide = undefined
+    divide.f = f
+    // The questions first (a remainder only asked for 0 has no reader
+    // left then), then the divisions.
+    var round: u32 = 0
+    while round < 2 {
+        b = 0
+        while b < f.*.blockCount {
+            if f.*.blocks[b].flags & ir.B_DEAD == 0 {
+                var at = f.*.blocks[b].first
+                while at != NONE32 && s.*.fuel != 0 {
+                    const next = f.*.nodes[at].next
+                    const op = f.*.nodes[at].op
+                    const division = op == ops.SDIV || op == ops.SREM || op == ops.UDIV || op == ops.UREM
+                    if division == (round == 1) {
+                        const made = changes
+                        var asked: u32 = NONE32
+                        if !division && (op == ops.BRIF || op == ops.SELECT || op == ops.ICMP) { asked = ir.resolve(f, f.*.nodes[at].a) }
+                        visit(&divide, at, readers, count, &changes)
+                        if asked != NONE32 && changes != made { readers[asked] = 0 }
+                    }
+                    at = next
+                }
+            }
+            b += 1
+        }
+        round += 1
+    }
+    f.*.currentSource = saved_source
+    if changes != 0 {
+        ir.sweep(f)
+        f.*.valid &= ~ir.A_USES
+    }
+    return changes
+}

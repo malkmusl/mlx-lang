@@ -7,13 +7,36 @@
 #   - tools/mlxlibc_check.py: the same calls through ctypes into both
 #     libraries answer the same (strings, ctype, malloc, stdlib, unistd,
 #     signals, printf, stdio, time, pthread);
+#   - compiler/libc/tests/blocks.c: memcpy, strlen, strcmp, strstr and
+#     their like at the ends of pages, at every alignment and overlapping,
+#     with the processor's vectors and with those of 16 bytes;
+#   - compiler/libc/tests/heap.c: malloc and its family, from one thread
+#     and from several, across fork, and under the leak check;
+#   - compiler/libc/tests/sort.c: qsort, qsort_r and bsearch, every size of
+#     element, whatever the comparison answers, and without memory;
+#   - compiler/libc/tests/heapstress.c: threads that come and go, key
+#     destructors and children of fork beside each other for some seconds,
+#     every block filled with a pattern of its own and looked at again;
+#   - compiler/libc/tests/locks.c: mutexes, condition variables and
+#     read-write locks between threads and between processes, each destroyed
+#     the moment that is allowed, children of fork beside threads and from a
+#     signal's handler, keys, the environment, the clocks;
 #   - tools/libm_check.py: libm.so.6 (compiler/libc/libm.mlx, built next
 #     to it) answers as the system's libm does, bit for bit or within a
-#     few ulps;
+#     few ulps; compiler/libc/tests/math.c: the largest error of each
+#     function over some hundred thousand arguments is below its limit,
+#     and the exact ones give the system's bits, with FMA and without;
+#     tools/libm_tables.py: the tables are what it writes;
+#   - compiler/libc/tests/text.c: strtod, strtol and theirs, snprintf,
+#     gmtime_r and the calls on streams, a few million of them with random
+#     and with hard arguments, answer as glibc's to the last bit;
+#     tools/decimal_tables.py: the tables are what it writes;
 #   - tools/mlxlibc_check.c: a C program gcc links twice, against
 #     libmlxc.so (every libc symbol it uses binds there; glibc is left the
 #     program start alone) and against glibc alone; both runs print the
 #     same, to stdout and to stderr;
+#   - compiler/libc/tests/mutexcalls.c: mutexes nobody waits for make no
+#     system call, and the recursive ones tell the threads apart;
 #   - the library as dynamic loader: run alone it says what it is; the
 #     glibc-linked program run under it (`libmlxc.so.1 PROGRAM`, no glibc
 #     in the process) prints the same again, now with dlopen of an Mlx
@@ -63,7 +86,14 @@ echo "ok   libmlxc.so.1: $count symbols, soname, nothing needed"
 result=$(python3 -I tools/mlxlibc_check.py "$lib" 2>&1) || fail "ctypes: $(tail -5 <<< "$result")"
 libm_result=$(python3 -I tools/libm_check.py "$work/lib/libm.so.6" 2>&1) || fail "libm: $(tail -8 <<< "$libm_result")"
 echo "$libm_result"
+python3 -I tools/libm_tables.py --check || fail "libm's tables"
+gcc -O1 -fno-builtin -ffp-contract=off -Wall -Wextra compiler/libc/tests/math.c -o "$work/math" -lm -ldl 2> "$work/gcc.log" || fail "gcc: $(head -5 "$work/gcc.log")"
+"$work/math" "$work/lib/libm.so.6" || fail "libm: errors above their limits"
 echo "ok   ctypes: $(tail -1 <<< "$result") as glibc's"
+python3 -I tools/decimal_tables.py --check || fail "the powers of ten"
+gcc -O1 -fno-builtin -Wall -Wextra compiler/libc/tests/text.c -o "$work/text" -lm -ldl 2> "$work/gcc.log" || fail "gcc: $(head -5 "$work/gcc.log")"
+[[ ! -s "$work/gcc.log" ]] || fail "gcc warnings: $(head -5 "$work/gcc.log")"
+TMPDIR="$work" timeout 300 "$work/text" "$lib" 40000 || fail "numbers and text differ from glibc's"
 
 # The C program, on libmlxc and on glibc.
 gcc -O2 -Wall -Wextra -c tools/mlxlibc_check.c -o "$work/check.o" 2> "$work/gcc.log" || fail "gcc: $(head -5 "$work/gcc.log")"
@@ -106,6 +136,60 @@ cmp -s "$work/mainexit_mlx.out" "$work/mainexit_glibc.out" || fail "pthread_exit
 grep -q '^atexit handler$' "$work/mainexit_mlx.out" || fail "pthread_exit from main: the atexit handler did not run"
 echo "ok   pthread_exit from main: the last thread ends the process as exit(0), as on glibc"
 
+# Mutexes nobody waits for: no system call (a seccomp filter says which),
+# and threads told apart by their own ids, in the child of a fork as well
+# (compiler/libc/tests/mutexcalls.c, under the loader: there the thread's
+# block is mlxlibc's own).
+gcc -O2 -Wall -Wextra compiler/libc/tests/mutexcalls.c -o "$work/mutexcalls" -pthread 2> "$work/gcc.log" || fail "gcc: $(head -5 "$work/gcc.log")"
+[[ ! -s "$work/gcc.log" ]] || fail "gcc warnings: $(head -5 "$work/gcc.log")"
+timeout 60 "$work/mutexcalls" > "$work/mutexcalls_glibc.out" 2>&1 || fail "mutexes on glibc: $(tail -3 "$work/mutexcalls_glibc.out")"
+chmod +x "$lib"
+timeout 60 env -i "$lib" "$work/mutexcalls" > "$work/mutexcalls_mlx.out" 2>&1 || fail "mutexes: $(tail -3 "$work/mutexcalls_mlx.out")"
+cmp -s "$work/mutexcalls_glibc.out" "$work/mutexcalls_mlx.out" || fail "mutexes: libmlxc prints otherwise (glibc < > mlx): $(diff "$work/mutexcalls_glibc.out" "$work/mutexcalls_mlx.out" | to_end head -8)"
+echo "ok   mutexes: free ones are taken and given back with no system call, by the thread's own id"
+
+# Bytes and texts at page ends, at every alignment, overlapping
+# (compiler/libc/tests/blocks.c): on glibc, and under the loader with the
+# vectors the processor has and with the narrow ones every processor has.
+gcc -O1 -fno-builtin -Wall -Wextra compiler/libc/tests/blocks.c -o "$work/blocks" 2> "$work/gcc.log" || fail "gcc: $(head -5 "$work/gcc.log")"
+[[ ! -s "$work/gcc.log" ]] || fail "gcc warnings: $(head -5 "$work/gcc.log")"
+blocks=$(timeout 60 "$work/blocks" 2>&1) || fail "bytes and texts on glibc: $(tail -3 <<< "$blocks")"
+for vectors in 32 16; do
+    chmod +x "$lib"
+    blocks=$(timeout 60 env -i MLXLIBC_VECTORS=$vectors "$lib" "$work/blocks" 2>&1) || fail "bytes and texts, vectors of $vectors: $(tail -5 <<< "$blocks")"
+done
+echo "ok   bytes and texts: $blocks at page ends, alignments and overlaps, with wide and with narrow vectors"
+
+# malloc: what is written in a block stays while others come and go, on
+# several threads, across fork, and the memory goes back
+# (compiler/libc/tests/heap.c); the same with the heap watched.
+gcc -O1 -fno-builtin -Wall -Wextra compiler/libc/tests/heap.c -o "$work/heap" -lpthread 2> "$work/gcc.log" || fail "gcc: $(head -5 "$work/gcc.log")"
+[[ ! -s "$work/gcc.log" ]] || fail "gcc warnings: $(head -5 "$work/gcc.log")"
+heap=$(timeout 120 "$work/heap" 2>&1) || fail "malloc on glibc: $(tail -3 <<< "$heap")"
+for threads in 1 4 8; do
+    heap=$(timeout 120 env -i "$lib" "$work/heap" $threads 2>&1) || fail "malloc, $threads threads: $(tail -5 <<< "$heap")"
+done
+heap=$(XDG_STATE_HOME="$work/watched" MLX_LEAK_CHECK=1 timeout 240 "$lib" "$work/heap" 2 2>&1) || fail "malloc, watched: $(tail -5 <<< "$heap")"
+gcc -O1 -fno-builtin -Wall -Wextra compiler/libc/tests/sort.c -o "$work/sort" 2> "$work/gcc.log" || fail "gcc: $(head -5 "$work/gcc.log")"
+[[ ! -s "$work/gcc.log" ]] || fail "gcc warnings: $(head -5 "$work/gcc.log")"
+sort=$(timeout 120 "$work/sort" 2>&1) || fail "qsort on glibc: $(tail -3 <<< "$sort")"
+sort=$(timeout 120 env -i "$lib" "$work/sort" 2>&1) || fail "qsort: $(tail -5 <<< "$sort")"
+echo "$sort"
+gcc -O2 -fno-builtin -Wall -Wextra compiler/libc/tests/heapstress.c -o "$work/heapstress" -lpthread 2> "$work/gcc.log" || fail "gcc: $(head -5 "$work/gcc.log")"
+[[ ! -s "$work/gcc.log" ]] || fail "gcc warnings: $(head -5 "$work/gcc.log")"
+for threads in 2 7 16; do
+    heap=$(timeout 120 env -i "$lib" "$work/heapstress" 6 $threads 2>&1) || fail "malloc under $threads threads that come and go: $(tail -5 <<< "$heap")"
+done
+gcc -O1 -fno-builtin -Wall -Wextra compiler/libc/tests/locks.c -o "$work/locks" -lpthread 2> "$work/gcc.log" || fail "gcc: $(head -5 "$work/gcc.log")"
+[[ ! -s "$work/gcc.log" ]] || fail "gcc warnings: $(head -5 "$work/gcc.log")"
+locks=$(timeout 120 "$work/locks" 2>&1) || fail "locks on glibc: $(tail -3 <<< "$locks")"
+for _ in 1 2 3; do
+    locks=$(timeout 120 env -i "$lib" "$work/locks" 2>&1) || fail "locks: $(tail -3 <<< "$locks")"
+done
+echo "ok   $locks"
+echo "ok   malloc: blocks of every size and alignment keep their bytes, with 1, 4 and 8 threads, across fork, and watched, and under up to 16 that come and go; what a program does wrong with one is said"
+
+
 # The library as the dynamic loader. Run alone it introduces itself.
 chmod +x "$lib"
 banner=$("$lib" 2>&1) || fail "libmlxc.so.1 run alone exited $?"
@@ -138,6 +222,13 @@ gcc -O1 -Wall -Wextra compiler/libc/tests/lazy.c -o "$work/lazy" 2> "$work/gcc.l
 env -i "$lib" "$work/lazy" "$work/liblazy.so" > "$work/lazy_mlx.out" 2>&1 || fail "a lazy library that calls a function nobody has, under the loader: $(head -4 "$work/lazy_mlx.out")"
 cmp -s "$work/lazy_glibc.out" "$work/lazy_mlx.out" || fail "a lazy library prints otherwise (glibc < > loader): $(diff "$work/lazy_glibc.out" "$work/lazy_mlx.out" | to_end head -6)"
 echo "ok   loader: a library opened lazily that calls a function nobody has opens, and the rest of it runs"
+# strtold, which only the loader has (it returns on the x87 stack), and %La.
+gcc -O1 -fno-builtin -Wall -Wextra compiler/libc/tests/longs.c -o "$work/longs" 2> "$work/gcc.log" || fail "gcc: $(head -5 "$work/gcc.log")"
+[[ ! -s "$work/gcc.log" ]] || fail "gcc warnings: $(head -5 "$work/gcc.log")"
+"$work/longs" > "$work/longs_glibc.out" 2>&1 || fail "strtold on glibc: $(tail -3 "$work/longs_glibc.out")"
+env -i "$lib" "$work/longs" > "$work/longs_mlx.out" 2>&1 || fail "strtold under the loader: $(tail -4 "$work/longs_mlx.out")"
+cmp -s "$work/longs_glibc.out" "$work/longs_mlx.out" || fail "strtold reads otherwise (glibc < > loader): $(diff "$work/longs_glibc.out" "$work/longs_mlx.out" | to_end head -6)"
+echo "ok   strtold: $(wc -l < "$work/longs_mlx.out") long doubles from texts as glibc's, their errno, and %La"
 # The program with libmlxc as its interpreter runs on its own.
 gcc "$work/check.o" -o "$work/check_interp" -Wl,--dynamic-linker="$lib" -pthread
 readelf -l "$work/check_interp" | to_end grep -q "interpreter: $lib" || fail "the relinked program does not name libmlxc.so.1 as interpreter"

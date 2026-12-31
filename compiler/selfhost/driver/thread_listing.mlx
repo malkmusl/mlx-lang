@@ -1,0 +1,412 @@
+// `mlx4 --report=thread-reach FILE`: what the code of each task, each loop
+// body and each Safe Thread of the program comes to. Nothing is judged
+// (thread_report.mlx does that): these are the lists a person reads for
+// what no rule closes (docs/internals/threads/SMART-LANG.md 2.5), and
+// `mlx-codemap threads` shows them. A line each on stdout, its parts
+// between tabs, a place written PATH:LINE:
+//
+//   entry KIND PLACE FUNCTIONS
+//       KIND: task, each, thread, drop, result_drop or combine; how many
+//       functions it reaches. What follows, up to the next entry, is its.
+//   global CLASS NAME DECLARED PLACE FUNCTION
+//       a module-level variable it uses, where it is declared and the first
+//       use. CLASS: `written` (MLX-E7008), `unsafe` (one of the modules
+//       the compiler is built with, used inside `unsafe` alone), `shared`
+//       (a `@shared` place, a sealed value for all threads, or such a
+//       member of it), `threadlocal`, `unwritten` (a `var` nothing
+//       writes) or `constant`.
+//   unsafe PLACE FUNCTION
+//       an `unsafe { }` with code it reaches.
+//   extern WHERE NAME PLACE FUNCTION
+//       a foreign function it calls, and the first call. WHERE: `unsafe`,
+//       or `open` (MLX-E7012).
+//   type TYPE.FIELD PLACE FUNCTION
+//       a type that is not sealed and whose integer field becomes an
+//       address somewhere (--report=raw-wrappers), where a value of it or
+//       an address of one is used.
+//   index COUNT PLACE FUNCTION
+//       a function that takes an element or a range of a many-pointer, or
+//       steps one, outside `unsafe`: in how many places, and the first.
+//
+// A function is named by the source its instructions come from: of an
+// inline function's body the inline function, of a generic one's instances
+// the one declaration.
+const allocator_module = @import("../../../std/bootstrap/allocator.mlx")
+const io = @import("../../../std/bootstrap/io.mlx")
+const vector = @import("../../../std/bootstrap/vector.mlx")
+const diagnostic = @import("../diagnostic.mlx")
+const modules = @import("../modules.mlx")
+const types_module = @import("../types.mlx")
+const symbols_module = @import("../symbols.mlx")
+const symbol_module = @import("../sema/symbols/symbol.mlx")
+const type_names = @import("../sema/type_names.mlx")
+const unsafe_boundary = @import("../sema/unsafe_boundary.mlx")
+const thread_table = @import("../sema/thread_table.mlx")
+const lir = @import("../ir/lir.mlx")
+const thread_reach = @import("../ir/thread_reach.mlx")
+const raw_wrappers = @import("./raw_wrappers.mlx")
+
+const Vector = vector.Vector
+
+const CONSTANT: u8 = 1
+const UNWRITTEN: u8 = 2
+const THREAD_LOCAL: u8 = 3
+const SHARED: u8 = 4
+const TRUSTED: u8 = 5
+const WRITTEN: u8 = 6
+
+// Something an entry comes to, once: what it is (a variable, a place, a
+// function, a field), its first use, and how many there are.
+const Found = struct {
+    key: usize
+    class: u8
+    place: usize
+    count: usize
+}
+
+const Listing = struct {
+    program: *thread_reach.Program
+    loader: *modules.Loader
+    types: *types_module.Store
+    // Of each function its instructions, from the label to the next one.
+    first: [*]usize
+    end: [*]usize
+    fieldTypes: [*]usize
+    fieldSources: [*]usize
+    fieldCount: usize
+    // Whether the field's type is one, by the type's number, and its field.
+    typeField: [*]usize
+    typeCount: usize
+    globals: Vector
+    threadLocals: Vector
+    blocks: Vector
+    foreign: Vector
+    fields: Vector
+    steps: Vector
+}
+
+fn foundAt(list: *Vector, index: usize) -> *Found { unsafe { return @ptrCast(*Found, Vector.at(list.*, index)) } }
+
+fn find(list: *Vector, key: usize) -> usize {
+    var at: usize = 0
+    while at < list.*.length {
+        if foundAt(list, at).*.key == key { return at }
+        at += 1
+    }
+    return lir.NONE
+}
+
+fn note(list: *Vector, key: usize, class: u8, place: usize) -> void {
+    const at = find(list, key)
+    if at != lir.NONE {
+        const known = foundAt(list, at)
+        known.*.count += 1
+        if class > known.*.class {
+            known.*.class = class
+            known.*.place = place
+        }
+        return
+    }
+    const value = Found.{ .key = key, .class = class, .place = place, .count = 1 }
+    unsafe { const added = Vector.appendAt(list, @ptrCast([*]const u8, &value)) }
+}
+
+pub fn run(ir: *lir.Lir, types: *types_module.Store, symbols: *symbols_module.Store, loader: *modules.Loader, allocator: allocator_module.Allocator) -> void {
+    // (Before anything else: the fields are found in the whole program.)
+    const known = raw_wrappers.fields(ir, types, symbols, loader, allocator)
+    var program = thread_reach.read(ir, types, symbols, loader, allocator)
+    const words = (lir.symbolCount(ir) + 1) * 8
+    const type_count = types_module.count(types)
+    const first_memory = allocator.alloc(words, 8).?
+    const end_memory = allocator.alloc(words, 8).?
+    const type_memory = allocator.alloc((type_count + 1) * 8, 8).?
+    const size = @sizeOf(Found)
+    const alignment = @alignOf(Found)
+    var listing = Listing.{
+        .program = &program,
+        .loader = loader,
+        .types = types,
+        .first = unsafe { @ptrCast([*]usize, first_memory) },
+        .end = unsafe { @ptrCast([*]usize, end_memory) },
+        .fieldTypes = known.0,
+        .fieldSources = known.1,
+        .fieldCount = known.2,
+        .typeField = unsafe { @ptrCast([*]usize, type_memory) },
+        .typeCount = type_count,
+        .globals = Vector.init(allocator, size, alignment, 32),
+        .threadLocals = Vector.init(allocator, size, alignment, 8),
+        .blocks = Vector.init(allocator, size, alignment, 64),
+        .foreign = Vector.init(allocator, size, alignment, 8),
+        .fields = Vector.init(allocator, size, alignment, 8),
+        .steps = Vector.init(allocator, size, alignment, 64),
+    }
+    prepare(&listing, ir)
+    var at: usize = 0
+    while at < lir.threadEntryCount(ir) {
+        const entry = lir.threadEntryAt(ir, at)
+        at += 1
+        if entry.*.kind == lir.ENTRY_SCOPE { continue }
+        if entry.*.kind <= lir.ENTRY_THREAD && !thread_reach.lives(&program, entry.*.symbol) { continue }
+        thread_reach.follow(&program, entry)
+        gather(&listing, ir)
+        print(&listing, ir, symbols, entry)
+    }
+}
+
+fn prepare(listing: *Listing, ir: *lir.Lir) -> void {
+    var at: usize = 0
+    while at < lir.symbolCount(ir) {
+        listing.*.first[at] = 0
+        listing.*.end[at] = 0
+        at += 1
+    }
+    var function = lir.NONE
+    at = 0
+    while at < lir.instCount(ir) {
+        const inst = lir.instAt(ir, at)
+        if inst.*.opcode == lir.Opcode.label && inst.*.arg0 < lir.symbolCount(ir) {
+            if function != lir.NONE { listing.*.end[function] = at }
+            function = inst.*.arg0
+            listing.*.first[function] = at
+        }
+        at += 1
+    }
+    if function != lir.NONE { listing.*.end[function] = at }
+    at = 0
+    while at < listing.*.typeCount {
+        listing.*.typeField[at] = lir.NONE
+        at += 1
+    }
+    at = listing.*.fieldCount
+    while at > 0 {
+        at -= 1
+        if listing.*.fieldTypes[at] < listing.*.typeCount { listing.*.typeField[listing.*.fieldTypes[at]] = at }
+    }
+}
+
+// What the functions of the pass followed last come to.
+fn gather(listing: *Listing, ir: *lir.Lir) -> void {
+    const program = listing.*.program
+    listing.*.globals.length = 0
+    listing.*.threadLocals.length = 0
+    listing.*.blocks.length = 0
+    listing.*.foreign.length = 0
+    listing.*.fields.length = 0
+    listing.*.steps.length = 0
+    var index: usize = 0
+    while index < program.*.reached {
+        const symbol = thread_reach.reachedAt(program, index)
+        index += 1
+        const function = thread_reach.functionAt(program, symbol)
+        var at = function.*.firstAccess
+        while at < function.*.firstAccess + function.*.accessCount {
+            const used = thread_reach.accessAt(program, at)
+            at += 1
+            if lir.getGlobal(ir, used.*.global).symbolIndex == lir.NONE { continue }
+            note(&listing.*.globals, used.*.global, classOf(program, used), lir.sourceOf(ir, used.*.at))
+        }
+        at = function.*.firstEdge
+        while at < function.*.firstEdge + function.*.edgeCount {
+            const edge = thread_reach.edgeAt(program, at)
+            at += 1
+            const callee = thread_reach.foreignBehind(program, edge)
+            if callee != lir.NONE { note(&listing.*.foreign, callee, if thread_reach.insideUnsafe(program, edge.*.at) { TRUSTED } else { WRITTEN }, lir.sourceOf(ir, edge.*.at)) }
+        }
+        instructions(listing, ir, listing.*.first[symbol], listing.*.end[symbol])
+    }
+}
+
+fn classOf(program: *thread_reach.Program, used: *const thread_reach.Access) -> u8 {
+    if thread_reach.unguarded(program, used) != lir.NONE { return WRITTEN }
+    const variable = thread_reach.variableAt(program, used.*.global)
+    const symbol = symbols_module.symbolAt(program.*.symbols, lir.getGlobal(program.*.ir, used.*.global).symbolIndex)
+    if symbol.*.flags & symbol_module.FLAG_CONSTANT != 0 { return CONSTANT }
+    if variable.*.free { return SHARED }
+    return if variable.*.written { TRUSTED } else { UNWRITTEN }
+}
+
+fn instructions(listing: *Listing, ir: *lir.Lir, first: usize, end: usize) -> void {
+    var step = firstStep(ir, first)
+    // (Most instructions of a function stand where the one before does.)
+    var last_block = lir.NONE
+    var last_field = lir.NONE
+    var at = first
+    while at < end {
+        const inst = lir.instAt(ir, at)
+        const source = lir.sourceOf(ir, at)
+        if source != lir.NONE && inst.*.opcode != lir.Opcode.dead {
+            const module = source >> 32
+            const text = modules.moduleSource(listing.*.loader, module)
+            const block = unsafe_boundary.unsafeAt(text, source & 4294967295)
+            if block != thread_table.NONE {
+                const place = (module << 32) | block
+                if place != last_block { note(&listing.*.blocks, place, TRUSTED, place) }
+                last_block = place
+            }
+            if inst.*.opcode == lir.Opcode.tls_address { note(&listing.*.threadLocals, inst.*.arg0, THREAD_LOCAL, source) }
+            const field = fieldOf(listing, inst.*.typeId)
+            if field != lir.NONE && field != last_field {
+                note(&listing.*.fields, field, TRUSTED, source)
+                last_field = field
+            }
+            if step < ir.*.threads.*.steps.length && stepAt(ir, step) == at && block == thread_table.NONE {
+                const named = unsafe_boundary.functionAt(text, source & 4294967295)
+                note(&listing.*.steps, (module << 32) | named.1, TRUSTED, source)
+            }
+        }
+        while step < ir.*.threads.*.steps.length && stepAt(ir, step) <= at { step += 1 }
+        at += 1
+    }
+}
+
+fn stepAt(ir: *lir.Lir, index: usize) -> usize { unsafe { return @ptrCast(*usize, Vector.at(ir.*.threads.*.steps, index)).* } }
+
+// The first step of a many-pointer from the instruction `at` on.
+fn firstStep(ir: *lir.Lir, at: usize) -> usize {
+    var low: usize = 0
+    var high = ir.*.threads.*.steps.length
+    while low < high {
+        const middle = low + (high - low) / 2
+        if stepAt(ir, middle) < at { low = middle + 1 } else { high = middle }
+    }
+    return low
+}
+
+// The listed field of the type, or of what an address of the type leads
+// to; NONE without one.
+fn fieldOf(listing: *Listing, type_id: usize) -> usize {
+    if type_id == 0 || type_id >= listing.*.typeCount { return lir.NONE }
+    if listing.*.typeField[type_id] != lir.NONE { return listing.*.typeField[type_id] }
+    const value = types_module.get(listing.*.types, type_id)
+    if value.*.kind != types_module.Kind.pointer && value.*.kind != types_module.Kind.many_pointer { return lir.NONE }
+    return if value.*.lhs < listing.*.typeCount { listing.*.typeField[value.*.lhs] } else { lir.NONE }
+}
+
+// ---------------------------------------------------------------------------
+// The lines
+
+fn writePlace(listing: *Listing, place: usize) -> void {
+    const out = io.stdout()
+    if place == lir.NONE {
+        io.writeAll(out, "\t-\t-")
+        return
+    }
+    const source = modules.moduleSource(listing.*.loader, place >> 32)
+    io.writeAll(out, "\t")
+    writeAt(listing, place)
+    const named = unsafe_boundary.functionAt(source, place & 4294967295)
+    io.writeAll(out, "\t")
+    io.writeAll(out, if named.0 { source[named.1..named.1 + named.2] } else { "-" })
+}
+
+fn writeAt(listing: *Listing, place: usize) -> void {
+    const out = io.stdout()
+    if place == lir.NONE {
+        io.writeAll(out, "-")
+        return
+    }
+    io.writeAll(out, modules.modulePath(listing.*.loader, place >> 32))
+    io.writeAll(out, ":")
+    io.writeUnsigned(out, diagnostic.locate(modules.moduleSource(listing.*.loader, place >> 32), place & 4294967295).0)
+}
+
+fn className(class: u8) -> []const u8 {
+    if class == CONSTANT { return "constant" }
+    if class == UNWRITTEN { return "unwritten" }
+    if class == THREAD_LOCAL { return "threadlocal" }
+    if class == SHARED { return "shared" }
+    return if class == TRUSTED { "unsafe" } else { "written" }
+}
+
+fn kindName(kind: u8) -> []const u8 {
+    if kind == lir.ENTRY_EACH { return "each" }
+    if kind == lir.ENTRY_THREAD { return "thread" }
+    if kind == lir.ENTRY_DROP { return "drop" }
+    if kind == lir.ENTRY_RESULT_DROP { return "result_drop" }
+    return if kind == lir.ENTRY_COMBINE { "combine" } else { "task" }
+}
+
+fn print(listing: *Listing, ir: *lir.Lir, symbols: *symbols_module.Store, entry: *const lir.ThreadEntry) -> void {
+    const out = io.stdout()
+    const program = listing.*.program
+    io.writeAll(out, "entry\t")
+    io.writeAll(out, kindName(entry.*.kind))
+    io.writeAll(out, "\t")
+    writeAt(listing, entry.*.source)
+    io.writeAll(out, "\t")
+    io.writeUnsigned(out, program.*.reached)
+    io.writeAll(out, "\n")
+    var at: usize = 0
+    while at < listing.*.globals.length {
+        const found = foundAt(&listing.*.globals, at)
+        at += 1
+        const symbol = symbols_module.symbolAt(symbols, lir.getGlobal(ir, found.*.key).symbolIndex)
+        io.writeAll(out, "global\t")
+        io.writeAll(out, className(found.*.class))
+        io.writeAll(out, "\t")
+        unsafe { io.writeAll(out, symbol.*.namePointer[0..symbol.*.nameLength]) }
+        io.writeAll(out, "\t")
+        writeAt(listing, thread_reach.declaredAt(program, found.*.key))
+        writePlace(listing, found.*.place)
+        io.writeAll(out, "\n")
+    }
+    at = 0
+    while at < listing.*.threadLocals.length {
+        const found = foundAt(&listing.*.threadLocals, at)
+        at += 1
+        io.writeAll(out, "global\tthreadlocal\t")
+        io.writeAll(out, diagnostic.nameAt(modules.moduleSource(listing.*.loader, found.*.place >> 32), found.*.place & 4294967295))
+        io.writeAll(out, "\t-")
+        writePlace(listing, found.*.place)
+        io.writeAll(out, "\n")
+    }
+    at = 0
+    while at < listing.*.blocks.length {
+        io.writeAll(out, "unsafe")
+        writePlace(listing, foundAt(&listing.*.blocks, at).*.place)
+        io.writeAll(out, "\n")
+        at += 1
+    }
+    at = 0
+    while at < listing.*.foreign.length {
+        const found = foundAt(&listing.*.foreign, at)
+        const symbol = lir.getSymbol(ir, found.*.key)
+        at += 1
+        io.writeAll(out, if found.*.class == TRUSTED { "extern\tunsafe\t" } else { "extern\topen\t" })
+        unsafe { io.writeAll(out, symbol.pointer[0..symbol.length]) }
+        writePlace(listing, found.*.place)
+        io.writeAll(out, "\n")
+    }
+    at = 0
+    while at < listing.*.fields.length {
+        const found = foundAt(&listing.*.fields, at)
+        at += 1
+        var text: [200]u8 = undefined
+        var length: usize = 0
+        const type_id = listing.*.fieldTypes[found.*.key]
+        unsafe { type_names.write(listing.*.types, symbols, type_id, @ptrCast([*]u8, &text), &length, 200) }
+        // (Each field of the type that becomes one.)
+        var field: usize = 0
+        while field < listing.*.fieldCount {
+            if listing.*.fieldTypes[field] == type_id {
+                const place = listing.*.fieldSources[field]
+                io.writeAll(out, "type\t")
+                io.writeAll(out, text[0..length])
+                io.writeAll(out, ".")
+                io.writeAll(out, diagnostic.nameAt(modules.moduleSource(listing.*.loader, place >> 32), place & 4294967295))
+                writePlace(listing, found.*.place)
+                io.writeAll(out, "\n")
+            }
+            field += 1
+        }
+    }
+    at = 0
+    while at < listing.*.steps.length {
+        const found = foundAt(&listing.*.steps, at)
+        at += 1
+        io.writeAll(out, "index\t")
+        io.writeUnsigned(out, found.*.count)
+        writePlace(listing, found.*.place)
+        io.writeAll(out, "\n")
+    }
+}

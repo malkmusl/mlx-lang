@@ -1,0 +1,641 @@
+// The way back: a Func as LIR again, for the old back end. This is the
+// fast back end's first way to machine code (MLX_FX_BACKEND=lir): what
+// the importer and the passes make is measured and tested through the
+// register allocation and the emitter that exist, before the new ones
+// do.
+//
+// Blocks go out in reverse postorder (a definition's instruction comes
+// before every reader's, which the old back end's slots need). A phi is
+// a slot of the frame: read once where its block begins, written at the
+// end of every predecessor (on a block of its own where the predecessor
+// has other ways out). The reads at the block's head are values of
+// their own, so the writes of one edge never disturb what another phi
+// of the block still reads. `select` is a diamond, `switch` a chain of
+// compares. What has no form in the LIR refuses the whole function
+// (`run` says false; the function goes the old way).
+const ir = @import("./ir.mlx")
+const ops = @import("./ops.mlx")
+const cfg = @import("./cfg.mlx")
+const client = @import("./client.mlx")
+const importer = @import("./import_lir.mlx")
+const lir = @import("../../ir/lir.mlx")
+const vector = @import("../../../../std/bootstrap/vector.mlx")
+
+const NONE32: u32 = 0xFFFFFFFF
+
+const Exp = struct {
+    f: *ir.Func
+    s: *ir.Session
+    l: *lir.Lir
+    insts: [*]lir.Inst
+    sources: [*]usize
+    count: usize
+    capacity: usize
+    extras: [*]usize
+    extraCount: usize
+    extraCap: usize
+    // Per node: its LIR value (NONE32: none).
+    out: [*]u32
+    // Per object: its alloca.
+    slots: [*]u32
+    // Per phi (by node): its slot.
+    labels: u32
+    ok: bool
+    source: usize
+    tI64: usize
+    tU64: usize
+    tF32: usize
+    tF64: usize
+    // The op the export stopped at.
+    stopped: u16
+}
+
+fn put(e: *Exp, inst: lir.Inst) -> u32 {
+    if e.*.count == e.*.capacity {
+        const larger = e.*.capacity * 2
+        unsafe {
+            e.*.insts = @ptrCast([*]lir.Inst, ir.grow(e.*.s, @ptrCast([*]u8, e.*.insts), e.*.capacity * @sizeOf(lir.Inst), larger * @sizeOf(lir.Inst), 8))
+            e.*.sources = @ptrCast([*]usize, ir.grow(e.*.s, @ptrCast([*]u8, e.*.sources), e.*.capacity * 8, larger * 8, 8))
+        }
+        e.*.capacity = larger
+    }
+    e.*.insts[e.*.count] = inst
+    e.*.sources[e.*.count] = e.*.source
+    e.*.count += 1
+    return @intCast(u32, e.*.count - 1)
+}
+
+fn extra(e: *Exp, value: usize) -> void {
+    if e.*.extraCount == e.*.extraCap {
+        const larger = e.*.extraCap * 2
+        unsafe { e.*.extras = @ptrCast([*]usize, ir.grow(e.*.s, @ptrCast([*]u8, e.*.extras), e.*.extraCap * 8, larger * 8, 8)) }
+        e.*.extraCap = larger
+    }
+    e.*.extras[e.*.extraCount] = value
+    e.*.extraCount += 1
+}
+
+fn make(e: *Exp, opcode: lir.Opcode, type_id: usize, a: usize, b: usize, c: usize) -> u32 {
+    var inst = lir.initInst(opcode, type_id)
+    inst.arg0 = a
+    inst.arg1 = b
+    inst.arg2 = c
+    return put(e, inst)
+}
+
+fn stop(e: *Exp, op: u16) -> void {
+    if e.*.ok { e.*.stopped = op }
+    e.*.ok = false
+}
+
+fn typeOfTy(e: *Exp, ty: u8) -> usize {
+    if ty == ops.T_F32 { return e.*.tF32 }
+    if ty == ops.T_F64 { return e.*.tF64 }
+    return e.*.tI64
+}
+
+fn origin(e: *Exp, id: u32, fallback: usize) -> usize {
+    const o = e.*.f.*.origins[id]
+    return if o == NONE32 { fallback } else { @intCast(usize, o) }
+}
+
+// The LIR value of a node's operand.
+fn value(e: *Exp, id: u32) -> usize {
+    if id == NONE32 {
+        stop(e, 0)
+        return lir.NONE
+    }
+    const at = e.*.out[ir.resolve(e.*.f, id)]
+    if at == NONE32 {
+        stop(e, e.*.f.*.nodes[ir.resolve(e.*.f, id)].op)
+        return lir.NONE
+    }
+    return @intCast(usize, at)
+}
+
+fn constant(e: *Exp, bits: u64) -> usize {
+    return @intCast(usize, make(e, lir.Opcode.const_i, e.*.tI64, @intCast(usize, bits), lir.NONE, lir.NONE))
+}
+
+fn label(e: *Exp, id: u32) -> void {
+    var inst = lir.initInst(lir.Opcode.label, lir.NONE)
+    inst.arg1 = @intCast(usize, id)
+    const at = put(e, inst)
+}
+
+fn isSlot(e: *Exp, base: u32) -> bool {
+    const n = &e.*.f.*.nodes[ir.resolve(e.*.f, base)]
+    return n.*.op == ops.OADDR && n.*.b == 0 && e.*.f.*.objects[n.*.a].flags & ir.O_FRAME == 0
+}
+
+// base + index * scale + disp as a LIR address.
+fn address(e: *Exp, id: u32) -> usize {
+    const f = e.*.f
+    const n = &f.*.nodes[id]
+    const m = &f.*.mems[n.*.aux]
+    var at = value(e, n.*.a)
+    const indexed = (n.*.op == ops.LOAD || n.*.op == ops.STORE) && n.*.b != NONE32
+    if indexed { at = @intCast(usize, make(e, lir.Opcode.gep, e.*.tU64, at, value(e, n.*.b), @intCast(usize, 1) << @intCast(u6, m.*.scale))) }
+    if m.*.disp != 0 { at = @intCast(usize, make(e, lir.Opcode.gep, e.*.tU64, at, constant(e, @bitCast(u64, @intCast(i64, m.*.disp))), 1)) }
+    return at
+}
+
+// A function symbol's number among the LIR's symbols. One that came
+// with an inlined body has none yet: found by its name, or added.
+fn symbolIndex(e: *Exp, id: u32) -> usize {
+    const sym = &e.*.f.*.syms[id]
+    if sym.*.lir == NONE32 {
+        const found = lir.findSymbol(e.*.l, sym.*.name, @intCast(usize, sym.*.length))
+        sym.*.lir = @intCast(u32, if found.0 { found.1 } else { lir.addSymbol(e.*.l, sym.*.name, @intCast(usize, sym.*.length)) })
+    }
+    return @intCast(usize, sym.*.lir)
+}
+
+fn binary(e: *Exp, opcode: lir.Opcode, type_id: usize, n: *ir.Node) -> u32 {
+    const left = value(e, n.*.a)
+    return make(e, opcode, type_id, left, value(e, n.*.b), lir.NONE)
+}
+
+fn order(m: *ir.Mem) -> usize { return @intCast(usize, m.*.flags >> ir.M_ORDER_SHIFT) }
+
+fn node(e: *Exp, id: u32) -> void {
+    const f = e.*.f
+    const n = &f.*.nodes[id]
+    const op = n.*.op
+    var made: u32 = NONE32
+    // (Where it came from: the instruction's own source again.)
+    e.*.source = if f.*.sources[id] == NONE32 || @intCast(usize, f.*.sources[id]) >= lir.instCount(e.*.l) { lir.NONE } else { lir.sourceOf(e.*.l, @intCast(usize, f.*.sources[id])) }
+    if n.*.ty == ops.T_I32 || n.*.ty == ops.T_V128 || n.*.ty == ops.T_V256 {
+        stop(e, op)
+        return
+    }
+    if op == ops.CONST {
+        made = make(e, lir.Opcode.const_i, typeOfTy(e, n.*.ty), @intCast(usize, ir.constBits(f, id)), lir.NONE, lir.NONE)
+    } else if op == ops.GADDR {
+        const sym = &f.*.syms[n.*.a]
+        if sym.*.kind == ir.SYM_FUNC {
+            made = make(e, lir.Opcode.func_sym, e.*.tU64, symbolIndex(e, n.*.a), lir.NONE, lir.NONE)
+        } else {
+            var inst = lir.initInst(lir.Opcode.external_value, sym.*.typeId)
+            inst.flags = sym.*.lirFlags
+            inst.arg0 = sym.*.client
+            inst.arg1 = e.*.extraCount
+            inst.arg2 = 0
+            made = put(e, inst)
+        }
+        if n.*.b != 0 { made = make(e, lir.Opcode.gep, e.*.tU64, @intCast(usize, made), constant(e, @bitCast(u64, @intCast(i64, @bitCast(i32, n.*.b)))), 1) }
+    } else if op == ops.OADDR {
+        const object = &f.*.objects[n.*.a]
+        if object.*.flags & ir.O_FRAME != 0 {
+            made = make(e, lir.Opcode.frame_local, e.*.tU64, @intCast(usize, @bitCast(u64, object.*.fixed)), @intCast(usize, object.*.lirBytes), if object.*.lirAlign == NONE32 { lir.NONE } else { @intCast(usize, object.*.lirAlign) })
+        } else {
+            made = e.*.slots[n.*.a]
+            if made == NONE32 { stop(e, op) }
+        }
+        if n.*.b != 0 { made = make(e, lir.Opcode.gep, e.*.tU64, @intCast(usize, made), constant(e, @bitCast(u64, @intCast(i64, @bitCast(i32, n.*.b)))), 1) }
+    } else if op == ops.ADD {
+        if n.*.flags & importer.ADD_ADDRESS != 0 {
+            const offset = &f.*.nodes[ir.resolve(f, n.*.b)]
+            const base = value(e, n.*.a)
+            if offset.*.op == ops.SHL && f.*.nodes[ir.resolve(f, offset.*.b)].op == ops.CONST && ir.constBits(f, ir.resolve(f, offset.*.b)) < 31 {
+                made = make(e, lir.Opcode.gep, e.*.tU64, base, value(e, offset.*.a), @intCast(usize, 1) << @intCast(u6, ir.constBits(f, ir.resolve(f, offset.*.b))))
+            } else if offset.*.op == ops.MUL && f.*.nodes[ir.resolve(f, offset.*.b)].op == ops.CONST && ir.constBits(f, ir.resolve(f, offset.*.b)) < 0x7FFFFFFF && ir.constBits(f, ir.resolve(f, offset.*.b)) != 0 {
+                made = make(e, lir.Opcode.gep, e.*.tU64, base, value(e, offset.*.a), @intCast(usize, ir.constBits(f, ir.resolve(f, offset.*.b))))
+            } else {
+                made = make(e, lir.Opcode.gep, e.*.tU64, base, value(e, n.*.b), 1)
+            }
+        } else {
+            made = binary(e, lir.Opcode.add, e.*.tI64, n)
+        }
+    } else if op == ops.SUB {
+        made = binary(e, lir.Opcode.sub, e.*.tI64, n)
+    } else if op == ops.MUL {
+        made = binary(e, lir.Opcode.mul, e.*.tI64, n)
+    } else if op == ops.AND {
+        made = binary(e, lir.Opcode.bit_and, e.*.tI64, n)
+    } else if op == ops.OR {
+        made = binary(e, lir.Opcode.bit_or, e.*.tI64, n)
+    } else if op == ops.XOR {
+        made = binary(e, lir.Opcode.bit_xor, e.*.tI64, n)
+    } else if op == ops.SHL {
+        made = binary(e, lir.Opcode.shl, e.*.tI64, n)
+    } else if op == ops.SHR {
+        made = binary(e, lir.Opcode.shr, e.*.tU64, n)
+    } else if op == ops.SAR {
+        made = binary(e, lir.Opcode.shr, e.*.tI64, n)
+    } else if op == ops.SDIV {
+        made = binary(e, lir.Opcode.div, e.*.tI64, n)
+    } else if op == ops.SREM {
+        made = binary(e, lir.Opcode.rem, e.*.tI64, n)
+    } else if op == ops.UDIV {
+        made = binary(e, lir.Opcode.udiv, e.*.tU64, n)
+    } else if op == ops.UREM {
+        made = binary(e, lir.Opcode.urem, e.*.tU64, n)
+    } else if op == ops.NEG {
+        const zero = constant(e, 0)
+        made = make(e, lir.Opcode.sub, e.*.tI64, zero, value(e, n.*.a), lir.NONE)
+    } else if op == ops.NOT {
+        const ones = constant(e, 0xFFFFFFFFFFFFFFFF)
+        made = make(e, lir.Opcode.bit_xor, e.*.tI64, value(e, n.*.a), ones, lir.NONE)
+    } else if op == ops.SEXT8 || op == ops.SEXT16 || op == ops.SEXT32 || op == ops.ZEXT8 || op == ops.ZEXT16 || op == ops.ZEXT32 {
+        const bits: usize = if op == ops.SEXT8 || op == ops.ZEXT8 { 8 } else if op == ops.SEXT16 || op == ops.ZEXT16 { 16 } else { 32 }
+        const signed = op == ops.SEXT8 || op == ops.SEXT16 || op == ops.SEXT32
+        made = make(e, lir.Opcode.extend, e.*.tI64, value(e, n.*.a), bits, if signed { 1 } else { 0 })
+    } else if op == ops.ICMP {
+        const left = value(e, n.*.a)
+        made = make(e, lir.Opcode.icmp, e.*.tI64, @intCast(usize, n.*.flags), left, value(e, n.*.b))
+    } else if op == ops.FCMP {
+        const left = value(e, n.*.a)
+        // (The type of the result, as the front end's: the width is the
+        // left operand's.)
+        made = make(e, lir.Opcode.fcmp, e.*.tI64, @intCast(usize, n.*.flags), left, value(e, n.*.b))
+    } else if op == ops.FADD {
+        made = binary(e, lir.Opcode.add, typeOfTy(e, n.*.ty), n)
+    } else if op == ops.FSUB {
+        made = binary(e, lir.Opcode.sub, typeOfTy(e, n.*.ty), n)
+    } else if op == ops.FMUL {
+        made = binary(e, lir.Opcode.mul, typeOfTy(e, n.*.ty), n)
+    } else if op == ops.FDIV {
+        made = binary(e, lir.Opcode.div, typeOfTy(e, n.*.ty), n)
+    } else if op == ops.FSQRT {
+        made = make(e, lir.Opcode.sqrt, typeOfTy(e, n.*.ty), value(e, n.*.a), lir.NONE, lir.NONE)
+    } else if op == ops.FROUND {
+        made = make(e, lir.Opcode.round_float, typeOfTy(e, n.*.ty), value(e, n.*.a), @intCast(usize, n.*.flags), lir.NONE)
+    } else if op == ops.ITOF || op == ops.UTOF {
+        made = make(e, lir.Opcode.cast, typeOfTy(e, n.*.ty), value(e, n.*.a), if op == ops.UTOF { e.*.tU64 } else { e.*.tI64 }, lir.NONE)
+    } else if op == ops.FTOI || op == ops.FTOU {
+        made = make(e, lir.Opcode.cast, if op == ops.FTOU { e.*.tU64 } else { e.*.tI64 }, value(e, n.*.a), typeOfTy(e, f.*.nodes[ir.resolve(f, n.*.a)].ty), lir.NONE)
+    } else if op == ops.FEXT {
+        made = make(e, lir.Opcode.cast, e.*.tF64, value(e, n.*.a), e.*.tF32, lir.NONE)
+    } else if op == ops.FTRUNC {
+        made = make(e, lir.Opcode.cast, e.*.tF32, value(e, n.*.a), e.*.tF64, lir.NONE)
+    } else if op == ops.BITCAST {
+        made = make(e, lir.Opcode.bitcast, typeOfTy(e, n.*.ty), value(e, n.*.a), lir.NONE, lir.NONE)
+        // (Here an f32's word has its bits and zeros above them; the
+        // LIR's has whatever the register had there: a double's bits
+        // after a conversion.)
+        if n.*.ty == ops.T_I64 && f.*.nodes[ir.resolve(f, n.*.a)].ty == ops.T_F32 { made = make(e, lir.Opcode.extend, e.*.tI64, @intCast(usize, made), 32, 0) }
+    } else if op == ops.POPCNT {
+        made = make(e, lir.Opcode.popcount, e.*.tI64, value(e, n.*.a), 64, lir.NONE)
+    } else if op == ops.SELECT {
+        // slot = b; if a { slot = c' }: the value is the slot's.
+        const slot = make(e, lir.Opcode.alloca, typeOfTy(e, n.*.ty), lir.NONE, lir.NONE, lir.NONE)
+        const condition = value(e, n.*.a)
+        const yes = value(e, n.*.b)
+        const no = value(e, n.*.c)
+        const first = make(e, lir.Opcode.store, lir.NONE, @intCast(usize, slot), no, lir.NONE)
+        const taken = e.*.labels
+        const joined = e.*.labels + 1
+        e.*.labels += 2
+        const branch = make(e, lir.Opcode.condbr, lir.NONE, condition, @intCast(usize, taken), @intCast(usize, joined))
+        label(e, taken)
+        const second = make(e, lir.Opcode.store, lir.NONE, @intCast(usize, slot), yes, lir.NONE)
+        const jump = make(e, lir.Opcode.br, lir.NONE, @intCast(usize, joined), lir.NONE, lir.NONE)
+        label(e, joined)
+        made = make(e, lir.Opcode.load, typeOfTy(e, n.*.ty), @intCast(usize, slot), lir.NONE, 0)
+    } else if op == ops.LOAD {
+        const m = &f.*.mems[n.*.aux]
+        const whole = n.*.b == NONE32 && m.*.disp == 0 && isSlot(e, n.*.a) && (m.*.bytes == 8 || n.*.ty == ops.T_F32)
+        const at = address(e, id)
+        var type_id = typeOfTy(e, n.*.ty)
+        if n.*.ty == ops.T_I64 && m.*.flags & ir.M_SIGNED == 0 { type_id = e.*.tU64 }
+        made = make(e, lir.Opcode.load, type_id, at, if whole { lir.NONE } else { @intCast(usize, m.*.bytes) }, if m.*.flags & ir.M_SIGNED != 0 { 1 } else { 0 })
+    } else if op == ops.STORE {
+        const m = &f.*.mems[n.*.aux]
+        const whole = n.*.b == NONE32 && m.*.disp == 0 && isSlot(e, n.*.a) && (m.*.bytes == 8 || f.*.nodes[ir.resolve(f, n.*.c)].ty == ops.T_F32)
+        const at = address(e, id)
+        const stored = make(e, lir.Opcode.store, lir.NONE, at, value(e, n.*.c), if whole { lir.NONE } else { @intCast(usize, m.*.bytes) })
+    } else if op == ops.MEMCPY {
+        const to = value(e, n.*.a)
+        const copied = make(e, lir.Opcode.mem_copy, lir.NONE, to, value(e, n.*.b), @intCast(usize, n.*.c))
+    } else if op == ops.MEMZERO {
+        const word = e.*.s.*.client.memzeroWord(e.*.s.*.client.context, @intCast(usize, n.*.c))
+        if word == 0 { stop(e, op) }
+        const to = value(e, n.*.a)
+        var inst = lir.initInst(lir.Opcode.external, e.*.tU64)
+        inst.arg0 = word
+        inst.arg1 = e.*.extraCount
+        inst.arg2 = 1
+        extra(e, to)
+        const cleared = put(e, inst)
+    } else if op == ops.ALOAD {
+        const m = &f.*.mems[n.*.aux]
+        made = make(e, lir.Opcode.atomic_load, if m.*.flags & ir.M_SIGNED != 0 { e.*.tI64 } else { e.*.tU64 }, address(e, id), @intCast(usize, m.*.bytes), (if m.*.flags & ir.M_SIGNED != 0 { 1 } else { 0 }) | (order(m) << 4))
+    } else if op == ops.ASTORE {
+        const m = &f.*.mems[n.*.aux]
+        const at = address(e, id)
+        const stored = make(e, lir.Opcode.atomic_store, lir.NONE, at, value(e, n.*.c), @intCast(usize, m.*.bytes) | (order(m) << 8))
+    } else if op == ops.ARMW {
+        const m = &f.*.mems[n.*.aux]
+        const at = address(e, id)
+        made = make(e, lir.Opcode.atomic_rmw, if m.*.flags & ir.M_SIGNED != 0 { e.*.tI64 } else { e.*.tU64 }, at, value(e, n.*.c), @intCast(usize, m.*.bytes) | (@intCast(usize, n.*.flags) << 8) | (order(m) << 16) | ((if m.*.flags & ir.M_SIGNED != 0 { 1 } else { 0 }) << 24))
+    } else if op == ops.ACMPXCHG {
+        if f.*.origins[id] == NONE32 || f.*.mems[n.*.aux].disp != 0 {
+            stop(e, op)
+            return
+        }
+        var inst = lir.initInst(lir.Opcode.cmpxchg, @intCast(usize, f.*.origins[id]))
+        inst.flags = n.*.flags
+        inst.arg0 = value(e, n.*.a)
+        inst.arg1 = value(e, n.*.b)
+        inst.arg2 = value(e, n.*.c)
+        made = put(e, inst)
+    } else if op == ops.FENCE {
+        const fence = make(e, lir.Opcode.fence, lir.NONE, @intCast(usize, n.*.a), lir.NONE, lir.NONE)
+    } else if op == ops.CALL {
+        const record = &f.*.calls[n.*.aux]
+        var inst = lir.initInst(if record.*.sym == NONE32 { lir.Opcode.call } else { lir.Opcode.direct_call }, record.*.typeId)
+        inst.flags = record.*.lirFlags
+        if record.*.lirFlags & lir.FLAG_C_CALL == 0 {
+            // (A call a pass made.)
+            inst.flags = if record.*.flags & ir.C_VARIADIC_AL != 0 { lir.FLAG_C_CALL } else { lir.FLAG_C_CALL | lir.FLAG_FIXED_ARGUMENTS }
+            if record.*.ret1 != 0 { stop(e, op) }
+            inst.typeId = if n.*.ty == ops.T_NONE { lir.NONE } else { typeOfTy(e, n.*.ty) }
+        }
+        if record.*.sym != NONE32 && f.*.syms[record.*.sym].kind != ir.SYM_FUNC { stop(e, op) }
+        if record.*.sym == NONE32 { inst.arg0 = value(e, n.*.a) } else if e.*.ok { inst.arg0 = symbolIndex(e, record.*.sym) }
+        // (The arguments' values first: one may need an instruction.)
+        var k: u32 = 0
+        while k < record.*.argCount {
+            const checked = value(e, f.*.lists[record.*.args + k])
+            k += 1
+        }
+        inst.arg1 = e.*.extraCount
+        inst.arg2 = @intCast(usize, record.*.argCount)
+        k = 0
+        while k < record.*.argCount {
+            extra(e, value(e, f.*.lists[record.*.args + k]))
+            k += 1
+        }
+        made = put(e, inst)
+    } else if op == ops.PROJ {
+        made = make(e, lir.Opcode.tuple_element, origin(e, id, typeOfTy(e, n.*.ty)), value(e, n.*.a), @intCast(usize, n.*.b), lir.NONE)
+    } else if op == ops.KEEPALIVE {
+        const kept = make(e, lir.Opcode.keep_alive, lir.NONE, value(e, n.*.a), lir.NONE, lir.NONE)
+    } else if op == ops.OPAQUE && f.*.lists[n.*.aux + 5] == 2 {
+        // (The importer's opaque_value.)
+        const head = n.*.aux
+        var inst = lir.initInst(lir.Opcode.opaque_value, @intCast(usize, f.*.lists[head + 3]) | (@intCast(usize, f.*.lists[head + 4]) << 32))
+        inst.flags = @intCast(u8, f.*.lists[head + 6] & 255)
+        inst.arg0 = value(e, f.*.lists[head + ir.OPAQUE_HEAD])
+        made = put(e, inst)
+    } else if op == ops.OPAQUE {
+        const head = n.*.aux
+        var inst = lir.initInst(if f.*.lists[head + 5] == 1 { lir.Opcode.external_value } else { lir.Opcode.external }, @intCast(usize, f.*.lists[head + 3]) | (@intCast(usize, f.*.lists[head + 4]) << 32))
+        inst.flags = @intCast(u8, f.*.lists[head + 6] & 255)
+        inst.arg0 = @intCast(usize, f.*.lists[head + 1]) | (@intCast(usize, f.*.lists[head + 2]) << 32)
+        inst.arg1 = e.*.extraCount
+        inst.arg2 = @intCast(usize, f.*.lists[head])
+        var k: u32 = 0
+        while k < f.*.lists[head] {
+            extra(e, value(e, f.*.lists[head + ir.OPAQUE_HEAD + k]))
+            k += 1
+        }
+        made = put(e, inst)
+    } else if op == ops.OBJLIVE || op == ops.OBJDEAD || op == ops.PARAM || op == ops.PHI {
+        return
+    } else {
+        stop(e, op)
+        return
+    }
+    if n.*.ty != ops.T_NONE { e.*.out[id] = made }
+}
+
+// The stores of the phis of `to` for its edge from (from, index).
+fn edgeStores(e: *Exp, from: u32, index: u32, to: u32) -> void {
+    const f = e.*.f
+    const k = ir.findPred(f, to, from, index)
+    var at = f.*.blocks[to].first
+    while at != NONE32 && f.*.nodes[at].op == ops.PHI {
+        const stored = make(e, lir.Opcode.store, lir.NONE, @intCast(usize, e.*.out[at] - 0), value(e, ir.phiArg(f, at, k)), lir.NONE)
+        // (out[phi] is its load; the slot stands right before that in
+        // phiSlots: the alloca's index is kept in the phi's Node.c.)
+        e.*.insts[stored].arg0 = @intCast(usize, f.*.nodes[at].c)
+        at = f.*.nodes[at].next
+    }
+}
+
+fn hasPhi(f: *ir.Func, b: u32) -> bool {
+    const first = f.*.blocks[b].first
+    return first != NONE32 && f.*.nodes[first].op == ops.PHI
+}
+
+// Where the edge (from, index) lands: the target's label, or a block of
+// its own that holds the phis' stores.
+fn target(e: *Exp, from: u32, index: u32, pending: [*]u32, count: *u32) -> usize {
+    const f = e.*.f
+    const to = ir.succ(f, from, index)
+    if !hasPhi(f, to) { return @intCast(usize, to) }
+    const edge = e.*.labels
+    e.*.labels += 1
+    pending[count.* * 3] = edge
+    pending[count.* * 3 + 1] = index
+    pending[count.* * 3 + 2] = to
+    count.* += 1
+    return @intCast(usize, edge)
+}
+
+fn terminator(e: *Exp, b: u32) -> void {
+    const f = e.*.f
+    const id = f.*.blocks[b].last
+    const n = &f.*.nodes[id]
+    // (Not given back at the end: the LIR's own arrays may have grown
+    // behind it.)
+    var pending: [*]u32 = undefined
+    var count: u32 = 0
+    unsafe { pending = @ptrCast([*]u32, ir.alloc(e.*.s, (@intCast(usize, ir.succCount(f, b)) + 1) * 12, 4)) }
+    if n.*.op == ops.BR {
+        // (The only way out: the stores stand before the jump.)
+        if hasPhi(f, n.*.a) { edgeStores(e, b, 0, n.*.a) }
+        const jump = make(e, lir.Opcode.br, lir.NONE, @intCast(usize, n.*.a), lir.NONE, lir.NONE)
+    } else if n.*.op == ops.BRIF {
+        const condition = value(e, n.*.a)
+        const yes = target(e, b, 0, pending, &count)
+        const no = target(e, b, 1, pending, &count)
+        const jump = make(e, lir.Opcode.condbr, lir.NONE, condition, yes, no)
+    } else if n.*.op == ops.SWITCH {
+        const selector = value(e, n.*.a)
+        const entries = f.*.lists[n.*.aux]
+        var k: u32 = 0
+        while k < entries {
+            const equal = make(e, lir.Opcode.icmp, e.*.tI64, 0, selector, constant(e, @intCast(u64, k)))
+            const next = e.*.labels
+            e.*.labels += 1
+            const jump = make(e, lir.Opcode.condbr, lir.NONE, @intCast(usize, equal), target(e, b, k + 1, pending, &count), @intCast(usize, next))
+            label(e, next)
+            k += 1
+        }
+        const jump = make(e, lir.Opcode.br, lir.NONE, target(e, b, 0, pending, &count), lir.NONE, lir.NONE)
+    } else if n.*.op == ops.RET {
+        var inst = lir.initInst(lir.Opcode.ret, lir.NONE)
+        inst.flags = n.*.flags
+        if n.*.a != NONE32 {
+            const first = value(e, n.*.a)
+            if n.*.b != NONE32 {
+                if f.*.origins[id] == NONE32 { stop(e, n.*.op) }
+                const second = value(e, n.*.b)
+                var tuple = lir.initInst(lir.Opcode.tuple_literal, @intCast(usize, f.*.origins[id]))
+                tuple.arg0 = e.*.extraCount
+                tuple.arg1 = 2
+                extra(e, first)
+                extra(e, second)
+                inst.arg0 = @intCast(usize, put(e, tuple))
+                inst.typeId = @intCast(usize, f.*.origins[id])
+            } else {
+                inst.arg0 = first
+                inst.typeId = origin(e, id, typeOfTy(e, f.*.nodes[ir.resolve(f, n.*.a)].ty))
+            }
+            if f.*.origins[id] == NONE32 { inst.flags = lir.FLAG_C_CALL }
+        }
+        const returned = put(e, inst)
+    } else if n.*.op == ops.TRAP {
+        if n.*.flags == 1 {
+            var inst = lir.initInst(lir.Opcode.external, lir.NONE)
+            inst.arg0 = @intCast(usize, n.*.b) | (@intCast(usize, n.*.c) << 32)
+            inst.arg1 = e.*.extraCount
+            inst.arg2 = 0
+            const trap = put(e, inst)
+        } else {
+            const trap = make(e, lir.Opcode.unreachable_inst, lir.NONE, if n.*.a == 0 { lir.NONE } else { @intCast(usize, n.*.a) }, lir.NONE, lir.NONE)
+        }
+    } else {
+        stop(e, n.*.op)
+    }
+    var k: u32 = 0
+    while k < count {
+        label(e, pending[k * 3])
+        edgeStores(e, b, pending[k * 3 + 1], pending[k * 3 + 2])
+        const jump = make(e, lir.Opcode.br, lir.NONE, @intCast(usize, pending[k * 3 + 2]), lir.NONE, lir.NONE)
+        k += 1
+    }
+}
+
+// The function into its LIR (input.lir: its instructions and operand
+// words are replaced; the symbols and everything else stay). False:
+// something has no LIR form, the LIR is as it was (Session.refusedOpcode
+// holds the fx op). block_count: the labels' numbers are below it.
+pub fn run(f: *ir.Func, input: *const client.FunctionInput, block_count: *usize) -> bool {
+    const s = f.*.session
+    const l = input.*.lir
+    var exp: Exp = undefined
+    const e = &exp
+    e.*.f = f
+    e.*.s = s
+    e.*.l = l
+    e.*.ok = true
+    e.*.stopped = 0
+    e.*.count = 0
+    e.*.extraCount = 0
+    e.*.source = lir.NONE
+    e.*.capacity = @intCast(usize, f.*.nodeCount) + 64
+    e.*.extraCap = 64
+    e.*.labels = f.*.blockCount
+    const c = &s.*.client
+    e.*.tI64 = c.*.typeOf(c.*.context, client.TK_I64)
+    e.*.tU64 = c.*.typeOf(c.*.context, client.TK_U64)
+    e.*.tF32 = c.*.typeOf(c.*.context, client.TK_F32)
+    e.*.tF64 = c.*.typeOf(c.*.context, client.TK_F64)
+    unsafe {
+        e.*.insts = @ptrCast([*]lir.Inst, ir.alloc(s, e.*.capacity * @sizeOf(lir.Inst), 8))
+        e.*.sources = @ptrCast([*]usize, ir.alloc(s, e.*.capacity * 8, 8))
+        e.*.extras = @ptrCast([*]usize, ir.alloc(s, e.*.extraCap * 8, 8))
+        e.*.out = @ptrCast([*]u32, ir.alloc(s, (@intCast(usize, f.*.nodeCount) + 1) * 4, 4))
+        e.*.slots = @ptrCast([*]u32, ir.alloc(s, (@intCast(usize, f.*.objectCount) + 1) * 4, 4))
+    }
+    var k: u32 = 0
+    while k < f.*.nodeCount {
+        e.*.out[k] = NONE32
+        k += 1
+    }
+    f.*.valid &= ~ir.A_RPO
+    cfg.rpo(f)
+    // The function's label, the entry's, the slots, the parameters.
+    var head = lir.initInst(lir.Opcode.label, f.*.retType)
+    head.flags = f.*.lirLabelFlags
+    if f.*.name == NONE32 || f.*.syms[f.*.name].kind != ir.SYM_FUNC { return false }
+    head.arg0 = @intCast(usize, f.*.syms[f.*.name].lir)
+    const first = put(e, head)
+    label(e, f.*.entry)
+    var o: u32 = 0
+    while o < f.*.objectCount {
+        e.*.slots[o] = NONE32
+        o += 1
+    }
+    var r: u32 = 0
+    while r < f.*.rpoCount {
+        var at = f.*.blocks[f.*.rpoOrder[r]].first
+        while at != NONE32 {
+            const n = &f.*.nodes[at]
+            if n.*.op == ops.OADDR && f.*.objects[n.*.a].flags & ir.O_FRAME == 0 && e.*.slots[n.*.a] == NONE32 {
+                const object = &f.*.objects[n.*.a]
+                // (A slot of the frame is one word; a larger object a
+                // pass made has no LIR form.)
+                if object.*.bytes != 8 { stop(e, n.*.op) }
+                e.*.slots[n.*.a] = make(e, lir.Opcode.alloca, if object.*.lirAlign == NONE32 { e.*.tI64 } else { @intCast(usize, object.*.lirAlign) }, lir.NONE, lir.NONE, lir.NONE)
+            } else if n.*.op == ops.PHI {
+                n.*.c = make(e, lir.Opcode.alloca, typeOfTy(e, n.*.ty), lir.NONE, lir.NONE, lir.NONE)
+            }
+            at = n.*.next
+        }
+        r += 1
+    }
+    k = 0
+    while k < f.*.paramCount {
+        const id = f.*.lists[f.*.params + k]
+        const n = &f.*.nodes[id]
+        e.*.out[id] = make(e, lir.Opcode.param, origin(e, id, typeOfTy(e, n.*.ty)), lir.NONE, lir.NONE, lir.NONE)
+        k += 1
+    }
+    r = 0
+    while r < f.*.rpoCount && e.*.ok {
+        const b = f.*.rpoOrder[r]
+        if b != f.*.entry { label(e, b) }
+        e.*.source = lir.NONE
+        var at = f.*.blocks[b].first
+        // A phi's value: its slot read where the block begins.
+        while at != NONE32 && f.*.nodes[at].op == ops.PHI {
+            e.*.out[at] = make(e, lir.Opcode.load, typeOfTy(e, f.*.nodes[at].ty), @intCast(usize, f.*.nodes[at].c), lir.NONE, 0)
+            at = f.*.nodes[at].next
+        }
+        while at != NONE32 && at != f.*.blocks[b].last && e.*.ok {
+            node(e, at)
+            at = f.*.nodes[at].next
+        }
+        if e.*.ok { terminator(e, b) }
+        r += 1
+    }
+    // (The phis' Node.c was only this export's.)
+    r = 0
+    while r < f.*.rpoCount {
+        var at = f.*.blocks[f.*.rpoOrder[r]].first
+        while at != NONE32 && f.*.nodes[at].op == ops.PHI {
+            f.*.nodes[at].c = NONE32
+            at = f.*.nodes[at].next
+        }
+        r += 1
+    }
+    if !e.*.ok {
+        s.*.refusedOpcode = @intCast(u32, e.*.stopped)
+        return false
+    }
+    // The LIR's instructions and operand words replaced.
+    const saved = lir.setSource(l, lir.NONE)
+    l.*.instructions.*.length = 0
+    l.*.sources.*.length = 0
+    l.*.codeOffsets.*.length = 0
+    l.*.extraData.*.length = 0
+    var i: usize = 0
+    while i < e.*.extraCount {
+        const added = lir.addExtra(l, e.*.extras[i])
+        i += 1
+    }
+    i = 0
+    while i < e.*.count {
+        const before = lir.setSource(l, e.*.sources[i])
+        const added = lir.addInst(l, e.*.insts[i])
+        i += 1
+    }
+    const restored = lir.setSource(l, saved)
+    block_count.* = @intCast(usize, e.*.labels)
+    return true
+}

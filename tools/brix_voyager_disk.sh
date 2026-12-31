@@ -8,8 +8,8 @@
 #   voyager/lib/      the libraries it names by soname, found through its
 #                     run path $ORIGIN/lib (mlx-out/lib/brix: libmlxunicode,
 #                     libmlxz, libmlxxml2, libmlxsqlite3, libmlxharfbuzz,
-#                     libmlxfreetype, libmlxwebport, libmlxvulkan,
-#                     libvoyager, libm; libc.so.6 is the image's loader,
+#                     libmlxfreetype, libmlxwebport, libmlxpixels,
+#                     libmlxvulkan, libvoyager, libm; libc.so.6 is the image's loader,
 #                     /system/programs/libmlxc.so.1, itself)
 #   voyager/share/mlx-unicode/cldr.dat
 #                     mlx-unicode's locale data (20 MB: CLDR's formats of
@@ -95,7 +95,7 @@ libraries=mlx-out/lib/brix
 brixbin=mlx-out/bin/brix
 cldr=mlx-out/share/mlx-unicode/cldr.dat
 # What Voyager needs: its NEEDED entries but libc.so.6 (the loader).
-sonames=(libmlxunicode.so.1 libmlxz.so.1 libmlxxml2.so.2 libmlxsqlite3.so.0 libmlxharfbuzz.so.0 libmlxfreetype.so.6 libmlxwebport.so libmlxvulkan.so.1 libvoyager.so libm.so.6)
+sonames=(libmlxunicode.so.1 libmlxz.so.1 libmlxxml2.so.2 libmlxsqlite3.so.0 libmlxharfbuzz.so.0 libmlxfreetype.so.6 libmlxwebport.so libmlxpixels.so libmlxvulkan.so.1 libvoyager.so libm.so.6)
 for file in "$programs/voyager" "${sonames[@]/#/$libraries/}" "$cldr" mlx-out/bin/brix-image mlx-out/bin/brixfs "$brixbin/kernel" "$brixbin/flux" "$brixbin/wget" "$brixbin/tar" "$brixbin/coreutils/sha256sum"; do
     [[ -f $file ]] || { echo "FAIL $file is missing (./mlx build brix brix-libraries unicode-cldr-data webkit-brix-voyager)" >&2; exit 1; }
 done

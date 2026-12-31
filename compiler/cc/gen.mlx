@@ -14,6 +14,7 @@ const tokens = @import("./tokens.mlx")
 const eval = @import("./eval.mlx")
 const interp = @import("./interp.mlx")
 const x86 = @import("./x86.mlx")
+const parts = @import("./parts.mlx")
 const genstmt = @import("./genstmt.mlx")
 const program = @import("./program.mlx")
 const extended = @import("./extended.mlx")
@@ -457,16 +458,22 @@ pub fn noteFunctionUsed(o: usize) -> void {
     }
 }
 
-// A vtable or VTT the code being made or a table placed refers to: placed
-// by genFunctions (with what it refers to).
-pub fn noteTableUsed(o: usize) -> void {
-    const d = ast.obj(o).*.definition
-    const t = if d != 0 { d } else { o }
-    if !ast.obj(t).*.reached {
-        ast.obj(t).*.reached = true
-        ast.obj(o).*.reached = true
-        if ast.obj(t).*.isDefinition && !ast.obj(t).*.placed { lateFunctions = true }
+// Something made or placed refers to the global `o`, a function or a
+// variable: made or placed too. (The place of a label, `&&label`, is in
+// the function that holds it.)
+pub fn noteUsed(o: usize) -> void {
+    if ast.obj(o).*.isFunction {
+        noteFunctionUsed(o)
+    } else if ast.obj(o).*.labelAddress == 0 {
+        parts.use(o)
     }
+}
+
+// Assembly refers to the name `name`: the definition here it stands for,
+// if there is one.
+pub fn noteNameUsed(name: u32) -> void {
+    const d = if name != 0 { parts.definitionOf(name) } else { 0 }
+    if d != 0 { noteUsed(d) }
 }
 
 // rax = the address of the global object `o`: its definition in the
@@ -476,6 +483,7 @@ pub fn globalAddress(r: u8, given: usize) -> void {
     const o = ast.functionTarget(given)
     const d = ast.obj(o).*.definition
     if ast.obj(o).*.isThreadLocal || (d != 0 && ast.obj(d).*.isThreadLocal) {
+        parts.use(o)
         x86.threadLocalAddress(r, o)
         return
     }
@@ -490,7 +498,7 @@ pub fn globalAddress(r: u8, given: usize) -> void {
         }
         return
     }
-    if ast.obj(o).*.isTable || (d != 0 && ast.obj(d).*.isTable) { noteTableUsed(o) }
+    parts.use(o)
     // (A weak one, an inline variable or a static of an inline function,
     // by its name: the linker keeps one copy for every file.)
     if d != 0 && ast.obj(d).*.placed && !ast.obj(d).*.isWeak {
@@ -501,16 +509,15 @@ pub fn globalAddress(r: u8, given: usize) -> void {
     x86.symbolAddress(r, base.nameAddress(name), base.nameOf(name).length)
 }
 
-// Whether globalLoad reads the global object `given` where it is: one
-// placed in this object's data area (another object's may be a shared
-// library's, which mlx-ld reaches through an lea or a call alone), not
-// thread-local (its address is the thread pointer's and an offset) nor a
-// function.
+// Whether globalLoad reads the global object `given` where it is: one of
+// this object's data area (another object's may be a shared library's,
+// which mlx-ld reaches through an lea or a call alone), not thread-local
+// (its address is the thread pointer's and an offset) nor a function.
 pub fn globalLoadable(given: usize) -> bool {
     const o = ast.functionTarget(given)
     const d = ast.obj(o).*.definition
-    if ast.obj(o).*.isFunction || ast.obj(o).*.isThreadLocal || d == 0 || ast.obj(d).*.isThreadLocal { return false }
-    return ast.obj(d).*.placed && !ast.obj(d).*.isWeak
+    if ast.obj(o).*.isFunction || ast.obj(o).*.isThreadLocal || d == 0 { return false }
+    return parts.isData(d) && !ast.obj(d).*.isWeak
 }
 
 // r = the `width` bytes of the global object `given` (zero- or
@@ -518,7 +525,7 @@ pub fn globalLoadable(given: usize) -> bool {
 pub fn globalLoad(r: u8, given: usize, width: usize, signed: bool) -> void {
     const o = ast.functionTarget(given)
     const d = ast.obj(o).*.definition
-    if ast.obj(o).*.isTable || ast.obj(d).*.isTable { noteTableUsed(o) }
+    parts.use(o)
     x86.dataLoad(r, ast.obj(d).*.dataOffset, width, signed)
 }
 
@@ -810,6 +817,13 @@ fn castLongDouble(from: usize, to: usize) -> void {
     }
     x86.addStack(8)
     canonical(to)
+}
+
+// The value of the condition `n`, compared with zero.
+pub fn genTest(n: usize) -> void {
+    genExpression(n)
+    if types.kind(ast.typeOf(n)) == types.VOID { ast.errorAt(n, ast.NO_VALUE) }
+    compareZero(ast.typeOf(n))
 }
 
 pub fn cast(from: usize, to: usize) -> void {
@@ -1285,63 +1299,67 @@ fn genVaArg(n: usize) -> void {
 }
 
 // An asm statement (builtins.mlx): its one instruction.
-// Instructions assembled (builtins.withOperands, asm.mlx): rax, rcx,
-// rdx, rbx, rsi, rdi, r8, r9 and r10 loaded from the slots at
-// `node.lhs`, the bytes, the registers stored back; rbx and the
-// callee-saved registers the text clobbers kept for the caller.
+// Instructions assembled (builtins.withOperands, asm.mlx): the slots'
+// address evaluated into rax, then asmCode.
 fn genAsmCode(n: usize) -> void {
+    if ast.node(n).*.lhs != 0 { genExpression(ast.node(n).*.lhs) }
+    asmCode(n, depth)
+}
+
+// The registers of the operands' slots (builtins.SLOT_REGISTERS).
+const SLOT_REGISTERS = [9]u8{ 0, 1, 2, 3, 6, 7, 8, 9, 10 }
+
+// The code of the ASM_CODE node `n` (irgen's emitAsmCode too), `below` the
+// words pushed since rsp was 16-byte aligned, the slots' address in rax
+// when it has slots. The callee-saved registers the text writes or an
+// operand is in (rbx) are kept around it, for the caller; of the operands'
+// registers those of inputs are loaded from their slots and those of
+// outputs stored back. No other register changes before the text: one
+// that reads a register the asm does not name (`movq %rbx, (%rax)`,
+// JavaScriptCore's copy of the callee-saved registers for its garbage
+// collector) finds in it what the function has there.
+pub fn asmCode(n: usize, below: i64) -> void {
     const node = ast.node(n)
-    const address = @intCast(usize, node.*.high)
-    const length = @intCast(usize, node.*.label)
     const symbols = node.*.extra
-    if node.*.lhs == 0 {
-        // (A call in the text finds the stack as a C call would.)
-        const odd = symbols != 0 && depth % 2 == 1
-        if odd { x86.subtractStack(8) }
-        asmBytes(address, length, symbols)
-        if odd { x86.addStack(8) }
-        return
-    }
     const saved = @intCast(u64, node.*.breakLabel)
-    genExpression(node.*.lhs)
-    x86.push(x86.RBX)
-    var r: u8 = 5
+    const loaded = @intCast(u64, node.*.continueLabel) & 0xffff
+    const written = @intCast(u64, node.*.continueLabel) >> 16
+    var pushed = below
+    var r: u8 = 0
     while r < 16 {
-        if (saved >> @intCast(u6, r)) & 1 != 0 { x86.push(r) }
+        if (saved >> @intCast(u6, r)) & 1 != 0 {
+            x86.push(r)
+            pushed += 1
+        }
         r += 1
     }
-    x86.move(x86.R11, x86.RAX)
-    x86.push(x86.R11)
-    var slotRegisters: [9]u8 = [9]u8{ 0, 1, 2, 3, 6, 7, 8, 9, 10 }
+    if loaded | written != 0 { x86.move(x86.R11, x86.RAX) }
+    if written != 0 {
+        x86.push(x86.R11)
+        pushed += 1
+    }
+    const registers = SLOT_REGISTERS
     var i: usize = 9
     while i > 0 {
         i -= 1
-        x86.load(slotRegisters[i], x86.R11, @intCast(i64, i * 8), 8, false)
+        if (loaded >> @intCast(u6, i)) & 1 != 0 { x86.load(registers[i], x86.R11, @intCast(i64, i * 8), 8, false) }
     }
-    // rbx, the callee-saved registers kept and r11 pushed: a call in the
-    // text finds the stack 16-byte aligned, as a C call would.
-    var pushed: i64 = depth + 2
-    r = 5
-    while r < 16 {
-        if (saved >> @intCast(u6, r)) & 1 != 0 { pushed += 1 }
-        r += 1
-    }
+    // (A call in the text finds the stack as a C call would.)
     const odd = symbols != 0 && pushed % 2 == 1
     if odd { x86.subtractStack(8) }
-    asmBytes(address, length, symbols)
+    asmBytes(@intCast(usize, node.*.high), @intCast(usize, node.*.label), symbols)
     if odd { x86.addStack(8) }
-    x86.pop(x86.R11)
+    if written != 0 { x86.pop(x86.R11) }
     i = 0
     while i < 9 {
-        x86.store(x86.R11, @intCast(i64, i * 8), slotRegisters[i], 8)
+        if (written >> @intCast(u6, i)) & 1 != 0 { x86.store(x86.R11, @intCast(i64, i * 8), registers[i], 8) }
         i += 1
     }
     r = 16
-    while r > 5 {
+    while r > 0 {
         r -= 1
         if (saved >> @intCast(u6, r)) & 1 != 0 { x86.pop(r) }
     }
-    x86.pop(x86.RBX)
 }
 
 // `__builtin_mlxcc_asm`'s bytes (builtins.ASM_FIXED): the operands in
@@ -1377,6 +1395,7 @@ pub fn asmBytes(address: usize, length: usize, symbols: usize) -> void {
         var s = symbols
         while s != 0 && base.getWord(s + 16) != b { s = base.getWord(s + 32) }
         if s != 0 {
+            noteNameUsed(base.find(base.bytes(base.getWord(s), base.getWord(s + 8))))
             x86.symbolRel32(base.getWord(s), base.getWord(s + 8), base.getWord(s + 24) != 0)
             b += 4
             continue
@@ -1386,7 +1405,7 @@ pub fn asmBytes(address: usize, length: usize, symbols: usize) -> void {
     }
 }
 
-fn genAsm(instruction: i64) -> void {
+pub fn genAsm(instruction: i64) -> void {
     if instruction == builtins.ASM_PAUSE { x86.pause() }
     if instruction == builtins.ASM_INT3 { x86.int3() }
     if instruction == builtins.ASM_NOP { x86.nop() }
@@ -1856,8 +1875,7 @@ fn genExpressionAt(n: usize) -> void {
             var payload = node.*.extra
             if payload == 0 { payload = wide.payloadFrom64(@bitCast(u64, node.*.value), ty, ty) }
             const size = @intCast(usize, types.size(ty))
-            const offset = x86.reserve(size, 8, payload, size)
-            x86.dataAddress(x86.RAX, offset)
+            x86.dataAddress(x86.RAX, parts.constant(size, 8, payload))
             return
         }
         if isLongDouble(ty) {
@@ -1868,8 +1886,7 @@ fn genExpressionAt(n: usize) -> void {
                 payload = base.alloc(extended.SIZE)
                 extended.store(payload, extended.fromDouble(@bitCast(f64, node.*.value)))
             }
-            const offset = x86.reserve(extended.SIZE, 16, payload, extended.SIZE)
-            x86.dataAddress(x86.RAX, offset)
+            x86.dataAddress(x86.RAX, parts.constant(extended.SIZE, 16, payload))
             x86.fldExtended(x86.RAX, 0)
             return
         }
@@ -1964,6 +1981,7 @@ fn genExpressionAt(n: usize) -> void {
             return
         }
         genExpression(node.*.lhs)
+        if types.kind(ast.typeOf(node.*.lhs)) == types.VOID && types.kind(node.*.ty) != types.VOID && !isStructLike(node.*.ty) { ast.errorAt(n, ast.NO_VALUE) }
         cast(ast.typeOf(node.*.lhs), node.*.ty)
         return
     }
@@ -1987,8 +2005,7 @@ fn genExpressionAt(n: usize) -> void {
     if k == ast.COND {
         const otherwise = newLabel()
         const done = newLabel()
-        genExpression(node.*.cond)
-        compareZero(ast.typeOf(node.*.cond))
+        genTest(node.*.cond)
         x86.jumpIf(x86.CC_E, otherwise)
         genExpression(node.*.then)
         discardIn(n, node.*.then)
@@ -2000,8 +2017,7 @@ fn genExpressionAt(n: usize) -> void {
         return
     }
     if k == ast.NOT {
-        genExpression(node.*.lhs)
-        compareZero(ast.typeOf(node.*.lhs))
+        genTest(node.*.lhs)
         x86.setIf(x86.CC_E, x86.RAX)
         return
     }
@@ -2019,11 +2035,9 @@ fn genExpressionAt(n: usize) -> void {
         const decided = newLabel()
         const done = newLabel()
         const stop: u8 = if k == ast.LOGAND { x86.CC_E } else { x86.CC_NE }
-        genExpression(node.*.lhs)
-        compareZero(ast.typeOf(node.*.lhs))
+        genTest(node.*.lhs)
         x86.jumpIf(stop, decided)
-        genExpression(node.*.rhs)
-        compareZero(ast.typeOf(node.*.rhs))
+        genTest(node.*.rhs)
         x86.jumpIf(stop, decided)
         x86.moveImmediate(x86.RAX, if k == ast.LOGAND { 1 } else { 0 })
         x86.jump(done)
@@ -2061,6 +2075,12 @@ fn genExpressionAt(n: usize) -> void {
         }
         if node.*.value == builtins.ASM_FIXED {
             genAsmFixed(n)
+            return
+        }
+        if node.*.value == builtins.ASM_KEEP || node.*.value == builtins.ASM_OPAQUE {
+            // (Here every variable is in the frame and nothing is carried
+            // over a statement: the operand's value is what it says.)
+            genExpression(node.*.lhs)
             return
         }
         genAsm(node.*.value)

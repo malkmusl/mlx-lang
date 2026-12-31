@@ -1,0 +1,216 @@
+// The short way through a comparison (std.unicode.collation's strcoll):
+// most of two strings compared is the same beginning, and most of the rest
+// letters whose elements stand for themselves.
+//
+//   - What a comparison may leave out: the beginning two texts share, up to
+//     a place where both go on with a code point that `begins`: one that no
+//     mark or contraction joins to what is before it, so that the elements
+//     (and NFD) of the whole are those of the two parts, one after the other.
+//   - The elements of the code points below LETTERS (Latin), each worked out
+//     once by itself, for a text to be walked through without buffers.
+//
+// Both depend on the tailoring, so a table is made for each, when a
+// comparison first asks: the root's here, a tailoring's in its own record.
+// It holds, in words of 32 bits: BITS words of a set of code points (by
+// their low 13 bits, so one in the set may only seem to be in it) that may
+// not begin; a word for each of the LETTERS (QUICK | where its elements
+// start | how many there are, or 0 for a letter that takes the long way);
+// the elements, pairs as elements.mlx makes them.
+//
+// A table is handed about by its address, as a tailoring is: what takes one
+// is an `unsafe fn`, its caller answering for the address being tableOf's
+// (and for a letter's number being below LETTERS).
+const tables = @import("std.unicode.tables")
+const m = @import("std.unicode.memory")
+const p = @import("std.unicode.properties")
+const normalize = @import("std.unicode.normalize")
+const e = @import("std.unicode.collation.elements")
+
+const BITS: usize = 256
+const FOLD: u32 = 8191
+pub const LETTERS: usize = 384
+const LETTERS_AT: usize = BITS * 4
+const PAIRS_AT: usize = LETTERS_AT + LETTERS * 4
+
+const QUICK: u32 = 2147483648
+
+var root: @shared(usize) = 0
+var ducet: @shared(usize) = 0
+
+unsafe fn mark(table: usize, c: u32) -> void {
+    const bit = c & FOLD
+    const word = table + @intCast(usize, bit >> 5) * 4
+    m.put32(word, m.get32(word) | (@intCast(u32, 1) << @intCast(u5, bit & 31)))
+}
+
+unsafe fn marked(table: usize, c: u32) -> bool {
+    const bit = c & FOLD
+    return (m.get32(table + @intCast(usize, bit >> 5) * 4) >> @intCast(u5, bit & 31)) & 1 != 0
+}
+
+// What `t` joins to what is before it: every code point of a contraction
+// after its first, the first where a prefix is asked for, and every code
+// point of that prefix after its first (a text cut inside of a prefix has
+// lost its beginning).
+unsafe fn markEntries(table: usize, t: *e.Tailoring) -> void {
+    var slot: usize = 0
+    while slot < t.*.slotCount {
+        const code = m.get32(t.*.slots + slot * 8)
+        var entry = if code == 0 { 0 } else { m.get32(t.*.slots + slot * 8 + 4) }
+        while entry != 0 {
+            if e.prefixLength(t, entry) != 0 { unsafe { mark(table, code - 1) } }
+            var index: usize = 1
+            while index < e.prefixLength(t, entry) {
+                unsafe { mark(table, e.prefixCode(t, entry, index)) }
+                index += 1
+            }
+            index = 0
+            while index < e.restLength(t, entry) {
+                unsafe { mark(table, e.restCode(t, entry, index)) }
+                index += 1
+            }
+            entry = e.entryNext(t, entry)
+        }
+        slot += 1
+    }
+}
+
+unsafe fn make(source: usize) -> usize {
+    e.ensureRoot()
+    // (Latin's letters have three elements at the most, but a tailoring may
+    // give any of them more: those take the long way when the room is out.)
+    const room = LETTERS * 6
+    const table = m.alloc(PAIRS_AT + room * 8)
+    if table == 0 { return 0 }
+    unsafe { markEntries(table, if source == e.DUCET { e.tableTailoring() } else { e.rootTailoring() }) }
+    if source > e.DUCET { unsafe { markEntries(table, e.tailoringAt(source)) } }
+    var text = m.buffer()
+    var ces = m.buffer()
+    var used: usize = 0
+    var c: u32 = 0
+    while @intCast(usize, c) < LETTERS {
+        text.length = 0
+        ces.length = 0
+        normalize.decompose(&text, @intCast(i32, c), false)
+        // Its first code point begins, and none after it asks for a prefix.
+        var index: usize = 0
+        var alone = true
+        while index < text.length {
+            if index == 0 {
+                if unsafe { marked(table, m.at(&text, 0)) } { alone = false }
+            } else if unsafe { asksPrefix(source, m.at(&text, index)) } {
+                alone = false
+            }
+            index += 1
+        }
+        if alone {
+            e.elements(source, &text, &ces)
+            const count = ces.length / 2
+            if count < 16 && used + count <= room {
+                m.put32(table + LETTERS_AT + @intCast(usize, c) * 4, QUICK | (@intCast(u32, used) << 4) | @intCast(u32, count))
+                index = 0
+                while index < ces.length {
+                    m.put32(table + PAIRS_AT + used * 8 + index * 4, m.at(&ces, index))
+                    index += 1
+                }
+                used += count
+            }
+        }
+        c += 1
+    }
+    m.dispose(&text)
+    m.dispose(&ces)
+    return table
+}
+
+unsafe fn asksPrefix(source: usize, c: u32) -> bool {
+    if entryAsks(if source == e.DUCET { e.tableTailoring() } else { e.rootTailoring() }, c) { return true }
+    return source > e.DUCET && entryAsks(e.tailoringAt(source), c)
+}
+
+fn entryAsks(t: *e.Tailoring, c: u32) -> bool {
+    var entry = e.firstEntry(t, c)
+    while entry != 0 {
+        if e.prefixLength(t, entry) != 0 { return true }
+        entry = e.entryNext(t, entry)
+    }
+    return false
+}
+
+// The table of `source` (0: the root, DUCET, or a tailoring), made when it
+// is not there yet; 0 when there is no memory for it.
+pub unsafe fn tableOf(source: usize) -> usize {
+    if source == 0 { return unsafe { ready(&root, source) } }
+    if source == e.DUCET { return unsafe { ready(&ducet, source) } }
+    const slot = &e.tailoringAt(source).*.quick
+    const there = @atomicLoad(usize, slot, acquire)
+    if there != 0 { return there }
+    const made = unsafe { make(source) }
+    if made == 0 { return 0 }
+    // (Two threads may have made one: the first published stays.)
+    const placed = @cmpxchgStrong(usize, slot, 0, made, acq_rel, acquire)
+    if placed.0 { return made }
+    m.release(made)
+    return placed.1
+}
+
+unsafe fn ready(slot: @shared(*usize), source: usize) -> usize {
+    const there = @atomicLoad(usize, slot, acquire)
+    if there != 0 { return there }
+    const made = unsafe { make(source) }
+    return if made == 0 { 0 } else { m.publish(slot, made) }
+}
+
+// Where the elements of `c` (below LETTERS) are, and how many pairs: a
+// letter's word (0: it takes the long way).
+pub unsafe fn letter(table: usize, c: usize) -> u32 { return m.get32(table + LETTERS_AT + c * 4) }
+pub fn count(word: u32) -> usize { return @intCast(usize, word & 15) }
+pub unsafe fn pairs(table: usize, word: u32) -> usize { return table + PAIRS_AT + @intCast(usize, (word & 2147483632) >> 4) * 8 }
+
+// The most elements one unit above the letters has here.
+pub const MOST: usize = 3
+
+// The elements of `unit` (LETTERS or above) by tailoring `source` into
+// `room` (MOST pairs) and how many, when it `begins`, nothing goes on from
+// it either (no entry starts with it but one of its own, with one
+// element), and it is itself in NFD or a Hangul syllable; else 0.
+pub unsafe fn elementsOf(table: usize, source: usize, unit: u16, room: *[6]u32) -> usize {
+    if !unsafe { begins(table, unit) } { return 0 }
+    const c = @intCast(u32, unit)
+    if c < 44032 || c >= 55204 { return if unsafe { elementOf(source, c, room, 0) } { 1 } else { 0 } }
+    const s = c - 44032
+    if !unsafe { elementOf(source, 4352 + s / 588, room, 0) && elementOf(source, 4449 + (s % 588) / 28, room, 2) } { return 0 }
+    if s % 28 == 0 { return 2 }
+    return if unsafe { elementOf(source, 4519 + s % 28, room, 4) } { 3 } else { 0 }
+}
+
+unsafe fn elementOf(source: usize, c: u32, room: *[6]u32, at: usize) -> bool {
+    if source > e.DUCET {
+        const t = e.tailoringAt(source)
+        const entry = e.firstEntry(t, c)
+        if entry != 0 {
+            if e.entryNext(t, entry) != 0 || e.restLength(t, entry) != 0 || e.prefixLength(t, entry) != 0 || e.elementCount(t, entry) != 1 { return false }
+            room.*[at] = m.at(&t.*.ces, e.elementStart(t, entry))
+            room.*[at + 1] = m.at(&t.*.ces, e.elementStart(t, entry) + 1)
+            return true
+        }
+    }
+    if e.firstEntry(if source == e.DUCET { e.tableTailoring() } else { e.rootTailoring() }, c) != 0 { return false }
+    const element = e.singleElement(c, source == e.DUCET)
+    room.*[at] = element.0
+    room.*[at + 1] = element.1
+    return element.0 != 0 || element.1 != 0
+}
+
+// Whether the UTF-16 unit `unit` begins: nothing before it changes what its
+// elements are, nor it what theirs are. (Half of a pair never does, nor
+// what NFD takes apart, but for Hangul syllables: they start with a jamo.)
+pub unsafe fn begins(table: usize, unit: u16) -> bool {
+    const c = @intCast(u32, unit)
+    if @intCast(usize, c) < LETTERS { return unsafe { letter(table, @intCast(usize, c)) } != 0 }
+    if c >= 55296 && c < 57344 { return false }
+    if c >= 44032 && c < 55204 { return !unsafe { marked(table, 4352 + (c - 44032) / 588) } }
+    const code = @intCast(i32, c)
+    if p.nfdQuickCheck(code) != 0 || p.combiningClass(code) != 0 { return false }
+    return !unsafe { marked(table, c) }
+}

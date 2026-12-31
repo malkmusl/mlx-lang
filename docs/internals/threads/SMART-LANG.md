@@ -121,8 +121,8 @@ keep their counter-programs (R1.1 to R1.14, CP1 to CP20).
     assigned;
   - **(d) an unchecked many-pointer:** `[*]T` is indexed, sliced and
     offset without a bound (about 3,900 lines in 250 files of std);
-  - **(e) the address of a dead local:** `return &x` and `global = &x`
-    compile;
+  - **(e) the address of a dead local:** `global = &x` compiles
+    (`return &x` did too; it is MLX-E6011 since step 28);
   - **(f) use after a turn:** a value made after a turns mark and used
     after the turn that releases it.
   Sealed and class-qualified types have none of (a) to (d); the
@@ -162,7 +162,7 @@ keep their counter-programs (R1.1 to R1.14, CP1 to CP20).
 | V9 | a block parameter is not called while a guard is live | `withLock(m) \|data\| { ... }` helpers | block types that carry a lock level |
 | V10 | `std.turns` is not reachable from thread entries | library code that turns the arena inside (`std.crypt`'s yescrypt) in tasks, until it moves to `std.thread.Turns` | the migration (S3) |
 | V11 | aarch64 has no std threads | parallelism there | L11 |
-| V12 | a task reads nothing LOCAL of its parent, not even read-only inside a joined extent: no `[]const u8`, no string in a plain `const`, no `std.ArrayList`, no struct with a slice; and an owner is not lent and taken back (`const v = list.items()` is not captured) | the commonest parallel shape, "many tasks read my data, then I write it again". Until then: the data as the *items* of `parallel_*`; plain values by copy; a string literal typed `@immutable([]const u8)`; `freezeCopy` (one copy) or `Frozen.fromBox` (no copy, one way); `RwLock` | a `const` borrow of an owner (`box.get()`, `list.items()`) captured into an extent as row 5 captures immutable borrows: sound by R4 (d′), the depth check and R6's rule, which this round adds. First in L12 |
+| V12 | a task reads nothing LOCAL of its parent, not even read-only inside a joined extent: no `[]const u8`, no string in a plain `const`, no `std.ArrayList`, no struct with a slice; an owner was not lent and taken back either; it is since step 28 (`const v = list.items()` is captured by a task) | the commonest parallel shape, "many tasks read my data, then I write it again". Until then: the data as the *items* of `parallel_*`; plain values by copy; a string literal typed `@immutable([]const u8)`; `freezeCopy` (one copy) or `Frozen.fromBox` (no copy, one way); `RwLock` | a `const` borrow of an owner (`box.get()`, `list.items()`) captured into an extent as row 5 captures immutable borrows: sound by R4 (d′), the depth check and R6's rule, which this round adds. First in L12 |
 | V13 | a Safe Thread captures by move or copy only, although its scope joins it | a local `const` Mutex or Channel shared by the scope body and a thread: it goes into a `Shared(T)` (one allocation), or is module-level | a capture mode per name on `Scope.thread`; not the default, because a by-reference capture restricts turns in the scope body (E7015) |
 | V14 | a class-qualified, sealed or non-copyable type is not a union member; an untagged union that holds an address is used as a whole value in safe code | a sum type of owners (`union(enum) { box: Box(T), none }`) | `match` payload captures (V5), which read and move a member under its tag |
 
@@ -242,7 +242,7 @@ keep their counter-programs (R1.1 to R1.14, CP1 to CP20).
 | aarch64 bumps a global `__mlx_arena_base` in the helper `__mlx_arena_alloc`. | `backend/aarch64/codegen/runtime.mlx:6-10, 109-170` |
 | Aggregates come from the arena; `escape.mlx` moves those that cannot outlive their frame into the frame. It runs inside `optimize` (`ir/optimize.mlx:116-117`) for whole programs, which `pipeline.mlx:298` runs at every level; callees first; parameters get `ESCAPES`/`CONTENTS`. | `ir/lir.mlx:36-44`; `ir/escape.mlx:1-36, 56-65` |
 | Raw threads: `@spawnThread` is Linux clone (syscall 56) on every x86_64 target, brixOS included, and the child **inherits r14/r15**. `@threadPointer` is `fs:[0]`. | `memory.mlx:126-171`; `ir/lower.mlx:3446-3480` |
-| Users of raw threads, none with `unsafe` around the spawn: h264, h265, the splash crew, mlxlibc pthreads, tests 298 and 315 (six). | `std/src/h264/decode.mlx:5081`, `std/src/h265/decode.mlx:4241`, `projects/desktop/splash/bands.mlx:84`, `compiler/libc/pthread.mlx:294` |
+| Users of raw threads, none with `unsafe` around the spawn: h264, h265, the splash crew, mlxlibc pthreads, tests 298 and 315 (six; since S3 the first three run on the task pool). | `std/src/h264/decode.mlx:5081`, `std/src/h265/decode.mlx:4241`, `projects/desktop/splash/bands.mlx:84`, `compiler/libc/pthread.mlx:294` |
 | Atomics: `@atomicLoad`, `@atomicStore`, `@atomicRmw` (`xchg add sub and nand or xor max min`), `@cmpxchgWeak`/`Strong` returning `(bool, T)`, `@fence`; on integers, bools, enums, pointers and optional pointers. | spec `atomics-tls.xml:3-17`; `sema/builtins/atomics.mlx:30-37` |
 | `threadlocal` is parsed, flagged and rejected with E9001 (until L2; since, lowered on x86_64: §6.4, SMART-THREADS step 9). | `parser/syntax.mlx:151`; `sema/symbols/collect.mlx:24`; `ir/lower.mlx:580-592` |
 | Unsafe is a token-level scan for `@ptrCast`/`@ptrFromInt` outside `unsafe {` (E7004), run before declaration analysis. Sema keeps no "inside `unsafe`" fact, but it walks the nodes that would give it: `unsafe_block` opens a child scope, `unsafe_expression` is passed through. | `sema/unsafe_boundary.mlx:15-49`; `driver/pipeline.mlx:227-232`; `sema/control_flow.mlx:429`; `sema/declarations.mlx:1270` |
@@ -308,7 +308,7 @@ program's status with today's `mlx4`).
 | **A member store into a tagged union does not set its tag** (the tag says `pointer`, the bytes are the stored integer); the address of a union's member stays usable after the union holds another member. | `lang3/p_tagstore` (exits 2), `p_tagaddr`, `p_unionaddr` (13) |
 | A function value is made from an integer through a union. | `lang3/p_fnforge` (13) |
 | `[*]T` is indexed, sliced (`p[0..4096]`) and offset (`p + 3`) with no bound. Array and slice indexing is checked (a trap); a store to a slice's `length` compiles and changes nothing. | `critic2/p_manyptr`, `p_manyslice`, `lang3/p_ptrarith` (13); `lang3/p_bounds`, `p_slicefield2` |
-| `return &x` of a local, and `global = &x`, compile; the address is read after the frame is gone. | `lang3/p_retaddr`, `critic2/p_globaladdr` |
+| `return &x` of a local, and `global = &x`, compile; the address is read after the frame is gone. (The first is MLX-E6011 since step 28.) | `lang3/p_retaddr`, `critic2/p_globaladdr` |
 | `match` with a payload capture (`.word(w) =>`) does not compile, so a tagged union's payload is read as a field after a test of something else (`if event.opcode == ...`). All 119 files with tagged unions are generated Wayland modules; their unions are read at 134 `decodeEvent`/`decodeRequest` sites, by value, never stored into or addressed. About 35 untagged unions exist, nearly all in the C API mirrors under `compiler/libc`. | `lang3/p_matchunion`; grep |
 | `@bitCast(` is written 3,166 times outside WebKit; none has an address type or a named aggregate as its target. | grep |
 | L0's gaps: a `defer` that uses a binding moved later runs on the moved value (exits 11); `for o in arr` binds non-copyable elements by value (four deinits of two values); a by-value receiver copies (three deinits of one value); a result that is not bound is never deinitialized (a discarded guard keeps its lock); `take(@move(o), try fail())` loses `o`; assignment over an initialized owner drops nothing (2 of 4). | `critic2/p_deferuse`, `p_foreach`, `p_receiver`, `p_tempdrop`, `p_guardleak`, `p_trymove`, `p_looppost` |
@@ -350,7 +350,7 @@ and what each is under this design:
 | a member of a union that holds an address | untagged: every member access needs `unsafe`. Tagged: a by-value read is checked against the tag; a store and a member's address need `unsafe` (§4.7) |
 | a function of table T2; a literal or a field store of a type of table T3 | need `unsafe` (E7004, L1) |
 | a literal, a field or a non-`pub` method of a `@sealed` type | only in the type's home (E7013, L3) |
-| `undefined` | refused for sealed and class-qualified types (E7013, E7010), and, as step 16 is built (`threads-l3` 67bcdb1b7, `undefinedFault` in `sema/classes.mlx`), for any type that holds by value at any depth a sealed type, a class-qualified address or a pointer to a sealed or class-qualified type (G2's F4, its `undefined` half: the code says more than this row did). *(The check of the follow-up: "at any depth" is the intent, not the code. `undefinedFault` returns "no fault" past 12 levels of nesting (`depth > 12`), so `var a: [1][1][1][1][1][1][1][1][1][1][1][1][1][1]*const Safe = undefined` builds with step 16's own compiler, `probes/g2/today/l3/undefined_depth.mlx`; proposed: a type the test cannot finish judging is refused, not accepted. Since the join of steps 14 to 17 the test goes to 64 levels, as `classOf` and `isClassQualified` do, so that program is refused; what is done beyond 64 is the open half.)* for plain address types and T3 types: O2 (c). *(Proposed by G2's review, F4, its container half; not decided:)* "The container rule (MLX-E7011, Placement) and the `[*]T` index rule apply to every element type T that `undefined` may not stand for by the test step 16 builds: a field `[*]T` or `[]T` of an unsealed struct or union with such a T is refused, and so is an index of such a `[*]T` outside T's home or `unsafe`." |
+| `undefined` | refused for sealed and class-qualified types (E7013, E7010), and, as step 16 is built (`threads-l3` 67bcdb1b7, `undefinedFault` in `sema/classes.mlx`), for any type that holds by value at any depth a sealed type, a class-qualified address or a pointer to a sealed or class-qualified type (G2's F4, its `undefined` half: the code says more than this row did). The test looks through 64 values held one in another, and beyond that a program that uses the classes gets the answer that lets nothing through (E7010: "a type that holds more than 64 values one in another has no `undefined` value outside `unsafe`"; `classOf` says LOCAL there). For plain address types and T3 types: O2 (c). The container rule (MLX-E7011, Placement) and the `[*]T` index rule apply to every element type T that `undefined` may not stand for: a field `[*]T` or `[]T` of an unsealed struct or union with such a T is refused, and so is an index of such a `[*]T` outside T's home or `unsafe` (G2's F4; built; fixtures `e7011_container_of_sealed_pointers`, `e7011_container_late`, `e7010_undefined_holder`, `e7013_many_pointer_of_sealed_pointers`, `undefined_plain_holder_runtime`). |
 | an index, a slice or an offset of a `[*]T` | unchecked: O2 (d) |
 
 "Address-bearing" means: the type holds, not through a pointer, a
@@ -571,13 +571,12 @@ bounds it.
   `mlx-codemap threads` lists, per thread entry, the functions it
   reaches that index, slice or offset a `[*]T` outside `unsafe`. New
   code takes slices.
-- **(e) The address of a dead local.** `return &x` and `keep = &x`
-  compile (§1.4). `escape.mlx` knows which addresses leave a frame (it
-  is why escaping aggregates stay in the arena), so a diagnostic is
-  possible later; today's programs are not known to be free of it, so
-  it is not an error in the first version. In a task the address cannot
-  reach another thread through a global (R5) or a thread-local (R5), so
-  what is left is a thread damaging its own stack.
+- **(e) The address of a dead local.** `keep = &x` compiles (§1.4).
+  `return &x`, and whatever else a function returns that leads into its
+  own frame, is the error MLX-E6011 since step 28 (SMART-THREADS.md 4.4),
+  in every program: the tree was read and is free of it. In a task the
+  address cannot reach another thread through a global (R5) or a
+  thread-local (R5), so what is left is a thread damaging its own stack.
 - **(f) Use after a turn.** `std.thread.Turns.turn` (and `std.turns` on
   the main thread) releases what was allocated after `begin`; a value
   made after the mark and used after the turn is freed under its user,
@@ -708,19 +707,15 @@ pub fn Guard(comptime T: type, comptime level: u16) -> type {
   weakest member, in the order `local` < `transferable` <
   `shared`/`immutable` < `plain`; a non-copyable aggregate whose
   addresses are all qualified is `transferable`; one with a `@shared`
-  place is `shared`. *(G2's F8 and its follow-up: the two clauses gave
-  a struct with a `@shared` place and an owner two classes. Step 16 as
-  built decides it (`threads-l3`, `threads.xml` "ComputedClass", the
-  weakest member in the order local, transferable, shared, immutable,
-  plain; `store.mlx` `classAt`): such a struct is `transferable`, and
-  `shared` comes before `immutable`. The code is the fact; both
-  readings are sound (G2-REVIEW.md, F8). Proposed by G2's review, not
-  decided, as the sentence here: "A tuple, struct or union takes its
-  weakest member in the order local < transferable < shared < immutable
-  < plain; a `@shared` place is a shared member like any other, so a
-  non-copyable struct that holds a `@shared` place and an owner is
-  transferable." Fixtures `e6009_mixed_struct_in_each`,
-  `thread_class_mixed_runtime`.)*
+  place is `shared`. G2's F8: the two clauses gave
+  a struct with a `@shared` place and an owner two classes, and the code
+  decides (`store.mlx` `classAt`, `threads.xml` "ComputedClass"): a
+  tuple, struct or union takes its weakest member in the order local <
+  transferable < shared < immutable < plain; a `@shared` place is a
+  shared member like any other, so a non-copyable struct that holds a
+  `@shared` place and an owner is transferable. Fixtures
+  `thread_class_mixed_runtime` and, with step 21's capture table,
+  `e6009_mixed_struct_in_each`.
 - **Depth (R1.7).** The class recursion stops at pointers, but a
   *qualified* pointer is checked when its type is formed: the pointee
   of `@owned(P)`, `@immutable(P)` and `@shared(P)`, and the content of
@@ -823,12 +818,12 @@ A **`@shared` place** is a global, local or field whose type is
    `var`").
 5. **Contents.** A `@shared(T)` holds no LOCAL address, at depth
    (**E7011**).
-   *(Proposed by G2's review, F9; not decided.)* "A local `const` of a type that holds a
-   `@shared` place is a place: it lies in the frame, its reads are
-   loads, and it is never folded into its initializer or kept as a
-   constant." K5's diagnostic tells the user to write such a `const`
-   (probe `25`; `today/const_atomic_fold.mlx` exits 1 today; fixtures
-   `const_shared_local_runtime`, `e7007_const_shared_local_read`).
+   **A local `const` of a type that holds a
+   `@shared` place is a place** (G2's F9, decided and built): it lies in
+   the frame, its reads are loads, and it is never folded into its
+   initializer or kept as a constant. K5's diagnostic tells the user to
+   write such a `const` (fixtures `const_shared_local_runtime`,
+   `e7007_const_shared_local_read`).
 6. **Module-level values.** A module-level binding of a class-qualified
    non-copyable type must be of class `shared` (**E7011** for an owner:
    V4), and it is never moved, reassigned or deinitialized (**E6008**;
@@ -944,7 +939,7 @@ its subject exists (IF 9.9):
 | Part | Runs when | Reports |
 |---|---|---|
 | borrow arguments | a call has an argument sema marked as a borrow | E6007 (§4.3 "Calls") |
-| reach from thread entries, with the write sets | the safe-thread regime | E7008 / W7002 (§4.8), E7012, E7015's thread-entry form; W6002 and W7005 as errors (§4.2) |
+| reach from thread entries, with the write sets | the safe-thread regime | E7008 (§4.8), E7012, E7015's thread-entry form; W6002 and W7005 as errors (§4.2) |
 | blocking kinds and lock levels | a guard binding exists, or the safe-thread regime | E7016, E7017, E7018 (§5.10) |
 
 `lir.setSource` (`lir.mlx:423`) gives every instruction its module and
@@ -964,7 +959,7 @@ read-only (a brixOS mapping has no protection of its own).
 ### 3.8 Diagnostics
 
 The codes, their texts and their owners are IF 7. New in this design:
-E4016, E6007-E6009, E7006-E7013, E7015-E7018, W6002, W7001, W7002,
+E4016, E6007-E6009, E7006-E7013, E7015-E7018, W6002, W7001,
 W7004, W7005; extended: E6001, E6002, E7004. E7014 and W7003 of round 1
 are retired. Round 3 adds no code: its refusals are new texts of E6001,
 E6002, E6007, E7004, E7009, E7011 and E7013.
@@ -1067,29 +1062,24 @@ bound; **a by-value receiver without `@move`** (`o.consume()` with
 each by value: write `for *o in xs`, which binds by pointer today,
 §1.4). A field of a copyable type (`o.data: u64`) is read as usual. In
 generic code the rule applies per instance, and the error names the
-instantiation chain. *(G2's follow-up, G4: not so in the code. The
-compiler as merged and step 14 as built (`threads-lang` 2ef2dc259,
-"MoveStates", "Generic") analyze the methods of a generic type per
-instance but not the body of a generic function, so neither this rule
-nor the move states reach it: `probes/g2/today/generic_copy_owner.mlx`
-drops one value three times, `generic_double_move.mlx` twice,
-`generic_use_after_move.mlx` reads a dropped value. Proposed by G2's
-review, not decided, "way (b)" first: "In a function sema does not
-analyze before it is instantiated (a function with a `comptime`
-parameter, a type or a value, or an `anytype` one: `isGeneric` in
-`sema/functions.mlx`; the check of the follow-up,
-`probes/g2/today/comptime_value_double_move.mlx`, drops a concrete
-`Owner` twice in a function whose only generic part is `comptime n:
-usize`), outside
-`unsafe`, and outside the functions of table T1 and the homes of sealed
-types (audited with T1), no expression has a non-copyable or
-class-qualified type or an address of one, and no block literal is
-written; the lowering checks it
-for each instance (MLX-W6002, rule `generic`: an error in the
-safe-thread regime, as every W6002)." "Way (a)", the lift: "L0's move
-states, its copy and drop rules and R4's walk run on each instance of a
-generic function, as they run on each instance of a generic type's
-methods." G2-REVIEW.md, "G4 in the compiler as merged", has the costs.)*
+instantiation chain. **As built (G2's G4, both ways).** Way
+(a), the lift: every compile that holds the raw boundary (every one but
+`--raw-boundary=count`) reads the body of each instance of a generic
+function, and of each method of an instance of a generic type, with the
+instance's types after its lowering (`functions.analyzeGenericInstance`,
+`analyzeLateInstance`): the move states, the copy and drop rules and
+R4's walk. An instance a class-qualified type takes part in is read
+before its first call that may pass a borrow, in every compile. The
+error stands at the body's line, once however many instances it is true
+of; it does not name the instantiation chain. Way (b), for the compile
+that does not read a body: `sayUnread` in `ir/lower.mlx` warns
+MLX-W6002, rule `generic`, at each function `isGeneric` names (a
+`comptime` type, a `comptime` value, an `anytype` parameter) an instance
+of which handles a value of a non-copyable type. Fixtures
+`e6001_generic_double_move`, `e6002_generic_copy`,
+`generic_plain_instance_runtime`, `w6002_generic_body`,
+`w6002_generic_unread`; `probes/g2/today/generic_*` and
+`comptime_value_double_move` are refused.
 
 **The drop rule (new in round 3).** It applies to types with an
 automatic drop: non-copyable types that declare `deinit`, and
@@ -1262,17 +1252,13 @@ again and is not stored a second time outside `unsafe`.
   one, although kept storage holds only static ones, I3; a load through
   a block parameter or through the address of a borrow binding can read
   a borrow, and the first version does not tell the cases apart);
-- an aggregate, tuple or optional built from a borrow; *(Proposed by G2's review, G6; not decided.)* "Any value
-  built from a borrow is a borrow of the same anchors: an aggregate, a
-  tuple, an optional, an error union or a union, whether by a literal or
-  by a coercion; and a part taken from such a value (a field or an
-  element read by value, a union or optional payload, what `.?`,
-  `orelse`, `catch` or `try` gives) is a borrow of the same anchors."
-  *(The last clause is the check of the follow-up's: `keep = pair.x` of
-  this section's own borrow binding `pair` is refused only if a field
-  read counts as a load through the address of a borrow binding, which
-  the text does not say, probe `128`.)* (probes `114`, `128`; fixtures
-  `e6008_union_from_borrow`, `union_from_borrow_scoped_runtime`);
+- any value built from a borrow (G2's G6, decided and built): an
+  aggregate, a tuple, an optional, an error union or a union, whether by
+  a literal or by a coercion; and a part taken from such a value (a field
+  or an element read by value, a union or optional payload, what `.?` or
+  `try` gives) is a borrow of the same anchors (fixtures
+  `e6008_union_from_borrow`, `e6007_part_of_borrow`,
+  `union_from_borrow_scoped_runtime`);
 - **the result of a call that received a borrow argument**, decided by
   the result's type alone. An *owner* is a non-copyable class-qualified
   type of class `immutable`, `shared` or `transferable`. The result is
@@ -1321,24 +1307,18 @@ again and is not stored a second time outside `unsafe`.
 
 **(b) Where a borrow may live.**
 
-- *(Proposed by G2's review, G1; not decided; worded again by the check
-  of its follow-up.)* "A borrow that is the operand of a `for`, or the
-  subject of an `if`, `while` or `match` that binds a capture, is held
-  by a borrow binding the statement declares, in scope for the body,
-  branch or prong that binds the captures (not for an `else` that binds
-  none of them); the item, index and payload captures are borrow
-  bindings with it as their parent. A pointer capture (`for *x in o`,
-  `if o |*p|`, `|*p|` in a prong) of a place that is no borrow is `&` of
-  that place's element or payload (r2 or r3 by the place's type, r6 of a
-  borrow binding), held the same way. A borrow in a condition that binds
-  nothing ends with the condition." *(The follow-up's first wording held
-  the binding for the `else` too, which refuses `if find(&list, k) |p|
-  { ... } else { try list.append(k) }`, probe `125`; and it covered a
-  pointer capture only over a borrow, so `for *b in boxes {
-  consume(@move(boxes)); ... b ... }` over a local array of owners
-  passed, probe `124`, `today/for_pointer_capture_local_array.mlx`
-  exits 99.)* (probes `89` to `91`, `94`, `124`, `125`; fixtures
-  `e6008_for_operand_changed`, `statement_head_view_runtime`);
+- (G2's G1, decided and built.) A borrow that is the operand of a `for`
+  is held by a borrow binding the statement declares, without a name, in
+  scope for the body; the item and pointer captures are borrow bindings
+  with it as their parent. A pointer capture (`for *x in o`) of a place
+  that is no borrow is `&` of that place's element (r2 or r3 by the
+  place's type, r6 of a borrow binding), held the same way. A borrow in
+  the condition of an `if` or a `while`, or in the subject of a `match`,
+  ends with the condition: Mlx has no payload captures, and the sentence
+  G2 proposed for them (the subject held for the branch that binds the
+  captures, not for an `else`) is to be built with them, should they
+  come (fixtures `e6008_for_operand_changed`,
+  `statement_head_view_runtime`);
 - in the local **declared with it** as its initializer (`const v =
   list.items()`, `var g = m.lock()`, `const pair = Pair.{ .x = v, .n =
   1 }`): a *borrow binding*, of any type, whose declaring block is
@@ -1353,18 +1333,18 @@ again and is not stored a second time outside `unsafe`.
   (`fn items(self: *const Self) -> []const T`): the caller treats the
   result as derived from its arguments (clauses 1 and 2 above see every
   such type).
-  *(Proposed by G2's review, F1; not decided.)* "A borrow made from a by-value
+  (G2's F1, decided and built.) A borrow made from a by-value
   parameter's own storage is, for this rule, a borrow of a local of the
-  function and is no result (MLX-E6007, "a borrow of `b`, a parameter
-  taken by value, dies with the call"): an address into the parameter's
-  bytes or into what a non-copyable parameter owns, that is r1, the
-  first clause of r2 or r3 applied to the parameter or to a part of it
-  reached without a pointer or a slice, r7 for a parameter of a `@local`
-  type, and what is derived from these. A borrow loaded through an
-  address or a slice the parameter holds (the `f` of a by-value `ctx`, a
-  part of a by-value `@immutable([]const u8)`) is the caller's and may be
-  the result." (probes `01` to `03`, `95` to `97`; fixtures
-  `e6007_return_byvalue_param`, `borrow_return_through_byvalue_param_runtime`)
+  function and is no result (MLX-E6007, "a borrow of `b` cannot be
+  returned: `b` is dropped when this function ends"): an address into the
+  parameter's bytes or into what a non-copyable parameter owns, that is
+  r1, the first clause of r2 or r3 applied to the parameter or to a part
+  of it reached without a pointer or a slice, r7 for a parameter of a
+  `@local` type, and what is derived from these. A borrow loaded through
+  an address or a slice the parameter holds (the `f` of a by-value `ctx`,
+  a part of a by-value `@immutable([]const u8)`) is the caller's and may
+  be the result (fixtures `e6007_return_byvalue_param`,
+  `borrow_return_through_byvalue_param_runtime`)
 
 **(c) Where a borrow may not go** (**E6007**): the right side of any
 assignment (`x = v`, `a[i] = s.spawn { ... }`, `g.data().*.name =
@@ -1419,6 +1399,21 @@ of its data, and a change of a value that a call made from a `*List`
 (fixtures `borrow_reading_call_runtime`, `e6008_reading_call`).
 **Unreviewed; the owner's to confirm.**
 
+*(As built after G2's attack on the merged code.)* **An owner reached
+through a plain value.** r2 asked of an address whether its pointee's
+type is class-qualified. `const Context = struct { list: *List(u64) }` is
+plain, so a parameter `context: *const Context` was no borrow, and
+`wipe(context)` changed the list under `const v =
+context.*.list.*.items()`. An address type from which a mutable address
+of a non-copyable class-qualified value is reached, by value or through
+plain addresses, counts for r2 as one whose pointee is class-qualified
+(`borrow_types.reaches`; not through an address of a memory class, and
+not through a type that is `@local` and `@sealed`). The tree has no
+place it refuses (`tools/check_borrows.sh`). And a generic function's
+`*const T` parameter counts as a mutable use when something behind it is
+mutable (fixtures `e6008_plain_context`, `e6008_plain_context_generic`,
+`borrow_plain_context_runtime`).
+
 Borrows of one parent that are all used as `const` coexist. std types
 whose methods must work while borrows of them are live (`Scope.spawn`,
 `Mutex.lock`, `Channel.send`) take `*const Self` and keep their mutable
@@ -1426,25 +1421,24 @@ state in `@shared` places, so `const a = s.spawn { ... }; const b =
 s.spawn { ... }` is fine. Two borrows of one owner, one of them
 mutable, in one argument list or one literal are E6008 (`f(&o,
 o.items())`), and so are a borrow of `o` and a move of `o`
-(`f(o.view(), @move(o))`). *(Proposed by G2's review, G2; not decided;
-worded again by the check of its follow-up.)* "In one expression, an
-operand whose value is a borrow of an owner `o`, and another operand of
-the same expression that contains, at any depth, a mutable use or a move
-of `o` (or whose value is a mutable borrow of `o`), are MLX-E6008. The
-operands are the receiver and the arguments of a call, the fields of a
-literal, the indexed or sliced value and its index or bounds, the
-operands of an operator, and the target and the value of an assignment
-(`=` and the compound ones; a target reached through a borrow of `o` is
-an operand whose value is that borrow). An operand whose value is no
-borrow (`list.items().len`, a `u64` loaded from a view) holds nothing
-for the rest of the expression." *(The follow-up's first wording, "in
-one full expression", either missed `92`, where `&list` is nested in
-`grow`'s own argument list, or, read at any depth, refused
-`list.append(list.items().len)`, probe `122`; and an assignment is no
-expression of its list: `box.getMut().*.n = rebuild(&box)` stores into
-the block `rebuild` gave back, probe `123`,
-`today/assign_target_then_mutable.mlx` exits 7.)* (probes `92`, `93`,
-`122`, `123`; fixtures `e6008_index_mutable`, `index_view_const_runtime`)
+(`f(o.view(), @move(o))`). (G2's G2, decided and built.) In one expression,
+an operand whose value is a borrow of an owner `o`, and another operand
+of the same expression that contains, at any depth, a mutable use or a
+move of `o`, are MLX-E6008. The operands are the receiver and the
+arguments of a call, the members of a literal, the indexed or sliced
+value and its index or bounds, the operands of an operator and of an
+atomic, and the target and the value of an assignment (`=` and the
+compound ones; a target reached through a borrow of `o` is an operand
+whose value is that borrow). An operand whose value is no borrow
+(`list.items().length`, a `u64` loaded from a view) holds nothing for the
+rest of the expression. *As built, one operand is judged less strictly
+than the sentence as G2 wrote it:* a binding named as it stands, or the
+address of one or of a part of it (`&list`, a parameter `list: *List`),
+is the same value whatever changes there, so it stands beside a change
+(`fill(list, grow(list))`) and only a move of the binding is refused
+beside it; what reads through it after the change reads the changed
+owner, which is what the program says (fixtures `e6008_operand_changed`,
+`index_view_const_runtime`)
 
 This is sound for local and parameter anchors: a class-qualified owner
 is reachable only through borrows (r2), borrows are never kept (c), so
@@ -1576,7 +1570,14 @@ Details:
   `into.* = try channel.receive()` (step 19). A load from the
   function's own storage is followed whatever its type, so an address
   laundered through a local integer is still seen
-  (`borrow_numbers_runtime`, `e6007_borrow_as_number`).
+  (`borrow_numbers_runtime`, `e6007_borrow_as_number`). A copy of memory
+  carries the type of what it copies, so a struct of numbers read out of
+  a job, and `std.mem.copy`, whose blocks are arrays of bytes, keep
+  nothing either; what they were copied from is followed on by marks of
+  its own (`HELD_PLAIN`, `HELD_POINTED`, `HELD_PUNNED` in `escape.mlx`),
+  so that an address among the numbers, made one or read as one through a
+  cast, is still seen (`borrow_plain_copies_runtime`,
+  `e6007_plain_copies`).
 - *A system call keeps nothing* (step 19). The solve took it for a call
   into code the compiler does not see, so every lock of a borrowed object
   was refused: `m.lock()` hands the address of its word to a futex. A
@@ -1589,8 +1590,11 @@ Details:
   returns, whoever wins. Without the row a `Condition`, a `Channel` or a
   `Latch` could only be used at module level. **The owner's to confirm,
   with `SharedAllocator`'s row.**
-- *T1's trusted parameters are not exempt yet*: the table arrives with
-  step 21.
+- *T1's trusted parameters* (step 21): no row of its own for each. What
+  std.task's functions store is gone when the scope, the loop or the wait
+  has ended, so they stand beside `link` in `handsBack`, and a function
+  that is given a scope and spawns on it keeps nothing
+  (`task_scope_helper_runtime`).
 - *Inlining.* `ir/inline.mlx` notes whether a candidate's return
   expression calls anything (`Candidate.holdsCall`; a builtin that only
   gives its operand another type, as `@ptrCast`, is no call). An
@@ -1634,14 +1638,17 @@ r4-r6 only for blocks and borrow bindings, which are new. No type that
 exists today is class-qualified, so **R4 cannot refuse an existing
 program**. A `Guard` is `@local` and `@sealed`: `g.data()` is a borrow
 (CP11: `keep = g.data()` is an assignment of a borrow, E6007), and it is
-LOCAL, so it cannot be sent (E7006). *(Proposed by G2's review, G5; not decided.)* "For R4 and the capture table a type is
-non-copyable when it is, or holds by value (a field, an element, a
-payload, an optional's or error union's value), a non-copyable type,
-whatever copyability the type store gives it." Step 14 as built keeps
-an array, an optional and an error union of a non-copyable type
-copyable to the type store (`threads-lang`, `ownership.xml`), so
-without the sentence `&boxes[0]` of a `[2]owned.Box(u64)` is no borrow
-by r2 (probes `49`, `106`; fixtures `e6008_owner_array_element_viewed`,
+LOCAL, so it cannot be sent (E7006). (G2's G5, decided and built.) For R4 and the
+capture table a type is non-copyable when it is, or holds by value (a
+field, an element, a payload, an optional's or error union's value), a
+non-copyable type, whatever copyability the type store gives it
+(`borrow_types.NONCOPY`). The type store calls an array, an optional and
+an error union of a non-copyable type copyable, so `&boxes[0]` of a
+`[2]owned.Box(u64)` would be no borrow by r2, and `var other = boxes`
+would make second owners: the copy rule asks the same question for a
+class-qualified type (MLX-E6002; fixtures
+`e6008_owner_array_element_viewed`, `e6002_container_of_owners`,
+`move_container_of_owners_runtime`, and with step 21
 `owner_array_moved_into_task_runtime`).
 
 R4 leaves `std.ArrayList` as it is: LOCAL (its `Allocator`), not
@@ -1829,19 +1836,65 @@ module global unless:
   which cannot be declared `@shared` for two compiler generations).
 
 **Thread entries** are the literal bodies of the task kinds and, with
-K11, their `__drop` and `__result_drop`. *(Proposed by G2's review, F5; not decided.)* "A function value
+K11, their `__drop` and `__result_drop`, and, since step 21 (G2's F5),
+what is given to a T1 primitive as a function: "A function value
 given to a parameter of function type of a T1 primitive (today
 `combine` of `parallel_reduce`) is a thread entry, as a literal body
-is: R5 (W7002 from step 21, E7008 from step 23), E7012 and D3 start
+is: R5 (E7008), E7012 and D3 start
 from it; when the argument is not a function's name, every
 address-taken function of its type is a thread entry (the type-based
 approximation R5's write sets use for indirect calls). std may call
 `combine` on any worker, in the tree order of the splits." *(The last
 clause but one is the check of the follow-up's: a `combine` chosen at
 run time, probe `126`, names no function to start from.)* (probes `38`,
-`126`; fixtures `e7008_reduce_combine`, `reduce_combine_pure_runtime`.) The other choice, that std combines on
-the calling thread only after the last run, needs no rule and costs a
-serial merge; the owner picks one.
+`126`; fixtures `e7008_reduce_combine` and
+`reduce_combine_pure_runtime`.)
+
+*As built in step 21* (`ir/thread_reach.mlx`, `driver/thread_report.mlx`):
+"written" is said by a store, an atomic write, or the address taken of
+the variable, in any function that is in the program but the one that
+sets the initial values. An address that is only read through counts as
+well, so the warning may name a variable nobody writes; the note says
+where the address was taken. A call through a pointer goes to every
+address-taken function of its type. A task is not followed into
+functions that end the program (`thread_table.endsProgram`: std.crash's
+report touches what it likes) nor into std.turns, which E7015 speaks of.
+A variable of std's modules is no warning of the program's:
+`mlx4 --report=threads` lists it.
+
+*A `threadlocal` and a task, as built:* a store of an address without a
+class into one, outside `unsafe`, is E7008 (`thread_reach.keep`,
+`thread_report.keptAddresses`), unless it is a constant, a function or a
+module variable's. The threadlocal's own address is followed
+(`thread_reach.writes`): through the slots of the frame that hold it, and
+into the body of a function that is given it as a `*T` (a method's
+`self`). What a store leaves through it there is said at the call; where
+it goes on to what is not followed (a structure, a result, a call through
+a pointer, a foreign function), it is said there. The same walk decides
+whether the address of a module variable that nothing writes by name is
+only read through. The rule is on the type, so a
+block of the heap needs `unsafe` as well. It is asked of tasks alone: a
+Safe Thread's area goes with it, and what it leaves there in its own turns
+is O2 (e), as for a local.
+
+*As built in step 22, for thread entries:* E7008 and E7012 are errors,
+for std's variables and foreign calls as for the program's: a thread runs
+beside the rest from its first day, so there is no list of exceptions.
+The exemption for closure modules is asked at the place where the
+variable's address was made, so a `*T` made in `unsafe` may be used
+outside it. Two rules keep calls through a pointer from reaching what
+they cannot: a module of std that calls through hooks calls std's own
+functions (`thread_table.callsOwnHooks`; the functions that set a hook are
+`unsafe fn`s, table T2 where the source cannot say so), and the functions the system
+enters a program with are nobody's callees (`systemEnters`). A foreign
+function called through its address is E7012 as well.
+
+*As built in step 23:* a task's entry is asked the same, and W7002 is
+gone. An address is followed through what holds it: another variable, a
+static table, a struct, a number, an operand of `@asm`; a use of the
+holder is a use of the variable. A struct is judged by its members, of
+which a `@shared` one is free and a plain one is not. (SMART-THREADS.md,
+step 23, has the migration and what it found.)
 
 **Outside the closure modules `unsafe` exempts nothing here (C2.8).**
 Round 2 let any `unsafe` block lift R5, which handed the exemption to
@@ -1849,8 +1902,7 @@ std's about 2,200 existing blocks, written for casts. Now a global that
 trusted code synchronizes by itself (a table under a `Lock`) is
 **declared `@shared(T)`**, which satisfies R5 by its type, and is
 accessed directly inside `unsafe`, which is what lifts R7 (§3.4 (2)).
-The declaration is where the reviewer finds it; W7002's counts no
-longer under-report.
+The declaration is where the reviewer finds it.
 
 **Globals of LOCAL class.** A global whose type holds a LOCAL address
 (`const NAME: []const u8 = "..."`, a table of strings) is readable from
@@ -1971,6 +2023,11 @@ comments; those stay valid, since the modifier is recognized only as
 - A `{` on the next line never attaches: newline filtering gives a
   STATEMENT_END first.
 
+*As built (step 20):* the trailing block is also read after a plain name
+(`run { ... }`), an element, `.*` and `.?`; inside parentheses or brackets in a head it is read
+again; and the payload capture of a head (`if x |v| {`) stays what it
+was, MLX-E2001: the one mechanism is there for it, its typing is not.
+
 **AST** (`ast/node.mlx:3-63`), new tags: `block_literal` (lhs = the first
 parameter `capture` node, rhs = the body, extra = count | flags:
 trailing, has_params); `class_type`, `marker_type`, `block_type` (lhs =
@@ -2003,7 +2060,10 @@ sequential and each kinds are copyable but second-class.
   analyzes the body with T open and takes the types of its `return`
   operands (`void` if none; they must agree). Explicit arguments always
   work (`task.scope(Picture, |s| ...)`). About 300 lines in
-  `sema/blocks.mlx`.
+  `sema/blocks.mlx`. *(As built, step 20: the pattern also goes through
+  arrays, error unions, tuples, function types and instances (`Box(T)`);
+  a number of no type says T last, as an `i64` or an `f64`; and it holds
+  for every call, with a block or without.)*
 - **Second-class.** In a callee, a block parameter can be called or
   passed to a parameter of the same kind. Storing, returning, comparing
   or putting a block in a field is **E4016**. Blocks are LOCAL, and a
@@ -2047,7 +2107,7 @@ primitive it is given to:
 
 | The literal is an argument of | Its extent X |
 |---|---|
-| `s.spawn`, `s.spawnWith`, where the receiver is written as **the parameter of a scope literal S** (its name, or the sugar) | S: `scope` joins every task spawned on its scope before it returns |
+| `s.spawn`, where the receiver is written as **the parameter of a scope literal S** (its name, or the sugar) | S: `scope` joins every task spawned on its scope before it returns |
 | the same with any other receiver (a `*const Scope` parameter of the enclosing function, a field, a call's result, an alias `const t = s`) | **none**: the task may outlive this function's frame |
 | `task.parallel_for`, `parallel_for_at`, `parallel_try`, `parallel_range`, `parallel_reduce` | the call: it joins before it returns |
 | `p.stage`, where the receiver is the parameter of a pipeline literal P | P (`p.run` ends every stage before it returns, and P's body cannot outlive `pipeline`) |
@@ -2079,7 +2139,7 @@ extent (§5.4).
 | # | Captured name | `@Block`, `@Scope` | `@Task` | `@TaskEach` | `@Thread` |
 |---|---|---|---|---|---|
 | 1 | a block parameter of the enclosing function | by reference: called or passed on | **E4016** | **E4016** | **E4016** |
-| 2 | a value of a `@local` type (the scope parameter, a `Handle`, a `Guard`), a binding of LOCAL class (an unqualified address or slice), or a borrow of LOCAL class | by reference | **E7006** | **E7006** | **E7006** |
+| 2 | a value of a `@local` type (the scope parameter, a `Handle`, a `Guard`), a binding of LOCAL class (an unqualified address or slice), or a borrow of LOCAL class | by reference | **E7006**; a `const` view into an owner declared outside X: **the address by value** (step 28, below) | the same | **E7006** |
 | 3 | anything else | by reference, any class; may write `var`s; a `@Block` may not move, assign or deinitialize a captured non-copyable binding (**E6009**: it may run more than once, R1.5); a `@Scope` may (it runs exactly once, and the state change is the enclosing function's) | — | — | — |
 | 4 | a `@shared` place (`var` or `const`), or a binding whose type is non-copyable of class `shared` or `immutable` (a Mutex, an Atomic, a Channel, a `Frozen`, a `Shared`) | — | by reference if declared outside X; else by move | by reference if declared outside X; else **E6009** | by move |
 | 5 | a borrow of class `immutable` or `shared` (`const v = frozen.get()`, `const p = &hits`) | — | **the address by value**, carrying its anchors, if every anchor is declared outside X; else **E7006** | the same | **E7006** |
@@ -2104,8 +2164,7 @@ extent (§5.4).
   before it.
 - A name captured by an enclosing task literal keeps the row of its
   original binding when a nested literal captures it again.
-- **By-value parameters (K1).** *(Proposed by G2's review, G3; not
-  decided; worded again by the check of its follow-up.)* "A by-value
+- **By-value parameters (K1; G2's G3, built in step 21).** "A by-value
   parameter that row 7 takes (a `const`, copyable, of class plain,
   immutable or shared), whatever its type (a struct, an array, a tuple,
   an optional, a union, the receiver `self: Self`), is captured by copy,
@@ -2116,21 +2175,23 @@ extent (§5.4).
   wording, "a by-value parameter ... is captured by copy", read as
   written over the table, copied a by-value `owned.Box` (row 6) and a
   `Guard` (row 2) into a task, probe `127`.)* Probes `22`, `23`, `102`,
-  `127`; fixtures `w7001_byvalue_tuple_param_copied`,
-  `e6009_byvalue_owner_param_captured`, `param_alias_capture_runtime`.
+  `127`; fixtures `e6009_byvalue_owner_param_captured`,
+  `param_alias_capture_runtime`.
 - **Generic code.** The rows are decided for each generic instance, as
   §5.3 decides block kinds (`T = []const u8` is row 2, `T = u64` row 7,
-  probe `104`); until sema analyzes generic functions per instance, a
-  generic function holds no block literal in the regime (G4, §4.2).
+  probe `104`): sema types, walks and lowers a literal for each instance
+  (step 20), and so its captures.
 - **What row 2 costs (V12).** A task reads nothing LOCAL of its parent,
   not even read-only inside the extent that joins it: a `[]const u8`, a
   string in a plain `const` (type it `@immutable([]const u8)` and it is
-  row 7), a `std.ArrayList`, a struct with a slice, a `const v =
-  list.items()` of an owner. The data goes through as the items of
-  `parallel_*`, by copy, frozen (`freezeCopy`, or `Frozen.fromBox`
-  without a copy, one way), or under an `RwLock`. The diagnostic says
-  which. The way back is the first relaxation of L12: a `const` borrow
-  of an owner captured like row 5's.
+  row 7), a `std.ArrayList`, a struct with a slice. The data goes
+  through as the items of `parallel_*`, by copy, frozen (`freezeCopy`,
+  or `Frozen.fromBox` without a copy, one way), or under an `RwLock`.
+  The diagnostic says which. The first relaxation of L12 took part of it
+  back (step 28): a `const` view into an owner declared outside X is
+  captured like row 5's, the address by value, when nothing but owners
+  stands behind it (`spec/00-language/threads.xml`, TaskCaptures,
+  Views).
 
 **Why by reference is safe in rows 4 and 7, and by value in row 5.** By
 I7 the binding outlives every run. Row 7's binding is `const` and not
@@ -2144,8 +2205,7 @@ enforces for the extent. *(G2's preparation, F2:
 as written R4 (d) holds the anchors only while the borrow binding is in
 scope lexically, and r5 covers captures by reference only; a view
 declared in an inner block of the scope body leaves its anchor free
-before the extent ends.)* *(Proposed by G2's review, F2; not decided;
-worded again by the check of its follow-up.)* "A capture of a borrow by
+before the extent ends.)* As built in step 21: "A capture of a borrow by
 value (row 5) is a borrow of every anchor it carries until the extent X
 ends, as a by-reference capture is (r5): R4 (d) and (d′) hold those
 anchors still everywhere in S (or P) that can run after the literal
@@ -2184,7 +2244,11 @@ context are IF 2.3. The compiler's part:
    expression (`ir/inline.mlx:110-153`), and a higher-order function
    with a loop is never one. A later, measured option: specialize a
    higher-order function per literal through the generic-instance
-   queue.
+   queue. *(As built, step 20: the escape analysis knows every function a
+   block can have, `lir.FLAG_BLOCK`, so what a block captures and is given
+   stays in the frame where none of them lets it out. A sequential
+   capture is one word for each word of the binding, a struct's, union's
+   or array's own address where the block does not assign the whole.)*
 4. **A scope literal** is called exactly once by its primitive; its
    body's state changes (moves) are the enclosing function's, and
    lowering treats it like a nested block for drop flags.
@@ -2212,9 +2276,11 @@ context are IF 2.3. The compiler's part:
 - **No dynamic spawn.** A spawn needs a `*const Scope`, which exists
   only inside a scope literal and in functions handed one for the
   duration of a call.
-- **The automatic choice can be overridden (R1.13).** `scopeWith` and
-  `spawnWith` take `task.Options`: priority, core kind, memory domain,
-  a hard processor set, a deadline, the grain (IF 5.1); `Scope.thread`
+- **The automatic choice can be overridden (R1.13).** `scopeWith`
+  takes `task.Options`: priority, core kind, memory domain,
+  a hard processor set, a deadline, the grain (IF 5.1; a single task
+  takes none: `Scope.spawnWith` took them and did nothing with any, and
+  is gone); `Scope.thread`
   takes `std.thread.Options` (IF 5.2). They are plain values; the
   language adds nothing for them.
 - **No join deadlock** needs IF 5.1's join rule from the pool's first
@@ -2247,6 +2313,11 @@ loop back-edges of task block functions; it is not the default, because
 it changes code.
 
 ### 5.10 Deadlocks: what the compiler prevents
+
+As built (step 25, 2026-12-30) in spec/00-language/threads.xml,
+"Deadlocks"; what differs from this section is said in SMART-THREADS.md,
+"Step 25 as built": notes in place of marker instructions, levels that go
+through every mark, leaves, drops that are never made.
 
 **The `blocking(K)` modifier** (grammar §5.1) marks a function that may
 wait, with its kind on the function itself, so a free function is
@@ -2383,6 +2454,13 @@ scope joins it is V13.
   thread it would have to wait for.
 - There is no root scope and no `task.service`: a program's long-lived
   threads live in a scope its `main` opens, and `_start` is unchanged.
+- *As built (step 22):* the example is
+  `tests/threads/thread_two_ends_runtime.mlx`. A function may start a
+  thread and return its handle (`!Thread(T)`, `SpawnError!Thread(T)`):
+  the handle is a borrow of the `*const Scope` it was given. A `const` or
+  a parameter whose type copies is copied; a `var` whose type copies is
+  copied too and stays the body's; a view into memory of the spawning
+  thread is E7006, whether named or in a struct.
 - The raw layer (`std.thread.spawnRaw`, an `unsafe fn`, §6.1) is the
   only way to start a thread without these rules.
 
@@ -2452,9 +2530,8 @@ The raw boundary is `unsafe` (R8):
   (syscall 56, `codegen/memory.mlx:140-171`, with no target test), which
   goes through the compatibility layer. L1 makes it **W7004** on brixOS
   targets; once `std.thread.spawnRaw` runs on `thread_create` (step S1)
-  it becomes E7004 there. Its users: h264 and h265 move to `std.task`
-  (S3); the splash crew is off on brixOS
-  (`projects/desktop/splash/brixos.mlx:558-559`); mlxlibc takes
+  it becomes E7004 there. Its users: h264, h265 and the splash have left
+  it for the task pool (S3, built); mlxlibc takes
   `thread_create` on brixOS (X1); tests 298 and 315 stay Linux tests.
 - **Migration:** the six raw call sites wrap their spawn in `unsafe`:
   `std/src/h264/decode.mlx:5081`, `std/src/h265/decode.mlx:4241`,
@@ -2463,11 +2540,11 @@ The raw boundary is `unsafe` (R8):
   **a raw spawn does not put a program in the safe-thread regime** (IF
   1): the WebKit port (which reaches h264's spawn through
   `projects/webkit/port/mlx/media.mlx:17`) and the desktop get no
-  `thread_check`, no new diagnostic and no changed code (R1.10). Once
-  S3 ports h264's crew to std.task, a program that reaches the decoder
-  runs tasks and is in the regime like any other: it then pays
-  `thread_check`'s compile time (§11), and nothing at run time that std
-  does not ask for.
+  `thread_check`, no new diagnostic and no changed code (R1.10). That
+  holds since S3 too: the decoders' pictures run on the task pool, but by
+  its raw interface (IF 5.1a), for a picture outlives the call that
+  begins it and waits for an earlier one, which no task may. The splash
+  uses task blocks and is in the regime.
 
 **The raw layer of std** is `std.thread.spawnRaw(start: Start)` (IF
 5.2): natively `thread_create` (86) with a start record, on Linux
@@ -2924,7 +3001,7 @@ for x86_64-freestanding and aarch64-linux.
 | refused | `threads/e6007_assign_borrow.mlx` (`keep = list.items()`; `a[0] = box.get()`), `e6007_borrow_escapes_call.mlx` (`stash(list.items())`, the message names `saved`), `e6007_owner_from_borrow.mlx`, `e6007_launder_array.mlx` (R1.6, written with declarations: `one[0..]` and `view[0]` are borrows, the store into a global is refused) | E6007 |
 | refused | `threads/e6007_owner_wraps_borrow.mlx` (C2.3: `fn make()` returning `TestMutex(@shared(*u64)).init(&hits)`; a `TestMutex(@immutable([]const u8)).init(data.get())` that is then moved and returned; a user `wrap(v) -> Holder` with a non-copyable `Holder`, also around `&v[0]`; `wrap(f: *const Frozen(X))` that returns an owner around `f.get()`; the by-value `Ctx.{ .f = &frozen }` route) | E6007 at each move, send and return |
 | refused | `threads/e6007_generic_instance.mlx` (C2.6: `fn keep(comptime T: type, v: T)` stores `v`; called with `T = u64` it compiles, with a borrow argument it is refused, in one program) | E6007 for the one instance |
-| refused, once L5 is in | `threads/e6008_block_same_call.mlx` (K4: `each(&list, \|x\| { list.append(...) })`: the block's use of `list` is a borrow in the call's argument list beside `&list`). Written with L4; it needs L5's block literal, so `tests/run_borrows.sh` lists it as waiting until then | E6008 |
+| refused | `threads/e6008_block_same_call.mlx` (K4: `each(&list, \|x\| { list.append(...) })`: the block's use of `list` is a borrow in the call's argument list beside `&list`). In `tests/run_borrows.sh` | E6008 |
 | runs | `threads/owned_box_runtime.mlx`: a Box moved through three functions, borrowed in blocks, deinit counter 1 | exits 13 |
 | runs | `threads/borrow_binding_runtime.mlx`: a struct literal holding two borrows as a declaration's initializer; a test owner's `clone()` kept in an outer `var` and moved; a `TestMutex` around a borrowed address used where it is declared | exits 13 |
 | identity | every existing program (no class-qualified type) | byte-identical, no new diagnostic |
@@ -2960,7 +3037,7 @@ free of W6002 and W7005; in a program in the regime they are errors
   cancels and joins it. Every language fixture then passes alone; the
   runtime's S3 replaces the implementation behind the same API, and the
   same fixtures run concurrently.
-- **R5:** W7002 for task and each entries, which run serially until S3;
+- **R5:** W7002 for task and each entries, which run serially until S3 (L7 makes it E7008);
   **E7008 and E7012 for thread entries from this step** (the runtime
   critic's F9: a Safe Thread is concurrent from the day it exists, so
   it never runs under a rule that only warns). S3 needs L7 (IF 10).
@@ -2981,7 +3058,7 @@ free of W6002 and W7005; in a program in the regime they are errors
 | runs | `threads/turn_beside_threads.mlx`: a scope that starts a Safe Thread and runs a `std.turns` loop in its body, on the main thread | exits 13 |
 | runs | `threads/tagged_union_check_runtime.mlx` (C2.2: `critic2/p_uniontagged` in a program with a task literal): the active member's reads work; the inactive member's read traps | exits 13; a trap with a crash report |
 | identity | `threads/tagged_union_plain.mlx`: the same reads in a program with no task or thread literal | byte-identical to the build before L6 |
-| warns | `threads/w7002_task_global.mlx`, `threads/w7001_large_capture.mlx` | W7002, W7001 |
+| warns | `threads/w7001_large_capture.mlx` (and `w7002_task_global.mlx` until L7, which makes it `e7008_task_global.mlx`) | W7001 |
 
 **L7: R5 strict for tasks too (E7008), and the migration of
 thread-reachable globals.** The write sets (with mutable `&g` and atomic
@@ -3002,6 +3079,9 @@ in `unsafe`; the closure modules' globals inside `unsafe` (SMART-RUNTIME
 
 **L8: the deadlock rules, with the runtime's typed std.sync (S2).** The
 guard markers; kinds and levels in `thread_check`; E7016, E7017, E7018.
+(Built. The three that run end in `_runtime`; a channel's and a region's
+LOCAL element is refused by std's own words, `tools/check_std_sync.sh`,
+and not by E7006, so the two fixtures of that name are not there.)
 
 | Kind | Fixture | Expected |
 |---|---|---|
@@ -3014,7 +3094,12 @@ guard markers; kinds and levels in `thread_check`; E7016, E7017, E7018.
 **L9: Observatory.** Names in the symbol table (L6); the `.mlx_tasks`
 section; `mlx-codemap tasks PROGRAM` with the runtime's O1; `crashes`
 grouped by task. Test: `tools/check_crash_report.sh` gets a case where a
-trap inside a task names `path:line:task` and the worker.
+trap inside a task names `path:line:task` and the worker. *As built*
+(step 29, 2026-12-30): `object/task_table.mlx` writes the section after
+the line table, from the lowering's list of block literals, for x86_64
+executables; `std.taskwatch.literals` reads it. Table T1 has two rows more
+for it, std.sync's `says` and `takesLock` (`sync/watched.mlx`), which hand
+a lock's address to the watch.
 
 **L10: Nebula, the first user.**
 
@@ -3043,6 +3128,14 @@ trap inside a task names `path:line:task` and the worker.
   reaches it. Nebula's frames above 32 KiB (15 as built, SMART-THREADS
   step 3; 30 in an older compiler's binary) get the probe (C0).
 
+*As built* (SMART-THREADS step 24): the claim takes new tiles and puts
+them into the device when it settles, so no tile is made the device's
+own first and the old ones may be read all the while; the job has no
+address in it a body could take (`block()`, `write(...)`, `fill(...)`,
+`fail()`); the source and the mask are captured
+(`@immutable(*const View)`, by value, 5.5 row 5); `settle() -> bool`
+before `deinit` says whether memory was enough.
+
 Tests: Nebula's `projects/nebula/test.sh` with filters compared pixel
 for pixel against a serial run, and a scaling benchmark at
 `-smp 1/4/16`.
@@ -3052,7 +3145,9 @@ under `tools/aarch64_linux_emulator.py`.
 
 **L12: the first relaxations**, in the order measurements suggest:
 **V12 first** (a `const` borrow of an owner captured into an extent:
-the rules it needs, R4 (d′), the depth check and R6, exist after L4),
+the rules it needs, R4 (d′), the depth check and R6, exist after L4;
+built as step 28, with the nine things its review found: SMART-THREADS.md
+4.4, G2-REVIEW.md),
 then V5 (moves out of payloads; the error and payload captures, whose
 head lookahead §5.1 already has; with them V14), V2 (handles in local
 arrays), V1 (forward-only task parameters), V13, V3 (field drops,
@@ -3152,7 +3247,7 @@ Probe names are in `critic2/` unless they start with `lang3/`.
 | C2.2e | `union { ro: *const [4]u64, rw: *[4]u64 }`: the parent writes its by-reference-captured `const` table while tasks read it (`p_constcapture`) | refused | **E7004** at `c.rw` (an untagged address union). So row 7 of §5.5 holds: nobody writes a `const` in safe code |
 | C2.2f | `union { a: []u8, b: @immutable([]const u8) }` (a task's arena slice sent as "immutable static"); `union { a: *u64, b: @owned(*u64) }`; `union { bytes: [N]u8, s: Scope }`; `Raw.{ .bytes = a.bytes }` duplicating an owner (`p_unionowner`) | refused | **E7011** at the union's declaration: a class-qualified, sealed or non-copyable type is not a union member (V14) |
 | C2.2g | `[*]u64` indexed and sliced past its array (`p_manyptr`, `p_manyslice`), offset (`lang3/p_ptrarith`) | **outside**, stated | O2 (d). Bounded: class-qualified many-pointers only in sealed types (E7011); listed per thread entry |
-| C2.2h | a dead frame's address kept in a global (`p_globaladdr`) or returned (`lang3/p_retaddr`) | **outside**, stated | O2 (e). From a task it cannot reach a global or a thread-local (R5) |
+| C2.2h | a dead frame's address kept in a global (`p_globaladdr`) or returned (`lang3/p_retaddr`) | **outside**, stated | O2 (e). From a task it cannot reach a global or a thread-local (R5). Returned: **E6011** since step 28 |
 | C2.2i | a value made after `Turns.begin` and used after `turn`, in a task | **outside**, stated | O2 (f); §7.3 no longer says "safe without a further rule" |
 | C2.3a | `fn make() -> Mutex(@shared(*u64), 1) { var hits: @shared(u64) = 0; return Mutex(@shared(*u64), 1).init(&hits) }` | refused | `&hits` is a borrow (r3) of type `@shared(*u64)`, which the result's type holds: the result is a borrow (§4.3, clause 3), anchored at `hits`, a local: **E6007** at the `return` |
 | C2.3b | `const m = Mutex(@immutable([]const u8), 1).init(data.get())`, then `return m`, or `m` moved into a Safe Thread that reads after `data` is dropped | refused | `m` is a borrow binding of `data`: **E6007** at the return and at a send; **E7006** as a thread's capture; and `data` cannot be moved or dropped while `m` is in scope (E6008) |
@@ -3203,7 +3298,7 @@ Probe names are in `critic2/` unless they start with `lang3/`.
 | R1.9c | a value whose `deinit` waits (`Thread`'s join), dropped at a block's end before an earlier guard's unlock | refused / gone | automatic drops are calls for D1-D3: **E7016**. And `Thread(T)` has no `deinit` any more |
 | R1.9d | a task retries `trySend` while its only receiver helps in a join | **outside**, stated | not a blocking wait; O4. E7018's text no longer advises a retry loop |
 | R1.9e | kernel I/O under a guard whose other end is this program | **outside**, stated | allowed; O4; the runtime reports it over 10 ms |
-| R1.10 | WebKit and the desktop pulled into the threaded regime by h264's and the splash's raw spawns; W7003 in every build | gone | the gate is a task or thread block literal; `@spawnThread` does not count; W7003 does not exist (IF 9.9) |
+| R1.10 | WebKit and the desktop pulled into the threaded regime by h264's and the splash's raw spawns; W7003 in every build | gone | the gate is a task or thread block literal; `@spawnThread` and the pool's raw interface do not count; W7003 does not exist (IF 9.9) |
 | R1.12 | a raw thread with `tls = 0` enters an export of a linked program and faults on `fs:[8]` | gone | the prologue reads no FS; it is unchanged (IF 9.5) |
 | R1.13a | a `Thread(R)` in a struct field is never joined | safe | Safe Threads are bound to a scope, which cancels and joins them; `Thread(T)` is a borrow with no `deinit` (§5.11) |
 | R1.13b | `Outcome(R)` read by field for a non-copyable R | gone | `join() -> !T` unwrapped by `try`; `wait()` and `state()` return a plain enum (§5.8) |

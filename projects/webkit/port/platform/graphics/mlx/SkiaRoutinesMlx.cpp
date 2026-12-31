@@ -8,10 +8,10 @@
 // and a pixel of a glyph 540 ns, 44 % of the painting of a page of text.
 // Skia chooses these routines at run time through the function pointers
 // of SkOpts (SkOpts.h: what its SSE, AVX and NEON versions replace); the
-// port sets them, once, to the same arithmetic on plain integers: two
-// channels a multiplication (SkColorPriv.h's SkAlphaMulQ), whole words
-// stored. The results are the portable routines', bit for bit
-// (tests/skia/check.sh compares them).
+// port sets them, once, to the same arithmetic (SkColorPriv.h's SkAlphaMulQ)
+// on the processor's vector registers, which are libmlxpixels.so's
+// (port/MlxWebPixels.h), and to fills of whole words. The results are the
+// portable routines', bit for bit (tests/skia/check.sh compares them).
 #include "config.h"
 #include "MlxSkiaRoutines.h"
 
@@ -24,70 +24,38 @@ WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_BEGIN
 #include "src/core/SkColorPriv.h"
 #include "src/core/SkMemset.h"
 WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_END
+#include "port/MlxWebPixels.h"
 #include <algorithm>
 #include <climits>
 #include <cstring>
 
 namespace WebCore {
 
-static constexpr uint32_t channelMask = 0x00FF00FF;
-
-// Each channel of PIXEL times SCALE (1 to 256) / 256.
-static inline uint32_t scaled(uint32_t pixel, uint32_t scale)
-{
-    uint32_t redBlue = (((pixel & channelMask) * scale) >> 8) & channelMask;
-    uint32_t alphaGreen = (((pixel >> 8) & channelMask) * scale) & ~channelMask;
-    return redBlue | alphaGreen;
-}
-
 // A premultiplied COLOR over COUNT pixels (SkBlitRow_opts.h's
 // blit_row_color32: the pixel scaled by 256 - alpha's complement, the colour
 // added).
 static void blitRowColor32(SkPMColor* destination, int count, SkPMColor color)
 {
-    uint32_t scale = 256 - SkGetPackedA32(color);
-    for (int i = 0; i < count; ++i)
-        destination[i] = scaled(destination[i], scale) + color;
+    if (count > 0)
+        mlxweb_pixels_row_color(destination, count, 256 - SkGetPackedA32(color), color);
 }
 
 // Premultiplied SOURCE pixels over DESTINATION's (SkPMSrcOver).
 static void blitRowS32AOpaque(SkPMColor* destination, const SkPMColor* source, int count, U8CPU)
 {
-    for (int i = 0; i < count; ++i) {
-        uint32_t pixel = source[i];
-        uint32_t alpha = pixel >> 24;
-        if (alpha == 255)
-            destination[i] = pixel;
-        else if (pixel)
-            destination[i] = pixel + scaled(destination[i], 256 - alpha);
-    }
+    if (count > 0)
+        mlxweb_pixels_row_over(destination, source, count);
 }
 
 // COLOR through a MASK of coverage (a glyph's, 0 to 255 a pixel) over
 // DESTINATION (SkBlitMask_opts.h's blit_mask_d32_a8): the colour scaled by
 // the coverage, over the pixel. Its three cases are one: for an opaque
 // colour, black among them, the scaled colour's alpha is the coverage
-// itself. (Of 0 it leaves the pixel as it is, of 255 an opaque colour
-// replaces it: most of a glyph's pixels.)
+// itself.
 static void blitMaskD32A8(SkPMColor* destination, size_t destinationRowBytes, const SkAlpha* mask, size_t maskRowBytes, SkColor color, int width, int height)
 {
-    const uint32_t premultiplied = SkPreMultiplyColor(color);
-    const uint32_t full = SkGetPackedA32(premultiplied) == 255 ? 255 : 256;
-    for (; height > 0; --height) {
-        for (int i = 0; i < width; ++i) {
-            uint32_t coverage = mask[i];
-            if (!coverage)
-                continue;
-            if (coverage == full) {
-                destination[i] = premultiplied;
-                continue;
-            }
-            uint32_t source = scaled(premultiplied, coverage + 1);
-            destination[i] = source + scaled(destination[i], 256 - (source >> 24));
-        }
-        destination = reinterpret_cast<SkPMColor*>(reinterpret_cast<char*>(destination) + destinationRowBytes);
-        mask += maskRowBytes;
-    }
+    if (width > 0 && height > 0)
+        mlxweb_pixels_row_mask(destination, destinationRowBytes, mask, maskRowBytes, width, height, SkPreMultiplyColor(color));
 }
 
 template<typename T>

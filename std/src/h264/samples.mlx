@@ -1,0 +1,1118 @@
+// std.h264.samples: what std.h264.decode does to samples by the block: the
+// prediction from another picture (8.4.2.2, 8.4.2.3), the 4x4 transform
+// (8.5.12) and the deblocking filter's edges (8.7.2). Two ways each, with the same bits: SSE2 texts,
+// which every x86-64 runs, and loops in Mlx, for other processors and to
+// hold the texts against (tests/937_h264_samples_runtime.mlx).
+//
+// Blocks are 16, 8, 4 or (chroma) 2 samples wide.
+const builtin = @import("builtin")
+
+// For tests: the loops in Mlx alone.
+pub var plain: bool = false
+
+fn isNative() -> bool {
+    if comptime builtin.arch == builtin.Arch.x86_64 { return !plain }
+    return false
+}
+
+fn clamped(value: i32) -> u8 {
+    if value < 0 { return 0 }
+    if value > 255 { return 255 }
+    return @intCast(u8, value)
+}
+
+// ---- Copies and means ----
+
+noinline fn copyNative(comptime BYTES: u32, to: [*]u8, toStride: usize, from: [*]const u8, stride: usize, rows: usize) -> void {
+    unsafe { @asm(void, "
+            .balign 16
+        next:
+            .if {BYTES} == 16
+            movdqu  xmm0, [{from}]
+            movdqu  [{to}], xmm0
+            .else
+            .if {BYTES} == 8
+            movq    xmm0, qword [{from}]
+            movq    qword [{to}], xmm0
+            .else
+            movd    xmm0, dword [{from}]
+            movd    dword [{to}], xmm0
+            .endif
+            .endif
+            add     {from}, {stride}
+            add     {to}, {toStride}
+            dec     {rows}
+            jnz     next
+        ",
+        .to = spent(reg, to), .toStride = in(reg, toStride), .from = spent(reg, from), .stride = in(reg, stride), .rows = spent(reg, rows),
+        .BYTES = const(BYTES), clobber(xmm0)) }
+}
+
+// `rows` rows of `width` samples as they are.
+pub fn copy(to: [*]u8, toStride: usize, from: [*]const u8, stride: usize, width: usize, rows: usize) -> void {
+    if isNative() && rows != 0 {
+        if width == 16 {
+            copyNative(16, to, toStride, from, stride, rows)
+            return
+        }
+        if width == 8 {
+            copyNative(8, to, toStride, from, stride, rows)
+            return
+        }
+        if width == 4 {
+            copyNative(4, to, toStride, from, stride, rows)
+            return
+        }
+    }
+    var y: usize = 0
+    while y < rows {
+        var x: usize = 0
+        while x < width {
+            to[y * toStride + x] = from[y * stride + x]
+            x += 1
+        }
+        y += 1
+    }
+}
+
+noinline fn meanNative(comptime BYTES: u32, to: [*]u8, toStride: usize, from: [*]const u8, stride: usize, rows: usize) -> void {
+    unsafe { @asm(void, "
+            .balign 16
+        next:
+            .if {BYTES} == 16
+            movdqu  xmm0, [{from}]
+            movdqu  xmm1, [{to}]
+            pavgb   xmm0, xmm1
+            movdqu  [{to}], xmm0
+            .else
+            .if {BYTES} == 8
+            movq    xmm0, qword [{from}]
+            movq    xmm1, qword [{to}]
+            pavgb   xmm0, xmm1
+            movq    qword [{to}], xmm0
+            .else
+            movd    xmm0, dword [{from}]
+            movd    xmm1, dword [{to}]
+            pavgb   xmm0, xmm1
+            movd    dword [{to}], xmm0
+            .endif
+            .endif
+            add     {from}, {stride}
+            add     {to}, {toStride}
+            dec     {rows}
+            jnz     next
+        ",
+        .to = spent(reg, to), .toStride = in(reg, toStride), .from = spent(reg, from), .stride = in(reg, stride), .rows = spent(reg, rows),
+        .BYTES = const(BYTES), clobber(xmm0, xmm1)) }
+}
+
+// Each sample of `to` the mean of itself and `from`'s, rounded up.
+pub fn mean(to: [*]u8, toStride: usize, from: [*]const u8, stride: usize, width: usize, rows: usize) -> void {
+    if isNative() && rows != 0 {
+        if width == 16 {
+            meanNative(16, to, toStride, from, stride, rows)
+            return
+        }
+        if width == 8 {
+            meanNative(8, to, toStride, from, stride, rows)
+            return
+        }
+        if width == 4 {
+            meanNative(4, to, toStride, from, stride, rows)
+            return
+        }
+    }
+    var y: usize = 0
+    while y < rows {
+        var x: usize = 0
+        while x < width {
+            to[y * toStride + x] = @intCast(u8, (@intCast(u32, to[y * toStride + x]) + @intCast(u32, from[y * stride + x]) + 1) >> 1)
+            x += 1
+        }
+        y += 1
+    }
+}
+
+// ---- Luma between samples (8.4.2.2.1) ----
+
+// Six neighbours a to f: a - 5b + 20c + 20d - 5e + f.
+const TAPS = "
+        .macro take reg, at
+        .if {EIGHT}
+        movq    {reg}, qword [{at}]
+        .else
+        movd    {reg}, dword [{at}]
+        .endif
+        punpcklbw {reg}, xmm7
+        .endm
+
+        // The sums a + f, b + e, c + d in xmm0, xmm1, xmm2: xmm0 the whole.
+        .macro taps
+        psllw   xmm2, 2
+        psubw   xmm2, xmm1
+        movdqa  xmm1, xmm2
+        psllw   xmm2, 2
+        paddw   xmm2, xmm1
+        paddw   xmm0, xmm2
+        .endm
+
+        .macro give
+        packuswb xmm0, xmm0
+        .if {EIGHT}
+        movq    qword [{to}], xmm0
+        .else
+        movd    dword [{to}], xmm0
+        .endif
+        .endm
+
+        // 16 in every word of xmm6, 0 in xmm7.
+        .macro constants
+        pxor    xmm7, xmm7
+        pcmpeqd xmm6, xmm6
+        psrlw   xmm6, 15
+        psllw   xmm6, 4
+        .endm
+
+        .macro across
+        take    xmm0, {from}
+        take    xmm1, {from} + 1
+        take    xmm2, {from} + 2
+        take    xmm3, {from} + 3
+        take    xmm4, {from} + 4
+        take    xmm5, {from} + 5
+        paddw   xmm0, xmm5
+        paddw   xmm1, xmm4
+        paddw   xmm2, xmm3
+        taps
+        .endm
+    "
+
+noinline fn acrossNative(comptime EIGHT: u32, to: [*]u8, toStride: usize, from: [*]const u8, stride: usize, rows: usize) -> void {
+    unsafe { @asm(void, TAPS, "
+            constants
+            .balign 16
+        next:
+            across
+            paddw   xmm0, xmm6
+            psraw   xmm0, 5
+            give
+            add     {from}, {stride}
+            add     {to}, {toStride}
+            dec     {rows}
+            jnz     next
+        ",
+        .to = spent(reg, to), .toStride = in(reg, toStride), .from = spent(reg, from), .stride = in(reg, stride), .rows = spent(reg, rows),
+        .EIGHT = const(EIGHT), clobber(xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7)) }
+}
+
+noinline fn downNative(comptime EIGHT: u32, to: [*]u8, toStride: usize, from: [*]const u8, stride: usize, rows: usize) -> void {
+    unsafe { @asm(void, TAPS, "
+            constants
+            // The rows a to e in xmm8 to xmm12.
+            take    xmm8, {from}
+            take    xmm9, {from} + {stride}
+            lea     {from}, [{from} + {stride} * 2]
+            take    xmm10, {from}
+            take    xmm11, {from} + {stride}
+            lea     {from}, [{from} + {stride} * 2]
+            take    xmm12, {from}
+            .balign 16
+        next:
+            add     {from}, {stride}
+            take    xmm5, {from}
+            movdqa  xmm0, xmm8
+            movdqa  xmm1, xmm9
+            movdqa  xmm2, xmm10
+            paddw   xmm0, xmm5
+            paddw   xmm1, xmm12
+            paddw   xmm2, xmm11
+            taps
+            paddw   xmm0, xmm6
+            psraw   xmm0, 5
+            give
+            movdqa  xmm8, xmm9
+            movdqa  xmm9, xmm10
+            movdqa  xmm10, xmm11
+            movdqa  xmm11, xmm12
+            movdqa  xmm12, xmm5
+            add     {to}, {toStride}
+            dec     {rows}
+            jnz     next
+        ",
+        .to = spent(reg, to), .toStride = in(reg, toStride), .from = spent(reg, from), .stride = in(reg, stride), .rows = spent(reg, rows),
+        .EIGHT = const(EIGHT), clobber(xmm0, xmm1, xmm2, xmm5, xmm6, xmm7, xmm8, xmm9, xmm10, xmm11, xmm12)) }
+}
+
+// Down over the unrounded sums across. ((a - 5b + 20c + 512) >> 10 in 16
+// bits: a - 5b + 20c is 16 * (((a - b) / 4 - b + c) / 4 + c), whose
+// quotients rounded down one after the other are the whole's; the sum
+// that could pass 16 bits saturates, and is clipped either way.)
+noinline fn bothNative(comptime EIGHT: u32, to: [*]u8, toStride: usize, from: [*]const u8, stride: usize, rows: usize) -> void {
+    unsafe { @asm(void, TAPS, "
+            .macro sums reg
+            across
+            movdqa  {reg}, xmm0
+            add     {from}, {stride}
+            .endm
+
+            constants
+            sums    xmm8
+            sums    xmm9
+            sums    xmm10
+            sums    xmm11
+            sums    xmm12
+            // 32.
+            paddw   xmm6, xmm6
+            .balign 16
+        next:
+            across
+            movdqa  xmm5, xmm0
+            paddw   xmm0, xmm8
+            movdqa  xmm1, xmm9
+            movdqa  xmm2, xmm10
+            paddw   xmm1, xmm12
+            paddw   xmm2, xmm11
+            psubw   xmm0, xmm1
+            psraw   xmm0, 2
+            psubsw  xmm0, xmm1
+            paddsw  xmm0, xmm2
+            psraw   xmm0, 2
+            paddw   xmm0, xmm2
+            paddw   xmm0, xmm6
+            psraw   xmm0, 6
+            give
+            movdqa  xmm8, xmm9
+            movdqa  xmm9, xmm10
+            movdqa  xmm10, xmm11
+            movdqa  xmm11, xmm12
+            movdqa  xmm12, xmm5
+            add     {from}, {stride}
+            add     {to}, {toStride}
+            dec     {rows}
+            jnz     next
+        ",
+        .to = spent(reg, to), .toStride = in(reg, toStride), .from = spent(reg, from), .stride = in(reg, stride), .rows = spent(reg, rows),
+        .EIGHT = const(EIGHT), clobber(xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, xmm9, xmm10, xmm11, xmm12)) }
+}
+
+fn sixOf(at: [*]const u8, step: usize) -> i32 {
+    return @intCast(i32, at[0]) - 5 * @intCast(i32, at[step]) + 20 * @intCast(i32, at[step * 2]) + 20 * @intCast(i32, at[step * 3]) - 5 * @intCast(i32, at[step * 4]) + @intCast(i32, at[step * 5])
+}
+
+// The half samples between two of a row; `from` is two samples before the
+// first.
+pub fn across(to: [*]u8, toStride: usize, from: [*]const u8, stride: usize, width: usize, rows: usize) -> void {
+    if isNative() && rows != 0 && width & 3 == 0 {
+        var x: usize = 0
+        while x + 8 <= width {
+            acrossNative(1, &to[x], toStride, &from[x], stride, rows)
+            x += 8
+        }
+        if x < width { acrossNative(0, &to[x], toStride, &from[x], stride, rows) }
+        return
+    }
+    var y: usize = 0
+    while y < rows {
+        var x: usize = 0
+        while x < width {
+            to[y * toStride + x] = clamped((sixOf(&from[y * stride + x], 1) + 16) >> 5)
+            x += 1
+        }
+        y += 1
+    }
+}
+
+// The half samples between two of a column; `from` is two rows above.
+pub fn down(to: [*]u8, toStride: usize, from: [*]const u8, stride: usize, width: usize, rows: usize) -> void {
+    if isNative() && rows != 0 && width & 3 == 0 {
+        var x: usize = 0
+        while x + 8 <= width {
+            downNative(1, &to[x], toStride, &from[x], stride, rows)
+            x += 8
+        }
+        if x < width { downNative(0, &to[x], toStride, &from[x], stride, rows) }
+        return
+    }
+    var y: usize = 0
+    while y < rows {
+        var x: usize = 0
+        while x < width {
+            to[y * toStride + x] = clamped((sixOf(&from[y * stride + x], stride) + 16) >> 5)
+            x += 1
+        }
+        y += 1
+    }
+}
+
+// The half samples in the middle of four; `from` is two rows above and
+// two samples before.
+pub fn both(to: [*]u8, toStride: usize, from: [*]const u8, stride: usize, width: usize, rows: usize) -> void {
+    if isNative() && rows != 0 && width & 3 == 0 {
+        var x: usize = 0
+        while x + 8 <= width {
+            bothNative(1, &to[x], toStride, &from[x], stride, rows)
+            x += 8
+        }
+        if x < width { bothNative(0, &to[x], toStride, &from[x], stride, rows) }
+        return
+    }
+    var x: usize = 0
+    while x < width {
+        // The unrounded sums across of six rows, the oldest first.
+        var sums: [6]i32 = undefined
+        var y: usize = 0
+        while y < 5 {
+            sums[y + 1] = sixOf(&from[y * stride + x], 1)
+            y += 1
+        }
+        y = 0
+        while y < rows {
+            var k: usize = 0
+            while k < 5 {
+                sums[k] = sums[k + 1]
+                k += 1
+            }
+            sums[5] = sixOf(&from[(y + 5) * stride + x], 1)
+            to[y * toStride + x] = clamped((sums[0] - 5 * sums[1] + 20 * sums[2] + 20 * sums[3] - 5 * sums[4] + sums[5] + 512) >> 10)
+            y += 1
+        }
+        x += 1
+    }
+}
+
+// The luma prediction at quarter `fx`, `fy` (Table 8-12) of a block
+// `width` x `rows`; `from` is two rows above and two samples before the
+// block in the other picture, `room` 256 bytes.
+pub fn luma(to: [*]u8, toStride: usize, from: [*]const u8, stride: usize, width: usize, rows: usize, fx: usize, fy: usize, room: [*]u8) -> void {
+    const here = stride * 2 + 2
+    if fx == 0 && fy == 0 {
+        copy(to, toStride, &from[here], stride, width, rows)
+    } else if fy == 0 {
+        across(to, toStride, &from[stride * 2], stride, width, rows)
+        if fx != 2 { mean(to, toStride, &from[here + (fx >> 1)], stride, width, rows) }
+    } else if fx == 0 {
+        down(to, toStride, &from[2], stride, width, rows)
+        if fy != 2 { mean(to, toStride, &from[here + (fy >> 1) * stride], stride, width, rows) }
+    } else {
+        if fx == 2 || fy == 2 { both(to, toStride, from, stride, width, rows) } else { down(to, toStride, &from[2 + (fx >> 1)], stride, width, rows) }
+        if fx == 2 && fy == 2 { return }
+        if fy == 2 { down(room, 16, &from[2 + (fx >> 1)], stride, width, rows) } else { across(room, 16, &from[(2 + (fy >> 1)) * stride], stride, width, rows) }
+        mean(to, toStride, room, 16, width, rows)
+    }
+}
+
+// ---- Chroma between samples (8.4.2.2.2) ----
+
+noinline fn eighthsNative(comptime EIGHT: u32, to: [*]u8, toStride: usize, from: [*]const u8, stride: usize, rows: usize, fx: u32, fy: u32) -> void {
+    unsafe { @asm(void, "
+            .macro take reg, at
+            .if {EIGHT}
+            movq    {reg}, qword [{at}]
+            .else
+            movd    {reg}, dword [{at}]
+            .endif
+            punpcklbw {reg}, xmm7
+            .endm
+            .macro spread reg, value
+            movd    {reg}, {value}
+            pshuflw {reg}, {reg}, 0
+            punpcklqdq {reg}, {reg}
+            .endm
+
+            pxor    xmm7, xmm7
+            // xmm8: (8 - fx) in every word, xmm9: fx; xmm10, xmm11: fy's.
+            spread  xmm9, {fx}
+            spread  xmm11, {fy}
+            pcmpeqd xmm6, xmm6
+            psrlw   xmm6, 15
+            psllw   xmm6, 3
+            movdqa  xmm8, xmm6
+            movdqa  xmm10, xmm6
+            psubw   xmm8, xmm9
+            psubw   xmm10, xmm11
+            // 32.
+            psllw   xmm6, 2
+            // The first row across.
+            take    xmm0, {from}
+            take    xmm1, {from} + 1
+            pmullw  xmm0, xmm8
+            pmullw  xmm1, xmm9
+            paddw   xmm0, xmm1
+            .balign 16
+        next:
+            add     {from}, {stride}
+            take    xmm2, {from}
+            take    xmm3, {from} + 1
+            pmullw  xmm2, xmm8
+            pmullw  xmm3, xmm9
+            paddw   xmm2, xmm3
+            movdqa  xmm4, xmm2
+            pmullw  xmm0, xmm10
+            pmullw  xmm2, xmm11
+            paddw   xmm0, xmm2
+            paddw   xmm0, xmm6
+            psrlw   xmm0, 6
+            packuswb xmm0, xmm0
+            .if {EIGHT}
+            movq    qword [{to}], xmm0
+            .else
+            movd    dword [{to}], xmm0
+            .endif
+            movdqa  xmm0, xmm4
+            add     {to}, {toStride}
+            dec     {rows}
+            jnz     next
+        ",
+        .to = spent(reg, to), .toStride = in(reg, toStride), .from = spent(reg, from), .stride = in(reg, stride), .rows = spent(reg, rows), .fx = in(reg, fx), .fy = in(reg, fy),
+        .EIGHT = const(EIGHT), clobber(xmm0, xmm1, xmm2, xmm3, xmm4, xmm6, xmm7, xmm8, xmm9, xmm10, xmm11)) }
+}
+
+// The chroma prediction at eighths `fx`, `fy`; `from` is the block's
+// first sample in the other picture, of which one row and one column more
+// are read.
+pub fn eighths(to: [*]u8, toStride: usize, from: [*]const u8, stride: usize, width: usize, rows: usize, fx: usize, fy: usize) -> void {
+    if isNative() && rows != 0 {
+        if width == 8 {
+            eighthsNative(1, to, toStride, from, stride, rows, @intCast(u32, fx), @intCast(u32, fy))
+            return
+        }
+        if width == 4 {
+            eighthsNative(0, to, toStride, from, stride, rows, @intCast(u32, fx), @intCast(u32, fy))
+            return
+        }
+    }
+    const a = @intCast(u32, (8 - fx) * (8 - fy))
+    const b = @intCast(u32, fx * (8 - fy))
+    const c = @intCast(u32, (8 - fx) * fy)
+    const d = @intCast(u32, fx * fy)
+    var y: usize = 0
+    while y < rows {
+        const row: [*]const u8 = &from[y * stride]
+        var x: usize = 0
+        while x < width {
+            to[y * toStride + x] = @intCast(u8, (a * @intCast(u32, row[x]) + b * @intCast(u32, row[x + 1]) + c * @intCast(u32, row[stride + x]) + d * @intCast(u32, row[stride + x + 1]) + 32) >> 6)
+            x += 1
+        }
+        y += 1
+    }
+}
+
+// ---- Weighted prediction (8.4.2.3.2) ----
+
+noinline fn weighNative(comptime EIGHT: u32, to: [*]u8, other: [*]const u8, stride: usize, rows: usize, pair: u32, round: u32, shift: u32, offset: u32) -> void {
+    unsafe { @asm(void, "
+            // The two weights in pairs, in xmm3; the round in xmm4, the
+            // offset in xmm6.
+            movd    xmm3, {pair}
+            pshufd  xmm3, xmm3, 0
+            movd    xmm4, {round}
+            pshufd  xmm4, xmm4, 0
+            movd    xmm5, {shift}
+            movd    xmm6, {offset}
+            pshufd  xmm6, xmm6, 0
+            pxor    xmm7, xmm7
+            .balign 16
+        next:
+            .if {EIGHT}
+            movq    xmm0, qword [{to}]
+            movq    xmm1, qword [{other}]
+            .else
+            movd    xmm0, dword [{to}]
+            movd    xmm1, dword [{other}]
+            .endif
+            punpcklbw xmm0, xmm1
+            movdqa  xmm2, xmm0
+            punpcklbw xmm0, xmm7
+            punpckhbw xmm2, xmm7
+            pmaddwd xmm0, xmm3
+            pmaddwd xmm2, xmm3
+            paddd   xmm0, xmm4
+            paddd   xmm2, xmm4
+            psrad   xmm0, xmm5
+            psrad   xmm2, xmm5
+            paddd   xmm0, xmm6
+            paddd   xmm2, xmm6
+            packssdw xmm0, xmm2
+            packuswb xmm0, xmm0
+            .if {EIGHT}
+            movq    qword [{to}], xmm0
+            .else
+            movd    dword [{to}], xmm0
+            .endif
+            add     {to}, {stride}
+            add     {other}, {stride}
+            dec     {rows}
+            jnz     next
+        ",
+        .to = spent(reg, to), .other = spent(reg, other), .stride = in(reg, stride), .rows = spent(reg, rows),
+        .pair = in(reg, pair), .round = in(reg, round), .shift = in(reg, shift), .offset = in(reg, offset),
+        .EIGHT = const(EIGHT), clobber(xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7)) }
+}
+
+// Each sample of `to` ((to * w0 + other * w1 + round) >> shift) + offset.
+// (Rows of both are `stride` apart; the weights within -128..128.)
+pub fn weigh(to: [*]u8, other: [*]const u8, stride: usize, width: usize, rows: usize, w0: i32, w1: i32, round: i32, shift: u32, offset: i32) -> void {
+    if isNative() && rows != 0 && width & 3 == 0 {
+        const pair = @bitCast(u32, w0) & 65535 | @bitCast(u32, w1) << 16
+        var x: usize = 0
+        while x + 8 <= width {
+            weighNative(1, &to[x], &other[x], stride, rows, pair, @bitCast(u32, round), shift, @bitCast(u32, offset))
+            x += 8
+        }
+        if x < width { weighNative(0, &to[x], &other[x], stride, rows, pair, @bitCast(u32, round), shift, @bitCast(u32, offset)) }
+        return
+    }
+    var y: usize = 0
+    while y < rows {
+        var x: usize = 0
+        while x < width {
+            const at = y * stride + x
+            to[at] = clamped(((@intCast(i32, to[at]) * w0 + @intCast(i32, other[at]) * w1 + round) >> @intCast(u5, shift)) + offset)
+            x += 1
+        }
+        y += 1
+    }
+}
+
+// ---- The 4x4 transform (8.5.12) ----
+
+noinline fn transformNative(d: [*]const i32, to: [*]u8, stride: usize) -> void {
+    unsafe { @asm(void, "
+            // Rows xmm0 to xmm3 turned.
+            .macro turn
+            movdqa  xmm4, xmm0
+            punpckldq xmm0, xmm1
+            punpckhdq xmm4, xmm1
+            movdqa  xmm5, xmm2
+            punpckldq xmm2, xmm3
+            punpckhdq xmm5, xmm3
+            movdqa  xmm1, xmm0
+            punpcklqdq xmm0, xmm2
+            punpckhqdq xmm1, xmm2
+            movdqa  xmm2, xmm4
+            punpcklqdq xmm2, xmm5
+            punpckhqdq xmm4, xmm5
+            movdqa  xmm3, xmm4
+            .endm
+            .macro pass
+            movdqa  xmm4, xmm0
+            paddd   xmm4, xmm2
+            psubd   xmm0, xmm2
+            movdqa  xmm5, xmm1
+            psrad   xmm5, 1
+            psubd   xmm5, xmm3
+            psrad   xmm3, 1
+            paddd   xmm3, xmm1
+            movdqa  xmm1, xmm0
+            paddd   xmm1, xmm5
+            movdqa  xmm2, xmm0
+            psubd   xmm2, xmm5
+            movdqa  xmm0, xmm4
+            paddd   xmm0, xmm3
+            psubd   xmm4, xmm3
+            movdqa  xmm3, xmm4
+            .endm
+            // Two rows' residual, in {a} and {b}, onto their samples.
+            .macro onto a, b
+            paddd   {a}, xmm6
+            paddd   {b}, xmm6
+            psrad   {a}, 6
+            psrad   {b}, 6
+            packssdw {a}, {b}
+            movd    xmm4, dword [{to}]
+            movd    xmm5, dword [{to} + {stride}]
+            punpckldq xmm4, xmm5
+            punpcklbw xmm4, xmm7
+            paddw   xmm4, {a}
+            packuswb xmm4, xmm4
+            movd    dword [{to}], xmm4
+            psrlq   xmm4, 32
+            movd    dword [{to} + {stride}], xmm4
+            .endm
+
+            movdqu  xmm0, [{d}]
+            movdqu  xmm1, [{d} + 16]
+            movdqu  xmm2, [{d} + 32]
+            movdqu  xmm3, [{d} + 48]
+            turn
+            pass
+            turn
+            pass
+            pxor    xmm7, xmm7
+            // 32.
+            pcmpeqd xmm6, xmm6
+            psrld   xmm6, 31
+            pslld   xmm6, 5
+            onto    xmm0, xmm1
+            lea     {to}, [{to} + {stride} * 2]
+            onto    xmm2, xmm3
+        ",
+        .d = in(reg, d), .to = spent(reg, to), .stride = in(reg, stride),
+        clobber(xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7)) }
+}
+
+// The scaled coefficients `d` of a 4x4 block (row by row, each within 16
+// bits) transformed and added to the samples at `to`.
+pub fn transform4(d: [*]const i32, to: [*]u8, stride: usize) -> void {
+    if isNative() {
+        transformNative(d, to, stride)
+        return
+    }
+    var turned: [16]i32 = undefined
+    var i: usize = 0
+    while i < 4 {
+        const a = d[i * 4]
+        const b = d[i * 4 + 1]
+        const c = d[i * 4 + 2]
+        const e = d[i * 4 + 3]
+        const e0 = a + c
+        const e1 = a - c
+        const e2 = (b >> 1) - e
+        const e3 = b + (e >> 1)
+        turned[i] = e0 + e3
+        turned[4 + i] = e1 + e2
+        turned[8 + i] = e1 - e2
+        turned[12 + i] = e0 - e3
+        i += 1
+    }
+    i = 0
+    while i < 4 {
+        const a = turned[i * 4]
+        const b = turned[i * 4 + 1]
+        const c = turned[i * 4 + 2]
+        const e = turned[i * 4 + 3]
+        const f0 = a + c
+        const f1 = a - c
+        const f2 = (b >> 1) - e
+        const f3 = b + (e >> 1)
+        to[i] = clamped(@intCast(i32, to[i]) + ((f0 + f3 + 32) >> 6))
+        to[stride + i] = clamped(@intCast(i32, to[stride + i]) + ((f1 + f2 + 32) >> 6))
+        to[2 * stride + i] = clamped(@intCast(i32, to[2 * stride + i]) + ((f1 - f2 + 32) >> 6))
+        to[3 * stride + i] = clamped(@intCast(i32, to[3 * stride + i]) + ((f0 - f3 + 32) >> 6))
+        i += 1
+    }
+}
+
+// ---- The deblocking filter's edges (8.7.2.2 to 8.7.2.4) ----
+
+// What an edge of eight samples is filtered with, each in eight words:
+// alpha, beta, (alpha >> 2) + 2, and tC0 of each sample (-1: bS is 0, the
+// sample is left as it is); then room for the samples about an edge down
+// the picture, turned.
+pub const Edge = struct {
+    alpha: [8]i16
+    beta: [8]i16
+    near: [8]i16
+    tc0: [8]i16
+    turned: [64]u8
+}
+
+const EDGES = "
+        .macro take reg, at
+        movq    {reg}, qword [{at}]
+        punpcklbw {reg}, xmm7
+        .endm
+
+        .macro give reg, at
+        packuswb {reg}, {reg}
+        movq    qword [{at}], {reg}
+        .endm
+
+        // {out} all ones where |{a} - {b}| < {limit}; {t} is spent.
+        .macro under out, a, b, limit, t
+        movdqa  {t}, {a}
+        psubw   {t}, {b}
+        pxor    {out}, {out}
+        psubw   {out}, {t}
+        pmaxsw  {t}, {out}
+        movdqu  {out}, [{limit}]
+        pcmpgtw {out}, {t}
+        .endm
+
+        // p1, p0, q0, q1 in xmm0 to xmm3; the samples to filter in xmm8.
+        .macro nearest
+        pxor    xmm7, xmm7
+        mov     {row}, {at}
+        sub     {row}, {step}
+        take    xmm1, {row}
+        sub     {row}, {step}
+        take    xmm0, {row}
+        take    xmm2, {at}
+        take    xmm3, {at} + {step}
+        under   xmm8, xmm1, xmm2, {limits}, xmm4
+        under   xmm5, xmm0, xmm1, {limits} + 16, xmm4
+        under   xmm6, xmm3, xmm2, {limits} + 16, xmm4
+        pand    xmm8, xmm5
+        pand    xmm8, xmm6
+        .endm
+
+        // {a} within -{limit} .. {limit}; {t} is spent.
+        .macro within a, limit, t
+        pxor    {t}, {t}
+        psubw   {t}, {limit}
+        pmaxsw  {a}, {t}
+        pminsw  {a}, {limit}
+        .endm
+
+        // p0 and q0 moved to one another by no more than {limit}, where
+        // xmm8 says; xmm4, xmm5, xmm6 are spent.
+        .macro shift limit
+        movdqa  xmm4, xmm2
+        psubw   xmm4, xmm1
+        psllw   xmm4, 2
+        paddw   xmm4, xmm0
+        psubw   xmm4, xmm3
+        pcmpeqd xmm5, xmm5
+        psrlw   xmm5, 15
+        psllw   xmm5, 2
+        paddw   xmm4, xmm5
+        psraw   xmm4, 3
+        within  xmm4, {limit}, xmm5
+        pand    xmm4, xmm8
+        .endm
+
+        // {to} where {mask}, {from} elsewhere: {to}. ({mask} is spent.)
+        .macro choose to, from, mask
+        pand    {to}, {mask}
+        pandn   {mask}, {from}
+        por     {to}, {mask}
+        .endm
+    "
+
+noinline fn chromaNative(at: [*]u8, step: usize, limits: *const Edge) -> void {
+    unsafe { @asm(void, EDGES, "
+            nearest
+            movdqu  xmm9, [{limits} + 48]
+            // (bS 0.)
+            pcmpeqd xmm5, xmm5
+            movdqa  xmm6, xmm9
+            pcmpgtw xmm6, xmm5
+            pand    xmm8, xmm6
+            // tC is tC0 + 1.
+            psubw   xmm9, xmm5
+            shift   xmm9
+            paddw   xmm1, xmm4
+            psubw   xmm2, xmm4
+            mov     {row}, {at}
+            sub     {row}, {step}
+            give    xmm1, {row}
+            give    xmm2, {at}
+        ",
+        .at = in(reg, at), .step = in(reg, step), .limits = in(reg, limits), .row = scratch(reg),
+        clobber(xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, xmm9)) }
+}
+
+noinline fn chromaStrongNative(at: [*]u8, step: usize, limits: *const Edge) -> void {
+    unsafe { @asm(void, EDGES, "
+            nearest
+            // 2.
+            pcmpeqd xmm5, xmm5
+            psrlw   xmm5, 15
+            paddw   xmm5, xmm5
+            // (2 p1 + p0 + q1 + 2) >> 2 and (2 q1 + q0 + p1 + 2) >> 2.
+            movdqa  xmm4, xmm0
+            paddw   xmm4, xmm3
+            paddw   xmm4, xmm5
+            movdqa  xmm6, xmm4
+            paddw   xmm4, xmm0
+            paddw   xmm4, xmm1
+            paddw   xmm6, xmm3
+            paddw   xmm6, xmm2
+            psrlw   xmm4, 2
+            psrlw   xmm6, 2
+            movdqa  xmm9, xmm8
+            choose  xmm4, xmm1, xmm8
+            choose  xmm6, xmm2, xmm9
+            mov     {row}, {at}
+            sub     {row}, {step}
+            give    xmm4, {row}
+            give    xmm6, {at}
+        ",
+        .at = in(reg, at), .step = in(reg, step), .limits = in(reg, limits), .row = scratch(reg),
+        clobber(xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, xmm9)) }
+}
+
+noinline fn lumaNative(at: [*]u8, step: usize, limits: *const Edge) -> void {
+    unsafe { @asm(void, EDGES, "
+            nearest
+            movdqu  xmm9, [{limits} + 48]
+            pcmpeqd xmm5, xmm5
+            movdqa  xmm6, xmm9
+            pcmpgtw xmm6, xmm5
+            pand    xmm8, xmm6
+            // Whether p2 is near p0 (xmm12), q2 near q0 (xmm13).
+            mov     {row}, {at}
+            sub     {row}, {step}
+            sub     {row}, {step}
+            sub     {row}, {step}
+            take    xmm10, {row}
+            take    xmm11, {at} + {step} * 2
+            under   xmm12, xmm10, xmm1, {limits} + 16, xmm4
+            under   xmm13, xmm11, xmm2, {limits} + 16, xmm4
+            // tC: tC0, one more for each.
+            movdqa  xmm14, xmm9
+            psubw   xmm14, xmm12
+            psubw   xmm14, xmm13
+            // (p0 + q0 + 1) >> 1.
+            movdqa  xmm15, xmm1
+            pavgw   xmm15, xmm2
+            shift   xmm14
+            paddw   xmm1, xmm4
+            psubw   xmm2, xmm4
+            // p1 and q1, by no more than tC0.
+            paddw   xmm10, xmm15
+            psubw   xmm10, xmm0
+            psubw   xmm10, xmm0
+            psraw   xmm10, 1
+            within  xmm10, xmm9, xmm5
+            pand    xmm10, xmm12
+            pand    xmm10, xmm8
+            paddw   xmm0, xmm10
+            paddw   xmm11, xmm15
+            psubw   xmm11, xmm3
+            psubw   xmm11, xmm3
+            psraw   xmm11, 1
+            within  xmm11, xmm9, xmm5
+            pand    xmm11, xmm13
+            pand    xmm11, xmm8
+            paddw   xmm3, xmm11
+            add     {row}, {step}
+            give    xmm0, {row}
+            add     {row}, {step}
+            give    xmm1, {row}
+            give    xmm2, {at}
+            give    xmm3, {at} + {step}
+        ",
+        .at = in(reg, at), .step = in(reg, step), .limits = in(reg, limits), .row = scratch(reg),
+        clobber(xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, xmm9, xmm10, xmm11, xmm12, xmm13, xmm14, xmm15)) }
+}
+
+noinline fn lumaStrongNative(at: [*]u8, step: usize, limits: *const Edge) -> void {
+    unsafe { @asm(void, EDGES, "
+            // One side: its samples 0 to 3 in {s0}, {s1}, {s2}, {s3}, the
+            // other's 0 and 1 in {o0}, {o1}; 0 to 2 anew in xmm9, xmm10,
+            // xmm11, where xmm8 says. xmm14: the strong filter's samples
+            // but for this side's flatness.
+            .macro side s0, s1, s2, s3, o0, o1
+            under   xmm15, {s2}, {s0}, {limits} + 16, xmm4
+            pand    xmm15, xmm14
+            // 2 in xmm5; s0 + o0 + s1 in xmm4.
+            pcmpeqd xmm5, xmm5
+            psrlw   xmm5, 15
+            paddw   xmm5, xmm5
+            movdqa  xmm4, {s0}
+            paddw   xmm4, {o0}
+            paddw   xmm4, {s1}
+            // (s2 + s1 + s0 + o0 + 2) >> 2.
+            movdqa  xmm10, xmm4
+            paddw   xmm10, {s2}
+            paddw   xmm10, xmm5
+            movdqa  xmm11, xmm10
+            // (2 s3 + 3 s2 + s1 + s0 + o0 + 4) >> 3.
+            paddw   xmm11, xmm5
+            paddw   xmm11, {s2}
+            paddw   xmm11, {s2}
+            paddw   xmm11, {s3}
+            paddw   xmm11, {s3}
+            psrlw   xmm11, 3
+            // (s2 + 2 s1 + 2 s0 + 2 o0 + o1 + 4) >> 3.
+            movdqa  xmm9, xmm10
+            paddw   xmm9, xmm4
+            paddw   xmm9, {o1}
+            paddw   xmm9, xmm5
+            psrlw   xmm9, 3
+            psrlw   xmm10, 2
+            // Else (2 s1 + s0 + o1 + 2) >> 2.
+            movdqa  xmm6, {s1}
+            paddw   xmm6, {s1}
+            paddw   xmm6, {s0}
+            paddw   xmm6, {o1}
+            paddw   xmm6, xmm5
+            psrlw   xmm6, 2
+            movdqa  xmm4, xmm15
+            choose  xmm9, xmm6, xmm4
+            movdqa  xmm4, xmm8
+            choose  xmm9, {s0}, xmm4
+            pand    xmm15, xmm8
+            movdqa  xmm4, xmm15
+            choose  xmm10, {s1}, xmm4
+            choose  xmm11, {s2}, xmm15
+            .endm
+
+            nearest
+            under   xmm14, xmm1, xmm2, {limits} + 32, xmm4
+            mov     {row}, {at}
+            sub     {row}, {step}
+            sub     {row}, {step}
+            sub     {row}, {step}
+            take    xmm12, {row}
+            sub     {row}, {step}
+            take    xmm13, {row}
+            side    xmm1, xmm0, xmm12, xmm13, xmm2, xmm3
+            add     {row}, {step}
+            give    xmm11, {row}
+            add     {row}, {step}
+            give    xmm10, {row}
+            add     {row}, {step}
+            give    xmm9, {row}
+            lea     {row}, [{at} + {step} * 2]
+            take    xmm12, {row}
+            take    xmm13, {row} + {step}
+            side    xmm2, xmm3, xmm12, xmm13, xmm1, xmm0
+            give    xmm9, {at}
+            give    xmm10, {at} + {step}
+            give    xmm11, {row}
+        ",
+        .at = in(reg, at), .step = in(reg, step), .limits = in(reg, limits), .row = scratch(reg),
+        clobber(xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, xmm9, xmm10, xmm11, xmm12, xmm13, xmm14, xmm15)) }
+}
+
+// Eight rows of eight samples turned: column x of `from` row x of `to`.
+noinline fn turnNative(to: [*]u8, toStride: usize, from: [*]const u8, stride: usize) -> void {
+    unsafe { @asm(void, "
+            movq    xmm0, qword [{from}]
+            movq    xmm1, qword [{from} + {stride}]
+            lea     {from}, [{from} + {stride} * 2]
+            movq    xmm2, qword [{from}]
+            movq    xmm3, qword [{from} + {stride}]
+            lea     {from}, [{from} + {stride} * 2]
+            movq    xmm4, qword [{from}]
+            movq    xmm5, qword [{from} + {stride}]
+            lea     {from}, [{from} + {stride} * 2]
+            movq    xmm6, qword [{from}]
+            movq    xmm7, qword [{from} + {stride}]
+            punpcklbw xmm0, xmm1
+            punpcklbw xmm2, xmm3
+            punpcklbw xmm4, xmm5
+            punpcklbw xmm6, xmm7
+            // Rows 0 to 3, 4 to 7 in fours.
+            movdqa  xmm1, xmm0
+            punpcklwd xmm0, xmm2
+            punpckhwd xmm1, xmm2
+            movdqa  xmm5, xmm4
+            punpcklwd xmm4, xmm6
+            punpckhwd xmm5, xmm6
+            movdqa  xmm2, xmm0
+            punpckldq xmm0, xmm4
+            punpckhdq xmm2, xmm4
+            movdqa  xmm3, xmm1
+            punpckldq xmm1, xmm5
+            punpckhdq xmm3, xmm5
+            .macro pair reg
+            movq    qword [{to}], {reg}
+            movhps  qword [{to} + {toStride}], {reg}
+            lea     {to}, [{to} + {toStride} * 2]
+            .endm
+            pair    xmm0
+            pair    xmm2
+            pair    xmm1
+            pair    xmm3
+        ",
+        .to = spent(reg, to), .toStride = in(reg, toStride), .from = spent(reg, from), .stride = in(reg, stride),
+        clobber(xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7)) }
+}
+
+fn distance(a: i32, b: i32) -> i32 { return if a < b { b - a } else { a - b } }
+
+fn between(low: i32, high: i32, value: i32) -> i32 {
+    if value < low { return low }
+    if value > high { return high }
+    return value
+}
+
+// One sample's place on an edge: p_i at `base` - (i + 1) steps, q_i at
+// `base` + i steps.
+fn filterOne(plane: [*]u8, base: usize, step: usize, strong: bool, alpha: i32, beta: i32, tc0: i32, chroma: bool) -> void {
+    const p0 = @intCast(i32, plane[base - step])
+    const q0 = @intCast(i32, plane[base])
+    const p1 = @intCast(i32, plane[base - 2 * step])
+    const q1 = @intCast(i32, plane[base + step])
+    if distance(p0, q0) >= alpha || distance(p1, p0) >= beta || distance(q1, q0) >= beta { return }
+    if chroma {
+        if !strong {
+            const tc = tc0 + 1
+            const delta = between(-tc, tc, (((q0 - p0) << 2) + (p1 - q1) + 4) >> 3)
+            plane[base - step] = clamped(p0 + delta)
+            plane[base] = clamped(q0 - delta)
+        } else {
+            plane[base - step] = @intCast(u8, (2 * p1 + p0 + q1 + 2) >> 2)
+            plane[base] = @intCast(u8, (2 * q1 + q0 + p1 + 2) >> 2)
+        }
+        return
+    }
+    const p2 = @intCast(i32, plane[base - 3 * step])
+    const q2 = @intCast(i32, plane[base + 2 * step])
+    const ap = distance(p2, p0)
+    const aq = distance(q2, q0)
+    if !strong {
+        var tc = tc0
+        if ap < beta { tc += 1 }
+        if aq < beta { tc += 1 }
+        const delta = between(-tc, tc, (((q0 - p0) << 2) + (p1 - q1) + 4) >> 3)
+        plane[base - step] = clamped(p0 + delta)
+        plane[base] = clamped(q0 - delta)
+        if ap < beta { plane[base - 2 * step] = @intCast(u8, p1 + between(-tc0, tc0, (p2 + ((p0 + q0 + 1) >> 1) - (p1 << 1)) >> 1)) }
+        if aq < beta { plane[base + step] = @intCast(u8, q1 + between(-tc0, tc0, (q2 + ((p0 + q0 + 1) >> 1) - (q1 << 1)) >> 1)) }
+        return
+    }
+    const p3 = @intCast(i32, plane[base - 4 * step])
+    const q3 = @intCast(i32, plane[base + 3 * step])
+    const flat = distance(p0, q0) < ((alpha >> 2) + 2)
+    if ap < beta && flat {
+        plane[base - step] = @intCast(u8, (p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3)
+        plane[base - 2 * step] = @intCast(u8, (p2 + p1 + p0 + q0 + 2) >> 2)
+        plane[base - 3 * step] = @intCast(u8, (2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3)
+    } else {
+        plane[base - step] = @intCast(u8, (2 * p1 + p0 + q1 + 2) >> 2)
+    }
+    if aq < beta && flat {
+        plane[base] = @intCast(u8, (p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3)
+        plane[base + step] = @intCast(u8, (p0 + q0 + q1 + q2 + 2) >> 2)
+        plane[base + 2 * step] = @intCast(u8, (2 * q3 + 3 * q2 + q1 + q0 + p0 + 4) >> 3)
+    } else {
+        plane[base] = @intCast(u8, (2 * q1 + q0 + p1 + 2) >> 2)
+    }
+}
+
+// An edge's limits but for tC0. (The record is zero when it is new; most
+// edges have the limits of the one before.)
+pub fn setLimits(limits: *Edge, alpha: i32, beta: i32) -> void {
+    if limits.*.alpha[7] == @intCast(i16, alpha) && limits.*.beta[7] == @intCast(i16, beta) { return }
+    var k: usize = 0
+    while k < 8 {
+        limits.*.alpha[k] = @intCast(i16, alpha)
+        limits.*.beta[k] = @intCast(i16, beta)
+        limits.*.near[k] = @intCast(i16, (alpha >> 2) + 2)
+        k += 1
+    }
+}
+
+// Eight samples along an edge. `upright`: the edge runs down the picture,
+// its samples `stride` apart; else along a row. `base` is q0 of the first;
+// four samples either side are the picture's. `strong`: bS is 4, tC0 is
+// not looked at.
+pub fn filterEdge(plane: [*]u8, base: usize, stride: usize, upright: bool, strong: bool, chroma: bool, limits: *Edge) -> void {
+    if isNative() {
+        const turned: [*]u8 = &limits.*.turned
+        var at: [*]u8 = &plane[base]
+        var step = stride
+        if upright {
+            turnNative(turned, 8, &plane[base - 4], stride)
+            at = &turned[32]
+            step = 8
+        }
+        if chroma {
+            if strong { chromaStrongNative(at, step, limits) } else { chromaNative(at, step, limits) }
+        } else {
+            if strong { lumaStrongNative(at, step, limits) } else { lumaNative(at, step, limits) }
+        }
+        if upright { turnNative(&plane[base - 4], stride, turned, 8) }
+        return
+    }
+    var k: usize = 0
+    while k < 8 {
+        const tc0 = @intCast(i32, limits.*.tc0[k])
+        if strong || tc0 >= 0 { filterOne(plane, base + k * (if upright { stride } else { 1 }), if upright { 1 } else { stride }, strong, @intCast(i32, limits.*.alpha[k]), @intCast(i32, limits.*.beta[k]), tc0, chroma) }
+        k += 1
+    }
+}

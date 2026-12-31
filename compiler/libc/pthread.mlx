@@ -17,10 +17,12 @@ const loader = @import("./loader.mlx")
 const stdlib = @import("./stdlib.mlx")
 const builtin = @import("builtin")
 const brix = @import("../../std/bootstrap/os/brix.mlx")
+const pages = @import("../../std/bootstrap/os/pages.mlx")
 
 const DEFAULT_STACK: usize = 8388608
 const GUARD: usize = 4096
-const SIGNAL_STACK: usize = 262144
+// (std.crash's HANDLER_STACK_SIZE.)
+const SIGNAL_STACK: usize = 524288
 
 // Keys: destructors, and the generation that tells a reused key apart
 // (advanced by pthread_key_create and pthread_key_delete; a thread's
@@ -49,6 +51,32 @@ var liveThreads: usize = 0
 // exit(0) (stdio flushed, atexit handlers run), as glibc's last thread
 // does, not with the bare system call.
 var runningThreads: u32 = 1
+
+// How many forks lie between the first process and this one. What threads
+// of an earlier one were in the middle of (an initializer, a wait) is
+// nobody's here.
+var forks: u32 = 0
+
+// Whether no other thread that pthread_create started runs.
+pub fn isOnly() -> bool { return @atomicLoad(u32, &runningThreads, acquire) == 1 }
+
+// In the child of a fork, on its one thread: of the others nothing is
+// known any more but that they are not here. (Their stacks stay mapped:
+// what this one works on may lie in them.)
+pub fn renewAfterFork() -> void {
+    const block = @threadPointer()
+    forks += 1
+    threadsLock = 0
+    keyLock = 0
+    freeStackCount = 0
+    retiredBlocks = 0
+    liveThreads = 0
+    runningThreads = 1
+    if tcb.isOurs(block) && sys.get32(block + tcb.OWN) != 0 {
+        sys.putPointer(block + tcb.NEXT, 0)
+        liveThreads = block
+    }
+}
 
 // A thread's end: the process's, by exit(0), when it is the last one.
 fn leaveThread() -> void {
@@ -274,6 +302,7 @@ fn runDestructors(block: usize) -> void {
 fn finishThread(block: usize, result: usize) -> void {
     sys.putPointer(block + tcb.RESULT, result)
     runDestructors(block)
+    heap.leaveThread()
     @atomicStore(u32, sys.word(block + tcb.FINISHED), 1, release)
     const state = @atomicRmw(u32, sys.word(block + tcb.DETACHED), or, 2, acq_rel)
     if state & 1 != 0 {
@@ -291,6 +320,33 @@ fn finishThread(block: usize, result: usize) -> void {
         }
         sys.unlock(&threadsLock)
     }
+}
+
+// The stack of a thread that is over (its id word is 0): kept for the next
+// one, up to KEPT of them, as glibc keeps some, or given back. A new
+// mapping costs three calls and a fault for every page the thread touches.
+// Of a kept one the deeper part goes back to the system.
+const KEPT: usize = 5
+const KEPT_WARM: usize = 65536
+
+fn keepStack(block: usize) -> void {
+    const base = sys.getPointer(block + tcb.STACK)
+    const length = sys.getPointer(block + tcb.STACK_SIZE)
+    const deep = base + SIGNAL_STACK + GUARD
+    const warm = (block - KEPT_WARM) & ~(sys.PAGE - 1)
+    var kept = false
+    if freeStackCount < KEPT && warm > deep {
+        unsafe { pages.release(deep, warm - deep) }
+        sys.lock(&threadsLock)
+        if freeStackCount < KEPT {
+            freeStacks[freeStackCount] = base
+            freeStackSizes[freeStackCount] = length
+            freeStackCount += 1
+            kept = true
+        }
+        sys.unlock(&threadsLock)
+    }
+    if !kept { _ = sys.munmap(base, length) }
 }
 
 fn takeFreeStack(size: usize) -> usize {
@@ -421,7 +477,7 @@ pub export fn pthread_join(thread: usize, result: usize) -> i32 {
     waitForExit(block)
     if result != 0 { sys.putPointer(result, sys.getPointer(block + tcb.RESULT)) }
     forget(block)
-    _ = sys.munmap(sys.getPointer(block + tcb.STACK), sys.getPointer(block + tcb.STACK_SIZE))
+    keepStack(block)
     return 0
 }
 
@@ -458,7 +514,7 @@ pub export fn pthread_detach(thread: usize) -> i32 {
         // once the kernel has let go of the id word.
         waitForExit(block)
         forget(block)
-        _ = sys.munmap(sys.getPointer(block + tcb.STACK), sys.getPointer(block + tcb.STACK_SIZE))
+        keepStack(block)
     }
     return 0
 }
@@ -469,8 +525,9 @@ pub export fn pthread_exit(result: usize) -> void {
         finishThread(block, result)
     } else if block != 0 {
         // The first thread (or one another library started): its keys'
-        // destructors run too.
+        // destructors run too, and its blocks go back.
         runDestructors(block)
+        heap.leaveThread()
     }
     leaveThread()
     _ = sys.syscall1(sys.SYS_exit, 0)
@@ -483,14 +540,15 @@ pub export fn pthread_yield() -> i32 { return unistd.sched_yield() }
 pub export fn pthread_kill(thread: usize, signal: i32) -> i32 {
     const block = tcb.find(thread)
     var tid: u32 = 0
-    if block != 0 && tcb.isOurs(block) && sys.get32(block + tcb.OWN) != 0 {
+    if thread == @threadPointer() {
+        // (As raise: asked, not kept.)
+        tid = sys.getTid()
+    } else if block != 0 && tcb.isOurs(block) && sys.get32(block + tcb.OWN) != 0 {
         tid = @atomicLoad(u32, sys.word(block + tcb.TID), acquire)
         if tid == 0 { return sys.ESRCH }
         // (brixOS: the kernel wrote the thread's native id; gettid and
         // tgkill say it with OTHER_THREAD.)
         if comptime builtin.os == builtin.Os.brixos { tid |= sys.OTHER_THREAD }
-    } else if thread == @threadPointer() {
-        tid = sys.getTid()
     } else if block != 0 && tcb.isOurs(block) && block == thread && sys.get32(block + tcb.TID) != 0 {
         // The main thread, from another: its block holds its gettid
         // (start.mlx), the pid.
@@ -507,8 +565,7 @@ fn threadId(thread: usize) -> u32 {
     if thread == @threadPointer() {
         // (brixOS: the native id, as every other way here says it;
         // gettid's is Linux's, the pid on the first thread.)
-        if comptime builtin.os == builtin.Os.brixos { return brix.threadSelf() }
-        return sys.getTid()
+        return tcb.ownNative()
     }
     if comptime builtin.os == builtin.Os.brixos {
         // The one block of this library that it did not start a thread
@@ -697,7 +754,30 @@ pub export fn pthread_key_delete(key: u32) -> i32 {
     return 0
 }
 
+// (On a thread with a block of its own, which its thread pointer leads to:
+// the value, or nothing when its generation is not the key's.)
+inline fn ownValue(key: u32) -> usize {
+    return unsafe { @asm(usize, "
+        xor eax, eax
+        mov rcx, {MAGIC}
+        cmp [{thread} + {MAGIC_AT}], rcx
+        jne done
+        mov ecx, edi
+        cmp ecx, {COUNT}
+        jae done
+        lea rdx, [{generations}]
+        mov rdx, [rdx + rcx * 8]
+        cmp rdx, [{thread} + rcx * 8 + {GENERATIONS}]
+        cmove rax, [{thread} + rcx * 8 + {VALUES}]
+    done:
+        ", .key = in(rdi, key), .thread = in(reg, @threadPointer()), .value = out(rax), .generations = symbol(keyGenerations),
+        .MAGIC = const(tcb.MAGIC0), .MAGIC_AT = const(tcb.MAGIC_LOW), .COUNT = const(tcb.KEY_COUNT),
+        .GENERATIONS = const(tcb.KEY_GENERATIONS), .VALUES = const(tcb.KEYS), clobber(rcx, rdx)) }
+}
+
 pub export fn pthread_getspecific(key: u32) -> usize {
+    const value = ownValue(key)
+    if value != 0 { return value }
     if @intCast(usize, key) >= tcb.KEY_COUNT { return 0 }
     const block = tcb.current()
     if block == 0 { return 0 }
@@ -706,7 +786,33 @@ pub export fn pthread_getspecific(key: u32) -> usize {
     return sys.getPointer(block + tcb.KEYS + index * 8)
 }
 
+// Whether it was set.
+inline fn setOwnValue(key: u32, value: usize) -> bool {
+    return unsafe { @asm(u32, "
+        xor eax, eax
+        mov rcx, {MAGIC}
+        cmp [{thread} + {MAGIC_AT}], rcx
+        jne done
+        mov ecx, edi
+        cmp ecx, {COUNT}
+        jae done
+        lea rdx, [{used}]
+        cmp byte [rdx + rcx], 0
+        je done
+        lea rdx, [{generations}]
+        mov rdx, [rdx + rcx * 8]
+        mov [{thread} + rcx * 8 + {VALUES}], {value}
+        mov [{thread} + rcx * 8 + {GENERATIONS}], rdx
+        mov eax, 1
+    done:
+        ", .key = in(rdi, key), .value = in(rsi, value), .thread = in(reg, @threadPointer()), .set = out(rax),
+        .generations = symbol(keyGenerations), .used = symbol(keyUsed),
+        .MAGIC = const(tcb.MAGIC0), .MAGIC_AT = const(tcb.MAGIC_LOW), .COUNT = const(tcb.KEY_COUNT),
+        .GENERATIONS = const(tcb.KEY_GENERATIONS), .VALUES = const(tcb.KEYS), clobber(rcx, rdx)) } != 0
+}
+
 pub export fn pthread_setspecific(key: u32, value: usize) -> i32 {
+    if setOwnValue(key, value) { return 0 }
     if @intCast(usize, key) >= tcb.KEY_COUNT || keyUsed[@intCast(usize, key)] == 0 { return sys.EINVAL }
     const block = tcb.current()
     if block == 0 { return sys.ENOMEM }
@@ -718,22 +824,28 @@ pub export fn pthread_setspecific(key: u32, value: usize) -> i32 {
 
 // --- once -----------------------------------------------------------------------
 
+// The word: 0 at first, 2 once the routine ran, and while it runs 1 with
+// the process's forks above two bits: one that ran on another thread at a
+// fork is not there in the child, which runs it itself.
 pub export fn pthread_once(control: usize, routine: usize) -> i32 {
     const word = sys.word(control)
-    while true {
-        const state = @atomicLoad(u32, word, acquire)
-        if state == 2 { return 0 }
-        if state == 0 {
-            const claimed = @cmpxchgStrong(u32, word, 0, 1, acq_rel, acquire)
-            if claimed.0 {
-                sys.call0(routine)
-                @atomicStore(u32, word, 2, release)
-                _ = sys.futexWake(control, 2147483647, true)
-                return 0
-            }
+    var state = @atomicLoad(u32, word, acquire)
+    if state == 2 { return 0 }
+    const running = 1 | ((forks & 0x3fffffff) << 2)
+    while state != 2 {
+        if state == running {
+            _ = sys.futexWait(control, running, 0, true)
+            state = @atomicLoad(u32, word, acquire)
             continue
         }
-        _ = sys.futexWait(control, 1, 0, true)
+        const claimed = @cmpxchgStrong(u32, word, state, running, acquire, acquire)
+        if claimed.0 {
+            sys.call0(routine)
+            @atomicStore(u32, word, 2, release)
+            _ = sys.futexWake(control, 2147483647, true)
+            return 0
+        }
+        state = claimed.1
     }
     return 0
 }
@@ -743,7 +855,9 @@ pub export fn __pthread_once(control: usize, routine: usize) -> i32 { return pth
 // --- mutexes ------------------------------------------------------------------------
 // Word 0 the futex (0 free, 1 taken, 2 taken with waiters), word 1 the
 // recursion count, word 2 the owner, word 4 the kind (0 normal, 1
-// recursive, 2 error-checking), as glibc lays them out.
+// recursive, 2 error-checking), as glibc lays them out. A normal mutex
+// is word 0 alone: nobody asks who holds it, so that taking a free one
+// and giving back one nobody waits for is one instruction and no call.
 //
 // A mutex whose protocol is PTHREAD_PRIO_INHERIT (the kind's bit
 // KIND_INHERIT, as glibc has it) is on brixOS one the kernel knows the
@@ -762,10 +876,18 @@ const KIND_NORMAL: i32 = 0
 const KIND_RECURSIVE: i32 = 1
 const KIND_ERRORCHECK: i32 = 2
 const KIND_INHERIT: i32 = 32
+// A mutex other processes use too (pthread_mutexattr_setpshared; glibc's
+// bit): its futex is looked up by the page behind the address. Of the
+// others the kernel needs the address alone, which costs less.
+const KIND_SHARED: i32 = 128
+// The attribute's bit for it.
+const ATTRIBUTE_SHARED: i32 = 1073741824
 // A mutex attribute's protocol, above its kind (glibc's place for it).
 const PROTOCOL_SHIFT: u5 = 28
 
 fn mutexKind(mutex: usize) -> i32 { return sys.getI32(mutex + 16) & 3 }
+
+fn isPrivate(mutex: usize) -> bool { return sys.getI32(mutex + 16) & KIND_SHARED == 0 }
 
 fn inherits(mutex: usize) -> bool {
     if comptime builtin.os == builtin.Os.brixos { return sys.getI32(mutex + 16) & KIND_INHERIT != 0 }
@@ -796,7 +918,7 @@ fn relativeTimeout(deadline: usize, clock: i32, relative: *[2]i64) -> i32 {
     return 0
 }
 
-fn lockWord(word: *u32, deadline: usize, clock: i32) -> i32 {
+fn lockWord(word: *u32, deadline: usize, clock: i32, private: bool) -> i32 {
     const first = @cmpxchgStrong(u32, word, 0, 1, acquire, monotonic)
     if first.0 { return 0 }
     var seen = first.1
@@ -811,10 +933,10 @@ fn lockWord(word: *u32, deadline: usize, clock: i32) -> i32 {
                 var relative: [2]i64 = [2]i64{ 0, 0 }
                 const left = relativeTimeout(deadline, clock, &relative)
             if left != 0 { return left }
-                const waited = sys.futexWait(@intFromPtr(word), 2, @intFromPtr(&relative), false)
+                const waited = sys.futexWait(@intFromPtr(word), 2, @intFromPtr(&relative), private)
                 if waited == -110 { return sys.ETIMEDOUT }
             } else {
-                _ = sys.futexWait(@intFromPtr(word), 2, 0, false)
+                _ = sys.futexWait(@intFromPtr(word), 2, 0, private)
             }
         }
         const again = @cmpxchgStrong(u32, word, 0, 2, acquire, monotonic)
@@ -824,9 +946,10 @@ fn lockWord(word: *u32, deadline: usize, clock: i32) -> i32 {
     return 0
 }
 
-fn unlockWord(word: *u32) -> void {
+// (`private` was read before: once the word is 0 the mutex may be gone.)
+fn unlockWord(word: *u32, private: bool) -> void {
     const previous = @atomicRmw(u32, word, xchg, 0, release)
-    if previous == 2 { _ = sys.futexWake(@intFromPtr(word), 1, false) }
+    if previous == 2 { _ = sys.futexWake(@intFromPtr(word), 1, private) }
 }
 
 // The monotonic deadline `relative` (seconds, nanoseconds: what
@@ -846,7 +969,7 @@ fn deadlineIn(now: usize, relative: *const [2]i64) -> usize {
 fn inheritLock(mutex: usize, deadline: usize, clock: i32, attempt: bool) -> i32 {
     const kind = mutexKind(mutex)
     const word = sys.word(mutex)
-    const me = brix.threadSelf()
+    const me = tcb.ownNative()
     // (Whether the kernel is asked to serve the holder: not when the
     // word names no thread it can, which is one that ended with the
     // mutex or one of the process this one branched from. Such a mutex
@@ -898,7 +1021,7 @@ fn inheritUnlock(mutex: usize) -> i32 {
     const word = sys.word(mutex)
     const seen = @atomicLoad(u32, word, acquire)
     if kind != KIND_NORMAL {
-        if seen & brix.MemoryWait.HOLDER != brix.threadSelf() { return sys.EPERM }
+        if seen & brix.MemoryWait.HOLDER != tcb.ownNative() { return sys.EPERM }
         const count = sys.get32(mutex + 4)
         if count > 1 {
             sys.put32(mutex + 4, count - 1)
@@ -917,13 +1040,14 @@ fn inheritUnlock(mutex: usize) -> i32 {
 fn mutexLock(mutex: usize, deadline: usize, clock: i32) -> i32 {
     if inherits(mutex) { return inheritLock(mutex, deadline, clock, false) }
     const kind = mutexKind(mutex)
-    const me = sys.getTid()
-    if kind != KIND_NORMAL && @atomicLoad(u32, sys.word(mutex), acquire) != 0 && sys.get32(mutex + 8) == me {
+    if kind == KIND_NORMAL { return lockWord(sys.word(mutex), deadline, clock, isPrivate(mutex)) }
+    const me = tcb.ownId()
+    if @atomicLoad(u32, sys.word(mutex), acquire) != 0 && sys.get32(mutex + 8) == me {
         if kind == KIND_ERRORCHECK { return sys.EDEADLK }
         sys.put32(mutex + 4, sys.get32(mutex + 4) + 1)
         return 0
     }
-    const status = lockWord(sys.word(mutex), deadline, clock)
+    const status = lockWord(sys.word(mutex), deadline, clock, isPrivate(mutex))
     if status != 0 { return status }
     sys.put32(mutex + 8, me)
     sys.put32(mutex + 4, 1)
@@ -934,19 +1058,26 @@ pub export fn pthread_mutex_init(mutex: usize, attributes: usize) -> i32 {
     sys.fill(mutex, 0, 40)
     if attributes != 0 {
         const asked = sys.getI32(attributes)
-        sys.putI32(mutex + 16, (asked & 3) | (if (asked >> PROTOCOL_SHIFT) & 3 == 1 { KIND_INHERIT } else { 0 }))
+        sys.putI32(mutex + 16, (asked & 3) | (if (asked >> PROTOCOL_SHIFT) & 3 == 1 { KIND_INHERIT } else { 0 }) | (if asked & ATTRIBUTE_SHARED != 0 { KIND_SHARED } else { 0 }))
     }
     return 0
 }
 pub export fn pthread_mutex_destroy(mutex: usize) -> i32 { return 0 }
-pub export fn pthread_mutex_lock(mutex: usize) -> i32 { return mutexLock(mutex, 0, 0) }
+pub export fn pthread_mutex_lock(mutex: usize) -> i32 {
+    if sys.getI32(mutex + 16) & (3 | KIND_INHERIT) == 0 && @cmpxchgStrong(u32, sys.word(mutex), 0, 1, acquire, monotonic).0 { return 0 }
+    return mutexLock(mutex, 0, 0)
+}
 pub export fn pthread_mutex_timedlock(mutex: usize, deadline: usize) -> i32 { return mutexLock(mutex, deadline, 0) }
-pub export fn pthread_mutex_clocklock(mutex: usize, clock: i32, deadline: usize) -> i32 { return mutexLock(mutex, deadline, clock) }
+pub export fn pthread_mutex_clocklock(mutex: usize, clock: i32, deadline: usize) -> i32 { return if waitsBy(clock) { mutexLock(mutex, deadline, clock) } else { sys.EINVAL } }
+
+// The clocks a wait may end by: CLOCK_REALTIME and CLOCK_MONOTONIC.
+fn waitsBy(clock: i32) -> bool { return clock == 0 || clock == 1 }
 
 pub export fn pthread_mutex_trylock(mutex: usize) -> i32 {
     if inherits(mutex) { return inheritLock(mutex, 0, 0, true) }
     const kind = mutexKind(mutex)
-    const me = sys.getTid()
+    if kind == KIND_NORMAL { return if @cmpxchgStrong(u32, sys.word(mutex), 0, 1, acquire, monotonic).0 { 0 } else { sys.EBUSY } }
+    const me = tcb.ownId()
     if kind == KIND_RECURSIVE && @atomicLoad(u32, sys.word(mutex), acquire) != 0 && sys.get32(mutex + 8) == me {
         sys.put32(mutex + 4, sys.get32(mutex + 4) + 1)
         return 0
@@ -959,19 +1090,22 @@ pub export fn pthread_mutex_trylock(mutex: usize) -> i32 {
 }
 
 pub export fn pthread_mutex_unlock(mutex: usize) -> i32 {
+    if sys.getI32(mutex + 16) & (3 | KIND_INHERIT) == 0 {
+        unlockWord(sys.word(mutex), isPrivate(mutex))
+        return 0
+    }
     if inherits(mutex) { return inheritUnlock(mutex) }
-    const kind = mutexKind(mutex)
-    if kind != KIND_NORMAL {
-        if @atomicLoad(u32, sys.word(mutex), acquire) == 0 || sys.get32(mutex + 8) != sys.getTid() { return sys.EPERM }
+    if mutexKind(mutex) != KIND_NORMAL {
+        if @atomicLoad(u32, sys.word(mutex), acquire) == 0 || sys.get32(mutex + 8) != tcb.ownId() { return sys.EPERM }
         const count = sys.get32(mutex + 4)
         if count > 1 {
             sys.put32(mutex + 4, count - 1)
             return 0
         }
+        sys.put32(mutex + 8, 0)
+        sys.put32(mutex + 4, 0)
     }
-    sys.put32(mutex + 8, 0)
-    sys.put32(mutex + 4, 0)
-    unlockWord(sys.word(mutex))
+    unlockWord(sys.word(mutex), isPrivate(mutex))
     return 0
 }
 
@@ -990,9 +1124,13 @@ pub export fn pthread_mutexattr_gettype(attributes: usize, kind: usize) -> i32 {
     sys.putI32(kind, sys.getI32(attributes) & 3)
     return 0
 }
-pub export fn pthread_mutexattr_setpshared(attributes: usize, shared: i32) -> i32 { return 0 }
+pub export fn pthread_mutexattr_setpshared(attributes: usize, shared: i32) -> i32 {
+    if shared != 0 && shared != 1 { return sys.EINVAL }
+    sys.putI32(attributes, (sys.getI32(attributes) & ~ATTRIBUTE_SHARED) | (if shared != 0 { ATTRIBUTE_SHARED } else { 0 }))
+    return 0
+}
 pub export fn pthread_mutexattr_getpshared(attributes: usize, shared: usize) -> i32 {
-    sys.putI32(shared, 0)
+    sys.putI32(shared, if sys.getI32(attributes) & ATTRIBUTE_SHARED != 0 { 1 } else { 0 })
     return 0
 }
 // PTHREAD_PRIO_NONE (0) and PTHREAD_PRIO_INHERIT (1); a priority ceiling
@@ -1010,19 +1148,85 @@ pub export fn pthread_mutexattr_getprotocol(attributes: usize, protocol: usize) 
 pub export fn pthread_mutexattr_setrobust(attributes: usize, robust: i32) -> i32 { return 0 }
 
 // --- condition variables --------------------------------------------------------------
-// Word 0 a sequence number the signals advance, word 1 the count of
-// waiters, word 2 the clock (pthread_condattr_setclock), all zero at rest.
+// Word 0 a sequence number the signals advance, word 2 the clock
+// (pthread_condattr_setclock), word 3 whether other processes use it
+// (pthread_condattr_setpshared), words 4 and 5 (one u64) the waiters: how
+// many, a bit that says one waits for them to leave
+// (pthread_cond_destroy), and above them the forks the count is of (0 where
+// processes share it). All zero at rest.
+const WAITERS: usize = 16
+const LEAVING: u64 = 2147483648
+const COUNTED: u64 = 2147483647
+
+// What stands above the count of the waiters in this process.
+fn countsOf(cond: usize) -> u64 { return if sys.get32(cond + 12) != 0 { 0 } else { @intCast(u64, forks) << 32 } }
+
+// How many threads of this process are in a wait. (Those a fork left
+// behind are not.)
+fn waitersOf(cond: usize) -> u64 {
+    const seen = @atomicLoad(u64, sys.word64(cond + WAITERS), acquire)
+    return if seen & ~(LEAVING | COUNTED) == countsOf(cond) { seen & COUNTED } else { 0 }
+}
+
+// (What a signal asks: those a fork left behind it takes for waiters, for
+// one call to the kernel.)
+inline fn nobodyWaits(cond: usize) -> bool { return @atomicLoad(u64, sys.word64(cond + WAITERS), acquire) & COUNTED == 0 }
+
+fn enterCond(cond: usize) -> void {
+    const word = sys.word64(cond + WAITERS)
+    const counts = countsOf(cond)
+    var seen = @atomicLoad(u64, word, monotonic)
+    while true {
+        const next = if seen & ~(LEAVING | COUNTED) == counts { seen + 1 } else { counts + 1 }
+        const counted = @cmpxchgWeak(u64, word, seen, next, acq_rel, monotonic)
+        if counted.0 { return }
+        seen = counted.1
+    }
+}
+
+// The last a waiter does with the words: after it they may be gone.
+fn leaveCond(cond: usize, private: bool) -> void {
+    const left = @atomicRmw(u64, sys.word64(cond + WAITERS), sub, 1, acq_rel)
+    if left & (LEAVING | COUNTED) == LEAVING | 1 { _ = sys.futexWake(cond + WAITERS, 2147483647, private) }
+}
 
 pub export fn pthread_cond_init(cond: usize, attributes: usize) -> i32 {
     sys.fill(cond, 0, 48)
-    if attributes != 0 { sys.putI32(cond + 8, sys.getI32(attributes) >> 1) }
+    if attributes != 0 {
+        sys.putI32(cond + 8, sys.getI32(attributes) >> 1)
+        sys.putI32(cond + 12, sys.getI32(attributes) & 1)
+    }
     return 0
 }
-pub export fn pthread_cond_destroy(cond: usize) -> i32 { return 0 }
+
+// A program may do this as soon as it woke every waiter, and give the
+// memory to something else: those that did not get to run yet still go by
+// the words, and are waited for here. (One that nobody woke never leaves,
+// and this does not return, as glibc's. But at the process's end, where a
+// program with such a thread was to end all the same: then only a moment.)
+pub export fn pthread_cond_destroy(cond: usize) -> i32 {
+    if waitersOf(cond) == 0 { return 0 }
+    const word = sys.word64(cond + WAITERS)
+    const private = sys.get32(cond + 12) == 0
+    var seen = @atomicRmw(u64, word, or, LEAVING, acq_rel) | LEAVING
+    var moments: u32 = 0
+    while seen & COUNTED != 0 {
+        const moment: [2]i64 = [2]i64{ 0, 20000000 }
+        const ending = stdlib.exiting()
+        if ending {
+            if moments == 10 { break }
+            moments += 1
+        }
+        _ = sys.futexWait(cond + WAITERS, @intCast(u32, seen & (LEAVING | COUNTED)), if ending { @intFromPtr(&moment) } else { 0 }, private)
+        seen = @atomicLoad(u64, word, acquire)
+    }
+    return 0
+}
 
 fn condWait(cond: usize, mutex: usize, deadline: usize, clock_override: i32) -> i32 {
+    const private = sys.get32(cond + 12) == 0
     const sequence = @atomicLoad(u32, sys.word(cond), acquire)
-    _ = @atomicRmw(u32, sys.word(cond + 4), add, 1, acq_rel)
+    enterCond(cond)
     _ = pthread_mutex_unlock(mutex)
     var status: i32 = 0
     if deadline != 0 {
@@ -1032,30 +1236,37 @@ fn condWait(cond: usize, mutex: usize, deadline: usize, clock_override: i32) -> 
         if left != 0 {
             status = left
         } else {
-            const waited = sys.futexWait(cond, sequence, @intFromPtr(&relative), false)
+            const waited = sys.futexWait(cond, sequence, @intFromPtr(&relative), private)
             if waited == -110 { status = sys.ETIMEDOUT }
         }
     } else {
-        _ = sys.futexWait(cond, sequence, 0, false)
+        _ = sys.futexWait(cond, sequence, 0, private)
     }
-    _ = @atomicRmw(u32, sys.word(cond + 4), sub, 1, acq_rel)
+    leaveCond(cond, private)
     _ = pthread_mutex_lock(mutex)
     return status
 }
 
 pub export fn pthread_cond_wait(cond: usize, mutex: usize) -> i32 { return condWait(cond, mutex, 0, -1) }
 pub export fn pthread_cond_timedwait(cond: usize, mutex: usize, deadline: usize) -> i32 { return condWait(cond, mutex, deadline, -1) }
-pub export fn pthread_cond_clockwait(cond: usize, mutex: usize, clock: i32, deadline: usize) -> i32 { return condWait(cond, mutex, deadline, clock) }
+pub export fn pthread_cond_clockwait(cond: usize, mutex: usize, clock: i32, deadline: usize) -> i32 { return if waitsBy(clock) { condWait(cond, mutex, deadline, clock) } else { sys.EINVAL } }
 
+// A thread that waits read the sequence and was counted before it gave the
+// mutex back. So who changed something under the mutex since sees it
+// counted, and when nobody is, nobody waits for this signal.
 pub export fn pthread_cond_signal(cond: usize) -> i32 {
+    if nobodyWaits(cond) { return 0 }
+    const private = sys.get32(cond + 12) == 0
     _ = @atomicRmw(u32, sys.word(cond), add, 1, acq_rel)
-    if @atomicLoad(u32, sys.word(cond + 4), acquire) != 0 { _ = sys.futexWake(cond, 1, false) }
+    _ = sys.futexWake(cond, 1, private)
     return 0
 }
 
 pub export fn pthread_cond_broadcast(cond: usize) -> i32 {
+    if nobodyWaits(cond) { return 0 }
+    const private = sys.get32(cond + 12) == 0
     _ = @atomicRmw(u32, sys.word(cond), add, 1, acq_rel)
-    if @atomicLoad(u32, sys.word(cond + 4), acquire) != 0 { _ = sys.futexWake(cond, 2147483647, false) }
+    _ = sys.futexWake(cond, 2147483647, private)
     return 0
 }
 
@@ -1073,56 +1284,80 @@ pub export fn pthread_condattr_getclock(attributes: usize, clock: usize) -> i32 
     sys.putI32(clock, sys.getI32(attributes) >> 1)
     return 0
 }
-pub export fn pthread_condattr_setpshared(attributes: usize, shared: i32) -> i32 { return 0 }
+pub export fn pthread_condattr_setpshared(attributes: usize, shared: i32) -> i32 {
+    if shared != 0 && shared != 1 { return sys.EINVAL }
+    sys.putI32(attributes, (sys.getI32(attributes) & ~@intCast(i32, 1)) | shared)
+    return 0
+}
+pub export fn pthread_condattr_getpshared(attributes: usize, shared: usize) -> i32 {
+    sys.putI32(shared, sys.getI32(attributes) & 1)
+    return 0
+}
 
 // --- read-write locks -----------------------------------------------------------------
-// Word 0: the readers, or 0x80000000 for a writer; word 1 a futex the
-// waiters sleep on (its value changes with every release).
+// Words 0 and 1 are one u64, so that a lock is taken and given back by one
+// exchange, after which the giver touches it no more (the next holder may
+// destroy it): the readers, or WRITER; ASLEEP while threads may wait; and
+// above them, in word 1, the round they sleep on, which every release with
+// ASLEEP ends. Word 3 is whether other processes use the lock
+// (pthread_rwlockattr_setpshared).
 
-const WRITER: u32 = 2147483648
+const WRITER: u64 = 2147483648
+const ASLEEP: u64 = 1073741824
+const READERS: u64 = 1073741823
+const ROUND: u64 = 4294967296
+const ROUNDS: u64 = 18446744069414584320
 
 pub export fn pthread_rwlock_init(lock: usize, attributes: usize) -> i32 {
     sys.fill(lock, 0, 56)
+    if attributes != 0 { sys.put32(lock + 12, sys.get32(attributes + 4)) }
     return 0
 }
 pub export fn pthread_rwlock_destroy(lock: usize) -> i32 { return 0 }
 
-// Sleeps until a release after the one that made `generation`: the
-// caller reads it before it looks at the lock, so an unlock between that
-// look and the sleep changes the word and the sleep returns at once.
+// Sleeps while the lock is held as `seen` says and until its round is
+// over. ASLEEP was set, and the round read, by one exchange while it was
+// held: whoever gives it back after that sees the one and changes the
+// other, and then this returns at once or is woken.
 // With a deadline (a CLOCK_REALTIME timespec; 0 for none): EINVAL for a
 // tv_nsec outside [0, 1e9), ETIMEDOUT once it has passed, 0 otherwise.
-fn rwWait(lock: usize, generation: u32, deadline: usize) -> i32 {
+fn rwWait(lock: usize, seen: u64, deadline: usize) -> i32 {
+    if seen & ASLEEP == 0 {
+        if !@cmpxchgWeak(u64, sys.word64(lock), seen, seen | ASLEEP, monotonic, monotonic).0 { return 0 }
+    }
+    const round = @intCast(u32, seen >> 32)
+    const private = sys.get32(lock + 12) == 0
     if deadline == 0 {
-        _ = sys.futexWait(lock + 4, generation, 0, false)
+        _ = sys.futexWait(lock + 4, round, 0, private)
         return 0
     }
     const nanoseconds = @bitCast(i64, sys.get64(deadline + 8))
     if nanoseconds < 0 || nanoseconds >= 1000000000 { return sys.EINVAL }
     var relative: [2]i64 = [2]i64{ 0, 0 }
     const left = relativeTimeout(deadline, 0, &relative)
-        if left != 0 { return left }
-    const waited = sys.futexWait(lock + 4, generation, @intFromPtr(&relative), false)
+    if left != 0 { return left }
+    const waited = sys.futexWait(lock + 4, round, @intFromPtr(&relative), private)
     if waited == -110 { return sys.ETIMEDOUT }
     return 0
 }
 
-fn rwRelease(lock: usize) -> void {
-    _ = @atomicRmw(u32, sys.word(lock + 4), add, 1, acq_rel)
-    _ = sys.futexWake(lock + 4, 2147483647, false)
+// What `seen`, held by the caller, is once it gave the lock back.
+fn givenBack(seen: u64) -> u64 {
+    if seen & WRITER == 0 && seen & READERS > 1 { return seen - 1 }
+    return if seen & ASLEEP != 0 { (seen & ROUNDS) +% ROUND } else { seen & ROUNDS }
 }
 
 fn rwRead(lock: usize, deadline: usize) -> i32 {
+    const word = sys.word64(lock)
     while true {
-        const generation = @atomicLoad(u32, sys.word(lock + 4), acquire)
-        const state = @atomicLoad(u32, sys.word(lock), acquire)
-        if state & WRITER == 0 {
-            const taken = @cmpxchgWeak(u32, sys.word(lock), state, state + 1, acq_rel, acquire)
-            if taken.0 { return 0 }
-            continue
+        const seen = @atomicLoad(u64, word, monotonic)
+        if seen & WRITER == 0 {
+            if seen & READERS == READERS { return sys.EAGAIN }
+            if @cmpxchgWeak(u64, word, seen, seen + 1, acquire, monotonic).0 { return 0 }
+        } else {
+            const status = rwWait(lock, seen, deadline)
+            if status != 0 { return status }
         }
-        const status = rwWait(lock, generation, deadline)
-        if status != 0 { return status }
     }
     return 0
 }
@@ -1130,22 +1365,26 @@ fn rwRead(lock: usize, deadline: usize) -> i32 {
 pub export fn pthread_rwlock_rdlock(lock: usize) -> i32 { return rwRead(lock, 0) }
 
 pub export fn pthread_rwlock_tryrdlock(lock: usize) -> i32 {
+    const word = sys.word64(lock)
     while true {
-        const state = @atomicLoad(u32, sys.word(lock), acquire)
-        if state & WRITER != 0 { return sys.EBUSY }
-        const taken = @cmpxchgWeak(u32, sys.word(lock), state, state + 1, acq_rel, acquire)
-        if taken.0 { return 0 }
+        const seen = @atomicLoad(u64, word, monotonic)
+        if seen & WRITER != 0 { return sys.EBUSY }
+        if seen & READERS == READERS { return sys.EAGAIN }
+        if @cmpxchgWeak(u64, word, seen, seen + 1, acquire, monotonic).0 { return 0 }
     }
     return 0
 }
 
 fn rwWrite(lock: usize, deadline: usize) -> i32 {
+    const word = sys.word64(lock)
     while true {
-        const generation = @atomicLoad(u32, sys.word(lock + 4), acquire)
-        const taken = @cmpxchgStrong(u32, sys.word(lock), 0, WRITER, acq_rel, acquire)
-        if taken.0 { return 0 }
-        const status = rwWait(lock, generation, deadline)
-        if status != 0 { return status }
+        const seen = @atomicLoad(u64, word, monotonic)
+        if seen & (WRITER | READERS) == 0 {
+            if @cmpxchgWeak(u64, word, seen, seen | WRITER, acquire, monotonic).0 { return 0 }
+        } else {
+            const status = rwWait(lock, seen, deadline)
+            if status != 0 { return status }
+        }
     }
     return 0
 }
@@ -1153,21 +1392,29 @@ fn rwWrite(lock: usize, deadline: usize) -> i32 {
 pub export fn pthread_rwlock_wrlock(lock: usize) -> i32 { return rwWrite(lock, 0) }
 
 pub export fn pthread_rwlock_trywrlock(lock: usize) -> i32 {
-    const taken = @cmpxchgStrong(u32, sys.word(lock), 0, WRITER, acq_rel, acquire)
-    return if taken.0 { 0 } else { sys.EBUSY }
+    const word = sys.word64(lock)
+    while true {
+        const seen = @atomicLoad(u64, word, monotonic)
+        if seen & (WRITER | READERS) != 0 { return sys.EBUSY }
+        if @cmpxchgWeak(u64, word, seen, seen | WRITER, acquire, monotonic).0 { return 0 }
+    }
+    return 0
 }
 
 pub export fn pthread_rwlock_unlock(lock: usize) -> i32 {
-    const state = @atomicLoad(u32, sys.word(lock), acquire)
-    if state & WRITER != 0 {
-        @atomicStore(u32, sys.word(lock), 0, release)
-    } else if state > 0 {
-        const left = @atomicRmw(u32, sys.word(lock), sub, 1, acq_rel)
-        if left != 1 { return 0 }
-    } else {
-        return sys.EPERM
+    const word = sys.word64(lock)
+    const private = sys.get32(lock + 12) == 0
+    var seen = @atomicLoad(u64, word, monotonic)
+    while true {
+        if seen & (WRITER | READERS) == 0 { return sys.EPERM }
+        const next = givenBack(seen)
+        const given = @cmpxchgWeak(u64, word, seen, next, release, monotonic)
+        if given.0 {
+            if next & ROUNDS != seen & ROUNDS { _ = sys.futexWake(lock + 4, 2147483647, private) }
+            return 0
+        }
+        seen = given.1
     }
-    rwRelease(lock)
     return 0
 }
 
@@ -1179,7 +1426,16 @@ pub export fn pthread_rwlockattr_init(attributes: usize) -> i32 {
 }
 pub export fn pthread_rwlockattr_destroy(attributes: usize) -> i32 { return 0 }
 pub export fn pthread_rwlockattr_setkind_np(attributes: usize, kind: i32) -> i32 { return 0 }
-pub export fn pthread_rwlockattr_setpshared(attributes: usize, shared: i32) -> i32 { return 0 }
+// (The attribute: word 0 the kind, word 1 whether processes share it.)
+pub export fn pthread_rwlockattr_setpshared(attributes: usize, shared: i32) -> i32 {
+    if shared != 0 && shared != 1 { return sys.EINVAL }
+    sys.putI32(attributes + 4, shared)
+    return 0
+}
+pub export fn pthread_rwlockattr_getpshared(attributes: usize, shared: usize) -> i32 {
+    sys.putI32(shared, sys.getI32(attributes + 4))
+    return 0
+}
 
 // --- spin locks and barriers --------------------------------------------------------------
 
@@ -1200,85 +1456,120 @@ pub export fn pthread_spin_unlock(lock: usize) -> i32 {
     return 0
 }
 
-// Barrier: word 0 the count to reach, word 1 the arrivals, word 2 the
-// round (waited on).
+// Barrier: word 0 the count to reach; word 1 how many of the rounds that
+// are over have not left yet, with a bit that says one waits for them
+// (pthread_barrier_destroy); words 2 and 3 one u64, the arrivals and above
+// them the rounds that are over, which the waiters sleep on. With one
+// addition a thread arrives and learns its round: more threads than the
+// count may use the barrier.
+const EMPTYING: u32 = 2147483648
+
 pub export fn pthread_barrier_init(barrier: usize, attributes: usize, count: u32) -> i32 {
-    if count == 0 { return sys.EINVAL }
+    if count == 0 || count >= EMPTYING { return sys.EINVAL }
     sys.fill(barrier, 0, 32)
     sys.put32(barrier, count)
     return 0
 }
-pub export fn pthread_barrier_destroy(barrier: usize) -> i32 { return 0 }
-pub export fn pthread_barrier_wait(barrier: usize) -> i32 {
-    const round = @atomicLoad(u32, sys.word(barrier + 8), acquire)
-    const arrived = @atomicRmw(u32, sys.word(barrier + 4), add, 1, acq_rel) + 1
-    if arrived == sys.get32(barrier) {
-        @atomicStore(u32, sys.word(barrier + 4), 0, release)
-        _ = @atomicRmw(u32, sys.word(barrier + 8), add, 1, acq_rel)
-        _ = sys.futexWake(barrier + 8, 2147483647, false)
-        // PTHREAD_BARRIER_SERIAL_THREAD
-        return -1
-    }
-    while @atomicLoad(u32, sys.word(barrier + 8), acquire) == round {
-        _ = sys.futexWait(barrier + 8, round, 0, false)
+
+// Any thread that came through may do this at once, while the others are
+// still on their way out.
+pub export fn pthread_barrier_destroy(barrier: usize) -> i32 {
+    const word = sys.word(barrier + 4)
+    if @atomicLoad(u32, word, acquire) == 0 { return 0 }
+    var seen = @atomicRmw(u32, word, or, EMPTYING, acq_rel) | EMPTYING
+    while seen != EMPTYING {
+        _ = sys.futexWait(barrier + 4, seen, 0, false)
+        seen = @atomicLoad(u32, word, acquire)
     }
     return 0
 }
 
-// --- semaphores (semaphore.h): word 0 the count, word 1 the waiters ------------------
+pub export fn pthread_barrier_wait(barrier: usize) -> i32 {
+    const count = sys.get32(barrier)
+    const before = @atomicRmw(u64, sys.word64(barrier + 8), add, 1, acq_rel)
+    const arrived = @intCast(u32, before & 4294967295) + 1
+    if arrived % count == 0 {
+        // The last of its round. (Its waiters are counted before they are
+        // let go: whoever is through finds them counted.)
+        _ = @atomicRmw(u32, sys.word(barrier + 4), add, count - 1, acq_rel)
+        _ = @atomicRmw(u64, sys.word64(barrier + 8), add, ROUND - @intCast(u64, count), acq_rel)
+        _ = sys.futexWake(barrier + 12, 2147483647, false)
+        // PTHREAD_BARRIER_SERIAL_THREAD
+        return -1
+    }
+    // (Its round is the next to end, or one more for every full count of
+    // arrivals before it whose last thread has not said so yet.)
+    const own = @intCast(u32, before >> 32) +% arrived / count
+    while true {
+        const over = @atomicLoad(u32, sys.word(barrier + 12), acquire)
+        if @bitCast(i32, over -% own) > 0 { break }
+        _ = sys.futexWait(barrier + 12, over, 0, false)
+    }
+    if @atomicRmw(u32, sys.word(barrier + 4), sub, 1, acq_rel) == EMPTYING | 1 { _ = sys.futexWake(barrier + 4, 2147483647, false) }
+    return 0
+}
+
+// --- semaphores (semaphore.h) --------------------------------------------------
+// Words 0 and 1 are one u64: the count, and above it the waiters. A post is
+// one addition, which says too whether anybody waits; the semaphore may be
+// gone after it.
+
+const WAITER: u64 = 4294967296
 
 pub export fn sem_init(semaphore: usize, shared: i32, value: u32) -> i32 {
+    if value > 2147483647 { return errno.failWith(sys.EINVAL) }
     sys.fill(semaphore, 0, 32)
     sys.put32(semaphore, value)
     return 0
 }
 pub export fn sem_destroy(semaphore: usize) -> i32 { return 0 }
 pub export fn sem_post(semaphore: usize) -> i32 {
-    _ = @atomicRmw(u32, sys.word(semaphore), add, 1, acq_rel)
-    if @atomicLoad(u32, sys.word(semaphore + 4), acquire) != 0 { _ = sys.futexWake(semaphore, 1, false) }
-    return 0
-}
-pub export fn sem_wait(semaphore: usize) -> i32 {
+    const word = sys.word64(semaphore)
+    var seen = @atomicLoad(u64, word, monotonic)
     while true {
-        const count = @atomicLoad(u32, sys.word(semaphore), acquire)
-        if count > 0 {
-            const taken = @cmpxchgWeak(u32, sys.word(semaphore), count, count - 1, acq_rel, acquire)
-            if taken.0 { return 0 }
-            continue
-        }
-        _ = @atomicRmw(u32, sys.word(semaphore + 4), add, 1, acq_rel)
-        _ = sys.futexWait(semaphore, 0, 0, false)
-        _ = @atomicRmw(u32, sys.word(semaphore + 4), sub, 1, acq_rel)
+        if seen & 4294967295 == 2147483647 { return errno.failWith(sys.EOVERFLOW) }
+        const posted = @cmpxchgWeak(u64, word, seen, seen + 1, acq_rel, monotonic)
+        if posted.0 { break }
+        seen = posted.1
     }
+    if seen >= WAITER { _ = sys.futexWake(semaphore, 1, false) }
     return 0
 }
-pub export fn sem_trywait(semaphore: usize) -> i32 {
-    while true {
-        const count = @atomicLoad(u32, sys.word(semaphore), acquire)
-        if count == 0 { return errno.failWith(sys.EAGAIN) }
-        const taken = @cmpxchgWeak(u32, sys.word(semaphore), count, count - 1, acq_rel, acquire)
-        if taken.0 { return 0 }
+
+// One off the count, and `counted` (a waiter, or nothing) off the waiters.
+fn semTake(semaphore: usize, counted: u64) -> bool {
+    const word = sys.word64(semaphore)
+    var seen = @atomicLoad(u64, word, monotonic)
+    while seen & 4294967295 != 0 {
+        const taken = @cmpxchgWeak(u64, word, seen, seen - 1 - counted, acquire, monotonic)
+        if taken.0 { return true }
+        seen = taken.1
     }
-    return 0
+    return false
 }
-pub export fn sem_timedwait(semaphore: usize, deadline: usize) -> i32 {
-    while true {
-        const count = @atomicLoad(u32, sys.word(semaphore), acquire)
-        if count > 0 {
-            const taken = @cmpxchgWeak(u32, sys.word(semaphore), count, count - 1, acq_rel, acquire)
-            if taken.0 { return 0 }
-            continue
-        }
+
+fn semWait(semaphore: usize, deadline: usize) -> i32 {
+    if semTake(semaphore, 0) { return 0 }
+    _ = @atomicRmw(u64, sys.word64(semaphore), add, WAITER, monotonic)
+    while !semTake(semaphore, WAITER) {
         var relative: [2]i64 = [2]i64{ 0, 0 }
-        const left = relativeTimeout(deadline, 0, &relative)
-        if left != 0 { return errno.failWith(left) }
-        _ = @atomicRmw(u32, sys.word(semaphore + 4), add, 1, acq_rel)
-        const waited = sys.futexWait(semaphore, 0, @intFromPtr(&relative), false)
-        _ = @atomicRmw(u32, sys.word(semaphore + 4), sub, 1, acq_rel)
-        if waited == -110 { return errno.failWith(sys.ETIMEDOUT) }
+        var status: i32 = 0
+        if deadline != 0 { status = relativeTimeout(deadline, 0, &relative) }
+        if status == 0 {
+            const waited = sys.futexWait(semaphore, 0, if deadline != 0 { @intFromPtr(&relative) } else { 0 }, false)
+            if waited == -110 { status = sys.ETIMEDOUT }
+        }
+        if status != 0 {
+            _ = @atomicRmw(u64, sys.word64(semaphore), sub, WAITER, monotonic)
+            return errno.failWith(status)
+        }
     }
     return 0
 }
+
+pub export fn sem_wait(semaphore: usize) -> i32 { return semWait(semaphore, 0) }
+pub export fn sem_trywait(semaphore: usize) -> i32 { return if semTake(semaphore, 0) { 0 } else { errno.failWith(sys.EAGAIN) } }
+pub export fn sem_timedwait(semaphore: usize, deadline: usize) -> i32 { return semWait(semaphore, deadline) }
 pub export fn sem_getvalue(semaphore: usize, value: usize) -> i32 {
     sys.putI32(value, @intCast(i32, @atomicLoad(u32, sys.word(semaphore), acquire)))
     return 0

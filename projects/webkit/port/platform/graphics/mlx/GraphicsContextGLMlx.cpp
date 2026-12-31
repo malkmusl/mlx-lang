@@ -90,15 +90,28 @@ private:
 
     ~GraphicsContextGLMlx()
     {
-        if (m_compositorTexture && makeContextCurrent())
+        if (m_compositorTexture && makeContextCurrent()) {
             GL_DeleteTextures(1, &m_compositorTexture);
+            GL_DeleteTextures(1, &m_spareTexture);
+        }
     }
 
     void swapCompositorTexture();
+    void defineTexture();
 
     RefPtr<GraphicsLayerContentsDisplayDelegate> m_layerContentsDisplayDelegate;
-    // (The GPU compositor's: the texture it shows, in the shared group.)
+    // (The GPU compositor's, in the shared group: the texture last handed
+    // to it, and the one before, which it may still be painting its frame
+    // with while the page draws on: the page's next update is made
+    // meanwhile, MlxLayerTreeHost's chain. That one is drawn into again
+    // once the one after it was taken.)
     GCGLuint m_compositorTexture { 0 };
+    GCGLuint m_spareTexture { 0 };
+    // (Their sizes, and the drawing buffer's texture's: each is given its
+    // own when it is drawn into, not while it is shown.)
+    IntSize m_textureSize;
+    IntSize m_compositorTextureSize;
+    IntSize m_spareTextureSize;
     bool m_sharesWithCompositor { false };
 };
 
@@ -111,18 +124,57 @@ bool mlxGPUDriverIsOurs()
     return ours;
 }
 
-// ANGLE's display on Vulkan, initialized once for the process (each
-// context its own of it; the GPU compositor's contexts too:
-// PlatformDisplayMlx.h). ANGLE's device asked for
+// ANGLE's display on Vulkan, one for the process at a time (each context
+// its own of it; the GPU compositor's contexts too: PlatformDisplayMlx.h),
+// initialized when it is first asked for; another after the device of the
+// one before was lost (mlxEndANGLEDisplay). ANGLE's device asked for
 // VK_EXT_external_memory_host (its feature supportsExternalMemoryHost,
 // which ANGLE turns on by itself for OpenCL only), so the GPU compositor
 // can copy its frames into the window's buffer on the device
 // (port/angle/vulkan_present.cpp); where the driver has no such
 // extension, ANGLE's device cannot be made with it, and the display is
 // made without.
+static Lock s_angleLock;
+static bool s_angleAsked WTF_GUARDED_BY_LOCK(s_angleLock) { false };
+static EGLDisplay s_angleDisplay WTF_GUARDED_BY_LOCK(s_angleLock) { EGL_NO_DISPLAY };
+// (Which display of the process's it is: ANGLE gives the same one again for
+// the same attributes, terminated or not, and this is one of them.)
+static EGLAttrib s_angleKey WTF_GUARDED_BY_LOCK(s_angleLock) { 0 };
+
+// With MLX_TRACE_COMPOSITOR, one line of the features ANGLE's display has
+// on (EGL_ANGLE_feature_control): what it does for this driver, and what
+// is on that nobody asked for.
+static void mlxSayANGLEFeatures(EGLDisplay display)
+{
+    if (!getenv("MLX_TRACE_COMPOSITOR"))
+        return;
+    EGLAttrib count = 0;
+    if (!EGL_QueryDisplayAttribANGLE(display, EGL_FEATURE_COUNT_ANGLE, &count))
+        return;
+    Vector<const char*> names;
+    for (EGLAttrib index = 0; index < count; ++index) {
+        const char* status = EGL_QueryStringiANGLE(display, EGL_FEATURE_STATUS_ANGLE, static_cast<EGLint>(index));
+        const char* name = EGL_QueryStringiANGLE(display, EGL_FEATURE_NAME_ANGLE, static_cast<EGLint>(index));
+        if (status && name && !strcmp(status, "enabled"))
+            names.append(name);
+    }
+    fprintf(stderr, "ANGLE: %zu of %ld features on:", names.size(), static_cast<long>(count));
+    for (auto* name : names)
+        fprintf(stderr, " %s", name);
+    fprintf(stderr, "\n");
+    for (const char* variable : { "ANGLE_FEATURE_OVERRIDES_ENABLED", "ANGLE_FEATURE_OVERRIDES_DISABLED" }) {
+        if (const char* asked = getenv(variable); asked && *asked)
+            fprintf(stderr, "ANGLE: the environment's %s=%s\n", variable, asked);
+    }
+}
+
 void* mlxANGLEDisplay()
 {
-    static EGLDisplay display = [] {
+    Locker locker { s_angleLock };
+    if (std::exchange(s_angleAsked, true))
+        return s_angleDisplay;
+    s_angleDisplay = [&]() -> EGLDisplay {
+        assertIsHeld(s_angleLock);
         // (Without ANGLE's thread that cleans up behind finished work:
         // where it is the first to see that the device was lost, it waits
         // for good for a lock it holds itself (CleanUpThread::handleError
@@ -133,13 +185,21 @@ void* mlxANGLEDisplay()
         // linked, before it draws, for states it may never draw in: each
         // costs a compile of its shaders on the processor, and one the
         // driver refuses makes a program that does not link of a draw that
-        // is missing.)
+        // is missing.
+        // ANGLE reads ANGLE_FEATURE_OVERRIDES_ENABLED and _DISABLED of
+        // the environment after this list, and they win: with
+        // "allocateNonZeroMemory" in the first, as in the container the
+        // port is measured in, every new texture is cleared by a submit of
+        // its own and every new buffer filled by the processor, a staging
+        // buffer of a tile's upload among them. MLX_TRACE_COMPOSITOR says
+        // which features are on and what the environment asked.)
         static const char* hostMemory[] = { "supportsExternalMemoryHost", nullptr };
         static const char* without[] = { "asyncGarbageCleanup", mlxGPUDriverIsOurs() ? "warmUpPipelineCacheAtLink" : nullptr, nullptr };
         for (bool withHostMemory : { true, false }) {
             Vector<EGLAttrib> attributes {
                 EGL_PLATFORM_ANGLE_TYPE_ANGLE, EGL_PLATFORM_ANGLE_TYPE_VULKAN_ANGLE,
-                EGL_PLATFORM_ANGLE_NATIVE_PLATFORM_TYPE_ANGLE, EGL_PLATFORM_SURFACELESS_MESA
+                EGL_PLATFORM_ANGLE_NATIVE_PLATFORM_TYPE_ANGLE, EGL_PLATFORM_SURFACELESS_MESA,
+                EGL_PLATFORM_ANGLE_DISPLAY_KEY_ANGLE, s_angleKey
             };
             if (withHostMemory)
                 attributes.appendList(std::initializer_list<EGLAttrib> { EGL_FEATURE_OVERRIDES_ENABLED_ANGLE, reinterpret_cast<EGLAttrib>(hostMemory) });
@@ -150,14 +210,55 @@ void* mlxANGLEDisplay()
                 continue;
             EGLint major = 0;
             EGLint minor = 0;
-            if (EGL_Initialize(made, &major, &minor))
+            if (EGL_Initialize(made, &major, &minor)) {
+                mlxSayANGLEFeatures(made);
                 return made;
+            }
             if (!withHostMemory)
                 WTFLogAlways("ANGLE: no Vulkan device (EGL error 0x%x)", EGL_GetError());
         }
         return EGL_NO_DISPLAY;
     }();
-    return display;
+    return s_angleDisplay;
+}
+
+// (port/angle/lost_work.cpp: compiled as ANGLE's own sources are.)
+extern "C" void mlxANGLEDropLostWork(void* eglDisplay);
+
+// What the display holds of a lost device's work, let go of while the
+// contexts the work is of are still there.
+void mlxDropLostWork()
+{
+    EGLDisplay display;
+    {
+        Locker locker { s_angleLock };
+        display = s_angleDisplay;
+    }
+    if (display != EGL_NO_DISPLAY)
+        mlxANGLEDropLostWork(display);
+}
+
+// The display given up, with its device and all that is on it, and the next
+// one asked for a new one's. The contexts still made on it (a canvas's, lost
+// long since) stay handles that name nothing: no context of the next display
+// has their numbers, as it is not the same display.
+void mlxEndANGLEDisplay()
+{
+    ASSERT(isMainThread());
+    EGLDisplay display;
+    {
+        Locker locker { s_angleLock };
+        display = std::exchange(s_angleDisplay, EGL_NO_DISPLAY);
+        s_angleAsked = false;
+        ++s_angleKey;
+    }
+    if (display == EGL_NO_DISPLAY)
+        return;
+    if (auto* current = GLContextWrapper::currentContext())
+        current->didUnmakeContextCurrent();
+    EGL_MakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    PlatformDisplay::destroySharedDisplay();
+    EGL_Terminate(display);
 }
 
 // (port/angle/vulkan_device_type.cpp: compiled with vulkan/vulkan.h.)
@@ -166,15 +267,22 @@ extern "C" bool mlxVulkanDeviceIsCPU(void* physicalDevice, char* name, size_t);
 bool mlxANGLEDeviceIsCPU(const char** name)
 {
     static char deviceName[256];
-    static bool isCPU = [] {
-        auto display = static_cast<EGLDisplay>(mlxANGLEDisplay());
-        EGLAttrib device = 0;
-        EGLAttrib physicalDevice = 0;
-        if (!display || !EGL_QueryDisplayAttribEXT(display, EGL_DEVICE_EXT, &device) || !device
-            || !EGL_QueryDeviceAttribEXT(reinterpret_cast<EGLDeviceEXT>(device), EGL_VULKAN_PHYSICAL_DEVICE_ANGLE, &physicalDevice) || !physicalDevice)
-            return false;
-        return mlxVulkanDeviceIsCPU(reinterpret_cast<void*>(physicalDevice), deviceName, sizeof(deviceName));
-    }();
+    static Lock lock;
+    static EGLDisplay asked WTF_GUARDED_BY_LOCK(lock) { EGL_NO_DISPLAY };
+    static bool isCPU WTF_GUARDED_BY_LOCK(lock) { false };
+    auto display = static_cast<EGLDisplay>(mlxANGLEDisplay());
+    Locker locker { lock };
+    if (display && display != asked) {
+        asked = display;
+        isCPU = [&] {
+            EGLAttrib device = 0;
+            EGLAttrib physicalDevice = 0;
+            if (!EGL_QueryDisplayAttribEXT(display, EGL_DEVICE_EXT, &device) || !device
+                || !EGL_QueryDeviceAttribEXT(reinterpret_cast<EGLDeviceEXT>(device), EGL_VULKAN_PHYSICAL_DEVICE_ANGLE, &physicalDevice) || !physicalDevice)
+                return false;
+            return mlxVulkanDeviceIsCPU(reinterpret_cast<void*>(physicalDevice), deviceName, sizeof(deviceName));
+        }();
+    }
     if (name)
         *name = deviceName;
     return isCPU;
@@ -225,9 +333,9 @@ bool GraphicsContextGLANGLE::makeContextCurrent()
 
 void GraphicsContextGLANGLE::checkGPUStatus()
 {
-    // (The device lost: the page hears of it as webglcontextlost, and no
-    // context follows, createWebProcessGraphicsContextGL.)
-    if (mlxGPUGivenUp() && !m_contextLost)
+    // (The device lost: the page hears of it as webglcontextlost, and gets
+    // no other until the GPU is back, createWebProcessGraphicsContextGL.)
+    if ((mlxGPUGivenUp() || m_displayObj != mlxANGLEDisplay()) && !m_contextLost)
         forceContextLost();
 }
 
@@ -325,29 +433,36 @@ bool GraphicsContextGLMlx::platformInitialize()
     m_layerContentsDisplayDelegate = GraphicsLayerContentsDisplayDelegateCoordinated::create();
     if (m_sharesWithCompositor) {
         ScopedRestoreTextureBinding restoreBinding(TEXTURE_BINDING_2D, TEXTURE_2D);
-        GL_GenTextures(1, &m_compositorTexture);
-        GL_BindTexture(GL_TEXTURE_2D, m_compositorTexture);
-        GL_TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        GL_TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        GL_TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        GL_TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        for (auto* texture : { &m_compositorTexture, &m_spareTexture }) {
+            GL_GenTextures(1, texture);
+            GL_BindTexture(GL_TEXTURE_2D, *texture);
+            GL_TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            GL_TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            GL_TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            GL_TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        }
     }
     return true;
 }
 
 bool GraphicsContextGLMlx::reshapeDrawingBuffer()
 {
+    defineTexture();
+    return true;
+}
+
+// The drawing buffer's texture in the drawing buffer's size, cleared.
+void GraphicsContextGLMlx::defineTexture()
+{
     auto attributes = contextAttributes();
     auto size = getInternalFramebufferSize();
     GLenum format = attributes.alpha ? GL_RGBA : GL_RGB;
+    // (The page's unpack buffer, WebGL 2's, is not what it is filled from.)
+    ScopedBufferBinding noUnpackBuffer(GL_PIXEL_UNPACK_BUFFER, 0, m_isForWebGL2);
     ScopedRestoreTextureBinding restoreBinding(TEXTURE_BINDING_2D, TEXTURE_2D);
     GL_BindTexture(GL_TEXTURE_2D, m_texture);
     GL_TexImage2D(GL_TEXTURE_2D, 0, format, size.width(), size.height(), 0, format, GL_UNSIGNED_BYTE, nullptr);
-    if (m_compositorTexture) {
-        GL_BindTexture(GL_TEXTURE_2D, m_compositorTexture);
-        GL_TexImage2D(GL_TEXTURE_2D, 0, format, size.width(), size.height(), 0, format, GL_UNSIGNED_BYTE, nullptr);
-    }
-    return true;
+    m_textureSize = size;
 }
 
 // The fence after a frame WebGL presents, which the compositor waits for
@@ -394,10 +509,18 @@ private:
 
 // The drawing buffer's texture and the compositor's swapped (WPE's
 // GraphicsContextGLTextureMapperANGLE::swapCompositorTexture): the frame
-// presented goes to the compositor, WebGL draws into the other.
+// presented goes to the compositor, WebGL draws into the one the compositor
+// is done with. That is not the one handed over before (WPE's two): the
+// frame with that one may still be painted, and what a script draws after
+// the update, in a timer or a message, would be seen in it half done.
 void GraphicsContextGLMlx::swapCompositorTexture()
 {
     std::swap(m_texture, m_compositorTexture);
+    std::swap(m_textureSize, m_compositorTextureSize);
+    std::swap(m_texture, m_spareTexture);
+    std::swap(m_textureSize, m_spareTextureSize);
+    if (m_textureSize != getInternalFramebufferSize())
+        defineTexture();
     if (m_preserveDrawingBufferTexture) {
         GL_FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m_preserveDrawingBufferTexture, 0);
         GL_BindFramebuffer(GL_FRAMEBUFFER, m_preserveDrawingBufferFBO);

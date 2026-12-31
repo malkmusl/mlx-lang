@@ -1,0 +1,570 @@
+// The frame (design 8.1): where the objects and the slots are, the
+// prologue and the epilogue.
+//
+// A function has a frame with rbp as its base (std.crash and
+// mlx-profile walk the chain of saved rbp); only a leaf that touches
+// nothing of it has none (`framed`), and a way through the function that
+// touches nothing of it may do without (ra/savepoints.mlx):
+//
+//     rbp + 16 + 8k   the caller's stack arguments (objects with
+//                     O_INCOMING; an O_FRAME object whose `fixed` is not
+//                     positive is at rbp - fixed)
+//     rbp + 8         the return address
+//     rbp             the caller's rbp
+//     rbp - 8 ..      the callee-saved registers the function writes
+//                     (Result.usedCalleeSaved), pushed in the order of
+//                     their numbers; rounded up to 16 bytes: `saved`
+//     below           two areas, the smaller one first, so that most of
+//                     what is named often is within a byte of rbp (`above`
+//                     is what stands before an area):
+//                     the front end's places: an O_FRAME object is at
+//                     rbp - saved - above - fixed; up to the largest
+//                     `fixed`, rounded up to 16 bytes: `client`;
+//                     the allocation's area of Result.slotBytes bytes:
+//                     slot n is the eight bytes at
+//                     rbp - saved - above - 8 (n + 1), an object that is
+//                     not the front end's at
+//                     rbp - saved - above - Result.objectOffsets[object]
+//     rsp ..          the arguments a call passes on the stack
+//                     (MFunc.outgoingBytes), at rsp + 8k
+//
+// rsp does not move in the body and is a multiple of 16 at every call.
+// Nothing is below rsp (no red zone).
+//
+//     push rbp; mov rbp, rsp; push each saved register;
+//     sub rsp, MFunc.frameBytes
+//     ...
+//     leave; ret                       (no saved register)
+//     add rsp, frameBytes (from 128 bytes on lea rsp, [rbp - 8 count]);
+//     pop each; pop rbp; ret
+const ir = @import("../ir.mlx")
+const mir = @import("../mir.mlx")
+const ops = @import("../ops.mlx")
+const regs = @import("./regs.mlx")
+const insts = @import("./insts.mlx")
+const client = @import("../client.mlx")
+const live = @import("../ra/live.mlx")
+
+const NONE32: u32 = 0xFFFFFFFF
+
+pub fn savedCount(mask: u32) -> u32 {
+    var count: u32 = 0
+    var at: u32 = 0
+    while at < 16 {
+        if mask & (@intCast(u32, 1) << @intCast(u5, at)) != 0 { count += 1 }
+        at += 1
+    }
+    return count
+}
+
+// The bytes of the saved registers, rounded up to 16.
+pub fn savedBytes(m: *mir.MFunc) -> u32 { return (savedCount(m.*.savedMask) * 8 + 15) & 0xFFFFFFF0 }
+
+// The bytes of the front end's places, rounded up to 16.
+pub fn clientBytes(f: *ir.Func) -> u32 {
+    var most: i64 = 0
+    var o: u32 = 0
+    while o < f.*.objectCount {
+        const record = &f.*.objects[o]
+        if record.*.flags & ir.O_FRAME != 0 && record.*.flags & ir.O_DEAD == 0 && record.*.fixed > most { most = record.*.fixed }
+        o += 1
+    }
+    return (@intCast(u32, most) + 15) & 0xFFFFFFF0
+}
+
+// What stands between the saved registers and the front end's places, and
+// between them and the allocation's area: one of them is 0.
+pub fn aboveClient(a: *const mir.Result, client: u32) -> u32 { return if a.*.slotBytes < client { (a.*.slotBytes + 15) & 0xFFFFFFF0 } else { 0 } }
+pub fn aboveSlots(a: *const mir.Result, client: u32) -> u32 { return if a.*.slotBytes < client { 0 } else { client } }
+
+// The place of an object, from rbp (`client`: clientBytes).
+pub fn objectPlace(m: *mir.MFunc, a: *const mir.Result, client: u32, object: u32) -> i32 {
+    const record = &m.*.f.*.objects[object]
+    if record.*.flags & ir.O_FRAME != 0 {
+        if record.*.fixed <= 0 { return @intCast(i32, 0 - record.*.fixed) }
+        return 0 - @intCast(i32, savedBytes(m)) - @intCast(i32, aboveClient(a, client)) - @intCast(i32, record.*.fixed)
+    }
+    return 0 - @intCast(i32, savedBytes(m)) - @intCast(i32, aboveSlots(a, client)) - a.*.objectOffsets[object]
+}
+
+// The place of a slot, from rbp (`above`: aboveSlots).
+pub fn slotPlace(saved: u32, above: u32, slot: u32) -> i32 {
+    return 0 - @intCast(i32, saved) - @intCast(i32, above) - @intCast(i32, (slot + 1) * 8)
+}
+
+// The places of the front end's objects packed (Pack): JSC's allocator
+// passes a configuration of 152 bytes by value through forty inlined
+// calls: 35 kB of frame, two of the objects still there after the passes.
+//
+// The objects are taken in runs: those that lie over each other or in one
+// 16 bytes keep their places to each other, so what the front end meant
+// and every alignment up to 16 stay. The runs come one behind the other
+// without the gaps that dead objects have left.
+//
+// An inlined body's objects live from its `objlive` to its `objdead`
+// (passes/inline.mlx), so the bodies of calls made one after the other
+// share their bytes. Two runs are kept apart when one begins to live
+// where the other may live; one with an object that has no `objlive`, or
+// that is read, written or passed on where it does not live, is kept
+// apart from all. (No load or store of an object crosses its objlive or
+// objdead: they write its class, alias.mayWrite. No later step moves a
+// load.)
+const Pack = struct {
+    f: *ir.Func
+    // By object: its run, NONE32 for one that has none.
+    runOf: [*]u32
+    // By run: where it begins and ends below the saved registers, where
+    // it is put, whether it shares (0: apart from all).
+    near: [*]i64
+    reach: [*]i64
+    place: [*]i64
+    shares: [*]u8
+    count: u32
+    // By object: its number among those of the runs that share (NONE32:
+    // none). Their lives are held by object, not by run: the front end's
+    // sizes are at least 8 bytes, so a small object may lie over the end
+    // of another body's, which dies on its own.
+    number: [*]u32
+    numbered: [*]u32
+    sharing: u32
+    // A set of them is `words` words; by block: those that may live at
+    // its begin.
+    words: u32
+    livesIn: [*]u64
+    // count rows of `row` words: the runs with an object that lives where
+    // one of run k begins to.
+    apart: [*]u64
+    row: u32
+}
+
+// More objects or blocks than this share nothing.
+const SHARING: u32 = 4096
+const SHARING_WORDS: u64 = 4194304
+
+fn bitOf(k: u32) -> u64 { return @intCast(u64, 1) << @intCast(u6, k & 63) }
+
+fn keptApart(p: *Pack, a: u32, b: u32) -> bool {
+    return p.*.apart[a * p.*.row + b / 64] & bitOf(b) != 0 || p.*.apart[b * p.*.row + a / 64] & bitOf(a) != 0
+}
+
+// The runs of the objects in `live` are kept apart from `run`.
+fn keepApart(p: *Pack, run: u32, live: [*]const u64) -> void {
+    var w: u32 = 0
+    while w < p.*.words {
+        var left = live[w]
+        var k = w * 64
+        while left != 0 {
+            if left & 1 != 0 {
+                const other = p.*.runOf[p.*.numbered[k]]
+                p.*.apart[run * p.*.row + other / 64] |= bitOf(other)
+            }
+            left >>= 1
+            k += 1
+        }
+        w += 1
+    }
+}
+
+// The object an address is of, through additions; NONE32: not seen.
+fn objectOf(f: *ir.Func, value: u32, depth: u32) -> u32 {
+    if value == NONE32 { return NONE32 }
+    const n = &f.*.nodes[ir.resolve(f, value)]
+    if n.*.op == ops.OADDR { return n.*.a }
+    if n.*.op != ops.ADD || depth == 0 { return NONE32 }
+    const left = objectOf(f, n.*.a, depth - 1)
+    if left != NONE32 { return left }
+    return objectOf(f, n.*.b, depth - 1)
+}
+
+// Block b's nodes applied to the set `live`. With `note` what begins to
+// live is kept apart from what lives, and the run of an object that is
+// used where it does not live shares no more.
+fn through(p: *Pack, b: u32, live: [*]u64, note: bool) -> void {
+    const f = p.*.f
+    var at = f.*.blocks[b].first
+    while at != NONE32 {
+        const n = &f.*.nodes[at]
+        if n.*.op == ops.OBJLIVE || n.*.op == ops.OBJDEAD {
+            const k = p.*.number[n.*.a]
+            if k != NONE32 {
+                if n.*.op == ops.OBJDEAD {
+                    live[k / 64] &= ~bitOf(k)
+                } else {
+                    live[k / 64] |= bitOf(k)
+                    if note { keepApart(p, p.*.runOf[n.*.a], live) }
+                }
+            }
+        } else if note && n.*.op != ops.OADDR && n.*.op != ops.ADD && n.*.op != ops.PHI {
+            const operands = ir.valueCount(f, at)
+            var i: u32 = 0
+            while i < operands {
+                const object = objectOf(f, ir.value(f, at, i), 4)
+                if object != NONE32 {
+                    const k = p.*.number[object]
+                    if k != NONE32 && live[k / 64] & bitOf(k) == 0 { p.*.shares[p.*.runOf[object]] = 0 }
+                }
+                i += 1
+            }
+        }
+        at = n.*.next
+    }
+}
+
+// Which of the runs that share live together (Pack.apart); one with an
+// object that is used where it does not live shares no more (the others'
+// lives do not hang on it). False: too many.
+fn meet(p: *Pack) -> bool {
+    const f = p.*.f
+    const s = f.*.session
+    p.*.words = (p.*.sharing + 63) / 64
+    p.*.row = (p.*.count + 63) / 64
+    const blocks = @intCast(u64, f.*.blockCount)
+    const words = @intCast(u64, p.*.words)
+    if p.*.sharing > SHARING || blocks * words > SHARING_WORDS || @intCast(u64, p.*.count) * @intCast(u64, p.*.row) > SHARING_WORDS { return false }
+    const of_blocks = @intCast(usize, blocks * words)
+    const of_runs = @intCast(usize, @intCast(u64, p.*.count) * @intCast(u64, p.*.row))
+    var live: [*]u64 = undefined
+    var list: [*]u32 = undefined
+    var listed: [*]u8 = undefined
+    unsafe {
+        p.*.livesIn = @ptrCast([*]u64, ir.alloc(s, of_blocks * 8, 8))
+        p.*.apart = @ptrCast([*]u64, ir.alloc(s, of_runs * 8, 8))
+        live = @ptrCast([*]u64, ir.alloc(s, @intCast(usize, words) * 8, 8))
+        list = @ptrCast([*]u32, ir.alloc(s, @intCast(usize, blocks) * 4, 4))
+        listed = ir.alloc(s, @intCast(usize, blocks), 1)
+    }
+    var i: usize = 0
+    while i < of_blocks {
+        p.*.livesIn[i] = 0
+        i += 1
+    }
+    i = 0
+    while i < of_runs {
+        p.*.apart[i] = 0
+        i += 1
+    }
+    // (Every block once, then those whose begin has got more.)
+    var waiting: u32 = 0
+    var b: u32 = 0
+    while b < f.*.blockCount {
+        listed[b] = 0
+        if f.*.blocks[b].flags & ir.B_DEAD == 0 {
+            list[waiting] = b
+            listed[b] = 1
+            waiting += 1
+        }
+        b += 1
+    }
+    while waiting != 0 {
+        waiting -= 1
+        b = list[waiting]
+        listed[b] = 0
+        var w: u32 = 0
+        while w < p.*.words {
+            live[w] = p.*.livesIn[b * p.*.words + w]
+            w += 1
+        }
+        through(p, b, live, false)
+        const exits = ir.succCount(f, b)
+        var e: u32 = 0
+        while e < exits {
+            const to = ir.succ(f, b, e)
+            var more = false
+            w = 0
+            while w < p.*.words {
+                const have = p.*.livesIn[to * p.*.words + w]
+                if live[w] & ~have != 0 {
+                    p.*.livesIn[to * p.*.words + w] = have | live[w]
+                    more = true
+                }
+                w += 1
+            }
+            if more && listed[to] == 0 {
+                list[waiting] = to
+                listed[to] = 1
+                waiting += 1
+            }
+            e += 1
+        }
+    }
+    b = 0
+    while b < f.*.blockCount {
+        if f.*.blocks[b].flags & ir.B_DEAD == 0 {
+            var w: u32 = 0
+            while w < p.*.words {
+                live[w] = p.*.livesIn[b * p.*.words + w]
+                w += 1
+            }
+            through(p, b, live, true)
+        }
+        b += 1
+    }
+    return true
+}
+
+// The objects of the runs that share numbered.
+fn numberObjects(p: *Pack) -> void {
+    p.*.sharing = 0
+    var o: u32 = 0
+    while o < p.*.f.*.objectCount {
+        p.*.number[o] = NONE32
+        const run = p.*.runOf[o]
+        if run != NONE32 && p.*.shares[run] != 0 {
+            p.*.number[o] = p.*.sharing
+            p.*.numbered[p.*.sharing] = o
+            p.*.sharing += 1
+        }
+        o += 1
+    }
+}
+
+fn runBytes(p: *Pack, k: u32) -> i64 { return ((p.*.reach[k] + 15) & -16) - (p.*.near[k] & -16) }
+
+// The runs' places: the small ones first, whose bytes are named one by
+// one and lie within a byte of rbp then (a path of 432 bytes above a
+// rectangle of 16 made each of its accesses 3 bytes longer). Of each kind
+// those apart from all one behind the other, then each that shares at the
+// first place where none of those before it that live with it is.
+const SMALL_RUN: i64 = 64
+fn placeRuns(p: *Pack) -> void {
+    var end: i64 = 0
+    var large = false
+    while true {
+        var k: u32 = 0
+        while k < p.*.count {
+            if p.*.shares[k] == 0 && (runBytes(p, k) > SMALL_RUN) == large {
+                p.*.place[k] = end
+                end += runBytes(p, k)
+            }
+            k += 1
+        }
+        var most = end
+        k = 0
+        while k < p.*.count {
+            const bytes = runBytes(p, k)
+            if p.*.shares[k] != 0 && (bytes > SMALL_RUN) == large {
+                var at = end
+                var again = true
+                while again {
+                    again = false
+                    var j: u32 = 0
+                    while j < k {
+                        const other = runBytes(p, j)
+                        if p.*.shares[j] != 0 && (other > SMALL_RUN) == large && keptApart(p, j, k) {
+                            const below = p.*.place[j] + other
+                            if at < below && p.*.place[j] < at + bytes {
+                                at = below
+                                again = true
+                            }
+                        }
+                        j += 1
+                    }
+                }
+                p.*.place[k] = at
+                if at + bytes > most { most = at + bytes }
+            }
+            k += 1
+        }
+        end = most
+        if large { return }
+        large = true
+    }
+}
+
+// The end of an object nearest rbp. (The front end's sizes are at least 8
+// bytes: a `bool` right below rbp would reach above it.)
+fn nearEnd(object: *const ir.Object) -> i64 {
+    const near = object.*.fixed - @intCast(i64, object.*.bytes)
+    return if near < 0 { 0 } else { near }
+}
+
+// Nothing moves when an object's size is not known (lirBytes NONE), or a
+// larger one reaches above rbp: what lies in it is then not known either.
+fn pack(f: *ir.Func) -> void {
+    const s = f.*.session
+    const m = ir.mark(s)
+    const objects = @intCast(usize, f.*.objectCount) + 1
+    var p: Pack = undefined
+    p.f = f
+    p.count = 0
+    p.sharing = 0
+    p.words = 0
+    p.row = 0
+    // By object: 1 its address is taken, 2 an objlive names it.
+    var used: [*]u8 = undefined
+    var order: [*]u32 = undefined
+    unsafe {
+        used = ir.alloc(s, objects, 1)
+        order = @ptrCast([*]u32, ir.alloc(s, objects * 4, 4))
+        p.runOf = @ptrCast([*]u32, ir.alloc(s, objects * 4, 4))
+        p.number = @ptrCast([*]u32, ir.alloc(s, objects * 4, 4))
+        p.numbered = @ptrCast([*]u32, ir.alloc(s, objects * 4, 4))
+        p.shares = ir.alloc(s, objects, 1)
+        p.near = @ptrCast([*]i64, ir.alloc(s, objects * 8, 8))
+        p.reach = @ptrCast([*]i64, ir.alloc(s, objects * 8, 8))
+        p.place = @ptrCast([*]i64, ir.alloc(s, objects * 8, 8))
+        p.apart = @ptrCast([*]u64, ir.alloc(s, 8, 8))
+        p.livesIn = p.apart
+    }
+    var o: u32 = 0
+    while o < f.*.objectCount {
+        used[o] = 0
+        p.runOf[o] = NONE32
+        o += 1
+    }
+    var b: u32 = 0
+    while b < f.*.blockCount {
+        if f.*.blocks[b].flags & ir.B_DEAD == 0 {
+            var at = f.*.blocks[b].first
+            while at != NONE32 {
+                if f.*.nodes[at].op == ops.OADDR { used[f.*.nodes[at].a] |= 1 }
+                if f.*.nodes[at].op == ops.OBJLIVE { used[f.*.nodes[at].a] |= 2 }
+                at = f.*.nodes[at].next
+            }
+        }
+        b += 1
+    }
+    var count: u32 = 0
+    var movable = true
+    o = 0
+    while o < f.*.objectCount {
+        const object = &f.*.objects[o]
+        if object.*.flags & ir.O_FRAME != 0 && object.*.flags & ir.O_DEAD == 0 && object.*.fixed > 0 {
+            if used[o] & 1 == 0 {
+                object.*.flags |= ir.O_DEAD
+            } else {
+                if object.*.lirBytes > 0x7FFFFFFF || (object.*.bytes > 8 && object.*.fixed < @intCast(i64, object.*.bytes)) { movable = false }
+                order[count] = o
+                count += 1
+            }
+        }
+        o += 1
+    }
+    if movable && count != 0 {
+        // By the end nearest rbp.
+        var gap = count / 2
+        while gap != 0 {
+            var i = gap
+            while i < count {
+                const moved = order[i]
+                const near = nearEnd(&f.*.objects[moved])
+                var j = i
+                while j >= gap && nearEnd(&f.*.objects[order[j - gap]]) > near {
+                    order[j] = order[j - gap]
+                    j -= gap
+                }
+                order[j] = moved
+                i += 1
+            }
+            gap /= 2
+        }
+        // The runs. One shares when every object of it has an objlive.
+        var k: u32 = 0
+        while k < count {
+            const object = &f.*.objects[order[k]]
+            const near = nearEnd(object)
+            if p.count == 0 || (near & -16) >= ((p.reach[p.count - 1] + 15) & -16) {
+                p.near[p.count] = near
+                p.reach[p.count] = object.*.fixed
+                p.shares[p.count] = 1
+                p.count += 1
+            }
+            const run = p.count - 1
+            if object.*.fixed > p.reach[run] { p.reach[run] = object.*.fixed }
+            if used[order[k]] & 2 == 0 { p.shares[run] = 0 }
+            p.runOf[order[k]] = run
+            k += 1
+        }
+        numberObjects(&p)
+        if p.sharing != 0 && !meet(&p) {
+            k = 0
+            while k < p.count {
+                p.shares[k] = 0
+                k += 1
+            }
+        }
+        placeRuns(&p)
+        k = 0
+        while k < count {
+            const run = p.runOf[order[k]]
+            f.*.objects[order[k]].fixed -= (p.near[run] & -16) - p.place[run]
+            k += 1
+        }
+    }
+    ir.release(s, m)
+}
+
+// Whether the instruction needs the frame for more than a callee-saved
+// register: a call or what is not ours to read (an opaque, a global's
+// address by the client), a trap (12.1 C28), a place of the frame.
+pub fn touchesBeside(m: *mir.MFunc, a: *const mir.Result, id: u32) -> bool {
+    const inst = &m.*.insts[id]
+    if inst.*.flags & mir.MI_DEAD != 0 { return false }
+    const op = inst.*.op
+    if op == insts.CALL || op == insts.CALL_INDIRECT || op == insts.OPAQUE || op == insts.GLOBAL || op == insts.UD2 { return true }
+    // (mlx4's: a jump to a trap; a system call may be a clone, whose
+    // child goes on with the frame it is given; rbp read.)
+    if op == insts.TRAP_IF || op == insts.SYSCALL || (op == insts.STATE && mir.payloadOf(m.*.operands[inst.*.first + 1]) == ops.MR_FRAME) { return true }
+    var k: u32 = 0
+    while k < @intCast(u32, inst.*.count) {
+        const word = m.*.operands[inst.*.first + k]
+        const kind = mir.kindOf(word)
+        if kind == mir.K_OBJECT || kind == mir.K_SLOT { return true }
+        if kind == mir.K_PHYS && (live.physOf(word) == @intCast(u32, regs.RBP) || live.physOf(word) == @intCast(u32, regs.RSP)) { return true }
+        if kind == mir.K_REG && a.*.locations[inst.*.first + k] >= 64 { return true }
+        k += 1
+    }
+    return false
+}
+
+// Whether it needs the frame.
+pub fn touches(m: *mir.MFunc, a: *const mir.Result, id: u32) -> bool {
+    if touchesBeside(m, a, id) { return true }
+    const inst = &m.*.insts[id]
+    if inst.*.flags & mir.MI_DEAD != 0 { return false }
+    var k: u32 = 0
+    while k < @intCast(u32, inst.*.count) {
+        const place = a.*.locations[inst.*.first + k]
+        const kind = mir.kindOf(m.*.operands[inst.*.first + k])
+        if (kind == mir.K_REG || kind == mir.K_PHYS) && place < 16 && (regs.CALLEE_SAVED >> @intCast(u5, place)) & 1 != 0 { return true }
+        k += 1
+    }
+    return false
+}
+
+// Whether the function needs its frame. One that touches none of it has
+// none: std.crash finds its caller by the word at rsp, which must be the
+// return address all through the function.
+fn framed(m: *mir.MFunc, a: *const mir.Result) -> bool {
+    var b: u32 = 0
+    while b < m.*.blockCount {
+        const mb = &m.*.blocks[b]
+        var k: u32 = 0
+        while k < mb.*.count {
+            if touches(m, a, mb.*.first + k) { return true }
+            k += 1
+        }
+        b += 1
+    }
+    return false
+}
+
+pub fn frame(m: *mir.MFunc, a: *const mir.Result) -> void {
+    pack(m.*.f)
+    m.*.savedMask = a.*.usedCalleeSaved & regs.CALLEE_SAVED & ~regs.RESERVED
+    if m.*.f.*.enters & ir.ENTERS_EXPORT != 0 { m.*.savedMask |= regs.ARENA }
+    m.*.slotBytes = a.*.slotBytes
+    const pushed = savedCount(m.*.savedMask) * 8
+    // (The allocation's area as it stands: above the front end's places
+    // it is rounded up for them.)
+    const places = clientBytes(m.*.f)
+    const above = aboveClient(a, places)
+    const slot_bytes = if above != 0 { above } else { a.*.slotBytes }
+    const below = (places + slot_bytes + m.*.outgoingBytes + 15) & 0xFFFFFFF0
+    m.*.frameBytes = savedBytes(m) - pushed + below
+    m.*.usesFramePointer = m.*.f.*.enters != 0 || framed(m, a) || m.*.session.*.config.plain & client.PLAIN_FRAMES != 0
+    if !m.*.usesFramePointer {
+        m.*.savedMask = 0
+        m.*.frameBytes = 0
+    }
+}

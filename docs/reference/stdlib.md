@@ -3,7 +3,8 @@
 **Normative source:** `spec/04-stdlib/std.xml`, `spec/04-stdlib/mem.xml`,
 `spec/04-stdlib/fmt.xml`, `spec/04-stdlib/io.xml`, `spec/04-stdlib/fs.xml`,
 `spec/04-stdlib/posix.xml`, `spec/04-stdlib/meta.xml`,
-`spec/04-stdlib/testing.xml`, `spec/04-stdlib/thread.xml`
+`spec/04-stdlib/testing.xml`, `spec/04-stdlib/thread.xml`,
+`spec/04-stdlib/task.xml`
 
 **Implementation:** `std/bootstrap/` (Stage-1 Core), `std/src/` (Stage-1
 Extensions)
@@ -103,7 +104,25 @@ modification time, symbolic links as links), `moveTree` (a rename on the
 same file system, else copied and then removed), `removeTree`, `exists`
 and `freeName` (a name nothing in a folder has: "photo 2.png"). Nothing is
 overwritten, and nothing is copied into itself
-(`tests/291_fs_tree_runtime.mlx`).
+(`tests/291_fs_tree_runtime.mlx`), whichever way the target is written:
+a target reached through a link into the source, or with `..` in its
+path, is asked for by what its folders are, upwards to the root, and
+refused (`tests/1000_fs_tree_steps_runtime.mlx`).
+
+The same three run in steps for a program that shows how far a copy is
+and lets it be stopped (a file manager, beside its window):
+`copyTreeBegin`, `moveTreeBegin` or `removeTreeBegin` fill a `TreeWalk`,
+each `treeStep` does one entry (a file with up to `TREE_PIECE`, 4 MiB, of
+its bytes: a large file takes several steps) and `treeEnd` closes it and
+says whether all of it was done. Between two steps the walk's `files`,
+`bytes` and `failed` say what is done, and the caller may end it: a copy
+ended early removes what it made at the target, so nothing half stays,
+and a move to another file system removes at the source only once
+everything is whole at the target (ended while it copies, the source is
+as it was; a move on one file system is a rename, done when it begins).
+The walk waits for the disk and for nothing else: it knows no task and no
+thread, so the caller's check point between two steps is the way to
+cancel it (`tests/1000_fs_tree_steps_runtime.mlx`).
 
 `std.xml` (`std/src/xml.mlx`) and `std.wayland` (`std/src/wayland.mlx` and
 `std/src/wayland/`) are implemented as Stage-1 extensions. They are imported
@@ -140,6 +159,21 @@ CPU or the GPU, and widgets for any platform, see
 [User interfaces](ui.md)) are extensions for drawing text and building
 pixel user interfaces.
 
+Fonts come from web pages too, and two tests hold what a hostile one may do;
+the rest of the font engine's tests are in [Fonts](truetype.md).
+`tests/660_truetype_composite_limits_runtime.mlx` builds composite glyphs
+nested deeper than any real font nests them, or whose components fan out past
+1024 records in all, and wants `ERR_INVALID_COMPOSITE` before the stack or
+the time runs out, while a shallow chain is still drawn; components whose
+points add up past the outline's 16-bit count are refused and not cut short.
+`tests/948_damaged_web_fonts_runtime.mlx` gives `std.truetype` and
+`std.shaping` (`std/src/shaping.mlx`, text shaping after HarfBuzz) fonts
+whose offsets, counts and scales leave an integer: CFF offsets below 0, a
+variation store of 65535 regions of 65535 axes, `cmap` groups and `kern`
+subtables counted as 2^32 - 1, 16 units an em at the largest sizes. Each is
+refused, or drawn with positions that wrap as HarfBuzz's do, and a count with
+nothing behind it is not walked to its end.
+
 `std.terminal` (`std/src/terminal.mlx`) is a terminal emulator's screen for
 any front end: `feed()` takes the bytes a program writes (UTF-8 with wide
 characters, the C0 controls, ECMA-48 cursor movement, erasing, inserting
@@ -164,8 +198,10 @@ screen), filters pastes (`filterPaste()`: no escape or other controls,
 line ends as CR; `pasteBegin()`/`pasteEnd()` for bracketed paste) and
 quotes dropped files' paths for a shell (`quotedPaths()`). A
 `std.ui.host` app watches a descriptor (the pty) with `watchDescriptor()`
-and gets `EVENT_WATCH`; `plainTyped()` is the key's text without Control
-and Alt. Without a compositor the same screen and drawing run on the
+and gets `EVENT_WATCH`, and up to six more with `watch(host, number,
+descriptor)`, each under the number the app chose (`EVENT_WATCH`'s `a`;
+on Linux and brixOS alike, where a descriptor stands for a native
+handle); `plainTyped()` is the key's text without Control and Alt. Without a compositor the same screen and drawing run on the
 Linux framebuffer (`projects/console`, mlx-console): `std.ui.text`'s
 `loadFontFile()` takes a font by path, and `std.ui.wayland.keyboard`
 reads keys from evdev with a keymap of the program's own through
@@ -232,6 +268,54 @@ one line with the signal, the address and where the program stopped.
 handler fail at each of those places (the checks' own, as
 `MLX_LIVE_TEST_CLOCK` is).
 
+A thread whose stack ran out is reported too, also when the program put a
+signal handler of its own in front of std.crash's.
+`tests/support/crash_worker.mlx` installs the report, wraps its SIGSEGV
+handler through mlxlibc's `sigaction` with one that asks for no alternate
+stack, and lets a pthread recurse without end. `tools/check_mlxlibc.sh` runs
+it: the wrapper must run on the alternate stack all the same, the report must
+say that the stack ran out, name the function and say its recursion once, and
+`crashes.log` must have the crash.
+
+Of a thread that runs a task of std.task's pool the report says so ("in a
+task, on a worker of the pool", or "in a parallel loop") and, after the
+frames, where it was spawned; a full arena there names both sizes when a
+worker's arena and that of the thread whose scope it is differ; a memory
+fault in another thread's arena names the thread. `MLX_THREAD_CHECK=1`
+makes a program with tasks a debug run (spec/04-stdlib/thread.xml): what an
+ended task left and what a thread frees is overwritten (0xa5 in every
+byte), a freed block that is written before the task ends, a turn under a
+task that reads its values and a spawn on another thread's scope each end
+the program with a report. `MLX_TASK_WORKERS=N` sets the pool's workers
+(without it the processors the process may use, less one); `MLX_TASKS=1`
+shows what the tasks do while the program runs ([Tasks](#tasks-stdtask)).
+`tools/check_std_task.sh` holds the pool's tests to all of it, and
+`tests/threads/task_costs.mlx` measures what a task costs.
+`tests/support/crash_report_task.mlx` fails in a task's block, in a task that
+a worker took and in a piece of a crew, and `tools/check_crash_report.sh`
+reads what the report says of each: the block's frame is named after its
+place (`path:line:task`), a piece's after its function.
+
+A mutex of mlxlibc nobody waits for asks the kernel nothing, neither when it
+is taken nor when it is given back: a normal one is its word alone, and a
+recursive or an error-checking one compares the thread's id that the thread's
+own block keeps (`compiler/libc/tcb.mlx`, `ownId`; the child of a fork asks
+for its own). `compiler/libc/tests/mutexcalls.c`, run by the same script,
+puts a seccomp filter under a thread and goes through every way of the three
+kinds; it also checks that three threads exclude each other with a recursive
+one, that only the holder may give one back, and that a fork's child is told
+apart from the thread it copies, one made behind the library's back too:
+`raise` and `pthread_kill` of the calling thread ask the kernel for its id.
+
+`std.turns` (`std/src/turns.mlx`) gives back, at the start of each turn of an
+event loop, what the turn before allocated in the compiler's value arena:
+`begin` finds the arena and notes its fill, `turn` puts the fill back. An
+export of a plugin runs on an arena of its own that is unmapped when the call
+returns, so `locate` must find none there. `tests/support/plugin_locate.mlx`
+is such an export; `tests/run_foreign.sh` calls it twice, with
+`/proc/self/maps` and, where a mount namespace can hide `/proc`, without it
+(`mincore` is asked then).
+
 `std.diagnostics` (`std/src/diagnostics.mlx`) is the one closed interface
 the runtime's diagnostics write through, for the processor and the GPU
 (`Source.processor`, `Source.gpu`): `keepCrash(source, record)` appends a
@@ -289,6 +373,20 @@ is the whole IANA database built in, by zone ID, reckoned with the same
 civil calendar; `std.unicode` is Unicode and CLDR's locale data
 (collation, normalization, IDNA, calendars, formatting): see
 [Unicode and locales](unicode.md).
+
+`std.unicode`'s growing buffers survive running out of memory:
+`tests/773_unicode_reserve_memory_runtime.mlx` lets the first, the second,
+... allocation of `reserve`, `produce`, `transform` and `casing.toUpper`
+fail, until none does, and wants every block freed once, with the length it
+was given with, and a buffer that could not grow left as it was.
+
+Decimal numbers in the text these modules read may have more digits than a
+word holds. `tests/797_outside_digits_runtime.mlx` gives such numbers to a
+POSIX time zone rule (hours, minutes, days, months), to the index after a
+layout in an XKB rules file (`std.xkb.rules`) and to a commit's time
+(`std.git`): each stops growing where it means nothing any more instead of
+wrapping or ending the program, and the ordinary values beside them are read
+as before.
 
 `std.xkb` (`std/src/xkb.mlx`, with `std/src/xkb/`) is XKB without
 libxkbcommon, behaving as libxkbcommon 1.6 does. `std.xkb.parse` reads
@@ -355,6 +453,12 @@ clients; `tools/check_ipc.sh` runs both against dbus-send, gdbus, busctl
 and dbus-monitor, and `tests/361_dbus_keep_signals_runtime.mlx` keeps a
 signal across a call against a bus played by a child.
 
+`tests/680_dbus_bare_array_runtime.mlx` holds that a signature ending in `a`,
+an array without an element type, is refused wherever a peer can put one (a
+header field, a variant, `skipValue` itself). It used to be read past its
+end, so a message of 32 bytes from any client could end the bus; an empty
+`ay` is still skipped.
+
 `std.ipc` (`std/src/ipc.mlx`) is MLXIPC's native wire format, what Mlx
 programs speak to the bus and to each other over direct channels, next
 to D-Bus on the same socket: the preamble that opens a connection (and
@@ -380,6 +484,28 @@ imports no D-Bus and no std root so the runtime can write native messages;
 `std.ipc` re-exports it under the same names, and
 `tests/542_ipc_wire_bootstrap_runtime.mlx` frames and reads back messages
 through it alone.
+
+A window, a bar or a daemon does not wait for another program's answer:
+`waitReply` is for a program that has nothing else to do. It sends its
+`call`, remembers with `expect(calls, serial, purpose, asker, patience)`
+what the call was for, goes back to its loop with the connection's
+descriptor (`descriptorOfClient`) among what the loop waits on
+(`std.ui.host.watch`), and when that is readable calls `take(client,
+calls, message, call)` until it says `TAKEN_NOTHING`: `TAKEN_ANSWER` is
+the reply or error to one of its calls, with the purpose and asker it
+gave; `TAKEN_OTHER` a signal or a call made to it; a reply nobody waits
+for is passed over. `overdue(calls, call)` hands out the calls nobody
+answered within their patience (from the loop's tick, or after
+`patience(calls)` milliseconds at most), and an asker that goes (a page
+left, a popup closed) takes its calls with it (`pending.forget`). The
+table is `std.ipc.pending` (`std/src/ipc/pending.mlx`: sixteen calls, no
+wire and no clock of its own); `std.ipc` and `std.dbus` have the same
+`expect`, `take`, `overdue` and `patience` on it, and `std.audio`'s
+`askStatus`/`takeStatus` are the same shape for the sound server's
+state. `tests/1010_ipc_pending_runtime.mlx` holds the table alone and
+over a channel: answers in the service's order with each call's purpose,
+a signal between them, a reply to a serial never asked, an asker gone, a
+call never answered.
 `tests/343_ipc_wire_runtime.mlx` writes and reads every kind of value,
 frames, parses and refuses messages, carries a D-Bus body to the native
 format and back byte for byte, checks what the validators refuse, and
@@ -390,6 +516,15 @@ against the bus next to dbus-send, gdbus and dbus-monitor, and
 format, and what a round trip costs (about 85 µs through the bus for a
 small message in either format, about 40 µs over a direct channel;
 `mlx-ipc bench`), is described in `projects/desktop/ipc/README.md`.
+
+The WebKit port's media player speaks this format
+(`projects/webkit/port/mlx/mediasession.mlx`, which owns
+`org.mpris.MediaPlayer2.voyager`). `tests/support/mpris_program.mlx` runs it
+without WebKit on a bus of its own: it tells a track that plays, with a
+cover, and writes each command it gets as a line, so `tools/check_mpris.sh`
+can drive it as a desktop's media controls do, with dbus-send, gdbus and
+dbus-monitor. PlayPause must change what a later Get answers, and a
+SetPosition ends the program.
 
 synapse also serves `org.mlx.Live` (`projects/desktop/ipc/live.mlx`):
 programs register their live segments (`std.live`, below) with it, and
@@ -416,6 +551,16 @@ acts on). `tools/check_brix_live.sh` holds this (a handler that sees
 only the others' events, a trap that runs once for a wake and a
 `kill -USR1`, a bus that restarts) on one processor and, with
 `BRIX_LIVE_SMP=2`, on two.
+
+The program watched there is `tests/support/live_serve.mlx`: it registers,
+says `registered PID` once the bus's reply to its Register came, and then
+idles in a wait that nothing but its `FRAMES` toggle ends. Only the bus's
+wake makes it look, so the frames it draws while `FRAMES` is on (one each
+10 ms) show that the wake arrived and the watcher's bit was seen.
+`tests/support/live_brix.mlx` runs it as `serve`, and
+`tests/threads/libc_live_plugin_brixos.mlx` runs it in a plugin of a C
+program, beside that program's own signal handlers.
+
 A Register is refused,
 and its connection closed, unless its segment is a sealed memfd, the
 program's name UTF-8 (kept to 64 bytes, cut on a character's boundary;
@@ -500,6 +645,10 @@ desktop names apps: `identify` gives a Flatpak app's id (from
 `/proc/PID/root/.flatpak-info`, then sandboxed) or its program's name
 (`/proc/PID/exe`, without a `-bin` at its end). MLXIPC's permissions and
 MLX Audio's PulseAudio socket name apps with it.
+`systemProgram` says whether a connection's holder is one of the desktop's
+own programs: on brixOS the kernel's mark, on Linux a file beside the
+asker's own (`beside`), and that very file (`sameFile`): a Flatpak app or a
+program in a container with a file of the same name is never one.
 `std.pulse` (`std/src/pulse.mlx`) has the numbers of PulseAudio's
 native protocol (the version, the packet descriptor, the commands, the
 errors, the subscription facilities) and `std.pulse.tagstruct` writes and
@@ -518,7 +667,10 @@ server (`projects/desktop/capture`) and its libpipewire
 `std.jpeg` (`std/src/jpeg.mlx`) encodes premultiplied ARGB words as
 baseline JPEG (4:2:0, standard tables scaled by a quality of 1 to 100,
 each row of blocks a restart interval); `startVideo` and `encodeFrame`
-code again only the rows a frame changed. `std.matroska`
+code again only the rows a frame changed, by tasks when there are
+several (a row each, with its own output; the frame's bytes are those
+`encode` makes of the same pixels in one thread, which
+`tests/1043_jpeg_video_rows_runtime.mlx` holds it to). `std.matroska`
 (`std/src/matroska.mlx`) writes Matroska files: Motion JPEG and 16-bit
 PCM tracks, blocks with their own times, clusters, Cues and a SeekHead
 for seeking. mlx-capture's recordings use both
@@ -526,12 +678,33 @@ for seeking. mlx-capture's recordings use both
 go through are checked against the system's libraries' pixels:
 `tests/365_png_decode_runtime.mlx` (std.png), `tests/366_jpeg_decode_runtime.mlx`
 (std.jpeg's decoder, against libjpeg-turbo), `tests/367_webp_decode_runtime.mlx`
-(std.webp: lossy, lossless, alpha, animation, against libwebp) and
+(std.webp: lossy, lossless, alpha, animation, against libwebp),
+`tests/368_gif_decode_runtime.mlx` (std.gif: frames in any order, against a
+plain compositor of browsers' rules) and
 `tests/373_colorprofile_runtime.mlx` (std.colorprofile's transforms, against
 Little CMS).
 
-A program that shows pictures from the net asks `std.png`, `std.jpeg` and
-`std.webp` in the same way (`std.pixels`, `std/src/pixels.mlx`):
+Files made to cost a decoder its time, or to leave its integers, have tests
+of their own:
+
+- `tests/661_jpeg_saved_markers_runtime.mlx`: 100000 APP1 segments of one
+  byte each, 500 KB of a JPEG, are all kept, in order, without a walk through
+  those kept so far for each new one; after a reset the list starts afresh.
+- `tests/662_png_text_inflate_limit_runtime.mlx`: `std.png.read` inflates a
+  zTXt chunk's text only up to the chunk memory limit (`CHUNK_MALLOC_MAX`,
+  8000000 bytes, as in libpng). A text just below it is read; one just above
+  gives the benign error `zTXt: truncated` once the limit is reached, not
+  after the whole stream.
+- `tests/930_webp_transform_ranges_runtime.mlx`: VP8's inverse transforms
+  (`std.webp.blocks`) work on several samples in a word, and a sum that left
+  its lane would spoil the sample beside it, or end the program in the word's
+  last lane. For a block with only its first three coefficients the test wants
+  the samples of libwebp's plain C transform, in luma for every size a file
+  can ask for, in chroma for the smaller ones; the whole transform and the
+  first coefficient alone must take any value without ending the program.
+
+A program that shows pictures from the net asks `std.png`, `std.jpeg`,
+`std.webp` and `std.gif` in the same way (`std.pixels`, `std/src/pixels.mlx`):
 
 ```mlx
 const jpeg = @import("std.jpeg")
@@ -564,6 +737,17 @@ coming: the rows are those its bytes hold (of a progressive JPEG all of
 them as soon as the first scan is there). `webp.Animation` gives an animation's
 frames as words one at a time, each decoded when `frameWords` asks for it.
 `tests/841_image_words_runtime.mlx` checks all of it.
+
+`std.gif` (`std/src/gif.mlx`) has the same: `gif.header`, `gif.decodeWords`
+(the first frame) and `gif.Animation`. A GIF file does not say at its start
+whether it is an animation: `header.animated` is always true, and
+`gif.beginAnimation`, which wants the whole file, tells how many frames there
+are, how long each stays (`gif.frameDuration`) and how often they are played
+(`loops`, 0 for ever). `gif.frameWords` gives any frame: the next one costs
+only its own rows, an earlier one is made anew from the last frame before it
+that nothing shines through; the one it gave last costs nothing.
+`gif.restAnimation` gives back what the animation is decoded with, until the
+next frame is asked for.
 
 `std.png` (`std/src/png.mlx`) decodes PNG images into premultiplied ARGB
 words (`0xAARRGGBB`, the `wl_shm` and compositor convention), for icons
@@ -604,7 +788,17 @@ or RGB with `alpha` false, and returns whether it was written: each row
 with the filter that leaves the smallest differences, compressed by
 `std.flate` (zlib's level 6), the chunk CRCs by `std.crc`. `mlx-capture`
 saves captures with it. `tests/292_png_encode_runtime.mlx` writes an image
-both ways and reads it back with `loadFile`.
+both ways and reads it back with `loadFile`. A picture whose filtered
+rows are more than a block of `std.flate.blocks` (131072 bytes) is made
+ready, filtered (32 rows at a time) and compressed by tasks: a 1920 x
+1080 screen took 186 to 210 ms where it took 358 to 369 before, noise of
+that size 330 to 353 ms against 803 to 1083 (four processors, a load of
+2.6 from other work, three runs each); a smaller one is written in the
+calling thread, by the bytes it had before. A program that calls
+`saveFile` holds `std.task` (about 140 KiB of it where it held none).
+`tests/1041_png_save_tasks_runtime.mlx` writes 803 x 517 pixels with a
+stride of its own both ways, reads them back, and wants the same file
+from one worker.
 
 `std.flate` (`std/src/flate.mlx`, its parts in `std/src/flate/`) is the
 repository's one DEFLATE implementation: raw deflate data (RFC 1951), zlib
@@ -621,6 +815,7 @@ const flate = @import("std.flate")
 const room = flate.compressBound(length, flate.Format.zlib)
 const made = flate.compress(data, length, output, room, 6, flate.Format.zlib, allocator)
 const size = flate.decompress(input, count, buffer, capacity, flate.Format.gzip)
+// (decompressBetween is the same with a function called about every 16 KiB.)
 
 // All at once, into an allocator's memory, growing as needed:
 var result: flate.Buffer = undefined
@@ -656,6 +851,19 @@ zlib C API, `compiler/libc/zlib` (`libmlxz.so`, `<zlib.h>` for C and C++
 programs), is made of. `tests/343_flate_runtime.mlx` checks zlib's bytes,
 round trips in every format and in pieces, and damaged data.
 
+Three tests hold the engine's rarer calls to zlib's behaviour.
+`tests/931_inflate_copy_runtime.mlx` copies an inflater (`copyStream`, zlib's
+inflateCopy) at every byte of a stream that has a block of the fixed codes and
+blocks with codes of their own: each copy, given the rest, must make the rest
+of the text. `tests/932_deflate_tune_chain_runtime.mlx` sets a longest chain
+of 0 to 3 (`tune`, deflateTune), which zlib counts down past 0, and wants
+streams that inflate to the text again; it also wants `bound` to wrap for a
+length of nearly 2^64 as deflateBound does.
+`tests/933_inflate_prime_runtime.mlx` gives an inflater bits ahead of its
+input (`prime`, inflatePrime), more than the first symbols take: whole bytes
+that were not used go back to the input, but never those that `prime` put
+before it.
+
 `std.flate.gzip` (`std/src/flate/gzip.mlx`) is gzip files, what zlib's
 gz* functions do, for Mlx programs: a `Reader` (`openRead` or
 `readerInit` over a file, `read` in pieces of any size, `readToEnd`,
@@ -669,6 +877,66 @@ file at once. Each buffers 8 KiB in memory of the allocator.
 `tests/385_flate_gzip_runtime.mlx` writes and reads files in odd pieces,
 two members, a plain file, trailing data, damaged and truncated members.
 
+`std.flate.blocks` (`std/src/flate/blocks.mlx`) is deflate by several
+processors, for whoever writes gzip, zlib or PNG data of some size. The
+data is cut into blocks of 131072 bytes (`BLOCK`); tasks compress each as
+raw deflate data of its own, with the 32 KiB before it as its dictionary,
+ending on a byte with an empty stored block, and compute the block's own
+check value beside; the pieces in their order, a header before and the
+check value of the whole behind (put together with `std.crc`'s
+`crc32Join` and `adler32Join`), are one stream that any inflater reads
+as it reads another.
+
+```mlx
+const blocks = @import("std.flate.blocks")
+
+// A buffer, as std.flate.compress:
+const made = blocks.compress(data, length, output, blocks.compressBound(length, flate.Format.zlib), 6, flate.Format.zlib, allocator)
+
+// A stream in pieces, its bytes to a function of the caller's:
+var writer: blocks.Writer = undefined
+if blocks.open(&writer, allocator, 6, flate.Format.gzip, put, context) {
+    _ = blocks.write(&writer, bytes, count)
+    const whole = blocks.finish(&writer)        // the last blocks and the trailer
+    blocks.close(&writer)
+}
+```
+
+Where a block begins is decided by the data's length alone and each
+block is compressed alone, so the bytes are the same on one processor
+and on sixteen. Data of one block or less is compressed in the calling
+thread without a task, and is what `std.flate.compress` gives, byte for
+byte: a program that only ever compresses little keeps no pool. Nothing
+of it is a value of the thread's arena (the compressors and the records
+of a round are on the heap), so a program whose loop does not turn while
+it writes a file loses no memory to it; `openFor(..., expected)` opens a
+stream that is known to be short with room for that much input and no
+more (it grows if the stream is longer; the bytes are the same). Sixteen
+blocks (`ROUND`) are compressed at a time; a compressor for each (about
+270 KiB) and room for their output are taken from the allocator in the
+calling thread, and a stream holds a round of input besides (2 MiB and
+the 32 KiB before it); `compress` reads the buffer where it lies. What
+it costs in size: about 5 bytes a block and what the matcher loses at a
+block's start: 48 MB of a noisy ramp came to 26,415,759 bytes against
+26,402,469 in one piece (0.05 %); data that compresses very well grows
+by more of itself, though by few bytes (a 1920 x 1080 screen-like
+picture's PNG came to 25,778 bytes against 24,193, a chequered one of
+4000 x 3000 to 61,668 against 53,306). What it gains depends on the processors that are
+free: on four processors with a load of 4 to 5 from other work `tar
+-czf` of 131 MiB took 3.5 to 5.7 s where it took 5.5 to 7.6 s, using 6.6
+s of processor time against 5.5 s. Where every processor is taken by
+other work nothing is gained in time, and nothing lost: with a load of
+17 to 22 on four processors 48 MB took 11.9 to 14.1 s by blocks and 11.9
+to 13.0 s in one piece, the calling thread doing 1.0 s of the 4.2 s of
+work. `std.png`'s `saveFile`, `tar -z` and
+Nebula's writers use it. `tests/1040_flate_blocks_runtime.mlx` compresses
+every length around a block's and a round's edges in each format and
+reads it back with `std.flate`'s inflater (which checks the joined
+Adler-32 and CRC-32), compares the small ones with `std.flate.compress`,
+a stream given in odd pieces with the buffer's bytes, the output with
+one worker and with all against a CRC written in the test, and ends a
+stream whose sink refuses.
+
 `std.tar` (`std/src/tar.mlx`) is tar archives (POSIX ustar): `parseHeader`
 reads a 512-byte header block into a `Header` (kind, name with the prefix
 joined, size, mode, link target; GNU's long-name members are told by their
@@ -676,6 +944,10 @@ kind), `writeHeader` makes one (the name split around a slash into prefix
 and name when longer than 100 bytes, the checksum), and `reader`/`next`
 give the regular files of an archive held in memory. projects/tar is the
 program over it (`tar -czf`, `-xzf`, `-tf`, on Linux and brixOS).
+`tests/431_tar_runtime.mlx` writes headers and reads them back (a short name,
+a split one, a directory's slash, a link's target), compares the checksum
+with tar's, refuses a name that cannot be stored, and walks an archive in
+memory.
 
 `std.crc` (`std/src/crc.mlx`) has the check values: `crc32(crc, data,
 length)` (the CRC-32 of gzip, zlib, PNG and ZIP, 0 to start),
@@ -769,7 +1041,8 @@ through one heap. mlxlibc's `malloc`/`free`/`realloc` sit on it.
 ### The program's heap: `std.heap`
 
 **Implementation:** `std/src/heap.mlx`
-**Source tests:** `390_heap_runtime.mlx` (`tests/run_std_modules.sh`)
+**Source tests:** `390_heap_runtime.mlx`, `929_heap_trim_runtime.mlx`
+(`tests/run_std_modules.sh`)
 
 A program takes its memory from one heap, `std.heap.allocator()`: a
 `general_purpose_allocator` over the page allocator, made on first use,
@@ -799,7 +1072,17 @@ it took (`general_purpose_allocator.footprint`), and the heap's slabs,
 taken through `std.page_allocator.backing()`, are not blocks of the
 program's. `liveBytes`, `slabCount`, `largeCount`, `owns(address)` and
 `footprint(address, length, alignment)` report its state; `deinit()`
-gives the slabs back where a program ends on purpose. The page allocator
+gives the slabs back where a program ends on purpose.
+
+The heap keeps what it once took: a slab stays when its last block is
+freed, and in a program with threads the last large mappings do. A
+program that let go of much at once and will not soon take it again (a
+browser's page that closed) calls `std.heap.trim()`: the slabs with no
+block out, the kept mappings and the pages of free blocks of 8 KiB and
+more go back to the system, and it says how many bytes. It walks the free
+blocks, some 20 ns each, a size class at a time under the lock; other
+threads allocate between two. `929_heap_trim_runtime.mlx` holds that what
+is out stays as it is, with three threads at work meanwhile. The page allocator
 maps a block of `RESERVE_FROM` (256 MiB) and more with `MAP_NORESERVE`,
 so an arena's reservation of gigabytes costs the pages it touches (that
 is how mlx-cc's 8 GiB arena is a `std.arena_allocator` over it).
@@ -886,7 +1169,45 @@ panels of `std.ui.wayland.panel` do) for a snapshot when only the GPU's
 memory changed. `mlx-codemap memory [PROGRAM]` and Memory under Findings in MLX
 Observatory read it: what the page blocks waste by size class, the holes
 between them and how scattered they are, what the GPU holds by heap and
-size class, and the places that hold the most or grow. The report also says when the compiler's value arena
+size class, and the places that hold the most or grow.
+
+A program of several images (the program, the C library, plugins) has a
+copy of std in each: the first that starts the watch leads, the others
+send their pages to it, and there is one table and one file. A C or C++
+program on mlxlibc is watched the same way: with `MLX_LEAK_CHECK` set,
+`malloc` and `operator new` take their blocks from the watched heap, and
+`mmap` notes each anonymous mapping by the functions that asked
+(`leaks.noteMapped`, `noteUnmapped`; mapping lines). What is neither a
+block nor such a mapping says what it is itself:
+
+```mlx
+leaks.note("frames of a film", in_use, reserved, leaks.OWN)     // pages of its own
+leaks.note("live objects", in_use, capacity, leaks.INSIDE)      // a view of memory counted already
+leaks.noteChange("tiles", more, less, leaks.OWN)                // counted as it goes
+```
+
+(from C: `mlx_memory_note`, `mlx_memory_change`, `mlx_memory_watched`,
+`mlx_memory_mark`, and `mlx_memory_snapshot`, which writes the file now
+and gives its path, for a copy to compare a later moment with.) The file
+has a purpose line for each, the leak check's own tables and the heap's
+free room among them, and the resident size of each of the system's
+mappings, so that a reader adds the named parts up against what is in
+memory and says the rest as not explained. It holds 32768 places; from
+1024 on a function stands as `@ADDRESS` with one name line for each
+address, and a cut line says what found no room (places, block lines
+beyond 65536, names, mappings beyond 8192). A snapshot of a large
+program takes a while (0.4 s for a browser with a hundred thousand
+blocks): the next one comes after five times as long, between 1 and 15
+seconds, and a took line says what the one before took.
+`mlx-codemap memory PROGRAM` (or a `.memory` file) prints the account,
+the areas (the places grouped by the first function that says what the
+memory is for: an allocator's and a container's frames are passed over)
+and the largest places, C++ names as they are written; `since FILE`
+compares with a copy kept earlier, `area TEXT` shows one area's places, a
+number that many (`tools/check_leaks_cpp.sh`: a C++ program with leaks
+through malloc, new, an allocator of its own and mmap).
+
+The report also says when the compiler's value arena
 grew by more than 64 KiB since the mark: a loop whose turns do not give
 their values back (`std.turns`) grows a program as a leak would (a loop on
 `std.turns` is not said). A block a program keeps on purpose until it
@@ -1035,7 +1356,8 @@ std.live's it counts the samples named since the last, per function
 (path:line:function) in it and with what it called, from the run's
 start (at most 4096 functions; the ring's 10 s are not the limit), and
 rewrites the file each second of the live clock (written beside it,
-renamed into place). `live.onFlush(writer)` gives a writer of these files
+renamed into place). `live.onFlush(writer)` (in `unsafe`: no check follows the writer to
+the thread that is told) gives a writer of these files
 (the frames', the memory's, the profile's); `live.end()` (a panel's
 `framesFlush`, `leaks.finish()` at a service's or a loop's end, and,
 after `main` returns, `mlxProgramEnds`, which the program's start calls
@@ -1366,7 +1688,9 @@ and writes a cache (`tests/353_fs_whole_files_runtime.mlx`):
 one of any length into an `ArrayList` (null when it could not be opened),
 `writeFile(path, bytes, length, mode)` writes one (made or emptied first),
 and `replaceFile(path, bytes, length, mode)` writes one whole or not at
-all: into `PATH.new`, made anew with `mode`, then renamed over `PATH`.
+all: into `PATH.new`, made anew with `mode`, then renamed over `PATH`
+(when the write or the renaming fails, `PATH.new` is removed and `PATH`
+is as it was).
 `makeDirectories(path, mode)` is `mkdir -p` (for a slice),
 `makeParents(path, mode)` makes the folders a file goes in, `isDirectory`
 follows links, and `executablePath(into, capacity)` is /proc/self/exe's
@@ -1508,8 +1832,9 @@ pub fn main() -> u8 {
 
 **Implementation:** `std/src/math.mlx`
 **Source tests:** `325_standard_math_runtime.mlx`, `324_float_rounding_runtime.mlx`,
-`350_math_helpers_runtime.mlx`, `447_math_inverse_runtime.mlx` (the last two
-run by `tests/run_std_modules.sh`)
+`350_math_helpers_runtime.mlx`, `447_math_inverse_runtime.mlx`,
+`778_math_cbrt_range_runtime.mlx` (the last three run by
+`tests/run_std_modules.sh`)
 
 Floating-point math in Mlx on the doubles' bits, without libm. Import it as
 `@import("std.math")`; it imports nothing itself, so a `--plugin` library
@@ -1529,17 +1854,21 @@ can use it too.
   3t² − 2t³ between. The splash, MLX Observatory, `std.ui.vector`, the
   compositor and the Android runtime use these instead of copies of
   their own.
-- `sin(x)`, `cos(x)`: argument reduction by pi/2 in three parts, then
-  fdlibm's minimax kernels; within an ulp of the exact value for |x| up to
-  about 2^20 pi, 0 past 2^52 (NaN for the infinities and NaN).
+- `sin(x)`, `cos(x)`: argument reduction by pi/2 in three parts, from
+  about 2^20 on with the bits of 2/pi, then fdlibm's minimax kernels;
+  within 1.5 ulps of the exact value up to the largest double (NaN for the
+  infinities and NaN).
 - `exp(x)`, `ln(x)`, `log2(x)`, `log10(x)`: fdlibm's reductions and
-  polynomials, within an ulp; `log2` and `log10` take the exponent exactly,
-  so whole powers of two and of ten come out exact. `ln` of 0 is minus
+  polynomials, the first two within an ulp, the others within 2; `log2`
+  and `log10` take the exponent exactly, so whole powers of two and of ten come out exact. `ln` of 0 is minus
   infinity, of a negative number NaN; `exp` overflows to infinity past
   709.78 and underflows to 0 below -745.13.
 - `pow(x, y)` for `x > 0` (`exp(y ln x)`: a few ulps for results up to
-  about 2^50), `cbrt(x)` for any sign, within an ulp over the whole range
-  (test 778).
+  about 2^50), `cbrt(x)` for any sign, within an ulp over the whole range,
+  the subnormals included. `tests/778_math_cbrt_range_runtime.mlx` holds it
+  to that against roots made with integers; the cubes of the whole numbers up
+  to 200000 must give the numbers themselves, and over a sweep of every
+  exponent the root must never fall as its argument grows.
 - `powr(x, y)` is `pow` with the whole exponents taken by squaring in
   pairs of doubles: the nearest double as a rule (`powr(2.0, 3.0)` is 8,
   `powr(10.0, -2.0)` is 0.01, which `exp(y ln x)` need not give; within
@@ -1566,19 +1895,21 @@ can use it too.
   1e200 does not overflow and 1e-200 is not lost; within 2 ulps;
   infinite when either side is.
 - `atan(x)`, `atan2(y, x)`, `asin(x)`, `acos(x)`: the arc tangent from a
-  table of atan(k/8) in two parts and a short series, within 2 ulps;
+  table of atan(k/8) in two parts and a short series, within 2 ulps
+  (`atan2` 2.5);
   `atan2` is the angle of the point (x, y) in -pi..pi with C's cases for
   the axes, the two zeros (`atan2(0.0, -1.0)` is pi, `atan2(-0.0, -1.0)`
   is -pi) and the infinities; `asin` and `acos` are `atan2` of the
   triangle's sides, within 3 ulps, NaN outside -1..1.
-- `sinh(x)`, `cosh(x)`, `tanh(x)` on e^x: `cosh` within 2 ulps, `sinh`
-  within 3, `tanh` within 4; `sinh` and `cosh` reach infinity past
+- `sinh(x)`, `cosh(x)`, `tanh(x)` on e^x: `cosh` within 2.2 ulps, `sinh`
+  within 3.5, `tanh` within 5.5; `sinh` and `cosh` reach infinity past
   710.47, `tanh` is ±1 from 22 on; `sinh` and `tanh` return a zero or a
   tiny `x` as it came.
 
-The functions from `fmod` on are those of the repository's C library
-(`compiler/libc/libm.mlx`: the same reductions, constants and bits), in
-std for the programs that have no C library under them. None of them
+The functions from `fmod` on are in std for the programs that have no C
+library under them, in plain Mlx for every processor; the repository's C
+library has faster ones of its own (`compiler/libc/elementary.mlx`), and
+the two may differ in a last bit. None of them
 takes from the value arena: they can be called for every pixel.
 
 ```mlx
@@ -1656,7 +1987,8 @@ pub fn main() -> u8 {
 
 **Implementation:** `std/src/md5.mlx`, `std/src/blake2.mlx`,
 `std/src/sha1.mlx`, `std/src/sha2.mlx`
-**Source tests:** `348_md5_blake2_runtime.mlx`, `349_sha2_runtime.mlx`
+**Source tests:** `348_md5_blake2_runtime.mlx`,
+`1042_md5_blake2_paths_runtime.mlx`, `349_sha2_runtime.mlx`
 (run by `tests/run_std_modules.sh`); `tools/check_wifi.sh` for SHA-1's
 HMAC and PBKDF2
 
@@ -1674,6 +2006,15 @@ Each digest has a state that takes the message in pieces (`…Init`,
   key)`, `blake2bUpdate`, `blake2bFinal(&state, out)`, `blake2b(bytes,
   *[64]u8)` (512 bits, unkeyed, what b2sum prints) and
   `blake2bWith(bytes, key, out, length)`.
+  On x86-64 both are compressed in the processor's own words
+  (`std/src/crypto/x86_64/md5.mlx` in the general registers,
+  `blake2.mlx` with SSSE3, two words to a register; the Mlx code beside
+  them is what any other processor runs, and
+  `1042_md5_blake2_paths_runtime.mlx` holds the two to the same
+  answers), and whole blocks are hashed where they lie (`md5Absorb`,
+  `blake2bAbsorb` take a pointer and a length): 64 MiB at about 360
+  MB/s each where it was 40, and `md5sum` and `b2sum` of 200 MB in 0.7 s
+  and 0.6 s where they took 4 to 7 s.
 - `std.sha1`: SHA-1, HMAC-SHA1 and PBKDF2-HMAC-SHA1 (what WPA2 needs).
 - `std.sha2`: SHA-256 and SHA-512 (`Sha256`, `Sha512`, `sha256Init`,
   `sha256Update`, `sha256Final`, `sha256`, and the same for 512), SHA-224
@@ -2092,6 +2433,182 @@ of `OFS_DELTA` deltas and one of `REF_DELTA` ones, a merge,
 `packed-refs`, worktrees, a bare clone, alternates, a shallow clone, a
 submodule, VERSION files changed directly and by a merge.
 
+## Databases (`std.sql`)
+
+**Implementation:** `std/src/sql.mlx` and `std/src/sql/`
+**Source tests:** `372_sql_runtime.mlx`,
+`947_sql_damaged_database_runtime.mlx` (run by `tests/run_std_modules.sh`);
+`tools/check_sqlite.sh` for the C API
+
+`std.sql` is a database engine compatible with SQLite: SQLite's file format
+(B-tree pages, records, the rollback journal and its locks), the SQL that
+WebKit and its tests use, and connections and statements that answer as
+SQLite's C API does. A program gives it memory once (`sql.use(allocator)`)
+and works through `sql.engine` (`open`, `prepare`, `step`, `finalize`,
+`close`); mlx-sqlite3 (`compiler/libc/sqlite3`) is the C API over it.
+
+`tests/372_sql_runtime.mlx` parses the statements of WebKit's databases, runs
+statements on a database in memory, and writes a file of thousands of rows
+that it reads back and checks. `tests/947_sql_damaged_database_runtime.mlx`
+changes single numbers of a database file: a page's cell pointer or its count
+of cells, two cells in the same bytes, a free block past the page, a payload
+of 2^63 bytes, a freelist that begins at page 0 or counts more than a page
+holds, pages with nearly half of their bytes kept back. Each statement must
+get the error SQLite gives for such a file, and the WebKit port's cookie jar
+(`projects/webkit/port/mlx/cookies.mlx`) must come up without cookies and go
+on; neither may end the program.
+
+## Media (`std.mp4`, `std.aac`, `std.h264`, `std.h265`, `std.vp9`)
+
+**Normative source:** none yet (ISO/IEC 14496-12 for MP4, ISO/IEC 14496-3
+for AAC, ITU-T H.264 and H.265, the VP9 bitstream specification)
+
+**Implementation:** `std/src/mp4.mlx`, `std/src/aac.mlx`, `std/src/h264.mlx`,
+`std/src/h265.mlx`, `std/src/vp9.mlx`, with `std/src/aac/`,
+`std/src/h264/` and `std/src/h265/`
+**Source tests:** cited below, all run by `tests/run_std_modules.sh`
+
+These modules take a video apart without a C library. `std.mp4` finds the
+tracks and samples of a file or a stream; `std.h264`, `std.h265` and
+`std.vp9` read what a decoder of whole pictures needs to know of each one;
+`std.h264.decode`, `std.h265.decode` and `std.aac` decode on the CPU, and
+`std.gpu.video` (see [Vulkan, SPIR-V and JSON](vulkan.md)) decodes H.264 and
+H.265 on the GPU. The bytes come from web pages, so a damaged stream is
+`Status.corrupt` and one the module does not take `Status.unsupported`, never
+the program's end: many of the tests below give a field a value near 2^31 or
+2^32 that used to overflow a sum before its range was checked.
+
+### MP4 files and streams (`std.mp4`)
+
+`parse` reads a whole file, or the initialization segment and then the
+fragments a Media Source player is given: the tracks with their codec
+configuration (`parameterSet` gives H.264's and H.265's, `config` holds
+AAC's) and the samples with their times. A box that is not complete is
+`needMore`, and `used` says how many bytes were whole boxes. `nextSample` and
+`seek` walk a plain file's track, `nextListed` and `seekListed` a fragmented
+one's, and `annexB` turns length-prefixed NAL units into start-code form.
+
+`tests/416_mp4_demux_runtime.mlx` reads a plain file and a fragmented one,
+made by `tests/support/mp4_corpus.py`. The plain one has chunks, composition
+offsets, sync samples and an edit list. The fragmented one has defaults from
+`trex`, flags for each sample, and a fragment without a decode time, which
+goes on where the last one ended. A fragment cut short consumes nothing and
+is read once it is whole. Offsets that point outside the bytes, times past
+their range and a run of empty samples without bound are refused, and a seek
+in a track of 400000 samples finds the sample in force.
+
+### AAC (`std.aac`)
+
+`std.aac` decodes AAC-LC (`mp4a.40.2`): each raw data block gives 1024
+samples a channel, interleaved `f32`. `configure` takes an MP4 track's
+AudioSpecificConfig, `configureAdts` and `adtsFrame` an ADTS stream. The SBR
+of HE-AAC is read past, so such a stream plays at its core's rate.
+
+- `tests/417_aac_decode_runtime.mlx` decodes a short sound effect from its
+  MP4 and from its ADTS stream and compares each with the WAV it was encoded
+  from: the signal-to-noise ratio at the loudest place must be above 15 dB.
+  Damaged blocks are refused, and `reset` starts the decoder afresh.
+- `tests/670_aac_fill_element_runtime.mlx`: a fill element of 14 bytes, whose
+  length is written with an extension of 0, is legal and is skipped.
+- `tests/676_aac_mid_side_groups_runtime.mlx`: the mid/side flags of a
+  channel pair with short windows are kept for each group of windows where
+  the stereo decoding reads them; kept elsewhere, every group after the first
+  would be decoded without them.
+- `tests/935_aac_cut_sections_runtime.mlx`: a block that ends within its
+  section data, cut at every length, is refused. The zeros read past its end
+  look like sections of no band, which the decoder once followed for ever.
+
+### H.264 (`std.h264`, `std.h264.decode`)
+
+`std.h264` reads NAL units in either framing, parameter sets into the Vulkan
+video registry's structures and slice headers, and keeps the decoded picture
+buffer: `accessUnit` gives the next picture with its slot and references,
+`finishPicture` marks it, `nextOutput` hands out slots in output order.
+`std.h264.decode` decodes progressive 8-bit 4:2:0 pictures of the Baseline,
+Main and High profiles into those slots, one at a time (`decodePicture`) or
+several at once on a `Pool` of threads (`submit`, `nextReady`).
+
+- `tests/418_h264_stream_runtime.mlx` reads WebKit's `test.mp4` (320x240, B
+  frames, 182 access units): every picture's slot, references and slices, and
+  an output order that matches the file's presentation times. Annex B framing
+  is read as well, and a cut SPS refused.
+- `tests/422_h264_cpu_decode_runtime.mlx` decodes the same file on the CPU,
+  alone and on four threads. The planes of all pictures, in presentation
+  order, must have the CRC-32 of a reference decoding, so a single wrong
+  sample fails it.
+- `tests/671_h264_sps_sizes_runtime.mlx` and
+  `tests/672_h264_poc_range_runtime.mlx`: picture sizes and cropping, and
+  picture order counts, that values from 2^30 up to 2^32 - 2 carry out of
+  range are refused as corrupt; small ones beside them come out right.
+- `tests/673_h264_slice_header_range_runtime.mlx` and
+  `tests/674_h264_weight_range_runtime.mlx` hold what the decoder reads
+  itself: QP deltas, deblocking offsets and list modifications, and the
+  weights and offsets of explicit prediction. Values out of range are
+  refused, those at the ends of the range decoded.
+- `tests/934_h264_interlaced_runtime.mlx`: an interlaced stream, none of
+  whose slices the CPU's decoder takes. Each picture is given out grey,
+  decoded at once or on two threads, and the deblocking filter leaves it
+  alone.
+- `tests/937_h264_samples_runtime.mlx`: `std.h264.samples`, the arithmetic
+  on samples, has each loop twice, in Mlx and with SSE2. Copies, prediction
+  at every fraction and width, weights, the 4x4 transform and deblocking are
+  run both ways on samples at random and must agree in every one.
+
+### H.265 (`std.h265`, `std.h265.decode`)
+
+`std.h265` does for H.265 what `std.h264` does for H.264, with the reference
+picture sets and the pictures skipped after a random access.
+`std.h265.decode` decodes the Main and Main 10 profiles into 16-bit planes
+(`planes8` gives them rounded to 8 bits), alone or on a `Pool`.
+
+- `tests/423_h265_stream_runtime.mlx` reads a stream of 24 pictures: the
+  parameter sets, each picture's current reference lists as slots, the output
+  order, and the same from the CRA picture on, as after a seek.
+- `tests/424_h265_cpu_decode_runtime.mlx` decodes a Main 10 stream of 10
+  pictures that uses weighted B frames, asymmetric partitions, transform
+  skip, sample adaptive offset and wavefronts. The planes must have the
+  CRC-32 of a reference decoding, alone and on three threads.
+- `tests/675_h265_sps_range_runtime.mlx`: conformance windows, latency,
+  scaling lists and reference picture sets near 2^31 in an SPS are refused or
+  kept in range, and those in range are read right.
+- `tests/677_h265_slice_header_range_runtime.mlx`: the same for the QP,
+  chroma and deblocking offsets and the prediction weights of a slice header.
+- `tests/936_video_header_limits_runtime.mlx` takes both codecs to the ends
+  of what their headers allow: H.265 pictures that are not whole coding
+  blocks, more tiles than coding tree blocks, a merge candidate field of
+  2^32 - 2, order counts that go on past 2^30; H.264 coefficient levels of
+  2^28 and vector differences of 2^31 - 1. Each once ended the program and is
+  refused; the largest values in range are still taken.
+
+### Several videos at once (`std.codec_share`)
+
+A program that plays one video gives it a pool of its own (`createPool`). A
+page of videos would then have as many threads and tables as videos, so its
+decoders are made with `createPoolAmong(allocator, budget)` instead: together
+they decode `budget` pictures at a time on `std.task`'s pool. The one that
+goes first (`setWeight` with `WEIGHT_FIRST`: the one that is heard, or that
+fills the window) has these seats, the others what it leaves; one without a
+seat decodes on its own thread. The memory a picture is decoded with is
+shared, and what waits decoded has one bound for all of them.
+
+`tests/937_video_shared_workers_runtime.mlx` decodes two H.264 videos and an
+H.265 one together (`tests/support/media/h265_main10_stream.mlx` holds that
+one's stream): each comes out bit for bit as its reference, also when two of
+them take the first place from each other between their pictures. None keeps
+more pictures waiting or more frames than playing needs, and nothing is kept
+when the last is gone. The same test holds `std.gpu.convert`, which turns
+decoded pictures into the window's pixels, to its loops in Mlx.
+
+### VP9 (`std.vp9`)
+
+`std.vp9` splits a chunk into its frames (`superframe`), reads each frame's
+uncompressed header (`frame`) and keeps the eight reference slots
+(`finishFrame`). It reads no further: the compressed header and the tiles are
+left to a decoder. `tests/425_vp9_header_runtime.mlx` reads a 48x32 stream of
+six frames: sizes, frame types, the slots the references name and those a
+frame refreshes, and where the compressed header lies. It also splits a
+superframe by its index and refuses a broken frame marker.
+
 ## Finding fonts (`std.fontconfig`)
 
 **Implementation:** `std/src/fontconfig.mlx` and `std/src/fontconfig/`
@@ -2390,6 +2907,282 @@ above for what's actually exercised — `getTid`/`yield`/`futexWait`/
 `futexWake` through the raw syscall gateway, not a handle-based spawn/join
 API. No fixture calls `clone`/`clone3` to actually spawn an OS thread.
 
+## Tasks (`std.task`)
+
+**Normative source:** `spec/04-stdlib/task.xml`; what the compiler holds a
+task's body to: `spec/00-language/threads.xml`, "Tasks"
+
+**Source tests:** `tests/run_tasks.sh` and its programs in
+`tests/threads/`
+
+`@import("std.task")` divides a program's work into tasks: blocks that may
+run on several threads. A task belongs to a scope and has ended when the
+scope has. On x86_64 they run on the threads of a pool and on the thread
+that waits for them (`std/src/task/pool.mlx`); on aarch64, where std has
+no threads, one after another on the thread that spawns them
+(`std/src/task/run.mlx`), with the same promises. Nothing is promised of
+the order of two tasks. What a task may capture is refused or allowed by
+the compiler.
+
+A scope with one task beside a loop, in the short form:
+
+```mlx
+fn render(tiles: []Tile, colours: *const [256]u32) -> !void {
+    const table = colours.*
+    try task.scope {
+        task.spawn {
+            try task.checkpoint()
+        }
+        task.parallel_for(tiles) |*tile| { paint(tile, &table) }
+    }
+}
+```
+
+Results, over bytes that are frozen for all to read:
+
+```mlx
+fn total(numbers: []const u64) -> !u64 {
+    const frozen = try sync.freezeCopy(u64, shared.heap, numbers)
+    const view = frozen.get()
+    const middle = view.length / 2
+    return try task.scope(u64) |s| {
+        const low = s.spawn(u64) { return sum(view[0..middle]) }
+        const high = s.spawn(u64) { return sum(view[middle..view.length]) }
+        return try low.join() + try high.join()
+    }
+}
+```
+
+- `scope(T) |s| { ... } -> !T` runs its body here and returns when every
+  task spawned in it has ended. The first error of a task or of the body
+  cancels the others and is the scope's; an error whose handle was joined
+  is the joiner's to handle. `scopeAll` cancels nobody, `scopeWith(options,
+  T)` takes `Options`.
+- `s.spawn(T) { ... } -> Handle(T)`: `join() -> !T` waits and takes the
+  result, once (a second time ends the program), `wait()` and `state()`
+  say how the task stands. A handle let go is joined by the scope. In a
+  scope that names no parameter, `task.spawn` is that scope's.
+- `s.cancel()`, or `Options.deadline`: tasks that have not begun do not
+  begin, a running one ends where it asks, at `try task.checkpoint()`, at
+  a join, at the end of a scope of its own (`Error.Cancelled`).
+- `sleep(nanoseconds)` and `ready(descriptor, writable, timeoutMs)` wait
+  until the scope is cancelled at the longest, and another thread runs
+  meanwhile; so do `std.net`'s calls. `std.io`'s, `std.fs`'s and
+  `std.time`'s know of no scope: `ready` before a read of a pipe.
+- `parallel_for(items) |*x| { ... }`, `parallel_for_at` (with the index),
+  `parallel_try` (whose first error ends the loop), `parallel_range(start,
+  end) |i| { ... }`.
+- `parallel_reduce(items, identity, map, combine)`: `combine` is
+  associative; the result is that of a loop in the items' order.
+
+```mlx
+fn larger(a: u32, b: u32) -> u32 { return if a > b { a } else { b } }
+
+fn brightest(tiles: []const Tile) -> u32 {
+    return task.parallel_reduce(tiles, 0, |tile| { return tile.*.colour }, larger)
+}
+```
+
+- `parallel_chunks(items, size) |at, piece| { ... }` hands out pieces of a
+  buffer, `parallel_map(source, target, size) |at, source, target| { ... }`
+  pieces of a target beside the whole source, for filters that read their
+  neighbours. A size of 0, or a source that overlaps its target, ends the
+  program with a message.
+- `configure(Config)` before the first task: how many threads, how long an
+  idle one stays; `workerIndex()`: which of them this is, for a table with
+  a row a thread.
+
+What a task's body allocates with the arena's allocator is gone when the
+body ends, and after each run of a loop's body; what stays goes into its
+result, into its item, or to `std.shared.heap`. The type parameters are
+left out where the arguments and the bodies say them. What is refused, and
+what to write instead: [`diagnostics-selfhost.md`](diagnostics-selfhost.md),
+"Tasks".
+
+### Work beside a loop (`Works`, `Work(T)`, `Port(T)`)
+
+For a loop that takes events (a window's): it starts work, goes on, and
+takes what the work made on its own thread.
+
+| | |
+|-|-|
+| `Works.init()`, `close()` | The works of one loop. `close` cancels every work and joins it. |
+| `Works.handle()`, `look()`, `wait(timeoutMs)` | What the loop waits on, whether something was posted since it last looked, and both for a loop that waits for nothing else. |
+| `Works.wake()` | The works as another module's loop keeps them (`std.ui.work.attend`). |
+| `Work(T).init()` | A place for work with values of type T. |
+| `spawn(&works) { return value }` | A task whose value is the one the loop takes. Spawning again cancels what the place ran. |
+| `spawnWith(&works) \|out\| { try out.post(value) }` | A task that posts values: parts, progress. |
+| `has()`, `take()` | A value waits; the oldest of them, the caller's from there. |
+| `takeEnd()` | True once, when the work has ended and its last value was taken: ask it after the values, not `state()`. |
+| `state()`, `failure()` | `WorkState` idle, running, done, failed; a failed body's error. |
+| `cancel()` | Ends the work; nothing of it is taken, and what was posted ends at once. |
+| `task.waited(token)`, `task.posted(token)` | For a loop of another module (`Works.wake().token()`): what to wait on now (negative: nothing), and whether something was posted. |
+
+The bodies are tasks: what they capture and reach is held to the rules
+above, and they capture no view, because the function that spawns them
+returns first. The example, the wake's cost and the limits:
+[`memory-and-concurrency.md`](memory-and-concurrency.md), "Work beside a
+loop"; in a window: [`ui.md`](ui.md), "Work beside the window".
+
+### Safe Threads (`Scope.thread`, `std.thread.Thread`)
+
+**Normative source:** `spec/04-stdlib/thread.xml`, "SafeThreads"
+
+A task computes and ends. Work that waits, for a channel, a socket or a
+device, gets a thread of its own, which still belongs to a scope:
+
+```mlx
+const total = try task.scope(u64) |s| {
+    const writer = try s.thread(u64, thread.Options.named("writer")) { return try drain(&lines) }
+    try read(&lines)
+    return try writer.join()
+}
+```
+
+(the whole program: `tests/threads/thread_two_ends_runtime.mlx`)
+
+- `s.thread(T, options) { ... } -> SpawnError!Thread(T)`: `Options` has a
+  name, the sizes of the stack (1 MiB) and of the value arena (1 GiB, of
+  which only what is used is memory), and `stopMs`.
+- `Thread(T)`: `join() -> !T` waits and takes the result, once; `cancel()`
+  asks this thread alone to stop; `state()`. A handle let go is joined by
+  the scope.
+- The block takes copies and owners. What several threads use goes behind
+  a `std.sync.Shared(...)`, a clone for each.
+- When the scope's body and its tasks are done, what still runs is asked
+  to stop: its waits for other threads end with `Error.Cancelled`, and so
+  do those in the kernel that std makes for the code of a scope,
+  `task.checkpoint()` says it, the scopes it opened are cancelled. A thread that has not ended `stopMs` milliseconds
+  later (5,000 when none are given) ends the program: status 70 and a
+  report with its name and the line it was started at.
+- What it may not reach (`MLX-E7008`, `MLX-E7012`):
+  [`diagnostics-selfhost.md`](diagnostics-selfhost.md), "Safe Threads".
+- On x86_64, Linux and brixOS; elsewhere the call does not compile.
+
+### Watching a program's tasks (`MLX_TASKS=1`, `std.taskwatch`)
+
+**Normative source:** `spec/04-stdlib/task.xml`, "Watching"
+
+A program that runs with `MLX_TASKS=1` shows what its threads and tasks do
+to the other programs of its user: `mlx-codemap tasks` prints it,
+Observatory's *Threads* draws it while the program runs. From its first
+scope or loop on it keeps, in memory it shares, a record for each thread
+(what it does now, since when, for which lock or task it waits, the typed
+locks it holds), each live task (where it was spawned, by which task, on
+which thread it ran and for how long), each open scope and each Safe Thread under
+the scope it was started on (its name, how it goes, until it is joined); per
+place of the source how often and how long; and what was lost (an item left
+in a closed channel, a result nobody took). `std.taskwatch` reads it: it maps the
+memory without the right to write, copies a record and takes the copy when
+its sequence word did not change meanwhile, so the program waits for
+nobody. The shared memory is brixOS's memory object behind the node
+`/temporary/mlx/tasks/PROGRAM-PID`, on Linux a file in
+`$XDG_RUNTIME_DIR/mlx/tasks` that only the user may read (the superuser
+too, as every file). A handle on brixOS has no right to write; on Linux
+the same user could change the file's mode and write into it, which spoils
+the picture, and no number in it leads the program or a reader out of its
+tables. `tests/990_task_watch_runtime.mlx` reads a known tree
+of tasks, waits and locks from another process,
+`tests/991_task_watch_readers_runtime.mlx` holds readers that come, go and
+are killed to whole records of a busy program,
+`tests/992_task_watch_ends_runtime.mlx` kills, crashes and forks the
+program and writes over its picture,
+`tests/993_task_watch_threads_runtime.mlx` reads its Safe Threads, and
+`tests/994_task_watch_lasts_runtime.mlx` holds what the watch leaves in a
+thread's arena to nothing and its reader to broken program files. What
+they share, the test started again as a watched process and a word to it
+and back, is `tests/support/task_watch.mlx`.
+
+`tools/check_codemap_tasks.sh` holds the printed text to the same, on two
+programs that stand still: `tests/support/task_watch_crew.mlx`, whose owner
+sleeps until its crew's one piece is done, and
+`tests/support/task_watch_ring.mlx`, whose main thread has a lock and joins
+the task that wants it. The compiler refuses the second (`MLX-E7016`) and
+std.sync ends a program that does it, so it goes past both in `unsafe`.
+
+### What the pool's tests hold
+
+`tests/run_std_modules.sh` runs each of them once. `tools/check_std_task.sh`
+runs all but 971 and 972 several times, since a race shows in some runs
+only: at `-O0` and `-O2`, held to one processor, and part of them under
+`MLX_LEAK_CHECK=1`, `MLX_THREAD_CHECK=1` and `MLX_TASKS=1`.
+
+The pool by its raw interface (`std/src/task/raw.mlx`; most of these tests
+start their jobs with `tests/support/task_raw.mlx`):
+
+- `tests/955_task_pool_jobs_runtime.mlx`: a million jobs, joined in the
+  order of their spawns, the other way round and by the scope's end, and
+  jobs in jobs 24 deep. Every result is exact, and at the end no record is
+  in use.
+- `tests/956_task_scopes_cancel_runtime.mlx`: scopes in scopes and their
+  cancel. A job that never began is dropped once, one that was told of its
+  cancel can still clean up, the scope's error is that of the job that
+  failed first, and a wait in the kernel ends at the cancel whenever it
+  comes.
+- `tests/957_task_pool_workers_runtime.mlx`: workers retire when nothing is
+  queued and come back when something is; those that wait in the kernel or
+  in a join are replaced; a pool that may have no thread runs every job in
+  the thread that spawned it.
+- `tests/958_task_ranges_runtime.mlx`: the ranges behind the loops. Every
+  item runs once, and what the parts gather is merged in the order of the
+  items.
+- `tests/959_shared_heap_cache_runtime.mlx`: `std.shared.heap`'s cache a
+  thread. No two blocks that are out overlap, the count of live bytes is
+  exact, and hundreds of threads one after another take no new slab.
+- `tests/960_task_pool_process_runtime.mlx`: a worker takes none of the
+  process's signals, and the child of a fork has a pool and scopes of its
+  own, whatever the other threads were in the middle of.
+- `tests/961_task_pool_straits_runtime.mlx`: a thief that stops in the
+  middle of a steal, a joiner too deep in its stack to help, no memory for
+  a thread or for a record: no job runs twice and none is lost.
+- `tests/962_task_pool_storm_runtime.mlx`: all of it at once, from seven
+  threads, and then the process ends in the middle of it.
+- `tests/963_task_deque_runtime.mlx`: the deque alone, its owner against
+  three thieves over two or three entries, and its buffer replaced under
+  them.
+- `tests/970_task_crew_runtime.mlx` and
+  `tests/977_task_crew_in_tasks_runtime.mlx`: crews. The pieces begin in
+  order, no more at once than there are seats and one for the owner, and
+  each is done when `until` or `close` returns, also for crews that tasks
+  open where no other worker is there to help.
+- `tests/971_task_record_generations_runtime.mlx`: a record that has had
+  all 2^32 generations is not used again, so an old entry never names a
+  new job.
+
+`std.task` as a program uses it:
+
+- `tests/964_task_one_processor_runtime.mlx`: a task queued at any step of
+  a worker's way to its sleep is run, on one processor, with workers that
+  retire after a millisecond and with none.
+- `tests/965_task_outcomes_runtime.mlx`: what a scope and a loop answer
+  when several tasks fail, are cancelled or run past a deadline at the same
+  time.
+- `tests/966_task_cancel_waits_runtime.mlx`: the waits in the kernel that
+  std makes (accept, receive, a pipe, a sleep, a name server that does not
+  answer) end at the scope's cancel, and without one nothing is lost.
+- `tests/967_task_join_recursion_runtime.mlx`: a scope in each level of a
+  recursion, 200 levels straight down and 2^14 tasks at the bottom of a
+  tree.
+- `tests/968_task_typed_storm_runtime.mlx`: owners moved into tasks and
+  back, failing siblings and cancels at any moment. Every owner is given up
+  exactly once.
+- `tests/969_task_arena_retires_runtime.mlx`: ten million runs of a loop
+  that each make a value of 1 KiB hold no more than one run's for each
+  thread, and after a burst of work the workers have ended within two
+  seconds.
+- `tests/972_scope_inside_turns_runtime.mlx`: a loop of turns begun before
+  a scope turns in its body. What the arena held when the scope was opened
+  stays, what the body made since is given back.
+- `tests/975_task_grain_measured_runtime.mlx`: a loop without a grain
+  measures it while it runs. One slow item at the start does not leave it
+  with a grain of one, and slow items at the end are not held back by one
+  thread.
+- `tests/978_task_fork_at_first_scope_runtime.mlx`: a fork while another
+  thread opens the program's first scope. The child opens scopes, loops and
+  crews of its own.
+- `tests/979_task_short_waits_runtime.mlx`: a sleep of 100 microseconds is
+  over before a millisecond is, and none is over too soon.
+
 ## URIs (`std.uri`)
 
 **Normative source:** none yet (RFC 3986)
@@ -2499,6 +3292,17 @@ tests/support/crypto_secrets.mlx under valgrind, which takes the secrets
 for undefined memory and so reports every branch and every address made of
 one: only the refusals above may be found.
 
+Two tests hold what these functions leave behind and where their counters
+end. `tests/929_crypto_residue_runtime.mlx` (on x86-64) looks through the
+stack below its caller for eight bytes in a row of a secret: the last bytes
+of a text after ChaCha20-Poly1305, AES-GCM, SHA-256 or HMAC, an HMAC's key,
+and an RSA private operation's result modulo q, which would give the key away
+beside the signature. None may be there, and `privateKeyDeinit` must leave a
+key all zeros. `tests/941_crypto_counters_runtime.mlx` runs ChaCha20's
+keystream over the end of a 32-bit counter and of a 64-bit one: it goes on at
+0, the same in the processor's instructions and in Mlx. It also wants a PSS
+signature said to have a salt of nearly 2^64 bytes refused.
+
 ## HTTP (`std.http.*`)
 
 **Normative source:** none yet (the modules follow libsoup's behaviour,
@@ -2584,6 +3388,15 @@ HTTP). Everything is synchronous. `tests/382_http_client_runtime.mlx`
 runs a session against a server of its own in a child process on the
 loopback.
 
+`tests/681_http_client_limits_runtime.mlx` sets a server against it that
+breaks the limits an answer is read under. A head past 64 KiB, a
+Content-Length of 2^64 or of more than 64 bytes, two that differ, and a
+Transfer-Encoding whose `chunked` comes too late to be seen are `malformed`,
+so no byte of one answer is taken for the head of the next; a gzip body of a
+few KiB that inflates past `maxBody` is `tooLarge`, and one of exactly
+`maxBody` is read. On a kept connection that the server closes instead of
+answering, a GET is asked again on a new one, a POST and a PUT are not.
+
 ### Many requests at once (`std.http.engine`)
 
 `std/src/http/engine.mlx` is the client of a program with many requests on
@@ -2629,6 +3442,27 @@ them), `823_http_http1_runtime.mlx`, `824_http_engine_runtime.mlx` and
 `833_http_engine_resumed_runtime.mlx` (against `tests/support/http_server.mlx`,
 a server of both protocols in processes of its own),
 `825_http_coding_runtime.mlx`.
+
+`tests/843_http_http2_hostile_runtime.mlx` runs `std.http.http2` under a
+server that means harm. On hundreds of connections requests are opened, read,
+reprioritized and cancelled, also from within a head, while right and wrong
+frames come in pieces of any size, bits are turned and memory runs out. No
+request may hear anything before its head or after its end, or end twice, nor,
+where no bit was turned, get another's bytes; no byte is read or written
+outside its memory, and nothing is left when the connection is freed. A seed
+and a number of rounds as arguments run more of it.
+
+The WebKit port's layer over the engine (`projects/webkit/port/mlx/http.mlx`
+and its cache on disk, `httpcache.mlx`; "Network" in
+[PORT.md](../../projects/webkit/PORT.md)) is tested without WebKit.
+`tests/842_webkit_port_requests_runtime.mlx` asks for one URL a thousand
+times at once while the first answers go to the cache's files, and every
+request must be answered: one that waits for an answer to be stored may hold
+no worker, since storing it takes one.
+`tests/794_http_cache_wide_numbers_runtime.mlx` holds the cache to numbers at
+the ends of 64 bits: an `Age` of 26 digits is older than any lifetime, and an
+entry whose file says lengths that add up only modulo 2^64, or a request time
+of -2^63, is no entry; a fresh one beside them stays one.
 
 ### Proxies (`std.http.proxy`)
 
@@ -2742,6 +3576,19 @@ Tests `831_tls_sessions_runtime.mlx` (the table) and
 hand); `833_http_engine_resumed_runtime.mlx` (std.http.engine's
 connections, for one partition and another); `tools/check_tls.sh` against
 OpenSSL.
+
+### Handshakes the client refuses (`std.tls`)
+
+`tests/683_tls_key_change_runtime.mlx` answers std.tls's client with
+handshakes made by hand. A message that changes the keys ends its record (RFC
+8446 5.1), so an EncryptedExtensions that follows the ServerHello in the same
+plaintext record is `unexpected_message`; accepted, it would be a part of the
+handshake that was never encrypted. After a HelloRetryRequest the ServerHello
+must keep to it (4.1.4): another suite or another group is
+`illegal_parameter`, and so is a key share of group 0, which was never
+offered. The answers beside them that are right still move the handshake on,
+and a message in records of a byte each costs what its bytes cost, not their
+square.
 
 ### Issuers a server left out (`std.x509`, `std.tls`, `std.http.issuers`)
 
@@ -3004,6 +3851,36 @@ keys (RFC 6455's example), headers and compressed messages; mlx-soup's
 SoupMultipart, handshake and SoupWebsocketExtensionDeflate are over
 them (SoupWebsocketConnection itself stays GIO's).
 
+A few KiB of a compressed message can inflate to several MiB, so an
+`Extension` has a limit, `maxMessage` (64 MiB unless it is set).
+`tests/682_websocket_deflate_limit_runtime.mlx` holds it: 4 MiB to a receiver
+that takes 1 MiB is `tooLarge`, a message of exactly the limit inflates whole,
+and so do 8 MiB under the default one, in a buffer that does not grow by a few
+KiB at a time.
+
+### Values longer than their reader's room
+
+What a server, a file or the environment says may have more digits than a
+word holds, or more bytes than its reader keeps. In these modules such a
+value is refused, taken as none, or held at the largest there is; it never
+wraps into another valid one and never ends the program.
+
+- `tests/940_net_numbers_of_any_length_runtime.mlx` is about numbers: a host
+  that is all digits, as an address of `std.x509`'s and as a TLS server name;
+  an IPv6 scope past 32 bits (`std.net`); the ports and ranges of `no_proxy`
+  and a proxy URL's port; `max-age` and a cookie's moments under a clock that
+  failed (-1); the policies' file written and read again.
+- `tests/942_http_parameters_of_any_length_runtime.mlx` is about parameters:
+  a challenge's realm and nonce, RFC 5987's coded values, a Content-Type's
+  boundary (one cut off would be another boundary), the quoted numbers of
+  Strict-Transport-Security and permessage-deflate, a line of the policies'
+  file cut off anywhere, and `std.http.client` against a Basic realm of 300
+  bytes, which its callback sees as an empty one.
+- `tests/794_outside_numbers_runtime.mlx` is about `std.http.hsts` alone: a
+  `max-age` of more digits than a word holds is the largest number, as
+  libsoup reads it, and a policy that would outlast the last moment there is
+  ends at that moment and not at a wrapped one in the past.
+
 ## Networking (`std.net`, `std.net.dns`)
 
 **Normative source:** none yet (see the gap below)
@@ -3031,7 +3908,10 @@ names up (a server failure, the query refused) is passed over for the
 next. `lookup(name, port, found, max, timeoutMs, &why)` is `resolve`
 that also says what became of it (`Lookup`: `found`, `no_server`,
 `no_answer`, `no_name`, `unable`: the servers that answered cannot look
-names up, `bad_name`: the text is no name, and no server was asked).
+names up, `bad_name`: the text is no name, and no server was asked,
+`cancelled`: below). In a task of `std.task` the scope's cancel and its
+deadline end every one of these waits: `connect`, `accept` and `receive`
+answer `ECANCELED`, `send` and `readable` false, a lookup `cancelled`.
 `tests/381_net_runtime.mlx` checks the addresses, a connection on the
 loopback, the DNS messages and the lookups that need no server.
 
@@ -3117,3 +3997,12 @@ to `tests/support/crypt_hashes.mlx` and compares its hashes with
 crypt(3)'s. This chapter does not describe an `expect*` API
 surface beyond the four names `testing.xml` gives, since none of them is
 grounded in source or a runtime fixture.
+
+A test that is about two modules keeps the second one beside it. Two of these
+belong to the language and not to the library:
+`tests/support/constant_address.mlx` holds the constants whose addresses
+`tests/445_constant_address_runtime.mlx` takes from another module (see
+[ABI](abi.md)), and `tests/modules/late_cells.mlx` a constant whose
+initializer names a type of its own module, which a method of a generic type
+in `tests/574_generic_body_late_types_runtime.mlx` reads (see
+[Selfhost diagnostics](diagnostics-selfhost.md)).

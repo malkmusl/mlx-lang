@@ -130,8 +130,27 @@ rows = b''.join(b'\x00' + bytes((24, 26, 32)) * 16 for _ in range(16))
 open(sys.argv[1], 'wb').write(b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', 16, 16, 8, 2, 0, 0, 0)) + chunk(b'IDAT', zlib.compress(rows)) + chunk(b'IEND', b''))
 PY
 classic_look="border-color = #5aa0ff\ninactive-border-color = #505060\ntitle-opacity = 100\nwallpaper = $work/flat.png\naccent-color = #5aa0ff\n"
+# The programs NAME... of this run ("$work/NAME"; none: every one) that
+# still run, ended. By their file, not by their name alone (another run's
+# are not ours) nor by their parent (the bus's services have none once the
+# bus is gone): a resonance left behind writes its mix.wav, deleted long
+# ago, until the disk is full.
+end_programs() {
+    local link file name
+    for link in /proc/[0-9]*/exe; do
+        file=$(readlink "$link" 2> /dev/null) || continue
+        file=${file% (deleted)}
+        [[ $file == "$work"/* ]] || continue
+        if [[ $# -gt 0 ]]; then
+            for name in "$@"; do [[ $file == "$work/$name" ]] && break; done
+            [[ $file == "$work/$name" ]] || continue
+        fi
+        link=${link#/proc/}
+        kill "${link%/exe}" 2> /dev/null || true
+    done
+}
 # GTK's document portal may have mounted itself under the runtime directory.
-trap 'fusermount -u "$XDG_RUNTIME_DIR/doc" 2> /dev/null || true; rm -rf -- "$work"' EXIT
+trap 'end_programs; fusermount -u "$XDG_RUNTIME_DIR/doc" 2> /dev/null || true; rm -rf -- "$work"' EXIT
 
 "$compiler" --quiet projects/desktop/compositor/main.mlx -o "$work/kepler"
 "$compiler" --quiet projects/desktop/terminal/main.mlx -o "$work/vector"
@@ -1057,11 +1076,11 @@ rm -f "$work/session-lock-typed.marker" "$work/session-lock-after.marker"
 cat > "$work/session-lock.script" <<SCRIPT
 wait 2500
 shot $work/session-lock-before.ppm
-wait 2600
+wait 1600
 shot $work/session-lock-locked.ppm
 type touch $work/session-lock-typed.marker
 enter
-wait 2500
+wait 3500
 shot $work/session-lock-dead.ppm
 pointer 300 300
 press 272
@@ -1102,9 +1121,13 @@ before, locked, dead, again, after = (load(name) for name in ("before", "locked"
 teal = (30, 110, 90)
 # Locked: the lock surface over everything (the terminal's corner too).
 assert near(locked(100, 100), teal) and near(locked(10, 10), teal) and near(locked(1000, 750), teal), (locked(100, 100), locked(10, 10))
-# The locker gone: no window, only the background (the same as beside
-# the terminal before).
-assert not near(before(100, 100), before(900, 100)) and near(dead(100, 100), before(900, 100)), (before(100, 100), dead(100, 100), before(900, 100))
+# The locker gone: no window and no lock surface, only the background
+# (as it was beside the terminal before; where the terminal was, neither
+# the terminal nor the locker's colour. The default background is not one
+# colour, so a place is held against the same place).
+assert not near(dead(100, 100), before(100, 100)) and not near(dead(100, 100), teal), (before(100, 100), dead(100, 100))
+for place in ((10, 10), (900, 100), (1000, 750)):
+    assert near(dead(*place), before(*place)), (place, dead(*place), before(*place))
 assert near(again(100, 100), teal) and near(after(100, 100), before(100, 100)), (again(100, 100), after(100, 100))
 PY
 echo "ok   the session lock: only the locker shows and gets the keys; a dead locker leaves it locked; the next one unlocks"
@@ -1335,7 +1358,7 @@ chmod +x "$work/pages-watch.sh"
 run_scenario pages "$work/pages.script" --no-fps --run "$work/control" --run "$work/pages-watch.sh"
 "$work/mlx-audio" status > "$work/pages-audio.txt" 2>&1 || true
 kill "$ipc_pid" 2> /dev/null || true
-pkill -x resonance 2> /dev/null || true
+end_programs resonance
 unset DBUS_SESSION_BUS_ADDRESS
 grep -qx "output = null" "$work/pages-audio.txt" || { echo "control did not switch MLX Audio's output off" >&2; cat "$work/pages-audio.txt" "$work/pages-compositor.log" >&2; exit 1; }
 volume=$(sed -n 's/^volume = //p' "$work/pages-audio.txt")
@@ -1429,7 +1452,7 @@ echo "ok   control' Network page joins a Wi-Fi network (a wrong passphrase is re
 # lines: "Remember this decision" at y 153, Allow at (422, 198)). Both are
 # clicked: the app records and ipc.conf keeps the answer. Then
 # control' Apps page (the category at y 149) lists the app's
-# microphone as allowed; Deny (at (662, 186)) is clicked: ipc.conf says
+# microphone as allowed; Deny (at (662, 307)) is clicked: ipc.conf says
 # so.
 if command -v bwrap > /dev/null && bwrap --bind / / true 2> /dev/null; then
     "$compiler" --quiet projects/desktop/permissions/main.mlx -o "$work/scope"
@@ -1476,7 +1499,7 @@ pointer 124 149
 press 272
 release 272
 wait 1000
-pointer 662 186
+pointer 662 307
 press 272
 release 272
 wait 1500
@@ -1484,7 +1507,7 @@ close
 SCRIPT
     run_scenario apps "$work/apps.script" --no-fps --run "$work/control"
     kill "$ipc_pid" 2> /dev/null || true
-    pkill -x -P "$ipc_pid" resonance 2> /dev/null || true
+    end_programs resonance scope
     unset DBUS_SESSION_BUS_ADDRESS
     sleep 0.3
     grep -qx "deny org.example.Recorder use audio.record" "$XDG_CONFIG_HOME/mlx/ipc.conf" && [[ $(wc -l < "$XDG_CONFIG_HOME/mlx/ipc.conf") -eq 1 ]] || { echo "the Apps page did not deny the microphone: $(cat "$XDG_CONFIG_HOME/mlx/ipc.conf")" >&2; cat "$work/permission-ipc.log" >&2; exit 1; }

@@ -87,11 +87,26 @@ maps_brixos_arena_natively() {
 maps_brixos_plugin_arenas_natively() {
     local probe bytes
     probe=$(mktemp -d mlx-out/probe.XXXXXX)
-    printf 'export fn probe_plugin_arena(value: u64) -> u64 { return value + 1 }\n' > "$probe/probe.mlx"
+    printf 'export fn probe_plugin_arena(target: usize, value: u64) -> u64 {\n    var call: fn(u64) -> u64 = unsafe { @ptrFromInt(fn(u64) -> u64, target) }\n    return call(value)\n}\n' > "$probe/probe.mlx"
     local ok=1
     if "$1" --quiet --target=x86_64-brixos --plugin "$probe/probe.mlx" -o "$probe/probe.so" > /dev/null 2>&1; then
         bytes=$(od -An -v -tx1 "$probe/probe.so" | tr -s ' \n' ' ')
         if [[ "$bytes" == *" b8 10 40 00 00 "* && "$bytes" == *" b8 11 40 00 00 "* && "$bytes" != *" 41 ba 22 40 00 00 "* ]]; then ok=0; fi
+    fi
+    rm -rf -- "$probe"
+    return $ok
+}
+
+# Whether $1 gives a plugin's export no arena it does not need: mlxlibc's
+# short functions (malloc, memcpy) are called too often for one.
+spares_needless_plugin_arenas() {
+    local probe bytes
+    probe=$(mktemp -d mlx-out/probe.XXXXXX)
+    printf 'export fn probe_plugin_arena(value: u64) -> u64 { return value + 1 }\n' > "$probe/probe.mlx"
+    local ok=1
+    if "$1" --quiet --target=x86_64-brixos --plugin "$probe/probe.mlx" -o "$probe/probe.so" > /dev/null 2>&1; then
+        bytes=$(od -An -v -tx1 "$probe/probe.so" | tr -s ' \n' ' ')
+        if [[ "$bytes" != *" b8 10 40 00 00 "* && "$bytes" != *" b8 11 40 00 00 "* ]]; then ok=0; fi
     fi
     rm -rf -- "$probe"
     return $ok
@@ -868,7 +883,8 @@ keeps_values_out_of_the_frame() {
     local probe output
     probe=$(mktemp -d mlx-out/probe.XXXXXX)
     local ok=1
-    output=$("$1" tests/341_values_out_of_frame_runtime.mlx -o "$probe/probe" 2>&1) || true
+    # (The count is the old code generator's: the fast one does it in its passes.)
+    output=$(MLX_FX=0 "$1" tests/341_values_out_of_frame_runtime.mlx -o "$probe/probe" 2>&1) || true
     if grep -q "values kept out of the frame: [1-9]" <<< "$output"; then
         local status=0
         "$probe/probe" > /dev/null 2>&1 || status=$?
@@ -1139,7 +1155,8 @@ shifts_powers_of_two() {
     local probe output
     probe=$(mktemp -d mlx-out/probe.XXXXXX)
     local ok=1
-    output=$("$1" tests/448_power_of_two_division_runtime.mlx -o "$probe/probe" 2>&1) || true
+    # (The count is the old code generator's: the fast one does it in its passes.)
+    output=$(MLX_FX=0 "$1" tests/448_power_of_two_division_runtime.mlx -o "$probe/probe" 2>&1) || true
     if grep -q "divisions and products by a power of two shifted: [1-9]" <<< "$output"; then
         local status=0
         "$probe/probe" > /dev/null 2>&1 || status=$?
@@ -1503,7 +1520,12 @@ follows_borrows() {
         "e6008_mutate_while_borrowed.mlx:30:14: error: MLX-E6008: \`list\` is changed while \`v\`" \
         "e6007_assign_borrow.mlx:22:10: error: MLX-E6007: a borrow of \`list\` cannot be assigned" \
         "e6007_borrow_escapes_call.mlx:36:11: error: MLX-E6007: a borrow of \`list\` cannot be kept by \`stash\`" \
-        "e6008_module_value.mlx:16:11: error: MLX-E6008: \`cell\` is moved"; do
+        "e6008_module_value.mlx:16:11: error: MLX-E6008: \`cell\` is moved" \
+        "e6007_return_byvalue_param.mlx:19:16: error: MLX-E6007: a borrow of \`box\` cannot be returned" \
+        "e6008_operand_changed.mlx:44:19: error: MLX-E6008: \`list\` is changed by one operand" \
+        "e6008_for_operand_changed.mlx:13:20: error: MLX-E6008: \`list\` is changed while a \`for\` goes over a view into it" \
+        "e6008_plain_context.mlx:33:10: error: MLX-E6008: \`context\` is changed while \`view\`" \
+        "e6002_container_of_owners.mlx:16:18: error: MLX-E6002: non-copyable value requires @move"; do
         fixture=${place%%:*}
         output=$("$1" --quiet "tests/threads/$fixture" -o "$probe/refused" 2>&1) && works=0
         [[ "$output" == *"tests/threads/$place"* ]] || works=0
@@ -1511,6 +1533,141 @@ follows_borrows() {
     done
     rm -rf -- "$probe"
     [[ $works == 1 ]]
+}
+
+# Whether $1 reads blocks (Smart Threads step L5; spec/00-language/
+# blocks.xml), which std.owned's List takes in `each`: a literal and a
+# trailing block, the type parameters a call leaves out, a match of an open
+# error union against several error sets, and each of the two codes by one
+# place it refuses. tests/run_blocks.sh holds every fixture.
+reads_blocks() {
+    local probe fixture place output works=1
+    passes_tests "$1" threads/block_trailing_runtime threads/block_infer_runtime threads/error_match_open_runtime threads/owned_list_each_runtime || return 1
+    probe=$(mktemp -d mlx-out/probe.XXXXXX)
+    for place in \
+        "e4016_block_type.mlx:5:4: error: MLX-E4016: a block cannot be returned" \
+        "e6009_block_moves_capture.mlx:15:17: error: MLX-E6009: \`b\` cannot be moved"; do
+        fixture=${place%%:*}
+        output=$("$1" --quiet "tests/threads/$fixture" -o "$probe/refused" 2>&1) && works=0
+        [[ "$output" == *"tests/threads/$place"* ]] || works=0
+        [[ $works == 1 ]] || break
+    done
+    rm -rf -- "$probe"
+    [[ $works == 1 ]]
+}
+
+# Whether $1 compiles tasks (Smart Threads step L6a; spec/00-language/
+# threads.xml, Tasks): the program that std.task is made of, a task's
+# captures by the table, and the codes of what may not cross and of what
+# its code reaches, each by one place. tests/run_tasks.sh holds every
+# fixture.
+runs_tasks() {
+    local probe fixture place output works=1
+    passes_tests "$1" threads/task_captures_runtime threads/task_owns_moved_capture_runtime threads/task_local_mutex_runtime threads/tagged_union_check_runtime threads/globals_never_written_runtime threads/read_through_address_runtime threads/task_generic_runtime || return 1
+    probe=$(mktemp -d mlx-out/probe.XXXXXX)
+    "$1" --quiet --target=x86_64-brixos tests/threads/task_allocates_runtime.mlx -o "$probe/allocates" > /dev/null 2>&1 || works=0
+    rm -rf -- "$probe"
+    [[ $works == 1 ]] || return 1
+    probe=$(mktemp -d mlx-out/probe.XXXXXX)
+    for place in \
+        "e7006_capture_slice.mlx:15:37: error: MLX-E7006: \`name\` is a LOCAL" \
+        "e6008_capture_inner_block.mlx:23:16: error: MLX-E6008: \`frozen\` is dropped while tasks spawned in this scope use it" \
+        "e7006_view_with_scope.mlx:42:25: error: MLX-E7006: a view of \`frozen\` cannot be given to a function along with the scope" \
+        "e6007_handle_escapes.mlx:7:29: error: MLX-E6007: a scope does not give back" \
+        "e6002_regime.mlx:12:18: error: MLX-E6002: this program runs tasks" \
+        "e7008_address_ways.mlx:36:35: error: MLX-E7008: task \`tests/threads/e7008_address_ways.mlx:36:task\` reaches global \`places\`, which holds the address of \`listed\`" \
+        "e7008_shared_parts.mlx:23:21: error: MLX-E7008: task \`tests/threads/e7008_shared_parts.mlx:32:task\` reaches global \`slots\`" \
+        "e7008_threadlocal_address.mlx:37:10: error: MLX-E7008: task \`tests/threads/e7008_threadlocal_address.mlx:65:task\` leaves an address in the threadlocal \`last\`" \
+        "e7008_threadlocal_address.mlx:91:21: error: MLX-E7008: task \`tests/threads/e7008_threadlocal_address.mlx:85:task\` leaves an address in the threadlocal \`seat\`" \
+        "e7008_threadlocal_address.mlx:95:33: error: MLX-E7008: task \`tests/threads/e7008_threadlocal_address.mlx:85:task\` leaves an address in the threadlocal \`last\`" \
+        "e7008_written_through_address.mlx:56:34: error: MLX-E7008: task \`tests/threads/e7008_written_through_address.mlx:56:task\` reaches global \`pair\`" \
+        "e7008_written_through_address.mlx:78:65: error: MLX-E7008: task \`tests/threads/e7008_written_through_address.mlx:78:task\` reaches global \`behind\`" \
+        "e7008_written_through_address.mlx:79:38: error: MLX-E7008: task \`tests/threads/e7008_written_through_address.mlx:79:task\` reaches global \`whole\`" \
+        "e7008_atomic_const_view.mlx:15:35: error: MLX-E7008: task \`tests/threads/e7008_atomic_const_view.mlx:15:task\` reaches global \`counted\`" \
+        "e7008_hook_variable.mlx:11:29: error: MLX-E7008: task \`tests/threads/e7008_hook_variable.mlx:14:task\` reaches global \`count\`" \
+        "e7012_foreign_call.mlx:10:45: error: MLX-E7012: task \`tests/threads/e7012_foreign_call.mlx:15:task\` reaches the extern \`abs\`" \
+        "e7015_turn_in_scope.mlx:21:19: error: MLX-E7015: \`std.turns.turn\` releases this thread's arena"; do
+        fixture=${place%%:*}
+        output=$("$1" --quiet "tests/threads/$fixture" -o "$probe/refused" 2>&1) && works=0
+        [[ "$output" == *"tests/threads/$place"* ]] || works=0
+        [[ $works == 1 ]] || break
+    done
+    rm -rf -- "$probe"
+    [[ $works == 1 ]]
+}
+
+# Whether $1 compiles Safe Threads (Smart Threads step L6b; spec/00-
+# language/threads.xml, Threads): what a thread takes with it, and the
+# codes of what it reaches, each by one place. tests/run_tasks.sh holds
+# every fixture.
+runs_safe_threads() {
+    local probe fixture place output works=1
+    passes_tests "$1" threads/thread_captures_runtime threads/thread_allocates_runtime threads/turn_beside_threads_runtime threads/callbacks_beside_threads_runtime || return 1
+    probe=$(mktemp -d mlx-out/probe.XXXXXX)
+    for place in \
+        "e7006_thread_handle.mlx:10:78: error: MLX-E7006: \`one\` holds a LOCAL address" \
+        "e7008_drop_entry.mlx:13:46: error: MLX-E7008: thread \`tests/threads/e7008_drop_entry.mlx:20:thread\` reaches global \`dropped\`" \
+        "e7012_thread_foreign.mlx:28:24: error: MLX-E7012: thread \`tests/threads/e7012_thread_foreign.mlx:27:thread\` reaches the extern \`rand\`"; do
+        fixture=${place%%:*}
+        output=$("$1" --quiet "tests/threads/$fixture" -o "$probe/refused" 2>&1) && works=0
+        [[ "$output" == *"tests/threads/$place"* ]] || works=0
+    done
+    rm -rf "$probe"
+    [[ $works == 1 ]]
+}
+
+# Whether $1 refuses what may stop a program for good (Smart Threads step
+# L8; spec/00-language/threads.xml, Deadlocks): a wait under a guard, a
+# lock against the levels, a task's wait for another, through an `extern`
+# that the program exports itself as well; and lets a guard that ended be.
+# tests/run_tasks.sh holds every fixture.
+refuses_deadlocks() {
+    local probe fixture place output works=1
+    passes_tests "$1" threads/mutex_early_unlock_runtime || return 1
+    probe=$(mktemp -d mlx-out/probe.XXXXXX)
+    for place in \
+        "e7016_drop_under_guard.mlx:21:11: error: MLX-E7016: \`deinit\` of \`waits\` waits for another thread" \
+        "e7017_bounded_under_leaf.mlx:18:30: error: MLX-E7017: locking level 9" \
+        "e7018_mark_hides_wait.mlx:14:10: error: MLX-E7018: \`bounded\` is declared" \
+        "e7016_extern_export.mlx:19:15: error: MLX-E7016: \`wait\` waits for another thread"; do
+        fixture=${place%%:*}
+        output=$("$1" --quiet "tests/threads/$fixture" -o "$probe/refused" 2>&1) && works=0
+        [[ "$output" == *"tests/threads/$place"* ]] || works=0
+        [[ $works == 1 ]] || break
+    done
+    rm -rf -- "$probe"
+    [[ $works == 1 ]]
+}
+
+# Whether $1 comes to an end over `()` where a value stands (tests/support/
+# literal_values_invalid/empty_tuple.mlx, which it refuses); older ones
+# counted its elements for ever.
+reads_empty_tuples() {
+    local output
+    output=$(timeout 20 "$1" --quiet tests/support/literal_values_invalid/empty_tuple.mlx -o /dev/null 2>&1) && return 1
+    [[ "$output" == *"empty_tuple.mlx:9:17: error: MLX-E4001: expected \`u8\`, found \`()\`"* ]]
+}
+
+# Whether $1 gives a task a view into an owner of its parent's and holds the
+# owner still for it (Smart Threads step L12a; spec/00-language/threads.xml,
+# Views): sixteen tasks that read one list, and a list changed while a task
+# has a view of it, refused.
+captures_views() {
+    local output
+    passes_tests "$1" threads/task_reads_list_runtime || return 1
+    output=$("$1" --quiet tests/threads/e6008_capture_view.mlx 2>&1) && return 1
+    [[ "$output" == *"tests/threads/e6008_capture_view.mlx:36:14: error: MLX-E6008: \`list\` is changed while tasks spawned in this scope use it"* ]]
+}
+
+# Whether $1 refuses a returned address that leads into the function's own
+# frame (MLX-E6011; spec/00-language/ownership.xml, Frames), and copies a
+# struct a `for` gives out of the frame when a tuple or an error union
+# takes it back (tests/985_returned_addresses_runtime.mlx exits 13).
+keeps_the_frame() {
+    local output
+    passes_tests "$1" 985_returned_addresses_runtime || return 1
+    output=$("$1" --quiet tests/threads/e6011_frame_returned.mlx 2>&1) && return 1
+    [[ "$output" == *"tests/threads/e6011_frame_returned.mlx:15:5: error: MLX-E6011: what is returned leads to \`x\`"* ]]
 }
 
 # Whether the programs $1 builds of tests/NAME.mlx, for each NAME after
@@ -1667,6 +1824,19 @@ keeps_the_raw_boundary() {
     return $ok
 }
 
+# Whether $1 writes the table of a program's block literals (.mlx_tasks,
+# compiler/selfhost/object/task_table.mlx), and takes the calls std's
+# locks tell the Thread Inspector with as calls that keep no borrow
+# (sema/thread_table.mlx, handsBack: std/src/sync/watched.mlx); earlier
+# compilers refuse a program that locks a typed lock (MLX-E6007).
+tells_of_block_literals() {
+    local probe ok=1
+    probe=$(mktemp -d mlx-out/probe.XXXXXX)
+    if "$1" --quiet tests/threads/task_local_mutex_runtime.mlx -o "$probe/run" > /dev/null 2>&1 && grep -q MLXTASKS "$probe/run"; then ok=0; fi
+    rm -rf -- "$probe"
+    return $ok
+}
+
 # Whether $1 forwards a load to a load of its own register class only
 # (tests/559_loads_by_class_runtime.mlx exits 13); older compilers made
 # one value of a float and an integer read from the same bytes one after
@@ -1705,7 +1875,11 @@ refuses_raw_places() {
 # parameters fits the type the call's instance gives it (an integer is no
 # `*u8`, an `unsafe fn` no `fn`): earlier compilers took it as it was. And
 # table T2 has std.os.brix's threadCreate, threadCreateOnArena and launch,
-# whose records hold addresses as integers.
+# whose records hold addresses as integers, mapNodeAt, which maps over
+# what is at an address, and the functions that give the runtime a hook.
+# (A compiler without mapNodeAt's row also refuses a right program that
+# has just so many symbols: its store of them moved when it grew,
+# tests/150_selfhost_symbols_runtime.mlx.)
 fits_generic_arguments() {
     local probe output ok=0
     probe=$(mktemp -d mlx-out/probe.XXXXXX)
@@ -1718,6 +1892,11 @@ fits_generic_arguments() {
     "$1" --quiet tests/threads/generic_argument_runtime.mlx -o "$probe/fits" > /dev/null 2>&1 || ok=1
     output=$("$1" --quiet tests/threads/e7004_table_os.mlx -o "$probe/refused" 2>&1) && ok=1
     grep -q 'error: MLX-E7004: `std.os.brix.threadCreate` takes addresses as a record' <<< "$output" || ok=1
+    grep -q 'error: MLX-E7004: `std.os.brix.mapNodeAt`' <<< "$output" || ok=1
+    output=$("$1" --quiet tests/threads/e7004_runtime_hooks.mlx -o "$probe/refused" 2>&1) && ok=1
+    grep -q 'error: MLX-E7004: `std.turns.keepWith` is given a function the runtime calls' <<< "$output" || ok=1
+    grep -q 'error: MLX-E7004: `std.live.describeWith` is given a function the runtime calls' <<< "$output" || ok=1
+    grep -q 'error: MLX-E7004: `host.onInterrupted` is given a function the runtime calls' <<< "$output" || ok=1
     rm -rf -- "$probe"
     return $ok
 }
@@ -1731,6 +1910,19 @@ assembles_texts() {
     passes_tests "$1" 900_asm_operands_runtime 909_asm_arena_signal_runtime 918_asm_narrow_results_runtime || return 1
     output=$("$1" --quiet tests/asm/effects.mlx -o /dev/null 2>&1) && return 1
     grep -q 'tests/asm/effects.mlx:8:32: error: MLX-E8012: `mul` writes rdx' <<< "$output"
+}
+
+# Whether a program of $1 ends when main returns, with main's result,
+# while a thread of it still sleeps (earlier compilers left by Linux's
+# exit, which ends the one thread).
+ends_with_main() {
+    local probe status=0
+    probe=$(mktemp -d mlx-out/probe.XXXXXX)
+    if "$1" --quiet tests/threads/main_ends_program.mlx -o "$probe/probe" > /dev/null 2>&1; then
+        timeout 20 "$probe/probe" > /dev/null 2>&1 || status=$?
+    fi
+    rm -rf -- "$probe"
+    [[ $status -eq 13 ]]
 }
 
 # The probes with what each one stands for.
@@ -1797,6 +1989,7 @@ probes=(
     "leaves_brixos_by_process_exit|a linked brixOS program leaving by process_exit"
     "maps_brixos_arena_natively|a brixOS program's value arena from memory_map"
     "maps_brixos_plugin_arenas_natively|a brixOS plugin's export arenas from memory_map and memory_unmap"
+    "spares_needless_plugin_arenas|a plugin's export without an arena it does not need"
     "reads_constant_tables_from_static_data|module-level const tables read from static data"
     "aligns_functions|functions at multiples of 16"
     "types_slices_of_constants|slices of constants and of by-value parameters as []const T"
@@ -1823,7 +2016,15 @@ probes=(
     "lowers_threadlocals|threadlocal: each thread's area at its arena's end ([r15 + offset]), the main thread's mapped and started from the image in _start, __mlx_tls_image and __mlx_tls_size, @tlsImage(), refused where no area is (MLX-E9001), for an initial value the image cannot hold (MLX-E5001), after threadlocal other than var (MLX-E2001) and for an untyped number (MLX-E9001)"
     "tells_thread_locals|builtin.thread_locals (whether a threadlocal has a lowering where the program is built)"
     "types_memory_classes|the memory classes: @immutable, @shared, @owned, @local and @sealed as types, @threadClass, std.shared, @shared places through their addresses, a module-level var through init (MLX-E7011, MLX-E7010)"
-    "follows_borrows|the borrows: a view into a class-qualified value kept where it is declared (MLX-E6007), the value standing still while one is in use (MLX-E6008), in generic instances too, and std.owned"
+    "follows_borrows|the borrows: a view into a class-qualified value kept where it is declared (MLX-E6007), the value standing still while one is in use (MLX-E6008), under a \`for\` that goes over it, between the operands of one expression, through a plain value that holds its address, in generic instances too; containers of owners moved and not copied; and std.owned"
+    "reads_blocks|blocks: \`@Block(fn(A...) -> R)\`, \`|x| { ... }\` as an argument and after a call, the type parameters a call leaves out (MLX-E4016, MLX-E6009), errors of any set in \`!T\`, and std.owned.List.each"
+    "runs_tasks|tasks: the bodies of std.task's scopes, tasks and loops, their captures by copy, by move and by reference (MLX-E7006, MLX-E6009, MLX-E6008, MLX-E6007), the views given to a function along with a scope, std.task called in a generic type's methods, what a task's code reaches (MLX-E7008 through whatever holds an address, MLX-E7012, MLX-E7015), and the tag of a union looked at in a program with tasks"
+    "runs_safe_threads|Safe Threads: the body of Scope.thread, its captures by copy and by move, its own turns (std.thread.Turns), a function that gives back its handle, and what a thread's code reaches as errors (MLX-E7008, MLX-E7012)"
+    "reads_empty_tuples|\`()\` where a value stands"
+    "refuses_deadlocks|the deadlock rules: a wait under a guard (MLX-E7016), a lock against the levels (MLX-E7017), a task's wait for another task or thread (MLX-E7018)"
+    "captures_views|a view into an owner (\`list.items()\`, \`box.get()\`) captured by a task, the owner standing still until the scope ends (MLX-E6008, MLX-E7006)"
+    "keeps_the_frame|a returned address that leads into the function's own frame refused (MLX-E6011), and a struct a \`for\` gives copied out of it"
+    "tells_of_block_literals|the table of a program's block literals (.mlx_tasks), and table T1's rows for what std's locks tell the Thread Inspector"
     "casts_bytes_to_words|@bitCast between bytes in memory and a float, a bool, an enum, an address, an optional or a wide integer (the value, not the bytes' address)"
     "lowers_enum_tags_at_their_type|@intFromEnum lowered as a number of the enum's tag type (an enum(i8)'s -2 below 0)"
     "types_loop_values|a loop used as a value typed where its breaks are (a local of its body, two words, a ?struct) and checked as a loop"
@@ -1834,8 +2035,9 @@ probes=(
     "keeps_the_raw_boundary|the raw boundary: \`unsafe fn\` and its type, \`blocking(K) fn\`, tables T2 and T3, --report=raw-boundary and --report=raw-wrappers"
     "forwards_loads_by_class|a float and an integer read from the same bytes (an extern union's members) as two values, each in a register of its class"
     "refuses_raw_places|the raw boundary held in every compile: MLX-E7004 with what to write at each place outside unsafe, a call of an extern(\"syscall\") function among them; --raw-boundary=count for code written before; a generic body's other errors said as before"
-    "fits_generic_arguments|an argument checked against the type a generic call's instance gives its parameter (MLX-E4001, MLX-E7004 for an \`unsafe fn\` given as a \`fn\`); table T2's std.os.brix threadCreate, threadCreateOnArena and launch"
+    "fits_generic_arguments|an argument checked against the type a generic call's instance gives its parameter (MLX-E4001, MLX-E7004 for an \`unsafe fn\` given as a \`fn\`); table T2's std.os.brix threadCreate, threadCreateOnArena, launch and mapNodeAt, and the setters of the runtime's hooks; a symbol store that does not move"
     "assembles_texts|inline assembly: @asm (MLX-E8010 to MLX-E8013)"
+    "ends_with_main|the program ending when main returns, whatever threads it still has (exit_group)"
 )
 
 # What compiler $1 lacks, one feature per line (nothing when it has all).

@@ -3,7 +3,11 @@
 // the GiB the boot tables map, the kernel maps the rest itself at its
 // start, a page directory of 2 MiB pages a GiB under the boot PDPT that
 // every space shares), but for the boot archive's pages where it lies
-// there (Frames.archiveStart); freed ones are kept on a list. A frame can be shared
+// there (Frames.archiveStart); freed ones are kept in a stock each
+// processor has and, beyond that, on a list of batches, each with a small
+// lock of its own, so that a frame is taken and given back with the
+// kernel's one lock or without it (Stock, below; the design is
+// docs/internals/threads/FAULTS.md, 4.5). A frame can be shared
 // (by address spaces after a fork, by files): it counts who holds it and
 // is free when the last one lets it go; a shared page is copied when one
 // of them writes to it (copy on write). Page tables are reached through
@@ -11,6 +15,8 @@
 const layout = @import("../layout.mlx")
 const cpu = @import("./cpu.mlx")
 const processors = @import("./processors.mlx")
+const flushes = @import("./flushes.mlx")
+const Spin = @import("./spin.mlx").Spin
 const Bytes = @import("./bytes.mlx").Bytes
 
 // Past the physical addresses a processor has (52 bits): what firmware or
@@ -31,6 +37,14 @@ pub const Page = struct {
     // A device's page (the framebuffer): not a frame, never freed, kept as
     // it is by a copy.
     pub const DEVICE: usize = 0x800
+    // Another, above the address (and above a held entry's slot): the
+    // page is a file's own (the boot archive's unpacked chunks, a page of
+    // the tree), mapped as it is: every program that maps it shares it,
+    // so it is no process's own memory. A copy of it is not marked.
+    pub const FILE: usize = 0x80000000000000
+    // An entry's flags: everything but the frame's address (of an entry
+    // that is present).
+    pub const FLAGS: usize = 0xFFF | FILE
     // The frame's address in an entry.
     pub const ADDRESS: usize = 0x000FFFFFFFFFF000
     // A held entry (SMART-RUNTIME.md 1.7): an entry that was dropped
@@ -59,9 +73,89 @@ pub const Span = struct {
     end: usize
 }
 
+// A processor's stock of free frames: those that came back as they were
+// left (`dirtyFrames`) and a few that are cleared (`cleanFrames`: all
+// zero, in no table and under no pointer of the kernel since), under a
+// small lock of its own (S). A processor takes from its own stock and
+// gives back to it, with the kernel's lock or without; another one comes
+// here only when it finds no frame anywhere else (Frames.elsewhere). So
+// the lock is the processor's own nearly always, and no processor waits
+// for another to take a frame.
+//
+// The order of the locks: after the kernel's one lock and the thread
+// table's small ones (thread.mlx), a stock's lock, then the list's
+// (Frames.list), then a processor's ranges to flush. Never two stocks'
+// at once. Both are held for a few words with the interrupts off (the
+// list's for a walk over all of it once memory was used up and a piece
+// of several frames is wanted: Frames.runBack), and nothing is waited for
+// under them but, under a stock's, the list's.
+//
+// `hands` counts how often the processor took frames into its hand
+// without the kernel's lock and gave back what was left (Frames.handTake,
+// handGive): odd while it has a hand. Frames in a hand are in no stock
+// and not on the list, and some come back: so nobody says that memory is
+// out while a count is odd or has moved (Frames.elsewhere).
+pub const Stock = struct {
+    pub const DIRTY: usize = 64
+    pub const CLEAN: usize = 24
+
+    lock: Spin
+    clean: usize
+    dirty: usize
+    // How many of the frames as they came, the first of `dirtyFrames`,
+    // were never handed out: the stock took them off the spans (at most
+    // a batch, when it was empty) and they count as the spans' rest for
+    // whoever asks what came back (Frames.freeFrames).
+    fresh: usize
+    hands: usize
+    cleanFrames: [CLEAN]usize
+    dirtyFrames: [DIRTY]usize
+    // (Twelve cache lines each, so that no two processors' stocks share
+    // one wherever the array starts.)
+    rest: [3]usize
+}
+
+var stocks: [layout.Memory.MAX_CPUS]Stock = undefined // (per run)
+// How many of the stocks were ever used: the first processors'.
+var stocked: usize = 0
+// The processor that has the kernel's one lock (smp.mlx's take says so):
+// whose stock allocate and free go to. A caller that had the wrong one
+// here would use another processor's stock, under that stock's lock: it
+// would be slower, not wrong.
+pub var withKernel: usize = 0
+
+fn stockOf(id: usize) -> *Stock {
+    var now = @atomicLoad(usize, &stocked, monotonic)
+    while id >= now {
+        const got = @cmpxchgStrong(usize, &stocked, now, id + 1, seq_cst, monotonic)
+        if got.0 { break }
+        now = got.1
+    }
+    return &stocks[id]
+}
+
+// Processor `id`'s stock: its cleared frames, and those as they came
+// (system_info's audit, and the tests).
+pub fn stockClean(id: usize) -> usize { return @atomicLoad(usize, &stocks[id].clean, monotonic) }
+pub fn stockDirty(id: usize) -> usize { return @atomicLoad(usize, &stocks[id].dirty, monotonic) }
+
+// Whether every stock is within its bounds (the kernel's audit: a count
+// above them is a frame written past the stock's own).
+pub fn stocksGood() -> bool {
+    const most = @atomicLoad(usize, &stocked, monotonic)
+    var id: usize = 0
+    while id < most {
+        if stockClean(id) > Stock.CLEAN || stockDirty(id) > Stock.DIRTY { return false }
+        id += 1
+    }
+    return true
+}
+
 pub const Frames = struct {
     // A frame is held by at most this many (sharing more copies it).
-    pub const MAX_HOLDERS: usize = 0xFFFF
+    pub const MAX_HOLDERS: usize = 0xFFFE
+    // What `runBack` writes for a frame of the list while it looks.
+    const LISTED: u16 = 0xFFFF
     // (Room for a firmware's map of many pieces, and for the one more a
     // boot archive among them makes, cut out of the middle of one.)
     pub const MAX_SPANS: usize = 16
@@ -94,10 +188,22 @@ pub const Frames = struct {
     // the image there before the kernel ran), so all it can do about a
     // machine that keeps something there is say it (main.mlx).
     outside: usize
-    freeList: usize
-    freeCount: usize
+    // The frames in no stock: batches of BATCH, each kept in its first
+    // frame (the next batch's first frame, how many others, and their
+    // addresses: the others are not read to be taken, nor written to be
+    // given back), and how many frames they are; with the spans above,
+    // under `list` (L). A stock that is empty takes one batch, or the
+    // next frames of the spans; one that is full gives one: the lock is
+    // held for a batch's link, not for its frames.
+    list: Spin
+    batches: usize
+    listed: usize
     // How many hold each frame (a u16 per frame, in frames of their own).
+    // Written by the kernel's holder alone, and for a frame in its hand
+    // by the processor that has it (Frames.hold).
     holders: [*]u16
+
+    pub const BATCH: usize = 32
 
     // Memory from the Multiboot information: mem_upper (KiB above 1 MiB),
     // and the memory map (flag 6) where the loader gives one: the RAM
@@ -106,12 +212,27 @@ pub const Frames = struct {
         var id: usize = 0
         while id < layout.Memory.MAX_CPUS {
             active[id] = 0
+            again[id] = false
             loadedIn[id] = null
+            switching[id] = 0
+            tags[id].state = Tags.UNSEEN
+            tags[id].next = 0
+            tags[id].marks = 0
+            tags[id].drops = 0
+            tags[id].kept = 0
+            var slot: usize = 0
+            while slot < Tags.MOST {
+                tags[id].slots[slot] = Tag.{ .serial = 0, .stale = 0, .count = 0 }
+                slot += 1
+            }
             id += 1
         }
+        armClaims()
+        nextSerial = 4
+        tagging = Tagging.NOT_YET
+        missed = 0
         self.*.next = cpu.BootInfo.get(layout.Info.FREE_PHYS)
-        self.*.freeList = 0
-        self.*.freeCount = 0
+        self.empty()
         self.*.spanCount = 0
         self.*.outside = 0
         self.*.archiveStart = 0
@@ -168,6 +289,26 @@ pub const Frames = struct {
         self.*.holders = unsafe { @ptrFromInt([*]u16, layout.Memory.virtual(self.*.next)) }
         Bytes.zeroWords(layout.Memory.virtual(self.*.next), countBytes)
         self.*.next += countBytes
+    }
+
+    // No frame came back yet: the list and every stock empty (at the
+    // start, before another processor runs; a test that lays out the
+    // spans itself begins with this too).
+    pub fn empty(self: *Self) -> void {
+        self.*.list = Spin.free()
+        self.*.batches = 0
+        self.*.listed = 0
+        var id: usize = 0
+        while id < layout.Memory.MAX_CPUS {
+            stocks[id].lock = Spin.free()
+            stocks[id].clean = 0
+            stocks[id].dirty = 0
+            stocks[id].fresh = 0
+            stocks[id].hands = 0
+            id += 1
+        }
+        stocked = 0
+        withKernel = 0
     }
 
     // The Multiboot memory map at `address` (`length` bytes): entries of
@@ -270,16 +411,91 @@ pub const Frames = struct {
     pub fn totalBytes(self: *const Self) -> usize { return self.*.total }
 
     // What has never been handed out (the current span's rest and the
-    // spans after it) and what came back.
-    pub fn freeBytes(self: *const Self) -> usize {
-        var bytes = self.*.freeCount * Page.SIZE
+    // spans after it) and what came back: the list's frames and every
+    // stock's, read under the list's lock. A batch moves between a stock
+    // and the list under both locks, so it is never in neither; frames in
+    // a processor's hand count as taken. With nothing running the figure
+    // is exact.
+    pub fn freeBytes(self: *Self) -> usize {
+        self.*.list.take()
+        var bytes = self.elsewhereThanSpans() * Page.SIZE
         if self.*.span < self.*.spanCount && self.*.next < self.*.spans[self.*.span].end { bytes += self.*.spans[self.*.span].end - self.*.next }
         var k = self.*.span + 1
         while k < self.*.spanCount {
             bytes += self.*.spans[k].end - self.*.spans[k].start
             k += 1
         }
+        self.*.list.leave()
         return bytes
+    }
+
+    // How many frames came back and are free: the list's and the stocks',
+    // but what a stock took off the spans and never handed out.
+    pub fn freeFrames(self: *Self) -> usize {
+        self.*.list.take()
+        var count = self.elsewhereThanSpans()
+        const most = @atomicLoad(usize, &stocked, monotonic)
+        var k: usize = 0
+        while k < most {
+            count -= @atomicLoad(usize, &stocks[k].fresh, monotonic)
+            k += 1
+        }
+        self.*.list.leave()
+        return count
+    }
+
+    // Every frame that came back and is free told to `each`, one by one:
+    // how many. For an audit made while nothing else takes or gives a
+    // frame (a test's: it holds the kernel and no processor has a hand,
+    // which handsStill says).
+    pub fn walkFree(self: *Self, each: fn(frame: usize) -> void) -> usize {
+        var count: usize = 0
+        self.*.list.take()
+        var head = self.*.batches
+        while head != 0 {
+            const batch = words(head)
+            each(head)
+            var k: usize = 0
+            while k < batch[1] {
+                each(batch[2 + k])
+                k += 1
+            }
+            count += batch[1] + 1
+            head = batch[0]
+        }
+        self.*.list.leave()
+        const most = @atomicLoad(usize, &stocked, monotonic)
+        var id: usize = 0
+        while id < most {
+            const s = &stocks[id]
+            s.*.lock.take()
+            var k = s.*.fresh
+            while k < s.*.dirty {
+                each(s.*.dirtyFrames[k])
+                k += 1
+            }
+            count += s.*.dirty - s.*.fresh
+            k = 0
+            while k < s.*.clean {
+                each(s.*.cleanFrames[k])
+                k += 1
+            }
+            count += s.*.clean
+            s.*.lock.leave()
+            id += 1
+        }
+        return count
+    }
+
+    fn elsewhereThanSpans(self: *const Self) -> usize {
+        var count = self.*.listed
+        const most = @atomicLoad(usize, &stocked, monotonic)
+        var k: usize = 0
+        while k < most {
+            count += @atomicLoad(usize, &stocks[k].clean, monotonic) + @atomicLoad(usize, &stocks[k].dirty, monotonic)
+            k += 1
+        }
+        return count
     }
 
     // `next` into the next span when its own is used up; false when
@@ -293,18 +509,196 @@ pub const Frames = struct {
         return true
     }
 
-    // A zeroed frame's physical address; 0 when memory is out.
+    // ---- the stocks and the list (each function says which lock its
+    // caller holds) ----
+
+    fn words(frame: usize) -> [*]usize { return unsafe { @ptrFromInt([*]usize, layout.Memory.virtual(frame)) } }
+
+    // The stock `s`, which is empty of frames as they came, takes a batch
+    // off the list, or the next frames of the spans (so that they are
+    // taken from the lowest up, as before the stocks); nothing when
+    // there is neither. S is held; L is taken here. The stock's count is
+    // written under L and its frames after it: nobody reads them without
+    // S, and the count is what free memory is told by.
+    fn refill(self: *Self, s: *Stock) -> void {
+        self.*.list.take()
+        const head = self.*.batches
+        if head != 0 {
+            const batch = words(head)
+            const others = batch[1]
+            self.*.batches = batch[0]
+            self.*.listed -= others + 1
+            @atomicStore(usize, &s.*.dirty, others + 1, monotonic)
+            self.*.list.leave()
+            var k: usize = 0
+            while k < others {
+                s.*.dirtyFrames[k] = batch[2 + k]
+                k += 1
+            }
+            s.*.dirtyFrames[others] = head
+            return
+        }
+        var count: usize = 0
+        var first: usize = 0
+        if self.advance() {
+            count = (self.*.spans[self.*.span].end - self.*.next) / Page.SIZE
+            if count > BATCH { count = BATCH }
+            first = self.*.next
+            self.*.next += count * Page.SIZE
+            @atomicStore(usize, &s.*.fresh, count, monotonic)
+            @atomicStore(usize, &s.*.dirty, count, monotonic)
+        }
+        self.*.list.leave()
+        var k: usize = 0
+        while k < count {
+            s.*.dirtyFrames[k] = first + (count - 1 - k) * Page.SIZE
+            k += 1
+        }
+    }
+
+    // The stock `s`, which is full, gives the BATCH frames that came last
+    // to the list. S is held; L is taken here, after the batch was
+    // written into its first frame.
+    fn giveBatch(self: *Self, s: *Stock) -> void {
+        const head = s.*.dirtyFrames[Stock.DIRTY - 1]
+        const batch = words(head)
+        var k: usize = 0
+        while k < BATCH - 1 {
+            batch[2 + k] = s.*.dirtyFrames[Stock.DIRTY - BATCH + k]
+            k += 1
+        }
+        batch[1] = BATCH - 1
+        self.*.list.take()
+        batch[0] = self.*.batches
+        self.*.batches = head
+        self.*.listed += BATCH
+        @atomicStore(usize, &s.*.dirty, Stock.DIRTY - BATCH, monotonic)
+        self.*.list.leave()
+    }
+
+    // A frame of `s` as it came, the one that came last (0: none). S is
+    // held.
+    fn popDirty(s: *Stock) -> usize {
+        const n = s.*.dirty
+        if n == 0 { return 0 }
+        const frame = s.*.dirtyFrames[n - 1]
+        @atomicStore(usize, &s.*.dirty, n - 1, monotonic)
+        if s.*.fresh >= n { @atomicStore(usize, &s.*.fresh, n - 1, monotonic) }
+        return frame
+    }
+
+    fn popClean(s: *Stock) -> usize {
+        const n = s.*.clean
+        if n == 0 { return 0 }
+        const frame = s.*.cleanFrames[n - 1]
+        @atomicStore(usize, &s.*.clean, n - 1, monotonic)
+        return frame
+    }
+
+    // `frame`, free, into `s`. S is held.
+    fn put(self: *Self, s: *Stock, frame: usize) -> void {
+        if s.*.dirty == Stock.DIRTY { self.giveBatch(s) }
+        const n = s.*.dirty
+        s.*.dirtyFrames[n] = frame
+        @atomicStore(usize, &s.*.dirty, n + 1, monotonic)
+    }
+
+    // The sum of the processors' counts of hands, and in `odd` whether
+    // one of them has a hand now.
+    fn handsNow(odd: *bool) -> usize {
+        const most = @atomicLoad(usize, &stocked, monotonic)
+        var sum: usize = 0
+        var k: usize = 0
+        while k < most {
+            const count = @atomicLoad(usize, &stocks[k].hands, seq_cst)
+            if count & 1 != 0 { odd.* = true }
+            sum +%= count
+            k += 1
+        }
+        return sum
+    }
+
+    // The sum of the hands' counts, for a look at the frames or at a
+    // space's tables that is made beside faults without the kernel's lock
+    // (a test's audit: what it counted is exact where this said the same
+    // before and after, since each count only grows); NO_SUM while a
+    // processor has a hand.
+    pub const NO_SUM: usize = 0xFFFFFFFFFFFFFFFF
+    pub fn handsStill(self: *const Self) -> usize {
+        var odd = false
+        const sum = handsNow(&odd)
+        return if odd { NO_SUM } else { sum }
+    }
+
+    // A frame for a processor whose own stock, the list and the spans
+    // gave none: out of any stock, a cleared one too; 0 when memory is
+    // out. That is an answer with a price (a program's fault that gets it
+    // ends the program), so it is given only after a look at the list and
+    // at every stock during which no processor had frames in its hand and
+    // none took or gave back a hand: the counts only grow, so a sum that
+    // stayed, with no count odd, is every count as it was. While one has
+    // a hand the look is made again, the flushes asked of this processor
+    // answered: a processor with a hand waits for a stock's lock and the
+    // list's and for nothing else, so it is done soon. No lock is held
+    // between the looks, and one stock's at a time in them.
+    fn elsewhere(self: *Self) -> usize {
+        while true {
+            var odd = false
+            const before = handsNow(&odd)
+            const most = @atomicLoad(usize, &stocked, monotonic)
+            var k: usize = 0
+            while k < most {
+                const s = &stocks[k]
+                s.*.lock.take()
+                // (The first stock asks the list and the spans once more:
+                // a batch may have come back since the caller looked.)
+                if k == 0 && s.*.dirty == 0 { self.refill(s) }
+                var frame = popDirty(s)
+                if frame == 0 { frame = popClean(s) }
+                s.*.lock.leave()
+                if frame != 0 { return frame }
+                k += 1
+            }
+            var after = false
+            if !odd && handsNow(&after) == before && !after { return 0 }
+            flushes.attend()
+            cpu.Cpu.relax()
+        }
+        return 0
+    }
+
+    // A frame as it came, for the kernel's holder: out of its
+    // processor's stock (filled from the list when empty), a cleared one
+    // when there is no other, else from wherever one is (elsewhere); 0
+    // when memory is out.
+    fn take(self: *Self) -> usize {
+        const s = stockOf(withKernel)
+        s.*.lock.take()
+        if s.*.dirty == 0 { self.refill(s) }
+        var frame = popDirty(s)
+        if frame == 0 { frame = popClean(s) }
+        s.*.lock.leave()
+        return if frame != 0 { frame } else { self.elsewhere() }
+    }
+
+    // A zeroed frame's physical address; 0 when memory is out. (One of
+    // the stock's cleared frames when it has one: those are zero
+    // already.)
     pub fn allocate(self: *Self) -> usize {
-        var frame: usize = 0
-        if self.*.freeList != 0 {
-            frame = self.*.freeList
-            self.*.freeList = Bytes.read64(Bytes.pointer(layout.Memory.virtual(frame)), 0)
-            self.*.freeCount -= 1
-        } else if self.advance() {
-            frame = self.*.next
-            self.*.next += Page.SIZE
-        } else {
-            return 0
+        const s = stockOf(withKernel)
+        s.*.lock.take()
+        var frame = popClean(s)
+        if frame != 0 {
+            s.*.lock.leave()
+            self.*.holders[frame / Page.SIZE] = 1
+            return frame
+        }
+        if s.*.dirty == 0 { self.refill(s) }
+        frame = popDirty(s)
+        s.*.lock.leave()
+        if frame == 0 {
+            frame = self.elsewhere()
+            if frame == 0 { return 0 }
         }
         Bytes.zeroWords(layout.Memory.virtual(frame), Page.SIZE)
         self.*.holders[frame / Page.SIZE] = 1
@@ -314,39 +708,94 @@ pub const Frames = struct {
     // A frame as allocate gives it but with its bytes as they were: for
     // the kernel's own records, each written before it is read (a region
     // table's directory and leaves, regions.mlx), never for a frame a
-    // program or a device sees. 0 when memory is out. (allocate's body
-    // again, not a call from it: a page fault takes allocate, and its
-    // cost stays what it was.)
+    // program or a device sees. 0 when memory is out.
     pub fn allocateUnzeroed(self: *Self) -> usize {
-        var frame: usize = 0
-        if self.*.freeList != 0 {
-            frame = self.*.freeList
-            self.*.freeList = Bytes.read64(Bytes.pointer(layout.Memory.virtual(frame)), 0)
-            self.*.freeCount -= 1
-        } else if self.advance() {
-            frame = self.*.next
-            self.*.next += Page.SIZE
-        } else {
-            return 0
-        }
-        self.*.holders[frame / Page.SIZE] = 1
+        const frame = self.take()
+        if frame != 0 { self.*.holders[frame / Page.SIZE] = 1 }
         return frame
     }
 
-    // `count` frames one after the other (for a device that wants them
-    // so), zeroed: the first one's address; 0 when there are not that
-    // many left in one piece.
-    pub fn allocateContiguous(self: *Self, count: usize) -> usize {
-        if !self.advance() { return 0 }
-        // (In one span: the next one when the rest of this is too short,
-        // the rest left as it is; a device asks early, from a big span.)
-        if self.*.spans[self.*.span].end - self.*.next < count * Page.SIZE {
-            if self.*.span + 1 >= self.*.spanCount || self.*.spans[self.*.span + 1].end - self.*.spans[self.*.span + 1].start < count * Page.SIZE { return 0 }
-            self.*.span += 1
-            self.*.next = self.*.spans[self.*.span].start
+    // ---- a processor's hand: frames for a page fault it makes without
+    // the kernel's lock (faults.mlx) ----
+
+    // Up to `want` cleared frames for processor `id`, this one, into
+    // `into`: how many. They are held by nobody yet (`hold` says so for
+    // each that goes into a table); what is left goes back with handGive,
+    // which every handTake is followed by, also one that got none.
+    // Cleared here, under no lock, what the stock had not cleared. Only
+    // the processor's own stock, the list and the spans are asked: with
+    // too few the fault is made with the kernel's lock, whose allocate
+    // looks everywhere.
+    pub fn handTake(self: *Self, id: usize, into: [*]usize, want: usize) -> usize {
+        const s = stockOf(id)
+        // (A locked instruction: whoever looks for the last frame reads
+        // the count after it, or found the frames before.)
+        _ = @atomicRmw(usize, &s.*.hands, add, 1, seq_cst)
+        s.*.lock.take()
+        var got: usize = 0
+        while got < want {
+            const frame = popClean(s)
+            if frame == 0 { break }
+            into[got] = frame
+            got += 1
         }
-        const first = self.*.next
-        self.*.next += count * Page.SIZE
+        const cleared = got
+        while got < want {
+            if s.*.dirty == 0 { self.refill(s) }
+            const frame = popDirty(s)
+            if frame == 0 { break }
+            into[got] = frame
+            got += 1
+        }
+        s.*.lock.leave()
+        var k = cleared
+        while k < got {
+            Bytes.zeroWords(layout.Memory.virtual(into[k]), Page.SIZE)
+            k += 1
+        }
+        return got
+    }
+
+    // The `count` frames of `from` that the hand of processor `id` did
+    // not use, cleared still and in no table, back into its stock; and
+    // the hand is over.
+    pub fn handGive(self: *Self, id: usize, from: [*]const usize, count: usize) -> void {
+        const s = stockOf(id)
+        if count != 0 {
+            s.*.lock.take()
+            var k: usize = 0
+            while k < count {
+                const n = s.*.clean
+                if n < Stock.CLEAN {
+                    s.*.cleanFrames[n] = from[k]
+                    @atomicStore(usize, &s.*.clean, n + 1, monotonic)
+                } else {
+                    self.put(s, from[k])
+                }
+                k += 1
+            }
+            s.*.lock.leave()
+        }
+        _ = @atomicRmw(usize, &s.*.hands, add, 1, seq_cst)
+    }
+
+    // A frame of a hand is held once (it goes into a table), or by
+    // nobody again (another processor's entry was there first, and the
+    // frame, which nobody saw, stays in the hand).
+    pub fn hold(self: *Self, frame: usize, held: bool) -> void { self.*.holders[frame / Page.SIZE] = if held { 1 } else { 0 } }
+
+    // `count` frames one after the other (for a device that wants them
+    // so, and a connection's rings), zeroed: the first one's address; 0
+    // when there are not that many in one piece. From the memory never
+    // handed out while it has a piece that long, else from what came
+    // back.
+    pub fn allocateContiguous(self: *Self, count: usize) -> usize {
+        if count == 0 { return 0 }
+        self.*.list.take()
+        var first = self.runFresh(count)
+        if first == 0 { first = self.runBack(count) }
+        self.*.list.leave()
+        if first == 0 { return 0 }
         var k: usize = 0
         while k < count {
             Bytes.zeroWords(layout.Memory.virtual(first + k * Page.SIZE), Page.SIZE)
@@ -354,6 +803,111 @@ pub const Frames = struct {
             k += 1
         }
         return first
+    }
+
+    // `count` frames in one piece off the spans (0: none that long). In
+    // one span: the next one when the rest of this is too short, the rest
+    // left as it is; a device asks early, from a big span. L is held.
+    fn runFresh(self: *Self, count: usize) -> usize {
+        if !self.advance() { return 0 }
+        if self.*.spans[self.*.span].end - self.*.next < count * Page.SIZE {
+            if self.*.span + 1 >= self.*.spanCount || self.*.spans[self.*.span + 1].end - self.*.spans[self.*.span + 1].start < count * Page.SIZE { return 0 }
+            self.*.span += 1
+            self.*.next = self.*.spans[self.*.span].start
+        }
+        const first = self.*.next
+        self.*.next += count * Page.SIZE
+        return first
+    }
+
+    // `count` frames in one piece out of the list, the lowest there are
+    // (0: none; what lies in the processors' stocks is not looked at).
+    // Without this a machine whose memory had been used up once had no
+    // piece for a connection's rings ever after, though nearly all of it
+    // was free again. It walks the whole list and every frame's count of
+    // holders, some milliseconds a GiB, and is the last thing tried. L is
+    // held, and the kernel; a frame of the list is nobody's, so nobody
+    // else reads or writes its count of holders meanwhile (a fault
+    // without the kernel's lock writes those of its own hand).
+    fn runBack(self: *Self, count: usize) -> usize {
+        if self.*.listed < count { return 0 }
+        const holders = self.*.holders
+        var head = self.*.batches
+        while head != 0 {
+            const batch = words(head)
+            holders[head / Page.SIZE] = LISTED
+            var k: usize = 0
+            while k < batch[1] {
+                holders[batch[2 + k] / Page.SIZE] = LISTED
+                k += 1
+            }
+            head = batch[0]
+        }
+        const all = self.*.end / Page.SIZE
+        var first: usize = 0
+        var length: usize = 0
+        var at: usize = 0
+        while at < all {
+            if holders[at] == LISTED {
+                holders[at] = 0
+                if first == 0 {
+                    length += 1
+                    if length == count { first = (at + 1 - count) * Page.SIZE }
+                }
+            } else {
+                length = 0
+            }
+            at += 1
+        }
+        if first != 0 { self.takeOffList(first, first + count * Page.SIZE) }
+        return first
+    }
+
+    // The frames from `from` to `to`, all of them of the list, taken off
+    // it: each batch keeps the others, under the last of them when its
+    // own first frame goes. L is held.
+    fn takeOffList(self: *Self, from: usize, to: usize) -> void {
+        var left = (to - from) / Page.SIZE
+        self.*.listed -= left
+        var before: usize = 0
+        var head = self.*.batches
+        while head != 0 && left > 0 {
+            const batch = words(head)
+            const next = batch[0]
+            const others = batch[1]
+            var kept: usize = 0
+            var k: usize = 0
+            while k < others {
+                const frame = batch[2 + k]
+                if frame < from || frame >= to {
+                    batch[2 + kept] = frame
+                    kept += 1
+                }
+                k += 1
+            }
+            left -= others - kept
+            batch[1] = kept
+            var now = head
+            if head >= from && head < to {
+                left -= 1
+                now = 0
+                if kept > 0 {
+                    now = batch[2 + kept - 1]
+                    const moved = words(now)
+                    moved[0] = next
+                    moved[1] = kept - 1
+                    k = 0
+                    while k < kept - 1 {
+                        moved[2 + k] = batch[2 + k]
+                        k += 1
+                    }
+                }
+                const place = if now != 0 { now } else { next }
+                if before == 0 { self.*.batches = place } else { words(before)[0] = place }
+            }
+            if now != 0 { before = now }
+            head = next
+        }
     }
 
     // A frame of RAM that was never handed out (a page of the boot
@@ -366,7 +920,8 @@ pub const Frames = struct {
         return true
     }
 
-    // A holder lets the frame go; it is free when it was the last.
+    // A holder lets the frame go; it is free when it was the last, and
+    // joins the stock of the processor that has the kernel.
     pub fn free(self: *Self, frame: usize) -> void {
         const at = frame / Page.SIZE
         if self.*.holders[at] > 1 {
@@ -374,10 +929,35 @@ pub const Frames = struct {
             return
         }
         self.*.holders[at] = 0
-        Bytes.write64(Bytes.pointer(layout.Memory.virtual(frame)), 0, self.*.freeList)
-        self.*.freeList = frame
-        self.*.freeCount += 1
+        const s = stockOf(withKernel)
+        s.*.lock.take()
+        self.put(s, frame)
+        s.*.lock.leave()
     }
+
+    // The same for many frames in one go (a range of pages unmapped, a
+    // space freed): the stock is taken once (`freeing`), each frame let
+    // go into it (`freeInto`), and given back (`freed`), where `free`
+    // took and gave the lock for every frame, two atomic writes each.
+    // Between the two the caller frees by freeInto alone and waits for
+    // nothing.
+    pub fn freeing(self: *Self) -> *Stock {
+        const s = stockOf(withKernel)
+        s.*.lock.take()
+        return s
+    }
+
+    pub fn freeInto(self: *Self, s: *Stock, frame: usize) -> void {
+        const at = frame / Page.SIZE
+        if self.*.holders[at] > 1 {
+            self.*.holders[at] -= 1
+            return
+        }
+        self.*.holders[at] = 0
+        self.put(s, frame)
+    }
+
+    pub fn freed(self: *Self, s: *Stock) -> void { s.*.lock.leave() }
 }
 
 // A device's memory (a controller's registers, the framebuffer) in the
@@ -431,8 +1011,18 @@ pub const Device = struct {
         if now == wanted { return }
         Bytes.write64(entries, slot * 8, wanted)
         // (An entry that was there may be in this processor's translation
-        // cache.)
-        if now & Page.PRESENT != 0 { cpu.Cpu.invalidatePage(address) }
+        // cache, and in any processor's under a tag of any space: the
+        // kernel's half is every space's. Another processor's under the
+        // tables it runs with now is not asked for: a present entry
+        // becomes another only while the kernel starts, before the others
+        // load the first space, or at its end, when they have stopped:
+        // the drivers map their registers as they find their devices, and
+        // what ACPI's tables name is mapped when they are read. A driver
+        // that did so later would have to ask them.)
+        if now & Page.PRESENT != 0 {
+            cpu.Cpu.invalidatePage(address)
+            staleEverywhere()
+        }
     }
 
     // Maps [physical, physical + bytes) with `caching`: where `physical`
@@ -482,33 +1072,467 @@ var frames: Frames = undefined // (per run)
 // until made): a branch whose copy of a mapping of it cannot hold it once
 // more leaves that page out, taken from the object at its first touch.
 pub var objectZero: usize = 0 // (per run)
-// The space each processor has loaded (its root; 0: unknown, the boot
-// tables), for Space.activate.
+// The serial number of the next space made (Space.serial; 0 names none,
+// and Space.BOOT_SERIAL the boot tables).
+var nextSerial: usize = undefined // (per run)
+// The space each processor has loaded, by its serial number
+// (Space.serial; 0: unknown), for Space.activate. Each processor writes
+// its own alone: a number is never given twice, so one that names a space
+// that is gone matches no other.
 var active: [layout.Memory.MAX_CPUS]usize = undefined // (per run)
+// Whether a processor loads its tables anew at its next activation, also
+// when they are the space's already (forgetActive).
+var again: [layout.Memory.MAX_CPUS]bool = undefined // (per run)
 // The loaded set each processor is in: that of the space it loaded last
 // (a process's Process.loaded; null: none, the boot tables or nothing
-// yet), for Space.activate.
+// yet), for Space.activate. (Each processor writes its own of these two,
+// with the kernel or without it.)
 var loadedIn: [layout.Memory.MAX_CPUS]?*processors.Mask = undefined // (per run)
+// How often each processor began, and ended, a load or a leave of a space
+// without the kernel (Space.load, leave): odd while it is in one, and in
+// two sets or in one it has not loaded yet, for a few instructions (or
+// for as long as a machine under this one lets it stand there). The
+// kernel's audit of the sets says nothing about it then
+// (Scheduler.loadedSets).
+var switching: [layout.Memory.MAX_CPUS]usize = undefined // (per run)
+
+// The space nobody begins to use without the kernel while its holder
+// changes it: the address of its loaded set (0: none is barred,
+// EVERY_SPACE: every one is). A change looks at the set before it writes
+// an entry (Process.elsewhere): with no other processor in it, what the
+// change drops is free at once and nobody is asked. A processor that
+// switches to a thread without the kernel could come into the set between
+// that look and the write, keep the old translation and use the frame that
+// is another's by then. So whoever looks bars the space first, until the
+// kernel is let go, and who comes in looks at the bar after it is in the
+// set (Space.load): one of the two sees the other.
+const EVERY_SPACE: usize = 1
+var barred: usize = 0
+
+// The space with the loaded set `set` barred, before that is looked at:
+// for the processor that has the kernel.
+pub fn bar(set: *const processors.Mask) -> void {
+    const now = @atomicLoad(usize, &barred, monotonic)
+    if now == @intFromPtr(set) || now == EVERY_SPACE { return }
+    _ = @atomicRmw(usize, &barred, xchg, if now == 0 { @intFromPtr(set) } else { EVERY_SPACE }, seq_cst)
+}
+
+// No space is, as the kernel is let go; and none is claimed (`claim`,
+// below).
+pub fn unbar() -> void {
+    if @atomicLoad(usize, &barred, monotonic) != 0 { @atomicStore(usize, &barred, 0, release) }
+    if @atomicLoad(usize, &claim_word.space, monotonic) != 0 { @atomicStore(usize, &claim_word.space, 0, release) }
+}
+
+// ---- The claim and the marks: a page fault made without the kernel's
+// one lock against a change of the space made with it
+// (docs/internals/threads/FAULTS.md, 4.1; faults.mlx makes the faults).
+//
+// A processor that makes a fault without the lock sets its *mark* to the
+// space (the address of its loaded set) by a locked instruction, and
+// reads `claimed` after it: where that names the space, or every space,
+// it takes its mark away, having written nothing, and makes the fault
+// with the lock. Else, until it takes the mark away, it reads the
+// space's regions, bounds and tables, and writes entries that are all
+// zero, by compare-exchange, and nothing else.
+//
+// The kernel's holder *claims* a space before it writes anything of it
+// (a region, a bound, an entry, a table, a count), and before it reads
+// an entry it then writes by: it names the space in `claimed` by a
+// locked instruction and reads the marks after it, and waits until no
+// other processor's mark names the space. One of the two sees the other:
+// the fault finds the claim, or the claim waits for the fault's last
+// write. The claim ends where the bar does, when the kernel is let go
+// (unbar); a hold that let the kernel go in its middle claims again.
+//
+// It is a word of its own and not the bar: the bar also turns away a
+// processor that only switches to a thread of the space, and with a
+// claim at every page the kernel makes for a call those switches would
+// all take the kernel's lock.
+//
+// Who writes without a claim: the builder of a space no thread runs in
+// yet; and what lets a complete change go (Space.reapRange, finishBreak),
+// which writes only entries that are held or there, where a fault
+// without the lock writes only entries that are all zero.
+//
+// The claim's wait ends: a marked processor has its interrupts off,
+// waits for nothing and takes no lock until it takes its mark away. It
+// answers the flushes asked of this processor meanwhile, as every wait
+// with the interrupts off does. One thing can leave a mark for good, a
+// fault of the kernel's own in the marked stretch: that processor ends
+// the system (smp.stopAllBut says so here, `ending`), and a holder that
+// waits for its mark stops with it.
+const Claim = struct {
+    // (A line of its own: every processor that makes a fault reads the
+    // word, and nothing else should take the line from them.)
+    before: [8]usize
+    space: usize
+    after: [7]usize
+}
+
+var claim_word: Claim = Claim.{ .before = [8]usize{ 0, 0, 0, 0, 0, 0, 0, 0 }, .space = 0, .after = [7]usize{ 0, 0, 0, 0, 0, 0, 0 } }
+
+const Mark = struct {
+    // The loaded set of the space the processor makes a fault in without
+    // the kernel's lock; 0: none.
+    space: usize
+    // How often it began such a fault, and ended one: odd while it is in
+    // one. (The kernel's audit: with the count even, and the same before
+    // and after, the mark is 0.)
+    faults: usize
+    rest: [6]usize
+}
+
+var marks: [layout.Memory.MAX_CPUS]Mark = undefined // (per run)
+// The processor that ends the system, and one: 0 while none does.
+pub var ending: usize = 0
+// Whether the functions that write a space look whether it was claimed
+// (the tests' kernel: a writer that forgot its claim is a failed test
+// there, where it would be a rare wrong page on a machine), and how many
+// did not find it so.
+pub var claimsChecked: bool = false
+var forgotten: usize = 0
+
+// No claim and no mark (at the start, before another processor runs).
+pub fn armClaims() -> void {
+    @atomicStore(usize, &claim_word.space, 0, release)
+    var id: usize = 0
+    while id < layout.Memory.MAX_CPUS {
+        marks[id].space = 0
+        marks[id].faults = 0
+        id += 1
+    }
+    ending = 0
+    forgotten = 0
+}
+
+// The space with the loaded set `set` claimed by the kernel's holder,
+// before it writes anything of it. Nothing when this hold claimed it
+// before and no other since: the word has kept faults out of it from
+// then on. In every other case it waits for the marks, also when the
+// word said every space already (a hold that claimed two other spaces
+// has not waited for this one's).
+pub fn claim(set: *const processors.Mask) -> void {
+    const now = @atomicLoad(usize, &claim_word.space, monotonic)
+    if now == @intFromPtr(set) { return }
+    // (A locked instruction, then the marks. Where the word says every
+    // space, the one that made it so was this hold's, before.)
+    if now != EVERY_SPACE { _ = @atomicRmw(usize, &claim_word.space, xchg, if now == 0 { @intFromPtr(set) } else { EVERY_SPACE }, seq_cst) }
+    // The processors of the set, read after the word was written: one
+    // that makes a fault in the space is in its set since before its
+    // mark, and one that comes into the set later marks later still, and
+    // finds the claim.
+    // (Its four words read one by one, not in a loop, and this
+    // processor's own bit taken out: for a process that runs on this
+    // processor alone, which most do, no bit is left and nothing is
+    // looked for. A loop over the words was 115 instructions of every
+    // call that changes a space for that answer; this is 69.)
+    if comptime processors.WORDS != 4 { @compileError("memory.claim reads a loaded set's four words one by one") }
+    const me = withKernel
+    var seen: [processors.WORDS]usize = undefined
+    seen[0] = @atomicLoad(usize, &set.*.words[0], seq_cst)
+    seen[1] = @atomicLoad(usize, &set.*.words[1], seq_cst)
+    seen[2] = @atomicLoad(usize, &set.*.words[2], seq_cst)
+    seen[3] = @atomicLoad(usize, &set.*.words[3], seq_cst)
+    seen[me / 64] &= ~(@intCast(usize, 1) << @intCast(u6, me % 64))
+    if seen[0] | seen[1] | seen[2] | seen[3] == 0 { return }
+    var w: usize = 0
+    while w < processors.WORDS {
+        var word = seen[w]
+        while word != 0 {
+            const id = w * 64 + processors.lowest(word)
+            word &= word - 1
+            if @atomicLoad(usize, &marks[id].space, seq_cst) == @intFromPtr(set) { awaitMark(id, @intFromPtr(set), me) }
+        }
+        w += 1
+    }
+}
+
+fn awaitMark(id: usize, set: usize, me: usize) -> void {
+    while @atomicLoad(usize, &marks[id].space, seq_cst) == set {
+        flushes.attend()
+        const ends = @atomicLoad(usize, &ending, monotonic)
+        if ends != 0 && ends != me + 1 {
+            cpu.Cpu.stop()
+            while true {}
+        }
+        cpu.Cpu.relax()
+    }
+}
+
+// Whether a space is claimed now (by the kernel's holder, who asks).
+pub fn claimedNow() -> bool { return @atomicLoad(usize, &claim_word.space, monotonic) != 0 }
+
+// Processor `id`, this one, begins a fault in the space with the loaded
+// set `set` without the kernel's lock: its mark set, then the claim
+// read. False, with the mark taken away again, where the space is
+// claimed: the fault is made with the lock.
+pub fn markFor(id: usize, set: *const processors.Mask) -> bool {
+    const m = &marks[id]
+    @atomicStore(usize, &m.*.faults, m.*.faults +% 1, release)
+    _ = @atomicRmw(usize, &m.*.space, xchg, @intFromPtr(set), seq_cst)
+    const now = @atomicLoad(usize, &claim_word.space, seq_cst)
+    if now == 0 || (now != @intFromPtr(set) && now != EVERY_SPACE) { return true }
+    unmark(id)
+    return false
+}
+
+// Its last write to the space is made.
+pub fn unmark(id: usize) -> void {
+    const m = &marks[id]
+    @atomicStore(usize, &m.*.space, 0, release)
+    @atomicStore(usize, &m.*.faults, m.*.faults +% 1, release)
+}
+
+// Whether processor `id` has a mark it should not have (the kernel's
+// audit): one outside a fault, or one that names a space the processor
+// has not loaded. Its count of faults is read before and after: what was
+// seen while the count moved says nothing.
+pub fn markWrong(id: usize) -> bool {
+    const before = @atomicLoad(usize, &marks[id].faults, seq_cst)
+    const mark = @atomicLoad(usize, &marks[id].space, seq_cst)
+    if mark == 0 { return false }
+    const inside = unsafe { @ptrFromInt(*const processors.Mask, mark) }.has(id)
+    if @atomicLoad(usize, &marks[id].faults, seq_cst) != before { return false }
+    return before & 1 == 0 || !inside
+}
+
+// How many writers of a space did not find it claimed (claimsChecked).
+pub fn forgottenClaims() -> usize { return forgotten }
+
+// Processor `id`'s loaded set (null: none), for the kernel's audit.
+pub fn loadedSet(id: usize) -> ?*processors.Mask { return @atomicLoad(?*processors.Mask, &loadedIn[id], acquire) }
+
+// The count of its switches (`switching`).
+pub fn switchesOf(id: usize) -> usize { return @atomicLoad(usize, &switching[id], seq_cst) }
+
+fn switches(id: usize) -> void { @atomicStore(usize, &switching[id], switching[id] + 1, release) }
 
 pub fn allFrames() -> *Frames { return &frames }
 
-// Processor `id` counts no space as loaded: its next activation writes
-// CR3 (the scheduler, for a process that ran on another processor). The
-// loaded sets stay as they are: until that write the processor still
-// has the space's translations.
+// Processor `id` writes CR3 at its next activation, whatever it has
+// loaded (the scheduler, for a thread that ran on another processor). The
+// loaded sets, and what it has loaded, stay as they are: until that write
+// the processor still has the space's translations.
 pub fn forgetActive(id: usize) -> void {
-    if id < layout.Memory.MAX_CPUS { active[id] = 0 }
+    if id < layout.Memory.MAX_CPUS { again[id] = true }
+}
+
+// The space processor `id` has loaded, by its serial number.
+pub fn activeOf(id: usize) -> usize { return active[id] }
+
+// ---- Tagged translations (PCID; docs/internals/threads/SMART-THREADS.md,
+// step 27 (3)). Off unless the settings say otherwise (smp.mlx's
+// lookAtTags), and on a processor whose CPUID has no PCID.
+//
+// A processor that keeps tags gives each of the last spaces it ran a slot
+// and a tag of its own, and loads such a space again without dropping
+// what it kept of it. So a processor that left a space may still hold
+// translations of it, which the loaded set does not say. The space's
+// holders do (Space.HOLDERS: every processor that ever loaded it under a
+// tag), and both sides keep one order:
+//
+// - a change has its entries written, then marks the space's tag stale on
+//   every holder (Space.mark), and only then reads the loaded set, with a
+//   locked instruction between the two (smp.noteFlush);
+// - a load enters the loaded set, then the holders, then takes the mark
+//   (a locked instruction), then writes CR3, dropping the tag's
+//   translations when it was marked, and answers no flush in between
+//   (interrupts are off, and it takes no lock); it leaves the set it was
+//   in only then.
+//
+// So a change finds the processor in the set and waits for its answer, or
+// the processor finds the mark. A slot names its space by the serial
+// number: the slot of a space that is gone matches no other, whose root
+// frame may be the same, and the end of a space sends nothing.
+//
+// The kernel holds this to itself: a space counts its changes, a slot
+// keeps the count as of its last drop, and a load that is about to keep
+// a tag's translations compares the two. Where they differ a mark was
+// missed: the translations are dropped, the tags are given up for good
+// (nothing that rests on the marks is to be trusted), and the kernel says
+// "a stale tag" once (smp.sayStaleTag).
+const Tag = struct {
+    // The space (its serial number); 0: the slot has none.
+    serial: usize
+    // Whether a change was made since the tag's translations were last
+    // dropped: written by the processor that changes the space.
+    stale: usize
+    // The space's count of changes as of that drop, and of the changes
+    // this processor made itself since, with the space loaded.
+    count: usize
+}
+
+const Tags = struct {
+    // How many spaces' translations a processor keeps: a slot's tag is
+    // its number and one. (Tag 0 is every load's on a processor without
+    // tags, and the boot tables' on one with them; whoever loads it drops
+    // what is under it.)
+    pub const MOST: usize = 6
+    // What the processor is: not looked at yet; one that keeps tags; one
+    // that cannot.
+    pub const UNSEEN: usize = 0
+    pub const KEEPS: usize = 1
+    pub const PLAIN: usize = 2
+
+    state: usize
+    // The slot given away next.
+    next: usize
+    // How many marks this processor set, how many loads dropped a tag's
+    // translations for a mark, and how many kept them (system_info).
+    marks: usize
+    drops: usize
+    kept: usize
+    slots: [MOST]Tag
+    // (Four cache lines each, and one between two processors' slots
+    // wherever the array starts.)
+    rest: [9]usize
+}
+
+var tags: [layout.Memory.MAX_CPUS]Tags = undefined // (per run)
+// Whether the processors are to keep tags. It goes one way: a tag whose
+// space was changed while nobody marked it is never to be believed again.
+const Tagging = struct {
+    pub const NOT_YET: usize = 0
+    pub const ON: usize = 1
+    pub const OVER: usize = 2
+}
+var tagging: usize = undefined // (per run)
+// A load found a tag that a change had not marked: 1 to be said, 2 said.
+var missed: usize = undefined // (per run)
+
+// The tags on from here (each processor takes them up at the next space
+// it loads, when its CPUID has them), and off for good.
+pub fn startTags() -> void { _ = @cmpxchgStrong(usize, &tagging, Tagging.NOT_YET, Tagging.ON, seq_cst, monotonic) }
+pub fn endTags() -> void { _ = @cmpxchgStrong(usize, &tagging, Tagging.ON, Tagging.OVER, seq_cst, monotonic) }
+
+pub fn tagsOn() -> bool { return @atomicLoad(usize, &tagging, monotonic) == Tagging.ON }
+pub fn tagsOver() -> bool { return @atomicLoad(usize, &tagging, monotonic) == Tagging.OVER }
+
+// Whether a missed mark was found that nobody was told of (it is told
+// now).
+pub fn missedMark() -> bool {
+    if @atomicLoad(usize, &missed, monotonic) != 1 { return false }
+    missed = 2
+    return true
+}
+
+// Every tag of every processor stale (an entry of the kernel's half that
+// was there became another).
+fn staleEverywhere() -> void {
+    if !tagsOn() { return }
+    var id: usize = 0
+    while id < layout.Memory.MAX_CPUS {
+        var k: usize = 0
+        while k < Tags.MOST {
+            @atomicStore(usize, &tags[id].slots[k].stale, 1, release)
+            k += 1
+        }
+        id += 1
+    }
+}
+
+// What the tags did since the boot, all processors' (system_info): how
+// many processors keep them, the marks set, the loads that dropped a
+// tag's translations for one, and those that kept them.
+pub const TagCounts = struct {
+    keep: usize
+    marks: usize
+    drops: usize
+    kept: usize
+}
+
+pub fn tagCounts() -> TagCounts {
+    var all = TagCounts.{ .keep = 0, .marks = 0, .drops = 0, .kept = 0 }
+    var id: usize = 0
+    while id < layout.Memory.MAX_CPUS {
+        const t = &tags[id]
+        if t.*.state == Tags.KEEPS && tagsOn() { all.keep += 1 }
+        all.marks += t.*.marks
+        all.drops += t.*.drops
+        all.kept += t.*.kept
+        id += 1
+    }
+    return all
+}
+
+// What a space maps, by what the page is (Space.holds): bytes each.
+pub const Holds = struct {
+    // Frames of its own, those it shares with a branch until one of the
+    // two writes among them.
+    own: usize
+    // Pages of files (Page.FILE), there once however many map them.
+    file: usize
+    // Memory objects' pages (Page.SHARED).
+    object: usize
+    // A device's (Page.DEVICE: the framebuffer), no memory at all.
+    device: usize
 }
 
 // An address space: its PML4 (physical), the kernel's half (entry 256 of
 // the boot tables) in it. The lower half is the program's.
+//
+// How much it maps is counted where an entry is written, not by a walk
+// over its tables: whoever lists the processes holds the kernel, and a
+// walk over the 262,144 entries of a GiB kept it for a sixth of a
+// millisecond a process. The counts are in the PML4 itself, in entries of
+// the kernel's half that nothing is mapped through (from COUNTS on, by
+// kindOf), as bytes: a multiple of the page's size has no present bit, so
+// the processor passes them over. Only entries that are present count: a
+// held one has left its count when it was held.
+//
+// The space's serial number is there too, and for the tags (above) the
+// count of its changes and its holders: words with no present bit, as
+// the counts are.
 pub const Space = struct {
     root: usize
+
+    // (Eight words, whatever kindOf answers.)
+    const COUNTS: usize = 257
+    // The space's serial number: even, never given twice.
+    const SERIAL: usize = 265
+    // How often the space was changed (mark): two a change, one before
+    // its marks are set and one after, each CHANGE; so UNDER_WAY is set
+    // while they are being set.
+    const CHANGES: usize = 266
+    const CHANGE: usize = 2
+    const UNDER_WAY: usize = 2
+    // The processors that may hold translations of the space under a tag:
+    // HOLDERS_EACH of them a word, from its bit 1 on. A processor enters
+    // when it loads the space under a tag and never leaves (a slot of its
+    // that was given to another space since is not found, and nothing is
+    // marked): it would have to write to a space that may be gone.
+    const HOLDERS: usize = 267
+    const HOLDERS_EACH: usize = 32
+    const HOLDER_WORDS: usize = layout.Memory.MAX_CPUS / HOLDERS_EACH
+    // The boot tables' serial number (they have no word of their own).
+    const BOOT_SERIAL: usize = 2
+
+    // What of the counts a present entry is in: 0 the space's own, 1 a
+    // memory object's, 2 a device's, 4 a file's.
+    fn kindOf(value: usize) -> usize { return ((value >> 10) & 3) | ((value >> 53) & 4) }
+
+    // Entry `was` of the space became `now` (either may be none, or held).
+    pub fn changed(self: Self, was: usize, now: usize) -> void {
+        const top = entries(self.root)
+        if was & Page.PRESENT != 0 { top[COUNTS + kindOf(was)] -= Page.SIZE }
+        if now & Page.PRESENT != 0 { top[COUNTS + kindOf(now)] += Page.SIZE }
+    }
+
+    // What the space maps now.
+    pub fn holds(self: Self) -> Holds {
+        if self.root == 0 { return Holds.{ .own = 0, .file = 0, .object = 0, .device = 0 } }
+        const top = entries(self.root)
+        return Holds.{ .own = top[COUNTS], .object = top[COUNTS + 1], .device = top[COUNTS + 2], .file = top[COUNTS + 4] }
+    }
 
     // A new space; its root is 0 when memory is out.
     pub fn create() -> Space {
         const root = frames.allocate()
-        if root != 0 { entries(root)[256] = entries(layout.Memory.BLOB + layout.Blob.PML4)[256] }
+        if root != 0 {
+            entries(root)[256] = entries(layout.Memory.BLOB + layout.Blob.PML4)[256]
+            entries(root)[SERIAL] = @atomicRmw(usize, &nextSerial, add, 2, monotonic)
+        }
         return Space.{ .root = root }
     }
 
@@ -518,37 +1542,248 @@ pub const Space = struct {
 
     pub fn isValid(self: Self) -> bool { return self.root != 0 }
 
+    // What names the space for good: its serial number (0: no space).
+    pub fn serial(self: Self) -> usize {
+        if self.root == 0 { return 0 }
+        if self.root == layout.Memory.BLOB + layout.Blob.PML4 { return BOOT_SERIAL }
+        return entries(self.root)[SERIAL]
+    }
+
     // The processor uses this space from now on (nothing to do when it
     // does already: writing CR3 drops every TLB entry, and a process
     // that goes on after a system call or a tick is in its space still).
     // `set` is the space's loaded set (its process's Process.loaded; null
-    // for the boot tables): the processors whose CR3 is this space. This
-    // is the one function that writes CR3 (Space.flush writes the same
-    // root again), so it keeps the sets: the processor leaves the set it
-    // was in and joins `set`. With no PCID a CR3 write drops every user
-    // translation, so a processor in a set may hold translations of that
-    // space, and one in none holds none (SMART-RUNTIME.md 1.7). The
+    // for the boot tables): the processors whose CR3 is this space. The
     // argument is not optional, so no caller can leave the sets behind.
-    // Whether the processor is all `set` holds now: true where nothing
-    // changed (the space was loaded already) or `set` has no other (or is
-    // none); false where it loaded the tables and another processor is in
-    // `set` too, which is right for a process whose threads run there and
-    // wrong for one with a single thread (Process.checkLoaded).
-    pub fn activate(self: Self, set: ?*processors.Mask) -> bool {
+    // For a processor that has the kernel (`load` is for one that has
+    // not); interrupts are off from here to the end of `swap`, whose
+    // order is what the changes of the space go by. The address of the
+    // set the processor left; 0 where it left none: the process of that
+    // one may wait for its processors to leave (Scheduler.quitSpace).
+    pub fn activate(self: Self, set: ?*processors.Mask) -> usize {
         const id = cpu.Cpu.id()
         if id >= layout.Memory.MAX_CPUS {
             unsafe { cpu.Cpu.usePageTables(self.root) }
-            return true
+            return 0
         }
-        if active[id] == self.root { return true }
-        active[id] = self.root
-        const alone = processors.Mask.move(loadedIn[id], set, id)
-        loadedIn[id] = set
-        unsafe { cpu.Cpu.usePageTables(self.root) }
-        return alone
+        const mine = self.serial()
+        if active[id] == mine && !again[id] { return 0 }
+        if set != null && @intFromPtr(set.?) != setOf(id) { _ = set.?.enter(id) }
+        return self.swap(set, mine, id)
+    }
+
+    // The same for processor `id` without the kernel, which switches to a
+    // thread of the space's process: BARRED, and nothing is loaded, where
+    // the kernel's holder changes the space right now (`bar`): then the
+    // thread waits for the kernel (scheduler.mlx).
+    pub const BARRED: usize = 1
+
+    pub fn load(self: Self, set: *processors.Mask, id: usize) -> usize {
+        const mine = self.serial()
+        if active[id] == mine && !again[id] { return 0 }
+        switches(id)
+        if @intFromPtr(set) != setOf(id) {
+            _ = set.enter(id)
+            // (A locked instruction, then the look: `bar`.)
+            const now = @atomicLoad(usize, &barred, seq_cst)
+            if now != 0 && (now == @intFromPtr(set) || now == EVERY_SPACE) {
+                // (Its tables were not read: nothing of it is kept.)
+                _ = set.quit(id)
+                switches(id)
+                return BARRED
+            }
+        }
+        const left = self.swap(set, mine, id)
+        switches(id)
+        return left
+    }
+
+    // Processor `id` leaves the space it is in, for the boot tables: the
+    // set it left (0: it was in none).
+    pub fn leave(id: usize) -> usize {
+        if active[id] == BOOT_SERIAL { return 0 }
+        switches(id)
+        const left = boot().swap(null, BOOT_SERIAL, id)
+        switches(id)
+        return left
+    }
+
+    fn setOf(id: usize) -> usize { return if loadedIn[id] == null { 0 } else { @intFromPtr(loadedIn[id].?) } }
+
+    // The tables loaded by processor `id`, which is in `set` already, and
+    // the set it was in left. This is the one function that writes CR3
+    // with another space (Space.flush and a flush's answer write what it
+    // holds again), with the kernel or without it, and it has one order:
+    //
+    // 1. the processor is in `set` (enter, a locked instruction: from here
+    //    on every change of the space finds it there);
+    // 2. CR3 is written (loadTables: after it takes the marks a change
+    //    left where translations are kept under a tag);
+    // 3. it leaves the set it was in (quit, a locked instruction: the last
+    //    step).
+    //
+    // 1 before 2: a change of the space entered that does not find the
+    // processor in the set wrote its entries, and set its marks, before
+    // the processor was in it (noteFlush has a full fence between), so the
+    // load sees both. 2 before 3: whoever finds the processor out of the
+    // set it left knows that CR3 names other tables: it walks the tables
+    // of that space no more, so they may be freed with the space
+    // (Scheduler.settle), and what it still has of it is under a tag that
+    // the space's holders say (`kept`), or, without tags, nothing: a CR3
+    // write drops every translation of a program's then (SMART-RUNTIME.md
+    // 1.7). No flush is answered in between (interrupts are off, and no
+    // lock is waited for): an answer goes by the space that is loaded, and
+    // between 1 and 2 that is still the one before.
+    fn swap(self: Self, set: ?*processors.Mask, mine: usize, id: usize) -> usize {
+        const left = setOf(id)
+        const joined = if set == null { 0 } else { @intFromPtr(set.?) }
+        @atomicStore(?*processors.Mask, &loadedIn[id], set, release)
+        // (Read after the set was entered: loadTables.)
+        if @atomicLoad(usize, &tagging, monotonic) == Tagging.NOT_YET {
+            unsafe { cpu.Cpu.usePageTables(self.root) }
+        } else {
+            self.loadTables(mine, id)
+        }
+        active[id] = mine
+        again[id] = false
+        // (The same set where a process goes on in another space:
+        // process_replace.)
+        if left == 0 || left == joined { return 0 }
+        _ = unsafe { @ptrFromInt(*processors.Mask, left) }.quit(id)
+        return left
+    }
+
+    // CR3 written with the space (`mine`: its serial number) by processor
+    // `id`, which has entered the loaded set: under the tag it has for
+    // the space, whose translations stay unless a change marked them;
+    // else under a slot given to it now, dropped; without tags, or for
+    // the boot tables, under tag 0, dropped.
+    //
+    // Whether the tags are on is read after the set was entered, and by a
+    // change before it reads the set: a processor that keeps translations
+    // here as they are given up is in the set by then, and is asked.
+    fn loadTables(self: Self, mine: usize, id: usize) -> void {
+        const t = &tags[id]
+        const on = tagsOn()
+        if on && t.*.state == Tags.UNSEEN { t.*.state = if cpu.Cpu.useTags() { Tags.KEEPS } else { Tags.PLAIN } }
+        if !on || t.*.state != Tags.KEEPS || mine == BOOT_SERIAL {
+            unsafe { cpu.Cpu.usePageTables(self.root) }
+            return
+        }
+        const top = entries(self.root)
+        const bit = @intCast(usize, 2) << @intCast(u6, id % HOLDERS_EACH)
+        if @atomicLoad(usize, &top[HOLDERS + id / HOLDERS_EACH], monotonic) & bit == 0 { _ = @atomicRmw(usize, &top[HOLDERS + id / HOLDERS_EACH], or, bit, seq_cst) }
+        var k: usize = 0
+        while k < Tags.MOST && t.*.slots[k].serial != mine { k += 1 }
+        const known = k < Tags.MOST
+        if !known {
+            k = t.*.next
+            t.*.next = (k + 1) % Tags.MOST
+        }
+        const slot = &t.*.slots[k]
+        // (The count before the mark: a change counts, marks, and counts
+        // again, so one whose count is seen here whole has its mark set.)
+        const before = @atomicLoad(usize, &top[CHANGES], acquire)
+        if !known { @atomicStore(usize, &slot.*.serial, mine, release) }
+        const marked = @atomicRmw(usize, &slot.*.stale, xchg, 0, seq_cst) != 0
+        if known && !marked && before & UNDER_WAY == 0 {
+            if slot.*.count == before {
+                t.*.kept += 1
+                unsafe { cpu.Cpu.usePageTables(self.root | (k + 1) | cpu.Cpu.KEEP) }
+                return
+            }
+            _ = @cmpxchgStrong(usize, &missed, 0, 1, seq_cst, monotonic)
+            endTags()
+        }
+        if known { t.*.drops += 1 }
+        // The changes counted by now had their entries written before the
+        // CR3 write below; one that is setting its marks ends as the
+        // count rounded up. (A later one's mark comes after the exchange
+        // above and stays for the next load.)
+        slot.*.count = (@atomicLoad(usize, &top[CHANGES], acquire) + CHANGE) & ~UNDER_WAY
+        unsafe { cpu.Cpu.usePageTables(self.root | (k + 1)) }
+    }
+
+    // Whether a tag may hold translations of the space that a change made
+    // by this processor does not reach by itself: another processor's, or
+    // this one's own while it has another space loaded. (What it has
+    // loaded it forgets page by page, or whole: invalidatePage, flush.)
+    pub fn kept(self: Self) -> bool {
+        if !tagsOn() { return false }
+        const id = cpu.Cpu.id()
+        const top = entries(self.root)
+        var w: usize = 0
+        while w < HOLDER_WORDS {
+            var word = @atomicLoad(usize, &top[HOLDERS + w], acquire)
+            if id / HOLDERS_EACH == w && active[id] == self.serial() { word &= ~(@intCast(usize, 2) << @intCast(u6, id % HOLDERS_EACH)) }
+            if word != 0 { return true }
+            w += 1
+        }
+        return false
+    }
+
+    // The space was changed (its entries are written, with a locked
+    // instruction after them): its tag is marked stale on every processor
+    // that holds it, in the loaded set or not; this one's only where it
+    // has another space loaded, else it dropped the pages itself. The
+    // caller reads the loaded set after this: the last count is a locked
+    // instruction. One change of a space at a time (whoever changes its
+    // entries holds what guards them).
+    pub fn mark(self: Self) -> void {
+        if !tagsOn() { return }
+        const id = cpu.Cpu.id()
+        const mine = self.serial()
+        const top = entries(self.root)
+        _ = @atomicRmw(usize, &top[CHANGES], add, CHANGE, seq_cst)
+        var w: usize = 0
+        while w < HOLDER_WORDS {
+            var word = @atomicLoad(usize, &top[HOLDERS + w], acquire) >> 1
+            while word != 0 {
+                const holder = w * HOLDERS_EACH + processors.lowest(word)
+                word &= word - 1
+                var k: usize = 0
+                while k < Tags.MOST {
+                    const slot = &tags[holder].slots[k]
+                    if @atomicLoad(usize, &slot.*.serial, acquire) == mine {
+                        if holder == id && active[id] == mine {
+                            slot.*.count += 2 * CHANGE
+                        } else {
+                            @atomicStore(usize, &slot.*.stale, 1, release)
+                            tags[id].marks += 1
+                        }
+                    }
+                    k += 1
+                }
+            }
+            w += 1
+        }
+        _ = @atomicRmw(usize, &top[CHANGES], add, CHANGE, seq_cst)
     }
 
     fn entries(table: usize) -> [*]usize { return unsafe { @ptrFromInt([*]usize, layout.Memory.virtual(table)) } }
+
+    // The space is about to be written by the kernel's holder: where the
+    // tests' kernel looks (claimsChecked), a space is claimed, or no
+    // other processor has this one loaded (its builder's, before a thread
+    // runs in it; a process with one thread on this processor claims
+    // all the same, which this cannot see: it finds a claim forgotten
+    // where it matters, not everywhere). A space knows its root and not
+    // its loaded set, so "a space is claimed" is all it can ask. Who
+    // writes a region or the break's end with no function between that
+    // claims for itself asks the same through its process
+    // (Process.mmapAt, brk).
+    pub fn written(self: Self) -> void {
+        if !claimsChecked || claimedNow() { return }
+        const mine = self.serial()
+        var id: usize = 0
+        while id < layout.Memory.MAX_CPUS {
+            if id != withKernel && active[id] == mine {
+                forgotten += 1
+                return
+            }
+            id += 1
+        }
+    }
 
     // The table `index` of `table` points to, made when `create`; 0 when
     // there is none.
@@ -561,43 +1796,6 @@ pub const Space = struct {
             slots[index] = fresh | Page.PRESENT | Page.WRITABLE | Page.USER
         }
         return slots[index] & Page.ADDRESS
-    }
-
-    // How many pages of the user's half are mapped to frames of the
-    // space's own (a device's pages, the framebuffer, not counted): what a
-    // process holds in memory, for process_list. Shared pages count in
-    // every space that maps them.
-    pub fn residentPages(self: Self) -> usize {
-        if self.root == 0 { return 0 }
-        var count: usize = 0
-        const top = entries(self.root)
-        var a: usize = 0
-        while a < 256 {
-            if top[a] & Page.PRESENT != 0 {
-                const pdpt = entries(top[a] & Page.ADDRESS)
-                var b: usize = 0
-                while b < 512 {
-                    if pdpt[b] & Page.PRESENT != 0 && pdpt[b] & 0x80 == 0 {
-                        const pd = entries(pdpt[b] & Page.ADDRESS)
-                        var c: usize = 0
-                        while c < 512 {
-                            if pd[c] & Page.PRESENT != 0 && pd[c] & 0x80 == 0 {
-                                const pt = entries(pd[c] & Page.ADDRESS)
-                                var d: usize = 0
-                                while d < 512 {
-                                    if pt[d] & Page.PRESENT != 0 && pt[d] & Page.DEVICE == 0 { count += 1 }
-                                    d += 1
-                                }
-                            }
-                            c += 1
-                        }
-                    }
-                    b += 1
-                }
-            }
-            a += 1
-        }
-        return count
     }
 
     // The page table entry of `address`; null without the tables (made
@@ -615,14 +1813,107 @@ pub const Space = struct {
     // Maps the page at `address` to `frame` with `flags`; false when
     // memory for a table is out.
     pub fn map(self: Self, address: usize, frame: usize, flags: usize) -> bool {
+        if claimsChecked { self.written() }
         const slot = self.entry(address, true)
         if slot == null { return false }
         // (Never over a held entry, whose frame outlives a change that
         // is not complete: who may meet one looks first, Process.fault
         // at the page and at each page it makes around it, prepare and
-        // prepareRead. A test here was every fault's, sixteen times.)
-        slot.?.* = (frame & Page.ADDRESS) | flags | Page.PRESENT
+        // prepareRead; and a place the kernel gives has none, place. A
+        // test here was every fault's, sixteen times.)
+        const now = (frame & Page.ADDRESS) | flags | Page.PRESENT
+        const was = slot.?.*
+        slot.?.* = now
+        // (changed, written out: a fault maps up to sixteen pages.)
+        const top: [*]usize = unsafe { @ptrFromInt([*]usize, layout.Memory.KERNEL_VIRTUAL + self.root) }
+        if was & Page.PRESENT != 0 { top[COUNTS + (((was >> 10) & 3) | ((was >> 53) & 4))] -= Page.SIZE }
+        top[COUNTS + (((now >> 10) & 3) | ((now >> 53) & 4))] += Page.SIZE
         return true
+    }
+
+    // makeUnlocked's answer when the page is there already and allows the
+    // access (another processor made it).
+    pub const THERE: usize = 0xFFFFFFFFFFFFFFFF
+
+    // A page fault at `address` made without the kernel's lock, by a
+    // processor whose mark names this space (markFor, above: nobody
+    // changes the space meanwhile, but other processors make faults in
+    // it the same way). The page and the ones after it, `most` at most,
+    // up to `end` and to the end of the page's table, are made of the
+    // cleared frames in `hand` (`left` of them, taken from its end: what
+    // is used is the space's and held once, what is not stays the
+    // hand's), the tables above them too where they are not there.
+    //
+    // Every entry is written by a compare-exchange from all zero, and no
+    // other way: an entry that is there, held for a change or just
+    // written by another processor's fault is left as it is. The first
+    // page decides: how many pages were made (at least one); THERE when
+    // it is there already and allows the access (`write`: a write); 0
+    // when this is not to be decided here (an entry that is held or does
+    // not allow the access, a large page, no frame left): the fault is
+    // made with the kernel's lock then, and what was made of tables
+    // stays, as tables do.
+    //
+    // A frame is said to be held before it is written into an entry and
+    // taken back when another's entry was there first: whoever reads the
+    // entry (with a claim, after this processor's mark is gone) finds
+    // its holder counted.
+    pub fn makeUnlocked(self: Self, address: usize, end: usize, most: usize, write: bool, hand: [*]const usize, left: *usize) -> usize {
+        const view = layout.Memory.KERNEL_VIRTUAL
+        const flags = Page.PRESENT | Page.WRITABLE | Page.USER
+        const large: usize = 0x80
+        var table = self.root
+        var shift: u6 = 39
+        while shift > 12 {
+            const slot = &(unsafe { @ptrFromInt([*]usize, view + table) })[(address >> shift) & 511]
+            var e = @atomicLoad(usize, slot, seq_cst)
+            if e == 0 {
+                if left.* == 0 { return 0 }
+                const fresh = hand[left.* - 1]
+                frames.hold(fresh, true)
+                const got = @cmpxchgStrong(usize, slot, 0, fresh | flags, seq_cst, seq_cst)
+                if got.0 {
+                    left.* -= 1
+                    e = fresh | flags
+                } else {
+                    frames.hold(fresh, false)
+                    e = got.1
+                }
+            }
+            if e & Page.PRESENT == 0 || e & large != 0 { return 0 }
+            table = e & Page.ADDRESS
+            shift -= 9
+        }
+        const pt: [*]usize = unsafe { @ptrFromInt([*]usize, view + table) }
+        var index = (address >> 12) & 511
+        var page = Page.down(address)
+        var made: usize = 0
+        while made < most && page < end && index < 512 {
+            var e = @atomicLoad(usize, &pt[index], seq_cst)
+            if e == 0 {
+                if left.* == 0 { break }
+                const fresh = hand[left.* - 1]
+                frames.hold(fresh, true)
+                const got = @cmpxchgStrong(usize, &pt[index], 0, fresh | flags, seq_cst, seq_cst)
+                if got.0 {
+                    left.* -= 1
+                    made += 1
+                    page += Page.SIZE
+                    index += 1
+                    continue
+                }
+                frames.hold(fresh, false)
+                e = got.1
+            }
+            // (An entry that is not zero: the first page's says what the
+            // fault is; behind it the run ends.)
+            if made == 0 && e & Page.PRESENT != 0 && e & Page.USER != 0 && (!write || e & Page.WRITABLE != 0) { return THERE }
+            break
+        }
+        // (The space's own pages: Space.changed's count, which other
+        // processors add to at the same time.)
+        if made != 0 { _ = @atomicRmw(usize, &(unsafe { @ptrFromInt([*]usize, view + self.root) })[COUNTS], add, made * Page.SIZE, seq_cst) }
+        return made
     }
 
     // The page table entry of the page at `address` as it is (its frame
@@ -713,6 +2004,18 @@ pub const Space = struct {
         return to
     }
 
+    // In `table` (tableOrGap's answer), the first page from `from` below
+    // `to` that is there; `to` when none is.
+    pub fn firstThere(table: usize, from: usize, to: usize) -> usize {
+        const pt: [*]const usize = unsafe { @ptrFromInt([*]const usize, table) }
+        var page = from
+        while page < to {
+            if pt[(page >> 12) & 511] & Page.PRESENT != 0 { return page }
+            page += Page.SIZE
+        }
+        return to
+    }
+
     // The frame the page at `address` is mapped to; 0 when none.
     pub fn translate(self: Self, address: usize) -> usize {
         const slot = self.entry(address, false)
@@ -763,8 +2066,10 @@ pub const Space = struct {
     // caller then has the processor forget it, or all of the space's:
     // flush).
     pub fn drop(self: Self, address: usize, hold: bool, change: usize) -> bool {
+        if claimsChecked { self.written() }
         const slot = self.entry(address, false)
         if slot == null || slot.?.* & Page.PRESENT == 0 { return false }
+        self.changed(slot.?.*, 0)
         if hold {
             slot.?.* = Page.hold(slot.?.*, change)
             return true
@@ -787,12 +2092,17 @@ pub const Space = struct {
     // the kernel's, and an entry of a large page (none in a program's
     // half) is passed over, not read as a table.
     pub fn dropRange(self: Self, from: usize, to: usize, hold: bool, change: usize) -> bool {
+        if claimsChecked { self.written() }
         const view = layout.Memory.KERNEL_VIRTUAL
         const top: [*]usize = unsafe { @ptrFromInt([*]usize, view + self.root) }
         const half: usize = @intCast(usize, 256) << 39
         const large: usize = 0x80
         var any = false
         var address = from
+        // (The frames go into the processor's stock in one take of its
+        // lock: Frames.freeing.)
+        var stock: ?*Stock = null
+        if !hold { stock = frames.freeing() }
         while address < to && address < half {
             const e3 = top[(address >> 39) & 511]
             if e3 & Page.PRESENT == 0 {
@@ -814,16 +2124,18 @@ pub const Space = struct {
             const pt: [*]usize = unsafe { @ptrFromInt([*]usize, view + (e1 & Page.ADDRESS)) }
             const slot = &pt[(address >> 12) & 511]
             if slot.* & Page.PRESENT != 0 {
+                top[COUNTS + (((slot.* >> 10) & 3) | ((slot.* >> 53) & 4))] -= Page.SIZE
                 if hold {
                     slot.* = Page.hold(slot.*, change)
                 } else {
-                    if slot.* & Page.DEVICE == 0 { frames.free(slot.* & Page.ADDRESS) }
+                    if slot.* & Page.DEVICE == 0 { frames.freeInto(stock.?, slot.* & Page.ADDRESS) }
                     slot.* = 0
                 }
                 any = true
             }
             address += Page.SIZE
         }
+        if stock != null { frames.freed(stock.?) }
         return any
     }
 
@@ -837,6 +2149,7 @@ pub const Space = struct {
         const half: usize = @intCast(usize, 256) << 39
         const large: usize = 0x80
         var address = from
+        const stock = frames.freeing()
         while address < to && address < half {
             const e3 = top[(address >> 39) & 511]
             if e3 & Page.PRESENT == 0 {
@@ -858,11 +2171,12 @@ pub const Space = struct {
             const pt: [*]usize = unsafe { @ptrFromInt([*]usize, view + (e1 & Page.ADDRESS)) }
             const slot = &pt[(address >> 12) & 511]
             if Page.held(slot.*) && Page.heldBy(slot.*) == change {
-                if slot.* & Page.DEVICE == 0 { frames.free(slot.* & Page.ADDRESS) }
+                if slot.* & Page.DEVICE == 0 { frames.freeInto(stock, slot.* & Page.ADDRESS) }
                 slot.* = 0
             }
             address += Page.SIZE
         }
+        frames.freed(stock)
     }
 
     // `length` bytes from `from` into the space at `address`, pages made as
@@ -917,6 +2231,7 @@ pub const Space = struct {
     // spaces (the caller makes the processor forget the old mappings);
     // the root is 0 when memory is out (what was made is freed again).
     pub fn clone(self: Self) -> Space {
+        if claimsChecked { self.written() }
         const copy = Space.create()
         if !copy.isValid() { return copy }
         var i: usize = 0
@@ -948,11 +2263,11 @@ pub const Space = struct {
         return copy
     }
 
-    // The TLB dropped on a processor that has this space loaded (after
-    // entries of it were narrowed while it was in use).
+    // The space's translations dropped on this processor when it has it
+    // loaded (after entries of it were narrowed while it was in use).
     pub fn flush(self: Self) -> void {
         const id = cpu.Cpu.id()
-        if id < layout.Memory.MAX_CPUS && active[id] == self.root { unsafe { cpu.Cpu.usePageTables(self.root) } }
+        if id < layout.Memory.MAX_CPUS && active[id] == self.serial() { cpu.Cpu.dropTranslations() }
     }
 
     // The pages of the page table `pt` (mapping from `base` on) shared
@@ -972,7 +2287,7 @@ pub const Space = struct {
             const value = slot.*
             if value & Page.PRESENT != 0 {
                 const frame = value & Page.ADDRESS
-                var flags = value & (Page.SIZE - 1)
+                var flags = value & Page.FLAGS
                 if flags & Page.DEVICE != 0 {
                     // A device's page: the same mapping, no frame to share.
                     if !into.map(base | (l << 12), frame, flags) { return false }
@@ -1003,7 +2318,7 @@ pub const Space = struct {
                     const copy = frames.allocate()
                     if copy == 0 { return false }
                     Bytes.copyWords(layout.Memory.virtual(copy), layout.Memory.virtual(frame), Page.SIZE)
-                    if !into.map(base | (l << 12), copy, flags) {
+                    if !into.map(base | (l << 12), copy, flags & ~Page.FILE) {
                         frames.free(copy)
                         return false
                     }
@@ -1044,21 +2359,26 @@ pub const Space = struct {
     pub fn breakPage(self: Self, address: usize, hold: bool, old: *usize, fresh: *usize) -> usize {
         const slot = self.entry(address, false)
         if slot == null { return BREAK_NONE }
-        return breakAt(slot.?, address, hold, old, fresh)
+        return self.breakAt(slot.?, address, hold, old, fresh)
     }
 
     // The same for the page whose entry is `slot` (slotOf's: a fault has
     // walked the tables once already).
-    pub fn breakAt(slot: *usize, address: usize, hold: bool, old: *usize, fresh: *usize) -> usize {
+    pub fn breakAt(self: Self, slot: *usize, address: usize, hold: bool, old: *usize, fresh: *usize) -> usize {
+        if claimsChecked { self.written() }
         const value = slot.*
         if value & Page.PRESENT == 0 || value & Page.COPY_ON_WRITE == 0 { return BREAK_NONE }
         const frame = value & Page.ADDRESS
         const flags = (value & (Page.SIZE - 1) & ~Page.COPY_ON_WRITE) | Page.WRITABLE
         if frames.holderCount(frame) == 1 {
+            // (A file's page is one of the space's own from here on, as
+            // the copy below is.)
+            if value & Page.FILE != 0 { self.changed(value, flags) }
             slot.* = frame | flags
         } else {
             const copy = frames.allocate()
             if copy == 0 { return BREAK_NONE }
+            if value & Page.FILE != 0 { self.changed(value, flags) }
             Bytes.copyWords(layout.Memory.virtual(copy), layout.Memory.virtual(frame), Page.SIZE)
             if hold {
                 slot.* = copy | (value & (Page.SIZE - 1))
@@ -1088,15 +2408,26 @@ pub const Space = struct {
         cpu.Cpu.invalidatePage(address)
     }
 
-    // Every page and table of the lower half freed, the PML4 too.
+    // Every page and table of the lower half freed, the PML4 too. No
+    // processor has this space loaded: its loaded set is empty, which is
+    // the caller's to know (Scheduler.settle, Process.awaitLeft).
+    //
+    // What a processor that left it may still remember of it: translations,
+    // and the tables above the last level, from which it would go on with a
+    // walk (the paging-structure caches). Without tags neither: the write
+    // of CR3 it left with dropped both. With tags both, but it uses them
+    // only while CR3 has that tag, and a load that keeps what is under a
+    // tag goes by the space's serial number, which no other space ever
+    // has; one that gives the tag to another space drops both kinds first
+    // (loadTables: CR3 without KEEP). So the tables are freed at once, no
+    // processor is asked, and the root's frame may serve a new space.
+    //
+    // This is the one place that frees tables: while a space is in use its
+    // empty ones stay, so that no change of it has to have a remembered
+    // table dropped (an INVLPG would do that too, a page's address the
+    // kernel leaves alone would not).
     pub fn destroy(self: Self) -> void {
-        // (Its root frame may serve a new space: no processor counts it
-        // as in use from here on.)
-        var id: usize = 0
-        while id < layout.Memory.MAX_CPUS {
-            if active[id] == self.root { active[id] = 0 }
-            id += 1
-        }
+        const stock = frames.freeing()
         var i: usize = 0
         while i < 256 {
             const pdpt = next(self.root, i, false)
@@ -1114,21 +2445,22 @@ pub const Space = struct {
                                     const value = entries(pt)[l]
                                     // (A held entry's frame too: no processor
                                     // has the space loaded any more.)
-                                    if value != 0 && value & Page.DEVICE == 0 { frames.free(value & Page.ADDRESS) }
+                                    if value != 0 && value & Page.DEVICE == 0 { frames.freeInto(stock, value & Page.ADDRESS) }
                                     l += 1
                                 }
-                                frames.free(pt)
+                                frames.freeInto(stock, pt)
                             }
                             k += 1
                         }
-                        frames.free(pd)
+                        frames.freeInto(stock, pd)
                     }
                     j += 1
                 }
-                frames.free(pdpt)
+                frames.freeInto(stock, pdpt)
             }
             i += 1
         }
-        frames.free(self.root)
+        frames.freeInto(stock, self.root)
+        frames.freed(stock)
     }
 }

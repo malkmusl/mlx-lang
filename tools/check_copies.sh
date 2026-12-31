@@ -21,7 +21,10 @@
 # `try` after a moved argument), `defer` (a move a `defer` forbids),
 # `bitcast` (`@bitCast` of a non-copyable type outside `unsafe`), `limit`
 # (a function with more non-copyable bindings, or deeper loops, than the
-# rules follow: what they do not follow there is not checked).
+# rules follow: what they do not follow there is not checked), `generic`
+# (a body only an instance gives its types, which handles a value with one
+# owner and was not read: with --raw-boundary=count alone; else such a
+# body is read for each instance, and its places are under their rules).
 # With them the one rule of the memory classes that is a warning for the
 # types that exist (step 16; spec/00-language/threads.xml, SharedPlaces):
 # `atomic` (MLX-W7005, an atomic store, read-modify-write or
@@ -242,8 +245,8 @@ if [[ $except_only -eq 1 ]]; then
     exit 0
 fi
 
-rules="copy drop deinit assign moved loop try defer bitcast limit atomic"
-echo "The ownership rules as warnings (MLX-W6002; `atomic` is MLX-W7005), by program ($total programs, $compiler):"
+rules="copy drop deinit assign moved loop try defer bitcast limit generic atomic"
+echo "The ownership rules as warnings (MLX-W6002; 'atomic' is MLX-W7005), by program ($total programs, $compiler):"
 echo
 awk -F'\t' -v rules="$rules" '
     BEGIN { count = split(rules, rule, " ") }

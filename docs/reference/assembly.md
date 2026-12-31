@@ -397,3 +397,4 @@ reads and writes what the assembler says of it.
 | `tests/922_asm_vector_results_runtime.mlx` | results in several vector registers at once |
 | `tests/923_asm_numbers_runtime.mlx` | the numbers of a text up to the limits of 64 bits |
 | `tests/924_asm_instances_runtime.mlx` | the instances of a generic function, and what a text may lean on around it |
+| `tests/938_webport_pixels_runtime.mlx` | a library written this way: the WebKit port's loops over pixels (`projects/webkit/port/mlx/pixels/x86_64.mlx`), with AVX2, with SSE2 and in plain Mlx, the same bits from all three |

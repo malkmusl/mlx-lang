@@ -1,0 +1,171 @@
+// The short look at the ready queue before a processor idles (docs/
+// internals/threads/SMART-THREADS.md, "A pair of threads").
+//
+// A thread that waits on a word and has a partner that answers at once
+// (a lock handed to and fro, a channel between two threads, a request and
+// its reply) sleeps for a few instructions' time. A processor that goes
+// the whole way into its idle halt for that pays more than the wait was:
+// it leaves the space, takes the kernel for the idle work, halts, and the
+// partner's wake has to send an interrupt that brings a halted processor
+// back, which then loads the space anew. So a processor whose thread
+// sleeps on a word and which finds no other to take stays where it is, in
+// the space, and looks at the ready queue for a moment first (words.mlx's
+// next, Scheduler.looksFor).
+//
+// **How long** follows from what the other way costs, which each
+// processor measures on itself: the counter's cycles from where it set
+// out for the halt to the halt, and from the wake that was sent to it to
+// the thread it took; or, where a thread was ready before it ever
+// halted, the whole way round. A look of that length at most costs no
+// more than the halt it may save would have (the rule of the hired
+// skis). An average of the last ways (an eighth the newest), in
+// nanoseconds, never above MOST: the interrupts are off while it looks,
+// and a way that waited behind the kernel's holder for a millisecond is
+// no measure. Before the first way was measured nothing is looked for.
+//
+// **Whether** follows from how the last looks went (`hope`): a look that
+// found a thread counts two up, one that found none one down, so that a
+// processor looks while at least a third of its looks find something, and
+// stops when they do not: a machine that idles, whose threads sleep until
+// a timer or a key, looks once in SELDOM sleeps and no more.
+//
+// What a look changes for the others is in idlers.mlx (a processor that
+// looks is on its way, like one that was woken) and in Scheduler.looksFor.
+const layout = @import("../layout.mlx")
+const cpu = @import("./cpu.mlx")
+const clock = @import("./clock.mlx")
+
+// The longest look, in nanoseconds.
+pub const MOST: usize = 100000
+// What a look that found a thread adds to a processor's hope, and the
+// most it has: after that many looks in vain it looks no more.
+pub const GAIN: usize = 2
+pub const FULL: usize = 8
+// A processor without hope looks once in so many sleeps.
+pub const SELDOM: usize = 64
+
+// A processor's own. Only `called` is written by another processor, once
+// for each wake out of a halt.
+pub const Look = struct {
+    // What its way into the halt and out of it cost of late, in
+    // nanoseconds (0: none was measured yet).
+    cost: usize
+    hope: usize
+    // The sleeps without a look since the last one.
+    passed: usize
+    // A way to the halt that is measured: whether one is under way, the
+    // counter where the stretch that counts began (0: it halted, and
+    // nothing counts until it is woken), the cycles before that, and the
+    // counter as it last halted.
+    out: bool
+    from: usize
+    spent: usize
+    haltedAt: usize
+    // The counter of the processor that last woke this one, as it did.
+    called: usize
+    // The looks that found a thread, and those that found none.
+    found: usize
+    vain: usize
+    rest: [6]usize
+}
+
+var each: [layout.Memory.MAX_CPUS]Look = undefined // (per run)
+
+// Nothing measured, no hope (at the start, before another processor
+// runs).
+pub fn arm() -> void {
+    var k: usize = 0
+    while k < layout.Memory.MAX_CPUS {
+        each[k] = Look.{ .cost = 0, .hope = 0, .passed = 0, .out = false, .from = 0, .spent = 0, .haltedAt = 0, .called = 0, .found = 0, .vain = 0, .rest = [6]usize{ 0, 0, 0, 0, 0, 0 } }
+        k += 1
+    }
+}
+
+// How long processor `id`, whose thread sleeps, looks at the ready queue
+// before it idles, in nanoseconds (0: it does not look).
+pub fn window(id: usize) -> usize {
+    const l = &each[id]
+    if l.*.cost == 0 { return 0 }
+    if l.*.hope == 0 {
+        l.*.passed += 1
+        if l.*.passed < SELDOM { return 0 }
+        l.*.passed = 0
+    }
+    return l.*.cost
+}
+
+// Processor `id`'s look is over: whether it `found` a thread.
+pub fn went(id: usize, found: bool) -> void {
+    const l = &each[id]
+    if found {
+        l.*.found +%= 1
+        l.*.hope = if l.*.hope + GAIN > FULL { FULL } else { l.*.hope + GAIN }
+    } else {
+        l.*.vain +%= 1
+        if l.*.hope != 0 { l.*.hope -= 1 }
+    }
+}
+
+// Processor `id` sets out for its idle halt with nothing to run, from a
+// call on a word: the way is measured from here.
+pub fn setsOut(id: usize) -> void {
+    const l = &each[id]
+    l.*.out = true
+    l.*.from = cpu.Cpu.timestamp()
+    l.*.spent = 0
+}
+
+// Processor `id` halts: the way there is over.
+pub fn halts(id: usize) -> void {
+    const l = &each[id]
+    if !l.*.out { return }
+    const now = cpu.Cpu.timestamp()
+    if l.*.from != 0 {
+        l.*.spent +%= now -% l.*.from
+        l.*.from = 0
+    }
+    l.*.haltedAt = now
+}
+
+// Processor `id`, which idles, is woken by the caller for a thread (an
+// interrupt is sent next).
+pub fn calls(id: usize) -> void { @atomicStore(usize, &each[id].called, cpu.Cpu.timestamp(), monotonic) }
+
+// Processor `id` has a thread again: the way it set out on is over, and
+// counted. (The wake's counter is another processor's: one that is not
+// between this one's halt and now says nothing. Processors whose counters
+// the firmware set apart measure the way down alone.)
+pub fn back(id: usize) -> void {
+    const l = &each[id]
+    if !l.*.out { return }
+    l.*.out = false
+    const now = cpu.Cpu.timestamp()
+    var cycles = l.*.spent
+    if l.*.from != 0 {
+        cycles +%= now -% l.*.from
+    } else {
+        const called = @atomicLoad(usize, &l.*.called, monotonic)
+        if called >= l.*.haltedAt && called < now { cycles +%= now - called }
+    }
+    var sample = clock.system().nanoseconds(cycles)
+    if sample > MOST { sample = MOST }
+    l.*.cost = if l.*.cost == 0 { sample } else { l.*.cost - l.*.cost / 8 + sample / 8 }
+}
+
+// Processor `id`'s record, for whoever asks (a test sets what was
+// measured).
+pub fn of(id: usize) -> *Look { return &each[id] }
+
+// The looks of all processors that found a thread, and those that found
+// none.
+pub fn counts() -> (usize, usize) {
+    var found: usize = 0
+    var vain: usize = 0
+    var k: usize = 0
+    while k < layout.Memory.MAX_CPUS {
+        found +%= @atomicLoad(usize, &each[k].found, monotonic)
+        vain +%= @atomicLoad(usize, &each[k].vain, monotonic)
+        k += 1
+    }
+    return -> (found, vain)
+}

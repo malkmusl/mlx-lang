@@ -1,0 +1,262 @@
+// What Voyager's two sides say to each other. The window (voyager.mlx) runs
+// std.ui's loop on a Safe Thread of its own; WebCore stays on the process's
+// first thread, where the pilot (pilot.mlx) calls the engine's table. The
+// window's thread calls no C at all (a Safe Thread has no C thread block of
+// its own), so everything between the two is a message in one of these
+// channels or a word in Facts:
+//
+//     window -> pilot     commands (+ their texts)   what the user did, in order
+//     pilot  -> window    news (+ their texts)       what the engine says of its tabs
+//     window -> frames    wants                      "the newest frame into these pixels"
+//     frames -> window    landed                     "it is there; this changed"
+//     window -> input     inputs                     wheel steps, "end the script"
+//
+// frames and input are threads of the engine's (engine.cpp), which wait in
+// libvoyager.so's exports (library.mlx) and never wait for WebCore: a page
+// that computes holds neither the window's frames nor its wheel.
+//
+// A message is a plain value. A text (an address, what the clipboard
+// holds, a title) goes through the channel beside its message's as an owner
+// in the shared heap (std.sync.FrozenSlice): the sender sends the text
+// first, then the message with hasText, and only while both channels have
+// room, so it never waits; the receiver takes a text when a message says
+// that it has one. One sender and one receiver for each pair.
+//
+// Nobody waits for the other side's thread: the window sends only what
+// fits and keeps the rest in its outbox; the pilot says only what fits and
+// says the rest at its next turn. The one wait is the window's for a frame
+// it asked the frames thread for, which is a copy's time.
+//
+// The two wakes are std.task's (an event counter on Linux, a stream of the
+// kernel's own on brixOS): the window's loop waits on its own beside the
+// desktop's connection, the pilot on its own between two turns of WebCore's
+// loop. Any thread raises them.
+const std = @import("std")
+const sync = @import("std.sync")
+const shared = @import("std.shared")
+const wake = @import("std.task.wake")
+
+pub const COMMANDS: usize = 1024
+pub const NEWS: usize = 1024
+pub const TEXTS: usize = 256
+pub const INPUTS: usize = 256
+// What a key types, at most (the rest is cut, as before).
+pub const TYPED: usize = 64
+
+// --- window -> pilot ---------------------------------------------------
+
+pub const OPEN: u32 = 1         // tab = the id the window gave it; text = address (none: empty)
+pub const CLOSE: u32 = 2
+pub const SELECT: u32 = 3
+pub const LOAD: u32 = 4         // text = address; n[0] = the load's number (News URL answers with it)
+pub const RELOAD: u32 = 5
+pub const STOP: u32 = 6
+pub const RESIZE: u32 = 7       // n[0], n[1] = the page's size                      (the last one counts)
+pub const PLACE: u32 = 8        // n[0..8] = the engine's place                      (the last one counts)
+pub const BEGIN: u32 = 9
+pub const POINTER: u32 = 10     // n[0] kind, n[1] x, n[2] y, n[3] button; flags = modifiers (motions: the last one counts)
+pub const KEY: u32 = 11         // n[0] down, n[1] code; flags = modifiers; typed[0..length]
+pub const INSERT: u32 = 12      // text = the clipboard's; n[0] = the first copy the window has not heard of (0: none): what that one or a later one copied is inserted instead
+pub const COPY: u32 = 13        // n[0] = the copy's number; answered by COPIED
+pub const DARK: u32 = 14        // n[0] = the engine's setDark
+pub const SETTINGS: u32 = 15    // text = voyager.conf as the window has it now (none: empty)
+pub const CHOOSE: u32 = 16      // text = the paths, a line each; none: cancelled
+pub const DOWNLOADS_TO: u32 = 17  // text = the folder
+pub const DOWNLOAD: u32 = 18    // n[0] = id, n[1] = action
+
+pub const Command = struct {
+    kind: u32
+    tab: i32
+    n: [8]i32
+    flags: u32
+    length: u32
+    typed: [TYPED]u8
+    hasText: bool
+}
+
+pub fn command(kind: u32, tab: i32) -> Command {
+    return Command.{ .kind = kind, .tab = tab, .n = [8]i32{ 0, 0, 0, 0, 0, 0, 0, 0 }, .flags = 0, .length = 0, .typed = undefined, .hasText = false }
+}
+
+// Whether a command of KIND replaces one of the same kind right before it
+// (never across another: a press between two motions keeps both).
+pub fn replaces(later: *const Command, earlier: *const Command) -> bool {
+    if later.*.kind != earlier.*.kind || later.*.tab != earlier.*.tab { return false }
+    if later.*.kind == RESIZE || later.*.kind == PLACE || later.*.kind == DARK { return true }
+    // (A motion with the same button held and the same modifiers.)
+    return later.*.kind == POINTER && later.*.n[0] == 0 && earlier.*.n[0] == 0 && later.*.n[3] == earlier.*.n[3] && later.*.flags == earlier.*.flags
+}
+
+// --- pilot -> window ---------------------------------------------------
+
+pub const OPENED: u32 = 1       // a tab the engine opened itself; a = shown at once
+pub const TITLE: u32 = 2        // text
+pub const URL: u32 = 3          // text; a = the number of the load that led there (0: the page's own doing)
+pub const LOADING: u32 = 4      // a = 0/1
+pub const DARKNESS: u32 = 5     // a = the engine's forcedDark
+pub const RAISED: u32 = 6
+pub const CHOOSER: u32 = 7      // a = several files; text = what it accepts
+pub const DOWNLOADS: u32 = 8    // a = how many; text = the records (pilot.mlx's putDownload)
+pub const COPIED: u32 = 9       // text = the selection (none: nothing selected); a = the last copy's number it answers
+pub const ENDED: u32 = 10       // the pilot has let the tabs go and leaves
+
+pub const News = struct {
+    kind: u32
+    tab: i32
+    a: i32
+    b: i32
+    hasText: bool
+}
+
+// --- window <-> frames -------------------------------------------------
+
+// The newest frame of TAB's compositor wanted in PIXELS (WIDTH x HEIGHT
+// words, STRIDE a row): one of the window's buffers, which the window
+// leaves alone until the answer. INTACT: these pixels hold what the frames
+// thread last put there for this place (nothing was drawn over the page,
+// the buffers are the same). DARK: the desktop's scheme, for the ground
+// where there is no frame.
+pub const Want = struct {
+    serial: u64
+    pixels: usize
+    width: i32
+    height: i32
+    stride: i32
+    tab: i32
+    intact: u32
+    dark: u32
+}
+
+pub const RECTS: usize = 12
+
+// STATE 1: a frame of the tab's compositor is in the pixels; 0: the ground
+// (no tab, no frame yet). COUNT rectangles of the page changed (x, y,
+// width, height each, from the page's origin); WHOLE: all of it.
+pub const Landed = struct {
+    serial: u64
+    state: u32
+    whole: u32
+    count: u32
+    rects: [RECTS * 4]i32
+}
+
+// --- window -> input ---------------------------------------------------
+
+// This channel and the commands' have no order between them, and a step of
+// the wheel and a press of the pointer have one: what is pressed is what
+// was seen. So each step says how many presses and releases the window sent
+// the page before it, and Facts how many messages came here before a press
+// (engine.cpp's settleWheels and holdForPresses).
+
+pub const WHEEL: u32 = 1        // x, y in the page; dx, dy pixels; screenX, screenY where that is on the screen
+pub const END_SCRIPT: u32 = 2   // the script that runs is ended (the window closes and the page does not answer)
+pub const LEAVE: u32 = 3        // the process ends (the window is closed and the page did not end)
+
+pub const Input = struct {
+    kind: u32
+    tab: i32
+    x: i32
+    y: i32
+    dx: i32
+    dy: i32
+    screenX: i32
+    screenY: i32
+    modifiers: u32
+    presses: u32
+}
+
+// --- what both read without a message -----------------------------------
+
+pub const Facts = struct {
+    // A compositor composed a frame, or the engine has something to show:
+    // set by whoever made it, taken (swap) by the window right before it
+    // asks for the frame.
+    fresh: sync.Atomic(u32)
+    // The window raised the pilot's wake since the pilot last looked.
+    asked: sync.Atomic(u32)
+    // 1: the window is closed, the pilot leaves at its next turn (not a
+    // command: no full channel holds it back); 2: the pilot has let the
+    // engine's threads go, the window's may end.
+    quit: sync.Atomic(u32)
+    // Commands the pilot is done with: applied, or replaced by a later one.
+    // Fewer than the window has sent, and no more of them for a second: the
+    // window's sign that the page does not answer.
+    applied: sync.Atomic(u64)
+    // Messages the window has put into inputs. The engine compares it with
+    // what its input thread is done with before it applies a press.
+    inputsSent: sync.Atomic(u64)
+    // The wakes (std.task.wake's numbers; negative: none).
+    windowWake: isize
+    engineWake: isize
+}
+
+const Commands = sync.Channel(Command)
+const Newses = sync.Channel(News)
+const Texts = sync.Channel(sync.FrozenSlice(u8))
+const Wants = sync.Channel(Want)
+const Landeds = sync.Channel(Landed)
+const Inputs = sync.Channel(Input)
+
+pub const Link = @noncopy(struct) {
+    commands: sync.Shared(Commands)
+    commandTexts: sync.Shared(Texts)
+    news: sync.Shared(Newses)
+    newsTexts: sync.Shared(Texts)
+    wants: sync.Shared(Wants)
+    landed: sync.Shared(Landeds)
+    inputs: sync.Shared(Inputs)
+    facts: sync.Shared(Facts)
+
+    pub fn init() -> !Self {
+        const commands = try sync.Shared(Commands).init(shared.heap, try Commands.init(shared.heap, COMMANDS))
+        const commandTexts = try sync.Shared(Texts).init(shared.heap, try Texts.init(shared.heap, TEXTS))
+        const news = try sync.Shared(Newses).init(shared.heap, try Newses.init(shared.heap, NEWS))
+        const newsTexts = try sync.Shared(Texts).init(shared.heap, try Texts.init(shared.heap, TEXTS))
+        const wants = try sync.Shared(Wants).init(shared.heap, try Wants.init(shared.heap, 1))
+        const landed = try sync.Shared(Landeds).init(shared.heap, try Landeds.init(shared.heap, 2))
+        const inputs = try sync.Shared(Inputs).init(shared.heap, try Inputs.init(shared.heap, INPUTS))
+        const facts = try sync.Shared(Facts).init(shared.heap, Facts.{
+            .fresh = sync.Atomic(u32).init(0),
+            .asked = sync.Atomic(u32).init(0),
+            .quit = sync.Atomic(u32).init(0),
+            .applied = sync.Atomic(u64).init(0),
+            .inputsSent = sync.Atomic(u64).init(0),
+            .windowWake = wake.make(),
+            .engineWake = wake.make(),
+        })
+        return Self.{ .commands = @move(commands), .commandTexts = @move(commandTexts), .news = @move(news), .newsTexts = @move(newsTexts), .wants = @move(wants), .landed = @move(landed), .inputs = @move(inputs), .facts = @move(facts) }
+    }
+
+    // A handle more of the same channels (the other thread's).
+    pub fn clone(self: *const Self) -> Self {
+        return Self.{ .commands = self.*.commands.clone(), .commandTexts = self.*.commandTexts.clone(), .news = self.*.news.clone(), .newsTexts = self.*.newsTexts.clone(), .wants = self.*.wants.clone(), .landed = self.*.landed.clone(), .inputs = self.*.inputs.clone(), .facts = self.*.facts.clone() }
+    }
+
+    // The pilot's wake raised (any thread: the window after a command, the
+    // engine's threads through voyager_wake_engine).
+    pub fn wakeEngine(self: *const Self) -> void {
+        const facts = self.*.facts.get()
+        if facts.*.engineWake >= 0 { wake.raise(facts.*.engineWake) }
+    }
+
+    // The window's wake raised (the pilot after its news, the compositors'
+    // threads through voyager_frame_ready).
+    pub fn wakeWindow(self: *const Self) -> void {
+        const facts = self.*.facts.get()
+        if facts.*.windowWake >= 0 { wake.raise(facts.*.windowWake) }
+    }
+
+    // Whether a command with a text fits now (the window's thread alone
+    // sends them).
+    pub fn commandFits(self: *const Self, withText: bool) -> bool {
+        return self.*.commands.get().length() < COMMANDS && (!withText || self.*.commandTexts.get().length() < TEXTS)
+    }
+
+    // The same for a piece of news (the pilot alone).
+    pub fn newsFits(self: *const Self, withText: bool) -> bool {
+        return self.*.news.get().length() < NEWS && (!withText || self.*.newsTexts.get().length() < TEXTS)
+    }
+}
+
+// The monotonic clock's milliseconds.
+pub fn now() -> u64 { return std.time.monotonicNanoseconds() / 1000000 }

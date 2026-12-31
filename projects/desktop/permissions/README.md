@@ -5,6 +5,8 @@ do something: MLXIPC's permission agent (`projects/desktop/ipc`) and its
 dialog, in Mlx on `std.dbus` and `std.ui.host` (no libc, no GTK). It is
 also what polkit's authentication agent will stand on (below).
 
+![The question whether an app may use the microphone](../../../docs/pictures/tool-permission.png)
+
 ```sh
 mlx4 projects/desktop/permissions/main.mlx -o scope
 scope --ask org.example.Chat audio.record --sandboxed   # the dialog alone

@@ -25,6 +25,7 @@
 
 #include <atomic>
 #include <memory>
+#include <skia/core/SkBitmap.h>
 #include <skia/core/SkColor.h>
 #include <skia/core/SkColorFilter.h>
 #include <skia/core/SkImage.h>
@@ -157,6 +158,11 @@ private:
 // words, STRIDE words a row) changed in place where it would vanish on
 // GROUND; false when it stays as it is.
 bool mlxDarkIcon(uint32_t* pixels, int width, int height, int stride, SkColor ground);
+
+// Where the pixels of an image come from that a file's picture is decoded
+// for when it is asked (MlxPicture.h, which says so at its first): PIXELS
+// gives them, or none for an image that is no such picture.
+void mlxDarkSetPicturePixels(SkBitmap (*pixels)(const SkImage&));
 
 // Everything remembered, forgotten (a page is gone, memory is short).
 void mlxDarkImagesForget();

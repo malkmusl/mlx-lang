@@ -1,0 +1,388 @@
+// Faults without the kernel's one lock, part (4): a frame's count of
+// holders changed from two sides (docs/internals/threads/FAULTS.md,
+// "Frames": the counts).
+//
+// One frame, shared copy on write by two processes after a branch: each
+// one's entry holds it, the count is 2. Two processors, in two spaces, so
+// neither's mark nor claim keeps the other out, and at most one of them
+// has the lock G:
+//
+//   actor 0, P, writes its page (a copy-on-write break): the count read;
+//     at 1 the frame is P's own, in place (the entry gets its write bit,
+//     the count stays); else P copies it, its entry names the copy, and
+//     its hold of the frame is let go.
+//   actor 1, Q, branches (its child's entry holds the frame too: one hold
+//     more), then both end: Q's hold is let go, then the child's.
+//
+// Letting a hold go frees the frame when it was the last.
+//
+// What must hold: a frame is not freed while an entry names it (USED);
+// it is freed once (TWICE); when nobody names it any more it is free
+// (LEAK); and while somebody does, the count is how many do (MISCOUNT: a
+// count too low frees it under the last of them later, one too high
+// never). The rules, each taken away by a variant the model must then
+// fail:
+//   DROP_ATOMIC   a hold is let go by one atomic subtraction, whose
+//                 result says whether it was the last (variant: the count
+//                 read, then written one less)
+//   SHARE_ATOMIC  a hold is added by one atomic step (variant: read, then
+//                 written one more)
+// Why the count P read as 1 stays 1: a hold is added only by a holder
+// (through an entry that names the frame), the one holder left is P's own
+// entry, and that entry is written only under P's space's mark or claim
+// (mark.mlx).
+// Bound: one break, one branch and two ends, every interleaving;
+// sequentially consistent.
+//
+// Exits 13 when every run found what it must, 2 otherwise.
+const bootstrap = @import("../../../../../std/bootstrap/root.mlx")
+const linux = bootstrap.linux
+
+const W: usize = 12
+const ACTORS: usize = 2
+
+const H: usize = 0        // the frame's count of holders
+const FREE: usize = 1     // how often it was freed
+const PE: usize = 2       // P's entry names it: 1 copy on write, 2 its own; 0: the copy
+const QE: usize = 3       // Q's entry names it
+const QC: usize = 4       // the child's
+const PPC: usize = 5
+const QPC: usize = 6
+const PREAD: usize = 7
+const QREAD: usize = 8
+
+const USED: usize = 2
+const TWICE: usize = 3
+const LEAK: usize = 4
+const MISCOUNT: usize = 6
+
+var dropAtomic = true
+var shareAtomic = true
+// How often P found the frame its own in place (a good run's window).
+var met: usize = 0
+
+fn verdict(code: usize) -> []const u8 {
+    if code == 0 { return "nothing" }
+    if code == USED { return "a frame freed that an entry names" }
+    if code == TWICE { return "a frame freed twice" }
+    if code == LEAK { return "a frame nobody names and nobody freed" }
+    if code == MISCOUNT { return "the count is not the holders" }
+    if code == 5 { return "a deadlock" }
+    return "the table full"
+}
+
+fn start(s: *[W]usize) -> void {
+    var k: usize = 0
+    while k < W {
+        s.*[k] = 0
+        k += 1
+    }
+    s.*[H] = 2
+    s.*[PE] = 1
+    s.*[QE] = 1
+}
+
+fn named(s: *[W]usize) -> usize { return (if s.*[PE] != 0 { @intCast(usize, 1) } else { @intCast(usize, 0) }) + s.*[QE] + s.*[QC] }
+
+fn sound(s: *[W]usize) -> usize {
+    if s.*[FREE] > 1 { return TWICE }
+    if s.*[FREE] != 0 && named(s) != 0 { return USED }
+    return MOVED
+}
+
+// One hold let go, in the two steps `first` and `first + 1` of the
+// variant, or in one.
+fn drop(s: *[W]usize, pcAt: usize, readAt: usize, first: usize, after: usize) -> void {
+    const pc = s.*[pcAt]
+    if dropAtomic {
+        s.*[H] -= 1
+        if s.*[H] == 0 { s.*[FREE] += 1 }
+        s.*[pcAt] = after
+    } else if pc == first {
+        s.*[readAt] = s.*[H]
+        s.*[pcAt] = first + 1
+    } else {
+        s.*[H] = s.*[readAt] - 1
+        if s.*[readAt] == 1 { s.*[FREE] += 1 }
+        s.*[pcAt] = after
+    }
+}
+
+fn breaks(s: *[W]usize, alt: usize) -> usize {
+    if alt != 0 { return STAY }
+    const pc = s.*[PPC]
+    if pc == 0 {
+        s.*[PREAD] = s.*[H]
+        s.*[PPC] = 1
+    } else if pc == 1 {
+        if s.*[PREAD] == 1 {
+            met += 1
+            s.*[PE] = 2
+            s.*[PPC] = 20
+        } else {
+            s.*[PE] = 0
+            s.*[PPC] = 2
+        }
+    } else if pc == 2 || pc == 3 {
+        drop(s, PPC, PREAD, 2, 20)
+    } else {
+        return STAY
+    }
+    return sound(s)
+}
+
+fn branches(s: *[W]usize, alt: usize) -> usize {
+    if alt != 0 { return STAY }
+    const pc = s.*[QPC]
+    if pc == 0 {
+        if shareAtomic {
+            s.*[H] += 1
+            s.*[QC] = 1
+            s.*[QPC] = 2
+        } else {
+            s.*[QREAD] = s.*[H]
+            s.*[QPC] = 1
+        }
+    } else if pc == 1 {
+        s.*[H] = s.*[QREAD] + 1
+        s.*[QC] = 1
+        s.*[QPC] = 2
+    } else if pc == 2 || pc == 3 {
+        // (The entry is gone before its hold is.)
+        if pc == 2 { s.*[QE] = 0 }
+        drop(s, QPC, QREAD, 2, 4)
+    } else if pc == 4 || pc == 5 {
+        if pc == 4 { s.*[QC] = 0 }
+        drop(s, QPC, QREAD, 4, 20)
+    } else {
+        return STAY
+    }
+    return sound(s)
+}
+
+fn step(s: *[W]usize, actor: usize, alt: usize) -> usize {
+    if actor == 0 { return breaks(s, alt) }
+    return branches(s, alt)
+}
+
+fn ended(s: *[W]usize) -> usize {
+    if s.*[PPC] != 20 || s.*[QPC] != 20 { return 5 }
+    if named(s) == 0 { return if s.*[FREE] == 0 { LEAK } else { @intCast(usize, 0) } }
+    if s.*[H] != named(s) { return MISCOUNT }
+    return 0
+}
+
+fn configure() -> void {
+    dropAtomic = true
+    shareAtomic = true
+}
+
+pub fn main() -> u8 {
+    var good = true
+    configure()
+    met = 0
+    if !run("every rule", 0) { good = false }
+    say("    (P found the frame its own in place in ")
+    sayNumber(met)
+    say(" steps tried)\n")
+    if met == 0 { good = false }
+    configure()
+    dropAtomic = false
+    if !run("DROP_ATOMIC off", USED) { good = false }
+    configure()
+    shareAtomic = false
+    if !run("SHARE_ATOMIC off", LEAK) { good = false }
+    if good {
+        say("faults, the holders: every run as expected\n")
+        _ = unsafe { linux.syscall1(231, 13) }
+        return 13
+    }
+    say("faults, the holders: a run NOT as expected\n")
+    _ = unsafe { linux.syscall1(231, 2) }
+    return 2
+}
+
+// ---- The explorer (the same in each model of this directory) ----------
+//
+// Every state the model can reach from its start is visited once, depth
+// first: at each state every actor's next step is tried, its main step
+// (alt 0) and its other one (alt 1: an interrupt taken, or a flush asked
+// of it answered in a loop that answers). A step answers STAY (it cannot
+// be made now: a lock taken, an answer not come), MOVED, or a violation's
+// code. A state where no step can be made is an end: `ended` says whether
+// it is a good one (every actor done, nothing left behind) or a deadlock,
+// a lost wake. States are told apart by a 64-bit fingerprint of their
+// words (hash compaction: two states with one fingerprint would count as
+// one; at the sizes below the chance is below 10^-6, and it can only hide
+// a state, never invent a violation). On a violation the steps that led
+// to it are printed, actor.alt each.
+
+const STAY: usize = 0
+const MOVED: usize = 1
+const DEPTH: usize = 400
+const TABLE: usize = 4194304
+
+var stack: [DEPTH][W]usize = undefined
+var tried: [DEPTH]usize = undefined
+var seen: [TABLE]usize = undefined
+var states: usize = 0
+var deepest: usize = 0
+var cut: usize = 0
+var probe: [W]usize = undefined
+
+fn fingerprint(s: *[W]usize) -> usize {
+    var h: usize = 14695981039346656037
+    var k: usize = 0
+    while k < W {
+        h = (h ^ s.*[k]) *% 1099511628211
+        h = h ^ (h >> 29)
+        k += 1
+    }
+    if h == 0 { h = 1 }
+    return h
+}
+
+fn remember(s: *[W]usize) -> bool {
+    const h = fingerprint(s)
+    var at = h & (TABLE - 1)
+    while seen[at] != 0 {
+        if seen[at] == h { return false }
+        at = (at + 1) & (TABLE - 1)
+    }
+    seen[at] = h
+    states += 1
+    return true
+}
+
+// 0 when the state is good; else a violation's code.
+fn examine(d: usize) -> usize {
+    var c: usize = 0
+    while c < ACTORS * 2 {
+        probe = stack[d]
+        const r = step(&probe, c / 2, c % 2)
+        if r != STAY { return 0 }
+        c += 1
+    }
+    return ended(&stack[d])
+}
+
+fn trail(depth: usize, last: usize) -> void {
+    say("\n    steps (actor.alt):")
+    var k: usize = 0
+    while k < depth {
+        sayStep(tried[k] - 1)
+        k += 1
+    }
+    sayStep(last)
+    say("\n")
+}
+
+fn sayStep(c: usize) -> void {
+    var text: [5]u8 = undefined
+    text[0] = 32
+    text[1] = @intCast(u8, 48 + c / 2)
+    text[2] = 46
+    text[3] = @intCast(u8, 48 + c % 2)
+    _ = unsafe { linux.syscall3(1, 1, @intFromPtr(&text), 4) }
+}
+
+// Every state from the start: 0, or the first violation's code.
+fn explore() -> usize {
+    var k: usize = 0
+    while k < TABLE {
+        seen[k] = 0
+        k += 1
+    }
+    states = 0
+    deepest = 0
+    cut = 0
+    start(&stack[0])
+    _ = remember(&stack[0])
+    var r = examine(0)
+    if r != 0 {
+        trail(0, 0)
+        return r
+    }
+    var depth: usize = 0
+    tried[0] = 0
+    while true {
+        if tried[depth] >= ACTORS * 2 {
+            if depth == 0 { break }
+            depth -= 1
+            continue
+        }
+        const c = tried[depth]
+        tried[depth] += 1
+        stack[depth + 1] = stack[depth]
+        r = step(&stack[depth + 1], c / 2, c % 2)
+        if r == STAY { continue }
+        if r != MOVED {
+            trail(depth, c)
+            return r
+        }
+        if !remember(&stack[depth + 1]) { continue }
+        if states > TABLE / 4 * 3 {
+            say("    the table is full\n")
+            return 99
+        }
+        if depth + 2 >= DEPTH {
+            cut += 1
+            continue
+        }
+        depth += 1
+        if depth > deepest { deepest = depth }
+        tried[depth] = 0
+        r = examine(depth)
+        if r != 0 {
+            trail(depth - 1, tried[depth - 1] - 1)
+            return r
+        }
+    }
+    return 0
+}
+
+fn digits(value: usize, into: *[24]u8) -> usize {
+    var n = value
+    var k: usize = 24
+    while true {
+        k -= 1
+        into.*[k] = @intCast(u8, 48 + n % 10)
+        n /= 10
+        if n == 0 { break }
+    }
+    return k
+}
+
+fn say(text: []const u8) -> void { _ = unsafe { linux.syscall3(1, 1, @intFromPtr(text.pointer), text.length) } }
+
+fn sayNumber(value: usize) -> void {
+    var text: [24]u8 = undefined
+    const from = digits(value, &text)
+    _ = unsafe { linux.syscall3(1, 1, @intFromPtr(&text) + from, 24 - from) }
+}
+
+// One run of the model as configured: its name, what it must find (0 for
+// nothing), what it found. Whether the two agree.
+fn run(name: []const u8, expected: usize) -> bool {
+    say(name)
+    say(": ")
+    const found = explore()
+    say("states ")
+    sayNumber(states)
+    say(", depth ")
+    sayNumber(deepest)
+    if cut != 0 {
+        say(", cut at the depth bound ")
+        sayNumber(cut)
+    }
+    say(", found ")
+    say(verdict(found))
+    say(", expected ")
+    say(verdict(expected))
+    if found == expected {
+        say(": as expected\n")
+        return true
+    }
+    say(": NOT AS EXPECTED\n")
+    return false
+}

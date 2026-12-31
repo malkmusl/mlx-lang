@@ -1,0 +1,918 @@
+// Random machine functions for the register allocation (design 10.4)
+// and a second witness beside ra/check.mlx.
+//
+// generate makes a function of nested branches and loops (both loop
+// forms, critical edges split) whose instructions use every form the
+// machine IR allows the allocator to meet: definitions and uses that
+// need a register or take the slot, read-and-write operands, C_REUSE
+// definitions, fixed registers through fresh copies (calls with their
+// arguments and results, shifts by cl, divisions through rax and rdx,
+// the return value), memory operands, early definitions, temporaries,
+// instructions that destroy registers of their own, rematerializable
+// constants, float registers, parameters read from their registers,
+// and virtual registers written again in branches and loops (what a
+// phi becomes). Every register is written on every path before it is
+// read.
+//
+// simulate walks an allocated function along random paths with two
+// worlds at once: every virtual register's value (what the function
+// means) and every place's content (what the machine holds). A
+// definition's value is a hash of the instruction and what it read;
+// what an instruction destroys, a temporary and an early definition's
+// place get fresh garbage; a move copies. A read whose place does not
+// hold the virtual register's value is a fault. It knows nothing of
+// the allocator or of the checker, so a wrong allocation the checker
+// took would show here (mutate makes such allocations on purpose).
+const ir = @import("../ir.mlx")
+const mir = @import("../mir.mlx")
+const insts = @import("../x86/insts.mlx")
+const regs = @import("../x86/regs.mlx")
+const live = @import("./live.mlx")
+
+const NONE32: u32 = 0xFFFFFFFF
+
+const Gen = struct {
+    m: *mir.MFunc
+    s: *ir.Session
+    state: u64
+    // The registers written on every path to here.
+    avail: [*]u32
+    availCount: u32
+    availCap: u32
+    // Per virtual register: never written again (a rematerialized one).
+    frozen: [*]u8
+    frozenCap: u32
+    budget: i32
+    // The loops round the block being written.
+    loops: u32
+    // (instruction, general mask, float mask) of the instructions with
+    // clobbers of their own.
+    clobbers: [*]u32
+    clobberCount: u32
+    clobberCap: u32
+}
+
+fn mix(value: u64) -> u64 {
+    var x = (value +% 0x9E3779B97F4A7C15) *% 0xBF58476D1CE4E5B9
+    x = x ^ (x >> 31)
+    x = x *% 0x94D049BB133111EB
+    return x ^ (x >> 29)
+}
+
+fn next(g: *Gen) -> u64 {
+    g.*.state = g.*.state +% 0x9E3779B97F4A7C15
+    return mix(g.*.state)
+}
+
+fn below(g: *Gen, n: u32) -> u32 {
+    return @intCast(u32, next(g) % @intCast(u64, n))
+}
+
+fn newV(g: *Gen, class: u64) -> u32 {
+    const v = mir.newVReg(g.*.m, @intCast(u8, class))
+    if v >= g.*.frozenCap {
+        const larger = g.*.frozenCap * 2
+        g.*.frozen = ir.grow(g.*.s, g.*.frozen, @intCast(usize, g.*.frozenCap), @intCast(usize, larger), 1)
+        g.*.frozenCap = larger
+    }
+    g.*.frozen[v] = 0
+    return v
+}
+
+fn classOf(g: *Gen, v: u32) -> u64 { return @intCast(u64, g.*.m.*.vregs[v].class) }
+
+fn use(g: *Gen, v: u32, constraint: u64) -> u64 { return mir.operand(mir.K_REG, mir.ROLE_USE, constraint, 0, classOf(g, v), v) }
+fn def(g: *Gen, v: u32, constraint: u64) -> u64 { return mir.operand(mir.K_REG, mir.ROLE_DEF, constraint, 0, classOf(g, v), v) }
+fn both(g: *Gen, v: u32, constraint: u64) -> u64 { return mir.operand(mir.K_REG, mir.ROLE_USE_DEF, constraint, 0, classOf(g, v), v) }
+fn useFixed(g: *Gen, v: u32, reg: u8) -> u64 { return mir.operand(mir.K_REG, mir.ROLE_USE, mir.C_FIXED, @intCast(u64, reg), classOf(g, v), v) }
+fn defFixed(g: *Gen, v: u32, reg: u8) -> u64 { return mir.operand(mir.K_REG, mir.ROLE_DEF, mir.C_FIXED, @intCast(u64, reg), classOf(g, v), v) }
+// A register or the slot, at random.
+fn loose(g: *Gen) -> u64 { return if below(g, 2) == 0 { mir.C_ANY } else { mir.C_REG } }
+
+fn inst(g: *Gen, op: u16) -> u32 {
+    g.*.budget -= 1
+    return mir.addInst(g.*.m, op, 8, 0)
+}
+
+fn put(g: *Gen, word: u64) -> void { mir.addOperand(g.*.m, word) }
+
+fn makeAvail(g: *Gen, v: u32) -> void {
+    var k: u32 = 0
+    while k < g.*.availCount {
+        if g.*.avail[k] == v { return }
+        k += 1
+    }
+    if g.*.availCount == g.*.availCap {
+        const larger = g.*.availCap * 2
+        unsafe { g.*.avail = @ptrCast([*]u32, ir.grow(g.*.s, @ptrCast([*]u8, g.*.avail), @intCast(usize, g.*.availCap) * 4, @intCast(usize, larger) * 4, 4)) }
+        g.*.availCap = larger
+    }
+    g.*.avail[g.*.availCount] = v
+    g.*.availCount += 1
+}
+
+// A new register of the class, defined here by an instruction that
+// reads nothing; a third of the general ones can be made again.
+fn fresh(g: *Gen, class: u64) -> u32 {
+    const v = newV(g, class)
+    if class == mir.CLASS_GP {
+        const i = inst(g, insts.MOV_IMM)
+        put(g, def(g, v, mir.C_REG))
+        put(g, mir.operand(mir.K_IMM, 0, 0, 0, 0, below(g, 1000)))
+        if below(g, 3) == 0 {
+            g.*.m.*.vregs[v].flags |= mir.V_REMAT
+            g.*.m.*.vregs[v].remat = i
+            g.*.m.*.vregs[v].def = i
+            g.*.frozen[v] = 1
+        }
+    } else {
+        const i = inst(g, insts.MOVZX)
+        put(g, def(g, v, mir.C_REG))
+    }
+    makeAvail(g, v)
+    return v
+}
+
+// A register of the class that holds a value here.
+fn pick(g: *Gen, class: u64) -> u32 {
+    var tries: u32 = 0
+    while tries < 8 && g.*.availCount > 0 {
+        const v = g.*.avail[below(g, g.*.availCount)]
+        if classOf(g, v) == class { return v }
+        tries += 1
+    }
+    return fresh(g, class)
+}
+
+// A register of the class to write: a new one, or one that holds a
+// value already (and may be written again).
+fn target(g: *Gen, class: u64) -> u32 {
+    if below(g, 3) == 0 {
+        var tries: u32 = 0
+        while tries < 4 && g.*.availCount > 0 {
+            const v = g.*.avail[below(g, g.*.availCount)]
+            if classOf(g, v) == class && g.*.frozen[v] == 0 { return v }
+            tries += 1
+        }
+    }
+    return newV(g, class)
+}
+
+// A register that holds a value and may be written again.
+fn variable(g: *Gen, class: u64) -> u32 {
+    var tries: u32 = 0
+    while tries < 8 && g.*.availCount > 0 {
+        const v = g.*.avail[below(g, g.*.availCount)]
+        if classOf(g, v) == class && g.*.frozen[v] == 0 { return v }
+        tries += 1
+    }
+    const v = newV(g, class)
+    const i = inst(g, insts.MOVZX)
+    put(g, def(g, v, mir.C_REG))
+    makeAvail(g, v)
+    return v
+}
+
+fn ownClobbers(g: *Gen, i: u32, gp: u32, xmm: u32) -> void {
+    if g.*.clobberCount == g.*.clobberCap {
+        const larger = g.*.clobberCap * 2
+        unsafe { g.*.clobbers = @ptrCast([*]u32, ir.grow(g.*.s, @ptrCast([*]u8, g.*.clobbers), @intCast(usize, g.*.clobberCap) * 12, @intCast(usize, larger) * 12, 4)) }
+        g.*.clobberCap = larger
+    }
+    g.*.clobbers[g.*.clobberCount * 3] = i
+    g.*.clobbers[g.*.clobberCount * 3 + 1] = gp
+    g.*.clobbers[g.*.clobberCount * 3 + 2] = xmm
+    g.*.clobberCount += 1
+}
+
+fn one(g: *Gen) -> void {
+    const kind = below(g, 20)
+    if kind == 0 {
+        const v = fresh(g, mir.CLASS_GP)
+    } else if kind == 1 || kind == 2 {
+        // A move.
+        const class: u64 = if below(g, 5) == 0 { mir.CLASS_XMM } else { mir.CLASS_GP }
+        const from = pick(g, class)
+        const to = target(g, class)
+        if to == from { return }
+        const constraint = loose(g)
+        const i = inst(g, if class == mir.CLASS_GP { insts.MOV } else { insts.MOVS })
+        put(g, def(g, to, constraint))
+        put(g, use(g, from, loose(g)))
+        makeAvail(g, to)
+    } else if kind == 3 || kind == 4 {
+        // Read and written.
+        const class: u64 = if below(g, 5) == 0 { mir.CLASS_XMM } else { mir.CLASS_GP }
+        const d = variable(g, class)
+        const x = pick(g, class)
+        const constraint = loose(g)
+        const i = inst(g, if class == mir.CLASS_GP { insts.ADD } else { insts.ADDS })
+        put(g, both(g, d, constraint))
+        put(g, use(g, x, loose(g)))
+    } else if kind == 5 {
+        // An address.
+        const base = pick(g, mir.CLASS_GP)
+        const index = pick(g, mir.CLASS_GP)
+        const d = target(g, mir.CLASS_GP)
+        const i = inst(g, insts.LEA)
+        put(g, def(g, d, mir.C_REG))
+        put(g, use(g, base, mir.C_REG))
+        put(g, if below(g, 2) == 0 { use(g, index, mir.C_REG) } else { mir.K_NONE })
+        put(g, mir.memdesc(@intCast(u64, below(g, 4)), 8))
+        makeAvail(g, d)
+    } else if kind == 6 {
+        // A load, a store.
+        const base = pick(g, mir.CLASS_GP)
+        if below(g, 2) == 0 {
+            const d = target(g, mir.CLASS_GP)
+            const i = inst(g, insts.MOV)
+            put(g, def(g, d, mir.C_REG))
+            put(g, use(g, base, mir.C_REG))
+            put(g, mir.K_NONE)
+            put(g, mir.memdesc(0, 16))
+            makeAvail(g, d)
+        } else {
+            const x = pick(g, mir.CLASS_GP)
+            const index = pick(g, mir.CLASS_GP)
+            const i = inst(g, insts.MOV)
+            put(g, use(g, base, mir.C_REG))
+            put(g, use(g, index, mir.C_REG))
+            put(g, mir.memdesc(3, 0))
+            put(g, use(g, x, mir.C_REG))
+        }
+    } else if kind == 7 || kind == 8 {
+        // A definition in the register of its first input.
+        const class: u64 = if below(g, 6) == 0 { mir.CLASS_XMM } else { mir.CLASS_GP }
+        const x = pick(g, class)
+        const y = pick(g, class)
+        const d = target(g, class)
+        const i = inst(g, insts.MOVZX)
+        put(g, def(g, d, mir.C_REUSE))
+        put(g, use(g, x, mir.C_REG))
+        put(g, use(g, y, loose(g)))
+        makeAvail(g, d)
+    } else if kind == 9 || kind == 10 {
+        // A call: the arguments by copies into their registers.
+        var int_args = below(g, 7)
+        var float_args = below(g, 3)
+        var temps: [8]u32 = undefined
+        var count: u32 = 0
+        var k: u32 = 0
+        while k < int_args {
+            const x = pick(g, mir.CLASS_GP)
+            const t = newV(g, mir.CLASS_GP)
+            const i = inst(g, insts.MOV)
+            put(g, defFixed(g, t, regs.intArgument(k)))
+            put(g, use(g, x, mir.C_ANY))
+            temps[count] = t
+            count += 1
+            k += 1
+        }
+        k = 0
+        while k < float_args {
+            const x = pick(g, mir.CLASS_XMM)
+            const t = newV(g, mir.CLASS_XMM)
+            const i = inst(g, insts.MOVS)
+            put(g, defFixed(g, t, regs.floatArgument(k)))
+            put(g, use(g, x, mir.C_ANY))
+            temps[count] = t
+            count += 1
+            k += 1
+        }
+        const indirect = below(g, 4) == 0
+        var callee: u32 = NONE32
+        if indirect { callee = pick(g, mir.CLASS_GP) }
+        const call = inst(g, if indirect { insts.CALL_INDIRECT } else { insts.CALL })
+        if indirect { put(g, use(g, callee, loose(g))) } else { put(g, mir.operand(mir.K_SYM, 0, 0, 0, 0, 0)) }
+        k = 0
+        while k < count {
+            const reg = if k < int_args { regs.intArgument(k) } else { regs.floatArgument(k - int_args) }
+            put(g, useFixed(g, temps[k], reg))
+            k += 1
+        }
+        const result = below(g, 3)
+        if result == 1 {
+            const t = newV(g, mir.CLASS_GP)
+            put(g, defFixed(g, t, regs.RAX))
+            const d = target(g, mir.CLASS_GP)
+            const i = inst(g, insts.MOV)
+            put(g, def(g, d, loose(g)))
+            put(g, use(g, t, mir.C_REG))
+            makeAvail(g, d)
+        } else if result == 2 {
+            const t = newV(g, mir.CLASS_XMM)
+            put(g, defFixed(g, t, regs.XMM0))
+            const d = target(g, mir.CLASS_XMM)
+            const i = inst(g, insts.MOVS)
+            put(g, def(g, d, mir.C_REG))
+            put(g, use(g, t, mir.C_REG))
+            makeAvail(g, d)
+        }
+    } else if kind == 11 {
+        // A shift by cl.
+        const x = pick(g, mir.CLASS_GP)
+        const d = variable(g, mir.CLASS_GP)
+        const t = newV(g, mir.CLASS_GP)
+        var i = inst(g, insts.MOV)
+        put(g, defFixed(g, t, regs.RCX))
+        put(g, use(g, x, mir.C_ANY))
+        i = inst(g, insts.SHL)
+        put(g, both(g, d, loose(g)))
+        put(g, useFixed(g, t, regs.RCX))
+    } else if kind == 12 {
+        // A division: rax and rdx in, rax and rdx out.
+        const x = pick(g, mir.CLASS_GP)
+        const y = pick(g, mir.CLASS_GP)
+        const t1 = newV(g, mir.CLASS_GP)
+        const t2 = newV(g, mir.CLASS_GP)
+        const quotient = newV(g, mir.CLASS_GP)
+        const remainder = newV(g, mir.CLASS_GP)
+        var i = inst(g, insts.MOV)
+        put(g, defFixed(g, t1, regs.RAX))
+        put(g, use(g, x, mir.C_ANY))
+        i = inst(g, insts.CQO)
+        put(g, useFixed(g, t1, regs.RAX))
+        put(g, defFixed(g, t2, regs.RDX))
+        i = inst(g, insts.IDIV)
+        put(g, use(g, y, loose(g)))
+        put(g, useFixed(g, t1, regs.RAX))
+        put(g, useFixed(g, t2, regs.RDX))
+        put(g, defFixed(g, quotient, regs.RAX))
+        put(g, defFixed(g, remainder, regs.RDX))
+        const d = target(g, mir.CLASS_GP)
+        i = inst(g, insts.MOV)
+        put(g, def(g, d, mir.C_REG))
+        put(g, use(g, quotient, mir.C_REG))
+        makeAvail(g, d)
+        const e = target(g, mir.CLASS_GP)
+        if e != d {
+            i = inst(g, insts.MOV)
+            put(g, def(g, e, mir.C_REG))
+            put(g, use(g, remainder, mir.C_REG))
+            makeAvail(g, e)
+        }
+    } else if kind == 13 {
+        // Between the classes.
+        if below(g, 2) == 0 {
+            const x = pick(g, mir.CLASS_GP)
+            const d = target(g, mir.CLASS_XMM)
+            const i = inst(g, insts.CVTSI2S)
+            put(g, def(g, d, mir.C_REG))
+            put(g, use(g, x, loose(g)))
+            makeAvail(g, d)
+        } else {
+            const x = pick(g, mir.CLASS_XMM)
+            const d = target(g, mir.CLASS_GP)
+            const i = inst(g, insts.CVTTS2SI)
+            put(g, def(g, d, mir.C_REG))
+            put(g, use(g, x, loose(g)))
+            makeAvail(g, d)
+        }
+    } else if kind == 14 {
+        // A temporary of its own.
+        const x = pick(g, mir.CLASS_GP)
+        const y = pick(g, mir.CLASS_GP)
+        const d = target(g, mir.CLASS_GP)
+        const t = newV(g, mir.CLASS_GP)
+        const i = inst(g, insts.MOVZX)
+        put(g, def(g, d, mir.C_REG))
+        put(g, use(g, x, mir.C_REG))
+        put(g, use(g, y, loose(g)))
+        put(g, mir.operand(mir.K_REG, mir.ROLE_DEF, mir.C_REG, 0, mir.CLASS_GP, t) | mir.OPERAND_TEMP)
+        makeAvail(g, d)
+    } else if kind == 15 {
+        // A definition written before the inputs are read.
+        const x = pick(g, mir.CLASS_GP)
+        const y = pick(g, mir.CLASS_GP)
+        const d = newV(g, mir.CLASS_GP)
+        const i = inst(g, insts.MOVZX)
+        put(g, def(g, d, mir.C_REG) | mir.OPERAND_EARLY)
+        put(g, use(g, x, mir.C_REG))
+        put(g, use(g, y, mir.C_REG))
+        makeAvail(g, d)
+    } else if kind == 16 {
+        // Registers destroyed by the instruction itself.
+        const x = pick(g, mir.CLASS_GP)
+        const d = target(g, mir.CLASS_GP)
+        const i = inst(g, insts.MOVZX)
+        put(g, def(g, d, mir.C_REG))
+        put(g, use(g, x, loose(g)))
+        ownClobbers(g, i, @intCast(u32, next(g) & 0xFFCF), if below(g, 3) == 0 { @intCast(u32, next(g) & 0xFFFF) } else { 0 })
+        makeAvail(g, d)
+    } else if kind == 17 {
+        // Float arithmetic.
+        const x = pick(g, mir.CLASS_XMM)
+        const d = variable(g, mir.CLASS_XMM)
+        const i = inst(g, insts.MULS)
+        put(g, both(g, d, mir.C_REG))
+        put(g, use(g, x, loose(g)))
+    } else {
+        // Plain: one definition, two inputs.
+        const x = pick(g, mir.CLASS_GP)
+        const y = pick(g, mir.CLASS_GP)
+        const d = target(g, mir.CLASS_GP)
+        const i = inst(g, insts.MOVZX)
+        put(g, def(g, d, loose(g)))
+        put(g, use(g, x, mir.C_REG))
+        put(g, use(g, y, mir.C_REG))
+        makeAvail(g, d)
+    }
+}
+
+fn straight(g: *Gen, count: u32) -> void {
+    var k: u32 = 0
+    while k < count {
+        one(g)
+        k += 1
+    }
+}
+
+// A jump at the end of the last block; the operand to patch.
+fn jump(g: *Gen) -> u32 {
+    const i = mir.addInst(g.*.m, insts.JMP, 8, 0)
+    put(g, mir.operand(mir.K_BLOCK, 0, 0, 0, 0, 0))
+    return g.*.m.*.operandCount - 1
+}
+
+// A compare and a conditional jump at the end of the last block.
+fn branch(g: *Gen) -> u32 {
+    const x = pick(g, mir.CLASS_GP)
+    const y = pick(g, mir.CLASS_GP)
+    var i = mir.addInst(g.*.m, insts.CMP, 8, 0)
+    put(g, use(g, x, mir.C_REG))
+    put(g, use(g, y, loose(g)))
+    i = mir.addInst(g.*.m, insts.JCC, 8, 4)
+    put(g, mir.operand(mir.K_BLOCK, 0, 0, 0, 0, 0))
+    return g.*.m.*.operandCount - 1
+}
+
+fn patch(g: *Gen, operand: u32, block: u32) -> void {
+    g.*.m.*.operands[operand] = mir.operand(mir.K_BLOCK, 0, 0, 0, 0, block)
+}
+
+// A block at the depth of the loops round it (the allocation moves a
+// split out of loops by it).
+fn newBlock(g: *Gen) -> u32 {
+    const id = mir.addBlock(g.*.m, NONE32)
+    g.*.m.*.blocks[id].depth = @intCast(u8, g.*.loops & 255)
+    return id
+}
+
+fn body(g: *Gen, depth: u32) -> void {
+    const m = g.*.m
+    var rounds = 1 + below(g, 3)
+    while rounds > 0 {
+        rounds -= 1
+        straight(g, 1 + below(g, 6))
+        if g.*.budget <= 0 || depth >= 4 { continue }
+        const kind = below(g, 4)
+        if kind == 0 {
+            // if / else.
+            const from = m.*.blockCount - 1
+            const cond = branch(g)
+            const saved = g.*.availCount
+            const then_block = newBlock(g)
+            m.*.blocks[from].succ0 = then_block
+            patch(g, cond, then_block)
+            body(g, depth + 1)
+            const then_end = m.*.blockCount - 1
+            const then_jump = jump(g)
+            g.*.availCount = saved
+            const else_block = newBlock(g)
+            m.*.blocks[from].succ1 = else_block
+            if below(g, 3) != 0 { body(g, depth + 1) }
+            const else_end = m.*.blockCount - 1
+            const else_jump = jump(g)
+            g.*.availCount = saved
+            const join = newBlock(g)
+            m.*.blocks[then_end].succ0 = join
+            m.*.blocks[else_end].succ0 = join
+            patch(g, then_jump, join)
+            patch(g, else_jump, join)
+        } else if kind == 1 {
+            // A loop with its test at the head.
+            const from = m.*.blockCount - 1
+            const enter = jump(g)
+            g.*.loops += 1
+            const head = newBlock(g)
+            m.*.blocks[from].succ0 = head
+            patch(g, enter, head)
+            straight(g, below(g, 3))
+            const cond = branch(g)
+            const saved = g.*.availCount
+            const first = newBlock(g)
+            m.*.blocks[head].succ0 = first
+            patch(g, cond, first)
+            body(g, depth + 1)
+            const last = m.*.blockCount - 1
+            const back = jump(g)
+            m.*.blocks[last].succ0 = head
+            patch(g, back, head)
+            g.*.availCount = saved
+            g.*.loops -= 1
+            const exit = newBlock(g)
+            m.*.blocks[head].succ1 = exit
+        } else if kind == 2 {
+            // A loop with its test at the end; the edge back has a
+            // block of its own.
+            const from = m.*.blockCount - 1
+            const enter = jump(g)
+            g.*.loops += 1
+            const head = newBlock(g)
+            m.*.blocks[from].succ0 = head
+            patch(g, enter, head)
+            const saved = g.*.availCount
+            body(g, depth + 1)
+            const last = m.*.blockCount - 1
+            const cond = branch(g)
+            const back_block = newBlock(g)
+            m.*.blocks[last].succ0 = back_block
+            patch(g, cond, back_block)
+            const back = jump(g)
+            m.*.blocks[back_block].succ0 = head
+            patch(g, back, head)
+            g.*.availCount = saved
+            g.*.loops -= 1
+            const exit = newBlock(g)
+            m.*.blocks[last].succ1 = exit
+        }
+    }
+}
+
+// A random function of about `size` instructions.
+pub fn generate(s: *ir.Session, seed: u64, size: u32) -> *mir.MFunc {
+    const f = ir.newFunc(s, size * 2 + 64, 16)
+    const m = mir.newMFunc(s, f)
+    var g: Gen = undefined
+    g.m = m
+    g.s = s
+    g.state = mix(seed)
+    g.availCap = 64
+    g.avail = live.u32s(s, 64)
+    g.availCount = 0
+    g.frozenCap = 256
+    g.frozen = live.u8s(s, 256)
+    g.budget = @intCast(i32, size)
+    g.loops = 0
+    g.clobberCap = 16
+    g.clobbers = live.u32s(s, 48)
+    g.clobberCount = 0
+    const entry = mir.addBlock(m, NONE32)
+    // Parameters, read from their registers.
+    const params = below(&g, 7)
+    var k: u32 = 0
+    while k < params {
+        const v = newV(&g, mir.CLASS_GP)
+        const i = inst(&g, insts.MOV)
+        put(&g, def(&g, v, mir.C_REG))
+        put(&g, mir.operand(mir.K_PHYS, mir.ROLE_USE, 0, 0, 0, @intCast(u32, regs.intArgument(k))))
+        makeAvail(&g, v)
+        k += 1
+    }
+    body(&g, 0)
+    while g.budget > 0 { body(&g, 0) }
+    // The result in rax.
+    const x = pick(&g, mir.CLASS_GP)
+    const t = newV(&g, mir.CLASS_GP)
+    var i = inst(&g, insts.MOV)
+    put(&g, defFixed(&g, t, regs.RAX))
+    put(&g, use(&g, x, mir.C_ANY))
+    i = inst(&g, insts.RET)
+    put(&g, useFixed(&g, t, regs.RAX))
+    // The instructions' own clobbers.
+    m.*.clobberOf = live.u32s(s, @intCast(usize, m.*.instCount))
+    k = 0
+    while k < m.*.instCount {
+        m.*.clobberOf[k] = NONE32
+        k += 1
+    }
+    m.*.clobbers = live.u32s(s, @intCast(usize, g.clobberCount) * 2 + 2)
+    // (Never empty: clobberCount says whether clobberOf is there.)
+    m.*.clobberCount = 2
+    k = 0
+    while k < g.clobberCount {
+        m.*.clobberOf[g.clobbers[k * 3]] = m.*.clobberCount
+        m.*.clobbers[m.*.clobberCount] = g.clobbers[k * 3 + 1]
+        m.*.clobbers[m.*.clobberCount + 1] = g.clobbers[k * 3 + 2]
+        m.*.clobberCount += 2
+        k += 1
+    }
+    m.*.clobberCap = m.*.clobberCount
+    // How often the blocks run: most by the loops they are in, one in
+    // eight never; one function in four has the blocks in any order (its
+    // start has the frequency 0 then, ra/order.mlx leaves it alone).
+    const shuffled = below(&g, 4) == 0
+    k = 0
+    while k < m.*.blockCount {
+        m.*.blocks[k].freq = if below(&g, 8) == 0 && k != 0 { 0 } else { @intCast(u32, 1024) << @intCast(u5, @intCast(u32, m.*.blocks[k].depth) * 3 & 15) }
+        k += 1
+    }
+    if shuffled {
+        m.*.blocks[0].freq = 0
+        k = m.*.blockCount
+        while k > 2 {
+            k -= 1
+            const other = 1 + below(&g, k)
+            const held = m.*.order[k]
+            m.*.order[k] = m.*.order[other]
+            m.*.order[other] = held
+        }
+    }
+    return m
+}
+
+// Walks `paths` random paths of at most `steps` instructions through
+// the allocated function. 0: every read found its value; else 1 + the
+// instruction of the first that did not.
+pub fn simulate(m: *mir.MFunc, r: *const mir.Result, seed: u64, paths: u32, steps: u32) -> u32 {
+    const s = m.*.session
+    const mark = ir.mark(s)
+    var rows: [*]insts.Row = undefined
+    unsafe { rows = @ptrCast([*]insts.Row, ir.alloc(s, @intCast(usize, insts.ROWS) * @sizeOf(insts.Row), 4)) }
+    insts.fill(rows)
+    var l: live.Live = undefined
+    l.m = m
+    l.rows = rows
+    const places = 64 + r.*.slotCount
+    const values = live.u64s(s, @intCast(usize, m.*.vregCount))
+    const held = live.u64s(s, @intCast(usize, places))
+    const dirty = live.u8s(s, 32)
+    var fault: u32 = 0
+    var path: u32 = 0
+    while path < paths && fault == 0 {
+        var garbage: u64 = 0x4000000000000000 + (@intCast(u64, path) << 32)
+        var p: u32 = 0
+        while p < places {
+            held[p] = garbage
+            garbage += 1
+            p += 1
+        }
+        p = 0
+        while p < 32 {
+            dirty[p] = 0
+            p += 1
+        }
+        var walk = mix(seed +% @intCast(u64, path))
+        var block: u32 = 0
+        var done: u32 = 0
+        while block != NONE32 && done < steps && fault == 0 {
+            var i = m.*.blocks[block].first
+            const end = i + m.*.blocks[block].count
+            while i < end && fault == 0 {
+                const it = &m.*.insts[i]
+                const row = &rows[it.*.op]
+                const count = @intCast(u32, it.*.count)
+                done += 1
+                if it.*.flags & mir.MI_ALLOCATOR_MOVE != 0 {
+                    const to = r.*.locations[it.*.first]
+                    const from = r.*.locations[it.*.first + 1]
+                    if to >= places || from >= places {
+                        fault = i + 1
+                    } else {
+                        held[to] = held[from]
+                        if to < 32 { dirty[to] = 1 }
+                    }
+                    i += 1
+                    continue
+                }
+                const is_move = row.*.flags & insts.IS_MOVE != 0 && count == 2 && mir.kindOf(m.*.operands[it.*.first]) == mir.K_REG && mir.kindOf(m.*.operands[it.*.first + 1]) == mir.K_REG
+                if it.*.flags & mir.MI_DEAD != 0 && is_move {
+                    // Not emitted: only the meaning moves.
+                    values[mir.payloadOf(m.*.operands[it.*.first])] = values[mir.payloadOf(m.*.operands[it.*.first + 1])]
+                    i += 1
+                    continue
+                }
+                // What is written before the inputs are read.
+                var n: u32 = 0
+                while n < count {
+                    const word = m.*.operands[it.*.first + n]
+                    if mir.kindOf(word) == mir.K_REG && (mir.isTemp(word) || mir.isEarly(word)) {
+                        const place = r.*.locations[it.*.first + n]
+                        if place >= places {
+                            fault = i + 1
+                        } else {
+                            held[place] = garbage
+                            garbage += 1
+                            if place < 32 { dirty[place] = 1 }
+                        }
+                    }
+                    n += 1
+                }
+                // What is read.
+                var identity = i
+                if it.*.flags & mir.MI_REMAT != 0 {
+                    n = 0
+                    while n < count {
+                        const word = m.*.operands[it.*.first + n]
+                        if mir.kindOf(word) == mir.K_REG { identity = m.*.vregs[mir.payloadOf(word)].remat }
+                        n += 1
+                    }
+                }
+                var hash = mix(@intCast(u64, identity) + 0x1000)
+                n = 0
+                while n < count && fault == 0 {
+                    const word = m.*.operands[it.*.first + n]
+                    const kind = mir.kindOf(word)
+                    if kind == mir.K_REG && live.reads(word) {
+                        const reg = mir.payloadOf(word)
+                        const place = r.*.locations[it.*.first + n]
+                        if place >= places || held[place] != values[reg] {
+                            fault = i + 1
+                        } else {
+                            hash = mix(hash ^ values[reg])
+                        }
+                    } else if kind == mir.K_PHYS && mir.roleOf(word) != mir.ROLE_DEF {
+                        const reg = live.physOf(word)
+                        if reg != @intCast(u32, regs.RBP) && reg != @intCast(u32, regs.RSP) && dirty[reg] != 0 { fault = i + 1 }
+                    }
+                    n += 1
+                }
+                if fault != 0 { break }
+                // What is destroyed.
+                var mask = live.clobbersGp(&l, i) | (live.clobbersXmm(&l, i) << 16)
+                n = 0
+                while n < count {
+                    const word = m.*.operands[it.*.first + n]
+                    if mir.kindOf(word) == mir.K_PHYS && (mir.roleOf(word) == mir.ROLE_DEF || mir.roleOf(word) == mir.ROLE_USE_DEF) { mask |= @intCast(u32, 1) << @intCast(u5, live.physOf(word)) }
+                    n += 1
+                }
+                p = 0
+                while p < 32 {
+                    if (mask >> @intCast(u5, p)) & 1 != 0 {
+                        held[p] = garbage
+                        garbage += 1
+                        dirty[p] = 1
+                    }
+                    p += 1
+                }
+                // What is written.
+                n = 0
+                while n < count {
+                    const word = m.*.operands[it.*.first + n]
+                    if mir.kindOf(word) == mir.K_REG {
+                        const place = r.*.locations[it.*.first + n]
+                        if mir.isTemp(word) {
+                            if place < places {
+                                held[place] = garbage
+                                garbage += 1
+                            }
+                        } else if live.writes(word) {
+                            const reg = mir.payloadOf(word)
+                            var value = mix(hash +% @intCast(u64, n))
+                            if is_move { value = values[mir.payloadOf(m.*.operands[it.*.first + 1])] }
+                            if it.*.flags & mir.MI_REMAT == 0 { values[reg] = value } else { value = values[reg] }
+                            if place >= places {
+                                fault = i + 1
+                            } else {
+                                held[place] = value
+                                if place < 32 { dirty[place] = 1 }
+                            }
+                        }
+                    }
+                    n += 1
+                }
+                i += 1
+            }
+            const s0 = m.*.blocks[block].succ0
+            const s1 = m.*.blocks[block].succ1
+            walk = mix(walk)
+            block = if s1 == NONE32 { s0 } else if walk & 1 == 0 { s0 } else { s1 }
+        }
+        path += 1
+    }
+    ir.release(s, mark)
+    return fault
+}
+
+// Changes the place of one operand (a register operand at random gets
+// another register of its class or a slot): the index changed, with
+// the old place in `old`; NONE32 when the function has none to change.
+pub fn mutate(m: *mir.MFunc, r: *const mir.Result, seed: u64, old: *u32) -> u32 {
+    if m.*.operandCount == 0 { return NONE32 }
+    var x = mix(seed)
+    var tries: u32 = 0
+    while tries < 64 {
+        x = mix(x)
+        const index = @intCast(u32, x % @intCast(u64, m.*.operandCount))
+        const word = m.*.operands[index]
+        const place = r.*.locations[index]
+        if mir.kindOf(word) == mir.K_REG && place != NONE32 {
+            x = mix(x)
+            var other: u32 = 0
+            if place >= 64 {
+                other = @intCast(u32, x % 16) + (if mir.classOf(word) == mir.CLASS_GP { 0 } else { 16 })
+            } else {
+                other = (place & 16) | @intCast(u32, x % 16)
+                if x & 0x100 != 0 && r.*.slotCount > 0 { other = 64 + @intCast(u32, (x >> 9) % @intCast(u64, r.*.slotCount)) }
+            }
+            if other != place {
+                old.* = place
+                r.*.locations[index] = other
+                return index
+            }
+        }
+        tries += 1
+    }
+    return NONE32
+}
+
+fn putPlace(s: *ir.Session, t: *ir.Text, place: u32) -> void {
+    if place == NONE32 { return }
+    ir.put(s, t, "@")
+    if place < 16 {
+        ir.put(s, t, regs.name(@intCast(u8, place)))
+    } else if place < 32 {
+        ir.put(s, t, "xmm")
+        ir.putNumber(s, t, @intCast(u64, place - 16))
+    } else {
+        ir.put(s, t, "s")
+        ir.putNumber(s, t, @intCast(u64, place - 64))
+    }
+}
+
+// The machine function as text, one instruction a line; with `r` every
+// operand's place too. For looking at what the allocator made.
+pub fn dump(m: *mir.MFunc, r: ?*const mir.Result, t: *ir.Text) -> void {
+    const s = m.*.session
+    var k: u32 = 0
+    while k < m.*.blockCount {
+        const b = m.*.order[k]
+        ir.put(s, t, "b")
+        ir.putNumber(s, t, @intCast(u64, b))
+        ir.put(s, t, ":")
+        if m.*.blocks[b].succ0 != NONE32 {
+            ir.put(s, t, " -> b")
+            ir.putNumber(s, t, @intCast(u64, m.*.blocks[b].succ0))
+        }
+        if m.*.blocks[b].succ1 != NONE32 {
+            ir.put(s, t, ", b")
+            ir.putNumber(s, t, @intCast(u64, m.*.blocks[b].succ1))
+        }
+        ir.put(s, t, "\n")
+        var i = m.*.blocks[b].first
+        while i < m.*.blocks[b].first + m.*.blocks[b].count {
+            const it = &m.*.insts[i]
+            ir.put(s, t, "  ")
+            ir.putNumber(s, t, @intCast(u64, i))
+            ir.put(s, t, " ")
+            ir.put(s, t, insts.name(it.*.op))
+            ir.put(s, t, ".")
+            ir.putNumber(s, t, @intCast(u64, it.*.width))
+            if it.*.cc != 0 {
+                ir.put(s, t, "/")
+                ir.putNumber(s, t, @intCast(u64, it.*.cc))
+            }
+            if it.*.flags & mir.MI_ALLOCATOR_MOVE != 0 { ir.put(s, t, "+") }
+            if it.*.flags & mir.MI_REMAT != 0 { ir.put(s, t, "*") }
+            if it.*.flags & mir.MI_DEAD != 0 { ir.put(s, t, "~") }
+            var n: u32 = 0
+            while n < @intCast(u32, it.*.count) {
+                const word = m.*.operands[it.*.first + n]
+                const kind = mir.kindOf(word)
+                ir.put(s, t, if n == 0 { " " } else { ", " })
+                if kind == mir.K_REG {
+                    ir.put(s, t, if mir.classOf(word) == mir.CLASS_GP { "v" } else { "f" })
+                    ir.putNumber(s, t, @intCast(u64, mir.payloadOf(word)))
+                    const role = mir.roleOf(word)
+                    ir.put(s, t, if mir.isTemp(word) { ":t" } else if role == mir.ROLE_DEF { ":d" } else if role == mir.ROLE_USE_DEF { ":ud" } else { ":u" })
+                    if mir.isEarly(word) { ir.put(s, t, "e") }
+                    const constraint = mir.constraintOf(word)
+                    if constraint == mir.C_ANY { ir.put(s, t, "?") }
+                    if constraint == mir.C_REUSE { ir.put(s, t, "=") }
+                    if constraint == mir.C_FIXED {
+                        ir.put(s, t, "!")
+                        ir.putNumber(s, t, mir.fixedOf(word))
+                    }
+                    if r != null { putPlace(s, t, r.?.*.locations[it.*.first + n]) }
+                } else if kind == mir.K_PHYS {
+                    ir.put(s, t, "%")
+                    ir.putNumber(s, t, @intCast(u64, live.physOf(word)))
+                } else if kind == mir.K_IMM {
+                    ir.put(s, t, "#")
+                    ir.putNumber(s, t, @intCast(u64, mir.payloadOf(word)))
+                } else if kind == mir.K_MEMDESC {
+                    ir.put(s, t, "*")
+                    ir.putNumber(s, t, @intCast(u64, 1) << @intCast(u6, mir.scaleOf(word)))
+                    const disp = @bitCast(i32, mir.payloadOf(word))
+                    ir.put(s, t, if disp < 0 { "-" } else { "+" })
+                    ir.putNumber(s, t, if disp < 0 { @intCast(u64, 0 - @intCast(i64, disp)) } else { @intCast(u64, disp) })
+                } else if kind == mir.K_OBJECT || kind == mir.K_SYM {
+                    ir.put(s, t, if kind == mir.K_OBJECT { "o" } else { "g" })
+                    ir.putNumber(s, t, @intCast(u64, mir.payloadOf(word)))
+                } else if kind == mir.K_BLOCK {
+                    ir.put(s, t, "b")
+                    ir.putNumber(s, t, @intCast(u64, mir.payloadOf(word)))
+                } else if kind == mir.K_NONE {
+                    ir.put(s, t, "-")
+                } else {
+                    ir.put(s, t, "k")
+                    ir.putNumber(s, t, kind)
+                }
+                n += 1
+            }
+            ir.put(s, t, "\n")
+            i += 1
+        }
+        k += 1
+    }
+}

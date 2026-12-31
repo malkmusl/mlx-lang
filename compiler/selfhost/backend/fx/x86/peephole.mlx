@@ -1,0 +1,777 @@
+// Peepholes on allocated machine IR (design 6.8): what can only be seen
+// when every value has its place. The checker has proved the allocation
+// before; here instructions are dropped (MI_DEAD) or become others with
+// the same operands' places.
+//
+//   - a store into a slot nobody reads any more goes (a value that is in
+//     its slot at one place of the function is written there after every
+//     one of its definitions);
+//   - a copy whose readers may all read what was copied goes (a call's
+//     result that is stored into its slot and passed on to the next);
+//   - a move into a register that has the value already goes (a function's
+//     parameter, moved to where it stays and back for the first call),
+//     and a load of a slot whose value a register still has is a move;
+//   - a constant, an address, a copy or a load of a slot into a register
+//     nobody reads it from goes (a constant taken out of a loop that did
+//     not keep a register round it is made again where it is wanted; made
+//     where it was defined as well, it cost ten bytes and an instruction
+//     in front of the loop);
+//   - a condition that was made 0 or 1 and is asked about while the flags
+//     of its compare are still there is read from those;
+//   - `lea r, [r + x]` is `add r, x`, `mov r, 0` is `xor r, r`, where no
+//     one reads the flags that those write;
+//   - `test r, r` behind the instruction that made r goes, when that one
+//     leaves the same flags for who reads them.
+//
+// The flags live within a block only: selection puts each compare right
+// before what reads it.
+const ir = @import("../ir.mlx")
+const mir = @import("../mir.mlx")
+const live = @import("../ra/live.mlx")
+const insts = @import("./insts.mlx")
+
+const NONE32: u32 = 0xFFFFFFFF
+// Instructions looked at behind a copy.
+const NEAR: u32 = 16
+// Blocks of a function in which it is followed what the places have.
+const BLOCKS: u32 = 4096
+
+const Hole = struct {
+    m: *mir.MFunc
+    a: *const mir.Result
+    rows: [*]insts.Row
+    changed: u32
+    // Of Held; loads of slots that became moves.
+    numbers: u32
+    reloads: u32
+}
+
+fn dead(inst: *const mir.MInst) -> bool { return inst.*.flags & mir.MI_DEAD != 0 || inst.*.op == insts.NONE }
+
+fn word(h: *Hole, inst: *const mir.MInst, k: u32) -> u64 { return h.*.m.*.operands[inst.*.first + k] }
+fn place(h: *Hole, inst: *const mir.MInst, k: u32) -> u32 { return h.*.a.*.locations[inst.*.first + k] }
+
+fn drop(h: *Hole, inst: *mir.MInst) -> void {
+    inst.*.flags |= mir.MI_DEAD
+    h.*.changed += 1
+}
+
+// --- slots ---
+
+fn bit(slot: u32) -> u64 { return @intCast(u64, 1) << @intCast(u6, slot & 63) }
+
+// The slots read behind the instruction become those read before it.
+// Whether it is a store of the allocator into one that is not read.
+fn slotStep(h: *Hole, inst: *const mir.MInst, live: [*]u64) -> bool {
+    const store = inst.*.flags & mir.MI_ALLOCATOR_MOVE != 0
+    var useless = false
+    var k: u32 = 0
+    if store && inst.*.count >= 1 && mir.kindOf(word(h, inst, 0)) == mir.K_REG && place(h, inst, 0) >= 64 && place(h, inst, 0) != NONE32 {
+        const slot = place(h, inst, 0) - 64
+        if live[slot >> 6] & bit(slot) == 0 { return true }
+        live[slot >> 6] &= ~bit(slot)
+        k = 1
+    }
+    while k < @intCast(u32, inst.*.count) {
+        const w = word(h, inst, k)
+        if mir.kindOf(w) == mir.K_REG {
+            const at = place(h, inst, k)
+            if at >= 64 && at != NONE32 { live[(at - 64) >> 6] |= bit(at - 64) }
+        } else if mir.kindOf(w) == mir.K_SLOT {
+            const at = mir.payloadOf(w)
+            live[at >> 6] |= bit(at)
+        }
+        k += 1
+    }
+    return false
+}
+
+fn slots(h: *Hole) -> void {
+    const m = h.*.m
+    const s = m.*.session
+    if h.*.a.*.slotCount == 0 { return }
+    const mark = ir.mark(s)
+    const words = (h.*.a.*.slotCount + 63) / 64
+    const total = @intCast(usize, m.*.blockCount) * @intCast(usize, words)
+    var entry: [*]u64 = undefined
+    var live: [*]u64 = undefined
+    unsafe {
+        entry = @ptrCast([*]u64, ir.alloc(s, (total + 1) * 8, 8))
+        live = @ptrCast([*]u64, ir.alloc(s, (@intCast(usize, words) + 1) * 8, 8))
+    }
+    var changed = true
+    var last = false
+    while changed || !last {
+        // (One more round when nothing changes: it drops.)
+        last = !changed
+        changed = false
+        var b = m.*.blockCount
+        while b > 0 {
+            b -= 1
+            const mb = &m.*.blocks[b]
+            var w: u32 = 0
+            while w < words {
+                live[w] = 0
+                if mb.*.succ0 != NONE32 { live[w] |= entry[@intCast(usize, mb.*.succ0) * @intCast(usize, words) + @intCast(usize, w)] }
+                if mb.*.succ1 != NONE32 { live[w] |= entry[@intCast(usize, mb.*.succ1) * @intCast(usize, words) + @intCast(usize, w)] }
+                w += 1
+            }
+            var k = mb.*.count
+            while k > 0 {
+                k -= 1
+                const inst = &m.*.insts[mb.*.first + k]
+                if dead(inst) { continue }
+                if slotStep(h, inst, live) && last { drop(h, inst) }
+            }
+            w = 0
+            while w < words {
+                const at = @intCast(usize, b) * @intCast(usize, words) + @intCast(usize, w)
+                if entry[at] != live[w] {
+                    entry[at] = live[w]
+                    changed = true
+                }
+                w += 1
+            }
+        }
+        if last { break }
+    }
+    ir.release(s, mark)
+}
+
+// --- copies ---
+
+fn clobbers(h: *Hole, id: u32) -> u32 {
+    const m = h.*.m
+    const row = &h.*.rows[m.*.insts[id].op]
+    var written = row.*.clobbers & 0xFFFF
+    if row.*.clobbers & insts.CLOBBERS_XMM != 0 { written |= 0xFFFF0000 }
+    if m.*.clobberCount != 0 && m.*.clobberOf[id] != NONE32 { written |= (m.*.clobbers[m.*.clobberOf[id]] & 0xFFFF) | (m.*.clobbers[m.*.clobberOf[id] + 1] << 16) }
+    return written
+}
+
+// What instruction `id` does with the register: reads it where another
+// may stand, reads it as it is, writes it, writes it before it has read
+// everything.
+const READS: u32 = 1
+const NEEDS: u32 = 2
+const WRITES: u32 = 4
+const SPOILS: u32 = 8
+fn does(h: *Hole, id: u32, register: u32) -> u32 {
+    const inst = &h.*.m.*.insts[id]
+    var what: u32 = 0
+    if clobbers(h, id) >> @intCast(u5, register) & 1 != 0 { what = WRITES | SPOILS }
+    var o: u32 = 0
+    while o < @intCast(u32, inst.*.count) {
+        const w = word(h, inst, o)
+        o += 1
+        if mir.kindOf(w) == mir.K_PHYS {
+            if live.physOf(w) == register { what |= if mir.roleOf(w) == mir.ROLE_DEF { WRITES | SPOILS } else { NEEDS } }
+            continue
+        }
+        if mir.kindOf(w) != mir.K_REG || place(h, inst, o - 1) != register { continue }
+        if mir.isTemp(w) {
+            what |= WRITES | SPOILS
+        } else if mir.roleOf(w) == mir.ROLE_USE {
+            what |= if mir.constraintOf(w) == mir.C_FIXED { NEEDS } else { READS }
+        } else if mir.roleOf(w) == mir.ROLE_DEF {
+            what |= if mir.isEarly(w) { WRITES | SPOILS } else { WRITES }
+        } else {
+            what |= NEEDS | WRITES
+        }
+    }
+    return what
+}
+
+// The operand as one of another virtual register.
+fn named(w: u64, vreg: u32) -> u64 { return w & 0xFFFFFFFF | (@intCast(u64, vreg) << 32) }
+
+// The copy at k of the block, `own <- from`: whoever reads `own` before
+// it is written again reads `from`, when that is so for all of them and
+// `from` has the value as long. The copy goes, and the one back.
+fn forward(h: *Hole, mb: *const mir.MBlock, k: u32) -> bool {
+    const m = h.*.m
+    const copy = &m.*.insts[mb.*.first + k]
+    if (copy.*.op != insts.MOV && copy.*.op != insts.MOVS) || copy.*.count != 2 || copy.*.width != 8 || copy.*.cc != 0 { return false }
+    if mir.kindOf(word(h, copy, 0)) != mir.K_REG || mir.kindOf(word(h, copy, 1)) != mir.K_REG { return false }
+    const own = place(h, copy, 0)
+    const from = place(h, copy, 1)
+    if own >= 32 || from >= 32 || own == from || (own >= 16) != (from >= 16) { return false }
+    var changing = false
+    while true {
+        var j = k + 1
+        var steps: u32 = 0
+        var there = true
+        while true {
+            if j == mb.*.count || steps == NEAR { return false }
+            const id = mb.*.first + j
+            const inst = &m.*.insts[id]
+            j += 1
+            if dead(inst) { continue }
+            steps += 1
+            // (What reads registers its operands do not name.)
+            if h.*.rows[inst.*.op].flags & (insts.IS_RETURN | insts.USES_RAX_RDX | insts.USES_CL | insts.IS_BRANCH) != 0 || inst.*.op == insts.OPAQUE { return false }
+            const mine = does(h, id, own)
+            const other = does(h, id, from)
+            if mine & NEEDS != 0 { return false }
+            if mine & READS != 0 {
+                if !there || other & SPOILS != 0 { return false }
+                const back = inst.*.op == copy.*.op && inst.*.cc == 0 && inst.*.count == 2 && inst.*.width == 8 && mir.kindOf(word(h, inst, 0)) == mir.K_REG && mir.kindOf(word(h, inst, 1)) == mir.K_REG && place(h, inst, 0) == from
+                if changing {
+                    var o: u32 = 0
+                    while o < @intCast(u32, inst.*.count) {
+                        const w = word(h, inst, o)
+                        if mir.kindOf(w) == mir.K_REG && place(h, inst, o) == own && mir.roleOf(w) == mir.ROLE_USE && !mir.isTemp(w) {
+                            h.*.a.*.locations[inst.*.first + o] = from
+                            m.*.operands[inst.*.first + o] = named(w, mir.payloadOf(word(h, copy, 1)))
+                        }
+                        o += 1
+                    }
+                    if back { drop(h, inst) }
+                }
+                if back { continue }
+            }
+            if other & WRITES != 0 { there = false }
+            if mine & WRITES != 0 { break }
+        }
+        if changing { break }
+        changing = true
+    }
+    drop(h, copy)
+    return true
+}
+
+fn copies(h: *Hole) -> void {
+    const m = h.*.m
+    var b: u32 = 0
+    while b < m.*.blockCount {
+        const mb = &m.*.blocks[b]
+        var k: u32 = 0
+        while k < mb.*.count {
+            if !dead(&m.*.insts[mb.*.first + k]) { const gone = forward(h, mb, k) }
+            k += 1
+        }
+        b += 1
+    }
+}
+
+// --- registers nobody reads ---
+
+// Whether all the instruction does is to put a value into a register that
+// can be left out: the register, or NONE32.
+fn makes(h: *Hole, id: u32) -> u32 {
+    const m = h.*.m
+    const inst = &m.*.insts[id]
+    const op = inst.*.op
+    if op != insts.MOV && op != insts.MOVS && op != insts.MOV_IMM64 && op != insts.ZEROS && op != insts.PACKED_FILL && op != insts.LEA { return NONE32 }
+    if inst.*.count == 0 || clobbers(h, id) != 0 { return NONE32 }
+    const w = word(h, inst, 0)
+    if mir.kindOf(w) != mir.K_REG || mir.roleOf(w) != mir.ROLE_DEF || mir.isTemp(w) || place(h, inst, 0) >= 32 { return NONE32 }
+    if inst.*.flags & (mir.MI_REMAT | mir.MI_ALLOCATOR_MOVE) != 0 { return place(h, inst, 0) }
+    const v = mir.payloadOf(w)
+    if m.*.vregs[v].flags & mir.V_REMAT != 0 && m.*.vregs[v].remat == id { return place(h, inst, 0) }
+    // (A load of memory of the program's stays: selection left it.)
+    if (op == insts.MOV || op == insts.MOVS) && inst.*.count == 2 && mir.kindOf(word(h, inst, 1)) == mir.K_REG { return place(h, inst, 0) }
+    return NONE32
+}
+
+// The registers read behind instruction `id` become those read before it.
+// Whether it only makes what is not read.
+fn registerStep(h: *Hole, id: u32, live_out: *u32) -> bool {
+    const inst = &h.*.m.*.insts[id]
+    var alive = live_out.*
+    const made = makes(h, id)
+    if made != NONE32 && (alive >> @intCast(u5, made)) & 1 == 0 { return true }
+    const flags = h.*.rows[inst.*.op].flags
+    alive &= ~clobbers(h, id)
+    // (What is written goes before what is read comes.)
+    var round: u32 = 0
+    while round < 2 {
+        var o: u32 = 0
+        while o < @intCast(u32, inst.*.count) {
+            const w = word(h, inst, o)
+            var at = NONE32
+            if mir.kindOf(w) == mir.K_PHYS { at = live.physOf(w) } else if mir.kindOf(w) == mir.K_REG { at = place(h, inst, o) }
+            o += 1
+            if at >= 32 { continue }
+            const mask = @intCast(u32, 1) << @intCast(u5, at)
+            if round == 0 && mir.roleOf(w) == mir.ROLE_DEF { alive &= ~mask }
+            if round == 1 && mir.roleOf(w) != mir.ROLE_DEF && !(mir.kindOf(w) == mir.K_REG && mir.isTemp(w)) { alive |= mask }
+        }
+        round += 1
+    }
+    // (rax, rdx, xmm0, xmm1; rcx: whatever reads them names them, and it
+    // costs nothing to keep them.)
+    if flags & (insts.IS_RETURN | insts.USES_RAX_RDX) != 0 { alive |= 0x30005 }
+    if flags & insts.USES_CL != 0 { alive |= 2 }
+    if inst.*.op == insts.OPAQUE { alive = 0xFFFFFFFF }
+    live_out.* = alive
+    return false
+}
+
+fn unread(h: *Hole) -> u32 {
+    const m = h.*.m
+    const s = m.*.session
+    const mark = ir.mark(s)
+    var entry: [*]u32 = undefined
+    unsafe { entry = @ptrCast([*]u32, ir.alloc(s, (@intCast(usize, m.*.blockCount) + 1) * 4, 4)) }
+    var gone: u32 = 0
+    var changed = true
+    var last = false
+    while changed || !last {
+        // (One more round when nothing changes: it drops.)
+        last = !changed
+        changed = false
+        var b = m.*.blockCount
+        while b > 0 {
+            b -= 1
+            const mb = &m.*.blocks[b]
+            var alive: u32 = 0
+            if mb.*.succ0 != NONE32 { alive |= entry[mb.*.succ0] }
+            if mb.*.succ1 != NONE32 { alive |= entry[mb.*.succ1] }
+            var k = mb.*.count
+            while k > 0 {
+                k -= 1
+                const id = mb.*.first + k
+                if dead(&m.*.insts[id]) { continue }
+                if registerStep(h, id, &alive) && last {
+                    drop(h, &m.*.insts[id])
+                    gone += 1
+                }
+            }
+            if entry[b] != alive {
+                entry[b] = alive
+                changed = true
+            }
+        }
+        if last { break }
+    }
+    ir.release(s, mark)
+    return gone
+}
+
+// --- values that are there already ---
+
+// What the registers and the last slots have in them, as numbers: two
+// places with one number have the same 64 bits.
+const SLOTS: u32 = 32
+const Held = struct {
+    registers: [32]u32
+    slots: [32]u32
+    of: [32]u32
+}
+
+fn fresh(h: *Hole) -> u32 {
+    h.*.numbers += 1
+    return h.*.numbers
+}
+
+fn forget(h: *Hole, held: *Held) -> void {
+    var r: u32 = 0
+    while r < 32 {
+        held.*.registers[r] = fresh(h)
+        held.*.slots[r] = NONE32
+        held.*.of[r] = 0
+        r += 1
+    }
+}
+
+// The number of what place `at` has, asked for or made.
+fn numberAt(h: *Hole, held: *Held, at: u32) -> u32 {
+    if at < 32 { return held.*.registers[at] }
+    const k = (at - 64) & (SLOTS - 1)
+    if held.*.slots[k] != at {
+        held.*.slots[k] = at
+        held.*.of[k] = fresh(h)
+    }
+    return held.*.of[k]
+}
+
+fn hold(held: *Held, at: u32, number: u32) -> void {
+    if at < 32 {
+        held.*.registers[at] = number
+    } else if at != NONE32 {
+        held.*.slots[(at - 64) & (SLOTS - 1)] = at
+        held.*.of[(at - 64) & (SLOTS - 1)] = number
+    }
+}
+
+fn againStep(h: *Hole, held: *Held, id: u32) -> void {
+    const m = h.*.m
+    const inst = &m.*.insts[id]
+    const flags = h.*.rows[inst.*.op].flags
+    const plain = (inst.*.op == insts.MOV || inst.*.op == insts.MOVS) && inst.*.count == 2 && inst.*.width == 8 && mir.kindOf(word(h, inst, 0)) == mir.K_REG && mir.kindOf(word(h, inst, 1)) == mir.K_REG
+    if plain && place(h, inst, 0) != NONE32 && place(h, inst, 1) != NONE32 {
+        const to = place(h, inst, 0)
+        const from = place(h, inst, 1)
+        const number = numberAt(h, held, from)
+        if to < 32 && held.*.registers[to] == number {
+            drop(h, inst)
+            return
+        }
+        if from >= 64 && to < 32 {
+            // (The slot's value in a register of the same kind.)
+            const base: u32 = if inst.*.op == insts.MOVS { 16 } else { 0 }
+            var r = base
+            while r < base + 16 {
+                if held.*.registers[r] == number {
+                    h.*.a.*.locations[inst.*.first + 1] = r
+                    h.*.changed += 1
+                    h.*.reloads += 1
+                    break
+                }
+                r += 1
+            }
+        }
+        hold(held, to, if inst.*.cc == 0 { number } else { fresh(h) })
+        return
+    }
+    if inst.*.op == insts.OPAQUE {
+        forget(h, held)
+        return
+    }
+    var written = clobbers(h, id)
+    if flags & insts.USES_RAX_RDX != 0 { written |= 5 }
+    var o: u32 = 0
+    while o < @intCast(u32, inst.*.count) {
+        const w = word(h, inst, o)
+        const kind = mir.kindOf(w)
+        if kind == mir.K_REG && (mir.isTemp(w) || mir.roleOf(w) != mir.ROLE_USE) {
+            hold(held, place(h, inst, o), fresh(h))
+        } else if kind == mir.K_PHYS && mir.roleOf(w) != mir.ROLE_USE {
+            const at = live.physOf(w)
+            if at < 32 { held.*.registers[at] = fresh(h) }
+        } else if kind == mir.K_SLOT {
+            hold(held, mir.payloadOf(w) + 64, fresh(h))
+        }
+        o += 1
+    }
+    o = 0
+    while written != 0 {
+        if written & 1 != 0 { held.*.registers[o] = fresh(h) }
+        written = written >> 1
+        o += 1
+    }
+}
+
+fn again(h: *Hole) -> void {
+    const m = h.*.m
+    const s = m.*.session
+    const count = m.*.blockCount
+    if count > BLOCKS { return }
+    const mark = ir.mark(s)
+    var ways: [*]u32 = undefined
+    var from: [*]u32 = undefined
+    var ends: [*]Held = undefined
+    unsafe {
+        ways = @ptrCast([*]u32, ir.alloc(s, (@intCast(usize, count) + 1) * 4, 4))
+        from = @ptrCast([*]u32, ir.alloc(s, (@intCast(usize, count) + 1) * 4, 4))
+        ends = @ptrCast([*]Held, ir.alloc(s, (@intCast(usize, count) + 1) * @sizeOf(Held), 4))
+    }
+    var b: u32 = 0
+    while b < count {
+        ways[b] = 0
+        from[b] = NONE32
+        b += 1
+    }
+    b = 0
+    while b < count {
+        const mb = &m.*.blocks[b]
+        if mb.*.succ0 != NONE32 {
+            ways[mb.*.succ0] += 1
+            from[mb.*.succ0] = b
+        }
+        if mb.*.succ1 != NONE32 {
+            ways[mb.*.succ1] += 1
+            from[mb.*.succ1] = b
+        }
+        b += 1
+    }
+    b = 0
+    while b < count {
+        const mb = &m.*.blocks[b]
+        const held = &ends[b]
+        // (A block one block leads to begins with what that one has.)
+        if b != 0 && ways[b] == 1 && from[b] < b { held.* = ends[from[b]] } else { forget(h, held) }
+        var k: u32 = 0
+        while k < mb.*.count {
+            if !dead(&m.*.insts[mb.*.first + k]) { againStep(h, held, mb.*.first + k) }
+            k += 1
+        }
+        b += 1
+    }
+    ir.release(s, mark)
+}
+
+// --- flags that are still there ---
+
+// Who reads the flags behind instruction k, up to the next that writes
+// them: whether all ask only for zero; `change`: they ask for `cc` then.
+fn ask(h: *Hole, mb: *const mir.MBlock, k: u32, cc: u8, change: bool) -> bool {
+    var j = k + 1
+    while j < mb.*.count {
+        const reader = &h.*.m.*.insts[mb.*.first + j]
+        j += 1
+        if dead(reader) { continue }
+        const flags = h.*.rows[reader.*.op].flags
+        if flags & insts.READS_FLAGS != 0 {
+            if flags & insts.WRITES_FLAGS != 0 || !zeroOnly(reader.*.cc) { return false }
+            if change { reader.*.cc = if reader.*.cc == 5 { cc } else { cc ^ 1 } }
+        }
+        if flags & insts.WRITES_FLAGS != 0 { return true }
+    }
+    return true
+}
+
+fn conditions(h: *Hole) -> u32 {
+    const m = h.*.m
+    var asked: u32 = 0
+    var b: u32 = 0
+    while b < m.*.blockCount {
+        const mb = &m.*.blocks[b]
+        var cc: u8 = 0
+        // The registers that have the condition: its byte, all of it.
+        var bytes: u32 = 0
+        var whole: u32 = 0
+        var k: u32 = 0
+        while k < mb.*.count {
+            const id = mb.*.first + k
+            const inst = &m.*.insts[id]
+            k += 1
+            if dead(inst) { continue }
+            const flags = h.*.rows[inst.*.op].flags
+            const alone = inst.*.count >= 1 && mir.kindOf(word(h, inst, 0)) == mir.K_REG && place(h, inst, 0) < 16
+            if inst.*.op == insts.SETCC {
+                bytes = 0
+                whole = 0
+                if alone && inst.*.count == 1 && inst.*.cc < 16 {
+                    cc = inst.*.cc
+                    bytes = @intCast(u32, 1) << @intCast(u5, place(h, inst, 0))
+                }
+                continue
+            }
+            if bytes | whole == 0 { continue }
+            const pair = alone && inst.*.count == 2 && mir.kindOf(word(h, inst, 1)) == mir.K_REG && place(h, inst, 1) < 16
+            const right = if pair { @intCast(u32, 1) << @intCast(u5, place(h, inst, 1)) } else { 0 }
+            if inst.*.op == insts.TEST && pair && place(h, inst, 0) == place(h, inst, 1) && (whole & right != 0 || (inst.*.width == 1 && bytes & right != 0)) {
+                if ask(h, mb, k - 1, cc, false) {
+                    const all = ask(h, mb, k - 1, cc, true)
+                    drop(h, inst)
+                    asked += 1
+                    continue
+                }
+            }
+            if flags & (insts.WRITES_FLAGS | insts.IS_CALL | insts.USES_RAX_RDX) != 0 || clobbers(h, id) != 0 {
+                bytes = 0
+                whole = 0
+                continue
+            }
+            const has = if inst.*.op == insts.MOVZX && pair && (bytes | whole) & right != 0 { 2 } else if inst.*.op == insts.MOV && inst.*.width == 8 && pair && whole & right != 0 { 1 } else { 0 }
+            var o: u32 = 0
+            while o < @intCast(u32, inst.*.count) {
+                const w = word(h, inst, o)
+                var at: u32 = 32
+                if mir.kindOf(w) == mir.K_REG && (mir.isTemp(w) || mir.roleOf(w) != mir.ROLE_USE) { at = place(h, inst, o) }
+                if mir.kindOf(w) == mir.K_PHYS && mir.roleOf(w) != mir.ROLE_USE { at = live.physOf(w) }
+                if at < 32 {
+                    bytes &= ~(@intCast(u32, 1) << @intCast(u5, at))
+                    whole &= ~(@intCast(u32, 1) << @intCast(u5, at))
+                }
+                o += 1
+            }
+            if has != 0 {
+                bytes |= @intCast(u32, 1) << @intCast(u5, place(h, inst, 0))
+                whole |= @intCast(u32, 1) << @intCast(u5, place(h, inst, 0))
+            }
+        }
+        b += 1
+    }
+    return asked
+}
+
+// A condition as a number that nobody reads any more is not made.
+fn unasked(h: *Hole) -> void {
+    const m = h.*.m
+    const s = m.*.session
+    const mark = ir.mark(s)
+    var reads: [*]u32 = undefined
+    unsafe { reads = @ptrCast([*]u32, ir.alloc(s, (@intCast(usize, m.*.vregCount) + 1) * 4, 4)) }
+    var v: u32 = 0
+    while v < m.*.vregCount {
+        reads[v] = 0
+        v += 1
+    }
+    var round: u32 = 0
+    while round < 3 {
+        // Round 0 counts, the others drop: movzx first, then setcc.
+        var b: u32 = 0
+        while b < m.*.blockCount {
+            const mb = &m.*.blocks[b]
+            var k: u32 = 0
+            while k < mb.*.count {
+                const inst = &m.*.insts[mb.*.first + k]
+                k += 1
+                // (A copy within one register is no code, but hands the
+                // value on to another number: it reads.)
+                const hands = round == 0 && (inst.*.op == insts.MOV || inst.*.op == insts.MOVS) && inst.*.count == 2 && mir.kindOf(word(h, inst, 0)) == mir.K_REG && mir.kindOf(word(h, inst, 1)) == mir.K_REG && place(h, inst, 0) == place(h, inst, 1)
+                if dead(inst) && !hands { continue }
+                const goes = round != 0 && (inst.*.op == insts.SETCC && inst.*.count == 1 || inst.*.op == insts.MOVZX && inst.*.count == 2) && mir.kindOf(word(h, inst, 0)) == mir.K_REG && mir.roleOf(word(h, inst, 0)) == mir.ROLE_DEF && reads[mir.payloadOf(word(h, inst, 0))] == 0
+                if round != 0 && !goes { continue }
+                var o: u32 = 0
+                while o < @intCast(u32, inst.*.count) {
+                    const w = word(h, inst, o)
+                    if mir.kindOf(w) == mir.K_REG && mir.roleOf(w) != mir.ROLE_DEF { if goes { reads[mir.payloadOf(w)] -= 1 } else { reads[mir.payloadOf(w)] += 1 } }
+                    o += 1
+                }
+                if goes { drop(h, inst) }
+            }
+            b += 1
+        }
+        round += 1
+    }
+    ir.release(s, mark)
+}
+
+// --- forms ---
+
+fn asAdd(h: *Hole, inst: *mir.MInst, from: u32) -> void {
+    const m = h.*.m
+    const first = inst.*.first
+    const target = m.*.operands[first]
+    m.*.operands[first] = mir.operand(mir.K_REG, mir.ROLE_USE_DEF, mir.C_REG, 0, mir.CLASS_GP, mir.payloadOf(target))
+    if from == 0 {
+        m.*.operands[first + 1] = mir.operand(mir.K_IMM, 0, 0, 0, 0, mir.payloadOf(m.*.operands[first + 3]))
+    } else {
+        m.*.operands[first + 1] = m.*.operands[first + from]
+        h.*.a.*.locations[first + 1] = h.*.a.*.locations[first + from]
+    }
+    inst.*.op = insts.ADD
+    inst.*.count = 2
+    h.*.changed += 1
+}
+
+// An instruction whose flags nobody reads, in a shorter form.
+fn shorter(h: *Hole, inst: *mir.MInst) -> void {
+    const m = h.*.m
+    if inst.*.op == insts.MOV_IMM64 {
+        const at = place(h, inst, 0)
+        if at < 16 && mir.payloadOf(word(h, inst, 1)) == 0 && mir.payloadOf(word(h, inst, 2)) == 0 {
+            const target = word(h, inst, 0)
+            m.*.operands[inst.*.first + 1] = mir.operand(mir.K_REG, mir.ROLE_USE, mir.C_REG, 0, mir.CLASS_GP, mir.payloadOf(target))
+            h.*.a.*.locations[inst.*.first + 1] = at
+            inst.*.op = insts.XOR
+            inst.*.width = 4
+            inst.*.count = 2
+            h.*.changed += 1
+        }
+        return
+    }
+    if inst.*.op == insts.LEA && inst.*.count == 4 && mir.kindOf(word(h, inst, 1)) == mir.K_REG {
+        const at = place(h, inst, 0)
+        const base = place(h, inst, 1)
+        const what = word(h, inst, 3)
+        if at >= 16 { return }
+        if mir.kindOf(word(h, inst, 2)) == mir.K_NONE {
+            if at == base { asAdd(h, inst, 0) }
+            return
+        }
+        if mir.payloadOf(what) != 0 { return }
+        const index = place(h, inst, 2)
+        if at == base && mir.scaleOf(what) == 0 { asAdd(h, inst, 2) } else if at == index && mir.scaleOf(what) == 0 { asAdd(h, inst, 1) }
+    }
+}
+
+// Whether the condition reads nothing but whether the result was zero.
+fn zeroOnly(cc: u8) -> bool { return cc == 4 || cc == 5 }
+
+// `test r, r` at k of the block: whether the flags are there already.
+fn known(h: *Hole, mb: *const mir.MBlock, k: u32) -> bool {
+    const m = h.*.m
+    const probe = &m.*.insts[mb.*.first + k]
+    const at = place(h, probe, 0)
+    if probe.*.count != 2 || mir.kindOf(word(h, probe, 1)) != mir.K_REG || at >= 16 || place(h, probe, 1) != at { return false }
+    // What made r.
+    var j = k
+    var maker: *mir.MInst = probe
+    while true {
+        if j == 0 { return false }
+        j -= 1
+        maker = &m.*.insts[mb.*.first + j]
+        if dead(maker) { continue }
+        const flags = h.*.rows[maker.*.op].flags
+        if flags & insts.WRITES_FLAGS != 0 { break }
+        if flags & (insts.IS_CALL | insts.IS_BRANCH) != 0 || h.*.rows[maker.*.op].clobbers != 0 { return false }
+        var o: u32 = 0
+        while o < @intCast(u32, maker.*.count) {
+            const w = word(h, maker, o)
+            if mir.kindOf(w) == mir.K_REG && (mir.isTemp(w) || mir.roleOf(w) & mir.ROLE_DEF != 0) && place(h, maker, o) == at { return false }
+            // (The simple allocator's loads name their register.)
+            if mir.kindOf(w) == mir.K_PHYS && mir.roleOf(w) & mir.ROLE_DEF != 0 && live.physOf(w) == at { return false }
+            o += 1
+        }
+    }
+    const op = maker.*.op
+    if maker.*.count != 2 && op != insts.NEG { return false }
+    if maker.*.width != probe.*.width || mir.kindOf(word(h, maker, 0)) != mir.K_REG || place(h, maker, 0) != at { return false }
+    const logic = op == insts.AND || op == insts.OR || op == insts.XOR
+    const shift = (op == insts.SHL || op == insts.SHR || op == insts.SAR) && mir.kindOf(word(h, maker, 1)) == mir.K_IMM && mir.payloadOf(word(h, maker, 1)) & (@intCast(u32, maker.*.width) * 8 - 1) != 0
+    if logic { return true }
+    if op != insts.ADD && op != insts.SUB && op != insts.NEG && !shift { return false }
+    // Who reads them.
+    j = k + 1
+    while j < mb.*.count {
+        const reader = &m.*.insts[mb.*.first + j]
+        j += 1
+        if dead(reader) { continue }
+        const flags = h.*.rows[reader.*.op].flags
+        if flags & insts.READS_FLAGS != 0 && !zeroOnly(reader.*.cc) { return false }
+        if flags & insts.WRITES_FLAGS != 0 { break }
+    }
+    return true
+}
+
+fn forms(h: *Hole) -> void {
+    const m = h.*.m
+    var b: u32 = 0
+    while b < m.*.blockCount {
+        const mb = &m.*.blocks[b]
+        var read = false
+        var k = mb.*.count
+        while k > 0 {
+            k -= 1
+            const inst = &m.*.insts[mb.*.first + k]
+            if dead(inst) { continue }
+            const flags = h.*.rows[inst.*.op].flags
+            if !read { shorter(h, inst) }
+            if flags & insts.WRITES_FLAGS != 0 { read = false }
+            if flags & insts.READS_FLAGS != 0 { read = true }
+        }
+        k = 0
+        while k < mb.*.count {
+            const inst = &m.*.insts[mb.*.first + k]
+            if !dead(inst) && inst.*.op == insts.TEST && known(h, mb, k) { drop(h, inst) }
+            k += 1
+        }
+        b += 1
+    }
+}
+
+// The number of instructions changed or dropped.
+pub fn run(m: *mir.MFunc, a: *const mir.Result) -> u32 {
+    const s = m.*.session
+    var h: Hole = undefined
+    h.m = m
+    h.a = a
+    h.changed = 0
+    h.numbers = 0
+    h.reloads = 0
+    unsafe { h.rows = @ptrCast([*]insts.Row, ir.alloc(s, @intCast(usize, insts.ROWS) * @sizeOf(insts.Row), 4)) }
+    insts.fill(h.rows)
+    slots(&h)
+    if conditions(&h) != 0 { unasked(&h) }
+    copies(&h)
+    again(&h)
+    // (A load that is gone may have been the last one of its slot.)
+    if unread(&h) != 0 || h.reloads != 0 { slots(&h) }
+    forms(&h)
+    return h.changed
+}

@@ -1,0 +1,211 @@
+// The table of a program's block literals (.mlx_tasks), which the
+// executable's symbol table is written with (symbol_table.mlx): what each
+// `{ ... }` given to std.task, std.thread or a function of the program's
+// own captures and gives, for the tools that show a program's tasks (MLX
+// Codemap, Observatory). A program without a literal has no table. It is
+//
+//     "MLXTASKS", literals (u32), captures (u32),
+//     per literal, a u32 each:
+//         code offset of its function from .text (NONE: it has none of
+//             its own, its body stands where it is called),
+//         path, line, column, last line     (from 1)
+//         kind       1 block, 2 scope, 3 task, 4 each, 5 thread
+//         result     the type it gives
+//         extent     what ends every run of it before what it captures by
+//                    reference ends: 1 the call that takes it, 2 the scope
+//                    literal it is spawned in, 3 nothing its place shows
+//         extent of  the number of that scope literal here (from 0), or NONE
+//         first capture, captures
+//         bytes      of its context, the header with them
+//     per capture, a u32 each:
+//         name, type,
+//         mode       1 by reference, 2 by copy, 3 by move
+//     the texts, each ended by a NUL.
+//
+// (A path, a type and a name are the byte of the texts they begin at.)
+const mem = @import("../../../std/bootstrap/mem.mlx")
+const elf = @import("../../../std/bootstrap/elf.mlx")
+const allocator_module = @import("../../../std/bootstrap/allocator.mlx")
+const vector = @import("../../../std/bootstrap/vector.mlx")
+const lir = @import("../ir/lir.mlx")
+const lower = @import("../ir/lower.mlx")
+const blocks = @import("../ir/lowering/blocks.mlx")
+const block_table = @import("../sema/block_table.mlx")
+const type_names = @import("../sema/type_names.mlx")
+const type_module = @import("../sema/types/type.mlx")
+const types_store = @import("../sema/types/store.mlx")
+const encoder_module = @import("../backend/x86_64/encoder.mlx")
+const modules = @import("../modules.mlx")
+
+const Allocator = allocator_module.Allocator
+
+const HEADER: usize = 16
+const LITERAL: usize = 48
+const CAPTURE: usize = 12
+const NONE: usize = 4294967295
+const LONGEST: usize = 240
+
+const BY_CALL: usize = 1
+const BY_SCOPE: usize = 2
+const BY_NOTHING: usize = 3
+
+// Bytes that grow.
+const Bytes = struct {
+    allocator: Allocator
+    items: [*]u8
+    length: usize
+    capacity: usize
+}
+
+fn grow(bytes: *Bytes, more: usize) -> bool {
+    if bytes.*.length + more <= bytes.*.capacity { return true }
+    const capacity = (bytes.*.length + more) * 2 + 4096
+    const memory = bytes.*.allocator.alloc(capacity, 8)
+    if memory == null { return false }
+    if bytes.*.length > 0 { mem.copy(memory.?, bytes.*.items, bytes.*.length) }
+    bytes.*.items = memory.?
+    bytes.*.capacity = capacity
+    return true
+}
+
+fn putWord(bytes: *Bytes, value: usize) -> bool {
+    if !grow(bytes, 4) { return false }
+    elf.writeU32(bytes.*.items, bytes.*.length, @intCast(u32, value & NONE))
+    bytes.*.length += 4
+    return true
+}
+
+// The place of a text among the texts, once for all that are the same;
+// NONE without memory for it.
+fn textAt(texts: *Bytes, pointer: [*]const u8, length: usize) -> usize {
+    var start: usize = 0
+    while start < texts.*.length {
+        var at: usize = 0
+        while at < length && texts.*.items[start + at] == pointer[at] { at += 1 }
+        if at == length && texts.*.items[start + at] == 0 { return start }
+        while texts.*.items[start] != 0 { start += 1 }
+        start += 1
+    }
+    if !grow(texts, length + 1) { return NONE }
+    var at: usize = 0
+    while at < length {
+        texts.*.items[start + at] = pointer[at]
+        at += 1
+    }
+    texts.*.items[start + length] = 0
+    texts.*.length += length + 1
+    return start
+}
+
+fn typeAt(texts: *Bytes, builder: *lower.LirBuilder, type_id: usize) -> usize {
+    var name: [256]u8 = undefined
+    var length: usize = 0
+    type_names.write(builder.*.typeStore, builder.*.symbolStore, type_id, &name, &length, LONGEST)
+    return textAt(texts, &name, length)
+}
+
+// The number of the literal whose scope ends the task `index`: the last
+// before it that analysis has as `scope` (a body expanded at two calls has
+// its literals twice).
+fn scopeOf(queue: *vector.Vector, index: usize, scope: usize) -> usize {
+    var at = index
+    while at > 0 {
+        at -= 1
+        if blocks.pendingAt(queue, at).*.literal == scope { return at }
+    }
+    return NONE
+}
+
+// The table of the literals `builder` lowered, whose functions are in the
+// code of `enc`: its bytes and their number, 0 where there is none; false
+// without memory for it.
+pub fn build(allocator: Allocator, loader: *modules.Loader, builder: *lower.LirBuilder, ir: *lir.Lir, enc: *encoder_module.Encoder) -> (bool, [*]u8, usize) {
+    const queue = builder.*.blockFunctions
+    const count = queue.*.length
+    var literals = Bytes.{ .allocator = allocator, .items = undefined, .length = 0, .capacity = 0 }
+    var captures = Bytes.{ .allocator = allocator, .items = undefined, .length = 0, .capacity = 0 }
+    var texts = Bytes.{ .allocator = allocator, .items = undefined, .length = 0, .capacity = 0 }
+    if count == 0 { return -> (true, literals.items, 0) }
+    if !grow(&literals, HEADER + count * LITERAL) || !grow(&captures, 4096) || !grow(&texts, 4096) { return -> (false, literals.items, 0) }
+    literals.length = HEADER
+    var index: usize = 0
+    while index < count {
+        const pending = blocks.pendingAt(queue, index)
+        const literal = block_table.literalAt(pending.*.literal)
+        const kind = blocks.kindOf(builder.*.typeStore, pending.*.blockType)
+        const symbol = lir.getSymbol(ir, pending.*.symbolId)
+        const found = encoder_module.findSymbol(enc, symbol.pointer, symbol.length)
+        const module = modules.moduleAt(loader, pending.*.moduleId)
+        var path: usize = NONE
+        unsafe { path = textAt(&texts, @ptrCast([*]const u8, module.*.pathPointer), module.*.pathLength) }
+        const first = captures.length / CAPTURE
+        var capture = literal.*.firstCapture
+        while capture != block_table.NONE {
+            const value = block_table.captureAt(capture)
+            const name = textAt(&texts, value.*.namePointer, value.*.nameLength)
+            const written = typeAt(&texts, builder, value.*.typeId)
+            if !putWord(&captures, name) || !putWord(&captures, written) || !putWord(&captures, @intCast(usize, value.*.mode) + 1) { return -> (false, literals.items, 0) }
+            capture = value.*.next
+        }
+        const result = types_store.Store.get(builder.*.typeStore, types_store.Store.calledAs(builder.*.typeStore, pending.*.blockType)).*.lhs
+        var extent = BY_CALL
+        var extent_of = NONE
+        if kind == type_module.BLOCK_TASK || kind == type_module.BLOCK_THREAD {
+            extent = BY_NOTHING
+            if kind == type_module.BLOCK_TASK && literal.*.scope != block_table.NONE { extent_of = scopeOf(queue, index, literal.*.scope) }
+            if extent_of != NONE { extent = BY_SCOPE }
+        }
+        const began = placeOf(loader, pending.*.moduleId, pending.*.offset)
+        const ended = placeOf(loader, pending.*.moduleId, pending.*.endOffset)
+        const words: [12]usize = [12]usize{
+            if found.0 { found.1 } else { NONE },
+            path,
+            began.0,
+            began.1,
+            ended.0,
+            kind,
+            typeAt(&texts, builder, result),
+            extent,
+            extent_of,
+            first,
+            captures.length / CAPTURE - first,
+            pending.*.contextBytes,
+        }
+        var word: usize = 0
+        while word < 12 {
+            if !putWord(&literals, words[word]) { return -> (false, literals.items, 0) }
+            word += 1
+        }
+        index += 1
+    }
+    unsafe { mem.copy(literals.items, @ptrCast([*]const u8, "MLXTASKS"), 8) }
+    elf.writeU32(literals.items, 8, @intCast(u32, count))
+    elf.writeU32(literals.items, 12, @intCast(u32, captures.length / CAPTURE))
+    if !append(&literals, &captures) || !append(&literals, &texts) { return -> (false, literals.items, 0) }
+    return -> (true, literals.items, literals.length)
+}
+
+fn append(to: *Bytes, from: *const Bytes) -> bool {
+    if !grow(to, from.*.length) { return false }
+    if from.*.length > 0 { unsafe { mem.copy(@ptrFromInt([*]u8, @intFromPtr(to.*.items) + to.*.length), from.*.items, from.*.length) } }
+    to.*.length += from.*.length
+    return true
+}
+
+// The line and the column (from 1) of byte `offset` of the module.
+fn placeOf(loader: *modules.Loader, module_id: usize, offset: usize) -> (usize, usize) {
+    const written = modules.moduleSource(loader, module_id)
+    var line: usize = 1
+    var column: usize = 1
+    var at: usize = 0
+    while at < offset && at < written.length {
+        if written[at] == 10 {
+            line += 1
+            column = 1
+        } else {
+            column += 1
+        }
+        at += 1
+    }
+    return -> (line, column)
+}

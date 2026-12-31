@@ -25,11 +25,11 @@ def emit(name, pairs):
         offsets.append(pos)
         pos += len(l) + 1
     out = ['pub const %s_COUNT: u32 = %d\n' % (name, len(codes))]
-    out.append('pub var %s_CODES = [%d]u16{\n' % (name, len(codes)))
+    out.append('pub const %s_CODES = [%d]u16{\n' % (name, len(codes)))
     for i in range(0, len(codes), 16):
         out.append('    ' + ', '.join(str(c) for c in codes[i:i + 16]) + ',\n')
     out.append('}\n')
-    out.append('pub var %s_OFFSETS = [%d]u16{\n' % (name, len(offsets)))
+    out.append('pub const %s_OFFSETS = [%d]u16{\n' % (name, len(offsets)))
     for i in range(0, len(offsets), 16):
         out.append('    ' + ', '.join(str(c) for c in offsets[i:i + 16]) + ',\n')
     out.append('}\n')

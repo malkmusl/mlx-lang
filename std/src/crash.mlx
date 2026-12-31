@@ -20,13 +20,12 @@
 //
 // A failed runtime check (an index out of range, a subtraction below zero
 // or an overflow) is compiled to an illegal instruction; an overflow's
-// says that it is one (trapReason), and the report says "integer
-// overflow" for it. The compiler
-// writes a symbol table that names every function path:line:name; the
-// handler reads it from the file each address is in (the program, a
-// compositor module, a C library: /proc/self/maps says which), and walks
-// the frame pointers for the callers. Without a name an address is shown
-// as the file and the offset in it.
+// and a union's wrong tag's say what they are (trapReason), and so does
+// the report. The compiler writes a symbol table that names every function
+// path:line:name; the handler reads it from the file each address is in
+// (the program, a compositor module, a C library: /proc/self/maps says
+// which), and walks the frame pointers for the callers. Without a name an
+// address is shown as the file and the offset in it.
 //
 // On a system without those files (brixOS: its Linux layer has
 // /proc/self/exe alone) the report is the same: the program's own file
@@ -41,6 +40,16 @@
 //
 //     webcore-dump: crashed: segmentation fault touching 0x0
 //       at _ZN7WebCore4Node11appendChildERS0_+0x1f (WebCore::Node::appendChild(WebCore::Node&)) defined at Source/WebCore/dom/Node.cpp:812
+//
+// Where the compiler copied a function into its caller (the fast back
+// end, MLX_FX=2) one address is in both, and in all between where a copy
+// stands in a copy: the line table says in which ("MLXCOPYS", formats.md),
+// and the report has a frame for each as if they had been called, the
+// callee's first, the last the one whose symbol the address is in. The
+// others say so ("inlined"), and their offsets are in the last one's code:
+//
+//       at projects/desktop/files/main.mlx:1234:drawRow+0x2f3 (inlined) at projects/desktop/files/main.mlx:1240
+//       from projects/desktop/files/main.mlx:1580:redraw+0x2f3 at projects/desktop/files/main.mlx:1592
 //
 // The file is mapped (read-only) once for all the frames in it, and its
 // functions sorted by address once into memory the handler maps, so a
@@ -112,8 +121,10 @@ const blocks = @import("../bootstrap/thread_block.mlx")
 
 const EINTR: isize = -4
 // The handler's own stack: a stack overflow is one of the crashes to
-// report, and the handler could not run on the stack that overflowed.
-const HANDLER_STACK_SIZE: usize = 262144
+// report, and the handler could not run on the stack that overflowed. Room
+// for a fault in the handler too, whose report runs below the first one's
+// (in a C program about 300 KiB; the mappings under the stack are others').
+const HANDLER_STACK_SIZE: usize = 524288
 // siginfo_t: signo, errno, code, then (padding) the faulting address.
 const SI_ADDR_OFFSET: usize = 16
 // fail() sends itself this, with the reason, so the handler can say where
@@ -210,7 +221,9 @@ var entered: usize = 0
 // or for describeReturn to let go, which wakes the sleepers only when
 // GATE_WAITING was set. Only the reporting thread's own fault is a fault
 // while naming. (A thread's id: gettid on Linux, below 2^31; thread_self on
-// brixOS.)
+// brixOS.) So what the report and the naming keep in this module's
+// variables is the gate holder's: that is what the `unsafe` around them
+// states.
 var reportingThread: u32 = 0
 const GATE_WAITING: u32 = 0x80000000
 
@@ -219,11 +232,11 @@ const GATE_WAITING: u32 = 0x80000000
 // fault while naming).
 fn takeGate(thread: u32) -> bool {
     while true {
-        const taken = @cmpxchgStrong(u32, &reportingThread, 0, thread, acquire, monotonic)
+        const taken = unsafe { @cmpxchgStrong(u32, &reportingThread, 0, thread, acquire, monotonic) }
         if taken.0 { return true }
         if taken.1 & ~GATE_WAITING == thread { return false }
         const marked = taken.1 | GATE_WAITING
-        if taken.1 == marked || @cmpxchgStrong(u32, &reportingThread, taken.1, marked, monotonic, monotonic).0 { waits.wait(&reportingThread, marked) }
+        unsafe { if taken.1 == marked || @cmpxchgStrong(u32, &reportingThread, taken.1, marked, monotonic, monotonic).0 { waits.wait(&reportingThread, marked) } }
     }
     return false
 }
@@ -231,8 +244,8 @@ fn takeGate(thread: u32) -> bool {
 // Lets the gate go (describeReturn's): the sleepers are woken, all of
 // them, only when one set GATE_WAITING.
 fn releaseGate() -> void {
-    const was = @atomicRmw(u32, &reportingThread, xchg, 0, release)
-    if was & GATE_WAITING != 0 { waits.wake(&reportingThread, waits.ALL) }
+    const was = unsafe { @atomicRmw(u32, &reportingThread, xchg, 0, release) }
+    unsafe { if was & GATE_WAITING != 0 { waits.wake(&reportingThread, waits.ALL) } }
 }
 var reportMessage: usize = 0
 var reportMessageLength: usize = 0
@@ -249,10 +262,13 @@ var reportNameLength: usize = 0
 // The crash itself, kept at the handler's first step, before anything
 // that may fail: the signal, the address it says (a memory fault's) and
 // where the program stopped. A run that follows one that failed before
-// its reason was said says these in its place (putSignal, sayBare).
+// its reason was said says these in its place (putKnown, sayBare).
 var reportSignal: usize = 0
 var reportFault: usize = 0
 var reportRip: usize = 0
+// Of a failure (fail()): its reason, 0 when it was a crash.
+var reportReason: usize = 0
+var reportReasonLength: usize = 0
 // Whether the frames are all gathered (the callers too: until then the
 // place it stopped at is the only one), and whether the report is on
 // stderr: a fault after that (saying the build ids of a failed run's
@@ -334,6 +350,33 @@ fn putHex(at: [*]u8, length: *usize, value: usize) -> void {
         }
         if shift == 0 { break }
         shift -= 4
+    }
+}
+
+// The functions one address is in (describe's lines), from `from` to
+// `length`, on one line: "CALLEE in CALLER".
+pub fn joinFrames(at: [*]u8, length: *usize, from: usize) -> void {
+    var joints: usize = 0
+    var index = from
+    while index < length.* {
+        if at[index] == 10 { joints += 1 }
+        index += 1
+    }
+    // (No room: they stay a line each.)
+    if length.* + joints * 3 >= TEXT_SIZE { return }
+    index = length.*
+    length.* += joints * 3
+    while joints > 0 {
+        index -= 1
+        if at[index] == 10 {
+            joints -= 1
+            at[index + joints * 3] = 32
+            at[index + joints * 3 + 1] = 105
+            at[index + joints * 3 + 2] = 110
+            at[index + joints * 3 + 3] = 32
+        } else {
+            at[index + joints * 3] = at[index]
+        }
     }
 }
 
@@ -432,6 +475,18 @@ export fn mlxCompositorCrashed(signal: i32, info: usize, context: usize) -> void
     if info != 0 { fault = wordsAt(info)[SI_ADDR_OFFSET / 8] }
     reportRip = rip
     reportFault = fault
+    // fail()'s reason, if the signal is its (sent by this process).
+    reportReason = 0
+    if signal == 12 && info != 0 {
+        const words = wordsAt(info)
+        const own = os.processId()
+        if words[1] & 4294967295 == SI_QUEUE && own > 0 && words[2] & 4294967295 == own && words[3] != 0 {
+            const reason = wordsAt(words[3])
+            reportReason = reason[0]
+            reportReasonLength = if reason[1] > 600 { 600 } else { reason[1] }
+            reportStatus = failStatus
+        }
+    }
     reportFrames[0] = rip
     reportFrameCount = 1
     // A watcher sees the program crashed (one store; nothing when it has no
@@ -444,6 +499,11 @@ export fn mlxCompositorCrashed(signal: i32, info: usize, context: usize) -> void
     const context_text = said_text
     const context_length = if said_length > CONTEXT_SHOWN { CONTEXT_SHOWN } else { said_length }
     const has_context = context_text != 0 && context_length > 0 && pageMapped(context_text) && pageMapped(context_text + context_length - 1)
+    // Whether it ran a task of std.task's, or is a Safe Thread, and whose
+    // arena a memory fault was in (one of a thread std started).
+    const placed = blocks.doing != null && blocks.doing.?(block, rsp, &faultDoing)
+    const in_task = placed && faultDoing.thread == 0
+    const fault_holder = if signal == 11 && blocks.holder != null { blocks.holder.?(fault) } else { 0 }
     // A plugin export may have released the arena used by install().
     // Check before mapping scratch space, which could reuse its address.
     if arenaBase != 0 && !pageMapped(arenaBase) {
@@ -502,18 +562,8 @@ export fn mlxCompositorCrashed(signal: i32, info: usize, context: usize) -> void
         putBytes(message, &message_length, name_bytes, name_length)
         putBytes(record, &record_length, name_bytes, name_length)
     }
-    // fail(): its reason, if the signal is its (sent by this process).
-    var failed_text: usize = 0
-    var failed_length: usize = 0
-    if signal == 12 && info != 0 {
-        const words = wordsAt(info)
-        const own = os.processId()
-        if words[1] & 4294967295 == SI_QUEUE && own > 0 && words[2] & 4294967295 == own && words[3] != 0 {
-            const reason = wordsAt(words[3])
-            failed_text = reason[0]
-            failed_length = if reason[1] > 600 { 600 } else { reason[1] }
-        }
-    }
+    const failed_text = reportReason
+    const failed_length = reportReasonLength
     put(message, &message_length, if failed_text != 0 { ": failed: " } else { ": crashed: " })
     put(record, &record_length, "\t")
     const reason_start = message_length
@@ -524,9 +574,25 @@ export fn mlxCompositorCrashed(signal: i32, info: usize, context: usize) -> void
         put(message, &message_length, "illegal instruction (the values' arena is full: ")
         putArenaSize(message, &message_length, arena_end - arena - 8)
         put(message, &message_length, " of values never given back, a loop that does not release its turns with ")
-        put(message, &message_length, if arena == arenaBase { "std.turns)" } else { "std.thread.Turns)" })
+        put(message, &message_length, if arena == arenaBase { "std.turns" } else { "std.thread.Turns" })
+        // In a task: whose arena it ran on is chance where the workers'
+        // and that of the thread that opened the scope differ.
+        if in_task {
+            const opener = if faultDoing.arena != 0 { faultDoing.arena } else if arenaBase != 0 { turns.end(arenaBase) - arenaBase - 8 } else { 0 }
+            put(message, &message_length, if faultDoing.loop != 0 { "; in a parallel loop" } else { "; in a task" })
+            if opener != 0 && opener != faultDoing.workersArena {
+                put(message, &message_length, ", which runs on a worker (an arena of ")
+                putArenaSize(message, &message_length, faultDoing.workersArena)
+                put(message, &message_length, ") or on the thread whose scope or loop it is (")
+                putArenaSize(message, &message_length, opener)
+                put(message, &message_length, ")")
+            }
+        }
+        put(message, &message_length, ")")
     } else if signal == 4 && trapReason(rip) == TRAP_OVERFLOW {
         put(message, &message_length, "integer overflow (a checked + - *, a negation or a signed division left its type's range)")
+    } else if signal == 4 && trapReason(rip) == TRAP_TAG {
+        put(message, &message_length, "a member of a tagged union was read while its tag is another member's")
     } else if signal == 4 {
         put(message, &message_length, "illegal instruction (a failed runtime check: an index or a slice's bounds out of range, a shift by its type's width or more, an absent optional unwrapped)")
     } else if signal == 11 && info != 0 && wordsAt(info)[1] & 4294967295 == SI_KERNEL && registers[TRAP_OFFSET / 8] != TRAP_PAGE_FAULT {
@@ -550,6 +616,7 @@ export fn mlxCompositorCrashed(signal: i32, info: usize, context: usize) -> void
             index += 1
         }
         if opened { put(message, &message_length, ")") }
+        if holdsOverwritten(registers) { put(message, &message_length, "; 0xa5a5a5a5a5a5a5a5 is what a thread's memory is overwritten with when it is given back (an ended task's values, a turn's, a freed block: MLX_THREAD_CHECK=1)") }
     } else if signal == 11 {
         put(message, &message_length, "segmentation fault touching ")
         putHex(message, &message_length, fault)
@@ -558,6 +625,14 @@ export fn mlxCompositorCrashed(signal: i32, info: usize, context: usize) -> void
         // An address below 1 MiB is a null pointer with an offset; the
         // others may be the stack the kernel would not grow.
         if fault >= 1048576 { describeFault(maps, maps_length, fault, rsp, message, &message_length) }
+        if fault_holder != 0 {
+            put(message, &message_length, " in the values' arena of ")
+            if fault_holder == block { put(message, &message_length, "this thread") } else {
+                put(message, &message_length, "thread ")
+                putNumber(message, &message_length, wordsAt(fault_holder)[4] & 0xFFFFFFFF)
+            }
+            if blocks.doing != null && blocks.doing.?(fault_holder, 0, &holderDoing) && holderDoing.thread == 0 { put(message, &message_length, ", which runs a task") }
+        }
     } else if signal == 7 {
         put(message, &message_length, "bus error touching ")
         putHex(message, &message_length, fault)
@@ -672,6 +747,16 @@ export fn mlxCompositorCrashed(signal: i32, info: usize, context: usize) -> void
         }
         put(message, &message_length, "\n")
     }
+    if in_task {
+        put(message, &message_length, if faultDoing.loop != 0 { "  in a parallel loop" } else { "  in a task" })
+        if faultDoing.worker != 0 { put(message, &message_length, ", on a worker of the pool") }
+        if faultDoing.depth > 1 {
+            put(message, &message_length, ", ")
+            putNumber(message, &message_length, faultDoing.depth)
+            put(message, &message_length, " tasks deep on this stack")
+        }
+        put(message, &message_length, "\n")
+    }
     // What is known goes out before the frames are named: that reads the
     // files' symbol tables, seconds in a program of Voyager's size, and
     // whatever ends the process meanwhile (its other threads run on) takes
@@ -681,7 +766,6 @@ export fn mlxCompositorCrashed(signal: i32, info: usize, context: usize) -> void
     sayMessage(message, message_length)
     // A failure: from where fail() was called (fail itself is no news).
     const first_frame: usize = if failed_text != 0 && frame_count > 1 { 1 } else { 0 }
-    if failed_text != 0 { reportStatus = 1 }
     var kept: usize = 0
     while kept < frame_count {
         reportFrames[kept] = frames[kept]
@@ -701,14 +785,26 @@ export fn mlxCompositorCrashed(signal: i32, info: usize, context: usize) -> void
         // The values the naming makes are given back after it.
         const fill = if own != 0 { unsafe { turns.fillWord(own).* } } else { 0 }
         put(message, &message_length, if index == first_frame { "  at " } else { "  from " })
-        const shown_from = message_length
         if (faultWhileNaming || testFault == FAULT_FIRST_FRAME || testFault == FAULT_TWICE) && index == first_frame { storeAt(8) }
         if testFault == FAULT_SECOND_FRAME && index == first_frame + 1 { storeAt(8) }
-        describe(frames[index], index == 0, maps, maps_length, scratch, message, &message_length)
-        if own != 0 { unsafe { turns.moveFill(own, fill) } }
+        // (A frame of the record for each function the address is in.)
         put(record, &record_length, "\t")
-        putBytes(record, &record_length, offsetPointer(message, shown_from), message_length - shown_from)
-        shortenFrame(message, &message_length, shown_from)
+        const kept_from = record_length
+        describe(frames[index], index == 0, maps, maps_length, scratch, record, &record_length)
+        if own != 0 { unsafe { turns.moveFill(own, fill) } }
+        var frame_from = kept_from
+        var frame_at = kept_from
+        while frame_at <= record_length {
+            if frame_at == record_length || record[frame_at] == 10 {
+                if frame_from != kept_from { put(message, &message_length, "\n  from ") }
+                const shown_from = message_length
+                putBytes(message, &message_length, offsetPointer(record, frame_from), frame_at - frame_from)
+                shortenFrame(message, &message_length, shown_from)
+                if frame_at < record_length { record[frame_at] = 9 }
+                frame_from = frame_at + 1
+            }
+            frame_at += 1
+        }
         // A recursion: the same call again and again, said once.
         var repeats: usize = 0
         while index > first_frame && index + 1 < frame_count && frames[index + 1] == frames[index] {
@@ -722,6 +818,19 @@ export fn mlxCompositorCrashed(signal: i32, info: usize, context: usize) -> void
         }
         put(message, &message_length, "\n")
         index += 1
+    }
+    // Where the task, or the Safe Thread, came from.
+    if placed && faultDoing.site != 0 {
+        const fill = if own != 0 { unsafe { turns.fillWord(own).* } } else { 0 }
+        put(message, &message_length, if faultDoing.thread == blocks.OVERDUE { "  the thread was started at " } else if faultDoing.thread != 0 { "  started at " } else if faultDoing.loop != 0 { "  begun at " } else { "  spawned at " })
+        const shown_from = message_length
+        describe(faultDoing.site - 1, false, maps, maps_length, scratch, message, &message_length)
+        joinFrames(message, &message_length, shown_from)
+        if own != 0 { unsafe { turns.moveFill(own, fill) } }
+        put(record, &record_length, if faultDoing.thread != 0 { "\tstarted at " } else if faultDoing.loop != 0 { "\tbegun at " } else { "\tspawned at " })
+        putBytes(record, &record_length, offsetPointer(message, shown_from), message_length - shown_from)
+        shortenFrame(message, &message_length, shown_from)
+        put(message, &message_length, "\n")
     }
     gatherUnnamed = false
     // (Should what follows fail: every frame is said.)
@@ -739,6 +848,22 @@ export fn mlxCompositorCrashed(signal: i32, info: usize, context: usize) -> void
     flushing = true
     live.flush(true)
     os.exit(reportStatus)
+}
+
+// What std.task says of the thread that failed, and of the one whose
+// arena the fault was in.
+var faultDoing: blocks.Doing = undefined
+var holderDoing: blocks.Doing = undefined
+
+// Whether a register holds what the debug runs of std.task and std.turns
+// overwrite with.
+fn holdsOverwritten(registers: [*]const usize) -> bool {
+    var index: usize = 0
+    while index < 16 {
+        if registers[GREGS_OFFSET / 8 + index] == 0xA5A5A5A5A5A5A5A5 { return true }
+        index += 1
+    }
+    return false
 }
 
 // Whether the handler writes the backup files (its report is out).
@@ -864,14 +989,15 @@ fn failedWhileNaming(signal: i32, info: usize, context: usize) -> void {
     var message_length = reportMessageLength
     var record_length = reportRecordLength
     if message_length == 0 {
-        // Before the reason was said: the signal and the address.
+        // Before the reason was said: a failure's, else the signal and
+        // the address.
         record_length = 0
         putName(message, &message_length)
         putName(record, &record_length)
-        put(message, &message_length, ": crashed: ")
+        put(message, &message_length, if reportReason != 0 { ": failed: " } else { ": crashed: " })
         put(record, &record_length, "\t")
-        putSignal(message, &message_length)
-        putSignal(record, &record_length)
+        putKnown(message, &message_length)
+        putKnown(record, &record_length)
         put(message, &message_length, "\n")
     }
     var scratch: [*]u8 = undefined
@@ -943,17 +1069,24 @@ fn failedWhileNaming(signal: i32, info: usize, context: usize) -> void {
 
 // The program's name as the report says it ("mlx" when it is not known).
 fn putName(at: [*]u8, length: *usize) -> void {
-    if reportNameLength == 0 {
-        put(at, length, "mlx")
-        return
+    // (`unsafe`: whoever says a report has its gate, and wrote the name.)
+    unsafe {
+        if reportNameLength == 0 {
+            put(at, length, "mlx")
+            return
+        }
+        const name: [*]const u8 = &reportName
+        putBytes(at, length, name, reportNameLength)
     }
-    const name: [*]const u8 = &reportName
-    putBytes(at, length, name, reportNameLength)
 }
 
-// The reason as the handler's first step knows it: "signal NUMBER", and
-// for a memory fault " touching 0xADDRESS".
-fn putSignal(at: [*]u8, length: *usize) -> void {
+// The reason as the handler's first step knows it: a failure's, else
+// "signal NUMBER", and for a memory fault " touching 0xADDRESS".
+fn putKnown(at: [*]u8, length: *usize) -> void {
+    if reportReason != 0 {
+        unsafe { putBytes(at, length, @ptrFromInt([*]const u8, reportReason), reportReasonLength) }
+        return
+    }
     put(at, length, "signal ")
     putNumber(at, length, reportSignal)
     if reportSignal == 11 || reportSignal == 7 {
@@ -969,21 +1102,27 @@ fn putSignal(at: [*]u8, length: *usize) -> void {
 //
 //     voyager: crashed: signal 11 touching 0x3 at 0x4a1c22 (NOTE)
 //
+// Of a failure its reason, which it brought along:
+//
+//     voyager: failed: REASON (NOTE)
+//
 // Put together in a line of the module's, its length too (a local whose
 // address is taken would be placed in the arena, which may be full),
 // behind the reportingThread gate as the report's state is. The longest
-// (a name of 64 bytes, two addresses, the longer note) is 190 bytes.
-var bareLine: [256]u8 = undefined
+// (a name of 64 bytes, a reason of 600, the longer note) is 730 bytes.
+var bareLine: [768]u8 = undefined
 var bareLength: usize = 0
 
 fn sayBare(note: []const u8) -> void {
     const bytes: [*]u8 = &bareLine
     bareLength = 0
     putName(bytes, &bareLength)
-    put(bytes, &bareLength, ": crashed: ")
-    putSignal(bytes, &bareLength)
-    put(bytes, &bareLength, " at ")
-    putHex(bytes, &bareLength, reportRip)
+    put(bytes, &bareLength, if reportReason != 0 { ": failed: " } else { ": crashed: " })
+    putKnown(bytes, &bareLength)
+    if reportReason == 0 {
+        put(bytes, &bareLength, " at ")
+        putHex(bytes, &bareLength, reportRip)
+    }
     put(bytes, &bareLength, " (")
     put(bytes, &bareLength, note)
     put(bytes, &bareLength, ")\n")
@@ -1013,8 +1152,12 @@ pub fn context(text: []const u8) -> void {
 fn say(text: usize, length: usize) -> void {
     const block = blocks.current()
     if block == 0 {
-        contextPointer = text
-        contextLength = length
+        // (`unsafe`: a thread std started has its block, so these are the
+        // main thread's.)
+        unsafe {
+            contextPointer = text
+            contextLength = length
+        }
         return
     }
     unsafe {
@@ -1030,7 +1173,7 @@ fn say(text: usize, length: usize) -> void {
 // at. A long path is cut to the buffer.
 pub fn contextAt(what: []const u8, path: []const u8, line: usize) -> void {
     const block = blocks.current()
-    var buffer: [*]u8 = &contextBuffer
+    var buffer: [*]u8 = unsafe { &contextBuffer }
     if block != 0 {
         unsafe { buffer = @ptrFromInt([*]u8, block - blocks.BLOCK_AT + blocks.CONTEXT_AT) }
     }
@@ -1058,7 +1201,7 @@ fn appendCut(buffer: [*]u8, length: *usize, text: []const u8) -> void {
 // A failure the program cannot go on after (its compositor ended the
 // connection, a request on an object that is gone): said and kept like a
 // crash, "NAME: failed: REASON" with the functions that called this, then
-// the program ends (exit status 1). Without the handler installed it only
+// the program ends (exit status 1; failWith's says another). Without the handler installed it only
 // ends.
 //
 // The handler is called from here, as the kernel calls it for a signal
@@ -1087,7 +1230,17 @@ pub fn fail(reason: []const u8) -> void {
         _ = io.writeAll(io.stderr(), reason)
         _ = io.writeAll(io.stderr(), "\n")
     }
-    os.exit(1)
+    os.exit(failStatus)
+}
+
+// The status a failure ends the program with.
+var failStatus: usize = 1
+
+// As fail, with an exit status of the caller's.
+pub fn failWith(reason: []const u8, status: usize) -> void {
+    failStatus = status
+    if installed { failFrom(@frameAddress(), reason) }
+    fail(reason)
 }
 
 // fail()'s report, made from where it is: the handler gets the siginfo a
@@ -1151,10 +1304,10 @@ const PROGRAM_PATH_AT: usize = PROGRAM_FILE_AT + 4096
 // mapped for it (mlxlibc's: libraries), so a frame in one is named as on
 // Linux. Nothing else is in that list, which mappingsOfProgram says.
 fn readMappings(into: [*]u8) -> usize {
-    mappingsOfProgram = false
+    unsafe { mappingsOfProgram = false }
     var length = os.processMaps(into, MAPS_SIZE - 1)
     if length > 0 { return length }
-    mappingsOfProgram = true
+    unsafe { mappingsOfProgram = true }
     const file = os.openOwnImage()
     if file < 0 { return 0 }
     const header = @intFromPtr(into) + PROGRAM_FILE_AT
@@ -1422,6 +1575,8 @@ fn inCode(maps: [*]const u8, length: usize, address: usize) -> bool {
 // table of the file it is in, else the file and the offset in it, else the
 // address. The first frame is the instruction itself; the others are
 // return addresses moved back into the call, and are shown as they were.
+// An address in a copy of a function in its caller is in both: the names
+// of all it is in, the callee's first, a line feed between them.
 fn describe(address: usize, exact: bool, maps: [*]const u8, maps_length: usize, scratch: [*]u8, out: [*]u8, out_length: *usize) -> void {
     const shown = if exact { address } else { address + 1 }
     var line: usize = 0
@@ -1465,8 +1620,8 @@ fn describe(address: usize, exact: bool, maps: [*]const u8, maps_length: usize, 
                     index += 1
                 }
                 path[index] = 0
-                if !withoutNames && nameInFile(path, in_file, exact, out, out_length) { return }
-                if gatherUnnamed { rememberUnnamed(maps, at, line_end - at) }
+                unsafe { if !withoutNames && nameInFile(path, in_file, exact, out, out_length) { return } }
+                unsafe { if gatherUnnamed { rememberUnnamed(maps, at, line_end - at) } }
                 // The file's name and the offset in it.
                 var base = at
                 var scan = at
@@ -1490,14 +1645,16 @@ fn describe(address: usize, exact: bool, maps: [*]const u8, maps_length: usize, 
 // a frame was left unnamed in, once.
 fn rememberUnnamed(maps: [*]const u8, at: usize, length: usize) -> void {
     var known: usize = 0
-    while known < unnamedCount {
-        if unnamedLength[known] == length && sameText(maps, unnamedAt[known], at, length) { return }
+    while unsafe { known < unnamedCount } {
+        unsafe { if unnamedLength[known] == length && sameText(maps, unnamedAt[known], at, length) { return } }
         known += 1
     }
-    if unnamedCount == UNNAMED_FILES { return }
-    unnamedAt[unnamedCount] = at
-    unnamedLength[unnamedCount] = length
-    unnamedCount += 1
+    unsafe {
+        if unnamedCount == UNNAMED_FILES { return }
+        unnamedAt[unnamedCount] = at
+        unnamedLength[unnamedCount] = length
+        unnamedCount += 1
+    }
 }
 
 fn sameText(text: [*]const u8, first: usize, second: usize, length: usize) -> bool {
@@ -1657,8 +1814,9 @@ fn buildIdAt(start: usize, size: usize, path: [*]const u8, path_length: usize, u
 // from the ELF file at `path` (NUL-ended), `in_file` an offset in it, the
 // place itself (`exact`) or a return address moved back into its call:
 // name+0xOFFSET, the C++ name as it is written, where it was defined, as
-// the report names frames, into `out` (NAMED_SIZE bytes). Whether the
-// file has a function there.
+// the report names frames, into `out` (NAMED_SIZE bytes; more than one
+// with a line feed between them where one was copied into the other).
+// Whether the file has a function there.
 pub const NAMED_SIZE: usize = TEXT_SIZE
 
 pub fn nameInProgramFile(path: [*]const u8, in_file: usize, exact: bool, out: [*]u8, out_length: *usize) -> bool {
@@ -1666,6 +1824,14 @@ pub fn nameInProgramFile(path: [*]const u8, in_file: usize, exact: bool, out: [*
     const named = nameInFile(path, in_file, exact, out, out_length)
     if claimed { releaseGate() }
     return named
+}
+
+// The file nameInProgramFile names from is read anew at its next call: for
+// a tool that runs on while programs are built again under their names.
+pub fn forgetProgramFile() -> void {
+    const claimed = takeGate(os.threadId())
+    forgetFile()
+    if claimed { releaseGate() }
 }
 
 // The build id of the ELF file at `path` (its GNU build-id note, as
@@ -1724,7 +1890,9 @@ pub fn buildIdOfFile(path: [*]const u8, into: [*]u8) -> usize {
 }
 
 // A return address named as a crash's frames are (path:line:name+0xOFFSET,
-// else the file and the offset in it), into `out`: std.leaks gives this to
+// else the file and the offset in it; more than one, the callee first,
+// with a line feed between them, where one was copied into the other),
+// into `out`: std.leaks gives this to
 // the debug allocator for the places blocks were allocated and freed. It
 // keeps a scratch mapping for the next time and reads the mappings each
 // time (modules come and go). The scratch and the symbol caches are the
@@ -1753,28 +1921,53 @@ pub fn describeForLook(address: usize, out: [*]u8, out_length: *usize) -> void {
     if claimed { releaseGate() }
 }
 
+// describeReturn for std.leaks' snapshots: the mappings read once a
+// snapshot (leaks.namingSerial), not once an address: a browser's first
+// snapshot names tens of thousands.
+const SNAPSHOT_LOOKS: usize = 4611686018427387904
+
+// With the address 0, after a snapshot that named functions, the program
+// file mapped for it and its sorted functions are given back: a browser's
+// are some hundred megabytes, which would be the watch's own in the memory
+// it shows.
+pub fn describeForSnapshot(address: usize, out: [*]u8, out_length: *usize) -> void {
+    if address == 0 {
+        snapshotNamed()
+        return
+    }
+    const claimed = takeGate(os.threadId())
+    describeWithMaps(address, out, out_length, SNAPSHOT_LOOKS + leaks.namingSerial())
+    if claimed { releaseGate() }
+}
+
+fn snapshotNamed() -> void {
+    const claimed = takeGate(os.threadId())
+    forgetFile()
+    if claimed { releaseGate() }
+}
+
 // The look whose mappings the scratch holds (0: none, read them again),
 // and their length.
 var mapsLook: usize = 0
 var mapsLength: usize = 0
 
 fn describeWithMaps(address: usize, out: [*]u8, out_length: *usize, look: usize) -> void {
-    if describeScratch == 0 {
+    if unsafe { describeScratch == 0 } {
         const mapped = os.mapMemory(SCRATCH_SIZE)
         if mapped == 0 {
             putHex(out, out_length, address)
             return
         }
-        describeScratch = mapped
+        unsafe { describeScratch = mapped }
     }
     var scratch: [*]u8 = undefined
     unsafe { scratch = @ptrFromInt([*]u8, describeScratch) }
     const maps = offsetPointer(scratch, MAPS_AT)
-    if look == 0 || look != mapsLook {
-        mapsLength = readMappings(maps)
-        mapsLook = look
+    if look == 0 || unsafe { look != mapsLook } {
+        unsafe { mapsLength = readMappings(maps) }
+        unsafe { mapsLook = look }
     }
-    describe(address - 1, false, maps, mapsLength, scratch, out, out_length)
+    unsafe { describe(address - 1, false, maps, mapsLength, scratch, out, out_length) }
 }
 
 // A mapping of a memfd (a compositor module loaded from memory) is named
@@ -1804,6 +1997,15 @@ var demangledText: [1024]u8 = undefined
 const SHT_SYMTAB: usize = 2
 const SHT_DYNSYM: usize = 11
 const SORT_LIMIT: usize = 8192
+// Where the file says what of its code is a copy ("MLXCOPYS",
+// putCopies): 0 before it was looked for, 1 where it says nothing.
+var cachedCopies: usize = 0
+
+// Whether `length` bytes from `at` on lie in a file of `size`. The file may
+// be any: a watched program tells its reader which one it is (std.taskwatch),
+// and one that is written at this moment is half a file. So every place read
+// from it is asked for here before it is used, and no sum of two is trusted.
+fn fits(size: usize, at: usize, length: usize) -> bool { return at <= size && length <= size - at }
 
 // Looks `in_file` (an offset in the ELF file at `path`) up in its symbol
 // table, or its dynamic symbols; writes name+0xOFFSET when found. A memfd
@@ -1811,10 +2013,10 @@ const SORT_LIMIT: usize = 8192
 fn nameInFile(path: [*]const u8, in_file: usize, exact: bool, out: [*]u8, out_length: *usize) -> bool {
     var length: usize = 0
     while path[length] != 0 && length < 4095 { length += 1 }
-    var same = length == cachedPathLength && cachedImage != 0
+    var same = unsafe { length == cachedPathLength && cachedImage != 0 }
     var index: usize = 0
     while same && index < length {
-        if cachedPath[index] != path[index] { same = false }
+        unsafe { if cachedPath[index] != path[index] { same = false } }
         index += 1
     }
     if !same {
@@ -1822,22 +2024,25 @@ fn nameInFile(path: [*]const u8, in_file: usize, exact: bool, out: [*]u8, out_le
         if !mapFile(path) { return false }
         index = 0
         while index < length {
-            cachedPath[index] = path[index]
+            unsafe { cachedPath[index] = path[index] }
             index += 1
         }
-        cachedPathLength = length
+        unsafe { cachedPathLength = length }
     }
-    return nameInImage(cachedImage, cachedSize, in_file, exact, out, out_length)
+    unsafe { return nameInImage(cachedImage, cachedSize, in_file, exact, out, out_length) }
 }
 
 fn forgetFile() -> void {
-    if cachedImage != 0 { unsafe { os.unmapMemory(cachedImage, cachedSize) } }
-    if cachedIndex != 0 { unsafe { os.unmapMemory(cachedIndex, cachedIndexBytes) } }
-    cachedImage = 0
-    cachedIndex = 0
-    cachedCount = 0
-    cachedSymbols = 0
-    cachedPathLength = 0
+    unsafe {
+        if cachedImage != 0 { os.unmapMemory(cachedImage, cachedSize) }
+        if cachedIndex != 0 { os.unmapMemory(cachedIndex, cachedIndexBytes) }
+        cachedImage = 0
+        cachedIndex = 0
+        cachedCount = 0
+        cachedSymbols = 0
+        cachedPathLength = 0
+        cachedCopies = 0
+    }
 }
 
 fn mapFile(path: [*]const u8) -> bool {
@@ -1858,9 +2063,11 @@ fn mapFile(path: [*]const u8) -> bool {
     }
     os.closeFile(file)
     if mapped < 0 { return false }
-    cachedImage = @bitCast(usize, mapped)
-    cachedSize = @bitCast(usize, size)
-    indexImage(cachedImage, cachedSize)
+    unsafe {
+        cachedImage = @bitCast(usize, mapped)
+        cachedSize = @bitCast(usize, size)
+        indexImage(cachedImage, cachedSize)
+    }
     return true
 }
 
@@ -1871,23 +2078,25 @@ fn indexImage(image: usize, size: usize) -> void {
     if magic[0] != 127 || magic[1] != 69 || magic[2] != 76 || magic[3] != 70 || magic[4] != 2 { return }
     const section_offset = read64(image, 40)
     const section_count = read16(image, 60)
-    if section_offset + section_count * 64 > size { return }
+    if !fits(size, section_offset, section_count * 64) { return }
     var kind = SHT_SYMTAB
-    while kind != 0 && cachedSymbols == 0 {
+    while kind != 0 && unsafe { cachedSymbols == 0 } {
         var index: usize = 0
         while index < section_count {
             const header = section_offset + index * 64
-            if read32(image, header + 4) == kind {
+            if read32(image, header + 4) == kind && read32(image, header + 40) < section_count {
                 const strings_header = section_offset + read32(image, header + 40) * 64
                 const symbols = read64(image, header + 24)
                 const symbols_size = read64(image, header + 32)
                 const strings = read64(image, strings_header + 24)
                 const strings_size = read64(image, strings_header + 32)
-                if symbols + symbols_size <= size && strings + strings_size <= size && symbols_size >= 24 {
-                    cachedSymbols = symbols
-                    cachedSymbolsSize = symbols_size
-                    cachedStrings = strings
-                    cachedStringsSize = strings_size
+                if fits(size, symbols, symbols_size) && fits(size, strings, strings_size) && symbols_size >= 24 {
+                    unsafe {
+                        cachedSymbols = symbols
+                        cachedSymbolsSize = symbols_size
+                        cachedStrings = strings
+                        cachedStringsSize = strings_size
+                    }
                 }
                 break
             }
@@ -1895,24 +2104,24 @@ fn indexImage(image: usize, size: usize) -> void {
         }
         kind = if kind == SHT_SYMTAB { SHT_DYNSYM } else { 0 }
     }
-    if cachedSymbols == 0 { return }
+    unsafe { if cachedSymbols == 0 { return } }
     // The defined functions.
     var count: usize = 0
-    var at = cachedSymbols
-    while at + 24 <= cachedSymbols + cachedSymbolsSize {
+    var at = unsafe { cachedSymbols }
+    while unsafe { at + 24 <= cachedSymbols + cachedSymbolsSize } {
         if isFunction(image, at) { count += 1 }
         at += 24
     }
     if count == 0 { return }
-    cachedCount = count
-    cachedIndexBytes = (count * 16 + 4095) & 18446744073709547520
-    const memory = os.mapMemory(cachedIndexBytes)
+    unsafe { cachedCount = count }
+    unsafe { cachedIndexBytes = (count * 16 + 4095) & 18446744073709547520 }
+    const memory = unsafe { os.mapMemory(cachedIndexBytes) }
     if memory == 0 { return }
     var list: [*]usize = undefined
     unsafe { list = @ptrFromInt([*]usize, memory) }
     var entry: usize = 0
-    at = cachedSymbols
-    while at + 24 <= cachedSymbols + cachedSymbolsSize {
+    unsafe { at = cachedSymbols }
+    while unsafe { at + 24 <= cachedSymbols + cachedSymbolsSize } {
         if isFunction(image, at) {
             list[entry * 2] = read64(image, at + 8)
             list[entry * 2 + 1] = at
@@ -1928,7 +2137,7 @@ fn indexImage(image: usize, size: usize) -> void {
     } else {
         sortPairs(list, count)
     }
-    cachedIndex = memory
+    unsafe { cachedIndex = memory }
 }
 
 // A defined function (STT_FUNC with a section: not an import).
@@ -1957,7 +2166,7 @@ fn sortPairs(list: [*]usize, count: usize) -> void {
 // browser: eight least-significant-byte passes, then the index still
 // supports the usual binary lookup for every reported frame.
 fn radixSortPairs(list: [*]usize, count: usize) -> bool {
-    const memory = os.mapMemory(cachedIndexBytes)
+    const memory = unsafe { os.mapMemory(cachedIndexBytes) }
     if memory == 0 { return false }
     var scratch: [*]usize = undefined
     unsafe { scratch = @ptrFromInt([*]usize, memory) }
@@ -2042,28 +2251,28 @@ fn nameInImage(image: usize, size: usize, in_file: usize, exact: bool, out: [*]u
     // The address the offset is loaded at, from the segment holding it.
     const program_offset = read64(image, 32)
     const program_count = read16(image, 56)
-    if program_offset + program_count * 56 > size { return false }
+    if !fits(size, program_offset, program_count * 56) { return false }
     var address: usize = 0
     var placed = false
     var index: usize = 0
     while index < program_count {
         const header = program_offset + index * 56
         const segment_offset = read64(image, header + 8)
-        if read32(image, header) == 1 && in_file >= segment_offset && in_file < segment_offset + read64(image, header + 32) {
-            address = in_file - segment_offset + read64(image, header + 16)
+        if read32(image, header) == 1 && in_file >= segment_offset && in_file - segment_offset < read64(image, header + 32) {
+            address = in_file - segment_offset +% read64(image, header + 16)
             placed = true
             break
         }
         index += 1
     }
-    if !placed || cachedCount == 0 { return false }
-    if cachedIndex == 0 { return nameLinear(image, address, exact, out, out_length) }
+    unsafe { if !placed || cachedCount == 0 { return false } }
+    unsafe { if cachedIndex == 0 { return nameLinear(image, address, exact, out, out_length) } }
     // The last function starting at or before the address (binary
     // search), back past those that end before it.
     var list: [*]const usize = undefined
     unsafe { list = @ptrFromInt([*]const usize, cachedIndex) }
     var low: usize = 0
-    var high = cachedCount
+    var high = unsafe { cachedCount }
     while low < high {
         const middle = (low + high) / 2
         if list[middle * 2] <= address { low = middle + 1 } else { high = middle }
@@ -2078,28 +2287,43 @@ fn nameInImage(image: usize, size: usize, in_file: usize, exact: bool, out: [*]u
         start = list[low * 2]
         symbol = list[low * 2 + 1]
         const extent = read64(image, symbol + 16)
-        if extent == 0 || address < start + extent { found = true }
+        if extent == 0 || address - start < extent { found = true }
     }
-    if !found { return false }
+    return found && putNamed(image, size, address, exact, start, symbol, out, out_length)
+}
+
+// The function of the symbol at `symbol` (its code begins at `start`),
+// with the address' offset in it and the line it is on, after those
+// whose copies the address is in, each ended by a line feed.
+fn putNamed(image: usize, size: usize, address: usize, exact: bool, start: usize, symbol: usize, out: [*]u8, out_length: *usize) -> bool {
     const name_offset = read32(image, symbol)
-    if name_offset >= cachedStringsSize { return false }
-    const name = bytesAt(image + cachedStrings + name_offset)
+    unsafe { if name_offset >= cachedStringsSize { return false } }
+    const name = unsafe { bytesAt(image + cachedStrings + name_offset) }
     var length: usize = 0
-    while name_offset + length < cachedStringsSize && name[length] != 0 { length += 1 }
+    unsafe { while name_offset + length < cachedStringsSize && name[length] != 0 { length += 1 } }
+    var line: Line = undefined
+    const lined = lineInImage(image, size, address, start, read64(image, symbol + 16), &line)
+    const offset = if exact { address - start } else { address - start + 1 }
+    if lined && !line.defined { putCopies(image, &line, address, offset, out, out_length) }
     putBytes(out, out_length, name, length)
     put(out, out_length, "+")
-    putHex(out, out_length, if exact { address - start } else { address + 1 - start })
+    putHex(out, out_length, offset)
     // A C++ name: as it is written.
     if demangle.isMangled(name[0..length]) {
-        const text_bytes: [*]u8 = &demangledText
-        const written = demangle.demangleWith(name[0..length], text_bytes, 1024, &demangleTables)
+        const text_bytes: [*]u8 = unsafe { &demangledText }
+        const written = unsafe { demangle.demangleWith(name[0..length], text_bytes, 1024, &demangleTables) }
         if written > 0 {
             put(out, out_length, " (")
             putBytes(out, out_length, text_bytes, written)
             put(out, out_length, ")")
         }
     }
-    lineInImage(image, size, address, start, read64(image, symbol + 16), out, out_length)
+    if lined {
+        put(out, out_length, if line.defined { " defined at " } else { " at " })
+        putBytes(out, out_length, bytesAt(image + line.path), line.pathLength)
+        put(out, out_length, ":")
+        putNumber(out, out_length, line.number)
+    }
     return true
 }
 
@@ -2109,13 +2333,13 @@ fn nameLinear(image: usize, address: usize, exact: bool, out: [*]u8, out_length:
     var start: usize = 0
     var symbol: usize = 0
     var found = false
-    var at = cachedSymbols
-    while at + 24 <= cachedSymbols + cachedSymbolsSize {
+    var at = unsafe { cachedSymbols }
+    while unsafe { at + 24 <= cachedSymbols + cachedSymbolsSize } {
         if isFunction(image, at) {
             const candidate = read64(image, at + 8)
             if candidate <= address && (!found || candidate >= start) {
                 const extent = read64(image, at + 16)
-                if extent == 0 || address < candidate + extent {
+                if extent == 0 || address - candidate < extent {
                     start = candidate
                     symbol = at
                     found = true
@@ -2124,37 +2348,48 @@ fn nameLinear(image: usize, address: usize, exact: bool, out: [*]u8, out_length:
         }
         at += 24
     }
-    if !found { return false }
-    const name_offset = read32(image, symbol)
-    if name_offset >= cachedStringsSize { return false }
-    const name = bytesAt(image + cachedStrings + name_offset)
-    var length: usize = 0
-    while name_offset + length < cachedStringsSize && name[length] != 0 { length += 1 }
-    putBytes(out, out_length, name, length)
-    put(out, out_length, "+")
-    putHex(out, out_length, if exact { address - start } else { address + 1 - start })
-    if demangle.isMangled(name[0..length]) {
-        const text_bytes: [*]u8 = &demangledText
-        const written = demangle.demangleWith(name[0..length], text_bytes, 1024, &demangleTables)
-        if written > 0 {
-            put(out, out_length, " (")
-            putBytes(out, out_length, text_bytes, written)
-            put(out, out_length, ")")
-        }
+    return found && putNamed(image, unsafe { cachedSize }, address, exact, start, symbol, out, out_length)
+}
+
+// A place of the line table: its file's path (in the image), the line.
+const Line = struct {
+    path: usize
+    pathLength: usize
+    number: usize
+    // Where the function was defined, not the line of the address.
+    defined: bool
+    // The address the table's offsets count from, where its files' paths
+    // begin, how many there are, and its end.
+    text: usize
+    paths: usize
+    files: usize
+    end: usize
+}
+
+// The path of a file of the line table: where it begins, its length.
+fn pathInTable(image: usize, paths: usize, end: usize, file: usize) -> (usize, usize) {
+    var at = paths
+    var skipped: usize = 0
+    while skipped < file && at < end {
+        if bytesAt(image + at)[0] == 0 { skipped += 1 }
+        at += 1
     }
-    lineInImage(image, cachedSize, address, start, read64(image, symbol + 16), out, out_length)
-    return true
+    var length: usize = 0
+    while at + length < end && bytesAt(image + at)[length] != 0 { length += 1 }
+    return -> (at, length)
 }
 
 // The line `address` is on, from the compiler's line table (.mlx_lines):
 // " at path:line" after the function's name. A table of where each
 // function was defined (MLXFUNCS, the one the linker makes of mlx-cc's
 // marks) says " defined at path:line", for the function at `start` only
-// (`extent` bytes long).
-fn lineInImage(image: usize, size: usize, address: usize, start: usize, extent: usize, out: [*]u8, out_length: *usize) -> void {
+// (`extent` bytes long). False: it has none.
+fn lineInImage(image: usize, size: usize, address: usize, start: usize, extent: usize, into: *Line) -> bool {
     const section_offset = read64(image, 40)
     const section_count = read16(image, 60)
     const names_index = read16(image, 62)
+    // (The sections themselves lie in the file: indexImage asked.)
+    if names_index >= section_count { return false }
     const names = read64(image, section_offset + names_index * 64 + 24)
     // The code (whose address the entries count from) and the table.
     var text_address: usize = 0
@@ -2164,19 +2399,21 @@ fn lineInImage(image: usize, size: usize, address: usize, start: usize, extent: 
     while index < section_count {
         const header = section_offset + index * 64
         if read64(image, header + 8) & 4 != 0 && text_address == 0 { text_address = read64(image, header + 16) }
-        const name = bytesAt(image + names + read32(image, header))
+        const name_at = names +% read32(image, header)
+        index += 1
+        if !fits(size, name_at, 6) { continue }
+        const name = bytesAt(image + name_at)
         if name[0] == 46 && name[1] == 109 && name[2] == 108 && name[3] == 120 && name[4] == 95 && name[5] == 108 {
             table = read64(image, header + 24)
             table_size = read64(image, header + 32)
         }
-        index += 1
     }
-    if table == 0 || table + table_size > size || table_size < 16 || address < text_address || start < text_address { return }
+    if table == 0 || !fits(size, table, table_size) || table_size < 16 || address < text_address || start < text_address { return false }
     // "MLXFUNCS" or "MLXLINES".
     const functions = bytesAt(image + table)[3] == 70
     const entries = read32(image, table + 8)
     const files = read32(image, table + 12)
-    if 16 + entries * 12 > table_size { return }
+    if 16 + entries * 12 > table_size { return false }
     const offset = address - text_address
     // The last entry at or before the offset.
     var low: usize = 0
@@ -2190,26 +2427,108 @@ fn lineInImage(image: usize, size: usize, address: usize, start: usize, extent: 
     // the function's first line.)
     var entry = table + 16 + (if low == 0 { 0 } else { low - 1 }) * 12
     if low == 0 || read32(image, entry) < start - text_address {
-        if functions || low >= entries { return }
+        if functions || low >= entries { return false }
         entry = table + 16 + low * 12
-        if extent == 0 || read32(image, entry) >= start + extent - text_address { return }
+        if extent == 0 || read32(image, entry) - (start - text_address) >= extent { return false }
     }
     const file = read32(image, entry + 4)
     const line = read32(image, entry + 8)
-    if file >= files { return }
-    // The file's path: the file-th after the entries.
-    var at = table + 16 + entries * 12
-    var skipped: usize = 0
-    while skipped < file && at < table + table_size {
-        if bytesAt(image + at)[0] == 0 { skipped += 1 }
-        at += 1
+    if file >= files { return false }
+    const paths = table + 16 + entries * 12
+    const path = pathInTable(image, paths, table + table_size, file)
+    into.*.path = path.0
+    into.*.pathLength = path.1
+    into.*.number = line
+    into.*.defined = functions
+    into.*.text = text_address
+    into.*.paths = paths
+    into.*.files = files
+    into.*.end = table + table_size
+    return true
+}
+
+// A number of `count` bytes (7 at the most), the low one first.
+fn readBytes(image: usize, at: usize, count: usize) -> usize {
+    var value: usize = 0
+    var index = count
+    while index > 0 {
+        index -= 1
+        value = (value << 8) | @intCast(usize, bytesAt(image + at)[index])
     }
-    var length: usize = 0
-    while at + length < table + table_size && bytesAt(image + at)[length] != 0 { length += 1 }
-    put(out, out_length, if functions { " defined at " } else { " at " })
-    putBytes(out, out_length, bytesAt(image + at), length)
-    put(out, out_length, ":")
-    putNumber(out, out_length, line)
+    return value
+}
+
+// The most text of the copies one address is in (who asks has room for a
+// name of some kilobytes); what is left out is between the innermost and
+// the function that has the code.
+const COPIES_SHOWN: usize = 3000
+
+// The functions whose copies the address is in, the innermost first, each
+// as `path:line:name+0xOFFSET (inlined) at path:line` and a line feed.
+// `line` is the place the address is on, and on return that of the call
+// in the function whose code it is.
+fn putCopies(image: usize, line: *Line, address: usize, offset: usize, out: [*]u8, out_length: *usize) -> void {
+    const end = line.*.end
+    unsafe {
+        if cachedCopies == 0 {
+            cachedCopies = 1
+            const behind = pathInTable(image, line.*.paths, end, line.*.files).0
+            if behind + 24 <= end {
+                const magic = bytesAt(image + behind)
+                if magic[0] == 77 && magic[1] == 76 && magic[2] == 88 && magic[3] == 67 && magic[4] == 79 && magic[5] == 80 && magic[6] == 89 && magic[7] == 83 { cachedCopies = behind }
+            }
+        }
+    }
+    const table = unsafe { cachedCopies }
+    if table <= 1 || address < line.*.text { return }
+    const runs = read32(image, table + 8)
+    const copies = read32(image, table + 12)
+    // How many bytes an offset, a copy, a name, a file and a line take.
+    const width = bytesAt(image + table + 16)
+    const offset_bytes = @intCast(usize, width[0] & 7)
+    const copy_bytes = @intCast(usize, width[1] & 7)
+    const name_bytes = @intCast(usize, width[2] & 7)
+    const file_bytes = @intCast(usize, width[3] & 7)
+    const line_bytes = @intCast(usize, width[4] & 7)
+    const run_bytes = offset_bytes + copy_bytes
+    const entry_bytes = name_bytes + file_bytes + line_bytes + copy_bytes
+    const first = table + 24 + runs * run_bytes
+    const names = first + copies * entry_bytes
+    if names > end { return }
+    // The last run at or before the address.
+    var low: usize = 0
+    var high = runs
+    while low < high {
+        const middle = (low + high) / 2
+        if readBytes(image, table + 24 + middle * run_bytes, offset_bytes) <= address - line.*.text { low = middle + 1 } else { high = middle }
+    }
+    if low == 0 { return }
+    var copy = readBytes(image, table + 24 + (low - 1) * run_bytes + offset_bytes, copy_bytes)
+    const before = out_length.*
+    var depth: usize = 0
+    while copy < copies && depth < MAX_FRAMES {
+        const entry = first + copy * entry_bytes
+        const name = names + readBytes(image, entry, name_bytes)
+        if name >= end { return }
+        var length: usize = 0
+        while name + length < end && bytesAt(image + name)[length] != 0 { length += 1 }
+        if out_length.* - before + length + line.*.pathLength < COPIES_SHOWN {
+            putBytes(out, out_length, bytesAt(image + name), length)
+            put(out, out_length, "+")
+            putHex(out, out_length, offset)
+            put(out, out_length, " (inlined) at ")
+            putBytes(out, out_length, bytesAt(image + line.*.path), line.*.pathLength)
+            put(out, out_length, ":")
+            putNumber(out, out_length, line.*.number)
+            putByte(out, out_length, 10)
+        }
+        const path = pathInTable(image, line.*.paths, end, readBytes(image, entry + name_bytes, file_bytes))
+        line.*.path = path.0
+        line.*.pathLength = path.1
+        line.*.number = readBytes(image, entry + name_bytes + file_bytes, line_bytes)
+        copy = readBytes(image, entry + name_bytes + file_bytes + line_bytes, copy_bytes)
+        depth += 1
+    }
 }
 
 // Whether the page holding `address` is mapped (the stack ends somewhere
@@ -2222,6 +2541,7 @@ fn pageMapped(address: usize) -> bool { return os.pageMapped(address) }
 // encoder.mlx, emitTrapReason), where a plain one is ud2. 0: it says
 // none, or the place cannot be read.
 const TRAP_OVERFLOW: usize = 1
+const TRAP_TAG: usize = 2
 
 fn trapReason(rip: usize) -> usize {
     if rip == 0 || !pageMapped(rip) || !pageMapped(rip + 2) { return 0 }
@@ -2247,32 +2567,38 @@ const OVERFLOW_PLACES: usize = 128
 var overflowPlaces: [128]usize = undefined
 var overflowPlaceCount: usize = 0
 var overflowReporting: u32 = 0
-var overflowLine: [2048]u8 = undefined
+var overflowLine: [8192]u8 = undefined
 
 export fn mlxOverflowReport(place: usize) -> void {
-    if !@cmpxchgStrong(u32, &overflowReporting, 0, 1, acquire, monotonic).0 { return }
-    var at: usize = 0
-    while at < overflowPlaceCount && overflowPlaces[at] != place { at +%= 1 }
-    if at == overflowPlaceCount && at <= OVERFLOW_PLACES {
-        const line: [*]u8 = &overflowLine
-        var length: usize = 0
-        if reportNameLength == 0 {
-            const known_as: [*]u8 = &reportName
-            reportNameLength = diagnostics.processName(known_as, 64)
+    // (`unsafe`: the report's words are only this one's until it ends, the
+    // gate keeps the others out.)
+    unsafe {
+        if !@cmpxchgStrong(u32, &overflowReporting, 0, 1, acquire, monotonic).0 { return }
+        var at: usize = 0
+        while at < overflowPlaceCount && overflowPlaces[at] != place { at +%= 1 }
+        if at == overflowPlaceCount && at <= OVERFLOW_PLACES {
+            const line: [*]u8 = &overflowLine
+            var length: usize = 0
+            if reportNameLength == 0 {
+                const known_as: [*]u8 = &reportName
+                reportNameLength = diagnostics.processName(known_as, 64)
+            }
+            putName(line, &length)
+            if at == OVERFLOW_PLACES {
+                put(line, &length, ": integer overflow in more places than are said one by one; no more are said\n")
+            } else {
+                overflowPlaces[at] = place
+                put(line, &length, ": integer overflow (the result wrapped, the program goes on) in ")
+                const named_from = length
+                describeReturn(place, line, &length)
+                joinFrames(line, &length, named_from)
+                put(line, &length, "\n")
+            }
+            overflowPlaceCount = at +% 1
+            _ = io.writeAllBytes(io.stderr(), line, length)
         }
-        putName(line, &length)
-        if at == OVERFLOW_PLACES {
-            put(line, &length, ": integer overflow in more places than are said one by one; no more are said\n")
-        } else {
-            overflowPlaces[at] = place
-            put(line, &length, ": integer overflow (the result wrapped, the program goes on) in ")
-            describeReturn(place, line, &length)
-            put(line, &length, "\n")
-        }
-        overflowPlaceCount = at +% 1
-        _ = io.writeAllBytes(io.stderr(), line, length)
+        @atomicStore(u32, &overflowReporting, 0, release)
     }
-    @atomicStore(u32, &overflowReporting, 0, release)
 }
 
 // Whether install() put the handler in place (fail() calls it itself).
@@ -2303,21 +2629,22 @@ pub fn install() -> bool {
     // program's memory is watched from here on (std.leaks), its reports
     // naming the frames as the crash report does.
     leaks.describeWith(describeReturn)
+    leaks.describeSnapshotsWith(describeForSnapshot)
     // std.live: the samples' names as well, the main thread's sampler for
     // the profile, std.leaks for the memory and its snapshot each second
     // (std.live imports none of them: they import it).
-    live.describeWith(describeForLook)
+    unsafe { live.describeWith(describeForLook) }
     if !liveToggled {
         liveToggled = true
-        live.onChange(live.PROFILE, sampler.turn)
-        live.onChange(live.MEMORY, leaks.turnMemory)
-        live.onLook(live.MEMORY, leaks.lookTick)
+        unsafe { live.onChange(live.PROFILE, sampler.turn) }
+        unsafe { live.onChange(live.MEMORY, leaks.turnMemory) }
+        unsafe { live.onLook(live.MEMORY, leaks.lookTick) }
         // The backup files: the profile's counts each second, and at the
         // end or crash what each producer has (the frames' writer is
         // std.diagnostics' own, given at its first frame).
-        live.onLook(live.PROFILE, live_profile.tick)
-        live.onFlush(live_profile.flush)
-        live.onFlush(leaks.flushBackup)
+        unsafe { live.onLook(live.PROFILE, live_profile.tick) }
+        unsafe { live.onFlush(live_profile.flush) }
+        unsafe { live.onFlush(leaks.flushBackup) }
     }
     // The environment read once for all of them (a program nobody
     // watches pays that read and nothing more).

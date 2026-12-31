@@ -1,0 +1,254 @@
+// An interrupt in an idle processor's halt that changes something, and a
+// thread made ready for that processor at the same moment
+// (projects/brix/kernel/scheduler.mlx's switchFrom): the processor takes
+// the thread without the kernel's lock, but what was typed at the terminal
+// is seen to before any program goes on there: an interrupt key's event
+// goes to its group, and a thread that waits for the line is ready and has
+// an idle processor told of it. (A wait for the terminal is a polled one:
+// nothing else would look before a time slice's end.) And a flush's
+// interrupt there, which one command sends to every other processor
+// (smp.mlx's sendFlush), asked of this one or not: it is back in its halt
+// without the kernel's lock, which another has all that time; also while a
+// thread waits for something polled and calls were made since the processor
+// went idle, which is so on a desktop all the time.
+//
+// The kernel's own code on a machine of three processors
+// (tests/support/kernel_machine.mlx), by one thread of the host in a fixed
+// order: the second processor's halt is where the others act.
+const std = @import("std")
+const crash = @import("std.crash")
+const machine = @import("./support/kernel_machine.mlx")
+const layout = @import("../projects/brix/layout.mlx")
+const cpu = @import("../projects/brix/kernel/cpu.mlx")
+const scheduler = @import("../projects/brix/kernel/scheduler.mlx")
+const smp = @import("../projects/brix/kernel/smp.mlx")
+const terminal = @import("../projects/brix/kernel/terminal.mlx")
+const wait = @import("../projects/brix/kernel/wait.mlx")
+const thread = @import("../projects/brix/kernel/thread.mlx")
+
+const WAIT: usize = machine.NATIVE + 90
+const WAKE: usize = machine.NATIVE + 91
+const SERIAL: usize = 32 + 4
+const NAME = "/devices/console"
+
+var failed: u8 = 0
+var usual: ?fn(number: usize, a1: usize) -> isize = null
+// What comes in on the serial line.
+var typed: usize = 0
+var halts: usize = 0
+
+fn check(holds: bool, code: u8, more: usize) -> void {
+    if holds || failed != 0 { return }
+    failed = code
+    machine.say("     case ")
+    machine.number(@intCast(usize, code))
+    machine.say(" fails: ")
+    machine.number(more)
+    machine.say("\n")
+}
+
+fn one(op: usize, a1: usize) -> isize {
+    if op == layout.Op.PAUSE && holds {
+        // (The second processor waits for the kernel, which nobody lets go:
+        // the one thread of the host is in that wait.)
+        check(false, 50, halts)
+        _ = unsafe { std.os.linux.syscall1(231, 50) }
+    }
+    if op == layout.Op.INB && a1 == 0x3FD { return if typed != 0 { 0x61 } else { 0x60 } }
+    if op == layout.Op.INB && a1 == 0x3F8 {
+        const byte = typed & 0xFF
+        typed = typed >> 8
+        return @intCast(isize, byte)
+    }
+    return usual.?(op, a1)
+}
+
+fn wordOf(n: usize) -> usize { return machine.areaOf(n) + machine.WORD }
+
+fn on(id: usize) -> usize { return machine.frameOf(id).*.r15 }
+
+fn call(id: usize, number: usize, a1: usize, a2: usize, a3: usize) -> void {
+    const f = machine.frameOf(id)
+    f.*.rax = number
+    f.*.rdi = a1
+    f.*.rsi = a2
+    f.*.rdx = a3
+    f.*.r10 = 0
+    f.*.r8 = 0
+    f.*.r9 = 0
+    f.*.rip = machine.place(machine.HOME, f.*.r15) + 2
+    machine.enter(f, layout.Vector.SYSCALL, 0)
+}
+
+// The slot of the thread `n`, which is on no processor.
+fn slotOf(n: usize) -> usize {
+    const table = scheduler.processes()
+    var k: usize = 0
+    while k < table.*.threads.top {
+        if table.*.threads.briefs[k].state != thread.ThreadState.free && table.*.threads.records[k].context.r15 == n { return k }
+        k += 1
+    }
+    return 0
+}
+
+// What comes while the second processor halts: a thread for it, and the
+// serial line's interrupt.
+var keys: usize = 0
+var waker: usize = 0
+// Whether it is a flush's interrupt that comes, and the first processor
+// has the kernel meanwhile.
+var flushes: bool = false
+var holds = false
+// Whether that one makes a call before.
+var asks: bool = false
+
+// The first halt ends with a flush's interrupt while the first processor
+// has the kernel; the second is the check, and the thread comes.
+fn flushed() -> void {
+    if halts == 1 {
+        machine.acting = 0
+        // (A call that changes nothing: getpid.)
+        if asks { call(0, 39, 0, 0, 0) }
+        smp.lock(0)
+        holds = true
+        machine.acting = 1
+        machine.enter(machine.innerOf(1), layout.Vector.FLUSH, 0)
+        return
+    }
+    check(halts == 2 && holds, 51, halts)
+    holds = false
+    machine.acting = 0
+    smp.unlockToUser()
+    smp.rest(2, false)
+    call(0, WAKE, wordOf(waker), 1, 0)
+    smp.rest(2, true)
+    machine.acting = 1
+    check(machine.pending[1] != 0, 52, 0)
+    machine.pending[1] = 0
+    // (A wake with a flush's before it and after it, in the one halt.)
+    machine.enter(machine.innerOf(1), layout.Vector.FLUSH, 0)
+    machine.enter(machine.innerOf(1), layout.Vector.WAKE, 0)
+    machine.enter(machine.innerOf(1), layout.Vector.FLUSH, 0)
+}
+
+fn halted() -> void {
+    halts += 1
+    if flushes && halts <= 2 {
+        flushed()
+        return
+    }
+    if halts > 4 {
+        check(false, 60, halts)
+        _ = unsafe { std.os.linux.syscall1(231, 60) }
+    }
+    machine.acting = 0
+    if halts == 1 {
+        // (The third processor idles from here on: the second one is told
+        // of the thread.)
+        smp.rest(2, false)
+        call(0, WAKE, wordOf(waker), 1, 0)
+        check(machine.frameOf(0).*.rax == 1 && machine.pending[1] != 0, 10, machine.pending[1])
+        smp.rest(2, true)
+        machine.pending[2] = 0
+        // (A slice's end that is to look at what waits: then nobody asks
+        // the polled waits at the end of an interrupt.)
+        smp.raise()
+    }
+    machine.acting = 1
+    typed = keys
+    if halts == 1 { machine.enter(machine.innerOf(1), SERIAL, 0) }
+    if machine.pending[1] != 0 {
+        machine.pending[1] = 0
+        machine.enter(machine.innerOf(1), layout.Vector.WAKE, 0)
+    }
+}
+
+// The call of the second processor's thread, a wait that ended, made
+// again: it is told how.
+fn finishes() -> void {
+    if machine.frameOf(1).*.rip == machine.place(machine.HOME, on(1)) { call(1, WAIT, wordOf(on(1)), 0, machine.EVER) }
+    check(machine.frameOf(1).*.rax == 0, 12, machine.frameOf(1).*.rax)
+}
+
+// The second processor's thread waits on its word, which leaves it none;
+// what is typed as it halts is `what`.
+fn idles(what: usize, wakes: usize) -> void {
+    machine.acting = 1
+    keys = what
+    waker = wakes
+    halts = 0
+    call(1, WAIT, wordOf(on(1)), 0, machine.EVER)
+    check(on(1) == wakes, 11, on(1))
+    finishes()
+    machine.acting = 0
+}
+
+pub fn main() -> u8 {
+    _ = crash.install()
+    terminal.init()
+    const result = machine.boot(3)
+    if result != 0 { return result }
+    usual = cpu.host1
+    cpu.host1 = one
+    machine.alone = halted
+    if machine.makeHand() == null { return 5 }
+    machine.starts(0)
+    var n: usize = 1
+    while n <= 3 {
+        machine.startsThread(machine.frameOf(0), 0, n, true)
+        n += 1
+    }
+    const path = machine.areaOf(0) + machine.DATA
+    var k: usize = 0
+    while k <= NAME.length {
+        const at = path + (k & ~@intCast(usize, 3))
+        if k & 3 == 0 { machine.put32(at, 0) }
+        if k < NAME.length { machine.put32(at, machine.get32(at) | (@intCast(usize, NAME[k]) << @intCast(u6, (k & 3) * 8))) }
+        k += 1
+    }
+    call(0, 2, path, 0, 0)
+    const console = machine.frameOf(0).*.rax
+    check(console < 64, 20, console)
+    machine.acting = 1
+    machine.starts(1)
+    check(on(1) == 1, 21, on(1))
+    call(1, WAIT, wordOf(1), 0, machine.EVER)
+    check(on(1) == 2, 22, on(1))
+    // The flush's interrupt, as nothing else comes; twice, and thread 3 is
+    // there again.
+    call(1, WAIT, wordOf(2), 0, machine.EVER)
+    check(on(1) == 3, 24, on(1))
+    flushes = true
+    idles(0, 1)
+    check(halts == 2, 53, halts)
+    idles(0, 3)
+    check(halts == 2, 54, halts)
+    flushes = false
+    // The interrupt key, as thread 1 is woken.
+    idles(3, 1)
+    check(terminal.serialConsole().*.signalsDue == 0, 30, 0)
+    // A line, for thread 3, which reads it, as thread 2 is woken.
+    smp.rest(2, false)
+    call(0, WAKE, wordOf(3), 1, 0)
+    machine.acting = 1
+    call(1, machine.NATIVE + 93, 0, 0, 0)
+    check(on(1) == 3, 40, on(1))
+    finishes()
+    call(1, 0, console, machine.areaOf(3) + machine.DATA, 16)
+    check(on(1) == 1, 41, on(1))
+    const reader = slotOf(3)
+    const table = scheduler.processes()
+    check(table.*.threads.waitsFor(reader) == wait.WaitKind.terminal, 42, reader)
+    // The flush again, while that wait is a polled one, and after a call.
+    check(table.*.threads.lines[thread.Line.POLLED].count != 0, 55, 0)
+    flushes = true
+    asks = true
+    idles(0, 2)
+    check(halts == 2, 56, halts)
+    flushes = false
+    idles(0x0A61, 1)
+    check(table.*.threads.briefs[reader].state == thread.ThreadState.ready, 43, reader)
+    check(machine.pending[2] != 0, 44, 0)
+    if failed != 0 { return failed }
+    return if machine.wrong != 0 { @intCast(u8, machine.wrong) } else { 13 }
+}

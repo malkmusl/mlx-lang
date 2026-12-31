@@ -123,11 +123,12 @@ there needs glibc. `tests/run_foreign.sh` checks that, and runs
 ## Symbol table and line table
 
 After an executable is written, `compiler/selfhost/object/symbol_table.mlx`
-adds three sections to it:
+adds three sections to it, and a fourth to a program with block literals:
 
 - `.symtab` and `.strtab`: every function named where it is declared,
   `path:line:name` (the module's path as the compiler loaded it, the line
-  of the function's name), next to the runtime's own `_start` and
+  of the function's name; a block literal's function is `path:line:block`,
+  at the line the literal begins on), next to the runtime's own `_start` and
   `__mlx_*` routines, and one symbol where the constant tables' images
   start (`__mlx_constant_tables`) and one where the string literals do
   (`__mlx_string_literals`), so that the last function takes in neither.
@@ -135,7 +136,33 @@ adds three sections to it:
 - `.mlx_lines`: where the machine code of each source line starts. It is
   `"MLXLINES"`, the number of entries and of files (u32 each), then per
   entry the code offset from `.text`, the file and the line (u32 each,
-  lines from 1), then the files' paths, each ended by a NUL.
+  lines from 1), then the files' paths, each ended by a NUL. Where the
+  fast back end copied functions into their callers (`MLX_FX=2`) it goes
+  on with what of the code is a copy: `"MLXCOPYS"`, the number of runs and
+  of copies (u32 each), then how many bytes (1 to 4) an offset, a copy's
+  number, a place in the names, a file and a line take, a byte each, and
+  three zero bytes; per run a code offset from `.text` and a copy: the
+  code from there to the next run is of that copy (all ones: of the
+  function whose symbol it is in); per copy its function's name, as a
+  place in the text that follows, the file and the line of the call it
+  stands for, and the copy that call is in (all ones: none); then the
+  names, as `.strtab` has them, each ended by a NUL. A crash report has a frame for each function an address is in.
+- `.mlx_tasks`: the program's block literals, those given to std.task,
+  std.thread or a function of its own that takes one
+  (`compiler/selfhost/object/task_table.mlx`; x86_64 executables that mlx4
+  writes itself). `"MLXTASKS"`, the number of literals and of captures
+  (u32 each); per literal twelve u32: its function's code offset from
+  `.text` (0xFFFFFFFF: none of its own), its path, line, column and last
+  line, its kind (1 block, 2 scope, 3 task, 4 each, 5 thread), the type it
+  gives, what ends every run of it (1 the call that takes it, 2 the scope
+  literal named next, 3 nothing its place shows), the number of that scope
+  literal, its first capture, how many it has, and the bytes of its
+  context; per capture three u32: its name, its type and how it is taken
+  (1 by reference, 2 by copy, 3 by move); then the texts, each ended by a
+  NUL, which paths, types and names give the first byte of. The section is
+  loaded with nothing: a program's code and memory are the same without it.
+  `std.taskwatch.literals` reads it, and `mlx-codemap tasks PROGRAM` prints
+  it of a program that does not run.
 
 The crash handler of every program and of mlxlibc
 (`std/src/crash.mlx`) reads both from the file each address is in
@@ -144,6 +171,16 @@ and writes each frame as `path:line:name+0xOFFSET at path:line`;
 three ways and checks the lines it names. The sampling profiler
 `mlx-profile` (`tools/profile/`) names the functions it samples the same
 way; `tools/check_profile.sh` profiles `tests/support/profile_busy.mlx`.
+
+## A watched program's tasks
+
+What a program under `MLX_TASKS=1` shares (spec/04-stdlib/task.xml,
+Watching) is one object of memory: a header of a page (`MLXTSKS1`, the
+version, the process, the counts), then tables of records of a fixed size:
+threads, tasks, scopes, places and shared values. The sizes, the fields and
+the numbers of each state are `std/src/task/watch/layout.mlx`, which the
+writer and the readers share; a change of it raises `VERSION`, and a reader
+opens only its own.
 
 ## Shared objects
 
@@ -189,7 +226,20 @@ back, so a call costs no system call (what a C library's `strlen` or
 `malloc` written in Mlx needs). The host's threads must have that much
 stack to spare below the export's frame (the usual 8 MiB thread stacks
 have); an export whose aggregates outgrow the reservation traps, as any
-exhausted arena does. `--no-libc` leaves `libc.so.6` out of `DT_NEEDED`,
+exhausted arena does.
+
+With and without `--stack-arena`, an export that needs no arena makes none
+and leaves `r14` and `r15` alone: one that neither itself nor in the
+functions it calls builds a value in the arena, calls through a pointer or
+holds an `@asm` that takes the two registers, may call something (it
+writes every register a call loses) or does not come back. Another export
+it calls makes its own. `strlen`, `floor` or `pthread_getspecific` are then their own
+instructions and a frame. `compiler/selfhost/backend/x86_64/codegen/own_arena.mlx`
+decides it, and what it does not know takes an arena; `tests/run_foreign.sh`
+holds it to `tests/support/plugin_own_arena.mlx` (what `--report=frames`
+names, and the values under a C host on four threads).
+
+`--no-libc` leaves `libc.so.6` out of `DT_NEEDED`,
 which then names only the `--library` libraries (none, for an image that
 imports nothing; imports, if there are any, bind against whatever the
 loading process has). `tests/support/plugin_freestanding.mlx`, built with

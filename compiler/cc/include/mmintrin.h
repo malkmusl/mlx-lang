@@ -1,10 +1,9 @@
 /* <mmintrin.h>: the MMX intrinsics, part of x86-64's baseline with SSE and
    SSE2. The compiler has no vector registers: an __m64 is a union of its
    lanes, each intrinsic a plain function over them with the instruction's
-   result (wrapping, saturating, shifting out). Nor has it GCC's vector
-   types, which code testing __MMX__, __SSE__ or __SSE2__ takes to come
-   with the intrinsics (operators and subscripts on __m128: Skia's
-   SkSwizzler_opts.inc): those it does not predefine. */
+   result (wrapping, saturating, shifting out). (__m128, __m128d and
+   __m128i are GCC's vector types, <xmmintrin.h> and <emmintrin.h>; __MMX__,
+   __SSE__ and __SSE2__ are predefined.) */
 #ifndef _MLXCC_MMINTRIN_H
 #define _MLXCC_MMINTRIN_H
 

@@ -495,6 +495,8 @@ thread a process, none of it observable with one thread but through
   one thread found with other processors in its set is said once
   ("brixOS: the loaded set ...", which check_brix_passes, smp,
   smp_many and regions fail on), made right, and the kernel goes on.
+  (Since step 27's part (2) the audit of the threads looks at the sets
+  instead, and its line is what those checks fail on.)
 - `Process.prepare(address, length, write)`: one walk of the tables a
   page; a call's write to a copy-on-write page copies it first, and a
   page read-only to the program is the call's bad address (the kernel
@@ -971,7 +973,7 @@ there). Step 7 is on master (#47).
 
 In: the brixOS seam (wait.brixos.mlx on memory_wait, memory_wake,
 thread_yield; pages.brixos.mlx delegates, `release` one call);
-`std.sync` (`std/src/sync.mlx`: the word layer, `Lock`, `Once.callFn`;
+`std.sync` (`std/src/sync.mlx`: the word layer, `Lock`, `Once`;
 the four lock copies of sql, fontconfig, shaping and collation call it
 through one-`return` wrappers, so the inliner keeps a lock one call;
 sql's `threadId()` on brixOS is thread_self, asked once per thread and
@@ -1743,22 +1745,387 @@ tools/check_brix_waits.sh.)
 
 **What is not there.** The wrapping of the calls of `unsafe fn`s waits
 for gate G1. The two traps' compile-time forms are step 25's, blocks for
-`Once`, `Lazy` and the guards step 20's, a wait's place in its scope step
-24's. 25 of std's once flags and caches in 18 files stay plain: nothing
-synchronizes them, and step 23's strict R5 will refuse them to a task.
+`Once` and `Lazy` came with step 20, a wait's place in its scope is step
+24's. 25 of std's once flags and caches in 18 files stayed plain here;
+step 23 went through them.
 `Region.receiveFrom` and `PiMutex` are `unsafe fn`s.
+
+## Smart Threads, phase C: step 27, K5b, part (1) (wake lists on the objects)
+
+docs/internals/threads/SMART-THREADS.md 4.3, step 27 (its "As built,
+part (1)" says what differs from the plan). Branch wt-pc-kernel,
+2026-12-29. Host only: there was no QEMU, and nothing of it has booted.
+
+- projects/brix/kernel/waiters.mlx (new): the list in an object's record
+  and the links of a thread slot. A pipe, a channel's end, a socket, a
+  process, a thread, a process's waits for its children, a sound output
+  and the boot archive's jobs keep one; a change notes it, and
+  `Scheduler.wakeNoted` readies whoever's wait is over before a pass and
+  before the kernel is let go. The polled list keeps the terminal, its
+  control side, the keyboard, the mouse, `poll` and a `wait` that names a
+  node or a group. No call changes; `system_info`'s words of the polled
+  and the restless waits count less than before, and its audit has two
+  answers more (14: a thread not in the list it should be in, or in one
+  it should have left; 15: a wait was over and nobody had said so, which
+  the kernel's log says too).
+- Fixed with it, and older: a process whose `process_replace` waits for
+  its other threads could have its memory freed while another processor
+  still ran in it, when an event came first (`Process.checkLoaded`,
+  which part (2) took out).
+- Tests on the host, the kernel's own modules on a machine of one to eight
+  processors (tests/support/kernel_machine.mlx):
+  930_kernel_wait_list_cases_runtime.mlx,
+  930_kernel_wait_lists_runtime.mlx,
+  931_kernel_wait_lists_processors_runtime.mlx. Each statement that notes
+  a list, or looks at the noted ones, was taken out in turn (some 60): the
+  tests fail for all but 19. For 18 of those the reading says why nothing
+  is missed: the object is noted again in the same entry, the noted lists
+  are looked at again right after, or nobody can wait for it there any
+  more. The last one is in tcp.mlx's `finishedNow`
+  (the far end resets a connection, or it times out): the tests' machine
+  has no network, so a thread that waits for such a socket is not tested.
+- With eight processors in place of four (the constant CPUS changed in a
+  copy) the random runs pass too.
+- threadtest's case `waits` (19 lines; tools/check_brix_threads.sh asks
+  for 104 a count now, 100 above 8 processors) builds and has not run.
+
+**What is not there.**
+
+- **Nothing of it ran on brixOS**: not threadtest's new case, not one of
+  the brixOS checks. The first boot is the first run of the trap path's
+  two new calls of `wakeNoted` on a processor.
+- (P) was not recorded: tools/check_brix_passes.sh's part on the code
+  graph passes with the seventh walk, its counts need QEMU.
+- The terminal, the keyboard, the mouse and `poll` are asked as before:
+  mlxlibc's `poll` and `select`, and a program of ours that waits for a
+  terminal and a channel in one `wait`, are still found by a pass.
+- What a machine has and the host tests do not: the sound drivers' and
+  the network card's interrupts (their functions are called by the test,
+  not from an interrupt), a graphics card's fence.
+
+## Smart Threads, phase C: step 27, K5b, part (2) and the idle loop of part (4)
+
+docs/internals/threads/SMART-THREADS.md 4.3, step 27 (its two "As built"
+say what differs from the plan). Branch wt-pc-kernel, 2026-12-30. Host
+tests only here.
+
+- memory_wait, memory_wake, memory_requeue and thread_yield, and the
+  switch to the next thread they make, take the kernel's one lock no
+  more (projects/brix/kernel/words.mlx, new): under a lock a bucket of
+  words, one of the deadline heap and one of the ready queue
+  (kernel/spin.mlx, new; the head of thread.mlx says what each keeps). A
+  call goes the old way, under the one lock, when its page is not there or
+  may not be written as it is, for the flags `owner` and `alertable`, for
+  a word whose bucket has an owner's wait, and when its thread has an
+  event to take. No call's meaning changes.
+- An idle processor that is woken takes a ready thread, runs it and halts
+  again without the one lock (`Scheduler.idles`; kernel/idlers.mlx, new:
+  who idles and who is on the way, by single locked instructions).
+- A processor joins a process's loaded set before it loads its tables and
+  leaves the old one after; an ended process's memory goes when the last
+  processor has left its set; a space that its holder changes is barred to
+  switches until the lock is let go (`memory.bar`).
+- `system_info` has 40 counters (the calls on words that took the lock,
+  their cycles, those that did not), sysinfo shows them; its audit of the
+  threads also looks at the processor each thread is on (16) and at the
+  loaded sets (17), and the kernel's log says once what it found.
+- Fixed on the way, in this step's own code: a waiter that was moved to
+  another word said for a moment that it waited on none; an event or a
+  deadline then readied it and left it linked in the bucket. Only test
+  932 found it.
+- Fixed as well, and older: a handler of a Linux signal turned a -4 in rax
+  into -12 on a thread that waited in no call, and its first sleep was
+  over at once when the call it interrupted had run out of time
+  (`deliverLinux`).
+- The review of both parts (G4-MODELS.md, "The rules in the code": every
+  rule of the models with its place in the code, the locks taken together,
+  what can come while one is held) found five faults, each fixed with a
+  test (934_kernel_*.mlx, four files): a fault of the kernel's own on a
+  processor without its lock had no report; what an interrupt in the idle
+  halt changed waited when a thread came at the same moment; the deadline
+  pass could end a thread's next wait, timed out early; a thread made
+  while its process was being stopped ran on; and a process whose stopped
+  thread was ended by a process_replace went on twice.
+- Tests on the host: 932_kernel_word_calls_runtime.mlx (new: eight host
+  threads as processors, the kernel's own code from its trap path on,
+  more than a million entries in a minute and a half; which rules it fails without is
+  in SMART-THREADS.md), 933_kernel_late_deadline_runtime.mlx (new: a
+  deadline left to a sooner one's processor), 930 and 931 on the same
+  machine, tests/threads/thread_table.mlx. threadtest's case `words` (12 lines) is
+  built and has not run; tools/check_brix_threads.sh asks for 116 lines
+  a count now (112 above 8 processors).
+
+**What is not there.**
+
+- What the host tests have not: interrupts anywhere but between two steps
+  of a program and in the halt.
+- No figure: what the calls cost now, and what (P) says, needs a machine.
+
+## Smart Threads, phase C: step 27, K5b, all parts together (flushes of a range, tags, one interrupt)
+
+docs/internals/threads/SMART-THREADS.md 4.3, step 27 ("As built: (3), and
+the one interrupt of (4)" and "As built, the parts together"). Branch
+wt-pc-kjoin, 2026-12-30. Run in QEMU with 1, 4 and 16 processors and as
+the lean desktop image, the tags off; not yet on a real machine.
+
+- A processor that is asked to forget translations drops the pages of the
+  change one by one, up to 32, and everything of the space above that
+  (projects/brix/kernel/flushes.mlx, new). More than half of the running
+  processors are asked by one interrupt command, idle ones among them:
+  they answer and halt again without the kernel's one lock.
+- With `/system/settings/translation-tags` a processor with PCID keeps the
+  translations of the last six spaces it ran under a tag (memory.mlx,
+  `Tags`). Off without the file; README, "Translations kept under tags".
+- Loads and leaves of a space happen without the one lock now, beside its
+  changes, its end and the giving of its tag. What each of these rests on
+  instead is in SMART-THREADS.md; where in the code, in G4-MODELS.md, "The
+  rules in the code". A process's memory goes when the last processor has
+  left its loaded set, whichever threads it had.
+- The audit of the loaded sets judges no processor in the middle of a
+  switch (`memory.switchesOf`); before, one that the host had stopped there
+  for more than 50 ms was called wrong.
+- `system_info` has 45 counters (the tags' four and the interrupts to all
+  others at once); sysinfo shows them.
+- Tests on the host: 932 has processors that remember translations and
+  forget by the kernel's own instructions alone, the last third of its
+  rounds with tags; 931's memory threads run with tags too, as many rounds
+  without as before (24); 935 (tags) loads and
+  leaves without the lock as well, with one step of a processor put into
+  every place of another's (243 cases); 936 (ranges, the one interrupt, the
+  setting); 934 has a flush's interrupt meet the idle halt. Which rule
+  each was seen to fail without is in SMART-THREADS.md, with those that
+  932 does not see and which test sees them.
+
+**What is not there.**
+
+- **The tags have not run.** `BRIX_THREADS_TAGS=1` before
+  tools/check_brix_threads.sh boots its image with them on. QEMU's
+  own processor (TCG, 8.2.2) has no PCID, so that needs KVM
+  (`BRIX_THREADS_ACCEL=kvm`) or a machine: the tags stay off until they
+  ran on one.
+- threadtest has no cases of its own for the flushes and the tags (the
+  plan's part 4).
+- No figure of what a kept translation or a page's flush saves.
+
+## Smart Threads, phase C: step 20, L5 (blocks; errors in `!T`)
+
+docs/internals/threads/SMART-THREADS.md 4.4, step 20 ("As built");
+spec/00-language/blocks.xml is the text, docs/guide/04-functions.md the
+introduction. 2026-12-29.
+
+- `@Block(fn(A...) -> R)` is the type of a parameter that takes a block;
+  `|x| { ... }`, `{ ... }` and the block after a call are what it is
+  given. A block uses its function's locals by reference, lives as long
+  as the call (MLX-E4016), gives nothing away that it captured
+  (MLX-E6009), and is held to the borrows of the call it stands in
+  (MLX-E6008, MLX-E6007). No allocation: two words, and a record in the
+  frame.
+- A call leaves out a `comptime T: type` its arguments say.
+- `return Failure.Broken` in a function typed `!T`, and a `match` on an
+  open error union against the members of several sets.
+- std: `owned.List.each` and `eachMut`; `Once.call`, `Lazy.get` and
+  `Lazy.tryGet` take blocks.
+- mlx-codemap, mlx-lsp and the editor's colours read them.
+- An `errdefer` in a block or a task's body runs when the body fails, as
+  in a function (`tests/run_errdefer.sh`).
+
+## Smart Threads, phase C: step 21, L6a (tasks and scopes)
+
+docs/internals/threads/SMART-THREADS.md, step 21 ("As built");
+spec/00-language/threads.xml, "Tasks", and spec/04-stdlib/task.xml are the
+text, docs/reference/stdlib.md the introduction. 2026-12-29.
+
+- `std.task`: `scope`, `scopeAll`, `scopeWith`, `spawn`, `Handle`,
+  `parallel_for`, `parallel_for_at`, `parallel_try`, `parallel_range`,
+  `parallel_reduce`, `parallel_chunks`, `parallel_map`, `checkpoint`,
+  cancelling, deadlines, `configure`, `workerIndex`. On x86_64 tasks run
+  **at the same time**, on the pool of step 26 (below); on aarch64 one
+  after another on the thread that spawns them (`std/src/task/run.mlx`).
+- The compiler holds a task's body to a table: what crosses by copy, by
+  move, by reference (MLX-E7006, MLX-E6009, MLX-W7001), and what stands
+  still while tasks read it (MLX-E6008, MLX-E6007). A `const` view into an
+  owner of the parent's (`list.items()`, `box.get()`) crosses as the view:
+  many tasks read one `std.owned.List` where it lies. A task's captures and
+  a result nobody took are dropped once.
+- What a function returns does not lead into its own frame, in any
+  program (`return &local`, a slice or a struct that leads there):
+  MLX-E6011. An address into the frame that is stored in a module's
+  variable is not seen.
+- What a task reaches through calls is read in the lowered program: a
+  written plain variable is MLX-E7008, a foreign function outside `unsafe`
+  MLX-E7012, `std.turns` MLX-E7015. In a program
+  with tasks MLX-W6002 and MLX-W7005 are errors in every function left,
+  and a member of a tagged union that holds an address is read behind a
+  look at its tag. A program without tasks compiles to the same bytes.
+- `mlx4 --report=threads FILE` lists what tasks reach, std's too.
+- `tests/run_tasks.sh` holds the fixtures.
+
+**What is not there.** A handle that leaves its scope is refused at
+the user's line, and once more in std's file.
+
+## Smart Threads, phase C: step 25, L8 (the rules against deadlocks)
+
+docs/internals/threads/SMART-THREADS.md 4.4, step 25 ("Step 25 as
+built"); spec/00-language/threads.xml, "Deadlocks", is the text,
+docs/reference/memory-and-concurrency.md, "Locks and waits", the
+introduction. 2026-12-30. **Run on the Linux host only.**
+
+- The compiler refuses, over the whole program: a wait for tasks or for
+  another thread, or a call of a block that was handed in, while a
+  guard is live (MLX-E7016); a lock whose level is not above a live
+  guard's (MLX-E7017); a task that comes to a wait for another task or
+  thread, and a `blocking(K)` that says less than its function does
+  (MLX-E7018). A guard given to a function by value is live in it. The
+  rules put nothing into a program's code.
+- std: every function that waits declares how (`blocking(K)`);
+  `tools/check_std_waits.sh` finds one that does not.
+- When the program runs, std.sync and std.task check the same for what
+  stands in `unsafe`: new are a wait for tasks under a lock, and a wait
+  for another thread in a task of the serial runner.
+- `tests/run_tasks.sh` (`e7016_*`, `e7017_*`, `e7018_*`, 16 tasks that
+  count to 1,600,000 under one Mutex, loops in tasks three deep, two
+  traps).
+
+**What is not there.** Rings of waits among threads, and loops over
+`trySend`, are not prevented. A helper that takes a guard's address and
+calls `Condition.wait` is refused though it is right; so is a call
+through a function pointer under a guard where some function of that
+type waits.
+
+## Smart Threads, phase C: step 22, L6b with S2b (Safe Threads)
+
+docs/internals/threads/SMART-THREADS.md, step 22 ("As built");
+spec/04-stdlib/thread.xml, "SafeThreads", and spec/00-language/threads.xml,
+"Tasks", are the text, docs/guide/09-unsafe-and-safety.md, "Several
+threads", the introduction. 2026-12-30. **Run on the Linux host only**: it
+compiles for brixOS and has not run there.
+
+- `Scope.thread(T, options) { ... }` starts a thread that belongs to a
+  scope; `std.thread.Thread(T)` is its handle (`join`, `cancel`, `state`).
+  The scope's end asks what still runs to stop and joins it; a thread that
+  runs `Options.stopMs` longer ends the program with status 70 and a
+  report. A cancel ends its waits for other threads and those in the
+  kernel made through std.task's raw layer (`raw.wait`, `raw.onWord`).
+- The block takes copies and owners, nothing by reference. What it reaches
+  is refused as what a task reaches is: a written plain variable, std's
+  too, is MLX-E7008, a foreign function outside `unsafe` MLX-E7012.
+- std's allocation path, std.fs, std.io, std.net and std.http with TLS,
+  std.spawn, std.leaks, std.live and the crash report no longer hold a
+  plain variable in a thread's reach without a word: `unsafe` around each
+  use, with what keeps it for one thread, or `@shared` outside the
+  closure, in the same code; the functions std keeps by their address are
+  `@shared` words. `mlx4 --report=threads` finds no place for a thread
+  that uses all of these (`tests/threads/thread_std_reach.mlx`), on Linux
+  and on brixOS.
+- A function gives back a `@local` handle it may have failed to get
+  (`!Thread(T)`); a scope whose body hands on a cancel answers with the
+  error that caused it.
+- `tests/run_tasks.sh` holds the fixtures, in its last part.
+
+**What is not there.** Threads on aarch64 (the call is refused at compile
+time). Waits in the kernel that std makes without the raw layer are not
+ended by a cancel, and run into `stopMs`; std.net's are ended.
+
+## Smart Threads, phase C: step 23, L7 (R5 strict for tasks)
+
+docs/internals/threads/SMART-THREADS.md, step 23 ("As built", with the
+list of the defects); spec/00-language/threads.xml, "Globals", is the
+text. 2026-12-30. **Run on the Linux host only**: it compiles for brixOS
+and has not run there.
+
+- A written plain variable in a task's or a Safe Thread's reach is an
+  error (MLX-E7008), in the program and in std, and so is a foreign
+  function outside `unsafe` (MLX-E7012). MLX-W7002 is gone. An address is
+  followed through what holds it: another variable, a table, a struct, a
+  number, `@asm`.
+- What tasks may call of std is what is not refused: all of it but the
+  main thread's own (frames, the crash handler's installation, the end of
+  the heap and of the live view, std.events on brixOS) and std.android.
+  `tools/check_std_reach.sh` holds std to it, against
+  `tools/std_reach.baseline`; `tests/threads/task_std_libraries.mlx` calls
+  the libraries from tasks.
+- Two threads that used std.unicode, std.sql, std.fontconfig, std.shaping
+  or std.truetype at once could mix their results or read an unfinished
+  table; that is repaired, not wrapped (`std_libraries_runtime`).
+- `mlx-codemap threads PROGRAM [PATH | PATH:LINE] [--target=TARGET]`: what
+  each task and thread comes to, by file (projects/observatory/README.md);
+  `mlx4 --report=thread-reach` is its source.
+
+**What is not there.** An address that `unsafe` code makes from a number
+gets past the check: the command lists where. compiler/libc's C libraries
+(glib, libxml2, FreeType and others) are not held to the rule.
+
+## Smart Threads, phase C: step 26, S3, the pool and `std.task` on it
+
+docs/internals/threads/SMART-THREADS.md 4.4, step 26 ("Step 26 as built"),
+SMART-INTERFACE.md 5.1 and 5.1a, 2026-12-29 and 2026-12-30.
+**Run on the Linux host only**: it builds for brixOS and has not run
+there. Nebula's filters, its projection and its transforms, the H.264 and
+H.265 decoders and the splash screen use it. Nebula's 4096 x 4096 blur is
+3.99 times as fast with 4 workers as the serial program before it
+(decision 5.14 asks for 3; measured in the real-time class on a machine
+with other work, 3.37 beside that work).
+
+- `std/src/task/`: workers started on demand and retired after a second
+  parked, a deque of jobs each, the park protocol, joins that help,
+  scopes with cancellation, `parallel_*` cut while somebody looks for
+  work. On aarch64 there is no pool.
+- `std/src/task/crew.mlx`: work that goes on after the call that began it,
+  in pieces that may wait for earlier ones (the decoders' pictures).
+- `std.shared.heap` keeps free blocks for each thread.
+- `MLX_THREAD_CHECK=1`: debug runs (spec/04-stdlib/thread.xml).
+- A program ends when `main` returns, whatever threads it has (mlx4's
+  start code calls `exit_group`).
+- A scope's cancel and its deadline end std.net's waits, and
+  `task.sleep` and `task.ready`; another worker runs meanwhile
+  (`std/src/sync/kernel.mlx`; spec/04-stdlib/task.xml, Waiting).
+- `tools/check_std_task.sh` (tests 955 to 970,
+  `tests/threads/task_checks.mlx`), `tests/run_tasks.sh` (the language's
+  fixtures on pools of every kind); `tests/threads/task_costs.mlx`
+  measures.
+
+**What is not there.** Priorities and groups (step 32). std.io, std.fs
+and `std.time.sleepNanoseconds` in a task do not end with its scope. The
+frozen objects' read-only pages of the debug runs.
+
+## Smart Threads, phase C: step 29, O1 + L9, the Thread Inspector
+
+docs/internals/threads/SMART-THREADS.md 4.4, step 29 ("Step 29 as
+built"), SMART-RUNTIME.md 6.4, 2026-12-30. **Run on the Linux host only**:
+std's part, `mlx-codemap` and Observatory compile for brixOS and have not
+run there.
+
+- `MLX_TASKS=1 PROGRAM` shows its threads, scopes, tasks, waits and typed
+  locks to its user's other processes while it runs, in shared memory
+  (brixOS: a memory object behind `/temporary/mlx/tasks/PROGRAM-PID`;
+  Linux: a file below `$XDG_RUNTIME_DIR/mlx/tasks`). `std.taskwatch` reads
+  it and stops nobody.
+- `mlx-codemap tasks [PROGRAM|PID]`; Observatory's *Threads*, *Watch
+  threads*, *Color by Task time* and *Lock waits*, and the threads of any
+  process. `mlx-codemap crashes` counts by the task.
+- mlx4 writes `.mlx_tasks`: a program's block literals with their
+  captures (docs/reference/formats.md).
+- Tests 990 to 994, `tools/check_codemap_tasks.sh`,
+  `tools/check_crash_report.sh`, `tools/check_observatory.sh`.
+
+**What is not there.** Per-processor lanes (the kernel's trace of its
+switches, O2), priorities, energy, domains and why a task ran where it ran
+(steps 31 to 33), what `mlx-codemap threads` says of a task's body (step
+23) beside the place it is spawned at. `.mlx_tasks` in programs mlx-ld links and in those for aarch64.
 
 ## brixOS kernel: the graphics card's power (stage 8, RX 580)
 
-Nothing of this section has run on the real card yet: it is built and
-held by host tests against a model of the card's controller (the SMC)
+The stage itself has run on the real card: the engine clock is at
+1300 MHz there (its owner's word, 30 December 2026). THE MEMORY CLOCK'S
+SWITCH HAS NOT, nor has 'gpuclock memory show' been read there. All of it
+is held by host tests against a model of the card's controller (the SMC)
 and a ROM made up in the test (tests/543_gpu_engines_power_runtime.mlx,
 tests/544_gpu_power_memory_runtime.mlx), and read against Linux v6.6
 (smu7_hwmgr.c, polaris10_smumgr.c, smu7_thermal.c, ppatomctrl.c,
 smu7_ppsmc.h, smu74_discrete.h, pptable_v1_0.h, atombios.h). The code:
 projects/brix/kernel/gpu_power.mlx and beside it gpu_power_stretch.mlx,
-gpu_power_fan.mlx, gpu_power_memory.mlx, gpu_power_mode.mlx; the call is
-system_graphics' what 2 to 12 (spec/04-stdlib/os/brix.xml, call 87;
+gpu_power_fan.mlx, gpu_power_memory.mlx, gpu_power_mode.mlx,
+gpu_power_boot.mlx; the call is system_graphics' what 2 to 13 (spec/04-stdlib/os/brix.xml, call 87;
 kernel/native/gpuclock.mlx); the tool is projects/brix/tools/gpuclock.
 
 What a default boot does (stage 8, as before this work): P1 reads the
@@ -1791,12 +2158,14 @@ New at a default boot:
 - One line reads the fan and changes nothing ("gpu: the fan, read and
   not changed: ..."): its mode, duty, speed and the card's fan table.
 
-By request only (never at a boot), with `gpuclock` from the first
+By request only (never at a boot, but for the memory clock where a file
+asks for it, below), with `gpuclock` from the first
 process or a process of user 0; every other processor is held still for
 a change, about a second, and each request has one line in the kernel's
 log:
 
     gpuclock show            read only: mode, level, clock read back,
+                             the memory clock and how it stands,
                              temperature, the guard's counts, the fan
     gpuclock boot|top|auto   the boot level alone; the highest level
                              alone (the boot's mode); every level, the
@@ -1813,20 +2182,32 @@ log:
     gpuclock fan firmware    the fan back in the firmware's mode (mode
                              and lowest duty's temperature first, then
                              PPSMC_StopFanControl, then the SMC's table)
-    gpuclock memory show     M1: the card's memory levels, what the SMC
-                             holds for them and the timings the ROM's
-                             own table (DynamicMemorySettings) gives,
-                             run with hands that record and write
-                             nothing; nothing of the card changes
-    gpuclock memory top      M2: the SMC's side of a memory clock's
-                             switch put in place (memory levels enabled
-                             for activity, the display's gap,
-                             PPSMC_MSG_SetVBITimeout, PPSMC_HasDisplay),
-                             each word read back; the arbiter's timings
-                             in the SMC's RAM are held against a fresh
-                             run of the ROM's table and no timing is
-                             made up; the memory clock is NOT switched
-    gpuclock memory boot     that taken back
+    gpuclock memory show     the card's memory levels, what the SMC
+                             holds for them, the timings the ROM's own
+                             table (DynamicMemorySettings) gives, run
+                             with hands that record and write nothing,
+                             and what a switch goes by; nothing of the
+                             card changes
+    gpuclock memory top      the memory clock switched to the highest
+                             level of the card's table: every bound held
+                             first and the ROM's timings against those
+                             in the SMC's RAM (refused with nothing
+                             written), then in Linux's order the memory's
+                             own timings, the display's gap and marks,
+                             PPSMC_MSG_MCLKDPM_Enable, the boot level
+                             alone, each level above it alone in turn;
+                             after each the clock read back from the
+                             SMC, the frames, the underflow bit, the
+                             sequencer and a part of the card's memory
+                             looked at. Anything else than expected takes
+                             all of it back at once
+    gpuclock memory keep     it stays. Without it the timer's tick takes
+                             the clock back 30 seconds after the switch;
+                             for that time the tick looks at the frames
+                             and the underflow bit, and takes it back at
+                             once when one of them says no
+    gpuclock memory boot     back: the boot level's mask, its clock read
+                             back, the levels off, every word as it was
     gpuclock order one       no matter of the clock: the order of the
                              programs' work on compute ring 0 while the
                              display's process works on the card
@@ -1852,18 +2233,49 @@ minute after half an hour of work, one in ten minutes after an hour more;
 none while the card is idle), and Pulsar's GPU tab has the last minute in
 two lines under its cards (tests/541). Both have run on the models only.
 
-Every way back gives the fan back first and takes the memory side back
-before the stage's own tables; the guard takes the memory side back
-before it lowers the clock.
+Every way back gives the fan back first and takes the memory clock down
+before anything of the stage's own: a mode's change, a display's mode
+about to be set, the machine going down, and the guard at its limit (a
+step a turn of the tick, the engine clock with the same reading after
+it). None of them raises it again. Where the clock does not come down, or
+the SMC stops answering with its memory levels on, nothing it runs by is
+taken from under it (the timings, the gap, the SMC's power management),
+the engine clock alone goes to its boot level and waits there, and the line
+says so. An SMC that owes an answer is sent nothing; when the answer comes
+the tick goes on with the way back by itself. The memory arbiter's set in
+use is found by the arbiter's own word on every way down: the SMC changes
+it with every level.
+
+A boot switches the memory clock by itself only where
+/system/settings/gpu-memory-clock has the word `top` in it
+(gpu_power_boot.mlx): once the stages ran, without the confirmation and
+with the same half minute's watch. It writes gpu-memory-clock-began beside
+the file, committed, before it begins, and takes it away when the switch
+came to a good end; a boot that finds it does not try, and one whose
+settings are on no disk does not either.
 
 What remains:
 
-- The first run on the real card, in the order `show`, `boot`, `top`,
-  `auto`, then the fan, then `memory show`; its lines decide what is
-  next.
-- M3, the memory clock's switch itself (the memory's own timings
-  written, the SMC's memory levels switched on): not built. It waits for
-  the real card's 'gpu: memory show:' lines.
+- The memory clock on the real card: 'gpuclock memory show' first (its
+  lines say whether the card is within the bounds, whether the ROM's
+  timings are those in the SMC's RAM, which own timings the card already
+  holds), then 'memory top' with the log open and work saved. What only
+  the card can say: whether its memory, its sequencer's microcode (the
+  firmware's; Linux loads its own before anything uses the memory, this
+  kernel does not) and the SMC's firmware make the change in the display's
+  blank. A hang there is not undone by any register: power off.
+- Whether the memory clock follows without the SMC's estimate of the
+  card's power (PPSMC_MSG_EnableCac, not sent here; its counters are
+  switched on). Nothing at hand says either way.
+- A card of the revision 0xC7 whose highest memory level names less than
+  1000 mV is refused: Linux raises that voltage on three boards of it
+  (smu7_patch_voltage_workaround), which this kernel does not tell apart.
+- The display's marks for the higher memory clock are the safe ones Linux
+  writes before a change, not worked out for the clock that then runs;
+  the memory clock does not go up and down with the card's work (the
+  highest level alone, as the mode 'top' does with the engine's), and the
+  card's idle draw is higher for it.
+- The modes `boot` and `auto` and the fan's control on the real card.
 - The fan under the SMC's control does not stop when the card is cool
   (Linux's PPSMC_MSG_EnableZeroRpm is not sent), and the control is
   started by the table (FAN_CONTROL_TABLE); Linux starts its fuzzy

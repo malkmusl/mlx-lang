@@ -1,0 +1,483 @@
+// The task pool in its process, by its raw interface
+// (std/src/task/raw.mlx; docs/internals/threads/SMART-RUNTIME.md 2.3):
+//   - signals: a worker takes none of the process's, so that one the
+//     program blocks (as whoever reads it from a descriptor does) waits
+//     for it, whatever the workers were started with; a cancel still ends
+//     a worker's wait when the program blocks every signal, and does not
+//     end the plain call after it when it comes late; a write's SIGPIPE
+//     and SIGXFSZ are the task's own;
+//   - a shorter time for parked workers holds for those parked already;
+//   - forks: whatever the other threads were in the middle of, the child
+//     has a heap, a pool of its own and its scopes, runs what its thread
+//     had queued and nothing of what the others had, and hears a cancel;
+//     the child of a task has the program's signals, not the worker's.
+const raw = @import("std.task.raw")
+const crash = @import("std.crash")
+const tasks = @import("./support/task_raw.mlx")
+const linux = @import("../std/bootstrap/os/linux.mlx")
+const time = @import("../std/bootstrap/time.mlx")
+const heap = @import("std.heap")
+const thread = @import("std.thread")
+
+const process = linux.process
+
+const SIGPIPE: usize = 13
+const SIGXFSZ: usize = 25
+const SIGUSR1: usize = 10
+const SIGALERT: usize = 38
+const EVERY: usize = 18446744073709551615
+const SYS_nanosleep: usize = 35
+const SYS_rt_sigpending: usize = 127
+const SYS_rt_sigtimedwait: usize = 128
+const SYS_tgkill: usize = 234
+
+inline fn bit(signal: usize) -> usize { return @intCast(usize, 1) << @intCast(u6, signal - 1) }
+
+fn little(context: usize, result: usize) -> u32 {
+    _ = tasks.spin(1, 3000)
+    return 0
+}
+
+// Work that brings the pool's workers.
+fn fill(count: usize) -> void {
+    var scope: raw.Scope = undefined
+    unsafe { raw.open(&scope, true, 0) }
+    var one: usize = 0
+    while one < count {
+        _ = tasks.spawn(&scope, little, 0, 0, 0)
+        one += 1
+    }
+    unsafe { _ = raw.close(&scope) }
+}
+
+// Whether `word` reaches `count` within thirty seconds. (Longer than a
+// child gets: endOf.)
+fn comes(word: @shared(*u32), count: u32) -> bool {
+    const until = time.monotonicNanoseconds() + 30000000000
+    while @atomicLoad(u32, word, acquire) < count {
+        if time.monotonicNanoseconds() > until { return false }
+        _ = time.sleepNanoseconds(1000)
+    }
+    return true
+}
+
+// Until no worker is left: whether that came within ten seconds.
+fn allEnded() -> bool {
+    var figures: raw.Figures = undefined
+    const until = time.monotonicNanoseconds() + 10000000000
+    while time.monotonicNanoseconds() < until {
+        raw.figures(&figures)
+        if figures.threads == 0 { return true }
+        _ = time.sleepNanoseconds(200000)
+    }
+    return false
+}
+
+// --------------------------------------------------------------- signals
+
+// SIGUSR1's default action ends the process: it must find no thread that
+// does not block it, though workers were there before it was blocked and
+// others start meanwhile.
+fn signals() -> usize {
+    raw.configure(3, 100000)
+    const before = process.changeSignalMask(0, 0)
+    var round: usize = 0
+    while round < 300 {
+        fill(8)
+        _ = process.changeSignalMask(0, bit(SIGUSR1))
+        _ = process.kill(linux.getpid(), SIGUSR1)
+        fill(8)
+        // (Still there: taken as a descriptor's reader would.)
+        var wanted = bit(SIGUSR1)
+        var now: [2]usize = [2]usize{ 0, 0 }
+        if unsafe { linux.syscall4(SYS_rt_sigtimedwait, @intFromPtr(&wanted), 0, @intFromPtr(&now), 8) } != @bitCast(isize, SIGUSR1) { return 1 }
+        _ = process.changeSignalMask(2, before)
+        if round % 8 == 7 { _ = time.sleepNanoseconds(300000) }
+        round += 1
+    }
+    return 0
+}
+
+fn readsMask(context: usize, result: usize) -> u32 {
+    tasks.put(result, process.changeSignalMask(0, 0))
+    // (Not on the thread that spawned it: that one only waits.)
+    @atomicStore(u32, &seen, 1, release)
+    return 0
+}
+
+var seen: @shared(u32) = 0
+
+// A worker's mask, one started while the program blocks `blocks`.
+fn workersMask(blocks: usize) -> usize {
+    raw.configure(1, 100000)
+    if !allEnded() { return 0 }
+    const before = process.changeSignalMask(2, blocks)
+    @atomicStore(u32, &seen, 0, release)
+    var scope: raw.Scope = undefined
+    unsafe { raw.open(&scope, true, 0) }
+    const task = tasks.spawn(&scope, readsMask, 0, 0, 8)
+    const came = comes(&seen, 1)
+    const mask = tasks.take(&scope, task, 0)
+    unsafe { _ = raw.close(&scope) }
+    _ = process.changeSignalMask(2, before)
+    return if came { mask } else { 0 }
+}
+
+fn masks() -> usize {
+    const open = 0x4f8 | bit(SIGPIPE) | bit(SIGXFSZ) | bit(SIGALERT)
+    // (The kernel never blocks SIGKILL and SIGSTOP.)
+    const never = bit(9) | bit(19)
+    if workersMask(0) != EVERY & ~open & ~never { return 10 }
+    if workersMask(bit(SIGPIPE) | bit(SIGUSR1)) != EVERY & ~open & ~never | bit(SIGPIPE) { return 11 }
+    if workersMask(EVERY) != EVERY & ~open & ~never | bit(SIGPIPE) | bit(SIGXFSZ) { return 12 }
+    return 0
+}
+
+// A wait in the kernel on a worker started by a thread that blocks every
+// signal, the alert's too: the cancel ends it.
+var never: u32 = 0
+var began: @shared(u32) = 0
+var ended: @shared(u32) = 0
+
+fn sleeps(context: usize, result: usize) -> u32 {
+    _ = @atomicRmw(u32, &began, add, 1, acq_rel)
+    while raw.onWord(&never, 0) {}
+    _ = @atomicRmw(u32, &ended, add, 1, acq_rel)
+    return 1
+}
+
+fn alertComes() -> usize {
+    raw.configure(2, 100000)
+    if !allEnded() { return 20 }
+    const before = process.changeSignalMask(2, EVERY)
+    @atomicStore(u32, &began, 0, release)
+    @atomicStore(u32, &ended, 0, release)
+    var scope: raw.Scope = undefined
+    unsafe { raw.open(&scope, true, 0) }
+    _ = tasks.spawn(&scope, sleeps, 0, 0, 0)
+    _ = tasks.spawn(&scope, sleeps, 0, 0, 0)
+    if !comes(&began, 2) { return 21 }
+    _ = time.sleepNanoseconds(1000000)
+    unsafe { raw.cancel(&scope) }
+    if !comes(&ended, 2) { return 22 }
+    unsafe { _ = raw.close(&scope) }
+    _ = process.changeSignalMask(2, before)
+    return 0
+}
+
+// ------------------------------------------- an alert that comes late
+
+fn naps(argument: usize, deadline: usize) -> isize {
+    var moment = [2]usize{ 0, argument }
+    return unsafe { @bitCast(isize, linux.syscall2(SYS_nanosleep, @intFromPtr(&moment), 0)) }
+}
+
+var sleeper: @shared(usize) = 0
+var napped: @shared(usize) = 0
+
+// Told of the cancel, then a nap of ten milliseconds, as its cleanup may
+// need one.
+fn cleansUp(context: usize, result: usize) -> u32 {
+    @atomicStore(usize, &sleeper, unsafe { @bitCast(usize, linux.syscall0(linux.SYS_gettid)) }, release)
+    _ = @atomicRmw(u32, &began, add, 1, acq_rel)
+    while raw.onWord(&never, 0) {}
+    _ = @atomicRmw(u32, &ended, add, 1, acq_rel)
+    var answer: isize = 1
+    if unsafe { raw.wait(naps, 10000000, &answer) } && answer == 0 { @atomicStore(usize, &napped, 1, release) }
+    return 1
+}
+
+// The alert is a signal: one sent to end a wait that ended by itself
+// arrives in the thread's next call.
+fn lateAlert() -> usize {
+    raw.configure(2, 0)
+    @atomicStore(u32, &began, 0, release)
+    @atomicStore(u32, &ended, 0, release)
+    var scope: raw.Scope = undefined
+    unsafe { raw.open(&scope, true, 0) }
+    _ = tasks.spawn(&scope, cleansUp, 0, 0, 0)
+    if !comes(&began, 1) { return 24 }
+    unsafe { raw.cancel(&scope) }
+    if !comes(&ended, 1) { return 25 }
+    const until = time.monotonicNanoseconds() + 5000000
+    const id = @atomicLoad(usize, &sleeper, acquire)
+    while time.monotonicNanoseconds() < until {
+        _ = unsafe { linux.syscall3(SYS_tgkill, process.processId(), id, SIGALERT) }
+        _ = time.sleepNanoseconds(100000)
+    }
+    unsafe { _ = raw.close(&scope) }
+    return if @atomicLoad(usize, &napped, acquire) == 1 { 0 } else { 26 }
+}
+
+// ---------------------------------------------------- a shorter time
+
+fn shorter() -> usize {
+    raw.configure(3, 60000000000)
+    fill(100)
+    raw.configure(3, 1000000)
+    if !allEnded() { return 30 }
+    // (And no time so long that the clock runs over with it.)
+    raw.configure(3, EVERY)
+    fill(100)
+    _ = time.sleepNanoseconds(20000000)
+    var figures: raw.Figures = undefined
+    raw.figures(&figures)
+    if figures.threads == 0 { return 31 }
+    raw.configure(3, 1000000)
+    return if allEnded() { 0 } else { 32 }
+}
+
+// ----------------------------------------------------------------- forks
+
+var parent: isize = 0
+var stop: @shared(u32) = 0
+var ours: @shared(u32) = 0
+var foreign: @shared(u32) = 0
+
+// A job of the parent's workers: it must never run in a child.
+fn parentsOnly(context: usize, result: usize) -> u32 {
+    if linux.getpid() != parent { @atomicStore(u32, &foreign, 1, release) }
+    const allocator = heap.allocator()
+    const length = 8 + tasks.number(context) % 40 * 8
+    const block = allocator.alloc(length, 8)
+    if block != null { allocator.free(block.?, length, 8) }
+    return 0
+}
+
+// Keeps a worker, the heap's lock, the words of nested scopes and its own
+// deque busy until told to stop.
+fn churns(context: usize, result: usize) -> u32 {
+    _ = @atomicRmw(u32, &began, add, 1, acq_rel)
+    var round: usize = 0
+    while @atomicLoad(u32, &stop, acquire) == 0 {
+        var scope: raw.Scope = undefined
+        unsafe { raw.open(&scope, true, 0) }
+        var one: usize = 0
+        while one < 12 {
+            var number = round + one
+            _ = tasks.spawn(&scope, parentsOnly, @intFromPtr(&number), 8, 0)
+            one += 1
+        }
+        unsafe { _ = raw.close(&scope) }
+        round += 1
+    }
+    return 0
+}
+
+// An outside thread whose few jobs find the workers on their way to a park
+// or in one, over and over: the pool's own word is busy.
+fn bothers(argument: usize) -> void {
+    var round: usize = 0
+    while @atomicLoad(u32, &stop, acquire) < 2 {
+        fill(3)
+        _ = tasks.spin(round, round * 97 % 5000)
+        round += 1
+    }
+}
+
+fn marks(context: usize, result: usize) -> u32 {
+    _ = @atomicRmw(u32, &ours, add, 1, acq_rel)
+    return 0
+}
+
+fn cancelsLater(context: usize, result: usize) -> u32 {
+    _ = time.sleepNanoseconds(300000)
+    unsafe { raw.cancel(@ptrFromInt(*raw.Scope, tasks.number(context))) }
+    return 0
+}
+
+// What a child does, in its one thread at first: 0, or where it failed.
+fn childs() -> usize {
+    // The heap.
+    const allocator = heap.allocator()
+    var one: usize = 0
+    while one < 100 {
+        const block = allocator.alloc(40 + one, 8)
+        if block == null { return 1 }
+        allocator.free(block.?, 40 + one, 8)
+        one += 1
+    }
+    // A pool of its own: the body only looks, so a worker comes.
+    @atomicStore(u32, &ours, 0, release)
+    var scope: raw.Scope = undefined
+    unsafe { raw.open(&scope, true, 0) }
+    one = 0
+    while one < 20 {
+        _ = tasks.spawn(&scope, marks, 0, 0, 0)
+        one += 1
+    }
+    if !comes(&ours, 20) { return 2 }
+    unsafe { _ = raw.close(&scope) }
+    // A cancel from a worker ends this thread's wait.
+    unsafe { raw.open(&scope, true, 0) }
+    var address = @intFromPtr(&scope)
+    _ = tasks.spawn(&scope, cancelsLater, @intFromPtr(&address), 8, 0)
+    while raw.onWord(&never, 0) {}
+    unsafe { _ = raw.close(&scope) }
+    if @atomicLoad(u32, &foreign, acquire) != 0 { return 3 }
+    return 0
+}
+
+// The child's exit code within twenty seconds, 99 without one.
+fn endOf(child: isize) -> usize {
+    var status: usize = 0
+    const until = time.monotonicNanoseconds() + 20000000000
+    while true {
+        if process.waitProcess(child, &status, 1) == child { return if status & 127 == 0 { status >> 8 & 255 } else { 98 } }
+        if time.monotonicNanoseconds() > until {
+            _ = process.kill(child, 9)
+            _ = process.waitProcess(child, &status, 0)
+            return 99
+        }
+        _ = time.sleepNanoseconds(100000)
+    }
+    return 97
+}
+
+// Half of the rounds with workers that churn, half with workers that park
+// and are woken.
+fn forks() -> usize {
+    raw.configure(3, 0)
+    parent = linux.getpid()
+    @atomicStore(u32, &stop, 0, release)
+    var outside: thread.RawThread = undefined
+    if unsafe { thread.spawnRawInto(thread.Start.default(bothers, 0), &outside) } != thread.Spawned.started { return 38 }
+    var round: usize = 0
+    while round < 300 {
+        const end = if round % 3 == 0 { oneFork(round) } else { bareFork(round) }
+        if end != 0 { return end }
+        round += 1
+    }
+    @atomicStore(u32, &stop, 2, release)
+    outside.join()
+    return 0
+}
+
+fn bareFork(round: usize) -> usize {
+    _ = tasks.spin(round, round * 131 % 40000)
+    const child = process.fork()
+    if child == 0 { linux.exitGroup(childs()) }
+    const end = endOf(child)
+    return if end == 0 { 0 } else { 40 + end % 10 }
+}
+
+fn oneFork(round: usize) -> usize {
+    var busy: raw.Scope = undefined
+    @atomicStore(u32, &stop, 0, release)
+    @atomicStore(u32, &began, 0, release)
+    unsafe { raw.open(&busy, true, 0) }
+    var one: usize = 0
+    while one < 3 {
+        _ = tasks.spawn(&busy, churns, 0, 0, 0)
+        one += 1
+    }
+    // (None of them left in this thread's own deque, which is the
+    // child's too.)
+    if !comes(&began, 3) { return 39 }
+    _ = tasks.spin(round, round * 113 % 100000)
+    const child = process.fork()
+    if child == 0 { linux.exitGroup(childs()) }
+    @atomicStore(u32, &stop, 1, release)
+    const end = endOf(child)
+    unsafe { _ = raw.close(&busy) }
+    if end != 0 { return 40 + end % 10 }
+    return 0
+}
+
+// The scope that is open around the fork, with jobs its own thread had
+// queued and others that are done: the child goes on with it.
+fn goesOn() -> usize {
+    raw.configure(1, 0)
+    raw.limit(0)
+    @atomicStore(u32, &ours, 0, release)
+    var outer: raw.Scope = undefined
+    unsafe { raw.open(&outer, true, 0) }
+    var inner: raw.Scope = undefined
+    unsafe { raw.open(&inner, true, 0) }
+    var number: usize = 6
+    const done = tasks.spawn(&outer, marks, 0, 0, 0)
+    // (No worker is to be had: they ran at their spawn. With one that is
+    // busy elsewhere they stay queued.)
+    raw.limit(1)
+    @atomicStore(u32, &stop, 0, release)
+    @atomicStore(u32, &began, 0, release)
+    var busy: raw.Scope = undefined
+    unsafe { raw.open(&busy, true, 0) }
+    _ = tasks.spawn(&busy, churns, 0, 0, 0)
+    if !comes(&began, 1) { return 49 }
+    var held: [5]raw.Task = undefined
+    var one: usize = 0
+    while one < 5 {
+        held[one] = tasks.spawn(&inner, triple, @intFromPtr(&number), 8, 8)
+        one += 1
+    }
+    const child = process.fork()
+    if child == 0 {
+        one = 0
+        while one < 5 {
+            if tasks.take(&inner, held[one], 0) != 19 { linux.exitGroup(4) }
+            one += 1
+        }
+        if unsafe { raw.join(&outer, done) } != raw.DONE { linux.exitGroup(5) }
+        linux.exitGroup(0)
+    }
+    @atomicStore(u32, &stop, 1, release)
+    const end = endOf(child)
+    unsafe {
+        _ = raw.close(&busy)
+        _ = raw.close(&inner)
+        _ = raw.close(&outer)
+    }
+    return if end == 0 { 0 } else { 50 + end % 10 }
+}
+
+fn triple(context: usize, result: usize) -> u32 {
+    tasks.put(result, tasks.number(context) * 3 + 1)
+    return 0
+}
+
+// A task forks, on a worker: its child has the program's signals, and a
+// pool; the task goes on in the parent.
+fn forksInTask(context: usize, result: usize) -> u32 {
+    const child = process.fork()
+    if child == 0 {
+        if process.changeSignalMask(0, 0) != tasks.number(context) { linux.exitGroup(6) }
+        linux.exitGroup(childs())
+    }
+    tasks.put(result, endOf(child))
+    @atomicStore(u32, &seen, 1, release)
+    return 0
+}
+
+fn ofTask() -> usize {
+    raw.configure(2, 0)
+    var round: usize = 0
+    while round < 20 {
+        const before = process.changeSignalMask(0, 0)
+        @atomicStore(u32, &seen, 0, release)
+        var scope: raw.Scope = undefined
+        unsafe { raw.open(&scope, true, 0) }
+        var mask = before
+        const task = tasks.spawn(&scope, forksInTask, @intFromPtr(&mask), 8, 8)
+        if !comes(&seen, 1) { return 61 }
+        const end = tasks.take(&scope, task, 96)
+        unsafe { _ = raw.close(&scope) }
+        if end != 0 { return 62 + end % 10 }
+        round += 1
+    }
+    return 0
+}
+
+pub fn main() -> u8 {
+    _ = crash.install()
+    var part = signals()
+    if part == 0 { part = masks() }
+    if part == 0 { part = alertComes() }
+    if part == 0 { part = lateAlert() }
+    if part == 0 { part = shorter() }
+    if part == 0 { part = forks() }
+    if part == 0 { part = goesOn() }
+    if part == 0 { part = ofTask() }
+    if part != 0 { return @intCast(u8, 140 + part) }
+    return 13
+}

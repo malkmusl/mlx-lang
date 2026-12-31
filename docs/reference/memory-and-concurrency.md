@@ -412,6 +412,275 @@ arena with an area of its own) and
 with an address; `tests/run_threads.sh` runs them with the refused
 fixtures.
 
+### Tasks
+
+`std.task` ([`stdlib.md`](stdlib.md), "Tasks") is the way to use several
+threads without starting one: `task.scope { task.spawn { ... } }` and the
+loops `parallel_for`, `parallel_chunks`, `parallel_map`, `parallel_reduce`.
+The compiler knows a task's body (`spec/00-language/threads.xml`, "Tasks")
+and refuses what would race:
+
+- What a body uses of the function around it is captured by a table:
+  numbers and structs by copy, owners by move, a `const` owner or `@shared`
+  place by reference where the scope ends first. An address of one
+  thread's (a slice, a pointer, an iterator) is `MLX-E7006`, a write to a
+  capture `MLX-E6009`.
+- What tasks read by reference is neither moved nor dropped before the
+  scope has ended (`MLX-E6008`).
+- A `const` view into an owner declared around the scope (`const values =
+  list.items()` of an `std.owned.List`, `box.get()`) goes into a task as
+  the view: many tasks read the owner's elements where they lie, and the
+  owner stands still until the scope has ended
+  (`tests/threads/task_reads_list_runtime.mlx`). A view of an array, a
+  plain structure or an `std.ArrayList` does not: nothing holds those
+  still.
+- What a body reaches through calls is looked at in the lowered program: a
+  plain module variable that something writes, std's too, is `MLX-E7008`, a
+  foreign function outside `unsafe` `MLX-E7012`, the main thread's
+  `std.turns` `MLX-E7015`.
+- A Safe Thread (`s.thread(T, options) { ... }`, `stdlib.md`, "Safe
+  Threads") has a thread of its own while the scope is open. It takes
+  copies and owners and nothing by reference, and what it reaches is held
+  to the same rules as a task's.
+- In a program that holds a task the ownership warnings `MLX-W6002` and
+  `MLX-W7005` are errors in every function that is left in it, and reading
+  a member of a tagged union that holds an address looks at the tag first
+  (`spec/00-language/unsafe.xml`, "UnionTag"; `ud1` with the reason 2). A
+  program without tasks compiles to the same bytes as before.
+
+A call through a function's address counts as a call of every function of
+its type whose address the program takes. Not covered: what `unsafe`
+code, `@asm` and foreign functions do.
+
+### Work beside a loop
+
+A program with a window has one loop, and what that loop waits for it
+does not draw: a directory read in its event handler is a window that
+stands still. `std.task` has a third way to use tasks for that, beside
+scopes and loops (`std/src/task.mlx`, "work beside a loop"): the loop
+starts work, goes on, and takes what the work made when it next turns.
+
+```mlx
+const task = @import("std.task")
+const work = @import("std.ui.work")
+
+const State = struct {
+    host: *host.Host
+    works: task.Works               // the works of this window's loop
+    listing: task.Work(Part)        // one place for each kind of work
+    picture: task.Work(Pixels)
+    ...
+}
+
+// Once: EVENT_WORK from here on.
+work.attend(state.*.host, state.*.works.wake())
+
+// The user opens a directory. `path` is an owner: the task has it from
+// here. Asking again cancels what the place still read.
+fn open(state: *State, text: []const u8) -> !void {
+    const path = try pathOf(text)
+    state.*.listing.spawnWith(&state.*.works) |out| { try list(&path, out) }
+}
+
+// In a task: parts of 64 names, each posted when it is full.
+fn list(path: *const owned.List(u8), out: *const task.Port(Part)) -> !void {
+    ...
+    try out.post(@move(part))       // Error.Cancelled: the window went on
+}
+
+// One result: the body's value.
+state.*.picture.spawn(&state.*.works) { return try decode(&path) }
+
+fn onEvent(context: *anyopaque, kind: u32, a: u32, b: i32) -> void {
+    if kind == app.EVENT_WORK {
+        while state.*.listing.has() {
+            var part = state.*.listing.take()
+            show(state, &part)
+        }
+        // After the values: true once, when the work has ended and its
+        // last part was taken.
+        if state.*.listing.takeEnd() { sorted(state) }
+    }
+    if kind == app.EVENT_CLOSED {
+        work.close(state.*.host, state.*.works.wake())
+        state.*.listing.cancel()
+        state.*.picture.cancel()
+    }
+}
+```
+
+`examples/work/main.mlx` is the whole of it as a program,
+`tests/998_work_beside_use_runtime.mlx` the directory and the picture
+without a window. What holds of it is in
+`tests/995_work_beside_runtime.mlx` (results, order, the newest wins,
+every value ended once), `tests/996_work_beside_close_runtime.mlx`
+(cancel and close in kernel waits), `tests/997_work_beside_wake_runtime.mlx`
+(the wake), `tests/999_work_beside_edges_runtime.mlx` (the end after the
+last value, a cancel that ends what it holds, a loop that is never held
+up) and `tests/threads/work_forked.mlx` (a program that forks).
+
+- **`Works`** are the works of one loop. A window has one; two windows
+  have two, and what is posted to one does not wake the other. Works that
+  never spawned anything have no thread, no descriptor and no memory.
+- **`Work(T)`** is a place for work whose values are of type T. `spawn`
+  takes a body that returns the one value, `spawnWith` a body that posts
+  values through its `Port(T)`: parts, progress. The loop asks `has` and
+  takes with `take`, in the order they were posted; `state` is idle,
+  running, done or failed, and `failure` gives a failed body's error.
+- **The end of a work** is taken as its values are: `takeEnd` is true
+  once, when the task has ended (done or failed) and the last value it
+  posted was taken. That is where a program sorts what came, takes its
+  progress bar away or shows the error. `has()` false and then `state()`
+  done is not that moment: the task may post its last value and end
+  between the two questions, and the value is still to come
+  (`tests/999_work_beside_edges_runtime.mlx` shows it within two
+  thousand rounds).
+- **The loop is never held up by what it begins.** A spawn queues the
+  work and returns; where every thread the pool may have is busy or in a
+  wait, the work waits for the first that comes back, and is not run by
+  the spawning call. (Only where there is no thread at all it runs
+  there: std on aarch64, or a system that refuses the pool its first
+  thread.)
+- **The newest wins.** Spawning on a place again cancels what it ran, and
+  no value of the older work is ever taken, also one that was posted and
+  lay there: it ends where it lies. Work that does not replace each other
+  has a place each and runs at once.
+- **Cancelling** is the scope's cancel (`spec/04-stdlib/task.xml`,
+  "Cancelling"): `task.sleep`, `task.ready` and std's waits in the kernel
+  end, a computation ends at its next `task.checkpoint()`, a `post` says
+  Error.Cancelled. `cancel` ends the work of a view that is gone;
+  `Works.close` (the window closes) cancels every work and returns when
+  each task has ended. A cancelled place ends what was posted to it and
+  not taken at once, on the loop's thread, and what its task still posts
+  ends where it is posted: a picture nobody looks at does not stay. A
+  window that goes closes its works with `std.ui.work.close`, which also
+  tells the loop to attend them no more (their state may be freed
+  then); works that live on are closed by their own `close` and
+  attended still when they are spawned on again. A place keeps what was
+  posted to it until it is taken, also after the works' close; a place
+  that goes with its window is given up with `cancel` (as a local its
+  `deinit` does that; as a field of a state nothing does, and 224 bytes
+  stay).
+- **A program that forks.** The child has none of its parent's tasks. One
+  that leaves the works alone, or cancels a place, goes on (what a child
+  does before it runs a program); one that closes the works would wait
+  for ever and is ended with a report, as at the end of a scope
+  (`tests/threads/work_forked.mlx`). The wake is closed when a program is
+  run (close-on-exec, CLOSE_ON_REPLACE).
+- **The wake.** The loop waits on one object more: an event counter on
+  Linux, a stream of the kernel's on brixOS (`std/src/task/wake.mlx`,
+  `wake.brixos.mlx`). The first post since the loop last looked raises
+  it, the others see that it is raised: two million values posted as fast
+  as a task can were between 1 and 49 wakes. No timer, and no turn of
+  the loop that finds nothing. A loop of the program's own waits on
+  `Works.handle()` beside its descriptors and calls `look()` when it is
+  ready, or calls `wait(timeoutMs)` when it has nothing else. std.ui's
+  loop asks before each wait what to wait on (`task.waited`): attended
+  works nothing was spawned on have no descriptor, and works that were
+  closed and spawned on again have a new one.
+- **What the compiler checks.** The bodies are tasks (`@Task`,
+  `spec/00-language/threads.xml`, "Primitives"). The function that spawns
+  returns before the work has ended, so a body captures copies and owners
+  that are moved in and never a view (`MLX-E7006`); what it reaches is
+  checked as any task's (`MLX-E7008`, `MLX-E7012`); a result is sendable.
+  `Works` and `Work(T)` hold an address of the loop's thread, so no task
+  has one. A program that uses them needs no `unsafe`
+  (`tests/threads/e7006_work_beside_captures.mlx`,
+  `e7008_work_beside_reach.mlx`).
+
+Two shapes of this were written against the same directory and picture
+(`tests/998_work_beside_use_runtime.mlx` has both). In the other the loop
+calls a function for each result, `fn(context: usize, part: Part)`,
+which whoever started the work gave with a context. It was not chosen:
+the function turns the context back into its state inside `unsafe`, and
+nothing says that the state is there still when the call comes; a view of
+the value cannot be given to a function that is a value (`MLX-E6007`), so
+each part is moved into the call; and a place for each work is needed all
+the same, to cancel it and for the newest to win. With places the loop
+takes when it wants to, in its own handler, with its state as it has it
+there.
+
+What it costs (x86_64, four processors, `-O2`): starting a work, being
+woken and taking its value is about 14 microseconds; a value posted and
+taken is 0.4 microseconds and one allocation of the value's size and 16
+bytes; the works of a loop are 24 bytes, made at the first spawn, and a
+work 224, which lives until its task has ended and its place let it go.
+A std.ui program that attends none is 240 bytes larger than before (the
+loop's seventh handle), and its loop does one comparison more a turn; one
+that attends and has spawned nothing makes one call more a turn, and has
+no thread and no descriptor.
+
+Limits. The pool has twice as many threads as the process has processors
+at most; work that waits in the kernel holds one each, so on one
+processor a third such work waits for one of the first two
+(`task.configure` raises the number); the loop itself does not wait. A value's alignment is 16 at most.
+On aarch64, where std has no threads, a body runs within the call that
+spawns it and the loop takes its values at once.
+
+### Locks and waits
+
+A `std.sync.Mutex(T, level)` owns the value it guards. `lock()` gives a
+guard; while the guard lives the value is reached through it, and nowhere
+else. Three rules keep threads and tasks from waiting for each other for
+good. The compiler holds the whole program to them, through every call
+(`spec/00-language/threads.xml`, "Deadlocks"):
+
+```mlx
+var accounts = sync.Mutex(Accounts, 1).init(Accounts.empty())
+var journal = sync.Mutex(Journal, 2).init(Journal.empty())
+
+fn transfer(items: []Entry) -> void {
+    {
+        var book = accounts.lock()       // level 1
+        book.data().*.apply(items)
+        var lines = journal.lock()       // level 2: above 1, allowed
+        lines.data().*.append(items)
+    }                                    // both let go, the last one first
+    task.parallel_for(items) |item| { report(item) }
+}
+```
+
+- **Nothing waits for tasks or for another thread while it holds a lock**
+  (`MLX-E7016`). The `parallel_for` above stands behind the block of the
+  guards; within it, it would be refused. `g.deinit()` ends a guard
+  earlier. A function that holds a guard does not call a block it was
+  given either: `withLock(body)` cannot know what its caller's block waits
+  for. `Condition.wait(&guard)` lets that guard's lock go and is allowed.
+- **Locks are taken in rising levels** (`MLX-E7017`). Every mutex names a
+  number from 0 up, or `sync.LEAF`, under which no other lock is taken.
+  Taking the same lock twice, or two of one level, is a case of it.
+  Leave gaps between the numbers of a program's locks. `Once.call` and
+  `Lazy.get` run their block under a leaf.
+- **A task waits for no other task or thread** but by joining the tasks
+  it started (`MLX-E7018`): no `Channel.receive`, no `Condition.wait`, no
+  `Thread.join` in a task or an item of a loop. It may lock, and read a
+  file or a socket.
+
+A function of your own that waits needs no mark: the compiler finds what
+it calls. `blocking(K) fn` is for one that makes a wait of the word layer
+(`std.sync.wait`) or answers for one in `unsafe`; K says who ends the
+wait: `join` (tasks), `bounded` (the holder of a lock), `kernel` (the
+system), `sibling` (another thread or task). A mark that says less than
+the function does is `MLX-E7018`.
+
+What the compiler is told in `unsafe`, and what raw threads do, std.sync
+and std.task check again when the program runs, and end it with a report:
+"a typed lock at level 3 taken while one at level 5 is held", "a wait for
+tasks while a typed lock is held", "a task waits for another thread".
+
+What nothing prevents: threads that wait for each other in a ring of
+channels; a loop that calls `trySend` until somebody receives; a read,
+under a lock, of a pipe this same program would have to write. Two forms
+that would be right are refused: a helper that takes a guard's address
+and calls `Condition.wait` with it (give it the guard, and have it give
+it back), and a call through a function pointer under a guard where some
+function of that type waits.
+
+The fixtures are `tests/threads/e7016_*`, `e7017_*`, `e7018_*`,
+`mutex_counter_runtime.mlx`, `mutex_early_unlock_runtime.mlx`,
+`nested_parallel_runtime.mlx` and the two `*_trap.mlx` beside them
+(`tests/run_tasks.sh`).
+
 ### Volatile and data races
 
 ```xml
@@ -446,9 +715,15 @@ checks one encoder primitive (`lock xadd`) at the byte level.
 | `threadlocal`, `@tlsImage` | Specified (`<TLS>`: the area at the arena's end, the layout, the image) and implemented on x86_64 (`tests/186_threadlocal_runtime.mlx`, `tests/threads/threadlocal_main_runtime.mlx`); refused with `MLX-E9001` in plugins, shared objects, freestanding programs and on aarch64 |
 | `@atomicLoad`/`@atomicStore`/`@atomicRmw`/`@cmpxchgWeak`/`@cmpxchgStrong`/`@fence`, the six memory orders | Specified (names, call shapes, result types, operations, order rules) and implemented on x86_64 and aarch64 (`tests/295_atomics_runtime.mlx`); Stage 0 (mlx0) still rejects them |
 | Data race definition | Specified (non-atomic concurrent conflicting access with a write is UB); the atomics are the way to share mutable state across threads |
+| `std.task`: scopes, tasks and parallel loops | Specified (`spec/04-stdlib/task.xml`; the rules for a task's body in `spec/00-language/threads.xml`) and implemented, on a pool of threads on x86_64 and one task after another on aarch64 (`tests/run_tasks.sh`, `tools/check_std_task.sh`) |
+| `std.sync`: locks with levels, conditions, channels; the rules against deadlocks | Specified (`spec/04-stdlib/sync.xml`; `spec/00-language/threads.xml`, "Deadlocks") and implemented: checked at compile time over the whole program, and by std when it runs (`tests/run_tasks.sh`, `tools/check_std_sync.sh`) |
 | `@threadPointer`, `@spawnThread`, `@frameAddress` | Specified (call shapes, the thread pointer's place, the clone semantics, the frame's layout) and implemented on x86_64 and aarch64 (`tests/298_spawn_thread_runtime.mlx`, `tests/300_signed_pointer_loads_runtime.mlx`) |
 | `@arena`, `@pause`, `@cycles` | Specified (`<Arenas>`) and implemented on x86_64 and aarch64 (`tests/threads/arena_switch_runtime.mlx`, `cycles_pause_runtime.mlx`, `builtins_aarch64_runtime.mlx` in `tools/aarch64_linux_emulator.py`) |
 | `@arenaSwitch`, the frame probe, `--report=frames` | Specified and implemented on x86_64 (`tests/threads/arena_switch_runtime.mlx`, `stack_hole_runtime.mlx`); on aarch64 `@arenaSwitch` is refused with `MLX-E9001` (`arena_switch_aarch64.mlx`) |
+
+A program ends when `main` returns, whatever threads it still has
+(`tests/threads/main_ends_program.mlx`): a thread whose work is to be
+finished is joined before.
 
 Shared mutable state across threads goes through the atomics (and the
 locks built on them); state each thread keeps for itself goes in a

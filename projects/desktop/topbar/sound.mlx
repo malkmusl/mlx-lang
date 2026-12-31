@@ -7,12 +7,18 @@
 // A click opens the popup, laid out as the dock's folder stacks: under
 // its header (its button opens control' Sound page) the output's
 // volume (the speaker mutes, the slider is clicked or dragged), the
-// outputs to choose from (automatic or a sound card), and the apps MLX
+// outputs to choose from (automatic, with the one it plays to, or a
+// device), and the apps MLX
 // Audio knows as a grid of their icons with their names, each with its
 // own slider; a click on an app's icon mutes it, the wheel over it turns
 // it. The state is asked every POLL milliseconds, every POLL_OPEN while
 // the popup (or the control centre) is open (control may change it
-// too).
+// too). The bar does not wait for the answer: the request goes out
+// (std.audio.askStatus), the bar's loop watches the connection (WATCH)
+// and the state is taken when it is there (arrived). A server that is
+// busy mixing, or stopped, costs the bar nothing; it used to cost half a
+// second of every three in which the clock, the pointer and the popups
+// stood still.
 const std = @import("std")
 const audio = @import("std.audio")
 const state = @import("./state.mlx")
@@ -31,6 +37,11 @@ const Canvas = state.Canvas
 pub const WIDGET: i32 = 28
 const POLL: usize = 3000
 const POLL_OPEN: usize = 500
+// How long an answer is waited for before the state is asked again.
+const PATIENCE: usize = 2000
+// The panel's watch for the connection to MLX Audio (EVENT_WATCH's a is
+// this; 1 is the bus's).
+pub const WATCH: u32 = 2
 const STATE_SIZE: usize = 32768
 const STEP: u32 = 3277
 const MAXIMUM: u32 = 65536
@@ -68,6 +79,7 @@ pub fn ownerChanged(bar: *Bar, owned: bool) -> void {
     if !owned {
         if bar.*.audioUp { audio.disconnect(connection(bar)) }
         bar.*.audioUp = false
+        unwatch(bar)
         state.barChanged(bar)
         return
     }
@@ -83,8 +95,19 @@ pub fn ownerChanged(bar: *Bar, owned: bool) -> void {
     if !bar.*.audioUp { return }
     state.say(bar, "topbar: MLX Audio\n")
     bar.*.soundAt = 0
-    poll(bar)
-    anim.jump(state.volumeShownOf(bar), @intCast(i32, bar.*.volume))
+    // (The first state puts the slider where the volume is; later ones
+    // glide to it.)
+    bar.*.soundFirst = true
+    ask(bar)
+}
+
+fn unwatch(bar: *Bar) -> void { state.panelOf(bar).*.watches[WATCH - 1] = -1 }
+
+// The server went: no widget, nothing watched.
+fn gone(bar: *Bar) -> void {
+    bar.*.audioUp = false
+    unwatch(bar)
+    state.barChanged(bar)
 }
 
 fn number(text: []const u8) -> u32 {
@@ -124,6 +147,8 @@ fn parse(bar: *Bar, text: []const u8) -> void {
     bar.*.deviceCount = 0
     bar.*.soundAppCount = 0
     state.labelClear(&bar.*.outputSpec)
+    state.labelClear(&bar.*.playing)
+    bar.*.playingSaid = false
     var at: usize = 0
     // Twice: apps first, then their streams.
     var pass: usize = 0
@@ -142,6 +167,10 @@ fn parse(bar: *Bar, text: []const u8) -> void {
                     if state.same(key, "volume") { bar.*.volume = number(value) }
                     if state.same(key, "mute") { bar.*.mute = state.same(value, "1") }
                     if state.same(key, "output") { state.labelSet(&bar.*.outputSpec, value) }
+                    if state.same(key, "playing") {
+                        state.labelSet(&bar.*.playing, value)
+                        bar.*.playingSaid = true
+                    }
                     if state.same(key, "device") && state.same(part(value, 0), "p") && bar.*.deviceCount < 8 {
                         const device = state.deviceAt(bar, bar.*.deviceCount)
                         state.labelSet(&device.*.name, part(value, 1))
@@ -175,40 +204,109 @@ fn parse(bar: *Bar, text: []const u8) -> void {
         }
         pass += 1
     }
-    // The output's name: its card's label (for "auto" the first card's).
+    // The output's name: its device's label, for "auto" the one that plays
+    // (a server that does not say which: the first).
     const spec = state.labelText(&bar.*.outputSpec)
     const output = state.outputOf(bar)
     state.labelSet(output, "MLX Audio")
-    if bar.*.deviceCount > 0 { state.labelSet(output, state.labelText(&state.deviceAt(bar, 0).*.label)) }
+    if bar.*.deviceCount > 0 && !bar.*.playingSaid { state.labelSet(output, state.labelText(&state.deviceAt(bar, 0).*.label)) }
     if state.same(spec, "null") { state.labelSet(output, if bar.*.german { "Keine Ausgabe" } else { "No output" }) }
     var index: usize = 0
     while index < bar.*.deviceCount {
-        const device = state.deviceAt(bar, index)
-        if spec.length > 5 && state.same(spec[5..spec.length], state.labelText(&device.*.name)) { state.labelSet(output, state.labelText(&device.*.label)) }
+        if isOutput(bar, index) || (state.same(spec, "auto") && plays(bar, index)) { state.labelSet(output, state.labelText(&state.deviceAt(bar, index).*.label)) }
         index += 1
     }
 }
 
-// Asks for the state when it is time.
-pub fn tick(bar: *Bar) -> void {
-    if !bar.*.audioUp { return }
-    const every = if bar.*.popup == state.POPUP_SOUND || bar.*.popup == state.POPUP_CONTROL { POLL_OPEN } else { POLL }
-    if bar.*.soundAt != 0 && std.time.milliseconds() - bar.*.soundAt < every { return }
-    poll(bar)
+fn isNamed(bar: *Bar, index: usize, wanted: []const u8) -> bool {
+    var spec: [256]u8 = undefined
+    const bytes: [*]u8 = &spec
+    return state.same(wanted, audio.deviceSpec(state.labelText(&state.deviceAt(bar, index).*.name), bytes, 255))
 }
 
-fn poll(bar: *Bar) -> void {
-    bar.*.soundAt = std.time.milliseconds()
-    const length = audio.status(connection(bar), bar.*.soundState, STATE_SIZE, 500)
-    if length == 0 {
-        if !connection(bar).*.connected {
-            bar.*.audioUp = false
-            state.barChanged(bar)
+// Whether device `index` is the output that was asked for.
+pub fn isOutput(bar: *Bar, index: usize) -> bool { return isNamed(bar, index, state.labelText(&bar.*.outputSpec)) }
+
+// Whether device `index` is the one that plays.
+fn plays(bar: *Bar, index: usize) -> bool { return isNamed(bar, index, state.labelText(&bar.*.playing)) }
+
+// The words of the outputs' first row: "Automatic", and while that is
+// chosen the output it plays to, "Automatic (HDMI: DELL U2720Q)", in
+// `into`.
+pub fn automaticWords(bar: *Bar, into: [*]u8, capacity: usize) -> []const u8 {
+    var length = std.text.append(into, 0, capacity, if bar.*.german { "Automatisch" } else { "Automatic" })
+    if !state.same(state.labelText(&bar.*.outputSpec), "auto") { return into[0..length] }
+    var index: usize = 0
+    while index < bar.*.deviceCount {
+        if plays(bar, index) {
+            length = std.text.append(into, length, capacity, " (")
+            length = std.text.append(into, length, capacity, state.labelText(&state.deviceAt(bar, index).*.label))
+            return into[0..std.text.append(into, length, capacity, ")")]
         }
+        index += 1
+    }
+    return into[0..length]
+}
+
+// Asks for the state when it is time (not while an answer is still
+// waited for: one that does not come in PATIENCE is given up, and the
+// next one asked).
+pub fn tick(bar: *Bar) -> void {
+    if !bar.*.audioUp { return }
+    if audio.statusPending(connection(bar)) && !audio.statusOverdue(connection(bar), PATIENCE) { return }
+    const every = if bar.*.popup == state.POPUP_SOUND || bar.*.popup == state.POPUP_CONTROL { POLL_OPEN } else { POLL }
+    if bar.*.soundAt != 0 && std.time.milliseconds() - bar.*.soundAt < every { return }
+    ask(bar)
+}
+
+// Sends the request; the answer comes to `arrived`.
+fn ask(bar: *Bar) -> void {
+    bar.*.soundAt = std.time.milliseconds()
+    if !audio.askStatus(connection(bar)) {
+        if !connection(bar).*.connected { gone(bar) }
         return
     }
+    state.panelOf(bar).*.watches[WATCH - 1] = audio.descriptor(connection(bar))
+}
+
+// The connection has something to read (the loop's watch): the state,
+// if that is what came.
+pub fn arrived(bar: *Bar) -> void {
+    if !bar.*.audioUp {
+        unwatch(bar)
+        return
+    }
+    const length = audio.takeStatus(connection(bar), bar.*.soundState, STATE_SIZE)
+    if length == 0 {
+        if !connection(bar).*.connected { gone(bar) }
+        return
+    }
+    apply(bar, length)
+}
+
+// For a program without a loop (the check's chooser,
+// tests/support/sound_chooser.mlx): waits up to `patience` ms for the
+// state. The bar itself never calls this.
+pub fn settle(bar: *Bar, patience: isize) -> bool {
+    if !bar.*.audioUp { return false }
+    const length = audio.status(connection(bar), bar.*.soundState, STATE_SIZE, patience)
+    if length == 0 {
+        if !connection(bar).*.connected { gone(bar) }
+        return false
+    }
+    apply(bar, length)
+    return true
+}
+
+// The state that came, `length` bytes of it in soundState.
+fn apply(bar: *Bar, length: usize) -> void {
     parse(bar, bar.*.soundState[0..length])
-    if !bar.*.dragging { anim.set(state.volumeShownOf(bar), @intCast(i32, bar.*.volume), 200) }
+    if bar.*.soundFirst {
+        bar.*.soundFirst = false
+        anim.jump(state.volumeShownOf(bar), @intCast(i32, bar.*.volume))
+    } else if !bar.*.dragging {
+        anim.set(state.volumeShownOf(bar), @intCast(i32, bar.*.volume), 200)
+    }
     state.barChanged(bar)
     state.popupChanged(bar)
     // The popup grows or shrinks with the outputs and apps.
@@ -270,16 +368,15 @@ fn setAppMute(bar: *Bar, index: usize, mute: bool) -> void {
 // Output `index` (0: automatic, 1 + i: device i).
 fn chooseOutput(bar: *Bar, index: usize) -> void {
     if !bar.*.audioUp { return }
-    var spec: state.Label = undefined
-    state.labelSet(&spec, "auto")
-    if index > 0 && index <= bar.*.deviceCount {
-        state.labelSet(&spec, "alsa:")
-        state.labelAdd(&spec, state.labelText(&state.deviceAt(bar, index - 1).*.name))
-    }
-    if !audio.set(connection(bar), audio.SET_OUTPUT, 0, 0, state.labelText(&spec)) { bar.*.audioUp = false }
-    state.labelSet(&bar.*.outputSpec, state.labelText(&spec))
+    var chosen: [256]u8 = undefined
+    const bytes: [*]u8 = &chosen
+    const spec = if index > 0 && index <= bar.*.deviceCount { audio.deviceSpec(state.labelText(&state.deviceAt(bar, index - 1).*.name), bytes, 255) } else { "auto" }
+    if !audio.set(connection(bar), audio.SET_OUTPUT, 0, 0, spec) { bar.*.audioUp = false }
+    state.labelSet(&bar.*.outputSpec, spec)
+    // (Which one plays then, the next state says.)
+    state.labelClear(&bar.*.playing)
     state.say(bar, "topbar: output ")
-    state.say(bar, state.labelText(&spec))
+    state.say(bar, spec)
     state.say(bar, "\n")
     state.popupChanged(bar)
     bar.*.soundAt = 0
@@ -332,9 +429,11 @@ pub fn height(bar: *Bar) -> i32 {
     return appsTop(bar) + SECTION + apps + 8
 }
 
-// Before the popup opens: the state now (its size depends on it).
+// Before the popup opens: the state is asked for now. The popup opens
+// with what the bar knows (at most POLL old) and takes its size again
+// when the answer is there (arrived); it does not wait for it.
 pub fn prepare(bar: *Bar) -> void {
-    if bar.*.audioUp { poll(bar) }
+    if bar.*.audioUp && !audio.statusPending(connection(bar)) { ask(bar) }
 }
 
 pub fn opened(bar: *Bar) -> void { anim.jump(state.volumeShownOf(bar), @intCast(i32, bar.*.volume)) }
@@ -471,16 +570,16 @@ pub fn draw(bar: *Bar, canvas: *Canvas) -> void {
     // The outputs.
     popup.heading(bar, canvas, if german { "Ausgabe" } else { "Output" }, devicesTop())
     const spec = state.labelText(&bar.*.outputSpec)
+    var words: [300]u8 = undefined
     var row: usize = 0
     while row < bar.*.deviceCount + 1 {
         const top = devicesTop() + SECTION + @intCast(i32, row) * ROW
         if hover == HIT_DEVICE + row { popup.light(bar, canvas, PADDING - 6, top, WIDTH - 2 * PADDING + 12, ROW - 2, 8) }
-        var label: []const u8 = if german { "Automatisch" } else { "Automatic" }
+        var label = automaticWords(bar, &words, 300)
         var chosen = state.same(spec, "auto") || spec.length == 0
         if row > 0 {
-            const device = state.deviceAt(bar, row - 1)
-            label = state.labelText(&device.*.label)
-            chosen = spec.length > 5 && state.same(spec[5..spec.length], state.labelText(&device.*.name))
+            label = state.labelText(&state.deviceAt(bar, row - 1).*.label)
+            chosen = isOutput(bar, row - 1)
         }
         if chosen { symbols.draw(state.symbolsOf(bar), canvas, symbols.CHECK, 0, PADDING, top + 6, 16, state.accent()) }
         text_module.drawText(canvas, state.textOf(bar), label, PADDING + 26, top + 6, state.ink(bar, 255), WIDTH - 2 * PADDING - 26)

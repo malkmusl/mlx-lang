@@ -21,5 +21,7 @@ void testMasks();
 void timeMasks();
 void testBlurs();
 void timeBlurs();
+// Before the port's routines are installed.
+void watchFloats();
 void testPipelines();
 void timePipelines();

@@ -93,11 +93,12 @@ and the output order (test 418 on WebKit's test.mp4). Frames only.
 
 `pixels.mlx` (`std.pixels`) works on rows of pixels several bytes at a
 time (red and blue swapped, premultiplied, looked up in a palette,
-averaged) and holds what `std.png`, `std.jpeg` and `std.webp` have in
-common for a program that shows pictures from the net: `header`, a
-file's size and orientation from as many bytes as there are, and
-`decodeWords`, its pixels as premultiplied words in the caller's memory,
-at 1/2, 1/4 or 1/8 of the size if asked (test 841).
+averaged) and holds what `std.png`, `std.jpeg`, `std.webp` and `std.gif`
+(`gif.mlx`: stills and animations, test 368) have in common for a program
+that shows pictures from the net: `header`, a file's size and orientation
+from as many bytes as there are, and `decodeWords`, its pixels as
+premultiplied words in the caller's memory, at 1/2, 1/4 or 1/8 of the size
+if asked (test 841).
 
 `flate/gzip.mlx` (`std.flate.gzip`) reads and writes gzip files in
 pieces for Mlx programs, what zlib's gz* functions do (test 385).
@@ -251,6 +252,13 @@ callers from the compiler's symbol table) and keeps it in
 crash. `timezone.mlx` (`std.timezone`) gives local time from `$TZ` or
 `/etc/localtime` (TZif files and POSIX rules) and the civil calendar. See
 `docs/reference/stdlib.md`.
+
+`task.mlx` (`std.task`) with `task/` divides work into tasks: `raw.mlx`
+and `pool.mlx` are the pool of threads, `tree.mlx` the scopes, `range.mlx`
+the loops. `task/watch.mlx` with `task/watch/` writes what they do into
+shared memory when the program runs with `MLX_TASKS=1`;
+`sync/watched.mlx` is how the typed locks and the channels tell it, and
+`taskwatch.mlx` (`std.taskwatch`) reads it from another process.
 
 `unicode.mlx` (`std.unicode`) with `unicode/` is Unicode and CLDR's
 locale data in Mlx: `std.unicode.utf` (UTF-8 and UTF-16, no tables),

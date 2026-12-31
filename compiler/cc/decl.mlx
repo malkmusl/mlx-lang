@@ -7,6 +7,7 @@
 // read for `packed` and `aligned` and otherwise passed over; C23's
 // [[attributes]] are passed over wherever they may stand.
 const base = @import("./base.mlx")
+const passedOver = @import("./passedover.mlx")
 const crash = @import("std.crash")
 const names = @import("./names.mlx")
 const tokens = @import("./tokens.mlx")
@@ -29,6 +30,8 @@ const interp = @import("./interp.mlx")
 const codeIndex = @import("./index.mlx")
 const builtins = @import("./builtins.mlx")
 const program = @import("./program.mlx")
+const vector = @import("./vector.mlx")
+const table = @import("./table.mlx")
 
 // What the declaration specifiers said besides the type.
 pub const Attr = struct {
@@ -48,15 +51,37 @@ pub const Attr = struct {
     // C++: `virtual` (a member function).
     isVirtual: bool
     isMutable: bool
-    // `__attribute__((weak))`.
+    // `__attribute__((weak))`, `__attribute__((used))`.
     isWeak: bool
+    isUsed: bool
+    // C: `const` (C++ has it in the type).
+    isConst: bool
+    // Of the declarator read last (afterDeclarator): whether it, or the
+    // specifiers, said `weak` and `used`, and whether what it declares is
+    // const itself (C; C++ has that in the type, too).
+    declaresWeak: bool
+    declaresUsed: bool
+    declaresConst: bool
     // `__attribute__((always_inline))`, `__attribute__((noinline))`.
     isAlwaysInline: bool
     isNoinline: bool
     // `_Noreturn`, `__attribute__((noreturn))`.
     isNoreturn: bool
+    // The same three (ast.ASKS_*) said where only the fast back end hears
+    // them: by standard attributes in front, `[[noreturn]] void f();`,
+    // and after the declarator read last, `void f() __attribute__((...))`.
+    frontAsks: u8
+    declaresAsks: u8
     // `__attribute__((cleanup(f)))`: f's token, 0 for none.
     cleanup: usize
+    // `__attribute__((constructor(P)))`, `destructor(P)`: P plus one, 0
+    // for none; the specifiers', and the declarator's.
+    atStart: i64
+    atEnd: i64
+    declaresAtStart: i64
+    declaresAtEnd: i64
+    // The `asm("name")` after the declarator (0: none).
+    asmName: u32
 }
 
 // Type specifier counts (C11 6.7.2's multisets), one bit field each.
@@ -80,6 +105,13 @@ var bitIntIsInt128 = false
 // the namespace a qualified declarator named (`void N::f()`; 0: none).
 var externC: u32 = 0
 var declaratorPrefix: u32 = 0
+// C: what the declarator read last says of the constness of what it
+// declares (the elements of an array): the specifiers' (it has no
+// pointer), const or not (`*const`, `*`).
+const CONST_AS_SPECIFIED: u8 = 0
+const CONST_POINTER: u8 = 1
+const PLAIN_POINTER: u8 = 2
+var declaratorConst: u8 = 0
 // The token after the (qualified) type name qualifiedTypedef read last.
 var typedefEnd: usize = 0
 // The enum whose enumerators are being read (0 outside one).
@@ -105,15 +137,30 @@ var alignedName: u32 = 0
 var alignedName2: u32 = 0
 var weakName: u32 = 0
 var weakName2: u32 = 0
-// Whether the last attributes() read said `weak`, `always_inline`, `noinline`.
+// Whether the last attributes() read said `weak`, `used`, `always_inline`,
+// `noinline`.
 var sawWeak = false
+var sawUsed = false
+// Whether [[gnu::used]] was read (stdAttributes) of the declaration read
+// next, or of the declarator just read.
+var standardUsed = false
 var sawAlwaysInline = false
 var sawNoinline = false
 var sawNoreturn = false
 // and `transparent_union`.
 var sawTransparentUnion = false
+// The bytes of the `vector_size(N)` the last attributes() read (0: none).
+var sawVectorSize: i64 = 0
 // The function of the `cleanup(f)` they said, its token (0: none).
 var sawCleanup: usize = 0
+// The priorities, plus one, of their `constructor` and `destructor` (0:
+// neither said).
+var sawAtStart: i64 = 0
+var sawAtEnd: i64 = 0
+// By the name the linker would know a function or variable by, the one an
+// asm label gave it (`int f(void) __asm__("g");`): for every declaration
+// of it from there on.
+var asmNames: table.Table = table.Table.{ .slots = 0, .capacity = 0, .count = 0 }
 var funcName: u32 = 0
 var functionName: u32 = 0
 var prettyFunctionName: u32 = 0
@@ -144,7 +191,34 @@ pub fn attrAt(attr: usize) -> *Attr {
     unsafe { return @ptrFromInt(*Attr, attr) }
 }
 
-pub fn newAttr() -> usize { return base.alloc(@sizeOf(Attr)) }
+// What the attributes ask of the inliner (ast.ASKS_*): of the last
+// attributes() read, and of a declaration's.
+pub fn asksRead() -> u8 {
+    return (if sawAlwaysInline { ast.ASKS_INLINE } else { 0 }) | (if sawNoinline { ast.ASKS_CALL } else { 0 }) | (if sawNoreturn { ast.ASKS_STAYS } else { 0 })
+}
+
+pub fn asksOf(a: *Attr) -> u8 {
+    return (if a.*.isAlwaysInline { ast.ASKS_INLINE } else { 0 }) | (if a.*.isNoinline { ast.ASKS_CALL } else { 0 }) | (if a.*.isNoreturn { ast.ASKS_STAYS } else { 0 }) | a.*.frontAsks | a.*.declaresAsks
+}
+
+pub fn newAttr() -> usize {
+    const attr = base.alloc(@sizeOf(Attr))
+    if standardAsks != 0 && standardAsksBefore == cursor.peek() { attrAt(attr).*.frontAsks = standardAsks }
+    return attr
+}
+
+// What the standard attributes read last ask (ast.ASKS_*), and the token
+// behind them: a declaration that begins there is what they are of.
+var standardAsks: u8 = 0
+var standardAsksBefore: usize = 0
+
+fn standardAsk(token: usize) -> u8 {
+    const text = tokens.text(token)
+    if base.same(text, "noreturn") || base.same(text, "__noreturn__") { return ast.ASKS_STAYS }
+    if base.same(text, "noinline") || base.same(text, "__noinline__") { return ast.ASKS_CALL }
+    if base.same(text, "always_inline") || base.same(text, "__always_inline__") { return ast.ASKS_INLINE }
+    return 0
+}
 
 fn isStorageClass(id: u32) -> bool {
     return id == names.K_TYPEDEF || id == names.K_STATIC || id == names.K_EXTERN || id == names.K_INLINE || id == names.K_GNU_INLINE || id == names.K_GNU2_INLINE || id == names.K_THREAD_LOCAL || id == names.K_GNU_THREAD
@@ -873,11 +947,15 @@ pub fn attributes() -> (bool, i64) {
     var isPacked = false
     var alignment: i64 = 0
     sawWeak = false
+    sawUsed = false
     sawAlwaysInline = false
     sawNoinline = false
     sawNoreturn = false
     sawTransparentUnion = false
     sawCleanup = 0
+    sawVectorSize = 0
+    sawAtStart = 0
+    sawAtEnd = 0
     while cursor.is(names.K_GNU2_ATTRIBUTE) {
         cursor.advance()
         cursor.expect(names.P_LPAREN)
@@ -891,6 +969,8 @@ pub fn attributes() -> (bool, i64) {
                     isPacked = true
                 } else if name == weakName || name == weakName2 {
                     sawWeak = true
+                } else if isUsedName(name) {
+                    sawUsed = true
                 } else if base.same(base.nameOf(name), "always_inline") || base.same(base.nameOf(name), "__always_inline__") {
                     sawAlwaysInline = true
                 } else if base.same(base.nameOf(name), "noinline") || base.same(base.nameOf(name), "__noinline__") {
@@ -904,9 +984,17 @@ pub fn attributes() -> (bool, i64) {
                     sawCleanup = cursor.expectIdent()
                     cursor.expect(names.P_RPAREN)
                 } else if base.same(base.nameOf(name), "vector_size") || base.same(base.nameOf(name), "__vector_size__") {
-                    // GCC's vector types: ignoring the attribute would
-                    // make a scalar of what is meant as a vector.
-                    cursor.fail("GCC vector types (vector_size) are not supported")
+                    // GCC's vector types (vector.mlx): where the attribute
+                    // stands decides which type becomes one (declspec,
+                    // afterDeclarator).
+                    cursor.expect(names.P_LPAREN)
+                    sawVectorSize = eval.constExpression()
+                    cursor.expect(names.P_RPAREN)
+                    if sawVectorSize <= 0 { cursor.fail("vector_size needs a size") }
+                } else if base.same(base.nameOf(name), "constructor") || base.same(base.nameOf(name), "__constructor__") {
+                    sawAtStart = priority()
+                } else if base.same(base.nameOf(name), "destructor") || base.same(base.nameOf(name), "__destructor__") {
+                    sawAtEnd = priority()
                 } else if name == alignedName || name == alignedName2 {
                     if cursor.consume(names.P_LPAREN) {
                         alignment = eval.constExpression()
@@ -914,8 +1002,9 @@ pub fn attributes() -> (bool, i64) {
                     } else {
                         alignment = 16
                     }
-                } else if cursor.is(names.P_LPAREN) {
-                    skipParentheses()
+                } else {
+                    passedOver.noteAttribute(name, cursor.peek())
+                    if cursor.is(names.P_LPAREN) { skipParentheses() }
                 }
             }
         }
@@ -924,8 +1013,60 @@ pub fn attributes() -> (bool, i64) {
     return -> (isPacked, alignment)
 }
 
+// The `(P)` after `constructor` or `destructor`, plus one (without one
+// they come after all with one).
+fn priority() -> i64 {
+    if !cursor.consume(names.P_LPAREN) { return 65536 }
+    const value = eval.constExpression()
+    cursor.expect(names.P_RPAREN)
+    if value < 0 || value > 65535 { cursor.fail("a constructor's priority is from 0 to 65535") }
+    return value + 1
+}
+
+// `used`, and `retain`, which the linker is told by it too.
+fn isUsedName(name: u32) -> bool {
+    const text = base.nameOf(name)
+    return base.same(text, "used") || base.same(text, "__used__") || base.same(text, "retain") || base.same(text, "__retain__")
+}
+
+// The attributes of the declarator just read, and of its declaration, that
+// say what becomes of the object `o` it declares: `weak`, `used`; in C
+// whether it is const.
+fn attributed(o: usize, a: *Attr) -> void {
+    ast.obj(o).*.isReadOnly = a.*.declaresConst
+    if a.*.declaresUsed {
+        ast.obj(o).*.isUsed = true
+        ast.obj(o).*.isKept = true
+        ast.obj(o).*.isReferenced = true
+    }
+    if a.*.declaresWeak && !ast.obj(o).*.isStatic {
+        ast.obj(o).*.isWeak = true
+        ast.obj(o).*.isKept = true
+        // Another file's definition may stand for it: a call of it is
+        // never lowered in place (an inline function's is, for every
+        // definition of one is the same).
+        ast.obj(o).*.isNoinline = true
+        ast.obj(o).*.asks |= ast.ASKS_REPLACED
+    }
+    if (a.*.asmName != 0 || asmNames.count != 0) && !ast.obj(o).*.isStatic {
+        const plain = @intCast(usize, if ast.obj(o).*.linkName != 0 { ast.obj(o).*.linkName } else { ast.obj(o).*.name })
+        if a.*.asmName != 0 { table.set(&asmNames, plain, @intCast(usize, a.*.asmName)) }
+        const named = table.get(&asmNames, plain)
+        if named != 0 {
+            ast.obj(o).*.linkName = @intCast(u32, named)
+            ast.obj(o).*.symbol = @intCast(u32, named)
+        }
+    }
+    if ast.obj(o).*.isFunction {
+        if a.*.declaresAtEnd != 0 { program.addAtStart(o, a.*.declaresAtEnd, true) }
+        if a.*.declaresAtStart != 0 { program.addAtStart(o, a.*.declaresAtStart, false) }
+    }
+}
+
 // Passes C23's [[attributes]] here (any number of them).
 pub fn stdAttributes() -> void {
+    if !(cursor.is(names.P_LBRACKET) && cursor.isToken(cursor.peekNext(), names.P_LBRACKET)) { return }
+    standardAsks = 0
     while cursor.is(names.P_LBRACKET) && cursor.isToken(cursor.peekNext(), names.P_LBRACKET) {
         cursor.advance()
         cursor.advance()
@@ -934,11 +1075,16 @@ pub fn stdAttributes() -> void {
             if cursor.isEof() { cursor.fail("unterminated attribute") }
             if cursor.is(names.P_LBRACKET) { level += 1 }
             if cursor.is(names.P_RBRACKET) { level -= 1 }
+            if cursor.is(names.P_SCOPE) && tokens.kind(cursor.peekNext()) == tokens.IDENT && isUsedName(tokens.name(cursor.peekNext())) { standardUsed = true }
+            if level == 2 && cursor.isIdent() { standardAsks |= standardAsk(cursor.peek()) }
+            if level == 2 && cursor.isIdent() { passedOver.noteAttribute(tokens.name(cursor.peek()), cursor.peek()) }
             // (Passing over it would leave a call out.)
             if cursor.isIdent() && cursor.isToken(cursor.peekNext(), names.P_LPAREN) && base.same(base.nameOf(tokens.name(cursor.peek())), "cleanup") { cursor.fail("cleanup is supported as __attribute__((cleanup(f))) only") }
+            if cursor.isIdent() && cursor.isToken(cursor.peekNext(), names.P_LPAREN) && base.same(base.nameOf(tokens.name(cursor.peek())), "vector_size") { cursor.fail("vector_size is supported as __attribute__((vector_size(N))) only") }
             cursor.advance()
         }
     }
+    standardAsksBefore = cursor.peek()
 }
 
 // Passes attributes and an asm label (`__asm__("name")`) after a
@@ -951,19 +1097,60 @@ var trailingAlignment: i64 = 0
 var trailingTransparent = false
 // The function of their `cleanup(f)` (sawCleanup).
 var trailingCleanup: usize = 0
+// The bytes of their `vector_size(N)` (`typedef int v4si
+// __attribute__((vector_size(16)));`), 0 for none.
+var trailingVector: i64 = 0
 
-fn afterDeclarator() -> void {
+// The type `ty` a declarator made, as the vector the attributes after
+// it asked for.
+fn trailingVectorOf(ty: usize, token: usize) -> usize { return attributedVector(ty, trailingVector, token) }
+
+// The type `ty` as a vector of `bytes` bytes, what `vector_size(bytes)`
+// after its declarator makes of it (0: said nothing).
+fn attributedVector(ty: usize, bytes: i64, token: usize) -> usize {
+    if bytes == 0 { return ty }
+    if !types.isNumeric(types.unqualified(ty)) && types.kind(ty) != types.TPARAM { tokens.errorAt(token, "vector_size after a declarator is supported for an integer or floating type only") }
+    return vector.of(ty, bytes, token)
+}
+
+// Where the attributes just read are passed over: a `vector_size` among
+// them is an error, not a scalar where the source means a vector.
+pub fn refuseVectorSize() -> void {
+    if sawVectorSize != 0 { cursor.fail("vector_size is not supported in this place") }
+}
+
+// What follows a declarator of the declaration whose specifiers are
+// `attr`: its attributes, an asm name.
+fn afterDeclarator(attr: usize) -> void {
+    const a = attrAt(attr)
+    a.*.declaresConst = (a.*.isConstexpr && !standard.cpp) || declaratorConst == CONST_POINTER || (declaratorConst == CONST_AS_SPECIFIED && a.*.isConst)
     const ignored = attributes()
+    a.*.declaresAsks = asksRead() | (if standard.cpp { cpp.trailingAsks } else { 0 })
     trailingTransparent = sawTransparentUnion
     trailingCleanup = sawCleanup
+    trailingVector = sawVectorSize
+    a.*.declaresWeak = a.*.isWeak || sawWeak
+    a.*.declaresUsed = a.*.isUsed || sawUsed
+    a.*.declaresAtStart = if sawAtStart != 0 { sawAtStart } else { a.*.atStart }
+    a.*.declaresAtEnd = if sawAtEnd != 0 { sawAtEnd } else { a.*.atEnd }
+    a.*.asmName = 0
     if cursor.is(names.K_ASM) || cursor.is(names.K_GNU2_ASM) {
         cursor.advance()
+        if tokens.kind(cursor.peekNext()) != tokens.STRING { cursor.fail("an asm label is a string") }
+        a.*.asmName = base.intern(builtins.literalText(cursor.peekNext()))
         skipParentheses()
     }
     const more = attributes()
+    a.*.declaresAsks |= asksRead()
+    if sawVectorSize != 0 { trailingVector = sawVectorSize }
     trailingTransparent = trailingTransparent || sawTransparentUnion
     if sawCleanup != 0 { trailingCleanup = sawCleanup }
     stdAttributes()
+    a.*.declaresWeak = a.*.declaresWeak || sawWeak
+    a.*.declaresUsed = a.*.declaresUsed || sawUsed || standardUsed
+    if sawAtStart != 0 { a.*.declaresAtStart = sawAtStart }
+    if sawAtEnd != 0 { a.*.declaresAtEnd = sawAtEnd }
+    standardUsed = false
     trailingAlignment = if more.1 > ignored.1 { more.1 } else { ignored.1 }
 }
 
@@ -1012,12 +1199,17 @@ fn specifierBit(id: u32) -> u32 {
 // alignment go to `attr` (0 where none is allowed).
 pub fn declspec(attr: usize) -> usize {
     typedefSpecifiers = false
+    if attr != 0 && standardUsed { attrAt(attr).*.isUsed = true }
+    standardUsed = false
     var sawAuto = false
     var sawDecltypeAuto = false
     var ty = types.intOf()
     var counter: u32 = 0
     var isConst = false
     var isVolatile = false
+    // (`T __attribute__((vector_size(N)))`: the bytes, and the attribute.)
+    var vectorBytes: i64 = 0
+    var vectorToken: usize = 0
     while isTypename(cursor.peek()) {
         const token = cursor.peek()
         const id = tokens.name(token)
@@ -1071,8 +1263,15 @@ pub fn declspec(attr: usize) -> usize {
             }
         } else if keyword && id == names.K_GNU2_ATTRIBUTE {
             const found = attributes()
+            if sawVectorSize != 0 {
+                vectorBytes = sawVectorSize
+                vectorToken = token
+            }
             if attr != 0 && found.1 > 0 { attrAt(attr).*.alignment = found.1 }
             if attr != 0 && sawWeak { attrAt(attr).*.isWeak = true }
+            if attr != 0 && sawUsed { attrAt(attr).*.isUsed = true }
+            if attr != 0 && sawAtStart != 0 { attrAt(attr).*.atStart = sawAtStart }
+            if attr != 0 && sawAtEnd != 0 { attrAt(attr).*.atEnd = sawAtEnd }
             if attr != 0 && sawAlwaysInline { attrAt(attr).*.isAlwaysInline = true }
             if attr != 0 && sawNoinline { attrAt(attr).*.isNoinline = true }
             if attr != 0 && sawNoreturn { attrAt(attr).*.isNoreturn = true }
@@ -1166,8 +1365,10 @@ pub fn declspec(attr: usize) -> usize {
     // initializer (localDeclaration), the trailing return type
     // (`auto f() -> T`) or the first return (`auto f() { ... }`).
     if sawAuto && counter == 0 && standard.cpp { ty = if sawDecltypeAuto { types.decltypeAutoResult() } else { types.autoResult() } }
+    if vectorBytes != 0 { ty = vector.of(ty, vectorBytes, vectorToken) }
     if isVolatile { ty = types.volatileOf(ty) }
     if isConst && standard.cpp { ty = types.constOf(ty) }
+    if attr != 0 { attrAt(attr).*.isConst = isConst && !standard.cpp }
     return ty
 }
 
@@ -1578,26 +1779,31 @@ fn memberPointerClass() -> usize {
 
 pub fn pointersOnly(start: usize) -> usize {
     var ty = start
+    var constness = CONST_AS_SPECIFIED
     while cursor.is(names.P_STAR) || (standard.cpp && memberPointerAt(cursor.peek())) {
         if cursor.consume(names.P_STAR) {
             ty = types.pointerTo(ty)
         } else {
             ty = types.memberPointerTo(memberPointerClass(), ty)
         }
+        constness = PLAIN_POINTER
         while true {
             const id = tokens.name(cursor.peek())
             if tokens.kind(cursor.peek()) != tokens.KEYWORD { break }
             if id == names.K_CONST || id == names.K_GNU_CONST || id == names.K_VOLATILE || id == names.K_GNU2_VOLATILE || id == names.K_RESTRICT || id == names.K_GNU_RESTRICT || id == names.K_GNU2_RESTRICT || id == names.K_ATOMIC {
                 if standard.cpp && (id == names.K_CONST || id == names.K_GNU_CONST) { ty = types.constOf(ty) }
+                if id == names.K_CONST || id == names.K_GNU_CONST { constness = CONST_POINTER }
                 if id == names.K_VOLATILE || id == names.K_GNU2_VOLATILE { ty = types.volatileOf(ty) }
                 cursor.advance()
             } else if id == names.K_GNU2_ATTRIBUTE {
                 const ignored = attributes()
+                refuseVectorSize()
             } else {
                 break
             }
         }
     }
+    declaratorConst = constness
     return ty
 }
 
@@ -1760,10 +1966,13 @@ pub var typedefSpecifiers = false
 pub fn declarator(start: usize) -> (usize, usize) {
     typedefSpecifiers = false
     var ty = pointers(start)
+    // (What is read below has declarators too.)
+    const constness = declaratorConst
     if cursor.is(names.P_LPAREN) && !opensParameters() {
         // `T (D) suffix`: the suffix applies before D does.
         cursor.advance()
         const ignored = attributes()
+        refuseVectorSize()
         const inner = cursor.save()
         const skipped = declarator(types.intOf())
         cursor.expect(names.P_RPAREN)
@@ -1772,6 +1981,7 @@ pub fn declarator(start: usize) -> (usize, usize) {
         cursor.restore(inner)
         const result = declarator(ty)
         cursor.restore(after)
+        if declaratorConst == CONST_AS_SPECIFIED { declaratorConst = constness }
         return -> (result.0, result.1)
     }
     var name: usize = 0
@@ -1815,8 +2025,9 @@ pub fn declarator(start: usize) -> (usize, usize) {
     if entered { scope.enterPrefix(prefix) }
     ty = typeSuffix(ty)
     if entered { scope.leaveNamespace() }
-    // After the suffix: the parameters' declarators set it too.
+    // After the suffix: the parameters' declarators set them too.
     declaratorPrefix = prefix
+    declaratorConst = constness
     return -> (ty, name)
 }
 
@@ -1985,7 +2196,7 @@ pub fn functionParameters(result: usize) -> usize {
         const start = cursor.peek()
         const found = declarator(declspec(0))
         const ignored = attributes()
-        var pty = found.0
+        var pty = attributedVector(found.0, sawVectorSize, start)
         // Arrays and functions as parameters are pointers (C11 6.7.6.3).
         if types.kind(pty) == types.ARRAY { pty = types.pointerTo(types.baseOf(pty)) }
         if types.kind(pty) == types.FUNC { pty = types.pointerTo(pty) }
@@ -2569,6 +2780,8 @@ fn structMembers(ty: usize) -> void {
                         cpp.declaringConstexpr = attrAt(attr).*.isConstexpr
                         cpp.declaringConsteval = attrAt(attr).*.isConsteval
                         cpp.pendingInline = attrAt(attr).*.isInline || attrAt(attr).*.isConstexpr
+                        cpp.pendingUsed = attrAt(attr).*.isUsed
+                        cpp.pendingAsks = asksOf(attrAt(attr))
                         const hadBody = cpp.memberFunction(ty, found.0, found.1, tokens.name(found.1), attrAt(attr).*.isStatic, isVirtual, false, false)
                         cpp.declaringConstexpr = false
                         cpp.declaringConsteval = false
@@ -2595,6 +2808,7 @@ fn structMembers(ty: usize) -> void {
                         types.member(m).*.bitWidth = if width == 0 { -1 } else { width }
                     }
                     const after = attributes()
+                    if sawVectorSize != 0 { types.member(m).*.ty = attributedVector(found.0, sawVectorSize, start) }
                     if after.1 > types.member(m).*.alignment { types.member(m).*.alignment = after.1 }
                     // (`int x __attribute__((packed));`: at any byte.)
                     if after.0 && types.member(m).*.alignment == 0 { types.member(m).*.alignment = 1 }
@@ -2846,6 +3060,7 @@ pub fn staticAssert() -> void {
 }
 
 pub fn parseTypedef(baseType: usize) -> void {
+    const attr = newAttr()
     var first = true
     while !cursor.consume(names.P_SEMI) {
         if !first { cursor.expect(names.P_COMMA) }
@@ -2855,9 +3070,10 @@ pub fn parseTypedef(baseType: usize) -> void {
             cursor.advance()
             continue
         }
-        const found = declarator(baseType)
-        if found.1 == 0 { cursor.fail("typedef name omitted") }
-        afterDeclarator()
+        const read = declarator(baseType)
+        if read.1 == 0 { cursor.fail("typedef name omitted") }
+        afterDeclarator(attr)
+        const found = (trailingVectorOf(read.0, read.1), read.1)
         if trailingTransparent && types.kind(found.0) == types.UNION { types.at(found.0).*.transparent = true }
         const bound = scope.bindTypedef(tokens.name(found.1), found.0)
         // The typedef names an anonymous struct or enum (for C++'s
@@ -2929,6 +3145,28 @@ pub fn stringLiteral(token: usize) -> usize {
     return o
 }
 
+// The object the binding `binding` of the name `name` stands for: for
+// __func__ and its kind the literal of the function's name, made now for
+// the first of them named in a function (few functions name one: not made
+// for each).
+pub fn boundVariable(binding: usize, name: u32) -> usize {
+    const o = scope.at(binding).*.obj
+    if (name != funcName && name != functionName && name != prettyFunctionName) || !ast.obj(o).*.isFunction { return o }
+    const full = if fullNames && name == prettyFunctionName { template.fullName(o) } else { "" }
+    const text = if full.length != 0 { full } else { base.nameOf(ast.obj(o).*.name) }
+    const literal = newAnonymousGlobal(types.arrayOf(types.charOf(), @intCast(i64, text.length) + 1), ast.obj(o).*.token)
+    ast.obj(literal).*.isLiteral = true
+    ast.obj(literal).*.initData = base.keep(text)
+    if full.length != 0 {
+        scope.at(scope.find(prettyFunctionName)).*.obj = literal
+        return literal
+    }
+    scope.at(scope.find(funcName)).*.obj = literal
+    scope.at(scope.find(functionName)).*.obj = literal
+    scope.at(scope.find(prettyFunctionName)).*.obj = literal
+    return literal
+}
+
 // Declares the function `token` names with type `ty`; an earlier
 // declaration of it is the same object. In C++ a function of the same
 // name with other parameters is an overload (chained to the first), and
@@ -2976,6 +3214,8 @@ pub fn declareFunction(ty: usize, token: usize, attr: usize) -> usize {
             // (A class template's member, made in every file that uses
             // it: `template <class T> void M<T>::prune() { }`.)
             if template.instantiating() { ast.obj(method).*.isWeak = true }
+            ast.obj(method).*.asks |= asksOf(a)
+            noteApart(method, token)
             return method
         }
         // (A C function of another signature, C++'s declaration: an
@@ -3004,6 +3244,7 @@ pub fn declareFunction(ty: usize, token: usize, attr: usize) -> usize {
         }
         // A prototype tells more than an old-style declaration.
         if types.at(ast.obj(known).*.ty).*.oldStyle && !types.at(ty).*.oldStyle { ast.obj(known).*.ty = ty }
+        ast.obj(known).*.asks |= asksOf(a)
         if a.*.isStatic { ast.obj(known).*.isStatic = true }
         if a.*.isInline { ast.obj(known).*.isInline = true }
         if a.*.isConstexpr { ast.obj(known).*.isConstexpr = true }
@@ -3014,12 +3255,28 @@ pub fn declareFunction(ty: usize, token: usize, attr: usize) -> usize {
             ast.obj(known).*.isWeak = true
         }
         if !qualified && scope.at(binding).*.depth != scope.currentDepth() { const bound = scope.bindVariable(name, known) }
+        noteApart(known, token)
         return known
     }
     if qualified { tokens.errorAt(token, "no such function in the namespace") }
     const o = newFunction(name, ty, a, scope.currentNamespace(), cLinkage)
     const bound = scope.bindVariable(name, o)
     return o
+}
+
+// The function or variable `o`, declared before, is declared or defined at
+// `token` too: in another file, a unit may have the one in sight without
+// the other (Obj.isApart). (Not the compiler's own text, a defaulted
+// function's body.)
+pub fn noteApart(o: usize, token: usize) -> void {
+    const first = ast.obj(o).*.token
+    if first == 0 || token == 0 || ast.obj(o).*.isApart || tokens.at(first).*.file == tokens.at(token).*.file { return }
+    if !isGenerated(first) && !isGenerated(token) { ast.obj(o).*.isApart = true }
+}
+
+fn isGenerated(token: usize) -> bool {
+    const file = @intCast(u32, tokens.at(token).*.file)
+    return file == 0 || base.startsWith(base.nameOf(base.fileName(file)), "<")
 }
 
 fn newFunction(name: u32, ty: usize, a: *Attr, prefix: u32, cLinkage: bool) -> usize {
@@ -3029,6 +3286,7 @@ fn newFunction(name: u32, ty: usize, a: *Attr, prefix: u32, cLinkage: bool) -> u
     // A C++ inline function is defined in every file that uses it: weak.
     ast.obj(o).*.isWeak = (standard.cpp && a.*.isInline && !a.*.isStatic) || a.*.isWeak
     ast.obj(o).*.isInline = a.*.isInline
+    ast.obj(o).*.asks = asksOf(a)
     ast.obj(o).*.isAlwaysInline = a.*.isAlwaysInline
     ast.obj(o).*.isNoinline = a.*.isNoinline
     ast.obj(o).*.isNoreturn = a.*.isNoreturn
@@ -3127,7 +3385,7 @@ fn waitsForUse(fnObj: usize) -> bool {
     if state.currentFunction() != 0 || template.instantiating() { return false }
     const o = ast.obj(fnObj)
     if !o.*.isWeak && !o.*.isStatic { return false }
-    if o.*.isDefinition || o.*.isVirtual || o.*.entry != 0 || o.*.pendingBody != 0 { return false }
+    if o.*.isDefinition || o.*.isVirtual || o.*.entry != 0 || o.*.pendingBody != 0 || o.*.isKept { return false }
     return true
 }
 
@@ -3265,25 +3523,23 @@ fn functionDefinition(fnObj: usize, declaredType: usize) -> void {
     if standard.cpp && o.*.isConstructor { prologue = cpp.constructorPrologue(fnObj) }
     if standard.cpp && o.*.isDestructor { prologue = cpp.destructorPrologue(fnObj) }
     const bodyToken = cursor.peek()
+    if standard.cpp { noteApart(fnObj, bodyToken) }
     cursor.expect(names.P_LBRACE)
-    // __func__ (C11 6.4.2.2) and GNU's __FUNCTION__.
-    const text = base.nameOf(o.*.name)
-    const data = base.keep(text)
-    const literal = newAnonymousGlobal(types.arrayOf(types.charOf(), @intCast(i64, text.length) + 1), o.*.token)
-    ast.obj(literal).*.isLiteral = true
-    ast.obj(literal).*.initData = data
-    const bound = scope.bindVariable(funcName, literal)
-    const bound2 = scope.bindVariable(functionName, literal)
-    const bound3 = scope.bindVariable(prettyFunctionName, literal)
-    o.*.body = stmt.compoundStatement()
+    // __func__ (C11 6.4.2.2) and GNU's __FUNCTION__: the function itself
+    // until one is named (boundVariable).
+    const bound = scope.bindVariable(funcName, fnObj)
+    const bound2 = scope.bindVariable(functionName, fnObj)
+    const bound3 = scope.bindVariable(prettyFunctionName, fnObj)
+    o.*.body = stmt.functionStatement()
     stmt.resolveGotos()
     // (`auto f(...) { }` with no value returned, a generic lambda's
     // call operator among them: void, its type in decltype too.)
     if standard.cpp && types.isAutoResult(types.baseOf(o.*.ty)) { types.at(o.*.ty).*.base = types.voidOf() }
-    if standard.cpp {
-        o.*.body = cpp.functionBody(fnObj, prologue, o.*.body, bodyToken)
-        cpp.resolveNrvo(fnObj)
-    }
+    // (First which of the two ways of a `return local;` is taken: the ends
+    // the returns share are made of those of that way. In C too, of
+    // locals with `__attribute__((cleanup(f)))`.)
+    if standard.cpp { cpp.resolveNrvo(fnObj) }
+    if standard.cpp || state.ends() != 0 { o.*.body = cpp.functionBody(fnObj, prologue, o.*.body, bodyToken) }
     // `auto f()` deduced to a struct over 16 bytes (`std::array<...>`):
     // the caller's buffer comes first after all.
     if !resultInMemory { deducedResultBuffer(fnObj) }
@@ -3388,6 +3644,8 @@ fn globalVariable(ty: usize, token: usize, attr: usize) -> void {
     // (A thread's object: what makes it is run in each thread.)
     const perThread = standard.cpp && defined && ast.obj(o).*.isThreadLocal
     const making = if perThread { cpp.startThreadObject(o) } else { 0 }
+    attributed(o, a)
+    noteApart(o, token)
     globalInitialized(o, defined, inlineMember, token, attr)
     if perThread { cpp.endThreadObject(o, making, token) }
     // (GNU's `__thread`: made by a constant, so no use has to ask.)
@@ -3416,7 +3674,7 @@ fn globalInitialized(o: usize, defined: bool, inlineMember: bool, token: usize, 
         if ast.obj(o).*.initData == 0 { ast.obj(o).*.isTentative = true }
         // `__attribute__((weak))`, C++17's `inline` variable: one
         // definition kept among every file's.
-        if a.*.isWeak || (standard.cpp && a.*.isInline) || inlineMember {
+        if ast.obj(o).*.isWeak || (standard.cpp && a.*.isInline) || inlineMember {
             ast.obj(o).*.isWeak = true
             ast.obj(o).*.isStatic = false
         }
@@ -3467,8 +3725,8 @@ fn declarations(baseType: usize, attr: usize) -> void {
             lambda.initializerKey = base.intern(base.join(base.join(base.join(if owner != 0 { base.nameOf(owner) } else { "" }, "::"), text), "M"))
             lambda.initializerFunction = state.currentFunction()
         }
-        afterDeclarator()
-        var ty = found.0
+        afterDeclarator(attr)
+        var ty = trailingVectorOf(found.0, found.1)
         if standard.cpp && types.unqualified(ty) == cpp.deducedMarker() {
             // `static constexpr std::array table { ... };`: the class
             // from the guides.
@@ -3521,6 +3779,7 @@ fn declarations(baseType: usize, attr: usize) -> void {
             template.memberRequires = 0
             const fnObj = declareFunction(ty, found.1, attr)
             if ast.obj(fnObj).*.token == 0 { ast.obj(fnObj).*.token = found.1 }
+            attributed(fnObj, attrAt(attr))
             if codeIndex.enabled { codeIndex.noteDeclarator(fnObj, found.1) }
             // `X::X() = default;`, `X::~X() = default;` outside the class:
             // as an empty body (the bases and members made or destroyed
@@ -3670,9 +3929,9 @@ pub fn localDeclaration(baseType: usize, attr: usize) -> usize {
         first = false
         const found = declarator(baseType)
         if found.1 == 0 { cursor.fail("variable name omitted") }
-        afterDeclarator()
+        afterDeclarator(attr)
         const cleanup = if trailingCleanup != 0 { trailingCleanup } else { a.*.cleanup }
-        var ty = found.0
+        var ty = trailingVectorOf(found.0, found.1)
         const token = found.1
         const name = tokens.name(token)
         if standard.cpp && types.unqualified(ty) == cpp.deducedMarker() {
@@ -3816,6 +4075,7 @@ pub fn localDeclaration(baseType: usize, attr: usize) -> usize {
             }
             if a.*.alignment > 0 { ast.obj(o).*.alignment = a.*.alignment }
             if trailingAlignment > ast.obj(o).*.alignment { ast.obj(o).*.alignment = trailingAlignment }
+            attributed(o, a)
             const bound = scope.bindVariable(name, o)
             if standard.cpp { cpp.completeIfNeeded(ty) }
             // (`static auto x = f();`: the initializer that gave the type
@@ -3860,6 +4120,7 @@ pub fn localDeclaration(baseType: usize, attr: usize) -> usize {
             const local = newLocal(name, ty, token)
             if a.*.alignment > 0 { ast.obj(local).*.alignment = a.*.alignment }
             if trailingAlignment > ast.obj(local).*.alignment { ast.obj(local).*.alignment = trailingAlignment }
+            if a.*.asmName != 0 { ast.obj(local).*.asmRegister = builtins.registerNamed(a.*.asmName, token) }
             const before = tail
             eval.consulted = false
             if standard.cpp && (a.*.isConstexpr || (types.isWide(ty) && types.isConst(ty))) && autoValue == 0 && (cpp.isClassType(ty) || types.kind(ty) == types.ARRAY || types.isFloat(ty) || types.isWide(ty)) { cpp.constexprLocalImage(local, token) }
@@ -3950,9 +4211,11 @@ pub fn localDeclaration(baseType: usize, attr: usize) -> usize {
                     tail = statement
                 }
             }
-            if eval.consulted {
+            if eval.consulted || (localImages && a.*.isConstexpr && ast.obj(local).*.constantImage != 0 && types.size(ast.obj(local).*.ty) >= IMAGE_LEAST && cpp.isClassType(ty) && !cpp.hasDestructor(ty)) {
                 // (Its value asked for constant evaluation: the
-                // initializer run by the program would give another.)
+                // initializer run by the program would give another.
+                // Or it is a table worth no code: WTF::enumName's 256
+                // names made each time by as many functions.)
                 const made = constantValueOf(local, token)
                 if made != 0 {
                     if before == 0 { head = made } else { ast.node(before).*.next = made }
@@ -3971,6 +4234,18 @@ pub fn localDeclaration(baseType: usize, attr: usize) -> usize {
     return block
 }
 
+// Whether a constexpr local of a class type of IMAGE_LEAST bytes or more
+// is a copy of the bytes the evaluator made (set with the fast back end,
+// main.mlx: it reads them where they lie).
+pub var localImages: bool = false // (per run)
+// Whether `__PRETTY_FUNCTION__` is GCC's text where a program cuts names
+// out of it (template.fullName; set with the fast back end, main.mlx).
+// Elsewhere it is the function's name alone, and there too without it,
+// where WTF's enum names come out wrong for it: a known fault of ours,
+// left as it is so that no object changes without the fast back end.
+pub var fullNames: bool = false // (per run)
+const IMAGE_LEAST: i64 = 16
+
 // The statement giving the local the value its declaration has at
 // compile time (its constValue, or its constantImage's bytes), 0 for
 // none.
@@ -3987,6 +4262,12 @@ fn constantValueOf(local: usize, token: usize) -> usize {
         ast.node(given).*.extra = ast.obj(ast.obj(local).*.constantImage).*.initData
     } else if ast.obj(local).*.constantImage != 0 && cpp.isClassType(ty) {
         const image = ast.obj(local).*.constantImage
+        // (As the local lies, whose place it may take: one of 16 bytes
+        // or more on 16, whatever its type asks for.)
+        if localImages {
+            const lies = if ast.obj(local).*.alignment < IMAGE_LEAST { IMAGE_LEAST } else { ast.obj(local).*.alignment }
+            if ast.obj(image).*.alignment < lies { ast.obj(image).*.alignment = lies }
+        }
         state.addGlobal(image)
         given = ast.variableNode(image, token)
     }
@@ -4376,9 +4657,10 @@ pub fn usingDeclaration() -> void {
         const alias = cursor.expectIdent()
         stdAttributes()
         const ignoredAttributes = attributes()
+        const bytes = sawVectorSize
         cursor.expect(names.P_ASSIGN)
         template.deferInstances += 1
-        const ty = typeName()
+        const ty = attributedVector(typeName(), bytes, alias)
         template.deferInstances -= 1
         cursor.expect(names.P_SEMI)
         const bound = scope.bindTypedef(tokens.name(alias), ty)
@@ -4451,6 +4733,7 @@ pub fn keepState() -> void {
     base.keepState(@intFromPtr(&bitIntIsInt128), @sizeOf(@typeOf(bitIntIsInt128)))
     base.keepState(@intFromPtr(&externC), @sizeOf(@typeOf(externC)))
     base.keepState(@intFromPtr(&declaratorPrefix), @sizeOf(@typeOf(declaratorPrefix)))
+    base.keepState(@intFromPtr(&declaratorConst), @sizeOf(@typeOf(declaratorConst)))
     base.keepState(@intFromPtr(&typedefEnd), @sizeOf(@typeOf(typedefEnd)))
     base.keepState(@intFromPtr(&definingEnum), @sizeOf(@typeOf(definingEnum)))
     base.keepState(@intFromPtr(&packedName), @sizeOf(@typeOf(packedName)))
@@ -4460,16 +4743,24 @@ pub fn keepState() -> void {
     base.keepState(@intFromPtr(&weakName), @sizeOf(@typeOf(weakName)))
     base.keepState(@intFromPtr(&weakName2), @sizeOf(@typeOf(weakName2)))
     base.keepState(@intFromPtr(&sawWeak), @sizeOf(@typeOf(sawWeak)))
+    base.keepState(@intFromPtr(&sawUsed), @sizeOf(@typeOf(sawUsed)))
+    base.keepState(@intFromPtr(&standardUsed), @sizeOf(@typeOf(standardUsed)))
     base.keepState(@intFromPtr(&sawAlwaysInline), @sizeOf(@typeOf(sawAlwaysInline)))
     base.keepState(@intFromPtr(&sawNoinline), @sizeOf(@typeOf(sawNoinline)))
     base.keepState(@intFromPtr(&sawNoreturn), @sizeOf(@typeOf(sawNoreturn)))
     base.keepState(@intFromPtr(&sawTransparentUnion), @sizeOf(@typeOf(sawTransparentUnion)))
+    base.keepState(@intFromPtr(&sawVectorSize), @sizeOf(@typeOf(sawVectorSize)))
     base.keepState(@intFromPtr(&sawCleanup), @sizeOf(@typeOf(sawCleanup)))
+    base.keepState(@intFromPtr(&sawAtStart), @sizeOf(@typeOf(sawAtStart)))
+    base.keepState(@intFromPtr(&sawAtEnd), @sizeOf(@typeOf(sawAtEnd)))
+    base.keepState(@intFromPtr(&asmNames), @sizeOf(@typeOf(asmNames)))
     base.keepState(@intFromPtr(&funcName), @sizeOf(@typeOf(funcName)))
     base.keepState(@intFromPtr(&functionName), @sizeOf(@typeOf(functionName)))
     base.keepState(@intFromPtr(&prettyFunctionName), @sizeOf(@typeOf(prettyFunctionName)))
     base.keepState(@intFromPtr(&vaAreaName), @sizeOf(@typeOf(vaAreaName)))
     base.keepState(@intFromPtr(&vaListType), @sizeOf(@typeOf(vaListType)))
+    base.keepState(@intFromPtr(&standardAsks), @sizeOf(@typeOf(standardAsks)))
+    base.keepState(@intFromPtr(&standardAsksBefore), @sizeOf(@typeOf(standardAsksBefore)))
     base.keepState(@intFromPtr(&sfinae), @sizeOf(@typeOf(sfinae)))
     base.keepState(@intFromPtr(&sfinaeFailed), @sizeOf(@typeOf(sfinaeFailed)))
     base.keepState(@intFromPtr(&deducedTemplate), @sizeOf(@typeOf(deducedTemplate)))
@@ -4485,6 +4776,7 @@ pub fn keepState() -> void {
     base.keepState(@intFromPtr(&trailingAlignment), @sizeOf(@typeOf(trailingAlignment)))
     base.keepState(@intFromPtr(&trailingTransparent), @sizeOf(@typeOf(trailingTransparent)))
     base.keepState(@intFromPtr(&trailingCleanup), @sizeOf(@typeOf(trailingCleanup)))
+    base.keepState(@intFromPtr(&trailingVector), @sizeOf(@typeOf(trailingVector)))
     base.keepState(@intFromPtr(&isOldTypeof), @sizeOf(@typeOf(isOldTypeof)))
     base.keepState(@intFromPtr(&typedefSpecifiers), @sizeOf(@typeOf(typedefSpecifiers)))
     base.keepState(@intFromPtr(&lastSpecifierTagged), @sizeOf(@typeOf(lastSpecifierTagged)))

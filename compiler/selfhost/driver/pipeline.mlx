@@ -22,14 +22,24 @@ const asm_check = @import("../ir/asm_check.mlx")
 const proven_checks = @import("../ir/proven_checks.mlx")
 const lower = @import("../ir/lower.mlx")
 const optimize = @import("../ir/optimize.mlx")
+const operands = @import("../ir/operands.mlx")
 const escape = @import("../ir/escape.mlx")
 const thread_check = @import("../ir/thread_check.mlx")
+const frame_returns = @import("../ir/frame_returns.mlx")
+const vector = @import("../../../std/bootstrap/vector.mlx")
+const function_dce = @import("../ir/function_dce.mlx")
+const thread_report = @import("./thread_report.mlx")
+const thread_listing = @import("./thread_listing.mlx")
+const wait_report = @import("./wait_report.mlx")
 const region_loads = @import("../ir/region_loads.mlx")
+const fx_driver = @import("../backend/fx/driver.mlx")
+const fx_seam = @import("../backend/fx/seam.mlx")
 const encoder_module = @import("../backend/x86_64/encoder.mlx")
 const codegen_module = @import("../backend/x86_64/codegen.mlx")
 const elf64 = @import("../object/elf64.mlx")
 const elf64_dynamic = @import("../object/elf64_dynamic.mlx")
 const symbol_table = @import("../object/symbol_table.mlx")
+const task_table = @import("../object/task_table.mlx")
 const a64_encoder = @import("../backend/aarch64/encoder.mlx")
 const a64_codegen = @import("../backend/aarch64/codegen.mlx")
 const elf64_aarch64 = @import("../object/elf64_aarch64.mlx")
@@ -54,7 +64,7 @@ pub const Pipeline = struct {
                 return 2
             }
             if options.invalidOptionLength != 0 && Self.isReportOption(options) {
-                reporter_module.Reporter.failure(diagnostic.Code.import_not_found, diagnostic.Phase.resolve, "unknown --report; expected --report=frames, --report=ownership, --report=raw-boundary or --report=raw-wrappers")
+                reporter_module.Reporter.failure(diagnostic.Code.import_not_found, diagnostic.Phase.resolve, "unknown --report; expected --report=frames, --report=ownership, --report=raw-boundary, --report=raw-wrappers, --report=threads, --report=threads-all or --report=thread-reach")
                 reporter_module.Reporter.finish(&reporter)
                 return 2
             }
@@ -152,15 +162,15 @@ pub const Pipeline = struct {
             // (The report lists the places, so its compile refuses none.)
             unsafe_boundary.init(allocator, options.enforceRawBoundary && !options.reportRawBoundary, options.target == options_module.Target.x86_64_brixos)
             var status = Self.analyze(loader, &type_store, &symbol_store, &reporter)
-            if options.reportOwnership { Self.reportOwnership() }
-            // (--report=frames, --report=raw-boundary and
-            // --report=raw-wrappers without -o, and every compile that
-            // holds the raw boundary: the code is made, and nothing
-            // written.)
-            if status == 0 && (options.hasOutput || options.reportFrames || options.reportRawBoundary || options.reportRawWrappers || options.enforceRawBoundary) {
+            // (The reports without -o, and every compile that holds the raw
+            // boundary: the code is made, and nothing written.)
+            if status == 0 && (options.hasOutput || options.reportFrames || options.reportOwnership || options.reportRawBoundary || options.reportRawWrappers || options.reportThreads || options.reportThreadReach || options.enforceRawBoundary) {
                 crash.contextAt("writing the program of", input, 0)
                 status = Self.emitExecutable(loader, allocator, &type_store, &symbol_store, options, &reporter)
             }
+            // (After the lowering, for which the bodies of the generic
+            // functions' instances are read: their places are in the list.)
+            if options.reportOwnership { Self.reportOwnership() }
             // The compile's warnings in one line (its exit status is what
             // it is without them).
             diagnostic.renderWarningSummary()
@@ -419,6 +429,7 @@ pub const Pipeline = struct {
         var builder = lower.init(&ir, type_store, symbol_store, loader, allocator, options.optimizationLevel, options.runtimeSafety)
         lower.setStaticAddresses(&builder, Self.loadedAsLinked(options))
         lower.setWideOverflow(&builder, options.wideOverflow)
+        lir.listSteps(&ir, options.reportThreadReach)
         // (x86_64 keeps the aggregate arena in r14 and r15; aarch64 in one
         // global its helper bumps.)
         lower.setArenaRegisters(&builder, Self.hasArenaRegisters(options))
@@ -534,6 +545,10 @@ pub const Pipeline = struct {
             } else if failure == lower.Failure.thread_local_local {
                 failure_phase = diagnostic.Phase.lowering
                 failure_message = "threadlocal declares a module-level variable: a function's local has no thread-local storage"
+            } else if failure == lower.Failure.leaves_deferred {
+                failure_code = diagnostic.Code.type_mismatch
+                failure_phase = diagnostic.Phase.lowering
+                failure_message = "the body of a `defer` or `errdefer` cannot be left: it runs while the function is left already, so no `return` or `try` stands in it, and no `break` or `continue` out of it"
             } else if failure == lower.Failure.thread_local_linkage {
                 failure_phase = diagnostic.Phase.lowering
                 failure_message = "a threadlocal cannot be export or extern: every thread has one of its own, at no address of the image"
@@ -553,6 +568,10 @@ pub const Pipeline = struct {
             } else if failure == lower.Failure.global_initializer {
                 failure_phase = diagnostic.Phase.lowering
                 failure_message = lower.GLOBAL_INITIALIZER_RULE
+            } else if failure == lower.Failure.no_place {
+                failure_code = diagnostic.Code.type_mismatch
+                failure_phase = diagnostic.Phase.lowering
+                failure_message = lower.NO_PLACE
             } else if failure == lower.Failure.class_rule {
                 failure_code = diagnostic.Code.type_mismatch
                 failure_phase = diagnostic.Phase.lowering
@@ -685,9 +704,8 @@ pub const Pipeline = struct {
             lir.deinit(&ir)
             return 10
         }
-        // (--report=raw-boundary and a compile without -o need no code
-        // after this.)
-        if !options.hasOutput && !options.reportFrames && !options.reportRawWrappers {
+        // (--report=raw-boundary needs no code after this.)
+        if options.reportRawBoundary && !options.hasOutput && !options.reportFrames && !options.reportRawWrappers && !options.reportThreads && !options.reportThreadReach {
             lower.deinit(&builder)
             lir.deinit(&ir)
             return 0
@@ -698,16 +716,49 @@ pub const Pipeline = struct {
             raw_wrappers.run(&ir, type_store, symbol_store, loader, allocator)
             // (Alone, the report needs no code: a module that is no
             // program, with no `main`, is read like one.)
-            if !options.hasOutput && !options.reportFrames {
+            if !options.hasOutput && !options.reportFrames && !options.reportThreads && !options.reportThreadReach {
                 lower.deinit(&builder)
                 lir.deinit(&ir)
                 return 0
             }
         }
-        if Self.brokenAssembly(&ir, reporter, loader) {
+        if Self.brokenCode(&ir, reporter, loader) {
             lower.deinit(&builder)
             lir.deinit(&ir)
             return 10
+        }
+        const into_frame = Self.framesReturned(&ir, loader, type_store, allocator)
+        if into_frame != 0 {
+            reporter_module.Reporter.failActiveStep(reporter, into_frame)
+            lower.deinit(&builder)
+            lir.deinit(&ir)
+            return 10
+        }
+        // (Alone, the list needs no code either, and a program that breaks
+        // the rules has one.)
+        if options.reportThreadReach {
+            if lir.threadEntryCount(&ir) != 0 {
+                const removed = function_dce.run(&ir, allocator)
+                thread_listing.run(&ir, type_store, symbol_store, loader, allocator)
+            }
+            if !options.hasOutput && !options.reportFrames && !options.reportThreads {
+                lower.deinit(&builder)
+                lir.deinit(&ir)
+                return 0
+            }
+        }
+        const broken_rules = Self.checkThreads(&ir, loader, type_store, symbol_store, options.reportThreads, options.everyThread, allocator)
+        if broken_rules != 0 {
+            reporter_module.Reporter.failActiveStep(reporter, broken_rules)
+            lower.deinit(&builder)
+            lir.deinit(&ir)
+            return 10
+        }
+        // (A compile without -o has said all it says.)
+        if !options.hasOutput && !options.reportFrames {
+            lower.deinit(&builder)
+            lir.deinit(&ir)
+            return 0
         }
         reporter_module.Reporter.progress(reporter, 6, "optimize LIR")
         region_loads.typeStoreAddress = @intFromPtr(type_store)
@@ -753,7 +804,7 @@ pub const Pipeline = struct {
             lir.deinit(&ir)
             return 10
         }
-        if Self.brokenAssembly(&ir, reporter, loader) {
+        if Self.brokenCode(&ir, reporter, loader) {
             lower.deinit(&builder)
             lir.deinit(&ir)
             return 10
@@ -843,6 +894,17 @@ pub const Pipeline = struct {
             }
             codegen_module.Codegen.reportOverflows(&codegen)
         }
+        // MLX_FX: the functions the fast back end takes are made by it.
+        var fast: fx_seam.Seam = undefined
+        const fast_runs = options.fast.level != 0
+        if fast_runs {
+            if !fx_seam.begin(&fast, &ir, type_store, allocator, &options.fast, fx_seam.Program.{ .strict = options.target == options_module.Target.x86_64_freestanding, .reports = options.wideOverflow == 2, .shared = options.shared || options.plugin }) {
+                reporter_module.Reporter.failure(diagnostic.Code.unsupported_instruction_lowering, diagnostic.Phase.codegen, "MLX_FX_PASSES names a pass the fast back end does not have")
+                Self.deinitBackend(&codegen, &encoder, &builder, &ir)
+                return 2
+            }
+            codegen_module.Codegen.useFast(&codegen, @intFromPtr(&fast))
+        }
         if options.target == options_module.Target.x86_64_freestanding {
             codegen_module.Codegen.generateFreestanding(&codegen)
         } else if options.target == options_module.Target.x86_64_brixos && !options.plugin && !options.shared {
@@ -853,6 +915,10 @@ pub const Pipeline = struct {
             codegen_module.Codegen.generateShared(&codegen)
         } else {
             codegen_module.Codegen.generateBinary(&codegen)
+        }
+        if fast_runs && !Self.fastEnds(&fast, reporter) {
+            Self.deinitBackend(&codegen, &encoder, &builder, &ir)
+            return 10
         }
         if codegen_module.Codegen.unhandled(&codegen) != lir.NONE {
             Self.internalFailure(&ir, loader, codegen_module.Codegen.unhandled(&codegen), "internal: an instruction the x86_64 back end has no code for")
@@ -947,7 +1013,11 @@ pub const Pipeline = struct {
             wrote = elf64.writeExecutable(allocator, encoder.buf.*.items, encoder.buf.*.length, 0, data, data_length, zero_start, encoder_module.zeroDataSize(&encoder), encoder_module.zeroDataAlignment(&encoder), options.outputPointer)
         }
         if wrote {
-            wrote = symbol_table.addToFile(allocator, options.outputPointer, loader, &ir, &encoder)
+            const tasks = task_table.build(allocator, loader, &builder, &ir, &encoder)
+            var copies: lir.Copies = undefined
+            copies.runCount = 0
+            if fast_runs { copies = fx_seam.copies(&fast) }
+            wrote = tasks.0 && symbol_table.addToFile(allocator, options.outputPointer, loader, &ir, &encoder, tasks.1[0..tasks.2], &copies)
         }
         Self.deinitBackend(&codegen, &encoder, &builder, &ir)
         if !wrote {
@@ -965,12 +1035,19 @@ pub const Pipeline = struct {
         return options.target == options_module.Target.x86_64_linux || options.target == options_module.Target.x86_64_brixos || options.target == options_module.Target.x86_64_freestanding
     }
 
-    // Whether an @asm of the LIR does not fit its block (asm_check.mlx):
-    // the compiler's own mistake, said with where the @asm stands.
-    fn brokenAssembly(ir: *lir.Lir, reporter: *reporter_module.Reporter, loader: *modules.Loader) -> bool {
+    // Whether an @asm of the LIR does not fit its block (asm_check.mlx), or
+    // an instruction lacks a value it computes with (operands.lacks), which
+    // the back ends would take from whatever register they look at: the
+    // compiler's own mistake, said with where it stands in the source.
+    fn brokenCode(ir: *lir.Lir, reporter: *reporter_module.Reporter, loader: *modules.Loader) -> bool {
         const broken = asm_check.firstBroken(ir)
-        if broken == lir.NONE { return false }
-        Self.internalFailure(ir, loader, broken, "internal: an @asm lost or doubled one of its values on its way through the compiler")
+        const lacking = if broken == lir.NONE { operands.firstLacking(ir) } else { lir.NONE }
+        if broken == lir.NONE && lacking == lir.NONE { return false }
+        if broken != lir.NONE {
+            Self.internalFailure(ir, loader, broken, "internal: an @asm lost or doubled one of its values on its way through the compiler")
+        } else {
+            Self.internalFailure(ir, loader, lacking, "internal: a value read here was never made")
+        }
         reporter_module.Reporter.failActiveStep(reporter, 1)
         return true
     }
@@ -989,12 +1066,103 @@ pub const Pipeline = struct {
         return index
     }
 
-    // The name written at `offset` of `source`.
-    fn nameAt(source: []const u8, offset: usize) -> []const u8 {
-        var end = offset
-        while end < source.length && (source[end] == 95 || (source[end] >= 48 && source[end] <= 57) || (source[end] >= 65 && source[end] <= 90) || (source[end] >= 97 && source[end] <= 122)) { end += 1 }
-        if offset >= source.length { return "" }
-        return source[offset..end]
+    // The returned values that lead into the frame of the function that
+    // returns them (ir/frame_returns.mlx), MLX-E6011 at each; how many. (A
+    // generic function's is said once, however many instances have it.)
+    fn framesReturned(ir: *lir.Lir, loader: *modules.Loader, type_store: *types.Store, allocator: modules.Allocator) -> usize {
+        var found = vector.Vector.init(allocator, @sizeOf(frame_returns.Found), @alignOf(frame_returns.Found), 16)
+        frame_returns.find(ir, type_store, &found)
+        var said: usize = 0
+        var at: usize = 0
+        while at < found.length {
+            const place = lir.sourceOf(ir, Self.frameFound(&found, at).*.at)
+            var again = place == lir.NONE
+            var before: usize = 0
+            while before < at && !again {
+                again = lir.sourceOf(ir, Self.frameFound(&found, before).*.at) == place
+                before += 1
+            }
+            if !again {
+                Self.sayFrame(ir, loader, Self.frameFound(&found, at), place)
+                said += 1
+            }
+            at += 1
+        }
+        return said
+    }
+
+    fn frameFound(found: *vector.Vector, index: usize) -> *frame_returns.Found {
+        unsafe { return @ptrCast(*frame_returns.Found, vector.Vector.at(found.*, index)) }
+    }
+
+    fn sayFrame(ir: *lir.Lir, loader: *modules.Loader, one: *frame_returns.Found, place: usize) -> void {
+        const path = modules.modulePath(loader, place >> 32)
+        const source = modules.moduleSource(loader, place >> 32)
+        const start = place & 4294967295
+        var words: [240]u8 = undefined
+        var length: usize = 0
+        const local = lir.sourceOf(ir, one.*.storage)
+        unsafe {
+            const into = @ptrCast([*]u8, &words)
+            literal_fit.put(into, &length, "what is returned leads to ")
+            const name = if local == lir.NONE { "" } else { diagnostic.nameAt(modules.moduleSource(loader, local >> 32), local & 4294967295) }
+            if one.*.parameter {
+                literal_fit.put(into, &length, "a parameter")
+            } else if frame_returns.isLoops(name) {
+                literal_fit.put(into, &length, "the value of a `for`, a copy of the element")
+            } else if name.length == 0 || name.length > 60 || frame_returns.isStatement(name) {
+                literal_fit.put(into, &length, "a value")
+            } else {
+                literal_fit.put(into, &length, "`")
+                literal_fit.put(into, &length, name)
+                literal_fit.put(into, &length, "`")
+            }
+            literal_fit.put(into, &length, ", which lies in the function's frame and is gone with it")
+        }
+        reporter_module.Reporter.failureAt(diagnostic.Code.frame_returned, diagnostic.Phase.lowering, start, 1, words[0..length], path, source)
+        const of_loop = local != lir.NONE && frame_returns.isLoops(diagnostic.nameAt(modules.moduleSource(loader, local >> 32), local & 4294967295))
+        const way = if of_loop { "take the element's address by its index (`&items[index]`)" } else if lir.getInst(ir, one.*.storage).typeId == lir.NONE || one.*.parameter { "return the value itself, or write it to a place the caller gives" } else { "return a view of what the `const` was copied from, or copy it into a `var`" }
+        const helped = diagnostic.render(diagnostic.help(diagnostic.Phase.lowering, start, start + 1, way), path, source)
+    }
+
+    // The rules of a program that runs tasks (thread_report.mlx): how many
+    // places break one, each of which is said. In every other program the
+    // tests of the tags of its unions are taken out: it is made as it was.
+    // `listing`: for --report=threads. `every`: for --report=threads-all,
+    // which keeps the functions nothing calls.
+    fn checkThreads(ir: *lir.Lir, loader: *modules.Loader, type_store: *types.Store, symbol_store: *symbols.Store, listing: bool, every: bool, allocator: modules.Allocator) -> usize {
+        var runs = false
+        if every { Self.enterEverything(ir) }
+        // (With `every` each function stands for a task's body, and is
+        // asked what it shares: not how it waits.)
+        const waits = !every && wait_report.asked(ir, loader)
+        if !every && (waits || lir.threadEntryCount(ir) != 0) { const removed = function_dce.run(ir, allocator) }
+        if lir.threadEntryCount(ir) != 0 {
+            const checked = thread_report.check(ir, type_store, symbol_store, loader, listing, allocator)
+            if checked.1 != 0 { return checked.1 }
+            runs = checked.0
+        }
+        if waits {
+            const broken = wait_report.check(ir, type_store, symbol_store, loader, allocator)
+            if broken != 0 { return broken }
+        }
+        if !runs { lir.dropTagChecks(ir) }
+        return 0
+    }
+
+    // Every function of the program's modules as the body of a task, for
+    // --report=threads-all: what a library's functions would be refused
+    // for if a task called them.
+    fn enterEverything(ir: *lir.Lir) -> void {
+        var at: usize = 0
+        while at < lir.symbolCount(ir) {
+            const symbol = lir.getSymbol(ir, at)
+            if symbol.flags != lir.SYMBOL_IMPORT && symbol.sourceModule != lir.NONE {
+                const entry = lir.ThreadEntry.{ .kind = lir.ENTRY_TASK, .thread = false, .symbol = at, .typeId = 0, .source = (symbol.sourceModule << 32) | symbol.sourceOffset, .scope = lir.NONE, .capturePointer = "".pointer, .captureLength = 0, .byReference = false }
+                lir.addThreadEntry(ir, &entry)
+            }
+            at += 1
+        }
     }
 
     // The marked arguments the thread check refuses, MLX-E6007 at each in
@@ -1013,7 +1181,7 @@ pub const Pipeline = struct {
                 var callee: []const u8 = ""
                 if mark.*.callee != lir.NONE && mark.*.callee < lir.symbolCount(ir) {
                     const symbol = lir.getSymbol(ir, mark.*.callee)
-                    if symbol.sourceModule != lir.NONE { callee = Self.nameAt(modules.moduleSource(loader, symbol.sourceModule), symbol.sourceOffset) }
+                    if symbol.sourceModule != lir.NONE { callee = diagnostic.nameAt(modules.moduleSource(loader, symbol.sourceModule), symbol.sourceOffset) }
                 }
                 var variable: []const u8 = ""
                 unsafe {
@@ -1028,7 +1196,7 @@ pub const Pipeline = struct {
                     }
                     var path: []const u8 = ""
                     var line: usize = 0
-                    if where.kind == thread_check.PLACE_ASSEMBLY { variable = Self.nameAt(modules.moduleSource(loader, where.source >> 32), where.source & 4294967295) }
+                    if where.kind == thread_check.PLACE_ASSEMBLY { variable = diagnostic.nameAt(modules.moduleSource(loader, where.source >> 32), where.source & 4294967295) }
                     if where.source != lir.NONE {
                         path = modules.modulePath(loader, where.source >> 32)
                         line = diagnostic.locate(modules.moduleSource(loader, where.source >> 32), where.source & 4294967295).0
@@ -1286,7 +1454,7 @@ pub const Pipeline = struct {
             index += 1
         }
         if options.shared {
-            const naming = elf64_dynamic.Naming.{ .sonamePointer = options.sonamePointer, .sonameLength = options.sonameLength, .versionPointer = options.symbolVersionPointer, .versionLength = options.symbolVersionLength, .entryPointer = options.entryPointer, .entryLength = options.entryLength, .initPointer = options.initPointer, .initLength = options.initLength, .interpreterPointer = options.initPointer, .interpreterLength = 0, .runpathPointer = options.initPointer, .runpathLength = 0, .buildId = false }
+            const naming = elf64_dynamic.Naming.{ .sonamePointer = options.sonamePointer, .sonameLength = options.sonameLength, .versionPointer = options.symbolVersionPointer, .versionLength = options.symbolVersionLength, .entryPointer = options.entryPointer, .entryLength = options.entryLength, .initPointer = options.initPointer, .initLength = options.initLength, .interpreterPointer = options.initPointer, .interpreterLength = 0, .runpathPointer = options.initPointer, .runpathLength = 0, .buildId = false, .constantSize = 0, .constantAlignment = 1 }
             unsafe { return elf64_dynamic.writeSharedObject(allocator, encoder, @ptrCast([*]const [*]const u8, needed), count, naming, options.outputPointer) }
         }
         unsafe { return elf64_dynamic.writeExecutable(allocator, encoder, @ptrCast([*]const [*]const u8, needed), count, options.outputPointer) }
@@ -1464,6 +1632,7 @@ pub const Pipeline = struct {
         }
         lower.generateGlobalInitializers(builder, has_start)
         lower.generateGenericInstances(builder)
+        lower.settleClasses(builder)
     }
 
     fn traceLir(reporter: *reporter_module.Reporter, builder: *lower.LirBuilder, ir: *lir.Lir) -> void {
@@ -1500,6 +1669,24 @@ pub const Pipeline = struct {
 
     fn reportUnresolved(reporter: *reporter_module.Reporter, encoder: *encoder_module.Encoder) -> void {
         reporter_module.Reporter.unresolvedSymbol(reporter, encoder_module.unresolvedFixupPointer(encoder), encoder_module.unresolvedFixupLength(encoder))
+    }
+
+    // What the fast back end made and refused, and its dumps. False: one
+    // of its checks failed, the program is not written.
+    fn fastEnds(fast: *fx_seam.Seam, reporter: *reporter_module.Reporter) -> bool {
+        reporter_module.Reporter.metric(reporter, "fx: functions seen", fx_seam.statistic(fast, fx_driver.ST_SEEN))
+        reporter_module.Reporter.metric(reporter, "fx: functions taken", fx_seam.statistic(fast, fx_driver.ST_TAKEN))
+        reporter_module.Reporter.metric(reporter, "fx: functions not offered", fast.*.kept)
+        reporter_module.Reporter.metric(reporter, "fx: instructions seen", fx_seam.statistic(fast, fx_driver.ST_LIR_SEEN))
+        reporter_module.Reporter.metric(reporter, "fx: instructions of the functions taken", fx_seam.statistic(fast, fx_driver.ST_LIR_TAKEN))
+        const log = fx_seam.log(fast)
+        if log.length != 0 { io.writeAll(io.stderr(), log) }
+        if !fast.*.failed { return true }
+        io.writeAll(io.stderr(), fx_seam.message(fast))
+        io.writeAll(io.stderr(), "\n")
+        reporter_module.Reporter.failure(diagnostic.Code.unsupported_instruction_lowering, diagnostic.Phase.codegen, "internal: the fast back end made a wrong function (MLX_FX=0 compiles without it)")
+        reporter_module.Reporter.failActiveStep(reporter, 1)
+        return false
     }
 
     fn deinitBackend(codegen: *codegen_module.Codegen, encoder: *encoder_module.Encoder, builder: *lower.LirBuilder, ir: *lir.Lir) -> void {

@@ -50,6 +50,19 @@ pub fn main() -> u8 {
 }
 '''
 
+BLOCKS = '''const shapes = @import("../lib/shapes.mlx")
+
+fn each(comptime T: type, items: []const T, body: @Block(fn(*const T) -> void)) -> void {
+    for *item in items { body(item) }
+}
+
+pub fn width(points: []const shapes.Point) -> i32 {
+    var total: i32 = 0
+    each(points) |corner| { total += corner.*.x }
+    return total
+}
+'''
+
 
 class Client:
     def __init__(self, root):
@@ -138,6 +151,8 @@ shapes_path = os.path.join(root, 'lib', 'shapes.mlx')
 main_path = os.path.join(root, 'app', 'main.mlx')
 open(shapes_path, 'w').write(SHAPES)
 open(main_path, 'w').write(MAIN)
+blocks_path = os.path.join(root, 'app', 'blocks.mlx')
+open(blocks_path, 'w').write(BLOCKS)
 shapes_uri = 'file://' + shapes_path
 main_uri = 'file://' + main_path
 # A crash the desktop programs kept (std/src/crash.mlx):
@@ -219,6 +234,21 @@ try:
         tokens.append((line, column, data[at + 2], data[at + 3]))
     kinds = {(line, column): kind for line, column, width, kind in tokens}
     check('semantic tokens: keyword, namespace, function, parameter, property', kinds.get((0, 0)) == 15 and kinds.get((0, 6)) == 0 and kinds.get((2, 3)) == 12 and kinds.get((2, 11)) == 7 and kinds.get((3, 37)) == 9, tokens[:12])
+
+    # A block literal: its parameter is a name of its own, of the type the
+    # call gives it, and what stands in its body is the function's around it.
+    blocks_uri = 'file://' + blocks_path
+    blocks = {'uri': blocks_uri}
+    client.notify('textDocument/didOpen', {'textDocument': {'uri': blocks_uri, 'languageId': 'mlx', 'version': 1, 'text': BLOCKS}})
+    answer = client.request('textDocument/definition', {'textDocument': blocks, 'position': position(BLOCKS, 'corner.*.x', 9)})['result']
+    check('definition of a field of a block\'s parameter, whose type the call leaves out', answer and answer['uri'] == shapes_uri and answer['range']['start'] == position(SHAPES, 'x: i32'), answer)
+    answer = client.request('textDocument/definition', {'textDocument': blocks, 'position': position(BLOCKS, 'corner.*.x', 1)})['result']
+    check('definition of a block\'s parameter', answer and answer['uri'] == blocks_uri and answer['range']['start'] == position(BLOCKS, 'corner|'), answer)
+    answer = client.request('textDocument/rename', {'textDocument': blocks, 'position': position(BLOCKS, 'total: i32', 1), 'newName': 'sum'})['result']
+    edits = answer['changes'].get(blocks_uri, []) if answer else []
+    check('rename of a local a block captures', len(edits) == 3, answer)
+    listed = client.diagnostics(blocks_uri)
+    check('diagnostics: none for a file with a block', listed == [], listed)
 
     # What the code map knows: in hover, code lens and diagnostics.
     answer = client.request('textDocument/hover', {'textDocument': main, 'position': position(MAIN, 'shapes.add', 8)})['result']

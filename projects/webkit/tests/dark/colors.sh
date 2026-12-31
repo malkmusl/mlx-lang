@@ -43,7 +43,7 @@ port=projects/webkit/port/platform/graphics/mlx
 ln -sfn "$repo_root/$source/include" "$work/skia"
 constant() { sed -n "s/^\\(pub \\)\\{0,1\\}const $1: \\[\\]const u8 = \"\\(.*\\)\"\$/\\2/p" projects/webkit/skia.mlx; }
 read -ra flags <<< "$(constant DEFINES) $(constant PORTABLE)"
-flags+=("-DSK_USER_CONFIG_HEADER=<WebKitSkiaConfig.h>" -std=c++23 -O2 "-I$source" "-I$work" "-I$out/include/mlx-freetype" "-I$out/include/mlx-zlib" -Iprojects/webkit/tests/skia "-I$port")
+flags+=("-DSK_USER_CONFIG_HEADER=<WebKitSkiaConfig.h>" -std=c++23 -O2 "-I$source" "-I$work" "-I$out/include/mlx-freetype" "-I$out/include/mlx-zlib" -Iprojects/webkit/tests/skia "-I$port" "-I$out/webkit/mlx/generated")
 
 compile() { # SOURCE: its object, made anew when the source or a header of the rules is newer
     local object
@@ -53,7 +53,7 @@ compile() { # SOURCE: its object, made anew when the source or a header of the r
     fi
 }
 libraries=()
-for name in freetype harfbuzz z png16 jpeg webp vulkan; do libraries+=("$out/lib/libmlx$name.so"); done
+for name in freetype harfbuzz z png16 jpeg webp vulkan pixels; do libraries+=("$out/lib/libmlx$name.so"); done
 link() { # PROGRAM OBJECT...
     "$out/bin/mlx-cc" -o "$work/$1" "${@:2}" "$skia" "${libraries[@]}" "-Wl,-rpath,$out/lib" "$out/lib/libmlxcpp.a" -lm
 }

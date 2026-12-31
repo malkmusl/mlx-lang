@@ -1,0 +1,811 @@
+// gvn: value numbering with memory (design 4.3).
+//
+// One walk over the dominator tree with a table of the values made so
+// far on the way down (a scope per block, undone on the way up). A pure
+// node equal to one that dominates it (the operation, its type and
+// flags, its operands) is that one. A division equal to a dominating
+// one is that one too: where the first did not trap, the second would
+// not have. So for Mlx's checked sums, differences and products, and a
+// plain one is the checked one above it (never the other way round).
+//
+// Memory. For each of up to SLOTS alias classes (the world, the constant
+// data, the 13 objects the loads name first, every other object
+// together) a forward pass over the blocks finds the *version* at each
+// place: the node that last may have written the class on every way
+// there, or, where the ways disagree, a marker of the block they meet
+// at. A loop's header takes its own marker unless nothing in the loop
+// writes the class; a join with a way not yet seen always does, so
+// irreducible graphs are right (C26). A load is numbered by its address
+// (base, index, scale, displacement, width, sign) and the version it
+// reads; an equal load that dominates it has the same value, and a
+// store of the same address and width that *is* the version gives the
+// stored value, extended as the load extends. The version a load reads
+// is found by looking through at most LOOK writers of its class that
+// write one place only (`leaves`) and are surely apart from it (one base
+// and index, disjoint constant ranges, or alias.apart): each such writer
+// remembers the version before it.
+//
+// Why a hit is right: both nodes read the version V, and the first
+// dominates the second. A writer between them on some way would be V
+// itself run again (the last writer before the second is V); then the
+// first dominates V, but V runs before the first on every way to it,
+// which cannot both be.
+//
+// A load through a chosen address, load (select c, p, q), where both
+// p's and q's bytes are known at the load, is the select of the two
+// values (`loadOfEither`; of floats only where Config.floatChoice says
+// that the back end can choose between the sides of a compare).
+//
+// Two phis of one block that hold the same value on every way in are one
+// (`alike`), a counter and its copy that goes round beside it included:
+// taken for the same, everything they are made of is the same again.
+//
+// A phi of the same operation of the ways of another phi of the block
+// (the number and the shifted flag of one word, taken apart on every way)
+// is that operation of the other phi (`factor`).
+//
+// Never numbered: atomics, calls, anything ordered. A fence, a barrier
+// and a load with an ordering above relaxed are writers of every class
+// (C13), so nothing is numbered across them. Lifetime marks write the
+// classes alias.mayWrite says.
+const ir = @import("../ir.mlx")
+const ops = @import("../ops.mlx")
+const cfg = @import("../cfg.mlx")
+const alias = @import("../alias.mlx")
+
+const NONE32: u32 = 0xFFFFFFFF
+const SLOTS: u32 = 16
+const OTHER: u32 = 15
+const LOOK: u32 = 32
+// Phis of a block compared with each other, and pairs of values one
+// comparison may come to.
+const PHIS: u32 = 40
+const PAIRS: u32 = 12
+const MARKER: u32 = 0x80000000
+
+// A table entry: the node that stands for a key; for a load or a store
+// the version its value belongs to, and the value itself.
+const Entry = struct {
+    hash: u32
+    node: u32
+    value: u32
+    version: u32
+    next: u32
+    bucket: u32
+}
+
+const Gvn = struct {
+    f: *ir.Func
+    buckets: [*]u32
+    bucketMask: u32
+    entries: [*]Entry
+    entryCount: u32
+    entryCap: u32
+    // The class each slot stands for (2 and up: an object's class).
+    classes: [SLOTS]u32
+    slotCount: u32
+    // Per block and slot: the version at its start.
+    starts: [*]u32
+    // Per node (those of the function when the pass began): the version
+    // of its own class just before a store.
+    priors: [*]u32
+    // Per node: the slots it may write, found once.
+    writes: [*]u16
+    nodeLimit: u32
+    current: [SLOTS]u32
+    // The pairs of values the comparison in hand takes for the same.
+    pairs: [PAIRS * 2]u32
+    pairCount: u32
+    changes: u32
+}
+
+fn words(f: *ir.Func, count: usize) -> [*]u32 {
+    var result: [*]u32 = undefined
+    unsafe { result = @ptrCast([*]u32, ir.alloc(f.*.session, (count + 1) * 4, 4)) }
+    return result
+}
+
+inline fn mix(h: u32, value: u32) -> u32 {
+    var x = (h ^ value) *% 0x9E3779B1
+    x = x ^ (x >> 15)
+    return x *% 0x85EBCA77
+}
+
+fn slotOf(g: *Gvn, cls: u32) -> u32 {
+    if cls < 2 { return cls }
+    var k: u32 = 2
+    while k < g.*.slotCount {
+        if g.*.classes[k] == cls { return k }
+        k += 1
+    }
+    return OTHER
+}
+
+// The slots node id may write (a bit each).
+fn writesOf(g: *Gvn, id: u32) -> u16 {
+    const f = g.*.f
+    const n = &f.*.nodes[id]
+    const effects = ops.effects(ir.opInfo(f, n.*.op))
+    if n.*.op == ops.ALOAD {
+        // An acquiring load orders what comes after it: nothing read
+        // before it stands for a read after it.
+        if (f.*.mems[n.*.aux].flags >> ir.M_ORDER_SHIFT) > 1 { return 0xFFFF }
+        return 0
+    }
+    if n.*.op == ops.MREAD && n.*.a == ops.MR_CYCLES { return 0xFFFF }
+    if effects & ops.E_WRITE == 0 || (n.*.op == ops.CALL && f.*.calls[n.*.aux].effects == ops.E_READ) { return 0 }
+    if n.*.op == ops.FENCE || n.*.op == ops.BARRIER { return 0xFFFF }
+    var mask: u16 = @intCast(u16, 1) << @intCast(u4, OTHER)
+    var k: u32 = 0
+    while k < g.*.slotCount {
+        if alias.mayWrite(f, id, g.*.classes[k]) { mask |= @intCast(u16, 1) << @intCast(u4, k) }
+        k += 1
+    }
+    return mask
+}
+
+// The loads' classes get the slots, first come first served.
+fn chooseSlots(g: *Gvn) -> void {
+    const f = g.*.f
+    g.*.classes[0] = ir.CLS_WORLD
+    g.*.classes[1] = ir.CLS_CONST
+    g.*.slotCount = 2
+    var b: u32 = 0
+    while b < f.*.blockCount && g.*.slotCount < OTHER {
+        if f.*.blocks[b].flags & ir.B_DEAD == 0 {
+            var at = f.*.blocks[b].first
+            while at != NONE32 && g.*.slotCount < OTHER {
+                if f.*.nodes[at].op == ops.LOAD {
+                    const cls = alias.classOf(f, at)
+                    if cls >= 2 && slotOf(g, cls) == OTHER {
+                        g.*.classes[g.*.slotCount] = cls
+                        g.*.slotCount += 1
+                    }
+                }
+                at = f.*.nodes[at].next
+            }
+        }
+        b += 1
+    }
+}
+
+// The version of every slot at every block's start, and each store's
+// version before it.
+fn versions(g: *Gvn) -> void {
+    const f = g.*.f
+    const forest = cfg.loops(f)
+    const reducible = f.*.flags & ir.F_IRREDUCIBLE == 0
+    // What each loop writes (with its inner loops).
+    var written: [*]u16 = undefined
+    unsafe { written = @ptrCast([*]u16, ir.alloc(f.*.session, (@intCast(usize, forest.*.count) + 1) * 2, 2)) }
+    var k: u32 = 0
+    while k < f.*.rpoCount {
+        const b = f.*.rpoOrder[k]
+        var mask: u16 = 0
+        var at = f.*.blocks[b].first
+        while at != NONE32 {
+            const w = writesOf(g, at)
+            g.*.writes[at] = w
+            mask |= w
+            at = f.*.nodes[at].next
+        }
+        var l = f.*.blocks[b].loop
+        while l != NONE32 && mask != 0 {
+            written[l] |= mask
+            l = forest.*.parent[l]
+        }
+        k += 1
+    }
+    const ends = words(f, @intCast(usize, f.*.blockCount) * @intCast(usize, SLOTS))
+    k = 0
+    while k < f.*.rpoCount {
+        const b = f.*.rpoOrder[k]
+        const blk = &f.*.blocks[b]
+        var slot: u32 = 0
+        while slot < SLOTS {
+            var version: u32 = NONE32
+            var own = blk.*.predCount == 0
+            var p: u32 = 0
+            while p < blk.*.predCount && !own {
+                const from = ir.predBlock(f, b, p)
+                const from_rpo = f.*.blocks[from].rpo
+                p += 1
+                if from_rpo == NONE32 { continue }
+                if from_rpo >= k {
+                    // A way not seen yet. A loop that writes nothing of
+                    // the class brings back what it was given.
+                    const quiet = reducible && blk.*.flags & ir.B_LOOP_HEAD != 0 && blk.*.loop != NONE32 && written[blk.*.loop] & (@intCast(u16, 1) << @intCast(u4, slot)) == 0 && cfg.dominates(f, b, from)
+                    if !quiet { own = true }
+                    continue
+                }
+                const v = ends[from * SLOTS + slot]
+                if version == NONE32 { version = v } else if version != v { own = true }
+            }
+            if own || version == NONE32 { version = MARKER | (b * SLOTS + slot) }
+            g.*.starts[b * SLOTS + slot] = version
+            ends[b * SLOTS + slot] = version
+            slot += 1
+        }
+        var at = blk.*.first
+        while at != NONE32 {
+            const w = g.*.writes[at]
+            if w != 0 {
+                if leaves(f.*.nodes[at].op) { g.*.priors[at] = ends[b * SLOTS + slotOf(g, alias.classOf(f, at))] }
+                slot = 0
+                while slot < SLOTS {
+                    if w & (@intCast(u16, 1) << @intCast(u4, slot)) != 0 { ends[b * SLOTS + slot] = at }
+                    slot += 1
+                }
+            }
+            at = f.*.nodes[at].next
+        }
+        k += 1
+    }
+}
+
+fn insert(g: *Gvn, hash: u32, node: u32, value: u32, version: u32) -> void {
+    if g.*.entryCount == g.*.entryCap { return }
+    const e = &g.*.entries[g.*.entryCount]
+    const bucket = hash & g.*.bucketMask
+    e.*.hash = hash
+    e.*.node = node
+    e.*.value = value
+    e.*.version = version
+    e.*.bucket = bucket
+    e.*.next = g.*.buckets[bucket]
+    g.*.buckets[bucket] = g.*.entryCount
+    g.*.entryCount += 1
+}
+
+// The entries made since `mark` leave the table (last made first).
+fn undo(g: *Gvn, mark: u32) -> void {
+    while g.*.entryCount > mark {
+        g.*.entryCount -= 1
+        const e = &g.*.entries[g.*.entryCount]
+        g.*.buckets[e.*.bucket] = e.*.next
+    }
+}
+
+fn pureHash(f: *ir.Func, id: u32, division: bool) -> u32 {
+    const n = &f.*.nodes[id]
+    const op = plainOp(n.*.op)
+    var h = mix(0x51ED270B, @intCast(u32, op))
+    h = mix(h, @intCast(u32, n.*.ty))
+    if !division && op != ops.ADD && op != ops.SUB && op != ops.MUL { h = mix(h, @intCast(u32, n.*.flags)) }
+    h = mix(h, n.*.a)
+    h = mix(h, n.*.b)
+    if n.*.op == ops.VCONST { h = mix(h, n.*.aux) }
+    return mix(h, n.*.c)
+}
+
+// Whether the node is numbered by its operation and operands alone.
+fn isPure(f: *ir.Func, id: u32) -> bool {
+    const n = &f.*.nodes[id]
+    const op = n.*.op
+    const info = ir.opInfo(f, op)
+    if ops.effects(info) != 0 || ops.auxKind(info) != ops.AUX_NONE { return false }
+    if op == ops.PARAM || op == ops.FWD || n.*.ty == ops.T_NONE { return false }
+    return true
+}
+
+// The operation without its check.
+fn plainOp(op: u16) -> u16 {
+    if op == ops.ADDT { return ops.ADD }
+    if op == ops.SUBT { return ops.SUB }
+    if op == ops.MULT { return ops.MUL }
+    return op
+}
+
+fn isDivision(op: u16) -> bool { return op == ops.SDIV || op == ops.SREM || op == ops.UDIV || op == ops.UREM }
+
+fn memHash(f: *ir.Func, id: u32, version: u32) -> u32 {
+    const n = &f.*.nodes[id]
+    const m = &f.*.mems[n.*.aux]
+    var h = mix(0x2545F491, n.*.a)
+    h = mix(h, n.*.b)
+    h = mix(h, @bitCast(u32, m.*.disp))
+    h = mix(h, (@intCast(u32, m.*.scale) << 8) | @intCast(u32, m.*.bytes))
+    return mix(h, version)
+}
+
+fn sameAddress(f: *ir.Func, x: u32, y: u32) -> bool {
+    const nx = &f.*.nodes[x]
+    const ny = &f.*.nodes[y]
+    const mx = &f.*.mems[nx.*.aux]
+    const my = &f.*.mems[ny.*.aux]
+    if ir.resolve(f, nx.*.a) != ir.resolve(f, ny.*.a) || ir.resolve(f, nx.*.b) != ir.resolve(f, ny.*.b) { return false }
+    if mx.*.disp != my.*.disp || mx.*.bytes != my.*.bytes { return false }
+    return nx.*.b == NONE32 || mx.*.scale == my.*.scale
+}
+
+// The writers that write one place only, which a load of another looks
+// through (the marks of an object's life write the object).
+fn leaves(op: u16) -> bool { return op == ops.STORE || op == ops.MEMZERO || op == ops.MEMCPY || op == ops.OBJLIVE || op == ops.OBJDEAD }
+
+// Whether the load and the store surely touch no common byte: one base
+// and index, constant ranges that do not meet; or what alias.mlx knows.
+fn surelyApart(f: *ir.Func, load: u32, store: u32) -> bool {
+    if f.*.nodes[store].op != ops.STORE { return alias.apart(f, load, store) }
+    const nl = &f.*.nodes[load]
+    const ns = &f.*.nodes[store]
+    const ml = &f.*.mems[nl.*.aux]
+    const ms = &f.*.mems[ns.*.aux]
+    if ir.resolve(f, nl.*.a) == ir.resolve(f, ns.*.a) && ir.resolve(f, nl.*.b) == ir.resolve(f, ns.*.b) && (nl.*.b == NONE32 || ml.*.scale == ms.*.scale) {
+        const lo_l = @intCast(i64, ml.*.disp)
+        const lo_s = @intCast(i64, ms.*.disp)
+        if lo_l + @intCast(i64, ml.*.bytes) <= lo_s || lo_s + @intCast(i64, ms.*.bytes) <= lo_l { return true }
+        return false
+    }
+    return alias.apart(f, load, store)
+}
+
+// The version the load reads: the slot's, looked through the stores
+// that are apart from it.
+fn versionFor(g: *Gvn, load: u32, cls: u32, slot: u32) -> u32 {
+    const f = g.*.f
+    var version = g.*.current[slot]
+    var steps: u32 = 0
+    while steps < LOOK && version & MARKER == 0 && version < g.*.nodeLimit {
+        if !leaves(f.*.nodes[version].op) || alias.classOf(f, version) != cls || !surelyApart(f, load, version) { break }
+        version = g.*.priors[version]
+        steps += 1
+    }
+    return version
+}
+
+fn pay(g: *Gvn) -> bool {
+    const s = g.*.f.*.session
+    if s.*.fuel == 0 { return false }
+    s.*.fuel -= 1
+    g.*.changes += 1
+    return true
+}
+
+// The bytes a load with this address and width would read here, when
+// they are known: a load of them is made in front of `id` and numbered;
+// it stays where it reads a frame object's own bytes, which may always
+// be read. NONE32 (and nothing left of it): neither.
+fn valueAt(g: *Gvn, id: u32, address: u32, disp: i64) -> u32 {
+    const f = g.*.f
+    var base = address
+    var offset = disp
+    var steps: u32 = 0
+    while f.*.nodes[base].op == ops.ADD && steps < 16 {
+        const right = ir.resolve(f, f.*.nodes[base].b)
+        if f.*.nodes[right].op != ops.CONST || f.*.nodes[right].ty != ops.T_I64 { break }
+        offset = offset +% @bitCast(i64, ir.constBits(f, right))
+        base = ir.resolve(f, f.*.nodes[base].a)
+        steps += 1
+    }
+    if offset < -0x7FFFFFFF || offset > 0x7FFFFFFF { return NONE32 }
+    const old = f.*.mems[f.*.nodes[id].aux]
+    const mem = ir.addMem(f, @intCast(i32, offset), old.scale, old.bytes, old.flags, old.cls)
+    f.*.currentSource = f.*.sources[id]
+    const load = ir.add(f, f.*.nodes[id].block, id, ops.LOAD, f.*.nodes[id].ty, base, NONE32, NONE32)
+    f.*.nodes[load].aux = mem
+    const mark = g.*.entryCount
+    visitLoad(g, load, false)
+    if f.*.nodes[load].op == ops.FWD { return ir.resolve(f, load) }
+    var place: alias.Place = undefined
+    if alias.placeOf(f, load, false, &place) && alias.inside(f, &place) { return load }
+    undo(g, mark)
+    ir.unlink(f, load)
+    return NONE32
+}
+
+// Whether select c, a, b of floats is the smaller or the greater of the
+// two sides of the compare c.
+pub fn choosesSide(f: *ir.Func, cond: u32, a: u32, b: u32) -> bool {
+    const c = &f.*.nodes[cond]
+    if c.*.op != ops.FCMP || (c.*.flags != ops.P_LT && c.*.flags != ops.P_GT) { return false }
+    const left = ir.resolve(f, c.*.a)
+    const right = ir.resolve(f, c.*.b)
+    return (left == a && right == b) || (left == b && right == a)
+}
+
+// load (select c, p, q), where the bytes at p and at q are both known
+// here (std::max returns one of its two arguments' addresses after it
+// has read both) or lie in a frame object (which comes apart once
+// nothing chooses its address): the select takes the values. True: done.
+fn loadOfEither(g: *Gvn, id: u32) -> bool {
+    const f = g.*.f
+    if f.*.nodes[id].b != NONE32 { return false }
+    var at = ir.resolve(f, f.*.nodes[id].a)
+    var disp = @intCast(i64, f.*.mems[f.*.nodes[id].aux].disp)
+    if f.*.nodes[at].op == ops.ADD {
+        const right = ir.resolve(f, f.*.nodes[at].b)
+        if f.*.nodes[right].op != ops.CONST { return false }
+        disp = disp +% @bitCast(i64, ir.constBits(f, right))
+        at = ir.resolve(f, f.*.nodes[at].a)
+    }
+    if f.*.nodes[at].op != ops.SELECT || g.*.f.*.session.*.fuel == 0 { return false }
+    const ty = f.*.nodes[id].ty
+    const cond = ir.resolve(f, f.*.nodes[at].a)
+    if ty != ops.T_I64 {
+        // (A float: only what the back end has an instruction for.)
+        if !ops.isFloat(ty) || !f.*.session.*.config.floatChoice || f.*.nodes[cond].op != ops.FCMP { return false }
+    }
+    const yes = valueAt(g, id, ir.resolve(f, f.*.nodes[at].b), disp)
+    if yes == NONE32 { return false }
+    const no = valueAt(g, id, ir.resolve(f, f.*.nodes[at].c), disp)
+    if no == NONE32 { return false }
+    if ty != ops.T_I64 && !choosesSide(f, cond, yes, no) { return false }
+    if !pay(g) { return false }
+    f.*.currentSource = f.*.sources[id]
+    const chosen = ir.add(f, f.*.nodes[id].block, id, ops.SELECT, ty, cond, yes, no)
+    // (Numbered as well: a second load through the address is this one.)
+    visit(g, chosen)
+    ir.forward(f, id, chosen)
+    return true
+}
+
+// The operation that extends a value as a load of `bytes` bytes does (0:
+// there is none).
+pub fn extension(bytes: u8, signed: bool) -> u16 {
+    if bytes == 1 { return if signed { ops.SEXT8 } else { ops.ZEXT8 } }
+    if bytes == 2 { return if signed { ops.SEXT16 } else { ops.ZEXT16 } }
+    if bytes == 4 { return if signed { ops.SEXT32 } else { ops.ZEXT32 } }
+    return 0
+}
+
+fn visitLoad(g: *Gvn, id: u32, either: bool) -> void {
+    const f = g.*.f
+    const n = &f.*.nodes[id]
+    const m = &f.*.mems[n.*.aux]
+    const cls = alias.classOf(f, id)
+    const version = versionFor(g, id, cls, slotOf(g, cls))
+    const hash = memHash(f, id, version)
+    var at = g.*.buckets[hash & g.*.bucketMask]
+    while at != NONE32 {
+        const e = &g.*.entries[at]
+        at = e.*.next
+        if e.*.hash != hash || e.*.version != version || !sameAddress(f, id, e.*.node) { continue }
+        const other = &f.*.nodes[e.*.node]
+        if alias.classOf(f, e.*.node) != cls { continue }
+        if other.*.op == ops.LOAD {
+            // The same bytes read the same way, or with the other sign:
+            // that is the first load extended again.
+            if other.*.ty != n.*.ty { continue }
+            const signs = (f.*.mems[other.*.aux].flags ^ m.*.flags) & ir.M_SIGNED != 0
+            if signs && (n.*.ty != ops.T_I64 || (m.*.bytes < 8 && extension(m.*.bytes, m.*.flags & ir.M_SIGNED != 0) == 0)) { continue }
+            if !pay(g) { return }
+            var same = e.*.node
+            if signs && m.*.bytes < 8 {
+                f.*.currentSource = f.*.sources[id]
+                same = ir.add(f, f.*.nodes[id].block, id, extension(m.*.bytes, m.*.flags & ir.M_SIGNED != 0), ops.T_I64, same, NONE32, NONE32)
+            }
+            ir.forward(f, id, same)
+            return
+        }
+        // A store: its value, as this load would have read it back.
+        const value = ir.resolve(f, e.*.value)
+        const vt = f.*.nodes[value].ty
+        if vt != n.*.ty { continue }
+        if vt == ops.T_I64 && m.*.bytes < 8 {
+            const op = extension(m.*.bytes, m.*.flags & ir.M_SIGNED != 0)
+            if op == 0 { continue }
+            if !pay(g) { return }
+            f.*.currentSource = f.*.sources[id]
+            const extended = ir.add(f, f.*.nodes[id].block, id, op, ops.T_I64, value, NONE32, NONE32)
+            ir.forward(f, id, extended)
+            return
+        }
+        if (vt == ops.T_I64 || vt == ops.T_F64) && m.*.bytes != 8 { continue }
+        if vt == ops.T_F32 && m.*.bytes != 4 { continue }
+        if vt == ops.T_V128 && m.*.bytes != 16 { continue }
+        if vt != ops.T_I64 && vt != ops.T_F64 && vt != ops.T_F32 && vt != ops.T_V128 { continue }
+        if !pay(g) { return }
+        ir.forward(f, id, value)
+        return
+    }
+    if either && loadOfEither(g, id) { return }
+    insert(g, hash, id, id, version)
+}
+
+fn visit(g: *Gvn, id: u32) -> void {
+    const f = g.*.f
+    const n = &f.*.nodes[id]
+    const op = n.*.op
+    const info = ir.opInfo(f, op)
+    const ka = ops.kindA(info)
+    const kb = ops.kindB(info)
+    const kc = ops.kindC(info)
+    if ka == ops.K_VALUE || ka == ops.K_VALUE_OPT { n.*.a = ir.resolve(f, n.*.a) }
+    if kb == ops.K_VALUE || kb == ops.K_VALUE_OPT { n.*.b = ir.resolve(f, n.*.b) }
+    if kc == ops.K_VALUE || kc == ops.K_VALUE_OPT { n.*.c = ir.resolve(f, n.*.c) }
+    if op == ops.LOAD {
+        visitLoad(g, id, true)
+        return
+    }
+    if id < g.*.nodeLimit && g.*.writes[id] != 0 {
+        const w = g.*.writes[id]
+        var slot: u32 = 0
+        while slot < SLOTS {
+            if w & (@intCast(u16, 1) << @intCast(u4, slot)) != 0 { g.*.current[slot] = id }
+            slot += 1
+        }
+        // A store is the value of a load of its address that reads it.
+        if op == ops.STORE { insert(g, memHash(f, id, id), id, n.*.c, id) }
+        return
+    }
+    const division = isDivision(op)
+    const checked = ops.isCheckedOp(op)
+    if !division && !checked && !isPure(f, id) { return }
+    if checked {
+        if op != ops.SUBT && n.*.a > n.*.b && f.*.nodes[n.*.a].op != ops.CONST && f.*.nodes[n.*.b].op != ops.CONST {
+            const first = n.*.a
+            n.*.a = n.*.b
+            n.*.b = first
+        }
+    } else if op == ops.ADD || op == ops.MUL || op == ops.AND || op == ops.OR || op == ops.XOR {
+        // One order for the operands of an operation that has none (a
+        // constant stays on the right). An addition the importer marked
+        // as an address keeps its base on the left: the exporter writes
+        // it as base and offset, and a frame place as the offset is not
+        // what the old way expects.
+        if n.*.ty == ops.T_I64 && n.*.flags == 0 && n.*.a > n.*.b && f.*.nodes[n.*.a].op != ops.CONST && f.*.nodes[n.*.b].op != ops.CONST {
+            const left = n.*.a
+            n.*.a = n.*.b
+            n.*.b = left
+        }
+    }
+    const hash = pureHash(f, id, division)
+    var at = g.*.buckets[hash & g.*.bucketMask]
+    // (Where an overflow is reported and the program goes on, each place
+    // says its own.)
+    if checked && f.*.session.*.config.reports { at = NONE32 }
+    while at != NONE32 {
+        const e = &g.*.entries[at]
+        at = e.*.next
+        if e.*.hash != hash || e.*.version != NONE32 { continue }
+        const other = &f.*.nodes[e.*.node]
+        if other.*.ty != n.*.ty || other.*.a != n.*.a || other.*.b != n.*.b || other.*.c != n.*.c { continue }
+        // (A checked operation above gave the plain one's value, or the
+        // program is not here. Not the other way round.)
+        if other.*.op != op {
+            if checked || !ops.isCheckedOp(other.*.op) || plainOp(other.*.op) != op { continue }
+        } else if !division && other.*.flags != n.*.flags { continue }
+        if op == ops.VCONST && other.*.aux != n.*.aux { continue }
+        if !pay(g) { return }
+        ir.forward(f, id, e.*.node)
+        return
+    }
+    insert(g, hash, id, id, NONE32)
+}
+
+// x and y must be the same value for the comparison to hold: they are,
+// are taken to be already, or are one more pair to prove.
+fn pairUp(g: *Gvn, was_x: u32, was_y: u32) -> bool {
+    if was_x == was_y { return true }
+    if was_x == NONE32 || was_y == NONE32 { return false }
+    const x = ir.resolve(g.*.f, was_x)
+    const y = ir.resolve(g.*.f, was_y)
+    if x == y { return true }
+    if g.*.f.*.nodes[x].op != g.*.f.*.nodes[y].op { return false }
+    var k: u32 = 0
+    while k < g.*.pairCount {
+        if g.*.pairs[k * 2] == x && g.*.pairs[k * 2 + 1] == y { return true }
+        k += 1
+    }
+    if k == PAIRS { return false }
+    g.*.pairs[k * 2] = x
+    g.*.pairs[k * 2 + 1] = y
+    g.*.pairCount = k + 1
+    return true
+}
+
+// Whether two phis of one block always hold the same value. Every pair
+// taken for the same is made by the same operation of pairs that are,
+// or is two phis of one block with such pairs on every way: then no
+// step of a run can be the first to part them.
+fn alike(g: *Gvn, x: u32, y: u32) -> bool {
+    const f = g.*.f
+    g.*.pairCount = 0
+    if !pairUp(g, x, y) { return false }
+    var at: u32 = 0
+    while at < g.*.pairCount {
+        const p = g.*.pairs[at * 2]
+        const q = g.*.pairs[at * 2 + 1]
+        at += 1
+        const np = &f.*.nodes[p]
+        const nq = &f.*.nodes[q]
+        if np.*.ty != nq.*.ty || np.*.flags != nq.*.flags { return false }
+        if np.*.op == ops.PHI {
+            if np.*.block != nq.*.block { return false }
+            var k: u32 = 0
+            while k < f.*.blocks[np.*.block].predCount {
+                if !pairUp(g, ir.phiArg(f, p, k), ir.phiArg(f, q, k)) { return false }
+                k += 1
+            }
+            continue
+        }
+        if !isPure(f, p) { return false }
+        const info = ir.opInfo(f, np.*.op)
+        const ka = ops.kindA(info)
+        const kb = ops.kindB(info)
+        const kc = ops.kindC(info)
+        if !(if ka == ops.K_VALUE || ka == ops.K_VALUE_OPT { pairUp(g, np.*.a, nq.*.a) } else { np.*.a == nq.*.a }) { return false }
+        if !(if kb == ops.K_VALUE || kb == ops.K_VALUE_OPT { pairUp(g, np.*.b, nq.*.b) } else { np.*.b == nq.*.b }) { return false }
+        if !(if kc == ops.K_VALUE || kc == ops.K_VALUE_OPT { pairUp(g, np.*.c, nq.*.c) } else { np.*.c == nq.*.c }) { return false }
+    }
+    return true
+}
+
+// Phi x of block b, op (y1, c), op (y2, c), ..., where y1, y2, ... are
+// the ways of phi y: op (y, c). (Only constants beside: they stand
+// wherever they are asked for.)
+fn factor(g: *Gvn, b: u32, x: u32) -> bool {
+    const f = g.*.f
+    const ways = f.*.blocks[b].predCount
+    const first = ir.resolve(f, ir.phiArg(f, x, 0))
+    const n = f.*.nodes[first]
+    const info = ir.opInfo(f, n.op)
+    if n.op == ops.PHI || n.op == ops.CONST || !isPure(f, first) || ops.kindA(info) != ops.K_VALUE || ops.kindC(info) != ops.K_NONE { return false }
+    const pair = ops.kindB(info) == ops.K_VALUE
+    if !pair && ops.kindB(info) != ops.K_NONE { return false }
+    const beside = if pair { ir.resolve(f, n.b) } else { NONE32 }
+    if pair && (f.*.nodes[beside].op != ops.CONST || f.*.nodes[beside].ty != ops.T_I64) { return false }
+    var y = f.*.blocks[b].first
+    var i: u32 = 0
+    while y != NONE32 && f.*.nodes[y].op == ops.PHI && i < PHIS {
+        var k: u32 = 0
+        while y != x && k < ways {
+            const m = &f.*.nodes[ir.resolve(f, ir.phiArg(f, x, k))]
+            if m.*.op != n.op || m.*.ty != n.ty || m.*.flags != n.flags || ir.resolve(f, m.*.a) != ir.resolve(f, ir.phiArg(f, y, k)) { break }
+            if pair {
+                const c = ir.resolve(f, m.*.b)
+                if c != beside && (f.*.nodes[c].op != ops.CONST || f.*.nodes[c].ty != ops.T_I64 || ir.constBits(f, c) != ir.constBits(f, beside)) { break }
+            }
+            k += 1
+        }
+        if y != x && k == ways { break }
+        y = f.*.nodes[y].next
+        i += 1
+    }
+    if y == NONE32 || f.*.nodes[y].op != ops.PHI || i == PHIS || !pay(g) { return false }
+    var before = f.*.nodes[x].next
+    while f.*.nodes[before].op == ops.PHI { before = f.*.nodes[before].next }
+    f.*.currentSource = f.*.sources[x]
+    const constant = if pair { ir.constant(f, b, before, ops.T_I64, ir.constBits(f, beside)) } else { NONE32 }
+    const made = ir.add(f, b, before, n.op, n.ty, y, constant, NONE32)
+    f.*.nodes[made].flags = n.flags
+    ir.forward(f, x, made)
+    return true
+}
+
+// The phis of block b that are one.
+fn mergePhis(g: *Gvn, b: u32) -> void {
+    const f = g.*.f
+    var x = f.*.blocks[b].first
+    var i: u32 = 0
+    while x != NONE32 && f.*.nodes[x].op == ops.PHI && i < PHIS {
+        var y = f.*.nodes[x].next
+        var j = i + 1
+        while y != NONE32 && f.*.nodes[y].op == ops.PHI && j < PHIS {
+            const next = f.*.nodes[y].next
+            if alike(g, x, y) {
+                if !pay(g) { return }
+                ir.forward(f, y, x)
+            }
+            y = next
+            j += 1
+        }
+        x = f.*.nodes[x].next
+        i += 1
+    }
+    if i < 2 || f.*.blocks[b].predCount < 2 { return }
+    x = f.*.blocks[b].first
+    i = 0
+    while x != NONE32 && f.*.nodes[x].op == ops.PHI && i < PHIS {
+        const next = f.*.nodes[x].next
+        _ = factor(g, b, x)
+        x = next
+        i += 1
+    }
+}
+
+pub fn run(f: *ir.Func) -> u32 {
+    const s = f.*.session
+    var state: Gvn = undefined
+    const g = &state
+    g.*.f = f
+    g.*.changes = 0
+    g.*.nodeLimit = f.*.nodeCount
+    // (Everything of the graph anew: what an earlier pass left may lie
+    // in memory given back since. No mark and release: the nodes made
+    // here are the function's.)
+    f.*.valid = 0
+    // (A pass since the last look may have made a phi or a select of an
+    // object's address: that object has no class of its own any more.)
+    alias.refresh(f)
+    cfg.dominators(f)
+    const saved_source = f.*.currentSource
+    var size: u32 = 64
+    while size < f.*.nodeCount { size *= 2 }
+    g.*.buckets = words(f, @intCast(usize, size))
+    g.*.bucketMask = size - 1
+    var k: u32 = 0
+    while k < size {
+        g.*.buckets[k] = NONE32
+        k += 1
+    }
+    g.*.entryCap = f.*.nodeCount + 1
+    unsafe {
+        g.*.entries = @ptrCast([*]Entry, ir.alloc(s, @intCast(usize, g.*.entryCap) * @sizeOf(Entry), 4))
+        g.*.writes = @ptrCast([*]u16, ir.alloc(s, (@intCast(usize, f.*.nodeCount) + 1) * 2, 2))
+    }
+    g.*.entryCount = 0
+    g.*.starts = words(f, @intCast(usize, f.*.blockCount) * @intCast(usize, SLOTS))
+    g.*.priors = words(f, @intCast(usize, f.*.nodeCount))
+    chooseSlots(g)
+    versions(g)
+    // The dominator tree's children, each block's in reverse postorder.
+    const count = f.*.rpoCount
+    const child_start = words(f, @intCast(usize, f.*.blockCount) + 1)
+    const children = words(f, @intCast(usize, count))
+    k = 1
+    while k < count {
+        child_start[f.*.blocks[f.*.rpoOrder[k]].idom + 1] += 1
+        k += 1
+    }
+    var b: u32 = 0
+    var sum: u32 = 0
+    while b <= f.*.blockCount {
+        const here = child_start[b]
+        child_start[b] = sum
+        sum += here
+        b += 1
+    }
+    // (child_start[d + 1] steps from the start of d's children to their end.)
+    k = 1
+    while k < count {
+        const child = f.*.rpoOrder[k]
+        const parent = f.*.blocks[child].idom
+        children[child_start[parent + 1]] = child
+        child_start[parent + 1] += 1
+        k += 1
+    }
+    // Down the tree: a block, then its children; its scope ends after
+    // them (an entry of the stack with the high bit: the mark to undo to).
+    const stack = words(f, @intCast(usize, count) * 2 + 2)
+    const marks = words(f, @intCast(usize, count) * 2 + 2)
+    var depth: u32 = 0
+    stack[0] = f.*.entry
+    depth = 1
+    while depth > 0 {
+        depth -= 1
+        const item = stack[depth]
+        if item & MARKER != 0 {
+            undo(g, marks[depth])
+            continue
+        }
+        stack[depth] = MARKER
+        marks[depth] = g.*.entryCount
+        depth += 1
+        var slot: u32 = 0
+        while slot < SLOTS {
+            g.*.current[slot] = g.*.starts[item * SLOTS + slot]
+            slot += 1
+        }
+        mergePhis(g, item)
+        var at = f.*.blocks[item].first
+        while at != NONE32 {
+            const next = f.*.nodes[at].next
+            if f.*.nodes[at].op != ops.PHI { visit(g, at) }
+            at = next
+        }
+        // (The last child on top is the first to go: any order is right.)
+        var c = child_start[item]
+        while c < child_start[item + 1] {
+            stack[depth] = children[c]
+            depth += 1
+            c += 1
+        }
+    }
+    f.*.currentSource = saved_source
+    if g.*.changes != 0 {
+        ir.sweep(f)
+        f.*.valid &= ~ir.A_USES
+    }
+    return g.*.changes
+}

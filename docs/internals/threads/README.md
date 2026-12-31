@@ -2,8 +2,8 @@
 
 brixOS gets a threading model of its own: Safe Threads, Smart Tasks and
 Raw Threads over four memory classes the compiler enforces. Linux's
-clone, futex and pthreads are adapters and come last. Nothing here is
-built yet.
+clone, futex and pthreads are adapters and come last. What of it is built
+is in the step table of `SMART-THREADS.md` (4.1), with the date.
 
 Start with `SMART-THREADS.md`. Its section 1 (three pages), the step
 table of 4.1 and sections 5 and 6 are written for the owner: about half

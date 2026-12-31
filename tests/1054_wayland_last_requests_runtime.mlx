@@ -1,0 +1,114 @@
+// std.wayland.server serves what a client asked before it left, also when
+// the server had something to tell it: the write to the closed connection
+// fails, and the requests that came before the end are read all the same
+// (the lock screen's unlock_and_destroy, whose sender ends at once while
+// the release of the Enter key is on its way to it). What those requests
+// say to another client is sent in the same dispatch, and the client that
+// left is told as gone (FAIL_HANGUP), once. Exits 13.
+const std = @import("std")
+const wl = @import("std.wayland")
+const wire = @import("std.wayland.wire")
+const transport = @import("std.wayland.transport.backend")
+const linux = @import("std").linux
+
+const SYS_exit_group: usize = 231
+
+fn exitProcess(code: usize) -> void {
+    const ignored = unsafe { linux.syscall1(SYS_exit_group, code) }
+}
+
+const Served = struct {
+    display: *wl.server.Display
+    binds: usize
+    hangups: usize
+    others: usize
+}
+
+fn servedOf(context: *anyopaque) -> *Served { unsafe { return @ptrCast(*Served, context) } }
+
+// The last request: a bind. Its handler tells every client of a new global.
+fn onBind(context: *anyopaque, client: wl.server.Client, object: wl.server.Object, version: u32) -> void {
+    const served = servedOf(context)
+    served.*.binds += 1
+    _ = served.*.display.*.createGlobal(wl.Interface.wl_seat, 1, onOther, context)
+}
+
+fn onOther(context: *anyopaque, client: wl.server.Client, object: wl.server.Object, version: u32) -> void {}
+
+fn onClientDestroyed(context: *anyopaque, client: wl.server.Client) -> void {
+    const served = servedOf(context)
+    if client.failure() == wl.server.FAIL_HANGUP { served.*.hangups += 1 } else { served.*.others += 1 }
+}
+
+// Queues and sends the message in `writer`.
+fn send(connection: *transport.Connection, writer: *wire.Writer) -> bool {
+    return wire.finish(writer) && transport.queue(connection, writer) == 0 && transport.flush(connection) == 0
+}
+
+// Whether a wl_registry.global of `name` is among what came (each message
+// before it is dropped).
+fn heardOf(connection: *transport.Connection, name: u32) -> bool {
+    const received = transport.receive(connection)
+    while transport.bufferedInput(connection) >= 12 {
+        const bytes = transport.inputPointer(connection)
+        const found = wire.headerObject(bytes) == 2 && wire.headerOpcode(bytes) == 0 && wire.load32(bytes, 8) == name
+        transport.consume(connection, wire.headerSize(bytes), 0)
+        if found { return true }
+    }
+    return false
+}
+
+pub fn main() -> !void {
+    const allocator = std.page_allocator.init()
+    var display: wl.server.Display = undefined
+    try wl.server.Display.init(&display, allocator)
+    var served = Served.{ .display = &display, .binds = 0, .hangups = 0, .others = 0 }
+    var context: *anyopaque = undefined
+    unsafe { context = @ptrCast(*anyopaque, &served) }
+    display.setClientDestroyedHandler(onClientDestroyed, context)
+    const output = display.createGlobal(wl.Interface.wl_output, 2, onBind, context)
+
+    // Two clients with a registry each: the first stays, the second goes.
+    var ends: [2]transport.Connection = undefined
+    var writer: wire.Writer = undefined
+    var index: usize = 0
+    while index < 2 {
+        var server_end: isize = -1
+        var client_end: isize = -1
+        if !transport.socketPair(&server_end, &client_end) { exitProcess(1) }
+        var client: wl.server.Client = undefined
+        try display.addClient(wl.Handle.fromDescriptor(server_end), &client)
+        if !transport.init(&ends[index], allocator, client_end) { exitProcess(2) }
+        wire.begin(&writer, 1, 1)
+        wire.putNewId(&writer, 2)
+        if !send(&ends[index], &writer) { exitProcess(3) }
+        index += 1
+    }
+    try display.dispatch(1000)
+    try display.dispatch(0)
+    if !heardOf(&ends[0], 1) || !heardOf(&ends[1], 1) { exitProcess(4) }
+
+    // The second asks its last thing and leaves; the server has an event
+    // for it by then (another global).
+    wire.begin(&writer, 2, 0)
+    wire.putUint(&writer, 1)
+    wire.putString(&writer, "wl_output")
+    wire.putUint(&writer, 2)
+    wire.putNewId(&writer, 3)
+    if !send(&ends[1], &writer) { exitProcess(5) }
+    transport.deinit(&ends[1])
+    const second = display.createGlobal(wl.Interface.wl_shm, 1, onOther, context)
+    // (A loop of the caller's own flushes before it waits, as the
+    // compositor's does: the client is not lost by that either.)
+    display.flushClients()
+    try display.dispatch(1000)
+    if served.binds != 1 { exitProcess(6) }
+    if !heardOf(&ends[0], 2) { exitProcess(7) }
+    // What the last request said to the other client.
+    if !heardOf(&ends[0], 3) { exitProcess(8) }
+    try display.dispatch(0)
+    if display.clientCount() != 1 || served.hangups != 1 || served.others != 0 { exitProcess(9) }
+    transport.deinit(&ends[0])
+    display.deinit()
+    exitProcess(13)
+}

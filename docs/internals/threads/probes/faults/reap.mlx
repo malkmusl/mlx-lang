@@ -1,0 +1,422 @@
+// Faults without the kernel's one lock, part (5): the changes' reaping,
+// which writes a space under the lock G without a claim, against a fault
+// that is made without G (docs/internals/threads/FAULTS.md, "What the
+// attack found", 3).
+//
+// One page whose entry is held for a change that every processor has
+// answered (memory.Page.held: its frame kept, the present bit off), the
+// process's count of changes 1. Two processors:
+//
+//   actor 0, the reaper (Process.reap by the first processor's tick, or
+//     by any entry of the process's own; Process.finish, Space.reapRange):
+//     G taken, no claim; the entry read; when it is held, its frame freed
+//     and the entry written empty (a plain store); the count made 0; G let
+//     go.
+//   actor 1, a thread that touches the page: its mark set; the count read
+//     (not 0: the old way); the entry read (held: the old way; there: done;
+//     empty: a compare-exchange from empty to its own frame); the mark
+//     cleared. The old way: G taken, the change reaped when it still is
+//     counted, the page made when the entry is empty, G let go.
+//
+// What must hold: the held frame is freed once and the fault's frame is in
+// its stock or in the entry, once each (LOST otherwise), and nobody waits
+// for ever. The rules:
+//   HELD_NOT_EMPTY  a held entry is not an empty one: a fault without G
+//                   leaves it to the old way (variant: it takes every
+//                   entry without the present bit for empty and exchanges
+//                   what it read for its frame)
+//   CHANGE_COUNT    a fault that reads the count as not 0 goes the old way
+//                   (variant: it does not look)
+//   COUNT_LAST      the count becomes 0 after the reaper's last write to
+//                   the space (variant: before the first)
+// The model must show that HELD_NOT_EMPTY alone carries the reaper's
+// freedom from a claim (CHANGE_COUNT off: nothing found), that
+// CHANGE_COUNT with COUNT_LAST is a second line behind it (HELD_NOT_EMPTY
+// off: nothing found), and that with neither line the held frame is lost.
+// Bound: one held page, one reaper, one fault, every interleaving;
+// sequentially consistent. Not covered: a break's reaping (the entry is
+// there, a fault without G only reads it), two faults (mark.mlx).
+//
+// Exits 13 when every run found what it must, 2 otherwise.
+const bootstrap = @import("../../../../../std/bootstrap/root.mlx")
+const linux = bootstrap.linux
+
+const W: usize = 12
+const ACTORS: usize = 2
+
+const G: usize = 0
+const MARK: usize = 1
+const COUNT: usize = 2
+// 0 empty, HELD the held frame, MADE the fault's page.
+const ENTRY: usize = 3
+const HELD: usize = 2
+const MADE: usize = 5
+const RPC: usize = 4
+const FPC: usize = 5
+const WAS_HELD: usize = 6  // what the reaper read
+const SEEN: usize = 7      // what the fault read
+const STOCK: usize = 8     // the fault's frame is in its stock
+const FREED: usize = 9     // how often the held frame was freed
+
+const LOST: usize = 4
+
+var heldNotEmpty = true
+var changeCount = true
+var countLast = true
+// How often the fault found the count not 0 and went the old way.
+var met: usize = 0
+
+fn verdict(code: usize) -> []const u8 {
+    if code == 0 { return "nothing" }
+    if code == LOST { return "a frame lost or freed twice" }
+    if code == 5 { return "a deadlock" }
+    return "the table full"
+}
+
+fn start(s: *[W]usize) -> void {
+    var k: usize = 0
+    while k < W {
+        s.*[k] = 0
+        k += 1
+    }
+    s.*[COUNT] = 1
+    s.*[ENTRY] = HELD
+    s.*[STOCK] = 1
+}
+
+fn reaper(s: *[W]usize, alt: usize) -> usize {
+    if alt != 0 { return STAY }
+    const pc = s.*[RPC]
+    if pc == 0 {
+        if s.*[G] != 0 { return STAY }
+        s.*[G] = 1
+        // (The change may have been reaped by the fault's old way.)
+        s.*[RPC] = if s.*[COUNT] == 0 { @intCast(usize, 5) } else { @intCast(usize, 1) }
+    } else if pc == 1 {
+        if !countLast { s.*[COUNT] = 0 }
+        s.*[WAS_HELD] = if s.*[ENTRY] == HELD { @intCast(usize, 1) } else { @intCast(usize, 0) }
+        s.*[RPC] = 2
+    } else if pc == 2 {
+        if s.*[WAS_HELD] != 0 { s.*[FREED] += 1 }
+        s.*[RPC] = 3
+    } else if pc == 3 {
+        if s.*[WAS_HELD] != 0 { s.*[ENTRY] = 0 }
+        s.*[RPC] = 4
+    } else if pc == 4 {
+        s.*[COUNT] = 0
+        s.*[RPC] = 5
+    } else if pc == 5 {
+        s.*[G] = 0
+        s.*[RPC] = 6
+    } else {
+        return STAY
+    }
+    return MOVED
+}
+
+fn fault(s: *[W]usize, alt: usize) -> usize {
+    if alt != 0 { return STAY }
+    const pc = s.*[FPC]
+    var to: usize = 0
+    if pc == 0 {
+        s.*[MARK] = 1
+        to = 1
+    } else if pc == 1 {
+        if changeCount && s.*[COUNT] != 0 {
+            met += 1
+            to = 10
+        } else {
+            to = 2
+        }
+    } else if pc == 2 {
+        s.*[SEEN] = s.*[ENTRY]
+        if s.*[ENTRY] == MADE {
+            to = 6
+        } else if s.*[ENTRY] == HELD && heldNotEmpty {
+            to = 10
+        } else {
+            to = 3
+        }
+    } else if pc == 3 {
+        if s.*[ENTRY] == s.*[SEEN] {
+            s.*[ENTRY] = MADE
+            s.*[STOCK] = 0
+        }
+        to = 6
+    } else if pc == 6 {
+        s.*[MARK] = 0
+        to = 20
+    } else if pc == 10 {
+        s.*[MARK] = 0
+        to = 11
+    } else if pc == 11 {
+        if s.*[G] != 0 { return STAY }
+        s.*[G] = 2
+        to = 12
+    } else if pc == 12 {
+        // (Process.fault reaps first; one step: the reaper is not in its
+        // hold now.)
+        if s.*[COUNT] != 0 {
+            if s.*[ENTRY] == HELD {
+                s.*[FREED] += 1
+                s.*[ENTRY] = 0
+            }
+            s.*[COUNT] = 0
+        }
+        to = 13
+    } else if pc == 13 {
+        if s.*[ENTRY] == 0 {
+            s.*[ENTRY] = MADE
+            s.*[STOCK] = 0
+        }
+        to = 14
+    } else if pc == 14 {
+        s.*[G] = 0
+        to = 20
+    } else {
+        return STAY
+    }
+    s.*[FPC] = to
+    return MOVED
+}
+
+fn step(s: *[W]usize, actor: usize, alt: usize) -> usize {
+    if actor == 0 { return reaper(s, alt) }
+    return fault(s, alt)
+}
+
+fn ended(s: *[W]usize) -> usize {
+    if s.*[RPC] != 6 || s.*[FPC] != 20 { return 5 }
+    const held: usize = if s.*[ENTRY] == HELD { 1 } else { 0 }
+    const made: usize = if s.*[ENTRY] == MADE { 1 } else { 0 }
+    if held + s.*[FREED] != 1 { return LOST }
+    if made + s.*[STOCK] != 1 { return LOST }
+    return 0
+}
+
+fn configure() -> void {
+    heldNotEmpty = true
+    changeCount = true
+    countLast = true
+}
+
+pub fn main() -> u8 {
+    var good = true
+    configure()
+    met = 0
+    if !run("every rule", 0) { good = false }
+    say("    (the fault found the count not 0 in ")
+    sayNumber(met)
+    say(" steps tried)\n")
+    if met == 0 { good = false }
+    configure()
+    changeCount = false
+    if !run("CHANGE_COUNT off", 0) { good = false }
+    configure()
+    countLast = false
+    if !run("COUNT_LAST off", 0) { good = false }
+    configure()
+    heldNotEmpty = false
+    if !run("HELD_NOT_EMPTY off", 0) { good = false }
+    configure()
+    heldNotEmpty = false
+    changeCount = false
+    if !run("HELD_NOT_EMPTY and CHANGE_COUNT off", LOST) { good = false }
+    configure()
+    heldNotEmpty = false
+    countLast = false
+    if !run("HELD_NOT_EMPTY and COUNT_LAST off", LOST) { good = false }
+    if good {
+        say("faults, the reaper without a claim: every run as expected\n")
+        _ = unsafe { linux.syscall1(231, 13) }
+        return 13
+    }
+    say("faults, the reaper without a claim: a run NOT as expected\n")
+    _ = unsafe { linux.syscall1(231, 2) }
+    return 2
+}
+
+// ---- The explorer (the same in each model of this directory) ----------
+//
+// Every state the model can reach from its start is visited once, depth
+// first: at each state every actor's next step is tried, its main step
+// (alt 0) and its other one (alt 1: an interrupt taken, or a flush asked
+// of it answered in a loop that answers). A step answers STAY (it cannot
+// be made now: a lock taken, an answer not come), MOVED, or a violation's
+// code. A state where no step can be made is an end: `ended` says whether
+// it is a good one (every actor done, nothing left behind) or a deadlock,
+// a lost wake. States are told apart by a 64-bit fingerprint of their
+// words (hash compaction: two states with one fingerprint would count as
+// one; at the sizes below the chance is below 10^-6, and it can only hide
+// a state, never invent a violation). On a violation the steps that led
+// to it are printed, actor.alt each.
+
+const STAY: usize = 0
+const MOVED: usize = 1
+const DEPTH: usize = 400
+const TABLE: usize = 4194304
+
+var stack: [DEPTH][W]usize = undefined
+var tried: [DEPTH]usize = undefined
+var seen: [TABLE]usize = undefined
+var states: usize = 0
+var deepest: usize = 0
+var cut: usize = 0
+var probe: [W]usize = undefined
+
+fn fingerprint(s: *[W]usize) -> usize {
+    var h: usize = 14695981039346656037
+    var k: usize = 0
+    while k < W {
+        h = (h ^ s.*[k]) *% 1099511628211
+        h = h ^ (h >> 29)
+        k += 1
+    }
+    if h == 0 { h = 1 }
+    return h
+}
+
+fn remember(s: *[W]usize) -> bool {
+    const h = fingerprint(s)
+    var at = h & (TABLE - 1)
+    while seen[at] != 0 {
+        if seen[at] == h { return false }
+        at = (at + 1) & (TABLE - 1)
+    }
+    seen[at] = h
+    states += 1
+    return true
+}
+
+// 0 when the state is good; else a violation's code.
+fn examine(d: usize) -> usize {
+    var c: usize = 0
+    while c < ACTORS * 2 {
+        probe = stack[d]
+        const r = step(&probe, c / 2, c % 2)
+        if r != STAY { return 0 }
+        c += 1
+    }
+    return ended(&stack[d])
+}
+
+fn trail(depth: usize, last: usize) -> void {
+    say("\n    steps (actor.alt):")
+    var k: usize = 0
+    while k < depth {
+        sayStep(tried[k] - 1)
+        k += 1
+    }
+    sayStep(last)
+    say("\n")
+}
+
+fn sayStep(c: usize) -> void {
+    var text: [5]u8 = undefined
+    text[0] = 32
+    text[1] = @intCast(u8, 48 + c / 2)
+    text[2] = 46
+    text[3] = @intCast(u8, 48 + c % 2)
+    _ = unsafe { linux.syscall3(1, 1, @intFromPtr(&text), 4) }
+}
+
+// Every state from the start: 0, or the first violation's code.
+fn explore() -> usize {
+    var k: usize = 0
+    while k < TABLE {
+        seen[k] = 0
+        k += 1
+    }
+    states = 0
+    deepest = 0
+    cut = 0
+    start(&stack[0])
+    _ = remember(&stack[0])
+    var r = examine(0)
+    if r != 0 {
+        trail(0, 0)
+        return r
+    }
+    var depth: usize = 0
+    tried[0] = 0
+    while true {
+        if tried[depth] >= ACTORS * 2 {
+            if depth == 0 { break }
+            depth -= 1
+            continue
+        }
+        const c = tried[depth]
+        tried[depth] += 1
+        stack[depth + 1] = stack[depth]
+        r = step(&stack[depth + 1], c / 2, c % 2)
+        if r == STAY { continue }
+        if r != MOVED {
+            trail(depth, c)
+            return r
+        }
+        if !remember(&stack[depth + 1]) { continue }
+        if states > TABLE / 4 * 3 {
+            say("    the table is full\n")
+            return 99
+        }
+        if depth + 2 >= DEPTH {
+            cut += 1
+            continue
+        }
+        depth += 1
+        if depth > deepest { deepest = depth }
+        tried[depth] = 0
+        r = examine(depth)
+        if r != 0 {
+            trail(depth - 1, tried[depth - 1] - 1)
+            return r
+        }
+    }
+    return 0
+}
+
+fn digits(value: usize, into: *[24]u8) -> usize {
+    var n = value
+    var k: usize = 24
+    while true {
+        k -= 1
+        into.*[k] = @intCast(u8, 48 + n % 10)
+        n /= 10
+        if n == 0 { break }
+    }
+    return k
+}
+
+fn say(text: []const u8) -> void { _ = unsafe { linux.syscall3(1, 1, @intFromPtr(text.pointer), text.length) } }
+
+fn sayNumber(value: usize) -> void {
+    var text: [24]u8 = undefined
+    const from = digits(value, &text)
+    _ = unsafe { linux.syscall3(1, 1, @intFromPtr(&text) + from, 24 - from) }
+}
+
+// One run of the model as configured: its name, what it must find (0 for
+// nothing), what it found. Whether the two agree.
+fn run(name: []const u8, expected: usize) -> bool {
+    say(name)
+    say(": ")
+    const found = explore()
+    say("states ")
+    sayNumber(states)
+    say(", depth ")
+    sayNumber(deepest)
+    if cut != 0 {
+        say(", cut at the depth bound ")
+        sayNumber(cut)
+    }
+    say(", found ")
+    say(verdict(found))
+    say(", expected ")
+    say(verdict(expected))
+    if found == expected {
+        say(": as expected\n")
+        return true
+    }
+    say(": NOT AS EXPECTED\n")
+    return false
+}

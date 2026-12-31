@@ -37,10 +37,45 @@
 #     LIR of `allocate` after optimization there is no copy of it and no
 #     zeroing left (region_loads.mlx), and its frame holds no place
 #     (frame.mlx);
+#   - tests/compareloads.c: a load read only by the branch after it is
+#     compared in memory (cmp BYTE PTR [rdi+5], 0x21), one read of the
+#     load's width, where the constant is one its bytes can hold; not a
+#     value read twice, a float, a bit field or a register's
+#     (MLX_CC_COMPARE_LOADS=0 turns it off);
+#   - tests/coldlast.c: the block of a crash (a call of a function that
+#     does not return) goes behind its function's other code, so the code
+#     after the check follows its branch (block_order.mlx); not a block
+#     that returns, nor one that is the last already
+#     (MLX_CC_COLD_LAST=0 turns it off);
+#   - tests/savepoints.c: with MLX_CC_SAVE_POINTS=1 a function saves its
+#     callee-saved registers where its blocks first use them
+#     (save_points.mlx), so the short way
+#     out of `cached` neither saves nor restores, each register by
+#     itself (a parameter's on entry, the long way's where it starts); on
+#     entry when the long way joins the short one again (with
+#     MLX_CC_SAVE_POINTS=1; without, always on entry); no caller's
+#     register comes back changed;
+#   - tests/barriers.c: an asm without an instruction does what it says: a
+#     load is made again after `asm volatile("" ::: "memory")`, the signal
+#     fence and an acquiring load, in a loop too, and a store stays before
+#     it, without an instruction of their own, where the same function
+#     without them loads once; "+r" gives back what the optimizer does not
+#     know; a value given to it is kept until there; a function reads and
+#     saves the callee-saved registers its asm names;
+#   - tests/floatbuiltins.c: __builtin_fabs, isnan, isinf, isfinite
+#     evaluate their operand once, without a branch;
+#   - tests/declared.c: constructor and destructor functions, asm labels,
+#     register variables of asm statements, #pragma push_macro;
 #   - separate compilation: every program again from objects (-c, one
 #     per .c file; the second file through an archive mlx-ar made, found
 #     by -L and -l) linked by mlx-cc, printing the same on mlxlibc (the
-#     default) and on the host's libc (--host-libc).
+#     default) and on the host's libc (--host-libc);
+#   - those objects are divided into parts as relocatable.mlx says
+#     (compiler/selfhost/object/parts_check.mlx), but for those with
+#     file-level asm, which no linker may take apart; objectparts.o holds
+#     the statics marked `used`, those something refers to and no others,
+#     no text of a function's name nobody reads, and const objects among
+#     what is only read.
 #
 #   tools/check_cc.sh [compiler]
 set -euo pipefail
@@ -118,14 +153,199 @@ for source in "$tests"/diagnostics/*.c; do
 done
 echo "ok   ${#diagnosed[@]} programs refused with their messages: ${diagnosed[*]}"
 
+# GCC vector types (compiler/cc/vector.mlx): an operation SSE2 has is
+# its packed instruction (paddd, mulps, pcmpgtw xmm0 <- xmm1), and lane
+# by lane, with none of them, under MLX_CC_VECTOR_LANES=1.
+# (The packing of the front end, as the old code generator emits it; the
+# fast one packs by itself, check_fx_vector.sh.)
+MLX_FX=0 "$cc" -c -o "$work/vectorpacked.o" "$tests/vectorpacked.c" || fail "vectorpacked.c does not compile"
+MLX_FX=0 MLX_CC_VECTOR_LANES=1 "$cc" -c -o "$work/vectorlanes.o" "$tests/vectorpacked.c" || fail "vectorpacked.c does not compile lane by lane"
+for bytes in '\x66\x0f\xfe\xc1' '\x0f\x59\xc1' '\x66\x0f\x65[\xc1\xc8]'; do
+    LC_ALL=C grep -qaP "$bytes" "$work/vectorpacked.o" || fail "vectorpacked: the packed instruction $bytes is not in the object"
+    ! LC_ALL=C grep -qaP "$bytes" "$work/vectorlanes.o" || fail "vectorpacked: MLX_CC_VECTOR_LANES=1 still packs ($bytes)"
+done
+echo "ok   vectorpacked: a vector's +, * and > are paddd, mulps and pcmpgtw; lane by lane with MLX_CC_VECTOR_LANES=1"
+
 # libpas's configuration: built on the stack at every call before
 # (12 µs an allocation in bmalloc), now folded into its fields' values.
-MLX_CC_LIR_TRACE=1 "$cc" -c -o "$work/pasconfig.o" "$tests/pasconfig.c" 2> "$work/pasconfig.trace" || fail "pasconfig.c does not compile with the LIR trace"
+MLX_FX=0 MLX_CC_LIR_TRACE=1 "$cc" -c -o "$work/pasconfig.o" "$tests/pasconfig.c" 2> "$work/pasconfig.trace" || fail "pasconfig.c does not compile with the LIR trace"
 left=$(awk '/^lir optimized allocate:/ {on = 1; next} on && /^lir/ {exit} on && ($2 == "mem_copy" || $2 == "external") {n++} END {print n + 0}' "$work/pasconfig.trace")
 [[ $left == 0 ]] || fail "pasconfig: $left copies or zeroings of the configuration are left in allocate"
 frame=$(sed -n 's/^lir: frame of allocate: [0-9]* bytes compacted to \([0-9]*\),.*/\1/p' "$work/pasconfig.trace")
 [[ $frame == 0 ]] || fail "pasconfig: allocate's frame keeps ${frame:-all its} bytes of places"
 echo "ok   pasconfig: allocate copies and zeroes no configuration, and its frame holds no place"
+
+# Small structures out of the frame (compiler/cc/split.mlx): points and
+# rectangles through inlined calls are slots; a structure whose address a
+# call gets and a volatile one keep their places.
+MLX_FX=0 MLX_CC_LIR_TRACE=1 "$cc" -c -o "$work/splitplaces.o" "$tests/splitplaces.c" 2> "$work/splitplaces.trace" || fail "splitplaces.c does not compile with the LIR trace"
+for name in k_points zeroed; do
+    grep -q "^lir optimized $name:" "$work/splitplaces.trace" || fail "splitplaces: the trace does not show $name"
+    left=$(awk -v f="lir optimized $name:" '$0 == f {on = 1; next} on && /^lir/ {exit} on && $2 == "frame_local" {n++} END {print n + 0}' "$work/splitplaces.trace")
+    [[ $left == 0 ]] || fail "splitplaces: $name keeps $left addresses of frame places (its structures are to be slots)"
+done
+for name in handed_out volatile_object; do
+    left=$(awk -v f="lir optimized $name:" '$0 == f {on = 1; next} on && /^lir/ {exit} on && $2 == "frame_local" {n++} END {print n + 0}' "$work/splitplaces.trace")
+    [[ $left != 0 ]] || fail "splitplaces: $name keeps no frame place (its structure is to stay in memory)"
+done
+MLX_CC_SPLIT=0 "$cc" -o "$work/splitplaces_off" "$tests/splitplaces.c" 2> "$work/splitplaces_off.cc" || fail "splitplaces does not compile with MLX_CC_SPLIT=0"
+status=0
+(cd "$work/run" && timeout 20 "$work/splitplaces_off" arg > "$work/splitplaces_off.out" 2>&1) || status=$?
+echo "exit $status" >> "$work/splitplaces_off.out"
+cmp -s "$tests/splitplaces.expected" "$work/splitplaces_off.out" || fail "splitplaces prints otherwise with MLX_CC_SPLIT=0"
+echo "ok   splitplaces: points and rectangles are slots, a structure handed out and a volatile one stay in memory"
+
+# A load read only by the branch after it: compared in memory, where the
+# constant is one its bytes can hold; not a value read twice, a float, a
+# bit field, a register's, a constant out of the bytes' range.
+MLX_FX=0 MLX_CC_LIR_TRACE=1 "$cc" -c -o "$work/compareloads.o" "$tests/compareloads.c" 2> "$work/compareloads.trace" || fail "compareloads.c does not compile with the LIR trace"
+compared() { sed -n "s/^lir: compares in memory \([0-9]*\) of $1\$/\1/p" "$work/compareloads.trace"; }
+for name in b_eq b_ne b_ge b_lt b_gt255 b_eq255 sb_lt sb_ge sb_eq sb_ne sb_gt h_eq h_lt h_ge sh_lt sh_gt sh_eq w_eq w_lt w_ge w_eqm1 sw_lt sw_ge sw_eq sw_le q_eq q_lt q_ge sq_lt sq_le p_eq q_ltr sq_ltr idx_b idx_w ptr_b ptr_nb ptr_sq; do
+    [[ $(compared $name) == 1 ]] || fail "compareloads: $name compares $(compared $name) loads in memory, not its one"
+done
+[[ $(compared twice) == 4 ]] || fail "compareloads: twice compares $(compared twice) loads in memory, not its four"
+for name in b_eq256 b_ltm1 sb_eq200 q_gt sq_gt both flt bitf reg; do
+    [[ $(compared $name) == 0 ]] || fail "compareloads: $name compares $(compared $name) loads in memory (a constant its bytes cannot hold, a value read twice, a float, a bit field or a register)"
+done
+MLX_FX=0 MLX_CC_COMPARE_LOADS=0 MLX_CC_LIR_TRACE=1 "$cc" -c -o "$work/compareloads.o" "$tests/compareloads.c" 2> "$work/compareloads.trace" || fail "compareloads.c does not compile with MLX_CC_COMPARE_LOADS=0"
+[[ -z $(grep '^lir: compares in memory [1-9]' "$work/compareloads.trace") ]] || fail "compareloads: MLX_CC_COMPARE_LOADS=0 still compares in memory"
+echo "ok   compareloads: 39 loads read by a branch alone are compared in memory, 9 that may not be are not, none with MLX_CC_COMPARE_LOADS=0"
+# (The register a compare in memory reads must hold its value at the
+# branch: libpas's min heap, where it was rax with something else in it.
+# The function still compares in memory; what it prints is checked with
+# the other programs, and here against the build without.)
+MLX_FX=0 MLX_CC_LIR_TRACE=1 "$cc" -c -o "$work/compareloadslive.o" "$tests/compareloadslive.c" 2> "$work/compareloadslive.trace" || fail "compareloadslive.c does not compile with the LIR trace"
+live=$(sed -n 's/^lir: compares in memory \([0-9]*\) of add$/\1/p' "$work/compareloadslive.trace")
+[[ ${live:-0} -ge 2 ]] || fail "compareloadslive: add compares ${live:-no} loads in memory (the capacities' compare is not among them)"
+"$cc" -o "$work/compareloadslive.on" "$tests/compareloadslive.c" 2> /dev/null && MLX_CC_COMPARE_LOADS=0 "$cc" -o "$work/compareloadslive.off" "$tests/compareloadslive.c" 2> /dev/null || fail "compareloadslive.c does not build"
+[[ $("$work/compareloadslive.on") == $("$work/compareloadslive.off") && $("$work/compareloadslive.on") == $(head -1 "$tests/compareloadslive.expected") ]] || fail "compareloadslive: prints $("$work/compareloadslive.on"), with MLX_CC_COMPARE_LOADS=0 $("$work/compareloadslive.off"), expected $(head -1 "$tests/compareloadslive.expected")"
+echo "ok   compareloadslive: a value compared with a load in memory is read where it is at the branch (libpas's min heap)"
+
+# A crash's block behind its function's other code: the function's code
+# ends in the call and ud2, no jump over them on the way that goes on.
+MLX_FX=0 MLX_CC_LIR_TRACE=1 "$cc" -c -o "$work/coldlast.o" "$tests/coldlast.c" 2> "$work/coldlast.trace" || fail "coldlast.c does not compile with the LIR trace"
+moved() { sed -n "s/^lir: cold blocks moved \([0-9]*\) of $1\$/\1/p" "$work/coldlast.trace"; }
+for name in one stores reads loop address floats puns; do
+    [[ $(moved $name) == 1 ]] || fail "coldlast: $name has $(moved $name) blocks moved behind its code, not its one"
+done
+[[ $(moved two) == 2 ]] || fail "coldlast: two has $(moved two) blocks moved behind its code, not its two"
+for name in die fill returns; do
+    [[ $(moved $name) == 0 ]] || fail "coldlast: $name has $(moved $name) blocks moved (it has no block that ends the run)"
+done
+# (`one`: the check, the load, the return, then the crash: nothing after ud2.)
+objdump -d --no-show-raw-insn "$work/coldlast.o" | awk '/^[0-9a-f]+ <one>:/ { on = 1; next } /^[0-9a-f]+ <.*>:/ { on = 0 } on && NF > 1 && $2 != "int3" { print $2 }' > "$work/coldlast.one"
+[[ $(grep -v '^nop' "$work/coldlast.one" | tail -1) == ud2 ]] || fail "coldlast: one does not end in its crash (ud2): $(tr '\n' ' ' < "$work/coldlast.one")"
+[[ $(grep -c '^jmp' "$work/coldlast.one") == 0 ]] || fail "coldlast: one jumps over its crash: $(tr '\n' ' ' < "$work/coldlast.one")"
+MLX_FX=0 MLX_CC_COLD_LAST=0 MLX_CC_LIR_TRACE=1 "$cc" -c -o "$work/coldlast.o" "$tests/coldlast.c" 2> "$work/coldlast.trace" || fail "coldlast.c does not compile with MLX_CC_COLD_LAST=0"
+[[ -z $(grep '^lir: cold blocks moved [1-9]' "$work/coldlast.trace") ]] || fail "coldlast: MLX_CC_COLD_LAST=0 still moves blocks"
+"$cc" -o "$work/coldlast.on" "$tests/coldlast.c" 2> /dev/null && MLX_CC_COLD_LAST=0 "$cc" -o "$work/coldlast.off" "$tests/coldlast.c" 2> /dev/null || fail "coldlast.c does not build"
+[[ $("$work/coldlast.on") == $("$work/coldlast.off") && $("$work/coldlast.on") == $(head -1 "$tests/coldlast.expected") ]] || fail "coldlast: the program prints $("$work/coldlast.on") with the blocks moved, $("$work/coldlast.off") without, expected $(head -1 "$tests/coldlast.expected")"
+echo "ok   coldlast: 9 blocks that end in a crash are behind their functions' code, none in 3 functions without one, none with MLX_CC_COLD_LAST=0; the program prints the same"
+
+# The callee-saved registers saved where the blocks first use them: the
+# way out of `cached` before its first return holds no callee-saved
+# register, the way after it saves and restores them.
+MLX_FX=0 MLX_CC_SAVE_POINTS=1 MLX_CC_LIR_TRACE=1 "$cc" -c -o "$work/savepoints.o" "$tests/savepoints.c" 2> "$work/savepoints.trace" || fail "savepoints.c does not compile with MLX_CC_SAVE_POINTS=1 and the LIR trace"
+saving() { sed -n "s/^lir: save points \([0-9]*\) of $1\$/\1/p" "$work/savepoints.trace"; }
+for name in cached param looped ends; do
+    [[ $(saving $name) == 1 ]] || fail "savepoints: $name saves at $(saving $name) labels, not at its one"
+done
+[[ $(saving two) == 2 ]] || fail "savepoints: two saves at $(saving two) labels, not at its two"
+for name in joins turns slow other; do
+    [[ $(saving $name) == 0 ]] || fail "savepoints: $name saves at $(saving $name) labels (a long way that joins the short one, a loop around both, no short way: on entry)"
+done
+# (`param` keeps its parameter in a callee-saved register: that one is
+# saved on entry, the long way's two where it starts.)
+objdump -d --no-show-raw-insn "$work/savepoints.o" | awk '/^[0-9a-f]+ <param>:/ { on = 1; next } /^[0-9a-f]+ <.*>:/ { on = 0 } on && NF > 1' > "$work/savepoints.param"
+[[ $(awk '{ print } $2 ~ /^ret/ { exit }' "$work/savepoints.param" | grep -cE '%(rbx|r1[2-5]),-?0x[0-9a-f]+\(%rbp\)') == 1 ]] || fail "savepoints: param does not save its one register on the short way: $(head -12 "$work/savepoints.param")"
+
+objdump -d --no-show-raw-insn "$work/savepoints.o" | awk '/^[0-9a-f]+ <cached>:/ { on = 1; next } /^[0-9a-f]+ <.*>:/ { on = 0 } on && NF > 1' > "$work/savepoints.cached"
+short=$(awk '{ print } $2 ~ /^ret/ { exit }' "$work/savepoints.cached")
+[[ -n "$short" && -z $(grep -E '%rbx|%r1[2-5]' <<< "$short") ]] || fail "savepoints: the short way out of cached touches a callee-saved register: $short"
+[[ $(grep -cE '%(rbx|r1[2-5]),-?0x[0-9a-f]+\(%rbp\)' "$work/savepoints.cached") -ge 1 ]] || fail "savepoints: cached saves no callee-saved register on its long way"
+MLX_FX=0 MLX_CC_LIR_TRACE=1 "$cc" -c -o "$work/savepoints.o" "$tests/savepoints.c" 2> "$work/savepoints.trace" || fail "savepoints.c does not compile with the LIR trace"
+[[ -z $(grep '^lir: save points [1-9]' "$work/savepoints.trace") ]] || fail "savepoints: a label saves without MLX_CC_SAVE_POINTS=1"
+MLX_CC_SAVE_POINTS=1 "$cc" -o "$work/savepoints.on" "$tests/savepoints.c" 2> /dev/null && "$cc" -o "$work/savepoints.off" "$tests/savepoints.c" 2> /dev/null && MLX_CC_SAVE_POINTS=1 "$cc" -O2 -o "$work/savepoints.on2" "$tests/savepoints.c" 2> /dev/null || fail "savepoints.c does not build"
+[[ $("$work/savepoints.on") == $("$work/savepoints.off") && $("$work/savepoints.on2") == $("$work/savepoints.off") && $("$work/savepoints.on") == $(head -1 "$tests/savepoints.expected") ]] || fail "savepoints: the program prints $("$work/savepoints.on") with MLX_CC_SAVE_POINTS=1 ($("$work/savepoints.on2") at -O2), $("$work/savepoints.off") without, expected $(head -1 "$tests/savepoints.expected")"
+echo "ok   savepoints: 6 labels of 5 functions save callee-saved registers, 4 functions save on entry, cached's short way touches none and param's one, none without MLX_CC_SAVE_POINTS=1; no caller's register changes"
+
+# asm statements without an instruction: a barrier, what it gives back,
+# what it keeps; beside each the neighbour the optimizer still works on.
+body() { awk -v f="<$1>:" '/^[0-9a-f]+ </ { on = ($2 == f); next } on && NF > 1 && $2 != "int3"' "$work/$dumped.dump"; }
+count() { body "$1" | awk -v wanted="$2" '$0 ~ wanted { n++ } END { print n + 0 }'; }
+# holds_count FUNCTION PATTERN NUMBER WHAT
+holds_count() { [[ $(count "$1" "$2") == "$3" ]] || fail "$dumped: $1 has $(count "$1" "$2") $4, not $3: $(body "$1" | to_end head -20)"; }
+# With both code generators: the same loads and stores in the same order,
+# each with its own instructions.
+for level in 0 2; do
+MLX_FX=$level "$cc" -c -o "$work/barriers.o" "$tests/barriers.c" 2> "$work/barriers.cc" || fail "barriers.c does not compile with MLX_FX=$level: $(head -3 "$work/barriers.cc")"
+objdump -d --no-show-raw-insn "$work/barriers.o" > "$work/barriers.dump"
+dumped=barriers
+if [[ $level == 0 ]]; then
+    loads='movslq +[(]%r..?[)],%r'
+    counted='[(]%r9[)]'
+else
+    loads='(mov|movslq|add) +[(]%r..?[)],%[er]'
+    counted='[(]%rdi[)]'
+fi
+[[ -n $(body load_plain) ]] || fail "barriers: no code of load_plain found"
+for name in load_fenced load_basic load_signal load_acquire load_thread load_inlined; do
+    holds_count "$name" "$loads" "$([[ $name == load_acquire ]] && echo 3 || echo 2)" "loads"
+done
+for name in load_plain load_keeps; do holds_count "$name" "$loads" 1 "loads"; done
+for name in load_fenced load_basic load_signal load_inlined store_fenced; do holds_count "$name" 'fence|lock|xchg|call' 0 "instructions of a barrier (it is for the compiler)"; done
+holds_count load_thread mfence 1 "fences"
+holds_count load_after_store "$loads" 1 "loads"
+holds_count load_of_store "$loads" 0 "loads"
+holds_count load_arm "$loads" 2 "loads"
+holds_count load_plain_arm "$loads" 1 "loads"
+holds_count load_turns '[ ,]0x8[(]%r' 2 "loads of the member"
+holds_count load_once '[ ,]0x8[(]%r' 1 "loads of the member"
+# (The count before the values, and again behind them.)
+[[ $(body load_sequence | awk -v counted="$counted" '/[(]%r/ && !/nop/ && !/lea/ { n = n ($0 ~ counted ? "c" : "v") } END { print n }') == cvvc ]] || fail "barriers: load_sequence does not read the count, the two values, the count: $(body load_sequence)"
+holds_count store_fenced 'movl +[$]0x[12],[(]%r' 2 "stores"
+[[ $(body store_order | awk '/movl +[$]/ { match($0, /[$]0x[0-9]/); n = n substr($0, RSTART + 3, 1) } END { print n }') == 123 ]] || fail "barriers: store_order does not store 1, 2, 3 in that order: $(body store_order)"
+holds_count local_escaped 'mov(slq)? +-0x[0-9a-f]+[(]%rbp[)],' 1 "loads of the local whose address is known elsewhere"
+for name in local_private struct_private; do holds_count "$name" '[(]%rbp' 0 "uses of a place in the frame"; done
+holds_count opaque_constant imul 1 "multiplications"
+holds_count plain_constant imul 0 "multiplications"
+holds_count opaque_tied 'cmp' 1 "compares"
+holds_count opaque_address "$loads" 2 "loads"
+holds_count memory_operand 'mov.*[(]%rbp' 2 "uses of the operand's place (a store and a load)"
+# (`c` in a register over the call, beside the pointer into it; the fast
+# generator's own keep_alive is check_fx.sh's.)
+if [[ $level == 0 ]]; then
+    holds_count alive_scope '%r15,-' 1 "registers for its cell"
+    holds_count alive_dropped '%r15,-' 0 "registers for a cell nothing uses after the first line"
+fi
+holds_count see '(push|pop) +%r(bx|1)' 0 "registers saved around an asm that only reads one"
+holds_count writes 'push +%r(bx|1)' 3 "registers saved (the three its asm names)"
+done
+echo "ok   barriers, with both code generators: asm statements without an instruction and signal fences stop 8 functions' loads and stores from being joined, their neighbours load once; what an asm gives back is unknown, what it is given is kept"
+
+# The floating builtins without a branch, a constant's folded.
+"$cc" -c -o "$work/floatbuiltins.o" "$tests/floatbuiltins.c" 2> "$work/floatbuiltins.cc" || fail "floatbuiltins.c does not compile: $(head -3 "$work/floatbuiltins.cc")"
+objdump -d --no-show-raw-insn "$work/floatbuiltins.o" > "$work/floatbuiltins.dump"
+dumped=floatbuiltins
+for name in magnitude_of is_infinite magnitude_known; do holds_count "$name" '[ \t]j[a-z]+ |mulsd|divsd|call' 0 "branches, multiplications, divisions and calls"; done
+holds_count magnitude_of 'and(p[sd])? +' 1 "masks"
+holds_count magnitude_known 'and(p[sd])? +' 0 "masks"
+echo "ok   floatbuiltins: a magnitude and a test for infinity are a mask, without a branch; of a constant, folded"
+
+# What the source says and mlx-cc passes over is said under
+# MLX_CC_STATS=1, and only then.
+cat > "$work/passed.c" <<'SOURCE'
+__attribute__((section(".x"), unused)) int v;
+int g(int a) { asm volatile("dmb ishst"); return a; }
+#pragma weak g
+#pragma GCC diagnostic push
+int __attribute__((constructor, cold)) h(void) { return 0; }
+SOURCE
+MLX_CC_STATS=1 "$cc" -c -o "$work/passed.o" "$work/passed.c" 2>&1 | sed -n 's/^\(ignored: .*\), first at .*:\([0-9]*\)$/\1 \2/p' | sort > "$work/passed.said"
+printf '%s\n' "ignored: 1 asm that is a trap dmb ishst 2" "ignored: 1 attribute section 1" "ignored: 1 pragma weak 3" > "$work/passed.wanted"
+cmp -s "$work/passed.wanted" "$work/passed.said" || fail "MLX_CC_STATS=1 says otherwise what is passed over (expected < > got): $(diff "$work/passed.wanted" "$work/passed.said")"
+[[ -z $("$cc" -c -o "$work/passed.o" "$work/passed.c" 2>&1) ]] || fail "what is passed over is said without MLX_CC_STATS=1"
+echo "ok   MLX_CC_STATS=1 names the attributes, pragmas and asm statements passed over, and not those that are hints or have their effect"
 
 # The variants: what each predefines, as gcc does.
 variants=0
@@ -276,6 +496,29 @@ for name in "${programs[@]}"; do
     cmp -s "$tests/$name.expected" "$work/sep/$name.host.out" || fail "$name from objects on the host's libc prints otherwise: $(diff "$tests/$name.expected" "$work/sep/$name.host.out" | to_end head -12)"
 done
 echo "ok   -c, mlx-ar, -L and -l: the ${#programs[@]} programs built from objects and archives run alike, on mlxlibc and on the host's libc"
+
+# What the objects are made of.
+"$compiler" --quiet compiler/selfhost/object/parts_check.mlx -o "$work/parts_check" || fail "parts_check does not build"
+answer=$("$work/parts_check" "$work"/sep/*.o) || fail "an object is not divided as it must be: $answer"
+whole=()
+for name in "${programs[@]}"; do
+    one=$("$work/parts_check" "$work/sep/$name.o") || fail "$name.o: $one"
+    [[ $one == "1 divided, 0 whole" ]] || whole+=("$name")
+done
+[[ "${whole[*]}" == "barriers bootasm fileasm savepoints" ]] || fail "the objects not divided are those of ${whole[*]}, not barriers', bootasm's, fileasm's and savepoints' (their asm stands outside functions)"
+nm "$work/sep/objectparts.o" > "$work/objectparts.nm"
+for wanted in 't keptFunction' 'd keptVariable' 'r keptText' 'r texts' 'r handlers' 'R limits' 'W unreferenced'; do
+    grep -q " $wanted\$" "$work/objectparts.nm" || fail "objectparts.o lacks '$wanted': $(cat "$work/objectparts.nm")"
+done
+for name in droppedFunction droppedVariable; do
+    ! grep -q " $name\$" "$work/objectparts.nm" || fail "objectparts.o has $name, which nothing refers to"
+done
+strings -d "$work/sep/objectparts.o" > "$work/objectparts.texts"
+grep -qx "main" "$work/objectparts.texts" || fail "objectparts.o lacks the text of main's __func__"
+for text in droppedFunction unreferenced; do
+    ! grep -qF "$text" "$work/objectparts.texts" || fail "objectparts.o holds the text '$text' among its data, which nothing reads"
+done
+echo "ok   the objects are divided into parts ($answer), and hold what is referred to or marked used, no more"
 # -MD, -MMD, -MF, -MT: the dependency file make and mlx build read.
 mkdir -p "$work/deps"
 printf '#include "deps.h"\nint main(void) { return VALUE; }\n' > "$work/deps/main.c"

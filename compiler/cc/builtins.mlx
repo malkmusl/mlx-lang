@@ -3,11 +3,14 @@
 // `__builtin_bswap32`, `__builtin_ffs`, ...) and `__builtin_alloca` as
 // nodes of kind ast.BITOP (gen.genBitop: bsr, bsf, popcnt, bswap; the
 // stack pointer moved down), and `asm` statements of one
-// operand-less instruction (`asm volatile("pause")`, `asm("" ::: "memory")`,
-// `int3`, `ud2`, the fences) as nodes of kind ast.ASM (gen.genAsm). The
+// operand-less instruction (`asm volatile("pause")`, `int3`, `ud2`, the
+// fences) as nodes of kind ast.ASM (gen.genAsm); those without an
+// instruction (`asm volatile("" ::: "memory")`, `asm("" : "+r"(x))`) as
+// what they say to the optimizer (emptyAsm). The
 // builtins that are plain C (`__builtin_memcpy`, `__builtin_expect`,
 // `__builtin_isnan`, ...) are macros (main.mlx PREDEFINED).
 const base = @import("./base.mlx")
+const passedOver = @import("./passedover.mlx")
 const names = @import("./names.mlx")
 const tokens = @import("./tokens.mlx")
 const cursor = @import("./cursor.mlx")
@@ -29,11 +32,18 @@ pub const FFS: i64 = 5
 // (gen.genAlloca).
 pub const ALLOCA: i64 = 6
 
-// Node.value of an ASM: the instruction.
+// Node.value of an ASM: the instruction. ASM_NOTHING: none, a barrier to
+// the optimizer over all memory (`asm volatile("" ::: "memory")`, the
+// signal fence): what was read before it is read again after it, what was
+// stored before it is stored.
 pub const ASM_NOTHING: i64 = 0
 // `__builtin_unreachable()` is `__asm__("__builtin_unreachable")` (main's
-// PREDEFINED): an ASM_NOTHING whose `high` is 1.
+// PREDEFINED): an ASM_NOTHING whose `high` is 1, no barrier.
 pub const UNREACHABLE_TEXT: []const u8 = "__builtin_unreachable"
+// `__builtin_trap()` is `__asm__("__builtin_trap")`: an ASM_UD2 whose
+// `high` is 1, after which nothing runs. (After a written `asm("ud2")`
+// the next statement does, if a signal handler steps over it.)
+pub const TRAP_TEXT: []const u8 = "__builtin_trap"
 
 // Whether the statement is `__builtin_unreachable();` (alone, or first
 // in a block): a place no run reaches.
@@ -79,6 +89,14 @@ pub const ASM_CODE: i64 = 14
 // a function of them inlined is the instructions and the moves of its
 // operands (fixedAsmBuiltin; gen.genAsmFixed, irgen's EXT_ASM_FIXED).
 pub const ASM_FIXED: i64 = 15
+// The operands of an asm without an instruction (emptyAsm), its lhs the
+// value. ASM_KEEP: read here, by nothing: a value in a register or in the
+// frame until here (WTF's ensureStillAliveHere: the garbage collector
+// scans both for the cells in use), or the address of an object that is to
+// be in memory here. ASM_OPAQUE: the same value as a new one that nothing
+// is known of (WTF::opaque, `asm("" : "+r"(x))`), of the node's type.
+pub const ASM_KEEP: i64 = 16
+pub const ASM_OPAQUE: i64 = 17
 
 // The bit builtin `name` stands for (0 for none) and its width in bits.
 fn bitOperation(name: u32) -> (i64, i64) {
@@ -125,6 +143,113 @@ pub fn inConstant(token: usize) -> usize {
     return n
 }
 
+// The floating builtins that name their operand more than once, and the
+// type each takes (0: its operand's): evaluated once, by what they are
+// here rather than by a macro (`__builtin_isnan(next())`).
+const FABS: i64 = 1
+const ISNAN: i64 = 2
+const ISINF: i64 = 3
+const ISINF_SIGN: i64 = 4
+const ISFINITE: i64 = 5
+
+fn floatOperation(name: u32) -> (i64, usize) {
+    const text = base.nameOf(name)
+    if text.length < 14 || !base.same(text[0..10], "__builtin_") { return -> (0, 0) }
+    var rest = text[10..text.length]
+    if base.same(rest, "isinf_sign") { return -> (ISINF_SIGN, 0) }
+    if base.same(rest, "isinf") { return -> (ISINF, 0) }
+    var ty: usize = 0
+    const last = rest[rest.length - 1]
+    if last == 'f' || last == 'l' {
+        ty = if last == 'f' { types.floatOf() } else { types.ldoubleOf() }
+        rest = rest[0..rest.length - 1]
+    }
+    if base.same(rest, "fabs") { return -> (FABS, if ty == 0 { types.doubleOf() } else { ty }) }
+    if base.same(rest, "isnan") { return -> (ISNAN, ty) }
+    if base.same(rest, "isinf") { return -> (ISINF, ty) }
+    if base.same(rest, "isfinite") || base.same(rest, "finite") { return -> (ISFINITE, ty) }
+    return -> (0, 0)
+}
+
+pub fn isFloatBuiltin(name: u32) -> bool { return floatOperation(name).0 != 0 }
+
+fn typedBinary(kind: u8, lhs: usize, rhs: usize, token: usize) -> usize {
+    const n = ast.binary(kind, lhs, rhs, token)
+    typing.addType(n)
+    return n
+}
+
+fn bitCast(value: usize, ty: usize, token: usize) -> usize {
+    const n = ast.unary(ast.BITCAST, value, token)
+    ast.node(n).*.ty = ty
+    return n
+}
+
+// The magnitude of the float or double `value`: its bits without the sign.
+fn magnitude(value: usize, ty: usize, token: usize) -> usize {
+    const bits = if types.size(ty) == 8 { types.ulongOf() } else { types.uintOf() }
+    const mask = ast.number(if types.size(ty) == 8 { 9223372036854775807 } else { 2147483647 }, token)
+    ast.node(mask).*.ty = bits
+    return bitCast(typedBinary(ast.BITAND, bitCast(value, bits, token), mask, token), ty, token)
+}
+
+pub fn floatBuiltin(token: usize) -> usize {
+    const op = floatOperation(tokens.name(token))
+    cursor.advance()
+    cursor.expect(names.P_LPAREN)
+    const operand = expr.assign()
+    cursor.expect(names.P_RPAREN)
+    typing.addType(operand)
+    const given = types.unqualified(types.referenced(ast.typeOf(operand)))
+    const long = types.kind(given) == types.LDOUBLE
+    const ty = if op.1 != 0 { op.1 } else if types.isFloat(given) || long { given } else { types.doubleOf() }
+    var value = typing.cast(operand, ty)
+    var setup: usize = 0
+    if !expr.withoutEffect(operand) || types.isVolatile(ast.typeOf(operand)) {
+        const holder = typing.temporaryOf(ty, token)
+        setup = stored(typedVariable(holder, token), value, token)
+        value = typedVariable(holder, token)
+    }
+    const wide = types.kind(ty) == types.LDOUBLE
+    // (1e308 * 10: infinity.)
+    const infinite = ast.number(9218868437227405312, token)
+    ast.node(infinite).*.ty = types.doubleOf()
+    const infinity = typing.cast(infinite, ty)
+    var n: usize = 0
+    if op.0 == ISNAN {
+        n = typedBinary(ast.NE, value, value, token)
+    } else if op.0 == ISINF_SIGN {
+        n = typedBinary(ast.SUB, typing.cast(typedBinary(ast.EQ, value, infinity, token), types.intOf()), typing.cast(typedBinary(ast.EQ, value, negated(infinity, token), token), types.intOf()), token)
+    } else if wide {
+        const zero = typing.cast(ast.number(0, token), ty)
+        const one = typing.cast(ast.number(1, token), ty)
+        const less = typedBinary(ast.LT, value, zero, token)
+        const minusZero = typedBinary(ast.LOGAND, typedBinary(ast.EQ, value, zero, token), typedBinary(ast.LT, typedBinary(ast.DIV, one, value, token), zero, token), token)
+        n = ast.make(ast.COND, token)
+        ast.node(n).*.cond = typedBinary(ast.LOGOR, less, minusZero, token)
+        ast.node(n).*.then = negated(value, token)
+        ast.node(n).*.els = value
+        ast.node(n).*.ty = ty
+        if op.0 == ISINF { n = typedBinary(ast.EQ, n, infinity, token) }
+        if op.0 == ISFINITE { n = typedBinary(ast.LT, n, infinity, token) }
+    } else {
+        n = magnitude(value, ty, token)
+        if op.0 == ISINF { n = typedBinary(ast.EQ, n, infinity, token) }
+        if op.0 == ISFINITE { n = typedBinary(ast.LT, n, infinity, token) }
+    }
+    if op.0 != FABS { n = typing.cast(n, types.intOf()) }
+    if setup == 0 { return n }
+    const whole = joined(setup, n, token)
+    ast.node(whole).*.ty = ast.typeOf(n)
+    return whole
+}
+
+fn negated(value: usize, token: usize) -> usize {
+    const n = ast.unary(ast.NEG, value, token)
+    typing.addType(n)
+    return n
+}
+
 // `__builtin_clz(x)` at the name: the node.
 pub fn bitBuiltin(token: usize) -> usize {
     const op = bitOperation(tokens.name(token))
@@ -143,8 +268,7 @@ pub fn bitBuiltin(token: usize) -> usize {
 }
 
 // `asm [volatile] ("text" [: outputs [: inputs [: clobbers]]])` at
-// `asm`: the node. Only an instruction without operands is taken (the
-// clobbers may say "memory").
+// `asm`: the node.
 pub fn asmExpression(token: usize) -> usize {
     cursor.advance()
     while cursor.consume(names.K_VOLATILE) || cursor.consume(names.K_GNU2_VOLATILE) || cursor.consume(names.K_INLINE) || cursor.consume(names.K_GNU2_INLINE) {}
@@ -190,7 +314,8 @@ pub fn asmExpression(token: usize) -> usize {
         const constraint = literalText(cursor.peek())
         cursor.advance()
         cursor.expect(names.P_LPAREN)
-        const e = expr.assign()
+        // (`"+r"(c ? a : b)`: the object chosen.)
+        const e = if colons == 1 { expr.conditionalLvalue(expr.assign()) } else { expr.assign() }
         cursor.expect(names.P_RPAREN)
         typing.addType(e)
         base.putWord(constraintOf + operands * 16, base.keep(constraint))
@@ -211,43 +336,211 @@ pub fn asmExpression(token: usize) -> usize {
         ast.node(n).*.high = 1
         return n
     }
+    if operands == 0 && base.same(trimmed(text), TRAP_TEXT) { ast.node(n).*.high = 1 }
     if ast.node(n).*.value < 0 {
         // Any other instruction: assembled (asm.mlx), the operands put
         // into the template. (Basic asm, without colons, is taken as
         // it is: `%` there is a register's.)
         if operands == 0 {
             const template = if colons == 0 { text } else { substituted(text, 0, 0, token) }
-            if assembler.assemble(unescaped(template)) { return assembledNode(n, 0) }
+            if assembler.assemble(unescaped(template)) { return assembledNode(n, savedRegisters(clobbers), 0, 0) }
             // Another architecture's instruction (`dmb ishst` behind `if
             // (PAS_ARM)`): a trap, should it be reached.
+            passedOver.note("asm that is a trap", base.intern(text), token)
             ast.node(n).*.value = ASM_UD2
             return n
         }
         return withOperands(n, text, operands, constraintOf, nameOf, valueOf, isOutput, clobbers, token)
     }
+    if ast.node(n).*.value == ASM_NOTHING {
+        // (`asm volatile("" ::: "cc")`: no memory, nothing at all.)
+        const memory = colons == 0 || wordIndex("memory", clobbers) >= 0
+        if operands == 0 && memory { return n }
+        return emptyAsm(n, operands, constraintOf, valueOf, isOutput, memory, token)
+    }
     if operands == 0 {
         if ast.node(n).*.value >= ASM_CPUID { tokens.errorAt(token, "this instruction needs operands") }
         return n
     }
-    // `__asm__ volatile("" : "+r"(value))`: a barrier to an optimizer's
-    // reasoning; the operands keep their values.
-    if ast.node(n).*.value == ASM_NOTHING { return n }
     if ast.node(n).*.value < ASM_CPUID && !namesOperand(text) {
         // An instruction of no operands given inputs it does not name
         // (libpas's `int3` with the crash reason in a register for a
-        // debugger): the instruction.
+        // debugger): the instruction after its inputs' evaluation.
         var outputs = false
         var o: usize = 0
         while o < operands {
             if base.getWord(isOutput + o * 8) != 0 { outputs = true }
             o += 1
         }
-        if !outputs { return n }
+        if !outputs { return joined(emptyAsm(ast.make(ast.ASM, token), operands, constraintOf, valueOf, isOutput, false, token), n, token) }
     }
     return withOperands(n, text, operands, constraintOf, nameOf, valueOf, isOutput, clobbers, token)
 }
 
 const MAX_ASM_OPERANDS: usize = 30
+
+fn stored(target: usize, value: usize, token: usize) -> usize {
+    const n = ast.binary(ast.ASSIGN, target, value, token)
+    typing.addType(n)
+    return n
+}
+
+fn typedVariable(o: usize, token: usize) -> usize {
+    const n = ast.variableNode(o, token)
+    typing.addType(n)
+    return n
+}
+
+fn addressOf(e: usize, token: usize) -> usize {
+    const n = ast.unary(ast.ADDR, e, token)
+    typing.addType(n)
+    return n
+}
+
+// The object the lvalue `e` names, as one read and written without
+// evaluating `e` again (`"+r"(*next())` calls next() once): a variable, or
+// one reached through a temporary that holds its address (a member's
+// object's: a bit-field has none). What has to be evaluated for it is
+// joined to placeSetup.
+var placeSetup: usize = 0
+
+fn settledPlace(e: usize, token: usize) -> usize {
+    const kind = ast.kindOf(e)
+    if kind == ast.VAR { return e }
+    if kind == ast.MEMBER {
+        const n = ast.unary(ast.MEMBER, settledPlace(ast.node(e).*.lhs, token), token)
+        ast.node(n).*.member = ast.node(e).*.member
+        ast.node(n).*.ty = ast.typeOf(e)
+        return n
+    }
+    const address = addressOf(e, token)
+    const holder = typing.temporaryOf(ast.typeOf(address), token)
+    placeSetup = joined(placeSetup, stored(typedVariable(holder, token), address, token), token)
+    const n = ast.unary(ast.DEREF, typedVariable(holder, token), token)
+    ast.node(n).*.ty = ast.typeOf(e)
+    return n
+}
+
+fn isGeneric(constraint: []const u8) -> bool {
+    return has(constraint, 'r') || has(constraint, 'q') || has(constraint, 'g') || has(constraint, 'R') || has(constraint, 'Q')
+}
+
+fn asmHint(value: i64, operand: usize, ty: usize, token: usize) -> usize {
+    const n = ast.make(ast.ASM, token)
+    ast.node(n).*.value = value
+    ast.node(n).*.lhs = operand
+    ast.node(n).*.ty = ty
+    return n
+}
+
+// An asm of an empty template with `count` operands: `n`, its barrier (when
+// `memory` is clobbered or an operand is in memory), and what the operands
+// say. gcc's order: every operand is evaluated once; then the (empty)
+// text reads them all and, with "memory", all memory; then the outputs are
+// written. An input or an in-out operand of one word is kept until the
+// text (ASM_KEEP), an in-out one's or a tied output's new value is the old
+// one with nothing known of it (ASM_OPAQUE), as is an output's that
+// nothing sets. One in memory ("m", or of a type no general register
+// holds): its address read by the text, which with the barrier is a read
+// and a write of it.
+fn emptyAsm(n: usize, count: usize, constraintOf: usize, valueOf: usize, isOutput: usize, memory: bool, token: usize) -> usize {
+    placeSetup = 0
+    var barrier = memory
+    var hints: usize = 0
+    var results: usize = 0
+    const inWord = base.alloc(count * 8 + 8)
+    const given = base.alloc(count * 8 + 8)
+    // The operands' evaluation: the outputs' places, the inputs' values.
+    var k: usize = 0
+    while k < count {
+        const constraint = base.bytes(base.getWord(constraintOf + k * 16), base.getWord(constraintOf + k * 16 + 8))
+        const output = base.getWord(isOutput + k * 8) != 0
+        var e = base.getWord(valueOf + k * 8)
+        const ty = types.unqualified(ast.typeOf(e))
+        const scalar = (types.isInteger(ty) && !types.isWide(ty)) || types.kind(ty) == types.PTR || types.kind(ty) == types.BOOL || types.kind(ty) == types.ENUM || (types.isFloat(ty) && types.size(ty) <= 8)
+        const inMemory = !isGeneric(constraint) && (has(constraint, 'm') || has(constraint, 'o') || has(constraint, 'V'))
+        if types.kind(ty) == types.FUNC || types.kind(ty) == types.ARRAY {
+            // (Its address, whichever the constraint.)
+            if inMemory { barrier = true }
+            base.putWord(given + k * 8, addressOf(e, token))
+        } else if scalar && !inMemory {
+            base.putWord(inWord + k * 8, 1)
+            if output {
+                e = settledPlace(e, token)
+                base.putWord(valueOf + k * 8, e)
+            } else if ast.kindOf(e) != ast.NUM && !(ast.kindOf(e) == ast.VAR && ast.obj(ast.node(e).*.variable).*.isLocal && !types.isVolatile(ast.typeOf(e))) {
+                const holder = typing.temporaryOf(ty, token)
+                placeSetup = joined(placeSetup, stored(typedVariable(holder, token), e, token), token)
+                e = typedVariable(holder, token)
+            }
+            base.putWord(given + k * 8, e)
+        } else {
+            barrier = true
+            if !output && !typing.isLvalue(e) && ast.kindOf(e) != ast.MEMBER {
+                const holder = typing.temporaryOf(ty, token)
+                placeSetup = joined(placeSetup, stored(typedVariable(holder, token), e, token), token)
+                e = typedVariable(holder, token)
+            }
+            base.putWord(valueOf + k * 8, e)
+            const holder = typing.temporaryOf(types.pointerTo(ty), token)
+            placeSetup = joined(placeSetup, stored(typedVariable(holder, token), typing.cast(addressOf(e, token), types.pointerTo(ty)), token), token)
+            base.putWord(given + k * 8, typedVariable(holder, token))
+        }
+        k += 1
+    }
+    k = 0
+    while k < count {
+        const constraint = base.bytes(base.getWord(constraintOf + k * 16), base.getWord(constraintOf + k * 16 + 8))
+        const output = base.getWord(isOutput + k * 8) != 0
+        const place = base.getWord(valueOf + k * 8)
+        const value = base.getWord(given + k * 8)
+        if !output || base.getWord(inWord + k * 8) == 0 {
+            // (The input tied to an output is what that output takes.)
+            if tiedTo(constraint) < 0 || base.getWord(inWord + k * 8) == 0 { hints = joined(hints, asmHint(ASM_KEEP, value, types.voidOf(), token), token) }
+        } else {
+            const ty = types.unqualified(ast.typeOf(place))
+            var source: usize = 0
+            if has(constraint, '+') { source = value }
+            var i: usize = 0
+            while i < count {
+                const other = base.bytes(base.getWord(constraintOf + i * 16), base.getWord(constraintOf + i * 16 + 8))
+                if base.getWord(isOutput + i * 8) == 0 && base.getWord(inWord + i * 8) != 0 && tiedTo(other) == @intCast(i64, k) { source = base.getWord(given + i * 8) }
+                i += 1
+            }
+            if source == 0 {
+                source = ast.number(0, token)
+                typing.addType(source)
+            }
+            const fresh = typing.temporaryOf(ty, token)
+            hints = joined(hints, stored(typedVariable(fresh, token), asmHint(ASM_OPAQUE, typing.cast(source, ty), ty, token), token), token)
+            results = joined(results, stored(place, typedVariable(fresh, token), token), token)
+        }
+        k += 1
+    }
+    var result = placeSetup
+    if barrier {
+        ast.node(n).*.value = ASM_NOTHING
+        ast.node(n).*.ty = types.voidOf()
+        result = joined(result, n, token)
+    }
+    if hints != 0 { result = joined(result, hints, token) }
+    if results != 0 { result = joined(result, results, token) }
+    if result == 0 {
+        result = ast.make(ast.NULL_EXPR, token)
+        ast.node(result).*.ty = types.voidOf()
+    }
+    return result
+}
+
+// The output an input's constraint names (`"0"`), -1 for none.
+fn tiedTo(constraint: []const u8) -> i64 {
+    var i: usize = 0
+    while i < constraint.length {
+        if constraint[i] >= '0' && constraint[i] <= '9' { return @intCast(i64, constraint[i] - '0') }
+        i += 1
+    }
+    return -1
+}
 
 pub fn isFixedAsmBuiltin(name: u32) -> bool {
     const text = base.nameOf(name)
@@ -291,7 +584,7 @@ pub fn fixedAsmBuiltin(token: usize) -> usize {
 
 // The ASM_FIXED node of `text` over the operands (unsigned longs, 0 for
 // one not given).
-fn fixedAsmNode(text: []const u8, a: usize, b: usize, c: usize, token: usize) -> usize {
+pub fn fixedAsmNode(text: []const u8, a: usize, b: usize, c: usize, token: usize) -> usize {
     const n = ast.make(ast.ASM, token)
     ast.node(n).*.ty = types.longOf()
     ast.node(n).*.value = ASM_FIXED
@@ -368,6 +661,7 @@ fn withImmediateValue(text: []const u8, value: i64) -> []const u8 {
 // The registers the operands are given, by slot: rax, rcx, rdx, rbx,
 // rsi, rdi, r8, r9, r10 (r11 holds the slots' address).
 const ASM_SLOTS: usize = 9
+const RBX_SLOT: usize = 3
 const SLOT_REGISTERS = "0 1 2 3 6 7 8 9 10"
 const REGISTERS64 = "rax rcx rdx rbx rsp rbp rsi rdi r8 r9 r10 r11 r12 r13 r14 r15"
 const REGISTERS32 = "eax ecx edx ebx esp ebp esi edi r8d r9d r10d r11d r12d r13d r14d r15d"
@@ -428,6 +722,44 @@ fn clobberedRegister(name: []const u8) -> i64 {
     return r
 }
 
+// The register `register long n asm("r10")` asks for, its number plus
+// one.
+pub fn registerNamed(name: u32, token: usize) -> u8 {
+    const r = clobberedRegister(base.nameOf(name))
+    if r < 0 { tokens.errorAt(token, base.join("no register of this name: ", base.nameOf(name))) }
+    return @intCast(u8, r + 1)
+}
+
+// The slot of the register the variable `e` was declared to be in, for an
+// operand that may be in any (-1: none asked for).
+fn slotAskedFor(e: usize, constraint: []const u8, token: usize) -> i64 {
+    if ast.kindOf(e) != ast.VAR || (!isGeneric(constraint) && !has(constraint, 'r')) { return -1 }
+    const asked = ast.obj(ast.node(e).*.variable).*.asmRegister
+    if asked == 0 { return -1 }
+    var slot: usize = 0
+    while slot < ASM_SLOTS {
+        if slotRegister(slot) + 1 == @intCast(usize, asked) { return @intCast(i64, slot) }
+        slot += 1
+    }
+    tokens.errorAt(token, base.join("inline assembly with a variable in this register is not supported: ", word(REGISTERS64, @intCast(usize, asked) - 1)))
+    return -1
+}
+
+// The callee-saved registers (a bit per number) an asm's clobbers name:
+// kept around its text (gen.asmCode).
+fn savedRegisters(clobbers: []const u8) -> u64 {
+    var saved: u64 = 0
+    var c: usize = 0
+    while c < 64 {
+        const clobber = word(clobbers, c)
+        c += 1
+        if clobber.length == 0 { continue }
+        const r = clobberedRegister(clobber)
+        if r == 3 || r == 5 || r >= 12 { saved = saved | (@intCast(u64, 1) << @intCast(u6, r)) }
+    }
+    return saved
+}
+
 // The operands' places: per operand its kind (1 a register, 2 memory
 // at the address in a register, 3 a constant), slot and constant.
 const PLACE_REGISTER: usize = 1
@@ -460,7 +792,7 @@ fn withOperands(n: usize, text: []const u8, count: usize, constraintOf: usize, n
     // The slots taken: by a constraint naming the register, a clobber,
     // or an operand given it.
     var taken: u64 = 0
-    var saved: u64 = 0
+    var saved = savedRegisters(clobbers)
     var c: usize = 0
     while c < 64 {
         const clobber = word(clobbers, c)
@@ -473,8 +805,6 @@ fn withOperands(n: usize, text: []const u8, count: usize, constraintOf: usize, n
                 if @intCast(i64, slotRegister(slot)) == r { taken = taken | (@intCast(u64, 1) << @intCast(u6, slot)) }
                 slot += 1
             }
-            // (A callee-saved register is kept around the text.)
-            if r == 5 || r >= 12 { saved = saved | (@intCast(u64, 1) << @intCast(u6, r)) }
         }
     }
     // First the constraints naming a register, then the ties, then the
@@ -500,7 +830,8 @@ fn withOperands(n: usize, text: []const u8, count: usize, constraintOf: usize, n
                 if ch >= '0' && ch <= '9' { tie = @intCast(i64, ch - '0') }
                 i += 1
             }
-            const generic = has(constraint, 'r') || has(constraint, 'q') || has(constraint, 'g') || has(constraint, 'R') || has(constraint, 'Q')
+            if fixedSlot < 0 && tie < 0 { fixedSlot = slotAskedFor(e, constraint, token) }
+            const generic = isGeneric(constraint)
             const memory = !generic && (has(constraint, 'm') || has(constraint, 'o') || has(constraint, 'V'))
             const constant = !generic && !memory && fixedSlot < 0 && tie < 0 && (has(constraint, 'i') || has(constraint, 'n') || has(constraint, 'e') || has(constraint, 'Z') || has(constraint, 'I') || has(constraint, 'J') || has(constraint, 'K') || has(constraint, 'M') || has(constraint, 'N'))
             if pass == 0 && fixedSlot >= 0 {
@@ -523,9 +854,16 @@ fn withOperands(n: usize, text: []const u8, count: usize, constraintOf: usize, n
                     if has(constraint, 'x') || has(constraint, 'v') || has(constraint, 'w') || has(constraint, 't') || has(constraint, 'f') || has(constraint, 'Y') { tokens.errorAt(token, base.join("inline assembly with a floating-point register operand is not supported: ", constraint)) }
                     tokens.errorAt(token, base.join("inline assembly with this constraint is not supported: ", constraint))
                 }
+                // (rbx last, the only one the text's function has to
+                // keep: code that reads it, JavaScriptCore's copy of the
+                // callee-saved registers, finds the caller's in it. "Q":
+                // one of rax, rcx, rdx and rbx, whose second byte has a
+                // name.)
+                const free = if has(constraint, 'Q') && !has(constraint, 'r') { @intCast(usize, 3) } else { ASM_SLOTS }
                 var slot: usize = 0
-                while slot < ASM_SLOTS && (taken & (@intCast(u64, 1) << @intCast(u6, slot))) != 0 { slot += 1 }
-                if slot == ASM_SLOTS { tokens.errorAt(token, "inline assembly with too many register operands") }
+                while slot < free && (slot == RBX_SLOT || (taken & (@intCast(u64, 1) << @intCast(u6, slot))) != 0) { slot += 1 }
+                if slot == free { slot = RBX_SLOT }
+                if slot == RBX_SLOT && (taken & (1 << RBX_SLOT)) != 0 { tokens.errorAt(token, "inline assembly with too many register operands") }
                 taken = taken | (@intCast(u64, 1) << @intCast(u6, slot))
                 base.putWord(placeKind + k * 8, if memory { PLACE_MEMORY } else { PLACE_REGISTER })
                 base.putWord(placeSlot + k * 8, slot)
@@ -539,14 +877,30 @@ fn withOperands(n: usize, text: []const u8, count: usize, constraintOf: usize, n
     // The slots: the inputs stored before, the outputs read after.
     const ulong = types.ulongOf()
     const slots = typing.temporaryOf(types.arrayOf(ulong, @intCast(i64, ASM_SLOTS)), token)
-    var result: usize = 0
+    // Each operand is evaluated once: a register output's object before
+    // the text, though it is read before it and written after it.
+    var loadedSlots: u32 = 0
+    var storedSlots: u32 = 0
+    placeSetup = 0
     var k: usize = 0
+    while k < count {
+        if base.getWord(isOutput + k * 8) != 0 && base.getWord(placeKind + k * 8) == PLACE_REGISTER { base.putWord(valueOf + k * 8, settledPlace(base.getWord(valueOf + k * 8), token)) }
+        k += 1
+    }
+    var result = placeSetup
+    k = 0
     while k < count {
         const kind = base.getWord(placeKind + k * 8)
         const e = base.getWord(valueOf + k * 8)
         const constraint = base.bytes(base.getWord(constraintOf + k * 16), base.getWord(constraintOf + k * 16 + 8))
         const output = base.getWord(isOutput + k * 8) != 0
         const input = !output || has(constraint, '+')
+        if kind != PLACE_CONSTANT {
+            const bit = @intCast(u32, 1) << @intCast(u5, base.getWord(placeSlot + k * 8))
+            if base.getWord(placeSlot + k * 8) == RBX_SLOT { saved = saved | 8 }
+            if input || kind == PLACE_MEMORY { loadedSlots = loadedSlots | bit }
+            if output && kind == PLACE_REGISTER { storedSlots = storedSlots | bit }
+        }
         if kind == PLACE_MEMORY {
             const address = ast.unary(ast.ADDR, e, token)
             typing.addType(address)
@@ -561,8 +915,8 @@ fn withOperands(n: usize, text: []const u8, count: usize, constraintOf: usize, n
         }
         k += 1
     }
-    ast.node(n).*.lhs = slotAddress(slots, 0, token)
-    result = joined(result, assembledNode(n, saved), token)
+    if loadedSlots | storedSlots != 0 { ast.node(n).*.lhs = slotAddress(slots, 0, token) }
+    result = joined(result, assembledNode(n, saved, loadedSlots, storedSlots), token)
     k = 0
     while k < count {
         if base.getWord(isOutput + k * 8) != 0 && base.getWord(placeKind + k * 8) == PLACE_REGISTER {
@@ -578,12 +932,15 @@ fn withOperands(n: usize, text: []const u8, count: usize, constraintOf: usize, n
 
 // The ASM node `n` made to emit the bytes just assembled (assembler.code):
 // value ASM_CODE, its bytes' address in `high` and their number in
-// `label`, the callee-saved registers to keep in `breakLabel`.
-fn assembledNode(n: usize, saved: u64) -> usize {
+// `label`, the callee-saved registers to keep in `breakLabel`, the slots
+// whose registers are loaded before the text and, from bit 16 on, those
+// stored after it in `continueLabel` (gen.asmCode).
+fn assembledNode(n: usize, saved: u64, loadedSlots: u32, storedSlots: u32) -> usize {
     ast.node(n).*.value = ASM_CODE
     ast.node(n).*.high = @intCast(i64, assembler.code)
     ast.node(n).*.label = @intCast(u32, assembler.codeLength)
     ast.node(n).*.breakLabel = @intCast(u32, saved)
+    ast.node(n).*.continueLabel = loadedSlots | (storedSlots << 16)
     // The calls and jumps of symbols in it (asm.symbols).
     ast.node(n).*.extra = assembler.symbols
     return n
@@ -817,7 +1174,7 @@ fn instruction(text: []const u8, token: usize) -> i64 {
     if base.same(text, "mfence") || base.same(text, "lock; orl $0, (%%rsp)") || base.same(text, "lock; orl $0, (%rsp)") || base.same(text, "lock; orl $0,(%%rsp)") || base.same(text, "lock; orl $0, (%%esp)") { return ASM_MFENCE }
     if base.same(text, "lfence") { return ASM_LFENCE }
     if base.same(text, "sfence") { return ASM_SFENCE }
-    if base.same(text, "ud2") { return ASM_UD2 }
+    if base.same(text, "ud2") || base.same(text, TRAP_TEXT) { return ASM_UD2 }
     if base.same(text, "cpuid") { return ASM_CPUID }
     if base.same(text, "rdtsc") { return ASM_RDTSC }
     if base.same(text, "xgetbv") { return ASM_XGETBV }
@@ -892,6 +1249,7 @@ fn isBinaryMath(stem: []const u8) -> bool {
 
 // --- prefix snapshot state (tools/cc_snapshot_state.py writes this) ---
 pub fn keepState() -> void {
+    base.keepState(@intFromPtr(&placeSetup), @sizeOf(@typeOf(placeSetup)))
     base.keepState(@intFromPtr(&placeKind), @sizeOf(@typeOf(placeKind)))
     base.keepState(@intFromPtr(&placeSlot), @sizeOf(@typeOf(placeSlot)))
     base.keepState(@intFromPtr(&placeValue), @sizeOf(@typeOf(placeValue)))

@@ -16,6 +16,8 @@ const gpu = @import("std.gpu")
 const gvideo = @import("std.gpu.video")
 const hdecode = @import("std.h264.decode")
 const hevcdecode = @import("std.h265.decode")
+const codecs = @import("std.codec_share")
+const convert = @import("std.gpu.convert")
 const vkvideo = @import("std.vulkan.video")
 const loader = @import("std.vulkan.loader")
 const environment_module = @import("./environment.mlx")
@@ -232,6 +234,16 @@ pub fn seek(address: usize, index: usize, time: u64) -> void {
     const d = demuxerAt(address)
     mp4.seek(&d.*.movie, index, time)
     if index < d.*.movie.trackCount { d.*.cursors[index] = mp4.seekListed(&d.*.samples, index, time) }
+}
+
+// Goes on at the track's last sync sample up to `time`, what comes before
+// it left out: 1, or 0 when none lies between.
+pub fn seekOn(address: usize, index: usize, time: u64) -> u32 {
+    if address == 0 { return 0 }
+    const d = demuxerAt(address)
+    if mp4.seekOn(&d.*.movie, index, time) { return 1 }
+    if index >= d.*.movie.trackCount { return 0 }
+    return if mp4.seekListedOn(&d.*.samples, index, &d.*.cursors[index], time) { 1 } else { 0 }
 }
 
 pub fn sampleCount(address: usize) -> usize {
@@ -465,9 +477,9 @@ const VideoDecoder = struct {
     // The GPU's decoder, a session of its own on the players' one device
     // (`card`, under its lock).
     decoder: *gvideo.Decoder
-    // The CPU's decoder (std.h264.decode's pool of threads) and what its
-    // frames are read with: the visible part of the picture and the
-    // colour conversion.
+    // The CPU's decoder (std.h264.decode's pool, on the threads all the
+    // players share: crew) and what its frames are read with: the visible
+    // part of the picture, the colour conversion and its working memory.
     cpu: *hdecode.Pool
     // H.265 on the CPU (std.h265.decode's pool, made at the first H.265
     // picture the GPU's decoder cannot take); whether the last picture
@@ -484,6 +496,10 @@ const VideoDecoder = struct {
     matrix: u32
     fullRange: bool
     conversion: gvideo.Conversion
+    scratch: usize
+    scratchBytes: usize
+    // Whether it goes before the other players' (videoSetFirst).
+    first: bool
     // The first pictures of a stream of the GPU's decoder, and of each
     // new size, are decoded by the CPU's too (`cpu`, while `checking`)
     // and compared as they are read: a device that decodes wrongly, or
@@ -531,6 +547,9 @@ pub fn videoOpen() -> usize {
     v.*.checkedHeight = 0
     v.*.failedStep = 0
     v.*.reportLength = 0
+    v.*.scratch = 0
+    v.*.scratchBytes = 0
+    v.*.first = false
     const choice = getenv("MLX_VIDEO_DECODER\x00".pointer)
     var wantGpu = true
     var wantCpu = true
@@ -547,7 +566,7 @@ pub fn videoOpen() -> usize {
         return address
     }
     if wantCpu {
-        const cpu = hdecode.createPool(allocator(), cpuThreads())
+        const cpu = hdecode.createPoolAmong(allocator(), cpuThreads())
         if cpu != null {
             v.*.cpu = cpu.?
             v.*.kind = KIND_CPU
@@ -752,11 +771,16 @@ pub fn videoClose(address: usize) -> void {
         hdecode.destroyPool(v.*.cpu)
     }
     if v.*.hasHevc { hevcdecode.destroyPool(v.*.hevc) }
+    free(v.*.scratch)
     free(address)
 }
 
-// The CPU decoder's threads: MLX_VIDEO_THREADS, else one for each
-// processor but the caller's, at most 16 (pictures decoded at once).
+// How many pictures all the process's players decode at once, on the
+// threads of std.task's pool and their own (std.codec_share divides them:
+// with one or none, each picture is decoded by its player's thread):
+// MLX_VIDEO_THREADS, else half the processors, one at least: the page,
+// its compositor and the other programs have the rest, and more pictures
+// at once than that cost memory and come out no sooner.
 fn cpuThreads() -> usize {
     const text = getenv("MLX_VIDEO_THREADS\x00".pointer)
     if text != 0 {
@@ -769,9 +793,44 @@ fn cpuThreads() -> usize {
         }
         if k > 0 { return value }
     }
-    const processors = std.os.processorCount()
-    if processors <= 1 { return 0 }
-    return if processors - 1 > hdecode.MAX_THREADS { hdecode.MAX_THREADS } else { processors - 1 }
+    const half = std.os.processorCount() / 2
+    if half < 1 { return 1 }
+    return if half > hdecode.MAX_THREADS { hdecode.MAX_THREADS } else { half }
+}
+
+// Whether the player goes before the others (it is the one heard, or the
+// one that fills the window): it has the threads, and the others decode
+// each on its own meanwhile.
+pub fn videoSetFirst(address: usize, first: u32) -> void {
+    if address == 0 { return }
+    const v = videoAt(address)
+    v.*.first = first != 0
+    share(v)
+}
+
+fn share(v: *VideoDecoder) -> void {
+    const weight = if v.*.first { codecs.WEIGHT_FIRST } else { codecs.WEIGHT_COMMON }
+    if v.*.kind == KIND_CPU || v.*.checking { hdecode.setWeight(v.*.cpu, weight) }
+    if v.*.hasHevc { hevcdecode.setWeight(v.*.hevc, weight) }
+}
+
+// The next picture decoded is left without its loop filter by the CPU's
+// decoder: one that is late and that no other picture is made from.
+pub fn videoLeaveUnfiltered(address: usize) -> void {
+    if address == 0 { return }
+    const v = videoAt(address)
+    if v.*.hasHevc && v.*.hevcOnCpu { hevcdecode.leaveUnfiltered(v.*.hevc) }
+    if v.*.kind == KIND_CPU { hdecode.leaveUnfiltered(v.*.cpu) }
+}
+
+// The bytes of the CPU's decoded pictures the decoder holds.
+pub fn videoMemory(address: usize) -> usize {
+    if address == 0 { return 0 }
+    const v = videoAt(address)
+    var bytes = v.*.scratchBytes
+    if v.*.kind == KIND_CPU || v.*.checking { bytes += hdecode.poolBytes(v.*.cpu) }
+    if v.*.hasHevc { bytes += hevcdecode.poolBytes(v.*.hevc) }
+    return bytes
 }
 
 // The next picture to present: std.h264's next output for the GPU's
@@ -820,10 +879,11 @@ fn beginCheck(v: *VideoDecoder, h: *h264.Decoder) -> void {
     v.*.toCompare = COMPARED_PICTURES
     v.*.toLookAt = LOOKED_AT_PICTURES
     if v.*.checking { return }
-    const pool = hdecode.createPool(allocator(), cpuThreads())
+    const pool = hdecode.createPoolAmong(allocator(), cpuThreads())
     if pool == null { return }
     v.*.cpu = pool.?
     v.*.checking = true
+    share(v)
 }
 
 // Whether the check goes on after the picture in `slot` was read from
@@ -840,7 +900,7 @@ fn comparePicture(v: *VideoDecoder, slot: usize, pixels: [*]u8, stride: usize) -
     const memory = malloc(width * height * 4)
     if memory == 0 { return true }
     const wanted: [*]u8 = unsafe { @ptrFromInt([*]u8, memory) }
-    if !readCpuFrame(v, slot, wanted, width * 4) {
+    if !readCpuFrame(v, slot, 1, wanted, width * 4) {
         free(memory)
         return true
     }
@@ -941,11 +1001,12 @@ pub fn videoUseCpu(address: usize) -> u32 {
         if text[0] == 103 { return 0 }
     }
     if !v.*.checking {
-        const pool = hdecode.createPool(allocator(), cpuThreads())
+        const pool = hdecode.createPoolAmong(allocator(), cpuThreads())
         if pool == null { return 0 }
         v.*.cpu = pool.?
     }
     leaveGpu(v)
+    share(v)
     return 1
 }
 
@@ -984,10 +1045,11 @@ pub fn videoDecode(address: usize, h264Address: usize, bytes: usize) -> u32 {
             v.*.gpuHevc = 2
         }
         if !v.*.hasHevc {
-            const pool = hevcdecode.createPool(allocator(), cpuThreads())
+            const pool = hevcdecode.createPoolAmong(allocator(), cpuThreads())
             if pool == null { return NO_MEMORY }
             v.*.hevc = pool.?
             v.*.hasHevc = true
+            share(v)
         }
         v.*.hevcOnCpu = true
         const hevc = h265At(h264Address)
@@ -1105,28 +1167,26 @@ pub fn videoHeight(address: usize) -> u32 {
     return gvideo.height(v.*.decoder)
 }
 
+// How much smaller each way the frames may be read (videoReadFrame's
+// `by`) that are shown on `shownWidth` x `shownHeight` pixels: 1 when they
+// are not much smaller than the picture, or when the GPU's decoder has
+// them (it reads whole ones).
+pub fn videoDivisor(address: usize, shownWidth: u32, shownHeight: u32) -> u32 {
+    if address == 0 { return 1 }
+    const v = videoAt(address)
+    if !framesOnCpu(v) { return 1 }
+    return @intCast(u32, convert.divisor(@intCast(usize, v.*.width), @intCast(usize, v.*.height), @intCast(usize, shownWidth), @intCast(usize, shownHeight)))
+}
+
 // The frame in `slot` (one next_output gave) as BGRA rows `stride`
-// bytes apart at `out`: 1 when read.
-pub fn videoReadFrame(address: usize, slot: u32, out: usize, stride: usize) -> u32 {
-    if address == 0 || out == 0 { return 0 }
+// bytes apart at `out`, its width and height divided by `by` (rounded up;
+// videoDivisor's, 1 for the whole): 1 when read.
+pub fn videoReadFrame(address: usize, slot: u32, by: u32, out: usize, stride: usize) -> u32 {
+    if address == 0 || out == 0 || by == 0 { return 0 }
     const pixels: [*]u8 = unsafe { @ptrFromInt([*]u8, out) }
     const v = videoAt(address)
-    if v.*.hasHevc && v.*.hevcOnCpu {
-        if @intCast(usize, slot) >= h265.SLOTS || v.*.width == 0 { return 0 }
-        hevcdecode.awaitSlot(v.*.hevc, @intCast(usize, slot))
-        const planes = hevcdecode.poolPlanes(v.*.hevc, @intCast(usize, slot))
-        if planes.width < v.*.cropX + v.*.width || planes.height < v.*.cropY + v.*.height { return 0 }
-        var y: [*]const u8 = undefined
-        var cb: [*]const u8 = undefined
-        var cr: [*]const u8 = undefined
-        if !hevcdecode.poolPlanes8(v.*.hevc, @intCast(usize, slot), &y, &cb, &cr) { return 0 }
-        const lumaStride = @intCast(usize, planes.width)
-        const chromaStride = lumaStride / 2
-        const chromaAt = @intCast(usize, v.*.cropY / 2) * chromaStride + @intCast(usize, v.*.cropX / 2)
-        gvideo.convertI420(&v.*.conversion, &y[@intCast(usize, v.*.cropY) * lumaStride + @intCast(usize, v.*.cropX)], lumaStride, &cb[chromaAt], &cr[chromaAt], chromaStride, @intCast(usize, v.*.width), @intCast(usize, v.*.height), pixels, stride)
-        return 1
-    }
-    if v.*.kind == KIND_CPU { return if readCpuFrame(v, @intCast(usize, slot), pixels, stride) { 1 } else { 0 } }
+    if framesOnCpu(v) { return if readCpuFrame(v, @intCast(usize, slot), @intCast(usize, by), pixels, stride) { 1 } else { 0 } }
+    if by != 1 { return 0 }
     sync.lockWord(&cardWord)
     const read = gvideo.readFrame(v.*.decoder, @intCast(usize, slot), pixels, stride)
     sync.unlockWord(&cardWord)
@@ -1134,7 +1194,7 @@ pub fn videoReadFrame(address: usize, slot: u32, out: usize, stride: usize) -> u
         if !read {
             say(v, "the GPU's picture is not read back")
             leaveGpu(v)
-            return if readCpuFrame(v, @intCast(usize, slot), pixels, stride) { 1 } else { 0 }
+            return if readCpuFrame(v, @intCast(usize, slot), 1, pixels, stride) { 1 } else { 0 }
         }
         const width = gvideo.width(v.*.decoder)
         const height = gvideo.height(v.*.decoder)
@@ -1148,17 +1208,58 @@ pub fn videoReadFrame(address: usize, slot: u32, out: usize, stride: usize) -> u
     return if read { 1 } else { 0 }
 }
 
-// The CPU decoder's H.264 frame in `slot`, waited for, as BGRA rows.
-fn readCpuFrame(v: *VideoDecoder, slot: usize, pixels: [*]u8, stride: usize) -> bool {
-    if slot >= h264.SLOTS || v.*.width == 0 { return false }
-    hdecode.awaitSlot(v.*.cpu, slot)
-    const planes = hdecode.poolPlanes(v.*.cpu, slot)
-    if planes.width < v.*.cropX + v.*.width || planes.height < v.*.cropY + v.*.height { return false }
-    const lumaStride = @intCast(usize, planes.width)
-    const chromaStride = lumaStride / 2
-    const luma: [*]const u8 = &planes.y[@intCast(usize, v.*.cropY) * lumaStride + @intCast(usize, v.*.cropX)]
-    const chromaAt = @intCast(usize, v.*.cropY / 2) * chromaStride + @intCast(usize, v.*.cropX / 2)
-    gvideo.convertI420(&v.*.conversion, luma, lumaStride, &planes.cb[chromaAt], &planes.cr[chromaAt], chromaStride, @intCast(usize, v.*.width), @intCast(usize, v.*.height), pixels, stride)
+// The CPU decoder's frame in `slot`, waited for, as BGRA rows, divided by
+// `by` each way.
+fn readCpuFrame(v: *VideoDecoder, slot: usize, by: usize, pixels: [*]u8, stride: usize) -> bool {
+    if v.*.width == 0 || v.*.height == 0 || by > convert.MOST { return false }
+    var picture: convert.Picture = undefined
+    var codedWidth: u32 = 0
+    var codedHeight: u32 = 0
+    if v.*.hasHevc && v.*.hevcOnCpu {
+        if slot >= h265.SLOTS { return false }
+        hevcdecode.awaitSlot(v.*.hevc, slot)
+        const planes = hevcdecode.poolPlanes(v.*.hevc, slot)
+        codedWidth = planes.width
+        codedHeight = planes.height
+        picture.y = @intFromPtr(planes.y)
+        picture.cb = @intFromPtr(planes.cb)
+        picture.cr = @intFromPtr(planes.cr)
+        picture.wide = true
+        picture.depth = planes.bitDepth
+    } else {
+        if slot >= h264.SLOTS { return false }
+        hdecode.awaitSlot(v.*.cpu, slot)
+        const planes = hdecode.poolPlanes(v.*.cpu, slot)
+        codedWidth = planes.width
+        codedHeight = planes.height
+        picture.y = @intFromPtr(planes.y)
+        picture.cb = @intFromPtr(planes.cb)
+        picture.cr = @intFromPtr(planes.cr)
+        picture.wide = false
+        picture.depth = 8
+    }
+    // (Also a slot that holds no picture.)
+    if codedWidth < v.*.cropX + v.*.width || codedHeight < v.*.cropY + v.*.height { return false }
+    const sample: usize = if picture.wide { 2 } else { 1 }
+    const cropX = @intCast(usize, v.*.cropX)
+    const cropY = @intCast(usize, v.*.cropY)
+    picture.width = @intCast(usize, v.*.width)
+    picture.height = @intCast(usize, v.*.height)
+    picture.lumaStride = @intCast(usize, codedWidth)
+    picture.chromaStride = picture.lumaStride / 2
+    picture.y += (cropY * picture.lumaStride + cropX) * sample
+    const chromaAt = (cropY / 2 * picture.chromaStride + cropX / 2) * sample
+    picture.cb += chromaAt
+    picture.cr += chromaAt
+    const wanted = convert.scratchSize(picture.width)
+    if v.*.scratchBytes < wanted {
+        free(v.*.scratch)
+        v.*.scratchBytes = 0
+        v.*.scratch = malloc(wanted)
+        if v.*.scratch == 0 { return false }
+        v.*.scratchBytes = wanted
+    }
+    convert.convert(&v.*.conversion, &picture, by, pixels, stride, unsafe { @ptrFromInt([*]u8, v.*.scratch) })
     return true
 }
 

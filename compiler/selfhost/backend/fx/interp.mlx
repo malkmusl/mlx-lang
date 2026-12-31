@@ -1,0 +1,1048 @@
+// The interpreter of the IR: a Func run on given arguments in a model
+// of the machine, for the tests of the passes (the same function before
+// and after a pass must do the same) and for the text tests.
+//
+// The model. A value is a u64 (a float its bits, an f32 in the low 32);
+// a tuple two. Memory is words found by address: an object's bytes
+// start as 0, every other byte is a number made of its address (the
+// same in both runs), so a load of unknown memory has a definite value.
+// A call or an opaque the model cannot run gives a result made of what
+// it was given, and mixes into the *trace* everything the callee could
+// see: its identity, its arguments and a digest of the memory written
+// so far (the world's and that of the objects whose address has escaped
+// in this run: was given to a call or stored where a callee can read
+// it). After it all that memory holds new unknown values. Two runs that end
+// with the same status, the same result and the same trace did the
+// same as far as the model sees. Traps (address below 4096, a division
+// by zero or INT_MIN / -1, a `trap`) end a run with the trace so far.
+//
+// Not run (status UNSUPPORTED, so nothing is concluded): 32-bit values
+// (`i32`, trunc/zext/sext), clz/ctz, bswap, the packed conversions,
+// square roots and reciprocals (vops.eval), and the float operations
+// the first compiler of the bootstrap has no builtin for (fsqrt,
+// fround, the conversions with unsigned integers; those with signed ones are written out below, but for an
+// integer beyond 2^53 to an f32). The lane that first needs one adds its
+// rule here, in what mlx0 compiles.
+const ir = @import("./ir.mlx")
+const ops = @import("./ops.mlx")
+const client = @import("./client.mlx")
+const libcalls = @import("./passes/libcalls.mlx")
+const alias = @import("./alias.mlx")
+const summary = @import("./summary.mlx")
+const vops = @import("./vops.mlx")
+
+const NONE32: u32 = 0xFFFFFFFF
+
+pub const DONE: u8 = 0
+pub const TRAPPED: u8 = 1
+pub const LIMIT: u8 = 2
+pub const UNSUPPORTED: u8 = 3
+// A load or store below address 4096: a trap, but one a pass may
+// remove with the dead load that made it.
+pub const FAULTED: u8 = 4
+
+pub const Outcome = struct {
+    status: u8
+    value0: u64
+    value1: u64
+    trace: u64
+    steps: u64
+    // TRAPPED: the node; UNSUPPORTED: the node.
+    node: u32
+    calls: u32
+    // A load read beyond an object of the function (`beyond`).
+    strayed: bool
+}
+
+const OBJECT_BASE: u64 = 0x700000000000
+const SYM_BASE: u64 = 0x500000000000
+const ARENA_BASE: u64 = 0x600000000000
+const REGION_SHIFT: u6 = 28
+const REGION_MIDDLE: u64 = 0x8000000
+
+const Machine = struct {
+    f: *ir.Func
+    s: *ir.Session
+    seed: u64
+    epoch: u64
+    trace: u64
+    worldDigest: u64
+    objectDigest: u64
+    keys: [*]u64
+    words: [*]u64
+    stamps: [*]u64
+    capacity: usize
+    used: usize
+    values: [*]u64
+    seconds: [*]u64
+    status: u8
+    strayed: bool
+    at: u32
+    calls: u32
+    // The bytes of the arena given out so far.
+    arena: u64
+    // Per object: 1 from the moment its address left the function in
+    // this run (given to a call, stored where a callee can read it).
+    // Found while running, from the values: what a function does, not
+    // how its code is written, decides it.
+    escaped: [*]u8
+    // Per object: the epoch of the last call made while it had escaped
+    // (0: none); what was written before holds unknown values since.
+    clobber: [*]u64
+}
+
+inline fn mix(a: u64, b: u64) -> u64 {
+    var x = (a ^ b) *% 0x9E3779B97F4A7C15
+    x = x ^ (x >> 29)
+    x = x *% 0xBF58476D1CE4E5B9
+    return x ^ (x >> 32)
+}
+
+// The object a word (or a value taken for an address) lies in; NONE32
+// for the world and the symbols. An object's address plus an unknown
+// number (what a call brought) is no address of an object, whichever
+// one's region it falls into: beyond its bytes and a page on both sides
+// there is nothing of it. (A place in the caller's or the client's
+// frame, whose bytes nobody says, has its whole region.)
+fn objectOf(m: *Machine, address: u64) -> u32 {
+    if address < OBJECT_BASE { return NONE32 }
+    const index = (address - OBJECT_BASE) >> REGION_SHIFT
+    if index >= @intCast(u64, m.*.f.*.objectCount) { return NONE32 }
+    const object = &m.*.f.*.objects[@intCast(usize, index)]
+    if object.*.flags & (ir.O_PINNED | ir.O_INCOMING) == 0 {
+        const from_page = address -% (OBJECT_BASE +% (index << REGION_SHIFT) +% REGION_MIDDLE) +% 4096
+        if from_page > @intCast(u64, object.*.bytes) + 8192 { return NONE32 }
+    }
+    return @intCast(u32, index)
+}
+
+fn slot(m: *Machine, word: u64) -> usize {
+    var at = @intCast(usize, mix(word, 0x51) & @intCast(u64, m.*.capacity - 1))
+    while m.*.keys[at] != 0 && m.*.keys[at] != word + 1 {
+        at = (at + 1) & (m.*.capacity - 1)
+    }
+    return at
+}
+
+fn enlarge(m: *Machine) -> void {
+    const old = m.*.capacity
+    const keys = m.*.keys
+    const words = m.*.words
+    const stamps = m.*.stamps
+    m.*.capacity = old * 2
+    unsafe {
+        m.*.keys = @ptrCast([*]u64, ir.alloc(m.*.s, m.*.capacity * 8, 8))
+        m.*.words = @ptrCast([*]u64, ir.alloc(m.*.s, m.*.capacity * 8, 8))
+        m.*.stamps = @ptrCast([*]u64, ir.alloc(m.*.s, m.*.capacity * 8, 8))
+    }
+    var k: usize = 0
+    while k < old {
+        if keys[k] != 0 {
+            const at = slot(m, keys[k] - 1)
+            m.*.keys[at] = keys[k]
+            m.*.words[at] = words[k]
+            m.*.stamps[at] = stamps[k]
+        }
+        k += 1
+    }
+}
+
+// The bytes of the word that are constant data, over `value`. (A byte of
+// such data the client cannot say, one of an address the linker fills
+// in, is an unknown number no call changes.)
+fn withConstants(m: *Machine, word: u64, value: u64) -> u64 {
+    const place = (word << 3) -% SYM_BASE -% REGION_MIDDLE
+    const sym = (place +% REGION_MIDDLE) >> REGION_SHIFT
+    if sym >= @intCast(u64, m.*.f.*.symCount) || place & (1 << 63) != 0 { return value }
+    const record = &m.*.f.*.syms[@intCast(usize, sym)]
+    if record.*.kind != ir.SYM_EXTERNAL || record.*.client == 0 { return value }
+    var byte: [8]u8 = undefined
+    var view: [*]u8 = undefined
+    unsafe { view = @ptrCast([*]u8, &byte) }
+    const offset = (place +% REGION_MIDDLE) -% (sym << REGION_SHIFT) -% REGION_MIDDLE
+    if offset > 0xFFFFFFFF { return value }
+    if !m.*.s.*.client.constantBytes(m.*.s.*.client.context, record.*.client, 0, 0, view) { return value }
+    var bits = mix(mix(word, m.*.seed), 0)
+    var k: usize = 0
+    while k < 8 {
+        if m.*.s.*.client.constantBytes(m.*.s.*.client.context, record.*.client, @intCast(usize, offset) + k, 1, view) {
+            const shift = @intCast(u6, k * 8)
+            bits = (bits & ~(@intCast(u64, 255) << shift)) | (@intCast(u64, byte[0]) << shift)
+        }
+        k += 1
+    }
+    return bits
+}
+
+fn readWord(m: *Machine, word: u64) -> u64 {
+    const value = heldWord(m, word)
+    if word << 3 < SYM_BASE || word << 3 >= OBJECT_BASE { return value }
+    return withConstants(m, word, value)
+}
+
+fn heldWord(m: *Machine, word: u64) -> u64 {
+    const object = objectOf(m, word << 3)
+    const at = slot(m, word)
+    if object != NONE32 {
+        const since = m.*.clobber[object]
+        if m.*.keys[at] != 0 && m.*.stamps[at] >= since { return m.*.words[at] }
+        return if since == 0 { 0 } else { mix(mix(word, m.*.seed), since) }
+    }
+    if m.*.keys[at] != 0 && m.*.stamps[at] == m.*.epoch { return m.*.words[at] }
+    return mix(mix(word, m.*.seed), m.*.epoch)
+}
+
+// Whether the load `id` of an address computed from an object's reads
+// (`address`) beyond the object: a program that does it has no meaning,
+// and what the run makes of the bytes behind the object is no difference
+// (Outcome.strayed).
+fn beyond(m: *Machine, id: u32, address: u64, bytes: u8) -> bool {
+    var place: alias.Place = undefined
+    alias.rootOf(m.*.f, m.*.f.*.nodes[id].a, &place)
+    if place.kind != alias.K_OBJECT || m.*.f.*.objects[place.root].flags & ir.O_INCOMING != 0 { return false }
+    const start = OBJECT_BASE +% (@intCast(u64, place.root) << REGION_SHIFT) +% REGION_MIDDLE
+    return address < start || address -% start +% @intCast(u64, bytes) > @intCast(u64, m.*.f.*.objects[place.root].bytes)
+}
+
+// What a word of an object adds to the digest (nothing while it is 0,
+// as it began).
+inline fn part(word: u64, value: u64) -> u64 { return mix(word, value) -% mix(word, 0) }
+
+// The value, if it is an address in an object, makes that object one a
+// callee can reach: from now on its memory is in the digest, and what
+// it holds escapes with it.
+fn escapeValue(m: *Machine, value: u64) -> void {
+    const object = objectOf(m, value)
+    if object == NONE32 || m.*.escaped[object] != 0 { return }
+    m.*.escaped[object] = 1
+    // (Word by word, not what was written: a word an earlier callee may
+    // have written holds what is read there now.)
+    const first = (OBJECT_BASE +% (@intCast(u64, object) << REGION_SHIFT) +% REGION_MIDDLE) >> 3
+    const words = @intCast(u64, (m.*.f.*.objects[object].bytes + 7) / 8)
+    var k: u64 = 0
+    while k < words {
+        const word = readWord(m, first +% k)
+        m.*.objectDigest = m.*.objectDigest +% part(first +% k, word)
+        escapeValue(m, word)
+        k += 1
+    }
+}
+
+// The call's arguments escape; the objects a callee gives back when it
+// is done (summary.lentTo) are written to `loans`: they are the function's
+// alone again behind the call. The number of them.
+fn escapeArguments(m: *Machine, id: u32, callee: usize, loans: [*]u32) -> u32 {
+    const f = m.*.f
+    const record = &f.*.calls[f.*.nodes[id].aux]
+    var count: u32 = 0
+    var round: u32 = 0
+    while round < 2 {
+        var k: u32 = 0
+        while k < record.*.argCount {
+            const value = val(m, f.*.lists[record.*.args + k])
+            const object = objectOf(m, value)
+            const loan = object != NONE32 && m.*.escaped[object] == 0 && count < 8 && summary.lentTo(f, id, k, callee) != summary.KEPT
+            if round == 0 && !loan { escapeValue(m, value) }
+            if round == 1 && loan {
+                escapeValue(m, value)
+                loans[count] = object
+                count += 1
+            }
+            k += 1
+        }
+        round += 1
+    }
+    return count
+}
+
+fn writeWord(m: *Machine, word: u64, value: u64) -> void {
+    const object = objectOf(m, word << 3)
+    const old = readWord(m, word)
+    if object == NONE32 {
+        m.*.worldDigest = m.*.worldDigest +% mix(word, value) -% mix(word, old)
+        escapeValue(m, value)
+    } else if m.*.escaped[object] != 0 {
+        m.*.objectDigest = m.*.objectDigest +% part(word, value) -% part(word, old)
+        escapeValue(m, value)
+    }
+    var at = slot(m, word)
+    if m.*.keys[at] == 0 {
+        if (m.*.used + 1) * 2 > m.*.capacity {
+            enlarge(m)
+            at = slot(m, word)
+        }
+        m.*.used += 1
+        m.*.keys[at] = word + 1
+    }
+    m.*.words[at] = value
+    m.*.stamps[at] = m.*.epoch
+}
+
+fn read(m: *Machine, address: u64, bytes: u8) -> u64 {
+    if address < 4096 {
+        m.*.status = FAULTED
+        return 0
+    }
+    if bytes == 8 && address & 7 == 0 { return readWord(m, address >> 3) }
+    var value: u64 = 0
+    var k: u8 = 0
+    while k < bytes {
+        const a = address +% @intCast(u64, k)
+        const byte = (readWord(m, a >> 3) >> @intCast(u6, (a & 7) * 8)) & 255
+        value |= byte << @intCast(u6, @intCast(u64, k) * 8)
+        k += 1
+    }
+    return value
+}
+
+fn write(m: *Machine, address: u64, bytes: u8, value: u64) -> void {
+    if address < 4096 {
+        m.*.status = FAULTED
+        return
+    }
+    if bytes == 8 && address & 7 == 0 {
+        writeWord(m, address >> 3, value)
+        return
+    }
+    var k: u8 = 0
+    while k < bytes {
+        const a = address +% @intCast(u64, k)
+        const shift = @intCast(u6, (a & 7) * 8)
+        const byte = (value >> @intCast(u6, @intCast(u64, k) * 8)) & 255
+        const old = readWord(m, a >> 3)
+        writeWord(m, a >> 3, (old & ~(@intCast(u64, 255) << shift)) | (byte << shift))
+        k += 1
+    }
+}
+
+inline fn signExtend(value: u64, bytes: u8) -> u64 {
+    if bytes >= 8 { return value }
+    const shift = @intCast(u6, 64 - @intCast(u64, bytes) * 8)
+    return @bitCast(u64, @bitCast(i64, value << shift) >> shift)
+}
+
+inline fn val(m: *Machine, id: u32) -> u64 { return m.*.values[ir.resolve(m.*.f, id)] }
+
+fn address(m: *Machine, id: u32) -> u64 {
+    const n = &m.*.f.*.nodes[id]
+    const mem = &m.*.f.*.mems[n.*.aux]
+    var at = val(m, n.*.a)
+    if (n.*.op == ops.LOAD || n.*.op == ops.STORE) && n.*.b != NONE32 { at = at +% (val(m, n.*.b) << @intCast(u6, mem.*.scale)) }
+    return at +% @bitCast(u64, @intCast(i64, mem.*.disp))
+}
+
+fn f64of(bits: u64) -> f64 { return @bitCast(f64, bits) }
+fn f32of(bits: u64) -> f32 { return @bitCast(f32, @intCast(u32, bits & 0xFFFFFFFF)) }
+fn bits64(x: f64) -> u64 { return @bitCast(u64, x) }
+fn bits32(x: f32) -> u64 { return @intCast(u64, @bitCast(u32, x)) }
+
+// The float of a node's operand as f64 (an f32 widened: exact).
+fn floatOf(m: *Machine, id: u32) -> f64 {
+    const r = ir.resolve(m.*.f, id)
+    if m.*.f.*.nodes[r].ty == ops.T_F32 { return @floatCast(f64, f32of(m.*.values[r])) }
+    return f64of(m.*.values[r])
+}
+
+fn floatBinary(m: *Machine, n: *ir.Node) -> u64 {
+    const op = n.*.op
+    if op == ops.FMIN || op == ops.FMAX {
+        if n.*.flags & ops.F_NUMBER != 0 && compareFloat(ops.P_EQ, floatOf(m, n.*.b), floatOf(m, n.*.b)) == 0 { return val(m, n.*.a) }
+        const less = compareFloat(if op == ops.FMIN { ops.P_LT } else { ops.P_GT }, floatOf(m, n.*.a), floatOf(m, n.*.b))
+        return val(m, if less != 0 { n.*.a } else { n.*.b })
+    }
+    if n.*.ty == ops.T_F32 {
+        const a = f32of(val(m, n.*.a))
+        const b = f32of(val(m, n.*.b))
+        if op == ops.FADD { return bits32(a + b) }
+        if op == ops.FSUB { return bits32(a - b) }
+        if op == ops.FMUL { return bits32(a * b) }
+        return bits32(a / b)
+    }
+    const a = f64of(val(m, n.*.a))
+    const b = f64of(val(m, n.*.b))
+    if op == ops.FADD { return bits64(a + b) }
+    if op == ops.FSUB { return bits64(a - b) }
+    if op == ops.FMUL { return bits64(a * b) }
+    return bits64(a / b)
+}
+
+// The high 64 bits of the 128-bit product.
+fn highHalf(a: u64, b: u64, signed: bool) -> u64 {
+    const al = a & 0xFFFFFFFF
+    const ah = a >> 32
+    const bl = b & 0xFFFFFFFF
+    const bh = b >> 32
+    const middle = ah * bl + ((al * bl) >> 32)
+    const carried = al * bh + (middle & 0xFFFFFFFF)
+    var high = ah * bh + (middle >> 32) + (carried >> 32)
+    // (A negative factor read as unsigned is 2^64 too large.)
+    if signed && a >> 63 != 0 { high = high -% b }
+    if signed && b >> 63 != 0 { high = high -% a }
+    return high
+}
+
+// The signed integer as an f64, rounded once: both halves are exact as
+// the low bits of 2^52 and 2^52 + 2^31, the addition rounds.
+fn doubleOf(value: u64) -> f64 {
+    const low = @bitCast(f64, 0x4330000000000000 | (value & 0xFFFFFFFF)) - @bitCast(f64, @intCast(u64, 0x4330000000000000))
+    const high = @bitCast(f64, 0x4330000000000000 | ((value >> 32) ^ 0x80000000)) - @bitCast(f64, @intCast(u64, 0x4330000080000000))
+    return high * @bitCast(f64, @intCast(u64, 0x41F0000000000000)) + low
+}
+
+// The float cut to a signed integer (cvttsd2si: what no i64 holds, and a
+// NaN, is INT_MIN).
+fn integerOf(x: f64) -> u64 {
+    const bits = bits64(x)
+    const exponent = (bits >> 52) & 0x7FF
+    if exponent < 1023 { return 0 }
+    if exponent >= 1023 + 63 { return 0x8000000000000000 }
+    const digits = (bits & 0xFFFFFFFFFFFFF) | 0x10000000000000
+    const cut = if exponent >= 1075 { digits << @intCast(u6, exponent - 1075) } else { digits >> @intCast(u6, 1075 - exponent) }
+    return if bits >> 63 != 0 { 0 -% cut } else { cut }
+}
+
+fn compare(predicate: u8, a: u64, b: u64) -> u64 {
+    const x = @bitCast(i64, a)
+    const y = @bitCast(i64, b)
+    var r = false
+    if predicate == ops.P_EQ { r = a == b } else if predicate == ops.P_NE { r = a != b } else if predicate == ops.P_LT { r = x < y } else if predicate == ops.P_LE { r = x <= y } else if predicate == ops.P_GT { r = x > y } else if predicate == ops.P_GE { r = x >= y } else if predicate == ops.P_ULT { r = a < b } else if predicate == ops.P_ULE { r = a <= b } else if predicate == ops.P_UGT { r = a > b } else { r = a >= b }
+    return if r { 1 } else { 0 }
+}
+
+// The old back end's: every predicate false on an unordered pair but ne.
+fn compareFloat(predicate: u8, a: f64, b: f64) -> u64 {
+    if a != a || b != b { return if predicate == ops.P_NE { 1 } else { 0 } }
+    var r = false
+    if predicate == ops.P_EQ { r = a == b } else if predicate == ops.P_NE { r = a != b } else if predicate == ops.P_LT || predicate == ops.P_ULT { r = a < b } else if predicate == ops.P_LE || predicate == ops.P_ULE { r = a <= b } else if predicate == ops.P_GT || predicate == ops.P_UGT { r = a > b } else { r = a >= b }
+    return if r { 1 } else { 0 }
+}
+
+fn textHash(name: [*]const u8, length: usize) -> u64 {
+    var h: u64 = 0x1234
+    var k: usize = 0
+    while k < length {
+        h = mix(h, @intCast(u64, name[k]))
+        k += 1
+    }
+    return h
+}
+
+fn nameHash(f: *ir.Func, sym: u32) -> u64 { return textHash(f.*.syms[sym].name, @intCast(usize, f.*.syms[sym].length)) }
+
+fn neverReturns(m: *Machine, name: [*]const u8, length: usize) -> bool {
+    const s = m.*.s
+    return s.*.config.knowsCallees && s.*.client.callee(s.*.client.context, name, length) & client.CALLEE_NORETURN != 0
+}
+
+// What a call through the address `value` calls: a function whose
+// address that is, by its name, as a direct call of it is (simplify
+// makes the one the other). `callee`: the client's number of it, or 0;
+// `ends`: it is known not to return.
+fn calleeHash(m: *Machine, value: u64, callee: *usize, ends: *bool) -> u64 {
+    const f = m.*.f
+    if value >= SYM_BASE +% REGION_MIDDLE && (value -% SYM_BASE -% REGION_MIDDLE) & 0xFFFFFFF == 0 {
+        const sym = (value -% SYM_BASE -% REGION_MIDDLE) >> REGION_SHIFT
+        if sym < @intCast(u64, f.*.symCount) {
+            const record = &f.*.syms[@intCast(usize, sym)]
+            if record.*.kind == ir.SYM_FUNC {
+                callee.* = record.*.client
+                ends.* = neverReturns(m, record.*.name, @intCast(usize, record.*.length))
+                return nameHash(f, @intCast(u32, sym))
+            }
+            var target: client.FunctionRef = undefined
+            if m.*.s.*.client.function(m.*.s.*.client.context, record.*.client, &target) {
+                callee.* = target.client
+                ends.* = neverReturns(m, target.name, target.length)
+                return textHash(target.name, target.length)
+            }
+        }
+    }
+    return mix(0xCA11, value)
+}
+
+// A call of fmin, fmax, fabs or an f form of them: its value (copies
+// puts the operation in its place).
+fn libraryNumber(m: *Machine, id: u32, out: *u64) -> bool {
+    const f = m.*.f
+    const ty = f.*.nodes[id].ty
+    const record = &f.*.calls[f.*.nodes[id].aux]
+    if record.*.sym == NONE32 || !ops.isFloat(ty) || record.*.argCount == 0 || record.*.argCount > 2 { return false }
+    const single = ty == ops.T_F32
+    const x = f.*.lists[record.*.args]
+    if f.*.nodes[ir.resolve(f, x)].ty != ty { return false }
+    if record.*.argCount == 1 {
+        if !ir.isNamed(f, record.*.sym, if single { "fabsf" } else { "fabs" }) { return false }
+        out.* = val(m, x) & (if single { 0x7FFFFFFF } else { 0x7FFFFFFFFFFFFFFF })
+        return true
+    }
+    const y = f.*.lists[record.*.args + 1]
+    if f.*.nodes[ir.resolve(f, y)].ty != ty { return false }
+    const least = ir.isNamed(f, record.*.sym, if single { "fminf" } else { "fmin" })
+    if !least && !ir.isNamed(f, record.*.sym, if single { "fmaxf" } else { "fmax" }) { return false }
+    const a = floatOf(m, x)
+    const b = floatOf(m, y)
+    const first = compareFloat(ops.P_EQ, b, b) == 0 || compareFloat(if least { ops.P_LT } else { ops.P_GT }, a, b) != 0
+    out.* = val(m, if first { x } else { y })
+    return true
+}
+
+// A call the model cannot run: the trace takes what the callee sees,
+// memory it could write is unknown afterwards.
+fn unknownCall(m: *Machine, identity: u64) -> void {
+    m.*.trace = mix(m.*.trace, identity)
+    m.*.trace = mix(m.*.trace, m.*.worldDigest)
+    m.*.trace = mix(m.*.trace, m.*.objectDigest)
+    m.*.epoch += 1
+    var o: u32 = 0
+    while o < m.*.f.*.objectCount {
+        if m.*.escaped[o] != 0 { m.*.clobber[o] = m.*.epoch }
+        o += 1
+    }
+    m.*.worldDigest = 0
+    m.*.objectDigest = 0
+    m.*.calls += 1
+}
+
+// The most bytes such a call is run for; a longer one is a call the
+// model does not know.
+const LIBRARY_BYTES: u64 = 4096
+
+// A call of the C library's functions of memory, as passes/libcalls.mlx
+// knows them: run, with its result in `result`; false: any other call.
+fn libraryCall(m: *Machine, record: *const ir.Call, result: *u64) -> bool {
+    const f = m.*.f
+    var bits: u32 = 0
+    const which = libcalls.calledBy(f, record, &bits)
+    if which == libcalls.L_NONE { return false }
+    if which == libcalls.L_READS {
+        // (An unknown number of what it is given and of the memory, which
+        // stays as it is.)
+        var seen = mix(m.*.worldDigest, m.*.epoch)
+        var argument: u32 = 0
+        while argument < record.*.argCount {
+            seen = mix(seen, val(m, f.*.lists[record.*.args + argument]))
+            argument += 1
+        }
+        result.* = @bitCast(u64, @bitCast(i64, seen << 32) >> 32)
+        return true
+    }
+    const a = val(m, f.*.lists[record.*.args])
+    if which == libcalls.L_STRLEN {
+        var k: u64 = 0
+        while read(m, a +% k, 1) != 0 && m.*.status == DONE {
+            k += 1
+            if k == LIBRARY_BYTES * 16 { m.*.status = UNSUPPORTED }
+        }
+        result.* = k
+        return true
+    }
+    const b = val(m, f.*.lists[record.*.args + 1])
+    const count = if which == libcalls.L_BZERO { b } else { val(m, f.*.lists[record.*.args + 2]) }
+    if count > LIBRARY_BYTES { return false }
+    result.* = a
+    var k: u64 = 0
+    if which == libcalls.L_MEMCMP || which == libcalls.L_BCMP {
+        result.* = 0
+        while k < count && m.*.status == DONE {
+            const difference = read(m, a +% k, 1) -% read(m, b +% k, 1)
+            if difference != 0 {
+                result.* = difference
+                return true
+            }
+            k += 1
+        }
+        return true
+    }
+    if which == libcalls.L_BZERO || which == libcalls.L_MEMSET {
+        while k < count && m.*.status == DONE {
+            write(m, a +% k, 1, if which == libcalls.L_BZERO { 0 } else { b & 255 })
+            k += 1
+        }
+        return true
+    }
+    // (memcpy as memmove: the places are apart by its own rule.)
+    const down = a > b
+    while k < count && m.*.status == DONE {
+        const at = if down { count - 1 - k } else { k }
+        write(m, a +% at, 1, read(m, b +% at, 1))
+        k += 1
+    }
+    return true
+}
+
+fn endsHere(m: *Machine, record: *const ir.Call) -> bool {
+    if record.*.flags & ir.C_NORETURN != 0 { return true }
+    var bits: u32 = 0
+    const which = libcalls.calledBy(m.*.f, record, &bits)
+    return bits & client.CALLEE_NORETURN != 0
+}
+
+fn rmw(op: u8, old: u64, operand: u64) -> u64 {
+    if op == 0 { return operand }
+    if op == 1 { return old +% operand }
+    if op == 2 { return old -% operand }
+    if op == 3 { return old & operand }
+    if op == 4 { return ~(old & operand) }
+    if op == 5 { return old | operand }
+    return old ^ operand
+}
+
+// A node of 128 bits, or of a lane: its low word (or its scalar), the
+// high one in `seconds`.
+fn packedOp(m: *Machine, id: u32) -> u64 {
+    const f = m.*.f
+    const n = &f.*.nodes[id]
+    const op = n.*.op
+    if op == ops.VCONST {
+        m.*.seconds[id] = ir.constHigh(f, id)
+        return ir.constLow(f, id)
+    }
+    const a = ir.resolve(f, n.*.a)
+    var x: vops.Pair = undefined
+    var y: vops.Pair = undefined
+    var out: vops.Pair = undefined
+    x.lo = m.*.values[a]
+    x.hi = m.*.seconds[a]
+    y.lo = 0
+    y.hi = 0
+    if op == ops.VSPLAT {
+        out.lo = 0
+        out.hi = 0
+        var k: u32 = 0
+        while k * n.*.b < 16 {
+            vops.put(&out, n.*.b, k, x.lo)
+            k += 1
+        }
+    } else if op == ops.VEXTRACT {
+        return vops.lane(&x, n.*.c, n.*.b)
+    } else if op == ops.VINSERT {
+        out = x
+        vops.put(&out, n.*.c >> 8, n.*.c & 255, val(m, n.*.b))
+    } else {
+        if n.*.b != NONE32 {
+            y.lo = val(m, n.*.b)
+            y.hi = m.*.seconds[ir.resolve(f, n.*.b)]
+        }
+        if !vops.eval(vops.kindOf(n.*.c), vops.immOf(n.*.c), &x, &y, &out) {
+            m.*.status = UNSUPPORTED
+            return 0
+        }
+    }
+    m.*.seconds[id] = out.hi
+    return out.lo
+}
+
+// Whether the exact result of x op y is none of an i64 (signed) or a u64.
+fn overflows(op: u16, signed: bool, x: u64, y: u64) -> bool {
+    const top: u64 = 0x8000000000000000
+    if op == ops.ADDT {
+        const r = x +% y
+        return if signed { (x ^ r) & (y ^ r) & top != 0 } else { r < x }
+    }
+    if op == ops.SUBT {
+        const r = x -% y
+        return if signed { (x ^ y) & (x ^ r) & top != 0 } else { x < y }
+    }
+    if x == 0 || y == 0 { return false }
+    if !signed { return x > 0xFFFFFFFFFFFFFFFF / y }
+    // (By the magnitudes: at most 2^63 - 1, or 2^63 when the signs differ.)
+    const mx = if x & top != 0 { 0 -% x } else { x }
+    const my = if y & top != 0 { 0 -% y } else { y }
+    if mx > 0xFFFFFFFFFFFFFFFF / my { return true }
+    const p = mx *% my
+    return p > (if (x ^ y) & top != 0 { top } else { top - 1 })
+}
+
+// One node that is no terminator and no phi.
+fn step(m: *Machine, id: u32) -> void {
+    const f = m.*.f
+    const n = &f.*.nodes[id]
+    const op = n.*.op
+    var r: u64 = 0
+    if n.*.ty == ops.T_I32 || n.*.ty == ops.T_V256 {
+        m.*.status = UNSUPPORTED
+        return
+    }
+    if op == ops.CONST {
+        r = ir.constBits(f, id)
+    } else if op == ops.GADDR {
+        r = SYM_BASE +% (@intCast(u64, n.*.a) << REGION_SHIFT) +% REGION_MIDDLE +% @bitCast(u64, @intCast(i64, @bitCast(i32, n.*.b)))
+    } else if op == ops.OADDR {
+        r = OBJECT_BASE +% (@intCast(u64, n.*.a) << REGION_SHIFT) +% REGION_MIDDLE +% @bitCast(u64, @intCast(i64, @bitCast(i32, n.*.b)))
+    } else if op == ops.FWD || op == ops.PARAM {
+        return
+    } else if op == ops.ADD {
+        r = val(m, n.*.a) +% val(m, n.*.b)
+    } else if op == ops.SUB {
+        r = val(m, n.*.a) -% val(m, n.*.b)
+    } else if op == ops.MUL {
+        r = val(m, n.*.a) *% val(m, n.*.b)
+    } else if op == ops.AND {
+        r = val(m, n.*.a) & val(m, n.*.b)
+    } else if op == ops.OR {
+        r = val(m, n.*.a) | val(m, n.*.b)
+    } else if op == ops.XOR {
+        r = val(m, n.*.a) ^ val(m, n.*.b)
+    } else if op == ops.SHL {
+        r = val(m, n.*.a) << @intCast(u6, val(m, n.*.b) & 63)
+    } else if op == ops.SHR {
+        r = val(m, n.*.a) >> @intCast(u6, val(m, n.*.b) & 63)
+    } else if op == ops.SAR {
+        r = @bitCast(u64, @bitCast(i64, val(m, n.*.a)) >> @intCast(u6, val(m, n.*.b) & 63))
+    } else if op == ops.NEG {
+        r = 0 -% val(m, n.*.a)
+    } else if op == ops.NOT {
+        r = ~val(m, n.*.a)
+    } else if op == ops.ADDT || op == ops.SUBT || op == ops.MULT {
+        const x = val(m, n.*.a)
+        const y = val(m, n.*.b)
+        r = if op == ops.ADDT { x +% y } else if op == ops.SUBT { x -% y } else { x *% y }
+        if overflows(op, n.*.flags & ops.OVF_SIGNED != 0, x, y) {
+            m.*.trace = mix(m.*.trace, 0x0F1)
+            m.*.status = TRAPPED
+            return
+        }
+    } else if op == ops.AALLOC {
+        // (A place of its own per run and allocation, zero.)
+        if n.*.a > 4096 {
+            m.*.status = UNSUPPORTED
+            return
+        }
+        r = ARENA_BASE +% m.*.arena
+        m.*.arena += (@intCast(u64, n.*.a) + 7) & ~@intCast(u64, 7)
+        var k: u64 = 0
+        while k < @intCast(u64, n.*.a) && m.*.status == DONE {
+            write(m, r +% k, 1, 0)
+            k += 1
+        }
+    } else if op == ops.MREAD {
+        r = mix(mix(@intCast(u64, n.*.a), m.*.seed), m.*.epoch) +% @intCast(u64, n.*.b)
+    } else if op == ops.RETWORD {
+        m.*.trace = mix(mix(m.*.trace, @intCast(u64, n.*.b)), val(m, n.*.a))
+        return
+    } else if op == ops.SDIV || op == ops.SREM {
+        const a = @bitCast(i64, val(m, n.*.a))
+        const b = @bitCast(i64, val(m, n.*.b))
+        if b == 0 || (b == -1 && val(m, n.*.a) == 0x8000000000000000) {
+            m.*.status = TRAPPED
+            return
+        }
+        r = @bitCast(u64, if op == ops.SDIV { a / b } else { a % b })
+    } else if op == ops.UDIV || op == ops.UREM {
+        const b = val(m, n.*.b)
+        if b == 0 {
+            m.*.status = TRAPPED
+            return
+        }
+        r = if op == ops.UDIV { val(m, n.*.a) / b } else { val(m, n.*.a) % b }
+    } else if op == ops.MULHU || op == ops.MULHS {
+        r = highHalf(val(m, n.*.a), val(m, n.*.b), op == ops.MULHS)
+    } else if op == ops.POPCNT {
+        var x = val(m, n.*.a)
+        while x != 0 {
+            x = x & (x - 1)
+            r += 1
+        }
+    } else if op == ops.SELECT {
+        r = if val(m, n.*.a) != 0 { val(m, n.*.b) } else { val(m, n.*.c) }
+        m.*.seconds[id] = if val(m, n.*.a) != 0 { m.*.seconds[ir.resolve(f, n.*.b)] } else { m.*.seconds[ir.resolve(f, n.*.c)] }
+    } else if op == ops.SEXT8 {
+        r = signExtend(val(m, n.*.a) & 0xFF, 1)
+    } else if op == ops.SEXT16 {
+        r = signExtend(val(m, n.*.a) & 0xFFFF, 2)
+    } else if op == ops.SEXT32 {
+        r = signExtend(val(m, n.*.a) & 0xFFFFFFFF, 4)
+    } else if op == ops.ZEXT8 {
+        r = val(m, n.*.a) & 0xFF
+    } else if op == ops.ZEXT16 {
+        r = val(m, n.*.a) & 0xFFFF
+    } else if op == ops.ZEXT32 {
+        r = val(m, n.*.a) & 0xFFFFFFFF
+    } else if op == ops.ICMP {
+        r = compare(n.*.flags, val(m, n.*.a), val(m, n.*.b))
+    } else if op == ops.FCMP {
+        r = compareFloat(n.*.flags, floatOf(m, n.*.a), floatOf(m, n.*.b))
+    } else if op == ops.FADD || op == ops.FSUB || op == ops.FMUL || op == ops.FDIV || op == ops.FMIN || op == ops.FMAX {
+        r = floatBinary(m, n)
+    } else if op == ops.ITOF && (n.*.ty == ops.T_F64 || val(m, n.*.a) +% 0x20000000000000 <= 0x40000000000000) {
+        r = if n.*.ty == ops.T_F64 { bits64(doubleOf(val(m, n.*.a))) } else { bits32(@floatCast(f32, doubleOf(val(m, n.*.a)))) }
+    } else if op == ops.FTOI {
+        r = integerOf(floatOf(m, n.*.a))
+    } else if op == ops.FEXT {
+        r = bits64(@floatCast(f64, f32of(val(m, n.*.a))))
+    } else if op == ops.FTRUNC {
+        r = bits32(@floatCast(f32, f64of(val(m, n.*.a))))
+    } else if op == ops.BITCAST {
+        r = val(m, n.*.a)
+        if n.*.ty == ops.T_F32 { r = r & 0xFFFFFFFF }
+    } else if op == ops.VCONST || op == ops.VOP || op == ops.VSPLAT || op == ops.VEXTRACT || op == ops.VINSERT {
+        r = packedOp(m, id)
+    } else if n.*.ty == ops.T_V128 && op == ops.LOAD {
+        const at = address(m, id)
+        const bytes = f.*.mems[n.*.aux].bytes
+        r = read(m, at, if bytes == 4 { 4 } else { 8 })
+        if beyond(m, id, at, bytes) { m.*.strayed = true }
+        m.*.seconds[id] = if m.*.status == DONE && bytes == 16 { read(m, at +% 8, 8) } else { 0 }
+    } else if op == ops.STORE && f.*.mems[n.*.aux].bytes == 16 {
+        const at = address(m, id)
+        write(m, at, 8, val(m, n.*.c))
+        if m.*.status == DONE { write(m, at +% 8, 8, m.*.seconds[ir.resolve(f, n.*.c)]) }
+    } else if op == ops.LOAD || op == ops.ALOAD {
+        const mem = &f.*.mems[n.*.aux]
+        const at = address(m, id)
+        r = read(m, at, mem.*.bytes)
+        if beyond(m, id, at, mem.*.bytes) { m.*.strayed = true }
+        if mem.*.flags & ir.M_SIGNED != 0 { r = signExtend(r, mem.*.bytes) }
+    } else if op == ops.STORE || op == ops.ASTORE {
+        write(m, address(m, id), f.*.mems[n.*.aux].bytes, val(m, n.*.c))
+    } else if op == ops.MEMCPY {
+        const to = val(m, n.*.a)
+        const from = val(m, n.*.b)
+        var k: u64 = 0
+        while k < @intCast(u64, n.*.c) && m.*.status == DONE {
+            write(m, to +% k, 1, read(m, from +% k, 1))
+            k += 1
+        }
+    } else if op == ops.MEMZERO {
+        const to = val(m, n.*.a)
+        var k: u64 = 0
+        while k < @intCast(u64, n.*.c) && m.*.status == DONE {
+            write(m, to +% k, 1, 0)
+            k += 1
+        }
+    } else if op == ops.CALL && libraryNumber(m, id, &r) {
+    } else if op == ops.ARMW {
+        const mem = &f.*.mems[n.*.aux]
+        const at = address(m, id)
+        r = read(m, at, mem.*.bytes)
+        if m.*.status == DONE { write(m, at, mem.*.bytes, rmw(n.*.flags, r, val(m, n.*.c))) }
+        if mem.*.flags & ir.M_SIGNED != 0 { r = signExtend(r, mem.*.bytes) }
+    } else if op == ops.ACMPXCHG {
+        // (old value, 1 when exchanged)
+        const mem = &f.*.mems[n.*.aux]
+        const at = address(m, id)
+        const mask: u64 = if mem.*.bytes >= 8 { 0xFFFFFFFFFFFFFFFF } else { (@intCast(u64, 1) << @intCast(u6, @intCast(u64, mem.*.bytes) * 8)) - 1 }
+        r = read(m, at, mem.*.bytes)
+        const equal = r == val(m, n.*.b) & mask
+        if equal && m.*.status == DONE { write(m, at, mem.*.bytes, val(m, n.*.c)) }
+        m.*.seconds[id] = if equal { 1 } else { 0 }
+    } else if op == ops.FENCE || op == ops.BARRIER || op == ops.KEEPALIVE || op == ops.OBJLIVE || op == ops.OBJDEAD || op == ops.PAUSE {
+        return
+    } else if op == ops.CALL {
+        const record = &f.*.calls[n.*.aux]
+        if libraryCall(m, record, &r) {
+            m.*.values[id] = r
+            return
+        }
+        var callee: usize = 0
+        var ends = false
+        var identity: u64 = 0
+        if record.*.sym == NONE32 {
+            identity = calleeHash(m, val(m, n.*.a), &callee, &ends)
+        } else {
+            identity = nameHash(f, record.*.sym)
+            if f.*.syms[record.*.sym].kind == ir.SYM_FUNC { callee = f.*.syms[record.*.sym].client }
+        }
+        var k: u32 = 0
+        while k < record.*.argCount {
+            identity = mix(identity, val(m, f.*.lists[record.*.args + k]))
+            k += 1
+        }
+        var loans: [8]u32 = undefined
+        const lent = escapeArguments(m, id, callee, &loans)
+        unknownCall(m, identity)
+        k = 0
+        while k < lent {
+            m.*.escaped[@intCast(usize, loans[@intCast(usize, k)])] = 0
+            k += 1
+        }
+        r = mix(m.*.trace, 1)
+        if record.*.retBits != 0 && record.*.retBits < 64 {
+            const spare = @intCast(u6, 64 - record.*.retBits)
+            r = if record.*.retSigned != 0 { @bitCast(u64, @bitCast(i64, r << spare) >> spare) } else { r << spare >> spare }
+        }
+        m.*.seconds[id] = mix(m.*.trace, 2)
+        if n.*.ty == ops.T_F32 { r = r & 0xFFFFFFFF }
+        if ends || endsHere(m, record) { m.*.status = TRAPPED }
+    } else if op == ops.PROJ {
+        const from = ir.resolve(f, n.*.a)
+        r = if n.*.b == 0 { m.*.values[from] } else if n.*.b == 1 { m.*.seconds[from] } else { mix(m.*.values[from], @intCast(u64, n.*.b)) }
+        if n.*.ty == ops.T_F32 { r = r & 0xFFFFFFFF }
+    } else if op == ops.OPAQUE {
+        const head = n.*.aux
+        var identity = mix(@intCast(u64, f.*.lists[head + 1]), @intCast(u64, f.*.lists[head + 2]))
+        var k: u32 = 0
+        while k < f.*.lists[head] {
+            identity = mix(identity, val(m, f.*.lists[head + ir.OPAQUE_HEAD + k]))
+            if n.*.flags & ops.OPQ_PURE == 0 { escapeValue(m, val(m, f.*.lists[head + ir.OPAQUE_HEAD + k])) }
+            k += 1
+        }
+        if n.*.flags & ops.OPQ_PURE != 0 {
+            r = mix(identity, 3)
+        } else {
+            unknownCall(m, identity)
+            r = mix(m.*.trace, 1)
+        }
+        m.*.seconds[id] = mix(r, 2)
+        if n.*.ty == ops.T_F32 { r = r & 0xFFFFFFFF }
+    } else {
+        m.*.status = UNSUPPORTED
+        return
+    }
+    m.*.values[id] = r
+}
+
+// f on args (one word per parameter, in the parameters' order), at most
+// step_limit nodes. seed: what unknown memory holds.
+pub fn run(f: *ir.Func, args: [*]const u64, arg_count: u32, seed: u64, step_limit: u64, out: *Outcome) -> void {
+    const s = f.*.session
+    const saved = ir.mark(s)
+    var machine: Machine = undefined
+    const m = &machine
+    m.*.f = f
+    m.*.s = s
+    m.*.seed = seed
+    m.*.epoch = 0
+    m.*.trace = 0
+    m.*.worldDigest = 0
+    m.*.objectDigest = 0
+    m.*.capacity = 1024
+    m.*.used = 0
+    m.*.status = DONE
+    m.*.strayed = false
+    m.*.calls = 0
+    m.*.arena = 0
+    unsafe {
+        m.*.keys = @ptrCast([*]u64, ir.alloc(s, m.*.capacity * 8, 8))
+        m.*.words = @ptrCast([*]u64, ir.alloc(s, m.*.capacity * 8, 8))
+        m.*.stamps = @ptrCast([*]u64, ir.alloc(s, m.*.capacity * 8, 8))
+        m.*.values = @ptrCast([*]u64, ir.alloc(s, (@intCast(usize, f.*.nodeCount) + 1) * 8, 8))
+        m.*.seconds = @ptrCast([*]u64, ir.alloc(s, (@intCast(usize, f.*.nodeCount) + 1) * 8, 8))
+        m.*.escaped = ir.alloc(s, @intCast(usize, f.*.objectCount) + 1, 1)
+        m.*.clobber = @ptrCast([*]u64, ir.alloc(s, (@intCast(usize, f.*.objectCount) + 1) * 8, 8))
+    }
+    var o: u32 = 0
+    while o < f.*.objectCount {
+        // (A caller's object, an object the front end pinned: reachable
+        // from outside from the start.)
+        m.*.escaped[o] = if f.*.objects[o].flags & (ir.O_PINNED | ir.O_INCOMING) != 0 { 1 } else { 0 }
+        m.*.clobber[o] = 0
+        o += 1
+    }
+    out.*.status = DONE
+    out.*.strayed = false
+    out.*.value0 = 0
+    out.*.value1 = 0
+    out.*.steps = 0
+    out.*.node = NONE32
+    var k: u32 = 0
+    while k < f.*.paramCount {
+        const id = f.*.lists[f.*.params + k]
+        var given: u64 = if f.*.nodes[id].b < arg_count { args[f.*.nodes[id].b] } else { mix(seed, @intCast(u64, k)) }
+        if f.*.nodes[id].ty == ops.T_F32 { given = given & 0xFFFFFFFF }
+        m.*.values[id] = given
+        k += 1
+    }
+    var b = f.*.entry
+    var steps: u64 = 0
+    var phis: [*]u64 = undefined
+    var phi_cap: usize = 0
+    while true {
+        var at = ir.firstNonPhi(f, b)
+        const last = f.*.blocks[b].last
+        while at != NONE32 && at != last && m.*.status == DONE {
+            step(m, at)
+            if m.*.status != DONE { out.*.node = at }
+            steps += 1
+            at = f.*.nodes[at].next
+        }
+        if m.*.status != DONE { break }
+        if steps > step_limit {
+            m.*.status = LIMIT
+            break
+        }
+        const t = &f.*.nodes[last]
+        var index: u32 = 0
+        if t.*.op == ops.BR {
+            index = 0
+        } else if t.*.op == ops.BRIF {
+            index = if val(m, t.*.a) != 0 { 0 } else { 1 }
+        } else if t.*.op == ops.SWITCH {
+            const selector = val(m, t.*.a)
+            index = if selector < @intCast(u64, f.*.lists[t.*.aux]) { @intCast(u32, selector) + 1 } else { 0 }
+        } else if t.*.op == ops.RET {
+            if t.*.a != NONE32 { out.*.value0 = val(m, t.*.a) }
+            if t.*.b != NONE32 { out.*.value1 = val(m, t.*.b) }
+            if t.*.a != NONE32 && t.*.b == NONE32 && f.*.nodes[ir.resolve(f, t.*.a)].ty == ops.T_TUPLE { out.*.value1 = m.*.seconds[ir.resolve(f, t.*.a)] }
+            break
+        } else if t.*.op == ops.TRAP {
+            m.*.status = TRAPPED
+            m.*.trace = mix(m.*.trace, 0x7A9 +% @intCast(u64, t.*.a))
+            out.*.node = last
+            break
+        } else {
+            m.*.status = UNSUPPORTED
+            out.*.node = last
+            break
+        }
+        steps += 1
+        const to = ir.succ(f, b, index)
+        // The target's phis, all read before any is written.
+        const pred = ir.findPred(f, to, b, index)
+        var count: usize = 0
+        at = f.*.blocks[to].first
+        while at != NONE32 && f.*.nodes[at].op == ops.PHI {
+            count += 1
+            at = f.*.nodes[at].next
+        }
+        if count > 0 {
+            if count * 2 > phi_cap {
+                phi_cap = count * 2 + 16
+                unsafe { phis = @ptrCast([*]u64, ir.alloc(s, phi_cap * 8, 8)) }
+            }
+            var j: usize = 0
+            at = f.*.blocks[to].first
+            while j < count {
+                const from = ir.resolve(f, ir.phiArg(f, at, pred))
+                phis[j * 2] = m.*.values[from]
+                phis[j * 2 + 1] = m.*.seconds[from]
+                j += 1
+                at = f.*.nodes[at].next
+            }
+            j = 0
+            at = f.*.blocks[to].first
+            while j < count {
+                m.*.values[at] = phis[j * 2]
+                m.*.seconds[at] = phis[j * 2 + 1]
+                j += 1
+                at = f.*.nodes[at].next
+            }
+        }
+        b = to
+    }
+    out.*.status = m.*.status
+    out.*.strayed = m.*.strayed
+    // What the caller sees at the end: the world's memory, not the
+    // objects' (they are gone).
+    out.*.trace = mix(m.*.trace, m.*.worldDigest)
+    out.*.steps = steps
+    out.*.calls = m.*.calls
+    ir.release(s, saved)
+}
+
+// Two runs of what should be the same function on the same input:
+// 1 the same, 0 different, 2 nothing concluded (a limit, a node the
+// model does not run, a fault in `a`, the function as it was before).
+pub fn same(a: *const Outcome, b: *const Outcome) -> u8 {
+    if a.*.status == LIMIT || b.*.status == LIMIT || a.*.status == UNSUPPORTED || b.*.status == UNSUPPORTED { return 2 }
+    // (a is the function before the pass: a fault it ran into may be
+    // gone with a load nothing read, which is no difference; nothing is
+    // concluded from what came after it.)
+    if a.*.status == FAULTED && !(b.*.status == FAULTED && a.*.trace == b.*.trace) { return 2 }
+    const differs = a.*.status != b.*.status || a.*.trace != b.*.trace || (a.*.status == DONE && (a.*.value0 != b.*.value0 || a.*.value1 != b.*.value1))
+    if !differs { return 1 }
+    // (What lies behind an object is not the program's to read. Only
+    // the one of the two whose address is still seen to be the object's
+    // may know that it strayed.)
+    return if a.*.strayed || b.*.strayed { 2 } else { 0 }
+}

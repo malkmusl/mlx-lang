@@ -1,0 +1,678 @@
+// Voyager's pilot: the process's first thread between the window and the
+// engine. voyager_run (library.mlx) comes here from the engine's main once
+// the first tab exists. The pilot makes the link (link.mlx), starts the
+// window on a Safe Thread of its own (voyager.mlx's run: std.ui's loop and
+// everything the user sees of Voyager but the pages) and then flies the
+// engine: it takes the window's commands in their order and calls the
+// engine's table for each, turns WebCore's loop, and says what changed of
+// the tabs as news. It is the only caller of the table, on the thread
+// WebCore has always run on; the window's thread calls no C.
+//
+// A page whose script computes holds the pilot, and nothing else: the
+// window draws, takes its events and shows the compositors' frames (the
+// engine's frames thread hands them over) meanwhile, and its commands wait
+// in the channel, in order, for the page to come back.
+//
+//     turn:  wait for the wake, 15 ms at most
+//            the commands that came, the last of a run of motions or sizes
+//            WebCore's loop once (the table's cycle)
+//            the news, every 15 ms
+//
+// The end: the window says quit (a word in the link's facts, no command: a
+// full channel does not hold it back) when its loop has ended; the pilot
+// does what the window had still sent, lets the engine's two threads go,
+// says ENDED and returns.
+const std = @import("std")
+const task = @import("std.task")
+const thread = @import("std.thread")
+const sync = @import("std.sync")
+const shared = @import("std.shared")
+const wake = @import("std.task.wake")
+const list_module = @import("std.containers.array_list")
+const link_module = @import("./link.mlx")
+const window_module = @import("./voyager.mlx")
+const darkness = @import("./darkness.mlx")
+const files = @import("./files.mlx")
+
+const Bytes = list_module.ArrayList(u8)
+const Link = link_module.Link
+const Command = link_module.Command
+const News = link_module.News
+
+// The engine's functions (engine.cpp's VoyagerEngine, in its order).
+const Table = struct {
+    engine: usize
+    open: usize
+    close: usize
+    select: usize
+    opened: usize
+    load: usize
+    resize: usize
+    cycle: usize
+    pointer: usize
+    key: usize
+    selectedText: usize
+    insertText: usize
+    title: usize
+    url: usize
+    release: usize
+    reload: usize
+    stop: usize
+    loading: usize
+    setDark: usize
+    forcedDark: usize
+    chooser: usize
+    choose: usize
+    setDownloads: usize
+    downloadCount: usize
+    download: usize
+    downloadPath: usize
+    downloadType: usize
+    downloadAction: usize
+    raised: usize
+    place: usize
+    begin: usize
+    loadNumber: usize
+    attach: usize
+    detach: usize
+}
+
+const OpenFn = fn(usize, i32, [*]const u8) -> void
+const TabFn = fn(usize, i32) -> void
+const OpenedFn = fn(usize, *i32) -> i32
+const LoadFn = fn(usize, i32, [*]const u8, i32) -> i32
+const ResizeFn = fn(usize, i32, i32) -> void
+const CycleFn = fn(usize) -> i32
+const PointerFn = fn(usize, i32, i32, i32, i32, u32) -> void
+const KeyFn = fn(usize, i32, u32, [*]const u8, u32) -> void
+const SelectedFn = fn(usize) -> usize
+const InsertFn = fn(usize, [*]const u8) -> void
+const TabTextFn = fn(usize, i32) -> usize
+const ReleaseFn = fn(usize) -> void
+const TabStateFn = fn(usize, i32) -> i32
+const SwitchFn = fn(usize, i32) -> void
+const ChooserFn = fn(usize, *i32) -> usize
+const ChooseFn = fn(usize, usize) -> void
+const SetDownloadsFn = fn(usize, [*]const u8) -> void
+const CountFn = fn(usize) -> i32
+const DownloadFn = fn(usize, i32, *files.DownloadFacts) -> usize
+const DownloadTextFn = fn(usize, i32) -> usize
+const DownloadActionFn = fn(usize, u32, i32) -> void
+const PlaceFn = fn(usize, [*]const i32) -> void
+const BeginFn = fn(usize) -> void
+const AttachFn = fn(usize, usize) -> void
+const DetachFn = fn(usize) -> void
+
+// Milliseconds between two turns of WebCore's loop when nothing wakes it,
+// and between two looks at what the tabs say.
+const TICK: isize = 15
+
+// A tab as the window was last told of it.
+const Seen = struct {
+    id: i32
+    title: Bytes
+    url: Bytes
+    loading: i32
+    darkness: i32
+}
+
+const Seens = list_module.ArrayList(*Seen)
+
+const Pilot = struct {
+    table: *const Table
+    tabs: Seens
+    // A C string for the engine (a command's text), and a piece of news'
+    // text.
+    text: Bytes
+    said: Bytes
+    // A page's chooser was shown to the window, and is not answered yet.
+    chooserSaid: bool
+    // What the last copy with something selected took, its number, and
+    // whether the window is still to hear of it; the last copy asked for
+    // is not answered yet (the news had no room), and its number.
+    copied: Bytes
+    copiedAt: i32
+    copiedNew: bool
+    copyOwed: bool
+    copySerial: i32
+    // The downloads as last said (followDownloads' sum of them).
+    downloadsSaid: u64
+    downloadsKnown: bool
+    lastNews: u64
+    trace: bool
+}
+
+// voyager.conf's text as the window last gave it, for the engine's
+// question of each page (siteDark), and the environment for the
+// applications it starts (openFile): the main thread's alone, which sets
+// them in run and at a SETTINGS command and reads them in the two exports.
+var settingsOfRun: usize = 0
+var environmentOfRun: usize = 0
+
+// Whether URL's site is painted dark on a dark desktop: the engine asks it
+// of each page (library.mlx's voyager_site_dark), before it paints it.
+pub fn siteDark(url: []const u8) -> bool {
+    if settingsOfRun == 0 { return true }
+    const settings: *Bytes = unsafe { @ptrFromInt(*Bytes, settingsOfRun) }
+    return darkness.wants(settings.*.items(), darkness.siteOf(url))
+}
+
+// PATH opened with its application, or (SHOW) shown in its folder: the
+// engine's voyager://downloads asks (library.mlx's voyager_open_file).
+pub fn openFile(path: []const u8, show: bool) -> bool {
+    if environmentOfRun == 0 { return false }
+    const environment: [*][*]const u8 = unsafe { @ptrFromInt([*][*]const u8, environmentOfRun) }
+    return files.open(environment, path, show)
+}
+
+fn engineOf(pilot: *Pilot) -> usize { return pilot.*.table.*.engine }
+
+fn cLength(address: usize) -> usize {
+    if address == 0 { return 0 }
+    const bytes: [*]const u8 = unsafe { @ptrFromInt([*]const u8, address) }
+    var length: usize = 0
+    while bytes[length] != 0 { length += 1 }
+    return length
+}
+
+fn bytesAt(address: usize, length: usize) -> []const u8 {
+    const bytes: [*]const u8 = unsafe { @ptrFromInt([*]const u8, address) }
+    return bytes[0..length]
+}
+
+fn release(pilot: *Pilot, address: usize) -> void {
+    if address == 0 { return }
+    const function: ReleaseFn = unsafe { @ptrFromInt(ReleaseFn, pilot.*.table.*.release) }
+    function(address)
+}
+
+// The command's text as a C string (the pilot's, until the next).
+fn cText(pilot: *Pilot) -> [*]const u8 {
+    if pilot.*.text.count() == 0 || pilot.*.text.items()[pilot.*.text.count() - 1] != 0 { _ = pilot.*.text.append(0) }
+    return pilot.*.text.items().pointer
+}
+
+fn seenOf(pilot: *Pilot, id: i32) -> ?usize {
+    var index: usize = 0
+    while index < pilot.*.tabs.count() {
+        if pilot.*.tabs.items()[index].*.id == id { return index }
+        index += 1
+    }
+    return null
+}
+
+fn see(pilot: *Pilot, id: i32) -> void {
+    if seenOf(pilot, id) != null { return }
+    const allocator = std.heap.allocator()
+    const memory = allocator.alloc(@sizeOf(Seen), 16)
+    if memory == null { return }
+    const seen: *Seen = unsafe { @ptrCast(*Seen, memory.?) }
+    seen.*.id = id
+    seen.*.title = Bytes.init(allocator)
+    seen.*.url = Bytes.init(allocator)
+    seen.*.loading = -1
+    seen.*.darkness = -1
+    if !pilot.*.tabs.append(seen) { allocator.free(memory.?, @sizeOf(Seen), 16) }
+}
+
+fn unsee(pilot: *Pilot, id: i32) -> void {
+    const at = seenOf(pilot, id)
+    if at == null { return }
+    const gone = pilot.*.tabs.orderedRemove(at.?)
+    gone.*.title.clearAndFree()
+    gone.*.url.clearAndFree()
+    unsafe { std.heap.allocator().free(@ptrCast([*]u8, gone), @sizeOf(Seen), 16) }
+}
+
+// A piece of news sent (there is room: the caller asked newsFits), TEXT
+// with it when it has any.
+fn say(pilot: *Pilot, link: *const Link, kind: u32, tab: i32, a: i32, b: i32, text: []const u8) -> !void {
+    if text.length > 0 {
+        const frozen = try sync.freezeCopy(u8, shared.heap, text)
+        try link.*.newsTexts.get().send(@move(frozen))
+    }
+    _ = link.*.news.get().trySend(News.{ .kind = kind, .tab = tab, .a = a, .b = b, .hasText = text.length > 0 })
+}
+
+// One command of the window's, TEXT what came with it: the engine's
+// function of the same name, as the window called it itself before it had
+// its thread.
+fn apply(pilot: *Pilot, link: *const Link, c: *const Command) -> !void {
+    const table = pilot.*.table
+    const engine = engineOf(pilot)
+    const kind = c.*.kind
+    if kind == link_module.OPEN {
+        const open: OpenFn = unsafe { @ptrFromInt(OpenFn, table.*.open) }
+        open(engine, c.*.tab, cText(pilot))
+        see(pilot, c.*.tab)
+    } else if kind == link_module.CLOSE {
+        const close: TabFn = unsafe { @ptrFromInt(TabFn, table.*.close) }
+        close(engine, c.*.tab)
+        unsee(pilot, c.*.tab)
+    } else if kind == link_module.SELECT {
+        const select: SwitchFn = unsafe { @ptrFromInt(SwitchFn, table.*.select) }
+        select(engine, c.*.tab)
+    } else if kind == link_module.LOAD {
+        const load: LoadFn = unsafe { @ptrFromInt(LoadFn, table.*.load) }
+        _ = load(engine, c.*.tab, cText(pilot), c.*.n[0])
+    } else if kind == link_module.RELOAD || kind == link_module.STOP {
+        const action: TabFn = unsafe { @ptrFromInt(TabFn, if kind == link_module.STOP { table.*.stop } else { table.*.reload }) }
+        action(engine, c.*.tab)
+    } else if kind == link_module.RESIZE {
+        const resize: ResizeFn = unsafe { @ptrFromInt(ResizeFn, table.*.resize) }
+        resize(engine, c.*.n[0], c.*.n[1])
+    } else if kind == link_module.PLACE {
+        const place: PlaceFn = unsafe { @ptrFromInt(PlaceFn, table.*.place) }
+        var facts: [8]i32 = c.*.n
+        place(engine, &facts)
+    } else if kind == link_module.BEGIN {
+        const begin: BeginFn = unsafe { @ptrFromInt(BeginFn, table.*.begin) }
+        begin(engine)
+    } else if kind == link_module.POINTER {
+        const pointer: PointerFn = unsafe { @ptrFromInt(PointerFn, table.*.pointer) }
+        pointer(engine, c.*.n[0], c.*.n[1], c.*.n[2], c.*.n[3], c.*.flags)
+    } else if kind == link_module.KEY {
+        var typed: [link_module.TYPED + 1]u8 = undefined
+        var index: usize = 0
+        while index < @intCast(usize, c.*.length) && index < link_module.TYPED {
+            typed[index] = c.*.typed[index]
+            index += 1
+        }
+        typed[index] = 0
+        const key: KeyFn = unsafe { @ptrFromInt(KeyFn, table.*.key) }
+        key(engine, c.*.n[0], @bitCast(u32, c.*.n[1]), &typed, c.*.flags)
+    } else if kind == link_module.INSERT {
+        // (Pasted before the window heard what a copy right before it
+        // took: that, not what the clipboard held till then.)
+        if c.*.n[0] != 0 && pilot.*.copiedAt >= c.*.n[0] {
+            pilot.*.text.clearRetainingCapacity()
+            _ = pilot.*.text.appendSlice(pilot.*.copied.items())
+        }
+        if pilot.*.text.count() > 0 {
+            const insert: InsertFn = unsafe { @ptrFromInt(InsertFn, table.*.insertText) }
+            insert(engine, cText(pilot))
+        }
+    } else if kind == link_module.COPY {
+        const selected: SelectedFn = unsafe { @ptrFromInt(SelectedFn, table.*.selectedText) }
+        const text = selected(engine)
+        const length = cLength(text)
+        if length > 0 {
+            pilot.*.copied.clearRetainingCapacity()
+            _ = pilot.*.copied.appendSlice(bytesAt(text, length))
+            pilot.*.copiedAt = c.*.n[0]
+            pilot.*.copiedNew = true
+        }
+        release(pilot, text)
+        pilot.*.copyOwed = true
+        pilot.*.copySerial = c.*.n[0]
+        try sayCopied(pilot, link)
+    } else if kind == link_module.DARK {
+        const setDark: SwitchFn = unsafe { @ptrFromInt(SwitchFn, table.*.setDark) }
+        setDark(engine, c.*.n[0])
+    } else if kind == link_module.SETTINGS {
+        const settings: *Bytes = unsafe { @ptrFromInt(*Bytes, settingsOfRun) }
+        settings.*.clearRetainingCapacity()
+        _ = settings.*.appendSlice(pilot.*.text.items())
+    } else if kind == link_module.CHOOSE {
+        const choose: ChooseFn = unsafe { @ptrFromInt(ChooseFn, table.*.choose) }
+        choose(engine, if c.*.hasText { @intFromPtr(cText(pilot)) } else { 0 })
+        pilot.*.chooserSaid = false
+    } else if kind == link_module.DOWNLOADS_TO {
+        const setDownloads: SetDownloadsFn = unsafe { @ptrFromInt(SetDownloadsFn, table.*.setDownloads) }
+        setDownloads(engine, cText(pilot))
+    } else if kind == link_module.DOWNLOAD {
+        const action: DownloadActionFn = unsafe { @ptrFromInt(DownloadActionFn, table.*.downloadAction) }
+        action(engine, @bitCast(u32, c.*.n[0]), c.*.n[1])
+    }
+    _ = link.*.facts.get().*.applied.add(1)
+}
+
+// What was copied for the window's clipboard (COPY's answer), when the news
+// has room; else at a later turn.
+fn sayCopied(pilot: *Pilot, link: *const Link) -> !void {
+    if !pilot.*.copyOwed || !link.*.newsFits(true) { return }
+    pilot.*.copyOwed = false
+    const found = pilot.*.copiedNew
+    pilot.*.copiedNew = false
+    try say(pilot, link, link_module.COPIED, 0, pilot.*.copySerial, 0, if found { pilot.*.copied.items() } else { "" })
+}
+
+// The commands of which only the last of a run counts wait here until
+// another command comes: the scheme, the window's place, the page's size
+// and the pointer's motion, a place each, in the order they are applied in
+// (the place is said before the size that came with it; the two alternate
+// while the window is resized).
+const HELD: usize = 4
+
+const Held = struct {
+    commands: [HELD]Command
+    there: [HELD]bool
+}
+
+// C's place among those held; HELD: it is applied at once.
+fn placeOf(c: *const Command) -> usize {
+    if c.*.kind == link_module.DARK { return 0 }
+    if c.*.kind == link_module.PLACE { return 1 }
+    if c.*.kind == link_module.RESIZE { return 2 }
+    if c.*.kind == link_module.POINTER && c.*.n[0] == 0 { return 3 }
+    return HELD
+}
+
+fn applyHeld(pilot: *Pilot, link: *const Link, held: *Held) -> !void {
+    var index: usize = 0
+    while index < HELD {
+        if held.*.there[index] {
+            held.*.there[index] = false
+            // (A command that only its last counts of has no text.)
+            pilot.*.text.clearRetainingCapacity()
+            try apply(pilot, link, &held.*.commands[index])
+        }
+        index += 1
+    }
+}
+
+// The commands that came, in their order; of a run of the same kind that
+// only the last of counts (link.mlx's replaces), the last. So a page that
+// was busy for a second does not work through a second's motions, nor lay
+// itself out for each of a second's sizes, when it is back.
+fn takeCommands(pilot: *Pilot, link: *const Link) -> !void {
+    var held: Held = undefined
+    held.there = [HELD]bool{ false, false, false, false }
+    while true {
+        const got = link.*.commands.get().tryReceive()
+        if got == null { break }
+        const c: Command = got.?
+        const at = placeOf(&c)
+        if at < HELD {
+            if held.there[at] {
+                if link_module.replaces(&c, &held.commands[at]) {
+                    // (The one replaced is done with: the window counts
+                    // the commands it sent against those applied.)
+                    _ = link.*.facts.get().*.applied.add(1)
+                } else {
+                    try applyHeld(pilot, link, &held)
+                }
+            }
+            held.commands[at] = c
+            held.there[at] = true
+            continue
+        }
+        try applyHeld(pilot, link, &held)
+        pilot.*.text.clearRetainingCapacity()
+        if c.hasText {
+            const text = try link.*.commandTexts.get().receive()
+            _ = pilot.*.text.appendSlice(text.get())
+        }
+        try apply(pilot, link, &c)
+    }
+    try applyHeld(pilot, link, &held)
+}
+
+fn changed(saved: *Bytes, text: []const u8) -> bool {
+    if std.text.same(saved.*.items(), text) { return false }
+    saved.*.clearRetainingCapacity()
+    _ = saved.*.appendSlice(text)
+    return true
+}
+
+fn putWord(into: *Bytes, value: u64) -> void {
+    var shift: u6 = 0
+    var index: usize = 0
+    while index < 8 {
+        _ = into.*.append(@intCast(u8, (value >> shift) & 0xFF))
+        if index < 7 { shift += 8 }
+        index += 1
+    }
+}
+
+// Download INDEX after what INTO holds, as files.mlx's records read it: its
+// facts (five words), then its name, its path and its MIME type, a zero
+// after each.
+fn putDownload(pilot: *Pilot, index: i32, facts: *const files.DownloadFacts, name: usize, into: *Bytes) -> void {
+    putWord(into, facts.*.received)
+    putWord(into, facts.*.expected)
+    putWord(into, facts.*.rate)
+    putWord(into, @intCast(u64, facts.*.id))
+    putWord(into, @intCast(u64, @bitCast(u32, facts.*.state)) | @intCast(u64, @bitCast(u32, facts.*.resumable)) << 32)
+    _ = into.*.appendSlice(bytesAt(name, cLength(name)))
+    _ = into.*.append(0)
+    const pathFn: DownloadTextFn = unsafe { @ptrFromInt(DownloadTextFn, pilot.*.table.*.downloadPath) }
+    const path = pathFn(engineOf(pilot), index)
+    _ = into.*.appendSlice(bytesAt(path, cLength(path)))
+    _ = into.*.append(0)
+    release(pilot, path)
+    const typeFn: DownloadTextFn = unsafe { @ptrFromInt(DownloadTextFn, pilot.*.table.*.downloadType) }
+    const kind = typeFn(engineOf(pilot), index)
+    _ = into.*.appendSlice(bytesAt(kind, cLength(kind)))
+    _ = into.*.append(0)
+    release(pilot, kind)
+}
+
+// The downloads, said whole when one of them changed (their bytes and
+// states summed up, as the window's list is drawn again by).
+fn sayDownloads(pilot: *Pilot, link: *const Link) -> !void {
+    const table = pilot.*.table
+    const engine = engineOf(pilot)
+    const countFn: CountFn = unsafe { @ptrFromInt(CountFn, table.*.downloadCount) }
+    const downloadFn: DownloadFn = unsafe { @ptrFromInt(DownloadFn, table.*.download) }
+    const count = countFn(engine)
+    var sum: u64 = @intCast(u64, count) << 48
+    var facts: files.DownloadFacts = undefined
+    var index: i32 = 0
+    while index < count {
+        const name = downloadFn(engine, index, &facts)
+        if name != 0 {
+            sum = sum ^ (facts.received << 8) ^ (@intCast(u64, @bitCast(u32, facts.state)) << 40) ^ (@intCast(u64, index) << 32) ^ facts.rate
+            release(pilot, name)
+        }
+        index += 1
+    }
+    if pilot.*.downloadsKnown && sum == pilot.*.downloadsSaid { return }
+    if !link.*.newsFits(true) { return }
+    pilot.*.downloadsKnown = true
+    pilot.*.downloadsSaid = sum
+    const said = &pilot.*.said
+    said.*.clearRetainingCapacity()
+    var listed: i32 = 0
+    index = 0
+    while index < count {
+        const name = downloadFn(engine, index, &facts)
+        if name != 0 {
+            putDownload(pilot, index, &facts, name, said)
+            release(pilot, name)
+            listed += 1
+        }
+        index += 1
+    }
+    try say(pilot, link, link_module.DOWNLOADS, 0, listed, 0, said.*.items())
+}
+
+// What changed of the engine since the window was last told: the tabs it
+// opened itself, the one the media controls raised, a page's chooser, each
+// tab's title, URL, loading and darkness, the downloads. What has no room
+// in the channel now is said at the next turn (what was said is noted only
+// when it was).
+fn publish(pilot: *Pilot, link: *const Link) -> !void {
+    const table = pilot.*.table
+    const engine = engineOf(pilot)
+    try sayCopied(pilot, link)
+    const opened: OpenedFn = unsafe { @ptrFromInt(OpenedFn, table.*.opened) }
+    while link.*.newsFits(false) {
+        var foreground: i32 = 0
+        const id = opened(engine, &foreground)
+        if id == 0 { break }
+        see(pilot, id)
+        try say(pilot, link, link_module.OPENED, id, foreground, 0, "")
+    }
+    const raised: CycleFn = unsafe { @ptrFromInt(CycleFn, table.*.raised) }
+    while link.*.newsFits(false) {
+        const id = raised(engine)
+        if id == 0 { break }
+        try say(pilot, link, link_module.RAISED, id, 0, 0, "")
+    }
+    if !pilot.*.chooserSaid && link.*.newsFits(true) {
+        const chooserFn: ChooserFn = unsafe { @ptrFromInt(ChooserFn, table.*.chooser) }
+        var multiple: i32 = 0
+        const accept = chooserFn(engine, &multiple)
+        if accept != 0 {
+            pilot.*.chooserSaid = true
+            try say(pilot, link, link_module.CHOOSER, 0, multiple, 0, bytesAt(accept, cLength(accept)))
+            release(pilot, accept)
+        }
+    }
+    const titleFn: TabTextFn = unsafe { @ptrFromInt(TabTextFn, table.*.title) }
+    const urlFn: TabTextFn = unsafe { @ptrFromInt(TabTextFn, table.*.url) }
+    const loadingFn: TabStateFn = unsafe { @ptrFromInt(TabStateFn, table.*.loading) }
+    const forcedFn: TabStateFn = unsafe { @ptrFromInt(TabStateFn, table.*.forcedDark) }
+    const numberFn: TabStateFn = unsafe { @ptrFromInt(TabStateFn, table.*.loadNumber) }
+    var index: usize = 0
+    while index < pilot.*.tabs.count() {
+        const seen: *Seen = pilot.*.tabs.items()[index]
+        index += 1
+        if !link.*.newsFits(true) { break }
+        const title = titleFn(engine, seen.*.id)
+        const titleText = bytesAt(title, cLength(title))
+        if !std.text.same(seen.*.title.items(), titleText) {
+            _ = changed(&seen.*.title, titleText)
+            try say(pilot, link, link_module.TITLE, seen.*.id, 0, 0, titleText)
+        }
+        release(pilot, title)
+        if !link.*.newsFits(true) { break }
+        const url = urlFn(engine, seen.*.id)
+        const urlText = bytesAt(url, cLength(url))
+        if urlText.length > 0 && changed(&seen.*.url, urlText) {
+            try say(pilot, link, link_module.URL, seen.*.id, numberFn(engine, seen.*.id), 0, urlText)
+        }
+        release(pilot, url)
+        if !link.*.newsFits(false) { break }
+        const loading: i32 = if loadingFn(engine, seen.*.id) != 0 { 1 } else { 0 }
+        if loading != seen.*.loading {
+            seen.*.loading = loading
+            try say(pilot, link, link_module.LOADING, seen.*.id, loading, 0, "")
+        }
+        if !link.*.newsFits(false) { break }
+        const dark = forcedFn(engine, seen.*.id)
+        if dark != seen.*.darkness {
+            seen.*.darkness = dark
+            try say(pilot, link, link_module.DARKNESS, seen.*.id, dark, 0, "")
+        }
+    }
+    try sayDownloads(pilot, link)
+}
+
+// The pilot's turns, until the window says quit. What one turn takes of the
+// thread's values is given back at the head of the next (the export's arena
+// never shrinks by itself: a quiet window filled its 256 MiB in half a day,
+// and the browser ended); all that is kept across turns is on the heap.
+fn fly(pilot: *Pilot, link: *const Link) -> !void {
+    const facts = link.*.facts.get()
+    const cycle: CycleFn = unsafe { @ptrFromInt(CycleFn, pilot.*.table.*.cycle) }
+    var turns = thread.Turns.begin(false)
+    while facts.*.quit.load() == 0 {
+        turns.turn()
+        if facts.*.engineWake >= 0 {
+            _ = wake.wait(facts.*.engineWake, TICK)
+            wake.clear(facts.*.engineWake)
+        } else {
+            _ = std.time.sleepNanoseconds(@intCast(usize, TICK) * 1000000)
+        }
+        // (First the word, then the channel: a command sent from here on
+        // raises the wake again.)
+        facts.*.asked.store(0)
+        const before = facts.*.applied.load()
+        try takeCommands(pilot, link)
+        const show = cycle(engineOf(pilot)) != 0
+        const now = link_module.now()
+        var told = facts.*.applied.load() != before
+        if now - pilot.*.lastNews >= @intCast(u64, TICK) || told {
+            pilot.*.lastNews = now
+            const length = link.*.news.get().length()
+            try publish(pilot, link)
+            told = told || link.*.news.get().length() != length
+        }
+        if show { facts.*.fresh.store(1) }
+        if show || told || link.*.news.get().length() > 0 { link.*.wakeWindow() }
+        try task.checkpoint()
+    }
+    // (What the user did right before the window closed: a tab closed, a
+    // key, a download ended.)
+    try takeCommands(pilot, link)
+}
+
+// The pilot's turns to their end; FLOWN stays false when they broke off (no
+// memory).
+fn flight(pilot: *Pilot, link: *const Link, flown: *bool) -> !void {
+    try fly(pilot, link)
+    flown.* = true
+}
+
+// The link in a block of its own that is never given back: the engine's
+// threads (the compositors', the loop's wake-up) call libvoyager.so with
+// its address until the process ends, after the window and the pilot have
+// gone.
+fn kept(link: Link) -> usize {
+    const memory = std.heap.allocator().alloc(@sizeOf(Link), 16)
+    if memory == null { return 0 }
+    const place: *Link = unsafe { @ptrCast(*Link, memory.?) }
+    place.* = @move(link)
+    return @intFromPtr(place)
+}
+
+const Failure = error { NoMemory, NoWindow }
+
+// Voyager, until its window is closed: TABLE is the engine's, ARGUMENTS
+// main's COUNT, a null, then the environment and a null (as a process's
+// are). An error: no window (no compositor), or its connection failed.
+pub fn run(table: usize, count: usize, arguments: usize) -> !void {
+    const allocator = std.heap.allocator()
+    const environment: [*][*]const u8 = unsafe { @ptrFromInt([*][*]const u8, arguments + (count + 1) * @sizeOf(usize)) }
+    // (voyager.conf's text comes from the window, which reads and writes
+    // the file: its first command, before the one that loads the first
+    // page.)
+    var settings = Bytes.init(allocator)
+    settingsOfRun = @intFromPtr(&settings)
+    environmentOfRun = @intFromPtr(environment)
+    const made = try Link.init()
+    const place = kept(made.clone())
+    if place == 0 { return Failure.NoMemory }
+    var pilot = Pilot.{
+        .table = unsafe { @ptrFromInt(*const Table, table) },
+        .tabs = Seens.init(allocator),
+        .text = Bytes.init(allocator),
+        .said = Bytes.init(allocator),
+        .chooserSaid = false,
+        .copied = Bytes.init(allocator),
+        .copiedAt = 0,
+        .copiedNew = false,
+        .copyOwed = false,
+        .copySerial = 0,
+        .downloadsSaid = 0,
+        .downloadsKnown = false,
+        .lastNews = 0,
+        .trace = std.process.environmentFrom(environment, "VOYAGER_TRACE") != null,
+    }
+    const attach: AttachFn = unsafe { @ptrFromInt(AttachFn, pilot.table.*.attach) }
+    const detach: DetachFn = unsafe { @ptrFromInt(DetachFn, pilot.table.*.detach) }
+    attach(engineOf(&pilot), place)
+    var options = thread.Options.named("window")
+    options.stackSize = 4 << 20
+    var flown = false
+    const code = try task.scope(u32) |s| {
+        const theirs = made.clone()
+        const window = try s.thread(u32, options) {
+            return try window_module.run(&theirs, count, arguments)
+        }
+        // (Broken off, it leaves as the good way does: the engine's threads
+        // end, and the window, once it is closed, does not wait for it.)
+        @discardError(flight(&pilot, &made, &flown))
+        detach(engineOf(&pilot))
+        if made.newsFits(false) { try say(&pilot, &made, link_module.ENDED, 0, 0, 0, "") }
+        made.facts.get().*.quit.store(2)
+        made.wakeWindow()
+        return try window.join()
+    }
+    settingsOfRun = 0
+    environmentOfRun = 0
+    if !flown { return Failure.NoMemory }
+    if code != 0 { return Failure.NoWindow }
+}

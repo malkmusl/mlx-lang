@@ -1,0 +1,658 @@
+// The moves between split intervals and on the edges (design 7.5,
+// through pcopy.mlx), the stores of what lives in a slot, and the new
+// instruction stream with a place for every operand.
+//
+// Where two pieces of one virtual register meet and the later one is
+// in a register, the value comes there in front of the instruction at
+// that position: a move from the earlier piece's register, a load from
+// the slot, or the defining instruction again (rematerialization,
+// MI_REMAT). Where they meet at a block's start, and wherever a value
+// live into a block is elsewhere at the end of a predecessor, the
+// moves are the edge's: at the end of a predecessor with one successor,
+// else at the start of the block (selection has split the critical
+// edges, 12.1 C18). All moves at one place are one parallel copy; a
+// ring among registers goes through a scratch slot.
+//
+// A virtual register that has a slot is stored after each of its
+// definitions (several after a join, 12.1 C15), and going into the slot
+// costs nothing then; or it is stored where it goes into the slot, and
+// its definitions cost nothing: what is done less often. (A pointer that
+// walks through a loop and is kept in memory behind it is written once.)
+//
+// Everything put in carries MI_ALLOCATOR_MOVE or MI_REMAT and its
+// operands name the virtual register moved, so ra/check.mlx can follow
+// it. Allocator moves are 8 bytes wide (12.1 C10), those of a v128 16,
+// `mov` for general registers and `movs` for float ones, between a
+// register and a register or a slot, never slot to slot.
+//
+// legalize, before the scan: a definition constrained to the register
+// of input 0 (C_REUSE) becomes a copy into the defined register in
+// front and the instruction reading and writing that one register;
+// the copy disappears when both get one register (it is marked
+// MI_DEAD).
+const ir = @import("../ir.mlx")
+const mir = @import("../mir.mlx")
+const insts = @import("../x86/insts.mlx")
+const pcopy = @import("../pcopy.mlx")
+const live = @import("./live.mlx")
+const iv = @import("./intervals.mlx")
+
+pub const BUILT: bool = true
+
+const NONE32: u32 = 0xFFFFFFFF
+// Places of the parallel copies beside registers (0-31) and slots
+// (64 + n): the scratch slot, and the definition of a rematerialized
+// register (REMAT + v).
+const SCRATCH: u32 = 0x3FFFFFFF
+const REMAT: u32 = 0x40000000
+const NEVER: u64 = 0xFFFFFFFFFFFFFFFF
+
+const Builder = struct {
+    a: *iv.Alloc
+    insts: [*]mir.MInst
+    count: u32
+    cap: u32
+    // Per old instruction: its new number.
+    map: [*]u32
+}
+
+fn begin(b: *Builder, a: *iv.Alloc, extra: u32) -> void {
+    const m = a.*.m
+    b.*.a = a
+    b.*.cap = m.*.instCount + extra + 16
+    b.*.count = 0
+    unsafe { b.*.insts = @ptrCast([*]mir.MInst, ir.alloc(a.*.s, @intCast(usize, b.*.cap) * @sizeOf(mir.MInst), 4)) }
+    b.*.map = live.u32s(a.*.s, @intCast(usize, m.*.instCount))
+}
+
+fn room(b: *Builder) -> void {
+    if b.*.count == b.*.cap {
+        const larger = b.*.cap * 2
+        unsafe { b.*.insts = @ptrCast([*]mir.MInst, ir.grow(b.*.a.*.s, @ptrCast([*]u8, b.*.insts), @intCast(usize, b.*.cap) * @sizeOf(mir.MInst), @intCast(usize, larger) * @sizeOf(mir.MInst), 4)) }
+        b.*.cap = larger
+    }
+}
+
+fn setLocation(a: *iv.Alloc, index: u32, place: u32) -> void {
+    if index >= a.*.locationCap {
+        var larger = a.*.locationCap * 2 + 64
+        if larger <= index { larger = index + 64 }
+        unsafe { a.*.locations = @ptrCast([*]u32, ir.grow(a.*.s, @ptrCast([*]u8, a.*.locations), @intCast(usize, a.*.locationCap) * 4, @intCast(usize, larger) * 4, 4)) }
+        a.*.locationCap = larger
+    }
+    a.*.locations[index] = place
+}
+
+fn copyInst(b: *Builder, old: u32) -> u32 {
+    room(b)
+    const id = b.*.count
+    b.*.count += 1
+    b.*.insts[id] = b.*.a.*.m.*.insts[old]
+    b.*.map[old] = id
+    return id
+}
+
+fn pushInst(b: *Builder, op: u16, width: u8, cc: u8, flags: u8, pad: u16, source: u32) -> void {
+    room(b)
+    const inst = &b.*.insts[b.*.count]
+    b.*.count += 1
+    inst.*.op = op
+    inst.*.width = width
+    inst.*.cc = cc
+    inst.*.count = 0
+    inst.*.flags = flags
+    inst.*.pad = pad
+    inst.*.first = b.*.a.*.m.*.operandCount
+    inst.*.source = source
+}
+
+fn pushOperand(b: *Builder, word: u64, place: u32) -> void {
+    const a = b.*.a
+    const m = a.*.m
+    if m.*.operandCount == m.*.operandCap {
+        const larger = m.*.operandCap * 2 + 16
+        unsafe { m.*.operands = @ptrCast([*]u64, ir.grow(a.*.s, @ptrCast([*]u8, m.*.operands), @intCast(usize, m.*.operandCap) * 8, @intCast(usize, larger) * 8, 8)) }
+        m.*.operandCap = larger
+    }
+    m.*.operands[m.*.operandCount] = word
+    setLocation(a, m.*.operandCount, place)
+    m.*.operandCount += 1
+    b.*.insts[b.*.count - 1].count += 1
+}
+
+// The new stream becomes the function's; what names instructions by
+// number follows.
+fn commit(b: *Builder) -> void {
+    const a = b.*.a
+    const m = a.*.m
+    const s = a.*.s
+    if m.*.clobberCount != 0 {
+        const of = live.u32s(s, @intCast(usize, b.*.count))
+        var n: u32 = 0
+        while n < b.*.count {
+            of[n] = NONE32
+            n += 1
+        }
+        n = 0
+        while n < m.*.instCount {
+            of[b.*.map[n]] = m.*.clobberOf[n]
+            n += 1
+        }
+        m.*.clobberOf = of
+    }
+    var v: u32 = 0
+    while v < m.*.vregCount {
+        const vr = &m.*.vregs[v]
+        if vr.*.def != NONE32 && vr.*.def < m.*.instCount { vr.*.def = b.*.map[vr.*.def] }
+        if vr.*.remat != NONE32 && vr.*.remat < m.*.instCount { vr.*.remat = b.*.map[vr.*.remat] }
+        v += 1
+    }
+    m.*.insts = b.*.insts
+    m.*.instCount = b.*.count
+    m.*.instCap = b.*.cap
+}
+
+fn emitMove(b: *Builder, flags: u8, to_vreg: u32, to_place: u32, to_constraint: u64, from_vreg: u32, from_place: u32, source: u32) -> void {
+    const a = b.*.a
+    const class = @intCast(u64, iv.classOf(a, to_vreg))
+    pushInst(b, if class == 0 { insts.MOV } else { insts.MOVS }, if mir.isWide(a.*.m, to_vreg) { 16 } else { 8 }, 0, flags, 0, source)
+    pushOperand(b, mir.operand(mir.K_REG, mir.ROLE_DEF, to_constraint, 0, class, to_vreg), to_place)
+    pushOperand(b, mir.operand(mir.K_REG, mir.ROLE_USE, mir.C_ANY, 0, class, from_vreg), from_place)
+}
+
+fn withPayload(word: u64, payload: u32) -> u64 {
+    return (word & 0xFFFFFFFF) | (@intCast(u64, payload) << 32)
+}
+
+pub fn legalize(a: *iv.Alloc) -> bool {
+    const m = a.*.m
+    var wanted: u32 = 0
+    var i: u32 = 0
+    while i < m.*.instCount {
+        const def = live.reuseDef(m, i)
+        if def != NONE32 {
+            const input = live.reusedInput(m, i, def)
+            if input == NONE32 {
+                a.*.failure = iv.FAIL_REUSE
+                return false
+            }
+            const d = mir.payloadOf(m.*.operands[m.*.insts[i].first + def])
+            const x = mir.payloadOf(m.*.operands[m.*.insts[i].first + input])
+            if d != x {
+                if m.*.vregs[d].class != m.*.vregs[x].class {
+                    a.*.failure = iv.FAIL_REUSE
+                    return false
+                }
+                wanted += 1
+            }
+        }
+        i += 1
+    }
+    if wanted == 0 { return true }
+    var b: Builder = undefined
+    begin(&b, a, wanted * 2)
+    var block: u32 = 0
+    while block < m.*.blockCount {
+        const first = m.*.blocks[block].first
+        const count = m.*.blocks[block].count
+        m.*.blocks[block].first = b.count
+        i = first
+        while i < first + count {
+            const def = live.reuseDef(m, i)
+            var target: u32 = NONE32
+            var d: u32 = NONE32
+            if def != NONE32 {
+                const inst = &m.*.insts[i]
+                const input = live.reusedInput(m, i, def)
+                d = mir.payloadOf(m.*.operands[inst.*.first + def])
+                const x = mir.payloadOf(m.*.operands[inst.*.first + input])
+                if d != x {
+                    // Does the instruction read the register it defines
+                    // (a register with several definitions)? Then
+                    // through a fresh one.
+                    var reads_own = false
+                    var n: u32 = 0
+                    while n < @intCast(u32, inst.*.count) {
+                        const word = m.*.operands[inst.*.first + n]
+                        if n != def && mir.kindOf(word) == mir.K_REG && mir.payloadOf(word) == d && !mir.isTemp(word) { reads_own = true }
+                        n += 1
+                    }
+                    target = d
+                    if reads_own {
+                        target = mir.newVReg(m, m.*.vregs[d].class)
+                        m.*.vregs[target].flags = m.*.vregs[d].flags & mir.V_WIDE
+                    }
+                    emitMove(&b, 0, target, NONE32, mir.C_REG, x, NONE32, m.*.insts[i].source)
+                    m.*.operands[m.*.insts[i].first + input] = withPayload(m.*.operands[m.*.insts[i].first + input], target)
+                    m.*.operands[m.*.insts[i].first + def] = withPayload(m.*.operands[m.*.insts[i].first + def], target)
+                    m.*.vregs[d].def = NONE32
+                    m.*.vregs[d].flags &= ~mir.V_REMAT
+                    m.*.vregs[target].def = NONE32
+                }
+            }
+            const copied = copyInst(&b, i)
+            if target != NONE32 && target != d { emitMove(&b, 0, d, NONE32, mir.C_REG, target, NONE32, m.*.insts[i].source) }
+            i += 1
+        }
+        m.*.blocks[block].count = b.count - m.*.blocks[block].first
+        block += 1
+    }
+    commit(&b)
+    return true
+}
+
+const Move = struct {
+    key: u32
+    vreg: u32
+    from: u32
+    to: u32
+}
+
+const Moves = struct {
+    list: [*]Move
+    count: u32
+    cap: u32
+    // Sorted by key: (key << 32 | index).
+    sorted: [*]u64
+}
+
+fn addMove(a: *iv.Alloc, ms: *Moves, key: u32, vreg: u32, from: u32, to: u32) -> void {
+    if ms.*.count == ms.*.cap {
+        const larger = ms.*.cap * 2
+        unsafe { ms.*.list = @ptrCast([*]Move, ir.grow(a.*.s, @ptrCast([*]u8, ms.*.list), @intCast(usize, ms.*.cap) * @sizeOf(Move), @intCast(usize, larger) * @sizeOf(Move), 4)) }
+        ms.*.cap = larger
+    }
+    const move = &ms.*.list[ms.*.count]
+    ms.*.count += 1
+    move.*.key = key
+    move.*.vreg = vreg
+    move.*.from = from
+    move.*.to = to
+}
+
+// The first entry of `sorted` with the key, and how many have it.
+fn group(ms: *const Moves, key: u32, count: *u32) -> u32 {
+    var low: u32 = 0
+    var high = ms.*.count
+    while low < high {
+        const middle = (low + high) / 2
+        if @intCast(u32, ms.*.sorted[middle] >> 32) < key { low = middle + 1 } else { high = middle }
+    }
+    var end = low
+    while end < ms.*.count && @intCast(u32, ms.*.sorted[end] >> 32) == key { end += 1 }
+    count.* = end - low
+    return low
+}
+
+// Where the piece `id` of virtual register v is: a register, its slot,
+// or (a rematerialized one outside a register) REMAT + v.
+fn placeOf(a: *iv.Alloc, id: u32) -> u32 {
+    const it = &a.*.intervals[id]
+    if it.*.reg < 32 { return it.*.reg }
+    if a.*.remat[it.*.vreg] != 0 { return REMAT + it.*.vreg }
+    return 64 + a.*.slotOf[it.*.vreg]
+}
+
+fn emitGroup(b: *Builder, ms: *const Moves, key: u32, source: u32) -> void {
+    const a = b.*.a
+    const m = a.*.m
+    var count: u32 = 0
+    const first = group(ms, key, &count)
+    if count == 0 { return }
+    var moves: [64]pcopy.Move = undefined
+    var out: [128]pcopy.Move = undefined
+    var work: [64]u32 = undefined
+    // What each place holds while the moves are done one by one.
+    var place: [132]u32 = undefined
+    var holder: [132]u32 = undefined
+    var places: u32 = 0
+    var k: u32 = 0
+    while k < count {
+        const move = &ms.*.list[@intCast(u32, ms.*.sorted[first + k] & 0xFFFFFFFF)]
+        moves[k].to = move.*.to
+        moves[k].from = move.*.from
+        place[places] = move.*.from
+        holder[places] = move.*.vreg
+        places += 1
+        k += 1
+    }
+    var moves_view: [*]const pcopy.Move = undefined
+    var out_view: [*]pcopy.Move = undefined
+    var work_view: [*]u32 = undefined
+    unsafe {
+        moves_view = @ptrCast([*]const pcopy.Move, &moves)
+        out_view = @ptrCast([*]pcopy.Move, &out)
+        work_view = @ptrCast([*]u32, &work)
+    }
+    const n = pcopy.resolve(moves_view, count, SCRATCH, out_view, work_view)
+    k = 0
+    while k < n {
+        const to = out[k].to
+        const from = out[k].from
+        var vreg: u32 = NONE32
+        var j: u32 = 0
+        while j < places {
+            if place[j] == from { vreg = holder[j] }
+            j += 1
+        }
+        j = 0
+        while j < places && place[j] != to { j += 1 }
+        if j == places { places += 1 }
+        place[j] = to
+        holder[j] = vreg
+        var to_place = to
+        var from_place = from
+        if to == SCRATCH || from == SCRATCH {
+            if a.*.scratchSlot == NONE32 {
+                // (Two slots where a v128 may go through it.)
+                if mir.anyWide(m) { a.*.slotCount += 1 }
+                a.*.scratchSlot = a.*.slotCount
+                a.*.slotCount += 1
+            }
+            if to == SCRATCH { to_place = 64 + a.*.scratchSlot } else { from_place = 64 + a.*.scratchSlot }
+        }
+        if from >= REMAT && from != SCRATCH {
+            const old = &m.*.insts[m.*.vregs[vreg].remat]
+            pushInst(b, old.*.op, old.*.width, old.*.cc, mir.MI_REMAT, old.*.pad, old.*.source)
+            j = 0
+            while j < @intCast(u32, old.*.count) {
+                const word = m.*.operands[old.*.first + j]
+                const kind = mir.kindOf(word)
+                pushOperand(b, word, if kind == mir.K_REG { to_place } else if kind == mir.K_PHYS { live.physOf(word) } else { NONE32 })
+                j += 1
+            }
+            a.*.remats += 1
+        } else {
+            emitMove(b, mir.MI_ALLOCATOR_MOVE, vreg, to_place, mir.C_ANY, vreg, from_place, source)
+        }
+        a.*.moves += 1
+        k += 1
+    }
+}
+
+// The place of every operand, the moves, the new stream. false:
+// Alloc.failure (nothing of the function is changed then).
+pub fn rewrite(a: *iv.Alloc, out: *mir.Result) -> bool {
+    const m = a.*.m
+    const s = a.*.s
+    const l = &a.*.live
+    const vregs = m.*.vregCount
+    iv.indexPieces(a)
+    setLocation(a, m.*.operandCount + 64, NONE32)
+    // The operands' places: per instruction first what it reads (and
+    // what lives from its start), then what it writes.
+    const cursor = live.u32s(s, @intCast(usize, vregs))
+    var v: u32 = 0
+    while v < vregs {
+        cursor[v] = v
+        v += 1
+    }
+    var stores: u32 = 0
+    // Per virtual register: how often its definitions and its ways into
+    // the slot are run; NEVER: there is a way no store can be put on.
+    const at_defs = live.u64s(s, @intCast(usize, vregs))
+    const at_ways = live.u64s(s, @intCast(usize, vregs))
+    var k: u32 = 0
+    while k < m.*.blockCount {
+        const block = m.*.order[k]
+        var i = m.*.blocks[block].first
+        const end = i + m.*.blocks[block].count
+        while i < end {
+            const inst = &m.*.insts[i]
+            const p = l.*.instPos[i]
+            const row = &a.*.rows[inst.*.op]
+            var pass: u32 = 0
+            while pass < 2 {
+                var n: u32 = 0
+                while n < @intCast(u32, inst.*.count) {
+                    const word = m.*.operands[inst.*.first + n]
+                    const kind = mir.kindOf(word)
+                    if kind == mir.K_REG {
+                        const early = mir.isTemp(word) || live.reads(word) || mir.isEarly(word)
+                        if early == (pass == 0) {
+                            const reg = mir.payloadOf(word)
+                            const pos = if early { p } else { p + 1 }
+                            var id = cursor[reg]
+                            while id != NONE32 && a.*.intervals[id].to <= pos { id = a.*.intervals[id].next }
+                            if id == NONE32 || a.*.intervals[id].ranges == NONE32 || a.*.intervals[id].from > pos || a.*.intervals[id].reg == iv.NOREG {
+                                a.*.failure = iv.FAIL_SPLIT
+                                return false
+                            }
+                            cursor[reg] = id
+                            const place = placeOf(a, id)
+                            if place >= REMAT {
+                                a.*.failure = iv.FAIL_SPLIT
+                                return false
+                            }
+                            a.*.locations[inst.*.first + n] = place
+                            if live.writes(word) && a.*.needsSlot[reg] != 0 && place < 64 {
+                                if row.*.flags & (insts.IS_BRANCH | insts.IS_RETURN) != 0 {
+                                    a.*.failure = iv.FAIL_EDGE
+                                    return false
+                                }
+                                stores += 1
+                                at_defs[reg] += @intCast(u64, m.*.blocks[block].freq) + 1
+                            }
+                        }
+                    } else if pass == 0 {
+                        a.*.locations[inst.*.first + n] = if kind == mir.K_PHYS { live.physOf(word) } else { NONE32 }
+                    }
+                    n += 1
+                }
+                pass += 1
+            }
+            i += 1
+        }
+        k += 1
+    }
+    // The moves where two pieces meet.
+    var ms: Moves = undefined
+    ms.cap = 64
+    ms.count = 0
+    var ways: Moves = undefined
+    ways.cap = 64
+    ways.count = 0
+    unsafe {
+        ms.list = @ptrCast([*]Move, ir.alloc(s, 64 * @sizeOf(Move), 4))
+        ways.list = @ptrCast([*]Move, ir.alloc(s, 64 * @sizeOf(Move), 4))
+    }
+    v = 0
+    while v < vregs {
+        var id = v
+        if a.*.intervals[v].ranges != NONE32 {
+            while a.*.intervals[id].next != NONE32 {
+                const next = a.*.intervals[id].next
+                const it = &a.*.intervals[id]
+                const nt = &a.*.intervals[next]
+                if nt.*.from == it.*.to && nt.*.reg < 32 {
+                    const p = nt.*.from
+                    if p & 1 != 0 {
+                        // Between an instruction's reads and writes: the
+                        // piece must begin with a definition.
+                        if iv.usesAt(a, next, p) & iv.U_DEF == 0 {
+                            a.*.failure = iv.FAIL_SPLIT
+                            return false
+                        }
+                    } else if l.*.thingInst[p / 2] != NONE32 {
+                        const from = placeOf(a, id)
+                        if from != nt.*.reg {
+                            if p > l.*.branchPos[l.*.thingBlock[p / 2]] {
+                                a.*.failure = iv.FAIL_EDGE
+                                return false
+                            }
+                            addMove(a, &ms, p / 2, v, from, nt.*.reg)
+                        }
+                    }
+                }
+                if nt.*.from == it.*.to && nt.*.reg == iv.SPILL && a.*.needsSlot[v] != 0 && it.*.reg < 32 && at_ways[v] != NEVER {
+                    const p = nt.*.from
+                    const thing = p / 2
+                    // (Begun by a definition: nothing comes from before.
+                    // Between what an instruction reads and writes: in
+                    // front of it, where the piece before must be there.)
+                    if (p & 1 == 0 || iv.usesAt(a, next, p) & iv.U_DEF == 0) && l.*.thingInst[thing] != NONE32 {
+                        if p & 0xFFFFFFFE > l.*.branchPos[l.*.thingBlock[thing]] || (p & 1 != 0 && it.*.from >= p - 1) { at_ways[v] = NEVER } else {
+                            addMove(a, &ways, thing, v, it.*.reg, 64 + a.*.slotOf[v])
+                            at_ways[v] += @intCast(u64, m.*.blocks[l.*.thingBlock[thing]].freq) + 1
+                        }
+                    }
+                }
+                id = next
+            }
+        }
+        v += 1
+    }
+    // The moves of the edges.
+    var block: u32 = 0
+    while block < m.*.blockCount {
+        const first_pred = l.*.predStart[block]
+        const pred_count = l.*.predStart[block + 1] - first_pred
+        const inward = live.liveInOf(l, block)
+        var q: u32 = 0
+        while q < pred_count {
+            const pred = l.*.preds[first_pred + q]
+            const at_end = m.*.blocks[pred].succ1 == NONE32
+            var g: u32 = 0
+            while g < l.*.globals {
+                if inward[@intCast(usize, g >> 6)] == 0 {
+                    g = (g | 63) + 1
+                    continue
+                }
+                if live.bit(inward, g) {
+                    const reg = l.*.globalVreg[g]
+                    const here = iv.pieceAt(a, reg, l.*.blockFrom[block])
+                    const there = iv.pieceAt(a, reg, l.*.blockTo[pred] - 1)
+                    if here != NONE32 && there != NONE32 && a.*.intervals[here].reg < 32 {
+                        const from = placeOf(a, there)
+                        if from != a.*.intervals[here].reg {
+                            if at_end {
+                                addMove(a, &ms, l.*.things + pred, reg, from, a.*.intervals[here].reg)
+                            } else {
+                                if pred_count != 1 {
+                                    a.*.failure = iv.FAIL_EDGE
+                                    return false
+                                }
+                                addMove(a, &ms, l.*.blockFrom[block] / 2, reg, from, a.*.intervals[here].reg)
+                            }
+                        }
+                    }
+                    if here != NONE32 && there != NONE32 && a.*.intervals[here].reg == iv.SPILL && a.*.intervals[there].reg < 32 && a.*.needsSlot[reg] != 0 && at_ways[reg] != NEVER {
+                        const slot = 64 + a.*.slotOf[reg]
+                        if at_end {
+                            addMove(a, &ways, l.*.things + pred, reg, a.*.intervals[there].reg, slot)
+                            at_ways[reg] += @intCast(u64, m.*.blocks[pred].freq) + 1
+                        } else if pred_count != 1 { at_ways[reg] = NEVER } else {
+                            addMove(a, &ways, l.*.blockFrom[block] / 2, reg, a.*.intervals[there].reg, slot)
+                            at_ways[reg] += @intCast(u64, m.*.blocks[block].freq) + 1
+                        }
+                    }
+                }
+                g += 1
+            }
+            q += 1
+        }
+        block += 1
+    }
+    // Which registers are stored on their ways.
+    k = 0
+    while k < ways.count {
+        const move = &ways.list[k]
+        if at_ways[move.*.vreg] < at_defs[move.*.vreg] { addMove(a, &ms, move.*.key, move.*.vreg, move.*.from, move.*.to) }
+        k += 1
+    }
+    ms.sorted = live.u64s(s, @intCast(usize, ms.count))
+    k = 0
+    while k < ms.count {
+        ms.sorted[k] = (@intCast(u64, ms.list[k].key) << 32) | @intCast(u64, k)
+        k += 1
+    }
+    iv.sort(ms.sorted, @intCast(usize, ms.count))
+    // (Every target of a group is a register or a slot, each once.)
+    k = 0
+    var run: u32 = 0
+    while k < ms.count {
+        if k > 0 && (ms.sorted[k] >> 32) == (ms.sorted[k - 1] >> 32) { run += 1 } else { run = 1 }
+        if run > 64 {
+            a.*.failure = iv.FAIL_EDGE
+            return false
+        }
+        k += 1
+    }
+    // The new stream.
+    var b: Builder = undefined
+    begin(&b, a, ms.count * 2 + stores)
+    block = 0
+    while block < m.*.blockCount {
+        const first = m.*.blocks[block].first
+        const count = m.*.blocks[block].count
+        m.*.blocks[block].first = b.count
+        emitGroup(&b, &ms, l.*.blockFrom[block] / 2, NONE32)
+        var end_count: u32 = 0
+        const end_first = group(&ms, l.*.things + block, &end_count)
+        var i = first
+        while i < first + count {
+            const old = &m.*.insts[i]
+            const row = &a.*.rows[old.*.op]
+            emitGroup(&b, &ms, l.*.instPos[i] / 2, old.*.source)
+            if end_count != 0 && l.*.instPos[i] == l.*.branchPos[block] {
+                emitGroup(&b, &ms, l.*.things + block, old.*.source)
+                end_count = 0
+            }
+            const id = copyInst(&b, i)
+            // A move both of whose sides got one place does nothing (a
+            // narrower one of a general register clears the bits above).
+            if row.*.flags & insts.IS_MOVE != 0 && old.*.count == 2 && (old.*.width == 8 || old.*.op == insts.MOVS) {
+                const w0 = m.*.operands[old.*.first]
+                const w1 = m.*.operands[old.*.first + 1]
+                if mir.kindOf(w0) == mir.K_REG && mir.kindOf(w1) == mir.K_REG && a.*.locations[old.*.first] == a.*.locations[old.*.first + 1] {
+                    b.insts[id].flags |= mir.MI_DEAD
+                    a.*.fallen += 1
+                }
+            }
+            var n: u32 = 0
+            while n < @intCast(u32, old.*.count) {
+                const word = m.*.operands[old.*.first + n]
+                if mir.kindOf(word) == mir.K_REG && live.writes(word) {
+                    const reg = mir.payloadOf(word)
+                    const place = a.*.locations[old.*.first + n]
+                    if a.*.needsSlot[reg] != 0 && place < 64 && at_ways[reg] >= at_defs[reg] {
+                        emitMove(&b, mir.MI_ALLOCATOR_MOVE, reg, 64 + a.*.slotOf[reg], mir.C_ANY, reg, place, old.*.source)
+                        a.*.moves += 1
+                    }
+                }
+                n += 1
+            }
+            i += 1
+        }
+        if end_count != 0 { emitGroup(&b, &ms, l.*.things + block, NONE32) }
+        m.*.blocks[block].count = b.count - m.*.blocks[block].first
+        block += 1
+    }
+    commit(&b)
+    out.*.locations = a.*.locations
+    out.*.slotCount = a.*.slotCount
+    out.*.usedCalleeSaved = a.*.usedCalleeSaved
+    out.*.savePoint = NONE32
+    out.*.moves = a.*.moves
+    // The objects that are not the front end's places: each its own
+    // bytes below the slots (x86/frame.mlx: an object is at the
+    // allocation's area's top minus its offset), none shared.
+    const f = m.*.f
+    unsafe { out.*.objectOffsets = @ptrCast([*]i32, ir.alloc(s, (@intCast(usize, f.*.objectCount) + 1) * 4, 4)) }
+    var bytes = a.*.slotCount * 8
+    var o: u32 = 0
+    while o < f.*.objectCount {
+        const record = &f.*.objects[o]
+        out.*.objectOffsets[o] = 0
+        if record.*.flags & (ir.O_FRAME | ir.O_DEAD) == 0 {
+            var size = (record.*.bytes + 7) & 0xFFFFFFF8
+            if size == 0 { size = 8 }
+            bytes += size
+            if record.*.alignment > 8 { bytes = (bytes + 15) & 0xFFFFFFF0 }
+            out.*.objectOffsets[o] = @bitCast(i32, bytes)
+        }
+        o += 1
+    }
+    out.*.slotBytes = bytes
+    return true
+}

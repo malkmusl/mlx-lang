@@ -8,7 +8,9 @@
 // theirs. nm, gdb and perf show these names; the crash handler of the
 // desktop programs (std/src/crash.mlx) reads them from
 // /proc/self/exe to say which functions a crash went through, and MLX
-// Codemap puts a crash on the declaration it names.
+// Codemap puts a crash on the declaration it names. The table of the
+// lines and the one of the block literals (task_table.mlx) are written
+// with it.
 
 const mem = @import("../../../std/bootstrap/mem.mlx")
 const fs = @import("../../../std/bootstrap/fs.mlx")
@@ -29,6 +31,8 @@ const STT_FUNC: u8 = 2
 // The names of the three new sections, ".symtab", ".strtab" and
 // ".mlx_lines" (NUL after each), appended to .shstrtab.
 const NEW_NAMES_LENGTH: usize = 27
+// ".mlx_tasks" and its NUL after them, in a program with block literals.
+const TASKS_NAME_LENGTH: usize = 11
 
 // The functions found in the code: where each starts, and its name in the
 // string table being built.
@@ -52,6 +56,20 @@ const Table = struct {
 //
 // The crash handler and mlx-profile read it to name the line an address
 // is on.
+//
+// Where the fast back end copied functions into their callers (MLX_FX=2,
+// lir.Copies) the table goes on with what of the code is a copy: an
+// address in one is in the caller's symbol and on the callee's line.
+//
+//     "MLXCOPYS", runs (u32), copies (u32), how many bytes (1 to 4, the
+//         fewest that do) a code offset, a copy's number, a place in the
+//         names, a file and a line take (a byte each), three zero bytes,
+//     per run: code offset from .text, copy (all ones: none): the code
+//         from there to the next run is of that copy,
+//     per copy: its function's name (the place in the text below), the
+//         file and the line of the call it stands for, and the copy that
+//         call is in (all ones: the symbol's own function),
+//     the functions' names, as .strtab has them, each ended by a NUL.
 const Lines = struct {
     bytes: [*]u8
     length: usize
@@ -59,8 +77,9 @@ const Lines = struct {
 }
 
 // Adds the symbol table for the code `enc` generated from `ir` to the ELF
-// file at `path`. False when the file cannot be read or written again.
-pub fn addToFile(allocator: Allocator, path: [*]const u8, loader: *modules.Loader, ir: *lir.Lir, enc: *encoder_module.Encoder) -> bool {
+// file at `path`, and the table of the block literals (`tasks`, empty where
+// there is none). False when the file cannot be read or written again.
+pub fn addToFile(allocator: Allocator, path: [*]const u8, loader: *modules.Loader, ir: *lir.Lir, enc: *encoder_module.Encoder, tasks: []const u8, copies: *const lir.Copies) -> bool {
     var table = Table.{ .allocator = allocator, .offsets = undefined, .names = undefined, .count = 0, .capacity = 0, .strings = undefined, .stringLength = 0, .stringCapacity = 0 }
     if !grow(&table, 1024) { return false }
     if !growStrings(&table, 65536) { return false }
@@ -85,7 +104,8 @@ pub fn addToFile(allocator: Allocator, path: [*]const u8, loader: *modules.Loade
     sortByOffset(&table)
     var lines = Lines.{ .bytes = undefined, .length = 0, .capacity = 0 }
     if !buildLines(allocator, &lines, loader, starts, ir) { return false }
-    return rewrite(allocator, path, &table, &lines, encoder_module.pos(enc))
+    if copies.*.runCount != 0 && !addCopies(allocator, &lines, loader, starts, ir, copies) { return false }
+    return rewrite(allocator, path, &table, &lines, tasks, encoder_module.pos(enc))
 }
 
 fn putWord(lines: *Lines, allocator: Allocator, value: usize) -> bool {
@@ -122,6 +142,12 @@ fn buildLines(allocator: Allocator, lines: *Lines, loader: *modules.Loader, star
     const instruction_count = lir.instCount(ir)
     const cold_count = lir.coldMarkCount(ir)
     while index < instruction_count || cold < cold_count {
+        // (A function the fast back end made, or one written behind the
+        // others: the marks have its lines.)
+        if index < instruction_count && lir.codeOffsetOf(ir, index) == lir.NONE {
+            index += 1
+            continue
+        }
         var source = lir.NONE
         var offset: usize = 0
         if cold < cold_count && (index >= instruction_count || lir.coldMarkAt(ir, cold).offset < lir.codeOffsetOf(ir, index)) {
@@ -175,15 +201,147 @@ fn buildLines(allocator: Allocator, lines: *Lines, loader: *modules.Loader, star
         unsafe { path = @ptrCast([*]const u8, value.*.pathPointer) }
         var byte: usize = 0
         while byte <= value.*.pathLength {
-            if lines.*.length + 1 > lines.*.capacity {
-                if !putWord(lines, allocator, 0) { return false }
-                lines.*.length -= 4
-            }
-            lines.*.bytes[lines.*.length] = if byte < value.*.pathLength { path[byte] } else { 0 }
-            lines.*.length += 1
+            if !putByte(lines, allocator, if byte < value.*.pathLength { path[byte] } else { 0 }) { return false }
             byte += 1
         }
         module += 1
+    }
+    return true
+}
+
+fn putByte(lines: *Lines, allocator: Allocator, value: u8) -> bool {
+    if lines.*.length + 1 > lines.*.capacity {
+        if !putWord(lines, allocator, 0) { return false }
+        lines.*.length -= 4
+    }
+    lines.*.bytes[lines.*.length] = value
+    lines.*.length += 1
+    return true
+}
+
+// The instruction of the call at `place` (lir.Copies), and the place of
+// the call it is in a copy for (lir.NO_COPY: it is in none).
+fn callAt(copies: *const lir.Copies, place: usize) -> (usize, usize) {
+    if place < copies.*.base { return -> (place, @intCast(usize, lir.NO_COPY)) }
+    const at = (place - copies.*.base) * 2
+    return -> (@intCast(usize, copies.*.places[at]), @intCast(usize, copies.*.places[at + 1]))
+}
+
+fn addCopies(allocator: Allocator, lines: *Lines, loader: *modules.Loader, starts: [*]usize, ir: *lir.Lir, copies: *const lir.Copies) -> bool {
+    const none = @intCast(usize, lir.NO_COPY)
+    const places = copies.*.base + copies.*.placeCount
+    const symbols = lir.symbolCount(ir)
+    // Per place the copy's number + 1 once it has one, the copies in the
+    // order they are met, and per function where its name is + 1.
+    const memory = allocator.alloc((places * 2 + symbols + 1) * 4, 8)
+    if memory == null { return false }
+    var numbers: [*]u32 = undefined
+    unsafe { numbers = @ptrCast([*]u32, memory.?) }
+    const order: [*]u32 = unsafe { numbers + places }
+    const named: [*]u32 = unsafe { order + places }
+    var at: usize = 0
+    while at < places * 2 + symbols + 1 {
+        numbers[at] = 0
+        at += 1
+    }
+    var count: usize = 0
+    at = 0
+    while at < copies.*.runCount {
+        const place = @intCast(usize, copies.*.runs[at * 2 + 1])
+        if place != none && numbers[place] == 0 {
+            order[count] = @intCast(u32, place)
+            count += 1
+            numbers[place] = @intCast(u32, count)
+        }
+        at += 1
+    }
+    // (The copies the copies are in are met on the way.)
+    at = 0
+    while at < count {
+        const call = callAt(copies, @intCast(usize, order[at]))
+        if call.1 != none && numbers[call.1] == 0 {
+            order[count] = @intCast(u32, call.1)
+            count += 1
+            numbers[call.1] = @intCast(u32, count)
+        }
+        at += 1
+    }
+    // Per copy its name, file and line.
+    const facts = allocator.alloc(count * 12 + 4, 4)
+    if facts == null { return false }
+    var fact: [*]u32 = undefined
+    unsafe { fact = @ptrCast([*]u32, facts.?) }
+    var names = Table.{ .allocator = allocator, .offsets = undefined, .names = undefined, .count = 0, .capacity = 0, .strings = undefined, .stringLength = 0, .stringCapacity = 0 }
+    if !growStrings(&names, 65536) { return false }
+    var last_line: usize = 0
+    at = 0
+    while at < count {
+        const place = callAt(copies, @intCast(usize, order[at])).0
+        const inst = lir.getInst(ir, place)
+        var name = none
+        if inst.opcode == lir.Opcode.direct_call && inst.arg0 < symbols {
+            if named[inst.arg0] == 0 {
+                named[inst.arg0] = @intCast(u32, names.stringLength + 1)
+                if !addName(&names, allocator, loader, starts, lir.getSymbol(ir, inst.arg0)) { return false }
+            }
+            name = @intCast(usize, named[inst.arg0]) - 1
+        }
+        const source = lir.sourceOf(ir, place)
+        const module = if source == lir.NONE { none } else { source >> 32 }
+        const line = if module >= modules.moduleCount(loader) { 0 } else { lineOf(allocator, loader, starts, module, source & 4294967295) }
+        if line > last_line { last_line = line }
+        fact[at * 3] = @intCast(u32, name)
+        fact[at * 3 + 1] = @intCast(u32, module)
+        fact[at * 3 + 2] = @intCast(u32, line)
+        at += 1
+    }
+    const offset_bytes = bytesFor(@intCast(usize, copies.*.runs[copies.*.runCount * 2 - 2]))
+    const copy_bytes = bytesFor(count)
+    const name_bytes = bytesFor(names.stringLength)
+    const file_bytes = bytesFor(modules.moduleCount(loader))
+    const line_bytes = bytesFor(last_line)
+    const magic = "MLXCOPYS"
+    at = 0
+    while at < 8 {
+        if !putByte(lines, allocator, magic[at]) { return false }
+        at += 1
+    }
+    if !putWord(lines, allocator, copies.*.runCount) || !putWord(lines, allocator, count) { return false }
+    if !putWord(lines, allocator, offset_bytes | (copy_bytes << 8) | (name_bytes << 16) | (file_bytes << 24)) || !putWord(lines, allocator, line_bytes) { return false }
+    at = 0
+    while at < copies.*.runCount {
+        const place = @intCast(usize, copies.*.runs[at * 2 + 1])
+        if !putBytes(lines, allocator, @intCast(usize, copies.*.runs[at * 2]), offset_bytes) || !putBytes(lines, allocator, if place == none { none } else { @intCast(usize, numbers[place]) - 1 }, copy_bytes) { return false }
+        at += 1
+    }
+    at = 0
+    while at < count {
+        const outer = callAt(copies, @intCast(usize, order[at])).1
+        if !putBytes(lines, allocator, @intCast(usize, fact[at * 3]), name_bytes) || !putBytes(lines, allocator, @intCast(usize, fact[at * 3 + 1]), file_bytes) || !putBytes(lines, allocator, @intCast(usize, fact[at * 3 + 2]), line_bytes) || !putBytes(lines, allocator, if outer == none { none } else { @intCast(usize, numbers[outer]) - 1 }, copy_bytes) { return false }
+        at += 1
+    }
+    at = 0
+    while at < names.stringLength {
+        if !putByte(lines, allocator, names.strings[at]) { return false }
+        at += 1
+    }
+    return true
+}
+
+// The fewest bytes that hold every number up to `last` and all ones beside
+// them.
+fn bytesFor(last: usize) -> usize {
+    var bytes: usize = 1
+    while bytes < 4 && last >= (@intCast(usize, 1) << (bytes * 8)) - 1 { bytes += 1 }
+    return bytes
+}
+
+// The low `count` bytes of `value`.
+fn putBytes(lines: *Lines, allocator: Allocator, value: usize, count: usize) -> bool {
+    var at: usize = 0
+    while at < count {
+        if !putByte(lines, allocator, @intCast(u8, (value >> (at * 8)) & 255)) { return false }
+        at += 1
     }
     return true
 }
@@ -315,7 +473,9 @@ fn onLine(starts: [*]usize, module: usize, line: usize, offset: usize) -> bool {
 }
 
 // A function's name as the table has it, path:line:name (Owner.name for
-// a method of a generic type instance's aggregate; collectFunctions),
+// a method of a generic type instance's aggregate, `block` alone for the
+// function of a block literal, which has no name where it stands;
+// collectFunctions),
 // into `out`, at most `capacity` bytes: its length; 0 for a symbol with no
 // declaration in a module (a runtime routine), or that does not fit.
 pub fn functionName(loader: *modules.Loader, ir: *lir.Lir, symbol_id: usize, out: [*]u8, capacity: usize) -> usize {
@@ -351,7 +511,7 @@ pub fn functionName(loader: *modules.Loader, ir: *lir.Lir, symbol_id: usize, out
     var end = symbol.sourceOffset
     while end < length && isNameByte(bytes[end]) { end += 1 }
     var owner_length = symbol.ownerLength
-    if owner_length != 0 { owner_length += 1 }
+    if owner_length != 0 && end > symbol.sourceOffset { owner_length += 1 }
     const total = module.*.pathLength + 1 + digit_count + 1 + owner_length + end - symbol.sourceOffset
     if total > capacity { return 0 }
     var count: usize = 0
@@ -377,8 +537,10 @@ pub fn functionName(loader: *modules.Loader, ir: *lir.Lir, symbol_id: usize, out
             count += 1
             at += 1
         }
-        out[count] = 46
-        count += 1
+        if end > symbol.sourceOffset {
+            out[count] = 46
+            count += 1
+        }
     }
     at = symbol.sourceOffset
     while at < end {
@@ -402,38 +564,48 @@ fn collectFunctions(table: *Table, allocator: Allocator, loader: *modules.Loader
         index += 1
         if symbol.sourceModule == lir.NONE || symbol.sourceModule >= modules.moduleCount(loader) { continue }
         const found = encoder_module.findSymbol(enc, symbol.pointer, symbol.length)
-        if !found.0 { continue }
-        const module = modules.moduleAt(loader, symbol.sourceModule)
-        if module.*.sourceAddress == 0 { continue }
-        var bytes: [*]const u8 = undefined
-        var length: usize = 0
-        unsafe {
-            const source = @ptrFromInt(*source_module.SourceFile, module.*.sourceAddress)
-            bytes = @ptrCast([*]const u8, source.*.bytes)
-            length = source.*.length
-        }
-        if symbol.sourceOffset >= length { continue }
-        const line = lineOf(allocator, loader, starts, symbol.sourceModule, symbol.sourceOffset)
-        if !addEntry(table, found.1) { return false }
-        var path: [*]const u8 = undefined
-        unsafe { path = @ptrCast([*]const u8, module.*.pathPointer) }
-        if !addBytes(table, path, module.*.pathLength) { return false }
-        if !addByte(table, 58) { return false }
-        if !addNumber(table, line) { return false }
-        if !addByte(table, 58) { return false }
-        // A method of a generic type instance's aggregate: `Box(u32).get`.
-        if symbol.ownerLength != 0 {
-            if !addBytes(table, symbol.ownerPointer, symbol.ownerLength) { return false }
-            if !addByte(table, 46) { return false }
-        }
-        var end = symbol.sourceOffset
-        while end < length && isNameByte(bytes[end]) { end += 1 }
-        unsafe {
-            if !addBytes(table, @ptrFromInt([*]const u8, @intFromPtr(bytes) + symbol.sourceOffset), end - symbol.sourceOffset) { return false }
-        }
-        if !addByte(table, 0) { return false }
+        if !found.0 || !isDeclared(loader, symbol) { continue }
+        if !addEntry(table, found.1) || !addName(table, allocator, loader, starts, symbol) { return false }
     }
     return true
+}
+
+// Whether the symbol's declaration is in a module whose text is here.
+fn isDeclared(loader: *modules.Loader, symbol: lir.Symbol) -> bool {
+    if symbol.sourceModule == lir.NONE || symbol.sourceModule >= modules.moduleCount(loader) { return false }
+    const module = modules.moduleAt(loader, symbol.sourceModule)
+    if module.*.sourceAddress == 0 { return false }
+    unsafe { return symbol.sourceOffset < @ptrFromInt(*source_module.SourceFile, module.*.sourceAddress).*.length }
+}
+
+// path:line:name of a function and its NUL; only the NUL for one that is
+// not declared in a module.
+fn addName(table: *Table, allocator: Allocator, loader: *modules.Loader, starts: [*]usize, symbol: lir.Symbol) -> bool {
+    if !isDeclared(loader, symbol) { return addByte(table, 0) }
+    const module = modules.moduleAt(loader, symbol.sourceModule)
+    var bytes: [*]const u8 = undefined
+    var length: usize = 0
+    var path: [*]const u8 = undefined
+    unsafe {
+        const source = @ptrFromInt(*source_module.SourceFile, module.*.sourceAddress)
+        bytes = @ptrCast([*]const u8, source.*.bytes)
+        length = source.*.length
+        path = @ptrCast([*]const u8, module.*.pathPointer)
+    }
+    const line = lineOf(allocator, loader, starts, symbol.sourceModule, symbol.sourceOffset)
+    if !addBytes(table, path, module.*.pathLength) || !addByte(table, 58) || !addNumber(table, line) || !addByte(table, 58) { return false }
+    var end = symbol.sourceOffset
+    while end < length && isNameByte(bytes[end]) { end += 1 }
+    // A method of a generic type instance's aggregate: `Box(u32).get`;
+    // a block literal's function: `block`.
+    if symbol.ownerLength != 0 {
+        if !addBytes(table, symbol.ownerPointer, symbol.ownerLength) { return false }
+        if end > symbol.sourceOffset && !addByte(table, 46) { return false }
+    }
+    unsafe {
+        if !addBytes(table, @ptrFromInt([*]const u8, @intFromPtr(bytes) + symbol.sourceOffset), end - symbol.sourceOffset) { return false }
+    }
+    return addByte(table, 0)
 }
 
 // The routines the backend writes itself: _start and the __mlx_ helpers.
@@ -532,7 +704,7 @@ fn alignUp(value: usize, alignment: usize) -> usize {
 // Reads the file, drops its section headers (the writers put them last),
 // and writes it again with a longer .shstrtab, .symtab, .strtab and the
 // section headers after them.
-fn rewrite(allocator: Allocator, path: [*]const u8, table: *Table, lines: *Lines, code_length: usize) -> bool {
+fn rewrite(allocator: Allocator, path: [*]const u8, table: *Table, lines: *Lines, tasks: []const u8, code_length: usize) -> bool {
     const input = fs.open(path, fs.READ_ONLY, 0)
     if !fs.isValid(input) { return false }
     const end = fs.seek(input, 0, 2)
@@ -580,13 +752,14 @@ fn rewrite(allocator: Allocator, path: [*]const u8, table: *Table, lines: *Lines
     const names_size = readU64(old, names_header + 32)
 
     const new_names_offset = section_offset
-    const new_names_size = names_size + NEW_NAMES_LENGTH
+    const new_names_size = names_size + NEW_NAMES_LENGTH + if tasks.length != 0 { TASKS_NAME_LENGTH } else { 0 }
     const symbols_offset = alignUp(new_names_offset + new_names_size, 8)
     const symbols_size = (table.*.count + 1) * SYMBOL_SIZE
     const strings_offset = symbols_offset + symbols_size
     const lines_offset = alignUp(strings_offset + table.*.stringLength, 8)
-    const new_section_offset = alignUp(lines_offset + lines.*.length, 8)
-    const new_section_count = section_count + 3
+    const tasks_offset = alignUp(lines_offset + lines.*.length, 8)
+    const new_section_offset = alignUp(tasks_offset + tasks.length, 8)
+    const new_section_count = section_count + if tasks.length != 0 { 4 } else { 3 }
     const total = new_section_offset + new_section_count * SECTION_SIZE
     const memory = allocator.alloc(total, 8)
     if memory == null { return false }
@@ -644,6 +817,19 @@ fn rewrite(allocator: Allocator, path: [*]const u8, table: *Table, lines: *Lines
     elf.writeU64(image, line_table + 24, @intCast(u64, lines_offset))
     elf.writeU64(image, line_table + 32, @intCast(u64, lines.*.length))
     elf.writeU64(image, line_table + 48, 4)
+    if tasks.length != 0 {
+        const task_table = line_table + SECTION_SIZE
+        const name = names_size + NEW_NAMES_LENGTH
+        unsafe {
+            mem.copy(@ptrFromInt([*]u8, @intFromPtr(image) + new_names_offset + name), @ptrCast([*]const u8, ".mlx_tasks"), 10)
+            mem.copy(@ptrFromInt([*]u8, @intFromPtr(image) + tasks_offset), tasks.pointer, tasks.length)
+        }
+        elf.writeU32(image, task_table + 0, @intCast(u32, name))
+        elf.writeU32(image, task_table + 4, 1)
+        elf.writeU64(image, task_table + 24, @intCast(u64, tasks_offset))
+        elf.writeU64(image, task_table + 32, @intCast(u64, tasks.length))
+        elf.writeU64(image, task_table + 48, 4)
+    }
     // The ELF header: where the section headers are now, and how many.
     elf.writeU64(image, 40, @intCast(u64, new_section_offset))
     elf.writeU16(image, 60, @intCast(u16, new_section_count))

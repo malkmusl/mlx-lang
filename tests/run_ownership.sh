@@ -51,7 +51,13 @@
 #   - what stands inside unsafe: e6002_bitcast_outside_unsafe.mlx warned
 #     at each `@bitCast` of a non-copyable type outside `unsafe`, and not
 #     inside it;
-#   - move_branches_runtime.mlx, drop_once_runtime.mlx and
+#   - the bodies of generic functions, read once for each instance:
+#     e6001_generic_double_move.mlx and e6002_generic_copy.mlx refused,
+#     w6002_generic_body.mlx warned and listed by the report, and
+#     w6002_generic_unread.mlx warned once a function in a compile with
+#     --raw-boundary=count, which does not read them;
+#   - move_branches_runtime.mlx, drop_once_runtime.mlx,
+#     generic_plain_instance_runtime.mlx and
 #     move_first_met_runtime.mlx compile without a word and exit 13 at -O0
 #     and -O2 (one `deinit` a value; an explicit `x.deinit()` is a move,
 #     and the automatic drop does not follow it; a binding first met at
@@ -62,6 +68,18 @@
 #     (the stray MLX-E6001 at a reinitialization is gone) and exit as
 #     before (2 and 13); tests/03_move.mlx is refused as before (a module's
 #     variable keeps the order of the text).
+#
+# What is returned leads into no frame (MLX-E6011, every program):
+#
+#   - tests/threads/e6011_frame_returned.mlx refused at each line that says
+#     so with its words, and nowhere else, at -O0 and -O2 alike;
+#   - an address that comes back through 300 functions, each before the one
+#     it calls, through 40 locals a loop shifts it along, and out of a table
+#     of 100 addresses, refused; the same with an address that was given
+#     accepted;
+#   - tests/985_returned_addresses_runtime.mlx, what may be returned though
+#     it is an address or was read through one, compiles without a word and
+#     exits 13 at -O0 and -O2.
 #
 # The counts: tools/check_copies.sh counts three fixtures given by their
 # arguments (the places by rule, the deinit-move, every place with its
@@ -350,13 +368,14 @@ if [[ $status -ne 0 \
 else
     fail "e6001_move_in_and: exit $status, output: $output"
 fi
-# refused NAME WARNINGS PLACE MESSAGE [PLACE MESSAGE ...]:
+# refused_as CODE NAME WARNINGS PLACE MESSAGE [PLACE MESSAGE ...]:
 # tests/threads/NAME.mlx is refused (exit status not 0) with exactly these
-# MLX-E6001 errors, each `PATH:PLACE: error: MLX-E6001: MESSAGE`, and
-# WARNINGS warnings beside them.
-refused() {
-    local name=$1 warnings=$2 file=tests/threads/$1.mlx output status=0 count errors
-    shift 2
+# errors of MLX-CODE, each `PATH:PLACE: error: MLX-CODE: MESSAGE`, and
+# WARNINGS warnings beside them. refused: with MLX-E6001.
+refused() { refused_as E6001 "$@"; }
+refused_as() {
+    local code=$1 name=$2 warnings=$3 file=tests/threads/$2.mlx output status=0 count errors
+    shift 3
     count=$(($# / 2))
     output=$("$compiler" --quiet "$file" -o "$work/$name" 2>&1) || status=$?
     if [[ $status -eq 0 ]]; then
@@ -365,28 +384,61 @@ refused() {
     fi
     local good=1
     while [[ $# -gt 0 ]]; do
-        if [[ "$output" != *"$file:$1: error: MLX-E6001: $2"* ]]; then
-            fail "$name: no '$1: error: MLX-E6001: $2' in: $output"
+        if [[ "$output" != *"$file:$1: error: MLX-$code: $2"* ]]; then
+            fail "$name: no '$1: error: MLX-$code: $2' in: $output"
             good=0
         fi
         shift 2
     done
-    errors=$(awk '/: error: MLX-E6001: / { n++ } END { print n + 0 }' <<< "$output")
+    errors=$(awk -v said=": error: MLX-$code: " 'index($0, said) { n++ } END { print n + 0 }' <<< "$output")
     if [[ $errors -ne $count ]]; then
-        fail "$name: $errors MLX-E6001 errors, not $count: $output"
+        fail "$name: $errors MLX-$code errors, not $count: $output"
         good=0
     fi
     if [[ $(warnings_in "$output") -ne $warnings ]]; then
         fail "$name: $(warnings_in "$output") warnings, not $warnings: $output"
         good=0
     fi
-    if [[ $good -eq 1 ]]; then pass "$name: refused with $count MLX-E6001 errors, each with its place and message, beside $warnings warnings"; fi
+    if [[ $good -eq 1 ]]; then pass "$name: refused with $count MLX-$code errors, each with its place and message, beside $warnings warnings"; fi
 }
 # A move the rules warn of (inside a loop, in a `defer` body) is still a
 # move for what follows it in the text.
 once='`o` is moved on one path only'
 refused e6001_after_loop_move 4 28:12 "$once" 42:12 "$once" 49:12 "$once" 59:16 "$once"
 refused e6001_after_defer_move 4 26:12 'use of moved value' 33:16 'use of moved value' 39:16 'use of moved value'
+# The bodies of generic functions, read once for each instance; and in a
+# compile that does not read them (--raw-boundary=count) the warning that
+# one with a value of one owner is not checked, listed with its function.
+refused e6001_generic_double_move 0 18:16 'use of moved value' 23:17 'use of moved value' 28:26 'use of moved value' 35:24 'use of moved value'
+refused_as E6002 e6002_generic_copy 0 17:19 'non-copyable value requires @move' 25:12 'a non-copyable value is copied through a pointer'
+unread=' is not checked for moves and copies in this compile: with this instance'"'"'s types it handles a value of `Owner`, which has one owner'
+generic=tests/threads/w6002_generic_unread.mlx
+status=0
+output=$("$compiler" --quiet --raw-boundary=count "$generic" -o "$work/unread" 2>&1) || status=$?
+expected="$generic:13:4: warning: MLX-W6002: the body of \`pass\`$unread
+$generic:14:4: warning: MLX-W6002: the body of \`numberOf\`$unread
+warnings: 2 (W6002: 2)"
+if [[ $status -eq 0 && "$output" == "$expected" ]]; then
+    pass "w6002_generic_unread --raw-boundary=count: MLX-W6002 at each generic function whose body handles an owner and is not read"
+else
+    fail "w6002_generic_unread --raw-boundary=count: exit $status, output: $output"
+fi
+status=0
+output=$("$compiler" --quiet --raw-boundary=count --report=ownership "$generic" 2> /dev/null) || status=$?
+if [[ $status -eq 0 && "$output" == "W6002 generic $generic:13:4 pass
+W6002 generic $generic:14:4 numberOf" ]]; then
+    pass "--report=ownership --raw-boundary=count: the rule \`generic\` with its functions"
+else
+    fail "--report=ownership --raw-boundary=count of w6002_generic_unread: exit $status, output: $output"
+fi
+status=0
+output=$("$compiler" --quiet --report=ownership tests/threads/w6002_generic_body.mlx 2> /dev/null) || status=$?
+if [[ $status -eq 0 && "$output" == "W6002 loop tests/threads/w6002_generic_body.mlx:15:15 eat
+W6002 copy tests/threads/w6002_generic_body.mlx:21:58 twice" ]]; then
+    pass "--report=ownership: the places in a generic function's body and in a late instance's method, with their functions"
+else
+    fail "--report=ownership of w6002_generic_body: exit $status, output: $output"
+fi
 status=0
 output=$("$compiler" --quiet tests/03_move.mlx -o "$work/move" 2>&1) || status=$?
 if [[ $status -ne 0 && "$output" == *'tests/03_move.mlx:5:13: error: MLX-E6001: use of moved value'* ]]; then
@@ -421,6 +473,78 @@ for level in -O0 -O2; do
     silent move_branches_runtime tests/threads/move_branches_runtime.mlx 13 "$level"
     silent drop_once_runtime tests/threads/drop_once_runtime.mlx 13 "$level"
     silent move_first_met_runtime tests/threads/move_first_met_runtime.mlx 13 "$level"
+    silent generic_plain_instance_runtime tests/threads/generic_plain_instance_runtime.mlx 13 "$level"
+    silent w6002_generic_unread "$generic" 13 "$level"
+done
+# ---------------------------------------------------------------------------
+# What is returned leads into no frame.
+frames=tests/threads/e6011_frame_returned.mlx
+for level in -O0 -O2; do
+    silent 985_returned_addresses_runtime tests/985_returned_addresses_runtime.mlx 13 "$level"
+    status=0
+    output=$("$compiler" --quiet "$level" "$frames" -o "$work/frames" 2>&1) || status=$?
+    wanted=0
+    missing=""
+    while IFS=: read -r line rest; do
+        wanted=$((wanted + 1))
+        words=${rest#*// expect }
+        said=$(grep -E "^$frames:$line:[0-9]+: error: " <<< "$output" || true)
+        [[ "$said" == *"error: $words"* ]] || missing+=" $line"
+    done < <(grep -n '// expect MLX-E6011' "$frames")
+    said=$(grep -c ': error: ' <<< "$output" || true)
+    if [[ $status -eq 10 && -z "$missing" && $wanted -gt 0 && $said -eq $wanted ]]; then
+        pass "e6011_frame_returned $level: refused at its $wanted places and nowhere else"
+    else
+        fail "e6011_frame_returned $level: exit $status, $said errors for $wanted places, not as written at lines:$missing"
+    fi
+done
+# (The programs are made here: their length is what they are about.)
+long_returns() { # the address that is returned in the end
+    local index
+    echo "fn passed0(given: *const u64, n: u64) -> *const u64 { return passed1(given, n) }"
+    for ((index = 1; index < 300; index++)); do echo "fn passed$index(given: *const u64, n: u64) -> *const u64 { return passed$((index + 1))(given, n) }"; done
+    echo "fn passed300(given: *const u64, n: u64) -> *const u64 { return given }"
+    echo "fn passed(given: *const u64, n: u64) -> *const u64 {"
+    echo "    const x = n + 1"
+    echo "    return if x == 0 { given } else { passed0($1, x) }"
+    echo "}"
+    echo "fn shifted(given: *const u64, n: u64) -> *const u64 {"
+    echo "    const x = n + 1"
+    for ((index = 0; index < 40; index++)); do echo "    var v$index: *const u64 = given"; done
+    echo "    for i in 0..n {"
+    for ((index = 0; index < 39; index++)); do echo "        v$index = v$((index + 1))"; done
+    echo "        v39 = $1"
+    echo "    }"
+    echo "    return if x == 0 { given } else { v0 }"
+    echo "}"
+    echo "fn tabled(given: *const u64, n: u64) -> *const u64 {"
+    echo "    const x = n + 1"
+    echo "    var table: [100]*const u64 = undefined"
+    for ((index = 0; index < 99; index++)); do
+        echo "    var a$index: u64 = $index"
+        echo "    table[$index] = &a$index"
+    done
+    echo "    table[99] = $1"
+    echo "    return if x == 0 { given } else { table[99] }"
+    echo "}"
+    echo "pub fn main() -> u8 {"
+    echo "    const seven: u64 = 7"
+    echo "    const got = passed(&seven, 50).* + shifted(&seven, 50).* + tabled(&seven, 50).*"
+    echo "    return if got == 21 { 13 } else { 1 }"
+    echo "}"
+}
+long_returns "&x" > "$work/long_returns.mlx"
+long_returns "given" > "$work/long_returns_given.mlx"
+for level in -O0 -O2; do
+    status=0
+    output=$("$compiler" --quiet "$level" "$work/long_returns.mlx" -o "$work/frames" 2>&1) || status=$?
+    said=$(grep -c ': error: MLX-E6011: what is returned leads to `x`,' <<< "$output" || true)
+    if [[ $status -eq 10 && $said -eq 3 ]]; then
+        pass "long_returns $level: refused at its three places"
+    else
+        fail "long_returns $level: exit $status, $said errors for three places: $output"
+    fi
+    silent long_returns_given "$work/long_returns_given.mlx" 13 "$level"
 done
 silent 219_autodrop_reinitialize_runtime tests/219_autodrop_reinitialize_runtime.mlx 2
 silent 399_generic_noncopy_autodrop_runtime tests/399_generic_noncopy_autodrop_runtime.mlx 13

@@ -96,28 +96,36 @@
 # the first thread its processor may take (scan) or until enough are
 # found (runnableBeyond, noteQuiet, and only while a queued thread has a
 # mark: else the queue's count answers and no brief is read); the polled
-# waits, each asked once, when an entry of the kernel that may have ended
-# one came since they were last asked (poll; the restless ones, a timer's
-# or a fence's, whenever the polled waits are asked: by every pass that
+# waits (the terminal's, the keyboard's, the mouse's, poll's, and a `wait`
+# that names a device's node or a group: thread.mlx's Line.forKind), each
+# asked once, when an entry of the kernel that may have ended
+# one came since they were last asked (poll; the restless ones, a
+# fence's, whenever the polled waits are asked: by every pass that
 # looks for work for a processor with none, and by scan with a thread at
 # hand only once every thread that was ready at the last asking has been
 # taken and two ticks have come, so that a switch to a thread at hand
 # walks none of them; a walk begins with the newest wait and stops when
 # its pass has the ready threads it looks for, and goes to the end once
-# two ticks came since every wait was asked); the deadline heap's top
-# while its time
+# two ticks came since every wait was asked); the lists of the objects
+# that changed since the last look (wakeNoted, step 27's part (1):
+# waiters.mlx, those who wait for that pipe, socket, channel, process, for
+# a child, a chunk or a sound output, and nobody else's); the deadline
+# heap's top while its time
 # has come (expire); and, for an event a running thread has to take, the
 # threads the processors are on, while one was queued since the last
-# look (anyTold). A thread that waits on a word is on no line: a pass
-# reads nothing of it, however many there are. Each of those six walks
+# look (anyTold). A thread that waits on a word, or for an object that
+# did not change, is on no line: a pass reads nothing of it, however many
+# there are. Each of those seven walks
 # reads the threads' briefs (16 bytes a thread, all a walk reads of one
 # it does not open) and each lookup the process table, at one place, in
 # its loop, an entry a round, and counts the rounds its loop ran
 # (projects/brix/kernel/scheduler.mlx's find says how; rouse adds the
-# rounds of expire and poll to the pass under way). Before the figures
+# rounds of expire and poll to the pass under way, wakeNoted its own; one
+# made on the way out of the kernel, outside a pass, counts nowhere).
+# Before the figures
 # are taken, this script holds that with the code graph (tools/codemap):
-# each of the six walks (scan, runnableBeyond, noteQuiet, expire, poll,
-# anyTold) reads Threads.briefs at one place, as
+# each of the seven walks (scan, runnableBeyond, noteQuiet, expire, poll,
+# wakeNoted, anyTold) reads Threads.briefs at one place, as
 # const b = &self.*.threads.briefs[k], and opens no other entry than its
 # round's thread's: its process as &self.*.processes[b.*.process], its
 # record as &self.*.threads.records[k] and its Linux view as
@@ -162,12 +170,11 @@
 # fails there (a fault of the kernel's own); the kernel that is measured
 # is built with APART false, which leaves no code of it.
 #
-# Every run, of either kernel, also fails on the kernel's line that a
-# process's loaded set was wrong (step 5 of the plan: process.mlx's
-# checkLoaded, where a processor loads the tables of a process with one
-# thread and finds another processor in its set; the kernel says it
-# once, makes it right and goes on). A kernel planted to leave a
-# processor in the set it left said it at -smp 4 (check_brix_smp.sh).
+# Every run, of either kernel, also fails on the kernel's line that its
+# audit of the threads found something (scheduler.mlx's tableWords, made
+# where sysinfo asks for the counters): the queue, the heap, the words'
+# buckets, and whether each processor is in the loaded set of the space
+# it has loaded and in no other.
 #
 # The figures of a run, the counters' differences over the workload
 # (sysinfo before and after it):
@@ -221,15 +228,21 @@
 # step that records again lowers a bound but never raises it (a step's
 # records had raised the -smp 1 call's from step 1's 4,130 to 4,186). A
 # raise is the plan's decision, written into the file by hand with it.
-# (Two so far. With step 12: the -smp 1 interrupt's bound, 10,522 to
+# (Four times so far. With step 12: the -smp 1 interrupt's bound, 10,522 to
 # 11,400, the recorded median and 1%; a tick's switch keeps the ready
 # queue and the lines of the waits, which a round over the table did
 # not have to (SMART-THREADS.md's "K2c as built" says what was
 # measured). The record under the compiler of codegen epoch 127 has it
 # at 10,277 again. With that record: the -smp 1 deadline_entries bound,
 # 0.14 to 0.16; the passes read the same entries and are fewer, the
-# workload's user code taking less than half the instructions. The
-# file's last line says what was measured.)
+# workload's user code taking less than half the instructions. And with
+# the record after phase C, 31 December 2026: the calls' at both
+# processor counts and the -smp 1 interrupt's and the -smp 4
+# quiet_entries'; the coreutils gather their output since 07297c20f, so
+# the workload makes one call for 45 before, the dear ones. And with the
+# record under the fast code generator, the same day: the -smp 4
+# quiet_entries' once more, the programs taking half the page faults. The
+# file's last lines say what was measured.)
 # --runs N runs the phases 0 to N - 1 (5; a run takes about 22 s at -smp 1
 # and 35 s at -smp 4).
 #
@@ -346,9 +359,9 @@ codemap() { "$work/mlx-codemap" -C "$repo_root" "$@"; }
 scheduler_file=projects/brix/kernel/scheduler.mlx
 thread_file=projects/brix/kernel/thread.mlx
 passes="scan runnableBeyond nearestDeadline noteQuiet anyToTell"
-# (The walks: the passes that read briefs themselves and the three they
+# (The walks: the passes that read briefs themselves and the four they
 # share; the plain ones read no table.)
-walks="scan runnableBeyond noteQuiet expire poll anyTold"
+walks="scan runnableBeyond noteQuiet expire poll wakeNoted anyTold"
 plain="nearestDeadline anyToTell rouse"
 lookups="find child changed hasChild groupLives"
 codemap outline "$scheduler_file" | awk '$2 == "function" { print $1, $3 }' > "$work/functions"
@@ -433,7 +446,7 @@ others=$(cat "$work/brief-refs" "$work/record-refs" | awk -v s="$scheduler_file:
 [[ -z "$others" ]] || fail "the thread table's briefs or records are read outside scheduler.mlx and thread.mlx ($others): whether a pass reaches them is to be looked at, and this check told"
 views=$(awk -v s="$scheduler_file:" '/^projects\// && / read: / && index($0, s) != 1 { sub(/:.*/, ""); print }' "$work/view-refs" | sort -u | tr '\n' ' ')
 [[ -z "$views" ]] || fail "Scheduler.views is read outside scheduler.mlx ($views): the Linux layer reads its views through linux/threads.mlx"
-echo "ok   the code graph: the six walks of the passes each read the briefs at one place, a brief a round, and open only that thread's process, record and Linux view; nearestDeadline, anyToTell and rouse read no table; the five lookups each read the process table at one place; the passes reach no other reader (${reached# })"
+echo "ok   the code graph: the seven walks of the passes each read the briefs at one place, a brief a round, and open only that thread's process, record and Linux view; nearestDeadline, anyToTell and rouse read no table; the five lookups each read the process table at one place; the passes reach no other reader (${reached# })"
 output() { sed 's/\x1b\[K//g' "$work/serial.txt" | tr '\r' '\n'; }
 # Waits (up to $2 s, 600 by default) until the output has a line matching
 # $1; fails at once when the kernel stopped by a fault of its own (it
@@ -482,9 +495,8 @@ run() {
     wait "$qemu_pid" 2> /dev/null || true
     qemu_pid=
     output > "$work/run.txt"
-    # (A process's loaded set the kernel found wrong: process.mlx's
-    # checkLoaded, which says it once and goes on.)
-    ! grep -q '^brixOS: the loaded set ' "$work/run.txt" || fail "the kernel found a loaded set wrong: $(grep '^brixOS: the loaded set ' "$work/run.txt")"
+    # (The kernel's audit of its threads, which it says once.)
+    ! grep -q '^brixOS: the audit of the threads found ' "$work/run.txt" || fail "the kernel's audit found something: $(grep '^brixOS: the audit of the threads found ' "$work/run.txt")"
     # Each program as check_brix.sh has it: native 7, the others 0;
     # every coreutils program run to the end (its last line, and more
     # lines than there are programs); the three floats alike.

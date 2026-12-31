@@ -1,0 +1,1323 @@
+// The fast back end's IR (docs/internals/fast-backend.md): a function is
+// arrays of nodes, blocks, memory records, calls, objects and symbols,
+// everything named by its index (u32), nothing by a pointer. A node is
+// one operation in SSA form (ops.mlx says what its fields hold); a
+// block's nodes are a list (prev, next), phis first, one terminator last.
+// A block's predecessors are a list of edges, each the block it comes
+// from and which of that block's successors it is, so two edges with the
+// same ends stay two; a phi has one operand per edge, in that order.
+//
+// Memory comes from the Session's bump region: a function is a mark and
+// a release, an array grows by taking new room at the top. Nothing here
+// is module-level state.
+const allocator_module = @import("../../../../std/bootstrap/allocator.mlx")
+const mem = @import("../../../../std/bootstrap/mem.mlx")
+const ops = @import("./ops.mlx")
+const client = @import("./client.mlx")
+
+pub const Allocator = allocator_module.Allocator
+pub const NONE32: u32 = 0xFFFFFFFF
+
+pub const Node = struct {
+    op: u16
+    ty: u8
+    flags: u8
+    block: u32
+    a: u32
+    b: u32
+    c: u32
+    aux: u32
+    prev: u32
+    next: u32
+}
+
+pub const B_COLD: u8 = 1
+pub const B_ENTRY: u8 = 2
+pub const B_LOOP_HEAD: u8 = 4
+pub const B_DEAD: u8 = 8
+// Every way to it is one the program says is not likely (or is behind
+// such a one): it may run, but is to be small before it is fast.
+pub const B_RARE: u8 = 16
+pub const Block = struct {
+    first: u32
+    last: u32
+    // Into Func.edges: predCount pairs (from, successor index of from).
+    preds: u32
+    predCount: u32
+    predCap: u32
+    // Analyses (cfg.mlx); stale unless Func.valid says so.
+    idom: u32
+    loop: u32
+    rpo: u32
+    // The entry runs 1024 times; 0: cold.
+    freq: u32
+    depth: u8
+    flags: u8
+    pad: u16
+    order: u32
+}
+
+pub const M_SIGNED: u8 = 1
+pub const M_ALIGNED16: u8 = 2
+pub const M_WEAK: u8 = 4
+// A piece of a copy of an aggregate (sroa.mlx): the program asked for
+// the aggregate, a piece nothing reads goes also where an unread load of
+// the source stays (Config.dropUnreadLoads).
+pub const M_PIECE: u8 = 8
+pub const M_ORDER_SHIFT: u8 = 4
+// Alias classes (Mem.cls): the world, constant data, else 2 + an object.
+pub const CLS_WORLD: u32 = 0
+pub const CLS_CONST: u32 = 1
+pub const CLS_OBJECT: u32 = 2
+pub const Mem = struct {
+    disp: i32
+    // log2 of the index's scale; the index is Node.b.
+    scale: u8
+    bytes: u8
+    flags: u8
+    pad: u8
+    cls: u32
+}
+
+pub const C_VARIADIC_AL: u8 = 1
+pub const C_NORETURN: u8 = 2
+pub const C_RETURN_SLOT: u8 = 4
+pub const C_COLD: u8 = 8
+pub const C_NOINLINE: u8 = 16
+pub const C_NEW: u8 = 32
+// Called through its address until the inliner knew it (inline.direct).
+pub const C_TURNED: u8 = 64
+// The inliner has judged it: what it left stays a call.
+pub const C_SEEN: u8 = 128
+pub const Call = struct {
+    // Func.syms index; NONE32: through Node.a.
+    sym: u32
+    // Into Func.lists.
+    args: u32
+    argCount: u32
+    abi: u8
+    flags: u8
+    // The class of each result word: 0 none, 1 integer, 2 float.
+    ret0: u8
+    ret1: u8
+    // A narrow result the caller makes canonical (0: none).
+    retBits: u8
+    retSigned: u8
+    // The LIR's flags of the call, for the way back to the LIR.
+    lirFlags: u8
+    // How many words the result has when that is more than two (mlx4's
+    // convention: every word from the third on an integer); else 0.
+    words: u8
+    site: u32
+    effects: u32
+    // The front end's type of the result (the way back to the LIR).
+    typeId: usize
+}
+
+pub const O_ESCAPES: u16 = 1
+pub const O_INCOMING: u16 = 2
+pub const O_SPLIT_DONE: u16 = 4
+pub const O_DEAD: u16 = 8
+pub const O_PINNED: u16 = 16
+// The front end gave it its place of the frame (`fixed`, `lirBytes`,
+// `lirAlign`: the frame_local's three words); else a slot of 8 bytes.
+pub const O_FRAME: u16 = 32
+pub const Object = struct {
+    bytes: u32
+    alignment: u16
+    flags: u16
+    // O_FRAME: the place is rbp - fixed.
+    fixed: i64
+    cls: u32
+    lirAlign: u32
+    lirBytes: u64
+    // Bit k: the word at 8k holds a pointer or a 64-bit integer by its
+    // type and stays whole.
+    words: u64
+}
+
+pub const SYM_FUNC: u8 = 1
+pub const SYM_EXTERNAL: u8 = 2
+// mlx4's: a name whose label stands in the code (a string literal, a
+// read-only global's image); a place in the data area (`client`: the
+// LIR's global + 1); the system, called with `syscall`.
+pub const SYM_LABEL: u8 = 3
+pub const SYM_DATA: u8 = 4
+pub const SYM_SYSTEM: u8 = 5
+pub const Sym = struct {
+    name: [*]const u8
+    length: u32
+    kind: u8
+    // SYM_EXTERNAL: the LIR's flags of the external_value.
+    lirFlags: u8
+    pad: u16
+    // SYM_FUNC: the LIR's symbol index.
+    lir: u32
+    // The front end's object (SYM_EXTERNAL: its external word).
+    client: usize
+    // SYM_EXTERNAL: the front end's type of the address.
+    typeId: usize
+}
+
+pub const F_VARIADIC_CALLER: u16 = 1
+pub const F_HAS_OPAQUE: u16 = 2
+pub const F_IRREDUCIBLE: u16 = 4
+pub const F_NOINLINE: u16 = 8
+pub const F_ALWAYS: u16 = 16
+pub const F_COLD: u16 = 32
+pub const F_RETURN_SLOT: u16 = 64
+// The text declares it inline (or defines it in its class): the
+// inliner's limit for it is the larger one.
+pub const F_INLINE_DECLARED: u16 = 128
+// Named once in all of the unit, and by no other: the caller that puts
+// the body in makes the function itself needless.
+pub const F_ONCE: u16 = 256
+// The inliner has been here: what it left a call stays one, but for the
+// calls that became direct since.
+pub const F_VISITED: u16 = 512
+// Func.enters, mlx4's exports: r14 and r15 are kept for the caller; then
+// they are loaded with the program's own arena (its data area's words).
+pub const ENTERS_EXPORT: u8 = 1
+pub const ENTERS_ARENA: u8 = 2
+
+pub const A_RPO: u32 = 1
+pub const A_DOM: u32 = 2
+pub const A_LOOPS: u32 = 4
+pub const A_FREQ: u32 = 8
+pub const A_USES: u32 = 16
+
+pub const Func = struct {
+    session: *Session
+    nodes: [*]Node
+    nodeCount: u32
+    nodeCap: u32
+    // Per node: where it comes from (the LIR's source word, cut to 32 bits).
+    sources: [*]u32
+    // Per node: the front end's type of the instruction it was imported
+    // from (NONE32: none, a node a pass made). Only the way back to the
+    // LIR reads it (export_lir.mlx); no pass decides by it.
+    origins: [*]u32
+    blocks: [*]Block
+    blockCount: u32
+    blockCap: u32
+    edges: [*]u32
+    edgeCount: u32
+    edgeCap: u32
+    lists: [*]u32
+    listCount: u32
+    listCap: u32
+    mems: [*]Mem
+    memCount: u32
+    memCap: u32
+    calls: [*]Call
+    callCount: u32
+    callCap: u32
+    objects: [*]Object
+    objectCount: u32
+    objectCap: u32
+    syms: [*]Sym
+    symCount: u32
+    symCap: u32
+    entry: u32
+    // Into lists: the param nodes in the order the front end gave them.
+    params: u32
+    paramCount: u32
+    name: u32
+    abi: u8
+    flags: u16
+    // The class of each result word (0 none, 1 integer, 2 float).
+    ret0: u8
+    ret1: u8
+    // A narrow result of a C function: its bits, and what stands above
+    // is nobody's (every caller extends it). 0: all 64 are the result.
+    retBits: u8
+    valid: u32
+    // The reverse postorder (cfg.rpo): rpoCount block ids.
+    rpoOrder: [*]u32
+    rpoCount: u32
+    currentSource: u32
+    // By node, for the first zerosCount: the bits known to be 0, once
+    // they were asked for (passes/vector.mlx, for as long as it runs; else
+    // zerosCount is 0).
+    zeros: [*]u64
+    zerosAsked: [*]u8
+    zerosCount: u32
+    client: usize
+    // The front end's type of the result and the LIR's flags of the
+    // label and of `ret` (the way back to the LIR).
+    retType: usize
+    lirLabelFlags: u8
+    lirRetFlags: u8
+    // What the entry does beside the frame (ENTERS_*).
+    enters: u8
+    // How far below rbp the front end's frame reaches (the places of
+    // the O_FRAME objects lie in it); an inlined body's places go below.
+    frame: u64
+}
+
+pub const Text = struct {
+    bytes: [*]u8
+    length: usize
+    capacity: usize
+}
+
+const CHUNKS: usize = 64
+const FIRST_CHUNK: usize = 1048576
+
+pub const Session = struct {
+    allocator: Allocator
+    chunkBase: [CHUNKS]usize
+    chunkSize: [CHUNKS]usize
+    chunkCount: usize
+    // The chunk in use and how much of it.
+    chunk: usize
+    top: usize
+    peak: usize
+    // The unit's lifetime: summaries, names.
+    keep: [*]u8
+    keepTop: usize
+    keepLimit: usize
+    // The frame of the function driver.compile took last (Func.frame
+    // with the inlined bodies' places): the client's frame is at least
+    // this.
+    frame: u64
+    // The bytes below rbp of the function whose machine code was written
+    // last (BACKEND_X86).
+    machineFrame: u32
+    config: client.Config
+    client: client.Client
+    // ops.fill's table.
+    info: [*]u32
+    depth: u32
+    fuel: u64
+    // A pass found its own books wrong (only looked at with verify 2).
+    broken: bool
+    stats: [*]u64
+    // What the last failure said (verify, the importer's refusals).
+    message: Text
+    functions: u64
+    // The LIR opcode the importer's last refusal stopped at.
+    refusedOpcode: u32
+    // Text for the client to print (dumps): the allocator's, see logPut.
+    log: [*]u8
+    logLength: usize
+    logCapacity: usize
+    // Where the copied nodes of Mlx's functions come from (placed): per
+    // place the LIR's instruction and the place of the call the copy
+    // stands for, itself a copy's or an instruction. A number of
+    // Func.sources from placeBase on is a place of these; 0: there are
+    // none (mlx-cc keeps the call's own source).
+    placeBase: u32
+    places: [*]u32
+    placeCount: u32
+    placeCapacity: u32
+    // Those asked for last: source, call, place.
+    placesAsked: [*]u32
+}
+
+const PLACES_ASKED: u32 = 4096
+
+// What Session.places holds, from the front end's `base` instructions on.
+pub fn keepPlaces(s: *Session, base: u32) -> void {
+    s.*.placeBase = base
+    s.*.placeCapacity = 4096
+    unsafe {
+        s.*.places = @ptrCast([*]u32, s.*.allocator.alloc(@intCast(usize, s.*.placeCapacity) * 8, 4).?)
+        s.*.placesAsked = @ptrCast([*]u32, s.*.allocator.alloc(@intCast(usize, PLACES_ASKED) * 12, 4).?)
+    }
+    var at: u32 = 0
+    while at < PLACES_ASKED {
+        s.*.placesAsked[at * 3 + 1] = NONE32
+        at += 1
+    }
+}
+
+// The place of `source` (of a function that is copied) in the copy that
+// stands for the call at `call`.
+pub fn placed(s: *Session, source: u32, call: u32) -> u32 {
+    if s.*.placeBase == 0 || source == NONE32 || call == NONE32 { return source }
+    const slot = ((source *% 0x9E3779B1 ^ call *% 0x85EBCA6B) >> 20) * 3
+    if s.*.placesAsked[slot] == source && s.*.placesAsked[slot + 1] == call { return s.*.placesAsked[slot + 2] }
+    var instruction = source
+    var up = call
+    if source >= s.*.placeBase {
+        instruction = s.*.places[(source - s.*.placeBase) * 2]
+        up = placed(s, s.*.places[(source - s.*.placeBase) * 2 + 1], call)
+    }
+    if s.*.placeCount >= 0x7FFFFFFF - s.*.placeBase { return instruction }
+    if s.*.placeCount == s.*.placeCapacity {
+        const more = s.*.allocator.alloc(@intCast(usize, s.*.placeCapacity) * 16, 4).?
+        unsafe {
+            mem.copy(more, @ptrCast([*]const u8, s.*.places), @intCast(usize, s.*.placeCount) * 8)
+            s.*.places = @ptrCast([*]u32, more)
+        }
+        s.*.placeCapacity *= 2
+    }
+    const made = s.*.placeBase + s.*.placeCount
+    s.*.places[s.*.placeCount * 2] = instruction
+    s.*.places[s.*.placeCount * 2 + 1] = up
+    s.*.placeCount += 1
+    s.*.placesAsked[slot] = source
+    s.*.placesAsked[slot + 1] = call
+    s.*.placesAsked[slot + 2] = made
+    return made
+}
+
+pub fn initSession(s: *Session, allocator: Allocator, config: client.Config, the_client: client.Client, stat_count: usize) -> void {
+    s.*.allocator = allocator
+    s.*.chunkCount = 0
+    s.*.chunk = 0
+    s.*.top = 0
+    s.*.peak = 0
+    s.*.keepTop = 0
+    s.*.keepLimit = 0
+    s.*.frame = 0
+    s.*.machineFrame = 0
+    s.*.config = config
+    s.*.client = the_client
+    s.*.depth = 0
+    s.*.fuel = config.fuel
+    s.*.broken = false
+    s.*.functions = 0
+    unsafe {
+        s.*.info = @ptrCast([*]u32, allocator.alloc(@intCast(usize, ops.OP_COUNT) * 4, 4).?)
+        s.*.stats = @ptrCast([*]u64, allocator.alloc(stat_count * 8, 8).?)
+    }
+    ops.fill(s.*.info)
+    var at: usize = 0
+    while at < stat_count {
+        s.*.stats[at] = 0
+        at += 1
+    }
+    s.*.refusedOpcode = 0
+    s.*.logLength = 0
+    s.*.logCapacity = 0
+    s.*.placeBase = 0
+    s.*.placeCount = 0
+    s.*.placeCapacity = 0
+    s.*.message.capacity = 4096
+    s.*.message.length = 0
+    s.*.message.bytes = allocator.alloc(4096, 1).?
+}
+
+// A place in the bump region; `release` gives back all taken since.
+pub fn mark(s: *Session) -> usize { return (s.*.chunk << 40) | s.*.top }
+
+// (With MLX_FX_VERIFY=2 what is given back, and an array left behind
+// for a larger one, is overwritten: a pointer kept too long then reads
+// nonsense at once instead of only when the region is used again.)
+pub fn release(s: *Session, at: usize) -> void {
+    if s.*.config.verify >= 2 {
+        var chunk = at >> 40
+        var from = at & 0xFFFFFFFFFF
+        while chunk < s.*.chunkCount && chunk <= s.*.chunk {
+            const end = if chunk == s.*.chunk { s.*.top } else { s.*.chunkSize[chunk] }
+            if from < end { spoil(s.*.chunkBase[chunk] + from, end - from) }
+            from = 0
+            chunk += 1
+        }
+    }
+    s.*.chunk = at >> 40
+    s.*.top = at & 0xFFFFFFFFFF
+}
+
+fn spoil(address: usize, bytes: usize) -> void {
+    var view: [*]u8 = undefined
+    unsafe { view = @ptrFromInt([*]u8, address) }
+    var at: usize = 0
+    while at < bytes {
+        view[at] = 0xA5
+        at += 1
+    }
+}
+
+// `bytes` zeroed bytes of the bump region.
+pub fn alloc(s: *Session, bytes: usize, alignment: usize) -> [*]u8 {
+    const size = if bytes == 0 { 8 } else { bytes }
+    while true {
+        if s.*.chunk < s.*.chunkCount {
+            const start = (s.*.top + alignment - 1) & ~(alignment - 1)
+            if start + size <= s.*.chunkSize[s.*.chunk] {
+                s.*.top = start + size
+                var result: [*]u8 = undefined
+                unsafe { result = @ptrFromInt([*]u8, s.*.chunkBase[s.*.chunk] + start) }
+                mem.zero(result, size)
+                var used: usize = s.*.top
+                var before: usize = 0
+                while before < s.*.chunk {
+                    used += s.*.chunkSize[before]
+                    before += 1
+                }
+                if used > s.*.peak { s.*.peak = used }
+                return result
+            }
+            // The next chunk, when it is there and large enough.
+            if s.*.chunk + 1 < s.*.chunkCount && s.*.chunkSize[s.*.chunk + 1] >= size + alignment {
+                s.*.chunk += 1
+                s.*.top = 0
+                continue
+            }
+            // Chunks behind this one are too small: they go.
+            while s.*.chunkCount > s.*.chunk + 1 {
+                s.*.chunkCount -= 1
+                unsafe { s.*.allocator.free(@ptrFromInt([*]u8, s.*.chunkBase[s.*.chunkCount]), s.*.chunkSize[s.*.chunkCount], 16) }
+            }
+            s.*.chunk += 1
+            s.*.top = 0
+        }
+        var chunk_size = FIRST_CHUNK
+        if s.*.chunkCount > 0 { chunk_size = s.*.chunkSize[s.*.chunkCount - 1] * 2 }
+        while chunk_size < size + alignment { chunk_size *= 2 }
+        s.*.chunkBase[s.*.chunkCount] = @intFromPtr(s.*.allocator.alloc(chunk_size, 16).?)
+        s.*.chunkSize[s.*.chunkCount] = chunk_size
+        s.*.chunkCount += 1
+    }
+    unsafe { return @ptrFromInt([*]u8, 8) }
+}
+
+// A copy of old's first bytes in an array of its own; old stays.
+pub fn copied(s: *Session, old: [*]u8, old_bytes: usize, new_bytes: usize, alignment: usize) -> [*]u8 {
+    const result = alloc(s, new_bytes, alignment)
+    if old_bytes > 0 { mem.copy(result, old, old_bytes) }
+    return result
+}
+
+// The array in a larger place; the old one is nobody's any more.
+pub fn grow(s: *Session, old: [*]u8, old_bytes: usize, new_bytes: usize, alignment: usize) -> [*]u8 {
+    const result = copied(s, old, old_bytes, new_bytes, alignment)
+    if s.*.config.verify >= 2 { spoil(@intFromPtr(old), old_bytes) }
+    return result
+}
+
+// The chunks above 64 MiB go back to the allocator (after a function).
+pub fn trim(s: *Session) -> void {
+    while s.*.chunkCount > s.*.chunk + 1 && s.*.chunkSize[s.*.chunkCount - 1] > 67108864 {
+        s.*.chunkCount -= 1
+        unsafe { s.*.allocator.free(@ptrFromInt([*]u8, s.*.chunkBase[s.*.chunkCount]), s.*.chunkSize[s.*.chunkCount], 16) }
+    }
+}
+
+pub fn deinitSession(s: *Session) -> void {
+    while s.*.chunkCount > 0 {
+        s.*.chunkCount -= 1
+        unsafe { s.*.allocator.free(@ptrFromInt([*]u8, s.*.chunkBase[s.*.chunkCount]), s.*.chunkSize[s.*.chunkCount], 16) }
+    }
+    s.*.chunk = 0
+    s.*.top = 0
+}
+
+// --- text (messages, the dump) ---
+
+pub fn textInit(s: *Session, t: *Text, capacity: usize) -> void {
+    t.*.bytes = alloc(s, capacity, 1)
+    t.*.length = 0
+    t.*.capacity = capacity
+}
+
+pub fn put(s: *Session, t: *Text, text: []const u8) -> void {
+    var at: usize = 0
+    while at < text.length {
+        putByte(s, t, text[at])
+        at += 1
+    }
+}
+
+pub fn putBytes(s: *Session, t: *Text, pointer: [*]const u8, length: usize) -> void {
+    var at: usize = 0
+    while at < length {
+        putByte(s, t, pointer[at])
+        at += 1
+    }
+}
+
+pub fn putByte(s: *Session, t: *Text, byte: u8) -> void {
+    if t.*.length == t.*.capacity {
+        // (The session's message is the allocator's, cut when full; any
+        // other text grows in the bump region.)
+        if @intFromPtr(t) == @intFromPtr(&s.*.message) { return }
+        t.*.bytes = grow(s, t.*.bytes, t.*.capacity, t.*.capacity * 2, 1)
+        t.*.capacity *= 2
+    }
+    t.*.bytes[t.*.length] = byte
+    t.*.length += 1
+}
+
+pub fn putNumber(s: *Session, t: *Text, value: u64) -> void {
+    var digits: [20]u8 = undefined
+    var count: usize = 0
+    var rest = value
+    while true {
+        digits[count] = @intCast(u8, 48 + rest % 10)
+        count += 1
+        rest /= 10
+        if rest == 0 { break }
+    }
+    while count > 0 {
+        count -= 1
+        putByte(s, t, digits[count])
+    }
+}
+
+pub fn putSigned(s: *Session, t: *Text, value: i64) -> void {
+    if value < 0 {
+        putByte(s, t, 45)
+        putNumber(s, t, 0 -% @bitCast(u64, value))
+    } else {
+        putNumber(s, t, @bitCast(u64, value))
+    }
+}
+
+pub fn putHex(s: *Session, t: *Text, value: u64) -> void {
+    put(s, t, "0x")
+    var shift: u32 = 60
+    var started = false
+    while true {
+        const digit = @intCast(u8, (value >> @intCast(u6, shift)) & 15)
+        if digit != 0 || started || shift == 0 {
+            started = true
+            putByte(s, t, if digit < 10 { 48 + digit } else { 87 + digit })
+        }
+        if shift == 0 { break }
+        shift -= 4
+    }
+}
+
+// The session's message, begun anew.
+pub fn say(s: *Session, text: []const u8) -> void {
+    s.*.message.length = 0
+    put(s, &s.*.message, text)
+}
+
+// Text appended to the session's log, which outlives the bump region:
+// the client prints it and sets logLength to 0.
+pub fn logPut(s: *Session, bytes: [*]const u8, length: usize) -> void {
+    if s.*.logLength + length > s.*.logCapacity {
+        var capacity = if s.*.logCapacity == 0 { 4096 } else { s.*.logCapacity * 2 }
+        while capacity < s.*.logLength + length { capacity *= 2 }
+        const larger = s.*.allocator.alloc(capacity, 1).?
+        var at: usize = 0
+        while at < s.*.logLength {
+            larger[at] = s.*.log[at]
+            at += 1
+        }
+        if s.*.logCapacity != 0 { s.*.allocator.free(s.*.log, s.*.logCapacity, 1) }
+        s.*.log = larger
+        s.*.logCapacity = capacity
+    }
+    var at: usize = 0
+    while at < length {
+        s.*.log[s.*.logLength + at] = bytes[at]
+        at += 1
+    }
+    s.*.logLength += length
+}
+
+// --- functions ---
+
+fn words(s: *Session, count: u32) -> [*]u32 {
+    var result: [*]u32 = undefined
+    unsafe { result = @ptrCast([*]u32, alloc(s, @intCast(usize, count) * 4, 4)) }
+    return result
+}
+
+pub fn newFunc(s: *Session, node_capacity: u32, block_capacity: u32) -> *Func {
+    var f: *Func = undefined
+    unsafe { f = @ptrCast(*Func, alloc(s, @sizeOf(Func), 8)) }
+    const nodes = if node_capacity < 16 { 16 } else { node_capacity }
+    const blocks = if block_capacity < 4 { 4 } else { block_capacity }
+    f.*.session = s
+    unsafe {
+        f.*.nodes = @ptrCast([*]Node, alloc(s, @intCast(usize, nodes) * @sizeOf(Node), 4))
+        f.*.blocks = @ptrCast([*]Block, alloc(s, @intCast(usize, blocks) * @sizeOf(Block), 4))
+        f.*.mems = @ptrCast([*]Mem, alloc(s, 16 * @sizeOf(Mem), 4))
+        f.*.calls = @ptrCast([*]Call, alloc(s, 8 * @sizeOf(Call), 8))
+        f.*.objects = @ptrCast([*]Object, alloc(s, 8 * @sizeOf(Object), 8))
+        f.*.syms = @ptrCast([*]Sym, alloc(s, 8 * @sizeOf(Sym), 8))
+    }
+    f.*.sources = words(s, nodes)
+    f.*.origins = words(s, nodes)
+    f.*.nodeCap = nodes
+    f.*.blockCap = blocks
+    f.*.edges = words(s, blocks * 4)
+    f.*.edgeCap = blocks * 4
+    f.*.lists = words(s, 64)
+    f.*.listCap = 64
+    f.*.memCap = 16
+    f.*.callCap = 8
+    f.*.objectCap = 8
+    f.*.symCap = 8
+    f.*.entry = NONE32
+    f.*.params = 0
+    f.*.name = NONE32
+    f.*.abi = s.*.config.abi
+    f.*.retBits = 0
+    f.*.enters = 0
+    f.*.currentSource = NONE32
+    f.*.zerosCount = 0
+    f.*.rpoOrder = words(s, 1)
+    return f
+}
+
+pub inline fn node(f: *Func, id: u32) -> *Node { return &f.*.nodes[id] }
+pub inline fn block(f: *Func, id: u32) -> *Block { return &f.*.blocks[id] }
+pub inline fn infoOf(f: *Func, id: u32) -> u32 { return f.*.session.*.info[f.*.nodes[id].op] }
+// Whether the read `id`, its value unread, is still made: what the
+// program says it reads may be a device's word. A piece of a copy is not
+// (M_PIECE), nor are the function's own frame and constant data.
+pub fn keepsRead(f: *Func, id: u32) -> bool {
+    if f.*.session.*.config.dropUnreadLoads { return false }
+    const n = &f.*.nodes[id]
+    if n.*.op != ops.LOAD { return true }
+    const m = &f.*.mems[n.*.aux]
+    return m.*.flags & M_PIECE == 0 && m.*.cls == CLS_WORLD
+}
+
+pub inline fn opInfo(f: *Func, op: u16) -> u32 { return f.*.session.*.info[op] }
+
+pub fn newBlock(f: *Func) -> u32 {
+    const s = f.*.session
+    if f.*.blockCount == f.*.blockCap {
+        const capacity = doubled(f.*.blockCap)
+        unsafe { f.*.blocks = @ptrCast([*]Block, grow(s, @ptrCast([*]u8, f.*.blocks), @intCast(usize, f.*.blockCap) * @sizeOf(Block), @intCast(usize, capacity) * @sizeOf(Block), 4)) }
+        f.*.blockCap = capacity
+    }
+    const id = f.*.blockCount
+    f.*.blockCount += 1
+    const b = &f.*.blocks[id]
+    b.*.first = NONE32
+    b.*.last = NONE32
+    b.*.preds = 0
+    b.*.predCount = 0
+    b.*.predCap = 0
+    b.*.idom = NONE32
+    b.*.loop = NONE32
+    b.*.rpo = NONE32
+    b.*.freq = 1024
+    b.*.depth = 0
+    b.*.flags = 0
+    b.*.order = id
+    f.*.valid = 0
+    return id
+}
+
+// (A body kept for its callers has room for what it holds and no more,
+// which may be nothing.)
+fn doubled(capacity: u32) -> u32 { return if capacity < 4 { 8 } else { capacity * 2 } }
+
+// A node outside every block.
+pub fn make(f: *Func, op: u16, ty: u8, a: u32, b: u32, c: u32) -> u32 {
+    const s = f.*.session
+    if f.*.nodeCount == f.*.nodeCap {
+        const capacity = doubled(f.*.nodeCap)
+        unsafe {
+            f.*.nodes = @ptrCast([*]Node, grow(s, @ptrCast([*]u8, f.*.nodes), @intCast(usize, f.*.nodeCap) * @sizeOf(Node), @intCast(usize, capacity) * @sizeOf(Node), 4))
+            f.*.sources = @ptrCast([*]u32, grow(s, @ptrCast([*]u8, f.*.sources), @intCast(usize, f.*.nodeCap) * 4, @intCast(usize, capacity) * 4, 4))
+            f.*.origins = @ptrCast([*]u32, grow(s, @ptrCast([*]u8, f.*.origins), @intCast(usize, f.*.nodeCap) * 4, @intCast(usize, capacity) * 4, 4))
+        }
+        f.*.nodeCap = capacity
+    }
+    const id = f.*.nodeCount
+    f.*.nodeCount += 1
+    const n = &f.*.nodes[id]
+    n.*.op = op
+    n.*.ty = ty
+    n.*.flags = 0
+    n.*.block = NONE32
+    n.*.a = a
+    n.*.b = b
+    n.*.c = c
+    n.*.aux = NONE32
+    n.*.prev = NONE32
+    n.*.next = NONE32
+    f.*.sources[id] = f.*.currentSource
+    f.*.origins[id] = NONE32
+    f.*.valid &= ~A_USES
+    return id
+}
+
+// `id` into block `into`, before the node `before` (NONE32: last).
+pub fn insert(f: *Func, into: u32, before: u32, id: u32) -> void {
+    const n = &f.*.nodes[id]
+    const b = &f.*.blocks[into]
+    n.*.block = into
+    n.*.next = before
+    if before == NONE32 {
+        n.*.prev = b.*.last
+        if b.*.last != NONE32 { f.*.nodes[b.*.last].next = id } else { b.*.first = id }
+        b.*.last = id
+    } else {
+        const at = &f.*.nodes[before]
+        n.*.prev = at.*.prev
+        if at.*.prev != NONE32 { f.*.nodes[at.*.prev].next = id } else { b.*.first = id }
+        at.*.prev = id
+    }
+}
+
+// A new node in block `into` before `before` (NONE32: last).
+pub fn add(f: *Func, into: u32, before: u32, op: u16, ty: u8, a: u32, b: u32, c: u32) -> u32 {
+    const id = make(f, op, ty, a, b, c)
+    insert(f, into, before, id)
+    return id
+}
+
+// The node after which a block's phis end: the first that is no phi
+// (NONE32: the block holds phis only, or nothing).
+pub fn firstNonPhi(f: *Func, into: u32) -> u32 {
+    var at = f.*.blocks[into].first
+    while at != NONE32 && f.*.nodes[at].op == ops.PHI { at = f.*.nodes[at].next }
+    return at
+}
+
+// The block's terminator (NONE32: none yet).
+pub fn terminator(f: *Func, into: u32) -> u32 {
+    const last = f.*.blocks[into].last
+    if last == NONE32 { return NONE32 }
+    if ops.effects(infoOf(f, last)) & ops.E_TERM == 0 { return NONE32 }
+    return last
+}
+
+// The node out of its block (it stays readable; ids are never reused).
+pub fn unlink(f: *Func, id: u32) -> void {
+    const n = &f.*.nodes[id]
+    if n.*.block == NONE32 { return }
+    const b = &f.*.blocks[n.*.block]
+    if n.*.prev != NONE32 { f.*.nodes[n.*.prev].next = n.*.next } else { b.*.first = n.*.next }
+    if n.*.next != NONE32 { f.*.nodes[n.*.next].prev = n.*.prev } else { b.*.last = n.*.prev }
+    n.*.block = NONE32
+    n.*.prev = NONE32
+    n.*.next = NONE32
+    f.*.valid &= ~A_USES
+}
+
+// Every reader of `old` reads `new` from now on (after the next sweep
+// in their fields; ir.resolve until then).
+pub fn forward(f: *Func, old: u32, new: u32) -> void {
+    unlink(f, old)
+    const n = &f.*.nodes[old]
+    n.*.op = ops.FWD
+    n.*.a = new
+    n.*.b = NONE32
+    n.*.c = NONE32
+    n.*.aux = NONE32
+}
+
+pub fn resolve(f: *Func, value: u32) -> u32 {
+    if value == NONE32 { return value }
+    var at = value
+    while f.*.nodes[at].op == ops.FWD { at = f.*.nodes[at].a }
+    // (The chain made short.)
+    var walk = value
+    while f.*.nodes[walk].op == ops.FWD {
+        const next = f.*.nodes[walk].a
+        f.*.nodes[walk].a = at
+        walk = next
+    }
+    return at
+}
+
+// Room for `count` words in the lists; its start.
+pub fn list(f: *Func, count: u32) -> u32 {
+    const s = f.*.session
+    if f.*.listCount + count > f.*.listCap {
+        var capacity = doubled(f.*.listCap)
+        while capacity < f.*.listCount + count { capacity *= 2 }
+        unsafe { f.*.lists = @ptrCast([*]u32, grow(s, @ptrCast([*]u8, f.*.lists), @intCast(usize, f.*.listCap) * 4, @intCast(usize, capacity) * 4, 4)) }
+        f.*.listCap = capacity
+    }
+    const start = f.*.listCount
+    f.*.listCount += count
+    var at: u32 = 0
+    while at < count {
+        f.*.lists[start + at] = NONE32
+        at += 1
+    }
+    return start
+}
+
+pub fn addMem(f: *Func, disp: i32, scale: u8, bytes: u8, flags: u8, cls: u32) -> u32 {
+    const s = f.*.session
+    if f.*.memCount == f.*.memCap {
+        const capacity = doubled(f.*.memCap)
+        unsafe { f.*.mems = @ptrCast([*]Mem, grow(s, @ptrCast([*]u8, f.*.mems), @intCast(usize, f.*.memCap) * @sizeOf(Mem), @intCast(usize, capacity) * @sizeOf(Mem), 4)) }
+        f.*.memCap = capacity
+    }
+    const id = f.*.memCount
+    f.*.memCount += 1
+    const m = &f.*.mems[id]
+    m.*.disp = disp
+    m.*.scale = scale
+    m.*.bytes = bytes
+    m.*.flags = flags
+    m.*.pad = 0
+    m.*.cls = cls
+    return id
+}
+
+// A call's record with room for `arg_count` arguments (unset).
+pub fn addCall(f: *Func, sym: u32, arg_count: u32) -> u32 {
+    const s = f.*.session
+    if f.*.callCount == f.*.callCap {
+        const capacity = doubled(f.*.callCap)
+        unsafe { f.*.calls = @ptrCast([*]Call, grow(s, @ptrCast([*]u8, f.*.calls), @intCast(usize, f.*.callCap) * @sizeOf(Call), @intCast(usize, capacity) * @sizeOf(Call), 8)) }
+        f.*.callCap = capacity
+    }
+    const id = f.*.callCount
+    f.*.callCount += 1
+    const args = list(f, arg_count)
+    const call = &f.*.calls[id]
+    call.*.sym = sym
+    call.*.args = args
+    call.*.argCount = arg_count
+    call.*.abi = f.*.abi
+    call.*.flags = 0
+    call.*.ret0 = 0
+    call.*.ret1 = 0
+    call.*.retBits = 0
+    call.*.retSigned = 0
+    call.*.lirFlags = 0
+    call.*.words = 0
+    call.*.site = NONE32
+    call.*.effects = ops.E_READ | ops.E_WRITE | ops.E_ORDERED
+    call.*.typeId = 0xFFFFFFFFFFFFFFFF
+    return id
+}
+
+pub fn newObject(f: *Func, bytes: u32, alignment: u16) -> u32 {
+    const s = f.*.session
+    if f.*.objectCount == f.*.objectCap {
+        const capacity = doubled(f.*.objectCap)
+        unsafe { f.*.objects = @ptrCast([*]Object, grow(s, @ptrCast([*]u8, f.*.objects), @intCast(usize, f.*.objectCap) * @sizeOf(Object), @intCast(usize, capacity) * @sizeOf(Object), 8)) }
+        f.*.objectCap = capacity
+    }
+    const id = f.*.objectCount
+    f.*.objectCount += 1
+    const o = &f.*.objects[id]
+    o.*.bytes = bytes
+    o.*.alignment = alignment
+    // (Escaping until ssa.escapes shows otherwise.)
+    o.*.flags = O_ESCAPES
+    o.*.fixed = 0
+    o.*.cls = CLS_WORLD
+    o.*.lirAlign = 0
+    o.*.lirBytes = 0
+    o.*.words = 0
+    return id
+}
+
+pub fn addSym(f: *Func, name: [*]const u8, length: u32, kind: u8) -> u32 {
+    const s = f.*.session
+    if f.*.symCount == f.*.symCap {
+        const capacity = doubled(f.*.symCap)
+        unsafe { f.*.syms = @ptrCast([*]Sym, grow(s, @ptrCast([*]u8, f.*.syms), @intCast(usize, f.*.symCap) * @sizeOf(Sym), @intCast(usize, capacity) * @sizeOf(Sym), 8)) }
+        f.*.symCap = capacity
+    }
+    const id = f.*.symCount
+    f.*.symCount += 1
+    const sym = &f.*.syms[id]
+    sym.*.name = name
+    sym.*.length = length
+    sym.*.kind = kind
+    sym.*.lirFlags = 0
+    sym.*.pad = 0
+    sym.*.lir = NONE32
+    sym.*.client = 0
+    sym.*.typeId = 0xFFFFFFFFFFFFFFFF
+    return id
+}
+
+// The function symbol of this name (its bytes' address, one per name)
+// and client: the one there is, else a new one without a number in the
+// LIR.
+pub fn funcSym(f: *Func, name: [*]const u8, length: u32, client_word: usize) -> u32 {
+    var at: u32 = 0
+    while at < f.*.symCount && at < 256 {
+        const have = &f.*.syms[at]
+        if have.*.kind == SYM_FUNC && have.*.length == length && @intFromPtr(have.*.name) == @intFromPtr(name) && have.*.client == client_word { return at }
+        at += 1
+    }
+    const made = addSym(f, name, length, SYM_FUNC)
+    f.*.syms[made].client = client_word
+    return made
+}
+
+// Whether block b returns more words than its `ret` says (mlx4's: a
+// RETWORD each, which stand right before it).
+pub fn returnsWords(f: *Func, b: u32) -> bool {
+    const last = f.*.blocks[b].last
+    if last == NONE32 || f.*.nodes[last].op != ops.RET { return false }
+    const before = f.*.nodes[last].prev
+    return before != NONE32 && f.*.nodes[before].op == ops.RETWORD
+}
+
+// Whether the two nodes may be one as far as a crash report goes: in an
+// Mlx program what may stop it (an access, a call, checked arithmetic, a
+// trap) is told with its line, so only two of one line are one.
+pub fn oneLine(f: *Func, x: u32, y: u32) -> bool {
+    if f.*.abi != client.ABI_MLX || f.*.sources[x] == f.*.sources[y] { return true }
+    const op = f.*.nodes[x].op
+    if op == ops.BR || op == ops.BRIF || op == ops.RET || op == ops.SWITCH { return true }
+    return op != ops.TRAP && !ops.isCheckedOp(op) && ops.effects(infoOf(f, x)) == 0
+}
+
+// Whether the symbol is the C library's function of that name (never one
+// the unit defines itself, and none where the front end does not say:
+// Config.knowsCallees, off for Mlx's own functions).
+pub fn isNamed(f: *Func, sym: u32, name: []const u8) -> bool {
+    const session = f.*.session
+    if !session.*.config.knowsCallees { return false }
+    const s = &f.*.syms[sym]
+    if s.*.length != @intCast(u32, name.length) { return false }
+    var k: usize = 0
+    while k < name.length {
+        if s.*.name[k] != name[k] { return false }
+        k += 1
+    }
+    return session.*.client.callee(session.*.client.context, s.*.name, name.length) & client.CALLEE_LIBC != 0
+}
+
+// The 128 bits `low` and `high` as a v128.
+pub fn vconst(f: *Func, into: u32, before: u32, low: u64, high: u64) -> u32 {
+    const id = add(f, into, before, ops.VCONST, ops.T_V128, @intCast(u32, low & 0xFFFFFFFF), @intCast(u32, low >> 32), @intCast(u32, high & 0xFFFFFFFF))
+    f.*.nodes[id].aux = @intCast(u32, high >> 32)
+    return id
+}
+
+pub fn constLow(f: *Func, id: u32) -> u64 { return @intCast(u64, f.*.nodes[id].a) | (@intCast(u64, f.*.nodes[id].b) << 32) }
+pub fn constHigh(f: *Func, id: u32) -> u64 { return @intCast(u64, f.*.nodes[id].c) | (@intCast(u64, f.*.nodes[id].aux) << 32) }
+
+// A constant of type `ty` with the bits `bits` (a v128: zeros above).
+pub fn constant(f: *Func, into: u32, before: u32, ty: u8, bits: u64) -> u32 {
+    if ty == ops.T_V128 { return vconst(f, into, before, bits, 0) }
+    return add(f, into, before, ops.CONST, ty, @intCast(u32, bits & 0xFFFFFFFF), @intCast(u32, bits >> 32), NONE32)
+}
+
+pub fn constBits(f: *Func, id: u32) -> u64 {
+    const n = &f.*.nodes[id]
+    return @intCast(u64, n.*.a) | (@intCast(u64, n.*.b) << 32)
+}
+
+// --- edges ---
+
+fn reserveEdges(f: *Func, into: u32, count: u32) -> void {
+    const b = &f.*.blocks[into]
+    if count <= b.*.predCap { return }
+    var capacity: u32 = if b.*.predCap == 0 { 2 } else { b.*.predCap * 2 }
+    while capacity < count { capacity *= 2 }
+    const s = f.*.session
+    if f.*.edgeCount + capacity * 2 > f.*.edgeCap {
+        var total = doubled(f.*.edgeCap)
+        while total < f.*.edgeCount + capacity * 2 { total *= 2 }
+        unsafe { f.*.edges = @ptrCast([*]u32, grow(s, @ptrCast([*]u8, f.*.edges), @intCast(usize, f.*.edgeCap) * 4, @intCast(usize, total) * 4, 4)) }
+        f.*.edgeCap = total
+    }
+    const start = f.*.edgeCount
+    f.*.edgeCount += capacity * 2
+    var at: u32 = 0
+    while at < b.*.predCount * 2 {
+        f.*.edges[start + at] = f.*.edges[b.*.preds + at]
+        at += 1
+    }
+    b.*.preds = start
+    b.*.predCap = capacity
+}
+
+pub inline fn predBlock(f: *Func, into: u32, k: u32) -> u32 { return f.*.edges[f.*.blocks[into].preds + k * 2] }
+pub inline fn predIndex(f: *Func, into: u32, k: u32) -> u32 { return f.*.edges[f.*.blocks[into].preds + k * 2 + 1] }
+
+// Which of `to`'s edges the edge (from, index) is (NONE32: none).
+pub fn findPred(f: *Func, to: u32, from: u32, index: u32) -> u32 {
+    const b = &f.*.blocks[to]
+    var k: u32 = 0
+    while k < b.*.predCount {
+        if f.*.edges[b.*.preds + k * 2] == from && f.*.edges[b.*.preds + k * 2 + 1] == index { return k }
+        k += 1
+    }
+    return NONE32
+}
+
+// A phi's operand for the block's edge k.
+pub inline fn phiArg(f: *Func, phi: u32, k: u32) -> u32 { return f.*.lists[f.*.nodes[phi].aux + k] }
+pub inline fn setPhiArg(f: *Func, phi: u32, k: u32, value: u32) -> void {
+    f.*.lists[f.*.nodes[phi].aux + k] = value
+    f.*.valid &= ~A_USES
+}
+
+// A new phi of block `into` (first in it), its operands unset.
+pub fn addPhi(f: *Func, into: u32, ty: u8) -> u32 {
+    const count = f.*.blocks[into].predCount
+    const capacity = if count < 2 { 2 } else { count }
+    const start = list(f, capacity)
+    const id = make(f, ops.PHI, ty, NONE32, capacity, NONE32)
+    f.*.nodes[id].aux = start
+    insert(f, into, f.*.blocks[into].first, id)
+    return id
+}
+
+// The edge (from, index) added to `to`'s predecessors, last; every phi
+// of `to` gets an unset operand for it. Its number among them.
+pub fn addPred(f: *Func, to: u32, from: u32, index: u32) -> u32 {
+    reserveEdges(f, to, f.*.blocks[to].predCount + 1)
+    const b = &f.*.blocks[to]
+    const k = b.*.predCount
+    f.*.edges[b.*.preds + k * 2] = from
+    f.*.edges[b.*.preds + k * 2 + 1] = index
+    b.*.predCount += 1
+    var at = b.*.first
+    while at != NONE32 && f.*.nodes[at].op == ops.PHI {
+        const n = &f.*.nodes[at]
+        if k >= n.*.b {
+            const capacity = n.*.b * 2
+            const start = list(f, capacity)
+            var copy: u32 = 0
+            while copy < k {
+                f.*.lists[start + copy] = f.*.lists[n.*.aux + copy]
+                copy += 1
+            }
+            // (list may have moved the lists; n is a node, which did not move.)
+            n.*.aux = start
+            n.*.b = capacity
+        }
+        f.*.lists[n.*.aux + k] = NONE32
+        at = n.*.next
+    }
+    f.*.valid = 0
+    return k
+}
+
+// `to`'s edge k removed, with every phi's operand for it.
+pub fn removePred(f: *Func, to: u32, k: u32) -> void {
+    const b = &f.*.blocks[to]
+    var at: u32 = k
+    while at + 1 < b.*.predCount {
+        f.*.edges[b.*.preds + at * 2] = f.*.edges[b.*.preds + at * 2 + 2]
+        f.*.edges[b.*.preds + at * 2 + 1] = f.*.edges[b.*.preds + at * 2 + 3]
+        at += 1
+    }
+    var phi = b.*.first
+    while phi != NONE32 && f.*.nodes[phi].op == ops.PHI {
+        const n = &f.*.nodes[phi]
+        at = k
+        while at + 1 < b.*.predCount {
+            f.*.lists[n.*.aux + at] = f.*.lists[n.*.aux + at + 1]
+            at += 1
+        }
+        phi = n.*.next
+    }
+    b.*.predCount -= 1
+    f.*.valid = 0
+}
+
+// --- successors (read from the terminator) ---
+
+pub fn succCount(f: *Func, into: u32) -> u32 {
+    const t = terminator(f, into)
+    if t == NONE32 { return 0 }
+    const n = &f.*.nodes[t]
+    if n.*.op == ops.BR { return 1 }
+    if n.*.op == ops.BRIF { return 2 }
+    if n.*.op == ops.SWITCH { return f.*.lists[n.*.aux] + 1 }
+    return 0
+}
+
+// brif: 0 the true target, 1 the false one. switch: 0 the default, then
+// the table.
+pub fn succ(f: *Func, into: u32, index: u32) -> u32 {
+    const n = &f.*.nodes[f.*.blocks[into].last]
+    if n.*.op == ops.BR { return n.*.a }
+    if n.*.op == ops.BRIF { return if index == 0 { n.*.b } else { n.*.c } }
+    return f.*.lists[n.*.aux + 1 + index]
+}
+
+pub fn setSucc(f: *Func, into: u32, index: u32, to: u32) -> void {
+    const n = &f.*.nodes[f.*.blocks[into].last]
+    if n.*.op == ops.BR {
+        n.*.a = to
+    } else if n.*.op == ops.BRIF {
+        if index == 0 { n.*.b = to } else { n.*.c = to }
+    } else {
+        f.*.lists[n.*.aux + 1 + index] = to
+    }
+    f.*.valid = 0
+}
+
+// --- sweep ---
+
+pub fn sweepNode(f: *Func, id: u32) -> void {
+    const n = &f.*.nodes[id]
+    const info = f.*.session.*.info[n.*.op]
+    const ka = ops.kindA(info)
+    const kb = ops.kindB(info)
+    const kc = ops.kindC(info)
+    if ka == ops.K_VALUE || ka == ops.K_VALUE_OPT { n.*.a = resolve(f, n.*.a) }
+    if kb == ops.K_VALUE || kb == ops.K_VALUE_OPT { n.*.b = resolve(f, n.*.b) }
+    if kc == ops.K_VALUE || kc == ops.K_VALUE_OPT { n.*.c = resolve(f, n.*.c) }
+    const aux = ops.auxKind(info)
+    if aux == ops.AUX_PHI {
+        const count = f.*.blocks[n.*.block].predCount
+        var k: u32 = 0
+        while k < count {
+            f.*.lists[n.*.aux + k] = resolve(f, f.*.lists[n.*.aux + k])
+            k += 1
+        }
+    } else if aux == ops.AUX_CALL {
+        const call = &f.*.calls[n.*.aux]
+        var k: u32 = 0
+        while k < call.*.argCount {
+            f.*.lists[call.*.args + k] = resolve(f, f.*.lists[call.*.args + k])
+            k += 1
+        }
+    } else if aux == ops.AUX_OPAQUE {
+        const count = f.*.lists[n.*.aux]
+        var k: u32 = 0
+        while k < count {
+            f.*.lists[n.*.aux + OPAQUE_HEAD + k] = resolve(f, f.*.lists[n.*.aux + OPAQUE_HEAD + k])
+            k += 1
+        }
+    }
+}
+
+// An opaque's list: the operand count, the client's word (low, high),
+// the front end's type of the result (low, high), the LIR's opcode
+// (0 external, 1 external_value, 2 opaque_value: no client word, one
+// operand) and flags; then the operands.
+pub const OPAQUE_HEAD: u32 = 7
+
+// Every operand through `resolve`: no linked node reads a forwarded one
+// afterwards.
+pub fn sweep(f: *Func) -> void {
+    var b: u32 = 0
+    while b < f.*.blockCount {
+        if f.*.blocks[b].flags & B_DEAD == 0 {
+            var at = f.*.blocks[b].first
+            while at != NONE32 {
+                sweepNode(f, at)
+                at = f.*.nodes[at].next
+            }
+        }
+        b += 1
+    }
+    var k: u32 = 0
+    while k < f.*.paramCount {
+        f.*.lists[f.*.params + k] = resolve(f, f.*.lists[f.*.params + k])
+        k += 1
+    }
+    f.*.valid &= ~A_USES
+}
+
+// The linked nodes.
+pub fn liveNodes(f: *Func) -> u32 {
+    var count: u32 = 0
+    var b: u32 = 0
+    while b < f.*.blockCount {
+        if f.*.blocks[b].flags & B_DEAD == 0 {
+            var at = f.*.blocks[b].first
+            while at != NONE32 {
+                count += 1
+                at = f.*.nodes[at].next
+            }
+        }
+        b += 1
+    }
+    return count
+}
+
+// A copy of the function in the bump region (the same ids).
+pub fn clone(f: *Func) -> *Func {
+    const s = f.*.session
+    var g: *Func = undefined
+    unsafe {
+        g = @ptrCast(*Func, alloc(s, @sizeOf(Func), 8))
+        mem.copy(@ptrCast([*]u8, g), @ptrCast([*]const u8, f), @sizeOf(Func))
+        g.*.nodes = @ptrCast([*]Node, copied(s, @ptrCast([*]u8, f.*.nodes), @intCast(usize, f.*.nodeCount) * @sizeOf(Node), @intCast(usize, f.*.nodeCap) * @sizeOf(Node), 4))
+        g.*.sources = @ptrCast([*]u32, copied(s, @ptrCast([*]u8, f.*.sources), @intCast(usize, f.*.nodeCount) * 4, @intCast(usize, f.*.nodeCap) * 4, 4))
+        g.*.origins = @ptrCast([*]u32, copied(s, @ptrCast([*]u8, f.*.origins), @intCast(usize, f.*.nodeCount) * 4, @intCast(usize, f.*.nodeCap) * 4, 4))
+        g.*.blocks = @ptrCast([*]Block, copied(s, @ptrCast([*]u8, f.*.blocks), @intCast(usize, f.*.blockCount) * @sizeOf(Block), @intCast(usize, f.*.blockCap) * @sizeOf(Block), 4))
+        g.*.edges = @ptrCast([*]u32, copied(s, @ptrCast([*]u8, f.*.edges), @intCast(usize, f.*.edgeCount) * 4, @intCast(usize, f.*.edgeCap) * 4, 4))
+        g.*.lists = @ptrCast([*]u32, copied(s, @ptrCast([*]u8, f.*.lists), @intCast(usize, f.*.listCount) * 4, @intCast(usize, f.*.listCap) * 4, 4))
+        g.*.mems = @ptrCast([*]Mem, copied(s, @ptrCast([*]u8, f.*.mems), @intCast(usize, f.*.memCount) * @sizeOf(Mem), @intCast(usize, f.*.memCap) * @sizeOf(Mem), 4))
+        g.*.calls = @ptrCast([*]Call, copied(s, @ptrCast([*]u8, f.*.calls), @intCast(usize, f.*.callCount) * @sizeOf(Call), @intCast(usize, f.*.callCap) * @sizeOf(Call), 8))
+        g.*.objects = @ptrCast([*]Object, copied(s, @ptrCast([*]u8, f.*.objects), @intCast(usize, f.*.objectCount) * @sizeOf(Object), @intCast(usize, f.*.objectCap) * @sizeOf(Object), 8))
+        g.*.syms = @ptrCast([*]Sym, copied(s, @ptrCast([*]u8, f.*.syms), @intCast(usize, f.*.symCount) * @sizeOf(Sym), @intCast(usize, f.*.symCap) * @sizeOf(Sym), 8))
+    }
+    g.*.valid = 0
+    g.*.rpoOrder = words(s, 1)
+    g.*.rpoCount = 0
+    return g
+}
+
+
+// --- a node's value operands, whatever field or list holds them ---
+
+// How many operand places the node has (one may hold NONE32).
+pub fn valueCount(f: *Func, id: u32) -> u32 {
+    const n = &f.*.nodes[id]
+    const info = f.*.session.*.info[n.*.op]
+    var count: u32 = 0
+    const ka = ops.kindA(info)
+    const kb = ops.kindB(info)
+    const kc = ops.kindC(info)
+    if ka == ops.K_VALUE || ka == ops.K_VALUE_OPT { count += 1 }
+    if kb == ops.K_VALUE || kb == ops.K_VALUE_OPT { count += 1 }
+    if kc == ops.K_VALUE || kc == ops.K_VALUE_OPT { count += 1 }
+    const aux = ops.auxKind(info)
+    if aux == ops.AUX_PHI {
+        if n.*.block != NONE32 { count += f.*.blocks[n.*.block].predCount }
+    } else if aux == ops.AUX_CALL {
+        count += f.*.calls[n.*.aux].argCount
+    } else if aux == ops.AUX_OPAQUE {
+        count += f.*.lists[n.*.aux]
+    }
+    return count
+}
+
+// Where operand k lives: (0, field 0..2) or (1, index in lists).
+fn valuePlace(f: *Func, id: u32, k: u32) -> (u32, u32) {
+    const n = &f.*.nodes[id]
+    const info = f.*.session.*.info[n.*.op]
+    var at: u32 = 0
+    const ka = ops.kindA(info)
+    const kb = ops.kindB(info)
+    const kc = ops.kindC(info)
+    if ka == ops.K_VALUE || ka == ops.K_VALUE_OPT {
+        if at == k { return -> (0, 0) }
+        at += 1
+    }
+    if kb == ops.K_VALUE || kb == ops.K_VALUE_OPT {
+        if at == k { return -> (0, 1) }
+        at += 1
+    }
+    if kc == ops.K_VALUE || kc == ops.K_VALUE_OPT {
+        if at == k { return -> (0, 2) }
+        at += 1
+    }
+    const aux = ops.auxKind(info)
+    if aux == ops.AUX_PHI { return -> (1, n.*.aux + (k - at)) }
+    if aux == ops.AUX_CALL { return -> (1, f.*.calls[n.*.aux].args + (k - at)) }
+    return -> (1, n.*.aux + OPAQUE_HEAD + (k - at))
+}
+
+pub fn value(f: *Func, id: u32, k: u32) -> u32 {
+    const place = valuePlace(f, id, k)
+    if place.0 == 1 { return f.*.lists[place.1] }
+    const n = &f.*.nodes[id]
+    if place.1 == 0 { return n.*.a }
+    if place.1 == 1 { return n.*.b }
+    return n.*.c
+}
+
+pub fn setValue(f: *Func, id: u32, k: u32, to: u32) -> void {
+    const place = valuePlace(f, id, k)
+    f.*.valid &= ~A_USES
+    if place.0 == 1 {
+        f.*.lists[place.1] = to
+        return
+    }
+    const n = &f.*.nodes[id]
+    if place.1 == 0 {
+        n.*.a = to
+    } else if place.1 == 1 {
+        n.*.b = to
+    } else {
+        n.*.c = to
+    }
+}

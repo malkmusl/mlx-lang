@@ -17,6 +17,9 @@
 #     freed mappings), under MLX_LEAK_CHECK=1 (every block noted, the
 #     counts exact, nothing kept), and on the main thread alone (each
 #     free unmaps its block, as before there were threads);
+#   - watched_forked: a program whose heap is watched makes 40 children
+#     while another thread writes the snapshot over and over; each child
+#     writes one of its own and ends;
 #   - heap_keep_sparse: the keep in a process told of a thread: a sparse
 #     48 MiB block given back and taken again stays as resident as a
 #     fresh one (no mapping above 2 MiB is kept, since a kept one is
@@ -65,7 +68,7 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 fail() { echo "FAIL $1" >&2; [[ -f "${2:-}" ]] && cat "$2" >&2; exit 1; }
 
-for fixture in crash_two_threads crash_full_arena_thread crash_full_arena_size heap_large_threads heap_keep_sparse tinypage_threads thread_turns_raw thread_turns diagnostics_threads sync_lock_stress sync_park thread_spawn_raw thread_identity_foreign threadlocal_threads thread_control thread_churn; do
+for fixture in crash_two_threads crash_full_arena_thread crash_full_arena_size heap_large_threads watched_forked heap_keep_sparse tinypage_threads thread_turns_raw thread_turns diagnostics_threads sync_lock_stress sync_park thread_spawn_raw thread_identity_foreign threadlocal_threads thread_control thread_churn; do
     "$compiler" --quiet "tests/threads/$fixture.mlx" -o "$work/$fixture" > "$work/$fixture.build" 2>&1 || fail "$fixture does not build" "$work/$fixture.build"
 done
 
@@ -123,6 +126,8 @@ while [[ $run_index -lt $runs ]]; do
     run heap-alone 13 "$work/heap_large_threads" single
     [[ $(count '^heap_large_threads: the main thread alone, 100000 rounds, kept 0 mappings (0 KiB)$' "$work/heap-alone.out") -eq 1 ]] || fail "run $run_index: the main thread's heap says otherwise" "$work/heap-alone.out"
 
+    run watched-forked 13 "$work/watched_forked"
+
     run keep 13 "$work/heap_keep_sparse"
     [[ $(count '^heap_keep_sparse: a 48 MiB block taken again, [0-9]* KiB more resident; a 2 MiB block kept and handed out again zeroed$' "$work/keep.out") -eq 1 ]] || fail "run $run_index: the keep says otherwise" "$work/keep.out"
 
@@ -151,6 +156,7 @@ echo "ok   two threads failing at once: one report, of one thread ($runs runs)"
 echo "ok   a thread that fills its own arena and fails: one whole report ($runs runs)"
 echo "ok   std.thread arena size in a full-arena crash report ($runs runs)"
 echo "ok   16 threads on the heap's large blocks: kept, counted exactly under the leak check, and alone as before ($runs runs)"
+echo "ok   a watched program's children, made while another thread writes what is allocated, write and end too ($runs runs)"
 echo "ok   the keep: a sparse 48 MiB block taken again as resident as a fresh one, a 2 MiB block kept and zeroed ($runs runs)"
 echo "ok   8 threads on the tiny pages from their first touch; the empty pages kept with threads and without ($runs runs)"
 echo "ok   std.turns on a thread sharing the main arena releases nothing, also when it locates first ($runs runs)"

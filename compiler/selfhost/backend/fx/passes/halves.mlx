@@ -1,0 +1,661 @@
+// halves: words of memory that are two halves.
+//
+// A small structure passed or returned by value travels in 8-byte words
+// (two floats in one xmm register, an int and a flag in one general
+// one), and is copied by such words. With the callee's body in place of
+// its call the halves are put together and taken apart again for
+// nothing. simplify takes apart what is put together in the function
+// (the shift and the or cancel); here:
+//
+// 0. A word that comes to a block from several sides (phis among
+//    themselves), put together on most of them, is two values there; so
+//    is one half of it as a float that goes nowhere but into the other
+//    class.
+// 1. A load of 8 bytes of which every reader reads one half only is a
+//    load of 4 bytes for each half that is read, where it stood.
+// 2. A load every reader of which wants the bits in the other register
+//    class (a bitcast each) loads into that class.
+// 3. A store of 8 bytes of two halves put together there for it is two
+//    stores of 4 bytes.
+//
+// (0 leaves the word put together behind the phi; simplify and narrow
+// take the readers of a half past it.) The accesses stay in their place and touch the same bytes, so the
+// memory's order is as it was. Atomic ones are never here (ALOAD,
+// ASTORE), and one with a flag is left alone.
+const ir = @import("../ir.mlx")
+const ops = @import("../ops.mlx")
+const uses = @import("../uses.mlx")
+const simplify = @import("./simplify.mlx")
+const dce = @import("./dce.mlx")
+
+const NONE32: u32 = 0xFFFFFFFF
+const LOW: u64 = 0xFFFFFFFF
+const DEPTH: u32 = 6
+
+const Halves = struct {
+    f: *ir.Func
+    u: *uses.Uses
+    low: u32
+    high: u32
+    changes: u32
+}
+
+// The node reads only the lowest 32 bits of its operand a, or fewer.
+fn readsLow(f: *ir.Func, id: u32) -> bool {
+    const n = &f.*.nodes[id]
+    if n.*.op == ops.BITCAST { return n.*.ty == ops.T_F32 }
+    const bits = simplify.extensionBits(n.*.op)
+    if bits != 0 { return bits <= 32 }
+    if n.*.op == ops.AND {
+        const mask = ir.resolve(f, n.*.b)
+        return simplify.isConst(f, mask) && ir.constBits(f, mask) <= LOW
+    }
+    return false
+}
+
+fn isHigh(f: *ir.Func, id: u32) -> bool {
+    const n = &f.*.nodes[id]
+    if n.*.op != ops.SHR { return false }
+    const count = ir.resolve(f, n.*.b)
+    return simplify.isConst(f, count) && ir.constBits(f, count) == 32
+}
+
+fn otherClass(f: *ir.Func, id: u32) -> bool {
+    const n = &f.*.nodes[id]
+    if n.*.op != ops.BITCAST { return false }
+    const from = f.*.nodes[ir.resolve(f, n.*.a)].ty
+    return (from == ops.T_I64 && n.*.ty == ops.T_F64) || (from == ops.T_F64 && n.*.ty == ops.T_I64)
+}
+
+// Whether every reader of v (a word, a node of before this pass) reads
+// one half of it; how many read which.
+fn halved(h: *Halves, v: u32, depth: u32) -> bool {
+    const f = h.*.f
+    var k: u32 = 0
+    const count = uses.count(h.*.u, v)
+    while k < count {
+        const user = uses.at(h.*.u, v, k)
+        k += 1
+        const n = &f.*.nodes[user]
+        if n.*.block == NONE32 { return false }
+        if otherClass(f, user) {
+            if depth == 0 || !halved(h, user, depth - 1) { return false }
+        } else if readsLow(f, user) {
+            h.*.low += 1
+        } else if isHigh(f, user) {
+            h.*.high += 1
+        } else if n.*.op == ops.STORE && f.*.mems[n.*.aux].bytes <= 4 && ir.resolve(f, n.*.c) == v && ir.resolve(f, n.*.a) != v && (n.*.b == NONE32 || ir.resolve(f, n.*.b) != v) {
+            h.*.low += 1
+        } else {
+            return false
+        }
+    }
+    return true
+}
+
+fn take(h: *Halves, v: u32, low: u32, high: u32) -> void {
+    const f = h.*.f
+    var k: u32 = 0
+    const count = uses.count(h.*.u, v)
+    while k < count {
+        const user = uses.at(h.*.u, v, k)
+        k += 1
+        const n = &f.*.nodes[user]
+        // (Twice among the readers: done.)
+        if n.*.block == NONE32 { continue }
+        if otherClass(f, user) {
+            take(h, user, low, high)
+            ir.unlink(f, user)
+        } else if n.*.op == ops.STORE {
+            n.*.c = low
+        } else if isHigh(f, user) {
+            ir.forward(f, user, high)
+        } else if n.*.op == ops.ZEXT32 {
+            ir.forward(f, user, low)
+        } else {
+            n.*.a = low
+        }
+    }
+}
+
+// The record of the half at `offset` of the access m.
+fn half(f: *ir.Func, record: u32, offset: i32) -> u32 {
+    const m = &f.*.mems[record]
+    return ir.addMem(f, m.*.disp + offset, m.*.scale, 4, 0, m.*.cls)
+}
+
+fn plain(f: *ir.Func, record: u32) -> bool {
+    const m = &f.*.mems[record]
+    return m.*.bytes == 8 && m.*.flags == 0 && m.*.disp < 0x40000000
+}
+
+// The last of the loads made in front (NONE32: it stays).
+fn splitLoad(h: *Halves, id: u32) -> u32 {
+    const f = h.*.f
+    h.*.low = 0
+    h.*.high = 0
+    if uses.count(h.*.u, id) == 0 || !halved(h, id, 3) { return NONE32 }
+    const b = f.*.nodes[id].block
+    var low = NONE32
+    var high = NONE32
+    const from = ir.resolve(f, f.*.nodes[id].a)
+    const index = ir.resolve(f, f.*.nodes[id].b)
+    const record = f.*.nodes[id].aux
+    f.*.currentSource = f.*.sources[id]
+    if h.*.low != 0 {
+        const m = half(f, record, 0)
+        low = ir.add(f, b, id, ops.LOAD, ops.T_I64, from, index, NONE32)
+        f.*.nodes[low].aux = m
+    }
+    if h.*.high != 0 {
+        const m = half(f, record, 4)
+        high = ir.add(f, b, id, ops.LOAD, ops.T_I64, from, index, NONE32)
+        f.*.nodes[high].aux = m
+    }
+    take(h, id, low, high)
+    ir.unlink(f, id)
+    h.*.changes += 1
+    return if high != NONE32 { high } else { low }
+}
+
+fn splitStore(h: *Halves, id: u32) -> void {
+    const f = h.*.f
+    // The word, looked at through its moves between the classes.
+    var v = ir.resolve(f, f.*.nodes[id].c)
+    var steps: u32 = 0
+    while otherClass(f, v) && steps < 3 {
+        if v >= h.*.u.*.nodeCount || uses.count(h.*.u, v) != 1 { return }
+        v = ir.resolve(f, f.*.nodes[v].a)
+        steps += 1
+    }
+    if v >= h.*.u.*.nodeCount || uses.count(h.*.u, v) != 1 { return }
+    const over = upperOf(f, v)
+    if over == NONE32 { return }
+    const b = f.*.nodes[id].block
+    const to = ir.resolve(f, f.*.nodes[id].a)
+    const index = ir.resolve(f, f.*.nodes[id].b)
+    const record = f.*.nodes[id].aux
+    f.*.currentSource = f.*.sources[id]
+    const below = simplify.stored(f, v, 4)
+    const above = simplify.stored(f, over, 4)
+    const first = half(f, record, 0)
+    const second = half(f, record, 4)
+    const low = ir.add(f, b, id, ops.STORE, ops.T_NONE, to, index, below)
+    f.*.nodes[low].aux = first
+    f.*.nodes[id].a = to
+    f.*.nodes[id].b = index
+    f.*.nodes[id].c = above
+    f.*.nodes[id].aux = second
+    h.*.changes += 1
+}
+
+// A load whose readers all want its bits in the other class.
+fn retype(h: *Halves, id: u32) -> void {
+    const f = h.*.f
+    const n = &f.*.nodes[id]
+    const m = &f.*.mems[n.*.aux]
+    const count = uses.count(h.*.u, id)
+    if count == 0 || m.*.flags != 0 || (m.*.bytes != 4 && m.*.bytes != 8) { return }
+    var want: u8 = ops.T_I64
+    if n.*.ty == ops.T_I64 { want = if m.*.bytes == 4 { ops.T_F32 } else { ops.T_F64 } } else if !ops.isFloat(n.*.ty) { return }
+    var k: u32 = 0
+    while k < count {
+        const user = &f.*.nodes[uses.at(h.*.u, id, k)]
+        if user.*.block == NONE32 || user.*.op != ops.BITCAST || user.*.ty != want { return }
+        k += 1
+    }
+    n.*.ty = want
+    k = 0
+    while k < count {
+        const user = uses.at(h.*.u, id, k)
+        if f.*.nodes[user].block != NONE32 { ir.forward(f, user, id) }
+        k += 1
+    }
+    h.*.changes += 1
+}
+
+// The value behind the moves between the classes.
+fn unwrap(f: *ir.Func, value: u32) -> u32 {
+    var v = ir.resolve(f, value)
+    while otherClass(f, v) { v = ir.resolve(f, f.*.nodes[v].a) }
+    return v
+}
+
+// The upper half's own value of a word put together of two halves
+// (NONE32: it is none).
+fn upperOf(f: *ir.Func, v: u32) -> u32 {
+    const n = &f.*.nodes[v]
+    if n.*.op != ops.OR || n.*.ty != ops.T_I64 { return NONE32 }
+    var under = ir.resolve(f, n.*.a)
+    var over = ir.resolve(f, n.*.b)
+    if f.*.nodes[under].op == ops.SHL {
+        const other = under
+        under = over
+        over = other
+    }
+    const shift = &f.*.nodes[over]
+    if shift.*.op != ops.SHL || ~simplify.knownZero(f, under, DEPTH) & ~LOW != 0 { return NONE32 }
+    const count = ir.resolve(f, shift.*.b)
+    if !simplify.isConst(f, count) || ir.constBits(f, count) != 32 { return NONE32 }
+    return ir.resolve(f, shift.*.a)
+}
+
+fn isWordPhi(f: *ir.Func, v: u32) -> bool {
+    const n = &f.*.nodes[v]
+    return n.*.op == ops.PHI && n.*.block != NONE32 && (n.*.ty == ops.T_I64 || n.*.ty == ops.T_F64)
+}
+
+const Web = struct {
+    f: *ir.Func
+    u: *uses.Uses
+    limit: u32
+    // Per node: the round it was looked at in; the phis that stand for it.
+    seen: [*]u32
+    low: [*]u32
+    high: [*]u32
+    members: [*]u32
+    count: u32
+    round: u32
+    changes: u32
+}
+
+fn join(w: *Web, v: u32) -> void {
+    if v >= w.*.limit || w.*.seen[v] != 0 { return }
+    w.*.seen[v] = w.*.round
+    w.*.members[w.*.count] = v
+    w.*.count += 1
+}
+
+// Joined to the web, or of it already (false: of an earlier one).
+fn member(w: *Web, v: u32) -> bool {
+    if v >= w.*.limit { return false }
+    join(w, v)
+    return w.*.seen[v] == w.*.round
+}
+
+// The nodes that read v, looked at through the moves between the
+// classes: what a half read alone saves, what the whole word costs.
+fn weighReaders(w: *Web, v: u32, depth: u32, gain: *u32, cost: *u32) -> void {
+    const f = w.*.f
+    const count = uses.count(w.*.u, v)
+    var k: u32 = 0
+    while k < count {
+        const user = uses.at(w.*.u, v, k)
+        k += 1
+        if isWordPhi(f, user) {
+            join(w, user)
+        } else if otherClass(f, user) && depth != 0 {
+            weighReaders(w, user, depth - 1, gain, cost)
+        } else if isHigh(f, user) {
+            gain.* += 1
+        } else if readsLow(f, user) {
+            continue
+        } else if f.*.nodes[user].op == ops.STORE && ir.resolve(f, f.*.nodes[user].c) == v && f.*.mems[f.*.nodes[user].aux].bytes <= 8 {
+            // (Two stores of four bytes, or the low half's.)
+            continue
+        } else if f.*.nodes[user].op == ops.SUB || f.*.nodes[user].op == ops.ADD || f.*.nodes[user].op == ops.SHL {
+            // (Its low half only, most often: narrow finds out.)
+            cost.* += 1
+        } else {
+            cost.* += 2
+        }
+    }
+}
+
+// Before the end of block b.
+fn atEnd(f: *ir.Func, b: u32, op: u16, ty: u8, x: u32, y: u32) -> u32 {
+    return ir.add(f, b, ir.terminator(f, b), op, ty, x, y, NONE32)
+}
+
+fn splitWebs(f: *ir.Func, u: *uses.Uses) -> u32 {
+    const s = f.*.session
+    var web: Web = undefined
+    const w = &web
+    w.*.f = f
+    w.*.u = u
+    w.*.limit = u.*.nodeCount
+    w.*.round = 0
+    w.*.changes = 0
+    var ready = false
+    var b: u32 = 0
+    while b < f.*.blockCount {
+        var at = if f.*.blocks[b].flags & ir.B_DEAD == 0 { f.*.blocks[b].first } else { NONE32 }
+        while at != NONE32 && f.*.nodes[at].op == ops.PHI {
+            const phi = at
+            at = f.*.nodes[at].next
+            if phi >= w.*.limit || !isWordPhi(f, phi) || (ready && w.*.seen[phi] != 0) { continue }
+            // (Only from one that a word put together comes to.)
+            var k: u32 = 0
+            var starts = false
+            while k < f.*.blocks[b].predCount {
+                if upperOf(f, unwrap(f, ir.value(f, phi, k))) != NONE32 { starts = true }
+                k += 1
+            }
+            if !starts { continue }
+            if !ready {
+                ready = true
+                const bytes = (@intCast(usize, w.*.limit) + 1) * 4
+                unsafe {
+                    w.*.seen = @ptrCast([*]u32, ir.alloc(s, bytes, 4))
+                    w.*.low = @ptrCast([*]u32, ir.alloc(s, bytes, 4))
+                    w.*.high = @ptrCast([*]u32, ir.alloc(s, bytes, 4))
+                    w.*.members = @ptrCast([*]u32, ir.alloc(s, bytes, 4))
+                }
+                k = 0
+                while k < w.*.limit {
+                    w.*.seen[k] = 0
+                    k += 1
+                }
+            }
+            w.*.round += 1
+            w.*.count = 0
+            join(w, phi)
+            var gain: u32 = 0
+            var cost: u32 = 0
+            var m: u32 = 0
+            while m < w.*.count {
+                const v = w.*.members[m]
+                m += 1
+                weighReaders(w, v, 3, &gain, &cost)
+                const preds = f.*.blocks[f.*.nodes[v].block].predCount
+                k = 0
+                while k < preds {
+                    const x = unwrap(f, ir.value(f, v, k))
+                    k += 1
+                    if isWordPhi(f, x) && x < w.*.limit {
+                        join(w, x)
+                    } else if upperOf(f, x) != NONE32 {
+                        gain += 2
+                    } else if !simplify.isConst(f, x) {
+                        cost += 1
+                    }
+                }
+            }
+            if gain <= cost || !simplify.spendOne(f) { continue }
+            splitWeb(w)
+            // (The next phi may have been one of them.)
+            at = f.*.blocks[b].first
+        }
+        b += 1
+    }
+    return w.*.changes
+}
+
+fn splitWeb(w: *Web) -> void {
+    const f = w.*.f
+    var m: u32 = 0
+    while m < w.*.count {
+        const v = w.*.members[m]
+        f.*.currentSource = f.*.sources[v]
+        w.*.low[v] = ir.addPhi(f, f.*.nodes[v].block, ops.T_I64)
+        w.*.high[v] = ir.addPhi(f, f.*.nodes[v].block, ops.T_I64)
+        m += 1
+    }
+    m = 0
+    while m < w.*.count {
+        const v = w.*.members[m]
+        m += 1
+        const b = f.*.nodes[v].block
+        f.*.currentSource = f.*.sources[v]
+        const preds = f.*.blocks[b].predCount
+        var k: u32 = 0
+        while k < preds {
+            const value = ir.resolve(f, ir.value(f, v, k))
+            var x = unwrap(f, value)
+            var low = NONE32
+            var high = NONE32
+            if x < w.*.limit && w.*.seen[x] == w.*.round && f.*.nodes[x].op == ops.PHI {
+                low = w.*.low[x]
+                high = w.*.high[x]
+            } else {
+                const from = ir.predBlock(f, b, k)
+                high = upperOf(f, x)
+                if high != NONE32 {
+                    low = simplify.lowPart(f, x, LOW)
+                } else {
+                    if f.*.nodes[x].ty != ops.T_I64 { x = atEnd(f, from, ops.BITCAST, ops.T_I64, x, NONE32) }
+                    low = x
+                    const count = ir.constant(f, from, ir.terminator(f, from), ops.T_I64, 32)
+                    high = atEnd(f, from, ops.SHR, ops.T_I64, x, count)
+                    if simplify.isConst(f, x) {
+                        low = ir.constant(f, from, ir.terminator(f, from), ops.T_I64, ir.constBits(f, x) & LOW)
+                        high = ir.constant(f, from, ir.terminator(f, from), ops.T_I64, ir.constBits(f, x) >> 32)
+                    }
+                }
+            }
+            ir.setValue(f, w.*.low[v], k, low)
+            ir.setValue(f, w.*.high[v], k, high)
+            k += 1
+        }
+    }
+    // The words again, behind the phis, for whoever reads them whole.
+    m = 0
+    while m < w.*.count {
+        const v = w.*.members[m]
+        m += 1
+        const b = f.*.nodes[v].block
+        const first = ir.firstNonPhi(f, b)
+        f.*.currentSource = f.*.sources[v]
+        const below = ir.add(f, b, first, ops.ZEXT32, ops.T_I64, w.*.low[v], NONE32, NONE32)
+        const count = ir.constant(f, b, first, ops.T_I64, 32)
+        const above = ir.add(f, b, first, ops.SHL, ops.T_I64, w.*.high[v], count, NONE32)
+        var word = ir.add(f, b, first, ops.OR, ops.T_I64, below, above, NONE32)
+        if f.*.nodes[v].ty == ops.T_F64 { word = ir.add(f, b, first, ops.BITCAST, ops.T_F64, word, NONE32, NONE32) }
+        ir.forward(f, v, word)
+        w.*.changes += 1
+    }
+}
+
+// The float of type `ty` whose bits an i64 value is (NONE32: none; an
+// f32's are its low half).
+fn floatOf(f: *ir.Func, value: u32, ty: u8) -> u32 {
+    const v = if ty == ops.T_F32 { simplify.lowPart(f, value, LOW) } else { ir.resolve(f, value) }
+    const n = &f.*.nodes[v]
+    if n.*.op != ops.BITCAST || n.*.ty != ops.T_I64 { return NONE32 }
+    const from = ir.resolve(f, n.*.a)
+    return if f.*.nodes[from].ty == ty { from } else { NONE32 }
+}
+
+// Phis of i64 that carry a float from one place of the other class to
+// another: phis of that float.
+fn floatWebs(f: *ir.Func, u: *uses.Uses) -> u32 {
+    const s = f.*.session
+    var web: Web = undefined
+    const w = &web
+    w.*.f = f
+    w.*.u = u
+    w.*.limit = u.*.nodeCount
+    w.*.round = 0
+    w.*.changes = 0
+    var ready = false
+    var b: u32 = 0
+    while b < f.*.blockCount {
+        var at = if f.*.blocks[b].flags & ir.B_DEAD == 0 { f.*.blocks[b].first } else { NONE32 }
+        while at != NONE32 && f.*.nodes[at].op == ops.PHI {
+            const phi = at
+            at = f.*.nodes[at].next
+            if phi >= w.*.limit || f.*.nodes[phi].ty != ops.T_I64 || (ready && w.*.seen[phi] != 0) { continue }
+            var k: u32 = 0
+            var ty: u8 = ops.T_NONE
+            while k < f.*.blocks[b].predCount {
+                if floatOf(f, ir.value(f, phi, k), ops.T_F32) != NONE32 { ty = ops.T_F32 } else if floatOf(f, ir.value(f, phi, k), ops.T_F64) != NONE32 { ty = ops.T_F64 }
+                k += 1
+            }
+            if ty == ops.T_NONE { continue }
+            const bytes: u8 = if ty == ops.T_F32 { 4 } else { 8 }
+            if !ready {
+                ready = true
+                const bytes = (@intCast(usize, w.*.limit) + 1) * 4
+                unsafe {
+                    w.*.seen = @ptrCast([*]u32, ir.alloc(s, bytes, 4))
+                    w.*.low = @ptrCast([*]u32, ir.alloc(s, bytes, 4))
+                    w.*.members = @ptrCast([*]u32, ir.alloc(s, bytes, 4))
+                }
+                k = 0
+                while k < w.*.limit {
+                    w.*.seen[k] = 0
+                    k += 1
+                }
+            }
+            w.*.round += 1
+            w.*.count = 0
+            join(w, phi)
+            var fits = true
+            var m: u32 = 0
+            while m < w.*.count && fits {
+                const v = w.*.members[m]
+                m += 1
+                // Every reader wants the float, or is of the web.
+                k = 0
+                while k < uses.count(u, v) {
+                    const user = uses.at(u, v, k)
+                    const n = &f.*.nodes[user]
+                    k += 1
+                    if n.*.op == ops.PHI && n.*.ty == ops.T_I64 {
+                        if !member(w, user) { fits = false }
+                    } else if n.*.op == ops.STORE && f.*.mems[n.*.aux].bytes == bytes && ir.resolve(f, n.*.a) != v && (n.*.b == NONE32 || ir.resolve(f, n.*.b) != v) {
+                        continue
+                    } else if n.*.op != ops.BITCAST || n.*.ty != ty {
+                        fits = false
+                    }
+                }
+                k = 0
+                while k < f.*.blocks[f.*.nodes[v].block].predCount && fits {
+                    const x = ir.resolve(f, ir.value(f, v, k))
+                    k += 1
+                    if f.*.nodes[x].op == ops.PHI {
+                        if !member(w, x) { fits = false }
+                    } else if floatOf(f, x, ty) == NONE32 && !simplify.isConst(f, x) {
+                        fits = false
+                    }
+                }
+            }
+            if !fits || !simplify.spendOne(f) { continue }
+            m = 0
+            while m < w.*.count {
+                const v = w.*.members[m]
+                f.*.currentSource = f.*.sources[v]
+                w.*.low[v] = ir.addPhi(f, f.*.nodes[v].block, ty)
+                m += 1
+            }
+            m = 0
+            while m < w.*.count {
+                const v = w.*.members[m]
+                m += 1
+                const into = f.*.nodes[v].block
+                f.*.currentSource = f.*.sources[v]
+                k = 0
+                while k < f.*.blocks[into].predCount {
+                    const x = ir.resolve(f, ir.value(f, v, k))
+                    const from = ir.predBlock(f, into, k)
+                    var y = NONE32
+                    if x < w.*.limit && w.*.seen[x] == w.*.round && f.*.nodes[x].op == ops.PHI {
+                        y = w.*.low[x]
+                    } else if simplify.isConst(f, x) {
+                        y = atEnd(f, from, ops.BITCAST, ty, x, NONE32)
+                    } else {
+                        y = floatOf(f, x, ty)
+                    }
+                    ir.setValue(f, w.*.low[v], k, y)
+                    k += 1
+                }
+            }
+            m = 0
+            while m < w.*.count {
+                const v = w.*.members[m]
+                m += 1
+                const into = f.*.nodes[v].block
+                f.*.currentSource = f.*.sources[v]
+                ir.forward(f, v, ir.add(f, into, ir.firstNonPhi(f, into), ops.BITCAST, ops.T_I64, w.*.low[v], NONE32, NONE32))
+                w.*.changes += 1
+            }
+            at = f.*.blocks[b].first
+        }
+        b += 1
+    }
+    return w.*.changes
+}
+
+// Whether anything in the function takes a word apart, puts one
+// together or moves one between the classes.
+fn worth(f: *ir.Func) -> bool {
+    var b: u32 = 0
+    while b < f.*.blockCount {
+        var at = if f.*.blocks[b].flags & ir.B_DEAD == 0 { f.*.blocks[b].first } else { NONE32 }
+        while at != NONE32 {
+            const op = f.*.nodes[at].op
+            if op == ops.BITCAST || op == ops.OR || (op == ops.SHR && isHigh(f, at)) { return true }
+            at = f.*.nodes[at].next
+        }
+        b += 1
+    }
+    return false
+}
+
+// What a web taken apart leaves: the readers of halves past the words
+// put together, and those away.
+fn settle(f: *ir.Func) -> u32 {
+    ir.sweep(f)
+    f.*.valid = 0
+    const simplified = simplify.run(f)
+    f.*.valid = 0
+    const gone = dce.run(f)
+    f.*.valid = 0
+    return simplified + gone
+}
+
+// The number of accesses made otherwise.
+pub fn run(f: *ir.Func) -> u32 {
+    if !worth(f) { return 0 }
+    const s = f.*.session
+    const m = ir.mark(s)
+    const saved_source = f.*.currentSource
+    var halves: Halves = undefined
+    const h = &halves
+    h.*.f = f
+    h.*.changes = 0
+    // (Every reader counts here: those nobody reads any more go first.)
+    h.*.changes += dce.run(f)
+    const apart = splitWebs(f, uses.build(f))
+    if apart != 0 { h.*.changes += apart + settle(f) }
+    const floats = floatWebs(f, uses.build(f))
+    if floats != 0 { h.*.changes += floats + settle(f) }
+    // The loads, the stores, then the loads of the other class: a store
+    // in two reads what the word was put together from, which the readers
+    // counted before it do not say.
+    var step: u32 = 0
+    var counted = NONE32
+    while step < 3 {
+        if h.*.changes != counted {
+            h.*.u = uses.build(f)
+            counted = h.*.changes
+        }
+        var b: u32 = 0
+        while b < f.*.blockCount {
+            var at = if f.*.blocks[b].flags & ir.B_DEAD == 0 { f.*.blocks[b].first } else { NONE32 }
+            while at != NONE32 {
+                const op = f.*.nodes[at].op
+                if op == ops.LOAD && at < h.*.u.*.nodeCount {
+                    if step == 0 {
+                        const last = if plain(f, f.*.nodes[at].aux) { splitLoad(h, at) } else { NONE32 }
+                        if last != NONE32 { at = last }
+                    } else if step == 2 {
+                        retype(h, at)
+                    }
+                } else if op == ops.STORE && step == 1 && plain(f, f.*.nodes[at].aux) {
+                    splitStore(h, at)
+                }
+                // (Read only now: a reader taken away may have been next.)
+                at = f.*.nodes[at].next
+            }
+            b += 1
+        }
+        if h.*.changes != counted { ir.sweep(f) }
+        step += 1
+    }
+    // (The nodes and records made lie behind the mark.)
+    if h.*.changes == 0 { ir.release(s, m) }
+    f.*.valid = 0
+    f.*.currentSource = saved_source
+    return h.*.changes
+}

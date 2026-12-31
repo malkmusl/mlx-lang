@@ -170,6 +170,13 @@ depending on `modules.firstSyntaxIsLexer`, and an unsupported LIR-to-machine
 lowering reports `unsupported_instruction_lowering`/`Phase.codegen`
 (`MLX-E9001` in spec terms).
 
+A symbol the backend cannot resolve is reported by its name.
+`tests/support/no_main.mlx` is a module with a function and no `main`:
+`tools/ensure_compiler.sh` compiles it and wants a failure that says
+`unresolved backend symbol: main`; it is one of the probes by which that
+script tells a compiler older than the sources from one that has what they
+need.
+
 `driver/options.mlx`'s `Options.parse` hand-rolls argv parsing (no getopt):
 `-o <path>`, `--quiet`/`--progress`, `--trace`/`--verbose`, `-O0`..`-O3`, and
 `--safety=on`/`--safety=off`, defaulting to `-O2` and `runtimeSafety = true`
@@ -216,6 +223,18 @@ An unsigned product with a constant written as a comparison of the other
 factor with the largest that fits, before a shift or `lea`, was tried
 and cost twice the instructions of the flags' way in the compiler
 compiling itself.
+
+`tools/check_overflow_report.sh` holds what a program says of an overflow,
+with two fixtures. `tests/support/overflow_report.mlx`, built with `trap`,
+does one of three wrong things by its argument: the report has to say
+"integer overflow", with the function and the line of the operation, for a
+`u64` sum and for an `i32` sum past their types, and must not say it for an
+index out of range, which is a failed check of another kind.
+`tests/support/overflow_goes_on.mlx`, built with `report`, overflows and goes
+on: its results are the wrapped ones (the smallest `i64` divided by -1 among
+them), the integers and the float held across an overflowing operation are
+unchanged, and each of its six places is said once on the error output, the
+one in a loop of a thousand turns too.
 
 `driver/reporter.mlx`'s `Reporter` times every step with
 `time.monotonicNanoseconds()`, prints `[name N/total] message` progress
@@ -426,6 +445,28 @@ constant table is a slice of its image, which is in the program's code
 stores through one faults there, as a store into a string literal's bytes
 does, instead of changing the table for every reader.
 
+What these tests read across a module boundary lies beside them.
+`tests/modules/442_tables.mlx` holds the tables of numbers and structs that
+`tests/442_constant_table_static_runtime.mlx` reads by the module's name (one
+of them, `PRIMES`, is sliced by `tests/443_constant_slices_runtime.mlx`), and
+a `var` whose initializer names a constant of its own module.
+`tests/modules/443_outer.mlx` only passes on `tests/modules/443_inner.mlx`,
+whose variable `table` and constant `FIXED` are reached through both
+(`outer.inner.table`): a slice of the one is writable, of the other not.
+`tests/modules/483_tables.mlx` is a registry as a program would write it, rows
+that name the module's functions, its strings and slices of its other table,
+for `tests/523_constant_table_addresses_runtime.mlx`.
+
+A constant among a struct's members is a name of the struct's namespace, and
+an integer one that is known without the struct's layout is evaluated before
+the fields (`evaluateEarlyConstants`), so that a field's type may use it.
+`tests/426_aggregate_constant_lengths_runtime.mlx` gives array fields their
+lengths by such constants, written `MAX`, `Self.NAME_LENGTH`, `Table.MAX` and,
+for one of another module (`tests/support/aggregate_constants.mlx`),
+`limits.Limits.COUNT`, and checks the size of the struct that results. It also
+declares a local `[MAX]usize` in a function of the struct and fills it: with a
+length the lowering did not know, every element lay at one place.
+
 ## Comptime evaluation (`sema/comptime/evaluate.mlx`)
 
 Comptime evaluation is a small recursive tree-walking evaluator over a
@@ -509,8 +550,8 @@ value; the compiler's own LIR shrank by 5 % and its run by 17 % with both
 substantial per-function lowering state, including a `Binding` record per
 local (source name, one-to-three backing addresses for multi-part values,
 its type, and a `dropFlagAddress` for conditional-drop tracking), a
-`Cleanup` stack distinguishing `explicit` (`defer`/`errdefer`) from
-`auto_drop` cleanups, and `LoopTarget` records that pair a loop's break/
+`Cleanup` stack distinguishing `explicit` (`defer`), `on_error`
+(`errdefer`) and `auto_drop` cleanups, and `LoopTarget` records that pair a loop's break/
 continue blocks with its optional label — this is the concrete lowering
 machinery behind the spec's "Defer/errdefer do not survive into final LIR;
 Sema/lowering expands cleanup control flow before backend lowering"
@@ -560,6 +601,18 @@ parameter is now known under every operator (`[N / 2]u8`, `if comptime
 quick >= QUICK_HARD_LIGHT`, of which every instance used to carry every
 branch).
 
+Two fixtures hold what a name bound in a function stands for.
+`tests/427_local_shadows_member_runtime.mlx`: a local of a method hides a
+method of the struct and a function of the module that have its name, so
+`const child = self.child()` and then `child.twice()` calls the method of what
+the local holds; taken for the method `child`, it ended as an unresolved
+symbol. `tests/432_local_module_alias_runtime.mlx`: a module bound to a local
+(`const io = std.io`, `const x = @import("...")`) or imported in the middle
+of an expression gives its functions, values and types as a module-level alias
+does. The module it imports in a body is `tests/support/body_import.mlx`. A
+call through such a name once had no callee, and a value read through it was
+garbage.
+
 What has to be known uses all of that: an array's length, a builtin's
 type argument, a comptime parameter's argument, a generic type's
 argument, a condition marked `comptime`. A condition that is known
@@ -595,6 +648,27 @@ lowering's failures are met in generic functions' bodies.
 `tests/529_array_length_local_constant_runtime.mlx` and
 `tests/support/array_lengths_invalid` (`tests/run_array_lengths.sh`) hold
 both sides.
+
+`tests/530_comptime_values_runtime.mlx` holds the values and scopes around
+those lengths, each with the value it has at run time:
+
+- an integer keeps its type while it is evaluated (`~N` of a `u8` 1 is 254,
+  2^64 - 1 is greater than 5);
+- a `defer`'s body names what was in scope where it was written, and a
+  generic function's signature its own module's constants, not the caller's
+  locals;
+- a struct declared in a generic function's body belongs to its instance, and
+  a generic method called on a value takes its comptime parameters after
+  `self`;
+- a type comparison, `@hasField`, `@fieldType`, a character, `@intFromEnum`
+  and `@intCast` are known where a condition or a length needs them, and a
+  comptime recursion ends where its base case returns.
+
+It also reads a global of another module, `total = N + 10` in
+`tests/support/comptime_values_counter.mlx`, beside a local `N` and in a method
+of a struct with an `N` of its own: the global is made of its module's `N`. The
+same module gives `tests/531_comptime_values_exact_runtime.mlx` a type named by
+a path, whose `@sizeOf` is a length.
 
 The values themselves are exact and typed (`sema/comptime/evaluate.mlx`):
 a `comptime.Value` integer carries its integer type in `typeId` (0 for a
@@ -764,9 +838,6 @@ its own):
   Enum forbids duplicate values. A function's constant reaches such tags
   since the fix. Refusing them may refuse enums the tree has; it is a
   change of its own.
-- An `errdefer`'s body never runs when the function returns an error
-  (`return Failed.Bad` or `try`): spec `control-flow.xml` ErrDefer has it
-  run on error propagation. Both compilers.
 - `@bitCast` between types of different sizes (`@bitCast([4]u8, w)` of a
   u64) is accepted.
 - A generic type that instantiates itself with a growing argument
@@ -883,12 +954,70 @@ optimization-level distinction in this compiler lives in the inliner
 the README's note that "the current bootstrap distinction is intentionally
 narrow."
 
+Three steps are a client's choice and off for mlx4, whose output they do
+not change; mlx-cc turns the first two on (`compiler/cc/irgen.mlx`,
+`compiler/cc/README.md` has their switches and tests):
+
+- `optimize.coldLast`: `block_order.sinkCold` runs right after
+  `mergeFallthroughBlocks` and moves each block that ends in `unreachable`
+  (a crash, a call of a function that does not return) behind the
+  function's other blocks. It renumbers the function's instructions,
+  operands, extra words and source places (`block_order.renumbered`
+  mirrors `operands.visit`: a new opcode that reads values belongs in
+  both).
+- `State.compareLoads` (the x86-64 emitter): a load whose only reader is
+  the conditional branch right after it is not loaded but compared in
+  memory at its width (`memory.deferCompare`, `encoder.emitCmpAddressImm`
+  and `emitCmpAddressReg`).
+- `save_points.mark` with `State.saveMarks`: callee-saved registers are
+  saved at the labels where the blocks first use them instead of on
+  entry, and restored only at the returns behind those (off in mlx-cc too by
+  default).
+
 `tests/179_selfhost_lir_optimizer_runtime.mlx` demonstrates the whole
 canonicalization pipeline on a hand-built six-instruction LIR sequence: an
 `or` of two constants folds to a single `const_i 255`, a condition-true
 `condbr` simplifies to an unconditional `br`, and the now-unreachable/unused
 instructions are marked `dead` and excluded from the `instructionsAfter`
 count.
+
+Two more fixtures build their LIR by hand and look at the instructions the
+passes leave:
+
+- `tests/414_selfhost_block_merge_runtime.mlx`: a block entered only by
+  falling through from the branch right before its label is joined to the
+  block before it (`control_flow_dce.mergeFallthroughBlocks`), so that a value
+  computed before the label is read in the same block after it. A block
+  branched to from elsewhere as well keeps its label, and one that does
+  nothing but branch on is passed over: the branch to it goes to where it
+  went.
+- `tests/415_selfhost_load_forwarding_runtime.mlx`: a second load of an
+  address in a block is a copy of the first, and a load of what a store just
+  wrote is the stored value (`forwardLoads`). After a store through another
+  pointer the load has to stay, as the two may be the same address.
+
+The others are programs the optimizer got wrong or took far too long over:
+
+- `tests/559_loads_by_class_runtime.mlx` reads the same bytes as a float and
+  as an integer, through the members of an extern union. Width and signedness
+  agree, so forwarding made one value of the two, and a call passed both
+  arguments from the first one's register. The loads are one value only where
+  both are floats or neither is (`sameClass`).
+- `tests/545_loop_flag_store_runtime.mlx` has loops that run on a flag set to
+  a constant right before them. `threadStoredBranches` sends the way in
+  straight past the test, and the store before the loop has to stay all the
+  same: the loop's end comes back to the test, which reads it. With the store
+  dropped, the test read what the stack held and the loop could end after one
+  round. The program leaves ones on the stack first so that this shows, and
+  `tools/check_bootstrap.sh` runs it with the compiler the previous one
+  builds and with `mlx1`.
+- `tests/546_unused_imports_compile_runtime.mlx` is about the time to compile.
+  It imports std's file chooser for the size of one type, so nearly all that
+  is lowered is dropped again. A pass that looks for the next live instruction
+  from every instruction walks the dropped stretch each time;
+  `fuseComparisonBranches` and `markRetentionHints` did, and this small
+  program compiled for minutes. The first now passes over dropped
+  instructions from a comparison only, the second walks from the end.
 
 **Fixed: a module-level `const` of a slice, array or struct type.** Such a
 constant once lowered as a forward reference to a function nothing defined
@@ -960,6 +1089,92 @@ reading `tests/modules/310_constants.mlx`).
 words (`tests/311_wide_tuple_runtime.mlx`). In a type position `[N]T` never
 starts a literal, so `[2][3]u16{ [3]u16{ ... }, ... }` is one literal of
 arrays (`tests/309_nested_array_literal_runtime.mlx`).
+
+**Constants made of constants.** The initializer `lowerConstantInitializer`
+lowers names things of the constant's own surroundings, and its value has the
+constant's declared type. Three fixtures hold that:
+
+- `tests/430_constant_alias_runtime.mlx`: a constant that is only another
+  constant's name, in its module or in `tests/support/constant_alias.mlx`, has
+  that constant's value, with a written type or without. It lowered to nothing
+  (an unresolved backend symbol) or, untyped across modules, to an empty
+  slice.
+- `tests/551_namespace_constant_siblings_runtime.mlx`: a constant of a struct
+  names the struct's other constants, as `UNIT` and `SHIFTED` of `Point` in
+  `tests/support/namespace_constant_shapes.mlx` do, wherever it is used. The
+  names were looked up in the using function's module and owner. The other way
+  round, a module's constant used in a method reads the module's `LIMIT`, not
+  the struct's member of that name.
+- `tests/552_optional_constants_runtime.mlx`: a constant of an optional type is
+  that optional. `const ZERO: ?u32 = 0` is present and holds 0 (it was the bare
+  number, without a tag, and read as null), and `const NONE: ?u32 = null` is
+  null (it had no value at all). Integers, bools, enums, structs, slices and
+  pointers are covered, and the constants of another module and of a
+  namespace, in `tests/support/optional_constants.mlx`.
+
+**A loop's value.** `const x = while true { ... break v }` has the type and all
+the words of what its `break`s give.
+`tests/549_break_value_body_local_runtime.mlx` breaks with a local of the
+loop's body, or with one made from a `for`'s capture: sema has to type the
+value in the scope the `break` is in (`loopBreakValue` in
+`sema/declarations.mlx`). Typed in the scope around the loop, the name was
+unknown and the loop void.
+`tests/554_loop_value_two_words_runtime.mlx` breaks with values of more than
+one word: with only the first kept, a `?u32` of 0 read as null, a slice had no
+length and the field of an optional struct was read wrong.
+`tests/run_loop_values.sh` runs both, and the programs of
+`tests/support/loop_value_invalid`, which are refused.
+
+**`defer` and `errdefer`.** Both are pushed on one `Cleanup` stack, with the
+automatic drops, and every way out of a block emits them from the top down to
+the depth it leaves (`emitDefersTo`), told how the function is left: through
+the end of a block, a `break`, a `continue` or a `return` of a result an
+`on_error` cleanup is passed over; through `try` and `return` of an error it is
+emitted as a `defer` is; through `return` of an error union, whose tag is known
+when the program runs, it is emitted behind a test of the tag, in its place
+among the others, so the order holds on both ways. While a body is emitted
+`runningCleanup` is its place on the stack, and a `return`, `try`, `break` or
+`continue` that would leave it is refused (`leavesDeferred`, MLX-E4001): the
+way out would emit the body again, without end. `tests/run_errdefer.sh` runs
+`tests/983_errdefer_runtime.mlx` and the refused programs of
+`tests/support/deferred_invalid`.
+
+**What `return` and `break` give, and the defers.** The value is the one the
+statement reaches; the cleanups run after it and change it no more. A struct,
+union or array is held by its address, so it is copied into the frame before a
+pending cleanup runs (`copiedBeforeCleanups`).
+`tests/550_return_before_defers_runtime.mlx` checks this for a struct, an array
+and a field returned in an error union, from nested blocks and for a `defer`
+that writes through a pointer, and for the value of a loop's `break`:
+`defer p.x = 50` before `return p` gave an `x` of 50.
+`tests/555_return_tuple_before_defers_runtime.mlx` checks the same for the
+structs and arrays inside a returned tuple, each of which is copied.
+
+**Integers at their own width.** A register holds an integer as its type names
+it, zero- or sign-extended, and memory holds the bytes of its `@sizeOf` and no
+others:
+
+- `tests/433_narrow_integers_runtime.mlx`: a `u8`, `i8`, `u16`, `i16` or `u32`
+  is canonical again after a left shift, `~`, a wrapping `+%` or `*%` and an
+  `@intCast` that narrows or changes the sign. A comparison or a widening that
+  follows would otherwise see the high bits of the 64-bit operation.
+- `tests/548_int_from_enum_signed_runtime.mlx`: `@intFromEnum` is a number of
+  the enum's tag type in the lowering as in sema (`expressionType`), for a
+  member, a local, a parameter and a field. As a `usize`, the -2 of an
+  `enum(i8)` was greater than 0.
+- `tests/553_odd_width_integer_memory_runtime.mlx`: an integer of 3, 5, 6 or 7
+  bytes (`i24`, `i40`, `i48`, `i56`) is read and written as those bytes, in a
+  module's variable, a field, an element, through a pointer and in an optional
+  (`storageWidth`). As a whole word, a negative global read as positive and a
+  store wrote over the next field.
+- `tests/556_wide_odd_size_memory_runtime.mlx`: the same for the top word of an
+  integer wider than 64 bits whose size is no whole number of words, an `i72`
+  of 9 bytes or a `u96` of 12 (`wideTopWidth`).
+
+`tests/437_atomic_optional_pointer_runtime.mlx` holds that the atomic builtins
+take an optional pointer (`?*T`, `?[*]T`) as the pointer's one word with null
+as its zero: a load, a store and an exchange. C++'s `std::atomic<T *>` is
+translated to that.
 
 ## x86_64 backend (`backend/x86_64/codegen.mlx`, `codegen/emitter.mlx`)
 
@@ -1123,6 +1338,23 @@ loop runs its 2,000,000 passes in about 10&nbsp;MB. What does leave the
 function, a value stored into a global or one an older pass's pointer still
 reads, keeps going to the arena.
 
+**Returned addresses into the frame** (`ir/frame_returns.mlx`). Right after
+the lowering, before the inliner and `ir/escape.mlx` move anything, a walk
+follows each returned value back to the storage it leads to: a local's slot,
+a parameter's, or a frame region (a `const`'s copy, what a `for` gives). What
+the function gives back must not lie there; it is `MLX-E6011`, in every
+program (`tests/threads/e6011_frame_returned.mlx`). An address may lead to
+several places (a structure an `if` gives is one of two, by its address):
+what is read, copied or written there counts for each. A callee's summary
+names the words of a parameter and of a result one by one (a tuple, an
+optional, an error union), so an address beside a struct is not taken for the
+struct's. A function is read again when one it calls hands back more, until
+none does, however long the chain of calls is. An offset into a storage is a
+number, or, for an element whose number is not known, every so many bytes from
+one place to the end of the table that the storage's type has there. The walk reads the
+results the lowering made by itself as well, so a copy it forgot to take out
+of the frame shows up as the same error instead of as a wrong value.
+
 **Locals in callee-saved registers** (`ir/registers.mlx`). A local's
 8-byte slot that is used only as the address of whole-word loads and
 stores (never handed on, stored, compared or offset) is a variable the
@@ -1216,7 +1448,7 @@ before, three words came back and a fourth was lost
 
 `object/elf64.mlx`'s `buildExecutable` writes a complete `ET_EXEC` ELF64
 file by hand: ELF header, one or two `PT_LOAD` program headers (text,
-optionally read-only data), and section headers, all through raw
+optionally the writable data area), and section headers, all through raw
 `elf.writeU16`/`writeU32`/`writeU64` byte-offset writes into a manually
 allocated buffer — no object-file library or external linker is invoked
 anywhere in this path. `LOAD_VADDR = 4194304` (`0x400000`) and
@@ -1225,6 +1457,37 @@ a static, non-PIE executable layout. This is the pipeline's stage 11
 (`ObjectWriter`) and stage 12 (`IntegratedLink`) collapsed into one
 self-contained function, consistent with the spec's `IntegratedLink` stage
 existing at all — there is no separate `ld` invocation.
+
+### Globals that start zero
+
+A program's globals whose initial bytes are all zero take no room in its file:
+the writable segment's memory size goes past its file size, and a `.bss`
+section names the part that is in memory only
+([Formats, Globals](../reference/formats.md#globals)). The static writer and
+the dynamic one (`object/elf64_dynamic.mlx`) lay it out each for itself, so one
+set of globals and checks, `tests/support/zero_data.mlx`, is built both ways:
+
+- `tests/512_zero_data_runtime.mlx` names a C function and is therefore a
+  dynamically linked program;
+- `tests/support/zero_data_static.mlx` is the same program as a static one.
+  `tools/ensure_compiler.sh` runs it too, to tell a compiler that still writes
+  every global's bytes into the file.
+
+The globals are undefined and zero ones of many shapes, a 4 MiB array and
+vectors aligned to 16 among them, beside others that have a value (`-0.0`, a
+struct partly zero, an optional holding 0). The program reads its own file: it
+is smaller than the array, each zero global lies in `.bss` and each other one
+in `.data`, and `.bss` starts at the alignment it states. In memory every zero
+byte reads zero at the start, and writing over all of them changes none of the
+others, so none overlap.
+
+What the host cannot run is judged by its headers.
+`tests/support/zero_data_headers.mlx` reads an image and checks its section
+names, the place of `.bss` in the segment and the section each data symbol
+names. `tests/run_std_modules.sh` gives it the two programs built for brixOS, a
+versioned plugin, and `tests/support/zero_data_freestanding.mlx`, a program of
+a kernel's shape, which has to have no `.bss` at all: brix-image copies a
+kernel's file bytes as they are, so every global of it stays in the file.
 
 ## Relocatable objects, archives and the linker (`object/relocatable.mlx`, `object/archive.mlx`, `object/link.mlx`)
 
@@ -1238,23 +1501,38 @@ undefined) and its relocations (the x86_64 ABI's `R_X86_64_64`, `PC32`,
 `PLT32` and the `GOTPCREL` family), writes the standard ELF64 `ET_REL`
 file from them and reads one back, gcc's included (the allocated
 sections kept by kind, `.eh_frame` and the notes dropped, a common
-symbol given zero data of its own). `archive.mlx` reads and writes `ar`
+symbol given zero data of its own; data without the write flag is
+`.rodata`). An object may be divided into parts: every function,
+variable, table and literal is one, with a symbol that has its size, and
+in `st_other` its alignment and whether an equal one may take its place;
+no reference leaves a part but by another part's symbol, and the section
+`.mlx_parts` (not loaded) says so and names the parts that stay whoever
+refers to them. `archive.mlx` reads and writes `ar`
 archives as GNU ar makes them, long names through the `//` member;
 `compiler/cc/ar.mlx` is `mlx-ar` on top of it.
 
 `link.mlx` takes objects and archives (a member is included once a
 symbol it defines is needed, until nothing more is), resolves the global
 symbols (a strong definition over a weak one, two strong ones an
-error), and places everything: `_start` first, then every object's code
-(16-byte aligned), the data sections as entries of the data area. A
-relative reference to a function or variable of the program is patched
+error), finds the parts the program needs (`link_parts.mlx`) and places
+them: `_start` first, then every object's code, the data nobody writes
+(`.rodata`, literals) in a segment that is only read, the rest in the data
+area. What refers to a part and so keeps it begins at `main`, the init
+and exit functions, the parts an object says stay and every object that
+is not divided, whose sections are a part each; one of several weak
+definitions is taken, and what only the others refer to is left out with
+them; equal literals are placed once. The parts keep the order of the
+objects and of their places in them. A relative reference to a function or variable of the program is patched
 to its distance; one to a name no object defines is an import: a call
 goes to a stub (`jmp [rip + GOT slot]`) and a `lea` of its address
 becomes a `mov` from the slot; a GOT-relative reference to a name of the
 program reads a word of the data area. The addresses held by data
-(`R_X86_64_64`) and those words are written at start by `__mlxcc_init`,
-which the linker generates and which then calls the objects'
-`.init_array` functions; `_start` calls it before `main(argc, argv,
+(`R_X86_64_64`) and those words are in the file, for the program is at a
+fixed address: the pages of its tables stay the file's, shared and given
+back like any other. Those of imports are written at start by
+`__mlxcc_init` (a table that holds one is in the data for that), which
+the linker generates and which then calls the objects' `.init_array`
+functions; `_start` calls it before `main(argc, argv,
 envp)` and exits with main's result. The program is then
 `elf64_dynamic`'s, with the libraries and the interpreter the caller
 names.
@@ -1271,9 +1549,13 @@ The linker holds neither its input nor its output in memory (Voyager's:
 - `link.mlx` goes through the objects once for each thing that must be
   known before the next can be: names, placement, definitions,
   relocations (imports, stubs, GOT words), then the image, an object's
-  code relocated in the buffer it is written from.
+  code and data relocated in the buffer they are written from.
+- `link_parts.mlx` looks through a divided object's parts when it is
+  their turn, all that wait in one object at once. A part is 16 bytes in
+  memory, a symbol of such an object 4 (the number of its part).
 - `link_tables.mlx` writes `.symtab`, `.strtab` and `.mlx_lines` from the
-  objects' own records, in a pass more.
+  objects' own records, in a pass more. (`.mlx_tasks` is mlx4's own
+  executables': an object says nothing of its block literals yet.)
 - `link_output.mlx` writes the file, in order through one buffer, to
   `PATH.mlx-new`, renamed over `PATH` when it is whole: a link that fails, is
   killed or finds the disk full leaves the program before it, never part
@@ -1294,6 +1576,39 @@ wrong with it by then); one cut short in place ends the link with SIGBUS
 and a crash report that names it. None leaves a program. An archive that
 was cut short before is refused too: what its lost members defined would
 be taken for imports. So is a section aligned to more than 1 GiB.
+
+Whether an object divided into parts is what `relocatable.mlx` says one is,
+`parts_check.mlx` tells (`parts_check OBJECT.o...`): every byte, label and
+reference in a part, no two parts at one place, no reference by a section or
+past the part it names. `tools/check_cc.sh` and `tools/check_cpp.sh` hold the
+object of every test program of mlx-cc to it;
+`tests/928_object_parts_runtime.mlx` writes a sound object, reads it back with
+the sizes, alignments and literals it had, and gives the check one with each
+mistake.
+
+`relocatable.read`, the object model's own reader, refuses an object whose
+numbers no program has: a size, a place or a distance of more than 2^40 bytes,
+an alignment that is no power of two or more than 2^30.
+`tests/795_linker_damaged_object_runtime.mlx` writes a small sound object,
+which it accepts, and changes one field at a time (a section's or a common
+symbol's size or alignment, a symbol's place in its section, the addend of a
+32-bit relocation) to values like 2^63 and 2^64 - 1; each is refused. Taken as
+it came, an alignment of 2^64 - 1 made a loop that did not end, and other
+values gave wrapped offsets. The linker reads its inputs through
+`link_input.read` instead, which this test does not call: that one checks that
+a section's contents lie within the file and that an alignment is at most
+1 GiB.
+
+`mlx-ld --print-gc-sections` says how many parts a program goes without
+(copies of a definition it has, what nobody refers to, equal literals),
+of how many bytes, and names the largest; `--why-live=NAME` what refers
+to a part, what refers to that, back to where it begins;
+`--no-gc-sections` links everything, to compare.
+`tests/927_linker_parts_runtime.mlx` links two divided objects
+made in the test and runs the program: what is there and what is not, the
+addresses in the file, the literals, the symbol and line tables, the
+reports, the same as a unit, and objects refused whose parts overlap, go
+past their section or refer to no part.
 
 The encoder gives the linker `restart` (its own code, half a million
 instructions for a large program, comes in pieces) and `appendBytes`
@@ -1399,6 +1714,21 @@ counterpart in `compiler/selfhost/` at this time. This repository's own
 architecture doc for `mlx0` is a good place to go for Zig-level detail; this
 page does not duplicate it.
 
+The compiler's own sources must stay within what `mlx0` compiles.
+`tools/check_bootstrap.sh` builds the chain from it and, before that, compiles
+and runs small programs with `mlx0` alone, `tests/mlx0/*.mlx` and these:
+
+- `tests/support/bootstrap_slice_runtime.mlx`: a slice variable takes the
+  length of what is assigned to it, in a branch, in a loop and through a
+  pointer to it;
+- `tests/support/bootstrap_constants_runtime.mlx`: the constants of a struct in
+  another module (`tests/support/bootstrap_constants_defs.mlx`) are read by
+  the type's name, one computed from another and both inside the struct's own
+  function;
+- `tests/support/bootstrap_pointer_runtime.mlx`: arithmetic on a many-item
+  pointer steps by whole elements, `p + n`, `p - n`, `p += n` and `p -= n`,
+  with a negative offset too.
+
 ## Runtime test fixtures
 
 The tests below are not unit tests of isolated functions — each one drives
@@ -1435,14 +1765,21 @@ representative few, read in full above or below:
   evaluated at compile time is now rejected by `sema.analyzeDeclarations`
   rather than silently dropped.
 
-`tests/234_slice_var_reassign_bootstrap_bug.mlx` is deliberately different:
-it records a known bootstrap code-generation bug rather than a currently
-passing conformance case. A slice-typed `var` initialized from `""` and then
-reassigned to a non-empty pointer-derived slice retains a stale zero length;
-the fixture therefore exits `1` under the current `mlx0`/`mlx1`, while exit
-`13` is the expected result once the lowering bug is fixed. The self-hosted
-driver avoids that pattern when carrying diagnostic paths, so the known bug
-does not block compiler self-hosting.
+`tests/234_slice_var_reassign_bootstrap_bug.mlx` is different: it is a
+regression test for a code-generation bug of the bootstrap compiler. A
+slice-typed `var` initialized from `""` and then reassigned to a non-empty
+pointer-derived slice kept a stale zero length, and the program exited `1`.
+`tools/check_bootstrap.sh` requires `mlx0` to compile it to a program that
+exits `13`.
+
+One fixture is about the runtime foundation the compiler is built on
+(`std/bootstrap/`) rather than the compiler:
+
+- **`tests/450_mem_block_moves_runtime.mlx`** — `copy` and `set` of
+  `std/bootstrap/mem.mlx`, which move blocks and words where they can, give
+  exactly what a loop over the bytes gives: at the lengths where one of their
+  loops hands over to the next, at sixteen alignments, with nothing written
+  outside the range, and for copies whose ends overlap in either direction.
 
 The rest of the family, by name and what they exercise (inferred from their
 imports and test number, following the same low-numbered/single-feature
@@ -1455,7 +1792,7 @@ convention the guide's `tests/` citations use):
 | `146_selfhost_parser_runtime.mlx` | `parser.mlx` end-to-end parsing into the `ast/store.mlx` node store |
 | `148_selfhost_types_runtime.mlx` | `types.mlx` type interning/layout |
 | `149_selfhost_type_resolution_runtime.mlx` | resolving syntax type expressions to interned `Type`s |
-| `150_selfhost_symbols_runtime.mlx` | `symbols.mlx` scope/symbol table construction |
+| `150_selfhost_symbols_runtime.mlx` | `symbols.mlx` scope/symbol table construction; a symbol keeps its address while more are made |
 | `152_selfhost_function_flow_sema_runtime.mlx` | `sema/functions.mlx` + `sema/control_flow.mlx` body analysis |
 | `153_selfhost_builtins_runtime.mlx` | `sema/builtins/` registry arity/result typing |
 | `154_selfhost_move_sema_runtime.mlx` | move/ownership state transitions in `sema/symbols/symbol.mlx` |
@@ -1466,6 +1803,15 @@ convention the guide's `tests/` citations use):
 | `281_arena_capacity_runtime.mlx` | the aggregate arena holds more than 256 MiB of values (1 GiB of address space, `MAP_NORESERVE`): 320 MiB of 4 KiB locals fit; the compiler needs this for the largest programs |
 | `282_match_result_width_runtime.mlx` | a match's arms store its value at the match's width (as `if` expressions do): a u32 arm next to literal arms used to fill half the slot the result is loaded from |
 | `293_signed_result_runtime.mlx` | a narrow signed value an `if` or `match` made (or a `for` took from an array) is loaded sign-extended like any other: the result slot was loaded as an unsigned word, so a function returning a negative i32 from an `if` gave its caller a large positive number |
+| `980_optional_struct_values_runtime.mlx` | an optional of a struct, a union or an array passed on by value from memory stays null where it is null: the address read there was taken for a payload that is there, so `has(holder.axis)` was true of a null; and a value becomes an optional inside a tuple, an error union and a branch |
+| `981_tuple_and_error_union_places_runtime.mlx` | a tuple and an error union in memory have one layout, the type store's (`elementOffset`, `errorPayloadOffset`): the size of a tuple of narrow elements was counted from their bits and its words were written eight bytes apart, over the field after it; an error union as a field had the size of a word. A place of such a type is written through `storeComponent` and read through `loadComponent`, each word at its `wordPlace` |
+| `982_assignment_keeps_the_place_runtime.mlx` | `v = other` of a local struct, array, union or optional whose storage may have been pointed into (`pointedInto`) copies into that storage: the local was given the new value's storage, and `const p = &v` before it went on seeing the old one. `undefined` handed on as an argument is a place, no address 0 |
+| `983_errdefer_runtime.mlx` | an `errdefer` runs when an error leaves its block for the caller, through `try`, `return` of an error and `return` of a union that holds one, in its turn among the `defer`s and automatic drops, in functions, block literals and tasks (it was parsed, checked and never lowered) |
+| `985_returned_addresses_runtime.mlx` | a struct a `for` gives is a copy in the loop's frame region; a tuple or an error union that took it back from the function held the region's address, and the caller read a frame that was gone. The capture counts as frame storage now (`Binding.frameStorage`), as a `const`'s copy does, so `returnedValue` copies it out |
+| `986_returned_parts_of_locals_runtime.mlx` | a tuple or an error union whose address the module takes (`Binding.inMemory`) has its structs in its own block of the frame, a parameter's and a `var`'s too: it counts as frame storage, as does what an address of the function leads to while something points into the frame (`frameIsPointedInto`); a returned `pair.1[1..]` is rebased onto a copy of the array, where the tuple's words were copied as if they were it; an address of the caller's read out of a table by a number that is not known, in a structure that holds the frame's too (`tables`), was refused |
+| `987_error_unions_in_tuples_runtime.mlx` | a value or an error given for an element of a tuple that is an error union gets its tag there (`sameWords`, `asErrorUnion`): `f((5, 3))` for an `(E!u8, u8)` had two words for three, so the 5 was the error, the 3 the payload, and the second element whatever followed |
+| `988_loop_values_of_words_runtime.mlx` | a loop's value of three words or more: the words after the second lay in a place that the first `break` made, so another `break` stored them through an address nobody had worked out (`ResultPlace.apart`) |
+| `989_replaced_through_addresses_runtime.mlx` | what is read of a variable that was replaced as a whole while something points at it (`v = other`, `p.* = other`): forwarding took the `mem_copy` for the first write of its storage and gave a field the value it had before (`copiesIntoFreshStorage`) |
 | `182_selfhost_atomic_encoder_runtime.mlx` | `backend/x86_64/encoder.mlx` atomic instruction encoding |
 | `194_selfhost_lir_copy_propagation_runtime.mlx` | `ir/optimize.mlx`'s copy-propagation pass specifically |
 | `195_selfhost_encoder_rax_cache_runtime.mlx` | the backend's `rax`-caching optimization (see `cachedRaxLoads` metric in `driver/pipeline.mlx`) |

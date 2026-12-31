@@ -111,6 +111,7 @@ pub const THREAD_EVENT: usize = NATIVE_BASE + 100
 pub const THREAD_ALERT: usize = NATIVE_BASE + 101
 pub const PROCESS_GROUP: usize = NATIVE_BASE + 110
 pub const CHANNEL_PEER_INFO: usize = NATIVE_BASE + 111
+pub const NODE_MAP_AT: usize = NATIVE_BASE + 112
 
 // A read or write without a position (streams, the session).
 pub const STREAM: usize = 0xFFFFFFFFFFFFFFFF
@@ -574,10 +575,17 @@ pub fn spawn(program: Handle, start: *const Start, handles: []const u32) -> isiz
 // point looks, so that it registers its own segment).
 pub var branched: ?fn() -> void = null
 
+// Around a branch, in a program with threads (std.thread sets it with the
+// first; linux/process.mlx's `forking` says why and when).
+pub var branching: ?fn(moment: u32) -> void = null
+
 pub fn branch() -> isize {
+    const around = unsafe { branching }
+    if around != null { around.?(0) }
     const result = unsafe { call1(PROCESS_BRANCH, 0) }
+    if around != null { around.?(if result == 0 { 2 } else { 1 }) }
     if result == 0 {
-        const hook = branched
+        const hook = unsafe { branched }
         if hook != null { hook.?() }
     }
     return result
@@ -787,7 +795,7 @@ pub const KernelCounters = struct {
     // native/system.mlx's COUNTERS_AT, which is held to the same number.
     // Words do not move.)
     pub const AT: usize = 273
-    pub const WORDS: usize = 37
+    pub const WORDS: usize = 50
 
     // The cycles the processors spent in user mode (all of them summed;
     // each stretch from a return to user mode to the next entry of the
@@ -852,10 +860,13 @@ pub const KernelCounters = struct {
     // now): its slots and the threads in them; the threads that are
     // ready and wait for a processor (the ready queue); the waits the
     // scheduler asks again when something may have changed for them
-    // (polled), and those it asks at every look (restless: a timer's
-    // handle, a graphics card's fence); the waits with a deadline; the
-    // threads that wait on words of memory, which the scheduler never
-    // looks at.
+    // (polled: a terminal, the keyboard, the mouse, poll, a wait that
+    // names a node's or a group's handle), and those it asks at every
+    // look (restless: a graphics card's fence); the waits with a
+    // deadline or for a timer; the threads that wait on words of memory.
+    // It never looks at a thread that waits on a word, nor at one that
+    // waits for a pipe, a channel, a socket, a process or a thread: the
+    // change of what it waits for readies it.
     threadSlots: usize
     threads: usize
     readyThreads: usize
@@ -871,6 +882,48 @@ pub const KernelCounters = struct {
     // 16 bits, and below them the slot and one it was found at. Never
     // other than 0 in a kernel that is right: its tests read it.
     tableAudit: usize
+    // The calls on words of memory (memory_wait, memory_wake,
+    // memory_requeue, thread_yield): the cycles the kernel lock was held
+    // for them and how many times, by those that could not be made without
+    // it (a page to be made first, a wait that lends its priority or takes
+    // an alert, an event to be given), which `calls` does not count; and
+    // how many were made without it. `quietCalls` is nearly all of them on
+    // a system that is well, however many threads take and give locks.
+    wordCycles: usize
+    words: usize
+    quietCalls: usize
+    // The translations processors keep of spaces they left, under a tag
+    // for each (the settings' translation-tags; 0 all four without it):
+    // how many processors keep them now; the marks changes set on the
+    // tags of other processors; the loads of a space that dropped what a
+    // marked tag kept; and those that dropped nothing.
+    tagProcessors: usize
+    tagMarks: usize
+    tagDrops: usize
+    tagLoads: usize
+    // The interrupts of flushChanges sent to all the other processors by
+    // one command (where more than half of them are asked).
+    flushWide: usize
+    // The page faults a processor made without the kernel lock (a
+    // program's first touch of a page of its anonymous memory: a
+    // mapping, the break, the stack): those that made pages; those that
+    // found the page there, made by another processor meanwhile; those
+    // that began so and were made with the lock after all (a call was
+    // changing the memory, or a frame was not to be had); and the cycles of
+    // the first two, from the entry to the way back. `faults` and
+    // `faultCycles` above are the holds of the lock for a fault: the
+    // faults that went this way are in neither. system_info's page
+    // faults count the first two and those made with the lock.
+    quietFaults: usize
+    quietFaultsThere: usize
+    quietFaultsAway: usize
+    quietFaultCycles: usize
+    // Of quietFaultsAway: the faults that found the memory claimed by
+    // the kernel's holder (a call of another thread that changes it was
+    // under way). The rest found a page that is not anonymous memory's
+    // first touch (a file's, a memory object's, one an unmap still
+    // holds), or no frame at hand.
+    quietFaultsClaimed: usize
 }
 
 // The kernel's counters into `into` (0 where the kernel has none: an
@@ -970,13 +1023,40 @@ pub const ProcessRecord = struct {
     user: u32
     // ProcessState.*
     state: u32
-    // The processor time it used (nanoseconds) and the memory it holds
-    // (bytes).
+    // The processor time it used (nanoseconds, with what it waited for
+    // the kernel) and the memory it holds (bytes: the pages of its own).
     cpuTime: u64
     memory: u64
     // Its program's name, NUL-padded.
     name: [32]u8
+    // What it maps that is not its own (bytes): files' pages (its
+    // program, the shared objects), there once however many programs map
+    // them; memory objects' (a window's picture); a device's (the
+    // framebuffer), which is no memory.
+    fileMemory: u64
+    objectMemory: u64
+    deviceMemory: u64
+    // Of cpuTime (nanoseconds): in user mode, and waiting for the kernel
+    // while another processor had it. The rest is the kernel's work for
+    // the process.
+    userTime: u64
+    kernelWaitTime: u64
+    threads: u32
+    reserved: u32
+    reserved2: [2]u64
+
+    // The kernel's own work for it, of cpuTime (0 where the figures, read
+    // while it runs, do not fit by a hair).
+    pub fn kernelTime(self: *const Self) -> u64 {
+        const other = self.*.userTime + self.*.kernelWaitTime
+        return if self.*.cpuTime > other { self.*.cpuTime - other } else { 0 }
+    }
 }
+
+// How many bytes of the record a program knows, in the upper half of the
+// last word of process_list and process_self: the kernel writes that
+// many, zeros for what it does not know itself.
+const RECORD_SIZE_ABOVE: usize = @sizeOf(ProcessRecord) << 32
 
 pub const ProcessState = struct {
     pub const READY: u32 = 1
@@ -986,7 +1066,7 @@ pub const ProcessState = struct {
     pub const ENDED: u32 = 5
 }
 
-pub fn processList(into: [*]ProcessRecord, capacity: usize) -> isize { return unsafe { call2(PROCESS_LIST, @intFromPtr(into), capacity) } }
+pub fn processList(into: [*]ProcessRecord, capacity: usize) -> isize { return unsafe { call2(PROCESS_LIST, @intFromPtr(into), capacity | RECORD_SIZE_ABOVE) } }
 
 // The most processes there can be (the kernel's table: 16, one for every
 // 4 MiB of memory up to 240, and 2 for each processor beyond the first of
@@ -1002,7 +1082,7 @@ pub fn processOpen(pid: u32) -> isize { return unsafe { call1(PROCESS_OPEN, @int
 // parent's, its user, its program's name), and its program's path into
 // `path` (NUL-terminated; empty: not wanted): the path's length, 0 when
 // it does not fit.
-pub fn processSelf(into: *ProcessRecord, path: []u8) -> isize { return unsafe { call3(PROCESS_SELF, @intFromPtr(into), @intFromPtr(path.pointer), path.length) } }
+pub fn processSelf(into: *ProcessRecord, path: []u8) -> isize { return unsafe { call3(PROCESS_SELF, @intFromPtr(into), @intFromPtr(path.pointer), path.length | RECORD_SIZE_ABOVE) } }
 
 // node_set: one thing of a node (what: NodeSet's): its mode, its size,
 // its modification or access time (nanoseconds since 1970; NOW: now).
@@ -1041,11 +1121,22 @@ pub const Launch = struct {
 }
 pub fn launch(program: Handle, start: *const Start, handles: []const u32, flags: usize, directory: Handle) -> isize { return unsafe { call6(PROCESS_LAUNCH, @intCast(usize, program), @intFromPtr(start), @intFromPtr(handles.pointer), handles.length, flags, @intCast(usize, directory)) } }
 
-// random_fill: bytes of the kernel's generator into `into`: how many.
+// random_fill: bytes of the kernel's generator into all of `into`: how
+// many (its length), or a status below 0. One call gives 4096 at most,
+// so that a long request does not hold up the other processors; this
+// asks until all are there.
 // They are fit for secrets when the generator is keyed from the
 // processor's own source of random numbers (systemInfo's randomFit says
 // so); on a processor without one they come from the clock alone.
-pub fn randomFill(into: []u8) -> isize { return unsafe { call2(RANDOM_FILL, @intFromPtr(into.pointer), into.length) } }
+pub fn randomFill(into: []u8) -> isize {
+    var done: usize = 0
+    while done < into.length {
+        const got = unsafe { call2(RANDOM_FILL, @intFromPtr(into.pointer) + done, into.length - done) }
+        if got <= 0 { return got }
+        done += @bitCast(usize, got)
+    }
+    return @bitCast(isize, done)
+}
 
 // system_note: a line of the program's for the kernel's log, which is
 // what is read of a boot (and what leaves a machine whose screen stays
@@ -1085,10 +1176,10 @@ pub const Graphics = struct {
 }
 pub fn graphics(what: usize) -> isize { return unsafe { call1(SYSTEM_GRAPHICS, what) } }
 
-// system_graphics' what 2 to 12: the mode of the graphics card's engine
+// system_graphics' what 2 to 13: the mode of the graphics card's engine
 // clock chosen while the system runs (GRAPHICS_CLOCK_BOOT, _TOP, _AUTO:
 // 0 or a status) and what the clock is now (GRAPHICS_CLOCK_SHOW: a record
-// of GRAPHICS_CLOCK_RECORD bytes into `into`, 25 words of 32 bits; the
+// of GRAPHICS_CLOCK_RECORD bytes into `into`, 28 words of 32 bits; the
 // bytes written). For the first process and a process of user 0.
 pub const GRAPHICS_CLOCK_SHOW: usize = 2
 pub const GRAPHICS_CLOCK_BOOT: usize = 3
@@ -1102,21 +1193,22 @@ pub const GRAPHICS_FAN_FIRMWARE: usize = 7
 // and the timings the ROM's own table gives for them, written into the
 // kernel's log; nothing of the card is changed. 0 or a status.)
 pub const GRAPHICS_MEMORY_SHOW: usize = 8
-// (What 9: the controller's side of a switch of the memory clock put in
-// place, its memory levels and the display's vertical blank told to it;
-// what 10: that taken back. The kernel does not switch the memory clock.
-// 0 or a status.)
+// (What 9: the memory clock switched to the highest level of the card's
+// own table, read back, and the picture looked at; the kernel takes it
+// back by itself 30 seconds later unless what 13 came: it stays. What 10:
+// back to the clock the firmware left. 0 or a status.)
 pub const GRAPHICS_MEMORY_TOP: usize = 9
 pub const GRAPHICS_MEMORY_BOOT: usize = 10
+pub const GRAPHICS_MEMORY_KEEP: usize = 13
 // (What 11 and 12: how the kernel orders the programs' submits on the
 // card while the display's process works on it: one submit of the other
 // processes at a time, or several of them in flight while the card's time
 // they are taken to run stays within a budget, which is a boot's order
-// and the record's last word, in microseconds. Nothing of the card is
+// and the record's word 24, in microseconds. Nothing of the card is
 // changed. 0 or a status.)
 pub const GRAPHICS_ORDER_ONE: usize = 11
 pub const GRAPHICS_ORDER_BUDGET: usize = 12
-pub const GRAPHICS_CLOCK_RECORD: usize = 100
+pub const GRAPHICS_CLOCK_RECORD: usize = 112
 
 pub fn graphicsClock(what: usize, into: []u8) -> isize { return unsafe { call3(SYSTEM_GRAPHICS, what, @intFromPtr(into.pointer), into.length) } }
 
@@ -1202,8 +1294,15 @@ pub fn listen(directory: Handle, path: []const u8, mode: usize) -> isize { retur
 
 // node_map: a file's bytes from `offset` (a page's start) mapped as the
 // program's own (its pages shared with the file until written: a private
-// view); the address.
+// view); the address. Each page is there when it is first touched, with
+// what the file holds then.
 pub fn mapNode(file: Handle, offset: usize, size: usize) -> isize { return unsafe { call3(NODE_MAP, @intCast(usize, file), offset, size) } }
+
+// node_map_at: the same at `address` (a page's start): with `flags`
+// MemoryMap.FIXED in the place of what the program has mapped there, with
+// MemoryMap.KEEP too Status.exists when anything is. (Status.unsupported
+// from a kernel without the call.)
+pub fn mapNodeAt(file: Handle, offset: usize, size: usize, address: usize, flags: usize) -> isize { return unsafe { call5(NODE_MAP_AT, @intCast(usize, file), offset, size, address, flags) } }
 
 // ---- sockets (spec <Calls> 39 to 46) ----
 
@@ -1374,6 +1473,88 @@ pub fn networkLink(index: usize, into: *NetworkLink) -> isize {
     into.*.sent = recordWord(bytes, 56, 8)
     into.*.leaseLeft = @intCast(u32, recordWord(bytes, 64, 4))
     into.*.leaseTime = @intCast(u32, recordWord(bytes, 68, 4))
+    return 0
+}
+
+// ---- the sound outputs (spec <Sound>) ----
+
+// What a sound output is (SoundRecord.kind).
+pub const SOUND_NONE: u32 = 0
+pub const SOUND_USB: u32 = 1
+pub const SOUND_HDMI: u32 = 2
+pub const SOUND_DISPLAYPORT: u32 = 3
+pub const SOUND_ANALOG: u32 = 4
+
+// A sound output as it is now, from the record a read of its node
+// /devices/sound/N gives (128 bytes; the fields are where the record has
+// them). A program that plays opens the node to write (one handle holds
+// an output: busy while another does), writes frames of the record's
+// format, `period` frames at a time when the handle's state says
+// WRITABLE, and reads here how many of them the device took.
+pub const SoundRecord = struct {
+    // 1.
+    version: u32
+    // SOUND_NONE (it plays to nobody), SOUND_USB, SOUND_HDMI,
+    // SOUND_DISPLAYPORT, SOUND_ANALOG.
+    kind: u32
+    // The format the device takes: frames a second, samples a frame, bits
+    // a sample (signed, whole bytes, the lowest first).
+    rate: u32
+    channels: u32
+    bits: u32
+    // Frames: what is written at a time, and what the kernel holds at the
+    // most.
+    period: u32
+    ring: u32
+    // The name's bytes.
+    nameLength: u32
+    // The holder's frames the device took since the output was held, and
+    // how often the output ran dry since the holder's first frames: one
+    // when the device comes for frames, finds too few and the output was
+    // not already dry, none again until frames were written; and one when
+    // the system did not serve the device in time and it played out what
+    // it had, though frames were there.
+    played: u64
+    underruns: u64
+    reserved: [16]u8
+    // What the settings show ("USB: ...", "HDMI: ...", "none").
+    name: [64]u8
+}
+
+// The record's bytes.
+const SOUND_RECORD: usize = 128
+
+// The record of the sound output `handle` is a handle of, into `into`: 0,
+// or a Status negated (peer_gone: its device went; invalid: fewer bytes
+// than a record came). The handle may be the one that plays or one opened
+// to read alone.
+pub fn soundRecord(handle: Handle, into: *SoundRecord) -> isize {
+    var record: [128]u8 = undefined
+    const got = read(handle, record[0..SOUND_RECORD], 0)
+    if got < 0 { return got }
+    if @bitCast(usize, got) < SOUND_RECORD { return -Status.invalid }
+    const bytes: [*]const u8 = &record
+    into.*.version = @intCast(u32, recordWord(bytes, 0, 4))
+    into.*.kind = @intCast(u32, recordWord(bytes, 4, 4))
+    into.*.rate = @intCast(u32, recordWord(bytes, 8, 4))
+    into.*.channels = @intCast(u32, recordWord(bytes, 12, 4))
+    into.*.bits = @intCast(u32, recordWord(bytes, 16, 4))
+    into.*.period = @intCast(u32, recordWord(bytes, 20, 4))
+    into.*.ring = @intCast(u32, recordWord(bytes, 24, 4))
+    const length = recordWord(bytes, 28, 4)
+    into.*.nameLength = @intCast(u32, if length > 64 { 64 } else { length })
+    into.*.played = @intCast(u64, recordWord(bytes, 32, 8))
+    into.*.underruns = @intCast(u64, recordWord(bytes, 40, 8))
+    var k: usize = 0
+    while k < 16 {
+        into.*.reserved[k] = record[48 + k]
+        k += 1
+    }
+    k = 0
+    while k < 64 {
+        into.*.name[k] = record[64 + k]
+        k += 1
+    }
     return 0
 }
 
@@ -1706,7 +1887,10 @@ pub const ThreadTimes = struct {
 // scheduler keeps them. `waiting` is the kind of wait a blocked thread
 // is in (WAIT_MEMORY: on the word at `waitingFor`; WAIT_HANDLES: on
 // handles, the first of them in `waitingFor`; WAIT_SLEEP: for a time;
-// other values: a wait of the compatibility layer), 0 while it waits
+// WAIT_CHUNK: for a part of a packed file of the boot archive that
+// another processor unpacks, which its access or call needs; WAIT_SOUND:
+// for room in a sound output, whose slot `waitingFor` is; other
+// values: a wait of the compatibility layer), 0 while it waits
 // for nothing. `allowed` is how many of the processors that run the
 // system it may run on, `firstAllowed` the lowest of them.
 pub const ThreadRecord = struct {
@@ -1724,6 +1908,8 @@ pub const ThreadRecord = struct {
     pub const WAIT_SLEEP: u8 = 11
     pub const WAIT_HANDLES: u8 = 12
     pub const WAIT_MEMORY: u8 = 14
+    pub const WAIT_CHUNK: u8 = 16
+    pub const WAIT_SOUND: u8 = 17
 
     id: u32
     pid: u32

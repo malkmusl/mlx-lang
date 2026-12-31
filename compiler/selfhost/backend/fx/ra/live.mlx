@@ -1,0 +1,378 @@
+// Liveness of the virtual registers per block (design 7.2, repaired by
+// 12.1 C2): the linear numbering of a machine function, the blocks'
+// predecessors, and live-in and live-out by the iterative backward
+// dataflow (the same code for reducible and irreducible graphs; a
+// virtual register may have several definitions).
+//
+// Numbering: every block's label and every instruction is one "thing"
+// in the linear order (MFunc.order); thing k has the positions 2k (what
+// the instruction reads) and 2k + 1 (what it writes). A block is
+// [blockFrom, blockTo): its label's position up to the next label's.
+//
+// Only the virtual registers that are seen in more than one block, or
+// read in a block before they are written there, take part in the
+// dataflow ("global"); the others live within one block.
+const ir = @import("../ir.mlx")
+const mir = @import("../mir.mlx")
+const insts = @import("../x86/insts.mlx")
+
+pub const BUILT: bool = true
+
+const NONE32: u32 = 0xFFFFFFFF
+// The live sets may take this many bytes; a function above goes to the
+// simple allocator.
+const SET_LIMIT: usize = 67108864
+
+pub const Live = struct {
+    m: *mir.MFunc
+    rows: [*]insts.Row
+    things: u32
+    // Per instruction: its position (even); per block: its range.
+    instPos: [*]u32
+    blockFrom: [*]u32
+    blockTo: [*]u32
+    // Per block: the position of its first branch (blockTo: none). What
+    // stands behind it is not reached on every way out of the block, so
+    // nothing is put there.
+    branchPos: [*]u32
+    // Per block: how many loops are round it (a block selection made for
+    // an edge: the lesser of its two ends).
+    depth: [*]u8
+    // Per thing: its instruction (NONE32: a label) and its block.
+    thingInst: [*]u32
+    thingBlock: [*]u32
+    // The predecessors of block b: preds[predStart[b] .. predStart[b + 1]).
+    predStart: [*]u32
+    preds: [*]u32
+    // Per virtual register: its number among the global ones or NONE32.
+    globalOf: [*]u32
+    globalVreg: [*]u32
+    globals: u32
+    // Bit sets over the global numbers, `words` words per block.
+    words: u32
+    liveIn: [*]u64
+    liveOut: [*]u64
+}
+
+pub fn u32s(s: *ir.Session, count: usize) -> [*]u32 {
+    var result: [*]u32 = undefined
+    unsafe { result = @ptrCast([*]u32, ir.alloc(s, (count + 1) * 4, 4)) }
+    return result
+}
+
+pub fn u64s(s: *ir.Session, count: usize) -> [*]u64 {
+    var result: [*]u64 = undefined
+    unsafe { result = @ptrCast([*]u64, ir.alloc(s, (count + 1) * 8, 8)) }
+    return result
+}
+
+pub fn u8s(s: *ir.Session, count: usize) -> [*]u8 {
+    return ir.alloc(s, count + 1, 1)
+}
+
+pub inline fn bit(set: [*]u64, index: u32) -> bool {
+    return (set[@intCast(usize, index >> 6)] >> @intCast(u6, index & 63)) & 1 != 0
+}
+
+pub inline fn setBit(set: [*]u64, index: u32) -> void {
+    set[@intCast(usize, index >> 6)] |= @intCast(u64, 1) << @intCast(u6, index & 63)
+}
+
+pub inline fn clearBit(set: [*]u64, index: u32) -> void {
+    set[@intCast(usize, index >> 6)] &= ~(@intCast(u64, 1) << @intCast(u6, index & 63))
+}
+
+// What instruction i destroys beside its operands: the general
+// registers (a mask over 0-15) and the float registers (over 16-31, as
+// a mask over 0-15).
+pub fn clobbersGp(l: *const Live, i: u32) -> u32 {
+    const m = l.*.m
+    var mask = l.*.rows[m.*.insts[i].op].clobbers & 0xFFFF
+    if m.*.clobberCount != 0 {
+        const at = m.*.clobberOf[i]
+        if at != NONE32 { mask |= m.*.clobbers[at] & 0xFFFF }
+    }
+    return mask
+}
+
+pub fn clobbersXmm(l: *const Live, i: u32) -> u32 {
+    const m = l.*.m
+    var mask: u32 = 0
+    if l.*.rows[m.*.insts[i].op].clobbers & insts.CLOBBERS_XMM != 0 { mask = 0xFFFF }
+    if m.*.clobberCount != 0 {
+        const at = m.*.clobberOf[i]
+        if at != NONE32 { mask |= m.*.clobbers[at + 1] & 0xFFFF }
+    }
+    return mask
+}
+
+// The register a K_PHYS operand names.
+pub inline fn physOf(word: u64) -> u32 {
+    const payload = mir.payloadOf(word)
+    if payload != 0 { return payload & 31 }
+    return @intCast(u32, mir.fixedOf(word)) & 31
+}
+
+// Whether a K_REG operand is read, written (a temporary counts as
+// neither: it lives within its instruction).
+pub inline fn reads(word: u64) -> bool {
+    if mir.isTemp(word) { return false }
+    const role = mir.roleOf(word)
+    return role != mir.ROLE_DEF
+}
+
+pub inline fn writes(word: u64) -> bool {
+    if mir.isTemp(word) { return false }
+    const role = mir.roleOf(word)
+    return role == mir.ROLE_DEF || role == mir.ROLE_USE_DEF
+}
+
+// The operand a C_REUSE definition's register is the same as: the
+// first other one that is read (NONE32: none).
+pub fn reusedInput(m: *mir.MFunc, i: u32, def: u32) -> u32 {
+    const inst = &m.*.insts[i]
+    var n: u32 = 0
+    while n < @intCast(u32, inst.*.count) {
+        const word = m.*.operands[inst.*.first + n]
+        if n != def && mir.kindOf(word) == mir.K_REG && reads(word) { return n }
+        n += 1
+    }
+    return NONE32
+}
+
+// The C_REUSE definition of instruction i (NONE32: none).
+pub fn reuseDef(m: *mir.MFunc, i: u32) -> u32 {
+    const inst = &m.*.insts[i]
+    var n: u32 = 0
+    while n < @intCast(u32, inst.*.count) {
+        const word = m.*.operands[inst.*.first + n]
+        if mir.kindOf(word) == mir.K_REG && mir.constraintOf(word) == mir.C_REUSE && mir.roleOf(word) == mir.ROLE_DEF && !mir.isTemp(word) { return n }
+        n += 1
+    }
+    return NONE32
+}
+
+// The numbering and the predecessors.
+fn number(l: *Live, s: *ir.Session) -> void {
+    const m = l.*.m
+    const blocks = m.*.blockCount
+    l.*.instPos = u32s(s, @intCast(usize, m.*.instCount))
+    l.*.blockFrom = u32s(s, @intCast(usize, blocks))
+    l.*.blockTo = u32s(s, @intCast(usize, blocks))
+    l.*.branchPos = u32s(s, @intCast(usize, blocks))
+    l.*.things = m.*.instCount + blocks
+    l.*.thingInst = u32s(s, @intCast(usize, l.*.things))
+    l.*.thingBlock = u32s(s, @intCast(usize, l.*.things))
+    var thing: u32 = 0
+    var k: u32 = 0
+    while k < blocks {
+        const b = m.*.order[k]
+        l.*.blockFrom[b] = thing * 2
+        l.*.thingInst[thing] = NONE32
+        l.*.thingBlock[thing] = b
+        thing += 1
+        var i = m.*.blocks[b].first
+        const end = i + m.*.blocks[b].count
+        var branch: u32 = NONE32
+        while i < end {
+            l.*.instPos[i] = thing * 2
+            l.*.thingInst[thing] = i
+            l.*.thingBlock[thing] = b
+            if branch == NONE32 && l.*.rows[m.*.insts[i].op].flags & insts.IS_BRANCH != 0 { branch = thing * 2 }
+            thing += 1
+            i += 1
+        }
+        l.*.blockTo[b] = thing * 2
+        l.*.branchPos[b] = if branch == NONE32 { thing * 2 } else { branch }
+        k += 1
+    }
+    l.*.things = thing
+    l.*.predStart = u32s(s, @intCast(usize, blocks) + 1)
+    var b: u32 = 0
+    while b < blocks {
+        const s0 = m.*.blocks[b].succ0
+        const s1 = m.*.blocks[b].succ1
+        if s0 != NONE32 { l.*.predStart[s0 + 1] += 1 }
+        if s1 != NONE32 { l.*.predStart[s1 + 1] += 1 }
+        b += 1
+    }
+    b = 0
+    while b < blocks {
+        l.*.predStart[b + 1] += l.*.predStart[b]
+        b += 1
+    }
+    l.*.preds = u32s(s, @intCast(usize, l.*.predStart[blocks]))
+    const fill = u32s(s, @intCast(usize, blocks))
+    b = 0
+    while b < blocks {
+        const s0 = m.*.blocks[b].succ0
+        const s1 = m.*.blocks[b].succ1
+        if s0 != NONE32 {
+            l.*.preds[l.*.predStart[s0] + fill[s0]] = b
+            fill[s0] += 1
+        }
+        if s1 != NONE32 {
+            l.*.preds[l.*.predStart[s1] + fill[s1]] = b
+            fill[s1] += 1
+        }
+        b += 1
+    }
+}
+
+// false: the sets would be too large.
+pub fn build(m: *mir.MFunc, s: *ir.Session, rows: [*]insts.Row, l: *Live) -> bool {
+    l.*.m = m
+    l.*.rows = rows
+    number(l, s)
+    const blocks = m.*.blockCount
+    l.*.depth = u8s(s, @intCast(usize, blocks) + 1)
+    var d: u32 = 0
+    while d < blocks {
+        const mb = &m.*.blocks[d]
+        var depth = mb.*.depth
+        if depth == 0 && mb.*.irBlock == NONE32 && mb.*.succ1 == NONE32 && mb.*.succ0 != NONE32 && l.*.predStart[d + 1] - l.*.predStart[d] == 1 {
+            const before = m.*.blocks[l.*.preds[l.*.predStart[d]]].depth
+            const after = m.*.blocks[mb.*.succ0].depth
+            depth = if before < after { before } else { after }
+        }
+        l.*.depth[d] = depth
+        d += 1
+    }
+    const vregs = m.*.vregCount
+    // Which virtual registers are global.
+    l.*.globalOf = u32s(s, @intCast(usize, vregs))
+    const seen = u32s(s, @intCast(usize, vregs))
+    var v: u32 = 0
+    while v < vregs {
+        l.*.globalOf[v] = NONE32
+        seen[v] = NONE32
+        v += 1
+    }
+    var globals: u32 = 0
+    var b: u32 = 0
+    while b < blocks {
+        var i = m.*.blocks[b].first
+        const end = i + m.*.blocks[b].count
+        while i < end {
+            const inst = &m.*.insts[i]
+            // What is read first, so that a register read and written by
+            // one instruction counts as read before it is written.
+            var pass: u32 = 0
+            while pass < 2 {
+                var k: u32 = 0
+                while k < @intCast(u32, inst.*.count) {
+                    const word = m.*.operands[inst.*.first + k]
+                    if mir.kindOf(word) == mir.K_REG && !mir.isTemp(word) {
+                        const reg = mir.payloadOf(word)
+                        const is_read = reads(word)
+                        if (pass == 0 && is_read) || (pass == 1 && !is_read) {
+                            if seen[reg] == NONE32 {
+                                seen[reg] = b
+                                if is_read && l.*.globalOf[reg] == NONE32 {
+                                    l.*.globalOf[reg] = globals
+                                    globals += 1
+                                }
+                            } else if seen[reg] != b && l.*.globalOf[reg] == NONE32 {
+                                l.*.globalOf[reg] = globals
+                                globals += 1
+                            }
+                        }
+                    }
+                    k += 1
+                }
+                pass += 1
+            }
+            i += 1
+        }
+        b += 1
+    }
+    l.*.globals = globals
+    l.*.globalVreg = u32s(s, @intCast(usize, globals))
+    v = 0
+    while v < vregs {
+        if l.*.globalOf[v] != NONE32 { l.*.globalVreg[l.*.globalOf[v]] = v }
+        v += 1
+    }
+    const words = (globals + 63) / 64
+    l.*.words = words
+    const total = @intCast(usize, blocks) * @intCast(usize, words)
+    if total * 32 > SET_LIMIT { return false }
+    l.*.liveIn = u64s(s, total)
+    l.*.liveOut = u64s(s, total)
+    const gen = u64s(s, total)
+    const kill = u64s(s, total)
+    b = 0
+    while b < blocks {
+        const base = @intCast(usize, b) * @intCast(usize, words)
+        var set_gen: [*]u64 = undefined
+        var set_kill: [*]u64 = undefined
+        unsafe {
+            set_gen = @ptrFromInt([*]u64, @intFromPtr(gen) + base * 8)
+            set_kill = @ptrFromInt([*]u64, @intFromPtr(kill) + base * 8)
+        }
+        var i = m.*.blocks[b].first
+        const end = i + m.*.blocks[b].count
+        while i < end {
+            const inst = &m.*.insts[i]
+            var k: u32 = 0
+            while k < @intCast(u32, inst.*.count) {
+                const word = m.*.operands[inst.*.first + k]
+                if mir.kindOf(word) == mir.K_REG && reads(word) {
+                    const g = l.*.globalOf[mir.payloadOf(word)]
+                    if g != NONE32 && !bit(set_kill, g) { setBit(set_gen, g) }
+                }
+                k += 1
+            }
+            k = 0
+            while k < @intCast(u32, inst.*.count) {
+                const word = m.*.operands[inst.*.first + k]
+                if mir.kindOf(word) == mir.K_REG && writes(word) {
+                    const g = l.*.globalOf[mir.payloadOf(word)]
+                    if g != NONE32 { setBit(set_kill, g) }
+                }
+                k += 1
+            }
+            i += 1
+        }
+        b += 1
+    }
+    // To the fixed point, the blocks from the last to the first.
+    var changed = true
+    while changed {
+        changed = false
+        var k = blocks
+        while k > 0 {
+            k -= 1
+            b = m.*.order[k]
+            const base = @intCast(usize, b) * @intCast(usize, words)
+            const s0 = m.*.blocks[b].succ0
+            const s1 = m.*.blocks[b].succ1
+            var w: usize = 0
+            while w < @intCast(usize, words) {
+                var out: u64 = 0
+                if s0 != NONE32 { out |= l.*.liveIn[@intCast(usize, s0) * @intCast(usize, words) + w] }
+                if s1 != NONE32 { out |= l.*.liveIn[@intCast(usize, s1) * @intCast(usize, words) + w] }
+                const inward = gen[base + w] | (out & ~kill[base + w])
+                l.*.liveOut[base + w] = out
+                if inward != l.*.liveIn[base + w] {
+                    l.*.liveIn[base + w] = inward
+                    changed = true
+                }
+                w += 1
+            }
+        }
+    }
+    return true
+}
+
+pub inline fn liveInOf(l: *const Live, b: u32) -> [*]u64 {
+    var result: [*]u64 = undefined
+    unsafe { result = @ptrFromInt([*]u64, @intFromPtr(l.*.liveIn) + @intCast(usize, b) * @intCast(usize, l.*.words) * 8) }
+    return result
+}
+
+pub inline fn liveOutOf(l: *const Live, b: u32) -> [*]u64 {
+    var result: [*]u64 = undefined
+    unsafe { result = @ptrFromInt([*]u64, @intFromPtr(l.*.liveOut) + @intCast(usize, b) * @intCast(usize, l.*.words) * 8) }
+    return result
+}

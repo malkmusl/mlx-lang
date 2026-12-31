@@ -1,0 +1,1417 @@
+// simplify: combining, forward propagation, constant folding (design 4.2).
+//
+// Every node is rewritten by local rules, in reverse postorder, round
+// after round until none applies (at most ROUNDS): an operation on
+// constants becomes its result, an operation that changes nothing its
+// operand, chains of one operation with constants one operation, an
+// extension the value it extends where the value is known to fit, a
+// compare of a compare the compare, a branch on `x != 0` a branch on x.
+// A division by a power of two becomes shifts, any other division by a
+// constant that is neither 0 nor -1 gets DIV_SAFE (it cannot trap). A
+// constant added to the base of a load or store goes into its
+// displacement, so two fields of one object are seen as apart (gvn, dse).
+//
+// What it never does: fold a division that would trap (by 0, INT_MIN by
+// -1), assume anything of a shift whose constant count is above 63, join
+// or reorder float operations, negate a float compare other than eq/ne
+// (an unordered pair makes every other predicate false), touch atomics,
+// widen a store.
+//
+// The helpers at the top (the value of an operation on constants, the
+// bits of a value known to be zero, its count of sign bits) are the
+// other scalar passes' too.
+const ir = @import("../ir.mlx")
+const ops = @import("../ops.mlx")
+const cfg = @import("../cfg.mlx")
+const client = @import("../client.mlx")
+
+const NONE32: u32 = 0xFFFFFFFF
+const ALL: u64 = 0xFFFFFFFFFFFFFFFF
+const MIN64: u64 = 0x8000000000000000
+const ROUNDS: u32 = 6
+
+// --- helpers the scalar passes share ---
+
+// The low `bits` bits set.
+pub fn lowMask(bits: u32) -> u64 {
+    if bits >= 64 { return ALL }
+    return (@intCast(u64, 1) << @intCast(u6, bits)) - 1
+}
+
+pub fn leadingZeros(value: u64) -> u32 {
+    var count: u32 = 0
+    var bit: u64 = MIN64
+    while bit != 0 && value & bit == 0 {
+        count += 1
+        bit = bit >> 1
+    }
+    return count
+}
+
+pub fn trailingZeros(value: u64) -> u32 {
+    if value == 0 { return 64 }
+    var count: u32 = 0
+    var rest = value
+    while rest & 1 == 0 {
+        count += 1
+        rest = rest >> 1
+    }
+    return count
+}
+
+pub fn isPowerOfTwo(value: u64) -> bool { return value != 0 && value & (value - 1) == 0 }
+
+// The width an extension extends from (0: the operation is none).
+pub fn extensionBits(op: u16) -> u32 {
+    if op == ops.SEXT8 || op == ops.ZEXT8 { return 8 }
+    if op == ops.SEXT16 || op == ops.ZEXT16 { return 16 }
+    if op == ops.SEXT32 || op == ops.ZEXT32 { return 32 }
+    return 0
+}
+
+pub fn isSignExtension(op: u16) -> bool { return op == ops.SEXT8 || op == ops.SEXT16 || op == ops.SEXT32 }
+pub fn isZeroExtension(op: u16) -> bool { return op == ops.ZEXT8 || op == ops.ZEXT16 || op == ops.ZEXT32 }
+
+pub fn signExtend(value: u64, bits: u32) -> u64 {
+    if bits >= 64 { return value }
+    const shift = @intCast(u6, 64 - bits)
+    return @bitCast(u64, @bitCast(i64, value << shift) >> shift)
+}
+
+pub fn isConst(f: *ir.Func, value: u32) -> bool {
+    return f.*.nodes[value].op == ops.CONST && f.*.nodes[value].ty == ops.T_I64
+}
+
+// The predicate that holds exactly when `predicate` does not (integers).
+pub fn inverse(predicate: u8) -> u8 {
+    if predicate == ops.P_EQ { return ops.P_NE }
+    if predicate == ops.P_NE { return ops.P_EQ }
+    if predicate == ops.P_LT { return ops.P_GE }
+    if predicate == ops.P_LE { return ops.P_GT }
+    if predicate == ops.P_GT { return ops.P_LE }
+    if predicate == ops.P_GE { return ops.P_LT }
+    if predicate == ops.P_ULT { return ops.P_UGE }
+    if predicate == ops.P_ULE { return ops.P_UGT }
+    if predicate == ops.P_UGT { return ops.P_ULE }
+    return ops.P_ULT
+}
+
+// The predicate for the operands the other way round.
+pub fn swapped(predicate: u8) -> u8 {
+    if predicate == ops.P_LT { return ops.P_GT }
+    if predicate == ops.P_LE { return ops.P_GE }
+    if predicate == ops.P_GT { return ops.P_LT }
+    if predicate == ops.P_GE { return ops.P_LE }
+    if predicate == ops.P_ULT { return ops.P_UGT }
+    if predicate == ops.P_ULE { return ops.P_UGE }
+    if predicate == ops.P_UGT { return ops.P_ULT }
+    if predicate == ops.P_UGE { return ops.P_ULE }
+    return predicate
+}
+
+pub fn compare(predicate: u8, a: u64, b: u64) -> u64 {
+    const x = @bitCast(i64, a)
+    const y = @bitCast(i64, b)
+    var r = false
+    if predicate == ops.P_EQ { r = a == b } else if predicate == ops.P_NE { r = a != b } else if predicate == ops.P_LT { r = x < y } else if predicate == ops.P_LE { r = x <= y } else if predicate == ops.P_GT { r = x > y } else if predicate == ops.P_GE { r = x >= y } else if predicate == ops.P_ULT { r = a < b } else if predicate == ops.P_ULE { r = a <= b } else if predicate == ops.P_UGT { r = a > b } else { r = a >= b }
+    return if r { 1 } else { 0 }
+}
+
+// Whether the pure integer operation `op` has a value on the constants
+// a and b that may stand for it (a division that traps has none, nor a
+// shift by a count above 63, nor an operation this does not know).
+pub fn foldable(op: u16, a: u64, b: u64) -> bool {
+    if op == ops.ADD || op == ops.SUB || op == ops.MUL || op == ops.AND || op == ops.OR || op == ops.XOR { return true }
+    if op == ops.SHL || op == ops.SHR || op == ops.SAR { return b <= 63 }
+    if op == ops.UDIV || op == ops.UREM { return b != 0 }
+    if op == ops.SDIV || op == ops.SREM { return b != 0 && !(b == ALL && a == MIN64) }
+    if op == ops.NEG || op == ops.NOT || op == ops.POPCNT { return true }
+    return extensionBits(op) != 0
+}
+
+// The value of `op` on a and b (64-bit two's complement); only where
+// `foldable` says so.
+pub fn fold(op: u16, a: u64, b: u64) -> u64 {
+    if op == ops.ADD { return a +% b }
+    if op == ops.SUB { return a -% b }
+    if op == ops.MUL { return a *% b }
+    if op == ops.AND { return a & b }
+    if op == ops.OR { return a | b }
+    if op == ops.XOR { return a ^ b }
+    if op == ops.SHL { return a << @intCast(u6, b & 63) }
+    if op == ops.SHR { return a >> @intCast(u6, b & 63) }
+    if op == ops.SAR { return @bitCast(u64, @bitCast(i64, a) >> @intCast(u6, b & 63)) }
+    if op == ops.UDIV { return a / b }
+    if op == ops.UREM { return a % b }
+    if op == ops.SDIV { return @bitCast(u64, @bitCast(i64, a) / @bitCast(i64, b)) }
+    if op == ops.SREM { return @bitCast(u64, @bitCast(i64, a) % @bitCast(i64, b)) }
+    if op == ops.NEG { return 0 -% a }
+    if op == ops.NOT { return ~a }
+    if op == ops.POPCNT {
+        var count: u64 = 0
+        var rest = a
+        while rest != 0 {
+            rest = rest & (rest - 1)
+            count += 1
+        }
+        return count
+    }
+    if isSignExtension(op) { return signExtend(a & lowMask(extensionBits(op)), extensionBits(op)) }
+    return a & lowMask(extensionBits(op))
+}
+
+// The bits of a call's narrow result, which the back end extends behind
+// the call (Call.retBits); 0: a whole word, or the way back to the LIR,
+// whose instructions say it otherwise.
+fn madeCanonical(f: *ir.Func, id: u32) -> u32 {
+    if f.*.session.*.config.backend != client.BACKEND_X86 { return 0 }
+    const record = &f.*.calls[f.*.nodes[id].aux]
+    return if record.*.ret0 == 1 && record.*.retBits < 64 { @intCast(u32, record.*.retBits) } else { 0 }
+}
+
+// The bits of the value that are 0 whatever runs (a 1: known zero).
+pub fn knownZero(f: *ir.Func, value: u32, depth: u32) -> u64 {
+    const id = ir.resolve(f, value)
+    const n = &f.*.nodes[id]
+    const op = n.*.op
+    if n.*.ty != ops.T_I64 { return 0 }
+    if op == ops.CONST { return ~ir.constBits(f, id) }
+    if op == ops.ICMP || op == ops.FCMP { return ~@intCast(u64, 1) }
+    if op == ops.POPCNT { return ~@intCast(u64, 127) }
+    // (An f32's bits are the low four bytes of the word.)
+    if op == ops.BITCAST { return if f.*.nodes[ir.resolve(f, n.*.a)].ty == ops.T_F32 { 0xFFFFFFFF00000000 } else { 0 } }
+    if op == ops.LOAD || op == ops.ALOAD || op == ops.ARMW {
+        const m = &f.*.mems[n.*.aux]
+        if m.*.bytes >= 8 || m.*.flags & ir.M_SIGNED != 0 { return 0 }
+        return ~lowMask(@intCast(u32, m.*.bytes) * 8)
+    }
+    if op == ops.CALL {
+        const bits = madeCanonical(f, id)
+        return if bits == 0 || f.*.calls[n.*.aux].retSigned != 0 { 0 } else { ~lowMask(bits) }
+    }
+    // (A lane is taken out with zeros above it, a float's bits too.)
+    if op == ops.VEXTRACT { return if n.*.c >= 8 { 0 } else { ~lowMask(n.*.c * 8) } }
+    if op == ops.BITCAST { return if f.*.nodes[ir.resolve(f, n.*.a)].ty == ops.T_F32 { ~lowMask(32) } else { 0 } }
+    if depth == 0 { return 0 }
+    if isZeroExtension(op) {
+        const mask = lowMask(extensionBits(op))
+        return ~mask | (knownZero(f, n.*.a, depth - 1) & mask)
+    }
+    if isSignExtension(op) {
+        const bits = extensionBits(op)
+        const mask = lowMask(bits)
+        const inner = knownZero(f, n.*.a, depth - 1)
+        if inner & (@intCast(u64, 1) << @intCast(u6, bits - 1)) != 0 { return ~mask | (inner & mask) }
+        return inner & mask
+    }
+    if op == ops.AND { return knownZero(f, n.*.a, depth - 1) | knownZero(f, n.*.b, depth - 1) }
+    if op == ops.OR || op == ops.XOR { return knownZero(f, n.*.a, depth - 1) & knownZero(f, n.*.b, depth - 1) }
+    if op == ops.SELECT { return knownZero(f, n.*.b, depth - 1) & knownZero(f, n.*.c, depth - 1) }
+    if op == ops.SHL || op == ops.SHR {
+        const count = ir.resolve(f, n.*.b)
+        if !isConst(f, count) || ir.constBits(f, count) > 63 { return 0 }
+        const k = @intCast(u6, ir.constBits(f, count))
+        const inner = knownZero(f, n.*.a, depth - 1)
+        if op == ops.SHL { return (inner << k) | lowMask(@intCast(u32, k)) }
+        return (inner >> k) | ~(ALL >> k)
+    }
+    if op == ops.UREM || op == ops.UDIV {
+        const divisor = ir.resolve(f, n.*.b)
+        if op == ops.UDIV { return ~lowMask(64 - leadingZeros(~knownZero(f, n.*.a, depth - 1))) }
+        if !isConst(f, divisor) || ir.constBits(f, divisor) == 0 { return 0 }
+        return ~lowMask(64 - leadingZeros(ir.constBits(f, divisor) - 1))
+    }
+    if op == ops.ADD || op == ops.MUL {
+        const left = knownZero(f, n.*.a, depth - 1)
+        const right = knownZero(f, n.*.b, depth - 1)
+        // The most each can be; where their sum (product) cannot carry
+        // out, what is above its highest bit is zero. Below: the zeros
+        // both end in (a product's: the sum of them).
+        const most_left = ~left
+        const most_right = ~right
+        var result: u64 = 0
+        const zeros_left = trailingZeros(most_left)
+        const zeros_right = trailingZeros(most_right)
+        if op == ops.ADD {
+            const sum = most_left +% most_right
+            if sum >= most_left { result = ~lowMask(64 - leadingZeros(sum)) }
+            result |= lowMask(if zeros_left < zeros_right { zeros_left } else { zeros_right })
+        } else {
+            const bits_left = 64 - leadingZeros(most_left)
+            const bits_right = 64 - leadingZeros(most_right)
+            if bits_left + bits_right <= 64 { result = ~lowMask(bits_left + bits_right) }
+            result |= lowMask(zeros_left + zeros_right)
+        }
+        return result
+    }
+    return 0
+}
+
+// A value whose bits under `mask` (its lowest ones, without a gap) are
+// those of `value`, with what only makes the bits above them left out:
+// the halves of a word put together (or, xor, add of a part that is
+// zero below), an extension, a mask.
+pub fn lowPart(f: *ir.Func, value: u32, mask: u64) -> u32 {
+    var v = ir.resolve(f, value)
+    var steps: u32 = 0
+    while steps < 8 {
+        const n = &f.*.nodes[v]
+        if n.*.ty != ops.T_I64 { return v }
+        const op = n.*.op
+        if op == ops.OR || op == ops.XOR || op == ops.ADD {
+            const a = ir.resolve(f, n.*.a)
+            const b = ir.resolve(f, n.*.b)
+            if knownZero(f, b, DEPTH) & mask == mask { v = a } else if knownZero(f, a, DEPTH) & mask == mask { v = b } else { return v }
+        } else if op == ops.AND {
+            const kept = ir.resolve(f, n.*.b)
+            if !isConst(f, kept) || cst(f, kept) & mask != mask { return v }
+            v = ir.resolve(f, n.*.a)
+        } else {
+            const bits = extensionBits(op)
+            if bits == 0 || lowMask(bits) & mask != mask { return v }
+            v = ir.resolve(f, n.*.a)
+        }
+        steps += 1
+    }
+    return v
+}
+
+// What a store of `bytes` bytes of the value may store as well: the
+// value before what does not reach memory, and in the register class it
+// comes in.
+pub fn stored(f: *ir.Func, value: u32, bytes: u32) -> u32 {
+    var v = if bytes < 8 { lowPart(f, value, lowMask(bytes * 8)) } else { ir.resolve(f, value) }
+    if f.*.nodes[v].op != ops.BITCAST { return v }
+    const from = ir.resolve(f, f.*.nodes[v].a)
+    const ty = f.*.nodes[from].ty
+    if ty == ops.T_I64 && ((f.*.nodes[v].ty == ops.T_F64 && bytes == 8) || (f.*.nodes[v].ty == ops.T_F32 && bytes == 4)) { return from }
+    if f.*.nodes[v].ty == ops.T_I64 && ((ty == ops.T_F64 && bytes == 8) || (ty == ops.T_F32 && bytes == 4)) { return from }
+    return v
+}
+
+// One rewrite of a pass beside this one (MLX_FX_PASS_LIMIT).
+pub fn spendOne(f: *ir.Func) -> bool {
+    const s = f.*.session
+    if s.*.fuel == 0 { return false }
+    s.*.fuel -= 1
+    return true
+}
+
+// How many of the value's highest bits are surely copies of its sign
+// (at least 1).
+pub fn signBits(f: *ir.Func, value: u32, depth: u32) -> u32 {
+    const id = ir.resolve(f, value)
+    const n = &f.*.nodes[id]
+    const op = n.*.op
+    if n.*.ty != ops.T_I64 { return 1 }
+    if op == ops.CONST {
+        const bits = ir.constBits(f, id)
+        const count = leadingZeros(if bits & MIN64 != 0 { ~bits } else { bits })
+        return if count == 0 { 1 } else { count }
+    }
+    var known = leadingZeros(~knownZero(f, id, depth))
+    if known == 0 { known = 1 }
+    var result: u32 = 1
+    if op == ops.LOAD || op == ops.ALOAD || op == ops.ARMW {
+        const m = &f.*.mems[n.*.aux]
+        if m.*.bytes < 8 && m.*.flags & ir.M_SIGNED != 0 { result = 65 - @intCast(u32, m.*.bytes) * 8 }
+    } else if op == ops.CALL {
+        const bits = madeCanonical(f, id)
+        if bits != 0 && f.*.calls[n.*.aux].retSigned != 0 { result = 65 - bits }
+    } else if depth == 0 {
+        result = 1
+    } else if isSignExtension(op) {
+        result = 65 - extensionBits(op)
+        const inner = signBits(f, n.*.a, depth - 1)
+        if inner > result { result = inner }
+    } else if op == ops.SAR {
+        const count = ir.resolve(f, n.*.b)
+        if isConst(f, count) && ir.constBits(f, count) <= 63 {
+            result = signBits(f, n.*.a, depth - 1) + @intCast(u32, ir.constBits(f, count))
+            if result > 64 { result = 64 }
+        }
+    } else if op == ops.AND || op == ops.OR || op == ops.XOR || op == ops.ADD || op == ops.SUB {
+        const left = signBits(f, n.*.a, depth - 1)
+        const right = signBits(f, n.*.b, depth - 1)
+        result = if left < right { left } else { right }
+        if (op == ops.ADD || op == ops.SUB) && result > 1 { result -= 1 }
+    } else if op == ops.SELECT {
+        const left = signBits(f, n.*.b, depth - 1)
+        const right = signBits(f, n.*.c, depth - 1)
+        result = if left < right { left } else { right }
+    }
+    return if known > result { known } else { result }
+}
+
+// A brif's two arms change places (the caller negates the condition).
+pub fn swapArms(f: *ir.Func, b: u32) -> void {
+    const t = f.*.blocks[b].last
+    const n = &f.*.nodes[t]
+    const yes = n.*.b
+    const no = n.*.c
+    const from_yes = ir.findPred(f, yes, b, 0)
+    const from_no = ir.findPred(f, no, b, 1)
+    f.*.edges[f.*.blocks[yes].preds + from_yes * 2 + 1] = 1
+    f.*.edges[f.*.blocks[no].preds + from_no * 2 + 1] = 0
+    n.*.b = no
+    n.*.c = yes
+    if n.*.flags == ops.H_LIKELY { n.*.flags = ops.H_UNLIKELY } else if n.*.flags == ops.H_UNLIKELY { n.*.flags = ops.H_LIKELY }
+    f.*.valid = 0
+}
+
+// --- the pass ---
+
+const DEPTH: u32 = 6
+
+// Node.flags of an ARMW (dump.rmwName).
+const ATOMIC_ADD: u8 = 1
+const ATOMIC_SUB: u8 = 2
+
+const Ctx = struct {
+    f: *ir.Func
+    changes: u32
+    // Per node of the round's start, how many operands read it.
+    readers: [*]u32
+    readerCount: u32
+}
+
+// Whether at most one operand read the node when the round began (a
+// node made since then has the reader it was made for).
+fn readOnce(c: *Ctx, id: u32) -> bool { return id >= c.*.readerCount || c.*.readers[id] <= 1 }
+
+fn countReaders(c: *Ctx) -> void {
+    const f = c.*.f
+    c.*.readerCount = f.*.nodeCount
+    unsafe { c.*.readers = @ptrCast([*]u32, ir.alloc(f.*.session, (@intCast(usize, f.*.nodeCount) + 1) * 4, 4)) }
+    var id: u32 = 0
+    while id < f.*.nodeCount {
+        c.*.readers[id] = 0
+        id += 1
+    }
+    var b: u32 = 0
+    while b < f.*.blockCount {
+        if f.*.blocks[b].flags & ir.B_DEAD == 0 {
+            var at = f.*.blocks[b].first
+            while at != NONE32 {
+                const count = ir.valueCount(f, at)
+                var k: u32 = 0
+                while k < count {
+                    const v = ir.value(f, at, k)
+                    if v != NONE32 { c.*.readers[ir.resolve(f, v)] += 1 }
+                    k += 1
+                }
+                at = f.*.nodes[at].next
+            }
+        }
+        b += 1
+    }
+}
+
+// One rewrite is being made: counted, and paid for.
+fn pay(c: *Ctx) -> void {
+    c.*.changes += 1
+    const s = c.*.f.*.session
+    if s.*.fuel != 0 { s.*.fuel -= 1 }
+}
+
+// A new constant in front of node id.
+fn konst(c: *Ctx, id: u32, bits: u64) -> u32 {
+    const f = c.*.f
+    return ir.constant(f, f.*.nodes[id].block, id, ops.T_I64, bits)
+}
+
+// A new node in front of node id.
+fn before(c: *Ctx, id: u32, op: u16, a: u32, b: u32) -> u32 {
+    const f = c.*.f
+    return ir.add(f, f.*.nodes[id].block, id, op, ops.T_I64, a, b, NONE32)
+}
+
+// Node id is from now on the value `to`.
+fn becomes(c: *Ctx, id: u32, to: u32) -> void {
+    pay(c)
+    ir.forward(c.*.f, id, to)
+}
+
+fn becomesConst(c: *Ctx, id: u32, bits: u64) -> void {
+    const k = konst(c, id, bits)
+    becomes(c, id, k)
+}
+
+// Node id is from now on the operation op on a and b (the same node).
+fn remake(c: *Ctx, id: u32, op: u16, a: u32, b: u32) -> void {
+    pay(c)
+    const n = &c.*.f.*.nodes[id]
+    n.*.op = op
+    n.*.a = a
+    n.*.b = b
+    n.*.c = NONE32
+    n.*.flags = 0
+    n.*.aux = NONE32
+    c.*.f.*.valid &= ~ir.A_USES
+}
+
+fn remakeCompare(c: *Ctx, id: u32, op: u16, predicate: u8, a: u32, b: u32) -> void {
+    remake(c, id, op, a, b)
+    c.*.f.*.nodes[id].flags = predicate
+}
+
+fn cst(f: *ir.Func, value: u32) -> u64 { return ir.constBits(f, value) }
+
+// op(op(x, c1), c2) with one constant: the inner operand and the two
+// constants joined, when `a` is that inner operation.
+fn chained(c: *Ctx, id: u32, op: u16, a: u32, right: u64) -> bool {
+    const f = c.*.f
+    const inner = &f.*.nodes[a]
+    if inner.*.op != op || inner.*.ty != ops.T_I64 { return false }
+    const second = ir.resolve(f, inner.*.b)
+    if !isConst(f, second) { return false }
+    const x = ir.resolve(f, inner.*.a)
+    const k = konst(c, id, fold(op, cst(f, second), right))
+    remake(c, id, op, x, k)
+    return true
+}
+
+fn addRules(c: *Ctx, id: u32, a: u32, b: u32) -> void {
+    const f = c.*.f
+    const na = &f.*.nodes[a]
+    const nb = &f.*.nodes[b]
+    if isConst(f, b) {
+        const right = cst(f, b)
+        if right == 0 {
+            becomes(c, id, a)
+            return
+        }
+        if chained(c, id, ops.ADD, a, right) { return }
+        // (c1 - x) + c2
+        if na.*.op == ops.SUB && isConst(f, ir.resolve(f, na.*.a)) {
+            const x = ir.resolve(f, na.*.b)
+            const k = konst(c, id, cst(f, ir.resolve(f, na.*.a)) +% right)
+            remake(c, id, ops.SUB, k, x)
+        }
+        return
+    }
+    if nb.*.op == ops.NEG {
+        remake(c, id, ops.SUB, a, ir.resolve(f, nb.*.a))
+        return
+    }
+    if na.*.op == ops.NEG {
+        remake(c, id, ops.SUB, b, ir.resolve(f, na.*.a))
+        return
+    }
+    // (x - y) + y
+    if na.*.op == ops.SUB && ir.resolve(f, na.*.b) == b {
+        becomes(c, id, ir.resolve(f, na.*.a))
+        return
+    }
+    if nb.*.op == ops.SUB && ir.resolve(f, nb.*.b) == a { becomes(c, id, ir.resolve(f, nb.*.a)) }
+}
+
+// A value as something and a constant distance from it: a value, a
+// symbol or a frame object (what is of the same kind and number is the
+// same place).
+const Place = struct {
+    op: u16
+    id: u32
+    offset: u64
+}
+
+fn placeOf(f: *ir.Func, value: u32, out: *Place) -> void {
+    var v = value
+    out.*.offset = 0
+    var n = &f.*.nodes[v]
+    if n.*.op == ops.ADD && n.*.ty == ops.T_I64 {
+        const k = ir.resolve(f, n.*.b)
+        if isConst(f, k) {
+            out.*.offset = cst(f, k)
+            v = ir.resolve(f, n.*.a)
+            n = &f.*.nodes[v]
+        }
+    }
+    out.*.op = n.*.op
+    out.*.id = v
+    if n.*.op == ops.GADDR || n.*.op == ops.OADDR {
+        out.*.id = n.*.a
+        out.*.offset = out.*.offset +% @bitCast(u64, @intCast(i64, @bitCast(i32, n.*.b)))
+    }
+}
+
+// Whether a and b stand a constant distance from each other: *distance.
+fn apart(f: *ir.Func, a: u32, b: u32, distance: *u64) -> bool {
+    var one: Place = undefined
+    var two: Place = undefined
+    placeOf(f, a, &one)
+    placeOf(f, b, &two)
+    distance.* = one.offset -% two.offset
+    return one.op == two.op && one.id == two.id
+}
+
+// Whether the place is inside an object of this activation's frame.
+fn inOwn(f: *ir.Func, p: *const Place) -> bool {
+    if p.*.op != ops.OADDR { return false }
+    const o = &f.*.objects[p.*.id]
+    return o.*.flags & ir.O_INCOMING == 0 && p.*.offset < @intCast(u64, o.*.bytes)
+}
+
+// Whether a and b are surely places of two different things: one inside
+// an object of this frame, the other inside another one, in a global, or
+// from an address that came in as a parameter. (`this != &other` of the
+// assignments that are inlined; an address that is compared goes out, so
+// the answer keeps the object apart from the world too.)
+fn strange(f: *ir.Func, a: u32, b: u32) -> bool {
+    var one: Place = undefined
+    var two: Place = undefined
+    placeOf(f, a, &one)
+    placeOf(f, b, &two)
+    if inOwn(f, &one) && inOwn(f, &two) { return one.id != two.id }
+    if inOwn(f, &one) { return two.op == ops.GADDR || two.op == ops.PARAM }
+    return inOwn(f, &two) && (one.op == ops.GADDR || one.op == ops.PARAM)
+}
+
+fn subRules(c: *Ctx, id: u32, a: u32, b: u32) -> void {
+    const f = c.*.f
+    const na = &f.*.nodes[a]
+    const nb = &f.*.nodes[b]
+    if a == b {
+        becomesConst(c, id, 0)
+        return
+    }
+    var distance: u64 = 0
+    if !isConst(f, a) && !isConst(f, b) && apart(f, a, b, &distance) {
+        becomesConst(c, id, distance)
+        return
+    }
+    if isConst(f, b) {
+        // (The constant on the right of an add: one form for both.)
+        const k = konst(c, id, 0 -% cst(f, b))
+        remake(c, id, ops.ADD, a, k)
+        return
+    }
+    if isConst(f, a) && cst(f, a) == 0 {
+        remake(c, id, ops.NEG, b, NONE32)
+        return
+    }
+    if nb.*.op == ops.NEG {
+        remake(c, id, ops.ADD, a, ir.resolve(f, nb.*.a))
+        return
+    }
+    if na.*.op == ops.ADD && na.*.ty == ops.T_I64 {
+        // (x + y) - x, (x + y) - y
+        if ir.resolve(f, na.*.a) == b {
+            becomes(c, id, ir.resolve(f, na.*.b))
+            return
+        }
+        if ir.resolve(f, na.*.b) == b {
+            becomes(c, id, ir.resolve(f, na.*.a))
+            return
+        }
+    }
+    // x - (x + y): -y
+    if nb.*.op == ops.ADD && nb.*.ty == ops.T_I64 {
+        if ir.resolve(f, nb.*.a) == a {
+            remake(c, id, ops.NEG, ir.resolve(f, nb.*.b), NONE32)
+            return
+        }
+        if ir.resolve(f, nb.*.b) == a { remake(c, id, ops.NEG, ir.resolve(f, nb.*.a), NONE32) }
+    }
+}
+
+fn mulRules(c: *Ctx, id: u32, a: u32, b: u32) -> void {
+    const f = c.*.f
+    if !isConst(f, b) { return }
+    const right = cst(f, b)
+    if right == 0 {
+        becomesConst(c, id, 0)
+    } else if right == 1 {
+        becomes(c, id, a)
+    } else if right == ALL {
+        remake(c, id, ops.NEG, a, NONE32)
+    } else if isPowerOfTwo(right) {
+        const k = konst(c, id, @intCast(u64, trailingZeros(right)))
+        remake(c, id, ops.SHL, a, k)
+    } else {
+        const done = chained(c, id, ops.MUL, a, right)
+    }
+}
+
+// `value` is some bits of another value, the others 0: which bits, and of
+// what (`of`). 0: it is not.
+fn bitsOf(f: *ir.Func, value: u32, of: *u32) -> u64 {
+    const n = &f.*.nodes[value]
+    if n.*.ty != ops.T_I64 { return 0 }
+    if isZeroExtension(n.*.op) {
+        of.* = ir.resolve(f, n.*.a)
+        return lowMask(extensionBits(n.*.op))
+    }
+    if n.*.op != ops.AND { return 0 }
+    const mask = ir.resolve(f, n.*.b)
+    if !isConst(f, mask) { return 0 }
+    of.* = ir.resolve(f, n.*.a)
+    return cst(f, mask)
+}
+
+fn bitRules(c: *Ctx, id: u32, op: u16, a: u32, b: u32) -> void {
+    const f = c.*.f
+    if a == b {
+        if op == ops.XOR { becomesConst(c, id, 0) } else { becomes(c, id, a) }
+        return
+    }
+    if !isConst(f, b) {
+        // Two parts of one value put together again are the part of both.
+        var one: u32 = NONE32
+        var two: u32 = NONE32
+        if op == ops.AND { return }
+        const left = bitsOf(f, a, &one)
+        const other = bitsOf(f, b, &two)
+        if left == 0 || other == 0 || one != two || (op == ops.XOR && left & other != 0) { return }
+        if left | other == ALL { becomes(c, id, one) } else { remake(c, id, ops.AND, one, konst(c, id, left | other)) }
+        return
+    }
+    const right = cst(f, b)
+    if op == ops.AND {
+        if right == 0 {
+            becomesConst(c, id, 0)
+        } else if right == ALL || ~right & ~knownZero(f, a, DEPTH) == 0 {
+            // (Every bit the value may have set is in the mask.)
+            becomes(c, id, a)
+        } else if right == 0xFF {
+            remake(c, id, ops.ZEXT8, a, NONE32)
+        } else if right == 0xFFFF {
+            remake(c, id, ops.ZEXT16, a, NONE32)
+        } else if right == 0xFFFFFFFF {
+            remake(c, id, ops.ZEXT32, a, NONE32)
+        } else {
+            const done = chained(c, id, ops.AND, a, right)
+        }
+    } else if op == ops.OR {
+        if right == 0 {
+            becomes(c, id, a)
+        } else if right == ALL {
+            becomesConst(c, id, ALL)
+        } else {
+            const done = chained(c, id, ops.OR, a, right)
+        }
+    } else {
+        const na = &f.*.nodes[a]
+        if right == 0 {
+            becomes(c, id, a)
+        } else if right == ALL {
+            remake(c, id, ops.NOT, a, NONE32)
+        } else if right == 1 && na.*.op == ops.ICMP {
+            // not of a compare: the opposite compare
+            remakeCompare(c, id, ops.ICMP, inverse(na.*.flags), ir.resolve(f, na.*.a), ir.resolve(f, na.*.b))
+        } else if right == 1 && na.*.op == ops.FCMP && (na.*.flags == ops.P_EQ || na.*.flags == ops.P_NE) {
+            remakeCompare(c, id, ops.FCMP, inverse(na.*.flags), ir.resolve(f, na.*.a), ir.resolve(f, na.*.b))
+        } else {
+            const done = chained(c, id, ops.XOR, a, right)
+        }
+    }
+}
+
+fn shiftRules(c: *Ctx, id: u32, op: u16, a: u32, b: u32) -> void {
+    const f = c.*.f
+    if isConst(f, a) && cst(f, a) == 0 {
+        becomes(c, id, a)
+        return
+    }
+    if !isConst(f, b) { return }
+    const count = cst(f, b)
+    // (Nothing is said of a count above 63.)
+    if count > 63 { return }
+    if count == 0 {
+        becomes(c, id, a)
+        return
+    }
+    const na = &f.*.nodes[a]
+    if op == ops.SHR && (na.*.op == ops.OR || na.*.op == ops.XOR) && na.*.ty == ops.T_I64 {
+        // The upper half of two put together: the lower one is gone.
+        const under = ir.resolve(f, na.*.a)
+        const over = ir.resolve(f, na.*.b)
+        const gone = ALL << @intCast(u6, count)
+        if knownZero(f, under, DEPTH) & gone == gone {
+            remake(c, id, op, over, b)
+        } else if knownZero(f, over, DEPTH) & gone == gone {
+            remake(c, id, op, under, b)
+        }
+        return
+    }
+    if op == ops.SHL {
+        // (The bits shifted out: nobody's.)
+        const kept = lowPart(f, a, ALL >> @intCast(u6, count))
+        if kept != a {
+            pay(c)
+            f.*.nodes[id].a = kept
+            f.*.valid &= ~ir.A_USES
+            return
+        }
+    }
+    const inner_count = if na.*.ty == ops.T_I64 && (na.*.op == ops.SHL || na.*.op == ops.SHR || na.*.op == ops.SAR) { ir.resolve(f, na.*.b) } else { NONE32 }
+    if inner_count == NONE32 || !isConst(f, inner_count) || cst(f, inner_count) > 63 { return }
+    const first = cst(f, inner_count)
+    const x = ir.resolve(f, na.*.a)
+    if na.*.op == op {
+        // Two shifts of one kind: one by the sum.
+        if first + count > 63 {
+            if op == ops.SAR {
+                const k = konst(c, id, 63)
+                remake(c, id, ops.SAR, x, k)
+            } else {
+                becomesConst(c, id, 0)
+            }
+        } else {
+            const k = konst(c, id, first + count)
+            remake(c, id, op, x, k)
+        }
+        return
+    }
+    if first != count { return }
+    if op == ops.SHR && na.*.op == ops.SHL {
+        // (x << k) >> k: the low 64 - k bits.
+        const k = konst(c, id, ALL >> @intCast(u6, count))
+        remake(c, id, ops.AND, x, k)
+    } else if op == ops.SHL && na.*.op == ops.SHR {
+        const k = konst(c, id, ALL << @intCast(u6, count))
+        remake(c, id, ops.AND, x, k)
+    } else if op == ops.SAR && na.*.op == ops.SHL {
+        if count == 32 { remake(c, id, ops.SEXT32, x, NONE32) } else if count == 48 { remake(c, id, ops.SEXT16, x, NONE32) } else if count == 56 { remake(c, id, ops.SEXT8, x, NONE32) }
+    }
+}
+
+fn divisionRules(c: *Ctx, id: u32, op: u16, a: u32, b: u32) -> void {
+    const f = c.*.f
+    if !isConst(f, b) { return }
+    const divisor = cst(f, b)
+    if divisor == 0 { return }
+    const signed = op == ops.SDIV || op == ops.SREM
+    // (INT_MIN / -1 traps: -1 stays a division.)
+    if signed && divisor == ALL { return }
+    if divisor == 1 {
+        if op == ops.SDIV || op == ops.UDIV { becomes(c, id, a) } else { becomesConst(c, id, 0) }
+        return
+    }
+    const shift = trailingZeros(divisor)
+    if isPowerOfTwo(divisor) && divisor != MIN64 {
+        const positive = knownZero(f, a, DEPTH) & MIN64 != 0
+        if op == ops.UDIV || (op == ops.SDIV && positive) {
+            const k = konst(c, id, @intCast(u64, shift))
+            remake(c, id, ops.SHR, a, k)
+            return
+        }
+        if op == ops.UREM || (op == ops.SREM && positive) {
+            const k = konst(c, id, divisor - 1)
+            remake(c, id, ops.AND, a, k)
+            return
+        }
+        // Signed: the dividend rounded toward zero first (divisor - 1
+        // added to a negative one).
+        const k63 = konst(c, id, 63)
+        const sign = before(c, id, ops.SAR, a, k63)
+        const kr = konst(c, id, @intCast(u64, 64 - shift))
+        const bias = before(c, id, ops.SHR, sign, kr)
+        const sum = before(c, id, ops.ADD, a, bias)
+        if op == ops.SDIV {
+            const k = konst(c, id, @intCast(u64, shift))
+            remake(c, id, ops.SAR, sum, k)
+        } else {
+            const km = konst(c, id, ~(divisor - 1))
+            const whole = before(c, id, ops.AND, sum, km)
+            remake(c, id, ops.SUB, a, whole)
+        }
+        return
+    }
+    // Any other constant: the division cannot trap, wherever it stands.
+    if f.*.nodes[id].flags & ops.DIV_SAFE == 0 {
+        pay(c)
+        f.*.nodes[id].flags |= ops.DIV_SAFE
+    }
+}
+
+fn selectRules(c: *Ctx, id: u32) -> void {
+    const f = c.*.f
+    const n = &f.*.nodes[id]
+    const cond = n.*.a
+    const yes = n.*.b
+    const no = n.*.c
+    if yes == no {
+        becomes(c, id, yes)
+        return
+    }
+    if isConst(f, cond) {
+        becomes(c, id, if cst(f, cond) != 0 { yes } else { no })
+        return
+    }
+    const nc = &f.*.nodes[cond]
+    if nc.*.op == ops.ICMP && isConst(f, ir.resolve(f, nc.*.b)) && cst(f, ir.resolve(f, nc.*.b)) == 0 && f.*.nodes[ir.resolve(f, nc.*.a)].ty == ops.T_I64 {
+        if nc.*.flags == ops.P_NE {
+            pay(c)
+            n.*.a = ir.resolve(f, nc.*.a)
+            return
+        }
+        if nc.*.flags == ops.P_EQ {
+            pay(c)
+            n.*.a = ir.resolve(f, nc.*.a)
+            n.*.b = no
+            n.*.c = yes
+            return
+        }
+    }
+    if n.*.ty != ops.T_I64 || !isConst(f, yes) || !isConst(f, no) { return }
+    if cst(f, yes) == 1 && cst(f, no) == 0 {
+        if (knownZero(f, cond, DEPTH) | 1) == ALL {
+            becomes(c, id, cond)
+        } else {
+            const zero = konst(c, id, 0)
+            remakeCompare(c, id, ops.ICMP, ops.P_NE, cond, zero)
+        }
+    } else if cst(f, yes) == 0 && cst(f, no) == 1 {
+        const zero = konst(c, id, 0)
+        remakeCompare(c, id, ops.ICMP, ops.P_EQ, cond, zero)
+    }
+}
+
+// The operand past the extensions and masks that change nothing in its
+// low `bits` bits; a constant: those bits, the rest copies of the top
+// one (the shortest to write, and x + 1 + 0xFFFFFFFF becomes x).
+fn lowBitsOf(c: *Ctx, id: u32, value: u32, bits: u32) -> u32 {
+    const f = c.*.f
+    var at = ir.resolve(f, value)
+    if isConst(f, at) {
+        const short = signExtend(cst(f, at) & lowMask(bits), bits)
+        return if short == cst(f, at) { at } else { konst(c, id, short) }
+    }
+    var steps: u32 = 0
+    while steps < 8 {
+        const n = &f.*.nodes[at]
+        if n.*.ty != ops.T_I64 { break }
+        if extensionBits(n.*.op) >= bits {
+            at = ir.resolve(f, n.*.a)
+        } else if n.*.op == ops.AND && isConst(f, ir.resolve(f, n.*.b)) && cst(f, ir.resolve(f, n.*.b)) & lowMask(bits) == lowMask(bits) {
+            at = ir.resolve(f, n.*.a)
+        } else if n.*.op == ops.OR || n.*.op == ops.XOR || n.*.op == ops.ADD {
+            // (The high half of a word put beside its low one.)
+            const l = ir.resolve(f, n.*.a)
+            const r = ir.resolve(f, n.*.b)
+            if knownZero(f, r, DEPTH) & lowMask(bits) == lowMask(bits) {
+                at = l
+            } else if knownZero(f, l, DEPTH) & lowMask(bits) == lowMask(bits) {
+                at = r
+            } else {
+                break
+            }
+        } else {
+            break
+        }
+        steps += 1
+    }
+    return at
+}
+
+// An extension reads only the low bits of an operation whose low bits
+// depend on its operands' low bits alone: they need no extension of
+// their own, their constants no higher bits.
+fn narrowOperands(c: *Ctx, id: u32, a: u32, bits: u32) -> void {
+    const f = c.*.f
+    const op = f.*.nodes[a].op
+    if f.*.nodes[a].ty != ops.T_I64 { return }
+    const shift = op == ops.SHL
+    if op != ops.ADD && op != ops.SUB && op != ops.MUL && op != ops.AND && op != ops.OR && op != ops.XOR && !shift { return }
+    // (Read by something else too, the operation would stay beside its
+    // narrow copy.)
+    if !readOnce(c, a) { return }
+    const left = ir.resolve(f, f.*.nodes[a].a)
+    const right = ir.resolve(f, f.*.nodes[a].b)
+    const l = lowBitsOf(c, id, left, bits)
+    const r = if shift { right } else { lowBitsOf(c, id, right, bits) }
+    if l == left && r == right { return }
+    pay(c)
+    const made = before(c, id, op, l, r)
+    f.*.nodes[id].a = made
+    f.*.valid &= ~ir.A_USES
+}
+
+fn extensionRules(c: *Ctx, id: u32, op: u16, a: u32) -> void {
+    const f = c.*.f
+    const bits = extensionBits(op)
+    const mask = lowMask(bits)
+    if isConst(f, a) {
+        becomesConst(c, id, fold(op, cst(f, a), 0))
+        return
+    }
+    if isSignExtension(op) {
+        if signBits(f, a, DEPTH) >= 65 - bits {
+            becomes(c, id, a)
+            return
+        }
+    } else if ~knownZero(f, a, DEPTH) & ~mask == 0 {
+        becomes(c, id, a)
+        return
+    }
+    // An extension of a wider or equal extension, of a mask that keeps
+    // the low bits whole, of a word put together above them: what is
+    // inside adds nothing below.
+    const kept = lowPart(f, a, mask)
+    if kept != a {
+        pay(c)
+        f.*.nodes[id].a = kept
+        f.*.valid &= ~ir.A_USES
+    }
+    narrowOperands(c, id, kept, bits)
+}
+
+fn compareRules(c: *Ctx, id: u32, a: u32, b: u32) -> void {
+    const f = c.*.f
+    const predicate = f.*.nodes[id].flags
+    if a == b {
+        becomesConst(c, id, compare(predicate, 0, 0))
+        return
+    }
+    if isConst(f, a) && isConst(f, b) {
+        becomesConst(c, id, compare(predicate, cst(f, a), cst(f, b)))
+        return
+    }
+    if isConst(f, a) {
+        pay(c)
+        const n = &f.*.nodes[id]
+        n.*.a = b
+        n.*.b = a
+        n.*.flags = swapped(predicate)
+        return
+    }
+    const equality = predicate == ops.P_EQ || predicate == ops.P_NE
+    if !isConst(f, b) {
+        // (A sum may wrap, so of two places only whether they are one is
+        // known.)
+        var distance: u64 = 0
+        if equality && f.*.nodes[b].ty == ops.T_I64 {
+            if apart(f, a, b, &distance) {
+                becomesConst(c, id, compare(predicate, distance, 0))
+            } else if strange(f, a, b) {
+                becomesConst(c, id, compare(predicate, 1, 0))
+            }
+        }
+        return
+    }
+    const right = cst(f, b)
+    const na = &f.*.nodes[a]
+    const zeros = knownZero(f, a, DEPTH)
+    if right == 0 {
+        if predicate == ops.P_NE && (zeros | 1) == ALL {
+            becomes(c, id, a)
+            return
+        }
+        if predicate == ops.P_EQ && na.*.op == ops.ICMP {
+            remakeCompare(c, id, ops.ICMP, inverse(na.*.flags), ir.resolve(f, na.*.a), ir.resolve(f, na.*.b))
+            return
+        }
+        if predicate == ops.P_EQ && na.*.op == ops.FCMP && (na.*.flags == ops.P_EQ || na.*.flags == ops.P_NE) {
+            remakeCompare(c, id, ops.FCMP, inverse(na.*.flags), ir.resolve(f, na.*.a), ir.resolve(f, na.*.b))
+            return
+        }
+        if equality && (na.*.op == ops.SUB || na.*.op == ops.XOR) && na.*.ty == ops.T_I64 {
+            remakeCompare(c, id, ops.ICMP, predicate, ir.resolve(f, na.*.a), ir.resolve(f, na.*.b))
+            return
+        }
+        if predicate == ops.P_ULT {
+            becomesConst(c, id, 0)
+            return
+        }
+        if predicate == ops.P_UGE {
+            becomesConst(c, id, 1)
+            return
+        }
+        if predicate == ops.P_UGT || predicate == ops.P_ULE {
+            pay(c)
+            f.*.nodes[id].flags = if predicate == ops.P_UGT { ops.P_NE } else { ops.P_EQ }
+            return
+        }
+    }
+    if equality && na.*.op == ops.ADD && na.*.ty == ops.T_I64 && isConst(f, ir.resolve(f, na.*.b)) {
+        const x = ir.resolve(f, na.*.a)
+        const k = konst(c, id, right -% cst(f, ir.resolve(f, na.*.b)))
+        remakeCompare(c, id, ops.ICMP, predicate, x, k)
+        return
+    }
+    // What the bits known to be zero decide.
+    if equality {
+        if right & zeros != 0 { becomesConst(c, id, if predicate == ops.P_EQ { 0 } else { 1 }) }
+        return
+    }
+    if zeros & MIN64 == 0 { return }
+    // 0 <= a <= most, signed and unsigned alike.
+    const most = ~zeros
+    const negative = right & MIN64 != 0
+    var decided: u32 = 2
+    if predicate == ops.P_ULT || predicate == ops.P_LT {
+        if predicate == ops.P_LT && negative { decided = 0 } else if (predicate == ops.P_ULT || !negative) && right > most { decided = 1 }
+    } else if predicate == ops.P_UGE || predicate == ops.P_GE {
+        if predicate == ops.P_GE && negative { decided = 1 } else if (predicate == ops.P_UGE || !negative) && right > most { decided = 0 }
+    } else if predicate == ops.P_UGT || predicate == ops.P_GT {
+        if predicate == ops.P_GT && negative { decided = 1 } else if (predicate == ops.P_UGT || !negative) && right >= most { decided = 0 }
+    } else {
+        if predicate == ops.P_LE && negative { decided = 0 } else if (predicate == ops.P_ULE || !negative) && right >= most { decided = 1 }
+    }
+    if decided != 2 { becomesConst(c, id, @intCast(u64, decided)) }
+}
+
+// A branch on `x != 0` is a branch on x; on `x == 0`, on x with the
+// arms the other way round.
+fn branchRules(c: *Ctx, id: u32) -> void {
+    const f = c.*.f
+    const n = &f.*.nodes[id]
+    const cond = n.*.a
+    const nc = &f.*.nodes[cond]
+    if nc.*.op != ops.ICMP || (nc.*.flags != ops.P_NE && nc.*.flags != ops.P_EQ) { return }
+    const zero = ir.resolve(f, nc.*.b)
+    if !isConst(f, zero) || cst(f, zero) != 0 { return }
+    const x = ir.resolve(f, nc.*.a)
+    if f.*.nodes[x].ty != ops.T_I64 { return }
+    if nc.*.flags == ops.P_EQ {
+        if n.*.b == n.*.c { return }
+        swapArms(f, n.*.block)
+    }
+    pay(c)
+    n.*.a = x
+    f.*.valid &= ~ir.A_USES
+}
+
+// A phi all of whose operands are one value (or itself) is that value.
+fn phiRules(c: *Ctx, id: u32) -> void {
+    const f = c.*.f
+    const count = f.*.blocks[f.*.nodes[id].block].predCount
+    var only: u32 = NONE32
+    var k: u32 = 0
+    while k < count {
+        const v = ir.resolve(f, ir.phiArg(f, id, k))
+        if v != id {
+            if v == NONE32 || (only != NONE32 && only != v) { return }
+            only = v
+        }
+        k += 1
+    }
+    if only == NONE32 { return }
+    becomes(c, id, only)
+}
+
+// A constant added to the base of a load or a store goes into the
+// displacement.
+fn addressRules(c: *Ctx, id: u32) -> void {
+    const f = c.*.f
+    const n = &f.*.nodes[id]
+    const base = &f.*.nodes[n.*.a]
+    if base.*.op != ops.ADD || base.*.ty != ops.T_I64 { return }
+    const offset = ir.resolve(f, base.*.b)
+    if !isConst(f, offset) { return }
+    const m = &f.*.mems[n.*.aux]
+    const total = @intCast(i64, m.*.disp) +% @bitCast(i64, cst(f, offset))
+    if total < -0x40000000 || total > 0x40000000 { return }
+    pay(c)
+    // (The record may be another node's too: a new one.)
+    const record = ir.addMem(f, @intCast(i32, total), f.*.mems[n.*.aux].scale, f.*.mems[n.*.aux].bytes, f.*.mems[n.*.aux].flags, f.*.mems[n.*.aux].cls)
+    f.*.nodes[id].aux = record
+    f.*.nodes[id].a = ir.resolve(f, f.*.nodes[f.*.nodes[id].a].a)
+    f.*.valid &= ~ir.A_USES
+}
+
+// The bits of the float of type ty that is exactly the integer value;
+// false: no float is (the rounding is the running program's).
+pub fn exactFloat(ty: u8, value: i64, out: *u64) -> bool {
+    if value == 0 {
+        out.* = 0
+        return true
+    }
+    const digits: u32 = if ty == ops.T_F32 { 24 } else { 53 }
+    const magnitude = if value < 0 { 0 -% @bitCast(u64, value) } else { @bitCast(u64, value) }
+    const width = 64 - leadingZeros(magnitude)
+    if width - trailingZeros(magnitude) > digits { return false }
+    // (The highest set bit is the one that is not written.)
+    const fraction = if width <= digits { magnitude << @intCast(u6, digits - width) } else { magnitude >> @intCast(u6, width - digits) }
+    const sign: u64 = if value < 0 { 1 } else { 0 }
+    if ty == ops.T_F32 {
+        out.* = (sign << 31) | ((@intCast(u64, width) + 126) << 23) | (fraction & 0x7FFFFF)
+    } else {
+        out.* = (sign << 63) | ((@intCast(u64, width) + 1022) << 52) | (fraction & 0xFFFFFFFFFFFFF)
+    }
+    return true
+}
+
+fn becomesFloat(c: *Ctx, id: u32, ty: u8, bits: u64) -> void {
+    const f = c.*.f
+    const k = ir.constant(f, f.*.nodes[id].block, id, ty, bits)
+    becomes(c, id, k)
+}
+
+// Bits moved between the classes, an integer made a float.
+fn classRules(c: *Ctx, id: u32, op: u16, a: u32) -> void {
+    const f = c.*.f
+    const ty = f.*.nodes[id].ty
+    const na = &f.*.nodes[a]
+    if op == ops.BITCAST {
+        if ty != ops.T_I64 && !ops.isFloat(ty) { return }
+        if na.*.ty == ty {
+            becomes(c, id, a)
+        } else if na.*.op == ops.CONST && (na.*.ty == ops.T_I64 || ops.isFloat(na.*.ty)) {
+            const bits = if ty == ops.T_F32 || na.*.ty == ops.T_F32 { ir.constBits(f, a) & 0xFFFFFFFF } else { ir.constBits(f, a) }
+            if ty == ops.T_I64 { becomesConst(c, id, bits) } else { becomesFloat(c, id, ty, bits) }
+        } else if na.*.op == ops.BITCAST && f.*.nodes[ir.resolve(f, na.*.a)].ty == ty {
+            if ty == ops.T_I64 && na.*.ty == ops.T_F32 { remake(c, id, ops.ZEXT32, ir.resolve(f, na.*.a), NONE32) } else { becomes(c, id, ir.resolve(f, na.*.a)) }
+        } else if ty == ops.T_F32 && na.*.ty == ops.T_I64 {
+            // (Only the low 32 bits are read.)
+            const low = lowOperand(f, a)
+            if low != a {
+                pay(c)
+                f.*.nodes[id].a = low
+                f.*.valid &= ~ir.A_USES
+            }
+        }
+        return
+    }
+    if op == ops.ITOF && isConst(f, a) {
+        var bits: u64 = 0
+        if exactFloat(ty, @bitCast(i64, cst(f, a)), &bits) { becomesFloat(c, id, ty, bits) }
+    }
+}
+
+// The value whose low 32 bits are those of `value`, past extensions and
+// masks that keep them.
+fn lowOperand(f: *ir.Func, value: u32) -> u32 {
+    var at = ir.resolve(f, value)
+    var steps: u32 = 0
+    while steps < 8 {
+        const n = &f.*.nodes[at]
+        if n.*.op == ops.ZEXT32 || n.*.op == ops.SEXT32 {
+            at = ir.resolve(f, n.*.a)
+        } else if n.*.op == ops.AND && n.*.ty == ops.T_I64 && isConst(f, ir.resolve(f, n.*.b)) && cst(f, ir.resolve(f, n.*.b)) & 0xFFFFFFFF == 0xFFFFFFFF {
+            at = ir.resolve(f, n.*.a)
+        } else if n.*.op == ops.OR && n.*.ty == ops.T_I64 && knownZero(f, n.*.b, 2) & 0xFFFFFFFF == 0xFFFFFFFF {
+            at = ir.resolve(f, n.*.a)
+        } else if n.*.op == ops.OR && n.*.ty == ops.T_I64 && knownZero(f, n.*.a, 2) & 0xFFFFFFFF == 0xFFFFFFFF {
+            at = ir.resolve(f, n.*.b)
+        } else {
+            break
+        }
+        steps += 1
+    }
+    return at
+}
+
+// A call through the address of a function is a direct call of it: the
+// inliner may take it, and the processor reads no register to find it.
+fn callRules(c: *Ctx, id: u32) -> void {
+    const f = c.*.f
+    const n = &f.*.nodes[id]
+    if n.*.a == NONE32 || f.*.calls[n.*.aux].sym != NONE32 { return }
+    const callee = &f.*.nodes[n.*.a]
+    if callee.*.op != ops.GADDR || callee.*.b != 0 { return }
+    var sym = callee.*.a
+    if f.*.syms[sym].kind != ir.SYM_FUNC {
+        const s = f.*.session
+        var target: client.FunctionRef = undefined
+        if !s.*.client.function(s.*.client.context, f.*.syms[sym].client, &target) { return }
+        sym = ir.funcSym(f, target.name, @intCast(u32, target.length), target.client)
+    }
+    pay(c)
+    f.*.calls[f.*.nodes[id].aux].sym = sym
+    f.*.nodes[id].a = NONE32
+    f.*.valid &= ~ir.A_USES
+}
+
+// What a load like m of the symbol's data at `offset` brings, where the
+// client knows those bytes for ever.
+pub fn constantBits(f: *ir.Func, symbol: u32, offset: i64, m: *const ir.Mem, out: *u64) -> bool {
+    const sym = &f.*.syms[symbol]
+    if sym.*.kind != ir.SYM_EXTERNAL || sym.*.client == 0 || offset < 0 || m.*.bytes > 8 { return false }
+    var word: [8]u8 = undefined
+    var view: [*]u8 = undefined
+    unsafe { view = @ptrCast([*]u8, &word) }
+    const s = f.*.session
+    if !s.*.client.constantBytes(s.*.client.context, sym.*.client, @intCast(usize, offset), @intCast(usize, m.*.bytes), view) { return false }
+    var bits: u64 = 0
+    var k: usize = 0
+    while k < @intCast(usize, m.*.bytes) {
+        bits |= @intCast(u64, word[k]) << @intCast(u6, k * 8)
+        k += 1
+    }
+    if m.*.flags & ir.M_SIGNED != 0 && m.*.bytes < 8 {
+        const shift = @intCast(u6, 64 - @intCast(u64, m.*.bytes) * 8)
+        bits = @bitCast(u64, @bitCast(i64, bits << shift) >> shift)
+    }
+    out.* = bits
+    return true
+}
+
+// A load of constant data at a place known whole is what is there.
+fn constantLoad(c: *Ctx, id: u32) -> bool {
+    const f = c.*.f
+    const n = &f.*.nodes[id]
+    const base = &f.*.nodes[n.*.a]
+    if base.*.op != ops.GADDR || n.*.b != NONE32 || n.*.ty > ops.T_F64 { return false }
+    const m = &f.*.mems[n.*.aux]
+    const offset = @intCast(i64, @bitCast(i32, base.*.b)) + @intCast(i64, m.*.disp)
+    var bits: u64 = 0
+    if !constantBits(f, base.*.a, offset, m, &bits) { return false }
+    const value = ir.constant(f, n.*.block, id, n.*.ty, bits)
+    pay(c)
+    ir.forward(f, id, value)
+    return true
+}
+
+fn visit(c: *Ctx, id: u32) -> void {
+    const f = c.*.f
+    const n = &f.*.nodes[id]
+    const op = n.*.op
+    const info = ir.opInfo(f, op)
+    f.*.currentSource = f.*.sources[id]
+    const ka = ops.kindA(info)
+    const kb = ops.kindB(info)
+    const kc = ops.kindC(info)
+    if ka == ops.K_VALUE || ka == ops.K_VALUE_OPT { n.*.a = ir.resolve(f, n.*.a) }
+    if kb == ops.K_VALUE || kb == ops.K_VALUE_OPT { n.*.b = ir.resolve(f, n.*.b) }
+    if kc == ops.K_VALUE || kc == ops.K_VALUE_OPT { n.*.c = ir.resolve(f, n.*.c) }
+    const a = n.*.a
+    const b = n.*.b
+    if op == ops.PHI {
+        phiRules(c, id)
+        return
+    }
+    if op == ops.BRIF {
+        branchRules(c, id)
+        return
+    }
+    if op == ops.LOAD && constantLoad(c, id) { return }
+    if op == ops.LOAD || op == ops.STORE {
+        if op == ops.STORE {
+            const value = stored(f, n.*.c, @intCast(u32, f.*.mems[n.*.aux].bytes))
+            if value != n.*.c {
+                pay(c)
+                n.*.c = value
+                f.*.valid &= ~ir.A_USES
+            }
+        }
+        addressRules(c, id)
+        return
+    }
+    if op == ops.CALL {
+        callRules(c, id)
+        return
+    }
+    if op == ops.ARMW && n.*.flags == ATOMIC_SUB && isConst(f, n.*.c) {
+        // An atomic difference with a constant is a sum: xadd, no neg.
+        const k = konst(c, id, 0 -% cst(f, n.*.c))
+        pay(c)
+        f.*.nodes[id].flags = ATOMIC_ADD
+        f.*.nodes[id].c = k
+        f.*.valid &= ~ir.A_USES
+        return
+    }
+    if op == ops.SELECT {
+        selectRules(c, id)
+        return
+    }
+    if op == ops.ICMP {
+        if f.*.nodes[a].ty == ops.T_I64 && f.*.nodes[b].ty == ops.T_I64 { compareRules(c, id, a, b) }
+        return
+    }
+    if op == ops.BITCAST || op == ops.ITOF {
+        classRules(c, id, op, a)
+        return
+    }
+    if n.*.ty != ops.T_I64 { return }
+    if extensionBits(op) != 0 {
+        extensionRules(c, id, op, a)
+        return
+    }
+    if op == ops.NEG || op == ops.NOT {
+        const na = &f.*.nodes[a]
+        if isConst(f, a) {
+            becomesConst(c, id, fold(op, cst(f, a), 0))
+        } else if na.*.op == op {
+            becomes(c, id, ir.resolve(f, na.*.a))
+        } else if op == ops.NEG && na.*.op == ops.SUB && na.*.ty == ops.T_I64 {
+            remake(c, id, ops.SUB, ir.resolve(f, na.*.b), ir.resolve(f, na.*.a))
+        }
+        return
+    }
+    const binary = op == ops.ADD || op == ops.SUB || op == ops.MUL || op == ops.AND || op == ops.OR || op == ops.XOR || op == ops.SHL || op == ops.SHR || op == ops.SAR || op == ops.SDIV || op == ops.SREM || op == ops.UDIV || op == ops.UREM
+    if !binary { return }
+    if f.*.nodes[a].ty != ops.T_I64 || f.*.nodes[b].ty != ops.T_I64 { return }
+    if isConst(f, a) && isConst(f, b) {
+        if foldable(op, cst(f, a), cst(f, b)) { becomesConst(c, id, fold(op, cst(f, a), cst(f, b))) }
+        return
+    }
+    if op == ops.ADD || op == ops.MUL || op == ops.AND || op == ops.OR || op == ops.XOR {
+        // The constant on the right.
+        if isConst(f, a) {
+            pay(c)
+            n.*.a = b
+            n.*.b = a
+            return
+        }
+    }
+    if op == ops.ADD {
+        addRules(c, id, a, b)
+    } else if op == ops.SUB {
+        subRules(c, id, a, b)
+    } else if op == ops.MUL {
+        mulRules(c, id, a, b)
+    } else if op == ops.AND || op == ops.OR || op == ops.XOR {
+        bitRules(c, id, op, a, b)
+    } else if op == ops.SHL || op == ops.SHR || op == ops.SAR {
+        shiftRules(c, id, op, a, b)
+    } else {
+        divisionRules(c, id, op, a, b)
+    }
+}
+
+// The number of rewrites.
+pub fn run(f: *ir.Func) -> u32 {
+    const s = f.*.session
+    var ctx: Ctx = undefined
+    const c = &ctx
+    c.*.f = f
+    c.*.changes = 0
+    const saved_source = f.*.currentSource
+    // (No mark and release here: the nodes made are the function's.)
+    var order: [*]u32 = undefined
+    unsafe { order = @ptrCast([*]u32, ir.alloc(s, (@intCast(usize, f.*.blockCount) + 1) * 4, 4)) }
+    var round: u32 = 0
+    while round < ROUNDS {
+        const made = c.*.changes
+        // (The order is made anew: the one an earlier pass left may lie
+        // in memory given back since.)
+        f.*.valid &= ~ir.A_RPO
+        cfg.rpo(f)
+        countReaders(c)
+        const count = f.*.rpoCount
+        var k: u32 = 0
+        while k < count {
+            order[k] = f.*.rpoOrder[k]
+            k += 1
+        }
+        k = 0
+        while k < count {
+            var at = f.*.blocks[order[k]].first
+            while at != NONE32 {
+                const next = f.*.nodes[at].next
+                if s.*.fuel == 0 { break }
+                // (A node made anew is looked at again at once: its
+                // rules may go on.)
+                var again: u32 = 0
+                while again < 5 && f.*.nodes[at].block != NONE32 && s.*.fuel != 0 {
+                    const seen = c.*.changes
+                    visit(c, at)
+                    if c.*.changes == seen { break }
+                    again += 1
+                }
+                at = next
+            }
+            k += 1
+        }
+        if c.*.changes == made { break }
+        round += 1
+    }
+    f.*.currentSource = saved_source
+    if c.*.changes != 0 {
+        ir.sweep(f)
+        f.*.valid &= ~ir.A_USES
+    }
+    return c.*.changes
+}
