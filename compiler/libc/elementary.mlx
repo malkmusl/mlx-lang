@@ -1,0 +1,1637 @@
+// The elementary functions of libm that programs call in their inner loops
+// (JavaScript's Math too), by tables and short polynomials: e^x, 2^x, the
+// logarithms and powers within 0.7 ulp, the sines and arc functions within
+// 1.6 (README.md has the figures, tests/math.c the limits). SSE2, and a
+// second text for processors with FMA where that is shorter.
+//
+//   e^x     x = k ln 2 / 128 + r: 2^(k/128) from the table (its double and
+//           what that leaves out) times 1 + r + ... + r^5/120.
+//   ln x    x = 2^k z, z in one of 128 intervals with a c near its middle:
+//           r = z/c - 1 without an error, since 1/c has 12 bits and z is
+//           taken in two parts; ln x = k ln 2 + ln c + ln(1 + r), the large
+//           terms in two parts each. In the interval around 1, c is 1.
+//   x^y     ln x in two doubles (some 68 bits), times y, then e^ of both.
+//
+// The tables are tools/libm_tables.py's. Each function's usual path has no
+// call and no aggregate; what is out of its range goes to a function of
+// its own (...Slowly).
+const tables = @import("./libm_tables.mlx")
+const math = @import("../../std/src/math.mlx")
+
+const SIGN_BIT: u64 = 9223372036854775808
+const ABS_MASK: u64 = 9223372036854775807
+const INFINITY_BITS: u64 = 9218868437227405312
+const ONE_BITS: u64 = 4607182418800017408
+// The exponent's bits and the sign.
+const TOP_12: u64 = 18442240474082181120
+// Where the first of the logarithm's intervals begins (0x3FE60AAAAAAA0000:
+// 1 is near the middle of one).
+const INTERVALS_FROM: u64 = 4604379397156896768
+
+inline fn bits(x: f64) -> u64 { return @bitCast(u64, x) }
+inline fn fromBits(b: u64) -> f64 { return @bitCast(f64, b) }
+inline fn exponentAndTables() -> [*]const f64 { return unsafe { @ptrFromInt([*]const f64, @intFromPtr(&tables.EXP)) } }
+inline fn logarithmTables() -> [*]const f64 { return unsafe { @ptrFromInt([*]const f64, @intFromPtr(&tables.LOG)) } }
+inline fn infinity() -> f64 { return fromBits(INFINITY_BITS) }
+
+// --- the processor -----------------------------------------------------------
+
+// Whether it multiplies and adds with one rounding (FMA3): 0 not asked
+// yet, 1 no, 2 yes. The two texts' results may differ in the last bit.
+var fusing: u32 = 0
+
+const Answer = struct { eax: u32, ebx: u32, ecx: u32, edx: u32 }
+
+noinline fn askMachine() -> bool {
+    const has = unsafe { @asm(Answer, "cpuid", .eax = inout(rax, @intCast(u32, 1)), .ebx = out(rbx), .ecx = inout(rcx, @intCast(u32, 0)), .edx = out(rdx)) }
+    // FMA, AVX and XGETBV, and the system keeping ymm for a thread.
+    const wanted: u32 = (1 << 12) | (1 << 27) | (1 << 28)
+    var fuses = has.ecx & wanted == wanted
+    if fuses {
+        const kept = unsafe { @asm(u32, "xgetbv", .low = out(rax), .index = in(rcx, @intCast(u32, 0)), features(xsave), clobber(rdx)) }
+        fuses = kept & 6 == 6
+    }
+    @atomicStore(u32, &fusing, if fuses { 2 } else { 1 }, monotonic)
+    return fuses
+}
+
+pub inline fn fuses() -> bool { return fusing == 2 || (fusing == 0 && askMachine()) }
+
+// For tests: without FMA (0), or as the processor has it (1); whether it
+// is used now.
+pub export fn __mlxlibm_fuse(allowed: i32) -> i32 {
+    if allowed == 0 { @atomicStore(u32, &fusing, 1, monotonic) } else { _ = askMachine() }
+    return if fuses() { 1 } else { 0 }
+}
+
+// --- e^x and 2^x -------------------------------------------------------------
+
+pub export fn exp(x: f64) -> f64 {
+    // (2^-54 <= |x| < 690: the result and what is added to it are normal
+    // doubles.)
+    if (bits(x) & ABS_MASK) -% 4363988038922010624 >= 285292481082294272 { return expSlowly(x, 0.0, 0) }
+    // k = x 128 / ln 2, r = x - k ln 2 / 128, 2^(k/128) (1 + r + ...).
+    return unsafe { @asm(f64, "
+        lea rax, [{table}]
+        movsd xmm1, [rax]
+        movsd xmm7, [rax + 8]
+        mulsd xmm1, xmm0
+        addsd xmm1, xmm7
+        movq rcx, xmm1
+        subsd xmm1, xmm7
+        movsd xmm2, [rax + 16]
+        mulsd xmm2, xmm1
+        subsd xmm0, xmm2
+        mulsd xmm1, [rax + 24]
+        subsd xmm0, xmm1
+        mov rdx, rcx
+        and edx, 127
+        shl edx, 4
+        shl rcx, 45
+        add rcx, [rax + rdx + 136]
+        movsd xmm3, [rax + rdx + 128]
+        addsd xmm3, xmm0
+        movsd xmm4, [rax + 40]
+        mulsd xmm4, xmm0
+        addsd xmm4, [rax + 32]
+        movsd xmm5, [rax + 56]
+        mulsd xmm5, xmm0
+        addsd xmm5, [rax + 48]
+        mulsd xmm0, xmm0
+        mulsd xmm4, xmm0
+        addsd xmm3, xmm4
+        mulsd xmm0, xmm0
+        mulsd xmm5, xmm0
+        addsd xmm3, xmm5
+        movq xmm0, rcx
+        mulsd xmm3, xmm0
+        addsd xmm0, xmm3
+        ", .x = inout(xmm0, x), .table = symbol(tables.EXP), clobber(rax, rcx, rdx, xmm1, xmm2, xmm3, xmm4, xmm5, xmm7)) }
+}
+
+// e^(x + tail), negated where `sign` is the sign bit, for any x.
+fn expSlowly(x: f64, tail: f64, sign: u64) -> f64 {
+    const top = (bits(x) >> 52) & 2047
+    if top < 969 { return fromBits(bits(1.0 + x) | sign) }
+    if top >= 1033 {
+        if bits(x) == INFINITY_BITS | SIGN_BIT { return fromBits(sign) }
+        if top == 2047 { return 1.0 + x }
+        return if x < 0.0 { fromBits(sign) } else { fromBits(INFINITY_BITS | sign) }
+    }
+    const t = exponentAndTables()
+    const shifted = x * t[0] + t[1]
+    const k = bits(shifted)
+    const whole = shifted - t[1]
+    const r = ((x - whole * t[2]) - whole * t[3]) + tail
+    const at = 16 + (k & 127) * 2
+    const r2 = r * r
+    const more = (t[at] + r) + r2 * (t[4] + r * t[5]) + (r2 * r2) * (t[6] + r * t[7])
+    return scaled(bits(t[at + 1]) +% (k << 45), more, whole < 0.0, sign)
+}
+
+// s (1 + more), s the double of `scale`, whose exponent may have left its
+// field (by less than 512 either way): rounded once.
+fn scaled(scale: u64, more: f64, down: bool, sign: u64) -> f64 {
+    if !down {
+        // (2^1009.)
+        const s = fromBits(scale -% 4544132024016830464)
+        return (s + s * more) * fromBits(9151314442816847872 | sign)
+    }
+    const s = fromBits(scale +% 4602678819172646912)
+    var y = s + s * more
+    if y < 1.0 {
+        // Below the normal doubles: rounded to where its last bit will be
+        // first, so that the last product drops nothing.
+        const high = 1.0 + y
+        const low = ((1.0 - high) + y) + ((s - y) + s * more)
+        y = (high + low) - 1.0
+    }
+    return fromBits(bits(y * fromBits(4503599627370496)) | sign)
+}
+
+pub export fn exp2(x: f64) -> f64 {
+    // (2^-54 <= |x| < 928.)
+    if (bits(x) & ABS_MASK) -% 4363988038922010624 >= 287385951221579776 { return exp2Slowly(x) }
+    // k = 128 x, r = x - k / 128, 2^(k/128) (1 + r ln 2 + ...).
+    return unsafe { @asm(f64, "
+        lea rax, [{table}]
+        movsd xmm7, [rax + 64]
+        movaps xmm1, xmm0
+        addsd xmm1, xmm7
+        movq rcx, xmm1
+        subsd xmm1, xmm7
+        subsd xmm0, xmm1
+        mov rdx, rcx
+        and edx, 127
+        shl edx, 4
+        shl rcx, 45
+        add rcx, [rax + rdx + 136]
+        movsd xmm3, [rax + rdx + 128]
+        movsd xmm2, [rax + 72]
+        mulsd xmm2, xmm0
+        addsd xmm3, xmm2
+        movsd xmm4, [rax + 88]
+        mulsd xmm4, xmm0
+        addsd xmm4, [rax + 80]
+        movsd xmm5, [rax + 104]
+        mulsd xmm5, xmm0
+        addsd xmm5, [rax + 96]
+        mulsd xmm0, xmm0
+        mulsd xmm4, xmm0
+        addsd xmm3, xmm4
+        mulsd xmm0, xmm0
+        mulsd xmm5, xmm0
+        addsd xmm3, xmm5
+        movq xmm0, rcx
+        mulsd xmm3, xmm0
+        addsd xmm0, xmm3
+        ", .x = inout(xmm0, x), .table = symbol(tables.EXP), clobber(rax, rcx, rdx, xmm1, xmm2, xmm3, xmm4, xmm5, xmm7)) }
+}
+
+fn exp2Slowly(x: f64) -> f64 {
+    const top = (bits(x) >> 52) & 2047
+    if top < 969 || x != x { return 1.0 + x }
+    if x >= 1024.0 { return infinity() }
+    if x <= -1075.0 { return 0.0 }
+    const t = exponentAndTables()
+    const shifted = x + t[8]
+    const k = bits(shifted)
+    const whole = shifted - t[8]
+    const r = x - whole
+    const at = 16 + (k & 127) * 2
+    const r2 = r * r
+    const more = (t[at] + r * t[9]) + r2 * (t[10] + r * t[11]) + (r2 * r2) * (t[12] + r * t[13])
+    return scaled(bits(t[at + 1]) +% (k << 45), more, whole < 0.0, 0)
+}
+
+// --- the logarithms ----------------------------------------------------------
+
+// The bits of a positive x below the normal doubles, times 2^52, their
+// exponent 52 less; 0 for what has no logarithm here.
+fn lifted(x: f64) -> u64 {
+    if !(x > 0.0) || bits(x) == INFINITY_BITS { return 0 }
+    return bits(x * 4503599627370496.0) -% 234187180623265792
+}
+
+fn noLogarithm(x: f64) -> f64 {
+    if x == 0.0 { return fromBits(INFINITY_BITS | SIGN_BIT) }
+    if bits(x) == INFINITY_BITS || x != x { return x + x }
+    return fromBits(9221120237041090560)
+}
+
+pub export fn log(x: f64) -> f64 {
+    var from = bits(x)
+    if from -% 4503599627370496 >= 9214364837600034816 {
+        from = lifted(x)
+        if from == 0 { return noLogarithm(x) }
+    }
+    if fuses() {
+        return unsafe { @asm(f64, "
+        mov rax, {from}
+        mov rcx, {above}
+        mov rdx, rcx
+        shr rdx, 45
+        and edx, 127
+        shl edx, 6
+        sar rcx, 52
+        vxorps xmm6, xmm6, xmm6
+        vcvtsi2sd xmm6, xmm6, rcx
+        shl rcx, 52
+        sub rax, rcx
+        vmovq xmm0, rax
+        lea r8, [{table}]
+        add rdx, r8
+        // r0 = z/c - 1 as rounded, r1 what that dropped, r.
+        vmovsd xmm3, [rdx + 256]
+        vmulsd xmm1, xmm0, xmm3
+        vfmsub213sd xmm0, xmm3, xmm1
+        vsubsd xmm1, xmm1, [r8 + 184]
+        vaddsd xmm2, xmm1, xmm0
+        // k ln 2 + ln c + r0, what that drops, the small parts and r1.
+        vmovsd xmm4, [rdx + 264]
+        vfmadd231sd xmm4, xmm6, [r8]
+        vmulsd xmm6, xmm6, [r8 + 8]
+        vaddsd xmm6, xmm6, [rdx + 272]
+        vaddsd xmm5, xmm4, xmm1
+        vsubsd xmm4, xmm4, xmm5
+        vaddsd xmm4, xmm4, xmm1
+        vaddsd xmm0, xmm0, xmm6
+        vaddsd xmm0, xmm0, xmm4
+        vmovsd xmm1, [r8 + 72]
+        vfmadd213sd xmm1, xmm2, [r8 + 64]
+        vmovsd xmm3, [r8 + 88]
+        vfmadd213sd xmm3, xmm2, [r8 + 80]
+        vmovsd xmm4, [r8 + 104]
+        vfmadd213sd xmm4, xmm2, [r8 + 96]
+        vmulsd xmm2, xmm2, xmm2
+        vfmadd231sd xmm3, xmm4, xmm2
+        vfmadd231sd xmm1, xmm3, xmm2
+        vfmadd231sd xmm0, xmm1, xmm2
+        vaddsd xmm0, xmm0, xmm5
+        ", .y = out(xmm0), .from = in(rsi, from), .above = in(rdi, from -% INTERVALS_FROM), .table = symbol(tables.LOG), features(fma), clobber(rax, rcx, rdx, r8, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6)) }
+    }
+    return unsafe { @asm(f64, "
+        // z's bits, k, z in two parts, the interval's row.
+        mov rax, {from}
+        mov rcx, {above}
+        mov rdx, rcx
+        shr rdx, 45
+        and edx, 127
+        shl edx, 6
+        sar rcx, 52
+        xorps xmm6, xmm6
+        cvtsi2sd xmm6, rcx
+        shl rcx, 52
+        sub rax, rcx
+        movq xmm0, rax
+        sub rax, -2147483648
+        shr rax, 32
+        shl rax, 32
+        movq xmm1, rax
+        lea r8, [{table}]
+        add rdx, r8
+        // r0 = first part / c - 1, r1 = second part / c, r.
+        movsd xmm3, [rdx + 256]
+        subsd xmm0, xmm1
+        mulsd xmm0, xmm3
+        mulsd xmm1, xmm3
+        subsd xmm1, [r8 + 184]
+        movaps xmm2, xmm1
+        addsd xmm2, xmm0
+        // k ln 2 + ln c + r0, what that drops, the small parts and r1.
+        movsd xmm4, [r8]
+        mulsd xmm4, xmm6
+        addsd xmm4, [rdx + 264]
+        mulsd xmm6, [r8 + 8]
+        addsd xmm6, [rdx + 272]
+        movaps xmm5, xmm4
+        addsd xmm5, xmm1
+        subsd xmm4, xmm5
+        addsd xmm4, xmm1
+        addsd xmm0, xmm6
+        addsd xmm0, xmm4
+        // The series from r^2 on.
+        movsd xmm1, [r8 + 72]
+        mulsd xmm1, xmm2
+        addsd xmm1, [r8 + 64]
+        movsd xmm3, [r8 + 88]
+        mulsd xmm3, xmm2
+        addsd xmm3, [r8 + 80]
+        movsd xmm4, [r8 + 104]
+        mulsd xmm4, xmm2
+        addsd xmm4, [r8 + 96]
+        mulsd xmm2, xmm2
+        mulsd xmm4, xmm2
+        addsd xmm3, xmm4
+        mulsd xmm3, xmm2
+        addsd xmm1, xmm3
+        mulsd xmm1, xmm2
+        addsd xmm0, xmm1
+        addsd xmm0, xmm5
+        ", .y = out(xmm0), .from = in(rsi, from), .above = in(rdi, from -% INTERVALS_FROM), .table = symbol(tables.LOG), clobber(rax, rcx, rdx, r8, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6)) }
+}
+
+pub export fn log2(x: f64) -> f64 {
+    var from = bits(x)
+    if from -% 4503599627370496 >= 9214364837600034816 {
+        from = lifted(x)
+        if from == 0 { return noLogarithm(x) }
+    }
+    if fuses() {
+        return unsafe { @asm(f64, "
+        mov rax, {from}
+        mov rcx, {above}
+        mov rdx, rcx
+        shr rdx, 45
+        and edx, 127
+        shl edx, 6
+        sar rcx, 52
+        vxorps xmm6, xmm6, xmm6
+        vcvtsi2sd xmm6, xmm6, rcx
+        shl rcx, 52
+        sub rax, rcx
+        vmovq xmm0, rax
+        lea r8, [{table}]
+        add rdx, r8
+        // r0 = z/c - 1 as rounded, r1 what that dropped, r.
+        vmovsd xmm3, [rdx + 256]
+        vmulsd xmm1, xmm0, xmm3
+        vfmsub213sd xmm0, xmm3, xmm1
+        vsubsd xmm1, xmm1, [r8 + 184]
+        vaddsd xmm2, xmm1, xmm0
+        // r / ln 2 in two parts, the first on k + log2 c.
+        vsubsd xmm1, xmm1, xmm2
+        vaddsd xmm0, xmm0, xmm1
+        vmovsd xmm3, [r8 + 32]
+        vmulsd xmm0, xmm0, xmm3
+        vmulsd xmm1, xmm2, xmm3
+        vfmsub213sd xmm3, xmm2, xmm1
+        vaddsd xmm0, xmm0, xmm3
+        vaddsd xmm6, xmm6, [rdx + 280]
+        vaddsd xmm5, xmm6, xmm1
+        vsubsd xmm6, xmm6, xmm5
+        vaddsd xmm6, xmm6, xmm1
+        vfmadd231sd xmm0, xmm2, [r8 + 40]
+        vaddsd xmm0, xmm0, [rdx + 288]
+        vaddsd xmm0, xmm0, xmm6
+        vmovsd xmm1, [r8 + 136]
+        vfmadd213sd xmm1, xmm2, [r8 + 128]
+        vmovsd xmm3, [r8 + 152]
+        vfmadd213sd xmm3, xmm2, [r8 + 144]
+        vmovsd xmm4, [r8 + 168]
+        vfmadd213sd xmm4, xmm2, [r8 + 160]
+        vmulsd xmm2, xmm2, xmm2
+        vfmadd231sd xmm3, xmm4, xmm2
+        vfmadd231sd xmm1, xmm3, xmm2
+        vfmadd231sd xmm0, xmm1, xmm2
+        vaddsd xmm0, xmm0, xmm5
+        ", .y = out(xmm0), .from = in(rsi, from), .above = in(rdi, from -% INTERVALS_FROM), .table = symbol(tables.LOG), features(fma), clobber(rax, rcx, rdx, r8, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6)) }
+    }
+    return unsafe { @asm(f64, "
+        // z's bits, k, z in two parts, the interval's row.
+        mov rax, {from}
+        mov rcx, {above}
+        mov rdx, rcx
+        shr rdx, 45
+        and edx, 127
+        shl edx, 6
+        sar rcx, 52
+        xorps xmm6, xmm6
+        cvtsi2sd xmm6, rcx
+        shl rcx, 52
+        sub rax, rcx
+        movq xmm0, rax
+        sub rax, -2147483648
+        shr rax, 32
+        shl rax, 32
+        movq xmm1, rax
+        lea r8, [{table}]
+        add rdx, r8
+        // r0 = first part / c - 1, r1 = second part / c, r.
+        movsd xmm3, [rdx + 256]
+        subsd xmm0, xmm1
+        mulsd xmm0, xmm3
+        mulsd xmm1, xmm3
+        subsd xmm1, [r8 + 184]
+        movaps xmm2, xmm1
+        addsd xmm2, xmm0
+        // r's first 26 bits times 1 / ln 2's, an exact product, on k + log2 c.
+        movq rax, xmm2
+        shr rax, 27
+        shl rax, 27
+        movq xmm3, rax
+        subsd xmm1, xmm3
+        addsd xmm0, xmm1
+        mulsd xmm0, [r8 + 32]
+        mulsd xmm3, [r8 + 32]
+        addsd xmm6, [rdx + 280]
+        movaps xmm5, xmm6
+        addsd xmm5, xmm3
+        subsd xmm6, xmm5
+        addsd xmm6, xmm3
+        movsd xmm1, [r8 + 40]
+        mulsd xmm1, xmm2
+        addsd xmm0, xmm1
+        addsd xmm0, [rdx + 288]
+        addsd xmm0, xmm6
+        movsd xmm1, [r8 + 136]
+        mulsd xmm1, xmm2
+        addsd xmm1, [r8 + 128]
+        movsd xmm3, [r8 + 152]
+        mulsd xmm3, xmm2
+        addsd xmm3, [r8 + 144]
+        movsd xmm4, [r8 + 168]
+        mulsd xmm4, xmm2
+        addsd xmm4, [r8 + 160]
+        mulsd xmm2, xmm2
+        mulsd xmm4, xmm2
+        addsd xmm3, xmm4
+        mulsd xmm3, xmm2
+        addsd xmm1, xmm3
+        mulsd xmm1, xmm2
+        addsd xmm0, xmm1
+        addsd xmm0, xmm5
+        ", .y = out(xmm0), .from = in(rsi, from), .above = in(rdi, from -% INTERVALS_FROM), .table = symbol(tables.LOG), clobber(rax, rcx, rdx, r8, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6)) }
+}
+
+pub export fn log10(x: f64) -> f64 {
+    var from = bits(x)
+    if from -% 4503599627370496 >= 9214364837600034816 {
+        from = lifted(x)
+        if from == 0 { return noLogarithm(x) }
+    }
+    const t = logarithmTables()
+    const above = from -% INTERVALS_FROM
+    const at = 32 + ((above >> 45) & 127) * 8
+    const k = @floatFromInt(f64, @bitCast(i64, above) >> 52)
+    const z = from -% (above & TOP_12)
+    const high = fromBits((z +% 2147483648) & 18446744069414584320)
+    const r0 = high * t[at] - 1.0
+    const r1 = (fromBits(z) - high) * t[at]
+    const r = r0 + r1
+    const base = k * t[2] + t[at + 5]
+    const part = fromBits(bits(r) & 18446744073575333888)
+    const first = part * t[6]
+    const sum = base + first
+    const low = ((base - sum) + first) + ((((r0 - part) + r1) * t[6] + r * t[7]) + (k * t[3] + t[at + 6]))
+    const r2 = r * r
+    const series = (t[24] + r * t[25]) + r2 * ((t[26] + r * t[27]) + r2 * (t[28] + r * t[29]))
+    return sum + (low + r2 * series)
+}
+
+// --- powers ------------------------------------------------------------------
+
+pub export fn pow(x: f64, y: f64) -> f64 {
+    // (x a positive normal double, 2^-65 <= |y| < 2^63.)
+    if bits(x) -% 4503599627370496 >= 9214364837600034816 || ((bits(y) >> 52) & 2047) -% 958 >= 128 { return powSlowly(x, y) }
+    return power(bits(x), y, 0)
+}
+
+// What the text below answers: x^y, and the exponent y ln x in two parts,
+// for where its power of e is out of the usual range.
+const Powered = struct { value: f64, exponent: f64, tail: f64 }
+
+// x^y for the bits of a positive x, negated where `sign` is the sign bit.
+fn power(from: u64, y: f64, sign: u64) -> f64 {
+    if fuses() { return powerFused(from, y, sign) }
+    const powered = unsafe { @asm(Powered, "
+        // z's bits, k, z in two parts, the interval's row.
+        mov rax, {from}
+        mov rcx, {above}
+        mov rdx, rcx
+        shr rdx, 45
+        and edx, 127
+        shl edx, 6
+        sar rcx, 52
+        xorps xmm6, xmm6
+        cvtsi2sd xmm6, rcx
+        shl rcx, 52
+        sub rax, rcx
+        movq xmm0, rax
+        sub rax, -2147483648
+        shr rax, 32
+        shl rax, 32
+        movq xmm1, rax
+        lea r8, [{table}]
+        add rdx, r8
+        // r0 = first part / c - 1, r1 = second part / c, r.
+        movsd xmm3, [rdx + 256]
+        subsd xmm0, xmm1
+        mulsd xmm0, xmm3
+        mulsd xmm1, xmm3
+        subsd xmm1, [r8 + 184]
+        movaps xmm2, xmm1
+        addsd xmm2, xmm0
+        // k ln 2 + ln c + r0 - r0^2/2 + r1 (xmm10), each sum with what it
+        // drops (xmm4, xmm9).
+        movsd xmm4, [r8]
+        mulsd xmm4, xmm6
+        addsd xmm4, [rdx + 264]
+        mulsd xmm6, [r8 + 8]
+        addsd xmm6, [rdx + 272]
+        movaps xmm5, xmm4
+        addsd xmm5, xmm1
+        subsd xmm4, xmm5
+        addsd xmm4, xmm1
+        movsd xmm3, [r8 + 64]
+        movaps xmm7, xmm1
+        mulsd xmm7, xmm3
+        movaps xmm8, xmm1
+        mulsd xmm8, xmm7
+        movaps xmm9, xmm5
+        addsd xmm9, xmm8
+        subsd xmm5, xmm9
+        addsd xmm5, xmm8
+        addsd xmm4, xmm5
+        movaps xmm10, xmm9
+        addsd xmm10, xmm0
+        subsd xmm9, xmm10
+        addsd xmm9, xmm0
+        // What of r^2/2 r1 brings, and the series from r^3 on.
+        mulsd xmm3, xmm2
+        addsd xmm3, xmm7
+        mulsd xmm3, xmm0
+        addsd xmm3, xmm9
+        addsd xmm6, xmm4
+        addsd xmm6, xmm3
+        movsd xmm1, [r8 + 80]
+        mulsd xmm1, xmm2
+        addsd xmm1, [r8 + 72]
+        movsd xmm3, [r8 + 96]
+        mulsd xmm3, xmm2
+        addsd xmm3, [r8 + 88]
+        movsd xmm5, [r8 + 112]
+        mulsd xmm5, xmm2
+        addsd xmm5, [r8 + 104]
+        movaps xmm4, xmm2
+        mulsd xmm4, xmm4
+        movsd xmm7, [r8 + 120]
+        mulsd xmm7, xmm4
+        addsd xmm5, xmm7
+        mulsd xmm5, xmm4
+        addsd xmm3, xmm5
+        mulsd xmm3, xmm4
+        addsd xmm1, xmm3
+        mulsd xmm2, xmm4
+        mulsd xmm1, xmm2
+        addsd xmm6, xmm1
+        // ln x = xmm0 + xmm10, times y: xmm11 + xmm12.
+        movaps xmm0, xmm10
+        addsd xmm0, xmm6
+        subsd xmm10, xmm0
+        addsd xmm10, xmm6
+        movq rax, xmm0
+        shr rax, 27
+        shl rax, 27
+        movq xmm2, rax
+        movq rax, {y}
+        shr rax, 27
+        shl rax, 27
+        movq xmm11, rax
+        movaps xmm12, {y}
+        subsd xmm12, xmm11
+        mulsd xmm12, xmm2
+        mulsd xmm11, xmm2
+        subsd xmm0, xmm2
+        addsd xmm0, xmm10
+        mulsd xmm0, {y}
+        addsd xmm12, xmm0
+        // e^ of that, as in exp.
+        lea rax, [{powers}]
+        movsd xmm1, [rax]
+        movsd xmm7, [rax + 8]
+        mulsd xmm1, xmm11
+        addsd xmm1, xmm7
+        movq rcx, xmm1
+        subsd xmm1, xmm7
+        movaps xmm0, xmm11
+        movsd xmm2, [rax + 16]
+        mulsd xmm2, xmm1
+        subsd xmm0, xmm2
+        mulsd xmm1, [rax + 24]
+        subsd xmm0, xmm1
+        addsd xmm0, xmm12
+        mov rdx, rcx
+        and edx, 127
+        shl edx, 4
+        shl rcx, 45
+        add rcx, [rax + rdx + 136]
+        movsd xmm3, [rax + rdx + 128]
+        addsd xmm3, xmm0
+        movsd xmm4, [rax + 40]
+        mulsd xmm4, xmm0
+        addsd xmm4, [rax + 32]
+        movsd xmm5, [rax + 56]
+        mulsd xmm5, xmm0
+        addsd xmm5, [rax + 48]
+        mulsd xmm0, xmm0
+        mulsd xmm4, xmm0
+        addsd xmm3, xmm4
+        mulsd xmm0, xmm0
+        mulsd xmm5, xmm0
+        addsd xmm3, xmm5
+        movq xmm0, rcx
+        mulsd xmm3, xmm0
+        addsd xmm0, xmm3
+        ", .value = out(xmm0), .exponent = out(xmm11), .tail = out(xmm12), .from = in(rsi, from), .above = in(rdi, from -% INTERVALS_FROM),
+        .y = in(xmm13, y), .table = symbol(tables.LOG), .powers = symbol(tables.EXP),
+        clobber(rax, rcx, rdx, r8, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, xmm9, xmm10)) }
+    if (bits(powered.exponent) & ABS_MASK) -% 4363988038922010624 >= 285292481082294272 { return expSlowly(powered.exponent, powered.tail, sign) }
+    return fromBits(bits(powered.value) | sign)
+}
+
+// The same by FMA: the products' second parts are exact and short.
+fn powerFused(from: u64, y: f64, sign: u64) -> f64 {
+    const powered = unsafe { @asm(Powered, "
+        mov rax, {from}
+        mov rcx, {above}
+        mov rdx, rcx
+        shr rdx, 45
+        and edx, 127
+        shl edx, 6
+        sar rcx, 52
+        vxorps xmm6, xmm6, xmm6
+        vcvtsi2sd xmm6, xmm6, rcx
+        shl rcx, 52
+        sub rax, rcx
+        vmovq xmm0, rax
+        lea r8, [{table}]
+        add rdx, r8
+        // r0 = z/c - 1 as rounded, r1 what that dropped, r.
+        vmovsd xmm3, [rdx + 256]
+        vmulsd xmm1, xmm0, xmm3
+        vfmsub213sd xmm0, xmm3, xmm1
+        vsubsd xmm1, xmm1, [r8 + 184]
+        vaddsd xmm2, xmm1, xmm0
+        // k ln 2 + ln c + r0 - r0^2/2 (xmm10), and what the sums and the
+        // square drop, with r1 (xmm4).
+        vmovsd xmm4, [rdx + 264]
+        vfmadd231sd xmm4, xmm6, [r8]
+        vmulsd xmm6, xmm6, [r8 + 8]
+        vaddsd xmm6, xmm6, [rdx + 272]
+        vaddsd xmm5, xmm4, xmm1
+        vsubsd xmm4, xmm4, xmm5
+        vaddsd xmm4, xmm4, xmm1
+        vaddsd xmm4, xmm4, xmm6
+        vmulsd xmm7, xmm1, [r8 + 64]
+        vmulsd xmm8, xmm1, xmm7
+        vfmsub213sd xmm7, xmm1, xmm8
+        vaddsd xmm10, xmm5, xmm8
+        vsubsd xmm5, xmm5, xmm10
+        vaddsd xmm5, xmm5, xmm8
+        vaddsd xmm4, xmm4, xmm5
+        vaddsd xmm4, xmm4, xmm7
+        vfnmadd231sd xmm0, xmm0, xmm2
+        vaddsd xmm4, xmm4, xmm0
+        // The series from r^3 on.
+        vmovsd xmm1, [r8 + 80]
+        vfmadd213sd xmm1, xmm2, [r8 + 72]
+        vmovsd xmm3, [r8 + 96]
+        vfmadd213sd xmm3, xmm2, [r8 + 88]
+        vmovsd xmm5, [r8 + 112]
+        vfmadd213sd xmm5, xmm2, [r8 + 104]
+        vmulsd xmm9, xmm2, xmm2
+        vfmadd231sd xmm5, xmm9, [r8 + 120]
+        vfmadd231sd xmm3, xmm5, xmm9
+        vfmadd231sd xmm1, xmm3, xmm9
+        vmulsd xmm2, xmm2, xmm9
+        vfmadd231sd xmm4, xmm1, xmm2
+        // ln x = xmm0 + xmm10, times y: xmm11 + xmm12.
+        vaddsd xmm0, xmm10, xmm4
+        vsubsd xmm10, xmm10, xmm0
+        vaddsd xmm10, xmm10, xmm4
+        vmulsd xmm11, xmm0, {y}
+        vfmsub213sd xmm0, {y}, xmm11
+        vmulsd xmm12, xmm10, {y}
+        vaddsd xmm12, xmm12, xmm0
+        // e^ of that, as in exp.
+        lea rax, [{powers}]
+        vmovsd xmm7, [rax + 8]
+        vmovsd xmm1, [rax]
+        vfmadd213sd xmm1, xmm11, xmm7
+        vmovq rcx, xmm1
+        vsubsd xmm1, xmm1, xmm7
+        vmovaps xmm0, xmm11
+        vfnmadd231sd xmm0, xmm1, [rax + 16]
+        vfnmadd231sd xmm0, xmm1, [rax + 24]
+        vaddsd xmm0, xmm0, xmm12
+        mov rdx, rcx
+        and edx, 127
+        shl edx, 4
+        shl rcx, 45
+        add rcx, [rax + rdx + 136]
+        vaddsd xmm3, xmm0, [rax + rdx + 128]
+        vmovsd xmm4, [rax + 40]
+        vfmadd213sd xmm4, xmm0, [rax + 32]
+        vmovsd xmm5, [rax + 56]
+        vfmadd213sd xmm5, xmm0, [rax + 48]
+        vmulsd xmm0, xmm0, xmm0
+        vfmadd231sd xmm4, xmm5, xmm0
+        vfmadd231sd xmm3, xmm4, xmm0
+        vmovq xmm0, rcx
+        vfmadd213sd xmm0, xmm3, xmm0
+        ", .value = out(xmm0), .exponent = out(xmm11), .tail = out(xmm12), .from = in(rsi, from), .above = in(rdi, from -% INTERVALS_FROM),
+        .y = in(xmm13, y), .table = symbol(tables.LOG), .powers = symbol(tables.EXP), features(fma),
+        clobber(rax, rcx, rdx, r8, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, xmm9, xmm10)) }
+    if (bits(powered.exponent) & ABS_MASK) -% 4363988038922010624 >= 285292481082294272 { return expSlowly(powered.exponent, powered.tail, sign) }
+    return fromBits(bits(powered.value) | sign)
+}
+
+// Whether y is a whole number: 0 not, 1 odd, 2 even.
+fn wholeness(y: u64) -> u32 {
+    const exponent = (y >> 52) & 2047
+    if exponent < 1023 { return 0 }
+    if exponent > 1075 { return 2 }
+    const unit = @intCast(u64, 1) << (1075 - exponent)
+    if y & (unit - 1) != 0 { return 0 }
+    return if y & unit != 0 { 1 } else { 2 }
+}
+
+// The powers of what is not a positive normal double, and those to an
+// exponent that is none, 0, tiny or huge (C's annex F).
+fn powSlowly(x: f64, y: f64) -> f64 {
+    const size = bits(x) & ABS_MASK
+    const exponent = bits(y) & ABS_MASK
+    if exponent == 0 || bits(x) == ONE_BITS { return 1.0 }
+    if x != x || y != y { return x + y }
+    const negative = bits(y) & SIGN_BIT != 0
+    if exponent == INFINITY_BITS {
+        if size == ONE_BITS { return 1.0 }
+        return if (size < ONE_BITS) != negative { 0.0 } else { infinity() }
+    }
+    const kind = wholeness(bits(y))
+    const sign = if bits(x) & SIGN_BIT != 0 && kind == 1 { SIGN_BIT } else { 0 }
+    if size == 0 || size == INFINITY_BITS {
+        return fromBits((if (size == 0) == negative { INFINITY_BITS } else { 0 }) | sign)
+    }
+    if bits(x) & SIGN_BIT != 0 && kind == 0 { return fromBits(9221120237041090560) }
+    if size == ONE_BITS { return fromBits(ONE_BITS | sign) }
+    if exponent >= 4890909195324358656 {
+        // (|y| >= 2^63: whole and even.)
+        return if (size > ONE_BITS) != negative { infinity() } else { 0.0 }
+    }
+    if exponent < 4314448443020935168 { return 1.0 }
+    if size < 4503599627370496 { return power(bits(fromBits(size) * 4503599627370496.0) -% 234187180623265792, y, sign) }
+    return power(size, y, sign)
+}
+
+// --- sine, cosine, tangent ---------------------------------------------------
+//
+// x = k pi / 64 + r, r in two doubles (r0, r1); with S and C of k's step
+// from the table, sin x = S + C r + (S (cos r - 1) + C (sin r - r)). The
+// product C r is exact, since both are taken in two parts, so all that is
+// rounded is small beside the result. The cosine is the sine a quarter of
+// a turn on.
+
+const Turned = struct { value: f64, rest: f64 }
+
+const TURN = "
+        lea r8, [{table}]
+        movsd xmm1, [r8]
+        movsd xmm7, [r8 + 8]
+        mulsd xmm1, {x}
+        addsd xmm1, xmm7
+        movq rcx, xmm1
+        subsd xmm1, xmm7
+        // r0 and r1: x less k pi / 64 in three parts.
+        movaps xmm3, {x}
+        movsd xmm2, [r8 + 16]
+        mulsd xmm2, xmm1
+        subsd xmm3, xmm2
+        movsd xmm2, [r8 + 24]
+        mulsd xmm2, xmm1
+        movaps xmm0, xmm3
+        subsd xmm0, xmm2
+        subsd xmm3, xmm0
+        subsd xmm3, xmm2
+        mulsd xmm1, [r8 + 32]
+        subsd xmm3, xmm1
+        movaps xmm1, xmm0
+        addsd xmm0, xmm3
+        subsd xmm1, xmm0
+        addsd xmm3, xmm1
+        // The step's row; r0 in two parts.
+        add ecx, {quarter}
+        and ecx, 127
+        shl ecx, 5
+        add r8, 128
+        add rcx, r8
+        movq rax, xmm0
+        shr rax, 27
+        shl rax, 27
+        movq xmm4, rax
+        movaps xmm5, xmm0
+        subsd xmm5, xmm4
+        movsd xmm2, [rcx + 16]
+        mulsd xmm4, xmm2
+        mulsd xmm5, xmm2
+        addsd xmm2, [rcx + 24]
+        // S + C r (xmm6), what that drops and the small parts (xmm1).
+        movsd xmm7, [rcx]
+        movaps xmm6, xmm7
+        addsd xmm6, xmm4
+        movaps xmm1, xmm7
+        subsd xmm1, xmm6
+        addsd xmm1, xmm4
+        addsd xmm1, xmm5
+        movsd xmm4, [rcx + 24]
+        mulsd xmm4, xmm0
+        addsd xmm1, xmm4
+        mulsd xmm3, xmm2
+        addsd xmm3, [rcx + 8]
+        addsd xmm1, xmm3
+        // S (cos r - 1) + C (sin r - r).
+        movaps xmm3, xmm0
+        mulsd xmm3, xmm3
+        movsd xmm4, [r8 - 72]
+        mulsd xmm4, xmm3
+        addsd xmm4, [r8 - 80]
+        mulsd xmm4, xmm3
+        addsd xmm4, [r8 - 88]
+        movsd xmm5, [r8 - 48]
+        mulsd xmm5, xmm3
+        addsd xmm5, [r8 - 56]
+        mulsd xmm5, xmm3
+        addsd xmm5, [r8 - 64]
+        mulsd xmm5, xmm7
+        mulsd xmm2, xmm0
+        mulsd xmm4, xmm2
+        addsd xmm4, xmm5
+        mulsd xmm4, xmm3
+        addsd xmm1, xmm4
+        addsd xmm1, xmm6
+"
+
+// The same with FMA, whose products need no parts: half as long a chain.
+const TURN_FUSED = "
+        lea r8, [{table}]
+        vmovapd xmm8, {x}
+        vmovsd xmm7, [r8 + 8]
+        vmovsd xmm1, [r8]
+        vfmadd213sd xmm1, xmm8, xmm7
+        vmovq rcx, xmm1
+        vsubsd xmm1, xmm1, xmm7
+        // r0 and r1: the steps' first part taken exactly, the second as a
+        // product and its rest, the third.
+        vfnmadd231sd xmm8, xmm1, [r8 + 16]
+        vmulsd xmm9, xmm1, [r8 + 88]
+        vsubsd xmm0, xmm8, xmm9
+        vsubsd xmm8, xmm8, xmm0
+        vsubsd xmm8, xmm8, xmm9
+        vfmsub231sd xmm9, xmm1, [r8 + 88]
+        vsubsd xmm8, xmm8, xmm9
+        vfnmadd231sd xmm8, xmm1, [r8 + 120]
+        add ecx, {quarter}
+        and ecx, 127
+        shl ecx, 5
+        lea rcx, [r8 + rcx + 128]
+        // S and C, C r0, r0^2; the two series.
+        vmovsd xmm2, [rcx]
+        vmovsd xmm3, [rcx + 16]
+        vaddsd xmm3, xmm3, [rcx + 24]
+        vmulsd xmm4, xmm3, xmm0
+        vmulsd xmm5, xmm0, xmm0
+        vmovsd xmm6, [r8 + 56]
+        vfmadd213sd xmm6, xmm5, [r8 + 48]
+        vfmadd213sd xmm6, xmm5, [r8 + 40]
+        vmovsd xmm7, [r8 + 80]
+        vfmadd213sd xmm7, xmm5, [r8 + 72]
+        vfmadd213sd xmm7, xmm5, [r8 + 64]
+        // S + C r0 (xmm9), and all that is small beside it.
+        vaddsd xmm9, xmm2, xmm4
+        vsubsd xmm1, xmm2, xmm9
+        vfmadd231sd xmm1, xmm3, xmm0
+        vfmadd213sd xmm8, xmm3, [rcx + 8]
+        vmulsd xmm6, xmm6, xmm4
+        vfmadd231sd xmm6, xmm7, xmm2
+        vfmadd231sd xmm8, xmm6, xmm5
+        vaddsd xmm1, xmm1, xmm8
+        vaddsd xmm1, xmm1, xmm9
+"
+
+// The steps' range: 2^-26 <= |x| < 2^20. A rest below 2^-25 (x beside a
+// multiple of a step) has lost digits: the long way.
+pub export fn sin(x: f64) -> f64 {
+    if (bits(x) & ABS_MASK) -% 4490088828488384512 >= 207165582859042816 { return sinSlowly(x) }
+    if fuses() {
+        const turned = unsafe { @asm(Turned, TURN_FUSED, .value = out(xmm1), .rest = out(xmm0), .x = in(xmm10, x), .quarter = const(0), .table = symbol(tables.TURN), features(fma), clobber(rcx, r8, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, xmm9)) }
+        return if bits(turned.rest) & ABS_MASK < 4494592428115755008 { sinSlowly(x) } else { turned.value }
+    }
+    const turned = unsafe { @asm(Turned, TURN, .value = out(xmm1), .rest = out(xmm0), .x = in(xmm8, x), .quarter = const(0), .table = symbol(tables.TURN),
+        clobber(rax, rcx, r8, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7)) }
+    if bits(turned.rest) & ABS_MASK < 4494592428115755008 { return sinSlowly(x) }
+    return turned.value
+}
+
+pub export fn cos(x: f64) -> f64 {
+    if (bits(x) & ABS_MASK) -% 4490088828488384512 >= 207165582859042816 { return cosSlowly(x) }
+    if fuses() {
+        const turned = unsafe { @asm(Turned, TURN_FUSED, .value = out(xmm1), .rest = out(xmm0), .x = in(xmm10, x), .quarter = const(32), .table = symbol(tables.TURN), features(fma), clobber(rcx, r8, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, xmm9)) }
+        return if bits(turned.rest) & ABS_MASK < 4494592428115755008 { cosSlowly(x) } else { turned.value }
+    }
+    const turned = unsafe { @asm(Turned, TURN, .value = out(xmm1), .rest = out(xmm0), .x = in(xmm8, x), .quarter = const(32), .table = symbol(tables.TURN),
+        clobber(rax, rcx, r8, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7)) }
+    if bits(turned.rest) & ABS_MASK < 4494592428115755008 { return cosSlowly(x) }
+    return turned.value
+}
+
+noinline fn sinSlowly(x: f64) -> f64 { return if bits(x) & ABS_MASK < 4490088828488384512 { x } else { math.sin(x) } }
+noinline fn cosSlowly(x: f64) -> f64 { return if bits(x) & ABS_MASK < 4490088828488384512 { 1.0 } else { math.cos(x) } }
+
+// sin x / cos x, both in two doubles where there is FMA.
+pub export fn tan(x: f64) -> f64 {
+    if (bits(x) & ABS_MASK) -% 4490088828488384512 >= 207165582859042816 || !fuses() { return sin(x) / cos(x) }
+    const turned = unsafe { @asm(Turned, "
+        lea r8, [{table}]
+        vmovapd xmm8, {x}
+        vmovsd xmm7, [r8 + 8]
+        vmovsd xmm1, [r8]
+        vfmadd213sd xmm1, xmm8, xmm7
+        vmovq rcx, xmm1
+        vsubsd xmm1, xmm1, xmm7
+        // r0 and r1: the steps' first part taken exactly, the second as a
+        // product and its rest, the third.
+        vfnmadd231sd xmm8, xmm1, [r8 + 16]
+        vmulsd xmm9, xmm1, [r8 + 88]
+        vsubsd xmm0, xmm8, xmm9
+        vsubsd xmm8, xmm8, xmm0
+        vsubsd xmm8, xmm8, xmm9
+        vfmsub231sd xmm9, xmm1, [r8 + 88]
+        vsubsd xmm8, xmm8, xmm9
+        vfnmadd231sd xmm8, xmm1, [r8 + 120]
+        // The steps' row and the one a quarter on, whose sine is C.
+        lea edx, [rcx + 32]
+        and ecx, 127
+        shl ecx, 5
+        lea rcx, [r8 + rcx + 128]
+        and edx, 127
+        shl edx, 5
+        lea rdx, [r8 + rdx + 128]
+        // S and C, C r0, r0^2; the two series.
+        vmovsd xmm2, [rcx]
+        vmovsd xmm3, [rdx]
+        vmulsd xmm4, xmm3, xmm0
+        vmulsd xmm5, xmm0, xmm0
+        vmovsd xmm6, [r8 + 56]
+        vfmadd213sd xmm6, xmm5, [r8 + 48]
+        vfmadd213sd xmm6, xmm5, [r8 + 40]
+        vmovsd xmm7, [r8 + 80]
+        vfmadd213sd xmm7, xmm5, [r8 + 72]
+        vfmadd213sd xmm7, xmm5, [r8 + 64]
+        // The sine: S + C r0 (xmm9) and the small parts (xmm10).
+        vaddsd xmm9, xmm2, xmm4
+        vsubsd xmm10, xmm2, xmm9
+        vfmadd231sd xmm10, xmm3, xmm0
+        vmovsd xmm11, [rcx + 8]
+        vfmadd231sd xmm11, xmm3, xmm8
+        vmulsd xmm12, xmm6, xmm4
+        vfmadd231sd xmm12, xmm7, xmm2
+        vfmadd231sd xmm11, xmm12, xmm5
+        vaddsd xmm10, xmm10, xmm11
+        // The cosine: C - S r0 (xmm13), the small parts (xmm14), and the two
+        // brought together, since the quotient is by the first alone.
+        vmulsd xmm12, xmm2, xmm0
+        vsubsd xmm13, xmm3, xmm12
+        vsubsd xmm14, xmm3, xmm13
+        vfnmadd231sd xmm14, xmm2, xmm0
+        vmulsd xmm12, xmm12, xmm6
+        vfmsub231sd xmm12, xmm7, xmm3
+        vmulsd xmm12, xmm12, xmm5
+        vfnmadd231sd xmm12, xmm2, xmm8
+        vaddsd xmm12, xmm12, [rdx + 8]
+        vaddsd xmm14, xmm14, xmm12
+        vaddsd xmm12, xmm13, xmm14
+        vsubsd xmm13, xmm13, xmm12
+        vaddsd xmm14, xmm14, xmm13
+        vmovapd xmm13, xmm12
+        // The quotient, and what it is short of.
+        vmovsd xmm1, [r8 + 96]
+        vaddsd xmm1, xmm1, xmm1
+        vxorpd xmm12, xmm12, xmm12
+        vsubsd xmm1, xmm12, xmm1
+        vdivsd xmm1, xmm1, xmm13
+        vmulsd xmm2, xmm9, xmm1
+        vfnmadd231sd xmm9, xmm2, xmm13
+        vaddsd xmm9, xmm9, xmm10
+        vfnmadd231sd xmm9, xmm2, xmm14
+        vfmadd213sd xmm1, xmm9, xmm2
+        ", .value = out(xmm1), .rest = out(xmm0), .x = in(xmm15, x), .table = symbol(tables.TURN), features(fma),
+        clobber(rcx, rdx, r8, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, xmm9, xmm10, xmm11, xmm12, xmm13, xmm14)) }
+    return if bits(turned.rest) & ABS_MASK < 4494592428115755008 { sin(x) / cos(x) } else { turned.value }
+}
+
+// --- the arc functions -------------------------------------------------------
+//
+// The angle of (x, y): n and d the smaller and the larger of |x| and |y|,
+// c = k/32 near n/d (from RCPSS, to 12 bits: any near k will do), t = (n -
+// c d) / (d + c n), whose arc tangent is atan(n/d) - atan(c). c d is exact
+// with d in two parts. The quadrant's base plus or minus atan(c) comes
+// from the table in two doubles.
+
+const ANGLE = "
+        movq rax, xmm0
+        movq rdx, {x}
+        mov rsi, rax
+        shr rsi, 63
+        shl rsi, 63
+        shl rax, 1
+        shr rax, 1
+        mov rcx, rdx
+        shr rcx, 63
+        shl rdx, 1
+        shr rdx, 1
+        xor r9d, r9d
+        mov r10, rax
+        cmp rax, rdx
+        seta r9b
+        cmova rax, rdx
+        cmova rdx, r10
+        // The quadrant's rows (r11), the arc's sign (r9).
+        lea r11, [rcx + rcx]
+        add r11, r9
+        xor r9, rcx
+        shl r9, 63
+        mov r10, r11
+        shl r10, 5
+        add r11, r10
+        lea r8, [{table}]
+        movq xmm0, rax
+        movq xmm1, rdx
+        // (These two write half a register: without the zeros they would
+        // wait for whoever had it before.)
+        xorps xmm2, xmm2
+        xorps xmm3, xmm3
+        cvtsd2ss xmm2, xmm0
+        cvtsd2ss xmm3, xmm1
+        rcpss xmm3, xmm3
+        mulss xmm2, xmm3
+        mulss xmm2, [r8 + 56]
+        cvtss2si ecx, xmm2
+        add r11, rcx
+        shl r11, 4
+        add r11, r8
+        xorps xmm4, xmm4
+        cvtsi2sd xmm4, ecx
+        mulsd xmm4, [r8 + 8]
+        shr rdx, 27
+        shl rdx, 27
+        movq xmm5, rdx
+        movaps xmm3, xmm1
+        subsd xmm3, xmm5
+        mulsd xmm5, xmm4
+        mulsd xmm3, xmm4
+        movaps xmm2, xmm0
+        subsd xmm2, xmm5
+        subsd xmm2, xmm3
+        mulsd xmm0, xmm4
+        addsd xmm0, xmm1
+        divsd xmm2, xmm0
+        movaps xmm3, xmm2
+        mulsd xmm3, xmm3
+        movsd xmm4, [r8 + 40]
+        mulsd xmm4, xmm3
+        addsd xmm4, [r8 + 32]
+        movsd xmm5, [r8 + 24]
+        mulsd xmm5, xmm3
+        addsd xmm5, [r8 + 16]
+        movaps xmm6, xmm3
+        mulsd xmm6, xmm3
+        mulsd xmm4, xmm6
+        addsd xmm5, xmm4
+        mulsd xmm5, xmm3
+        mulsd xmm5, xmm2
+        movq xmm7, r9
+        xorps xmm2, xmm7
+        xorps xmm5, xmm7
+        addsd xmm5, [r11 + 72]
+        movsd xmm3, [r11 + 64]
+        movaps xmm0, xmm3
+        addsd xmm0, xmm2
+        subsd xmm3, xmm0
+        addsd xmm3, xmm2
+        addsd xmm3, xmm5
+        addsd xmm0, xmm3
+        movq xmm7, rsi
+        xorps xmm0, xmm7
+"
+
+const PI: f64 = 3.141592653589793
+const PI_2: f64 = 1.5707963267948966
+const PI_2_LOW: f64 = 0.00000000000000006123233995736766
+const PI_4: f64 = 0.7853981633974483
+
+pub export fn atan(x: f64) -> f64 {
+    // (2^-27 <= |x| < 2^60.)
+    if (bits(x) & ABS_MASK) -% 4485585228861014016 >= 391813167581233152 { return atanSlowly(x) }
+    return unsafe { @asm(f64, ANGLE, .y = inout(xmm0, x), .x = in(xmm8, @floatCast(f64, 1.0)), .table = symbol(tables.ARC),
+        clobber(rax, rcx, rdx, rsi, r8, r9, r10, r11, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7)) }
+}
+
+noinline fn atanSlowly(x: f64) -> f64 {
+    if bits(x) & ABS_MASK < ONE_BITS || x != x { return x }
+    return withSign(PI_2, x)
+}
+
+inline fn withSign(x: f64, from: f64) -> f64 { return fromBits((bits(x) & ABS_MASK) | (bits(from) & SIGN_BIT)) }
+
+pub export fn atan2(y: f64, x: f64) -> f64 {
+    // (Both between 2^-60 and 2^60 in size.)
+    if (bits(x) & ABS_MASK) -% 4336966441157787648 >= 540431955284459520 || (bits(y) & ABS_MASK) -% 4336966441157787648 >= 540431955284459520 { return atan2Slowly(y, x) }
+    return angle(y, x)
+}
+
+fn angle(y: f64, x: f64) -> f64 {
+    return unsafe { @asm(f64, ANGLE, .y = inout(xmm0, y), .x = in(xmm8, x), .table = symbol(tables.ARC),
+        clobber(rax, rcx, rdx, rsi, r8, r9, r10, r11, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7)) }
+}
+
+noinline fn atan2Slowly(y: f64, x: f64) -> f64 {
+    if x != x || y != y { return x + y }
+    const left = bits(x) & SIGN_BIT != 0
+    const across = bits(x) & ABS_MASK
+    const up = bits(y) & ABS_MASK
+    if up == 0 { return if left { withSign(PI, y) } else { y } }
+    if across == 0 { return withSign(PI_2, y) }
+    if across == INFINITY_BITS {
+        if up == INFINITY_BITS { return withSign(if left { 3.0 * PI_4 } else { PI_4 }, y) }
+        return withSign(if left { PI } else { 0.0 }, y)
+    }
+    if up == INFINITY_BITS { return withSign(PI_2, y) }
+    // Subnormals by 2^54, so that the exponents tell the sizes.
+    var a = fromBits(across)
+    var b = fromBits(up)
+    var aTop = @intCast(i64, across >> 52)
+    var bTop = @intCast(i64, up >> 52)
+    if aTop == 0 {
+        a = a * 18014398509481984.0
+        aTop = @intCast(i64, bits(a) >> 52) - 54
+    }
+    if bTop == 0 {
+        b = b * 18014398509481984.0
+        bTop = @intCast(i64, bits(b) >> 52) - 54
+    }
+    if bTop - aTop > 64 { return withSign(PI_2, y) }
+    if aTop - bTop > 64 {
+        if left { return withSign(PI, y) }
+        // y / x is the angle to the last bit (and may be subnormal).
+        return y / x
+    }
+    // Both beside 1.
+    const middle = if aTop > bTop { aTop } else { bTop }
+    const a1 = fromBits((bits(a) & 4503599627370495) | (@intCast(u64, aTop - middle + 1023) << 52))
+    const b1 = fromBits((bits(b) & 4503599627370495) | (@intCast(u64, bTop - middle + 1023) << 52))
+    return angle(withSign(b1, y), if left { -a1 } else { a1 })
+}
+
+// z P(z), P(s^2) = (asin s - s) / s^3, for z <= 1/4: the even and the odd
+// coefficients side by side.
+inline fn arcSineRest(z: f64) -> f64 {
+    return unsafe { @asm(f64, "
+        lea rax, [{table}]
+        movaps xmm1, xmm0
+        mulsd xmm1, xmm1
+        unpcklpd xmm1, xmm1
+        movupd xmm3, [rax + 16]
+        mulpd xmm3, xmm1
+        movupd xmm7, [rax]
+        addpd xmm3, xmm7
+        movupd xmm4, [rax + 48]
+        mulpd xmm4, xmm1
+        movupd xmm7, [rax + 32]
+        addpd xmm4, xmm7
+        movupd xmm5, [rax + 80]
+        mulpd xmm5, xmm1
+        movupd xmm7, [rax + 64]
+        addpd xmm5, xmm7
+        movupd xmm6, [rax + 96]
+        mulpd xmm1, xmm1
+        mulpd xmm4, xmm1
+        mulpd xmm6, xmm1
+        addpd xmm3, xmm4
+        addpd xmm5, xmm6
+        mulpd xmm1, xmm1
+        mulpd xmm5, xmm1
+        addpd xmm3, xmm5
+        movaps xmm4, xmm3
+        unpckhpd xmm4, xmm4
+        mulsd xmm4, xmm0
+        addsd xmm3, xmm4
+        mulsd xmm0, xmm3
+        ", .z = inout(xmm0, z), .table = symbol(tables.ARCSINE), clobber(rax, xmm1, xmm3, xmm4, xmm5, xmm6, xmm7)) }
+}
+
+const HALF_BITS: u64 = 4602678819172646912
+const UPPER_HALF: u64 = 18446744069414584320
+
+// Up to 1/2 the polynomial; from there on pi/2 - 2 asin(sqrt((1 - |x|) / 2)),
+// the root in two parts.
+pub export fn asin(x: f64) -> f64 {
+    const size = bits(x) & ABS_MASK
+    if size < HALF_BITS {
+        if size < 4485585228861014016 { return x }
+        return x + x * arcSineRest(x * x)
+    }
+    if size >= ONE_BITS { return if size == ONE_BITS { withSign(PI_2, x) } else { nothing(x) } }
+    const z = (1.0 - fromBits(size)) * 0.5
+    const s = @sqrt(z)
+    const high = fromBits(bits(s) & UPPER_HALF)
+    const rest = (z - high * high) / (s + high)
+    const small = 2.0 * s * arcSineRest(z) - (PI_2_LOW - 2.0 * rest)
+    return withSign(PI_4 - (small - (PI_4 - 2.0 * high)), x)
+}
+
+pub export fn acos(x: f64) -> f64 {
+    const size = bits(x) & ABS_MASK
+    if size < HALF_BITS {
+        return PI_2 - (x - (PI_2_LOW - x * arcSineRest(x * x)))
+    }
+    if size >= ONE_BITS { return if size == ONE_BITS { if x > 0.0 { 0.0 } else { PI } } else { nothing(x) } }
+    const z = (1.0 - fromBits(size)) * 0.5
+    const s = @sqrt(z)
+    if x < 0.0 { return PI - 2.0 * (s + (s * arcSineRest(z) - PI_2_LOW)) }
+    const high = fromBits(bits(s) & UPPER_HALF)
+    const rest = (z - high * high) / (s + high)
+    return 2.0 * (high + (s * arcSineRest(z) + rest))
+}
+
+// NaN for an argument out of the range or NaN itself.
+noinline fn nothing(x: f64) -> f64 { return (x - x) / (x - x) }
+
+// --- the cube root -----------------------------------------------------------
+
+// fdlibm's: a third of the exponent, a polynomial to 23 bits, the guess
+// rounded to them so that its square is exact, one step of Newton's.
+pub export fn cbrt(x: f64) -> f64 {
+    var size = bits(x) & ABS_MASK
+    // (The high word's third, and the bias that belongs to it.)
+    var bias: u64 = 715094163
+    if size -% 4503599627370496 >= 9214364837600034816 {
+        if size == 0 || size >= INFINITY_BITS { return x + x }
+        // Subnormal: 2^54 times it.
+        size = bits(fromBits(size) * 18014398509481984.0)
+        bias = 696219795
+    }
+    const guess = fromBits(((size >> 32) / 3 + bias) << 32)
+    const a = fromBits(bits(x) & ABS_MASK)
+    const r = (guess * guess) * (guess / a)
+    const better = guess * ((1.87595182427177009643 + r * (-1.88497979543377169875 + r * 1.621429720105354466140))
+        + ((r * r) * r) * (-0.758397934778766047437 + r * 0.145996192886612446982))
+    const t = fromBits((bits(better) +% 2147483648) & 18446744072635809792)
+    const quotient = a / (t * t)
+    return withSign(t + t * ((quotient - t) / ((t + t) + quotient)), x)
+}
+
+// --- e^x - 1 -----------------------------------------------------------------
+
+// As e^x, with 1 taken from 2^(k/128), which is exact while it is near 1.
+pub export fn expm1(x: f64) -> f64 {
+    // (1/32 <= |x| < 38.)
+    if (bits(x) & ABS_MASK) -% 4584664420663164928 >= 45880421203836928 { return expm1Beside(x) }
+    return unsafe { @asm(f64, "
+        lea rax, [{table}]
+        movsd xmm1, [rax]
+        movsd xmm7, [rax + 8]
+        mulsd xmm1, xmm0
+        addsd xmm1, xmm7
+        movq rcx, xmm1
+        subsd xmm1, xmm7
+        movsd xmm2, [rax + 16]
+        mulsd xmm2, xmm1
+        subsd xmm0, xmm2
+        mulsd xmm1, [rax + 24]
+        subsd xmm0, xmm1
+        mov rdx, rcx
+        and edx, 127
+        shl edx, 4
+        shl rcx, 45
+        add rcx, [rax + rdx + 136]
+        movsd xmm3, [rax + rdx + 128]
+        movsd xmm4, [rax + 40]
+        mulsd xmm4, xmm0
+        addsd xmm4, [rax + 32]
+        movsd xmm5, [rax + 56]
+        mulsd xmm5, xmm0
+        addsd xmm5, [rax + 48]
+        movaps xmm6, xmm0
+        mulsd xmm6, xmm6
+        mulsd xmm4, xmm6
+        addsd xmm3, xmm4
+        mulsd xmm6, xmm6
+        mulsd xmm5, xmm6
+        addsd xmm3, xmm5
+        addsd xmm3, xmm0
+        movq xmm0, rcx
+        mulsd xmm3, xmm0
+        subsd xmm0, {one}
+        addsd xmm0, xmm3
+        ", .x = inout(xmm0, x), .one = in(xmm8, @floatCast(f64, 1.0)), .table = symbol(tables.EXP), clobber(rax, rcx, rdx, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7)) }
+}
+
+fn expm1Beside(x: f64) -> f64 {
+    const size = bits(x) & ABS_MASK
+    if size < ONE_BITS {
+        // Near 0 the series itself: x and terms small beside it.
+        if size < 4363988038922010624 { return x }
+        const x2 = x * x
+        const near = 0.5 + x * 0.16666666666666666
+        const far = (0.041666666666666664 + x * 0.008333333333333333) + x2 * (0.001388888888888889 + x * 0.0001984126984126984)
+        return x + x2 * (near + x2 * (far + (x2 * x2) * 0.0000248015873015873))
+    }
+    if x != x { return x }
+    return if x < 0.0 { -1.0 } else { exp(x) }
+}
+
+// ln(1 + x): ln u for u = 1 + x rounded, and what the rounding took by the
+// first term of its series.
+pub export fn log1p(x: f64) -> f64 {
+    const u = 1.0 + x
+    if (bits(x) & ABS_MASK) < 4485585228861014016 || !(u > 0.0) || bits(u) >= INFINITY_BITS { return log1pSlowly(x) }
+    const dropped = if x < 1.0 { x - (u - 1.0) } else { 1.0 - (u - x) }
+    return log(u) + dropped / u
+}
+
+noinline fn log1pSlowly(x: f64) -> f64 {
+    if (bits(x) & ABS_MASK) < 4485585228861014016 { return x - x * x * 0.5 }
+    if x == -1.0 { return -infinity() }
+    return if x < -1.0 { nothing(x) } else { x + x }
+}
+
+// --- the float functions -----------------------------------------------------
+//
+// In doubles with shorter series: right to some 2^-32, then rounded once.
+
+inline fn wide(x: f32) -> f64 { return @floatCast(f64, x) }
+inline fn thin(x: f64) -> f32 { return @floatCast(f32, x) }
+inline fn size32(x: f32) -> u32 { return @bitCast(u32, x) & 2147483647 }
+
+const SHORT_TURN = "
+        lea r8, [{table}]
+        movsd xmm1, [r8]
+        movsd xmm7, [r8 + 8]
+        mulsd xmm1, xmm0
+        addsd xmm1, xmm7
+        movq rcx, xmm1
+        subsd xmm1, xmm7
+        movsd xmm2, [r8 + 16]
+        mulsd xmm2, xmm1
+        subsd xmm0, xmm2
+        mulsd xmm1, [r8 + 88]
+        subsd xmm0, xmm1
+        add ecx, {quarter}
+        and ecx, 127
+        shl ecx, 5
+        add r8, rcx
+        movaps xmm2, xmm0
+        mulsd xmm2, xmm2
+        movsd xmm3, [r8 + 128]
+        movsd xmm4, [r8 + 144]
+        addsd xmm4, [r8 + 152]
+        mulsd xmm4, xmm0
+        sub r8, rcx
+        movsd xmm5, [r8 + 112]
+        mulsd xmm5, xmm2
+        addsd xmm5, [r8 + 96]
+        mulsd xmm5, xmm3
+        movsd xmm6, [r8 + 104]
+        mulsd xmm6, xmm4
+        addsd xmm5, xmm6
+        mulsd xmm5, xmm2
+        addsd xmm4, xmm5
+        movaps xmm0, xmm3
+        addsd xmm0, xmm4
+"
+
+inline fn shortSine(x: f64) -> f64 { return unsafe { @asm(f64, SHORT_TURN, .x = inout(xmm0, x), .quarter = const(0), .table = symbol(tables.TURN), clobber(rcx, r8, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7)) } }
+inline fn shortCosine(x: f64) -> f64 { return unsafe { @asm(f64, SHORT_TURN, .x = inout(xmm0, x), .quarter = const(32), .table = symbol(tables.TURN), clobber(rcx, r8, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7)) } }
+
+// (0 < |x| < 2^20: 0 would lose its sign.)
+inline fn turnsShortly(x: f32) -> bool { return size32(x) -% 1 < 1233125375 }
+pub export fn sinf(x: f32) -> f32 { return if turnsShortly(x) { thin(shortSine(wide(x))) } else { thin(sin(wide(x))) } }
+pub export fn cosf(x: f32) -> f32 { return if turnsShortly(x) { thin(shortCosine(wide(x))) } else { thin(cos(wide(x))) } }
+pub export fn tanf(x: f32) -> f32 { return if turnsShortly(x) { thin(shortSine(wide(x)) / shortCosine(wide(x))) } else { thin(tan(wide(x))) } }
+
+// (The conversions are in the texts: they write half a register, and what
+// a compiler puts around them may wait for the register's last writer.)
+// e^x and 2^x for results that are normal floats: |x| < 87 and |x| < 126.
+pub export fn expf(x: f32) -> f32 {
+    if size32(x) >= 1118699520 { return thin(exp(wide(x))) }
+    return unsafe { @asm(f32, "
+        cvtss2sd xmm0, xmm0
+        lea rax, [{table}]
+        movsd xmm1, [rax]
+        movsd xmm7, [rax + 8]
+        mulsd xmm1, xmm0
+        addsd xmm1, xmm7
+        movq rcx, xmm1
+        subsd xmm1, xmm7
+        mulsd xmm1, [rax + 112]
+        subsd xmm0, xmm1
+        mov rdx, rcx
+        and edx, 127
+        shl edx, 4
+        shl rcx, 45
+        add rcx, [rax + rdx + 136]
+        movsd xmm3, [rax + 40]
+        mulsd xmm3, xmm0
+        addsd xmm3, [rax + 32]
+        movaps xmm2, xmm0
+        mulsd xmm2, xmm2
+        mulsd xmm3, xmm2
+        addsd xmm3, xmm0
+        movq xmm0, rcx
+        mulsd xmm3, xmm0
+        addsd xmm0, xmm3
+        cvtsd2ss xmm0, xmm0
+        ", .x = inout(xmm0, x), .table = symbol(tables.EXP), clobber(rax, rcx, rdx, xmm1, xmm2, xmm3, xmm7)) }
+}
+
+pub export fn exp2f(x: f32) -> f32 {
+    if size32(x) >= 1123811328 { return thin(exp2(wide(x))) }
+    return unsafe { @asm(f32, "
+        cvtss2sd xmm0, xmm0
+        lea rax, [{table}]
+        movsd xmm7, [rax + 64]
+        movaps xmm1, xmm0
+        addsd xmm1, xmm7
+        movq rcx, xmm1
+        subsd xmm1, xmm7
+        subsd xmm0, xmm1
+        mov rdx, rcx
+        and edx, 127
+        shl edx, 4
+        shl rcx, 45
+        add rcx, [rax + rdx + 136]
+        movsd xmm3, [rax + 88]
+        mulsd xmm3, xmm0
+        addsd xmm3, [rax + 80]
+        movaps xmm2, xmm0
+        mulsd xmm2, xmm2
+        mulsd xmm0, [rax + 72]
+        mulsd xmm3, xmm2
+        addsd xmm3, xmm0
+        movq xmm0, rcx
+        mulsd xmm3, xmm0
+        addsd xmm0, xmm3
+        cvtsd2ss xmm0, xmm0
+        ", .x = inout(xmm0, x), .table = symbol(tables.EXP), clobber(rax, rcx, rdx, xmm1, xmm2, xmm3, xmm7)) }
+}
+
+// (Positive and finite: every such float is a normal double.)
+inline fn hasLogarithm(x: f32) -> bool { return @bitCast(u32, x) -% 1 < 2139095039 }
+
+pub export fn logf(x: f32) -> f32 {
+    if !hasLogarithm(x) { return thin(log(wide(x))) }
+    return unsafe { @asm(f32, "
+        cvtss2sd xmm0, xmm0
+        movq rax, xmm0
+        mov rcx, rax
+        sub rcx, {base}
+        mov rdx, rcx
+        shr rdx, 45
+        and edx, 127
+        shl edx, 6
+        sar rcx, 52
+        xorps xmm6, xmm6
+        cvtsi2sd xmm6, ecx
+        shl rcx, 52
+        sub rax, rcx
+        movq xmm0, rax
+        lea r8, [{table}]
+        add rdx, r8
+        // r is exact: 24 bits by 12.
+        mulsd xmm0, [rdx + 256]
+        subsd xmm0, [r8 + 184]
+        movaps xmm2, xmm0
+        mulsd xmm2, xmm2
+        mulsd xmm6, [r8]
+        addsd xmm6, [rdx + 264]
+        movsd xmm3, [r8 + 72]
+        mulsd xmm3, xmm0
+        addsd xmm3, [r8 + 64]
+        movsd xmm4, [r8 + 80]
+        mulsd xmm4, xmm2
+        addsd xmm3, xmm4
+        mulsd xmm3, xmm2
+        addsd xmm0, xmm3
+        addsd xmm0, xmm6
+        cvtsd2ss xmm0, xmm0
+        ", .x = inout(xmm0, x), .base = in(rdi, INTERVALS_FROM), .table = symbol(tables.LOG), clobber(rax, rcx, rdx, r8, xmm2, xmm3, xmm4, xmm6)) }
+}
+
+pub export fn log2f(x: f32) -> f32 {
+    if !hasLogarithm(x) { return thin(log2(wide(x))) }
+    return unsafe { @asm(f32, "
+        cvtss2sd xmm0, xmm0
+        movq rax, xmm0
+        mov rcx, rax
+        sub rcx, {base}
+        mov rdx, rcx
+        shr rdx, 45
+        and edx, 127
+        shl edx, 6
+        sar rcx, 52
+        xorps xmm6, xmm6
+        cvtsi2sd xmm6, ecx
+        shl rcx, 52
+        sub rax, rcx
+        movq xmm0, rax
+        lea r8, [{table}]
+        add rdx, r8
+        // r is exact: 24 bits by 12.
+        mulsd xmm0, [rdx + 256]
+        subsd xmm0, [r8 + 184]
+        movaps xmm2, xmm0
+        mulsd xmm2, xmm2
+        addsd xmm6, [rdx + 280]
+        movsd xmm3, [r8 + 136]
+        mulsd xmm3, xmm0
+        addsd xmm3, [r8 + 128]
+        movsd xmm4, [r8 + 152]
+        mulsd xmm4, xmm0
+        addsd xmm4, [r8 + 144]
+        mulsd xmm4, xmm2
+        addsd xmm3, xmm4
+        mulsd xmm3, xmm2
+        mulsd xmm0, [r8 + 248]
+        addsd xmm0, xmm3
+        addsd xmm0, xmm6
+        cvtsd2ss xmm0, xmm0
+        ", .x = inout(xmm0, x), .base = in(rdi, INTERVALS_FROM), .table = symbol(tables.LOG), clobber(rax, rcx, rdx, r8, xmm2, xmm3, xmm4, xmm6)) }
+}
+
+pub export fn log10f(x: f32) -> f32 { return thin(log10(wide(x))) }
+
+// 2^(y log2 x), log2 x as in log2f.
+const ShortPowered = struct { value: f32, exponent: f64 }
+
+pub export fn powf(x: f32, y: f32) -> f32 {
+    if !hasLogarithm(x) || size32(y) >= 2139095040 { return thin(pow(wide(x), wide(y))) }
+    const powered = unsafe { @asm(ShortPowered, "
+        movaps xmm8, {y}
+        cvtss2sd xmm8, xmm8
+        cvtss2sd xmm0, xmm0
+        movq rax, xmm0
+        mov rcx, rax
+        sub rcx, {base}
+        mov rdx, rcx
+        shr rdx, 45
+        and edx, 127
+        shl edx, 6
+        sar rcx, 52
+        xorps xmm6, xmm6
+        cvtsi2sd xmm6, ecx
+        shl rcx, 52
+        sub rax, rcx
+        movq xmm0, rax
+        lea r8, [{table}]
+        add rdx, r8
+        // r is exact: 24 bits by 12.
+        mulsd xmm0, [rdx + 256]
+        subsd xmm0, [r8 + 184]
+        movaps xmm2, xmm0
+        mulsd xmm2, xmm2
+        addsd xmm6, [rdx + 280]
+        movsd xmm3, [r8 + 136]
+        mulsd xmm3, xmm0
+        addsd xmm3, [r8 + 128]
+        movsd xmm4, [r8 + 152]
+        mulsd xmm4, xmm0
+        addsd xmm4, [r8 + 144]
+        mulsd xmm4, xmm2
+        addsd xmm3, xmm4
+        mulsd xmm3, xmm2
+        mulsd xmm0, [r8 + 248]
+        addsd xmm0, xmm3
+        addsd xmm0, xmm6
+        mulsd xmm0, xmm8
+        movaps xmm9, xmm0
+        lea rax, [{powers}]
+        movsd xmm7, [rax + 64]
+        movaps xmm1, xmm0
+        addsd xmm1, xmm7
+        movq rcx, xmm1
+        subsd xmm1, xmm7
+        subsd xmm0, xmm1
+        mov rdx, rcx
+        and edx, 127
+        shl edx, 4
+        shl rcx, 45
+        add rcx, [rax + rdx + 136]
+        movsd xmm3, [rax + 88]
+        mulsd xmm3, xmm0
+        addsd xmm3, [rax + 80]
+        movaps xmm2, xmm0
+        mulsd xmm2, xmm2
+        mulsd xmm0, [rax + 72]
+        mulsd xmm3, xmm2
+        addsd xmm3, xmm0
+        movq xmm0, rcx
+        mulsd xmm3, xmm0
+        addsd xmm0, xmm3
+        cvtsd2ss xmm0, xmm0
+        ", .value = inout(xmm0, x), .exponent = out(xmm9), .y = in(xmm10, y), .base = in(rdi, INTERVALS_FROM), .table = symbol(tables.LOG), .powers = symbol(tables.EXP),
+        clobber(rax, rcx, rdx, r8, xmm1, xmm2, xmm3, xmm4, xmm6, xmm7, xmm8)) }
+    // (|e| < 126.)
+    if (bits(powered.exponent) & ABS_MASK) >= 4638566878703255552 { return thin(pow(wide(x), wide(y))) }
+    return powered.value
+}

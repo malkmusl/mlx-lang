@@ -1,21 +1,23 @@
 // libm.so.6 in Mlx: the math functions of C (<math.h>) for the programs
-// that run on mlxlibc, with no C library under them. The sine, cosine,
-// e^x, the logarithms and the cube root are std.math's (fdlibm's
-// algorithms); the rest is here: the arc tangent (fdlibm's polynomial),
-// the other inverse and hyperbolic functions on it and on exp, powers
-// with whole exponents exact, fmod exact by Sterbenz's lemma, the
-// rounding functions, frexp and ldexp on the bits, and the float (`f`)
-// variants through double. Built by tools/build_mlxlibc.sh as
-// libm.so.6; a program mlx-cc links with -lm finds it in LD_LIBRARY_PATH
-// or /lib/mlx under mlxlibc's loader.
-//
-// pow with a fractional exponent is e^(y ln x), whose error grows with
-// the result (a few ulps up to about 2^50, tens beyond); whole exponents
-// are exact to an ulp.
+// that run on mlxlibc, with no C library under them. The exponentials,
+// logarithms, powers, sines, the arc functions, the cube root and most
+// float (`f`) variants are elementary.mlx's (tables and short
+// polynomials); the rest is here: the hyperbolic functions on those,
+// fmod and its kin in whole numbers, the rounding functions, fma, frexp
+// and ldexp on the bits, the error and gamma functions. Built by
+// tools/build_mlxlibc.sh as libm.so.6; a program mlx-cc links with -lm
+// finds it in LD_LIBRARY_PATH or /lib/mlx under mlxlibc's loader.
 //
 // Not here (yet): the Bessel functions, and errno (EDOM, ERANGE) on the
 // domain and range errors.
 const math = @import("../../std/src/math.mlx")
+const elementary = @import("./elementary.mlx")
+const tables = @import("./libm_tables.mlx")
+const exp = elementary.exp
+const log = elementary.log
+const log1p = elementary.log1p
+const expm1 = elementary.expm1
+const pow = elementary.pow
 
 const SIGN_BIT: u64 = 9223372036854775808
 const ABS_MASK: u64 = 9223372036854775807
@@ -116,7 +118,57 @@ pub export fn fdim(x: f64, y: f64) -> f64 {
     return if x > y { x - y } else { 0.0 }
 }
 
-pub export fn fma(x: f64, y: f64, z: f64) -> f64 { return x * y + z }
+// x y + z, rounded once: the processor's own where it has it, else by
+// hand: the product and the sum exact in two doubles each, their small
+// parts added to an odd last bit where that was not exact (Boldo and
+// Melquiond), so that the last sum's rounding is the only one.
+pub export fn fma(x: f64, y: f64, z: f64) -> f64 {
+    if elementary.fuses() {
+        return unsafe { @asm(f64, "vfmadd213sd {x}, {y}, {z}", .x = inout(xmm0, x), .y = in(xmm1, y), .z = in(xmm2, z), features(fma)) }
+    }
+    return fmaByHand(x, y, z)
+}
+
+fn fmaByHand(x: f64, y: f64, z: f64) -> f64 {
+    if x == 0.0 || y == 0.0 || !(fabs(x) < infinity()) || !(fabs(y) < infinity()) { return x * y + z }
+    if !(fabs(z) < infinity()) { return z }
+    // (The product is not 0, so its sign is the result's even where it is
+    // too small for a double.)
+    if z == 0.0 { return x * y }
+    // Each as m 2^e with 1/2 <= |m| < 1.
+    var ex: i32 = 0
+    var ey: i32 = 0
+    var ez: i32 = 0
+    const a = frexp(x, &ex)
+    const b = frexp(y, &ey)
+    var c = frexp(z, &ez)
+    const e = @intCast(i64, ex) + @intCast(i64, ey)
+    const spread = e - @intCast(i64, ez)
+    // The product less than a quarter of z's last bit, or z than one of the
+    // product's: only its sign counts.
+    if spread < -54 { return z }
+    c = if spread <= 106 { scaled(c, -spread) } else { copysign(TINIEST, c) }
+    const product = twoProduct(a, b)
+    const sum = twoSum(product.0, c)
+    if sum.0 == 0.0 { return if product.1 == 0.0 { 0.0 } else { scaled(product.1, e) } }
+    const small = twoSum(sum.1, product.1)
+    if e + exponentOf(fabs(sum.0)) > -1023 { return scaled(sum.0 + toOdd(small.0, small.1), e) }
+    // A subnormal result: the sum's own rounding must not come first.
+    const last = twoSum(sum.0, toOdd(small.0, small.1))
+    var high = last.0
+    if last.1 != 0.0 {
+        const lost = 1 - @intCast(i64, (bits(high) >> 52) & 2047) - e
+        if (lost != 1) != (bits(high) & 1 == 1) { high = toward(high, last.1) }
+    }
+    return scaled(high, e)
+}
+
+const TINIEST: f64 = 2.2250738585072014e-308
+
+// h, with an odd last bit if l is not 0: the one of its neighbours.
+fn toOdd(h: f64, l: f64) -> f64 { return if l != 0.0 && bits(h) & 1 == 0 { toward(h, l) } else { h } }
+// The next double from h in l's direction.
+fn toward(h: f64, l: f64) -> f64 { return fromBits(if (bits(h) ^ bits(l)) & SIGN_BIT == 0 { bits(h) +% 1 } else { bits(h) -% 1 }) }
 
 // ---------------------------------------------------------------------------
 // Whole numbers.
@@ -124,27 +176,20 @@ pub export fn fma(x: f64, y: f64, z: f64) -> f64 { return x * y + z }
 pub export fn floor(x: f64) -> f64 { return @floor(x) }
 pub export fn ceil(x: f64) -> f64 { return @ceil(x) }
 pub export fn trunc(x: f64) -> f64 { return @trunc(x) }
-pub export fn round(x: f64) -> f64 { return copysign(math.round(x), x) }
+// (0.5 less its last bit: 0.49999999999999994 must stay below 1.)
+pub export fn round(x: f64) -> f64 { return @trunc(x + copysign(0.49999999999999994, x)) }
 
-// To the nearest whole number, halves to the even one.
-pub export fn rint(x: f64) -> f64 {
-    if !(fabs(x) < WHOLE) { return x }
-    const f = @floor(x)
-    const d = x - f
-    var r = f
-    if d > 0.5 {
-        r = f + 1.0
-    } else if d == 0.5 && fmod(f, 2.0) != 0.0 {
-        r = f + 1.0
-    }
-    return copysign(r, x)
-}
+// To the nearest whole number, halves to the even one: the processor's
+// own rounding (SSE4.1's, which mlx4 takes for @floor and @trunc too).
+pub export fn rint(x: f64) -> f64 { return unsafe { @asm(f64, "roundsd {x}, {x}, 4", .x = inout(vec, x), features(sse4_1)) } }
+pub export fn nearbyint(x: f64) -> f64 { return unsafe { @asm(f64, "roundsd {x}, {x}, 12", .x = inout(vec, x), features(sse4_1)) } }
 
-pub export fn nearbyint(x: f64) -> f64 { return rint(x) }
-pub export fn lround(x: f64) -> i64 { return @intFromFloat(i64, math.round(x)) }
-pub export fn llround(x: f64) -> i64 { return @intFromFloat(i64, math.round(x)) }
-pub export fn lrint(x: f64) -> i64 { return @intFromFloat(i64, rint(x)) }
-pub export fn llrint(x: f64) -> i64 { return @intFromFloat(i64, rint(x)) }
+// (What has no place in an i64 becomes its lowest, as in glibc.)
+inline fn cut64(x: f64) -> i64 { return unsafe { @asm(i64, "cvttsd2si {n}, {x}", .n = out(reg), .x = in(vec, x)) } }
+pub export fn lround(x: f64) -> i64 { return cut64(round(x)) }
+pub export fn llround(x: f64) -> i64 { return cut64(round(x)) }
+pub export fn lrint(x: f64) -> i64 { return unsafe { @asm(i64, "cvtsd2si {n}, {x}", .n = out(reg), .x = in(vec, x)) } }
+pub export fn llrint(x: f64) -> i64 { return lrint(x) }
 
 // The whole part into `whole`; the fraction, with x's sign.
 pub export fn modf(x: f64, whole: *f64) -> f64 {
@@ -187,9 +232,11 @@ fn scaled(x: f64, n: i64) -> f64 {
         result = result * twoTo(1023)
         power -= 1023
     }
+    // (Down by 2^-969 at a time, 53 bits short of the subnormals: only the
+    // last step may round.)
     while power < -1022 {
-        result = result * twoTo(-1022)
-        power += 1022
+        result = result * twoTo(-969)
+        power += 969
     }
     return result * twoTo(power)
 }
@@ -210,113 +257,160 @@ pub export fn ilogb(x: f64) -> i32 {
 }
 
 // ---------------------------------------------------------------------------
-// Remainders. fmod takes from |x| the largest 2^k |y| not above it until
-// |x| < |y|: each step is exact (Sterbenz: the two are within a factor
-// of two), and halves what is left.
+// Remainders, exact, in whole numbers: x = m 2^a, y = n 2^b with m and n
+// of 53 bits; (m 2^(a-b)) mod n by eleven bits of the exponents'
+// difference at a time, which is what a 64-bit division has room for.
+
+// The significand with its first bit, and the exponent's field (1 for
+// the subnormals).
+inline fn significand(b: u64) -> u64 { return if b >> 52 == 0 { b } else { (b & MANTISSA_MASK) | 4503599627370496 } }
+inline fn field(b: u64) -> u64 { return if b >> 52 == 0 { 1 } else { b >> 52 } }
 
 pub export fn fmod(x: f64, y: f64) -> f64 {
-    if isNan(x) || isNan(y) || isInf(x) || y == 0.0 { return nanValue() }
-    const ay = fabs(y)
-    var r = fabs(x)
-    if isInf(y) || r < ay { return x }
-    while r >= ay {
-        var d = scaled(ay, exponentOf(r) - exponentOf(ay))
-        if d > r { d = d * 0.5 }
-        r = r - d
+    const a = bits(x) & ABS_MASK
+    const b = bits(y) & ABS_MASK
+    if a < b && b <= EXPONENT_MASK { return x }
+    if b == 0 || b >= EXPONENT_MASK || a >= EXPONENT_MASK { return (x * y) / (x * y) }
+    // The usual case: normal numbers, one division.
+    if (b >> 52) > 52 && (a >> 52) - (b >> 52) <= 11 {
+        const rest = (((a & MANTISSA_MASK) | 4503599627370496) << ((a >> 52) - (b >> 52))) % ((b & MANTISSA_MASK) | 4503599627370496)
+        return fromBits(bits(@floatFromInt(f64, @intCast(i64, rest)) * fromBits(((b >> 52) - 52) << 52)) | (bits(x) & SIGN_BIT))
     }
-    return copysign(r, x)
+    const n = significand(b)
+    var m = significand(a)
+    var left = field(a) - field(b)
+    while left > 11 {
+        m = (m << 11) % n
+        left -= 11
+    }
+    m = (m << left) % n
+    const sign = bits(x) & SIGN_BIT
+    if field(b) > 52 {
+        // m 2^(b's exponent), a normal double's.
+        return fromBits(bits(@floatFromInt(f64, @intCast(i64, m)) * fromBits((field(b) - 52) << 52)) | sign)
+    }
+    return fromBits(bits(scaled(@floatFromInt(f64, @intCast(i64, m)), @intCast(i64, field(b)) - 1075)) | sign)
 }
+
+const TWO_1021: u64 = 9205357638345293824
 
 // x - n y for the n nearest x / y (halves to the even n).
 pub export fn remainder(x: f64, y: f64) -> f64 {
-    if isNan(x) || isNan(y) || isInf(x) || y == 0.0 { return nanValue() }
-    if isInf(y) { return x }
-    const ay = fabs(y)
-    const ax = fabs(x)
-    var r = fmod(ax, ay)
-    // r is in [0, ay); bring it to [-ay/2, ay/2].
-    if r + r > ay {
-        r = r - ay
-    } else if r + r == ay {
-        // A tie: the quotient so far is (|x| - r) / ay; even keeps r.
-        const quotient = fmod((ax - r) / ay, 2.0)
-        if quotient != 0.0 { r = r - ay }
+    const b = bits(y) & ABS_MASK
+    // (Where 2 |y| is no number or a half of |y| would lose a bit: remquo.)
+    if b -% 9007199254740992 >= TWO_1021 -% 9007199254740992 || bits(x) & ABS_MASK >= EXPONENT_MASK {
+        var quotient: i32 = 0
+        return remquo(x, y, &quotient)
     }
-    return if bits(x) & SIGN_BIT != 0 { negated(r) } else { r }
+    const ay = fromBits(b)
+    const half = 0.5 * ay
+    var r = fabs(fmod(x, 2.0 * ay))
+    if r > half {
+        r = r - ay
+        if r >= half { r = r - ay }
+    }
+    return fromBits(bits(r) ^ (bits(x) & SIGN_BIT))
 }
 
+// The same, and n's last three bits (0 to 8) with its sign.
 pub export fn remquo(x: f64, y: f64, quotient: *i32) -> f64 {
-    const r = remainder(x, y)
-    var q: f64 = 0.0
-    if !isNan(r) && !isInf(y) && y != 0.0 { q = rint((x - r) / y) }
-    const whole = fmod(fabs(q), 2147483648.0)
-    quotient.* = if (x < 0.0) != (y < 0.0) { -@intFromFloat(i32, whole) } else { @intFromFloat(i32, whole) }
-    return r
+    const b = bits(y) & ABS_MASK
+    quotient.* = 0
+    if b == 0 || b > EXPONENT_MASK || bits(x) & ABS_MASK >= EXPONENT_MASK { return (x * y) / (x * y) }
+    if b == EXPONENT_MASK { return x }
+    const ay = fromBits(b)
+    var r = fromBits(bits(x) & ABS_MASK)
+    var n: i32 = 0
+    // Down below 8 |y|, then by 4 |y| and 2 |y|, as far as those exist.
+    if b < TWO_1021 { r = fabs(fmod(r, 8.0 * ay)) }
+    if b < TWO_1021 + 4503599627370496 && r >= 4.0 * ay {
+        r = r - 4.0 * ay
+        n += 4
+    }
+    if b < TWO_1021 + 9007199254740992 && r >= 2.0 * ay {
+        r = r - 2.0 * ay
+        n += 2
+    }
+    if r > ay - r || (r >= ay) {
+        // More than half of y: the next.
+        r = r - ay
+        n += 1
+        if r >= ay - r {
+            r = r - ay
+            n += 1
+        }
+    } else if r == ay - r && n & 1 == 1 {
+        r = r - ay
+        n += 1
+    }
+    quotient.* = if (bits(x) ^ bits(y)) & SIGN_BIT != 0 { -n } else { n }
+    return if bits(x) & SIGN_BIT != 0 { negated(r) } else { r }
 }
 
 // ---------------------------------------------------------------------------
 // Roots and distances.
 
 pub export fn sqrt(x: f64) -> f64 { return @sqrt(x) }
-pub export fn cbrt(x: f64) -> f64 { return math.cbrt(x) }
+
+// sqrt(x^2 + y^2) with one step that takes the rounding back (Borges,
+// "An improved algorithm for hypot(a, b)"): within an ulp.
+inline fn larger(a: f64, b: f64) -> f64 { return unsafe { @asm(f64, "maxsd {a}, {b}", .a = inout(vec, a), .b = in(vec, b)) } }
+inline fn smaller(a: f64, b: f64) -> f64 { return unsafe { @asm(f64, "minsd {a}, {b}", .a = inout(vec, a), .b = in(vec, b)) } }
 
 pub export fn hypot(x: f64, y: f64) -> f64 {
-    if isInf(x) || isInf(y) { return infinity() }
-    if isNan(x) || isNan(y) { return nanValue() }
     const ax = fabs(x)
     const ay = fabs(y)
-    const big = if ax > ay { ax } else { ay }
-    const small = if ax > ay { ay } else { ax }
-    if big == 0.0 { return 0.0 }
-    const ratio = small / big
-    return big * @sqrt(1.0 + ratio * ratio)
+    const big = larger(ax, ay)
+    // (Of a NaN and a number these two take the second: so it is one of
+    // them, and no comparison below holds.)
+    const small = smaller(ay, ax)
+    // (2^-450 < both < 2^500: the squares and what they drop are normal.)
+    if small > 3.4e-136 && big < 3.2e150 { return corner(big, small) }
+    if isInf(x) || isInf(y) { return infinity() }
+    if isNan(x) || isNan(y) { return nanValue() }
+    if small == 0.0 || big > small * TWO_54 * 64.0 { return big + small }
+    if big >= 3.2e150 { return corner(big * twoTo(-600), small * twoTo(-600)) * twoTo(600) }
+    return corner(big * twoTo(600), small * twoTo(600)) * twoTo(-600)
+}
+
+inline fn squares(a: f64, b: f64) -> f64 { return @sqrt(a * a + b * b) }
+
+fn corner(a: f64, b: f64) -> f64 {
+    if elementary.fuses() {
+        // h - (h^2 - a^2 - b^2) / 2h, each square's rest by FMA.
+        return unsafe { @asm(f64, "
+            vmulsd xmm2, xmm0, xmm0
+            vmulsd xmm3, xmm1, xmm1
+            vaddsd xmm3, xmm3, xmm2
+            vsqrtsd xmm3, xmm3, xmm3
+            vmulsd xmm4, xmm3, xmm3
+            vsubsd xmm5, xmm4, xmm2
+            vfnmadd231sd xmm5, xmm1, xmm1
+            vmovaps xmm6, xmm3
+            vfmsub213sd xmm6, xmm3, xmm4
+            vfmsub213sd xmm0, xmm0, xmm2
+            vaddsd xmm5, xmm5, xmm6
+            vsubsd xmm5, xmm5, xmm0
+            vaddsd xmm6, xmm3, xmm3
+            vdivsd xmm5, xmm5, xmm6
+            vsubsd xmm0, xmm3, xmm5
+            ", .a = inout(xmm0, a), .b = in(xmm1, b), features(fma), clobber(xmm2, xmm3, xmm4, xmm5, xmm6)) }
+    }
+    const h = squares(a, b)
+    var off: f64 = 0.0
+    if h <= 2.0 * b {
+        const d = h - b
+        off = a * (2.0 * d - a) + (d - 2.0 * (a - b)) * d
+    } else {
+        const d = h - a
+        off = 2.0 * d * (a - 2.0 * b) + ((4.0 * d - b) * b + d * d)
+    }
+    return h - off / (2.0 * h)
 }
 
 // ---------------------------------------------------------------------------
-// Exponentials and logarithms.
-
-pub export fn exp(x: f64) -> f64 { return math.exp(x) }
-
-// 2^x = 2^n 2^f for the nearest whole n: |f| <= 1/2 keeps e^(f ln 2)
-// close.
-pub export fn exp2(x: f64) -> f64 {
-    if isNan(x) { return x }
-    if x >= 1024.0 { return infinity() }
-    if x < -1100.0 { return 0.0 }
-    const n = rint(x)
-    const f = x - n
-    return scaled(math.exp(f * LN2), @intFromFloat(i64, n))
-}
-
-// e^x - 1 without the cancellation near 0 (Kahan): (u - 1) x / ln u for
-// u = e^x, since ln u is x with u's rounding.
-pub export fn expm1(x: f64) -> f64 {
-    if isNan(x) { return x }
-    if x > 709.0 { return infinity() }
-    const u = math.exp(x)
-    if u == 1.0 { return x }
-    const um1 = u - 1.0
-    if um1 == -1.0 { return -1.0 }
-    return um1 * x / math.ln(u)
-}
-
-pub export fn log(x: f64) -> f64 { return math.ln(x) }
-pub export fn log2(x: f64) -> f64 { return math.log2(x) }
-pub export fn log10(x: f64) -> f64 { return math.log10(x) }
-
-// ln(1 + x) without the cancellation near 0 (Kahan): ln u x / (u - 1) for
-// u = 1 + x rounded.
-pub export fn log1p(x: f64) -> f64 {
-    if isNan(x) || x < -1.0 { return nanValue() }
-    if x == -1.0 { return -infinity() }
-    const u = 1.0 + x
-    if u == 1.0 { return x }
-    if isInf(u) { return u }
-    return math.ln(u) * x / (u - 1.0)
-}
-
-// Double-double arithmetic (a value as the sum of two doubles) for the
-// whole powers: Dekker's exact product from the halves of each factor.
+// Double-double arithmetic (a value as the sum of two doubles): Dekker's
+// exact product from the halves of each factor.
 const SPLITTER: f64 = 134217729.0
 
 fn twoProduct(a: f64, b: f64) -> (f64, f64) {
@@ -334,212 +428,11 @@ fn twoProduct(a: f64, b: f64) -> (f64, f64) {
     return -> (p, e)
 }
 
-fn doubleMultiply(xh: f64, xl: f64, yh: f64, yl: f64) -> (f64, f64) {
-    const product = twoProduct(xh, yh)
-    // Past the doubles' range the low part is meaningless.
-    if isInf(product.0) || product.0 == 0.0 || isNan(product.1) { return -> (product.0, 0.0) }
-    const e = product.1 + (xh * yl + xl * yh)
-    const s = product.0 + e
-    return -> (s, e - (s - product.0))
-}
-
-// 1 / (h + l), as a double.
-fn doubleReciprocal(h: f64, l: f64) -> f64 {
-    const q = 1.0 / h
-    if isInf(q) || q == 0.0 { return q }
-    const product = twoProduct(q, h)
-    const r = ((1.0 - product.0) - product.1) - q * l
-    return q + r / h
-}
-
-// x^n by squaring in double-double: within an ulp while nothing
-// overflows.
-fn wholePower(x: f64, n: i64) -> f64 {
-    var baseHigh = x
-    var baseLow: f64 = 0.0
-    var left = if n < 0 { -n } else { n }
-    var high: f64 = 1.0
-    var low: f64 = 0.0
-    while left > 0 {
-        if left & 1 == 1 {
-            const product = doubleMultiply(high, low, baseHigh, baseLow)
-            high = product.0
-            low = product.1
-        }
-        left = left >> 1
-        if left > 0 {
-            const square = doubleMultiply(baseHigh, baseLow, baseHigh, baseLow)
-            baseHigh = square.0
-            baseLow = square.1
-        }
-    }
-    if n < 0 {
-        if high == 0.0 { return infinity() }
-        if isInf(high) { return 0.0 }
-        return doubleReciprocal(high, low)
-    }
-    return high + low
-}
-
-pub export fn pow(x: f64, y: f64) -> f64 {
-    if y == 0.0 || x == 1.0 { return 1.0 }
-    if isNan(x) || isNan(y) { return x + y }
-    const ax = fabs(x)
-    const yWhole = y == @trunc(y) && fabs(y) < 9007199254740992.0
-    const yOdd = yWhole && fmod(y, 2.0) != 0.0
-    if isInf(y) {
-        if ax == 1.0 { return 1.0 }
-        return if (ax > 1.0) == (y > 0.0) { infinity() } else { 0.0 }
-    }
-    if x == 0.0 {
-        if y < 0.0 { return if yOdd { copysign(infinity(), x) } else { infinity() } }
-        return if yOdd { x } else { 0.0 }
-    }
-    if isInf(x) {
-        if x > 0.0 { return if y > 0.0 { infinity() } else { 0.0 } }
-        if y > 0.0 { return if yOdd { -infinity() } else { infinity() } }
-        return if yOdd { negated(0.0) } else { 0.0 }
-    }
-    if x < 0.0 && !yWhole { return nanValue() }
-    if yWhole && fabs(y) <= 1024.0 { return wholePower(x, @intFromFloat(i64, y)) }
-    const result = fractionalPower(ax, y)
-    return if x < 0.0 && yOdd { negated(result) } else { result }
-}
-
 // a + b as a double-double (Knuth's two-sum).
 fn twoSum(a: f64, b: f64) -> (f64, f64) {
     const s = a + b
     const bb = s - a
     return -> (s, (a - (s - bb)) + (b - bb))
-}
-
-// x^y for x > 0 as 2^(y log2 x): x = m 2^k with m near 1, y k exact as a
-// double-double, y log2 m small, then 2^n e^(f ln 2) for the whole n and
-// the fraction f of the sum. The error is y log2 m's rounding: an ulp
-// or two for most, a few tens for |y| in the hundreds.
-fn fractionalPower(ax: f64, y: f64) -> f64 {
-    var exponent: i32 = 0
-    var m = frexp(ax, &exponent)
-    var k = @intCast(i64, exponent)
-    // m in [1/2, 1): the half above sqrt(1/2) stays, the rest doubles.
-    if m < 0.7071067811865476 {
-        m = m * 2.0
-        k -= 1
-    }
-    const l = math.log2(m)
-    const yk = twoProduct(y, @floatFromInt(f64, k))
-    const rest = yk.1 + y * l
-    const t = twoSum(yk.0, rest)
-    if t.0 >= 1024.0 { return infinity() }
-    if t.0 < -1100.0 { return 0.0 }
-    const n = rint(t.0)
-    const f = (t.0 - n) + t.1
-    return scaled(math.exp(f * LN2), @intFromFloat(i64, n))
-}
-
-// ---------------------------------------------------------------------------
-// Trigonometry. The arc tangent: |x| above 1 is pi/2 - atan(1/x); below,
-// atan(x) = atan(c) + atan((x - c) / (1 + x c)) for the nearest c in
-// 0, 1/8, ..., 1, the second term a short series in |t| <= 1/16, the
-// first from a table in two parts (tools/libm_check.py keeps it within
-// 2 ulps of glibc's).
-
-pub export fn sin(x: f64) -> f64 { return math.sin(x) }
-pub export fn cos(x: f64) -> f64 { return math.cos(x) }
-pub export fn tan(x: f64) -> f64 { return math.tan(x) }
-
-// atan(k / 8), the double and what it leaves out.
-fn atanTableHigh(k: i64) -> f64 {
-    return match k {
-        1 => 0.12435499454676144,
-        2 => 0.24497866312686414,
-        3 => 0.35877067027057225,
-        4 => 0.4636476090008061,
-        5 => 0.5585993153435624,
-        6 => 0.6435011087932844,
-        7 => 0.7188299996216245,
-        8 => 0.7853981633974483,
-        else => 0.0,
-    }
-}
-
-fn atanTableLow(k: i64) -> f64 {
-    return match k {
-        1 => -0.0000000000000000031253241424539383,
-        2 => 0.000000000000000010698755618734451,
-        3 => -0.000000000000000024623815582638635,
-        4 => 0.000000000000000022698777452961687,
-        5 => -0.0000000000000000054556305485916264,
-        6 => 0.000000000000000015834785051444286,
-        7 => -0.000000000000000021478388444456983,
-        8 => 0.00000000000000003061616997868383,
-        else => 0.0,
-    }
-}
-
-pub export fn atan(x: f64) -> f64 {
-    if isNan(x) { return x }
-    var a = fabs(x)
-    // 2^66 and up: pi/2 to the last bit; below 2^-27 the series would
-    // add nothing.
-    if a >= 73786976294838206464.0 { return copysign(PI_2 + PI_2_LOW, x) }
-    if a < 0.00000000745058059692382812 { return x }
-    const inverted = a > 1.0
-    if inverted { a = 1.0 / a }
-    const k = @intFromFloat(i64, math.round(a * 8.0))
-    const c = @floatFromInt(f64, k) * 0.125
-    const t = (a - c) / (1.0 + a * c)
-    const z = t * t
-    const series = t * (1.0 - z * (0.3333333333333333 - z * (0.2 - z * (0.14285714285714285 - z * (0.1111111111111111 - z * (0.09090909090909091 - z * (0.07692307692307693 - z * (0.06666666666666667 - z * 0.058823529411764705))))))))
-    var result = atanTableHigh(k) + (atanTableLow(k) + series)
-    if inverted { result = (PI_2 + PI_2_LOW) - result }
-    return copysign(result, x)
-}
-
-pub export fn atan2(y: f64, x: f64) -> f64 {
-    if isNan(x) || isNan(y) { return x + y }
-    if x == 1.0 { return atan(y) }
-    const xNegative = bits(x) & SIGN_BIT != 0
-    if y == 0.0 {
-        if !xNegative { return y }
-        return copysign(PI, y)
-    }
-    if x == 0.0 { return copysign(PI_2, y) }
-    if isInf(x) {
-        if isInf(y) {
-            return if xNegative { copysign(3.0 * PI_4, y) } else { copysign(PI_4, y) }
-        }
-        return if xNegative { copysign(PI, y) } else { copysign(0.0, y) }
-    }
-    if isInf(y) { return copysign(PI_2, y) }
-    const ratio = fabs(y / x)
-    var z: f64 = 0.0
-    if ratio > 1152921504606846976.0 {
-        // |y/x| above 2^60: pi/2 within a rounding.
-        z = PI_2 + 0.5 * PI_LOW
-    } else if xNegative && ratio < 0.000000000000000000867361737988403547 {
-        z = 0.0
-    } else {
-        z = atan(ratio)
-    }
-    if !xNegative { return copysign(z, y) }
-    return copysign(PI - (z - PI_LOW), y)
-}
-
-pub export fn asin(x: f64) -> f64 {
-    const a = fabs(x)
-    if isNan(x) { return x }
-    if a > 1.0 { return nanValue() }
-    if a == 1.0 { return copysign(PI_2 + PI_2_LOW, x) }
-    return atan2(x, @sqrt((1.0 - x) * (1.0 + x)))
-}
-
-pub export fn acos(x: f64) -> f64 {
-    if isNan(x) { return x }
-    if fabs(x) > 1.0 { return nanValue() }
-    if x == 1.0 { return 0.0 }
-    if x == -1.0 { return PI + PI_LOW }
-    return atan2(@sqrt((1.0 - x) * (1.0 + x)), x)
 }
 
 // ---------------------------------------------------------------------------
@@ -560,9 +453,9 @@ pub export fn sinh(x: f64) -> f64 {
         }
         return copysign(half, x)
     }
-    if a < 709.7822265625 { return copysign(0.5 * math.exp(a), x) }
+    if a < 709.7822265625 { return copysign(0.5 * exp(a), x) }
     // e^a would overflow where the result need not: e^(a/2) squared.
-    const w = math.exp(0.5 * a)
+    const w = exp(0.5 * a)
     return copysign(0.5 * w * w, x)
 }
 
@@ -577,11 +470,11 @@ pub export fn cosh(x: f64) -> f64 {
         return 1.0 + (t * t) / (w + w)
     }
     if a < 22.0 {
-        const t = math.exp(a)
+        const t = exp(a)
         return 0.5 * t + 0.5 / t
     }
-    if a < 709.7822265625 { return 0.5 * math.exp(a) }
-    const w = math.exp(0.5 * a)
+    if a < 709.7822265625 { return 0.5 * exp(a) }
+    const w = exp(0.5 * a)
     return 0.5 * w * w
 }
 
@@ -609,9 +502,9 @@ pub export fn asinh(x: f64) -> f64 {
     var w: f64 = 0.0
     if a > 268435456.0 {
         // 2^28 and up: ln(2a).
-        w = math.ln(a) + LN2
+        w = log(a) + LN2
     } else if a > 2.0 {
-        w = math.ln(2.0 * a + 1.0 / (@sqrt(a * a + 1.0) + a))
+        w = log(2.0 * a + 1.0 / (@sqrt(a * a + 1.0) + a))
     } else {
         const t = a * a
         w = log1p(a + t / (1.0 + @sqrt(1.0 + t)))
@@ -624,8 +517,8 @@ pub export fn acosh(x: f64) -> f64 {
     if x < 1.0 { return nanValue() }
     if isInf(x) { return x }
     if x == 1.0 { return 0.0 }
-    if x > 268435456.0 { return math.ln(x) + LN2 }
-    if x > 2.0 { return math.ln(2.0 * x - 1.0 / (x + @sqrt(x * x - 1.0))) }
+    if x > 268435456.0 { return log(x) + LN2 }
+    if x > 2.0 { return log(2.0 * x - 1.0 / (x + @sqrt(x * x - 1.0))) }
     const t = x - 1.0
     return log1p(t + @sqrt(2.0 * t + t * t))
 }
@@ -669,40 +562,51 @@ inline fn widen(x: f32) -> f64 { return @floatCast(f64, x) }
 
 pub export fn fabsf(x: f32) -> f32 { return @bitCast(f32, @bitCast(u32, x) & 2147483647) }
 pub export fn copysignf(x: f32, y: f32) -> f32 { return @bitCast(f32, (@bitCast(u32, x) & 2147483647) | (@bitCast(u32, y) & 2147483648)) }
-pub export fn floorf(x: f32) -> f32 { return narrow(@floor(widen(x))) }
-pub export fn ceilf(x: f32) -> f32 { return narrow(@ceil(widen(x))) }
-pub export fn truncf(x: f32) -> f32 { return narrow(@trunc(widen(x))) }
-pub export fn roundf(x: f32) -> f32 { return narrow(round(widen(x))) }
-pub export fn rintf(x: f32) -> f32 { return narrow(rint(widen(x))) }
-pub export fn nearbyintf(x: f32) -> f32 { return narrow(rint(widen(x))) }
+pub export fn floorf(x: f32) -> f32 { return @floor(x) }
+pub export fn ceilf(x: f32) -> f32 { return @ceil(x) }
+pub export fn truncf(x: f32) -> f32 { return @trunc(x) }
+// (The largest float below 0.5.)
+pub export fn roundf(x: f32) -> f32 { return @trunc(x + copysignf(@bitCast(f32, 1056964607), x)) }
+pub export fn rintf(x: f32) -> f32 { return unsafe { @asm(f32, "roundss {x}, {x}, 4", .x = inout(vec, x), features(sse4_1)) } }
+pub export fn nearbyintf(x: f32) -> f32 { return unsafe { @asm(f32, "roundss {x}, {x}, 12", .x = inout(vec, x), features(sse4_1)) } }
 pub export fn lroundf(x: f32) -> i64 { return lround(widen(x)) }
 pub export fn llroundf(x: f32) -> i64 { return lround(widen(x)) }
 pub export fn lrintf(x: f32) -> i64 { return lrint(widen(x)) }
 pub export fn llrintf(x: f32) -> i64 { return lrint(widen(x)) }
-pub export fn sqrtf(x: f32) -> f32 { return narrow(@sqrt(widen(x))) }
-pub export fn cbrtf(x: f32) -> f32 { return narrow(math.cbrt(widen(x))) }
-pub export fn hypotf(x: f32, y: f32) -> f32 { return narrow(hypot(widen(x), widen(y))) }
+pub export fn sqrtf(x: f32) -> f32 { return @sqrt(x) }
+pub export fn cbrtf(x: f32) -> f32 { return narrow(elementary.cbrt(widen(x))) }
+pub export fn hypotf(x: f32, y: f32) -> f32 {
+    const h = unsafe { @asm(f32, "
+        cvtss2sd xmm0, xmm0
+        xorps xmm1, xmm1
+        cvtss2sd xmm1, xmm2
+        mulsd xmm0, xmm0
+        mulsd xmm1, xmm1
+        addsd xmm0, xmm1
+        sqrtsd xmm0, xmm0
+        cvtsd2ss xmm0, xmm0
+        ", .x = inout(xmm0, x), .y = in(xmm2, y), clobber(xmm1)) }
+    if h != h && (isInf(widen(x)) || isInf(widen(y))) { return narrow(infinity()) }
+    return h
+}
 pub export fn fmodf(x: f32, y: f32) -> f32 { return narrow(fmod(widen(x), widen(y))) }
 pub export fn remainderf(x: f32, y: f32) -> f32 { return narrow(remainder(widen(x), widen(y))) }
 pub export fn fminf(x: f32, y: f32) -> f32 { return narrow(fmin(widen(x), widen(y))) }
 pub export fn fmaxf(x: f32, y: f32) -> f32 { return narrow(fmax(widen(x), widen(y))) }
 pub export fn fdimf(x: f32, y: f32) -> f32 { return narrow(fdim(widen(x), widen(y))) }
-pub export fn fmaf(x: f32, y: f32, z: f32) -> f32 { return narrow(widen(x) * widen(y) + widen(z)) }
-pub export fn expf(x: f32) -> f32 { return narrow(math.exp(widen(x))) }
-pub export fn exp2f(x: f32) -> f32 { return narrow(exp2(widen(x))) }
+// (The product is exact in a double; the sum gets an odd last bit where
+// it is not, and is then rounded once.)
+pub export fn fmaf(x: f32, y: f32, z: f32) -> f32 {
+    const product = widen(x) * widen(y)
+    const sum = twoSum(product, widen(z))
+    return narrow(if fabs(sum.0) < infinity() { toOdd(sum.0, sum.1) } else { sum.0 })
+}
 pub export fn expm1f(x: f32) -> f32 { return narrow(expm1(widen(x))) }
-pub export fn logf(x: f32) -> f32 { return narrow(math.ln(widen(x))) }
-pub export fn log2f(x: f32) -> f32 { return narrow(math.log2(widen(x))) }
-pub export fn log10f(x: f32) -> f32 { return narrow(math.log10(widen(x))) }
 pub export fn log1pf(x: f32) -> f32 { return narrow(log1p(widen(x))) }
-pub export fn powf(x: f32, y: f32) -> f32 { return narrow(pow(widen(x), widen(y))) }
-pub export fn sinf(x: f32) -> f32 { return narrow(math.sin(widen(x))) }
-pub export fn cosf(x: f32) -> f32 { return narrow(math.cos(widen(x))) }
-pub export fn tanf(x: f32) -> f32 { return narrow(tan(widen(x))) }
-pub export fn asinf(x: f32) -> f32 { return narrow(asin(widen(x))) }
-pub export fn acosf(x: f32) -> f32 { return narrow(acos(widen(x))) }
-pub export fn atanf(x: f32) -> f32 { return narrow(atan(widen(x))) }
-pub export fn atan2f(y: f32, x: f32) -> f32 { return narrow(atan2(widen(y), widen(x))) }
+pub export fn asinf(x: f32) -> f32 { return narrow(elementary.asin(widen(x))) }
+pub export fn acosf(x: f32) -> f32 { return narrow(elementary.acos(widen(x))) }
+pub export fn atanf(x: f32) -> f32 { return narrow(elementary.atan(widen(x))) }
+pub export fn atan2f(y: f32, x: f32) -> f32 { return narrow(elementary.atan2(widen(y), widen(x))) }
 pub export fn sinhf(x: f32) -> f32 { return narrow(sinh(widen(x))) }
 pub export fn coshf(x: f32) -> f32 { return narrow(cosh(widen(x))) }
 pub export fn tanhf(x: f32) -> f32 { return narrow(tanh(widen(x))) }
@@ -730,103 +634,81 @@ pub export fn nextafterf(x: f32, y: f32) -> f32 {
 
 
 // ---------------------------------------------------------------------------
-// The error function: its series in double-double arithmetic up to 2.5
-// (the terms cancel there, which the extra digits absorb), past that
-// erfc's continued fraction (an S-fraction, from the back) times
-// e^(-x^2), with x^2 exact in two parts.
+// The error function: tables of polynomials (elementary.mlx's ways: libm_tables.py
+// writes them). erf(x) below 1/2 is x P(x^2), up to 6 a polynomial around
+// the nearest c = k/16 in (x - c), exact; erfc(x) from 1/2 on is e^(-x^2)
+// G(t), t = 2/(2 + x) in one of 64 parts of [0, 1], x^2 in two doubles.
 
-const TWO_OVER_SQRT_PI: f64 = 1.1283791670955126
-const TWO_OVER_SQRT_PI_LOW: f64 = 1.533545961316588e-17
-const SQRT_PI: f64 = 1.772453850905516
+inline fn erfTable() -> [*]const f64 { return unsafe { @ptrFromInt([*]const f64, @intFromPtr(&tables.ERF)) } }
+inline fn erfcTable() -> [*]const f64 { return unsafe { @ptrFromInt([*]const f64, @intFromPtr(&tables.ERFC)) } }
 
-// Double-double helpers: a value as the sum of two doubles.
+// x P(x^2) for |x| <= 1/2, as x and a small part: its first coefficient is
+// 2 / sqrt(pi) less 1.
+fn erfSmall(x: f64) -> f64 {
+    const t = erfTable()
+    const z = x * x
+    const w = z * z
+    const rest = (t[2] + z * t[3]) + w * ((t[4] + z * t[5]) + w * ((t[6] + z * t[7]) + w * (t[8] + z * t[9])))
+    return x + x * (t[0] + z * rest)
+}
+
+pub export fn erf(x: f64) -> f64 {
+    const a = fabs(x)
+    if a < 0.5 { return erfSmall(x) }
+    if !(a < 6.0) { return if isNan(x) { x } else { copysign(1.0, x) } }
+    const k = @intFromFloat(i64, a * 16.0 + 0.5)
+    const h = a - @floatFromInt(f64, k) * 0.0625
+    const t = erfTable()
+    const at = 16 + @intCast(usize, k - 8) * 12
+    const g = h * h
+    const q = g * g
+    const rest = ((t[at + 3] + h * t[at + 4]) + g * (t[at + 5] + h * t[at + 6])) + q * ((t[at + 7] + h * t[at + 8]) + g * (t[at + 9] + h * t[at + 10]))
+    return copysign(t[at] + (t[at + 1] + h * (t[at + 2] + h * rest)), x)
+}
+
+// e^-600.
+const SMALL_600: f64 = 2.6503965530043108e-261
+
+// erfc(a) for 1/2 <= a < 28.
+fn erfcFar(a: f64) -> f64 {
+    const u = 2.0 / (2.0 + a)
+    const k = @intFromFloat(i64, u * 64.0)
+    const h = u - (@floatFromInt(f64, k) + 0.5) * 0.015625
+    const t = erfcTable()
+    const at = @intCast(usize, k) * 12
+    const g = h * h
+    const q = g * g
+    const series = ((t[at] + h * t[at + 1]) + g * (t[at + 2] + h * t[at + 3])) + q * (((t[at + 4] + h * t[at + 5]) + g * (t[at + 6] + h * t[at + 7])) + q * ((t[at + 8] + h * t[at + 9]) + g * (t[at + 10] + h * t[at + 11])))
+    // x^2 = high^2 + (x - high) (x + high), the first exact.
+    const high = fromBits(bits(a) & 18446744073575333888)
+    const rest = (a - high) * (a + high)
+    const e = high * high
+    const value = series - series * (rest * (1.0 - rest * (0.5 - rest * 0.16666666666666666)))
+    // The last product is the only one that may be subnormal.
+    if a > 26.0 { return (exp(600.0 - e) * value) * SMALL_600 }
+    return exp(-e) * value
+}
+
+pub export fn erfc(x: f64) -> f64 {
+    if isNan(x) { return x }
+    if fabs(x) < 0.5 { return if x < 0.25 { 1.0 - erfSmall(x) } else { 0.5 - ((x - 0.5) + (erfSmall(x) - x)) } }
+    if x > 28.0 { return 0.0 }
+    if x < -6.0 { return 2.0 }
+    return if x < 0.0 { 2.0 - erfcFar(-x) } else { erfcFar(x) }
+}
+
+pub export fn erff(x: f32) -> f32 { return narrow(erf(widen(x))) }
+pub export fn erfcf(x: f32) -> f32 { return narrow(erfc(widen(x))) }
+
 fn quickTwoSum(a: f64, b: f64) -> (f64, f64) {
     const s = a + b
     return -> (s, b - (s - a))
-}
-
-fn ddAdd(ah: f64, al: f64, bh: f64, bl: f64) -> (f64, f64) {
-    const s = twoSum(ah, bh)
-    return quickTwoSum(s.0, s.1 + al + bl)
 }
 
 fn ddMul(ah: f64, al: f64, bh: f64, bl: f64) -> (f64, f64) {
     const p = twoProduct(ah, bh)
     return quickTwoSum(p.0, p.1 + (ah * bl + al * bh))
 }
-
-fn ddDivide(ah: f64, al: f64, d: f64) -> (f64, f64) {
-    const q1 = ah / d
-    const p = twoProduct(q1, d)
-    const r = ((ah - p.0) - p.1) + al
-    return quickTwoSum(q1, r / d)
-}
-
-// erf(x) for |x| <= 2.5 as a double-double: 2/sqrt(pi) times the sum
-// over n of (-1)^n x^(2n+1) / (n! (2n+1)).
-fn erfSeries(x: f64) -> (f64, f64) {
-    const square = twoProduct(x, x)
-    var termHigh = x
-    var termLow: f64 = 0.0
-    var sumHigh: f64 = 0.0
-    var sumLow: f64 = 0.0
-    var n: i64 = 0
-    while n < 120 {
-        const part = ddDivide(termHigh, termLow, @floatFromInt(f64, 2 * n + 1))
-        const added = if n & 1 == 0 { ddAdd(sumHigh, sumLow, part.0, part.1) } else { ddAdd(sumHigh, sumLow, -part.0, -part.1) }
-        sumHigh = added.0
-        sumLow = added.1
-        if fabs(part.0) < 0.0000000000000000000000000000000001 * fabs(sumHigh) { break }
-        const next = ddMul(termHigh, termLow, square.0, square.1)
-        const scaled = ddDivide(next.0, next.1, @floatFromInt(f64, n + 1))
-        termHigh = scaled.0
-        termLow = scaled.1
-        n += 1
-    }
-    return ddMul(sumHigh, sumLow, TWO_OVER_SQRT_PI, TWO_OVER_SQRT_PI_LOW)
-}
-
-// erfc(x) for x >= 2.5: e^(-x^2) / (x sqrt(pi) f), f the continued
-// fraction 1 + (1/(2x^2)) / (1 + (2/(2x^2)) / (1 + ...)).
-fn erfcFraction(x: f64) -> f64 {
-    const h = 1.0 / (2.0 * x * x)
-    var f: f64 = 1.0
-    var k: i64 = 160
-    while k >= 1 {
-        f = 1.0 + (@floatFromInt(f64, k) * h) / f
-        k -= 1
-    }
-    const square = twoProduct(x, x)
-    const e = math.exp(-square.0) * (1.0 - square.1)
-    return e / (x * SQRT_PI * f)
-}
-
-pub export fn erf(x: f64) -> f64 {
-    if isNan(x) { return x }
-    if isInf(x) { return copysign(1.0, x) }
-    const a = fabs(x)
-    if a < 2.5 {
-        const series = erfSeries(x)
-        return series.0 + series.1
-    }
-    if a > 6.0 { return copysign(1.0, x) }
-    return copysign(1.0 - erfcFraction(a), x)
-}
-
-pub export fn erfc(x: f64) -> f64 {
-    if isNan(x) { return x }
-    if isInf(x) { return if x > 0.0 { 0.0 } else { 2.0 } }
-    if x < 0.0 { return 2.0 - erfc(-x) }
-    if x < 2.5 {
-        const series = erfSeries(x)
-        const rest = ddAdd(1.0, 0.0, -series.0, -series.1)
-        return rest.0 + rest.1
-    }
-    return erfcFraction(x)
-}
-
-pub export fn erff(x: f32) -> f32 { return narrow(erf(widen(x))) }
-pub export fn erfcf(x: f32) -> f32 { return narrow(erfc(widen(x))) }
 
 // ---------------------------------------------------------------------------
 // The gamma function: Lanczos's approximation (g = 7, nine terms, good
@@ -856,11 +738,11 @@ fn lanczosSum(z: f64) -> f64 {
 // the half above 1/2 folded back, 1 - |r| exact too), so the product
 // keeps its digits.
 fn sinPi(x: f64) -> f64 {
-    var r = x - 2.0 * math.round(x * 0.5)
+    var r = x - 2.0 * round(x * 0.5)
     const negative = r < 0.0
     r = fabs(r)
     if r > 0.5 { r = 1.0 - r }
-    const value = math.sin(PI * r)
+    const value = elementary.sin(PI * r)
     return if negative { -value } else { value }
 }
 
@@ -870,7 +752,7 @@ fn isWhole(x: f64) -> bool { return x == @trunc(x) }
 fn gammaNearOne(y: f64) -> f64 {
     const z = y - 1.0
     const t = z + 7.5
-    return SQRT_TWO_PI * pow(t, z + 0.5) * math.exp(-t) * lanczosSum(z)
+    return SQRT_TWO_PI * pow(t, z + 0.5) * exp(-t) * lanczosSum(z)
 }
 
 // For x >= 2: y in [1, 2) with x = y + n, and the product y (y + 1)
@@ -918,18 +800,18 @@ pub export fn lgamma_r(x: f64, sign: *i32) -> f64 {
         const s = sinPi(x)
         if s < 0.0 { sign.* = -1 }
         var other: i32 = 1
-        return LN_PI - math.ln(fabs(s)) - lgamma_r(1.0 - x, &other)
+        return LN_PI - log(fabs(s)) - lgamma_r(1.0 - x, &other)
     }
-    if x < 2.0 { return math.ln(gammaNearOne(x)) }
+    if x < 2.0 { return log(gammaNearOne(x)) }
     if x <= 171.0 {
         const rising = risingProduct(x)
         const unit = if rising.0 == 1.0 { 1.0 } else { gammaNearOne(rising.0) }
         const scaled = ddMul(rising.1, rising.2, unit, 0.0)
-        return math.ln(scaled.0) + scaled.1 / scaled.0
+        return log(scaled.0) + scaled.1 / scaled.0
     }
     const z = x - 1.0
     const t = z + 7.5
-    return HALF_LN_TWO_PI + (z + 0.5) * math.ln(t) - t + math.ln(lanczosSum(z))
+    return HALF_LN_TWO_PI + (z + 0.5) * log(t) - t + log(lanczosSum(z))
 }
 
 pub export fn lgamma(x: f64) -> f64 {

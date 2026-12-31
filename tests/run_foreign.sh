@@ -149,6 +149,66 @@ else
     failures=$((failures + 1))
 fi
 
+# Which exports of a plugin make an arena: with --stack-arena it is 64 KiB
+# of the export's frame, so --report=frames (the frames above 32 KiB) names
+# exactly the exports `needs_*` of the fixture and none of its `free_*`; a
+# C host calls them all on four threads.
+if ! command -v python3 > /dev/null; then
+    echo "skip plugin_own_arena (no python3)"
+elif output=$("$compiler" --quiet --plugin --stack-arena --report=frames tests/support/plugin_own_arena.mlx -o "$work/libownarena.so" 2>&1); then
+    made=$(grep -o 'plugin_own_arena.mlx:[0-9]*:[a-z_]*' <<< "$output" | sed 's/.*://' | sort | tr '\n' ' ')
+    if [[ "$made" == "needs_deep needs_pointer needs_recursion needs_register needs_value " ]] && python3 - "$work/libownarena.so" > "$work/output" 2>&1 <<'PY'
+import ctypes, sys, threading
+library = ctypes.CDLL(sys.argv[1])
+def function(name, *arguments):
+    made = getattr(library, name)
+    made.restype, made.argtypes = ctypes.c_int64, list(arguments) or [ctypes.c_int64]
+    return made
+expected = {
+    'free_leaf': lambda n: n + 7,
+    'free_calls': lambda n: 2 * n + 1 + 3,
+    'free_through_export': lambda n: 4 * n + 1,
+    'free_text': lambda n: 3 * n,
+    'free_value': lambda n: 6 * n,
+    'needs_value': lambda n: 4 * n,
+    'needs_deep': lambda n: 4 * n + 1,
+    'needs_recursion': lambda n: 1 if n % 2 == 0 else 4,
+    'needs_pointer': lambda n: 4 * n + n % 2,
+    'needs_register': lambda n: 2 * n,
+}
+functions = {name: function(name) for name in expected}
+loop = function('free_loop', ctypes.c_char_p, ctypes.c_size_t)
+failures = []
+def work():
+    for n in range(500):
+        for name, value in expected.items():
+            # (One word chooses the function needs_pointer calls: the
+            # threads share it.)
+            if name == 'needs_pointer' and threading.active_count() > 1:
+                continue
+            if functions[name](n) != value(n):
+                failures.append((name, n))
+        if loop(bytes([n % 256]) * 9, 9) != 9 * (n % 256):
+            failures.append(('free_loop', n))
+work()
+threads = [threading.Thread(target=work) for _ in range(4)]
+for thread in threads: thread.start()
+for thread in threads: thread.join()
+assert not failures, failures[:3]
+PY
+    then
+        echo "ok   --plugin: an export makes an arena when it needs one, and only then"
+    else
+        echo "FAIL plugin_own_arena: arenas made by: $made"
+        cat "$work/output"
+        failures=$((failures + 1))
+    fi
+else
+    echo "FAIL (compile) tests/support/plugin_own_arena.mlx"
+    echo "$output"
+    failures=$((failures + 1))
+fi
+
 # A plugin with a soname and a symbol version (--soname, --symbol-version):
 # what a library standing in for another needs (compiler/libc/pulse,
 # libpulse.so.0 with PULSE_0), since glibc's loader insists that a program

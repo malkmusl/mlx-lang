@@ -87,11 +87,26 @@ maps_brixos_arena_natively() {
 maps_brixos_plugin_arenas_natively() {
     local probe bytes
     probe=$(mktemp -d mlx-out/probe.XXXXXX)
-    printf 'export fn probe_plugin_arena(value: u64) -> u64 { return value + 1 }\n' > "$probe/probe.mlx"
+    printf 'export fn probe_plugin_arena(target: usize, value: u64) -> u64 {\n    var call: fn(u64) -> u64 = unsafe { @ptrFromInt(fn(u64) -> u64, target) }\n    return call(value)\n}\n' > "$probe/probe.mlx"
     local ok=1
     if "$1" --quiet --target=x86_64-brixos --plugin "$probe/probe.mlx" -o "$probe/probe.so" > /dev/null 2>&1; then
         bytes=$(od -An -v -tx1 "$probe/probe.so" | tr -s ' \n' ' ')
         if [[ "$bytes" == *" b8 10 40 00 00 "* && "$bytes" == *" b8 11 40 00 00 "* && "$bytes" != *" 41 ba 22 40 00 00 "* ]]; then ok=0; fi
+    fi
+    rm -rf -- "$probe"
+    return $ok
+}
+
+# Whether $1 gives a plugin's export no arena it does not need: mlxlibc's
+# short functions (malloc, memcpy) are called too often for one.
+spares_needless_plugin_arenas() {
+    local probe bytes
+    probe=$(mktemp -d mlx-out/probe.XXXXXX)
+    printf 'export fn probe_plugin_arena(value: u64) -> u64 { return value + 1 }\n' > "$probe/probe.mlx"
+    local ok=1
+    if "$1" --quiet --target=x86_64-brixos --plugin "$probe/probe.mlx" -o "$probe/probe.so" > /dev/null 2>&1; then
+        bytes=$(od -An -v -tx1 "$probe/probe.so" | tr -s ' \n' ' ')
+        if [[ "$bytes" != *" b8 10 40 00 00 "* && "$bytes" != *" b8 11 40 00 00 "* ]]; then ok=0; fi
     fi
     rm -rf -- "$probe"
     return $ok
@@ -1972,6 +1987,7 @@ probes=(
     "leaves_brixos_by_process_exit|a linked brixOS program leaving by process_exit"
     "maps_brixos_arena_natively|a brixOS program's value arena from memory_map"
     "maps_brixos_plugin_arenas_natively|a brixOS plugin's export arenas from memory_map and memory_unmap"
+    "spares_needless_plugin_arenas|a plugin's export without an arena it does not need"
     "reads_constant_tables_from_static_data|module-level const tables read from static data"
     "aligns_functions|functions at multiples of 16"
     "types_slices_of_constants|slices of constants and of by-value parameters as []const T"
