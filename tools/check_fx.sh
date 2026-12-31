@@ -397,6 +397,20 @@ cmp -s "$tests/enumnames.expected" "$work/names.out" || fail "names: not GCC's t
 ! nm "$work/names" | grep -q 'nameImpl\|makeNames' || fail "names: the functions that make the names are in the program: $(nm "$work/names" | grep 'nameImpl\|makeNames' | head -2)"
 echo "ok   names: enumerators' names out of a constexpr function's __PRETTY_FUNCTION__ are data, the text is GCC's"
 
+# What the passes and the allocator hide: the selection without any pass
+# before it, the peepholes behind the allocator that keeps nothing in a
+# register.
+for name in fxmemorywidths fxfloats machineforms machinewidths fxbits; do
+    flags=()
+    [[ -f "compiler/cc/tests/$name.flags" ]] && read -r -a flags < "compiler/cc/tests/$name.flags"
+    for way in MLX_FX_PASSES=none MLX_FX_RA=simple; do
+        env MLX_FX=2 MLX_FX_BACKEND=x86 "$way" "$cc" -O2 "${flags[@]}" -o "$work/plainly" "compiler/cc/tests/$name.c" 2> "$work/plainly.err" || fail "$name.c does not compile with $way: $(head -3 "$work/plainly.err")"
+        { "$work/plainly" > "$work/plainly.out" && echo "exit 0" >> "$work/plainly.out"; } || fail "$name.c's program fails with $way"
+        cmp -s "compiler/cc/tests/$name.expected" "$work/plainly.out" || fail "$name.c prints otherwise with $way: $(diff "compiler/cc/tests/$name.expected" "$work/plainly.out" | head -6)"
+    done
+done
+echo "ok   five programs of widths, bits and floats do the same without any pass, and with every value in memory"
+
 # An unnamed bit-field takes no initializer. (Without MLX_FX it is given
 # one still: the objects made without are as they were.)
 for level in 1 2; do
