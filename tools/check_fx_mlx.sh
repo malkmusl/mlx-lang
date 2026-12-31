@@ -21,6 +21,9 @@
 #     overflow is said and the program goes on: the wrapped results, and
 #     the same places said, as tests/support/overflow_goes_on.mlx's.
 #   - An exported variable of a shared object is reached through the GOT.
+#   - In a program that switches arenas a function whose frame is above
+#     32 KiB is touched a page at a time as it is entered: fx leaves it to
+#     the old way, which does.
 #   - Four random programs (tools/fx/random_mlx.py: checked, wrapping and
 #     saturating arithmetic of every width, bounds, optionals, error
 #     unions, loops) give the same numbers and end in the same traps at
@@ -149,6 +152,29 @@ for kind in --shared --plugin; do
 done
 [[ $(grep -c GLOB_DAT "$work/plain") -ge 1 ]] || fail "native_library.mlx has no exported variable in the GOT"
 echo "ok   an exported variable of a shared object is reached through the GOT"
+
+python3 - > "$work/wide.mlx" <<'PY'
+# 4300 locals whose addresses are given away.
+print("var sum: usize = 0\nfn note(at: usize) -> void { sum +%= at }\nnoinline fn wide(seed: usize) -> usize {")
+for i in range(4300): print(f"    var v{i}: usize = seed +% {i}\n    note(@intFromPtr(&v{i}))")
+print("    var all: usize = 0")
+for i in range(0, 4300, 10): print("    all +%= " + " +% ".join(f"v{k}" for k in range(i, i + 10)))
+print("""    return all
+}
+fn switches() -> void { unsafe { @arenaSwitch(8, 16) } }
+pub fn main(arguments: [][*]const u8) -> u8 {
+    if arguments.length > 5 { switches() }
+    return if wide(1) == 4300 + 4299 * 2150 { 13 } else { 1 }
+}""")
+PY
+for level in 0 1 2; do
+    MLX_FX=$level MLX_FX_STATS=1 "$compiler" --quiet --report=frames "$work/wide.mlx" -o "$work/wide" > "$work/log" 2>&1 || fail "the program with a wide frame does not compile with MLX_FX=$level: $(tail -2 "$work/log")"
+    grep -q ':wide  probed on entry$' "$work/log" || fail "a wide frame is not probed with MLX_FX=$level: $(grep frame "$work/log")"
+    [[ $level -eq 0 ]] || grep -q '^fx: functions refused for their frame 1$' "$work/log" || fail "MLX_FX=$level: $(grep 'for their frame' "$work/log")"
+    status=$(status_of "$work/wide")
+    [[ $status == 13 ]] || fail "the program with a wide frame exits $status with MLX_FX=$level"
+done
+echo "ok   a frame above 32 KiB in a program that switches arenas is probed as it is entered"
 
 random=$(python3 tools/fx/random_mlx.py --run "$compiler" 4 1 2>&1) || fail "random programs: $random"
 echo "ok   $random"
