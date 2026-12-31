@@ -1083,3 +1083,135 @@ b2:
 b3:
   ret
 }
+func @neutral sysv (int, int) -> () {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: v128 = load.16 v1 + 0 !w
+  v3: v128 = vconst 0x0 0x0
+  v4: v128 = vconst 0x8000000080000000 0x8000000080000000
+  v5: v128 = vconst 0x3f8000003f800000 0x3f8000003f800000
+  v6: v128 = vconst 0x3ff0000000000000 0x3ff0000000000000
+  v7: v128 = vconst 0x8000000000000000 0x8000000000000000
+  v10: v128 = vop subps v2, v3
+  store.16 v0 + 0, v10 !w
+  v11: v128 = vop addps v2, v4
+  store.16 v0 + 16, v11 !w
+  v12: v128 = vop addps v4, v2
+  store.16 v0 + 32, v12 !w
+  v13: v128 = vop mulps v2, v5
+  store.16 v0 + 48, v13 !w
+  v14: v128 = vop mulps v5, v2
+  store.16 v0 + 64, v14 !w
+  v15: v128 = vop divps v2, v5
+  store.16 v0 + 80, v15 !w
+  v16: v128 = vop subpd v2, v3
+  store.16 v0 + 96, v16 !w
+  v17: v128 = vop mulpd v6, v2
+  store.16 v0 + 112, v17 !w
+  v18: v128 = vop addpd v2, v7
+  store.16 v0 + 128, v18 !w
+  ret
+}
+func @notneutral sysv (int, int) -> () {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: v128 = load.16 v1 + 0 !w
+  v3: v128 = vconst 0x0 0x0
+  v4: v128 = vconst 0x8000000080000000 0x8000000080000000
+  v5: v128 = vconst 0x3f8000003f800000 0x3f8000003f800000
+  v6: v128 = vconst 0x0 0x8000000000000000
+  v7: v128 = vconst 0x3f8000003f800000 0x400000003f800000
+  v10: v128 = vop subps v2, v4
+  store.16 v0 + 0, v10 !w
+  v11: v128 = vop addps v2, v3
+  store.16 v0 + 16, v11 !w
+  v12: v128 = vop subps v3, v2
+  store.16 v0 + 32, v12 !w
+  v13: v128 = vop divps v5, v2
+  store.16 v0 + 48, v13 !w
+  v14: v128 = vop subps v2, v6
+  store.16 v0 + 64, v14 !w
+  v15: v128 = vop mulps v2, v7
+  store.16 v0 + 80, v15 !w
+  v16: v128 = vop mulpd v2, v5
+  store.16 v0 + 96, v16 !w
+  v17: v128 = vop addpd v2, v4
+  store.16 v0 + 112, v17 !w
+  ret
+}
+func @floatmasks sysv (int, int) -> () {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: v128 = load.16 v1 + 0 !w
+  v3: v128 = load.16 v1 + 16 !w
+  v4: v128 = vconst 0x0 0x0
+  v5: v128 = vconst 0x3f8000003f800000 0x3f8000003f800000
+  v6: v128 = vconst 0xffffffffffffffff 0xffffffffffffffff
+  v10: v128 = vop cmpps.1 v2, v3
+  v11: v128 = vop andnps v10, v4
+  v12: v128 = vop andps v10, v5
+  v13: v128 = vop orps v12, v11
+  store.16 v0 + 0, v13 !w
+  v14: v128 = vop andps v2, v6
+  store.16 v0 + 16, v14 !w
+  v15: v128 = vop xorpd v2, v4
+  store.16 v0 + 32, v15 !w
+  v16: v128 = vop andnpd v6, v2
+  store.16 v0 + 48, v16 !w
+  v17: v128 = vop andnps v4, v2
+  store.16 v0 + 64, v17 !w
+  v18: v128 = vop xorps v2, v6
+  store.16 v0 + 80, v18 !w
+  ret
+}
+func @indices sysv (int, int, int, int) -> () {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = param int 2
+  v3: i64 = param int 3
+  v4: v128 = vconst 0x0 0x0
+  v5: v128 = vconst 0xff000000ff 0xff000000ff
+  v6: i64 = add v1, v2
+  v7: i64 = add v6, v3
+  v8: i64 = load.8 v7 + 0 !w
+  v9: i64 = load.8 v7 + 8 !w
+  v10: v128 = vinsert v4, v8, 0, 8
+  v11: v128 = vinsert v10, v9, 1, 8
+  v12: v128 = vop pand v11, v5
+  store.16 v0 + 0, v12 !w
+  v20: i64 = load.8 v6 + v3*2 + 16 !w
+  v21: i64 = load.8 v6 + v3*2 + 24 !w
+  v22: v128 = vinsert v4, v20, 0, 8
+  v23: v128 = vinsert v22, v21, 1, 8
+  v24: v128 = vop pand v23, v5
+  store.16 v0 + 16, v24 !w
+  ret
+}
+func @otherindices sysv (int, int, int, int) -> () {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = param int 2
+  v3: i64 = param int 3
+  v4: v128 = vconst 0x0 0x0
+  v5: v128 = vconst 0xff000000ff 0xff000000ff
+  v6: i64 = add v1, v2
+  v7: i64 = add v6, v3
+  v8: i64 = load.8 v7 + 0 !w
+  v9: i64 = load.8 v6 + v2*1 + 8 !w
+  v10: v128 = vinsert v4, v8, 0, 8
+  v11: v128 = vinsert v10, v9, 1, 8
+  v12: v128 = vop pand v11, v5
+  store.16 v0 + 0, v12 !w
+  v20: i64 = load.8 v6 + v3*2 + 16 !w
+  v21: i64 = load.8 v6 + v3*1 + 24 !w
+  v22: v128 = vinsert v4, v20, 0, 8
+  v23: v128 = vinsert v22, v21, 1, 8
+  v24: v128 = vop pand v23, v5
+  store.16 v0 + 16, v24 !w
+  ret
+}

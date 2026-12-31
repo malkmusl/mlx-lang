@@ -386,3 +386,33 @@ b0: ; entry
   store.4 v0 + 40, v20 !w
   ret v0
 }
+func @neutral sysv (int, int) -> (int) {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: f32 = load.4 v1 + 0 !w
+  v3: f32 = const 0x0
+  v4: f32 = const 0x80000000
+  v5: f32 = const 0x3f800000
+  v6: f32 = fsub v2, v3
+  store.4 v0 + 0, v6 !w
+  v7: f32 = fadd v4, v2
+  store.4 v0 + 4, v7 !w
+  v8: f32 = fmul v2, v5
+  store.4 v0 + 8, v8 !w
+  v9: f32 = fdiv v2, v5
+  store.4 v0 + 12, v9 !w
+  v10: f64 = load.8 v1 + 8 !w
+  v11: f64 = const 0x3ff0000000000000
+  v12: f64 = fmul v11, v10
+  store.8 v0 + 16, v12 !w
+  v20: f32 = fsub v2, v4
+  store.4 v0 + 24, v20 !w
+  v21: f32 = fadd v2, v3
+  store.4 v0 + 28, v21 !w
+  v22: f32 = fsub v3, v2
+  store.4 v0 + 32, v22 !w
+  v23: f32 = fdiv v5, v2
+  store.4 v0 + 36, v23 !w
+  ret v0
+}

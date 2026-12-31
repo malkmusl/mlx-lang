@@ -398,7 +398,9 @@ operand when the second is a NaN). Everything is plain x86-64.
   conversions of constants are done here, except a division by zero and
   whatever is no normal number or zero before or after: those stay for
   the program to run into. A division by a power of two becomes the
-  product with its reciprocal, where both are normal numbers.
+  product with its reciprocal, where both are normal numbers. `x - 0`,
+  `x + -0`, `x * 1` and `x / 1` are `x`, here and for whole vectors
+  (`x + 0` and `x - -0` are not: they make `+0` of `-0`).
 - **Constants from memory.** A float or vector constant is a node of
   its own type (`const` of `f32`, `f64`; `vconst`). The selection writes
   zero as `pxor`, a float that is only stored as an integer immediate,
@@ -459,6 +461,17 @@ operand when the second is a NaN). Everything is plain x86-64.
   what was made, what went, what was forwarded), not counted anew: a
   function of a hundred thousand nodes has hundreds of rows. With
   `MLX_FX_VERIFY=2` the kept counts are compared with a count anew.
+- **Neighbours of an address with several varying parts**
+  (`pixels + dy * stride + dx`): two accesses whose addresses go through
+  the same add node, by the same index, differ by their constants alone
+  (`alias.oneBase`). They are apart, or neighbours of a row, like two
+  fields of one object.
+- **Small places side by side.** The front end says at least eight
+  bytes for every place of the frame, so a float and the vector it is put
+  into every lane of overlap by what is said. The import takes, for a
+  place of up to eight bytes of which only loads and stores are made,
+  what these reach (`import_lir.mlx`, `extents`); only what overlaps then
+  is pinned to memory.
 - A row is made when what it costs is less than the scalars that die
   with it; a scalar somebody else still reads is not counted as saved. The
   seeds may move together only when nothing between them may read or
@@ -472,7 +485,8 @@ lanes and random operations on 128-bit values through the passes;
 calls, in loops, beyond sixteen at a time, and for the rows that must
 stay as they are written, `pairs.c` the one for structs of two and four
 fields and merged stores, `vectorlanes.c` for vectors read and written
-lane by lane, `flippedfloats.c` for signs.
+lane by lane, `flippedfloats.c` for signs, `smallplaces.c` for the
+places of the frame that lie side by side.
 
 Not built: reductions (a row added up), four scalars carried around a
 loop as one row, anything beyond SSE2.

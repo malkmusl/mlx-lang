@@ -2,7 +2,8 @@
 # SSE2's intrinsics, GCC's vector types with their operators, lanes read
 # and written one by one, in loops and in branches, structs of four
 # floats, values taken apart into words and put together again, over
-# calls. Every function gets a few operations and habits of its own; it
+# calls, operations that change nothing, neighbours in memory over an
+# address with several varying parts. Every function gets a few operations and habits of its own; it
 # prints a sum of all bytes it leaves. (tools/check_fx_random.sh)
 import random, sys
 R = random.Random(int(sys.argv[1]))
@@ -36,7 +37,7 @@ class Habits:
         h.shift = R.sample(SHIFT, R.choice([1, 2]))
         h.vector = R.sample(VECTOR, R.choice([1, 2, 4]))
         h.lanes = R.sample(LANES, R.choice([1, 2]))
-        h.kinds = R.sample(['two', 'two', 'shift', 'shuffle', 'vector', 'vector', 'not', 'splat', 'const', 'call', 'apart', 'load', 'float', 'words'], R.choice([2, 3, 5])) + ['lanes'] * R.choice([0, 1, 2])
+        h.kinds = R.sample(['two', 'two', 'shift', 'shuffle', 'vector', 'vector', 'not', 'splat', 'const', 'call', 'apart', 'load', 'float', 'words', 'neutral', 'mask', 'indexed', 'slide'], R.choice([2, 3, 5])) + ['lanes'] * R.choice([0, 1, 2])
 class F:
     def __init__(f, name):
         f.name, f.h, f.n, f.depth, f.lines = name, Habits(), 0, 1, []
@@ -74,6 +75,50 @@ def step(f):
         t = '%s(%s, %s)' % (what, x % a, x % b)
         if R.random() < 0.4 and 'cmp' not in what: t = '_mm_xor_ps(%s, _mm_set1_ps(-0.0f))' % t
         f.new(R.choice(['_mm_cvttps_epi32(%s)', '_mm_castps_si128(%s)']) % t if 'cmp' not in what else '_mm_castps_si128(%s)' % t)
+    elif kind == 'neutral':
+        # Operations that change nothing, and their neighbours that do
+        # (x + 0 and x - -0 make +0 of -0).
+        t = '_mm_xor_ps(_mm_cvtepi32_ps(_mm_srai_epi32(%s, %d)), _mm_set1_ps(-0.0f))' % (a, R.choice([16, 28, 31]))
+        w = R.choice(['_mm_sub_ps(%s, _mm_set1_ps(0.0f))', '_mm_add_ps(%s, _mm_set1_ps(-0.0f))', '_mm_mul_ps(_mm_set1_ps(1.0f), %s)', '_mm_div_ps(%s, _mm_set1_ps(1.0f))', '_mm_add_ps(%s, _mm_setzero_ps())', '_mm_sub_ps(%s, _mm_set1_ps(-0.0f))', '_mm_sub_ps(_mm_setzero_ps(), %s)', '_mm_sub_ps(%s, _mm_set_ps(0.0f, -0.0f, 0.0f, 0.0f))', '_mm_mul_ps(%s, _mm_set_ps(1, 1, 2, 1))'])
+        f.new('_mm_castps_si128(%s)' % w % t)
+    elif kind == 'mask':
+        # Masks and constants of all or no bits, as floats write them.
+        m = '_mm_castsi128_ps(_mm_cmpgt_epi32(%s, %s))' % (a, b)
+        x, zero, all = '_mm_castsi128_ps(%s)' % f.pick(), '_mm_setzero_ps()', '_mm_castsi128_ps(_mm_set1_epi32(-1))'
+        k = R.choice(['_mm_set1_ps(1.0f)', '_mm_set1_ps(0.5f)', x])
+        f.new('_mm_castps_si128(%s)' % R.choice([
+            '_mm_or_ps(_mm_and_ps(%s, %s), _mm_andnot_ps(%s, %s))' % (m, k, m, zero),
+            '_mm_or_ps(_mm_and_ps(%s, %s), _mm_andnot_ps(%s, %s))' % (m, zero, m, k),
+            '_mm_and_ps(%s, %s)' % (x, all), '_mm_xor_ps(%s, %s)' % (all, x), '_mm_andnot_ps(%s, %s)' % (all, x),
+            '_mm_andnot_ps(%s, %s)' % (zero, x), '_mm_and_ps(%s, _mm_castsi128_ps(_mm_set_epi32(-1, 0, -1, 0)))' % x]))
+    elif kind == 'slide':
+        # A shuffled value moved by some bytes and read lane by lane:
+        # lanes that lie over the edge of what was shuffled.
+        r = 'x%d' % f.n
+        f.n += 1
+        x = R.choice(['_mm_set1_epi32(%s)' % f.word(), '_mm_set1_epi16(%s)' % f.word(), '_mm_shuffle_epi32(%s, %d)' % (a, R.randrange(256)), '_mm_shuffle_epi32(%s, %d)' % (a, R.choice([0x39, 0x4e, 0x93, 0xf9, 0x90, 0xe9])), '_mm_unpacklo_epi32(%s, %s)' % (a, b), '_mm_unpackhi_epi16(%s, %s)' % (a, b)])
+        ty, n, el = R.choice(LANES)
+        f.e('%s %s = (%s)%s(%s, %d);' % (ty, r, ty, R.choice(['_mm_slli_si128', '_mm_srli_si128']), x, R.randrange(1, 12)))
+        ty2, n2, el2 = R.choice(LANES)
+        w = 'x%d' % f.n
+        f.n += 1
+        f.e('%s %s = {0};' % (ty2, w))
+        for j in range(n2):
+            if R.random() < 0.9: f.e('%s[%d] = ((%s)%s)[%d];' % (w, j, ty2, r, j if R.random() < 0.9 else R.randrange(n2)))
+        f.new('(__m128i)%s' % w)
+    elif kind == 'indexed':
+        # Neighbours in memory over an address with several varying parts.
+        r = 'x%d' % f.n
+        f.n += 1
+        el, n, ty = R.choice([('unsigned', 4, 'U4'), ('unsigned', 4, 'U4'), ('long long', 2, 'L2'), ('unsigned short', 8, 'W8')])
+        size = 16 // n
+        one, two, add = R.choice(['i', 'k']), R.choice(['(m & 15)', '(k & 7)', '(i & 3)']), R.choice([0, 0, 4, 16])
+        f.e('%s %s;' % (ty, r))
+        f.e('{ const unsigned char *row = p + %s * %d; %s e;' % (one, R.choice([1, 4]), el))
+        for j in range(n):
+            f.e('  memcpy(&e, row + %s * %d + %d, %d); %s[%d] = e;' % (two, size, add + (j if R.random() < 0.95 else R.randrange(n)) * size, size, r, j))
+        f.e('}')
+        f.new('(__m128i)%s' % r)
     elif kind == 'words':
         r = 'w%d' % f.n
         f.n += 1
