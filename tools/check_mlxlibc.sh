@@ -14,8 +14,12 @@
 #     and from several, across fork, and under the leak check;
 #   - compiler/libc/tests/sort.c: qsort, qsort_r and bsearch, every size of
 #     element, whatever the comparison answers, and without memory;
+#   - compiler/libc/tests/heapstress.c: threads that come and go, key
+#     destructors and children of fork beside each other for some seconds,
+#     every block filled with a pattern of its own and looked at again;
 #   - compiler/libc/tests/locks.c: mutexes, condition variables and
-#     read-write locks between threads and between processes, keys, the
+#     read-write locks between threads and between processes, each destroyed
+#     the moment that is allowed, children of fork beside threads, keys, the
 #     environment, the clocks;
 #   - tools/libm_check.py: libm.so.6 (compiler/libc/libm.mlx, built next
 #     to it) answers as the system's libm does, bit for bit or within a
@@ -163,6 +167,11 @@ gcc -O1 -fno-builtin -Wall -Wextra compiler/libc/tests/sort.c -o "$work/sort" 2>
 sort=$(timeout 120 "$work/sort" 2>&1) || fail "qsort on glibc: $(tail -3 <<< "$sort")"
 sort=$(timeout 120 env -i "$lib" "$work/sort" 2>&1) || fail "qsort: $(tail -5 <<< "$sort")"
 echo "$sort"
+gcc -O2 -fno-builtin -Wall -Wextra compiler/libc/tests/heapstress.c -o "$work/heapstress" -lpthread 2> "$work/gcc.log" || fail "gcc: $(head -5 "$work/gcc.log")"
+[[ ! -s "$work/gcc.log" ]] || fail "gcc warnings: $(head -5 "$work/gcc.log")"
+for threads in 2 7 16; do
+    heap=$(timeout 120 env -i "$lib" "$work/heapstress" 6 $threads 2>&1) || fail "malloc under $threads threads that come and go: $(tail -5 <<< "$heap")"
+done
 gcc -O1 -fno-builtin -Wall -Wextra compiler/libc/tests/locks.c -o "$work/locks" -lpthread 2> "$work/gcc.log" || fail "gcc: $(head -5 "$work/gcc.log")"
 [[ ! -s "$work/gcc.log" ]] || fail "gcc warnings: $(head -5 "$work/gcc.log")"
 locks=$(timeout 120 "$work/locks" 2>&1) || fail "locks on glibc: $(tail -3 <<< "$locks")"
@@ -170,7 +179,7 @@ for _ in 1 2 3; do
     locks=$(timeout 120 env -i "$lib" "$work/locks" 2>&1) || fail "locks: $(tail -3 <<< "$locks")"
 done
 echo "ok   $locks"
-echo "ok   malloc: blocks of every size and alignment keep their bytes, with 1, 4 and 8 threads, across fork, and watched"
+echo "ok   malloc: blocks of every size and alignment keep their bytes, with 1, 4 and 8 threads, across fork, and watched, and under up to 16 that come and go; what a program does wrong with one is said"
 
 
 # The library as the dynamic loader. Run alone it introduces itself.

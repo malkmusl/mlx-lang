@@ -79,7 +79,9 @@ and where it goes.
   The usual way of `malloc` and `free` is a few instructions on the calling
   thread's own store; what that does not do goes on in an export of its own
   (`__mlxlibc_malloc` ..), so that the usual way sets up nothing for it. A
-  pointer that is no block's ends the program with a message. `malloc_stats`
+  pointer that is no block's, one inside a block and one freed already end
+  the program with a message (classes.mlx says how each is seen, and what
+  is not). `malloc_stats`
   (in `stdio.mlx`) prints what the heap has and what of it is out. With
   `MLX_LEAK_CHECK` set (or watched by MLX Observatory) the blocks come
   from std's heap instead, with a 16-byte header each, which std.leaks
@@ -95,7 +97,10 @@ and where it goes.
   holds blocks of one size; each size has a list of its runs with free
   blocks, under a lock of its own. A thread keeps chains of free blocks in
   its thread block (`tcb.mlx`) and fetches or gives back many at once; it
-  gives them all back when it ends. `fork` holds every lock of the heap, so
+  gives them all back when it ends. The second word of a free block says
+  that it is free, and its first, the next one's address, is mixed with its
+  own: a block freed twice or written to after its free ends the program
+  before two parts of it share one. `fork` holds every lock of the heap, so
   the child's is whole.
 - **`chunks.mlx`**: the memory under them: chunks of 4 MiB at multiples of
   4 MiB, cut into units of 64 KiB, with a record in the first page that says
@@ -103,7 +108,9 @@ and where it goes.
   units up to 63 for blocks to 4 MiB; larger blocks have mappings of their
   own, and one that `realloc` lets grow gets double the room, which costs
   addresses, not memory. Freed units stay for the next, up to 64 MiB or half
-  of what is out; beyond that a quarter goes back to the system. The memory
+  of what is out; beyond that a quarter goes back to the system. What the
+  system does not take back (the program locked it in memory) is not
+  counted as empty for `calloc`. The memory
   comes from `std.bootstrap.os.pages`: natively on brixOS.
 - **`blocks.mlx`**: moving, filling, comparing and searching bytes and
   C strings, 16 or 32 at a time, in `@asm`. Every loop is written once and
@@ -208,11 +215,20 @@ and where it goes.
   a lock waits on a private futex unless its attribute says that other
   processes use it, one nobody waits for is given back with no system
   call, and the stacks of up to five joined threads are kept for the next
-  (`compiler/libc/tests/locks.c`);
+  (`compiler/libc/tests/locks.c`). What a program may destroy the moment
+  its use is over is not touched after it: a read-write lock and a
+  semaphore are given back by one exchange, which says too whether somebody
+  waits, and `pthread_cond_destroy` and `pthread_barrier_destroy` wait for
+  the threads that are still on their way out;
   `pthread_getattr_np` of the main thread describes the kernel's stack
   as glibc does (the mapping holding the first stack pointer in
   `/proc/self/maps`, as deep as `RLIMIT_STACK` allows), since
   JavaScriptCore's stack limits are taken from it.
+- **`fork.mlx`**: `fork`, `vfork` (the same), `_Fork`, and `syscall`, which
+  can be one. `fork` holds the open streams' list and the heap meanwhile,
+  and in the child the words another thread may have held (streams, threads,
+  keys, an unfinished `pthread_once`) begin anew. `_Fork` holds nothing and
+  may be called in a signal's handler.
 - **`loader.mlx`**: the dynamic loader: the list of loaded objects (the
   first five words of a record are glibc's `struct link_map`, and
   `_r_debug` through the program's `DT_DEBUG`, so gdb lists the libraries),

@@ -1,14 +1,20 @@
 // Mutexes, condition variables, read-write locks and keys between threads
 // and, where the attributes say so, between processes; the environment and
-// the clocks beside them. (The same on glibc and under libmlxc.so.1.)
+// the clocks beside them; each kind destroyed and its memory used for
+// something else the moment that is allowed; and the child of a fork beside
+// threads in the middle of all this. (The same on glibc and under
+// libmlxc.so.1.)
 #define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>
+#include <semaphore.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -109,6 +115,34 @@ static void both(struct shared *s, int processes) {
     pthread_rwlock_unlock(&s->lock);
 }
 
+// --- a read-write lock's sleepers: a writer behind two readers, of which one
+// goes first, and two readers behind the writer.
+static pthread_rwlock_t line = PTHREAD_RWLOCK_INITIALIZER; static int in_line;
+static void *in_the_line(void *writes) {
+    if (writes ? pthread_rwlock_wrlock(&line) : pthread_rwlock_rdlock(&line)) bad("a sleeper's lock", !!writes, 0);
+    if (writes) in_line++; else if (in_line % 2 == 0) bad("a reader before the writer", in_line, 0);
+    usleep(20000); pthread_rwlock_unlock(&line);
+    return 0;
+}
+static void lines(void) {
+    for (int i = 0; i < 6; i++) {
+        pthread_t t[3];
+        pthread_rwlock_rdlock(&line); pthread_rwlock_rdlock(&line);
+        pthread_create(&t[0], 0, in_the_line, &line); usleep(20000);
+        pthread_rwlock_unlock(&line); usleep(i * 1000); pthread_rwlock_unlock(&line);
+        pthread_join(t[0], 0);
+        pthread_rwlock_wrlock(&line);
+        for (int j = 1; j < 3; j++) pthread_create(&t[j], 0, in_the_line, 0);
+        usleep(20000); in_line = i * 2 + 1;
+        pthread_rwlock_unlock(&line);
+        for (int j = 1; j < 3; j++) pthread_join(t[j], 0);
+        in_line++;
+    }
+    // No wait ends by the processor's time.
+    struct timespec at = { 0, 0 };
+    if (pthread_mutex_clocklock(&(pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER, CLOCK_PROCESS_CPUTIME_ID, &at) != EINVAL) bad("pthread_mutex_clocklock by the processor's time", 0, 0);
+}
+
 // --- everybody waits, one wakes them all.
 static pthread_mutex_t gate_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t gate = PTHREAD_COND_INITIALIZER, arrived = PTHREAD_COND_INITIALIZER;
@@ -141,6 +175,169 @@ static void *keyed(void *given) {
     return 0;
 }
 
+// --- destroyed the moment that is allowed. What was the object is filled
+// then, and is to stay so: a thread still on its way out of a wait or an
+// unlock may not write there, or sleep on it.
+enum { SPOTS = 4, REST = 0x5a };
+struct spot { pthread_cond_t moved; pthread_barrier_t meet; pthread_rwlock_t lock; sem_t left; };
+static struct spot spot;
+static pthread_mutex_t spot_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t spot_ready = PTHREAD_COND_INITIALIZER;
+static pthread_barrier_t between;
+static int at_spot, go_on, users;
+
+static int same(const void *memory, size_t size) { const unsigned char *b = memory; for (size_t i = 0; i < size; i++) if (b[i] != REST) return 0; return 1; }
+
+static void *on_spots(void *given) {
+    long me = (intptr_t)given;
+    for (int i = 0; i < 3000; i++) {
+        // A condition: thread 0 wakes the others, and it is gone.
+        if (me == 0) {
+            pthread_mutex_lock(&spot_mutex);
+            while (at_spot != SPOTS - 1) pthread_cond_wait(&spot_ready, &spot_mutex);
+            at_spot = 0; go_on = i + 1;
+            pthread_cond_broadcast(&spot.moved);
+            if (i & 1) pthread_mutex_unlock(&spot_mutex);
+            pthread_cond_destroy(&spot.moved);
+            memset(&spot.moved, i & 2 ? REST : 0, sizeof spot.moved);
+            if (!(i & 1)) pthread_mutex_unlock(&spot_mutex);
+        } else {
+            struct timespec late; clock_gettime(CLOCK_REALTIME, &late); late.tv_sec += 60;
+            pthread_mutex_lock(&spot_mutex);
+            if (++at_spot == SPOTS - 1) pthread_cond_signal(&spot_ready);
+            while (go_on != i + 1) if (me == 1 ? pthread_cond_timedwait(&spot.moved, &spot_mutex, &late) : pthread_cond_wait(&spot.moved, &spot_mutex)) bad("a wait", i, me);
+            pthread_mutex_unlock(&spot_mutex);
+        }
+        // The barrier, which its serial thread destroys.
+        int serial = pthread_barrier_wait(&between);
+        if (serial == PTHREAD_BARRIER_SERIAL_THREAD) {
+            if (i & 2 && !same(&spot.moved, sizeof spot.moved)) bad("a condition's memory after its end", i, 0);
+            pthread_cond_init(&spot.moved, 0); pthread_barrier_init(&spot.meet, 0, SPOTS); pthread_rwlock_init(&spot.lock, 0); sem_init(&spot.left, 0, 0);
+            users = SPOTS;
+        }
+        pthread_barrier_wait(&between);
+        if (pthread_barrier_wait(&spot.meet) == PTHREAD_BARRIER_SERIAL_THREAD) { pthread_barrier_destroy(&spot.meet); memset(&spot.meet, i & 1 ? REST : 0, sizeof spot.meet); }
+        // The lock, which the last to use it destroys.
+        if (i % 3 == me) { pthread_rwlock_rdlock(&spot.lock); pthread_rwlock_unlock(&spot.lock); }
+        pthread_rwlock_wrlock(&spot.lock); int left = --users; pthread_rwlock_unlock(&spot.lock);
+        if (left == 0) { pthread_rwlock_destroy(&spot.lock); memset(&spot.lock, REST, sizeof spot.lock); }
+        // The semaphore, which the thread that waited for the others does.
+        if (me) sem_post(&spot.left);
+        else { for (int k = 1; k < SPOTS; k++) while (sem_wait(&spot.left)) {} sem_destroy(&spot.left); memset(&spot.left, REST, sizeof spot.left); }
+        pthread_barrier_wait(&between);
+        if (!same(&spot.lock, sizeof spot.lock)) bad("a read-write lock's memory after its end", i, 0);
+        if (!same(&spot.left, sizeof spot.left)) bad("a semaphore's memory after its end", i, 0);
+        if (i & 1 && !same(&spot.meet, sizeof spot.meet)) bad("a barrier's memory after its end", i, 0);
+        pthread_barrier_wait(&between);
+    }
+    return 0;
+}
+
+extern const char *mlxlibc_version(void) __attribute__((weak));
+
+// A barrier for two that six threads use, which lets nobody go whose round
+// is not full, and a semaphore they hand numbers through.
+static pthread_barrier_t pairs; static sem_t full; static long serials, turns, came, went, sent, taken;
+static void *in_pairs(void *given) {
+    long me = (intptr_t)given;
+    while (__atomic_fetch_add(&turns, 1, __ATOMIC_RELAXED) < 120000) {
+        __atomic_add_fetch(&came, 1, __ATOMIC_SEQ_CST);
+        if (pthread_barrier_wait(&pairs) == PTHREAD_BARRIER_SERIAL_THREAD) __atomic_add_fetch(&serials, 1, __ATOMIC_RELAXED);
+        long n = __atomic_add_fetch(&went, 1, __ATOMIC_SEQ_CST), all = __atomic_load_n(&came, __ATOMIC_SEQ_CST);
+        if (n > all / 2 * 2) bad("a barrier let one go alone", n, all);
+    }
+    for (int i = 0; i < 20000; i++) {
+        if (me & 1) { __atomic_add_fetch(&sent, 1, __ATOMIC_RELAXED); if (sem_post(&full)) bad("sem_post", errno, 0); continue; }
+        if (i % 4) { while (sem_wait(&full)) {} }
+        else for (;;) {
+            struct timespec soon; clock_gettime(CLOCK_REALTIME, &soon); if ((soon.tv_nsec += 20000) > 999999999) { soon.tv_nsec -= 1000000000; soon.tv_sec++; }
+            if (!sem_timedwait(&full, &soon)) break;
+            if (errno != ETIMEDOUT) bad("sem_timedwait", errno, 0);
+        }
+        long n = __atomic_add_fetch(&taken, 1, __ATOMIC_SEQ_CST);
+        if (n > __atomic_load_n(&sent, __ATOMIC_SEQ_CST)) bad("more taken than sent", n, sent);
+    }
+    return 0;
+}
+
+// A barrier of mlxlibc's for two where both came and the second has not said
+// so yet, some instructions long: a third waits for a fourth.
+static pthread_barrier_t third; static int through;
+static void *comes_third(void *given) {
+    long one = pthread_barrier_wait(&third) == PTHREAD_BARRIER_SERIAL_THREAD;
+    __atomic_add_fetch(&through, 1, __ATOMIC_SEQ_CST);
+    return one ? &third : given;
+}
+static void between_rounds(void) {
+    pthread_t t; void *one = 0; unsigned long *words = (unsigned long *)&third;
+    pthread_barrier_init(&third, 0, 2);
+    words[1] = 2; pthread_create(&t, 0, comes_third, 0); usleep(20000);
+    __atomic_add_fetch(&words[1], (1ul << 32) - 2, __ATOMIC_SEQ_CST);
+    syscall(SYS_futex, (int *)&third + 3, 1, 1 << 30, 0, 0, 0); usleep(20000);
+    if (__atomic_load_n(&through, __ATOMIC_SEQ_CST)) bad("a barrier let one go with the round before its own", 0, 0);
+    if (pthread_barrier_wait(&third) != PTHREAD_BARRIER_SERIAL_THREAD || pthread_join(t, &one) || one) bad("a barrier's third and fourth", 0, 0);
+    pthread_barrier_destroy(&third);
+}
+
+// --- the child of a fork, while other threads start and end, wait, print
+// and are in the middle of an initializer.
+static volatile int forking = 1, in_once; static int once_runs;
+static pthread_once_t begun = PTHREAD_ONCE_INIT;
+static pthread_cond_t never = PTHREAD_COND_INITIALIZER;
+static void slowly(void) {
+    __atomic_add_fetch(&once_runs, 1, __ATOMIC_SEQ_CST);
+    if (!in_once) { in_once = 1; while (forking) usleep(1000); }
+}
+static void *does_nothing(void *given) { return given; }
+static void *busy(void *given) {
+    long me = (intptr_t)given;
+    if (me == 0) pthread_once(&begun, slowly);
+    else if (me == 1) { pthread_mutex_lock(&spot_mutex); while (forking) pthread_cond_wait(&never, &spot_mutex); pthread_mutex_unlock(&spot_mutex); }
+    else while (forking) {
+        if (me == 2) { pthread_t t; if (!pthread_create(&t, 0, does_nothing, 0)) pthread_join(t, 0); }
+        else if (me == 3) { pthread_key_t k; if (!pthread_key_create(&k, 0)) pthread_key_delete(k); }
+        else { FILE *f = fopen("/dev/null", "w"); if (f) { fprintf(f, "%d", 5); fclose(f); } fputs("", stdout); fflush(stdout); free(malloc(200000)); }
+    }
+    return 0;
+}
+static int out_of_child;
+static void last_words(void) { if (write(out_of_child, "end", 3) != 3) _exit(7); }
+static void the_child(int way) {
+    void *result = 0; pthread_t t; pthread_key_t k;
+    alarm(20);
+    free(malloc(100)); free(malloc(100000));
+    if (pthread_create(&t, 0, does_nothing, &k) || pthread_join(t, &result) || result != &k) _exit(2);
+    if (pthread_key_create(&k, 0) || pthread_key_delete(k)) _exit(3);
+    in_once = 1; forking = 0;
+    if (pthread_once(&begun, slowly) || once_runs != 2) _exit(4);
+    if (fflush(stdout) || printf("%s", "") < 0) _exit(5);
+    FILE *f = fopen("/dev/null", "w"); if (!f || fprintf(f, "x") != 1 || fclose(f)) _exit(6);
+    // (Who waits there is not in this process: its end waits for nobody.
+    // glibc's stands still.)
+    pthread_cond_signal(&never);
+    if (mlxlibc_version && pthread_cond_destroy(&never)) _exit(8);
+    if (way % 2) { atexit(last_words); pthread_exit(0); }
+    last_words(); _exit(0);
+}
+// (glibc knows nothing of a fork by the system call: there only the real one.)
+static void forks(void) {
+    pthread_t t[5];
+    for (intptr_t i = 0; i < 5; i++) pthread_create(&t[i], 0, busy, (void *)i);
+    while (!in_once) usleep(100);
+    for (int i = 0; i < 300; i++) {
+        int ends[2], status = 0; char word[4] = ""; if (pipe(ends)) bad("pipe", errno, 0);
+        out_of_child = ends[1];
+        pid_t child = i % 4 < 2 || !mlxlibc_version ? fork() : (pid_t)syscall(SYS_clone, SIGCHLD, 0, 0, 0, 0);
+        if (child == 0) the_child(i);
+        close(ends[1]);
+        long got = read(ends[0], word, 3); close(ends[0]);
+        if (waitpid(child, &status, 0) != child || status || got != 3) bad("a child beside threads", i, status);
+    }
+    forking = 0;
+    pthread_mutex_lock(&spot_mutex); pthread_cond_broadcast(&never); pthread_mutex_unlock(&spot_mutex);
+    for (int i = 0; i < 5; i++) pthread_join(t[i], 0);
+}
+
 int main(void) {
     struct shared *s = mmap(0, sizeof *s, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     both(s, 0);
@@ -159,6 +356,21 @@ int main(void) {
         if (!(i & 1)) pthread_cond_broadcast(&gate);
     }
     for (int i = 0; i < GATE; i++) pthread_join(t[i], 0);
+
+    {
+        pthread_t u[6];
+        pthread_barrier_init(&spot.meet, 0, 1); pthread_barrier_init(&between, 0, SPOTS);
+        for (intptr_t i = 0; i < SPOTS; i++) pthread_create(&u[i], 0, on_spots, (void *)i);
+        for (int i = 0; i < SPOTS; i++) pthread_join(u[i], 0);
+        pthread_barrier_init(&pairs, 0, 2); sem_init(&full, 0, 0);
+        for (intptr_t i = 0; i < 6; i++) pthread_create(&u[i], 0, in_pairs, (void *)i);
+        for (int i = 0; i < 6; i++) pthread_join(u[i], 0);
+        int value = -1; sem_getvalue(&full, &value);
+        if (serials != 60000 || taken != 60000 || value) bad("a barrier's rounds, or numbers through a semaphore", serials, taken);
+    }
+    if (mlxlibc_version) between_rounds();
+    forks();
+    lines();
 
     for (int i = 0; i < 100; i++) if (pthread_key_create(&keys[i], i == 3 ? destroy : 0)) bad("pthread_key_create", i, 0);
     for (intptr_t i = 0; i < GATE; i++) pthread_create(&t[i], 0, keyed, (void *)(i + 1));
@@ -191,6 +403,6 @@ int main(void) {
     errno = 0;
     struct timespec none;
     if (clock_gettime(77, &none) != -1 || errno != EINVAL) bad("a clock that is none", errno, EINVAL);
-    printf("locks: threads, processes, keys, the environment and the clocks are right\n");
+    printf("locks: threads, processes, forks, keys, the environment and the clocks are right\n");
     return 0;
 }

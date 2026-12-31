@@ -1,15 +1,21 @@
 // malloc and its family: every block keeps what is written in it while the
 // others come and go, at every size and alignment, from several threads that
-// free each other's blocks and end, across fork, and the memory goes back.
-//   heap [THREADS]     (the same on glibc and under libmlxc.so.1)
+// free each other's blocks and end, across fork, and the memory goes back; a
+// block freed twice ends the program.
+//   heap [THREADS]     (the same on glibc and under libmlxc.so.1, but for
+//                      the mistakes, which only a run with THREADS makes)
 #define _GNU_SOURCE
 #include <errno.h>
 #include <malloc.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -115,6 +121,11 @@ static void *ring[RING];
 static pthread_mutex_t ring_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t ring_moved = PTHREAD_COND_INITIALIZER;
 static size_t ring_in, ring_out;
+// (What a thread kept of each length goes on when it ends.)
+static void *keeper(void *given) {
+    for (int i = 1; i <= 7; i++) { char *p = p_malloc(i * 65536); memset(p, i, i * 65536); free(p); p = p_malloc(i * 4000); memset(p, i, i * 4000); free(p); }
+    return given;
+}
 static void *consumer(void *total) {
     for (size_t n = 0; n < (uintptr_t)total; n++) {
         pthread_mutex_lock(&ring_lock);
@@ -126,6 +137,45 @@ static void *consumer(void *total) {
         free(p);
     }
     return 0;
+}
+
+// What a program does wrong with a block, in a child that is to end by
+// SIGABRT for it: not go on with two parts of it in one block.
+static void (*volatile p_free)(void *) = free;
+static void *freeing(void *block) { p_free(block); return 0; }
+static void mistake(int which, size_t size) {
+    pid_t child = fork();
+    if (child == 0) {
+        signal(SIGABRT, SIG_DFL); alarm(20); close(2);
+        struct rlimit none = { 0, 0 }; setrlimit(RLIMIT_CORE, &none);
+        // (Blocks before and behind, so that the memory stays the heap's.)
+        char *a[8]; for (int i = 0; i < 8; i++) { a[i] = p_malloc(size); memset(a[i], i + 1, size); }
+        char *p = a[3]; pthread_t t;
+        switch (which) {
+        case 0: p_free(p); p_free(p); break;
+        case 1: p_free(p); p_free(a[4]); p_free(p); break;
+        case 2: pthread_create(&t, 0, freeing, p); pthread_join(t, 0); p_free(p); break;
+        case 3: p_free(p + 8); break;
+        case 4: p_free(p + 16); break;
+        case 5: p_free(p); p = p_realloc(p, size * 5); break;
+        // (Two words of the program's where the next free block's address is.)
+        case 6: p_free(p); ((uint64_t *)p)[0] = 0x4141414141414141u; ((uint64_t *)p)[1] = 0x4141414141414141u; p = p_malloc(size); p = p_malloc(size); break;
+        }
+        _exit(0);
+    }
+    int status = 0; waitpid(child, &status, 0);
+    if (!WIFSIGNALED(status) || WTERMSIG(status) != SIGABRT) bad("a mistake with a block that nobody says", which * 1000000 + size, status);
+}
+
+// A signal's handler may make a child (_Fork), wherever in malloc the
+// thread was.
+static volatile int *handled; // (shared with the process that looks on)
+static void branch(int signal) {
+    (void)signal;
+    int status = 0; pid_t child = _Fork();
+    if (child == 0) _exit(3);
+    if (child < 0 || waitpid(child, &status, 0) != child || WEXITSTATUS(status) != 3) _exit(8);
+    ++*handled;
 }
 
 int main(int count, char **arguments) {
@@ -146,6 +196,26 @@ int main(int count, char **arguments) {
             }
             for (int i = 0; i < 3; i++) { if (p[i][size - 1] != i) bad("aligned blocks", align, size); free(p[i]); }
         }
+    // Blocks of no bytes are blocks of their own, however they are aligned.
+    for (size_t align = 8; align <= (size_t)16 << 20; align *= 2) {
+        void *p[4]; char *beside;
+        for (int i = 0; i < 4; i++) {
+            if (posix_memalign(&p[i], align, 0) || !p[i] || (uintptr_t)p[i] % align) bad("posix_memalign of no bytes", align, i);
+            for (int j = 0; j < i; j++) if (p[i] == p[j]) bad("two blocks of no bytes at one address", align, i);
+        }
+        beside = p_malloc(300000);
+        for (int i = 0; i < 4; i++) if ((char *)p[i] >= beside && (char *)p[i] < beside + 300000) bad("a block of no bytes in another block", align, i);
+        free(beside);
+        for (int i = 0; i < 4; i++) free(p[i]);
+    }
+    // Aligned ones as long as what is left behind the first multiple of the
+    // alignment in 4 MiB, a little less and a little more, beside each other.
+    for (size_t align = 32768; align <= (size_t)8 << 20; align *= 2) for (size_t size = align < 4 << 20 ? (4 << 20) - align : 65536; size <= 5 << 20; size += size / 9 | 65536) for (int off = -1; off < 2; off++) {
+        void *p[3]; size_t n = size + off;
+        for (int i = 0; i < 3; i++) { if (posix_memalign(&p[i], align, n) || (uintptr_t)p[i] % align) bad("a long block's alignment", align, n); ((char *)p[i])[0] = i; ((char *)p[i])[n / 2] = i; ((char *)p[i])[n - 1] = i; }
+        for (int i = 0; i < 3; i++) { if (malloc_usable_size(p[i]) < n || ((char *)p[i])[0] != i || ((char *)p[i])[n / 2] != i || ((char *)p[i])[n - 1] != i) bad("a long aligned block", align, n); }
+        for (int i = 0; i < 3; i++) free(p[i]);
+    }
     // What there is no memory for.
     errno = 0; if (p_malloc(SIZE_MAX) || errno != ENOMEM) bad("malloc of everything", 0, errno);
     errno = 0; if (p_malloc(SIZE_MAX / 2) || errno != ENOMEM) bad("malloc of half of everything", 0, errno);
@@ -185,6 +255,50 @@ int main(int count, char **arguments) {
           held[k][0] = k; held[k][sizes[k] / 2] = k + 1; held[k][sizes[k] - 1] = k + 2;
       }
       for (int k = 0; k < 4; k++) free(held[k]); }
+    // (Watched, the blocks are std.heap's, and std.leaks says such things.
+    // glibc sees some of them later or not at all.)
+    if (count > 1 && !getenv("MLX_LEAK_CHECK")) {
+        static const size_t sizes[] = { 24, 48, 160, 1000, 3000, 20000, 100000 };
+        for (int which = 0; which < 7; which++) for (int k = 0; k < 7; k++) if (which < 6 || sizes[k] < 1000) mistake(which, sizes[k]);
+    }
+    // calloc's blocks are empty too where the pages cannot be given back in
+    // between: the program locked them in memory.
+    { pid_t child = fork();
+      if (child == 0) {
+          if (mlockall(MCL_CURRENT | MCL_FUTURE)) _exit(0);
+          enum { BLOCKS = 900 }; static char *p[BLOCKS];
+          for (int i = 0; i < BLOCKS; i++) { p[i] = p_malloc(130000); if (!p[i]) _exit(0); memset(p[i], 0xaa, 130000); }
+          for (int i = 0; i < BLOCKS; i++) free(p[i]);
+          malloc_trim(0);
+          for (int i = 0; i < BLOCKS; i++) {
+              p[i] = p_calloc(130000, 1); if (!p[i]) _exit(0);
+              for (size_t at = 0; at < 130000; at += 1000) if (p[i][at]) _exit(9);
+          }
+          _exit(0);
+      }
+      int status = 0; waitpid(child, &status, 0);
+      if (status) bad("calloc in locked memory", status, 0); }
+    { handled = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+      if (handled == MAP_FAILED) bad("mmap", 0, 0);
+      pid_t child = fork();
+      if (child == 0) {
+          signal(SIGALRM, branch);
+          struct itimerval often = { { 0, 300 }, { 0, 300 } }; setitimer(ITIMER_REAL, &often, 0);
+          while (*handled < 1500) {
+              enum { BLOCKS = 200 }; char *p[BLOCKS];
+              for (int i = 0; i < BLOCKS; i++) { p[i] = p_malloc(20000); if (!p[i]) _exit(9); p[i][0] = 1; }
+              for (int i = 0; i < BLOCKS; i++) free(p[i]);
+          }
+          _exit(0);
+      }
+      // (Not by its own alarm: that is what it counts.)
+      int status = 0, waited = 0, before = 0;
+      while (waitpid(child, &status, WNOHANG) == 0) {
+          if (*handled != before) { before = *handled; waited = 0; }
+          if (++waited == 20000) { kill(child, SIGKILL); bad("a child made in a handler: the heap stands still", before, 0); }
+          usleep(1000);
+      }
+      if (status) bad("a child made in a handler", status, 0); }
     // Threads, two rounds: the second finds what ended threads gave back.
     for (int round = 0; round < 2; round++) {
         pthread_t t[64];
@@ -242,6 +356,9 @@ int main(int count, char **arguments) {
       pthread_join(other, 0); }
     size_t passed = resident();
     if (passed > before + 60000000) bad("blocks freed on another thread are kept without a bound", before, passed);
+    for (int i = 0; i < 300; i++) { pthread_t other; if (pthread_create(&other, 0, keeper, 0) || pthread_join(other, 0)) bad("pthread_create", i, 0); }
+    before = passed; passed = resident();
+    if (passed > before + 60000000) bad("what ended threads kept is kept for ever", before, passed);
     // Forks while the shared part is at work: no lock of it stays taken in
     // the child.
     { pthread_t t[2];
