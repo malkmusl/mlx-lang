@@ -11,6 +11,11 @@
 #   - mem2reg promotes the slots it may and leaves the others
 #     (tests/fx/mem2reg.expected), checked by the interpreter after
 #     every pass;
+#   - alias.mlx gives every access of tests/fx/alias.fx its class (an
+#     object whose address stays in its own loads and stores is a class
+#     of its own; one given away, merged, stored or used as an index is
+#     the world's) and says which pairs of nodes are apart
+#     (tests/fx/alias.expected);
 #   - the parallel copy resolver orders 300 random sets of moves so that
 #     doing them one after another gives what doing them at once gives;
 #   - the C test programs (compiler/cc/tests), built at -O2 with
@@ -73,6 +78,11 @@ cmp -s "$tests/mem2reg.expected" "$work/mem2reg.out" || fail "mem2reg makes othe
 "$fx" pass all "$tests/ops.fx" > "$work/all.fx" || fail "the passes on ops.fx: $(tail -1 "$work/all.fx")"
 "$fx" compare "$tests/ops.fx" "$work/all.fx" > "$work/all.cmp" || fail "the passes change what a function does: $(grep different "$work/all.cmp")"
 echo "ok   mem2reg promotes four functions' slots and leaves two (an address given away, a narrower read); the passes keep what every test function does"
+
+"$fx" alias "$tests/alias.fx" > "$work/alias.out" || fail "alias: $(tail -1 "$work/alias.out")"
+cmp -s "$tests/alias.expected" "$work/alias.out" || fail "the alias classes are others: $(diff "$tests/alias.expected" "$work/alias.out" | head -8)"
+if grep -q 'one way' "$work/alias.out"; then fail "apart(a, b) is not apart(b, a)"; fi
+echo "ok   alias classes: $(grep -c '^func' "$tests/alias.fx") functions, $(grep -c '^m[0-9]' "$tests/alias.expected") memory nodes, each with what it writes, reads and is apart from"
 
 python3 - "$fx" <<'PY' || fail "the parallel copy resolver"
 import random, subprocess, sys
