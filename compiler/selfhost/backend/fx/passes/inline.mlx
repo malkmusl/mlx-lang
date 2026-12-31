@@ -67,10 +67,12 @@ pub fn reasonName(reason: usize) -> []const u8 {
 const CHAIN: u32 = 12
 // The limits that are not the Config's.
 const LIMIT_CAP: u32 = 140
+const ONCE_LIMIT: u32 = 140
 const BONUS_CONSTANT: u32 = 10
 const BONUS_ADDRESS: u32 = 15
 const BONUS_LEAF: u32 = 20
 const GROWTH_NODES: u32 = 1500
+const MLX_GROWTH_NODES: u32 = 400
 
 fn count(s: *ir.Session, index: usize) -> void { s.*.stats[ST_BASE + index] += 1 }
 
@@ -118,6 +120,7 @@ fn limit(f: *ir.Func, call: u32, sum: *const client.Summary, src: *ir.Func) -> u
     }
     if sum.*.flags & client.S_LEAF != 0 && sum.*.flags & client.S_LOOP_FREE != 0 { most += BONUS_LEAF }
     if b.*.depth >= 1 { most += most / 2 }
+    if sum.*.flags & client.S_ONCE != 0 && most < ONCE_LIMIT { most = ONCE_LIMIT }
     if most > LIMIT_CAP { most = LIMIT_CAP }
     if most < c.*.inlineBase { most = c.*.inlineBase }
     return most
@@ -135,7 +138,15 @@ fn fits(f: *ir.Func, call: u32, src: *ir.Func) -> bool {
     // right too, the value is dropped, but the bodies between grow past
     // what is kept and the unit from 2230 to 2436 kB: the sizes come
     // first.)
-    if record.*.ret0 != src.*.ret0 || record.*.ret1 != src.*.ret1 { return false }
+    const mlx = f.*.abi == client.ABI_MLX
+    if mlx {
+        // (Every call of Mlx says one integer word at least, that of a
+        // function without a result too, and the bare error of an error
+        // union is shorter than the union: a word the body does not give
+        // is one nothing reads.)
+        if (record.*.ret0 == 2) != (src.*.ret0 == 2) { return false }
+        if src.*.ret1 != 0 && record.*.ret1 != 0 && record.*.ret1 != src.*.ret1 { return false }
+    } else if record.*.ret0 != src.*.ret0 || record.*.ret1 != src.*.ret1 { return false }
     var ints: u32 = 0
     var floats: u32 = 0
     var k: u32 = 0
@@ -171,9 +182,9 @@ fn fits(f: *ir.Func, call: u32, src: *ir.Func) -> bool {
             const t = &src.*.nodes[src.*.blocks[b].last]
             if t.*.op == ops.RET {
                 if (t.*.a == NONE32) != (src.*.ret0 == 0) || (t.*.b == NONE32) != (src.*.ret1 == 0) { return false }
-                if src.*.ret1 == 0 && src.*.ret0 != 0 && n.*.ty != ops.T_NONE && src.*.nodes[t.*.a].ty != n.*.ty { return false }
-                if src.*.ret0 != 0 && src.*.ret1 == 0 && n.*.ty == ops.T_TUPLE { return false }
-                if src.*.ret1 != 0 && n.*.ty != ops.T_TUPLE { return false }
+                if src.*.ret1 == 0 && src.*.ret0 != 0 && n.*.ty != ops.T_NONE && !(mlx && n.*.ty == ops.T_TUPLE) && src.*.nodes[t.*.a].ty != n.*.ty { return false }
+                if !mlx && src.*.ret0 != 0 && src.*.ret1 == 0 && n.*.ty == ops.T_TUPLE { return false }
+                if !mlx && src.*.ret1 != 0 && n.*.ty != ops.T_TUPLE { return false }
             }
         }
         b += 1
@@ -257,6 +268,8 @@ pub fn inlineAt(f: *ir.Func, call: u32, body: *const client.Summary) -> void {
     const first_block = f.*.blockCount
     summary.copyBody(f, src, &c)
     const entry = c.blocks[src.*.entry]
+    const mlx = f.*.abi == client.ABI_MLX
+    if mlx { framePlaces(f, c.objectBase) }
     // Frequencies and depths in the caller's terms.
     var nb = first_block
     while nb < f.*.blockCount {
@@ -304,6 +317,19 @@ pub fn inlineAt(f: *ir.Func, call: u32, body: *const client.Summary) -> void {
     var returns: u32 = 0
     var one_a: u32 = NONE32
     var one_b: u32 = NONE32
+    // Mlx's results of more than two words: by returning block and word
+    // what the `retword` said.
+    const words = if mlx && call_ty == ops.T_TUPLE { @intCast(u32, f.*.calls[record_id].words) } else { 0 }
+    const blocks = f.*.blockCount - first_block
+    var further: [*]u32 = undefined
+    if words > 2 {
+        unsafe { further = @ptrCast([*]u32, ir.alloc(s, @intCast(usize, blocks * words) * 4, 4)) }
+        var at_word: u32 = 0
+        while at_word < blocks * words {
+            further[at_word] = NONE32
+            at_word += 1
+        }
+    }
     nb = first_block
     while nb < f.*.blockCount {
         const t = f.*.blocks[nb].last
@@ -315,6 +341,15 @@ pub fn inlineAt(f: *ir.Func, call: u32, body: *const client.Summary) -> void {
             }
             one_a = f.*.nodes[t].a
             one_b = f.*.nodes[t].b
+            var before_ret = f.*.nodes[t].prev
+            while mlx && before_ret != NONE32 {
+                const said = f.*.nodes[before_ret]
+                if said.op == ops.RETWORD {
+                    if said.b < words { further[(nb - first_block) * words + said.b] = said.a }
+                    ir.unlink(f, before_ret)
+                } else if said.op != ops.OBJDEAD { break }
+                before_ret = said.prev
+            }
             // (Kept in the node until the phis are made: c holds the
             // second word meanwhile.)
             const n = &f.*.nodes[t]
@@ -347,6 +382,28 @@ pub fn inlineAt(f: *ir.Func, call: u32, body: *const client.Summary) -> void {
         n.*.c = NONE32
         k += 1
     }
+    // (What the body does not give, nothing reads: zero.)
+    if mlx && returns != 0 {
+        const head = ir.firstNonPhi(f, rest)
+        if value_a == NONE32 && call_ty != ops.T_NONE { value_a = ir.constant(f, rest, head, ops.T_I64, 0) }
+        if value_b == NONE32 && call_ty == ops.T_TUPLE { value_b = ir.constant(f, rest, head, ops.T_I64, 0) }
+        var word: u32 = 2
+        while word < words {
+            var value: u32 = NONE32
+            if returns > 1 { value = ir.addPhi(f, rest, ops.T_I64) }
+            k = 0
+            while k < f.*.blocks[rest].predCount {
+                const from = ir.predBlock(f, rest, k)
+                var given = further[(from - first_block) * words + word]
+                if given == NONE32 { given = ir.constant(f, from, f.*.blocks[from].last, ops.T_I64, 0) }
+                if returns > 1 { ir.setPhiArg(f, value, k, given) } else { value = given }
+                k += 1
+            }
+            // (By word from here on.)
+            further[word] = value
+            word += 1
+        }
+    }
     // The call's readers read the results; the call goes; b enters the
     // body.
     if returns == 0 {
@@ -360,7 +417,7 @@ pub fn inlineAt(f: *ir.Func, call: u32, body: *const client.Summary) -> void {
                 var walk = f.*.blocks[nb2].first
                 while walk != NONE32 {
                     const next = f.*.nodes[walk].next
-                    if f.*.nodes[walk].op == ops.PROJ && ir.resolve(f, f.*.nodes[walk].a) == call { ir.forward(f, walk, if f.*.nodes[walk].b == 0 { value_a } else { value_b }) }
+                    if f.*.nodes[walk].op == ops.PROJ && ir.resolve(f, f.*.nodes[walk].a) == call { ir.forward(f, walk, if f.*.nodes[walk].b == 0 { value_a } else if f.*.nodes[walk].b == 1 { value_b } else { further[f.*.nodes[walk].b] }) }
                     walk = next
                 }
             }
@@ -377,6 +434,25 @@ pub fn inlineAt(f: *ir.Func, call: u32, body: *const client.Summary) -> void {
     f.*.valid = 0
     const unused = first_node
     const quiet = s
+}
+
+// The objects of a body of Mlx (from `first` on) that are more than a
+// word get places as an inlined body of the C front end's has, below the
+// caller's: so the bodies of calls made one after the other share them
+// (x86/frame.mlx).
+fn framePlaces(f: *ir.Func, first: u32) -> void {
+    var o = first
+    while o < f.*.objectCount {
+        const object = &f.*.objects[o]
+        if object.*.flags & (ir.O_FRAME | ir.O_DEAD | ir.O_INCOMING) == 0 && object.*.bytes > 8 {
+            f.*.frame = ((f.*.frame + 15) & ~@intCast(u64, 15)) + ((@intCast(u64, object.*.bytes) + 15) & ~@intCast(u64, 15))
+            object.*.flags |= ir.O_FRAME
+            object.*.fixed = @bitCast(i64, f.*.frame)
+            object.*.lirBytes = @intCast(u64, object.*.bytes)
+            object.*.lirAlign = 8
+        }
+        o += 1
+    }
 }
 
 // Whether a tuple call is read only through `proj` (its two words taken
@@ -410,6 +486,25 @@ fn onlyProjected(f: *ir.Func, call: u32) -> bool {
 // fast back end's own frame (x86/frame.mlx): the LIR says nothing of how
 // long a place lives, and its passes read a copy's source for the copy.
 const LIR_PLACES: u64 = 1024
+
+// The bytes of the frame one body, and all bodies of a function, may
+// bring to a function of Mlx: a program's threads have the stacks its
+// source gave them, and a function that calls itself holds in every
+// turn what it was given.
+const MLX_PLACES: u64 = 256
+const MLX_ALL_PLACES: u64 = 1024
+
+// The bytes of a body of Mlx's objects.
+fn objectBytes(f: *ir.Func) -> u64 {
+    var bytes: u64 = 0
+    var o: u32 = 0
+    while o < f.*.objectCount {
+        const object = &f.*.objects[o]
+        if object.*.flags & ir.O_DEAD == 0 { bytes += (@intCast(u64, object.*.bytes) + 15) & ~@intCast(u64, 15) }
+        o += 1
+    }
+    return bytes
+}
 
 // The bytes of the front end's places a body brings.
 fn placesOf(f: *ir.Func) -> u64 {
@@ -464,7 +559,8 @@ pub fn run(f: *ir.Func) -> u32 {
     f.*.frame = summary.frameOf(f)
     const start_size = summary.size(f)
     var bound = start_size * 2
-    if start_size + GROWTH_NODES > bound { bound = start_size + GROWTH_NODES }
+    const growth = if f.*.abi == client.ABI_MLX { MLX_GROWTH_NODES } else { GROWTH_NODES }
+    if start_size + growth > bound { bound = start_size + growth }
     var grown = start_size
     var brought: u64 = 0
     var inlined: u32 = 0
@@ -521,7 +617,11 @@ pub fn run(f: *ir.Func) -> u32 {
             count(s, ST_REASON + (if most == s.*.config.inlineBase { R_COLD } else { R_SIZE }))
             continue
         }
-        if sum.flags & client.S_ALWAYS == 0 && grown + sum.size > bound && sum.size > s.*.config.inlineBase {
+        // (A small body is copied beyond the bound too, but one with
+        // calls in it only a while: functions of Mlx that call each other
+        // round about would be copied along every way through them.)
+        const small = sum.size <= s.*.config.inlineBase && (f.*.abi != client.ABI_MLX || sum.flags & client.S_LEAF != 0 || grown < bound + bound / 4)
+        if sum.flags & client.S_ALWAYS == 0 && grown + sum.size > bound && !small {
             count(s, ST_REASON + R_GROWTH)
             continue
         }
@@ -529,8 +629,9 @@ pub fn run(f: *ir.Func) -> u32 {
             count(s, ST_REASON + R_GROWTH)
             continue
         }
-        const places = if s.*.config.backend == client.BACKEND_LIR { placesOf(src) } else { @intCast(u64, 0) }
-        if places != 0 && brought + places > LIR_PLACES {
+        const mlx = f.*.abi == client.ABI_MLX
+        const places = if mlx { objectBytes(src) } else if s.*.config.backend == client.BACKEND_LIR { placesOf(src) } else { @intCast(u64, 0) }
+        if places != 0 && (brought + places > (if mlx { MLX_ALL_PLACES } else { LIR_PLACES }) || (mlx && places > MLX_PLACES)) {
             count(s, ST_REASON + R_FRAME)
             continue
         }

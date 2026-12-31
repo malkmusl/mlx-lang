@@ -75,7 +75,37 @@ pub const Seam = struct {
     first: usize
     end: usize
     start: usize
+    // By symbol of the program, for the inliner (MLX_FX=2): where the
+    // function begins and ends (NONE: it has no body here), what is known
+    // of its body (client.SUMMARY_*), the body as the inliner takes it,
+    // and the number calls of it carry (0: it is never copied).
+    symbols: usize
+    begins: [*]usize
+    ends: [*]usize
+    states: [*]u8
+    bodies: [*]client.Summary
+    numbers: [*]usize
+    // What is written of it (WRITTEN_*, FREE, NEEDED).
+    code: [*]u8
+    // By symbol: the calls of it by name.
+    calls: [*]u32
+    // Where nextLate looks next, and whether it found one this round.
+    late: usize
+    found: bool
 }
+
+// A function is written where it stands in the program, or put off: one
+// that only calls by name reach (FREE) is not needed as long as all of
+// them were copied. NEEDED: the code written so far calls it.
+const WRITTEN: u8 = 0
+const FREE: u8 = 1
+const PUT_OFF: u8 = 2
+const NEEDED: u8 = 3
+
+// The largest function whose body is prepared, in instructions of the
+// LIR, and how long a chain of callees is followed.
+const BODY_INSTRUCTIONS: usize = 400
+const BODY_DEPTH: usize = 40
 
 fn seamOf(context: *anyopaque) -> *Seam { unsafe { return @ptrCast(*Seam, context) } }
 
@@ -92,14 +122,29 @@ fn external(context: *anyopaque, word: usize, operands: usize, out: *client.Exte
     out.*.refused = true
 }
 
-fn summary(context: *anyopaque, sym_client: usize, out: *client.Summary) -> u8 { return client.SUMMARY_NONE }
+// `sym_client`: the symbol's number in the program + 1.
+fn summary(context: *anyopaque, sym_client: usize, out: *client.Summary) -> u8 {
+    const seam = seamOf(context)
+    if sym_client == 0 || sym_client > seam.*.symbols { return client.SUMMARY_NONE }
+    const state = seam.*.states[sym_client - 1]
+    if state == client.SUMMARY_BODY { out.* = seam.*.bodies[sym_client - 1] }
+    return state
+}
 fn resolve(context: *anyopaque, sym_client: usize, out: *client.GlobalRef) -> void {}
 fn constantBytes(context: *anyopaque, sym_client: usize, offset: usize, bytes: usize, out: [*]u8) -> bool { return false }
 fn emitOpaque(context: *anyopaque, word: usize) -> void {}
 fn opaqueBound(context: *anyopaque, word: usize) -> usize { return 0 }
 fn inlined(context: *anyopaque, sym_client: usize) -> void {}
 fn memzeroWord(context: *anyopaque, bytes: usize) -> usize { return 0 }
-fn called(context: *anyopaque, name: [*]const u8, length: usize) -> void {}
+fn called(context: *anyopaque, name: [*]const u8, length: usize, sym_client: usize) -> void {
+    if sym_client != 0 { need(seamOf(context), sym_client - 1) }
+}
+
+fn need(seam: *Seam, symbol: usize) -> void {
+    if symbol >= seam.*.symbols { return }
+    if seam.*.code[symbol] == FREE { seam.*.code[symbol] = WRITTEN }
+    if seam.*.code[symbol] == PUT_OFF { seam.*.code[symbol] = NEEDED }
+}
 
 // Where the function's places of the source begin: the line table
 // (object/symbol_table.mlx) has every instruction of the function at its
@@ -136,6 +181,9 @@ pub fn begin(seam: *Seam, program: *lir.Lir, store: *type_store.Store, allocator
     config.selfcheck = options.*.selfcheck
     config.check = options.*.check
     config.allocator = if options.*.simple { 1 } else { 0 }
+    config.inlineBase = 10
+    config.inlineHot = 12
+    config.inlineDeclared = 60
     config.limit = options.*.limit
     config.fuel = options.*.fuel
     config.only = options.*.only.pointer
@@ -176,7 +224,189 @@ pub fn begin(seam: *Seam, program: *lir.Lir, store: *type_store.Store, allocator
     seam.*.failed = false
     seam.*.kept = 0
     ir.initSession(&seam.*.session, allocator, config, c, driver.ST_COUNT)
+    seam.*.symbols = 0
+    if config.level >= 2 { index(seam, allocator) }
     return true
+}
+
+// The functions of the program by their symbols. An export is never
+// copied (what enters it from outside is not what its callers here do),
+// nor is what the source calls `noinline`.
+fn index(seam: *Seam, allocator: allocator_module.Allocator) -> void {
+    const program = seam.*.program
+    const symbols = lir.symbolCount(program)
+    if symbols == 0 { return }
+    unsafe {
+        seam.*.begins = @ptrCast([*]usize, allocator.alloc(symbols * @sizeOf(usize), @alignOf(usize)).?)
+        seam.*.ends = @ptrCast([*]usize, allocator.alloc(symbols * @sizeOf(usize), @alignOf(usize)).?)
+        seam.*.numbers = @ptrCast([*]usize, allocator.alloc(symbols * @sizeOf(usize), @alignOf(usize)).?)
+        seam.*.states = allocator.alloc(symbols, 1).?
+        seam.*.code = allocator.alloc(symbols, 1).?
+        seam.*.calls = @ptrCast([*]u32, allocator.alloc(symbols * @sizeOf(u32), @alignOf(u32)).?)
+        seam.*.bodies = @ptrCast([*]client.Summary, allocator.alloc(symbols * @sizeOf(client.Summary), @alignOf(client.Summary)).?)
+    }
+    seam.*.symbols = symbols
+    var at: usize = 0
+    while at < symbols {
+        seam.*.begins[at] = lir.NONE
+        seam.*.ends[at] = lir.NONE
+        seam.*.numbers[at] = 0
+        seam.*.states[at] = client.SUMMARY_NONE
+        seam.*.code[at] = FREE
+        seam.*.calls[at] = 0
+        at += 1
+    }
+    seam.*.late = 0
+    seam.*.found = false
+    const count = lir.instCount(program)
+    var open: usize = lir.NONE
+    at = 0
+    while at <= count {
+        if at == count || isFunction(lir.getInst(program, at)) {
+            if open != lir.NONE {
+                seam.*.ends[open] = at
+                const flags = lir.symbolFlags(program, open)
+                if flags & (lir.SYMBOL_EXPORT | lir.SYMBOL_IMPORT | lir.SYMBOL_NOINLINE) == 0 && at - seam.*.begins[open] <= BODY_INSTRUCTIONS { seam.*.numbers[open] = open + 1 }
+            }
+            if at < count {
+                open = lir.getInst(program, at).arg0
+                seam.*.begins[open] = at
+            }
+        } else {
+            const inst = lir.getInst(program, at)
+            if inst.opcode == lir.Opcode.direct_call && inst.arg0 < symbols { seam.*.calls[inst.arg0] += 1 }
+            // (Reached by its address.)
+            if inst.opcode == lir.Opcode.func_sym && inst.arg0 < symbols { seam.*.code[inst.arg0] = WRITTEN }
+            if inst.opcode == lir.Opcode.external && lir.isAssembly(program, inst) {
+                const block = lir.assemblyAt(program, inst.arg0)
+                var fixup: usize = 0
+                while fixup < block.*.fixupCount {
+                    need(seam, block.*.fixups[fixup].symbol)
+                    fixup += 1
+                }
+            }
+        }
+        at += 1
+    }
+    at = 0
+    while at < lir.globalAddressCount(program) {
+        const entry = lir.getGlobalAddress(program, at)
+        if entry.kind == lir.ADDRESS_FUNCTION { need(seam, entry.target) }
+        at += 1
+    }
+    // The program's start calls main and __mlx_init_globals.
+    at = 0
+    while at < symbols {
+        const symbol = lir.getSymbol(program, at)
+        const name = symbol.pointer
+        if seam.*.numbers[at] == 0 || (symbol.length >= 2 && name[0] == 95 && name[1] == 95) || (symbol.length == 4 && name[0] == 109 && name[1] == 97 && name[2] == 105 && name[3] == 110) { need(seam, at) }
+        at += 1
+    }
+}
+
+// Whether the function whose label is at `first` is put off: the index
+// after it, or `first`: it is to be written now.
+pub fn putOff(seam: *Seam, first: usize) -> usize {
+    if seam.*.symbols == 0 || seam.*.failed { return first }
+    const symbol = lir.getInst(seam.*.program, first).arg0
+    if symbol >= seam.*.symbols || seam.*.code[symbol] != FREE || seam.*.begins[symbol] != first { return first }
+    seam.*.code[symbol] = PUT_OFF
+    var at = first
+    while at < seam.*.ends[symbol] {
+        lir.setCodeOffset(seam.*.program, at, lir.NONE)
+        at += 1
+    }
+    return seam.*.ends[symbol]
+}
+
+// Behind every function that was written: the next one put off that the
+// code written so far calls, lir.NONE when none is left. Those never
+// called are not written at all.
+pub fn nextLate(seam: *Seam) -> usize {
+    if seam.*.failed { return lir.NONE }
+    while seam.*.symbols != 0 {
+        while seam.*.late < seam.*.symbols {
+            const symbol = seam.*.late
+            seam.*.late += 1
+            if seam.*.code[symbol] == NEEDED {
+                seam.*.code[symbol] = WRITTEN
+                seam.*.found = true
+                return seam.*.begins[symbol]
+            }
+        }
+        if !seam.*.found { break }
+        seam.*.found = false
+        seam.*.late = 0
+    }
+    return lir.NONE
+}
+
+pub fn endOf(seam: *Seam, first: usize) -> usize { return seam.*.ends[lir.getInst(seam.*.program, first).arg0] }
+
+// The function whose label is at `first` is made by the old back end:
+// every call in it stays.
+pub fn oldWay(seam: *Seam, first: usize) -> void {
+    if seam.*.symbols == 0 { return }
+    var at = first + 1
+    const count = lir.instCount(seam.*.program)
+    while at < count {
+        const inst = lir.getInst(seam.*.program, at)
+        if isFunction(inst) { return }
+        if inst.opcode == lir.Opcode.direct_call { need(seam, inst.arg0) }
+        at += 1
+    }
+}
+
+fn isFunction(inst: lir.Inst) -> bool { return inst.opcode == lir.Opcode.label && inst.arg0 != lir.NONE }
+
+// The bodies of what the instructions from `first` to `end` call, each
+// after those of its own callees. A function met again on the way to it
+// is called round about itself: its call stays.
+fn prepare(seam: *Seam, first: usize, end: usize, depth: usize) -> void {
+    const program = seam.*.program
+    var at = first
+    while at < end && !seam.*.failed {
+        const inst = lir.getInst(program, at)
+        at += 1
+        if inst.opcode != lir.Opcode.direct_call || inst.arg0 >= seam.*.symbols || seam.*.numbers[inst.arg0] == 0 { continue }
+        const symbol = inst.arg0
+        if seam.*.states[symbol] != client.SUMMARY_NONE { continue }
+        if depth >= BODY_DEPTH { continue }
+        seam.*.states[symbol] = client.SUMMARY_BUSY
+        prepare(seam, seam.*.begins[symbol], seam.*.ends[symbol], depth + 1)
+        if seam.*.failed { return }
+        const input = inputOf(seam, seam.*.begins[symbol], seam.*.ends[symbol], 0)
+        const status = driver.summarize(&seam.*.session, &input, &seam.*.bodies[symbol])
+        ir.trim(&seam.*.session)
+        if status == driver.FATAL { seam.*.failed = true }
+        // (Called at one place, and not reached by its address: with the
+        // copy there is no other code of it.)
+        if status == driver.TAKEN && seam.*.calls[symbol] == 1 && seam.*.code[symbol] != WRITTEN { seam.*.bodies[symbol].flags |= client.S_ONCE }
+        seam.*.states[symbol] = if status == driver.TAKEN { client.SUMMARY_BODY } else { client.SUMMARY_OPAQUE }
+    }
+}
+
+fn inputOf(seam: *Seam, first: usize, end: usize, flags: u8) -> client.FunctionInput {
+    var input: client.FunctionInput = undefined
+    input.lir = seam.*.program
+    input.first = first
+    input.end = end
+    input.symClients = seam.*.numbers
+    input.symClientCount = seam.*.symbols
+    input.hintCount = 0
+    input.client = 0
+    input.flags = flags
+    input.frame = 0
+    unsafe {
+        input.hints = @ptrFromInt([*]const client.FrameHint, @intFromPtr(seam))
+        if seam.*.symbols == 0 { input.symClients = @ptrFromInt([*]const usize, @intFromPtr(seam)) }
+    }
+    if seam.*.symbols != 0 {
+        const symbol = lir.getInst(seam.*.program, first).arg0
+        input.client = seam.*.numbers[symbol]
+        if lir.symbolFlags(seam.*.program, symbol) & lir.SYMBOL_INLINE != 0 { input.flags |= client.IN_INLINE_DECLARED }
+    }
+    return input
 }
 
 // The function whose label is at `first`, its code into `into`. The
@@ -188,36 +418,31 @@ pub fn take(seam: *Seam, into: *encoder.Encoder, first: usize, flags: u8) -> usi
     const count = lir.instCount(program)
     var end = first + 1
     while end < count {
-        const inst = lir.getInst(program, end)
-        if inst.opcode == lir.Opcode.label && inst.arg0 != lir.NONE { break }
+        if isFunction(lir.getInst(program, end)) { break }
         end += 1
     }
-    var input: client.FunctionInput = undefined
-    input.lir = program
-    input.first = first
-    input.end = end
-    input.symClientCount = 0
-    input.hintCount = 0
-    input.client = 0
-    input.flags = flags
-    input.frame = 0
-    unsafe {
-        input.symClients = @ptrFromInt([*]const usize, @intFromPtr(&first))
-        input.hints = @ptrFromInt([*]const client.FrameHint, @intFromPtr(&first))
-    }
+    if seam.*.symbols != 0 { prepare(seam, first, end, 0) }
+    if seam.*.failed { return first }
+    const input = inputOf(seam, first, end, flags)
     seam.*.first = first
     seam.*.end = end
     // (The emitter begins at the next multiple of 16.)
     seam.*.start = (encoder.pos(into) + 15) & ~@intCast(usize, 15)
     seam.*.session.config.encoder = @intFromPtr(into)
     var blocks: usize = 0
-    const status = driver.compile(&seam.*.session, &input, &blocks, true)
+    var status: u8 = 0
+    if input.client != 0 && flags == 0 && seam.*.states[input.client - 1] == client.SUMMARY_BODY {
+        status = driver.compileKept(&seam.*.session, seam.*.bodies[input.client - 1].body, end - first)
+    } else {
+        status = driver.compile(&seam.*.session, &input, &blocks, true)
+    }
     ir.trim(&seam.*.session)
     if status == driver.FATAL { seam.*.failed = true }
     if status != driver.EMITTED { return first }
+    // (lineMarks said every place.)
     var at = first
     while at < end {
-        lir.setCodeOffset(program, at, seam.*.start)
+        lir.setCodeOffset(program, at, lir.NONE)
         at += 1
     }
     return end
