@@ -923,3 +923,37 @@ b0: ; entry
   store.8 v0 + 40, v2 !w
   ret
 }
+func @shiftedapart sysv (int, int, int) -> () {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = param int 2
+  v3: v128 = vconst 0x0 0x0
+  v4: v128 = vinsert v3, v1, 0, 8
+  v5: v128 = vinsert v4, v2, 1, 8
+  store.16 v0 + 32, v5 !w
+  v7: v128 = vop pslldq.5 v5
+  v8: i64 = vextract v7, 0, 8
+  v9: i64 = vextract v7, 1, 8
+  v10: v128 = vinsert v3, v8, 0, 8
+  v11: v128 = vinsert v10, v9, 1, 8
+  store.16 v0 + 0, v11 !w
+  ret
+}
+func @shiftedback sysv (int, int, int) -> () {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = param int 2
+  v3: v128 = vconst 0x0 0x0
+  v4: v128 = vinsert v3, v1, 0, 8
+  v5: v128 = vinsert v4, v2, 1, 8
+  store.16 v0 + 32, v5 !w
+  v7: v128 = vop psrldq.3 v5
+  v8: i64 = vextract v7, 0, 8
+  v9: i64 = vextract v7, 1, 8
+  v10: v128 = vinsert v3, v8, 0, 8
+  v11: v128 = vinsert v10, v9, 1, 8
+  store.16 v0 + 0, v11 !w
+  ret
+}

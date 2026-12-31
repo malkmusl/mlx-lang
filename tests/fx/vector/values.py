@@ -3,7 +3,9 @@
 # put in and taken out, splats and constants, half of them in a loop that
 # carries a value around whose lanes are partly, wholly or not written
 # anew; a few lanes or halves of the last values are stored. Which bytes
-# of a value are read decides what the pass may leave out of it.
+# of a value are read decides what the pass may leave out of it. Every
+# function has its own few operations and habits: a rule that needs two
+# rare things together is met.
 import random, sys
 seed, count = int(sys.argv[1]), int(sys.argv[2])
 R = random.Random(seed)
@@ -14,7 +16,7 @@ minps minss maxpd andps andnps orpd xorps unpcklps unpcklpd unpckhps unpckhpd mo
 TWO += ['pand', 'por', 'pxor', 'paddd', 'addps', 'mulps', 'punpcklqdq', 'movss', 'movsd', 'movhlps', 'movlhps', 'unpcklps'] * 3
 TWOIMM = ['cmpps', 'shufps', 'shufps', 'shufps', 'shufpd']
 ONE = ['cvtdq2ps', 'cvtdq2pd', 'pshufd', 'pshufd', 'pshufd', 'pshuflw', 'pshufhw']
-SHIFT = ['psrlwi', 'psrawi', 'psllwi', 'psrldi', 'psradi', 'pslldi', 'psrlqi', 'psllqi', 'psrldq', 'pslldq']
+SHIFT = ['psrlwi', 'psrawi', 'psllwi', 'psrldi', 'psradi', 'pslldi', 'psrlqi', 'psllqi'] + ['psrldq', 'pslldq'] * 4
 class F:
     def __init__(s): s.n = 0; s.l = []
     def v(s, ty, text): r = 'v%d' % s.n; s.n += 1; s.l.append('  %s: %s = %s' % (r, ty, text)); return r
@@ -23,36 +25,41 @@ def scalar(f, words, values):
     if R.random() < 0.55: return R.choice(words)
     w = R.choice([1, 2, 4, 4, 8, 8])
     return f.v('i64', 'vextract %s, %d, %d' % (R.choice(values), R.randrange(16 // w), w))
-def value(f, words, values):
-    kind = R.random()
+class Habits:
+    def __init__(h):
+        h.two = R.sample(TWO, R.choice([2, 4, 8]))
+        h.shift = R.sample(SHIFT, R.choice([1, 2, 4]))
+        h.whole = R.choice([0, 0.25, 0.7])
+        h.kinds = R.sample(['two', 'two', 'two', 'twoimm', 'one', 'shift', 'shift', 'splat', 'const'], R.choice([1, 2, 2, 4])) + ['lanes'] * R.choice([1, 1, 2, 4])
+def value(f, words, values, h):
+    kind = R.choice(h.kinds)
     a, b = R.choice(values[-6:]), R.choice(values)
-    if kind < 0.35: return f.v('v128', 'vop %s %s, %s' % (R.choice(TWO), a, b))
-    if kind < 0.42:
+    if kind == 'two': return f.v('v128', 'vop %s %s, %s' % (R.choice(h.two), a, b))
+    if kind == 'twoimm':
         op = R.choice(TWOIMM)
         return f.v('v128', 'vop %s.%d %s, %s' % (op, R.randrange(8 if op == 'cmpps' else 4 if op == 'shufpd' else 256), a, b))
-    if kind < 0.52:
+    if kind == 'one':
         op = R.choice(ONE)
         return f.v('v128', 'vop %s%s %s' % (op, '.%d' % R.randrange(256) if op.startswith('pshuf') else '', a))
-    if kind < 0.6:
-        op = R.choice(SHIFT)
-        return f.v('v128', 'vop %s.%d %s' % (op, R.choice([1, 4, 8, 8, 12, 16, 24, 31]), a))
-    if kind < 0.64:
+    if kind == 'shift': return f.v('v128', 'vop %s.%d %s' % (R.choice(h.shift), R.choice([1, 3, 4, 5, 8, 8, 12, 16, 24, 31]), a))
+    if kind == 'splat':
         w = R.choice([1, 2, 4, 8])
         return f.v('v128', 'vsplat %s, %d' % (scalar(f, words, values), w))
-    if kind < 0.67: return f.v('v128', 'vconst 0x%x 0x%x' % (R.choice([0, 0xff, 2**64 - 1, 0x3f8000003f800000, R.getrandbits(64)]), R.choice([0, 2**64 - 1, 0x80000000, R.getrandbits(64)])))
+    if kind == 'const': return f.v('v128', 'vconst 0x%x 0x%x' % (R.choice([0, 0xff, 2**64 - 1, 0x3f8000003f800000, R.getrandbits(64)]), R.choice([0, 2**64 - 1, 0x80000000, R.getrandbits(64)])))
     # Lanes of one width: one, some, or all in some order, now and then
     # what stood there before.
     w = R.choice([2, 4, 4, 4, 8, 8])
     lanes = list(range(16 // w))
     R.shuffle(lanes)
     if R.random() < 0.6: lanes = lanes[:R.randint(1, len(lanes))]
-    whole = R.random() < 0.25
+    whole = R.random() < h.whole
     for lane in lanes:
         x = f.v('i64', 'vextract %s, %d, %d' % (b, lane, w)) if whole else scalar(f, words, values)
         a = f.v('v128', 'vinsert %s, %s, %d, %d' % (a, x, lane, w))
     return a
 for index in range(count):
     f = F()
+    h = Habits()
     p = [f.v('i64', 'param int %d' % i) for i in range(3)]
     values = [f.v('v128', 'load.16 %s + %d !w' % (R.choice(p[1:]), R.randint(0, 6) * 8)) for i in range(R.randint(2, 3))]
     words = [p[1], p[2]] + [f.v('i64', 'load.%d %s + %d !w' % (w, R.choice(p[1:]), R.randint(0, 40))) for w in (4, 8, 2)]
@@ -69,7 +76,7 @@ for index in range(count):
         counter = 'v%d' % f.n
         f.n += 1
         values = values[2:] + ['v%d' % c for c, x in carried]
-    for i in range(R.randint(2, 7)): values.append(value(f, words, values))
+    for i in range(R.randint(2, 7)): values.append(value(f, words, values, h))
     if loop:
         next = f.v('i64', 'add %s, %s' % (counter, one))
         phis = ['  v%d: v128 = phi [b0: %s] [b1: %s]' % (c, x, R.choice(values[-4:])) for c, x in carried]
@@ -79,8 +86,15 @@ for index in range(count):
         f.e('b2:')
     for i in range(R.randint(1, 3)):
         x = R.choice(values[-3:])
-        if R.random() < 0.3:
+        how = R.random()
+        if how < 0.3:
             f.e('  store.16 %s + %d, %s !w' % (p[0], i * 16, x))
+        elif how < 0.6:
+            # All of it in its lanes, now and then one from elsewhere.
+            w = R.choice([2, 4, 4, 8, 8, 8])
+            odd = R.randrange(16) if R.random() < 0.3 else 16
+            lanes = [f.v('i64', 'vextract %s, %d, %d' % (R.choice(values) if k == odd else x, k, w)) for k in range(16 // w)]
+            for k in range(16 // w): f.e('  store.%d %s + %d, %s !w' % (w, p[0], i * 16 + k * w, lanes[k]))
         else:
             w = R.choice([1, 2, 4, 4, 8, 8])
             f.e('  store.%d %s + %d, %s !w' % (w, p[0], i * 16, f.v('i64', 'vextract %s, %d, %d' % (x, R.randrange(16 // w), w))))
