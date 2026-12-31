@@ -1527,12 +1527,45 @@ What WebKit has for compositing, and what the port takes:
     events not to be prevented; `takeOverScrolls` (main thread) fetches
     the tree's positions at once, for a caller that needs them before
     WebCore's next update.
+  - Steps that wait for the main thread wait there as one task
+    (`wheelToMainThread`), and two that say the same (`joinedWheel`: the
+    same place, direction, keys and kind) are one event with the sum of
+    both, as WebKit2 and Chromium join them. A listener of 60 ms under a
+    wheel of 120 steps heard 120 events and was seven seconds behind; now
+    26, their sum the same. A page that never answers keeps no queue: 8000
+    steps over one leave the process as large as it was.
+  - A smooth scroll that the scrolling thread runs for a script or a key
+    (`scrollTo` with `behavior: "smooth"`, Page Down) wakes the frame clock
+    when it begins (`scrollAnimationBegins`: the tree says so through
+    `hasNodeWithAnimatedScrollChanged`); the clock sleeps again about a
+    second after its end.
+  - A change of the compositor (`changeCompositor`: the graphics card lost
+    or back) makes the layers anew, and with them the tree's nodes. What
+    the scrolling thread scrolled is taken over first; steps that come
+    meanwhile wait for the main thread (`m_treeChanges`), a question to the
+    page keeps its time open; and each scrolled frame's new layers are told
+    where they are (`reconcileScrollingState`), which upstream leaves to
+    the next scroll: until that the page was white, its tiles painted for
+    its top. A smooth scroll under way ends there. A tile on its way to the
+    card when that is lost stays empty (`canPaintOnGPU`,
+    SkiaPaintingEngineMlx.cpp). tools/check_voyager_driver.sh plays it.
+  - What it does not do: after a page prevented a sequence's first step, no
+    time is set for its answers to the others of that sequence; a wheel
+    that turns on without a pause over a page's change to another keeps the
+    first page's answer for the second. With `MLX_SCROLLING=main` the
+    page's own scrollbars are not drawn (a box's are).
   `MLX_TEST_WHEEL=AFTER,STEPS,EVERY,DELTA[,X,Y[,TAKE[,BARE]]]` is a
   stand-in for a window on its own thread: a thread of the port that turns
   the wheel through `wheelFromAnyThread` and, with TAKE 1, takes every
   frame through `takeFrameFromAnyThread`, counting how much of each is
   bare (the ground's colour or BARE's); it writes "test wheel: ..." with
-  the counts (`wheelCounts`). check_voyager.sh's part 22b plays it over
+  the counts (`wheelCounts`). `MLX_TEST_WHEEL_SHOT=FILE` keeps its last
+  frame, `MLX_TEST_WHEEL_COLUMN=FILE` one column of each. A frame's damage
+  is told to one taker, once: what the stand-in takes the window does not
+  hear of, so it is given the last frame whole when the wheel has ended
+  (before, a window was left white by a test's wheel); two that take
+  frames of one compositor for good need each their own account of it.
+  check_voyager.sh's part 22b plays it over
   tests/threadscroll.html. Measured there (1220x860, 200 steps of 30
   pixels every 16 ms, a shared machine, the CPU's compositor; in
   brackets the card's path over the host's model of the card, whose

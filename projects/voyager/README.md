@@ -435,7 +435,10 @@ the layers and their frame is composed without the page: PORT.md,
 turns a wheel over the first page and takes its frames from a thread of
 the engine's own, as a window on its own thread would, and says what came
 of it ("test wheel: ..."): [`tests/threadscroll.html`](tests/threadscroll.html),
-a page scrolled while its script runs, is checked with it.
+a page scrolled while its script runs, is checked with it (what the page
+does is in its address: `?spin`, `?hang`, `?frame`, `?listen`, `?smooth`,
+`?again`; its first lines say what each is). `tools/check_voyager_driver.sh`
+turns that wheel while the graphics card is lost.
 `tools/check_voyager.sh` plays a wheel over
 [`tests/wheel.html`](tests/wheel.html), whose listener may prevent the
 scrolling: the first step of a wheel's sequence is the page's, the rest
