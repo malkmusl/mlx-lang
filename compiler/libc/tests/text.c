@@ -1,0 +1,160 @@
+// Numbers from text and to text (compiler/libc/stdlib.mlx, format.mlx,
+// decimal.mlx) held to glibc's, which are exact: every bit of the value,
+// where the number ended, errno, every byte printed.
+//
+//   - strtod and strtof: doubles printed with 1 to 25 digits, digits of any
+//     length to 40 with any exponent, whole numbers, the middles between two
+//     neighbours written out in full (up to 770 digits) and those with one
+//     more digit far behind, the ends of the range, and texts that are no
+//     number or only half one;
+//   - strtol, strtoul and theirs: every base, the limits, signs, spaces;
+//   - snprintf: %d to %x with flags, widths and precisions, %s and %c, %e %f
+//     %g of doubles and long doubles of any size, of short decimals, of
+//     whole numbers and of the middles where rounding turns.
+//
+//   text LIBMLXC [COUNT] [SEED]     (COUNT values a kind, 100000 as a rule)
+//
+// Prints one line and exits 0; else says the first differences and exits 1.
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef uint64_t u64;
+static u64 state = 88172645463325252ull;
+static u64 rnd(void) { state ^= state << 13; state ^= state >> 7; state ^= state << 17; return state * 0x2545F4914F6CDD1Dull; }
+static unsigned below(unsigned n) { return (unsigned)(rnd() >> 33) % n; }
+static double of(u64 u) { double d; memcpy(&d, &u, 8); return d; }
+static u64 bits(double d) { u64 u; memcpy(&u, &d, 8); return u; }
+static unsigned fbits(float d) { unsigned u; memcpy(&u, &d, 4); return u; }
+
+static double (*o_strtod)(const char *, char **);
+static float (*o_strtof)(const char *, char **);
+static long (*o_strtol)(const char *, char **, int);
+static unsigned long (*o_strtoul)(const char *, char **, int);
+static int (*o_atoi)(const char *);
+static int (*o_snprintf)(char *, size_t, const char *, ...);
+static int *(*o_errno)(void);
+static unsigned long checks, wrong;
+
+static void bad(const char *what, const char *text, const char *ours, const char *theirs) {
+    if (wrong++ < 20) printf("FAIL %s(\"%.200s%s\"): %s, not %s\n", what, text, strlen(text) > 200 ? "..." : "", ours, theirs);
+}
+static void number(const char *t) {
+    char *e1, *e2, a[80], b[80];
+    errno = 0; double x = strtod(t, &e1); int n1 = errno;
+    *o_errno() = 0; double y = o_strtod(t, &e2); int n2 = *o_errno();
+    if ((bits(x) != bits(y) && !(isnan(x) && isnan(y))) || e1 != e2 || n1 != n2) { snprintf(a, 80, "%a to %d errno %d", y, (int)(e2 - t), n2); snprintf(b, 80, "%a to %d errno %d", x, (int)(e1 - t), n1); bad("strtod", t, a, b); }
+    errno = 0; float f = strtof(t, &e1); n1 = errno;
+    *o_errno() = 0; float g = o_strtof(t, &e2); n2 = *o_errno();
+    if ((fbits(f) != fbits(g) && !(isnan(f) && isnan(g))) || e1 != e2 || n1 != n2) { snprintf(a, 80, "%a to %d errno %d", g, (int)(e2 - t), n2); snprintf(b, 80, "%a to %d errno %d", f, (int)(e1 - t), n1); bad("strtof", t, a, b); }
+    checks += 2;
+}
+static double some(void) {
+    switch (below(8)) {
+    case 0: return (double)below(100000) / 100;
+    case 1: return (double)(int64_t)(rnd() >> below(60)) * (below(2) ? 1 : -1);
+    case 2: return (double)(rnd() >> 11) / (double)(1ull << 53);
+    case 3: return ((double)below(1u << 20)) / (double)(1 << below(21));                 // ends soon: ties
+    case 4: return (double)(rnd() >> (11 + below(40))) * pow(10, (int)below(40) - 20);
+    case 5: return of((u64)(1023 - 70 + below(140)) << 52 | rnd() >> 12);
+    case 6: { double d = of(rnd()); return isfinite(d) ? d : 1.5; }
+    default: return (double)(below(2000000)) * 0.5;
+    }
+}
+static void numbers(long count) {
+    static char t[2000], u[2200];
+    for (long i = 0; i < count; i++) {
+        double d = some();
+        snprintf(t, sizeof t, below(2) ? "%.*g" : "%.*e", below(25) + 1, d); number(t);
+        snprintf(t, sizeof t, "%.*f", below(12), fabs(d) < 1e40 ? d : 1.0); number(t);
+        // digits, a point somewhere, an exponent
+        int n = 1 + below(below(4) ? 21 : 40), point = below(3) ? (int)below(n + 1) : -1, at = 0;
+        if (below(3) == 0) t[at++] = below(2) ? '-' : '+';
+        for (int k = 0; k < n; k++) { if (k == point) t[at++] = '.'; t[at++] = '0' + (below(4) ? below(10) : below(2) * 9); }
+        if (below(2)) at += sprintf(t + at, "e%d", (int)below(below(2) ? 30 : 700) - (below(2) ? 15 : 350));
+        t[at] = 0; number(t);
+        // the middle between two doubles (floats), in full and moved a little
+        double low = i & 1 ? fabs(d) : (double)fabsf((float)d); if (!(low > 0 && low < 1e300)) continue;
+        double high = i & 1 ? nextafter(low, INFINITY) : (double)nextafterf((float)low, INFINITY);
+        if (i % 16 == 0 || (low > 1e-20 && low < 1e40)) {
+            long double middle = ((long double)low + high) / 2;
+            snprintf(t, sizeof t, "%.*Le", 1100, middle); char *e = strchr(t, 'e'), *z = e; while (z[-1] == '0') z--;
+            sprintf(u, "%.*s%s", (int)(z - t), t, e); number(u);
+            sprintf(u, "%.*s%.*s1%s", (int)(z - t), t, (int)below(e - z + 1), z, e); number(u);
+            if (z[-1] != '.') { z[-1]--; sprintf(u, "%.*s999%s", (int)(z - t), t, e); number(u); }
+        }
+    }
+    static const char *some_texts[] = { "", " ", "-", "+", ".", "-.", ".e5", "0", "-0", "+0.0", "0e5", "0x", "0x.p1", "0x1", "0x1p", "0x1.8p3z", "-0x.8", "1e", "1e+", "1e-", "1e-x", "1.e5", ".5", "-.5e1", "5.", "5.x", "1..2", "1e5.5", "\t\n\v\f\r 12", "- 1", "+-1", "inf", "-INFinity", "infinit", "nan", "NAN(12)", "nan(", "nano", "1e400", "-1e400", "1e-400", "4.9e-324", "2.4e-324", "2.5e-324", "2.4703282292062327e-324", "2.4703282292062328e-324", "1.7976931348623157e308", "1.7976931348623158e308", "1.7976931348623159e308", "2.2250738585072014e-308", "2.2250738585072011e-308", "2.2250738585072012e-308", "2.2250738585072009e-308", "3.4028235e38", "3.4028236e38", "1.17549435e-38", "1.1754942e-38", "1.4e-45", "7e-46", "7.1e-46", "1e999999999999999999999", "1e-999999999999999999999", "0e999999999999999999", "0.000000000000000000000000000000000000000000000000000012345678901234567890123e30", "00000000000000000000000000000001.5", "123456789012345678901234567890", "1e0000000000000000000000000005", "9007199254740993", "9007199254740992.5", "9007199254740993.0000000000000000000000000000000000001", "1,5", "12e3e4", "1E5", "1p5", "1x5", "0x1P-3", "0X1.fffffffffffff8p0" };
+    for (unsigned i = 0; i < sizeof some_texts / sizeof *some_texts; i++) number(some_texts[i]);
+    for (int e = -400; e < 400; e++) for (int d = 1; d < 40; d += 3) { snprintf(t, sizeof t, "%d.%de%d", d / 10, d % 10, e); number(t); snprintf(t, sizeof t, "%de%d", d, e); number(t); }
+}
+static void whole(const char *t, int base) {
+    char *e1, *e2, a[80], b[80];
+    errno = 0; long x = strtol(t, &e1, base); int n1 = errno; *o_errno() = 0; long y = o_strtol(t, &e2, base); int n2 = *o_errno();
+    if (x != y || e1 != e2 || n1 != n2) { snprintf(a, 80, "%ld to %d errno %d", y, (int)(e2 - t), n2); snprintf(b, 80, "%ld to %d errno %d (base %d)", x, (int)(e1 - t), n1, base); bad("strtol", t, a, b); }
+    errno = 0; unsigned long v = strtoul(t, &e1, base); n1 = errno; *o_errno() = 0; unsigned long w = o_strtoul(t, &e2, base); n2 = *o_errno();
+    if (v != w || e1 != e2 || n1 != n2) { snprintf(a, 80, "%lu to %d errno %d", w, (int)(e2 - t), n2); snprintf(b, 80, "%lu to %d errno %d (base %d)", v, (int)(e1 - t), n1, base); bad("strtoul", t, a, b); }
+    if (atoi(t) != o_atoi(t)) bad("atoi", t, "otherwise", "so");
+    checks += 3;
+}
+static void wholes(long count) {
+    static const char *t[] = { "", "-", "+", " ", "0", "-0", "0x", "0xg", "0x1F", "-0x1F", "08", "010", "z", "Zz", "9223372036854775807", "9223372036854775808", "-9223372036854775808", "-9223372036854775809", "18446744073709551615", "18446744073709551616", "-18446744073709551615", "-18446744073709551616", "999999999999999999", "9999999999999999999", "99999999999999999999999", "000000000000000000000000000000000012", "\t\n\v\f\r -12x", "- 12", "+-12", "7fffffffffffffff", "8000000000000000", "ffffffffffffffff", "10000000000000000", "1777777777777777777777", "2000000000000000000000", "3w5e11264sgsf", "3w5e11264sgsg", "12 34", "1.5", "4711" };
+    for (unsigned i = 0; i < sizeof t / sizeof *t; i++) for (int base = 0; base <= 36; base++) if (base != 1) whole(t[i], base);
+    char s[90];
+    for (long i = 0; i < count; i++) {
+        int at = 0, base = below(3) ? 10 : 2 + below(35), n = below(24);
+        while (below(5) == 0 && at < 5) s[at++] = ' ';
+        if (below(3) == 0) s[at++] = below(2) ? '-' : '+';
+        for (int k = 0; k < n; k++) { int d = below(base); s[at++] = d < 10 ? '0' + d : (below(2) ? 'a' : 'A') + d - 10; }
+        if (below(2)) s[at++] = " x.9/:"[below(6)];
+        s[at] = 0; whole(s, base);
+    }
+}
+// (Each argument is reckoned twice: no rnd() among them.)
+#define SAME(...) do { char p[2600], q[2600]; memset(p, 'x', 64); memset(q, 'x', 64); size_t room = below(20) ? sizeof p : below(24); int m = snprintf(p, room, __VA_ARGS__), k = o_snprintf(q, room, __VA_ARGS__); checks++; if (m != k || (room && strcmp(p, q))) { q[300] = p[300] = 0; char what[90]; snprintf(what, 90, "snprintf %s ", f); bad(what, room < 30 ? "in a small room" : "", q, p); } } while (0)
+static void printed(long count) {
+    static const char *flag[] = { "", "", "", "", "-", "0", "+", " ", "#", "-+", "0+", " 0", "#0", "-#" };
+    char f[60];
+    for (long i = 0; i < count; i++) {
+        char w[12] = "", p[12] = ""; const char *g = flag[below(14)];
+        if (below(3) == 0) sprintf(w, "%d", below(30));
+        if (below(3) == 0) sprintf(p, ".%d", below(24));
+        u64 v = rnd() >> below(64);
+        if (below(2)) v = -v;
+        snprintf(f, sizeof f, "%%%s%s%s%c", g, w, p, "diuxXo"[below(6)]); SAME(f, (int)v);
+        snprintf(f, sizeof f, "<%%%s%s%s%s%c>", g, w, p, below(2) ? "l" : "z", "diuxXo"[below(6)]); SAME(f, (long)v);
+        snprintf(f, sizeof f, "%%%s%s%s%c", g, w, p, "diuxXo"[below(6)]); SAME(f, (int)v);
+        if (i % 4 == 0) { snprintf(f, sizeof f, "a%%%shh%c b%%h%c%%%%", w, "diuxXo"[below(6)], "diuxXo"[below(6)]); SAME(f, (int)v, (int)(v >> 7)); }
+        if (i % 4 == 1) { char s[64]; int n = below(60); for (int k = 0; k < n; k++) s[k] = 'a' + k % 26; s[n] = 0; snprintf(f, sizeof f, "[%%%s%s%ss]%%c%%p", below(2) ? "-" : "", w, p); int c = 33 + below(90); SAME(f, s, c, (void *)v); }
+        double d = some();
+        if (below(4) == 0) d = -d;
+        if (below(3) == 0) sprintf(p, ".%d", below(20));
+        snprintf(f, sizeof f, "%%%s%s%s%c", g, w, p, "eEfFgG"[below(6)]); SAME(f, d);
+        SAME((strcpy(f, "%.17g"), f), d); SAME((strcpy(f, "%g"), f), d); SAME((strcpy(f, "%.16g %.15g"), f), d, d); SAME((strcpy(f, "%.2f"), f), d);
+        snprintf(f, sizeof f, "%%.%d%c", below(18), "efg"[below(3)]); SAME(f, (double)(float)d); SAME(f, d);
+        // a decimal that ends in 5 right where the precision ends
+        int cut = below(9); snprintf(f, sizeof f, "%%.%df", cut); double five = (2.0 * below(1u << 24) + 1) / (double)(2ull << cut); SAME(f, five); snprintf(f, sizeof f, "%%.%dg", cut + 1); five = (double)((u64)below(1u << 30) * 10 + 5); SAME(f, five);
+        long double l = (long double)d * (1 + 0x1p-60L * below(16)); snprintf(f, sizeof f, "%%%s%s%sL%c", g, w, p, "eEfFgG"[below(6)]); SAME(f, l);
+    }
+    static const double ends[] = { 0.0, -0.0, 5e-324, 2.2250738585072014e-308, 2.2250738585072009e-308, 1.7976931348623157e308, 1e22, 1e23, 9.5, 99.5, 999999.5, 9999995, 0.00001, 0.0001, 0.000099999999, 1e15, 1e16, 1e17, 1e18, 9.2e18, 1.8446744073709552e19, 0.5, 1.5, 2.5, 0.05, 0.25, 1e-5, 123456, 1234567, 1e5, 1e6, 9.9999995, 0.1, INFINITY, -INFINITY, NAN };
+    for (unsigned i = 0; i < sizeof ends / sizeof *ends; i++) for (int c = 0; c < 6; c++) for (int p = 0; p < 30; p++) for (int g = 0; g < 14; g++) { snprintf(f, sizeof f, "%%%s%s.%d%c", flag[g], p & 1 ? "20" : "", p, "eEfFgG"[c]); SAME(f, ends[i]); }
+    for (int e = -1074; e < 1024; e++) for (int p = 0; p < 20; p += 1 + (p > 3) * 4) { snprintf(f, sizeof f, "%%.%de", p); SAME(f, ldexp(1, e)); SAME(f, nextafter(ldexp(1, e), 0)); snprintf(f, sizeof f, "%%.%dg", p); SAME(f, ldexp(1, e)); }
+    for (int e = -323; e < 309; e++) for (int p = 0; p < 20; p++) { char t[20]; sprintf(t, "1e%d", e); double d = strtod(t, 0); snprintf(f, sizeof f, "%%.%dg", p); SAME(f, d); SAME(f, nextafter(d, 0)); SAME(f, nextafter(d, INFINITY)); snprintf(f, sizeof f, "%%.%de", p); SAME(f, d * 9.5); }
+}
+int main(int n, char **v) {
+    if (n < 2) return 2;
+    void *l = dlopen(v[1], RTLD_NOW | RTLD_LOCAL);
+    if (!l) { printf("%s\n", dlerror()); return 2; }
+    o_strtod = dlsym(l, "strtod"); o_strtof = dlsym(l, "strtof"); o_strtol = dlsym(l, "strtol"); o_strtoul = dlsym(l, "strtoul"); o_atoi = dlsym(l, "atoi"); o_snprintf = dlsym(l, "snprintf"); o_errno = dlsym(l, "__errno_location");
+    long count = n > 2 ? atol(v[2]) : 100000;
+    if (n > 3) state ^= strtoull(v[3], 0, 0) * 0x9E3779B97F4A7C15ull;
+    numbers(count); wholes(count); printed(count);
+    if (wrong) { printf("FAIL numbers and text: %lu of %lu checks\n", wrong, checks); return 1; }
+    printf("ok   numbers and text: %lu checks as glibc's\n", checks);
+    return 0;
+}
