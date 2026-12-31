@@ -30,9 +30,13 @@ static u8 *left, *right;            // two areas of ROOM bytes, unmapped pages a
 static u8 before[ROOM], wanted[ROOM];
 static unsigned long checks;
 
-static u8 *area(void) {
-    u8 *p = mmap(0, ROOM + 2 * PAGE, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (p == MAP_FAILED || mprotect(p + PAGE, ROOM, PROT_READ | PROT_WRITE)) { perror("mmap"); exit(2); }
+// (Its end at an odd or an even page, `odd`: whoever looks at one bit too
+// many of an address finds one of the two in order.)
+static u8 *area(int odd) {
+    u8 *p = mmap(0, ROOM + 3 * PAGE, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) { perror("mmap"); exit(2); }
+    if ((((size_t)p + ROOM) / PAGE & 1) == (size_t)odd) p += PAGE;
+    if (mprotect(p + PAGE, ROOM, PROT_READ | PROT_WRITE)) { perror("mprotect"); exit(2); }
     return p + PAGE;
 }
 static void bad(const char *what, long a, long b, long c) { printf("FAIL %s %ld %ld %ld\n", what, a, b, c); exit(1); }
@@ -119,15 +123,17 @@ static void copies(void) {
     }
     // Overlaps.
     static const int far[] = {71, 95, 96, 97, 127, 128, 129, 255, 256, 300, 1000, 4096};
-    for (int k = 0; k < SIZES; k += k < 140 ? 1 : 7) for (int d = 1; d <= 70 + COUNT(far); d++) for (int back = 0; back < 2; back++) {
-        int n = size_of(k), by = d <= 70 ? d : far[d - 71], at = ROOM - n - by;
-        if (n > 9000 && d % 9) continue;
-        u8 *low = left + at, *high = low + by, *t = back ? high : low, *s = back ? low : high;
+    for (int k = 0; k < SIZES; k += k < 140 ? 1 : 7) for (int d = 1; d <= 70 + COUNT(far); d++) for (int back = 0; back < 4; back++) {
+        // (The end at the area's, then anywhere: a copy from the end goes by
+        // the vectors its target's end lies on.)
+        int n = size_of(k), by = d <= 70 ? d : far[d - 71], at = ROOM - n - by - (back > 1 ? 1 + (d * 7 + k) % 63 : 0);
+        if ((n > 9000 && d % 9) || at < 0) continue;
+        u8 *low = left + at, *high = low + by, *t = back & 1 ? high : low, *s = back & 1 ? low : high;
         for (int i = at - 64 > 0 ? at - 64 : 0; i < ROOM; i++) left[i] = before[i];
         for (int i = 0; i < n; i++) wanted[i] = s[i];
         if (p_memmove(t, s, n) != t) bad("memmove: result", n, by, back);
         for (int i = 0; i < n; i++) if (t[i] != wanted[i]) bad("memmove: overlap", n, by, back);
-        for (int i = 0; i < by; i++) { u8 *o = back ? low + i : high + n - by + i; if (o >= t && o < t + n) continue; if (*o != before[o - left]) bad("memmove: beside", n, by, back); }
+        for (int i = 0; i < by; i++) { u8 *o = back & 1 ? low + i : high + n - by + i; if (o >= t && o < t + n) continue; if (*o != before[o - left]) bad("memmove: beside", n, by, back); }
         checks++;
     }
 }
@@ -251,6 +257,25 @@ static void texts(void) {
     }
 }
 
+// Sets of 0 to 40 bytes that end where the area ends, and texts anywhere.
+static void sets(void) {
+    for (int round = 0; round < 40000; round++) {
+        int m = rnd() % (round & 1 ? 41 : 18), n = rnd() % 90, letters = 2 + rnd() % 60;
+        u8 *x = right + ROOM - 1 - m - (round % 4 == 3 ? rnd() % 40 : 0), *t = left + ROOM - 1 - n - (round % 4 == 2 ? rnd() % 40 : 0);
+        for (int i = 0; i < m; i++) x[i] = 190 + rnd() % letters;
+        for (int i = 0; i < n; i++) t[i] = round % 3 && m ? x[rnd() % m] : 190 + rnd() % letters;
+        if (round % 3 == 2 && n) t[rnd() % n] = 190 + rnd() % letters;
+        x[m] = t[n] = 0;
+        int in = 0, out = 0;
+        while (t[in] && memchr(x, t[in], m)) in++;
+        while (t[out] && !memchr(x, t[out], m)) out++;
+        const char *a = (char *)t, *b = (char *)x;
+        if (p_strspn(a, b) != (size_t)in) bad("strspn: a set", n, m, in);
+        if (p_strcspn(a, b) != (size_t)out || p_strpbrk(a, b) != (t[out] ? a + out : 0)) bad("strcspn: a set", n, m, out);
+        checks += 3;
+    }
+}
+
 static void *plain_memmem(const u8 *h, size_t n, const u8 *x, size_t m) {
     if (!m) return (void *)h;
     for (size_t i = 0; i + m <= n; i++) { size_t j = 0; while (j < m && h[i + j] == x[j]) j++; if (j == m) return (void *)(h + i); }
@@ -298,9 +323,12 @@ static void searches(void) {
 }
 
 int main(void) {
-    left = area(); right = area();
-    for (int i = 0; i < ROOM; i++) { before[i] = rnd(); right[i] = rnd(); }
-    copies(); bytes(); texts(); searches();
+    for (int odd = 0; odd < 2; odd++) {
+        left = area(odd); right = area(!odd);
+        for (int i = 0; i < ROOM; i++) { before[i] = rnd(); right[i] = rnd(); }
+        if (!odd) copies();
+        bytes(); texts(); sets(); searches();
+    }
     printf("blocks: %lu checks\n", checks);
     return 0;
 }
