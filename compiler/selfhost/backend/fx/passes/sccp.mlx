@@ -152,6 +152,7 @@ const Sccp = struct {
     // Per block: bit 0 and 1 its first two edges, bit 2 all of them.
     live: [*]u8
     changed: bool
+    narrowing: bool
     changes: u32
     facts: [*]Fact
     factCount: u32
@@ -201,6 +202,94 @@ fn edgeLive(s: *Sccp, from: u32, index: u32) -> bool {
     const bits = s.*.live[from]
     if bits & 4 != 0 { return true }
     return index < 2 && bits & (@intCast(u8, 1) << @intCast(u3, index)) != 0
+}
+
+// The range r of a value x cut by "x p y" for a y in [ylo, yhi]. A cut
+// that leaves nothing is not made (that place is never reached; nothing
+// is concluded from it).
+fn constrain(r: *Range, p: u8, ylo: i64, yhi: i64) -> void {
+    var lo = r.*.lo
+    var hi = r.*.hi
+    if p == ops.P_EQ {
+        if ylo > lo { lo = ylo }
+        if yhi < hi { hi = yhi }
+    } else if p == ops.P_NE {
+        if ylo == yhi && lo < hi {
+            if ylo == lo { lo += 1 } else if ylo == hi { hi -= 1 }
+        }
+    } else if p == ops.P_LT {
+        if yhi > minI() && yhi - 1 < hi { hi = yhi - 1 }
+    } else if p == ops.P_LE {
+        if yhi < hi { hi = yhi }
+    } else if p == ops.P_GT {
+        if ylo < MAXI && ylo + 1 > lo { lo = ylo + 1 }
+    } else if p == ops.P_GE {
+        if ylo > lo { lo = ylo }
+    } else if p == ops.P_ULT {
+        // (Below a number that is not negative: not negative and below it.)
+        if ylo >= 0 && yhi > 0 {
+            if lo < 0 { lo = 0 }
+            if yhi - 1 < hi { hi = yhi - 1 }
+        }
+    } else if p == ops.P_ULE {
+        if ylo >= 0 {
+            if lo < 0 { lo = 0 }
+            if yhi < hi { hi = yhi }
+        }
+    } else if p == ops.P_UGT {
+        if lo >= 0 && ylo >= 0 && ylo < MAXI && ylo + 1 > lo { lo = ylo + 1 }
+    } else if p == ops.P_UGE {
+        if lo >= 0 && ylo >= 0 && ylo > lo { lo = ylo }
+    }
+    if lo <= hi { between(r, lo, hi) }
+}
+
+const CHAIN: u32 = 4
+
+// What taking the edge `index` out of block p says of the value arg.
+fn edgeSays(s: *Sccp, arg: u32, p: u32, index: u32, r: *Range) -> void {
+    const f = s.*.f
+    const t = &f.*.nodes[f.*.blocks[p].last]
+    if t.*.op != ops.BRIF || t.*.b == t.*.c { return }
+    const truth = index == 0
+    const cond = ir.resolve(f, t.*.a)
+    const nc = &f.*.nodes[cond]
+    var other: Range = undefined
+    if cond == arg {
+        if !truth { constrain(r, ops.P_EQ, 0, 0) } else { constrain(r, ops.P_NE, 0, 0) }
+    } else if nc.*.op == ops.ICMP {
+        const x = ir.resolve(f, nc.*.a)
+        const y = ir.resolve(f, nc.*.b)
+        if f.*.nodes[x].ty == ops.T_I64 && f.*.nodes[y].ty == ops.T_I64 && x != y {
+            const pred = if truth { nc.*.flags } else { simplify.inverse(nc.*.flags) }
+            if x == arg {
+                get(s, y, &other)
+                if !other.top { constrain(r, pred, other.lo, other.hi) }
+            } else if y == arg {
+                get(s, x, &other)
+                if !other.top { constrain(r, simplify.swapped(pred), other.lo, other.hi) }
+            }
+        }
+    }
+}
+
+// What the branches say of the value `arg` on the edge `index` out of
+// block `from`: that edge's own branch, then up the blocks with one way
+// in (each is entered only along that edge). arg is defined above every
+// branch that compares it, and nothing between such a branch and the
+// edge defines it again, so it is the same value there and here.
+fn refine(s: *Sccp, arg: u32, from: u32, index: u32, r: *Range) -> void {
+    const f = s.*.f
+    edgeSays(s, arg, from, index, r)
+    var q = from
+    var steps: u32 = 0
+    while steps < CHAIN && f.*.blocks[q].predCount == 1 {
+        const p = ir.predBlock(f, q, 0)
+        if p == q { break }
+        edgeSays(s, arg, p, ir.predIndex(f, q, 0), r)
+        q = p
+        steps += 1
+    }
 }
 
 fn widthRange(out: *Range, bits: u32, signed: bool) -> void {
@@ -365,20 +454,52 @@ fn eval(s: *Sccp, id: u32, out: *Range) -> void {
     }
 }
 
-// The node's state grows to hold r.
+// The limits a range that keeps growing is moved out to.
+fn above(hi: i64) -> i64 {
+    if hi <= 127 { return 127 }
+    if hi <= 255 { return 255 }
+    if hi <= 32767 { return 32767 }
+    if hi <= 65535 { return 65535 }
+    if hi <= 0x7FFFFFFF { return 0x7FFFFFFF }
+    if hi <= 0xFFFFFFFF { return 0xFFFFFFFF }
+    return MAXI
+}
+
+fn under(lo: i64) -> i64 {
+    if lo >= 0 { return 0 }
+    if lo >= -128 { return -128 }
+    if lo >= -32768 { return -32768 }
+    if lo >= -0x80000000 { return -0x80000000 }
+    return minI()
+}
+
+// The node's state grows to hold r; after WIDEN growths a side that
+// grows again goes out to the next limit, so the walk ends. In the
+// second phase (the walk has settled: every state holds every value
+// the node can have) the state is cut to what its operands' states
+// give now.
 fn update(s: *Sccp, id: u32, r: *const Range) -> void {
     if r.*.top || id >= s.*.limit { return }
     var lo = r.*.lo
     var hi = r.*.hi
+    if s.*.narrowing {
+        if s.*.state[id] == 0 { return }
+        if s.*.lo[id] > lo { lo = s.*.lo[id] }
+        if s.*.hi[id] < hi { hi = s.*.hi[id] }
+        if lo > hi { return }
+        s.*.lo[id] = lo
+        s.*.hi[id] = hi
+        return
+    }
     if s.*.state[id] != 0 {
         if s.*.lo[id] < lo { lo = s.*.lo[id] }
         if s.*.hi[id] > hi { hi = s.*.hi[id] }
         if lo == s.*.lo[id] && hi == s.*.hi[id] { return }
         if s.*.bumps[id] >= WIDEN {
-            lo = minI()
-            hi = MAXI
+            if hi > s.*.hi[id] { hi = above(hi) }
+            if lo < s.*.lo[id] { lo = under(lo) }
         }
-        s.*.bumps[id] += 1
+        if s.*.bumps[id] < 250 { s.*.bumps[id] += 1 }
     }
     s.*.state[id] = 1
     s.*.lo[id] = lo
@@ -413,6 +534,7 @@ fn evalBlock(s: *Sccp, b: u32) -> void {
                 while k < f.*.blocks[b].predCount {
                     if edgeLive(s, ir.predBlock(f, b, k), ir.predIndex(f, b, k)) {
                         get(s, ir.phiArg(f, at, k), &r)
+                        if !r.top { refine(s, ir.resolve(f, ir.phiArg(f, at, k)), ir.predBlock(f, b, k), ir.predIndex(f, b, k), &r) }
                         if !r.top {
                             if !any || r.lo < lo { lo = r.lo }
                             if !any || r.hi > hi { hi = r.hi }
@@ -497,8 +619,22 @@ fn propagate(s: *Sccp) -> bool {
         }
         if !s.*.changed { break }
         rounds += 1
-        if rounds > 64 { return false }
+        if rounds > 120 { return false }
     }
+    // Settled. Twice more, cutting each state to what follows from the
+    // others as they are now (what the limits gave away comes back).
+    s.*.narrowing = true
+    rounds = 0
+    while rounds < 2 {
+        var n: u32 = 0
+        while n < f.*.rpoCount {
+            const b = f.*.rpoOrder[n]
+            if s.*.reached[b] != 0 { evalBlock(s, b) }
+            n += 1
+        }
+        rounds += 1
+    }
+    s.*.narrowing = false
     // A reached branch on nothing: a value read where none is made.
     var k: u32 = 0
     while k < f.*.rpoCount {
@@ -600,53 +736,45 @@ fn enter(s: *Sccp, b: u32) -> void {
     }
 }
 
-// The range of a value here: step 1's, cut by the facts in scope.
-fn rangeAt(s: *Sccp, value: u32, out: *Range) -> void {
-    const id = ir.resolve(s.*.f, value)
+// The range of a value here: step 1's, cut by the facts in scope; a
+// sum with a constant also by what the facts say of the other operand.
+fn rangeDeep(s: *Sccp, value: u32, out: *Range, depth: u32) -> void {
+    const f = s.*.f
+    const id = ir.resolve(f, value)
     get(s, id, out)
     if out.*.top { full(out) }
+    var other: Range = undefined
     var k: u32 = 0
     while k < s.*.factCount {
         const fact = &s.*.facts[k]
         k += 1
-        if fact.*.x != id || !fact.*.konst { continue }
-        const c = @bitCast(i64, fact.*.k)
-        const p = fact.*.predicate
-        var lo = out.*.lo
-        var hi = out.*.hi
-        if p == ops.P_EQ {
-            if c > lo { lo = c }
-            if c < hi { hi = c }
-        } else if p == ops.P_NE {
-            if c == lo && lo < hi { lo += 1 } else if c == hi && lo < hi { hi -= 1 }
-        } else if p == ops.P_LT {
-            if c > minI() && c - 1 < hi { hi = c - 1 }
-        } else if p == ops.P_LE {
-            if c < hi { hi = c }
-        } else if p == ops.P_GT {
-            if c < MAXI && c + 1 > lo { lo = c + 1 }
-        } else if p == ops.P_GE {
-            if c > lo { lo = c }
-        } else if p == ops.P_ULT {
-            if c > 0 {
-                if lo < 0 { lo = 0 }
-                if c - 1 < hi { hi = c - 1 }
+        if fact.*.x == id {
+            if fact.*.konst {
+                constrain(out, fact.*.predicate, @bitCast(i64, fact.*.k), @bitCast(i64, fact.*.k))
+            } else {
+                get(s, fact.*.y, &other)
+                if !other.top { constrain(out, fact.*.predicate, other.lo, other.hi) }
             }
-        } else if p == ops.P_ULE {
-            if c >= 0 {
-                if lo < 0 { lo = 0 }
-                if c < hi { hi = c }
-            }
-        } else if p == ops.P_UGT {
-            if lo >= 0 && c >= 0 && c < MAXI && c + 1 > lo { lo = c + 1 }
-        } else {
-            if lo >= 0 && c >= 0 && c > lo { lo = c }
+        } else if !fact.*.konst && fact.*.y == id {
+            get(s, fact.*.x, &other)
+            if !other.top { constrain(out, simplify.swapped(fact.*.predicate), other.lo, other.hi) }
         }
-        // (Facts that cannot both hold: the place is never reached;
-        // nothing is concluded from it.)
-        if lo <= hi { between(out, lo, hi) }
+    }
+    const n = &f.*.nodes[id]
+    if depth != 0 && n.*.op == ops.ADD && n.*.ty == ops.T_I64 {
+        const a = ir.resolve(f, n.*.a)
+        const b = ir.resolve(f, n.*.b)
+        if simplify.isConst(f, b) && !simplify.isConst(f, a) && f.*.nodes[a].ty == ops.T_I64 {
+            rangeDeep(s, a, &other, depth - 1)
+            const c = @bitCast(i64, ir.constBits(f, b))
+            var lo: i64 = 0
+            var hi: i64 = 0
+            if addFits(other.lo, c, &lo) && addFits(other.hi, c, &hi) { constrain(out, ops.P_EQ, lo, hi) }
+        }
     }
 }
+
+fn rangeAt(s: *Sccp, value: u32, out: *Range) -> void { rangeDeep(s, value, out, 2) }
 
 // What "x p y" says of "x q y": 1 it holds, 0 it does not, 2 nothing.
 fn implied(p: u8, q: u8) -> u32 {
@@ -989,6 +1117,7 @@ pub fn run(f: *ir.Func) -> u32 {
     const s = &state
     s.*.f = f
     s.*.changes = 0
+    s.*.narrowing = false
     s.*.limit = f.*.nodeCount
     s.*.factCount = 0
     s.*.factCap = 0
