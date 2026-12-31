@@ -208,7 +208,7 @@ run_programs() { # DIRECTORY EXTENSION LEVEL [VARIABLE=VALUE...]
     local seen taken
     seen=$(awk '/^fx: functions seen/ { n += $NF } END { print n + 0 }' "$work/stats")
     taken=$(awk '/^fx: functions taken/ { n += $NF } END { print n + 0 }' "$work/stats")
-    (( seen > 0 && taken * 10 >= seen * 9 )) || fail "of $seen functions only $taken are taken"
+    (( seen > 0 && taken * 100 >= seen * ${least_taken:-90} )) || fail "of $seen functions only $taken are taken"
     local inlined
     inlined=$(awk '/^fx: calls inlined/ { n += $NF } END { print n + 0 }' "$work/stats")
     (( level < 2 || inlined >= ${least_inlined:-0} )) || fail "with MLX_FX=$level $* only $inlined calls are inlined, not the $least_inlined and more of before"
@@ -216,9 +216,10 @@ run_programs() { # DIRECTORY EXTENSION LEVEL [VARIABLE=VALUE...]
 }
 run_programs compiler/cc/tests c 1
 # (The inliner: beside mlx-cc's own, which takes the small bodies first,
-# and alone, where every call it may take is its own.)
+# and alone, where every call it may take is its own: the header's
+# vector intrinsics, instructions the client keeps, are functions then.)
 least_inlined=10 run_programs compiler/cc/tests c 2
-least_inlined=400 run_programs compiler/cc/tests c 2 MLX_CC_INLINE=0
+least_taken=85 least_inlined=400 run_programs compiler/cc/tests c 2 MLX_CC_INLINE=0
 
 for name in arith atomics bigswitch; do
     "$cc" -O2 -c -o "$work/plain.o" "compiler/cc/tests/$name.c" 2> /dev/null || fail "$name.c does not compile"

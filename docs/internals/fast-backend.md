@@ -56,6 +56,12 @@ uses of a value.
   operand per incoming edge.
 - An `Object` is a place in the frame (a local, a parameter passed in
   memory). `objlive` and `objdead` bound its life.
+- An instruction of the client's own (an LIR `external`) is `opaque`
+  unless the client names what it does (`Client.external`): a clearing
+  of N bytes becomes `memzero`, which the passes over objects take
+  apart (`Client.memzeroWord` gives the word back for the export). As an
+  opaque instruction it got the object's address and kept every copy of
+  a struct in memory.
 - Effects (`ops.mlx`): an operation reads memory, writes it, is ordered
   (may not be moved, joined or dropped) or may trap. `fence`, `barrier`,
   `keepalive`, `objlive`, `objdead`, calls, atomics and opaque
@@ -164,7 +170,7 @@ All are environment variables of mlx-cc; mlx4 reads `MLX_FX` and
 | Variable | Meaning |
 |---|---|
 | `MLX_FX=0\|1\|2` | off; on without the inliner and the loop passes; all passes |
-| `MLX_FX_VERIFY=0\|1\|2` | the verifier: never; after a pass that changed something (default); after every pass |
+| `MLX_FX_VERIFY=0\|1\|2` | the verifier: never; after a pass that changed something (default); after every pass, and memory given back to the arena is overwritten with 0xA5, so that a pass reading what it gave back fails at once |
 | `MLX_FX_SELFCHECK=N` | after every pass, compare with the form before it on N inputs |
 | `MLX_FX_PASSES=-gvn,+licm,none,all` | passes off and on by name |
 | `MLX_FX_FUNCTION=TEXT` | only functions whose name holds TEXT |
@@ -173,7 +179,11 @@ All are environment variables of mlx-cc; mlx4 reads `MLX_FX` and
 | `MLX_FX_MAX_NODES=N` | larger functions stay with the old way (default 400000) |
 | `MLX_FX_DUMP=TEXT[:PASS]` | the text form of the functions whose name holds TEXT (`all`), after PASS (`import`, a pass name, `end`, `all`) |
 | `MLX_FX_STATS=1` | on stderr: functions and instructions seen, taken, refused by reason, rewrites per pass |
-| `MLX_FX_BACKEND=x86`, `MLX_FX_RA=simple`, `MLX_FX_CHECK=1` | for the parts not built |
+| `MLX_FX_BACKEND=x86` | the machine IR, its register allocation and its emitter instead of the way back to LIR |
+| `MLX_FX_RA=simple` | the simple allocator instead of the linear scan |
+| `MLX_FX_CHECK=1` | the checker of the register allocation after each function |
+| `MLX_FX_INLINE_LIMIT=N` | at most N calls inlined (to find the one that breaks a program) |
+| `MLX_FX_INLINE_BASE`, `_HOT`, `_DECLARED` | the inliner's sizes for a callee: anywhere, in a loop, declared inline |
 
 With `MLX_FX=1` or `2` the switches are part of mlx-cc's codegen stamp
 (`--codegen-epoch=FILE`), so objects built with them are not taken for
@@ -333,9 +343,5 @@ comparison after every pass. `mlx-fx` acts as the table-making back end.
 
 ## Not built yet
 
-Files with their signatures and no body: `alias.mlx`, `sroa.mlx`,
-`summary.mlx`, `passes/loops.mlx`, `inline.mlx`, `switches.mlx`,
-`ivopts.mlx`, `addrfold.mlx`; `x86/select.mlx`, `layout.mlx`,
-`frame.mlx`, `enc.mlx`, `emit.mlx`, `peephole.mlx`; `ra/simple.mlx`
-and `ra/savepoints.mlx`. `mir.mlx`, `x86/regs.mlx` and `x86/insts.mlx` hold the machine
-IR's data and the instruction table those will share.
+`x86/peephole.mlx`, `x86/layout.mlx` (blocks stay in the order of the
+SSA form) and `ra/savepoints.mlx` have their signatures and no body.
