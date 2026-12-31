@@ -5,7 +5,8 @@
 # taken in one branch, big frames, many arguments, varargs) through
 # mlx-cc's old code generator and the fast one (docs/internals/
 # fast-backend.md), level 1 and 2, with the verifier and the allocation's
-# checker, both back to the LIR and by its own machine code: every
+# checker, both back to the LIR and by its own machine code, and with
+# every body inlined that can be: every
 # program must print the same in every way, also when one half of it is
 # the old way's and the other the new one's (the calls between them are
 # the ABI). Then as many programs of small functions on edge values
@@ -48,7 +49,7 @@ run() { # PROGRAM NAME: its output and exit status into NAME.out
 }
 same() { cmp -s "$work/$reference.out" "$work/$1.out" || fail "seed $seed ($kind): $2 prints otherwise than $reference: $(diff "$work/$reference.out" "$work/$1.out" | head -6)"; }
 
-every_way() { # the fast back end's four ways against the reference
+every_way() { # the fast back end's five ways against the reference
     local level backend
     for level in 1 2; do
         for backend in x86 lir; do
@@ -57,6 +58,14 @@ every_way() { # the fast back end's four ways against the reference
             same new "MLX_FX=$level MLX_FX_BACKEND=$backend"
         done
     done
+    # Every body that can go into its callers does (their places share the
+    # frame, x86/frame.mlx), and the front end's inliner takes none.
+    (
+        export MLX_CC_INLINE=0 MLX_FX_INLINE_BASE=2000 MLX_FX_INLINE_HOT=2000 MLX_FX_INLINE_DECLARED=2000
+        build 2 x86 "$work/new"
+    )
+    run "$work/new" new
+    same new "every body inlined, MLX_FX=2 MLX_FX_BACKEND=x86"
 }
 
 done_count=0

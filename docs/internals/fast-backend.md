@@ -55,7 +55,15 @@ uses of a value.
   successor 0 and the case value k as successor k + 1. A phi has one
   operand per incoming edge.
 - An `Object` is a place in the frame (a local, a parameter passed in
-  memory). `objlive` and `objdead` bound its life.
+  memory). `objlive` and `objdead` bound its life: they write the
+  object's class, so no load or store of it crosses them. The inliner
+  gives them to the objects of the bodies it takes, and `x86/frame.mlx`
+  (`pack`) lets objects that never live together share their bytes; an
+  object without an `objlive`, or read, written or passed on where it
+  does not live, has its bytes alone. The LIR has no word for a place's
+  life and its passes read a copy's source for the copy, so with
+  `MLX_FX_BACKEND=lir` nothing is shared and the inliner takes bodies
+  with at most 1024 bytes of places into one function.
 - An instruction of the client's own (an LIR `external`) is `opaque`
   unless the client names what it does (`Client.external`): a clearing
   of N bytes becomes `memzero`, which the passes over objects take
@@ -221,8 +229,11 @@ comparison after every pass.
 programs (`tools/fx/random_program.py SEED [SIZE]`: small structs by
 value, bit-fields, floats, 128 bits, narrow types, volatile, atomics,
 `setjmp`, irreducible loops, varargs) and compares what they print from
-`MLX_FX=0`, 1 and 2, from a program of which one half went each way, and
-from `g++ -O0` where one is installed. A test program that a fault of fx
+`MLX_FX=0`, 1 and 2, with every body inlined that can be, from a program
+of which one half went each way, and from `g++ -O0` where one is
+installed; `random_arith.py` (values at their edges) and
+`random_memory.py` (accesses that meet) make as many C programs of small
+functions. A test program that a fault of fx
 came down to is `compiler/cc/tests/fx*.c`.
 
 ## The register allocation
