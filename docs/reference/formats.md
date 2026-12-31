@@ -221,9 +221,9 @@ exhausted arena does.
 With and without `--stack-arena`, an export that needs no arena makes none
 and leaves `r14` and `r15` alone: one that neither itself nor in the
 functions it calls builds a value in the arena, calls through a pointer or
-holds an `@asm` that takes the two registers or may call something (it
-writes every register a call loses). Another export it calls makes its
-own. `strlen`, `floor` or `pthread_getspecific` are then their own
+holds an `@asm` that takes the two registers, may call something (it
+writes every register a call loses) or does not come back. Another export
+it calls makes its own. `strlen`, `floor` or `pthread_getspecific` are then their own
 instructions and a frame. `compiler/selfhost/backend/x86_64/codegen/own_arena.mlx`
 decides it, and what it does not know takes an arena; `tests/run_foreign.sh`
 holds it to `tests/support/plugin_own_arena.mlx` (what `--report=frames`

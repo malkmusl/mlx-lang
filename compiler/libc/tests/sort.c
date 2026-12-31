@@ -3,9 +3,10 @@
 // of few values, and off their alignment. The result is in order, stable
 // (qsort says so of glibc's too), a permutation of what was there, and nothing
 // beside the array is touched. A comparison that contradicts itself must
-// neither hang nor leave the array; one may sort in turn; and without memory
-// it still sorts.
+// neither hang nor leave the array; one may sort in turn; what it is given is
+// aligned as the array is; and without memory it still sorts, errno untouched.
 #define _GNU_SOURCE
+#include <errno.h>
 #include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -23,6 +24,9 @@ extern size_t mlxlibc_version(void) __attribute__((weak));
 // An element: its key in the first byte (or two), its place in the rest.
 static size_t keyBytes = 1;
 static int order(const void *a, const void *b) { calls++; return memcmp(a, b, keyBytes); }
+// (Of elements an instruction for aligned ones may read: __m128, __int128.)
+static size_t alignment;
+static int alignedOrder(const void *a, const void *b) { if (((uintptr_t)a | (uintptr_t)b) & (alignment - 1)) calls++; return memcmp(a, b, 1); }
 static char token;
 static int orderWith(const void *a, const void *b, void *argument) { calls++; if (argument != &token) abort(); return -memcmp(a, b, keyBytes); }
 static int nonsense(const void *a, const void *b) { (void)a; (void)b; calls++; return (int)(next() % 3) - 1; }
@@ -92,6 +96,15 @@ int main(void) {
     for (int i = 0; i < 50; i++) t[i] = (int)(next() % 100);
     qsort(t, 50, sizeof *t, nested);
     for (int i = 1; i < 50; i++) CHECK(t[i - 1] <= t[i], "a sort whose comparison sorts\n");
+    // An element is where its type may be, in the room as in the array.
+    for (size_t size = 16; size <= 128; size *= 2) for (size_t count = 2; count < 400; count += 1 + count / 3) {
+        unsigned char *a = aligned_alloc(128, (count * size + 127) & ~(size_t)127);
+        for (size_t i = 0; i < count * size; i++) a[i] = (unsigned char)next();
+        alignment = size; calls = 0;
+        qsort(a, count, size, alignedOrder);
+        CHECK(calls == 0, "%zu elements of %zu bytes: %d comparisons of one off its alignment\n", count, size, calls);
+        free(a);
+    }
     // The answers furthest from 0 are answers too.
     int u[64];
     for (int i = 0; i < 64; i++) u[i] = (int)(next() % 100);
@@ -118,14 +131,19 @@ int main(void) {
         getrlimit(RLIMIT_AS, &limit);
         struct rlimit tight = { 1 << 20, limit.rlim_max };
         size_t part = 300000;
-        void *hold[4096]; int held = 0;
+        static void *hold[60000]; int held = 0;
         setrlimit(RLIMIT_AS, &tight);
-        while (held < 4096 && (hold[held] = malloc(part * 2))) held++;
+        for (size_t size = part * 2; size >= 1024; size -= size / 16) while (held < 60000 && (hold[held] = malloc(size))) held++;
+        errno = 77;
         qsort(large, part, sizeof *large, ints);
+        int then = errno, bad = 0;
+        // (Of a few hundred elements, in the rest of it: every start of a heap.)
+        for (size_t count = 520; count < 1020; count++) qsort(large + part + (count - 520) * 1024, count, sizeof *large, ints);
         setrlimit(RLIMIT_AS, &limit);
         while (held > 0) free(hold[--held]);
-        int bad = 0;
+        CHECK(then == 77, "without memory: errno is %d\n", then);
         for (size_t i = 1; i < part; i++) bad |= large[i - 1] > large[i];
+        for (size_t count = 520; count < 1020; count++) for (size_t i = 1; i < count; i++) bad |= large[part + (count - 520) * 1024 + i - 1] > large[part + (count - 520) * 1024 + i];
         CHECK(!bad, "without memory: not in order\n");
         free(large);
     }
