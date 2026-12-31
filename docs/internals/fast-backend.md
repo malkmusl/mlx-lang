@@ -382,6 +382,13 @@ operand when the second is a NaN). Everything is plain x86-64.
   intrinsics as fixed instruction bytes over addresses. `vasm.mlx` reads
   those bytes back into `vop`s over loads and stores (`Client.external`
   answers `X_CODE`); a sequence it does not know stays opaque.
+- **Whole copies.** With `MLX_FX` mlx-cc copies and assigns an object
+  of a trivially copyable class by its bytes, constructors or not
+  (`cpp.mlx`, `copiedWhole`: the members fill it, none is `const`,
+  `volatile`, a reference or a bit-field), and a copy of bytes reads
+  sixteen before it writes them (`ir.mlx`, `copyBytes`): field by field
+  the source might overlap the target for all anybody after the front
+  end knows, and no row could be made of the copy.
 - `passes/floats.mlx`: a choice between two floats by their own compare
   (a phi, a select of the bits, `(a & m) | (b & ~m)`, a load through the
   address `std::min` chose) becomes `fmin` or `fmax`. `<=` and `>=` stay
