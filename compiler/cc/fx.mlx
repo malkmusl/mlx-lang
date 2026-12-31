@@ -1,0 +1,171 @@
+// mlx-cc's side of the fast back end (compiler/selfhost/backend/fx,
+// docs/internals/fast-backend.md): the callbacks the back end asks the
+// front end through, the switches (MLX_FX*), and the seam genFunction
+// calls with a function's LIR before the old back end takes it.
+//
+// MLX_FX=0 (the default) leaves everything as it was: nothing here runs.
+// With MLX_FX=1 or 2 a function's LIR is imported, the passes run, and
+// the result is written back as LIR for the old back end
+// (MLX_FX_BACKEND=lir, the first way through); a function the importer
+// or the exporter refuses goes the old way untouched, counted by reason.
+const base = @import("./base.mlx")
+const cir = @import("./ir.mlx")
+const irgen = @import("./irgen.mlx")
+const heap = @import("std.heap")
+const lir = @import("../../compiler/selfhost/ir/lir.mlx")
+const type_store = @import("../../compiler/selfhost/sema/types/store.mlx")
+const fir = @import("../../compiler/selfhost/backend/fx/ir.mlx")
+const client = @import("../../compiler/selfhost/backend/fx/client.mlx")
+const driver = @import("../../compiler/selfhost/backend/fx/driver.mlx")
+const fxtypes = @import("../../compiler/selfhost/backend/fx/types.mlx")
+
+// The switches (main.mlx sets them from the environment).
+pub var level: u8 = 0 // (per run)
+pub var verify: u8 = 1 // (per run)
+pub var selfcheck: u32 = 0 // (per run)
+pub var stats: bool = false // (per run)
+pub var backendLir: bool = true // (per run)
+pub var simpleAllocator: bool = false // (per run)
+pub var check: bool = false // (per run)
+pub var limit: u64 = 0xFFFFFFFFFFFFFFFF // (per run)
+pub var fuel: u64 = 0xFFFFFFFFFFFFFFFF // (per run)
+pub var maxNodes: u32 = 400000 // (per run)
+pub var passesPointer: usize = 0 // (per run)
+pub var passesLength: usize = 0 // (per run)
+pub var onlyPointer: usize = 0 // (per run)
+pub var onlyLength: usize = 0 // (per run)
+pub var dumpPointer: usize = 0 // (per run)
+pub var dumpLength: usize = 0 // (per run)
+
+var session: fir.Session = undefined // (per run)
+var ready: bool = false // (per run)
+
+fn typeInfo(context: *anyopaque, type_id: usize, out: *client.TypeInfo) -> void {
+    fxtypes.info(cir.store(), type_id, out)
+}
+
+fn typeOf(context: *anyopaque, kind: u8) -> usize {
+    if kind == client.TK_U64 { return cir.tU64 }
+    if kind == client.TK_F32 { return cir.tF32 }
+    if kind == client.TK_F64 { return cir.tF64 }
+    if kind == client.TK_BOOL { return cir.tBool }
+    return cir.tI64
+}
+
+// An `external` of mlx-cc's LIR: the kind in the word's low byte.
+fn external(context: *anyopaque, word: usize, operands: usize, out: *client.ExternalInfo) -> void {
+    const kind = word & 255
+    out.*.payload = word >> 8
+    out.*.refused = false
+    if kind == irgen.EXT_GLOBAL {
+        out.*.kind = client.X_GLOBAL
+        return
+    }
+    out.*.kind = client.X_OPAQUE
+    // An asm block reads registers and the frame by its own text: the
+    // function stays with the old back end.
+    if kind == irgen.EXT_ASM || kind == irgen.EXT_ASM_CODE || kind == irgen.EXT_ASM_FIXED { out.*.refused = true }
+}
+
+fn summary(context: *anyopaque, sym_client: usize, out: *client.Summary) -> u8 { return client.SUMMARY_NONE }
+fn resolve(context: *anyopaque, sym_client: usize, out: *client.GlobalRef) -> void {}
+fn constantBytes(context: *anyopaque, sym_client: usize, offset: usize, bytes: usize, out: [*]u8) -> bool { return false }
+fn emitOpaque(context: *anyopaque, word: usize) -> void {}
+fn opaqueBound(context: *anyopaque, word: usize) -> usize { return 64 }
+fn lineMarks(context: *anyopaque, marks: [*]const client.LineMark, count: usize) -> void {}
+
+fn begin() -> void {
+    var config = client.defaults()
+    config.level = level
+    config.verify = verify
+    config.selfcheck = selfcheck
+    config.check = check
+    config.limit = limit
+    config.fuel = fuel
+    config.maxNodes = maxNodes
+    config.stats = stats
+    config.backend = if backendLir { client.BACKEND_LIR } else { client.BACKEND_X86 }
+    config.allocator = if simpleAllocator { 1 } else { 0 }
+    unsafe {
+        config.only = @ptrFromInt([*]const u8, onlyPointer)
+        config.dump = @ptrFromInt([*]const u8, dumpPointer)
+        config.dumpPass = @ptrFromInt([*]const u8, dumpPointer)
+    }
+    config.onlyLength = onlyLength
+    // MLX_FX_DUMP=TEXT[:PASS]
+    var split = dumpLength
+    var at: usize = 0
+    while at < dumpLength {
+        if base.bytes(dumpPointer, dumpLength)[at] == 58 { split = at }
+        at += 1
+    }
+    config.dumpLength = split
+    config.dumpPassLength = 0
+    if split < dumpLength {
+        unsafe { config.dumpPass = @ptrFromInt([*]const u8, dumpPointer + split + 1) }
+        config.dumpPassLength = dumpLength - split - 1
+    }
+    if passesLength != 0 {
+        var passes: [*]const u8 = undefined
+        unsafe { passes = @ptrFromInt([*]const u8, passesPointer) }
+        if !driver.parsePasses(passes, passesLength, &config.passMask) { base.fatal("MLX_FX_PASSES names a pass the fast back end does not have") }
+    }
+    var c: client.Client = undefined
+    unsafe { c.context = @ptrCast(*anyopaque, &ready) }
+    c.typeInfo = typeInfo
+    c.typeOf = typeOf
+    c.external = external
+    c.summary = summary
+    c.resolve = resolve
+    c.constantBytes = constantBytes
+    c.emitOpaque = emitOpaque
+    c.opaqueBound = opaqueBound
+    c.lineMarks = lineMarks
+    fir.initSession(&session, heap.allocator(), config, c, driver.ST_COUNT)
+    ready = true
+}
+
+fn flush() -> void {
+    if session.logLength != 0 {
+        base.say(base.bytes(@intFromPtr(session.log), session.logLength))
+        session.logLength = 0
+    }
+}
+
+// The function whose LIR is `program` (its label first) through the
+// fast back end. True: `program` now holds what the passes made of it
+// and block_count the bound of its labels. False: `program` is as it
+// was (the old way).
+pub fn compile(program: *lir.Lir, block_count: *usize) -> bool {
+    if level == 0 { return false }
+    if !ready { begin() }
+    var input: client.FunctionInput = undefined
+    input.lir = program
+    input.first = 0
+    input.end = lir.instCount(program)
+    input.symClientCount = 0
+    input.hintCount = 0
+    input.client = 0
+    input.flags = 0
+    unsafe {
+        input.symClients = @ptrFromInt([*]const usize, @intFromPtr(&ready))
+        input.hints = @ptrFromInt([*]const client.FrameHint, @intFromPtr(&ready))
+    }
+    const status = driver.compile(&session, &input, block_count, true)
+    flush()
+    if status == driver.FATAL {
+        base.say("mlx-cc: fx: ")
+        base.say(base.bytes(@intFromPtr(session.message.bytes), session.message.length))
+        base.say("\n")
+        base.exit(1)
+    }
+    fir.trim(&session)
+    return status == driver.TAKEN
+}
+
+// MLX_FX_STATS / MLX_CC_STATS: what was taken and what was refused.
+pub fn showStats() -> void {
+    if !ready || !(stats || base.stats) { return }
+    driver.report(&session)
+    flush()
+}

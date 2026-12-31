@@ -1,0 +1,440 @@
+// Promotion of the frame's slots to values (mem2reg). An object is
+// promoted when every use of its address is the base of a load or a
+// store of the whole of one value: no index, no offset, one width and
+// one type throughout (a narrow integer may be loaded signed here and
+// unsigned there: each load extends what was stored its own way). Such
+// an object's loads become the value last stored on the way, phis where
+// ways meet; a read no store reaches is 0.
+//
+// The construction makes phis on demand (Braun, Buchwald and others,
+// CC 2013) but never meets an unfinished block: the stores of every
+// block are recorded first, so a block's value at its end is known
+// before any phi asks. Cost: the loads, the stores and the pairs
+// (block, object) a value is carried through. No dominance frontiers.
+const ir = @import("./ir.mlx")
+const ops = @import("./ops.mlx")
+const cfg = @import("./cfg.mlx")
+const uses = @import("./uses.mlx")
+const clean = @import("./passes/clean.mlx")
+
+const NONE32: u32 = 0xFFFFFFFF
+
+const Table = struct {
+    keys: [*]u64
+    values: [*]u32
+    capacity: usize
+    count: usize
+}
+
+const Promo = struct {
+    f: *ir.Func
+    // Per object: its variable's type (0: not promoted) and its zero.
+    types: [*]u8
+    bytes: [*]u8
+    zeros: [*]u32
+    // (block, object) -> the value last stored in the block.
+    stores: Table
+    // (block, object) -> the value at the block's entry.
+    entries: Table
+    // The phis to fill: (phi, block, object) triples.
+    pending: [*]u32
+    pendingCount: usize
+    pendingCap: usize
+    made: [*]u32
+    madeCount: usize
+    madeCap: usize
+    path: [*]u32
+}
+
+fn tableInit(s: *ir.Session, t: *Table, capacity: usize) -> void {
+    var size: usize = 64
+    while size < capacity * 2 { size *= 2 }
+    unsafe {
+        t.*.keys = @ptrCast([*]u64, ir.alloc(s, size * 8, 8))
+        t.*.values = @ptrCast([*]u32, ir.alloc(s, size * 4, 4))
+    }
+    t.*.capacity = size
+    t.*.count = 0
+}
+
+fn slotOf(t: *Table, key: u64) -> usize {
+    var at = @intCast(usize, (key *% 0x9E3779B97F4A7C15) >> 24) & (t.*.capacity - 1)
+    while t.*.keys[at] != 0 && t.*.keys[at] != key { at = (at + 1) & (t.*.capacity - 1) }
+    return at
+}
+
+fn find(t: *Table, block: u32, object: u32) -> u32 {
+    const key = ((@intCast(u64, block) << 32) | @intCast(u64, object)) + 1
+    const at = slotOf(t, key)
+    if t.*.keys[at] == 0 { return NONE32 }
+    return t.*.values[at]
+}
+
+fn set(s: *ir.Session, t: *Table, block: u32, object: u32, value: u32) -> void {
+    const key = ((@intCast(u64, block) << 32) | @intCast(u64, object)) + 1
+    var at = slotOf(t, key)
+    if t.*.keys[at] == 0 {
+        if (t.*.count + 1) * 2 > t.*.capacity {
+            const old_keys = t.*.keys
+            const old_values = t.*.values
+            const old_capacity = t.*.capacity
+            tableInit(s, t, old_capacity)
+            var k: usize = 0
+            while k < old_capacity {
+                if old_keys[k] != 0 {
+                    const to = slotOf(t, old_keys[k])
+                    t.*.keys[to] = old_keys[k]
+                    t.*.values[to] = old_values[k]
+                    t.*.count += 1
+                }
+                k += 1
+            }
+            at = slotOf(t, key)
+        }
+        t.*.keys[at] = key
+        t.*.count += 1
+    }
+    t.*.values[at] = value
+}
+
+fn push(s: *ir.Session, list: *[*]u32, count: *usize, capacity: *usize, value: u32) -> void {
+    if count.* == capacity.* {
+        const larger = capacity.* * 2
+        unsafe { list.* = @ptrCast([*]u32, ir.grow(s, @ptrCast([*]u8, list.*), capacity.* * 4, larger * 4, 4)) }
+        capacity.* = larger
+    }
+    list.*[count.*] = value
+    count.* += 1
+}
+
+fn zero(p: *Promo, object: u32) -> u32 {
+    if p.*.zeros[object] == NONE32 {
+        const f = p.*.f
+        p.*.zeros[object] = ir.constant(f, f.*.entry, f.*.blocks[f.*.entry].first, p.*.types[object], 0)
+    }
+    return p.*.zeros[object]
+}
+
+// The object's value where block b begins.
+fn entryValue(p: *Promo, b: u32, object: u32) -> u32 {
+    const f = p.*.f
+    const s = f.*.session
+    var depth: usize = 0
+    var at = b
+    var result: u32 = NONE32
+    while true {
+        const known = find(&p.*.entries, at, object)
+        if known != NONE32 {
+            result = known
+            break
+        }
+        const count = f.*.blocks[at].predCount
+        if count == 0 {
+            result = zero(p, object)
+            set(s, &p.*.entries, at, object, result)
+            break
+        }
+        if count >= 2 {
+            result = ir.addPhi(f, at, p.*.types[object])
+            set(s, &p.*.entries, at, object, result)
+            push(s, &p.*.pending, &p.*.pendingCount, &p.*.pendingCap, result)
+            push(s, &p.*.pending, &p.*.pendingCount, &p.*.pendingCap, at)
+            push(s, &p.*.pending, &p.*.pendingCount, &p.*.pendingCap, object)
+            push(s, &p.*.made, &p.*.madeCount, &p.*.madeCap, result)
+            break
+        }
+        p.*.path[depth] = at
+        depth += 1
+        const from = ir.predBlock(f, at, 0)
+        const stored = find(&p.*.stores, from, object)
+        if stored != NONE32 {
+            result = stored
+            break
+        }
+        at = from
+        // (A ring of blocks with one way in each is not reached from the
+        // entry; clean took those.)
+        if depth > @intCast(usize, f.*.blockCount) {
+            result = zero(p, object)
+            break
+        }
+    }
+    while depth > 0 {
+        depth -= 1
+        set(s, &p.*.entries, p.*.path[depth], object, result)
+    }
+    return result
+}
+
+fn exitValue(p: *Promo, b: u32, object: u32) -> u32 {
+    const stored = find(&p.*.stores, b, object)
+    if stored != NONE32 { return stored }
+    return entryValue(p, b, object)
+}
+
+// The stored word as a load of `bytes` bytes reads it.
+fn narrowed(f: *ir.Func, before: u32, value: u32, m: *ir.Mem) -> u32 {
+    const signed = m.*.flags & ir.M_SIGNED != 0
+    var op: u16 = 0
+    if m.*.bytes == 1 { op = if signed { ops.SEXT8 } else { ops.ZEXT8 } }
+    if m.*.bytes == 2 { op = if signed { ops.SEXT16 } else { ops.ZEXT16 } }
+    if m.*.bytes == 4 { op = if signed { ops.SEXT32 } else { ops.ZEXT32 } }
+    if op == 0 { return value }
+    return ir.add(f, f.*.nodes[before].block, before, op, ops.T_I64, value, NONE32, NONE32)
+}
+
+// Which objects can be promoted: types[o] != 0.
+fn choose(p: *Promo) -> u32 {
+    const f = p.*.f
+    const u = uses.build(f)
+    var o: u32 = 0
+    while o < f.*.objectCount {
+        p.*.types[o] = 0
+        p.*.bytes[o] = 0
+        p.*.zeros[o] = NONE32
+        o += 1
+    }
+    // 255: refused.
+    var b: u32 = 0
+    while b < f.*.blockCount {
+        if f.*.blocks[b].flags & ir.B_DEAD == 0 {
+            var at = f.*.blocks[b].first
+            while at != NONE32 {
+                const n = &f.*.nodes[at]
+                if n.*.op == ops.OADDR {
+                    const object = n.*.a
+                    var good = n.*.b == 0 && f.*.objects[object].flags & (ir.O_PINNED | ir.O_INCOMING | ir.O_DEAD) == 0
+                    const count = uses.count(u, at)
+                    var k: u32 = 0
+                    while good && k < count {
+                        const user = &f.*.nodes[uses.at(u, at, k)]
+                        var ty: u8 = 0
+                        if user.*.op == ops.LOAD && user.*.b == NONE32 {
+                            ty = user.*.ty
+                        } else if user.*.op == ops.STORE && user.*.b == NONE32 && ir.resolve(f, user.*.c) != at {
+                            ty = f.*.nodes[ir.resolve(f, user.*.c)].ty
+                        } else {
+                            good = false
+                        }
+                        if good {
+                            const m = &f.*.mems[user.*.aux]
+                            if m.*.disp != 0 || @intCast(u32, m.*.bytes) > f.*.objects[object].bytes || (ty != ops.T_I64 && ty != ops.T_F32 && ty != ops.T_F64) {
+                                good = false
+                            } else if p.*.types[object] == 0 {
+                                p.*.types[object] = ty
+                                p.*.bytes[object] = m.*.bytes
+                            } else if p.*.types[object] != ty || p.*.bytes[object] != m.*.bytes {
+                                good = false
+                            }
+                        }
+                        k += 1
+                    }
+                    if !good { p.*.types[object] = 255 }
+                }
+                at = n.*.next
+            }
+        }
+        b += 1
+    }
+    var chosen: u32 = 0
+    o = 0
+    while o < f.*.objectCount {
+        if p.*.types[o] == 255 { p.*.types[o] = 0 }
+        if p.*.types[o] != 0 { chosen += 1 }
+        o += 1
+    }
+    return chosen
+}
+
+// The promotable objects' loads and stores become values. How many
+// objects were promoted.
+pub fn promote(f: *ir.Func) -> u32 {
+    const s = f.*.session
+    if f.*.objectCount == 0 { return 0 }
+    const m = ir.mark(s)
+    var promo: Promo = undefined
+    const p = &promo
+    p.*.f = f
+    unsafe {
+        p.*.types = ir.alloc(s, @intCast(usize, f.*.objectCount) + 1, 1)
+        p.*.bytes = ir.alloc(s, @intCast(usize, f.*.objectCount) + 1, 1)
+        p.*.zeros = @ptrCast([*]u32, ir.alloc(s, (@intCast(usize, f.*.objectCount) + 1) * 4, 4))
+    }
+    const chosen = choose(p)
+    if chosen == 0 {
+        ir.release(s, m)
+        return 0
+    }
+    // The memory of the nodes made from here on has to stay: the tables
+    // are taken first, then nothing is released (the caller's mark is).
+    unsafe {
+        p.*.path = @ptrCast([*]u32, ir.alloc(s, (@intCast(usize, f.*.blockCount) + 2) * 4, 4))
+        p.*.pending = @ptrCast([*]u32, ir.alloc(s, 96 * 4, 4))
+        p.*.made = @ptrCast([*]u32, ir.alloc(s, 32 * 4, 4))
+    }
+    p.*.pendingCount = 0
+    p.*.pendingCap = 96
+    p.*.madeCount = 0
+    p.*.madeCap = 32
+    tableInit(s, &p.*.stores, 64)
+    tableInit(s, &p.*.entries, 64)
+    // The last store of every block.
+    var b: u32 = 0
+    while b < f.*.blockCount {
+        if f.*.blocks[b].flags & ir.B_DEAD == 0 {
+            var at = f.*.blocks[b].first
+            while at != NONE32 {
+                const n = &f.*.nodes[at]
+                if n.*.op == ops.STORE {
+                    const base = &f.*.nodes[ir.resolve(f, n.*.a)]
+                    if base.*.op == ops.OADDR && p.*.types[base.*.a] != 0 { set(s, &p.*.stores, b, base.*.a, n.*.c) }
+                }
+                at = n.*.next
+            }
+        }
+        b += 1
+    }
+    // The loads, block by block: the value last stored in the block
+    // before them, else the block's entry value.
+    var stamps: [*]u32 = undefined
+    var current: [*]u32 = undefined
+    unsafe {
+        stamps = @ptrCast([*]u32, ir.alloc(s, (@intCast(usize, f.*.objectCount) + 1) * 4, 4))
+        current = @ptrCast([*]u32, ir.alloc(s, (@intCast(usize, f.*.objectCount) + 1) * 4, 4))
+    }
+    b = 0
+    while b < f.*.blockCount {
+        if f.*.blocks[b].flags & ir.B_DEAD == 0 {
+            var at = f.*.blocks[b].first
+            while at != NONE32 {
+                const next = f.*.nodes[at].next
+                const n = &f.*.nodes[at]
+                if n.*.op == ops.LOAD || n.*.op == ops.STORE {
+                    const base = &f.*.nodes[ir.resolve(f, n.*.a)]
+                    if base.*.op == ops.OADDR && p.*.types[base.*.a] != 0 {
+                        const object = base.*.a
+                        if n.*.op == ops.STORE {
+                            current[object] = n.*.c
+                            stamps[object] = b + 1
+                            ir.unlink(f, at)
+                        } else {
+                            var value: u32 = NONE32
+                            if stamps[object] == b + 1 { value = current[object] } else { value = entryValue(p, b, object) }
+                            current[object] = value
+                            stamps[object] = b + 1
+                            value = ir.resolve(f, value)
+                            if n.*.ty == ops.T_I64 { value = narrowed(f, at, value, &f.*.mems[n.*.aux]) }
+                            ir.unlink(f, at)
+                            ir.forward(f, at, value)
+                        }
+                    }
+                } else if (n.*.op == ops.OBJLIVE || n.*.op == ops.OBJDEAD) && p.*.types[n.*.a] != 0 {
+                    ir.unlink(f, at)
+                }
+                at = next
+            }
+        }
+        b += 1
+    }
+    // The phis' operands (more phis may be asked for on the way).
+    var done: usize = 0
+    while done < p.*.pendingCount {
+        const phi = p.*.pending[done]
+        const at = p.*.pending[done + 1]
+        const object = p.*.pending[done + 2]
+        done += 3
+        var k: u32 = 0
+        while k < f.*.blocks[at].predCount {
+            const value = exitValue(p, ir.predBlock(f, at, k), object)
+            ir.setPhiArg(f, phi, k, value)
+            k += 1
+        }
+    }
+    // A phi of one value (and itself) is that value.
+    var rounds: u32 = 0
+    var changed = true
+    while changed && rounds < 64 {
+        changed = false
+        rounds += 1
+        var k: usize = 0
+        while k < p.*.madeCount {
+            const phi = p.*.made[k]
+            if f.*.nodes[phi].op == ops.PHI && f.*.nodes[phi].block != NONE32 {
+                const at = f.*.nodes[phi].block
+                var only: u32 = NONE32
+                var several = false
+                var e: u32 = 0
+                while e < f.*.blocks[at].predCount {
+                    const value = ir.resolve(f, ir.phiArg(f, phi, e))
+                    if value != phi {
+                        if only == NONE32 { only = value } else if only != value { several = true }
+                    }
+                    e += 1
+                }
+                if !several {
+                    // (Only itself: a loop nothing enters with a value.)
+                    if only == NONE32 { only = ir.constant(f, f.*.entry, f.*.blocks[f.*.entry].first, f.*.nodes[phi].ty, 0) }
+                    ir.unlink(f, phi)
+                    ir.forward(f, phi, only)
+                    changed = true
+                }
+            }
+            k += 1
+        }
+    }
+    // The addresses nothing reads any more, and the objects.
+    b = 0
+    while b < f.*.blockCount {
+        if f.*.blocks[b].flags & ir.B_DEAD == 0 {
+            var at = f.*.blocks[b].first
+            while at != NONE32 {
+                const next = f.*.nodes[at].next
+                if f.*.nodes[at].op == ops.OADDR && p.*.types[f.*.nodes[at].a] != 0 { ir.unlink(f, at) }
+                at = next
+            }
+        }
+        b += 1
+    }
+    var o: u32 = 0
+    while o < f.*.objectCount {
+        if p.*.types[o] != 0 { f.*.objects[o].flags |= ir.O_DEAD }
+        o += 1
+    }
+    ir.sweep(f)
+    f.*.valid &= ~ir.A_USES
+    return chosen
+}
+
+// Which objects' addresses leave the loads and stores of their own
+// bytes (O_ESCAPES), and the alias class of every access. The
+// foundation's form says the safe thing: every object whose address is
+// used by anything but the base of a load or store escapes, every
+// access is of the world's class. Lane 1 makes it exact.
+pub fn escapes(f: *ir.Func) -> void {
+    const s = f.*.session
+    const m = ir.mark(s)
+    const u = uses.build(f)
+    var b: u32 = 0
+    while b < f.*.blockCount {
+        if f.*.blocks[b].flags & ir.B_DEAD == 0 {
+            var at = f.*.blocks[b].first
+            while at != NONE32 {
+                const n = &f.*.nodes[at]
+                if n.*.op == ops.OADDR {
+                    const count = uses.count(u, at)
+                    var k: u32 = 0
+                    while k < count {
+                        const user = &f.*.nodes[uses.at(u, at, k)]
+                        const plain = (user.*.op == ops.LOAD && ir.resolve(f, user.*.a) == at) || (user.*.op == ops.STORE && ir.resolve(f, user.*.a) == at && ir.resolve(f, user.*.c) != at && (user.*.b == NONE32 || ir.resolve(f, user.*.b) != at))
+                        if !plain { f.*.objects[n.*.a].flags |= ir.O_ESCAPES }
+                        k += 1
+                    }
+                }
+                at = n.*.next
+            }
+        }
+        b += 1
+    }
+    ir.release(s, m)
+    f.*.valid &= ~ir.A_USES
+}

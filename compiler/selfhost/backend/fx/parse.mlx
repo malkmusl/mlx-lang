@@ -1,0 +1,877 @@
+// Reads the text form of the fast back end's IR (dump.mlx writes it):
+// the tests' and the tool's way in. A value keeps the number the text
+// gives it (vN is node N) and a block its number, so a dump of what was
+// read is the text again. A fault in the text stops the reading with a
+// message (Parser.failed, the session's message: line and what was
+// expected).
+const ir = @import("./ir.mlx")
+const ops = @import("./ops.mlx")
+const cfg = @import("./cfg.mlx")
+const dump = @import("./dump.mlx")
+
+const NONE32: u32 = 0xFFFFFFFF
+
+pub const Parser = struct {
+    s: *ir.Session
+    text: [*]const u8
+    length: usize
+    at: usize
+    line: u32
+    failed: bool
+    f: *ir.Func
+    // Which nodes and blocks the text has defined so far.
+    defined: [*]u8
+    blockDefined: [*]u8
+    current: u32
+}
+
+pub fn init(p: *Parser, s: *ir.Session, text: [*]const u8, length: usize) -> void {
+    p.*.s = s
+    p.*.text = text
+    p.*.length = length
+    p.*.at = 0
+    p.*.line = 1
+    p.*.failed = false
+    p.*.current = NONE32
+}
+
+fn fail(p: *Parser, what: []const u8) -> void {
+    if p.*.failed { return }
+    p.*.failed = true
+    ir.say(p.*.s, "line ")
+    ir.putNumber(p.*.s, &p.*.s.*.message, @intCast(u64, p.*.line))
+    ir.put(p.*.s, &p.*.s.*.message, ": ")
+    ir.put(p.*.s, &p.*.s.*.message, what)
+}
+
+fn peek(p: *Parser) -> u8 {
+    if p.*.at >= p.*.length { return 0 }
+    return p.*.text[p.*.at]
+}
+
+fn spaces(p: *Parser) -> void {
+    while p.*.at < p.*.length && (p.*.text[p.*.at] == 32 || p.*.text[p.*.at] == 9 || p.*.text[p.*.at] == 13) { p.*.at += 1 }
+}
+
+// To the start of the next line.
+fn endLine(p: *Parser) -> void {
+    while p.*.at < p.*.length && p.*.text[p.*.at] != 10 { p.*.at += 1 }
+    if p.*.at < p.*.length {
+        p.*.at += 1
+        p.*.line += 1
+    }
+}
+
+fn eat(p: *Parser, byte: u8) -> bool {
+    spaces(p)
+    if peek(p) == byte {
+        p.*.at += 1
+        return true
+    }
+    return false
+}
+
+fn expect(p: *Parser, byte: u8, what: []const u8) -> void {
+    if !eat(p, byte) { fail(p, what) }
+}
+
+fn isWordByte(byte: u8) -> bool {
+    return (byte >= 97 && byte <= 122) || (byte >= 65 && byte <= 90) || (byte >= 48 && byte <= 57) || byte == 95
+}
+
+// A word of letters, digits and _: its start and length.
+fn word(p: *Parser) -> (usize, usize) {
+    spaces(p)
+    const start = p.*.at
+    while p.*.at < p.*.length && isWordByte(p.*.text[p.*.at]) { p.*.at += 1 }
+    return -> (start, p.*.at - start)
+}
+
+fn same(p: *Parser, start: usize, length: usize, text: []const u8) -> bool {
+    if length != text.length { return false }
+    var at: usize = 0
+    while at < length {
+        if p.*.text[start + at] != text[at] { return false }
+        at += 1
+    }
+    return true
+}
+
+// The word that follows is `text` (then it is read).
+fn keyword(p: *Parser, text: []const u8) -> bool {
+    spaces(p)
+    const saved = p.*.at
+    const w = word(p)
+    if same(p, w.0, w.1, text) { return true }
+    p.*.at = saved
+    return false
+}
+
+fn number(p: *Parser) -> u64 {
+    spaces(p)
+    var result: u64 = 0
+    var digits: usize = 0
+    if p.*.at + 1 < p.*.length && p.*.text[p.*.at] == 48 && p.*.text[p.*.at + 1] == 120 {
+        p.*.at += 2
+        while p.*.at < p.*.length {
+            const byte = p.*.text[p.*.at]
+            var digit: u64 = 16
+            if byte >= 48 && byte <= 57 { digit = @intCast(u64, byte - 48) }
+            if byte >= 97 && byte <= 102 { digit = @intCast(u64, byte - 87) }
+            if byte >= 65 && byte <= 70 { digit = @intCast(u64, byte - 55) }
+            if digit == 16 { break }
+            result = (result << 4) | digit
+            digits += 1
+            p.*.at += 1
+        }
+    } else {
+        while p.*.at < p.*.length && p.*.text[p.*.at] >= 48 && p.*.text[p.*.at] <= 57 {
+            result = result *% 10 +% @intCast(u64, p.*.text[p.*.at] - 48)
+            digits += 1
+            p.*.at += 1
+        }
+    }
+    if digits == 0 { fail(p, "a number expected") }
+    return result
+}
+
+fn signedNumber(p: *Parser) -> u64 {
+    spaces(p)
+    if peek(p) == 45 {
+        p.*.at += 1
+        return 0 -% number(p)
+    }
+    return number(p)
+}
+
+fn small(p: *Parser) -> u32 {
+    const n = number(p)
+    if n > 0xFFFFFFF {
+        fail(p, "the number is too large")
+        return 0
+    }
+    return @intCast(u32, n)
+}
+
+// vN (or `none`).
+fn valueRef(p: *Parser) -> u32 {
+    spaces(p)
+    if keyword(p, "none") { return NONE32 }
+    if peek(p) != 118 {
+        fail(p, "a value (vN) expected")
+        return NONE32
+    }
+    p.*.at += 1
+    const n = small(p)
+    if n >= p.*.f.*.nodeCount {
+        fail(p, "a value's number is beyond the function's")
+        return NONE32
+    }
+    return n
+}
+
+fn blockRef(p: *Parser) -> u32 {
+    spaces(p)
+    if peek(p) != 98 {
+        fail(p, "a block (bN) expected")
+        return 0
+    }
+    p.*.at += 1
+    const n = small(p)
+    if n >= p.*.f.*.blockCount {
+        fail(p, "a block's number is beyond the function's")
+        return 0
+    }
+    return n
+}
+
+fn objectRef(p: *Parser) -> u32 {
+    spaces(p)
+    if peek(p) != 111 {
+        fail(p, "an object (oN) expected")
+        return 0
+    }
+    p.*.at += 1
+    const n = small(p)
+    if n >= p.*.f.*.objectCount {
+        fail(p, "an object's number is beyond the function's")
+        return 0
+    }
+    return n
+}
+
+// @name or $N: the function's symbol of that name, made when new.
+fn symRef(p: *Parser) -> u32 {
+    spaces(p)
+    const f = p.*.f
+    if peek(p) == 36 {
+        p.*.at += 1
+        const word_value = number(p)
+        var at: u32 = 0
+        while at < f.*.symCount {
+            if f.*.syms[at].kind == ir.SYM_EXTERNAL && f.*.syms[at].client == @intCast(usize, word_value) { return at }
+            at += 1
+        }
+        const made = ir.addSym(f, p.*.text, 0, ir.SYM_EXTERNAL)
+        f.*.syms[made].client = @intCast(usize, word_value)
+        return made
+    }
+    if peek(p) != 64 {
+        fail(p, "a symbol (@name) expected")
+        return 0
+    }
+    p.*.at += 1
+    const start = p.*.at
+    while p.*.at < p.*.length {
+        const byte = p.*.text[p.*.at]
+        if !(isWordByte(byte) || byte == 46 || byte == 36 || byte == 63) { break }
+        p.*.at += 1
+    }
+    const length = p.*.at - start
+    var at: u32 = 0
+    while at < f.*.symCount {
+        if f.*.syms[at].kind == ir.SYM_FUNC && @intCast(usize, f.*.syms[at].length) == length {
+            var equal = true
+            var k: usize = 0
+            while k < length {
+                if f.*.syms[at].name[k] != p.*.text[start + k] { equal = false }
+                k += 1
+            }
+            if equal { return at }
+        }
+        at += 1
+    }
+    var name: [*]const u8 = undefined
+    unsafe { name = @ptrFromInt([*]const u8, @intFromPtr(p.*.text) + start) }
+    return ir.addSym(f, name, @intCast(u32, length), ir.SYM_FUNC)
+}
+
+fn classOf(p: *Parser) -> u8 {
+    if keyword(p, "int") { return 1 }
+    if keyword(p, "float") { return 2 }
+    if keyword(p, "f32") { return 2 }
+    if keyword(p, "f64") { return 2 }
+    if keyword(p, "none") { return 0 }
+    fail(p, "int, float or none expected")
+    return 0
+}
+
+fn typeOf(p: *Parser) -> u8 {
+    const w = word(p)
+    if same(p, w.0, w.1, "i32") { return ops.T_I32 }
+    if same(p, w.0, w.1, "i64") { return ops.T_I64 }
+    if same(p, w.0, w.1, "f32") { return ops.T_F32 }
+    if same(p, w.0, w.1, "f64") { return ops.T_F64 }
+    if same(p, w.0, w.1, "v128") { return ops.T_V128 }
+    if same(p, w.0, w.1, "v256") { return ops.T_V256 }
+    if same(p, w.0, w.1, "tuple") { return ops.T_TUPLE }
+    fail(p, "a type expected")
+    return ops.T_NONE
+}
+
+// ` !w`, ` !c`, ` !oN` (none: the world).
+fn classMark(p: *Parser) -> u32 {
+    if !eat(p, 33) { return ir.CLS_WORLD }
+    if peek(p) == 119 {
+        p.*.at += 1
+        return ir.CLS_WORLD
+    }
+    if peek(p) == 99 {
+        p.*.at += 1
+        return ir.CLS_CONST
+    }
+    return ir.CLS_OBJECT + objectRef(p)
+}
+
+// `.4s` and an atomic's `.5`: a memory record.
+fn memRecord(p: *Parser, atomic: bool) -> u32 {
+    var bytes: u8 = 8
+    var flags: u8 = 0
+    if peek(p) == 46 {
+        p.*.at += 1
+        bytes = @intCast(u8, number(p) & 255)
+        while true {
+            const byte = peek(p)
+            if byte == 115 {
+                flags |= ir.M_SIGNED
+            } else if byte == 97 {
+                flags |= ir.M_ALIGNED16
+            } else if byte == 119 {
+                flags |= ir.M_WEAK
+            } else {
+                break
+            }
+            p.*.at += 1
+        }
+        if atomic && peek(p) == 46 {
+            p.*.at += 1
+            flags |= @intCast(u8, (number(p) & 7) << 4)
+        }
+    }
+    return ir.addMem(p.*.f, 0, 0, bytes, flags, ir.CLS_WORLD)
+}
+
+// `v0 + v8*8 + 16` into the node's a and b and the record.
+fn address(p: *Parser, id: u32, indexed: bool) -> void {
+    const f = p.*.f
+    f.*.nodes[id].a = valueRef(p)
+    f.*.nodes[id].b = NONE32
+    const m = f.*.nodes[id].aux
+    while eat(p, 43) {
+        spaces(p)
+        if peek(p) == 118 {
+            if !indexed { fail(p, "no index here") }
+            f.*.nodes[id].b = valueRef(p)
+            if eat(p, 42) {
+                const scale = number(p)
+                var log: u8 = 0
+                while (@intCast(u64, 1) << @intCast(u6, log)) < scale && log < 3 { log += 1 }
+                f.*.mems[m].scale = log
+            }
+        } else {
+            f.*.mems[m].disp = @bitCast(i32, @intCast(u32, signedNumber(p) & 0xFFFFFFFF))
+        }
+    }
+}
+
+fn opOf(p: *Parser, start: usize, length: usize) -> u16 {
+    var op: u16 = 1
+    while op < ops.OP_COUNT {
+        if same(p, start, length, ops.name(op)) { return op }
+        op += 1
+    }
+    return 0
+}
+
+fn predicate(p: *Parser) -> u8 {
+    const w = word(p)
+    var at: u8 = 0
+    while at < 10 {
+        if same(p, w.0, w.1, ops.predicateName(at)) { return at }
+        at += 1
+    }
+    fail(p, "a compare predicate expected")
+    return 0
+}
+
+fn nodeLine(p: *Parser) -> void {
+    const f = p.*.f
+    if p.*.current == NONE32 {
+        fail(p, "a node outside a block")
+        return
+    }
+    var id: u32 = NONE32
+    var ty: u8 = ops.T_NONE
+    spaces(p)
+    // `vN: ty = `, when a digit and a colon follow the v.
+    if peek(p) == 118 && p.*.at + 1 < p.*.length && p.*.text[p.*.at + 1] >= 48 && p.*.text[p.*.at + 1] <= 57 {
+        id = valueRef(p)
+        expect(p, 58, "':' expected after the value")
+        ty = typeOf(p)
+        expect(p, 61, "'=' expected")
+        if p.*.failed { return }
+        if p.*.defined[id] != 0 {
+            fail(p, "the value is defined twice")
+            return
+        }
+        p.*.defined[id] = 1
+    }
+    const w = word(p)
+    const op = opOf(p, w.0, w.1)
+    if op == 0 {
+        fail(p, "an operation expected")
+        return
+    }
+    if id == NONE32 { id = ir.make(f, op, ty, NONE32, NONE32, NONE32) }
+    const n = &f.*.nodes[id]
+    n.*.op = op
+    n.*.ty = ty
+    n.*.flags = 0
+    n.*.a = NONE32
+    n.*.b = NONE32
+    n.*.c = NONE32
+    n.*.aux = NONE32
+    const info = ir.opInfo(f, op)
+    if op == ops.PARAM {
+        n.*.flags = classOf(p)
+        n.*.a = small(p)
+        n.*.b = f.*.paramCount
+        // (The parameters' list was given its room at the header.)
+        f.*.lists[f.*.params + f.*.paramCount] = id
+        f.*.paramCount += 1
+    } else if op == ops.CONST {
+        const bits = signedNumber(p)
+        n.*.a = @intCast(u32, bits & 0xFFFFFFFF)
+        n.*.b = @intCast(u32, bits >> 32)
+    } else if op == ops.GADDR {
+        n.*.a = symRef(p)
+        n.*.b = 0
+        if eat(p, 43) { n.*.b = @intCast(u32, signedNumber(p) & 0xFFFFFFFF) }
+    } else if op == ops.OADDR {
+        n.*.a = objectRef(p)
+        n.*.b = 0
+        if eat(p, 43) { n.*.b = @intCast(u32, signedNumber(p) & 0xFFFFFFFF) }
+    } else if op == ops.PHI {
+        // The operands are set when the edges are there (finishPhis):
+        // kept as (block, index, value) triples in the lists meanwhile.
+        var count: u32 = 0
+        const saved = p.*.at
+        while eat(p, 91) {
+            count += 1
+            while p.*.at < p.*.length && p.*.text[p.*.at] != 93 && p.*.text[p.*.at] != 10 { p.*.at += 1 }
+            expect(p, 93, "']' expected")
+        }
+        p.*.at = saved
+        const start = ir.list(f, count * 3 + 1)
+        f.*.lists[start] = count
+        var k: u32 = 0
+        while k < count {
+            expect(p, 91, "'[' expected")
+            f.*.lists[start + 1 + k * 3] = blockRef(p)
+            f.*.lists[start + 2 + k * 3] = 0
+            if peek(p) == 46 {
+                p.*.at += 1
+                f.*.lists[start + 2 + k * 3] = small(p)
+            }
+            expect(p, 58, "':' expected")
+            f.*.lists[start + 3 + k * 3] = valueRef(p)
+            expect(p, 93, "']' expected")
+            k += 1
+        }
+        n.*.aux = start
+    } else if op == ops.LOAD || op == ops.ALOAD {
+        n.*.aux = memRecord(p, op == ops.ALOAD)
+        address(p, id, op == ops.LOAD)
+        f.*.mems[n.*.aux].cls = classMark(p)
+    } else if op == ops.STORE || op == ops.ASTORE {
+        n.*.aux = memRecord(p, op == ops.ASTORE)
+        address(p, id, op == ops.STORE)
+        expect(p, 44, "',' expected before the stored value")
+        n.*.c = valueRef(p)
+        f.*.mems[n.*.aux].cls = classMark(p)
+    } else if op == ops.ARMW {
+        n.*.aux = memRecord(p, true)
+        const rw = word(p)
+        var code: u8 = 0
+        while code < 7 && !same(p, rw.0, rw.1, dump.rmwName(code)) { code += 1 }
+        if code == 7 { fail(p, "an atomic operation expected") }
+        n.*.flags = code
+        address(p, id, false)
+        expect(p, 44, "',' expected")
+        n.*.c = valueRef(p)
+        f.*.mems[n.*.aux].cls = classMark(p)
+    } else if op == ops.ACMPXCHG {
+        n.*.aux = memRecord(p, true)
+        address(p, id, false)
+        expect(p, 44, "',' expected")
+        n.*.b = valueRef(p)
+        expect(p, 44, "',' expected")
+        n.*.c = valueRef(p)
+        f.*.mems[n.*.aux].cls = classMark(p)
+    } else if op == ops.MEMCPY {
+        n.*.aux = ir.addMem(f, 0, 0, 8, 0, ir.CLS_WORLD)
+        n.*.a = valueRef(p)
+        expect(p, 44, "',' expected")
+        n.*.b = valueRef(p)
+        expect(p, 44, "',' expected")
+        n.*.c = small(p)
+        f.*.mems[n.*.aux].cls = classMark(p)
+    } else if op == ops.MEMZERO {
+        n.*.aux = ir.addMem(f, 0, 0, 8, 0, ir.CLS_WORLD)
+        n.*.a = valueRef(p)
+        expect(p, 44, "',' expected")
+        n.*.c = small(p)
+        f.*.mems[n.*.aux].cls = classMark(p)
+    } else if op == ops.CALL {
+        spaces(p)
+        var sym: u32 = NONE32
+        var callee: u32 = NONE32
+        if peek(p) == 64 { sym = symRef(p) } else { callee = valueRef(p) }
+        var abi: u8 = 1
+        if keyword(p, "mlx") { abi = 2 } else if !keyword(p, "sysv") { fail(p, "sysv or mlx expected") }
+        expect(p, 40, "'(' expected")
+        var args: [64]u32 = undefined
+        var count: u32 = 0
+        while !p.*.failed && !eat(p, 41) {
+            if count > 0 { expect(p, 44, "',' expected") }
+            if count == 64 {
+                fail(p, "more than 64 arguments")
+                break
+            }
+            args[count] = valueRef(p)
+            count += 1
+        }
+        const call_id = ir.addCall(f, sym, count)
+        var k: u32 = 0
+        while k < count {
+            f.*.lists[f.*.calls[call_id].args + k] = args[k]
+            k += 1
+        }
+        const call = &f.*.calls[call_id]
+        call.*.abi = abi
+        expect(p, 45, "'->' expected")
+        expect(p, 62, "'->' expected")
+        if eat(p, 40) {
+            call.*.ret0 = classOf(p)
+            expect(p, 44, "',' expected")
+            call.*.ret1 = classOf(p)
+            expect(p, 41, "')' expected")
+        } else {
+            call.*.ret0 = classOf(p)
+        }
+        while true {
+            if keyword(p, "variadic") {
+                call.*.flags |= ir.C_VARIADIC_AL
+            } else if keyword(p, "noreturn") {
+                call.*.flags |= ir.C_NORETURN
+            } else if keyword(p, "retslot") {
+                call.*.flags |= ir.C_RETURN_SLOT
+            } else if keyword(p, "cold") {
+                call.*.flags |= ir.C_COLD
+            } else if keyword(p, "noinline") {
+                call.*.flags |= ir.C_NOINLINE
+            } else {
+                break
+            }
+        }
+        // (n may be stale: addCall does not move nodes, but be plain.)
+        f.*.nodes[id].a = callee
+        f.*.nodes[id].aux = call_id
+    } else if op == ops.PROJ {
+        n.*.a = valueRef(p)
+        expect(p, 44, "',' expected")
+        n.*.b = small(p)
+    } else if op == ops.OPAQUE {
+        const client_word = number(p)
+        expect(p, 40, "'(' expected")
+        var args: [16]u32 = undefined
+        var count: u32 = 0
+        while !p.*.failed && !eat(p, 41) {
+            if count > 0 { expect(p, 44, "',' expected") }
+            if count == 16 {
+                fail(p, "more than 16 operands")
+                break
+            }
+            args[count] = valueRef(p)
+            count += 1
+        }
+        const start = ir.list(f, ir.OPAQUE_HEAD + count)
+        f.*.lists[start] = count
+        f.*.lists[start + 1] = @intCast(u32, client_word & 0xFFFFFFFF)
+        f.*.lists[start + 2] = @intCast(u32, client_word >> 32)
+        f.*.lists[start + 3] = NONE32
+        f.*.lists[start + 4] = NONE32
+        f.*.lists[start + 5] = 0
+        f.*.lists[start + 6] = 0
+        var k: u32 = 0
+        while k < count {
+            f.*.lists[start + ir.OPAQUE_HEAD + k] = args[k]
+            k += 1
+        }
+        f.*.nodes[id].aux = start
+        if ty != ops.T_NONE { f.*.nodes[id].flags |= ops.OPQ_RESULT }
+        if keyword(p, "pure") { f.*.nodes[id].flags |= ops.OPQ_PURE }
+    } else if op == ops.BR {
+        n.*.a = blockRef(p)
+    } else if op == ops.BRIF {
+        n.*.a = valueRef(p)
+        expect(p, 44, "',' expected")
+        n.*.b = blockRef(p)
+        expect(p, 44, "',' expected")
+        n.*.c = blockRef(p)
+        if keyword(p, "likely") { n.*.flags = ops.H_LIKELY } else if keyword(p, "unlikely") { n.*.flags = ops.H_UNLIKELY }
+    } else if op == ops.SWITCH {
+        n.*.a = valueRef(p)
+        expect(p, 44, "',' expected")
+        const default_block = blockRef(p)
+        expect(p, 91, "'[' expected")
+        var table: [256]u32 = undefined
+        var count: u32 = 0
+        while !p.*.failed && !eat(p, 93) {
+            if count > 0 { expect(p, 44, "',' expected") }
+            if count == 256 {
+                fail(p, "more than 256 switch entries")
+                break
+            }
+            table[count] = blockRef(p)
+            count += 1
+        }
+        const start = ir.list(f, count + 2)
+        f.*.lists[start] = count
+        f.*.lists[start + 1] = default_block
+        var k: u32 = 0
+        while k < count {
+            f.*.lists[start + 2 + k] = table[k]
+            k += 1
+        }
+        f.*.nodes[id].aux = start
+    } else if op == ops.RET {
+        spaces(p)
+        if peek(p) == 118 {
+            n.*.a = valueRef(p)
+            if eat(p, 44) { n.*.b = valueRef(p) }
+        }
+    } else if op == ops.TRAP || op == ops.FENCE {
+        n.*.a = small(p)
+    } else if op == ops.OBJLIVE || op == ops.OBJDEAD {
+        n.*.a = objectRef(p)
+    } else if op == ops.BARRIER {
+    } else if !ops.exists(info) || op == ops.FWD {
+        fail(p, "the operation has no text form")
+    } else {
+        if peek(p) == 46 {
+            p.*.at += 1
+            if op == ops.ICMP || op == ops.FCMP { n.*.flags = predicate(p) } else { n.*.flags = @intCast(u8, number(p) & 255) }
+        }
+        var first = true
+        if ops.kindA(info) == ops.K_VALUE {
+            n.*.a = valueRef(p)
+            first = false
+        }
+        if ops.kindB(info) == ops.K_VALUE {
+            if !first { expect(p, 44, "',' expected") }
+            n.*.b = valueRef(p)
+            first = false
+        }
+        if ops.kindC(info) == ops.K_VALUE {
+            if !first { expect(p, 44, "',' expected") }
+            n.*.c = valueRef(p)
+        }
+    }
+    ir.insert(f, p.*.current, NONE32, id)
+}
+
+// The largest vN and bN of the function that starts at `from`.
+fn measure(p: *Parser, from: usize) -> (u32, u32) {
+    var values: u32 = 0
+    var blocks: u32 = 0
+    var at = from
+    var depth_done = false
+    while at < p.*.length && !depth_done {
+        const byte = p.*.text[at]
+        if byte == 125 && (at == 0 || p.*.text[at - 1] == 10) { depth_done = true }
+        if (byte == 118 || byte == 98) && at + 1 < p.*.length && p.*.text[at + 1] >= 48 && p.*.text[at + 1] <= 57 && (at == 0 || !isWordByte(p.*.text[at - 1])) {
+            var n: u32 = 0
+            var k = at + 1
+            while k < p.*.length && p.*.text[k] >= 48 && p.*.text[k] <= 57 && n < 0xFFFFFF {
+                n = n * 10 + @intCast(u32, p.*.text[k] - 48)
+                k += 1
+            }
+            if byte == 118 && n + 1 > values { values = n + 1 }
+            if byte == 98 && n + 1 > blocks { blocks = n + 1 }
+        }
+        at += 1
+    }
+    return -> (values, blocks)
+}
+
+// The phis' operands from the triples the text gave, by the edges.
+fn finishPhis(p: *Parser) -> void {
+    const f = p.*.f
+    var b: u32 = 0
+    while b < f.*.blockCount {
+        var at = f.*.blocks[b].first
+        while at != NONE32 && f.*.nodes[at].op == ops.PHI {
+            const n = &f.*.nodes[at]
+            const triples = n.*.aux
+            const count = f.*.lists[triples]
+            const preds = f.*.blocks[b].predCount
+            if count != preds {
+                fail(p, "a phi has not one operand per edge into its block")
+                return
+            }
+            const capacity = if preds < 2 { 2 } else { preds }
+            const start = ir.list(f, capacity)
+            var k: u32 = 0
+            while k < count {
+                const edge = ir.findPred(f, b, f.*.lists[triples + 1 + k * 3], f.*.lists[triples + 2 + k * 3])
+                if edge == NONE32 || f.*.lists[start + edge] != NONE32 {
+                    fail(p, "a phi names an edge its block does not have, or one twice")
+                    return
+                }
+                f.*.lists[start + edge] = f.*.lists[triples + 3 + k * 3]
+                k += 1
+            }
+            f.*.nodes[at].aux = start
+            f.*.nodes[at].b = capacity
+            at = f.*.nodes[at].next
+        }
+        b += 1
+    }
+}
+
+// The next function of the text into out; false at the end of the text
+// or after a fault (Parser.failed).
+pub fn next(p: *Parser, out: **ir.Func) -> bool {
+    const s = p.*.s
+    // To the next `func`.
+    while true {
+        spaces(p)
+        if p.*.at >= p.*.length { return false }
+        if peek(p) == 10 || peek(p) == 59 {
+            endLine(p)
+            continue
+        }
+        break
+    }
+    if !keyword(p, "func") {
+        fail(p, "'func' expected")
+        return false
+    }
+    const sizes = measure(p, p.*.at)
+    const f = ir.newFunc(s, sizes.0 + 64, sizes.1 + 4)
+    p.*.f = f
+    p.*.current = NONE32
+    unsafe {
+        p.*.defined = ir.alloc(s, @intCast(usize, sizes.0) + 1, 1)
+        p.*.blockDefined = ir.alloc(s, @intCast(usize, sizes.1) + 1, 1)
+    }
+    var at: u32 = 0
+    while at < sizes.0 {
+        const made = ir.make(f, ops.FWD, ops.T_NONE, NONE32, NONE32, NONE32)
+        at += 1
+    }
+    at = 0
+    while at < sizes.1 {
+        const made = ir.newBlock(f)
+        f.*.blocks[made].flags = ir.B_DEAD
+        at += 1
+    }
+    f.*.name = symRef(p)
+    if keyword(p, "mlx") { f.*.abi = 2 } else if keyword(p, "sysv") { f.*.abi = 1 } else { fail(p, "sysv or mlx expected") }
+    expect(p, 40, "'(' expected")
+    var declared: u32 = 0
+    while !p.*.failed && !eat(p, 41) {
+        if declared > 0 { expect(p, 44, "',' expected") }
+        const class = classOf(p)
+        declared += 1
+    }
+    f.*.params = ir.list(f, declared + 1)
+    f.*.paramCount = 0
+    expect(p, 45, "'->' expected")
+    expect(p, 62, "'->' expected")
+    expect(p, 40, "'(' expected")
+    if !eat(p, 41) {
+        f.*.ret0 = classOf(p)
+        if eat(p, 44) { f.*.ret1 = classOf(p) }
+        expect(p, 41, "')' expected")
+    }
+    while true {
+        if keyword(p, "noinline") {
+            f.*.flags |= ir.F_NOINLINE
+        } else if keyword(p, "always") {
+            f.*.flags |= ir.F_ALWAYS
+        } else if keyword(p, "cold") {
+            f.*.flags |= ir.F_COLD
+        } else {
+            break
+        }
+    }
+    expect(p, 123, "'{' expected")
+    endLine(p)
+    var closed = false
+    while !p.*.failed && p.*.at < p.*.length {
+        spaces(p)
+        const byte = peek(p)
+        if byte == 10 || byte == 59 || byte == 0 {
+            endLine(p)
+            continue
+        }
+        if byte == 125 {
+            p.*.at += 1
+            closed = true
+            break
+        }
+        if keyword(p, "obj") {
+            const number_given = objectRef2(p)
+            const bytes = small(p)
+            var alignment: u16 = 8
+            var words: u64 = 0
+            var flags: u16 = 0
+            var fixed: i64 = 0
+            while true {
+                if keyword(p, "align") {
+                    alignment = @intCast(u16, number(p) & 0xFFFF)
+                } else if keyword(p, "words") {
+                    words = number(p)
+                } else if keyword(p, "escapes") {
+                    flags |= ir.O_ESCAPES
+                } else if keyword(p, "incoming") {
+                    flags |= ir.O_INCOMING
+                } else if keyword(p, "pinned") {
+                    flags |= ir.O_PINNED
+                } else if keyword(p, "dead") {
+                    flags |= ir.O_DEAD
+                } else if keyword(p, "frame") {
+                    flags |= ir.O_FRAME
+                    fixed = @bitCast(i64, signedNumber(p))
+                } else {
+                    break
+                }
+            }
+            const o = ir.newObject(f, bytes, alignment)
+            if o != number_given { fail(p, "the objects are not numbered in order") }
+            f.*.objects[o].flags = flags
+            f.*.objects[o].words = words
+            f.*.objects[o].fixed = fixed
+            f.*.objects[o].lirBytes = @intCast(u64, bytes)
+            endLine(p)
+            continue
+        }
+        // `bN:` begins a block.
+        if byte == 98 && p.*.at + 1 < p.*.length && p.*.text[p.*.at + 1] >= 48 && p.*.text[p.*.at + 1] <= 57 {
+            const saved = p.*.at
+            const b = blockRef(p)
+            if peek(p) == 58 {
+                p.*.at += 1
+                if p.*.blockDefined[b] != 0 { fail(p, "the block is defined twice") }
+                p.*.blockDefined[b] = 1
+                f.*.blocks[b].flags = 0
+                if f.*.entry == NONE32 { f.*.entry = b }
+                p.*.current = b
+                endLine(p)
+                continue
+            }
+            p.*.at = saved
+        }
+        nodeLine(p)
+        if !p.*.failed {
+            spaces(p)
+            if peek(p) != 10 && peek(p) != 59 && peek(p) != 0 { fail(p, "text after the node") }
+        }
+        endLine(p)
+    }
+    if !p.*.failed && !closed { fail(p, "'}' expected at the function's end") }
+    if !p.*.failed && f.*.entry == NONE32 { fail(p, "the function has no block") }
+    if p.*.failed { return false }
+    // A block the text branches to and never defines.
+    var b: u32 = 0
+    while b < f.*.blockCount {
+        if f.*.blocks[b].flags & ir.B_DEAD == 0 {
+            const count = ir.succCount(f, b)
+            var index: u32 = 0
+            while index < count {
+                if f.*.blocks[ir.succ(f, b, index)].flags & ir.B_DEAD != 0 { fail(p, "a branch to a block the text does not define") }
+                index += 1
+            }
+        }
+        b += 1
+    }
+    if p.*.failed { return false }
+    cfg.buildEdges(f)
+    finishPhis(p)
+    if p.*.failed { return false }
+    out.* = f
+    return true
+}
+
+// oN before the object exists (its definition).
+fn objectRef2(p: *Parser) -> u32 {
+    spaces(p)
+    if peek(p) != 111 {
+        fail(p, "an object (oN) expected")
+        return 0
+    }
+    p.*.at += 1
+    return small(p)
+}

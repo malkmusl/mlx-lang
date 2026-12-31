@@ -1,0 +1,254 @@
+// The machine IR of the fast back end (design 6.1): what selection
+// makes of a Func, what the register allocation reads and annotates,
+// what the emitter encodes. Data and its builder only; the meaning of
+// an instruction's row is x86/insts.mlx's table.
+//
+// An operand is one u64 (see the K_*, ROLE_*, C_* constants and the
+// `operand` packer); a memory operand is three operands in a row: base
+// (K_REG, K_OBJECT, K_SYM rip-relative, K_SLOT), index (K_REG or K_NONE)
+// and a K_MEMDESC (scale's log2, displacement).
+const ir = @import("./ir.mlx")
+
+pub const NONE32: u32 = 0xFFFFFFFF
+
+pub const MI_ALLOCATOR_MOVE: u8 = 1
+pub const MI_REMAT: u8 = 2
+pub const MI_DEAD: u8 = 4
+pub const MI_COLD: u8 = 8
+
+pub const MInst = struct {
+    // x86/insts.mlx's row.
+    op: u16
+    // The operand size: 1, 2, 4, 8; 16 (xmm), 32 (ymm).
+    width: u8
+    // The condition of jcc, setcc, cmovcc.
+    cc: u8
+    count: u8
+    flags: u8
+    pad: u16
+    // Into MFunc.operands.
+    first: u32
+    source: u32
+}
+
+// Operand kinds (bits 0-3).
+pub const K_NONE: u64 = 0
+pub const K_REG: u64 = 1
+pub const K_PHYS: u64 = 2
+pub const K_IMM: u64 = 3
+pub const K_MEMDESC: u64 = 4
+pub const K_BLOCK: u64 = 5
+pub const K_SYM: u64 = 6
+pub const K_OBJECT: u64 = 7
+pub const K_SLOT: u64 = 8
+// Roles (bits 4-5).
+pub const ROLE_USE: u64 = 1
+pub const ROLE_DEF: u64 = 2
+pub const ROLE_USE_DEF: u64 = 3
+// Constraints (bits 6-8): a register; a register or its slot as the
+// memory operand; the fixed register of bits 9-14; the same register as
+// input 0; the stack.
+pub const C_REG: u64 = 0
+pub const C_ANY: u64 = 1
+pub const C_FIXED: u64 = 2
+pub const C_REUSE: u64 = 3
+pub const C_STACK: u64 = 4
+// Register classes (bit 15).
+pub const CLASS_GP: u64 = 0
+pub const CLASS_XMM: u64 = 1
+
+pub inline fn operand(kind: u64, role: u64, constraint: u64, fixed: u64, class: u64, payload: u32) -> u64 {
+    return kind | (role << 4) | (constraint << 6) | (fixed << 9) | (class << 15) | (@intCast(u64, payload) << 32)
+}
+pub inline fn kindOf(word: u64) -> u64 { return word & 15 }
+pub inline fn roleOf(word: u64) -> u64 { return (word >> 4) & 3 }
+pub inline fn constraintOf(word: u64) -> u64 { return (word >> 6) & 7 }
+pub inline fn fixedOf(word: u64) -> u64 { return (word >> 9) & 63 }
+pub inline fn classOf(word: u64) -> u64 { return (word >> 15) & 1 }
+// Bits 16-19: a K_MEMDESC's scale (log2); else flags of the kind.
+pub inline fn scaleOf(word: u64) -> u64 { return (word >> 16) & 15 }
+pub inline fn payloadOf(word: u64) -> u32 { return @intCast(u32, word >> 32) }
+pub inline fn memdesc(scale: u64, disp: i32) -> u64 { return K_MEMDESC | (scale << 16) | (@intCast(u64, @bitCast(u32, disp)) << 32) }
+
+pub const MB_COLD: u8 = 1
+pub const MBlock = struct {
+    first: u32
+    count: u32
+    irBlock: u32
+    freq: u32
+    depth: u8
+    flags: u8
+    pad: u16
+    succ0: u32
+    succ1: u32
+}
+
+pub const V_REMAT: u8 = 1
+pub const V_POINTERLESS: u8 = 2
+pub const VReg = struct {
+    class: u8
+    flags: u8
+    pad: u16
+    // The instruction that defines it (NONE32: several, a phi's).
+    def: u32
+    // V_REMAT: the defining instruction to repeat.
+    remat: u32
+}
+
+pub const MFunc = struct {
+    f: *ir.Func
+    session: *ir.Session
+    insts: [*]MInst
+    instCount: u32
+    instCap: u32
+    operands: [*]u64
+    operandCount: u32
+    operandCap: u32
+    blocks: [*]MBlock
+    blockCount: u32
+    blockCap: u32
+    vregs: [*]VReg
+    vregCount: u32
+    vregCap: u32
+    // The linear order of the blocks (layout.layOut): blockCount ids.
+    order: [*]u32
+    // Per call-like instruction (by instruction): the registers it
+    // overwrites, as two masks (GP, XMM), into `clobbers`; NONE32: none.
+    clobberOf: [*]u32
+    clobbers: [*]u32
+    clobberCount: u32
+    clobberCap: u32
+    // The frame (frame.frame): the bytes below the saved registers, the
+    // callee-saved registers pushed, the outgoing arguments' bytes.
+    frameBytes: u32
+    savedMask: u32
+    outgoingBytes: u32
+    slotBytes: u32
+    hasCalls: bool
+    usesFramePointer: bool
+    // Selection could not take the function: it goes the old way.
+    refused: bool
+    // Which rule refused (the lane's own code), for the statistics.
+    refusal: u32
+}
+
+pub fn newMFunc(s: *ir.Session, f: *ir.Func) -> *MFunc {
+    var m: *MFunc = undefined
+    const insts = f.*.nodeCount + 64
+    unsafe {
+        m = @ptrCast(*MFunc, ir.alloc(s, @sizeOf(MFunc), 8))
+        m.*.insts = @ptrCast([*]MInst, ir.alloc(s, @intCast(usize, insts) * @sizeOf(MInst), 4))
+        m.*.operands = @ptrCast([*]u64, ir.alloc(s, @intCast(usize, insts) * 3 * 8, 8))
+        m.*.blocks = @ptrCast([*]MBlock, ir.alloc(s, (@intCast(usize, f.*.blockCount) + 4) * @sizeOf(MBlock), 4))
+        m.*.vregs = @ptrCast([*]VReg, ir.alloc(s, @intCast(usize, insts) * @sizeOf(VReg), 4))
+        m.*.order = @ptrCast([*]u32, ir.alloc(s, (@intCast(usize, f.*.blockCount) + 4) * 4, 4))
+        m.*.clobbers = @ptrCast([*]u32, ir.alloc(s, 16 * 4, 4))
+        m.*.clobberOf = @ptrCast([*]u32, ir.alloc(s, 4, 4))
+    }
+    m.*.f = f
+    m.*.session = s
+    m.*.instCap = insts
+    m.*.operandCap = insts * 3
+    m.*.blockCap = f.*.blockCount + 4
+    m.*.vregCap = insts
+    m.*.clobberCap = 16
+    return m
+}
+
+pub fn addBlock(m: *MFunc, ir_block: u32) -> u32 {
+    const s = m.*.session
+    if m.*.blockCount == m.*.blockCap {
+        const larger = m.*.blockCap * 2
+        unsafe {
+            m.*.blocks = @ptrCast([*]MBlock, ir.grow(s, @ptrCast([*]u8, m.*.blocks), @intCast(usize, m.*.blockCap) * @sizeOf(MBlock), @intCast(usize, larger) * @sizeOf(MBlock), 4))
+            m.*.order = @ptrCast([*]u32, ir.grow(s, @ptrCast([*]u8, m.*.order), @intCast(usize, m.*.blockCap) * 4, @intCast(usize, larger) * 4, 4))
+        }
+        m.*.blockCap = larger
+    }
+    const id = m.*.blockCount
+    m.*.blockCount += 1
+    const b = &m.*.blocks[id]
+    b.*.first = m.*.instCount
+    b.*.count = 0
+    b.*.irBlock = ir_block
+    b.*.freq = if ir_block == NONE32 { 0 } else { m.*.f.*.blocks[ir_block].freq }
+    b.*.depth = if ir_block == NONE32 { 0 } else { m.*.f.*.blocks[ir_block].depth }
+    b.*.flags = 0
+    b.*.succ0 = NONE32
+    b.*.succ1 = NONE32
+    m.*.order[id] = id
+    return id
+}
+
+// A new instruction at the end of the last block; its operands follow
+// with addOperand.
+pub fn addInst(m: *MFunc, op: u16, width: u8, cc: u8) -> u32 {
+    const s = m.*.session
+    if m.*.instCount == m.*.instCap {
+        const larger = m.*.instCap * 2
+        unsafe { m.*.insts = @ptrCast([*]MInst, ir.grow(s, @ptrCast([*]u8, m.*.insts), @intCast(usize, m.*.instCap) * @sizeOf(MInst), @intCast(usize, larger) * @sizeOf(MInst), 4)) }
+        m.*.instCap = larger
+    }
+    const id = m.*.instCount
+    m.*.instCount += 1
+    const inst = &m.*.insts[id]
+    inst.*.op = op
+    inst.*.width = width
+    inst.*.cc = cc
+    inst.*.count = 0
+    inst.*.flags = 0
+    inst.*.pad = 0
+    inst.*.first = m.*.operandCount
+    inst.*.source = NONE32
+    if m.*.blockCount > 0 { m.*.blocks[m.*.blockCount - 1].count += 1 }
+    return id
+}
+
+pub fn addOperand(m: *MFunc, word: u64) -> void {
+    const s = m.*.session
+    if m.*.operandCount == m.*.operandCap {
+        const larger = m.*.operandCap * 2
+        unsafe { m.*.operands = @ptrCast([*]u64, ir.grow(s, @ptrCast([*]u8, m.*.operands), @intCast(usize, m.*.operandCap) * 8, @intCast(usize, larger) * 8, 8)) }
+        m.*.operandCap = larger
+    }
+    m.*.operands[m.*.operandCount] = word
+    m.*.operandCount += 1
+    m.*.insts[m.*.instCount - 1].count += 1
+}
+
+pub fn newVReg(m: *MFunc, class: u8) -> u32 {
+    const s = m.*.session
+    if m.*.vregCount == m.*.vregCap {
+        const larger = m.*.vregCap * 2
+        unsafe { m.*.vregs = @ptrCast([*]VReg, ir.grow(s, @ptrCast([*]u8, m.*.vregs), @intCast(usize, m.*.vregCap) * @sizeOf(VReg), @intCast(usize, larger) * @sizeOf(VReg), 4)) }
+        m.*.vregCap = larger
+    }
+    const id = m.*.vregCount
+    m.*.vregCount += 1
+    m.*.vregs[id].class = class
+    m.*.vregs[id].flags = 0
+    m.*.vregs[id].pad = 0
+    m.*.vregs[id].def = NONE32
+    m.*.vregs[id].remat = NONE32
+    return id
+}
+
+pub inline fn operandAt(m: *MFunc, inst: u32, k: u32) -> u64 { return m.*.operands[m.*.insts[inst].first + k] }
+
+// What the register allocation gives back (lane 6 fills it; the simple
+// allocator of lane 5 too).
+pub const Result = struct {
+    // Per operand of MFunc.operands: its register (0-15 GP, 16-31 XMM)
+    // or, from 64 on, its slot (64 + slot number).
+    locations: [*]u32
+    slotCount: u32
+    slotBytes: u32
+    // The callee-saved registers the function writes (a GP mask).
+    usedCalleeSaved: u32
+    // The block before which they are saved (NONE32: at the entry).
+    savePoint: u32
+    // Per object of the Func: its offset from the frame's base.
+    objectOffsets: [*]i32
+    // The moves the allocator added.
+    moves: u32
+}
