@@ -189,9 +189,11 @@ Built:
 
 Which passes run where, and again when an earlier one acted, is
 `driver.early` (before and after the inliner) and `driver.late`; the
-small groups `threaded`, `library`, `apart` and `joined` run what their
-first pass opens only when it did something. ifconv and gvn take turns,
-at most twice.
+small groups `threaded`, `apart` and `joined` run what their first pass
+opens only when it did something. ifconv and gvn take turns, at most
+twice. A place stays in the order because it brings something: each was
+switched off alone over the kernels and three WebKit units, and what
+changed nothing went.
 
 `alias.mlx` says which memory an access touches: a place (a frame
 object, a global, or a value, with an offset and an index) and a class
