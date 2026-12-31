@@ -189,6 +189,11 @@ Built:
   no division, not a branch with a cold way; a float phi only where
   `Config.floatChoice` says the back end has minss and maxss and the
   choice is one).
+- `passes/limits.mlx`, at the very end: of the selects those that hold
+  a 64-bit sum at an end of the 32-bit numbers (`x > INT_MAX ? INT_MAX
+  : ...`, a layout unit's saturation) are branches again, hinted: a
+  value beyond the ends is the exception, and a select makes the next
+  sum of a chain wait for two compares. Any other clamp stays a choice.
 - `passes/copies.mlx`: a call of `memcpy` with a known size up to 64
   bytes, or of `memset` with zeros, becomes the operation, which the
   passes over objects take apart.
