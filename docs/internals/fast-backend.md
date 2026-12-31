@@ -190,6 +190,7 @@ All are environment variables of mlx-cc; mlx4 reads `MLX_FX` and
 | `MLX_FX_BACKEND=x86` | the machine IR, its register allocation and its emitter instead of the way back to LIR |
 | `MLX_FX_RA=simple` | the simple allocator instead of the linear scan |
 | `MLX_FX_CHECK=1` | the checker of the register allocation after each function |
+| `MLX_FX_PLAIN=N` | steps of the machine code left out, the sum of: 1 loads read in place, 2 registers joined, 4 peepholes, 8 the order of the blocks, 16 save points, 32 functions without a frame, 64 the order in which the allocator sees the blocks |
 | `MLX_FX_INLINE_LIMIT=N` | at most N calls inlined (to find the one that breaks a program) |
 | `MLX_FX_INLINE_BASE`, `_HOT`, `_DECLARED` | the inliner's sizes for a callee: anywhere, in a loop, declared inline |
 
@@ -268,8 +269,9 @@ proves the result. The parts, in the order they run:
   register the callee keeps, or is split before the call and comes back
   at its next use. A value that waits in its slot and is next used in a
   loop comes back before the loop when a register is free from there to
-  the use. Every definition of a register that has a slot is stored
-  right behind it, so going to the slot costs nothing anywhere.
+  the use. A register that has a slot is stored either right behind each
+  of its definitions or where it goes into the slot, whatever is done
+  less often.
 - `slots.mlx`: registers whose extents in slots do not meet share an
   eight-byte slot.
 - `resolve.rewrite`: the operands' places, the moves where two pieces of
@@ -299,9 +301,6 @@ odd seeds), allocates and checks each, runs the function before and
 after the allocation on random paths and compares every value read
 (the simulation of both worlds), and then makes wrong allocations on
 purpose: the checker must refuse every one the simulation finds wrong.
-
-Save points (the prologue only on the paths that need it) are not
-built: `ra/savepoints.mlx`, `Result.savePoint` is always none.
 
 ## Loops and control
 
@@ -352,7 +351,68 @@ has functions where the pass must act and ones where it must not. With
 `--programs` the C tests are built with `MLX_FX=2`, the verifier and the
 comparison after every pass. `mlx-fx` acts as the table-making back end.
 
-## Not built yet
+## The machine code
 
-`x86/peephole.mlx`, `x86/layout.mlx` (blocks stay in the order of the
-SSA form) and `ra/savepoints.mlx` have their signatures and no body.
+What `x86/select.mlx` and the steps behind it make of the finished SSA
+form. `MLX_FX_DUMP=NAME:mir`, `:ra` and `:code` show a function's
+machine instructions after the selection, after the allocation and as
+they are written; `MLX_FX_PLAIN=N` leaves steps out (table above).
+
+**Selection** (`x86/select.mlx`, `x86/facts.mlx`). It goes through each
+block from the end, so a value nobody asks for any more is not made.
+
+- A load is read by the instruction that uses it when that is its only
+  reader, stands in the same block and nothing between the two can write
+  the place (a store, a call, an atomic access, a fence; two accesses
+  that cannot meet by their alias class or their distinct objects do not
+  count). Volatile accesses are `ALOAD` and `ASTORE` and are never read
+  in place. An access that waits for a value of the instruction is not
+  moved over it.
+- `store p, op(load p, x)` with one reader each and nothing between is
+  one instruction with memory (`add`, `sub`, `and`, `or`, `xor`, the
+  shifts, `neg`, `not`), of the store's width.
+- `facts.mlx` knows of each value how many low bits its readers look at
+  and what its upper bits are, so 32-bit forms stand in for 64-bit ones,
+  and an extension whose work is done already is none.
+- Compares take memory and immediates of the access's own width, `test`
+  stands for a mask against zero, `bt` for a single high bit, and the
+  branch reads the flags of the compare itself.
+- Constants and addresses that are used in a loop are made once in front
+  of it; float constants are read from memory; a `cvtsi2ss`, `cvtss2sd`
+  or `sqrtss` that would wait for the old value of its register is given
+  a zeroed one.
+- A copy or clearing of at most 128 bytes with a known size is moves,
+  of 16 bytes where the source was not just written in smaller parts.
+
+**Fewer moves** (`ra/coalesce.mlx`, before the scan): the two registers
+of a move become one where their ranges do not meet, the moves of the
+most frequent blocks first. A register asked for by number and a value
+that is repeated instead of kept are left alone; the scan's wishes lead
+those together.
+
+**Peepholes** (`x86/peephole.mlx`, after the allocation): a store into a
+slot nobody reads before the next store goes, `mov r, 0` becomes
+`xor r, r` where nobody reads the flags, `lea r, [r + x]` an `add`, and
+`test r, r` goes behind an operation that left the same flags.
+
+**Save points** (`ra/savepoints.mlx`, `x86/frame.mlx`): a function that
+touches nothing of a frame (no slot, no saved register, no object, no
+call, no parameter on the stack) has none. Otherwise the whole prologue
+goes from the entry to at most four places further down, each at loop
+depth 0 and closed: nothing that needs the frame is reached around it,
+and what is behind it does not come back in front. It is moved only when
+the frame is then made less often than the function is entered. The
+frame is always the whole one with `rbp`, so `std.crash` and
+`mlx-profile` can walk it; a block without the frame that can fault
+stands in front of the first prologue in the text, where `std.crash`
+takes the word at `rsp` for the return address.
+
+**The order of the blocks** (`x86/layout.mlx`): a jump to a block that
+only jumps goes where that one goes; then chains by frequency, so the
+way that is taken more often is fallen into; what runs only when the
+program fails comes last. The emitter then takes the short form of
+every branch that reaches (`x86/emit.mlx`).
+
+`tools/check_fx_select.sh` holds the small functions of
+`compiler/cc/tests/machineforms.c` against what each of them must and
+must not become; `check_fx.sh` runs the program.

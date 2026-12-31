@@ -1,7 +1,255 @@
-// Peepholes on allocated machine IR (design 6.8).
+// Peepholes on allocated machine IR (design 6.8): what can only be seen
+// when every value has its place. The checker has proved the allocation
+// before; here instructions are dropped (MI_DEAD) or become others with
+// the same operands' places.
 //
-// The foundation's form does nothing. Lane 5.
+//   - a store into a slot nobody reads any more goes (a value that is in
+//     its slot at one place of the function is written there after every
+//     one of its definitions);
+//   - `lea r, [r + x]` is `add r, x`, `mov r, 0` is `xor r, r`, where no
+//     one reads the flags that those write;
+//   - `test r, r` behind the instruction that made r goes, when that one
+//     leaves the same flags for who reads them.
+//
+// The flags live within a block only: selection puts each compare right
+// before what reads it.
+const ir = @import("../ir.mlx")
 const mir = @import("../mir.mlx")
+const insts = @import("./insts.mlx")
+
+const NONE32: u32 = 0xFFFFFFFF
+
+const Hole = struct {
+    m: *mir.MFunc
+    a: *const mir.Result
+    rows: [*]insts.Row
+    changed: u32
+}
+
+fn dead(inst: *const mir.MInst) -> bool { return inst.*.flags & mir.MI_DEAD != 0 || inst.*.op == insts.NONE }
+
+fn word(h: *Hole, inst: *const mir.MInst, k: u32) -> u64 { return h.*.m.*.operands[inst.*.first + k] }
+fn place(h: *Hole, inst: *const mir.MInst, k: u32) -> u32 { return h.*.a.*.locations[inst.*.first + k] }
+
+fn drop(h: *Hole, inst: *mir.MInst) -> void {
+    inst.*.flags |= mir.MI_DEAD
+    h.*.changed += 1
+}
+
+// --- slots ---
+
+fn bit(slot: u32) -> u64 { return @intCast(u64, 1) << @intCast(u6, slot & 63) }
+
+// The slots read behind the instruction become those read before it.
+// Whether it is a store of the allocator into one that is not read.
+fn slotStep(h: *Hole, inst: *const mir.MInst, live: [*]u64) -> bool {
+    const store = inst.*.flags & mir.MI_ALLOCATOR_MOVE != 0
+    var useless = false
+    var k: u32 = 0
+    if store && inst.*.count >= 1 && mir.kindOf(word(h, inst, 0)) == mir.K_REG && place(h, inst, 0) >= 64 && place(h, inst, 0) != NONE32 {
+        const slot = place(h, inst, 0) - 64
+        if live[slot >> 6] & bit(slot) == 0 { return true }
+        live[slot >> 6] &= ~bit(slot)
+        k = 1
+    }
+    while k < @intCast(u32, inst.*.count) {
+        const w = word(h, inst, k)
+        if mir.kindOf(w) == mir.K_REG {
+            const at = place(h, inst, k)
+            if at >= 64 && at != NONE32 { live[(at - 64) >> 6] |= bit(at - 64) }
+        } else if mir.kindOf(w) == mir.K_SLOT {
+            const at = mir.payloadOf(w)
+            live[at >> 6] |= bit(at)
+        }
+        k += 1
+    }
+    return false
+}
+
+fn slots(h: *Hole) -> void {
+    const m = h.*.m
+    const s = m.*.session
+    if h.*.a.*.slotCount == 0 { return }
+    const mark = ir.mark(s)
+    const words = (h.*.a.*.slotCount + 63) / 64
+    const total = @intCast(usize, m.*.blockCount) * @intCast(usize, words)
+    var entry: [*]u64 = undefined
+    var live: [*]u64 = undefined
+    unsafe {
+        entry = @ptrCast([*]u64, ir.alloc(s, (total + 1) * 8, 8))
+        live = @ptrCast([*]u64, ir.alloc(s, (@intCast(usize, words) + 1) * 8, 8))
+    }
+    var changed = true
+    var last = false
+    while changed || !last {
+        // (One more round when nothing changes: it drops.)
+        last = !changed
+        changed = false
+        var b = m.*.blockCount
+        while b > 0 {
+            b -= 1
+            const mb = &m.*.blocks[b]
+            var w: u32 = 0
+            while w < words {
+                live[w] = 0
+                if mb.*.succ0 != NONE32 { live[w] |= entry[@intCast(usize, mb.*.succ0) * @intCast(usize, words) + @intCast(usize, w)] }
+                if mb.*.succ1 != NONE32 { live[w] |= entry[@intCast(usize, mb.*.succ1) * @intCast(usize, words) + @intCast(usize, w)] }
+                w += 1
+            }
+            var k = mb.*.count
+            while k > 0 {
+                k -= 1
+                const inst = &m.*.insts[mb.*.first + k]
+                if dead(inst) { continue }
+                if slotStep(h, inst, live) && last { drop(h, inst) }
+            }
+            w = 0
+            while w < words {
+                const at = @intCast(usize, b) * @intCast(usize, words) + @intCast(usize, w)
+                if entry[at] != live[w] {
+                    entry[at] = live[w]
+                    changed = true
+                }
+                w += 1
+            }
+        }
+        if last { break }
+    }
+    ir.release(s, mark)
+}
+
+// --- forms ---
+
+fn asAdd(h: *Hole, inst: *mir.MInst, from: u32) -> void {
+    const m = h.*.m
+    const first = inst.*.first
+    const target = m.*.operands[first]
+    m.*.operands[first] = mir.operand(mir.K_REG, mir.ROLE_USE_DEF, mir.C_REG, 0, mir.CLASS_GP, mir.payloadOf(target))
+    if from == 0 {
+        m.*.operands[first + 1] = mir.operand(mir.K_IMM, 0, 0, 0, 0, mir.payloadOf(m.*.operands[first + 3]))
+    } else {
+        m.*.operands[first + 1] = m.*.operands[first + from]
+        h.*.a.*.locations[first + 1] = h.*.a.*.locations[first + from]
+    }
+    inst.*.op = insts.ADD
+    inst.*.count = 2
+    h.*.changed += 1
+}
+
+// An instruction whose flags nobody reads, in a shorter form.
+fn shorter(h: *Hole, inst: *mir.MInst) -> void {
+    const m = h.*.m
+    if inst.*.op == insts.MOV_IMM64 {
+        const at = place(h, inst, 0)
+        if at < 16 && mir.payloadOf(word(h, inst, 1)) == 0 && mir.payloadOf(word(h, inst, 2)) == 0 {
+            const target = word(h, inst, 0)
+            m.*.operands[inst.*.first + 1] = mir.operand(mir.K_REG, mir.ROLE_USE, mir.C_REG, 0, mir.CLASS_GP, mir.payloadOf(target))
+            h.*.a.*.locations[inst.*.first + 1] = at
+            inst.*.op = insts.XOR
+            inst.*.width = 4
+            inst.*.count = 2
+            h.*.changed += 1
+        }
+        return
+    }
+    if inst.*.op == insts.LEA && inst.*.count == 4 && mir.kindOf(word(h, inst, 1)) == mir.K_REG {
+        const at = place(h, inst, 0)
+        const base = place(h, inst, 1)
+        const what = word(h, inst, 3)
+        if at >= 16 { return }
+        if mir.kindOf(word(h, inst, 2)) == mir.K_NONE {
+            if at == base { asAdd(h, inst, 0) }
+            return
+        }
+        if mir.payloadOf(what) != 0 { return }
+        const index = place(h, inst, 2)
+        if at == base && mir.scaleOf(what) == 0 { asAdd(h, inst, 2) } else if at == index && mir.scaleOf(what) == 0 { asAdd(h, inst, 1) }
+    }
+}
+
+// Whether the condition reads nothing but whether the result was zero.
+fn zeroOnly(cc: u8) -> bool { return cc == 4 || cc == 5 }
+
+// `test r, r` at k of the block: whether the flags are there already.
+fn known(h: *Hole, mb: *const mir.MBlock, k: u32) -> bool {
+    const m = h.*.m
+    const probe = &m.*.insts[mb.*.first + k]
+    const at = place(h, probe, 0)
+    if probe.*.count != 2 || mir.kindOf(word(h, probe, 1)) != mir.K_REG || at >= 16 || place(h, probe, 1) != at { return false }
+    // What made r.
+    var j = k
+    var maker: *mir.MInst = probe
+    while true {
+        if j == 0 { return false }
+        j -= 1
+        maker = &m.*.insts[mb.*.first + j]
+        if dead(maker) { continue }
+        const flags = h.*.rows[maker.*.op].flags
+        if flags & insts.WRITES_FLAGS != 0 { break }
+        if flags & (insts.IS_CALL | insts.IS_BRANCH) != 0 || h.*.rows[maker.*.op].clobbers != 0 { return false }
+        var o: u32 = 0
+        while o < @intCast(u32, maker.*.count) {
+            const w = word(h, maker, o)
+            if mir.kindOf(w) == mir.K_REG && mir.roleOf(w) & mir.ROLE_DEF != 0 && place(h, maker, o) == at { return false }
+            o += 1
+        }
+    }
+    const op = maker.*.op
+    if maker.*.count != 2 && op != insts.NEG { return false }
+    if maker.*.width != probe.*.width || mir.kindOf(word(h, maker, 0)) != mir.K_REG || place(h, maker, 0) != at { return false }
+    const logic = op == insts.AND || op == insts.OR || op == insts.XOR
+    const shift = (op == insts.SHL || op == insts.SHR || op == insts.SAR) && mir.kindOf(word(h, maker, 1)) == mir.K_IMM && mir.payloadOf(word(h, maker, 1)) & (@intCast(u32, maker.*.width) * 8 - 1) != 0
+    if logic { return true }
+    if op != insts.ADD && op != insts.SUB && op != insts.NEG && !shift { return false }
+    // Who reads them.
+    j = k + 1
+    while j < mb.*.count {
+        const reader = &m.*.insts[mb.*.first + j]
+        j += 1
+        if dead(reader) { continue }
+        const flags = h.*.rows[reader.*.op].flags
+        if flags & insts.READS_FLAGS != 0 && !zeroOnly(reader.*.cc) { return false }
+        if flags & insts.WRITES_FLAGS != 0 { break }
+    }
+    return true
+}
+
+fn forms(h: *Hole) -> void {
+    const m = h.*.m
+    var b: u32 = 0
+    while b < m.*.blockCount {
+        const mb = &m.*.blocks[b]
+        var read = false
+        var k = mb.*.count
+        while k > 0 {
+            k -= 1
+            const inst = &m.*.insts[mb.*.first + k]
+            if dead(inst) { continue }
+            const flags = h.*.rows[inst.*.op].flags
+            if !read { shorter(h, inst) }
+            if flags & insts.WRITES_FLAGS != 0 { read = false }
+            if flags & insts.READS_FLAGS != 0 { read = true }
+        }
+        k = 0
+        while k < mb.*.count {
+            const inst = &m.*.insts[mb.*.first + k]
+            if !dead(inst) && inst.*.op == insts.TEST && known(h, mb, k) { drop(h, inst) }
+            k += 1
+        }
+        b += 1
+    }
+}
 
 // The number of instructions changed or dropped.
-pub fn run(m: *mir.MFunc, a: *const mir.Result) -> u32 { return 0 }
+pub fn run(m: *mir.MFunc, a: *const mir.Result) -> u32 {
+    const s = m.*.session
+    var h: Hole = undefined
+    h.m = m
+    h.a = a
+    h.changed = 0
+    unsafe { h.rows = @ptrCast([*]insts.Row, ir.alloc(s, @intCast(usize, insts.ROWS) * @sizeOf(insts.Row), 4)) }
+    insts.fill(h.rows)
+    slots(&h)
+    forms(&h)
+    return h.changed
+}

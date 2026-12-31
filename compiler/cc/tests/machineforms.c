@@ -1,0 +1,151 @@
+// The forms of the fast back end's machine code (compiler/selfhost/
+// backend/fx/x86/select.mlx): loads read in place and changes made in
+// memory where nothing may stand between them, and not where something
+// does; compares and tests with memory; ways that need no frame; copies
+// of every size; values that change places around a loop. The functions
+// that begin with `m_` are looked at by tools/check_fx_select.sh too.
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#define APART __attribute__((noinline))
+
+typedef struct Node { struct Node *next; int32_t count; uint8_t kind; int8_t level; uint16_t mask; int64_t total; float weight; double ratio; } Node;
+
+// Read in place.
+APART int m_add_memory(const int *p, int x) { return x + *p; }
+APART long m_sub_memory(const long *p, long x) { return x - *p; }
+APART int m_compare_immediate(const Node *n) { return n->count == 77 ? 5 : 9; }
+APART int m_compare_byte(const Node *n) { return n->kind == 200 ? 5 : 9; }
+APART int m_compare_signed_byte(const Node *n) { return n->level < -3 ? 5 : 9; }
+APART int m_test_bit(const Node *n) { return n->mask & 0x400 ? 5 : 9; }
+APART float m_multiply_memory(const float *p, float x) { return x * *p; }
+APART int m_widen_memory(const Node *n) { return n->level; }
+
+// Not read in place: a store that may be to the same place is between.
+APART int m_store_between(const int *p, int *q, int x) { int a = *p; *q = 1; return a + x; }
+APART int m_call_between(const int *p, int x);
+static int hidden = 3;
+APART void change(void) { hidden += 4; }
+APART int m_call_between(const int *p, int x) { int a = *p; change(); return a + x; }
+// Read twice: once from memory.
+APART int m_read_twice(const int *p, int x) { int a = *p; return (x + a) ^ a; }
+// Volatile: as often as it is written down, each on its own.
+APART int m_volatile(volatile int *p, int x) { int a = *p; return x + a + *p; }
+
+// Changed in memory.
+APART void m_count_up(Node *n, int by) { n->count += by; }
+APART void m_total_down(Node *n) { n->total -= 1; }
+APART void m_set_bits(Node *n) { n->mask |= 0x101; }
+APART void m_clear_bits(Node *n, uint8_t bits) { n->kind &= (uint8_t)~bits; }
+APART void m_shift_down(Node *n) { n->count >>= 3; }
+APART void m_shift_mask(Node *n) { n->mask >>= 3; }
+APART void m_shift_up(Node *n) { n->mask <<= 5; }
+APART void m_shift_level(Node *n) { n->level = (int8_t)((unsigned)n->level >> 2); }
+APART void m_negate(Node *n) { n->total = -n->total; }
+// Not in memory: another store between, the value used again, another place.
+APART void m_update_between(int *p, int *q) { int a = *p; *q = 5; *p = a + 1; }
+APART int m_update_used(int *p) { return *p += 9; }
+APART void m_update_other(int *p) { p[1] = p[0] + 1; }
+// A byte's sum is a byte's, whatever is above it.
+APART void m_byte_sum(uint8_t *p, int x) { *p = (uint8_t)(*p + x); }
+
+// No frame on the way that needs none.
+APART long slow(Node *n, long x) { return n->total * x + 1; }
+APART long m_early_out(Node *n, long x) {
+    if (!n) return x;
+    long a = slow(n, x);
+    return a + slow(n, a) + x;
+}
+APART long m_early_load(Node *n, long x) {
+    if (n->count < 0) return n->total + x;
+    long a = slow(n, x);
+    return a * 3 + slow(n, a) + x + n->count;
+}
+
+#define COPY(N) typedef struct { unsigned char b[N]; } B##N; APART void copy##N(B##N *to, const B##N *from) { *to = *from; } APART void zero##N(B##N *to) { memset(to, 0, N); }
+COPY(1) COPY(2) COPY(3) COPY(5) COPY(7) COPY(8) COPY(9) COPY(12) COPY(15) COPY(16) COPY(17) COPY(23) COPY(24) COPY(31) COPY(32) COPY(33) COPY(47) COPY(63) COPY(100) COPY(128) COPY(129) COPY(200)
+static unsigned check_copies(void) {
+    unsigned char from[260], to[260];
+    unsigned sum = 0;
+#define TRY(N) \
+    for (int i = 0; i < 260; i++) { from[i] = (unsigned char)(i * 7 + N); to[i] = 0xEE; } \
+    copy##N((B##N *)(to + 3), (const B##N *)(from + 5)); \
+    for (int i = 0; i < 260; i++) { unsigned char want = i >= 3 && i < 3 + N ? from[i + 2] : 0xEE; if (to[i] != want) printf("copy of %d wrong at %d\n", N, i); sum = sum * 31 + to[i]; } \
+    zero##N((B##N *)(from + 9)); \
+    for (int i = 0; i < 260; i++) { unsigned char want = i >= 9 && i < 9 + N ? 0 : (unsigned char)(i * 7 + N); if (from[i] != want) printf("zero of %d wrong at %d\n", N, i); }
+    TRY(1) TRY(2) TRY(3) TRY(5) TRY(7) TRY(8) TRY(9) TRY(12) TRY(15) TRY(16) TRY(17) TRY(23) TRY(24) TRY(31) TRY(32) TRY(33) TRY(47) TRY(63) TRY(100) TRY(128) TRY(129) TRY(200)
+    return sum;
+}
+
+// Values that change places from round to round, three in a circle.
+APART unsigned long rotate(unsigned long a, unsigned long b, unsigned long c, int n) {
+    while (n--) { unsigned long t = a; a = b; b = c + 1; c = t ^ n; }
+    return a * 3 + b * 5 + c * 7;
+}
+APART double rotate_floats(double a, double b, double c, int n) {
+    while (n--) { double t = a; a = b; b = c + 1; c = t * 0.5; }
+    return a * 3 + b * 5 + c * 7;
+}
+// More values than registers, over calls.
+APART long crowd(Node *n, long a, long b, long c, long d, long e) {
+    long s = 0;
+    for (int i = 0; i < 5; i++) {
+        long f = a * b + i, g = b * c - i, h = c * d + i, k = d * e - i, l = e * a + i, m = a - e, o = b ^ d, p = c | a;
+        s += slow(n, f) + g * h - k + l * m + o - p;
+        a += f; b ^= g; c -= h; d += k; e ^= l;
+        n->count += i;
+        n->total += m & 3;
+        s ^= f + g + h + k + l + m + o + p + n->count;
+    }
+    return s;
+}
+APART int choose(int x, const int *p, const int *q) { return x > 3 ? *p : *q; }
+APART unsigned masks(unsigned long x) { return ((x & 0xFF) != 0) + ((x & 0x8000000000000000ul) != 0) * 2 + ((x & 0x100000000ul) == 0) * 4 + ((x & 0xFFFFFFFF80000000ul) != 0) * 8 + ((x & 0xFFFF) << 4) + (x & 0xFFFFFFFF); }
+APART long sums(long a, long b) { return (a + b * 8 + 40) ^ (a * 9) ^ (b * 5 - 3) ^ (a + a) ^ (long)((int)a + (int)b * 4 + 1); }
+APART int narrow(unsigned char *p, int i) { return (p[i] + p[i + 1]) / 3 + p[i] % 7 + (signed char)(p[i] + 100); }
+APART int ways(int x) {
+    switch (x) {
+    case 0: return 3; case 1: return 9; case 2: return 9; case 3: return 9; case 4: return 1; case 5: return 2; case 6: return 2; case 7: return 88; case 9: return 5;
+    }
+    return -1;
+}
+
+// One slot above the array, three words passed below it: nothing of the
+// three lies over another.
+typedef struct { long a, b, c; } Three;
+APART long areas(long x, int depth, Three v, double y) {
+    long a[4] = {x, depth, 3, x * 5};
+    if (depth <= 0) return x ^ v.a ^ v.b * 3 ^ v.c * 5;
+    long u = areas(x * 3 + a[depth & 3], depth - 1, v, y * 0.5);
+    long z = depth & 1 ? areas(u + x, depth - 2, v, y + 1.0) : a[x & 3];
+    return u * 5 + z - x + a[(depth + 1) & 3] + (long)y;
+}
+
+int main(void) {
+    Node a = {0, 77, 200, -5, 0x400, 1000, 1.5f, 2.5}, b = {&a, -9, 3, 4, 0x8001, -7, -2.0f, 0.25};
+    m_shift_up(&a); m_shift_up(&b); m_shift_level(&a); m_shift_level(&b);
+    printf("%x %x %d %d\n", a.mask, b.mask, a.level, b.level);
+    a.mask = 0x400; b.mask = 0x8001; a.level = -5; b.level = 4;
+    int numbers[4] = {10, 20, 30, 40};
+    long wide = 1000;
+    float third = 0.25f;
+    printf("%d %ld %d %d %d %d %d %d %d %d\n", m_add_memory(numbers, 5), m_sub_memory(&wide, 7), m_compare_immediate(&a), m_compare_immediate(&b), m_compare_byte(&a), m_compare_byte(&b), m_compare_signed_byte(&a), m_compare_signed_byte(&b), m_test_bit(&a), m_test_bit(&b));
+    printf("%g %d %d\n", m_multiply_memory(&third, 3.0f), m_widen_memory(&a), m_widen_memory(&b));
+    printf("%d %d %d %d\n", m_store_between(numbers, numbers, 5), m_call_between(&hidden, 1), m_read_twice(numbers + 1, 6), m_volatile(numbers + 2, 1));
+    m_count_up(&a, -100); m_total_down(&a); m_set_bits(&a); m_clear_bits(&a, 0x88); m_shift_down(&a); m_shift_mask(&a); m_negate(&b); m_count_up(&b, 1 << 30);
+    printf("%d %ld %x %d %ld %d\n", a.count, (long)a.total, a.mask, a.kind, (long)b.total, b.count);
+    m_update_between(numbers, numbers); m_update_between(numbers + 1, numbers + 2);
+    int used = m_update_used(numbers + 3);
+    m_update_other(numbers + 2); m_byte_sum(&b.kind, 0x1FE);
+    printf("%d %d %d %d %d %d\n", numbers[0], numbers[1], numbers[2], numbers[3], used, b.kind);
+    printf("%ld %ld %ld %ld\n", m_early_out(0, 4), m_early_out(&a, 4), m_early_load(&a, 5), m_early_load(&b, 6));
+    printf("%u\n", check_copies());
+    for (int n = 0; n < 5; n++) printf("%lu %g ", rotate(1, 2, 3, n), rotate_floats(1, 2, 3, n));
+    printf("\n%ld %d %ld\n", crowd(&b, 3, 5, 7, 11, 13), b.count, (long)b.total);
+    printf("%d %d %u %u %u\n", choose(4, numbers, numbers + 1), choose(3, numbers, numbers + 1), masks(0), masks(0x80000001000000FFul), masks(0x180000100ul));
+    printf("%ld %ld %d\n", sums(12345678901l, -77), sums(-1, 1l << 33), narrow((unsigned char *)"\xF0\x90", 0));
+    for (int x = -1; x < 11; x++) printf("%d ", ways(x));
+    printf("\n%ld %ld\n", areas(7, 6, (Three){1, 2, 3}, 100.0), areas(-3, 5, (Three){9, 8, 7}, 0.5));
+    return 0;
+}

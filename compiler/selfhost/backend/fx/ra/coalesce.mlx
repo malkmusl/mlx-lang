@@ -1,0 +1,256 @@
+// The two registers of a move become one where their lives do not meet
+// (design 7.3): the move is taken out before the scan, whatever places
+// the pieces get later.
+//
+// The moves are taken by the frequency of their blocks, so a loop's own
+// moves come first and what they join decides what can be joined after
+// them. Two virtual registers may be one when no position belongs to
+// both: the move reads the one at its position and writes the other
+// behind it, so a value that ends in its copy does not meet it. Then
+// every operand names the one register, its ranges and uses are both
+// registers' together, and so are the live sets.
+//
+// Left as they are: registers an instruction asks for by number
+// (C_FIXED: their register is given before the scan, the wish of the
+// move leads the other side there) and values that are repeated rather
+// than kept (V_REMAT: joined, a constant would need a slot).
+const ir = @import("../ir.mlx")
+const mir = @import("../mir.mlx")
+const insts = @import("../x86/insts.mlx")
+const live = @import("./live.mlx")
+const iv = @import("./intervals.mlx")
+
+pub const BUILT: bool = true
+
+const NONE32: u32 = 0xFFFFFFFF
+// The ranges looked at for all moves of a function together, and for
+// one move.
+const WORK: u64 = 40000000
+const STEPS: u64 = 20000
+
+fn find(of: [*]u32, v: u32) -> u32 {
+    var at = v
+    while of[at] != at {
+        of[at] = of[of[at]]
+        at = of[at]
+    }
+    return at
+}
+
+fn meet(a: *iv.Alloc, one: u32, two: u32, work: *u64) -> bool {
+    var x = a.*.intervals[one].ranges
+    var y = a.*.intervals[two].ranges
+    var steps: u64 = 0
+    while x != NONE32 && y != NONE32 {
+        steps += 1
+        if steps > STEPS {
+            work.* += steps
+            return true
+        }
+        const p = &a.*.ranges[x]
+        const q = &a.*.ranges[y]
+        if p.*.to <= q.*.from { x = p.*.next } else if q.*.to <= p.*.from { y = q.*.next } else {
+            work.* += steps
+            return true
+        }
+    }
+    work.* += steps
+    return false
+}
+
+// The ranges and uses of `from` go into those of `into`.
+fn absorb(a: *iv.Alloc, into: u32, from: u32, move: u32) -> void {
+    const it = &a.*.intervals[into]
+    var x = it.*.ranges
+    var y = a.*.intervals[from].ranges
+    var head: u32 = NONE32
+    var last: u32 = NONE32
+    while x != NONE32 || y != NONE32 {
+        var next: u32 = NONE32
+        if y == NONE32 || (x != NONE32 && a.*.ranges[x].from < a.*.ranges[y].from) {
+            next = x
+            x = a.*.ranges[x].next
+        } else {
+            next = y
+            y = a.*.ranges[y].next
+        }
+        if last != NONE32 && a.*.ranges[last].to >= a.*.ranges[next].from {
+            if a.*.ranges[next].to > a.*.ranges[last].to { a.*.ranges[last].to = a.*.ranges[next].to }
+        } else {
+            if last == NONE32 { head = next } else { a.*.ranges[last].next = next }
+            last = next
+        }
+    }
+    if last != NONE32 { a.*.ranges[last].next = NONE32 }
+    it.*.ranges = head
+    // The move's own two uses are gone.
+    x = it.*.uses
+    y = a.*.intervals[from].uses
+    head = NONE32
+    last = NONE32
+    while x != NONE32 || y != NONE32 {
+        var next: u32 = NONE32
+        if y == NONE32 || (x != NONE32 && a.*.uses[x].pos <= a.*.uses[y].pos) {
+            next = x
+            x = a.*.uses[x].next
+        } else {
+            next = y
+            y = a.*.uses[y].next
+        }
+        if a.*.uses[next].pos | 1 == move | 1 { continue }
+        if last == NONE32 { head = next } else { a.*.uses[last].next = next }
+        last = next
+    }
+    if last != NONE32 { a.*.uses[last].next = NONE32 }
+    it.*.uses = head
+    it.*.from = a.*.ranges[it.*.ranges].from
+    x = it.*.ranges
+    while a.*.ranges[x].next != NONE32 { x = a.*.ranges[x].next }
+    it.*.to = a.*.ranges[x].to
+    it.*.cur = it.*.ranges
+    it.*.useCur = it.*.uses
+    const gone = &a.*.intervals[from]
+    gone.*.ranges = NONE32
+    gone.*.uses = NONE32
+    gone.*.cur = NONE32
+    gone.*.useCur = NONE32
+}
+
+// After iv.build, before iv.wishes and the scan.
+pub fn join(a: *iv.Alloc) -> void {
+    const m = a.*.m
+    const s = a.*.s
+    const l = &a.*.live
+    if a.*.moveCount == 0 { return }
+    const of = live.u32s(s, @intCast(usize, m.*.vregCount))
+    var v: u32 = 0
+    while v < m.*.vregCount {
+        of[v] = v
+        v += 1
+    }
+    const keys = live.u64s(s, a.*.moveCount)
+    var k: usize = 0
+    while k < a.*.moveCount {
+        const at = a.*.moveList[k * 3 + 2]
+        const freq = m.*.blocks[l.*.thingBlock[at / 2]].freq
+        keys[k] = (@intCast(u64, 0xFFFFFFFF - freq) << 32) | @intCast(u64, k)
+        k += 1
+    }
+    iv.sort(keys, a.*.moveCount)
+    var work: u64 = 0
+    var joined: u32 = 0
+    k = 0
+    while k < a.*.moveCount && work < WORK {
+        const move = @intCast(usize, keys[k] & 0xFFFFFFFF)
+        const at = a.*.moveList[move * 3 + 2]
+        const to = find(of, a.*.moveList[move * 3])
+        const from = find(of, a.*.moveList[move * 3 + 1])
+        k += 1
+        const inst = &m.*.insts[l.*.thingInst[at / 2]]
+        // (A narrower move changes the value: it clears what is above.)
+        if inst.*.op == insts.MOV && inst.*.width != 8 { continue }
+        if to == from {
+            inst.*.op = insts.NONE
+            inst.*.count = 0
+            dropUses(a, to, at)
+            a.*.fallen += 1
+            continue
+        }
+        if a.*.fixedReg[to] != NONE32 || a.*.fixedReg[from] != NONE32 { continue }
+        if a.*.remat[to] != 0 || a.*.remat[from] != 0 { continue }
+        if a.*.intervals[to].ranges == NONE32 || a.*.intervals[from].ranges == NONE32 { continue }
+        if meet(a, to, from, &work) { continue }
+        // (The one that is live between blocks is kept: the sets know it.)
+        var into = to
+        var gone = from
+        if l.*.globalOf[to] == NONE32 && l.*.globalOf[from] != NONE32 {
+            into = from
+            gone = to
+        }
+        absorb(a, into, gone, at)
+        of[gone] = into
+        m.*.vregs[into].def = NONE32
+        m.*.vregs[into].flags &= ~mir.V_REMAT
+        inst.*.op = insts.NONE
+        inst.*.count = 0
+        a.*.fallen += 1
+        joined += 1
+    }
+    if joined == 0 { return }
+    // Every operand by its register's new name.
+    var i: u32 = 0
+    while i < m.*.instCount {
+        const inst = &m.*.insts[i]
+        var n: u32 = 0
+        while n < @intCast(u32, inst.*.count) {
+            const word = m.*.operands[inst.*.first + n]
+            if mir.kindOf(word) == mir.K_REG {
+                const reg = mir.payloadOf(word)
+                const now = find(of, reg)
+                if now != reg { m.*.operands[inst.*.first + n] = (word & 0xFFFFFFFF) | (@intCast(u64, now) << 32) }
+            }
+            n += 1
+        }
+        i += 1
+    }
+    k = 0
+    while k < a.*.moveCount {
+        a.*.moveList[k * 3] = find(of, a.*.moveList[k * 3])
+        a.*.moveList[k * 3 + 1] = find(of, a.*.moveList[k * 3 + 1])
+        k += 1
+    }
+    k = 0
+    while k < a.*.sumCount {
+        a.*.sumList[k * 3] = find(of, a.*.sumList[k * 3])
+        a.*.sumList[k * 3 + 1] = find(of, a.*.sumList[k * 3 + 1])
+        k += 1
+    }
+    // The live sets.
+    const moved = live.u32s(s, @intCast(usize, l.*.globals))
+    var moves: u32 = 0
+    var g: u32 = 0
+    while g < l.*.globals {
+        const now = find(of, l.*.globalVreg[g])
+        if now != l.*.globalVreg[g] {
+            moved[moves] = g
+            moves += 1
+        }
+        g += 1
+    }
+    var b: u32 = 0
+    while b < m.*.blockCount {
+        const inward = live.liveInOf(l, b)
+        const outward = live.liveOutOf(l, b)
+        g = 0
+        while g < moves {
+            const now = l.*.globalOf[find(of, l.*.globalVreg[moved[g]])]
+            if live.bit(inward, moved[g]) {
+                live.clearBit(inward, moved[g])
+                live.setBit(inward, now)
+            }
+            if live.bit(outward, moved[g]) {
+                live.clearBit(outward, moved[g])
+                live.setBit(outward, now)
+            }
+            g += 1
+        }
+        b += 1
+    }
+}
+
+// A move of a register to itself names it no more.
+fn dropUses(a: *iv.Alloc, v: u32, at: u32) -> void {
+    const it = &a.*.intervals[v]
+    var last: u32 = NONE32
+    var u = it.*.uses
+    while u != NONE32 {
+        const next = a.*.uses[u].next
+        if a.*.uses[u].pos | 1 == at | 1 {
+            if last == NONE32 { it.*.uses = next } else { a.*.uses[last].next = next }
+        } else {
+            last = u
+        }
+        u = next
+    }
+    it.*.useCur = it.*.uses
+}

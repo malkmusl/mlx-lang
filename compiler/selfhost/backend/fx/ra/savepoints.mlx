@@ -1,6 +1,365 @@
-// Where the callee-saved registers are saved (design 8.2).
+// Where the frame is made (design 8.2, 12.1 C1).
 //
-// The foundation's form holds nothing yet. Lane 6.
+// A function that needs its frame on some ways only makes it where those
+// begin: `if (!p) return 0;` before the calls costs no push and no pop.
+// A block touches the frame when an instruction of it does
+// (x86/frame.mlx, `touches`: a call, a callee-saved register, a slot or
+// an object). For each such block the frame is made in the nearest
+// block above it (by dominance) that no loop goes around and whose ways
+// never leave what it dominates again: from there on every instruction
+// runs with the frame and every `ret` takes it down; nothing else does.
+// The blocks outside run as a leaf does, rsp where the caller left it
+// and rbp the caller's (std.crash's rule for a frameless leaf holds: x86/
+// layout.mlx puts what may fault out there before the first prologue).
+//
+// The values that live across a call are moved into their callee-saved
+// registers at the entry, often the only touch of the entry block: such
+// a move from a parameter's register, and the store of a parameter into
+// its slot, are made behind the prologue instead, and outside the one
+// register stands for the other: what reads the callee-saved one there
+// reads the parameter's own, what writes it writes that. For that
+// nothing outside may write the parameter's register itself, nor read it
+// where the other is written.
+//
+// It runs behind the allocation's checker and the peepholes, before the
+// layout; it changes places (Result.locations), marks the moves
+// (MI_DEAD, MFunc.sunk) and the returns outside (MInst.cc 1 of a ret).
+const ir = @import("../ir.mlx")
+const cfg = @import("../cfg.mlx")
 const mir = @import("../mir.mlx")
+const insts = @import("../x86/insts.mlx")
+const regs = @import("../x86/regs.mlx")
+const frame = @import("../x86/frame.mlx")
+const live = @import("./live.mlx")
 
-pub const BUILT: bool = false
+pub const BUILT: bool = true
+
+const NONE32: u32 = 0xFFFFFFFF
+// So many moves of the entry are looked at, so many places the frame is
+// made in at the most.
+const MOST_MOVES: u32 = 16
+const MOST_PLACES: u32 = 4
+
+const Shrink = struct {
+    m: *mir.MFunc
+    a: *const mir.Result
+    f: *ir.Func
+    // The moves of the entry: the instruction, the place written, the
+    // one read; 0: not taken.
+    moves: [MOST_MOVES]u32
+    to: [MOST_MOVES]u32
+    from: [MOST_MOVES]u32
+    count: u32
+}
+
+fn placeAt(x: *const Shrink, inst: *const mir.MInst, k: u32) -> u32 { return x.*.a.*.locations[inst.*.first + k] }
+
+fn callerSaved(place: u32) -> bool { return place < 32 && (place >= 16 || (regs.CALLEE_SAVED >> @intCast(u5, place)) & 1 == 0) }
+
+// The number of the entry's move the instruction is (NONE32: none).
+fn moveOf(x: *const Shrink, id: u32) -> u32 {
+    var k: u32 = 0
+    while k < x.*.count {
+        if x.*.moves[k] == id { return k }
+        k += 1
+    }
+    return NONE32
+}
+
+// The move that gave the callee-saved register its value.
+fn moveInto(x: *const Shrink, place: u32) -> u32 {
+    var k: u32 = 0
+    while k < x.*.count {
+        if x.*.moves[k] != NONE32 && x.*.to[k] == place && place < 32 { return k }
+        k += 1
+    }
+    return NONE32
+}
+
+fn collect(x: *Shrink) -> void {
+    const m = x.*.m
+    const mb = &m.*.blocks[m.*.order[0]]
+    x.*.count = 0
+    var k: u32 = 0
+    while k < mb.*.count && x.*.count < MOST_MOVES {
+        const id = mb.*.first + k
+        const inst = &m.*.insts[id]
+        k += 1
+        if inst.*.flags & mir.MI_DEAD != 0 || inst.*.count != 2 || (inst.*.op != insts.MOV && inst.*.op != insts.MOVS) || inst.*.width != 8 { continue }
+        if mir.kindOf(m.*.operands[inst.*.first]) != mir.K_REG || mir.kindOf(m.*.operands[inst.*.first + 1]) != mir.K_REG { continue }
+        const to = placeAt(x, inst, 0)
+        var from = placeAt(x, inst, 1)
+        // (Of a value already moved: from where that was.)
+        const before = moveInto(x, from)
+        if before != NONE32 { from = x.*.from[before] }
+        if !callerSaved(from) || callerSaved(to) || to == NONE32 { continue }
+        x.*.moves[x.*.count] = id
+        x.*.to[x.*.count] = to
+        x.*.from[x.*.count] = from
+        x.*.count += 1
+    }
+}
+
+// Whether the instruction needs the frame once the moves are behind the
+// prologue.
+fn needs(x: *const Shrink, id: u32) -> bool {
+    const m = x.*.m
+    const inst = &m.*.insts[id]
+    if !frame.touches(m, x.*.a, id) || moveOf(x, id) != NONE32 { return false }
+    if frame.touchesBeside(m, x.*.a, id) { return true }
+    // Only registers: reads of moved ones?
+    var k: u32 = 0
+    while k < @intCast(u32, inst.*.count) {
+        const word = m.*.operands[inst.*.first + k]
+        if mir.kindOf(word) == mir.K_REG && !callerSaved(placeAt(x, inst, k)) && moveInto(x, placeAt(x, inst, k)) == NONE32 { return true }
+        k += 1
+    }
+    return false
+}
+
+// Whether the entry's moves give a register that is written outside
+// its value from one that is read there too: then the one cannot stand
+// for the other.
+fn mixed(x: *const Shrink, outside: [*]const u8) -> bool {
+    const m = x.*.m
+    // The parameters' registers whose stand-ins are written, and those
+    // read under their own name (by two moves: neither).
+    var written: u32 = 0
+    var read: u32 = 0
+    var twice: u32 = 0
+    var k: u32 = 0
+    while k < x.*.count {
+        const own = @intCast(u32, 1) << @intCast(u5, x.*.from[k])
+        if read & own != 0 { twice |= own }
+        read |= own
+        k += 1
+    }
+    read = twice
+    var b: u32 = 0
+    while b < m.*.blockCount {
+        k = 0
+        while outside[b] != 0 && k < m.*.blocks[b].count {
+            const id = m.*.blocks[b].first + k
+            const inst = &m.*.insts[id]
+            k += 1
+            if inst.*.flags & mir.MI_DEAD != 0 || inst.*.op == insts.ENTRY || moveOf(x, id) != NONE32 { continue }
+            var n: u32 = 0
+            while n < @intCast(u32, inst.*.count) {
+                const word = m.*.operands[inst.*.first + n]
+                if mir.kindOf(word) == mir.K_REG && placeAt(x, inst, n) < 32 {
+                    const at = placeAt(x, inst, n)
+                    const move = moveInto(x, at)
+                    if move != NONE32 && (mir.roleOf(word) & mir.ROLE_DEF != 0 || mir.isTemp(word)) { written |= @intCast(u32, 1) << @intCast(u5, x.*.from[move]) }
+                    if move == NONE32 { read |= @intCast(u32, 1) << @intCast(u5, at) }
+                }
+                if mir.kindOf(word) == mir.K_PHYS { read |= @intCast(u32, 1) << @intCast(u5, live.physOf(word)) }
+                n += 1
+            }
+        }
+        b += 1
+    }
+    return written & read != 0
+}
+
+// Whether an instruction outside writes a register a move reads.
+fn overwrites(x: *const Shrink, rows: [*]insts.Row, id: u32) -> bool {
+    const m = x.*.m
+    const inst = &m.*.insts[id]
+    if inst.*.op == insts.ENTRY || moveOf(x, id) != NONE32 { return false }
+    var written = rows[inst.*.op].clobbers & 0xFFFF
+    if rows[inst.*.op].clobbers & insts.CLOBBERS_XMM != 0 { written |= 0xFFFF0000 }
+    if m.*.clobberCount != 0 && m.*.clobberOf[id] != NONE32 { written |= (m.*.clobbers[m.*.clobberOf[id]] & 0xFFFF) | (m.*.clobbers[m.*.clobberOf[id] + 1] << 16) }
+    var k: u32 = 0
+    while k < @intCast(u32, inst.*.count) {
+        const word = m.*.operands[inst.*.first + k]
+        if mir.kindOf(word) == mir.K_REG && (mir.roleOf(word) & mir.ROLE_DEF != 0 || mir.isTemp(word)) && placeAt(x, inst, k) < 32 { written |= @intCast(u32, 1) << @intCast(u5, placeAt(x, inst, k)) }
+        if mir.kindOf(word) == mir.K_PHYS && mir.roleOf(word) & mir.ROLE_DEF != 0 { written |= @intCast(u32, 1) << @intCast(u5, live.physOf(word)) }
+        k += 1
+    }
+    k = 0
+    while k < x.*.count {
+        if (written >> @intCast(u5, x.*.from[k])) & 1 != 0 { return true }
+        k += 1
+    }
+    return false
+}
+
+// Per block of the Func: whether every way out of what it dominates ends
+// there, and no loop goes around it.
+fn closed(f: *ir.Func, m: *mir.MFunc, out: [*]u8) -> bool {
+    var b: u32 = 0
+    while b < f.*.blockCount {
+        out[b] = if f.*.blocks[b].depth == 0 { 1 } else { 0 }
+        b += 1
+    }
+    var work: u64 = 0
+    b = 0
+    while b < m.*.blockCount {
+        const mb = &m.*.blocks[b]
+        var way: u32 = 0
+        while way < 2 {
+            const to = if way == 0 { mb.*.succ0 } else { mb.*.succ1 }
+            way += 1
+            if to == NONE32 || m.*.blocks[to].irBlock == mb.*.irBlock { continue }
+            var at = mb.*.irBlock
+            while !cfg.dominates(f, at, m.*.blocks[to].irBlock) {
+                out[at] = 0
+                at = f.*.blocks[at].idom
+                work += 1
+                if work > 4000000 { return false }
+            }
+        }
+        b += 1
+    }
+    return true
+}
+
+pub fn place(m: *mir.MFunc, a: *const mir.Result) -> void {
+    m.*.placeCount = 0
+    m.*.sunkCount = 0
+    const f = m.*.f
+    if f.*.flags & ir.F_IRREDUCIBLE != 0 || m.*.blockCount < 3 { return }
+    const s = m.*.session
+    var b: u32 = 0
+    while b < m.*.blockCount {
+        if m.*.blocks[b].irBlock == NONE32 { return }
+        b += 1
+    }
+    var x: Shrink = undefined
+    x.m = m
+    x.a = a
+    x.f = f
+    collect(&x)
+    const entry = m.*.blocks[m.*.order[0]].irBlock
+    // The entry's own needs decide the most cases.
+    var k: u32 = 0
+    const first = &m.*.blocks[m.*.order[0]]
+    while k < first.*.count {
+        if needs(&x, first.*.first + k) { return }
+        k += 1
+    }
+    const mark = ir.mark(s)
+    const ends = ir.alloc(s, @intCast(usize, f.*.blockCount) + 1, 1)
+    if !closed(f, m, ends) {
+        ir.release(s, mark)
+        return
+    }
+    var places: [MOST_PLACES]u32 = undefined
+    var count: u32 = 0
+    b = 0
+    while b < m.*.blockCount {
+        const mb = &m.*.blocks[b]
+        b += 1
+        var wants = false
+        k = 0
+        while k < mb.*.count && !wants {
+            if needs(&x, mb.*.first + k) { wants = true }
+            k += 1
+        }
+        if !wants { continue }
+        var at = mb.*.irBlock
+        while at != entry && ends[at] == 0 { at = f.*.blocks[at].idom }
+        if at == entry {
+            ir.release(s, mark)
+            return
+        }
+        // Beside those there are: under one of them, or above some.
+        var under = false
+        var kept: u32 = 0
+        k = 0
+        while k < count {
+            if cfg.dominates(f, places[k], at) { under = true }
+            if !cfg.dominates(f, at, places[k]) || places[k] == at {
+                places[kept] = places[k]
+                kept += 1
+            }
+            k += 1
+        }
+        count = kept
+        if under { continue }
+        if count == MOST_PLACES {
+            ir.release(s, mark)
+            return
+        }
+        places[count] = at
+        count += 1
+    }
+    ir.release(s, mark)
+    if count == 0 { return }
+    // Is anything gained: the frame made less often than the function is
+    // called?
+    var often: u64 = 0
+    k = 0
+    while k < count {
+        often += @intCast(u64, f.*.blocks[places[k]].freq)
+        k += 1
+    }
+    if often >= @intCast(u64, f.*.blocks[entry].freq) { return }
+    // What stays outside; does it leave the parameters' registers alone?
+    var rows: [*]insts.Row = undefined
+    unsafe { rows = @ptrCast([*]insts.Row, ir.alloc(s, @intCast(usize, insts.ROWS) * @sizeOf(insts.Row), 4)) }
+    insts.fill(rows)
+    const outside = ir.alloc(s, @intCast(usize, m.*.blockCount) + 1, 1)
+    b = 0
+    while b < m.*.blockCount {
+        outside[b] = 1
+        k = 0
+        while k < count {
+            if cfg.dominates(f, places[k], m.*.blocks[b].irBlock) { outside[b] = 0 }
+            k += 1
+        }
+        if outside[b] != 0 && x.count != 0 {
+            k = 0
+            while k < m.*.blocks[b].count {
+                const id = m.*.blocks[b].first + k
+                if m.*.insts[id].flags & mir.MI_DEAD == 0 && overwrites(&x, rows, id) { return }
+                k += 1
+            }
+        }
+        b += 1
+    }
+    if mixed(&x, outside) { return }
+    // It is done.
+    b = 0
+    while b < m.*.blockCount {
+        const mb = &m.*.blocks[b]
+        k = 0
+        while k < count {
+            // (The block's first machine block; a switch has more.)
+            if mb.*.irBlock == places[k] {
+                m.*.places[k] = b
+                places[k] = NONE32
+                m.*.placeCount += 1
+            }
+            k += 1
+        }
+        if outside[b] != 0 {
+            k = 0
+            while k < mb.*.count {
+                const id = mb.*.first + k
+                const inst = &m.*.insts[id]
+                k += 1
+                // (The moves keep their own places.)
+                if inst.*.flags & mir.MI_DEAD != 0 || moveOf(&x, id) != NONE32 { continue }
+                if inst.*.op == insts.RET { inst.*.cc = 1 }
+                var o: u32 = 0
+                while o < @intCast(u32, inst.*.count) {
+                    if mir.kindOf(m.*.operands[inst.*.first + o]) == mir.K_REG {
+                        const move = moveInto(&x, placeAt(&x, inst, o))
+                        if move != NONE32 { a.*.locations[inst.*.first + o] = x.from[move] }
+                    }
+                    o += 1
+                }
+            }
+        }
+        b += 1
+    }
+    m.*.outside = outside
+    k = 0
+    while k < x.count {
+        m.*.insts[x.moves[k]].flags |= mir.MI_DEAD
+        m.*.sunk[k] = x.moves[k]
+        k += 1
+    }
+    m.*.sunkCount = x.count
+}

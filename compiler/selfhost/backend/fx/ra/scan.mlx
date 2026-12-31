@@ -6,9 +6,13 @@
 // The intervals are taken in the order of their starts. One gets the
 // register it wishes for or a free one; a register free only for a
 // while is taken for that while and the rest of the interval comes
-// back into the scan; when none is free the interval whose next use
-// is farthest goes to its slot and comes back before the next
-// instruction that needs it in a register. A call's destroyed
+// back into the scan; when none is free the interval that costs least
+// goes to its slot (`price`: how often it is loaded again, a constant's
+// definition cheaper than a load, over how long the register is free
+// then) and comes back before the next instruction that needs it in a
+// register. One that goes inside a loop and is not named in it goes in
+// front of the loop. The blocks stand in ra/order.mlx's order, loops in
+// one piece and what never runs last. A call's destroyed
 // registers are fixed ranges, so an interval that lives across a call
 // gets a callee-saved register or is split round the call.
 //
@@ -26,7 +30,10 @@ const mir = @import("../mir.mlx")
 const insts = @import("../x86/insts.mlx")
 const regs = @import("../x86/regs.mlx")
 const live = @import("./live.mlx")
+const blocks = @import("./order.mlx")
 const iv = @import("./intervals.mlx")
+const coalesce = @import("./coalesce.mlx")
+const client = @import("../client.mlx")
 const slots = @import("./slots.mlx")
 const resolve = @import("./resolve.mlx")
 
@@ -184,22 +191,54 @@ fn splitTail(sc: *Scan, id: u32, place: u32) -> void {
 // not repeated in the loop.
 fn outOfLoops(a: *iv.Alloc, from: u32, use: u32) -> u32 {
     const l = &a.*.live
-    const first = l.*.thingBlock[from / 2]
-    const last = l.*.thingBlock[use / 2]
+    const first = l.*.blockFrom[l.*.thingBlock[from / 2]]
+    var b = l.*.thingBlock[use / 2]
     var place = use
-    if last <= first { return place }
-    var least = l.*.depth[last]
-    if least == 0 { return place }
-    var b = last
-    while b > first {
-        b -= 1
+    var least = l.*.depth[b]
+    while least != 0 && l.*.blockFrom[b] > first {
+        const start = l.*.blockFrom[b]
+        b = l.*.thingBlock[start / 2 - 1]
         if l.*.depth[b] < least {
             least = l.*.depth[b]
-            place = l.*.blockFrom[b + 1]
-            if least == 0 { break }
+            place = start
         }
     }
     return place
+}
+
+// How often the block of a place is run (sixteenths; never 0).
+fn often(a: *iv.Alloc, pos: u32) -> u64 { return @intCast(u64, a.*.m.*.blocks[a.*.live.thingBlock[pos / 2]].freq) * 16 + 1 }
+
+// What it costs when interval `id` is in its slot from `pos` up to its
+// next use at or after `named`: the load there (or in front of its loop,
+// or on the way back to the loop's start where no use follows), twice as
+// dear as a constant made again, and the store, if nothing is stored
+// yet. `until` is that use, or the interval's end.
+fn price(a: *iv.Alloc, id: u32, pos: u32, named: u32, until: *u32) -> u64 {
+    const it = &a.*.intervals[id]
+    const v = it.*.vreg
+    const next = iv.firstUse(a, id, named, 0)
+    var load: u64 = 0
+    if next == NONE32 {
+        until.* = it.*.to
+        if it.*.to > pos { load = often(a, it.*.to - 1) }
+    } else {
+        until.* = next
+        const place = outOfLoops(a, pos, next)
+        load = often(a, if place == next { next } else { place - 1 })
+    }
+    if a.*.remat[v] != 0 { return load }
+    load *= 2
+    if a.*.needsSlot[v] == 0 {
+        var store = often(a, pos)
+        const def = a.*.m.*.vregs[v].def
+        if def != NONE32 && def < a.*.m.*.instCount {
+            const once = often(a, a.*.live.instPos[def])
+            if once < store { store = once }
+        }
+        load += store
+    }
+    return load
 }
 
 // The interval goes to its slot from its start; what follows the next
@@ -297,8 +336,13 @@ fn tryFree(sc: *Scan, id: u32) -> bool {
     if wish == NONE32 && it.*.hintTo != NONE32 && a.*.intervals[it.*.hintTo].reg == iv.NOREG && a.*.intervals[it.*.hintTo].ranges != NONE32 {
         // The move's target has no register yet: one that it can have
         // for its whole life too (over the calls it lives across), so
-        // that the move falls away.
+        // that the move falls away; first the one it wishes for.
+        const theirs = a.*.intervals[it.*.hintTo].hintReg
         k = 0
+        if theirs != NONE32 && theirs >= base && theirs < base + 16 && free[theirs - base] >= it.*.to && iv.fixedIntersection(a, a.*.intervals[it.*.hintTo].ranges, theirs) == NONE32 {
+            wish = theirs
+            k = count
+        }
         while k < count {
             if free[tries[k] - base] >= it.*.to && iv.fixedIntersection(a, a.*.intervals[it.*.hintTo].ranges, tries[k]) == NONE32 {
                 wish = tries[k]
@@ -314,8 +358,14 @@ fn tryFree(sc: *Scan, id: u32) -> bool {
         k = 0
         while k < count {
             if free[tries[k] - base] >= it.*.to {
-                best = tries[k]
-                break
+                // (Not one that a value coming later ends in, while
+                // another costs nothing either.)
+                const costs = tries[k] < 16 && ((regs.CALLEE_SAVED >> @intCast(u5, tries[k])) & 1) != 0
+                if best == NONE32 { best = tries[k] } else if costs { break }
+                if !iv.takesWished(a, id, tries[k]) {
+                    best = tries[k]
+                    break
+                }
             }
             k += 1
         }
@@ -346,6 +396,14 @@ fn tryFree(sc: *Scan, id: u32) -> bool {
     return true
 }
 
+const NEVER_CHEAP: u64 = 0xFFFFFFFFFFFFFFFF
+
+// The price over the places the register is free for.
+fn perPlace(cost: u64, pos: u32, until: u32) -> u64 {
+    if until <= pos { return NEVER_CHEAP - 1 }
+    return cost * 1024 / @intCast(u64, until - pos)
+}
+
 fn allocateBlocked(sc: *Scan, id: u32) -> bool {
     const a = sc.*.a
     const pos = a.*.intervals[id].from
@@ -353,10 +411,16 @@ fn allocateBlocked(sc: *Scan, id: u32) -> bool {
     const base: u32 = if class == 0 { 0 } else { 16 }
     var use: [16]u32 = undefined
     var block: [16]u32 = undefined
+    // What it costs to take the register; whether only constants go.
+    var costs: [16]u64 = undefined
+    var made: [16]bool = undefined
+    var until: u32 = 0
     var r: u32 = 0
     while r < 16 {
         use[r] = if iv.allocatable(a, base + r) { NONE32 } else { 0 }
         block[r] = use[r]
+        costs[r] = 0
+        made[r] = true
         r += 1
     }
     var k: u32 = 0
@@ -365,9 +429,9 @@ fn allocateBlocked(sc: *Scan, id: u32) -> bool {
         const other = &a.*.intervals[other_id]
         if other.*.reg >= base && other.*.reg < base + 16 {
             if evictable(a, other_id, pos) {
-                // (An interval nobody names any more is the best to go.)
-                const next = iv.firstUse(a, other_id, pos, 0)
-                if next < use[other.*.reg - base] { use[other.*.reg - base] = next }
+                costs[other.*.reg - base] += price(a, other_id, pos, pos, &until)
+                if until < use[other.*.reg - base] { use[other.*.reg - base] = until }
+                if a.*.remat[other.*.vreg] == 0 { made[other.*.reg - base] = false }
             } else {
                 use[other.*.reg - base] = 0
             }
@@ -380,8 +444,9 @@ fn allocateBlocked(sc: *Scan, id: u32) -> bool {
         const other = &a.*.intervals[other_id]
         if other.*.reg >= base && other.*.reg < base + 16 && use[other.*.reg - base] != 0 {
             if iv.intersection(a, other.*.cur, a.*.intervals[id].ranges) != NONE32 {
-                const next = iv.firstUse(a, other_id, pos, 0)
-                if next < use[other.*.reg - base] { use[other.*.reg - base] = next }
+                costs[other.*.reg - base] += price(a, other_id, pos, pos, &until)
+                if until < use[other.*.reg - base] { use[other.*.reg - base] = until }
+                if a.*.remat[other.*.vreg] == 0 { made[other.*.reg - base] = false }
             }
         }
         k += 1
@@ -399,21 +464,48 @@ fn allocateBlocked(sc: *Scan, id: u32) -> bool {
     }
     var tries: [16]u32 = undefined
     const count = order(a, class, &tries)
+    // This interval's own price: with a use here, the use in the slot and
+    // the way to the next one.
+    const first_any = iv.firstUse(a, id, pos, 0)
+    const forced = iv.usesAt(a, id, pos) & iv.U_MUST != 0
+    var mine: u64 = NEVER_CHEAP
+    if !forced {
+        var cost = price(a, id, pos, if first_any == pos { pos + 1 } else { pos }, &until)
+        if first_any == pos { cost += often(a, pos) }
+        mine = perPlace(cost, pos, until)
+    }
     var best: u32 = NONE32
-    var farthest: u32 = 0
+    var least: u64 = NEVER_CHEAP
     k = 0
     while k < count {
-        if use[tries[k] - base] > farthest {
-            best = tries[k]
-            farthest = use[tries[k] - base]
+        r = tries[k] - base
+        // (Who takes a register before the other one's next use only to
+        // lose it there has nothing of it; a constant made again is
+        // made anywhere.)
+        if use[r] > pos + 1 && (forced || made[r] || use[r] > first_any) {
+            const each = perPlace(costs[r], pos, use[r])
+            if each < least {
+                best = tries[k]
+                least = each
+            }
         }
         k += 1
     }
-    const first_any = iv.firstUse(a, id, pos, 0)
-    const first_must = iv.firstUse(a, id, pos, iv.U_MUST)
-    if first_must == NONE32 || best == NONE32 || farthest < first_any || farthest <= pos {
-        // Every register is needed sooner than this interval: it is
-        // the one that waits in its slot.
+    if best == NONE32 && forced {
+        // (A register for the moment: the one named latest.)
+        var farthest: u32 = pos
+        k = 0
+        while k < count {
+            if use[tries[k] - base] > farthest {
+                best = tries[k]
+                farthest = use[tries[k] - base]
+            }
+            k += 1
+        }
+    }
+    if best == NONE32 || (!forced && least >= mine) {
+        // Every register is dearer than this interval: it is the one
+        // that waits in its slot.
         return toSlot(sc, id, true)
     }
     // The register is taken from who has it.
@@ -436,7 +528,14 @@ fn allocateBlocked(sc: *Scan, id: u32) -> bool {
             sc.*.activeCount -= 1
             sc.*.active[k] = sc.*.active[sc.*.activeCount]
             var rest = other_id
-            if a.*.intervals[other_id].from < pos { rest = iv.split(a, other_id, pos) }
+            if a.*.intervals[other_id].from < pos {
+                // (Not named since a loop began that this place is in:
+                // it goes in front of the loop, not in every round.)
+                const last = iv.lastUse(a, other_id, pos)
+                var place = pos
+                if last != NONE32 { place = outOfLoops(a, last, pos) }
+                rest = iv.split(a, other_id, if place > a.*.intervals[other_id].from { place } else { pos })
+            }
             a.*.intervals[rest].reg = iv.NOREG
             if !toSlot(sc, rest, true) { return false }
         } else {
@@ -616,6 +715,8 @@ pub fn allocateCounted(m: *mir.MFunc, s: *ir.Session, out: *mir.Result, stats: *
     a.failure = iv.FAIL_NONE
     a.failurePos = 0
     a.piecesIndexed = false
+    a.moveCount = 0
+    a.sumCount = 0
     stats.*.intervals = 0
     stats.*.splits = 0
     stats.*.spills = 0
@@ -624,6 +725,7 @@ pub fn allocateCounted(m: *mir.MFunc, s: *ir.Session, out: *mir.Result, stats: *
     stats.*.fallen = 0
     stats.*.slots = 0
     stats.*.failure = iv.FAIL_NONE
+    if s.*.config.plain & client.PLAIN_ORDER == 0 { blocks.order(m, s) }
     var ok = sound(m)
     if !ok { a.failure = iv.FAIL_INPUT }
     if ok { ok = resolve.legalize(&a) }
@@ -632,7 +734,11 @@ pub fn allocateCounted(m: *mir.MFunc, s: *ir.Session, out: *mir.Result, stats: *
         ok = false
     }
     if ok { ok = iv.build(&a) }
-    if ok { ok = scan(&a) }
+    if ok {
+        if s.*.config.plain & client.PLAIN_MOVES == 0 { coalesce.join(&a) }
+        iv.wishes(&a)
+        ok = scan(&a)
+    }
     if ok {
         slots.assign(&a)
         ok = resolve.rewrite(&a, out)

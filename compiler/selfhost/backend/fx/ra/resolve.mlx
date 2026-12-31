@@ -11,9 +11,13 @@
 // moves are the edge's: at the end of a predecessor with one successor,
 // else at the start of the block (selection has split the critical
 // edges, 12.1 C18). All moves at one place are one parallel copy; a
-// ring among registers goes through a scratch slot. Going into the
-// slot costs no move: a virtual register that has a slot is stored
-// after each of its definitions (several after a join, 12.1 C15).
+// ring among registers goes through a scratch slot.
+//
+// A virtual register that has a slot is stored after each of its
+// definitions (several after a join, 12.1 C15), and going into the slot
+// costs nothing then; or it is stored where it goes into the slot, and
+// its definitions cost nothing: what is done less often. (A pointer that
+// walks through a loop and is kept in memory behind it is written once.)
 //
 // Everything put in carries MI_ALLOCATOR_MOVE or MI_REMAT and its
 // operands name the virtual register moved, so ra/check.mlx can follow
@@ -41,6 +45,7 @@ const NONE32: u32 = 0xFFFFFFFF
 // register (REMAT + v).
 const SCRATCH: u32 = 0x3FFFFFFF
 const REMAT: u32 = 0x40000000
+const NEVER: u64 = 0xFFFFFFFFFFFFFFFF
 
 const Builder = struct {
     a: *iv.Alloc
@@ -291,12 +296,12 @@ fn emitGroup(b: *Builder, ms: *const Moves, key: u32, source: u32) -> void {
     var count: u32 = 0
     const first = group(ms, key, &count)
     if count == 0 { return }
-    var moves: [32]pcopy.Move = undefined
-    var out: [64]pcopy.Move = undefined
-    var work: [32]u32 = undefined
+    var moves: [64]pcopy.Move = undefined
+    var out: [128]pcopy.Move = undefined
+    var work: [64]u32 = undefined
     // What each place holds while the moves are done one by one.
-    var place: [66]u32 = undefined
-    var holder: [66]u32 = undefined
+    var place: [132]u32 = undefined
+    var holder: [132]u32 = undefined
     var places: u32 = 0
     var k: u32 = 0
     while k < count {
@@ -378,6 +383,10 @@ pub fn rewrite(a: *iv.Alloc, out: *mir.Result) -> bool {
         v += 1
     }
     var stores: u32 = 0
+    // Per virtual register: how often its definitions and its ways into
+    // the slot are run; NEVER: there is a way no store can be put on.
+    const at_defs = live.u64s(s, @intCast(usize, vregs))
+    const at_ways = live.u64s(s, @intCast(usize, vregs))
     var k: u32 = 0
     while k < m.*.blockCount {
         const block = m.*.order[k]
@@ -417,6 +426,7 @@ pub fn rewrite(a: *iv.Alloc, out: *mir.Result) -> bool {
                                     return false
                                 }
                                 stores += 1
+                                at_defs[reg] += @intCast(u64, m.*.blocks[block].freq) + 1
                             }
                         }
                     } else if pass == 0 {
@@ -434,7 +444,13 @@ pub fn rewrite(a: *iv.Alloc, out: *mir.Result) -> bool {
     var ms: Moves = undefined
     ms.cap = 64
     ms.count = 0
-    unsafe { ms.list = @ptrCast([*]Move, ir.alloc(s, 64 * @sizeOf(Move), 4)) }
+    var ways: Moves = undefined
+    ways.cap = 64
+    ways.count = 0
+    unsafe {
+        ms.list = @ptrCast([*]Move, ir.alloc(s, 64 * @sizeOf(Move), 4))
+        ways.list = @ptrCast([*]Move, ir.alloc(s, 64 * @sizeOf(Move), 4))
+    }
     v = 0
     while v < vregs {
         var id = v
@@ -460,6 +476,19 @@ pub fn rewrite(a: *iv.Alloc, out: *mir.Result) -> bool {
                                 return false
                             }
                             addMove(a, &ms, p / 2, v, from, nt.*.reg)
+                        }
+                    }
+                }
+                if nt.*.from == it.*.to && nt.*.reg == iv.SPILL && a.*.needsSlot[v] != 0 && it.*.reg < 32 && at_ways[v] != NEVER {
+                    const p = nt.*.from
+                    const thing = p / 2
+                    // (Begun by a definition: nothing comes from before.
+                    // Between what an instruction reads and writes: in
+                    // front of it, where the piece before must be there.)
+                    if (p & 1 == 0 || iv.usesAt(a, next, p) & iv.U_DEF == 0) && l.*.thingInst[thing] != NONE32 {
+                        if p & 0xFFFFFFFE > l.*.branchPos[l.*.thingBlock[thing]] || (p & 1 != 0 && it.*.from >= p - 1) { at_ways[v] = NEVER } else {
+                            addMove(a, &ways, thing, v, it.*.reg, 64 + a.*.slotOf[v])
+                            at_ways[v] += @intCast(u64, m.*.blocks[l.*.thingBlock[thing]].freq) + 1
                         }
                     }
                 }
@@ -502,12 +531,29 @@ pub fn rewrite(a: *iv.Alloc, out: *mir.Result) -> bool {
                             }
                         }
                     }
+                    if here != NONE32 && there != NONE32 && a.*.intervals[here].reg == iv.SPILL && a.*.intervals[there].reg < 32 && a.*.needsSlot[reg] != 0 && at_ways[reg] != NEVER {
+                        const slot = 64 + a.*.slotOf[reg]
+                        if at_end {
+                            addMove(a, &ways, l.*.things + pred, reg, a.*.intervals[there].reg, slot)
+                            at_ways[reg] += @intCast(u64, m.*.blocks[pred].freq) + 1
+                        } else if pred_count != 1 { at_ways[reg] = NEVER } else {
+                            addMove(a, &ways, l.*.blockFrom[block] / 2, reg, a.*.intervals[there].reg, slot)
+                            at_ways[reg] += @intCast(u64, m.*.blocks[block].freq) + 1
+                        }
+                    }
                 }
                 g += 1
             }
             q += 1
         }
         block += 1
+    }
+    // Which registers are stored on their ways.
+    k = 0
+    while k < ways.count {
+        const move = &ways.list[k]
+        if at_ways[move.*.vreg] < at_defs[move.*.vreg] { addMove(a, &ms, move.*.key, move.*.vreg, move.*.from, move.*.to) }
+        k += 1
     }
     ms.sorted = live.u64s(s, @intCast(usize, ms.count))
     k = 0
@@ -516,12 +562,12 @@ pub fn rewrite(a: *iv.Alloc, out: *mir.Result) -> bool {
         k += 1
     }
     iv.sort(ms.sorted, @intCast(usize, ms.count))
-    // (Every target of a group is a register, each once.)
+    // (Every target of a group is a register or a slot, each once.)
     k = 0
     var run: u32 = 0
     while k < ms.count {
         if k > 0 && (ms.sorted[k] >> 32) == (ms.sorted[k - 1] >> 32) { run += 1 } else { run = 1 }
-        if run > 32 {
+        if run > 64 {
             a.*.failure = iv.FAIL_EDGE
             return false
         }
@@ -564,7 +610,7 @@ pub fn rewrite(a: *iv.Alloc, out: *mir.Result) -> bool {
                 if mir.kindOf(word) == mir.K_REG && live.writes(word) {
                     const reg = mir.payloadOf(word)
                     const place = a.*.locations[old.*.first + n]
-                    if a.*.needsSlot[reg] != 0 && place < 64 {
+                    if a.*.needsSlot[reg] != 0 && place < 64 && at_ways[reg] >= at_defs[reg] {
                         emitMove(&b, mir.MI_ALLOCATOR_MOVE, reg, 64 + a.*.slotOf[reg], mir.C_ANY, reg, place, old.*.source)
                         a.*.moves += 1
                     }
