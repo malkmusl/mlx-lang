@@ -883,7 +883,8 @@ keeps_values_out_of_the_frame() {
     local probe output
     probe=$(mktemp -d mlx-out/probe.XXXXXX)
     local ok=1
-    output=$("$1" tests/341_values_out_of_frame_runtime.mlx -o "$probe/probe" 2>&1) || true
+    # (The count is the old code generator's: the fast one does it in its passes.)
+    output=$(MLX_FX=0 "$1" tests/341_values_out_of_frame_runtime.mlx -o "$probe/probe" 2>&1) || true
     if grep -q "values kept out of the frame: [1-9]" <<< "$output"; then
         local status=0
         "$probe/probe" > /dev/null 2>&1 || status=$?
@@ -1154,7 +1155,8 @@ shifts_powers_of_two() {
     local probe output
     probe=$(mktemp -d mlx-out/probe.XXXXXX)
     local ok=1
-    output=$("$1" tests/448_power_of_two_division_runtime.mlx -o "$probe/probe" 2>&1) || true
+    # (The count is the old code generator's: the fast one does it in its passes.)
+    output=$(MLX_FX=0 "$1" tests/448_power_of_two_division_runtime.mlx -o "$probe/probe" 2>&1) || true
     if grep -q "divisions and products by a power of two shifted: [1-9]" <<< "$output"; then
         local status=0
         "$probe/probe" > /dev/null 2>&1 || status=$?

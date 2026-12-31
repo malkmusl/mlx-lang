@@ -3,7 +3,7 @@
 # docs/internals/fast-backend.md, "Mlx's functions"): mlx4 with MLX_FX=1 and 2,
 # compared with the way it makes code without.
 #
-#   - Without MLX_FX and with MLX_FX=0 a program is the same bytes.
+#   - Without MLX_FX and with MLX_FX=2 a program is the same bytes.
 #   - tests/fx/mlx: each program exits 13 with every level, the verifier
 #     running after every pass, and no function of it is refused.
 #     inliner.mlx: nothing `acts` calls is still a call, what must stay
@@ -68,7 +68,8 @@ for file in "$tests"/*.mlx; do
     name=$(basename "$file" .mlx)
     "$compiler" --quiet "$file" -o "$work/$name.plain" || fail "$name.mlx does not compile"
     MLX_FX=0 "$compiler" --quiet "$file" -o "$work/$name.0" || fail "$name.mlx does not compile with MLX_FX=0"
-    cmp -s "$work/$name.plain" "$work/$name.0" || fail "$name.mlx: MLX_FX=0 makes other bytes than no MLX_FX"
+    MLX_FX=2 "$compiler" --quiet "$file" -o "$work/$name.two" || fail "$name.mlx does not compile with MLX_FX=2"
+    cmp -s "$work/$name.plain" "$work/$name.two" || fail "$name.mlx: no MLX_FX makes other bytes than MLX_FX=2"
     for level in 1 2; do
         MLX_FX=$level MLX_FX_VERIFY=2 MLX_FX_STATS=1 "$compiler" --quiet "$file" -o "$work/$name.$level" > "$work/log" 2>&1 || fail "$name.mlx does not compile with MLX_FX=$level: $(tail -2 "$work/log")"
         grep -q '^fx: functions taken [1-9]' "$work/log" || fail "$name.mlx: MLX_FX=$level takes no function"

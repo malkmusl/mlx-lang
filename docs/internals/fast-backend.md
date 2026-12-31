@@ -3,9 +3,9 @@
 `compiler/selfhost/backend/fx` is a second way from the low-level IR
 (`compiler/selfhost/ir/lir.mlx`) to machine code: an SSA IR with passes on
 it, a machine IR, a register allocation over whole functions. mlx-cc and
-mlx4 both lower to the LIR, so both can use it. It is switched off unless
-`MLX_FX` says otherwise; with `MLX_FX=0` or without the variable every
-object is what it was.
+mlx4 both lower to the LIR, so both can use it. It is what runs: with
+all its passes (`MLX_FX=2`) where nothing is said. `MLX_FX=0` is the way
+from the LIR to machine code that was there before it.
 
 This page says what is built.
 
@@ -16,7 +16,7 @@ front end -> LIR -> import_lir -> Func -> passes (driver) -> x86/select -> ra ->
                                                           \-> export_lir -> LIR -> old back end
 ```
 
-The first line is what `MLX_FX=2` with `MLX_FX_BACKEND=x86` does: the
+The first line is what runs where nothing is said: the
 machine code is the fast back end's own ("The machine code" below). The
 second line (`MLX_FX_BACKEND=lir`, mlx-cc only) is there so that a pass
 can be tested on whole C programs apart from the code generation: what
@@ -382,7 +382,7 @@ All are environment variables of mlx-cc; mlx4 reads `MLX_FX`,
 
 | Variable | Meaning |
 |---|---|
-| `MLX_FX=0\|1\|2` | off; on without the inliner and the loop passes; all passes |
+| `MLX_FX=0\|1\|2` | off; on without the inliner and the loop passes; all passes (the default) |
 | `MLX_FX_VERIFY=0\|1\|2` | the verifier: never; after a pass that changed something (default); after every pass, and memory given back to the arena is overwritten with 0xA5, so that a pass reading what it gave back fails at once |
 | `MLX_FX_SELFCHECK=N` | after every pass, compare with the form before it on N inputs; with `MLX_FX_DUMP` a difference shows how both runs ended and both texts |
 | `MLX_FX_PASSES=-gvn,+licm,none,all` | passes off and on by name |
@@ -392,7 +392,7 @@ All are environment variables of mlx-cc; mlx4 reads `MLX_FX`,
 | `MLX_FX_MAX_NODES=N` | larger functions stay with the old way (default 400000) |
 | `MLX_FX_DUMP=TEXT[:PASS]` | the text form of the functions whose name holds TEXT (`all`), after PASS (`import`, a pass name, `end`, `all`) |
 | `MLX_FX_STATS=1` | on stderr: functions and instructions seen, taken, refused by reason, rewrites per pass |
-| `MLX_FX_BACKEND=x86` | the machine IR, its register allocation and its emitter instead of the way back to LIR |
+| `MLX_FX_BACKEND=x86\|lir` | the machine IR, its register allocation and its emitter (the default); mlx-cc only: the way back to the LIR and the old back end's machine code |
 | `MLX_FX_RA=simple` | the simple allocator instead of the linear scan |
 | `MLX_FX_CHECK=1` | the checker of the register allocation after each function |
 | `MLX_FX_PLAIN=N` | steps of the machine code left out, the sum of: 1 loads read in place, 2 registers joined, 4 peepholes, 8 the order of the blocks, 16 save points, 32 functions without a frame, 64 the order in which the allocator sees the blocks, 128 a callee-saved register taken from a value that loses less, 256 values that come back where the ways are seldom taken, 512 what is guessed of a branch's ways, 1024 values stored round calls on ways seldom taken instead of a callee-saved register more |

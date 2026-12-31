@@ -47,8 +47,8 @@
 #     after every pass, print what they should; at least nine functions
 #     in ten are taken; the same with MLX_FX=2 (the inliner beside
 #     mlx-cc's own, alone with MLX_CC_INLINE=0, and with our own machine
-#     code, where a function is lowered once); with MLX_FX=0 and
-#     without it the objects are the same bytes;
+#     code, where a function is lowered once); without MLX_FX the
+#     objects are those of MLX_FX=2;
 #   - a fence of the compiler's order, a keep_alive and an opaque_value
 #     of the LIR are imported, kept by every pass and exported
 #     (compiler/cc/tests/barriers.c);
@@ -65,6 +65,9 @@ trap 'rm -rf -- "${work:?}"' EXIT
 fail() { echo "FAIL $1" >&2; exit 1; }
 compiler=${MLX_COMPILER:-mlx-out/bin/compiler/mlx4}
 fx_dir=compiler/selfhost/backend/fx
+# The way back to the LIR where a row names no other: the passes are seen
+# there by themselves.
+export MLX_FX_BACKEND=lir
 
 "$compiler" --quiet "$fx_dir/selfcheck.mlx" -o "$work/selfcheck" || fail "the fast back end's modules do not compile"
 if [[ -x zig-out/bin/mlx0 ]]; then
@@ -435,13 +438,15 @@ echo "ok   an unnamed bit-field takes no value of an initializer list"
 for name in arith atomics bigswitch; do
     "$cc" -O2 -c -o "$work/plain.o" "compiler/cc/tests/$name.c" 2> /dev/null || fail "$name.c does not compile"
     MLX_FX=0 "$cc" -O2 -c -o "$work/off.o" "compiler/cc/tests/$name.c" 2> /dev/null || fail "$name.c does not compile with MLX_FX=0"
-    cmp -s "$work/plain.o" "$work/off.o" || fail "$name.o differs with MLX_FX=0"
-    MLX_FX_STATS=1 "$cc" -O2 -c -o "$work/quiet.o" "compiler/cc/tests/$name.c" 2> "$work/quiet.err" || fail "$name.c does not compile with MLX_FX_STATS=1"
-    ! grep -q '^fx: ' "$work/quiet.err" || fail "the fast back end runs without MLX_FX"
+    MLX_FX=2 "$cc" -O2 -c -o "$work/two.o" "compiler/cc/tests/$name.c" 2> /dev/null || fail "$name.c does not compile with MLX_FX=2"
+    cmp -s "$work/plain.o" "$work/two.o" || fail "$name.o without MLX_FX is not what MLX_FX=2 makes"
+    ! cmp -s "$work/plain.o" "$work/off.o" || fail "$name.o is the old way's without MLX_FX"
+    MLX_FX=0 MLX_FX_STATS=1 "$cc" -O2 -c -o "$work/quiet.o" "compiler/cc/tests/$name.c" 2> "$work/quiet.err" || fail "$name.c does not compile with MLX_FX_STATS=1"
+    ! grep -q '^fx: ' "$work/quiet.err" || fail "the fast back end runs with MLX_FX=0"
     MLX_FX=1 MLX_FX_STATS=1 "$cc" -O2 -c -o "$work/on.o" "compiler/cc/tests/$name.c" 2> "$work/on.err" || fail "$name.c does not compile with MLX_FX=1"
     grep -q '^fx: functions seen' "$work/on.err" || fail "the fast back end does not run with MLX_FX=1"
 done
-echo "ok   without MLX_FX and with MLX_FX=0 the fast back end does not run and the objects are the same bytes"
+echo "ok   without MLX_FX the objects are those of MLX_FX=2; with MLX_FX=0 the fast back end does not run"
 
 # The fences and keep-alives of the LIR pass through: barriers.c's
 # functions are taken, and after all passes each still has its own.

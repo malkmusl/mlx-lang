@@ -23,6 +23,7 @@ cd "$repo_root"
 work=$(mktemp -d /tmp/mlx-fx-loops.XXXXXX)
 trap 'rm -rf -- "${work:?}"' EXIT
 fail() { echo "FAIL $1" >&2; exit 1; }
+export MLX_FX_BACKEND=lir
 fx=${MLX_FX_TOOL:-mlx-out/bin/mlx-fx}
 cc=${MLX_CC:-mlx-out/bin/mlx-cc}
 tests=tests/fx/loops
