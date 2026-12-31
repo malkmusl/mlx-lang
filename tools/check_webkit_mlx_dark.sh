@@ -47,7 +47,8 @@ while [[ $# -gt 0 ]]; do
     shift
 done
 if [[ $build -eq 1 ]]; then
-    targets="libc webkit-mlx-port webkit-mlx-webcore-dump"
+    # (The rules' programs link Skia with its picture libraries.)
+    targets="libc png jpeg webp webkit-mlx-port webkit-mlx-webcore-dump"
     ./mlx build $targets -j "$jobs" > "$work/build.log" 2>&1 || { tail -20 "$work/build.log"; fail "./mlx build $targets"; }
     echo "ok   ./mlx build $targets"
 fi

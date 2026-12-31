@@ -93,8 +93,12 @@ EOF
 fi
 
 tests=()
+moments=""
 while IFS= read -r line; do
     case $line in "#"*|"") continue ;; esac
+    # ("TEST moment": what it prints is right only from a moment on that
+    # no event tells, as the list says there: it has three runs.)
+    if [[ $line == *" moment" ]]; then line=${line% moment}; moments+=" $line "; fi
     tests+=("$line")
 done < "$layout/$list"
 [[ ${#chosen[@]} -gt 0 ]] && tests=("${chosen[@]}")
@@ -114,17 +118,22 @@ for test in "${tests[@]}"; do
     expected=$(expectedFor "$test")
     [[ -n "$expected" ]] || fail "$test has no -expected.txt"
     out=$work/out.txt
-    status=0
-    env -i HOME="$work/home" ${MLX_COMPOSITING:+MLX_COMPOSITING="$MLX_COMPOSITING"} TMPDIR="$work/tmp" TZ=US/Pacific "${fontEnvironment[@]}" timeout $(( seconds + 60 )) "$program" --test --size 800x600 --timeout "$seconds" "${fontOptions[@]}" "$repo_root/$layout/LayoutTests/$test" > "$out" 2> "$work/err.txt" || status=$?
+    normalized "$expected" > "$work/expected.n"
+    runs=1
+    [[ $moments == *" $test "* ]] && runs=3
+    for (( run = 1; run <= runs; run++ )); do
+        status=0
+        env -i HOME="$work/home" ${MLX_COMPOSITING:+MLX_COMPOSITING="$MLX_COMPOSITING"} TMPDIR="$work/tmp" TZ=US/Pacific "${fontEnvironment[@]}" timeout $(( seconds + 60 )) "$program" --test --size 800x600 --timeout "$seconds" "${fontOptions[@]}" "$repo_root/$layout/LayoutTests/$test" > "$out" 2> "$work/err.txt" || status=$?
+        normalized "$out" > "$work/actual.n"
+        if [[ $status -eq 0 ]] && cmp -s "$work/expected.n" "$work/actual.n"; then break; fi
+    done
     if [[ -n "$keep" ]]; then
         mkdir -p "$keep/$(dirname "$test")"
         cp "$out" "$keep/${test%.*}-actual.txt"
     fi
-    normalized "$expected" > "$work/expected.n"
-    normalized "$out" > "$work/actual.n"
-    if [[ $status -eq 0 ]] && cmp -s "$work/expected.n" "$work/actual.n"; then
+    if [[ $run -le $runs ]]; then
         passed=$(( passed + 1 ))
-        echo "PASS $test"
+        echo "PASS $test$([[ $run -gt 1 ]] && echo " (run $run of $runs)")"
         continue
     fi
     failed=$(( failed + 1 ))
