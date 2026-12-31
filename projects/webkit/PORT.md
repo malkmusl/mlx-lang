@@ -853,7 +853,7 @@ meet in the process:
   `Door`: the main thread shuts it, and waits for whoever is inside,
   before it lets a compositor go). With `--no-compositing` there is no
   compositor: the view is painted on the main thread, which this thread
-  waits for. The window's draw waits for the answer 100 ms; one that comes
+  waits for. The window's draw waits for the answer 1 s; one that comes
   later (a graphics card that hangs, a page that computes with
   `--no-compositing`) finds the window's loop turning: it is closed as
   ever, but draws nothing and keeps the buffer until the answer is there
