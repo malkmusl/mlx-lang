@@ -145,6 +145,8 @@ public:
     // (The page's asynchronous scrolling: WebCore's threaded coordinator
     // and tree, as WPE's; the host finds the tree on its page.)
     static RefPtr<ScrollingCoordinator> createScrollingCoordinator(Page&);
+    // (For it: the scrolling thread animates a scroll of the page's.)
+    static void scrollAnimationBegins(Page&);
     // (A composited scrolled area's scrollbars drawn by the scrolling
     // thread; ChromeClient::ensureScrollbarsController.)
     static void ensureScrollbarsController(Page&, ScrollableArea&);

@@ -447,6 +447,20 @@ private:
         if (auto* tree = scrollingTree())
             downcast<ScrollingTreeCoordinated>(*tree).didCompletePlatformRenderingUpdate();
     }
+
+    // A scroll that the scrolling thread animates has begun (a script's
+    // smooth scrollTo, a key's): a step of it at every tick of the frame
+    // clock, which rests while nothing asks it for a frame. (WebKit2 has its
+    // display link started here. The rendering updates that the coordinator
+    // asks for change nothing before the first step, so they asked for no
+    // frame: such a scroll stood still for as long as it was to take and
+    // then jumped to its end.)
+    void hasNodeWithAnimatedScrollChanged(bool hasNodeWithAnimatedScroll) final
+    {
+        ThreadedScrollingCoordinator::hasNodeWithAnimatedScrollChanged(hasNodeWithAnimatedScroll);
+        if (RefPtr page = this->page(); page && hasNodeWithAnimatedScroll)
+            MlxLayerTreeHost::scrollAnimationBegins(*page);
+    }
 };
 
 // The scrollbars of an asynchronously scrolled area (WebKit2's
@@ -1328,11 +1342,14 @@ void MlxLayerTreeHost::configure(Settings& settings)
     // scrolling tree and the scrolling thread moves its layers, whatever
     // the main thread does meanwhile. MLX_SCROLLING=main: without, as it
     // was: no scrolling tree, and every step of a wheel is a scroll, its
-    // events and a rendering update on the main thread.)
+    // events and a rendering update on the main thread. A scrolled box has
+    // no layers of its own to move then: with them and without the tree
+    // nobody moved them, and its content stood still on the screen.)
     const char* scrolling = getenv("MLX_SCROLLING");
-    settings.setScrollingCoordinatorEnabled(!scrolling || strcmp(scrolling, "main"));
+    bool onThread = !scrolling || strcmp(scrolling, "main");
+    settings.setScrollingCoordinatorEnabled(onThread);
     settings.setAsyncFrameScrollingEnabled(true);
-    settings.setAsyncOverflowScrollingEnabled(true);
+    settings.setAsyncOverflowScrollingEnabled(onThread);
     settings.setPropagateDamagingInformation(true);
     settings.setUseDamagingInformationForCompositing(true);
 }
@@ -1557,6 +1574,19 @@ RefPtr<DisplayRefreshMonitor> MlxLayerTreeHost::createDisplayRefreshMonitor(Plat
 RefPtr<ScrollingCoordinator> MlxLayerTreeHost::createScrollingCoordinator(Page& page)
 {
     return MlxScrollingCoordinator::create(page);
+}
+
+// The scrolling thread animates a scroll of PAGE: the frame clock ticks its
+// tree (displayLinkFired) until that is over.
+void MlxLayerTreeHost::scrollAnimationBegins(Page& page)
+{
+    for (auto* host : allHosts()) {
+        if (host->m_page.get() != &page)
+            continue;
+        Locker locker { host->m_stateLock };
+        host->m_treeMoved = true;
+        host->scheduleFrameLocked();
+    }
 }
 
 // The page's scrolling tree, kept for the frame clock's thread.
@@ -4095,8 +4125,12 @@ MlxLayerTreeHost::WheelCounts MlxLayerTreeHost::wheelCounts() const
 // before the first is taken), and looks at each: how much of it is bare, the
 // ground's colour or BARE's (RRGGBB, the page's own ground), where the
 // scroll ran ahead of what was painted; MLX_TEST_WHEEL_SHOT=FILE: the last
-// frame taken written there, a PPM picture. It says what came of it: "test
-// wheel: ...".
+// frame taken written there, a PPM picture; MLX_TEST_WHEEL_COLUMN=FILE: of
+// every frame taken a line, the milliseconds since the wheel began and the
+// pixels of its column 2 from the top, each colour with the row it begins at
+// (ROW:RRGGBB), so that a page of coloured rows says where it was in each:
+// one that is scrolled down only never goes up again. It says what came of
+// it: "test wheel: ...".
 void MlxLayerTreeHost::startTestWheel()
 {
     const char* variable = getenv("MLX_TEST_WHEEL");
@@ -4126,6 +4160,13 @@ void MlxLayerTreeHost::startTestWheel()
         unsigned takes = 0;
         double bareSum = 0, bareMost = 0;
         Seconds takeSum, takeMost;
+        const char* columnName = getenv("MLX_TEST_WHEEL_COLUMN");
+        FILE* columns = columnName ? fopen(columnName, "w") : nullptr;
+        auto closesColumns = makeScopeExit([&] {
+            if (columns)
+                fclose(columns);
+        });
+        auto began = MonotonicTime::now();
         auto takeOne = [&] {
             if (!take || !hasNewFrame())
                 return;
@@ -4151,10 +4192,10 @@ void MlxLayerTreeHost::startTestWheel()
                 return;
             }
             Vector<IntRect> damage;
-            auto began = MonotonicTime::now();
+            auto asked = MonotonicTime::now();
             if (!takeFrameFromAnyThread(pixels, size.width(), size.height(), size.width(), damage, true))
                 return;
-            auto took = MonotonicTime::now() - began;
+            auto took = MonotonicTime::now() - asked;
             takeSum += took;
             takeMost = std::max(takeMost, took);
             ++takes;
@@ -4172,8 +4213,18 @@ void MlxLayerTreeHost::startTestWheel()
             double share = looked ? 100.0 * found / looked : 0;
             bareSum += share;
             bareMost = std::max(bareMost, share);
+            if (!columns || size.width() < 3)
+                return;
+            fprintf(columns, "%.1f", (MonotonicTime::now() - began).milliseconds());
+            uint32_t before = 0x1000000;
+            for (int row = 0; row < size.height(); ++row) {
+                uint32_t pixel = pixels[static_cast<size_t>(row) * size.width() + 2] & 0xFFFFFF;
+                if (pixel != std::exchange(before, pixel))
+                    fprintf(columns, " %d:%06x", row, pixel);
+            }
+            fputc('\n', columns);
         };
-        auto began = MonotonicTime::now();
+        began = MonotonicTime::now();
         MLX_CHAIN("test", "wheel begins");
         IntPoint at(x, y);
         // (WebCore's wheel deltas point the other way: positive scrolls up.)
