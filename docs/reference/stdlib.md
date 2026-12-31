@@ -1770,9 +1770,10 @@ can use it too.
   710.47, `tanh` is ±1 from 22 on; `sinh` and `tanh` return a zero or a
   tiny `x` as it came.
 
-The functions from `fmod` on are those of the repository's C library
-(`compiler/libc/libm.mlx`: the same reductions, constants and bits), in
-std for the programs that have no C library under them. None of them
+The functions from `fmod` on are in std for the programs that have no C
+library under them, in plain Mlx for every processor; the repository's C
+library has faster ones of its own (`compiler/libc/elementary.mlx`), and
+the two may differ in a last bit. None of them
 takes from the value arena: they can be called for every pixel.
 
 ```mlx

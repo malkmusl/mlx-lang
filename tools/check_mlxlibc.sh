@@ -17,7 +17,10 @@
 #     environment, the clocks;
 #   - tools/libm_check.py: libm.so.6 (compiler/libc/libm.mlx, built next
 #     to it) answers as the system's libm does, bit for bit or within a
-#     few ulps;
+#     few ulps; compiler/libc/tests/math.c: the largest error of each
+#     function over some hundred thousand arguments is below its limit,
+#     and the exact ones give the system's bits, with FMA and without;
+#     tools/libm_tables.py: the tables are what it writes;
 #   - tools/mlxlibc_check.c: a C program gcc links twice, against
 #     libmlxc.so (every libc symbol it uses binds there; glibc is left the
 #     program start alone) and against glibc alone; both runs print the
@@ -73,6 +76,9 @@ echo "ok   libmlxc.so.1: $count symbols, soname, nothing needed"
 result=$(python3 -I tools/mlxlibc_check.py "$lib" 2>&1) || fail "ctypes: $(tail -5 <<< "$result")"
 libm_result=$(python3 -I tools/libm_check.py "$work/lib/libm.so.6" 2>&1) || fail "libm: $(tail -8 <<< "$libm_result")"
 echo "$libm_result"
+python3 -I tools/libm_tables.py --check || fail "libm's tables"
+gcc -O1 -fno-builtin -ffp-contract=off -Wall -Wextra compiler/libc/tests/math.c -o "$work/math" -lm -ldl 2> "$work/gcc.log" || fail "gcc: $(head -5 "$work/gcc.log")"
+"$work/math" "$work/lib/libm.so.6" || fail "libm: errors above their limits"
 echo "ok   ctypes: $(tail -1 <<< "$result") as glibc's"
 
 # The C program, on libmlxc and on glibc.

@@ -159,13 +159,10 @@ for x in [0.5, 1.0, 2.0, 3.0, 10.0, 20.0, 25.0, 26.0, 100.0, 1000.0, 1e6, 1e10, 
     compare_loose("lgamma", x, 1e-13, 1e-13)
 for x in INPUTS:
     for y in [0.0, 1.0, 2.0, 3.0, -1.0, -2.0, 0.5, 10.0, -0.5, 1.5, 0.3, 100.0, float("inf"), float("-inf"), float("nan")]:
-        # Whole exponents within an ulp; fractional ones are e^(y ln x) (libm.mlx).
         if math.isinf(y) or math.isnan(y) or x in (0.0, 1.0) or math.isinf(x) or math.isnan(x):
             tolerance = 0
-        elif y == math.trunc(y):
-            tolerance = 1
         else:
-            tolerance = 64
+            tolerance = 1
         compare("pow", [D, D], [x, y], tolerance)
         compare("atan2", [D, D], [x, y], 2)
         compare("hypot", [D, D], [x, y], 2)
