@@ -1105,7 +1105,13 @@ variable templates), `typename U::rep` with `U` not a class, `sizeof` of
 an incomplete type, a call of an object that is not callable;
 `is_invocable` and `invoke_result` are SFINAE-friendly, and a braced
 element that narrows (`{double}` for `int`, a pointer for `bool`) does
-not convert. A lambda without captures is constexpr; a member
+not convert. An object converts by a conversion function of its class
+only where what that gives converts on: `operator const char *()` is no
+`Exception *` and no `char *`, a scoped enum no `int`
+(`tests/cpp/pointerconversion.cpp`). The first return, `return;` too,
+says an `auto` function's result for the rest of its body, where a
+lambda given to itself may call itself (`tests/cpp/firstreturn.cpp`);
+before it that is an error. A lambda without captures is constexpr; a member
 template's partial specialization, an alias with a pack of its class, a
 member template declared in its class and defined outside with an
 `auto` parameter, and an explicit specialization `template <> R
@@ -1290,7 +1296,13 @@ every operand is evaluated once; an input is alive until there, in a
 register or the frame, where a collector that scans both finds it
 (WebKit's `ensureStillAliveHere`); what `"+r"(x)` and `"=r"(y) : "0"(x)`
 give back is a new value nothing is known of (`WTF::opaque`). The signal
-fences are the barrier alone.
+fences are the barrier alone. The forms an operand can have are
+`tests/cpp/asmoperands.cpp`. A function with an instruction in an `asm`
+keeps nothing in a callee-saved register (`irgen.hasAssembledText`):
+those hold its caller's values where the text reads them, and none of
+them is saved below the function's locals, where a collector that scans
+from one of these up would miss it (JavaScriptCore's
+`callWithCurrentThreadState`; `current_state` in `tests/barriers.c`).
 Inline assembly is assembled by mlx-cc itself (`asm.mlx`, an assembler
 of AT&T x86-64 text): the operands are given registers by their
 constraints (`a`, `b`, `c`, `d`, `S`, `D`, or any free one of rax to
