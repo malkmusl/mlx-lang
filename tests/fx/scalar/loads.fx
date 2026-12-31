@@ -296,3 +296,44 @@ b3:
   v2: i64 = load.8 v0 + 0 !w
   ret v2
 }
+func @lives sysv (int, int) -> (int) {
+  obj o0 16 align 8 words 0
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  brif v1, b1, b2
+b1:
+  store.8 v0 + 0, v1 !w
+  br b3
+b2:
+  store.8 v0 + 0, v0 !w
+  br b3
+b3:
+  objlive o0
+  v2: i64 = oaddr o0 + 0
+  v3: i64 = load.8 v0 + 0 !w
+  v4: i64 = call @fill sysv (v2) -> int
+  objdead o0
+  ret v3
+}
+func @found sysv (int, int) -> (int) {
+  obj o0 16 align 8 words 0
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v5: i64 = load.8 v0 + 8 !w
+  brif v1, b1, b2
+b1:
+  store.8 v5 + 0, v1 !w
+  br b3
+b2:
+  store.8 v5 + 0, v0 !w
+  br b3
+b3:
+  objlive o0
+  v2: i64 = oaddr o0 + 0
+  v3: i64 = load.8 v5 + 0 !w
+  v4: i64 = call @fill sysv (v2) -> int
+  objdead o0
+  ret v3
+}
