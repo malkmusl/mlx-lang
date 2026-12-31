@@ -174,7 +174,7 @@ second = short(step - D(first), 28)
 half = step / 2
 sin3 = fit(lambda z: (sine(z.sqrt()) - z.sqrt()) / (z * z.sqrt()), D(0), half * half, 3)
 cos2 = fit(lambda z: (cosine_of(z.sqrt()) - 1) / z, D(0), half * half, 3)
-turn = [near(1 / step), 6755399441055744.0, first, second, near(step - D(first) - D(second))]
+turn = [near(1 / step), 0.0, first, second, near(step - D(first) - D(second))]
 turn += [near(c) for c in sin3] + [near(c) for c in cos2]
 turn += [near(step - D(first)), -0.5, near(-ONE / 6), near(ONE / 24), near(step - D(first) - D(near(step - D(first))))]
 turn += [0.0] * (16 - len(turn))
@@ -186,22 +186,37 @@ for i in range(128):
         s, c = sine(step * i), cosine_of(step * i)
     c0 = short(c, 26)
     turn += [near(s), near(s - D(near(s))), c0, near(c - D(c0))]
-table("TURN", ["Sine and cosine: 64 / pi, the rounding constant, pi / 64 in three parts",
+table("TURN", ["Sine and cosine: 64 / pi, 0, pi / 64 in three parts",
                "(28 bits, 28 bits, a double), three coefficients of (sin r - r) / r^3 and",
                "three of (cos r - 1) / r^2 in r^2; for the float functions pi / 64 less its",
                "first part, -1/2, -1/6 and 1/24; what that first difference leaves out. From 16 on, for each of the 128 steps",
                "of a turn: its sine and what the double leaves out, its cosine's first",
                "26 bits and the rest."], turn)
 
-# --- the arc tangent: atan(k / 32) on each of the four quadrants' bases.
-arc = [32.0, 1 / 32, near(-ONE / 3), near(ONE / 5), near(-ONE / 7), near(ONE / 9), 1.0, 0x42000000]
+# --- the arc tangent of q in [0, 1]: around the nearest c = k / 64 a
+# polynomial in h = q - c, whose first term is h itself and h (f'(c) - 1). A
+# row for each c and each of the four quadrants' bases.
+def taylor_of_arctan(c, count):
+    """Taylor's coefficients of atan at c: f' = 1 / (1 + x^2)."""
+    # (1 + c^2 + 2 c h + h^2) sum d_n h^n = 1
+    d = [1 / (1 + c * c)]
+    for n in range(1, count):
+        d.append(-(2 * c * d[n - 1] + (d[n - 2] if n > 1 else 0)) / (1 + c * c))
+    return [d[n] / (n + 1) for n in range(count)]
+
+
+arc = [64.0, 1.0, 1 / 64] + [0.0] * 5
+for k in range(65):
+    c = taylor_of_arctan(D(k) / 64, 8)
+    arc += [near(c[0] - 1)] + [near(v) for v in c[1:]]
 for base, sign in ((D(0), 1), (PI / 2, -1), (PI, -1), (PI / 2, 1)):
-    for k in range(33):
-        value = base + sign * arctan(D(k) / 32)
+    for k in range(65):
+        value = base + sign * arctan(D(k) / 64)
         arc += [near(value), near(value - D(near(value)))]
-table("ARC", ["The arc tangent: 32, 1/32, its series from t^3 to t^9, 1, 32 as a float. From 8 on, for",
-              "k = 0..32, atan(k/32), then pi/2 less it, pi less it, pi/2 and it: each a",
-              "double and what that leaves out."], arc)
+table("ARC", ["The arc tangent: 64, 1, 1/64. From 8 on, for k = 0..64, the",
+              "eight coefficients of atan(k/64 + h) - atan(k/64) in h, the first less 1; from 528 on,",
+              "for the same k, atan(k/64), then pi/2 less it, pi less it, pi/2 and it: each a double and",
+              "what that leaves out."], arc)
 
 
 # --- the arc sine: (asin s - s) / s^3 in z = s^2 <= 1/4.
@@ -217,6 +232,26 @@ def arc_sine_rest(z):
 getcontext().prec = 110
 table("ARCSINE", ["The arc sine: (asin s - s) / s^3 as a polynomial in s^2 for s <= 1/2."],
       [near(c) for c in fit(arc_sine_rest, D(0), ONE / 4, 14)] + [0.0, 0.0])
+getcontext().prec = 80
+
+# --- 2 / pi, for arguments of any size.
+getcontext().prec = 460
+
+
+def long_pi():
+    def arc_inverse(n):
+        total, power, k = D(0), ONE / n, 1
+        while power > D(10) ** -450:
+            total += power / k if k % 4 == 1 else -power / k
+            power /= n * n
+            k += 2
+        return total
+    return 4 * (4 * arc_inverse(5) - arc_inverse(239))
+
+
+whole = int((2 / long_pi() * D(2) ** 1344).to_integral_value(rounding="ROUND_FLOOR"))
+table("TWO_OVER_PI", ["2/pi: 128 zero bits, then the 1344 bits after the binary point."],
+      [0, 0] + [(whole >> (1344 - 64 * (i + 1))) & (2 ** 64 - 1) for i in range(21)])
 getcontext().prec = 80
 
 # --- the error function.
@@ -271,6 +306,59 @@ for k in range(64):
     erfc += [near(c) for c in fit(lambda h: scaled_erfc(2 / (middle + h) - 2), -width, width, 12)]
 table("ERFC", ["e^(x^2) erfc(x) by t = 2/(2 + x), for each of 64 parts of [0, 1] twelve",
                "coefficients in t less the part's middle."], erfc)
+
+# --- the gamma function.
+getcontext().prec = 120
+BERNOULLI = [D(1)]
+for m in range(1, 61):
+    total, choose = D(0), D(1)
+    for k in range(m):
+        total += choose * BERNOULLI[k]
+        choose = choose * (m + 1 - k) / (k + 1)
+    BERNOULLI.append(-total / (m + 1))
+PI_120 = 4 * (4 * arctan(ONE / 5) - arctan(ONE / 239))
+for _ in range(3):
+    PI_120 = PI_120 + sine(PI_120)
+HALF_LN_TWO_PI = (2 * PI_120).ln() / 2
+
+
+def log_gamma(x):
+    """ln gamma(x) for x > 0, by Stirling's series from 60 on."""
+    product = D(1)
+    while x < 60:
+        product *= x
+        x += 1
+    total = (x - ONE / 2) * x.ln() - x + HALF_LN_TWO_PI
+    for n in range(1, 30):
+        total += BERNOULLI[2 * n] / (2 * n * (2 * n - 1) * x ** (2 * n - 1))
+    return total - product.ln()
+
+
+gamma = []
+for k in range(16):
+    middle = 1 + (D(k) + ONE / 2) / 16
+    value = log_gamma(middle).exp()
+    coefficients = fit(lambda h: log_gamma(middle + h).exp(), -ONE / 32, ONE / 32, 12)
+    gamma += [near(coefficients[0]), near(coefficients[0] - D(near(coefficients[0])))] + [near(c) for c in coefficients[1:]] + [0.0, 0.0, 0.0]
+table("GAMMA", ["gamma(1 + (k + 1/2) / 16 + h), |h| <= 1/32, for k = 0..15: sixteen words each,",
+                "the value in the middle in two parts and eleven coefficients in h."], gamma)
+quotient = []
+for k in range(28):
+    middle = D("0.75") + (D(k) + ONE / 2) / 16
+    quotient += [near(c) for c in fit(lambda h: log_gamma(middle + h) / ((middle + h - 1) * (middle + h - 2)), -ONE / 32, ONE / 32, 12)]
+table("LOGGAMMA", ["ln gamma(x) / ((x - 1) (x - 2)) for x = 3/4 + (k + 1/2) / 16 + h, k = 0..27:",
+                   "twelve coefficients in h each."], quotient)
+direct = []
+for k in range(64):
+    middle = D("2.5") + (D(k) + ONE / 2) / 8
+    coefficients = fit(lambda h: log_gamma(middle + h), -ONE / 16, ONE / 16, 12)
+    direct += [near(coefficients[0]), near(coefficients[0] - D(near(coefficients[0])))] + [near(c) for c in coefficients[1:]] + [0.0, 0.0, 0.0]
+table("LOGGAMMA_ABOVE", ["ln gamma(5/2 + (k + 1/2) / 8 + h), |h| <= 1/16, for k = 0..63: sixteen words",
+                         "each, as in GAMMA."], direct)
+table("STIRLING", ["(ln(2 pi) - 1) / 2 in two parts, and the coefficients of 1 / x, 1 / x^3, ...",
+                   "in ln gamma(x) - (x - 1/2) (ln x - 1) less that."],
+      [near(HALF_LN_TWO_PI - ONE / 2), near(HALF_LN_TWO_PI - ONE / 2 - D(near(HALF_LN_TWO_PI - ONE / 2)))]
+      + [near(BERNOULLI[2 * n] / (2 * n * (2 * n - 1))) for n in range(1, 11)])
 getcontext().prec = 80
 
 text = """// Written by tools/libm_tables.py: the tables of elementary.mlx, doubles as

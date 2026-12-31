@@ -8,6 +8,10 @@
 //     conversions to whole numbers): the same bits as that C library's;
 //   - special arguments (zeros, infinities, NaN, subnormals, the ends of the
 //     range), alone and in pairs: the same value and sign;
+//   - results that are whole or exact (10^n, 2^n, cubes, small powers), NaNs
+//     (quiet, with what they carry), sines of 2^1000;
+//   - the sines, the arc tangent and round() while the processor rounds
+//     down, up and toward zero;
 //   - all of it twice where the processor has FMA: with it and without.
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -16,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <xmmintrin.h>
 
 static uint64_t state = 88172645463325252ull;
 static uint64_t next(void) { state ^= state << 13; state ^= state >> 7; state ^= state << 17; return state; }
@@ -225,19 +230,136 @@ static void powers(int count) {
     }
 }
 
+// Whole and exact results, and others the nearest double to which MPFR
+// gave: the ends of the ranges, beside multiples of pi, arguments of
+// 2^1000.
+static void values(void) {
+    static const struct { const char *name; double x, want; } A[] = {
+        { "log10", 1e3, 3 }, { "log10", 1e22, 22 }, { "log10", 10, 1 }, { "log2", 0x1p-1074, -1074 }, { "log2", 8, 3 }, { "log2", 0x1p1023, 1023 },
+        { "exp2", -1074, 0x1p-1074 }, { "exp2", 1023, 0x1p1023 }, { "exp2", 10, 1024 }, { "cbrt", 27, 3 }, { "cbrt", -1e15, -1e5 }, { "cbrt", 0x1p-1074, 0x1p-358 },
+        { "sin", 0x1p1000, -0x1.460b8ae1c886ep-3 }, { "sin", 1e22, -0x1.b453ab76bf397p-1 }, { "cos", 1e22, 0x1.0be2cef01c8f4p-1 }, { "tan", 1e22, -0x1.a0f79c1b6b257p+0 },
+        { "cos", 0x1.6ac5b262ca1ffp+849, -0x1.14ae72e6ba22fp-61 }, { "sin", 0x1.6ac5b262ca1ffp+849, 1 },
+        { "sin", 0x1.921fb54442d18p+1, 0x1.1a62633145c07p-53 }, { "cos", 0x1.921fb54442d18p+0, 0x1.1a62633145c07p-54 }, { "tan", 0x1.921fb54442d18p+0, 0x1.d02967c31cdb5p+53 }, { "cos", 0x1p-26, 0x1.fffffffffffffp-1 },
+        { "tgamma", 171, 0x1.4ab7864418639p+1019 }, { "tgamma", 0x1.573fae561f647p+7, 0x1.ffffffffffe51p+1023 }, { "tgamma", -170.5, -0x1.7d2374dfcda7ap-1022 }, { "tgamma", -180.5, -0.0 }, { "tgamma", 5, 24 }, { "tgamma", 0x1p-1074, INFINITY }, { "tgamma", 0.5, 0x1.c5bf891b4ef6bp+0 },
+        { "lgamma", 2, 0 }, { "lgamma", 1, 0 }, { "lgamma", 0x1p-1074, 0x1.74385446d71c3p+9 }, { "lgamma", -0.5, 0x1.43f89a3f0edd6p+0 }, { "lgamma", 100.5, 0x1.696f7f9481308p+8 }, { "lgamma", 0x1.754d9278b51a7p+1014, 0x1.fffffffffffffp+1023 }, { "lgamma", 0x1.754d9278b51a8p+1014, INFINITY }, { "lgamma", -INFINITY, INFINITY },
+        { "tanh", 1e-300, 1e-300 }, { "asinh", -0.0, -0.0 }, { "sinh", -INFINITY, -INFINITY }, { "sinh", 710.4758600739439, 0x1.ffffffffffd3bp+1023 }, { "acosh", 1, 0 }, { "acosh", 1e308, 0x1.62f1d6695e8ecp+9 }, { "atanh", -1, -INFINITY },
+    };
+    checks++;
+    for (size_t i = 0; i < sizeof A / sizeof *A; i++) {
+        D1 f = (D1)find(A[i].name);
+        if (f && bits(f(A[i].x)) != bits(A[i].want)) { printf("FAIL %s(%a) = %a, not %a\n", A[i].name, A[i].x, f(A[i].x), A[i].want); failures++; }
+    }
+    D2 power = (D2)find("pow");
+    for (int x = -9; power && x < 10; x++) for (int y = 0; y < 17; y++) {
+        double want = 1;
+        for (int k = 0; k < y; k++) want *= x;
+        if (bits(power(x, y)) != bits(want)) { printf("FAIL pow(%d, %d) = %a, not %a\n", x, y, power(x, y), want); failures++; }
+    }
+}
+
+// A NaN gives a quiet NaN with its bits, a signalling one too.
+static void nans(void) {
+    static const char *const NAMES[] = { "exp", "exp2", "expm1", "log", "log2", "log10", "log1p", "sin", "cos", "tan", "asin", "acos", "atan", "sinh", "cosh", "tanh", "asinh", "acosh", "atanh", "cbrt", "erf", "erfc", "tgamma",
+        "floor", "ceil", "trunc", "round", "rint", "sqrt", "logb" };
+    static const char *const PAIRS[] = { "fmod", "remainder", "atan2", "hypot", "fmin", "fmax", "fdim", "nextafter", "pow" };
+    double loud = of(0x7FF0000000001234ull);
+    checks++;
+    for (size_t i = 0; i < sizeof NAMES / sizeof *NAMES; i++) {
+        D1 f = (D1)find(NAMES[i]);
+        if (f && bits(f(loud)) != 0x7FF8000000001234ull) { printf("FAIL %s of a signalling NaN gives %016llx\n", NAMES[i], (unsigned long long)bits(f(loud))); failures++; }
+    }
+    for (size_t i = 0; i < sizeof PAIRS / sizeof *PAIRS; i++) {
+        D2 f = (D2)find(PAIRS[i]);
+        if (f && (bits(f(loud, 1)) != 0x7FF8000000001234ull || bits(f(1, loud)) != 0x7FF8000000001234ull || !isnan(f(loud, 0)))) { printf("FAIL %s of a signalling NaN\n", PAIRS[i]); failures++; }
+    }
+    double (*scale)(double, int) = find("ldexp"), (*part)(double, int *) = find("frexp"), (*f)(double, double, double) = find("fma");
+    int e;
+    if (scale && part && f && (bits(scale(loud, 3)) != 0x7FF8000000001234ull || bits(part(loud, &e)) != 0x7FF8000000001234ull || bits(f(2, 3, loud)) != 0x7FF8000000001234ull)) { puts("FAIL ldexp, frexp or fma of a signalling NaN"); failures++; }
+}
+
+// What is built on others: the same as those.
+static void built(void) {
+    void (*both)(double, double *, double *) = find("sincos"), (*bothf)(float, float *, float *) = find("sincosf");
+    D1 sine = (D1)find("sin"), cosine = (D1)find("cos"), ten = (D1)find("exp10");
+    float (*quof)(float, float, int *) = find("remquof"), (*scalef)(float, long) = find("scalblnf");
+    F1 powerf = (F1)find("logbf");
+    D2 rem = (D2)find("drem");
+    if (!both || !bothf || !sine || !cosine || !ten || !quof || !scalef || !powerf || !rem) return;
+    checks++;
+    for (int i = 0; i < 20000; i++) {
+        double x = i & 1 ? anyone() : between(-30, 30), s, c;
+        float y = i & 1 ? anyfloat() : (float)x, u, v;
+        int p = 0, q = 0;
+        both(x, &s, &c); bothf(y, &u, &v);
+        if (!same(s, sine(x)) || !same(c, cosine(x)) || ulpsf(u, sin(y)) > 0.6 || ulpsf(v, cos(y)) > 0.6) DIFFERS("sincos(%a)\n", x);
+        if (!samef(quof(y, 3.25f, &p), remquof(y, 3.25f, &q)) || (isfinite(y) && ((p & 7) != (q & 7) || (p < 0) != (q < 0)))) DIFFERS("remquof(%a)\n", y);
+        if (!samef(scalef(y, i % 300 - 150), scalblnf(y, i % 300 - 150)) || !samef(powerf(y), logbf(y)) || !same(rem(x, 1.5), remainder(x, 1.5))) DIFFERS("scalblnf, logbf or drem(%a)\n", y);
+        double t = between(-300, 300);
+        if (ulps(ten(t), exp10l(t)) > 0.6) DIFFERS("exp10(%a) = %a\n", t, ten(t));
+    }
+}
+
+// Beside the zeros of ln gamma below -2 the digits after the point count.
+static void logarithm_of_gamma(int count) {
+    D1 f = (D1)find("lgamma");
+    if (!f) return;
+    double worst = 0, at = 0;
+    for (int i = 0; i < count; i++) {
+        double x = i & 1 ? between(-40, 0) : pick(i / 2, 0, 100), u = ulps(f(x), lgammal(x));
+        if (u > 5 && fabs(f(x) - (double)lgammal(x)) < 0x1p-53) u = 0;
+        if (u > worst) worst = u, at = x;
+    }
+    report("lgamma", worst, 5, at, 0);
+}
+
+// The processor rounding another way: every step to the nearest all the same.
+static void ways(int count) {
+    static const struct { const char *name; L1 exact; double low, high; } A[] = { { "sin", sinl, -100, 100 }, { "cos", cosl, -100, 100 }, { "tan", tanl, -100, 100 }, { "atan", atanl, -3, 3 }, { "exp", expl, -700, 700 }, { "log", logl, 0.01, 100 } };
+    static const unsigned WAYS[] = { _MM_ROUND_DOWN, _MM_ROUND_UP, _MM_ROUND_TOWARD_ZERO };
+    for (size_t k = 0; k < sizeof A / sizeof *A; k++) {
+        D1 f = (D1)find(A[k].name);
+        double worst = 0, at = 0;
+        for (int i = 0; f && i < count; i++) {
+            double x = i % 3 ? between(A[k].low, A[k].high) : k == 5 ? between(0.9, 1.1) : ldexp(between(-1, 1), -(int)(next() % 40));
+            long double want = A[k].exact(x);
+            _MM_SET_ROUNDING_MODE(WAYS[i % 3 == 0 ? next() % 3 : (unsigned)i % 3]);
+            double got = f(x);
+            _MM_SET_ROUNDING_MODE(_MM_ROUND_NEAREST);
+            double u = ulps(got, want);
+            if (u > worst) worst = u, at = x;
+        }
+        report(A[k].name, worst, 2, at, 0);
+    }
+    D1 whole = (D1)find("round");
+    F1 wholef = (F1)find("roundf");
+    checks++;
+    for (int i = 0; whole && wholef && i < count; i++) {
+        double x = (double)((int)(next() % 401) - 200) * 0.25;
+        _MM_SET_ROUNDING_MODE(WAYS[i % 3]);
+        double got = whole(x);
+        float gotf = wholef((float)x);
+        _MM_SET_ROUNDING_MODE(_MM_ROUND_NEAREST);
+        if (!same(got, round(x)) || !samef(gotf, (float)round(x))) DIFFERS("round(%a) = %a, not %a\n", x, got, round(x));
+    }
+}
+
 static void round_of(int n) {
-    one("exp", expl, -700, 709, 0.52, n); one("exp2", exp2l, -1022, 1023, 0.52, n); one("expm1", expm1l, -3, 3, 1.2, n);
-    one("log", logl, 0.01, 100, 0.76, n); one("log2", log2l, 0.01, 100, 0.6, n); one("log10", log10l, 0.01, 100, 0.6, n); one("log1p", log1pl, -0.9, 3, 1.3, n);
-    one("sin", sinl, -10, 10, 1.6, n); one("cos", cosl, -10, 10, 1.6, n); one("tan", tanl, -10, 10, 3, n);
-    bounded = 1; one("sin", sinl, -10, 10, 1.2, n * 4); one("cos", cosl, -10, 10, 1.2, n * 4); one("tan", tanl, -10, 10, 3, n); bounded = 0;
-    one("asin", asinl, -1, 1, 1, n); one("acos", acosl, -1, 1, 1, n); one("atan", atanl, -8, 8, 1.3, n);
+    one("exp", expl, -700, 709, 0.52, n); one("exp2", exp2l, -1022, 1023, 0.52, n); one("expm1", expm1l, -3, 3, 0.7, n);
+    one("log", logl, 0.01, 100, 0.52, n); one("log2", log2l, 0.01, 100, 0.52, n); one("log10", log10l, 0.01, 100, 1.7, n); one("log1p", log1pl, -0.9, 3, 0.52, n);
+    one("sin", sinl, -10, 10, 0.62, n); one("cos", cosl, -10, 10, 0.62, n); one("tan", tanl, -10, 10, 0.65, n);
+    bounded = 1; one("sin", sinl, -10, 10, 0.62, n * 4); one("cos", cosl, -10, 10, 0.62, n * 4); one("tan", tanl, -10, 10, 0.65, n); bounded = 0;
+    one("asin", asinl, -1, 1, 0.7, n); one("acos", acosl, -1, 1, 0.7, n); one("atan", atanl, -8, 8, 0.52, n);
     one("cbrt", cbrtl, -1000, 1000, 0.7, n);
-    two("pow", powl, 0.1, 20, 0.6, n * 2); two("atan2", atan2l, -10, 10, 1.3, n); two("hypot", hypotl, -10, 10, 1.1, n);
-    onef("expf", exp, -80, 80, 0.51, n); onef("exp2f", exp2, -120, 120, 0.51, n); onef("logf", log, 0.01, 100, 0.51, n); onef("log2f", log2, 0.01, 100, 0.51, n); onef("log10f", log10, 0.01, 100, 0.51, n);
+    two("pow", powl, 0.1, 20, 0.52, n * 2); two("atan2", atan2l, -10, 10, 0.52, n); two("hypot", hypotl, -10, 10, 0.8, n);
+    onef("expf", exp, -80, 80, 0.51, n); onef("exp2f", exp2, -120, 120, 0.51, n); onef("expm1f", expm1, -20, 20, 0.51, n); onef("logf", log, 0.01, 100, 0.51, n); onef("log2f", log2, 0.01, 100, 0.51, n); onef("log10f", log10, 0.01, 100, 0.51, n); onef("log1pf", log1p, -0.9, 3, 0.51, n);
     onef("sinf", sin, -10, 10, 0.6, n); onef("cosf", cos, -10, 10, 0.6, n); onef("tanf", tan, -10, 10, 0.6, n); onef("asinf", asin, -1, 1, 0.51, n); onef("acosf", acos, -1, 1, 0.51, n); onef("atanf", atan, -8, 8, 0.51, n);
-    onef("cbrtf", cbrt, -1000, 1000, 0.51, n);
+    onef("sinhf", sinh, -20, 20, 0.51, n); onef("coshf", cosh, -20, 20, 0.51, n); onef("tanhf", tanh, -5, 5, 0.51, n); onef("asinhf", asinh, -20, 20, 0.51, n); onef("acoshf", acosh, 1, 20, 0.51, n); onef("atanhf", atanh, -1, 1, 0.51, n);
+    onef("cbrtf", cbrt, -1000, 1000, 0.51, n); onef("erff", erf, -4, 4, 0.51, n); onef("erfcf", erfc, -4, 12, 0.51, n); onef("tgammaf", tgamma, -10, 35, 0.51, n); onef("lgammaf", lgamma, 0, 100, 0.51, n);
     twof("powf", pow, 0.1, 20, 0.53, n * 2); twof("atan2f", atan2, -10, 10, 0.51, n); twof("hypotf", hypot, -10, 10, 0.51, n);
-    one("erf", erfl, -4, 4, 1.1, n); one("erfc", erfcl, -2, 27, 6, n); one("sinh", sinhl, -20, 20, 2.5, n); one("cosh", coshl, -20, 20, 2.5, n); one("tanh", tanhl, -5, 5, 4, n);
+    one("erf", erfl, -4, 4, 0.95, n); one("erfc", erfcl, -2, 27, 3, n);
+    one("sinh", sinhl, -20, 20, 2, n); one("cosh", coshl, -20, 20, 2, n); one("tanh", tanhl, -5, 5, 2.5, n); one("asinh", asinhl, -20, 20, 2, n); one("acosh", acoshl, 1, 20, 2.1, n); one("atanh", atanhl, -1, 1, 1.8, n);
+    one("tgamma", tgammal, -20, 171, 0.8, n); logarithm_of_gamma(n * 2);
+    values(); nans(); built(); ways(n / 4);
     powers(n); remainders(n); fused(n * 2); whole(n / 4);
 }
 

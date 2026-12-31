@@ -19,7 +19,7 @@ mlx-out/bin/mlx-cc program.c       # mlx-cc's programs start on it by default
 | Library | What it is | Built from |
 | --- | --- | --- |
 | `libmlxc.so.1` (`libmlxc.so`) | 848 exported C names: memory, strings, ctype, stdlib, errno, environment, process, time, the system call wrappers, signals, stdio (glibc's FILE layout, `popen`/`pclose`), the printf and scanf families (`open_memstream`), pthread with thread-local storage and C11's `threads.h` on it, `tsearch`, getopt, dirent, err/warn/error, syslog, locale stubs, gettext, iconv, POSIX regular expressions, dlfcn, `inet_pton`, `inet_ntop`, `getaddrinfo` and `getnameinfo` (`netdb.mlx`: names looked up by std.net.dns, the resolver of our own programs: the hosts file, then resolv.conf's servers; services by the services file; glibc's flags, AI_ADDRCONFIG by the machine's addresses, AI_V4MAPPED, AI_ALL and AI_CANONNAME included; no reverse lookups, a link-local scope by its interface's name; `compiler/cc/tests/netdb.c` holds them to glibc's); and the dynamic loader behind `__mlx_start` | `libc.mlx` |
-| `libm.so.6` (`libm.so`) | the math functions of `<math.h>`: exponentials, logarithms, powers, sines (huge arguments reduced with the bits of 2/pi), the arc functions and the cube root by tables and short polynomials, within 0.7 ulp for the first three (see Math functions below), the hyperbolic functions, `fmod`, `remainder` and `remquo` exact, `fma` rounded once, the rounding functions, `frexp`/`ldexp`, `hypot`, `nextafter`, `erf`/`erfc`, `tgamma`/`lgamma` (Lanczos and a rising product), the classification, and the `f` variants; `tools/libm_check.py` compares it with glibc's libm call by call; the 41 `l` (long double) variants (`sinl` to `lgammal`) are x87 code of their own, `tools/libc/x87_long.s`, generated into `x87_long.mlx` by `tools/libc/gen_x87.py` and bound by the loader from a page of its own. Not yet: the Bessel functions, errno | `libm.mlx`, `elementary.mlx`, `libm_tables.mlx`, `x87_long.mlx` |
+| `libm.so.6` (`libm.so`) | the math functions of `<math.h>`: exponentials, logarithms, powers, sines (huge arguments reduced with the bits of 2/pi), the arc functions and the cube root by tables and short polynomials, within 0.7 ulp (see Math functions below), the hyperbolic functions, `fmod`, `remainder` and `remquo` exact, `fma` rounded once, the rounding functions, `frexp`/`ldexp`, `hypot`, `nextafter`, `erf`/`erfc`, `tgamma`/`lgamma`, `sincos` and `exp10`, the classification, and the `f` variants; `tools/libm_check.py` compares it with glibc's libm call by call; the 41 `l` (long double) variants (`sinl` to `lgammal`) are x87 code of their own, `tools/libc/x87_long.s`, generated into `x87_long.mlx` by `tools/libc/gen_x87.py` and bound by the loader from a page of its own. Not yet: the Bessel functions, errno | `libm.mlx`, `elementary.mlx`, `hyperbolic.mlx`, `gamma.mlx`, `libm_tables.mlx`, `x87_long.mlx` |
 
 It is a `--plugin` shared object on a stack arena with no C library under
 it, with an entry point and an initializer (`mlx4 --plugin --stack-arena
@@ -304,27 +304,41 @@ usual paths as `@asm` with no call and no branch but the one that sends
 odd arguments elsewhere; `tools/libm_tables.py` writes their tables and
 polynomials (`libm_tables.mlx`) with 80 digits. Everything is SSE2 (and
 SSE4.1's rounding, as mlx4 takes for `@floor`), and the logarithms, `pow`,
-the sines, `hypot` and `fma` have a second text with FMA, taken where the processor
-and the system have it (asked once; `__mlxlibm_fuse(0)` turns it off for a
-test).
+the sines, the arc tangents, `hypot` and `fma` have a second text with
+FMA, taken where the processor and the system have it (asked once;
+`__mlxlibm_fuse(0)` turns it off for a test).
 
-| function | how | largest error found, ulp |
-|---|---|---|
-| `exp`, `exp2`, `expm1` | 2^(k/128) from a table, a polynomial | 0.51, 0.51, 1.0 |
-| `log`, `log2`, `log10`, `log1p` | 1/c and ln c for 128 intervals, r exact | 0.66 (0.52 with FMA), 0.53, 0.52, 1.0 |
-| `pow` | ln x in two doubles, then e^ | 0.52 |
-| `sin`, `cos`, `tan` | 128 steps a turn, the rest in two doubles | 0.59, beside large multiples of pi/2 1.1, from 2^20 on 1.5; `tan` 2.7 |
-| `atan`, `atan2` | atan(k/32) for each quadrant, one division | 1.2 |
-| `asin`, `acos` | a polynomial, a root above 1/2 | 0.9 |
-| `cbrt`, `hypot` | a correction step | 0.67, 0.75 |
-| `erf`, `erfc` | polynomials around k/16; e^(-x^2) times one in 2/(2 + x) | 0.9, 5.2 |
-| the `f` variants | in doubles, short series, rounded once | 0.51 (`sinf`, `cosf`, `tanf` 0.54) |
+| function | how | largest error found, ulp | glibc 2.39's |
+|---|---|---|---|
+| `exp`, `exp2`, `expm1` | 2^(k/128) from a table, a polynomial | 0.51, 0.51, 0.62 | 0.51, 0.51, 0.79 |
+| `log`, `log2`, `log1p` | 1/c and ln c for 128 intervals, r exact | 0.51 | 0.52, 0.54, 0.79 |
+| `log10` | fdlibm's formula on `log` | 1.6 | 1.6 |
+| `pow` | ln x in two doubles, then e^ | 0.51 | 0.51 |
+| `sin`, `cos`, `tan` | 128 steps a turn, the rest in two doubles; from 2^20 on and beside multiples of a step with 190 bits of 2/pi | 0.59, 0.59, 0.61 | 0.52, 0.56, 0.55 |
+| `atan`, `atan2` | atan(k/64) for each quadrant, one division | 0.52, 0.54 | 0.52, 0.52 |
+| `asin`, `acos` | a polynomial, a root above 1/2 | 0.68 | 0.51, 0.52 |
+| `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh` | fdlibm's formulas on the functions above | 1.9, 1.9, 2.4, 1.8, 2.0, 1.7 | 1.9, 1.9, 2.1, 1.7, 2.0, 1.6 |
+| `cbrt`, `hypot` | a correction step | 0.67, 0.75 (subnormals; else 0.51) | 3.1, 0.5 |
+| `erf`, `erfc` | polynomials around k/16; e^(-x^2) times one in 2/(2 + x) | 0.84, 2.8 | 1.1, 3.5 |
+| `tgamma`, `lgamma` | sixteen polynomials and a rising product in two doubles; (x - 1) (x - 2) times one, 64 more, Stirling's series; the reflection | 0.74, 4.5 | 5.0, 4.5 |
+| the `f` variants | in doubles, short series, rounded once | 0.501 (`sinf`, `cosf`, `tanf` 0.54, `powf` 0.52) | 0.5 to 7 |
+
+The hyperbolic functions and `log10` take the steps of Sun's fdlibm, as
+glibc does and the browsers do, though tables of their own would come
+within 0.75 ulp: those would give JavaScript another last digit than
+WebKitGTK's in one result of twelve, these in one of fifty. Beside the
+zeros of `lgamma` below -2 its error counts from the point (some 1e-17),
+not in units of the result. With the processor set to round down, up or
+toward zero the errors are 1 to 2 ulp (`expm1` and what is built on it 6);
+`fma` by hand still rounds to the nearest then. The functions set no
+`errno`, and what flags the processor's own steps leave.
 
 `tests/math.c` measures the errors against 80-bit functions (random
 arguments, near 1, near multiples of pi/2, all bit patterns, special values
 alone and in pairs) and fails above a limit for each; `fmod`, `remainder`,
 `remquo`, `fma`, `fmaf`, `ldexp` and the rounding functions must have
-glibc's bits.
+glibc's bits; NaNs come out quiet with what they carry; whole results
+(10^n, 2^n, cubes, small powers) are exact.
 
 ## Speed
 
