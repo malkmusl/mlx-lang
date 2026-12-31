@@ -354,7 +354,9 @@ glibc's bits; NaNs come out quiet with what they carry; whole results
 `strtoul`, `snprintf` with every flag, width and precision, `gmtime_r`,
 and calls on streams of every buffering; the arguments are random, the
 middles between two doubles written out in full, texts around the ends of
-the range, whole numbers and short decimals. `check_mlxlibc.sh` runs a few
+the range, whole numbers and short decimals (hexadecimal texts are held to
+the processor's rounding: glibc's `strtod` loses a bit of some below the
+normal numbers). `check_mlxlibc.sh` runs a few
 million of them, `text LIBMLXC COUNT SEED` as many as one likes.
 
 Nanoseconds a call (`tests/bench.c`, and texts like those a page or a

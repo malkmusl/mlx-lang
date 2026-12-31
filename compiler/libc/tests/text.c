@@ -5,8 +5,9 @@
 //   - strtod and strtof: doubles printed with 1 to 25 digits, digits of any
 //     length to 40 with any exponent, whole numbers, the middles between two
 //     neighbours written out in full (up to 770 digits) and those with one
-//     more digit far behind, the ends of the range, and texts that are no
-//     number or only half one;
+//     more digit far behind, the ends of the range, texts that are no
+//     number or only half one, and hexadecimal ones (these against the
+//     processor's own rounding);
 //   - strtol, strtoul and theirs: every base, the limits, signs, spaces;
 //   - snprintf: %d to %x with flags, widths and precisions, %s and %c, %e %f
 //     %g of doubles and long doubles of any size, of short decimals, of
@@ -21,6 +22,7 @@
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
+#include <fenv.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -73,6 +75,24 @@ static double some(void) {
     default: return (double)(below(2000000)) * 0.5;
     }
 }
+// bits.(zeros zeros)tail times 2^e. The processor's conversion of a long
+// double is the reference: glibc 2.39 drops a bit below the normal numbers
+// (0x6f6a11d7ff372ap-1078 is nearer to 0x6f6a11d7ff373p-1074, not to the one
+// before) and forgets ERANGE at times.
+static void hexadecimal(char *t, unsigned long bits, int zeros, unsigned long tail, int e) {
+    char u[40]; int length = sprintf(u, "%lx", tail), up = __builtin_clzl(bits);
+    sprintf(t, "0x%lx.%.*s%sp%d", bits, zeros, "00000000000000000000", u, e);
+    unsigned __int128 all = (unsigned __int128)bits << 64, rest = (unsigned __int128)tail << (64 - 4 * length);
+    unsigned long under = zeros >= 16 ? 0 : (unsigned long)(rest >> 4 * zeros); int lost = zeros >= 16 ? tail != 0 : (unsigned __int128)under << 4 * zeros != rest;
+    all = (all | under) << up; long double exact = (long double)((unsigned long)(all >> 64) | (lost || (unsigned long)all != 0));
+    volatile long double value = scalbnl(exact, e - up); char *e1, a[80], b[80];
+    feclearexcept(FE_ALL_EXCEPT); volatile double x = value; int n1 = fetestexcept(FE_UNDERFLOW | FE_OVERFLOW) ? ERANGE : 0;
+    *o_errno() = 0; double y = o_strtod(t, &e1); int n2 = *o_errno(); checks++;
+    if (x != y || n1 != n2 || *e1) { snprintf(a, 80, "%a to %d errno %d", y, (int)(e1 - t), n2); snprintf(b, 80, "%a errno %d", x, n1); bad("strtod", t, a, b); }
+    feclearexcept(FE_ALL_EXCEPT); volatile float f = value; n1 = fetestexcept(FE_UNDERFLOW | FE_OVERFLOW) ? ERANGE : 0;
+    *o_errno() = 0; float g = o_strtof(t, &e1); n2 = *o_errno(); checks++;
+    if (f != g || n1 != n2 || *e1) { snprintf(a, 80, "%a to %d errno %d", g, (int)(e1 - t), n2); snprintf(b, 80, "%a errno %d", f, n1); bad("strtof", t, a, b); }
+}
 static void numbers(long count) {
     static char t[2000], u[4000];
     for (long i = 0; i < count; i++) {
@@ -85,10 +105,15 @@ static void numbers(long count) {
         for (int k = 0; k < n; k++) { if (k == point) t[at++] = '.'; t[at++] = '0' + (below(4) ? below(10) : below(2) * 9); }
         if (below(2)) at += sprintf(t + at, "e%d", (int)below(below(2) ? 30 : 700) - (below(2) ? 15 : 350));
         t[at] = 0; number(t);
+        // hexadecimal: any bits, or ones with a few others at a rounding place, from the ends of both ranges
+        unsigned long bits = below(3) ? rnd() >> below(64) : (~0ul << below(64)) ^ (1ul << below(64)), tail = below(2) ? 0 : rnd() >> below(64); static const int ends[] = { -1074, -149, 1024, 127 };
+        hexadecimal(t, bits ? bits : 1, below(20), tail, below(2) ? ends[below(4)] - (int)below(90) + 10 : (int)below(2400) - 1300);
         // the middle between two doubles (floats), in full and moved a little
         double low = i & 1 ? fabs(d) : (double)fabsf((float)d); if (!(low > 0 && low < 1e300)) continue;
         double high = i & 1 ? nextafter(low, INFINITY) : (double)nextafterf((float)low, INFINITY);
         if (i % 16 == 0 || (low > 1e-20 && low < 1e40)) {
+            // the number itself in full: exact, no ERANGE below the normal numbers either
+            snprintf(t, sizeof t, "%.*e", 1100, low); number(t);
             long double middle = ((long double)low + high) / 2;
             snprintf(t, sizeof t, "%.*Le", 1100, middle); char *e = strchr(t, 'e'), *z = e; while (z[-1] == '0') z--;
             sprintf(u, "%.*s%s", (int)(z - t), t, e); number(u);
@@ -99,7 +124,7 @@ static void numbers(long count) {
             int down = below(300); sprintf(u, "0.%0*d%s", down + 1, 0, t); char *p = strrchr(u, '.'); if (p > u + 1) { memmove(p, p + 1, strlen(p)); sprintf(u + strlen(u), "e%d", down + 1 + (int)(strchr(t, '.') - t)); } number(u);
         }
     }
-    static const char *some_texts[] = { "", " ", "-", "+", ".", "-.", ".e5", "0", "-0", "+0.0", "0e5", "0x", "0x.p1", "0x1", "0x1p", "0x1.8p3z", "-0x.8", "1e", "1e+", "1e-", "1e-x", "1.e5", ".5", "-.5e1", "5.", "5.x", "1..2", "1e5.5", "\t\n\v\f\r 12", "- 1", "+-1", "inf", "-INFinity", "infinit", "nan", "NAN(12)", "nan(", "nano", "1e400", "-1e400", "1e-400", "4.9e-324", "2.4e-324", "2.5e-324", "2.4703282292062327e-324", "2.4703282292062328e-324", "1.7976931348623157e308", "1.7976931348623158e308", "1.7976931348623159e308", "2.2250738585072014e-308", "2.2250738585072011e-308", "2.2250738585072012e-308", "2.2250738585072009e-308", "2.22507385850720138e-308", "2.225073858507201383e-308", "2.2250738585072013e-308", "2.2250738585072015e-308", "1.17549430e-38", "1.1754943e-38", "1.17549429e-38", "1.1754943508222874e-38", "1.17549435082228e-38", "3.4028235e38", "3.4028236e38", "1.17549435e-38", "1.1754942e-38", "1.4e-45", "7e-46", "7.1e-46", "1e999999999999999999999", "1e-999999999999999999999", "0e999999999999999999", "0.000000000000000000000000000000000000000000000000000012345678901234567890123e30", "00000000000000000000000000000001.5", "123456789012345678901234567890", "1e0000000000000000000000000005", "9007199254740993", "9007199254740992.5", "9007199254740993.0000000000000000000000000000000000001", "1,5", "12e3e4", "1E5", "1p5", "1x5", "0x1P-3", "0X1.fffffffffffff8p0" };
+    static const char *some_texts[] = { "", " ", "-", "+", ".", "-.", ".e5", "0", "-0", "+0.0", "0e5", "0x", "0x.p1", "0x1", "0x1p", "0x1.8p3z", "-0x.8", "1e", "1e+", "1e-", "1e-x", "1.e5", ".5", "-.5e1", "5.", "5.x", "1..2", "1e5.5", "\t\n\v\f\r 12", "- 1", "+-1", "inf", "-INFinity", "infinit", "nan", "NAN(12)", "nan(", "nano", "1e400", "-1e400", "1e-400", "4.9e-324", "2.4e-324", "2.5e-324", "2.4703282292062327e-324", "2.4703282292062328e-324", "1.7976931348623157e308", "1.7976931348623158e308", "1.7976931348623159e308", "2.2250738585072014e-308", "2.2250738585072011e-308", "2.2250738585072012e-308", "2.2250738585072009e-308", "2.22507385850720138e-308", "2.225073858507201383e-308", "2.2250738585072013e-308", "2.2250738585072015e-308", "1.17549430e-38", "1.1754943e-38", "1.17549429e-38", "1.1754943508222874e-38", "1.17549435082228e-38", "3.4028235e38", "3.4028236e38", "1.17549435e-38", "1.1754942e-38", "1.4e-45", "7e-46", "7.1e-46", "1e999999999999999999999", "1e-999999999999999999999", "0e999999999999999999", "0.000000000000000000000000000000000000000000000000000012345678901234567890123e30", "00000000000000000000000000000001.5", "123456789012345678901234567890", "1e0000000000000000000000000005", "9007199254740993", "9007199254740992.5", "9007199254740993.0000000000000000000000000000000000001", "1,5", "12e3e4", "1E5", "1p5", "1x5", "0x1P-3", "0X1.fffffffffffff8p0", "0x1p-1074", "0x1.8p-1074", "0x1p-1075", "0x1.8p-1075", "0x0.8p-1022", "0x1.fffffffffffffp-1023", "0x1.fffffffffffff8p-1023", "0x1.fffffffffffff7p-1023", "0x1.ffffffffffffcp-1023", "0x1p-149", "0x1.8p-149", "0x1p-150", "0x1.8p-150", "0x1.fffffep-127", "0x1.ffffffp-127", "0x1.ffffff8p-127", "0x1.fffffcp-127", "0x1.fffffep127", "0x1.ffffffp127", "0x1.fffffefp127", "0x1p1024", "0x1.fffffffffffff7p1023", "0x1.fffffffffffff8p1023", "0x1.fffffffffffff800000000000001p1023", "0x123456789abcdef0123456789abcdefp-60", "0x.00000000000000000000000000000001p128", "0x1p99999999999999999999", "0x1p-99999999999999999999", "0x0p99999" };
     for (unsigned i = 0; i < sizeof some_texts / sizeof *some_texts; i++) number(some_texts[i]);
     for (int e = -400; e < 400; e++) for (int d = 1; d < 40; d += 3) { snprintf(t, sizeof t, "%d.%de%d", d / 10, d % 10, e); number(t); snprintf(t, sizeof t, "%de%d", d, e); number(t); }
 }
