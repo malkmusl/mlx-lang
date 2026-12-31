@@ -19,7 +19,7 @@ mlx-out/bin/mlx-cc program.c       # mlx-cc's programs start on it by default
 | Library | What it is | Built from |
 | --- | --- | --- |
 | `libmlxc.so.1` (`libmlxc.so`) | 848 exported C names: memory, strings, ctype, stdlib, errno, environment, process, time, the system call wrappers, signals, stdio (glibc's FILE layout, `popen`/`pclose`), the printf and scanf families (`open_memstream`), pthread with thread-local storage and C11's `threads.h` on it, `tsearch`, getopt, dirent, err/warn/error, syslog, locale stubs, gettext, iconv, POSIX regular expressions, dlfcn, `inet_pton`, `inet_ntop`, `getaddrinfo` and `getnameinfo` (`netdb.mlx`: names looked up by std.net.dns, the resolver of our own programs: the hosts file, then resolv.conf's servers; services by the services file; glibc's flags, AI_ADDRCONFIG by the machine's addresses, AI_V4MAPPED, AI_ALL and AI_CANONNAME included; no reverse lookups, a link-local scope by its interface's name; `compiler/cc/tests/netdb.c` holds them to glibc's); and the dynamic loader behind `__mlx_start` | `libc.mlx` |
-| `libm.so.6` (`libm.so`) | the math functions of `<math.h>`: exponentials, logarithms, powers, sines (huge arguments reduced with the bits of 2/pi), the arc functions and the cube root by tables and short polynomials, within 0.7 ulp for the first three (see Math functions below), the hyperbolic functions, `fmod`, `remainder` and `remquo` exact, `fma` rounded once, the rounding functions, `frexp`/`ldexp`, `hypot`, `nextafter`, `erf`/`erfc`, `tgamma`/`lgamma` (Lanczos and a rising product), the classification, and the `f` variants; `tools/libm_check.py` compares it with glibc's libm call by call; the 41 `l` (long double) variants (`sinl` to `lgammal`) are x87 code of their own, `tools/libc/x87_long.s`, generated into `x87_long.mlx` by `tools/libc/gen_x87.py` and bound by the loader from a page of its own. Not yet: the Bessel functions, errno | `libm.mlx`, `elementary.mlx`, `libm_tables.mlx`, `x87_long.mlx` |
+| `libm.so.6` (`libm.so`) | the math functions of `<math.h>`: exponentials, logarithms, powers, sines (huge arguments reduced with the bits of 2/pi), the arc functions and the cube root by tables and short polynomials, within 0.7 ulp (see Math functions below), the hyperbolic functions, `fmod`, `remainder` and `remquo` exact, `fma` rounded once, the rounding functions, `frexp`/`ldexp`, `hypot`, `nextafter`, `erf`/`erfc`, `tgamma`/`lgamma`, `sincos` and `exp10`, the classification, and the `f` variants; `tools/libm_check.py` compares it with glibc's libm call by call; the 41 `l` (long double) variants (`sinl` to `lgammal`) are x87 code of their own, `tools/libc/x87_long.s`, generated into `x87_long.mlx` by `tools/libc/gen_x87.py` and bound by the loader from a page of its own. Not yet: the Bessel functions, errno | `libm.mlx`, `elementary.mlx`, `hyperbolic.mlx`, `gamma.mlx`, `libm_tables.mlx`, `x87_long.mlx` |
 
 It is a `--plugin` shared object on a stack arena with no C library under
 it, with an entry point and an initializer (`mlx4 --plugin --stack-arena
@@ -126,18 +126,25 @@ and where it goes.
 - **`string.mlx`**, **`ctype.mlx`**: the `mem*`/`str*` set on those two,
   `strerror` (glibc's texts), `strsignal`, the
   `__ctype_*_loc` tables.
-- **`stdlib.mlx`**, **`bignum.mlx`**: `strtol`/`strtod` (exact, through
-  1536-bit integers), `rand` (glibc's TYPE_3
+- **`stdlib.mlx`**: `strtol`/`strtod`, `rand` (glibc's TYPE_3
   sequence), `getenv`/`setenv`, `exit` and `atexit`, `system`.
+- **`decimal.mlx`**, **`decimal_tables.mlx`** (written by
+  `tools/decimal_tables.py`): numbers between decimal text and doubles by
+  one multiplication with 128 bits of a power of ten, which says itself
+  whether its result is certain. What is not (the middles between two
+  doubles, more than 19 digits next to one) is decided in whole numbers of
+  4096 bits (**`bignum.mlx`**): `strtod` and `%g` are exact always.
 - **`sort.mlx`**: `qsort` and `qsort_r`, a merge sort (elements that
   compare equal keep their order, as on glibc; a sorted array costs one
   comparison an element), in place when there is no memory; `bsearch`.
 - **`format.mlx`**: the printf engine: integers, strings, `%p`, `%n`,
-  `%m`, and doubles formatted exactly (`%f`, `%e`, `%g`, `%a`) digit by
-  digit, rounded as glibc rounds; a sink into a buffer or a stream; a
-  `va_list` source. A variadic export builds its `va_list` from the
-  registers of its call and `@frameAddress()` (`callSource`), so any number
-  of arguments reaches it.
+  `%m`, and doubles formatted exactly (`%f`, `%e`, `%g`, `%a`), rounded as
+  glibc rounds; a sink into a buffer or a stream; a `va_list` source.
+  `formatCall` does the usual conversions, each in a few steps, and gives
+  the pattern to `formatEnd` at the first other one, which knows them all.
+  A variadic export builds its `va_list` from the registers of its call
+  and `@frameAddress()` in the call's one block (`Call`, `begin`), so any
+  number of arguments reaches it.
 - **`stdio.mlx`**: `FILE` records on descriptors in glibc's `struct
   _IO_FILE` layout (216 bytes: `_flags`, the read and write pointers and
   `_fileno` where glibc's headers inline `getc_unlocked`, `putc_unlocked`,
@@ -149,8 +156,8 @@ and where it goes.
   `fseek`/`ftell`, `ungetc` into the buffer, the printf and scanf families
   with their `__isoc99_`, `__isoc23_` and `_chk` names, `perror`,
   `tmpfile`, `popen`/`pclose` (`/bin/sh -c`, the child waited for by its
-  stream), `%Lf` (a long double printed exactly within double's exponent
-  range, as the nearest double beyond), glibc's `stdio_ext.h`
+  stream), `%Lf` (a long double printed exactly, to its last digit; beyond
+  double's range with a block of the heap), glibc's `stdio_ext.h`
   (`__fpending`, `__freading`, ...).
 - **`unistd.mlx`**, **`misc.mlx`**: the system call wrappers (`open`,
   `read`, `write`, `stat`, `mmap`, `ioctl`, `poll`, `epoll`, sockets,
@@ -244,8 +251,8 @@ and where it goes.
   gets the new module's image on first use), RELRO, constructors and
   destructors, `setjmp`/`longjmp` and `strtold` (which returns on the x87
   stack the 64-bit significand `stdlib.mlx` reads with `extended.mlx`,
-  decimal and hexadecimal, rounded as glibc rounds) as machine code in a
-  page of their own, the long double functions of libm in another,
+  decimal and hexadecimal, rounded once, `ERANGE` as glibc's) as machine
+  code in a page of their own, the long double functions of libm in another,
   and the names glibc gives twice (`__environ`, `__progname`, `error`,
   `__timezone`, `__tzname`, a large-file `foo64` as `foo`). A `dlopen`
   without `RTLD_NOW` binds a function nobody defines to a stub that says
@@ -297,16 +304,16 @@ glibc's (the test names them).
 
 
 `tools/mlxlibc_check.py` calls the same functions through ctypes in
-libmlxc and in glibc and compares the answers (15 800 comparisons: strings,
+libmlxc and in glibc and compares the answers (23 600 comparisons: strings,
 ctype, malloc, stdlib, unistd, signals, printf with every conversion and
 flag, stdio on files, time, pthread). Threads mlxlibc starts have mlxlibc's
 block behind the thread pointer, not glibc's, so Python never runs in them:
 their bodies are the library's own exports, while Python's threads (glibc
 threads, foreign to mlxlibc) take its mutexes and condition variables.
 `tools/mlxlibc_check.c` is the C side: linked against libmlxc and against
-glibc, the two programs print the same 121 lines; the glibc-linked one run
+glibc, the two programs print the same 153 lines; the glibc-linked one run
 under `libmlxc.so.1` as loader (no glibc in the process) prints the same
-130 lines as under glibc, the dlfcn section on an Mlx plugin and the
+162 lines as under glibc, the dlfcn section on an Mlx plugin and the
 program's `__thread` variables included; linked with libmlxc as its
 `PT_INTERP` it runs on its own; the system's echo, env, cat and sh run
 under the loader; and a C program crashing under it (a store through
@@ -320,27 +327,84 @@ usual paths as `@asm` with no call and no branch but the one that sends
 odd arguments elsewhere; `tools/libm_tables.py` writes their tables and
 polynomials (`libm_tables.mlx`) with 80 digits. Everything is SSE2 (and
 SSE4.1's rounding, as mlx4 takes for `@floor`), and the logarithms, `pow`,
-the sines, `hypot` and `fma` have a second text with FMA, taken where the processor
-and the system have it (asked once; `__mlxlibm_fuse(0)` turns it off for a
-test).
+the sines, the arc tangents, `hypot` and `fma` have a second text with
+FMA, taken where the processor and the system have it (asked once;
+`__mlxlibm_fuse(0)` turns it off for a test).
 
-| function | how | largest error found, ulp |
-|---|---|---|
-| `exp`, `exp2`, `expm1` | 2^(k/128) from a table, a polynomial | 0.51, 0.51, 1.0 |
-| `log`, `log2`, `log10`, `log1p` | 1/c and ln c for 128 intervals, r exact | 0.66 (0.52 with FMA), 0.53, 0.52, 1.0 |
-| `pow` | ln x in two doubles, then e^ | 0.52 |
-| `sin`, `cos`, `tan` | 128 steps a turn, the rest in two doubles | 0.59, beside large multiples of pi/2 1.1, from 2^20 on 1.5; `tan` 2.7 |
-| `atan`, `atan2` | atan(k/32) for each quadrant, one division | 1.2 |
-| `asin`, `acos` | a polynomial, a root above 1/2 | 0.9 |
-| `cbrt`, `hypot` | a correction step | 0.67, 0.75 |
-| `erf`, `erfc` | polynomials around k/16; e^(-x^2) times one in 2/(2 + x) | 0.9, 5.2 |
-| the `f` variants | in doubles, short series, rounded once | 0.51 (`sinf`, `cosf`, `tanf` 0.54) |
+| function | how | largest error found, ulp | glibc 2.39's |
+|---|---|---|---|
+| `exp`, `exp2`, `expm1` | 2^(k/128) from a table, a polynomial | 0.51, 0.51, 0.62 | 0.51, 0.51, 0.79 |
+| `log`, `log2`, `log1p` | 1/c and ln c for 128 intervals, r exact | 0.51 (`log2` without FMA 0.52) | 0.52, 0.54, 0.79 |
+| `log10` | fdlibm's formula on `log` | 1.6 | 1.6 |
+| `pow` | ln x in two doubles, then e^ | 0.51 | 0.51 |
+| `sin`, `cos`, `tan` | 128 steps a turn, the rest in two doubles; from 2^20 on and beside multiples of a step with 190 bits of 2/pi | 0.59, 0.59, 0.61 | 0.52, 0.56, 0.55 |
+| `atan`, `atan2` | atan(k/64) for each quadrant, one division | 0.52, 0.54 | 0.52, 0.52 |
+| `asin`, `acos` | a polynomial, a root above 1/2 | 0.68 | 0.51, 0.52 |
+| `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh` | fdlibm's formulas on the functions above | 1.9, 1.9, 2.4, 1.8, 2.1, 1.7 | 1.9, 1.9, 2.1, 1.7, 2.0, 1.6 |
+| `cbrt`, `hypot` | a correction step | 0.67, 0.78 (subnormals; else 0.51) | 3.1, 0.5 |
+| `erf`, `erfc` | polynomials around k/16; e^(-x^2) times one in 2/(2 + x) | 0.84, 2.8 | 1.1, 3.5 |
+| `tgamma`, `lgamma` | sixteen polynomials and a rising product in two doubles; (x - 1) (x - 2) times one, 64 more, Stirling's series; the reflection | 0.74, 4.5 | 5.0, 4.5 |
+| the `f` variants | in doubles, short series, rounded once | 0.501 (`sinf`, `cosf`, `tanf` 0.54, `powf` 0.52) | 0.5 to 7 |
+
+The hyperbolic functions and `log10` take the steps of Sun's fdlibm, as
+glibc does and the browsers do, though tables of their own would come
+within 0.75 ulp: those would give JavaScript another last digit than
+WebKitGTK's in one result of twelve, these in one of fifty. Beside the
+zeros of `lgamma` below -2 its error counts from the point (some 1e-17),
+not in units of the result. With the processor set to round down, up or
+toward zero the errors are 1 to 2 ulp (`expm1` and what is built on it 6);
+`fma` by hand still rounds to the nearest then. The functions set no
+`errno`, and what flags the processor's own steps leave.
 
 `tests/math.c` measures the errors against 80-bit functions (random
 arguments, near 1, near multiples of pi/2, all bit patterns, special values
 alone and in pairs) and fails above a limit for each; `fmod`, `remainder`,
 `remquo`, `fma`, `fmaf`, `ldexp` and the rounding functions must have
-glibc's bits.
+glibc's bits; NaNs come out quiet with what they carry; whole results
+(10^n, 2^n, cubes, small powers) are exact.
+
+## Numbers and text
+
+`tests/text.c` holds them to glibc's, which are exact: `strtod` and
+`strtof` (every bit, where the number ended, `errno`), `strtol` and
+`strtoul`, `snprintf` with every flag, width and precision and with any
+patterns at all, `sscanf` the same, `gmtime_r`, and calls on streams of
+every buffering; the arguments are random, the
+middles between two doubles written out in full, texts around the ends of
+the range, whole numbers and short decimals (hexadecimal texts are held to
+the processor's rounding: glibc's `strtod` loses a bit of some below the
+normal numbers). `check_mlxlibc.sh` runs a few
+million of them, `text LIBMLXC COUNT SEED` as many as one likes. Long
+doubles are read by way of `sscanf` there; `tests/longs.c` calls `strtold`
+itself, which only a program under the loader can. (A long double is
+right also for the middle between two written out in full, to 800 digits
+and from 10^-1200 to 10^400; beyond that a text of more than 57 digits
+nearer to a middle than those tell may be rounded to its other side.)
+
+Nanoseconds a call (`tests/bench.c`, and texts like those a page or a
+table holds):
+
+| | before | now | glibc |
+|---|---|---|---|
+| `strtod` of 17 digits | 1927 | 27 | 78 |
+| `strtod` of 40 digits | 4421 | 38 | 132 |
+| `strtod` of a subnormal number | 103289 | 38 | 123 |
+| `strtold` of 15 digits, of `1e4000` | 5485, 564701 | 281, 9664 | 79, 5509 |
+| `snprintf` `%Lg` of `1e4000`, of `1e-4000` | wrong | 173700, 1813000 | 9790, 6510 |
+| `strtol`, `atoi` | 32, 23 | 12, 12 | 13, 14 |
+| `snprintf` `%d` | 157 | 32 | 30 |
+| `snprintf` `%g` | 1292 | 70 | 142 |
+| `snprintf` `%.17g` | 1609 | 89 | 253 |
+| `snprintf` `%.2f` | 670 | 68 | 151 |
+| `snprintf` `%x`, `%08x` | 170 | 40, 59 | 29, 37 |
+| `snprintf` `%.40f` | 2000 | 1340 | 648 |
+| `fprintf` `%d %s\n` | 258 | 94 | 54 |
+| `fputc`, `fwrite` of 10 bytes | 41, 42 | 25, 28 | 3, 9 |
+| `gmtime_r` | 72 | 17 | 25 |
+
+(`fputc` and `fwrite` take the stream's lock; glibc leaves it out while a
+process has one thread, which this library cannot know: `std.thread` starts
+threads without it. The `_unlocked` calls take none here either.)
 
 ## Speed
 

@@ -1,13 +1,17 @@
 // The printf engine: a pattern, its arguments (as the variadic call put
 // them in registers and on the stack, or through a va_list), and a sink
 // (a buffer with a limit, or a stream). Integers and strings are exact by
-// nature; doubles are formatted exactly too (bignum.mlx), digit by digit,
-// rounded to nearest with ties to even as glibc does, so what a program
-// printed with glibc it prints with mlxlibc.
+// nature; doubles are formatted exactly too (decimal.mlx's one multiplication
+// where it is certain, else bignum.mlx, digit by digit), rounded to nearest
+// with ties to even as glibc does, so what a program printed with glibc it
+// prints with mlxlibc.
 const sys = @import("./sys.mlx")
 const errno = @import("./errno.mlx")
 const string = @import("./string.mlx")
 const bignum = @import("./bignum.mlx")
+const decimal = @import("./decimal.mlx")
+const blocks = @import("./blocks.mlx")
+const heap = @import("./heap.mlx")
 
 // Where the bytes go. With `write` set the buffer is a chunk flushed to
 // write(context, bytes, count) when full; without it the buffer is the
@@ -53,11 +57,41 @@ pub fn put(sink: *Sink, byte: u8) -> void {
     }
 }
 
-pub fn putAll(sink: *Sink, bytes: []const u8) -> void {
-    var index: usize = 0
-    while index < bytes.length {
-        put(sink, bytes[index])
-        index += 1
+pub fn putAll(sink: *Sink, bytes: []const u8) -> void { putRun(sink, @intFromPtr(bytes.pointer), bytes.length) }
+
+// `count` bytes from `source`, as many at once as there is room for.
+fn putRun(sink: *Sink, source: usize, count: usize) -> void {
+    sink.*.written += count
+    var from = source
+    var left = count
+    while left != 0 {
+        const at = sink.*.length
+        const room = sink.*.capacity - at
+        const some = if left < room { left } else { room }
+        const target = sink.*.buffer + at
+        if some > 16 {
+            sys.copy(target, from, some)
+        } else if some >= 8 {
+            const last = sys.get64(from + some - 8)
+            sys.put64(target, sys.get64(from))
+            sys.put64(target + some - 8, last)
+        } else if some >= 4 {
+            const last = sys.get32(from + some - 4)
+            sys.put32(target, sys.get32(from))
+            sys.put32(target + some - 4, last)
+        } else if some != 0 {
+            const last = sys.get8(from + some - 1)
+            const middle = sys.get8(from + (some >> 1))
+            sys.put8(target, sys.get8(from))
+            sys.put8(target + (some >> 1), middle)
+            sys.put8(target + some - 1, last)
+        }
+        sink.*.length = at + some
+        // A full buffer is written out, or (the caller's) the rest counted.
+        if some != room || sink.*.write == 0 { return }
+        flush(sink)
+        from += some
+        left -= some
     }
 }
 
@@ -136,6 +170,59 @@ pub fn callSource(call: *CallList, fixed: usize, frame: usize, words: usize, dou
     return vaList(header)
 }
 
+// What one call of the printf family needs, in one block of the arena (each
+// block costs as much as a short number's digits): its arguments as a
+// va_list, where the bytes go, and room for one number and for a stream's
+// bytes on their way. The list's address is the call's own.
+pub const Call = struct {
+    header: [4]u64
+    save: [22]u64
+    sink: Sink
+    text: [160]u8
+    chunk: [512]u8
+}
+
+// The call's arguments, as callSource takes them: `fixed` of the integer
+// registers are the function's own parameters. (One @asm: a call of this is
+// the stores alone.)
+pub inline fn begin(call: usize, fixed: usize, frame: usize, w0: usize, w1: usize, w2: usize, w3: usize, w4: usize, w5: usize, x0: f64, x1: f64, x2: f64, x3: f64, x4: f64, x5: f64, x6: f64, x7: f64) -> void {
+    return unsafe { @asm(void, "
+        mov [rax + 32], {w0}
+        mov [rax + 40], {w1}
+        mov [rax + 48], {w2}
+        mov [rax + 56], {w3}
+        mov [rax + 64], {w4}
+        mov [rax + 72], {w5}
+        movsd [rax + 80], {x0}
+        movsd [rax + 96], {x1}
+        movsd [rax + 112], {x2}
+        movsd [rax + 128], {x3}
+        movsd [rax + 144], {x4}
+        movsd [rax + 160], {x5}
+        movsd [rax + 176], {x6}
+        movsd [rax + 192], {x7}
+        mov dword ptr [rax], {fixed:32}
+        mov dword ptr [rax + 4], 48
+        add {frame}, 16
+        mov [rax + 8], {frame}
+        lea {frame}, [rax + 32]
+        mov [rax + 16], {frame}
+        ", .call = in(rax, call), .fixed = in(reg, fixed * 8), .frame = spent(reg, frame), .w0 = in(reg, w0), .w1 = in(reg, w1), .w2 = in(reg, w2), .w3 = in(reg, w3), .w4 = in(reg, w4), .w5 = in(reg, w5),
+        .x0 = in(vec, x0), .x1 = in(vec, x1), .x2 = in(vec, x2), .x3 = in(vec, x3), .x4 = in(vec, x4), .x5 = in(vec, x5), .x6 = in(vec, x6), .x7 = in(vec, x7)) }
+}
+
+// Bytes by way of the call's chunk to write(context, ...).
+pub fn intoStream(call: *Call, write: usize, context: usize) -> void {
+    const sink = &call.*.sink
+    sink.*.write = write
+    sink.*.context = context
+    sink.*.buffer = @intFromPtr(&call.*.chunk)
+    sink.*.capacity = 512
+    sink.*.length = 0
+    sink.*.written = 0
+    sink.*.refused = false
+}
+
 fn nextInteger(source: *Source) -> u64 {
     if source.*.fromList {
         const offset = sys.get32(source.*.list)
@@ -160,42 +247,6 @@ fn nextLongDouble(source: *Source) -> (u64, u16) {
     const overflow = (sys.getPointer(source.*.list + 8) + 15) & 18446744073709551600
     sys.putPointer(source.*.list + 8, overflow + 16)
     return -> (sys.get64(overflow), sys.get16(overflow + 8))
-}
-
-// The x87 extended value (a 64-bit mantissa with its integer bit, the
-// sign and the 15-bit exponent biased by 16383) rounded to a double.
-pub fn extendedToDouble(mantissa: u64, word: u16) -> f64 {
-    const negative = word & 32768 != 0
-    const e = @intCast(i64, word & 32767)
-    const signBit: u64 = if negative { 9223372036854775808 } else { 0 }
-    if e == 32767 {
-        if mantissa & 9223372036854775807 == 0 { return @bitCast(f64, signBit | 9218868437227405312) }
-        return @bitCast(f64, signBit | 9221120237041090560)
-    }
-    if mantissa == 0 { return @bitCast(f64, signBit) }
-    var m = mantissa
-    var exponent = if e == 0 { 1 - 16383 - 63 } else { e - 16383 - 63 }
-    while m & 9223372036854775808 == 0 {
-        m = m << 1
-        exponent -= 1
-    }
-    const unbiased = exponent + 63
-    if unbiased > 1023 { return @bitCast(f64, signBit | 9218868437227405312) }
-    var shift: i64 = 11
-    if unbiased < -1022 { shift += (-1022) - unbiased }
-    if shift >= 64 { return @bitCast(f64, signBit) }
-    const half = @intCast(u64, 1) << @intCast(u6, shift - 1)
-    const rest = m & (half + half - 1)
-    var kept = m >> @intCast(u6, shift)
-    if rest > half || (rest == half && kept & 1 != 0) { kept += 1 }
-    if unbiased < -1022 { return @bitCast(f64, signBit | kept) }
-    var doubleExponent = unbiased + 1023
-    if kept & 9007199254740992 != 0 {
-        kept = kept >> 1
-        doubleExponent += 1
-        if doubleExponent > 2046 { return @bitCast(f64, signBit | 9218868437227405312) }
-    }
-    return @bitCast(f64, signBit | (@intCast(u64, doubleExponent) << 52) | (kept & 4503599627370495))
 }
 
 // A double's value in the x87 extended format: (mantissa, sign and
@@ -270,16 +321,59 @@ fn emitField(sink: *Sink, spec: *const Spec, sign: []const u8, prefix: []const u
 }
 
 fn digitsOf(value: u64, base: u64, upper: bool, buffer: *[32]u8) -> usize {
-    var count: usize = 0
+    const end = @intFromPtr(buffer) + 32
+    if base == 10 { return end - decimalText(value, end) }
+    const shift: u6 = if base == 16 { 4 } else { 3 }
+    const letters: u8 = if upper { 55 } else { 87 }
+    var at = end
     var rest = value
     while true {
-        const digit = @intCast(u8, rest % base)
-        buffer.*[31 - count] = if digit < 10 { 48 + digit } else { (if upper { 55 } else { 87 }) + digit }
-        count += 1
-        rest = rest / base
+        const digit = @intCast(u8, rest & (base - 1))
+        at -= 1
+        sys.put8(at, digit + (if digit < 10 { 48 } else { letters }))
+        rest = rest >> shift
         if rest == 0 { break }
     }
-    return count
+    return end - at
+}
+
+const PAIRS: []const u8 = "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"
+
+// Two digits at a time, a division by 100 as a product: rdi the end, r8 the
+// value, rsi the pairs.
+const DECIMAL = "
+        mov rcx, 0x28F5C28F5C28F5C3
+    more:
+        cmp r8, 100
+        jb last
+        mov rax, r8
+        shr rax, 2
+        mul rcx
+        shr rdx, 2
+        imul rax, rdx, 100
+        sub r8, rax
+        movzx eax, word ptr [rsi + r8 * 2]
+        sub rdi, 2
+        mov [rdi], ax
+        mov r8, rdx
+        jmp more
+    last:
+        cmp r8, 10
+        jb one
+        movzx eax, word ptr [rsi + r8 * 2]
+        sub rdi, 2
+        mov [rdi], ax
+        jmp done
+    one:
+        add r8d, 48
+        dec rdi
+        mov [rdi], r8b
+    done:
+        "
+
+// The decimal digits of `value`, their end at `end`: where they begin.
+fn decimalText(value: u64, end: usize) -> usize {
+    return unsafe { @asm(usize, DECIMAL, .start = inout(rdi, end), .pairs = in(rsi, sys.literal(PAIRS)), .value = spent(r8, value), clobber(rax, rcx, rdx)) }
 }
 
 fn emitInteger(sink: *Sink, spec: *const Spec, raw: u64) -> void {
@@ -296,7 +390,7 @@ fn emitInteger(sink: *Sink, spec: *const Spec, raw: u64) -> void {
             const mask: u64 = if spec.*.size == 8 { 18446744073709551615 } else { top * 2 - 1 }
             magnitude = (~magnitude +% 1) & mask
         }
-    } else if conversion == 120 || conversion == 88 {
+    } else if conversion == 120 || conversion == 88 || conversion == 112 {
         base = 16
         upper = conversion == 88
     } else if conversion == 111 {
@@ -314,7 +408,7 @@ fn emitInteger(sink: *Sink, spec: *const Spec, raw: u64) -> void {
         if base == 8 && zeros == 0 && (count == 0 || buffer[32 - count] != 48) { zeros = 1 }
     }
     var sign: []const u8 = ""
-    if conversion == 100 || conversion == 105 {
+    if conversion == 100 || conversion == 105 || conversion == 112 {
         if negative { sign = "-" } else if spec.*.plus { sign = "+" } else if spec.*.space { sign = " " }
     }
     emitField(sink, spec, sign, prefix, zeros, digits[32 - count..32], spec.*.zero && !spec.*.left && !spec.*.hasPrecision)
@@ -670,9 +764,7 @@ fn emitFloat(sink: *Sink, spec: *const Spec, value: f64, scratch: *Scratch) -> v
 }
 
 // A long double argument (the x87 extended format: a 64-bit mantissa
-// with its integer bit, the sign and exponent word): its digits exactly
-// while its exponent is within double's range, the double nearest to
-// it (infinity, zero) beyond.
+// with its integer bit, the sign and exponent word): its digits exactly.
 fn emitLongDouble(sink: *Sink, spec: *const Spec, mantissa: u64, word: u16, scratch: *Scratch) -> void {
     const conversion = spec.*.conversion
     const upper = conversion == 70 || conversion == 69 || conversion == 71 || conversion == 65
@@ -687,8 +779,8 @@ fn emitLongDouble(sink: *Sink, spec: *const Spec, mantissa: u64, word: u16, scra
         return
     }
     if conversion == 97 || conversion == 65 {
-        const approximate = extendedToDouble(mantissa, word)
-        emitHexFloat(sink, spec, sign, @bitCast(f64, @bitCast(u64, approximate) & 9223372036854775807), upper)
+        // (Its own 16 digits, the first of them four bits: 0xc.8p+0.)
+        emitHexDigits(sink, spec, sign, mantissa >> 60, mantissa & 1152921504606846975, 15, if mantissa == 0 { 0 } else if e == 0 { 0 - 16385 } else { e - 16386 }, upper)
         return
     }
     var m = mantissa
@@ -702,14 +794,178 @@ fn emitLongDouble(sink: *Sink, spec: *const Spec, mantissa: u64, word: u16, scra
         exponent -= 1
     }
     if exponent + 63 > 1023 || exponent + 63 < -1074 {
-        emitFloat(sink, spec, extendedToDouble(mantissa, word), scratch)
+        emitVast(sink, spec, sign, m, exponent, upper)
         return
     }
     emitDecomposed(sink, spec, sign, m, exponent, upper, scratch)
 }
 
+// A long double beyond double's range has up to 11558 digits, more than the
+// conversion's buffers hold: they are written into a block of the heap.
+const VAST_WORDS: usize = 660      // 18 digits each
+const VAST_DIGITS: usize = 11900
+const E18: u64 = 1000000000000000000
+
+// The digits of `mantissa` 2^`exponent`, times 10^-`exponent` where that is
+// negative, at `text` (`area`: VAST_WORDS words to reckon with); how many.
+fn vastDigits(mantissa: u64, exponent: i64, area: usize, text: usize) -> usize {
+    sys.put64(area, mantissa % E18)
+    sys.put64(area + 8, mantissa / E18)
+    var count: usize = if mantissa >= E18 { 2 } else { 1 }
+    // (Doubled 63 times at a time, or times 5^27: 2^-k is 5^k 10^-k.)
+    var left = if exponent < 0 { 0 - exponent } else { exponent }
+    while left > 0 {
+        const some = if exponent > 0 { if left < 63 { left } else { 63 } } else { if left < 27 { left } else { 27 } }
+        var factor: u64 = 1
+        if exponent > 0 { factor = factor << @intCast(u6, some) } else {
+            var fives = some
+            while fives > 0 {
+                factor *= 5
+                fives -= 1
+            }
+        }
+        left -= some
+        var carry: u64 = 0
+        var index: usize = 0
+        while index < count {
+            const product = decimal.times(sys.get64(area + index * 8), factor)
+            const low = product.low +% carry
+            const parts = decimal.over(product.high + (if low < product.low { 1 } else { 0 }), low, E18)
+            sys.put64(area + index * 8, parts.high)
+            carry = parts.low
+            index += 1
+        }
+        while carry != 0 {
+            sys.put64(area + count * 8, carry % E18)
+            carry = carry / E18
+            count += 1
+        }
+    }
+    var length: usize = 0
+    while count > 0 {
+        count -= 1
+        var chunk = sys.get64(area + count * 8)
+        var digits: usize = 18
+        if length == 0 {
+            digits = 1
+            while digits < 18 && chunk >= decimal.power(digits) { digits += 1 }
+        }
+        var place = text + length + digits
+        while place > text + length {
+            place -= 1
+            sys.put8(place, 48 + @intCast(u8, chunk % 10))
+            chunk = chunk / 10
+        }
+        length += digits
+    }
+    return length
+}
+
+// The first `keep` (not 0) of the `length` digits, rounded; true where that
+// made a 1 and zeros of nines: one place more in front.
+fn cutDigits(text: usize, length: usize, keep: usize) -> bool {
+    if keep >= length { return false }
+    var sticky = false
+    var look = keep + 1
+    while look < length && !sticky {
+        sticky = sys.get8(text + look) != 48
+        look += 1
+    }
+    if !shouldRoundUp(sys.get8(text + keep) - 48, sticky, sys.get8(text + keep - 1)) { return false }
+    var at = text + keep
+    while at > text {
+        at -= 1
+        const digit = sys.get8(at)
+        if digit != 57 {
+            sys.put8(at, digit + 1)
+            return false
+        }
+        sys.put8(at, 48)
+    }
+    sys.put8(text, 49)
+    return true
+}
+
+fn emitVast(sink: *Sink, spec: *const Spec, sign: []const u8, mantissa: u64, exponent: i64, upper: bool) -> void {
+    const area = heap.allocate(VAST_WORDS * 8 + VAST_DIGITS, 16)
+    if area == 0 {
+        // (No room for the digits: no answer, rather than a wrong one.)
+        sink.*.refused = true
+        return
+    }
+    const text = area + VAST_WORDS * 8
+    const length = vastDigits(mantissa, exponent, area, text)
+    // The place of the first digit: d.ddd 10^first.
+    var first = @intCast(i64, length) - 1 + (if exponent < 0 { exponent } else { 0 })
+    var precision: usize = if spec.*.hasPrecision { spec.*.precision } else { 6 }
+    var fixed = spec.*.conversion == 102 || spec.*.conversion == 70
+    var strip = false
+    if spec.*.conversion == 103 || spec.*.conversion == 71 {
+        strip = !spec.*.alternate
+        if precision == 0 { precision = 1 }
+        if cutDigits(text, length, precision) { first += 1 }
+        // (No carry comes to the precision's place, as emitDecomposed has it
+        // for 999999.5: 64 bits are no 309 nines.)
+        fixed = first >= -4 && first < @intCast(i64, precision)
+        if fixed { precision = @intCast(usize, @intCast(i64, precision) - 1 - first) } else { precision -= 1 }
+    } else if !fixed {
+        if cutDigits(text, length, precision + 1) { first += 1 }
+    }
+    const digits = sys.constBytes(text)
+    const point: []const u8 = if precision > 0 || spec.*.alternate { "." } else { "" }
+    const zero_pad = spec.*.zero && !spec.*.left
+    if !fixed {
+        var kept = if length < precision + 1 { length } else { precision + 1 }
+        var trailing = precision + 1 - kept
+        if strip {
+            while kept > 1 && digits[kept - 1] == 48 { kept -= 1 }
+            trailing = 0
+        }
+        // e, the sign, two digits or more.
+        var tail: [40]u8 = undefined
+        tail[0] = if upper { 69 } else { 101 }
+        tail[1] = if first < 0 { 45 } else { 43 }
+        var buffer: [32]u8 = undefined
+        const count = digitsOf(@intCast(u64, if first < 0 { 0 - first } else { first }), 10, false, &buffer)
+        var index: usize = 0
+        while index < count {
+            tail[2 + index] = buffer[32 - count + index]
+            index += 1
+        }
+        const bytes: [*]const u8 = &tail
+        emitParts(sink, spec, sign, digits[0..1], if strip && kept == 1 { "" } else { point }, 0, digits[1..kept], trailing, bytes[0..2 + count], zero_pad)
+    } else if first >= 0 {
+        // A whole number.
+        emitParts(sink, spec, sign, digits[0..length], if strip { "" } else { point }, 0, "", if strip { 0 } else { precision }, "", zero_pad)
+    } else {
+        // Zeros after the point, and digits if the precision comes to them.
+        const zeros = @intCast(usize, 0 - first - 1)
+        var kept: usize = 0
+        var before = if precision < zeros { precision } else { zeros }
+        if precision > zeros {
+            kept = precision - zeros
+            if cutDigits(text, length, kept) {
+                before -= 1
+                kept += 1
+                if kept <= length { sys.put8(text + kept - 1, 48) }
+            }
+            if kept > length { kept = length }
+        } else if precision == zeros && precision > 0 && digits[0] >= 53 {
+            // (More than a half: hundreds of digits come behind the 5.)
+            sys.put8(text, 49)
+            before -= 1
+            kept = 1
+        }
+        emitParts(sink, spec, sign, "0", point, before, digits[0..kept], precision - before - kept, "", zero_pad)
+    }
+    heap.release(area)
+}
+
 // The digits of `mantissa` 2^`exponent` in the conversion's style.
 fn emitDecomposed(sink: *Sink, spec: *const Spec, sign: []const u8, mantissa: u64, exponent: i64, upper: bool, scratch: *Scratch) -> void {
+    const flags = (if spec.*.left { LEFT } else { 0 }) | (if spec.*.plus { PLUS } else { 0 }) | (if spec.*.space { SPACE } else { 0 }) | (if spec.*.alternate { ALTERNATE } else { 0 }) | (if spec.*.zero { ZERO } else { 0 })
+    const negative = sign.length != 0 && sign[0] == 45
+    if emitUsual(sink, @intFromPtr(&scratch.*.text), flags, spec.*.width, if spec.*.hasPrecision { spec.*.precision } else { NONE }, spec.*.conversion, negative, mantissa, exponent) { return }
     const conversion = spec.*.conversion
     var precision: usize = if spec.*.hasPrecision { spec.*.precision } else { 6 }
     var style = conversion
@@ -822,71 +1078,80 @@ fn emitSplitField(sink: *Sink, spec: *const Spec, sign: []const u8, prefix: []co
     if spec.*.left { putRepeated(sink, 32, padding) }
 }
 
+// The same of a number in parts: whole digits, a point, zeros, digits, zeros.
+fn emitParts(sink: *Sink, spec: *const Spec, sign: []const u8, whole: []const u8, point: []const u8, zeros: usize, digits: []const u8, trailing: usize, tail: []const u8, zero_pad: bool) -> void {
+    const content = sign.length + whole.length + point.length + zeros + digits.length + trailing + tail.length
+    const padding = if spec.*.width > content { spec.*.width - content } else { 0 }
+    if !spec.*.left && !zero_pad { putRepeated(sink, 32, padding) }
+    putAll(sink, sign)
+    if !spec.*.left && zero_pad { putRepeated(sink, 48, padding) }
+    putAll(sink, whole)
+    putAll(sink, point)
+    putRepeated(sink, 48, zeros)
+    putAll(sink, digits)
+    putRepeated(sink, 48, trailing)
+    putAll(sink, tail)
+    if spec.*.left { putRepeated(sink, 32, padding) }
+}
+
 // %a: 0xh.hhhp+d, the shortest exact digits (or `precision` of them).
 fn emitHexFloat(sink: *Sink, spec: *const Spec, sign: []const u8, magnitude: f64, upper: bool) -> void {
     const bits = @bitCast(u64, magnitude)
-    const exponent_bits = (bits >> 52) & 2047
-    var fraction = bits & 4503599627370495
-    var leading: u8 = 49
-    var exponent: i64 = @intCast(i64, exponent_bits) - 1023
-    if exponent_bits == 0 {
-        leading = 48
-        exponent = if fraction == 0 { 0 } else { -1022 }
-    }
-    var text: [64]u8 = undefined
-    var length: usize = 0
-    text[0] = 48
-    text[1] = if upper { 88 } else { 120 }
-    text[2] = leading
-    length = 3
-    var hex: [13]u8 = undefined
-    var index: usize = 0
-    while index < 13 {
-        const digit = @intCast(u8, (fraction >> @intCast(u6, 48 - index * 4)) & 15)
-        hex[index] = if digit < 10 { 48 + digit } else { (if upper { 55 } else { 87 }) + digit }
-        index += 1
-    }
-    var count: usize = 13
-    // A precision beyond the 13 digits there are: zeros after them.
+    const fraction = bits & 4503599627370495
+    const biased = @intCast(i64, (bits >> 52) & 2047)
+    emitHexDigits(sink, spec, sign, if biased == 0 { 0 } else { 1 }, fraction, 13, if biased != 0 { biased - 1023 } else if fraction == 0 { 0 } else { -1022 }, upper)
+}
+
+// The digit `first`, the `digits` hexadecimal ones of `fraction` behind the
+// point, the power of two.
+fn emitHexDigits(sink: *Sink, spec: *const Spec, sign: []const u8, first: u64, fraction: u64, digits: usize, power: i64, upper: bool) -> void {
+    var leading = first
+    var exponent = power
+    var kept = fraction
+    var count = digits
+    // A precision beyond the digits there are: zeros after them.
     var trailing: usize = 0
-    if spec.*.hasPrecision && spec.*.precision > 13 { trailing = spec.*.precision - 13 }
     if spec.*.hasPrecision {
-        if spec.*.precision < 13 {
-            // Round the kept digits to nearest, ties to even.
-            const keep = spec.*.precision
-            const shift = @intCast(u6, (13 - keep) * 4)
-            var kept = fraction >> shift
+        if spec.*.precision >= digits { trailing = spec.*.precision - digits } else {
+            // Round the kept digits to nearest, ties to even (with no digit
+            // kept the leading digit decides a tie: 1.8 -> 2).
+            count = spec.*.precision
+            const shift = @intCast(u6, (digits - count) * 4)
+            const all = fraction | (leading << @intCast(u6, digits * 4))
             const dropped = fraction & ((@intCast(u64, 1) << shift) - 1)
-            const half = @intCast(u64, 1) << @intCast(u6, @intCast(usize, shift) - 1)
-            // With no digit kept the leading digit decides a tie (1.8 -> 2).
-            const last_odd = if keep == 0 { leading & 1 == 1 } else { kept & 1 == 1 }
-            if dropped > half || (dropped == half && last_odd) { kept += 1 }
-            if keep > 0 && kept >> @intCast(u6, keep * 4) != 0 {
-                kept &= (@intCast(u64, 1) << @intCast(u6, keep * 4)) - 1
-                text[2] = leading + 1
-            } else if keep == 0 && kept != 0 {
-                text[2] = leading + 1
+            const half = @intCast(u64, 1) << (shift - 1)
+            var rounded = all >> shift
+            if dropped > half || (dropped == half && rounded & 1 == 1) { rounded += 1 }
+            leading = rounded >> @intCast(u6, count * 4)
+            kept = rounded & ((@intCast(u64, 1) << @intCast(u6, count * 4)) - 1)
+            // (Past a long double's f: 0x1 and four bits more.)
+            if leading == 16 {
+                leading = 1
+                exponent += 4
             }
-            index = 0
-            while index < keep {
-                const digit = @intCast(u8, (kept >> @intCast(u6, (keep - 1 - index) * 4)) & 15)
-                hex[index] = if digit < 10 { 48 + digit } else { (if upper { 55 } else { 87 }) + digit }
-                index += 1
-            }
-            count = keep
         }
     } else {
-        while count > 0 && hex[count - 1] == 48 { count -= 1 }
+        while count > 0 && kept & 15 == 0 {
+            kept = kept >> 4
+            count -= 1
+        }
     }
+    const letters: u8 = if upper { 55 } else { 87 }
+    var text: [64]u8 = undefined
+    text[0] = 48
+    text[1] = if upper { 88 } else { 120 }
+    text[2] = @intCast(u8, leading) + (if leading < 10 { 48 } else { letters })
+    var length: usize = 3
+    var index: usize = 0
     if count > 0 || spec.*.alternate {
         text[length] = 46
         length += 1
     }
-    index = 0
     while index < count {
-        text[length] = hex[index]
-        length += 1
         index += 1
+        const digit = @intCast(u8, (kept >> @intCast(u6, (count - index) * 4)) & 15)
+        text[length] = digit + (if digit < 10 { 48 } else { letters })
+        length += 1
     }
     const resume = length
     text[length] = if upper { 80 } else { 112 }
@@ -1092,10 +1357,449 @@ pub fn answer(sink: *const Sink) -> i32 {
     return @intCast(i32, sink.*.written)
 }
 
-pub fn format(sink: *Sink, pattern: usize, original: *Source) -> void {
+// A conversion's flags in one word, and a precision that is not there.
+const LEFT: u32 = 1
+const PLUS: u32 = 2
+const SPACE: u32 = 4
+const ALTERNATE: u32 = 8
+const ZERO: u32 = 16
+const NONE: usize = 18446744073709551615
+
+// A text at `start`, `sign` bytes of it a sign or a prefix: in a field of
+// `width`, filled with spaces, or with zeros behind the sign.
+fn putField(sink: *Sink, start: usize, sign: usize, count: usize, flags: u32, width: usize) -> void {
+    if width <= count {
+        putRun(sink, start, count)
+        return
+    }
+    const padding = width - count
+    if flags & LEFT != 0 {
+        putRun(sink, start, count)
+        putRepeated(sink, 32, padding)
+    } else if flags & ZERO != 0 {
+        putRun(sink, start, sign)
+        putRepeated(sink, 48, padding)
+        putRun(sink, start + sign, count - sign)
+    } else {
+        putRepeated(sink, 32, padding)
+        putRun(sink, start, count)
+    }
+}
+
+// The usual numbers: up to 17 digits that one multiplication tells
+// (decimal.mlx); false, and nothing written, for the others. `base` has 96
+// bytes for the text.
+fn emitUsual(sink: *Sink, base: usize, flags: u32, width: usize, asked: usize, conversion: u8, negative: bool, mantissa: u64, exponent: i64) -> bool {
+    if flags & ALTERNATE != 0 { return false }
+    var precision: usize = if asked == NONE { 6 } else { asked }
+    if precision > 17 { return false }
+    var w: u64 = 0
+    var e: i64 = 0
+    if mantissa != 0 {
+        const zeros = decimal.zerosAbove(mantissa)
+        w = mantissa << @intCast(u6, zeros)
+        e = exponent - @bitCast(i64, zeros)
+    }
+    const style = conversion | 32
+    // The text: its digits end at `end`, and there is room on both sides.
+    var start = base + 40
+    var end = base + 64
+    if style == 102 {
+        var whole: u64 = 0
+        if w != 0 {
+            whole = decimal.scaled(w, e, @bitCast(i64, precision))
+            if whole == decimal.NOT_TOLD { return false }
+        }
+        start = decimalText(whole, end)
+        while end - start <= precision {
+            start -= 1
+            sys.put8(start, 48)
+        }
+        if precision != 0 {
+            // (The digits before the point one place down.)
+            const before = end - start - precision
+            var index: usize = 0
+            while index < before {
+                sys.put8(start - 1 + index, sys.get8(start + index))
+                index += 1
+            }
+            start -= 1
+            sys.put8(start + before, 46)
+        }
+    } else {
+        const general = style == 103
+        if !general { precision += 1 } else if precision == 0 { precision = 1 }
+        if precision > 17 { return false }
+        var x: i64 = 0
+        var digits: u64 = 0
+        if w != 0 {
+            x = decimal.exponentOf(w, e)
+            digits = decimal.scaled(w, e, @bitCast(i64, precision) - 1 - x)
+            if digits == decimal.NOT_TOLD { return false }
+            const most = decimal.power(precision)
+            if digits == most {
+                digits = decimal.power(precision - 1)
+                x += 1
+            }
+        } else {
+            // As many zeros as digits: from the 1 before them.
+            digits = decimal.power(precision)
+        }
+        start = decimalText(digits, end)
+        if w == 0 { start += 1 }
+        if general {
+            // No zeros at the end.
+            while end > start + 1 && sys.get8(end - 1) == 48 { end -= 1 }
+        }
+        if general && x >= -4 && x < @bitCast(i64, precision) {
+            if x < 0 {
+                var zeros = x
+                while zeros < 0 {
+                    start -= 1
+                    sys.put8(start, 48)
+                    zeros += 1
+                }
+                start -= 1
+                sys.put8(start, 48)
+                sys.put8(start + 1, 46)
+            } else {
+                const before = @bitCast(usize, x) + 1
+                if end <= start + before {
+                    // (The zeros taken off above are the number's again.)
+                    end = start + before
+                } else {
+                    var index: usize = 0
+                    while index < before {
+                        sys.put8(start - 1 + index, sys.get8(start + index))
+                        index += 1
+                    }
+                    start -= 1
+                    sys.put8(start + before, 46)
+                }
+            }
+        } else {
+            if end > start + 1 {
+                sys.put8(start - 1, sys.get8(start))
+                sys.put8(start, 46)
+                start -= 1
+            }
+            sys.put8(end, conversion & 32 | 69)
+            sys.put8(end + 1, if x < 0 { 45 } else { 43 })
+            const size = @bitCast(u64, if x < 0 { 0 - x } else { x })
+            if size < 100 {
+                sys.put16(end + 2, sys.get16(sys.literal(PAIRS) + size * 2))
+                end += 4
+            } else {
+                sys.put8(end + 2, @intCast(u8, size / 100) + 48)
+                sys.put16(end + 3, sys.get16(sys.literal(PAIRS) + size % 100 * 2))
+                end += 5
+            }
+        }
+    }
+    var sign: usize = 0
+    if negative || flags & (PLUS | SPACE) != 0 {
+        start -= 1
+        sign = 1
+        sys.put8(start, if negative { 45 } else { if flags & PLUS != 0 { 43 } else { 32 } })
+    }
+    putField(sink, start, sign, end - start, flags, width)
+    return true
+}
+
+// The engine for the usual patterns: text, and conversions of integers,
+// texts and doubles whose digits decimal.mlx tells. At the first of another
+// kind (%n, %m, %a, %L, %1$, wide characters, infinities, very long
+// numbers) the rest of the pattern is formatEnd's.
+pub fn formatCall(call: *Call, pattern: usize, list: usize) -> void {
+    const sink = &call.*.sink
+    const base = @intFromPtr(&call.*.text)
+    var at = pattern
+    var first = true
+    while true {
+        var byte = sys.get8(at)
+        if byte != 37 {
+            const from = at
+            while byte != 37 && byte != 0 {
+                at += 1
+                byte = sys.get8(at)
+            }
+            if at != from { putRun(sink, from, at - from) }
+            if byte == 0 { return }
+        }
+        const start = at
+        at += 1
+        byte = sys.get8(at)
+        if byte == 37 {
+            put(sink, 37)
+            at += 1
+            continue
+        }
+        // %d and %s as such, the most of all.
+        if byte == 100 {
+            const value = nextWord(list) & 4294967295
+            const below = value >> 31 != 0
+            var from = decimalText(if below { 4294967296 - value } else { value }, base + 32)
+            if below {
+                from -= 1
+                sys.put8(from, 45)
+            }
+            putRun(sink, from, base + 32 - from)
+            at += 1
+            first = false
+            continue
+        }
+        if byte == 115 {
+            const address = nextWord(list)
+            if address != 0 { putRun(sink, address, sys.length(address)) } else { putRun(sink, sys.literal("(null)"), 6) }
+            at += 1
+            first = false
+            continue
+        }
+        // (Where the arguments were, for `leave`.)
+        const offset = sys.get32(list)
+        const overflow = sys.getPointer(list + 8)
+        var flags: u32 = 0
+        var width: usize = 0
+        var precision = NONE
+        var size: usize = 4
+        // (Letters come after every flag, digit and point.)
+        if byte < 65 {
+            while true {
+                if byte == 45 { flags |= LEFT } else if byte == 48 { flags |= ZERO } else if byte == 43 { flags |= PLUS } else if byte == 32 { flags |= SPACE } else if byte == 35 { flags |= ALTERNATE } else { break }
+                at += 1
+                byte = sys.get8(at)
+            }
+            if byte == 42 {
+                width = nextWord(list) & 4294967295
+                if width > 2147483647 {
+                    flags |= LEFT
+                    width = 4294967296 - width
+                }
+                at += 1
+                byte = sys.get8(at)
+            }
+            while byte >= 48 && byte <= 57 {
+                if width > 100000 { break }
+                width = width * 10 + @intCast(usize, byte - 48)
+                at += 1
+                byte = sys.get8(at)
+            }
+            if byte == 46 {
+                precision = 0
+                at += 1
+                byte = sys.get8(at)
+                if byte == 42 {
+                    precision = nextWord(list) & 4294967295
+                    if precision > 2147483647 { precision = NONE }
+                    at += 1
+                    byte = sys.get8(at)
+                }
+                while byte >= 48 && byte <= 57 {
+                    if precision > 100000 { break }
+                    precision = precision * 10 + @intCast(usize, byte - 48)
+                    at += 1
+                    byte = sys.get8(at)
+                }
+            }
+        }
+        if byte == 104 {
+            size = 2
+            at += 1
+            byte = sys.get8(at)
+            if byte == 104 {
+                size = 1
+                at += 1
+                byte = sys.get8(at)
+            }
+        } else if byte == 108 || byte == 122 {
+            size = 8
+            at += 1
+            const next = sys.get8(at)
+            if next == 108 && byte == 108 { at += 1 }
+            // (%lc and %ls are wide.)
+            byte = sys.get8(at)
+            if byte == 99 || byte == 115 { byte = 0 }
+        }
+        const conversion = byte
+        at += 1
+        if conversion == 100 || conversion == 105 || conversion == 117 || conversion == 120 || conversion == 88 || conversion == 112 || conversion == 111 {
+            if precision != NONE && precision > 64 || width > 100000 {
+                leave(sink, start, list, offset, overflow, first)
+                return
+            }
+            var value = nextWord(list)
+            var letter = conversion
+            if conversion == 112 {
+                if flags & (PLUS | SPACE) != 0 {
+                    // (glibc gives an address its sign.)
+                    leave(sink, start, list, offset, overflow, first)
+                    return
+                }
+                if value == 0 {
+                    putField(sink, sys.literal("(nil)"), 0, 5, flags & LEFT, width)
+                    first = false
+                    continue
+                }
+                size = 8
+                letter = 120
+                flags |= ALTERNATE
+            }
+            putWhole(sink, base + 160, flags, width, precision, size, letter, value)
+        } else if (conversion == 115 || conversion == 99) && (width > 100000 || size == 1 || size == 2) {
+            leave(sink, start, list, offset, overflow, first)
+            return
+        } else if conversion == 115 {
+            const address = nextWord(list)
+            if address == 0 {
+                // (glibc: nothing where the six do not fit.)
+                putField(sink, sys.literal("(null)"), 0, if precision != NONE && precision < 6 { 0 } else { 6 }, flags & LEFT, width)
+            } else {
+                putField(sink, address, 0, if precision == NONE { sys.length(address) } else { blocks.lengthWithinHere(address, precision) }, flags & LEFT, width)
+            }
+        } else if conversion == 99 {
+            sys.put8(base, @intCast(u8, nextWord(list) & 255))
+            putField(sink, base, 0, 1, flags & LEFT, width)
+        } else if (conversion | 32) >= 101 && (conversion | 32) <= 103 {
+            // The double, taken when it is written.
+            const from = sys.get32(list + 4)
+            const inside = from < 176
+            const beyond = sys.getPointer(list + 8)
+            const value = sys.get64(if inside { sys.getPointer(list + 16) + @intCast(usize, from) } else { beyond })
+            const biased = (value >> 52) & 2047
+            const fraction = value & 4503599627370495
+            if biased == 2047 || width > 100000 || !emitUsual(sink, base, flags, width, precision, conversion, value >> 63 != 0, if biased == 0 { fraction } else { fraction | 4503599627370496 }, if biased == 0 { -1074 } else { @bitCast(i64, biased) - 1075 }) {
+                leave(sink, start, list, offset, overflow, first)
+                return
+            }
+            if inside { sys.put32(list + 4, from + 16) } else { sys.putPointer(list + 8, beyond + 8) }
+        } else {
+            leave(sink, start, list, offset, overflow, first)
+            return
+        }
+        first = false
+    }
+}
+
+// The rest of the pattern from the conversion at `start` on to formatEnd,
+// the integers a star took given back.
+fn leave(sink: *Sink, start: usize, list: usize, offset: u32, overflow: usize, first: bool) -> void {
+    sys.put32(list, offset)
+    sys.putPointer(list + 8, overflow)
+    var source = vaList(list)
+    formatEnd(sink, start, &source, first)
+}
+
+// The next integer argument of a va_list: from the registers' area while
+// its offset is below 48, else from the caller's stack.
+inline fn nextWord(list: usize) -> u64 {
+    return unsafe { @asm(u64, "
+        mov {value:32}, [{list}]
+        cmp {value:32}, 48
+        jae stack
+        add dword ptr [{list}], 8
+        add {value}, [{list} + 16]
+        jmp load
+    stack:
+        mov {value}, [{list} + 8]
+        add qword ptr [{list} + 8], 8
+    load:
+        mov {value}, [{value}]
+        ", .value = out(reg), .list = in(reg, list)) }
+}
+
+// The eight hexadecimal digits of 32 bits, the first in the lowest byte;
+// `letters` is what lies between the digits and the letters.
+fn eightHex(value: u64, letters: u64) -> u64 {
+    // Each four bits into a byte of their own, the last ones highest.
+    var x = (value >> 16) | ((value & 65535) << 32)
+    x = ((x >> 8) & 1095216660735) | ((x & 1095216660735) << 16)
+    x = ((x >> 4) & 4222189076152335) | ((x & 4222189076152335) << 8)
+    const over = ((x +% 434041037028460038) >> 4) & 72340172838076673
+    return x +% 3472328296227680304 +% over * letters
+}
+
+// An integer of `size` bytes as %d, %i, %u, %x, %X or %o, its text written
+// backwards from `end` (at most 64 digits and a prefix).
+fn putWhole(sink: *Sink, end: usize, given: u32, width: usize, precision: usize, size: usize, conversion: u8, raw: u64) -> void {
+    var flags = given
+    const mask: u64 = if size == 4 { 4294967295 } else { if size == 8 { NONE } else { if size == 2 { 65535 } else { 255 } } }
+    var value = raw & mask
+    var start = end
+    var sign: usize = 0
+    if conversion == 100 || conversion == 105 {
+        var mark: u8 = if flags & PLUS != 0 { 43 } else { if flags & SPACE != 0 { 32 } else { 0 } }
+        if value > mask >> 1 {
+            mark = 45
+            value = (0 -% value) & mask
+        }
+        if value != 0 || precision != 0 { start = decimalText(value, end) }
+        if precision != NONE {
+            flags &= ~ZERO
+            while end - start < precision {
+                start -= 1
+                sys.put8(start, 48)
+            }
+        }
+        if mark != 0 {
+            start -= 1
+            sys.put8(start, mark)
+            sign = 1
+        }
+        putField(sink, start, sign, end - start, flags, width)
+        return
+    }
+    if conversion == 117 {
+        if value != 0 || precision != 0 { start = decimalText(value, end) }
+    } else if conversion == 111 {
+        var rest = value
+        if value != 0 || precision != 0 {
+            while true {
+                start -= 1
+                sys.put8(start, @intCast(u8, rest & 7) + 48)
+                rest = rest >> 3
+                if rest == 0 { break }
+            }
+        }
+    } else if value != 0 {
+        const letters: u64 = if conversion == 88 { 7 } else { 39 }
+        sys.put64(end - 8, eightHex(value & 4294967295, letters))
+        if value >> 32 != 0 { sys.put64(end - 16, eightHex(value >> 32, letters)) }
+        start = end - ((67 - @bitCast(usize, decimal.zerosAbove(value))) >> 2)
+    } else if precision != 0 {
+        start -= 1
+        sys.put8(start, 48)
+    }
+    if precision != NONE {
+        flags &= ~ZERO
+        while end - start < precision {
+            start -= 1
+            sys.put8(start, 48)
+        }
+    }
+    if flags & ALTERNATE != 0 {
+        if conversion == 111 {
+            if start == end || sys.get8(start) != 48 {
+                start -= 1
+                sys.put8(start, 48)
+            }
+        } else if conversion != 117 && value != 0 {
+            sys.put8(start - 1, conversion)
+            sys.put8(start - 2, 48)
+            start -= 2
+            sign = 2
+        }
+    }
+    putField(sink, start, sign, end - start, flags, width)
+}
+
+pub fn format(sink: *Sink, pattern: usize, original: *Source) -> void { formatEnd(sink, pattern, original, true) }
+
+// The engine for every pattern, from any place in one: numbered arguments
+// (%1$d) where no conversion came before.
+fn formatEnd(sink: *Sink, pattern: usize, original: *Source, first: bool) -> void {
     const text = sys.constBytes(pattern)
     var scratch: Scratch = undefined
-    const positional = isPositional(text)
+    const positional = first && isPositional(text)
     var positions: Positions = undefined
     if positional { collectPositions(text, original, &positions) }
     var one_header: [4]u64 = undefined
@@ -1103,12 +1807,13 @@ pub fn format(sink: *Sink, pattern: usize, original: *Source) -> void {
     var one: Source = undefined
     var at: usize = 0
     while text[at] != 0 {
-        const byte = text[at]
-        at += 1
-        if byte != 37 {
-            put(sink, byte)
+        if text[at] != 37 {
+            const first = at
+            while text[at] != 37 && text[at] != 0 { at += 1 }
+            putRun(sink, pattern + first, at - first)
             continue
         }
+        at += 1
         if text[at] == 37 {
             put(sink, 37)
             at += 1
@@ -1235,7 +1940,7 @@ pub fn format(sink: *Sink, pattern: usize, original: *Source) -> void {
                 // A wchar_t string: code points to UTF-8, at most `precision` bytes.
                 var count: usize = 0
                 var index: usize = 0
-                while sys.get32(address + index * 4) != 0 {
+                while (!spec.hasPrecision || count < spec.precision) && sys.get32(address + index * 4) != 0 {
                     const code_length = utf8Length(sys.get32(address + index * 4))
                     if spec.hasPrecision && count + code_length > spec.precision { break }
                     count += code_length
@@ -1253,9 +1958,8 @@ pub fn format(sink: *Sink, pattern: usize, original: *Source) -> void {
                 var value: []const u8 = "(null)"
                 if address != 0 {
                     const data = sys.constBytes(address)
-                    var length: usize = 0
-                    while data[length] != 0 && (!spec.hasPrecision || length < spec.precision) { length += 1 }
-                    value = data[0..length]
+                    // (With a precision the text need not end: no byte after it is read.)
+                    value = data[0..(if spec.hasPrecision { blocks.lengthWithinHere(address, spec.precision) } else { sys.length(address) })]
                 } else if spec.hasPrecision && spec.precision < 6 {
                     value = ""
                 }
@@ -1267,7 +1971,6 @@ pub fn format(sink: *Sink, pattern: usize, original: *Source) -> void {
                 emitField(sink, &spec, "", "", 0, "(nil)", false)
             } else {
                 var pointer_spec = spec
-                pointer_spec.conversion = 120
                 pointer_spec.alternate = true
                 pointer_spec.size = 8
                 emitInteger(sink, &pointer_spec, address)
@@ -1284,6 +1987,8 @@ pub fn format(sink: *Sink, pattern: usize, original: *Source) -> void {
             if target != 0 {
                 if spec.size == 8 { sys.put64(target, sink.*.written) } else if spec.size == 2 { sys.put16(target, @intCast(u16, sink.*.written & 65535)) } else if spec.size == 1 { sys.put8(target, @intCast(u8, sink.*.written & 255)) } else { sys.put32(target, @intCast(u32, sink.*.written & 4294967295)) }
             }
+        } else if conversion == 37 {
+            put(sink, 37)
         } else if conversion == 109 {
             emitField(sink, &spec, "", "", 0, string.message(errno.get()), false)
         } else {

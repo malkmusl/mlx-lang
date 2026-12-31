@@ -27,6 +27,10 @@
 #     function over some hundred thousand arguments is below its limit,
 #     and the exact ones give the system's bits, with FMA and without;
 #     tools/libm_tables.py: the tables are what it writes;
+#   - compiler/libc/tests/text.c: strtod, strtol and theirs, snprintf,
+#     gmtime_r and the calls on streams, a few million of them with random
+#     and with hard arguments, answer as glibc's to the last bit;
+#     tools/decimal_tables.py: the tables are what it writes;
 #   - tools/mlxlibc_check.c: a C program gcc links twice, against
 #     libmlxc.so (every libc symbol it uses binds there; glibc is left the
 #     program start alone) and against glibc alone; both runs print the
@@ -86,6 +90,10 @@ python3 -I tools/libm_tables.py --check || fail "libm's tables"
 gcc -O1 -fno-builtin -ffp-contract=off -Wall -Wextra compiler/libc/tests/math.c -o "$work/math" -lm -ldl 2> "$work/gcc.log" || fail "gcc: $(head -5 "$work/gcc.log")"
 "$work/math" "$work/lib/libm.so.6" || fail "libm: errors above their limits"
 echo "ok   ctypes: $(tail -1 <<< "$result") as glibc's"
+python3 -I tools/decimal_tables.py --check || fail "the powers of ten"
+gcc -O1 -fno-builtin -Wall -Wextra compiler/libc/tests/text.c -o "$work/text" -lm -ldl 2> "$work/gcc.log" || fail "gcc: $(head -5 "$work/gcc.log")"
+[[ ! -s "$work/gcc.log" ]] || fail "gcc warnings: $(head -5 "$work/gcc.log")"
+TMPDIR="$work" timeout 300 "$work/text" "$lib" 40000 || fail "numbers and text differ from glibc's"
 
 # The C program, on libmlxc and on glibc.
 gcc -O2 -Wall -Wextra -c tools/mlxlibc_check.c -o "$work/check.o" 2> "$work/gcc.log" || fail "gcc: $(head -5 "$work/gcc.log")"
@@ -214,6 +222,13 @@ gcc -O1 -Wall -Wextra compiler/libc/tests/lazy.c -o "$work/lazy" 2> "$work/gcc.l
 env -i "$lib" "$work/lazy" "$work/liblazy.so" > "$work/lazy_mlx.out" 2>&1 || fail "a lazy library that calls a function nobody has, under the loader: $(head -4 "$work/lazy_mlx.out")"
 cmp -s "$work/lazy_glibc.out" "$work/lazy_mlx.out" || fail "a lazy library prints otherwise (glibc < > loader): $(diff "$work/lazy_glibc.out" "$work/lazy_mlx.out" | to_end head -6)"
 echo "ok   loader: a library opened lazily that calls a function nobody has opens, and the rest of it runs"
+# strtold, which only the loader has (it returns on the x87 stack), and %La.
+gcc -O1 -fno-builtin -Wall -Wextra compiler/libc/tests/longs.c -o "$work/longs" 2> "$work/gcc.log" || fail "gcc: $(head -5 "$work/gcc.log")"
+[[ ! -s "$work/gcc.log" ]] || fail "gcc warnings: $(head -5 "$work/gcc.log")"
+"$work/longs" > "$work/longs_glibc.out" 2>&1 || fail "strtold on glibc: $(tail -3 "$work/longs_glibc.out")"
+env -i "$lib" "$work/longs" > "$work/longs_mlx.out" 2>&1 || fail "strtold under the loader: $(tail -4 "$work/longs_mlx.out")"
+cmp -s "$work/longs_glibc.out" "$work/longs_mlx.out" || fail "strtold reads otherwise (glibc < > loader): $(diff "$work/longs_glibc.out" "$work/longs_mlx.out" | to_end head -6)"
+echo "ok   strtold: $(wc -l < "$work/longs_mlx.out") long doubles from texts as glibc's, their errno, and %La"
 # The program with libmlxc as its interpreter runs on its own.
 gcc "$work/check.o" -o "$work/check_interp" -Wl,--dynamic-linker="$lib" -pthread
 readelf -l "$work/check_interp" | to_end grep -q "interpreter: $lib" || fail "the relinked program does not name libmlxc.so.1 as interpreter"

@@ -286,11 +286,16 @@ fn memoryWrite(file: usize, source: usize, count: usize) -> bool {
 }
 
 // The caller's pointer and size, with the text NUL-terminated: after every
-// flush and at close, as glibc does.
-fn publishMemory(file: usize) -> void {
+// flush and at close, as glibc does. The size is the position where that is
+// before the text's end (POSIX: the smaller of the two); at close the text
+// ends there too, while a flush leaves the bytes behind it.
+fn publishMemory(file: usize, closing: bool) -> void {
     const buffer = sys.getPointer(file + F_MEM_BUFFER)
-    const length = sys.getPointer(file + F_MEM_LENGTH)
-    sys.put8(buffer + length, 0)
+    var length = sys.getPointer(file + F_MEM_LENGTH)
+    const position = sys.getPointer(file + F_MEM_POSITION)
+    if !closing { sys.put8(buffer + length, 0) }
+    if position < length { length = position }
+    if closing { sys.put8(buffer + length, 0) }
     sys.putPointer(sys.getPointer(file + F_MEM_PTR), buffer)
     sys.putPointer(sys.getPointer(file + F_MEM_SIZE), length)
 }
@@ -312,7 +317,7 @@ pub export fn open_memstream(pointer: usize, size: usize) -> usize {
     sys.putPointer(file + F_MEM_SIZE, size)
     sys.putPointer(file + F_MEM_BUFFER, buffer)
     sys.putPointer(file + F_MEM_CAPACITY, 64)
-    publishMemory(file)
+    publishMemory(file, false)
     return file
 }
 
@@ -368,8 +373,23 @@ fn beginReading(file: usize) -> void {
     setReadPointers(file, buffer, buffer, buffer)
 }
 
-// `count` bytes to the stream (locked by the caller).
+// `count` bytes to the stream (locked by the caller). The usual case first:
+// a stream that writes, buffered in full, with room (beginWriting keeps the
+// end at the start for every other).
 pub fn putBytes(file: usize, source: usize, count: usize) -> usize {
+    const at = sys.getPointer(file + F_WRITE_PTR)
+    const end = sys.getPointer(file + F_WRITE_END)
+    if at < end && count <= end - at {
+        sys.copy(at, source, count)
+        sys.putPointer(file + F_WRITE_PTR, at + count)
+        return count
+    }
+    return putSlowly(file, source, count)
+}
+
+fn putSlowly(file: usize, source: usize, count: usize) -> usize {
+    // Nothing to write does not turn the stream to writing.
+    if count == 0 { return 0 }
     if flags(file) & WRITABLE == 0 {
         errno.set(sys.EBADF)
         addFlags(file, ERROR_SEEN)
@@ -542,6 +562,11 @@ fn forgetStream(file: usize) -> void {
     sys.unlock(&listLock)
 }
 
+// A file opened only to append stands at its end from the start, for ftell.
+fn toEnd(fd: i32, stream_flags: u32) -> void {
+    if stream_flags & (APPEND | READABLE) == APPEND { _ = sys.syscall3(sys.SYS_lseek, sys.int(fd), 0, 2) }
+}
+
 pub export fn fopen(path: usize, mode: usize) -> usize {
     standardStreams()
     const parsed = parseMode(mode)
@@ -551,6 +576,7 @@ pub export fn fopen(path: usize, mode: usize) -> usize {
     }
     const fd = unistd.open(path, parsed.1, 438)
     if fd < 0 { return 0 }
+    toEnd(fd, parsed.0)
     const file = newStream(fd, parsed.0)
     if file == 0 { _ = unistd.close(fd) }
     return file
@@ -589,6 +615,7 @@ pub export fn freopen(path: usize, mode: usize, handle: usize) -> usize {
             unlockFile(file)
             return 0
         }
+        toEnd(opened, parsed.0)
         if fd >= 0 {
             _ = unistd.dup2(opened, fd)
             _ = unistd.close(opened)
@@ -609,7 +636,7 @@ pub export fn fclose(handle: usize) -> i32 {
     if !flushWrites(file) { status = -1 }
     dropReads(file)
     if flags(file) & MEMORY != 0 {
-        publishMemory(file)
+        publishMemory(file, true)
     } else if unistd.close(descriptor(file)) != 0 {
         status = -1
     }
@@ -635,7 +662,7 @@ pub export fn fflush(handle: usize) -> i32 {
     const file = fileOf(handle)
     lockFile(file)
     const ok = flushWrites(file)
-    if ok && flags(file) & MEMORY != 0 { publishMemory(file) }
+    if ok && flags(file) & MEMORY != 0 { publishMemory(file, false) }
     unlockFile(file)
     return if ok { 0 } else { -1 }
 }
@@ -709,26 +736,47 @@ pub export fn fwrite(source: usize, size: usize, count: usize, handle: usize) ->
     lockFile(file)
     const written = putBytes(file, source, size * count)
     unlockFile(file)
-    return written / size
+    return if written == size * count { count } else { written / size }
 }
 
-pub export fn fwrite_unlocked(source: usize, size: usize, count: usize, handle: usize) -> usize { return fwrite(source, size, count, handle) }
+pub export fn fwrite_unlocked(source: usize, size: usize, count: usize, handle: usize) -> usize {
+    if size == 0 || count == 0 { return 0 }
+    const file = fileOf(handle)
+    if (size | count) >= 4294967296 && beyondBytes(file, size, count) { return 0 }
+    const written = putBytes(file, source, size * count)
+    return if written == size * count { count } else { written / size }
+}
+
+// A byte to the stream (locked by the caller), as the headers' inline putc.
+fn putByte(file: usize, value: i32) -> i32 {
+    const at = sys.getPointer(file + F_WRITE_PTR)
+    if at < sys.getPointer(file + F_WRITE_END) {
+        sys.put8(at, @intCast(u8, value & 255))
+        sys.putPointer(file + F_WRITE_PTR, at + 1)
+        return value & 255
+    }
+    return putByteSlowly(file, value)
+}
+noinline fn putByteSlowly(file: usize, value: i32) -> i32 {
+    var byte: u8 = @intCast(u8, value & 255)
+    return if putSlowly(file, @intFromPtr(&byte), 1) == 1 { @intCast(i32, byte) } else { -1 }
+}
 
 pub export fn fputc(value: i32, handle: usize) -> i32 {
     const file = fileOf(handle)
-    var byte: u8 = @intCast(u8, value & 255)
     lockFile(file)
-    const written = putBytes(file, @intFromPtr(&byte), 1)
+    const written = putByte(file, value)
     unlockFile(file)
-    return if written == 1 { @intCast(i32, byte) } else { -1 }
+    return written
 }
 
 pub export fn putc(value: i32, handle: usize) -> i32 { return fputc(value, handle) }
-pub export fn putc_unlocked(value: i32, handle: usize) -> i32 { return fputc(value, handle) }
-pub export fn fputc_unlocked(value: i32, handle: usize) -> i32 { return fputc(value, handle) }
+pub export fn putc_unlocked(value: i32, handle: usize) -> i32 { return putByte(fileOf(handle), value) }
+pub export fn fputc_unlocked(value: i32, handle: usize) -> i32 { return putByte(fileOf(handle), value) }
 pub export fn putchar(value: i32) -> i32 { return fputc(value, 2) }
-pub export fn putchar_unlocked(value: i32) -> i32 { return fputc(value, 2) }
-pub export fn __overflow(handle: usize, value: i32) -> i32 { return fputc(value, handle) }
+pub export fn putchar_unlocked(value: i32) -> i32 { return putByte(standardOut(), value) }
+// (Called by the inline putc_unlocked: the caller has the lock.)
+pub export fn __overflow(handle: usize, value: i32) -> i32 { return putByte(fileOf(handle), value) }
 
 pub export fn fputs(text: usize, handle: usize) -> i32 {
     const file = fileOf(handle)
@@ -739,7 +787,10 @@ pub export fn fputs(text: usize, handle: usize) -> i32 {
     return if written == length { 1 } else { -1 }
 }
 
-pub export fn fputs_unlocked(text: usize, handle: usize) -> i32 { return fputs(text, handle) }
+pub export fn fputs_unlocked(text: usize, handle: usize) -> i32 {
+    const length = sys.length(text)
+    return if putBytes(fileOf(handle), text, length) == length { 1 } else { -1 }
+}
 
 pub export fn puts(text: usize) -> i32 {
     const file = standardOut()
@@ -981,7 +1032,9 @@ pub export fn ftello(handle: usize) -> i64 {
         unlockFile(file)
         return at
     }
-    var position = unistd.lseek(descriptor(file), 0, 1)
+    // (What is written to an appending stream goes to the file's end.)
+    const from: i32 = if flags(file) & (WRITING | APPEND) == WRITING | APPEND { 2 } else { 1 }
+    var position = unistd.lseek(descriptor(file), 0, from)
     if position >= 0 {
         if flags(file) & READING != 0 {
             position -= @intCast(i64, unreadBytes(file))
@@ -1050,52 +1103,56 @@ pub export fn perror(prefix: usize) -> void {
 
 // --- the printf family ---------------------------------------------------------------
 
-fn toStream(handle: usize, pattern: usize, source: *format.Source) -> i32 {
+fn toStream(handle: usize, pattern: usize, call: *format.Call, list: usize) -> i32 {
     const file = fileOf(handle)
-    var chunk: [512]u8 = undefined
-    var sink = format.streamSink(@intFromPtr(writeToStream), file, @intFromPtr(&chunk), 512)
+    format.intoStream(call, @intFromPtr(writeToStream), file)
     lockFile(file)
-    format.format(&sink, pattern, source)
-    format.flush(&sink)
+    format.formatCall(call, pattern, list)
+    format.flush(&call.*.sink)
     const failed = flags(file) & ERROR_SEEN != 0
     unlockFile(file)
     if failed { return -1 }
-    return format.answer(&sink)
+    return format.answer(&call.*.sink)
 }
 
 fn writeToDescriptor(context: usize, bytes: usize, count: usize) -> void { _ = writeAll(@intCast(i32, @bitCast(isize, context)), bytes, count) }
 
-fn toDescriptor(fd: i32, pattern: usize, source: *format.Source) -> i32 {
-    var chunk: [512]u8 = undefined
-    var sink = format.streamSink(@intFromPtr(writeToDescriptor), sys.int(fd), @intFromPtr(&chunk), 512)
-    format.format(&sink, pattern, source)
-    format.flush(&sink)
-    return format.answer(&sink)
+fn toDescriptor(fd: i32, pattern: usize, call: *format.Call, list: usize) -> i32 {
+    format.intoStream(call, @intFromPtr(writeToDescriptor), sys.int(fd))
+    format.formatCall(call, pattern, list)
+    format.flush(&call.*.sink)
+    return format.answer(&call.*.sink)
 }
 
-fn toBuffer(buffer: usize, size: usize, pattern: usize, source: *format.Source) -> i32 {
-    var sink = format.bufferSink(buffer, if size == 0 { 0 } else { size - 1 })
-    format.format(&sink, pattern, source)
-    if size > 0 { sys.put8(buffer + sink.length, 0) }
-    return format.answer(&sink)
+fn toBuffer(buffer: usize, size: usize, pattern: usize, call: *format.Call, list: usize) -> i32 {
+    const sink = &call.*.sink
+    sink.*.write = 0
+    sink.*.buffer = buffer
+    sink.*.capacity = if size == 0 { 0 } else { size - 1 }
+    sink.*.length = 0
+    sink.*.written = 0
+    sink.*.refused = false
+    format.formatCall(call, pattern, list)
+    if size != 0 { sys.put8(buffer + sink.*.length, 0) }
+    if sink.*.written > 2147483647 || sink.*.refused { return format.answer(sink) }
+    return @intCast(i32, sink.*.written)
 }
 
-fn toAllocated(target: usize, pattern: usize, source: *format.Source) -> i32 {
-    // Once for the length, once into the block.
-    var storage: [4]u64 = undefined
-    var probe = format.duplicate(source, &storage)
-    var counting = format.bufferSink(0, 0)
-    format.format(&counting, pattern, &probe)
-    const block = heap.allocate(counting.written + 1, 16)
+fn toAllocated(target: usize, pattern: usize, call: *format.Call, list: usize) -> i32 {
+    // Once for the length, on a copy of the list, once into the block.
+    var again: [4]u64 = undefined
+    const copied = @intFromPtr(&again)
+    sys.copy(copied, list, 24)
+    _ = toBuffer(0, 0, pattern, call, copied)
+    const count = call.*.sink.written
+    const block = heap.allocate(count + 1, 16)
     if block == 0 {
         sys.putPointer(target, 0)
         return -1
     }
-    var sink = format.bufferSink(block, counting.written)
-    format.format(&sink, pattern, source)
-    sys.put8(block + sink.length, 0)
+    const answer = toBuffer(block, count + 1, pattern, call, list)
     sys.putPointer(target, block)
-    return format.answer(&sink)
+    return answer
 }
 
 // The variadic forms read their arguments as a va_list over the call: the
@@ -1103,131 +1160,107 @@ fn toAllocated(target: usize, pattern: usize, source: *format.Source) -> i32 {
 // registers, then the caller's stack words (format.callSource), so any
 // number of arguments reaches them.
 pub export fn printf(pattern: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize, x0: f64, x1: f64, x2: f64, x3: f64, x4: f64, x5: f64, x6: f64, x7: f64) -> i32 {
-    var call: format.CallList = undefined
-    var words: [6]usize = [6]usize{ pattern, a1, a2, a3, a4, a5 }
-    var doubles: [8]f64 = [8]f64{ x0, x1, x2, x3, x4, x5, x6, x7 }
-    var source = format.callSource(&call, 1, @frameAddress(), @intFromPtr(&words), @intFromPtr(&doubles))
-    return toStream(standardOut(), pattern, &source)
+    var call: format.Call = undefined
+    format.begin(@intFromPtr(&call), 1, @frameAddress(), pattern, a1, a2, a3, a4, a5, x0, x1, x2, x3, x4, x5, x6, x7)
+    return toStream(standardOut(), pattern, &call, @intFromPtr(&call))
 }
 
 pub export fn fprintf(handle: usize, pattern: usize, a2: usize, a3: usize, a4: usize, a5: usize, x0: f64, x1: f64, x2: f64, x3: f64, x4: f64, x5: f64, x6: f64, x7: f64) -> i32 {
-    var call: format.CallList = undefined
-    var words: [6]usize = [6]usize{ handle, pattern, a2, a3, a4, a5 }
-    var doubles: [8]f64 = [8]f64{ x0, x1, x2, x3, x4, x5, x6, x7 }
-    var source = format.callSource(&call, 2, @frameAddress(), @intFromPtr(&words), @intFromPtr(&doubles))
-    return toStream(handle, pattern, &source)
+    var call: format.Call = undefined
+    format.begin(@intFromPtr(&call), 2, @frameAddress(), handle, pattern, a2, a3, a4, a5, x0, x1, x2, x3, x4, x5, x6, x7)
+    return toStream(handle, pattern, &call, @intFromPtr(&call))
 }
 
 pub export fn dprintf(fd: i32, pattern: usize, a2: usize, a3: usize, a4: usize, a5: usize, x0: f64, x1: f64, x2: f64, x3: f64, x4: f64, x5: f64, x6: f64, x7: f64) -> i32 {
-    var call: format.CallList = undefined
-    var words: [6]usize = [6]usize{ sys.int(fd), pattern, a2, a3, a4, a5 }
-    var doubles: [8]f64 = [8]f64{ x0, x1, x2, x3, x4, x5, x6, x7 }
-    var source = format.callSource(&call, 2, @frameAddress(), @intFromPtr(&words), @intFromPtr(&doubles))
-    return toDescriptor(fd, pattern, &source)
+    var call: format.Call = undefined
+    format.begin(@intFromPtr(&call), 2, @frameAddress(), sys.int(fd), pattern, a2, a3, a4, a5, x0, x1, x2, x3, x4, x5, x6, x7)
+    return toDescriptor(fd, pattern, &call, @intFromPtr(&call))
 }
 
 pub export fn sprintf(buffer: usize, pattern: usize, a2: usize, a3: usize, a4: usize, a5: usize, x0: f64, x1: f64, x2: f64, x3: f64, x4: f64, x5: f64, x6: f64, x7: f64) -> i32 {
-    var call: format.CallList = undefined
-    var words: [6]usize = [6]usize{ buffer, pattern, a2, a3, a4, a5 }
-    var doubles: [8]f64 = [8]f64{ x0, x1, x2, x3, x4, x5, x6, x7 }
-    var source = format.callSource(&call, 2, @frameAddress(), @intFromPtr(&words), @intFromPtr(&doubles))
-    return toBuffer(buffer, 2147483647, pattern, &source)
+    var call: format.Call = undefined
+    format.begin(@intFromPtr(&call), 2, @frameAddress(), buffer, pattern, a2, a3, a4, a5, x0, x1, x2, x3, x4, x5, x6, x7)
+    return toBuffer(buffer, 2147483647, pattern, &call, @intFromPtr(&call))
 }
 
 pub export fn snprintf(buffer: usize, size: usize, pattern: usize, a3: usize, a4: usize, a5: usize, x0: f64, x1: f64, x2: f64, x3: f64, x4: f64, x5: f64, x6: f64, x7: f64) -> i32 {
-    var call: format.CallList = undefined
-    var words: [6]usize = [6]usize{ buffer, size, pattern, a3, a4, a5 }
-    var doubles: [8]f64 = [8]f64{ x0, x1, x2, x3, x4, x5, x6, x7 }
-    var source = format.callSource(&call, 3, @frameAddress(), @intFromPtr(&words), @intFromPtr(&doubles))
-    return toBuffer(buffer, size, pattern, &source)
+    var call: format.Call = undefined
+    format.begin(@intFromPtr(&call), 3, @frameAddress(), buffer, size, pattern, a3, a4, a5, x0, x1, x2, x3, x4, x5, x6, x7)
+    return toBuffer(buffer, size, pattern, &call, @intFromPtr(&call))
 }
 
 pub export fn asprintf(target: usize, pattern: usize, a2: usize, a3: usize, a4: usize, a5: usize, x0: f64, x1: f64, x2: f64, x3: f64, x4: f64, x5: f64, x6: f64, x7: f64) -> i32 {
-    var call: format.CallList = undefined
-    var words: [6]usize = [6]usize{ target, pattern, a2, a3, a4, a5 }
-    var doubles: [8]f64 = [8]f64{ x0, x1, x2, x3, x4, x5, x6, x7 }
-    var source = format.callSource(&call, 2, @frameAddress(), @intFromPtr(&words), @intFromPtr(&doubles))
-    return toAllocated(target, pattern, &source)
+    var call: format.Call = undefined
+    format.begin(@intFromPtr(&call), 2, @frameAddress(), target, pattern, a2, a3, a4, a5, x0, x1, x2, x3, x4, x5, x6, x7)
+    return toAllocated(target, pattern, &call, @intFromPtr(&call))
 }
 
 pub export fn vprintf(pattern: usize, list: usize) -> i32 {
-    var source = format.vaList(list)
-    return toStream(standardOut(), pattern, &source)
+    var call: format.Call = undefined
+    return toStream(standardOut(), pattern, &call, list)
 }
 
 pub export fn vfprintf(handle: usize, pattern: usize, list: usize) -> i32 {
-    var source = format.vaList(list)
-    return toStream(handle, pattern, &source)
+    var call: format.Call = undefined
+    return toStream(handle, pattern, &call, list)
 }
 
 pub export fn vdprintf(fd: i32, pattern: usize, list: usize) -> i32 {
-    var source = format.vaList(list)
-    return toDescriptor(fd, pattern, &source)
+    var call: format.Call = undefined
+    return toDescriptor(fd, pattern, &call, list)
 }
 
 pub export fn vsprintf(buffer: usize, pattern: usize, list: usize) -> i32 {
-    var source = format.vaList(list)
-    return toBuffer(buffer, 2147483647, pattern, &source)
+    var call: format.Call = undefined
+    return toBuffer(buffer, 2147483647, pattern, &call, list)
 }
 
 pub export fn vsnprintf(buffer: usize, size: usize, pattern: usize, list: usize) -> i32 {
-    var source = format.vaList(list)
-    return toBuffer(buffer, size, pattern, &source)
+    var call: format.Call = undefined
+    return toBuffer(buffer, size, pattern, &call, list)
 }
 
 pub export fn vasprintf(target: usize, pattern: usize, list: usize) -> i32 {
-    var source = format.vaList(list)
-    return toAllocated(target, pattern, &source)
+    var call: format.Call = undefined
+    return toAllocated(target, pattern, &call, list)
 }
 
 // The fortified forms (_FORTIFY_SOURCE): the same with a flag, and a
 // known buffer length for the string forms.
 pub export fn __printf_chk(flag: i32, pattern: usize, a2: usize, a3: usize, a4: usize, a5: usize, x0: f64, x1: f64, x2: f64, x3: f64, x4: f64, x5: f64, x6: f64, x7: f64) -> i32 {
-    var call: format.CallList = undefined
-    var words: [6]usize = [6]usize{ sys.int(flag), pattern, a2, a3, a4, a5 }
-    var doubles: [8]f64 = [8]f64{ x0, x1, x2, x3, x4, x5, x6, x7 }
-    var source = format.callSource(&call, 2, @frameAddress(), @intFromPtr(&words), @intFromPtr(&doubles))
-    return toStream(standardOut(), pattern, &source)
+    var call: format.Call = undefined
+    format.begin(@intFromPtr(&call), 2, @frameAddress(), sys.int(flag), pattern, a2, a3, a4, a5, x0, x1, x2, x3, x4, x5, x6, x7)
+    return toStream(standardOut(), pattern, &call, @intFromPtr(&call))
 }
 
 pub export fn __fprintf_chk(handle: usize, flag: i32, pattern: usize, a3: usize, a4: usize, a5: usize, x0: f64, x1: f64, x2: f64, x3: f64, x4: f64, x5: f64, x6: f64, x7: f64) -> i32 {
-    var call: format.CallList = undefined
-    var words: [6]usize = [6]usize{ handle, sys.int(flag), pattern, a3, a4, a5 }
-    var doubles: [8]f64 = [8]f64{ x0, x1, x2, x3, x4, x5, x6, x7 }
-    var source = format.callSource(&call, 3, @frameAddress(), @intFromPtr(&words), @intFromPtr(&doubles))
-    return toStream(handle, pattern, &source)
+    var call: format.Call = undefined
+    format.begin(@intFromPtr(&call), 3, @frameAddress(), handle, sys.int(flag), pattern, a3, a4, a5, x0, x1, x2, x3, x4, x5, x6, x7)
+    return toStream(handle, pattern, &call, @intFromPtr(&call))
 }
 
 pub export fn __dprintf_chk(fd: i32, flag: i32, pattern: usize, a3: usize, a4: usize, a5: usize, x0: f64, x1: f64, x2: f64, x3: f64, x4: f64, x5: f64, x6: f64, x7: f64) -> i32 {
-    var call: format.CallList = undefined
-    var words: [6]usize = [6]usize{ sys.int(fd), sys.int(flag), pattern, a3, a4, a5 }
-    var doubles: [8]f64 = [8]f64{ x0, x1, x2, x3, x4, x5, x6, x7 }
-    var source = format.callSource(&call, 3, @frameAddress(), @intFromPtr(&words), @intFromPtr(&doubles))
-    return toDescriptor(fd, pattern, &source)
+    var call: format.Call = undefined
+    format.begin(@intFromPtr(&call), 3, @frameAddress(), sys.int(fd), sys.int(flag), pattern, a3, a4, a5, x0, x1, x2, x3, x4, x5, x6, x7)
+    return toDescriptor(fd, pattern, &call, @intFromPtr(&call))
 }
 
 pub export fn __sprintf_chk(buffer: usize, flag: i32, length: usize, pattern: usize, a4: usize, a5: usize, x0: f64, x1: f64, x2: f64, x3: f64, x4: f64, x5: f64, x6: f64, x7: f64) -> i32 {
-    var call: format.CallList = undefined
-    var words: [6]usize = [6]usize{ buffer, sys.int(flag), length, pattern, a4, a5 }
-    var doubles: [8]f64 = [8]f64{ x0, x1, x2, x3, x4, x5, x6, x7 }
-    var source = format.callSource(&call, 4, @frameAddress(), @intFromPtr(&words), @intFromPtr(&doubles))
-    return toBuffer(buffer, if length == 18446744073709551615 { 2147483647 } else { length }, pattern, &source)
+    var call: format.Call = undefined
+    format.begin(@intFromPtr(&call), 4, @frameAddress(), buffer, sys.int(flag), length, pattern, a4, a5, x0, x1, x2, x3, x4, x5, x6, x7)
+    return toBuffer(buffer, if length == 18446744073709551615 { 2147483647 } else { length }, pattern, &call, @intFromPtr(&call))
 }
 
 pub export fn __snprintf_chk(buffer: usize, size: usize, flag: i32, length: usize, pattern: usize, a5: usize, x0: f64, x1: f64, x2: f64, x3: f64, x4: f64, x5: f64, x6: f64, x7: f64) -> i32 {
-    var call: format.CallList = undefined
-    var words: [6]usize = [6]usize{ buffer, size, sys.int(flag), length, pattern, a5 }
-    var doubles: [8]f64 = [8]f64{ x0, x1, x2, x3, x4, x5, x6, x7 }
-    var source = format.callSource(&call, 5, @frameAddress(), @intFromPtr(&words), @intFromPtr(&doubles))
-    return toBuffer(buffer, size, pattern, &source)
+    var call: format.Call = undefined
+    format.begin(@intFromPtr(&call), 5, @frameAddress(), buffer, size, sys.int(flag), length, pattern, a5, x0, x1, x2, x3, x4, x5, x6, x7)
+    return toBuffer(buffer, size, pattern, &call, @intFromPtr(&call))
 }
 
 pub export fn __asprintf_chk(target: usize, flag: i32, pattern: usize, a3: usize, a4: usize, a5: usize, x0: f64, x1: f64, x2: f64, x3: f64, x4: f64, x5: f64, x6: f64, x7: f64) -> i32 {
-    var call: format.CallList = undefined
-    var words: [6]usize = [6]usize{ target, sys.int(flag), pattern, a3, a4, a5 }
-    var doubles: [8]f64 = [8]f64{ x0, x1, x2, x3, x4, x5, x6, x7 }
-    var source = format.callSource(&call, 3, @frameAddress(), @intFromPtr(&words), @intFromPtr(&doubles))
-    return toAllocated(target, pattern, &source)
+    var call: format.Call = undefined
+    format.begin(@intFromPtr(&call), 3, @frameAddress(), target, sys.int(flag), pattern, a3, a4, a5, x0, x1, x2, x3, x4, x5, x6, x7)
+    return toAllocated(target, pattern, &call, @intFromPtr(&call))
 }
 
 pub export fn __vprintf_chk(flag: i32, pattern: usize, list: usize) -> i32 { return vprintf(pattern, list) }
@@ -1249,6 +1282,8 @@ const Reader = struct {
     consumed: usize
     peeked: i32
     hasPeek: bool
+    // (C23's scanf: %i knows 0b.)
+    binary: bool
 }
 
 fn peek(reader: *Reader) -> i32 {
@@ -1398,7 +1433,6 @@ fn scan(reader: *Reader, pattern: usize, source: *format.Source) -> i32 {
     const text = sys.constBytes(pattern)
     var at: usize = 0
     var stored: i32 = 0
-    var any_input = false
     while text[at] != 0 {
         const byte = text[at]
         if isSpaceByte(@intCast(i32, byte)) {
@@ -1410,10 +1444,9 @@ fn scan(reader: *Reader, pattern: usize, source: *format.Source) -> i32 {
             const value = peek(reader)
             if value != @intCast(i32, byte) {
                 finishReader(reader)
-                return if value < 0 && !any_input && stored == 0 { -1 } else { stored }
+                return if value < 0 && stored == 0 { -1 } else { stored }
             }
             _ = take(reader)
-            any_input = true
             at += 1
             continue
         }
@@ -1461,10 +1494,12 @@ fn scan(reader: *Reader, pattern: usize, source: *format.Source) -> i32 {
             while index < count {
                 const value = take(reader)
                 if value < 0 {
+                    // (Fewer bytes than asked for are taken too, as glibc
+                    // does; none at all is the input's end.)
+                    if index != 0 { break }
                     finishReader(reader)
-                    return if !any_input && stored == 0 { -1 } else { stored }
+                    return if stored == 0 { -1 } else { stored }
                 }
-                any_input = true
                 if target != 0 { sys.put8(target + index, @intCast(u8, value)) }
                 index += 1
             }
@@ -1501,13 +1536,12 @@ fn scan(reader: *Reader, pattern: usize, source: *format.Source) -> i32 {
                 }
                 if member == negate { break }
                 _ = take(reader)
-                any_input = true
                 if target != 0 { sys.put8(target + length, @intCast(u8, value)) }
                 length += 1
             }
             if length == 0 {
                 finishReader(reader)
-                return if peek(reader) < 0 && !any_input && stored == 0 { -1 } else { stored }
+                return if peek(reader) < 0 && stored == 0 { -1 } else { stored }
             }
             if target != 0 { sys.put8(target + length, 0) }
             if !suppress { stored += 1 }
@@ -1516,7 +1550,7 @@ fn scan(reader: *Reader, pattern: usize, source: *format.Source) -> i32 {
         skipSpaces(reader)
         if peek(reader) < 0 {
             finishReader(reader)
-            return if !any_input && stored == 0 { -1 } else { stored }
+            return if stored == 0 { -1 } else { stored }
         }
         if conversion == 115 {
             var length: usize = 0
@@ -1524,7 +1558,6 @@ fn scan(reader: *Reader, pattern: usize, source: *format.Source) -> i32 {
                 const value = peek(reader)
                 if value < 0 || isSpaceByte(value) { break }
                 _ = take(reader)
-                any_input = true
                 if target != 0 { sys.put8(target + length, @intCast(u8, value)) }
                 length += 1
             }
@@ -1551,8 +1584,12 @@ fn scan(reader: *Reader, pattern: usize, source: *format.Source) -> i32 {
                 if (peek(reader) == 120 || peek(reader) == 88) && taken_any < width {
                     _ = take(reader)
                     taken_any += 1
+                    // (0x alone is the number 0, as glibc reads it.)
                     base = 16
-                    digits = 0
+                } else if base == 0 && reader.*.binary && (peek(reader) == 98 || peek(reader) == 66) && taken_any < width {
+                    _ = take(reader)
+                    taken_any += 1
+                    base = 2
                 } else if base == 0 {
                     base = 8
                 }
@@ -1577,7 +1614,6 @@ fn scan(reader: *Reader, pattern: usize, source: *format.Source) -> i32 {
                 finishReader(reader)
                 return stored
             }
-            any_input = true
             if conversion == 100 || conversion == 105 {
                 // The ends of a long, as strtol gives them with ERANGE.
                 const most: u64 = if negative { 9223372036854775808 } else { 9223372036854775807 }
@@ -1605,22 +1641,19 @@ fn scan(reader: *Reader, pattern: usize, source: *format.Source) -> i32 {
             const taken = scanFloatText(reader, &float_text, width)
             const text_at = float_text.at
             sys.put8(text_at + float_text.length, 0)
+            // By the length modifier alone (C 7.21.6.2: a float* for a, e,
+            // f, g in either case, l a double*, L a long double*, the x87
+            // format's 10 bytes): each rounded once from the text, with
+            // the errno of its own range.
             var end: usize = 0
-            const parsed = stdlib.strtod(text_at, @intFromPtr(&end))
+            var value: [2]u64 = [2]u64{ 0, 0 }
+            if size == 16 { stdlib.strtoldBits(text_at, @intFromPtr(&end), @intFromPtr(&value)) } else if size == 8 { value[0] = @bitCast(u64, stdlib.strtod(text_at, @intFromPtr(&end))) } else { value[0] = @intCast(u64, @bitCast(u32, stdlib.strtof(text_at, @intFromPtr(&end)))) }
             if !taken || end == text_at {
                 if float_text.owned { heap.release(text_at) }
                 finishReader(reader)
                 return stored
             }
-            any_input = true
-            if target != 0 {
-                // By the length modifier alone (C 7.21.6.2: a float* for
-                // a, e, f, g in either case, l a double*).
-                // L: a long double, the x87 format's 10 bytes from the
-                // same text; a float rounded once from it, not from the
-                // double.
-                if size == 16 { stdlib.strtoldBits(text_at, 0, target) } else if size == 8 { sys.put64(target, @bitCast(u64, parsed)) } else { sys.put32(target, @bitCast(u32, stdlib.strtof(text_at, 0))) }
-            }
+            if target != 0 { if size == 16 { sys.copy(target, @intFromPtr(&value), 10) } else if size == 8 { sys.put64(target, value[0]) } else { sys.put32(target, @intCast(u32, value[0])) } }
             if float_text.owned { heap.release(text_at) }
             if !suppress { stored += 1 }
             continue
@@ -1657,14 +1690,14 @@ fn takeInteger(source: *format.Source) -> u64 {
     return value
 }
 
-fn scanText(text: usize, pattern: usize, source: *format.Source) -> i32 {
-    var reader = Reader.{ .text = text, .at = 0, .file = 0, .consumed = 0, .peeked = -1, .hasPeek = false }
+fn scanText(text: usize, pattern: usize, source: *format.Source, binary: bool) -> i32 {
+    var reader = Reader.{ .text = text, .at = 0, .file = 0, .consumed = 0, .peeked = -1, .hasPeek = false, .binary = binary }
     return scan(&reader, pattern, source)
 }
 
-fn scanStream(handle: usize, pattern: usize, source: *format.Source) -> i32 {
+fn scanStream(handle: usize, pattern: usize, source: *format.Source, binary: bool) -> i32 {
     const file = fileOf(handle)
-    var reader = Reader.{ .text = 0, .at = 0, .file = file, .consumed = 0, .peeked = -1, .hasPeek = false }
+    var reader = Reader.{ .text = 0, .at = 0, .file = file, .consumed = 0, .peeked = -1, .hasPeek = false, .binary = binary }
     lockFile(file)
     const result = scan(&reader, pattern, source)
     unlockFile(file)
@@ -1679,7 +1712,7 @@ pub export fn sscanf(text: usize, pattern: usize, a2: usize, a3: usize, a4: usiz
     var words: [6]usize = [6]usize{ text, pattern, a2, a3, a4, a5 }
     var doubles: [8]f64 = [8]f64{ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 }
     var source = format.callSource(&call, 2, @frameAddress(), @intFromPtr(&words), @intFromPtr(&doubles))
-    return scanText(text, pattern, &source)
+    return scanText(text, pattern, &source, false)
 }
 
 pub export fn __isoc99_sscanf(text: usize, pattern: usize, a2: usize, a3: usize, a4: usize, a5: usize) -> i32 {
@@ -1687,7 +1720,7 @@ pub export fn __isoc99_sscanf(text: usize, pattern: usize, a2: usize, a3: usize,
     var words: [6]usize = [6]usize{ text, pattern, a2, a3, a4, a5 }
     var doubles: [8]f64 = [8]f64{ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 }
     var source = format.callSource(&call, 2, @frameAddress(), @intFromPtr(&words), @intFromPtr(&doubles))
-    return scanText(text, pattern, &source)
+    return scanText(text, pattern, &source, false)
 }
 
 pub export fn __isoc23_sscanf(text: usize, pattern: usize, a2: usize, a3: usize, a4: usize, a5: usize) -> i32 {
@@ -1695,12 +1728,12 @@ pub export fn __isoc23_sscanf(text: usize, pattern: usize, a2: usize, a3: usize,
     var words: [6]usize = [6]usize{ text, pattern, a2, a3, a4, a5 }
     var doubles: [8]f64 = [8]f64{ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 }
     var source = format.callSource(&call, 2, @frameAddress(), @intFromPtr(&words), @intFromPtr(&doubles))
-    return scanText(text, pattern, &source)
+    return scanText(text, pattern, &source, true)
 }
 
 pub export fn vsscanf(text: usize, pattern: usize, list: usize) -> i32 {
     var source = format.vaList(list)
-    return scanText(text, pattern, &source)
+    return scanText(text, pattern, &source, false)
 }
 
 pub export fn fscanf(handle: usize, pattern: usize, a2: usize, a3: usize, a4: usize, a5: usize) -> i32 {
@@ -1708,7 +1741,7 @@ pub export fn fscanf(handle: usize, pattern: usize, a2: usize, a3: usize, a4: us
     var words: [6]usize = [6]usize{ handle, pattern, a2, a3, a4, a5 }
     var doubles: [8]f64 = [8]f64{ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 }
     var source = format.callSource(&call, 2, @frameAddress(), @intFromPtr(&words), @intFromPtr(&doubles))
-    return scanStream(handle, pattern, &source)
+    return scanStream(handle, pattern, &source, false)
 }
 
 pub export fn __isoc99_fscanf(handle: usize, pattern: usize, a2: usize, a3: usize, a4: usize, a5: usize) -> i32 {
@@ -1716,7 +1749,7 @@ pub export fn __isoc99_fscanf(handle: usize, pattern: usize, a2: usize, a3: usiz
     var words: [6]usize = [6]usize{ handle, pattern, a2, a3, a4, a5 }
     var doubles: [8]f64 = [8]f64{ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 }
     var source = format.callSource(&call, 2, @frameAddress(), @intFromPtr(&words), @intFromPtr(&doubles))
-    return scanStream(handle, pattern, &source)
+    return scanStream(handle, pattern, &source, false)
 }
 
 pub export fn __isoc23_fscanf(handle: usize, pattern: usize, a2: usize, a3: usize, a4: usize, a5: usize) -> i32 {
@@ -1724,12 +1757,12 @@ pub export fn __isoc23_fscanf(handle: usize, pattern: usize, a2: usize, a3: usiz
     var words: [6]usize = [6]usize{ handle, pattern, a2, a3, a4, a5 }
     var doubles: [8]f64 = [8]f64{ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 }
     var source = format.callSource(&call, 2, @frameAddress(), @intFromPtr(&words), @intFromPtr(&doubles))
-    return scanStream(handle, pattern, &source)
+    return scanStream(handle, pattern, &source, true)
 }
 
 pub export fn vfscanf(handle: usize, pattern: usize, list: usize) -> i32 {
     var source = format.vaList(list)
-    return scanStream(handle, pattern, &source)
+    return scanStream(handle, pattern, &source, false)
 }
 
 pub export fn scanf(pattern: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize) -> i32 {
@@ -1737,7 +1770,7 @@ pub export fn scanf(pattern: usize, a1: usize, a2: usize, a3: usize, a4: usize, 
     var words: [6]usize = [6]usize{ pattern, a1, a2, a3, a4, a5 }
     var doubles: [8]f64 = [8]f64{ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 }
     var source = format.callSource(&call, 1, @frameAddress(), @intFromPtr(&words), @intFromPtr(&doubles))
-    return scanStream(standardIn(), pattern, &source)
+    return scanStream(standardIn(), pattern, &source, false)
 }
 
 pub export fn __isoc99_scanf(pattern: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize) -> i32 {
@@ -1745,7 +1778,7 @@ pub export fn __isoc99_scanf(pattern: usize, a1: usize, a2: usize, a3: usize, a4
     var words: [6]usize = [6]usize{ pattern, a1, a2, a3, a4, a5 }
     var doubles: [8]f64 = [8]f64{ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 }
     var source = format.callSource(&call, 1, @frameAddress(), @intFromPtr(&words), @intFromPtr(&doubles))
-    return scanStream(standardIn(), pattern, &source)
+    return scanStream(standardIn(), pattern, &source, false)
 }
 
 pub export fn __isoc23_scanf(pattern: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize) -> i32 {
@@ -1753,16 +1786,24 @@ pub export fn __isoc23_scanf(pattern: usize, a1: usize, a2: usize, a3: usize, a4
     var words: [6]usize = [6]usize{ pattern, a1, a2, a3, a4, a5 }
     var doubles: [8]f64 = [8]f64{ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 }
     var source = format.callSource(&call, 1, @frameAddress(), @intFromPtr(&words), @intFromPtr(&doubles))
-    return scanStream(standardIn(), pattern, &source)
+    return scanStream(standardIn(), pattern, &source, true)
 }
 
 pub export fn vscanf(pattern: usize, list: usize) -> i32 { return vfscanf(standardIn(), pattern, list) }
 pub export fn __isoc99_vsscanf(text: usize, pattern: usize, list: usize) -> i32 { return vsscanf(text, pattern, list) }
 pub export fn __isoc99_vfscanf(handle: usize, pattern: usize, list: usize) -> i32 { return vfscanf(handle, pattern, list) }
 pub export fn __isoc99_vscanf(pattern: usize, list: usize) -> i32 { return vscanf(pattern, list) }
-pub export fn __isoc23_vsscanf(text: usize, pattern: usize, list: usize) -> i32 { return vsscanf(text, pattern, list) }
-pub export fn __isoc23_vfscanf(handle: usize, pattern: usize, list: usize) -> i32 { return vfscanf(handle, pattern, list) }
-pub export fn __isoc23_vscanf(pattern: usize, list: usize) -> i32 { return vscanf(pattern, list) }
+pub export fn __isoc23_vsscanf(text: usize, pattern: usize, list: usize) -> i32 {
+    var source = format.vaList(list)
+    return scanText(text, pattern, &source, true)
+}
+
+pub export fn __isoc23_vfscanf(handle: usize, pattern: usize, list: usize) -> i32 {
+    var source = format.vaList(list)
+    return scanStream(handle, pattern, &source, true)
+}
+
+pub export fn __isoc23_vscanf(pattern: usize, list: usize) -> i32 { return __isoc23_vfscanf(standardIn(), pattern, list) }
 // getline is an inline call of this in glibc's headers.
 pub export fn __getdelim(line: usize, capacity: usize, delimiter: i32, handle: usize) -> isize { return getdelim(line, capacity, delimiter, handle) }
 
