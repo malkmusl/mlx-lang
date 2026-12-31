@@ -26,6 +26,7 @@
 const ir = @import("./ir.mlx")
 const ops = @import("./ops.mlx")
 const client = @import("./client.mlx")
+const libcalls = @import("./passes/libcalls.mlx")
 
 const NONE32: u32 = 0xFFFFFFFF
 
@@ -137,7 +138,37 @@ fn enlarge(m: *Machine) -> void {
     }
 }
 
+// The bytes of the word that are constant data, over `value`.
+fn withConstants(m: *Machine, word: u64, value: u64) -> u64 {
+    const place = (word << 3) -% SYM_BASE -% REGION_MIDDLE
+    const sym = (place +% REGION_MIDDLE) >> REGION_SHIFT
+    if sym >= @intCast(u64, m.*.f.*.symCount) || place & (1 << 63) != 0 { return value }
+    const record = &m.*.f.*.syms[@intCast(usize, sym)]
+    if record.*.kind != ir.SYM_EXTERNAL || record.*.client == 0 { return value }
+    var byte: [8]u8 = undefined
+    var view: [*]u8 = undefined
+    unsafe { view = @ptrCast([*]u8, &byte) }
+    const offset = (place +% REGION_MIDDLE) -% (sym << REGION_SHIFT) -% REGION_MIDDLE
+    if offset > 0xFFFFFFFF { return value }
+    var bits = value
+    var k: usize = 0
+    while k < 8 {
+        if m.*.s.*.client.constantBytes(m.*.s.*.client.context, record.*.client, @intCast(usize, offset) + k, 1, view) {
+            const shift = @intCast(u6, k * 8)
+            bits = (bits & ~(@intCast(u64, 255) << shift)) | (@intCast(u64, byte[0]) << shift)
+        }
+        k += 1
+    }
+    return bits
+}
+
 fn readWord(m: *Machine, word: u64) -> u64 {
+    const value = heldWord(m, word)
+    if word << 3 < SYM_BASE || word << 3 >= OBJECT_BASE { return value }
+    return withConstants(m, word, value)
+}
+
+fn heldWord(m: *Machine, word: u64) -> u64 {
     const object = objectOf(m, word << 3)
     const at = slot(m, word)
     if object != NONE32 {
@@ -373,6 +404,80 @@ fn unknownCall(m: *Machine, identity: u64) -> void {
     m.*.calls += 1
 }
 
+// The most bytes such a call is run for; a longer one is a call the
+// model does not know.
+const LIBRARY_BYTES: u64 = 4096
+
+// A call of the C library's functions of memory, as passes/libcalls.mlx
+// knows them: run, with its result in `result`; false: any other call.
+fn libraryCall(m: *Machine, record: *const ir.Call, result: *u64) -> bool {
+    const f = m.*.f
+    var bits: u32 = 0
+    const which = libcalls.calledBy(f, record, &bits)
+    if which == libcalls.L_NONE { return false }
+    if which == libcalls.L_READS {
+        // (An unknown number of what it is given and of the memory, which
+        // stays as it is.)
+        var seen = mix(m.*.worldDigest, m.*.epoch)
+        var argument: u32 = 0
+        while argument < record.*.argCount {
+            seen = mix(seen, val(m, f.*.lists[record.*.args + argument]))
+            argument += 1
+        }
+        result.* = @bitCast(u64, @bitCast(i64, seen << 32) >> 32)
+        return true
+    }
+    const a = val(m, f.*.lists[record.*.args])
+    if which == libcalls.L_STRLEN {
+        var k: u64 = 0
+        while read(m, a +% k, 1) != 0 && m.*.status == DONE {
+            k += 1
+            if k == LIBRARY_BYTES * 16 { m.*.status = UNSUPPORTED }
+        }
+        result.* = k
+        return true
+    }
+    const b = val(m, f.*.lists[record.*.args + 1])
+    const count = if which == libcalls.L_BZERO { b } else { val(m, f.*.lists[record.*.args + 2]) }
+    if count > LIBRARY_BYTES { return false }
+    result.* = a
+    var k: u64 = 0
+    if which == libcalls.L_MEMCMP || which == libcalls.L_BCMP {
+        result.* = 0
+        while k < count && m.*.status == DONE {
+            const difference = read(m, a +% k, 1) -% read(m, b +% k, 1)
+            if difference != 0 {
+                result.* = difference
+                return true
+            }
+            k += 1
+        }
+        return true
+    }
+    if which == libcalls.L_BZERO || which == libcalls.L_MEMSET {
+        while k < count && m.*.status == DONE {
+            write(m, a +% k, 1, if which == libcalls.L_BZERO { 0 } else { b & 255 })
+            k += 1
+        }
+        return true
+    }
+    // (memcpy as memmove: the places are apart by its own rule.)
+    const down = a > b
+    while k < count && m.*.status == DONE {
+        const at = if down { count - 1 - k } else { k }
+        write(m, a +% at, 1, read(m, b +% at, 1))
+        k += 1
+    }
+    return true
+}
+
+fn endsHere(m: *Machine, record: *const ir.Call) -> bool {
+    if record.*.flags & ir.C_NORETURN != 0 { return true }
+    var bits: u32 = 0
+    const which = libcalls.calledBy(m.*.f, record, &bits)
+    return bits & client.CALLEE_NORETURN != 0
+}
+
 fn rmw(op: u8, old: u64, operand: u64) -> u64 {
     if op == 0 { return operand }
     if op == 1 { return old +% operand }
@@ -518,6 +623,10 @@ fn step(m: *Machine, id: u32) -> void {
         return
     } else if op == ops.CALL {
         const record = &f.*.calls[n.*.aux]
+        if libraryCall(m, record, &r) {
+            m.*.values[id] = r
+            return
+        }
         var identity: u64 = if record.*.sym == NONE32 { calleeHash(m, val(m, n.*.a)) } else { nameHash(f, record.*.sym) }
         var k: u32 = 0
         while k < record.*.argCount {
@@ -527,9 +636,13 @@ fn step(m: *Machine, id: u32) -> void {
         }
         unknownCall(m, identity)
         r = mix(m.*.trace, 1)
+        if record.*.retBits != 0 && record.*.retBits < 64 {
+            const spare = @intCast(u6, 64 - record.*.retBits)
+            r = if record.*.retSigned != 0 { @bitCast(u64, @bitCast(i64, r << spare) >> spare) } else { r << spare >> spare }
+        }
         m.*.seconds[id] = mix(m.*.trace, 2)
         if n.*.ty == ops.T_F32 { r = r & 0xFFFFFFFF }
-        if record.*.flags & ir.C_NORETURN != 0 { m.*.status = TRAPPED }
+        if endsHere(m, record) { m.*.status = TRAPPED }
     } else if op == ops.PROJ {
         const from = ir.resolve(f, n.*.a)
         r = if n.*.b == 0 { m.*.values[from] } else { m.*.seconds[from] }

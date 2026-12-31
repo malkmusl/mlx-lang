@@ -170,3 +170,20 @@ b0: ; entry
   v13: i64 = xor v11, v12
   ret v13
 }
+func @known_load sysv (int) -> (int) {
+b0: ; entry
+  v0: i64 = param int 0
+  v3: i64 = gaddr $1002 + 0
+  v4: i64 = load.2s v3 + 14 !c
+  v5: i64 = load.8 v3 + 9 !c
+  v6: i64 = load.8 v3 + v0 + 0 !c
+  v7: i64 = gaddr $1004 + 0
+  v8: i64 = load.8 v7 + 0 !w
+  v1: i64 = gaddr $1000 + 1
+  v2: i64 = load.4 v1 + 3 !c
+  v9: i64 = add v2, v4
+  v10: i64 = add v9, v5
+  v11: i64 = add v10, v6
+  v12: i64 = add v11, v8
+  ret v12
+}

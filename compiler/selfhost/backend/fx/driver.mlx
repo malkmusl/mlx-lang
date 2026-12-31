@@ -38,6 +38,7 @@ const ifconv = @import("./passes/ifconv.mlx")
 const narrow = @import("./passes/narrow.mlx")
 const divide = @import("./passes/divide.mlx")
 const thread = @import("./passes/thread.mlx")
+const libcalls = @import("./passes/libcalls.mlx")
 const loops = @import("./passes/loops.mlx")
 const ivopts = @import("./passes/ivopts.mlx")
 const addrfold = @import("./passes/addrfold.mlx")
@@ -67,7 +68,8 @@ pub const PASS_IVOPTS: u32 = 16
 pub const PASS_ADDRFOLD: u32 = 17
 pub const PASS_DIVIDE: u32 = 18
 pub const PASS_THREAD: u32 = 19
-pub const PASSES: u32 = 20
+pub const PASS_LIBCALLS: u32 = 20
+pub const PASSES: u32 = 21
 
 pub fn passName(id: u32) -> []const u8 {
     if id == PASS_CLEAN { return "clean" }
@@ -90,6 +92,7 @@ pub fn passName(id: u32) -> []const u8 {
     if id == PASS_ADDRFOLD { return "addrfold" }
     if id == PASS_DIVIDE { return "divide" }
     if id == PASS_THREAD { return "thread" }
+    if id == PASS_LIBCALLS { return "libcalls" }
     return "?"
 }
 
@@ -114,6 +117,7 @@ fn call(f: *ir.Func, id: u32) -> u32 {
     if id == PASS_ADDRFOLD { return addrfold.run(f) }
     if id == PASS_DIVIDE { return divide.run(f) }
     if id == PASS_THREAD { return thread.run(f) }
+    if id == PASS_LIBCALLS { return libcalls.run(f) }
     return 0
 }
 
@@ -377,11 +381,22 @@ fn threaded(f: *ir.Func) -> bool {
     return runPass(f, PASS_SIMPLIFY) && runPass(f, PASS_GVN)
 }
 
+// libcalls, and when it acted what it opens: an object only a memcpy
+// had the address of comes apart, a text's length is a number.
+fn library(f: *ir.Func) -> bool {
+    const st = f.*.session.*.stats
+    const before = st[ST_PASS + @intCast(usize, PASS_LIBCALLS)]
+    if !runPass(f, PASS_LIBCALLS) { return false }
+    if st[ST_PASS + @intCast(usize, PASS_LIBCALLS)] == before { return true }
+    return runPass(f, PASS_SROA) && runPass(f, PASS_MEM2REG) && runPass(f, PASS_SIMPLIFY) && runPass(f, PASS_GVN)
+}
+
 pub fn early(f: *ir.Func) -> bool {
     const level = f.*.session.*.config.level
     // P1 early.
     if !runPass(f, PASS_CLEAN) { return false }
     if !runPass(f, PASS_MEM2REG) { return false }
+    if !runPass(f, PASS_LIBCALLS) { return false }
     if !runPass(f, PASS_SROA) { return false }
     if !runPass(f, PASS_FORWARD) { return false }
     if !runPass(f, PASS_MEM2REG) { return false }
@@ -401,8 +416,9 @@ pub fn early(f: *ir.Func) -> bool {
             if !runPass(f, PASS_MEM2REG) { return false }
             if !runPass(f, PASS_SIMPLIFY) { return false }
             if !runPass(f, PASS_GVN) { return false }
+            if !library(f) { return false }
             if !runPass(f, PASS_SCCP) { return false }
-    if !threaded(f) { return false }
+            if !threaded(f) { return false }
             if !runPass(f, PASS_DSE) { return false }
             if !runPass(f, PASS_DCE) { return false }
             if !runPass(f, PASS_CLEAN) { return false }
@@ -410,6 +426,9 @@ pub fn early(f: *ir.Func) -> bool {
     }
     return true
 }
+
+// How often ifconv and gvn take turns while both find something.
+const IFCONV_ROUNDS: u32 = 2
 
 // P4 and P5: loops, then the late passes.
 pub fn late(f: *ir.Func) -> bool {
@@ -425,6 +444,7 @@ pub fn late(f: *ir.Func) -> bool {
             if !runPass(f, PASS_SIMPLIFY) { return false }
             if !runPass(f, PASS_GVN) { return false }
         }
+        if !library(f) { return false }
         if !runPass(f, PASS_ROTATE) { return false }
         if !runPass(f, PASS_LICM) { return false }
         if !runPass(f, PASS_SIMPLIFY) { return false }
@@ -439,21 +459,38 @@ pub fn late(f: *ir.Func) -> bool {
             if !runPass(f, PASS_GVN) { return false }
         }
         if !runPass(f, PASS_SCCP) { return false }
-    if !threaded(f) { return false }
+        if !threaded(f) { return false }
         if !runPass(f, PASS_DSE) { return false }
         if !runPass(f, PASS_DCE) { return false }
         if !runPass(f, PASS_CLEAN) { return false }
     }
     // P5 late.
     const st = f.*.session.*.stats
-    const converted = st[ST_PASS + @intCast(usize, PASS_IFCONV)] + st[ST_PASS + @intCast(usize, PASS_DIVIDE)]
-    if !runPass(f, PASS_IFCONV) { return false }
+    const ifconv_at = ST_PASS + @intCast(usize, PASS_IFCONV)
+    const gvn_at = ST_PASS + @intCast(usize, PASS_GVN)
+    // Two arms that computed the same are one computation in one block
+    // now, and a load through the choice of two places is the choice of
+    // their values: what stood in an arm is gone, and the arms around it
+    // may be a choice as well (std::max of a std::max). A place only the
+    // choice of the addresses kept in memory is a value then.
+    var round: u32 = 0
+    while round < IFCONV_ROUNDS {
+        const converted = st[ifconv_at]
+        if !runPass(f, PASS_IFCONV) { return false }
+        if st[ifconv_at] == converted { break }
+        const numbered = st[gvn_at]
+        if !runPass(f, PASS_GVN) { return false }
+        if st[gvn_at] == numbered { break }
+        if !runPass(f, PASS_DCE) { return false }
+        if !runPass(f, PASS_MEM2REG) { return false }
+        round += 1
+    }
     if !runPass(f, PASS_SWITCHES) { return false }
     if !runPass(f, PASS_SIMPLIFY) { return false }
+    // (x / 10 and x % 10 are one multiplication.)
+    const divided = st[ST_PASS + @intCast(usize, PASS_DIVIDE)]
     if !runPass(f, PASS_DIVIDE) { return false }
-    // (Two arms that computed the same are one computation in one block
-    // now, and x / 10 and x % 10 one multiplication.)
-    if st[ST_PASS + @intCast(usize, PASS_IFCONV)] + st[ST_PASS + @intCast(usize, PASS_DIVIDE)] != converted && !runPass(f, PASS_GVN) { return false }
+    if st[ST_PASS + @intCast(usize, PASS_DIVIDE)] != divided && !runPass(f, PASS_GVN) { return false }
     if !runPass(f, PASS_NARROW) { return false }
     if !runPass(f, PASS_SIMPLIFY) { return false }
     if level >= 2 {
