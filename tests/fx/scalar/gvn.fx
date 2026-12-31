@@ -123,3 +123,81 @@ b0: ; entry
   v6: i64 = add v5, v4
   ret v6
 }
+func @either sysv (int, int) -> (int) {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = const 8
+  v3: i64 = add v0, v2
+  v4: i64 = add v1, v2
+  v5: i64 = load.4s v0 + 8 !w
+  v6: i64 = load.4s v1 + 8 !w
+  v7: i64 = icmp.lt v5, v6
+  v8: i64 = select v7, v3, v4
+  v9: i64 = load.4s v8 + 0 !w
+  ret v9
+}
+func @either_one sysv (int, int) -> (int) {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = load.8 v0 + 0 !w
+  v3: i64 = const 7
+  v4: i64 = icmp.lt v2, v3
+  v5: i64 = select v4, v0, v1
+  v6: i64 = load.8 v5 + 0 !w
+  ret v6
+}
+func @either_written sysv (int, int) -> (int) {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = load.8 v0 + 0 !w
+  v3: i64 = load.8 v1 + 0 !w
+  v4: i64 = icmp.lt v2, v3
+  v5: i64 = select v4, v0, v1
+  store.8 v0 + 4, v3 !w
+  v6: i64 = load.8 v5 + 0 !w
+  ret v6
+}
+func @either_stored sysv (int, int, int) -> (int) {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = param int 2
+  v3: i64 = load.8 v0 + 8 !w
+  store.8 v0 + 0, v2 !w
+  v4: i64 = const 8
+  v5: i64 = add v0, v4
+  v6: i64 = select v1, v0, v5
+  v7: i64 = load.8 v6 + 0 !w
+  v8: i64 = add v7, v3
+  ret v8
+}
+func @either_float sysv (int, int, int) -> () {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = param int 2
+  v3: f32 = load.4 v0 + 0 !w
+  v4: f32 = load.4 v1 + 0 !w
+  v5: i64 = fcmp.lt v4, v3
+  v6: i64 = select v5, v1, v0
+  v7: f32 = load.4 v6 + 0 !w
+  store.4 v2 + 0, v7 !w
+  ret
+}
+func @either_float_other sysv (int, int, int) -> () {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = param int 2
+  v3: f32 = load.4 v0 + 0 !w
+  v4: f32 = load.4 v1 + 0 !w
+  v5: f32 = load.4 v1 + 4 !w
+  v6: i64 = fcmp.lt v4, v5
+  v7: i64 = select v6, v1, v0
+  v8: f32 = load.4 v7 + 0 !w
+  store.4 v2 + 0, v8 !w
+  ret
+}

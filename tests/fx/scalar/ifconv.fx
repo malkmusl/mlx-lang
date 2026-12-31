@@ -171,3 +171,35 @@ b5:
   v7: i64 = phi [b1: v2] [b4: v6]
   ret v7
 }
+func @smaller_float sysv (int, int, int) -> () {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = param int 2
+  v3: f32 = load.4 v0 + 0 !w
+  v4: f32 = load.4 v1 + 0 !w
+  v5: i64 = fcmp.lt v4, v3
+  brif v5, b1, b2
+b1:
+  br b2
+b2:
+  v6: f32 = phi [b0.1: v3] [b1: v4]
+  store.4 v2 + 0, v6 !w
+  ret
+}
+func @other_float sysv (int, int, int) -> () {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = param int 2
+  v3: f32 = load.4 v0 + 0 !w
+  v4: f32 = load.4 v1 + 0 !w
+  v5: i64 = fcmp.le v4, v3
+  brif v5, b1, b2
+b1:
+  br b2
+b2:
+  v6: f32 = phi [b0.1: v3] [b1: v4]
+  store.4 v2 + 0, v6 !w
+  ret
+}
