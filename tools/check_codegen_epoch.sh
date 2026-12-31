@@ -12,7 +12,7 @@
 #     cached again;
 #   - --verify-epoch N makes N cached objects again and passes when they
 #     are the same; when mlx-cc makes something else under the same epoch
-#     (MLX_CC_READ_ALL_BODIES=1 stands for a forgotten bump) it fails and
+#     (MLX_FX=0 stands for a forgotten bump) it fails and
 #     names them;
 #   - a failure is remembered: built again with the same mlx-cc and files
 #     the step fails at once with its log, no job (--retry-failed runs
@@ -64,8 +64,8 @@ cat > "$tree/src/main.c" <<'EOF_C'
 int twice(int);
 int main(void) { printf("%d\n", twice(21)); return 0; }
 EOF_C
-# (An inline function nothing calls, holding a literal: mlx-cc leaves its
-# body unread, MLX_CC_READ_ALL_BODIES=1 reads it and the object differs.)
+# (An inline function nothing calls, holding a literal: neither code
+# generator leaves anything of it in the object.)
 cat > "$tree/src/twice.cpp" <<'EOF_CPP'
 inline const char *unused() { return "a literal only an unread body holds"; }
 extern "C" int twice(int value) { return value * 2; }
@@ -173,7 +173,7 @@ echo "ok   a moved epoch builds every object; moved back, they come from the cac
 build a "$work/verify.log" -j 2 --verify-epoch 5 || fail "--verify-epoch failed with an honest mlx-cc" "$work/verify.log"
 grep -q '^mlx build: --verify-epoch: the 2 files made again are the same, byte for byte$' "$work/verify.log" || fail "--verify-epoch did not make the 2 objects again" "$work/verify.log"
 status=0
-(cd "$work/a" && MLX_CC_READ_ALL_BODIES=1 "$compiler" build -j 2 --verify-epoch 2) > "$work/stale.log" 2>&1 || status=$?
+(cd "$work/a" && MLX_FX=0 "$compiler" build -j 2 --verify-epoch 2) > "$work/stale.log" 2>&1 || status=$?
 [[ $status -ne 0 ]] && grep -q '^\[verify [12]/2\] DIFFERS obj/twice$' "$work/stale.log" && grep -q 'bump it' "$work/stale.log" \
     || fail "--verify-epoch did not catch an object made otherwise under the same epoch" "$work/stale.log"
 echo "ok   --verify-epoch makes cached objects again: the same passes, another one fails loudly"
