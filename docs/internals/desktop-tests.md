@@ -161,6 +161,38 @@ Without a keymap, or after one that cannot be read, the keys mean what
 their names say. Asking must leave the keymap's state untouched, or the
 next key typed would come out wrong.
 
+## The lock's answer
+
+Umbra asks the login service one thing, and takes the answer when it is
+there (`projects/desktop/lock/login.mlx`: `begin` and `step`).
+`tests/1014_lock_answers_runtime.mlx` plays the bus itself, so that every
+message comes from whom the test says and in the order it says, and holds
+what opens the lock: a reply "true" to this attempt's Unlock from the
+connection the bus itself named as the service for this attempt, and
+nothing else. "True" with the serials the calls will have, sent before
+anything was asked, before the owner is named and after, by another
+connection or by the service to a serial of the attempt before (it
+answered twice, or after the lock had stopped waiting for it): passed
+over, and a wrong password after it is denied. An owner named by
+somebody who is not the bus, an error from the service or the bus, a name
+that is no connection's, the bus gone in the middle: no entry, and the
+next attempt begins anew. The password is in no buffer once the Unlock
+went, and a second one typed while the first is checked is wiped unsent.
+(The window's side of it, with the real bus and a forger on it, is
+`tools/check_lock.sh`, which also holds that the blurred backdrop, made
+beside the window's loop, is under the card a moment after the plain
+first frame.)
+
+The greeter's Restart and Shut Down go the same way
+(`projects/desktop/greeter/login.mlx`: `beginEnd` and `step`).
+`tests/1016_greeter_end_runtime.mlx` plays the bus and holds that the
+call is out at once and nothing is waited for, what each answer means
+(`true` accepted, `false` and the error AccessDenied refused, any other
+error and a reply that is no boolean no answer), that beside a login and
+the question for the accounts each answer is taken as what it answers,
+that a request without an answer ends by the clock after ten seconds and
+its late "yes" is nobody's, and that a bus that went ends it at once.
+
 ## Display settings
 
 On brixOS the display's mode can change while the desktop runs.
@@ -187,6 +219,35 @@ whether a change applies at once or at the next start. A request,
 the page must tell each answer from the others: set, refused, another mode
 waiting, no such mode, not allowed, failed. An asker that is not the
 settings program is let go unheard.
+
+`tests/1011_display_ask_runtime.mlx` holds that the page does not wait
+for the answer. Setting a mode takes a second on a Radeon and may take
+the card's twenty, and the page's window must go on meanwhile: `begin`
+returns with the request sent, `step` says nothing came while the
+compositor is at it and hands the answer over when it is there, a second
+request is not made while one waits, a compositor that never answers
+ends the request by the clock and one that goes ends it at once.
+
+## The editor's text
+
+Comet and Observatory edit with `projects/desktop/shared/editor.mlx`: one
+block of text and a table of where each line starts. A key used to move
+all the text after the cursor a byte at a time and then read the whole
+text again for its lines, 2.9 to 9 ms a key in a text of 4 MiB (more than
+a frame at 144 Hz, for every letter). The text now moves by blocks, and
+the table is brought up to date from the edit itself: the lines that
+began in what went are taken out, those the new text begins are put in,
+the later ones move by the difference. A letter in the middle of 4 MiB
+costs 0.12 to 0.13 ms, at its start 0.3 to 0.5 ms, at its end 0.2 µs.
+When the table is full (more lines than it holds) the whole text is read
+as before.
+
+`tests/1013_editor_lines_runtime.mlx` holds both against the plain way,
+at chance: selections of every size replaced, deleted, typed over, new
+lines, tabs, backspaces, undo and redo, each step compared a byte at a
+time with a text the test keeps itself and with the line starts a
+reading of the whole text finds; then more lines than the table holds,
+and a text that does not fit.
 
 ## Apps, the dock and the panels
 
@@ -333,6 +394,118 @@ person does, the top bar's popup and the settings' Sound page, without a
 window. `tools/check_audio.sh` runs it against `resonance` on the session's
 bus; after the click, the server's state must name that output and the place
 must show it as the one played to.
+
+Neither place waits for the server. Both ask for its state again and
+again (the bar every three seconds, every half second while its popup is
+open; the page every half second), and both used to wait for the answer
+on the window's own thread, the bar up to half a second and the page up
+to a whole one: a server that was busy or stopped held the clock, the
+pointer and the sliders. Now the request goes out (`std.audio.askStatus`),
+the window's loop watches the connection, and the state is taken when it
+is there (`takeStatus`). `sound_chooser topbar --stalled` and `settings
+--stalled` hold it: with the server stopped by the check, ten of the
+bar's seconds and ten of the page's ticks must take under 100 ms together
+(they took ten seconds each before, and take none now). The page's fifth
+of a second of sleep after a recording permission was switched is a due
+time its tick looks at.
+
+`tests/1015_sound_recheck_runtime.mlx` holds that due time: the server is
+told to ask the bus again when the fifth of a second is over and not
+before, however often the tick looks and wherever the window is by then
+(a page left at once keeps the window ticking until the word went, where
+it first went out at the moment the page was left, before the bus had
+read the file); a window that closes meanwhile waits the rest out and
+says it.
+
+Control's Apps page asks the session bus for the apps' permissions every
+second while it is shown and sends it every choice. It takes the answers
+when they are there (the window's loop watches the connection); it waited
+a second for the list in every second, and two at a choice, on the
+window's thread. `tools/check_apps_page.sh` runs the page without its
+window (`tests/support/apps_page.mlx`, under Control's name beside the
+bus, which is what gives it `ipc.manage`) against synapse: the list as the
+bus has it; a choice that is the bus's rule in `ipc.conf` and in the list
+the page asks for after its answer; a choice the bus refuses, whose reason
+is the page's; and the bus stopped for three seconds of the page's ticks,
+in which no step of the page (a question, a choice, a look) may take over
+100 ms, after whose first second the page says that there is no MLXIPC,
+and after which the list is there again.
+
+## Work beside the window
+
+Two places of the desktop's programs that stood their window still are
+done by tasks of `std.task` beside the loop, and each has a test that
+stands in for the loop (it waits on the works and takes what was posted,
+as a window does for `EVENT_WORK`).
+
+`tests/1050_nebula_jobs_runtime.mlx`: Nebula's files
+(`projects/nebula/app/jobs.mlx`). A save returns at once and writes a
+copy of the document as it was when it was asked for
+(`projects/nebula/core/snapshot.mlx`: the layers' maps of tiles, no
+pixels), also when the layer is painted over meanwhile; a place that
+cannot be written and a save that is cancelled leave the file that was
+there and no `NAME.new` beside it; the same file asked for twice before
+it began is written once, from the newer copy; an autosave gives way to
+a save; a file is read into an image of its own, a broken and a missing
+one say what reading them in place says; a reading given up tells its
+asker at once and the next file is read after it; the end of the program
+waits for the file being written, and no tile is left of the copies.
+Files written and read after pauses, each by a thread of the pool that
+is new (the test lets a thread without work end after 5 ms; it is a
+second otherwise), do not make the blocks out of the heap grow
+(`std.leaks`): a thread that ends keeps nothing, not its copy of the
+table of formats either (`formats.forgetList`).
+
+`tests/1052_nebula_file_actions_beside_runtime.mlx`: the File menu over
+those tasks, played with scripts (`projects/nebula/actions/file.mlx`).
+Save returns before the file is there and the status line says so; the
+file gets the picture as it was when Save was asked, and a document
+painted on meanwhile still counts as changed. Close while the file is
+written closes nothing and says that the document closes once it is
+saved: it does when the file is there, the Save / Discard / Cancel
+question comes instead when it was painted on since, and a file that
+could not be written brings its dialog and keeps the document. Quit
+waits for the file the same way. Save twice in a row writes the newer
+picture; a cancelled save leaves the file as it was and says "Not
+saved". Open returns at once and the document comes when the file is
+read; a damaged file brings the dialog it always brought, a cancelled
+opening says "Not opened", the same file asked twice is opened once.
+What a task ends with is for the document it was asked for as it was
+then: Revert asked and the document closed while its file is read
+changes none of the documents made since, not the one that has the
+closed one's place in memory either; Save and Revert at once make the
+document what Save wrote (a file is read after the writings asked for
+before it); a file asked to be opened and saved over by another document
+before it was read opens as it was.
+
+`tests/1053_nebula_save_while_painting_runtime.mlx`: documents made by
+chance (sizes, layers of noise) and each written by a task while edits
+drawn by chance go on: fills, brush strokes, undo and redo, layers
+added, removed, merged, raised, hidden, mirrored and rotated, groups,
+clones and masks, the whole image rotated, mirrored and cropped. The
+file the task wrote is byte for byte the file the same document gave
+when written in place at the moment of the order, in OpenRaster, KRA and
+PNG; the same edits played with a file written beside them and without
+end in the same document; and as many tiles are in use afterwards.
+Arguments run more documents by hand (the first chance, how many).
+
+`tests/1051_app_icons_beside_runtime.mlx`: the launcher's icons
+(`projects/desktop/shared/app_icons.mlx`), over a data directory the test
+makes under `/tmp`. Nothing is read in the call that asks for the icons;
+each comes as it is made, the very pixels `apps.loadIcon` gives in place;
+an entry whose icon is no picture, or names no file, keeps its letter and
+is not asked for again. Asked again after the list was read anew, every
+icon comes from the cache (`$XDG_CACHE_HOME/mlx/icons`) and none from its
+file; an icon file that changed is made anew while the others still come
+from the cache; cache files cut short are not believed; of two askings in
+a row the newer one's icons are the list's; an entry whose icon is no
+file (a pipe nobody writes into) is not opened, keeps its letter, and
+the asking ends.
+
+All four are in `tests/run_std_modules.sh`. Nebula's own tests
+(`projects/nebula/test.sh`) run the File menu through the same tasks: a
+program without a window waits for each file, so a script goes on with
+the file written.
 
 ## Running them
 

@@ -1004,8 +1004,9 @@ processor that runs it, and round 2's "rare" was not true of them.
 
 - **Regions** leave the process record (`[256]Region` inline,
   `process.mlx:153`) for a table that needs no frames one after the other:
-  `allocateContiguous` serves only memory never handed out
-  (`memory.mlx:229-247`), so a table "grown by doubling" stops growing on
+  `allocateContiguous` served only memory never handed out
+  (`memory.mlx:229-247`; what came back too since 2026-12-30, by a walk
+  over all of it), so a table "grown by doubling" stops growing on
   a machine whose memory was full once. A **leaf frame** holds 128 records
   of 32 bytes, sorted by start: start, end, the backing object's serial
   number (0: anonymous), the mapping's first page in it. One **directory

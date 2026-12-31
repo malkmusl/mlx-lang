@@ -56,7 +56,11 @@
 #      (which keeps Voyager/0.1, no build number) (with VOYAGER_TRACE
 #      the engine writes an internal page's text); about:about is
 #      voyager://about again, an unknown voyager://nothing a 404 page
-#      ("Not Found"), voyager:// the index ("Voyager Pages"); on a dark
+#      ("Not Found"), voyager:// the index ("Voyager Pages"),
+#      voyager://gpu "Voyager Graphics" with how pages are composed and,
+#      once a page has moved, a frame's figures (looked at in 23b), which
+#      VOYAGER_TRACE also says as a line every three seconds ("voyager:
+#      gpu: composed ..."); on a dark
 #      desktop voyager://about is in its own dark design (the theme's dark
 #      background), not forced dark; voyager://version shows the
 #      profile Voyager keeps its data in ($XDG_DATA_HOME/voyager, here
@@ -108,7 +112,16 @@
 #      near the display's rate too (three quarters at least: the update,
 #      its tiles and its frame within one tick); unseen.html, whose
 #      animation frames change nothing in view, rests at a third of the
-#      rate at most, and runs faster again after a click;
+#      rate at most, and runs faster again after a click; on a display of
+#      120 and of 240 frames a second (MLX_REFRESH_RATE) a page whose
+#      main thread is busy (busy.html) keeps its animation frames, and on
+#      a desktop that asks for the window's frames 60 times a second
+#      WebCore's loop never turns over a frame that waits to be drawn, nor
+#      waits for the window more than twice;
+#      projects/voyager/tests/steps.html, whose frames change one square
+#      each, in a window whose shown buffer stays with the compositor (so
+#      that the frames go out in two buffers in turn): every square is
+#      seen, the frames copied by the processor and by the card;
 #  24. WebGL (M8): projects/voyager/tests/webgl.html's canvas, a triangle
 #      turning on green drawn from requestAnimationFrame (ANGLE on Vulkan,
 #      the drawing buffer read back into the canvas' layer each frame),
@@ -116,14 +129,18 @@
 #      title; on lavapipe and the CPU compositor about 38 of 60 frames a
 #      second, PORT.md "WebGL"), each frame composed; the screenshot has
 #      the canvas (its green, 300x300 where the page puts it) and the
-#      triangle's red in it. Skipped, said, on a machine without a Vulkan
-#      driver.
+#      triangle's red in it; what webgllate.html draws after its update
+#      is not seen before the next one. Skipped, said, on a machine
+#      without a Vulkan driver.
 #  25. on the GPU's compositor (the default; skipped with MLX_COMPOSITING=cpu),
 #      tabs of the animation page opened, then closed (the first of them
 #      too): the textures of the compositors' share group (the engine's
 #      "textures T") come back to one tab's (BitmapTexturePool's unused
 #      textures released on the main thread's run loop, whichever page
 #      asked for them first).
+#  25b. a page that changes beside a video that plays (beside.html): all
+#      of its changes are shown, though the video's pictures make frames
+#      of their own between an update of the page and that update's.
 #  26. videos: a file played by itself to its end, H.264 (media.html) and
 #      H.265 (hevc.html), decoded on the CPU here; and a page that plays
 #      through a media source (mse.html): a script's play() far inside the
@@ -142,6 +159,21 @@
 #      own (synapse and resonance; its mix goes into a file and to no
 #      sound card) Voyager's stream is on MLX Audio, and the mix has 4 s
 #      of 440 Hz (tools/check_tone.py).
+#  28. what a page is told of its window (window.html): the first page is
+#      loaded when the window has its size, and from its first script on
+#      innerWidth, outerWidth, screen.width, availWidth, the width media
+#      queries and the pointer's are a desktop window's (1440 x 900 on
+#      the check's desktop of 1600 x 1000), the same for the page after
+#      and a new tab; on a desktop of 1024 x 768 the sidebar starts
+#      folded; the size the window is given is kept in voyager.conf and
+#      used the next time; what is no address is refused before a window
+#      opens.
+#  29. what a page is told of the browser (features.html): a desktop's
+#      platform, no touch, the interfaces WebKit's browsers have switched
+#      on (visualViewport, sendBeacon, userActivation, permissions,
+#      CompressionStream), H.264 through a media source, WebP; and
+#      pictures with loading=lazy are fetched when they come near the
+#      window, not with the page.
 #
 #   tools/check_voyager.sh [--no-build] [--voyager PROGRAM] [--keep DIR]
 #     (--keep: the screenshots, Voyager's log, and the sound server's log
@@ -245,13 +277,19 @@ EOF
 }
 write_runner "$work/voyager-run" start.html
 
+# The check's desktop: the nested compositor's output, on which Voyager's
+# window opens at its own first size, 1440 x 900 (the sidebar open, the
+# page 1220 x 860); part 28 has a smaller one as well.
+desktop=1600x1000
+page_w=1220
+page_h=860
 run_scenario() {
     local name=$1 script=$2 runner=${3:-$work/voyager-run}
     : > "$work/voyager.log"
     "$work/test-host" "host-$name" "$work/us.xkb" "$script" > "$work/$name-host.log" 2>&1 &
     local host_pid=$!
     for _ in $(seq 1 50); do [[ -S "$XDG_RUNTIME_DIR/host-$name" ]] && break; sleep 0.1; done
-    WAYLAND_DISPLAY="host-$name" timeout 180 "$work/kepler" --verbose --renderer cpu --socket "nested-$name" --run "$runner" > "$work/$name-compositor.log" 2>&1
+    WAYLAND_DISPLAY="host-$name" timeout 180 "$work/kepler" --verbose --renderer cpu --size "$desktop" --socket "nested-$name" --run "$runner" > "$work/$name-compositor.log" 2>&1
     wait "$host_pid" || { cat "$work/$name-host.log" >&2; fail "the test host failed ($name)"; }
 }
 
@@ -644,6 +682,7 @@ address_script() {
     address_script about:about
     address_script voyager://nothing
     address_script voyager://
+    address_script voyager://gpu
     printf 'close\n'
 } > "$work/internal.script"
 run_scenario internal "$work/internal.script" "$work/voyager-internal"
@@ -667,6 +706,9 @@ echo "ok   about:about is voyager://about"
 grep -q "^voyager: url voyager://nothing$" "$log" && grep -q "^voyager: title Not Found$" "$log" || { cat "$log" >&2; fail "an unknown voyager: page is no 404 page"; }
 grep -q "^voyager: title Voyager Pages$" "$log" || { cat "$log" >&2; fail "voyager:// is not the index of the pages"; }
 echo "ok   voyager://nothing is a 404 page, voyager:// the index"
+grep -q "^voyager: title Voyager Graphics$" "$log" && grep -q "^voyager: tab 1 text Pages composed	by the " "$log" && grep -q "^voyager: tab 1 text Figures	none yet" "$log" || { cat "$log" >&2; fail "voyager://gpu does not show how pages are composed, and that none has moved"; }
+grep -q "^voyager: gpu: composed by the .*; about, [0-9.]* s: fps [0-9.]* .*; a frame: update [0-9.]* tiles [0-9.]* flush [0-9.]* compose [0-9.]* wait [0-9.]* ms; a frame taken: " "$log" || { cat "$log" >&2; fail "VOYAGER_TRACE has no line of the frames' figures (voyager: gpu: ...)"; }
+echo "ok   voyager://gpu shows how pages are composed; VOYAGER_TRACE says a frame's figures as a line"
 write_runner "$work/voyager-internal-dark" voyager://about MLX_COLOR_SCHEME=dark
 printf 'wait 10000\nshot %s\nclose\n' "$work/about-dark.ppm" > "$work/internal-dark.script"
 run_scenario internal-dark "$work/internal-dark.script" "$work/voyager-internal-dark"
@@ -720,9 +762,9 @@ for _ in $(seq 1 50); do [[ -s "$work/server.port" ]] && break; sleep 0.1; done
 port=$(head -1 "$work/server.port")
 [[ -n "$port" ]] || fail "the test server did not start: $(cat "$work/server.log")"
 # The button at the toolbar's right end, the popover under it (the
-# window 960 wide: the page 740), its Clear.
-button_x=$(( x0 + 720 )); button_y=$(( y0 - 21 ))
-clear_x=$(( x0 + 697 )); clear_y=$(( y0 + 88 ))
+# window 1440 wide: the page 1220), its Clear.
+button_x=$(( x0 + page_w - 20 )); button_y=$(( y0 - 21 ))
+clear_x=$(( x0 + page_w - 43 )); clear_y=$(( y0 + 88 ))
 # 18: a slow download, the button's ring, the popover running then done.
 mkdir -p "$work/dl-home"
 dl_downloads=$work/dl-downloads
@@ -747,7 +789,7 @@ print(count)' "$work/downloads-ring.ppm" $(( button_x - 14 )) $(( button_y - 14 
 (( accent >= 8 )) || fail "no progress ring round the downloads button while it downloads ($accent pixels of the accent)"
 echo "ok   a download shows the toolbar's downloads button, a progress ring round it ($accent pixels), the download dropped into it"
 grep -q "^voyager: downloads popover open$" "$log" && grep -Eq "^voyager: download row slow.bin: [0-9.]+ [kM]?B of 2.0 MB — [0-9]+ (s|min) remaining$" "$log" && grep -qx "voyager: download row slow.bin: 2.0 MB — Done" "$log" || { cat "$log" >&2; fail "the popover does not list the download with its progress, then done"; }
-popover=$(pixel_of "$work/downloads-popover-done.ppm" $(( x0 + 400 )) $(( y0 + 20 )))
+popover=$(pixel_of "$work/downloads-popover-done.ppm" $(( x0 + page_w - 340 )) $(( y0 + 20 )))
 [[ $(lightness_of "$popover") == light ]] || fail "the popover is not shown under the button (found #$popover)"
 [[ $(stat -c %s "$dl_downloads/slow.bin") == 2097152 && ! -e "$dl_downloads/slow.bin.download" ]] || fail "the slow download is not whole in $dl_downloads"
 echo "ok   the popover lists the download with its progress, then 2.0 MB — Done; the file is whole"
@@ -766,7 +808,7 @@ write_runner "$work/voyager-dl-dark" download.html HOME="$work/dark-dl-home" XDG
 printf 'wait 7000\npointer %d %d\npress 272\nrelease 272\nwait 800\nshot %s\nclose\n' $button_x $button_y "$work/downloads-popover-dark.ppm" > "$work/dl-dark.script"
 run_scenario dl-dark "$work/dl-dark.script" "$work/voyager-dl-dark"
 grep -qx "voyager: download row voyager-note.txt: 44 B — Done" "$work/voyager.log" || { cat "$work/voyager.log" >&2; fail "the dark popover does not list the downloads done"; }
-popover=$(pixel_of "$work/downloads-popover-dark.ppm" $(( x0 + 400 )) $(( y0 + 20 )))
+popover=$(pixel_of "$work/downloads-popover-dark.ppm" $(( x0 + page_w - 340 )) $(( y0 + 20 )))
 [[ $(lightness_of "$popover") == dark ]] || fail "the popover is not dark on a dark desktop (found #$popover)"
 echo "ok   on a dark desktop the popover is dark (#$popover)"
 # 21: the chooser's places and path field.
@@ -777,7 +819,9 @@ echo "hello" > "$chooser_home/hello.txt"
 write_runner "$work/voyager-chooser" upload.html HOME="$chooser_home" XDG_STATE_HOME="$work/chooser-state"
 {
     printf 'wait 9000\npointer %d %d\npress 272\nrelease 272\nwait 2000\nshot %s\n' $(( x0 + 120 )) $(( y0 + 50 )) "$work/chooser-places.ppm"
-    printf 'pointer %d %d\npress 272\nrelease 272\nwait 800\n' $(( x0 + 76 )) $(( y0 + 201 ))
+    # (The chooser, 720 by 440, is in the page's middle; Downloads is its
+    # third place.)
+    printf 'pointer %d %d\npress 272\nrelease 272\nwait 800\n' $(( x0 + (page_w - 720) / 2 + 66 )) $(( y0 + (page_h - 440) / 2 + 121 ))
     printf 'type ~/Docu\nwait 300\ndown 15\nup 15\nwait 500\nshot %s\n' "$work/chooser-path.ppm"
     printf 'down 28\nup 28\nwait 800\ndown 108\nup 108\nwait 300\ndown 28\nup 28\nwait 3000\nclose\n'
 } > "$work/chooser.script"
@@ -804,7 +848,7 @@ field_of() { # LINE NAME: the number after NAME
 # 22: the wheel scrolls a long page on the scrolling thread: frames are
 # composed, nothing is painted again on the main thread, which hears of
 # the scroll (the title). Then a drag of the overlay scrollbar's thumb (at
-# the page's right edge, 740 pixels wide), Page Down twice and Down three
+# the page's right edge, 1220 pixels wide), Page Down twice and Down three
 # times: the page goes far down, and what is painted meanwhile
 # (MLX_TRACE_LAYER_PAINTS: each layer's recording and its rectangle) is
 # only what comes into view, below what had been painted, never again what
@@ -813,8 +857,8 @@ write_runner "$work/voyager-longpage" long.html MLX_TRACE_LAYER_PAINTS=1
 {
     printf 'wait 9000\npointer %d %d\n' $(( x0 + 400 )) $(( y0 + 300 ))
     for delta in 5120 5120 5120 5120 -5120 -5120; do printf 'scroll %d\nwait 300\n' $delta; done
-    printf 'wait 1500\npointer %d %d\nwait 300\npress 272\nwait 100\n' $(( x0 + 733 )) $(( y0 + 16 ))
-    for y in 56 96 136; do printf 'pointer %d %d\nwait 100\n' $(( x0 + 733 )) $(( y0 + y )); done
+    printf 'wait 1500\npointer %d %d\nwait 300\npress 272\nwait 100\n' $(( x0 + page_w - 7 )) $(( y0 + 16 ))
+    for y in 56 96 136; do printf 'pointer %d %d\nwait 100\n' $(( x0 + page_w - 7 )) $(( y0 + y )); done
     printf 'wait 200\nrelease 272\nwait 1000\n'
     printf 'down 109\nup 109\nwait 800\ndown 109\nup 109\nwait 2000\n'
     for _ in 1 2 3; do printf 'down 108\nup 108\nwait 500\n'; done
@@ -874,14 +918,76 @@ echo "ok   CSS animations of transform and opacity run on the compositor thread:
 # frame, a third of the rate, when the clock gave a tick only to those that
 # had asked before its sleep.)
 write_runner "$work/voyager-repaint" repaint.html
-printf 'wait 9000\nclose\n' > "$work/repaint.script"
+{ printf 'wait 9000\n'; ctrl 20; printf 'type voyager://gpu\nenter\nwait 4000\nshot %s\nclose\n' "$work/gpu.ppm"; } > "$work/repaint.script"
 run_scenario repaint "$work/repaint.script" "$work/voyager-repaint"
 log=$work/voyager.log
 raf=$(grep -o "^voyager: title raf:[0-9]*" "$log" | tail -3 | cut -d: -f3 | sort -n | tail -1)
 (( ${raf:-0} >= rate * 3 / 4 )) || { cat "$log" >&2; fail "a page repainting from script did not run near the display's rate (${raf:-no} frames a second, the display's $rate)"; }
-composed=$(grep "^voyager: compositor paints " "$log" | tail -3 | awk '{ print $NF }' | sort -n | tail -1)
+composed=$(sed '/^voyager: tab 2 opened/,$d' "$log" | grep "^voyager: compositor paints " | tail -3 | awk '{ print $NF }' | sort -n | tail -1)
 awk -v fps="$composed" -v rate="$rate" 'BEGIN { exit !(fps >= rate * 0.75) }' || { cat "$log" >&2; fail "the repainting page's frames were not composed near the display's rate ($composed frames a second, $raf animation frames)"; }
 echo "ok   a page repainting from script runs at the display's rate: $raf animation frames a second, $composed frames composed"
+# (Then voyager://gpu in a tab of its own: that page's frames, in full and
+# as rows of three seconds each, not voyager://gpu's own.)
+grep -q "^voyager: tab 2 text Page	file$" "$log" && grep -q "^voyager: tab 2 text Frames shown a second	[1-9][0-9.]*$" "$log" && grep -q "^voyager: tab 2 text Composing, a frame	[0-9.]* ms$" "$log" && grep -q "^voyager: tab 2 text When	Page	Shown a second	" "$log" && grep -q "^voyager: tab 2 text [0-9]* s ago	file	[1-9]" "$log" && ! grep -q "^voyager: tab 2 text [0-9]* s ago	gpu	" "$log" || { cat "$log" >&2; fail "voyager://gpu does not show the frames of the page that moved in the tab before"; }
+echo "ok   voyager://gpu, opened after it, shows what that page's frames cost, a row for every three seconds"
+# 23b2: a wheel over a page whose listener may prevent the scrolling. The
+# first step of the wheel's sequence is the page's to prevent; when the
+# page lets it pass, the steps that follow within a quarter of a second
+# scroll on the scrolling thread at once and the listener hears them
+# afterwards, no longer able to prevent them. A page that prevents hears
+# every step first, and nothing scrolls. (The title: steps heard, those
+# that could be prevented, the position.)
+for prevent in 0 1; do
+    # (With the page's scrolling tree, which is not yet the default:
+    # projects/webkit/PORT.md.)
+    write_runner "$work/voyager-wheel" "file://$repo_root/projects/voyager/tests/wheel.html?prevent=$prevent" MLX_SCROLLING=thread
+    {
+        printf 'wait 3000\npointer %d %d\n' "$(( page_x0 + 300 ))" "$(( page_y0 + 300 ))"
+        for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do printf 'scroll 2560\nwait 20\n'; done
+        printf 'wait 2000\nclose\n'
+    } > "$work/wheel.script"
+    run_scenario wheel "$work/wheel.script" "$work/voyager-wheel"
+    log=$work/voyager.log
+    wheel=$(grep -o "^voyager: title wheel:[0-9:]*" "$log" | tail -1 | cut -d: -f3-)
+    IFS=: read -r heard cancelable position <<< "${wheel:-0:0:0}"
+    if (( prevent )); then
+        (( heard >= 10 && cancelable == heard && position == 0 )) || { cat "$log" >&2; fail "a page that prevents the wheel did not hear every step first (heard $heard, to prevent $cancelable, scrolled to $position)"; }
+    else
+        (( heard >= 10 && cancelable >= 1 && cancelable * 2 <= heard && position >= 100 )) || { cat "$log" >&2; fail "the wheel's steps after one the page let pass still waited for the page (heard $heard, to prevent $cancelable, scrolled to $position)"; }
+    fi
+done
+echo "ok   a wheel over a listener that may prevent it: the first step is the page's and the rest scroll at once; a page that prevents hears every step first ($cancelable of $heard) and nothing scrolls"
+# 23b3: a display faster than the page's updates (MLX_REFRESH_RATE: 60
+# updates a second with every second tick, with every fourth), and a main
+# thread other tasks keep busy (busy.html): a tick that is not one of the
+# page's uses up no request of its, one that is and finds the main thread
+# busy is not the last, or no animation frame ever comes again.
+for display in 120 240; do
+    write_runner "$work/voyager-display" busy.html MLX_REFRESH_RATE=$display MLX_TRACE_COMPOSITOR=2
+    printf 'display 60\nwait 9000\nclose\n' > "$work/display.script"
+    run_scenario display "$work/display.script" "$work/voyager-display"
+    log=$work/voyager.log
+    seconds=$(grep -o "^voyager: title busy:[0-9]*" "$log" | cut -d: -f3 | tr '\n' ' ')
+    least=$(tr ' ' '\n' <<< "$seconds" | sed '/^$/d' | sort -n | to_end head -1)
+    (( $(wc -w <<< "$seconds") >= 3 && ${least:-0} >= 5 )) || { cat "$log" >&2; fail "the page stood still on a display of $display frames a second (animation frames in each second: ${seconds:-none})"; }
+    echo "ok   on a display of $display frames a second a page with a busy main thread keeps its animation frames (in each second: ${seconds% })"
+done
+# (The trace of the last, on a desktop that asks for the window's frames 60
+# times a second: WebCore's loop does not turn over a frame that already
+# waited when the last turn ended, or the page's next update replaces it
+# unseen; it does once the window drew, or had its turn twice and could not
+# (the first time it reads that the desktop asks): never longer, or a window
+# slower than its frames would leave the page standing.)
+read -r held all waited over <<< "$(awk '
+    /^chain .* compositor +frame: handed to the window/ { ready = $2 }
+    /^chain .* window +takes the frame/ { ready = 0; drawn = 1 }
+    /^chain .* loop turn ends/ { waits = ready && ready < $2 - 1; drawn = 0; held = 0 }
+    /^chain .* the window draws first/ { if (++held > most) most = held; all++ }
+    /^chain .* loop turn begins/ { if (waits) { times++; if (!drawn && held < 2) over++ } waits = 0; held = 0 }
+    END { print most + 0, all + 0, times + 0, over + 0 }' "$log")"
+(( held <= 2 && all >= 30 )) || { cat "$log" >&2; fail "the page's loop waited for the window $held times in a row (of $all)"; }
+(( waited >= 5 && over == 0 )) || { cat "$log" >&2; fail "the page's loop turned over a frame the window had not drawn $over times (of $waited)"; }
+echo "ok   a frame goes into the window before the page's next turn ($waited waited at a turn's end), and holds it up twice at most ($all times)"
 # 23c: an animation nobody can see rests (its frames change no pixel:
 # ten a second after a second and a half), and runs again while somebody
 # waits: a click.
@@ -894,6 +1000,41 @@ rested=$(awk '/^voyager: pointer press /{ exit } /^voyager: title raf:/{ split($
 woken=$(awk '/^voyager: pointer press /{ after = 1 } after && /^voyager: title raf:/{ split($0, part, ":"); if (part[3] + 0 > most) most = part[3] + 0 } END { print most + 0 }' "$log")
 (( woken > rested )) || { cat "$log" >&2; fail "the animation out of sight did not run faster after a click ($woken animation frames a second, $rested at rest)"; }
 echo "ok   an animation out of sight rests at $rested animation frames a second, and runs at $woken after a click"
+# 23d: a compositor that shows a window's buffers in place, as ours does on
+# the graphics card, keeps the shown one until the next frame (the test
+# host's `hold`): the window draws in two buffers in turn, and each has to
+# get what the frames in the other one changed. Forty squares become blue,
+# one a frame (steps.html), and all are seen: the frames copied into the
+# buffers by the processor, and with a Vulkan driver by the card.
+held_blue() { # NAME [ENV=VALUE]...: the pixels of the squares' blue in the last picture
+    local name=$1
+    shift
+    printf 'hold\ntitle steps done\nwait 2000\nshot %s\nclose\n' "$work/$name.ppm" > "$work/$name.script"
+    : > "$work/voyager.log"
+    write_runner "$work/voyager-$name" steps.html "$@"
+    "$work/test-host" "host-$name" "$work/us.xkb" "$work/$name.script" 1000x700 > "$work/$name-host.log" 2>&1 &
+    local host_pid=$!
+    for _ in $(seq 1 50); do [[ -S "$XDG_RUNTIME_DIR/host-$name" ]] && break; sleep 0.1; done
+    WAYLAND_DISPLAY="host-$name" timeout 60 "$work/voyager-$name" > /dev/null
+    wait "$host_pid" || { cat "$work/$name-host.log" >&2; fail "the test host failed ($name)"; }
+    grep -q "^voyager: title steps done$" "$work/voyager.log" || { cat "$work/voyager.log" >&2; fail "steps.html did not come to its end ($name)"; }
+    python3 -I -c 'import sys
+data = open(sys.argv[1], "rb").read()
+width, height = map(int, data.split(maxsplit=3)[1:3])
+pixels = data[-width * height * 3:]
+print(sum(pixels[k:k + 3] == b"\0\0\xff" for k in range(0, len(pixels), 3)))' "$work/$name.ppm"
+}
+squares=$(( 40 * 20 * 20 ))
+blue=$(held_blue steps MLX_COMPOSITING=cpu) || exit 1
+(( blue == squares )) || fail "a window of two buffers in turn does not show what every frame changed (blue $blue pixels, not $squares)"
+by="the processor"
+if [[ ${MLX_COMPOSITING:-} != cpu && ${MLX_COMPOSITING:-} != card && -n "$(ls /usr/share/vulkan/icd.d/*.json /etc/vulkan/icd.d/*.json 2> /dev/null)${VK_DRIVER_FILES:-}" ]]; then
+    blue=$(held_blue steps-card MLX_COMPOSITING=gpu MLX_COMPOSITOR_PRESENT=gpu MLX_TRACE_COMPOSITOR=1) || exit 1
+    grep -q "^presenter: import " "$work/voyager.log" || { cat "$work/voyager.log" >&2; fail "MLX_COMPOSITOR_PRESENT=gpu: no frame was copied into the window by the card"; }
+    (( blue == squares )) || fail "a window of two buffers in turn does not show what every frame changed, copied by the card (blue $blue pixels, not $squares)"
+    by="the processor and by the card"
+fi
+echo "ok   a window whose shown buffer is held shows what each of forty frames changed, copied by $by"
 # 24: WebGL on the frame clock (no Vulkan driver manifest: said, and skipped).
 if [[ -z "$(ls /usr/share/vulkan/icd.d/*.json /etc/vulkan/icd.d/*.json 2> /dev/null)" && -z "${VK_DRIVER_FILES:-}" ]]; then
     echo "skip WebGL: no Vulkan driver manifest (install mesa-vulkan-drivers for lavapipe)"
@@ -919,6 +1060,24 @@ else
     read -r tx ty tw th <<< "$triangle"
     [[ -n "$triangle" ]] && (( tx > cx && ty > cy && tx + tw < cx + cw && ty + th < cy + ch )) || fail "the screenshot has no triangle in the WebGL canvas (its red: ${triangle:-none})"
     echo "ok   WebGL draws a frame each animation frame, $drawn a second, composed ($composed frames a second): the canvas at $cx,$cy, the triangle in it"
+    # 24b: what a page draws with WebGL after its update (webgllate.html:
+    # red, then green, over and over) is not seen in that update's frame,
+    # which the compositor may still be painting: forty pictures of the
+    # screen, none with red.
+    write_runner "$work/voyager-webgllate" webgllate.html
+    {
+        echo "wait 6000"
+        for shot in {01..40}; do printf 'shot %s\nwait 70\n' "$work/webgllate-$shot.ppm"; done
+        echo "close"
+    } > "$work/webgllate.script"
+    run_scenario webgllate "$work/webgllate.script" "$work/voyager-webgllate"
+    log=$work/voyager.log
+    late=0
+    for shot in "$work"/webgllate-??.ppm; do [[ -z "$(box_of "$shot" ff0000)" ]] || late=$(( late + 1 )); done
+    [[ -n "$(box_of "$work/webgllate-40.ppm" 00bf00)" ]] || { cat "$log" >&2; fail "the screenshot has no canvas of webgllate.html (its green)"; }
+    (( late == 0 )) || { cat "$log" >&2; fail "what WebGL drew after the page's update was seen before the next one ($late of 40 pictures)"; }
+    rm -f "$work"/webgllate-??.ppm
+    echo "ok   what WebGL draws after an update of the page is not seen before the next one (40 pictures of a canvas drawn all the time)"
     # 25: on the GPU's compositor, BitmapTexturePool's textures outlive no
     # page: three more tabs of the animation page opened, then the first
     # (whose compositor asked for textures first) and two others closed;
@@ -953,6 +1112,17 @@ else
         fi
     fi
 fi
+# 25b: a page that changes beside a video that plays (beside.html): the
+# video's pictures make frames between an update of the page and that
+# update's own, which is to show all the update changed.
+write_runner "$work/voyager-beside" beside.html
+printf 'wait 14000\nshot %s\nclose\n' "$work/beside.ppm" > "$work/beside.script"
+run_scenario beside "$work/beside.script" "$work/voyager-beside"
+log=$work/voyager.log
+grep -qxF "voyager: title beside:done" "$log" || { cat "$log" >&2; fail "the page beside a video did not come to its end"; }
+[[ -n "$(box_of "$work/beside.ppm" 0000c0)" ]] || { cat "$log" >&2; fail "the page beside a video is not on the screen"; }
+[[ -z "$(box_of "$work/beside.ppm" c00000)$(box_of "$work/beside.ppm" a00000)" ]] || { cat "$log" >&2; fail "beside a video that plays the page kept old pixels ($(box_of "$work/beside.ppm" c00000), $(box_of "$work/beside.ppm" a00000))"; }
+echo "ok   beside a video that plays the page's changes are all shown"
 # 26: a video playing by itself (media.html: WebKit's test.mp4 of 6 s,
 # H.264 with a silent AAC track, through the port's media engine; no
 # sound server here, so the clock runs by the wall, and no GPU decoder
@@ -974,6 +1144,7 @@ printf 'wait 5000\nshot %s\nwait 2000\nshot %s\nwait 2000\nshot %s\nwait 2000\ns
 run_scenario media "$work/media.script" "$work/voyager-media"
 log=$work/voyager.log
 grep -q "^voyager: title media:playing" "$log" || { cat "$log" >&2; fail "the video did not start playing (no media:playing title)"; }
+grep -q "^voyager: title media:again" "$log" || { cat "$log" >&2; fail "a second player of the same file did not get it (no media:again title)"; }
 ended=$(grep -o "^voyager: title media:ended:[0-9]*" "$log" | tail -1 | cut -d: -f4)
 [[ -n "$ended" ]] && (( ended >= 5 && ended <= 7 )) || { cat "$log" >&2; fail "the video did not end at its 6 s (${ended:-no end})"; }
 playing_shot media || fail "the page was not green while the video played"
@@ -1144,7 +1315,9 @@ ended=$(grep -o "^voyager: title tone:ended:[0-9]*" "$log" | tail -1 | cut -d: -
 late=
 grep -q "^media: the sound server has not answered yet" "$log" && late=" (the video began before its stream was there: \"the sound server has not answered yet\" in Voyager's trace)"
 grep -q "^media: sound of 44100 Hz, 2 channels: a stream on MLX Audio$" "$log" || tone_failed "the video's sound is not a stream on MLX Audio (the trace's \"media: sound of\" line)$late"
-grep -q '^audio: .* plays "Voyager" to .* (44100 Hz, 2 channels)$' "$work/sound-bus.log" || tone_failed "the check's sound server did not get Voyager's stream"
+# (Not from the line's start: the bus and the sound server write one log, a
+# line of the one now and then in the middle of the other's.)
+grep -q ' plays "Voyager" to .* (44100 Hz, 2 channels)$' "$work/sound-bus.log" || tone_failed "the check's sound server did not get Voyager's stream"
 [[ -s "$work/voyager-mix.wav" ]] || tone_failed "the check's sound server wrote no mix"
 [[ -f tools/check_tone.py ]] || fail "tools/check_tone.py is missing: it measures the tone in the mix (tools/check_brix_audio.sh's helper)"
 heard=$(python3 -I tools/check_tone.py "$work/voyager-mix.wav" 440 4000 2>&1) || tone_failed "the mix does not have the video's tone, 440 Hz for 4 s$late: $heard"
@@ -1219,4 +1392,107 @@ grep -q "^voyager: title edit:top:a$" "$log" || { cat "$log" >&2; fail "Backspac
 grep -q "^voyager: title edit:bottom:cd$" "$log" || { cat "$log" >&2; fail "typing into the bottom (-webkit-body) text area did not reach it (no edit:bottom:cd title)"; }
 grep -q "^voyager: title edit:bottom:c$" "$log" || { cat "$log" >&2; fail "Backspace did not delete the bottom (-webkit-body) area's last character (no edit:bottom:c title)"; }
 echo "ok   typing into text areas of a generic family and of -webkit-body and a Backspace in each (the typing style's font-family)"
+# 28: what a page is told of its window and its screen (window.html says
+# it on the console at each moment of its load, and goes on to a second
+# page by itself). On the check's desktop the window opens 1440 x 900 with
+# the sidebar open: from the first script of the first page on (which is
+# loaded only when the window has its size) the page is 1220 x 860, the
+# window 1440 x 900 (outerWidth), the screen the output's and the part the
+# desktop leaves to windows (screen.width, availWidth), no narrow media
+# query holds, the pointer is a mouse; the second page and a new tab's
+# (Ctrl+T) are told the same, and none ever sees another size (no resize
+# event). On a desktop of 1024 x 768 the window is the size the desktop
+# leaves it and the sidebar starts folded (the page 972 wide, not 800). On
+# the test host alone (no output described: the screen is the window's
+# size) the window made 1300 x 800 is told to the page, kept in
+# voyager.conf, and the size Voyager starts with the next time (not the
+# size of a maximized window); a press is told its place in the window
+# (event.screenX), the sidebar open or folded. What is no address is refused before a window opens.
+facts_of() { grep -o "window-facts $2 $3 .*" "$1" | to_end head -1 | sed "s/^window-facts $2 $3 //"; }
+write_runner "$work/voyager-window" window.html
+{
+    echo "wait 9000"
+    ctrl 20
+    echo "type file://$repo_root/projects/voyager/tests/window.html?n=2"
+    echo "enter"; echo "wait 4000"
+    echo "close"
+} > "$work/window.script"
+run_scenario window "$work/window.script" "$work/voyager-window"
+log=$work/voyager.log
+grep -q "^voyager: first load at 1220x860 in a window of 1440x900$" "$log" || { cat "$log" >&2; fail "the first page was not loaded at the window's first size (1220x860 in 1440x900)"; }
+wanted="inner 1220x860 outer 1440x900 screen 1600x1000 free 1596x976 client 1220 narrow false device-narrow false hover true fine true touch 0"
+for moment in "0 head" "0 dom" "0 load" "0 later" "1 head" "1 load" "2 head" "2 later"; do
+    told=$(facts_of "$log" $moment)
+    [[ "$told" == "$wanted" ]] || { cat "$log" >&2; fail "the window's page ($moment) is told \"$told\", not \"$wanted\""; }
+done
+grep -q "window-facts [0-9] resize" "$log" && { cat "$log" >&2; fail "a page saw the window change its size while it opened"; }
+echo "ok   a page is told a desktop's window from its first script on: the page 1220x860, the window 1440x900, the screen 1600x1000 (1596x976 free), a mouse; the next page and a new tab the same"
+desktop=1024x768
+printf 'wait 5000\nclose\n' > "$work/window-small.script"
+run_scenario window-small "$work/window-small.script" "$work/voyager-window"
+desktop=1600x1000
+log=$work/voyager.log
+grep -q "^voyager: sidebar starts folded$" "$log" || { cat "$log" >&2; fail "on a desktop of 1024x768 the sidebar did not start folded"; }
+wanted="inner 972x704 outer 1020x744 screen 1024x768 free 1020x744 client 972 narrow false device-narrow false hover true fine true touch 0"
+for moment in "0 head" "0 later" "1 head"; do
+    told=$(facts_of "$log" $moment)
+    [[ "$told" == "$wanted" ]] || { cat "$log" >&2; fail "on a desktop of 1024x768 the page ($moment) is told \"$told\", not \"$wanted\""; }
+done
+echo "ok   on a desktop of 1024x768 the window is 1020x744 and the sidebar starts folded: the page 972 wide"
+# (On the host alone, with a configuration of its own: the kept size is
+# this part's.)
+mkdir -p "$work/window-config/mlx"
+echo "color-scheme = light" > "$work/window-config/mlx/appearance.conf"
+run_on_host() {
+    local name=$1 script=$2 runner=$3
+    : > "$work/voyager.log"
+    "$work/test-host" "host-$name" "$work/us.xkb" "$script" > "$work/$name-host.log" 2>&1 &
+    local host_pid=$!
+    for _ in $(seq 1 50); do [[ -S "$XDG_RUNTIME_DIR/host-$name" ]] && break; sleep 0.1; done
+    WAYLAND_DISPLAY="host-$name" XDG_CONFIG_HOME="$work/window-config" timeout 60 "$runner" > /dev/null 2>&1
+    wait "$host_pid" || { cat "$work/$name-host.log" >&2; fail "the test host failed ($name)"; }
+}
+printf 'wait 4000\nresize 1300 800\nwait 2000\nclose\n' > "$work/window-size.script"
+run_on_host window-size "$work/window-size.script" "$work/voyager-window"
+log=$work/voyager.log
+told=$(facts_of "$log" 0 head)
+[[ "$told" == "inner 1220x860 outer 1440x900 screen 1440x900 free 1440x900 "* ]] || { cat "$log" >&2; fail "on a host that describes no output the page is told \"$told\" (the screen is to be the window's size)"; }
+told=$(facts_of "$log" 1 resize)
+[[ "$told" == "inner 1080x760 outer 1300x800 screen 1300x800 free 1300x800 "* ]] || { cat "$log" >&2; fail "the window made 1300x800: the page is told \"$told\""; }
+grep -qx "window = 1300x800" "$work/window-config/mlx/voyager.conf" || fail "the window's size (1300x800) is not kept in voyager.conf"
+# A press is told where it is in the page and in the window, with the
+# sidebar open and once it is folded (Ctrl+Shift+B); and a window that is
+# maximized when it closes keeps the size it had before.
+printf 'wait 4000\npointer 400 300\npress 272\nrelease 272\nwait 500\ndown 29\ndown 42\ndown 48\nup 48\nup 42\nup 29\nwait 1500\npress 272\nrelease 272\nwait 500\nmaximize 1700 1000\nwait 1500\nclose\n' > "$work/window-press.script"
+run_on_host window-press "$work/window-press.script" "$work/voyager-window"
+log=$work/voyager.log
+for told in "at 180,260 on the screen 400,300" "at 352,260 on the screen 400,300"; do
+    grep -q "window-facts 1 press $told$" "$log" || { cat "$log" >&2; fail "a press is not told $told"; }
+done
+[[ $(facts_of "$log" 1 resize) != "" ]] && grep -q "window-facts 1 resize inner [0-9]*x960 outer 1700x1000 " "$log" || { cat "$log" >&2; fail "the maximized window (1700x1000) is not told to the page"; }
+grep -qx "window = 1300x800" "$work/window-config/mlx/voyager.conf" || fail "voyager.conf keeps the size of a maximized window: $(grep window "$work/window-config/mlx/voyager.conf")"
+echo "ok   a press is told its place in the window, the sidebar open or folded; a maximized window's size is not kept"
+printf 'wait 3000\nclose\n' > "$work/window-again.script"
+run_on_host window-again "$work/window-again.script" "$work/voyager-window"
+log=$work/voyager.log
+told=$(facts_of "$log" 0 head)
+[[ "$told" == "inner 1080x760 outer 1300x800 "* ]] || { cat "$log" >&2; fail "started again, the window is not the size it was last given: the page is told \"$told\""; }
+grep -q "window-facts [0-9] resize" "$log" && { cat "$log" >&2; fail "started again, the page saw the window change its size"; }
+echo "ok   the size the window was given (1300x800) is told to the page, kept in voyager.conf, and the window's the next time"
+refused=$("$voyager" "http://[" 2>&1)
+[[ $? -eq 2 && "$refused" == *"voyager: http://[ is no URL"* ]] || fail "what is no address was not refused before a window opened: $refused"
+echo "ok   what is no address is refused before a window opens"
+# 29: what a page is told of the browser (features.html says it on the
+# console once it is loaded): a desktop's answers, the interfaces WebKit's
+# own browsers switch on (MlxChromeClient::configure), and of two pictures
+# with loading=lazy the one in the window is there, the one twenty screens
+# below it not fetched.
+write_runner "$work/voyager-features" features.html
+printf 'wait 6000\nclose\n' > "$work/features.script"
+run_scenario features "$work/features.script" "$work/voyager-features"
+log=$work/voyager.log
+told=$(grep -o "browser-facts .*" "$log" | to_end head -1)
+wanted="browser-facts platform=Linux_x86_64 vendor=AppleComputerInc userAgentData=undefined touchPoints=0 touchEvents=false orientation=undefined language=true cookies=true visualViewport=true sendBeacon=function userActivation=false permissions=function compression=function indexedDB=object mediaSource=true h264=probably webp=1 lazy-near=1 lazy-far=waits"
+[[ "$told" == "$wanted" ]] || { cat "$log" >&2; fail "a page is told \"$told\", not \"$wanted\""; }
+echo "ok   a page is told a desktop browser: no touch, visualViewport, sendBeacon, permissions, H.264 through a media source, WebP; a picture with loading=lazy far below is not fetched"
 echo "check_voyager.sh: all checks passed"

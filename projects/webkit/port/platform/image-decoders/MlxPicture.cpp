@@ -151,11 +151,11 @@ static Vector<MlxPicture*>& keptPictures()
     return pictures;
 }
 
-MlxPicture::MlxPicture(const IntSize& size, bool opaque, bool partial, bool again)
+MlxPicture::MlxPicture(const IntSize& size, bool opaque, bool partial)
     : m_size(size)
     , m_info(SkImageInfo::Make(size.width(), size.height(), kBGRA_8888_SkColorType, opaque && !partial ? kOpaque_SkAlphaType : kPremul_SkAlphaType, SkColorSpace::MakeSRGB()))
     , m_partial(partial)
-    , m_again(again)
+    , m_again(true)
 {
     // (A page painted dark asks for pictures' pixels by itself.)
     static std::once_flag once;
@@ -193,6 +193,7 @@ size_t MlxPicture::keptBytes()
 void MlxPicture::letGoUnused()
 {
     giveBack(true);
+    MlxAnimation::giveBack(true);
 }
 
 // The rounds go on while there are pixels to give back, on a thread of
@@ -207,9 +208,10 @@ void MlxPicture::giveBackLater()
         round = new Function<void()>([] {
             ++s_round;
             giveBack(false);
+            MlxAnimation::giveBack(false);
             Locker locker { s_keptLock };
             s_roundsRun = false;
-            if (!keptPictures().isEmpty())
+            if (!keptPictures().isEmpty() || MlxAnimation::someAreOpen())
                 giveBackLater();
         });
     }
@@ -294,32 +296,41 @@ unsigned MlxPicture::shiftForDrawing(const IntSize& size, const FloatSize& drawn
     return shift;
 }
 
+SkBitmap MlxPicture::decoded(SkImageInfo info, NOESCAPE const Function<size_t(void*, size_t)>& decode)
+{
+    size_t stride = info.minRowBytes();
+    size_t size = info.computeByteSize(stride);
+    if (SkImageInfo::ByteSizeOverflowed(size))
+        return { };
+    void* pixels;
+    if (!tryFastMalloc(size).getValue(pixels))
+        return { };
+    size_t height = info.height();
+    size_t rows = std::min(decode(pixels, stride), height);
+    if (rows < height) {
+        // (What is not there of a damaged picture, or not yet, shows what
+        // is behind it.)
+        memset(static_cast<uint8_t*>(pixels) + rows * stride, 0, (height - rows) * stride);
+        info = info.makeAlphaType(kPremul_SkAlphaType);
+    } else if (!info.isOpaque() && mlxweb_image_is_opaque(pixels, stride, info.width(), height))
+        info = info.makeAlphaType(kOpaque_SkAlphaType);
+    SkBitmap bitmap;
+    bitmap.installPixels(info, pixels, stride, [](void* pixels, void*) { fastFree(pixels); }, nullptr);
+    bitmap.setImmutable();
+    return bitmap;
+}
+
 SkBitmap MlxPicture::bitmap()
 {
     Locker locker { m_lock };
     m_used.store(s_round.load(std::memory_order_relaxed), std::memory_order_relaxed);
     if (m_bitmap.getPixels())
         return m_bitmap;
-    size_t stride = m_info.minRowBytes();
-    size_t size = m_info.computeByteSize(stride);
-    if (SkImageInfo::ByteSizeOverflowed(size))
+    m_bitmap = make(m_info);
+    if (!m_bitmap.getPixels())
         return { };
-    void* pixels;
-    if (!tryFastMalloc(size).getValue(pixels))
-        return { };
-    size_t height = m_info.height();
-    size_t rows = std::min(decode(pixels, stride), height);
-    if (rows < height) {
-        // (What is not there of a damaged picture, or not yet, shows what
-        // is behind it.)
-        memset(static_cast<uint8_t*>(pixels) + rows * stride, 0, (height - rows) * stride);
-        m_info = m_info.makeAlphaType(kPremul_SkAlphaType);
-    } else if (!m_known && !m_info.isOpaque() && mlxweb_image_is_opaque(pixels, stride, m_info.width(), height))
-        m_info = m_info.makeAlphaType(kOpaque_SkAlphaType);
-    m_known = true;
-    m_bitmap.installPixels(m_info, pixels, stride, [](void* pixels, void*) { fastFree(pixels); }, nullptr);
-    m_bitmap.setImmutable();
-    if (m_again.load() && size >= leastKept) {
+    m_info = m_bitmap.info();
+    if (size_t size = m_info.computeMinByteSize(); m_again.load() && size >= leastKept) {
         Locker keptLocker { s_keptLock };
         if (!std::exchange(m_isKept, true)) {
             keptPictures().append(this);
@@ -407,7 +418,7 @@ Ref<MlxFilePicture> MlxFilePicture::create(uint32_t format, Ref<const SharedBuff
 }
 
 MlxFilePicture::MlxFilePicture(uint32_t format, Ref<const SharedBuffer>&& data, const IntSize& size, unsigned shift, bool opaque, bool partial)
-    : MlxPicture(reducedSize(size, shift), opaque, partial, true)
+    : MlxPicture(reducedSize(size, shift), opaque, partial)
     , m_format(format)
     , m_data(WTF::move(data))
     , m_size(size)
@@ -422,26 +433,65 @@ RefPtr<MlxPicture> MlxFilePicture::reduced(unsigned shift)
     return create(m_format, m_data.copyRef(), m_size, shift, m_isOpaqueFile, m_isPartialFile);
 }
 
-size_t MlxFilePicture::decode(void* pixels, size_t stride)
+SkBitmap MlxFilePicture::make(const SkImageInfo& info)
 {
-    auto bytes = m_data->span();
-    return mlxweb_image_words(m_format, bytes.data(), bytes.size(), m_isPartialFile, pixels, stride, m_size.width(), m_size.height(), m_shift);
+    return decoded(info, [&](void* pixels, size_t stride) -> size_t {
+        auto bytes = m_data->span();
+        return mlxweb_image_words(m_format, bytes.data(), bytes.size(), m_isPartialFile, pixels, stride, m_size.width(), m_size.height(), m_shift);
+    });
 }
 
 // ---------------------------------------------------------------------------
 // Animations
 
-RefPtr<MlxAnimation> MlxAnimation::open(Ref<const SharedBuffer>&& data, const IntSize& size)
+// (What they are played in: a page's worth of them that move at once.)
+static constexpr size_t mostPlayed = 48 * MB;
+// (Five minutes.)
+static constexpr unsigned roundsToEnd = 150;
+
+static Lock openLock;
+static std::atomic<unsigned> openCount;
+
+static HashMap<const SharedBuffer*, Ref<MlxAnimation>>& openAnimations() WTF_REQUIRES_LOCK(openLock)
 {
-    auto bytes = data->span();
-    auto handle = mlxweb_animation_open(bytes.data(), bytes.size());
-    if (!handle)
-        return nullptr;
-    return adoptRef(*new MlxAnimation(handle, WTF::move(data), size));
+    static NeverDestroyed<HashMap<const SharedBuffer*, Ref<MlxAnimation>>> animations;
+    return animations;
 }
 
-MlxAnimation::MlxAnimation(uintptr_t handle, Ref<const SharedBuffer>&& data, const IntSize& size)
-    : m_data(WTF::move(data))
+RefPtr<MlxAnimation> MlxAnimation::of(uint32_t format, Ref<const SharedBuffer>&& data, const IntSize& size)
+{
+    {
+        Locker locker { openLock };
+        if (auto open = openAnimations().find(data.ptr()); open != openAnimations().end()) {
+            Ref animation = open->value;
+            if (animation->m_format == format && animation->m_size == size)
+                return animation;
+            return nullptr;
+        }
+    }
+    auto bytes = data->span();
+    auto handle = mlxweb_animation_open(format, bytes.data(), bytes.size());
+    if (!handle)
+        return nullptr;
+    auto frames = mlxweb_animation_frames(handle);
+    if (!frames || (format == MLXWEB_IMAGE_GIF && frames == 1)) {
+        mlxweb_animation_close(handle);
+        return nullptr;
+    }
+    Ref animation = adoptRef(*new MlxAnimation(format, handle, WTF::move(data), size));
+    {
+        Locker locker { openLock };
+        openAnimations().set(animation->m_data.ptr(), animation.copyRef());
+        openCount = openAnimations().size();
+    }
+    Locker locker { MlxPicture::s_keptLock };
+    MlxPicture::giveBackLater();
+    return animation;
+}
+
+MlxAnimation::MlxAnimation(uint32_t format, uintptr_t handle, Ref<const SharedBuffer>&& data, const IntSize& size)
+    : m_format(format)
+    , m_data(WTF::move(data))
     , m_size(size)
     , m_frameCount(mlxweb_animation_frames(handle))
     , m_loops(mlxweb_animation_loops(handle))
@@ -454,42 +504,135 @@ MlxAnimation::~MlxAnimation()
     mlxweb_animation_close(m_handle);
 }
 
+bool MlxAnimation::someAreOpen()
+{
+    return openCount;
+}
+
+size_t MlxAnimation::playedBytes()
+{
+    Locker locker { openLock };
+    size_t sum = 0;
+    for (auto& animation : openAnimations().values())
+        sum += animation->bytes();
+    return sum;
+}
+
+void MlxAnimation::giveBack(bool allUnused)
+{
+    // (What goes is destroyed when no lock is held.)
+    Vector<Ref<MlxAnimation>> gone;
+    Vector<std::pair<unsigned, Ref<MlxAnimation>>> resting;
+    size_t sum = 0;
+    {
+        Locker locker { openLock };
+        auto now = MlxPicture::s_round.load();
+        openAnimations().removeIf([&](auto& each) {
+            // (Nobody can come to have either any more: a file's next
+            // decoder has the file.)
+            if (each.value->hasOneRef() && each.value->m_data->hasOneRef()) {
+                gone.append(each.value.copyRef());
+                return true;
+            }
+            if (auto bytes = each.value->bytes()) {
+                auto used = each.value->m_used.load();
+                sum += bytes;
+                resting.append({ now > used ? now - used : 0, each.value.copyRef() });
+            }
+            return false;
+        });
+        openCount = openAnimations().size();
+    }
+    std::sort(resting.begin(), resting.end(), [](auto& one, auto& other) { return one.first > other.first; });
+    // (The longest unused first; of all of them the last frames first.)
+    for (unsigned pictures : { 1, 0 }) {
+        for (auto& [rounds, animation] : resting) {
+            if (rounds < (pictures ? roundsAtMost : roundsToEnd) && (rounds < roundsOverBound || (!allUnused && sum <= mostPlayed)))
+                break;
+            std::array<Frame, 2> last;
+            // (One that is asked for a frame now is used.)
+            if (animation->m_pictures.load() <= pictures || !animation->m_lock.tryLock())
+                continue;
+            Locker locker { AdoptLock, animation->m_lock };
+            sum -= animation->bytes();
+            std::swap(last, animation->m_last);
+            if (!pictures)
+                mlxweb_animation_rest(animation->m_handle);
+            animation->m_pictures = pictures;
+            sum += animation->bytes();
+        }
+    }
+}
+
 Seconds MlxAnimation::duration(size_t index) const
 {
     return Seconds::fromMilliseconds(mlxweb_animation_duration(m_handle, index));
 }
 
-bool MlxAnimation::frame(size_t index, void* pixels, size_t stride)
+void MlxAnimation::promise(const MlxPicture& picture, size_t index)
 {
-    size_t rowBytes = static_cast<size_t>(m_size.width()) * 4;
-    size_t rows = m_size.height();
-    Locker locker { m_lock };
-    if (!index && !m_first.isEmpty()) {
-        auto* from = m_first.span().data();
-        for (size_t row = 0; row < rows; ++row)
-            memcpy(static_cast<uint8_t*>(pixels) + row * stride, from + row * rowBytes, rowBytes);
-        m_first.clear();
-        return true;
-    }
-    if (index && !m_begun && m_first.tryReserveCapacity(rowBytes * rows)) {
-        m_first.grow(rowBytes * rows);
-        if (!mlxweb_animation_frame(m_handle, 0, m_first.mutableSpan().data(), rowBytes))
-            m_first.clear();
-    }
-    m_begun = true;
-    return mlxweb_animation_frame(m_handle, index, pixels, stride);
+    Locker locker { m_promiseLock };
+    m_promisedTo = &picture;
+    m_promised = index;
 }
 
-MlxFramePicture::MlxFramePicture(Ref<MlxAnimation>&& animation, size_t index)
-    : MlxPicture(animation->size(), false, false, false)
+void MlxAnimation::release(const MlxPicture& picture)
+{
+    Locker locker { m_promiseLock };
+    if (m_promisedTo == &picture)
+        m_promisedTo = nullptr;
+}
+
+SkBitmap MlxAnimation::decodedFrame(size_t index, const SkImageInfo& info)
+{
+    for (auto& frame : m_last) {
+        if (frame.index == index && frame.bitmap.getPixels())
+            return frame.bitmap;
+    }
+    auto bitmap = MlxPicture::decoded(info, [&](void* pixels, size_t stride) -> size_t {
+        return mlxweb_animation_frame(m_handle, index, pixels, stride) ? m_size.height() : 0;
+    });
+    m_last[0] = std::exchange(m_last[1], { index, bitmap });
+    return bitmap;
+}
+
+SkBitmap MlxAnimation::frame(size_t index, const SkImageInfo& info)
+{
+    Locker locker { m_lock };
+    m_used.store(MlxPicture::s_round.load(std::memory_order_relaxed));
+    m_pictures = 3;
+    std::optional<size_t> promised;
+    {
+        // (Once: the picture that comes for it after two more frames has it
+        // decoded again.)
+        Locker promiseLocker { m_promiseLock };
+        if (std::exchange(m_promisedTo, nullptr) && m_promised != index)
+            promised = m_promised;
+    }
+    if (promised)
+        decodedFrame(*promised, info);
+    return decodedFrame(index, info);
+}
+
+MlxFramePicture::MlxFramePicture(Ref<MlxAnimation>&& animation, size_t index, bool ahead)
+    : MlxPicture(animation->size(), false, false)
     , m_animation(WTF::move(animation))
     , m_index(index)
 {
+    if (!ahead)
+        m_animation->promise(*this, m_index);
 }
 
-size_t MlxFramePicture::decode(void* pixels, size_t stride)
+MlxFramePicture::~MlxFramePicture()
 {
-    return m_animation->frame(m_index, pixels, stride) ? m_animation->size().height() : 0;
+    m_animation->release(*this);
+}
+
+SkBitmap MlxFramePicture::make(const SkImageInfo& info)
+{
+    auto bitmap = m_animation->frame(m_index, info);
+    m_animation->release(*this);
+    return bitmap;
 }
 
 } // namespace WebCore

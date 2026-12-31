@@ -4,6 +4,8 @@
 #   tests/347_base64_runtime.mlx        std.base64 (RFC 4648 section 10)
 #   tests/348_md5_blake2_runtime.mlx    std.md5 (RFC 1321 A.5) and
 #                                       std.blake2 (RFC 7693, the KAT)
+#   tests/1042_md5_blake2_paths_runtime.mlx  both in the processor's
+#                                       words and in Mlx, the same
 #   tests/349_sha2_runtime.mlx          std.sha2's SHA-224 and SHA-384
 #                                       (FIPS 180-4's examples)
 #   tests/350_math_helpers_runtime.mlx  std.math's min, max, clamp,
@@ -79,6 +81,8 @@
 #   tests/366_jpeg_decode_runtime.mlx   std.jpeg's decoder: sampling,
 #                                       progressive, grey, CMYK, restarts,
 #                                       EXIF orientation, damage
+#   tests/1043_jpeg_video_rows_runtime.mlx  std.jpeg's encodeFrame: the rows
+#                                       by tasks, the bytes of encode()
 #   tests/661_jpeg_saved_markers_runtime.mlx  std.jpeg: 100000 saved
 #                                       APP1 markers kept in order, quickly
 #   tests/416_mp4_demux_runtime.mlx     std.mp4: plain and fragmented MP4 files,
@@ -144,6 +148,9 @@
 #                                       alpha, animation (demuxer), rows
 #                                       done incrementally, damage; the
 #                                       encoder's round trip
+#   tests/368_gif_decode_runtime.mlx    std.gif: frames in every order,
+#                                       against a plain compositor; damage;
+#                                       files still coming
 #   tests/370_http_headers_runtime.mlx  std.http.headers (libsoup's header
 #                                       lists, q-values and parameters)
 #   tests/371_http_protocol_runtime.mlx
@@ -478,8 +485,9 @@
 #                                       pinned for the card copied for the
 #                                       child, the parent's kept
 #   tests/651_kernel_linux_getrandom_length_runtime.mlx
-#                                       brixOS's Linux getrandom: at most
-#                                       32 MiB - 1 bytes a call
+#                                       brixOS's random_fill and Linux
+#                                       getrandom: at most 4096 and 65536
+#                                       bytes a call
 #   tests/652_kernel_vfs_attach_name_length_runtime.mlx
 #                                       brixOS's tree: a disk's name longer
 #                                       than an entry holds refused
@@ -642,8 +650,47 @@
 #                                       last value, cancel, attended
 #                                       across a close, never run by
 #                                       the loop
+#   tests/1000_fs_tree_steps_runtime.mlx  std.fs's trees in steps: a copy,
+#                                       a move and a removal counted and
+#                                       ended in the middle
+#   tests/1001_file_jobs_runtime.mlx    the desktop's file work beside a
+#                                       loop: requests in their order,
+#                                       stopped, closed on, the trash
+#   tests/1002_filemanager_visible_range_runtime.mlx  the file manager
+#                                       draws from the first visible item
+#   tests/1004_folder_reading_runtime.mlx  a folder read by a task, in
+#                                       parts or whole
+#   tests/1003_thumbs_task_runtime.mlx  the desktop's thumbnails made by
+#                                       a task: the cache, the marks,
+#                                       the bound, a changed folder
+#   tests/1030_codemap_parse_side_by_side_runtime.mlx
+#                                       tools/codemap/index.mlx: a tree's
+#                                       files parsed side by side, the
+#                                       index as if one after the other
+#   tests/1031_observatory_scene_bands_runtime.mlx
+#                                       projects/observatory/scene.mlx: the
+#                                       map drawn in bands of rows, the
+#                                       picture one thread draws
+#   tests/1032_observatory_disk_look_runtime.mlx
+#                                       projects/observatory/disk.mlx: the
+#                                       look at the files' times beside
+#                                       the window, the walk's answer
 #   tests/962_task_pool_storm_runtime.mlx  everything at once, and the
 #                                       process's end in it
+#   tests/1010_ipc_pending_runtime.mlx  a reply taken when it is there:
+#                                       the table of what is pending
+#   tests/1011_display_ask_runtime.mlx  the Display page's request to the
+#                                       compositor, not waited for
+#   tests/1012_terminal_moves_runtime.mlx  std.terminal's cells moved by
+#                                       blocks, as one at a time
+#   tests/1013_editor_lines_runtime.mlx  the desktop's editor: line starts
+#                                       kept at an edit, text moved by blocks
+#   tests/1014_lock_answers_runtime.mlx  the lock's question to the login
+#                                       service against a bus the test plays
+#   tests/1015_sound_recheck_runtime.mlx  the Sound page's word to the
+#                                       server at its due time, not before
+#   tests/1016_greeter_end_runtime.mlx  the greeter's Restart and Shut Down
+#                                       against a bus the test plays
 #   tests/963_task_deque_runtime.mlx    the pool's deque under thieves
 #   tests/964_task_one_processor_runtime.mlx  std.task on it: its park
 #   tests/965_task_outcomes_runtime.mlx  protocol from outside, what scopes
@@ -681,6 +728,18 @@
 #                                       variable replaced while pointed at
 #   tests/959_shared_heap_cache_runtime.mlx  std.shared.heap's cache of
 #                                       free blocks a thread
+#   tests/1040_flate_blocks_runtime.mlx  std.flate.blocks: deflate in
+#                                       independent blocks by tasks
+#   tests/1050_nebula_jobs_runtime.mlx  Nebula's files written and read
+#     by tasks beside the window (projects/nebula/app/jobs.mlx)
+#   tests/1052_nebula_file_actions_beside_runtime.mlx  Nebula's File menu
+#     while a file is written or read (Close, Quit, Save again, Cancel)
+#   tests/1053_nebula_save_while_painting_runtime.mlx  documents written
+#     by a task while edits drawn by chance go on: the file as at the order
+#   tests/1051_app_icons_beside_runtime.mlx  the launcher's icons made by
+#     a task, from the icon cache first (projects/desktop/shared/app_icons.mlx)
+#   tests/1041_png_save_tasks_runtime.mlx  std.png.saveFile of a picture
+#                                       filtered and compressed by tasks
 #   tests/387_hash_map_runtime.mlx      std.HashMap, std.AutoHashMap,
 #   tests/388_array_list_runtime.mlx    std.StringHashMap, std.ArrayList and
 #   tests/389_hash_set_runtime.mlx      std.AutoHashSet under the leak check
@@ -732,6 +791,21 @@
 #                                       what a change has the other
 #                                       processors drop, how they are told
 #                                       (kernel_memory)
+#   tests/937_kernel_frame_stocks_runtime.mlx
+#                                       brixOS's frames: each processor's
+#                                       stock, the list of batches, a
+#                                       hand's frames (kernel_memory)
+#   tests/938_kernel_space_claims_runtime.mlx
+#                                       the claim of a space and the
+#                                       processors' marks (kernel_memory)
+#   tests/939_kernel_quiet_faults_runtime.mlx
+#                                       the steps of a page fault made
+#                                       without the kernel's lock
+#                                       (kernel_memory)
+#   tests/940_kernel_fault_schedules_runtime.mlx
+#                                       such a fault against a call of
+#                                       the kernel's holder, schedule by
+#                                       schedule (kernel_memory)
 #   tests/901_kernel_sound_node_runtime.mlx
 #                                       brixOS's /devices/sound: a node an
 #                                       output, one writer, the record
@@ -768,6 +842,7 @@ run() {
 }
 run 347_base64_runtime "base64, base64url, base32, base32hex, base16 and hex"
 run 348_md5_blake2_runtime "MD5 and BLAKE2b, plain, keyed and in pieces"
+run 1042_md5_blake2_paths_runtime "MD5 and BLAKE2b in the processor's words and in Mlx: the same, whole and in pieces"
 run 349_sha2_runtime "SHA-224 and SHA-384 (and SHA-1, SHA-256, SHA-512)"
 run 350_math_helpers_runtime "min, max, clamp, absolute, sqrt and smoothstep"
 run 447_math_inverse_runtime "sign, lerp, fmod, hypot, atan, atan2, asin, acos, sinh, cosh, tanh and powr: signed zeros, infinities and NaN, values against the correctly rounded doubles, identities over sweeps, fmod against the integers' remainder"
@@ -800,8 +875,10 @@ run 691_png_icon_file_runtime "an icon read at a path another program names: onl
 run 662_png_text_inflate_limit_runtime "a zTXt text inflated only up to the chunk memory limit as libpng does: 7999000 bytes read quietly, 8001000 \"zTXt: truncated\""
 run 366_jpeg_decode_runtime "JPEG images (4:2:0, progressive 4:2:2, grey, CMYK, restarts) decoded as libjpeg decodes them; EXIF orientation; damage"
 run 841_image_words_runtime "PNG, JPEG and WebP: the size from a file's first bytes, premultiplied words whole and at 1/2, 1/4 and 1/8, a file cut short, an animation's frames one at a time"
+run 1043_jpeg_video_rows_runtime "JPEG video frames with their rows coded by tasks: the bytes of one thread, whole, a band, one row; no arena, no heap left"
 run 661_jpeg_saved_markers_runtime "100000 empty APP1 segments saved, all of them in order, in well under two seconds of processor time; the list afresh after a reset"
 run 367_webp_decode_runtime "WebP images (lossy, lossless, alpha, animated) decoded as libwebp decodes them; incremental rows; damage; encoding"
+run 368_gif_decode_runtime "GIF pictures and animations: every frame as a plain compositor makes it, in order, backwards and after a rest; files cut short and still coming; full tables, strings that hold themselves"
 run 930_webp_transform_ranges_runtime "VP8's inverse transforms against libwebp's plain ones on coefficients of every size a file can ask for"
 run 370_http_headers_runtime "HTTP header lists, q-values, parameters (RFC 5987) read and written as libsoup does"
 run 371_http_protocol_runtime "WebSocket keys, frames, masks and UTF-8; chunk sizes; public suffixes; MIME sniffing"
@@ -854,6 +931,12 @@ run 942_http_parameters_of_any_length_runtime "parameters longer than the room f
 run 383_mime_xml_text_runtime "media types by a file's extension and first bytes as GIO guesses; XML text escaped four ways and names checked as Name, NCName, QName, Nmtoken"
 run 384_crypto_mpi_rsa_runtime "integers of any size: hex, signed division both ways, powm, gcd, inverses, primes; RSA private keys: PKCS #1 and PSS signatures, OAEP and PKCS #1 encryption against Python's values, a key generated"
 run 385_flate_gzip_runtime "gzip files written and read in pieces, two members as one, a plain file as it is, trailing data left, damaged and truncated members refused"
+run 1040_flate_blocks_runtime "deflate in independent blocks by tasks: every length around a block's and a round's edges in each format read back whole, the joined check values right, one block or less as std.flate.compress, a stream in odd pieces as the buffer, the same bytes with one worker and with all"
+run 1041_png_save_tasks_runtime "a picture of more than a block written as a PNG by tasks, RGBA and RGB with a stride of its own, read back as it was; the same file with one worker"
+run 1050_nebula_jobs_runtime "Nebula's files written and read beside the window: a save writes the document as it was when asked, painted on meanwhile; a place that cannot be written and a cancelled save leave the file that was there; one file at a time, the same one asked twice written once; an autosave gives way; a broken and a missing file say what they said; the end waits for the file; no tile left; a thread that ended keeps no memory"
+run 1052_nebula_file_actions_beside_runtime "Nebula's File menu while a file is written or read: Save returns at once and writes the picture as it was, Close and Quit wait for the file and ask when it was painted on since, a file that cannot be written keeps its document, Save twice writes the newer, Cancel leaves the file; Open brings the document when it is read, a damaged file its dialog; a task's end is for the document and image it was asked for, not for one made since at its place; Save and Revert at once, Open and a save over the file: in the order asked"
+run 1053_nebula_save_while_painting_runtime "Nebula's documents made by chance and written by a task while edits drawn by chance go on (fills, strokes, undo and redo, layers added, removed, merged, rotated, the image rotated and cropped): the file is byte for byte the one written in place at the order, in OpenRaster, KRA and PNG; the document ends the same with and without; as many tiles in use"
+run 1051_app_icons_beside_runtime "the launcher's icons made beside the loop: none read when asked for, the pixels loadIcon gives, a letter kept where there is no picture; from the cache the second time, a changed file made anew, cache files cut short not believed, the newer of two askings wins, a pipe as an icon is not opened"
 run 931_inflate_copy_runtime "an inflater copied at every byte of its stream goes on as the stream itself does"
 run 932_deflate_tune_chain_runtime "deflate tuned to chains of 0 to 3 makes streams that inflate again; the bound of nearly 2^64 bytes goes round as zlib's"
 run 933_inflate_prime_runtime "bits given to an inflater before its input are not given back as the input's bytes"
@@ -974,6 +1057,7 @@ run 869_vulkan_threads_runtime "our Vulkan driver called by five threads at once
 run 870_vulkan_vertex_formats_runtime "every vertex format our Vulkan driver reports and a shader reads as floats, 32 of them, over the host card (and lavapipe): from its own offset and stride and with a stride of 0, held against the specification's conversion; what is reported is what is taken, for every format of Vulkan 1.0"
 run 871_vulkan_refusals_runtime "what our Vulkan driver does not do, it says: 54 ways a pipeline, an image, a view, a sampler, a layout, a pass and a command ask for what is not built, each an error with its reason and no handle, nothing left behind, the next picture right"
 run 872_vulkan_command_rooms_runtime "what one command of our Vulkan driver takes of its thread's arena of values, which ends the program at 1 MiB (compiler/libc/vulkan/dispatch.mlx): a thousand copies, barriers, cleared rectangles, descriptors, images of 4096 rows, sixteen pipelines in one call, a hundred secondary command buffers, command buffers in one submit and fences waited for, each under a quarter of it, the pictures right with what the compiler gives back overwritten"
+run 886_vulkan_figures_runtime "what our Vulkan driver counts of its own work for a program's line of its frames, over the host card: a submit and its words when the card takes them, draws, passes and copies with their bytes as they are recorded, a command buffer never given counted as that, three frames three times one, a reading into less room"
 run 939_vulkan_long_command_buffers_runtime "command buffers of any length on our Vulkan driver, over the host card (and lavapipe): 9000 draws in one render pass, each with other state, in the primary and in a secondary, copies of 4096 rows sixteen times, sets bound 40000 times; given to the kernel in parts, every pixel right, and a draw whose state is as it was takes three words"
 run 875_shader_modules_runtime "our Vulkan driver's shader compiler on what ANGLE gives a driver: 212 SPIR-V modules (ANGLE's own, those of WebKit's test pages of canvas, compositing and WebGL, and of two pages of GLSL ES written for it), each compiled with a layout, run on the model of the card with made-up vertices, quads, blocks and textures, its 150000 numbers held against an interpreter of the SPIR-V; a compiler that subtracted for adding is caught"
 run 945_vulkan_numbers_of_any_size_runtime "our Vulkan driver given sizes, offsets and counts at the ends of 31, 32, 63 and 64 bits: refused with an error, the program goes on and the next picture is right"
@@ -1017,7 +1101,7 @@ run 641_kernel_linux_rlimit_runtime "brixOS's Linux getrlimit and prlimit64 (lin
 run 642_kernel_linux_madvise_range_runtime "brixOS's Linux mprotect and madvise (linux/system.mlx, System.memoryRangeError), built for the host: a start off a page EINVAL, ranges in the user's half to its end 0, ranges past the user's end, above it or wrapping ENOMEM"
 run 643_kernel_linux_utimensat_runtime "brixOS's Linux utimensat (linux/filecalls.mlx, FileCalls.timesKind), built for the host: NULL and UTIME_NOW (with UTIME_OMIT) now, any time of the caller's choosing given (the owner's alone), both UTIME_OMIT nothing, a tv_nsec of 10^9 or more EINVAL"
 run 650_kernel_branch_pinned_page_runtime "brixOS's process_branch (memory.mlx, Space.copiedAtBranch, the rule of shareTable), built for the host: a writable page held by more than the process (pinned for the card by gpu_memory_of) copied for the child and kept writable in the parent; one held by the process alone, read-only or copy-on-write pages shared as before"
-run 651_kernel_linux_getrandom_length_runtime "brixOS's Linux getrandom (linux/system.mlx, System.randomLength), built for the host: up to 33554431 bytes all of what is asked, above it (32 MiB, 1 GiB, all ones) 33554431, as Linux gives a call"
+run 651_kernel_linux_getrandom_length_runtime "how much one call of brixOS's generator gives (random.mlx), built for the host: random_fill all of what is asked up to 4096 bytes and 4096 above, the Linux layer's getrandom the same with 65536, so that no call holds the kernel for long"
 run 652_kernel_vfs_attach_name_length_runtime "brixOS's tree (vfs.mlx, Vfs.attach), built for the host: names of 1, 10 and 59 bytes attached as entries, names of 0, 60, 100 and 255 bytes (ext2's and brixfs's lengths from the disk) refused with nothing written past the 64-byte entry"
 run 653_kernel_usb_mouse_descriptor_bounds_runtime "brixOS's USB mouse (hidmouse.mlx), built for the host: an ordinary mouse's descriptor read; constant fields whose size times count would wrap the report's fill to 2^64 - 8, 2^20 data fields of a bit, a field of 65 bits and a count of 4097 refused; x and y after 8000 bits of padding taken; the most padding a descriptor can say puts them far behind without a wrap, and a report is passed over there"
 run 654_kernel_ext2_file_size_bound_runtime "brixOS's ext2 (projects/brix/ext2.mlx, Ext2.sizeFits, which Ext2Volume.stub applies), built for the host: sizes up to 12 + per + per^2 + per^3 blocks fit and one byte more does not, for blocks of 1, 2 and 4 KiB; an i_size_high of 0xFFFFFFFF and 2^64-1 do not; a 4 GiB file in 1 KiB blocks does"
@@ -1100,6 +1184,21 @@ run 996_work_beside_close_runtime "work beside a loop ended from outside: a slee
 run 997_work_beside_wake_runtime "the wake of work beside a loop: works that spawned nothing have no thread and no descriptor; forty thousand posts while the loop is busy are one wake, every value in order; few wakes beside the values when the loop takes meanwhile; nothing posted, not ready; two loops' works apart, one closed and the other's work as it is; the handle waited on beside a pipe"
 run 998_work_beside_use_runtime "what a window does with its slow work, in both shapes the interface could have had: a directory of some nine hundred names read by a task in parts of 64 and a picture decoded at once, taken by the loop from places; gone on to another directory twenty times before the first was read, the second alone shown; what is no picture and no directory as failures; closed half read; the same reading with completion calls"
 run 999_work_beside_edges_runtime "work beside a loop at its edges: the end of a work taken once and after its last value, two thousand times against the task; a cancelled place ends what it holds at once, a thousand works replaced while they post leave nothing; works closed by their own close attended still when spawned on again (waited, posted); work begun from another's delivery fifty deep; a failure after posts; with every thread of the pool asleep the next work is not run by the spawning call and is delivered when one comes back"
+run 1000_fs_tree_steps_runtime "std.fs's trees in steps: a tree with a file of 9 MiB, a link and folders in folders copied step by step is what copyTree makes, files and bytes counted, the large file in several steps; ended in the middle of a file or between two, nothing at the target and the source whole; a copy into its own source through a link or with .. in the path not begun; a move on one file system done at once, to another one copied and only then removed; a removal counted, ended early"
+run 1001_file_jobs_runtime "the desktop's file work beside a loop (projects/desktop/shared/transfers.mlx): a tree copied by a task with its progress, second names, two requests in their order, one stopped in its first path and one after it, works closed during a copy, a move, failures counted, the trash"
+run 1002_filemanager_visible_range_runtime "the file manager's visible range from the scroll position: the items a drawing begins and ends with are the ones a walk over all 16,384 finds, grid and list, at every scroll position near the top and the end"
+run 1003_thumbs_task_runtime "the desktop's thumbnails beside a loop (projects/desktop/shared/thumbs.mlx): a picture made by a task and read back from the cache, no picture and a 400-megapixel header marked and not decoded, a batch of twelve ended by a changed folder, a picture replaced while the task reads it and a file that became a picture after its mark asked for again, the works closed on a batch"
+run 1004_folder_reading_runtime "a folder read beside a loop (projects/filemanager-shared/reading.mlx): 3,000 files, a folder, a program and two links read whole in one part and as they come with the first 256 first, a path that is no folder said so, asked again only the newest reading taken, the works closed during a reading"
+run 1010_ipc_pending_runtime "a call whose reply is taken when it is there (std.ipc.pending, std.ipc's expect, take and overdue): the table alone with the time handed in (found by its serial once, overdue in the order of the times, an asker gone takes its calls, a purpose asked again, a full table, a call put back); over a channel: three calls sent and none waited for, the answers in the service's order each with its purpose and asker, a signal between them handed over, a reply to a serial never asked passed over, the answer for an asker that went passed over, nothing there answered at once, a call never answered overdue after its patience and not before, the service gone"
+run 1011_display_ask_runtime "the settings program's Display page asks the compositor for a mode without waiting (display.mlx's begin and step against compositor/mode_change.mlx's listener): begin back at once with the request sent, nothing came while the compositor is at it, the answer when it gives one (set; not set with its reason), one request at a time, a silent compositor ended by the clock and one that went at once"
+run 1012_terminal_moves_runtime "std.terminal's cells moved by blocks, against a screen the test keeps a cell at a time, at chance: lines scrolled up and down in a scroll region, lines and characters put in and taken out by one and by many, on rows shorter and longer than the blocks a copy moves; every cell after every step, and the history the lines leave into, read back through the view once its ring has wrapped"
+run 1013_editor_lines_runtime "the desktop's editor keeps its line starts up to date at an edit and moves its text by blocks, against a text kept a byte at a time and the lines a reading of the whole text finds, at chance: selections of every size replaced, deleted and typed over, new lines, tabs, backspaces, undo and redo, more lines than the table holds, a text that does not fit"
+run 1014_lock_answers_runtime "the lock's question to the login service, taken when it is there (lock/login.mlx's begin and step), against a bus the test plays: the owner named by the bus, the Unlock to it, true allows and false denies, the password in no buffer once it went; true with the serials to come before anything was asked, before the owner is named and after, from another connection, and the owner named by somebody else, passed over; the service's true to the attempt before (answered twice, answered after five seconds of silence) not the next attempt's; errors, a name that is no connection's, the bus gone in the middle; a second password while one is checked wiped unsent"
+run 1015_sound_recheck_runtime "control's Sound page tells the server to ask the bus again a fifth of a second after a permission was switched, by a due time and not a sleep: not said before its time however often the tick looks, said once it has come, waited out and said by a window that closes meanwhile, nothing waited for when nothing is owed"
+run 1016_greeter_end_runtime "the greeter's Restart and Shut Down, taken when they are there (greeter/login.mlx's beginEnd and step), against a bus the test plays: the call out at once and nothing waited for, true accepted, false and AccessDenied refused, another error and no boolean no answer, each given once; beside a login and the accounts each answer what it answers in either order; no answer in ten seconds ended by the clock and its late yes nobody's; the bus gone"
+run 1030_codemap_parse_side_by_side_runtime "the code index of a tree whose 97 files are read and parsed side by side is the index of the same files read one after the other: numbers in the walk's order, tokens, nodes, declarations and uses; a file of 2.6 MB; a file known before; a folder of five"
+run 1031_observatory_scene_bands_runtime "Observatory's map drawn on the processor in bands of rows, several at a time, is word for word the picture one thread draws: spheres, glows and lines at chance, a short last band, a view cut by the picture's edge, a small one, an empty one, the background as a tile; nothing outside the view written"
+run 1032_observatory_disk_look_runtime "Observatory's look at the disk beside its window (the newest time of 200 files and their folders, how many are there) answers what the walk on the calling thread answers: nothing to wait on before the first look, no second look while one is under way, a file written later, one taken away, a folder's time alone; a look forgotten answers nothing and the next one does; closed with 40,000 names under way"
 run 910_resonance_system_runtime "what resonance asks of the system it runs on (projects/desktop/audio/system.mlx) through the loop it runs on (dbus.loop), built for the host: a period timer readable by its token and not before its period; however the reads fall, what it says it fired adds up to the periods that passed by the clock (none early, none lost, a pause of several periods caught up in one read); what fired before timerTaken dropped; two timers apart; closed, nothing wakes the loop; no period no timer, a period past the clock's end one that never comes; INT and TERM on the stop handle, each said once; who holds something the process that has it open, by its name from /proc, cut to the room given, nobody what nobody has; ALSA's cards and PulseAudio apps Linux's"
 run 786_compositor_lock_hotkey_runtime "the compositor's lock hotkey under keyboard-shortcuts-inhibit (windows.mlx, keyboardKey, built for the host): a window that took the hotkeys gets Super and the other hotkeys, the lock hotkey still runs the locker and does not reach the window, Super does not stay held; without an inhibitor as ever"
 run 890_card_canvas_kernels_runtime "Voyager's card canvas's kernels (projects/webkit/port/mlx/card), compiled by our Vulkan driver's shader compiler and run in the interpreter of the card's words, word for word the processor's reference: the sprite for every alpha, the quad through maps at chance with edges, masks and matrices, the blur against three boxes run"
@@ -1160,6 +1259,8 @@ kernel_memory 930_kernel_wait_lists_runtime "the kernel's wake lists under chanc
 kernel_memory 931_kernel_wait_lists_processors_runtime "the same machine with its eight processors at once, for thirty seconds: no wake is lost where one races a thread's way into its wait, an end or a timeout, every answer is one the call may have, the kernel's audit of its threads and lists stays clean, and every program ends"
 kernel_memory 932_kernel_word_calls_runtime "the calls on a word of memory and an idle processor's next thread without the kernel's one lock (projects/brix/kernel/words.mlx, scheduler.mlx), by the kernel's own code on eight processors at once for a minute and a half: programs of up to six threads with two locks and one handed over, words that count up, waiters moved both ways and to a lock, deadlines, alerts, events, stops, suspends, affinities, kills and process_replace between them: whoever has a lock has it alone, a handed word names who it was handed to, no wake, alert or deadline is lost and none comes early, as many waits were woken as the wakes say, no thread is on two processors or runs stopped, suspended or ended, no processor idles beside a ready thread or an uncovered deadline, and the kernel's audit of its queue, heap, buckets and loaded sets holds; the programs read and write a field of pages that is mapped anew and goes with them, through translations each processor remembers until the kernel has it forget them, without tags and with: no word of before a change that is over, no page, table or root that is nobody's, no tag of another space's"
 kernel_memory 933_kernel_late_deadline_runtime "a deadline set on one processor while a sooner one is the soonest, which ends on its way to sleep: the idle processor is told of the later one, by a word's wait without the kernel's one lock (projects/brix/kernel/words.mlx) and by one with it (Scheduler.suspend)"
+kernel_memory 937_kernel_look_before_halt_runtime "the look at the ready queue before a processor idles (projects/brix/kernel/looks.mlx, scheduler.mlx's looksFor), on three processors in a fixed order: a thread woken while its processor looks is taken there and no idle processor is sent an interrupt; of two woken meanwhile the second has the idle one told; one left queued when the look took the first has it told by the processor that looked, after it said it comes no more; a look in vain lasts what the way to the halt cost, then halts, is woken there, and measures that way; a processor without hope looks once in 64 sleeps; a look ends at the soonest deadline; what the looks' outcomes make of the hope"
+kernel_memory 938_kernel_look_meanwhile_runtime "what else happens while a processor looks at the ready queue before it idles (projects/brix/kernel/scheduler.mlx's looksFor), on three processors in a fixed order: a sooner deadline set meanwhile, with no idle processor whose timer could be set for it, ends the look where it is; a flush asked of the processor is answered at its next look; a thread held to the processor that looks is taken by it and no idle one is sent an interrupt; one held to the idle processor has that one sent the interrupt, and the processor that looks passes it over and takes its own; a suspended thread resumed meanwhile by a call with the kernel is left to the processor that looks; where one processor runs none looks; the words of who comes for a processor beyond the 32nd"
 kernel_memory 934_kernel_crash_without_lock_runtime "the kernel stopped by a fault of its own on a processor that has not the kernel's lock (projects/brix/kernel/trap.mlx), a small lock held and the kernel another's: the others are told to stop first, the report is made once and waits for nobody; a second fault of another processor or its own does not take it away; one that waits for the kernel stops"
 kernel_memory 934_kernel_idle_interrupt_runtime "an interrupt in an idle processor's halt and a thread made ready for it at the same moment (projects/brix/kernel/scheduler.mlx): before the thread goes on, an interrupt key's event went to its group, and a thread that reads the line that came is ready and an idle processor told of it; a flush's interrupt there is answered while another processor has the kernel, and the halt goes on, also beside a polled wait and after a call"
 kernel_memory 934_kernel_deadline_next_wait_runtime "the deadline pass and a wake at one wait on a word (projects/brix/kernel/thread.mlx), two host threads at once until they met two hundred thousand times: a thread that is woken as its deadline comes goes on and waits again, and the pass never ends that next wait"
@@ -1168,6 +1269,10 @@ kernel_memory 934_kernel_held_child_runtime "the child of a branch, held until a
 kernel_memory 934_kernel_processor_time_runtime "what a processor counts of the time it ran programs (projects/brix/kernel/scheduler.mlx, charge), on two processors in a fixed order: the last turn of a process is the processor's too, also of one nobody holds, whose records are given back at its end"
 kernel_memory 935_kernel_tagged_translations_runtime "translations that processors keep under a tag of spaces they left (projects/brix/kernel/memory.mlx, Space.activate and mark; smp.mlx, noteFlush), against a model of a processor that keeps every one it is not made to drop: four processors run, change, branch and end processes at once, with tags, without, and with the setting changed in the middle: no access through a frame that was given back, none to what was there before a change that is over, no tables of a space that is gone; a mark that is missing is found and ends the tags; one processor stopped at each operation of a load, a change or an end, with another one's action put there"
 kernel_memory 936_kernel_flush_ranges_runtime "what a change has other processors drop (projects/brix/kernel/smp.mlx): its pages one by one up to 32, everything above; one command to all of them where more than half are asked and every processor of the machine is the kernel's, also while one idles, else one each, in both modes of the APIC, x2APIC's behind its fences; processors that are held or wait for the kernel answer all the same; the setting translation-tags"
+kernel_memory 937_kernel_frame_stocks_runtime "brixOS's frames by themselves (projects/brix/kernel/memory.mlx: each processor's stock, the list of batches, a hand for a fault made without the kernel's lock): every frame handed out once, from the lowest up, zeroed; all of them back are free, each found once, no stock above its bounds; the last one back is the next one out; a frame held twice, a page that was never handed out; frames in another processor's stock found when nothing else is left, and memory out after the last; a hand's frames cleared, what comes back kept as cleared; memory not said to be out while a processor has a hand; 40,000 steps by chance on four stocks with the free memory counted beside"
+kernel_memory 938_kernel_space_claims_runtime "the claim of a space and the processors' marks (projects/brix/kernel/memory.mlx), threads as processors: a mark turned away from a claimed space and from every space after two claims, taken again once the kernel is let go; the audit's look at a mark; a writer that forgot its claim counted by the tests' kernel; a claim that waits for a mark; three processors that mark while a fourth claims, never both inside; a holder that waits for a mark stops at the system's end"
+kernel_memory 939_kernel_quiet_faults_runtime "the steps of a page fault made without the kernel's one lock (projects/brix/kernel/memory.mlx's Space.makeUnlocked with a processor's hand and mark, which faults.mlx puts together), threads as processors: a first touch makes three tables and sixteen zeroed pages out of a hand of nineteen; a run ends at the end of what holds the address, at a page that is there and at the end of its table; a page that is there, one that may not be written, an entry held for a change, a hand too small; four processors on the same pages by chance while a fifth claims the space and drops them, 3,000 rounds: a page made by exactly one, nobody writes under the claim; memory that is out; and as many frames free at the end as before"
+kernel_memory 940_kernel_fault_schedules_runtime "a page fault made without the kernel's one lock against the kernel's holder, schedule by schedule (two processors, one thread of the host: the fault stands at its mark, the call's claim waits, the fault goes on in that wait): a page the kernel makes for a call or a fault with the lock beside a first touch of the same page is one page and keeps its thread's byte; nothing is made under a mapping that memory_unmap took or past a break that was lowered; a branch's child reads nothing the parent wrote later; a third space claimed in one hold waits for its marks; a second entry of the kernel inside a hold does not end the hold's claim; memory_map at a place of the kernel's choice claims; every frame free at the end"
 run 477_displays_fit_runtime "std.displays on ordinary memory: where a picture lies on a display of another size and shape (bars above and below or beside it, the wide monitor's picture on a 4:3 display, pixels that are not square), a plain colour as itself and black bars at any sizes, the frame's own size, half and twice, red-first displays, frames at chance against the mean in whole numbers; after changes named the display is what the whole frame gives and no more was written than changed, also brought in slices; seven displays at most, none the frame is too large for"
 run 489_display_modes_runtime "the modes a display's monitor offers and a mode changed while the system runs, built for the host: the user's monitor's first block (its own 3840x1080 timing as the machine's log gives it) and what a link's limit says of it; established timings by their bits, those of the third kind, standard timings by their codes with the standards' numbers, a code without a timing, reduced blanking for a monitor that takes it; an extension's video codes beside a timing written out, interlaced and pixel-doubled ones, a code beyond the table, a mode named twice kept once, the largest first; no EDID and one that does not add up; every request against a driver and a clock that are tables: asked for and pending, confirmed and kept, the clock running out (taken back by the kernel, once), taken back by hand, a second request while one is pending, nothing pending, a mode the display lacks, a size of a driver that makes any, a mode refused with nothing written, a change that fails with the mode before back or not, a way back that fails, a remembered mode set at boot and forgotten, the modes listed anew when the monitor says more of itself; the records byte for byte; the remembered file's text and what a boot does with it; a size asked for at any rate is the monitor's own mode of it, an unlisted size at a rate is none; a list of an EDID that names every kind of timing made with less than 64 KiB of the value arena"
 run 490_gpu_mode_change_runtime "a Radeon's TMDS output given another mode while the system runs, built for the host, against a card that is a table and a ROM whose tables write down what they were told: the modes judged without a write (one that fits, the one that runs, another rate of its size, more than the output carries, less than it sends); from the monitor's own mode to 1920x1080 write for write and table run for table run what a boot's mode set does for that timing, every other processor held before the first write and let go after the last; back by the timing read from the controller's words, the picture at the aperture's start (two places in turn, not further up each time); a mode the output does not carry, a card without its ROM and an output that is not TMDS refused with nothing written and nobody held; a failure at every table's run in turn and at writes that do not hold with the mode before back, one not known to be back said as that; the user's machine as it is, the monitor's HDMI block not read: HDMI signalling for its own mode, DVI for 1920x1080, and back; 1920x1080 from the firmware's DVI signal by HDMI for an HDMI monitor and by DVI for one that is none, and DVI again when it fails; held and let go alike on every path; the plan made from what the card runs at the change, not from what was read after the last one"

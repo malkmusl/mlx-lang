@@ -190,8 +190,8 @@ Descriptors, limits and lengths:
   `madvise` refuse a start that is not on a page (`EINVAL`) and a range
   that leaves the user's half or wraps (`ENOMEM`).
 - `tests/651_kernel_linux_getrandom_length_runtime.mlx`: `getrandom` gives
-  at most 32 MiB less one byte a call, as Linux does, which bounds the
-  time one call holds the kernel.
+  at most 65,536 bytes a call and the native `random_fill` 4096, which
+  bounds the time one call holds the kernel.
 
 ## The file tree
 
@@ -358,6 +358,46 @@ kernel unpacks only the chunks that are read or run.
   for a change of its own; and the setting
   `/system/settings/translation-tags` over several starts: `on` left in
   it is never followed by a start, which empties the file.
+- `tests/937_kernel_frame_stocks_runtime.mlx`: the frames by themselves
+  (`memory.mlx`'s `Frames` and `Stock`; docs/internals/threads/FAULTS.md,
+  step F1). Every frame handed out once, from the lowest up and zeroed;
+  all of them given back are free, each found once by a walk, and no
+  stock is above its bounds; the last one back is the next one out; a
+  frame held twice; a page that was never handed out; frames in another
+  processor's stock found when the list and the processor's own stock
+  are empty, memory out after the last of them; a hand's frames cleared,
+  those that come back kept as cleared and handed out zeroed without
+  being cleared again; memory not said to be out while another processor
+  (a second thread) has frames in its hand; 40,000 steps by chance on
+  four stocks with the free memory counted beside; and frames in one
+  piece out of what came back, off the list and nothing else off it.
+- `tests/938_kernel_space_claims_runtime.mlx`: the claim of a space and
+  the processors' marks (`memory.mlx`'s `claim`, `markFor`, `unmark`;
+  FAULTS.md, step F2), threads as processors. A mark is turned away from
+  a space the kernel's holder claimed, and from every space once it
+  claimed two, and taken again when the kernel was let go; the audit's
+  look at a mark (`markWrong`); a writer of a space that forgot its claim
+  is counted by the tests' kernel (`claimsChecked`; 931 runs with it on
+  and ends with none); a claim waits for a mark that was set before it;
+  three processors mark two spaces 30,000 times each while a fourth
+  claims one, the other or both, and never are both inside; a holder that
+  waits for a mark that stays stops at the system's end.
+- `tests/939_kernel_quiet_faults_runtime.mlx`: the steps of a page fault
+  made without the kernel's one lock (`memory.mlx`'s `Space.makeUnlocked`
+  with a processor's hand and its mark, which `faults.mlx` puts together;
+  FAULTS.md, step F3), threads as processors. A first touch in a new part
+  of the addresses makes three tables and sixteen zeroed pages out of a
+  hand of nineteen frames; a run ends at the end of what holds the
+  address, at a page that is there and at the end of the page's table; a
+  page that is there is said so when it allows the access and left to the
+  kernel when not; an entry held for a change is never written; a hand
+  too small for the tables loses no frame; four processors make faults on
+  the same pages by chance while a fifth claims the space and drops them,
+  3,000 rounds (a page is made by exactly one, the others' frames go
+  back, nobody writes under the claim); memory that is out; and at the
+  end as many frames are free as before. The whole way from the trap is
+  931's, which ends with faults of both kinds; the programs' view is
+  threadtest's case `touch` (tools/check_brix_threads.sh).
 - `tests/926_kernel_chunk_waits_runtime.mlx`: a fault on a chunk that
   another processor unpacks, through the kernel's own trap path and
   scheduler with the processor's operations played by the test. The
@@ -423,6 +463,33 @@ kernel unpacks only the chunks that are read or run.
   while the first processor is between that wait's begin and its last
   step. The idle processor has to be told of the later deadline all the
   same.
+- `tests/937_kernel_look_before_halt_runtime.mlx`, on the same machine in
+  a fixed order: the look at the ready queue before a processor idles
+  (looks.mlx, Scheduler.looksFor). The second processor acts where the
+  first one reads the clock in its look, or halts: a thread woken there
+  is taken by the processor that looks and no idle one is sent an
+  interrupt; a second one has the idle processor told by its wake; one
+  left queued is told by the processor that looked, after it said it
+  comes no more; a look in vain lasts what the way to the halt cost, and
+  that way is measured; without hope a processor looks once in 64 sleeps;
+  a look ends at the soonest deadline. It fails with each of these taken
+  out of looksFor: the word that it comes, the word that it comes no more
+  before the count is read, the count's wake, the deadline.
+- `tests/938_kernel_look_meanwhile_runtime.mlx`, the same machine and
+  order: what else happens while a processor looks. A deadline set
+  meanwhile that is sooner than the look's end, with no idle processor
+  whose timer could be set for it, ends the look where it is (the look
+  read the soonest deadline once, as it began, and went on for its whole
+  time past the new one before this test: smp.cover counts what it finds
+  uncovered, and the look reads the heap again where the count changed).
+  A flush asked of the processor is answered at its next look. A thread
+  held to the processor that looks is taken by it, and no idle one is
+  sent an interrupt; one held to the idle processor alone has that one
+  sent the interrupt, and the processor that looks passes it over and
+  takes its own. A suspended thread resumed by a call with the kernel is
+  left to the processor that looks by that call's way out. Where one
+  processor runs none looks. The words of idlers.mlx for a processor
+  beyond the 32nd.
 - `tests/934_kernel_crash_without_lock_runtime.mlx`: a fault of the
   kernel's own on a processor that has not the kernel's lock, while others
   run programs, wait for the lock, have it or fault too. One report is

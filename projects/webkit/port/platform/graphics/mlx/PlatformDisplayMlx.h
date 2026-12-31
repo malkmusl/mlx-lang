@@ -49,7 +49,8 @@ bool mlxGPUDriverIsOurs();
 // painted on the CPU; so they are where ANGLE's contexts are OpenGL ES 2's
 // (our own driver for the RX 580 as it is: the compositor's draws are few
 // and tried before a page is given to them, MlxGPUTrial.h, Ganesh's are
-// not).
+// not). MLX_PAINTING=gpu, asked by name, makes Ganesh on such a context
+// all the same: a trial (PORT.md), never the default.
 bool mlxGPUPaintingWanted();
 
 // The GPU given up, for REASON, which is said (mlxSayOfGPU). From then on

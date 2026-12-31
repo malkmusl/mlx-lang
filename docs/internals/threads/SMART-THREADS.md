@@ -8029,6 +8029,354 @@ kernel's audit finds nothing.
   GitHub, comes to rest at 0 % of a processor and plays the page of
   `tests/tone.html` to its end. Not run on brixOS with this tree.
 
+**A pair of threads, after phase C** (2026-12-30; QEMU with four
+processors on a host of four that other work shares, no real machine
+yet). Phase C left one pair of threads that hands a word to and fro
+slower than before it, while two pairs at once were six times as fast.
+The cause was counted, one part was taken away to see it, and the
+repair is a look at the ready queue before a processor idles
+(`looks.mlx`, `Scheduler.looksFor`).
+
+- **The cause, by counts.** The kernel of that day with counters at
+  each branch of the word path (never committed), six runs of a second,
+  390,000 hand-overs. In 82 of 100 hand-overs the wake finds nobody
+  asleep: both threads run, each on a processor, and need no kernel
+  beyond the call. In 18 the other thread sleeps already, and in 16.5 of
+  them its processor has nothing else to run. That processor then goes
+  the idle way: it takes the kernel's lock (the one thing the word path
+  was built to avoid), charges the thread, looks for ends, signals and
+  polled waits, scans, commits its space, lets go and halts: 108,000
+  cycles each time in QEMU, 68,117 times in those six seconds, more
+  than a second of the lock per second. And the wake that follows
+  sends an interrupt to an idle processor: 15 for 100 hand-overs, 11 of
+  them in vain, because the thread's own processor, still on its way
+  to the halt under the lock, took the thread in its scan (39,800 of
+  64,200 idle ways never reached the halt). The kernel before phase C
+  was not counted this way; its wake ran under the kernel's lock, and
+  its idle way held that lock 8,600 to 13,100 times in a session of the
+  bench where the tree before the look held it 13,400 to 55,600 times.
+- **One part taken away.** With the processor kept from the idle way
+  for a fixed time (it polls the ready queue first; an experiment, not
+  the repair), six runs each: 0 µs 46,000 to 69,000 hand-overs a second,
+  5 µs 41,000 to 114,000, 20 µs 248,000 to 278,000, 50 µs 253,000 to
+  279,000, 200 µs 181,000 to 291,000; the idle way's holds of the lock
+  fall from 63,242 to 6,817 (20 µs) and 1,382 (200 µs). So the idle way
+  is the cost, and a wait as long as the other thread's turn takes it
+  away. The numbers are QEMU's: a real processor's turn is shorter.
+- **The repair.** A processor whose thread slept on a word and which
+  has no other stays in the thread's space, interrupts off, and looks at
+  the ready queue under the queue's small lock until a thread is there
+  or its time is up; it answers flushes meanwhile, as every wait with
+  interrupts off does. What it finds it runs as a thread found at once
+  (`words.next`); what it does not find sends it the idle way as before.
+  Three things bound it:
+  - *How long*: as long as the idle way and back last cost this
+    processor, measured by itself (from the decision to idle to the
+    halt, and from the waker's interrupt to the thread running; an
+    average over eight, never above 100 µs). So the look never costs
+    more than what it can save, on any machine, with no figure of ours
+    in it. Nothing measured: no look.
+  - *Whether*: a look that found a thread gives the processor hope (two
+    points, eight at most), one in vain takes a point. Without hope it
+    looks once in 64 sleeps. A thread that sleeps for a timer or a
+    device never finds one, so a machine at rest goes to its halts as
+    before.
+  - *Until when*: not past the soonest deadline, also one that is set
+    while it looks (below, "Looked through"), and not at all with one
+    processor.
+- **Who is told** (the new rule; model `part6_look`, G4-MODELS.md,
+  "After the gate"; `tests/937`). The processor that looks says so in
+  the set of processors on their way (`idlers.mlx`, `come`): a wake
+  counts it as one that will take a thread and sends no interrupt for
+  the first. That word is not needed for safety, only to keep the
+  interrupts away; it has a price in two orders. A processor that took
+  a thread while others are queued tells an idle one (as a woken one
+  does), and it reads the queue's count for that only after it said it
+  comes no more. Both orders lose a wake when left out (the model
+  finds each; 937 fails without either).
+- **Counts with it** (the same counters on the kernel with the look,
+  six runs, 1.65 million hand-overs): 2,513 idle ways (0.15 in 100, for
+  16.5 before), 2,261 interrupts sent by wakes, 14,639 looks that found
+  a thread and 1,436 in vain, 0.44 seconds looked in all; the measured
+  cost of the idle way 59 to 82 µs by processor. So an idle take of the
+  kernel is left for 1 hand-over in 650.
+- **Figures** (QEMU, four processors; the kernel before step 27,
+  dda09ba7a, the tree before the look, and with it, built by one
+  compiler; five runs of each in turns, medians, lowest and highest in
+  brackets; a second's worth each, per second):
+
+  | | before phase C | before the look | with the look |
+  |---|---|---|---|
+  | one pair | 68,500 [61,300 to 75,400] | 31,900 [25,100 to 66,700] | 290,900 [225,700 to 302,000] |
+  | two pairs at once | 28,500 [20,700 to 45,900] | 107,000 [41,900 to 202,600] | 306,600 [238,700 to 584,800] |
+  | wakes nobody waits for, 1 thread | 139,000 | 237,000 | 237,900 |
+  | the same, 4 threads | 172,300 | 627,500 [392,300 to 878,400] | 624,700 [476,700 to 889,600] |
+  | the clock, 1 thread | 134,200 | 257,500 | 256,700 |
+  | the clock, 4 threads | 157,800 | 670,100 [628,900 to 817,700] | 851,400 [623,200 to 881,400] |
+  | map, touch, unmap, 1 thread | 87,600 | 85,900 | 86,000 |
+  | the same, 4 threads | 61,500 | 68,800 [62,000 to 72,800] | 67,100 [38,000 to 72,200] |
+  | pages first touched, 1 thread | 90,500 | 89,900 | 90,000 |
+  | the same, 4 threads | 74,200 | 80,900 [75,900 to 87,900] | 78,100 [46,900 to 84,000] |
+
+  One pair is 4.2 times what it was before phase C and 9 times what it
+  was before the look; two pairs nearly 3 times. The rest is where it
+  was: the four-thread rows of faults are 3 percent lower in the median
+  with one low run each (38,000 and 46,900, while the host was busier),
+  which these five runs cannot tell from chance; the look does not run
+  there (a fault takes the kernel's lock, no thread sleeps on a word).
+  The idle way's holds of the lock in a whole session of this program:
+  8,600 to 13,100 before phase C, 13,400 to 55,600 before the look,
+  2,200 to 3,900 with it.
+- **One processor** (three runs in turns): one pair 26,400, 34,300 and
+  33,300; two pairs 25,800, 35,000 and 34,600; the rest within a
+  percent. The look is not made there. Because the pair's medians stand
+  3 percent apart, the pair alone was run six more times in turns, six
+  seconds each: 33,300 [30,500 to 35,200] before the look and 33,800
+  [33,500 to 34,200] with it. No difference is shown.
+- **What programs use** (a bench of its own, two threads, four
+  processors, five runs in turns, medians): a `std.sync` Mutex both
+  want all the time: 2.97, 2.97 and 2.95 million takes a second (it
+  seldom sleeps: unchanged). A turn passed by a `Condition` under a
+  Mutex: 10,000, 35,000 and 859,000 [398,000 to 1,113,000]. A request
+  and its reply through two `Channel`s of one place: 10,600, 12,000 and
+  65,700 [32,900 to 81,100]. The Condition's figure is not the look's
+  alone: with a partner that answers within the wait's own spin
+  (`parking.park` spins before it sleeps) most turns need no kernel at
+  all any more, and how often that holds depends on how fast QEMU runs
+  the other processor.
+- **A machine at rest.** Three threads that each sleep on a word until
+  a deadline 16 ms away, for ten seconds, nobody wakes them (a frame's
+  timer); three sessions in turns, start and shell included. Halts:
+  3,696, 3,714 and 3,657 before the look; 3,740, 3,564 and 3,961 with
+  it. Of about 1,370 sleeps with nothing to run, 18 to 20 looked (one
+  in 64), all in vain, 1.8 to 2.2 ms in all: 0.005 percent of one
+  processor. So a desktop that idles halts as often as before and does
+  not look; a processor's use at rest does not rise by more than that.
+- **(P) with the look** (`tools/check_brix_passes.sh`, five runs,
+  medians, instructions; in brackets the tree before the look, from
+  "Phase C on brixOS" above). One processor: a call 3,850 (3,850), a
+  fault 9,170 (9,170), an interrupt 13,726 (13,705), the idle loop
+  3,064 (3,062). Four: a call 5,016 (5,018), a fault 10,314 (10,326),
+  an interrupt 10,232 (10,358), the idle loop 2,601 (2,737). The 21
+  instructions an interrupt and the 2 an idle round cost more with one
+  processor are the look's bookkeeping on the way through the idle loop
+  (whether a way to the halt is being measured). The check fails at
+  four of the five bounds it failed at before (the call, the fault and
+  the interrupt with one processor, the fault with four); the fifth,
+  the ticks that take the lock with four, was 0 in the median this time
+  (0 to 2 by run, as before). Nothing was recorded.
+- **What is QEMU's, and what is not proven.** All of this is measured
+  in QEMU's translated processors on a shared host. The size of the
+  gain is QEMU's: there an interrupt to a halted processor and its way
+  back cost 60 to 100 µs, on a real processor a few. What does not
+  depend on it: the counts (16.5 idle takes of the kernel's lock for
+  100 hand-overs, 0.15 with the look), and that the look lasts what
+  the halt costs on the machine it runs on. Not measured: any real
+  machine, the owner's with eight processors least of all; more
+  processors than four; a pair whose threads are held to one processor
+  (they find each other without the look). Left as it was: the idle way
+  itself still takes the kernel's lock for a word's sleep (the 0.15),
+  and a wake still wakes the lowest idle processor, not the one the
+  thread ran on last.
+- **Looked through** (the same day, by a second reader who tried to
+  break it; QEMU again, the host busier: its load was 3.5 to 7).
+  - *Found and repaired: a deadline set while a processor looks.* The
+    look read the soonest deadline once, as it began. A thread on
+    another processor that then waits with a sooner one and goes on
+    with another thread asks for a timer (`smp.cover`) and finds no idle
+    processor: the one that looks is none. It looked on for its whole
+    time, up to 100 µs past that deadline, where on its way to the halt
+    it would have set its timer for it. Now `smp.cover` counts every
+    deadline it finds with nobody's timer set, and the look reads the
+    heap again where that count changed (the count before the heap; the
+    deadline is in the heap before it is counted). `tests/938` has the
+    order: before, the look lasted 49,900 ns with a deadline 10,000 ns
+    away; now it ends there.
+  - *Tried and held* (`tests/938`, the same machine in a fixed order): a
+    flush asked of the processor that looks is answered at its next
+    look; a thread held to that processor is taken by it and no idle
+    one is sent an interrupt; a thread held to the idle processor alone
+    has that one sent the interrupt, and the one that looks passes it
+    over and takes its own; a suspended thread resumed by a call with
+    the kernel is left to the processor that looks by that call's way
+    out (the polled waits a way out finds over are made ready by it, so
+    the processor that comes finds them in the queue: none is left
+    unasked); with one processor none looks; the words of `idlers.mlx`
+    for a processor beyond the 32nd. By reading: a process that ends
+    while a processor looks in its space keeps its memory until that
+    one leaves (`lingers`, as for any processor on its way out), a
+    replaced or freed one waits for it (`Process.awaitLeft`), nothing of
+    the thread that slept is read by the look.
+  - *A machine at rest, by the host's own count.* The ten idle seconds
+    of the program above (three threads, deadlines 16 ms away), three
+    sessions of each kernel in turns: QEMU took 2.07, 1.98 and 1.73
+    seconds of the host's processors before the look and 2.13, 1.88 and
+    1.40 with it (a halted processor of the guest costs the host
+    nothing, one that looks costs it whole); the idle loop held the
+    kernel 4,009, 3,994 and 4,057 times before and 3,954, 4,160 and
+    4,083 times with it; 0.10 to 0.12 seconds of user mode both. No
+    difference is shown.
+  - *The gain, again.* Five sessions of each kernel in turns, the whole
+    bench: one pair (ten figures each) 21,100 [16,900 to 49,000] before
+    the look and 185,600 [21,200 to 299,700] with it; two pairs 35,800
+    [9,600 to 143,400] and 223,200 [29,200 to 310,400]; the idle loop's
+    holds of the kernel in a session 9,500 to 32,800 and 3,700 to
+    10,400. Both columns are lower than above because the host was
+    busier; the lowest run with the look is as slow as the tree before
+    it, so under a host that takes the other processor away the gain
+    is gone, as said. Wakes, the clock, mappings and touched pages show
+    no difference these runs can tell (one thread: 206,700 and 238,300,
+    250,300 and 251,500, 84,300 and 81,300, 86,600 and 88,500; four
+    threads spread by a factor of two in both columns).
+  - *Left open by this reading.* (1) The idle work of the kernel (what
+    changed goes to the disk, `volume.commitIdle`, `trimAll`) is done
+    only by a processor whose look with the kernel finds nothing to run.
+    A pair whose looks always find the partner no longer goes that way,
+    so what its threads wrote stays uncommitted until one of them rests
+    for longer than a look, though other processors idle all the while.
+    A thread that computes and writes without sleeping had that before;
+    a pair had not. A halted processor woken for work that waits would
+    close both, and is not built. (2) `Process.awaitLeft`, with the
+    kernel held (a program replaced, every process freed), waits for a
+    processor that looks in that space until its look is over: up to
+    100 µs of the lock where it was a few instructions. (3) The time a
+    processor looks is charged to nobody (its thread was charged before
+    it slept, `busy` counts no look), so a processor's times in
+    system_info are lower than what it burned by the looks in vain.
+    (4) While a queued thread waits that the processor may not take
+    (held to another one that is busy), every round of the look takes
+    the queue's lock and walks to it. (5) `tools/check_brix.sh` fails
+    on this tree and on the trunk alike at its eleventh step (it calls
+    /system/programs/printf, which no tree has), and a copy with that
+    line changed to the shell's echo passes two more steps and fails at
+    the list of /devices, which has `sound` now: the check is behind
+    the tree in two places that have nothing to do with threads, and
+    its later steps were not run.
+**Faults without the lock: the design** (2026-12-30; `FAULTS.md`, with
+its models in `probes/faults/`; written before any kernel code: what
+was built is the next paragraph's). "Faults do not
+grow" above is the kernel's one lock held for the whole of a fault.
+What the design found and proposes:
+
+- **Where the time goes** (probes in a copy of the kernel, thrown away).
+  Under QEMU a first touch holds the lock for 359,000 of the host's
+  cycles, 302,600 of them clearing its 16 pages: `rep movsb`, which QEMU
+  runs, and `-icount` counts, byte by byte. With one thread the lock is
+  held for 93 percent of the second, so a second thread has nothing to
+  gain. In the workload of `tools/check_brix_passes.sh` first touches of
+  anonymous memory are 15 percent of the faults and two thirds of their
+  instructions.
+- **The clearing by words** (`rep stosq`; tried, not committed): a fault
+  9,170 to 4,283 instructions with one processor, 10,326 to 5,412 with
+  four; pages first touched a second 89,300 to 298,900 with one thread
+  and 74,800 to 245,300 with four (medians of three runs in turns, a
+  shared host). That gain is QEMU's and the counter's: a real processor
+  clears a page in one fast operation either way. Four threads stay
+  slower than one.
+- **The shape chosen**, over a lock for each space, a sequence count
+  with compare-exchange, and a lock for each table: each processor marks
+  the space it makes a fault in without the lock; who changes a space
+  under the lock names it in a word beside `memory.bar`'s and waits for
+  the marks; entries and tables are written by compare-exchange from
+  empty, cleared before they are linked; frames come from a stock for
+  each processor, refilled in batches from one list with its own lock,
+  and are cleared under no lock. Everything else (a page of a file or of
+  a packed file, a copy-on-write break of a threaded process, a
+  program's mistake, a page that a change which waits still holds)
+  takes the lock as now.
+- **Models** (`probes/faults/run.sh`: `mark`, `table`, `stock`,
+  `holders`, `reap`): every interleaving of each, with the rules and
+  with each rule taken away; all five find nothing with them and the
+  fault without.
+- **Read once more to break it** (the same day; `FAULTS.md`, section 9).
+  What changed: the claim got a word of its own, because the bar also
+  sends a processor that switches to a thread without the lock to the
+  lock, and a claim at every fault of the old kind would have cost
+  threaded programs what step 27 gave them; a function that reads an
+  entry and then writes claims before the read (`Space.map` writes over
+  what is there; shown in `mark.mlx`); a claim waits also when the word
+  already names every space (shown); the changes' reaping keeps writing
+  without a claim, which is right because a held entry is not an empty
+  one (`reap.mlx`); the list of who writes a space, a region or a bound
+  today is in the document, with `Regions.insertDisjoint`, the usual
+  path of `memory_map`, which the first list missed; the frames'
+  holders stay plain until F5, the only step that needs them atomic;
+  memory is said to be out only when no frame is in a hand, since for a
+  fault that answer ends the program; a mark, a stock's lock and a hand
+  are never held where a processor stops or stands still.
+- **Steps**: F0 the clearing, F1 frames without the lock, F2 the mark
+  and the claim with no fault that uses them, F3 first touches, F5
+  copy-on-write breaks of a process alone in its space; each with its
+  tests, in `FAULTS.md`, section 7.
+- **Not shown**: any figure of the kernel with F1 to F3 (nothing is
+  built); the aim of four threads at 2.5 times one is an estimate from
+  what stays under the lock in the bench (`memory_map` and
+  `memory_unmap`, a tenth of a second's work, measured with one thread;
+  with four the unmap's freeing moves into the reaping, under the lock
+  too and counted elsewhere, so the aim has no margin); nothing on a
+  real machine.
+
+**Faults without the lock: as built** (2026-12-30; `FAULTS.md`, section
+10, has the figures, the changes to the design and what is open). Steps
+F0 to F3 are in the kernel: a page is cleared by words, frames come
+from a stock for each processor, a hold that changes a space claims it,
+and a program's first touch of anonymous memory is made without the
+kernel's lock (`faults.mlx`), sixteen pages a fault. `system_info` has
+five words for it and `sysinfo` a line.
+
+- **Measured** (QEMU, four processors on a shared host of four; no real
+  machine): pages first touched a second, one thread 82,700 to 348,900,
+  four threads 65,500 to 471,200, four processes 41,400 to 557,700
+  (medians of six samples in turns with the trunk). Four threads make
+  more than one now, 1.35 times by the medians and 2 times at the
+  host's quietest; the aim was 2.5 and is not reached. A fault with one
+  processor is 3,503 instructions for 6,384.
+- **Whose gain**: one thread's is mostly the clearing by words and the
+  fault around, and the clearing's part is QEMU's. What is the
+  kernel's own: the lock is held for faults a quarter as long with four
+  threads and hardly at all with four processes (143 holds for 41,143),
+  and the waits for the kernel fall from 8.8 s to 3.9 s and from 36 s
+  to 0.15 s in a run.
+- **What still takes the lock**: 6 to 10 percent of a threaded
+  program's first touches, when another thread of it maps or unmaps at
+  that moment or an unmap waits for other processors. Copy-on-write
+  breaks were none of them, so step F5 is not built.
+- **What costs more**: a call that changes a space, 163 to 250
+  instructions (a tenth of a one-page map; 117 to 204 since the last
+  reading, below); a first write to a one-page mapping, 420 against
+  the kernel with the clearing alone.
+- **Read for races** (the same day; `FAULTS.md`, 10.6): no race found
+  in the kernel. Test 931 failed by chance since these faults run
+  beside its audit (5 of 14 runs on a loaded host; the audit's
+  comparison was at fault, not the count) and compares now where no
+  processor has frames in its hand. Five rules could be taken out with
+  every test passing (the second read of an entry after a claim in
+  `prepare` and `prepareRead`, the wait of a claim that says every
+  space, a claim that outlasts an entry inside its hold, the claims of
+  `mmapAt` and `brk`); `tests/940_kernel_fault_schedules_runtime.mlx`
+  notices each now.
+- **Read as a whole** (the same day; `FAULTS.md`, 10.7). A fault
+  without the lock no longer goes to the lock because some change of
+  the space waits for other processors: the entry says what the count
+  of changes said, and that look was nineteen in twenty of the faults
+  that still took the lock (2,947 to 3,158 a run of the bench before,
+  29 to 115 after, nearly all for a claim; the lock held for faults
+  2.5 to 3.0 x 10^9 cycles before, 0.09 to 0.52 after). The claim
+  reads the loaded set's four words written out: 46 instructions of
+  every call that changes a space back (a map of one page 2,255 for
+  the trunk's 2,106). Measured again on a host with a load of 9 to 17:
+  four threads make 0.90 of one thread's pages (0.67 as handed over,
+  0.44 for the trunk), four processes 1.1; **not the 1.35 written
+  above, and not more than one thread**. On that host four threads of
+  `wake`, which takes no lock at all, made 1.1 to 1.2 times one
+  thread's calls where they made 3.5 times on a quiet one, so the
+  host bounds these figures and the aim of 2.5 is neither reached nor
+  refuted. `wake`, `clock` and `pair` are the trunk's (22 to 25
+  samples each). Of the system's checks, costs, regions, session,
+  crash and libc pass; `check_brix.sh`, `check_brix_unpack.sh` and
+  `check_brix_handles.sh` stop where they stop with the trunk's
+  kernel.
+
 ### 4.5 Phases D and E (steps 30 to 34)
 
 **30. K2b: `clock_info`** (`clock.mlx`, `native/system.mlx`): call 100

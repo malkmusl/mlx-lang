@@ -40,6 +40,48 @@ def vast(animation, out):
         file.write(whole)
 
 
+def moving_gif(out):
+    """64 x 64, for ever: red; a green box in the first quarter, which goes
+    again; a blue one there, which brings back what was before it; and the
+    whole picture yellow but for a see-through box there, of a frame with
+    colours of its own."""
+    def frame(place, size, colour, rows, disposal, clear=None):
+        image = Image.new("P", size)
+        image.putpalette(colour)
+        image.putdata(rows)
+        data = b"".join(blocks(image))
+        head = b"\x21\xf9\4" + bytes([disposal << 2 | (clear is not None), 6, 0, clear or 0, 0])
+        head += b"," + b"".join(number.to_bytes(2, "little") for number in (*place, *size)) + b"\x81"
+        return head + bytes((colour + [0] * 12)[:12]) + b"\2" + data
+    red, green, blue, yellow = [255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 0]
+    hole = [1 if x < 32 and y < 32 else 0 for y in range(64) for x in range(64)]
+    with open(out, "wb") as file:
+        file.write(b"GIF89a\x40\0\x40\0\0\0\0\x21\xff\x0bNETSCAPE2.0\3\1\0\0\0")
+        file.write(frame((0, 0), (64, 64), red, [0] * 4096, 1))
+        file.write(frame((8, 8), (24, 24), green, [0] * 576, 2))
+        file.write(frame((8, 8), (24, 24), blue, [0] * 576, 3))
+        file.write(frame((0, 0), (64, 64), yellow + red, hole, 1, 1))
+        file.write(b";")
+
+
+def blocks(image):
+    """The compressed data of a GIF frame of at most four colours, as
+    codes that are never strings (each three bits, the strings begun anew
+    before they need four)."""
+    codes = []
+    for index, number in enumerate(image.getdata()):
+        if index % 2 == 0:
+            codes.append(4)
+        codes.append(number)
+    codes.append(5)
+    bits = sum(code << 3 * index for index, code in enumerate(codes))
+    data = bits.to_bytes((3 * len(codes) + 7) // 8, "little")
+    for start in range(0, len(data), 255):
+        block = data[start:start + 255]
+        yield bytes([len(block)]) + block
+    yield b"\0"
+
+
 def main():
     os.makedirs(SITE, exist_ok=True)
 
@@ -61,11 +103,28 @@ def main():
     frames = [Image.new("RGB", (64, 64), colour) for colour in ((255, 0, 0), (0, 255, 0), (0, 0, 255))]
     frames[0].save(path("moving.webp"), save_all=True, append_images=frames[1:], duration=60, loop=0, lossless=True)
     vast(path("moving.webp"), path("vast.webp"))
+    solid.convert("P", palette=Image.Palette.ADAPTIVE).save(path("whole.gif"), interlace=0)
+    # (Four colours and nothing; the rows in four passes.)
+    flat = Image.new("P", (96, 64), 3)
+    flat.putpalette([255, 0, 0, 0, 255, 0, 0, 0, 255, 9, 9, 9, 240, 200, 16])
+    for box, number in (((0, 0, 48, 32), 0), ((48, 0, 96, 32), 1), ((0, 32, 48, 64), 2), ((60, 40, 84, 56), 4)):
+        flat.paste(number, box)
+    flat.save(path("passes.gif"), interlace=1, transparency=3)
+    moving_gif(path("moving.gif"))
+    # The header of a picture of one pixel and nothing else, as pages have
+    # it for no picture.
+    with open(path("tiny.gif"), "wb") as file:
+        file.write(b"GIF89a\1\0\1\0\0\0\0,")
+    quarters(900, 600, False).convert("P", palette=Image.Palette.ADAPTIVE).save(path("large.gif"), interlace=0)
     quarters(900, 600).save(path("large.webp"), lossless=True, exact=True)
     quarters(900, 600, False).save(path("large.jpg"), quality=60)
     with open(path("large.jpg"), "rb") as file:
         whole = file.read()
     with open(path("cut.jpg"), "wb") as file:
+        file.write(whole[:len(whole) // 2])
+    with open(path("large.gif"), "rb") as file:
+        whole = file.read()
+    with open(path("cut.gif"), "wb") as file:
         file.write(whole[:len(whole) // 2])
     with open(path("a.png"), "rb") as file:
         whole = file.read()

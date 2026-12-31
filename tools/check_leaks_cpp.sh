@@ -117,7 +117,7 @@ expect "$work/big.txt" "left out by the snapshot: 12 places (64 KiB)" "what the 
 expect "$work/big.txt" "the program's file 1000 KiB" "the program's file is a part"
 expect "$work/big.txt" "blocks 72 KiB, mappings the program asked for 512 KiB" "the parts: the blocks (with those left out) and the mappings"
 "$codemap" memory "$work/big.memory" area style > "$work/area.txt" 2>&1 || true
-if grep -q "StyleRule" "$work/area.txt" && ! grep -q "MarkedBlock" "$work/area.txt"; then echo "ok   area TEXT: one area's places"; else fail "area style: $(to_end head -c 400 "$work/area.txt")"; fi
+if grep -q "StyleRule" "$work/area.txt" && ! grep -q "MarkedBlock" "$work/area.txt"; then echo "ok   area TEXT: one area's places"; else fail "area style: $(head -c 400 "$work/area.txt")"; fi
 
 if [[ $failures -ne 0 ]]; then
     echo "check_leaks_cpp.sh: $failures failed"

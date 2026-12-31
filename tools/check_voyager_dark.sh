@@ -118,11 +118,11 @@ show() {
 }
 said() { grep -qxF -- "voyager: $2" "$work/$1.log" || { cat "$work/$1.log" >&2; fail "$3"; }; }
 unsaid() { ! grep -qxF -- "voyager: $2" "$work/$1.log" || { cat "$work/$1.log" >&2; fail "$3"; }; }
-# (The window is 960 by 640: the sidebar 220 wide, the toolbar above the
+# (The window is 1440 by 900: the sidebar 220 wide, the toolbar above the
 # page 42 high, the moon at its right end.)
 page_x=220
 page_y=42
-moon="940 21"
+moon="1420 21"
 click() { printf 'pointer %s\npress 272\nrelease 272\n' "$1"; }
 keys() { local key; for key in "$@"; do printf 'down %s\n' "$key"; done; for (( key = $#; key > 0; --key )); do printf 'up %s\n' "${!key}"; done; }
 # The pixel at (X, Y) of the page in a picture, as RRGGBB; whether it is dark.
@@ -147,7 +147,7 @@ if wanted 2; then
         keys 29 20                                  # Ctrl+T
         printf 'wait 1200\ntype http://127.0.0.1:%s/slow.html\nenter\nwait 4500\nshot %s\n' "$port" "$work/$1-slow.ppm"
         keys 29 19                                  # Ctrl+R
-        printf 'wait 4000\nresize 1300 900\nwait 1200\nresize 800 500\nwait 1200\nresize 960 640\nwait 800\n'
+        printf 'wait 4000\nresize 1300 900\nwait 1200\nresize 800 500\nwait 1200\nresize 1440 900\nwait 800\n'
         keys 29 38                                  # Ctrl+L
         printf 'wait 300\ntype file://%s\nenter\nwait 2500\n' "$light"
         keys 56 105                                 # Alt+Left

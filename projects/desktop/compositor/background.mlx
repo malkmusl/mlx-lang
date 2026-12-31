@@ -12,10 +12,26 @@
 // tint-color), which every app of the desktop follows (std.ui.appearance,
 // std.ui.theme), so the whole desktop takes its colours from the
 // background.
+//
+// Reading, decoding and scaling a wallpaper takes a quarter of a second
+// and more (shared/picture.mlx has the figures), so only the first
+// background is made where it is wanted: nothing is on the screen yet.
+// Every later one (another wallpaper or colour in the settings, another
+// size of the output) is made beside the loop, by a task of std.task's
+// works, and the loop takes it when it is there (`attend`). Until then
+// the frames show the picture they have, stretched to the output when
+// that has another size now. The program's loop says that it attends
+// (`open`) and waits on `waited` beside what it watches; without that (a
+// test of the scene, a module's own copy of this code) every background
+// is made where it is wanted, as before. So it is with the card's
+// renderer, which copies the background into its own memory when it is
+// told to: nothing is changed there.
 const std = @import("std")
 const xdg = @import("std.xdg")
+const task = @import("std.task")
 const ui_scheme = @import("std.ui.scheme")
 const backdrop = @import("../shared/backdrop.mlx")
+const picture = @import("../shared/picture.mlx")
 const state = @import("./state.mlx")
 
 const Compositor = state.Compositor
@@ -40,13 +56,156 @@ pub fn copyRow(compositor: *const Compositor, into: usize, x: usize, y: usize, c
 }
 
 // Makes the background and the scheme when they are wanted (the settings
-// changed them) or the output's size changed; true when it made them.
+// changed them) or the output's size changed; true when the background's
+// pixels are others now. Where the loop makes backgrounds beside itself
+// and there is one to show meanwhile, it is not made here: one that is
+// wanted stays as it is until `attend` has the new one, and one of
+// another size is stretched to the output.
 pub fn ensure(compositor: *Compositor) -> bool {
     const sized = compositor.*.backgroundWidth == compositor.*.width && compositor.*.backgroundHeight == compositor.*.height
     if compositor.*.background != 0 && sized && !compositor.*.backgroundWanted { return false }
+    if beside(compositor) && compositor.*.background != 0 && compositor.*.width != 0 && compositor.*.height != 0 {
+        if sized { return false }
+        stretch(compositor)
+        return true
+    }
     compositor.*.backgroundWanted = false
     make(compositor)
+    // (What the loop asks for from here on is measured against this one.)
+    if compositor.*.backgroundComing != 0 {
+        const coming = comingOf(compositor)
+        coming.*.width = compositor.*.backgroundWidth
+        coming.*.height = compositor.*.backgroundHeight
+    }
     return true
+}
+
+// ---------------------------------------------------------------------------
+// Beside the loop
+
+// What the loop has of the background that is being made: the works of
+// its loop, the place the picture is posted to, and the size of the one
+// asked for last (or made here last).
+const Coming = struct {
+    works: task.Works
+    place: task.Work(picture.Picture)
+    width: usize
+    height: usize
+}
+
+fn comingOf(compositor: *const Compositor) -> *Coming { unsafe { return @ptrFromInt(*Coming, compositor.*.backgroundComing) } }
+
+// Whether backgrounds are made beside the loop now: the loop attends and
+// the processor composes.
+fn beside(compositor: *const Compositor) -> bool { return compositor.*.backgroundComing != 0 && compositor.*.renderer == 0 }
+
+// The loop attends from here on: before its first turn. Nothing is
+// started by it (no thread, no descriptor) until a background is asked
+// for.
+pub fn open(compositor: *Compositor) -> void {
+    if compositor.*.backgroundComing != 0 { return }
+    const coming: *Coming = unsafe { @ptrCast(*Coming, state.allocate(compositor, @sizeOf(Coming))) }
+    coming.* = Coming.{ .works = task.Works.init(), .place = task.Work(picture.Picture).init(), .width = compositor.*.backgroundWidth, .height = compositor.*.backgroundHeight }
+    compositor.*.backgroundComing = @intFromPtr(coming)
+}
+
+// What the loop waits on for the picture, asked before each wait;
+// negative: nothing (none was ever asked for).
+pub fn waited(compositor: *const Compositor) -> isize {
+    if compositor.*.backgroundComing == 0 { return -1 }
+    return task.waited(comingOf(compositor).*.works.wake().token())
+}
+
+// A turn of the loop. Begins the background that is wanted, or that the
+// output's size asks for (whatever was being made before is given up),
+// and takes the one that has come: true when the background and the
+// scheme are new, and the caller draws everything again with the colours
+// that follow them. A picture that came for a size the output no longer
+// has is dropped; the one for the size it has now is on its way.
+pub fn attend(compositor: *Compositor) -> bool {
+    if compositor.*.backgroundComing == 0 { return false }
+    const coming = comingOf(compositor)
+    const width = compositor.*.width
+    const height = compositor.*.height
+    if beside(compositor) && compositor.*.background != 0 && width != 0 && height != 0 && (compositor.*.backgroundWanted || coming.*.width != width || coming.*.height != height) {
+        compositor.*.backgroundWanted = false
+        coming.*.width = width
+        coming.*.height = height
+        picture.begin(&coming.*.place, &coming.*.works, picture.request(&compositor.*.wallpaper, compositor.*.accentSeed, width, height))
+    }
+    // (The wake is taken, or the loop's wait would come back at once.)
+    _ = coming.*.works.look()
+    var changed = false
+    while coming.*.place.has() {
+        var made = coming.*.place.take()
+        if made.width == compositor.*.width && made.height == compositor.*.height && made.pixels.items().length == made.width * made.height {
+            install(compositor, &made)
+            changed = true
+        }
+    }
+    if coming.*.place.takeEnd() && coming.*.place.state() == task.WorkState.failed {
+        // (Given up for a newer one, or no memory: the background stays.)
+        @discardError(coming.*.place.failure())
+    }
+    return changed
+}
+
+// Whether a background is being made beside the loop.
+pub fn isComing(compositor: *const Compositor) -> bool {
+    return compositor.*.backgroundComing != 0 && comingOf(compositor).*.place.state() == task.WorkState.running
+}
+
+// The loop has ended: what was being made is cancelled and has ended when
+// this returns, and nothing of it stays.
+pub fn close(compositor: *Compositor) -> void {
+    if compositor.*.backgroundComing == 0 { return }
+    const coming = comingOf(compositor)
+    coming.*.works.close()
+    coming.*.place.cancel()
+    unsafe { state.release(compositor, @ptrFromInt([*]u8, compositor.*.backgroundComing), @sizeOf(Coming)) }
+    compositor.*.backgroundComing = 0
+}
+
+// The picture that came is the background from here on, and its scheme
+// the desktop's.
+fn install(compositor: *Compositor, made: *const picture.Picture) -> void {
+    const sized = compositor.*.backgroundWidth == made.*.width && compositor.*.backgroundHeight == made.*.height
+    if !sized || compositor.*.background == 0 {
+        release(compositor)
+        compositor.*.background = @intFromPtr(state.allocate(compositor, made.*.width * made.*.height * 4))
+        compositor.*.backgroundWidth = made.*.width
+        compositor.*.backgroundHeight = made.*.height
+    }
+    state.copyPixels(compositor.*.background, @intFromPtr(made.*.pixels.items().pointer), made.*.width * made.*.height)
+    var scheme = made.*.scheme
+    took(compositor, &scheme, made.*.wallpaper)
+}
+
+// The background at the output's size out of the one there is, each
+// pixel the nearest of it: what the frames show while the picture of the
+// new size is being made.
+fn stretch(compositor: *Compositor) -> void {
+    const width = compositor.*.width
+    const height = compositor.*.height
+    const old_width = compositor.*.backgroundWidth
+    const old_height = compositor.*.backgroundHeight
+    const from: [*]const u32 = unsafe { @ptrFromInt([*]const u32, compositor.*.background) }
+    const into: [*]u32 = unsafe { @ptrCast([*]u32, state.allocate(compositor, width * height * 4)) }
+    var y: usize = 0
+    while y < height {
+        const row = y * old_height / height * old_width
+        const line = y * width
+        var x: usize = 0
+        while x < width {
+            into[line + x] = from[row + x * old_width / width]
+            x += 1
+        }
+        y += 1
+    }
+    release(compositor)
+    compositor.*.background = @intFromPtr(into)
+    compositor.*.backgroundWidth = width
+    compositor.*.backgroundHeight = height
 }
 
 fn release(compositor: *Compositor) -> void {
@@ -66,20 +225,27 @@ fn make(compositor: *Compositor) -> void {
     var scheme: ui_scheme.Scheme = undefined
     const pixels: [*]u32 = unsafe { @ptrFromInt([*]u32, compositor.*.background) }
     const used = backdrop.make(pixels, width, height, wallpaperPath(compositor), compositor.*.accentSeed, compositor.*.allocator, &scheme)
+    took(compositor, &scheme, used)
+}
+
+// The background was made, `used`: of the wallpaper. Its scheme is the
+// desktop's from here on, published when it is another, and what
+// happened is said.
+fn took(compositor: *Compositor, scheme: *ui_scheme.Scheme, used: bool) -> void {
     if hasWallpaper(compositor) && !used {
         say("background: cannot read the wallpaper ")
         say(std.text.cString(wallpaperPath(compositor)))
         say("; the colours make it\n")
     }
-    scheme.glassAlpha = compositor.*.titleAlpha
-    const changed = !ui_scheme.same(&scheme, &compositor.*.scheme)
-    compositor.*.scheme = scheme
+    scheme.*.glassAlpha = compositor.*.titleAlpha
+    const changed = !ui_scheme.same(scheme, &compositor.*.scheme)
+    compositor.*.scheme = scheme.*
     if changed { publish(compositor) }
     if compositor.*.verbose {
         var text: [8]u8 = undefined
         const bytes: [*]u8 = &text
         say("background: accent ")
-        say(bytes[0..ui_scheme.formatColor(scheme.accent, bytes, 0)])
+        say(bytes[0..ui_scheme.formatColor(scheme.*.accent, bytes, 0)])
         say(if used { " (wallpaper)\n" } else { " (colours)\n" })
     }
 }

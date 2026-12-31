@@ -14,7 +14,10 @@
 // so its bytes stand on their own. For a video, startVideo keeps every
 // row's bytes and encodeFrame codes again only the rows a frame changed
 // (the damage the compositor reports): a desktop that mostly stands still
-// costs little. A block of one colour skips the DCT.
+// costs little, and the rows that did change are coded by tasks, a row
+// each (std.task; a program that only encodes pictures, or whose frames
+// change in one row at a time, starts no pool). A block of one colour
+// skips the DCT.
 
 // Decoding is libjpeg-turbo's, byte for byte (std/src/jpeg/read.mlx,
 // output.mlx and samples.mlx): baseline and progressive Huffman-coded
@@ -36,6 +39,7 @@
 
 const allocator_module = @import("../bootstrap/allocator.mlx")
 const zs = @import("./flate/stream.mlx")
+const task = @import("./task.mlx")
 const raster = @import("./pixels.mlx")
 pub const read = @import("./jpeg/read.mlx")
 pub const output = @import("./jpeg/output.mlx")
@@ -75,13 +79,35 @@ pub const Encoder = struct {
     rowLengths: [*]usize
     videoWidth: usize
     videoHeight: usize
-    // The output while encoding.
+    // What the rows a frame changed need to be coded by tasks: a job and
+    // an output a row (startVideo makes them).
+    jobs: [*]RowJob
+    rowBits: [*]Bits
+    // The output while encoding (a picture's, a frame's headers).
+    writer: Bits
+}
+
+// Where coded bytes go, and the bits not yet a byte. The encoder has one
+// for what it writes in order; a row coded by a task has its own, so
+// that rows can be coded at the same time.
+const Bits = struct {
     out: [*]u8
     capacity: usize
     length: usize
     overflow: bool
     bitBuffer: u32
     bitCount: u32
+}
+
+// A row of a frame for a task: the encoder (its tables, which are only
+// read then), the pixels and the row's own Bits as addresses, and the
+// row.
+const RowJob = struct {
+    encoder: usize
+    pixels: usize
+    bits: usize
+    stride: usize
+    row: usize
 }
 
 // A table field of the encoder's, by its offset.
@@ -188,128 +214,129 @@ pub fn init(encoder: *Encoder, quality: u32) -> void {
 // ---------------------------------------------------------------------------
 // Output
 
-fn byte(encoder: *Encoder, value: u32) -> void {
-    if encoder.*.length >= encoder.*.capacity {
-        encoder.*.overflow = true
+fn byte(w: *Bits, value: u32) -> void {
+    if w.*.length >= w.*.capacity {
+        w.*.overflow = true
         return
     }
-    encoder.*.out[encoder.*.length] = @intCast(u8, value & 255)
-    encoder.*.length += 1
+    w.*.out[w.*.length] = @intCast(u8, value & 255)
+    w.*.length += 1
 }
 
-fn word(encoder: *Encoder, value: u32) -> void {
-    byte(encoder, value >> 8)
-    byte(encoder, value)
+fn word(w: *Bits, value: u32) -> void {
+    byte(w, value >> 8)
+    byte(w, value)
 }
 
 // `size` bits of `code`, most significant first (a 0xFF in the data is
 // followed by a 0).
-fn putBits(encoder: *Encoder, code: u32, size: u32) -> void {
-    encoder.*.bitBuffer = (encoder.*.bitBuffer << size) | (code & ((@intCast(u32, 1) << size) - 1))
-    encoder.*.bitCount += size
-    while encoder.*.bitCount >= 8 {
-        const value = (encoder.*.bitBuffer >> (encoder.*.bitCount - 8)) & 255
-        byte(encoder, value)
-        if value == 255 { byte(encoder, 0) }
-        encoder.*.bitCount -= 8
+fn putBits(w: *Bits, code: u32, size: u32) -> void {
+    w.*.bitBuffer = (w.*.bitBuffer << size) | (code & ((@intCast(u32, 1) << size) - 1))
+    w.*.bitCount += size
+    while w.*.bitCount >= 8 {
+        const value = (w.*.bitBuffer >> (w.*.bitCount - 8)) & 255
+        byte(w, value)
+        if value == 255 { byte(w, 0) }
+        w.*.bitCount -= 8
     }
 }
 
 // The rest of a byte filled with ones.
-fn flushBits(encoder: *Encoder) -> void {
-    if encoder.*.bitCount > 0 { putBits(encoder, 127, 8 - encoder.*.bitCount) }
-    encoder.*.bitBuffer = 0
-    encoder.*.bitCount = 0
+fn flushBits(w: *Bits) -> void {
+    if w.*.bitCount > 0 { putBits(w, 127, 8 - w.*.bitCount) }
+    w.*.bitBuffer = 0
+    w.*.bitCount = 0
 }
 
 fn headers(encoder: *Encoder, width: usize, height: usize) -> void {
+    const w = &encoder.*.writer
     const interval = (width + 15) / 16
     // SOI, APP0 (JFIF 1.1, no thumbnail).
-    word(encoder, 65496)
-    word(encoder, 65504)
-    word(encoder, 16)
-    byte(encoder, 74)
-    byte(encoder, 70)
-    byte(encoder, 73)
-    byte(encoder, 70)
-    byte(encoder, 0)
-    word(encoder, 257)
-    byte(encoder, 0)
-    word(encoder, 1)
-    word(encoder, 1)
-    word(encoder, 0)
+    word(w, 65496)
+    word(w, 65504)
+    word(w, 16)
+    byte(w, 74)
+    byte(w, 70)
+    byte(w, 73)
+    byte(w, 70)
+    byte(w, 0)
+    word(w, 257)
+    byte(w, 0)
+    word(w, 1)
+    word(w, 1)
+    word(w, 0)
     // DQT: the two tables, 8-bit.
-    word(encoder, 65499)
-    word(encoder, 132)
-    byte(encoder, 0)
+    word(w, 65499)
+    word(w, 132)
+    byte(w, 0)
     var index: usize = 0
     while index < 64 {
-        byte(encoder, @intCast(u32, encoder.*.lumTable[index]))
+        byte(w, @intCast(u32, encoder.*.lumTable[index]))
         index += 1
     }
-    byte(encoder, 1)
+    byte(w, 1)
     index = 0
     while index < 64 {
-        byte(encoder, @intCast(u32, encoder.*.chromTable[index]))
+        byte(w, @intCast(u32, encoder.*.chromTable[index]))
         index += 1
     }
     // SOF0: 8 bits, the size, Y at 2x2 with table 0, Cb and Cr at 1x1 with
     // table 1.
-    word(encoder, 65472)
-    word(encoder, 17)
-    byte(encoder, 8)
-    word(encoder, @intCast(u32, height))
-    word(encoder, @intCast(u32, width))
-    byte(encoder, 3)
-    byte(encoder, 1)
-    byte(encoder, 34)
-    byte(encoder, 0)
-    byte(encoder, 2)
-    byte(encoder, 17)
-    byte(encoder, 1)
-    byte(encoder, 3)
-    byte(encoder, 17)
-    byte(encoder, 1)
+    word(w, 65472)
+    word(w, 17)
+    byte(w, 8)
+    word(w, @intCast(u32, height))
+    word(w, @intCast(u32, width))
+    byte(w, 3)
+    byte(w, 1)
+    byte(w, 34)
+    byte(w, 0)
+    byte(w, 2)
+    byte(w, 17)
+    byte(w, 1)
+    byte(w, 3)
+    byte(w, 17)
+    byte(w, 1)
     // DHT: the four tables in one segment.
-    word(encoder, 65476)
-    word(encoder, 2 + 4 * 17 + 348)
+    word(w, 65476)
+    word(w, 2 + 4 * 17 + 348)
     var table: usize = 0
     var at: usize = 0
     while table < 4 {
         // Class (DC 0, AC 1) and number (luminance 0, chrominance 1).
-        byte(encoder, @intCast(u32, (table / 2) * 16 + table % 2))
+        byte(w, @intCast(u32, (table / 2) * 16 + table % 2))
         var count: usize = 0
         var symbols: usize = 0
         while count < 16 {
-            byte(encoder, @intCast(u32, encoder.*.bits[table * 16 + count]))
+            byte(w, @intCast(u32, encoder.*.bits[table * 16 + count]))
             symbols += @intCast(usize, encoder.*.bits[table * 16 + count])
             count += 1
         }
         count = 0
         while count < symbols {
-            byte(encoder, @intCast(u32, encoder.*.values[at + count]))
+            byte(w, @intCast(u32, encoder.*.values[at + count]))
             count += 1
         }
         at += symbols
         table += 1
     }
     // DRI: a restart after each row of blocks.
-    word(encoder, 65501)
-    word(encoder, 4)
-    word(encoder, @intCast(u32, interval))
+    word(w, 65501)
+    word(w, 4)
+    word(w, @intCast(u32, interval))
     // SOS: the three components, their tables, the whole spectrum.
-    word(encoder, 65498)
-    word(encoder, 12)
-    byte(encoder, 3)
-    byte(encoder, 1)
-    byte(encoder, 0)
-    byte(encoder, 2)
-    byte(encoder, 17)
-    byte(encoder, 3)
-    byte(encoder, 17)
-    byte(encoder, 0)
-    byte(encoder, 63)
-    byte(encoder, 0)
+    word(w, 65498)
+    word(w, 12)
+    byte(w, 3)
+    byte(w, 1)
+    byte(w, 0)
+    byte(w, 2)
+    byte(w, 17)
+    byte(w, 3)
+    byte(w, 17)
+    byte(w, 0)
+    byte(w, 63)
+    byte(w, 0)
 }
 
 // ---------------------------------------------------------------------------
@@ -382,15 +409,15 @@ fn category(value: i32) -> u32 {
 
 // A value's bits after its category (negative ones less one, as JPEG
 // writes them).
-fn putValue(encoder: *Encoder, value: i32, size: u32) -> void {
+fn putValue(w: *Bits, value: i32, size: u32) -> void {
     if size == 0 { return }
     const bits = if value < 0 { @bitCast(u32, value - 1) } else { @bitCast(u32, value) }
-    putBits(encoder, bits, size)
+    putBits(w, bits, size)
 }
 
 // A block (level-shifted samples) transformed, quantized and written;
 // `previous` is the component's last DC.
-fn block(encoder: *Encoder, data: [*]f32, divisor: [*]f32, previous: *i32, chroma: bool) -> void {
+fn block(encoder: *Encoder, w: *Bits, data: [*]f32, divisor: [*]f32, previous: *i32, chroma: bool) -> void {
     // One colour: only the DC (the DCT's first term is 64 times it).
     const first = data[0]
     var flat = true
@@ -411,13 +438,13 @@ fn block(encoder: *Encoder, data: [*]f32, divisor: [*]f32, previous: *i32, chrom
         const flat_size = category(flat_difference)
         const flat_slot = @intCast(usize, flat_size)
         if chroma {
-            putBits(encoder, encoder.*.dcChromCode[flat_slot], encoder.*.dcChromSize[flat_slot])
-            putValue(encoder, flat_difference, flat_size)
-            putBits(encoder, encoder.*.acChromCode[0], encoder.*.acChromSize[0])
+            putBits(w, encoder.*.dcChromCode[flat_slot], encoder.*.dcChromSize[flat_slot])
+            putValue(w, flat_difference, flat_size)
+            putBits(w, encoder.*.acChromCode[0], encoder.*.acChromSize[0])
         } else {
-            putBits(encoder, encoder.*.dcLumCode[flat_slot], encoder.*.dcLumSize[flat_slot])
-            putValue(encoder, flat_difference, flat_size)
-            putBits(encoder, encoder.*.acLumCode[0], encoder.*.acLumSize[0])
+            putBits(w, encoder.*.dcLumCode[flat_slot], encoder.*.dcLumSize[flat_slot])
+            putValue(w, flat_difference, flat_size)
+            putBits(w, encoder.*.acLumCode[0], encoder.*.acLumSize[0])
         }
         return
     }
@@ -438,11 +465,11 @@ fn block(encoder: *Encoder, data: [*]f32, divisor: [*]f32, previous: *i32, chrom
     const size = category(difference)
     const slot = @intCast(usize, size)
     if chroma {
-        putBits(encoder, encoder.*.dcChromCode[slot], encoder.*.dcChromSize[slot])
+        putBits(w, encoder.*.dcChromCode[slot], encoder.*.dcChromSize[slot])
     } else {
-        putBits(encoder, encoder.*.dcLumCode[slot], encoder.*.dcLumSize[slot])
+        putBits(w, encoder.*.dcLumCode[slot], encoder.*.dcLumSize[slot])
     }
-    putValue(encoder, difference, size)
+    putValue(w, difference, size)
     var run: u32 = 0
     index = 1
     while index < 64 {
@@ -451,25 +478,25 @@ fn block(encoder: *Encoder, data: [*]f32, divisor: [*]f32, previous: *i32, chrom
             run += 1
         } else {
             while run > 15 {
-                if chroma { putBits(encoder, encoder.*.acChromCode[240], encoder.*.acChromSize[240]) } else { putBits(encoder, encoder.*.acLumCode[240], encoder.*.acLumSize[240]) }
+                if chroma { putBits(w, encoder.*.acChromCode[240], encoder.*.acChromSize[240]) } else { putBits(w, encoder.*.acLumCode[240], encoder.*.acLumSize[240]) }
                 run -= 16
             }
             const bits = category(value)
             const symbol = @intCast(usize, run * 16 + bits)
-            if chroma { putBits(encoder, encoder.*.acChromCode[symbol], encoder.*.acChromSize[symbol]) } else { putBits(encoder, encoder.*.acLumCode[symbol], encoder.*.acLumSize[symbol]) }
-            putValue(encoder, value, bits)
+            if chroma { putBits(w, encoder.*.acChromCode[symbol], encoder.*.acChromSize[symbol]) } else { putBits(w, encoder.*.acLumCode[symbol], encoder.*.acLumSize[symbol]) }
+            putValue(w, value, bits)
             run = 0
         }
         index += 1
     }
     if run > 0 {
-        if chroma { putBits(encoder, encoder.*.acChromCode[0], encoder.*.acChromSize[0]) } else { putBits(encoder, encoder.*.acLumCode[0], encoder.*.acLumSize[0]) }
+        if chroma { putBits(w, encoder.*.acChromCode[0], encoder.*.acChromSize[0]) } else { putBits(w, encoder.*.acLumCode[0], encoder.*.acLumSize[0]) }
     }
 }
 
 // Row `row` of 16-pixel blocks, appended to the output: its blocks, the
 // bits padded to a byte, and (but after the last row) its RST marker.
-fn encodeRow(encoder: *Encoder, pixels: [*]const u32, width: usize, height: usize, stride: usize, row: usize) -> void {
+fn encodeRow(encoder: *Encoder, w: *Bits, pixels: [*]const u32, width: usize, height: usize, stride: usize, row: usize) -> void {
     var luma: [256]f32 = undefined
     var blue: [64]f32 = undefined
     var red: [64]f32 = undefined
@@ -489,7 +516,7 @@ fn encodeRow(encoder: *Encoder, pixels: [*]const u32, width: usize, height: usiz
     var previous_red: i32 = 0
     const top = row * 16
     var left: usize = 0
-    while left < width && !encoder.*.overflow {
+    while left < width && !w.*.overflow {
         // The MCU's 16x16 pixels (the edges repeated past the image):
         // luminance per pixel, colour summed per 2x2.
         var sum: usize = 0
@@ -540,48 +567,50 @@ fn encodeRow(encoder: *Encoder, pixels: [*]const u32, width: usize, height: usiz
                 block_values[at] = luma_values[origin + (at / 8) * 16 + at % 8]
                 at += 1
             }
-            block(encoder, block_values, lum_divisor, &previous_y, false)
+            block(encoder, w, block_values, lum_divisor, &previous_y, false)
             quarter += 1
         }
-        block(encoder, blue_values, chrom_divisor, &previous_blue, true)
-        block(encoder, red_values, chrom_divisor, &previous_red, true)
+        block(encoder, w, blue_values, chrom_divisor, &previous_blue, true)
+        block(encoder, w, red_values, chrom_divisor, &previous_red, true)
         left += 16
     }
-    flushBits(encoder)
+    flushBits(w)
     if (row + 1) * 16 < height {
-        byte(encoder, 255)
-        byte(encoder, @intCast(u32, 208 + row % 8))
+        byte(w, 255)
+        byte(w, @intCast(u32, 208 + row % 8))
     }
 }
 
-fn begin(encoder: *Encoder, out: [*]u8, capacity: usize) -> void {
-    encoder.*.out = out
-    encoder.*.capacity = capacity
-    encoder.*.length = 0
-    encoder.*.overflow = false
-    encoder.*.bitBuffer = 0
-    encoder.*.bitCount = 0
+fn begin(w: *Bits, out: [*]u8, capacity: usize) -> void {
+    w.*.out = out
+    w.*.capacity = capacity
+    w.*.length = 0
+    w.*.overflow = false
+    w.*.bitBuffer = 0
+    w.*.bitCount = 0
 }
 
 // Encodes `width` x `height` pixels (rows `stride` words apart) into
 // `out`: the JPEG's length, 0 when it did not fit in `capacity`.
 pub fn encode(encoder: *Encoder, pixels: [*]const u32, width: usize, height: usize, stride: usize, out: [*]u8, capacity: usize) -> usize {
-    begin(encoder, out, capacity)
+    const w = &encoder.*.writer
+    begin(w, out, capacity)
     if width == 0 || height == 0 || width > 65535 || height > 65535 { return 0 }
     headers(encoder, width, height)
     var row: usize = 0
-    while row * 16 < height && !encoder.*.overflow {
-        encodeRow(encoder, pixels, width, height, stride, row)
+    while row * 16 < height && !w.*.overflow {
+        encodeRow(encoder, w, pixels, width, height, stride, row)
         row += 1
     }
     // EOI.
-    word(encoder, 65497)
-    if encoder.*.overflow { return 0 }
-    return encoder.*.length
+    word(w, 65497)
+    if w.*.overflow { return 0 }
+    return w.*.length
 }
 
-// A video of `width` x `height` frames: room for each row's bytes (from
-// `allocator`). False when there is no memory for it.
+// A video of `width` x `height` frames: room for each row's bytes and a
+// job for each row (from `allocator`). False when there is no memory for
+// it.
 pub fn startVideo(encoder: *Encoder, width: usize, height: usize, allocator: Allocator) -> bool {
     encoder.*.rows = (height + 15) / 16
     encoder.*.rowCapacity = ((width + 15) / 16) * 16 * 16 * 3 + 64
@@ -589,9 +618,20 @@ pub fn startVideo(encoder: *Encoder, width: usize, height: usize, allocator: All
     encoder.*.videoHeight = height
     const bytes = allocator.alloc(encoder.*.rows * encoder.*.rowCapacity, 16)
     const lengths = allocator.alloc(encoder.*.rows * 8, 16)
-    if bytes == null || lengths == null { return false }
+    const jobs = allocator.alloc(encoder.*.rows * (@sizeOf(RowJob) + @sizeOf(Bits)), 16)
+    if bytes == null || lengths == null || jobs == null {
+        if bytes != null { allocator.free(bytes.?, encoder.*.rows * encoder.*.rowCapacity, 16) }
+        if lengths != null { allocator.free(lengths.?, encoder.*.rows * 8, 16) }
+        if jobs != null { allocator.free(jobs.?, encoder.*.rows * (@sizeOf(RowJob) + @sizeOf(Bits)), 16) }
+        encoder.*.rows = 0
+        return false
+    }
     encoder.*.rowBytes = bytes.?
-    unsafe { encoder.*.rowLengths = @ptrCast([*]usize, lengths.?) }
+    unsafe {
+        encoder.*.rowLengths = @ptrCast([*]usize, lengths.?)
+        encoder.*.jobs = @ptrCast([*]RowJob, jobs.?)
+        encoder.*.rowBits = @ptrCast([*]Bits, jobs.? + encoder.*.rows * @sizeOf(RowJob))
+    }
     var row: usize = 0
     while row < encoder.*.rows {
         encoder.*.rowLengths[row] = 0
@@ -601,9 +641,12 @@ pub fn startVideo(encoder: *Encoder, width: usize, height: usize, allocator: All
 }
 
 pub fn endVideo(encoder: *Encoder, allocator: Allocator) -> void {
+    if encoder.*.rows == 0 { return }
     allocator.free(encoder.*.rowBytes, encoder.*.rows * encoder.*.rowCapacity, 16)
     const lengths: [*]u8 = unsafe { @ptrCast([*]u8, encoder.*.rowLengths) }
     allocator.free(lengths, encoder.*.rows * 8, 16)
+    const jobs: [*]u8 = unsafe { @ptrCast([*]u8, encoder.*.jobs) }
+    allocator.free(jobs, encoder.*.rows * (@sizeOf(RowJob) + @sizeOf(Bits)), 16)
     encoder.*.rows = 0
 }
 
@@ -611,44 +654,70 @@ fn rowStart(encoder: *Encoder, row: usize) -> [*]u8 {
     return encoder.*.rowBytes + row * encoder.*.rowCapacity
 }
 
+// A job's row into the row's own bytes. (A task's: it reads the encoder's
+// tables and the pixels, and writes the row's bytes and its own job.)
+fn codeRow(job: *RowJob) -> void {
+    unsafe {
+        const encoder = @ptrFromInt(*Encoder, job.*.encoder)
+        const w = @ptrFromInt(*Bits, job.*.bits)
+        begin(w, rowStart(encoder, job.*.row), encoder.*.rowCapacity)
+        encodeRow(encoder, w, @ptrFromInt([*]const u32, job.*.pixels), encoder.*.videoWidth, encoder.*.videoHeight, job.*.stride, job.*.row)
+    }
+}
+
 // The next frame of the video into `out`: the rows from pixel row `top`
 // up to `bottom` (what changed) coded again, the others as they were. Its
 // length, 0 when it did not fit in `capacity` (rows * rowCapacity + 2048
-// always does).
+// always does). The rows to code are coded by tasks, a row each, when
+// there are several (a whole 1920 x 1080 frame is 68 of them); a row's
+// bytes do not depend on which thread made them, nor on the others.
 pub fn encodeFrame(encoder: *Encoder, pixels: [*]const u32, stride: usize, top: usize, bottom: usize, out: [*]u8, capacity: usize) -> usize {
     const width = encoder.*.videoWidth
     const height = encoder.*.videoHeight
+    var count: usize = 0
     var row: usize = 0
     while row < encoder.*.rows {
         const changed = row * 16 < bottom && (row + 1) * 16 > top
         if changed || encoder.*.rowLengths[row] == 0 {
-            begin(encoder, rowStart(encoder, row), encoder.*.rowCapacity)
-            encodeRow(encoder, pixels, width, height, stride, row)
-            encoder.*.rowLengths[row] = if encoder.*.overflow { 0 } else { encoder.*.length }
+            const job = &encoder.*.jobs[count]
+            job.*.encoder = @intFromPtr(encoder)
+            job.*.pixels = @intFromPtr(pixels)
+            job.*.bits = @intFromPtr(&encoder.*.rowBits[row])
+            job.*.stride = stride
+            job.*.row = row
+            count += 1
         }
         row += 1
     }
-    begin(encoder, out, capacity)
+    if count == 1 {
+        codeRow(&encoder.*.jobs[0])
+    } else if count > 1 {
+        task.parallel_for(encoder.*.jobs[0..count]) |job| { codeRow(job) }
+    }
+    var index: usize = 0
+    while index < count {
+        const coded = encoder.*.jobs[index].row
+        encoder.*.rowLengths[coded] = if encoder.*.rowBits[coded].overflow { 0 } else { encoder.*.rowBits[coded].length }
+        index += 1
+    }
+    const w = &encoder.*.writer
+    begin(w, out, capacity)
     headers(encoder, width, height)
     row = 0
-    while row < encoder.*.rows && !encoder.*.overflow {
+    while row < encoder.*.rows && !w.*.overflow {
         const bytes = rowStart(encoder, row)
         const length = encoder.*.rowLengths[row]
-        if encoder.*.length + length > capacity {
-            encoder.*.overflow = true
+        if w.*.length + length > capacity {
+            w.*.overflow = true
         } else {
-            var index: usize = 0
-            while index < length {
-                out[encoder.*.length + index] = bytes[index]
-                index += 1
-            }
-            encoder.*.length += length
+            zs.copy(@intFromPtr(out) + w.*.length, @intFromPtr(bytes), length)
+            w.*.length += length
         }
         row += 1
     }
-    word(encoder, 65497)
-    if encoder.*.overflow { return 0 }
-    return encoder.*.length
+    word(w, 65497)
+    if w.*.overflow { return 0 }
+    return w.*.length
 }
 
 // ---------------------------------------------------------------------------

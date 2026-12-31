@@ -156,8 +156,13 @@ pub const Process = struct {
     pub const SHARED_BASE: usize = 0x40000000000
     pub const INTERPRETER_BASE: usize = 0x80000000000
     pub const USER_LIMIT: usize = 0x800000000000
-    // How many argv and envp strings a program gets at most.
-    pub const MAX_STRINGS: usize = 256
+    // How many argv and how many envp strings a program gets at most (a
+    // shell's `cat f*` in a folder of some thousand files), how long one
+    // is with its NUL, and how much of the first stack all of them take:
+    // the program's own calls need the rest.
+    pub const MAX_STRINGS: usize = 8192
+    pub const STRING_MOST: usize = 128 * 1024
+    const STRINGS_ROOM: usize = STACK_SIZE / 4
     // The auxiliary vector's keys.
     const AT_NULL: usize = 0
     const AT_PHDR: usize = 3
@@ -390,6 +395,10 @@ pub const Process = struct {
         // out nothing else is there to take back; Scheduler.discard
         // closes what was copied, here and when the memory below is out.)
         if !self.*.files.copyFrom(&parent.*.files) { return false }
+        // (The parent's regions are read and its writable pages made
+        // copy-on-write: no fault of its other threads writes an entry
+        // meanwhile. Nothing runs in the child's space yet.)
+        parent.claim()
         if !self.*.regions.copyFrom(&parent.*.regions) { return false }
         const space = parent.*.space.clone()
         if !space.isValid() {
@@ -577,6 +586,7 @@ pub const Process = struct {
     // Its memory freed (the boot tables in use when it was its own), its
     // regions' frames too.
     pub fn releaseMemory(self: *Self) -> void {
+        self.claim()
         self.letGoObjects()
         self.letGoFiles()
         self.*.regions.release()
@@ -598,6 +608,15 @@ pub const Process = struct {
     // processor and is not left yet, has no other that could use the
     // space (one on its way out uses no address of it and loads other
     // tables before it does anything else): no look at the set.
+    // The space claimed by the kernel's holder (memory.mlx's claim):
+    // before anything of it is written (a region, a bound, an entry, a
+    // table), and before an entry is read that is then written by. From
+    // here to the kernel's unlock no other processor writes an entry of
+    // it in a page fault it makes without the kernel's lock
+    // (faults.mlx). Every function here that writes begins with it; one
+    // call costs a compare where the space was claimed already.
+    pub fn claim(self: *const Self) -> void { memory.claim(&self.*.loaded) }
+
     pub fn elsewhere(self: *const Self) -> bool {
         if self.*.threadCount <= 1 && self.*.leaving == 0 { return false }
         memory.bar(&self.*.loaded)
@@ -836,6 +855,7 @@ pub const Process = struct {
     // dropped its translation of the frame before, when the copy gets its
     // write bit; or it waits for room for that change first).
     fn breakForThread(self: *Self, address: usize, slot: *usize) -> bool {
+        self.claim()
         const hold = self.reaches()
         var k: usize = Change.MOST
         if hold {
@@ -865,6 +885,7 @@ pub const Process = struct {
     // made again). False when the page is not copy-on-write (the program
     // may not write it) or memory is out.
     fn ownForKernel(self: *Self, page: usize) -> bool {
+        self.claim()
         if self.*.changeCount != 0 {
             var k: usize = 0
             while k < Change.MOST {
@@ -933,6 +954,7 @@ pub const Process = struct {
     // [start, end) a region of `kind` (a memory object's: `object`, its
     // serial number); false when the table is full or memory is out.
     fn addRegion(self: *Self, start: usize, end: usize, kind: usize, object: usize) -> bool {
+        self.claim()
         if !self.*.regions.insert(Region.{ .start = start, .end = end, .kind = kind, .object = object }) { return false }
         // (A memory object's mapping holds the object: memoryobjects.mlx.)
         if kind == RegionKind.SHARED {
@@ -1033,6 +1055,7 @@ pub const Process = struct {
     // end, not each by an instruction of its own, which a buffer of a
     // frame's size made four thousand of.
     fn giveBack(self: *Self, from: usize, to: usize) -> void {
+        self.claim()
         const hold = self.*.changing != Change.MOST
         var page = from
         if to > from && to - from > FORGET_ONE_BY_ONE * Page.SIZE {
@@ -1068,6 +1091,7 @@ pub const Process = struct {
     // touched pages freed; false, with nothing changed, when it would
     // split a region and the table has no room for the second part.
     fn removeRange(self: *Self, start: usize, end: usize) -> bool {
+        self.claim()
         var position = self.*.regions.firstFrom(start)
         while position != regions_module.NONE {
             const region = self.*.regions.at(position).*
@@ -1117,6 +1141,7 @@ pub const Process = struct {
     // write, is all an access needs, so the access made again does not
     // fault again.)
     pub fn fault(self: *Self, address: usize, write: bool, user: bool) -> bool {
+        self.claim()
         if address >= USER_LIMIT { return false }
         // A page with a change that is not complete: the thread waits
         // for it, and its access is made again then (nobody gets a new
@@ -1210,7 +1235,15 @@ pub const Process = struct {
         var page = Page.down(address)
         while page < address + length {
             // (One walk of the tables a page: this runs at most calls.)
-            const e = self.*.space.pageEntry(page)
+            var e = self.*.space.pageEntry(page)
+            // (A page that is not there, or is to become the process's
+            // own: the space claimed, and the entry read again, since a
+            // fault of another thread may have made the page meanwhile.
+            // A page that is there and allows the access needs neither.)
+            if e & Page.PRESENT == 0 || (write && e & Page.WRITABLE == 0) {
+                self.claim()
+                e = self.*.space.pageEntry(page)
+            }
             if e & Page.PRESENT == 0 {
                 // (A held page: its change is completed in place first.)
                 if e != 0 { self.completeHeld(e) }
@@ -1298,7 +1331,11 @@ pub const Process = struct {
         const made = if written == 0 { @intCast(usize, 0) } else { address + (if written < length { written } else { length }) }
         var page = Page.down(address)
         while page < made {
-            const e = self.*.space.pageEntry(page)
+            var e = self.*.space.pageEntry(page)
+            if e & Page.PRESENT == 0 || e & Page.WRITABLE == 0 {
+                self.claim()
+                e = self.*.space.pageEntry(page)
+            }
             if e & Page.PRESENT == 0 {
                 if e != 0 { self.completeHeld(e) }
                 if !self.makePage(page, true) || self.*.space.pageEntry(page) & Page.WRITABLE == 0 { return false }
@@ -1353,12 +1390,12 @@ pub const Process = struct {
     }
 
     // A NUL-terminated string at `address`, its pages made; false when
-    // it is not the program's (or longer than a page). (A check only:
-    // what the kernel acts on it fetches with fetchString.)
+    // it is not the program's (or longer than STRING_MOST). (A check
+    // only: what the kernel acts on it fetches with fetchString.)
     pub fn prepareString(self: *Self, address: usize) -> bool {
         var at = address
-        while at < address + Page.SIZE {
-            if !self.prepare(at, 1, false) { return false }
+        while at - address < STRING_MOST {
+            if (at == address || at & (Page.SIZE - 1) == 0) && !self.prepare(at, 1, false) { return false }
             if User.read8(at) == 0 { return true }
             at += 1
         }
@@ -1453,6 +1490,7 @@ pub const Process = struct {
     // make the call again, and what would be left to answer is
     // no_memory with room there). The start, or Status.no_memory.
     fn place(self: *Self, size: usize, kind: usize, object: usize) -> isize {
+        self.claim()
         if size > MMAP_END - MMAP_BASE { return Status.no_memory }
         var again = true
         var start = self.fromFreed(size, false)
@@ -1623,6 +1661,7 @@ pub const Process = struct {
     // touched), as mmapAt's fixed path does; anywhere else nothing is
     // done. 0, or wait.AGAIN as mmapAt.
     pub fn dropPages(self: *Self, start: usize, length: usize) -> isize {
+        self.claim()
         const size = Page.up(length)
         if size == 0 { return 0 }
         const position = self.*.regions.firstFrom(start)
@@ -1646,6 +1685,7 @@ pub const Process = struct {
     // `keep`: a fixed place that is (partly) mapped already stays as it
     // is, and the answer is Status.exists (memory_map's flag 2).
     pub fn mmapAt(self: *Self, address: usize, length: usize, fixed: bool, keep: bool) -> isize {
+        self.claim()
         if length == 0 { return Status.invalid }
         // (Longer than the program's half: no room, and Page.up would
         // come round past zero.)
@@ -1659,6 +1699,11 @@ pub const Process = struct {
         while true {
             if start >= MMAP_END || size > MMAP_END - start { return Status.no_memory }
             const end = start + size
+            // (A region written here, with no function between that
+            // claims for itself: where the tests' kernel looks, the
+            // claim above is found or counted as forgotten, as for a
+            // writer of an entry, memory.mlx's Space.written.)
+            if memory.claimsChecked { self.*.space.written() }
             if self.*.regions.insertDisjoint(Region.{ .start = start, .end = end, .kind = RegionKind.ANONYMOUS, .object = 0 }) {
                 self.*.mmapNext = end + Page.SIZE
                 return @bitCast(isize, start)
@@ -1701,6 +1746,7 @@ pub const Process = struct {
     // the program started with is refused: a touch there would find those
     // first, and their zeros in the place of the file.)
     fn mapFixed(self: *Self, address: usize, size: usize, keep: bool, kind: usize, object: usize) -> isize {
+        self.claim()
         if address & (Page.SIZE - 1) != 0 || address >= USER_LIMIT || size > USER_LIMIT - address { return Status.invalid }
         const end = address + size
         // Pages with a change that is not complete get no new
@@ -1788,6 +1834,7 @@ pub const Process = struct {
     // anonymous mapping is cut out first; an exact existing reservation
     // is already the requested state.
     pub fn reserveAt(self: *Self, address: usize, length: usize) -> isize {
+        self.claim()
         if length == 0 { return Status.invalid }
         if length > USER_LIMIT { return Status.no_memory }
         const size = Page.up(length)
@@ -1836,6 +1883,7 @@ pub const Process = struct {
     // in a process that has had a second thread among the addresses given
     // back first (place). The start, or Status.no_memory.
     fn placeNext(self: *Self, size: usize, kind: usize, object: usize) -> isize {
+        self.claim()
         if self.*.reuses { return self.place(size, kind, object) }
         const start = self.aboveLast(size)
         if start == 0 || !self.addRegion(start, start + size, kind, object) { return Status.no_memory }
@@ -1845,10 +1893,14 @@ pub const Process = struct {
 
     // The page at `address` mapped to `frame` (held by the caller for
     // the mapping) with `flags`; false when memory for a table is out.
-    pub fn mapPage(self: *Self, address: usize, frame: usize, flags: usize) -> bool { return self.*.space.map(address, frame, flags) }
+    pub fn mapPage(self: *Self, address: usize, frame: usize, flags: usize) -> bool {
+        self.claim()
+        return self.*.space.map(address, frame, flags)
+    }
 
     // [start, end) given up (what reserve gave, its pages let go).
     pub fn unreserve(self: *Self, start: usize, end: usize) -> void {
+        self.claim()
         self.beginChangeNow()
         _ = self.removeRange(start, end)
         self.endChange(start, end, true)
@@ -1861,6 +1913,7 @@ pub const Process = struct {
     // or it is a memory object's mapping that may not be written and
     // `write` (nothing is made then).
     fn makePage(self: *Self, address: usize, write: bool) -> bool {
+        self.claim()
         if (address >= self.*.breakStart && address < self.*.breakEnd) || (address >= STACK_TOP - STACK_SIZE && address < STACK_TOP) { return self.*.space.back(address) }
         const found = self.*.regions.find(address)
         if found == null || found.?.*.kind == RegionKind.RESERVED { return false }
@@ -2037,6 +2090,7 @@ pub const Process = struct {
     // once it is made). A mapping where `frame` cannot be held once more
     // loses the page (made again from the object at its next touch).
     pub fn spreadObjectPage(self: *Self, index: usize, serial: usize, k: usize, frame: usize) -> void {
+        self.claim()
         if self.*.sharedRegions == 0 { return }
         // (The pages changed lie from `from` up to `to`; none: `to` 0.)
         var from: usize = USER_LIMIT
@@ -2080,6 +2134,7 @@ pub const Process = struct {
     // object's pages not made yet are made when touched (fault,
     // sharedPage).
     pub fn mapShared(self: *Self, m: *const memoryObjects.MemoryObject, first: usize, count: usize, writable: bool) -> isize {
+        self.claim()
         if count == 0 { return Status.invalid }
         if count > (MMAP_END - MMAP_BASE) / Page.SIZE { return Status.no_memory }
         const size = count * Page.SIZE
@@ -2116,6 +2171,7 @@ pub const Process = struct {
     // those processors answered (fromFreed). A memory object's or a
     // device's pages live on: there the caller waits too.)
     pub fn munmap(self: *Self, address: usize, length: usize) -> isize {
+        self.claim()
         // (A length past the user's end would wrap the end below the
         // start, and a range turned round splits a mapping into two over
         // the same pages.)
@@ -2140,6 +2196,7 @@ pub const Process = struct {
     // span mappings and the holes between them): it cannot be made
     // again, and nobody waits; a range that is not the program's is left.
     pub fn unmapNow(self: *Self, address: usize, length: usize) -> void {
+        self.claim()
         if address & (Page.SIZE - 1) != 0 || address >= USER_LIMIT || length > USER_LIMIT - address { return }
         const end = address + Page.up(length)
         self.beginChangeNow()
@@ -2155,6 +2212,7 @@ pub const Process = struct {
     // a page of the program's or its loader's: they would be the break's
     // from then on.)
     pub fn brk(self: *Self, wanted: usize) -> usize {
+        self.claim()
         if wanted < self.*.breakStart || wanted >= MMAP_BASE { return self.*.breakEnd }
         const end = Page.up(wanted)
         if end > self.*.breakEnd {
@@ -2174,6 +2232,9 @@ pub const Process = struct {
             self.giveBack(end, self.*.breakEnd)
             self.endChange(end, self.*.breakEnd, true)
         }
+        // (The bound a fault without the kernel's lock reads: written
+        // under the claim above, which the tests' kernel looks for.)
+        if memory.claimsChecked { self.*.space.written() }
         self.*.breakEnd = end
         return wanted
     }
@@ -2295,7 +2356,7 @@ pub const Process = struct {
         while k > 0 {
             k -= 1
             const n = fetchItem(arguments, environment, k)
-            if n == 0 || n > text - (STACK_TOP - STACK_SIZE) { return 0 }
+            if n == 0 || n > text - (STACK_TOP - STRINGS_ROOM) { return 0 }
             text -= n
             if !target.write(text, &itemCopy, n) { return 0 }
             placed[k] = text
@@ -2341,34 +2402,38 @@ pub const Process = struct {
     }
 
     // The `k`th string (arguments first) copied into `itemCopy`: its
-    // length with its NUL, 0 when it is longer than a page or not there.
+    // length with its NUL, 0 when it is longer than STRING_MOST or not
+    // there.
     fn fetchItem(arguments: Strings, environment: Strings, k: usize) -> usize {
         const list = if k < arguments.count { arguments } else { environment }
         const item = list.items[if k < arguments.count { k } else { k - arguments.count }]
         if list.owner == null {
             const n = Bytes.length(Bytes.pointer(item)) + 1
-            if n > Page.SIZE { return 0 }
+            if n > STRING_MOST { return 0 }
             Bytes.copy(&itemCopy, Bytes.pointer(item), n)
             return n
         }
-        const got = list.owner.?.fetchString(item, &itemCopy, Page.SIZE)
+        const got = list.owner.?.fetchString(item, &itemCopy, STRING_MOST)
         return if got < 0 { 0 } else { @bitCast(usize, got) + 1 }
     }
 
     // The NULL-terminated array of strings at `address` in the process's
     // memory (argv for `slot` 0, envp for 1): each address read once into
     // the kernel's array for the slot, each string checked (buildStack
-    // fetches it); a count above MAX_STRINGS when it is not readable or
-    // too long.
+    // fetches it). A count above MAX_STRINGS: MAX_STRINGS + 1 when there
+    // are too many, UNREADABLE when it, or a string of it, is not the
+    // program's.
+    pub const UNREADABLE: usize = MAX_STRINGS + 2
     pub fn strings(self: *Self, address: usize, slot: usize) -> Strings {
         const items: [*]usize = if slot == 0 { &argumentItems } else { &environmentItems }
-        const bad = Strings.{ .items = items, .count = MAX_STRINGS + 1, .owner = self }
+        const bad = Strings.{ .items = items, .count = UNREADABLE, .owner = self }
         if address == 0 { return Strings.{ .items = items, .count = 0, .owner = self } }
         var count: usize = 0
         while true {
-            if count > MAX_STRINGS || !self.prepare(address + count * 8, 8, false) { return bad }
+            if !self.prepare(address + count * 8, 8, false) { return bad }
             const item = User.read64(address + count * 8)
             if item == 0 { break }
+            if count == MAX_STRINGS { return Strings.{ .items = items, .count = MAX_STRINGS + 1, .owner = self } }
             if !self.prepareString(item) { return bad }
             items[count] = item
             count += 1
@@ -2417,6 +2482,7 @@ pub const Process = struct {
     // which becomes the process's and the one in use (the old one freed).
     // The strings may be in the old one (execve's).
     pub fn load(self: *Self, node: usize, arguments: Strings, environment: Strings) -> Loaded {
+        self.claim()
         if node == vfs.Vfs.NONE { return Loaded.missing }
         // (A program gets its name as argv[0]; argv's NULL follows it.)
         if arguments.count == 0 { return Loaded.not_a_program }
@@ -2499,10 +2565,10 @@ pub const Process = struct {
 // The addresses of a call's argv and envp, read once (Process.strings),
 // where buildStack put each string on the new stack, and the one string
 // it copies at a time (Process.fetchItem).
-var argumentItems: [Process.MAX_STRINGS + 1]usize = undefined // (per run)
-var environmentItems: [Process.MAX_STRINGS + 1]usize = undefined // (per run)
+var argumentItems: [Process.MAX_STRINGS]usize = undefined // (per run)
+var environmentItems: [Process.MAX_STRINGS]usize = undefined // (per run)
 var placed: [2 * Process.MAX_STRINGS]usize = undefined // (per run)
-var itemCopy: [Page.SIZE]u8 = undefined // (per run)
+var itemCopy: [Process.STRING_MOST]u8 = undefined // (per run)
 
 // The parts of the program being loaded that stay in its packed file
 // (Process.loadSegments notes them, Process.load makes them the new

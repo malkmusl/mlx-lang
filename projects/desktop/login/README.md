@@ -15,6 +15,7 @@ sudo sentinel --verbose                     # owns org.mlx.Login, waits
 sudo sentinel --passwd FILE --shadow FILE   # isolated account databases
 sudo sentinel --greeter kepler aurora
 tools/check_login.sh                         # the end-to-end check
+tools/check_login_delay.sh                   # what a refused password costs
 ```
 
 The default account-database paths are `/etc/passwd`, `/etc/shadow` and
@@ -77,6 +78,25 @@ command is run.
 that file is world-readable and holds no secrets. The greeter shows that
 list, takes a password, and calls `Login`. A wrong password is held back
 for two seconds before the "no", to slow guessing.
+
+The two seconds are the service's, not one caller's. A refusal closes a
+gate: its "no" goes out two seconds after the check, and until then
+sentinel looks at no other `Login` or `Unlock`, whichever connection
+asks and for whichever user. Calls that come meanwhile wait in the order
+they came (eight at most; one more is turned away with
+`org.mlx.Login.Error.Busy`, unlooked-at), so guesses come no faster than
+one in two seconds whether they are asked on several connections at
+once, after closing and connecting again, or for several users. A caller
+that leaves the bus takes its waiting call with it and does not open the
+gate. The gate is a time in sentinel's loop, not a sleep: `ListUsers`,
+login1, the power calls and the children's ends are served while a "no"
+is held back (before, everybody waited the two seconds: `ListUsers`
+asked 300 ms into a refusal took 1714 ms, now 0 to 2 ms; the refusals
+come as before, after 2.0, 4.0 and 6.0 s for three at once).
+`tools/check_login_delay.sh` holds both by the clock, with
+`tools/login-test/delay-client.mlx` asking on up to eight connections.
+The greeter that ended is likewise started again half a second later by
+the loop's clock.
 
 `Unlock` does not take the caller's word for who asks. After MLXIPC
 allowed `login.session`, sentinel asks the bus which user the calling

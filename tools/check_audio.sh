@@ -442,6 +442,23 @@ for place in topbar settings; do
     "$play" output null || fail "the output switched"
     choose "$place" pcmC0D0p alsa:pcmC0D0p
 done
+# Neither the bar nor control's Sound page waits for the server: with the
+# server stopped, ten of the bar's seconds (the state asked for, the popup
+# opened, what came looked at) and ten of the page's ticks take no time.
+# (The bar waited half a second in each, the page a whole one.)
+for place in topbar settings; do
+    coproc STALLED { "$work/sound-chooser" "$place" --stalled; }
+    stalled_pid=$STALLED_PID
+    read -r -t 10 ready <&"${STALLED[0]}" || fail "$place found no server (sound-chooser $place --stalled)"
+    kill -STOP "$(cat "$work/audiod.pid")"
+    echo go >&"${STALLED[1]}"
+    took=
+    read -r -t 20 took <&"${STALLED[0]}" || true
+    kill -CONT "$(cat "$work/audiod.pid")"
+    wait "$stalled_pid" || fail "$place waited for a server that does not answer: ${took:-more than 20000} ms in ten of its turns"
+    echo "ok   $place does not wait for a server that does not answer (ten of its turns: $took ms)"
+done
+"$play" status > /dev/null || fail "the server after it was stopped and went on"
 if [[ -n $has_sandbox ]]; then
     expect "sandboxed: no controls (audio.control)" "control = 0" "${sandboxed[@]}" "$play" status
     # Permission taken back while it records.

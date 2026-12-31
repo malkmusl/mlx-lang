@@ -297,6 +297,24 @@ output byte for byte as before (its lowering makes none of them):
   `external` may read and write memory and is a barrier to the passes
   that keep values in or out of it; an `external_value` is an address
   computed, dropped when nothing reads it.
+- `fence` in `ORDER_COMPILER`: a barrier over all memory without an
+  instruction (an asm that says "memory", the signal fence). No load is
+  taken from before it, a store before it is made, and a place of the
+  frame whose address went out is memory too; the values in registers and
+  slots stay. An `atomic_load` that acquires is such a barrier beside the
+  load. `keep_alive` reads a value and does nothing: it is in a register
+  or a slot until there. `opaque_value` is its operand as a new value
+  nothing is known of. The passes: `operands.mlx` names the operands of
+  the two (what finds a value's last reader, `block_order.mlx`,
+  `split.mlx`, the registers), `escape.mlx` says that an `opaque_value`
+  may be its operand's address, `optimize.mlx` (`isBarrier`) and
+  `region_loads.mlx` forget what memory holds, a place used by either is
+  not promoted.
+- An operand an instruction computes with is never missing
+  (`operands.needs`, `lacks`): an expression without a value where one is
+  read (a call of a void function as a condition, a result type the front
+  end did not find) is an error at its place, here and in gen.mlx's code;
+  mlx4 checks its own LIR the same way (`pipeline.mlx`).
 - `FLAG_C_CALL` on a call or a return: the C ABI's conventions. A call
   sets al to the number of vector registers its arguments take (a
   variadic callee reads it), so a call through a pointer goes through
@@ -477,6 +495,7 @@ in `/usr/local/lib/mlx-cc/include`.
 | Object and program | `parts.mlx` (the functions, variables and literals an object is made of, "Objects in parts", below), `program.mlx` (linking by name, the relocatable object; the program through mlx-ld), `compiler/ld/main.mlx` (mlx-ld: `compiler/selfhost/object/link.mlx` as a program, the link map), `ar.mlx` (mlx-ar) |
 | The C variant | `standard.mlx` (`-std=`: the macros, the keywords) |
 | Prefix snapshots | `snapshot.mlx` (below) |
+| What the source says without effect | `passedover.mlx` ("Passed over", below) |
 | Driver | `main.mlx` |
 
 Function bodies go through mlx4's LIR ("The LIR back end", below); what
@@ -808,13 +827,41 @@ them relocated against the code: Lua's interpreter dispatches so,
 `__attribute__`, and with GCC's builtins: the bit builtins
 (`__builtin_clz`, `ctz`, `popcount`, `bswap`, `ffs`, `builtins.mlx`,
 as bsr, bsf, popcnt and bswap instructions, constant-folded in
-constexpr code), `asm` statements (`asm volatile("" ::: "memory")` as
-a compiler fence; any other text assembled by `asm.mlx`, below), and the
+constexpr code), `asm` statements (one without an instruction is what it
+says to the optimizer, below; any other text assembled by `asm.mlx`), and the
 builtins that are
 plain C as predefined macros (`__builtin_memcpy`, `__builtin_expect`,
-`__builtin_isnan`, `__builtin_inf`, `__builtin_constant_p` as 0, ...;
-`tests/builtins.c` against gcc; `__builtin_frame_address(n)` and
+`__builtin_inf`, `__builtin_constant_p` as 0, ...;
+`tests/builtins.c` against gcc; `__builtin_fabs`, `isnan`, `isinf`,
+`isfinite` and `isinf_sign` name their operand more than once and are
+made in `builtins.mlx` instead, which evaluates it once, a float's or a
+double's by a mask: `tests/floatbuiltins.c`; `__builtin_frame_address(n)` and
 `__builtin_return_address(n)` walk the rbp chain every function keeps).
+A function declared `__attribute__((constructor(P)))` runs from the
+unit's initializer before its C++ objects are made, by priority, those
+without one last; one declared `destructor(P)` is registered there with
+`__cxa_atexit`, so it runs after what is registered later, the lowest
+priority last (the order holds within a unit; between units it is the
+link's). `int f(void) asm("g");` names the symbol `g` for that and every
+later declaration of `f`; a local `register long n asm("r10")` is in
+r10 where it is an operand of an asm statement (rax, rbx, rcx, rdx, rsi,
+rdi, r8 to r10; another register is an error there). `#pragma
+push_macro("N")` and `pop_macro("N")` put a macro aside and back
+(`tests/declared.c`, as gcc runs it).
+
+**Passed over.** What a file says and mlx-cc does not do is counted
+(`passedover.mlx`): with `MLX_CC_STATS=1` a unit's end has a line
+`ignored: N attribute section, first at FILE:LINE` for every attribute
+that is no mere hint (the list `HINTS` says which are), every pragma but
+`once`, `pack`, `push_macro`, `pop_macro`, `GCC` and `clang`, and every
+asm statement of another machine's instructions, which is a trap. Known
+to have no effect: `section`, `alias`, `ifunc`, `naked`, `target`,
+`optnone`, `mode`, `init_priority`, `tls_model`, `no_sanitize`
+(there is no sanitizer), `[[no_unique_address]]`, `[[gnu::constructor]]`,
+`#pragma weak`; an undefined `weak` symbol has to be defined when the
+program starts; `__builtin_unreachable()` says nothing to the optimizer
+and traps, `__builtin_assume(x)` neither evaluates nor assumes.
+
 `<mmintrin.h>`, `<xmmintrin.h>` and `<emmintrin.h>` give all of
 x86-64's baseline intrinsics, MMX's, SSE's and SSE2's, over an `__m64`
 that is a union of lanes and `__m128`, `__m128d` and `__m128i` that are
@@ -1058,7 +1105,13 @@ variable templates), `typename U::rep` with `U` not a class, `sizeof` of
 an incomplete type, a call of an object that is not callable;
 `is_invocable` and `invoke_result` are SFINAE-friendly, and a braced
 element that narrows (`{double}` for `int`, a pointer for `bool`) does
-not convert. A lambda without captures is constexpr; a member
+not convert. An object converts by a conversion function of its class
+only where what that gives converts on: `operator const char *()` is no
+`Exception *` and no `char *`, a scoped enum no `int`
+(`tests/cpp/pointerconversion.cpp`). The first return, `return;` too,
+says an `auto` function's result for the rest of its body, where a
+lambda given to itself may call itself (`tests/cpp/firstreturn.cpp`);
+before it that is an error. A lambda without captures is constexpr; a member
 template's partial specialization, an alias with a pack of its class, a
 member template declared in its class and defined outside with an
 `auto` parameter, and an explicit specialization `template <> R
@@ -1236,16 +1289,34 @@ name (`int3` with the crash reason in `r11`); Valgrind's client request
 answer when not run under Valgrind); default arguments given by a
 declaration before the definition; `<linux/futex.h>`, and
 `<string.h>` bringing `<strings.h>` as glibc's does.
+An `asm` without an instruction makes no code and does what it says
+(`builtins.emptyAsm`, `tests/barriers.c`): `"memory"` (or a memory
+operand) is a barrier no load is taken over and no store is dropped at;
+every operand is evaluated once; an input is alive until there, in a
+register or the frame, where a collector that scans both finds it
+(WebKit's `ensureStillAliveHere`); what `"+r"(x)` and `"=r"(y) : "0"(x)`
+give back is a new value nothing is known of (`WTF::opaque`). The signal
+fences are the barrier alone. The forms an operand can have are
+`tests/cpp/asmoperands.cpp`. A function with an instruction in an `asm`
+keeps nothing in a callee-saved register (`irgen.hasAssembledText`):
+those hold its caller's values where the text reads them, and none of
+them is saved below the function's locals, where a collector that scans
+from one of these up would miss it (JavaScriptCore's
+`callWithCurrentThreadState`; `current_state` in `tests/barriers.c`).
 Inline assembly is assembled by mlx-cc itself (`asm.mlx`, an assembler
 of AT&T x86-64 text): the operands are given registers by their
 constraints (`a`, `b`, `c`, `d`, `S`, `D`, or any free one of rax to
-r10 for `r`, `q`, `g`, `rm`), memory operands (`m`) are addressed
+r10 for `r`, `q`, `g`, `rm`; rbx, the only one of them the function has
+to keep, last, so that text that reads the caller's rbx finds it:
+JavaScriptCore's copy of the callee-saved registers for its collector),
+only those an operand or a clobber names are touched, memory operands
+(`m`) are addressed
 through a register, constants (`i`, `n`) are put in as `$value`, and
 `%0`, `%[name]`, the size modifiers (`%q0`, `%k[x]`, `%w0`, `%b0`,
 `%h0`, `%c0`), `%%` and `%=` are replaced before the text is
 assembled; the inputs are loaded from memory before the instructions
-and the outputs stored after (the callee-saved registers the text
-clobbers kept around it). The assembler knows the integer, string, bit,
+and the outputs stored after, each operand evaluated once (the
+callee-saved registers the text clobbers kept around it). The assembler knows the integer, string, bit,
 SSE and fence instructions with every addressing form, local labels
 (`1:` with `1b` and `1f`, and named ones) for the jumps inside the
 text, a call (or jump) of a symbol out of the text, a relocation as

@@ -18,9 +18,11 @@ const theme_module = @import("std.ui.theme")
 const ui = @import("std.ui")
 const ui_app = @import("std.ui.app")
 const view = @import("std.ui.view")
+const work = @import("std.ui.work")
 const clock = @import("../shared/clock.mlx")
 const palette = @import("../shared/palette.mlx")
 const backdrop_module = @import("../shared/backdrop.mlx")
+const picture = @import("../shared/picture.mlx")
 const login_module = @import("./login.mlx")
 const system_end = @import("../shared/system_end.mlx")
 const secret = @import("./secret.mlx")
@@ -55,9 +57,10 @@ const Failure = error { NoMemory, NoDisplay }
 const Greeter = struct {
     host: *Host
     // The wallpaper of the greeter's account (its compositor.conf; else the
-    // desktop's colours), blurred, under the card (shared/backdrop.mlx).
-    backdrop: backdrop_module.Backdrop
-    backdropReady: bool
+    // desktop's colours), blurred, under the card: made beside the loop
+    // (shared/picture.mlx), on the plain colour until it is there. (Its
+    // address: the record is main's.)
+    behind: usize
     ready: bool
     german: bool
     scale: i32
@@ -72,6 +75,17 @@ const Greeter = struct {
     // What the buttons under the card ask about before it is done
     // (system_end's RESTART or SHUT_DOWN; 0: nothing).
     ending: u8
+    // What the login service was asked to do and has not answered yet
+    // (the same; 0: nothing): the buttons wait for it.
+    endAsked: u8
+    // The login service was asked and has not answered yet (login.mlx's
+    // askUsers, beginLogin and step): the accounts at the start, and a
+    // login, during which the card says so and the password field takes
+    // no keys. The window goes on drawing; `waitTicks` counts the ticks
+    // of the wait, for the dots after the words.
+    listing: bool
+    checking: bool
+    waitTicks: u32
     password: field.Field
     shown: field.Field
     typedName: field.Field
@@ -90,6 +104,7 @@ fn fail(message: []const u8, failure: Failure) -> Failure!void {
 }
 
 fn stateOf(context: *anyopaque) -> *Greeter { unsafe { return @ptrCast(*Greeter, context) } }
+fn behindOf(greeter: *Greeter) -> *picture.Behind { unsafe { return @ptrFromInt(*picture.Behind, greeter.*.behind) } }
 fn uiOf(greeter: *Greeter) -> *view.Ui { unsafe { return @ptrCast(*view.Ui, &greeter.*.widgets) } }
 fn themeOf(greeter: *Greeter) -> *theme_module.Theme { unsafe { return @ptrCast(*theme_module.Theme, &greeter.*.theme) } }
 fn titleOf(greeter: *Greeter) -> *Text { unsafe { return @ptrCast(*Text, &greeter.*.title) } }
@@ -221,7 +236,78 @@ fn selectedCommand(greeter: *Greeter) -> []const u8 {
     return sessions_module.commandOf(session)
 }
 
+// The login connection among the window's watches (EVENT_WATCH's a), and
+// how often the greeter looks while an answer is due (milliseconds).
+const LOGIN_WATCH: u32 = 1
+const WAIT_TICK: usize = 100
+
+// While a question is open the loop watches the login connection and
+// ticks (an answer that never comes ends by the clock); with none open
+// it does neither.
+fn watchService(greeter: *Greeter) -> void {
+    const open = login_module.waiting(serviceOf(greeter))
+    host_module.watch(greeter.*.host, LOGIN_WATCH, if open { login_module.descriptor(serviceOf(greeter)) } else { -1 })
+    host_module.setTick(greeter.*.host, if open { WAIT_TICK } else { 0 })
+}
+
+// The accounts are here: the first offered one is chosen; with none
+// offered (root alone, say) the name is typed in.
+fn usersArrived(greeter: *Greeter) -> void {
+    greeter.*.selectedUser = 0
+    if greeter.*.users.count > 0 && !offered(greeter, 0) {
+        greeter.*.selectedUser = greeter.*.users.count - 1
+        switchUser(greeter, true)
+    }
+    if greeter.*.users.count > 0 && offeredCount(greeter) == 0 { startTyping(greeter) }
+}
+
+// The login's answer.
+fn loginAnswered(greeter: *Greeter, result: u8) -> void {
+    greeter.*.checking = false
+    if result == login_module.LOGIN_STARTED {
+        // The greeter compositor can now give the seat to the session.
+        host_module.quit(greeter.*.host)
+    } else if result == login_module.LOGIN_DENIED {
+        setProblem(greeter, tr(greeter, "The password is not correct.", "Das Passwort ist nicht korrekt."))
+        view.setFocus(uiOf(greeter), ID_PASSWORD)
+    } else {
+        setProblem(greeter, tr(greeter, "The login service is not available.", "Der Anmeldedienst ist nicht erreichbar."))
+        view.setFocus(uiOf(greeter), ID_PASSWORD)
+    }
+}
+
+// What the login service answered, without waiting for it: called when
+// its connection is readable and on the ticks of a wait.
+fn look(greeter: *Greeter) -> void {
+    var result: u8 = login_module.LOGIN_UNAVAILABLE
+    var took = login_module.step(serviceOf(greeter), usersOf(greeter), &result)
+    while took != login_module.TOOK_NOTHING {
+        if took == login_module.TOOK_USERS {
+            greeter.*.listing = false
+            usersArrived(greeter)
+        } else if took == login_module.TOOK_NO_USERS {
+            greeter.*.listing = false
+            greeter.*.users.count = 0
+            setProblem(greeter, tr(greeter, "The login service is not available.", "Der Anmeldedienst ist nicht erreichbar."))
+        } else if took == login_module.TOOK_END {
+            endAnswered(greeter, result)
+        } else {
+            loginAnswered(greeter, result)
+        }
+        redraw(greeter)
+        took = login_module.step(serviceOf(greeter), usersOf(greeter), &result)
+    }
+    watchService(greeter)
+}
+
+// Sends the login and goes back to the loop: the answer (the service
+// holds a "no" back for two seconds) is taken by `look`.
 fn submit(greeter: *Greeter) -> void {
+    if greeter.*.checking {
+        // One login at a time; a password typed meanwhile is not kept.
+        secret.wipe(passwordOf(greeter), shownOf(greeter))
+        return
+    }
     if selectedUser(greeter).length == 0 {
         setProblem(greeter, tr(greeter, "Choose an account.", "Wähle ein Konto aus."))
         secret.wipe(passwordOf(greeter), shownOf(greeter))
@@ -236,18 +322,15 @@ fn submit(greeter: *Greeter) -> void {
     const user = selectedUser(greeter)
     const password = field.text(passwordOf(greeter))
     const command = selectedCommand(greeter)
-    const result = login_module.login(serviceOf(greeter), user, password, command)
+    const result = login_module.beginLogin(serviceOf(greeter), user, password, command)
     secret.wipe(passwordOf(greeter), shownOf(greeter))
-    if result == login_module.LOGIN_STARTED {
-        // The greeter compositor can now give the seat to the session.
-        host_module.quit(greeter.*.host)
-    } else if result == login_module.LOGIN_DENIED {
-        setProblem(greeter, tr(greeter, "The password is not correct.", "Das Passwort ist nicht korrekt."))
-        view.setFocus(uiOf(greeter), ID_PASSWORD)
-    } else {
-        setProblem(greeter, tr(greeter, "The login service is not available.", "Der Anmeldedienst ist nicht erreichbar."))
-        view.setFocus(uiOf(greeter), ID_PASSWORD)
+    if result != login_module.LOGIN_PENDING {
+        loginAnswered(greeter, result)
+        return
     }
+    greeter.*.checking = true
+    greeter.*.waitTicks = 0
+    watchService(greeter)
 }
 
 fn layOut(context: *anyopaque) -> void {
@@ -294,7 +377,12 @@ fn drawAccount(greeter: *Greeter, canvas: *Canvas, colors: *const palette.Palett
         return y + px(greeter, 52)
     }
     if greeter.*.selectedUser >= greeter.*.users.count {
-        centeredLabel(greeter, bodyOf(greeter), tr(greeter, "No accounts found", "Keine Konten gefunden"), left, width, y + px(greeter, 6), theme.*.danger)
+        if greeter.*.listing {
+            // (The login service has not named them yet.)
+            centeredLabel(greeter, bodyOf(greeter), tr(greeter, "Looking for accounts", "Konten werden gesucht"), left, width, y + px(greeter, 6), theme.*.dim)
+        } else {
+            centeredLabel(greeter, bodyOf(greeter), tr(greeter, "No accounts found", "Keine Konten gefunden"), left, width, y + px(greeter, 6), theme.*.danger)
+        }
         return y + px(greeter, 52)
     }
     const user = login_module.userAt(usersOf(greeter), greeter.*.selectedUser)
@@ -342,22 +430,56 @@ fn drawPassword(greeter: *Greeter, left: i32, top: i32, width: i32) -> void {
     y += px(greeter, 48)
     var problem = problemOf(greeter)
     if problem.length == 0 && greeter.*.sessions.count == 0 { problem = tr(greeter, "No Wayland session installed", "Keine Wayland-Sitzung installiert") }
-    if problem.length > 0 { centeredLabel(greeter, smallOf(greeter), problem, left, width, y, theme.*.danger) }
+    if greeter.*.checking {
+        // The password is with the login service: the line lives (a dot
+        // more every 300 ms) until the answer is here.
+        var line: [48]u8 = undefined
+        const bytes: [*]u8 = &line
+        var length = std.text.append(bytes, 0, 44, tr(greeter, "Checking", "Wird geprüft"))
+        var dots = (greeter.*.waitTicks / 3) % 4
+        while dots > 0 {
+            length = std.text.append(bytes, length, 48, ".")
+            dots -= 1
+        }
+        centeredLabel(greeter, smallOf(greeter), bytes[0..length], left, width, y, theme.*.dim)
+    } else if problem.length > 0 {
+        centeredLabel(greeter, smallOf(greeter), problem, left, width, y, theme.*.danger)
+    }
     y += px(greeter, 24)
     const label = tr(greeter, "Log in", "Anmelden")
     if controls.button(widgets, ID_LOGIN, ui.rect(left, y, width, px(greeter, 40)), label, controls.BUTTON_PRIMARY, selectedUser(greeter).length > 0 && greeter.*.sessions.count > 0) { submit(greeter) }
 }
 
 // The machine restarted or shut down, as the question under the card was
-// answered: the login service is asked. It ends the greeter itself then;
-// when it does not, the card says so.
+// answered: the login service is asked, and the window goes on (the
+// service asks the bus about the caller before it answers; `look` takes
+// its answer). It ends the greeter itself then; when it does not, the
+// card says so.
 fn endSystem(greeter: *Greeter) -> void {
     const kind = greeter.*.ending
     greeter.*.ending = 0
-    if login_module.endSystem(serviceOf(greeter), kind) == system_end.ACCEPTED {
+    if greeter.*.endAsked != 0 { return }
+    if !login_module.beginEnd(serviceOf(greeter), kind) {
+        endRefused(greeter, kind)
+        return
+    }
+    greeter.*.endAsked = kind
+    greeter.*.problemLength = 0
+    watchService(greeter)
+}
+
+// The login service's answer to Restart or Shut Down (system_end's).
+fn endAnswered(greeter: *Greeter, answer: u8) -> void {
+    const kind = greeter.*.endAsked
+    greeter.*.endAsked = 0
+    if answer == system_end.ACCEPTED {
         greeter.*.problemLength = 0
         return
     }
+    endRefused(greeter, kind)
+}
+
+fn endRefused(greeter: *Greeter, kind: u8) -> void {
     setProblem(greeter, if kind == system_end.RESTART { tr(greeter, "The machine cannot be restarted from here.", "Der Rechner kann von hier nicht neu gestartet werden.") } else { tr(greeter, "The machine cannot be shut down from here.", "Der Rechner kann von hier nicht ausgeschaltet werden.") })
 }
 
@@ -371,8 +493,11 @@ fn drawEnd(greeter: *Greeter, left: i32, top: i32, width: i32) -> void {
     const first = left + (width - wide * 2 - gap) / 2
     const second = first + wide + gap
     if greeter.*.ending == 0 {
-        if controls.button(widgets, ID_RESTART, ui.rect(first, top, wide, high), tr(greeter, "Restart …", "Neu starten …"), controls.BUTTON_PLAIN, true) { greeter.*.ending = system_end.RESTART }
-        if controls.button(widgets, ID_SHUT_DOWN, ui.rect(second, top, wide, high), tr(greeter, "Shut Down …", "Ausschalten …"), controls.BUTTON_PLAIN, true) { greeter.*.ending = system_end.SHUT_DOWN }
+        // (While one of them is with the login service neither is asked
+        // again.)
+        const free = greeter.*.endAsked == 0
+        if controls.button(widgets, ID_RESTART, ui.rect(first, top, wide, high), tr(greeter, "Restart …", "Neu starten …"), controls.BUTTON_PLAIN, free) { greeter.*.ending = system_end.RESTART }
+        if controls.button(widgets, ID_SHUT_DOWN, ui.rect(second, top, wide, high), tr(greeter, "Shut Down …", "Ausschalten …"), controls.BUTTON_PLAIN, free) { greeter.*.ending = system_end.SHUT_DOWN }
         return
     }
     const restart = greeter.*.ending == system_end.RESTART
@@ -392,15 +517,13 @@ fn draw(context: *anyopaque, canvas: *Canvas) -> void {
     view.begin(widgets, canvas)
     const width = host_module.width(greeter.*.host)
     const height = host_module.height(greeter.*.host)
-    // The desktop's backdrop, blurred, as the lock screen's, and the card
-    // of the windows' glass on it.
+    // A plain colour, on it the desktop's backdrop, blurred, as the lock
+    // screen's, once it has been made (asked for here, where the size is
+    // known, and again when the size is another), and the card of the
+    // windows' glass on it.
     canvas_module.clear(canvas, canvas_module.color(255, 19, 22, 31))
-    const backdrop: *backdrop_module.Backdrop = unsafe { @ptrCast(*backdrop_module.Backdrop, &greeter.*.backdrop) }
-    if !greeter.*.backdropReady {
-        backdrop_module.initBackdrop(backdrop)
-        greeter.*.backdropReady = true
-    }
-    backdrop_module.drawBackdrop(backdrop, canvas, host_module.environment(greeter.*.host), width, height, std.heap.allocator())
+    picture.ask(behindOf(greeter), host_module.environment(greeter.*.host), width, height)
+    picture.draw(behindOf(greeter), canvas, width, height)
     backdrop_module.veil(canvas, width, height, lightness)
     const glass = greeter.*.theme.glass
     const cardWidth = if width - px(greeter, 32) < px(greeter, CARD_WIDTH) { width - px(greeter, 32) } else { px(greeter, CARD_WIDTH) }
@@ -429,6 +552,32 @@ fn onEvent(context: *anyopaque, kind: u32, a: u32, b: i32) -> void {
     if kind == ui_app.EVENT_CONFIGURED {
         fitScale(greeter)
         redraw(greeter)
+        return
+    }
+    if kind == ui_app.EVENT_WATCH && a == LOGIN_WATCH {
+        look(greeter)
+        return
+    }
+    if kind == ui_app.EVENT_WORK {
+        // The backdrop was made: under the card from the next frame, and
+        // the colours it gives where the greeter has none of its own.
+        if picture.take(behindOf(greeter)) {
+            host_module.forgetImages(greeter.*.host)
+            redraw(greeter)
+        }
+        return
+    }
+    if kind == ui_app.EVENT_TICK {
+        if greeter.*.checking || greeter.*.listing || greeter.*.endAsked != 0 {
+            greeter.*.waitTicks += 1
+            if greeter.*.checking && greeter.*.waitTicks % 3 == 0 { redraw(greeter) }
+            look(greeter)
+        }
+        return
+    }
+    if kind == ui_app.EVENT_KEY && b != 0 && greeter.*.checking && view.hasFocus(uiOf(greeter), ID_PASSWORD) {
+        // A password is being checked: what is typed meanwhile is dropped
+        // (it would be the next one's beginning, typed blind).
         return
     }
     if kind == ui_app.EVENT_KEY && b != 0 && view.hasFocus(uiOf(greeter), ID_TYPED_NAME) {
@@ -465,13 +614,19 @@ pub fn main(arguments: [][*]const u8) -> !void {
     var greeter: *Greeter = undefined
     unsafe { greeter = @ptrCast(*Greeter, memory.?) }
     greeter.*.ready = false
-    greeter.*.backdropReady = false
+    var behind = picture.behind()
+    greeter.*.behind = @intFromPtr(&behind)
     greeter.*.scale = 1
     greeter.*.fontScale = 0
     greeter.*.selectedUser = 0
     greeter.*.selectedSession = 0
     greeter.*.typing = false
     greeter.*.ending = 0
+    greeter.*.endAsked = 0
+    greeter.*.listing = false
+    greeter.*.checking = false
+    greeter.*.waitTicks = 0
+    greeter.*.users.count = 0
     greeter.*.problemLength = 0
     field.init(passwordOf(greeter))
     field.init(shownOf(greeter))
@@ -482,6 +637,8 @@ pub fn main(arguments: [][*]const u8) -> !void {
     @import("../shared/card.mlx").offer() // (the card for the drawing, where the system has one)
     // (It draws on the GPU where Vulkan works.)
     host_module.offerGpu(greeter.*.host)
+    // EVENT_WORK when the backdrop is made.
+    work.attend(greeter.*.host, behind.works.wake())
     try host_module.open(greeter.*.host, arguments)
     // The greeter fills the screen; the compositor sizes it to the output.
     host_module.setFullscreen(greeter.*.host, true)
@@ -491,26 +648,28 @@ pub fn main(arguments: [][*]const u8) -> !void {
     const initialized = sessions_module.init(sessionsOf(greeter), environment, allocator)
     sessions_module.scan(sessionsOf(greeter))
     greeter.*.selectedSession = sessions_module.preferredIndex(sessionsOf(greeter))
-    if !login_module.listUsers(serviceOf(greeter), usersOf(greeter)) {
-        greeter.*.users.count = 0
+    // The accounts are asked for and the window is shown: they are on
+    // the card when the login service has named them (`look`).
+    if login_module.askUsers(serviceOf(greeter)) {
+        greeter.*.listing = true
+    } else {
         setProblem(greeter, tr(greeter, "The login service is not available.", "Der Anmeldedienst ist nicht erreichbar."))
     }
-    // The first offered account; with none (root alone, say) the name is
-    // typed in.
-    if greeter.*.users.count > 0 && !offered(greeter, 0) {
-        greeter.*.selectedUser = greeter.*.users.count - 1
-        switchUser(greeter, true)
-    }
+    watchService(greeter)
     fitScale(greeter)
     host_module.setTitle(greeter.*.host, tr(greeter, "Login", "Anmeldung"))
     greeter.*.ready = true
     view.setFocus(uiOf(greeter), ID_PASSWORD)
-    if greeter.*.users.count > 0 && offeredCount(greeter) == 0 { startTyping(greeter) }
     redraw(greeter)
     defer login_module.close(serviceOf(greeter))
     defer secret.wipe(passwordOf(greeter), shownOf(greeter))
     // MLX_LEAK_CHECK: what the loop takes and keeps is said when it ends.
     leaks.mark()
     defer leaks.finish()
-    try host_module.run(greeter.*.host)
+    const ran: !void = host_module.run(greeter.*.host)
+    // The loop attends the works no more, and the backdrop's task has
+    // ended.
+    work.close(greeter.*.host, behind.works.wake())
+    behind.deinit()
+    try ran
 }

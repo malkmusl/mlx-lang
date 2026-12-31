@@ -1,0 +1,501 @@
+// The compositor's frames with their loops in tasks
+// (projects/desktop/compositor/scene.mlx, "The frame's loops"): the
+// background's rows, a surface's rows, a window's frame, a blur's tiles and
+// the rows on their way to the screen (framebuffer.mlx) run on several
+// threads, and every frame must come out byte for byte as it does on one.
+//
+// Two desktops are made from one seed: a background, four windows (one
+// translucent with a blur region behind it, focused), a popup, subsurfaces,
+// a blurred bar along the top and a blurred dock at the bottom, the
+// pointer. The same random changes are played on both (windows moved,
+// painted, raised and resized, the background and the bar painted, the
+// pointer moved), and after each both compose what the change damaged: the
+// first with its loops on the frame's own thread (FRAME_LOOPS_SERIAL), the
+// second in tasks. The two frames are compared whole after every step, and
+// every few steps so are two frames composed from scratch with nothing
+// kept (scene.composeAnew: every blur made again, all its tiles at once).
+//
+// Three times: on an output of 1280x720, where the compositor chooses the
+// loops that are worth a thread (FRAME_LOOPS_CHOSEN, what a session runs
+// with), on one of 400x240 with every loop in tasks however small
+// (FRAME_LOOPS_ALWAYS: bands of one row's worth, blurs of two tiles), and
+// on one of 640x400 the same way. The first and the last are decorated as
+// a session's windows are: title bars of glass over a blur of their own,
+// frames with rounded corners, the windows' corners cut to them (the
+// ring's rows, the copy under a title bar and the clipped rows of a
+// window are loops of their own, which a desktop of plain rectangles
+// never runs). The first desktop must have run no loop in tasks and the
+// second some, and both must have blurred the same number of tiles; and
+// what the tiles are worked out in, which the compositor keeps between
+// frames, goes back when its loop ends (scene.loopEnded).
+//
+// Then the choice between the two ways (scene.mlx's frameWay): with the
+// frames in tasks known as the slower ones every frame but each sixteenth
+// is composed on the frame's thread alone, and the other way round.
+//
+// Then the rows to the screen: an area copied (as it is, and with red and
+// blue swapped) and blended over a picture before, in tasks and without,
+// into two devices whose rows are longer than the frame's: the same bytes,
+// and nothing written outside the area.
+// Exits 13.
+const std = @import("std")
+const ui = @import("std.ui")
+const state = @import("../projects/desktop/compositor/state.mlx")
+const scene = @import("../projects/desktop/compositor/scene.mlx")
+const framebuffer = @import("../projects/desktop/compositor/framebuffer.mlx")
+
+const Compositor = state.Compositor
+const Surface = state.Surface
+
+const WINDOWS: usize = 4
+
+var noEnvironment: [1][*]const u8 = undefined
+
+fn say(text: []const u8) -> void { _ = std.io.writeAll(std.io.stdout(), text) }
+fn sayNumber(value: usize) -> void { _ = std.io.writeUnsigned(std.io.stdout(), value) }
+
+// xorshift64.
+fn random(seed: *u64, limit: u64) -> u64 {
+    var value = seed.*
+    value = value ^ (value << 13)
+    value = value ^ (value >> 7)
+    value = value ^ (value << 17)
+    seed.* = value
+    return value % limit
+}
+
+fn randomInt(seed: *u64, low: i32, high: i32) -> i32 {
+    return low + @intCast(i32, random(seed, @intCast(u64, high - low + 1)))
+}
+
+fn zero(memory: [*]u8, size: usize) -> void {
+    var index: usize = 0
+    while index < size {
+        memory[index] = 0
+        index += 1
+    }
+}
+
+// Paints a surface with stripes of colours of the alpha given (255: all
+// opaque; 0: each stripe its own, some opaque): no two rows alike, so a
+// row drawn in another's place shows.
+fn paint(surface: *Surface, seed: *u64, alpha: u32) -> void {
+    var pixels: [*]u32 = undefined
+    unsafe { pixels = @ptrCast([*]u32, surface.*.pixels) }
+    var opaque = true
+    var row: usize = 0
+    while row < surface.*.pixelHeight {
+        const a = if alpha != 0 { alpha } else if random(seed, 3) == 0 { 255 } else { @intCast(u32, random(seed, 256)) }
+        if a != 255 { opaque = false }
+        // Premultiplied: channels at most alpha.
+        const base = (a << 24) | ((@intCast(u32, random(seed, 256)) * a / 255) << 16) | ((@intCast(u32, random(seed, 256)) * a / 255) << 8) | (@intCast(u32, random(seed, 256)) * a / 255)
+        var column: usize = 0
+        while column < surface.*.pixelWidth {
+            // (The lowest bits follow the column, below the alpha.)
+            pixels[row * surface.*.pixelWidth + column] = if a == 255 { base ^ @intCast(u32, column & 7) } else { base }
+            column += 1
+        }
+        row += 1
+    }
+    surface.*.opaque = opaque
+    surface.*.translucentRow = 0
+}
+
+fn resize(compositor: *Compositor, surface: *Surface, seed: *u64, width: usize, height: usize, alpha: u32) -> void {
+    if surface.*.pixelCapacity > 0 { state.release(compositor, surface.*.pixels, surface.*.pixelCapacity) }
+    surface.*.pixels = state.allocate(compositor, width * height * 4)
+    surface.*.pixelCapacity = width * height * 4
+    surface.*.pixelWidth = width
+    surface.*.pixelHeight = height
+    surface.*.copied = true
+    surface.*.scaledCopy = false
+    paint(surface, seed, alpha)
+}
+
+fn makeSurface(compositor: *Compositor, seed: *u64, role: u8, x: i32, y: i32, width: usize, height: usize, alpha: u32) -> *Surface {
+    var surface: *Surface = undefined
+    const memory = state.allocate(compositor, @sizeOf(Surface))
+    zero(memory, @sizeOf(Surface))
+    unsafe { surface = @ptrCast(*Surface, memory) }
+    surface.*.compositor = compositor
+    surface.*.role = role
+    surface.*.x = x
+    surface.*.y = y
+    surface.*.hasContent = true
+    surface.*.mapped = true
+    surface.*.children = state.newList(compositor.*.allocator)
+    resize(compositor, surface, seed, width, height, alpha)
+    return surface
+}
+
+fn makeSubsurface(compositor: *Compositor, seed: *u64, parent: *Surface, x: i32, y: i32, above: bool) -> *Surface {
+    const child = makeSurface(compositor, seed, state.ROLE_SUBSURFACE, 0, 0, 60, 44, 0)
+    child.*.mapped = false
+    child.*.parent = @intFromPtr(parent)
+    child.*.subX = x
+    child.*.subY = y
+    if above {
+        parent.*.children = state.listAppend(parent.*.children, @intFromPtr(child))
+    } else {
+        parent.*.children = state.listInsert(parent.*.children, 0, @intFromPtr(child))
+        parent.*.belowCount += 1
+    }
+    return child
+}
+
+// A blur region of one rectangle, as protocols.mlx applyBlur sets it.
+fn setBlur(compositor: *Compositor, surface: *Surface, x: i32, y: i32, width: i32, height: i32) -> void {
+    surface.*.blurOps[0].subtract = false
+    surface.*.blurOps[0].x = x
+    surface.*.blurOps[0].y = y
+    surface.*.blurOps[0].width = width
+    surface.*.blurOps[0].height = height
+    surface.*.blurCount = 1
+    surface.*.hasBlur = true
+    compositor.*.blurred = state.listAppend(compositor.*.blurred, @intFromPtr(surface))
+}
+
+// A desktop and the frames it is composed into.
+const Desk = struct {
+    compositor: Compositor
+    seed: u64
+    wallpaper: *Surface
+    windows: [4]*Surface
+    bar: *Surface
+    dock: *Surface
+    frame: [*]u8
+    anew: [*]u8
+}
+
+fn build(desk: *Desk, width: usize, height: usize, loops: u32, decorated: bool, start: u64) -> void {
+    const compositor = &desk.*.compositor
+    var raw: [*]u8 = undefined
+    unsafe { raw = @ptrCast([*]u8, compositor) }
+    zero(raw, @sizeOf(Compositor))
+    noEnvironment[0] = unsafe { @ptrFromInt([*]const u8, 0) }
+    compositor.*.environment = &noEnvironment
+    compositor.*.allocator = std.page_allocator.init()
+    compositor.*.width = width
+    compositor.*.height = height
+    compositor.*.stack = state.newList(compositor.*.allocator)
+    compositor.*.blurred = state.newList(compositor.*.allocator)
+    compositor.*.surfaces = state.newList(compositor.*.allocator)
+    compositor.*.pointerInside = true
+    compositor.*.pointerX = 100
+    compositor.*.pointerY = 80
+    compositor.*.frameLoops = loops
+    if decorated {
+        compositor.*.titleBars = true
+        compositor.*.titleBlur = true
+        compositor.*.titleAlpha = scene.TITLE_ALPHA
+        compositor.*.cornerRadius = scene.CORNER_RADIUS
+        compositor.*.focusColor = 4283585279
+        compositor.*.frameColor = 4281545523
+    }
+    desk.*.seed = start
+    const seed = &desk.*.seed
+    const wide = @intCast(i32, width)
+    const high = @intCast(i32, height)
+    desk.*.wallpaper = makeSurface(compositor, seed, state.ROLE_LAYER, 0, 0, width, height, 255)
+    desk.*.wallpaper.*.layer = state.LAYER_BACKGROUND
+    compositor.*.stack = state.listAppend(compositor.*.stack, @intFromPtr(desk.*.wallpaper))
+    var index: usize = 0
+    while index < WINDOWS {
+        // The last one translucent all over, the others opaque or mixed.
+        const alpha: u32 = if index == WINDOWS - 1 { 150 } else if index == 0 { 255 } else { 0 }
+        desk.*.windows[index] = makeSurface(compositor, seed, state.ROLE_TOPLEVEL, randomInt(seed, -20, wide - 70), randomInt(seed, -10, high - 40), @intCast(usize, randomInt(seed, wide / 5, wide * 9 / 16)), @intCast(usize, randomInt(seed, high / 5, high * 10 / 16)), alpha)
+        compositor.*.stack = state.listAppend(compositor.*.stack, @intFromPtr(desk.*.windows[index]))
+        index += 1
+    }
+    const popup = makeSurface(compositor, seed, state.ROLE_POPUP, desk.*.windows[0].*.x + 10, desk.*.windows[0].*.y + 10, 90, 70, 0)
+    popup.*.parent = @intFromPtr(desk.*.windows[0])
+    compositor.*.stack = state.listAppend(compositor.*.stack, @intFromPtr(popup))
+    const above = makeSubsurface(compositor, seed, desk.*.windows[1], 10, 8, true)
+    _ = makeSubsurface(compositor, seed, desk.*.windows[2], -12, 30, false)
+    _ = makeSubsurface(compositor, seed, above, 15, 12, true)
+    const glass = desk.*.windows[WINDOWS - 1]
+    setBlur(compositor, glass, 4, 4, 4000, 4000)
+    compositor.*.keyboardFocus = @intFromPtr(glass)
+    desk.*.bar = makeSurface(compositor, seed, state.ROLE_LAYER, 0, 0, width, 30, 120)
+    desk.*.bar.*.layer = state.LAYER_TOP
+    setBlur(compositor, desk.*.bar, 0, 0, wide, 30)
+    compositor.*.stack = state.listAppend(compositor.*.stack, @intFromPtr(desk.*.bar))
+    desk.*.dock = makeSurface(compositor, seed, state.ROLE_LAYER, wide / 4, high - 60, width / 2, 60, 100)
+    desk.*.dock.*.layer = state.LAYER_TOP
+    setBlur(compositor, desk.*.dock, 6, 6, wide / 2 - 12, 48)
+    compositor.*.stack = state.listAppend(compositor.*.stack, @intFromPtr(desk.*.dock))
+    scene.damageAll(compositor)
+    const bytes = width * height * 4
+    desk.*.frame = state.allocate(compositor, bytes)
+    desk.*.anew = state.allocate(compositor, bytes)
+    // (What a frame holds where nothing was composed yet.)
+    index = 0
+    while index < bytes {
+        desk.*.frame[index] = 170
+        desk.*.anew[index] = 85
+        index += 1
+    }
+}
+
+// One change of the desktop, with the damage the compositor reports for
+// it; which one and how is the desk's seed's.
+fn change(desk: *Desk) -> void {
+    const compositor = &desk.*.compositor
+    const seed = &desk.*.seed
+    const wide = @intCast(i32, compositor.*.width)
+    const high = @intCast(i32, compositor.*.height)
+    const window = desk.*.windows[@intCast(usize, random(seed, @intCast(u64, WINDOWS)))]
+    const what = random(seed, 10)
+    if what < 3 {
+        // A window moved (often under the bar or the dock).
+        scene.damageSurface(compositor, window)
+        window.*.x = randomInt(seed, -40, wide - 60)
+        window.*.y = randomInt(seed, -20, high - 30)
+        scene.damageSurface(compositor, window)
+    } else if what < 5 {
+        // A window drawn again; the last stays translucent.
+        paint(window, seed, if window == desk.*.windows[WINDOWS - 1] { 150 } else { 0 })
+        scene.damageSurface(compositor, window)
+    } else if what == 5 {
+        scene.raise(compositor, @intFromPtr(window))
+        compositor.*.keyboardFocus = @intFromPtr(window)
+        scene.damageAll(compositor)
+    } else if what == 6 {
+        scene.damageSurface(compositor, window)
+        resize(compositor, window, seed, @intCast(usize, randomInt(seed, wide / 6, wide * 10 / 16)), @intCast(usize, randomInt(seed, high / 6, high * 11 / 16)), if window == desk.*.windows[WINDOWS - 1] { 150 } else { 0 })
+        scene.damageSurface(compositor, window)
+    } else if what == 7 {
+        paint(desk.*.wallpaper, seed, 255)
+        scene.damageAll(compositor)
+    } else if what == 8 {
+        paint(desk.*.bar, seed, @intCast(u32, 60 + random(seed, 140)))
+        scene.damageSurface(compositor, desk.*.bar)
+    } else {
+        scene.damageCursor(compositor)
+        compositor.*.pointerX = randomInt(seed, 0, wide - 1)
+        compositor.*.pointerY = randomInt(seed, 0, high - 1)
+        scene.damageCursor(compositor)
+    }
+}
+
+fn differs(a: [*]const u8, b: [*]const u8, count: usize) -> usize {
+    var first: [*]const u64 = undefined
+    var second: [*]const u64 = undefined
+    unsafe {
+        first = @ptrCast([*]const u64, a)
+        second = @ptrCast([*]const u64, b)
+    }
+    var word: usize = 0
+    while word < count / 8 {
+        if first[word] != second[word] { break }
+        word += 1
+    }
+    var index = word * 8
+    while index < count {
+        if a[index] != b[index] { return index }
+        index += 1
+    }
+    return count
+}
+
+fn keptTiles(surface: *const Surface) -> usize {
+    if surface.*.blurKept == 0 { return 0 }
+    return state.keptBlurAt(surface.*.blurKept).*.tiles
+}
+
+fn fail(width: usize, step: usize, what: []const u8, at: usize) -> bool {
+    say("step ")
+    sayNumber(step)
+    say(": ")
+    say(what)
+    say(" at pixel ")
+    sayNumber(at / 4 % width)
+    say(",")
+    sayNumber(at / 4 / width)
+    say("\n")
+    return false
+}
+
+// The play: `steps` changes on an output of the size given, the second
+// desktop's loops as `loops` says.
+fn play(width: usize, height: usize, steps: usize, loops: u32, decorated: bool, start: u64) -> bool {
+    const heap = std.page_allocator.init()
+    var one: *Desk = undefined
+    var two: *Desk = undefined
+    unsafe {
+        one = @ptrCast(*Desk, heap.alloc(@sizeOf(Desk), 16).?)
+        two = @ptrCast(*Desk, heap.alloc(@sizeOf(Desk), 16).?)
+    }
+    build(one, width, height, state.FRAME_LOOPS_SERIAL, decorated, start)
+    build(two, width, height, loops, decorated, start)
+    const bytes = width * height * 4
+    var step: usize = 0
+    while step < steps {
+        if step > 0 {
+            change(one)
+            change(two)
+        }
+        var changed_one: ui.Rect = undefined
+        var changed_two: ui.Rect = undefined
+        const region_one = scene.takeDamage(&one.*.compositor, 0, &changed_one)
+        const region_two = scene.takeDamage(&two.*.compositor, 0, &changed_two)
+        if region_one.x != region_two.x || region_one.y != region_two.y || region_one.width != region_two.width || region_one.height != region_two.height {
+            say("step ")
+            sayNumber(step)
+            say(": the two desktops' damage differs\n")
+            return false
+        }
+        scene.compose(&one.*.compositor, one.*.frame, region_one)
+        scene.compose(&two.*.compositor, two.*.frame, region_two)
+        var at = differs(one.*.frame, two.*.frame, bytes)
+        if at < bytes { return fail(width, step, "the frame composed in tasks is not the frame composed on one thread", at) }
+        if step % 6 == 0 {
+            scene.composeAnew(&one.*.compositor, one.*.anew, scene.outputRect(&one.*.compositor))
+            scene.composeAnew(&two.*.compositor, two.*.anew, scene.outputRect(&two.*.compositor))
+            at = differs(one.*.anew, two.*.anew, bytes)
+            if at < bytes { return fail(width, step, "the frame from scratch composed in tasks is not the one composed on one thread", at) }
+        }
+        step += 1
+    }
+    if one.*.compositor.taskLoops != 0 {
+        say("the desktop that composes on one thread ran loops in tasks\n")
+        return false
+    }
+    if two.*.compositor.taskLoops == 0 {
+        say("no loop of the second desktop ran in tasks\n")
+        return false
+    }
+    if keptTiles(one.*.bar) != keptTiles(two.*.bar) || keptTiles(one.*.dock) != keptTiles(two.*.dock) || keptTiles(one.*.bar) == 0 {
+        say("the two desktops blurred different numbers of tiles\n")
+        return false
+    }
+    // The loop ends: what the tiles were worked out in goes back with it
+    // (it was taken in the loop, so the leak check would name it), and a
+    // frame composed after that is the same frame.
+    if two.*.compositor.blurScratch == 0 {
+        say("the second desktop kept no work for its blurs' tiles\n")
+        return false
+    }
+    scene.loopEnded(&two.*.compositor)
+    if two.*.compositor.blurScratch != 0 || two.*.compositor.blurScratchSize != 0 || two.*.compositor.blurScratchRows != 0 {
+        say("the tiles' work stayed after the loop\n")
+        return false
+    }
+    scene.composeAnew(&one.*.compositor, one.*.anew, scene.outputRect(&one.*.compositor))
+    scene.composeAnew(&two.*.compositor, two.*.anew, scene.outputRect(&two.*.compositor))
+    const after = differs(one.*.anew, two.*.anew, bytes)
+    if after < bytes { return fail(width, steps, "the frame composed after the loop's end is not the one composed on one thread", after) }
+    return true
+}
+
+// The rows to the screen, in tasks and without.
+fn screens(seed: *u64) -> bool {
+    const WIDTH: usize = 1280
+    const HEIGHT: usize = 720
+    const PITCH: usize = WIDTH * 4 + 24
+    const heap = std.page_allocator.init()
+    const frame = heap.alloc(WIDTH * HEIGHT * 4, 16).?
+    const before = heap.alloc(WIDTH * HEIGHT * 4, 16).?
+    const first = heap.alloc(PITCH * HEIGHT, 16).?
+    const second = heap.alloc(PITCH * HEIGHT, 16).?
+    var index: usize = 0
+    while index < WIDTH * HEIGHT * 4 {
+        frame[index] = @intCast(u8, random(seed, 256))
+        before[index] = @intCast(u8, random(seed, 256))
+        index += 1
+    }
+    var round: usize = 0
+    while round < 12 {
+        index = 0
+        while index < PITCH * HEIGHT {
+            first[index] = 90
+            second[index] = 90
+            index += 1
+        }
+        // The whole output, or an area of it large enough for tasks.
+        var area = ui.rect(0, 0, @intCast(i32, WIDTH), @intCast(i32, HEIGHT))
+        if round % 3 != 0 {
+            area.x = randomInt(seed, 0, 300)
+            area.y = randomInt(seed, 0, 200)
+            area.width = randomInt(seed, 700, @intCast(i32, WIDTH) - area.x)
+            area.height = randomInt(seed, 400, @intCast(i32, HEIGHT) - area.y)
+        }
+        const swap = round % 2 == 1
+        if round < 6 {
+            framebuffer.copyRows(@intFromPtr(first), PITCH, @intFromPtr(frame), WIDTH * 4, area, swap, false)
+            framebuffer.copyRows(@intFromPtr(second), PITCH, @intFromPtr(frame), WIDTH * 4, area, swap, true)
+        } else {
+            const weight = @intCast(usize, random(seed, 257))
+            framebuffer.fadeRows(@intFromPtr(first), PITCH, @intFromPtr(frame), @intFromPtr(before), WIDTH * 4, area, weight, swap, false)
+            framebuffer.fadeRows(@intFromPtr(second), PITCH, @intFromPtr(frame), @intFromPtr(before), WIDTH * 4, area, weight, swap, true)
+        }
+        const at = differs(first, second, PITCH * HEIGHT)
+        if at < PITCH * HEIGHT {
+            say("round ")
+            sayNumber(round)
+            say(": the rows to the screen in tasks are not the rows without, at byte ")
+            sayNumber(at)
+            say("\n")
+            return false
+        }
+        // (And something was written: the area's first pixel.)
+        const corner = @intCast(usize, area.y) * PITCH + @intCast(usize, area.x) * 4
+        if round < 6 && !swap && (first[corner] != frame[(@intCast(usize, area.y) * WIDTH + @intCast(usize, area.x)) * 4]) {
+            say("the rows to the screen were not copied\n")
+            return false
+        }
+        round += 1
+    }
+    return true
+}
+
+// The choice of a frame's way. A desktop whose frames in tasks are known
+// as far slower than those on one thread (the figures set as a loaded
+// machine leaves them) composes whole frames: none runs a loop in tasks
+// but each sixteenth, which is how the figure of the slower way stays
+// true. With the figures the other way round every frame runs its loops in
+// tasks but each sixteenth.
+fn chosen() -> bool {
+    const heap = std.page_allocator.init()
+    var desk: *Desk = undefined
+    unsafe { desk = @ptrCast(*Desk, heap.alloc(@sizeOf(Desk), 16).?) }
+    build(desk, 1280, 720, state.FRAME_LOOPS_CHOSEN, true, 2862933555777941757)
+    const compositor = &desk.*.compositor
+    const whole = scene.outputRect(compositor)
+    scene.compose(compositor, desk.*.frame, whole)
+    var round: usize = 0
+    while round < 2 {
+        const slow = round == 0
+        // (So far apart that a frame's own time moves neither past the
+        // other.)
+        compositor.*.costTasks = if slow { 1099511627776 } else { 1 }
+        compositor.*.costAlone = if slow { 1 } else { 1099511627776 }
+        var frame: usize = 0
+        while frame < 40 {
+            const before = compositor.*.taskLoops
+            scene.compose(compositor, desk.*.frame, whole)
+            const tasks = compositor.*.taskLoops != before
+            const compared = compositor.*.frameTurn % 16 == 0
+            if tasks != (slow == compared) {
+                say("the choice: frame ")
+                sayNumber(frame)
+                say(if tasks { " ran its loops in tasks" } else { " ran no loop in tasks" })
+                say(if slow { " with the frames in tasks the slower ones\n" } else { " with the frames in tasks the faster ones\n" })
+                return false
+            }
+            frame += 1
+        }
+        round += 1
+    }
+    return true
+}
+
+pub fn main(arguments: [][*]const u8) -> u8 {
+    if !play(1280, 720, 70, state.FRAME_LOOPS_CHOSEN, true, 1442695040888963407) { return 1 }
+    if !play(400, 240, 220, state.FRAME_LOOPS_ALWAYS, false, 6364136223846793005) { return 2 }
+    if !play(640, 400, 160, state.FRAME_LOOPS_ALWAYS, true, 3935559000370003845) { return 4 }
+    var generator: u64 = 88172645463325252
+    if !screens(&generator) { return 3 }
+    if !chosen() { return 5 }
+    return 13
+}

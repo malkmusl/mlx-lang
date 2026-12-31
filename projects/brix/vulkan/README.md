@@ -595,9 +595,13 @@ another 15. A context of ES 3.0 that lacks the rest would be
 offered to pages' WebGL 2 as well, which the port keeps from this driver
 today as it keeps WebGL 1 (PORT.md, "What stands on our own driver").
 The shorter way to tiles painted on the card is not ES 3.0: Skia's GL
-backend also runs on ES 2.0 with the extensions ANGLE gives there, and
-whether the port's demand for ES 3 can be dropped for our driver was not
-tried.
+backend also runs on ES 2.0 with the extensions ANGLE gives there. With
+`MLX_PAINTING=gpu` the port makes Ganesh on that context: on the card's
+model nothing of it is refused by the driver, and seven paint pages are
+the pictures of the processor's tiles (tools/check_voyager_driver.sh).
+It is no default: a flush a tile makes 9 to 42 submits a frame of a real
+page against 1 to 2, and it was never run on the card
+(projects/webkit/PORT.md).
 
 ## The driver in the Vulkan library (library/)
 
@@ -616,9 +620,24 @@ driver in it:
   a submit lost (`MLX_VULKAN_CARD_LOSE=N`, and `N:M` the M-th of each device
   that follows), submits refused (`MLX_VULKAN_CARD_REFUSE=N:M`) and memory
   that is not there (`MLX_VULKAN_CARD_NO_MEMORY=N:M`), so that a program's
-  way on is seen without a card (the settings are at the file's top).
+  way on is seen without a card (the settings are at the file's top). It
+  draws while a submit is made, so a fence has signalled when the submit
+  returns; `MLX_VULKAN_CARD_SLOW=N` signals each N microseconds after the
+  one before, as a card that draws beside the processor does: what a
+  program does while it waits is seen with it.
 - `library/borrowed.mlx`: in the test build, a system's driver offered as if
   it were ours, to lose its device at a submit of one's choice.
+
+The driver counts its own work (`figures.mlx`: submits the card took and
+their words, the time in the card's submit, waits for the card and their
+time, draws, render passes and copy packets as they are recorded, the
+bytes copied, submits the card had no room for at first), with an atomic
+add each and two readings of the clock around a submit and a wait, the
+same whatever a program does. Every root module carries the reader into
+the library (`library.carryFigures`), which gives it to programs as
+`mlxVulkanFigures`: Voyager's line of its frames and `voyager://gpu` are
+made of two readings. `tests/886_vulkan_figures_runtime.mlx` holds the
+counts.
 
 `tools/check_voyager_driver.sh` draws WebKit's pages through it, against
 lavapipe; how to run one page is at its top. A command ANGLE comes to need

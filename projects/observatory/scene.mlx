@@ -14,6 +14,7 @@ const gpu = @import("std.gpu")
 const shader = @import("./scene_shader.mlx")
 const m = @import("./math3d.mlx")
 const math = @import("std.math")
+const task = @import("std.task")
 
 pub const Allocator = std.allocator.Allocator
 
@@ -744,44 +745,109 @@ fn shadePixel(scene: *Scene, primitive: usize, px: f64, py: f64, rgb: [*]f64) ->
     }
 }
 
+// A band of the view's rows for one thread to draw: the scene (read only
+// while a frame is drawn: bin() was before), the picture and the rows,
+// with the numbers of the view and its background. A band writes its own
+// rows' pixels and nothing else, and no two bands share a row. Made here
+// alone (drawCpu), so the addresses are a scene's and a picture's.
+pub const Band = @sealed(struct {
+    scene: usize
+    pixels: usize
+    stride: usize
+    first: i32
+    end: i32
+    viewWidth: i32
+    backX: f64
+    backY: f64
+    backWidth: f64
+    backHeight: f64
+
+    pub fn draw(self: *const Self) -> void {
+        const scene: *Scene = unsafe { @ptrFromInt(*Scene, self.*.scene) }
+        const pixels: [*]u32 = unsafe { @ptrFromInt([*]u32, self.*.pixels) }
+        var rgb: [3]f64 = undefined
+        const color: [*]f64 = &rgb
+        var y = self.*.first
+        while y < self.*.end {
+            var x: i32 = 0
+            const tile_row = y / TILE
+            while x < self.*.viewWidth {
+                const px = m.toFloat(@intCast(i64, x)) + 0.5
+                const py = m.toFloat(@intCast(i64, y)) + 0.5
+                background(px + self.*.backX, py + self.*.backY, self.*.backWidth, self.*.backHeight, color)
+                if tile_row < scene.*.tilesY {
+                    const tile = @intCast(usize, tile_row * scene.*.tilesX + x / TILE)
+                    const first = @intCast(usize, scene.*.starts[tile])
+                    var at: usize = 0
+                    while at < @intCast(usize, scene.*.counts[tile]) {
+                        shadePixel(scene, @intCast(usize, scene.*.indices[first + at]), px, py, color)
+                        at += 1
+                    }
+                }
+                const out = 4278190080 | (toByte(rgb[0]) << 16) | (toByte(rgb[1]) << 8) | toByte(rgb[2])
+                pixels[@intCast(usize, scene.*.viewY + y) * self.*.stride + @intCast(usize, scene.*.viewX + x)] = out
+                x += 1
+            }
+            y += 1
+        }
+    }
+})
+
+// The rows of a band: a row of tiles, so that the threads take turns at
+// the parts of the view where much is drawn.
+const BAND_ROWS: i32 = TILE
+const MAX_BANDS: usize = 512
+// A view of fewer pixels than this is drawn by the calling thread alone:
+// starting the others costs more than they save.
+const BANDS_FROM: i32 = 65536
+
 // Draws the view into `pixels` (rows `stride` words apart), opaque: the
-// canvas draws over it afterwards.
+// canvas draws over it afterwards. Each pixel is a function of the scene
+// alone, so the rows are drawn in bands, several at a time (std.task), and
+// the picture is the one a single thread draws.
 pub fn drawCpu(scene: *Scene, pixels: [*]u32, stride: usize, width: usize, height: usize) -> void {
+    drawRows(scene, pixels, stride, width, height, true)
+}
+
+// The same by the calling thread alone (what the bands are held against).
+pub fn drawCpuAlone(scene: *Scene, pixels: [*]u32, stride: usize, width: usize, height: usize) -> void {
+    drawRows(scene, pixels, stride, width, height, false)
+}
+
+fn drawRows(scene: *Scene, pixels: [*]u32, stride: usize, width: usize, height: usize, banded: bool) -> void {
     if scene.*.viewWidth <= 0 || scene.*.viewHeight <= 0 || scene.*.viewX < 0 || scene.*.viewY < 0 { return }
     bin(scene)
     var view_width = scene.*.viewWidth
     var view_height = scene.*.viewHeight
     if scene.*.viewX + view_width > @intCast(i32, width) { view_width = @intCast(i32, width) - scene.*.viewX }
     if scene.*.viewY + view_height > @intCast(i32, height) { view_height = @intCast(i32, height) - scene.*.viewY }
-    const full_width: f64 = m.toFloat(@intCast(i64, view_width))
-    const full_height: f64 = m.toFloat(@intCast(i64, view_height))
-    const back_x: f64 = m.toFloat(@intCast(i64, backColumn * scene.*.viewWidth))
-    const back_y: f64 = m.toFloat(@intCast(i64, backRow * scene.*.viewHeight))
-    const back_width: f64 = m.toFloat(@intCast(i64, backScale * scene.*.viewWidth))
-    const back_height: f64 = m.toFloat(@intCast(i64, backScale * scene.*.viewHeight))
-    var rgb: [3]f64 = undefined
-    const color: [*]f64 = &rgb
-    var y: i32 = 0
-    while y < view_height {
-        var x: i32 = 0
-        const tile_row = y / TILE
-        while x < view_width {
-            const px = m.toFloat(@intCast(i64, x)) + 0.5
-            const py = m.toFloat(@intCast(i64, y)) + 0.5
-            background(px + back_x, py + back_y, back_width, back_height, color)
-            if tile_row < scene.*.tilesY {
-                const tile = @intCast(usize, tile_row * scene.*.tilesX + x / TILE)
-                const first = @intCast(usize, scene.*.starts[tile])
-                var at: usize = 0
-                while at < @intCast(usize, scene.*.counts[tile]) {
-                    shadePixel(scene, @intCast(usize, scene.*.indices[first + at]), px, py, color)
-                    at += 1
-                }
-            }
-            const out = 4278190080 | (toByte(rgb[0]) << 16) | (toByte(rgb[1]) << 8) | toByte(rgb[2])
-            pixels[@intCast(usize, scene.*.viewY + y) * stride + @intCast(usize, scene.*.viewX + x)] = out
-            x += 1
-        }
-        y += 1
+    if view_width <= 0 || view_height <= 0 { return }
+    var whole = Band.{
+        .scene = @intFromPtr(scene),
+        .pixels = @intFromPtr(pixels),
+        .stride = stride,
+        .first = 0,
+        .end = view_height,
+        .viewWidth = view_width,
+        .backX = m.toFloat(@intCast(i64, backColumn * scene.*.viewWidth)),
+        .backY = m.toFloat(@intCast(i64, backRow * scene.*.viewHeight)),
+        .backWidth = m.toFloat(@intCast(i64, backScale * scene.*.viewWidth)),
+        .backHeight = m.toFloat(@intCast(i64, backScale * scene.*.viewHeight)),
     }
+    var rows = BAND_ROWS
+    while @intCast(usize, (view_height + rows - 1) / rows) > MAX_BANDS { rows = rows * 2 }
+    const count = @intCast(usize, (view_height + rows - 1) / rows)
+    if !banded || view_width * view_height < BANDS_FROM || count < 2 {
+        whole.draw()
+        return
+    }
+    var bands: [MAX_BANDS]Band = undefined
+    var at: usize = 0
+    while at < count {
+        bands[at] = whole
+        bands[at].first = @intCast(i32, at) * rows
+        bands[at].end = if bands[at].first + rows < view_height { bands[at].first + rows } else { view_height }
+        at += 1
+    }
+    task.parallel_for(bands[0..count]) |band| { band.draw() }
 }

@@ -96,6 +96,7 @@
 // Image, and Flatten Layer of a group holding animated layers or of an
 // animated layer with masks, keep the frames shown only.
 const std = @import("std")
+const locks = @import("std.sync")
 const device_module = @import("./device.mlx")
 const node_module = @import("./node.mlx")
 const image_module = @import("./image.mlx")
@@ -199,21 +200,74 @@ const Entry = struct {
     record: usize
 }
 
-// The records, by image number. (Zeroed program data: number 0 is no
-// image's.)
-var records: [256]Entry = undefined
-var recordCount: usize = 0
+// The records, by image number, behind a lock: a task that reads a file
+// makes the animation of the image it makes, and one that writes a copy
+// of a document reads the copy's (app/jobs.mlx). An animation itself
+// belongs to whoever has its image. A leaf: memory is asked for and
+// given back outside it.
+const Records = struct {
+    count: usize
+    rows: [256]Entry
+}
+
+var records = locks.Mutex(Records, locks.LEAF).init(Records.{ .count = 0, .rows = undefined })
 
 fn recordAt(address: usize) -> *Animation { unsafe { return @ptrFromInt(*Animation, address) } }
 
-// The image's animation; null when it has none yet.
-pub fn find(image: *Image) -> ?*Animation {
+// The record of image `number` (0: none).
+fn recordOf(number: u64) -> usize {
+    var guard = records.lock()
+    const all = guard.data()
     var index: usize = 0
-    while index < recordCount {
-        if records[index].number == image.*.number && records[index].record != 0 { return recordAt(records[index].record) }
+    while index < all.*.count {
+        if all.*.rows[index].number == number && all.*.rows[index].record != 0 { return all.*.rows[index].record }
         index += 1
     }
-    return null
+    return 0
+}
+
+// `record` is image `number`'s from now on; false when RECORDS images
+// have one.
+fn recordPut(number: u64, record: usize) -> bool {
+    var guard = records.lock()
+    const all = guard.data()
+    var slot = all.*.count
+    var index: usize = 0
+    while index < all.*.count {
+        if all.*.rows[index].record == 0 {
+            slot = index
+            break
+        }
+        index += 1
+    }
+    if slot >= RECORDS { return false }
+    all.*.rows[slot] = Entry.{ .number = number, .record = record }
+    if slot == all.*.count { all.*.count += 1 }
+    return true
+}
+
+// The record of image `number` taken out of the list (0: none).
+fn recordTake(number: u64) -> usize {
+    var guard = records.lock()
+    const all = guard.data()
+    var index: usize = 0
+    while index < all.*.count {
+        if all.*.rows[index].number == number && all.*.rows[index].record != 0 {
+            const record = all.*.rows[index].record
+            all.*.rows[index].record = 0
+            all.*.rows[index].number = 0
+            return record
+        }
+        index += 1
+    }
+    return 0
+}
+
+// The image's animation; null when it has none yet.
+pub fn find(image: *Image) -> ?*Animation {
+    const record = recordOf(image.*.number)
+    if record == 0 { return null }
+    return recordAt(record)
 }
 
 // The image's animation, made at the first asking: FPS frames a second,
@@ -222,16 +276,6 @@ pub fn find(image: *Image) -> ?*Animation {
 pub fn make(image: *Image) -> ?*Animation {
     const found = find(image)
     if found != null { return found }
-    var slot = recordCount
-    var index: usize = 0
-    while index < recordCount {
-        if records[index].record == 0 {
-            slot = index
-            break
-        }
-        index += 1
-    }
-    if slot >= RECORDS { return null }
     const allocator = image.*.allocator
     const memory = allocator.alloc(@sizeOf(Animation), 16)
     if memory == null { return null }
@@ -259,8 +303,12 @@ pub fn make(image: *Image) -> ?*Animation {
     anim.*.playFrom = 0
     anim.*.pending = false
     anim.*.tileKeys = std.ArrayList(u64).init(allocator)
-    records[slot] = Entry.{ .number = image.*.number, .record = @intFromPtr(anim) }
-    if slot == recordCount { recordCount += 1 }
+    if !recordPut(image.*.number, @intFromPtr(anim)) {
+        anim.*.tracks.clearAndFree()
+        anim.*.tileKeys.clearAndFree()
+        unsafe { allocator.free(@ptrCast([*]u8, anim), @sizeOf(Animation), 16) }
+        return null
+    }
     return anim
 }
 
@@ -274,32 +322,30 @@ pub fn release(image: *Image) -> void {
 
 // The same by the image's number.
 pub fn releaseNumber(number: u64) -> void {
-    var index: usize = 0
-    while index < recordCount {
-        if records[index].number == number && records[index].record != 0 {
-            const anim = recordAt(records[index].record)
-            records[index].record = 0
-            records[index].number = 0
-            for track in anim.*.tracks.items() { dropTrack(track) }
-            anim.*.tracks.clearAndFree()
-            anim.*.tileKeys.clearAndFree()
-            if anim.*.onionDevice != null { device_module.destroy(anim.*.onionDevice.?) }
-            const allocator = anim.*.allocator
-            unsafe { allocator.free(@ptrCast([*]u8, anim), @sizeOf(Animation), 16) }
-            return
-        }
-        index += 1
-    }
+    const record = recordTake(number)
+    if record == 0 { return }
+    const anim = recordAt(record)
+    for track in anim.*.tracks.items() { dropTrack(track) }
+    anim.*.tracks.clearAndFree()
+    anim.*.tileKeys.clearAndFree()
+    if anim.*.onionDevice != null { device_module.destroy(anim.*.onionDevice.?) }
+    const allocator = anim.*.allocator
+    unsafe { allocator.free(@ptrCast([*]u8, anim), @sizeOf(Animation), 16) }
 }
 
 // How many images have an animation record, and the number of the image
 // of record `index` (0: a free place): who knows which images are open
 // releases those of the others.
-pub fn recordSlots() -> usize { return recordCount }
+pub fn recordSlots() -> usize {
+    var guard = records.lock()
+    return guard.data().*.count
+}
 
 pub fn recordNumber(index: usize) -> u64 {
-    if index >= recordCount || records[index].record == 0 { return 0 }
-    return records[index].number
+    var guard = records.lock()
+    const all = guard.data()
+    if index >= all.*.count || all.*.rows[index].record == 0 { return 0 }
+    return all.*.rows[index].number
 }
 
 // ---------------------------------------------------------------------------
@@ -1409,6 +1455,77 @@ pub fn copyLayerKeys(image: *Image, source: *Node, copy: *Node) -> bool {
     const whole = copyTree(anim.?, image, source, copy)
     if reopened { history_module.end(image.*.history) }
     return whole
+}
+
+// The animation of `from` once more for `to`, an image whose tree is a
+// replica of `from`'s (core/snapshot.mlx: the same ids, each device a
+// copy): the rate, the clip, the time and every track with its keys, the
+// frames copies that share their tiles; a track's frame that is its
+// node's device in `from` is the replica node's device in `to`. Nothing
+// goes into a history. True when `from` has no animation; false without
+// memory (`to` has no animation then).
+pub fn replica(from: *Image, to: *Image) -> bool {
+    const source = find(from)
+    if source == null { return true }
+    const made = make(to)
+    if made == null { return false }
+    const anim = made.?
+    const allocator = anim.*.allocator
+    anim.*.fps = source.?.*.fps
+    anim.*.start = source.?.*.start
+    anim.*.end = source.?.*.end
+    anim.*.time = source.?.*.time
+    for track in source.?.*.tracks.items() {
+        const node = image_module.find(to, track.*.node)
+        if node == null || node.?.*.device == null { continue }
+        const memory = allocator.alloc(@sizeOf(Track), 16)
+        const base = newFrame(allocator, node.?.*.device.?, true)
+        if memory == null || base == null {
+            if memory != null { allocator.free(memory.?, @sizeOf(Track), 16) }
+            if base != null { releaseFrame(base.?) }
+            release(to)
+            return false
+        }
+        const copy: *Track = unsafe { @ptrCast(*Track, memory.?) }
+        copy.*.node = track.*.node
+        copy.*.keys = std.ArrayList(Key).init(allocator)
+        copy.*.current = base.?
+        retain(base.?)
+        // (In the list at once: release() ends what is made so far.)
+        if !anim.*.tracks.append(copy) {
+            dropTrack(copy)
+            release(to)
+            return false
+        }
+        const keys = track.*.keys.items()
+        for key, index in keys {
+            var frame = base.?
+            if @intFromPtr(key.frame) != @intFromPtr(track.*.current) {
+                // (A frame two keys hold is one frame in the copy too.)
+                var earlier: usize = 0
+                while earlier < index && @intFromPtr(keys[earlier].frame) != @intFromPtr(key.frame) { earlier += 1 }
+                if earlier < index {
+                    frame = copy.*.keys.items()[earlier].frame
+                } else {
+                    const device = device_module.copy(key.frame.*.device)
+                    const fresh = if device != null { newFrame(allocator, device.?, false) } else { null }
+                    if fresh == null {
+                        if device != null { device_module.destroy(device.?) }
+                        release(to)
+                        return false
+                    }
+                    frame = fresh.?
+                }
+            }
+            retain(frame)
+            if !copy.*.keys.append(Key.{ .time = key.time, .frame = frame }) {
+                releaseFrame(frame)
+                release(to)
+                return false
+            }
+        }
+    }
+    return true
 }
 
 // ---------------------------------------------------------------------------

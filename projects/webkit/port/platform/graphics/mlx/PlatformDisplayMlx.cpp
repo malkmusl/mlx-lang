@@ -260,13 +260,23 @@ bool mlxGPUPaintingWanted()
     return !painting || strcmp(painting, "cpu");
 }
 
-// Whether the current context is an OpenGL ES 3 one that came up.
+// Whether the current context is an OpenGL ES 3 one that came up; with
+// MLX_PAINTING=gpu asked for by name, any that came up (a trial: on our own
+// driver ANGLE gives ES 2.0, where Ganesh was not proven; never the default).
 static bool contextIsES3()
 {
     if (glGetError() != GL_NO_ERROR)
         return false;
     auto* version = reinterpret_cast<const char*>(glGetString(GL_VERSION));
-    return version && strstr(version, "OpenGL ES 3");
+    if (!version)
+        return false;
+    const char* painting = getenv("MLX_PAINTING");
+    if (painting && !strcmp(painting, "gpu")) {
+        if (getenv("MLX_TRACE_COMPOSITOR"))
+            fprintf(stderr, "painting: MLX_PAINTING=gpu, Ganesh tried on %s\n", version);
+        return true;
+    }
+    return strstr(version, "OpenGL ES 3");
 }
 
 GLContext* PlatformDisplay::skiaGLContext()

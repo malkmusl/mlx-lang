@@ -6,11 +6,13 @@
 // the plain asm instructions.
 const base = @import("./base.mlx")
 const ast = @import("./ast.mlx")
+const tokens = @import("./tokens.mlx")
 const x86 = @import("./x86.mlx")
 const gen = @import("./gen.mlx")
 const builtins = @import("./builtins.mlx")
 const ir = @import("./ir.mlx")
 const lir = @import("../../compiler/selfhost/ir/lir.mlx")
+const operands = @import("../../compiler/selfhost/ir/operands.mlx")
 const optimize = @import("../../compiler/selfhost/ir/optimize.mlx")
 const block_order = @import("../../compiler/selfhost/ir/block_order.mlx")
 const save_points = @import("../../compiler/selfhost/ir/save_points.mlx")
@@ -68,8 +70,13 @@ const SLOT_BUDGET: usize = 8
 pub fn emitFunction(fn_obj: usize, program: *lir.Lir, block_count: usize, frame_bytes: usize) -> void {
     const allocator = heap.allocator()
     // C code keeps no arena in r14 and r15: five registers for locals,
-    // ints and bytes among them.
-    registers.registerCount = 5
+    // ints and bytes among them. None in a function with assembled text:
+    // the text finds the caller's in them. (JavaScriptCore's
+    // callWithCurrentThreadState copies them for its collector, which
+    // scans the stack from a local of that function up: the caller's rbx,
+    // kept by this function for a value of its own at the frame's bottom,
+    // below that local, was neither in the copy nor scanned.)
+    registers.registerCount = if hasAssembledText(program) { 0 } else { 5 }
     registers.narrowLocals = true
     registers.parameterHomes = parameterHomes
     registers.valueHomes = valueHomes
@@ -157,6 +164,9 @@ pub fn emitFunction(fn_obj: usize, program: *lir.Lir, block_count: usize, frame_
     var index: usize = 0
     while index < count {
         const instruction = lir.getInst(program, index)
+        // (ir.missingOperand has said it of one lowered so: this is one a
+        // pass left behind.)
+        if operands.lacks(program, instruction) { tokens.errorAt(ast.obj(fn_obj).*.token, base.join("internal error: an operand of a LIR instruction (", base.join(ir.opcodeName(instruction.opcode), base.join(") is missing in ", base.nameOf(ast.obj(fn_obj).*.symbol))))) }
         state_module.State.settleLazy(state, index, instruction)
         if instruction.opcode == lir.Opcode.external || instruction.opcode == lir.Opcode.external_value {
             emitExternal(state, index, instruction)
@@ -200,6 +210,18 @@ pub fn emitFunction(fn_obj: usize, program: *lir.Lir, block_count: usize, frame_
     }
     if savePoints { allocator.free(save_marks, count * @sizeOf(usize), @alignOf(usize)) }
     state_module.State.destroy(state)
+}
+
+// Whether an asm statement the assembler made stands in the function.
+fn hasAssembledText(program: *lir.Lir) -> bool {
+    const count = lir.instCount(program)
+    var index: usize = 0
+    while index < count {
+        const inst = lir.instAt(program, index)
+        if inst.*.opcode == lir.Opcode.external && inst.*.arg0 & 255 == EXT_ASM_CODE { return true }
+        index += 1
+    }
+    return false
 }
 
 var leafFrames: usize = 0 // (per run)
@@ -338,14 +360,12 @@ fn emitExternal(state: *state_module.State, index: usize, instruction: lir.Inst)
         if instruction_kind == builtins.ASM_UD2 { x86.ud2() }
         enc.*.raxStackSlot = 0
         encoder.forgetXmm(enc)
-        state_module.State.storeRaxResult(state, index)
         return
     }
     if kind == EXT_ASM_CODE {
         emitAsmCode(state, instruction, payload)
         enc.*.raxStackSlot = 0
         encoder.forgetXmm(enc)
-        state_module.State.storeRaxResult(state, index)
         return
     }
     if kind == EXT_ASM_FIXED {
@@ -367,61 +387,12 @@ fn emitExternal(state: *state_module.State, index: usize, instruction: lir.Inst)
     base.fatal("internal error: an external LIR instruction of an unknown kind")
 }
 
-// An asm statement's assembled bytes (gen.genAsmCode, with nothing
-// pushed by an expression here: rsp is at the frame's bottom, 16-byte
-// aligned): rax, rcx, rdx, rbx, rsi, rdi, r8, r9 and r10 loaded from the
-// slots at the operand, the bytes, the registers stored back; rbx and
-// the callee-saved registers the text clobbers kept for the caller.
+// An asm statement's assembled bytes (gen.asmCode, with nothing pushed by
+// an expression here: rsp is at the frame's bottom, 16-byte aligned), its
+// slots' address the operand.
 fn emitAsmCode(state: *state_module.State, instruction: lir.Inst, n: usize) -> void {
-    const node = ast.node(n)
-    const address = @intCast(usize, node.*.high)
-    const length = @intCast(usize, node.*.label)
-    const symbols = node.*.extra
-    if instruction.arg2 == 0 {
-        // (A call in the text finds the stack as a C call would.)
-        gen.asmBytes(address, length, symbols)
-        return
-    }
-    const saved = @intCast(u64, node.*.breakLabel)
-    state_module.State.loadOp(state, target.Register.rax, operand(state, instruction, 0))
-    x86.push(x86.RBX)
-    var r: u8 = 5
-    while r < 16 {
-        if (saved >> @intCast(u6, r)) & 1 != 0 { x86.push(r) }
-        r += 1
-    }
-    x86.move(x86.R11, x86.RAX)
-    x86.push(x86.R11)
-    var slotRegisters: [9]u8 = [9]u8{ 0, 1, 2, 3, 6, 7, 8, 9, 10 }
-    var i: usize = 9
-    while i > 0 {
-        i -= 1
-        x86.load(slotRegisters[i], x86.R11, @intCast(i64, i * 8), 8, false)
-    }
-    // rbx, the callee-saved registers kept and r11 pushed: a call in the
-    // text finds the stack 16-byte aligned, as a C call would.
-    var pushed: i64 = 2
-    r = 5
-    while r < 16 {
-        if (saved >> @intCast(u6, r)) & 1 != 0 { pushed += 1 }
-        r += 1
-    }
-    const odd = symbols != 0 && pushed % 2 == 1
-    if odd { x86.subtractStack(8) }
-    gen.asmBytes(address, length, symbols)
-    if odd { x86.addStack(8) }
-    x86.pop(x86.R11)
-    i = 0
-    while i < 9 {
-        x86.store(x86.R11, @intCast(i64, i * 8), slotRegisters[i], 8)
-        i += 1
-    }
-    r = 16
-    while r > 5 {
-        r -= 1
-        if (saved >> @intCast(u6, r)) & 1 != 0 { x86.pop(r) }
-    }
-    x86.pop(x86.RBX)
+    if instruction.arg2 != 0 { state_module.State.loadOp(state, target.Register.rax, operand(state, instruction, 0)) }
+    gen.asmCode(n, 0)
 }
 
 // A bit builtin on the unsigned operand in rax (gen.genBitop's code):
