@@ -237,7 +237,9 @@ and where it goes.
   heaps meanwhile (`malloc`'s, and std's, where the libraries in Mlx have
   theirs), and in the child the words another thread may have held besides
   (streams, threads, keys, the loader's, an unfinished `pthread_once`)
-  begin anew. The only thread of a process holds nothing, so that it may
+  begin anew. A stream is not waited for (its holder may be in a read for
+  ever): where another thread was in the middle of changing one, the
+  child's has nothing to write or to read. The only thread of a process holds nothing, so that it may
   fork in a signal's handler whatever that interrupted, as with glibc;
   `_Fork` never does.
 - **`loader.mlx`**: the dynamic loader: the list of loaded objects (the
