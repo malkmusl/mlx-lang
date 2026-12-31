@@ -1380,6 +1380,7 @@ void MlxLayerTreeHost::invalidate()
         m_scrollingTree = nullptr;
         m_wheelHeld = { };
         m_wheelAsked = std::nullopt;
+        m_wheelForPage = nullptr;
     }
     // (What the scrolling thread does for this page ends before the page
     // does: it waits for the main thread only for a time, never for good.)
@@ -3845,15 +3846,75 @@ void MlxLayerTreeHost::handleWheelEvent(LocalFrame& frame, const PlatformWheelEv
     wheelFromAnyThread(event);
 }
 
-// STEPS of EVENT that are the main thread's, done there when it comes to it.
+struct MlxLayerTreeHost::WheelForPage : ThreadSafeRefCounted<WheelForPage> {
+    Vector<std::pair<PlatformWheelEvent, OptionSet<WheelEventProcessingSteps>>> steps;
+};
+
+// BEFORE and EVENT, two steps of a wheel that wait for the main thread one
+// after the other, as the one event a page is given for both, as long as
+// both; none where that would say something else than the two did: other
+// keys held, another direction, a gesture's phases, another place under the
+// pointer (which ANYWHERE does not mind: then where the wheel is now).
+static std::optional<PlatformWheelEvent> joinedWheel(const PlatformWheelEvent& before, const PlatformWheelEvent& event, bool anywhere)
+{
+    auto none = PlatformWheelEventPhase::None;
+    if (before.phase() != none || event.phase() != none || before.momentumPhase() != none || event.momentumPhase() != none
+        || before.modifiers() != event.modifiers() || before.granularity() != event.granularity()
+        || before.hasPreciseScrollingDeltas() != event.hasPreciseScrollingDeltas() || before.inputSource() != event.inputSource()
+        || before.deltaX() * event.deltaX() < 0 || before.deltaY() * event.deltaY() < 0
+        || (!anywhere && before.position() != event.position()))
+        return std::nullopt;
+    PlatformWheelEvent joined(event.position(), event.globalPosition(), before.deltaX() + event.deltaX(), before.deltaY() + event.deltaY(),
+        before.wheelTicksX() + event.wheelTicksX(), before.wheelTicksY() + event.wheelTicksY(), event.granularity(),
+        event.shiftKey(), event.controlKey(), event.altKey(), event.metaKey());
+    joined.setHasPreciseScrollingDeltas(event.hasPreciseScrollingDeltas());
+    joined.setInputSource(event.inputSource());
+    return joined;
+}
+
+// STEPS of EVENT that are the main thread's, done there when it comes to
+// it. What comes before it does joins the step that waits already (as
+// WebKit2 joins them, WebWheelEventCoalescer, and Chromium does): a page
+// that did not answer for ten seconds hears of one long step, not of a
+// thousand, and one whose listener takes longer than the wheel's steps
+// come is not behind the wheel by all that ever came.
 void MlxLayerTreeHost::wheelToMainThread(const PlatformWheelEvent& event, OptionSet<WheelEventProcessingSteps> steps)
 {
-    RunLoop::mainSingleton().dispatch([this, alive = m_alive, event, steps] {
+    Locker locker { m_stateLock };
+    wheelToMainThreadLocked(event, steps);
+}
+
+void MlxLayerTreeHost::wheelToMainThreadLocked(const PlatformWheelEvent& event, OptionSet<WheelEventProcessingSteps> steps)
+{
+    if (m_wheelForPage) {
+        auto& [last, lastSteps] = m_wheelForPage->steps.last();
+        auto joined = steps == lastSteps ? joinedWheel(last, event, !steps.contains(WheelEventProcessingSteps::BlockingDOMEventDispatch)) : std::nullopt;
+        if (joined)
+            last = *joined;
+        else
+            m_wheelForPage->steps.append({ event, steps });
+        return;
+    }
+    Ref waiting = adoptRef(*new WheelForPage);
+    waiting->steps.append({ event, steps });
+    m_wheelForPage = waiting.copyRef();
+    RunLoop::mainSingleton().dispatch([this, alive = m_alive, waiting = WTF::move(waiting)] {
         if (!alive->load())
             return;
-        RefPtr page = m_page.get();
-        if (RefPtr frame = page ? page->localMainFrame() : nullptr)
+        Vector<std::pair<PlatformWheelEvent, OptionSet<WheelEventProcessingSteps>>> each;
+        {
+            Locker locker { m_stateLock };
+            if (m_wheelForPage == waiting.ptr())
+                m_wheelForPage = nullptr;
+            each = std::exchange(waiting->steps, { });
+        }
+        for (auto& [event, steps] : each) {
+            RefPtr page = alive->load() ? m_page.get() : nullptr;
+            RefPtr frame = page ? page->localMainFrame() : nullptr;
+            if (!frame)
+                return;
             frame->eventHandler().handleWheelEvent(event, steps - WheelEventProcessingSteps::AsyncScrolling);
+        }
     });
 }
 
@@ -3915,6 +3976,8 @@ void MlxLayerTreeHost::wheelFromAnyThread(const PlatformWheelEvent& event)
             m_wheelQuestion = ++m_wheelQuestions;
             m_wheelQuestionAtMain = false;
             m_wheelAsked = event;
+            // (What comes after the question reaches the page after it.)
+            m_wheelForPage = nullptr;
             ++m_wheelsAsked;
             MLX_CHAIN("scroll", "wheel: the page is asked first (steps %u, question %llu)", static_cast<unsigned>(steps.toRaw()), static_cast<unsigned long long>(m_wheelQuestion));
             ScrollingThread::dispatch([this, alive = m_alive, question = m_wheelQuestion] {
@@ -3977,7 +4040,7 @@ void MlxLayerTreeHost::wheelAskedOfPage(uint64_t question, const PlatformWheelEv
         m_wheelSequence = WheelSequence::Prevented;
         MLX_CHAIN("main", "wheel: %s, %zu that waited go to it", prevented ? "the page prevented the sequence's first step" : "only the main thread scrolls what is under the wheel", held.size());
         for (auto& each : held)
-            wheelToMainThread(each, steps);
+            wheelToMainThreadLocked(each, steps);
         return;
     }
     m_wheelSequence = WheelSequence::LetPass;
@@ -4053,6 +4116,9 @@ void MlxLayerTreeHost::scrollOnThread(ThreadedScrollingTree& tree, const Platfor
 // scrolling waits for the page, as upstream's does.
 void MlxLayerTreeHost::didScrollOnThread(ThreadedScrollingTree& tree)
 {
+    // (The wheel turns now: a step that waited for the page's answer came 50
+    // ms ago, and a tree that saw no wheel for that long is not ticked.)
+    tree.willProcessWheelEvent();
     tree.didScheduleRenderingUpdate();
     bool synchronous;
     {
