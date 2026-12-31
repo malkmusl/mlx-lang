@@ -10,6 +10,8 @@
 #
 #   tools/check_fx_scalar.sh [MLX-FX]     (default: built here from tools/fx/main.mlx)
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (head, grep -q), and after it the pipe read to its end (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
 work=$(mktemp -d /tmp/mlx-fx-scalar.XXXXXX)
@@ -26,8 +28,8 @@ for name in simplify gvn sccp dse ifconv narrow; do
     [[ -f "$tests/$name.fx" ]] || continue
     "$fx" verify "$tests/$name.fx" > /dev/null || fail "$name.fx is not taken by the verifier"
     "$fx" pass "$name,dce,clean" "$tests/$name.fx" > "$work/$name.out" || fail "$name: $(tail -1 "$work/$name.out")"
-    cmp -s "$tests/$name.expected" "$work/$name.out" || fail "$name makes otherwise: $(diff "$tests/$name.expected" "$work/$name.out" | head -8)"
-    "$fx" compare "$tests/$name.fx" "$work/$name.out" > "$work/$name.cmp" || fail "$name changes what a function does: $(grep different "$work/$name.cmp" | head -3)"
+    cmp -s "$tests/$name.expected" "$work/$name.out" || fail "$name makes otherwise: $(diff "$tests/$name.expected" "$work/$name.out" | to_end head -n 8)"
+    "$fx" compare "$tests/$name.fx" "$work/$name.out" > "$work/$name.cmp" || fail "$name changes what a function does: $(grep different "$work/$name.cmp" | to_end head -n 3)"
     # Running the pass again on its own result finds nothing wrong either.
     "$fx" pass "$name,dce,clean" "$work/$name.out" > "$work/$name.twice" || fail "$name on its own result: $(tail -1 "$work/$name.twice")"
     total=$((total + $(grep -c '^func ' "$tests/$name.fx")))

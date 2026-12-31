@@ -42,6 +42,8 @@
 #
 #   tools/check_fx.sh [--cpp]
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (head, grep -q), and after it the pipe read to its end (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
 work=$(mktemp -d /tmp/mlx-fx.XXXXXX)
@@ -52,7 +54,7 @@ fx_dir=compiler/selfhost/backend/fx
 
 "$compiler" --quiet "$fx_dir/selfcheck.mlx" -o "$work/selfcheck" || fail "the fast back end's modules do not compile"
 if [[ -x zig-out/bin/mlx0 ]]; then
-    zig-out/bin/mlx0 "$fx_dir/selfcheck.mlx" -o "$work/selfcheck0" > "$work/mlx0.log" 2>&1 || fail "mlx0 does not compile the fast back end: $(grep -v '^\[mlx0' "$work/mlx0.log" | head -5)"
+    zig-out/bin/mlx0 "$fx_dir/selfcheck.mlx" -o "$work/selfcheck0" > "$work/mlx0.log" 2>&1 || fail "mlx0 does not compile the fast back end: $(grep -v '^\[mlx0' "$work/mlx0.log" | to_end head -n 5)"
     echo "ok   every module compiles with mlx4 and with mlx0"
 else
     echo "ok   every module compiles with mlx4 (no zig-out/bin/mlx0 here)"
@@ -65,8 +67,8 @@ tests=tests/fx
 
 for file in "$tests"/*.fx "$tests"/*.flat; do
     "$fx" dump "$file" > "$work/dump.fx" || fail "$file is not read"
-    cmp -s "$file" "$work/dump.fx" || fail "$file is not its own round trip: $(diff "$file" "$work/dump.fx" | head -6)"
-    "$fx" verify "$file" > "$work/verify.out" || fail "$file: $(grep -v '^ok ' "$work/verify.out" | head -3)"
+    cmp -s "$file" "$work/dump.fx" || fail "$file is not its own round trip: $(diff "$file" "$work/dump.fx" | to_end head -n 6)"
+    "$fx" verify "$file" > "$work/verify.out" || fail "$file: $(grep -v '^ok ' "$work/verify.out" | to_end head -n 3)"
 done
 echo "ok   the text form is its own round trip and the verifier takes the functions of $(ls "$tests"/*.fx | wc -l) files"
 
@@ -80,15 +82,15 @@ done
 echo "ok   $refused wrong functions are refused, each with its message"
 
 "$fx" run "$tests/ops.fx" 7 -3 0x20000 > "$work/ops.out" || fail "the interpreter does not run ops.fx"
-cmp -s "$tests/ops.expected" "$work/ops.out" || fail "the interpreter computes otherwise: $(diff "$tests/ops.expected" "$work/ops.out" | head -6)"
-"$fx" compare "$tests/ops.fx" "$tests/ops.fx" > "$work/same.out" || fail "a function differs from itself: $(grep different "$work/same.out" | head -3)"
+cmp -s "$tests/ops.expected" "$work/ops.out" || fail "the interpreter computes otherwise: $(diff "$tests/ops.expected" "$work/ops.out" | to_end head -n 6)"
+"$fx" compare "$tests/ops.fx" "$tests/ops.fx" > "$work/same.out" || fail "a function differs from itself: $(grep different "$work/same.out" | to_end head -n 3)"
 sed 's/v2: i64 = xor v0, v1/v2: i64 = or v0, v1/; s/v3: i64 = select v2, v0, v1/v3: i64 = select v2, v1, v0/; s/store.4 v2 + 8, v0 !w/store.4 v2 + 8, v1 !w/' "$tests/ops.fx" > "$work/changed.fx"
 if "$fx" compare "$tests/ops.fx" "$work/changed.fx" > "$work/changed.out"; then fail "three changed functions pass for the same"; fi
 [[ $(grep -c '^different ' "$work/changed.out") == 3 ]] && grep -q '^different xor ' "$work/changed.out" && grep -q '^different select ' "$work/changed.out" && grep -q '^different memory ' "$work/changed.out" || fail "the changed functions are not the ones found: $(grep '^different' "$work/changed.out" | tr '\n' ' ')"
 echo "ok   the interpreter: $(wc -l < "$tests/ops.expected") functions as expected, each the same as itself, three changed ones found"
 
 "$fx" pass mem2reg,dce,clean "$tests/mem2reg.fx" > "$work/mem2reg.out" || fail "mem2reg: $(tail -1 "$work/mem2reg.out")"
-cmp -s "$tests/mem2reg.expected" "$work/mem2reg.out" || fail "mem2reg makes otherwise: $(diff "$tests/mem2reg.expected" "$work/mem2reg.out" | head -8)"
+cmp -s "$tests/mem2reg.expected" "$work/mem2reg.out" || fail "mem2reg makes otherwise: $(diff "$tests/mem2reg.expected" "$work/mem2reg.out" | to_end head -n 8)"
 "$fx" compare "$tests/mem2reg.fx" "$work/mem2reg.out" > "$work/mem2reg.cmp" || fail "mem2reg changes what a function does: $(grep different "$work/mem2reg.cmp")"
 "$fx" pass all "$tests/ops.fx" > "$work/all.fx" || fail "the passes on ops.fx: $(tail -1 "$work/all.fx")"
 "$fx" compare "$tests/ops.fx" "$work/all.fx" > "$work/all.cmp" || fail "the passes change what a function does: $(grep different "$work/all.cmp")"
@@ -96,23 +98,25 @@ echo "ok   mem2reg promotes four functions' slots and leaves two (an address giv
 tools/check_fx_scalar.sh "$fx" || fail "the scalar passes (tools/check_fx_scalar.sh)"
 
 "$fx" pass sroa,mem2reg,dce,clean "$tests/sroa.fx" > "$work/sroa.out" || fail "sroa: $(tail -1 "$work/sroa.out")"
-cmp -s "$tests/sroa.expected" "$work/sroa.out" || fail "sroa makes otherwise: $(diff "$tests/sroa.expected" "$work/sroa.out" | head -8)"
+cmp -s "$tests/sroa.expected" "$work/sroa.out" || fail "sroa makes otherwise: $(diff "$tests/sroa.expected" "$work/sroa.out" | to_end head -n 8)"
 "$fx" compare "$tests/sroa.fx" "$work/sroa.out" > "$work/sroa.cmp" || fail "sroa changes what a function does: $(grep different "$work/sroa.cmp")"
 "$fx" pass all "$tests/sroa.fx" > "$work/sroa.all" || fail "the passes on sroa.fx: $(tail -1 "$work/sroa.all")"
 "$fx" compare "$tests/sroa.fx" "$work/sroa.all" > "$work/sroa.cmp" || fail "the passes change what a function of sroa.fx does: $(grep different "$work/sroa.cmp")"
 # Eight come apart whole (no address of a frame object is left);
 # four stay as they are.
 for name in pair floats word cleared chosen merged union; do
-    awk -v f="func @$name " 'index($0, f) == 1 {on = 1; next} /^func / {on = 0} on' "$work/sroa.out" | grep -q 'oaddr' && fail "sroa: @$name keeps an object"
+    awk -v f="func @$name " 'index($0, f) == 1 {on = 1; next} /^func / {on = 0} on' "$work/sroa.out" > "$work/one"
+    grep -q 'oaddr' "$work/one" && fail "sroa: @$name keeps an object"
 done
-awk 'index($0, "func @copied ") == 1 {on = 1; next} /^func / {on = 0} on' "$work/sroa.out" | grep -q 'oaddr\|memcpy' && fail "sroa: @copied keeps its object or a memcpy"
+awk 'index($0, "func @copied ") == 1 {on = 1; next} /^func / {on = 0} on' "$work/sroa.out" > "$work/one"
+grep -q 'oaddr\|memcpy' "$work/one" && fail "sroa: @copied keeps its object or a memcpy"
 for name in written given indexed straddle; do
-    awk -v f="func @$name " 'index($0, f) == 1 {on = 1; next} /^func / {on = 0} on' "$work/sroa.out" | grep -q 'oaddr' || fail "sroa: @$name lost an object it must keep"
+    awk -v f="func @$name " 'index($0, f) == 1 {on = 1; next} /^func / {on = 0} on' "$work/sroa.out" | to_end grep -q 'oaddr' || fail "sroa: @$name lost an object it must keep"
 done
 echo "ok   sroa: eight functions' objects come apart (copies of {int,int} and of four floats, a word with a byte written into it, a memcpy from and to memory, a memzero, addresses through select and phi, a float read as an integer) and four stay (written between phi and load, given away, indexed, a word across two)"
 
 "$fx" pass forward,dce,clean "$tests/forward.fx" > "$work/forward.out" || fail "forward: $(tail -1 "$work/forward.out")"
-cmp -s "$tests/forward.expected" "$work/forward.out" || fail "forward makes otherwise: $(diff "$tests/forward.expected" "$work/forward.out" | head -8)"
+cmp -s "$tests/forward.expected" "$work/forward.out" || fail "forward makes otherwise: $(diff "$tests/forward.expected" "$work/forward.out" | to_end head -n 8)"
 "$fx" compare "$tests/forward.fx" "$work/forward.out" > "$work/forward.cmp" || fail "forward changes what a function does: $(grep different "$work/forward.cmp")"
 "$fx" pass all "$tests/forward.fx" > "$work/forward.all" || fail "the passes on forward.fx: $(tail -1 "$work/forward.all")"
 "$fx" compare "$tests/forward.fx" "$work/forward.all" > "$work/forward.cmp" || fail "the passes change what a function of forward.fx does: $(grep different "$work/forward.cmp")"
@@ -120,19 +124,20 @@ loads() { awk -v f="func @$1 " 'index($0, f) == 1 {on = 1; next} /^func / {on = 
 for name in stored zeroed; do [[ $(loads $name) == 0 ]] || fail "forward: @$name keeps a load"; done
 for name in between narrow rewritten joined called; do [[ $(loads $name) == 1 ]] || fail "forward: @$name has $(loads $name) loads, not 1"; done
 for name in copied chain; do
-    awk -v f="func @$name " 'index($0, f) == 1 {on = 1; next} /^func / {on = 0} on' "$work/forward.out" | grep ' = load' | grep -qv ' v0 + ' && fail "forward: @$name still reads the copy"
+    awk -v f="func @$name " 'index($0, f) == 1 {on = 1; next} /^func / {on = 0} on' "$work/forward.out" > "$work/one"
+    awk '/ = load/ && !/ v0 \+ / {n++} END {exit n == 0}' "$work/one" && fail "forward: @$name still reads the copy"
 done
 echo "ok   forward: a load reads what a store, a memzero or a memcpy (also through two) brought; it stays behind a store through another pointer, a call that has the address, a wider store, a store into the copy and a join"
 
 "$fx" alias "$tests/alias.fx" > "$work/alias.out" || fail "alias: $(tail -1 "$work/alias.out")"
-cmp -s "$tests/alias.expected" "$work/alias.out" || fail "the alias classes are others: $(diff "$tests/alias.expected" "$work/alias.out" | head -8)"
+cmp -s "$tests/alias.expected" "$work/alias.out" || fail "the alias classes are others: $(diff "$tests/alias.expected" "$work/alias.out" | to_end head -n 8)"
 if grep -q 'one way' "$work/alias.out"; then fail "apart(a, b) is not apart(b, a)"; fi
 echo "ok   alias classes: $(grep -c '^func' "$tests/alias.fx") functions, $(grep -c '^m[0-9]' "$tests/alias.expected") memory nodes, each with what it writes, reads and is apart from"
 
 "$fx" pass inline,clean,dce "$tests/inline.fx" > "$work/inline.out" || fail "inline: $(tail -1 "$work/inline.out")"
-cmp -s "$tests/inline.expected" "$work/inline.out" || fail "inline makes otherwise: $(diff "$tests/inline.expected" "$work/inline.out" | head -8)"
+cmp -s "$tests/inline.expected" "$work/inline.out" || fail "inline makes otherwise: $(diff "$tests/inline.expected" "$work/inline.out" | to_end head -n 8)"
 "$fx" compare "$work/inline.out" "$tests/inline.flat" > "$work/inline.cmp" || fail "an inlined body does something else than the function written out by hand: $(grep different "$work/inline.cmp")"
-[[ $(grep -c '^same ' "$work/inline.cmp") == 25 ]] || fail "inline: not every function is decided the same: $(grep -v '^same ' "$work/inline.cmp" | head -3)"
+[[ $(grep -c '^same ' "$work/inline.cmp") == 25 ]] || fail "inline: not every function is decided the same: $(grep -v '^same ' "$work/inline.cmp" | to_end head -n 3)"
 [[ $(grep -c 'call @' "$work/inline.out") == 11 ]] || fail "inline: $(grep -c 'call @' "$work/inline.out") calls are left, not the 11 that must stay"
 echo "ok   inline: 13 callers take their callees' bodies (two returns, a loop, a local, two result words, a float, a body that never returns, a body with its own calls inlined), and leave the calls that must stay (recursion, noinline, too large, a cold site, other arguments)"
 
@@ -173,7 +178,7 @@ echo "ok   the parallel copy resolver: 302 sets of moves, with a scratch place a
 # the scan, every allocation proven by the checker and walked by the
 # simulation of both worlds; wrong allocations made on purpose are
 # refused by the checker whenever the simulation finds them wrong.
-"$fx" random-mir 1 600 > "$work/mir.out" || fail "the register allocation on random machine functions: $(grep -v '^random-mir\|^  ' "$work/mir.out" | head -3)"
+"$fx" random-mir 1 600 > "$work/mir.out" || fail "the register allocation on random machine functions: $(grep -v '^random-mir\|^  ' "$work/mir.out" | to_end head -n 3)"
 allocated=$(sed -n 's/^random-mir: [0-9]* functions, \([0-9]*\) allocated.*/\1/p' "$work/mir.out")
 caught=$(sed -n 's/.*refused by the checker \([0-9]*\),.*/\1/p' "$work/mir.out")
 [[ ${allocated:-0} -ge 590 ]] || fail "the register allocation takes only ${allocated:-0} of 600 random machine functions"
@@ -194,15 +199,15 @@ run_programs() { # DIRECTORY EXTENSION LEVEL [VARIABLE=VALUE...]
         flags=()
         [[ -f "$directory/$name.flags" ]] && read -r -a flags < "$directory/$name.flags"
         # (One program at a time, under one name: nothing piles up.)
-        env "$@" MLX_FX=$level MLX_FX_VERIFY=2 MLX_FX_SELFCHECK=2 MLX_FX_STATS=1 "$cc" -O2 "${flags[@]}" -I "$directory" -o "$work/program" "${files[@]}" 2> "$work/program.cc" || fail "$name does not compile with MLX_FX=$level $*: $(grep -v '^fx: ' "$work/program.cc" | head -5)"
+        env "$@" MLX_FX=$level MLX_FX_VERIFY=2 MLX_FX_SELFCHECK=2 MLX_FX_STATS=1 "$cc" -O2 "${flags[@]}" -I "$directory" -o "$work/program" "${files[@]}" 2> "$work/program.cc" || fail "$name does not compile with MLX_FX=$level $*: $(grep -v '^fx: ' "$work/program.cc" | to_end head -n 5)"
         grep '^fx: ' "$work/program.cc" >> "$work/stats" || true
-        [[ -z $(grep -v '^fx: ' "$work/program.cc") ]] || fail "$name: the compiler said: $(grep -v '^fx: ' "$work/program.cc" | head -5)"
+        [[ -z $(grep -v '^fx: ' "$work/program.cc") ]] || fail "$name: the compiler said: $(grep -v '^fx: ' "$work/program.cc" | to_end head -n 5)"
         input=/dev/null
         [[ -f "$directory/$name.stdin" ]] && input="$PWD/$directory/$name.stdin"
         status=0
         (cd "$work/run" && exec -a "$work/$name" timeout 20 "$work/program" arg < "$input" > "$work/program.out" 2>&1) || status=$?
         echo "exit $status" >> "$work/program.out"
-        cmp -s "$directory/$name.expected" "$work/program.out" || fail "$name prints otherwise with MLX_FX=$level $* (expected < > got): $(diff "$directory/$name.expected" "$work/program.out" | head -12)"
+        cmp -s "$directory/$name.expected" "$work/program.out" || fail "$name prints otherwise with MLX_FX=$level $* (expected < > got): $(diff "$directory/$name.expected" "$work/program.out" | to_end head -n 12)"
         count=$((count + 1))
     done
     local seen taken
@@ -237,12 +242,12 @@ echo "ok   without MLX_FX and with MLX_FX=0 the fast back end does not run and t
 MLX_FX=1 MLX_FX_DUMP=all:end "$cc" -O2 -c -o "$work/barriers.o" compiler/cc/tests/barriers.c > "$work/barriers.fx" 2>&1 || fail "barriers.c does not compile with MLX_FX_DUMP"
 in_func() { awk -v f="func @$1 " 'index($0, f) == 1 { on = 1 } on { print } on && /^}/ { exit }' "$work/barriers.fx"; }
 for name in load_fenced load_inlined load_after_store load_loop; do
-    [[ $(in_func "$name" | grep -c 'fence 7') -ge 1 ]] || fail "barriers: $name has lost its fence: $(in_func "$name" | head -20)"
+    [[ $(in_func "$name" | grep -c 'fence 7') -ge 1 ]] || fail "barriers: $name has lost its fence: $(in_func "$name" | to_end head -n 20)"
     [[ $(in_func "$name" | grep -c '= load') -ge 2 || $name == load_after_store || $name == load_loop ]] || fail "barriers: $name loads once over its fence"
 done
-[[ $(in_func load_keeps | grep -c ' keepalive ') == 1 ]] || fail "barriers: load_keeps has no keepalive: $(in_func load_keeps | head -20)"
+[[ $(in_func load_keeps | grep -c ' keepalive ') == 1 ]] || fail "barriers: load_keeps has no keepalive: $(in_func load_keeps | to_end head -n 20)"
 for name in opaque_constant opaque_same opaque_address opaque_double; do
-    [[ $(in_func "$name" | grep -c '= opaque ') == 1 ]] || fail "barriers: $name has no opaque value: $(in_func "$name" | head -20)"
+    [[ $(in_func "$name" | grep -c '= opaque ') == 1 ]] || fail "barriers: $name has no opaque value: $(in_func "$name" | to_end head -n 20)"
 done
 echo "ok   the LIR's fence of the compiler's order, keep_alive and opaque_value come in and go out: 9 functions of barriers.c keep theirs through the passes"
 

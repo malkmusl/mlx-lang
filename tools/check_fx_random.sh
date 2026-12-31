@@ -22,6 +22,8 @@
 # A program that differs is named by its seed: tools/fx/random_program.py
 # SEED SIZE (random_arith.py SEED, random_memory.py SEED) writes it again.
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (head, grep -q), and after it the pipe read to its end (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
 work=$(mktemp -d /tmp/mlx-fx-random.XXXXXX)
@@ -47,7 +49,7 @@ run() { # PROGRAM NAME: its output and exit status into NAME.out
     timeout 20 "$1" > "$work/$2.out" 2>&1 || status=$?
     echo "exit $status" >> "$work/$2.out"
 }
-same() { cmp -s "$work/$reference.out" "$work/$1.out" || fail "seed $seed ($kind): $2 prints otherwise than $reference: $(diff "$work/$reference.out" "$work/$1.out" | head -6)"; }
+same() { cmp -s "$work/$reference.out" "$work/$1.out" || fail "seed $seed ($kind): $2 prints otherwise than $reference: $(diff "$work/$reference.out" "$work/$1.out" | to_end head -n 6)"; }
 
 every_way() { # the fast back end's five ways against the reference
     local level backend

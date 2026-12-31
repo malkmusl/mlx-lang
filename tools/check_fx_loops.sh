@@ -16,6 +16,8 @@
 #
 #   tools/check_fx_loops.sh [--programs]
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (head, grep -q), and after it the pipe read to its end (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
 work=$(mktemp -d /tmp/mlx-fx-loops.XXXXXX)
@@ -30,11 +32,11 @@ for file in "$tests"/*.fx; do
     name=$(basename "$file" .fx)
     passes=$(sed -n '1s/^; passes //p' "$file")
     [[ -n $passes ]] || fail "$file does not name its passes in its first line"
-    "$fx" verify "$file" > "$work/verify.out" || fail "$file: $(grep -v '^ok ' "$work/verify.out" | head -3)"
+    "$fx" verify "$file" > "$work/verify.out" || fail "$file: $(grep -v '^ok ' "$work/verify.out" | to_end head -n 3)"
     "$fx" pass "$passes" "$file" > "$work/$name.out" 2> "$work/$name.err" || fail "$passes on $name.fx: $(tail -2 "$work/$name.out" "$work/$name.err")"
-    cmp -s "$tests/$name.expected" "$work/$name.out" || fail "$passes on $name.fx makes otherwise: $(diff "$tests/$name.expected" "$work/$name.out" | head -8)"
+    cmp -s "$tests/$name.expected" "$work/$name.out" || fail "$passes on $name.fx makes otherwise: $(diff "$tests/$name.expected" "$work/$name.out" | to_end head -n 8)"
     "$fx" compare "$file" "$work/$name.out" > "$work/$name.cmp" || fail "$passes changes what a function of $name.fx does: $(grep different "$work/$name.cmp")"
-    grep -q '^undecided' "$work/$name.cmp" && fail "$name.fx: the interpreter has no verdict: $(grep '^undecided' "$work/$name.cmp" | head -3)"
+    grep -q '^undecided' "$work/$name.cmp" && fail "$name.fx: the interpreter has no verdict: $(grep '^undecided' "$work/$name.cmp" | to_end head -n 3)"
     echo "ok   $name.fx through $passes: $(grep -c '^same ' "$work/$name.cmp") functions as expected, each doing what it did"
 done
 
@@ -50,14 +52,14 @@ if [[ ${1:-} == --programs ]]; then
         [[ -f "$directory/${name}2.c" ]] && files+=("$directory/${name}2.c")
         flags=()
         [[ -f "$directory/$name.flags" ]] && read -r -a flags < "$directory/$name.flags"
-        MLX_FX=2 MLX_FX_VERIFY=2 MLX_FX_SELFCHECK=2 MLX_FX_STATS=1 "$cc" -O2 "${flags[@]}" -I "$directory" -o "$work/program" "${files[@]}" 2> "$work/program.cc" || fail "$name does not compile with MLX_FX=2: $(grep -v '^fx: ' "$work/program.cc" | head -5)"
+        MLX_FX=2 MLX_FX_VERIFY=2 MLX_FX_SELFCHECK=2 MLX_FX_STATS=1 "$cc" -O2 "${flags[@]}" -I "$directory" -o "$work/program" "${files[@]}" 2> "$work/program.cc" || fail "$name does not compile with MLX_FX=2: $(grep -v '^fx: ' "$work/program.cc" | to_end head -n 5)"
         grep '^fx: ' "$work/program.cc" >> "$work/stats" || true
         input=/dev/null
         [[ -f "$directory/$name.stdin" ]] && input="$PWD/$directory/$name.stdin"
         status=0
         (cd "$work/run" && exec -a "$work/$name" timeout 20 "$work/program" arg < "$input" > "$work/program.out" 2>&1) || status=$?
         echo "exit $status" >> "$work/program.out"
-        cmp -s "$directory/$name.expected" "$work/program.out" || fail "$name prints otherwise with MLX_FX=2 (expected < > got): $(diff "$directory/$name.expected" "$work/program.out" | head -12)"
+        cmp -s "$directory/$name.expected" "$work/program.out" || fail "$name prints otherwise with MLX_FX=2 (expected < > got): $(diff "$directory/$name.expected" "$work/program.out" | to_end head -n 12)"
         count=$((count + 1))
     done
     total() { awk -v key="^fx: $1 " '$0 ~ key { n += $NF } END { print n + 0 }' "$work/stats"; }
