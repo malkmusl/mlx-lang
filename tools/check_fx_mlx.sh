@@ -7,8 +7,9 @@
 #   - tests/fx/mlx: each program exits 13 with every level, the verifier
 #     running after every pass, and no function of it is refused.
 #     inliner.mlx: nothing `acts` calls is still a call, what must stay
-#     one is (noinline, recursion), a function only copies need has no
-#     code, one whose address is asked for has. waits.mlx: a program that
+#     one is (noinline, recursion, parameters read above the frame), a
+#     function only copies need has no code, one whose address is asked
+#     for has. waits.mlx: a program that
 #     waits on memory another process writes ends; the loop that waits
 #     reads in every turn, one that counts reads its bound once.
 #     fields.mlx: a struct copied for one field reads that field; a read
@@ -82,6 +83,8 @@ grep -q '^func ' "$work/acts" || fail "no function acts in the dump"
 if grep -q 'call @' "$work/acts"; then fail "acts still calls: $(grep -m 1 'call @' "$work/acts")"; fi
 dump inliner stays > "$work/stays"
 [[ $(grep -c 'call @' "$work/stays") -eq 2 ]] || fail "stays does not make its two calls"
+dump inliner frames > "$work/above"
+[[ $(grep -c 'call @.*aboveFrame' "$work/above") -eq 1 && $(grep -c 'call @' "$work/above") -eq 1 ]] || fail "frames does not make its one call, of the function that reads its parameters above its frame: $(grep 'call @' "$work/above" | head -3)"
 nm "$work/inliner.2" > "$work/names"
 for name in triple half refuse byValue once onlyCopied; do
     if grep -q ":$name\$" "$work/names"; then fail "$name has code though only copies of it are used"; fi

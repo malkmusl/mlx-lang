@@ -297,6 +297,9 @@ weight; a call counts two and its arguments) is within the site's limit:
 - a function the unit names once, a static one, a member of an unnamed
   namespace or a lambda's body, is taken nearly always: the call is all
   there is of it;
+- a function with parameters on the stack that asks for its frame's
+  address (`@frameAddress()`) stays a call: it can read them there, and
+  above the frame of a caller stand the caller's;
 - otherwise a base, more for a function declared inline (the text says
   `inline` or `constexpr`, or it is defined in its class; a template's
   instance alone is not), and on top a bonus for each argument that is a
@@ -950,3 +953,39 @@ guess costs time and never a result; `MLX_FX_PLAIN=512` guesses nothing.
 `tools/check_fx_select.sh` holds the small functions of
 `compiler/cc/tests/machineforms.c` and `machineatomics.c` against what
 each of them must and must not become; `check_fx.sh` runs the programs.
+
+## What it reaches
+
+Measured on 31 December 2026 against g++ -O2 of the same source (time and
+instructions as a geometric mean; one machine, the least of several runs,
+the programs in turn):
+
+| | old back end | fx | clang -O2 |
+|---|---|---|---|
+| 23 loops of an engine (lexer, parser, tables, strings, allocator, layout, matrices, blits): time | 2.22 | 0.93 | 0.89 |
+| instructions | 2.34 | 0.91 | 0.94 |
+| bytes of their seven units | 2.83 | 0.97 | 1.04 |
+
+JavaScriptCore, WTF and bmalloc (537 units) build with it whole; the text
+of the linked `jsc` is 27.5 MB, 64.7 MB by the old back end and 25.6 MB in
+WebKitGTK's library. Its scripts take 0.6 to 0.7 of
+the old back end's time and 1.05 to 1.15 of WebKitGTK's, with the JIT and
+without.
+
+Where the rest of the time goes, by cause:
+
+- No loop is made with vectors: straight code is (`slp`, `rows`), a loop
+  over pixels only when its source uses vectors. In two of the 23 loops
+  (`blit`, `SkMatrix_mapRect`) clang does so and takes a half and a third
+  of our time.
+- A call destroys every register the convention lets it destroy, also
+  when the callee stands in the same file and touches three of them; g++
+  looks (`SkMatrix_setConcat`).
+- Two questions about bits of one value stay two (`x & 128 || x & 15`).
+- A value named only on a way seldom taken is made, and sometimes
+  stored, where its definition stands; `sink` moves it there for Mlx's
+  functions only.
+- The frame is always one with `rbp`, for the crash reports: two
+  instructions a call.
+- An asm block sends its function to the old back end whole: in `jsc`
+  that is `WTF::currentStackPointer`, 2 % of what parsing runs.
