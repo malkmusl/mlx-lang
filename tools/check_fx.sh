@@ -397,6 +397,15 @@ cmp -s "$tests/enumnames.expected" "$work/names.out" || fail "names: not GCC's t
 ! nm "$work/names" | grep -q 'nameImpl\|makeNames' || fail "names: the functions that make the names are in the program: $(nm "$work/names" | grep 'nameImpl\|makeNames' | head -2)"
 echo "ok   names: enumerators' names out of a constexpr function's __PRETTY_FUNCTION__ are data, the text is GCC's"
 
+# An unnamed bit-field takes no initializer. (Without MLX_FX it is given
+# one still: the objects made without are as they were.)
+for level in 1 2; do
+    MLX_FX=$level MLX_FX_BACKEND=x86 MLX_FX_VERIFY=2 "$cc" -O2 -std=c++20 -o "$work/unnamed" "$tests/unnamedbits.cpp" > "$work/unnamed.err" 2>&1 || fail "unnamedbits.cpp does not compile: $(head -3 "$work/unnamed.err")"
+    "$work/unnamed" > "$work/unnamed.out" || fail "unnamedbits.cpp's program fails"
+    cmp -s "$tests/unnamedbits.expected" "$work/unnamed.out" || fail "unnamedbits.cpp prints otherwise with MLX_FX=$level: $(diff "$tests/unnamedbits.expected" "$work/unnamed.out" | head -6)"
+done
+echo "ok   an unnamed bit-field takes no value of an initializer list"
+
 for name in arith atomics bigswitch; do
     "$cc" -O2 -c -o "$work/plain.o" "compiler/cc/tests/$name.c" 2> /dev/null || fail "$name.c does not compile"
     MLX_FX=0 "$cc" -O2 -c -o "$work/off.o" "compiler/cc/tests/$name.c" 2> /dev/null || fail "$name.c does not compile with MLX_FX=0"
