@@ -104,6 +104,15 @@
 #      events seen (its title); then by a drag of the scrollbar, Page Down
 #      and Down (a line a key): far down, only what comes into view
 #      painted (the layers' recordings, MLX_TRACE_LAYER_PAINTS);
+#  22b. a page scrolled while its main thread computes
+#      (projects/voyager/tests/threadscroll.html, the wheel turned and the
+#      frames taken by the port's stand-in for a window on its own thread,
+#      MLX_TEST_WHEEL): a script of five seconds, scripts that take 300 of
+#      every 350 ms, a listener that may prevent on a page that does not
+#      answer in 50 ms, a listener of 60 ms a step, a fixed background on
+#      a silent page: the steps are scrolled by the scrolling thread and
+#      their frames composed and taken meanwhile, the page told afterwards;
+#      a page that prevents hears every step first;
 #  23. accelerated animations (M8): projects/voyager/tests/animation.html's
 #      CSS animations of transform and opacity composed at the display's
 #      rate on the compositor thread (its frames a second, 90% of the rate
@@ -892,6 +901,50 @@ again=$(awk '
     }' "$log")
 [[ -z "$again" ]] || { cat "$log" >&2; fail "the scrollbar's drag or the keys painted again what was painted ($again)"; }
 echo "ok   a drag of the scrollbar, Page Down and Down scroll the page to $paged and $scrolled: only what comes into view is painted, nothing again"
+# 22b: a page is scrolled while its main thread computes (threadscroll.html;
+# the wheel turned by the port's stand-in for a window on a thread of its
+# own, MLX_TEST_WHEEL, which also takes every frame as that window does and
+# says what came of it: "test wheel: ..."). Each line: the page, what its
+# main thread does, after how long the window is closed, the steps the
+# scrolling thread must have scrolled at least, the questions asked of the
+# page, those the deadline answered, the title afterwards (steps heard,
+# those that could be prevented, the position: the page is told when it is
+# there again).
+thread_wheel=5000,120,16,30,400,300,1,204060
+while read -r name query wait scrolled asked by_deadline title what <&3; do
+    write_runner "$work/voyager-threadscroll" "file://$repo_root/projects/voyager/tests/threadscroll.html?$query" MLX_TEST_WHEEL=$thread_wheel MLX_TRACE_COMPOSITOR=1
+    printf 'wait %d\nclose\n' "$wait" > "$work/threadscroll.script"
+    run_scenario "threadscroll-$name" "$work/threadscroll.script" "$work/voyager-threadscroll"
+    log=$work/voyager.log
+    line=$(grep "^test wheel: 120 steps" "$log")
+    [[ -n "$line" ]] || { cat "$log" >&2; fail "the test's wheel said nothing ($what)"; }
+    took=$(grep "^test wheel: [0-9]* frames taken" "$log")
+    read -r got_scrolled got_asked got_deadline got_frames got_moved <<< "$(sed -E 's/.*: ([0-9]+) scrolled by the scrolling thread, ([0-9]+) asked of the page, ([0-9]+) let pass by the deadline; ([0-9]+) frames composed \([0-9.]+ a second\), ([0-9]+) of them.*/\1 \2 \3 \4 \5/' <<< "$line")"
+    got_taken=$(sed -E 's/^test wheel: ([0-9]+) frames taken.*/\1/' <<< "$took")
+    (( got_scrolled >= scrolled && got_asked == asked && got_deadline == by_deadline )) || { cat "$log" >&2; fail "$what: $line"; }
+    grep -q "^voyager: title $title\$" "$log" || { cat "$log" >&2; fail "$what: the page was not told (no title $title afterwards)"; }
+    if (( scrolled )); then
+        # (120 steps in two seconds, a frame each at 60 a second. A quarter
+        # of them at least composed and taken: on a machine that is busy
+        # besides, a frame composed by a CPU's Vulkan device takes longer
+        # than a tick. Before, such a page showed none, or five a second.)
+        (( got_moved >= 30 && ${got_taken:-0} >= 30 )) || { cat "$log" >&2; fail "$what: the scroll was not shown ($line; $took)"; }
+        echo "ok   $what: $got_scrolled of 120 steps scrolled by the scrolling thread, $got_moved frames composed for them and $got_taken taken meanwhile, the page told afterwards"
+    else
+        (( got_moved == 0 )) || { cat "$log" >&2; fail "$what: something scrolled ($line)"; }
+        echo "ok   $what: nothing scrolls, the page hears every step first"
+    fi
+    if [[ $name == fixed ]]; then
+        grep -q "only the main thread scrolls right" "$log" || { cat "$log" >&2; fail "$what: the compositor did not say that this page's scrolling waits for the page"; }
+    fi
+done 3<< 'EOF_PAGES'
+hung hang=5000&start=3000 11000 120 0 0 ts:0:0:3600 a page whose script runs for five seconds is scrolled meanwhile
+blocked spin=300&every=350 11000 110 0 0 ts:0:0:3600 a page whose scripts take 300 of every 350 ms is scrolled
+listener listen=1&hang=5000&start=3000 11000 119 1 1 ts:120:0:3600 a listener that may prevent, on a page that does not answer within 50 ms, lets the wheel pass
+slow listen=60 16000 119 1 1 ts:120:1:3600 a listener that takes 60 ms a step holds up nothing but the page
+prevents listen=prevent 9000 0 1 0 ts:120:120:0 a page that prevents the wheel's steps
+fixed fixed=1&hang=5000&start=3000 11000 120 0 0 ts:0:0:3600 a page with a fixed background whose main thread is silent
+EOF_PAGES
 # 23: CSS animations of transform and opacity run on the compositor's
 # clock: frames at the display's rate, no paint; requestAnimationFrame on
 # the same clock (the page's title: animation frames a second).
@@ -938,9 +991,7 @@ echo "ok   voyager://gpu, opened after it, shows what that page's frames cost, a
 # every step first, and nothing scrolls. (The title: steps heard, those
 # that could be prevented, the position.)
 for prevent in 0 1; do
-    # (With the page's scrolling tree, which is not yet the default:
-    # projects/webkit/PORT.md.)
-    write_runner "$work/voyager-wheel" "file://$repo_root/projects/voyager/tests/wheel.html?prevent=$prevent" MLX_SCROLLING=thread
+    write_runner "$work/voyager-wheel" "file://$repo_root/projects/voyager/tests/wheel.html?prevent=$prevent"
     {
         printf 'wait 3000\npointer %d %d\n' "$(( page_x0 + 300 ))" "$(( page_y0 + 300 ))"
         for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do printf 'scroll 2560\nwait 20\n'; done
