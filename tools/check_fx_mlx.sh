@@ -14,7 +14,12 @@
 #     fields.mlx: a struct copied for one field reads that field; a read
 #     the program wrote stays. traps.mlx: every overflow and every index
 #     outside traps, also one whose value nobody reads, and what stands
-#     before it is done.
+#     before it is done. frames.mlx: a crash in a function that was
+#     copied, in a copy in a copy, under a call from a copy: the report's
+#     frames are those it has without fx, function by function and line by
+#     line. reports.mlx: built with --wide-overflow=report, where an
+#     overflow is said and the program goes on: the wrapped results, and
+#     the same places said, as tests/support/overflow_goes_on.mlx's.
 #   - The compiler itself, built with MLX_FX=2, compiles itself to the
 #     same bytes as the compiler built without.
 #   - Runtime tests of the repository's own suite (tests/*.mlx; the ones
@@ -101,6 +106,32 @@ while true; do
 done
 [[ $cases -gt 24 ]] || fail "traps.mlx has only $((cases - 1)) cases"
 echo "ok   $((cases - 1)) cases of traps.mlx end as without fx, what they printed before the trap is there"
+
+# frames LEVEL HOW: the report's frames without their offsets.
+frames() { { XDG_STATE_HOME="$work" "$work/frames.$1" "$2" 2>&1 || true; } 2> /dev/null | sed -n '/^  at \|^  from /{s/+0x[0-9a-f]*//;p}'; }
+for how in index overflow store return; do
+    frames 0 "$how" > "$work/plain"
+    [[ $(wc -l < "$work/plain") -ge 3 ]] || fail "frames.mlx $how: no report without fx: $(cat "$work/plain")"
+    for level in 1 2; do
+        frames "$level" "$how" > "$work/said"
+        [[ $level -eq 1 ]] || grep -q ' (inlined) at ' "$work/said" || fail "frames.mlx $how: nothing was copied: $(cat "$work/said")"
+        sed 's/ (inlined) at / at /' "$work/said" | cmp -s "$work/plain" - || fail "frames.mlx $how: other frames with MLX_FX=$level: $(cat "$work/said")"
+    done
+done
+echo "ok   the frames of 4 crashes in copied functions are those without fx"
+
+for file in "$tests/reports.mlx" tests/support/overflow_goes_on.mlx; do
+    for level in 0 1 2; do
+        MLX_FX=$level "$compiler" --quiet --wide-overflow=report "$file" -o "$work/goes_on" || fail "$file does not compile with --wide-overflow=report and MLX_FX=$level"
+        status=$(status_of "$work/goes_on" wrap)
+        [[ $status == 13 ]] || fail "$file with --wide-overflow=report and MLX_FX=$level exits $status"
+        sed 's/+0x[0-9a-f]*//g' "$work/err" > "$work/said"
+        [[ $level -ne 0 ]] || cp "$work/said" "$work/plain"
+        [[ $(grep -c 'integer overflow' "$work/plain") -ge 6 ]] || fail "$file says less than 6 overflows: $(cat "$work/plain")"
+        cmp -s "$work/plain" "$work/said" || fail "$file with MLX_FX=$level says other overflows: $(diff "$work/plain" "$work/said" | head -3)"
+    done
+done
+echo "ok   --wide-overflow=report: wrapped results and every place said, as without fx"
 
 MLX_FX=2 "$compiler" --quiet compiler/selfhost/main.mlx -o "$work/mlx4" > "$work/log" 2>&1 || fail "mlx4 does not compile with MLX_FX=2: $(tail -2 "$work/log")"
 "$compiler" --quiet compiler/selfhost/main.mlx -o "$work/a" || fail "mlx4 does not compile"

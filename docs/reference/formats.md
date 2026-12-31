@@ -136,7 +136,17 @@ adds three sections to it, and a fourth to a program with block literals:
 - `.mlx_lines`: where the machine code of each source line starts. It is
   `"MLXLINES"`, the number of entries and of files (u32 each), then per
   entry the code offset from `.text`, the file and the line (u32 each,
-  lines from 1), then the files' paths, each ended by a NUL.
+  lines from 1), then the files' paths, each ended by a NUL. Where the
+  fast back end copied functions into their callers (`MLX_FX=2`) it goes
+  on with what of the code is a copy: `"MLXCOPYS"`, the number of runs and
+  of copies (u32 each), then how many bytes (1 to 4) an offset, a copy's
+  number, a place in the names, a file and a line take, a byte each, and
+  three zero bytes; per run a code offset from `.text` and a copy: the
+  code from there to the next run is of that copy (all ones: of the
+  function whose symbol it is in); per copy its function's name, as a
+  place in the text that follows, the file and the line of the call it
+  stands for, and the copy that call is in (all ones: none); then the
+  names, as `.strtab` has them, each ended by a NUL. A crash report has a frame for each function an address is in.
 - `.mlx_tasks`: the program's block literals, those given to std.task,
   std.thread or a function of its own that takes one
   (`compiler/selfhost/object/task_table.mlx`; x86_64 executables that mlx4

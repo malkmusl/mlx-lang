@@ -396,10 +396,23 @@ first (`seam.prepare`): imported, the early passes, a summary
 (`summary.mlx`) with the body, what it reads and writes and whether its
 result is a value it was given. A function whose every call was copied and
 whose address nobody asks for is put off and gets no code. A function
-marked `noinline` or `blocking(K)` stays a call (std.taskwatch says by
-the function's name where a thread waits). `S_READS`: the function only
+marked `noinline` or `blocking(K)` stays a call. `S_READS`: the function only
 reads, so a load over its call stays known; the call itself is never
 moved, joined or dropped, since it may trap and may not end.
+
+With `--wide-overflow=report` (`Config.reports`) an overflow is said and
+the program goes on with the wrapped number: no range comes from a check
+then, and each place keeps its own.
+
+**Whose code it is.** A node says which instruction of the front end's it
+comes from; one that was copied says also for which call, and that call
+may be in a copy itself (`ir.placed`, `Session.places`). The line table
+gets it (`lir.Copies`, "MLXCOPYS" in `docs/reference/formats.md`), and
+std.crash names an address by all the functions it is in: a crash report,
+the leak check's places and std.taskwatch's say with fx what they say
+without. A trap is shared by the checks of one place, so a place in two
+copies has two. Profiles (`mlx-profile`, std.live) charge a copy to the
+function whose code it is in.
 
 **Structs by value.** `sroa.mlx` takes a copied struct apart into its
 fields. A piece of a copy the program never reads need not be loaded
