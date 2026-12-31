@@ -1485,11 +1485,16 @@ void MlxLayerTreeHost::requestComposition(CompositionReason reason)
         // (requestCompositionForRenderingUpdate), not at the clock's next
         // tick, which is up to a frame's time away; one a tick, a wheel's
         // steps that come faster share the tick's. Not while an update's
-        // tiles are painted: its frame comes when they are.)
+        // tiles are painted: its frame comes when they are. And only for
+        // a scroll of the scrolling thread's own (a wheel's step): where
+        // the main thread scrolled (a script's scrollTo, committed to the
+        // tree) the update that did it brings its frame, and one more
+        // before it would be composed for nothing: a site scrolled by
+        // script showed 38 instead of 46 pictures a second with it.)
         Locker locker { m_stateLock };
         auto now = MonotonicTime::now();
         addReasonLocked(reason, now);
-        bool atOnce = m_mode == Mode::Threaded && m_alive->load() && m_visible.load() && !m_frameScheduled && !m_frameInProgress && !m_waitingForTiles
+        bool atOnce = m_ownScroll.load() && m_mode == Mode::Threaded && m_alive->load() && m_visible.load() && !m_frameScheduled && !m_frameInProgress && !m_waitingForTiles
             && now - m_scrollFrameBegan >= 0.75_s / MlxDisplayLink::framesPerSecond();
         MLX_CHAIN("scroll", "layers moved: a frame asked for%s", atOnce ? ", begun at once" : "");
         if (atOnce) {
@@ -4054,8 +4059,11 @@ void MlxLayerTreeHost::didScrollOnThread(ThreadedScrollingTree& tree)
         m_saidSilent = false;
     double since = m_mainUpdatesSince.load();
     bool updateJustBegan = since && now - since < updateIsLate.seconds();
-    if (silent || (!synchronous && !updateJustBegan))
+    if (silent || (!synchronous && !updateJustBegan)) {
+        m_ownScroll = true;
         tree.applyLayerPositions();
+        m_ownScroll = false;
+    }
     Locker locker { m_stateLock };
     m_treeMoved = true;
     scheduleFrameLocked();

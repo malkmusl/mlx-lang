@@ -570,6 +570,9 @@ private:
     // it is not.
     std::atomic<double> m_mainAskedSince { 0 };
     std::atomic<bool> m_saidSilent { false };
+    // While the scrolling thread applies the positions of a scroll of its
+    // own (didScrollOnThread): requestComposition begins that frame at once.
+    std::atomic<bool> m_ownScroll { false };
     std::atomic<uint64_t> m_wheelSteps { 0 };
     std::atomic<uint64_t> m_wheelsScrolledAtOnce { 0 };
     std::atomic<uint64_t> m_wheelsAsked { 0 };
