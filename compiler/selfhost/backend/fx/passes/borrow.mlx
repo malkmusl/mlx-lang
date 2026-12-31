@@ -1,0 +1,405 @@
+// borrow: an object whose address only goes to calls that give it back
+// lives in registers between them.
+//
+//     store o0.size, ...                 (values)
+//     ...                                ...
+//     cold: call grow(&o0)          =>   cold: o0 = values; call grow(&o0)
+//                                              values = o0
+//
+// A vector on the stack is read and written at every append, and its
+// address goes to the one call that makes it larger, once in a hundred
+// times: for that call's sake the object is in memory all the time. The
+// callee's summary says whether it keeps the address (summary.lent:
+// everything the body does with it is to read and write through it, or
+// to lend it on; client.P_LENT). When every call the address goes to
+// only borrows it, and everything else the function does with it is to
+// read and write its parts, the function's own accesses go to a second
+// object, N, which is copied into O before each such call and read back
+// behind it. N's address goes nowhere: it comes apart (sroa.split, called
+// here) and its parts are values. O is only written and read around the
+// calls. Nothing else can see that O is old in between: nobody has its
+// address.
+//
+// It pays when the function's own accesses run more than twice as often
+// as the words that are copied (cfg.frequencies); otherwise the object
+// stays where it is. One sroa could not divide after all is put back.
+const ir = @import("../ir.mlx")
+const ops = @import("../ops.mlx")
+const cfg = @import("../cfg.mlx")
+const alias = @import("../alias.mlx")
+const sroa = @import("../sroa.mlx")
+const summary = @import("../summary.mlx")
+
+const NONE32: u32 = 0xFFFFFFFF
+const MAX_BYTES: u32 = 256
+// Marks of an object's bytes.
+const CUT: u8 = 1
+const TOUCHED: u8 = 2
+
+// One object while it is weighed.
+const Loan = struct {
+    // The accesses of the function's own, by how often they run, and how
+    // many there are.
+    gain: u64
+    // The copies around the calls, likewise (each once per part).
+    cost: u64
+    accesses: u32
+    copies: u32
+    // Into the marks.
+    marks: u32
+    parts: u32
+    runs: u32
+    // The object that takes the accesses.
+    twin: u32
+    // The call seen last.
+    call: u32
+    stays: bool
+}
+
+const Borrow = struct {
+    f: *ir.Func
+    loans: [*]Loan
+    roots: [*]u32
+    marks: [*]u8
+    objects: u32
+}
+
+fn loanOf(w: *Borrow, value: u32) -> u32 {
+    const root = alias.objectOf(w.*.f, w.*.roots, ir.resolve(w.*.f, value))
+    if root == alias.NO_OBJECT { return NONE32 }
+    return if w.*.loans[root - 2].stays { NONE32 } else { root - 2 }
+}
+
+// An access of `bytes` bytes, `times` words, at the place p.
+fn touch(w: *Borrow, p: *const alias.Place, freq: u32, words: u32) -> void {
+    const loan = &w.*.loans[p.*.root]
+    const size = @intCast(i64, w.*.f.*.objects[p.*.root].bytes)
+    if !alias.exact(p) || p.*.bytes == 0 || p.*.offset < 0 || p.*.offset +% @bitCast(i64, p.*.bytes) > size {
+        loan.*.stays = true
+        return
+    }
+    const lo = loan.*.marks + @intCast(u32, p.*.offset)
+    const hi = lo + @intCast(u32, p.*.bytes)
+    w.*.marks[lo] |= CUT
+    w.*.marks[hi] |= CUT
+    var at = lo
+    while at < hi {
+        w.*.marks[at] |= TOUCHED
+        at += 1
+    }
+    loan.*.gain += @intCast(u64, freq) * @intCast(u64, words)
+    loan.*.accesses += words
+}
+
+// What the node does with the objects' addresses (a call's arguments are
+// looked at later).
+fn weigh(w: *Borrow, b: u32, at: u32, used: [*]u8) -> void {
+    const f = w.*.f
+    const n = &f.*.nodes[at]
+    const op = n.*.op
+    const freq = f.*.blocks[b].freq
+    const count = ir.valueCount(f, at)
+    var k: u32 = 0
+    while k < count {
+        const operand = ir.value(f, at, k)
+        k += 1
+        if operand == NONE32 { continue }
+        used[ir.resolve(f, operand)] = 1
+        const o = loanOf(w, operand)
+        if o == NONE32 { continue }
+        var p: alias.Place = undefined
+        if (op == ops.LOAD || op == ops.STORE) && k == 1 {
+            _ = alias.placeOf(f, at, false, &p)
+            touch(w, &p, freq, 1)
+        } else if op == ops.MEMZERO && k == 1 {
+            _ = alias.placeOf(f, at, false, &p)
+            touch(w, &p, freq, @intCast(u32, (p.bytes + 7) / 8))
+        } else if op == ops.MEMCPY {
+            var q: alias.Place = undefined
+            _ = alias.placeOf(f, at, k == 2, &p)
+            _ = alias.placeOf(f, at, k != 2, &q)
+            if q.kind == alias.K_OBJECT && q.root == p.root { w.*.loans[o].stays = true }
+            touch(w, &p, freq, @intCast(u32, (p.bytes + 7) / 8))
+        } else if (op == ops.ADD || op == ops.SUB) && k == 1 {
+            if f.*.nodes[ir.resolve(f, n.*.b)].op != ops.CONST { w.*.loans[o].stays = true }
+        } else if op != ops.CALL || (f.*.calls[n.*.aux].sym == NONE32 && ir.resolve(f, n.*.a) == ir.resolve(f, operand)) {
+            w.*.loans[o].stays = true
+        }
+    }
+}
+
+fn weighCall(w: *Borrow, b: u32, call: u32, used: [*]u8) -> void {
+    const f = w.*.f
+    const record = &f.*.calls[f.*.nodes[call].aux]
+    var k: u32 = 0
+    while k < record.*.argCount {
+        const value = f.*.lists[record.*.args + k]
+        k += 1
+        const o = loanOf(w, value)
+        if o == NONE32 { continue }
+        const loan = &w.*.loans[o]
+        var p: alias.Place = undefined
+        alias.rootOf(f, value, &p)
+        const how = summary.lent(f, call, k - 1)
+        if how == summary.KEPT || (how == summary.GIVEN_BACK && used[call] != 0) || !alias.exact(&p) || p.offset < 0 || p.offset > @intCast(i64, f.*.objects[o].bytes) {
+            loan.*.stays = true
+            continue
+        }
+        if loan.*.call == call { continue }
+        loan.*.call = call
+        const ways: u32 = if record.*.flags & ir.C_NORETURN != 0 { 1 } else { 2 }
+        loan.*.copies += ways
+        loan.*.cost += @intCast(u64, f.*.blocks[b].freq) * @intCast(u64, ways)
+    }
+}
+
+// The parts sroa will divide the object's touched bytes into, and the
+// runs of bytes without a gap.
+fn divide(w: *Borrow, o: u32) -> void {
+    const loan = &w.*.loans[o]
+    const size = w.*.f.*.objects[o].bytes
+    var at: u32 = 0
+    var length: u32 = 0
+    var inside = false
+    while at < size {
+        const mark = w.*.marks[loan.*.marks + at]
+        if mark & TOUCHED == 0 {
+            inside = false
+            length = 0
+        } else {
+            if !inside { loan.*.runs += 1 }
+            if !inside || mark & CUT != 0 || length == 8 {
+                loan.*.parts += 1
+                length = 0
+            }
+            inside = true
+            length += 1
+        }
+        at += 1
+    }
+}
+
+// Whether it pays: the accesses run more often than the copies, and the
+// code does not grow by much.
+fn pays(loan: *const Loan) -> bool {
+    if loan.*.stays || loan.*.call == NONE32 || loan.*.accesses == 0 || loan.*.parts == 0 { return false }
+    const parts = @intCast(u64, loan.*.parts)
+    if loan.*.gain < loan.*.cost * parts * 2 { return false }
+    return @intCast(u64, loan.*.accesses) * 3 >= @intCast(u64, loan.*.copies) * parts * 2
+}
+
+// The runs of O's touched bytes copied to or from N before `before`; the
+// copies' numbers to `made`.
+fn copyRuns(w: *Borrow, o: u32, before: u32, back: bool, made: [*]u32, start: u32) -> u32 {
+    const f = w.*.f
+    const loan = &w.*.loans[o]
+    const size = f.*.objects[o].bytes
+    const into = f.*.nodes[before].block
+    var count = start
+    var at: u32 = 0
+    while at < size {
+        if w.*.marks[loan.*.marks + at] & TOUCHED == 0 {
+            at += 1
+            continue
+        }
+        const lo = at
+        while at < size && w.*.marks[loan.*.marks + at] & TOUCHED != 0 { at += 1 }
+        const own = ir.add(f, into, before, ops.OADDR, ops.T_I64, o, lo, NONE32)
+        const twin = ir.add(f, into, before, ops.OADDR, ops.T_I64, loan.*.twin, lo, NONE32)
+        made[count] = ir.add(f, into, before, ops.MEMCPY, ops.T_NONE, if back { twin } else { own }, if back { own } else { twin }, at - lo)
+        count += 1
+    }
+    return count
+}
+
+pub fn run(f: *ir.Func) -> u32 {
+    const s = f.*.session
+    if f.*.objectCount == 0 { return 0 }
+    const m = ir.mark(s)
+    alias.refresh(f)
+    var work: Borrow = undefined
+    const w = &work
+    w.*.f = f
+    w.*.objects = f.*.objectCount
+    var total: usize = 0
+    var candidates: u32 = 0
+    unsafe { w.*.loans = @ptrCast([*]Loan, ir.alloc(s, (@intCast(usize, f.*.objectCount) + 1) * @sizeOf(Loan), 8)) }
+    var o: u32 = 0
+    while o < f.*.objectCount {
+        const object = &f.*.objects[o]
+        const loan = &w.*.loans[o]
+        loan.*.call = NONE32
+        loan.*.twin = NONE32
+        loan.*.stays = object.*.flags & (ir.O_ESCAPES | ir.O_PINNED | ir.O_INCOMING | ir.O_DEAD) != ir.O_ESCAPES || object.*.bytes == 0 || object.*.bytes > MAX_BYTES
+        if !loan.*.stays {
+            loan.*.marks = @intCast(u32, total)
+            total += @intCast(usize, object.*.bytes) + 1
+            candidates += 1
+        }
+        o += 1
+    }
+    if candidates == 0 {
+        ir.release(s, m)
+        return 0
+    }
+    var used: [*]u8 = undefined
+    unsafe {
+        w.*.marks = ir.alloc(s, total + 1, 1)
+        w.*.roots = @ptrCast([*]u32, ir.alloc(s, (@intCast(usize, f.*.nodeCount) + 1) * 4, 4))
+        used = ir.alloc(s, @intCast(usize, f.*.nodeCount) + 1, 1)
+    }
+    f.*.valid = 0
+    cfg.frequencies(f)
+    var b: u32 = 0
+    while b < f.*.blockCount {
+        if f.*.blocks[b].flags & ir.B_DEAD == 0 {
+            var at = f.*.blocks[b].first
+            while at != NONE32 {
+                weigh(w, b, at, used)
+                at = f.*.nodes[at].next
+            }
+        }
+        b += 1
+    }
+    b = 0
+    while b < f.*.blockCount {
+        if f.*.blocks[b].flags & ir.B_DEAD == 0 {
+            var at = f.*.blocks[b].first
+            while at != NONE32 {
+                if f.*.nodes[at].op == ops.CALL { weighCall(w, b, at, used) }
+                at = f.*.nodes[at].next
+            }
+        }
+        b += 1
+    }
+    var chosen: u32 = 0
+    var room: usize = 0
+    o = 0
+    while o < w.*.objects {
+        const loan = &w.*.loans[o]
+        if !loan.*.stays {
+            divide(w, o)
+            if pays(loan) && s.*.fuel != 0 {
+                if s.*.fuel != 0xFFFFFFFFFFFFFFFF { s.*.fuel -= 1 }
+                room += @intCast(usize, loan.*.copies) * @intCast(usize, loan.*.runs)
+                chosen += 1
+            } else {
+                loan.*.stays = true
+            }
+        }
+        o += 1
+    }
+    if chosen == 0 {
+        ir.release(s, m)
+        // (The order lay in the room given back.)
+        f.*.valid = 0
+        return 0
+    }
+    // (From here on nodes are made: nothing is released.)
+    var made: [*]u32 = undefined
+    unsafe { made = @ptrCast([*]u32, ir.alloc(s, (room + 1) * 4, 4)) }
+    var copies: u32 = 0
+    const nodes = f.*.nodeCount
+    o = 0
+    while o < w.*.objects {
+        const loan = &w.*.loans[o]
+        if !loan.*.stays {
+            loan.*.twin = ir.newObject(f, f.*.objects[o].bytes, f.*.objects[o].alignment)
+            f.*.objects[loan.*.twin].words = f.*.objects[o].words
+            loan.*.call = NONE32
+        }
+        o += 1
+    }
+    b = 0
+    while b < f.*.blockCount {
+        if f.*.blocks[b].flags & ir.B_DEAD == 0 {
+            var at = f.*.blocks[b].first
+            while at != NONE32 {
+                const next = f.*.nodes[at].next
+                f.*.currentSource = f.*.sources[at]
+                const op = f.*.nodes[at].op
+                if op == ops.CALL {
+                    // (Its results are taken first.)
+                    var behind = next
+                    while f.*.nodes[behind].op == ops.PROJ { behind = f.*.nodes[behind].next }
+                    const record = f.*.calls[f.*.nodes[at].aux]
+                    var k: u32 = 0
+                    while k < record.argCount {
+                        const value = f.*.lists[record.args + k]
+                        const lent = loanOf(w, value)
+                        if lent != NONE32 {
+                            var p: alias.Place = undefined
+                            alias.rootOf(f, value, &p)
+                            f.*.lists[record.args + k] = ir.add(f, b, at, ops.OADDR, ops.T_I64, lent, @bitCast(u32, @intCast(i32, p.offset)), NONE32)
+                            const loan = &w.*.loans[lent]
+                            if loan.*.call != at {
+                                loan.*.call = at
+                                copies = copyRuns(w, lent, at, false, made, copies)
+                                if record.flags & ir.C_NORETURN == 0 { copies = copyRuns(w, lent, behind, true, made, copies) }
+                            }
+                        }
+                        k += 1
+                    }
+                } else if at < nodes && (op == ops.OBJLIVE || op == ops.OBJDEAD) {
+                    const loan = &w.*.loans[f.*.nodes[at].a]
+                    if !loan.*.stays { const life = ir.add(f, b, at, op, ops.T_NONE, loan.*.twin, NONE32, NONE32) }
+                }
+                at = next
+            }
+        }
+        b += 1
+    }
+    // The function's own accesses.
+    var id: u32 = 0
+    while id < nodes {
+        const n = &f.*.nodes[id]
+        if n.*.op == ops.OADDR && n.*.a < w.*.objects && !w.*.loans[n.*.a].stays { n.*.a = w.*.loans[n.*.a].twin }
+        id += 1
+    }
+    f.*.valid = 0
+    const split = sroa.split(f)
+    // One that did not come apart gives its accesses back.
+    var kept: u32 = 0
+    o = 0
+    while o < w.*.objects {
+        const loan = &w.*.loans[o]
+        if !loan.*.stays {
+            if f.*.objects[loan.*.twin].flags & ir.O_SPLIT_DONE != 0 { kept += 1 } else { putBack(w, o, made, copies) }
+        }
+        o += 1
+    }
+    f.*.valid = 0
+    return kept + split
+}
+
+fn putBack(w: *Borrow, o: u32, made: [*]u32, copies: u32) -> void {
+    const f = w.*.f
+    const twin = w.*.loans[o].twin
+    var k: u32 = 0
+    while k < copies {
+        const n = &f.*.nodes[made[k]]
+        if n.*.op == ops.MEMCPY && n.*.block != NONE32 {
+            var p: alias.Place = undefined
+            var q: alias.Place = undefined
+            _ = alias.placeOf(f, made[k], false, &p)
+            _ = alias.placeOf(f, made[k], true, &q)
+            if (p.kind == alias.K_OBJECT && p.root == twin) || (q.kind == alias.K_OBJECT && q.root == twin) { ir.unlink(f, made[k]) }
+        }
+        k += 1
+    }
+    var b: u32 = 0
+    while b < f.*.blockCount {
+        if f.*.blocks[b].flags & ir.B_DEAD == 0 {
+            var at = f.*.blocks[b].first
+            while at != NONE32 {
+                const n = &f.*.nodes[at]
+                const next = n.*.next
+                if (n.*.op == ops.OBJLIVE || n.*.op == ops.OBJDEAD) && n.*.a == twin { ir.unlink(f, at) }
+                if n.*.op == ops.OADDR && n.*.a == twin { n.*.a = o }
+                at = next
+            }
+        }
+        b += 1
+    }
+    f.*.objects[twin].flags |= ir.O_DEAD
+}

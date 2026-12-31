@@ -61,10 +61,34 @@ inline unsigned large(unsigned x, unsigned n) {
     note(x);
     return x;
 }
+// Some 50, and calls itself: more in a loop only where that is in another.
+inline unsigned nested(unsigned x, unsigned n) {
+    STEPS4(x, 43) STEPS4(x, 53)
+    if (n & 3) x += nested(x >> 1, n - 1);
+    return x;
+}
 // Some 14.
 inline unsigned small(unsigned x, unsigned n) {
     STEP(x, 21) STEP(x, 23)
     note(x);
+    return x;
+}
+
+// Some 30, called by a function that is put wherever it is called: a call
+// there, a site like any other where that function goes.
+inline unsigned middle(unsigned x, unsigned n) {
+    STEPS4(x, 27) STEP(x, 37)
+    note(x);
+    return x;
+}
+__attribute__((always_inline)) inline unsigned carrier(unsigned x, unsigned n) { return middle(x ^ 1, n) + n; }
+__attribute__((noinline)) unsigned carried(unsigned x, unsigned n) {
+    x = carrier(x, n);
+    if (x & 1) {
+        if (x & 2) {
+            if (x & 4) x = carrier(x, n + 1);
+        }
+    }
     return x;
 }
 
@@ -77,7 +101,10 @@ __attribute__((noinline)) unsigned sites(unsigned x, unsigned n, Holder<unsigned
     x = h->outside(x, n);
     x = h->memberInClass<unsigned>(x, n);
     x = large(x, n);
-    for (unsigned i = 0; i < n; ++i) x += large(x + i, n);
+    for (unsigned i = 0; i < n; ++i) {
+        x += large(x + i, n) ^ nested(x, i);
+        for (unsigned k = 0; k < (i & 3); ++k) x ^= nested(x, k);
+    }
     x = small(x, n);
     x = small(x, n);
     if (x & 1) {
@@ -91,7 +118,10 @@ __attribute__((noinline)) unsigned sites(unsigned x, unsigned n, Holder<unsigned
 int main() {
     Holder<unsigned> h = { 7 };
     unsigned sum = 0;
-    for (unsigned i = 0; i < 40; ++i) sum = sum * 31 + sites(i * 2654435761u, i & 7, &h);
+    for (unsigned i = 0; i < 40; ++i) {
+        sum = sum * 31 + sites(i * 2654435761u, i & 7, &h);
+        sum ^= carried(i * 40503u, i & 3);
+    }
     printf("%u\n", sum);
     for (unsigned i = 0; i < 8; ++i) printf("%u%c", log.entries[i], i == 7 ? '\n' : ' ');
     return 0;

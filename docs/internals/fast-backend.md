@@ -213,7 +213,19 @@ Built:
   names or weights), at any index;
   one written besides, copied in part, or whose address goes anywhere
   stays an object.
+- `passes/borrow.mlx`: an object whose address only goes to calls that
+  give it back lives in registers between them: a vector on the stack
+  that a cold call makes larger. The callee's summary says that nothing
+  keeps the address (`P_LENT`: it is read and written through, compared
+  or lent on likewise; `P_BACK`: it may be the result, which nobody may
+  read then). The function's own accesses go to a second object, which
+  sroa divides, copied into the first before such a call and read back
+  behind it. Only where the accesses run more than twice as often as
+  the words that are copied; one that does not come apart is put back.
+  A `noinline` callee is read for this too; one another file's
+  definition may stand for (`weak`) says nothing.
 - `passes/inline.mlx`: see "The inliner".
+
 Which passes run where, and again when an earlier one acted, is
 `driver.early` (before and after the inliner) and `driver.late`; the
 small groups `threaded`, `apart` and `joined` run what their first pass
@@ -256,7 +268,10 @@ weight; a call counts two and its arguments) is within the site's limit:
 - a site on a way that ends in a trap or behind an unlikely branch is
   cold: only a body no larger than the call itself is taken;
 - an `always_inline` function (also when only the member's or the
-  template's declaration says so) is taken up to a very large size;
+  template's declaration says so) is taken up to a very large size; it
+  carries only the smallest bodies with it (five operations, or no
+  larger than the call): what else it calls is decided where it goes,
+  by how often that place runs;
 - a function the unit names once, a static one, a member of an unnamed
   namespace or a lambda's body, is taken nearly always: the call is all
   there is of it;
@@ -265,7 +280,9 @@ weight; a call counts two and its arguments) is within the site's limit:
   instance alone is not), and on top a bonus for each argument that is a
   constant or the address of a local the body branches on or reads
   through, for the words passed on the stack, and for a leaf. A site in a
-  loop that is run has more than twice of it; one that not one run of the
+  loop that is run has more than twice of it (for a body that calls
+  itself, of which only the first round would come, only where the loop
+  is in another); one that not one run of the
   function in four comes to half; one whose callee has calls of its own
   and is in the function already somewhat more than half.
 
@@ -274,7 +291,10 @@ is a constant (or the address of an object) and the body branches on
 that parameter: `passes/estimate.mlx` walks it with the site's arguments
 and counts what is left, so that `emit(size, kind)` with both known is
 as large as its one case. The walk changes nothing; a loop's way back
-counts as unknown.
+counts as unknown. What is left has to be within half of the site's
+limit: the bonus for the constant is for the same operations it folds
+(taken with the whole limit, JavaScriptCore was 2 % larger and none
+of the measured loops faster).
 
 The caller grows to a bound, whatever its sites say. Arguments and
 results of any class are matched: narrow integers get the extension the
@@ -350,7 +370,8 @@ All are environment variables of mlx-cc; mlx4 reads `MLX_FX` and
 | `MLX_FX_INLINE_LIMIT=N` | at most N calls inlined (to find the one that breaks a program) |
 | `MLX_FX_INLINE_BASE`, `_HOT`, `_DECLARED` | the inliner's sizes for a callee: on a cold way, on any other, declared inline |
 | `MLX_FX_INLINE_LOOP`, `_RARE`, `_AGAIN`, `_GROWTH` | in percent: how much of the limit a site has in a loop, one seldom come to, one whose callee is in the function already; how much a function may grow by |
-| `MLX_FX_INLINE_COPIES=N`, `_CARRIED=N` | off by default: from N bodies of the same callee in a function on, only one no larger than its call; the largest body taken into an `always_inline` function (which carries it everywhere) |
+| `MLX_FX_INLINE_CARRIED=N` | the largest body taken into an `always_inline` function (which carries it everywhere; default 5) |
+| `MLX_FX_INLINE_COPIES=N` | from N bodies of the same callee in a function on, only one no larger than its call (off by default) |
 | `MLX_FX_INLINE_FOLDED=N` | the largest body whose size with the site's constant arguments is estimated (default 600, 0: none) |
 
 With `MLX_FX=1` or `2` the switches are part of mlx-cc's codegen stamp
@@ -392,8 +413,9 @@ value, bit-fields, floats, 128 bits, narrow types, volatile, atomics,
 `MLX_FX=0`, 1 and 2, with every body inlined that can be, from a program
 of which one half went each way, and from `g++ -O0` where one is
 installed; `random_arith.py` (values at their edges), `random_memory.py`
-(accesses that meet) and `random_forms.py` (values and addresses with
-several readers of different widths) make as many C programs of small
+(accesses that meet), `random_forms.py` (values and addresses with
+several readers of different widths) and `random_lent.py` (objects lent
+to calls that give them back or keep them) make as many C programs of small
 functions. A test program that a fault of fx
 came down to is `compiler/cc/tests/fx*.c`.
 
