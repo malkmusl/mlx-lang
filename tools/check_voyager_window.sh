@@ -46,6 +46,9 @@
 #      computes for 400 ms while the wheel turns on: it ends at its new
 #      end, not beyond it with nothing to see, and is scrolled back from
 #      there (ruler.html?cut).
+#  11. At rest, under a page that does nothing, the window's thread sleeps:
+#      it wakes at most 25 times a second (said; its wakes tell it what
+#      there is, and it looks by itself ten times a second).
 #
 #   tools/check_voyager_window.sh [--voyager PROGRAM] [--keep DIR]
 #     (Voyager built before: ./mlx build webkit-mlx-voyager. About two
@@ -374,5 +377,32 @@ for steps in 16 40; do
     grep "^voyager: title" "$log" | tail -1 | grep -q "ruler y:1050 " || fail "a page cut short under $steps steps of the wheel is not scrolled back from its end: $(grep "^voyager: title" "$log" | tail -3)"
 done
 echo "ok   a page that becomes shorter while the wheel turns on over its long update stands at its new end, and is scrolled back from there"
+
+# 11: the thread's switches (what it slept and woke) over four seconds.
+{ echo "title ruler y:0"; echo "wait 300"; at 600 400; echo "scroll 7680"; echo "wait 8500"; echo "close"; } > "$work/rest.script"
+python3 -I - "$XDG_RUNTIME_DIR" > "$work/rest.wakes" << 'PYTHON' &
+import glob, os, re, sys, time
+def window():
+    for task in glob.glob("/proc/[0-9]*/task/[0-9]*/comm"):
+        try:
+            if open(task).read() != "window\n": continue
+            said = open(task.split("/task/")[0] + "/environ", "rb").read().split(b"\0")
+            if b"WAYLAND_DISPLAY=host-rest" in said and b"XDG_RUNTIME_DIR=" + os.fsencode(sys.argv[1]) in said: return os.path.dirname(task)
+        except OSError: pass
+def wakes(task): return sum(int(n) for n in re.findall(r"ctxt_switches:\s+(\d+)", open(task + "/status").read()))
+until = time.monotonic() + 30
+while not (task := window()) and time.monotonic() < until: time.sleep(0.1)
+time.sleep(4)
+before, begun = wakes(task), time.monotonic()
+time.sleep(4)
+print(round((wakes(task) - before) / (time.monotonic() - begun)))
+PYTHON
+looks=$!
+run rest "file://$repo_root/projects/voyager/tests/ruler.html"
+wait "$looks" || fail "the window's thread at rest was not found"
+ends_well "a page at rest"
+wakes=$(cat "$work/rest.wakes")
+[[ "$wakes" -le 25 ]] || fail "at rest the window's thread wakes $wakes times a second"
+echo "ok   at rest the window's thread wakes $wakes times a second"
 log=
 echo "check_voyager_window.sh: all checks passed"

@@ -102,7 +102,10 @@ was made, whatever has scrolled since.
   both reach, MLX-E7008), takes the window's commands, calls the engine
   for each, turns WebCore's loop and says what changed of the tabs.
 - `voyager.mlx`: the window's thread (std.ui.host's `runBeside`). It
-  calls nothing of the engine's.
+  calls nothing of the engine's. It sleeps until the display server or
+  its wake has something; by itself it looks every 15 ms after an input
+  and while something is owed (commands that wait, a tab that loads, the
+  caret in the address field), and ten times a second at rest.
 - `link.mlx`: what passes between them, all of it std.sync: commands
   and news (channels of plain messages, their texts as frozen bytes in
   channels beside them), the frame the window wants and what it got,
