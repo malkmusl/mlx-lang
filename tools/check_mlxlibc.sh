@@ -23,6 +23,10 @@
 #     function over some hundred thousand arguments is below its limit,
 #     and the exact ones give the system's bits, with FMA and without;
 #     tools/libm_tables.py: the tables are what it writes;
+#   - compiler/libc/tests/text.c: strtod, strtol and theirs, snprintf,
+#     gmtime_r and the calls on streams, a few million of them with random
+#     and with hard arguments, answer as glibc's to the last bit;
+#     tools/decimal_tables.py: the tables are what it writes;
 #   - tools/mlxlibc_check.c: a C program gcc links twice, against
 #     libmlxc.so (every libc symbol it uses binds there; glibc is left the
 #     program start alone) and against glibc alone; both runs print the
@@ -82,6 +86,10 @@ python3 -I tools/libm_tables.py --check || fail "libm's tables"
 gcc -O1 -fno-builtin -ffp-contract=off -Wall -Wextra compiler/libc/tests/math.c -o "$work/math" -lm -ldl 2> "$work/gcc.log" || fail "gcc: $(head -5 "$work/gcc.log")"
 "$work/math" "$work/lib/libm.so.6" || fail "libm: errors above their limits"
 echo "ok   ctypes: $(tail -1 <<< "$result") as glibc's"
+python3 -I tools/decimal_tables.py --check || fail "the powers of ten"
+gcc -O1 -fno-builtin -Wall -Wextra compiler/libc/tests/text.c -o "$work/text" -lm -ldl 2> "$work/gcc.log" || fail "gcc: $(head -5 "$work/gcc.log")"
+[[ ! -s "$work/gcc.log" ]] || fail "gcc warnings: $(head -5 "$work/gcc.log")"
+TMPDIR="$work" timeout 300 "$work/text" "$lib" 40000 || fail "numbers and text differ from glibc's"
 
 # The C program, on libmlxc and on glibc.
 gcc -O2 -Wall -Wextra -c tools/mlxlibc_check.c -o "$work/check.o" 2> "$work/gcc.log" || fail "gcc: $(head -5 "$work/gcc.log")"

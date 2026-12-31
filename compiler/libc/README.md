@@ -119,18 +119,25 @@ and where it goes.
 - **`string.mlx`**, **`ctype.mlx`**: the `mem*`/`str*` set on those two,
   `strerror` (glibc's texts), `strsignal`, the
   `__ctype_*_loc` tables.
-- **`stdlib.mlx`**, **`bignum.mlx`**: `strtol`/`strtod` (exact, through
-  1536-bit integers), `rand` (glibc's TYPE_3
+- **`stdlib.mlx`**: `strtol`/`strtod`, `rand` (glibc's TYPE_3
   sequence), `getenv`/`setenv`, `exit` and `atexit`, `system`.
+- **`decimal.mlx`**, **`decimal_tables.mlx`** (written by
+  `tools/decimal_tables.py`): numbers between decimal text and doubles by
+  one multiplication with 128 bits of a power of ten, which says itself
+  whether its result is certain. What is not (the middles between two
+  doubles, more than 19 digits next to one) is decided in whole numbers of
+  4096 bits (**`bignum.mlx`**): `strtod` and `%g` are exact always.
 - **`sort.mlx`**: `qsort` and `qsort_r`, a merge sort (elements that
   compare equal keep their order, as on glibc; a sorted array costs one
   comparison an element), in place when there is no memory; `bsearch`.
 - **`format.mlx`**: the printf engine: integers, strings, `%p`, `%n`,
-  `%m`, and doubles formatted exactly (`%f`, `%e`, `%g`, `%a`) digit by
-  digit, rounded as glibc rounds; a sink into a buffer or a stream; a
-  `va_list` source. A variadic export builds its `va_list` from the
-  registers of its call and `@frameAddress()` (`callSource`), so any number
-  of arguments reaches it.
+  `%m`, and doubles formatted exactly (`%f`, `%e`, `%g`, `%a`), rounded as
+  glibc rounds; a sink into a buffer or a stream; a `va_list` source.
+  `formatCall` does the usual conversions, each in a few steps, and gives
+  the pattern to `formatEnd` at the first other one, which knows them all.
+  A variadic export builds its `va_list` from the registers of its call
+  and `@frameAddress()` in the call's one block (`Call`, `begin`), so any
+  number of arguments reaches it.
 - **`stdio.mlx`**: `FILE` records on descriptors in glibc's `struct
   _IO_FILE` layout (216 bytes: `_flags`, the read and write pointers and
   `_fileno` where glibc's headers inline `getc_unlocked`, `putc_unlocked`,
@@ -339,6 +346,38 @@ alone and in pairs) and fails above a limit for each; `fmod`, `remainder`,
 `remquo`, `fma`, `fmaf`, `ldexp` and the rounding functions must have
 glibc's bits; NaNs come out quiet with what they carry; whole results
 (10^n, 2^n, cubes, small powers) are exact.
+
+## Numbers and text
+
+`tests/text.c` holds them to glibc's, which are exact: `strtod` and
+`strtof` (every bit, where the number ended, `errno`), `strtol` and
+`strtoul`, `snprintf` with every flag, width and precision, `gmtime_r`,
+and calls on streams of every buffering; the arguments are random, the
+middles between two doubles written out in full, texts around the ends of
+the range, whole numbers and short decimals. `check_mlxlibc.sh` runs a few
+million of them, `text LIBMLXC COUNT SEED` as many as one likes.
+
+Nanoseconds a call (`tests/bench.c`, and texts like those a page or a
+table holds):
+
+| | before | now | glibc |
+|---|---|---|---|
+| `strtod` of 17 digits | 1927 | 27 | 78 |
+| `strtod` of 40 digits | 4421 | 38 | 132 |
+| `strtod` of a subnormal number | 103289 | 38 | 123 |
+| `strtol`, `atoi` | 32, 23 | 12, 12 | 13, 14 |
+| `snprintf` `%d` | 157 | 32 | 30 |
+| `snprintf` `%g` | 1292 | 70 | 142 |
+| `snprintf` `%.17g` | 1609 | 89 | 253 |
+| `snprintf` `%.2f` | 670 | 68 | 151 |
+| `snprintf` `%x`, `%08x` | 170 | 40, 59 | 29, 37 |
+| `snprintf` `%.40f` | 2000 | 1340 | 648 |
+| `fprintf` `%d %s\n` | 258 | 94 | 54 |
+| `fputc`, `fwrite` of 10 bytes | 41, 42 | 25, 28 | 3, 9 |
+| `gmtime_r` | 72 | 17 | 25 |
+
+(`fputc` and `fwrite` take the stream's lock; glibc leaves it out while a
+process has one thread. The `_unlocked` calls take none here either.)
 
 ## Speed
 

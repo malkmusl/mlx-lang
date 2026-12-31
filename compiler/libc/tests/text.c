@@ -215,7 +215,8 @@ static void stream(struct streams *a, struct streams *b, const char *pathA, cons
     close(fd); close(gd);
 }
 static void streams(void *l, long count) {
-    struct streams a = streamsOf(l), b = streamsOf(RTLD_DEFAULT); char p[] = "/tmp/text.XXXXXX", q[] = "/tmp/text.XXXXXX";
+    struct streams a = streamsOf(l), b = streamsOf(RTLD_DEFAULT); char p[200], q[200]; const char *dir = getenv("TMPDIR");
+    snprintf(p, 200, "%s/text.XXXXXX", dir ? dir : "/tmp"); strcpy(q, p);
     int fd = mkstemp(p), gd = mkstemp(q); if (fd < 0 || gd < 0) { printf("FAIL no file\n"); exit(1); }
     close(fd); close(gd);
     for (long i = 0; i < count; i++) stream(&a, &b, p, q);
