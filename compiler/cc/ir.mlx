@@ -16,6 +16,7 @@
 // local is at the place genstmt.assignOffsets gave it, reached by
 // `frame_local`. Calls follow the System V classification of gen.mlx.
 const base = @import("./base.mlx")
+const passedOver = @import("./passedover.mlx")
 const names = @import("./names.mlx")
 const types = @import("./types.mlx")
 const ast = @import("./ast.mlx")
@@ -88,6 +89,11 @@ pub fn init() -> void {
     tupleIF = tupleOf(tI64, tF64)
     tupleFI = tupleOf(tF64, tI64)
     tupleFF = tupleOf(tF64, tF64)
+    var code: u8 = 0
+    while code <= @intFromEnum(lir.Opcode.opaque_value) {
+        needed[code] = operands.needs(@enumFromInt(lir.Opcode, code))
+        code += 1
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -185,6 +191,7 @@ pub fn showStats() -> void {
         }
         i += 1
     }
+    passedOver.show()
 }
 
 // ---------------------------------------------------------------------------
@@ -243,6 +250,8 @@ pub fn opcodeName(opcode: lir.Opcode) -> []const u8 {
     if opcode == lir.Opcode.external { return "external" }
     if opcode == lir.Opcode.external_value { return "external_value" }
     if opcode == lir.Opcode.unreachable_inst { return "unreachable" }
+    if opcode == lir.Opcode.keep_alive { return "keep_alive" }
+    if opcode == lir.Opcode.opaque_value { return "opaque_value" }
     return base.join("op", base.decimal(@intCast(u64, code)))
 }
 
@@ -385,8 +394,26 @@ var mainFunction = false // (per run)
 
 fn ir() -> *lir.Lir { return &current }
 
+// The token of the expression being lowered (the place missingOperand
+// names), and operands.needs per opcode.
+var placeToken: usize = 0 // (per run)
+var needed: [256]u8 = undefined // (per run)
+
+// An instruction one of whose operands has no value (an expression the
+// front end gave no type, or a type of none, where its value is read):
+// said here, at the place in the source. No back end could make right
+// code of it, and none is to make wrong code of it.
+fn missingOperand(opcode: lir.Opcode) -> void {
+    const name = if fnObj != 0 { base.nameOf(ast.obj(fnObj).*.symbol) } else { "" }
+    tokens.errorAt(placeToken, base.join(ast.NO_VALUE, base.join(" (", base.join(opcodeName(opcode), base.join(" in ", base.join(name, ")"))))))
+}
+
 fn emit(opcode: lir.Opcode, typeId: usize, a0: usize, a1: usize, a2: usize) -> usize {
     if !blockOpen { openBlock(newBlock()) }
+    const wanted = needed[@intFromEnum(opcode)]
+    if wanted != 0 {
+        if (wanted & 1 != 0 && a0 == lir.NONE) || (wanted & 4 != 0 && a2 == lir.NONE) || (wanted & 2 != 0 && a1 == lir.NONE && !(opcode == lir.Opcode.gep && a2 == 0)) { missingOperand(opcode) }
+    }
     var inst = lir.initInst(opcode, typeId)
     inst.arg0 = a0
     inst.arg1 = a1
@@ -401,6 +428,8 @@ fn emitFlagged(opcode: lir.Opcode, typeId: usize, flags: u8, a0: usize, a1: usiz
     inst.arg0 = a0
     inst.arg1 = a1
     inst.arg2 = a2
+    // (Calls with their arguments, a compare-exchange.)
+    if operands.lacks(ir(), inst) { missingOperand(opcode) }
     return lir.addInst(ir(), inst)
 }
 
@@ -425,7 +454,10 @@ fn terminate(inst: lir.Inst) -> void {
 
 fn branchTo(block: usize) -> void { terminate(lir.branch(block)) }
 
-fn condBranch(cond: usize, yes: usize, no: usize) -> void { terminate(lir.condBranch(cond, yes, no)) }
+fn condBranch(cond: usize, yes: usize, no: usize) -> void {
+    if cond == lir.NONE { missingOperand(lir.Opcode.condbr) }
+    terminate(lir.condBranch(cond, yes, no))
+}
 
 // The block of C label `label`, made when first asked for.
 fn blockOf(label: u32) -> usize {
@@ -1223,7 +1255,7 @@ fn check(n: usize) -> bool {
         return check(node.*.lhs) && check(node.*.rhs) && check(node.*.cond)
     }
     if k == ast.ASM {
-        if node.*.value == builtins.ASM_CODE { return check(node.*.lhs) }
+        if node.*.value == builtins.ASM_CODE || node.*.value == builtins.ASM_KEEP || node.*.value == builtins.ASM_OPAQUE { return check(node.*.lhs) }
         if node.*.value == builtins.ASM_FIXED { return check(node.*.lhs) && check(node.*.rhs) && check(node.*.cond) }
         if node.*.value >= builtins.ASM_CPUID { return refuse(R_SPECIAL_ASM) }
         return true
@@ -1517,6 +1549,7 @@ fn truth(n: usize) -> usize {
 // made of them first), a conversion to bool on what it converts.
 fn branchOn(n: usize, yes: usize, no: usize) -> void {
     const node = ast.node(n)
+    if node.*.token != 0 { placeToken = node.*.token }
     const k = node.*.kind
     if k == ast.LOGAND || k == ast.LOGOR {
         const set = equalitySet(n, false)
@@ -2025,8 +2058,14 @@ fn bitop(n: usize) -> usize {
     return emit(lir.Opcode.external, tU64, word, start, 1)
 }
 
-fn asmInstruction(instruction: i64) -> void {
-    if instruction == builtins.ASM_NOTHING { return }
+// (An empty asm is a barrier over all memory to the passes and the back
+// end's caches, without an instruction; `__builtin_unreachable()`, `high`
+// 1, is not.)
+fn asmInstruction(instruction: i64, high: i64) -> void {
+    if instruction == builtins.ASM_NOTHING {
+        if high != 1 { const barrier = emit(lir.Opcode.fence, lir.NONE, lir.ORDER_COMPILER, lir.NONE, lir.NONE) }
+        return
+    }
     const start = lir.extraDataCount(ir())
     const done = emit(lir.Opcode.external, tU64, irgen.EXT_ASM | (@intCast(usize, instruction) << 8), start, 0)
 }
@@ -2487,7 +2526,7 @@ fn inlineCost(n: usize, limit: usize) -> usize {
     // (A plain asm statement, a compiler fence mostly, and
     // __builtin_mlxcc_asm are lowered where they stand; the forms the
     // compiler knows by name are not.)
-    if k == ast.ASM && node.*.value >= builtins.ASM_CPUID && node.*.value != builtins.ASM_FIXED { return limit + 1 }
+    if k == ast.ASM && node.*.value >= builtins.ASM_CPUID && node.*.value != builtins.ASM_FIXED && !withoutInstruction(node) { return limit + 1 }
     if k == ast.BITOP && node.*.value == builtins.ALLOCA { return limit + 1 }
     if k == ast.FUNCALL && isSetjmpCall(n) { return limit + 1 }
     if k == ast.GOTO && node.*.lhs != 0 { return limit + 1 }
@@ -2496,7 +2535,7 @@ fn inlineCost(n: usize, limit: usize) -> usize {
     // expressions. (C++'s small accessors are mostly such nodes around a
     // load or two: `return !!(flags & f)` of OptionSet is 54 nodes, 15
     // of them operations.)
-    var total: usize = if inlineFree(k) { 0 } else { 1 }
+    var total: usize = if inlineFree(k) || withoutInstruction(node) { 0 } else { 1 }
     // (`*&x`, how the C++ front end writes a reference bound to an
     // object, a member through `this` of a local, a struct's member
     // moved: the object itself, no load. skvx::join, two member moves,
@@ -2556,7 +2595,7 @@ fn inlineLeaf(n: usize) -> bool {
     if n == 0 { return true }
     const node = ast.node(n)
     const k = node.*.kind
-    if k == ast.FUNCALL || k == ast.FOR || k == ast.DO || k == ast.SWITCH || k == ast.GOTO || k == ast.LABEL || k == ast.ASM || k == ast.ATOMIC { return false }
+    if k == ast.FUNCALL || k == ast.FOR || k == ast.DO || k == ast.SWITCH || k == ast.GOTO || k == ast.LABEL || k == ast.ATOMIC || (k == ast.ASM && !withoutInstruction(node)) { return false }
     if k == ast.BLOCK || k == ast.STMT_EXPR {
         var item = node.*.body
         while item != 0 {
@@ -2566,6 +2605,12 @@ fn inlineLeaf(n: usize) -> bool {
         return true
     }
     return inlineLeaf(node.*.lhs) && inlineLeaf(node.*.rhs) && inlineLeaf(node.*.cond) && inlineLeaf(node.*.then) && inlineLeaf(node.*.els) && inlineLeaf(node.*.init) && inlineLeaf(node.*.inc)
+}
+
+// Whether the node is an asm without an instruction: a compiler fence, a
+// value kept alive or made opaque (builtins.emptyAsm).
+fn withoutInstruction(node: *ast.Node) -> bool {
+    return node.*.kind == ast.ASM && (node.*.value == builtins.ASM_NOTHING || node.*.value == builtins.ASM_KEEP || node.*.value == builtins.ASM_OPAQUE)
 }
 
 fn inlineFree(k: u8) -> bool {
@@ -3650,6 +3695,16 @@ fn symbolOf(id: u32) -> usize {
 }
 
 pub fn expression(n: usize) -> usize {
+    // (The place stays this expression's while its own instructions are
+    // made, whatever an operand's or an inlined body's were.)
+    const before = placeToken
+    if ast.node(n).*.token != 0 { placeToken = ast.node(n).*.token }
+    const value = lowered(n)
+    placeToken = before
+    return value
+}
+
+fn lowered(n: usize) -> usize {
     const node = ast.node(n)
     const k = node.*.kind
     if k == ast.NULL_EXPR { return lir.NONE }
@@ -3775,7 +3830,19 @@ pub fn expression(n: usize) -> usize {
             const done = emit(lir.Opcode.external, tU64, irgen.EXT_ASM_CODE | (n << 8), start, operands)
             return lir.NONE
         }
-        asmInstruction(node.*.value)
+        if node.*.value == builtins.ASM_KEEP {
+            const value = expression(node.*.lhs)
+            const kept = emit(lir.Opcode.keep_alive, lir.NONE, value, lir.NONE, lir.NONE)
+            return lir.NONE
+        }
+        if node.*.value == builtins.ASM_OPAQUE {
+            // (A copy: the bits stay canonical for the type.)
+            const value = canonical(expression(node.*.lhs), node.*.ty)
+            const opaque = emit(lir.Opcode.opaque_value, tyOf(node.*.ty), value, lir.NONE, lir.NONE)
+            noteCanonicalFor(opaque, node.*.ty)
+            return opaque
+        }
+        asmInstruction(node.*.value, node.*.high)
         return lir.NONE
     }
     if k == ast.BITOP { return bitop(n) }
