@@ -87,7 +87,7 @@ fn copyInst(b: *Builder, old: u32) -> u32 {
     return id
 }
 
-fn pushInst(b: *Builder, op: u16, width: u8, cc: u8, flags: u8, source: u32) -> void {
+fn pushInst(b: *Builder, op: u16, width: u8, cc: u8, flags: u8, pad: u16, source: u32) -> void {
     room(b)
     const inst = &b.*.insts[b.*.count]
     b.*.count += 1
@@ -96,7 +96,7 @@ fn pushInst(b: *Builder, op: u16, width: u8, cc: u8, flags: u8, source: u32) -> 
     inst.*.cc = cc
     inst.*.count = 0
     inst.*.flags = flags
-    inst.*.pad = 0
+    inst.*.pad = pad
     inst.*.first = b.*.a.*.m.*.operandCount
     inst.*.source = source
 }
@@ -150,7 +150,7 @@ fn commit(b: *Builder) -> void {
 fn emitMove(b: *Builder, flags: u8, to_vreg: u32, to_place: u32, to_constraint: u64, from_vreg: u32, from_place: u32, source: u32) -> void {
     const a = b.*.a
     const class = @intCast(u64, iv.classOf(a, to_vreg))
-    pushInst(b, if class == 0 { insts.MOV } else { insts.MOVS }, 8, 0, flags, source)
+    pushInst(b, if class == 0 { insts.MOV } else { insts.MOVS }, 8, 0, flags, 0, source)
     pushOperand(b, mir.operand(mir.K_REG, mir.ROLE_DEF, to_constraint, 0, class, to_vreg), to_place)
     pushOperand(b, mir.operand(mir.K_REG, mir.ROLE_USE, mir.C_ANY, 0, class, from_vreg), from_place)
 }
@@ -343,7 +343,7 @@ fn emitGroup(b: *Builder, ms: *const Moves, key: u32, source: u32) -> void {
         }
         if from >= REMAT && from != SCRATCH {
             const old = &m.*.insts[m.*.vregs[vreg].remat]
-            pushInst(b, old.*.op, old.*.width, old.*.cc, mir.MI_REMAT, old.*.source)
+            pushInst(b, old.*.op, old.*.width, old.*.cc, mir.MI_REMAT, old.*.pad, old.*.source)
             j = 0
             while j < @intCast(u32, old.*.count) {
                 const word = m.*.operands[old.*.first + j]
@@ -453,7 +453,13 @@ pub fn rewrite(a: *iv.Alloc, out: *mir.Result) -> bool {
                         }
                     } else if l.*.thingInst[p / 2] != NONE32 {
                         const from = placeOf(a, id)
-                        if from != nt.*.reg { addMove(a, &ms, p / 2, v, from, nt.*.reg) }
+                        if from != nt.*.reg {
+                            if p > l.*.branchPos[l.*.thingBlock[p / 2]] {
+                                a.*.failure = iv.FAIL_EDGE
+                                return false
+                            }
+                            addMove(a, &ms, p / 2, v, from, nt.*.reg)
+                        }
                     }
                 }
                 id = next
@@ -485,20 +491,6 @@ pub fn rewrite(a: *iv.Alloc, out: *mir.Result) -> bool {
                         const from = placeOf(a, there)
                         if from != a.*.intervals[here].reg {
                             if at_end {
-                                const count = m.*.blocks[pred].count
-                                if count > 0 {
-                                    const last = &m.*.insts[m.*.blocks[pred].first + count - 1]
-                                    if a.*.rows[last.*.op].flags & insts.IS_BRANCH != 0 {
-                                        var n: u32 = 0
-                                        while n < @intCast(u32, last.*.count) {
-                                            if mir.kindOf(m.*.operands[last.*.first + n]) == mir.K_REG {
-                                                a.*.failure = iv.FAIL_EDGE
-                                                return false
-                                            }
-                                            n += 1
-                                        }
-                                    }
-                                }
                                 addMove(a, &ms, l.*.things + pred, reg, from, a.*.intervals[here].reg)
                             } else {
                                 if pred_count != 1 {
@@ -550,7 +542,7 @@ pub fn rewrite(a: *iv.Alloc, out: *mir.Result) -> bool {
             const old = &m.*.insts[i]
             const row = &a.*.rows[old.*.op]
             emitGroup(&b, &ms, l.*.instPos[i] / 2, old.*.source)
-            if i + 1 == first + count && end_count != 0 && row.*.flags & insts.IS_BRANCH != 0 {
+            if end_count != 0 && l.*.instPos[i] == l.*.branchPos[block] {
                 emitGroup(&b, &ms, l.*.things + block, old.*.source)
                 end_count = 0
             }
@@ -583,23 +575,28 @@ pub fn rewrite(a: *iv.Alloc, out: *mir.Result) -> bool {
     commit(&b)
     out.*.locations = a.*.locations
     out.*.slotCount = a.*.slotCount
-    out.*.slotBytes = a.*.slotCount * 8
     out.*.usedCalleeSaved = a.*.usedCalleeSaved
     out.*.savePoint = NONE32
     out.*.moves = a.*.moves
-    // The objects: one after the other below the slots, none shared;
-    // an object's offset is how far below the slots' end its lowest
-    // byte is.
+    // The objects that are not the front end's places: each its own
+    // bytes below the slots (x86/frame.mlx: an object is at the
+    // allocation's area's top minus its offset), none shared.
     const f = m.*.f
     unsafe { out.*.objectOffsets = @ptrCast([*]i32, ir.alloc(s, (@intCast(usize, f.*.objectCount) + 1) * 4, 4)) }
-    var below: u32 = 0
+    var bytes = a.*.slotCount * 8
     var o: u32 = 0
     while o < f.*.objectCount {
-        var alignment = @intCast(u32, f.*.objects[o].alignment)
-        if alignment == 0 { alignment = 1 }
-        below = (below + f.*.objects[o].bytes + alignment - 1) & ~(alignment - 1)
-        out.*.objectOffsets[o] = @intCast(i32, below)
+        const record = &f.*.objects[o]
+        out.*.objectOffsets[o] = 0
+        if record.*.flags & (ir.O_FRAME | ir.O_DEAD) == 0 {
+            var size = (record.*.bytes + 7) & 0xFFFFFFF8
+            if size == 0 { size = 8 }
+            bytes += size
+            if record.*.alignment > 8 { bytes = (bytes + 15) & 0xFFFFFFF0 }
+            out.*.objectOffsets[o] = @bitCast(i32, bytes)
+        }
         o += 1
     }
+    out.*.slotBytes = bytes
     return true
 }
