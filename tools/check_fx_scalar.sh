@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # The scalar passes of the fast back end (compiler/selfhost/backend/fx/passes:
-# simplify, gvn, sccp, dse, ifconv, narrow), each on its own functions
+# simplify, gvn, sccp, dse, ifconv, narrow, divide), each on its own functions
 # of tests/fx/scalar: NAME.fx holds, for every rule of the pass, a
 # function where the rule acts and one where it must not; NAME.expected
 # is what the pass (then dce and clean) makes of them. The verifier and
 # the interpreter's comparison run after every pass, and the result is
 # compared with the input once more as a whole. Then 2000 random
-# functions go through the passes in four orders, checked the same way.
+# functions go through the passes in four orders, checked the same way,
+# and 1000 divisions by constants are compared with the exact quotient.
 #
 #   tools/check_fx_scalar.sh [MLX-FX]     (default: built here from tools/fx/main.mlx)
 set -euo pipefail
@@ -22,7 +23,7 @@ if [[ -z "$fx" ]]; then
 fi
 tests=tests/fx/scalar
 total=0
-for name in simplify gvn sccp dse ifconv narrow; do
+for name in simplify gvn sccp dse ifconv narrow divide; do
     [[ -f "$tests/$name.fx" ]] || continue
     "$fx" verify "$tests/$name.fx" > /dev/null || fail "$name.fx is not taken by the verifier"
     "$fx" pass "$name,dce,clean" "$tests/$name.fx" > "$work/$name.out" || fail "$name: $(tail -1 "$work/$name.out")"
@@ -203,12 +204,16 @@ random_count=0
 for seed in 1 2 3 4 5 6 7 8; do
     python3 "$work/functions.py" "$seed" 250 > "$work/random.fx"
     case $((seed % 4)) in
-        0) order=simplify,gvn,sccp,dse,ifconv,narrow,simplify,gvn,sccp,dse,narrow ;;
+        0) order=simplify,gvn,sccp,dse,ifconv,narrow,simplify,divide,gvn,sccp,dse,narrow ;;
         1) order=sccp,ifconv,sccp,gvn,simplify,narrow,dse,ifconv,sccp ;;
         2) order=narrow,gvn,dse,sccp,simplify,ifconv,simplify,sccp,gvn ;;
-        *) order=ifconv,simplify,sccp,narrow,gvn,sccp,dse,simplify ;;
+        *) order=ifconv,simplify,sccp,divide,narrow,gvn,sccp,dse,simplify ;;
     esac
     "$fx" pass "$order" "$work/random.fx" > "$work/random.out" || fail "random functions of seed $seed through $order: $(grep -m 3 -v '^  \|^func\|^b[0-9]*:\|^}' "$work/random.out")"
     random_count=$((random_count + 250))
 done
-echo "ok   the scalar passes make of $total test functions what tests/fx/scalar expects, and keep what each one does; so for $random_count random functions"
+mkdir -p "$work/divisions"
+for seed in 1 2 3 4; do
+    python3 tools/fx/random_divisions.py "$fx" 250 "$seed" "$work/divisions" > "$work/divisions.out" || fail "divisions by constants, seed $seed: $(tail -5 "$work/divisions.out")"
+done
+echo "ok   the scalar passes make of $total test functions what tests/fx/scalar expects, and keep what each one does; so for $random_count random functions; 1000 divisions by constants are multiplications and right on 300 dividends each"

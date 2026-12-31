@@ -310,3 +310,38 @@ b1:
 b2:
   ret v7
 }
+func @unsigned sysv (int, int) -> (int) {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = const 0
+  v3: i64 = const 1
+  v4: i64 = const 10
+  v5: i64 = const 100
+  br b1
+b1:
+  v6: i64 = phi [b0: v2] [b1: v11]
+  v7: i64 = phi [b0: v2] [b1: v10]
+  v8: i64 = srem v6, v4
+  v9: i64 = sdiv v6, v4
+  v12: i64 = mul v7, v8
+  v10: i64 = add v12, v9
+  v11: i64 = add v6, v3
+  v13: i64 = icmp.lt v11, v5
+  brif v13, b1, b2
+b2:
+  ret v10
+}
+func @negative sysv (int, int) -> (int) {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = sext8 v0
+  v3: i64 = const 10
+  v4: i64 = srem v2, v3
+  v5: i64 = zext8 v1
+  v6: i64 = const -10
+  v7: i64 = sdiv v5, v6
+  v8: i64 = add v4, v7
+  ret v8
+}
