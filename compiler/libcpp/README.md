@@ -85,8 +85,9 @@ elements and does not take them back when a copy or a move throws (a
 sort that is thrown out of leaves its elements usable and nothing behind:
 `compiler/cc/tests/cpp/sortsthatthrow.cpp`); a vector's elements at more
 than 16 bytes' alignment on another C library (`--host-libc`; mlxlibc's
-malloc aligns them); node handles (`extract`); `std::stoll`;
-`partial_sort_copy`.
+malloc aligns them); strings of wide characters (`std::wstring`,
+`std::u16string`; the views of them are there); node handles
+(`extract`); `std::stoll`; `partial_sort_copy`.
 
 ## Speed
 
