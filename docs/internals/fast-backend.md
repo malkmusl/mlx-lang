@@ -382,6 +382,10 @@ came in.
 - unroll: an innermost loop whose one latch is its only way out and
   whose header phis, run from their constants, leave after at most 8
   turns (turns x nodes at most 64) is laid out turn after turn.
+  A loop without effects whose values all come from constants and
+  constant data (the length of a literal counted by a loop, a hash of a
+  name) is run by the compiler, up to 1024 turns: its last turn stays,
+  entered with the values it has then, and folds away.
 - switches: a tree of `brif (icmp x, constant)` over one value is asked
   what it does by walking it for every constant it compares with, the
   neighbours of each and the ends of the number line. Dense (5 runs of

@@ -18,7 +18,10 @@
 //
 // unroll: a do-while loop with one way out whose number of turns the
 // counters' own arithmetic gives (at most 8, at most 64 nodes in all)
-// becomes that many copies of its body in a row.
+// becomes that many copies of its body in a row. One without effects
+// whose values all come from constants and constant data (the length of a
+// text, counted) is run here, up to 1024 turns: what is left is its last
+// turn, with the values it has then.
 //
 // With F_IRREDUCIBLE none of them does anything.
 const ir = @import("../ir.mlx")
@@ -26,6 +29,7 @@ const ops = @import("../ops.mlx")
 const cfg = @import("../cfg.mlx")
 const alias = @import("../alias.mlx")
 const clean = @import("./clean.mlx")
+const simplify = @import("./simplify.mlx")
 
 const NONE32: u32 = 0xFFFFFFFF
 
@@ -1041,22 +1045,24 @@ const UNROLL_TURNS: u32 = 8
 const UNROLL_NODES: u32 = 64
 const UNROLL_BLOCKS: u32 = 16
 const UNROLL_PHIS: u32 = 16
+// (How far a loop is run here, and the values asked for on the way.)
+const WALK_TURNS: u32 = 1024
+const WALK_STEPS: u32 = 16384
 
 const Turns = struct {
     f: *ir.Func
     header: u32
-    // The header's phis that start from a constant: their values now.
+    // The header's phis that start from a constant: their values now, a
+    // number or (syms not NONE32) that far from a symbol.
     phis: [*]u32
     values: [*]u64
+    syms: [*]u32
     known: [*]u8
     count: u32
     ok: bool
-}
-
-fn signExtend(value: u64, bits: u64) -> u64 {
-    const low = (@intCast(u64, 1) << @intCast(u6, bits)) - 1
-    if value & (@intCast(u64, 1) << @intCast(u6, bits - 1)) != 0 { return value | ~low }
-    return value & low
+    // The symbol the value evaluated last is counted from.
+    sym: u32
+    steps: u32
 }
 
 fn compare(predicate: u8, a: u64, b: u64) -> u64 {
@@ -1067,71 +1073,99 @@ fn compare(predicate: u8, a: u64, b: u64) -> u64 {
     return if r { 1 } else { 0 }
 }
 
-// The value's number in this turn, by the counters' arithmetic alone
-// (t.ok false: it is not known).
+fn unknown(t: *Turns) -> u64 {
+    t.*.ok = false
+    t.*.sym = NONE32
+    return 0
+}
+
+// The value's number in this turn (t.sym: from which symbol on), by the
+// counters' arithmetic and what stands in constant data alone (t.ok
+// false: it is not known).
 fn evaluate(t: *Turns, value: u32, depth: u32) -> u64 {
     const f = t.*.f
     const v = ir.resolve(f, value)
     const n = &f.*.nodes[v]
     const op = n.*.op
-    if op == ops.CONST && n.*.ty == ops.T_I64 { return ir.constBits(f, v) }
+    t.*.steps += 1
+    if !t.*.ok || t.*.steps > WALK_STEPS || depth > 12 || n.*.ty != ops.T_I64 { return unknown(t) }
+    t.*.sym = NONE32
+    if op == ops.CONST { return ir.constBits(f, v) }
+    if op == ops.GADDR {
+        t.*.sym = n.*.a
+        return @bitCast(u64, @intCast(i64, @bitCast(i32, n.*.b)))
+    }
     if op == ops.PHI {
         var k: u32 = 0
         while k < t.*.count {
-            if t.*.phis[k] == v && t.*.known[k] != 0 { return t.*.values[k] }
+            if t.*.phis[k] == v && t.*.known[k] != 0 {
+                t.*.sym = t.*.syms[k]
+                return t.*.values[k]
+            }
             k += 1
         }
-        t.*.ok = false
-        return 0
+        return unknown(t)
     }
-    if depth > 12 || n.*.ty != ops.T_I64 {
-        t.*.ok = false
-        return 0
-    }
-    if op == ops.SEXT8 || op == ops.SEXT16 || op == ops.SEXT32 || op == ops.ZEXT8 || op == ops.ZEXT16 || op == ops.ZEXT32 || op == ops.NEG || op == ops.NOT {
-        const a = evaluate(t, n.*.a, depth + 1)
-        if op == ops.SEXT8 { return signExtend(a, 8) }
-        if op == ops.SEXT16 { return signExtend(a, 16) }
-        if op == ops.SEXT32 { return signExtend(a, 32) }
-        if op == ops.ZEXT8 { return a & 0xFF }
-        if op == ops.ZEXT16 { return a & 0xFFFF }
-        if op == ops.ZEXT32 { return a & 0xFFFFFFFF }
-        if op == ops.NEG { return 0 -% a }
-        return ~a
-    }
-    if op == ops.ADD || op == ops.SUB || op == ops.MUL || op == ops.AND || op == ops.OR || op == ops.XOR || op == ops.SHL || op == ops.SHR || op == ops.SAR || op == ops.ICMP {
-        const a = evaluate(t, n.*.a, depth + 1)
-        const b = evaluate(t, n.*.b, depth + 1)
-        if op == ops.ADD { return a +% b }
-        if op == ops.SUB { return a -% b }
-        if op == ops.MUL { return a *% b }
-        if op == ops.AND { return a & b }
-        if op == ops.OR { return a | b }
-        if op == ops.XOR { return a ^ b }
-        if op == ops.ICMP { return compare(n.*.flags, a, b) }
-        if b > 63 {
-            t.*.ok = false
-            return 0
+    if op == ops.LOAD {
+        const place = evaluate(t, n.*.a, depth + 1)
+        const symbol = t.*.sym
+        const m = &f.*.mems[n.*.aux]
+        var index: u64 = 0
+        if n.*.b != NONE32 {
+            index = evaluate(t, n.*.b, depth + 1)
+            if t.*.sym != NONE32 { return unknown(t) }
         }
-        if op == ops.SHL { return a << @intCast(u6, b) }
-        if op == ops.SHR { return a >> @intCast(u6, b) }
-        return @bitCast(u64, @bitCast(i64, a) >> @intCast(u6, b))
+        var bits: u64 = 0
+        if !t.*.ok || symbol == NONE32 { return unknown(t) }
+        const at = place +% (index << @intCast(u6, m.*.scale)) +% @bitCast(u64, @intCast(i64, m.*.disp))
+        if !simplify.constantBits(f, symbol, @bitCast(i64, at), m, &bits) { return unknown(t) }
+        t.*.sym = NONE32
+        return bits
     }
-    t.*.ok = false
-    return 0
+    const info = ir.opInfo(f, op)
+    if ops.kindA(info) != ops.K_VALUE || ops.kindC(info) != ops.K_NONE || ops.auxKind(info) != ops.AUX_NONE { return unknown(t) }
+    const a = evaluate(t, n.*.a, depth + 1)
+    const from = t.*.sym
+    var b: u64 = 0
+    var other: u32 = NONE32
+    if ops.kindB(info) == ops.K_VALUE {
+        b = evaluate(t, n.*.b, depth + 1)
+        other = t.*.sym
+    }
+    if !t.*.ok { return unknown(t) }
+    if from != NONE32 || other != NONE32 {
+        // (Places in one symbol: how far apart they are, and which comes
+        // first.)
+        if op == ops.ADD && (from == NONE32 || other == NONE32) {
+            t.*.sym = if from == NONE32 { other } else { from }
+            return a +% b
+        }
+        if op == ops.SUB && other == NONE32 {
+            t.*.sym = from
+            return a -% b
+        }
+        t.*.sym = NONE32
+        if op == ops.SUB && from == other { return a -% b }
+        if op == ops.ICMP && from == other && a <= 0x7FFFFFFF && b <= 0x7FFFFFFF { return compare(n.*.flags, a, b) }
+        return unknown(t)
+    }
+    if op == ops.ICMP { return compare(n.*.flags, a, b) }
+    if !simplify.foldable(op, a, b) { return unknown(t) }
+    return simplify.fold(op, a, b)
 }
 
-// How often the loop's body runs (0: not known, or more than
-// UNROLL_TURNS): the latch's branch is evaluated turn by turn from the
-// constants the counters start with. `entry` and `back` are the
-// header's edges from outside and from the latch; `stay` is the arm of
-// the latch's branch that goes back.
-fn turns(f: *ir.Func, header: u32, entry: u32, back: u32, latch: u32, stay: u32) -> u32 {
-    var state: Turns = undefined
-    const t = &state
+// How often the loop's body runs (0: not known, or more than `most`):
+// the latch's branch is evaluated turn by turn from the constants the
+// counters start with. `entry` and `back` are the header's edges from
+// outside and from the latch; `stay` is the arm of the latch's branch
+// that goes back. t is left with the counters' values in the last turn.
+fn turns(t: *Turns, f: *ir.Func, header: u32, entry: u32, back: u32, latch: u32, stay: u32, most: u32) -> u32 {
     t.*.f = f
     t.*.header = header
+    t.*.steps = 0
     t.*.phis = words(f, UNROLL_PHIS)
+    t.*.syms = words(f, UNROLL_PHIS)
+    const nextSyms = words(f, UNROLL_PHIS)
     t.*.known = marks(f, UNROLL_PHIS)
     var room: [*]u64 = undefined
     unsafe { room = @ptrCast([*]u64, ir.alloc(f.*.session, (@intCast(usize, UNROLL_PHIS) + 1) * 16, 8)) }
@@ -1148,6 +1182,7 @@ fn turns(f: *ir.Func, header: u32, entry: u32, back: u32, latch: u32, stay: u32)
             if t.*.ok {
                 t.*.phis[t.*.count] = at
                 t.*.values[t.*.count] = value
+                t.*.syms[t.*.count] = t.*.sym
                 t.*.known[t.*.count] = 1
                 t.*.count += 1
             }
@@ -1157,10 +1192,10 @@ fn turns(f: *ir.Func, header: u32, entry: u32, back: u32, latch: u32, stay: u32)
     if t.*.count == 0 { return 0 }
     const condition = f.*.nodes[f.*.blocks[latch].last].a
     var turn: u32 = 1
-    while turn <= UNROLL_TURNS {
+    while turn <= most {
         t.*.ok = true
         const taken = evaluate(t, condition, 0)
-        if !t.*.ok { return 0 }
+        if !t.*.ok || t.*.sym != NONE32 { return 0 }
         const goesBack = (taken != 0) == (stay == 0)
         if !goesBack { return turn }
         // The counters' next values, all from this turn's.
@@ -1169,18 +1204,37 @@ fn turns(f: *ir.Func, header: u32, entry: u32, back: u32, latch: u32, stay: u32)
             if t.*.known[k] != 0 {
                 t.*.ok = true
                 next[k] = evaluate(t, ir.phiArg(f, t.*.phis[k], back), 0)
+                nextSyms[k] = t.*.sym
                 if !t.*.ok { t.*.known[k] = 2 }
             }
             k += 1
         }
         k = 0
         while k < t.*.count {
-            if t.*.known[k] == 2 { t.*.known[k] = 0 } else if t.*.known[k] != 0 { t.*.values[k] = next[k] }
+            if t.*.known[k] == 2 {
+                t.*.known[k] = 0
+            } else if t.*.known[k] != 0 {
+                t.*.values[k] = next[k]
+                t.*.syms[k] = nextSyms[k]
+            }
             k += 1
         }
         turn += 1
     }
     return 0
+}
+
+// Whether t knows every phi of the header, in a turn whose places are
+// ones an address can name.
+fn knowsAll(t: *Turns, phis: u32) -> bool {
+    if t.*.count != phis { return false }
+    var k: u32 = 0
+    while k < t.*.count {
+        if t.*.known[k] == 0 { return false }
+        if t.*.syms[k] != NONE32 && t.*.values[k] > 0x7FFFFFFF { return false }
+        k += 1
+    }
+    return true
 }
 
 // Loop l as copies of its body in a row, when it is one to unroll.
@@ -1189,7 +1243,7 @@ fn unrollLoop(f: *ir.Func, forest: *cfg.Loops, all: *Bodies, l: u32) -> u32 {
     const header = forest.*.header[l]
     const first = all.*.first[l]
     const count = all.*.count[l]
-    if count > UNROLL_BLOCKS || f.*.blocks[header].flags & ir.B_COLD != 0 { return 0 }
+    if count > UNROLL_BLOCKS { return 0 }
     // One way in, one latch, which is the one block that leaves.
     var entry: u32 = NONE32
     var back: u32 = NONE32
@@ -1213,6 +1267,7 @@ fn unrollLoop(f: *ir.Func, forest: *cfg.Loops, all: *Bodies, l: u32) -> u32 {
     if inLoop(f, forest, out, l) { return 0 }
     var nodes: u32 = 0
     var phis: u32 = 0
+    var effects = false
     k = 0
     while k < count {
         const b = all.*.blocks[first + k]
@@ -1235,13 +1290,19 @@ fn unrollLoop(f: *ir.Func, forest: *cfg.Loops, all: *Bodies, l: u32) -> u32 {
                 if b == header { phis += 1 }
             } else {
                 nodes += 1
+                if ops.effects(ir.opInfo(f, op)) & ~(ops.E_READ | ops.E_TERM) != 0 { effects = true }
             }
             at = f.*.nodes[at].next
         }
         k += 1
     }
-    const times = turns(f, header, entry, back, latch, stay)
-    if times == 0 || times * nodes > UNROLL_NODES { return 0 }
+    var state: Turns = undefined
+    const known = &state
+    var times = turns(known, f, header, entry, back, latch, stay, if effects { UNROLL_TURNS } else { WALK_TURNS })
+    if times == 0 { return 0 }
+    const walked = times > 1 && !effects && knowsAll(known, phis)
+    if walked { times = 1 }
+    if times > UNROLL_TURNS || times * nodes > UNROLL_NODES || (times > 1 && f.*.blocks[header].flags & ir.B_COLD != 0) { return 0 }
     if !spend(f.*.session) { return 0 }
 
     // What each phi of the header is in the turn at hand, and what its
@@ -1254,6 +1315,14 @@ fn unrollLoop(f: *ir.Func, forest: *cfg.Loops, all: *Bodies, l: u32) -> u32 {
     while at != NONE32 && f.*.nodes[at].op == ops.PHI {
         phiIds[p] = at
         phiNow[p] = ir.resolve(f, ir.phiArg(f, at, entry))
+        if walked {
+            // (The turns before the last do nothing but count: the loop is
+            // entered with what they end with.)
+            const front = ir.predBlock(f, header, entry)
+            const end = f.*.blocks[front].last
+            const bits = known.*.values[p]
+            phiNow[p] = if known.*.syms[p] == NONE32 { ir.constant(f, front, end, ops.T_I64, bits) } else { ir.add(f, front, end, ops.GADDR, ops.T_I64, known.*.syms[p], @intCast(u32, bits), NONE32) }
+        }
         p += 1
         at = f.*.nodes[at].next
     }
