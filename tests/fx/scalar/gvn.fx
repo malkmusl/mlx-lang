@@ -379,3 +379,26 @@ b0: ; entry
   v14: i64 = add v12, v13
   ret v14
 }
+func @address_in_a_phi sysv (int, int) -> (int) {
+  obj o0 8 align 8 words 0
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = const 0
+  v3: i64 = const 1
+  v4: i64 = const 8
+  v5: i64 = oaddr o0 + 0
+  store.8 v5 + 0, v2 !w
+  br b1
+b1:
+  v6: i64 = phi [b0: v5] [b1: v7]
+  v8: i64 = phi [b0: v2] [b1: v9]
+  store.1 v6 + 0, v0 !w
+  v7: i64 = add v6, v3
+  v9: i64 = add v8, v3
+  v10: i64 = icmp.lt v9, v4
+  brif v10, b1, b2
+b2:
+  v11: i64 = load.8 v5 + 0 !w
+  ret v11
+}
