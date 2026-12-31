@@ -4472,8 +4472,13 @@ pub fn nrvoCandidate(value: usize, rt: usize) -> usize {
 // returns, the local where it is.
 pub fn returnInPlace(local: usize, token: usize) -> usize {
     const block = ast.make(ast.BLOCK, token)
-    appendStatement(block, destroyAbove(0, local, token))
     const n = ast.make(ast.RETURN, token)
+    const own = ownAbove(local, MADE_IN_PLACE, ast.obj(local).*.ty, token)
+    appendStatement(block, destroyAbove(own, local, token))
+    if own != 0 {
+        appendStatement(block, leaveBy(own, MADE_IN_PLACE, n, block, token))
+        return block
+    }
     ast.node(n).*.lhs = variable(local, token)
     appendStatement(block, n)
     return block
@@ -4494,6 +4499,8 @@ pub fn nrvoChoice(local: usize, inPlace: usize, moved: usize, token: usize) -> u
     ast.node(n).*.cond = flag
     ast.node(n).*.then = inPlace
     ast.node(n).*.els = moved
+    chooseLeave(inPlace, flag, 1)
+    chooseLeave(moved, flag, 0)
     const f = state.currentFunction()
     const cell = base.alloc(32)
     base.putWord(cell, f)
@@ -4538,6 +4545,8 @@ pub fn returnStatement(n: usize) -> usize {
     madeInPlace = false
     if state.cleanupCount() == 0 && !state.hasTemporaries() { return n }
     const block = ast.make(ast.BLOCK, token)
+    const place: u32 = if inPlace { MADE_IN_PLACE } else { KEPT }
+    var own: usize = 0
     if value != 0 {
         typing.addType(value)
         var ty = ast.typeOf(value)
@@ -4548,8 +4557,9 @@ pub fn returnStatement(n: usize) -> usize {
                 ty = types.pointerTo(types.baseOf(ty))
                 ast.node(value).*.ty = ty
             }
-            const tmp = newTemp(ty, token)
-            if inPlace { ast.obj(tmp).*.storedAt = resultBuffer(ty) }
+            own = ownAbove(skip, place, ty, token)
+            const tmp = if own != 0 { endsAt(state.ends()).*.results[place] } else { newTemp(ty, token) }
+            if own == 0 && inPlace { ast.obj(tmp).*.storedAt = resultBuffer(ty) }
             appendStatement(block, ast.unary(ast.EXPR_STMT, typed(ast.binary(ast.ASSIGN, variable(tmp, token), value, token)), token))
             const kept = variable(tmp, token)
             if isRef { ast.node(kept).*.ty = ast.typeOf(value) }
@@ -4557,12 +4567,268 @@ pub fn returnStatement(n: usize) -> usize {
         } else {
             appendStatement(block, ast.unary(ast.EXPR_STMT, value, token))
             ast.node(n).*.lhs = 0
+            own = ownAbove(skip, place, 0, token)
         }
+    } else {
+        own = ownAbove(skip, place, 0, token)
     }
     appendStatement(block, flushStatement(value, token))
-    appendStatement(block, destroyAbove(0, skip, token))
-    appendStatement(block, n)
+    appendStatement(block, destroyAbove(own, skip, token))
+    appendStatement(block, if own != 0 { leaveBy(own, place, n, block, token) } else { n })
     return block
+}
+
+// ---------------------------------------------------------------------------
+// The ends returns share
+//
+//     { A a; if (x) return 1; B b; if (y) return 2; ...; return 3; }
+//
+// Each return destroys what is in scope: written out at every one, a
+// function of twenty returns had the destructors of its objects twenty
+// times, each inlined (a third of JSC::tryCachePutBy). The objects in
+// scope at the returns are a tree, so are their ends: the return of 2
+// goes to b's end, which goes on to a's, which returns the result kept.
+//
+//     result = 2; goto b;    b: b.~B(); goto a;    a: a.~A(); return result;
+//
+// (Only where the fast back end does all the inlining: the other's code
+// stays what it is.) A function with one return only has its objects'
+// ends there, as written.
+
+// Whether returns share their ends (fx.whole(), main.mlx).
+pub var sharedEnds: bool = false // (per run)
+
+// Where the value is on the way to the end: in a local of its own, or in
+// the caller's buffer already.
+const KEPT: u32 = 0
+const MADE_IN_PLACE: u32 = 1
+
+// A function's: the ends in the order they were made, the returns that go
+// to them, and per place of the value the local that keeps it and the
+// return statement at the last end.
+const Ends = struct { first: usize, last: usize, leaves: usize, results: [2]usize, statements: [2]usize }
+// The end of `object` when the value is at `place`; `outer`: the end of
+// the object around it, 0 for the return. `other`: the object's end for
+// the other place.
+const End = struct { object: usize, outer: usize, next: usize, other: usize, place: u32, label: u32, used: bool }
+// A return: the empty block in the place of the jump to `end`, the
+// statement it is the end of, and the condition (nrvoChoice) that holds
+// `wanted` when the statement is reached.
+const Leave = struct { block: usize, end: usize, statement: usize, choice: usize, wanted: i64, next: usize }
+
+fn endsAt(cell: usize) -> *Ends {
+    unsafe { return @ptrFromInt(*Ends, cell) }
+}
+fn endAt(cell: usize) -> *End {
+    unsafe { return @ptrFromInt(*End, cell) }
+}
+fn leaveAt(cell: usize) -> *Leave {
+    unsafe { return @ptrFromInt(*Leave, cell) }
+}
+
+// How many objects of the cleanup stack, from its bottom, the return
+// being read leaves to shared ends (0: it destroys them all itself):
+// those below `skip` (one moved out) and below any statement
+// expression's mark, whose temporaries are the return's own. `ty`: the
+// type of the value to keep, 0 for none; every return of the function
+// keeps it in the same local (Ends.results).
+fn ownAbove(skip: usize, place: u32, ty: usize, token: usize) -> usize {
+    if !sharedEnds { return 0 }
+    const count = state.cleanupCount()
+    var low: usize = 0
+    while low < count && state.cleanupAt(low) != skip && !ast.obj(state.cleanupAt(low)).*.isExpressionMark { low += 1 }
+    if low == 0 { return 0 }
+    if state.ends() == 0 { state.setEnds(base.alloc(@sizeOf(Ends))) }
+    const ends = endsAt(state.ends())
+    const known = ends.*.results[place]
+    if known == 0 {
+        // (Returns with a value after some without: a constructor's or a
+        // function's that calls one of no value, all without.)
+        if ends.*.statements[place] != 0 { return if ty == 0 { low } else { 0 } }
+        if ty != 0 {
+            const result = newTemp(types.unqualified(ty), token)
+            if place == MADE_IN_PLACE {
+                ast.obj(result).*.storedAt = resultBuffer(ty)
+                if ast.obj(result).*.storedAt == 0 { return 0 }
+            }
+            ends.*.results[place] = result
+        }
+        return low
+    }
+    const have = ast.obj(known).*.ty
+    if ty == 0 || types.kind(have) != types.kind(ty) || types.size(have) != types.size(ty) || types.isVector(have) != types.isVector(ty) { return 0 }
+    if isClassType(ty) && !sameClass(types.unqualified(have), types.unqualified(ty)) { return 0 }
+    return low
+}
+
+// The statement (of the return `n`, whose whole statement is
+// `statement`) that goes to the end of the object below `own` on the
+// cleanup stack: a block, filled when the function ends.
+fn leaveBy(own: usize, place: u32, n: usize, statement: usize, token: usize) -> usize {
+    const ends = endsAt(state.ends())
+    if ends.*.statements[place] == 0 {
+        if ends.*.results[place] != 0 {
+            const kept = variable(ends.*.results[place], token)
+            if ast.node(n).*.lhs != 0 { ast.node(kept).*.ty = ast.typeOf(ast.node(n).*.lhs) }
+            ast.node(n).*.lhs = kept
+        }
+        ends.*.statements[place] = n
+    }
+    var first: usize = 0
+    var inner: usize = 0
+    var index = own
+    while index > 0 {
+        index -= 1
+        const o = state.cleanupAt(index)
+        var cell = ast.obj(o).*.nrvoChoices
+        while cell != 0 && endAt(cell).*.place != place { cell = endAt(cell).*.other }
+        const known = cell != 0
+        if !known {
+            cell = base.alloc(@sizeOf(End))
+            endAt(cell).*.object = o
+            endAt(cell).*.place = place
+            endAt(cell).*.other = ast.obj(o).*.nrvoChoices
+            ast.obj(o).*.nrvoChoices = cell
+            if ends.*.first == 0 { ends.*.first = cell } else { endAt(ends.*.last).*.next = cell }
+            ends.*.last = cell
+        }
+        if inner != 0 { endAt(inner).*.outer = cell } else { first = cell }
+        // (What is below an object on the stack is there as long as it
+        // is: the rest of the way is known.)
+        if known { break }
+        inner = cell
+    }
+    const block = ast.make(ast.BLOCK, token)
+    const leave = base.alloc(@sizeOf(Leave))
+    leaveAt(leave).*.block = block
+    leaveAt(leave).*.end = first
+    leaveAt(leave).*.statement = statement
+    leaveAt(leave).*.next = ends.*.leaves
+    ends.*.leaves = leave
+    return block
+}
+
+// The return whose statement is `statement`, one of the two last read,
+// is reached when `choice` is `wanted`.
+fn chooseLeave(statement: usize, choice: usize, wanted: i64) -> void {
+    if state.ends() == 0 { return }
+    var leave = endsAt(state.ends()).*.leaves
+    var seen: u32 = 0
+    while leave != 0 && seen < 2 {
+        if leaveAt(leave).*.statement == statement {
+            leaveAt(leave).*.choice = choice
+            leaveAt(leave).*.wanted = wanted
+        }
+        leave = leaveAt(leave).*.next
+        seen += 1
+    }
+}
+
+// Whether the body's block, being left at its end, ends as a `return;`
+// does: a function of no value some return of which goes to a shared end.
+pub fn endsAsReturn() -> bool {
+    const f = state.currentFunction()
+    if state.ends() == 0 || f == 0 || ast.obj(f).*.isDestructor { return false }
+    return types.kind(types.baseOf(ast.obj(f).*.ty)) == types.VOID
+}
+
+fn jumpTo(label: u32, token: usize) -> usize {
+    const n = ast.make(ast.JUMP, token)
+    ast.node(n).*.label = label
+    // (For the constant evaluator: out of the loops around it, to a label
+    // of the function's body.)
+    ast.node(n).*.value = 2
+    return n
+}
+
+fn labelled(label: u32, s: usize, token: usize) -> usize {
+    const n = ast.make(ast.LABEL, token)
+    ast.node(n).*.label = label
+    ast.node(n).*.lhs = s
+    return n
+}
+
+// The blocks of the returns filled, and the ends they share: the
+// statements that follow the function's body (0: none).
+fn finishEnds(token: usize) -> usize {
+    if state.ends() == 0 { return 0 }
+    const ends = endsAt(state.ends())
+    var reached: u32 = 0
+    var only: usize = 0
+    var leave = ends.*.leaves
+    while leave != 0 {
+        const l = leaveAt(leave)
+        // (The way of a `return local;` not taken: never reached.)
+        if l.*.choice != 0 && ast.node(l.*.choice).*.value != l.*.wanted { l.*.end = 0 }
+        if l.*.end != 0 {
+            reached += 1
+            only = leave
+        }
+        leave = l.*.next
+    }
+    if reached == 0 { return 0 }
+    if reached == 1 {
+        const l = leaveAt(only)
+        const place = endAt(l.*.end).*.place
+        var cell = l.*.end
+        while cell != 0 {
+            appendDestruction(l.*.block, endAt(cell).*.object, false, ast.tokenOf(l.*.block))
+            cell = endAt(cell).*.outer
+        }
+        appendStatement(l.*.block, ends.*.statements[place])
+        typing.addType(l.*.block)
+        return 0
+    }
+    var roots: [2]u32 = undefined
+    roots[0] = 0
+    roots[1] = 0
+    leave = ends.*.leaves
+    while leave != 0 {
+        const l = leaveAt(leave)
+        if l.*.end != 0 {
+            var cell = l.*.end
+            while cell != 0 && !endAt(cell).*.used {
+                endAt(cell).*.used = true
+                endAt(cell).*.label = state.newLabel()
+                cell = endAt(cell).*.outer
+            }
+            ast.node(l.*.block).*.body = jumpTo(endAt(l.*.end).*.label, ast.tokenOf(l.*.block))
+        }
+        leave = l.*.next
+    }
+    // (What falls off the body's end goes past them.)
+    const past = state.newLabel()
+    const first = jumpTo(past, token)
+    var last = first
+    var cell = ends.*.first
+    while cell != 0 {
+        const e = endAt(cell)
+        if e.*.used {
+            const place = e.*.place
+            if e.*.outer == 0 && roots[place] == 0 { roots[place] = state.newLabel() }
+            const block = ast.make(ast.BLOCK, token)
+            appendDestruction(block, e.*.object, false, token)
+            appendStatement(block, jumpTo(if e.*.outer != 0 { endAt(e.*.outer).*.label } else { roots[place] }, token))
+            const s = labelled(e.*.label, block, token)
+            ast.node(last).*.next = s
+            last = s
+        }
+        cell = e.*.next
+    }
+    var place: u32 = 0
+    while place < 2 {
+        if roots[place] != 0 {
+            const s = labelled(roots[place], ends.*.statements[place], token)
+            ast.node(last).*.next = s
+            last = s
+        }
+        place += 1
+    }
+    ast.node(last).*.next = labelled(past, ast.make(ast.BLOCK, token), token)
+    const all = ast.make(ast.BLOCK, token)
+    ast.node(all).*.body = first
+    typing.addType(all)
+    return all
 }
 
 // ---------------------------------------------------------------------------
@@ -5469,9 +5735,12 @@ pub var trailingVolatile: bool = false
 // (Whether they had `final`: kept until the member function they are of
 // takes it, as the declarator reads them before memberFunction does.)
 pub var trailingFinal: bool = false
+// What the attributes among them ask of the inliner (ast.ASKS_*).
+pub var trailingAsks: u8 = 0
 
 pub fn trailingQualifiers() -> bool {
     var isConst = false
+    trailingAsks = 0
     trailingRef = 0
     trailingVolatile = false
     while true {
@@ -5492,6 +5761,7 @@ pub fn trailingQualifiers() -> bool {
             cursor.advance()
         } else if cursor.is(names.K_GNU2_ATTRIBUTE) {
             const ignored = decl.attributes()
+            trailingAsks |= decl.asksRead()
             decl.refuseVectorSize()
         } else {
             return isConst
@@ -5549,7 +5819,7 @@ pub fn memberFunction(classTy: usize, fnType: usize, nameToken: usize, name: u32
     pendingInline = false
     const declaredUsed = pendingUsed
     pendingUsed = false
-    const declaredAsks = pendingAsks
+    const declaredAsks = pendingAsks | trailingAsks
     pendingAsks = 0
     // (An instance for a class not defined yet, `WeakHashSet<Frame>` a
     // member before Frame's definition: a member's constraint is weighed
@@ -7238,6 +7508,7 @@ pub fn functionBody(fnObj: usize, prologue: usize, body: usize, token: usize) ->
     var epilogue: usize = 0
     if ast.obj(fnObj).*.isDestructor { epilogue = destructorEpilogue(fnObj, token) }
     const cleanups = leaveScope(0, token)
+    const ends = finishEnds(token)
     var whole = body
     if state.bodyEnd() != 0 {
         // The body's `return`s go to its end (leaveDestructorBody): out
@@ -7249,12 +7520,13 @@ pub fn functionBody(fnObj: usize, prologue: usize, body: usize, token: usize) ->
         ast.node(whole).*.continueLabel = state.newLabel()
         ast.node(whole).*.value = 1
     }
-    if prologue == 0 && epilogue == 0 && cleanups == 0 { return whole }
+    if prologue == 0 && epilogue == 0 && cleanups == 0 && ends == 0 { return whole }
     const block = ast.make(ast.BLOCK, token)
     appendStatement(block, prologue)
     appendStatement(block, whole)
     appendStatement(block, epilogue)
     appendStatement(block, cleanups)
+    appendStatement(block, ends)
     return block
 }
 
@@ -13616,6 +13888,7 @@ pub fn entryDefined(o: usize) -> void {
     ast.obj(e).*.isWeak = ast.obj(o).*.isWeak
     ast.obj(e).*.isStatic = ast.obj(o).*.isStatic
     ast.obj(e).*.isInline = ast.obj(o).*.isInline
+    ast.obj(e).*.asks |= ast.obj(o).*.asks & ast.ASKS_NOTHING
 }
 
 // The members of the path from the class `from` down to its base `to`
@@ -13751,6 +14024,7 @@ pub fn keepState() -> void {
     base.keepState(@intFromPtr(&trailingRef), @sizeOf(@typeOf(trailingRef)))
     base.keepState(@intFromPtr(&trailingVolatile), @sizeOf(@typeOf(trailingVolatile)))
     base.keepState(@intFromPtr(&trailingFinal), @sizeOf(@typeOf(trailingFinal)))
+    base.keepState(@intFromPtr(&trailingAsks), @sizeOf(@typeOf(trailingAsks)))
     base.keepState(@intFromPtr(&declaringConstexpr), @sizeOf(@typeOf(declaringConstexpr)))
     base.keepState(@intFromPtr(&declaringConsteval), @sizeOf(@typeOf(declaringConsteval)))
     base.keepState(@intFromPtr(&pendingExplicit), @sizeOf(@typeOf(pendingExplicit)))

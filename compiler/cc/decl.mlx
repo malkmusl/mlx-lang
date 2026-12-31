@@ -67,6 +67,11 @@ pub const Attr = struct {
     isNoinline: bool
     // `_Noreturn`, `__attribute__((noreturn))`.
     isNoreturn: bool
+    // The same three (ast.ASKS_*) said where only the fast back end hears
+    // them: by standard attributes in front, `[[noreturn]] void f();`,
+    // and after the declarator read last, `void f() __attribute__((...))`.
+    frontAsks: u8
+    declaresAsks: u8
     // `__attribute__((cleanup(f)))`: f's token, 0 for none.
     cleanup: usize
     // `__attribute__((constructor(P)))`, `destructor(P)`: P plus one, 0
@@ -189,14 +194,31 @@ pub fn attrAt(attr: usize) -> *Attr {
 // What the attributes ask of the inliner (ast.ASKS_*): of the last
 // attributes() read, and of a declaration's.
 pub fn asksRead() -> u8 {
-    return (if sawAlwaysInline { ast.ASKS_INLINE } else { 0 }) | (if sawNoinline { ast.ASKS_CALL } else { 0 })
+    return (if sawAlwaysInline { ast.ASKS_INLINE } else { 0 }) | (if sawNoinline { ast.ASKS_CALL } else { 0 }) | (if sawNoreturn { ast.ASKS_STAYS } else { 0 })
 }
 
 pub fn asksOf(a: *Attr) -> u8 {
-    return (if a.*.isAlwaysInline { ast.ASKS_INLINE } else { 0 }) | (if a.*.isNoinline { ast.ASKS_CALL } else { 0 })
+    return (if a.*.isAlwaysInline { ast.ASKS_INLINE } else { 0 }) | (if a.*.isNoinline { ast.ASKS_CALL } else { 0 }) | (if a.*.isNoreturn { ast.ASKS_STAYS } else { 0 }) | a.*.frontAsks | a.*.declaresAsks
 }
 
-pub fn newAttr() -> usize { return base.alloc(@sizeOf(Attr)) }
+pub fn newAttr() -> usize {
+    const attr = base.alloc(@sizeOf(Attr))
+    if standardAsks != 0 && standardAsksBefore == cursor.peek() { attrAt(attr).*.frontAsks = standardAsks }
+    return attr
+}
+
+// What the standard attributes read last ask (ast.ASKS_*), and the token
+// behind them: a declaration that begins there is what they are of.
+var standardAsks: u8 = 0
+var standardAsksBefore: usize = 0
+
+fn standardAsk(token: usize) -> u8 {
+    const text = tokens.text(token)
+    if base.same(text, "noreturn") || base.same(text, "__noreturn__") { return ast.ASKS_STAYS }
+    if base.same(text, "noinline") || base.same(text, "__noinline__") { return ast.ASKS_CALL }
+    if base.same(text, "always_inline") || base.same(text, "__always_inline__") { return ast.ASKS_INLINE }
+    return 0
+}
 
 fn isStorageClass(id: u32) -> bool {
     return id == names.K_TYPEDEF || id == names.K_STATIC || id == names.K_EXTERN || id == names.K_INLINE || id == names.K_GNU_INLINE || id == names.K_GNU2_INLINE || id == names.K_THREAD_LOCAL || id == names.K_GNU_THREAD
@@ -1042,6 +1064,8 @@ fn attributed(o: usize, a: *Attr) -> void {
 
 // Passes C23's [[attributes]] here (any number of them).
 pub fn stdAttributes() -> void {
+    if !(cursor.is(names.P_LBRACKET) && cursor.isToken(cursor.peekNext(), names.P_LBRACKET)) { return }
+    standardAsks = 0
     while cursor.is(names.P_LBRACKET) && cursor.isToken(cursor.peekNext(), names.P_LBRACKET) {
         cursor.advance()
         cursor.advance()
@@ -1051,6 +1075,7 @@ pub fn stdAttributes() -> void {
             if cursor.is(names.P_LBRACKET) { level += 1 }
             if cursor.is(names.P_RBRACKET) { level -= 1 }
             if cursor.is(names.P_SCOPE) && tokens.kind(cursor.peekNext()) == tokens.IDENT && isUsedName(tokens.name(cursor.peekNext())) { standardUsed = true }
+            if level == 2 && cursor.isIdent() { standardAsks |= standardAsk(cursor.peek()) }
             if level == 2 && cursor.isIdent() { passedOver.noteAttribute(tokens.name(cursor.peek()), cursor.peek()) }
             // (Passing over it would leave a call out.)
             if cursor.isIdent() && cursor.isToken(cursor.peekNext(), names.P_LPAREN) && base.same(base.nameOf(tokens.name(cursor.peek())), "cleanup") { cursor.fail("cleanup is supported as __attribute__((cleanup(f))) only") }
@@ -1058,6 +1083,7 @@ pub fn stdAttributes() -> void {
             cursor.advance()
         }
     }
+    standardAsksBefore = cursor.peek()
 }
 
 // Passes attributes and an asm label (`__asm__("name")`) after a
@@ -1098,6 +1124,7 @@ fn afterDeclarator(attr: usize) -> void {
     const a = attrAt(attr)
     a.*.declaresConst = (a.*.isConstexpr && !standard.cpp) || declaratorConst == CONST_POINTER || (declaratorConst == CONST_AS_SPECIFIED && a.*.isConst)
     const ignored = attributes()
+    a.*.declaresAsks = asksRead() | (if standard.cpp { cpp.trailingAsks } else { 0 })
     trailingTransparent = sawTransparentUnion
     trailingCleanup = sawCleanup
     trailingVector = sawVectorSize
@@ -1113,6 +1140,7 @@ fn afterDeclarator(attr: usize) -> void {
         skipParentheses()
     }
     const more = attributes()
+    a.*.declaresAsks |= asksRead()
     if sawVectorSize != 0 { trailingVector = sawVectorSize }
     trailingTransparent = trailingTransparent || sawTransparentUnion
     if sawCleanup != 0 { trailingCleanup = sawCleanup }
@@ -3123,10 +3151,15 @@ pub fn stringLiteral(token: usize) -> usize {
 pub fn boundVariable(binding: usize, name: u32) -> usize {
     const o = scope.at(binding).*.obj
     if (name != funcName && name != functionName && name != prettyFunctionName) || !ast.obj(o).*.isFunction { return o }
-    const text = base.nameOf(ast.obj(o).*.name)
+    const full = if fullNames && name == prettyFunctionName { template.fullName(o) } else { "" }
+    const text = if full.length != 0 { full } else { base.nameOf(ast.obj(o).*.name) }
     const literal = newAnonymousGlobal(types.arrayOf(types.charOf(), @intCast(i64, text.length) + 1), ast.obj(o).*.token)
     ast.obj(literal).*.isLiteral = true
     ast.obj(literal).*.initData = base.keep(text)
+    if full.length != 0 {
+        scope.at(scope.find(prettyFunctionName)).*.obj = literal
+        return literal
+    }
     scope.at(scope.find(funcName)).*.obj = literal
     scope.at(scope.find(functionName)).*.obj = literal
     scope.at(scope.find(prettyFunctionName)).*.obj = literal
@@ -3496,15 +3529,16 @@ fn functionDefinition(fnObj: usize, declaredType: usize) -> void {
     const bound = scope.bindVariable(funcName, fnObj)
     const bound2 = scope.bindVariable(functionName, fnObj)
     const bound3 = scope.bindVariable(prettyFunctionName, fnObj)
-    o.*.body = stmt.compoundStatement()
+    o.*.body = stmt.functionStatement()
     stmt.resolveGotos()
     // (`auto f(...) { }` with no value returned, a generic lambda's
     // call operator among them: void, its type in decltype too.)
     if standard.cpp && types.isAutoResult(types.baseOf(o.*.ty)) { types.at(o.*.ty).*.base = types.voidOf() }
-    if standard.cpp {
-        o.*.body = cpp.functionBody(fnObj, prologue, o.*.body, bodyToken)
-        cpp.resolveNrvo(fnObj)
-    }
+    // (First which of the two ways of a `return local;` is taken: the ends
+    // the returns share are made of those of that way. In C too, of
+    // locals with `__attribute__((cleanup(f)))`.)
+    if standard.cpp { cpp.resolveNrvo(fnObj) }
+    if standard.cpp || state.ends() != 0 { o.*.body = cpp.functionBody(fnObj, prologue, o.*.body, bodyToken) }
     // `auto f()` deduced to a struct over 16 bytes (`std::array<...>`):
     // the caller's buffer comes first after all.
     if !resultInMemory { deducedResultBuffer(fnObj) }
@@ -4176,9 +4210,11 @@ pub fn localDeclaration(baseType: usize, attr: usize) -> usize {
                     tail = statement
                 }
             }
-            if eval.consulted {
+            if eval.consulted || (localImages && a.*.isConstexpr && ast.obj(local).*.constantImage != 0 && types.size(ast.obj(local).*.ty) >= IMAGE_LEAST && cpp.isClassType(ty) && !cpp.hasDestructor(ty)) {
                 // (Its value asked for constant evaluation: the
-                // initializer run by the program would give another.)
+                // initializer run by the program would give another.
+                // Or it is a table worth no code: WTF::enumName's 256
+                // names made each time by as many functions.)
                 const made = constantValueOf(local, token)
                 if made != 0 {
                     if before == 0 { head = made } else { ast.node(before).*.next = made }
@@ -4197,6 +4233,18 @@ pub fn localDeclaration(baseType: usize, attr: usize) -> usize {
     return block
 }
 
+// Whether a constexpr local of a class type of IMAGE_LEAST bytes or more
+// is a copy of the bytes the evaluator made (set with the fast back end,
+// main.mlx: it reads them where they lie).
+pub var localImages: bool = false // (per run)
+// Whether `__PRETTY_FUNCTION__` is GCC's text where a program cuts names
+// out of it (template.fullName; set with the fast back end, main.mlx).
+// Elsewhere it is the function's name alone, and there too without it,
+// where WTF's enum names come out wrong for it: a known fault of ours,
+// left as it is so that no object changes without the fast back end.
+pub var fullNames: bool = false // (per run)
+const IMAGE_LEAST: i64 = 16
+
 // The statement giving the local the value its declaration has at
 // compile time (its constValue, or its constantImage's bytes), 0 for
 // none.
@@ -4213,6 +4261,12 @@ fn constantValueOf(local: usize, token: usize) -> usize {
         ast.node(given).*.extra = ast.obj(ast.obj(local).*.constantImage).*.initData
     } else if ast.obj(local).*.constantImage != 0 && cpp.isClassType(ty) {
         const image = ast.obj(local).*.constantImage
+        // (As the local lies, whose place it may take: one of 16 bytes
+        // or more on 16, whatever its type asks for.)
+        if localImages {
+            const lies = if ast.obj(local).*.alignment < IMAGE_LEAST { IMAGE_LEAST } else { ast.obj(local).*.alignment }
+            if ast.obj(image).*.alignment < lies { ast.obj(image).*.alignment = lies }
+        }
         state.addGlobal(image)
         given = ast.variableNode(image, token)
     }
@@ -4704,6 +4758,8 @@ pub fn keepState() -> void {
     base.keepState(@intFromPtr(&prettyFunctionName), @sizeOf(@typeOf(prettyFunctionName)))
     base.keepState(@intFromPtr(&vaAreaName), @sizeOf(@typeOf(vaAreaName)))
     base.keepState(@intFromPtr(&vaListType), @sizeOf(@typeOf(vaListType)))
+    base.keepState(@intFromPtr(&standardAsks), @sizeOf(@typeOf(standardAsks)))
+    base.keepState(@intFromPtr(&standardAsksBefore), @sizeOf(@typeOf(standardAsksBefore)))
     base.keepState(@intFromPtr(&sfinae), @sizeOf(@typeOf(sfinae)))
     base.keepState(@intFromPtr(&sfinaeFailed), @sizeOf(@typeOf(sfinaeFailed)))
     base.keepState(@intFromPtr(&deducedTemplate), @sizeOf(@typeOf(deducedTemplate)))

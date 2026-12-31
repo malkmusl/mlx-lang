@@ -22,6 +22,7 @@ const cfg = @import("../cfg.mlx")
 const client = @import("../client.mlx")
 const summary = @import("../summary.mlx")
 const clean = @import("./clean.mlx")
+const estimate = @import("./estimate.mlx")
 
 const NONE32: u32 = 0xFFFFFFFF
 
@@ -132,18 +133,25 @@ fn once(record: *const ir.Call, sum: *const client.Summary) -> bool {
 // The largest body the site takes. A cold site only one that is no
 // larger than the call it replaces; the one name of a function
 // (S_ONCE) nearly any, its own code is not made then.
-fn limit(f: *ir.Func, call: u32, sum: *const client.Summary, src: *ir.Func) -> u32 {
+fn limit(f: *ir.Func, call: u32, sites: *const Sites, sum: *const client.Summary, src: *ir.Func) -> u32 {
     const c = &f.*.session.*.config
     if sum.*.flags & client.S_ALWAYS != 0 { return summary.KEEP_ALWAYS_SIZE }
     const n = &f.*.nodes[call]
     const record = &f.*.calls[n.*.aux]
     const b = &f.*.blocks[n.*.block]
     const cold = b.*.freq == 0 || b.*.flags & (ir.B_COLD | ir.B_RARE) != 0 || f.*.flags & ir.F_COLD != 0 || record.*.flags & (ir.C_COLD | ir.C_NORETURN) != 0 || sum.*.flags & client.S_COLD != 0
-    if cold {
-        const own = summary.callWeight(f, call)
-        return if own < c.*.inlineBase && c.*.inlineBase <= LIMIT_CAP { own } else { c.*.inlineBase }
-    }
+    const own = summary.callWeight(f, call)
+    const least = if own < c.*.inlineBase && c.*.inlineBase <= LIMIT_CAP { own } else { c.*.inlineBase }
+    if cold { return least }
     if once(record, sum) { return summary.KEEP_SIZE }
+    // (A body taken wherever it is called: what it took itself would go
+    // with it everywhere. Its calls are sites again where it is taken,
+    // and how often they run is known there.)
+    const come = f.*.blocks[f.*.entry].freq
+    const looped = b.*.depth >= 1 && b.*.freq >= come
+    if f.*.flags & ir.F_ALWAYS != 0 && c.*.inlineCarried != 0 { return if c.*.inlineCarried < least { least } else { c.*.inlineCarried } }
+    const copies = if sites.*.keyCount == 0 { 0 } else { copied(sites, f.*.syms[record.*.sym].client) }
+    if copies >= c.*.inlineCopies && !looped { return least }
     var most: u32 = if sum.*.flags & client.S_DECLARED_INLINE != 0 { c.*.inlineDeclared } else { c.*.inlineHot }
     // (Arguments through memory: written, read and copied by the call,
     // often nothing at all in the caller.)
@@ -180,10 +188,36 @@ fn limit(f: *ir.Func, call: u32, sum: *const client.Summary, src: *ir.Func) -> u
         k += 1
     }
     if sum.*.flags & client.S_LEAF != 0 && sum.*.flags & client.S_LOOP_FREE != 0 { most += BONUS_LEAF }
-    if b.*.depth >= 1 { most += most / 2 } else if b.*.freq < f.*.blocks[f.*.entry].freq / 4 { most = most * c.*.inlineRare / 100 }
+    if looped { most = most * c.*.inlineLoop / 100 } else {
+        if b.*.freq < come / 4 { most = most * c.*.inlineRare / 100 }
+        // (A leaf's second copy too saves the registers a call costs.)
+        if copies != 0 && sum.*.flags & client.S_LEAF == 0 { most = most * c.*.inlineAgain / 100 }
+    }
     if most > LIMIT_CAP { most = LIMIT_CAP }
     if most < c.*.inlineBase { most = c.*.inlineBase }
     return most
+}
+
+// Whether the site gives a constant or the address of an object for a
+// parameter that decides a branch of the body.
+fn decided(f: *ir.Func, call: u32, sum: *const client.Summary, src: *ir.Func) -> bool {
+    const record = &f.*.calls[f.*.nodes[call].aux]
+    var ints: u32 = 0
+    var k: u32 = 0
+    while k < record.*.argCount {
+        const arg = &f.*.nodes[ir.resolve(f, f.*.lists[record.*.args + k])]
+        k += 1
+        if isFloat(arg.*.ty) { continue }
+        ints += 1
+        if arg.*.op != ops.CONST && arg.*.op != ops.OADDR && arg.*.op != ops.GADDR { continue }
+        var p: u32 = 0
+        while p < src.*.paramCount && p < 8 {
+            const param = &src.*.nodes[src.*.lists[src.*.params + p]]
+            if param.*.flags != 2 && param.*.a == ints - 1 && sum.*.paramUses[p] & client.P_BRANCH != 0 { return true }
+            p += 1
+        }
+    }
+    return false
 }
 
 // The site's arguments against the callee's parameters (design 12, C21):
@@ -272,6 +306,39 @@ const Sites = struct {
     readerCap: u32
     // Calls made direct on the way.
     turned: u32
+    // The callees whose bodies are in the function (the first of them),
+    // by the front end's name for them, and how many bodies of each.
+    keys: [KEYS]usize
+    copies: [KEYS]u32
+    keyCount: u32
+}
+
+const KEYS: usize = 32
+
+// How many bodies of the callee `key` are in the function already.
+fn copied(r: *const Sites, key: usize) -> u32 {
+    var k: u32 = 0
+    while k < r.*.keyCount {
+        if r.*.keys[k] == key { return r.*.copies[k] }
+        k += 1
+    }
+    return 0
+}
+
+fn countCopy(r: *Sites, key: usize) -> void {
+    var k: u32 = 0
+    while k < r.*.keyCount {
+        if r.*.keys[k] == key {
+            r.*.copies[k] += 1
+            return
+        }
+        k += 1
+    }
+    if k < @intCast(u32, KEYS) {
+        r.*.keys[k] = key
+        r.*.copies[k] = 1
+        r.*.keyCount = k + 1
+    }
 }
 
 fn initSites(r: *Sites, f: *ir.Func) -> void {
@@ -279,6 +346,7 @@ fn initSites(r: *Sites, f: *ir.Func) -> void {
     r.*.f = f
     r.*.count = 0
     r.*.turned = 0
+    r.*.keyCount = 0
     r.*.capacity = 64
     r.*.readerCap = f.*.nodeCount + 64
     unsafe {
@@ -429,6 +497,21 @@ fn cut(f: *ir.Func, b: u32, call: u32) -> u32 {
         k += 1
     }
     return front
+}
+
+// The callee of the call that stays never returns (Summary's S_STAYS:
+// WTF's CrashOnOverflow::overflowed, a function that throws): what is
+// behind the call is not reached. It is cut off, into the block nothing
+// goes to that keeps the call's readers until the end of the run. The
+// number of nodes cut off counted, false when there was nothing to cut.
+fn endBehind(f: *ir.Func, call: u32) -> bool {
+    f.*.calls[f.*.nodes[call].aux].flags |= ir.C_NORETURN
+    const next = f.*.nodes[call].next
+    if next == NONE32 || f.*.nodes[next].op == ops.TRAP { return false }
+    const front = cut(f, f.*.nodes[call].block, next)
+    const end = ir.add(f, front, NONE32, ops.TRAP, ops.T_NONE, 0, NONE32, NONE32)
+    f.*.valid = 0
+    return true
 }
 
 // The entry gets back the number it had before its sites were cut off it
@@ -763,7 +846,9 @@ fn judge(f: *ir.Func, call: u32, sites: *Sites, sum: *client.Summary, room: u32,
     const unfit = fits(f, call, src, sum)
     if unfit != 0 { return unfit }
     if f.*.nodes[call].ty == ops.T_TUPLE && sites.*.readers[call] == WHOLE { return R_RESULT }
-    most.* = limit(f, call, sum, src)
+    most.* = limit(f, call, sites, sum, src)
+    // (Too large as it stands: what is left with these arguments?)
+    if sum.*.size > most.* && sum.*.size <= s.*.config.inlineFolded && decided(f, call, sum, src) { sum.*.size = estimate.sizeAt(f, call, src) }
     if sum.*.size > most.* { return if most.* <= s.*.config.inlineBase { R_COLD } else { R_SIZE } }
     if sum.*.flags & client.S_ALWAYS == 0 && !once(record, sum) && sum.*.size > room && sum.*.size > s.*.config.inlineBase { return R_GROWTH }
     if f.*.nodeCount + src.*.nodeCount + 64 > s.*.config.maxNodes { return R_GROWTH }
@@ -821,11 +906,14 @@ pub fn run(f: *ir.Func) -> u32 {
     var grown: u32 = 0
     var brought: u64 = 0
     var inlined: u32 = 0
+    var ended: u32 = 0
     var done: u32 = 0
     while done < sites.*.count {
         const call = sites.*.sites[done]
         done += 1
         if f.*.nodes[call].op != ops.CALL || f.*.nodes[call].block == NONE32 { continue }
+        // (Behind a call that never returns.)
+        if f.*.blocks[f.*.nodes[call].block].predCount == 0 && f.*.entry != f.*.nodes[call].block { continue }
         const sym = &f.*.syms[f.*.calls[f.*.nodes[call].aux].sym]
         if sym.*.kind != ir.SYM_FUNC || sym.*.client == 0 { continue }
         count(s, ST_SITES)
@@ -837,6 +925,7 @@ pub fn run(f: *ir.Func) -> u32 {
         if traced { trace(f, call, sum.size, most, if reason == TAKES { "inlined" } else { reasonName(reason) }) }
         if reason != TAKES {
             count(s, ST_REASON + reason)
+            if sum.body != 0 && sum.flags & client.S_STAYS != 0 && endBehind(f, call) { ended += 1 }
             continue
         }
         if s.*.fuel != 0xFFFFFFFFFFFFFFFF { s.*.fuel -= 1 }
@@ -844,6 +933,7 @@ pub fn run(f: *ir.Func) -> u32 {
         const key = sym.*.client
         brought += placesOf(summary.view(sum.body))
         inlineAt(f, call, &sum, sites)
+        countCopy(sites, key)
         s.*.client.inlined(s.*.client.context, key)
         count(s, ST_INLINED)
         inlined += 1
@@ -858,7 +948,7 @@ pub fn run(f: *ir.Func) -> u32 {
     // (Nothing of the function was made in the room behind the mark
     // unless something was inlined or a call made direct, which may need
     // a symbol.)
-    if inlined == 0 {
+    if inlined == 0 && ended == 0 {
         if sites.*.turned == 0 { ir.release(s, m) }
         f.*.valid = 0
         return 0
@@ -869,5 +959,5 @@ pub fn run(f: *ir.Func) -> u32 {
     const gone = clean.unreachable(f)
     ir.sweep(f)
     f.*.valid = 0
-    return inlined
+    return inlined + ended
 }

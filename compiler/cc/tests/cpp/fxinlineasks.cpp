@@ -32,6 +32,17 @@ template<typename T> struct Of {
 };
 
 NI static unsigned smallHere(unsigned x) { return x + 5; }
+// The same said in the standard's way, and behind the declarator.
+[[gnu::noinline]] static unsigned smallStandard(unsigned x) { return x + 6; }
+[[gnu::always_inline]] static inline unsigned largeStandard(unsigned x) { unsigned r = x; LARGE(r, x) return r; }
+static unsigned smallBehind(unsigned x) __attribute__((noinline));
+static unsigned smallBehind(unsigned x) { return x + 7; }
+static inline unsigned largeBehind(unsigned x) __attribute__((always_inline));
+static inline unsigned largeBehind(unsigned x) { unsigned r = x + 1; LARGE(r, x) return r; }
+struct [[maybe_unused]] Asks {
+    [[gnu::noinline]] unsigned smallMember(unsigned x) const { return x + 8; }
+    unsigned plainMember(unsigned x) const { return x + 9; }
+};
 
 unsigned given = 3;
 
@@ -42,5 +53,7 @@ int main() {
     r += largeOf<unsigned>(given) + largeOf<unsigned>(5) + largeOf<unsigned long>(given) + smallOf<unsigned>(given) + smallOf<unsigned>(4);
     Of<unsigned> q { given };
     r += q.large(given) + q.large(3) + q.small(1) + q.small(given) + smallHere(given) + smallHere(1);
+    r += smallStandard(given) + smallStandard(1) + smallBehind(given) + smallBehind(1) + Asks().smallMember(given) + Asks().smallMember(1);
+    r += largeStandard(given) + largeStandard(1) + largeBehind(given) + largeBehind(1) + Asks().plainMember(given) + Asks().plainMember(1);
     printf("%u\n", r);
 }

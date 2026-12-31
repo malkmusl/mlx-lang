@@ -161,6 +161,24 @@ Built:
   a load of eight bytes read by halves is two loads of four, a store of
   two halves is two stores, a phi of such words is two phis (of floats
   where both ends are floats). A word something reads whole stays.
+- `passes/tails.mlx`: what several blocks do last, alike, is done once:
+  the destructors every early return runs, the report every failed check
+  makes. Blocks that end the same way (a return, a trap, a jump to the
+  same place) are compared from their ends upwards, calls and memory
+  accesses in their order; an operand that differs becomes a phi, but
+  never one of two addresses of the function's own objects (they would
+  escape). In a loop the gain has to be larger, a loop's edge back stays.
+  A block that goes along as a whole and brings no value of its own (a
+  check's lone call and trap) is worth its bytes alone. Last of the late
+  passes. Of checks whose reports became one, a crash report names the
+  line of one of them.
+- `sroa.mlx`: a local object used by its parts only comes apart into
+  them. Before that `constants`: an object that is made once, as a whole
+  copy of constant data (in one piece or word by word), and only read
+  after is read where that data lies (a `constexpr` local, a table of
+  names or weights), at any index;
+  one written besides, copied in part, or whose address goes anywhere
+  stays an object.
 - `passes/inline.mlx`: see "The inliner".
 
 `pcopy.mlx` orders a set of moves that happen at once (phis at an edge,
@@ -191,11 +209,21 @@ weight; a call counts two and its arguments) is within the site's limit:
 - a function the unit names once, a static one, a member of an unnamed
   namespace or a lambda's body, is taken nearly always: the call is all
   there is of it;
-- otherwise a base, more for a function declared inline and for a site
-  in a loop, less for one that not one run of the function in four comes
-  to, and on top a bonus for each argument that is a constant or
-  the address of a local the body branches on or reads through, for the
-  words passed on the stack, and for a leaf.
+- otherwise a base, more for a function declared inline (the text says
+  `inline` or `constexpr`, or it is defined in its class; a template's
+  instance alone is not), and on top a bonus for each argument that is a
+  constant or the address of a local the body branches on or reads
+  through, for the words passed on the stack, and for a leaf. A site in a
+  loop that is run has more than twice of it; one that not one run of the
+  function in four comes to half; one whose callee has calls of its own
+  and is in the function already somewhat more than half.
+
+A body too large as it stands is looked at once more when an argument
+is a constant (or the address of an object) and the body branches on
+that parameter: `passes/estimate.mlx` walks it with the site's arguments
+and counts what is left, so that `emit(size, kind)` with both known is
+as large as its one case. The walk changes nothing; a loop's way back
+counts as unknown.
 
 The caller grows to a bound, whatever its sites say. Arguments and
 results of any class are matched: narrow integers get the extension the
@@ -205,8 +233,31 @@ an address that is a function's (a comparator handed down, a struct of
 functions) becomes a call of the function; when the passes behind the
 inliner find such an address, the inliner comes again for those calls
 alone, three times at most.
+A callee whose body has no way to a return (a check's report, a function
+that throws) ends its caller's block: what is behind the call goes, and
+its values live across no call. The front end says the same of a callee
+declared so, wherever the word stands (`noreturn` in a class, as
+`[[noreturn]]`, behind the declarator; the old way hears it in front of a
+function only).
+
 `MLX_FX_DUMP=TEXT:sites` lists every site with the callee, its size, the
 limit and what was decided.
+
+What the front end does only where this inliner does all of it
+(`fx.whole()`), because the bodies would be many otherwise:
+
+- the returns of a function share the ends of its objects
+  (`cpp.finishEnds`): the destructors of what is in scope are not written
+  out at every `return` but once per object, each end going on to the one
+  around it, the value kept in one local on the way; C's
+  `__attribute__((cleanup(f)))` too;
+- a `constexpr` local of a class is its constant data (16 bytes and
+  more, aligned to 16), not code that makes it (`decl.localImages`);
+- `__PRETTY_FUNCTION__` in an instance of a constexpr function template
+  without parameters is GCC's text (`template.fullName`), so that the
+  enumerators' names a program cuts out of it (WTF's `enumName`) are
+  right and are data. Elsewhere, and everywhere without the fast back
+  end, it is still the function's bare name.
 
 ## The interpreter
 
@@ -243,8 +294,10 @@ All are environment variables of mlx-cc; mlx4 reads `MLX_FX` and
 | `MLX_FX_RA=simple` | the simple allocator instead of the linear scan |
 | `MLX_FX_CHECK=1` | the checker of the register allocation after each function |
 | `MLX_FX_INLINE_LIMIT=N` | at most N calls inlined (to find the one that breaks a program) |
-| `MLX_FX_INLINE_BASE`, `_HOT`, `_DECLARED` | the inliner's sizes for a callee: anywhere, in a loop, declared inline |
-| `MLX_FX_INLINE_RARE`, `_GROWTH` | in percent: how much of the limit a site has that is seldom come to; how much a function may grow by |
+| `MLX_FX_INLINE_BASE`, `_HOT`, `_DECLARED` | the inliner's sizes for a callee: on a cold way, on any other, declared inline |
+| `MLX_FX_INLINE_LOOP`, `_RARE`, `_AGAIN`, `_GROWTH` | in percent: how much of the limit a site has in a loop, one seldom come to, one whose callee is in the function already; how much a function may grow by |
+| `MLX_FX_INLINE_COPIES=N`, `_CARRIED=N` | off by default: from N bodies of the same callee in a function on, only one no larger than its call; the largest body taken into an `always_inline` function (which carries it everywhere) |
+| `MLX_FX_INLINE_FOLDED=N` | the largest body whose size with the site's constant arguments is estimated (default 600, 0: none) |
 
 With `MLX_FX=1` or `2` the switches are part of mlx-cc's codegen stamp
 (`--codegen-epoch=FILE`), so objects built with them are not taken for

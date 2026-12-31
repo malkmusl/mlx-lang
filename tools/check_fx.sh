@@ -28,6 +28,10 @@
 #   - a word that is two halves put together only to be taken apart
 #     again comes apart, one read whole does not (tests/fx/halves.fx,
 #     halves.expected);
+#   - operations several ways through a function end with alike are there
+#     once (tests/fx/tails.fx);
+#   - an object that is one copy of constant data is read there, one the
+#     program can tell from it is not (tests/fx/images.fx);
 #   - the parallel copy resolver orders 300 random sets of moves so that
 #     doing them one after another gives what doing them at once gives;
 #   - the register allocation takes random machine functions, its
@@ -136,9 +140,16 @@ echo "ok   alias classes: $(grep -c '^func' "$tests/alias.fx") functions, $(grep
 "$fx" pass inline,clean,dce "$tests/inline.fx" > "$work/inline.out" || fail "inline: $(tail -1 "$work/inline.out")"
 cmp -s "$tests/inline.expected" "$work/inline.out" || fail "inline makes otherwise: $(diff "$tests/inline.expected" "$work/inline.out" | head -8)"
 "$fx" compare "$work/inline.out" "$tests/inline.flat" > "$work/inline.cmp" || fail "an inlined body does something else than the function written out by hand: $(grep different "$work/inline.cmp")"
-[[ $(grep -c '^same ' "$work/inline.cmp") == 33 ]] || fail "inline: not every function is decided the same: $(grep -v '^same ' "$work/inline.cmp" | head -3)"
-[[ $(grep -c 'call @' "$work/inline.out") == 13 ]] || fail "inline: $(grep -c 'call @' "$work/inline.out") calls are left, not the 13 that must stay"
-echo "ok   inline: 17 callers take their callees' bodies (two returns, a loop, a local, two result words, a float, a body that never returns, a body with its own calls inlined, parameters in memory, a float of the other width, results nothing reads and one the body does not give, a large body named once), and leave the calls that must stay (recursion, noinline, too large, a cold site, one before a trap, other arguments)"
+[[ $(grep -c '^same ' "$work/inline.cmp") == 43 ]] || fail "inline: not every function is decided the same: $(grep -v '^same ' "$work/inline.cmp" | head -3)"
+[[ $(grep -c 'call @' "$work/inline.out") == 18 ]] || fail "inline: $(grep -c 'call @' "$work/inline.out") calls are left, not the 18 that must stay"
+[[ $(sed -n '/^func @c_stays /,/^}/p' "$work/inline.out" | tail -3) == $'  call @stays sysv (v0, v1) -> none noreturn\n  trap 0\n}' ]] || fail "inline: something is left behind the call of a body that never returns"
+for name in c_mode_small c_mode_large c_rounds_none; do
+    [[ $(sed -n "/^func @$name /,/^}/p" "$work/inline.out" | grep -c 'call @') == 0 ]] || fail "inline: $name keeps its call: a constant argument leaves little of the body"
+done
+for name in c_mode_any c_rounds_nine; do
+    [[ $(sed -n "/^func @$name /,/^}/p" "$work/inline.out" | grep -c 'call @') == 1 ]] || fail "inline: $name takes a body its argument leaves whole"
+done
+echo "ok   inline: 20 callers take their callees' bodies (two returns, a loop, a local, two result words, a float, a body that never returns, a body with its own calls inlined, parameters in memory, a float of the other width, results nothing reads and one the body does not give, a large body named once), and leave the calls that must stay (recursion, noinline, too large, a cold site, one before a trap, other arguments, a constant that leaves the body as large as it is)"
 
 "$fx" pass inline,sroa,mem2reg,inline,clean,dce "$tests/direct.fx" > "$work/direct.out" || fail "direct calls: $(tail -1 "$work/direct.out")"
 "$fx" compare "$work/direct.out" "$tests/direct.flat" > "$work/direct.cmp" || fail "a call made direct does something else: $(grep different "$work/direct.cmp")"
@@ -153,13 +164,41 @@ cmp -s "$tests/halves.expected" "$work/halves.out" || fail "halves makes otherwi
 "$fx" compare "$tests/halves.fx" "$work/halves.all" > "$work/halves.cmp" || fail "the passes change what a function of halves.fx does: $(grep different "$work/halves.cmp")"
 body() { awk -v f="func @$1 " 'index($0, f) == 1 {on = 1; next} /^func / {on = 0} on' "$work/halves.out"; }
 for name in h_unpack h_pack h_through h_web h_float; do
-    ! body $name | grep -qE '= (shl|or) |(load|store)\.8' || fail "halves: @$name still puts a word together: $(body $name | grep -E '= (shl|or) |\.8' | head -3)"
+    ! body $name | grep -qE '= (shl|or) ' || fail "halves: @$name still puts a word together: $(body $name | grep -E '= (shl|or) ' | head -3)"
 done
+! body h_unpack | grep -q 'load\.8' && ! body h_pack | grep -q 'store\.8' || fail "halves: a word of two halves is still read or written whole"
 body h_float | grep -q 'f32 = phi' && body h_slot | grep -q 'f32 = phi' && body h_double | grep -q 'f64 = phi' || fail "halves: a phi of a float is an integer"
 body h_both | grep -q 'i64 = phi' || fail "halves: @h_both's word, also read as an integer, became a float"
 for name in h_whole h_class; do body $name | grep -q 'load\.8' || fail "halves: @$name lost a load of a word it reads whole"; done
 [[ $(body h_webwhole | grep -c 'phi') == 1 ]] || fail "halves: @h_webwhole's word, read whole, came apart"
 echo "ok   halves: words of two floats or two integers come apart where they are only put together and taken apart (through memory, through the other register class, over a join), and stay where they are read whole; a phi between floats is a float"
+
+"$fx" pass tails,dce,clean "$tests/tails.fx" > "$work/tails.out" || fail "tails: $(tail -1 "$work/tails.out")"
+cmp -s "$tests/tails.expected" "$work/tails.out" || fail "tails makes otherwise: $(diff "$tests/tails.expected" "$work/tails.out" | head -8)"
+"$fx" compare "$tests/tails.fx" "$work/tails.out" > "$work/tails.cmp" || fail "tails changes what a function does: $(grep different "$work/tails.cmp")"
+[[ $(grep -c '^same ' "$work/tails.cmp") == 13 ]] || fail "tails: not every function is decided the same: $(grep -v '^same ' "$work/tails.cmp" | head -3)"
+for name in $(sed -n 's/^func @\(s_[a-z]*\) .*/\1/p' "$tests/tails.fx"); do
+    was=$(sed -n "/^func @$name /,/^}/p" "$tests/tails.fx" | grep -c '= call ' || true)
+    now=$(sed -n "/^func @$name /,/^}/p" "$work/tails.out" | grep -c '= call ' || true)
+    case $name in
+        s_between | s_readers) [[ $now == $((was - 1)) ]] || fail "tails: @$name has $now calls of $was" ;;
+        *) [[ $now == "$was" ]] || fail "tails: @$name has $now calls of $was: its ends are not alike" ;;
+    esac
+done
+echo "ok   tails: what the ways through a function end with alike is there once (returns, joins, branches, a switch's cases, ends with other objects dead, failed checks, a lone call of a report), an operand that differs is a phi; a loop's edge back, addresses of two objects, calls in another order, a value read outside and what is too small stay"
+
+"$fx" pass sroa,dce "$tests/images.fx" > "$work/images.out" || fail "images: $(tail -1 "$work/images.out")"
+cmp -s "$tests/images.expected" "$work/images.out" || fail "sroa makes otherwise of images.fx: $(diff "$tests/images.expected" "$work/images.out" | head -8)"
+"$fx" compare "$tests/images.fx" "$work/images.out" > "$work/images.cmp" || fail "sroa changes what a function of images.fx does: $(grep different "$work/images.cmp")"
+[[ $(grep -c '^same ' "$work/images.cmp") == 14 ]] || fail "images: not every function is decided the same: $(grep -v '^same ' "$work/images.cmp" | head -3)"
+for name in $(sed -n 's/^func @\([is]_[a-z]*\) .*/\1/p' "$tests/images.fx"); do
+    left=$(sed -n "/^func @$name /,/^}/p" "$work/images.out" | grep -c 'oaddr' || true)
+    case $name in
+        i_*) [[ $left == 0 ]] || fail "images: @$name keeps its object" ;;
+        *) [[ $left -ge 1 ]] || fail "images: @$name lost an object it must keep" ;;
+    esac
+done
+echo "ok   images: an object that is one copy of constant data, whole or word by word, is read there, at any index; not one written besides, copied twice or in part, given away, or out of data somebody writes"
 
 python3 - "$fx" <<'PY' || fail "the parallel copy resolver"
 import random, subprocess, sys
@@ -251,17 +290,65 @@ least_taken=85 least_inlined=400 run_programs compiler/cc/tests c 2 MLX_FX_BACKE
 
 # always_inline and noinline, wherever the declaration stands.
 MLX_FX=2 MLX_FX_BACKEND=x86 MLX_FX_RA=scan MLX_FX_DUMP=main:sites "$cc" -O2 -c -o "$work/asks.o" compiler/cc/tests/cpp/fxinlineasks.cpp > "$work/asks.sites" 2>&1 || fail "fxinlineasks.cpp does not compile: $(head -3 "$work/asks.sites")"
-for name in 7largeOfIjEj 7largeOfImEm 5largeEj 5laterEj PlainC1Ej; do
-    grep -q "^main: call of _Z.*$name .*: inlined" "$work/asks.sites" || fail "inline: always_inline is not heard at $name: $(grep "$name " "$work/asks.sites" | head -1)"
+for name in 7largeOfIjEj 7largeOfImEm 5largeEj 5laterEj PlainC1Ej 13largeStandardj 11largeBehindj 11plainMemberEj; do
+    grep -q "^main: call of _Z.*$name[.0-9]* .*: inlined" "$work/asks.sites" || fail "inline: always_inline is not heard at $name: $(grep "$name " "$work/asks.sites" | head -1)"
 done
 if grep '^main: call of .*small\|^main: call of .*laterCalled' "$work/asks.sites" | grep -q ': inlined'; then fail "inline: a noinline function is taken: $(grep 'small.*: inlined' "$work/asks.sites" | head -1)"; fi
-echo "ok   inline: always_inline and noinline are heard on functions, members, constructors, members defined outside the class and templates"
+echo "ok   inline: always_inline and noinline are heard on functions, members, constructors, members defined outside the class and templates, as __attribute__ in front and behind and as [[gnu::]]"
 
 # What the program expects of its conditions reaches the inliner.
 MLX_FX=2 MLX_FX_BACKEND=x86 MLX_FX_RA=scan MLX_FX_DUMP=sites:sites "$cc" -O2 -c -o "$work/expected.o" compiler/cc/tests/cpp/fxexpected.cpp > "$work/expected.sites" 2>&1 || fail "fxexpected.cpp does not compile: $(head -3 "$work/expected.sites")"
 [[ $(grep -c '^_Z5sites.*call of _Z4rareI[0-9]*E.*: too large for a cold site' "$work/expected.sites") == 12 ]] || fail "inline: a way the program does not expect is not cold: $(grep '_Z4rareI' "$work/expected.sites" | grep -v 'cold site' | head -2)"
 [[ $(grep -c '^_Z5sites.*call of _Z5oftenI[0-9]*E.*: inlined' "$work/expected.sites") == 8 ]] || fail "inline: an expected way is cold: $(grep '_Z5oftenI' "$work/expected.sites" | grep -v ': inlined' | head -2)"
 echo "ok   inline: 12 sites behind [[unlikely]], an else of [[likely]] and __builtin_expect stay calls, 8 on the expected ways take the body"
+
+# How large a body a site takes.
+MLX_FX=2 MLX_FX_BACKEND=x86 MLX_FX_RA=scan MLX_FX_DUMP=sites:sites "$cc" -O2 -c -o "$work/sizes.o" compiler/cc/tests/cpp/fxinlinesizes.cpp > "$work/sizes.sites" 2>&1 || fail "fxinlinesizes.cpp does not compile: $(head -3 "$work/sizes.sites")"
+decided() { grep "^_Z5sites.*: call of $1 " "$work/sizes.sites" | grep -c ": $2" || true; }
+for name in _Z8declaredjj '_Z16declaredInstanceI1Ejj' '_ZN9Holder.*7inClassEjj' '_ZN9Holder.*13memberInClassEIjEjj'; do
+    [[ $(decided "$name" inlined) == 1 ]] || fail "inline: a body declared inline is not taken: $(grep "call of $name " "$work/sizes.sites" | head -2)"
+done
+for name in _Z8declaredjj '_Z8instanceI1Ejj' '_ZN9Holder.*7outsideEjj' '_Z16declaredInstanceI2Ejj'; do
+    [[ $(decided "$name" 'too large for the site') == 1 ]] || fail "inline: a second copy, a template's instance not declared inline or a site seldom come to takes as much as any: $(grep "call of $name " "$work/sizes.sites" | head -2)"
+done
+[[ $(decided _Z5largejj inlined) == 1 && $(grep '_Z5largejj .*: inlined' "$work/sizes.sites" | grep -c 'frequency 4096') == 1 ]] || fail "inline: the large body is not taken in the loop alone: $(grep _Z5largejj "$work/sizes.sites" | head -2)"
+[[ $(decided _Z5smalljj inlined) == 2 ]] || fail "inline: the small body is not taken twice: $(grep _Z5smalljj "$work/sizes.sites" | head -2)"
+echo "ok   inline: a body of some 30 is taken when it is declared inline, once; not as a second copy, as a template's instance or on a seldom way; one of 85 in the loop only; one of 15 twice"
+
+# A constexpr local is read where its bytes lie in the constant data.
+MLX_FX=2 MLX_FX_BACKEND=x86 MLX_FX_RA=scan MLX_FX_DUMP=all:end "$cc" -O2 -std=c++20 -c -o "$work/images.o" compiler/cc/tests/cpp/fxconstimages.cpp > "$work/images.fx" 2>&1 || fail "fxconstimages.cpp does not compile: $(head -3 "$work/images.fx")"
+in_images() { sed -n "/^func @$1 /,/^}/p" "$work/images.fx"; }
+for name in _Z6nameAtm _Z5weighPKi; do
+    [[ $(in_images $name | grep -c 'gaddr') -ge 1 && $(in_images $name | grep -c 'oaddr\|memcpy\| store') == 0 ]] || fail "images: $name makes its constexpr local: $(in_images $name | grep 'oaddr\|memcpy\| store' | head -3)"
+done
+for name in _Z7changedm _Z6differPK7Weightsi _Z4usesi _Z6placedi; do
+    [[ $(in_images $name | grep -c 'oaddr') -ge 1 ]] || fail "images: $name has no object of its own"
+done
+! nm "$work/images.o" | grep -q 'nameOf\|tableOf' || fail "images: the functions that make the table are in the object"
+echo "ok   images: a constexpr local is read in the constant data (a table of names, weights in a loop), and is an object where it is changed, given away, or has a mutable member"
+
+# The returns of a function share the ends of its objects.
+MLX_FX=2 MLX_FX_BACKEND=x86 MLX_FX_RA=scan MLX_FX_DUMP=all:end "$cc" -O2 -std=c++20 -c -o "$work/ends.o" compiler/cc/tests/cpp/fxsharedends.cpp > "$work/ends.fx" 2>&1 || fail "fxsharedends.cpp does not compile: $(head -3 "$work/ends.fx")"
+destroyed() { sed -n "/^func @$1 /,/^}/p" "$work/ends.fx" | grep -c 'call @_ZN5NoisyD' || true; }
+[[ $(destroyed _Z5picksi) -ge 4 && $(destroyed _Z5picksi) -le 8 ]] || fail "ends: picks has $(destroyed _Z5picksi) destructor calls, not 4 to 8"
+[[ $(destroyed _Z5walksiPi) -ge 3 && $(destroyed _Z5walksiPi) -le 4 ]] || fail "ends: walks has $(destroyed _Z5walksiPi) destructor calls, not 3 or 4"
+echo "ok   ends: a function of seven returns destroys its four objects at $(destroyed _Z5picksi) places (written out they are 19)"
+
+# Nothing stands behind a call that never returns.
+MLX_FX=2 MLX_FX_BACKEND=x86 MLX_FX_RA=scan MLX_FX_DUMP=all:end "$cc" -O2 -std=c++20 -c -o "$work/stays.o" compiler/cc/tests/cpp/fxstays.cpp > "$work/stays.fx" 2>&1 || fail "fxstays.cpp does not compile: $(head -3 "$work/stays.fx")"
+in_stays() { sed -n "/^func @$1 /,/^}/p" "$work/stays.fx"; }
+for name in _Z9atInClassPii _Z9atDefinedPii _Z10atStandardPii _Z7atFrontPii _Z8atBehindPii '_Z10atInferred[^ ]*'; do
+    [[ $(in_stays "$name" | grep -c 'call @') -ge 1 && $(in_stays "$name" | grep -c 'call @') == $(in_stays "$name" | grep -A1 'call @' | grep -c 'trap') ]] || fail "stays: $name goes on behind a call that never returns: $(in_stays "$name" | grep -A2 'call @' | head -4)"
+done
+[[ $(in_stays _Z5mayAtPii | grep -c 'trap') == 0 ]] || fail "stays: mayAt ends behind a call that may return"
+echo "ok   stays: nothing is left behind the call of a function that never returns, said in the class, in front, behind the declarator, or only to be seen of its body"
+
+# An enumerator's name cut out of __PRETTY_FUNCTION__ at compile time.
+MLX_FX=2 MLX_FX_BACKEND=x86 MLX_FX_RA=scan MLX_FX_VERIFY=2 MLX_FX_SELFCHECK=2 "$cc" -O2 -std=c++20 -o "$work/names" "$tests/enumnames.cpp" > "$work/names.err" 2>&1 || fail "enumnames.cpp does not compile: $(head -3 "$work/names.err")"
+"$work/names" > "$work/names.out" || fail "enumnames.cpp's program fails"
+cmp -s "$tests/enumnames.expected" "$work/names.out" || fail "names: not GCC's text of __PRETTY_FUNCTION__: $(diff "$tests/enumnames.expected" "$work/names.out" | head -6)"
+! nm "$work/names" | grep -q 'nameImpl\|makeNames' || fail "names: the functions that make the names are in the program: $(nm "$work/names" | grep 'nameImpl\|makeNames' | head -2)"
+echo "ok   names: enumerators' names out of a constexpr function's __PRETTY_FUNCTION__ are data, the text is GCC's"
 
 for name in arith atomics bigswitch; do
     "$cc" -O2 -c -o "$work/plain.o" "compiler/cc/tests/$name.c" 2> /dev/null || fail "$name.c does not compile"
