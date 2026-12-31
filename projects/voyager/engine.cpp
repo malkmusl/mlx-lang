@@ -1405,8 +1405,9 @@ static void addGPUFacts(Vector<std::pair<CString, CString>>& facts)
 }
 
 
-// One turn of WebCore's loop (timers, loads, tasks: every tab's); 1 when
-// the compositor of the tab shown has a frame to show. (Each page's
+// One turn of WebCore's loop (timers, loads, tasks: every tab's); 1 when the
+// tab shown is to be painted again and no compositor says so
+// (--no-compositing). (Each page's
 // rendering update runs on the frame clock: its compositor's
 // MlxLayerTreeHost.) With VOYAGER_TRACE, the shown tab's compositor's
 // counts when they change, twice a second at most ("voyager: compositor
@@ -1470,7 +1471,9 @@ static int turnLoop(Engine* engine)
             fprintf(stderr, "voyager: compositor paints %u frames %u%s slowest paint %.1f wait %.1f flush %.1f tiles %.1f ms damage %dx%d %llu pixels %s\n", paints, frames, textures, last.paint.milliseconds(), last.wait.milliseconds(), last.flush.milliseconds(), last.tiles.milliseconds(), last.damage.width(), last.damage.height(), static_cast<unsigned long long>(last.pixels), pace);
         }
     }
-    return shown->host->hasNewFrame() ? 1 : 0;
+    // (Its frames are the compositor's to say, signalWindow: said here as
+    // well, a frame the window took meanwhile had it draw once for nothing.)
+    return 0;
 }
 
 // WebCore's loop turned (VoyagerEngine's cycle): the pilot calls it when
@@ -1696,19 +1699,20 @@ static void settleWheels(Engine* engine)
         host()->takeOverScrolls();
 }
 
-// The pointer's next press or release has come to the main thread. Where the
-// wheel scrolled further since it was made (scrollPastPresses), INTO is what
-// was where then.
-static bool pressTaken(Engine* engine, ScrolledPast& into)
+// The pointer's next press or release has come to the main thread, for the
+// tab TAB. Where the wheel scrolled its page further since it was made
+// (scrollPastPresses), INTO is what was where then.
+static bool pressTaken(Engine* engine, int tab, ScrolledPast& into)
 {
     Locker locker { engine->wheelsLock };
     uint32_t press = ++engine->pressesTaken;
     engine->scrolledPast.removeAllMatching([&](auto& each) {
         return isBefore(each.presses, press);
     });
-    if (engine->scrolledPast.isEmpty())
+    auto found = engine->scrolledPast.findIf([&](auto& each) { return each.tab == tab; });
+    if (found == notFound)
         return false;
-    into = engine->scrolledPast[0];
+    into = engine->scrolledPast[found];
     return true;
 }
 
@@ -1720,7 +1724,7 @@ void enginePointer(Engine* engine, int kind, int x, int y, int button, unsigned 
     bool passed = false;
     if (kind != pointerMotion) {
         settleWheels(engine);
-        passed = pressTaken(engine, past);
+        passed = pressTaken(engine, engine->shown ? engine->shown->id : 0, past);
     }
     Tab* tab = engine->shown;
     if (!tab)
@@ -1728,7 +1732,7 @@ void enginePointer(Engine* engine, int kind, int x, int y, int button, unsigned 
     Function<void()> pointer = [&] {
         pointerOnPage(engine, *tab, kind, IntPoint(x, y), button, modifiers);
     };
-    if (passed && tab->host && past.tab == tab->id)
+    if (passed && tab->host)
         tab->host->asScrolled(past.places, pointer);
     else
         pointer();
@@ -1850,7 +1854,7 @@ static void scrollPastPresses(Engine& engine, const VoyagerInput& input, MlxLaye
 {
     {
         Locker locker { engine.wheelsLock };
-        if (!isBefore(engine.pressesTaken, input.presses) || (!engine.scrolledPast.isEmpty() && engine.scrolledPast.last().presses == input.presses))
+        if (!isBefore(engine.pressesTaken, input.presses) || engine.scrolledPast.containsIf([&](auto& each) { return each.presses == input.presses && each.tab == input.tab; }))
             return;
     }
     auto places = host.scrolledFromAnyThread();

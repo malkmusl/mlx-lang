@@ -1049,8 +1049,9 @@ echo "ok   voyager://gpu, opened after it, shows what that page's frames cost, a
 # page lets it pass, the steps that follow within a quarter of a second
 # scroll on the scrolling thread at once and the listener hears them
 # afterwards, no longer able to prevent them. A page that prevents hears
-# every step first, and nothing scrolls. (The title: steps heard, those
-# that could be prevented, the position.)
+# every step first, and nothing scrolls. (The title: events heard, steps
+# that waited for the page joined; those that could be prevented; the
+# position; how far the wheel turned in all of them: 20 steps of 30.)
 for prevent in 0 1; do
     write_runner "$work/voyager-wheel" "file://$repo_root/projects/voyager/tests/wheel.html?prevent=$prevent"
     {
@@ -1061,11 +1062,11 @@ for prevent in 0 1; do
     run_scenario wheel "$work/wheel.script" "$work/voyager-wheel"
     log=$work/voyager.log
     wheel=$(grep -o "^voyager: title wheel:[0-9:]*" "$log" | tail -1 | cut -d: -f3-)
-    IFS=: read -r heard cancelable position <<< "${wheel:-0:0:0}"
+    IFS=: read -r heard cancelable position turned <<< "${wheel:-0:0:0:0}"
     if (( prevent )); then
-        (( heard >= 10 && cancelable == heard && position == 0 )) || { cat "$log" >&2; fail "a page that prevents the wheel did not hear every step first (heard $heard, to prevent $cancelable, scrolled to $position)"; }
+        (( heard >= 2 && turned == 600 && cancelable == heard && position == 0 )) || { cat "$log" >&2; fail "a page that prevents the wheel did not hear every step first (heard $heard, $turned in all, to prevent $cancelable, scrolled to $position)"; }
     else
-        (( heard >= 10 && cancelable >= 1 && cancelable * 2 <= heard && position >= 100 )) || { cat "$log" >&2; fail "the wheel's steps after one the page let pass still waited for the page (heard $heard, to prevent $cancelable, scrolled to $position)"; }
+        (( heard >= 2 && turned == 600 && cancelable >= 1 && cancelable * 2 <= heard && position == 600 )) || { cat "$log" >&2; fail "the wheel's steps after one the page let pass still waited for the page (heard $heard, $turned in all, to prevent $cancelable, scrolled to $position)"; }
     fi
 done
 echo "ok   a wheel over a listener that may prevent it: the first step is the page's and the rest scroll at once; a page that prevents hears every step first ($cancelable of $heard) and nothing scrolls"
