@@ -565,6 +565,10 @@ private:
     // when another question went out after it.
     struct WheelForPage;
     RefPtr<WheelForPage> m_wheelForPage WTF_GUARDED_BY_LOCK(m_stateLock);
+    // The page's layers, and the scrolling tree's nodes with them, are being
+    // made anew (changeCompositor): the wheel's steps wait for the main
+    // thread, whose they are then.
+    std::atomic<bool> m_treeChanges { false };
     // The scrolling thread scrolled since the frame clock's last tick: the
     // tree is ticked (its positions applied where the main thread is late).
     bool m_treeMoved WTF_GUARDED_BY_LOCK(m_stateLock) { false };

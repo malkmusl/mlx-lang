@@ -3218,14 +3218,41 @@ void MlxLayerTreeHost::leaveCompositor()
         mlxFreeUnusedTextures();
 }
 
+// Where the page is scrolled, for the layers of it: private to upstream's
+// coordinator, which calls it for every scroll it hears of.
+struct MlxReconcileScroll {
+    using Type = void (AsyncScrollingCoordinator::*)(LocalFrameView&, const FloatPoint&, const std::optional<LayoutViewportOriginOrOverrideRect>&, ScrollType, ViewportRectStability, ScrollingLayerPositionAction);
+    friend Type mlxPrivateMember(MlxReconcileScroll);
+};
+template struct MlxPrivateMember<MlxReconcileScroll, &AsyncScrollingCoordinator::reconcileScrollingState>;
+
 // The page taken from its compositor to the one it is to have now
 // (startCompositor), and its layers made anew, since a layer hands what it
 // holds (its tiles, its images, its size) to a compositor once.
+//
+// The scrolling tree's nodes go with the layers, and new ones come. What the
+// scrolling thread scrolled and the page has not heard of is taken over
+// before (a wheel's last steps were lost with the graphics card), and what
+// the wheel does meanwhile waits for the main thread (scrollOnThread).
 void MlxLayerTreeHost::changeCompositor()
 {
     RefPtr page = m_page.get();
     if (!page || m_invalidated)
         return;
+    m_treeChanges = true;
+    auto treeChangesNoLonger = makeScopeExit([this] { m_treeChanges = false; });
+    bool scrolls;
+    {
+        Locker locker { m_stateLock };
+        scrolls = !!m_scrollingTree;
+    }
+    if (scrolls) {
+        // (The step it is at: it waits for the main thread only for a time.)
+        BinarySemaphore done;
+        ScrollingThread::dispatch([&done] { done.signal(); });
+        done.wait();
+        takeOverScrolls();
+    }
     {
         // (Nobody takes a frame between the two compositors: m_takeLock.)
         Locker take { m_takeLock };
@@ -3283,10 +3310,18 @@ void MlxLayerTreeHost::changeCompositor()
     }
     m_didChangeLayers = true;
     page->layoutIfNeeded();
-    eachView([](RenderView& view) {
+    RefPtr coordinator = dynamicDowncast<AsyncScrollingCoordinator>(page->scrollingCoordinator());
+    eachView([&](RenderView& view) {
         view.layer()->setDescendantsNeedUpdateBackingAndHierarchyTraversal();
         view.layer()->setDescendantsNeedCompositingRequirementsTraversal();
         view.compositor().updateCompositingLayers(CompositingUpdateType::AfterLayout);
+        // (Where a frame is scrolled its new layers hear from the scrolling
+        // tree alone, the compositor's; the main thread's own, by which it
+        // says what is in sight and has tiles, with the next scroll. Before
+        // that the page was white where it was looked at.)
+        Ref frameView = view.frameView();
+        if (coordinator && coordinator->coordinatesScrollingForFrameView(frameView))
+            (coordinator.get()->*mlxPrivateMember(MlxReconcileScroll { }))(frameView, frameView->scrollPosition(), std::nullopt, ScrollType::Programmatic, ViewportRectStability::Stable, ScrollingLayerPositionAction::Set);
     });
     updateRendering();
 }
@@ -4086,6 +4121,14 @@ void MlxLayerTreeHost::wheelDeadline(uint64_t question)
         Locker locker { m_stateLock };
         if (m_wheelQuestion != question)
             return;
+        if (m_treeChanges.load()) {
+            // (There is no node to scroll: when there is one again.)
+            RunLoop::currentSingleton().dispatchAfter(10_ms, [this, alive = m_alive, question] {
+                if (alive->load())
+                    wheelDeadline(question);
+            });
+            return;
+        }
         m_wheelQuestion = 0;
         m_wheelSequence = WheelSequence::LetPass;
         first = std::exchange(m_wheelAsked, std::nullopt);
@@ -4113,6 +4156,14 @@ void MlxLayerTreeHost::wheelDeadline(uint64_t question)
 // EVENT scrolled by the tree. (The scrolling thread.)
 void MlxLayerTreeHost::scrollOnThread(ThreadedScrollingTree& tree, const PlatformWheelEvent& event, OptionSet<WheelEventProcessingSteps> steps)
 {
+    if (m_treeChanges.load()) {
+        // (changeCompositor: the node that would scroll is on its way out.
+        // The main thread scrolls when it is through.)
+        steps.remove(WheelEventProcessingSteps::AsyncScrolling);
+        steps.add(WheelEventProcessingSteps::SynchronousScrolling);
+        wheelToMainThread(event, steps);
+        return;
+    }
     auto result = tree.handleWheelEvent(event, steps);
     MLX_CHAIN("scroll", "wheel handled%s", result.needsMainThreadProcessing() ? ", the main thread's part sent there" : "");
     ++m_wheelsScrolledAtOnce;
