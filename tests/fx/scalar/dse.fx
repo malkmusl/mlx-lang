@@ -1,0 +1,52 @@
+func @over sysv (int, int) -> (int) {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = const 7
+  store.4 v0 + 4, v2 !w
+  store.8 v0 + 0, v1 !w
+  store.8 v0 + 8, v2 !w
+  store.8 v0 + 8, v1 !w
+  ret v1
+}
+func @notover sysv (int, int) -> (int) {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = const 7
+  store.8 v0 + 0, v2 !w
+  v3: i64 = load.8 v1 + 0 !w
+  store.8 v0 + 0, v1 !w
+  store.8 v0 + 8, v2 !w
+  v4: i64 = sdiv v1, v3
+  store.8 v0 + 8, v4 !w
+  store.8 v0 + 16, v2 !w
+  store.4 v0 + 16, v1 !w
+  ret v3
+}
+func @back sysv (int, int) -> (int) {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = load.4 v0 + 0 !w
+  store.8 v0 + 8, v1 !w
+  store.4 v0 + 0, v2 !w
+  v3: i64 = load.8 v0 + 16 !w
+  store.8 v1 + 0, v1 !w
+  store.8 v0 + 16, v3 !w
+  ret v2
+}
+func @unread sysv (int, int) -> (int) {
+  obj o0 16 align 8 words 0
+  obj o1 16 align 8 words 0
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = oaddr o0 + 0
+  v3: i64 = oaddr o1 + 0
+  store.8 v2 + 0, v0 !w
+  store.8 v2 + 8, v1 !w
+  store.8 v3 + 0, v0 !w
+  store.8 v0 + 0, v3 !w
+  ret v1
+}

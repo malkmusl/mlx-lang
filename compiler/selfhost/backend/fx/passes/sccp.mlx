@@ -1,7 +1,1021 @@
-// sccp: constants and ranges over the graph, jump threading (design 4.4).
+// sccp: constants, ranges and what the branches say (design 4.4).
 //
-// The foundation's form: the interface every caller compiles against,
-// doing nothing (the simplest thing that is correct). Lane 2 builds it.
+// Three steps.
+//
+// 1. Sparse conditional propagation over the blocks the entry reaches
+//    along edges that can be taken. A value is "nothing yet", or a
+//    signed range [lo, hi] (a constant when the two are equal, anything
+//    when they are the limits of 64 bits). Ranges only grow; one that
+//    grew three times becomes "anything", so the walk ends. Then: a
+//    pure node with one possible value is that constant, a compare the
+//    ranges decide is its answer, a branch with one edge that can be
+//    taken is a jump, an extension of a value that fits is the value,
+//    a division whose divisor cannot be 0 (nor -1 where the dividend
+//    may be the least number) gets DIV_SAFE: that is a fact of the
+//    divisor's own definition, true wherever it stands.
+//
+// 2. What a branch says, below it (G9). A block with one way in, from
+//    a `brif c`: in everything the block dominates c is 1 (0 on the
+//    false edge), and if c is `icmp p x, y`, x p y holds (the inverse on
+//    the false edge). A compare, a branch or a select below that such a
+//    fact decides is decided; an extension the facts make needless
+//    goes; a division whose divisor they bound gets DIV_SAFE_HERE: a
+//    fact from a branch holds only below the branch, so that division
+//    may go when unread but may not move (C7).
+//
+// 3. Threading: a block that holds only phis and a `brif` on one of
+//    them (or on a compare of one with a constant) is passed by on
+//    every edge that brings a constant which decides the branch. Not a
+//    loop header, not in an irreducible function, and only when the
+//    block's phis are read by nothing but itself and the phis of its
+//    successors on its own edges (so no value loses its dominance).
+//
+// Nothing is derived from signed overflow (the operations wrap: a range
+// that could wrap is "anything"), from a shift count above 63, or from
+// code that is never reached other than leaving it alone.
 const ir = @import("../ir.mlx")
+const ops = @import("../ops.mlx")
+const cfg = @import("../cfg.mlx")
+const uses = @import("../uses.mlx")
+const clean = @import("./clean.mlx")
+const simplify = @import("./simplify.mlx")
 
-pub fn run(f: *ir.Func) -> u32 { return 0 }
+const NONE32: u32 = 0xFFFFFFFF
+const ALL: u64 = 0xFFFFFFFFFFFFFFFF
+const MIN64: u64 = 0x8000000000000000
+const MAXI: i64 = 0x7FFFFFFFFFFFFFFF
+const WIDEN: u8 = 3
+const FACTS: u32 = 48
+
+fn minI() -> i64 { return @bitCast(i64, MIN64) }
+
+pub const Range = struct {
+    top: bool
+    lo: i64
+    hi: i64
+}
+
+fn full(r: *Range) -> void {
+    r.*.top = false
+    r.*.lo = minI()
+    r.*.hi = MAXI
+}
+
+fn exact(r: *Range, value: u64) -> void {
+    r.*.top = false
+    r.*.lo = @bitCast(i64, value)
+    r.*.hi = @bitCast(i64, value)
+}
+
+fn between(r: *Range, lo: i64, hi: i64) -> void {
+    r.*.top = false
+    r.*.lo = lo
+    r.*.hi = hi
+}
+
+inline fn isFull(r: *const Range) -> bool { return !r.*.top && r.*.lo == minI() && r.*.hi == MAXI }
+inline fn isExact(r: *const Range) -> bool { return !r.*.top && r.*.lo == r.*.hi }
+
+// x + y; false: it does not fit.
+fn addFits(x: i64, y: i64, out: *i64) -> bool {
+    const r = @bitCast(i64, @bitCast(u64, x) +% @bitCast(u64, y))
+    out.* = r
+    if (x >= 0) == (y >= 0) && (r >= 0) != (x >= 0) { return false }
+    return true
+}
+
+fn subFits(x: i64, y: i64, out: *i64) -> bool {
+    const r = @bitCast(i64, @bitCast(u64, x) -% @bitCast(u64, y))
+    out.* = r
+    if (x >= 0) != (y >= 0) && (r >= 0) != (x >= 0) { return false }
+    return true
+}
+
+// What the predicate says of a in [alo, ahi] and b in [blo, bhi]:
+// 1 always, 0 never, 2 not decided.
+pub fn decide(predicate: u8, alo: i64, ahi: i64, blo: i64, bhi: i64) -> u32 {
+    var p = predicate
+    if p == ops.P_ULT || p == ops.P_ULE || p == ops.P_UGT || p == ops.P_UGE {
+        const a_low = alo >= 0
+        const a_high = ahi < 0
+        const b_low = blo >= 0
+        const b_high = bhi < 0
+        if (a_low && b_low) || (a_high && b_high) {
+            // (One half of the numbers: the unsigned order is the signed one.)
+            p = if p == ops.P_ULT { ops.P_LT } else if p == ops.P_ULE { ops.P_LE } else if p == ops.P_UGT { ops.P_GT } else { ops.P_GE }
+        } else if a_low && b_high {
+            return if p == ops.P_ULT || p == ops.P_ULE { 1 } else { 0 }
+        } else if a_high && b_low {
+            return if p == ops.P_UGT || p == ops.P_UGE { 1 } else { 0 }
+        } else {
+            return 2
+        }
+    }
+    if p == ops.P_LT {
+        if ahi < blo { return 1 }
+        if alo >= bhi { return 0 }
+    } else if p == ops.P_LE {
+        if ahi <= blo { return 1 }
+        if alo > bhi { return 0 }
+    } else if p == ops.P_GT {
+        if alo > bhi { return 1 }
+        if ahi <= blo { return 0 }
+    } else if p == ops.P_GE {
+        if alo >= bhi { return 1 }
+        if ahi < blo { return 0 }
+    } else if p == ops.P_EQ || p == ops.P_NE {
+        const yes: u32 = if p == ops.P_EQ { 1 } else { 0 }
+        if alo == ahi && blo == bhi && alo == blo { return yes }
+        if ahi < blo || alo > bhi { return 1 - yes }
+    }
+    return 2
+}
+
+const Fact = struct {
+    x: u32
+    // The other side: a node, or (konst) the constant k.
+    y: u32
+    k: u64
+    konst: bool
+    predicate: u8
+}
+
+const Sccp = struct {
+    f: *ir.Func
+    // The nodes the function had when the pass began have a state.
+    limit: u32
+    state: [*]u8
+    lo: [*]i64
+    hi: [*]i64
+    bumps: [*]u8
+    reached: [*]u8
+    // Per block: bit 0 and 1 its first two edges, bit 2 all of them.
+    live: [*]u8
+    changed: bool
+    changes: u32
+    facts: [*]Fact
+    factCount: u32
+    factCap: u32
+}
+
+fn pay(s: *Sccp) -> bool {
+    const session = s.*.f.*.session
+    if session.*.fuel == 0 { return false }
+    session.*.fuel -= 1
+    s.*.changes += 1
+    return true
+}
+
+// The range of a value as step 1 knows it.
+fn get(s: *Sccp, value: u32, out: *Range) -> void {
+    const f = s.*.f
+    const id = ir.resolve(f, value)
+    const n = &f.*.nodes[id]
+    if n.*.ty != ops.T_I64 {
+        full(out)
+        return
+    }
+    if n.*.op == ops.CONST {
+        exact(out, ir.constBits(f, id))
+        return
+    }
+    if id >= s.*.limit {
+        full(out)
+        return
+    }
+    if s.*.state[id] == 0 {
+        out.*.top = true
+        out.*.lo = 0
+        out.*.hi = 0
+        return
+    }
+    between(out, s.*.lo[id], s.*.hi[id])
+}
+
+fn edgeLive(s: *Sccp, from: u32, index: u32) -> bool {
+    if s.*.reached[from] == 0 { return false }
+    const bits = s.*.live[from]
+    if bits & 4 != 0 { return true }
+    return index < 2 && bits & (@intCast(u8, 1) << @intCast(u3, index)) != 0
+}
+
+fn widthRange(out: *Range, bits: u32, signed: bool) -> void {
+    if bits >= 64 {
+        full(out)
+    } else if signed {
+        const half = @bitCast(i64, @intCast(u64, 1) << @intCast(u6, bits - 1))
+        between(out, 0 - half, half - 1)
+    } else {
+        between(out, 0, @bitCast(i64, simplify.lowMask(bits)))
+    }
+}
+
+fn inside(r: *const Range, lo: i64, hi: i64) -> bool { return !r.*.top && r.*.lo >= lo && r.*.hi <= hi }
+
+// The range of node id from its operands' (not a phi).
+fn eval(s: *Sccp, id: u32, out: *Range) -> void {
+    const f = s.*.f
+    const n = &f.*.nodes[id]
+    const op = n.*.op
+    full(out)
+    if n.*.ty != ops.T_I64 { return }
+    if op == ops.CONST {
+        exact(out, ir.constBits(f, id))
+        return
+    }
+    if op == ops.LOAD || op == ops.ALOAD || op == ops.ARMW {
+        const m = &f.*.mems[n.*.aux]
+        widthRange(out, @intCast(u32, m.*.bytes) * 8, m.*.flags & ir.M_SIGNED != 0)
+        return
+    }
+    if op == ops.FCMP {
+        between(out, 0, 1)
+        return
+    }
+    if op == ops.POPCNT {
+        between(out, 0, 64)
+        return
+    }
+    var a: Range = undefined
+    var b: Range = undefined
+    var c: Range = undefined
+    if op == ops.SELECT {
+        get(s, n.*.a, &a)
+        get(s, n.*.b, &b)
+        get(s, n.*.c, &c)
+        if a.top {
+            out.*.top = true
+            return
+        }
+        if a.lo > 0 || a.hi < 0 {
+            out.* = b
+        } else if a.lo == 0 && a.hi == 0 {
+            out.* = c
+        } else if b.top {
+            out.* = c
+        } else if c.top {
+            out.* = b
+        } else {
+            between(out, if b.lo < c.lo { b.lo } else { c.lo }, if b.hi > c.hi { b.hi } else { c.hi })
+        }
+        return
+    }
+    const info = ir.opInfo(f, op)
+    if ops.kindA(info) != ops.K_VALUE || ops.auxKind(info) != ops.AUX_NONE { return }
+    const two = ops.kindB(info) == ops.K_VALUE
+    if ops.kindC(info) != ops.K_NONE { return }
+    if op == ops.PROJ { return }
+    get(s, n.*.a, &a)
+    if two { get(s, n.*.b, &b) } else { exact(&b, 0) }
+    if a.top || b.top {
+        out.*.top = true
+        return
+    }
+    if two && (f.*.nodes[ir.resolve(f, n.*.a)].ty != ops.T_I64 || f.*.nodes[ir.resolve(f, n.*.b)].ty != ops.T_I64) { return }
+    if !two && f.*.nodes[ir.resolve(f, n.*.a)].ty != ops.T_I64 { return }
+    const ua = @bitCast(u64, a.lo)
+    const ub = @bitCast(u64, b.lo)
+    if op == ops.ICMP {
+        const d = decide(n.*.flags, a.lo, a.hi, b.lo, b.hi)
+        if d == 2 { between(out, 0, 1) } else { exact(out, @intCast(u64, d)) }
+        return
+    }
+    if isExact(&a) && isExact(&b) && simplify.foldable(op, ua, ub) {
+        exact(out, simplify.fold(op, ua, ub))
+        return
+    }
+    const bits = simplify.extensionBits(op)
+    if bits != 0 {
+        widthRange(out, bits, simplify.isSignExtension(op))
+        if inside(&a, out.*.lo, out.*.hi) { out.* = a }
+        return
+    }
+    var lo: i64 = 0
+    var hi: i64 = 0
+    if op == ops.ADD {
+        if addFits(a.lo, b.lo, &lo) && addFits(a.hi, b.hi, &hi) { between(out, lo, hi) }
+    } else if op == ops.SUB {
+        if subFits(a.lo, b.hi, &lo) && subFits(a.hi, b.lo, &hi) { between(out, lo, hi) }
+    } else if op == ops.MUL {
+        const small: i64 = 0x7FFFFFFF
+        if inside(&a, 0 - small, small) && inside(&b, 0 - small, small) {
+            const p0 = a.lo * b.lo
+            const p1 = a.lo * b.hi
+            const p2 = a.hi * b.lo
+            const p3 = a.hi * b.hi
+            lo = p0
+            hi = p0
+            if p1 < lo { lo = p1 }
+            if p2 < lo { lo = p2 }
+            if p3 < lo { lo = p3 }
+            if p1 > hi { hi = p1 }
+            if p2 > hi { hi = p2 }
+            if p3 > hi { hi = p3 }
+            between(out, lo, hi)
+        }
+    } else if op == ops.AND {
+        if a.lo >= 0 && b.lo >= 0 {
+            between(out, 0, if a.hi < b.hi { a.hi } else { b.hi })
+        } else if b.lo >= 0 {
+            between(out, 0, b.hi)
+        } else if a.lo >= 0 {
+            between(out, 0, a.hi)
+        }
+    } else if op == ops.OR || op == ops.XOR {
+        if a.lo >= 0 && b.lo >= 0 { between(out, 0, @bitCast(i64, simplify.lowMask(64 - simplify.leadingZeros(@bitCast(u64, a.hi) | @bitCast(u64, b.hi))))) }
+    } else if op == ops.SHL || op == ops.SHR || op == ops.SAR {
+        if !isExact(&b) || ub > 63 {
+            if op == ops.SHR && a.lo >= 0 { between(out, 0, a.hi) }
+            return
+        }
+        const k = @intCast(u6, ub)
+        if op == ops.SAR {
+            between(out, a.lo >> k, a.hi >> k)
+        } else if op == ops.SHR {
+            if a.lo >= 0 { between(out, a.lo >> k, a.hi >> k) } else if ub != 0 { between(out, 0, @bitCast(i64, ALL >> k)) }
+        } else {
+            lo = @bitCast(i64, @bitCast(u64, a.lo) << k)
+            hi = @bitCast(i64, @bitCast(u64, a.hi) << k)
+            if (lo >> k) == a.lo && (hi >> k) == a.hi { between(out, lo, hi) }
+        }
+    } else if op == ops.SDIV {
+        if isExact(&b) && b.lo > 0 { between(out, a.lo / b.lo, a.hi / b.lo) }
+    } else if op == ops.UDIV {
+        if a.lo >= 0 {
+            if isExact(&b) && b.lo > 0 { between(out, a.lo / b.lo, a.hi / b.lo) } else { between(out, 0, a.hi) }
+        }
+    } else if op == ops.SREM {
+        if isExact(&b) && b.lo > 0 {
+            if a.lo >= 0 { between(out, 0, if a.hi < b.lo - 1 { a.hi } else { b.lo - 1 }) } else { between(out, 1 - b.lo, b.lo - 1) }
+        }
+    } else if op == ops.UREM {
+        if isExact(&b) && b.lo > 0 {
+            between(out, 0, if a.lo >= 0 && a.hi < b.lo - 1 { a.hi } else { b.lo - 1 })
+        } else if a.lo >= 0 {
+            between(out, 0, a.hi)
+        }
+    } else if op == ops.NEG {
+        if a.lo != minI() { between(out, 0 - a.hi, 0 - a.lo) }
+    } else if op == ops.NOT {
+        between(out, @bitCast(i64, ~@bitCast(u64, a.hi)), @bitCast(i64, ~@bitCast(u64, a.lo)))
+    }
+}
+
+// The node's state grows to hold r.
+fn update(s: *Sccp, id: u32, r: *const Range) -> void {
+    if r.*.top || id >= s.*.limit { return }
+    var lo = r.*.lo
+    var hi = r.*.hi
+    if s.*.state[id] != 0 {
+        if s.*.lo[id] < lo { lo = s.*.lo[id] }
+        if s.*.hi[id] > hi { hi = s.*.hi[id] }
+        if lo == s.*.lo[id] && hi == s.*.hi[id] { return }
+        if s.*.bumps[id] >= WIDEN {
+            lo = minI()
+            hi = MAXI
+        }
+        s.*.bumps[id] += 1
+    }
+    s.*.state[id] = 1
+    s.*.lo[id] = lo
+    s.*.hi[id] = hi
+    s.*.changed = true
+}
+
+fn reach(s: *Sccp, from: u32, index: u32, bit: u8) -> void {
+    if s.*.live[from] & bit == 0 {
+        s.*.live[from] |= bit
+        s.*.changed = true
+    }
+    const to = ir.succ(s.*.f, from, index)
+    if s.*.reached[to] == 0 {
+        s.*.reached[to] = 1
+        s.*.changed = true
+    }
+}
+
+fn evalBlock(s: *Sccp, b: u32) -> void {
+    const f = s.*.f
+    var r: Range = undefined
+    var at = f.*.blocks[b].first
+    while at != NONE32 {
+        const n = &f.*.nodes[at]
+        if n.*.op == ops.PHI {
+            if n.*.ty == ops.T_I64 {
+                var any = false
+                var lo: i64 = 0
+                var hi: i64 = 0
+                var k: u32 = 0
+                while k < f.*.blocks[b].predCount {
+                    if edgeLive(s, ir.predBlock(f, b, k), ir.predIndex(f, b, k)) {
+                        get(s, ir.phiArg(f, at, k), &r)
+                        if !r.top {
+                            if !any || r.lo < lo { lo = r.lo }
+                            if !any || r.hi > hi { hi = r.hi }
+                            any = true
+                        }
+                    }
+                    k += 1
+                }
+                if any {
+                    between(&r, lo, hi)
+                    update(s, at, &r)
+                }
+            }
+        } else if n.*.ty == ops.T_I64 {
+            eval(s, at, &r)
+            update(s, at, &r)
+        }
+        at = n.*.next
+    }
+    const t = &f.*.nodes[f.*.blocks[b].last]
+    if t.*.op == ops.BR {
+        reach(s, b, 0, 1)
+    } else if t.*.op == ops.BRIF {
+        get(s, t.*.a, &r)
+        if !r.top {
+            if r.lo > 0 || r.hi < 0 {
+                reach(s, b, 0, 1)
+            } else if r.lo == 0 && r.hi == 0 {
+                reach(s, b, 1, 2)
+            } else {
+                reach(s, b, 0, 1)
+                reach(s, b, 1, 2)
+            }
+        }
+    } else if t.*.op == ops.SWITCH {
+        const count = ir.succCount(f, b)
+        var index: u32 = 0
+        while index < count {
+            reach(s, b, index, 4)
+            index += 1
+        }
+    }
+}
+
+fn bytesFor(f: *ir.Func, count: usize) -> [*]u8 { return ir.alloc(f.*.session, count + 1, 1) }
+
+fn wordsFor(f: *ir.Func, count: usize) -> [*]i64 {
+    var result: [*]i64 = undefined
+    unsafe { result = @ptrCast([*]i64, ir.alloc(f.*.session, (count + 1) * 8, 8)) }
+    return result
+}
+
+fn u32s(f: *ir.Func, count: usize) -> [*]u32 {
+    var result: [*]u32 = undefined
+    unsafe { result = @ptrCast([*]u32, ir.alloc(f.*.session, (count + 1) * 4, 4)) }
+    return result
+}
+
+fn isDivision(op: u16) -> bool { return op == ops.SDIV || op == ops.SREM || op == ops.UDIV || op == ops.UREM }
+
+// Whether a divisor in d (and a dividend in a) cannot make the
+// division trap.
+fn divisionSafe(op: u16, a: *const Range, d: *const Range) -> bool {
+    if d.*.top || (d.*.lo <= 0 && d.*.hi >= 0) { return false }
+    if op == ops.UDIV || op == ops.UREM { return true }
+    if d.*.lo > -1 || d.*.hi < -1 { return true }
+    return !a.*.top && a.*.lo > minI()
+}
+
+// Step 1. False: nothing may be concluded (the walk did not settle).
+fn propagate(s: *Sccp) -> bool {
+    const f = s.*.f
+    s.*.reached[f.*.entry] = 1
+    var rounds: u32 = 0
+    while true {
+        s.*.changed = false
+        var k: u32 = 0
+        while k < f.*.rpoCount {
+            const b = f.*.rpoOrder[k]
+            if s.*.reached[b] != 0 { evalBlock(s, b) }
+            k += 1
+        }
+        if !s.*.changed { break }
+        rounds += 1
+        if rounds > 64 { return false }
+    }
+    // A reached branch on nothing: a value read where none is made.
+    var k: u32 = 0
+    while k < f.*.rpoCount {
+        const b = f.*.rpoOrder[k]
+        if s.*.reached[b] != 0 && f.*.nodes[f.*.blocks[b].last].op == ops.BRIF && s.*.live[b] & 3 == 0 { return false }
+        k += 1
+    }
+    return true
+}
+
+fn rewrite(s: *Sccp) -> void {
+    const f = s.*.f
+    var r: Range = undefined
+    var a: Range = undefined
+    var k: u32 = 0
+    const count = f.*.rpoCount
+    while k < count {
+        const b = f.*.rpoOrder[k]
+        k += 1
+        if s.*.reached[b] == 0 { continue }
+        var at = f.*.blocks[b].first
+        while at != NONE32 {
+            const next = f.*.nodes[at].next
+            const n = &f.*.nodes[at]
+            const op = n.*.op
+            if at < s.*.limit && n.*.ty == ops.T_I64 && s.*.state[at] != 0 && op != ops.CONST {
+                between(&r, s.*.lo[at], s.*.hi[at])
+                const effects = ops.effects(ir.opInfo(f, op))
+                if isExact(&r) && (effects == 0 || (isDivision(op) && n.*.flags & ops.DIV_SAFE != 0)) && op != ops.PARAM {
+                    if pay(s) {
+                        f.*.currentSource = f.*.sources[at]
+                        const place = if op == ops.PHI { ir.firstNonPhi(f, b) } else { at }
+                        const k_node = ir.constant(f, b, place, ops.T_I64, @bitCast(u64, r.lo))
+                        ir.forward(f, at, k_node)
+                    }
+                } else if simplify.extensionBits(op) != 0 {
+                    get(s, n.*.a, &a)
+                    var bound: Range = undefined
+                    widthRange(&bound, simplify.extensionBits(op), simplify.isSignExtension(op))
+                    if inside(&a, bound.lo, bound.hi) && pay(s) { ir.forward(f, at, ir.resolve(f, n.*.a)) }
+                } else if isDivision(op) && n.*.flags & ops.DIV_SAFE == 0 {
+                    get(s, n.*.a, &a)
+                    get(s, n.*.b, &r)
+                    if divisionSafe(op, &a, &r) && pay(s) { f.*.nodes[at].flags |= ops.DIV_SAFE }
+                }
+            }
+            at = next
+        }
+        const t = f.*.blocks[b].last
+        if f.*.nodes[t].op == ops.BRIF {
+            const bits = s.*.live[b] & 3
+            if (bits == 1 || bits == 2) && pay(s) { cfg.foldBranch(f, b, if bits == 1 { 0 } else { 1 }) }
+        }
+    }
+}
+
+// --- step 2: what the branches say ---
+
+fn pushFact(s: *Sccp, x: u32, predicate: u8, y: u32, k: u64, konst: bool) -> void {
+    if s.*.factCount == s.*.factCap { return }
+    const fact = &s.*.facts[s.*.factCount]
+    fact.*.x = x
+    fact.*.y = y
+    fact.*.k = k
+    fact.*.konst = konst
+    fact.*.predicate = predicate
+    s.*.factCount += 1
+}
+
+// The facts of the edge into block b, if it has one way in from a brif.
+fn enter(s: *Sccp, b: u32) -> void {
+    const f = s.*.f
+    if f.*.blocks[b].predCount != 1 { return }
+    const from = ir.predBlock(f, b, 0)
+    const t = &f.*.nodes[f.*.blocks[from].last]
+    if t.*.op != ops.BRIF || t.*.b == t.*.c { return }
+    const truth = ir.predIndex(f, b, 0) == 0
+    const cond = ir.resolve(f, t.*.a)
+    const nc = &f.*.nodes[cond]
+    if nc.*.ty != ops.T_I64 || nc.*.op == ops.CONST { return }
+    if !truth {
+        pushFact(s, cond, ops.P_EQ, NONE32, 0, true)
+    } else if (simplify.knownZero(f, cond, 4) | 1) == ALL {
+        pushFact(s, cond, ops.P_EQ, NONE32, 1, true)
+    } else {
+        pushFact(s, cond, ops.P_NE, NONE32, 0, true)
+    }
+    if nc.*.op != ops.ICMP { return }
+    const x = ir.resolve(f, nc.*.a)
+    const y = ir.resolve(f, nc.*.b)
+    if f.*.nodes[x].ty != ops.T_I64 || f.*.nodes[y].ty != ops.T_I64 { return }
+    const p = if truth { nc.*.flags } else { simplify.inverse(nc.*.flags) }
+    if simplify.isConst(f, y) {
+        if !simplify.isConst(f, x) { pushFact(s, x, p, NONE32, ir.constBits(f, y), true) }
+    } else if simplify.isConst(f, x) {
+        pushFact(s, y, simplify.swapped(p), NONE32, ir.constBits(f, x), true)
+    } else {
+        pushFact(s, x, p, y, 0, false)
+    }
+}
+
+// The range of a value here: step 1's, cut by the facts in scope.
+fn rangeAt(s: *Sccp, value: u32, out: *Range) -> void {
+    const id = ir.resolve(s.*.f, value)
+    get(s, id, out)
+    if out.*.top { full(out) }
+    var k: u32 = 0
+    while k < s.*.factCount {
+        const fact = &s.*.facts[k]
+        k += 1
+        if fact.*.x != id || !fact.*.konst { continue }
+        const c = @bitCast(i64, fact.*.k)
+        const p = fact.*.predicate
+        var lo = out.*.lo
+        var hi = out.*.hi
+        if p == ops.P_EQ {
+            if c > lo { lo = c }
+            if c < hi { hi = c }
+        } else if p == ops.P_NE {
+            if c == lo && lo < hi { lo += 1 } else if c == hi && lo < hi { hi -= 1 }
+        } else if p == ops.P_LT {
+            if c > minI() && c - 1 < hi { hi = c - 1 }
+        } else if p == ops.P_LE {
+            if c < hi { hi = c }
+        } else if p == ops.P_GT {
+            if c < MAXI && c + 1 > lo { lo = c + 1 }
+        } else if p == ops.P_GE {
+            if c > lo { lo = c }
+        } else if p == ops.P_ULT {
+            if c > 0 {
+                if lo < 0 { lo = 0 }
+                if c - 1 < hi { hi = c - 1 }
+            }
+        } else if p == ops.P_ULE {
+            if c >= 0 {
+                if lo < 0 { lo = 0 }
+                if c < hi { hi = c }
+            }
+        } else if p == ops.P_UGT {
+            if lo >= 0 && c >= 0 && c < MAXI && c + 1 > lo { lo = c + 1 }
+        } else {
+            if lo >= 0 && c >= 0 && c > lo { lo = c }
+        }
+        // (Facts that cannot both hold: the place is never reached;
+        // nothing is concluded from it.)
+        if lo <= hi { between(out, lo, hi) }
+    }
+}
+
+// What "x p y" says of "x q y": 1 it holds, 0 it does not, 2 nothing.
+fn implied(p: u8, q: u8) -> u32 {
+    // A predicate as the set of orders it allows: 1 less, 2 equal,
+    // 4 greater; bit 3: the unsigned order.
+    var sp: u32 = 0
+    var sq: u32 = 0
+    if p == ops.P_EQ { sp = 2 } else if p == ops.P_NE { sp = 5 } else if p == ops.P_LT { sp = 1 } else if p == ops.P_LE { sp = 3 } else if p == ops.P_GT { sp = 4 } else if p == ops.P_GE { sp = 6 } else if p == ops.P_ULT { sp = 9 } else if p == ops.P_ULE { sp = 11 } else if p == ops.P_UGT { sp = 12 } else { sp = 14 }
+    if q == ops.P_EQ { sq = 2 } else if q == ops.P_NE { sq = 5 } else if q == ops.P_LT { sq = 1 } else if q == ops.P_LE { sq = 3 } else if q == ops.P_GT { sq = 4 } else if q == ops.P_GE { sq = 6 } else if q == ops.P_ULT { sq = 9 } else if q == ops.P_ULE { sq = 11 } else if q == ops.P_UGT { sq = 12 } else { sq = 14 }
+    const equality_p = p == ops.P_EQ || p == ops.P_NE
+    const equality_q = q == ops.P_EQ || q == ops.P_NE
+    if !equality_p && !equality_q && (sp & 8) != (sq & 8) {
+        return 2
+    }
+    if !equality_p && !equality_q {
+        sp = sp & 7
+        sq = sq & 7
+    } else {
+        // (Equal or not is one question in both orders; "less" in one
+        // order says only "not equal" of the other.)
+        if equality_p && !equality_q {
+            if p == ops.P_EQ { return if sq & 2 != 0 { 1 } else { 0 } }
+            return 2
+        }
+        if !equality_p && equality_q {
+            if sp & 2 != 0 { return 2 }
+            return if q == ops.P_NE { 1 } else { 0 }
+        }
+    }
+    if sp & ~sq & 7 == 0 { return 1 }
+    if sp & sq & 7 == 0 { return 0 }
+    return 2
+}
+
+fn decideCompare(s: *Sccp, id: u32) -> u32 {
+    const f = s.*.f
+    const n = &f.*.nodes[id]
+    const x = ir.resolve(f, n.*.a)
+    const y = ir.resolve(f, n.*.b)
+    if f.*.nodes[x].ty != ops.T_I64 || f.*.nodes[y].ty != ops.T_I64 { return 2 }
+    var a: Range = undefined
+    var b: Range = undefined
+    rangeAt(s, x, &a)
+    rangeAt(s, y, &b)
+    const d = decide(n.*.flags, a.lo, a.hi, b.lo, b.hi)
+    if d != 2 { return d }
+    var k = s.*.factCount
+    while k > 0 {
+        k -= 1
+        const fact = &s.*.facts[k]
+        var p: u8 = fact.*.predicate
+        if fact.*.x == x && ((fact.*.konst && simplify.isConst(f, y) && ir.constBits(f, y) == fact.*.k) || (!fact.*.konst && fact.*.y == y)) {
+            const r = implied(p, n.*.flags)
+            if r != 2 { return r }
+        } else if !fact.*.konst && fact.*.x == y && fact.*.y == x {
+            p = simplify.swapped(p)
+            const r = implied(p, n.*.flags)
+            if r != 2 { return r }
+        }
+    }
+    return 2
+}
+
+fn visitBelow(s: *Sccp, id: u32, folds: [*]u32, fold_count: *u32) -> void {
+    const f = s.*.f
+    const n = &f.*.nodes[id]
+    const op = n.*.op
+    var r: Range = undefined
+    var a: Range = undefined
+    if op == ops.ICMP {
+        const d = decideCompare(s, id)
+        if d != 2 && pay(s) {
+            f.*.currentSource = f.*.sources[id]
+            const k_node = ir.constant(f, n.*.block, id, ops.T_I64, @intCast(u64, d))
+            ir.forward(f, id, k_node)
+        }
+    } else if op == ops.BRIF {
+        if n.*.b == n.*.c || f.*.nodes[ir.resolve(f, n.*.a)].ty != ops.T_I64 { return }
+        rangeAt(s, n.*.a, &r)
+        if r.lo > 0 || r.hi < 0 {
+            folds[fold_count.*] = n.*.block * 2
+            fold_count.* += 1
+        } else if r.lo == 0 && r.hi == 0 {
+            folds[fold_count.*] = n.*.block * 2 + 1
+            fold_count.* += 1
+        }
+    } else if op == ops.SELECT {
+        if f.*.nodes[ir.resolve(f, n.*.a)].ty != ops.T_I64 { return }
+        rangeAt(s, n.*.a, &r)
+        if r.lo > 0 || r.hi < 0 {
+            if pay(s) { ir.forward(f, id, ir.resolve(f, n.*.b)) }
+        } else if r.lo == 0 && r.hi == 0 {
+            if pay(s) { ir.forward(f, id, ir.resolve(f, n.*.c)) }
+        }
+    } else if simplify.extensionBits(op) != 0 {
+        rangeAt(s, n.*.a, &a)
+        widthRange(&r, simplify.extensionBits(op), simplify.isSignExtension(op))
+        if inside(&a, r.lo, r.hi) && pay(s) { ir.forward(f, id, ir.resolve(f, n.*.a)) }
+    } else if isDivision(op) && n.*.flags & (ops.DIV_SAFE | ops.DIV_SAFE_HERE) == 0 {
+        if f.*.nodes[ir.resolve(f, n.*.a)].ty != ops.T_I64 { return }
+        rangeAt(s, n.*.a, &a)
+        rangeAt(s, n.*.b, &r)
+        if divisionSafe(op, &a, &r) && pay(s) { f.*.nodes[id].flags |= ops.DIV_SAFE_HERE }
+    }
+}
+
+fn below(s: *Sccp) -> void {
+    const f = s.*.f
+    f.*.valid = 0
+    cfg.dominators(f)
+    const count = f.*.rpoCount
+    unsafe { s.*.facts = @ptrCast([*]Fact, ir.alloc(f.*.session, @intCast(usize, FACTS) * @sizeOf(Fact), 8)) }
+    s.*.factCap = FACTS
+    s.*.factCount = 0
+    const span = @intCast(usize, f.*.blockCount) + 2
+    const child_start = u32s(f, span)
+    const children = u32s(f, span)
+    const stack = u32s(f, span * 2)
+    const marks = u32s(f, span * 2)
+    const folds = u32s(f, span)
+    var fold_count: u32 = 0
+    var k: u32 = 1
+    while k < count {
+        child_start[f.*.blocks[f.*.rpoOrder[k]].idom + 1] += 1
+        k += 1
+    }
+    var b: u32 = 0
+    var sum: u32 = 0
+    while b <= f.*.blockCount {
+        const here = child_start[b]
+        child_start[b] = sum
+        sum += here
+        b += 1
+    }
+    k = 1
+    while k < count {
+        const child = f.*.rpoOrder[k]
+        const parent = f.*.blocks[child].idom
+        children[child_start[parent + 1]] = child
+        child_start[parent + 1] += 1
+        k += 1
+    }
+    var depth: u32 = 1
+    stack[0] = f.*.entry
+    while depth > 0 {
+        depth -= 1
+        const item = stack[depth]
+        if item & 0x80000000 != 0 {
+            s.*.factCount = marks[depth]
+            continue
+        }
+        stack[depth] = 0x80000000
+        marks[depth] = s.*.factCount
+        depth += 1
+        enter(s, item)
+        if s.*.factCount != 0 {
+            var at = f.*.blocks[item].first
+            while at != NONE32 {
+                const next = f.*.nodes[at].next
+                visitBelow(s, at, folds, &fold_count)
+                at = next
+            }
+        }
+        var c = child_start[item]
+        while c < child_start[item + 1] {
+            stack[depth] = children[c]
+            depth += 1
+            c += 1
+        }
+    }
+    k = 0
+    while k < fold_count {
+        const at = folds[k] >> 1
+        if f.*.nodes[f.*.blocks[at].last].op == ops.BRIF && pay(s) { cfg.foldBranch(f, at, folds[k] & 1) }
+        k += 1
+    }
+}
+
+// --- step 3: threading ---
+
+// Whether the value v, made in block b, is read only in b and by the
+// phis of b's successors for b's own edges.
+fn staysHome(f: *ir.Func, u: *uses.Uses, b: u32, v: u32) -> bool {
+    var k: u32 = 0
+    const count = uses.count(u, v)
+    while k < count {
+        const user = uses.at(u, v, k)
+        k += 1
+        const n = &f.*.nodes[user]
+        if n.*.block == b { continue }
+        if n.*.op != ops.PHI { return false }
+        var p: u32 = 0
+        while p < f.*.blocks[n.*.block].predCount {
+            if ir.resolve(f, ir.phiArg(f, user, p)) == v && ir.predBlock(f, n.*.block, p) != b { return false }
+            p += 1
+        }
+    }
+    return true
+}
+
+// What the branch of block b does when its phi `phi` is the constant
+// `value`: 0 the true edge, 1 the false one, 2 not known.
+fn outcome(f: *ir.Func, b: u32, phi: u32, value: u64) -> u32 {
+    const t = &f.*.nodes[f.*.blocks[b].last]
+    const cond = ir.resolve(f, t.*.a)
+    if cond == phi { return if value != 0 { 0 } else { 1 } }
+    const nc = &f.*.nodes[cond]
+    if nc.*.op != ops.ICMP || nc.*.block != b { return 2 }
+    const x = ir.resolve(f, nc.*.a)
+    const y = ir.resolve(f, nc.*.b)
+    if x == phi && simplify.isConst(f, y) { return if simplify.compare(nc.*.flags, value, ir.constBits(f, y)) != 0 { 0 } else { 1 } }
+    if y == phi && simplify.isConst(f, x) { return if simplify.compare(nc.*.flags, ir.constBits(f, x), value) != 0 { 0 } else { 1 } }
+    return 2
+}
+
+// One block passed by on the edges that decide its branch. The number
+// of edges moved.
+fn threadBlock(s: *Sccp, u: *uses.Uses, b: u32) -> u32 {
+    const f = s.*.f
+    const blk = &f.*.blocks[b]
+    if blk.*.flags & (ir.B_LOOP_HEAD | ir.B_DEAD) != 0 || blk.*.rpo == NONE32 || blk.*.predCount < 2 { return 0 }
+    const t = blk.*.last
+    if f.*.nodes[t].op != ops.BRIF || f.*.nodes[t].b == f.*.nodes[t].c { return 0 }
+    const yes = f.*.nodes[t].b
+    const no = f.*.nodes[t].c
+    if yes == b || no == b { return 0 }
+    // Phis, at most one compare of this block, the branch.
+    const cond = ir.resolve(f, f.*.nodes[t].a)
+    var phi: u32 = NONE32
+    var at = blk.*.first
+    while at != t {
+        const n = &f.*.nodes[at]
+        if n.*.op == ops.PHI {
+            if !staysHome(f, u, b, at) { return 0 }
+        } else if at == cond && n.*.op == ops.ICMP {
+            if uses.count(u, at) != 1 { return 0 }
+        } else if n.*.op != ops.CONST || !staysHome(f, u, b, at) {
+            return 0
+        }
+        at = n.*.next
+    }
+    if f.*.nodes[cond].op == ops.PHI && f.*.nodes[cond].block == b {
+        phi = cond
+    } else if f.*.nodes[cond].op == ops.ICMP && f.*.nodes[cond].block == b {
+        const x = ir.resolve(f, f.*.nodes[cond].a)
+        const y = ir.resolve(f, f.*.nodes[cond].b)
+        if f.*.nodes[x].op == ops.PHI && f.*.nodes[x].block == b && simplify.isConst(f, y) { phi = x } else if f.*.nodes[y].op == ops.PHI && f.*.nodes[y].block == b && simplify.isConst(f, x) { phi = y }
+    }
+    if phi == NONE32 || f.*.nodes[phi].ty != ops.T_I64 { return 0 }
+    var moved: u32 = 0
+    var k: u32 = 0
+    while k < f.*.blocks[b].predCount {
+        const arg = ir.resolve(f, ir.phiArg(f, phi, k))
+        const from = ir.predBlock(f, b, k)
+        const index = ir.predIndex(f, b, k)
+        var way: u32 = 2
+        if simplify.isConst(f, arg) && from != b && f.*.blocks[from].rpo != NONE32 { way = outcome(f, b, phi, ir.constBits(f, arg)) }
+        // (The last edge stays: the block keeps a way in until clean
+        // takes it.)
+        if way == 2 || f.*.blocks[b].predCount < 2 || f.*.session.*.fuel == 0 {
+            k += 1
+            continue
+        }
+        const target = if way == 0 { yes } else { no }
+        // What the target's phis took from this block, as this edge
+        // brings it: a phi of this block by its operand for the edge.
+        const from_b = ir.findPred(f, target, b, way)
+        var phis: u32 = 0
+        at = f.*.blocks[target].first
+        while at != NONE32 && f.*.nodes[at].op == ops.PHI {
+            phis += 1
+            at = f.*.nodes[at].next
+        }
+        var taken: [*]u32 = undefined
+        unsafe { taken = @ptrCast([*]u32, ir.alloc(f.*.session, (@intCast(usize, phis) + 1) * 4, 4)) }
+        var j: u32 = 0
+        var fits = true
+        at = f.*.blocks[target].first
+        while j < phis {
+            var v = ir.resolve(f, ir.phiArg(f, at, from_b))
+            if f.*.nodes[v].block == b {
+                if f.*.nodes[v].op == ops.PHI {
+                    v = ir.resolve(f, ir.phiArg(f, v, k))
+                } else if f.*.nodes[v].op != ops.CONST {
+                    fits = false
+                }
+            }
+            taken[j] = v
+            j += 1
+            at = f.*.nodes[at].next
+        }
+        // (A constant of this block that the target reads: it would
+        // have to be made again; left.)
+        j = 0
+        while j < phis && fits {
+            if f.*.nodes[taken[j]].block == b { fits = false }
+            j += 1
+        }
+        if !fits {
+            k += 1
+            continue
+        }
+        const pass = pay(s)
+        const added = cfg.redirect(f, from, index, target)
+        j = 0
+        at = f.*.blocks[target].first
+        while j < phis {
+            ir.setPhiArg(f, at, added, taken[j])
+            j += 1
+            at = f.*.nodes[at].next
+        }
+        moved += 1
+        // (Edge k is gone: the next one has its number.)
+    }
+    return moved
+}
+
+fn thread(f: *ir.Func, s: *Sccp) -> void {
+    f.*.valid = 0
+    const forest = cfg.loops(f)
+    if f.*.flags & ir.F_IRREDUCIBLE != 0 { return }
+    const u = uses.build(f)
+    var moved: u32 = 0
+    const count = f.*.blockCount
+    var b: u32 = 0
+    while b < count {
+        moved += threadBlock(s, u, b)
+        b += 1
+    }
+    if moved != 0 {
+        f.*.valid = 0
+        const gone = clean.unreachable(f)
+    }
+}
+
+pub fn run(f: *ir.Func) -> u32 {
+    var state: Sccp = undefined
+    const s = &state
+    s.*.f = f
+    s.*.changes = 0
+    s.*.limit = f.*.nodeCount
+    s.*.factCount = 0
+    s.*.factCap = 0
+    const saved_source = f.*.currentSource
+    // (The order anew: what an earlier pass left may lie in memory given
+    // back since. No mark and release: the nodes made are the function's.)
+    f.*.valid = 0
+    cfg.rpo(f)
+    const nodes = @intCast(usize, f.*.nodeCount)
+    s.*.state = bytesFor(f, nodes)
+    s.*.bumps = bytesFor(f, nodes)
+    s.*.lo = wordsFor(f, nodes)
+    s.*.hi = wordsFor(f, nodes)
+    s.*.reached = bytesFor(f, @intCast(usize, f.*.blockCount))
+    s.*.live = bytesFor(f, @intCast(usize, f.*.blockCount))
+    if !propagate(s) { return 0 }
+    rewrite(s)
+    if s.*.changes != 0 {
+        ir.sweep(f)
+        f.*.valid = 0
+        const gone = clean.unreachable(f)
+    }
+    below(s)
+    if s.*.changes != 0 {
+        ir.sweep(f)
+        f.*.valid = 0
+        const gone = clean.unreachable(f)
+    }
+    thread(f, s)
+    f.*.currentSource = saved_source
+    if s.*.changes != 0 {
+        ir.sweep(f)
+        f.*.valid = 0
+    }
+    return s.*.changes
+}

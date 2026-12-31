@@ -1,7 +1,264 @@
-// dse: stores nothing reads (design 4.5).
+// dse: stores nothing can read (design 4.6).
 //
-// The foundation's form: the interface every caller compiles against,
-// doing nothing (the simplest thing that is correct). Lane 2 builds it.
+// Three rules, each inside what it can prove:
+//
+// 1. Within a block, walking back from its end: a plain store whose
+//    bytes a later plain store of the block writes again (the same
+//    base and index, a range that covers), with nothing between the
+//    two that may read them, goes. What may read: a load that is not
+//    surely apart, a memcpy (its source is a read, C5), a call, an
+//    atomic, a fence or barrier, the end of an object's life, and any
+//    node that may trap (after a trap the memory is what a handler or
+//    the crash report sees).
+//
+// 2. Within a block, walking forward: a store that writes back the
+//    value a load of the same block read from the same place the same
+//    way, with no write between that is not surely apart from it,
+//    changes nothing and goes (G14).
+//
+// 3. A local object (not a frame place, not pinned, not incoming)
+//    whose address is read by nothing but stores into it and memzeros
+//    of it, as their base: nothing ever reads its bytes, so those
+//    stores and memzeros go.
+//
+// Atomic stores are never touched (astore is not a plain store).
 const ir = @import("../ir.mlx")
+const ops = @import("../ops.mlx")
+const alias = @import("../alias.mlx")
+const uses = @import("../uses.mlx")
 
-pub fn run(f: *ir.Func) -> u32 { return 0 }
+const NONE32: u32 = 0xFFFFFFFF
+const TABLE: u32 = 16
+
+const Dse = struct {
+    f: *ir.Func
+    changes: u32
+    table: [16]u32
+    count: u32
+}
+
+fn pay(d: *Dse) -> bool {
+    const s = d.*.f.*.session
+    if s.*.fuel == 0 { return false }
+    s.*.fuel -= 1
+    d.*.changes += 1
+    return true
+}
+
+fn sameBase(f: *ir.Func, x: u32, y: u32) -> bool {
+    const nx = &f.*.nodes[x]
+    const ny = &f.*.nodes[y]
+    if ir.resolve(f, nx.*.a) != ir.resolve(f, ny.*.a) { return false }
+    if ir.resolve(f, nx.*.b) != ir.resolve(f, ny.*.b) { return false }
+    return nx.*.b == NONE32 || f.*.mems[nx.*.aux].scale == f.*.mems[ny.*.aux].scale
+}
+
+// Whether the access `later` covers every byte of `earlier`.
+fn covers(f: *ir.Func, later: u32, earlier: u32) -> bool {
+    if !sameBase(f, later, earlier) { return false }
+    const ml = &f.*.mems[f.*.nodes[later].aux]
+    const me = &f.*.mems[f.*.nodes[earlier].aux]
+    const lo_l = @intCast(i64, ml.*.disp)
+    const lo_e = @intCast(i64, me.*.disp)
+    return lo_l <= lo_e && lo_e + @intCast(i64, me.*.bytes) <= lo_l + @intCast(i64, ml.*.bytes)
+}
+
+// Whether the two accesses surely share no byte.
+fn apart(f: *ir.Func, x: u32, y: u32) -> bool {
+    if sameBase(f, x, y) {
+        const mx = &f.*.mems[f.*.nodes[x].aux]
+        const my = &f.*.mems[f.*.nodes[y].aux]
+        const lo_x = @intCast(i64, mx.*.disp)
+        const lo_y = @intCast(i64, my.*.disp)
+        return lo_x + @intCast(i64, mx.*.bytes) <= lo_y || lo_y + @intCast(i64, my.*.bytes) <= lo_x
+    }
+    return alias.apart(f, x, y)
+}
+
+fn exactly(f: *ir.Func, x: u32, y: u32) -> bool {
+    if !sameBase(f, x, y) { return false }
+    const mx = &f.*.mems[f.*.nodes[x].aux]
+    const my = &f.*.mems[f.*.nodes[y].aux]
+    return mx.*.disp == my.*.disp && mx.*.bytes == my.*.bytes
+}
+
+// Rule 1 for one block.
+fn overwritten(d: *Dse, b: u32) -> void {
+    const f = d.*.f
+    d.*.count = 0
+    var at = f.*.blocks[b].last
+    while at != NONE32 {
+        const prev = f.*.nodes[at].prev
+        const n = &f.*.nodes[at]
+        const op = n.*.op
+        if op == ops.STORE {
+            var dead = false
+            var k: u32 = 0
+            while k < d.*.count {
+                if covers(f, d.*.table[k], at) {
+                    dead = true
+                    break
+                }
+                k += 1
+            }
+            if dead && pay(d) {
+                ir.unlink(f, at)
+            } else if d.*.count < TABLE {
+                d.*.table[d.*.count] = at
+                d.*.count += 1
+            }
+        } else if op == ops.LOAD {
+            // The later stores this load may read are no reason any more.
+            var k: u32 = 0
+            var kept: u32 = 0
+            while k < d.*.count {
+                if apart(f, at, d.*.table[k]) {
+                    d.*.table[kept] = d.*.table[k]
+                    kept += 1
+                }
+                k += 1
+            }
+            d.*.count = kept
+        } else if op != ops.MEMZERO {
+            const effects = ops.effects(ir.opInfo(f, op))
+            if effects & (ops.E_READ | ops.E_ORDERED | ops.E_TRAP) != 0 { d.*.count = 0 }
+        }
+        at = prev
+    }
+}
+
+// Rule 2 for one block. The table holds loads.
+fn writtenBack(d: *Dse, b: u32) -> void {
+    const f = d.*.f
+    d.*.count = 0
+    var at = f.*.blocks[b].first
+    while at != NONE32 {
+        const next = f.*.nodes[at].next
+        const n = &f.*.nodes[at]
+        const op = n.*.op
+        if op == ops.LOAD {
+            if d.*.count == TABLE {
+                var k: u32 = 1
+                while k < TABLE {
+                    d.*.table[k - 1] = d.*.table[k]
+                    k += 1
+                }
+                d.*.count -= 1
+            }
+            d.*.table[d.*.count] = at
+            d.*.count += 1
+        } else if op == ops.STORE {
+            const value = ir.resolve(f, n.*.c)
+            var same = false
+            var k: u32 = 0
+            while k < d.*.count {
+                if d.*.table[k] == value && exactly(f, at, value) {
+                    same = true
+                    break
+                }
+                k += 1
+            }
+            if same && pay(d) {
+                ir.unlink(f, at)
+            } else {
+                // The loads this store may change are no reason any more.
+                var kept: u32 = 0
+                k = 0
+                while k < d.*.count {
+                    if apart(f, at, d.*.table[k]) {
+                        d.*.table[kept] = d.*.table[k]
+                        kept += 1
+                    }
+                    k += 1
+                }
+                d.*.count = kept
+            }
+        } else {
+            const effects = ops.effects(ir.opInfo(f, op))
+            if effects & (ops.E_WRITE | ops.E_ORDERED) != 0 { d.*.count = 0 }
+        }
+        at = next
+    }
+}
+
+// Rule 3.
+fn unread(d: *Dse) -> void {
+    const f = d.*.f
+    if f.*.objectCount == 0 { return }
+    const u = uses.build(f)
+    var bad: [*]u8 = undefined
+    unsafe { bad = ir.alloc(f.*.session, @intCast(usize, f.*.objectCount) + 1, 1) }
+    var o: u32 = 0
+    while o < f.*.objectCount {
+        if f.*.objects[o].flags & (ir.O_FRAME | ir.O_PINNED | ir.O_INCOMING) != 0 { bad[o] = 1 }
+        o += 1
+    }
+    var any = false
+    var b: u32 = 0
+    while b < f.*.blockCount {
+        if f.*.blocks[b].flags & ir.B_DEAD == 0 {
+            var at = f.*.blocks[b].first
+            while at != NONE32 {
+                const n = &f.*.nodes[at]
+                if n.*.op == ops.OADDR && bad[n.*.a] == 0 {
+                    const count = uses.count(u, at)
+                    var k: u32 = 0
+                    while k < count {
+                        const user = uses.at(u, at, k)
+                        const nu = &f.*.nodes[user]
+                        var fine = false
+                        if nu.*.op == ops.STORE {
+                            fine = ir.resolve(f, nu.*.a) == at && ir.resolve(f, nu.*.b) != at && ir.resolve(f, nu.*.c) != at
+                        } else if nu.*.op == ops.MEMZERO {
+                            fine = ir.resolve(f, nu.*.a) == at
+                        }
+                        if !fine {
+                            bad[n.*.a] = 1
+                            break
+                        }
+                        k += 1
+                    }
+                    if bad[n.*.a] == 0 && count != 0 { any = true }
+                }
+                at = n.*.next
+            }
+        }
+        b += 1
+    }
+    if !any { return }
+    b = 0
+    while b < f.*.blockCount {
+        if f.*.blocks[b].flags & ir.B_DEAD == 0 {
+            var at = f.*.blocks[b].first
+            while at != NONE32 {
+                const next = f.*.nodes[at].next
+                const n = &f.*.nodes[at]
+                if n.*.op == ops.STORE || n.*.op == ops.MEMZERO {
+                    const base = &f.*.nodes[ir.resolve(f, n.*.a)]
+                    if base.*.op == ops.OADDR && bad[base.*.a] == 0 && pay(d) { ir.unlink(f, at) }
+                }
+                at = next
+            }
+        }
+        b += 1
+    }
+}
+
+pub fn run(f: *ir.Func) -> u32 {
+    var state: Dse = undefined
+    const d = &state
+    d.*.f = f
+    d.*.changes = 0
+    d.*.count = 0
+    var b: u32 = 0
+    while b < f.*.blockCount {
+        if f.*.blocks[b].flags & ir.B_DEAD == 0 {
+            overwritten(d, b)
+            writtenBack(d, b)
+        }
+        b += 1
+    }
+    unread(d)
+    if d.*.changes != 0 { f.*.valid &= ~ir.A_USES }
+    return d.*.changes
+}
