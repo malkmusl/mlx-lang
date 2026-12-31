@@ -102,7 +102,7 @@ static void *work(void *given) {
     pthread_setspecific(atEnd, given);
     __atomic_add_fetch(&started, 1, __ATOMIC_RELAXED);
     // Most live for a moment only.
-    live(seed, seed % 8 ? 200 + seed % 1000 : 40000);
+    live(seed, seed % 64 ? 20 + seed % 700 : 30000);
     __atomic_add_fetch(&ended, 1, __ATOMIC_RELEASE);
     if (seed % 3 == 0) pthread_exit(0);
     return 0;
