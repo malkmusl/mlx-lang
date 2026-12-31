@@ -459,9 +459,15 @@ fn terminate(inst: lir.Inst) -> void {
 
 fn branchTo(block: usize) -> void { terminate(lir.branch(block)) }
 
-fn condBranch(cond: usize, yes: usize, no: usize) -> void {
+// A branch on `cond`; `expected`: what the program says of it
+// (ast.LIKELY, ast.UNLIKELY). Only a function lowered for the fast back
+// end alone carries that (inlineRefused): no other reads the flags.
+fn condBranch(cond: usize, yes: usize, no: usize) -> void { expectedBranch(cond, yes, no, 0) }
+fn expectedBranch(cond: usize, yes: usize, no: usize, expected: u8) -> void {
     if cond == lir.NONE { missingOperand(lir.Opcode.condbr) }
-    terminate(lir.condBranch(cond, yes, no))
+    var inst = lir.condBranch(cond, yes, no)
+    if inlineRefused && expected != 0 { inst.flags |= if expected == ast.LIKELY { lir.FLAG_LIKELY } else { lir.FLAG_UNLIKELY } }
+    terminate(inst)
 }
 
 // The block of C label `label`, made when first asked for.
@@ -715,6 +721,55 @@ fn storeWord(address: usize, offset: i64, word: usize, bytes: usize) -> void {
     }
 }
 
+// The bytes of `ty` (at `offset` of the 16 a value in registers takes)
+// that hold something, a bit each: a class's padding is left out.
+fn heldBytes(ty: usize, offset: i64) -> u64 {
+    const k = types.kind(ty)
+    var held: u64 = 0
+    if k == types.STRUCT || k == types.UNION {
+        var m = types.at(ty).*.members
+        while m != 0 {
+            held |= heldBytes(types.member(m).*.ty, offset + types.member(m).*.offset)
+            m = types.member(m).*.next
+        }
+        return held
+    }
+    var at = offset
+    while at < offset + types.size(ty) && at < 16 {
+        held |= @intCast(u64, 1) << @intCast(u64, at)
+        at += 1
+    }
+    return held
+}
+
+// The eightbyte `word` of a value of the class `ty` that came in
+// registers, stored at `address` + `offset`. Where the fast back end
+// lowers every function once, without the class's padding, whose bits
+// say nothing: a small class it takes apart is then its members alone
+// ({ int, bool } an i32 and a byte, not those and the three bytes behind).
+fn storeEightbyte(address: usize, offset: i64, word: usize, bytes: usize, ty: usize) -> void {
+    const all = (@intCast(u64, 1) << @intCast(u64, bytes)) - 1
+    const held = if inlineRefused { heldBytes(ty, 0) >> @intCast(u64, offset) & all } else { all }
+    if held == all || held == 0 {
+        storeWord(address, offset, word, bytes)
+        return
+    }
+    var at: usize = 0
+    while at < bytes {
+        if held >> @intCast(u64, at) & 1 == 0 {
+            at += 1
+            continue
+        }
+        var run: usize = 1
+        while at + run < bytes && held >> @intCast(u64, at + run) & 1 != 0 { run += 1 }
+        var width: usize = 4
+        while width > run { width /= 2 }
+        const part = if at > 0 { emit(lir.Opcode.shr, tU64, word, constant(tI64, @intCast(i64, at * 8)), lir.NONE) } else { word }
+        storeWidth(offsetBy(address, offset + @intCast(i64, at)), part, width)
+        at += width
+    }
+}
+
 // A float eightbyte of a struct (`bytes` 4 or 8 at `offset`) as an f64
 // value: the bits in xmm's low half.
 fn loadFloatWord(address: usize, offset: i64, bytes: usize) -> usize {
@@ -752,9 +807,12 @@ fn frameLocal(offset: i64, size: usize, alignment: i64) -> usize {
 }
 
 // The bytes a local's place in the frame takes (genstmt.assignOffsets,
-// inlinedPlace: at least a word).
+// inlinedPlace: at least a word). Where the fast back end lowers every
+// function once (fx.whole), the local's own bytes: small locals lie
+// side by side, and two places that seem to overlap stay memory.
 fn placeSize(o: usize) -> usize {
     var size = types.size(ast.obj(o).*.ty)
+    if inlineRefused && (!hasLocalInfo(o) || localFlag(o) & INLINED_PLACE == 0) { return if size < 1 { 1 } else { @intCast(usize, size) } }
     if size < 8 { size = 8 }
     return @intCast(usize, size)
 }
@@ -1553,35 +1611,45 @@ fn truth(n: usize) -> usize {
 // A branch on condition `n`: to `yes` when it holds, else to `no`. A
 // `&&`, `||` or `!` branches on its operands as they decide (no 0 or 1
 // made of them first), a conversion to bool on what it converts.
-fn branchOn(n: usize, yes: usize, no: usize) -> void {
+fn branchOn(n: usize, yes: usize, no: usize) -> void { branchExpected(n, yes, no, 0) }
+
+// branchOn with what the program expects of the condition (ast.LIKELY,
+// ast.UNLIKELY, 0: it does not say).
+fn branchExpected(n: usize, yes: usize, no: usize, said: u8) -> void {
     const node = ast.node(n)
     if node.*.token != 0 { placeToken = node.*.token }
     const k = node.*.kind
+    const own = ast.expectation(n)
+    const expected = if own != 0 { own } else { said }
     if k == ast.LOGAND || k == ast.LOGOR {
         const set = equalitySet(n, false)
         if set != lir.NONE {
             // (`x != a && x != b`: the set's test holds when x is in it.)
-            if k == ast.LOGOR { condBranch(set, yes, no) } else { condBranch(set, no, yes) }
+            if k == ast.LOGOR { expectedBranch(set, yes, no, expected) } else { expectedBranch(set, no, yes, ast.contrary(expected)) }
             return
         }
         const second = newBlock()
-        if k == ast.LOGAND { branchOn(node.*.lhs, second, no) } else { branchOn(node.*.lhs, yes, second) }
+        // (That both hold, or that neither does, says it of each; that
+        // one of them fails or holds, only of the last one asked.)
+        const both = if k == ast.LOGAND { ast.LIKELY } else { ast.UNLIKELY }
+        const first = if expected == both { expected } else { @intCast(u8, 0) }
+        if k == ast.LOGAND { branchExpected(node.*.lhs, second, no, first) } else { branchExpected(node.*.lhs, yes, second, first) }
         openBlock(second)
-        branchOn(node.*.rhs, yes, no)
+        branchExpected(node.*.rhs, yes, no, expected)
         return
     }
     if k == ast.NOT {
-        branchOn(node.*.lhs, no, yes)
+        branchExpected(node.*.lhs, no, yes, ast.contrary(expected))
         return
     }
     if k == ast.CAST && types.kind(node.*.ty) == types.BOOL {
         const from = ast.typeOf(node.*.lhs)
         if types.isScalar(from) && types.size(from) <= 8 {
-            branchOn(node.*.lhs, yes, no)
+            branchExpected(node.*.lhs, yes, no, expected)
             return
         }
     }
-    condBranch(truth(n), yes, no)
+    expectedBranch(truth(n), yes, no, expected)
 }
 
 fn cast(value: usize, from: usize, to: usize) -> usize {
@@ -2499,12 +2567,12 @@ fn call(n: usize) -> usize {
         const size = types.size(rt)
         const first = if size < 8 { size } else { 8 }
         if eightbytes == 1 {
-            if firstFloat { storeWidth(buffer, result, @intCast(usize, first)) } else { storeWord(buffer, 0, result, @intCast(usize, first)) }
+            if firstFloat { storeWidth(buffer, result, @intCast(usize, first)) } else { storeEightbyte(buffer, 0, result, @intCast(usize, first), rt) }
         } else {
             const a = emit(lir.Opcode.tuple_element, if firstFloat { tF64 } else { tI64 }, result, 0, lir.NONE)
             const b = emit(lir.Opcode.tuple_element, if secondFloat { tF64 } else { tI64 }, result, 1, lir.NONE)
-            if firstFloat { storeWidth(buffer, a, 8) } else { storeWord(buffer, 0, a, 8) }
-            if secondFloat { storeWidth(offsetBy(buffer, 8), b, @intCast(usize, size - 8)) } else { storeWord(buffer, 8, b, @intCast(usize, size - 8)) }
+            if firstFloat { storeWidth(buffer, a, 8) } else { storeEightbyte(buffer, 0, a, 8, rt) }
+            if secondFloat { storeWidth(offsetBy(buffer, 8), b, @intCast(usize, size - 8)) } else { storeEightbyte(buffer, 8, b, @intCast(usize, size - 8), rt) }
         }
         return buffer
     }
@@ -4101,7 +4169,7 @@ pub fn statement(n: usize) -> void {
         const otherwise = newBlock()
         const done = newBlock()
         const then = newBlock()
-        branchOn(node.*.cond, then, otherwise)
+        branchExpected(node.*.cond, then, otherwise, node.*.order)
         openBlock(then)
         statement(node.*.then)
         branchTo(done)
@@ -4118,18 +4186,18 @@ pub fn statement(n: usize) -> void {
             // Tested before the first run and again at the end of each
             // (the condition made twice): one branch a turn, back to the
             // body, not a jump to the test and the test's branch.
-            branchOn(node.*.cond, body, blockOf(node.*.breakLabel))
+            branchExpected(node.*.cond, body, blockOf(node.*.breakLabel), node.*.order)
             openBlock(body)
             statement(node.*.then)
             openBlock(blockOf(node.*.continueLabel))
             if node.*.inc != 0 { const stepped = expression(node.*.inc) }
-            branchOn(node.*.cond, body, blockOf(node.*.breakLabel))
+            branchExpected(node.*.cond, body, blockOf(node.*.breakLabel), node.*.order)
             openBlock(blockOf(node.*.breakLabel))
             return
         }
         openBlock(begin)
         if node.*.cond != 0 {
-            branchOn(node.*.cond, body, blockOf(node.*.breakLabel))
+            branchExpected(node.*.cond, body, blockOf(node.*.breakLabel), node.*.order)
         }
         openBlock(body)
         statement(node.*.then)
@@ -4237,7 +4305,7 @@ fn parameters(fn_obj: usize) -> void {
                     storeWidth(place, value, @intCast(usize, first))
                 } else {
                     const value = emit(lir.Opcode.param, tI64, lir.NONE, lir.NONE, lir.NONE)
-                    storeWord(place, 0, value, @intCast(usize, first))
+                    storeEightbyte(place, 0, value, @intCast(usize, first), ty)
                 }
                 if size > 8 {
                     if gen.hasFloat(ty, 8, 16, 0) {
@@ -4245,7 +4313,7 @@ fn parameters(fn_obj: usize) -> void {
                         storeWidth(offsetBy(place, 8), value, @intCast(usize, size - 8))
                     } else {
                         const value = emit(lir.Opcode.param, tI64, lir.NONE, lir.NONE, lir.NONE)
-                        storeWord(place, 8, value, @intCast(usize, size - 8))
+                        storeEightbyte(place, 8, value, @intCast(usize, size - 8), ty)
                     }
                 }
             } else {
@@ -4632,6 +4700,14 @@ fn summarizeCallees(n: usize, depth: usize) -> void {
             summarizeCallees(argument, depth)
             argument = ast.node(argument).*.next
         }
+    }
+    if k == ast.VAR && node.*.ty != 0 && types.kind(node.*.ty) == types.FUNC && fx.whole() {
+        // (Its address: often called through where it is handed to. A
+        // name no expression reads, a member pointer's, has no type.)
+        const o = ast.functionTarget(node.*.variable)
+        const d = ast.obj(o).*.definition
+        if d != 0 && takesBody(d) && fx.stateOf(d) == FX_NONE { summarizeFunction(d, depth) }
+        return
     }
     summarizeCallees(node.*.lhs, depth)
     summarizeCallees(node.*.rhs, depth)

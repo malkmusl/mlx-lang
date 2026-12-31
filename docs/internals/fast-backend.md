@@ -180,7 +180,7 @@ is made from (`driver.compileKept`), so no function is lowered or taken
 through the early passes twice; a body no caller can take any more is
 given back.
 
-`passes/inline.mlx` visits the calls by blocks, hot ones first, and
+`passes/inline.mlx` visits the calls in the order of the blocks and
 puts the body in place of the call when its size (operations by
 weight; a call counts two and its arguments) is within the site's limit:
 
@@ -192,14 +192,19 @@ weight; a call counts two and its arguments) is within the site's limit:
   namespace or a lambda's body, is taken nearly always: the call is all
   there is of it;
 - otherwise a base, more for a function declared inline and for a site
-  in a loop, and on top a bonus for each argument that is a constant or
+  in a loop, less for one that not one run of the function in four comes
+  to, and on top a bonus for each argument that is a constant or
   the address of a local the body branches on or reads through, for the
   words passed on the stack, and for a leaf.
 
 The caller grows to a bound, whatever its sites say. Arguments and
 results of any class are matched: narrow integers get the extension the
 callee expects, structs in registers their words, structs in memory an
-object of the caller, a result nothing reads is dropped.
+object of the caller, a result nothing reads is dropped. A call through
+an address that is a function's (a comparator handed down, a struct of
+functions) becomes a call of the function; when the passes behind the
+inliner find such an address, the inliner comes again for those calls
+alone, three times at most.
 `MLX_FX_DUMP=TEXT:sites` lists every site with the callee, its size, the
 limit and what was decided.
 
@@ -239,6 +244,7 @@ All are environment variables of mlx-cc; mlx4 reads `MLX_FX` and
 | `MLX_FX_CHECK=1` | the checker of the register allocation after each function |
 | `MLX_FX_INLINE_LIMIT=N` | at most N calls inlined (to find the one that breaks a program) |
 | `MLX_FX_INLINE_BASE`, `_HOT`, `_DECLARED` | the inliner's sizes for a callee: anywhere, in a loop, declared inline |
+| `MLX_FX_INLINE_RARE`, `_GROWTH` | in percent: how much of the limit a site has that is seldom come to; how much a function may grow by |
 
 With `MLX_FX=1` or `2` the switches are part of mlx-cc's codegen stamp
 (`--codegen-epoch=FILE`), so objects built with them are not taken for

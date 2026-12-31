@@ -31,6 +31,8 @@ pub const ST_SITES: usize = 0
 pub const ST_INLINED: usize = 1
 // + reason a site stayed a call.
 pub const ST_REASON: usize = 2
+// Calls through an address that was a function's: direct now.
+pub const ST_TURNED: usize = 16
 pub const STATS: usize = 20
 
 pub const R_NO_BODY: usize = 0
@@ -70,6 +72,7 @@ const CHAIN: u32 = 12
 // The limits that are not the Config's.
 const LIMIT_CAP: u32 = 140
 const BONUS_CONSTANT: u32 = 10
+const BONUS_CALLEE: u32 = 20
 const BONUS_ADDRESS: u32 = 15
 const BONUS_LEAF: u32 = 20
 const GROWTH_NODES: u32 = 1500
@@ -119,6 +122,13 @@ fn trace(f: *ir.Func, call: u32, size: u32, most: u32, why: []const u8) -> void 
 
 fn isFloat(ty: u8) -> bool { return ty == ops.T_F32 || ty == ops.T_F64 }
 
+// Whether the site is the one that names the callee: not a call that came
+// with a body (that body is in other functions too) or that was made
+// through the callee's address.
+fn once(record: *const ir.Call, sum: *const client.Summary) -> bool {
+    return sum.*.flags & client.S_ONCE != 0 && record.*.site == NONE32 && record.*.flags & ir.C_TURNED == 0
+}
+
 // The largest body the site takes. A cold site only one that is no
 // larger than the call it replaces; the one name of a function
 // (S_ONCE) nearly any, its own code is not made then.
@@ -128,12 +138,12 @@ fn limit(f: *ir.Func, call: u32, sum: *const client.Summary, src: *ir.Func) -> u
     const n = &f.*.nodes[call]
     const record = &f.*.calls[n.*.aux]
     const b = &f.*.blocks[n.*.block]
-    const cold = b.*.freq == 0 || b.*.flags & ir.B_COLD != 0 || f.*.flags & ir.F_COLD != 0 || record.*.flags & (ir.C_COLD | ir.C_NORETURN) != 0 || sum.*.flags & client.S_COLD != 0
+    const cold = b.*.freq == 0 || b.*.flags & (ir.B_COLD | ir.B_RARE) != 0 || f.*.flags & ir.F_COLD != 0 || record.*.flags & (ir.C_COLD | ir.C_NORETURN) != 0 || sum.*.flags & client.S_COLD != 0
     if cold {
         const own = summary.callWeight(f, call)
         return if own < c.*.inlineBase && c.*.inlineBase <= LIMIT_CAP { own } else { c.*.inlineBase }
     }
-    if sum.*.flags & client.S_ONCE != 0 { return summary.KEEP_SIZE }
+    if once(record, sum) { return summary.KEEP_SIZE }
     var most: u32 = if sum.*.flags & client.S_DECLARED_INLINE != 0 { c.*.inlineDeclared } else { c.*.inlineHot }
     // (Arguments through memory: written, read and copied by the call,
     // often nothing at all in the caller.)
@@ -162,7 +172,7 @@ fn limit(f: *ir.Func, call: u32, sum: *const client.Summary, src: *ir.Func) -> u
             if (param.*.flags == 2) == float_class && param.*.a == number {
                 const use = sum.*.paramUses[p]
                 if arg.*.op == ops.CONST && use & (client.P_BRANCH | client.P_CALLEE) != 0 { most += BONUS_CONSTANT }
-                if arg.*.op == ops.GADDR && use & client.P_CALLEE != 0 { most += BONUS_CONSTANT }
+                if arg.*.op == ops.GADDR && use & client.P_CALLEE != 0 { most += BONUS_CALLEE }
                 if arg.*.op == ops.OADDR && use == client.P_ADDRESS { most += BONUS_ADDRESS }
             }
             p += 1
@@ -170,7 +180,7 @@ fn limit(f: *ir.Func, call: u32, sum: *const client.Summary, src: *ir.Func) -> u
         k += 1
     }
     if sum.*.flags & client.S_LEAF != 0 && sum.*.flags & client.S_LOOP_FREE != 0 { most += BONUS_LEAF }
-    if b.*.depth >= 1 { most += most / 2 }
+    if b.*.depth >= 1 { most += most / 2 } else if b.*.freq < f.*.blocks[f.*.entry].freq / 4 { most = most * c.*.inlineRare / 100 }
     if most > LIMIT_CAP { most = LIMIT_CAP }
     if most < c.*.inlineBase { most = c.*.inlineBase }
     return most
@@ -260,12 +270,15 @@ const Sites = struct {
     capacity: u32
     readers: [*]u32
     readerCap: u32
+    // Calls made direct on the way.
+    turned: u32
 }
 
 fn initSites(r: *Sites, f: *ir.Func) -> void {
     const s = f.*.session
     r.*.f = f
     r.*.count = 0
+    r.*.turned = 0
     r.*.capacity = 64
     r.*.readerCap = f.*.nodeCount + 64
     unsafe {
@@ -285,9 +298,50 @@ fn whole(r: *Sites, value: u32) -> void {
     if r.*.f.*.nodes[v].op == ops.CALL && r.*.f.*.nodes[v].ty == ops.T_TUPLE { r.*.readers[v] = WHOLE }
 }
 
+// The call `id` through an address that is a function's: a call of that
+// function (a comparator, a class of sizes handed down as a pointer).
+// Not where the LIR is written back: the callee would need a symbol of it.
+fn direct(f: *ir.Func, id: u32) -> bool {
+    const s = f.*.session
+    const n = &f.*.nodes[id]
+    if n.*.a == NONE32 || s.*.config.backend != client.BACKEND_X86 { return false }
+    const from = &f.*.nodes[ir.resolve(f, n.*.a)]
+    if from.*.op != ops.GADDR || from.*.b != 0 { return false }
+    const record = &f.*.calls[n.*.aux]
+    var sym = from.*.a
+    if f.*.syms[sym].kind != ir.SYM_FUNC {
+        var target: client.FunctionRef = undefined
+        if !s.*.client.function(s.*.client.context, f.*.syms[sym].client, &target) { return false }
+        sym = ir.funcSym(f, target.name, @intCast(u32, target.length), target.client)
+    }
+    record.*.sym = sym
+    record.*.flags |= ir.C_TURNED
+    n.*.a = NONE32
+    count(s, ST_TURNED)
+    return true
+}
+
+// Whether a call of the function became direct since the inliner was
+// here, or goes through an address known now.
+fn opened(f: *ir.Func) -> bool {
+    var at: u32 = 0
+    while at < f.*.nodeCount {
+        const n = &f.*.nodes[at]
+        if n.*.op == ops.CALL && n.*.block != NONE32 {
+            if n.*.a == NONE32 {
+                if f.*.calls[n.*.aux].flags & ir.C_SEEN == 0 { return true }
+            } else if f.*.nodes[ir.resolve(f, n.*.a)].op == ops.GADDR {
+                return true
+            }
+        }
+        at += 1
+    }
+    return false
+}
+
 // The linked node `id` noted: a direct call is a site, a `proj` a reader
-// of its call.
-fn note(r: *Sites, id: u32) -> void {
+// of its call. With `fresh` only a call no visit has seen is one.
+fn note(r: *Sites, id: u32, fresh: bool) -> void {
     const f = r.*.f
     const s = f.*.session
     if f.*.nodeCount > r.*.readerCap {
@@ -303,7 +357,13 @@ fn note(r: *Sites, id: u32) -> void {
     const n = &f.*.nodes[id]
     const op = n.*.op
     if op == ops.CALL {
-        if f.*.calls[n.*.aux].sym != NONE32 {
+        var site = !fresh || f.*.calls[n.*.aux].flags & ir.C_SEEN == 0
+        if f.*.calls[n.*.aux].sym == NONE32 {
+            site = direct(f, id)
+            if site { r.*.turned += 1 }
+        }
+        if site {
+            f.*.calls[n.*.aux].flags |= ir.C_SEEN
             if r.*.count == r.*.capacity {
                 unsafe { r.*.sites = @ptrCast([*]u32, ir.grow(s, @ptrCast([*]u8, r.*.sites), @intCast(usize, r.*.capacity) * 4, @intCast(usize, r.*.capacity) * 8, 4)) }
                 r.*.capacity *= 2
@@ -531,6 +591,7 @@ pub fn inlineAt(f: *ir.Func, call: u32, body: *const client.Summary, r: *Sites) 
         const blk = &f.*.blocks[nb]
         blk.*.freq = @intCast(u32, (@intCast(u64, blk.*.freq) * @intCast(u64, site_freq) / 1024) & 0xFFFFFFF)
         if blk.*.freq == 0 { blk.*.flags |= ir.B_COLD }
+        blk.*.flags |= site_flags & ir.B_RARE
         const depth = @intCast(u32, blk.*.depth) + @intCast(u32, site_depth)
         blk.*.depth = if depth > 255 { 255 } else { @intCast(u8, depth) }
         nb += 1
@@ -704,7 +765,7 @@ fn judge(f: *ir.Func, call: u32, sites: *Sites, sum: *client.Summary, room: u32,
     if f.*.nodes[call].ty == ops.T_TUPLE && sites.*.readers[call] == WHOLE { return R_RESULT }
     most.* = limit(f, call, sum, src)
     if sum.*.size > most.* { return if most.* <= s.*.config.inlineBase { R_COLD } else { R_SIZE } }
-    if sum.*.flags & (client.S_ALWAYS | client.S_ONCE) == 0 && sum.*.size > room && sum.*.size > s.*.config.inlineBase { return R_GROWTH }
+    if sum.*.flags & client.S_ALWAYS == 0 && !once(record, sum) && sum.*.size > room && sum.*.size > s.*.config.inlineBase { return R_GROWTH }
     if f.*.nodeCount + src.*.nodeCount + 64 > s.*.config.maxNodes { return R_GROWTH }
     if s.*.config.backend == client.BACKEND_LIR {
         const places = placesOf(src)
@@ -715,13 +776,18 @@ fn judge(f: *ir.Func, call: u32, sites: *Sites, sum: *client.Summary, room: u32,
 }
 
 // The calls of f whose callee has a body worth it, replaced. The number
-// inlined.
+// inlined. The second time (the driver comes again when the passes had
+// something to do behind the first) only the calls that became direct
+// since, with what comes with their bodies.
 pub fn run(f: *ir.Func) -> u32 {
     const s = f.*.session
     // (Into a function marked F_NOINLINE too: it is only not to go
     // elsewhere. One that reads its own frame is never here: import_lir
     // refuses lir.Opcode.frame_address, asm with operands is not in the
     // LIR.)
+    const again = f.*.flags & ir.F_VISITED != 0
+    if again && !opened(f) { return 0 }
+    f.*.flags |= ir.F_VISITED
     const m = ir.mark(s)
     // (Whatever an analysis before left in room given back since.)
     f.*.valid = 0
@@ -734,12 +800,14 @@ pub fn run(f: *ir.Func) -> u32 {
     while r < f.*.rpoCount {
         var at = f.*.blocks[f.*.rpoOrder[r]].first
         while at != NONE32 {
-            note(sites, at)
+            note(sites, at, again)
             at = f.*.nodes[at].next
         }
         r += 1
     }
     if sites.*.count == 0 {
+        // (No call was made direct: nothing of the function was made
+        // behind the mark.)
         ir.release(s, m)
         f.*.valid = 0
         return 0
@@ -747,7 +815,8 @@ pub fn run(f: *ir.Func) -> u32 {
     const first_entry = f.*.entry
     f.*.frame = summary.frameOf(f)
     const start_size = summary.size(f)
-    const room = if start_size > GROWTH_NODES { start_size } else { GROWTH_NODES }
+    const share = @intCast(u32, @intCast(u64, start_size) * @intCast(u64, s.*.config.inlineGrowth) / 100)
+    const room = if share > GROWTH_NODES { share } else { GROWTH_NODES }
     const traced = tracing(f)
     var grown: u32 = 0
     var brought: u64 = 0
@@ -782,14 +851,15 @@ pub fn run(f: *ir.Func) -> u32 {
         // The body's own calls: sites of this run too.
         var id = first_node
         while id < f.*.nodeCount {
-            if f.*.nodes[id].block != NONE32 { note(sites, id) }
+            if f.*.nodes[id].block != NONE32 { note(sites, id, false) }
             id += 1
         }
     }
     // (Nothing of the function was made in the room behind the mark
-    // unless something was inlined.)
+    // unless something was inlined or a call made direct, which may need
+    // a symbol.)
     if inlined == 0 {
-        ir.release(s, m)
+        if sites.*.turned == 0 { ir.release(s, m) }
         f.*.valid = 0
         return 0
     }
