@@ -115,6 +115,34 @@ static void both(struct shared *s, int processes) {
     pthread_rwlock_unlock(&s->lock);
 }
 
+// --- a read-write lock's sleepers: a writer behind two readers, of which one
+// goes first, and two readers behind the writer.
+static pthread_rwlock_t line = PTHREAD_RWLOCK_INITIALIZER; static int in_line;
+static void *in_the_line(void *writes) {
+    if (writes ? pthread_rwlock_wrlock(&line) : pthread_rwlock_rdlock(&line)) bad("a sleeper's lock", !!writes, 0);
+    if (writes) in_line++; else if (in_line % 2 == 0) bad("a reader before the writer", in_line, 0);
+    usleep(20000); pthread_rwlock_unlock(&line);
+    return 0;
+}
+static void lines(void) {
+    for (int i = 0; i < 6; i++) {
+        pthread_t t[3];
+        pthread_rwlock_rdlock(&line); pthread_rwlock_rdlock(&line);
+        pthread_create(&t[0], 0, in_the_line, &line); usleep(20000);
+        pthread_rwlock_unlock(&line); usleep(i * 1000); pthread_rwlock_unlock(&line);
+        pthread_join(t[0], 0);
+        pthread_rwlock_wrlock(&line);
+        for (int j = 1; j < 3; j++) pthread_create(&t[j], 0, in_the_line, 0);
+        usleep(20000); in_line = i * 2 + 1;
+        pthread_rwlock_unlock(&line);
+        for (int j = 1; j < 3; j++) pthread_join(t[j], 0);
+        in_line++;
+    }
+    // No wait ends by the processor's time.
+    struct timespec at = { 0, 0 };
+    if (pthread_mutex_clocklock(&(pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER, CLOCK_PROCESS_CPUTIME_ID, &at) != EINVAL) bad("pthread_mutex_clocklock by the processor's time", 0, 0);
+}
+
 // --- everybody waits, one wakes them all.
 static pthread_mutex_t gate_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t gate = PTHREAD_COND_INITIALIZER, arrived = PTHREAD_COND_INITIALIZER;
@@ -316,6 +344,7 @@ int main(void) {
         if (serials != 60000 || taken != 60000 || value) bad("a barrier's rounds, or numbers through a semaphore", serials, taken);
     }
     forks();
+    lines();
 
     for (int i = 0; i < 100; i++) if (pthread_key_create(&keys[i], i == 3 ? destroy : 0)) bad("pthread_key_create", i, 0);
     for (intptr_t i = 0; i < GATE; i++) pthread_create(&t[i], 0, keyed, (void *)(i + 1));
