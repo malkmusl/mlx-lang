@@ -76,7 +76,10 @@
 #      the window's two buffers by our driver, on a card that takes its
 #      time (so that two frames go to it in one submit), fetched ahead of
 #      the window's draw and waited for by it; and with a submit lost
-#      while frames are fetched.
+#      while frames are fetched. And a page that a wheel turns while the
+#      card is lost, and that rests when it is tried again ten seconds
+#      later: its layers are made anew each time, and it is where the wheel
+#      left it, every step counted (lavapipe, offered as our own).
 # What it does not show: the real card. The host's card is a model of it.
 #
 # The program names its libraries by absolute paths; the test library takes
@@ -425,6 +428,59 @@ else
     fi
     if window lost "submit 40 lost while the window's frames are fetched" MLX_VULKAN_CARD_SLOW=4000 MLX_VULKAN_CARD_LOSE=40; then
         good "$said: $(grep -aq "this submit is lost" "$work/lost.log" && echo "the page goes on, every frame's change is seen" || echo "not reached")"
+    fi
+    # scrolled N: 150 steps of 24 pixels, the N-th submit lost: the rows of
+    # projects/voyager/tests/threadscroll.html in the window, each of its own
+    # colour, are those from 3600 on, after the wheel and once the card was
+    # tried again.
+    scrolled() {
+        local n=$1 name=scrolled$1 host status=0 shot said lost again
+        mkdir -p "$work/$name-runtime"
+        chmod 700 "$work/$name-runtime"
+        printf 'title ts:0:0:3600\nwait 1500\nshot %s\nwait 13000\nshot %s\nclose\n' "$work/$name-1.ppm" "$work/$name-2.ppm" > "$work/$name.script"
+        XDG_RUNTIME_DIR=$work/$name-runtime "$work/test-host" "$name" "$work/us.xkb" "$work/$name.script" 1000x700 > "$work/$name-host.log" 2>&1 &
+        host=$!
+        for _ in $(seq 1 50); do [[ -S "$work/$name-runtime/$name" ]] && break; sleep 0.1; done
+        in_place env -i HOME="$work/home" FONTCONFIG_FILE="$work/fonts.conf" XDG_CONFIG_HOME="$work/config" XDG_RUNTIME_DIR="$work/$name-runtime" WAYLAND_DISPLAY="$name" MLX_VULKAN_CARD=borrowed MLX_VULKAN_CARD_BORROW="$lavapipe" VK_DRIVER_FILES="$manifest" MLX_VULKAN_CARD_LOSE="$n" MLX_COMPOSITING=gpu MLX_COMPOSITOR_TRIAL=0 VOYAGER_TRACE=1 MLX_TRACE_COMPOSITOR=1 MLX_TEST_WHEEL=4000,150,8,24,400,300 \
+            timeout 120 nice -n 5 "$voyager" "file://$repo_root/projects/voyager/tests/threadscroll.html?rest=1" > /dev/null 2> "$work/$name.log" || status=$?
+        wait "$host" || status=host
+        lost=$(grep -ac "this submit is lost" "$work/$name.log")
+        again=$(grep -ac "^compositor on the GPU: Vulkan" "$work/$name.log")
+        said=$(for shot in "$work/$name-1.ppm" "$work/$name-2.ppm"; do
+            python3 -I - "$shot" << 'PY'
+import colorsys, sys
+try:
+    data = open(sys.argv[1], "rb").read()
+except OSError:
+    print("no picture")
+    sys.exit()
+width, height = (int(part) for part in data.split(maxsplit=3)[1:3])
+pixels = data[-width * height * 3:]
+wrong = checked = 0
+for line in range(40, height, 4):
+    # (The page begins under the toolbar's 40 lines.)
+    place = line - 40 + 3600
+    if place % 96 < 2 or place % 96 > 93:
+        continue
+    row = place // 96
+    wanted = [round(255 * part) for part in colorsys.hls_to_rgb(row * 37 % 360 / 360, (45 + row % 3 * 10) / 100, 0.7)]
+    at = (line * width + 700) * 3
+    checked += 1
+    wrong += max(abs(a - b) for a, b in zip(wanted, pixels[at:at + 3])) > 3
+print("right" if checked and not wrong else "%d of %d places wrong" % (wrong, checked))
+PY
+        done | paste -sd ,)
+        if [[ $status == 0 && $said == right,right && $lost -eq 1 && $again -ge 2 ]]; then
+            good "a wheel over a page, submit $n lost meanwhile: it is where the wheel left it, and after the card was tried again"
+        elif [[ $status == 0 && $said == right,right && $lost -eq 0 ]]; then
+            good "a wheel over a page, submit $n lost: not reached"
+        else
+            bad "a wheel over a page, submit $n lost ($lost times): exit $status, the page after the wheel and after the card was tried again (begun $again times): $said"
+        fi
+    }
+    if [[ -n "$lavapipe" ]]; then
+        scrolled 60
+        scrolled 100
     fi
 fi
 echo "check_voyager_driver.sh: $passed passed, $failed failed"
