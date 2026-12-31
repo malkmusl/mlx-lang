@@ -35,6 +35,10 @@
 // values (`loadOfEither`; of floats only where Config.floatChoice says
 // that the back end can choose between the sides of a compare).
 //
+// Two phis of one block that hold the same value on every way in are one
+// (`alike`), a counter and its copy that goes round beside it included:
+// taken for the same, everything they are made of is the same again.
+//
 // Never numbered: atomics, calls, anything ordered. A fence, a barrier
 // and a load with an ordering above relaxed are writers of every class
 // (C13), so nothing is numbered across them. Lifetime marks write the
@@ -48,6 +52,10 @@ const NONE32: u32 = 0xFFFFFFFF
 const SLOTS: u32 = 16
 const OTHER: u32 = 15
 const LOOK: u32 = 8
+// Phis of a block compared with each other, and pairs of values one
+// comparison may come to.
+const PHIS: u32 = 40
+const PAIRS: u32 = 12
 const MARKER: u32 = 0x80000000
 
 // A table entry: the node that stands for a key; for a load or a store
@@ -80,6 +88,9 @@ const Gvn = struct {
     writes: [*]u16
     nodeLimit: u32
     current: [SLOTS]u32
+    // The pairs of values the comparison in hand takes for the same.
+    pairs: [PAIRS * 2]u32
+    pairCount: u32
     changes: u32
 }
 
@@ -331,7 +342,8 @@ fn pay(g: *Gvn) -> bool {
 
 // The bytes a load with this address and width would read here, when
 // they are known: a load of them is made in front of `id` and numbered;
-// NONE32 (and nothing left of it): they are not.
+// it stays where it reads a frame object's own bytes, which may always
+// be read. NONE32 (and nothing left of it): neither.
 fn valueAt(g: *Gvn, id: u32, address: u32, disp: i64) -> u32 {
     const f = g.*.f
     var base = address
@@ -353,6 +365,8 @@ fn valueAt(g: *Gvn, id: u32, address: u32, disp: i64) -> u32 {
     const mark = g.*.entryCount
     visitLoad(g, load, false)
     if f.*.nodes[load].op == ops.FWD { return ir.resolve(f, load) }
+    var place: alias.Place = undefined
+    if alias.placeOf(f, load, false, &place) && alias.inside(f, &place) { return load }
     undo(g, mark)
     ir.unlink(f, load)
     return NONE32
@@ -370,7 +384,8 @@ pub fn choosesSide(f: *ir.Func, cond: u32, a: u32, b: u32) -> bool {
 
 // load (select c, p, q), where the bytes at p and at q are both known
 // here (std::max returns one of its two arguments' addresses after it
-// has read both): the select takes the values. True: done.
+// has read both) or lie in a frame object (which comes apart once
+// nothing chooses its address): the select takes the values. True: done.
 fn loadOfEither(g: *Gvn, id: u32) -> bool {
     const f = g.*.f
     if f.*.nodes[id].b != NONE32 { return false }
@@ -403,6 +418,15 @@ fn loadOfEither(g: *Gvn, id: u32) -> bool {
     return true
 }
 
+// The operation that extends a value as a load of `bytes` bytes does (0:
+// there is none).
+pub fn extension(bytes: u8, signed: bool) -> u16 {
+    if bytes == 1 { return if signed { ops.SEXT8 } else { ops.ZEXT8 } }
+    if bytes == 2 { return if signed { ops.SEXT16 } else { ops.ZEXT16 } }
+    if bytes == 4 { return if signed { ops.SEXT32 } else { ops.ZEXT32 } }
+    return 0
+}
+
 fn visitLoad(g: *Gvn, id: u32, either: bool) -> void {
     const f = g.*.f
     const n = &f.*.nodes[id]
@@ -418,10 +442,18 @@ fn visitLoad(g: *Gvn, id: u32, either: bool) -> void {
         const other = &f.*.nodes[e.*.node]
         if alias.classOf(f, e.*.node) != cls { continue }
         if other.*.op == ops.LOAD {
-            // The same bytes read the same way.
-            if other.*.ty != n.*.ty || (f.*.mems[other.*.aux].flags ^ m.*.flags) & ir.M_SIGNED != 0 { continue }
+            // The same bytes read the same way, or with the other sign:
+            // that is the first load extended again.
+            if other.*.ty != n.*.ty { continue }
+            const signs = (f.*.mems[other.*.aux].flags ^ m.*.flags) & ir.M_SIGNED != 0
+            if signs && (n.*.ty != ops.T_I64 || (m.*.bytes < 8 && extension(m.*.bytes, m.*.flags & ir.M_SIGNED != 0) == 0)) { continue }
             if !pay(g) { return }
-            ir.forward(f, id, e.*.node)
+            var same = e.*.node
+            if signs && m.*.bytes < 8 {
+                f.*.currentSource = f.*.sources[id]
+                same = ir.add(f, f.*.nodes[id].block, id, extension(m.*.bytes, m.*.flags & ir.M_SIGNED != 0), ops.T_I64, same, NONE32, NONE32)
+            }
+            ir.forward(f, id, same)
             return
         }
         // A store: its value, as this load would have read it back.
@@ -429,9 +461,8 @@ fn visitLoad(g: *Gvn, id: u32, either: bool) -> void {
         const vt = f.*.nodes[value].ty
         if vt != n.*.ty { continue }
         if vt == ops.T_I64 && m.*.bytes < 8 {
-            var op: u16 = 0
-            const signed = m.*.flags & ir.M_SIGNED != 0
-            if m.*.bytes == 1 { op = if signed { ops.SEXT8 } else { ops.ZEXT8 } } else if m.*.bytes == 2 { op = if signed { ops.SEXT16 } else { ops.ZEXT16 } } else if m.*.bytes == 4 { op = if signed { ops.SEXT32 } else { ops.ZEXT32 } } else { continue }
+            const op = extension(m.*.bytes, m.*.flags & ir.M_SIGNED != 0)
+            if op == 0 { continue }
             if !pay(g) { return }
             f.*.currentSource = f.*.sources[id]
             const extended = ir.add(f, f.*.nodes[id].block, id, op, ops.T_I64, value, NONE32, NONE32)
@@ -503,6 +534,86 @@ fn visit(g: *Gvn, id: u32) -> void {
         return
     }
     insert(g, hash, id, id, NONE32)
+}
+
+// x and y must be the same value for the comparison to hold: they are,
+// are taken to be already, or are one more pair to prove.
+fn pairUp(g: *Gvn, was_x: u32, was_y: u32) -> bool {
+    if was_x == was_y { return true }
+    if was_x == NONE32 || was_y == NONE32 { return false }
+    const x = ir.resolve(g.*.f, was_x)
+    const y = ir.resolve(g.*.f, was_y)
+    if x == y { return true }
+    if g.*.f.*.nodes[x].op != g.*.f.*.nodes[y].op { return false }
+    var k: u32 = 0
+    while k < g.*.pairCount {
+        if g.*.pairs[k * 2] == x && g.*.pairs[k * 2 + 1] == y { return true }
+        k += 1
+    }
+    if k == PAIRS { return false }
+    g.*.pairs[k * 2] = x
+    g.*.pairs[k * 2 + 1] = y
+    g.*.pairCount = k + 1
+    return true
+}
+
+// Whether two phis of one block always hold the same value. Every pair
+// taken for the same is made by the same operation of pairs that are,
+// or is two phis of one block with such pairs on every way: then no
+// step of a run can be the first to part them.
+fn alike(g: *Gvn, x: u32, y: u32) -> bool {
+    const f = g.*.f
+    g.*.pairCount = 0
+    if !pairUp(g, x, y) { return false }
+    var at: u32 = 0
+    while at < g.*.pairCount {
+        const p = g.*.pairs[at * 2]
+        const q = g.*.pairs[at * 2 + 1]
+        at += 1
+        const np = &f.*.nodes[p]
+        const nq = &f.*.nodes[q]
+        if np.*.ty != nq.*.ty || np.*.flags != nq.*.flags { return false }
+        if np.*.op == ops.PHI {
+            if np.*.block != nq.*.block { return false }
+            var k: u32 = 0
+            while k < f.*.blocks[np.*.block].predCount {
+                if !pairUp(g, ir.phiArg(f, p, k), ir.phiArg(f, q, k)) { return false }
+                k += 1
+            }
+            continue
+        }
+        if !isPure(f, p) { return false }
+        const info = ir.opInfo(f, np.*.op)
+        const ka = ops.kindA(info)
+        const kb = ops.kindB(info)
+        const kc = ops.kindC(info)
+        if !(if ka == ops.K_VALUE || ka == ops.K_VALUE_OPT { pairUp(g, np.*.a, nq.*.a) } else { np.*.a == nq.*.a }) { return false }
+        if !(if kb == ops.K_VALUE || kb == ops.K_VALUE_OPT { pairUp(g, np.*.b, nq.*.b) } else { np.*.b == nq.*.b }) { return false }
+        if !(if kc == ops.K_VALUE || kc == ops.K_VALUE_OPT { pairUp(g, np.*.c, nq.*.c) } else { np.*.c == nq.*.c }) { return false }
+    }
+    return true
+}
+
+// The phis of block b that are one.
+fn mergePhis(g: *Gvn, b: u32) -> void {
+    const f = g.*.f
+    var x = f.*.blocks[b].first
+    var i: u32 = 0
+    while x != NONE32 && f.*.nodes[x].op == ops.PHI && i < PHIS {
+        var y = f.*.nodes[x].next
+        var j = i + 1
+        while y != NONE32 && f.*.nodes[y].op == ops.PHI && j < PHIS {
+            const next = f.*.nodes[y].next
+            if alike(g, x, y) {
+                if !pay(g) { return }
+                ir.forward(f, y, x)
+            }
+            y = next
+            j += 1
+        }
+        x = f.*.nodes[x].next
+        i += 1
+    }
 }
 
 pub fn run(f: *ir.Func) -> u32 {
@@ -585,6 +696,7 @@ pub fn run(f: *ir.Func) -> u32 {
             g.*.current[slot] = g.*.starts[item * SLOTS + slot]
             slot += 1
         }
+        mergePhis(g, item)
         var at = f.*.blocks[item].first
         while at != NONE32 {
             const next = f.*.nodes[at].next
