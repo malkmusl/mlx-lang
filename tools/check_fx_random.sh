@@ -10,14 +10,16 @@
 # the old way's and the other the new one's (the calls between them are
 # the ABI). Then as many programs of small functions on edge values
 # (tools/fx/random_arith.py: constants at the edges, narrow types,
-# comparisons compared, divisions by constants, small loops). Where a g++
-# is installed its -O0 is the reference too; it only compares, nothing is
-# built with it.
+# comparisons compared, divisions by constants, small loops) and as many
+# of small functions on memory (tools/fx/random_memory.py: pointers that
+# meet at any offset, accesses over each other, copies, whole structs,
+# locals whose address leaves in one branch). Where a g++ is installed its
+# -O0 is the reference too; it only compares, nothing is built with it.
 #
 #   tools/check_fx_random.sh [COUNT] [FIRST_SEED] [SIZE]    (40, 1, 1.0)
 #
 # A program that differs is named by its seed: tools/fx/random_program.py
-# SEED SIZE (random_arith.py SEED) writes it again.
+# SEED SIZE (random_arith.py SEED, random_memory.py SEED) writes it again.
 set -euo pipefail
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
@@ -86,19 +88,20 @@ done
 echo "ok   $done_count random programs from seed $first, size $size: the same from ${gxx:+g++ -O0, }MLX_FX=0, 1, 2 and from halves of both ($left left out)"
 
 source=p.c
-kind="random_arith.py"
-for ((seed = first; seed < first + count; seed++)); do
-    python3 tools/fx/random_arith.py "$seed" > "$work/p.c"
-    reference=old
-    if [[ -n $gxx ]]; then
-        "$gxx" -x c -O0 -w -fwrapv -ffp-contract=off -o "$work/reference" "$work/p.c" 2> "$work/err" || fail "seed $seed ($kind) is no C to g++: $(head -3 "$work/err")"
-        run "$work/reference" g++
-        reference=g++
-    fi
-    build 0 lir "$work/old"
-    run "$work/old" old
-    [[ $reference == old ]] || same old "the old way"
-    every_way
+for kind in random_arith.py random_memory.py; do
+    for ((seed = first; seed < first + count; seed++)); do
+        python3 "tools/fx/$kind" "$seed" > "$work/p.c"
+        reference=old
+        if [[ -n $gxx ]]; then
+            "$gxx" -x c -O0 -w -fwrapv -fno-strict-aliasing -ffp-contract=off -o "$work/reference" "$work/p.c" 2> "$work/err" || fail "seed $seed ($kind) is no C to g++: $(head -3 "$work/err")"
+            run "$work/reference" g++
+            reference=g++
+        fi
+        build 0 lir "$work/old"
+        run "$work/old" old
+        [[ $reference == old ]] || same old "the old way"
+        every_way
+    done
+    echo "ok   $count programs of $kind from seed $first: the same in every way"
 done
-echo "ok   $count programs of 60 small functions on edge values from seed $first: the same in every way"
 echo "check_fx_random: all passed"
