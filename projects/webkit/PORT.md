@@ -880,7 +880,8 @@ and says how many steps it has sent:
   before it are the page's (`settleWheels`: the input thread is done with
   them, the scrolling thread too, what they still ask of the main thread is
   done by turns of its loop, then `MlxLayerTreeHost::takeOverScrolls`); a
-  tenth of a second at most, and only where a step was sent;
+  tenth of a second and six turns at most, what the page itself computes in
+  those turns not counted, and only where a step was sent;
 - a step sent after a press that the main thread has not come to scrolls at
   once all the same, and where the page and every box in it were scrolled
   to is noted before it (`scrollPastPresses`,
@@ -901,6 +902,27 @@ the window's module to calling nothing of the engine's;
 tools/check_voyager.sh, part 30, holds a script of six seconds beside a
 window that answers; tools/check_voyager_window.sh plays the threads
 hard (MLX_THREAD_CHECK=1).
+
+**What it came to.** Real wheel steps through the window (the test host's
+`roll 2560 240 16`, 30 pixels a step; YouTube 150 steps; a window of 3840
+by 1040 at 60 Hz), read by tools/scroll_seen.py: the engine before both
+lanes (one thread for window and page) and the joined one, three runs each
+in turns, four processors shared with other work (load 3 to 6). Pictures
+shown a second; then the median time from a step to its picture; the
+longest gap between two scrolled pictures, the median of the three runs:
+
+| page, composed on the processor | before | now |
+|---|---|---|
+| bild.de, recorded | 26; 67 ms; 117 ms | 57.5; 20 ms; 49 ms |
+| YouTube's results, recorded | 16; 109 ms; 159 ms | 54; 40 ms; 83 ms |
+| tests/long.html | 59; 22 ms; 34 ms | 59; 12 ms; 34 ms |
+| a script that computes 300 of 350 ms | 10; 188 ms; 321 ms | 59; 12 ms; 34 ms |
+
+YouTube's results are bound by the compositor: a full frame takes 16 to 18
+ms there, two thirds of the compositor thread's own time the filter behind
+the page's header, and nearly 3 ms of each frame are a wait for a processor. Sharing that blur among the
+painting threads painted the same pixels and was slower (44 to 53 pictures
+a second against 50 to 54, four turns).
 
 **The locks, in their order.** A thread that holds one takes only those to
 its right, or none:
