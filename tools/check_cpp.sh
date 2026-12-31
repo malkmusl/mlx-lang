@@ -57,7 +57,7 @@ echo "ok   ${#programs[@]} C++ programs compile and run as g++'s builds do: ${pr
 # handed out, volatile and atomic members, inline assembly, an index that
 # is no constant) keeps its place, and the program prints the same with
 # the pass off.
-MLX_CC_LIR_TRACE=1 "$cc" -std=c++20 -c -o "$work/splitplaces.o" "$tests/splitplaces.cpp" 2> "$work/splitplaces.trace" || fail "splitplaces.cpp does not compile with the LIR trace"
+MLX_FX=0 MLX_CC_LIR_TRACE=1 "$cc" -std=c++20 -c -o "$work/splitplaces.o" "$tests/splitplaces.cpp" 2> "$work/splitplaces.trace" || fail "splitplaces.cpp does not compile with the LIR trace"
 places_of() {
     awk -v f="lir optimized $1:" '$0 == f {on = 1; next} on && /^lir/ {exit} on && $2 == "frame_local" {n++} END {print n + 0}' "$work/splitplaces.trace"
 }
@@ -89,14 +89,14 @@ grep -q "^lir:   split: the place at [0-9]* of 16 bytes: 0:i4 4:i4 8:i4 12:i4$" 
 MLX_CC_SPLIT=0 "$cc" -std=c++20 -o "$work/splitplaces_off" "$tests/splitplaces.cpp" 2> "$work/splitplaces_off.cc" || fail "splitplaces does not compile with MLX_CC_SPLIT=0"
 run splitplaces_off "$work/splitplaces_off" "$work/splitplaces_off.out"
 cmp -s "$tests/splitplaces.expected" "$work/splitplaces_off.out" || fail "splitplaces prints otherwise with MLX_CC_SPLIT=0"
-MLX_CC_SPLIT_FUNCTION=k_rects MLX_CC_SPLIT_LIMIT=2 MLX_CC_STATS=1 "$cc" -std=c++20 -c -o "$work/splitplaces_some.o" "$tests/splitplaces.cpp" 2> "$work/splitplaces_some.err" || fail "splitplaces does not compile with the bisection switches"
+MLX_FX=0 MLX_CC_SPLIT_FUNCTION=k_rects MLX_CC_SPLIT_LIMIT=2 MLX_CC_STATS=1 "$cc" -std=c++20 -c -o "$work/splitplaces_some.o" "$tests/splitplaces.cpp" 2> "$work/splitplaces_some.err" || fail "splitplaces does not compile with the bisection switches"
 grep -q "; 2 places split into " "$work/splitplaces_some.err" || fail "splitplaces: MLX_CC_SPLIT_FUNCTION=k_rects MLX_CC_SPLIT_LIMIT=2 does not split 2 places: $(grep -a 'places split' "$work/splitplaces_some.err" | head -2)"
 echo "ok   splitplaces: rectangles and boxes are slots, escaped, volatile, atomic and assembly members stay in memory, and the switches hold"
 
 # A word that holds a pointer is one slot whatever else reaches into it
 # (an empty optional's byte, a union's narrow member): the collector's
 # scan of the stack must find it whole (the program itself looks).
-MLX_CC_LIR_TRACE=1 "$cc" -std=c++20 -c -o "$work/pointerwords.o" "$tests/pointerwords.cpp" 2> "$work/pointerwords.trace" || fail "pointerwords.cpp does not compile with the LIR trace"
+MLX_FX=0 MLX_CC_LIR_TRACE=1 "$cc" -std=c++20 -c -o "$work/pointerwords.o" "$tests/pointerwords.cpp" 2> "$work/pointerwords.trace" || fail "pointerwords.cpp does not compile with the LIR trace"
 grep -q "^lir:   split: the place at [0-9]* of 16 bytes: 0:u8 8:u1$" "$work/pointerwords.trace" || fail "pointerwords: no optional's pointer is one slot beside its flag"
 grep -q "^lir:   split: the place at [0-9]* of 16 bytes: 0:i4 4:i4 8:u8$" "$work/pointerwords.trace" || fail "pointerwords: a pair's two ints and its pointer are not three slots"
 grep -q "stays: an access reaches into a pointer's word from outside it$" "$work/pointerwords.trace" || fail "pointerwords: the packed member copied from a pointer's word is not left in memory"
@@ -105,7 +105,7 @@ echo "ok   pointerwords: a pointer's word is one slot, its neighbours their own,
 # Leaves inlined at any depth (ir.inlineLeaf): the sum of two nested
 # vectors, its leaves eight calls down, is left with no call and no frame
 # place; a noinline leaf and a body with a loop stay calls there.
-MLX_CC_LIR_TRACE=1 "$cc" -std=c++20 -c -o "$work/inlineleaves.o" "$tests/inlineleaves.cpp" 2> "$work/inlineleaves.trace" || fail "inlineleaves.cpp does not compile with the LIR trace"
+MLX_FX=0 MLX_CC_LIR_TRACE=1 "$cc" -std=c++20 -c -o "$work/inlineleaves.o" "$tests/inlineleaves.cpp" 2> "$work/inlineleaves.trace" || fail "inlineleaves.cpp does not compile with the LIR trace"
 calls_of() {
     awk -v f="lir optimized $1:" '$0 == f {on = 1; next} on && /^lir/ {exit} on && ($2 == "direct_call" || $2 == "call" || $2 == "frame_local") {n++} END {print n + 0}' "$work/inlineleaves.trace"
 }

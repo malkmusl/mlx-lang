@@ -191,9 +191,10 @@ random=$(python3 tools/fx/random_owners.py --run "$compiler" 4 1 2>&1) || fail "
 echo "ok   $random"
 
 MLX_FX=2 "$compiler" --quiet compiler/selfhost/main.mlx -o "$work/mlx4" > "$work/log" 2>&1 || fail "mlx4 does not compile with MLX_FX=2: $(tail -2 "$work/log")"
-"$compiler" --quiet compiler/selfhost/main.mlx -o "$work/a" || fail "mlx4 does not compile"
+MLX_FX=0 "$compiler" --quiet compiler/selfhost/main.mlx -o "$work/a" || fail "mlx4 does not compile with MLX_FX=0"
+"$work/a" --quiet compiler/selfhost/main.mlx -o "$work/c" || fail "the mlx4 made without fx does not compile mlx4"
 "$work/mlx4" --quiet compiler/selfhost/main.mlx -o "$work/b" || fail "the mlx4 made with fx does not compile mlx4"
-cmp -s "$work/a" "$work/b" || fail "the mlx4 made with fx makes another mlx4"
+cmp -s "$work/c" "$work/b" || fail "the mlx4 made with fx makes another mlx4"
 echo "ok   mlx4 made with fx compiles mlx4 to the same bytes ($(stat -c %s "$work/a") bytes without fx, $(stat -c %s "$work/mlx4") with)"
 
 if [[ $all -eq 1 ]]; then
