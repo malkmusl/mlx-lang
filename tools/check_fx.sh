@@ -30,6 +30,8 @@
 #     halves.expected);
 #   - operations several ways through a function end with alike are there
 #     once (tests/fx/tails.fx);
+#   - an object that is only lent to calls is in registers between them,
+#     one a call may keep is not (tests/fx/borrow.fx);
 #   - an object that is one copy of constant data is read there, one the
 #     program can tell from it is not (tests/fx/images.fx);
 #   - the parallel copy resolver orders 300 random sets of moves so that
@@ -141,15 +143,15 @@ echo "ok   alias classes: $(grep -c '^func' "$tests/alias.fx") functions, $(grep
 cmp -s "$tests/inline.expected" "$work/inline.out" || fail "inline makes otherwise: $(diff "$tests/inline.expected" "$work/inline.out" | head -8)"
 "$fx" compare "$work/inline.out" "$tests/inline.flat" > "$work/inline.cmp" || fail "an inlined body does something else than the function written out by hand: $(grep different "$work/inline.cmp")"
 [[ $(grep -c '^same ' "$work/inline.cmp") == 43 ]] || fail "inline: not every function is decided the same: $(grep -v '^same ' "$work/inline.cmp" | head -3)"
-[[ $(grep -c 'call @' "$work/inline.out") == 18 ]] || fail "inline: $(grep -c 'call @' "$work/inline.out") calls are left, not the 18 that must stay"
+[[ $(grep -c 'call @' "$work/inline.out") == 19 ]] || fail "inline: $(grep -c 'call @' "$work/inline.out") calls are left, not the 19 that must stay"
 [[ $(sed -n '/^func @c_stays /,/^}/p' "$work/inline.out" | tail -3) == $'  call @stays sysv (v0, v1) -> none noreturn\n  trap 0\n}' ]] || fail "inline: something is left behind the call of a body that never returns"
-for name in c_mode_small c_mode_large c_rounds_none; do
+for name in c_mode_small c_rounds_none; do
     [[ $(sed -n "/^func @$name /,/^}/p" "$work/inline.out" | grep -c 'call @') == 0 ]] || fail "inline: $name keeps its call: a constant argument leaves little of the body"
 done
-for name in c_mode_any c_rounds_nine; do
-    [[ $(sed -n "/^func @$name /,/^}/p" "$work/inline.out" | grep -c 'call @') == 1 ]] || fail "inline: $name takes a body its argument leaves whole"
+for name in c_mode_any c_mode_large c_rounds_nine; do
+    [[ $(sed -n "/^func @$name /,/^}/p" "$work/inline.out" | grep -c 'call @') == 1 ]] || fail "inline: $name takes a body its argument leaves whole or too large"
 done
-echo "ok   inline: 20 callers take their callees' bodies (two returns, a loop, a local, two result words, a float, a body that never returns, a body with its own calls inlined, parameters in memory, a float of the other width, results nothing reads and one the body does not give, a large body named once), and leave the calls that must stay (recursion, noinline, too large, a cold site, one before a trap, other arguments, a constant that leaves the body as large as it is)"
+echo "ok   inline: 19 callers take their callees' bodies (two returns, a loop, a local, two result words, a float, a body that never returns, a body with its own calls inlined, parameters in memory, a float of the other width, results nothing reads and one the body does not give, a large body named once), and leave the calls that must stay (recursion, noinline, too large, a cold site, one before a trap, other arguments, a constant that leaves the body as large as it is or half of it)"
 
 "$fx" pass inline,sroa,mem2reg,inline,clean,dce "$tests/direct.fx" > "$work/direct.out" || fail "direct calls: $(tail -1 "$work/direct.out")"
 "$fx" compare "$work/direct.out" "$tests/direct.flat" > "$work/direct.cmp" || fail "a call made direct does something else: $(grep different "$work/direct.cmp")"
@@ -186,6 +188,20 @@ for name in $(sed -n 's/^func @\(s_[a-z]*\) .*/\1/p' "$tests/tails.fx"); do
     esac
 done
 echo "ok   tails: what the ways through a function end with alike is there once (returns, joins, branches, a switch's cases, ends with other objects dead, failed checks, a lone call of a report), an operand that differs is a phi; a loop's edge back, addresses of two objects, calls in another order, a value read outside and what is too small stay"
+
+"$fx" pass borrow,mem2reg,simplify,gvn,dce,clean "$tests/borrow.fx" > "$work/borrow.out" || fail "borrow: $(tail -1 "$work/borrow.out")"
+cmp -s "$tests/borrow.expected" "$work/borrow.out" || fail "borrow makes otherwise: $(diff "$tests/borrow.expected" "$work/borrow.out" | head -8)"
+"$fx" compare "$tests/borrow.fx" "$work/borrow.out" > "$work/borrow.cmp" || fail "borrow changes what a function does: $(grep different "$work/borrow.cmp")"
+[[ $(grep -c '^same ' "$work/borrow.cmp") == 20 ]] || fail "borrow: not every function is decided the same: $(grep -v '^same ' "$work/borrow.cmp" | head -3)"
+for name in $(sed -n 's/^func @\([ls]_[a-z]*\) .*/\1/p' "$tests/borrow.fx"); do
+    # (The loop without the way that calls.)
+    left=$(sed -n "/^func @$name /,/^}/p" "$work/borrow.out" | sed -n '/^b1:/,/^b2:/p; /^b3:/,/^b4:/p' | grep -c 'load\|store' || true)
+    case $name in
+        l_*) [[ $left == 1 ]] || fail "borrow: @$name still reads and writes its object in the loop" ;;
+        *) [[ $left == 6 ]] || fail "borrow: @$name has $left accesses in its loop: its object must stay where it is" ;;
+    esac
+done
+echo "ok   borrow: an object lent to a cold call (one that lends it on, is given a part of it, gives it back, gets it twice, never returns, is noinline) is in registers in the loop; not one that is kept, given to an unknown function, whose address comes back and is read, that is lent as often as used, stored or indexed"
 
 "$fx" pass sroa,dce "$tests/images.fx" > "$work/images.out" || fail "images: $(tail -1 "$work/images.out")"
 cmp -s "$tests/images.expected" "$work/images.out" || fail "sroa makes otherwise of images.fx: $(diff "$tests/images.expected" "$work/images.out" | head -8)"
@@ -312,8 +328,12 @@ for name in _Z8declaredjj '_Z8instanceI1Ejj' '_ZN9Holder.*7outsideEjj' '_Z16decl
     [[ $(decided "$name" 'too large for the site') == 1 ]] || fail "inline: a second copy, a template's instance not declared inline or a site seldom come to takes as much as any: $(grep "call of $name " "$work/sizes.sites" | head -2)"
 done
 [[ $(decided _Z5largejj inlined) == 1 && $(grep '_Z5largejj .*: inlined' "$work/sizes.sites" | grep -c 'frequency 4096') == 1 ]] || fail "inline: the large body is not taken in the loop alone: $(grep _Z5largejj "$work/sizes.sites" | head -2)"
+[[ $(decided _Z6nestedjj inlined) == 1 && $(grep '_Z6nestedjj .*: too large for the site' "$work/sizes.sites" | grep -c 'frequency 4096') == 1 ]] || fail "inline: a body that calls itself is not taken in the inner loop alone: $(grep _Z6nestedjj "$work/sizes.sites" | head -3)"
 [[ $(decided _Z5smalljj inlined) == 2 ]] || fail "inline: the small body is not taken twice: $(grep _Z5smalljj "$work/sizes.sites" | head -2)"
-echo "ok   inline: a body of some 30 is taken when it is declared inline, once; not as a second copy, as a template's instance or on a seldom way; one of 85 in the loop only; one of 15 twice"
+MLX_FX=2 MLX_FX_BACKEND=x86 MLX_FX_RA=scan MLX_FX_DUMP=carrie:sites "$cc" -O2 -c -o "$work/sizes.o" compiler/cc/tests/cpp/fxinlinesizes.cpp > "$work/carried.sites" 2>&1 || fail "fxinlinesizes.cpp does not compile"
+grep -q '^_Z7carrierjj.*: call of _Z6middlejj .*: too large' "$work/carried.sites" || fail "inline: an always_inline function carries a body of 30 with it: $(grep '^_Z7carrier' "$work/carried.sites" | head -2)"
+[[ $(grep '^_Z7carriedjj.*: call of _Z6middlejj ' "$work/carried.sites" | grep -c ': inlined') == 1 && $(grep '^_Z7carriedjj.*: call of _Z6middlejj ' "$work/carried.sites" | grep -c ': too large') == 1 ]] || fail "inline: the call an always_inline body brings is no site of its caller: $(grep '^_Z7carriedjj' "$work/carried.sites" | head -4)"
+echo "ok   inline: a body of some 30 is taken when it is declared inline, once; not as a second copy, as a template's instance or on a seldom way; one of 85 in the loop only, one of 50 that calls itself in an inner loop only; one of 15 twice; what an always_inline function calls is decided where that function goes"
 
 # A constexpr local is read where its bytes lie in the constant data.
 MLX_FX=2 MLX_FX_BACKEND=x86 MLX_FX_RA=scan MLX_FX_DUMP=all:end "$cc" -O2 -std=c++20 -c -o "$work/images.o" compiler/cc/tests/cpp/fxconstimages.cpp > "$work/images.fx" 2>&1 || fail "fxconstimages.cpp does not compile: $(head -3 "$work/images.fx")"
@@ -333,6 +353,14 @@ destroyed() { sed -n "/^func @$1 /,/^}/p" "$work/ends.fx" | grep -c 'call @_ZN5N
 [[ $(destroyed _Z5picksi) -ge 4 && $(destroyed _Z5picksi) -le 8 ]] || fail "ends: picks has $(destroyed _Z5picksi) destructor calls, not 4 to 8"
 [[ $(destroyed _Z5walksiPi) -ge 3 && $(destroyed _Z5walksiPi) -le 4 ]] || fail "ends: walks has $(destroyed _Z5walksiPi) destructor calls, not 3 or 4"
 echo "ok   ends: a function of seven returns destroys its four objects at $(destroyed _Z5picksi) places (written out they are 19)"
+
+# An object lent to cold calls is in registers in the loop.
+MLX_FX=2 MLX_FX_BACKEND=x86 MLX_FX_RA=scan MLX_FX_DUMP=all:end "$cc" -O2 -c -o "$work/borrow.o" compiler/cc/tests/cpp/fxborrow.cpp > "$work/borrow.fx" 2>&1 || fail "fxborrow.cpp does not compile: $(head -3 "$work/borrow.fx")"
+MLX_FX=2 MLX_FX_BACKEND=x86 MLX_FX_RA=scan MLX_FX_PASSES=-borrow MLX_FX_DUMP=all:end "$cc" -O2 -c -o "$work/borrow.o" compiler/cc/tests/cpp/fxborrow.cpp > "$work/unborrowed.fx" 2>&1 || fail "fxborrow.cpp does not compile without the pass"
+lent() { [[ $(sed -n "/^func @$1 /,/^}/p" "$work/borrow.fx") != "$(sed -n "/^func @$1 /,/^}/p" "$work/unborrowed.fx")" ]]; }
+for name in _Z4fillj _Z3twoj _Z7countedPKij _Z6insidePKij _Z5mixedPKij; do lent "$name" || fail "borrow: $name keeps its object in memory"; done
+for name in _Z7chainedPKij _Z7keepingPKij _Z6handedPKij; do ! lent "$name" || fail "borrow: $name has its object in registers over a call that keeps the address"; done
+echo "ok   borrow: vectors, counters and parts of them that cold calls change are in registers between those calls; one a call keeps, itself or further down, or whose address comes back and is used, stays in memory"
 
 # Nothing stands behind a call that never returns.
 MLX_FX=2 MLX_FX_BACKEND=x86 MLX_FX_RA=scan MLX_FX_DUMP=all:end "$cc" -O2 -std=c++20 -c -o "$work/stays.o" compiler/cc/tests/cpp/fxstays.cpp > "$work/stays.fx" 2>&1 || fail "fxstays.cpp does not compile: $(head -3 "$work/stays.fx")"
