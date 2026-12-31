@@ -104,8 +104,8 @@ password in the kernel's, the bus's, sentinel's or the compositor's log.
 If umbra ends while it holds the lock (a crash), the session stays
 locked and the screen shows no window. brixOS has no other terminal to
 start a locker from, so the compositor keeps one hotkey then: Super+L
-starts umbra again. The check has a stand-in locker die and unlocks
-through a second umbra.
+starts umbra again. The check kills umbra from the root shell while the
+screen is locked, and does all of the above through the second one.
 
 ## Files
 

@@ -343,6 +343,11 @@ resource afterwards (sending `delete_id`). Unknown objects, unknown opcodes,
 malformed arguments, requests newer than the resource version and invalid
 new ids are answered with `wl_display.error` using libwayland's codes, and
 the client is then disconnected (`tests/245_wayland_server_errors_runtime.mlx`).
+A client that closed its connection is served to its end: a write to it
+fails, the events for it are dropped, and what it had asked before it left
+is read and handled before it is let go (`FAIL_HANGUP`), so a program may
+ask for something and end at once
+(`tests/1054_wayland_last_requests_runtime.mlx`).
 
 The Linux transport (`std/src/wayland/transport/backend.mlx`; brixOS has `backend.brixos.mlx`, the compiler picks it for that target) implements the
 five `transport.xml` rules with direct syscalls. Unix stream sockets carry
