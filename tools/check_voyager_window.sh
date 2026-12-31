@@ -13,6 +13,8 @@
 #      letters, ten clicks with motions between them, in their order.
 #   3. A run of pointer motions, of which the page is told the last, is
 #      not a page that does not answer.
+#      Nor does a page end Voyager by a title of 200 kB, ten times a
+#      second (a request to the compositor has 4096 bytes).
 #   4. Ctrl+C and, before the page has answered, Ctrl+V: what was just
 #      copied is pasted, in the page and in the address field (on our
 #      compositor, which has the clipboard).
@@ -148,6 +150,16 @@ run motions "$page"
 ends_well "a run of motions"
 if grep -q "does not answer" "$log" "$work/motions.host"; then fail "after a run of pointer motions the page is said not to answer"; fi
 echo "ok   sixty motions in a run: the page, told the last, is not said not to answer"
+printf 'title events 5\nwait 1500\nclose\n' > "$work/title.script"
+run title "$page?title"
+ends_well "a page with a title of 200 kB"
+longest=$(python3 -I - "$work/title.host" << 'PYTHON'
+import re, sys
+print(max(len(found[1]) for line in open(sys.argv[1], "rb") if (found := re.search(rb"host: title (.*)$", line)) and found[1].decode()))
+PYTHON
+)
+[[ "$longest" -gt 1000 && "$longest" -le 1024 ]] || fail "of a title of 200 kB the compositor is told $longest bytes, not the first 1024 at most"
+echo "ok   a page with a title of 200 kB, another ten times a second: the window's title is its first $longest bytes, whole characters"
 
 # 4: in the nested compositor, where the page is found by its blue box.
 nested() {
