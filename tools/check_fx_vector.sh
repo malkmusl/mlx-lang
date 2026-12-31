@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # The vector passes of the fast back end (compiler/selfhost/backend/fx/
-# passes/vector.mlx: vector, slp, pack; floats, copies), each on its own
+# passes/vector.mlx: vector, slp, pack; floats, copies; the places
+# aligned by hand of sroa, the branches of clean that decide nothing), each on its own
 # functions of tests/fx/vector: NAME.fx holds functions where the pass
 # acts and functions where it must not; PASS.expected is what the pass
 # (then dce and clean) makes of them. The verifier and the interpreter's
@@ -25,7 +26,7 @@ if [[ -z "$fx" ]]; then
 fi
 tests=tests/fx/vector
 total=0
-for pair in vector:slp vector:pack floats:floats copies:copies; do
+for pair in vector:slp vector:pack floats:floats copies:copies places:sroa ways:clean; do
     name=${pair%:*}
     pass=${pair#*:}
     "$fx" verify "$tests/$name.fx" > /dev/null || fail "$name.fx is not taken by the verifier"
