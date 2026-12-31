@@ -1,11 +1,13 @@
 // Mutexes, condition variables, read-write locks and keys between threads
 // and, where the attributes say so, between processes; the environment and
 // the clocks beside them; each kind destroyed and its memory used for
-// something else the moment that is allowed; and the child of a fork beside
-// threads in the middle of all this. (The same on glibc and under
-// libmlxc.so.1.)
+// something else the moment that is allowed; the child of a fork beside
+// threads in the middle of all this; and a program of one thread whose
+// signal handler forks, whatever it interrupted. (The same on glibc and
+// under libmlxc.so.1.)
 #define _GNU_SOURCE
 #include <errno.h>
+#include <libintl.h>
 #include <pthread.h>
 #include <semaphore.h>
 #include <signal.h>
@@ -15,6 +17,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -289,6 +292,14 @@ static void slowly(void) {
     if (!in_once) { in_once = 1; while (forking) usleep(1000); }
 }
 static void *does_nothing(void *given) { return given; }
+// What a process has one of. (In glibc's child the lock of setenv stays as
+// it was: there without it.)
+static void surroundings(void) {
+    char name[8] = "SEEN0"; time_t now = 1700000000; struct tm m;
+    for (int i = 0; i < 8; i++) { name[4] = '0' + i; setenv(name, "x", 1); if (!getenv(name)) _exit(9); }
+    tzset(); if (!localtime_r(&now, &m) || m.tm_year != 123) _exit(10);
+    for (int i = 0; i < 40; i++) if (random() < 0 || !textdomain("seen") || !textdomain(0)) _exit(11);
+}
 static void *busy(void *given) {
     long me = (intptr_t)given;
     if (me == 0) pthread_once(&begun, slowly);
@@ -296,6 +307,7 @@ static void *busy(void *given) {
     else while (forking) {
         if (me == 2) { pthread_t t; if (!pthread_create(&t, 0, does_nothing, 0)) pthread_join(t, 0); }
         else if (me == 3) { pthread_key_t k; if (!pthread_key_create(&k, 0)) pthread_key_delete(k); }
+        else if (me == 5) { if (!mlxlibc_version) return 0; surroundings(); }
         else { FILE *f = fopen("/dev/null", "w"); if (f) { fprintf(f, "%d", 5); fclose(f); } fputs("", stdout); fflush(stdout); free(malloc(200000)); }
     }
     return 0;
@@ -311,6 +323,7 @@ static void the_child(int way) {
     in_once = 1; forking = 0;
     if (pthread_once(&begun, slowly) || once_runs != 2) _exit(4);
     if (fflush(stdout) || printf("%s", "") < 0) _exit(5);
+    if (mlxlibc_version) surroundings();
     FILE *f = fopen("/dev/null", "w"); if (!f || fprintf(f, "x") != 1 || fclose(f)) _exit(6);
     // (Who waits there is not in this process: its end waits for nobody.
     // glibc's stands still.)
@@ -321,8 +334,8 @@ static void the_child(int way) {
 }
 // (glibc knows nothing of a fork by the system call: there only the real one.)
 static void forks(void) {
-    pthread_t t[5];
-    for (intptr_t i = 0; i < 5; i++) pthread_create(&t[i], 0, busy, (void *)i);
+    pthread_t t[6];
+    for (intptr_t i = 0; i < 6; i++) pthread_create(&t[i], 0, busy, (void *)i);
     while (!in_once) usleep(100);
     for (int i = 0; i < 300; i++) {
         int ends[2], status = 0; char word[4] = ""; if (pipe(ends)) bad("pipe", errno, 0);
@@ -335,10 +348,38 @@ static void forks(void) {
     }
     forking = 0;
     pthread_mutex_lock(&spot_mutex); pthread_cond_broadcast(&never); pthread_mutex_unlock(&spot_mutex);
-    for (int i = 0; i < 5; i++) pthread_join(t[i], 0);
+    for (int i = 0; i < 6; i++) pthread_join(t[i], 0);
+}
+
+// A signal's handler that forks, where the program was in the middle of
+// malloc, of a stream or of the environment: with one thread it may.
+static volatile sig_atomic_t branches, lost;
+static void branch(int number) {
+    int kept = errno, status = 0; (void)number;
+    pid_t child = fork();
+    if (child == 0) _exit(7);
+    if (child < 0 || waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status) != 7) lost++;
+    branches++; errno = kept;
+}
+static void in_handler(void) {
+    struct sigaction action; memset(&action, 0, sizeof action); action.sa_handler = branch; action.sa_flags = SA_RESTART;
+    sigaction(SIGALRM, &action, 0);
+    struct itimerval often = { { 0, 1500 }, { 0, 1500 } }, never_more = { { 0, 0 }, { 0, 0 } };
+    setitimer(ITIMER_REAL, &often, 0);
+    char *some[600] = { 0 };
+    for (uint64_t n = 1; branches < 500; n++) {
+        char **place = &some[n * 7 % 600]; free(*place); *place = malloc((n * 2654435761u >> 7) % 70000);
+        if (n % 16 == 0) { char name[8] = "HAND0"; name[4] = '0' + n / 16 % 40; setenv(name, "x", 1); random(); }
+        if (n % 64 == 0) { FILE *f = fopen("/dev/null", "w"); if (f) { fputs("x", f); fflush(0); fclose(f); } time_t now = n; localtime(&now); }
+    }
+    setitimer(ITIMER_REAL, &never_more, 0);
+    signal(SIGALRM, SIG_DFL);
+    for (int i = 0; i < 600; i++) free(some[i]);
+    if (lost) bad("children of a signal's handler", lost, branches);
 }
 
 int main(void) {
+    in_handler();
     struct shared *s = mmap(0, sizeof *s, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     both(s, 0);
     both(s, 1);

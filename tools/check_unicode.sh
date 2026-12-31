@@ -49,6 +49,10 @@
 #                              once, case mapping as it is read against
 #                              the long way and over its own text,
 #                              searching a long text
+#       tests/seams.cpp        malloc, std's heap, qsort, C++'s containers,
+#                              std.unicode, numbers and the environment on
+#                              several threads at once, and in children of
+#                              fork made meanwhile
 #       tests/calendars.c      the calendars other than the Gregorian:
 #                              their fields over three thousand years,
 #                              add, roll, limits, as ICU 74 has them
@@ -162,6 +166,10 @@ for test in properties strings calendar calendars charsets locales bundles lists
     diff -u "$tests/$test.expected" "$work/$test.out" || fail "tests/$test.c prints otherwise"
     echo "ok   tests/$test.c"
 done
+
+cc -std=c++20 -O2 $tests/seams.cpp -o "$work/seams" || fail "tests/seams.cpp does not build"
+seams=$(MLX_UNICODE_DATA="$repo_root/mlx-out/share/mlx-unicode/cldr.dat" LD_LIBRARY_PATH=mlx-out/lib timeout 120 "$work/seams" 6 5 2>&1) || fail "tests/seams.cpp: $(tail -3 <<< "$seams")"
+echo "ok   tests/seams.cpp: threads on qsort, C++'s containers, std.unicode, numbers and the environment beside children of fork that do the same"
 
 # The loader's path of the library is relative here (LD_LIBRARY_PATH
 # mlx-out/lib): after a chdir the data is found by /proc/self/maps.

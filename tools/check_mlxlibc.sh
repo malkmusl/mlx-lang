@@ -19,8 +19,8 @@
 #     every block filled with a pattern of its own and looked at again;
 #   - compiler/libc/tests/locks.c: mutexes, condition variables and
 #     read-write locks between threads and between processes, each destroyed
-#     the moment that is allowed, children of fork beside threads, keys, the
-#     environment, the clocks;
+#     the moment that is allowed, children of fork beside threads and from a
+#     signal's handler, keys, the environment, the clocks;
 #   - tools/libm_check.py: libm.so.6 (compiler/libc/libm.mlx, built next
 #     to it) answers as the system's libm does, bit for bit or within a
 #     few ulps; compiler/libc/tests/math.c: the largest error of each

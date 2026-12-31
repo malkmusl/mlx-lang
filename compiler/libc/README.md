@@ -100,8 +100,8 @@ and where it goes.
   gives them all back when it ends. The second word of a free block says
   that it is free, and its first, the next one's address, is mixed with its
   own: a block freed twice or written to after its free ends the program
-  before two parts of it share one. `fork` holds every lock of the heap, so
-  the child's is whole.
+  before two parts of it share one. `fork` holds every lock of the heap
+  where there are other threads, so the child's is whole.
 - **`chunks.mlx`**: the memory under them: chunks of 4 MiB at multiples of
   4 MiB, cut into units of 64 KiB, with a record in the first page that says
   what each unit is. A block's address alone leads to its size. Runs of
@@ -232,10 +232,14 @@ and where it goes.
   `/proc/self/maps`, as deep as `RLIMIT_STACK` allows), since
   JavaScriptCore's stack limits are taken from it.
 - **`fork.mlx`**: `fork`, `vfork` (the same), `_Fork`, and `syscall`, which
-  can be one. `fork` holds the open streams' list and the heap meanwhile,
-  and in the child the words another thread may have held (streams, threads,
-  keys, an unfinished `pthread_once`) begin anew. `_Fork` holds nothing and
-  may be called in a signal's handler.
+  can be one. Beside other threads `fork` holds the open streams' list, the
+  time zone, the text domains, the environment, `exit`'s handlers and the
+  heaps meanwhile (`malloc`'s, and std's, where the libraries in Mlx have
+  theirs), and in the child the words another thread may have held besides
+  (streams, threads, keys, the loader's, an unfinished `pthread_once`)
+  begin anew. The only thread of a process holds nothing, so that it may
+  fork in a signal's handler whatever that interrupted, as with glibc;
+  `_Fork` never does.
 - **`loader.mlx`**: the dynamic loader: the list of loaded objects (the
   first five words of a record are glibc's `struct link_map`, and
   `_r_debug` through the program's `DT_DEBUG`, so gdb lists the libraries),
