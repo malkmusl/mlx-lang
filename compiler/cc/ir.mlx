@@ -2402,9 +2402,12 @@ fn call(n: usize) -> usize {
         // linker to another object's or a library's).
         const o = ast.functionTarget(ast.node(callee).*.variable)
         const d = ast.obj(o).*.definition
-        gen.noteFunctionUsed(o)
         const name = if d != 0 && ast.obj(d).*.isDefinition { ast.obj(d).*.symbol } else { gen.linkNameOf(o) }
         symbol = symbolOf(name)
+        // (With the fast back end's inliner the function is reached by
+        // the calls that are left after it, noteCalls; the inliner asks
+        // the body by the definition.)
+        if fx.level >= 2 { fx.noteCall(symbol, base.nameAddress(name), o, if d != 0 && ast.obj(d).*.isDefinition { d } else { 0 }) } else { gen.noteFunctionUsed(o) }
     } else if order & ast.ORDER_CALLEE == 0 {
         function = expression(callee)
     }
@@ -4296,6 +4299,41 @@ fn prepare(fn_obj: usize) -> bool {
 pub fn genFunction(fn_obj: usize) -> bool {
     if backend != BACKEND_LIR { return false }
     if loweredCount >= @intCast(u64, limit) { return false }
+    if !lower(fn_obj, false) { return false }
+    // (The fast back end, MLX_FX: the passes on the function, written
+    // back as LIR; a function it does not take is as it was. The frame
+    // grows by the places of the bodies its inliner put in.)
+    var blocks = blockCount
+    var frame = @intCast(usize, ast.obj(fn_obj).*.stackSize)
+    if fx.level != 0 && fx.compile(ir(), &blocks, fn_obj, &frame) {
+        if trace { dump(fn_obj, ir(), "fx") }
+    }
+    if fx.level >= 2 && !fx.emitted { noteCalls() }
+    if !fx.emitted { irgen.emitFunction(fn_obj, ir(), blocks, frame) }
+    discard(fn_obj)
+    return true
+}
+
+// MLX_FX=2: the functions the function's direct calls call are reached
+// (gen.noteFunctionUsed), as the calls stand after the fast back end's
+// inliner: its own, and those that came with a body.
+fn noteCalls() -> void {
+    const count = lir.instCount(ir())
+    var index: usize = 0
+    while index < count {
+        const inst = lir.getInst(ir(), index)
+        if inst.opcode == lir.Opcode.direct_call {
+            const o = fx.calledObject(@intFromPtr(lir.getSymbol(ir(), inst.arg0).pointer))
+            if o != 0 { gen.noteFunctionUsed(o) }
+        }
+        index += 1
+    }
+}
+
+// The function's LIR in `current` (false: the stack machine has to make
+// it, nothing is left). `summary`: only for the fast back end's inliner
+// to read, nothing is counted or said.
+fn lower(fn_obj: usize, summary: bool) -> bool {
     init()
     scratchMark = base.scratchMark()
     labelTable = 0
@@ -4305,6 +4343,7 @@ pub fn genFunction(fn_obj: usize) -> bool {
     if !prepare(fn_obj) {
         forgetLocals(fn_obj)
         base.releaseScratch(scratchMark)
+        if summary { return false }
         countFallback(unsupportedReason)
         if interp.trace { tokens.warnAt(ast.obj(fn_obj).*.token, base.join(base.join("lir: ", base.nameOf(if ast.obj(fn_obj).*.linkName != 0 { ast.obj(fn_obj).*.linkName } else { ast.obj(fn_obj).*.name })), base.join(" by the stack machine: ", reasonName(unsupportedReason)))) }
         return false
@@ -4323,6 +4362,7 @@ pub fn genFunction(fn_obj: usize) -> bool {
     canonTable = 0
     canonCapacity = 0
     current = lir.init(heap.allocator())
+    fx.beginSymbols()
     blockCount = 0
     blockOpen = false
     const symbol = ast.obj(fn_obj).*.symbol
@@ -4342,8 +4382,10 @@ pub fn genFunction(fn_obj: usize) -> bool {
         // main returns 0 when it ends without a return (C11 5.1.2.2.3).
         if mainFunction { terminate(flaggedRet(tI32, constant(tI32, 0))) } else { terminate(flaggedRet(lir.NONE, lir.NONE)) }
     }
-    loweredCount += 1
-    loweredInstructions += @intCast(u64, lir.instCount(ir()))
+    if !summary {
+        loweredCount += 1
+        loweredInstructions += @intCast(u64, lir.instCount(ir()))
+    }
     if trace {
         dump(fn_obj, ir(), "lowered")
         var local = ast.obj(fn_obj).*.locals
@@ -4373,13 +4415,12 @@ pub fn genFunction(fn_obj: usize) -> bool {
     if trace { dump(fn_obj, ir(), "places promoted") }
     // (The inlined bodies' places below the function's own locals.)
     ast.obj(fn_obj).*.stackSize = types.alignTo(ast.obj(fn_obj).*.stackSize, 16)
-    // (The fast back end, MLX_FX: the passes on the function, written
-    // back as LIR; a function it does not take is as it was.)
-    var blocks = blockCount
-    if fx.level != 0 && fx.compile(ir(), &blocks) {
-        if trace { dump(fn_obj, ir(), "fx") }
-    }
-    if !fx.emitted { irgen.emitFunction(fn_obj, ir(), blocks, @intCast(usize, ast.obj(fn_obj).*.stackSize)) }
+    return true
+}
+
+// The lowered function given up: its LIR and what the lowering kept of
+// its locals.
+fn discard(fn_obj: usize) -> void {
     lir.deinit(ir())
     forgetLocals(fn_obj)
     var cell = inlinedLocals
@@ -4390,7 +4431,168 @@ pub fn genFunction(fn_obj: usize) -> bool {
     inlinedLocals = 0
     keptArguments = 0
     base.releaseScratch(scratchMark)
-    return true
+}
+
+// ---------------------------------------------------------------------------
+// The fast back end's inliner (MLX_FX=2) reads a callee's body as the
+// back end keeps it after the callee's own early passes (fx.summarize).
+// Before a function is lowered, the functions its body calls directly
+// are lowered for that, each after its own callees (bottom up, on
+// demand): only to be read, no code is made of it; a function's own
+// code is made when genFunctions comes to it, as ever. A body is asked
+// once (fx.stateOf); what is too large to be worth it, a function being
+// prepared further up (recursion) or one the lowering or the back end
+// does not take has none.
+
+// The nodes of a body beyond which it is not prepared (the back end
+// measures what it keeps itself, by its own size).
+const SUMMARY_COST: usize = 400
+const SUMMARY_DEPTH: usize = 40
+
+// The definition whose body the direct call `n` may get (0: none).
+fn summaryTarget(n: usize) -> usize {
+    const callee = ast.node(n).*.lhs
+    if callee == 0 || ast.kindOf(callee) != ast.VAR || types.kind(ast.typeOf(callee)) != types.FUNC { return 0 }
+    const o = ast.functionTarget(ast.node(callee).*.variable)
+    const d = ast.obj(o).*.definition
+    if d == 0 { return 0 }
+    const f = ast.obj(d)
+    if !f.*.isDefinition || f.*.body == 0 || !f.*.isFunction || f.*.isNoinline { return 0 }
+    if f.*.vaArea != 0 || f.*.entryOf != 0 || f.*.name == names.D_MAIN { return 0 }
+    return d
+}
+
+fn summarizeFunction(d: usize, depth: usize) -> void {
+    fx.setState(d, FX_BUSY)
+    const f = ast.obj(d)
+    const bound = if f.*.isAlwaysInline { INLINE_ALWAYS_COST } else { SUMMARY_COST }
+    if depth >= SUMMARY_DEPTH || inlineCost(f.*.body, bound) > bound {
+        fx.setState(d, FX_OPAQUE)
+        return
+    }
+    summarizeCallees(f.*.body, depth + 1)
+    // Its locals get their places for this lowering only: when its own
+    // code is made, genstmt.assignOffsets places them as if nothing had
+    // been (it leaves a local that has a place where it is). A function
+    // whose code is made already keeps the places it has.
+    const placed = f.*.generated
+    const mark = base.scratchMark()
+    const size = f.*.stackSize
+    var saved: usize = 0
+    if !placed {
+        saved = savedPlaces(d)
+        const named = genstmt.assignOffsets(d)
+    }
+    if lower(d, true) {
+        fx.summarize(ir(), d, @intCast(usize, ast.obj(d).*.stackSize))
+        discard(d)
+    } else {
+        fx.setState(d, FX_OPAQUE)
+    }
+    if !placed { restorePlaces(d, saved) }
+    ast.obj(d).*.stackSize = size
+    base.releaseScratch(mark)
+}
+
+// The places (offset, storedAt) of the function's locals and
+// parameters, in scratch memory.
+fn savedPlaces(d: usize) -> usize {
+    var count: usize = 0
+    var local = ast.obj(d).*.locals
+    while local != 0 {
+        count += 1
+        local = ast.obj(local).*.next
+    }
+    var cell = ast.obj(d).*.params
+    while cell != 0 {
+        count += 1
+        cell = base.getWord(cell + 8)
+    }
+    const saved = base.scratch((count + 1) * 16)
+    var at = saved
+    local = ast.obj(d).*.locals
+    while local != 0 {
+        base.putWord(at, @bitCast(usize, ast.obj(local).*.offset))
+        base.putWord(at + 8, ast.obj(local).*.storedAt)
+        at += 16
+        local = ast.obj(local).*.next
+    }
+    cell = ast.obj(d).*.params
+    while cell != 0 {
+        base.putWord(at, @bitCast(usize, ast.obj(base.getWord(cell)).*.offset))
+        base.putWord(at + 8, ast.obj(base.getWord(cell)).*.storedAt)
+        at += 16
+        cell = base.getWord(cell + 8)
+    }
+    return saved
+}
+
+fn restorePlaces(d: usize, saved: usize) -> void {
+    var at = saved
+    var local = ast.obj(d).*.locals
+    while local != 0 {
+        ast.obj(local).*.offset = @bitCast(i64, base.getWord(at))
+        ast.obj(local).*.storedAt = base.getWord(at + 8)
+        at += 16
+        local = ast.obj(local).*.next
+    }
+    var cell = ast.obj(d).*.params
+    while cell != 0 {
+        ast.obj(base.getWord(cell)).*.offset = @bitCast(i64, base.getWord(at))
+        ast.obj(base.getWord(cell)).*.storedAt = base.getWord(at + 8)
+        at += 16
+        cell = base.getWord(cell + 8)
+    }
+}
+
+const FX_NONE: u8 = 0
+const FX_BUSY: u8 = 1
+const FX_OPAQUE: u8 = 2
+
+fn summarizeCallees(n: usize, depth: usize) -> void {
+    if n == 0 { return }
+    const node = ast.node(n)
+    const k = node.*.kind
+    if k == ast.BLOCK || k == ast.STMT_EXPR {
+        var item = node.*.body
+        while item != 0 {
+            summarizeCallees(item, depth)
+            item = ast.node(item).*.next
+        }
+        return
+    }
+    if k == ast.FUNCALL {
+        // (Once: a member call's object is under its callee and its first
+        // argument, one tree, and a chain of eighty calls 2^80 walks.)
+        if node.*.summarized { return }
+        node.*.summarized = true
+        const d = summaryTarget(n)
+        if d != 0 && fx.stateOf(d) == FX_NONE { summarizeFunction(d, depth) }
+        var argument = node.*.args
+        while argument != 0 {
+            summarizeCallees(argument, depth)
+            argument = ast.node(argument).*.next
+        }
+    }
+    summarizeCallees(node.*.lhs, depth)
+    summarizeCallees(node.*.rhs, depth)
+    summarizeCallees(node.*.cond, depth)
+    summarizeCallees(node.*.then, depth)
+    summarizeCallees(node.*.els, depth)
+    summarizeCallees(node.*.init, depth)
+    summarizeCallees(node.*.inc, depth)
+}
+
+// The bodies the function `fn_obj` may take in place of its calls,
+// prepared (genstmt.genFunction, before the function's own locals are
+// placed: a body lowered in between places its own).
+pub fn prepareCallees(fn_obj: usize) -> void {
+    if fx.level < 2 || backend != BACKEND_LIR { return }
+    const state = fx.stateOf(fn_obj)
+    // (Its own calls of itself are no sites.)
+    if state == FX_NONE { fx.setState(fn_obj, FX_BUSY) }
+    summarizeCallees(ast.obj(fn_obj).*.body, 0)
+    if state == FX_NONE { fx.setState(fn_obj, FX_OPAQUE) }
 }
 
 // --- prefix snapshot state (tools/cc_snapshot_state.py writes this) ---

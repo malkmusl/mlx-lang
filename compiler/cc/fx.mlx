@@ -10,6 +10,7 @@
 // or the exporter refuses goes the old way untouched, counted by reason.
 const base = @import("./base.mlx")
 const cir = @import("./ir.mlx")
+const ast = @import("./ast.mlx")
 const irgen = @import("./irgen.mlx")
 const gen = @import("./gen.mlx")
 const x86 = @import("./x86.mlx")
@@ -45,6 +46,13 @@ pub var dumpLength: usize = 0 // (per run)
 // end's own machine code (MLX_FX_BACKEND=x86): the old back end is not
 // to emit it.
 pub var emitted: bool = false // (per run)
+// The inliner (MLX_FX=2): at most so many calls inlined (to find the
+// one that breaks a program), and its three sizes (MLX_FX_INLINE_SIZES=
+// BASE,HOT,DECLARED; 0: the back end's own).
+pub var inlineLimit: u64 = 0xFFFFFFFFFFFFFFFF // (per run)
+pub var inlineBase: u32 = 0 // (per run)
+pub var inlineHot: u32 = 0 // (per run)
+pub var inlineDeclared: u32 = 0 // (per run)
 
 var session: fir.Session = undefined // (per run)
 var ready: bool = false // (per run)
@@ -76,7 +84,154 @@ fn external(context: *anyopaque, word: usize, operands: usize, out: *client.Exte
     if kind == irgen.EXT_ASM || kind == irgen.EXT_ASM_CODE || kind == irgen.EXT_ASM_FIXED { out.*.refused = true }
 }
 
-fn summary(context: *anyopaque, sym_client: usize, out: *client.Summary) -> u8 { return client.SUMMARY_NONE }
+// The functions' bodies for the inliner, by the function's definition
+// (its object): none yet, being made, none to be had, or kept
+// (client.SUMMARY_*). A table by the object's number, open addressing.
+var bodyObjects: usize = 0 // (per run)
+var bodyStates: usize = 0 // (per run)
+var bodySums: usize = 0 // (per run)
+var bodyCapacity: usize = 0 // (per run)
+var bodyCount: usize = 0 // (per run)
+
+fn bodySlot(objects: usize, capacity: usize, o: usize) -> usize {
+    var at = (o ^ (o >> 9)) & (capacity - 1)
+    while base.getWord(objects + at * 8) != 0 && base.getWord(objects + at * 8) != o { at = (at + 1) & (capacity - 1) }
+    return at
+}
+
+fn sumAt(sums: usize, slot: usize) -> *client.Summary {
+    unsafe { return @ptrFromInt(*client.Summary, sums + slot * @sizeOf(client.Summary)) }
+}
+
+// The state of the function `o`'s body.
+pub fn stateOf(o: usize) -> u8 {
+    if bodyCapacity == 0 { return client.SUMMARY_NONE }
+    const slot = bodySlot(bodyObjects, bodyCapacity, o)
+    if base.getWord(bodyObjects + slot * 8) == 0 { return client.SUMMARY_NONE }
+    return base.bytes(bodyStates, bodyCapacity)[slot]
+}
+
+pub fn setState(o: usize, state: u8) -> void {
+    if (bodyCount + 1) * 2 > bodyCapacity {
+        const capacity = if bodyCapacity == 0 { 256 } else { bodyCapacity * 2 }
+        const objects = base.alloc(capacity * 8)
+        const states = base.alloc(capacity)
+        const sums = base.alloc(capacity * @sizeOf(client.Summary))
+        var k: usize = 0
+        while k < bodyCapacity {
+            const had = base.getWord(bodyObjects + k * 8)
+            if had != 0 {
+                const slot = bodySlot(objects, capacity, had)
+                base.putWord(objects + slot * 8, had)
+                base.put8(states + slot, base.bytes(bodyStates, bodyCapacity)[k])
+                sumAt(sums, slot).* = sumAt(bodySums, k).*
+            }
+            k += 1
+        }
+        bodyObjects = objects
+        bodyStates = states
+        bodySums = sums
+        bodyCapacity = capacity
+    }
+    const slot = bodySlot(bodyObjects, bodyCapacity, o)
+    if base.getWord(bodyObjects + slot * 8) == 0 {
+        base.putWord(bodyObjects + slot * 8, o)
+        bodyCount += 1
+    }
+    base.put8(bodyStates + slot, state)
+}
+
+fn summary(context: *anyopaque, sym_client: usize, out: *client.Summary) -> u8 {
+    const state = stateOf(sym_client)
+    if state == client.SUMMARY_BODY { out.* = sumAt(bodySums, bodySlot(bodyObjects, bodyCapacity, sym_client)).* }
+    return state
+}
+
+// The function objects of the LIR symbols of the function being
+// lowered (ir.mlx notes a direct call's): what the back end asks the
+// bodies by.
+var symObjects: usize = 0 // (per run)
+var symCapacity: usize = 0 // (per run)
+var symCount: usize = 0 // (per run)
+
+pub fn beginSymbols() -> void { symCount = 0 }
+
+// The functions called directly, by their symbol's name (the address
+// of its bytes, one per name): with MLX_FX=2 a function is reached by
+// the calls that are left when the inliner is done (ir.mlx's
+// noteCalls), not by the calls that were lowered, so a function all of
+// whose calls are made in place has no code of its own. A body brings
+// its own calls with it by their names.
+var calledNames: usize = 0 // (per run)
+var calledObjects: usize = 0 // (per run)
+var calledCapacity: usize = 0 // (per run)
+var calledCount: usize = 0 // (per run)
+
+fn calledSlot(names: usize, capacity: usize, name: usize) -> usize {
+    var at = ((name >> 3) ^ (name >> 14)) & (capacity - 1)
+    while base.getWord(names + at * 8) != 0 && base.getWord(names + at * 8) != name { at = (at + 1) & (capacity - 1) }
+    return at
+}
+
+// The function a direct call of the name at `name` calls (0: none
+// noted, a function of the run time the compiler itself calls).
+pub fn calledObject(name: usize) -> usize {
+    if calledCapacity == 0 { return 0 }
+    const slot = calledSlot(calledNames, calledCapacity, name)
+    if base.getWord(calledNames + slot * 8) == 0 { return 0 }
+    return base.getWord(calledObjects + slot * 8)
+}
+
+// A direct call of the function `o` by the LIR symbol `index` of the
+// name at `name`; `definition`: the definition its body is asked by
+// (0: none in the unit).
+pub fn noteCall(index: usize, name: usize, o: usize, definition: usize) -> void {
+    if (calledCount + 1) * 2 > calledCapacity {
+        const capacity = if calledCapacity == 0 { 1024 } else { calledCapacity * 2 }
+        const names = base.alloc(capacity * 8)
+        const objects = base.alloc(capacity * 8)
+        var k: usize = 0
+        while k < calledCapacity {
+            const had = base.getWord(calledNames + k * 8)
+            if had != 0 {
+                const slot = calledSlot(names, capacity, had)
+                base.putWord(names + slot * 8, had)
+                base.putWord(objects + slot * 8, base.getWord(calledObjects + k * 8))
+            }
+            k += 1
+        }
+        calledNames = names
+        calledObjects = objects
+        calledCapacity = capacity
+    }
+    const slot = calledSlot(calledNames, calledCapacity, name)
+    if base.getWord(calledNames + slot * 8) == 0 {
+        base.putWord(calledNames + slot * 8, name)
+        base.putWord(calledObjects + slot * 8, o)
+        calledCount += 1
+    }
+    if definition != 0 { noteSymbol(index, definition) }
+}
+
+fn noteSymbol(index: usize, o: usize) -> void {
+    if index >= symCapacity {
+        var capacity = if symCapacity == 0 { 256 } else { symCapacity * 2 }
+        while index >= capacity { capacity *= 2 }
+        const grown = base.alloc(capacity * 8)
+        var k: usize = 0
+        while k < symCount {
+            base.putWord(grown + k * 8, base.getWord(symObjects + k * 8))
+            k += 1
+        }
+        symObjects = grown
+        symCapacity = capacity
+    }
+    while symCount <= index {
+        base.putWord(symObjects + symCount * 8, 0)
+        symCount += 1
+    }
+    base.putWord(symObjects + index * 8, o)
+}
 fn resolve(context: *anyopaque, sym_client: usize, out: *client.GlobalRef) -> void {}
 fn constantBytes(context: *anyopaque, sym_client: usize, offset: usize, bytes: usize, out: [*]u8) -> bool { return false }
 // The fast back end's own machine code (MLX_FX_BACKEND=x86) asks for the
@@ -127,7 +282,24 @@ fn opaqueBound(context: *anyopaque, word: usize) -> usize {
     return 0
 }
 fn lineMarks(context: *anyopaque, marks: [*]const client.LineMark, count: usize) -> void {}
-fn inlined(context: *anyopaque, sym_client: usize) -> void {}
+// A call of `sym_client` was made in place. An inline function of a
+// header declared apart from its body still gets its code here: another
+// unit may have only the declaration in sight (as ir.mlx's own inliner
+// has it).
+fn inlined(context: *anyopaque, sym_client: usize) -> void {
+    if sym_client == 0 { return }
+    const f = ast.obj(sym_client)
+    if f.*.isWeak && f.*.isApart { gen.noteFunctionUsed(sym_client) }
+}
+
+// (With the inliner on, what the function's code calls is reached by it:
+// ir.mlx's noteCalls does the same on the LIR of a function whose code
+// the old back end makes.)
+fn called(context: *anyopaque, name: [*]const u8, length: usize) -> void {
+    if level < 2 { return }
+    const o = calledObject(@intFromPtr(name))
+    if o != 0 { gen.noteFunctionUsed(o) }
+}
 
 fn begin() -> void {
     var config = client.defaults()
@@ -139,6 +311,10 @@ fn begin() -> void {
     config.fuel = fuel
     config.maxNodes = maxNodes
     config.stats = stats
+    config.inlineLimit = inlineLimit
+    if inlineBase != 0 { config.inlineBase = inlineBase }
+    if inlineHot != 0 { config.inlineHot = inlineHot }
+    if inlineDeclared != 0 { config.inlineDeclared = inlineDeclared }
     config.backend = if backendLir { client.BACKEND_LIR } else { client.BACKEND_X86 }
     config.allocator = if simpleAllocator { 1 } else { 0 }
     unsafe {
@@ -177,6 +353,7 @@ fn begin() -> void {
     c.opaqueBound = opaqueBound
     c.lineMarks = lineMarks
     c.inlined = inlined
+    c.called = called
     fir.initSession(&session, heap.allocator(), config, c, driver.ST_COUNT)
     ready = true
 }
@@ -188,39 +365,72 @@ fn flush() -> void {
     }
 }
 
-// The function whose LIR is `program` (its label first) through the
-// fast back end. True: `program` now holds what the passes made of it
-// and block_count the bound of its labels. False: `program` is as it
-// was (the old way).
-pub fn compile(program: *lir.Lir, block_count: *usize) -> bool {
+fn fill(input: *client.FunctionInput, program: *lir.Lir, fn_obj: usize, frame: usize) -> void {
+    input.*.lir = program
+    input.*.first = 0
+    input.*.end = lir.instCount(program)
+    input.*.symClientCount = if level >= 2 { symCount } else { 0 }
+    input.*.hintCount = 0
+    input.*.client = fn_obj
+    input.*.flags = 0
+    input.*.frame = frame
+    const f = ast.obj(fn_obj)
+    if f.*.isNoinline { input.*.flags |= client.IN_NOINLINE }
+    if f.*.isAlwaysInline { input.*.flags |= client.IN_ALWAYS }
+    if f.*.isInline { input.*.flags |= client.IN_INLINE_DECLARED }
+    unsafe {
+        input.*.symClients = @ptrFromInt([*]const usize, if symCount != 0 { symObjects } else { @intFromPtr(&ready) })
+        input.*.hints = @ptrFromInt([*]const client.FrameHint, @intFromPtr(&ready))
+    }
+}
+
+fn failed() -> void {
+    base.say("mlx-cc: fx: ")
+    base.say(base.bytes(@intFromPtr(session.message.bytes), session.message.length))
+    base.say("\n")
+    base.exit(1)
+}
+
+// The function `fn_obj` whose LIR is `program` (its label first) through
+// the fast back end; `frame` its frame's bytes. True: `program` now
+// holds what the passes made of it, block_count the bound of its labels
+// and `frame` the frame with the places of the bodies inlined. False:
+// `program` is as it was (the old way), or its code is made already
+// (emitted).
+pub fn compile(program: *lir.Lir, block_count: *usize, fn_obj: usize, frame: *usize) -> bool {
     emitted = false
     if level == 0 { return false }
     if !ready { begin() }
     session.config.encoder = if backendLir { 0 } else { @intFromPtr(x86.enc()) }
     var input: client.FunctionInput = undefined
-    input.lir = program
-    input.first = 0
-    input.end = lir.instCount(program)
-    input.symClientCount = 0
-    input.hintCount = 0
-    input.client = 0
-    input.flags = 0
-    input.frame = 0
-    unsafe {
-        input.symClients = @ptrFromInt([*]const usize, @intFromPtr(&ready))
-        input.hints = @ptrFromInt([*]const client.FrameHint, @intFromPtr(&ready))
-    }
+    fill(&input, program, fn_obj, frame.*)
     const status = driver.compile(&session, &input, block_count, true)
     flush()
-    if status == driver.FATAL {
-        base.say("mlx-cc: fx: ")
-        base.say(base.bytes(@intFromPtr(session.message.bytes), session.message.length))
-        base.say("\n")
-        base.exit(1)
-    }
+    if status == driver.FATAL { failed() }
     fir.trim(&session)
     emitted = status == driver.EMITTED
-    return status == driver.TAKEN
+    if status != driver.TAKEN && !emitted { return false }
+    if @intCast(usize, session.frame) > frame.* { frame.* = (@intCast(usize, session.frame) + 15) / 16 * 16 }
+    return !emitted
+}
+
+// The function `fn_obj`, lowered to `program` only for this, as a body
+// for the inliner: kept, or none to be had (stateOf says which).
+pub fn summarize(program: *lir.Lir, fn_obj: usize, frame: usize) -> void {
+    if !ready { begin() }
+    var input: client.FunctionInput = undefined
+    fill(&input, program, fn_obj, frame)
+    var sum: client.Summary = undefined
+    const status = driver.summarize(&session, &input, &sum)
+    flush()
+    if status == driver.FATAL { failed() }
+    fir.trim(&session)
+    if status != driver.TAKEN {
+        setState(fn_obj, client.SUMMARY_OPAQUE)
+        return
+    }
+    setState(fn_obj, client.SUMMARY_BODY)
+    sumAt(bodySums, bodySlot(bodyObjects, bodyCapacity, fn_obj)).* = sum
 }
 
 // MLX_FX_STATS / MLX_CC_STATS: what was taken and what was refused.

@@ -32,8 +32,9 @@
 #   - the C test programs (compiler/cc/tests), built at -O2 with
 #     MLX_FX=1 and with the verifier and the interpreter's comparison
 #     after every pass, print what they should; at least nine functions
-#     in ten are taken; with MLX_FX=0 and without it the objects are the
-#     same bytes;
+#     in ten are taken; the same with MLX_FX=2 (the inliner beside
+#     mlx-cc's own, and alone with MLX_CC_INLINE=0); with MLX_FX=0 and
+#     without it the objects are the same bytes;
 #   - a fence of the compiler's order, a keep_alive and an opaque_value
 #     of the LIR are imported, kept by every pass and exported
 #     (compiler/cc/tests/barriers.c);
@@ -180,8 +181,9 @@ caught=$(sed -n 's/.*refused by the checker \([0-9]*\),.*/\1/p' "$work/mir.out")
 grep -q 'holes 0$' "$work/mir.out" || fail "a wrong allocation passes the checker: $(tail -1 "$work/mir.out")"
 echo "ok   the register allocation: $allocated of 600 random machine functions allocated, checked and simulated; $caught wrong allocations refused by the checker, none taken that the simulation finds wrong"
 
-run_programs() { # DIRECTORY EXTENSION
-    local directory=$1 extension=$2 count=0 name source flags files input status
+run_programs() { # DIRECTORY EXTENSION LEVEL [VARIABLE=VALUE...]
+    local directory=$1 extension=$2 level=$3 count=0 name source flags files input status
+    shift 3
     mkdir -p "$work/run"
     : > "$work/stats"
     for source in "$directory"/*."$extension"; do
@@ -192,7 +194,7 @@ run_programs() { # DIRECTORY EXTENSION
         flags=()
         [[ -f "$directory/$name.flags" ]] && read -r -a flags < "$directory/$name.flags"
         # (One program at a time, under one name: nothing piles up.)
-        MLX_FX=1 MLX_FX_VERIFY=2 MLX_FX_SELFCHECK=2 MLX_FX_STATS=1 "$cc" -O2 "${flags[@]}" -I "$directory" -o "$work/program" "${files[@]}" 2> "$work/program.cc" || fail "$name does not compile with MLX_FX=1: $(grep -v '^fx: ' "$work/program.cc" | head -5)"
+        env "$@" MLX_FX=$level MLX_FX_VERIFY=2 MLX_FX_SELFCHECK=2 MLX_FX_STATS=1 "$cc" -O2 "${flags[@]}" -I "$directory" -o "$work/program" "${files[@]}" 2> "$work/program.cc" || fail "$name does not compile with MLX_FX=$level $*: $(grep -v '^fx: ' "$work/program.cc" | head -5)"
         grep '^fx: ' "$work/program.cc" >> "$work/stats" || true
         [[ -z $(grep -v '^fx: ' "$work/program.cc") ]] || fail "$name: the compiler said: $(grep -v '^fx: ' "$work/program.cc" | head -5)"
         input=/dev/null
@@ -200,16 +202,23 @@ run_programs() { # DIRECTORY EXTENSION
         status=0
         (cd "$work/run" && exec -a "$work/$name" timeout 20 "$work/program" arg < "$input" > "$work/program.out" 2>&1) || status=$?
         echo "exit $status" >> "$work/program.out"
-        cmp -s "$directory/$name.expected" "$work/program.out" || fail "$name prints otherwise with MLX_FX=1 (expected < > got): $(diff "$directory/$name.expected" "$work/program.out" | head -12)"
+        cmp -s "$directory/$name.expected" "$work/program.out" || fail "$name prints otherwise with MLX_FX=$level $* (expected < > got): $(diff "$directory/$name.expected" "$work/program.out" | head -12)"
         count=$((count + 1))
     done
     local seen taken
     seen=$(awk '/^fx: functions seen/ { n += $NF } END { print n + 0 }' "$work/stats")
     taken=$(awk '/^fx: functions taken/ { n += $NF } END { print n + 0 }' "$work/stats")
     (( seen > 0 && taken * 10 >= seen * 9 )) || fail "of $seen functions only $taken are taken"
-    echo "ok   $count programs of $directory at -O2 with MLX_FX=1 print what they should; $taken of $seen functions taken, $(awk '/^fx: selfcheck runs / { n += $NF } END { print n + 0 }' "$work/stats") comparisons by the interpreter"
+    local inlined
+    inlined=$(awk '/^fx: calls inlined/ { n += $NF } END { print n + 0 }' "$work/stats")
+    (( level < 2 || inlined >= ${least_inlined:-0} )) || fail "with MLX_FX=$level $* only $inlined calls are inlined, not the $least_inlined and more of before"
+    echo "ok   $count programs of $directory at -O2 with MLX_FX=$level $* print what they should; $taken of $seen functions taken, $(awk '/^fx: selfcheck runs / { n += $NF } END { print n + 0 }' "$work/stats") comparisons by the interpreter$( (( level >= 2 )) && echo ", $inlined calls inlined")"
 }
-run_programs compiler/cc/tests c
+run_programs compiler/cc/tests c 1
+# (The inliner: beside mlx-cc's own, which takes the small bodies first,
+# and alone, where every call it may take is its own.)
+least_inlined=10 run_programs compiler/cc/tests c 2
+least_inlined=400 run_programs compiler/cc/tests c 2 MLX_CC_INLINE=0
 
 for name in arith atomics bigswitch; do
     "$cc" -O2 -c -o "$work/plain.o" "compiler/cc/tests/$name.c" 2> /dev/null || fail "$name.c does not compile"
@@ -236,5 +245,9 @@ for name in opaque_constant opaque_same opaque_address opaque_double; do
 done
 echo "ok   the LIR's fence of the compiler's order, keep_alive and opaque_value come in and go out: 9 functions of barriers.c keep theirs through the passes"
 
-if [[ ${1:-} == --cpp ]]; then run_programs compiler/cc/tests/cpp cpp; fi
+if [[ ${1:-} == --cpp ]]; then
+    run_programs compiler/cc/tests/cpp cpp 1
+    least_inlined=100 run_programs compiler/cc/tests/cpp cpp 2
+    least_inlined=1000 run_programs compiler/cc/tests/cpp cpp 2 MLX_CC_INLINE=0
+fi
 echo "check_fx: all passed"
