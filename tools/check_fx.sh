@@ -11,6 +11,11 @@
 #   - mem2reg promotes the slots it may and leaves the others
 #     (tests/fx/mem2reg.expected), checked by the interpreter after
 #     every pass;
+#   - sroa divides the objects of tests/fx/sroa.fx it may and leaves the
+#     others (tests/fx/sroa.expected), the same to the interpreter;
+#   - a load takes the value a store or a memzero before it wrote, or
+#     reads the source of a memcpy, and only then
+#     (tests/fx/forward.expected);
 #   - alias.mlx gives every access of tests/fx/alias.fx its class (an
 #     object whose address stays in its own loads and stores is a class
 #     of its own; one given away, merged, stored or used as an index is
@@ -81,6 +86,35 @@ cmp -s "$tests/mem2reg.expected" "$work/mem2reg.out" || fail "mem2reg makes othe
 "$fx" pass all "$tests/ops.fx" > "$work/all.fx" || fail "the passes on ops.fx: $(tail -1 "$work/all.fx")"
 "$fx" compare "$tests/ops.fx" "$work/all.fx" > "$work/all.cmp" || fail "the passes change what a function does: $(grep different "$work/all.cmp")"
 echo "ok   mem2reg promotes four functions' slots and leaves two (an address given away, a narrower read); the passes keep what every test function does"
+
+"$fx" pass sroa,mem2reg,dce,clean "$tests/sroa.fx" > "$work/sroa.out" || fail "sroa: $(tail -1 "$work/sroa.out")"
+cmp -s "$tests/sroa.expected" "$work/sroa.out" || fail "sroa makes otherwise: $(diff "$tests/sroa.expected" "$work/sroa.out" | head -8)"
+"$fx" compare "$tests/sroa.fx" "$work/sroa.out" > "$work/sroa.cmp" || fail "sroa changes what a function does: $(grep different "$work/sroa.cmp")"
+"$fx" pass all "$tests/sroa.fx" > "$work/sroa.all" || fail "the passes on sroa.fx: $(tail -1 "$work/sroa.all")"
+"$fx" compare "$tests/sroa.fx" "$work/sroa.all" > "$work/sroa.cmp" || fail "the passes change what a function of sroa.fx does: $(grep different "$work/sroa.cmp")"
+# Eight come apart whole (no address of a frame object is left);
+# four stay as they are.
+for name in pair floats word cleared chosen merged union; do
+    awk -v f="func @$name " 'index($0, f) == 1 {on = 1; next} /^func / {on = 0} on' "$work/sroa.out" | grep -q 'oaddr' && fail "sroa: @$name keeps an object"
+done
+awk 'index($0, "func @copied ") == 1 {on = 1; next} /^func / {on = 0} on' "$work/sroa.out" | grep -q 'oaddr\|memcpy' && fail "sroa: @copied keeps its object or a memcpy"
+for name in written given indexed straddle; do
+    awk -v f="func @$name " 'index($0, f) == 1 {on = 1; next} /^func / {on = 0} on' "$work/sroa.out" | grep -q 'oaddr' || fail "sroa: @$name lost an object it must keep"
+done
+echo "ok   sroa: eight functions' objects come apart (copies of {int,int} and of four floats, a word with a byte written into it, a memcpy from and to memory, a memzero, addresses through select and phi, a float read as an integer) and four stay (written between phi and load, given away, indexed, a word across two)"
+
+"$fx" pass forward,dce,clean "$tests/forward.fx" > "$work/forward.out" || fail "forward: $(tail -1 "$work/forward.out")"
+cmp -s "$tests/forward.expected" "$work/forward.out" || fail "forward makes otherwise: $(diff "$tests/forward.expected" "$work/forward.out" | head -8)"
+"$fx" compare "$tests/forward.fx" "$work/forward.out" > "$work/forward.cmp" || fail "forward changes what a function does: $(grep different "$work/forward.cmp")"
+"$fx" pass all "$tests/forward.fx" > "$work/forward.all" || fail "the passes on forward.fx: $(tail -1 "$work/forward.all")"
+"$fx" compare "$tests/forward.fx" "$work/forward.all" > "$work/forward.cmp" || fail "the passes change what a function of forward.fx does: $(grep different "$work/forward.cmp")"
+loads() { awk -v f="func @$1 " 'index($0, f) == 1 {on = 1; next} /^func / {on = 0} on' "$work/forward.out" | grep -c ' = load' || true; }
+for name in stored zeroed; do [[ $(loads $name) == 0 ]] || fail "forward: @$name keeps a load"; done
+for name in between narrow rewritten joined called; do [[ $(loads $name) == 1 ]] || fail "forward: @$name has $(loads $name) loads, not 1"; done
+for name in copied chain; do
+    awk -v f="func @$name " 'index($0, f) == 1 {on = 1; next} /^func / {on = 0} on' "$work/forward.out" | grep ' = load' | grep -qv ' v0 + ' && fail "forward: @$name still reads the copy"
+done
+echo "ok   forward: a load reads what a store, a memzero or a memcpy (also through two) brought; it stays behind a store through another pointer, a call that has the address, a wider store, a store into the copy and a join"
 
 "$fx" alias "$tests/alias.fx" > "$work/alias.out" || fail "alias: $(tail -1 "$work/alias.out")"
 cmp -s "$tests/alias.expected" "$work/alias.out" || fail "the alias classes are others: $(diff "$tests/alias.expected" "$work/alias.out" | head -8)"
