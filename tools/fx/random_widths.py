@@ -35,8 +35,15 @@ def main():
     p_type = [None]
 
     def constant(ty=None):
-        value = r.choice(CONSTANTS) if r.random() < 0.8 else r.getrandbits(r.choice([8, 16, 32, 64]))
+        k = r.random()
+        value = r.choice(CONSTANTS) if k < 0.6 else r.getrandbits(r.choice([8, 16, 32, 64])) if k < 0.72 else mask()
         return "((%s)%dul)" % (ty or r.choice(INTS), value)
+
+    def mask():
+        # One bit, a few in a row, all but these: what a flag is set, cleared and asked about with.
+        low = r.randrange(64)
+        few = ((1 << r.choice([1, 1, 1, 2, 3, 8, 16])) - 1) << low
+        return (few if r.random() < 0.4 else ~few) & 0xFFFFFFFFFFFFFFFF
 
     def near():
         # A type as wide as the place, of either sign, as often as any other.
@@ -92,7 +99,7 @@ def main():
         x_type = r.choice(INTS)
         result = r.choice(INTS)
         x = r.choice(["x", "x", casts("x", 1), constant()])
-        kind = r.randrange(22)
+        kind = r.randrange(26)
         first = "" if r.random() < 0.55 else "%s v = %s;%s" % (p_type[0], load, between())
         value = load if first == "" else "v"
         e = narrowed(value)
@@ -142,6 +149,18 @@ def main():
             body = "long sum = 0; for (int i = 0; i < 4; i++) { sum += (%s)p[i]; if (%s %s %s) sum ^= i; } return sum;" % (r.choice(INTS), casts("p[i]"), compare, x)
         elif kind == 20:
             body = "if (%s) return %s; return (%s)x;" % (r.choice(["%s", "!%s"]) % e, r.choice(["other(y)", "7", "%s" % casts(value if first else at)]), result)
+        elif kind == 21:
+            one, low = r.choice([("1u", 31), ("1ul", 63)])
+            count = r.choice(["(x & %d)" % low, "(y & %d)" % low, "((unsigned)y >> 3 & %d)" % low, str(r.randrange(low + 1))])
+            body = "%s; return %s;" % (r.choice(["%s |= %s << %s", "%s &= ~(%s << %s)", "%s ^= %s << %s"]) % (at, one, count), r.choice(["(%s)y" % result, "(%s)%s" % (result, at), "%s & 1" % x]))
+        elif kind == 22:
+            body = "%s = %s %s %s; return %s;" % (r.choice([at, "s[1]", "*q"]), e, compare, x, r.choice(["(%s)y" % result, "s[1]", "%s %s %s" % (x, compare, value)]))
+        elif kind == 23:
+            t = r.choice(["int", "long"])
+            body = "double *d = (double *)p; %s return d[y & 3] > -1e9 && d[y & 3] < 1e9 ? (long)(%s)d[y & 3] : %s;" % (r.choice(["", "d[1] += 1.5;", "d[y & 3] = d[y & 3] * 0.5;"]), t, r.choice(["7", "(long)x", "other(y)"]))
+        elif kind == 24:
+            wide, low = r.choice([("unsigned", 31), ("unsigned long", 63)])
+            body = "if (%s((%s)%s >> (%s & %d) & 1)) return %s; return (%s)x;" % (r.choice(["", "!"]), wide, e, r.choice(["x", "y"]), low, r.choice(["9", "other(y)", "y"]), result)
         else:
             body = "return (%s)(%s + (%s)%s * %s);" % (result, x, r.choice(["unsigned", "unsigned long", "unsigned char"]), e, r.choice(["2", "4", "8", "3", "5"]))
         out.append("__attribute__((noinline)) static %s f%d(%s%s *p, %s *q, %s *s, %s x, long y) { %s%s }"
