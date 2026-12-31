@@ -457,3 +457,15 @@ if [[ ${1:-} == --cpp ]]; then
     least_inlined=1000 run_programs compiler/cc/tests/cpp cpp 2 MLX_FX_BACKEND=x86 MLX_FX_RA=scan
 fi
 echo "check_fx: all passed"
+
+# Values that each read the one before twice: what a pass finds out about
+# one it finds out once. (The lanes of _mm_insert_epi32 were followed anew
+# from each row: 400 of them took eleven seconds of processor time, now
+# one and a half.)
+awk -v steps=400 'BEGIN {
+    print "#include <smmintrin.h>\n__m128i chain(__m128i a, __m128i b) {"
+    for (i = 0; i < steps; i++) print "a = _mm_insert_epi32(_mm_insert_epi32(a, _mm_extract_epi32(b, 1), 2), _mm_extract_epi32(a, 3), 0); b = _mm_add_epi32(a, b);"
+    print "return _mm_add_epi8(a, b); }"
+}' > "$work/chain.c"
+( ulimit -t 6; MLX_FX=2 MLX_FX_BACKEND=x86 "$cc" -O2 -msse4.1 -c -o "$work/chain.o" "$work/chain.c" ) > "$work/chain.err" 2>&1 || fail "a chain of 400 vector operations takes more than 6 s of processor time, or does not compile: $(head -3 "$work/chain.err")"
+echo "ok   a chain of 400 vector operations compiles in seconds"
