@@ -181,6 +181,14 @@ caught=$(sed -n 's/.*refused by the checker \([0-9]*\),.*/\1/p' "$work/mir.out")
 grep -q 'holes 0$' "$work/mir.out" || fail "a wrong allocation passes the checker: $(tail -1 "$work/mir.out")"
 echo "ok   the register allocation: $allocated of 600 random machine functions allocated, checked and simulated; $caught wrong allocations refused by the checker, none taken that the simulation finds wrong"
 
+# Many small ones: a loop in a loop in a dozen instructions is where a
+# piece can begin in front of what the scan has given away already.
+for size in 12 60; do
+    "$fx" random-mir 1 4000 "$size" > "$work/mir.out" || fail "the register allocation on random machine functions of $size instructions: $(grep -v '^random-mir\|^  ' "$work/mir.out" | head -3)"
+    grep -q 'holes 0$' "$work/mir.out" || fail "a wrong allocation passes the checker: $(tail -1 "$work/mir.out")"
+done
+echo "ok   the register allocation of 4000 functions of 12 instructions and 4000 of 60"
+
 run_programs() { # DIRECTORY EXTENSION LEVEL [VARIABLE=VALUE...]
     local directory=$1 extension=$2 level=$3 count=0 name source flags files input status
     shift 3

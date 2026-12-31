@@ -71,6 +71,26 @@ for name in m_choose_equal m_choose_unequal; do
     hasnot "$name" '^(setcc|movzx|test)'
 done
 echo "ok   floats equal and not equal: two jumps or two cmov, no value of 0 or 1"
+for name in m_constant_bytes m_constant_floats m_constants_backward; do
+    [[ $(memory "$name" | wc -l) == 1 ]] || fail "$name: the constants are not one store: $(memory "$name" | tr '\n' ';')"
+done
+for name in m_constants_wide m_constants_three m_constants_volatile; do
+    [[ $(memory "$name" | wc -l) == 2 ]] || fail "$name: not two stores: $(memory "$name" | tr '\n' ';')"
+done
+for name in m_constants_store m_constants_load; do
+    [[ $(memory "$name" | wc -l) == 3 ]] || fail "$name: not three accesses: $(memory "$name" | tr '\n' ';')"
+done
+echo "ok   constants side by side are one store where a store has room for them, and not where one is volatile or another access is between"
+[[ $(memory m_same_value | wc -l) == 0 ]] || fail "m_same_value: stores what the place holds: $(memory m_same_value | tr '\n' ';')"
+[[ $(memory m_same_between | wc -l) == 3 ]] || fail "m_same_between: not a load and two stores: $(memory m_same_between | tr '\n' ';')"
+echo "ok   what the place holds already is not stored, and is where another store is between"
+for name in m_float_bits m_double_bits m_bits_float; do
+    [[ $(memory "$name" | wc -l) == 1 ]] || fail "$name: not one load: $(memory "$name" | tr '\n' ';')"
+    hasnot "$name" '^movq'
+done
+echo "ok   the bits of a float in memory go into the register they are wanted in"
+only m_equal_memory ucomis
+echo "ok   the float in memory is compared in place, whichever side it is"
 has m_low_byte '^test\.1 '
 has m_low_half '^test\.2 '
 only m_byte_in_memory cmp
@@ -84,4 +104,15 @@ for name in m_early_out m_early_load; do
 done
 [[ $(code m_early_load | grep -n -E '\*[1248][+-]' | head -1 | cut -d: -f1) -le 2 ]] || fail "m_early_load: its first load is not at its entry"
 echo "ok   the way that calls nobody has no frame, the other one has"
+has m_local_address '^lea\.8 .*:d@rdi, o'
+hasnot m_local_address '^mov\.8 .*:d@rdi'
+for name in m_outer_factor m_number; do hasnot "$name" '^mov\.'; done
+hasnot m_outer_float '^movs\.8 '
+echo "ok   an object's address is made where it is wanted, and of two factors the one is changed that nobody needs any more"
+# (An `if` of one arm: nothing stands behind the return, or its body does.)
+[[ $(code m_if_body | tail -1) == ret.* ]] || fail "m_if_body: the body stands elsewhere: $(code m_if_body | tr '\n' ';')"
+[[ $(code m_if_calls | tail -1) == jmp.* ]] || fail "m_if_calls: the body stands in the loop: $(code m_if_calls | tr '\n' ';')"
+[[ $(code m_no_pointer | grep -E '^(call|ret)' | head -1) == ret.* ]] || fail "m_no_pointer: no pointer is taken for the usual way: $(code m_no_pointer | tr '\n' ';')"
+[[ $(code m_search | grep -E '^(call|ret)' | head -1) == ret.* ]] || fail "m_search: leaving the loop early is taken for the usual way: $(code m_search | tr '\n' ';')"
+echo "ok   the usual way is fallen into: an if's body in its place, one that calls, a missing pointer and a loop's early way out behind the rest"
 echo "check_fx_select: all passed"

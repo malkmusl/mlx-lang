@@ -9,16 +9,24 @@
 // back into the scan; when none is free the interval that costs least
 // goes to its slot (`price`: how often it is loaded again, a constant's
 // definition cheaper than a load, over how long the register is free
-// then) and comes back before the next instruction that needs it in a
-// register. One that goes inside a loop and is not named in it goes in
-// front of the loop. The blocks stand in ra/order.mlx's order, loops in
-// one piece and what never runs last. A call's destroyed
+// then). One that goes inside a loop and is not named in it goes in
+// front of the loop; one that came into a register and was not named
+// since does not come at all. The blocks stand in ra/order.mlx's order,
+// loops in one piece and what never runs last. A call's destroyed
 // registers are fixed ranges, so an interval that lives across a call
-// gets a callee-saved register or is split round the call.
+// gets a callee-saved register or is split round the call; when none of
+// those is free it takes one from an interval that loses less by going
+// (`worthMore`: what each pays for all its uses behind calls, `loss`).
+//
+// An interval in its slot comes back before the next instruction that
+// needs it in a register, or at the start of a block in front of that,
+// where the ways it is loaded (and stored) on are taken least often
+// (`comeBack`). No piece begins in front of the place the scan has
+// reached (`Scan.now`): the registers there are given away.
 //
 // Every virtual register that is in its slot anywhere is stored there
-// after each of its definitions, so going from a register to the slot
-// costs nothing where it happens and a position between what an
+// after its definitions, or on the ways into the slot where that is done
+// less often, and a position between what an
 // instruction reads and what it writes is a place to do it. Coming
 // back into a register is a load in front of an instruction (or on
 // the edges into a block): ra/resolve.mlx.
@@ -67,6 +75,173 @@ const Scan = struct {
     inactive: [*]u32
     inactiveCount: u32
     inactiveCap: u32
+    // The start of the interval that is looked at. Registers are given
+    // up to here: no piece may begin before it any more.
+    now: u32
+    // Per thing, the last call before it, plus 1 (0: none; a call is what
+    // destroys the registers a call does), and the first one from it on
+    // (the number of things: none). Per block, the positions of
+    // the blocks of its depth or deeper that stand round it without a
+    // gap: its innermost loop.
+    calls: [*]u32
+    ahead: [*]u32
+    loopFrom: [*]u32
+    loopTo: [*]u32
+}
+
+// The registers no callee keeps and that no instruction but a call
+// destroys together: rsi, rdi, r8, r9.
+const CALL_MARK: u32 = 0x3C0
+
+fn measure(sc: *Scan) -> void {
+    const a = sc.*.a
+    const l = &a.*.live
+    const things = l.*.things
+    sc.*.calls = live.u32s(a.*.s, @intCast(usize, things) + 1)
+    var latest: u32 = 0
+    var t: u32 = 0
+    while t < things {
+        sc.*.calls[t] = latest
+        const i = l.*.thingInst[t]
+        t += 1
+        if i != NONE32 && live.clobbersGp(l, i) & CALL_MARK == CALL_MARK { latest = t }
+    }
+    sc.*.calls[things] = latest
+    sc.*.ahead = live.u32s(a.*.s, @intCast(usize, things) + 1)
+    sc.*.ahead[things] = things
+    while t > 0 {
+        t -= 1
+        sc.*.ahead[t] = if sc.*.calls[t + 1] == t + 1 { t } else { sc.*.ahead[t + 1] }
+    }
+    // The blocks as they stand, and whose loops are open.
+    const blocks = @intCast(usize, a.*.m.*.blockCount)
+    sc.*.loopFrom = live.u32s(a.*.s, blocks)
+    sc.*.loopTo = live.u32s(a.*.s, blocks)
+    const open = live.u32s(a.*.s, blocks)
+    var opened: usize = 0
+    var at: u32 = 0
+    while at < things * 2 {
+        const b = l.*.thingBlock[at / 2]
+        var from = at
+        while opened > 0 && l.*.depth[open[opened - 1]] >= l.*.depth[b] {
+            opened -= 1
+            const other = open[opened]
+            // (One as deep ends no loop: it is in the same one.)
+            if l.*.depth[other] > l.*.depth[b] { sc.*.loopTo[other] = at } else { sc.*.loopTo[other] = NONE32 }
+            from = sc.*.loopFrom[other]
+        }
+        sc.*.loopFrom[b] = from
+        open[opened] = b
+        opened += 1
+        at = l.*.blockTo[b]
+    }
+    while opened > 0 {
+        opened -= 1
+        sc.*.loopTo[open[opened]] = things * 2
+    }
+    // Backwards: the end of the next one as deep is this one's.
+    while at > 0 {
+        const b = l.*.thingBlock[at / 2 - 1]
+        if sc.*.loopTo[b] == NONE32 { sc.*.loopTo[b] = sc.*.loopTo[open[l.*.depth[b]]] }
+        open[l.*.depth[b]] = b
+        at = l.*.blockFrom[b]
+    }
+}
+
+// Whether a call is between what is written at or after `from` and what
+// is read at `to`.
+fn called(sc: *Scan, from: u32, to: u32) -> bool { return sc.*.calls[to / 2] > (from + 1) / 2 }
+
+// How often the way from block q to block b is taken.
+fn way(a: *iv.Alloc, q: u32, b: u32) -> u64 {
+    const one = a.*.m.*.blocks[q].freq
+    const other = a.*.m.*.blocks[b].freq
+    return @intCast(u64, if one < other { one } else { other }) * 16 + 1
+}
+
+const MOST_BLOCKS: u32 = 64
+
+// Where a value that waits in its slot from `from` on comes back into a
+// register for its use at `use`: there, or at the start of a block
+// between them, where fewer ways lead out of the blocks it waits in
+// (each has a load) and into them (each has a store): in front of a loop
+// it is only read in, behind a call on a way seldom taken. Not in front
+// of a call, which would send it away again. `cost`: how often that is.
+fn comeBack(sc: *Scan, v: u32, from: u32, use: u32, cost: *u64) -> u32 {
+    const a = sc.*.a
+    const l = &a.*.live
+    const m = a.*.m
+    cost.* = often(a, use)
+    const last = l.*.thingBlock[use / 2]
+    var b = l.*.thingBlock[from / 2]
+    const g = l.*.globalOf[v]
+    if b == last || g == NONE32 { return use }
+    const begin = l.*.blockFrom[b]
+    const words = @intCast(usize, l.*.words)
+    const word = @intCast(usize, g >> 6)
+    const shift = @intCast(u6, g & 63)
+    // (Stored on each way in, or where it is defined: resolve.mlx.)
+    const stores = a.*.remat[v] == 0
+    var once: u64 = 0xFFFFFFFFFFFFFFFF
+    if m.*.vregs[v].def < m.*.instCount { once = often(a, l.*.instPos[m.*.vregs[v].def]) }
+    const after = if called(sc, from, use) { sc.*.calls[use / 2] * 2 - 1 } else { from }
+    var place = use
+    var least: u64 = 0xFFFFFFFFFFFFFFFF
+    // The ways out to later blocks and to earlier ones; the ways in.
+    var over: u64 = 0
+    var back: u64 = 0
+    var into: u64 = 0
+    var steps: u32 = 0
+    while true {
+        const at = l.*.blockFrom[b]
+        if at != begin && (l.*.liveIn[@intCast(usize, b) * words + word] >> shift) & 1 != 0 {
+            var p = l.*.predStart[b]
+            while p < l.*.predStart[b + 1] {
+                const q = l.*.preds[p]
+                p += 1
+                const each = way(a, q, b)
+                if l.*.blockFrom[q] >= begin && l.*.blockFrom[q] < at {
+                    over = if over > each { over - each } else { 0 }
+                } else if stores && q != b {
+                    into += each
+                }
+            }
+        }
+        if b == last { break }
+        if steps == MOST_BLOCKS || a.*.s.*.config.plain & client.PLAIN_WAYS != 0 {
+            const old = outOfLoops(a, from, use)
+            if old != use { cost.* = often(a, old - 1) }
+            return old
+        }
+        steps += 1
+        var k: u32 = 0
+        while k < 2 {
+            const t = if k == 0 { m.*.blocks[b].succ0 } else { m.*.blocks[b].succ1 }
+            k += 1
+            if t == NONE32 || (l.*.liveIn[@intCast(usize, t) * words + word] >> shift) & 1 == 0 { continue }
+            const each = way(a, b, t)
+            if l.*.blockFrom[t] > at {
+                over += each
+            } else if l.*.blockFrom[t] <= begin {
+                back += each
+            } else if stores && t != b {
+                // (Counted as a way in when `t` was looked at.)
+                into = if into > each { into - each } else { 0 }
+            }
+        }
+        const next = l.*.blockTo[b]
+        const all = over + back + (if into < once { into } else { once })
+        if next > after && all <= least {
+            least = all
+            place = next
+        }
+        b = l.*.thingBlock[next / 2]
+    }
+    a.*.work += @intCast(u64, steps)
+    cost.* += back + (if into < once { into } else { once })
+    if place == use || least * 4 >= cost.* * 3 { return use }
+    cost.* = least
+    return place
 }
 
 fn push(sc: *Scan, id: u32) -> void {
@@ -176,6 +351,31 @@ fn splitPlace(a: *iv.Alloc, id: u32, pos: u32, limit: u32) -> u32 {
     return place
 }
 
+// Where interval `id`, last named at `last` and without its register from
+// `place` on, leaves it: behind that use, so that it is not brought into
+// the register on ways that join between the two; but behind the loops
+// that end there, and not where more ways go than at `place`.
+fn goes(sc: *Scan, id: u32, last: u32, place: u32) -> u32 {
+    const a = sc.*.a
+    const l = &a.*.live
+    var at = (last | 1) + 1
+    if at >= place { return place }
+    var b = l.*.thingBlock[at / 2]
+    var least = l.*.depth[b]
+    const end = l.*.blockFrom[l.*.thingBlock[place / 2]]
+    while l.*.blockFrom[b] != end {
+        const start = l.*.blockTo[b]
+        b = l.*.thingBlock[start / 2]
+        if l.*.depth[b] < least {
+            least = l.*.depth[b]
+            at = start
+        }
+    }
+    if often(a, at) > often(a, place) { return place }
+    const cut = splitPlace(a, id, last, at)
+    return if cut == NONE32 { place } else { cut }
+}
+
 fn splitTail(sc: *Scan, id: u32, place: u32) -> void {
     const a = sc.*.a
     const tail = iv.split(a, id, place)
@@ -184,11 +384,9 @@ fn splitTail(sc: *Scan, id: u32, place: u32) -> void {
     push(sc, tail)
 }
 
-// Where a value that waits in its slot from `from` comes back into a
-// register for its use at `use`: at the use, or, when the use is in a
-// loop the wait began outside of, at the start of the block that follows
-// the last block of the least depth between them, so that the load is
-// not repeated in the loop.
+// Where a loop that `use` is in and `from` is not begins: the start of
+// the block that follows the last block of the least depth between them
+// (none: `use`).
 fn outOfLoops(a: *iv.Alloc, from: u32, use: u32) -> u32 {
     const l = &a.*.live
     const first = l.*.blockFrom[l.*.thingBlock[from / 2]]
@@ -210,35 +408,172 @@ fn outOfLoops(a: *iv.Alloc, from: u32, use: u32) -> u32 {
 fn often(a: *iv.Alloc, pos: u32) -> u64 { return @intCast(u64, a.*.m.*.blocks[a.*.live.thingBlock[pos / 2]].freq) * 16 + 1 }
 
 // What it costs when interval `id` is in its slot from `pos` up to its
-// next use at or after `named`: the load there (or in front of its loop,
-// or on the way back to the loop's start where no use follows), twice as
-// dear as a constant made again, and the store, if nothing is stored
-// yet. `until` is that use, or the interval's end.
-fn price(a: *iv.Alloc, id: u32, pos: u32, named: u32, until: *u32) -> u64 {
+// next use at or after `named`: the load where it comes back (on the way
+// back to the loop's start where no use follows), twice as dear as a
+// constant made again, and the store, if nothing is stored yet. `until`
+// is that use, or the interval's end.
+fn price(sc: *Scan, id: u32, pos: u32, named: u32, until: *u32) -> u64 {
+    const a = sc.*.a
     const it = &a.*.intervals[id]
     const v = it.*.vreg
     const next = iv.firstUse(a, id, named, 0)
     var load: u64 = 0
     if next == NONE32 {
         until.* = it.*.to
-        if it.*.to > pos { load = often(a, it.*.to - 1) }
+        if it.*.to > pos { _ = comeBack(sc, v, pos, it.*.to - 1, &load) }
     } else {
         until.* = next
-        const place = outOfLoops(a, pos, next)
-        load = often(a, if place == next { next } else { place - 1 })
+        _ = comeBack(sc, v, pos, next, &load)
     }
     if a.*.remat[v] != 0 { return load }
     load *= 2
-    if a.*.needsSlot[v] == 0 {
-        var store = often(a, pos)
-        const def = a.*.m.*.vregs[v].def
-        if def != NONE32 && def < a.*.m.*.instCount {
-            const once = often(a, a.*.live.instPos[def])
-            if once < store { store = once }
-        }
-        load += store
-    }
+    if a.*.needsSlot[v] == 0 { load += stored(a, v, pos) }
     return load
+}
+
+const DEAR: u64 = 0x3FFFFFFFFFFFFFFF
+const MOST_USES: u32 = 64
+
+// How often a value is loaded for `to` that is in its slot from `from`
+// on (`gone`) or from the first call behind it.
+fn loaded(sc: *Scan, v: u32, from: u32, to: u32, gone: bool) -> u64 {
+    const since = if gone || !called(sc, from, to) { from } else { sc.*.ahead[(from + 1) / 2] * 2 + 1 }
+    var cost: u64 = 0
+    _ = comeBack(sc, v, since, to, &cost)
+    return cost
+}
+
+// The same for the way back to the start of the innermost loop round
+// `last`, when nothing up to `limit` names the value in the loop any
+// more and there is a call (0: not so).
+fn again(sc: *Scan, v: u32, last: u32, limit: u32) -> u64 {
+    const a = sc.*.a
+    const b = a.*.live.thingBlock[last / 2]
+    if a.*.live.depth[b] == 0 { return 0 }
+    const end = sc.*.loopTo[b]
+    if end > limit || a.*.intervals[v].from > sc.*.loopFrom[b] || !called(sc, last, end) { return 0 }
+    return loaded(sc, v, last, end - 1, false)
+}
+
+// What it costs from `pos` on that interval `id` has no register that a
+// call leaves alone: a load (twice as dear as a constant made again) for
+// each use with a call before it, and the store. `held`: it is in some
+// register up to the next call. Not looked at further than `most`.
+fn loss(sc: *Scan, id: u32, pos: u32, held: bool, most: u64) -> u64 {
+    const a = sc.*.a
+    const it = &a.*.intervals[id]
+    const v = it.*.vreg
+    const unit: u64 = if a.*.remat[v] != 0 { 1 } else { 2 }
+    var total: u64 = 0
+    var last = pos
+    var gone = !held
+    var steps: u32 = 0
+    var u = it.*.useCur
+    if u == NONE32 || a.*.uses[u].pos > pos { u = it.*.uses }
+    while u != NONE32 {
+        const use = a.*.uses[u].pos
+        if use >= pos {
+            total += again(sc, v, last, use) * unit
+            if gone || called(sc, last, use) { total += loaded(sc, v, last, use, gone) * unit }
+            gone = false
+            last = use
+            steps += 1
+            if total >= most || steps > MOST_USES { break }
+        }
+        u = a.*.uses[u].next
+    }
+    a.*.work += @intCast(u64, steps)
+    if steps > MOST_USES { return DEAR }
+    if it.*.to > last && called(sc, last, it.*.to) {
+        const round = again(sc, v, last, it.*.to)
+        total += (if round != 0 { round } else { loaded(sc, v, last, it.*.to - 1, gone) }) * unit
+    }
+    if total != 0 && unit == 2 && a.*.needsSlot[v] == 0 { total += stored(a, v, pos) }
+    return total
+}
+
+fn stored(a: *iv.Alloc, v: u32, pos: u32) -> u64 {
+    const store = often(a, pos)
+    const def = a.*.m.*.vregs[v].def
+    if def != NONE32 && def < a.*.m.*.instCount {
+        const once = often(a, a.*.live.instPos[def])
+        if once < store { return once }
+    }
+    return store
+}
+
+// Whether an active interval can leave its register at `pos` and is not
+// named before the next instruction: nothing brings it back between what
+// an instruction reads and what it writes.
+fn leaves(a: *iv.Alloc, id: u32, pos: u32) -> bool {
+    return evictable(a, id, pos) && iv.firstUse(a, id, pos, 0) > pos + 1
+}
+
+// The interval lives across a call and no register is free for all of
+// its life: the one of a value that loses less by going than this one by
+// staying in registers a call destroys (NONE32: none).
+fn worthMore(sc: *Scan, id: u32) -> u32 {
+    const a = sc.*.a
+    const pos = a.*.intervals[id].from
+    const own = loss(sc, id, pos, true, DEAR)
+    if own == 0 { return NONE32 }
+    var best: u32 = NONE32
+    var least = own
+    var reg: u32 = 0
+    while reg < 16 {
+        if (regs.CALLEE_SAVED >> @intCast(u5, reg)) & 1 != 0 && iv.allocatable(a, reg) && iv.fixedIntersection(a, a.*.intervals[id].ranges, reg) == NONE32 {
+            var cost: u64 = 0
+            var k: u32 = 0
+            while k < sc.*.activeCount && cost < least {
+                const other = sc.*.active[k]
+                if a.*.intervals[other].reg == reg { cost += if leaves(a, other, pos) { loss(sc, other, pos, false, least) } else { DEAR } }
+                k += 1
+            }
+            k = 0
+            while k < sc.*.inactiveCount && cost < least {
+                const other = &a.*.intervals[sc.*.inactive[k]]
+                if other.*.reg == reg && iv.intersection(a, other.*.cur, a.*.intervals[id].ranges) != NONE32 { cost = DEAR }
+                k += 1
+            }
+            if cost < least {
+                least = cost
+                best = reg
+            }
+        }
+        reg += 1
+    }
+    return best
+}
+
+// The active intervals of the register leave it at `pos`.
+fn evict(sc: *Scan, reg: u32, pos: u32) -> bool {
+    const a = sc.*.a
+    var k: u32 = 0
+    while k < sc.*.activeCount {
+        const other_id = sc.*.active[k]
+        if a.*.intervals[other_id].reg == reg {
+            sc.*.activeCount -= 1
+            sc.*.active[k] = sc.*.active[sc.*.activeCount]
+            var rest = other_id
+            if a.*.intervals[other_id].from < pos {
+                // (Not named since a loop began that this place is in:
+                // it goes in front of the loop, not in every round.)
+                // One that came here and was not named since did not have
+                // to come at all.
+                const last = iv.lastUse(a, other_id, pos)
+                if last != NONE32 {
+                    const place = outOfLoops(a, last, pos)
+                    rest = iv.split(a, other_id, if place > a.*.intervals[other_id].from { place } else { pos })
+                }
+            }
+            a.*.intervals[rest].reg = iv.NOREG
+            a.*.intervals[rest].hintReg = reg
+            if !toSlot(sc, rest, true) { return false }
+        } else {
+            k += 1
+        }
+    }
+    return true
 }
 
 // The interval goes to its slot from its start; what follows the next
@@ -255,13 +590,20 @@ fn toSlot(sc: *Scan, id: u32, hoist: bool) -> bool {
     it.*.reg = iv.SPILL
     a.*.spills += 1
     if a.*.remat[it.*.vreg] == 0 { a.*.needsSlot[it.*.vreg] = 1 }
-    if first != NONE32 {
-        var place = first
-        if hoist { place = outOfLoops(a, it.*.from, first) }
-        const child = iv.split(a, id, place)
-        if a.*.intervals[child].from < first { a.*.intervals[child].flags |= iv.I_HOIST }
-        push(sc, child)
-    }
+    // (Where nothing names it any more, it can still be in a register on
+    // the ways that lead on.)
+    const use = if first != NONE32 { first } else { it.*.to - 1 }
+    // (An evicted one can begin before `now`, in front of a loop.)
+    const since = if it.*.from > sc.*.now { it.*.from } else { sc.*.now }
+    var place = use
+    var cost: u64 = 0
+    if hoist && use > since { place = comeBack(sc, it.*.vreg, since, use, &cost) }
+    if first == NONE32 && place == use { return true }
+    const wished = it.*.hintReg
+    const child = iv.split(a, id, place)
+    if a.*.intervals[child].hintReg == NONE32 { a.*.intervals[child].hintReg = wished }
+    if a.*.intervals[child].from < use { a.*.intervals[child].flags |= iv.I_HOIST }
+    push(sc, child)
     return true
 }
 
@@ -309,11 +651,12 @@ fn tryFree(sc: *Scan, id: u32) -> bool {
     }
     if it.*.flags & iv.I_HOIST != 0 {
         it.*.flags &= ~iv.I_HOIST
-        const need = iv.firstUse(a, id, pos, iv.U_MUST)
+        const named = iv.firstUse(a, id, pos, iv.U_MUST)
+        const need = if named != NONE32 { named } else { it.*.to - 1 }
         var held = false
         r = 0
         while r < 16 {
-            if need != NONE32 && free[r] > need { held = true }
+            if free[r] > need { held = true }
             r += 1
         }
         if !held {
@@ -374,6 +717,15 @@ fn tryFree(sc: *Scan, id: u32) -> bool {
         it.*.reg = best
         return true
     }
+    if class == 0 && a.*.s.*.config.plain & client.PLAIN_FIRST == 0 && called(sc, pos, it.*.to) {
+        const reg = worthMore(sc, id)
+        if reg != NONE32 {
+            it.*.reg = reg
+            if evict(sc, reg, pos) { return true }
+            if a.*.failure == iv.FAIL_NONE { a.*.failure = iv.FAIL_REGISTERS }
+            return false
+        }
+    }
     // Free only for a while: the one free longest, the wished one first.
     var longest: u32 = 0
     if wish != NONE32 {
@@ -391,8 +743,14 @@ fn tryFree(sc: *Scan, id: u32) -> bool {
     if best == NONE32 || longest <= pos { return false }
     const place = splitPlace(a, id, pos, longest)
     if place == NONE32 { return false }
+    const last = iv.lastUse(a, id, place)
+    if last == NONE32 && (a.*.remat[it.*.vreg] != 0 || a.*.needsSlot[it.*.vreg] != 0 || often(a, pos) <= often(a, place)) {
+        // Nobody names it before the register is lost: it need not have
+        // one.
+        return toSlot(sc, id, true)
+    }
     it.*.reg = best
-    splitTail(sc, id, place)
+    splitTail(sc, id, if last == NONE32 { place } else { goes(sc, id, last, place) })
     return true
 }
 
@@ -430,7 +788,7 @@ fn allocateBlocked(sc: *Scan, id: u32) -> bool {
         const other = &a.*.intervals[other_id]
         if other.*.reg >= base && other.*.reg < base + 16 {
             if evictable(a, other_id, pos) {
-                costs[other.*.reg - base] += price(a, other_id, pos, pos, &until)
+                costs[other.*.reg - base] += price(sc, other_id, pos, pos, &until)
                 if until < use[other.*.reg - base] { use[other.*.reg - base] = until }
                 if a.*.remat[other.*.vreg] == 0 { made[other.*.reg - base] = false }
             } else {
@@ -445,7 +803,7 @@ fn allocateBlocked(sc: *Scan, id: u32) -> bool {
         const other = &a.*.intervals[other_id]
         if other.*.reg >= base && other.*.reg < base + 16 && use[other.*.reg - base] != 0 {
             if iv.intersection(a, other.*.cur, a.*.intervals[id].ranges) != NONE32 {
-                costs[other.*.reg - base] += price(a, other_id, pos, pos, &until)
+                costs[other.*.reg - base] += price(sc, other_id, pos, pos, &until)
                 if until < use[other.*.reg - base] { use[other.*.reg - base] = until }
                 if a.*.remat[other.*.vreg] == 0 { made[other.*.reg - base] = false }
             }
@@ -471,7 +829,7 @@ fn allocateBlocked(sc: *Scan, id: u32) -> bool {
     const forced = iv.usesAt(a, id, pos) & iv.U_MUST != 0
     var mine: u64 = NEVER_CHEAP
     if !forced {
-        var cost = price(a, id, pos, if first_any == pos { pos + 1 } else { pos }, &until)
+        var cost = price(sc, id, pos, if first_any == pos { pos + 1 } else { pos }, &until)
         if first_any == pos { cost += often(a, pos) }
         mine = perPlace(cost, pos, until)
     }
@@ -524,27 +882,7 @@ fn allocateBlocked(sc: *Scan, id: u32) -> bool {
     } else {
         a.*.intervals[id].reg = best
     }
-    k = 0
-    while k < sc.*.activeCount {
-        const other_id = sc.*.active[k]
-        if a.*.intervals[other_id].reg == best {
-            sc.*.activeCount -= 1
-            sc.*.active[k] = sc.*.active[sc.*.activeCount]
-            var rest = other_id
-            if a.*.intervals[other_id].from < pos {
-                // (Not named since a loop began that this place is in:
-                // it goes in front of the loop, not in every round.)
-                const last = iv.lastUse(a, other_id, pos)
-                var place = pos
-                if last != NONE32 { place = outOfLoops(a, last, pos) }
-                rest = iv.split(a, other_id, if place > a.*.intervals[other_id].from { place } else { pos })
-            }
-            a.*.intervals[rest].reg = iv.NOREG
-            if !toSlot(sc, rest, true) { return false }
-        } else {
-            k += 1
-        }
-    }
+    if !evict(sc, best, pos) { return false }
     k = 0
     while k < sc.*.inactiveCount {
         const other_id = sc.*.inactive[k]
@@ -581,6 +919,8 @@ fn scan(a: *iv.Alloc) -> bool {
     sc.inactiveCap = 64
     sc.inactive = live.u32s(s, 64)
     sc.inactiveCount = 0
+    sc.now = 0
+    measure(&sc)
     var v: u32 = 0
     const roots = a.*.intervalCount
     while v < roots {
@@ -591,6 +931,7 @@ fn scan(a: *iv.Alloc) -> bool {
     while sc.heapCount > 0 {
         const id = pop(&sc)
         const pos = a.*.intervals[id].from
+        sc.now = pos
         // What ended goes, what is in a hole waits.
         var k: u32 = 0
         while k < sc.activeCount {
@@ -639,6 +980,7 @@ fn scan(a: *iv.Alloc) -> bool {
             continue
         }
         if !tryFree(&sc, id) {
+            if a.*.failure != iv.FAIL_NONE { return false }
             if sc.unhoist {
                 // No register is free up to the use in the loop: the
                 // value waits in its slot up to the use after all.

@@ -18,8 +18,9 @@
 // its slot, are made behind the prologue instead, and outside the one
 // register stands for the other: what reads the callee-saved one there
 // reads the parameter's own, what writes it writes that. For that
-// nothing outside may write the parameter's register itself, nor read it
-// where the other is written.
+// nothing outside may write the parameter's register itself, and where
+// the other is written, nothing outside or behind the frame may read the
+// parameter's own any more.
 //
 // It runs behind the allocation's checker and the peepholes, before the
 // layout; it changes places (Result.locations), marks the moves
@@ -117,10 +118,89 @@ fn needs(x: *const Shrink, id: u32) -> bool {
     return false
 }
 
+fn placeBit(place: u32) -> u32 { return @intCast(u32, 1) << @intCast(u5, place) }
+
+// The registers the instruction writes: what it defines, its scratch
+// registers, what it destroys.
+fn writes(x: *const Shrink, rows: [*]insts.Row, id: u32) -> u32 {
+    const m = x.*.m
+    const inst = &m.*.insts[id]
+    var written = rows[inst.*.op].clobbers & 0xFFFF
+    if rows[inst.*.op].clobbers & insts.CLOBBERS_XMM != 0 { written |= 0xFFFF0000 }
+    if m.*.clobberCount != 0 && m.*.clobberOf[id] != NONE32 { written |= (m.*.clobbers[m.*.clobberOf[id]] & 0xFFFF) | (m.*.clobbers[m.*.clobberOf[id] + 1] << 16) }
+    var k: u32 = 0
+    while k < @intCast(u32, inst.*.count) {
+        const word = m.*.operands[inst.*.first + k]
+        if mir.kindOf(word) == mir.K_REG && (mir.roleOf(word) & mir.ROLE_DEF != 0 || mir.isTemp(word)) && placeAt(x, inst, k) < 32 { written |= placeBit(placeAt(x, inst, k)) }
+        if mir.kindOf(word) == mir.K_PHYS && mir.roleOf(word) & mir.ROLE_DEF != 0 { written |= placeBit(live.physOf(word)) }
+        k += 1
+    }
+    return written
+}
+
+// The registers whose values from outside the blocks behind the frame
+// read.
+fn behind(x: *const Shrink, outside: [*]const u8, rows: [*]insts.Row) -> u32 {
+    const m = x.*.m
+    const s = m.*.session
+    const mark = ir.mark(s)
+    const bytes = (@intCast(usize, m.*.blockCount) + 1) * 4
+    var wanted: [*]u32 = undefined
+    var made: [*]u32 = undefined
+    unsafe {
+        wanted = @ptrCast([*]u32, ir.alloc(s, bytes, 4))
+        made = @ptrCast([*]u32, ir.alloc(s, bytes, 4))
+    }
+    var b: u32 = 0
+    while b < m.*.blockCount {
+        var before: u32 = 0
+        var done: u32 = 0
+        var k: u32 = 0
+        while outside[b] == 0 && k < m.*.blocks[b].count {
+            const id = m.*.blocks[b].first + k
+            const inst = &m.*.insts[id]
+            k += 1
+            if inst.*.flags & mir.MI_DEAD != 0 { continue }
+            var n: u32 = 0
+            while n < @intCast(u32, inst.*.count) {
+                const word = m.*.operands[inst.*.first + n]
+                const used = mir.roleOf(word) & mir.ROLE_USE != 0 && !mir.isTemp(word)
+                if used && mir.kindOf(word) == mir.K_REG && placeAt(x, inst, n) < 32 { before |= placeBit(placeAt(x, inst, n)) & ~done }
+                if used && mir.kindOf(word) == mir.K_PHYS { before |= placeBit(live.physOf(word)) & ~done }
+                n += 1
+            }
+            done |= writes(x, rows, id)
+        }
+        wanted[b] = before
+        made[b] = done
+        b += 1
+    }
+    var read: u32 = 0
+    var changed = true
+    while changed {
+        changed = false
+        b = m.*.blockCount
+        while b > 0 {
+            b -= 1
+            var after: u32 = 0
+            if m.*.blocks[b].succ0 != NONE32 && outside[m.*.blocks[b].succ0] == 0 { after |= wanted[m.*.blocks[b].succ0] }
+            if m.*.blocks[b].succ1 != NONE32 && outside[m.*.blocks[b].succ1] == 0 { after |= wanted[m.*.blocks[b].succ1] }
+            if outside[b] != 0 {
+                read |= after
+            } else if after & ~made[b] & ~wanted[b] != 0 {
+                wanted[b] |= after & ~made[b]
+                changed = true
+            }
+        }
+    }
+    ir.release(s, mark)
+    return read
+}
+
 // Whether the entry's moves give a register that is written outside
-// its value from one that is read there too: then the one cannot stand
-// for the other.
-fn mixed(x: *const Shrink, outside: [*]const u8) -> bool {
+// its value from one that is read there too, or behind the frame: then
+// the one cannot stand for the other.
+fn mixed(x: *const Shrink, outside: [*]const u8, rows: [*]insts.Row) -> bool {
     const m = x.*.m
     // The parameters' registers whose stand-ins are written, and those
     // read under their own name (by two moves: neither).
@@ -158,7 +238,8 @@ fn mixed(x: *const Shrink, outside: [*]const u8) -> bool {
         }
         b += 1
     }
-    return written & read != 0
+    if written & read != 0 { return true }
+    return written != 0 && written & behind(x, outside, rows) != 0
 }
 
 // Whether an instruction outside writes a register a move reads.
@@ -166,17 +247,8 @@ fn overwrites(x: *const Shrink, rows: [*]insts.Row, id: u32) -> bool {
     const m = x.*.m
     const inst = &m.*.insts[id]
     if inst.*.op == insts.ENTRY || moveOf(x, id) != NONE32 { return false }
-    var written = rows[inst.*.op].clobbers & 0xFFFF
-    if rows[inst.*.op].clobbers & insts.CLOBBERS_XMM != 0 { written |= 0xFFFF0000 }
-    if m.*.clobberCount != 0 && m.*.clobberOf[id] != NONE32 { written |= (m.*.clobbers[m.*.clobberOf[id]] & 0xFFFF) | (m.*.clobbers[m.*.clobberOf[id] + 1] << 16) }
+    const written = writes(x, rows, id)
     var k: u32 = 0
-    while k < @intCast(u32, inst.*.count) {
-        const word = m.*.operands[inst.*.first + k]
-        if mir.kindOf(word) == mir.K_REG && (mir.roleOf(word) & mir.ROLE_DEF != 0 || mir.isTemp(word)) && placeAt(x, inst, k) < 32 { written |= @intCast(u32, 1) << @intCast(u5, placeAt(x, inst, k)) }
-        if mir.kindOf(word) == mir.K_PHYS && mir.roleOf(word) & mir.ROLE_DEF != 0 { written |= @intCast(u32, 1) << @intCast(u5, live.physOf(word)) }
-        k += 1
-    }
-    k = 0
     while k < x.*.count {
         if (written >> @intCast(u5, x.*.from[k])) & 1 != 0 { return true }
         k += 1
@@ -318,7 +390,7 @@ pub fn place(m: *mir.MFunc, a: *const mir.Result) -> void {
         }
         b += 1
     }
-    if mixed(&x, outside) { return }
+    if mixed(&x, outside, rows) { return }
     // It is done.
     b = 0
     while b < m.*.blockCount {

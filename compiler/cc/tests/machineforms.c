@@ -161,6 +161,72 @@ APART int byte_twice(long x) { unsigned char c = x; return c ? c + 1 : -1; }
 APART unsigned long m_choose_words(unsigned a, unsigned b, int c) { return (c > 3 ? (unsigned long)a : (unsigned long)b) << 8 >> 4; }
 APART long choose_signed(int a, int b, int c) { return c > 3 ? (long)a : (long)b; }
 
+// Constants side by side are one store; a store or a load of another place
+// between them ends it.
+typedef union { unsigned char bytes[16]; uint16_t halves[8]; uint32_t words[4]; float floats[4]; } Row;
+APART void m_constant_bytes(Row *r) { r->bytes[4] = 'a'; r->bytes[5] = 'b'; r->bytes[6] = 'c'; r->bytes[7] = 0xFF; }
+APART void m_constant_floats(Row *r) { r->floats[0] = 1.0f; r->floats[1] = 0.0f; }
+APART void m_constants_backward(Row *r) { r->words[3] = 0xFFFFFFFF; r->words[2] = 0x80000005; }
+APART void m_constants_wide(Row *r) { r->words[0] = 3; r->words[1] = 4; }
+APART void m_constants_three(Row *r) { r->bytes[1] = 1; r->bytes[2] = 2; r->bytes[3] = 3; }
+APART void m_constants_store(Row *r, uint32_t *q) { r->words[0] = 7; *q = 9; r->words[1] = 0; }
+APART uint32_t m_constants_load(Row *r, uint32_t *q) { r->words[0] = 7; uint32_t was = *q; r->words[1] = 0; return was; }
+APART void m_constants_volatile(volatile uint32_t *p) { p[0] = 7; p[1] = 0; }
+APART void constants_indexed(Row *r, long i) { r[i].halves[0] = 0x1234; r[i].halves[1] = 0x5678; r[i].halves[4] = 1; r[i + 1].halves[5] = 2; }
+// What the place holds already is not stored, when nobody may have
+// written it.
+APART void m_same_value(Node *n) { int a = n->count; a++; n->count = a; a = n->count; a--; n->count = a; }
+APART void m_same_between(int *p, int *q) { int a = *p; *q = 3; *p = a; }
+// A float's bits go from memory into the register they are wanted in, and
+// back.
+typedef union { float f; int32_t i; double d; int64_t l; } Bits;
+APART int m_float_bits(const Bits *b) { Bits c; c.f = b->f; return c.i < 0 ? -(c.i & 0x7FFFFFFF) : c.i; }
+APART long m_double_bits(const Bits *b) { Bits c; c.d = b->d; return c.l >> 52; }
+APART float m_bits_float(const Bits *b, float x) { Bits c; c.i = b->i; return c.f * x + c.f; }
+APART double bits_twice(const Bits *b) { Bits c; c.d = b->d; return c.d * 2 + (double)(c.l & 0xFF); }
+// Equal does not ask which is which: the one in memory is read in place.
+APART void m_equal_memory(const float *p, float x) { if (*p == x) tick(4); }
+APART int least_and_most(const int *p, int n) {
+    int least = p[0], most = p[0], turns = 0;
+    for (int i = 1; i < n; i++) { least = p[i] < least ? p[i] : least; turns += most < p[i]; most = most < p[i] ? p[i] : most; }
+    return most * 100 + least * 3 + turns;
+}
+APART long saturating(const long *p, int n) {
+    long sum = 0, low = 0;
+    for (int i = 0; i < n; i++) {
+        sum += p[i]; sum = sum > 0x7FFFFFFF ? 0x7FFFFFFF : sum < -0x7FFFFFFFl - 1 ? -0x7FFFFFFFl - 1 : sum;
+        low -= p[i] * 3; if (low > 0x7FFFFFFF) low = 0x7FFFFFFF; if (low < -0x7FFFFFFFl - 1) low = -0x7FFFFFFFl - 1;
+    }
+    return sum * 7 + low;
+}
+// The small places of a frame lie next to rbp, the large ones behind.
+APART void fill(char *p, long n, int by) { for (long i = 0; i < n; i++) p[i] = (char)(i * by); }
+APART long m_places(int by) {
+    char large[1000]; long one[2]; char other[600]; long two[2];
+    fill(large, 1000, by); fill((char *)one, 16, by + 1); fill(other, 600, by + 2); fill((char *)two, 16, by + 3);
+    return one[0] ^ one[1] * 3 ^ two[0] * 5 ^ two[1] * 7 ^ large[by] ^ other[by + 1];
+}
+// The address of a place in the frame is made where it is wanted: no
+// register is kept for it round the loop.
+APART long m_local_address(int n) { long sum = 0; for (int i = 0; i < n; i++) { char part[8]; fill(part, 8, i); sum = sum * 3 + part[i & 7]; } return sum; }
+// Of a product the factor is changed that nobody needs any more: not the
+// one every round needs, and in a sum of digits the sum.
+APART long m_outer_factor(const int *p, long n, int by) { int sum = 0; for (long i = 0; i < n; i++) sum += by * (p[i] ^ 5); return sum; }
+APART float m_outer_float(const float *p, long n, float by) { float sum = 0; for (long i = 0; i < n; i++) sum += by * (p[i] - 1.5f); return sum; }
+APART long m_number(const char *p, long base) { long sum = 0; while (*p >= '0') sum = base * sum + (*p++ - '0'); return sum; }
+// Which way of a branch is the usual one: the body of an `if` stands where
+// it is written unless it is seldom run (a call is a sign of that), a loop
+// goes on, and a pointer that is read behind the question is one.
+APART int m_if_body(const int *p, int n, int by) { int hits = 0; do { if (*p == by) { hits += p[1]; hits ^= 5; } p++; } while (--n); return hits; }
+APART int m_if_calls(const int *p, int n, int by) { int hits = 0; do { if (*p == by) { change(); hits += p[1]; } p++; } while (--n); return hits; }
+APART int m_no_pointer(const Node *n) { if (n == 0) { change(); return -1; } return n->count * 3; }
+APART int m_search(const int *p, int n, int what) { for (int i = 0; i < n; i++) if (p[i] == what) { change(); return i; } return -1; }
+// The variable of a loop and its next value.
+APART long m_walk(const char *p, char stop) { const char *q = p; while (*q++ != stop) ; return q - p; }
+APART long next_index(const int *p, long n, int stop) { long i = 0; while (++i < n && p[i] != stop) ; return i; }
+APART void copy_up(char *to, const char *from, long n) { while (n-- > 0) *to++ = (char)(*from++ + 1); }
+APART void shift_down(int *p, long n) { for (long i = 0; i + 1 < n; i++) { p[i] += p[i + 1]; p[i + 1] -= i; } }
+
 int main(void) {
     Node a = {0, 77, 200, -5, 0x400, 1000, 1.5f, 2.5}, b = {&a, -9, 3, 4, 0x8001, -7, -2.0f, 0.25};
     m_shift_up(&a); m_shift_up(&b); m_shift_level(&a); m_shift_level(&b);
@@ -202,5 +268,34 @@ int main(void) {
         printf("%d %d %d %d %d ", m_low_byte(bits[i]), m_low_half(bits[i]), m_byte_in_memory(&a), m_byte_sign(bits[i]), byte_twice(bits[i]));
     }
     printf("\n%lu %lu %ld %ld\n", m_choose_words(0xFFFFFFFFu, 7, 4), m_choose_words(1, 0x80000001u, 3), choose_signed(-1, 5, 4), choose_signed(1, -5, 0));
+    Row rows[3];
+    memset(rows, 0x11, sizeof rows);
+    m_constant_bytes(rows); m_constant_floats(rows + 1); m_constants_backward(rows + 1); m_constants_wide(rows + 2); m_constants_three(rows);
+    constants_indexed(rows, 1);
+    for (int i = 0; i < 48; i++) printf("%02x", rows[i / 16].bytes[i % 16]);
+    m_constants_store(rows, &rows[0].words[0]);
+    printf(" %x %x %x", rows[0].words[0], rows[0].words[1], m_constants_load(rows + 1, &rows[1].words[0]));
+    m_constants_store(rows, &rows[0].words[1]); m_constants_volatile(&rows[2].words[1]);
+    printf(" %x %x %x %x\n", rows[0].words[0], rows[0].words[1], rows[2].words[1], rows[2].words[2]);
+    a.count = -4; m_same_value(&a);
+    int same[2] = {5, 6};
+    m_same_between(same, same); m_same_between(same, same + 1);
+    Bits some[4]; some[0].l = 0; some[0].f = -1.5f; some[1].l = 0; some[1].f = 2.25f; some[2].d = -3.5; some[3].i = 0x40490FDB;
+    printf("%d %d %d %d %d %ld %g %g\n", a.count, same[0], same[1], m_float_bits(some), m_float_bits(some + 1), m_double_bits(some + 2), m_bits_float(some + 3, 2.0f), bits_twice(some + 2));
+    calls = 1;
+    const float zero = -0.0f, none = (float)nan;
+    m_equal_memory(&third, 0.25f); m_equal_memory(&zero, 0.0f); m_equal_memory(&none, none); m_equal_memory(&third, none);
+    const int heap[] = {5, -3, 9, 9, 2, 14, -8, 0};
+    const long big[] = {0x7FFFFFF0, 5, 0x100, -7, -0x7FFFFFFFl, -0x7FFFFFFFl, -0x7FFFFFFFl, 12};
+    printf("%d %d %d %ld %ld %ld\n", calls, least_and_most(heap, 8), least_and_most(heap, 1), saturating(big, 3), saturating(big, 8), saturating(big + 4, 1));
+    int row_of[] = {1, 2, 3, 4, 5, 6, 7, 8};
+    char text[] = "a long word", copy[16] = {0};
+    copy_up(copy, text, 11); shift_down(row_of, 8);
+    printf("%ld %ld %ld %ld %s %ld", m_places(3), m_walk(text, 'w'), next_index(heap, 8, 2), next_index(heap, 8, 99), copy, m_walk(text, 0));
+    for (int i = 0; i < 8; i++) printf(" %d", row_of[i]);
+    const float some_floats[] = {1.0f, 2.5f, -8.0f};
+    printf(" %ld %ld %g %ld %ld\n", m_local_address(9), m_outer_factor(heap, 8, 3), m_outer_float(some_floats, 3, 0.5f), m_number("1205", 10), m_number("7071!", 8));
+    int few[8] = {3, 4, 9, 4, 7, 4, 1, 0};
+    printf("%d %d %d %d %d %d\n", m_if_body(few, 7, 4), m_if_calls(few, 7, 4), m_no_pointer(0), m_no_pointer(&a), m_search(few, 8, 4), m_search(few, 8, 1000));
     return 0;
 }

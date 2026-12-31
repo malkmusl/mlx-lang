@@ -109,6 +109,9 @@ const XMM: u8 = 1
 const SMALL_COPY: u32 = 128
 // How many nodes are looked through between a load and its reader.
 const FAR: u32 = 96
+// Sel.covered of a store that is not made: the place holds the value, or
+// the store behind it writes both.
+const IDLE: u8 = 2
 // The displacements of the loads read in place (their one byte that is
 // tested is a few bytes further).
 const NEAR: i32 = 1073741824
@@ -130,7 +133,8 @@ const Sel = struct {
     lazyReg: [*]u32
     k: *facts.Facts
     // Per node: read by the instruction of its only reader (a load), or
-    // done by the store that reads it.
+    // done by the store that reads it. A store: a change of what is
+    // there (1), or none (IDLE).
     covered: [*]u8
     // Per constant or address: the block all its readers but cold ones
     // are under, the deepest of their loops, the block it is made in
@@ -276,12 +280,33 @@ fn canon(x: *Sel, value: u32) -> u32 {
     return id
 }
 
+// Whether the extension, which has its operand's register, is still not
+// its operand in the low `bits` bits: a 32-bit instruction made the
+// operand and so did the extension's work, and what the operand has above
+// bit 31 by the IR is lost. Who takes the operand apart instead of its
+// register (a constant in a displacement, a change in memory) must not
+// look behind it.
+fn cuts(x: *Sel, id: u32, bits: u32) -> bool {
+    const n = &x.*.f.*.nodes[id]
+    return bits > 32 && n.*.op == ops.ZEXT32 && facts.zeroOf(x.*.k, n.*.a) > 32
+}
+
+// The node that has the value in its low `bits` bits by what the IR says
+// of it, not only by what is in the register: `canon`, as far as that is
+// so.
+fn within(x: *Sel, value: u32, bits: u32) -> u32 {
+    const f = x.*.f
+    var id = ir.resolve(f, value)
+    while x.*.k.*.alias[id] != 0 && !cuts(x, id, bits) { id = ir.resolve(f, f.*.nodes[id].a) }
+    return id
+}
+
 fn isLazy(op: u16) -> bool { return op == ops.CONST || op == ops.OADDR || op == ops.GADDR }
 
 // A constant's bits as an instruction of `bits` bits may have them
 // sign-extended from 32.
 fn immediate(x: *Sel, value: u32, bits: u32, out: *u32) -> bool {
-    const id = canon(x, value)
+    const id = within(x, value, bits)
     const n = &x.*.f.*.nodes[id]
     if n.*.op != ops.CONST || n.*.ty != ops.T_I64 { return false }
     const constant = ir.constBits(x.*.f, id)
@@ -433,13 +458,7 @@ fn materialize(x: *Sel, id: u32) -> u32 {
         return v
     }
     if n.*.op == ops.OADDR {
-        var a: Addr = undefined
-        noAddress(&a)
-        a.object = n.*.a
-        a.disp = @bitCast(i32, n.*.b)
-        ins(x, insts.LEA, 8, 0)
-        def(x, v)
-        mem(x, &a)
+        objectAddress(x, v, n)
         return v
     }
     // GADDR: one lea, or the client's code, which leaves it in rax.
@@ -464,6 +483,17 @@ fn materialize(x: *Sel, id: u32) -> u32 {
         imm(x, n.*.b)
     }
     return v
+}
+
+// dst = the address in the frame.
+fn objectAddress(x: *Sel, dst: u32, n: *const ir.Node) -> void {
+    var a: Addr = undefined
+    noAddress(&a)
+    a.object = n.*.a
+    a.disp = @bitCast(i32, n.*.b)
+    ins(x, insts.LEA, 8, 0)
+    def(x, dst)
+    mem(x, &a)
 }
 
 // Whether making it takes more than one short instruction.
@@ -577,6 +607,11 @@ fn into(x: *Sel, dst: u32, value: u32, bits: u32) -> void {
         constantInto(x, dst, id)
         return
     }
+    if n.*.op == ops.OADDR {
+        // (A lea is as short as the move from a register it would keep.)
+        if !x.*.counting { objectAddress(x, dst, n) }
+        return
+    }
     const from = take(x, value, bits)
     if n.*.ty == ops.T_I64 && (bits <= 32 || x.*.k.*.clean[id] != 0) {
         ins(x, insts.MOV, 8, 1)
@@ -614,19 +649,29 @@ fn foldable(x: *Sel, value: u32) -> u32 {
     }
     const n = &f.*.nodes[id]
     if n.*.op != ops.LOAD || uses.count(x.*.u, id) != 1 || n.*.block != f.*.nodes[x.*.root].block || x.*.covered[id] != 0 { return NONE32 }
+    // (Somebody behind took its one reader apart, a sum of an address, and
+    // wants its register.)
+    if x.*.demand[id] != 0 { return NONE32 }
     const record = &f.*.mems[n.*.aux]
-    if record.*.disp > NEAR || record.*.disp < -NEAR { return NONE32 }
-    const cls = record.*.cls
-    var at = n.*.next
+    if record.*.disp > NEAR || record.*.disp < -NEAR || !untouched(x, id) { return NONE32 }
+    return id
+}
+
+// Whether nothing between the load and the node being selected may write
+// what the load reads.
+fn untouched(x: *Sel, id: u32) -> bool {
+    const f = x.*.f
+    const cls = f.*.mems[f.*.nodes[id].aux].cls
+    var at = f.*.nodes[id].next
     var steps: u32 = 0
     while at != x.*.root {
-        if at == NONE32 || steps == FAR { return NONE32 }
+        if at == NONE32 || steps == FAR { return false }
         steps += 1
         const effects = ops.effects(ir.opInfo(f, f.*.nodes[at].op))
-        if effects & (ops.E_WRITE | ops.E_ORDERED) != 0 && alias.mayWrite(f, at, cls) && !alias.apart(f, at, id) { return NONE32 }
+        if effects & (ops.E_WRITE | ops.E_ORDERED) != 0 && alias.mayWrite(f, at, cls) && !alias.apart(f, at, id) { return false }
         at = f.*.nodes[at].next
     }
-    return id
+    return true
 }
 
 fn bytesOf(x: *Sel, id: u32) -> u32 { return @intCast(u32, x.*.f.*.mems[x.*.f.*.nodes[id].aux].bytes) }
@@ -724,7 +769,7 @@ fn holds(x: *Sel, value: u32, bits: u32) -> bool {
 // the sum to compute, so its own addition is always taken apart.
 fn collect(x: *Sel, a: *Addr, bits: u32, whole: bool) -> void {
     const f = x.*.f
-    var base = canon(x, a.*.base)
+    var base = within(x, a.*.base, bits)
     var index = a.*.index
     var disp: i64 = @intCast(i64, a.*.disp)
     var steps: u32 = 0
@@ -751,7 +796,7 @@ fn collect(x: *Sel, a: *Addr, bits: u32, whole: bool) -> void {
             break
         }
         if b.*.op != ops.ADD || b.*.ty != ops.T_I64 { break }
-        const right = canon(x, b.*.b)
+        const right = within(x, b.*.b, bits)
         const r = &f.*.nodes[right]
         if r.*.op == ops.CONST {
             if !first && uses.count(x.*.u, base) != 1 && !onlyAddresses(x, base, 64) { break }
@@ -761,7 +806,7 @@ fn collect(x: *Sel, a: *Addr, bits: u32, whole: bool) -> void {
             const more = disp + @intCast(i64, @bitCast(i32, @intCast(u32, constant & 0xFFFFFFFF)))
             if !fits32(more) || !holds(x, b.*.a, bits) { break }
             disp = more
-            base = canon(x, b.*.a)
+            base = within(x, b.*.a, bits)
             continue
         }
         if index != NONE32 { break }
@@ -779,19 +824,19 @@ fn collect(x: *Sel, a: *Addr, bits: u32, whole: bool) -> void {
         }
         const scale = scaledBy(x, index, bits)
         if scale != 0 {
-            index = f.*.nodes[canon(x, index)].a
+            index = f.*.nodes[within(x, index, bits)].a
             a.*.scale = scale
         } else {
             a.*.scale = 0
         }
-        base = canon(x, from)
+        base = within(x, from, bits)
     }
     // (A base that is scaled itself is the index of an address without
     // one, where that is all of the address or what is added to it.)
     if index == NONE32 && base != NONE32 && a.*.object == NONE32 && a.*.sym == NONE32 && uses.count(x.*.u, base) == 1 && !(whole && steps <= 1) {
         const scale = scaledBy(x, base, bits)
         if scale != 0 {
-            index = f.*.nodes[canon(x, base)].a
+            index = f.*.nodes[base].a
             a.*.scale = scale
             base = NONE32
         }
@@ -805,7 +850,7 @@ fn collect(x: *Sel, a: *Addr, bits: u32, whole: bool) -> void {
 // when the shifted one need not be computed for anybody else; 0: none.
 fn scaledBy(x: *Sel, value: u32, bits: u32) -> u8 {
     const f = x.*.f
-    const id = canon(x, value)
+    const id = within(x, value, bits)
     const n = &f.*.nodes[id]
     if n.*.op != ops.SHL { return 0 }
     const c = ir.resolve(f, n.*.b)
@@ -954,7 +999,7 @@ fn testOfAnd(x: *Sel, value: u32) -> u8 {
     const n = &f.*.nodes[id]
     if n.*.op != ops.AND || uses.count(x.*.u, id) != 1 || id != ir.resolve(f, value) || n.*.block != f.*.nodes[x.*.root].block { return 0 }
     const bits: u32 = if facts.narrow(x.*.k, id) { 32 } else { 64 }
-    const right = canon(x, n.*.b)
+    const right = within(x, n.*.b, bits)
     if f.*.nodes[right].op == ops.CONST {
         var mask = ir.constBits(f, right)
         if bits == 32 { mask &= 0xFFFFFFFF }
@@ -1128,8 +1173,13 @@ fn compareFloats(x: *Sel, id: u32) -> u8 {
     const turned = p == ops.P_LT || p == ops.P_LE || p == ops.P_ULT || p == ops.P_ULE
     const width: u8 = if f.*.nodes[ir.resolve(f, n.*.a)].ty == ops.T_F32 { 4 } else { 8 }
     var other: Right = undefined
-    const one = reg(x, if turned { n.*.b } else { n.*.a })
-    floatRight(x, if turned { n.*.a } else { n.*.b }, &other)
+    // (Equal or not does not ask which is which: the one that may be read
+    // in place is the second. The rest asks "above", which is false where
+    // one is no number.)
+    const second = ir.resolve(f, n.*.b)
+    const either = (p == ops.P_EQ || p == ops.P_NE) && foldable(x, n.*.a) != NONE32 && foldable(x, second) == NONE32 && (f.*.nodes[second].op != ops.CONST || ir.constBits(f, second) == 0)
+    const one = reg(x, if turned || either { n.*.b } else { n.*.a })
+    floatRight(x, if turned || either { n.*.a } else { n.*.b }, &other)
     ins(x, insts.UCOMIS, width, 0)
     use(x, one)
     putRight(x, &other)
@@ -1177,6 +1227,44 @@ fn feeds(x: *Sel, id: u32, value: u32) -> bool {
     return false
 }
 
+// The same, by way of what the node's one reader does with it: the
+// product of `sum = sum * 10 + digit`.
+fn leads(x: *Sel, id: u32, value: u32) -> bool {
+    const f = x.*.f
+    if f.*.nodes[canon(x, value)].op != ops.PHI { return false }
+    var at = id
+    var steps: u32 = 0
+    while steps < 4 {
+        if feeds(x, at, value) { return true }
+        if uses.count(x.*.u, at) != 1 { return false }
+        at = uses.at(x.*.u, at, 0)
+        const op = f.*.nodes[at].op
+        if f.*.nodes[at].block != f.*.nodes[id].block || op == ops.PHI || ops.effects(ir.opInfo(f, op)) != 0 { return false }
+        steps += 1
+    }
+    return false
+}
+
+// Whether a loop round the node has the value from in front of it, so
+// that its register is not to be changed.
+fn stays(x: *Sel, value: u32) -> bool {
+    const f = x.*.f
+    const n = &f.*.nodes[canon(x, value)]
+    const depth = f.*.blocks[x.*.cur].depth
+    return depth != 0 && (isLazy(n.*.op) || n.*.block == NONE32 || f.*.blocks[n.*.block].depth < depth)
+}
+
+// Whether the right operand of a commutative node is the one to change in
+// place, where both are in registers: the one that dies here.
+fn rightChanges(x: *Sel, id: u32, left: u32, right: u32) -> bool {
+    if leads(x, id, left) { return false }
+    if leads(x, id, right) { return true }
+    const one = uses.count(x.*.u, canon(x, left)) == 1
+    const other = uses.count(x.*.u, canon(x, right)) == 1
+    if one && other { return stays(x, left) && !stays(x, right) }
+    return other
+}
+
 // Whether the operands of a commutative node are better exchanged: what
 // is changed in place on the left, what may be read where it is on the
 // right.
@@ -1189,9 +1277,7 @@ fn better(x: *Sel, id: u32, left: u32, right: u32, bits: u32) -> bool {
     if b != NONE32 && bytesOf(x, b) >= wide { return false }
     const a = foldable(x, left)
     if a != NONE32 && bytesOf(x, a) >= wide { return true }
-    if feeds(x, id, left) { return false }
-    if feeds(x, id, right) { return true }
-    return uses.count(x.*.u, canon(x, left)) > 1 && uses.count(x.*.u, canon(x, right)) == 1
+    return rightChanges(x, id, left, right)
 }
 
 fn binary(x: *Sel, id: u32, op: u16, commutative: bool) -> void {
@@ -1243,6 +1329,10 @@ fn sum(x: *Sel, id: u32) -> void {
     collect(x, &at, bits, true)
     if at.base == id {
         binary(x, id, insts.ADD, true)
+        return
+    }
+    if at.index == NONE32 && at.disp == 0 && at.base != NONE32 && at.object == NONE32 && at.sym == NONE32 {
+        into(x, result(x, id), at.base, bits)
         return
     }
     addressRegisters(x, &at, bits)
@@ -1315,6 +1405,18 @@ fn shift(x: *Sel, id: u32, op: u16) -> void {
             mem(x, &at)
             return
         }
+        if op == insts.SHL && (count == 2 || count == 3) && uses.count(x.*.u, canon(x, n.*.a)) > 1 {
+            // (Somebody else reads it too: a lea for a copy and a shift.)
+            var at: Addr = undefined
+            noAddress(&at)
+            at.index = n.*.a
+            at.scale = @intCast(u8, count)
+            at.indexReg = take(x, n.*.a, reads)
+            ins(x, insts.LEA, @intCast(u8, width / 8), 0)
+            def(x, result(x, id))
+            mem(x, &at)
+            return
+        }
         const v = result(x, id)
         into(x, v, n.*.a, reads)
         ins(x, op, @intCast(u8, width / 8), 0)
@@ -1354,7 +1456,7 @@ fn floatBinary(x: *Sel, id: u32, op: u16, commutative: bool) -> void {
     var left = n.*.a
     var right = n.*.b
     if commutative && foldable(x, right) == NONE32 {
-        if foldable(x, left) != NONE32 || (!feeds(x, id, left) && (feeds(x, id, right) || (uses.count(x.*.u, canon(x, left)) > 1 && uses.count(x.*.u, canon(x, right)) == 1))) {
+        if foldable(x, left) != NONE32 || rightChanges(x, id, left, right) {
             left = n.*.b
             right = n.*.a
         }
@@ -1418,13 +1520,14 @@ fn load(x: *Sel, id: u32) -> void {
     mem(x, &a)
 }
 
-// The one node a value comes from through extensions, as long as nobody
-// else reads any of them; NONE32: somebody does.
-fn single(x: *Sel, value: u32) -> u32 {
+// The one node the value's low `bits` bits come from through extensions,
+// as long as nobody else reads any of them; NONE32: somebody does.
+fn single(x: *Sel, value: u32, bits: u32) -> u32 {
     const f = x.*.f
     var id = ir.resolve(f, value)
     while uses.count(x.*.u, id) == 1 {
         if x.*.k.*.alias[id] == 0 { return id }
+        if cuts(x, id, bits) { return NONE32 }
         id = ir.resolve(f, f.*.nodes[id].a)
     }
     return NONE32
@@ -1443,18 +1546,48 @@ fn sameplace(x: *Sel, load_id: u32, store_id: u32) -> bool {
     return ir.resolve(f, l.*.b) == ir.resolve(f, n.*.b) && from.*.scale == to.*.scale
 }
 
+// A store of what the place holds already (++p->refs and --p->refs with
+// nothing between: what the constants add is 0 in the bytes stored):
+// none.
+fn unchanged(x: *Sel, id: u32) -> bool {
+    const f = x.*.f
+    if !x.*.counting || x.*.covered[id] != 0 { return x.*.covered[id] == IDLE }
+    const n = &f.*.nodes[id]
+    if x.*.s.*.config.plain & client.PLAIN_LOADS != 0 { return false }
+    var from = ir.resolve(f, n.*.c)
+    var added: u64 = 0
+    var steps: u32 = 0
+    const bytes = @intCast(u32, f.*.mems[n.*.aux].bytes)
+    while steps < 8 {
+        const v = &f.*.nodes[from]
+        if cuts(x, from, bytes * 8) { return false }
+        if x.*.k.*.alias[from] == 0 {
+            if (v.*.op != ops.ADD && v.*.op != ops.SUB) || !facts.isConst(f, v.*.b) { break }
+            const constant = facts.constOf(f, v.*.b)
+            if v.*.op == ops.ADD { added = added +% constant } else { added = added -% constant }
+        }
+        from = ir.resolve(f, v.*.a)
+        steps += 1
+    }
+    if bytes < 8 { added &= (@intCast(u64, 1) << @intCast(u6, bytes * 8)) - 1 }
+    if added != 0 { return false }
+    if f.*.nodes[from].op != ops.LOAD || f.*.nodes[from].block != n.*.block || !sameplace(x, from, id) || !untouched(x, from) { return false }
+    x.*.covered[id] = IDLE
+    return true
+}
+
 // A store of what was there, changed: one instruction on memory. False:
 // it is none.
 fn update(x: *Sel, id: u32) -> bool {
     const f = x.*.f
     const n = &f.*.nodes[id]
     if !x.*.counting && x.*.covered[id] == 0 { return false }
-    const value = single(x, n.*.c)
+    const bytes = @intCast(u32, f.*.mems[n.*.aux].bytes)
+    const bits = bytes * 8
+    const value = single(x, n.*.c, bits)
     if value == NONE32 { return false }
     const v = &f.*.nodes[value]
     if v.*.ty != ops.T_I64 || v.*.block != n.*.block { return false }
-    const bytes = @intCast(u32, f.*.mems[n.*.aux].bytes)
-    const bits = bytes * 8
     var op: u16 = insts.NONE
     if v.*.op == ops.ADD { op = insts.ADD } else if v.*.op == ops.SUB { op = insts.SUB } else if v.*.op == ops.AND { op = insts.AND } else if v.*.op == ops.OR { op = insts.OR } else if v.*.op == ops.XOR { op = insts.XOR } else if v.*.op == ops.NEG { op = insts.NEG } else if v.*.op == ops.NOT { op = insts.NOT } else if v.*.op == ops.SHL { op = insts.SHL } else if v.*.op == ops.SHR { op = insts.SHR } else if v.*.op == ops.SAR { op = insts.SAR } else { return false }
     var old = v.*.a
@@ -1498,6 +1631,88 @@ fn update(x: *Sel, id: u32) -> bool {
     return true
 }
 
+// The constant the store writes (NONE32: none, or no plain store; a
+// volatile one is an ASTORE).
+fn constantOf(x: *Sel, id: u32) -> u32 {
+    const f = x.*.f
+    const n = &f.*.nodes[id]
+    if n.*.op != ops.STORE { return NONE32 }
+    var value = ir.resolve(f, n.*.c)
+    if f.*.nodes[value].op == ops.BITCAST { value = ir.resolve(f, f.*.nodes[value].a) }
+    return if f.*.nodes[value].op == ops.CONST { value } else { NONE32 }
+}
+
+// Constants stored one beside the other with nothing between them that
+// touches memory: one store of 2, 4 or 8 bytes, where the last of them
+// is. (1.0f and 0.0f of a matrix: 8 bytes of code for 14.)
+fn together(x: *Sel, id: u32) -> bool {
+    const f = x.*.f
+    const n = &f.*.nodes[id]
+    const own = constantOf(x, id)
+    if own == NONE32 || x.*.s.*.config.plain & client.PLAIN_LOADS != 0 { return false }
+    const record = &f.*.mems[n.*.aux]
+    var low = @intCast(i64, record.*.disp)
+    var bytes = @intCast(u32, record.*.bytes)
+    if bytes >= 8 { return false }
+    var word = ir.constBits(f, own) & ((@intCast(u64, 1) << @intCast(u6, bytes * 8)) - 1)
+    var taken: [8]u32 = undefined
+    var count: u32 = 0
+    // The longest run of a width that a store has.
+    var best: u32 = 0
+    var best_low: i64 = 0
+    var best_bytes: u32 = 0
+    var best_word: u64 = 0
+    var at = n.*.prev
+    var steps: u32 = 0
+    while at != NONE32 && steps < FAR && bytes < 8 {
+        steps += 1
+        const m = &f.*.nodes[at]
+        const effects = ops.effects(ir.opInfo(f, m.*.op))
+        if effects & (ops.E_READ | ops.E_WRITE | ops.E_ORDERED | ops.E_TRAP | ops.E_TERM) != 0 {
+            const constant = constantOf(x, at)
+            if constant == NONE32 { break }
+            const other = &f.*.mems[m.*.aux]
+            const more = @intCast(u32, other.*.bytes)
+            const from = @intCast(i64, other.*.disp)
+            if ir.resolve(f, m.*.a) != ir.resolve(f, n.*.a) || (m.*.b == NONE32) != (n.*.b == NONE32) || bytes + more > 8 { break }
+            if n.*.b != NONE32 && (ir.resolve(f, m.*.b) != ir.resolve(f, n.*.b) || other.*.scale != record.*.scale) { break }
+            const bits = ir.constBits(f, constant) & ((@intCast(u64, 1) << @intCast(u6, more * 8)) - 1)
+            if from + @intCast(i64, more) == low {
+                word = (word << @intCast(u6, more * 8)) | bits
+                low = from
+            } else if from == low + @intCast(i64, bytes) {
+                word |= bits << @intCast(u6, bytes * 8)
+            } else { break }
+            bytes += more
+            taken[count] = at
+            count += 1
+            const top = word >> 31
+            if bytes == 2 || bytes == 4 || (bytes == 8 && (top == 0 || top == 0x1FFFFFFFF)) {
+                best = count
+                best_low = low
+                best_bytes = bytes
+                best_word = word
+            }
+        }
+        at = f.*.nodes[at].prev
+    }
+    if best == 0 { return false }
+    if x.*.counting {
+        count = 0
+        while count < best {
+            x.*.covered[taken[count]] = IDLE
+            count += 1
+        }
+    }
+    var a: Addr = undefined
+    address(x, id, &a)
+    a.disp += @intCast(i32, best_low - @intCast(i64, record.*.disp))
+    ins(x, insts.MOV_IMM, @intCast(u8, best_bytes), 0)
+    mem(x, &a)
+    imm(x, @intCast(u32, best_word & 0xFFFFFFFF))
+    return true
+}
+
 fn store(x: *Sel, id: u32) -> void {
     const f = x.*.f
     const n = &f.*.nodes[id]
@@ -1505,12 +1720,14 @@ fn store(x: *Sel, id: u32) -> void {
     var given = n.*.c
     var value = node(x, given)
     var a: Addr = undefined
+    if n.*.op == ops.STORE && unchanged(x, id) { return }
     if n.*.op == ops.STORE && value.*.ty == ops.T_I64 && update(x, id) { return }
     if value.*.op == ops.BITCAST && (value.*.ty != ops.T_I64 || (node(x, value.*.a).*.ty == ops.T_F32 && record.*.bytes == 4) || (node(x, value.*.a).*.ty == ops.T_F64 && record.*.bytes == 8)) {
         // (The bits as they are, from the register they are in.)
         given = value.*.a
         value = node(x, given)
     }
+    if value.*.op == ops.CONST && together(x, id) { return }
     if ops.isFloat(value.*.ty) {
         if value.*.op == ops.CONST {
             const bits = ir.constBits(f, ir.resolve(f, given))
@@ -1915,6 +2132,27 @@ fn opaque(x: *Sel, id: u32) -> void {
 }
 
 // v = condition ? yes : no.
+// Whether nobody reads the operand of the select behind it (its register
+// can become the result's): its one other reader is the select's own
+// compare, and it is not from in front of the loop. What is made where it
+// is read always is free.
+fn lastRead(x: *Sel, id: u32, value: u32) -> bool {
+    const f = x.*.f
+    var at = ir.resolve(f, value)
+    var mine: u32 = 1
+    const cond = ir.resolve(f, f.*.nodes[id].a)
+    if fused(x, cond) {
+        if ir.resolve(f, f.*.nodes[cond].a) == at { mine += 1 }
+        if ir.resolve(f, f.*.nodes[cond].b) == at { mine += 1 }
+    }
+    if uses.count(x.*.u, at) != mine { return false }
+    while x.*.k.*.alias[at] != 0 {
+        at = ir.resolve(f, f.*.nodes[at].a)
+        if uses.count(x.*.u, at) != 1 { return false }
+    }
+    return isLazy(f.*.nodes[at].op) || f.*.blocks[f.*.nodes[at].block].loop == f.*.blocks[f.*.nodes[id].block].loop
+}
+
 fn choose(x: *Sel, id: u32) -> void {
     const f = x.*.f
     const n = &f.*.nodes[id]
@@ -1938,10 +2176,25 @@ fn choose(x: *Sel, id: u32) -> void {
             yes = n.*.c
             no = n.*.b
         }
-    } else if (facts.isConst(f, yes) && !facts.isConst(f, no)) || (!facts.isConst(f, no) && feeds(x, id, yes)) {
-        yes = n.*.c
-        no = n.*.b
-        turned = true
+    } else {
+        // (Whose register the result takes: a constant's, made anew; or a
+        // value's that is read here for the last time, where the constant is
+        // read again and again and a loop has it in a register: the two
+        // ends of a saturating sum.)
+        const constant_yes = facts.isConst(f, yes)
+        const constant_no = facts.isConst(f, no)
+        const often = f.*.blocks[x.*.cur].depth != 0 && uses.count(x.*.u, canon(x, if constant_yes { yes } else { no })) >= 3
+        if constant_yes && !constant_no {
+            turned = !often || !lastRead(x, id, no)
+        } else if constant_no && !constant_yes {
+            turned = often && lastRead(x, id, yes) && foldable(x, yes) == NONE32
+        } else if !constant_no {
+            turned = feeds(x, id, yes) || (!feeds(x, id, no) && lastRead(x, id, yes) && !lastRead(x, id, no) && foldable(x, yes) == NONE32)
+        }
+        if turned {
+            yes = n.*.c
+            no = n.*.b
+        }
     }
     var other: Right = undefined
     rightOf(x, yes, bits, &other)
@@ -1949,16 +2202,29 @@ fn choose(x: *Sel, id: u32) -> void {
         other.kind = R_REG
         other.reg = take(x, yes, bits)
     }
+    // The other one is copied behind the compare, which may be its last
+    // reader but this (a mov leaves the flags as they are); a constant is
+    // made in front of it, where it may be an xor.
     const v = result(x, id)
-    into(x, v, no, bits)
+    const before = canon(x, no)
+    const made = f.*.nodes[before].op == ops.CONST && !dear(x, before)
+    var from: u32 = 0
+    if made { into(x, v, no, bits) } else { from = take(x, no, bits) }
     var cc: u8 = CC_NE
     if equal {
-        const same = compareFloats(x, ir.resolve(f, n.*.a))
+        _ = compareFloats(x, ir.resolve(f, n.*.a))
+    } else {
+        cc = condition(x, n.*.a)
+    }
+    if !made {
+        ins(x, insts.MOV, 8, if bits <= 32 || x.*.k.*.clean[before] != 0 { 1 } else { 0 })
+        def(x, v)
+        useAny(x, from)
+    }
+    if equal {
         ins(x, insts.CMOVCC, widthOf(bits), CC_P)
         useDef(x, v)
         putRight(x, &other)
-    } else {
-        cc = condition(x, n.*.a)
     }
     if turned { cc = cc ^ 1 }
     ins(x, insts.CMOVCC, widthOf(bits), cc)
@@ -2164,6 +2430,25 @@ fn sel(x: *Sel, id: u32) -> void {
         if !x.*.counting { move(x, vregFor(x, id), made) }
     } else if op == ops.BITCAST {
         const source = node(x, n.*.a)
+        // (What is in memory goes into the register it is wanted in.)
+        const half_word = n.*.ty == ops.T_F32 || source.*.ty == ops.T_F32
+        const there = if ops.isFloat(source.*.ty) != ops.isFloat(n.*.ty) { foldable(x, n.*.a) } else { NONE32 }
+        if there != NONE32 && bytesOf(x, there) == (if half_word { 4 } else { 8 }) {
+            var a: Addr = undefined
+            x.*.covered[there] = 1
+            address(x, there, &a)
+            const made = result(x, id)
+            if ops.isFloat(n.*.ty) {
+                ins(x, insts.MOVS, if half_word { 4 } else { 8 }, 0)
+            } else if half_word {
+                ins(x, insts.MOVZX, 4, 4)
+            } else {
+                ins(x, insts.MOV, 8, 0)
+            }
+            def(x, made)
+            mem(x, &a)
+            return
+        }
         const from = take(x, n.*.a, if n.*.ty == ops.T_F32 { 32 } else { 64 })
         const v = result(x, id)
         if ops.isFloat(source.*.ty) == ops.isFloat(n.*.ty) {

@@ -7,22 +7,21 @@ mlx4 both lower to the LIR, so both can use it. It is switched off unless
 `MLX_FX` says otherwise; with `MLX_FX=0` or without the variable every
 object is what it was.
 
-This page says what is built. The passes beyond the first three, the
-selection for x86-64 and the register allocation are files with their
-final signatures and no body yet; the list at the end says which.
+This page says what is built.
 
 ## The way through
 
 ```
 front end -> LIR -> import_lir -> Func -> passes (driver) -> export_lir -> LIR -> old back end
-                                                          \-> x86/select -> ra -> x86/emit   (not built)
+                                                          \-> x86/select -> ra -> x86/emit -> object code
 ```
 
-Today the only complete way is the first line: a function is imported,
-the passes run, and what they made is written back as LIR, which the old
-optimizer and code generator take as before. That is slower code than
-the second line will give and it is there so that every pass can be
-tested on whole programs from the first day.
+The second line is what `MLX_FX=2` with `MLX_FX_BACKEND=x86` does: the
+machine code is the fast back end's own ("The machine code" below). On
+the first line a function is imported, the passes run, and what they made
+is written back as LIR, which the old optimizer and code generator take
+as before. That is slower code; it is there so that a pass can be tested
+on whole programs without the steps behind it.
 
 - **mlx-cc** (`compiler/cc/fx.mlx`, called from `genFunction` in
   `compiler/cc/ir.mlx`, after the places are promoted and before
@@ -190,7 +189,7 @@ All are environment variables of mlx-cc; mlx4 reads `MLX_FX` and
 | `MLX_FX_BACKEND=x86` | the machine IR, its register allocation and its emitter instead of the way back to LIR |
 | `MLX_FX_RA=simple` | the simple allocator instead of the linear scan |
 | `MLX_FX_CHECK=1` | the checker of the register allocation after each function |
-| `MLX_FX_PLAIN=N` | steps of the machine code left out, the sum of: 1 loads read in place, 2 registers joined, 4 peepholes, 8 the order of the blocks, 16 save points, 32 functions without a frame, 64 the order in which the allocator sees the blocks |
+| `MLX_FX_PLAIN=N` | steps of the machine code left out, the sum of: 1 loads read in place, 2 registers joined, 4 peepholes, 8 the order of the blocks, 16 save points, 32 functions without a frame, 64 the order in which the allocator sees the blocks, 128 a callee-saved register taken from a value that loses less, 256 values that come back where the ways are seldom taken, 512 what is guessed of a branch's ways |
 | `MLX_FX_INLINE_LIMIT=N` | at most N calls inlined (to find the one that breaks a program) |
 | `MLX_FX_INLINE_BASE`, `_HOT`, `_DECLARED` | the inliner's sizes for a callee: anywhere, in a loop, declared inline |
 
@@ -232,8 +231,9 @@ value, bit-fields, floats, 128 bits, narrow types, volatile, atomics,
 `setjmp`, irreducible loops, varargs) and compares what they print from
 `MLX_FX=0`, 1 and 2, with every body inlined that can be, from a program
 of which one half went each way, and from `g++ -O0` where one is
-installed; `random_arith.py` (values at their edges) and
-`random_memory.py` (accesses that meet) make as many C programs of small
+installed; `random_arith.py` (values at their edges), `random_memory.py`
+(accesses that meet) and `random_forms.py` (values and addresses with
+several readers of different widths) make as many C programs of small
 functions. A test program that a fault of fx
 came down to is `compiler/cc/tests/fx*.c`.
 
@@ -258,20 +258,36 @@ proves the result. The parts, in the order they run:
   physical operands are the fixed ranges of the registers. A register
   whose one definition reads no register and writes no flag is made
   anew where it is needed instead of kept in a slot.
+- `order.mlx`: the order in which the scan sees the blocks: a loop's
+  blocks one after the other, what never runs last. (The text's order is
+  `x86/layout.mlx`'s.)
 - `scan.mlx`: the intervals in the order of their starts. A register
   free for the whole interval (the wished one first: the place of a
   move's other side, the place before a split), else the one free
-  longest with the rest split off, else the register whose holder is
-  used last, the holder split and sent to its slot; when every holder
-  is used sooner the interval itself waits in its slot up to its next
-  use that needs a register. Round a call the registers the call
-  destroys are fixed ranges, so a value that lives over it gets a
-  register the callee keeps, or is split before the call and comes back
-  at its next use. A value that waits in its slot and is next used in a
-  loop comes back before the loop when a register is free from there to
-  the use. A register that has a slot is stored either right behind each
-  of its definitions or where it goes into the slot, whatever is done
-  less often.
+  longest with the rest split off, else the register whose holder costs
+  least to send away, over the places the register is free for then. The
+  cost is a load (2; 1 for a constant made again) times how often the
+  block runs in which it happens, and the store when there is none yet.
+  When the interval itself costs less than every holder it waits in its
+  slot up to its next use that needs a register.
+- Round a call the registers the call destroys are fixed ranges, so a
+  value that lives over it needs a register the callee keeps, or is split
+  before the call. When no such register is free, the value takes it from
+  one that loses less by going: what each would pay for all its uses
+  behind calls is added up (`loss`).
+- A value in its slot comes back at its next use, or at the start of a
+  block before it, where the ways out of the blocks it waits in are taken
+  less often (`comeBack`: the sum over these ways, and over the ways in
+  for the stores): in front of a loop, or behind a call on a way seldom
+  taken, so that the loop's own way keeps it in its register. That holds
+  when a register is free from there to the use. No piece may begin
+  before the place the scan has reached (`Scan.now`): what is there has
+  been given away.
+- A piece that came into a register and was not named since it did goes
+  back to its slot whole: it need not have come.
+- A register that has a slot is stored either right behind each of its
+  definitions or where it goes into the slot, whatever is done less
+  often.
 - `slots.mlx`: registers whose extents in slots do not meet share an
   eight-byte slot.
 - `resolve.rewrite`: the operands' places, the moves where two pieces of
@@ -304,9 +320,10 @@ purpose: the checker must refuse every one the simulation finds wrong.
 
 ## Loops and control
 
-Six passes (`passes/loops.mlx` holds rotate, licm and unroll;
-`passes/switches.mlx`, `passes/ivopts.mlx`, `passes/addrfold.mlx`). None
-runs on a function with an irreducible loop.
+Seven passes (`passes/loops.mlx` holds rotate, licm and unroll;
+`passes/switches.mlx`, `passes/ivopts.mlx`, `passes/addrfold.mlx`,
+`passes/returns.mlx`). None but the last runs on a function with an
+irreducible loop.
 
 - rotate: a loop whose header ends in the test (up to 24 nodes without
   an ordered effect) gets the test copied in front as a guard, so the
@@ -343,7 +360,16 @@ runs on a function with an irreducible loop.
   collector goes on seeing.
 - addrfold: `add x, constant`, `add x, y` of the access's own block and
   `shl`/`mul` by 2, 4, 8 fold into an access's base + index * scale +
-  displacement; atomic accesses take the displacement only.
+  displacement; atomic accesses take the displacement only. An access
+  through a loop's counter whose next value (counter + constant) is there
+  already goes through that one with a smaller displacement, so that the
+  two need not both be kept; not a store that changes in place what a
+  load through the counter gave.
+- returns: a small block that returns (at most four nodes in front of
+  the `ret`, no access to memory) and is reached both by ways on which
+  the function called somebody and by ways on which it did not: the ways
+  without a call share a copy of it. The save points can then leave them
+  without a frame. It comes last, after the last `clean`.
 
 `tools/check_fx_loops.sh` runs `tests/fx/loops/NAME.fx` through the
 passes its first line names and compares with `NAME.expected`; each file
@@ -373,10 +399,34 @@ block from the end, so a value nobody asks for any more is not made.
   shifts, `neg`, `not`), of the store's width.
 - `facts.mlx` knows of each value how many low bits its readers look at
   and what its upper bits are, so 32-bit forms stand in for 64-bit ones,
-  and an extension whose work is done already is none.
+  and an extension whose work is done already is none. Its operand's
+  register then has the extended value, but the operand by the IR may
+  have more above bit 31: who takes the operand apart (a displacement, a
+  scale, a change in memory) and not its register looks through the
+  extension only as far as `within` lets it.
+- A sum with a load in it that several addresses read is either made once
+  or taken apart by each of them; once one of them has asked for the
+  load's register, the sum reads the register too.
 - Compares take memory and immediates of the access's own width, `test`
   stands for a mask against zero, `bt` for a single high bit, and the
-  branch reads the flags of the compare itself.
+  branch reads the flags of the compare itself. Whether an extended
+  value is 0 is asked of the bytes it was made from, in memory where they
+  are there.
+- An operation that leaves every bit its readers look at as it was (an
+  extension, a mask, a sum with 2^32 where 4 bytes are stored) is its
+  operand. A store of what the place holds already, with nothing between
+  that writes it, is none.
+- Constants stored side by side with no other access between them are one
+  store of 2, 4 or 8 bytes. The bits of a float in memory are loaded into
+  the register they are wanted in.
+- Of a commutative operation's operands the one is changed in place that
+  the loop changes again, else the one that dies there and that no loop
+  round it still needs. Of a choice's two values the one that dies is
+  changed.
+- A branch on `==` or `!=` of floats is `jp` and `jne` (one `JCC` with
+  the condition `CC_FEQ` or `CC_FNE` until the emitter writes it, so the
+  layout turns it round like any other); a choice by such a compare is
+  two `cmov`. A `cmov` is 32 bits wide when both values are zero above.
 - Constants and addresses that are used in a loop are made once in front
   of it; float constants are read from memory; a `cvtsi2ss`, `cvtss2sd`
   or `sqrtss` that would wait for the old value of its register is given
@@ -403,15 +453,31 @@ depth 0 and closed: nothing that needs the frame is reached around it,
 and what is behind it does not come back in front. It is moved only when
 the frame is then made less often than the function is entered. The
 frame is always the whole one with `rbp`, so `std.crash` and
-`mlx-profile` can walk it; a block without the frame that can fault
+`mlx-profile` can walk it; small places of it stand next to `rbp`, where
+an address has one byte for the distance; a block without the frame that
+can fault
 stands in front of the first prologue in the text, where `std.crash`
 takes the word at `rsp` for the return address.
 
 **The order of the blocks** (`x86/layout.mlx`): a jump to a block that
 only jumps goes where that one goes; then chains by frequency, so the
-way that is taken more often is fallen into; what runs only when the
-program fails comes last. The emitter then takes the short form of
-every branch that reaches (`x86/emit.mlx`).
+way that is taken more often is fallen into; the body of an `if` without
+an `else` stays where it is written as long as it runs at least every
+fourth time (elsewhere it would cost a jump there and one back); what
+runs only when the program fails comes last. The emitter then takes the
+short form of every branch that reaches (`x86/emit.mlx`); a jump to a
+block that only returns, and takes no frame down for it, is that `ret`.
+
+**How often a block runs** (`cfg.mlx` `frequencies`, `chances.mlx`): the
+entry 1024 times, a loop's body 8 times as often as what is before the
+loop, and what is behind the loop as often as what is before it, however
+many ways lead out. At a branch what the source says counts
+(`__builtin_expect`, 15 of 16); where it says nothing, the signs of Ball
+and Larus joined as Wu and Larus do: a loop goes on, a pointer that is
+read on the other way is not null, two values are not equal, a number is
+not below 0, the way that returns at once or calls is the exception. The
+allocator, the save points and the layout go by these numbers, so a wrong
+guess costs time and never a result; `MLX_FX_PLAIN=512` guesses nothing.
 
 `tools/check_fx_select.sh` holds the small functions of
 `compiler/cc/tests/machineforms.c` against what each of them must and
