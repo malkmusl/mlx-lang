@@ -5,15 +5,19 @@
 # taken in one branch, big frames, many arguments, varargs) through
 # mlx-cc's old code generator and the fast one (docs/internals/
 # fast-backend.md), level 1 and 2, with the verifier and the allocation's
-# checker: every program must print the same in every way, also when one
-# half of it is the old way's and the other the new one's (the calls
-# between them are the ABI). Where a g++ is installed its -O0 is the
-# reference too; it only compares, nothing is built with it.
+# checker, both back to the LIR and by its own machine code: every
+# program must print the same in every way, also when one half of it is
+# the old way's and the other the new one's (the calls between them are
+# the ABI). Then as many programs of small functions on edge values
+# (tools/fx/random_arith.py: constants at the edges, narrow types,
+# comparisons compared, divisions by constants, small loops). Where a g++
+# is installed its -O0 is the reference too; it only compares, nothing is
+# built with it.
 #
 #   tools/check_fx_random.sh [COUNT] [FIRST_SEED] [SIZE]    (40, 1, 1.0)
 #
 # A program that differs is named by its seed: tools/fx/random_program.py
-# SEED SIZE writes it again.
+# SEED SIZE (random_arith.py SEED) writes it again.
 set -euo pipefail
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
@@ -26,19 +30,32 @@ first=${2:-1}
 size=${3:-1.0}
 [[ -x $cc ]] || fail "no $cc (./mlx build mlx-cc)"
 gxx=$(command -v g++ || true)
-export MLX_FX_BACKEND=x86 MLX_FX_CHECK=1 MLX_FX_VERIFY=1
+export MLX_FX_CHECK=1 MLX_FX_VERIFY=1
 
-build() { # LEVEL OUTPUT ARGS...
-    local level=$1 output=$2
-    shift 2
-    MLX_FX=$level "$cc" -O2 "$@" -o "$output" "$work/p.cpp" 2> "$work/err" || fail "seed $seed (size $size) does not compile with MLX_FX=$level $*: $(head -3 "$work/err")"
+source=p.cpp
+kind="size $size"
+build() { # LEVEL BACKEND OUTPUT ARGS...
+    local level=$1 backend=$2 output=$3
+    shift 3
+    MLX_FX=$level MLX_FX_BACKEND=$backend "$cc" -O2 "$@" -o "$output" "$work/$source" 2> "$work/err" || fail "seed $seed ($kind) does not compile with MLX_FX=$level MLX_FX_BACKEND=$backend $*: $(head -3 "$work/err")"
 }
 run() { # PROGRAM NAME: its output and exit status into NAME.out
     local status=0
     timeout 20 "$1" > "$work/$2.out" 2>&1 || status=$?
     echo "exit $status" >> "$work/$2.out"
 }
-same() { cmp -s "$work/$reference.out" "$work/$1.out" || fail "seed $seed (size $size): $2 prints otherwise than $reference: $(diff "$work/$reference.out" "$work/$1.out" | head -6)"; }
+same() { cmp -s "$work/$reference.out" "$work/$1.out" || fail "seed $seed ($kind): $2 prints otherwise than $reference: $(diff "$work/$reference.out" "$work/$1.out" | head -6)"; }
+
+every_way() { # the fast back end's four ways against the reference
+    local level backend
+    for level in 1 2; do
+        for backend in x86 lir; do
+            build "$level" "$backend" "$work/new"
+            run "$work/new" new
+            same new "MLX_FX=$level MLX_FX_BACKEND=$backend"
+        done
+    done
+}
 
 done_count=0
 left=0
@@ -55,20 +72,33 @@ for ((seed = first; seed < first + count; seed++)); do
         run "$work/reference" g++
         reference=g++
     fi
-    build 0 "$work/old"
+    build 0 lir "$work/old"
     run "$work/old" old
     [[ $reference == old ]] || same old "the old way"
-    for level in 1 2; do
-        build "$level" "$work/new"
-        run "$work/new" "new$level"
-        same "new$level" "MLX_FX=$level"
-    done
-    build 0 "$work/1.o" -c -DPART=1
-    build 2 "$work/2.o" -c -DPART=2
+    every_way
+    build 0 lir "$work/1.o" -c -DPART=1
+    build 2 x86 "$work/2.o" -c -DPART=2
     "$cc" -o "$work/mixed" "$work/1.o" "$work/2.o" 2> "$work/err" || fail "seed $seed: the halves do not link: $(head -3 "$work/err")"
     run "$work/mixed" mixed
     same mixed "half old, half new"
     done_count=$((done_count + 1))
 done
 echo "ok   $done_count random programs from seed $first, size $size: the same from ${gxx:+g++ -O0, }MLX_FX=0, 1, 2 and from halves of both ($left left out)"
+
+source=p.c
+kind="random_arith.py"
+for ((seed = first; seed < first + count; seed++)); do
+    python3 tools/fx/random_arith.py "$seed" > "$work/p.c"
+    reference=old
+    if [[ -n $gxx ]]; then
+        "$gxx" -x c -O0 -w -fwrapv -ffp-contract=off -o "$work/reference" "$work/p.c" 2> "$work/err" || fail "seed $seed ($kind) is no C to g++: $(head -3 "$work/err")"
+        run "$work/reference" g++
+        reference=g++
+    fi
+    build 0 lir "$work/old"
+    run "$work/old" old
+    [[ $reference == old ]] || same old "the old way"
+    every_way
+done
+echo "ok   $count programs of 60 small functions on edge values from seed $first: the same in every way"
 echo "check_fx_random: all passed"
