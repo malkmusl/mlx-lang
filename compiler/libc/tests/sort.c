@@ -131,16 +131,19 @@ int main(void) {
         getrlimit(RLIMIT_AS, &limit);
         struct rlimit tight = { 1 << 20, limit.rlim_max };
         size_t part = 300000;
-        void *hold[4096]; int held = 0;
+        static void *hold[60000]; int held = 0;
         setrlimit(RLIMIT_AS, &tight);
-        while (held < 4096 && (hold[held] = malloc(part * 2))) held++;
+        for (size_t size = part * 2; size >= 1024; size -= size / 16) while (held < 60000 && (hold[held] = malloc(size))) held++;
         errno = 77;
         qsort(large, part, sizeof *large, ints);
-        CHECK(errno == 77, "without memory: errno is %d\n", errno);
+        int then = errno, bad = 0;
+        // (Of a few hundred elements, in the rest of it: every start of a heap.)
+        for (size_t count = 520; count < 1020; count++) qsort(large + part + (count - 520) * 1024, count, sizeof *large, ints);
         setrlimit(RLIMIT_AS, &limit);
         while (held > 0) free(hold[--held]);
-        int bad = 0;
+        CHECK(then == 77, "without memory: errno is %d\n", then);
         for (size_t i = 1; i < part; i++) bad |= large[i - 1] > large[i];
+        for (size_t count = 520; count < 1020; count++) for (size_t i = 1; i < count; i++) bad |= large[part + (count - 520) * 1024 + i - 1] > large[part + (count - 520) * 1024 + i];
         CHECK(!bad, "without memory: not in order\n");
         free(large);
     }
