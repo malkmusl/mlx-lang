@@ -106,6 +106,37 @@ Built:
   another width than it is written with, stays in memory.
 - `passes/dce.mlx`: nodes without effect that nobody reads, and objects
   nobody names.
+- `passes/simplify.mlx`: constant folding and the identities of one
+  node and its operands: chains with constants, shifts for
+  multiplications and divisions by powers of two, masks as extensions,
+  extensions that known bits make needless, compares of compares,
+  branches on compares, constant displacements into loads and stores.
+  It folds no division that traps and no shift by more than 63; a
+  division by another constant that cannot trap gets `DIV_SAFE`.
+- `passes/gvn.mlx`: one walk over the dominator tree with a scoped
+  table. Pure nodes and divisions are found by their operands, loads by
+  their address and the version of the memory they read (a version per
+  alias class; a store that is surely apart is looked through; a loop
+  that writes nothing of a class keeps the version). A store's value is
+  forwarded to the load after it. A fence, a barrier and an atomic load
+  with an order are writes. An addition the importer marked as an
+  address keeps its base on the left.
+- `passes/sccp.mlx`: constants and signed ranges over the edges that
+  can be taken; then what a branch says in the blocks below it
+  (compares, branches and selects decided; `DIV_SAFE` from a divisor's
+  own range, `DIV_SAFE_HERE` from a branch, which may not move); then
+  blocks of phis and a branch passed by on the edges that decide the
+  branch (no loop header, nothing in an irreducible function).
+- `passes/dse.mlx`: a store written again later in its block with no
+  reader between, a store of the value just loaded from the same
+  place, the stores into a local object nothing reads.
+- `passes/ifconv.mlx`: a diamond or triangle whose arms hold at most
+  four cheap integer nodes that cannot trap becomes selects (no load,
+  no division, no float phi, not a branch with a cold way).
+- `passes/narrow.mlx`: extensions and masks that change only bits no
+  reader can tell (known bits first, then the mask of read bits of
+  every value). No 32-bit forms yet: the interpreter and the exporter
+  take none.
 
 `pcopy.mlx` orders a set of moves that happen at once (phis at an edge,
 arguments of a call) into moves one after another, with a scratch place
@@ -166,6 +197,8 @@ reads and verifies `tests/fx/*.fx`, expects the verifier to refuse each
 function of `tests/fx/verify` with the message beside it, runs the
 interpreter against `tests/fx/ops.expected`, mem2reg against
 `tests/fx/mem2reg.expected`, the parallel copies on 302 sets of moves,
+the scalar passes against `tests/fx/scalar` and on 2000 random
+functions (`tools/check_fx_scalar.sh`),
 and builds and runs the C test programs of `compiler/cc/tests` (with
 `--cpp` the C++ ones too) with `MLX_FX=1`, the verifier and the
 comparison after every pass.
@@ -173,8 +206,7 @@ comparison after every pass.
 ## Not built yet
 
 Files with their signatures and no body: `alias.mlx`, `sroa.mlx`,
-`summary.mlx`, `passes/simplify.mlx`, `gvn.mlx`, `sccp.mlx`, `dse.mlx`,
-`loops.mlx`, `inline.mlx`, `ifconv.mlx`, `switches.mlx`, `narrow.mlx`,
+`summary.mlx`, `passes/loops.mlx`, `inline.mlx`, `switches.mlx`,
 `ivopts.mlx`, `addrfold.mlx`; `x86/select.mlx`, `layout.mlx`,
 `frame.mlx`, `enc.mlx`, `emit.mlx`, `peephole.mlx`; everything under
 `ra/`. `mir.mlx`, `x86/regs.mlx` and `x86/insts.mlx` hold the machine
