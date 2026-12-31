@@ -157,7 +157,7 @@ if ! command -v python3 > /dev/null; then
     echo "skip plugin_own_arena (no python3)"
 elif output=$("$compiler" --quiet --plugin --stack-arena --report=frames tests/support/plugin_own_arena.mlx -o "$work/libownarena.so" 2>&1); then
     made=$(grep -o 'plugin_own_arena.mlx:[0-9]*:[a-z_]*' <<< "$output" | sed 's/.*://' | sort | tr '\n' ' ')
-    if [[ "$made" == "needs_deep needs_end needs_pointer needs_recursion needs_register needs_value " ]] && python3 - "$work/libownarena.so" > "$work/output" 2>&1 <<'PY'
+    if [[ "$made" == "needs_deep needs_end needs_pointer needs_recursion needs_register needs_text_call needs_value " ]] && python3 - "$work/libownarena.so" > "$work/output" 2>&1 <<'PY'
 import ctypes, os, sys, threading
 library = ctypes.CDLL(sys.argv[1])
 def function(name, *arguments):
@@ -175,6 +175,7 @@ expected = {
     'needs_recursion': lambda n: 1 if n % 2 == 0 else 4,
     'needs_pointer': lambda n: 4 * n + n % 2,
     'needs_register': lambda n: 2 * n,
+    'needs_text_call': lambda n: 4 * n,
 }
 functions = {name: function(name) for name in expected}
 loop = function('free_loop', ctypes.c_char_p, ctypes.c_size_t)
