@@ -149,7 +149,9 @@ and one that never ends under a window that is closed);
 runtime's checks on: folds, keys and clicks over a page that computes,
 a storm of tabs and sizes, the window closed at any moment, a click right
 before and right after the wheel, a real wheel turned over such a page
-and how many pictures a second were seen of it).
+and how many pictures a second were seen of it, keys in a page, a box and
+an iframe: [`tests/ruler.html`](tests/ruler.html), whose every pixel says
+which part of which scroller it is).
 
 ## The address field
 
@@ -358,6 +360,7 @@ naming the engine and the window system (PORT.md, "The user agent").
 | Alt+Left, Alt+Right | back, forward |
 | Ctrl+C, Ctrl+V | copy, paste (the compositor's clipboard; Ctrl+X too in the address field) |
 | Middle click, Ctrl+click on a link | open it in a tab behind |
+| Page Up, Page Down, Space, arrows, Home, End | the page's, or the box's or the frame's that was clicked: a page, a line, the beginning, the end |
 | Escape (popover open) | close the downloads popover |
 
 ## Building and running

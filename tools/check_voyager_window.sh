@@ -37,10 +37,15 @@
 #      pictures a second, and half of the steps seen within 120 ms (said;
 #      tools/scroll_seen.py. Measured: 58 a second, 13 ms. Before the
 #      scrolling had its thread: 8 a second, 190 ms).
+#   9. The keys are the clicked frame's, on a page that is idle and on one
+#      that computes 300 of every 350 ms (projects/voyager/tests/ruler.html):
+#      End and Home go to the end and the beginning of the page, of a box
+#      that scrolls and of an iframe, a field in the iframe is typed into,
+#      and the page hears which keys are held at a wheel step.
 #
 #   tools/check_voyager_window.sh [--voyager PROGRAM] [--keep DIR]
 #     (Voyager built before: ./mlx build webkit-mlx-voyager. About two
-#     minutes. --keep: the logs and pictures, kept in DIR)
+#     minutes and a half. --keep: the logs and pictures, kept in DIR)
 set -uo pipefail
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
@@ -333,5 +338,23 @@ echo "$seen"
 read -r scrolled latency <<< "$(sed -nE 's/^shown .*\(([0-9.]+) scrolled further.*/\1/p; s/^latency [^0-9]*([0-9.]+).*/\1/p' <<< "$seen" | tr '\n' ' ')"
 awk -v scrolled="${scrolled:-0}" -v latency="${latency:-9999}" 'BEGIN { exit !(scrolled >= 20 && latency <= 120) }' || fail "a real wheel over a page that computes 300 of every 350 ms: $seen"
 echo "ok   a real wheel over a page that computes 300 of every 350 ms: $scrolled scrolled pictures a second, a step seen after $latency ms (the median)"
+
+# 9
+for busy in "" "&busy=300,50"; do
+    {
+        echo "title ruler y:0"; echo "wait 1000"
+        at 100 700; click; echo "down 107"; echo "up 107"; echo "title ruler y:63140 "; echo "down 102"; echo "up 102"; echo "title ruler y:0 "
+        at 400 300; click; echo "down 107"; echo "up 107"; echo "title box:7600 "
+        at 800 300; click; echo "down 107"; echo "up 107"; echo "title frame:7792 "; echo "down 102"; echo "up 102"; echo "title frame:0 "
+        at 800 515; click; echo "type framed"; echo "title typed:framed "
+        at 100 700; echo "down 29"; echo "scroll 2560"; echo "title held:ctrl"; echo "up 29"
+        echo "down 42"; echo "scroll 2560"; echo "title held:shift"; echo "up 42"; echo "scroll 2560"; echo "title held:none"
+        echo "wait 700"; echo "close"
+    } > "$work/keys.script"
+    run keys "file://$repo_root/projects/voyager/tests/ruler.html?box&frame&field&held$busy"
+    ends_well "keys in a page, a box and an iframe${busy:+ (it computes)}: the last title was \"$(grep "^voyager: title" "$log" | tail -1)\""
+    grep -q "^voyager: title ruler y:90 box:7600 frame:0 .* typed:framed held:none$" "$log" || fail "keys in a page, a box and an iframe${busy:+ (it computes)}: the page is left at \"$(grep "^voyager: title" "$log" | tail -1)\""
+done
+echo "ok   End and Home in the page, a box and an iframe, letters in the iframe's field, the held keys at the wheel: idle and over a page that computes"
 log=
 echo "check_voyager_window.sh: all checks passed"

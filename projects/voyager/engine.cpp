@@ -383,14 +383,17 @@ private:
 // A key that types nothing: its DOM key, its key identifier (the older
 // name WebCore's EventHandler goes by for a key's default action: "Down"
 // scrolls a line, "U+0009" moves the focus, "PageDown" a page; WPE's
-// names), its Windows key code (WebCore's key codes are Windows'), and
-// the editing command it is in an editable element (none: the page's).
+// names), its Windows key code (WebCore's key codes are Windows'), the
+// editing command it is in an editable element (none: the page's), and the
+// command it is where nothing is edited, if that is another one (WebCore's
+// own default action for Home and End is some ports' only).
 struct EditingKey {
     unsigned code;
     ASCIILiteral key;
     ASCIILiteral keyIdentifier;
     int windowsKeyCode;
     ASCIILiteral command;
+    ASCIILiteral pageCommand { ""_s };
 };
 
 constexpr EditingKey editingKeys[] = {
@@ -403,8 +406,8 @@ constexpr EditingKey editingKeys[] = {
     { 103, "ArrowUp"_s, "Up"_s, 0x26, "MoveUp"_s },
     { 106, "ArrowRight"_s, "Right"_s, 0x27, "MoveRight"_s },
     { 108, "ArrowDown"_s, "Down"_s, 0x28, "MoveDown"_s },
-    { 102, "Home"_s, "Home"_s, 0x24, "MoveToBeginningOfLine"_s },
-    { 107, "End"_s, "End"_s, 0x23, "MoveToEndOfLine"_s },
+    { 102, "Home"_s, "Home"_s, 0x24, "MoveToBeginningOfLine"_s, "ScrollToBeginningOfDocument"_s },
+    { 107, "End"_s, "End"_s, 0x23, "MoveToEndOfLine"_s, "ScrollToEndOfDocument"_s },
     { 104, "PageUp"_s, "PageUp"_s, 0x21, "ScrollPageBackward"_s },
     { 109, "PageDown"_s, "PageDown"_s, 0x22, "ScrollPageForward"_s },
 };
@@ -1804,8 +1807,10 @@ static void pointerOnPage(Engine* engine, Tab& onTab, int kind, const IntPoint& 
 // place on the screen came with it): any thread's.
 static PlatformWheelEvent wheelOf(const VoyagerInput& input)
 {
-    // (WebCore's wheel deltas point the other way: positive scrolls up.)
-    return PlatformWheelEvent(IntPoint(input.x, input.y), IntPoint(input.screenX, input.screenY), -input.dx, -input.dy, -input.dx / 40.0f, -input.dy / 40.0f, PlatformWheelEventGranularity::ScrollByPixelWheelEvent, false, false, false, false);
+    // (WebCore's wheel deltas point the other way: positive scrolls up. The
+    // held keys are the page's to know: a map zooms on Ctrl and the wheel.)
+    return PlatformWheelEvent(IntPoint(input.x, input.y), IntPoint(input.screenX, input.screenY), -input.dx, -input.dy, -input.dx / 40.0f, -input.dy / 40.0f, PlatformWheelEventGranularity::ScrollByPixelWheelEvent,
+        input.modifiers & modifierShift, input.modifiers & modifierControl, input.modifiers & modifierAlt, input.modifiers & modifierMeta);
 }
 
 static void traceWheel(const VoyagerInput& input)
@@ -2004,7 +2009,10 @@ void engineKey(Engine* engine, int down, unsigned code, const char* text, unsign
         windowsKeyCode = toASCIIUpper(typed[0]);
     auto type = down ? PlatformEvent::Type::KeyDown : PlatformEvent::Type::KeyUp;
     PlatformKeyboardEvent event(type, down ? typed : String(), down ? typed : String(), key, key, keyIdentifier, windowsKeyCode, false, false, false, modifiersOf(modifiers), MonotonicTime::now());
-    bool handled = tab->frame->eventHandler().keyEvent(event);
+    // (The keys are the focused frame's: a field in an iframe is typed into,
+    // and the arrows scroll the frame that was clicked.)
+    RefPtr keyed = tab->page->focusController().focusedOrMainFrame();
+    bool handled = keyed && keyed->eventHandler().keyEvent(event);
     tab->dirty = true;
     if (engine->trace && down) {
         RefPtr focusedFrame = tab->page->focusController().focusedOrMainFrame();
@@ -2019,7 +2027,10 @@ void engineKey(Engine* engine, int down, unsigned code, const char* text, unsign
         return;
     auto& editor = focused->editor();
     if (editing) {
-        if (!editing->command.isEmpty())
+        if (!editing->pageCommand.isEmpty() && !editor.canEdit()) {
+            if (!(modifiers & (modifierShift | modifierAlt | modifierMeta)))
+                editor.command(String(editing->pageCommand)).execute();
+        } else if (!editing->command.isEmpty())
             editor.command(String(editing->command)).execute();
         return;
     }
