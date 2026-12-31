@@ -203,6 +203,14 @@ int main(int count, char **arguments) {
         free(beside);
         for (int i = 0; i < 4; i++) free(p[i]);
     }
+    // Aligned ones as long as what is left behind the first multiple of the
+    // alignment in 4 MiB, a little less and a little more, beside each other.
+    for (size_t align = 32768; align <= (size_t)8 << 20; align *= 2) for (size_t size = align < 4 << 20 ? (4 << 20) - align : 65536; size <= 5 << 20; size += size / 9 | 65536) for (int off = -1; off < 2; off++) {
+        void *p[3]; size_t n = size + off;
+        for (int i = 0; i < 3; i++) { if (posix_memalign(&p[i], align, n) || (uintptr_t)p[i] % align) bad("a long block's alignment", align, n); ((char *)p[i])[0] = i; ((char *)p[i])[n / 2] = i; ((char *)p[i])[n - 1] = i; }
+        for (int i = 0; i < 3; i++) { if (malloc_usable_size(p[i]) < n || ((char *)p[i])[0] != i || ((char *)p[i])[n / 2] != i || ((char *)p[i])[n - 1] != i) bad("a long aligned block", align, n); }
+        for (int i = 0; i < 3; i++) free(p[i]);
+    }
     // What there is no memory for.
     errno = 0; if (p_malloc(SIZE_MAX) || errno != ENOMEM) bad("malloc of everything", 0, errno);
     errno = 0; if (p_malloc(SIZE_MAX / 2) || errno != ENOMEM) bad("malloc of half of everything", 0, errno);
