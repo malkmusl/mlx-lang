@@ -962,15 +962,15 @@ the programs in turn):
 
 | | old back end | fx | clang -O2 |
 |---|---|---|---|
-| 23 loops of an engine (lexer, parser, tables, strings, allocator, layout, matrices, blits): time | 2.22 | 0.93 | 0.89 |
+| 23 loops of an engine (lexer, parser, tables, strings, allocator, layout, matrices, blits): time | 2.20 | 0.92 | 0.90 |
 | instructions | 2.34 | 0.91 | 0.94 |
 | bytes of their seven units | 2.83 | 0.97 | 1.04 |
 
 JavaScriptCore, WTF and bmalloc (537 units) build with it whole; the text
 of the linked `jsc` is 27.5 MB, 64.7 MB by the old back end and 25.6 MB in
-WebKitGTK's library. Its scripts take 0.6 to 0.7 of
-the old back end's time and 1.05 to 1.15 of WebKitGTK's, with the JIT and
-without.
+WebKitGTK's library. Its scripts take 0.63 to 0.74 of the old back end's
+time and 1.03 to 1.12 of WebKitGTK's, with the JIT and with the
+interpreter only.
 
 Where the rest of the time goes, by cause:
 
