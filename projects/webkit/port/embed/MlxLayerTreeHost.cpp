@@ -4211,13 +4211,14 @@ MlxLayerTreeHost::WheelCounts MlxLayerTreeHost::wheelCounts() const
 // (takeFrameFromAnyThread; on the card's path no second frame is composed
 // before the first is taken), and looks at each: how much of it is bare, the
 // ground's colour or BARE's (RRGGBB, the page's own ground), where the
-// scroll ran ahead of what was painted; MLX_TEST_WHEEL_SHOT=FILE: the last
-// frame taken written there, a PPM picture; MLX_TEST_WHEEL_COLUMN=FILE: of
-// every frame taken a line, the milliseconds since the wheel began and the
-// pixels of its column 2 from the top, each colour with the row it begins at
-// (ROW:RRGGBB), so that a page of coloured rows says where it was in each:
-// one that is scrolled down only never goes up again. It says what came of
-// it: "test wheel: ...".
+// scroll ran ahead of what was painted. (What is taken here the window does
+// not hear of; it takes the last frame whole when the wheel has ended.)
+// MLX_TEST_WHEEL_SHOT=FILE: the last frame taken written there, a PPM
+// picture; MLX_TEST_WHEEL_COLUMN=FILE: of every frame taken a line, the
+// milliseconds since the wheel began and the pixels of its column 2 from the
+// top, each colour with the row it begins at (ROW:RRGGBB), so that a page of
+// coloured rows says where it was in each: one that is scrolled down only
+// never goes up again. It says what came of it: "test wheel: ...".
 void MlxLayerTreeHost::startTestWheel()
 {
     const char* variable = getenv("MLX_TEST_WHEEL");
@@ -4367,6 +4368,20 @@ void MlxLayerTreeHost::startTestWheel()
         }
         if (pixels)
             munmap(pixels, static_cast<size_t>(taken.width()) * taken.height() * 4);
+        if (!takes)
+            return;
+        // (What changed is told to one taker, once: the window heard nothing
+        // of what the frames taken here had changed, and showed the page as
+        // it was before them for good, white where its tiles came last. It
+        // takes the last one whole.)
+        {
+            Locker locker { m_frameLock };
+            if (!m_hasFrame)
+                return;
+            m_frameDamageFull = true;
+            sayNewFrameLocked();
+        }
+        sayFrameReady();
     })->detach();
 }
 
