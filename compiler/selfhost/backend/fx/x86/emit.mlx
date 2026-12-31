@@ -5,11 +5,16 @@
 // functions do), its symbol is defined there, the prologue follows
 // (x86/frame.mlx), then the blocks in MFunc.order. A `jmp` to the block
 // that comes next is not written; a `jcc B; jmp C` before B becomes
-// `jncc C`. Branches are rel32, patched when every block's place is
-// known. A symbol is referred to through the encoder's fixups, by name.
+// `jncc C`. A branch is two bytes where its target is surely within
+// reach: the instructions' sizes are known before a byte is written
+// (the client's text by its bound, Client.opaqueBound), and a branch
+// that reaches with every other one long reaches with some of them
+// short. The distances are patched when every block's place is known.
+// A symbol is referred to through the encoder's fixups, by name.
 //
-// False: nothing was written (no encoder, or an instruction without an
-// encoding) and the function goes the old way.
+// REFUSED: nothing was written (no encoder, or an instruction without
+// an encoding) and the function goes the old way. FAILED: code was
+// written that is not right (Session.message); the client stops.
 const ir = @import("../ir.mlx")
 const mir = @import("../mir.mlx")
 const client = @import("../client.mlx")
@@ -19,6 +24,15 @@ const frame = @import("./frame.mlx")
 const encoder = @import("../../x86_64/encoder.mlx")
 
 const NONE32: u32 = 0xFFFFFFFF
+
+pub const EMITTED: u8 = 0
+pub const REFUSED: u8 = 1
+pub const FAILED: u8 = 2
+
+// The most bytes of a global's address by the client and of the old
+// encoder's conversions between u64 and a float.
+const GLOBAL_BOUND: u32 = 48
+const CONVERT_BOUND: u32 = 96
 
 // The encoder's position (the bytes of code so far).
 pub fn position(encoder_word: usize) -> usize {
@@ -81,28 +95,25 @@ fn lastLive(m: *mir.MFunc, block: u32, skip: u32) -> u32 {
     return NONE32
 }
 
-// Whether every instruction has an encoding (before a byte is written).
-fn encodable(x: *const enc.Env, m: *mir.MFunc, a: *const mir.Result) -> bool {
-    var out: enc.Out = undefined
-    var i: u32 = 0
-    while i < m.*.instCount {
-        const inst = &m.*.insts[i]
-        if inst.*.flags & mir.MI_DEAD == 0 {
-            var words: [*]const u64 = undefined
-            var locations: [*]const u32 = undefined
-            unsafe {
-                words = @ptrFromInt([*]const u64, @intFromPtr(m.*.operands) + @intCast(usize, inst.*.first) * 8)
-                locations = @ptrFromInt([*]const u32, @intFromPtr(a.*.locations) + @intCast(usize, inst.*.first) * 4)
-            }
-            if enc.encode(x, inst, words, locations, &out) == enc.UNKNOWN { return false }
-        }
-        i += 1
-    }
-    return true
+fn operandsOf(m: *mir.MFunc, inst: *const mir.MInst) -> [*]const u64 {
+    unsafe { return @ptrFromInt([*]const u64, @intFromPtr(m.*.operands) + @intCast(usize, inst.*.first) * 8) }
 }
 
-pub fn emit(m: *mir.MFunc, a: *const mir.Result, encoder_word: usize, c: *const client.Client) -> bool {
-    if encoder_word == 0 { return false }
+fn locationsOf(a: *const mir.Result, inst: *const mir.MInst) -> [*]const u32 {
+    unsafe { return @ptrFromInt([*]const u32, @intFromPtr(a.*.locations) + @intCast(usize, inst.*.first) * 4) }
+}
+
+// What becomes of an instruction (per instruction, `how`).
+const H_PLAIN: u8 = 0
+// Not written: dead, or a jump to the block that comes next.
+const H_GONE: u8 = 1
+// A jcc with its condition negated, to `other`.
+const H_TURNED: u8 = 2
+// (or-ed) The branch is two bytes.
+const H_SHORT: u8 = 4
+
+pub fn emit(m: *mir.MFunc, a: *const mir.Result, encoder_word: usize, c: *const client.Client) -> u8 {
+    if encoder_word == 0 { return REFUSED }
     var e: *encoder.Encoder = undefined
     unsafe { e = @ptrFromInt(*encoder.Encoder, encoder_word) }
     const f = m.*.f
@@ -118,10 +129,16 @@ pub fn emit(m: *mir.MFunc, a: *const mir.Result, encoder_word: usize, c: *const 
     var jumps: [*]u32 = undefined
     var jump_count: u32 = 0
     var places: [*]i32 = undefined
+    var how: [*]u8 = undefined
+    var other: [*]u32 = undefined
+    var sizes: [*]u32 = undefined
     unsafe {
         places = @ptrCast([*]i32, ir.alloc(s, (@intCast(usize, f.*.objectCount) + 1) * 4, 4))
         starts = @ptrCast([*]u32, ir.alloc(s, (@intCast(usize, m.*.blockCount) + 1) * 4, 4))
-        jumps = @ptrCast([*]u32, ir.alloc(s, (@intCast(usize, m.*.instCount) + 1) * 8, 4))
+        jumps = @ptrCast([*]u32, ir.alloc(s, (@intCast(usize, m.*.instCount) + 1) * 12, 4))
+        how = ir.alloc(s, @intCast(usize, m.*.instCount) + 1, 1)
+        other = @ptrCast([*]u32, ir.alloc(s, (@intCast(usize, m.*.instCount) + 1) * 4, 4))
+        sizes = @ptrCast([*]u32, ir.alloc(s, (@intCast(usize, m.*.instCount) + 1) * 4, 4))
     }
     var object: u32 = 0
     while object < f.*.objectCount {
@@ -129,9 +146,96 @@ pub fn emit(m: *mir.MFunc, a: *const mir.Result, encoder_word: usize, c: *const 
         object += 1
     }
     env.places = places
-    if !encodable(&env, m, a) {
-        ir.release(s, mark)
-        return false
+    var out: enc.Out = undefined
+    // What becomes of each instruction, and its size (a branch long).
+    var at: u32 = 0
+    while at < m.*.blockCount {
+        const block = m.*.order[at]
+        const next: u32 = if at + 1 < m.*.blockCount { m.*.order[at + 1] } else { NONE32 }
+        const mb = &m.*.blocks[block]
+        var k: u32 = 0
+        while k < mb.*.count {
+            const id = mb.*.first + k
+            const inst = &m.*.insts[id]
+            how[id] = H_PLAIN
+            sizes[id] = 0
+            if inst.*.flags & mir.MI_DEAD != 0 {
+                how[id] = H_GONE
+            } else {
+                const status = enc.encode(&env, inst, operandsOf(m, inst), locationsOf(a, inst), &out)
+                if status == enc.UNKNOWN {
+                    ir.release(s, mark)
+                    return REFUSED
+                }
+                sizes[id] = out.length
+                if status == enc.CLIENT {
+                    sizes[id] = CONVERT_BOUND
+                    if inst.*.op == insts.GLOBAL { sizes[id] = GLOBAL_BOUND }
+                    if inst.*.op == insts.OPAQUE {
+                        const words = operandsOf(m, inst)
+                        sizes[id] = @intCast(u32, c.*.opaqueBound(c.*.context, @intCast(usize, mir.payloadOf(words[0])) | (@intCast(usize, mir.payloadOf(words[1])) << 32)))
+                    }
+                }
+            }
+            k += 1
+        }
+        // The block's end: `jmp next` goes; `jcc next; jmp C` is `jncc C`.
+        const last = lastLive(m, block, 0)
+        const before = lastLive(m, block, 1)
+        if last != NONE32 && m.*.insts[last].op == insts.JMP {
+            const to = mir.payloadOf(m.*.operands[m.*.insts[last].first])
+            if to == next {
+                how[last] = H_GONE
+                sizes[last] = 0
+            } else if before != NONE32 && m.*.insts[before].op == insts.JCC && mir.payloadOf(m.*.operands[m.*.insts[before].first]) == next {
+                how[last] = H_GONE
+                sizes[last] = 0
+                how[before] = H_TURNED
+                other[before] = to
+            }
+        }
+        at += 1
+    }
+    // The short branches: three rounds over the sizes.
+    var round: u32 = 0
+    while round < 3 {
+        var offset: u32 = 0
+        at = 0
+        while at < m.*.blockCount {
+            const mb = &m.*.blocks[m.*.order[at]]
+            starts[m.*.order[at]] = offset
+            var k: u32 = 0
+            while k < mb.*.count {
+                offset += sizes[mb.*.first + k]
+                k += 1
+            }
+            at += 1
+        }
+        var changed = false
+        offset = 0
+        at = 0
+        while at < m.*.blockCount {
+            const mb = &m.*.blocks[m.*.order[at]]
+            var k: u32 = 0
+            while k < mb.*.count {
+                const id = mb.*.first + k
+                const inst = &m.*.insts[id]
+                offset += sizes[id]
+                if how[id] & (H_GONE | H_SHORT) == 0 && (inst.*.op == insts.JMP || inst.*.op == insts.JCC) {
+                    const to = if how[id] & H_TURNED != 0 { other[id] } else { mir.payloadOf(m.*.operands[inst.*.first]) }
+                    const distance = @intCast(i64, starts[to]) - @intCast(i64, offset)
+                    if distance >= -128 && distance <= 127 {
+                        how[id] |= H_SHORT
+                        sizes[id] = 2
+                        changed = true
+                    }
+                }
+                k += 1
+            }
+            at += 1
+        }
+        if !changed { break }
+        round += 1
     }
     const reserved = encoder.reserve(e, encoder.pos(e) + @intCast(usize, m.*.instCount) * 16 + 4096)
     encoder.forgetEverything(e)
@@ -140,52 +244,44 @@ pub fn emit(m: *mir.MFunc, a: *const mir.Result, encoder_word: usize, c: *const 
     const name = &f.*.syms[f.*.name]
     encoder.defineSymbol(e, name.*.name, @intCast(usize, name.*.length))
     prologue(e, m)
-    var out: enc.Out = undefined
-    var at: u32 = 0
+    var right = true
+    at = 0
     while at < m.*.blockCount {
         const block = m.*.order[at]
-        const next: u32 = if at + 1 < m.*.blockCount { m.*.order[at + 1] } else { NONE32 }
         const mb = &m.*.blocks[block]
         starts[block] = @intCast(u32, encoder.pos(e))
-        // The block's end: `jmp next` goes; `jcc next; jmp C` is `jncc C`.
-        const last = lastLive(m, block, 0)
-        const before = lastLive(m, block, 1)
-        var dropped: u32 = NONE32
-        var turned: u32 = NONE32
-        var turned_to: u32 = NONE32
-        if last != NONE32 && m.*.insts[last].op == insts.JMP {
-            const to = mir.payloadOf(m.*.operands[m.*.insts[last].first])
-            if to == next {
-                dropped = last
-            } else if before != NONE32 && m.*.insts[before].op == insts.JCC && mir.payloadOf(m.*.operands[m.*.insts[before].first]) == next {
-                dropped = last
-                turned = before
-                turned_to = to
-            }
-        }
         var k: u32 = 0
         while k < mb.*.count {
             const id = mb.*.first + k
             const inst = &m.*.insts[id]
             k += 1
-            if inst.*.flags & mir.MI_DEAD != 0 || id == dropped { continue }
-            var words: [*]const u64 = undefined
-            var locations: [*]const u32 = undefined
-            unsafe {
-                words = @ptrFromInt([*]const u64, @intFromPtr(m.*.operands) + @intCast(usize, inst.*.first) * 8)
-                locations = @ptrFromInt([*]const u32, @intFromPtr(a.*.locations) + @intCast(usize, inst.*.first) * 4)
-            }
-            if id == turned {
-                // jncc C
-                one(e, 0x0F)
-                one(e, 0x80 + @intCast(u32, inst.*.cc ^ 1))
-                jumps[jump_count * 2] = @intCast(u32, encoder.pos(e))
-                jumps[jump_count * 2 + 1] = turned_to
+            if how[id] & H_GONE != 0 { continue }
+            const words = operandsOf(m, inst)
+            const begin = encoder.pos(e)
+            if inst.*.op == insts.JMP || inst.*.op == insts.JCC {
+                var cc = inst.*.cc
+                var to = mir.payloadOf(words[0])
+                if how[id] & H_TURNED != 0 {
+                    cc = cc ^ 1
+                    to = other[id]
+                }
+                const short = how[id] & H_SHORT != 0
+                if inst.*.op == insts.JMP {
+                    one(e, if short { 0xEB } else { 0xE9 })
+                } else if short {
+                    one(e, 0x70 + @intCast(u32, cc))
+                } else {
+                    one(e, 0x0F)
+                    one(e, 0x80 + @intCast(u32, cc))
+                }
+                jumps[jump_count * 3] = @intCast(u32, encoder.pos(e))
+                jumps[jump_count * 3 + 1] = to
+                jumps[jump_count * 3 + 2] = if short { 1 } else { 4 }
                 jump_count += 1
-                four(e, 0)
+                if short { one(e, 0) } else { four(e, 0) }
                 continue
             }
-            const status = enc.encode(&env, inst, words, locations, &out)
+            const status = enc.encode(&env, inst, words, locationsOf(a, inst), &out)
             if status == enc.CLIENT {
                 if inst.*.op == insts.OPAQUE {
                     const word = @intCast(usize, mir.payloadOf(words[0])) | (@intCast(usize, mir.payloadOf(words[1])) << 32)
@@ -199,6 +295,8 @@ pub fn emit(m: *mir.MFunc, a: *const mir.Result, encoder_word: usize, c: *const 
                     encoder.emitFloatToUnsigned(e, if inst.*.width == 4 { 32 } else { 64 })
                 }
                 encoder.forgetEverything(e)
+                // (More than its bound: a short branch over it may not reach.)
+                if encoder.pos(e) - begin > @intCast(usize, sizes[id]) { right = false }
                 continue
             }
             if out.fix == enc.FIX_NONE {
@@ -206,26 +304,29 @@ pub fn emit(m: *mir.MFunc, a: *const mir.Result, encoder_word: usize, c: *const 
                 continue
             }
             encoder.appendBytes(e, &out.bytes, @intCast(usize, out.fixAt))
-            if out.fix == enc.FIX_BLOCK {
-                jumps[jump_count * 2] = @intCast(u32, encoder.pos(e))
-                jumps[jump_count * 2 + 1] = out.fixTarget
-                jump_count += 1
-                four(e, 0)
-            } else {
-                const sym = &f.*.syms[out.fixTarget]
-                encoder.addFixup(e, if out.fix == enc.FIX_CALL { encoder.FixupKind.call_rel32 } else { encoder.FixupKind.lea_rip_rel32 }, sym.*.name, @intCast(usize, sym.*.length))
-            }
+            const sym = &f.*.syms[out.fixTarget]
+            encoder.addFixup(e, if out.fix == enc.FIX_CALL { encoder.FixupKind.call_rel32 } else { encoder.FixupKind.lea_rip_rel32 }, sym.*.name, @intCast(usize, sym.*.length))
         }
         at += 1
     }
     var j: u32 = 0
     while j < jump_count {
-        const from = @intCast(i64, jumps[j * 2]) + 4
-        const to = @intCast(i64, starts[jumps[j * 2 + 1]])
-        encoder.patch32(e, @intCast(usize, jumps[j * 2]), @intCast(i32, to - from))
+        const width = jumps[j * 3 + 2]
+        const from = @intCast(i64, jumps[j * 3]) + @intCast(i64, width)
+        const distance = @intCast(i64, starts[jumps[j * 3 + 1]]) - from
+        if width == 1 {
+            if distance < -128 || distance > 127 { right = false }
+            encoder.patch8(e, @intCast(usize, jumps[j * 3]), @intCast(u8, @bitCast(u64, distance) & 255))
+        } else {
+            encoder.patch32(e, @intCast(usize, jumps[j * 3]), @intCast(i32, distance))
+        }
         j += 1
     }
     encoder.forgetEverything(e)
     ir.release(s, mark)
-    return true
+    if !right {
+        ir.say(s, "emit: a short branch does not reach its target (the client's text is longer than its bound)")
+        return FAILED
+    }
+    return EMITTED
 }
