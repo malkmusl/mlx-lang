@@ -76,3 +76,15 @@ b0: ; entry
   v6: i64 = add v3, v5
   ret v6
 }
+func @even sysv (int, int) -> (int) {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = zext32 v0
+  v3: i64 = const 90
+  v4: i64 = udiv v2, v3
+  v5: i64 = const 28
+  v6: i64 = udiv v1, v5
+  v7: i64 = xor v4, v6
+  ret v7
+}

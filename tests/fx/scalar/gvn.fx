@@ -334,3 +334,48 @@ b3:
   store.8 v0 + 16, v13 !w
   ret v14
 }
+func @given sysv (int, int, int) -> (int) {
+  obj o0 64 align 8 words 0 escapes
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = param int 2
+  v3: i64 = load.8 v1 + 0 !w
+  v4: i64 = oaddr o0 + 0
+  store.8 v4 + 8, v3 !w
+  v5: i64 = call @keep sysv (v4) -> int
+  v6: i64 = load.8 v1 + 0 !w
+  v7: i64 = load.8 v2 + 0 !w
+  store.8 v4 + 16, v0 !w
+  v8: i64 = load.8 v1 + 0 !w
+  store.8 v4 + 24, v2 !w
+  v9: i64 = load.8 v7 + 0 !w
+  store.8 v4 + 32, v2 !w
+  v10: i64 = load.8 v7 + 0 !w
+  v11: i64 = xor v6, v8
+  v12: i64 = xor v9, v10
+  v13: i64 = add v11, v12
+  v14: i64 = add v13, v3
+  ret v14
+}
+func @given_index sysv (int, int, int) -> (int) {
+  obj o0 64 align 8 words 0 escapes
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = param int 2
+  v4: i64 = oaddr o0 + 0
+  v5: i64 = call @keep sysv (v4) -> int
+  v6: i64 = add v0, v5
+  v7: i64 = load.8 v6 + 0 !w
+  store.8 v4 + 16, v0 !w
+  v8: i64 = load.8 v6 + 0 !w
+  v9: i64 = and v2, v0
+  v10: i64 = load.8 v1 + v9*8 + 0 !w
+  store.8 v4 + 24, v0 !w
+  v11: i64 = load.8 v1 + v9*8 + 0 !w
+  v12: i64 = xor v7, v8
+  v13: i64 = sub v10, v11
+  v14: i64 = add v12, v13
+  ret v14
+}

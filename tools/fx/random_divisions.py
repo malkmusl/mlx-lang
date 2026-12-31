@@ -1,7 +1,7 @@
 # random_divisions.py MLX-FX COUNT SEED WORK-DIRECTORY: COUNT (at most 250)
 # functions that divide by a constant (sdiv, srem, udiv, urem; the
-# divisors small, at the edges of 2^k and random; the dividend 8, 16, 32
-# or 64 bits wide; the remainder also only compared with 0) through the
+# divisors small, at the edges of 2^k and random; the dividend 8, 16, 32,
+# 33, 51, 63 or 64 bits wide; the remainder also only compared with 0) through the
 # pass divide, each run on 300 dividends (edges, random ones, multiples
 # of the divisors and their neighbours) and compared with the exact
 # quotient. No division may be left.
@@ -9,7 +9,7 @@ import random, subprocess, sys
 fx = sys.argv[1]; count = int(sys.argv[2]); R = random.Random(int(sys.argv[3]))
 M = (1 << 64) - 1
 def s64(x): x &= M; return x - (1 << 64) if x >> 63 else x
-WIDE = {"zext8": 8, "zext16": 16, "zext32": 32, "sext8": -8, "sext16": -16, "sext32": -32, "": 0}
+WIDE = {"zext8": 8, "zext16": 16, "zext32": 32, "sext8": -8, "sext16": -16, "sext32": -32, "": 0, "shr 1": 63, "shr 13": 51, "shr 31": 33, "shr 32": 32}
 fns = []; text = []
 def divisor():
     k = R.random()
@@ -24,7 +24,8 @@ for i in range(count):
     q = R.choice(["", "", "eq", "ne", "brif"])
     b = ["func @f%d sysv (int) -> (int) {" % i, "b0: ; entry", "  v0: i64 = param int 0"]
     x = "v0"
-    if e: b.append("  v1: i64 = %s v0" % e); x = "v1"
+    if e.startswith("shr"): b += ["  v6: i64 = const " + e[4:], "  v1: i64 = shr v0, v6"]; x = "v1"
+    elif e: b.append("  v1: i64 = %s v0" % e); x = "v1"
     b += ["  v2: i64 = const %d" % s64(d), "  v3: i64 = %s %s, v2" % (op, x)]
     if q in ("eq", "ne"): b += ["  v4: i64 = const 0", "  v5: i64 = icmp.%s v3, v4" % q, "  ret v5"]
     elif q == "brif": b += ["  v4: i64 = const 11", "  brif v3, b1, b2", "b1:", "  ret v4", "b2:", "  v5: i64 = const 22", "  ret v5"]
@@ -39,6 +40,7 @@ left = sum(1 for l in out.stdout.split("\n") if any(" = %s " % o in l for o in (
 def ext(x, e):
     w = WIDE[e]
     if w == 0: return x
+    if e.startswith("shr"): return x >> int(e[4:])
     x &= (1 << abs(w)) - 1
     if w < 0 and x >> (-w - 1): x |= M ^ ((1 << -w) - 1)
     return x
