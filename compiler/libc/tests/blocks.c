@@ -82,6 +82,9 @@ static char *(*volatile p_stpncpy)(char *, const char *, size_t) = stpncpy;
 static char *(*volatile p_strncat)(char *, const char *, size_t) = strncat;
 static wchar_t *(*volatile p_wmemchr)(const wchar_t *, wchar_t, size_t) = wmemchr;
 static size_t (*volatile p_wcslen)(const wchar_t *) = wcslen;
+static int (*volatile p_wcscmp)(const wchar_t *, const wchar_t *) = wcscmp;
+static int (*volatile p_wcsncmp)(const wchar_t *, const wchar_t *, size_t) = wcsncmp;
+static int (*volatile p_wmemcmp)(const wchar_t *, const wchar_t *, size_t) = wmemcmp;
 static size_t (*volatile p_wcsnlen)(const wchar_t *, size_t) = wcsnlen;
 // (glibc's reads the wrong elements of a text that is not on 4 bytes.)
 extern size_t mlxlibc_version(void) __attribute__((weak));
@@ -176,6 +179,13 @@ static void bytes(void) {
             t[i] = 0x01010101; checks++;
         }
         if (p_wcsnlen(t, n) != (size_t)n) bad("wcsnlen: no end", n, edge, 0);
+    }
+    // Wide characters have a sign.
+    static const wchar_t row[] = {-2147483647 - 1, -2, -1, 1, 2, 0x10FFFF, 2147483647};
+    for (int i = 0; i < COUNT(row); i++) for (int j = 0; j < COUNT(row); j++) {
+        wchar_t a[] = {'x', row[i], 0}, b[] = {'x', row[j], 0};
+        if (sign(p_wcscmp(a, b)) != sign(i - j) || sign(p_wcsncmp(a, b, 2)) != sign(i - j) || sign(p_wmemcmp(a, b, 2)) != sign(i - j) || p_wcsncmp(a, b, 1)) bad("wcscmp: signs", i, j, 0);
+        checks++;
     }
     // Wide characters that do not lie on 4 bytes.
     if (mlxlibc_version) for (int off = 1; off < 36; off++) for (int n = 0; n < 90; n++) {
