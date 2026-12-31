@@ -5,7 +5,8 @@
 # memory, a compare with memory and a way without a frame where they must
 # be, and none where a store, a call, a second reader or `volatile` is in
 # the way; and on those of machineatomics.c: an atomic change without the
-# old value where nobody wants it. (check_fx.sh runs the programs.) What is
+# old value where nobody wants it; and on those of fxbits.c: one bit
+# asked by a count. (check_fx.sh runs the programs.) What is
 # looked at is the compiler's own text of the finished code
 # (MLX_FX_DUMP=NAME:code).
 #
@@ -19,9 +20,9 @@ cc=${1:-mlx-out/bin/mlx-cc}
 fail() { echo "FAIL $1" >&2; exit 1; }
 
 export MLX_FX=2 MLX_FX_BACKEND=x86 MLX_FX_CHECK=1
-for name in machineforms machineatomics; do
+for name in machineforms machineatomics fxbits; do
     source=compiler/cc/tests/$name.c
-    MLX_FX_DUMP=m_:code MLX_FX_STATS=1 "$cc" -O2 -c -o "$work/$name.o" "$source" > "$work/$name.code" 2>&1 || fail "$source does not compile: $(head -3 "$work/$name.code")"
+    MLX_FX_DUMP=$([[ $name == fxbits ]] && echo b_ || echo m_):code MLX_FX_STATS=1 "$cc" -O2 -c -o "$work/$name.o" "$source" > "$work/$name.code" 2>&1 || fail "$source does not compile: $(head -3 "$work/$name.code")"
     ! grep "not selected" "$work/$name.code" || fail "$source: selection left a function to the old back end"
     grep -v '^fx: ' "$work/$name.code" >> "$work/forms.code"
 done
@@ -188,4 +189,18 @@ for name in m_old m_old_widened m_exchange; do hasnot "$name" '^(movzx|mov\.4)';
 echo "ok   the old value is asked for when something else is asked of it, or something stands between; its upper half is clear"
 hasnot m_long_mask '^(shl|shr)'
 echo "ok   a value that is read as far as a long mask goes is no reason to refuse the function"
+# Sixteen constants for the loop, nine of them in registers round it.
+[[ $(code m_many_constants | grep -c '^movi64') -le 24 ]] || fail "m_many_constants: constants are made for nobody: $(code m_many_constants | grep '^movi64' | tr '\n' ';')"
+echo "ok   a constant made again where it is wanted is not made in front of the loop as well"
+# One bit by a count nobody knows.
+for name in b_long b_long_down b_long_signed b_value b_value_not b_set b_run; do
+    has "$name" '^bt\.8 '
+    hasnot "$name" '^(shl|test)'
+done
+for name in b_word b_word_down b_word_signed b_byte b_signed_byte; do
+    has "$name" '^bt\.4 '
+    hasnot "$name" '^(shl|test)'
+done
+for name in b_mixed b_low_half b_kept b_two_bits b_two_down; do hasnot "$name" '^bt'; done
+echo "ok   one bit is asked by bt where the register has every bit the count can name, and by a shift where it has not or the mask is wanted elsewhere"
 echo "check_fx_select: all passed"

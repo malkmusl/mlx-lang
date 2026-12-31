@@ -334,6 +334,22 @@ APART int asks_as_int(asks_char ask, long a) { return (int)ask(a) < 0 ? -1 : (un
 APART unsigned long m_not_below(float a, float b) { return (unsigned long)((unsigned)(a < b) == 0); }
 APART unsigned long m_not_same(long a, int b) { return (unsigned long)(((unsigned)((float)(int)(a - b) < (float)1000u)) == 0u); }
 
+// More constants than there are registers, wanted in a loop: each is made
+// where it is wanted, and only there.
+#define SOME(n, c) case n: h = (h ^ c) * 31 + v; break;
+APART unsigned long m_many_constants(const unsigned char *p, const unsigned char *end, unsigned long h) {
+    while (p < end) {
+        const unsigned long v = *p++;
+        switch (v & 15) {
+            SOME(0, 0x1122334455667701ul) SOME(1, 0x1122334455667702ul) SOME(2, 0x1122334455667703ul) SOME(3, 0x1122334455667704ul)
+            SOME(4, 0x1122334455667705ul) SOME(5, 0x1122334455667706ul) SOME(6, 0x1122334455667707ul) SOME(7, 0x1122334455667708ul)
+            SOME(8, 0x1122334455667709ul) SOME(9, 0x112233445566770aul) SOME(10, 0x112233445566770bul) SOME(11, 0x112233445566770cul)
+            SOME(12, 0x112233445566770dul) SOME(13, 0x112233445566770eul) SOME(14, 0x112233445566770ful) SOME(15, 0x1122334455667710ul)
+        }
+    }
+    return h;
+}
+
 int main(void) {
     Node a = {0, 77, 200, -5, 0x400, 1000, 1.5f, 2.5}, b = {&a, -9, 3, 4, 0x8001, -7, -2.0f, 0.25};
     m_shift_up(&a); m_shift_up(&b); m_shift_level(&a); m_shift_level(&b);
@@ -466,5 +482,8 @@ int main(void) {
     }
     for (int i = -2; i < 3; i++) printf("%lu %lu ", m_not_below((float)i, 0.5f), m_not_same(1000 + i, 1));
     printf("\n");
+    unsigned char mixed[64];
+    for (int i = 0; i < 64; i++) mixed[i] = i * 37 + (i >> 4);
+    printf("%lx %lx %lx\n", m_many_constants(mixed, mixed + 64, 7), m_many_constants(mixed, mixed + 1, 7), m_many_constants(mixed, mixed, 7));
     return 0;
 }

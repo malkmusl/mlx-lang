@@ -838,7 +838,9 @@ block from the end, so a value nobody asks for any more is not made.
   or taken apart by each of them; once one of them has asked for the
   load's register, the sum reads the register too.
 - Compares take memory and immediates of the access's own width, `test`
-  stands for a mask against zero, `bt` for a single high bit, and the
+  stands for a mask against zero, `bt` for a single high bit and for the
+  bit a count names (`v & (1 << c)`, `(v >> c) & 1`), where the register
+  has every bit the count can name, and the
   branch reads the flags of the compare itself. Whether an extended
   value is 0 is asked of the bytes it was made from, in memory where they
   are there; a call's `bool` of the byte the callee has made. Bits that are shifted down to be asked, a bit-field's
@@ -882,7 +884,10 @@ that is repeated instead of kept are left alone; the scan's wishes lead
 those together.
 
 **Peepholes** (`x86/peephole.mlx`, after the allocation): a store into a
-slot nobody reads before the next store goes, a copy goes whose readers
+slot nobody reads before the next store goes, so does a constant, an
+address, a copy or a reload in a register nobody reads (a constant taken
+out of a loop that lost its register is made again where it is wanted,
+and the first one is left over), a copy goes whose readers
 in the block may all read what was copied (a call's result stored into
 its slot and passed on), a move into a register that has the value
 already goes (followed into blocks one block leads to), a condition made

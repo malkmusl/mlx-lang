@@ -11,6 +11,11 @@
 //   - a move into a register that has the value already goes (a function's
 //     parameter, moved to where it stays and back for the first call),
 //     and a load of a slot whose value a register still has is a move;
+//   - a constant, an address, a copy or a load of a slot into a register
+//     nobody reads it from goes (a constant taken out of a loop that did
+//     not keep a register round it is made again where it is wanted; made
+//     where it was defined as well, it cost ten bytes and an instruction
+//     in front of the loop);
 //   - a condition that was made 0 or 1 and is asked about while the flags
 //     of its compare are still there is read from those;
 //   - `lea r, [r + x]` is `add r, x`, `mov r, 0` is `xor r, r`, where no
@@ -247,6 +252,101 @@ fn copies(h: *Hole) -> void {
         }
         b += 1
     }
+}
+
+// --- registers nobody reads ---
+
+// Whether all the instruction does is to put a value into a register that
+// can be left out: the register, or NONE32.
+fn makes(h: *Hole, id: u32) -> u32 {
+    const m = h.*.m
+    const inst = &m.*.insts[id]
+    const op = inst.*.op
+    if op != insts.MOV && op != insts.MOVS && op != insts.MOV_IMM64 && op != insts.ZEROS && op != insts.PACKED_FILL && op != insts.LEA { return NONE32 }
+    if inst.*.count == 0 || clobbers(h, id) != 0 { return NONE32 }
+    const w = word(h, inst, 0)
+    if mir.kindOf(w) != mir.K_REG || mir.roleOf(w) != mir.ROLE_DEF || mir.isTemp(w) || place(h, inst, 0) >= 32 { return NONE32 }
+    if inst.*.flags & (mir.MI_REMAT | mir.MI_ALLOCATOR_MOVE) != 0 { return place(h, inst, 0) }
+    const v = mir.payloadOf(w)
+    if m.*.vregs[v].flags & mir.V_REMAT != 0 && m.*.vregs[v].remat == id { return place(h, inst, 0) }
+    // (A load of memory of the program's stays: selection left it.)
+    if (op == insts.MOV || op == insts.MOVS) && inst.*.count == 2 && mir.kindOf(word(h, inst, 1)) == mir.K_REG { return place(h, inst, 0) }
+    return NONE32
+}
+
+// The registers read behind instruction `id` become those read before it.
+// Whether it only makes what is not read.
+fn registerStep(h: *Hole, id: u32, live_out: *u32) -> bool {
+    const inst = &h.*.m.*.insts[id]
+    var alive = live_out.*
+    const made = makes(h, id)
+    if made != NONE32 && (alive >> @intCast(u5, made)) & 1 == 0 { return true }
+    const flags = h.*.rows[inst.*.op].flags
+    alive &= ~clobbers(h, id)
+    // (What is written goes before what is read comes.)
+    var round: u32 = 0
+    while round < 2 {
+        var o: u32 = 0
+        while o < @intCast(u32, inst.*.count) {
+            const w = word(h, inst, o)
+            var at = NONE32
+            if mir.kindOf(w) == mir.K_PHYS { at = live.physOf(w) } else if mir.kindOf(w) == mir.K_REG { at = place(h, inst, o) }
+            o += 1
+            if at >= 32 { continue }
+            const mask = @intCast(u32, 1) << @intCast(u5, at)
+            if round == 0 && mir.roleOf(w) == mir.ROLE_DEF { alive &= ~mask }
+            if round == 1 && mir.roleOf(w) != mir.ROLE_DEF && !(mir.kindOf(w) == mir.K_REG && mir.isTemp(w)) { alive |= mask }
+        }
+        round += 1
+    }
+    // (rax, rdx, xmm0, xmm1; rcx: whatever reads them names them, and it
+    // costs nothing to keep them.)
+    if flags & (insts.IS_RETURN | insts.USES_RAX_RDX) != 0 { alive |= 0x30005 }
+    if flags & insts.USES_CL != 0 { alive |= 2 }
+    if inst.*.op == insts.OPAQUE { alive = 0xFFFFFFFF }
+    live_out.* = alive
+    return false
+}
+
+fn unread(h: *Hole) -> u32 {
+    const m = h.*.m
+    const s = m.*.session
+    const mark = ir.mark(s)
+    var entry: [*]u32 = undefined
+    unsafe { entry = @ptrCast([*]u32, ir.alloc(s, (@intCast(usize, m.*.blockCount) + 1) * 4, 4)) }
+    var gone: u32 = 0
+    var changed = true
+    var last = false
+    while changed || !last {
+        // (One more round when nothing changes: it drops.)
+        last = !changed
+        changed = false
+        var b = m.*.blockCount
+        while b > 0 {
+            b -= 1
+            const mb = &m.*.blocks[b]
+            var alive: u32 = 0
+            if mb.*.succ0 != NONE32 { alive |= entry[mb.*.succ0] }
+            if mb.*.succ1 != NONE32 { alive |= entry[mb.*.succ1] }
+            var k = mb.*.count
+            while k > 0 {
+                k -= 1
+                const id = mb.*.first + k
+                if dead(&m.*.insts[id]) { continue }
+                if registerStep(h, id, &alive) && last {
+                    drop(h, &m.*.insts[id])
+                    gone += 1
+                }
+            }
+            if entry[b] != alive {
+                entry[b] = alive
+                changed = true
+            }
+        }
+        if last { break }
+    }
+    ir.release(s, mark)
+    return gone
 }
 
 // --- values that are there already ---
@@ -668,7 +768,8 @@ pub fn run(m: *mir.MFunc, a: *const mir.Result) -> u32 {
     if conditions(&h) != 0 { unasked(&h) }
     copies(&h)
     again(&h)
-    if h.reloads != 0 { slots(&h) }
+    // (A load that is gone may have been the last one of its slot.)
+    if unread(&h) != 0 || h.reloads != 0 { slots(&h) }
     forms(&h)
     return h.changed
 }
