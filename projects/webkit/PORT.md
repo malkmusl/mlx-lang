@@ -976,12 +976,17 @@ its own where the tree's nodes go (`invalidate`, and `changeCompositor`
 before it takes `m_takeLock`), with no lock held: that step's own waits all
 have one.
 
-Open: a page that computes in every animation frame while the wheel turns
-stands one step (30 to 60 pixels) further up for a single picture now and
-then, where its update hands over positions older than the scrolling
-thread's (that is the likely way, not traced). `tools/check_voyager.sh`'s
-part 22b looks for it ("never jumps back") and fails by it: in 2 of 10 runs
-at a load of 5, in 4 of 10 at 8.
+An update hands over what it knows, and that is older than what the scrolling
+thread has done meanwhile: the scroll it began with. WebKit's own order (the
+layers recorded, the tree committed, the tree's positions applied over them)
+sets that right where the tree still has a scroll to apply; a scroll that the
+scrolling thread applied itself during a long update (`didScrollOnThread`) is
+none any more, and the page stood a wheel's step or two (30 to 60 pixels)
+further up for one picture. So `updateRendering` applies the tree's positions
+again, always, after everything the update recorded and before the scene is
+handed over. `tools/check_voyager.sh`'s part 22b looks for it ("never jumps
+back"): 6 of 10 runs failed without it, none of 10 with it, in turns at a load
+of 5 to 7.
 
 ## The shape of the port
 
