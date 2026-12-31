@@ -74,12 +74,30 @@ __attribute__((noinline)) static unsigned walk(unsigned seed, int depth) {
     return sum;
 }
 
+// The same where the caller's place nearest rbp is smaller than the 8
+// bytes the front end gives a place at least: it ends at rbp, not above
+// it (one that did kept the whole frame as it was).
+static unsigned turn, left = 2000, mixed, kept;
+__attribute__((noinline)) static void flagged(void) {
+    mixed = mixed * 3 + middle(turn) + middle(turn + 1) + middle(turn + 2);
+    if (turn & 1) mixed = mixed + leaves(turn, 5); else mixed = mixed + leaf(turn) + middle(turn + 9);
+    turn = turn + 1;
+    left = left - 1;
+    // (Declared last, and no expression after it needs a place.)
+    _Bool flag;
+    kept = fill(&flag, 1, 6);
+    if (left != 0) flagged();
+    bad = bad + (total(&flag, 1) != kept);
+}
+
 int main(void) {
     unsigned sum = 0;
     for (unsigned k = 0; k < 40; k++) sum = sum * 3 + walk(k, 2);
     // (Two thousand frames of some 600 bytes. Were every body's places
     // its own, a frame would have ten times that.)
     sum += walk(7, 2000);
+    flagged();
+    sum += mixed;
     printf("%u bad %d\n", sum, bad);
     return bad != 0;
 }
