@@ -1362,6 +1362,7 @@ void MlxLayerTreeHost::invalidate()
         m_reasons = { };
         scrolled = !!m_scrollingTree;
         m_scrollingTree = nullptr;
+        m_wheelsUnderway -= m_wheelHeld.size();
         m_wheelHeld = { };
         m_wheelAsked = std::nullopt;
     }
@@ -1479,6 +1480,7 @@ void MlxLayerTreeHost::requestComposition(CompositionReason reason)
         // (The scrolling thread moved layers: their positions handed over
         // now, without the main thread; and a scroll is waited for.)
         mlxPaintSoon(500_ms);
+        MLX_CHAIN("scroll", "layers' positions set");
         flushPendingState();
         if (!std::exchange(m_compositionRequiredInScrollingThread, false))
             return;
@@ -3825,7 +3827,24 @@ void MlxLayerTreeHost::wheelToMainThread(const PlatformWheelEvent& event, Option
         RefPtr page = m_page.get();
         if (RefPtr frame = page ? page->localMainFrame() : nullptr)
             frame->eventHandler().handleWheelEvent(event, steps - WheelEventProcessingSteps::AsyncScrolling);
+        if (alive->load())
+            --m_wheelsUnderway;
     });
+}
+
+bool MlxLayerTreeHost::scrollsWithoutPage(const PlatformWheelEvent& event)
+{
+    RefPtr<ScrollingTree> tree;
+    {
+        Locker locker { m_stateLock };
+        tree = m_scrollingTree;
+    }
+    if (!tree || !is<ThreadedScrollingTree>(*tree) || m_mode == Mode::Synchronous)
+        return false;
+    if (!tree->determineWheelEventProcessing(event).contains(WheelEventProcessingSteps::SynchronousScrolling))
+        return true;
+    Locker locker { m_stateLock };
+    return m_wheelSequence == WheelSequence::LetPass && MonotonicTime::now() - m_wheelBefore < 250_ms;
 }
 
 void MlxLayerTreeHost::wheelFromAnyThread(const PlatformWheelEvent& event)
@@ -3833,6 +3852,7 @@ void MlxLayerTreeHost::wheelFromAnyThread(const PlatformWheelEvent& event)
     mlxPaintSoon(1_s);
     MLX_CHAIN("input", "wheel %d,%d", static_cast<int>(event.deltaX()), static_cast<int>(event.deltaY()));
     ++m_wheelSteps;
+    ++m_wheelsUnderway;
     RefPtr<ScrollingTree> tree;
     {
         Locker locker { m_stateLock };
@@ -3843,8 +3863,10 @@ void MlxLayerTreeHost::wheelFromAnyThread(const PlatformWheelEvent& event)
     if (!tree || !is<ThreadedScrollingTree>(*tree) || m_mode == Mode::Synchronous) {
         // (A page before its first update: the main thread makes the tree,
         // or scrolls itself.)
-        if (isMainThread())
+        if (isMainThread()) {
+            --m_wheelsUnderway;
             return;
+        }
         MLX_CHAIN("scroll", "wheel: no scrolling tree yet, the step goes to the main thread");
         RunLoop::mainSingleton().dispatch([this, alive = m_alive, event] {
             if (!alive->load())
@@ -3852,6 +3874,8 @@ void MlxLayerTreeHost::wheelFromAnyThread(const PlatformWheelEvent& event)
             RefPtr page = m_page.get();
             if (RefPtr frame = page ? page->localMainFrame() : nullptr)
                 handleWheelEvent(*frame, event);
+            if (alive->load())
+                --m_wheelsUnderway;
         });
         return;
     }
@@ -3918,6 +3942,10 @@ void MlxLayerTreeHost::wheelFromAnyThread(const PlatformWheelEvent& event)
 // The main thread has come to the step the page was asked about.
 void MlxLayerTreeHost::wheelAskedOfPage(uint64_t question, const PlatformWheelEvent& event, OptionSet<WheelEventProcessingSteps> steps)
 {
+    auto done = makeScopeExit([this, alive = m_alive] {
+        if (alive->load())
+            --m_wheelsUnderway;
+    });
     RefPtr page = m_page.get();
     RefPtr frame = page ? page->localMainFrame() : nullptr;
     if (!frame)
@@ -4001,12 +4029,15 @@ void MlxLayerTreeHost::wheelDeadline(uint64_t question)
 // EVENT scrolled by the tree. (The scrolling thread.)
 void MlxLayerTreeHost::scrollOnThread(ThreadedScrollingTree& tree, const PlatformWheelEvent& event, OptionSet<WheelEventProcessingSteps> steps)
 {
+    MLX_CHAIN("scroll", "wheel: its thread has it");
     auto result = tree.handleWheelEvent(event, steps);
     MLX_CHAIN("scroll", "wheel handled%s", result.needsMainThreadProcessing() ? ", the main thread's part sent there" : "");
     ++m_wheelsScrolledAtOnce;
     if (result.needsMainThreadProcessing())
         wheelToMainThread(event, result.steps);
     didScrollOnThread(tree);
+    if (!result.needsMainThreadProcessing())
+        --m_wheelsUnderway;
 }
 
 // The tree scrolled without the main thread: its layers are moved and a
@@ -4063,6 +4094,7 @@ void MlxLayerTreeHost::didScrollOnThread(ThreadedScrollingTree& tree)
     bool updateJustBegan = since && now - since < updateIsLate.seconds();
     if (silent || (!synchronous && !updateJustBegan)) {
         m_ownScroll = true;
+        MLX_CHAIN("scroll", "the layers move now");
         tree.applyLayerPositions();
         m_ownScroll = false;
     }
@@ -4071,23 +4103,92 @@ void MlxLayerTreeHost::didScrollOnThread(ThreadedScrollingTree& tree)
     scheduleFrameLocked();
 }
 
+void MlxLayerTreeHost::waitForScrollingThread()
+{
+    auto done = Box<BinarySemaphore>::create();
+    ScrollingThread::dispatch([done] { done->signal(); });
+    done->waitFor(50_ms);
+}
+
+auto MlxLayerTreeHost::scrolledFromAnyThread() -> Vector<ScrolledTo>
+{
+    Vector<ScrolledTo> places;
+    RefPtr<ScrollingTree> tree;
+    {
+        Locker locker { m_stateLock };
+        tree = m_scrollingTree;
+    }
+    if (!tree || !is<ThreadedScrollingTree>(*tree))
+        return places;
+    waitForScrollingThread();
+    tree->traverseScrollingTree([&](ScrollingNodeID node, ScrollingNodeType, std::optional<FloatPoint> position, std::optional<FloatPoint> viewport, bool) {
+        if (position)
+            places.append({ node, *position, viewport });
+    });
+    return places;
+}
+
 void MlxLayerTreeHost::takeOverScrolls()
 {
     RefPtr page = m_page.get();
     if (!page || m_invalidated)
         return;
-    RefPtr coordinator = dynamicDowncast<AsyncScrollingCoordinator>(page->scrollingCoordinator());
-    if (!coordinator)
+    if (RefPtr coordinator = dynamicDowncast<AsyncScrollingCoordinator>(page->scrollingCoordinator()))
+        coordinator->synchronizeStateFromScrollingTree();
+}
+
+// Where the main thread has the page or the box that NODE is (null: gone).
+static ScrollableArea* scrollableAreaOf(AsyncScrollingCoordinator& coordinator, LocalFrame& frame, ScrollingNodeID node)
+{
+    RefPtr view = coordinator.frameViewForScrollingNode(frame, node);
+    if (!view)
+        return nullptr;
+    return view->scrollingNodeID() == node ? view.get() : view->scrollableAreaForScrollingNodeID(node);
+}
+
+void MlxLayerTreeHost::asScrolled(const Vector<ScrolledTo>& places, NOESCAPE const Function<void()>& function)
+{
+    RefPtr page = m_page.get();
+    RefPtr frame = page ? page->localMainFrame() : nullptr;
+    RefPtr coordinator = page && !m_invalidated ? dynamicDowncast<AsyncScrollingCoordinator>(page->scrollingCoordinator()) : nullptr;
+    if (!frame || !coordinator) {
+        function();
         return;
-    // (The steps given to wheelFromAnyThread and not scrolled yet: the
-    // scrolling thread comes to this after them. It waits for the main
-    // thread nowhere without an end of its own, so not for long here.)
-    if (uint64_t steps = m_wheelSteps.load(); steps != std::exchange(m_wheelStepsTakenOver, steps)) {
-        auto done = Box<BinarySemaphore>::create();
-        ScrollingThread::dispatch([done] { done->signal(); });
-        done->waitFor(50_ms);
     }
-    coordinator->synchronizeStateFromScrollingTree();
+    auto place = [&](const ScrolledTo& to) {
+        coordinator->applyScrollUpdate({ to.node, to.position, ShouldFireScrollEnd::No, ScrollUpdateData { ScrollUpdateType::PositionUpdate, ScrollingLayerPositionAction::Sync, to.viewport ? std::optional<LayoutViewportOriginOrOverrideRect> { *to.viewport } : std::nullopt } }, ScrollType::User);
+    };
+    coordinator->applyPendingScrollUpdates();
+    Vector<ScrolledTo> placed;
+    for (auto& to : places) {
+        auto* area = scrollableAreaOf(*coordinator, *frame, to.node);
+        if (!area || area->scrollPosition() == roundedIntPoint(to.position))
+            continue;
+        place(to);
+        placed.append(to);
+    }
+    function();
+    if (placed.isEmpty())
+        return;
+    // (Back to where the scrolling thread has them now; but what the page
+    // itself scrolled meanwhile stays where it put it.)
+    coordinator->applyPendingScrollUpdates();
+    RefPtr tree = coordinator->scrollingTree();
+    if (!tree)
+        return;
+    Vector<ScrolledTo> now;
+    tree->traverseScrollingTree([&](ScrollingNodeID node, ScrollingNodeType, std::optional<FloatPoint> position, std::optional<FloatPoint> viewport, bool) {
+        if (position)
+            now.append({ node, *position, viewport });
+    });
+    for (auto& to : now) {
+        auto index = placed.findIf([&](auto& each) { return each.node == to.node; });
+        if (index == notFound)
+            continue;
+        auto* area = scrollableAreaOf(*coordinator, *frame, to.node);
+        if (area && area->scrollPosition() == roundedIntPoint(placed[index].position))
+            place(to);
+    }
 }
 
 MlxLayerTreeHost::WheelCounts MlxLayerTreeHost::wheelCounts() const

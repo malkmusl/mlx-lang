@@ -278,6 +278,7 @@ struct VoyagerInput {
     int32_t screenX;
     int32_t screenY;
     uint32_t modifiers;
+    uint32_t presses;
 };
 
 // libvoyager.so's (library.mlx), each for the thread named: the
@@ -632,6 +633,18 @@ struct Tab {
     MouseButton heldLinkButton { MouseButton::None };
 };
 
+// The window's counts of presses go round after four billion.
+static bool isBefore(uint32_t a, uint32_t b) { return static_cast<int32_t>(a - b) < 0; }
+
+// The last of the PRESSES the window had sent, and those before it that are
+// not taken yet, were made with TAB's page, and the boxes in it, scrolled to
+// PLACES; they are scrolled further since.
+struct ScrolledPast {
+    uint32_t presses { 0 };
+    int tab { 0 };
+    Vector<MlxLayerTreeHost::ScrolledTo> places;
+};
+
 struct Engine {
     HashMap<int, std::unique_ptr<Tab>> tabs;
     // The tab shown (null: none yet, or it was closed).
@@ -679,10 +692,15 @@ struct Engine {
     // input thread puts them here, takeWheels takes them. inputsTaken: what
     // the input thread is done with, of all that the window sent it (a press
     // of the pointer waits for the steps before it: settleWheels).
+    // pressesTaken: the presses and releases the main thread has come to;
+    // scrolledPast: those it had not come to when a later step scrolled
+    // (scrollPastPresses).
     Lock wheelsLock;
     Condition wheelsSettled;
-    Vector<VoyagerInput> wheels WTF_GUARDED_BY_LOCK(wheelsLock);
-    uint64_t inputsTaken WTF_GUARDED_BY_LOCK(wheelsLock) { 0 };
+    Vector<VoyagerInput> wheels;
+    uint64_t inputsTaken { 0 };
+    uint32_t pressesTaken { 0 };
+    Vector<ScrolledPast> scrolledPast;
     // VOYAGER_TRACE: the shown tab's compositor's counts last written.
     unsigned tracedPaints { 0 };
     unsigned tracedFrames { 0 };
@@ -1649,38 +1667,81 @@ MouseButton buttonOf(int button)
     }
 }
 
-// What the user presses is pressed on what was seen under the wheel: the
-// steps the window sent before it have come to the page's compositor (the
-// input thread is behind by a moment at most), those of the main thread's
-// are taken, and what the scrolling thread has scrolled is the page's
-// position now, not at its next update. (Waited for a tenth of a second at
-// most, all in all: neither thread waits for this one for longer.)
-static void settleWheels(Engine* engine, Tab& tab)
+// The wheel's steps sent before the next press (or key) are the page's when
+// it comes, whichever thread scrolls them: the input thread has given them
+// to the page's compositor (it is behind by a moment at most), the main
+// thread's own are taken, what the page is asked about is answered (its
+// steps are queued to this thread's loop: a turn or two takes them), and
+// what the scrolling thread has scrolled is the page's now, not at its next
+// update. Waited for a tenth of a second at most, and only after a step of
+// the wheel.
+static void settleWheels(Engine* engine)
 {
+    auto deadline = MonotonicTime::now() + 100_ms;
     if (uintptr_t link = engine->link.load()) {
         uint64_t sent = voyager_inputs_sent(link);
-        auto deadline = MonotonicTime::now() + 50_ms;
         Locker locker { engine->wheelsLock };
         while (engine->inputsTaken < sent && engine->wheelsSettled.waitUntil(engine->wheelsLock, deadline)) { }
     }
     takeWheels(engine);
-    if (tab.host)
-        tab.host->takeOverScrolls();
+    // (A turn of the loop may close the tab.)
+    auto host = [&]() -> MlxLayerTreeHost* {
+        return engine->shown ? engine->shown->host.get() : nullptr;
+    };
+    while (host() && host()->wheelsUnderway() && MonotonicTime::now() < deadline) {
+        MlxLayerTreeHost::waitForScrollingThread();
+        turnLoop(engine);
+    }
+    if (host())
+        host()->takeOverScrolls();
 }
+
+// The pointer's next press or release has come to the main thread. Where the
+// wheel scrolled further since it was made (scrollPastPresses), INTO is what
+// was where then.
+static bool pressTaken(Engine* engine, ScrolledPast& into)
+{
+    Locker locker { engine->wheelsLock };
+    uint32_t press = ++engine->pressesTaken;
+    engine->scrolledPast.removeAllMatching([&](auto& each) {
+        return isBefore(each.presses, press);
+    });
+    if (engine->scrolledPast.isEmpty())
+        return false;
+    into = engine->scrolledPast[0];
+    return true;
+}
+
+static void pointerOnPage(Engine*, Tab&, int kind, const IntPoint&, int button, unsigned modifiers);
 
 void enginePointer(Engine* engine, int kind, int x, int y, int button, unsigned modifiers)
 {
+    ScrolledPast past;
+    bool passed = false;
+    if (kind != pointerMotion) {
+        settleWheels(engine);
+        passed = pressTaken(engine, past);
+    }
     Tab* tab = engine->shown;
     if (!tab)
         return;
-    IntPoint position(x, y);
+    Function<void()> pointer = [&] {
+        pointerOnPage(engine, *tab, kind, IntPoint(x, y), button, modifiers);
+    };
+    if (passed && tab->host && past.tab == tab->id)
+        tab->host->asScrolled(past.places, pointer);
+    else
+        pointer();
+}
+
+static void pointerOnPage(Engine* engine, Tab& onTab, int kind, const IntPoint& position, int button, unsigned modifiers)
+{
+    Tab* tab = &onTab;
     // (event.screenX: the page's place in the window added.)
     IntPoint onScreen = tab->chrome->rootViewToScreen(position);
     MlxLayerTreeHost::somebodyWaits();
-    if (kind != pointerMotion)
-        settleWheels(engine, *tab);
     if (engine->trace && kind != pointerMotion)
-        fprintf(stderr, "voyager: pointer %s %d at %d,%d\n", kind == pointerPress ? "press" : "release", button, x, y);
+        fprintf(stderr, "voyager: pointer %s %d at %d,%d\n", kind == pointerPress ? "press" : "release", button, position.x(), position.y());
     auto& handler = tab->frame->eventHandler();
     auto now = MonotonicTime::now();
     // A link pressed with the middle button, or with Ctrl: a tab behind
@@ -1769,11 +1830,48 @@ static void takeWheels(Engine* engine)
 {
     Vector<VoyagerInput> wheels;
     {
+        // (Not those sent after a press this thread has not come to.)
         Locker locker { engine->wheelsLock };
-        wheels = std::exchange(engine->wheels, { });
+        size_t count = 0;
+        while (count < engine->wheels.size() && !isBefore(engine->pressesTaken, engine->wheels[count].presses))
+            ++count;
+        wheels = engine->wheels.subspan(0, count);
+        engine->wheels.removeAt(0, count);
     }
     for (auto& wheel : wheels)
         wheelOnMain(engine, wheel);
+}
+
+// The wheel's step INPUT was sent after a press or release that the main
+// thread has not come to yet (its page computes), and scrolls now, without
+// that thread: where all is scrolled to before it is noted, once for such a
+// press, so that it hits what was seen (enginePointer).
+static void scrollPastPresses(Engine& engine, const VoyagerInput& input, MlxLayerTreeHost& host)
+{
+    {
+        Locker locker { engine.wheelsLock };
+        if (!isBefore(engine.pressesTaken, input.presses) || (!engine.scrolledPast.isEmpty() && engine.scrolledPast.last().presses == input.presses))
+            return;
+    }
+    auto places = host.scrolledFromAnyThread();
+    Locker locker { engine.wheelsLock };
+    engine.scrolledPast.append({ input.presses, input.tab, WTF::move(places) });
+}
+
+// Whether the wheel's step INPUT is the main thread's, in its order among
+// the presses and the steps before it that are: the page may prevent it, or
+// only that thread scrolls it, and it was sent after a press that thread has
+// not come to; or steps like it are waiting there.
+static bool waitsForPresses(Engine& engine, const VoyagerInput& input, MlxLayerTreeHost& host)
+{
+    bool open;
+    {
+        Locker locker { engine.wheelsLock };
+        if (!engine.wheels.isEmpty())
+            return true;
+        open = isBefore(engine.pressesTaken, input.presses);
+    }
+    return open && !host.scrollsWithoutPage(wheelOf(input));
 }
 
 // ---------------------------------------------------------------------
@@ -1792,9 +1890,13 @@ static void serveInput(Engine& engine, uintptr_t link)
         if (input.kind == InputWheel) {
             RefPtr<Door> door = doorOf(engine, input.tab);
             if (auto* host = door ? door->enter() : nullptr) {
-                if (engine.trace)
-                    traceWheel(input);
-                host->wheelFromAnyThread(wheelOf(input));
+                forMain = waitsForPresses(engine, input, *host);
+                if (!forMain) {
+                    scrollPastPresses(engine, input, *host);
+                    if (engine.trace)
+                        traceWheel(input);
+                    host->wheelFromAnyThread(wheelOf(input));
+                }
                 door->leave();
             } else
                 forMain = true;
@@ -1869,8 +1971,12 @@ void engineKey(Engine* engine, int down, unsigned code, const char* text, unsign
     String typed = text ? String::fromUTF8(text) : String();
     MlxLayerTreeHost::somebodyWaits();
     // (Page Down goes on from where the wheel left the page.)
-    if (down)
-        settleWheels(engine, *tab);
+    if (down) {
+        settleWheels(engine);
+        tab = engine->shown;
+        if (!tab)
+            return;
+    }
     if (engine->trace)
         fprintf(stderr, "voyager: key %u %s \"%s\" modifiers %u\n", code, down ? "down" : "up", text ? text : "", modifiers);
     const EditingKey* editing = nullptr;

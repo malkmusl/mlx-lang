@@ -53,6 +53,7 @@
 #include "IntRect.h"
 #include "IntSize.h"
 #include "PlatformWheelEvent.h"
+#include "ScrollingNodeID.h"
 #include "port/embed/MlxCardCanvas.h"
 #include <array>
 #include <atomic>
@@ -229,11 +230,33 @@ public:
     // comes to it.
     void wheelFromAnyThread(const PlatformWheelEvent&);
     // What the scrolling thread scrolled is the page's now (its scroll
-    // position, its hit tests), the steps wheelFromAnyThread was given
-    // before this call too: before a click is given to a page that was
-    // scrolled a moment ago. (The main thread; it waits for the scrolling
-    // thread, 50 ms at most.)
+    // position, its hit tests), not at its next update: before a click is
+    // given to a page that was scrolled a moment ago. (The main thread.)
     void takeOverScrolls();
+    // The scrolling thread is done with what it was given before this call.
+    // It waits for the main thread nowhere without an end of its own; it is
+    // waited for no longer than 50 ms all the same. (Any other thread.)
+    static void waitForScrollingThread();
+    // How many steps wheelFromAnyThread was given that are not done with:
+    // the scrolling thread has them, or the main thread is to do or to
+    // answer them, by its loop's next turns. (Any thread.)
+    unsigned wheelsUnderway() const { return m_wheelsUnderway; }
+    // Whether wheelFromAnyThread(EVENT) would scroll without asking the
+    // page. (Any thread.)
+    bool scrollsWithoutPage(const PlatformWheelEvent&);
+    // Where the page and every box in it are scrolled to, the steps
+    // wheelFromAnyThread was given before this call taken; FUNCTION called
+    // with the page as it was scrolled then, whatever was scrolled since
+    // (what the user pressed is pressed on what was seen), which is so again
+    // after it. (Any thread but the scrolling thread, and with
+    // waitForScrollingThread's wait; the main thread.)
+    struct ScrolledTo {
+        ScrollingNodeID node;
+        FloatPoint position;
+        std::optional<FloatPoint> viewport;
+    };
+    Vector<ScrolledTo> scrolledFromAnyThread();
+    void asScrolled(const Vector<ScrolledTo>&, NOESCAPE const Function<void()>&);
     // The wheel's steps counted, any thread: all that came, those the
     // scrolling thread scrolled without the main thread, and the frames
     // composed for layers that the scrolling thread moved.
@@ -576,8 +599,7 @@ private:
     // own (didScrollOnThread): requestComposition begins that frame at once.
     std::atomic<bool> m_ownScroll { false };
     std::atomic<uint64_t> m_wheelSteps { 0 };
-    // (Those takeOverScrolls has waited for: the main thread's.)
-    uint64_t m_wheelStepsTakenOver { 0 };
+    std::atomic<unsigned> m_wheelsUnderway { 0 };
     std::atomic<uint64_t> m_wheelsScrolledAtOnce { 0 };
     std::atomic<uint64_t> m_wheelsAsked { 0 };
     std::atomic<uint64_t> m_wheelsLetPassByDeadline { 0 };
