@@ -1712,6 +1712,13 @@ What WebKit has for compositing, and what the port takes:
     its top. A smooth scroll under way ends there. A tile on its way to the
     card when that is lost stays empty (`canPaintOnGPU`,
     SkiaPaintingEngineMlx.cpp). tools/check_voyager_driver.sh plays it.
+  - What it costs: a page with a wheel listener has the areas of its
+    listeners worked out anew (`RenderLayerCompositor::updateEventRegions`,
+    a paint of the layer without pixels) after each layout of theirs, on the
+    main thread. On a page that lays out while it rests (bild.de's teaser,
+    12 times a second) that is a fifth of the main thread's work: 21 to 25 %
+    of a processor at rest there, 14 to 17 % before the scrolling had its
+    thread; nothing on a page without such listeners.
   - What it does not do: after a page prevented a sequence's first step, no
     time is set for its answers to the others of that sequence; a wheel
     that turns on without a pause over a page's change to another keeps the
