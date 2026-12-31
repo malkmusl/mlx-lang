@@ -35,7 +35,8 @@ __attribute__((noinline)) int sites(State *s, int x, bool (*ask)(int)) {
         if (x > 1) r += rare<12>(s, x);
         for (int i = 0; i < x; ++i) r ^= i;
     }
-    // (Nothing said, or said of the other side, or of a value.)
+    // (Nothing said: an equality is seldom; or said of the other
+    // side, or of a value.)
     if (x == 2) r += often<6>(s, x);
     if (x != 9) [[likely]] r += often<7>(s, x);
     r += (int)__builtin_expect(x, 3) * 5;

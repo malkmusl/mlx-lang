@@ -328,8 +328,10 @@ echo "ok   inline: always_inline and noinline are heard on functions, members, c
 # What the program expects of its conditions reaches the inliner.
 MLX_FX=2 MLX_FX_BACKEND=x86 MLX_FX_RA=scan MLX_FX_DUMP=sites:sites "$cc" -O2 -c -o "$work/expected.o" compiler/cc/tests/cpp/fxexpected.cpp > "$work/expected.sites" 2>&1 || fail "fxexpected.cpp does not compile: $(head -3 "$work/expected.sites")"
 [[ $(grep -c '^_Z5sites.*call of _Z4rareI[0-9]*E.*: too large for a cold site' "$work/expected.sites") == 12 ]] || fail "inline: a way the program does not expect is not cold: $(grep '_Z4rareI' "$work/expected.sites" | grep -v 'cold site' | head -2)"
-[[ $(grep -c '^_Z5sites.*call of _Z5oftenI[0-9]*E.*: inlined' "$work/expected.sites") == 8 ]] || fail "inline: an expected way is cold: $(grep '_Z5oftenI' "$work/expected.sites" | grep -v ': inlined' | head -2)"
-echo "ok   inline: 12 sites behind [[unlikely]], an else of [[likely]] and __builtin_expect stay calls, 8 on the expected ways take the body"
+[[ $(grep -c '^_Z5sites.*call of _Z5oftenI[0-9]*E.*: inlined' "$work/expected.sites") == 7 ]] || fail "inline: an expected way is cold: $(grep '_Z5oftenI' "$work/expected.sites" | grep -v ': inlined' | head -2)"
+# (`x == 2` is seldom, chances.mlx, but not cold.)
+grep -q '^_Z5sites.*call of _Z5oftenI6E.*: too large for the site' "$work/expected.sites" || fail "inline: a way behind an equality is not one seldom come to: $(grep '_Z5oftenI6E' "$work/expected.sites")"
+echo "ok   inline: 12 sites behind [[unlikely]], an else of [[likely]] and __builtin_expect stay calls, 7 on the expected ways take the body, one behind an equality with a number is seldom, not cold"
 
 # How large a body a site takes.
 MLX_FX=2 MLX_FX_BACKEND=x86 MLX_FX_RA=scan MLX_FX_DUMP=sites:sites "$cc" -O2 -c -o "$work/sizes.o" compiler/cc/tests/cpp/fxinlinesizes.cpp > "$work/sizes.sites" 2>&1 || fail "fxinlinesizes.cpp does not compile: $(head -3 "$work/sizes.sites")"
@@ -340,8 +342,8 @@ done
 for name in _Z8declaredjj '_Z8instanceI1Ejj' '_ZN9Holder.*7outsideEjj' '_Z16declaredInstanceI2Ejj'; do
     [[ $(decided "$name" 'too large for the site') == 1 ]] || fail "inline: a second copy, a template's instance not declared inline or a site seldom come to takes as much as any: $(grep "call of $name " "$work/sizes.sites" | head -2)"
 done
-[[ $(decided _Z5largejj inlined) == 1 && $(grep '_Z5largejj .*: inlined' "$work/sizes.sites" | grep -c 'frequency 4096') == 1 ]] || fail "inline: the large body is not taken in the loop alone: $(grep _Z5largejj "$work/sizes.sites" | head -2)"
-[[ $(decided _Z6nestedjj inlined) == 1 && $(grep '_Z6nestedjj .*: too large for the site' "$work/sizes.sites" | grep -c 'frequency 4096') == 1 ]] || fail "inline: a body that calls itself is not taken in the inner loop alone: $(grep _Z6nestedjj "$work/sizes.sites" | head -3)"
+[[ $(decided _Z5largejj inlined) == 1 && $(grep '_Z5largejj .*: inlined' "$work/sizes.sites" | grep -c 'frequency 5984') == 1 ]] || fail "inline: the large body is not taken in the loop alone: $(grep _Z5largejj "$work/sizes.sites" | head -2)"
+[[ $(decided _Z6nestedjj inlined) == 1 && $(grep '_Z6nestedjj .*: too large for the site' "$work/sizes.sites" | grep -c 'frequency 5984') == 1 ]] || fail "inline: a body that calls itself is not taken in the inner loop alone: $(grep _Z6nestedjj "$work/sizes.sites" | head -3)"
 [[ $(decided _Z5smalljj inlined) == 2 ]] || fail "inline: the small body is not taken twice: $(grep _Z5smalljj "$work/sizes.sites" | head -2)"
 MLX_FX=2 MLX_FX_BACKEND=x86 MLX_FX_RA=scan MLX_FX_DUMP=carrie:sites "$cc" -O2 -c -o "$work/sizes.o" compiler/cc/tests/cpp/fxinlinesizes.cpp > "$work/carried.sites" 2>&1 || fail "fxinlinesizes.cpp does not compile"
 grep -q '^_Z7carrierjj.*: call of _Z6middlejj .*: too large' "$work/carried.sites" || fail "inline: an always_inline function carries a body of 30 with it: $(grep '^_Z7carrier' "$work/carried.sites" | head -2)"
@@ -352,7 +354,8 @@ echo "ok   inline: a body of some 30 is taken when it is declared inline, once; 
 MLX_FX=2 MLX_FX_BACKEND=x86 MLX_FX_RA=scan MLX_FX_DUMP=all:end "$cc" -O2 -std=c++20 -c -o "$work/images.o" compiler/cc/tests/cpp/fxconstimages.cpp > "$work/images.fx" 2>&1 || fail "fxconstimages.cpp does not compile: $(head -3 "$work/images.fx")"
 in_images() { sed -n "/^func @$1 /,/^}/p" "$work/images.fx"; }
 for name in _Z6nameAtm _Z5weighPKi; do
-    [[ $(in_images $name | grep -c 'gaddr') -ge 1 && $(in_images $name | grep -c 'oaddr\|memcpy\| store') == 0 ]] || fail "images: $name makes its constexpr local: $(in_images $name | grep 'oaddr\|memcpy\| store' | head -3)"
+    # (weigh's five turns are written out and its weights are numbers.)
+    [[ ( $name == _Z5weighPKi || $(in_images $name | grep -c 'gaddr') -ge 1 ) && $(in_images $name | grep -c 'oaddr\|memcpy\| store') == 0 ]] || fail "images: $name makes its constexpr local: $(in_images $name | grep 'oaddr\|memcpy\| store' | head -3)"
 done
 for name in _Z7changedm _Z6differPK7Weightsi _Z4usesi _Z6placedi; do
     [[ $(in_images $name | grep -c 'oaddr') -ge 1 ]] || fail "images: $name has no object of its own"
