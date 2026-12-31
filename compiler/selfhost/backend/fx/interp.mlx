@@ -9,8 +9,9 @@
 // A call or an opaque the model cannot run gives a result made of what
 // it was given, and mixes into the *trace* everything the callee could
 // see: its identity, its arguments and a digest of the memory written
-// so far (the world's and that of the objects whose address escapes).
-// After it all that memory holds new unknown values. Two runs that end
+// so far (the world's and that of the objects whose address has escaped
+// in this run: was given to a call or stored where a callee can read
+// it). After it all that memory holds new unknown values. Two runs that end
 // with the same status, the same result and the same trace did the
 // same as far as the model sees. Traps (address below 4096, a division
 // by zero or INT_MIN / -1, a `trap`) end a run with the trace so far.
@@ -23,7 +24,6 @@
 // what mlx0 compiles.
 const ir = @import("./ir.mlx")
 const ops = @import("./ops.mlx")
-const ssa = @import("./ssa.mlx")
 
 const NONE32: u32 = 0xFFFFFFFF
 
@@ -31,6 +31,9 @@ pub const DONE: u8 = 0
 pub const TRAPPED: u8 = 1
 pub const LIMIT: u8 = 2
 pub const UNSUPPORTED: u8 = 3
+// A load or store below address 4096: a trap, but one a pass may
+// remove with the dead load that made it.
+pub const FAULTED: u8 = 4
 
 pub const Outcome = struct {
     status: u8
@@ -66,6 +69,14 @@ const Machine = struct {
     status: u8
     at: u32
     calls: u32
+    // Per object: 1 from the moment its address left the function in
+    // this run (given to a call, stored where a callee can read it).
+    // Found while running, from the values: what a function does, not
+    // how its code is written, decides it.
+    escaped: [*]u8
+    // Per object: the epoch of the last call made while it had escaped
+    // (0: none); what was written before holds unknown values since.
+    clobber: [*]u64
 }
 
 inline fn mix(a: u64, b: u64) -> u64 {
@@ -75,20 +86,13 @@ inline fn mix(a: u64, b: u64) -> u64 {
     return x ^ (x >> 32)
 }
 
-// 0 the world, 1 a symbol, 2 an object whose address escapes, 3 an
-// object only this function sees.
-fn region(m: *Machine, word: u64) -> u8 {
-    const address = word << 3
-    if address >= OBJECT_BASE {
-        const index = (address - OBJECT_BASE) >> REGION_SHIFT
-        if index < @intCast(u64, m.*.f.*.objectCount) {
-            const flags = m.*.f.*.objects[@intCast(usize, index)].flags
-            return if flags & (ir.O_ESCAPES | ir.O_PINNED | ir.O_INCOMING) != 0 { 2 } else { 3 }
-        }
-        return 0
-    }
-    if address >= SYM_BASE { return 1 }
-    return 0
+// The object a word (or a value taken for an address) lies in; NONE32
+// for the world and the symbols.
+fn objectOf(m: *Machine, address: u64) -> u32 {
+    if address < OBJECT_BASE { return NONE32 }
+    const index = (address - OBJECT_BASE) >> REGION_SHIFT
+    if index < @intCast(u64, m.*.f.*.objectCount) { return @intCast(u32, index) }
+    return NONE32
 }
 
 fn slot(m: *Machine, word: u64) -> usize {
@@ -123,20 +127,47 @@ fn enlarge(m: *Machine) -> void {
 }
 
 fn readWord(m: *Machine, word: u64) -> u64 {
-    const kind = region(m, word)
+    const object = objectOf(m, word << 3)
     const at = slot(m, word)
-    if m.*.keys[at] != 0 && (kind == 3 || m.*.stamps[at] == m.*.epoch) { return m.*.words[at] }
-    if kind == 3 { return 0 }
+    if object != NONE32 {
+        const since = m.*.clobber[object]
+        if m.*.keys[at] != 0 && m.*.stamps[at] >= since { return m.*.words[at] }
+        return if since == 0 { 0 } else { mix(mix(word, m.*.seed), since) }
+    }
+    if m.*.keys[at] != 0 && m.*.stamps[at] == m.*.epoch { return m.*.words[at] }
     return mix(mix(word, m.*.seed), m.*.epoch)
 }
 
+// What a word of an object adds to the digest (nothing while it is 0,
+// as it began).
+inline fn part(word: u64, value: u64) -> u64 { return mix(word, value) -% mix(word, 0) }
+
+// The value, if it is an address in an object, makes that object one a
+// callee can reach: from now on its memory is in the digest, and what
+// it holds escapes with it.
+fn escapeValue(m: *Machine, value: u64) -> void {
+    const object = objectOf(m, value)
+    if object == NONE32 || m.*.escaped[object] != 0 { return }
+    m.*.escaped[object] = 1
+    var k: usize = 0
+    while k < m.*.capacity {
+        if m.*.keys[k] != 0 && objectOf(m, (m.*.keys[k] - 1) << 3) == object {
+            m.*.objectDigest = m.*.objectDigest +% part(m.*.keys[k] - 1, m.*.words[k])
+            escapeValue(m, m.*.words[k])
+        }
+        k += 1
+    }
+}
+
 fn writeWord(m: *Machine, word: u64, value: u64) -> void {
-    const kind = region(m, word)
+    const object = objectOf(m, word << 3)
     const old = readWord(m, word)
-    if kind == 2 {
-        m.*.objectDigest = m.*.objectDigest +% mix(word, value) -% mix(word, old)
-    } else if kind != 3 {
+    if object == NONE32 {
         m.*.worldDigest = m.*.worldDigest +% mix(word, value) -% mix(word, old)
+        escapeValue(m, value)
+    } else if m.*.escaped[object] != 0 {
+        m.*.objectDigest = m.*.objectDigest +% part(word, value) -% part(word, old)
+        escapeValue(m, value)
     }
     var at = slot(m, word)
     if m.*.keys[at] == 0 {
@@ -153,7 +184,7 @@ fn writeWord(m: *Machine, word: u64, value: u64) -> void {
 
 fn read(m: *Machine, address: u64, bytes: u8) -> u64 {
     if address < 4096 {
-        m.*.status = TRAPPED
+        m.*.status = FAULTED
         return 0
     }
     if bytes == 8 && address & 7 == 0 { return readWord(m, address >> 3) }
@@ -170,7 +201,7 @@ fn read(m: *Machine, address: u64, bytes: u8) -> u64 {
 
 fn write(m: *Machine, address: u64, bytes: u8, value: u64) -> void {
     if address < 4096 {
-        m.*.status = TRAPPED
+        m.*.status = FAULTED
         return
     }
     if bytes == 8 && address & 7 == 0 {
@@ -268,6 +299,11 @@ fn unknownCall(m: *Machine, identity: u64) -> void {
     m.*.trace = mix(m.*.trace, m.*.worldDigest)
     m.*.trace = mix(m.*.trace, m.*.objectDigest)
     m.*.epoch += 1
+    var o: u32 = 0
+    while o < m.*.f.*.objectCount {
+        if m.*.escaped[o] != 0 { m.*.clobber[o] = m.*.epoch }
+        o += 1
+    }
     m.*.worldDigest = 0
     m.*.objectDigest = 0
     m.*.calls += 1
@@ -416,6 +452,7 @@ fn step(m: *Machine, id: u32) -> void {
         var k: u32 = 0
         while k < record.*.argCount {
             identity = mix(identity, val(m, f.*.lists[record.*.args + k]))
+            escapeValue(m, val(m, f.*.lists[record.*.args + k]))
             k += 1
         }
         unknownCall(m, identity)
@@ -433,6 +470,7 @@ fn step(m: *Machine, id: u32) -> void {
         var k: u32 = 0
         while k < f.*.lists[head] {
             identity = mix(identity, val(m, f.*.lists[head + ir.OPAQUE_HEAD + k]))
+            if n.*.flags & ops.OPQ_PURE == 0 { escapeValue(m, val(m, f.*.lists[head + ir.OPAQUE_HEAD + k])) }
             k += 1
         }
         if n.*.flags & ops.OPQ_PURE != 0 {
@@ -468,13 +506,22 @@ pub fn run(f: *ir.Func, args: [*]const u64, arg_count: u32, seed: u64, step_limi
     m.*.used = 0
     m.*.status = DONE
     m.*.calls = 0
-    ssa.escapes(f)
     unsafe {
         m.*.keys = @ptrCast([*]u64, ir.alloc(s, m.*.capacity * 8, 8))
         m.*.words = @ptrCast([*]u64, ir.alloc(s, m.*.capacity * 8, 8))
         m.*.stamps = @ptrCast([*]u64, ir.alloc(s, m.*.capacity * 8, 8))
         m.*.values = @ptrCast([*]u64, ir.alloc(s, (@intCast(usize, f.*.nodeCount) + 1) * 8, 8))
         m.*.seconds = @ptrCast([*]u64, ir.alloc(s, (@intCast(usize, f.*.nodeCount) + 1) * 8, 8))
+        m.*.escaped = ir.alloc(s, @intCast(usize, f.*.objectCount) + 1, 1)
+        m.*.clobber = @ptrCast([*]u64, ir.alloc(s, (@intCast(usize, f.*.objectCount) + 1) * 8, 8))
+    }
+    var o: u32 = 0
+    while o < f.*.objectCount {
+        // (A caller's object, an object the front end pinned: reachable
+        // from outside from the start.)
+        m.*.escaped[o] = if f.*.objects[o].flags & (ir.O_PINNED | ir.O_INCOMING) != 0 { 1 } else { 0 }
+        m.*.clobber[o] = 0
+        o += 1
     }
     out.*.status = DONE
     out.*.value0 = 0
@@ -577,9 +624,13 @@ pub fn run(f: *ir.Func, args: [*]const u64, arg_count: u32, seed: u64, step_limi
 
 // Two runs of what should be the same function on the same input:
 // 1 the same, 0 different, 2 nothing concluded (a limit, a node the
-// model does not run).
+// model does not run, a fault in `a`, the function as it was before).
 pub fn same(a: *const Outcome, b: *const Outcome) -> u8 {
     if a.*.status == LIMIT || b.*.status == LIMIT || a.*.status == UNSUPPORTED || b.*.status == UNSUPPORTED { return 2 }
+    // (a is the function before the pass: a fault it ran into may be
+    // gone with a load nothing read, which is no difference; nothing is
+    // concluded from what came after it.)
+    if a.*.status == FAULTED && !(b.*.status == FAULTED && a.*.trace == b.*.trace) { return 2 }
     if a.*.status != b.*.status || a.*.trace != b.*.trace { return 0 }
     if a.*.status == DONE && (a.*.value0 != b.*.value0 || a.*.value1 != b.*.value1) { return 0 }
     return 1

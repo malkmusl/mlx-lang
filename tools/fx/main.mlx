@@ -1,0 +1,363 @@
+// mlx-fx: the fast back end's IR by hand (compiler/selfhost/backend/fx,
+// docs/internals/fast-backend.md). It reads functions in the IR's text
+// form and
+//
+//   mlx-fx verify FILE            says "ok NAME" per function, or the
+//                                 verifier's fault (status 1)
+//   mlx-fx dump FILE              prints them again (the text is its own
+//                                 round trip)
+//   mlx-fx pass NAMES FILE        runs the passes NAMES ("mem2reg,dce";
+//                                 "all" the driver's whole order) with
+//                                 the verifier and the interpreter's
+//                                 comparison after each, prints the result
+//   mlx-fx apply NAMES FILE       the same without the interpreter's
+//                                 comparison (to look at what a wrong
+//                                 pass made)
+//   mlx-fx run FILE [ARG...]      interprets each function on the
+//                                 arguments: status, result, trace
+//   mlx-fx compare A B            interprets the functions of A and of B
+//                                 pairwise on 16 inputs: "same NAME",
+//                                 "different NAME" (status 1) or
+//                                 "undecided NAME"
+//   mlx-fx pcopy MOVES [SCRATCH]  the parallel copy "1<2,2<1" in sequence
+//
+// tools/check_fx.sh runs tests/fx with it.
+const std = @import("std")
+const crash = @import("std.crash")
+const ir = @import("../../compiler/selfhost/backend/fx/ir.mlx")
+const client = @import("../../compiler/selfhost/backend/fx/client.mlx")
+const parse = @import("../../compiler/selfhost/backend/fx/parse.mlx")
+const dump = @import("../../compiler/selfhost/backend/fx/dump.mlx")
+const verify = @import("../../compiler/selfhost/backend/fx/verify.mlx")
+const interp = @import("../../compiler/selfhost/backend/fx/interp.mlx")
+const driver = @import("../../compiler/selfhost/backend/fx/driver.mlx")
+const pcopy = @import("../../compiler/selfhost/backend/fx/pcopy.mlx")
+
+fn say(text: []const u8) -> void {
+    _ = std.io.writeAll(std.io.stdout(), text)
+}
+
+fn sayNumber(value: u64) -> void {
+    var digits: [24]u8 = undefined
+    var count: usize = 0
+    var rest = value
+    while true {
+        digits[23 - count] = @intCast(u8, 48 + rest % 10)
+        count += 1
+        rest = rest / 10
+        if rest == 0 { break }
+    }
+    var view: [*]const u8 = undefined
+    unsafe { view = @ptrCast([*]const u8, &digits) }
+    say(view[24 - count..24])
+}
+
+fn sayHex(value: u64) -> void {
+    const letters: []const u8 = "0123456789abcdef"
+    var k: usize = 0
+    say("0x")
+    while k < 16 {
+        const digit = @intCast(usize, (value >> @intCast(u6, (15 - k) * 4)) & 15)
+        say(letters[digit..digit + 1])
+        k += 1
+    }
+}
+
+fn cString(pointer: [*]const u8) -> []const u8 {
+    var length: usize = 0
+    while pointer[length] != 0 { length += 1 }
+    return pointer[0..length]
+}
+
+fn number(text: []const u8) -> u64 {
+    var value: u64 = 0
+    var at: usize = 0
+    var negative = false
+    if text.length > 0 && text[0] == 45 {
+        negative = true
+        at = 1
+    }
+    if text.length > at + 2 && text[at] == 48 && text[at + 1] == 120 {
+        at += 2
+        while at < text.length {
+            const c = text[at]
+            const digit: u64 = if c >= 97 { @intCast(u64, c) - 87 } else if c >= 65 { @intCast(u64, c) - 55 } else { @intCast(u64, c) - 48 }
+            value = (value << 4) | (digit & 15)
+            at += 1
+        }
+    } else {
+        while at < text.length && text[at] >= 48 && text[at] <= 57 {
+            value = value *% 10 +% (@intCast(u64, text[at]) - 48)
+            at += 1
+        }
+    }
+    return if negative { 0 -% value } else { value }
+}
+
+fn noTypeInfo(context: *anyopaque, type_id: usize, out: *client.TypeInfo) -> void {
+    out.*.class = client.CLASS_INT
+    out.*.bits = 64
+    out.*.signed = false
+    out.*.words = 1
+}
+fn noTypeOf(context: *anyopaque, kind: u8) -> usize { return 0 }
+fn noExternal(context: *anyopaque, word: usize, operands: usize, out: *client.ExternalInfo) -> void {}
+fn noSummary(context: *anyopaque, sym_client: usize, out: *client.Summary) -> u8 { return client.SUMMARY_NONE }
+fn noResolve(context: *anyopaque, sym_client: usize, out: *client.GlobalRef) -> void {}
+fn noConstantBytes(context: *anyopaque, sym_client: usize, offset: usize, bytes: usize, out: [*]u8) -> bool { return false }
+fn noEmitOpaque(context: *anyopaque, word: usize) -> void {}
+fn noOpaqueBound(context: *anyopaque, word: usize) -> usize { return 64 }
+fn noLineMarks(context: *anyopaque, marks: [*]const client.LineMark, count: usize) -> void {}
+
+var session: ir.Session = undefined
+
+fn begin(selfcheck: u32) -> void {
+    var config = client.defaults()
+    config.level = 2
+    config.verify = 2
+    config.selfcheck = selfcheck
+    var c: client.Client = undefined
+    unsafe { c.context = @ptrCast(*anyopaque, &session) }
+    c.typeInfo = noTypeInfo
+    c.typeOf = noTypeOf
+    c.external = noExternal
+    c.summary = noSummary
+    c.resolve = noResolve
+    c.constantBytes = noConstantBytes
+    c.emitOpaque = noEmitOpaque
+    c.opaqueBound = noOpaqueBound
+    c.lineMarks = noLineMarks
+    ir.initSession(&session, std.heap.allocator(), config, c, driver.ST_COUNT)
+}
+
+const FILE_LIMIT: usize = 4 * 1024 * 1024
+
+fn readFile(path: [*]const u8, length: *usize) -> [*]const u8 {
+    const memory = std.heap.allocator().alloc(FILE_LIMIT, 16)
+    length.* = 0
+    if memory == null {
+        say("mlx-fx: out of memory\n")
+        return "".pointer
+    }
+    length.* = std.fs.readFile(path, memory.?, FILE_LIMIT)
+    if length.* == 0 {
+        say("mlx-fx: cannot read ")
+        say(cString(path))
+        say("\n")
+    }
+    return memory.?
+}
+
+fn message() -> void {
+    say(session.message.bytes[0..session.message.length])
+    say("\n")
+}
+
+fn nameOf(f: *ir.Func) -> []const u8 {
+    if f.*.name == 0xFFFFFFFF { return "?" }
+    return f.*.syms[f.*.name].name[0..@intCast(usize, f.*.syms[f.*.name].length)]
+}
+
+fn sayFunc(f: *ir.Func) -> void {
+    var t: ir.Text = undefined
+    ir.textInit(&session, &t, 4096)
+    dump.func(f, &t)
+    say(t.bytes[0..t.length])
+}
+
+fn sayLog() -> void {
+    if session.logLength != 0 {
+        say(session.log[0..session.logLength])
+        session.logLength = 0
+    }
+}
+
+fn sayOutcome(o: *const interp.Outcome) -> void {
+    if o.*.status == interp.DONE { say("done") } else if o.*.status == interp.TRAPPED { say("trapped") } else if o.*.status == interp.LIMIT { say("limit") } else if o.*.status == interp.FAULTED { say("faulted") } else { say("unsupported") }
+    say(" value ")
+    sayHex(o.*.value0)
+    say(" ")
+    sayHex(o.*.value1)
+    say(" trace ")
+    sayHex(o.*.trace)
+    say(" calls ")
+    sayNumber(@intCast(u64, o.*.calls))
+    say("\n")
+}
+
+fn scramble(value: u64) -> u64 {
+    var x = (value +% 0x9E3779B97F4A7C15) *% 0xBF58476D1CE4E5B9
+    x = x ^ (x >> 31)
+    x = x *% 0x94D049BB133111EB
+    return x ^ (x >> 29)
+}
+
+fn inputs(round: u64, args: *[16]u64) -> void {
+    var k: usize = 0
+    while k < 16 {
+        const word = scramble(round * 16 + @intCast(u64, k))
+        args.*[k] = if word & 3 == 0 { (word >> 2) & 15 } else if word & 3 == 1 { 0x10000 + ((word >> 8) & 0xFFFF) * 8 } else if word & 3 == 2 { (word >> 2) & 255 } else { word }
+        k += 1
+    }
+}
+
+// The passes of NAMES in their order on f ("all": the driver's order).
+fn runPasses(f: *ir.Func, names: []const u8) -> bool {
+    if names.length == 3 && names[0] == 97 && names[1] == 108 && names[2] == 108 { return driver.optimize(f) }
+    var at: usize = 0
+    while at < names.length {
+        var end = at
+        while end < names.length && names[end] != 44 { end += 1 }
+        var id: u32 = 0
+        while id < driver.PASSES && !std.text.same(driver.passName(id), names[at..end]) { id += 1 }
+        if id == driver.PASSES {
+            ir.say(&session, "mlx-fx: no pass of that name: ")
+            ir.put(&session, &session.message, names[at..end])
+            return false
+        }
+        if !driver.runPass(f, id) { return false }
+        at = end + 1
+    }
+    return true
+}
+
+pub fn main(arguments: [][*]const u8) -> u8 {
+    _ = crash.install()
+    if arguments.length < 3 {
+        say("usage: mlx-fx verify|dump|run FILE [ARG...] | pass NAMES FILE | compare A B | pcopy MOVES [SCRATCH]\n")
+        return 2
+    }
+    const command = cString(arguments[1])
+    if std.text.same(command, "pcopy") {
+        const text = cString(arguments[2])
+        var moves: [64]pcopy.Move = undefined
+        var out: [128]pcopy.Move = undefined
+        var work: [64]u32 = undefined
+        var count: u32 = 0
+        var at: usize = 0
+        while at < text.length && count < 64 {
+            var mid = at
+            while mid < text.length && text[mid] != 60 { mid += 1 }
+            var end = mid
+            while end < text.length && text[end] != 44 { end += 1 }
+            moves[count].to = @intCast(u32, number(text[at..mid]) & 0x7FFFFFFF)
+            moves[count].from = @intCast(u32, number(text[mid + 1..end]) & 0x7FFFFFFF)
+            count += 1
+            at = end + 1
+        }
+        const scratch: u32 = if arguments.length > 3 { @intCast(u32, number(cString(arguments[3])) & 0x7FFFFFFF) } else { pcopy.NONE }
+        const n = pcopy.resolve(&moves, count, scratch, &out, &work)
+        var k: u32 = 0
+        while k < n {
+            sayNumber(@intCast(u64, out[k].to & ~pcopy.SWAP))
+            say(if out[k].to & pcopy.SWAP != 0 { "<>" } else { "<" })
+            sayNumber(@intCast(u64, out[k].from))
+            say(if k + 1 < n { "," } else { "" })
+            k += 1
+        }
+        say("\n")
+        return 0
+    }
+    var failed = false
+    if std.text.same(command, "compare") {
+        if arguments.length < 4 { return 2 }
+        begin(0)
+        var la: usize = 0
+        var lb: usize = 0
+        const ta = readFile(arguments[2], &la)
+        const tb = readFile(arguments[3], &lb)
+        if la == 0 || lb == 0 { return 2 }
+        var pa: parse.Parser = undefined
+        var pb: parse.Parser = undefined
+        parse.init(&pa, &session, ta, la)
+        parse.init(&pb, &session, tb, lb)
+        while true {
+            var fa: *ir.Func = undefined
+            var fb: *ir.Func = undefined
+            if !parse.next(&pa, &fa) || !parse.next(&pb, &fb) { break }
+            var decided: u64 = 0
+            var different = false
+            var round: u64 = 0
+            while round < 16 && !different {
+                var args: [16]u64 = undefined
+                inputs(round, &args)
+                var oa: interp.Outcome = undefined
+                var ob: interp.Outcome = undefined
+                interp.run(fa, &args, 16, round, 1000000, &oa)
+                interp.run(fb, &args, 16, round, 1000000, &ob)
+                const one = interp.same(&oa, &ob)
+                if one == 0 { different = true }
+                if one != 2 { decided += 1 }
+                round += 1
+            }
+            say(if different { "different " } else if decided == 0 { "undecided " } else { "same " })
+            say(nameOf(fa))
+            say(" (")
+            sayNumber(decided)
+            say(" of 16 inputs decided)\n")
+            if different { failed = true }
+        }
+        if pa.failed || pb.failed {
+            message()
+            failed = true
+        }
+        return if failed { 1 } else { 0 }
+    }
+    const is_pass = std.text.same(command, "pass") || std.text.same(command, "apply")
+    if is_pass && arguments.length < 4 { return 2 }
+    begin(if std.text.same(command, "pass") { 4 } else { 0 })
+    var length: usize = 0
+    const text = readFile(arguments[if is_pass { 3 } else { 2 }], &length)
+    if length == 0 { return 2 }
+    var p: parse.Parser = undefined
+    parse.init(&p, &session, text, length)
+    while true {
+        var f: *ir.Func = undefined
+        if !parse.next(&p, &f) { break }
+        if std.text.same(command, "dump") {
+            sayFunc(f)
+        } else if std.text.same(command, "verify") {
+            if verify.check(f, "text") {
+                say("ok ")
+                say(nameOf(f))
+                say("\n")
+            } else {
+                message()
+                failed = true
+            }
+        } else if is_pass {
+            if !verify.check(f, "text") {
+                message()
+                failed = true
+            } else if !runPasses(f, cString(arguments[2])) {
+                message()
+                failed = true
+            } else {
+                sayFunc(f)
+            }
+            sayLog()
+        } else if std.text.same(command, "run") {
+            var args: [16]u64 = undefined
+            var k: usize = 0
+            while k < 16 {
+                args[k] = if k + 3 < arguments.length { number(cString(arguments[k + 3])) } else { 0 }
+                k += 1
+            }
+            var o: interp.Outcome = undefined
+            interp.run(f, &args, 16, 1, 1000000, &o)
+            say(nameOf(f))
+            say(": ")
+            sayOutcome(&o)
+        } else {
+            say("mlx-fx: no command ")
+            say(command)
+            say("\n")
+            return 2
+        }
+    }
+    if p.failed {
+        message()
+        failed = true
+    }
+    return if failed { 1 } else { 0 }
+}
