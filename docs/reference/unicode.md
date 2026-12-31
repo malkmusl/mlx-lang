@@ -139,6 +139,7 @@ against the zone files zic made of the same database.
 | `breaks.mlx` | `ubrk.h`, `utext.h`: grapheme clusters, words, sentences (UAX #29) and lines (UAX #14, with the `lb` and `lw` locale keywords) |
 | `collation.mlx` | `ucol.h`, `uiter.h`: the Unicode Collation Algorithm with CLDR's root collation and the tailorings of CLDR's locales and types, or a program's rules; the attributes, script reordering, the `-u-` keywords |
 | `collation/elements.mlx` | Collation elements, the root's (contractions, implicit weights, Han in radical-stroke order), its script groups; a tailoring's mappings |
+| `collation/quick.mlx` | The short way through a comparison: which code points begin afresh (so the beginning two texts share is left out), and the elements of Latin's letters, a table for each tailoring that is compared with |
 | `collation/builder.mlx` | Rules (UTS #35 Part 5, as ICU reads them) into a tailoring, as ICU's CollationBuilder makes it |
 | `collation/rules.mlx` | Generated (`collation-generate`): each locale's default type and each type's rules, and the Han order |
 | `idna.mlx` | `uidna.h`: UTS #46, Punycode, ToASCII and ToUnicode |
