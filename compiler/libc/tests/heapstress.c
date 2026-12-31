@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -116,6 +117,14 @@ static void child(uint64_t seed) {
     _exit(0);
 }
 
+// (By the system call too, which mlxlibc's syscall knows for a fork. glibc
+// does not: its child has the heap as the other threads left it.)
+extern const char *mlxlibc_version(void) __attribute__((weak));
+static pid_t branch(void) {
+    if (!mlxlibc_version || children % 3 == 0) return fork();
+    return (pid_t)(children % 3 == 1 ? syscall(SYS_fork) : syscall(SYS_clone, SIGCHLD, 0, 0, 0, 0));
+}
+
 int main(int count, char **arguments) {
     int seconds = count > 1 ? atoi(arguments[1]) : 5, threads = count > 2 ? atoi(arguments[2]) : 8;
     if (threads < 1 || threads > 64) threads = 8;
@@ -138,7 +147,7 @@ int main(int count, char **arguments) {
         // One child at a time beside them.
         int status = 0;
         if (made && waitpid(made, &status, WNOHANG) == made) { if (status) bad("a child of fork", status, children); made = 0; }
-        if (!made) { if ((made = fork()) == 0) child(seed); if (made < 0) bad("fork", children, 0); children++; }
+        if (!made) { if ((made = branch()) == 0) child(seed); if (made < 0) bad("fork", children, 0); children++; }
         struct timespec moment = { 0, 300000 }; nanosleep(&moment, 0);
         clock_gettime(CLOCK_MONOTONIC, &now);
     } while (now.tv_sec - from.tv_sec < seconds);
