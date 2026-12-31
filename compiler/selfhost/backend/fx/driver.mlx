@@ -19,6 +19,12 @@ const ssa = @import("./ssa.mlx")
 const sroa = @import("./sroa.mlx")
 const mir = @import("./mir.mlx")
 const select = @import("./x86/select.mlx")
+const emit = @import("./x86/emit.mlx")
+const frame = @import("./x86/frame.mlx")
+const layout = @import("./x86/layout.mlx")
+const peephole = @import("./x86/peephole.mlx")
+const simple = @import("./ra/simple.mlx")
+const scan = @import("./ra/scan.mlx")
 const clean = @import("./passes/clean.mlx")
 const dce = @import("./passes/dce.mlx")
 const simplify = @import("./passes/simplify.mlx")
@@ -126,7 +132,17 @@ pub const ST_PASS: usize = 48
 pub const ST_OPCODE: usize = 80
 // + fx op an export stopped at.
 pub const ST_EXPORT_OP: usize = 160
-pub const ST_COUNT: usize = 300
+// The fast back end's own machine code (BACKEND_X86): functions
+// emitted, those the emitter had no encoding for, the machine
+// instructions and the code's bytes, the functions the simple allocation
+// took, + selection's reason (select.REFUSED_*).
+pub const ST_EMITTED: usize = 300
+pub const ST_EMIT_REFUSED: usize = 301
+pub const ST_MACHINE_INSTS: usize = 302
+pub const ST_CODE_BYTES: usize = 303
+pub const ST_SIMPLE: usize = 304
+pub const ST_SELECT_REASON: usize = 308
+pub const ST_COUNT: usize = 320
 
 // Whether one more rewrite may be made (MLX_FX_PASS_LIMIT): a pass asks
 // before each rewrite and stops rewriting on false. A pass that does not
@@ -386,6 +402,9 @@ pub const REFUSED: u8 = 2
 // A pass or the importer left a wrong function: Session.message; the
 // client stops.
 pub const FATAL: u8 = 3
+// The function's machine code is in the client's encoder (BACKEND_X86):
+// the LIR is as it was and is not to be emitted again.
+pub const EMITTED: u8 = 4
 
 fn selected(s: *ir.Session, f: *ir.Func) -> bool {
     const c = &s.*.config
@@ -453,19 +472,54 @@ pub fn compile(s: *ir.Session, input: *const client.FunctionInput, block_count: 
         // The fast back end's own way to machine code: selection, the
         // register allocation, the emitter (lanes 5 and 6). Until
         // selection takes a function it goes the old way.
-        const machine = select.select(f, s)
-        // (A function selection takes is finished by the client's
-        // emit seam, which lane 5 adds with its emitter: until then
-        // nothing is taken this way.)
-        if machine.*.refused { st[ST_SELECT_REFUSED] += 1 } else { st[ST_SELECT_REFUSED] += 1 }
-        result = REFUSED
+        result = machineCode(f, s)
     }
-    if result == TAKEN {
+    if result == TAKEN || result == EMITTED {
         st[ST_TAKEN] += 1
         st[ST_LIR_TAKEN] += offered
     }
     ir.release(s, m)
     return result
+}
+
+// Selection, the register allocation, the frame, the order of the
+// blocks and the emitter: the function's code is in the client's encoder
+// (EMITTED), or nothing was written and it goes the old way (REFUSED).
+fn machineCode(f: *ir.Func, s: *ir.Session) -> u8 {
+    const st = s.*.stats
+    if s.*.config.encoder == 0 {
+        st[ST_SELECT_REFUSED] += 1
+        st[ST_SELECT_REASON + @intCast(usize, select.REFUSED_CLIENT)] += 1
+        return REFUSED
+    }
+    const machine = select.select(f, s)
+    if machine.*.refused {
+        st[ST_SELECT_REFUSED] += 1
+        if machine.*.refusal < select.REFUSALS { st[ST_SELECT_REASON + @intCast(usize, machine.*.refusal)] += 1 }
+        return REFUSED
+    }
+    var allocation: mir.Result = undefined
+    var allocated = false
+    if s.*.config.allocator == 0 { allocated = scan.allocate(machine, s, &allocation) }
+    if !allocated {
+        if !simple.allocate(machine, s, &allocation) {
+            st[ST_EMIT_REFUSED] += 1
+            return REFUSED
+        }
+        st[ST_SIMPLE] += 1
+    }
+    const changed = peephole.run(machine, &allocation)
+    layout.layOut(machine)
+    frame.frame(machine, &allocation)
+    const before = emit.position(s.*.config.encoder)
+    if !emit.emit(machine, &allocation, s.*.config.encoder, &s.*.client) {
+        st[ST_EMIT_REFUSED] += 1
+        return REFUSED
+    }
+    st[ST_EMITTED] += 1
+    st[ST_MACHINE_INSTS] += @intCast(u64, machine.*.instCount)
+    st[ST_CODE_BYTES] += @intCast(u64, emit.position(s.*.config.encoder) - before)
+    return EMITTED
 }
 
 fn line(s: *ir.Session, t: *ir.Text, name: []const u8, value: u64) -> void {
@@ -489,6 +543,24 @@ pub fn report(s: *ir.Session) -> void {
     line(s, t, "functions refused by the importer", st[ST_IMPORT_REFUSED])
     line(s, t, "functions refused by the exporter", st[ST_EXPORT_REFUSED])
     line(s, t, "functions refused by selection", st[ST_SELECT_REFUSED])
+    if s.*.config.backend == client.BACKEND_X86 {
+        line(s, t, "functions emitted as machine code", st[ST_EMITTED])
+        line(s, t, "functions the emitter refused", st[ST_EMIT_REFUSED])
+        line(s, t, "functions with the simple allocation", st[ST_SIMPLE])
+        line(s, t, "machine instructions", st[ST_MACHINE_INSTS])
+        line(s, t, "bytes of code", st[ST_CODE_BYTES])
+        var reason: usize = 1
+        while reason < @intCast(usize, select.REFUSALS) {
+            if st[ST_SELECT_REASON + reason] != 0 {
+                ir.put(s, t, "fx: not selected: ")
+                ir.put(s, t, select.refusalName(@intCast(u32, reason)))
+                ir.put(s, t, " ")
+                ir.putNumber(s, t, st[ST_SELECT_REASON + reason])
+                ir.put(s, t, "\n")
+            }
+            reason += 1
+        }
+    }
     line(s, t, "instructions seen", st[ST_LIR_SEEN])
     line(s, t, "instructions imported", st[ST_LIR_IMPORTED])
     line(s, t, "instructions taken", st[ST_LIR_TAKEN])

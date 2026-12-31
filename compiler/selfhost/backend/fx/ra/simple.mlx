@@ -1,10 +1,237 @@
 // The simple register allocation (MLX_FX_RA=simple): every value in a
-// slot, registers only within an instruction. Lane 5 builds it as the
-// first way through its selection; it stays as the allocator the real
-// one is compared with.
+// slot of its own, registers only within an instruction. The first way
+// through selection, and the allocator the real one is compared with.
 //
-// The foundation's form refuses.
+// Every virtual register v has the slot v. An instruction's registers:
+// a fixed operand its fixed register; any other one of the caller's
+// registers that no operand of the instruction is fixed to, a different
+// one per virtual register. Before the instruction each value it reads
+// is loaded from its slot, after it each value it writes is stored.
+// The loads and stores are moves (MI_ALLOCATOR_MOVE) between a K_PHYS
+// register and a K_SLOT memory operand, so they change no flag and the
+// instruction's own bytes are what the real allocation would give it.
+//
+// The instructions and operands are written anew (the blocks' first
+// and count with them); Result.locations is per operand of the new
+// array. An object that is not the front end's place of the frame gets
+// eight bytes below the slots: Result.objectOffsets (x86/frame.mlx says
+// where the area is).
 const ir = @import("../ir.mlx")
 const mir = @import("../mir.mlx")
+const insts = @import("../x86/insts.mlx")
+const regs = @import("../x86/regs.mlx")
 
-pub fn allocate(m: *mir.MFunc, s: *ir.Session, out: *mir.Result) -> bool { return false }
+const NONE32: u32 = 0xFFFFFFFF
+
+// The scratch registers in the order they are taken: rax, rcx, rdx,
+// rsi, rdi, r8 to r11.
+fn scratch(k: u32) -> u32 {
+    if k == 0 { return 0 }
+    if k == 1 { return 1 }
+    if k == 2 { return 2 }
+    if k == 3 { return 6 }
+    if k == 4 { return 7 }
+    return k + 3
+}
+const SCRATCH: u32 = 9
+
+const New = struct {
+    s: *ir.Session
+    insts: [*]mir.MInst
+    count: u32
+    cap: u32
+    operands: [*]u64
+    locations: [*]u32
+    operandCount: u32
+    operandCap: u32
+    moves: u32
+}
+
+fn inst(n: *New, op: u16, width: u8, cc: u8, flags: u8, pad: u16, source: u32) -> void {
+    if n.*.count == n.*.cap {
+        const larger = n.*.cap * 2
+        unsafe { n.*.insts = @ptrCast([*]mir.MInst, ir.grow(n.*.s, @ptrCast([*]u8, n.*.insts), @intCast(usize, n.*.cap) * @sizeOf(mir.MInst), @intCast(usize, larger) * @sizeOf(mir.MInst), 4)) }
+        n.*.cap = larger
+    }
+    const i = &n.*.insts[n.*.count]
+    n.*.count += 1
+    i.*.op = op
+    i.*.width = width
+    i.*.cc = cc
+    i.*.count = 0
+    i.*.flags = flags
+    i.*.pad = pad
+    i.*.first = n.*.operandCount
+    i.*.source = source
+}
+
+fn operand(n: *New, word: u64, location: u32) -> void {
+    if n.*.operandCount == n.*.operandCap {
+        const larger = n.*.operandCap * 2
+        unsafe {
+            n.*.operands = @ptrCast([*]u64, ir.grow(n.*.s, @ptrCast([*]u8, n.*.operands), @intCast(usize, n.*.operandCap) * 8, @intCast(usize, larger) * 8, 8))
+            n.*.locations = @ptrCast([*]u32, ir.grow(n.*.s, @ptrCast([*]u8, n.*.locations), @intCast(usize, n.*.operandCap) * 4, @intCast(usize, larger) * 4, 4))
+        }
+        n.*.operandCap = larger
+    }
+    n.*.operands[n.*.operandCount] = word
+    n.*.locations[n.*.operandCount] = location
+    n.*.operandCount += 1
+    n.*.insts[n.*.count - 1].count += 1
+}
+
+// mov register, [slot] (load) or mov [slot], register.
+fn slotMove(n: *New, register: u32, slot: u32, load: bool, source: u32) -> void {
+    const float = register >= 16
+    inst(n, if float { insts.MOVS } else { insts.MOV }, 8, 0, mir.MI_ALLOCATOR_MOVE, 0, source)
+    const class: u64 = if float { mir.CLASS_XMM } else { mir.CLASS_GP }
+    if load { operand(n, mir.operand(mir.K_PHYS, mir.ROLE_DEF, 0, 0, class, register), register) }
+    operand(n, mir.operand(mir.K_SLOT, mir.ROLE_USE, 0, 0, 0, slot), 64 + slot)
+    operand(n, mir.K_NONE, NONE32)
+    operand(n, mir.memdesc(0, 0), NONE32)
+    if !load { operand(n, mir.operand(mir.K_PHYS, mir.ROLE_USE, 0, 0, class, register), register) }
+    n.*.moves += 1
+}
+
+pub fn allocate(m: *mir.MFunc, s: *ir.Session, out: *mir.Result) -> bool {
+    var new: New = undefined
+    const n = &new
+    n.*.s = s
+    n.*.cap = m.*.instCount * 3 + 16
+    n.*.operandCap = m.*.operandCount * 4 + 64
+    n.*.count = 0
+    n.*.operandCount = 0
+    n.*.moves = 0
+    const f = m.*.f
+    unsafe {
+        n.*.insts = @ptrCast([*]mir.MInst, ir.alloc(s, @intCast(usize, n.*.cap) * @sizeOf(mir.MInst), 4))
+        n.*.operands = @ptrCast([*]u64, ir.alloc(s, @intCast(usize, n.*.operandCap) * 8, 8))
+        n.*.locations = @ptrCast([*]u32, ir.alloc(s, @intCast(usize, n.*.operandCap) * 4, 4))
+        out.*.objectOffsets = @ptrCast([*]i32, ir.alloc(s, (@intCast(usize, f.*.objectCount) + 1) * 4, 4))
+    }
+    // The registers of one instruction's operands (at most 255).
+    var chosen: [256]u32 = undefined
+    var b: u32 = 0
+    while b < m.*.blockCount {
+        const mb = &m.*.blocks[b]
+        const first = n.*.count
+        var k: u32 = 0
+        while k < mb.*.count {
+            const old = &m.*.insts[mb.*.first + k]
+            const words = old.*.count
+            // The fixed registers of the instruction.
+            var fixed: u32 = 0
+            var fixed_float: u32 = 0
+            var o: u32 = 0
+            while o < @intCast(u32, words) {
+                const word = m.*.operands[old.*.first + o]
+                if mir.kindOf(word) == mir.K_REG && mir.constraintOf(word) == mir.C_FIXED {
+                    const register = @intCast(u32, mir.fixedOf(word))
+                    if register >= 16 { fixed_float |= @intCast(u32, 1) << @intCast(u5, register - 16) } else { fixed |= @intCast(u32, 1) << @intCast(u5, register) }
+                } else if mir.kindOf(word) == mir.K_PHYS {
+                    const register = mir.payloadOf(word)
+                    if register < 16 { fixed |= @intCast(u32, 1) << @intCast(u5, register) }
+                }
+                o += 1
+            }
+            var next: u32 = 0
+            var next_float: u32 = 0
+            o = 0
+            while o < @intCast(u32, words) {
+                const word = m.*.operands[old.*.first + o]
+                chosen[o] = NONE32
+                if mir.kindOf(word) == mir.K_REG {
+                    if mir.constraintOf(word) == mir.C_FIXED {
+                        chosen[o] = @intCast(u32, mir.fixedOf(word))
+                    } else {
+                        // (The same value twice: one register.)
+                        var p: u32 = 0
+                        while p < o {
+                            const earlier = m.*.operands[old.*.first + p]
+                            if mir.kindOf(earlier) == mir.K_REG && mir.constraintOf(earlier) != mir.C_FIXED && mir.payloadOf(earlier) == mir.payloadOf(word) { chosen[o] = chosen[p] }
+                            p += 1
+                        }
+                        if chosen[o] == NONE32 {
+                            if mir.classOf(word) == mir.CLASS_XMM {
+                                while next_float < 16 && fixed_float & (@intCast(u32, 1) << @intCast(u5, next_float)) != 0 { next_float += 1 }
+                                if next_float >= 16 { return false }
+                                chosen[o] = 16 + next_float
+                                next_float += 1
+                            } else {
+                                while next < SCRATCH && fixed & (@intCast(u32, 1) << @intCast(u5, scratch(next))) != 0 { next += 1 }
+                                if next >= SCRATCH { return false }
+                                chosen[o] = scratch(next)
+                                next += 1
+                            }
+                        }
+                    }
+                }
+                o += 1
+            }
+            // The loads.
+            o = 0
+            while o < @intCast(u32, words) {
+                const word = m.*.operands[old.*.first + o]
+                if mir.kindOf(word) == mir.K_REG && mir.roleOf(word) & mir.ROLE_USE != 0 {
+                    // (Once per register.)
+                    var seen = false
+                    var p: u32 = 0
+                    while p < o {
+                        const earlier = m.*.operands[old.*.first + p]
+                        if mir.kindOf(earlier) == mir.K_REG && mir.roleOf(earlier) & mir.ROLE_USE != 0 && chosen[p] == chosen[o] && mir.payloadOf(earlier) == mir.payloadOf(word) { seen = true }
+                        p += 1
+                    }
+                    if !seen { slotMove(n, chosen[o], mir.payloadOf(word), true, old.*.source) }
+                }
+                o += 1
+            }
+            inst(n, old.*.op, old.*.width, old.*.cc, old.*.flags, old.*.pad, old.*.source)
+            o = 0
+            while o < @intCast(u32, words) {
+                const word = m.*.operands[old.*.first + o]
+                var location = chosen[o]
+                if mir.kindOf(word) == mir.K_PHYS { location = mir.payloadOf(word) }
+                operand(n, word, location)
+                o += 1
+            }
+            // The stores.
+            o = 0
+            while o < @intCast(u32, words) {
+                const word = m.*.operands[old.*.first + o]
+                if mir.kindOf(word) == mir.K_REG && mir.roleOf(word) & mir.ROLE_DEF != 0 && !mir.isTemp(word) { slotMove(n, chosen[o], mir.payloadOf(word), false, old.*.source) }
+                o += 1
+            }
+            k += 1
+        }
+        mb.*.first = first
+        mb.*.count = n.*.count - first
+        b += 1
+    }
+    m.*.insts = n.*.insts
+    m.*.instCount = n.*.count
+    m.*.instCap = n.*.cap
+    m.*.operands = n.*.operands
+    m.*.operandCount = n.*.operandCount
+    m.*.operandCap = n.*.operandCap
+    out.*.locations = n.*.locations
+    out.*.slotCount = m.*.vregCount
+    var bytes = m.*.vregCount * 8
+    var object: u32 = 0
+    while object < f.*.objectCount {
+        const record = &f.*.objects[object]
+        out.*.objectOffsets[object] = 0
+        if record.*.flags & (ir.O_FRAME | ir.O_DEAD) == 0 {
+            var size = (record.*.bytes + 7) & 0xFFFFFFF8
+            if size == 0 { size = 8 }
+            bytes += size
+            if record.*.alignment > 8 { bytes = (bytes + 15) & 0xFFFFFFF0 }
+            out.*.objectOffsets[object] = @bitCast(i32, bytes)
+        }
+        object += 1
+    }
+    out.*.slotBytes = bytes
+    out.*.usedCalleeSaved = 0
+    out.*.savePoint = NONE32
+    out.*.moves = n.*.moves
+    return true
+}
