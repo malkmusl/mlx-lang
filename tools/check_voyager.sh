@@ -561,7 +561,10 @@ echo "ok   that tab shows its page when it is chosen (its box: $box)"
 # (A new tab is shown before its page has a title: the empty ones left out.)
 titles=$(grep "^voyager: title ." "$log" | sed 's/^voyager: title //' | tr '\n' '|')
 [[ "$titles" == "tabs|second|tabs|second|tabs|second|tabs|second|tabs|second|"* ]] || { cat "$log" >&2; fail "Ctrl+1, Ctrl+4, Ctrl+Tab, Ctrl+Shift+Tab and Ctrl+T did not show the tabs expected (titles: $titles)"; }
-grep -q "^voyager: tab 5 url file://.*/projects/voyager/tests/second.html?typed$" "$log" && grep -q "^voyager: tab 5 closed$" "$log" || { cat "$log" >&2; fail "Ctrl+T and an address typed did not load in a new tab, or Ctrl+W did not close it"; }
+# (A tab the window opens has an id of the window's own, 1048576 and up:
+# it is in the sidebar before the engine has heard of it.)
+typed_tab=$(grep "^voyager: tab [0-9]* url file://.*/projects/voyager/tests/second.html?typed$" "$log" | to_end head -1 | cut -d' ' -f3)
+[[ -n "$typed_tab" && "$typed_tab" -ge 1048576 ]] && grep -q "^voyager: tab $typed_tab closed$" "$log" && grep -q "^voyager: engine closes tab $typed_tab$" "$log" || { cat "$log" >&2; fail "Ctrl+T and an address typed did not load in a new tab, or Ctrl+W did not close it"; }
 echo "ok   Ctrl+1, Ctrl+Tab, Ctrl+Shift+Tab show tabs; Ctrl+T opens one for an address, Ctrl+W closes it"
 grep -q "^voyager: sidebar width 48$" "$log" && grep -q "^voyager: sidebar width 220$" "$log" || { cat "$log" >&2; fail "Ctrl+Shift+B did not fold the sidebar and open it again"; }
 read -r folded_x _ <<< "$(box_of "$work/folded.ppm" 3366cc)"
@@ -923,12 +926,12 @@ run_scenario repaint "$work/repaint.script" "$work/voyager-repaint"
 log=$work/voyager.log
 raf=$(grep -o "^voyager: title raf:[0-9]*" "$log" | tail -3 | cut -d: -f3 | sort -n | tail -1)
 (( ${raf:-0} >= rate * 3 / 4 )) || { cat "$log" >&2; fail "a page repainting from script did not run near the display's rate (${raf:-no} frames a second, the display's $rate)"; }
-composed=$(sed '/^voyager: tab 2 opened/,$d' "$log" | grep "^voyager: compositor paints " | tail -3 | awk '{ print $NF }' | sort -n | tail -1)
+composed=$(sed '/^voyager: tab 1048576 opened/,$d' "$log" | grep "^voyager: compositor paints " | tail -3 | awk '{ print $NF }' | sort -n | tail -1)
 awk -v fps="$composed" -v rate="$rate" 'BEGIN { exit !(fps >= rate * 0.75) }' || { cat "$log" >&2; fail "the repainting page's frames were not composed near the display's rate ($composed frames a second, $raf animation frames)"; }
 echo "ok   a page repainting from script runs at the display's rate: $raf animation frames a second, $composed frames composed"
 # (Then voyager://gpu in a tab of its own: that page's frames, in full and
 # as rows of three seconds each, not voyager://gpu's own.)
-grep -q "^voyager: tab 2 text Page	file$" "$log" && grep -q "^voyager: tab 2 text Frames shown a second	[1-9][0-9.]*$" "$log" && grep -q "^voyager: tab 2 text Composing, a frame	[0-9.]* ms$" "$log" && grep -q "^voyager: tab 2 text When	Page	Shown a second	" "$log" && grep -q "^voyager: tab 2 text [0-9]* s ago	file	[1-9]" "$log" && ! grep -q "^voyager: tab 2 text [0-9]* s ago	gpu	" "$log" || { cat "$log" >&2; fail "voyager://gpu does not show the frames of the page that moved in the tab before"; }
+grep -q "^voyager: tab 1048576 text Page	file$" "$log" && grep -q "^voyager: tab 1048576 text Frames shown a second	[1-9][0-9.]*$" "$log" && grep -q "^voyager: tab 1048576 text Composing, a frame	[0-9.]* ms$" "$log" && grep -q "^voyager: tab 1048576 text When	Page	Shown a second	" "$log" && grep -q "^voyager: tab 1048576 text [0-9]* s ago	file	[1-9]" "$log" && ! grep -q "^voyager: tab 1048576 text [0-9]* s ago	gpu	" "$log" || { cat "$log" >&2; fail "voyager://gpu does not show the frames of the page that moved in the tab before"; }
 echo "ok   voyager://gpu, opened after it, shows what that page's frames cost, a row for every three seconds"
 # 23b2: a wheel over a page whose listener may prevent the scrolling. The
 # first step of the wheel's sequence is the page's to prevent; when the
@@ -968,26 +971,23 @@ for display in 120 240; do
     run_scenario display "$work/display.script" "$work/voyager-display"
     log=$work/voyager.log
     seconds=$(grep -o "^voyager: title busy:[0-9]*" "$log" | cut -d: -f3 | tr '\n' ' ')
-    least=$(tr ' ' '\n' <<< "$seconds" | sed '/^$/d' | sort -n | head -1)
+    least=$(tr ' ' '\n' <<< "$seconds" | sed '/^$/d' | sort -n | to_end head -1)
     (( $(wc -w <<< "$seconds") >= 3 && ${least:-0} >= 5 )) || { cat "$log" >&2; fail "the page stood still on a display of $display frames a second (animation frames in each second: ${seconds:-none})"; }
     echo "ok   on a display of $display frames a second a page with a busy main thread keeps its animation frames (in each second: ${seconds% })"
 done
 # (The trace of the last, on a desktop that asks for the window's frames 60
-# times a second: WebCore's loop does not turn over a frame that already
-# waited when the last turn ended, or the page's next update replaces it
-# unseen; it does once the window drew, or had its turn twice and could not
-# (the first time it reads that the desktop asks): never longer, or a window
-# slower than its frames would leave the page standing.)
-read -r held all waited over <<< "$(awk '
-    /^chain .* compositor +frame: handed to the window/ { ready = $2 }
-    /^chain .* window +takes the frame/ { ready = 0; drawn = 1 }
-    /^chain .* loop turn ends/ { waits = ready && ready < $2 - 1; drawn = 0; held = 0 }
-    /^chain .* the window draws first/ { if (++held > most) most = held; all++ }
-    /^chain .* loop turn begins/ { if (waits) { times++; if (!drawn && held < 2) over++ } waits = 0; held = 0 }
-    END { print most + 0, all + 0, times + 0, over + 0 }' "$log")"
-(( held <= 2 && all >= 30 )) || { cat "$log" >&2; fail "the page's loop waited for the window $held times in a row (of $all)"; }
-(( waited >= 5 && over == 0 )) || { cat "$log" >&2; fail "the page's loop turned over a frame the window had not drawn $over times (of $waited)"; }
-echo "ok   a frame goes into the window before the page's next turn ($waited waited at a turn's end), and holds it up twice at most ($all times)"
+# times a second: the window takes the compositor's frames on its own
+# thread, from the engine's frames thread, and WebCore's loop neither
+# hands them over nor waits for the window to have drawn: it turned many
+# times between two frames taken.)
+read -r handed taken turns <<< "$(awk '
+    /^chain .* compositor +frame: handed to the window/ { handed++ }
+    /^chain .* window +takes the frame$/ { taken++ }
+    /^chain .* loop turn begins/ { turns++ }
+    END { print handed + 0, taken + 0, turns + 0 }' "$log")"
+(( taken >= 30 && turns > taken )) || { cat "$log" >&2; fail "the window took $taken of the compositor's $handed frames (the page's loop turned $turns times)"; }
+! grep -q "the window draws first" "$log" || { cat "$log" >&2; fail "the page's loop still waits for the window to draw"; }
+echo "ok   the window takes the compositor's frames on its own thread ($taken new ones of $handed handed over; the page's loop turned $turns times and waited for none)"
 # 23c: an animation nobody can see rests (its frames change no pixel:
 # ten a second after a second and a half), and runs again while somebody
 # waits: a click.
@@ -1098,13 +1098,13 @@ else
         log=$work/voyager.log
         if [[ ${MLX_COMPOSITING:-} == card ]]; then
             grep -q "card canvas is off" "$log" && { cat "$log" >&2; fail "the card canvas went off with the tabs"; }
-            idle=$(awk '/^voyager: tab 2 opened/ { exit } /^card frame composed: .* of the card.s held/ { for (i = 3; i < NF; i++) if ($i == "MB") t = $(i - 3) } END { print t }' "$log")
+            idle=$(awk '/^voyager: tab 1048576 opened/ { exit } /^card frame composed: .* of the card.s held/ { for (i = 3; i < NF; i++) if ($i == "MB") t = $(i - 3) } END { print t }' "$log")
             most=$(awk '/^card frame composed: .* of the card.s held/ { for (i = 3; i < NF; i++) if ($i == "MB" && $(i - 3) + 0 > m) m = $(i - 3) + 0 } END { print m + 0 }' "$log")
             last=$(awk '/^card frame composed: .* of the card.s held/ { for (i = 3; i < NF; i++) if ($i == "MB") t = $(i - 3) } END { print t }' "$log")
             [[ -n "$idle" && -n "$last" ]] && (( most > idle && last <= idle )) || { cat "$log" >&2; fail "the card's memory did not come back to one tab's after its others closed (${idle:-none} MB with one tab, $most with four, ${last:-none} after)"; }
             echo "ok   tabs of layers opened and closed (the first among them): the card's memory $idle MB, $most, then $last again"
         else
-            idle=$(awk '/^voyager: tab 2 opened/ { exit } /^voyager: compositor paints .* textures / { for (i = 1; i < NF; i++) if ($i == "textures") t = $(i + 1) } END { print t }' "$log")
+            idle=$(awk '/^voyager: tab 1048576 opened/ { exit } /^voyager: compositor paints .* textures / { for (i = 1; i < NF; i++) if ($i == "textures") t = $(i + 1) } END { print t }' "$log")
             most=$(grep -o " textures [0-9]*" "$log" | awk '$2 > m { m = $2 } END { print m + 0 }')
             last=$(grep -o " textures [0-9]*" "$log" | tail -1 | awk '{ print $2 }')
             [[ -n "$idle" && -n "$last" ]] && (( most > idle && last <= idle )) || { cat "$log" >&2; fail "the textures did not come back to one tab's after its others closed (${idle:-none} with one tab, $most with four, ${last:-none} after)"; }
@@ -1496,3 +1496,67 @@ wanted="browser-facts platform=Linux_x86_64 vendor=AppleComputerInc userAgentDat
 [[ "$told" == "$wanted" ]] || { cat "$log" >&2; fail "a page is told \"$told\", not \"$wanted\""; }
 echo "ok   a page is told a desktop browser: no touch, visualViewport, sendBeacon, permissions, H.264 through a media source, WebP; a picture with loading=lazy far below is not fetched"
 echo "check_voyager.sh: all checks passed"
+# 30: the window has a thread of its own (voyager.mlx on a Safe Thread, the
+# pilot and WebCore on the first: projects/voyager/README.md "Threads"). A
+# page whose script computes for six seconds (hang.html, a key starts it)
+# holds nothing of the window: the compositor's frames are shown (the
+# square moves between two pictures), the sidebar folds, a tab opens and
+# its address field takes what is typed, and the window says that the page
+# does not answer, all before the script is done.
+line_of() { grep -n "$2" "$1" | to_end head -1 | cut -d: -f1; }
+write_runner "$work/voyager-hang" hang.html
+{
+    echo "wait 8000"
+    echo "pointer $(( page_x0 + 300 )) $(( page_y0 + 400 ))"
+    echo "press 272"; echo "release 272"; echo "wait 500"
+    echo "down 30"; echo "up 30"; echo "wait 1500"
+    echo "shot $work/hang-a.ppm"
+    echo "wait 700"
+    echo "shot $work/hang-b.ppm"
+    ctrl 42 48
+    echo "shot $work/hang-folded.ppm"
+    ctrl 20
+    echo "type hello"
+    echo "wait 400"
+    echo "shot $work/hang-tab.ppm"
+    echo "wait 6000"
+    echo "close"
+} > "$work/hang.script"
+run_scenario hang "$work/hang.script" "$work/voyager-hang"
+log=$work/voyager.log
+begins=$(line_of "$log" "^voyager: title hang:begins$")
+done_at=$(line_of "$log" "^voyager: tab 1 title hang:done$")
+[[ -n "$begins" && -n "$done_at" ]] || { cat "$log" >&2; fail "hang.html did not compute for its six seconds (no title hang:begins, or none hang:done)"; }
+between() { local at; at=$(line_of "$log" "$1"); [[ -n "$at" && "$at" -gt "$begins" && "$at" -lt "$done_at" ]]; }
+read -r hang_a _ <<< "$(box_of "$work/hang-a.ppm" 3366cc)"
+read -r hang_b _ <<< "$(box_of "$work/hang-b.ppm" 3366cc)"
+[[ -n "${hang_a:-}" && -n "${hang_b:-}" && "$hang_a" -ne "$hang_b" ]] || { cat "$log" >&2; fail "the compositor's frames were not shown while the page's script ran (the square at ${hang_a:-?} and, 0.7 s later, at ${hang_b:-?})"; }
+between "^voyager: sidebar width 48$" || { cat "$log" >&2; fail "the sidebar did not fold while the page's script ran"; }
+between "^voyager: tab 1048576 opened$" || { cat "$log" >&2; fail "Ctrl+T did not open a tab while the page's script ran"; }
+between "^voyager: address focused, 5 bytes" || { cat "$log" >&2; fail "the address field did not take what was typed while the page's script ran"; }
+between "^voyager: the page does not answer$" || { cat "$log" >&2; fail "the window did not say that the page does not answer"; }
+[[ -z "$(box_of "$work/hang-tab.ppm" 3366cc)" ]] || fail "the new tab was not shown while the page's script ran (the busy page's square is still seen)"
+grep -q "^voyager: the page answers again$" "$log" || { cat "$log" >&2; fail "the window did not say that the page answers again"; }
+grep -q "^voyager: engine made tab 1048576$" "$log" || { cat "$log" >&2; fail "the tab opened meanwhile did not reach the engine once the script was done"; }
+echo "ok   while a page's script computes for six seconds the window answers: the compositor's frames are shown (the square from $hang_a to $hang_b), the sidebar folds, Ctrl+T opens a tab, its address takes the keys; the page is said not to answer, and the commands reach it afterwards"
+# 30b: the window closed over a script that never ends (hang.html?forever;
+# the nested compositor ends, and the window's connection with it): the
+# script is asked to end after a second, the process ends without the page
+# after four. Six seconds after the close no Voyager is left.
+write_runner "$work/voyager-forever" "file://$repo_root/projects/voyager/tests/hang.html?forever"
+{
+    echo "wait 8000"
+    echo "pointer $(( page_x0 + 300 )) $(( page_y0 + 400 ))"
+    echo "press 272"; echo "release 272"; echo "wait 500"
+    echo "down 30"; echo "up 30"; echo "wait 2000"
+    echo "close"
+} > "$work/forever.script"
+run_scenario forever "$work/forever.script" "$work/voyager-forever"
+log=$work/voyager.log
+grep -q "^voyager: title hang:begins$" "$log" || { cat "$log" >&2; fail "hang.html?forever did not begin its loop"; }
+sleep 6
+left=$(pgrep -f "tests/hang.html?forever" | tr '\n' ' ')
+[[ -z "$left" ]] || { cat "$log" >&2; kill -KILL $left 2> /dev/null; fail "Voyager is still there six seconds after its window closed over a script that never ends"; }
+grep -q "^voyager: the page does not end; its script is asked to$" "$log" || { cat "$log" >&2; fail "the window closed over a script that never ends did not ask it to end"; }
+if grep -q "^voyager: the page did not end; Voyager leaves it$" "$log"; then how="the process ended without the page"; else how="the script ended when asked"; fi
+echo "ok   the window closed over a script that never ends: no Voyager is left six seconds later ($how)"

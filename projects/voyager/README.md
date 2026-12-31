@@ -79,6 +79,58 @@ compositor thread (PORT.md, M8): the wheel moves the page's layers without
 painting it again on the main thread, and the animation above turns at
 the display's rate (the tour shows both).
 
+## Threads
+
+The window has a thread of its own. What a page does (a script that
+computes, a long layout, a picture decoded) is done on the process's
+first thread, where WebCore has always run; the window, with everything
+of Voyager's the user sees but the pages, runs on a second one and
+waits for the first for nothing. While a page is busy the toolbar, the
+sidebar, the tabs, the address field, the downloads' popover and the
+window's size and close button answer as ever, a new tab is there at
+once (empty until the engine has heard of it), and the frames the
+compositor's thread makes without the main one (CSS animations of
+`transform` and `opacity`, a video's pictures, scrolling that is under
+way) are shown. What the user asks of the page meanwhile (a click, a
+key, an address) waits in its order and happens when the page is back;
+of a run of pointer motions or window sizes that waited, the last
+counts.
+
+- `pilot.mlx`: the first thread. It starts the window on a Safe Thread
+  (std.thread, in a scope: the compiler refuses a variable the two would
+  both reach, MLX-E7008), takes the window's commands, calls the engine
+  for each, turns WebCore's loop and says what changed of the tabs.
+- `voyager.mlx`: the window's thread (std.ui.host's `runBeside`). It
+  calls nothing of the engine's.
+- `link.mlx`: what passes between them, all of it std.sync: commands
+  and news (channels of plain messages, their texts as frozen bytes in
+  channels beside them), the frame the window wants and what it got,
+  the wheel, a few atomic words, and a wake for each side
+  (std.task.wake: an event counter on Linux, a native stream on brixOS).
+- `engine.cpp` has two threads of WebKit's own beside the first: one
+  copies the shown tab's newest composited frame into the window's
+  buffer whenever the window draws, one takes the wheel.
+  ([`projects/webkit/PORT.md`](../webkit/PORT.md), "Voyager's threads".)
+
+A page that does not take the window's commands for a second is said
+not to answer: the window's title gets "(does not answer)" until it
+does. Closing the window always ends Voyager: the page's script is
+asked to end after a second, and after four the process ends without
+it.
+
+Not yet: the wheel over a page whose script computes scrolls when the
+script is done (the wheel's steps have their own way past the commands
+to the engine, but are still taken there by the main thread); a page
+that asks with `confirm`, `prompt` or before it is left still asks on
+the main thread; with `--no-compositing` (no compositor thread) the
+window waits for the page as before. A tab the window opens has an id
+of the window's own in the trace (1048576 and up).
+
+`tools/check_voyager_threads.sh` (the compiler's thread report: nothing
+shared, Linux and brixOS; a copy with a shared word is refused) and
+`tools/check_voyager.sh`, part 30 (hang.html: a script of six seconds,
+and one that never ends under a window that is closed).
+
 ## The address field
 
 <table>

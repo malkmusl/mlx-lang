@@ -179,12 +179,15 @@ mlx-cc compiles both as released now:
   repaints, an editor client that lets text be edited, the keys' editing
   commands and WPE's key identifiers, by which WebCore's EventHandler
   scrolls a line on Down and moves the focus on Tab) and calls
-  libvoyager.so (voyager.mlx), a std.ui.host window on the compositor
-  drawn into wl_shm buffers: each frame the engine paints the view into
-  the buffer's pixels; the pointer, the wheel, keys with
-  their text, the window's size and a 15 ms tick (WTF's RunLoop cycle and
-  the page's rendering update) go to the engine; Ctrl+C and Ctrl+V go
-  through the compositor's clipboard. tools/check_voyager.sh runs it
+  libvoyager.so: the pilot (pilot.mlx), which turns WTF's RunLoop on the
+  process's first thread and starts the window (voyager.mlx) on a Safe
+  Thread of its own, a std.ui.host window on the compositor drawn into
+  wl_shm buffers ("Voyager's threads" below; at first the window's loop
+  was the first thread's, and a page's script held the window). Each
+  frame the engine's frames thread copies the shown tab's composited
+  frame into the buffer's pixels; the pointer, keys with their text and
+  the window's size go to the engine as commands, the wheel to its input
+  thread; Ctrl+C and Ctrl+V go through the compositor's clipboard. tools/check_voyager.sh runs it
   under tools/wayland-test-host: the page shows, the wheel scrolls it, a
   click focuses a text field and keys type into it, a word copied and
   pasted, a link followed to another file: page, and the screenshot shows
@@ -816,6 +819,60 @@ bundle, so that one bundle is compiled again and no other (a source in
 webcore-mlx-skipped.txt moves every later source of its directory into
 another bundle). The entry goes when mlx-cc is corrected.
 
+## Voyager's threads
+
+Voyager's window does not wait for a page (projects/voyager/README.md,
+"Threads", has the user's side and the checks). Four kinds of thread
+meet in the process:
+
+- the **first thread**: WebCore, and around it the pilot
+  (projects/voyager/pilot.mlx, `voyager_run`): it waits on a wake
+  (std.task.wake) for 15 ms at most, takes the window's commands from a
+  channel in their order (of a run of pointer motions or sizes the last),
+  calls the engine's table for each (engine.cpp's `VoyagerEngine`: the
+  only caller, the only thread), turns the loop once (`cycle`:
+  `RunLoop::cycle`) and tells the window what changed of the tabs. WTF's
+  wake-up of the main run loop (a task dispatched from another thread)
+  raises the pilot's wake through libvoyager.so (`voyager_wake_engine`),
+  once until the loop has turned;
+- the **window's thread**: a Safe Thread (std.thread, in the scope of
+  `pilot.run`) that runs std.ui's loop (`host.runBeside`) and
+  voyager.mlx. It calls no C and no C++ (a Safe Thread has no thread
+  block of the C library's): commands, news, the frames wanted and the
+  wheel pass through projects/voyager/link.mlx (std.sync's channels,
+  atomic words, two wakes);
+- the engine's **frames thread** (WTF's, "Voyager frames"): it waits in
+  libvoyager.so (`voyager_frame_next`) for the window to want a frame in
+  one of its buffers, takes it from the tab's compositor
+  (`MlxLayerTreeHost::takeFrame`, or `fetchFrame` on the card's path,
+  neither of which needs the main thread) and answers what changed
+  (`voyager_frame_done`). It knows what the window's pixels were last
+  given, fills the ground while a tab has no frame or is gone, and
+  reaches a tab's compositor through the tab's door (engine.cpp's
+  `Door`: the main thread shuts it, and waits for whoever is inside,
+  before it lets a compositor go). With `--no-compositing` there is no
+  compositor: the view is painted on the main thread, which this thread
+  waits for, and the window with it;
+- the engine's **input thread** (WTF's, "Voyager input"): the window's
+  wheel steps, which must not wait behind the commands
+  (`voyager_input_next`). For now it hands each step to the main thread
+  (`takeWheels`, before the loop's turn and before a press of the
+  pointer), where `MlxLayerTreeHost::handleWheelEvent` takes it: a wheel
+  over a page whose script computes scrolls when the script is done. The
+  entry of the scrolling thread that needs no main thread goes in here.
+  It also ends a script when the window was closed over one that does
+  not return (`VM::notifyNeedTermination`), and the process when that
+  did not help.
+
+The compositors' threads tell the window of a frame through
+`voyager_frame_ready` (a word and the window's wake). The link is never
+given back: those threads call libvoyager.so until the process ends.
+tools/check_voyager_threads.sh holds the compiler's thread report of
+libvoyager.so's module at no shared variable, for Linux and brixOS, and
+the window's module to calling nothing of the engine's;
+tools/check_voyager.sh, part 30, holds a script of six seconds beside a
+window that answers.
+
 ## The shape of the port
 
 ### The base: JSCOnly, grown to WebCore
@@ -1364,22 +1421,20 @@ What WebKit has for compositing, and what the port takes:
   every other one at 120 (`relevantForUpdateFrequency`): any other would
   use up the page's request, or the count of ticks nobody asked for after
   which the clock stops, without an update of it, and the page would stand
-  still for good. Voyager shows a frame before it turns WebCore's loop
-  again (`showFrameFirst` in engine.cpp, at the window's wake and at its
-  clock, which is due right after a turn longer than its interval), since
-  the next update now sits in that loop when a frame becomes ready, and its
-  frame would replace this one unseen. The loop waits twice at most between
-  two turns: the window draws only when the desktop has asked for its next
-  frame, and learns of that when it reads what came during the last turn,
-  after its first chance to draw; and once a frame was drawn the turn is
-  due, however fast frames come. A frame the desktop has not asked for by
-  then does not hold up the page: the next takes its place. Where the card
-  copies the frame for the window (`fetchFrame`, above) the two meet: the
-  window's draw, which the loop waited for, asks for the copy and paints
-  nothing yet, the frame is no longer a new one once the card has the copy
-  (`startFetch`; the time line's "window takes the frame (fetched...)"), so
-  the loop's next wake turns it and the page's next update runs beside the
-  card; the draw that finds the frame there comes with the fetch's end.
+  still for good. Voyager's window takes each frame on
+  its own thread ("Voyager's threads" below): the engine's frames thread
+  copies the compositor's newest frame into the window's buffer when the
+  window draws, and WebCore's loop neither hands a frame over nor waits
+  for the window to have drawn (until the window had its thread the loop
+  waited for the window's draw before its next turn, `showFrameFirst`,
+  so that the next update's frame did not replace this one unseen; now a
+  frame the window has not taken when the next is ready is replaced, as
+  on any display slower than its frames). Where the card copies the frame
+  for the window (`fetchFrame`, above), the frames thread asks for the
+  copy, waits for it there (the frame-ready callback wakes it; a second
+  at most) and then takes the frame, which is no second presenting of it
+  (`startFetch`; the time line's "window takes the frame (fetched...)"):
+  the window waits for that thread alone, and no loop stands still.
   Resize, a
   hidden page, a compositor changed (CPU and card), forced dark mode,
   video, WebGL and canvas layers go through the same take as before: their
