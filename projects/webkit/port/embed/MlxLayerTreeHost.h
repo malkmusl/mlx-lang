@@ -53,6 +53,7 @@
 #include "IntRect.h"
 #include "IntSize.h"
 #include "PlatformWheelEvent.h"
+#include "ScrollingNodeID.h"
 #include "port/embed/MlxCardCanvas.h"
 #include <array>
 #include <atomic>
@@ -90,6 +91,8 @@ class ScrollableArea;
 class ScrollingCoordinator;
 class ScrollingTree;
 class Settings;
+class ThreadedScrollingTree;
+enum class WheelEventProcessingSteps : uint8_t;
 class SkiaPaintingEngine;
 
 class MlxDisplayLinkObserver;
@@ -143,6 +146,8 @@ public:
     // (The page's asynchronous scrolling: WebCore's threaded coordinator
     // and tree, as WPE's; the host finds the tree on its page.)
     static RefPtr<ScrollingCoordinator> createScrollingCoordinator(Page&);
+    // (For it: the scrolling thread animates a scroll of the page's.)
+    static void scrollAnimationBegins(Page&);
     // (A composited scrolled area's scrollbars drawn by the scrolling
     // thread; ChromeClient::ensureScrollbarsController.)
     static void ensureScrollbarsController(Page&, ScrollableArea&);
@@ -164,8 +169,22 @@ public:
     // frame asked for.
     void updateRendering();
 
-    // Threaded: CALLBACK runs on the compositor thread after each frame.
+    // Threaded: CALLBACK runs after each frame, on the compositor's thread
+    // or the one that waits for the card, and with no lock of the host's
+    // that anybody else waits for: it must not call the host. Set from any
+    // thread; when this returns, the callback there was before is not
+    // running and will not be called again.
     void setFrameReadyCallback(Function<void()>&&);
+
+    // The frame's way into the window. These may be called from ANY
+    // thread, one call at a time among them (m_takeLock sees to that), and
+    // beside wheelFromAnyThread and everything the main thread does with
+    // the host but its destruction: none of them waits for the main thread.
+    // (The lock is the main thread's too while the page changes its
+    // compositor, leaveCompositor to the end of startCompositor: a frame
+    // is taken from the one before, or from the next, not from the
+    // middle. The compositor's thread never takes it.)
+    //
     // The last frame copied into PIXELS (WIDTH x HEIGHT, STRIDE words a
     // row; what the frame does not cover is cleared), DAMAGE the
     // rectangles that changed since the last take (all of it after a
@@ -174,9 +193,15 @@ public:
     // into others that frames were taken into: a window's buffers in turn.
     // Only what these lack of the last frame is copied.)
     bool takeFrame(uint32_t* pixels, int width, int height, int stride, Vector<IntRect>& damage, bool intact = false);
+    // The same for a thread that may wait for the card (a window's own
+    // frame thread, not a loop that has to turn): where the card copies
+    // the frame (fetchFrame), its copy is waited for here, with no lock of
+    // the host's held, and then taken; a frame is presented once, not
+    // fetched and presented.
+    bool takeFrameFromAnyThread(uint32_t* pixels, int width, int height, int stride, Vector<IntRect>& damage, bool intact = false);
     // Whether takeFrame's frame is copied into the pixels by the GPU (the
     // pixels then memory the GPU can import: a wl_shm pool's).
-    bool presentsDirectly() const { return m_presentsDirectly; }
+    bool presentsDirectly() const;
     // Whether a frame was composed since the last take.
     bool hasNewFrame() const { return m_newFrame.load(); }
     // The last frame wanted in PIXELS, one of the window's buffers, which
@@ -195,8 +220,56 @@ public:
     // composite() shows their next state).
     bool hasRunningAnimations() const { return m_animationsRunning.load(); }
 
-    // A wheel event: to the scrolling thread first.
+    // A wheel event: to the scrolling thread first. (The main thread; the
+    // page's scrolling tree is made here when there is none yet.)
     void handleWheelEvent(LocalFrame&, const PlatformWheelEvent&);
+    // The same from any thread, and never waiting for the main thread: the
+    // scrolling thread moves the layers and the compositor composes them
+    // while the page computes. The page's listeners hear of the step
+    // afterwards; one that may prevent it is asked first, for 50 ms at most
+    // (MlxLayerTreeHost.cpp, "Wheel events"). Before the page has a
+    // scrolling tree the step goes to the main thread and scrolls when that
+    // comes to it.
+    void wheelFromAnyThread(const PlatformWheelEvent&);
+    // What the scrolling thread scrolled is the page's now (its scroll
+    // position, its hit tests), not at its next update: before a click is
+    // given to a page that was scrolled a moment ago. (The main thread.)
+    void takeOverScrolls();
+    // The scrolling thread is done with what it was given before this call.
+    // It waits for the main thread nowhere without an end of its own; it is
+    // waited for no longer than 50 ms all the same. (Any other thread.)
+    static void waitForScrollingThread();
+    // How many steps wheelFromAnyThread was given that are not done with:
+    // the scrolling thread has them, or the main thread is to do or to
+    // answer them, by its loop's next turns. (Any thread.)
+    unsigned wheelsUnderway() const { return m_wheelsUnderway; }
+    // Whether wheelFromAnyThread(EVENT) would scroll without asking the
+    // page. (Any thread.)
+    bool scrollsWithoutPage(const PlatformWheelEvent&);
+    // Where the page and every box in it are scrolled to, the steps
+    // wheelFromAnyThread was given before this call taken; FUNCTION called
+    // with the page as it was scrolled then, whatever was scrolled since
+    // (what the user pressed is pressed on what was seen), which is so again
+    // after it. (Any thread but the scrolling thread, and with
+    // waitForScrollingThread's wait; the main thread.)
+    struct ScrolledTo {
+        ScrollingNodeID node;
+        FloatPoint position;
+        std::optional<FloatPoint> viewport;
+    };
+    Vector<ScrolledTo> scrolledFromAnyThread();
+    void asScrolled(const Vector<ScrolledTo>&, NOESCAPE const Function<void()>&);
+    // The wheel's steps counted, any thread: all that came, those the
+    // scrolling thread scrolled without the main thread, and the frames
+    // composed for layers that the scrolling thread moved.
+    struct WheelCounts {
+        uint64_t steps { 0 };
+        uint64_t scrolledAtOnce { 0 };
+        uint64_t askedOfPage { 0 };
+        uint64_t letPassByDeadline { 0 };
+        uint64_t framesForScrolls { 0 };
+    };
+    WheelCounts wheelCounts() const;
 
     // Counts: the layers' contents recorded on the main thread (paints),
     // frames composed, and what the frames of the last second were (the
@@ -291,10 +364,14 @@ public:
     bool displayLinkFired(MonotonicTime);
 
 private:
-    bool presentFrame(uint32_t* pixels, int width, int height, int stride, Vector<IntRect>& damage, bool intact);
+    bool takeFrameLocked(uint32_t* pixels, int width, int height, int stride, Vector<IntRect>& damage, bool intact) WTF_REQUIRES_LOCK(m_takeLock);
+    bool fetchFrameLocked(uint32_t* pixels, int width, int height, int stride, bool waitsForQuickCard) WTF_REQUIRES_LOCK(m_takeLock);
+    bool fetchingLocked() const WTF_REQUIRES_LOCK(m_takeLock);
+    void sayFrameReady();
+    bool presentFrame(uint32_t* pixels, int width, int height, int stride, Vector<IntRect>& damage, bool intact) WTF_REQUIRES_LOCK(m_takeLock);
     struct Fetch;
     void startFetch(Ref<Fetch>&&);
-    bool takeFetched(uint32_t* pixels, const IntSize&, int stride, Vector<IntRect>& damage, bool intact);
+    bool takeFetched(uint32_t* pixels, const IntSize&, int stride, Vector<IntRect>& damage, bool intact) WTF_REQUIRES_LOCK(m_takeLock);
     bool frameWaitsForCardLocked() WTF_REQUIRES_LOCK(m_stateLock);
 
     // GraphicsLayerFactory
@@ -386,8 +463,14 @@ private:
     static HashSet<MlxLayerTreeHost*>& allHosts();
     static void forEachHost(void (MlxLayerTreeHost::*)());
     void didTakeRenderingUpdate();
-    bool wheelFollowsOneLetPass();
-    void wheelAnswered(bool prevented);
+    void wheelOnThread(Ref<ThreadedScrollingTree>&&, const PlatformWheelEvent&, MonotonicTime);
+    void wheelToMainThread(const PlatformWheelEvent&, OptionSet<WheelEventProcessingSteps>);
+    void wheelToMainThreadLocked(const PlatformWheelEvent&, OptionSet<WheelEventProcessingSteps>) WTF_REQUIRES_LOCK(m_stateLock);
+    void wheelAskedOfPage(uint64_t question, const PlatformWheelEvent&, OptionSet<WheelEventProcessingSteps>);
+    void wheelDeadline(uint64_t question);
+    void scrollOnThread(ThreadedScrollingTree&, const PlatformWheelEvent&, OptionSet<WheelEventProcessingSteps>);
+    void didScrollOnThread(ThreadedScrollingTree&);
+    void startTestWheel();
     void didCompositeRenderingUpdate();
     void beginNextUpdatesFrameLocked() WTF_REQUIRES_LOCK(m_stateLock);
     bool updateWaitsForPace();
@@ -448,15 +531,15 @@ private:
     bool m_isWaitingForRenderer { false };
     bool m_scheduledWhileWaitingForRenderer { false };
     bool m_isUpdatingRendering { false };
+    // (The same for the scrolling thread: when the update that runs began,
+    // the monotonic clock's seconds; 0 while none runs.)
+    std::atomic<double> m_mainUpdatesSince { 0 };
     bool m_pendingResize { false };
     // (When the update that runs was wanted: when it began, or when it was
     // due while the compositor still showed the one before.)
     MonotonicTime m_updateWanted;
-    // A wheel's sequence of steps (main thread): when the last step came
-    // that the page could prevent, and what the page did with the first.
+    // (WheelSequence and the sequence's state: below, under m_stateLock.)
     enum class WheelSequence : uint8_t { Asked, LetPass, Prevented };
-    MonotonicTime m_wheelBefore;
-    WheelSequence m_wheelSequence { WheelSequence::Asked };
     // The updates' pace (updateWaitsForPace): the one that waits, when the
     // last began, and how long after the last frame that changed a pixel
     // the page's updates rest.
@@ -489,7 +572,66 @@ private:
     // (When the last frame that changed a pixel ended.)
     MonotonicTime m_lastFrameSeen WTF_GUARDED_BY_LOCK(m_stateLock);
     RefPtr<ScrollingTree> m_scrollingTree WTF_GUARDED_BY_LOCK(m_stateLock);
-    Function<void()> m_frameReady;
+    // A wheel's sequence of steps (any thread: wheelFromAnyThread, the
+    // scrolling thread's deadline, the main thread's answer): when the last
+    // step came, what the page did with the first that it could prevent,
+    // and the question that is out: its number (0: none), whether the main
+    // thread has come to it, its step, and the steps that came since and
+    // wait for the answer.
+    MonotonicTime m_wheelBefore WTF_GUARDED_BY_LOCK(m_stateLock);
+    WheelSequence m_wheelSequence WTF_GUARDED_BY_LOCK(m_stateLock) { WheelSequence::Asked };
+    uint64_t m_wheelQuestion WTF_GUARDED_BY_LOCK(m_stateLock) { 0 };
+    uint64_t m_wheelQuestions WTF_GUARDED_BY_LOCK(m_stateLock) { 0 };
+    bool m_wheelQuestionAtMain WTF_GUARDED_BY_LOCK(m_stateLock) { false };
+    // (The questions decided without the page that the main thread has not
+    // come to: it does not answer.)
+    unsigned m_wheelsUnheard WTF_GUARDED_BY_LOCK(m_stateLock) { 0 };
+    // (The last answer was that the sequence is the page's: the next one is
+    // waited for however long it takes.)
+    bool m_wheelWasThePages WTF_GUARDED_BY_LOCK(m_stateLock) { false };
+    std::optional<PlatformWheelEvent> m_wheelAsked WTF_GUARDED_BY_LOCK(m_stateLock);
+    Vector<PlatformWheelEvent> m_wheelHeld WTF_GUARDED_BY_LOCK(m_stateLock);
+    // The steps on their way to the main thread, one task there for all that
+    // come until it begins (wheelToMainThread); none once it has begun, or
+    // when another question went out after it.
+    struct WheelForPage;
+    RefPtr<WheelForPage> m_wheelForPage WTF_GUARDED_BY_LOCK(m_stateLock);
+    // The page's layers, and the scrolling tree's nodes with them, are being
+    // made anew (changeCompositor): the wheel's steps wait for the main
+    // thread, whose they are then.
+    std::atomic<bool> m_treeChanges { false };
+    // The scrolling thread scrolled since the frame clock's last tick: the
+    // tree is ticked (its positions applied where the main thread is late).
+    bool m_treeMoved WTF_GUARDED_BY_LOCK(m_stateLock) { false };
+    // When the last frame was begun at once for layers that the scrolling
+    // thread moved: one a tick, the rest at the tick.
+    MonotonicTime m_scrollFrameBegan WTF_GUARDED_BY_LOCK(m_stateLock);
+    // (The page has an element that only the main thread scrolls right:
+    // said once.)
+    std::atomic<bool> m_saidSynchronousScrolling { false };
+    // When the scrolling thread asked the main thread of such a page
+    // whether it is there (seconds; 0: answered), and whether it said that
+    // it is not.
+    std::atomic<double> m_mainAskedSince { 0 };
+    std::atomic<bool> m_saidSilent { false };
+    // While the scrolling thread applies the positions of a scroll of its
+    // own (didScrollOnThread): requestComposition begins that frame at once.
+    std::atomic<bool> m_ownScroll { false };
+    std::atomic<uint64_t> m_wheelSteps { 0 };
+    std::atomic<unsigned> m_wheelsUnderway { 0 };
+    std::atomic<uint64_t> m_wheelsScrolledAtOnce { 0 };
+    std::atomic<uint64_t> m_wheelsAsked { 0 };
+    std::atomic<uint64_t> m_wheelsLetPassByDeadline { 0 };
+    std::atomic<uint64_t> m_framesForScrolls { 0 };
+    Lock m_frameReadyLock;
+    Function<void()> m_frameReady WTF_GUARDED_BY_LOCK(m_frameReadyLock);
+    // The frame's way into the window, one taker at a time, and not while
+    // the page changes its compositor (above: takeFrame). Order: m_takeLock,
+    // then m_stateLock, then m_frameLock; who holds it may wait for the
+    // compositor's thread (presentFrame), which therefore never takes it.
+    // Under it: m_fetch, m_fetchesTook, and for those who are not the
+    // compositor's thread m_presentsDirectly, m_fetches, m_compositorQueue.
+    mutable Lock m_takeLock;
     std::atomic<bool> m_animationsRunning { false };
     std::unique_ptr<GPUCompositor> m_gpu;
     // (Not on the GPU: the card's compute kernels, MlxCardCanvas.h; null

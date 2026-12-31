@@ -326,6 +326,12 @@ private:
     // The clock: the media time at m_clockSince; it stands while it does
     // not run, and at clockLimit().
     MediaTime m_clockBase WTF_GUARDED_BY_LOCK(m_lock) { MediaTime::zeroTime() };
+    // The time last sought: currentTime() says no earlier one while the
+    // clock runs forward from there. (The sound that starts the clock anew
+    // begins at a sample's time, which may lie a few milliseconds before
+    // it: a page that reads the time right after `seeked` would see it
+    // step back.)
+    MediaTime m_soughtTime WTF_GUARDED_BY_LOCK(m_lock) { MediaTime::invalidTime() };
     MonotonicTime m_clockSince WTF_GUARDED_BY_LOCK(m_lock);
     bool m_clockRunning WTF_GUARDED_BY_LOCK(m_lock) { false };
     // play() was called: the next sound starts the clock anew (the

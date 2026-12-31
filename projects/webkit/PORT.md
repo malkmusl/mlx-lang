@@ -185,12 +185,15 @@ mlx-cc compiles both as released now:
   repaints, an editor client that lets text be edited, the keys' editing
   commands and WPE's key identifiers, by which WebCore's EventHandler
   scrolls a line on Down and moves the focus on Tab) and calls
-  libvoyager.so (voyager.mlx), a std.ui.host window on the compositor
-  drawn into wl_shm buffers: each frame the engine paints the view into
-  the buffer's pixels; the pointer, the wheel, keys with
-  their text, the window's size and a 15 ms tick (WTF's RunLoop cycle and
-  the page's rendering update) go to the engine; Ctrl+C and Ctrl+V go
-  through the compositor's clipboard. tools/check_voyager.sh runs it
+  libvoyager.so: the pilot (pilot.mlx), which turns WTF's RunLoop on the
+  process's first thread and starts the window (voyager.mlx) on a Safe
+  Thread of its own, a std.ui.host window on the compositor drawn into
+  wl_shm buffers ("Voyager's threads" below; at first the window's loop
+  was the first thread's, and a page's script held the window). Each
+  frame the engine's frames thread copies the shown tab's composited
+  frame into the buffer's pixels; the pointer, keys with their text and
+  the window's size go to the engine as commands, the wheel to its input
+  thread; Ctrl+C and Ctrl+V go through the compositor's clipboard. tools/check_voyager.sh runs it
   under tools/wayland-test-host: the page shows, the wheel scrolls it, a
   click focuses a text field and keys type into it, a word copied and
   pasted, a link followed to another file: page, and the screenshot shows
@@ -822,6 +825,164 @@ bundle, so that one bundle is compiled again and no other (a source in
 webcore-mlx-skipped.txt moves every later source of its directory into
 another bundle). The entry goes when mlx-cc is corrected.
 
+## Voyager's threads
+
+Voyager's window does not wait for a page (projects/voyager/README.md,
+"Threads", has the user's side and the checks). Four kinds of thread
+meet in the process:
+
+- the **first thread**: WebCore, and around it the pilot
+  (projects/voyager/pilot.mlx, `voyager_run`): it waits on a wake
+  (std.task.wake) for 15 ms at most, takes the window's commands from a
+  channel in their order (of a run of pointer motions or sizes the last),
+  calls the engine's table for each (engine.cpp's `VoyagerEngine`: the
+  only caller, the only thread), turns the loop once (`cycle`:
+  `RunLoop::cycle`) and tells the window what changed of the tabs. WTF's
+  wake-up of the main run loop (a task dispatched from another thread)
+  raises the pilot's wake through libvoyager.so (`voyager_wake_engine`),
+  once until the loop has turned;
+- the **window's thread**: a Safe Thread (std.thread, in the scope of
+  `pilot.run`) that runs std.ui's loop (`host.runBeside`) and
+  voyager.mlx. It calls no C and no C++ (a Safe Thread has no thread
+  block of the C library's): commands, news, the frames wanted and the
+  wheel pass through projects/voyager/link.mlx (std.sync's channels,
+  atomic words, two wakes);
+- the engine's **frames thread** (WTF's, "Voyager frames"): it waits in
+  libvoyager.so (`voyager_frame_next`) for the window to want a frame in
+  one of its buffers, takes it from the tab's compositor
+  (`MlxLayerTreeHost::takeFrameFromAnyThread`, on the card's path with
+  the copy the card makes for it; neither needs the main thread) and
+  answers what changed
+  (`voyager_frame_done`). It knows what the window's pixels were last
+  given, fills the ground while a tab has no frame or is gone, and
+  reaches a tab's compositor through the tab's door (engine.cpp's
+  `Door`: the main thread shuts it, and waits for whoever is inside,
+  before it lets a compositor go). With `--no-compositing` there is no
+  compositor: the view is painted on the main thread, which this thread
+  waits for. The window's draw waits for the answer 1 s; one that comes
+  later (a graphics card that hangs, a page that computes with
+  `--no-compositing`) finds the window's loop turning: it is closed as
+  ever, but draws nothing and keeps the buffer until the answer is there
+  (voyager.mlx's `arrived` and `takeLate`, std.ui.host's `later`), then
+  draws all of it. Nor does this thread answer before the card has done
+  with the buffer, or write there itself. When the program ends it has 4
+  s; after them the process ends without it, status 70 (`engineDetach`);
+- the engine's **input thread** (WTF's, "Voyager input"): the window's
+  wheel steps, which must not wait behind the commands
+  (`voyager_input_next`). It gives each to the page's scrolling thread
+  through the tab's door (`MlxLayerTreeHost::wheelFromAnyThread`:
+  "Scrolling without the page" below), so a wheel over a page whose script
+  computes scrolls at once. Only what has no compositor to give it to
+  (`--no-compositing`, a tab the engine has not made yet) goes to the main
+  thread (`takeWheels`, before the loop's turn), and what must keep its
+  place behind a press, below.
+  It also ends a script when the window was closed over one that does
+  not return (`VM::notifyNeedTermination`; the exception it ends with,
+  `VM::ensureTerminationException`, is made when the threads start: a
+  VM without it takes the asking and runs on, and WebCore only makes it
+  for workers; `VM::forbidExecutionOnTermination`: nothing of the pages'
+  runs after it), and the process when that did not help.
+
+Two ways into the engine have no order between them: the commands (a
+press of the pointer, a key), which the main thread takes, and the wheel,
+which passes it. Yet a press must hit what the user saw. So the window
+counts the presses and releases it has sent into every step of the wheel,
+and says how many steps it has sent:
+
+- a press or key that comes to the main thread waits until the steps sent
+  before it are the page's (`settleWheels`: the input thread is done with
+  them, the scrolling thread too, what they still ask of the main thread is
+  done by turns of its loop, then `MlxLayerTreeHost::takeOverScrolls`); a
+  tenth of a second and six turns at most, what the page itself computes in
+  those turns not counted, and only where a step was sent;
+- a step sent after a press that the main thread has not come to scrolls at
+  once all the same, and where the page and every box in it were scrolled
+  to is noted before it (`scrollPastPresses`,
+  `MlxLayerTreeHost::scrolledFromAnyThread`). The press, when it is taken,
+  is taken with the page as it was then (`MlxLayerTreeHost::asScrolled`:
+  the main thread's positions alone, the layers stay), which is again where
+  the scrolling thread has it before anything else runs;
+- a step that is the main thread's to answer or to scroll (a listener that
+  may prevent, a list box) and was sent after such a press waits behind it
+  on the main thread (`waitsForPresses`), and so do the steps after it.
+
+The compositors' threads tell the window of a frame through
+`voyager_frame_ready` (a word and the window's wake). The link is never
+given back: those threads call libvoyager.so until the process ends.
+tools/check_voyager_threads.sh holds the compiler's thread report of
+libvoyager.so's module at no shared variable, for Linux and brixOS, and
+the window's module to calling nothing of the engine's;
+tools/check_voyager.sh, part 30, holds a script of six seconds beside a
+window that answers; tools/check_voyager_window.sh plays the threads
+hard (MLX_THREAD_CHECK=1).
+
+**What it came to.** Real wheel steps through the window (the test host's
+`roll 2560 240 16`, 30 pixels a step; YouTube 150 steps; a window of 3840
+by 1040 at 60 Hz), read by tools/scroll_seen.py: the engine before both
+lanes (one thread for window and page) and the joined one, three runs each
+in turns, four processors shared with other work (load 3 to 6). Pictures
+shown a second; then the median time from a step to its picture; the
+longest gap between two scrolled pictures, the median of the three runs:
+
+| page, composed on the processor | before | now |
+|---|---|---|
+| bild.de, recorded | 26; 67 ms; 117 ms | 57.5; 20 ms; 49 ms |
+| YouTube's results, recorded | 16; 109 ms; 159 ms | 54; 40 ms; 83 ms |
+| tests/long.html | 59; 22 ms; 34 ms | 59; 12 ms; 34 ms |
+| a script that computes 300 of 350 ms | 10; 188 ms; 321 ms | 59; 12 ms; 34 ms |
+
+YouTube's results are bound by the compositor: a full frame takes 16 to 18
+ms there, two thirds of the compositor thread's own time the filter behind
+the page's header, and nearly 3 ms of each frame are a wait for a processor. Sharing that blur among the
+painting threads painted the same pixels and was slower (44 to 53 pictures
+a second against 50 to 54, four turns).
+
+**The locks, in their order.** A thread that holds one takes only those to
+its right, or none:
+
+- the engine's (engine.cpp), each alone: `doorsLock` (the tab's door is
+  looked up), a door's `m_lock` (who is inside is counted; nobody holds it
+  while inside), `wheelsLock` (the steps and presses counted, the scrolled
+  places kept). None is held while a compositor, WebCore or libvoyager.so
+  is called; `settleWheels` waits on `wheelsLock`'s condition with an end;
+- a compositor's (MlxLayerTreeHost): `m_takeLock` (one taking of a frame,
+  or the change of the compositor), then `m_stateLock`, then `m_frameLock`.
+  The compositor's own thread never takes `m_takeLock`, so its holder may
+  wait for that thread (`dispatchSync`), and nobody waits for the main
+  thread with it. `m_frameReadyLock` is held around the window's callback,
+  which writes a word and wakes, takes no lock and calls nothing back;
+- the frame clock's, the scrolling tree's and the scene's: the clock's
+  `m_firingLock` (held for a tick, so that a host that goes waits for the
+  tick to end), the tree's `m_treeLock`, the scene's (`m_sceneStateLock` or
+  `m_pendingLayersLock`, then `m_layersLock`, then a layer's own), then
+  `m_stateLock`, then the clock's `m_lock` (who wants ticks). The tree asks
+  for a composition with its lock held: so nobody calls the tree with
+  `m_stateLock` held; the tree is fetched under that lock and called after
+  it. The input thread takes the tree's alone, to ask whether a step behind
+  a press waits for the page; the window's thread takes none of all these.
+  A change of the compositor takes the scene's under `m_takeLock`;
+  nothing takes that one under the scene's.
+
+The waits, each with an end, none with a lock held: the scrolling thread
+for the main one (50 ms where WebKit has it wait for a gesture's step, half
+a frame for an update that has begun), anyone for the scrolling thread (50
+ms), the frames thread for the card's copy (a second at a time, the door
+left between two, until the card has done or given up: 10 s,
+port/angle/vulkan_present.cpp), the main thread for
+whoever is inside a door it shuts (a taking or a step: those above), and at
+the program's end for the frames thread (4 s). The
+main thread waits for the scrolling thread's present step without an end of
+its own where the tree's nodes go (`invalidate`, and `changeCompositor`
+before it takes `m_takeLock`), with no lock held: that step's own waits all
+have one.
+
+Open: a page that computes in every animation frame while the wheel turns
+stands one step (30 to 60 pixels) further up for a single picture now and
+then, where its update hands over positions older than the scrolling
+thread's (that is the likely way, not traced). `tools/check_voyager.sh`'s
+part 22b looks for it ("never jumps back") and fails by it: in 2 of 10 runs
+at a load of 5, in 4 of 10 at 8.
+
 ## The shape of the port
 
 ### The base: JSCOnly, grown to WebCore
@@ -1370,22 +1531,20 @@ What WebKit has for compositing, and what the port takes:
   every other one at 120 (`relevantForUpdateFrequency`): any other would
   use up the page's request, or the count of ticks nobody asked for after
   which the clock stops, without an update of it, and the page would stand
-  still for good. Voyager shows a frame before it turns WebCore's loop
-  again (`showFrameFirst` in engine.cpp, at the window's wake and at its
-  clock, which is due right after a turn longer than its interval), since
-  the next update now sits in that loop when a frame becomes ready, and its
-  frame would replace this one unseen. The loop waits twice at most between
-  two turns: the window draws only when the desktop has asked for its next
-  frame, and learns of that when it reads what came during the last turn,
-  after its first chance to draw; and once a frame was drawn the turn is
-  due, however fast frames come. A frame the desktop has not asked for by
-  then does not hold up the page: the next takes its place. Where the card
-  copies the frame for the window (`fetchFrame`, above) the two meet: the
-  window's draw, which the loop waited for, asks for the copy and paints
-  nothing yet, the frame is no longer a new one once the card has the copy
-  (`startFetch`; the time line's "window takes the frame (fetched...)"), so
-  the loop's next wake turns it and the page's next update runs beside the
-  card; the draw that finds the frame there comes with the fetch's end.
+  still for good. Voyager's window takes each frame on
+  its own thread ("Voyager's threads" below): the engine's frames thread
+  copies the compositor's newest frame into the window's buffer when the
+  window draws, and WebCore's loop neither hands a frame over nor waits
+  for the window to have drawn (until the window had its thread the loop
+  waited for the window's draw before its next turn, `showFrameFirst`,
+  so that the next update's frame did not replace this one unseen; now a
+  frame the window has not taken when the next is ready is replaced, as
+  on any display slower than its frames). Where the card copies the frame
+  for the window (`fetchFrame`, above), the frames thread asks for the
+  copy, waits for it there (the frame-ready callback wakes it) and then
+  takes the frame, which is no second presenting of it
+  (`startFetch`; the time line's "window takes the frame (fetched...)"):
+  the window waits for that thread alone, and no loop stands still.
   Resize, a
   hidden page, a compositor changed (CPU and card), forced dark mode,
   video, WebGL and canvas layers go through the same take as before: their
@@ -1420,8 +1579,8 @@ What WebKit has for compositing, and what the port takes:
   182 and 217; 175 and 185, now 294 and 313); from 21 and 19 to 36 and 37,
   and from 36 and 38 to 52 and 46 on the card's path (a model of it: not
   the card). Before, the main thread waited for the compositor 40 % of the
-  time and both never worked at once. A wheel's scroll is as fast as it
-  was: its steps still take the main thread's turn (below).
+  time and both never worked at once. A wheel's steps no longer take the
+  main thread's turn ("Scrolling without the page", below).
 - **Painting's processors** (`MlxPaintWorkers.h`): one set of threads
   paints the layers' tiles and the parts of large areas (the pipeline's
   rows, shared by whoever paints: the compositor's frame, a tile). A thread
@@ -1459,42 +1618,170 @@ What WebKit has for compositing, and what the port takes:
   `ScrollingTreeCoordinated` (WebKit's, `ENABLE_ASYNC_SCROLLING`,
   `ENABLE_SCROLLING_THREAD`, `ENABLE_WHEEL_EVENT_REGIONS`,
   `ENABLE_KINETIC_SCROLLING`): the frame and `overflow: scroll` boxes are
-  scrolling nodes; `MlxLayerTreeHost::handleWheelEvent` does what
+  scrolling nodes; `MlxLayerTreeHost::wheelFromAnyThread` does what
   WebKit2's `EventDispatcher` does (the scrolling tree asked on the
   scrolling thread whether it takes the event, the main thread's
   handlers only when a wheel event region or a non-fast-scrollable area
   needs them), and the scrolling tree moves the layers'
   positions in the compositor's scene, with fixed and sticky nodes kept
   in place, without a rendering update: no tile is painted for a scroll
-  unless new tiles come into view. NOT IN EFFECT YET in Voyager: the page
-  has its scrolling coordinator only with
-  `Settings::scrollingCoordinatorEnabled` (WebKit2's WebPage sets it),
-  which the port did not set, as the frame chain's measurement showed: a
-  page has no scrolling tree, and every step of a wheel is a scroll, its
-  events and a rendering update on the main thread. `MLX_SCROLLING=thread`
-  sets it (`MlxLayerTreeHost::configure`): the wheel's events are then
-  handled on the scrolling thread (300 of 300 on two large sites, the
-  main thread's share of a processor 75 % to 51 % on one of them for the
-  same pictures shown). It is not the default, since it shows no more
-  pictures for now: Voyager's window reads
-  its events and commits its frames on the thread that is WebCore's main
-  thread, so while a script runs there no wheel event arrives and no
-  frame is shown, whatever the scrolling thread and the compositor could
-  do (measured: a page whose script blocks 300 ms at a time shows 3 to 5
-  pictures a second under the wheel, with either way of scrolling). That
-  needs the window on a
-  thread of its own. A wheel over a page whose listener
-  may prevent the scrolling (not passive: the scrolling tree answers
-  "synchronous") sends its first step to the page, as WebKit does; the
-  steps that follow within a quarter of a second are one sequence with
-  it: if the page let the first pass they move the layers on the
-  scrolling thread at once and reach the listeners afterwards, no longer
-  to be prevented (`MlxLayerTreeHost::wheelFollowsOneLetPass`: what
-  WebKit's `WheelScrollGestureState` does for a touchpad's gesture, and
-  Chromium for a wheel's sequence; before, every step of a wheel over
-  such a page, a large video site's whole list, was a script and a
-  rendering update on the main thread before anything moved). A page
-  that prevented the first step hears every step first. Keys and a scrollbar's drag go
+  unless new tiles come into view. The page has its scrolling coordinator
+  only with `Settings::scrollingCoordinatorEnabled` (WebKit2's WebPage sets
+  it; `MlxLayerTreeHost::configure` does, `MLX_SCROLLING=main` leaves it
+  off: no scrolling tree, every step of a wheel a scroll, its events and a
+  rendering update on the main thread, as it was before, to compare with).
+  **Scrolling without the page.** What a wheel moves is shown without the
+  main thread, on both compositors:
+  - `MlxLayerTreeHost::wheelFromAnyThread` takes a wheel's step on any
+    thread (a window on a thread of its own calls it; `handleWheelEvent`,
+    the main thread's, makes the tree and calls it). It never waits for the
+    main thread and never makes the tree; a page without one (the old way,
+    or not yet attached) gets the step on its main thread. Whose the step
+    is, a listener's or the scrolling thread's, that thread asks the tree
+    (`wheelOnThread`), with the tree's lock held: a new page's tree is the
+    old one with another root, put in first and filled afterwards. (WebKit2
+    asks without the lock on its event dispatcher's thread; a wheel over a
+    page that was just left crashed there.)
+  - The scrolling thread moves the layers at once
+    (`didScrollOnThread`: `ThreadedScrollingTree::applyLayerPositions`, and
+    a frame of the compositor begun at once, at most one in three quarters
+    of a tick, unless a rendering update began in the last 8 ms, whose
+    frame has the scroll in it). WebKit's tree would wait for its display
+    link and for the main thread's rendering update; the port's link ticks
+    the tree with the tree's own display number (with another the tree
+    drops the tick: so it was before, and a page whose main thread did not
+    answer moved its layers and showed nothing), says
+    `didScheduleRenderingUpdate` after a scroll (without it the tree
+    never leaves its wait for the main thread) and runs while the tree
+    moved.
+  - A wheel over a page whose listener may prevent the scrolling (not
+    passive: the scrolling tree answers "synchronous") asks the page with
+    its first step, as WebKit does; the steps that follow within a quarter
+    of a second are one sequence with it. The page has 400 ms to answer
+    (`wheelAnswerDue`, Firefox's time; 50 ms where it has not come to the
+    question before; `wheelAskedOfPage`, `wheelDeadline`): with 50 ms for
+    all, a page that computed for a tenth of a second at the wrong moment
+    was scrolled under the map that it zooms. No end where the page's last
+    answer was that the sequence is its own: it is waited for as before
+    (`m_wheelWasThePages`). Steps that come meanwhile wait in order; if it let the step pass, or did not
+    answer in time, they move the layers on the scrolling thread and reach
+    the listeners afterwards, no longer to be prevented (an answer that
+    comes late is not heard: Chromium's rule for a wheel's sequence;
+    WebKit's own wait has no end, and a page whose script hangs would
+    never scroll). A page that prevented the first step in time hears
+    every step first. One question is open at a time. The tree's
+    "synchronous" is also its answer for what only the main thread can
+    scroll (a list box: `ENABLE_WHEEL_EVENT_REGIONS` is on, the
+    non-fast-scrollable region comes first): when the main thread answers
+    it looks what is under the wheel (`onlyMainThreadScrollsAt`), and such
+    a sequence stays the main thread's. (A page that does not answer is
+    not asked that either: the wheel scrolls the page around the list.)
+  - A page with content that only the main thread scrolls right (a fixed
+    background: `ThreadedScrollingTree::canUpdateLayersOnScrollingThread`
+    is false) moves its layers with the main thread's updates, as in
+    WebKit. If the main thread is silent (asked with the first such step,
+    no answer a tenth of a second later: `mainIsSilent`), the layers move
+    without it: the fixed part moves with the page until the main thread
+    paints again. With `MLX_TRACE_COMPOSITOR` the compositor says once
+    that the page is such a one.
+  - Frames are taken from any thread: `takeFrameFromAnyThread` (it starts
+    and waits for the read from the card itself, up to a second, where
+    the compositor presents directly), `hasNewFrame`,
+    `setFrameReadyCallback` (changed under a lock: after it returns the
+    callback before is not running and never called again). `takeFrame`,
+    `fetchFrame`, `fetching` and `takeFrameFromAnyThread` exclude each
+    other and a change of the compositor (`m_takeLock`, before
+    `m_stateLock` and `m_frameLock`; the compositor's thread never takes
+    it). Where no tile is painted yet the frame has the ground
+    (`setGround`): tiles are not painted ahead of a scroll by anyone but
+    the main thread, so a long scroll over a silent page runs into the
+    ground (measured below).
+  - The main thread hears of it afterwards: the tree's own
+    `scrollingTreeNodeDidScroll` (scroll events, `scrollY`), the wheel
+    events not to be prevented; `takeOverScrolls` (main thread) fetches
+    the tree's positions at once, for a caller that needs them before
+    WebCore's next update.
+  - Steps that wait for the main thread wait there as one task
+    (`wheelToMainThread`), and two that say the same (`joinedWheel`: the
+    same place, direction, keys and kind) are one event with the sum of
+    both, as WebKit2 and Chromium join them. A listener of 60 ms under a
+    wheel of 120 steps heard 120 events and was seven seconds behind; now
+    26, their sum the same. A page that never answers keeps no queue: 8000
+    steps over one leave the process as large as it was.
+  - A page, a frame or a box that becomes shorter while the scrolling
+    thread scrolls on by the size that it knew is brought back to its new
+    end with the commit that says so
+    (`MlxScrollingCoordinator::commitTreeStateIfNeeded`): the tree takes a
+    new size without a look at where it stands, and the main thread, which
+    was within the new size when it laid the page out, does not look
+    again. Such a page stood beyond its end, bare, what is fixed in it out
+    of the window, until the wheel was turned back (YouTube's list, which
+    takes the mark of its loading away: its head stood 152 pixels too low).
+    What the scrolling thread applies in the moment between is not handed
+    over (`requestComposition`). tools/check_voyager_window.sh plays it
+    (part 10).
+  - A smooth scroll that the scrolling thread runs for a script or a key
+    (`scrollTo` with `behavior: "smooth"`, Page Down) wakes the frame clock
+    when it begins (`scrollAnimationBegins`: the tree says so through
+    `hasNodeWithAnimatedScrollChanged`); the clock sleeps again about a
+    second after its end.
+  - A change of the compositor (`changeCompositor`: the graphics card lost
+    or back) makes the layers anew, and with them the tree's nodes. What
+    the scrolling thread scrolled is taken over first; steps that come
+    meanwhile wait for the main thread (`m_treeChanges`), a question to the
+    page keeps its time open; and each scrolled frame's new layers are told
+    where they are (`reconcileScrollingState`), which upstream leaves to
+    the next scroll: until that the page was white, its tiles painted for
+    its top. A smooth scroll under way ends there. A tile on its way to the
+    card when that is lost stays empty (`canPaintOnGPU`,
+    SkiaPaintingEngineMlx.cpp). tools/check_voyager_driver.sh plays it.
+  - What it costs: a page with a wheel listener has the areas of its
+    listeners worked out anew (`RenderLayerCompositor::updateEventRegions`,
+    a paint of the layer without pixels) after each layout of theirs, on the
+    main thread. On a page that lays out while it rests (bild.de's teaser,
+    12 times a second) that is a fifth of the main thread's work: 21 to 25 %
+    of a processor at rest there, 14 to 17 % before the scrolling had its
+    thread; nothing on a page without such listeners.
+  - What it does not do: after a page prevented a sequence's first step, no
+    time is set for its answers to the others of that sequence; a wheel
+    that turns on without a pause over a page's change to another keeps the
+    first page's answer for the second. With `MLX_SCROLLING=main` the
+    page's own scrollbars are not drawn (a box's are).
+  `MLX_TEST_WHEEL=AFTER,STEPS,EVERY,DELTA[,X,Y[,TAKE[,BARE]]]` is a
+  stand-in for a window on its own thread: a thread of the port that turns
+  the wheel through `wheelFromAnyThread` and, with TAKE 1, takes every
+  frame through `takeFrameFromAnyThread`, counting how much of each is
+  bare (the ground's colour or BARE's); it writes "test wheel: ..." with
+  the counts (`wheelCounts`). `MLX_TEST_WHEEL_SHOT=FILE` keeps its last
+  frame, `MLX_TEST_WHEEL_COLUMN=FILE` one column of each. A frame's damage
+  is told to one taker, once: what the stand-in takes the window does not
+  hear of, so it is given the last frame whole when the wheel has ended
+  (before, a window was left white by a test's wheel); two that take
+  frames of one compositor for good need each their own account of it.
+  check_voyager.sh's part 22b plays it over
+  tests/threadscroll.html. Measured there (1220x860, 200 steps of 30
+  pixels every 16 ms, a shared machine, the CPU's compositor; in
+  brackets the card's path over the host's model of the card, whose
+  pictures are not drawn): a page whose script never returns, before: no
+  frame; now 200 frames composed and 199 taken in 3.3 s, 60 a second (200
+  and 199), no update of the main thread, a take 0.42 ms (1.14 ms); a page
+  whose scripts take 300 of every 350 ms, before about 10 a second: 217
+  composed, 208 taken, 63 a second (217, 205), nothing bare; the silent
+  page's frames were bare by 65 % on average, all of the last one (6000
+  pixels scrolled over tiles painted for the first screens). From a step
+  handled to its frame handed over: 1.4 ms (the silent page) and 2.5 ms
+  (the busy one) at the median, 3.9 and 17.6 ms at most; to its take 1.6
+  and 3.6 ms (the chain's time line; a window's commit is not in it).
+  A fixed background on a silent page: no frame before, 113 of 120 now.
+  Two things its line does not say: "bare" is the share of pixels in the
+  ground's colour, white, so of a page that is white itself it says nothing
+  (bild.de at rest and fully painted: 80 %; YouTube's results: 87 %; give
+  BARE a colour that the page has nowhere else), and "taken" counts the
+  stand-in's frames only: Voyager's window takes the others of the same
+  compositor at the same time (of 159 composed on bild.de the stand-in took
+  97 and the window 61). A real wheel says how a page scrolls:
+  projects/voyager/README.md, "Pictures" (`roll`, tools/scroll_seen.py).
+  Keys and a scrollbar's drag go
   through the main thread (EventHandler, the scroll animators), which
   hands the new position to the scrolling tree: the layers move, and
   only what comes into view is painted.

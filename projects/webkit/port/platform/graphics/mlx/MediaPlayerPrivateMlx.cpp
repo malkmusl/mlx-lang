@@ -587,6 +587,7 @@ void MediaPlayerPrivateMlx::cancelLoad()
         m_playing = false;
         m_clockRunning = false;
         m_clockBase = MediaTime::zeroTime();
+        m_soughtTime = MediaTime::invalidTime();
         m_displayFrom = MediaTime::zeroTime();
         m_showFrame = true;
         m_waitingForTarget = false;
@@ -958,6 +959,8 @@ MediaTime MediaPlayerPrivateMlx::currentTime() const
     {
         Locker locker { m_lock };
         time = clockTime();
+        if (m_soughtTime.isValid() && m_rate > 0 && time < m_soughtTime)
+            time = m_soughtTime;
     }
     auto total = duration();
     if (total.isValid() && !total.isPositiveInfinite() && time > total)
@@ -1185,6 +1188,7 @@ Ref<MediaTimePromise> MediaPlayerPrivateMlx::seekToTarget(const SeekTarget& targ
     {
         Locker locker { m_lock };
         goTo(time);
+        m_soughtTime = time;
         m_waitingForTarget = wait;
         playing = m_playing;
     }
@@ -1205,6 +1209,7 @@ Ref<MediaTimePromise> MediaPlayerPrivateMlx::seekToTarget(const SeekTarget& targ
             {
                 Locker locker { protectedThis->m_lock };
                 protectedThis->m_clockBase = seekTime;
+                protectedThis->m_soughtTime = seekTime;
                 protectedThis->m_displayFrom = seekTime;
                 protectedThis->m_waitingForTarget = false;
                 protectedThis->m_condition.notifyAll();

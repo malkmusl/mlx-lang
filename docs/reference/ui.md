@@ -456,6 +456,48 @@ wait. `tests/1004_folder_reading_runtime.mlx` runs the reading without a
 window: whole and in parts, what each entry is, a path that is no
 folder, asked again during a reading, the works closed during one.
 
+## A window on a thread of its own
+
+`host.run` is the loop of a program's first thread. A program whose
+first thread belongs to something else that must not wait for a window
+(Voyager's: WebCore runs there, and a page's script can compute for
+seconds) runs the window's loop on a Safe Thread of `std.thread` with
+`host.runBeside`:
+
+```mlx
+const result = try task.scope(u32) |s| {
+    const shown = try s.thread(u32, thread.Options.named("window")) {
+        // create, open, then:
+        try host.runBeside(state.host)
+        return 0
+    }
+    // ... the first thread's own work ...
+    return try shown.join()
+}
+```
+
+The host is created, opened, run and closed on that one thread; nothing
+of it is touched from another. `runBeside` is the same loop as `run`
+(events, the tick, `watchDescriptor`, `later`, the kept frame and its
+damage) without what belongs to the process's first thread: the turns'
+bookkeeping of `std.turns` and the leak watch stay with the first
+thread's loop, the thread's own turns are counted by `std.thread`. It
+draws on the CPU into the compositor's shared buffers: the graphics
+card's path keeps its state for one thread, so a window that was offered
+the card (`offerGpu`) is refused with a line on standard error, and
+`runBeside` returns an error. What the two threads say to each other goes through
+`std.sync` (channels, `Shared`, atomic words) and a wake the loop watches
+(`std.task.wake`'s `make`, `raise`, `clear`, and `waits` for
+`watchDescriptor`); the compiler refuses a variable both would reach
+(`MLX-E7008`). Android has no threads in std; `runBeside` does nothing
+there.
+
+`examples/beside/main.mlx` is the smallest such program, and
+`tools/check_ui_beside.sh` runs it under the Wayland test host: the
+window answers the pointer and a new size while the first thread
+computes for two seconds, with `MLX_THREAD_CHECK=1`, and the thread
+report names nothing shared, for Linux and for brixOS.
+
 ## Tests
 
 `tests/284_ui_widgets_runtime.mlx` drives the widgets on a CPU canvas as
