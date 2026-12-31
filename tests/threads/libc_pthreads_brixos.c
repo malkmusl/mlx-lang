@@ -24,6 +24,11 @@ static pthread_barrier_t barrier;
 static pthread_barrier_t stack_barrier;
 static int count;
 static int failures;
+/* (What is wrong is said by its line; the exit code is one for all.) */
+static void wrong_at(int line, long value) {
+    failures++;
+    printf("wrong at line %d: %ld\n", line, value);
+}
 static int detached_done;
 static volatile sig_atomic_t handled;
 static void *stack_bases[4];
@@ -246,6 +251,56 @@ static void *exit_group_worker(void *argument) {
     return 0;
 }
 
+/* The stack of a joined thread is kept for the next one, up to five of them
+   (compiler/libc/pthread.mlx, KEPT), and given back to the system beyond:
+   of more threads at once than that, the others' stacks and their guards
+   are free addresses after the joins. */
+enum { MANY = 12, KEPT = 5 };
+static pthread_barrier_t many_barrier;
+static void *many_stacks[MANY];
+
+static void *many_worker(void *argument) {
+    pthread_attr_t attributes;
+    size_t size = 0;
+    long result = 0;
+    if (pthread_getattr_np(pthread_self(), &attributes) != 0) result = 1;
+    if (pthread_attr_getstack(&attributes, &many_stacks[(long)argument], &size) != 0) result = 2;
+    pthread_attr_destroy(&attributes);
+    pthread_barrier_wait(&many_barrier);
+    return (void *)result;
+}
+
+static void given_back(void) {
+    pthread_t threads[MANY];
+    int kept = 0;
+    if (pthread_barrier_init(&many_barrier, 0, MANY) != 0) wrong_at(__LINE__, 0);
+    for (long i = 0; i < MANY; i++) {
+        if (pthread_create(&threads[i], 0, many_worker, (void *)i) != 0) {
+            wrong_at(__LINE__, i);
+            return;
+        }
+    }
+    for (int i = 0; i < MANY; i++) {
+        void *result = 0;
+        if (pthread_join(threads[i], &result) != 0 || result != 0) wrong_at(__LINE__, (long)result);
+    }
+    for (int i = 0; i < MANY; i++) {
+        unsigned char resident;
+        errno = 0;
+        if (mincore(many_stacks[i], 4096, &resident) != -1) {
+            kept++;
+            continue;
+        }
+        if (errno != ENOMEM) wrong_at(__LINE__, errno);
+        void *guard = (char *)many_stacks[i] - 4096;
+        void *mapped = mmap(guard, 4096, PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+        if (mapped != guard) wrong_at(__LINE__, errno);
+        if (mapped != MAP_FAILED && munmap(mapped, 4096) != 0) wrong_at(__LINE__, errno);
+    }
+    if (kept > KEPT) wrong_at(__LINE__, kept);
+}
+
 int main(int argc, char **argv) {
     pthread_t threads[4];
     if (argc == 2 && strcmp(argv[1], "exitgroup") == 0) {
@@ -292,39 +347,28 @@ int main(int argc, char **argv) {
         void *mapped = mmap(guard, 4096, PROT_READ | PROT_WRITE,
                             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
         if (mapped != MAP_FAILED || errno != EEXIST) {
-            failures++;
+            wrong_at(__LINE__, errno);
             if (mapped != MAP_FAILED) munmap(mapped, 4096);
         }
     }
     for (int i = 0; i < 4; i++) {
-        if (syscall(SYS_tgkill, getpid(), thread_ids[i], 0) != 0) failures++;
+        if (syscall(SYS_tgkill, getpid(), thread_ids[i], 0) != 0) wrong_at(__LINE__, errno);
         for (int j = 0; j < i; j++) {
-            if (thread_ids[j] == thread_ids[i]) failures++;
+            if (thread_ids[j] == thread_ids[i]) wrong_at(__LINE__, thread_ids[i]);
         }
     }
     pthread_barrier_wait(&stack_barrier);
     for (int i = 0; i < 4; i++) {
         void *result = 0;
-        if (pthread_join(threads[i], &result) != 0 || result != 0) failures++;
-        unsigned char resident;
-        if (mincore(stack_bases[i], 4096, &resident) != -1 || errno != ENOMEM) failures++;
+        if (pthread_join(threads[i], &result) != 0 || result != 0) wrong_at(__LINE__, (long)result);
     }
-    for (int i = 0; i < 4; i++) {
-        void *guard = (char *)stack_bases[i] - 4096;
-        void *mapped = mmap(guard, 4096, PROT_READ | PROT_WRITE,
-                            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
-        if (mapped != guard) {
-            failures++;
-            if (mapped != MAP_FAILED) munmap(mapped, 4096);
-        } else if (munmap(mapped, 4096) != 0) {
-            failures++;
-        }
-    }
+    given_back();
     for (int i = 0; i < 4; i++) {
         errno = 0;
-        if (syscall(SYS_tgkill, getpid(), thread_ids[i], 0) != -1 || errno != ESRCH) failures++;
+        if (syscall(SYS_tgkill, getpid(), thread_ids[i], 0) != -1 || errno != ESRCH) wrong_at(__LINE__, errno);
     }
-    if (count != 800 || failures != 0) return 3;
+    if (count != 800) wrong_at(__LINE__, count);
+    if (failures != 0) return 3;
     if (raise(SIGUSR1) != 0 || !handled) return 8;
     pthread_t exited;
     void *result = 0;

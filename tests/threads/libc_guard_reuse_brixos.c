@@ -139,10 +139,12 @@ static void *brief(void *argument) {
    the one before, so a fixed map there (one that keeps what is mapped)
    comes back only when every processor answered; unmapped untouched, it
    leaves the addresses as they were: given back, with nothing to wait
-   for. */
+   for. (A stack the C library keeps for the next thread is mapped still:
+   that thread gets it as it is.) */
 static int settle(const struct place *place) {
     size_t size = (size_t)(place->top - place->guard);
     void *at = mmap(place->guard, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    if (at == MAP_FAILED && errno == EEXIST) return 1;
     if (at != place->guard) return 0;
     return munmap(at, size) == 0;
 }
