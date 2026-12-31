@@ -5,14 +5,15 @@
 //     ucol_getSortKey's keys, which are made of the whole text: several
 //     locales, every attribute, texts that differ in a letter, a mark, a
 //     contraction's second letter, the length; numbers in the digits of
-//     five scripts, against their values too;
+//     five scripts, against their values too; collators of random rules
+//     (contractions, prefixes, expansions of any letter);
 //   - unorm2_getDecomposition against the quick check, every code point;
 //   - unorm2_normalize, isNormalized and quickCheck (piece by piece)
 //     against unorm2_normalizeSecondAndAppend to nothing (the whole at
 //     once), every form, every room;
 //   - u_strToLower, u_strToUpper and u_strFoldCase (as they read) against
 //     themselves with rules of their own that do not concern the text (the
-//     long way), every code point and random texts;
+//     long way), every code point and random texts; into the text itself;
 //   - usearch over a text of 100,000 characters (it filled the call's arena
 //     at some 450), and its matches against each place looked at by
 //     ucol_strcoll.
@@ -172,6 +173,10 @@ static void normal(const UNormalizer2 *form, const char *name) {
             print("  whole:", whole, nw);
             fail(name, a, n, pieces, np);
         }
+        // Begun a few units before the text, over it.
+        int before = 1 + (int)next(4);
+        memcpy(pieces + before, a, sizeof(UChar) * (size_t)n);
+        if (unorm2_normalize(form, pieces + before, n, pieces, 8000 - before, &status) != nw || memcmp(whole, pieces, sizeof(UChar) * (size_t)nw) != 0) fail("normalized over the text", a, n, pieces, nw);
         int same = nw == n && memcmp(whole, a, sizeof(UChar) * (size_t)n) == 0;
         if (unorm2_isNormalized(form, a, n, &status) != same || unorm2_quickCheck(form, a, n, &status) != (same ? UNORM_YES : UNORM_NO)) fail("unorm2_isNormalized", a, n, whole, nw);
         // Every room: the length all the same, what fits as it is, and
@@ -212,6 +217,83 @@ static void numbers(const char *locale) {
     ucol_close(c);
 }
 
+// Tailorings made of rules: letters that go on from what is before them, or
+// into what is behind, in ways no locale's do.
+static UCollator *ruled(const UChar *rules, int n, int strength, int shifted) {
+    UErrorCode status = U_ZERO_ERROR;
+    UParseError at;
+    UCollator *c = ucol_openRules(rules, n, UCOL_DEFAULT, (UCollationStrength)strength, &at, &status);
+    if (shifted) ucol_setAttribute(c, UCOL_ALTERNATE_HANDLING, UCOL_SHIFTED, &status);
+    return U_FAILURE(status) ? NULL : c;
+}
+
+static int plain(UChar *s, const char *text) {
+    int n = 0;
+    for (; *text; text++) s[n++] = *text == '~' ? 0x301 : (UChar)*text;
+    return n;
+}
+
+static int letters(UChar *s, int n, const uint32_t *few, int most) {
+    for (int count = 1 + (int)next((unsigned)most); count > 0; count--) n = put(s, n, few[next(10)]);
+    return n;
+}
+
+static void tailored(void) {
+    static const struct { const char *rules; int strength, shifted; const char *a, *b; int order; } cases[] = {
+        // A prefix of two letters, the first of them shared.
+        { "&x=ab|c", UCOL_TERTIARY, 0, "abc", "abx", 0 },
+        { "&x=ab|c", UCOL_TERTIARY, 0, "abc", "abd", 1 },
+        { "&x=ab|c", UCOL_TERTIARY, 0, "yabc", "yabd", 1 },
+        { "&x=abd|c", UCOL_TERTIARY, 0, "yabdc", "yabdd", 1 },
+        // A contraction with no primary weight, after a variable character,
+        // that begins with a letter that has one.
+        { "&~'-'=zy", UCOL_TERTIARY, 1, "-zy", "-", 0 },
+        { "&~'-'=zy", UCOL_TERTIARY, 1, "a-zy", "a-", 0 },
+        { "&~'-'=zy", UCOL_TERTIARY, 1, "a-zyb", "a-b", 0 },
+        { "&~'-'=zy", UCOL_TERTIARY, 0, "a-zy", "a-", 1 },
+    };
+    static UChar rules[400], a[64], b[64];
+    for (unsigned i = 0; i < sizeof cases / sizeof *cases; i++) {
+        UCollator *c = ruled(rules, plain(rules, cases[i].rules), cases[i].strength, cases[i].shifted);
+        int na = plain(a, cases[i].a), nb = plain(b, cases[i].b);
+        if (c == NULL || ucol_strcoll(c, a, na, b, nb) != cases[i].order) fail("a tailoring's letters", a, na, b, nb);
+        compare(c, cases[i].rules, 0, a, na, b, nb);
+        ucol_close(c);
+    }
+    int made = 0;
+    while (made < 400) {
+        // Ten letters, rules of them, texts of them.
+        uint32_t few[10];
+        int n = 0;
+        for (int i = 0; i < 10; i++) do few[i] = FEW[next(i < 5 ? 25 : sizeof FEW / sizeof *FEW)]; while (few[i] < 'A' || few[i] == 0xAD || few[i] == 0xB7);
+        few[9] = 0x2009;
+        for (int resets = 1 + (int)next(4); resets > 0; resets--) {
+            rules[n++] = '&';
+            n = letters(rules, n, few, 2);
+            for (int relations = 1 + (int)next(4); relations > 0; relations--) {
+                unsigned kind = next(4);
+                if (kind == 3) rules[n++] = '=';
+                else for (unsigned k = 0; k <= kind; k++) rules[n++] = '<';
+                if (next(4) == 0) { n = letters(rules, n, few, 3); rules[n++] = '|'; }
+                n = letters(rules, n, few, 3);
+                if (next(5) == 0) { rules[n++] = '/'; n = letters(rules, n, few, 2); }
+            }
+        }
+        UCollator *c = ruled(rules, n, (int)next(4), (int)next(2));
+        if (c == NULL) continue;
+        made++;
+        for (int round = 0; round < 200; round++) {
+            int na = letters(a, 0, few, 7), at = (int)next((unsigned)na + 1), rest = (int)next(2);
+            memcpy(b, a, sizeof(UChar) * (size_t)at);
+            int nb = letters(b, at, few, 2);
+            if (rest > na - at) rest = na - at;
+            memcpy(b + nb, a + at + rest, sizeof(UChar) * (size_t)(na - at - rest));
+            compare(c, "random rules", 0, a, na, b, nb + na - at - rest);
+        }
+        ucol_close(c);
+    }
+}
+
 // A code point has a decomposition where the quick check says that it does
 // not stay as it is, and nowhere else.
 static void decompositions(const UNormalizer2 *form, const char *name) {
@@ -249,6 +331,17 @@ static void map(Map one, const char *name, const UChar *s, int n) {
     agreed++;
 }
 
+// The result over the text it is made of, begun before it or in it: as if
+// it were made elsewhere.
+static void inPlace(Map one, const char *name, const UChar *s, int n) {
+    static UChar apart[3000], over[3100];
+    UErrorCode status = U_ZERO_ERROR;
+    int length = one(apart, 3000, s, n, 0, &status), from = (int)next(8), to = next(3) == 0 ? from : (int)next(8);
+    memcpy(over + from, s, sizeof(UChar) * (size_t)n);
+    if (one(over + to, 3000, over + from, n, 0, &status) != length || U_FAILURE(status) || memcmp(apart, over + to, sizeof(UChar) * (size_t)length) != 0) fail(name, s, n, over + to, length);
+    agreed++;
+}
+
 static void casing(Map one, const char *name) {
     static UChar s[600];
     for (uint32_t c = 0; c < 0x110000; c += c >= 0x30000 && c < 0xE0000 ? 257 : 1) {
@@ -259,6 +352,7 @@ static void casing(Map one, const char *name) {
         int n = text(s, 100, 1 + (int)next(2));
         for (int i = 0; i < n; i++) if (special(s[i])) s[i] = 'x';
         map(one, name, s, n);
+        inPlace(one, name, s, n);
     }
 }
 
@@ -344,6 +438,9 @@ int main(void) {
     numbers("en");
     numbers("ar");
     printf("numbers in the digits of five scripts: %ld\n", agreed);
+    agreed = 0;
+    tailored();
+    printf("tailorings of random rules: %ld\n", agreed);
     agreed = 0;
     UErrorCode status = U_ZERO_ERROR;
     decompositions(unorm2_getNFDInstance(&status), "unorm2_getDecomposition, NFD");
