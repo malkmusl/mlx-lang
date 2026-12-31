@@ -383,6 +383,8 @@ rbx, rbp, r12 and r13). What Mlx's code has that C's has not:
 - **Not offered**: the entry points of a plugin or a program with its own
   arena table (they set r14 and r15 up), exports that may be a signal's
   handler, functions with `@asm`, the routines the back end writes itself.
+- **Refused**: a function that names an `export var` of a shared object
+  (the dynamic linker says where it is; the old way reads its GOT slot).
 
 `waits` (`passes/waits.mlx`) runs first. A plain load in a loop that
 decides whether the loop goes on, and that no part of the loop's own

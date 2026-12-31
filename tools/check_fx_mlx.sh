@@ -20,6 +20,7 @@
 #     line. reports.mlx: built with --wide-overflow=report, where an
 #     overflow is said and the program goes on: the wrapped results, and
 #     the same places said, as tests/support/overflow_goes_on.mlx's.
+#   - An exported variable of a shared object is reached through the GOT.
 #   - The compiler itself, built with MLX_FX=2, compiles itself to the
 #     same bytes as the compiler built without.
 #   - Runtime tests of the repository's own suite (tests/*.mlx; the ones
@@ -128,10 +129,21 @@ for file in "$tests/reports.mlx" tests/support/overflow_goes_on.mlx; do
         sed 's/+0x[0-9a-f]*//g' "$work/err" > "$work/said"
         [[ $level -ne 0 ]] || cp "$work/said" "$work/plain"
         [[ $(grep -c 'integer overflow' "$work/plain") -ge 6 ]] || fail "$file says less than 6 overflows: $(cat "$work/plain")"
-        cmp -s "$work/plain" "$work/said" || fail "$file with MLX_FX=$level says other overflows: $(diff "$work/plain" "$work/said" | head -3)"
+        cmp -s "$work/plain" "$work/said" || fail "$file with MLX_FX=$level says other overflows: $(diff "$work/plain" "$work/said")"
     done
 done
 echo "ok   --wide-overflow=report: wrapped results and every place said, as without fx"
+
+for kind in --shared --plugin; do
+    for level in 0 1 2; do
+        MLX_FX=$level "$compiler" --quiet "$kind" --no-libc tests/support/native_library.mlx -o "$work/shared.so" > "$work/log" 2>&1 || fail "native_library.mlx does not compile with $kind and MLX_FX=$level: $(tail -2 "$work/log")"
+        readelf -rW "$work/shared.so" > "$work/relocations"
+        [[ $level -ne 0 ]] || cp "$work/relocations" "$work/plain"
+        [[ $(grep -c 'GLOB_DAT.*mlx_native_library_counter' "$work/relocations") == "$(grep -c 'GLOB_DAT.*mlx_native_library_counter' "$work/plain")" ]] || fail "$kind with MLX_FX=$level: an exported variable is not reached through the GOT"
+    done
+done
+[[ $(grep -c GLOB_DAT "$work/plain") -ge 1 ]] || fail "native_library.mlx has no exported variable in the GOT"
+echo "ok   an exported variable of a shared object is reached through the GOT"
 
 MLX_FX=2 "$compiler" --quiet compiler/selfhost/main.mlx -o "$work/mlx4" > "$work/log" 2>&1 || fail "mlx4 does not compile with MLX_FX=2: $(tail -2 "$work/log")"
 "$compiler" --quiet compiler/selfhost/main.mlx -o "$work/a" || fail "mlx4 does not compile"
