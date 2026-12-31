@@ -26,6 +26,17 @@
 #      scripts that never end (a loop, promises, a loop that catches
 #      everything): status 0 each time, the endless scripts ended by the
 #      asking (not by leaving the page behind), nothing left running.
+#   7. The wheel goes past the page's thread, a press does not: a click
+#      right before and right after the wheel hits what was under the
+#      pointer then, in the page and in a box that scrolls, on a page
+#      that is idle, one that computes 300 of 350 ms and one that hangs;
+#      a page that prevents the wheel is not scrolled, busy or not
+#      (projects/voyager/tests/wheelpress.html).
+#   8. A real wheel, 240 steps, 16 ms apart, over a page that computes 300
+#      of every 350 ms, by the processor's compositor: at least 20 scrolled
+#      pictures a second, and half of the steps seen within 120 ms (said;
+#      tools/scroll_seen.py. Measured: 58 a second, 13 ms. Before the
+#      scrolling had its thread: 8 a second, 190 ms).
 #
 #   tools/check_voyager_window.sh [--voyager PROGRAM] [--keep DIR]
 #     (Voyager built before: ./mlx build webkit-mlx-voyager. About two
@@ -278,5 +289,49 @@ for kind in forever microtasks catching; do
 done
 if left=$(pgrep -f "tests/events.html?"); then log=; fail "Voyager is still running: $left"; fi
 echo "ok   the window closed over a loop, over promises and over a loop that catches everything, none of which ends: the script is ended a second later, status 0, nothing left"
+
+# 7: rows of 96 pixels, five steps of the wheel are 150; the pointer is 200
+# from the page's top, on row2, then row3 (350), row5 (500); in the box, 160
+# from its top, on item5, then item10 and item15.
+turn() { for _ in 1 2 3 4 5; do echo "scroll 2560"; done; }
+press_page=file://$repo_root/projects/voyager/tests/wheelpress.html
+while read -r name query place script title what <&3; do
+    {
+        echo "title wp"; echo "wait 1200"
+        if [[ $place == box ]]; then at 850 190; else at 400 200; fi
+        for act in ${script//,/ }; do
+            case $act in wheel) turn ;; click) click ;; *) echo "wait $act" ;; esac
+        done
+        echo "wait 2500"; echo "close"
+    } > "$work/press-$name.script"
+    run "press-$name" "$press_page?$query"
+    ends_well "$what"
+    last=$(grep "^voyager: title wp" "$log" | tail -1)
+    grep -qx "voyager: title wp ${title//_/ }" <<< "$last" || fail "$what: the page saw \"$last\", not \"${title//_/ }\""
+    echo "ok   $what: what was under the pointer is hit"
+done 3<< 'EOF_PRESSES'
+idle x page wheel,click,wheel,click row3_up:row3_row5_up:row5_y:300_box:0 a click right after the wheel
+before x page click,wheel row2_up:row2_y:150_box:0 a click right before the wheel
+busy busy=200,20 page click,wheel,click,wheel,click row2_up:row2_row3_up:row3_row5_up:row5_y:300_box:0 clicks between turns of the wheel over a page that computes
+hang hang=3000,1500 page 1000,click,wheel,300,click,wheel,2500 row2_up:row2_row3_up:row3_y:300_box:0 clicks between turns of the wheel over a page that hangs
+box busy=300,50 box wheel,click,wheel,click item10_up:item10_item15_up:item15_y:0_box:300 clicks in a box that scrolls, in a page that computes
+listens listen&busy=300,50 page wheel,click,wheel,click row3_up:row3_row5_up:row5_y:300_box:0 clicks and wheel over a page that computes and may prevent the wheel
+prevents prevent&busy=300,50 page wheel,click,wheel,click \(w_\)*row2_up:row2_\(w_\)*row2_up:row2_y:0_box:0 clicks and wheel over a page that computes and prevents the wheel
+EOF_PRESSES
+
+# 8
+{
+    echo "title ts"; echo "wait 4000"; at 400 400; echo "display 60"; echo "times $work/roll.times"; echo "rows $work/roll.rows"
+    echo "wait 200"; echo "roll 2560 240 16"; echo "wait 1500"; echo "times"; echo "close"
+} > "$work/roll.script"
+export MLX_COMPOSITING=cpu
+run roll "file://$repo_root/projects/voyager/tests/threadscroll.html?spin=300&every=350"
+unset MLX_COMPOSITING
+ends_well "a real wheel over a page that computes"
+seen=$(python3 tools/scroll_seen.py "$work/roll.times" "$work/roll.rows" --pixels 30) || fail "tools/scroll_seen.py failed: $seen"
+echo "$seen"
+read -r scrolled latency <<< "$(sed -nE 's/^shown .*\(([0-9.]+) scrolled further.*/\1/p; s/^latency [^0-9]*([0-9.]+).*/\1/p' <<< "$seen" | tr '\n' ' ')"
+awk -v scrolled="${scrolled:-0}" -v latency="${latency:-9999}" 'BEGIN { exit !(scrolled >= 20 && latency <= 120) }' || fail "a real wheel over a page that computes 300 of every 350 ms: $seen"
+echo "ok   a real wheel over a page that computes 300 of every 350 ms: $scrolled scrolled pictures a second, a step seen after $latency ms (the median)"
 log=
 echo "check_voyager_window.sh: all checks passed"

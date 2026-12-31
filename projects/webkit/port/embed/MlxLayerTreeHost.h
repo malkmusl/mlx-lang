@@ -146,6 +146,8 @@ public:
     // (The page's asynchronous scrolling: WebCore's threaded coordinator
     // and tree, as WPE's; the host finds the tree on its page.)
     static RefPtr<ScrollingCoordinator> createScrollingCoordinator(Page&);
+    // (For it: the scrolling thread animates a scroll of the page's.)
+    static void scrollAnimationBegins(Page&);
     // (A composited scrolled area's scrollbars drawn by the scrolling
     // thread; ChromeClient::ensureScrollbarsController.)
     static void ensureScrollbarsController(Page&, ScrollableArea&);
@@ -462,6 +464,7 @@ private:
     static void forEachHost(void (MlxLayerTreeHost::*)());
     void didTakeRenderingUpdate();
     void wheelToMainThread(const PlatformWheelEvent&, OptionSet<WheelEventProcessingSteps>);
+    void wheelToMainThreadLocked(const PlatformWheelEvent&, OptionSet<WheelEventProcessingSteps>) WTF_REQUIRES_LOCK(m_stateLock);
     void wheelAskedOfPage(uint64_t question, const PlatformWheelEvent&, OptionSet<WheelEventProcessingSteps>);
     void wheelDeadline(uint64_t question);
     void scrollOnThread(ThreadedScrollingTree&, const PlatformWheelEvent&, OptionSet<WheelEventProcessingSteps>);
@@ -579,8 +582,16 @@ private:
     uint64_t m_wheelQuestion WTF_GUARDED_BY_LOCK(m_stateLock) { 0 };
     uint64_t m_wheelQuestions WTF_GUARDED_BY_LOCK(m_stateLock) { 0 };
     bool m_wheelQuestionAtMain WTF_GUARDED_BY_LOCK(m_stateLock) { false };
+    // (The questions decided without the page that the main thread has not
+    // come to: it does not answer.)
+    unsigned m_wheelsUnheard WTF_GUARDED_BY_LOCK(m_stateLock) { 0 };
     std::optional<PlatformWheelEvent> m_wheelAsked WTF_GUARDED_BY_LOCK(m_stateLock);
     Vector<PlatformWheelEvent> m_wheelHeld WTF_GUARDED_BY_LOCK(m_stateLock);
+    // The steps on their way to the main thread, one task there for all that
+    // come until it begins (wheelToMainThread); none once it has begun, or
+    // when another question went out after it.
+    struct WheelForPage;
+    RefPtr<WheelForPage> m_wheelForPage WTF_GUARDED_BY_LOCK(m_stateLock);
     // The scrolling thread scrolled since the frame clock's last tick: the
     // tree is ticked (its positions applied where the main thread is late).
     bool m_treeMoved WTF_GUARDED_BY_LOCK(m_stateLock) { false };

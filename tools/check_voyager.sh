@@ -910,13 +910,24 @@ echo "ok   a drag of the scrollbar, Page Down and Down scroll the page to $paged
 # says what came of it: "test wheel: ..."). Each line: the page, what its
 # main thread does, after how long the window is closed, the steps the
 # scrolling thread must have scrolled at least, the questions asked of the
-# page, those the deadline answered, the title afterwards (steps heard,
-# those that could be prevented, the position: the page is told when it is
-# there again).
+# page, those the deadline answered, the title afterwards (events heard,
+# those that could be prevented, the position, how far the wheel turned in
+# all it heard, the scroll events: the page is told when it is there again,
+# all of the wheel's 3600 pixels, the steps that waited for it joined, so
+# that a page that takes 60 ms for each is through a moment after the
+# wheel's last). "moves": the page's rows in every frame taken
+# (MLX_TEST_WHEEL_COLUMN), an update under way most of the time and a scroll
+# moved by both threads: never further up than the frame before.
 thread_wheel=5000,120,16,30,400,300,1,204060
 while read -r name query wait scrolled asked by_deadline title what <&3; do
-    write_runner "$work/voyager-threadscroll" "file://$repo_root/projects/voyager/tests/threadscroll.html?$query" MLX_TEST_WHEEL=$thread_wheel MLX_TRACE_COMPOSITOR=1
+    # (The first as Voyager composes here, by a Vulkan device where there is
+    # one, the rest by the processor: what is looked at is the scroll, not
+    # how many frames a processor that plays a graphics card has time for.)
+    by=MLX_COMPOSITING=cpu
+    [[ $name == hung ]] && by=
+    write_runner "$work/voyager-threadscroll" "file://$repo_root/projects/voyager/tests/threadscroll.html?$query" MLX_TEST_WHEEL=$thread_wheel MLX_TEST_WHEEL_COLUMN="$work/threadscroll.columns" MLX_TRACE_COMPOSITOR=1 $by
     printf 'wait %d\nclose\n' "$wait" > "$work/threadscroll.script"
+    rm -f "$work/threadscroll.columns"
     run_scenario "threadscroll-$name" "$work/threadscroll.script" "$work/voyager-threadscroll"
     log=$work/voyager.log
     line=$(grep "^test wheel: 120 steps" "$log")
@@ -927,27 +938,74 @@ while read -r name query wait scrolled asked by_deadline title what <&3; do
     (( got_scrolled >= scrolled && got_asked == asked && got_deadline == by_deadline )) || { cat "$log" >&2; fail "$what: $line"; }
     grep -q "^voyager: title $title\$" "$log" || { cat "$log" >&2; fail "$what: the page was not told (no title $title afterwards)"; }
     if (( scrolled )); then
-        # (120 steps in two seconds, a frame each at 60 a second. A quarter
+        # (120 steps in two seconds, a frame each at 60 a second. Twenty
         # of them at least composed and taken: on a machine that is busy
-        # besides, a frame composed by a CPU's Vulkan device takes longer
-        # than a tick. Before, such a page showed none, or five a second.)
-        (( got_moved >= 30 && ${got_taken:-0} >= 30 )) || { cat "$log" >&2; fail "$what: the scroll was not shown ($line; $took)"; }
+        # besides (26 at a load of 16 on four processors), a frame composed
+        # by a CPU's Vulkan device takes longer than a tick. Before, such a
+        # page showed none, or five a second.)
+        (( got_moved >= 20 && ${got_taken:-0} >= 20 )) || { cat "$log" >&2; fail "$what: the scroll was not shown ($line; $took)"; }
         echo "ok   $what: $got_scrolled of 120 steps scrolled by the scrolling thread, $got_moved frames composed for them and $got_taken taken meanwhile, the page told afterwards"
     else
         (( got_moved == 0 )) || { cat "$log" >&2; fail "$what: something scrolled ($line)"; }
         echo "ok   $what: nothing scrolls, the page hears every step first"
     fi
+    if [[ $name == moves ]]; then
+        back=$(python3 -I - "$work/threadscroll.columns" << 'EOF'
+import colorsys, sys
+rows = [tuple(round(255 * part) for part in colorsys.hls_to_rgb(row * 37 % 360 / 360, (45 + row % 3 * 10) / 100, 0.7)) for row in range(120)]
+def row_of(colour):
+    value = (colour >> 16, colour >> 8 & 255, colour & 255)
+    away = [sum((a - b) ** 2 for a, b in zip(value, row)) for row in rows]
+    return away.index(min(away)) if min(away) < 8 else None
+last, frames, back, torn = -1, 0, [], []
+for line in open(sys.argv[1]):
+    fields = line.split()
+    places, seen = [], set()
+    for field in fields[1:]:
+        top, colour = field.split(":")
+        row = row_of(int(colour, 16))
+        if row is None or row in seen:
+            continue
+        seen.add(row)
+        if int(top):
+            places.append(row * 96 - int(top))
+    if not places:
+        continue
+    frames += 1
+    place = max(places, key=places.count)
+    if places.count(place) < len(places) - 1:
+        torn.append((fields[0], places))
+    if place < last:
+        back.append((fields[0], last, place))
+    last = place
+if frames < 15 or last < 3000 or back or torn:
+    print(f"{frames} frames, the last at {last}; further up than before: {back[:5]}; rows not in step: {torn[:5]}")
+EOF
+)
+        [[ -z "$back" ]] || { cat "$log" >&2; fail "$what: $back"; }
+    fi
     if [[ $name == fixed ]]; then
         grep -q "only the main thread scrolls right" "$log" || { cat "$log" >&2; fail "$what: the compositor did not say that this page's scrolling waits for the page"; }
     fi
 done 3<< 'EOF_PAGES'
-hung hang=5000&start=3000 11000 120 0 0 ts:0:0:3600 a page whose script runs for five seconds is scrolled meanwhile
-blocked spin=300&every=350 11000 110 0 0 ts:0:0:3600 a page whose scripts take 300 of every 350 ms is scrolled
-listener listen=1&hang=5000&start=3000 11000 119 1 1 ts:120:0:3600 a listener that may prevent, on a page that does not answer within 50 ms, lets the wheel pass
-slow listen=60 16000 119 1 1 ts:120:1:3600 a listener that takes 60 ms a step holds up nothing but the page
-prevents listen=prevent 9000 0 1 0 ts:120:120:0 a page that prevents the wheel's steps
-fixed fixed=1&hang=5000&start=3000 11000 120 0 0 ts:0:0:3600 a page with a fixed background whose main thread is silent
+hung hang=5000&start=3000 11000 120 0 0 ts:0:0:3600:0:[0-9]* a page whose script runs for five seconds is scrolled meanwhile
+blocked spin=300&every=350 11000 110 0 0 ts:0:0:3600:0:[0-9]* a page whose scripts take 300 of every 350 ms is scrolled
+moves frame=20 9000 120 0 0 ts:0:0:3600:0:[0-9]* a page whose every animation frame computes 20 ms never jumps back
+listener listen=1&hang=5000&start=3000 11000 119 1 1 ts:[0-9]:0:3600:3600:[0-9]* a listener that may prevent, on a page that does not answer in its time, lets the wheel pass
+slow listen=60 9500 119 1 0 ts:[0-9]*:1:3600:3600:[0-9]* a listener that takes 60 ms a step holds up nothing but the page
+prevents listen=prevent 9000 0 1 0 ts:\([0-9]*\):\1:0:3600:0 a page that prevents the wheel's steps
+busyprevents listen=prevent&spin=300&every=350 11000 0 1 0 ts:\([0-9]*\):\1:0:3600:0 a page that prevents them and computes 300 of every 350 ms
+fixed fixed=1&hang=5000&start=3000 11000 120 0 0 ts:0:0:3600:0:[0-9]* a page with a fixed background whose main thread is silent
 EOF_PAGES
+# A script's smooth scroll: the scrolling thread's to animate, a step at
+# every tick, the page told of the way there and not of the end alone (it
+# stood still and jumped).
+write_runner "$work/voyager-threadscroll" "file://$repo_root/projects/voyager/tests/threadscroll.html?smooth=4000&start=1000" MLX_COMPOSITING=cpu
+printf 'wait 6000\nclose\n' > "$work/threadscroll.script"
+run_scenario threadscroll-smooth "$work/threadscroll.script" "$work/voyager-threadscroll"
+places=$(sed -nE 's/^voyager: title ts:0:0:4000:0:([0-9]+)$/\1/p' "$work/voyager.log" | tail -1)
+(( ${places:-0} >= 4 )) || { cat "$work/voyager.log" >&2; fail "a script's smooth scroll to 4000 was not animated (${places:-no} positions on the way)"; }
+echo "ok   a script's smooth scroll is animated ($places positions on the way)"
 # 23: CSS animations of transform and opacity run on the compositor's
 # clock: frames at the display's rate, no paint; requestAnimationFrame on
 # the same clock (the page's title: animation frames a second).

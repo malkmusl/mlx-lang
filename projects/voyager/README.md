@@ -88,13 +88,14 @@ of Voyager's the user sees but the pages, runs on a second one and
 waits for the first for nothing. While a page is busy the toolbar, the
 sidebar, the tabs, the address field, the downloads' popover and the
 window's size and close button answer as ever, a new tab is there at
-once (empty until the engine has heard of it), and the frames the
-compositor's thread makes without the main one (CSS animations of
-`transform` and `opacity`, a video's pictures, scrolling that is under
-way) are shown. What the user asks of the page meanwhile (a click, a
-key, an address) waits in its order and happens when the page is back;
-of a run of pointer motions or window sizes that waited, the last
-counts.
+once (empty until the engine has heard of it), the wheel scrolls the
+page and the boxes in it, and the frames the compositor's thread makes
+without the main one (that scrolling, CSS animations of `transform` and
+`opacity`, a video's pictures) are shown. What the user asks of the page
+meanwhile (a click, a key, an address) waits in its order and happens
+when the page is back; of a run of pointer motions or window sizes that
+waited, the last counts. A click hits what was under the pointer when it
+was made, whatever has scrolled since.
 
 - `pilot.mlx`: the first thread. It starts the window on a Safe Thread
   (std.thread, in a scope: the compiler refuses a variable the two would
@@ -109,7 +110,8 @@ counts.
   (std.task.wake: an event counter on Linux, a native stream on brixOS).
 - `engine.cpp` has two threads of WebKit's own beside the first: one
   copies the shown tab's newest composited frame into the window's
-  buffer whenever the window draws, one takes the wheel.
+  buffer whenever the window draws, one gives the wheel's steps to the
+  page's scrolling thread. Neither asks the first for anything.
   ([`projects/webkit/PORT.md`](../webkit/PORT.md), "Voyager's threads".)
 
 A page that does not take the window's commands for a second is said
@@ -125,9 +127,15 @@ Ctrl+V right after it, in the page or in the address field, pastes what
 that copy took, whenever the page says it (in the address field the
 keys typed after it wait behind it).
 
-Not yet: the wheel over a page whose script computes scrolls when the
-script is done (the wheel's steps have their own way past the commands
-to the engine, but are still taken there by the main thread); a page
+What the wheel still asks the page for: a page with a wheel listener that
+may prevent the scrolling has 0.4 s to say so for the first step of a
+turn of the wheel (as in Firefox), and is scrolled if it does not; a list
+box, a page's zoom with Ctrl held and a page before its first picture are
+the first thread's to scroll. What scrolls into view while the page
+computes is painted when it is back: a wheel turned far shows the page's
+ground until then.
+
+Not yet: a page
 that asks with `confirm`, `prompt` or before it is left still asks on
 the main thread; with `--no-compositing` (no compositor thread) the
 window waits for the page as before. A tab the window opens has an id
@@ -139,7 +147,9 @@ shared, Linux and brixOS; a copy with a shared word is refused) and
 and one that never ends under a window that is closed);
 `tools/check_voyager_window.sh` (the same played hard, with the thread
 runtime's checks on: folds, keys and clicks over a page that computes,
-a storm of tabs and sizes, the window closed at any moment).
+a storm of tabs and sizes, the window closed at any moment, a click right
+before and right after the wheel, a real wheel turned over such a page
+and how many pictures a second were seen of it).
 
 ## The address field
 
@@ -488,7 +498,12 @@ frame that shows nothing new has the hash of the one before), and
 writes the time line of its frame chain (tick, update, tiles, the
 compositor's frame, the window's take, wheel events), which
 `tools/voyager_chain.py LOG` turns into the table of who waited for whom
-(projects/webkit/PORT.md, "The frame chain"); `MLX_FRAME_CHAIN=serial` is
+(projects/webkit/PORT.md, "The frame chain"). How a page scrolls as it is
+seen: the test host's `roll VALUE COUNT EVERY` turns a real wheel by the
+clock, `times FILE` and `rows FILE` keep every picture's time and rows,
+and `tools/scroll_seen.py TIMES ROWS` reads from them the scrolled
+pictures a second, the gaps between them and the time from a step to its
+picture (`--chain LOG` from the time line, where a picture says nothing); `MLX_FRAME_CHAIN=serial` is
 the chain's order before, to compare with, and `MLX_SCROLLING=main`
 takes a page's scrolling tree away (every step of a wheel on the main
 thread, as it was; with the tree, the default, the scrolling thread moves
