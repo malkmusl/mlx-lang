@@ -1976,6 +1976,17 @@ void MlxLayerTreeHost::updateRendering()
         m_darkPage->willRecord(*page);
     }
     page->finalizeRenderingUpdate({ FinalizeRenderingUpdateFlags::ApplyScrollingTreeLayerPositions });
+    // (The tree's positions once more, after everything this update recorded.
+    // The scroll the update knows is the one it began with, and it records the
+    // layers there; ApplyScrollingTreeLayerPositions sets that right only
+    // where the tree still has a scroll to apply, and one that the scrolling
+    // thread made meanwhile it has applied itself (didScrollOnThread): the
+    // page then stood where the update began, a wheel's step or two back, for
+    // the one picture until the next step.)
+    if (RefPtr tree = mainThreadScrollingTree()) {
+        tree->setNeedsApplyLayerPositions();
+        tree->applyLayerPositions();
+    }
     if (m_forcedDark.load()) {
         bool again;
         {
