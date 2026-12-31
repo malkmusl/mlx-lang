@@ -322,11 +322,11 @@ least_taken=85 least_inlined=400 run_programs compiler/cc/tests c 2 MLX_FX_BACKE
 
 # always_inline and noinline, wherever the declaration stands.
 MLX_FX=2 MLX_FX_BACKEND=x86 MLX_FX_RA=scan MLX_FX_DUMP=main:sites "$cc" -O2 -c -o "$work/asks.o" compiler/cc/tests/cpp/fxinlineasks.cpp > "$work/asks.sites" 2>&1 || fail "fxinlineasks.cpp does not compile: $(head -3 "$work/asks.sites")"
-for name in 7largeOfIjEj 7largeOfImEm 5largeEj 5laterEj PlainC1Ej 13largeStandardj 11largeBehindj 11plainMemberEj; do
+for name in 7largeOfIjEj 7largeOfImEm 5largeEj 5laterEj PlainC1Ej 13largeStandardj 11largeBehindj 11plainMemberEj '__lambda#1_[0-9]*clEj' '__lambda#2_[0-9]*operator()EIjEj' '__lambda#3_[0-9]*operator()EIjEj'; do
     grep -q "^main: call of _Z.*$name[.0-9]* .*: inlined" "$work/asks.sites" || fail "inline: always_inline is not heard at $name: $(grep "$name " "$work/asks.sites" | head -1)"
 done
-if grep '^main: call of .*small\|^main: call of .*laterCalled' "$work/asks.sites" | grep -q ': inlined'; then fail "inline: a noinline function is taken: $(grep 'small.*: inlined' "$work/asks.sites" | head -1)"; fi
-echo "ok   inline: always_inline and noinline are heard on functions, members, constructors, members defined outside the class and templates, as __attribute__ in front and behind and as [[gnu::]]"
+if grep '^main: call of .*small\|^main: call of .*laterCalled\|^main: call of .*__lambda#[45]_' "$work/asks.sites" | grep -q ': inlined'; then fail "inline: a noinline function is taken: $(grep 'small.*: inlined\|lambda#[45]_.*: inlined' "$work/asks.sites" | head -1)"; fi
+echo "ok   inline: always_inline and noinline are heard on functions, members, constructors, members defined outside the class, templates and lambdas, as __attribute__ in front and behind and as [[gnu::]]"
 
 # What the program expects of its conditions reaches the inliner.
 MLX_FX=2 MLX_FX_BACKEND=x86 MLX_FX_RA=scan MLX_FX_DUMP=sites:sites "$cc" -O2 -c -o "$work/expected.o" compiler/cc/tests/cpp/fxexpected.cpp > "$work/expected.sites" 2>&1 || fail "fxexpected.cpp does not compile: $(head -3 "$work/expected.sites")"

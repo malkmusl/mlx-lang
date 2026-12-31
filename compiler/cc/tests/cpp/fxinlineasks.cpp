@@ -56,4 +56,13 @@ int main() {
     r += smallStandard(given) + smallStandard(1) + smallBehind(given) + smallBehind(1) + Asks().smallMember(given) + Asks().smallMember(1);
     r += largeStandard(given) + largeStandard(1) + largeBehind(given) + largeBehind(1) + Asks().plainMember(given) + Asks().plainMember(1);
     printf("%u\n", r);
+    // A lambda asks behind its parameters.
+    auto largePlain = [&](unsigned x) __attribute__((always_inline)) { unsigned v = given; LARGE(v, x) return v; };
+    auto largeAny = [&](auto x) __attribute__((__always_inline__)) { unsigned v = given + 1; LARGE(v, x) return v; };
+    auto largeNamed = [&]<typename T>(T x) mutable __attribute__((always_inline)) -> T { T v = given + 2; LARGE(v, x) return v; };
+    auto smallPlain = [&](unsigned x) __attribute__((noinline)) { return x + given; };
+    auto smallAny = [&](auto x) __attribute__((__noinline__)) { return x + given; };
+    r = largePlain(given) + largePlain(1) + largeAny(given) + largeAny(1u) + largeNamed(given) + largeNamed(2u);
+    r += smallPlain(given) + smallPlain(1) + smallAny(given) + smallAny(1u);
+    printf("%u\n", r);
 }

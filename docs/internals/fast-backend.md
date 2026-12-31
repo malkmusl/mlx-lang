@@ -287,7 +287,9 @@ weight; a call counts two and its arguments) is within the site's limit:
 - a site on a way that ends in a trap or behind an unlikely branch is
   cold: only a body no larger than the call itself is taken;
 - an `always_inline` function (also when only the member's or the
-  template's declaration says so) is taken up to a very large size; it
+  template's declaration says so, or a lambda says it behind its
+  parameters, generic ones too) is taken up to a very large size and is
+  not counted as the caller's growth; it
   carries only the smallest bodies with it (five operations, or no
   larger than the call): what else it calls is decided where it goes,
   by how often that place runs;
