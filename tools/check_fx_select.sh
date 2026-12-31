@@ -6,7 +6,9 @@
 # be, and none where a store, a call, a second reader or `volatile` is in
 # the way; and on those of machineatomics.c: an atomic change without the
 # old value where nobody wants it; on those of fxbits.c: one bit asked by
-# a count; and on those of fxcoldcalls.c: no register saved for a call
+# a count; on those of fxmemorywidths.c: a place changed by the shift the
+# extension above the load asks for, and not where only its low part was
+# read; and on those of fxcoldcalls.c: no register saved for a call
 # seldom made. (check_fx.sh runs the programs.) What is
 # looked at is the compiler's own text of the finished code
 # (MLX_FX_DUMP=NAME:code).
@@ -21,9 +23,9 @@ cc=${1:-mlx-out/bin/mlx-cc}
 fail() { echo "FAIL $1" >&2; exit 1; }
 
 export MLX_FX=2 MLX_FX_BACKEND=x86 MLX_FX_CHECK=1
-for name in machineforms machineatomics fxbits fxcoldcalls; do
+for name in machineforms machineatomics fxbits fxmemorywidths fxcoldcalls; do
     source=compiler/cc/tests/$name.c
-    MLX_FX_DUMP=$(case $name in fxbits) echo b_;; fxcoldcalls) echo c_;; *) echo m_;; esac):code MLX_FX_STATS=1 "$cc" -O2 -c -o "$work/$name.o" "$source" > "$work/$name.code" 2>&1 || fail "$source does not compile: $(head -3 "$work/$name.code")"
+    MLX_FX_DUMP=$(case $name in fxbits) echo b_;; fxmemorywidths) echo w_;; fxcoldcalls) echo c_;; *) echo m_;; esac):code MLX_FX_STATS=1 "$cc" -O2 -c -o "$work/$name.o" "$source" > "$work/$name.code" 2>&1 || fail "$source does not compile: $(head -3 "$work/$name.code")"
     ! grep "not selected" "$work/$name.code" || fail "$source: selection left a function to the old back end"
     grep -v '^fx: ' "$work/$name.code" >> "$work/forms.code"
 done
@@ -81,6 +83,12 @@ only m_shift_level sar
 only m_negate neg
 only m_byte_sum add
 echo "ok   a change of what is in memory is one instruction: add, or, and, sar, shr, shl, neg, a byte's sum"
+only w_level_as_word shr
+only w_word_as_level sar
+for name in w_low_shifted w_low_level_shifted w_low_set w_low_turned w_low_with w_low_added w_low_up w_low_not w_low_negated; do
+    [[ $(memory "$name" | wc -l) == 2 ]] || fail "$name: not a load and a store: $(memory "$name" | tr '\n' ';')"
+done
+echo "ok   a shift in memory brings in what the value's extension says, not the place's type; a place whose low part alone was read is loaded and stored"
 count m_update_between 3
 count m_update_other 2
 [[ $(memory m_update_used | wc -l) -le 2 ]] || fail "m_update_used: more than a load and a store"
