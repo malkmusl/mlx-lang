@@ -586,6 +586,9 @@ private:
     // (The questions decided without the page that the main thread has not
     // come to: it does not answer.)
     unsigned m_wheelsUnheard WTF_GUARDED_BY_LOCK(m_stateLock) { 0 };
+    // (The last answer was that the sequence is the page's: the next one is
+    // waited for however long it takes.)
+    bool m_wheelWasThePages WTF_GUARDED_BY_LOCK(m_stateLock) { false };
     std::optional<PlatformWheelEvent> m_wheelAsked WTF_GUARDED_BY_LOCK(m_stateLock);
     Vector<PlatformWheelEvent> m_wheelHeld WTF_GUARDED_BY_LOCK(m_stateLock);
     // The steps on their way to the main thread, one task there for all that
@@ -593,6 +596,10 @@ private:
     // when another question went out after it.
     struct WheelForPage;
     RefPtr<WheelForPage> m_wheelForPage WTF_GUARDED_BY_LOCK(m_stateLock);
+    // The page's layers, and the scrolling tree's nodes with them, are being
+    // made anew (changeCompositor): the wheel's steps wait for the main
+    // thread, whose they are then.
+    std::atomic<bool> m_treeChanges { false };
     // The scrolling thread scrolled since the frame clock's last tick: the
     // tree is ticked (its positions applied where the main thread is late).
     bool m_treeMoved WTF_GUARDED_BY_LOCK(m_stateLock) { false };

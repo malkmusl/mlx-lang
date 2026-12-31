@@ -917,7 +917,8 @@ echo "ok   a drag of the scrollbar, Page Down and Down scroll the page to $paged
 # that a page that takes 60 ms for each is through a moment after the
 # wheel's last). "moves": the page's rows in every frame taken
 # (MLX_TEST_WHEEL_COLUMN), an update under way most of the time and a scroll
-# moved by both threads: never further up than the frame before.
+# moved by both threads: never further up than the frame before. And the
+# window's picture at the end, after each.
 thread_wheel=5000,120,16,30,400,300,1,204060
 while read -r name query wait scrolled asked by_deadline title what <&3; do
     # (The first as Voyager composes here, by a Vulkan device where there is
@@ -926,7 +927,7 @@ while read -r name query wait scrolled asked by_deadline title what <&3; do
     by=MLX_COMPOSITING=cpu
     [[ $name == hung ]] && by=
     write_runner "$work/voyager-threadscroll" "file://$repo_root/projects/voyager/tests/threadscroll.html?$query" MLX_TEST_WHEEL=$thread_wheel MLX_TEST_WHEEL_COLUMN="$work/threadscroll.columns" MLX_TRACE_COMPOSITOR=1 $by
-    printf 'wait %d\nclose\n' "$wait" > "$work/threadscroll.script"
+    printf 'wait %d\nshot %s\nclose\n' "$wait" "$work/threadscroll.ppm" > "$work/threadscroll.script"
     rm -f "$work/threadscroll.columns"
     run_scenario "threadscroll-$name" "$work/threadscroll.script" "$work/voyager-threadscroll"
     log=$work/voyager.log
@@ -949,6 +950,31 @@ while read -r name query wait scrolled asked by_deadline title what <&3; do
         (( got_moved == 0 )) || { cat "$log" >&2; fail "$what: something scrolled ($line)"; }
         echo "ok   $what: nothing scrolls, the page hears every step first"
     fi
+    # (What the window shows then: the page's rows from top to bottom where
+    # its script says it is, none of its ground nor of the window's.)
+    shown=$(python3 -I - "$work/threadscroll.ppm" "$page_x0" "$page_y0" "$page_h" "$(( scrolled ? 3600 : 0 ))" "$name" << 'EOF'
+import colorsys, sys
+data = open(sys.argv[1], "rb").read()
+width, height = (int(part) for part in data.split(b"\n", 2)[1].split())
+pixels = data[len(data) - width * height * 3:]
+left, top, tall, position, fixed = *(int(part) for part in sys.argv[2:6]), sys.argv[6] == "fixed"
+wrong = []
+for line in range(top, top + tall, 4):
+    place = line - top + position - (200 if fixed else 0)
+    if place % 96 < 2 or place % 96 > 93:
+        continue
+    row = place // 96
+    wanted = [round(255 * part) for part in colorsys.hls_to_rgb(row * 37 % 360 / 360, (45 + row % 3 * 10) / 100, 0.7)]
+    at = (line * width + left + 700) * 3
+    if max(abs(a - b) for a, b in zip(wanted, pixels[at:at + 3])) > 3:
+        wrong.append((line - top, pixels[at:at + 3].hex(), bytes(wanted).hex()))
+if wrong:
+    print(f"{len(wrong)} of {tall // 4} places wrong, the first {wrong[:3]} (from the page's top, shown, wanted)")
+else:
+    print("whole")
+EOF
+)
+    [[ "$shown" == whole ]] || { cat "$log" >&2; fail "$what: the window does not show the page where it is ($shown)"; }
     if [[ $name == moves ]]; then
         back=$(python3 -I - "$work/threadscroll.columns" << 'EOF'
 import colorsys, sys

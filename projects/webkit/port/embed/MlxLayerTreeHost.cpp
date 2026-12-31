@@ -3221,14 +3221,41 @@ void MlxLayerTreeHost::leaveCompositor()
         mlxFreeUnusedTextures();
 }
 
+// Where the page is scrolled, for the layers of it: private to upstream's
+// coordinator, which calls it for every scroll it hears of.
+struct MlxReconcileScroll {
+    using Type = void (AsyncScrollingCoordinator::*)(LocalFrameView&, const FloatPoint&, const std::optional<LayoutViewportOriginOrOverrideRect>&, ScrollType, ViewportRectStability, ScrollingLayerPositionAction);
+    friend Type mlxPrivateMember(MlxReconcileScroll);
+};
+template struct MlxPrivateMember<MlxReconcileScroll, &AsyncScrollingCoordinator::reconcileScrollingState>;
+
 // The page taken from its compositor to the one it is to have now
 // (startCompositor), and its layers made anew, since a layer hands what it
 // holds (its tiles, its images, its size) to a compositor once.
+//
+// The scrolling tree's nodes go with the layers, and new ones come. What the
+// scrolling thread scrolled and the page has not heard of is taken over
+// before (a wheel's last steps were lost with the graphics card), and what
+// the wheel does meanwhile waits for the main thread (scrollOnThread).
 void MlxLayerTreeHost::changeCompositor()
 {
     RefPtr page = m_page.get();
     if (!page || m_invalidated)
         return;
+    m_treeChanges = true;
+    auto treeChangesNoLonger = makeScopeExit([this] { m_treeChanges = false; });
+    bool scrolls;
+    {
+        Locker locker { m_stateLock };
+        scrolls = !!m_scrollingTree;
+    }
+    if (scrolls) {
+        // (The step it is at: it waits for the main thread only for a time.)
+        BinarySemaphore done;
+        ScrollingThread::dispatch([&done] { done.signal(); });
+        done.wait();
+        takeOverScrolls();
+    }
     {
         // (Nobody takes a frame between the two compositors: m_takeLock.)
         Locker take { m_takeLock };
@@ -3286,10 +3313,18 @@ void MlxLayerTreeHost::changeCompositor()
     }
     m_didChangeLayers = true;
     page->layoutIfNeeded();
-    eachView([](RenderView& view) {
+    RefPtr coordinator = dynamicDowncast<AsyncScrollingCoordinator>(page->scrollingCoordinator());
+    eachView([&](RenderView& view) {
         view.layer()->setDescendantsNeedUpdateBackingAndHierarchyTraversal();
         view.layer()->setDescendantsNeedCompositingRequirementsTraversal();
         view.compositor().updateCompositingLayers(CompositingUpdateType::AfterLayout);
+        // (Where a frame is scrolled its new layers hear from the scrolling
+        // tree alone, the compositor's; the main thread's own, by which it
+        // says what is in sight and has tiles, with the next scroll. Before
+        // that the page was white where it was looked at.)
+        Ref frameView = view.frameView();
+        if (coordinator && coordinator->coordinatesScrollingForFrameView(frameView))
+            (coordinator.get()->*mlxPrivateMember(MlxReconcileScroll { }))(frameView, frameView->scrollPosition(), std::nullopt, ScrollType::Programmatic, ViewportRectStability::Stable, ScrollingLayerPositionAction::Set);
     });
     updateRendering();
 }
@@ -3786,8 +3821,11 @@ void MlxLayerTreeHost::composite(SkCanvas& canvas, Vector<IntRect>* damage)
 // come to it since has 50 ms for the next (what WebKit gives a gesture's
 // first event, ThreadedScrollingTree's maxAllowableMainThreadDelay, which a
 // wheel without phases never gets: waitForEventToBeProcessedByMainThread
-// returns at once for it). One question is out at a time; the steps that come meanwhile wait for its
-// answer (m_wheelHeld). No answer in time: the sequence is let pass, the
+// returns at once for it). A page whose last answer was that the sequence is
+// its own has all the time it takes, as it had before: on a loaded machine
+// the one that computes 300 of 350 ms was later than 400, and the page
+// around its map moved. One question is out at a time; the steps that come
+// meanwhile wait for its answer (m_wheelHeld). No answer in time: the sequence is let pass, the
 // steps that waited scroll on the scrolling thread, and so does the first
 // unless the main thread is in the middle of it (then it scrolls it itself
 // when its listener returns, as it always did: nothing scrolls twice). The
@@ -4043,10 +4081,12 @@ void MlxLayerTreeHost::wheelOnThread(Ref<ThreadedScrollingTree>&& threadedTree, 
             m_wheelForPage = nullptr;
             ++m_wheelsAsked;
             MLX_CHAIN("scroll", "wheel: the page is asked first (steps %u, question %llu)", static_cast<unsigned>(steps.toRaw()), static_cast<unsigned long long>(m_wheelQuestion));
-            RunLoop::currentSingleton().dispatchAfter(m_wheelsUnheard ? wheelAnswerDueOfSilent : wheelAnswerDue, [this, alive = m_alive, question = m_wheelQuestion] {
-                if (alive->load())
-                    wheelDeadline(question);
-            });
+            if (!m_wheelWasThePages) {
+                RunLoop::currentSingleton().dispatchAfter(m_wheelsUnheard ? wheelAnswerDueOfSilent : wheelAnswerDue, [this, alive = m_alive, question = m_wheelQuestion] {
+                    if (alive->load())
+                        wheelDeadline(question);
+                });
+            }
             RunLoop::mainSingleton().dispatch([this, alive = m_alive, question = m_wheelQuestion, event, steps] {
                 if (alive->load())
                     wheelAskedOfPage(question, event, steps);
@@ -4078,8 +4118,19 @@ void MlxLayerTreeHost::wheelAskedOfPage(uint64_t question, const PlatformWheelEv
     });
     RefPtr page = m_page.get();
     RefPtr frame = page ? page->localMainFrame() : nullptr;
-    if (!frame)
+    if (!frame) {
+        // (Nobody to answer, and nothing to scroll: the question may have no
+        // deadline that would close it.)
+        Locker locker { m_stateLock };
+        if (m_wheelQuestion == question) {
+            m_wheelQuestion = 0;
+            m_wheelAsked = std::nullopt;
+            m_wheelsUnderway -= std::exchange(m_wheelHeld, { }).size();
+            m_wheelWasThePages = false;
+        } else
+            --m_wheelsUnheard;
         return;
+    }
     {
         Locker locker { m_stateLock };
         if (m_wheelQuestion == question)
@@ -4096,6 +4147,7 @@ void MlxLayerTreeHost::wheelAskedOfPage(uint64_t question, const PlatformWheelEv
     bool prevented = result.second.contains(EventHandling::DefaultPrevented);
     bool mainThreads = !prevented && onlyMainThreadScrollsAt(*page, *frame, event.position());
     Locker locker { m_stateLock };
+    m_wheelWasThePages = prevented || mainThreads;
     if (m_wheelQuestion != question) {
         MLX_CHAIN("main", "wheel: the page's answer comes after its time (%s), the sequence scrolls already", prevented ? "prevented" : "let pass");
         return;
@@ -4133,6 +4185,14 @@ void MlxLayerTreeHost::wheelDeadline(uint64_t question)
         Locker locker { m_stateLock };
         if (m_wheelQuestion != question)
             return;
+        if (m_treeChanges.load()) {
+            // (There is no node to scroll: when there is one again.)
+            RunLoop::currentSingleton().dispatchAfter(10_ms, [this, alive = m_alive, question] {
+                if (alive->load())
+                    wheelDeadline(question);
+            });
+            return;
+        }
         m_wheelQuestion = 0;
         m_wheelSequence = WheelSequence::LetPass;
         first = std::exchange(m_wheelAsked, std::nullopt);
@@ -4163,6 +4223,14 @@ void MlxLayerTreeHost::wheelDeadline(uint64_t question)
 void MlxLayerTreeHost::scrollOnThread(ThreadedScrollingTree& tree, const PlatformWheelEvent& event, OptionSet<WheelEventProcessingSteps> steps)
 {
     MLX_CHAIN("scroll", "wheel: its thread has it");
+    if (m_treeChanges.load()) {
+        // (changeCompositor: the node that would scroll is on its way out.
+        // The main thread scrolls when it is through.)
+        steps.remove(WheelEventProcessingSteps::AsyncScrolling);
+        steps.add(WheelEventProcessingSteps::SynchronousScrolling);
+        wheelToMainThread(event, steps);
+        return;
+    }
     auto result = tree.handleWheelEvent(event, steps);
     MLX_CHAIN("scroll", "wheel handled%s", result.needsMainThreadProcessing() ? ", the main thread's part sent there" : "");
     ++m_wheelsScrolledAtOnce;
@@ -4345,13 +4413,14 @@ MlxLayerTreeHost::WheelCounts MlxLayerTreeHost::wheelCounts() const
 // (takeFrameFromAnyThread; on the card's path no second frame is composed
 // before the first is taken), and looks at each: how much of it is bare, the
 // ground's colour or BARE's (RRGGBB, the page's own ground), where the
-// scroll ran ahead of what was painted; MLX_TEST_WHEEL_SHOT=FILE: the last
-// frame taken written there, a PPM picture; MLX_TEST_WHEEL_COLUMN=FILE: of
-// every frame taken a line, the milliseconds since the wheel began and the
-// pixels of its column 2 from the top, each colour with the row it begins at
-// (ROW:RRGGBB), so that a page of coloured rows says where it was in each:
-// one that is scrolled down only never goes up again. It says what came of
-// it: "test wheel: ...".
+// scroll ran ahead of what was painted. (What is taken here the window does
+// not hear of; it takes the last frame whole when the wheel has ended.)
+// MLX_TEST_WHEEL_SHOT=FILE: the last frame taken written there, a PPM
+// picture; MLX_TEST_WHEEL_COLUMN=FILE: of every frame taken a line, the
+// milliseconds since the wheel began and the pixels of its column 2 from the
+// top, each colour with the row it begins at (ROW:RRGGBB), so that a page of
+// coloured rows says where it was in each: one that is scrolled down only
+// never goes up again. It says what came of it: "test wheel: ...".
 void MlxLayerTreeHost::startTestWheel()
 {
     const char* variable = getenv("MLX_TEST_WHEEL");
@@ -4501,6 +4570,20 @@ void MlxLayerTreeHost::startTestWheel()
         }
         if (pixels)
             munmap(pixels, static_cast<size_t>(taken.width()) * taken.height() * 4);
+        if (!takes)
+            return;
+        // (What changed is told to one taker, once: the window heard nothing
+        // of what the frames taken here had changed, and showed the page as
+        // it was before them for good, white where its tiles came last. It
+        // takes the last one whole.)
+        {
+            Locker locker { m_frameLock };
+            if (!m_hasFrame)
+                return;
+            m_frameDamageFull = true;
+            sayNewFrameLocked();
+        }
+        sayFrameReady();
     })->detach();
 }
 
