@@ -1,6 +1,755 @@
-// Live intervals and use positions (design 7.2).
+// Live intervals and use positions (design 7.2): per virtual register
+// the sorted ranges [from, to) of positions where it holds a value that
+// is still read, and the positions where an instruction names it, each
+// with what the instruction needs there (a register, or a register or
+// the slot). Built from ra/live.mlx's sets in one backward walk over
+// the linear order; a register with several definitions (a phi's, a
+// two-address result) is one interval with holes like any other.
 //
-// The foundation's form holds nothing yet. Lane 6.
+// The registers an instruction destroys, the operands with a fixed
+// register and the K_PHYS operands become the "fixed" ranges of the
+// physical registers. A virtual register with a C_FIXED operand lives
+// in that register for its whole (short) life: selection makes a fresh
+// one by a copy for every fixed operand (12.1 C23).
+//
+// An interval is split at a position into two; the pieces of one
+// virtual register form a chain in the order of their positions.
+const ir = @import("../ir.mlx")
 const mir = @import("../mir.mlx")
+const insts = @import("../x86/insts.mlx")
+const regs = @import("../x86/regs.mlx")
+const live = @import("./live.mlx")
 
-pub const BUILT: bool = false
+pub const BUILT: bool = true
+
+pub const NONE32: u32 = 0xFFFFFFFF
+// Interval.reg: not decided yet; in the slot (a rematerialized one:
+// nowhere).
+pub const NOREG: u32 = 0xFFFFFFFF
+pub const SPILL: u32 = 0xFFFFFFFE
+
+// Use.flags. U_MUST: the instruction needs a register there. U_DEF: it
+// writes. U_TIED: the write of an operand that is also read (one
+// operand, one place): no split between the two positions.
+pub const U_MUST: u32 = 1
+pub const U_DEF: u32 = 2
+pub const U_TIED: u32 = 4
+
+// Interval.flags. I_FORCE: it starts where no code can be put, so it is
+// in its slot up to the next place that needs a register. I_FIXED: its
+// register was given before the scan.
+pub const I_FORCE: u32 = 1
+pub const I_FIXED: u32 = 2
+
+// Why a function is not allocated (Alloc.failure).
+pub const FAIL_NONE: u32 = 0
+pub const FAIL_MEMORY: u32 = 1
+pub const FAIL_FIXED: u32 = 2
+pub const FAIL_STACK: u32 = 3
+pub const FAIL_REGISTERS: u32 = 4
+pub const FAIL_EDGE: u32 = 5
+pub const FAIL_SPLIT: u32 = 6
+pub const FAIL_SIZE: u32 = 7
+pub const FAIL_REUSE: u32 = 8
+pub const FAIL_WORK: u32 = 9
+pub const FAIL_COUNT: u32 = 10
+
+pub fn failureName(code: u32) -> []const u8 {
+    if code == FAIL_MEMORY { return "the live sets are too large" }
+    if code == FAIL_FIXED { return "a fixed register is asked for over other uses of it" }
+    if code == FAIL_STACK { return "an operand constrained to the stack" }
+    if code == FAIL_REGISTERS { return "more registers needed at one instruction than there are" }
+    if code == FAIL_EDGE { return "moves on a critical edge or before a branch that reads registers" }
+    if code == FAIL_SPLIT { return "no place to split an interval" }
+    if code == FAIL_SIZE { return "too many positions" }
+    if code == FAIL_REUSE { return "a reused input that is no register" }
+    if code == FAIL_WORK { return "the scan's work limit" }
+    return "none"
+}
+
+pub const Interval = struct {
+    vreg: u32
+    // The first range and the first use (NONE32: none), each a list in
+    // the order of the positions.
+    ranges: u32
+    uses: u32
+    from: u32
+    to: u32
+    // A register (0-15 general, 16-31 float), NOREG or SPILL.
+    reg: u32
+    // The next piece of the same virtual register.
+    next: u32
+    flags: u32
+    // Wishes: the register itself, or the one another virtual register
+    // has at a position.
+    hintReg: u32
+    hintVreg: u32
+    hintPos: u32
+    // The scan's cursors: the first range that ends after the scan's
+    // position, the first use at or after it.
+    cur: u32
+    useCur: u32
+}
+
+pub const Range = struct {
+    from: u32
+    to: u32
+    next: u32
+}
+
+pub const Use = struct {
+    pos: u32
+    flags: u32
+    next: u32
+}
+
+pub const Alloc = struct {
+    m: *mir.MFunc
+    s: *ir.Session
+    rows: [*]insts.Row
+    live: live.Live
+    intervals: [*]Interval
+    intervalCount: u32
+    intervalCap: u32
+    ranges: [*]Range
+    rangeCount: u32
+    rangeCap: u32
+    uses: [*]Use
+    useCount: u32
+    useCap: u32
+    // Per virtual register: rematerialized instead of kept in a slot;
+    // some piece is in the slot; the slot's number.
+    remat: [*]u8
+    needsSlot: [*]u8
+    slotOf: [*]u32
+    // Per virtual register: the register its C_FIXED operands name.
+    fixedReg: [*]u32
+    // The fixed ranges of register r: fixedFrom/fixedTo[fixedStart[r] ..
+    // fixedStart[r + 1]), sorted, disjoint.
+    fixedStart: [*]u32
+    fixedFrom: [*]u32
+    fixedTo: [*]u32
+    // The registers values may have: general (bits 0-15), float (bits
+    // 0-15 for 16-31).
+    gpMask: u32
+    xmmMask: u32
+    usedCalleeSaved: u32
+    // Per operand of MFunc.operands: its place.
+    locations: [*]u32
+    locationCap: u32
+    slotCount: u32
+    scratchSlot: u32
+    splits: u32
+    spills: u32
+    remats: u32
+    moves: u32
+    work: u64
+    failure: u32
+    // The position the scan stopped at (for looking at a refusal).
+    failurePos: u32
+}
+
+pub fn newInterval(a: *Alloc, vreg: u32) -> u32 {
+    if a.*.intervalCount == a.*.intervalCap {
+        const larger = a.*.intervalCap * 2 + 16
+        unsafe { a.*.intervals = @ptrCast([*]Interval, ir.grow(a.*.s, @ptrCast([*]u8, a.*.intervals), @intCast(usize, a.*.intervalCap) * @sizeOf(Interval), @intCast(usize, larger) * @sizeOf(Interval), 4)) }
+        a.*.intervalCap = larger
+    }
+    const id = a.*.intervalCount
+    a.*.intervalCount += 1
+    const it = &a.*.intervals[id]
+    it.*.vreg = vreg
+    it.*.ranges = NONE32
+    it.*.uses = NONE32
+    it.*.from = 0
+    it.*.to = 0
+    it.*.reg = NOREG
+    it.*.next = NONE32
+    it.*.flags = 0
+    it.*.hintReg = NONE32
+    it.*.hintVreg = NONE32
+    it.*.hintPos = 0
+    it.*.cur = NONE32
+    it.*.useCur = NONE32
+    return id
+}
+
+fn newRange(a: *Alloc, from: u32, to: u32, next: u32) -> u32 {
+    if a.*.rangeCount == a.*.rangeCap {
+        const larger = a.*.rangeCap * 2 + 16
+        unsafe { a.*.ranges = @ptrCast([*]Range, ir.grow(a.*.s, @ptrCast([*]u8, a.*.ranges), @intCast(usize, a.*.rangeCap) * @sizeOf(Range), @intCast(usize, larger) * @sizeOf(Range), 4)) }
+        a.*.rangeCap = larger
+    }
+    const id = a.*.rangeCount
+    a.*.rangeCount += 1
+    a.*.ranges[id].from = from
+    a.*.ranges[id].to = to
+    a.*.ranges[id].next = next
+    return id
+}
+
+fn newUse(a: *Alloc, pos: u32, flags: u32, next: u32) -> u32 {
+    if a.*.useCount == a.*.useCap {
+        const larger = a.*.useCap * 2 + 16
+        unsafe { a.*.uses = @ptrCast([*]Use, ir.grow(a.*.s, @ptrCast([*]u8, a.*.uses), @intCast(usize, a.*.useCap) * @sizeOf(Use), @intCast(usize, larger) * @sizeOf(Use), 4)) }
+        a.*.useCap = larger
+    }
+    const id = a.*.useCount
+    a.*.useCount += 1
+    a.*.uses[id].pos = pos
+    a.*.uses[id].flags = flags
+    a.*.uses[id].next = next
+    return id
+}
+
+// While building (backwards): [from, to) in front of the ranges of v.
+fn addRange(a: *Alloc, v: u32, from: u32, to: u32) -> void {
+    const it = &a.*.intervals[v]
+    const head = it.*.ranges
+    if head != NONE32 && to >= a.*.ranges[head].from {
+        if from < a.*.ranges[head].from { a.*.ranges[head].from = from }
+        if to > a.*.ranges[head].to { a.*.ranges[head].to = to }
+        return
+    }
+    it.*.ranges = newRange(a, from, to, head)
+}
+
+fn addUse(a: *Alloc, v: u32, pos: u32, flags: u32) -> void {
+    const it = &a.*.intervals[v]
+    it.*.uses = newUse(a, pos, flags, it.*.uses)
+}
+
+// Sorts words[0..count) (a heap sort: no recursion, no extra memory).
+pub fn sort(words: [*]u64, count: usize) -> void {
+    if count < 2 { return }
+    var start = count / 2
+    var end = count
+    while end > 1 {
+        if start > 0 {
+            start -= 1
+        } else {
+            end -= 1
+            const top = words[end]
+            words[end] = words[0]
+            words[0] = top
+        }
+        var root = start
+        while root * 2 + 1 < end {
+            var child = root * 2 + 1
+            if child + 1 < end && words[child] < words[child + 1] { child += 1 }
+            if words[root] >= words[child] { break }
+            const swap = words[root]
+            words[root] = words[child]
+            words[child] = swap
+            root = child
+        }
+    }
+}
+
+// The class a virtual register's value is of.
+pub inline fn classOf(a: *const Alloc, v: u32) -> u32 { return @intCast(u32, a.*.m.*.vregs[v].class) }
+
+// Whether a register (0-31) may hold a value.
+pub inline fn allocatable(a: *const Alloc, reg: u32) -> bool {
+    if reg < 16 { return (a.*.gpMask >> @intCast(u5, reg)) & 1 != 0 }
+    return (a.*.xmmMask >> @intCast(u5, reg - 16)) & 1 != 0
+}
+
+fn packFixed(reg: u32, from: u32, to: u32, pre: u64) -> u64 {
+    return (@intCast(u64, reg) << 58) | (@intCast(u64, from) << 30) | (@intCast(u64, to) << 2) | pre
+}
+
+// The intervals of every virtual register (interval v is register v's
+// first piece) and the fixed ranges. false: Alloc.failure says why.
+pub fn build(a: *Alloc) -> bool {
+    const m = a.*.m
+    const s = a.*.s
+    const l = &a.*.live
+    const vregs = m.*.vregCount
+    if l.*.things >= 0x8000000 {
+        a.*.failure = FAIL_SIZE
+        return false
+    }
+    a.*.intervalCap = vregs + vregs / 2 + 16
+    a.*.rangeCap = vregs * 2 + 16
+    a.*.useCap = m.*.operandCount + 16
+    unsafe {
+        a.*.intervals = @ptrCast([*]Interval, ir.alloc(s, @intCast(usize, a.*.intervalCap) * @sizeOf(Interval), 4))
+        a.*.ranges = @ptrCast([*]Range, ir.alloc(s, @intCast(usize, a.*.rangeCap) * @sizeOf(Range), 4))
+        a.*.uses = @ptrCast([*]Use, ir.alloc(s, @intCast(usize, a.*.useCap) * @sizeOf(Use), 4))
+    }
+    a.*.intervalCount = 0
+    a.*.rangeCount = 0
+    a.*.useCount = 0
+    a.*.remat = live.u8s(s, @intCast(usize, vregs))
+    a.*.needsSlot = live.u8s(s, @intCast(usize, vregs))
+    a.*.slotOf = live.u32s(s, @intCast(usize, vregs))
+    a.*.fixedReg = live.u32s(s, @intCast(usize, vregs))
+    const defs = live.u32s(s, @intCast(usize, vregs))
+    var v: u32 = 0
+    while v < vregs {
+        const id = newInterval(a, v)
+        a.*.fixedReg[v] = NONE32
+        a.*.slotOf[v] = NONE32
+        v += 1
+    }
+    // The moves between two virtual registers (for the wishes) and the
+    // fixed ranges' entries.
+    var move_count: usize = 0
+    const move_list = live.u32s(s, @intCast(usize, m.*.instCount) * 3)
+    var fixed_cap: usize = 256
+    var fixed_count: usize = 0
+    var fixed_list = live.u64s(s, fixed_cap)
+    var last_phys: [32]u32 = undefined
+    var k = m.*.blockCount
+    while k > 0 {
+        k -= 1
+        const b = m.*.order[k]
+        const from = l.*.blockFrom[b]
+        const to = l.*.blockTo[b]
+        const out = live.liveOutOf(l, b)
+        var g: u32 = 0
+        while g < l.*.globals {
+            if out[@intCast(usize, g >> 6)] == 0 {
+                g = (g | 63) + 1
+                continue
+            }
+            if live.bit(out, g) { addRange(a, l.*.globalVreg[g], from, to) }
+            g += 1
+        }
+        var i = m.*.blocks[b].first + m.*.blocks[b].count
+        while i > m.*.blocks[b].first {
+            i -= 1
+            const inst = &m.*.insts[i]
+            const p = l.*.instPos[i]
+            const count = @intCast(u32, inst.*.count)
+            // The one operand that may be the slot: the first C_ANY, and
+            // none when the instruction has a memory operand of its own.
+            var any: u32 = NONE32
+            var has_memory = false
+            var n: u32 = 0
+            while n < count {
+                const word = m.*.operands[inst.*.first + n]
+                if mir.kindOf(word) == mir.K_MEMDESC { has_memory = true }
+                if any == NONE32 && mir.kindOf(word) == mir.K_REG && mir.constraintOf(word) == mir.C_ANY && !mir.isTemp(word) { any = n }
+                n += 1
+            }
+            if has_memory { any = NONE32 }
+            // A definition in the register of input 0: the two are one
+            // place, a register.
+            const reuse_def = live.reuseDef(m, i)
+            const reuse_in = if reuse_def != NONE32 { live.reusedInput(m, i, reuse_def) } else { NONE32 }
+            if reuse_in != NONE32 && any == reuse_in { any = NONE32 }
+            // What is written (after what follows, before what it reads).
+            n = 0
+            while n < count {
+                const word = m.*.operands[inst.*.first + n]
+                if mir.kindOf(word) == mir.K_REG {
+                    const reg = mir.payloadOf(word)
+                    const constraint = mir.constraintOf(word)
+                    if constraint == mir.C_STACK {
+                        a.*.failure = FAIL_STACK
+                        return false
+                    }
+                    if constraint == mir.C_FIXED {
+                        const wanted = @intCast(u32, mir.fixedOf(word)) & 31
+                        if a.*.fixedReg[reg] != NONE32 && a.*.fixedReg[reg] != wanted {
+                            a.*.failure = FAIL_FIXED
+                            return false
+                        }
+                        a.*.fixedReg[reg] = wanted
+                    }
+                    var flags: u32 = U_MUST
+                    if n == any && m.*.vregs[reg].flags & mir.V_REMAT == 0 { flags = 0 }
+                    if mir.isTemp(word) {
+                        // (In its register over the whole instruction.)
+                        addRange(a, reg, p, p + 2)
+                        addUse(a, reg, p + 1, U_MUST | U_DEF | U_TIED)
+                        addUse(a, reg, p, U_MUST | U_DEF)
+                    } else if live.writes(word) {
+                        defs[reg] += 1
+                        const role = mir.roleOf(word)
+                        const dp = if mir.isEarly(word) { p } else { p + 1 }
+                        const head = a.*.intervals[reg].ranges
+                        if head != NONE32 && a.*.ranges[head].from == from && a.*.ranges[head].to > dp {
+                            a.*.ranges[head].from = dp
+                        } else {
+                            addRange(a, reg, dp, p + 2)
+                        }
+                        // (An early definition is written during the
+                        // instruction: it keeps its place to its end.)
+                        if mir.isEarly(word) { addUse(a, reg, p + 1, flags | U_DEF | U_TIED) }
+                        addUse(a, reg, dp, flags | U_DEF | (if role == mir.ROLE_USE_DEF || n == reuse_def { U_TIED } else { 0 }))
+                    }
+                }
+                n += 1
+            }
+            // What is read.
+            n = 0
+            while n < count {
+                const word = m.*.operands[inst.*.first + n]
+                if mir.kindOf(word) == mir.K_REG && live.reads(word) {
+                    const reg = mir.payloadOf(word)
+                    var flags: u32 = U_MUST
+                    if n == any && m.*.vregs[reg].flags & mir.V_REMAT == 0 { flags = 0 }
+                    addRange(a, reg, from, p + 1)
+                    addUse(a, reg, p, flags)
+                }
+                n += 1
+            }
+            const row = &a.*.rows[inst.*.op]
+            if row.*.flags & insts.IS_MOVE != 0 && count == 2 {
+                const w0 = m.*.operands[inst.*.first]
+                const w1 = m.*.operands[inst.*.first + 1]
+                if mir.kindOf(w0) == mir.K_REG && mir.kindOf(w1) == mir.K_REG && mir.roleOf(w0) == mir.ROLE_DEF && live.reads(w1) && mir.classOf(w0) == mir.classOf(w1) {
+                    move_list[move_count * 3] = mir.payloadOf(w0)
+                    move_list[move_count * 3 + 1] = mir.payloadOf(w1)
+                    move_list[move_count * 3 + 2] = p
+                    move_count += 1
+                }
+            }
+        }
+        // Forwards: what the instructions destroy, and the registers
+        // named by themselves.
+        var r: u32 = 0
+        while r < 32 {
+            last_phys[r] = from
+            r += 1
+        }
+        i = m.*.blocks[b].first
+        while i < m.*.blocks[b].first + m.*.blocks[b].count {
+            const inst = &m.*.insts[i]
+            const p = l.*.instPos[i]
+            var mask = live.clobbersGp(l, i) | (live.clobbersXmm(l, i) << 16)
+            var n: u32 = 0
+            while n < @intCast(u32, inst.*.count) {
+                const word = m.*.operands[inst.*.first + n]
+                if mir.kindOf(word) == mir.K_PHYS {
+                    const reg = live.physOf(word)
+                    const role = mir.roleOf(word)
+                    if role != mir.ROLE_DEF && allocatable(a, reg) {
+                        if fixed_count + 40 > fixed_cap {
+                            unsafe { fixed_list = @ptrCast([*]u64, ir.grow(s, @ptrCast([*]u8, fixed_list), fixed_cap * 8, fixed_cap * 16, 8)) }
+                            fixed_cap *= 2
+                        }
+                        fixed_list[fixed_count] = packFixed(reg, last_phys[reg], p + 1, 0)
+                        fixed_count += 1
+                    }
+                    if role == mir.ROLE_DEF || role == mir.ROLE_USE_DEF {
+                        mask |= @intCast(u32, 1) << @intCast(u5, reg)
+                        last_phys[reg] = p + 1
+                    }
+                }
+                n += 1
+            }
+            a.*.usedCalleeSaved |= mask & regs.CALLEE_SAVED
+            if mask != 0 {
+                if fixed_count + 40 > fixed_cap {
+                    unsafe { fixed_list = @ptrCast([*]u64, ir.grow(s, @ptrCast([*]u8, fixed_list), fixed_cap * 8, fixed_cap * 16, 8)) }
+                    fixed_cap *= 2
+                }
+                r = 0
+                while r < 32 {
+                    if (mask >> @intCast(u5, r)) & 1 != 0 && allocatable(a, r) {
+                        fixed_list[fixed_count] = packFixed(r, p + 1, p + 2, 0)
+                        fixed_count += 1
+                    }
+                    r += 1
+                }
+            }
+            i += 1
+        }
+    }
+    // Extents, cursors, rematerialization, the registers given before.
+    v = 0
+    while v < vregs {
+        const it = &a.*.intervals[v]
+        if it.*.ranges != NONE32 {
+            it.*.from = a.*.ranges[it.*.ranges].from
+            var r = it.*.ranges
+            while a.*.ranges[r].next != NONE32 { r = a.*.ranges[r].next }
+            it.*.to = a.*.ranges[r].to
+            it.*.cur = it.*.ranges
+            it.*.useCur = it.*.uses
+            const vr = &m.*.vregs[v]
+            if vr.*.flags & mir.V_REMAT != 0 && vr.*.remat != NONE32 && defs[v] == 1 && a.*.fixedReg[v] == NONE32 && rematerializable(a, vr.*.remat, v) { a.*.remat[v] = 1 }
+            if a.*.fixedReg[v] != NONE32 {
+                const reg = a.*.fixedReg[v]
+                const class_ok = if classOf(a, v) == 0 { reg < 16 } else { reg >= 16 }
+                if !class_ok || !allocatable(a, reg) {
+                    a.*.failure = FAIL_FIXED
+                    return false
+                }
+                it.*.reg = reg
+                it.*.flags |= I_FIXED
+                if reg < 16 { a.*.usedCalleeSaved |= (@intCast(u32, 1) << @intCast(u5, reg)) & regs.CALLEE_SAVED }
+                r = it.*.ranges
+                while r != NONE32 {
+                    if fixed_count + 40 > fixed_cap {
+                        unsafe { fixed_list = @ptrCast([*]u64, ir.grow(s, @ptrCast([*]u8, fixed_list), fixed_cap * 8, fixed_cap * 16, 8)) }
+                        fixed_cap *= 2
+                    }
+                    fixed_list[fixed_count] = packFixed(reg, a.*.ranges[r].from, a.*.ranges[r].to, 1)
+                    fixed_count += 1
+                    r = a.*.ranges[r].next
+                }
+            }
+        }
+        v += 1
+    }
+    // The wishes of the moves (walked backwards, so the first move of a
+    // register is the last one seen and wins).
+    var q: usize = 0
+    while q < move_count {
+        const to_reg = move_list[q * 3]
+        const from_reg = move_list[q * 3 + 1]
+        if a.*.fixedReg[to_reg] != NONE32 {
+            a.*.intervals[from_reg].hintReg = a.*.fixedReg[to_reg]
+        } else {
+            a.*.intervals[to_reg].hintVreg = from_reg
+            a.*.intervals[to_reg].hintPos = move_list[q * 3 + 2]
+        }
+        q += 1
+    }
+    // The fixed ranges: sorted by register and start, checked, joined.
+    sort(fixed_list, fixed_count)
+    a.*.fixedStart = live.u32s(s, 34)
+    a.*.fixedFrom = live.u32s(s, fixed_count)
+    a.*.fixedTo = live.u32s(s, fixed_count)
+    var out_count: u32 = 0
+    var reg_now: u32 = 0
+    var first_of_reg = true
+    // Ends of the entries that start before the current start (each
+    // kind), and of those that start with it.
+    var pre_end: u32 = 0
+    var other_end: u32 = 0
+    var group_from: u32 = 0
+    var group_pre: u32 = 0
+    var group_other: u32 = 0
+    q = 0
+    while q < fixed_count {
+        const word = fixed_list[q]
+        const reg = @intCast(u32, word >> 58)
+        const from = @intCast(u32, (word >> 30) & 0xFFFFFFF)
+        const to = @intCast(u32, (word >> 2) & 0xFFFFFFF)
+        const pre = word & 1 != 0
+        while reg_now < reg {
+            reg_now += 1
+            a.*.fixedStart[reg_now] = out_count
+            first_of_reg = true
+        }
+        if first_of_reg {
+            pre_end = 0
+            other_end = 0
+            group_from = from
+            group_pre = 0
+            group_other = 0
+        } else if from != group_from {
+            if group_pre > pre_end { pre_end = group_pre }
+            if group_other > other_end { other_end = group_other }
+            group_from = from
+            group_pre = 0
+            group_other = 0
+        }
+        if pre {
+            // Two registers given before in one place at once; or one
+            // over a range in which the register is destroyed or named.
+            if pre_end > from || group_pre > from || other_end > from {
+                a.*.failure = FAIL_FIXED
+                return false
+            }
+            if to > group_pre { group_pre = to }
+        } else {
+            if pre_end > from {
+                a.*.failure = FAIL_FIXED
+                return false
+            }
+            if to > group_other { group_other = to }
+        }
+        if !first_of_reg && from <= a.*.fixedTo[out_count - 1] {
+            if to > a.*.fixedTo[out_count - 1] { a.*.fixedTo[out_count - 1] = to }
+        } else {
+            a.*.fixedFrom[out_count] = from
+            a.*.fixedTo[out_count] = to
+            out_count += 1
+        }
+        first_of_reg = false
+        q += 1
+    }
+    while reg_now < 32 {
+        reg_now += 1
+        a.*.fixedStart[reg_now] = out_count
+    }
+    return true
+}
+
+// Whether the instruction that defines v can be repeated anywhere: it
+// names no other register, writes no flags, destroys nothing.
+fn rematerializable(a: *Alloc, i: u32, v: u32) -> bool {
+    const m = a.*.m
+    if i >= m.*.instCount { return false }
+    const inst = &m.*.insts[i]
+    const row = &a.*.rows[inst.*.op]
+    if row.*.flags & (insts.WRITES_FLAGS | insts.READS_FLAGS | insts.IS_CALL | insts.IS_BRANCH) != 0 { return false }
+    if live.clobbersGp(&a.*.live, i) != 0 || live.clobbersXmm(&a.*.live, i) != 0 { return false }
+    var found = false
+    var n: u32 = 0
+    while n < @intCast(u32, inst.*.count) {
+        const word = m.*.operands[inst.*.first + n]
+        const kind = mir.kindOf(word)
+        if kind == mir.K_REG {
+            if found || mir.payloadOf(word) != v || mir.roleOf(word) != mir.ROLE_DEF || mir.constraintOf(word) != mir.C_REG || mir.isEarly(word) || mir.isTemp(word) { return false }
+            found = true
+        } else if kind == mir.K_PHYS {
+            // (The frame pointer is the same everywhere.)
+            if live.physOf(word) != @intCast(u32, regs.RBP) || mir.roleOf(word) == mir.ROLE_DEF || mir.roleOf(word) == mir.ROLE_USE_DEF { return false }
+        } else if kind == mir.K_SLOT {
+            return false
+        }
+        n += 1
+    }
+    return found
+}
+
+// The piece of `id` from `pos` on becomes an interval of its own, which
+// is returned; from < pos < to.
+pub fn split(a: *Alloc, id: u32, pos: u32) -> u32 {
+    const tail = newInterval(a, a.*.intervals[id].vreg)
+    const head = &a.*.intervals[id]
+    const t = &a.*.intervals[tail]
+    var prev: u32 = NONE32
+    var r = head.*.ranges
+    while r != NONE32 && a.*.ranges[r].to <= pos {
+        prev = r
+        r = a.*.ranges[r].next
+    }
+    t.*.to = head.*.to
+    if a.*.ranges[r].from < pos {
+        t.*.ranges = newRange(a, pos, a.*.ranges[r].to, a.*.ranges[r].next)
+        a.*.ranges[r].to = pos
+        a.*.ranges[r].next = NONE32
+        head.*.to = pos
+    } else {
+        t.*.ranges = r
+        a.*.ranges[prev].next = NONE32
+        head.*.to = a.*.ranges[prev].to
+    }
+    t.*.from = a.*.ranges[t.*.ranges].from
+    var prev_use: u32 = NONE32
+    var u = head.*.uses
+    while u != NONE32 && a.*.uses[u].pos < pos {
+        prev_use = u
+        u = a.*.uses[u].next
+    }
+    t.*.uses = u
+    if prev_use == NONE32 { head.*.uses = NONE32 } else { a.*.uses[prev_use].next = NONE32 }
+    t.*.next = head.*.next
+    head.*.next = tail
+    t.*.cur = t.*.ranges
+    t.*.useCur = t.*.uses
+    if head.*.cur != NONE32 && a.*.ranges[head.*.cur].from >= pos { head.*.cur = NONE32 }
+    if head.*.useCur != NONE32 && a.*.uses[head.*.useCur].pos >= pos { head.*.useCur = NONE32 }
+    a.*.splits += 1
+    return tail
+}
+
+// The first use of `id` at or after `pos` with one of the flags of
+// `mask` (0: any use): its position, or NONE32.
+pub fn firstUse(a: *Alloc, id: u32, pos: u32, mask: u32) -> u32 {
+    const it = &a.*.intervals[id]
+    var u = it.*.useCur
+    if u == NONE32 || a.*.uses[u].pos > pos { u = it.*.uses }
+    while u != NONE32 {
+        if a.*.uses[u].pos >= pos && (mask == 0 || a.*.uses[u].flags & mask != 0) { return a.*.uses[u].pos }
+        u = a.*.uses[u].next
+    }
+    return NONE32
+}
+
+// The flags of all uses of `id` at exactly `pos`, joined.
+pub fn usesAt(a: *Alloc, id: u32, pos: u32) -> u32 {
+    const it = &a.*.intervals[id]
+    var u = it.*.useCur
+    if u == NONE32 || a.*.uses[u].pos > pos { u = it.*.uses }
+    var flags: u32 = 0
+    var found = false
+    while u != NONE32 && a.*.uses[u].pos <= pos {
+        if a.*.uses[u].pos == pos {
+            flags |= a.*.uses[u].flags
+            found = true
+        }
+        u = a.*.uses[u].next
+    }
+    return if found { flags | 0x80000000 } else { 0 }
+}
+
+// Whether `id` holds a value at `pos`.
+pub fn covers(a: *Alloc, id: u32, pos: u32) -> bool {
+    var r = a.*.intervals[id].ranges
+    while r != NONE32 && a.*.ranges[r].from <= pos {
+        if pos < a.*.ranges[r].to { return true }
+        r = a.*.ranges[r].next
+    }
+    return false
+}
+
+// The piece of virtual register v at `pos`: the one whose extent holds
+// the position (NONE32: none).
+pub fn pieceAt(a: *Alloc, v: u32, pos: u32) -> u32 {
+    var id = v
+    while id != NONE32 {
+        const it = &a.*.intervals[id]
+        if it.*.ranges != NONE32 && pos < it.*.to {
+            if pos >= it.*.from { return id }
+            return NONE32
+        }
+        id = it.*.next
+    }
+    return NONE32
+}
+
+// The first position at which the ranges of x from range `rx` on and
+// those of y from `ry` on both hold (NONE32: none).
+pub fn intersection(a: *Alloc, rx: u32, ry: u32) -> u32 {
+    var x = rx
+    var y = ry
+    while x != NONE32 && y != NONE32 {
+        const xr = &a.*.ranges[x]
+        const yr = &a.*.ranges[y]
+        if xr.*.to <= yr.*.from {
+            x = xr.*.next
+        } else if yr.*.to <= xr.*.from {
+            y = yr.*.next
+        } else {
+            return if xr.*.from > yr.*.from { xr.*.from } else { yr.*.from }
+        }
+    }
+    return NONE32
+}
+
+// The first position at which the ranges from `rx` on meet a fixed
+// range of register reg (NONE32: none).
+pub fn fixedIntersection(a: *Alloc, rx: u32, reg: u32) -> u32 {
+    const first = a.*.fixedStart[reg]
+    const end = a.*.fixedStart[reg + 1]
+    if first == end { return NONE32 }
+    var x = rx
+    var at = first
+    while x != NONE32 {
+        const xr = &a.*.ranges[x]
+        // The first fixed range that ends after the range's start.
+        if at < end && a.*.fixedTo[at] <= xr.*.from {
+            var low = at
+            var high = end
+            while low < high {
+                const middle = (low + high) / 2
+                if a.*.fixedTo[middle] <= xr.*.from { low = middle + 1 } else { high = middle }
+            }
+            at = low
+        }
+        if at == end { return NONE32 }
+        if a.*.fixedFrom[at] < xr.*.to { return if a.*.fixedFrom[at] > xr.*.from { a.*.fixedFrom[at] } else { xr.*.from } }
+        x = xr.*.next
+    }
+    return NONE32
+}

@@ -13,6 +13,8 @@
 #     every pass;
 #   - the parallel copy resolver orders 300 random sets of moves so that
 #     doing them one after another gives what doing them at once gives;
+#   - the register allocation takes random machine functions, its
+#     checker proves every allocation and refuses wrong ones;
 #   - the C test programs (compiler/cc/tests), built at -O2 with
 #     MLX_FX=1 and with the verifier and the interpreter's comparison
 #     after every pass, print what they should; at least nine functions
@@ -106,6 +108,18 @@ check([(1, 2), (2, 1), (3, 1)], 9)
 check([(1, 2), (2, 3), (3, 1), (5, 1)], None)
 PY
 echo "ok   the parallel copy resolver: 302 sets of moves, with a scratch place and by exchanges"
+
+# The register allocation alone (ra/): random machine functions through
+# the scan, every allocation proven by the checker and walked by the
+# simulation of both worlds; wrong allocations made on purpose are
+# refused by the checker whenever the simulation finds them wrong.
+"$fx" random-mir 1 600 > "$work/mir.out" || fail "the register allocation on random machine functions: $(grep -v '^random-mir\|^  ' "$work/mir.out" | head -3)"
+allocated=$(sed -n 's/^random-mir: [0-9]* functions, \([0-9]*\) allocated.*/\1/p' "$work/mir.out")
+caught=$(sed -n 's/.*refused by the checker \([0-9]*\),.*/\1/p' "$work/mir.out")
+[[ ${allocated:-0} -ge 590 ]] || fail "the register allocation takes only ${allocated:-0} of 600 random machine functions"
+[[ ${caught:-0} -ge 3000 ]] || fail "the checker refuses only ${caught:-0} wrong allocations"
+grep -q 'holes 0$' "$work/mir.out" || fail "a wrong allocation passes the checker: $(tail -1 "$work/mir.out")"
+echo "ok   the register allocation: $allocated of 600 random machine functions allocated, checked and simulated; $caught wrong allocations refused by the checker, none taken that the simulation finds wrong"
 
 run_programs() { # DIRECTORY EXTENSION
     local directory=$1 extension=$2 count=0 name source flags files input status

@@ -1,8 +1,463 @@
-// The checker of a register allocation (design 7.6): every use reads
-// the value its definition wrote, whatever the allocator did between.
+// The checker of a register allocation (design 7.6, repaired by 12.1
+// C9, C15, C25): every use reads the value its definition wrote,
+// whatever the allocator did between. It reads only the allocated
+// machine function and the Result (each operand keeps its virtual
+// register and has its place), nothing of the allocator's own.
 //
-// The foundation's form accepts nothing (false), so no unchecked result
-// is ever taken for checked. Lane 6.
+// A forward dataflow over the blocks: for every place (32 registers,
+// every slot) the virtual register whose current value it is known to
+// hold, or nothing. At a join a place keeps a register only if every
+// predecessor agrees. Then, per instruction:
+//   - a read of virtual register v at place l is a fault unless l holds v;
+//   - what the instruction destroys (its row's and its own clobbers,
+//     K_PHYS definitions, temporaries) holds nothing afterwards;
+//   - a write of v at l: no other place holds v any more (they have
+//     the old value), l holds v;
+//   - an allocator move (MI_ALLOCATOR_MOVE) of v from l1 to l2: l1 must
+//     hold v, then l2 holds it too; never slot to slot;
+//   - a rematerialization (MI_REMAT) is the very instruction VReg.remat
+//     names, and names no other register;
+//   - the constraints: C_FIXED in its register, C_REG and C_REUSE in a
+//     register, C_REUSE in the place of the input it reuses, the
+//     class, never a reserved register, rsp or rbp; at most one
+//     operand in memory; an early definition and a temporary in no
+//     place the instruction reads; two writes never in one place;
+//   - a callee-saved register that is written is in the Result's set.
+// The collector's rule (a pointer live across a call is in a
+// callee-saved register or a slot, never only in a register the call
+// destroys) follows: after a call the destroyed registers hold
+// nothing, so a later read finds the value only where the call left
+// it. Rematerialized values are constants and addresses of globals
+// and of the frame, never a cell's address.
+//
+// The first fault is written to the session's message, and check is
+// false. It is false too for what it cannot follow: a save point (not
+// built, 12.2 G15), state above the memory limit.
+const ir = @import("../ir.mlx")
 const mir = @import("../mir.mlx")
+const insts = @import("../x86/insts.mlx")
+const regs = @import("../x86/regs.mlx")
+const live = @import("./live.mlx")
 
-pub fn check(m: *mir.MFunc, r: *const mir.Result) -> bool { return false }
+pub const BUILT: bool = true
+
+const NONE32: u32 = 0xFFFFFFFF
+// A place's state: not reached yet; nothing known.
+const TOP: u32 = 0xFFFFFFFF
+const NOTHING: u32 = 0xFFFFFFFE
+const STATE_LIMIT: usize = 268435456
+
+const Checker = struct {
+    m: *mir.MFunc
+    r: *const mir.Result
+    s: *ir.Session
+    rows: [*]insts.Row
+    places: u32
+    gpMask: u32
+    // Per virtual register: the slots it is ever put in, a list
+    // (slotNext) from slotFirst; entries are (slot, next).
+    slotFirst: [*]u32
+    slotList: [*]u32
+    slotCount: u32
+    written: u32
+    failed: bool
+}
+
+fn fault(c: *Checker, i: u32, operand: u32, text: []const u8, vreg: u32, place: u32, holds: u32) -> void {
+    if c.*.failed { return }
+    c.*.failed = true
+    const s = c.*.s
+    const t = &s.*.message
+    t.*.length = 0
+    const f = c.*.m.*.f
+    ir.put(s, t, "ra check: ")
+    if f.*.name != NONE32 { ir.putBytes(s, t, f.*.syms[f.*.name].name, @intCast(usize, f.*.syms[f.*.name].length)) }
+    ir.put(s, t, " instruction ")
+    ir.putNumber(s, t, @intCast(u64, i))
+    ir.put(s, t, " (")
+    ir.put(s, t, insts.name(c.*.m.*.insts[i].op))
+    ir.put(s, t, ") operand ")
+    ir.putNumber(s, t, @intCast(u64, operand))
+    ir.put(s, t, ": ")
+    ir.put(s, t, text)
+    if vreg != NONE32 {
+        ir.put(s, t, "; virtual register ")
+        ir.putNumber(s, t, @intCast(u64, vreg))
+    }
+    if place != NONE32 {
+        ir.put(s, t, " at place ")
+        ir.putNumber(s, t, @intCast(u64, place))
+        ir.put(s, t, " which holds ")
+        if holds == NOTHING || holds == TOP { ir.put(s, t, "nothing known") } else { ir.putNumber(s, t, @intCast(u64, holds)) }
+    }
+}
+
+// A place's index in a state: registers 0-31, slot n at 32 + n
+// (NONE32: no place of this function).
+fn index(c: *const Checker, place: u32) -> u32 {
+    if place < 32 { return place }
+    if place >= 64 && place - 64 < c.*.r.*.slotCount { return place - 32 }
+    return NONE32
+}
+
+fn registerAllowed(c: *const Checker, place: u32, class: u64) -> bool {
+    if class == mir.CLASS_GP { return place < 16 && (c.*.gpMask >> @intCast(u5, place)) & 1 != 0 }
+    return place >= 16 && place < 32
+}
+
+fn noteSlot(c: *Checker, vreg: u32, slot: u32) -> void {
+    var at = c.*.slotFirst[vreg]
+    while at != NONE32 {
+        if c.*.slotList[at * 2] == slot { return }
+        at = c.*.slotList[at * 2 + 1]
+    }
+    c.*.slotList[c.*.slotCount * 2] = slot
+    c.*.slotList[c.*.slotCount * 2 + 1] = c.*.slotFirst[vreg]
+    c.*.slotFirst[vreg] = c.*.slotCount
+    c.*.slotCount += 1
+}
+
+// No place holds v any more.
+fn forget(c: *Checker, state: [*]u32, vreg: u32) -> void {
+    var p: u32 = 0
+    while p < 32 {
+        if state[p] == vreg { state[p] = NOTHING }
+        p += 1
+    }
+    var at = c.*.slotFirst[vreg]
+    while at != NONE32 {
+        const slot = c.*.slotList[at * 2]
+        if state[32 + slot] == vreg { state[32 + slot] = NOTHING }
+        at = c.*.slotList[at * 2 + 1]
+    }
+}
+
+fn noteWritten(c: *Checker, i: u32, place: u32) -> void {
+    if place < 16 && (regs.CALLEE_SAVED >> @intCast(u5, place)) & 1 != 0 {
+        if (c.*.r.*.usedCalleeSaved >> @intCast(u5, place)) & 1 == 0 { fault(c, i, 0, "a callee-saved register is written that the frame does not save", NONE32, place, NOTHING) }
+    }
+}
+
+// What instruction i does to `state`; with `report` its faults too.
+fn step(c: *Checker, l: *const live.Live, state: [*]u32, i: u32, report: bool) -> void {
+    const m = c.*.m
+    const inst = &m.*.insts[i]
+    const row = &c.*.rows[inst.*.op]
+    const count = @intCast(u32, inst.*.count)
+    const locations = c.*.r.*.locations
+    if inst.*.flags & mir.MI_ALLOCATOR_MOVE != 0 {
+        if count != 2 || (inst.*.op != insts.MOV && inst.*.op != insts.MOVS) {
+            if report { fault(c, i, 0, "an allocator move that is no move", NONE32, NONE32, NOTHING) }
+            return
+        }
+        const w0 = m.*.operands[inst.*.first]
+        const w1 = m.*.operands[inst.*.first + 1]
+        const to = locations[inst.*.first]
+        const from = locations[inst.*.first + 1]
+        const ti = index(c, to)
+        const fi = index(c, from)
+        const vreg = mir.payloadOf(w0)
+        if mir.kindOf(w0) != mir.K_REG || mir.kindOf(w1) != mir.K_REG || mir.payloadOf(w1) != vreg || ti == NONE32 || fi == NONE32 {
+            if report { fault(c, i, 0, "an allocator move without its register or its places", NONE32, NONE32, NOTHING) }
+            return
+        }
+        if report {
+            const class = @intCast(u64, m.*.vregs[vreg].class)
+            if (inst.*.op == insts.MOV) != (class == mir.CLASS_GP) { fault(c, i, 0, "an allocator move of the other class", vreg, NONE32, NOTHING) }
+            if to >= 64 && from >= 64 { fault(c, i, 0, "an allocator move from slot to slot", vreg, to, state[ti]) }
+            if to < 32 && !registerAllowed(c, to, class) { fault(c, i, 0, "a register that may hold no value of this class", vreg, to, state[ti]) }
+            if from < 32 && !registerAllowed(c, from, class) { fault(c, i, 1, "a register that may hold no value of this class", vreg, from, state[fi]) }
+            if state[fi] != vreg { fault(c, i, 1, "an allocator move reads a place that does not hold its register", vreg, from, state[fi]) }
+            noteWritten(c, i, to)
+        }
+        state[ti] = vreg
+        return
+    }
+    if inst.*.flags & mir.MI_REMAT != 0 {
+        var vreg: u32 = NONE32
+        var place: u32 = NONE32
+        var n: u32 = 0
+        while n < count {
+            const word = m.*.operands[inst.*.first + n]
+            if mir.kindOf(word) == mir.K_REG {
+                if vreg != NONE32 && report { fault(c, i, n, "a rematerialization that names two registers", vreg, NONE32, NOTHING) }
+                vreg = mir.payloadOf(word)
+                place = locations[inst.*.first + n]
+            }
+            n += 1
+        }
+        if vreg == NONE32 || place >= 32 {
+            if report { fault(c, i, 0, "a rematerialization without a register", vreg, NONE32, NOTHING) }
+            return
+        }
+        if report {
+            const original = m.*.vregs[vreg].remat
+            var same = original != NONE32 && original < m.*.instCount && m.*.vregs[vreg].flags & mir.V_REMAT != 0
+            if same {
+                const o = &m.*.insts[original]
+                same = o.*.op == inst.*.op && o.*.width == inst.*.width && o.*.cc == inst.*.cc && o.*.count == inst.*.count && o.*.flags & (mir.MI_REMAT | mir.MI_ALLOCATOR_MOVE) == 0
+                n = 0
+                while same && n < count {
+                    if m.*.operands[o.*.first + n] != m.*.operands[inst.*.first + n] { same = false }
+                    n += 1
+                }
+                if same && (row.*.flags & (insts.WRITES_FLAGS | insts.IS_CALL | insts.IS_BRANCH) != 0 || live.clobbersGp(l, i) != 0 || live.clobbersXmm(l, i) != 0) { same = false }
+            }
+            if !same { fault(c, i, 0, "a rematerialization that is not the register's defining instruction, or one that cannot be repeated", vreg, NONE32, NOTHING) }
+            if !registerAllowed(c, place, @intCast(u64, m.*.vregs[vreg].class)) { fault(c, i, 0, "a register that may hold no value of this class", vreg, place, state[place]) }
+            noteWritten(c, i, place)
+        }
+        forget(c, state, vreg)
+        state[place] = vreg
+        return
+    }
+    // What is read; the constraints.
+    var memory: u32 = 0
+    var n: u32 = 0
+    while n < count {
+        const word = m.*.operands[inst.*.first + n]
+        const kind = mir.kindOf(word)
+        if kind == mir.K_MEMDESC { memory += 1 }
+        if kind == mir.K_REG && report {
+            const vreg = mir.payloadOf(word)
+            const place = locations[inst.*.first + n]
+            const at = index(c, place)
+            const constraint = mir.constraintOf(word)
+            const class = @intCast(u64, m.*.vregs[vreg].class)
+            if at == NONE32 {
+                fault(c, i, n, "an operand without a place", vreg, NONE32, NOTHING)
+                return
+            }
+            if place >= 64 { memory += 1 }
+            if place < 32 && !registerAllowed(c, place, class) { fault(c, i, n, "a register that may hold no value of this class", vreg, place, state[at]) }
+            if constraint == mir.C_FIXED && place != (@intCast(u32, mir.fixedOf(word)) & 31) { fault(c, i, n, "not in its fixed register", vreg, place, state[at]) }
+            if (constraint == mir.C_REG || constraint == mir.C_REUSE) && place >= 32 { fault(c, i, n, "in memory where a register is needed", vreg, place, state[at]) }
+            if constraint == mir.C_STACK && place < 64 { fault(c, i, n, "in a register where the stack is asked for", vreg, place, state[at]) }
+            if constraint == mir.C_REUSE && mir.roleOf(word) == mir.ROLE_DEF {
+                const input = live.reusedInput(m, i, n)
+                if input == NONE32 || locations[inst.*.first + input] != place { fault(c, i, n, "a definition that is not in the register of the input it reuses", vreg, place, state[at]) }
+            }
+            if live.reads(word) && state[at] != vreg { fault(c, i, n, "reads a place that does not hold its register", vreg, place, state[at]) }
+            if mir.isTemp(word) || mir.isEarly(word) || live.writes(word) {
+                // Against the other operands: an early definition and a
+                // temporary share no place with a read, two writes none.
+                const is_early = mir.isTemp(word) || mir.isEarly(word)
+                var k: u32 = 0
+                while k < count {
+                    const other = m.*.operands[inst.*.first + k]
+                    const other_kind = mir.kindOf(other)
+                    if k != n && (other_kind == mir.K_REG || other_kind == mir.K_PHYS) && locations[inst.*.first + k] == place {
+                        const other_writes = other_kind == mir.K_REG && (mir.isTemp(other) || live.writes(other))
+                        const other_reads = if other_kind == mir.K_REG { live.reads(other) } else { mir.roleOf(other) != mir.ROLE_DEF }
+                        if other_writes && k > n { fault(c, i, n, "two operands written in one place", vreg, place, state[at]) }
+                        if is_early && other_reads && !(other_kind == mir.K_REG && mir.payloadOf(other) == vreg) { fault(c, i, n, "an early definition or a temporary in a place the instruction reads", vreg, place, state[at]) }
+                    }
+                    k += 1
+                }
+            }
+        }
+        n += 1
+    }
+    if report && memory > 1 { fault(c, i, 0, "more than one operand in memory", NONE32, NONE32, NOTHING) }
+    // What is destroyed.
+    var mask = live.clobbersGp(l, i) | (live.clobbersXmm(l, i) << 16)
+    n = 0
+    while n < count {
+        const word = m.*.operands[inst.*.first + n]
+        const kind = mir.kindOf(word)
+        if kind == mir.K_PHYS && mir.roleOf(word) != mir.ROLE_USE && mir.roleOf(word) != 0 { mask |= @intCast(u32, 1) << @intCast(u5, live.physOf(word)) }
+        if kind == mir.K_REG && mir.isTemp(word) {
+            const at = index(c, locations[inst.*.first + n])
+            if at != NONE32 { state[at] = NOTHING }
+            if report { noteWritten(c, i, locations[inst.*.first + n]) }
+        }
+        n += 1
+    }
+    if mask != 0 {
+        var p: u32 = 0
+        while p < 32 {
+            if (mask >> @intCast(u5, p)) & 1 != 0 {
+                state[p] = NOTHING
+                if report && p != @intCast(u32, regs.RSP) && p != @intCast(u32, regs.RBP) { noteWritten(c, i, p) }
+            }
+            p += 1
+        }
+    }
+    // What is written.
+    n = 0
+    while n < count {
+        const word = m.*.operands[inst.*.first + n]
+        if mir.kindOf(word) == mir.K_REG && live.writes(word) { forget(c, state, mir.payloadOf(word)) }
+        n += 1
+    }
+    n = 0
+    while n < count {
+        const word = m.*.operands[inst.*.first + n]
+        if mir.kindOf(word) == mir.K_REG && live.writes(word) {
+            const place = locations[inst.*.first + n]
+            const at = index(c, place)
+            if at != NONE32 { state[at] = mir.payloadOf(word) }
+            if report { noteWritten(c, i, place) }
+        }
+        n += 1
+    }
+}
+
+pub fn check(m: *mir.MFunc, r: *const mir.Result) -> bool {
+    const s = m.*.session
+    var c: Checker = undefined
+    c.m = m
+    c.r = r
+    c.s = s
+    c.failed = false
+    c.written = 0
+    c.gpMask = regs.allocatable(s.*.config.reservedRegisters)
+    c.places = 32 + r.*.slotCount
+    if r.*.savePoint != NONE32 {
+        fault(&c, 0, 0, "a save point: not followed by this checker", NONE32, NONE32, NOTHING)
+        return false
+    }
+    const blocks = m.*.blockCount
+    const total = @intCast(usize, blocks) * @intCast(usize, c.places)
+    if total * 4 > STATE_LIMIT {
+        fault(&c, 0, 0, "the states are above the memory limit", NONE32, NONE32, NOTHING)
+        return false
+    }
+    const mark = ir.mark(s)
+    unsafe { c.rows = @ptrCast([*]insts.Row, ir.alloc(s, @intCast(usize, insts.ROWS) * @sizeOf(insts.Row), 4)) }
+    insts.fill(c.rows)
+    var l: live.Live = undefined
+    l.m = m
+    l.rows = c.rows
+    // The slots of every virtual register.
+    c.slotFirst = live.u32s(s, @intCast(usize, m.*.vregCount))
+    var v: u32 = 0
+    while v < m.*.vregCount {
+        c.slotFirst[v] = NONE32
+        v += 1
+    }
+    var slot_uses: usize = 0
+    var b: u32 = 0
+    while b < blocks {
+        var i = m.*.blocks[b].first
+        while i < m.*.blocks[b].first + m.*.blocks[b].count {
+            const inst = &m.*.insts[i]
+            var n: u32 = 0
+            while n < @intCast(u32, inst.*.count) {
+                if mir.kindOf(m.*.operands[inst.*.first + n]) == mir.K_REG && r.*.locations[inst.*.first + n] >= 64 { slot_uses += 1 }
+                n += 1
+            }
+            i += 1
+        }
+        b += 1
+    }
+    c.slotList = live.u32s(s, slot_uses * 2)
+    c.slotCount = 0
+    b = 0
+    while b < blocks {
+        var i = m.*.blocks[b].first
+        while i < m.*.blocks[b].first + m.*.blocks[b].count {
+            const inst = &m.*.insts[i]
+            var n: u32 = 0
+            while n < @intCast(u32, inst.*.count) {
+                const word = m.*.operands[inst.*.first + n]
+                const place = r.*.locations[inst.*.first + n]
+                if mir.kindOf(word) == mir.K_REG && place >= 64 && place - 64 < r.*.slotCount && mir.payloadOf(word) < m.*.vregCount { noteSlot(&c, mir.payloadOf(word), place - 64) }
+                n += 1
+            }
+            i += 1
+        }
+        b += 1
+    }
+    // The states at the blocks' entries. Block 0 is the function's
+    // entry; a block nothing leads to starts with nothing known too.
+    const states = live.u32s(s, total)
+    const state = live.u32s(s, @intCast(usize, c.places))
+    const reached = live.u8s(s, @intCast(usize, blocks))
+    const has_pred = live.u8s(s, @intCast(usize, blocks))
+    b = 0
+    while b < blocks {
+        if m.*.blocks[b].succ0 != NONE32 { has_pred[m.*.blocks[b].succ0] = 1 }
+        if m.*.blocks[b].succ1 != NONE32 { has_pred[m.*.blocks[b].succ1] = 1 }
+        b += 1
+    }
+    b = 0
+    while b < blocks {
+        if b == 0 || has_pred[b] == 0 {
+            reached[b] = 1
+            var p: u32 = 0
+            while p < c.places {
+                states[@intCast(usize, b) * @intCast(usize, c.places) + @intCast(usize, p)] = NOTHING
+                p += 1
+            }
+        }
+        b += 1
+    }
+    var changed = true
+    while changed {
+        changed = false
+        var k: u32 = 0
+        while k < blocks {
+            b = m.*.order[k]
+            k += 1
+            if reached[b] == 0 { continue }
+            const base = @intCast(usize, b) * @intCast(usize, c.places)
+            var p: u32 = 0
+            while p < c.places {
+                state[p] = states[base + @intCast(usize, p)]
+                p += 1
+            }
+            var i = m.*.blocks[b].first
+            while i < m.*.blocks[b].first + m.*.blocks[b].count {
+                step(&c, &l, state, i, false)
+                i += 1
+            }
+            var which: u32 = 0
+            while which < 2 {
+                const to = if which == 0 { m.*.blocks[b].succ0 } else { m.*.blocks[b].succ1 }
+                which += 1
+                if to == NONE32 { continue }
+                const target = @intCast(usize, to) * @intCast(usize, c.places)
+                if reached[to] == 0 {
+                    reached[to] = 1
+                    changed = true
+                    p = 0
+                    while p < c.places {
+                        states[target + @intCast(usize, p)] = state[p]
+                        p += 1
+                    }
+                } else {
+                    p = 0
+                    while p < c.places {
+                        const old = states[target + @intCast(usize, p)]
+                        if old != NOTHING && old != state[p] {
+                            states[target + @intCast(usize, p)] = NOTHING
+                            changed = true
+                        }
+                        p += 1
+                    }
+                }
+            }
+        }
+    }
+    // The faults, at the fixed point.
+    b = 0
+    while b < blocks && !c.failed {
+        if reached[b] != 0 {
+            const base = @intCast(usize, b) * @intCast(usize, c.places)
+            var p: u32 = 0
+            while p < c.places {
+                state[p] = states[base + @intCast(usize, p)]
+                p += 1
+            }
+            var i = m.*.blocks[b].first
+            while i < m.*.blocks[b].first + m.*.blocks[b].count && !c.failed {
+                step(&c, &l, state, i, true)
+                i += 1
+            }
+        }
+        b += 1
+    }
+    ir.release(s, mark)
+    return !c.failed
+}

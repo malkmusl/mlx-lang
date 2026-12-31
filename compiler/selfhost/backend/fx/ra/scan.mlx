@@ -1,10 +1,543 @@
 // The register allocation: a linear scan over live intervals with
-// splitting (design 7).
+// holes and splitting (design 7; Wimmer and Franz, "Linear Scan
+// Register Allocation on SSA Form", with Wimmer and Mössenböck's
+// splitting).
 //
-// The foundation's form refuses (false: the caller uses ra/simple.mlx).
-// Lane 6 builds it over ra/live.mlx, ra/intervals.mlx, ra/resolve.mlx,
-// ra/slots.mlx and ra/savepoints.mlx.
+// The intervals are taken in the order of their starts. One gets the
+// register it wishes for or a free one; a register free only for a
+// while is taken for that while and the rest of the interval comes
+// back into the scan; when none is free the interval whose next use
+// is farthest goes to its slot and comes back before the next
+// instruction that needs it in a register. A call's destroyed
+// registers are fixed ranges, so an interval that lives across a call
+// gets a callee-saved register or is split round the call.
+//
+// Every virtual register that is in its slot anywhere is stored there
+// after each of its definitions, so going from a register to the slot
+// costs nothing where it happens and a position between what an
+// instruction reads and what it writes is a place to do it. Coming
+// back into a register is a load in front of an instruction (or on
+// the edges into a block): ra/resolve.mlx.
+//
+// false: the function is not allocated (Alloc.failure says why) and
+// the caller uses ra/simple.mlx.
 const ir = @import("../ir.mlx")
 const mir = @import("../mir.mlx")
+const insts = @import("../x86/insts.mlx")
+const regs = @import("../x86/regs.mlx")
+const live = @import("./live.mlx")
+const iv = @import("./intervals.mlx")
+const slots = @import("./slots.mlx")
+const resolve = @import("./resolve.mlx")
 
-pub fn allocate(m: *mir.MFunc, s: *ir.Session, out: *mir.Result) -> bool { return false }
+const NONE32: u32 = 0xFFFFFFFF
+const WORK_LIMIT: u64 = 400000000
+
+// What the scan counted (allocateCounted).
+pub const Stats = struct {
+    intervals: u32
+    splits: u32
+    spills: u32
+    remats: u32
+    moves: u32
+    slots: u32
+    failure: u32
+    failurePos: u32
+}
+
+const Scan = struct {
+    a: *iv.Alloc
+    // The intervals not yet taken: a heap of (start << 32 | interval).
+    heap: [*]u64
+    heapCount: usize
+    heapCap: usize
+    active: [*]u32
+    activeCount: u32
+    inactive: [*]u32
+    inactiveCount: u32
+    inactiveCap: u32
+}
+
+fn push(sc: *Scan, id: u32) -> void {
+    const a = sc.*.a
+    if sc.*.heapCount == sc.*.heapCap {
+        unsafe { sc.*.heap = @ptrCast([*]u64, ir.grow(a.*.s, @ptrCast([*]u8, sc.*.heap), sc.*.heapCap * 8, sc.*.heapCap * 16, 8)) }
+        sc.*.heapCap *= 2
+    }
+    var at = sc.*.heapCount
+    sc.*.heapCount += 1
+    const key = (@intCast(u64, a.*.intervals[id].from) << 32) | @intCast(u64, id)
+    while at > 0 {
+        const parent = (at - 1) / 2
+        if sc.*.heap[parent] <= key { break }
+        sc.*.heap[at] = sc.*.heap[parent]
+        at = parent
+    }
+    sc.*.heap[at] = key
+}
+
+fn pop(sc: *Scan) -> u32 {
+    const top = sc.*.heap[0]
+    sc.*.heapCount -= 1
+    const count = sc.*.heapCount
+    if count > 0 {
+        const key = sc.*.heap[count]
+        var at: usize = 0
+        while true {
+            var child = at * 2 + 1
+            if child >= count { break }
+            if child + 1 < count && sc.*.heap[child + 1] < sc.*.heap[child] { child += 1 }
+            if sc.*.heap[child] >= key { break }
+            sc.*.heap[at] = sc.*.heap[child]
+            at = child
+        }
+        sc.*.heap[at] = key
+    }
+    return @intCast(u32, top & 0xFFFFFFFF)
+}
+
+fn addInactive(sc: *Scan, id: u32) -> void {
+    if sc.*.inactiveCount == sc.*.inactiveCap {
+        const larger = sc.*.inactiveCap * 2
+        unsafe { sc.*.inactive = @ptrCast([*]u32, ir.grow(sc.*.a.*.s, @ptrCast([*]u8, sc.*.inactive), @intCast(usize, sc.*.inactiveCap) * 4, @intCast(usize, larger) * 4, 4)) }
+        sc.*.inactiveCap = larger
+    }
+    sc.*.inactive[sc.*.inactiveCount] = id
+    sc.*.inactiveCount += 1
+}
+
+// The registers of a class in the order they are tried: those a call
+// destroys first, so that code without calls saves nothing; then the
+// callee-saved ones already in use, then the others.
+fn order(a: *iv.Alloc, class: u32, out: *[16]u32) -> u32 {
+    var count: u32 = 0
+    if class != 0 {
+        var r: u32 = 16
+        while r < 32 {
+            if iv.allocatable(a, r) {
+                out.*[count] = r
+                count += 1
+            }
+            r += 1
+        }
+        return count
+    }
+    const caller: [9]u32 = [9]u32{ 0, 1, 2, 6, 7, 8, 9, 10, 11 }
+    const callee: [5]u32 = [5]u32{ 3, 12, 13, 14, 15 }
+    var k: u32 = 0
+    while k < 9 {
+        if iv.allocatable(a, caller[k]) {
+            out.*[count] = caller[k]
+            count += 1
+        }
+        k += 1
+    }
+    var pass: u32 = 0
+    while pass < 2 {
+        k = 0
+        while k < 5 {
+            const used = (a.*.usedCalleeSaved >> @intCast(u5, callee[k])) & 1 != 0
+            if iv.allocatable(a, callee[k]) && used == (pass == 0) {
+                out.*[count] = callee[k]
+                count += 1
+            }
+            k += 1
+        }
+        pass += 1
+    }
+    return count
+}
+
+// The latest place at or before `limit` and after `pos` where `id` can
+// be split (NONE32: none). An odd place (between what an instruction
+// reads and what it writes) only where the interval is not named: the
+// rest then goes to the slot there.
+fn splitPlace(a: *iv.Alloc, id: u32, pos: u32, limit: u32) -> u32 {
+    var place = limit
+    if place & 1 != 0 && iv.usesAt(a, id, place) != 0 { place -= 1 }
+    if place <= pos { return NONE32 }
+    return place
+}
+
+fn splitTail(sc: *Scan, id: u32, place: u32) -> void {
+    const a = sc.*.a
+    const tail = iv.split(a, id, place)
+    if place & 1 != 0 && a.*.intervals[tail].from == place { a.*.intervals[tail].flags |= iv.I_FORCE }
+    a.*.intervals[tail].hintReg = a.*.intervals[id].reg
+    push(sc, tail)
+}
+
+// The interval goes to its slot from its start; what follows the next
+// use that needs a register comes back into the scan.
+fn toSlot(sc: *Scan, id: u32) -> bool {
+    const a = sc.*.a
+    const it = &a.*.intervals[id]
+    const first = iv.firstUse(a, id, it.*.from, iv.U_MUST)
+    if first != NONE32 && first <= it.*.from {
+        a.*.failurePos = it.*.from
+        a.*.failure = iv.FAIL_REGISTERS
+        return false
+    }
+    it.*.reg = iv.SPILL
+    a.*.spills += 1
+    if a.*.remat[it.*.vreg] == 0 { a.*.needsSlot[it.*.vreg] = 1 }
+    if first != NONE32 {
+        const child = iv.split(a, id, first)
+        push(sc, child)
+    }
+    return true
+}
+
+// Whether an active interval can leave its register at `pos`.
+fn evictable(a: *iv.Alloc, id: u32, pos: u32) -> bool {
+    const flags = iv.usesAt(a, id, pos)
+    if flags & (iv.U_MUST | iv.U_TIED) != 0 { return false }
+    return true
+}
+
+fn tryFree(sc: *Scan, id: u32) -> bool {
+    const a = sc.*.a
+    const it = &a.*.intervals[id]
+    const pos = it.*.from
+    const class = iv.classOf(a, it.*.vreg)
+    const base: u32 = if class == 0 { 0 } else { 16 }
+    var free: [16]u32 = undefined
+    var r: u32 = 0
+    while r < 16 {
+        free[r] = if iv.allocatable(a, base + r) { NONE32 } else { 0 }
+        r += 1
+    }
+    var k: u32 = 0
+    while k < sc.*.activeCount {
+        const other = &a.*.intervals[sc.*.active[k]]
+        if other.*.reg >= base && other.*.reg < base + 16 { free[other.*.reg - base] = 0 }
+        k += 1
+    }
+    k = 0
+    while k < sc.*.inactiveCount {
+        const other = &a.*.intervals[sc.*.inactive[k]]
+        if other.*.reg >= base && other.*.reg < base + 16 && free[other.*.reg - base] != 0 {
+            const p = iv.intersection(a, other.*.cur, it.*.ranges)
+            if p != NONE32 && p < free[other.*.reg - base] { free[other.*.reg - base] = p }
+        }
+        k += 1
+    }
+    r = 0
+    while r < 16 {
+        if free[r] != 0 {
+            const p = iv.fixedIntersection(a, it.*.ranges, base + r)
+            if p != NONE32 && p < free[r] { free[r] = p }
+        }
+        r += 1
+    }
+    var wish = it.*.hintReg
+    if wish == NONE32 && it.*.hintVreg != NONE32 {
+        const piece = iv.pieceAt(a, it.*.hintVreg, it.*.hintPos)
+        if piece != NONE32 && a.*.intervals[piece].reg < 32 { wish = a.*.intervals[piece].reg }
+    }
+    if wish != NONE32 && (wish < base || wish >= base + 16) { wish = NONE32 }
+    var tries: [16]u32 = undefined
+    const count = order(a, class, &tries)
+    var best: u32 = NONE32
+    if wish != NONE32 && free[wish - base] >= it.*.to {
+        best = wish
+    } else {
+        k = 0
+        while k < count {
+            if free[tries[k] - base] >= it.*.to {
+                best = tries[k]
+                break
+            }
+            k += 1
+        }
+    }
+    if best != NONE32 {
+        it.*.reg = best
+        return true
+    }
+    // Free only for a while: the one free longest, the wished one first.
+    var longest: u32 = 0
+    if wish != NONE32 {
+        best = wish
+        longest = free[wish - base]
+    }
+    k = 0
+    while k < count {
+        if free[tries[k] - base] > longest {
+            best = tries[k]
+            longest = free[tries[k] - base]
+        }
+        k += 1
+    }
+    if best == NONE32 || longest <= pos { return false }
+    const place = splitPlace(a, id, pos, longest)
+    if place == NONE32 { return false }
+    it.*.reg = best
+    splitTail(sc, id, place)
+    return true
+}
+
+fn allocateBlocked(sc: *Scan, id: u32) -> bool {
+    const a = sc.*.a
+    const pos = a.*.intervals[id].from
+    const class = iv.classOf(a, a.*.intervals[id].vreg)
+    const base: u32 = if class == 0 { 0 } else { 16 }
+    var use: [16]u32 = undefined
+    var block: [16]u32 = undefined
+    var r: u32 = 0
+    while r < 16 {
+        use[r] = if iv.allocatable(a, base + r) { NONE32 } else { 0 }
+        block[r] = use[r]
+        r += 1
+    }
+    var k: u32 = 0
+    while k < sc.*.activeCount {
+        const other_id = sc.*.active[k]
+        const other = &a.*.intervals[other_id]
+        if other.*.reg >= base && other.*.reg < base + 16 {
+            if evictable(a, other_id, pos) {
+                // (An interval nobody names any more is the best to go.)
+                const next = iv.firstUse(a, other_id, pos, 0)
+                if next < use[other.*.reg - base] { use[other.*.reg - base] = next }
+            } else {
+                use[other.*.reg - base] = 0
+            }
+        }
+        k += 1
+    }
+    k = 0
+    while k < sc.*.inactiveCount {
+        const other_id = sc.*.inactive[k]
+        const other = &a.*.intervals[other_id]
+        if other.*.reg >= base && other.*.reg < base + 16 && use[other.*.reg - base] != 0 {
+            if iv.intersection(a, other.*.cur, a.*.intervals[id].ranges) != NONE32 {
+                const next = iv.firstUse(a, other_id, pos, 0)
+                if next < use[other.*.reg - base] { use[other.*.reg - base] = next }
+            }
+        }
+        k += 1
+    }
+    r = 0
+    while r < 16 {
+        if use[r] != 0 {
+            const p = iv.fixedIntersection(a, a.*.intervals[id].ranges, base + r)
+            if p != NONE32 {
+                block[r] = p
+                if p < use[r] { use[r] = p }
+            }
+        }
+        r += 1
+    }
+    var tries: [16]u32 = undefined
+    const count = order(a, class, &tries)
+    var best: u32 = NONE32
+    var farthest: u32 = 0
+    k = 0
+    while k < count {
+        if use[tries[k] - base] > farthest {
+            best = tries[k]
+            farthest = use[tries[k] - base]
+        }
+        k += 1
+    }
+    const first_any = iv.firstUse(a, id, pos, 0)
+    const first_must = iv.firstUse(a, id, pos, iv.U_MUST)
+    if first_must == NONE32 || best == NONE32 || farthest < first_any || farthest <= pos {
+        // Every register is needed sooner than this interval: it is
+        // the one that waits in its slot.
+        return toSlot(sc, id)
+    }
+    // The register is taken from who has it.
+    var limit = a.*.intervals[id].to
+    if block[best - base] < limit {
+        const place = splitPlace(a, id, pos, block[best - base])
+        if place == NONE32 {
+            a.*.failure = iv.FAIL_SPLIT
+            return false
+        }
+        a.*.intervals[id].reg = best
+        splitTail(sc, id, place)
+    } else {
+        a.*.intervals[id].reg = best
+    }
+    k = 0
+    while k < sc.*.activeCount {
+        const other_id = sc.*.active[k]
+        if a.*.intervals[other_id].reg == best {
+            sc.*.activeCount -= 1
+            sc.*.active[k] = sc.*.active[sc.*.activeCount]
+            var rest = other_id
+            if a.*.intervals[other_id].from < pos { rest = iv.split(a, other_id, pos) }
+            a.*.intervals[rest].reg = iv.NOREG
+            if !toSlot(sc, rest) { return false }
+        } else {
+            k += 1
+        }
+    }
+    k = 0
+    while k < sc.*.inactiveCount {
+        const other_id = sc.*.inactive[k]
+        const other = &a.*.intervals[other_id]
+        if other.*.reg == best && iv.intersection(a, other.*.cur, a.*.intervals[id].ranges) != NONE32 {
+            // It is in a hole: what follows the hole comes back into
+            // the scan for another register.
+            const start = a.*.ranges[other.*.cur].from
+            sc.*.inactiveCount -= 1
+            sc.*.inactive[k] = sc.*.inactive[sc.*.inactiveCount]
+            if start <= a.*.intervals[other_id].from {
+                a.*.failure = iv.FAIL_SPLIT
+                return false
+            }
+            const rest = iv.split(a, other_id, start)
+            push(sc, rest)
+        } else {
+            k += 1
+        }
+    }
+    return true
+}
+
+fn scan(a: *iv.Alloc) -> bool {
+    const s = a.*.s
+    var sc: Scan = undefined
+    sc.a = a
+    sc.heapCap = @intCast(usize, a.*.intervalCount) + 64
+    sc.heap = live.u64s(s, sc.heapCap)
+    sc.heapCount = 0
+    sc.active = live.u32s(s, 64)
+    sc.activeCount = 0
+    sc.inactiveCap = 64
+    sc.inactive = live.u32s(s, 64)
+    sc.inactiveCount = 0
+    var v: u32 = 0
+    const roots = a.*.intervalCount
+    while v < roots {
+        const it = &a.*.intervals[v]
+        if it.*.ranges != NONE32 && it.*.flags & iv.I_FIXED == 0 { push(&sc, v) }
+        v += 1
+    }
+    while sc.heapCount > 0 {
+        const id = pop(&sc)
+        const pos = a.*.intervals[id].from
+        // What ended goes, what is in a hole waits.
+        var k: u32 = 0
+        while k < sc.activeCount {
+            const other = &a.*.intervals[sc.active[k]]
+            while other.*.cur != NONE32 && a.*.ranges[other.*.cur].to <= pos { other.*.cur = a.*.ranges[other.*.cur].next }
+            while other.*.useCur != NONE32 && a.*.uses[other.*.useCur].pos < pos { other.*.useCur = a.*.uses[other.*.useCur].next }
+            if other.*.cur == NONE32 {
+                sc.activeCount -= 1
+                sc.active[k] = sc.active[sc.activeCount]
+            } else if a.*.ranges[other.*.cur].from > pos {
+                addInactive(&sc, sc.active[k])
+                sc.activeCount -= 1
+                sc.active[k] = sc.active[sc.activeCount]
+            } else {
+                k += 1
+            }
+        }
+        k = 0
+        while k < sc.inactiveCount {
+            const other = &a.*.intervals[sc.inactive[k]]
+            while other.*.cur != NONE32 && a.*.ranges[other.*.cur].to <= pos { other.*.cur = a.*.ranges[other.*.cur].next }
+            while other.*.useCur != NONE32 && a.*.uses[other.*.useCur].pos < pos { other.*.useCur = a.*.uses[other.*.useCur].next }
+            if other.*.cur == NONE32 {
+                sc.inactiveCount -= 1
+                sc.inactive[k] = sc.inactive[sc.inactiveCount]
+            } else if a.*.ranges[other.*.cur].from <= pos {
+                if sc.activeCount == 64 {
+                    a.*.failure = iv.FAIL_REGISTERS
+                    return false
+                }
+                sc.active[sc.activeCount] = sc.inactive[k]
+                sc.activeCount += 1
+                sc.inactiveCount -= 1
+                sc.inactive[k] = sc.inactive[sc.inactiveCount]
+            } else {
+                k += 1
+            }
+        }
+        a.*.work += @intCast(u64, sc.inactiveCount) + 32
+        if a.*.work > WORK_LIMIT {
+            a.*.failure = iv.FAIL_WORK
+            return false
+        }
+        if a.*.intervals[id].flags & iv.I_FORCE != 0 {
+            if !toSlot(&sc, id) { return false }
+            continue
+        }
+        if !tryFree(&sc, id) {
+            if !allocateBlocked(&sc, id) {
+                if a.*.failure == iv.FAIL_NONE {
+                    a.*.failure = iv.FAIL_REGISTERS
+                    a.*.failurePos = pos
+                }
+                return false
+            }
+        }
+        const reg = a.*.intervals[id].reg
+        if reg < 32 {
+            if sc.activeCount == 64 {
+                a.*.failure = iv.FAIL_REGISTERS
+                return false
+            }
+            sc.active[sc.activeCount] = id
+            sc.activeCount += 1
+            if reg < 16 && (regs.CALLEE_SAVED >> @intCast(u5, reg)) & 1 != 0 { a.*.usedCalleeSaved |= @intCast(u32, 1) << @intCast(u5, reg) }
+        }
+    }
+    return true
+}
+
+pub fn allocateCounted(m: *mir.MFunc, s: *ir.Session, out: *mir.Result, stats: *Stats) -> bool {
+    var a: iv.Alloc = undefined
+    a.m = m
+    a.s = s
+    unsafe { a.rows = @ptrCast([*]insts.Row, ir.alloc(s, @intCast(usize, insts.ROWS) * @sizeOf(insts.Row), 4)) }
+    insts.fill(a.rows)
+    a.gpMask = regs.allocatable(s.*.config.reservedRegisters)
+    a.xmmMask = regs.XMM_ALL
+    a.usedCalleeSaved = 0
+    a.locationCap = 0
+    a.slotCount = 0
+    a.scratchSlot = NONE32
+    a.splits = 0
+    a.spills = 0
+    a.remats = 0
+    a.moves = 0
+    a.work = 0
+    a.failure = iv.FAIL_NONE
+    a.failurePos = 0
+    stats.*.intervals = 0
+    stats.*.splits = 0
+    stats.*.spills = 0
+    stats.*.remats = 0
+    stats.*.moves = 0
+    stats.*.slots = 0
+    stats.*.failure = iv.FAIL_NONE
+    var ok = resolve.legalize(&a)
+    if ok && !live.build(m, s, a.rows, &a.live) {
+        a.failure = iv.FAIL_MEMORY
+        ok = false
+    }
+    if ok { ok = iv.build(&a) }
+    if ok { ok = scan(&a) }
+    if ok {
+        slots.assign(&a)
+        ok = resolve.rewrite(&a, out)
+    }
+    stats.*.intervals = a.intervalCount
+    stats.*.splits = a.splits
+    stats.*.spills = a.spills
+    stats.*.remats = a.remats
+    stats.*.moves = a.moves
+    stats.*.slots = a.slotCount
+    stats.*.failure = a.failure
+    stats.*.failurePos = a.failurePos
+    return ok
+}
+
+pub fn allocate(m: *mir.MFunc, s: *ir.Session, out: *mir.Result) -> bool {
+    var stats: Stats = undefined
+    return allocateCounted(m, s, out, &stats)
+}
