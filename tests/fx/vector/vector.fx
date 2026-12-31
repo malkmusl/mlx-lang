@@ -516,3 +516,206 @@ b0: ; entry
   store.16 v0 + 32, v7 !w
   ret v0
 }
+func @grown sysv (int, f64) -> (int) {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: f64 = param float 0
+  v2: i64 = bitcast v1
+  v3: f32 = bitcast v2
+  v4: i64 = const 32
+  v5: i64 = shr v2, v4
+  v6: f32 = bitcast v5
+  v7: f32 = load.4 v0 + 0 !w
+  v8: f32 = fadd v7, v3
+  store.4 v0 + 0, v8 !w
+  v9: f32 = load.4 v0 + 4 !w
+  v10: f32 = fadd v9, v6
+  store.4 v0 + 4, v10 !w
+  ret v0
+}
+func @given sysv (f64, f64) -> (float) {
+b0: ; entry
+  v0: f64 = param float 0
+  v1: f64 = param float 1
+  v2: i64 = bitcast v0
+  v3: i64 = bitcast v1
+  v4: f32 = bitcast v2
+  v5: f32 = bitcast v3
+  v6: i64 = const 32
+  v7: i64 = shr v2, v6
+  v8: i64 = shr v3, v6
+  v9: f32 = bitcast v7
+  v10: f32 = bitcast v8
+  v11: f32 = fmul v4, v5
+  v12: f32 = fmul v9, v10
+  v13: i64 = bitcast v11
+  v14: i64 = bitcast v12
+  v15: i64 = shl v14, v6
+  v16: i64 = or v13, v15
+  v17: f64 = bitcast v16
+  ret v17
+}
+func @integers sysv (int, int) -> (int) {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = const 32
+  v3: i64 = add v0, v1
+  v4: i64 = zext32 v3
+  v5: i64 = shr v0, v2
+  v6: i64 = shr v1, v2
+  v7: i64 = add v5, v6
+  v8: i64 = shl v7, v2
+  v9: i64 = or v4, v8
+  ret v9
+}
+func @divided sysv (int, int) -> (int) {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: f32 = load.4 v1 + 0 !w
+  v3: f32 = load.4 v1 + 4 !w
+  v4: f32 = load.4 v1 + 8 !w
+  v5: f32 = load.4 v1 + 12 !w
+  v6: f32 = fdiv v2, v4
+  v7: f32 = fdiv v3, v5
+  store.4 v0 + 0, v6 !w
+  store.4 v0 + 4, v7 !w
+  ret v0
+}
+func @converted sysv (int, int, int) -> (int) {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = param int 2
+  v3: i64 = load.4s v1 + 0 !w
+  v4: i64 = load.4s v1 + 4 !w
+  v5: f32 = itof v3
+  v6: f32 = itof v4
+  store.4 v0 + 0, v5 !w
+  store.4 v0 + 4, v6 !w
+  v7: f64 = itof v3
+  v8: f64 = itof v4
+  store.8 v0 + 8, v7 !w
+  store.8 v0 + 16, v8 !w
+  v9: i64 = add v3, v4
+  v10: i64 = add v3, v2
+  v11: f32 = itof v9
+  v12: f32 = itof v10
+  store.4 v0 + 24, v11 !w
+  store.4 v0 + 28, v12 !w
+  ret v0
+}
+func @widened sysv (int, int) -> (int) {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: f32 = load.4 v1 + 0 !w
+  v3: f32 = load.4 v1 + 4 !w
+  v4: f64 = fext v2
+  v5: f64 = fext v3
+  store.8 v0 + 0, v4 !w
+  store.8 v0 + 8, v5 !w
+  v6: f64 = load.8 v1 + 16 !w
+  v7: f64 = load.8 v1 + 24 !w
+  v8: f32 = ftrunc v6
+  v9: f32 = ftrunc v7
+  store.4 v0 + 16, v8 !w
+  store.4 v0 + 20, v9 !w
+  ret v0
+}
+func @known sysv (int) -> (int) {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = const 1
+  v2: i64 = const 200
+  v3: i64 = const 0
+  store.4 v0 + 0, v1 !w
+  store.4 v0 + 4, v3 !w
+  store.1 v0 + 8, v1 !w
+  store.1 v0 + 9, v2 !w
+  store.2 v0 + 10, v3 !w
+  store.1 v0 + 12, v2 !w
+  store.1 v0 + 13, v3 !w
+  ret v0
+}
+func @bytes sysv (int, int) -> (int) {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = const 8
+  v3: i64 = const 16
+  v4: i64 = const 24
+  v5: i64 = shr v1, v2
+  v6: i64 = shr v1, v3
+  v7: i64 = shr v1, v4
+  store.1 v0 + 0, v1 !w
+  store.1 v0 + 1, v5 !w
+  store.1 v0 + 2, v6 !w
+  store.1 v0 + 3, v7 !w
+  store.1 v0 + 8, v7 !w
+  store.1 v0 + 9, v6 !w
+  store.1 v0 + 10, v5 !w
+  store.1 v0 + 11, v1 !w
+  ret v0
+}
+func @fields sysv (int, int) -> (int) {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = load.2 v1 + 0 !w
+  v3: i64 = load.2s v1 + 2 !w
+  store.2 v0 + 0, v2 !w
+  store.2 v0 + 2, v3 !w
+  ret v0
+}
+func @overlaps sysv (int, int) -> (int) {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = load.4 v1 + 0 !w
+  store.4 v0 + 0, v2 !w
+  v3: i64 = load.4 v1 + 4 !w
+  store.4 v0 + 4, v3 !w
+  ret v0
+}
+func @moved sysv (int, f64) -> (int) {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: f64 = param float 0
+  v2: i64 = bitcast v1
+  v3: f32 = bitcast v2
+  v4: i64 = const 32
+  v5: i64 = shr v2, v4
+  v6: f32 = bitcast v5
+  v7: f32 = load.4 v0 + 4 !w
+  v8: f32 = fadd v7, v3
+  store.4 v0 + 0, v8 !w
+  v9: f32 = load.4 v0 + 0 !w
+  v10: f32 = fadd v9, v6
+  store.4 v0 + 4, v10 !w
+  ret v0
+}
+func @lone sysv (f64) -> (float) {
+b0: ; entry
+  v0: f64 = param float 0
+  v1: i64 = bitcast v0
+  v2: f32 = bitcast v1
+  v3: i64 = const 32
+  v4: i64 = shr v1, v3
+  v5: f32 = bitcast v4
+  v6: f32 = fadd v2, v5
+  ret v6
+}
+func @unlikepair sysv (int, int) -> (int) {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = const 32
+  v3: i64 = add v0, v1
+  v4: i64 = zext32 v3
+  v5: i64 = xor v0, v1
+  v6: i64 = shl v5, v2
+  v7: i64 = or v4, v6
+  ret v7
+}

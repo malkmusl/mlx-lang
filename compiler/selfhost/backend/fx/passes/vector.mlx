@@ -129,6 +129,8 @@ const Pack = struct {
     work: [*]u32
     changes: u32
     early: bool
+    // Rows of eight bytes too, for words and stores.
+    pairs: bool
     // Per object the narrowest store.
     narrow: [*]u8
 }
@@ -591,6 +593,8 @@ fn lanesCost(p: *Pack, row: u32) -> u32 {
     }
     if given == 0 { return 1 }
     if width == 2 { return cost + given + 1 }
+    // (The low lane alone: one move from either kind of register.)
+    if given == 1 && laneOf(p, row, 0).*.node < AT_BITS && laneOf(p, row, 0).*.shift == 0 { return 1 }
     return if given == count { cost + given - 1 } else { cost + given }
 }
 
@@ -718,7 +722,8 @@ fn writtenNarrow(p: *Pack, load: u32, place_at: u32, bytes: u32) -> bool {
     while at != NONE32 && steps < 128 {
         steps += 1
         if f.*.nodes[at].op == ops.CALL { return false }
-        if f.*.nodes[at].op == ops.STORE {
+        // (Not a store of the group itself: it goes behind the load.)
+        if f.*.nodes[at].op == ops.STORE && p.*.dead[at] != p.*.inside {
             const size = @intCast(u32, f.*.mems[f.*.nodes[at].aux].bytes)
             var by: i64 = 0
             if size < bytes && distance(f, load, at, &by) && by + @intCast(i64, size) > 0 && by < @intCast(i64, bytes) { return true }
@@ -770,7 +775,9 @@ fn tryLoad(p: *Pack, row: u32) -> void {
         if at == last { break }
         steps += 1
         if steps > 512 { return }
-        if touches(f, at, ops.E_WRITE | ops.E_ORDERED) {
+        // (A store of the group itself goes down to the group's last one,
+        // behind these loads: `x += a; y += b` reads both first.)
+        if touches(f, at, ops.E_WRITE | ops.E_ORDERED) && p.*.dead[at] != p.*.inside {
             k = 0
             while k < count {
                 const l = laneOf(p, row, k)
@@ -915,6 +922,37 @@ fn tryShift(p: *Pack, row: u32, depth: u32, some: u32) -> void {
     offer(p, row, sum(costOf(p, ra), 3), W_BY, kind, ra, NONE32, by, NONE32)
 }
 
+// The same conversion in every lane: of 32-bit integers, between the
+// two floats. Lanes of eight bytes come from the low half of a row of
+// four; an f64 becomes a lane of the low half.
+fn tryConversion(p: *Pack, row: u32, depth: u32, op: u16, ty: u8) -> void {
+    const f = p.*.f
+    const width = p.*.rows[row].width
+    const count = 16 / width
+    var kind: u32 = 0
+    if op == ops.ITOF { kind = if ty == ops.T_F32 { vops.CVTDQ2PS } else { vops.CVTDQ2PD } }
+    if op == ops.FEXT { kind = vops.CVTPS2PD }
+    if op == ops.FTRUNC { kind = vops.CVTPD2PS }
+    const below: u32 = if op == ops.FTRUNC { 8 } else { 4 }
+    const a = newRow(p, below)
+    if a == NONE32 { return }
+    var k: u32 = 0
+    while k < count {
+        const l = laneOf(p, row, k)
+        k += 1
+        if l.*.node == ANY { continue }
+        if op == ops.FTRUNC && k > 2 { return }
+        const value = ir.resolve(f, f.*.nodes[l.*.node].a)
+        // (A word that is its low half with copies of its sign.)
+        if op == ops.ITOF && !signedFrom(f, value, 4) && simplify.knownZero(f, value, 4) >> 31 != 0x1FFFFFFFF { return }
+        from(laneOf(p, a, k - 1), value, 0)
+        peel(f, laneOf(p, a, k - 1), below)
+    }
+    const ra = finish(p, a, depth + 1)
+    if costOf(p, ra) >= NEVER / 2 { return }
+    offer(p, row, sum(costOf(p, ra), 1), W_ONE, kind, ra, NONE32, NONE32, NONE32)
+}
+
 // The same operation in every lane.
 fn tryOperation(p: *Pack, row: u32, depth: u32) -> void {
     const f = p.*.f
@@ -944,8 +982,20 @@ fn tryOperation(p: *Pack, row: u32, depth: u32) -> void {
         k += 1
     }
     if some == NONE32 { return }
+    if op == ops.FDIV || op == ops.FSQRT {
+        // (Nor in a lane nobody reads: 0 / 0 is an operation too much.)
+        k = 0
+        while k < count {
+            if laneOf(p, row, k).*.node == ANY { return }
+            k += 1
+        }
+    }
     if ops.isFloat(ty) {
         if bitsOf(ty) != width * 8 { return }
+        if op == ops.ITOF || op == ops.FEXT || op == ops.FTRUNC {
+            tryConversion(p, row, depth, op, ty)
+            return
+        }
         const kind = floatOp(op, ty)
         if kind != 0 {
             const a = newRow(p, width)
@@ -1863,6 +1913,53 @@ fn chain(p: *Pack, top: u32) -> bool {
     return true
 }
 
+// A word put together from two halves that are one operation, or two
+// floats side by side: the low half of a row. (How a struct of two
+// floats or two integers comes back from a call or goes to one.)
+fn pair(p: *Pack, top: u32) -> bool {
+    const f = p.*.f
+    p.*.count = 0
+    const row = newRow(p, 4)
+    var k: u32 = 0
+    while k < 2 {
+        const l = laneOf(p, row, k)
+        from(l, top, k * 32)
+        peel(f, l, 4)
+        if l.*.node == top || l.*.node == AT_BITS { return false }
+        k += 1
+    }
+    if laneOf(p, row, 0).*.node == laneOf(p, row, 1).*.node && f.*.nodes[laneOf(p, row, 0).*.node].ty != ops.T_V128 { return false }
+    // The readers that take it as an f64 have it in an xmm register.
+    const readers = uses.count(p.*.u, top)
+    var casts: u32 = 0
+    k = 0
+    while k < readers {
+        const user = &f.*.nodes[uses.at(p.*.u, top, k)]
+        if user.*.op == ops.BITCAST && user.*.ty == ops.T_F64 { casts += 1 }
+        k += 1
+    }
+    var seeds: [1]u32 = undefined
+    seeds[0] = top
+    inner(p, &seeds, 1)
+    const found = finish(p, row, 0)
+    if found == NONE32 || p.*.rows[found].cost >= NEVER / 2 { return false }
+    const gain = saved(p, &seeds, 1, found) + casts
+    if spent(p, found) + (if casts == readers { 0 } else { 1 }) >= gain || !pay(p) { return false }
+    const made = emitAll(p, found, top)
+    if casts != 0 {
+        const single = ir.add(f, f.*.nodes[top].block, top, ops.VEXTRACT, ops.T_F64, made, 0, 8)
+        k = 0
+        while k < readers {
+            const user = uses.at(p.*.u, top, k)
+            if f.*.nodes[user].op == ops.BITCAST && f.*.nodes[user].ty == ops.T_F64 { ir.forward(f, user, single) }
+            k += 1
+        }
+    }
+    if casts != readers { ir.forward(f, top, ir.add(f, f.*.nodes[top].block, top, ops.VEXTRACT, ops.T_I64, made, 0, 8)) }
+    bury(p)
+    return true
+}
+
 // A word put together by shifts and ors from bytes that all come from
 // values of 128 bits: the low lane of one.
 fn word(p: *Pack, top: u32) -> bool {
@@ -1877,6 +1974,7 @@ fn word(p: *Pack, top: u32) -> bool {
     }
     if !root { return false }
     const bytes: u32 = if simplify.knownZero(f, top, BYTES_DEEP) >> 32 == 0xFFFFFFFF { 4 } else { 8 }
+    if p.*.pairs && bytes == 8 && pair(p, top) { return true }
     p.*.count = 0
     const row = newRow(p, 1)
     var some = false
@@ -1905,11 +2003,13 @@ fn word(p: *Pack, top: u32) -> bool {
     return true
 }
 
-// Up to 16 stores that fill 16 consecutive bytes, first byte first.
+// Up to 16 stores that fill 16 (8, 4, 2) consecutive bytes, first byte
+// first.
 const Group = struct {
     stores: [16]u32
     count: u32
     width: u32
+    bytes: u32
 }
 
 // Whether each store may go down to the last one's place.
@@ -1946,6 +2046,56 @@ fn whole(p: *Pack, row: u32, top: bool) -> bool {
     return whole(p, r.*.a, false) && (r.*.b == NONE32 || whole(p, r.*.b, false))
 }
 
+// The group's bytes as one word: known ones, the bytes of one value in
+// their order, or as many bytes of memory next to each other.
+fn asWord(p: *Pack, g: *Group, row: u32, last: u32) -> bool {
+    const f = p.*.f
+    const r = &p.*.rows[row]
+    const into = f.*.nodes[last].block
+    const count = g.*.bytes / g.*.width
+    const first = laneOf(p, row, 0)
+    var bits: u64 = 0
+    var all_known = true
+    var one = first.*.node < AT_BITS && first.*.shift == 0 && f.*.nodes[first.*.node].ty != ops.T_V128 && bitsOf(f.*.nodes[first.*.node].ty) >= g.*.bytes * 8
+    if one && ops.isFloat(f.*.nodes[first.*.node].ty) && bitsOf(f.*.nodes[first.*.node].ty) != g.*.bytes * 8 { one = false }
+    var k: u32 = 0
+    while k < count {
+        const l = laneOf(p, row, k)
+        if l.*.node == AT_BITS { bits |= l.*.bits << @intCast(u6, k * g.*.width * 8) } else { all_known = false }
+        if l.*.node != first.*.node || l.*.shift != k * g.*.width * 8 { one = false }
+        k += 1
+    }
+    var cost: u32 = 0
+    if all_known {
+        r.*.way = W_BITS
+        // (A word an instruction cannot carry goes through a register.)
+        if g.*.bytes == 8 && @bitCast(u64, @intCast(i64, @bitCast(i32, @intCast(u32, bits & 0xFFFFFFFF)))) != bits { cost = 1 }
+    } else if one {
+        r.*.way = W_LANES
+    } else {
+        tryLoad(p, row)
+        if r.*.way != W_LOAD || r.*.op != g.*.bytes { return false }
+        cost = 1
+    }
+    const gain = saved(p, &g.*.stores, g.*.count, row)
+    if cost + 1 >= gain || !pay(p) { return false }
+    f.*.currentSource = f.*.sources[last]
+    var value = first.*.node
+    if all_known {
+        value = ir.constant(f, into, last, ops.T_I64, bits)
+    } else if !one {
+        const from_first = &f.*.nodes[r.*.x]
+        const m = f.*.mems[from_first.*.aux]
+        const base = ir.resolve(f, from_first.*.a)
+        const index = if from_first.*.b == NONE32 { NONE32 } else { ir.resolve(f, from_first.*.b) }
+        value = ir.add(f, f.*.nodes[r.*.y].block, f.*.nodes[r.*.y].next, ops.LOAD, ops.T_I64, base, index, NONE32)
+        f.*.nodes[value].aux = ir.addMem(f, m.disp + @bitCast(i32, first.*.shift / 8), m.scale, @intCast(u8, g.*.bytes), 0, m.cls)
+        f.*.sources[value] = f.*.sources[r.*.x]
+    }
+    write(p, g, last, value)
+    return true
+}
+
 // The stores of the group become one, if that is the shorter way.
 fn together(p: *Pack, g: *Group) -> bool {
     const f = p.*.f
@@ -1974,35 +2124,45 @@ fn together(p: *Pack, g: *Group) -> bool {
         k += 1
     }
     inner(p, &g.*.stores, g.*.count)
+    if g.*.bytes < 16 && asWord(p, g, row, last) { return true }
+    if g.*.bytes < 8 { return false }
     const found = finish(p, row, 0)
     if found == NONE32 || p.*.rows[found].cost >= NEVER / 2 { return false }
     const gain = saved(p, &g.*.stores, g.*.count, found)
     if spent(p, found) + 1 >= gain { return false }
     if p.*.early && !whole(p, found, true) { return false }
     if !pay(p) { return false }
-    const value = emitAll(p, found, last)
+    var value = emitAll(p, found, last)
+    if g.*.bytes == 8 { value = ir.add(f, f.*.nodes[last].block, last, ops.VEXTRACT, ops.T_F64, value, 0, 8) }
+    write(p, g, last, value)
+    return true
+}
+
+// The one store at the last one's place, the scalar ones gone (they are
+// among what `saved` marked).
+fn write(p: *Pack, g: *Group, last: u32, value: u32) -> void {
+    const f = p.*.f
     const n = &f.*.nodes[g.*.stores[0]]
     const m = f.*.mems[n.*.aux]
     const base = ir.resolve(f, n.*.a)
     const index = if n.*.b == NONE32 { NONE32 } else { ir.resolve(f, n.*.b) }
-    const write = ir.add(f, f.*.nodes[last].block, last, ops.STORE, ops.T_NONE, base, index, value)
-    f.*.nodes[write].aux = ir.addMem(f, m.disp, m.scale, 16, 0, m.cls)
-    // (The scalar stores are among what `saved` marked.)
+    const one = ir.add(f, f.*.nodes[last].block, last, ops.STORE, ops.T_NONE, base, index, value)
+    f.*.nodes[one].aux = ir.addMem(f, m.disp, m.scale, @intCast(u8, g.*.bytes), 0, m.cls)
     bury(p)
-    return true
 }
 
 const MAX_STORES: u32 = 128
 
-// The groups of stores of a block. True: one was put together (the
-// uses are old now).
-fn stores(p: *Pack, b: u32, tried: [*]u8) -> bool {
+// The groups of stores of a block that fill `want` bytes. True: one was
+// put together (the uses are old now).
+fn stores(p: *Pack, b: u32, tried: [*]u8, want: u32) -> bool {
     const f = p.*.f
     var list: [MAX_STORES]u32 = undefined
+    var places: [MAX_STORES]alias.Place = undefined
     var count: u32 = 0
     var at = f.*.blocks[b].first
     while at != NONE32 && count < MAX_STORES {
-        if f.*.nodes[at].op == ops.STORE && plain(f, at) && f.*.mems[f.*.nodes[at].aux].bytes <= 8 && tried[at] == 0 {
+        if f.*.nodes[at].op == ops.STORE && plain(f, at) && @intCast(u32, f.*.mems[f.*.nodes[at].aux].bytes) <= (if want == 16 { 8 } else { want / 2 }) && tried[at] == 0 && alias.placeOf(f, at, false, &places[count]) && places[count].index != alias.MANY {
             list[count] = at
             count += 1
         }
@@ -2011,44 +2171,43 @@ fn stores(p: *Pack, b: u32, tried: [*]u8) -> bool {
     if count < 2 { return false }
     var k: u32 = 0
     while k < count {
-        const first = list[k]
+        const first = k
         k += 1
         // The first byte of a run: no store ends where it begins, or
         // the run before it was cut there.
-        if tried[first] != 0 { continue }
+        if tried[list[first]] != 0 { continue }
         var before = false
         var j: u32 = 0
         while j < count {
-            var by: i64 = 0
-            if tried[list[j]] == 0 && list[j] != first && distance(f, first, list[j], &by) && by < 0 && by + @intCast(i64, f.*.mems[f.*.nodes[list[j]].aux].bytes) == 0 { before = true }
+            if tried[list[j]] == 0 && j != first && sameRoot(&places[first], &places[j]) && places[j].offset +% @bitCast(i64, places[j].bytes) == places[first].offset { before = true }
             j += 1
         }
         if before { continue }
         var g: Group = undefined
         g.count = 0
         g.width = 8
+        g.bytes = want
         var bytes: u32 = 0
         var next = first
-        while bytes < 16 && next != NONE32 && g.count < 16 {
-            const size = @intCast(u32, f.*.mems[f.*.nodes[next].aux].bytes)
-            if bytes + size > 16 { break }
-            g.stores[g.count] = next
+        while bytes < want && next != NONE32 && g.count < 16 {
+            const size = @intCast(u32, f.*.mems[f.*.nodes[list[next]].aux].bytes)
+            if bytes + size > want { break }
+            g.stores[g.count] = list[next]
             g.count += 1
             if size < g.width { g.width = size }
             bytes += size
             next = NONE32
             j = 0
             while j < count {
-                var by: i64 = 0
                 // (Two stores of one place: the first in the block, and
                 // the walk down finds the other in its way.)
-                if next == NONE32 && tried[list[j]] == 0 && distance(f, first, list[j], &by) && by == @intCast(i64, bytes) { next = list[j] }
+                if next == NONE32 && tried[list[j]] == 0 && sameRoot(&places[first], &places[j]) && places[j].offset == places[first].offset +% @intCast(i64, bytes) { next = j }
                 j += 1
             }
         }
         // Tried now, whether it becomes one or not: the next run begins
         // behind it.
-        if bytes == 16 {
+        if bytes == want {
             j = 0
             while j < g.count {
                 tried[g.stores[j]] = 1
@@ -2056,12 +2215,14 @@ fn stores(p: *Pack, b: u32, tried: [*]u8) -> bool {
             }
             if together(p, &g) { return true }
         } else {
-            tried[first] = 1
+            tried[list[first]] = 1
         }
         k = 0
     }
     return false
 }
+
+fn sameRoot(a: *alias.Place, b: *alias.Place) -> bool { return a.*.kind == b.*.kind && a.*.root == b.*.root && a.*.index == b.*.index && a.*.scale == b.*.scale }
 
 // Per object the width of the narrowest store into it (32: none).
 fn narrowStores(p: *Pack) -> void {
@@ -2088,12 +2249,35 @@ fn narrowStores(p: *Pack) -> void {
     }
 }
 
+// The groups of `want` bytes of a block, one after the other.
+fn rows(p: *Pack, b: u32, want: u32, before: u32) -> u32 {
+    const f = p.*.f
+    const s = f.*.session
+    var rounds = before
+    var tried: [*]u8 = undefined
+    var limit = f.*.nodeCount
+    unsafe { tried = ir.alloc(s, @intCast(usize, limit) + 1, 1) }
+    while rounds < 256 && stores(p, b, tried, want) {
+        rounds += 1
+        ir.sweep(f)
+        renew(p)
+        if f.*.nodeCount > limit {
+            // (The new nodes are no stores to try.)
+            unsafe { tried = ir.grow(s, tried, @intCast(usize, limit) + 1, @intCast(usize, f.*.nodeCount) + 1, 1) }
+            limit = f.*.nodeCount
+        }
+    }
+    return rounds
+}
+
 // `all`: rows of stores too (late); else only what is already of
 // 128 bits.
 fn work(f: *ir.Func, all: bool, early: bool) -> u32 {
     const s = f.*.session
     // Is there anything of it?
     var vectors = false
+    var words = false
+    var halves = false
     var writes: u32 = 0
     var b: u32 = 0
     while b < f.*.blockCount {
@@ -2103,17 +2287,21 @@ fn work(f: *ir.Func, all: bool, early: bool) -> u32 {
                 const op = f.*.nodes[at].op
                 if op >= ops.VOP && op < ops.VCONST { vectors = true }
                 if op == ops.STORE { writes += 1 }
+                if op == ops.OR && f.*.nodes[at].ty == ops.T_I64 { words = true }
+                if op == ops.BITCAST && f.*.nodes[at].ty == ops.T_F32 { halves = true }
                 at = f.*.nodes[at].next
             }
         }
         b += 1
     }
-    if !vectors && (!all || writes < 2 || !s.*.config.vectors) { return 0 }
+    const pairs = all && !early && s.*.config.vectors
+    if !vectors && !(pairs && (words || halves)) && (!all || writes < 2 || !s.*.config.vectors) { return 0 }
     var state: Pack = undefined
     const p = &state
     p.*.f = f
     p.*.changes = 0
     p.*.early = early
+    p.*.pairs = pairs
     unsafe {
         p.*.rows = @ptrCast([*]Row, ir.alloc(s, @intCast(usize, ROWS) * @sizeOf(Row), 8))
         p.*.lanes = @ptrCast([*]Lane, ir.alloc(s, @intCast(usize, ROWS) * 16 * @sizeOf(Lane), 8))
@@ -2122,8 +2310,8 @@ fn work(f: *ir.Func, all: bool, early: bool) -> u32 {
     alias.refresh(f)
     renew(p)
     narrowStores(p)
-    if vectors {
-        shorten(p)
+    if vectors { shorten(p) }
+    if vectors || (pairs && words) {
         b = 0
         while b < f.*.blockCount {
             if f.*.blocks[b].flags & ir.B_DEAD == 0 {
@@ -2133,6 +2321,9 @@ fn work(f: *ir.Func, all: bool, early: bool) -> u32 {
                     if at < p.*.limit && (f.*.nodes[at].op == ops.VINSERT && chain(p, at) || f.*.nodes[at].op == ops.OR && word(p, at)) {
                         ir.sweep(f)
                         renew(p)
+                        // (`next` may be gone.)
+                        at = f.*.blocks[b].first
+                        continue
                     }
                     at = next
                 }
@@ -2143,27 +2334,48 @@ fn work(f: *ir.Func, all: bool, early: bool) -> u32 {
     if vectors && all && !early { loadParts(p) }
     if all && s.*.config.vectors {
         var rounds: u32 = 0
-        b = 0
-        while b < f.*.blockCount {
-            if f.*.blocks[b].flags & ir.B_DEAD == 0 {
-                var tried: [*]u8 = undefined
-                unsafe { tried = ir.alloc(s, @intCast(usize, f.*.nodeCount) + 1, 1) }
-                const limit = f.*.nodeCount
-                while rounds < 256 && stores(p, b, tried) {
-                    rounds += 1
-                    ir.sweep(f)
-                    renew(p)
-                    if f.*.nodeCount > limit {
-                        // (The new nodes are no stores to try.)
-                        unsafe { tried = ir.grow(s, tried, @intCast(usize, limit) + 1, @intCast(usize, f.*.nodeCount) + 1, 1) }
-                    }
-                }
+        // (Halves, and words, where sixteen bytes do not come together.)
+        var want: u32 = 16
+        while want > (if early { 8 } else { 1 }) {
+            b = 0
+            while b < f.*.blockCount {
+                if f.*.blocks[b].flags & ir.B_DEAD == 0 { rounds = rows(p, b, want, rounds) }
+                b += 1
             }
-            b += 1
+            want /= 2
         }
     }
+    if pairs { splitPairs(p) }
     f.*.valid &= ~ir.A_USES
     return p.*.changes
+}
+
+// An f32 that is a half of an f64 (a struct of two floats as it is given
+// in a register): that lane of the register, not a way through integers.
+fn splitPairs(p: *Pack) -> void {
+    const f = p.*.f
+    var b: u32 = 0
+    while b < f.*.blockCount {
+        if f.*.blocks[b].flags & ir.B_DEAD == 0 {
+            var at = f.*.blocks[b].first
+            while at != NONE32 {
+                const next = f.*.nodes[at].next
+                if f.*.nodes[at].op == ops.BITCAST && f.*.nodes[at].ty == ops.T_F32 {
+                    var l: Lane = undefined
+                    from(&l, at, 0)
+                    peel(f, &l, 4)
+                    if l.node < AT_BITS && f.*.nodes[l.node].ty == ops.T_F64 && l.shift % 32 == 0 && pay(p) {
+                        f.*.currentSource = f.*.sources[at]
+                        const both = put(f, at, ops.VINSERT, ir.vconst(f, b, at, 0, 0), l.node, 8 << 8)
+                        ir.forward(f, at, ir.add(f, b, at, ops.VEXTRACT, ops.T_F32, both, l.shift / 32, 4))
+                    }
+                }
+                at = next
+            }
+        }
+        b += 1
+    }
+    ir.sweep(f)
 }
 
 // The values of 128 bits alone (before the body is kept for others).

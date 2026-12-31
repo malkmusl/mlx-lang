@@ -352,3 +352,37 @@ b0: ; entry
   store.4 v0 + 20, v20 !w
   ret v0
 }
+func @reciprocals sysv (int, int) -> (int) {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: f32 = load.4 v1 + 0 !w
+  v3: f32 = const 0x40000000
+  v4: f32 = fdiv v2, v3
+  store.4 v0 + 0, v4 !w
+  v5: f32 = const 0x40400000
+  v6: f32 = fdiv v2, v5
+  store.4 v0 + 4, v6 !w
+  v7: f32 = const 0xc1800000
+  v8: f32 = fdiv v2, v7
+  store.4 v0 + 8, v8 !w
+  v9: f32 = const 0x7f000000
+  v10: f32 = fdiv v2, v9
+  store.4 v0 + 12, v10 !w
+  v11: f32 = const 0x800000
+  v12: f32 = fdiv v2, v11
+  store.4 v0 + 16, v12 !w
+  v13: f32 = const 0x0
+  v14: f32 = fdiv v2, v13
+  store.4 v0 + 20, v14 !w
+  v15: f64 = load.8 v1 + 8 !w
+  v16: f64 = const 0x4070000000000000
+  v17: f64 = fdiv v15, v16
+  store.8 v0 + 24, v17 !w
+  v18: f64 = const 0x3ff8000000000000
+  v19: f64 = fdiv v15, v18
+  store.8 v0 + 32, v19 !w
+  v20: f32 = fdiv v3, v2
+  store.4 v0 + 40, v20 !w
+  ret v0
+}

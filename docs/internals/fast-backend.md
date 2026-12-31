@@ -389,7 +389,8 @@ operand when the second is a NaN). Everything is plain x86-64.
   integer registers only to come back is itself. Arithmetic and
   conversions of constants are done here, except a division by zero and
   whatever is no normal number or zero before or after: those stay for
-  the program to run into.
+  the program to run into. A division by a power of two becomes the
+  product with its reciprocal, where both are normal numbers.
 - **Constants from memory.** A float or vector constant is a node of
   its own type (`const` of `f32`, `f64`; `vconst`). The selection writes
   zero as `pxor`, a float that is only stored as an integer immediate,
@@ -409,6 +410,19 @@ operand when the second is a NaN). Everything is plain x86-64.
   of bytes, a shuffle. `pack` is `slp` in a body callers may take
   (`early`): it only makes rows that are whole operations, since a caller
   may yet see through the scalars.
+- **Halves.** What does not fill sixteen bytes is tried with eight,
+  four and two: two floats, two 32-bit integers or their conversions are
+  one operation on the low half of a register, and stores of constants,
+  of one value's bytes in their order or of neighbouring bytes of memory
+  become one store of a word. A struct of two floats or integers comes
+  and goes in one register: its `f64` or `i64` is taken as a row
+  where both halves are used alike, and a word put together from two
+  equal operations is the low half of one (`pair`). Division and square
+  root only fill rows whose every lane is asked for. The selection asks
+  which values have a reader of their upper eight bytes (`upperHalves`);
+  the others are not cleared there, as an operation on packed floats does
+  not care what the unread lanes hold (it may set the exception flags for
+  them, as clang's and g++'s code does).
 - A row is made when what it costs is less than the scalars that die
   with it; a scalar somebody else still reads is not counted as saved. The
   seeds may move together only when nothing between them may read or
@@ -419,10 +433,10 @@ operand when the second is a NaN). Everything is plain x86-64.
 `tools/check_fx_vector.sh` runs `tests/fx/vector` and random rows of
 lanes through the passes; `compiler/cc/tests/vectorrows.c` is the C
 program for wide values over calls, in loops, beyond sixteen at a time,
-and for the rows that must stay as they are written.
+and for the rows that must stay as they are written, `pairs.c` the one
+for structs of two and four fields and merged stores.
 
-Not built: rows of eight bytes (two floats stored), reductions
-(a row added up), rows over more than one block, anything beyond SSE2.
+Not built: reductions (a row added up), rows over more than one block, anything beyond SSE2.
 
 ## Not built yet
 
