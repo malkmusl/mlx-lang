@@ -137,7 +137,8 @@ echo "ok   the way that calls nobody has no frame, the other one has"
 has m_local_address '^lea\.8 .*:d@rdi, o'
 hasnot m_local_address '^mov\.8 .*:d@rdi'
 for name in m_outer_factor m_number; do hasnot "$name" '^mov\.'; done
-hasnot m_outer_float '^movs\.8 '
+# (The sum goes into the result's register once, behind the loop.)
+[[ $(code m_outer_float | grep -A1 '^movs\.8 ' | grep -vc '^ret') -le 1 ]] || fail "m_outer_float: a factor is copied in the loop: $(code m_outer_float | tr '\n' ';')"
 echo "ok   an object's address is made where it is wanted, and of two factors the one is changed that nobody needs any more"
 # (An `if` of one arm: nothing stands behind the return, or its body does.)
 [[ $(code m_if_body | tail -1) == ret.* ]] || fail "m_if_body: the body stands elsewhere: $(code m_if_body | tr '\n' ';')"
@@ -160,7 +161,8 @@ echo "ok   whether a call's narrow result is 0"
 for name in m_not_below m_not_same; do
     [[ $(code $name | grep -c '^setcc') == 1 ]] && ! code $name | grep -q '^test' || fail "$name: not one condition that reaches the return: $(code $name | tr '\n' ';')"
 done
-[[ $(code m_same_ends | grep -c '^ret') == 4 && $(code m_same_ends | grep -c '^movi64.*, #1, #0') == 1 ]] || fail "m_same_ends: not four ways out: $(code m_same_ends | tr '\n' ';')"
+# (One way out without a frame, one with it.)
+[[ $(code m_same_ends | grep -c '^ret') == 2 && $(code m_same_ends | grep -c '^movi64.*, #1, #0') == 1 ]] || fail "m_same_ends: not two ways out: $(code m_same_ends | tr '\n' ';')"
 echo "ok   the same end is there once"
 # Atomic changes.
 only m_ref locked
