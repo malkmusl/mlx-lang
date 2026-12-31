@@ -112,7 +112,10 @@ copy taken before the pass, the dump. A pass is
 Built:
 
 - `passes/clean.mlx`: unreachable blocks, constant branches, blocks
-  merged with their only predecessor, forwarded nodes resolved.
+  merged with their only predecessor, forwarded nodes resolved; blocks
+  that only jump on are passed by, and returns are one return where that
+  costs no moves (`returnsApart` puts them apart again at the very end,
+  a `ret` for a jump to it).
 - `ssa.mlx` (mem2reg): a frame object all of whose uses are loads and
   stores of one width and class becomes values and phis. A load narrower
   than eight bytes always gets the extension its own width and sign ask
@@ -125,6 +128,8 @@ Built:
   multiplications and divisions by powers of two, masks as extensions,
   extensions that known bits make needless, compares of compares,
   branches on compares, constant displacements into loads and stores.
+  Two parts of one value put together are one part; an atomic
+  difference with a constant is an atomic sum.
   It folds no division that traps and no shift by more than 63; a
   division by another constant that cannot trap gets `DIV_SAFE`.
 - `passes/gvn.mlx`: one walk over the dominator tree with a scoped
@@ -134,23 +139,69 @@ Built:
   that writes nothing of a class keeps the version). A store's value is
   forwarded to the load after it. A fence, a barrier and an atomic load
   with an order are writes. An addition the importer marked as an
-  address keeps its base on the left.
+  address keeps its base on the left. A load through a chosen address
+  (`select c, p, q`) is the choice of the two values where both are
+  known or lie in the frame; the same bytes read once signed and once
+  unsigned are one load and an extension; two phis of one block that
+  always bring the same are one; the same work at the start of both
+  ways of a branch is done before it.
 - `passes/sccp.mlx`: constants and signed ranges over the edges that
   can be taken; then what a branch says in the blocks below it
   (compares, branches and selects decided; `DIV_SAFE` from a divisor's
   own range, `DIV_SAFE_HERE` from a branch, which may not move); then
   blocks of phis and a branch passed by on the edges that decide the
-  branch (no loop header, nothing in an irreducible function).
+  branch (no loop header, nothing in an irreducible function). A
+  division both of whose operands fit in 32 bits becomes one of 32 bits,
+  a signed one of two numbers that are not negative an unsigned one.
+- `passes/thread.mlx`: a branch whose answer is known on a way into its
+  block (from the phis there, from what branches above said, from the
+  bits of a word known on that way) is passed by on that way; the
+  block's few nodes are copied. A way that brings the compare itself asks
+  it there. `loops.Repair` gives the readers of a value with two
+  definitions the one that reaches them, or a phi.
+- `passes/libcalls.mlx`: memcpy, memmove, memset, memcmp, bcmp and strlen
+  of a known size or of a literal in place of their call; calls that only
+  read keep what is known of the memory; what follows a call that does
+  not return is cut off. The client names the functions (`Client.callee`,
+  asked with `Config.knowsCallees`).
+- `passes/loads.mlx`: a load whose bytes are known on every way to it is
+  the choice of them, also round a loop; with one way where they are not,
+  the load moves to the end of that way.
+- `passes/divide.mlx`: a division or a remainder by a constant is a
+  multiplication and a shift (random_divisions.py asks 1000 divisors at
+  the edges).
+- `passes/tails.mlx`: equal ends of blocks that go on in one block, or
+  end in the same trap, are one end.
+- `passes/stores.mlx`: two stores of constants, or of two loads side by
+  side, into neighbouring places are one store.
 - `passes/dse.mlx`: a store written again later in its block with no
   reader between, a store of the value just loaded from the same
   place, the stores into a local object nothing reads.
 - `passes/ifconv.mlx`: a diamond or triangle whose arms hold at most
   four cheap integer nodes that cannot trap becomes selects (no load,
-  no division, no float phi, not a branch with a cold way).
+  no division, not a branch with a cold way; a float phi only where
+  `Config.floatChoice` says the back end has minss and maxss and the
+  choice is one).
 - `passes/narrow.mlx`: extensions and masks that change only bits no
   reader can tell (known bits first, then the mask of read bits of
   every value). No 32-bit forms yet: the interpreter and the exporter
   take none.
+
+Which passes run where, and again when an earlier one acted, is
+`driver.early` (before and after the inliner) and `driver.late`; the
+small groups `threaded`, `library`, `apart` and `joined` run what their
+first pass opens only when it did something. ifconv and gvn take turns,
+at most twice.
+
+`alias.mlx` says which memory an access touches: a place (a frame
+object, a global, or a value, with an offset and an index) and a class
+(an object whose address goes nowhere has its own). `alias.refresh`
+finds the objects whose addresses go out; a pass that asks for classes
+calls it first, as another pass may have put an address into a phi.
+Memory reached through a parameter is none of an object of this frame,
+whether that object's address goes out or not. Constant data is what the
+client says it is (`Client.constantBytes`, asked for 0 bytes: whether it
+is constant at all).
 
 `pcopy.mlx` orders a set of moves that happen at once (phis at an edge,
 arguments of a call) into moves one after another, with a scratch place
@@ -169,6 +220,8 @@ meets what the interpreter does not model (32-bit value types, vectors,
 conversions between integers and floats, square root, rounding, checked
 arithmetic, count of leading zeros, byte swap) or reaches its step
 limit gives no verdict; that is counted, never taken for "the same".
+A load from constant data whose bytes the client cannot say (a
+relocation) gives one fixed number per place.
 
 ## Switches
 
@@ -307,7 +360,10 @@ built: `ra/savepoints.mlx`, `Result.savePoint` is always none.
 
 Six passes (`passes/loops.mlx` holds rotate, licm and unroll;
 `passes/switches.mlx`, `passes/ivopts.mlx`, `passes/addrfold.mlx`). None
-runs on a function with an irreducible loop.
+runs on a function with an irreducible loop. licm and ivopts begin with
+`gather`: a loop entered over several edges gets one block in front, and
+a phi of its header that chose between what came in and itself is what
+came in.
 
 - rotate: a loop whose header ends in the test (up to 24 nodes without
   an ordered effect) gets the test copied in front as a guard, so the
@@ -331,12 +387,15 @@ runs on a function with an irreducible loop.
   one `switch` on x minus the lowest value, only for the back end that
   makes tables (`MLX_FX_BACKEND=x86`; the way back to the LIR would make
   a chain of compares of it). Values that all go to one place within 64
-  become a range test and a bit test, one run a range test.
+  become a range test and a bit test, one run a range test. Values that
+  only bring one block's phis other constants are looked up: a line
+  (a * x + b), a constant table (`Client.table`, with
+  `Config.makesTables`) or a shift of one word. It runs before ifconv.
 - ivopts: a counter `phi [constant] [sext32 (phi + 1)]` whose latch test
   `next < n` against a 32-bit n is the only way round drops the
   extension (the test itself shows the add stays in 32 bits; nothing
-  else is taken as proof). `mul counter, c` with c from outside becomes
-  a counter of its own stepped by addition, at most three per loop.
+  else is taken as proof). `mul counter, c` with c from outside, and a
+  shift by 4 or more, becomes a counter of its own stepped by addition, at most three per loop.
   Where the old counter then has no reader but its step and the test,
   and c is a positive constant below 2^31, the test goes to the new
   counter against n * c. No pointer counter and no end pointer is made:
