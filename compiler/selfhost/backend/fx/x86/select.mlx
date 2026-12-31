@@ -1058,7 +1058,22 @@ fn testOfAnd(x: *Sel, value: u32) -> u8 {
         var mask = ir.constBits(f, right)
         if bits == 32 { mask &= 0xFFFFFFFF }
         if mask == 0 { return 0 }
-        const load_id = foldable(x, n.*.a)
+        // Bits that were shifted down to be asked (a flag of a bit-field)
+        // are asked where they are.
+        var value = n.*.a
+        const shifted = ir.resolve(f, value)
+        const by = &f.*.nodes[shifted]
+        if (by.*.op == ops.SHR || by.*.op == ops.SAR) && facts.isConst(f, by.*.b) && uses.count(x.*.u, shifted) == 1 {
+            var reads: u32 = 64
+            _ = facts.shiftBits(x.*.k, shifted, &reads)
+            const count = @intCast(u32, facts.constOf(f, by.*.b) & 63)
+            if count + facts.bitLength(mask) <= reads {
+                mask = mask << @intCast(u6, count)
+                value = by.*.a
+            }
+        }
+        const whole = mask
+        const load_id = foldable(x, value)
         if load_id != NONE32 {
             // The one byte of the load the mask is in, or all of it.
             const bytes = bytesOf(x, load_id)
@@ -1077,8 +1092,7 @@ fn testOfAnd(x: *Sel, value: u32) -> u8 {
                 imm(x, @intCast(u32, mask))
                 return CC_E
             }
-            mask = ir.constBits(f, right)
-            if bits == 32 { mask &= 0xFFFFFFFF }
+            mask = whole
             if bytes >= 4 && mask <= 0xFFFFFFFF {
                 x.*.covered[load_id] = 1
                 var a: Addr = undefined
@@ -1090,7 +1104,7 @@ fn testOfAnd(x: *Sel, value: u32) -> u8 {
             }
         }
         if mask <= 255 || mask <= 0xFFFFFFFF {
-            const v = take(x, n.*.a, facts.bitLength(mask))
+            const v = take(x, value, facts.bitLength(mask))
             ins(x, insts.TEST, if mask <= 255 { 1 } else { 4 }, 0)
             use(x, v)
             imm(x, @intCast(u32, mask))
@@ -1098,14 +1112,14 @@ fn testOfAnd(x: *Sel, value: u32) -> u8 {
         }
         if mask & (mask - 1) == 0 {
             // One bit of the upper half: bt; the carry is the bit.
-            const v = take(x, n.*.a, 64)
+            const v = take(x, value, facts.bitLength(mask))
             ins(x, insts.BT, 8, 0)
             use(x, v)
             imm(x, facts.bitLength(mask) - 1)
             return CC_AE
         }
         if mask >> 31 == 0x1FFFFFFFF {
-            const v = take(x, n.*.a, 64)
+            const v = take(x, value, 64)
             ins(x, insts.TEST, 8, 0)
             use(x, v)
             imm(x, @intCast(u32, mask & 0xFFFFFFFF))
@@ -1161,10 +1175,16 @@ fn compare(x: *Sel, id: u32) -> u8 {
     }
     if facts.isConst(f, right) {
         var constant = facts.constOf(f, right)
-        if (p == ops.P_EQ || p == ops.P_NE) && sumIsZero(x, left, constant) { return if p == ops.P_EQ { CC_E } else { CC_NE } }
         if constant == 0 && (p == ops.P_EQ || p == ops.P_NE) {
             const zero = testOfAnd(x, left)
             if zero != 0 { return if p == ops.P_EQ { zero } else { zero ^ 1 } }
+        }
+        if p == ops.P_EQ || p == ops.P_NE {
+            const change = emptied(x, left, bits, constant)
+            if change != NONE32 {
+                locked(x, change)
+                return conditionOf(p)
+            }
         }
         const load_id = foldable(x, left)
         const wide: u8 = if load_id != NONE32 { sameWidth(x, load_id, bits, unsigned, constant) } else { 0 }
@@ -1178,7 +1198,9 @@ fn compare(x: *Sel, id: u32) -> u8 {
             return conditionOf(p)
         }
         if constant == 0 {
-            testSelf(x, left, bits, p == ops.P_EQ || p == ops.P_NE)
+            const equal = p == ops.P_EQ || p == ops.P_NE
+            const least = if equal && left == n.*.a { facts.emptyBits(x.*.k, left) } else { bits }
+            testSelf(x, left, if least < bits { least } else { bits }, equal)
             return conditionOf(p)
         }
         // (x < 128 is x <= 127: one byte instead of four.)
@@ -1195,16 +1217,20 @@ fn compare(x: *Sel, id: u32) -> u8 {
             return conditionOf(p)
         }
     }
-    // A load on either side.
+    // A load on either side. (One of 1 or 2 bytes with a value that has no
+    // more bits: those are compared.)
+    const least = facts.compareLeast(x.*.k, id)
     var side: u32 = 0
     while side < 2 {
         const load_id = foldable(x, if side == 0 { right } else { left })
-        if load_id != NONE32 && bytesOf(x, load_id) * 8 >= bits {
+        const has = if load_id != NONE32 { bytesOf(x, load_id) * 8 } else { 0 }
+        const read = if has >= bits { bits } else if least != 0 && has >= least { least } else { 0 }
+        if read != 0 {
             x.*.covered[load_id] = 1
             var a: Addr = undefined
-            const v = take(x, if side == 0 { left } else { right }, bits)
+            const v = take(x, if side == 0 { left } else { right }, read)
             address(x, load_id, &a)
-            ins(x, insts.CMP, @intCast(u8, bits / 8), 0)
+            ins(x, insts.CMP, @intCast(u8, read / 8), 0)
             use(x, v)
             mem(x, &a)
             return conditionOf(if side == 0 { p } else { exchanged(p) })
@@ -1250,7 +1276,12 @@ fn condition(x: *Sel, value: u32) -> u8 {
     if fused(x, value) { return compare(x, ir.resolve(x.*.f, value)) }
     const zero = testOfAnd(x, value)
     if zero != 0 { return zero ^ 1 }
-    testSelf(x, value, facts.askedBits(x.*.k, value), true)
+    const change = emptied(x, value, facts.testBits(x.*.k, value), 0)
+    if change != NONE32 {
+        locked(x, change)
+        return CC_NE
+    }
+    testSelf(x, value, facts.emptyBits(x.*.k, value), true)
     return CC_NE
 }
 
@@ -1357,8 +1388,15 @@ fn binary(x: *Sel, id: u32, op: u16, commutative: bool) -> void {
         const most = facts.bitLength(facts.constOf(f, right))
         if most < first { first = most }
     }
+    // (A mask that is no immediate is what is changed in place: the value
+    // is the second operand then, and no more of it is read.)
+    var second = bits
+    if op == insts.AND && facts.isConst(f, left) {
+        const most = facts.bitLength(facts.constOf(f, left))
+        if most > 32 && most < second { second = most }
+    }
     var other: Right = undefined
-    rightOf(x, right, bits, &other)
+    rightOf(x, right, second, &other)
     const v = result(x, id)
     into(x, v, left, first)
     ins(x, op, widthOf(bits), 0)
@@ -1982,83 +2020,116 @@ fn memzero(x: *Sel, id: u32) -> void {
     }
 }
 
-// `lock add` or `lock sub` for an atomic sum whose old value nobody
-// reads. (The zero flag says whether the new one is 0.)
-fn atomicSum(x: *Sel, id: u32) -> void {
+// x86's number of the change (NONE32: `lock` has none for it).
+fn groupOf(change: u32) -> u32 {
+    if change == 1 { return 0 }
+    if change == 2 { return 5 }
+    if change == 3 { return 4 }
+    if change == 5 { return 1 }
+    if change == 6 { return 6 }
+    return NONE32
+}
+
+// lock op [m], v: the change without what was there before.
+fn locked(x: *Sel, id: u32) -> void {
     const f = x.*.f
     const n = &f.*.nodes[id]
     const bytes = f.*.mems[n.*.aux].bytes
     const bits = @intCast(u32, bytes) * 8
-    var op = if n.*.flags == 1 { insts.LOCK_ADD } else { insts.LOCK_SUB }
+    var group = groupOf(@intCast(u32, n.*.flags))
     var constant: u32 = 0
-    const by_constant = immediate(x, n.*.c, bits, &constant)
     var from: u32 = 0
+    const by_constant = immediate(x, n.*.c, bits, &constant)
     if !by_constant { from = take(x, n.*.c, bits) }
     var a: Addr = undefined
     address(x, id, &a)
-    // (-2 is `sub 2`, 128 `sub -128`: one byte. The zero flag is right
-    // either way.)
-    const s = @bitCast(i32, constant)
-    if by_constant && s != -2147483648 && (s < 0 || s == 128) && s != -128 {
-        op = if op == insts.LOCK_ADD { insts.LOCK_SUB } else { insts.LOCK_ADD }
+    // (128 is no imm8, -128 is one.)
+    if by_constant && constant == 128 && (group == 0 || group == 5) {
+        group = 5 - group
         constant = 0 -% constant
     }
-    ins(x, op, bytes, 0)
+    ins(x, insts.LOCKED, bytes, @intCast(u8, group))
     mem(x, &a)
     if by_constant { imm(x, constant) } else { use(x, from) }
 }
 
-// The compare of an atomic sum's old value, which nobody else reads,
-// with the constant that makes the new one 0: the sum itself, made here.
-fn sumIsZero(x: *Sel, value: u32, constant: u64) -> bool {
+// The atomic sum or difference `value` is made of, when `value ==
+// constant` (compared in `bits` bits) is asked of nothing but what it
+// left: that it is 0, which the flags of the `lock`ed instruction say
+// (`if (fetch_sub(&p->refs, 1) == 1)`). NONE32: none. It is done where
+// that is asked, so nothing between may touch memory or stop the program.
+fn emptied(x: *Sel, value: u32, bits: u32, constant: u64) -> u32 {
     const f = x.*.f
-    const id = canon(x, value)
-    const n = &f.*.nodes[id]
-    if n.*.op != ops.ARMW || (n.*.flags != 1 && n.*.flags != 2) || uses.count(x.*.u, id) != 1 { return false }
-    if x.*.counting {
-        if id != ir.resolve(f, value) || n.*.block != f.*.nodes[x.*.root].block { return false }
-        const record = &f.*.mems[n.*.aux]
-        const added = ir.resolve(f, n.*.c)
-        if !facts.isConst(f, added) { return false }
-        const by = facts.constOf(f, added)
-        const wanted_old = if n.*.flags == 1 { 0 -% by } else { by }
-        const shift = @intCast(u6, 64 - @intCast(u32, record.*.bytes) * 8)
-        if (wanted_old ^ constant) << shift != 0 { return false }
-        const top = (constant << shift)
-        const back = if record.*.flags & ir.M_SIGNED != 0 { @bitCast(u64, @bitCast(i64, top) >> shift) } else { top >> shift }
-        if back != constant { return false }
-        // (Nothing that is ordered after it may come before it.)
-        var at = n.*.next
-        var steps: u32 = 0
-        while at != x.*.root {
-            if at == NONE32 || steps == FAR { return false }
-            steps += 1
-            if ops.effects(ir.opInfo(f, f.*.nodes[at].op)) & ~ops.E_TERM != 0 { return false }
-            at = f.*.nodes[at].next
+    if x.*.s.*.config.plain & client.PLAIN_LOADS != 0 { return NONE32 }
+    var at = ir.resolve(f, value)
+    // What was added to the old value on the way.
+    var added: u64 = 0
+    var direct = true
+    while f.*.nodes[at].op != ops.ARMW {
+        const n = &f.*.nodes[at]
+        if uses.count(x.*.u, at) != 1 { return NONE32 }
+        if (n.*.op == ops.ADD || n.*.op == ops.SUB) && facts.isConst(f, n.*.b) {
+            const other = facts.constOf(f, n.*.b)
+            added = if n.*.op == ops.ADD { added +% other } else { added -% other }
+        } else if (n.*.op != ops.ZEXT32 && n.*.op != ops.SEXT32) || bits != 32 {
+            return NONE32
         }
-        x.*.covered[id] = 1
-    } else if x.*.covered[id] == 0 {
-        return false
+        direct = false
+        at = ir.resolve(f, n.*.a)
     }
-    atomicSum(x, id)
-    return true
+    if !x.*.counting { return if x.*.covered[at] != 0 { at } else { NONE32 } }
+    const n = &f.*.nodes[at]
+    if (n.*.flags != 1 && n.*.flags != 2) || !facts.isConst(f, n.*.c) || uses.count(x.*.u, at) != 1 || x.*.covered[at] != 0 { return NONE32 }
+    if n.*.block != f.*.nodes[x.*.root].block { return NONE32 }
+    const record = &f.*.mems[n.*.aux]
+    const wide = @intCast(u32, record.*.bytes) * 8
+    var all: u64 = 0xFFFFFFFFFFFFFFFF
+    if wide < 64 { all = (@intCast(u64, 1) << @intCast(u6, wide)) - 1 }
+    if wide != bits {
+        // (A constant the old value, extended, can be.)
+        if !direct { return NONE32 }
+        var same = constant & all
+        if record.*.flags & ir.M_SIGNED != 0 && same >> @intCast(u6, wide - 1) != 0 { same = same | ~all }
+        if same != constant { return NONE32 }
+    }
+    const change = facts.constOf(f, n.*.c)
+    const left = constant -% added
+    if (if n.*.flags == 1 { left +% change } else { left -% change }) & all != 0 { return NONE32 }
+    var next = n.*.next
+    var steps: u32 = 0
+    while next != x.*.root {
+        if next == NONE32 || steps == FAR || ops.effects(ir.opInfo(f, f.*.nodes[next].op)) != 0 { return NONE32 }
+        steps += 1
+        next = f.*.nodes[next].next
+    }
+    x.*.covered[at] = 1
+    return at
 }
 
 fn atomicUpdate(x: *Sel, id: u32) -> void {
-    if x.*.covered[id] != 0 { return }
-    if (x.*.f.*.nodes[id].flags == 1 || x.*.f.*.nodes[id].flags == 2) && uses.count(x.*.u, id) == 0 {
-        atomicSum(x, id)
-        return
-    }
     const f = x.*.f
     const n = &f.*.nodes[id]
     const record = &f.*.mems[n.*.aux]
     const signed = record.*.flags & ir.M_SIGNED != 0
     const op = n.*.flags
+    if x.*.demand[id] == 0 && groupOf(@intCast(u32, op)) != NONE32 {
+        locked(x, id)
+        return
+    }
     var a: Addr = undefined
     address(x, id, &a)
     var old: u32 = 0
-    if op <= 2 {
+    if op <= 2 && facts.isConst(f, n.*.c) {
+        // (No more of it than is written.)
+        var bits = facts.constOf(f, n.*.c)
+        if op == 2 { bits = 0 -% bits }
+        if record.*.bytes < 8 { bits &= 0xFFFFFFFF }
+        old = newV(x, GP)
+        constant64(x, old, bits)
+        ins(x, if op == 0 { insts.XCHG } else { insts.XADD }, record.*.bytes, 0)
+        mem(x, &a)
+        useDef(x, old)
+    } else if op <= 2 {
         // xchg, add, sub: one instruction leaves the old value in the
         // register that held the operand.
         old = copyOf(x, n.*.c, 64)
@@ -2084,7 +2155,15 @@ fn atomicUpdate(x: *Sel, id: u32) -> void {
         put(x, mir.operand(mir.K_REG, mir.ROLE_DEF, mir.C_REG, 0, 0, scratch) | mir.OPERAND_TEMP)
     }
     if x.*.counting || x.*.demand[id] == 0 { return }
-    extend(x, vregFor(x, id), old, record.*.bytes, signed, 8)
+    const width: u8 = if x.*.k.*.need[id] <= 32 { 4 } else { 8 }
+    if record.*.bytes == 4 && (!signed || width == 4) {
+        // (An instruction of 32 bits has cleared the upper half.)
+        ins(x, insts.MOV, 8, 1)
+        def(x, vregFor(x, id))
+        useAny(x, old)
+        return
+    }
+    extend(x, vregFor(x, id), old, record.*.bytes, signed, width)
 }
 
 fn compareExchange(x: *Sel, id: u32) -> void {
@@ -2672,6 +2751,8 @@ fn wanted(x: *Sel, id: u32) -> bool {
     const effects = ops.effects(ir.opInfo(f, op))
     if effects & ops.E_TERM != 0 { return false }
     if effects & (ops.E_WRITE | ops.E_ORDERED) != 0 {
+        // (Done by the compare that asks what is left.)
+        if op == ops.ARMW && x.*.covered[id] != 0 { return false }
         if op == ops.OPAQUE && n.*.flags & ops.OPQ_PURE != 0 { return x.*.demand[id] != 0 }
         return true
     }

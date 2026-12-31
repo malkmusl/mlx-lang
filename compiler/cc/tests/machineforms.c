@@ -234,6 +234,105 @@ APART float m_point_above(struct Point a) { return a.y; }
 APART void m_point_store(unsigned long *out, float a, float b) { union { struct Point p; unsigned long word; } u = {{a, b}}; *out = u.word; }
 // (Not one: more than a float is below.)
 APART float m_point_wide(unsigned long low, float b) { union { struct { unsigned a, b; } n; float f[2]; unsigned long word; } u; u.f[0] = b; u.word = low | ((unsigned long)u.n.a << 32); return u.f[1] - u.f[0]; }
+// Two loads of 1 or 2 bytes, extended alike: compared as they are in memory.
+APART int m_bytes_differ(const uint8_t *a, const uint8_t *b) { return a[3] != b[7] ? 5 : 9; }
+APART int m_bytes_below(const uint8_t *a, const uint8_t *b) { return a[3] < b[7] ? 5 : 9; }
+APART int m_levels_below(const int8_t *a, const int8_t *b) { return a[3] < b[7] ? 5 : 9; }
+APART int m_halves_above(const uint16_t *a, unsigned long x) { return a[1] > (uint16_t)x ? 5 : 9; }
+APART int m_byte_and_level(const uint8_t *a, const int8_t *b) { return a[3] == b[7] ? 5 : 9; }
+APART int m_byte_and_word(const uint8_t *a, int x) { return a[3] == x ? 5 : 9; }
+APART int m_same_text(const char *a, const char *b, unsigned n) { for (; n; --n) if (*a++ != *b++) return 0; return 1; }
+
+// A division written as a multiplication: what is left is known to be
+// small (a division by b of 4 bytes), unless the factor is no 1 / 10.
+#define REST(NAME, K, S, C) APART unsigned long NAME(unsigned a, unsigned b) { unsigned long x = a; return (x - (x * K >> S) * C) % b; }
+REST(m_rest_of_ten, 0xCCCCCCCDul, 35, 10)
+REST(m_rest_of_three, 0xAAAAAAABul, 33, 3)
+REST(m_rest_wrong_factor, 0xCCCCCCCEul, 35, 10)
+REST(m_rest_wrong_divisor, 0xCCCCCCCDul, 35, 11)
+APART unsigned long m_rest_of_seven(unsigned a, unsigned b) { unsigned long x = a, p = x * 0x24924925ul >> 32; return (x - ((p + ((x - p) >> 1)) >> 2) * 7) % b; }
+APART unsigned long m_rest_of_ninety(unsigned a, unsigned b) { unsigned long x = a; return (x - ((x >> 1) * 0xB60B60B7ul >> 37) * 90) % b; }
+
+// A condition used twice, and one used behind other flags.
+APART long m_condition_twice(long a, long b, int x, int y) { int c = a < b; int r = c ? x : y; long q = c ? a : b * 3; return r + q; }
+APART long condition_late(long a, long b, long x, long y) { long c = a < b; long r = x + y * c; return c ? r : r - a; }
+APART long condition_float(double a, double b, long x, long y) { int c = a < b; long r = c ? x : y; long q = c ? y + 1 : x - 1; return r * 3 + q; }
+
+// A parameter that stays and is passed on; a slot's value that a register has.
+typedef struct Kept { struct Kept *next; long seen; } Kept;
+APART long note(Kept *k, long by) { k->seen += by; return k->seen; }
+APART long m_pass_on(Kept *k, long by) { if (k->seen & 1) note(k, by); k->seen *= 3; return k->seen; }
+
+// Values made by calls and wanted behind others: stored from where they are made.
+APART float next_float(float x) { calls++; return x * 1.5f + 1.0f; }
+APART float m_float_calls(float x) { float a = next_float(x), b = next_float(a), c = next_float(b); return (a - b) * (a + c) + b * c; }
+
+// A bit-field's flag is asked where it is, and not where the shift has
+// lost it, somebody else reads it or a store is between.
+typedef struct { unsigned kind : 6, seen : 1, last : 1, count : 24; unsigned long wide : 39, high : 1, rest : 24; } Flags;
+APART int m_flag(const Flags *f) { return f->seen ? 5 : 9; }
+APART int m_flag_high(const Flags *f) { return f->high ? 5 : 9; }
+APART int m_flag_kept(const Flags *f) { int seen = f->seen; return seen ? seen + 5 : 9; }
+APART int m_flag_store(const Flags *f, unsigned *q) { unsigned seen = f->seen; *q = 0; return seen ? 5 : 9; }
+APART int m_flag_register(unsigned long x, unsigned long y, unsigned *low) { unsigned long d = x - y; *low = d; return d >> 39 & 1 ? 5 : 9; }
+APART int m_flag_level(int x) { return x >> 30 & 2 ? 5 : 9; }
+APART int flag_sign(int x) { return x >> 31 & 6 ? 5 : 9; }
+APART int flag_beyond(unsigned x) { return (x >> 28 & 0xF0) ? 5 : 9; }
+APART int flags_some(unsigned long x) { return x >> 7 & 0x5A5A5A5A5 ? 5 : 9; }
+
+// Loops that are left in the middle: the way round has no jump of its own.
+APART long m_turned(const char *text) { long n = -1; do n++; while (text[n]); return n; }
+APART const Node *m_turned_list(const Node *n, int kind) { for (;;) { if (n->kind == kind) return n; if (!n->next) return 0; n = n->next; } }
+APART int turned_outer(const int *p, int n, int m) {
+    int found = 0, i = 0;
+    for (;;) {
+        for (int j = 0;; j++) { if (p[j] > i) found += p[j]; if (j == m) break; }
+        if (++i >= n) return found;
+        if (found > 1000) { change(); found -= 900; }
+    }
+}
+
+// The same end written several times is there once, another one is not it.
+APART int m_same_ends(int *p, int a, int b) {
+    if (p[0] == a) return 0;
+    if (p[1] == b) return 0;
+    change(); p[2] = hidden;
+    if (p[3] == a) return 1;
+    change(); p[4] = hidden;
+    if (p[5] == b) return 0;
+    if (p[6] == a) return 1;
+    change(); p[7] = hidden;
+    return p[a & 7];
+}
+APART long m_other_ends(long *p, long a, long b) {
+    if (p[0] == a) return a;
+    if (p[1] == b) return b;
+    if (p[2] == a) { p[3]++; return a; }
+    if (p[3] == b) return a;
+    return p[2] == 5 ? b : -1;
+}
+
+// Whether a call's narrow result is 0 is asked of the bits the callee has
+// made; what else is in the register is no part of it.
+APART long left_over(long a) { return a; }
+typedef _Bool (*asks_bool)(long);
+typedef unsigned char (*asks_byte)(long);
+typedef signed char (*asks_char)(long);
+typedef unsigned short (*asks_word)(long);
+typedef short (*asks_short)(long);
+long (*volatile left_over_bits)(long) = left_over;
+APART int m_asks_bool(asks_bool ask, long a) { return ask(a) ? 5 : 9; }
+APART int m_asks_byte(asks_byte ask, long a) { if (ask(a)) return change(), 1; return 2; }
+APART int m_asks_char(asks_char ask, long a) { int n = 0; while (ask(a) != 0) { n++; a -= 1; } return n; }
+APART int m_asks_word(asks_word ask, long a) { return !ask(a); }
+APART int m_asks_short(asks_short ask, long a) { return ask(a) == 0 && ask(a + 1) != 0; }
+APART int asks_and_reads(asks_byte ask, long a) { int v = ask(a); if (v) hidden += v; return v + 1; }
+APART int asks_as_int(asks_char ask, long a) { return (int)ask(a) < 0 ? -1 : (unsigned char)ask(a) == 0 ? 0 : 1; }
+
+// A condition asked of another one's result; what it says goes on through
+// a copy within one register before it is returned.
+APART unsigned long m_not_below(float a, float b) { return (unsigned long)((unsigned)(a < b) == 0); }
+APART unsigned long m_not_same(long a, int b) { return (unsigned long)(((unsigned)((float)(int)(a - b) < (float)1000u)) == 0u); }
 
 int main(void) {
     Node a = {0, 77, 200, -5, 0x400, 1000, 1.5f, 2.5}, b = {&a, -9, 3, 4, 0x8001, -7, -2.0f, 0.25};
@@ -310,5 +409,62 @@ int main(void) {
     m_point_store(&word, 3.0f, -0.0f);
     by = m_point_sum(corner, by);
     printf("%g %g %g %lx %g\n", by.x, by.y, m_point_above(corner), word, m_point_wide(0x3F800000ul, 4.0f));
+    printf("%g\n", m_float_calls(2.0f));
+    unsigned long rests = 0;
+    static const unsigned dividends[] = {0, 1, 6, 7, 9, 10, 11, 89, 90, 91, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFE, 0xFFFFFFFF, 0xFFFFFFFC, 4294967289u, 3000000000u};
+    for (int i = 0; i < 17; i++) for (unsigned b = 1; b < 90; b += 11) {
+        unsigned a = dividends[i];
+        rests += (m_rest_of_ten(a, b) == a % 10 % b) + (m_rest_of_three(a, b) == a % 3 % b) + (m_rest_of_seven(a, b) == a % 7 % b) + (m_rest_of_ninety(a, b) == a % 90 % b);
+        rests = rests * 5 + m_rest_wrong_factor(a, b) + m_rest_wrong_divisor(a, b) * 3;
+    }
+    printf("%lx\n", rests);
+    for (int i = 0; i < 9; i++) printf("%ld %ld %ld ", m_condition_twice(i, 4, 100, 200), condition_late(i % 3, i / 3, 10, 20), condition_float(i % 3 == 1 ? nan : i, 4, 7, 8));
+    Kept kept = {0, 5};
+    printf("%ld ", m_pass_on(&kept, 3));
+    printf("%ld\n", m_pass_on(&kept, 4));
+    uint8_t left[4] = {0}, right[8] = {0}; uint16_t half[2] = {0, 0x8001}; int narrow_ones[7] = {0};
+    for (int i = 0; i < 256; i++) for (int j = 0; j < 256; j++) {
+        left[3] = i; right[7] = j;
+        int d = m_bytes_differ(left, right), b = m_bytes_below(left, right), l = m_levels_below((int8_t *)left, (int8_t *)right), m = m_byte_and_level(left, (int8_t *)right), w = m_byte_and_word(left, j * 256 + i % 7);
+        narrow_ones[0] += d == (i != j ? 5 : 9); narrow_ones[1] += b == (i < j ? 5 : 9); narrow_ones[2] += l == ((int8_t)i < (int8_t)j ? 5 : 9); narrow_ones[3] += m; narrow_ones[4] += w;
+    }
+    for (unsigned long x = 0x7FF0; x < 0x8010; x++) narrow_ones[5] += m_halves_above(half, x | 0xABCD0000ul);
+    for (unsigned i = 0; i < 9; i++) narrow_ones[6] = narrow_ones[6] * 2 + m_same_text("equal te", "equal tx", i);
+    for (int i = 0; i < 7; i++) printf("%d ", narrow_ones[i]);
+    printf("\n");
+    Flags flags[2]; memset(flags, 0, sizeof flags);
+    flags[0].seen = 1; flags[0].count = 77; flags[1].high = 1; flags[1].last = 1; flags[1].kind = 63;
+    for (int i = 0; i < 2; i++) printf("%d%d%d ", m_flag(flags + i), m_flag_high(flags + i), m_flag_kept(flags + i));
+    unsigned word_of[2]; memcpy(word_of, flags, 4);
+    unsigned below = 0;
+    printf("%d ", m_flag_store((const Flags *)flags, (unsigned *)&below)); printf("%d ", m_flag_store(flags + 1, &below));
+    for (int i = 36; i < 43; i++) printf("%d", m_flag_register(1ul << i, 0, &below) + m_flag_register(0, 1ul << i, &below));
+    printf(" %x ", below);
+    for (int i = 27; i < 32; i++) printf("%d%d%d%d%d%d ", m_flag_level(1u << i), m_flag_level(-1 << i), flag_sign(1u << i), flag_sign(-1 << i), flag_beyond(1u << i), flag_beyond(~0u));
+    for (int i = 5; i < 50; i++) printf("%d", flags_some(1ul << i));
+    Node chain[4]; memset(chain, 0, sizeof chain);
+    for (int i = 0; i < 4; i++) { chain[i].next = i < 3 ? chain + i + 1 : 0; chain[i].kind = i * 3; }
+    const Node *third_of = m_turned_list(chain, 6);
+    printf(" %ld %ld %d %d %d ", m_turned(""), m_turned("eleven more"), (int)(third_of - chain), m_turned_list(chain, 7) == 0, m_turned_list(chain, 0) == chain);
+    int high_ones[5] = {900, 1, 2, 3, 4};
+    printf("%d ", turned_outer(high_ones, 5, 4)); printf("%d\n", turned_outer(high_ones, 1, 0));
+    hidden = 50;
+    for (int i = 0; i < 8; i++) {
+        int ends[8] = {10, 11, 12, 13, 14, 15, 16, 17};
+        int got = m_same_ends(ends, 10 + i, i == 3 ? 15 : i == 5 ? 11 : 0);
+        long longs[4] = {10, 11, 12, 13};
+        long last = m_other_ends(longs, 10 + i, 9 + (i ^ 5));
+        printf("%d %d %d %ld %ld ", got, ends[2], ends[4], last, longs[3]);
+    }
+    printf("\n");
+    for (int i = 0; i < 6; i++) {
+        long bits[6] = {0, 0x100, 0x1200, 0x7F0001, -65536, 0x10080};
+        void *ask = (void *)left_over_bits;
+        printf("%d %d %d ", m_asks_bool((asks_bool)ask, bits[i] & ~0xFEl), m_asks_byte((asks_byte)ask, bits[i]), m_asks_char((asks_char)ask, bits[i] + 3));
+        printf("%d %d ", m_asks_word((asks_word)ask, bits[i]), m_asks_short((asks_short)ask, bits[i]));
+        printf("%d %d\n", asks_and_reads((asks_byte)ask, bits[i]), asks_as_int((asks_char)ask, bits[i]));
+    }
+    for (int i = -2; i < 3; i++) printf("%lu %lu ", m_not_below((float)i, 0.5f), m_not_same(1000 + i, 1));
+    printf("\n");
     return 0;
 }

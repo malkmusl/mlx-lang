@@ -523,7 +523,9 @@ chose between what came in and itself is what came in.
   effects.
 - unroll: an innermost loop whose one latch is its only way out and
   whose header phis, run from their constants, leave after at most 8
-  turns (turns x nodes at most 64) is laid out turn after turn.
+  turns (turns x nodes at most 64) is laid out turn after turn. One over
+  an object of the frame may have 16 turns (96): its indexes are constants
+  then, and sroa takes the object apart.
   A loop without effects whose values all come from constants and
   constant data (the length of a literal counted by a loop, a hash of a
   name) is run by the compiler, up to 1024 turns: its last turn stays,
@@ -602,7 +604,14 @@ block from the end, so a value nobody asks for any more is not made.
   stands for a mask against zero, `bt` for a single high bit, and the
   branch reads the flags of the compare itself. Whether an extended
   value is 0 is asked of the bytes it was made from, in memory where they
-  are there.
+  are there; a call's `bool` of the byte the callee has made. Bits that are shifted down to be asked, a bit-field's
+  flag, are asked where they are.
+- An atomic sum, difference, `and`, `or` or `xor` whose old value nobody
+  reads is the `lock`ed instruction. A sum or difference with a constant
+  that is only asked whether nothing is left (`fetch_sub(&refs, 1) == 1`)
+  is that instruction too, done where its flags are asked for: with no
+  other access, call or division between the two. Else it is `xadd`, and
+  the loop with `cmpxchg` for the rest.
 - An operation that leaves every bit its readers look at as it was (an
   extension, a mask, a sum with 2^32 where 4 bytes are stored) is its
   operand. A store of what the place holds already, with nothing between
@@ -636,7 +645,11 @@ that is repeated instead of kept are left alone; the scan's wishes lead
 those together.
 
 **Peepholes** (`x86/peephole.mlx`, after the allocation): a store into a
-slot nobody reads before the next store goes, `mov r, 0` becomes
+slot nobody reads before the next store goes, a copy goes whose readers
+in the block may all read what was copied (a call's result stored into
+its slot and passed on), a move into a register that has the value
+already goes (followed into blocks one block leads to), a condition made
+0 or 1 is asked for in the flags while they are there, `mov r, 0` becomes
 `xor r, r` where nobody reads the flags, `lea r, [r + x]` an `add`, and
 `test r, r` goes behind an operation that left the same flags.
 
@@ -655,13 +668,18 @@ stands in front of the first prologue in the text, where `std.crash`
 takes the word at `rsp` for the return address.
 
 **The order of the blocks** (`x86/layout.mlx`): a jump to a block that
-only jumps goes where that one goes; then chains by frequency, so the
+only jumps goes where that one goes, and of blocks that only move the same
+values to the same places and go on alike, or return, one is kept (unless
+it is run often and only its own block falls into it); then chains by frequency, so the
 way that is taken more often is fallen into; the body of an `if` without
 an `else` stays where it is written as long as it runs at least every
 fourth time (elsewhere it would cost a jump there and one back); what
 runs only when the program fails comes last. The emitter then takes the
 short form of every branch that reaches (`x86/emit.mlx`); a jump to a
 block that only returns, and takes no frame down for it, is that `ret`.
+A loop that ends with a jump up to its head and is left further up is
+turned: what stands behind the leaving block comes first and falls into
+the head.
 
 **How often a block runs** (`cfg.mlx` `frequencies`, `chances.mlx`): the
 entry 1024 times, a loop's body 8 times as often as what is before the
@@ -675,5 +693,5 @@ allocator, the save points and the layout go by these numbers, so a wrong
 guess costs time and never a result; `MLX_FX_PLAIN=512` guesses nothing.
 
 `tools/check_fx_select.sh` holds the small functions of
-`compiler/cc/tests/machineforms.c` against what each of them must and
-must not become; `check_fx.sh` runs the program.
+`compiler/cc/tests/machineforms.c` and `machineatomics.c` against what
+each of them must and must not become; `check_fx.sh` runs the programs.
