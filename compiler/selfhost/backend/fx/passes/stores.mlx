@@ -1,0 +1,236 @@
+// stores: neighbouring stores that are one store.
+//
+//     store.1 p + 48, 0                  store.2 p + 48, 0
+//     store.1 p + 49, 0         =>       store.4 p + 56, 5
+//     store.2 p + 56, 5
+//     store.2 p + 58, 0
+//
+// A constructor writes its members one by one. Two stores of constants
+// into the two halves of 2, 4 or 8 bytes are one store of a constant
+// (8 bytes only of a constant the instruction can hold: 32 bits, its
+// sign above). Two stores of what two loads read from the two halves of
+// another place are one load and one store; not from an object of the
+// frame, which has just been written in the same halves: the processor
+// waits for the stores then. A merged store may merge again.
+//
+// The earlier store moves down to the later one, so nothing between them
+// may read or write its bytes; the earlier of the two loads moves down to
+// the later one, so nothing between them may write what it reads. Within
+// one block, and late: other passes want to see the members apart.
+// Atomic accesses are never here (ALOAD, ASTORE), nor ones with a flag.
+const ir = @import("../ir.mlx")
+const ops = @import("../ops.mlx")
+const alias = @import("../alias.mlx")
+const simplify = @import("./simplify.mlx")
+const loops = @import("./loops.mlx")
+
+const NONE32: u32 = 0xFFFFFFFF
+// Stores a later one is held against; nodes looked at between two loads.
+const TABLE: u32 = 24
+const BETWEEN: u32 = 64
+
+const Stores = struct {
+    f: *ir.Func
+    readers: [*]u32
+    limit: u32
+    table: [TABLE]u32
+    places: [TABLE]alias.Place
+    count: u32
+    changes: u32
+}
+
+fn valueOf(f: *ir.Func, store: u32) -> u32 { return ir.resolve(f, f.*.nodes[store].c) }
+
+fn isConstant(f: *ir.Func, value: u32) -> bool { return f.*.nodes[value].op == ops.CONST }
+
+// The two places are the two halves of one, `twice` bytes long; which
+// begins it (0 p, 1 q), NONE32: they are not.
+fn halves(p: *const alias.Place, q: *const alias.Place) -> u32 {
+    if p.*.kind != q.*.kind || p.*.root != q.*.root || p.*.index != q.*.index || p.*.index == alias.MANY || p.*.scale != q.*.scale || p.*.bytes != q.*.bytes { return NONE32 }
+    const bytes = @bitCast(i64, p.*.bytes)
+    if q.*.offset -% p.*.offset == bytes { return 0 }
+    if p.*.offset -% q.*.offset == bytes { return 1 }
+    return NONE32
+}
+
+// Whether a store of `bytes` bytes can have the constant in it.
+fn holds(bits: u64, bytes: u32) -> bool {
+    if bytes < 8 { return true }
+    const s = @bitCast(i64, bits)
+    return s >= -2147483648 && s <= 2147483647
+}
+
+fn moved(m: *ir.Mem, by: i64) -> bool {
+    const disp = @intCast(i64, m.*.disp) - by
+    if disp < -2147483648 { return false }
+    m.*.disp = @intCast(i32, disp)
+    m.*.bytes = m.*.bytes * 2
+    return true
+}
+
+// The loads x and y, each read once, from the two halves of a place in
+// the order of the stores they are for: the later one reads both, the
+// earlier is gone. NONE32: not so.
+fn joinLoads(t: *Stores, x: u32, y: u32, first: u32) -> u32 {
+    const f = t.*.f
+    if x == y || x >= t.*.limit || y >= t.*.limit || t.*.readers[x] != 1 || t.*.readers[y] != 1 { return NONE32 }
+    const n = &f.*.nodes[x]
+    const m = &f.*.nodes[y]
+    if n.*.op != ops.LOAD || m.*.op != ops.LOAD || n.*.block != m.*.block { return NONE32 }
+    if (f.*.mems[n.*.aux].flags | f.*.mems[m.*.aux].flags) & ~ir.M_SIGNED != 0 { return NONE32 }
+    var p: alias.Place = undefined
+    var q: alias.Place = undefined
+    _ = alias.placeOf(f, x, false, &p)
+    _ = alias.placeOf(f, y, false, &q)
+    if p.kind == alias.K_OBJECT || halves(&p, &q) != first { return NONE32 }
+    // Which is the earlier one? (x is the later store's.)
+    var early = y
+    var late = x
+    var turn: u32 = 0
+    while turn < 2 {
+        var at = f.*.nodes[early].next
+        var steps: u32 = 0
+        while at != NONE32 && at != late && steps < BETWEEN {
+            const effects = ops.effects(ir.infoOf(f, at))
+            if effects & (ops.E_WRITE | ops.E_ORDERED) != 0 && !alias.apart(f, at, early) { return NONE32 }
+            at = f.*.nodes[at].next
+            steps += 1
+        }
+        if at == late { break }
+        early = x
+        late = y
+        turn += 1
+    }
+    if turn == 2 { return NONE32 }
+    const mem = &f.*.mems[f.*.nodes[late].aux]
+    // (The later load is of the upper half: it begins lower now.)
+    const upper = (late == y) == (first == 0)
+    if !moved(mem, if upper { @bitCast(i64, p.bytes) } else { 0 }) { return NONE32 }
+    mem.*.flags = 0
+    f.*.nodes[late].ty = ops.T_I64
+    ir.unlink(f, early)
+    return late
+}
+
+// Store `at` joined with the store k of the table: true when `at` writes
+// both now.
+fn join(t: *Stores, at: u32, place: *alias.Place, k: u32) -> bool {
+    const f = t.*.f
+    const before = t.*.table[k]
+    const first = halves(place, &t.*.places[k])
+    if first == NONE32 { return false }
+    const x = valueOf(f, at)
+    const y = valueOf(f, before)
+    const bytes = @intCast(u32, place.*.bytes)
+    if bytes > 4 { return false }
+    const mem = &f.*.mems[f.*.nodes[at].aux]
+    const by: i64 = if first == 0 { 0 } else { @bitCast(i64, place.*.bytes) }
+    if @intCast(i64, mem.*.disp) - by < -2147483648 { return false }
+    if isConstant(f, x) && isConstant(f, y) {
+        const low = ir.constBits(f, if first == 0 { x } else { y }) & simplify.lowMask(bytes * 8)
+        const high = ir.constBits(f, if first == 0 { y } else { x }) & simplify.lowMask(bytes * 8)
+        const bits = low | (high << @intCast(u6, bytes * 8))
+        if !holds(bits, bytes * 2) || !loops.spend(f.*.session) { return false }
+        f.*.currentSource = f.*.sources[at]
+        f.*.nodes[at].c = ir.constant(f, f.*.nodes[at].block, at, ops.T_I64, bits)
+    } else {
+        if f.*.session.*.fuel == 0 { return false }
+        const both = joinLoads(t, x, y, first)
+        if both == NONE32 || !loops.spend(f.*.session) { return false }
+        f.*.nodes[at].c = both
+    }
+    _ = moved(mem, by)
+    place.*.offset = place.*.offset -% by
+    place.*.bytes = place.*.bytes * 2
+    ir.unlink(f, before)
+    t.*.changes += 1
+    return true
+}
+
+fn drop(t: *Stores, k: u32) -> void {
+    t.*.count -= 1
+    t.*.table[k] = t.*.table[t.*.count]
+    t.*.places[k] = t.*.places[t.*.count]
+}
+
+fn block(t: *Stores, b: u32) -> void {
+    const f = t.*.f
+    t.*.count = 0
+    var at = f.*.blocks[b].first
+    while at != NONE32 {
+        const next = f.*.nodes[at].next
+        const op = f.*.nodes[at].op
+        const effects = ops.effects(ir.infoOf(f, at))
+        if effects & (ops.E_READ | ops.E_WRITE | ops.E_ORDERED) != 0 {
+            var k: u32 = 0
+            while k < t.*.count { if alias.apart(f, at, t.*.table[k]) { k += 1 } else { drop(t, k) } }
+        }
+        if op == ops.STORE && f.*.mems[f.*.nodes[at].aux].flags == 0 && f.*.mems[f.*.nodes[at].aux].bytes <= 4 {
+            const v = f.*.nodes[valueOf(f, at)].op
+            if v == ops.CONST || v == ops.LOAD {
+                var place: alias.Place = undefined
+                _ = alias.placeOf(f, at, false, &place)
+                var again = true
+                while again {
+                    again = false
+                    // (The halves of an aligned word before others.)
+                    var pass: u32 = 0
+                    while pass < 2 && !again {
+                        var k: u32 = 0
+                        while k < t.*.count && !again {
+                            const low = if t.*.places[k].offset < place.offset { t.*.places[k].offset } else { place.offset }
+                            const even = @bitCast(u64, low) & (place.bytes * 2 - 1) == 0
+                            if even == (pass == 0) && join(t, at, &place, k) {
+                                drop(t, k)
+                                again = true
+                            }
+                            k += 1
+                        }
+                        pass += 1
+                    }
+                }
+                if t.*.count == TABLE { drop(t, 0) }
+                t.*.table[t.*.count] = at
+                t.*.places[t.*.count] = place
+                t.*.count += 1
+            }
+        }
+        at = next
+    }
+}
+
+pub fn run(f: *ir.Func) -> u32 {
+    alias.refresh(f)
+    var state: Stores = undefined
+    const t = &state
+    t.*.f = f
+    t.*.changes = 0
+    t.*.limit = f.*.nodeCount
+    t.*.readers = loops.words(f, t.*.limit)
+    const source = f.*.currentSource
+    var b: u32 = 0
+    while b < f.*.blockCount {
+        if f.*.blocks[b].flags & ir.B_DEAD == 0 {
+            var at = f.*.blocks[b].first
+            while at != NONE32 {
+                const count = ir.valueCount(f, at)
+                var k: u32 = 0
+                while k < count {
+                    const v = ir.value(f, at, k)
+                    if v != NONE32 { t.*.readers[ir.resolve(f, v)] += 1 }
+                    k += 1
+                }
+                at = f.*.nodes[at].next
+            }
+        }
+        b += 1
+    }
+    b = 0
+    while b < f.*.blockCount {
+        if f.*.blocks[b].flags & ir.B_DEAD == 0 { block(t, b) }
+        b += 1
+    }
+    f.*.currentSource = source
+    if t.*.changes != 0 { f.*.valid &= ~ir.A_USES }
+    return t.*.changes
+}

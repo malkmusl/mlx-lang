@@ -218,3 +218,26 @@ b0: ; entry
   v9: i64 = sext32 v8
   ret v9
 }
+func @two_parts sysv (int, int, int) -> (int) {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = param int 2
+  v3: i64 = zext32 v2
+  v4: i64 = const 1095216660480
+  v5: i64 = and v2, v4
+  v6: i64 = or v3, v5
+  v7: i64 = zext8 v1
+  v8: i64 = and v1, v4
+  v9: i64 = xor v7, v8
+  v10: i64 = const 511
+  v11: i64 = and v1, v10
+  v12: i64 = xor v7, v11
+  v13: i64 = const -256
+  v14: i64 = and v1, v13
+  v15: i64 = or v7, v14
+  v16: i64 = and v0, v13
+  v17: i64 = or v7, v16
+  v18: i64 = call @use sysv (v6, v9, v12, v15, v17) -> int
+  ret v18
+}
