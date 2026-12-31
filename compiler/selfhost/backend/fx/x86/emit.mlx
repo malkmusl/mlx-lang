@@ -1,13 +1,231 @@
 // The emitter (design 6.7): allocated machine IR to machine code in
-// the old back end's encoder, with the client's symbols, opaques and
-// line marks.
+// the old back end's encoder, with the client's symbols and opaques.
 //
-// The foundation's form emits nothing and says so (false: selection
-// refuses before it is reached). Lane 5.
+// The function begins at a multiple of 16 (int3 between, as mlx-cc's
+// functions do), its symbol is defined there, the prologue follows
+// (x86/frame.mlx), then the blocks in MFunc.order. A `jmp` to the block
+// that comes next is not written; a `jcc B; jmp C` before B becomes
+// `jncc C`. Branches are rel32, patched when every block's place is
+// known. A symbol is referred to through the encoder's fixups, by name.
+//
+// False: nothing was written (no encoder, or an instruction without an
+// encoding) and the function goes the old way.
+const ir = @import("../ir.mlx")
 const mir = @import("../mir.mlx")
 const client = @import("../client.mlx")
+const insts = @import("./insts.mlx")
+const enc = @import("./enc.mlx")
+const frame = @import("./frame.mlx")
+const encoder = @import("../../x86_64/encoder.mlx")
 
-// encoder: the old back end's (backend/x86_64/encoder.mlx's Encoder),
-// as a word so that this interface does not pull the encoder into
-// every program that reads the IR.
-pub fn emit(m: *mir.MFunc, a: *const mir.Result, encoder: usize, c: *const client.Client) -> bool { return false }
+const NONE32: u32 = 0xFFFFFFFF
+
+// The encoder's position (the bytes of code so far).
+pub fn position(encoder_word: usize) -> usize {
+    var e: *encoder.Encoder = undefined
+    unsafe { e = @ptrFromInt(*encoder.Encoder, encoder_word) }
+    return encoder.pos(e)
+}
+
+fn one(e: *encoder.Encoder, byte: u32) -> void { encoder.emit1(e, @intCast(u8, byte & 255)) }
+
+fn four(e: *encoder.Encoder, value: u32) -> void {
+    one(e, value)
+    one(e, value >> 8)
+    one(e, value >> 16)
+    one(e, value >> 24)
+}
+
+fn prologue(e: *encoder.Encoder, m: *mir.MFunc) -> void {
+    // push rbp; mov rbp, rsp
+    one(e, 0x55)
+    one(e, 0x48)
+    one(e, 0x89)
+    one(e, 0xE5)
+    var register: u32 = 0
+    while register < 16 {
+        if m.*.savedMask & (@intCast(u32, 1) << @intCast(u5, register)) != 0 {
+            if register >= 8 { one(e, 0x41) }
+            one(e, 0x50 + (register & 7))
+        }
+        register += 1
+    }
+    if m.*.frameBytes != 0 {
+        // sub rsp, bytes
+        one(e, 0x48)
+        if m.*.frameBytes < 128 {
+            one(e, 0x83)
+            one(e, 0xEC)
+            one(e, m.*.frameBytes)
+        } else {
+            one(e, 0x81)
+            one(e, 0xEC)
+            four(e, m.*.frameBytes)
+        }
+    }
+}
+
+// The instruction a block's code ends with, dead ones aside: its index
+// (NONE32: none).
+fn lastLive(m: *mir.MFunc, block: u32, skip: u32) -> u32 {
+    const mb = &m.*.blocks[block]
+    var k = mb.*.count
+    var left = skip
+    while k > 0 {
+        k -= 1
+        if m.*.insts[mb.*.first + k].flags & mir.MI_DEAD == 0 {
+            if left == 0 { return mb.*.first + k }
+            left -= 1
+        }
+    }
+    return NONE32
+}
+
+// Whether every instruction has an encoding (before a byte is written).
+fn encodable(x: *const enc.Env, m: *mir.MFunc, a: *const mir.Result) -> bool {
+    var out: enc.Out = undefined
+    var i: u32 = 0
+    while i < m.*.instCount {
+        const inst = &m.*.insts[i]
+        if inst.*.flags & mir.MI_DEAD == 0 {
+            var words: [*]const u64 = undefined
+            var locations: [*]const u32 = undefined
+            unsafe {
+                words = @ptrFromInt([*]const u64, @intFromPtr(m.*.operands) + @intCast(usize, inst.*.first) * 8)
+                locations = @ptrFromInt([*]const u32, @intFromPtr(a.*.locations) + @intCast(usize, inst.*.first) * 4)
+            }
+            if enc.encode(x, inst, words, locations, &out) == enc.UNKNOWN { return false }
+        }
+        i += 1
+    }
+    return true
+}
+
+pub fn emit(m: *mir.MFunc, a: *const mir.Result, encoder_word: usize, c: *const client.Client) -> bool {
+    if encoder_word == 0 { return false }
+    var e: *encoder.Encoder = undefined
+    unsafe { e = @ptrFromInt(*encoder.Encoder, encoder_word) }
+    const f = m.*.f
+    const s = m.*.session
+    const mark = ir.mark(s)
+    var env: enc.Env = undefined
+    env.m = m
+    env.a = a
+    env.saved = frame.savedBytes(m)
+    env.client = frame.clientBytes(f)
+    env.savedMask = m.*.savedMask
+    var starts: [*]u32 = undefined
+    var jumps: [*]u32 = undefined
+    var jump_count: u32 = 0
+    var places: [*]i32 = undefined
+    unsafe {
+        places = @ptrCast([*]i32, ir.alloc(s, (@intCast(usize, f.*.objectCount) + 1) * 4, 4))
+        starts = @ptrCast([*]u32, ir.alloc(s, (@intCast(usize, m.*.blockCount) + 1) * 4, 4))
+        jumps = @ptrCast([*]u32, ir.alloc(s, (@intCast(usize, m.*.instCount) + 1) * 8, 4))
+    }
+    var object: u32 = 0
+    while object < f.*.objectCount {
+        places[object] = if f.*.objects[object].flags & ir.O_DEAD != 0 { 0 } else { frame.objectPlace(m, a, object) }
+        object += 1
+    }
+    env.places = places
+    if !encodable(&env, m, a) {
+        ir.release(s, mark)
+        return false
+    }
+    const reserved = encoder.reserve(e, encoder.pos(e) + @intCast(usize, m.*.instCount) * 16 + 4096)
+    encoder.forgetEverything(e)
+    const filler: u8 = if f.*.abi == client.ABI_SYSV { 0xCC } else { 0x90 }
+    while encoder.pos(e) % 16 != 0 { encoder.emit1(e, filler) }
+    const name = &f.*.syms[f.*.name]
+    encoder.defineSymbol(e, name.*.name, @intCast(usize, name.*.length))
+    prologue(e, m)
+    var out: enc.Out = undefined
+    var at: u32 = 0
+    while at < m.*.blockCount {
+        const block = m.*.order[at]
+        const next: u32 = if at + 1 < m.*.blockCount { m.*.order[at + 1] } else { NONE32 }
+        const mb = &m.*.blocks[block]
+        starts[block] = @intCast(u32, encoder.pos(e))
+        // The block's end: `jmp next` goes; `jcc next; jmp C` is `jncc C`.
+        const last = lastLive(m, block, 0)
+        const before = lastLive(m, block, 1)
+        var dropped: u32 = NONE32
+        var turned: u32 = NONE32
+        var turned_to: u32 = NONE32
+        if last != NONE32 && m.*.insts[last].op == insts.JMP {
+            const to = mir.payloadOf(m.*.operands[m.*.insts[last].first])
+            if to == next {
+                dropped = last
+            } else if before != NONE32 && m.*.insts[before].op == insts.JCC && mir.payloadOf(m.*.operands[m.*.insts[before].first]) == next {
+                dropped = last
+                turned = before
+                turned_to = to
+            }
+        }
+        var k: u32 = 0
+        while k < mb.*.count {
+            const id = mb.*.first + k
+            const inst = &m.*.insts[id]
+            k += 1
+            if inst.*.flags & mir.MI_DEAD != 0 || id == dropped { continue }
+            var words: [*]const u64 = undefined
+            var locations: [*]const u32 = undefined
+            unsafe {
+                words = @ptrFromInt([*]const u64, @intFromPtr(m.*.operands) + @intCast(usize, inst.*.first) * 8)
+                locations = @ptrFromInt([*]const u32, @intFromPtr(a.*.locations) + @intCast(usize, inst.*.first) * 4)
+            }
+            if id == turned {
+                // jncc C
+                one(e, 0x0F)
+                one(e, 0x80 + @intCast(u32, inst.*.cc ^ 1))
+                jumps[jump_count * 2] = @intCast(u32, encoder.pos(e))
+                jumps[jump_count * 2 + 1] = turned_to
+                jump_count += 1
+                four(e, 0)
+                continue
+            }
+            const status = enc.encode(&env, inst, words, locations, &out)
+            if status == enc.CLIENT {
+                if inst.*.op == insts.OPAQUE {
+                    const word = @intCast(usize, mir.payloadOf(words[0])) | (@intCast(usize, mir.payloadOf(words[1])) << 32)
+                    c.*.emitOpaque(c.*.context, word)
+                } else if inst.*.op == insts.GLOBAL {
+                    // (Into rax: the row's definition is fixed there.)
+                    c.*.emitOpaque(c.*.context, f.*.syms[mir.payloadOf(words[1])].client)
+                } else if inst.*.op == insts.UTOF {
+                    encoder.emitUnsignedToFloat(e, if inst.*.width == 4 { 32 } else { 64 })
+                } else {
+                    encoder.emitFloatToUnsigned(e, if inst.*.width == 4 { 32 } else { 64 })
+                }
+                encoder.forgetEverything(e)
+                continue
+            }
+            if out.fix == enc.FIX_NONE {
+                encoder.appendBytes(e, &out.bytes, @intCast(usize, out.length))
+                continue
+            }
+            encoder.appendBytes(e, &out.bytes, @intCast(usize, out.fixAt))
+            if out.fix == enc.FIX_BLOCK {
+                jumps[jump_count * 2] = @intCast(u32, encoder.pos(e))
+                jumps[jump_count * 2 + 1] = out.fixTarget
+                jump_count += 1
+                four(e, 0)
+            } else {
+                const sym = &f.*.syms[out.fixTarget]
+                encoder.addFixup(e, if out.fix == enc.FIX_CALL { encoder.FixupKind.call_rel32 } else { encoder.FixupKind.lea_rip_rel32 }, sym.*.name, @intCast(usize, sym.*.length))
+            }
+        }
+        at += 1
+    }
+    var j: u32 = 0
+    while j < jump_count {
+        const from = @intCast(i64, jumps[j * 2]) + 4
+        const to = @intCast(i64, starts[jumps[j * 2 + 1]])
+        encoder.patch32(e, @intCast(usize, jumps[j * 2]), @intCast(i32, to - from))
+        j += 1
+    }
+    encoder.forgetEverything(e)
+    ir.release(s, mark)
+    return true
+}
