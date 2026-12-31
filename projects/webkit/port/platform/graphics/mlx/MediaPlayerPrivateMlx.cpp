@@ -66,7 +66,8 @@ static bool mediaTrace()
     return on;
 }
 
-#define MEDIA_TRACE(...) do { if (mediaTrace()) { fprintf(stderr, "media: " __VA_ARGS__); fputc('\n', stderr); } } while (0)
+// (The line and its end in one write: other threads write there too.)
+#define MEDIA_TRACE(FORMAT, ...) do { if (mediaTrace()) fprintf(stderr, "media: " FORMAT "\n" __VA_OPT__(,) __VA_ARGS__); } while (0)
 
 // ---- The factory ----
 

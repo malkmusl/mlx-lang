@@ -50,7 +50,7 @@ static bool tracing()
 }
 
 // MLX_WEBCORE_TRACE: what the client is told, on standard error.
-#define MLX_TRACE(...) do { if (tracing()) { fprintf(stderr, "frame loader client: " __VA_ARGS__); fputc('\n', stderr); } } while (0)
+#define MLX_TRACE(FORMAT, ...) do { if (tracing()) fprintf(stderr, "frame loader client: " FORMAT "\n" __VA_OPT__(,) __VA_ARGS__); } while (0)
 
 
 // The frame's networking context: the frame, and no storage session of
