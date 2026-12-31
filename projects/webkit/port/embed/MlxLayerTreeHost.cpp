@@ -2164,7 +2164,10 @@ bool MlxLayerTreeHost::displayLinkFired(MonotonicTime now)
                     renderFrame();
             });
         }
-        wanted = !m_reasons.isEmpty() || m_frameScheduled || m_frameInProgress;
+        // (What waits while nobody sees the page waits for it to be shown,
+        // which asks for a frame itself, setVisible: an animation in a tab
+        // behind kept the clock at sixty ticks a second for nothing.)
+        wanted = (!m_reasons.isEmpty() && m_visible.load()) || m_frameScheduled || m_frameInProgress;
         moved = std::exchange(m_treeMoved, false);
     }
     // (The scrolling thread's animated scrolls and its keeping in step
