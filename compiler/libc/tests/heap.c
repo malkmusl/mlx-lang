@@ -121,6 +121,11 @@ static void *ring[RING];
 static pthread_mutex_t ring_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t ring_moved = PTHREAD_COND_INITIALIZER;
 static size_t ring_in, ring_out;
+// (What a thread kept of each length goes on when it ends.)
+static void *keeper(void *given) {
+    for (int i = 1; i <= 7; i++) { char *p = p_malloc(i * 65536); memset(p, i, i * 65536); free(p); p = p_malloc(i * 4000); memset(p, i, i * 4000); free(p); }
+    return given;
+}
 static void *consumer(void *total) {
     for (size_t n = 0; n < (uintptr_t)total; n++) {
         pthread_mutex_lock(&ring_lock);
@@ -351,6 +356,9 @@ int main(int count, char **arguments) {
       pthread_join(other, 0); }
     size_t passed = resident();
     if (passed > before + 60000000) bad("blocks freed on another thread are kept without a bound", before, passed);
+    for (int i = 0; i < 300; i++) { pthread_t other; if (pthread_create(&other, 0, keeper, 0) || pthread_join(other, 0)) bad("pthread_create", i, 0); }
+    before = passed; passed = resident();
+    if (passed > before + 60000000) bad("what ended threads kept is kept for ever", before, passed);
     // Forks while the shared part is at work: no lock of it stays taken in
     // the child.
     { pthread_t t[2];

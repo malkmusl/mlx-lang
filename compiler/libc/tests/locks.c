@@ -233,12 +233,19 @@ static void *on_spots(void *given) {
     return 0;
 }
 
-// A barrier for two that six threads use, and a semaphore they hand
-// numbers through.
-static pthread_barrier_t pairs; static sem_t full; static long serials, turns, sent, taken;
+extern const char *mlxlibc_version(void) __attribute__((weak));
+
+// A barrier for two that six threads use, which lets nobody go whose round
+// is not full, and a semaphore they hand numbers through.
+static pthread_barrier_t pairs; static sem_t full; static long serials, turns, came, went, sent, taken;
 static void *in_pairs(void *given) {
     long me = (intptr_t)given;
-    while (__atomic_fetch_add(&turns, 1, __ATOMIC_RELAXED) < 120000) if (pthread_barrier_wait(&pairs) == PTHREAD_BARRIER_SERIAL_THREAD) __atomic_add_fetch(&serials, 1, __ATOMIC_RELAXED);
+    while (__atomic_fetch_add(&turns, 1, __ATOMIC_RELAXED) < 120000) {
+        __atomic_add_fetch(&came, 1, __ATOMIC_SEQ_CST);
+        if (pthread_barrier_wait(&pairs) == PTHREAD_BARRIER_SERIAL_THREAD) __atomic_add_fetch(&serials, 1, __ATOMIC_RELAXED);
+        long n = __atomic_add_fetch(&went, 1, __ATOMIC_SEQ_CST), all = __atomic_load_n(&came, __ATOMIC_SEQ_CST);
+        if (n > all / 2 * 2) bad("a barrier let one go alone", n, all);
+    }
     for (int i = 0; i < 20000; i++) {
         if (me & 1) { __atomic_add_fetch(&sent, 1, __ATOMIC_RELAXED); if (sem_post(&full)) bad("sem_post", errno, 0); continue; }
         if (i % 4) { while (sem_wait(&full)) {} }
@@ -251,6 +258,25 @@ static void *in_pairs(void *given) {
         if (n > __atomic_load_n(&sent, __ATOMIC_SEQ_CST)) bad("more taken than sent", n, sent);
     }
     return 0;
+}
+
+// A barrier of mlxlibc's for two where both came and the second has not said
+// so yet, some instructions long: a third waits for a fourth.
+static pthread_barrier_t third; static int through;
+static void *comes_third(void *given) {
+    long one = pthread_barrier_wait(&third) == PTHREAD_BARRIER_SERIAL_THREAD;
+    __atomic_add_fetch(&through, 1, __ATOMIC_SEQ_CST);
+    return one ? &third : given;
+}
+static void between_rounds(void) {
+    pthread_t t; void *one = 0; unsigned long *words = (unsigned long *)&third;
+    pthread_barrier_init(&third, 0, 2);
+    words[1] = 2; pthread_create(&t, 0, comes_third, 0); usleep(20000);
+    __atomic_add_fetch(&words[1], (1ul << 32) - 2, __ATOMIC_SEQ_CST);
+    syscall(SYS_futex, (int *)&third + 3, 1, 1 << 30, 0, 0, 0); usleep(20000);
+    if (__atomic_load_n(&through, __ATOMIC_SEQ_CST)) bad("a barrier let one go with the round before its own", 0, 0);
+    if (pthread_barrier_wait(&third) != PTHREAD_BARRIER_SERIAL_THREAD || pthread_join(t, &one) || one) bad("a barrier's third and fourth", 0, 0);
+    pthread_barrier_destroy(&third);
 }
 
 // --- the child of a fork, while other threads start and end, wait, print
@@ -274,7 +300,6 @@ static void *busy(void *given) {
     }
     return 0;
 }
-extern const char *mlxlibc_version(void) __attribute__((weak));
 static int out_of_child;
 static void last_words(void) { if (write(out_of_child, "end", 3) != 3) _exit(7); }
 static void the_child(int way) {
@@ -343,6 +368,7 @@ int main(void) {
         int value = -1; sem_getvalue(&full, &value);
         if (serials != 60000 || taken != 60000 || value) bad("a barrier's rounds, or numbers through a semaphore", serials, taken);
     }
+    if (mlxlibc_version) between_rounds();
     forks();
     lines();
 
