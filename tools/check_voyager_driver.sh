@@ -416,9 +416,14 @@ else
     xkbcli compile-keymap --layout us > "$work/us.xkb"
     if window fetched "a window of two buffers on a card that takes its time" MLX_VULKAN_CARD_SLOW=20000; then
         # (How many depends on the machine: a frame is shown for several steps
-        # where the model of the card draws slowly.)
-        fetched=$(grep -ac "^compositor take 0.0 ms (fetched in" "$work/fetched.log")
-        if [[ $fetched -ge 3 ]]; then good "$said: every frame's change is seen, $fetched frames fetched while neither thread waited"; else bad "$said: $fetched frames were fetched"; fi
+        # where the model of the card draws slowly. The time the log gives a
+        # take is how long the engine's frames thread waited for the card,
+        # which is its work: the page and its compositor went on. What is
+        # "presented" had the compositor's thread wait: a window's first
+        # frames, in buffers the card has not seen.)
+        fetched=$(grep -ac "^compositor take [0-9.]* ms (fetched in" "$work/fetched.log")
+        presented=$(grep -ac "^compositor take [0-9.]* ms (presented" "$work/fetched.log")
+        if [[ $fetched -ge 3 && $presented -lt $fetched ]]; then good "$said: every frame's change is seen, $fetched frames fetched while neither the page nor its compositor waited ($presented waited for)"; else bad "$said: $fetched frames were fetched, $presented waited for"; fi
     fi
     if window waited "the same with MLX_COMPOSITOR_PRESENT=wait" MLX_VULKAN_CARD_SLOW=4000 MLX_COMPOSITOR_PRESENT=wait; then
         if grep -aq "(fetched in" "$work/waited.log"; then bad "$said: frames were fetched"; else good "$said: every frame's change is seen, each waited for"; fi

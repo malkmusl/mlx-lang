@@ -1677,9 +1677,14 @@ MouseButton buttonOf(int button)
 // steps are queued to this thread's loop: a turn or two takes them), and
 // what the scrolling thread has scrolled is the page's now, not at its next
 // update. Waited for a tenth of a second at most, and only after a step of
-// the wheel.
+// the wheel. (What the page itself computes in those turns does not count:
+// they run what was due before the press as well, and cut short by it a page
+// that prevents the wheel heard a step after the press that came after it.
+// So a few turns, whatever they take: a step needs two, one for the page's
+// answer and one for the steps that waited for it.)
 static void settleWheels(Engine* engine)
 {
+    static constexpr unsigned mostTurns = 6;
     auto deadline = MonotonicTime::now() + 100_ms;
     if (uintptr_t link = engine->link.load()) {
         uint64_t sent = voyager_inputs_sent(link);
@@ -1691,9 +1696,11 @@ static void settleWheels(Engine* engine)
     auto host = [&]() -> MlxLayerTreeHost* {
         return engine->shown ? engine->shown->host.get() : nullptr;
     };
-    while (host() && host()->wheelsUnderway() && MonotonicTime::now() < deadline) {
+    for (unsigned turns = 0; turns < mostTurns && host() && host()->wheelsUnderway() && MonotonicTime::now() < deadline; ++turns) {
         MlxLayerTreeHost::waitForScrollingThread();
+        auto turned = MonotonicTime::now();
         turnLoop(engine);
+        deadline += MonotonicTime::now() - turned;
     }
     if (host())
         host()->takeOverScrolls();
