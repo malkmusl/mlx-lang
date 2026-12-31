@@ -274,6 +274,55 @@ purpose: the checker must refuse every one the simulation finds wrong.
 Save points (the prologue only on the paths that need it) are not
 built: `ra/savepoints.mlx`, `Result.savePoint` is always none.
 
+## Loops and control
+
+Six passes (`passes/loops.mlx` holds rotate, licm and unroll;
+`passes/switches.mlx`, `passes/ivopts.mlx`, `passes/addrfold.mlx`). None
+runs on a function with an irreducible loop.
+
+- rotate: a loop whose header ends in the test (up to 24 nodes without
+  an ordered effect) gets the test copied in front as a guard, so the
+  loop body ends in its own test and has a block in front that runs
+  only when the loop does.
+- licm: a node whose operands are made outside the loop moves in front
+  of it. One that can trap or fault moves only from a block every turn
+  runs through (it dominates every leaving block and every latch), or
+  when its place is a constant place in a frame object or a constant
+  global. A load moves only when no writer in the loop may write its
+  place (`alias.apart` per writer) and, unless it cannot fault, the
+  loop calls nothing. A division moves only out of a loop without
+  effects.
+- unroll: an innermost loop whose one latch is its only way out and
+  whose header phis, run from their constants, leave after at most 8
+  turns (turns x nodes at most 64) is laid out turn after turn.
+- switches: a tree of `brif (icmp x, constant)` over one value is asked
+  what it does by walking it for every constant it compares with, the
+  neighbours of each and the ends of the number line. Dense (5 runs of
+  values or more, span at most 8 times that and at most 256) it becomes
+  one `switch` on x minus the lowest value, only for the back end that
+  makes tables (`MLX_FX_BACKEND=x86`; the way back to the LIR would make
+  a chain of compares of it). Values that all go to one place within 64
+  become a range test and a bit test, one run a range test.
+- ivopts: a counter `phi [constant] [sext32 (phi + 1)]` whose latch test
+  `next < n` against a 32-bit n is the only way round drops the
+  extension (the test itself shows the add stays in 32 bits; nothing
+  else is taken as proof). `mul counter, c` with c from outside becomes
+  a counter of its own stepped by addition, at most three per loop.
+  Where the old counter then has no reader but its step and the test,
+  and c is a positive constant below 2^31, the test goes to the new
+  counter against n * c. No pointer counter and no end pointer is made:
+  a scaled counter stays an integer offset beside its base, which the
+  collector goes on seeing.
+- addrfold: `add x, constant`, `add x, y` of the access's own block and
+  `shl`/`mul` by 2, 4, 8 fold into an access's base + index * scale +
+  displacement; atomic accesses take the displacement only.
+
+`tools/check_fx_loops.sh` runs `tests/fx/loops/NAME.fx` through the
+passes its first line names and compares with `NAME.expected`; each file
+has functions where the pass must act and ones where it must not. With
+`--programs` the C tests are built with `MLX_FX=2`, the verifier and the
+comparison after every pass. `mlx-fx` acts as the table-making back end.
+
 ## Not built yet
 
 Files with their signatures and no body: `alias.mlx`, `sroa.mlx`,
