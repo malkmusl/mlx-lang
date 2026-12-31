@@ -122,6 +122,45 @@ APART long areas(long x, int depth, Three v, double y) {
     return u * 5 + z - x + a[(depth + 1) & 3] + (long)y;
 }
 
+// Equal, and not equal, of floats: not in order is not equal. As a branch
+// (over a few bytes, over many, back to a loop's head) and as a choice.
+static int calls;
+APART void tick(int by) { calls = calls * 3 + by; }
+APART void m_equal_branch(double a, double b) { if (a == b) tick(1); }
+APART void m_unequal_branch(float a, float b) { if (a != b) tick(2); }
+APART int both_ways(double a, double b, int n) {
+    if (a == b) { tick(n); tick(n + 1); n += calls; } else { tick(n + 2); n -= calls; }
+    if (a != b) n ^= 21; else n += 3;
+    return n;
+}
+APART unsigned long far_equal(double a, double b, unsigned long *p) {
+    if (a == b) {
+        p[0] += p[1] * 3; p[1] ^= p[2] + 1234567; p[2] -= p[3] * 5; p[3] += p[0] ^ 7654321; p[4] = p[1] + p[2] * p[3];
+        p[5] += p[4] * 9; p[6] ^= p[5] + 2345678; p[7] -= p[6] * 7; p[8] += p[7] ^ 8765432; p[9] = p[6] + p[7] * p[8];
+    }
+    if (a != b) {
+        p[0] -= p[1] * 7; p[1] += p[2] ^ 1234567; p[2] ^= p[3] * 3; p[3] -= p[0] + 7654321; p[4] = p[1] - p[2] * p[3];
+        p[5] -= p[4] * 3; p[6] += p[5] ^ 2345678; p[7] ^= p[6] * 9; p[8] -= p[7] + 8765432; p[9] = p[6] - p[7] * p[8];
+    }
+    return p[0] + p[3] + p[9];
+}
+APART int until_equal(double a, double b) { int n = 0; do { a = a + 1; n++; } while (a != b && n < 50); return n; }
+APART int while_equal(const float *p) { int n = 0; while (p[n] == p[n + 1]) n++; return n; }
+APART int m_choose_equal(double a, double b, int x, int y) { return a == b ? x : y; }
+APART long m_choose_unequal(float a, float b, long x, long y) { return a != b ? x : y; }
+APART int equal_twice(double a, double b, int x) { int e = a == b; if (e) x += 5; return x * 2 + e; }
+
+// Whether an extended value is 0: the bytes it was made from say so, and
+// not those above them.
+APART int m_low_byte(long x) { return (unsigned char)x ? 5 : 9; }
+APART int m_low_half(long x) { return (short)x == 0 ? 5 : 9; }
+APART int m_byte_in_memory(const Node *n) { return (unsigned char)n->count ? 5 : 9; }
+APART int m_byte_sign(long x) { return (signed char)x < 0 ? 5 : 9; }
+APART int byte_twice(long x) { unsigned char c = x; return c ? c + 1 : -1; }
+// Both are below 2^32, and what is chosen is read whole.
+APART unsigned long m_choose_words(unsigned a, unsigned b, int c) { return (c > 3 ? (unsigned long)a : (unsigned long)b) << 8 >> 4; }
+APART long choose_signed(int a, int b, int c) { return c > 3 ? (long)a : (long)b; }
+
 int main(void) {
     Node a = {0, 77, 200, -5, 0x400, 1000, 1.5f, 2.5}, b = {&a, -9, 3, 4, 0x8001, -7, -2.0f, 0.25};
     m_shift_up(&a); m_shift_up(&b); m_shift_level(&a); m_shift_level(&b);
@@ -147,5 +186,21 @@ int main(void) {
     printf("%ld %ld %d\n", sums(12345678901l, -77), sums(-1, 1l << 33), narrow((unsigned char *)"\xF0\x90", 0));
     for (int x = -1; x < 11; x++) printf("%d ", ways(x));
     printf("\n%ld %ld\n", areas(7, 6, (Three){1, 2, 3}, 100.0), areas(-3, 5, (Three){9, 8, 7}, 0.5));
+    const double nan = __builtin_nan(""), values[] = {0.0, -0.0, 1.5, 7, nan, __builtin_inf()};
+    unsigned long words[10] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+    for (int i = 0; i < 6; i++) for (int k = 0; k < 6; k++) {
+        double x = values[i], y = values[k];
+        calls = 1;
+        m_equal_branch(x, y); m_unequal_branch(x, y);
+        printf("%d %d %lu %d %d %ld %d|", calls, both_ways(x, y, i), far_equal(x, y, words), until_equal(x, y), m_choose_equal(x, y, 3, 4), m_choose_unequal(x, y, -5, 1l << 40), equal_twice(x, y, 7));
+    }
+    const float row[] = {2, 2, 2, 5, 5}, odd[] = {nan, nan, 1};
+    printf("\n%d %d %d\n", while_equal(row), while_equal(row + 3 - 1), while_equal(odd));
+    for (int i = 0; i < 6; i++) {
+        static const long bits[] = {0, 0x100, 0x10000, 0x80, -256, 0x7F8000};
+        a.count = bits[i];
+        printf("%d %d %d %d %d ", m_low_byte(bits[i]), m_low_half(bits[i]), m_byte_in_memory(&a), m_byte_sign(bits[i]), byte_twice(bits[i]));
+    }
+    printf("\n%lu %lu %ld %ld\n", m_choose_words(0xFFFFFFFFu, 7, 4), m_choose_words(1, 0x80000001u, 3), choose_signed(-1, 5, 4), choose_signed(1, -5, 0));
     return 0;
 }

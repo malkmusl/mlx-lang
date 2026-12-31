@@ -902,7 +902,44 @@ fn fused(x: *Sel, value: u32) -> bool {
     return oneCondition(n) && uses.count(x.*.u, id) == 1 && canon(x, value) == ir.resolve(x.*.f, value)
 }
 
-fn testSelf(x: *Sel, value: u32, bits: u32) -> void {
+// Whether the reader makes a compare of two floats for eq or ne itself:
+// it reads the parity flag too (a branch: insts.CC_FEQ; a cmov: twice).
+fn fusedEqual(x: *Sel, value: u32) -> bool {
+    const id = ir.resolve(x.*.f, value)
+    const n = &x.*.f.*.nodes[id]
+    return n.*.op == ops.FCMP && !oneCondition(n) && uses.count(x.*.u, id) == 1
+}
+
+// `test v, v`. `equal`: only whether it is 0 is asked. Of an extension
+// that nobody else reads the bits before it are enough then.
+fn testSelf(x: *Sel, value: u32, bits: u32, equal: bool) -> void {
+    const id = canon(x, value)
+    const n = &x.*.f.*.nodes[id]
+    const from = facts.extensionBits(n.*.op)
+    const inner = equal && from != 0 && uses.count(x.*.u, id) == 1 && id == ir.resolve(x.*.f, value)
+    if equal {
+        // What memory has is asked there.
+        const load_id = foldable(x, if inner { n.*.a } else { value })
+        if load_id != NONE32 {
+            var bytes = bytesOf(x, load_id)
+            const most = if inner { from / 8 } else { bits / 8 }
+            if bytes > most { bytes = most }
+            x.*.covered[load_id] = 1
+            var a: Addr = undefined
+            address(x, load_id, &a)
+            ins(x, insts.CMP, @intCast(u8, bytes), 0)
+            mem(x, &a)
+            imm(x, 0)
+            return
+        }
+    }
+    if inner && from < 32 {
+        const before = take(x, n.*.a, from)
+        ins(x, insts.TEST, @intCast(u8, from / 8), 0)
+        use(x, before)
+        use(x, before)
+        return
+    }
     const v = take(x, value, bits)
     ins(x, insts.TEST, @intCast(u8, bits / 8), 0)
     use(x, v)
@@ -1041,7 +1078,7 @@ fn compare(x: *Sel, id: u32) -> u8 {
             return conditionOf(p)
         }
         if constant == 0 {
-            testSelf(x, left, bits)
+            testSelf(x, left, bits, p == ops.P_EQ || p == ops.P_NE)
             return conditionOf(p)
         }
         // (x < 128 is x <= 127: one byte instead of four.)
@@ -1108,7 +1145,7 @@ fn condition(x: *Sel, value: u32) -> u8 {
     if fused(x, value) { return compare(x, ir.resolve(x.*.f, value)) }
     const zero = testOfAnd(x, value)
     if zero != 0 { return zero ^ 1 }
-    testSelf(x, value, facts.testBits(x.*.k, value))
+    testSelf(x, value, facts.testBits(x.*.k, value), true)
     return CC_NE
 }
 
@@ -1887,11 +1924,21 @@ fn choose(x: *Sel, id: u32) -> void {
         chooseFloat(x, id)
         return
     }
+    // (32 bits also when both are zero above: cmov clears the rest,
+    // whichever it takes.)
     const wanted_bits = @intCast(u32, x.*.k.*.need[id])
-    const bits: u32 = if wanted_bits > 32 { 64 } else if wanted_bits == 0 { 1 } else { wanted_bits }
+    var bits: u32 = if wanted_bits > 32 { 64 } else if wanted_bits == 0 { 1 } else { wanted_bits }
+    if bits == 64 && facts.zeroOf(x.*.k, yes) <= 32 && facts.zeroOf(x.*.k, no) <= 32 { bits = 32 }
     // (cmov takes no constant: that one is what the register has before.)
     var turned = false
-    if (facts.isConst(f, yes) && !facts.isConst(f, no)) || (!facts.isConst(f, no) && feeds(x, id, yes)) {
+    const equal = fusedEqual(x, n.*.a)
+    if equal {
+        // (Both cmovs take the value for "not equal, or not in order".)
+        if ir.resolve(f, n.*.a) != NONE32 && f.*.nodes[ir.resolve(f, n.*.a)].flags == ops.P_EQ {
+            yes = n.*.c
+            no = n.*.b
+        }
+    } else if (facts.isConst(f, yes) && !facts.isConst(f, no)) || (!facts.isConst(f, no) && feeds(x, id, yes)) {
         yes = n.*.c
         no = n.*.b
         turned = true
@@ -1904,7 +1951,15 @@ fn choose(x: *Sel, id: u32) -> void {
     }
     const v = result(x, id)
     into(x, v, no, bits)
-    var cc = condition(x, n.*.a)
+    var cc: u8 = CC_NE
+    if equal {
+        const same = compareFloats(x, ir.resolve(f, n.*.a))
+        ins(x, insts.CMOVCC, widthOf(bits), CC_P)
+        useDef(x, v)
+        putRight(x, &other)
+    } else {
+        cc = condition(x, n.*.a)
+    }
     if turned { cc = cc ^ 1 }
     ins(x, insts.CMOVCC, widthOf(bits), cc)
     useDef(x, v)
@@ -2358,7 +2413,12 @@ fn terminator(x: *Sel, b: u32) -> void {
     } else if n.*.op == ops.BRIF {
         phiMoves(x, b, 0)
         phiMoves(x, b, 1)
-        const cc = condition(x, n.*.a)
+        var cc: u8 = 0
+        if fusedEqual(x, n.*.a) {
+            cc = if compareFloats(x, ir.resolve(f, n.*.a)) == CC_E { insts.CC_FEQ } else { insts.CC_FNE }
+        } else {
+            cc = condition(x, n.*.a)
+        }
         ins(x, insts.JCC, 8, cc)
         label(x, n.*.b)
         jump(x, n.*.c)

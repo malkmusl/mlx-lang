@@ -60,6 +60,24 @@ count m_update_between 3
 count m_update_other 2
 [[ $(memory m_update_used | wc -l) -le 2 ]] || fail "m_update_used: more than a load and a store"
 echo "ok   it is a load and a store where another store is between and where the place is another one"
+has() { code "$1" | grep -q -E "$2" || fail "$1: no $2: $(code "$1" | tr '\n' ';')"; }
+hasnot() { ! code "$1" | grep -q -E "$2" || fail "$1: has $2: $(code "$1" | tr '\n' ';')"; }
+for name in m_equal_branch m_unequal_branch; do
+    has "$name" '^jcc\.8/1[67] '
+    hasnot "$name" '^(setcc|movzx|test)'
+done
+for name in m_choose_equal m_choose_unequal; do
+    [[ $(code "$name" | grep -c '^cmovcc') == 2 ]] || fail "$name: not two cmov: $(code "$name" | tr '\n' ';')"
+    hasnot "$name" '^(setcc|movzx|test)'
+done
+echo "ok   floats equal and not equal: two jumps or two cmov, no value of 0 or 1"
+has m_low_byte '^test\.1 '
+has m_low_half '^test\.2 '
+only m_byte_in_memory cmp
+hasnot m_low_byte '^movzx'
+hasnot m_byte_sign '^test\.1 '
+has m_choose_words '^cmovcc\.4'
+echo "ok   whether an extended value is 0 is asked of the bytes before it, whether it is below 0 is not"
 for name in m_early_out m_early_load; do
     code "$name" | grep -q '^ret.8/1' || fail "$name: no way returns without the frame"
     code "$name" | grep -q '^ret.8 ' || fail "$name: no way returns with it"
